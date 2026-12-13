@@ -400,18 +400,32 @@ void AppleResolverBackend::Stop() {
   if (!started_) {
     return;
   }
+  // Ask the pump thread itself to cancel everything: CFHostRefs must only be
+  // touched there.
   {
     std::lock_guard<std::mutex> lock(mutex_);
     stopping_ = true;
+    for (AppleLookup* lookup : live_) {
+      lookup->cancel_requested.store(true, std::memory_order_release);
+      cancels_.push_back(lookup);
+    }
   }
   wake_.notify_all();
+
+  // Bounded wait: a cancelled CFHost resolution reports back almost at once, so
+  // the pump usually closes everything out before the join.
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    wake_.wait_for(lock, std::chrono::milliseconds(1500), [this]() { return live_.empty(); });
+  }
+
   if (thread_.joinable()) {
     thread_.join();
   }
 
-  // Everything below runs after the pump is gone: those lookups never received
-  // a CFHost callback, so they are released here without touching the run loop
-  // again (the run loop they were scheduled on no longer exists).
+  // Fallback for whatever never reported back: the pump is gone, so this is now
+  // the only thread touching those CFHostRefs. They are released without the
+  // run loop (it no longer exists), and completed as cancelled.
   std::vector<AppleLookup*> abandoned;
   {
     std::lock_guard<std::mutex> lock(mutex_);
