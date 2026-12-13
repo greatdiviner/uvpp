@@ -260,6 +260,8 @@ libuv 的硬约束：**一个 loop 只能被一个线程驱动；`uv_close`、`u
 | Android arm64-v8a | Android 10 (API 29) | 工具链就绪，需 NDK 验证（DNS 为线程池后端） | `ANDROID_NDK=/path/to/ndk cmake --preset android-arm64 && cmake --build --preset android-arm64` |
 | iOS arm64 | iOS 14 (2020) | 工具链就绪，需 Xcode 验证（DNS 走 `CFHost`） | `cmake --preset ios-arm64 && cmake --build --preset ios-arm64` |
 
+Apple 的 deployment target 现在由 `CMakeLists.txt` 兜底：不传 `-DCMAKE_OSX_DEPLOYMENT_TARGET` 时，macOS 取 `11.0`、iOS 取 `14.0`，不再是“跟着宿主 SDK 走”。显式传参仍然优先——上一版本只有 preset 里写了这两个数字，手写 configure 会静默生成一个要求更高系统版本的二进制。
+
 平台差异（会在编译期或运行期明确报错，而不是静默失效）：
 
 - **Windows**：`uv_poll` 只支持 socket（用 `Poll::FromSocket`；`Poll::FromFd` 返回 `nullptr` + `UV_ENOSYS`）；`uv_signal` 只有 `SIGINT` / `SIGBREAK` 会被真正投递，注册其它信号返回 `UV_ENOSYS`。

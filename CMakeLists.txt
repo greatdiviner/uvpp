@@ -11,6 +11,22 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 include(GNUInstallDirs)
 
 # ---------------------------------------------------------------------------
+# Apple deployment targets
+# ---------------------------------------------------------------------------
+# The platform table promises macOS 11 / iOS 14 (the 2020 releases). Those
+# numbers were only in CMakePresets.json, so configuring by hand on a newer SDK
+# silently produced a binary that requires that newer OS. Default them here;
+# an explicit -DCMAKE_OSX_DEPLOYMENT_TARGET still wins.
+if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
+  if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum iOS version")
+  else()
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
+  endif()
+  message(STATUS "uvpp: default deployment target = ${CMAKE_OSX_DEPLOYMENT_TARGET}")
+endif()
+
+# ---------------------------------------------------------------------------
 # Version header
 # ---------------------------------------------------------------------------
 # project(... VERSION ...) is the one place the version lives; uvpp.h used to
