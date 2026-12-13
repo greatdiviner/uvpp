@@ -1,0 +1,95 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 20, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "UVPP_BUILD_TESTS": "ON",
+        "UVPP_BUILD_EXAMPLES": "ON"
+      }
+    },
+    {
+      "name": "windows-msvc",
+      "displayName": "Windows x64 (MSVC)",
+      "description": "Multi-config; binaries land in build/windows-msvc/<Config>/",
+      "inherits": "base",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64"
+    },
+    {
+      "name": "linux-x64",
+      "displayName": "Linux x86_64 (Ninja, Debug)",
+      "inherits": "base",
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "cc",
+        "CMAKE_CXX_COMPILER": "c++"
+      }
+    },
+    {
+      "name": "macos-arm64",
+      "displayName": "macOS arm64 (Ninja, Debug)",
+      "inherits": "base",
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_OSX_ARCHITECTURES": "arm64"
+      }
+    },
+    {
+      "name": "android-arm64",
+      "displayName": "Android arm64-v8a (NDK, Release)",
+      "description": "Requires ANDROID_NDK (or ANDROID_NDK_HOME) in the environment. Tests are off: they cannot run on the host.",
+      "inherits": "base",
+      "generator": "Ninja",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/android-aarch64.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "UVPP_BUILD_TESTS": "OFF",
+        "UVPP_BUILD_EXAMPLES": "OFF"
+      }
+    },
+    {
+      "name": "ios-arm64",
+      "displayName": "iOS arm64 (Xcode, Release)",
+      "description": "Requires Xcode. Produces a static library for the device; tests are off.",
+      "inherits": "base",
+      "generator": "Xcode",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/ios-aarch64.cmake",
+      "cacheVariables": {
+        "UVPP_BUILD_TESTS": "OFF",
+        "UVPP_BUILD_EXAMPLES": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "windows-msvc", "configurePreset": "windows-msvc", "configuration": "Debug" },
+    { "name": "linux-x64", "configurePreset": "linux-x64" },
+    { "name": "macos-arm64", "configurePreset": "macos-arm64" },
+    { "name": "android-arm64", "configurePreset": "android-arm64", "targets": ["uvpp"] },
+    { "name": "ios-arm64", "configurePreset": "ios-arm64", "configuration": "Release", "targets": ["uvpp"] }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-msvc",
+      "configurePreset": "windows-msvc",
+      "configuration": "Debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-x64",
+      "configurePreset": "linux-x64",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "macos-arm64",
+      "configurePreset": "macos-arm64",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+# Lines are LF in the repository, whatever the platform.
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+*.a   binary
+*.lib binary
+*.so  binary
+*.dylib binary
+*.dll binary
+*.exe binary
+*.png binary
+*.jpg binary

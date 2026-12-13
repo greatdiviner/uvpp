@@ -1,0 +1,193 @@
+cmake_minimum_required(VERSION 3.20)
+
+project(uvpp
+  VERSION 1.0.0
+  DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
+  HOMEPAGE_URL "https://github.com/"
+  LANGUAGES C CXX)
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
+
+include(GNUInstallDirs)
+
+# ---------------------------------------------------------------------------
+# Options
+# ---------------------------------------------------------------------------
+# Cross compiled targets (Android, iOS) cannot run host binaries, so tests and
+# examples default to off there. Pass -DUVPP_BUILD_TESTS=ON to override.
+if(CMAKE_CROSSCOMPILING)
+  set(_uvpp_default_tools OFF)
+else()
+  set(_uvpp_default_tools ON)
+endif()
+
+option(UVPP_BUILD_TESTS "Build the uvpp test suite" ${_uvpp_default_tools})
+option(UVPP_BUILD_EXAMPLES "Build the uvpp examples" ${_uvpp_default_tools})
+option(UVPP_INSTALL "Generate install and export rules" ON)
+
+set(UVPP_LIBUV_PROVIDER "auto" CACHE STRING
+    "Where libuv comes from: auto | fetch | vendored | system")
+set_property(CACHE UVPP_LIBUV_PROVIDER PROPERTY STRINGS auto fetch vendored system)
+set(UVPP_LIBUV_TAG "v1.53.0" CACHE STRING
+    "libuv git tag/branch fetched when UVPP_LIBUV_PROVIDER is auto/fetch")
+
+# ---------------------------------------------------------------------------
+# libuv
+# ---------------------------------------------------------------------------
+set(UVPP_LIBUV_TARGET "")
+
+function(uvpp_resolve_libuv_target)
+  if(TARGET libuv::libuv)
+    # Modern libuv provides its own namespaced alias (1.49+).
+    set(UVPP_LIBUV_TARGET "libuv::libuv" PARENT_SCOPE)
+  elseif(TARGET uv_a)
+    add_library(libuv::libuv ALIAS uv_a)
+    set(UVPP_LIBUV_TARGET "uv_a" PARENT_SCOPE)
+  elseif(TARGET uv)
+    add_library(libuv::libuv ALIAS uv)
+    set(UVPP_LIBUV_TARGET "uv" PARENT_SCOPE)
+  else()
+    message(FATAL_ERROR "uvpp: libuv was configured but no known target was created")
+  endif()
+endfunction()
+
+if(UVPP_LIBUV_PROVIDER STREQUAL "system")
+  find_package(libuv REQUIRED)
+  set(UVPP_LIBUV_TARGET "libuv::libuv")
+elseif(UVPP_LIBUV_PROVIDER STREQUAL "vendored" OR
+       (UVPP_LIBUV_PROVIDER STREQUAL "auto" AND
+        EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libuv/CMakeLists.txt"))
+  set(UVPP_LIBUV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libuv")
+  message(STATUS "uvpp: building vendored libuv from ${UVPP_LIBUV_DIR}")
+  set(LIBUV_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(LIBUV_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+  set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+  add_subdirectory("${UVPP_LIBUV_DIR}" "${CMAKE_BINARY_DIR}/libuv" EXCLUDE_FROM_ALL)
+  uvpp_resolve_libuv_target()
+elseif(UVPP_LIBUV_PROVIDER STREQUAL "fetch" OR UVPP_LIBUV_PROVIDER STREQUAL "auto")
+  include(FetchContent)
+  set(LIBUV_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(LIBUV_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+  set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(libuv
+    GIT_REPOSITORY https://github.com/libuv/libuv.git
+    GIT_TAG ${UVPP_LIBUV_TAG}
+    GIT_SHALLOW TRUE
+    GIT_PROGRESS TRUE)
+  FetchContent_MakeAvailable(libuv)
+  uvpp_resolve_libuv_target()
+else()
+  message(FATAL_ERROR "uvpp: unknown UVPP_LIBUV_PROVIDER='${UVPP_LIBUV_PROVIDER}'")
+endif()
+
+message(STATUS "uvpp: libuv target = ${UVPP_LIBUV_TARGET}")
+
+# ---------------------------------------------------------------------------
+# Library
+# ---------------------------------------------------------------------------
+add_library(uvpp
+  src/async.cc
+  src/error.cc
+  src/handle.cc
+  src/loop.cc
+  src/loop_thread.cc
+  src/phases.cc
+  src/poll.cc
+  src/signal.cc
+  src/timer.cc
+  src/work.cc)
+
+add_library(uvpp::uvpp ALIAS uvpp)
+
+target_compile_features(uvpp PUBLIC cxx_std_17)
+set_target_properties(uvpp PROPERTIES
+  CXX_EXTENSIONS OFF
+  POSITION_INDEPENDENT_CODE ON
+  WINDOWS_EXPORT_ALL_SYMBOLS ON)
+
+target_include_directories(uvpp PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+
+target_link_libraries(uvpp PUBLIC libuv::libuv)
+
+if(MSVC)
+  target_compile_options(uvpp PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+  target_compile_definitions(uvpp PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+else()
+  target_compile_options(uvpp PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# ---------------------------------------------------------------------------
+# Tests / examples
+# ---------------------------------------------------------------------------
+if(UVPP_BUILD_TESTS)
+  enable_testing()
+  add_executable(uvpp_tests
+    tests/test_main.cc
+    tests/test_support.cc
+    tests/test_loop.cc
+    tests/test_timer.cc
+    tests/test_async.cc
+    tests/test_poll.cc
+    tests/test_signal.cc
+    tests/test_work.cc
+    tests/test_lifetime.cc)
+  target_link_libraries(uvpp_tests PRIVATE uvpp)
+  if(MSVC)
+    target_compile_options(uvpp_tests PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+    target_compile_definitions(uvpp_tests PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  else()
+    target_compile_options(uvpp_tests PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+
+  add_test(NAME uvpp_tests COMMAND uvpp_tests)
+  set_tests_properties(uvpp_tests PROPERTIES TIMEOUT 120)
+endif()
+
+if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
+  foreach(example basic_timer async_pingpong poll_readiness signal_watch work_pool)
+    add_executable(uvpp_example_${example} examples/${example}.cc)
+    target_link_libraries(uvpp_example_${example} PRIVATE uvpp)
+    if(MSVC)
+      target_compile_options(uvpp_example_${example} PRIVATE /utf-8 /Zc:__cplusplus)
+      target_compile_definitions(uvpp_example_${example} PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
+  endforeach()
+endif()
+
+# ---------------------------------------------------------------------------
+# Install / export
+# ---------------------------------------------------------------------------
+if(UVPP_INSTALL)
+  install(TARGETS uvpp
+    EXPORT uvpp-targets
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+  install(DIRECTORY include/uvpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(FILES cmake/Findlibuv.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/uvpp)
+
+  include(CMakePackageConfigHelpers)
+  write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/uvpp-config-version.cmake"
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion)
+  configure_package_config_file(
+    cmake/uvpp-config.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/uvpp-config.cmake"
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/uvpp)
+
+  install(EXPORT uvpp-targets
+    NAMESPACE uvpp::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/uvpp)
+  install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/uvpp-config.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/uvpp-config-version.cmake"
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/uvpp)
+endif()
+
+message(STATUS "uvpp: system=${CMAKE_SYSTEM_NAME} arch=${CMAKE_SYSTEM_PROCESSOR} "
+               "compiler=${CMAKE_CXX_COMPILER_ID} tests=${UVPP_BUILD_TESTS}")

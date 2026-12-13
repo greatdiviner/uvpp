@@ -1,0 +1,30 @@
+build/
+build-*/
+out/
+cmake-build-*/
+CMakeUserPresets.json
+
+# Editors / IDEs
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+compile_commands.json
+.cache/
+
+# Toolchain leftovers
+.DS_Store
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+xcuserdata/
+DerivedData/

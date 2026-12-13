@@ -1,0 +1,175 @@
+# uvpp 设计说明
+
+本文回答三个问题：为什么不用"每个类里塞一个 heap Context"的写法、uvpp 如何保证关闭期的内存安全、以及哪些地方是被有意限制的。
+
+## 1. 目标与不变量
+
+设计目标只有两条：**接口是 C++ 的**（RAII + `shared_ptr` + 异常，不需要用户记住 `uv_close` 和 `h->data`），**语义是 libuv 的**（不重新发明调度，不掩盖线程规则）。
+
+由此推出四条不变量，代码里所有看似绕的地方都在维护它们：
+
+1. **一个 loop 只被一个线程驱动**。`Loop` 记录"驱动线程"id，未运行前为空（无人是 loop 线程），首次 `Run()/RunOnce()/RunNoWait()` 时登记。
+2. **句柄内存的生命周期 ≥ libuv 句柄的生命周期**。`uv_close()` 之后 libuv 仍可能在后续迭代里访问 `h->data`，所以不能"关掉就 delete"。
+3. **`uv_close` / `uv_timer_start` / `uv_stop` 只在 loop 线程调用**。跨线程请求一律经任务队列 marshalling。
+4. **回调永远在 loop 线程，且只在句柄活着时触发**。`Close()` 之后不再有回调。
+
+## 2. 为什么不是"每个类一个 Context"
+
+参考实现（`red-vod-sdk/src/uv_wrapper`）的模式是：每个 wrapper 里放一个 `heap Context`，`uv_xxx_t` 作成员，`h->data = context`，关闭时
+
+```cpp
+uv_close(h, [](uv_handle_t* h) { delete static_cast<Context*>(h->data); });
+context_ = nullptr;   // 立刻置空
+```
+
+这个模式能跑，但有三个结构性问题，无论怎么补都会漏：
+
+- **所有权二元化**：wrapper 和 libuv 都想决定 Context 何时死亡。置空 `context_` 只是让 wrapper "假装"放手，close 回调没跑就永远泄漏；反过来 close 回调先跑，wrapper 再访问就是 UAF。
+- **无状态可查**：close 是否已请求、是否已完成，只体现在"指针是不是 nullptr"，于是"幂等 Close"和"关闭中再次 Close"都无法表达。
+- **类型擦除靠 `void*`**：`h->data` 指向的 Context 具体类型只有回调自己知道，一旦通道复用（timer vs poll）就没有编译期约束。
+
+uvpp 换成：**`uv_xxx_t` 放在派生 core 里，core 独立堆分配 + 侵入式引用计数**。
+
+```
+Handle (shared_ptr)  ──core_──▶  TimerCore : HandleCore
+                                     │ node ─▶ uv_timer_t （core 的第一个成员）
+uv_timer_t.data ─────────────────────┘
+```
+
+`HandleCore` 提供：`node`（libuv 句柄指针）、`loop`、`type`、`owner`（回指 wrapper）、`mutex` + `on_close`、`refs`、`close_requested`、`closed`。引用计数协议：
+
+- 构造时 `refs = 1`（**wrapper 持有的那一份**）。
+- `detail::AttachNode()` 成功后 `AddRef()` → `refs = 2`（**libuv 持有的那一份**，直到 close 回调跑完）。
+- wrapper 析构 / 关闭完成时谁先放手谁 `Release()`，**最后一个 `Release()` 负责 `delete this`**。
+
+于是两种极端顺序都安全：wrapper 先死（libuv 还持有 → 内存活着 → close 回调里 `Release()` 归零释放）；close 回调先跑（libuv 释放 → wrapper 还持有 → 之后析构时安全访问 `closed` 等字段）。
+
+一个容易踩的细节：**`Handle::~Handle()` 必须同时清掉 core 里的回指 `owner`**。只清 wrapper 侧的 `core_` 的话，core 会在 `owner` 里留下悬垂指针，等到 loop teardown 通过 `owner->DetachCore()` 回调时就写到了已释放对象上。这条是实测抓出来的（见 §8 第 3 条）。
+
+## 3. 关闭路径
+
+```
+Handle::Close()                         （任意线程，幂等）
+  ├─ close_requested.exchange(true) 已为 true → 直接返回
+  ├─ core->loop == nullptr          → CloseCore(core)
+  ├─ 当前线程 == loop 线程 或 loop 未运行 → CloseCore(core)      // 立即关
+  └─ 否则 loop->Post([core]{ CloseCore(core); })                // 排队关
+        └─ Post 失败（loop 正在 teardown）→ 由 ~Loop 的 uv_walk 兜底
+
+detail::CloseCore(core)
+  └─ uv_is_closing(node) ? 返回 : uv_close(node, &detail::FinishClose)
+
+detail::FinishClose(node)
+  ├─ closed = true
+  ├─ owner = exchange(nullptr) → owner->DetachCore()   // 清 wrapper 侧指针 + 释放 wrapper 引用
+  ├─ 锁内取出 on_close，锁外调用                        // 用户回调里可以安全析构
+  └─ Release()                                        // 释放 libuv 引用，可能 delete core
+```
+
+"loop 未运行就直接关"这条分支不是优化，而是必需：一个还没 `Run()` 的 loop 上不存在并发回调，此时跨线程投递任务反而会让句柄永远关不掉。
+
+`FinishClose` 里先取 `owner` 再取 `on_close`、两者都在锁外执行，是为了让用户能在 close 回调里安全地再操作其它句柄甚至析构自己。
+
+## 4. Loop 的任务队列：一个 async + 一把锁 + 一个 CAS
+
+`Loop::Post()` 的核心不是"创建一个 async 发一次"，而是：
+
+- **一个常驻 `uv_async_t wakeup`**，整个 loop 只有一个（`uv_async` 的语义本来就是"合并通知"）。
+- `std::mutex` + `std::deque<Task>` 保护任务队列。
+- `std::atomic<bool> wakeup_armed`：只有 CAS 成功（从 false 到 true）的那个线程真正 `uv_async_send()`，避免每次 Post 都陷进内核。
+
+`OnWakeup`（loop 线程）先 `wakeup_armed = false`，再按预算 drain：
+
+```cpp
+max_tasks_per_tick = 256;   // 一次唤醒最多跑 256 个任务
+max_pending_tasks  = 1<<20; // 队列上限，超过就让 Post 返回 false（背压）
+```
+
+预算用尽且队列非空时重新 arm，下一个迭代继续——这是防止"生产者疯狂 Post 把定时器和 I/O 饿死"的关键。`max_pending_tasks` 则是给上游一个明确的失败信号，而不是无限吃内存。
+
+`RunInLoopSync()` 用 `promise/future` + `cv.wait_for(timeout)`；**在 loop 线程内被调用时改为就地执行**（否则等自己，必自锁）。超时返回 `false`，任务不会因为等待方离开而被取消——所以任务不得捕获等待方的栈变量。
+
+## 5. Stop：唯一不能直接跨线程的"停止"
+
+`uv_stop()` 明确不是线程安全的。uvpp 的 `Stop()`：
+
+1. CAS `state → kStopping`；
+2. 若当前线程就是 loop 线程 → 直接 `uv_stop()`；
+3. 否则只 `uv_async_send(&wakeup)`，由 `OnWakeup` 在 loop 线程里发现 `state != kRunning` 再 `uv_stop()`。
+
+这就是为什么 `Loop::Run()` 循环写的是
+
+```cpp
+while (state == kRunning) { uv_run(UV_RUN_DEFAULT); if (!uv_loop_alive) break; }
+```
+
+而不是只调一次 `uv_run`：`Stop()` 可能发生在 `uv_run` 返回之后、循环条件判断之前，需要再检查一次状态。状态机是 `kCreated → kRunning → kStopping → kStopped → kClosed`，`Run()` 用 CAS 保证一个 loop 只能跑一次。
+
+## 6. Loop 与线程解耦
+
+`Loop` 不持有 `std::thread`，因为"loop"和"跑 loop 的线程"是两个正交概念（测试里需要手动 `RunNoWait()` 逐帧驱动，服务里需要后台线程，嵌入端可能要挂到已有线程）。`LoopThread` 负责后者：
+
+- 构造时在**调用线程**创建 `Loop`（`uv_loop_init` 允许），`Start()` 才 spawn 线程跑 `Run()`；
+- `Loop*` 通过 `std::atomic<Loop*> loop_ptr_` 暴露，`Join()` 时先 `join()` 再 `loop_.reset()`。
+
+这个顺序保证 `~Loop` 永远在 loop 线程退出之后执行——于是 teardown 天然没有并发，不需要为"析构时另一个线程正在回调"设计复杂协议。`MakeOnLoop<T>(args...)` 用 `RunInLoopSync` 把"构造句柄"搬到 loop 线程，解决"句柄必须在 loop 线程创建"的样板代码。
+
+## 7. `~Loop` 的 teardown 顺序（每一步都有原因）
+
+```
+1. state = kClosed；tearing_down = true        // Post 从此失败，不再接受新任务
+2. DiscardTasks()                              // 丢弃，不执行
+3. uv_walk 收集句柄到 vector                    // 不在 walk 回调里改队列
+4. uv_close(wakeup)                            // 内部 async 先关掉
+5. 逐个 detach + CloseCore(用户句柄)
+6. 有界 drain：while (uv_loop_alive && spins < 1000) uv_run(NOWAIT)
+7. uv_loop_close()
+```
+
+- **第 2 步丢弃而不是执行**：队列里的任务常常捕获了调用方的栈变量（`RunInLoopSync` 超时后尤其如此），loop 销毁时这些栈帧早已不在，执行它们就是 UAF。真正需要"跑完再退"的语义由 `Stop()` + 正常 `Run()` 退出提供，而不是靠析构兜底。
+- **第 3 步先收集**：`uv_walk` 的回调里调用 `uv_close` 会改动 libuv 的 handle 队列，边遍历边改是未定义行为。
+- **第 4 步必须早于第 6 步**：`uv_async_t` 一旦 init 就是 active handle，只要它还开着，`uv_loop_alive()` 永远为真，drain 必然跑满全部预算。早期版本把它放在 drain 之后，`stop_returns_promptly` 用例实测多花 2 秒，就是这个原因。
+- **第 6 步必须有界**：close 回调理论上一定来，但用户可能自己 `uv_ref` 了别的 handle，或者 work 请求还在池子里。析构函数不能无限等，预算耗尽后 `uv_loop_close()` 失败也无所谓——loop 的内存随 `Impl` 一起释放，只是残留句柄会泄漏，属于"用户违约"。
+
+## 8. 参考实现的缺陷对照
+
+以下 8 条都在 `red-vod-sdk/src/uv_wrapper` 里实际存在，uvpp 逐条改了；括号里是对应用例。
+
+| # | 缺陷 | 后果 | uvpp 的做法 |
+| --- | --- | --- | --- |
+| 1 | `UvLoop::Start` 用 `UV_RUN_NOWAIT` 死循环 | 空转占满一个 CPU 核 | `Run()` 用 `UV_RUN_DEFAULT`，靠 `uv_async` 唤醒与 `Stop()` 退出（`loop.*`） |
+| 2 | `PostTask` 每次 `make_shared<UvAsync>` 新建句柄 | 一个任务一个 `uv_async_t`，句柄泄漏 + 唤醒风暴 | 单例 `wakeup` + 队列 + `wakeup_armed` CAS（`loop.executes_posted_tasks_in_order`） |
+| 3 | 跨线程直接 `uv_timer_start` / `uv_close` | 数据竞争、句柄表损坏 | 只允许 loop 线程操作；`Close()` 跨线程自动 marshal（`lifetime.close_from_foreign_thread_completes`） |
+| 4 | `Close()` 里 `uv_close` 后立刻置空 `context_` | close 回调里的 `delete` 永不执行（泄漏），或访问已析构的 `this`（UAF） | `HandleCore` 双引用计数，最后一个 `Release()` 才 `delete`（`lifetime.*` 全部） |
+| 5 | `DispatchTask` 在 loop 线程调用会自锁；超时后任务仍持有已销毁的栈上 `CV_PREPARE` | 死锁 / 悬垂引用 | loop 线程内就地执行；超时即返回且任务不得捕获等待方栈变量（`loop.sync_from_loop_thread_runs_inline` / `sync_times_out_while_loop_is_busy`） |
+| 6 | `uv_loop_close` 失败只空转 100 次就放弃 | 残留 handle 全部泄漏，且无任何提示 | 有界 drain + `uv_walk` 统一关闭；失败只发生在"用户自己的裸句柄"场景 |
+| 7 | `Loop()` 返回裸指针时锁已释放 | 竞态：拿到的 loop 可能正在被销毁 | `LoopThread::loop()` 用 `std::atomic<Loop*>`，`Join()` 后置空（`loop.cross_thread_post_after_stop_is_rejected`） |
+| 8 | `uv_poll.test.cc` 用 `1024` 当 fd、`Start(1)` 用字面量 | 测试本身无效，测不出任何东西 | `tests/test_support.h` 用真实 loopback socket pair，事件掩码用枚举（`poll.*`） |
+
+调试过程中还发现两个 uvpp 自身的设计错误（不是参考实现的），一并记在这里，因为都属于"只有真跑起来才会暴露"的类型：
+
+1. **loop 线程归属误判**：`Loop` 构造函数把 `thread` 设成创建线程 id，于是主线程调 `RunInLoopSync` 时被误判为 loop 线程、任务就地执行，绕过了队列（顺序断言失败）。修正：构造时 thread id 为空（"未运行前无人是 loop 线程"），另设 `AdoptDriverThread()` 供手动驱动场景登记。
+2. **析构期执行残留任务**：断言抛异常后栈展开，`~Loop` 又去 `DrainAll()` 执行队列里 200 个捕获了已销毁栈变量的 lambda，直接 AV（`0xC0000005`）。修正：改为 `DiscardTasks()`，语义写进注释和本文 §7。
+
+## 9. 平台差异与取舍
+
+- **`uv_poll`**：Windows 只支持 socket，所以 `Poll::FromFd()` 在 Windows 抛 `Error`，`FromSocket()` 全平台可用。想统一体验就永远用 socket。
+- **`uv_signal`**：Windows 只有 `SIGINT`/`SIGBREAK` 会真正投递。libuv 对 `SIGUSR1`（=10）这类非法值只做 `signum <= 0 || >= NSIG` 的范围检查，会"注册成功但永不触发"——uvpp 在 Windows 上主动抛 `Error(UV_ENOSYS)`，避免用户等一个不会来的事件。
+- **`uv_work_t` 不是 handle**：没有 close 回调、不能 `uv_close`。`Work` 因此不继承 `Handle`，改用独立的 `Work::State`（`refs = 2`：wrapper + 请求），after 回调里释放请求侧引用。这也让"Work 对象先死、任务后完成"成为合法用法（`work.survives_work_object_destruction`）。
+- **iOS/Android**：都是"库能编，运行要贴平台"，所以 uvpp 不做 `ALooper`/`BGTaskScheduler` 集成，只在文档里说明 loop 必须跑在自己拥有的线程上。
+
+## 10. 能力边界与可扩展方向
+
+libuv 还有一大批原语 uvpp 没有包：`uv_fs_*`（异步文件 IO）、`uv_tcp_t`/`uv_udp_t`/`uv_pipe_t`（流式套接字与管道）、`uv_dns`（`uv_getaddrinfo`/`uv_getnameinfo`）、`uv_spawn`（子进程 + 管道 stdio）、`uv_tty`（终端）、`uv_fs_event`/`uv_fs_poll`（文件变更）、`uv_udp` 组播、`uv_random`、`uv_os_*`（环境变量/主机名/网卡）、`uv_thread`/`uv_rwlock`/`uv_sem`（跨线程同步原语）、`uv_key_t`（线程局部）、`uv_metrics`（loop 计量）。
+
+其中 `uv_fs_*` 值得单独说：它是**请求型 API**（和 `uv_work` 一样没有 close 回调），语义是"提交到线程池、回调回 loop 线程"，天然适合套 §8 里 `Work` 的 `State` 模式，加一层 `Fs::ReadFile(path, cb)` 之类的封装成本不高。真正的坑不在封装，而在**它是线程池实现的**：默认 4 个线程，大文件吞吐受限于池大小（`UV_THREADPOOL_SIZE`），且和 `uv_getaddrinfo`、`uv_work` 抢同一批线程——所以"异步文件读写"能给的是"不阻塞 loop"，不是"高吞吐 IO"。要吞吐得上 `io_uring`/`kqueue`/`IOCP` 的专用方案。
+
+按收益/成本排序，后续扩展的建议是：
+
+1. **流抽象**（`Stream` 基类 + `Tcp`/`Pipe` 读写、`connect`、`listen`、backpressure 用 `uv_read_start/stop`）：这是 libuv 最有价值的部分，也是 uvpp 最明显的缺口；封装重点是"读回调里必须能把 `shared_ptr` 续命"和"写队列 + `uv_write` 的 buffer 生命周期"。
+2. **`uv_fs` 的薄封装**：只包常用项（read/write/open/close/stat/mkdir/unlink/rename/scandir），统一 `callback(Error, result)`。
+3. **DNS**（`uv_getaddrinfo`）与 **`uv_spawn`**：前者是网络客户端的第一步，后者是"写工具"的刚需。
+4. **Promises/coroutine 外观**（`co_await loop->Await(...)`）：纯增值，等 1、2 稳定后再做，否则会锁死 API 形状。
+5. **代价高、收益低的**：`uv_fs_event`（平台差异极大：inotify/FSEvents/RDCW，且语义不一致）、`uv_tty`（终端能力弱，Windows 上更弱）、`uv_thread` 系列（C++ 标准库已经够用，包了只是增加不一致）。
+
+uvpp 当前选择"不做"而不是"做一半"，是因为 `uv_poll` + `uv_work` + `uv_timer` 已经能覆盖"事件循环骨架"，剩下的按需增量添加不会破坏已有 API。

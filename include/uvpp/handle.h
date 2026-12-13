@@ -1,0 +1,90 @@
+// uvpp - a small RAII / smart-pointer C++ wrapper around libuv.
+//
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <uv.h>
+
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <memory>
+
+#include <uvpp/detail/handle_core.h>
+
+namespace uvpp {
+
+class Loop;
+
+/// Base class of every uvpp handle wrapper.
+///
+/// Threading contract
+/// ------------------
+/// A libuv handle is owned by one loop, and a loop is driven by one thread.
+/// Therefore: construct, start, stop and destroy handles **on the loop thread**
+/// (or before the loop starts running).
+///
+/// Close() is the single exception - it may be called from any thread. It is
+/// idempotent and asynchronous: the actual uv_close() is marshalled onto the
+/// loop thread, and the memory stays valid until libuv has run the close
+/// callback. Use CloseAndWait() when you need to know that it really happened.
+///
+/// Lifetime
+/// --------
+/// Handles are meant to be owned by std::shared_ptr (see the Loop::Make*
+/// factories). If the last reference is dropped, the destructor requests the
+/// close for you; no uv_close() call is needed. Callbacks are never invoked
+/// after Close() has been requested.
+class Handle : public std::enable_shared_from_this<Handle> {
+ public:
+  using CloseCallback = std::function<void()>;
+
+  virtual ~Handle();
+
+  Handle(const Handle&) = delete;
+  Handle& operator=(const Handle&) = delete;
+
+  /// Requests the close. Safe from any thread, idempotent.
+  void Close();
+
+  /// Requests the close and blocks until libuv reported the handle closed.
+  /// Returns false on timeout. Must not be called on the loop thread.
+  bool CloseAndWait(std::chrono::milliseconds timeout = std::chrono::seconds(5));
+
+  /// Invoked on the loop thread after the handle is fully closed.
+  /// Must be set before Close().
+  void SetCloseCallback(CloseCallback callback);
+
+  /// True while the handle is attached to a loop and not yet closed.
+  bool IsOpen() const noexcept;
+  /// True while the handle is started (uv_is_active).
+  bool IsActive() const noexcept;
+  /// True once a close has been requested (from any thread).
+  bool IsClosing() const noexcept;
+
+  HandleType type() const noexcept;
+  Loop* loop() const noexcept;
+
+ protected:
+  Handle(Loop* loop, HandleType type, HandleCore* core) noexcept;
+
+  HandleCore* core() const noexcept { return core_.load(std::memory_order_acquire); }
+
+  template <typename T>
+  T* core_as() const noexcept {
+    return static_cast<T*>(core());
+  }
+
+  /// Clears the wrapper -> core link and drops the owner reference.
+  /// Called by detail::FinishClose() and by the loop teardown.
+  void DetachCore() noexcept;
+
+ private:
+  friend void detail::FinishClose(uv_handle_t* node);
+  friend class Loop;  // closes and detaches handles during loop teardown
+
+  std::atomic<HandleCore*> core_{nullptr};
+};
+
+}  // namespace uvpp

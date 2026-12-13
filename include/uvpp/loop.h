@@ -1,0 +1,130 @@
+// uvpp - a small RAII / smart-pointer C++ wrapper around libuv.
+//
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <uv.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <thread>
+
+namespace uvpp {
+
+class Async;
+class Timer;
+class Poll;
+class Signal;
+class Idle;
+class Prepare;
+class Check;
+
+/// A libuv event loop plus a thread-safe task queue.
+///
+/// Ownership: always use std::shared_ptr<Loop> (Loop::Create()). The loop is
+/// single threaded: it is created, run, and destroyed by one thread, and only
+/// RunOnce()/RunNoWait()/Stop()/Post()/RunInLoop()/RunInLoopSync() may be called
+/// from other threads.
+///
+/// The class is deliberately thread-agnostic: it does not spawn a thread by
+/// itself. Use uvpp::LoopThread when you want "an event loop running on its own
+/// thread".
+///
+/// The internal wakeup handle keeps the loop alive, which means Run() blocks
+/// until Stop() is called even when no user handle is registered - exactly what
+/// you want for a long lived worker loop, and why RunOnce()/RunNoWait() exist
+/// for the "iterate once and come back" style.
+class Loop {
+ public:
+  using Task = std::function<void()>;
+
+  struct Options {
+    /// Upper bound of queued tasks drained per wakeup, so that a producer that
+    /// posts in a tight loop cannot starve timers and I/O of this loop.
+    std::size_t max_tasks_per_tick = 256;
+    /// Backpressure guard: Post() fails once this many tasks are queued.
+    std::size_t max_pending_tasks = 1u << 20;
+  };
+
+  explicit Loop(Options options = {});
+  ~Loop();
+
+  Loop(const Loop&) = delete;
+  Loop& operator=(const Loop&) = delete;
+
+  static std::shared_ptr<Loop> Create(Options options = {});
+
+  /// Loop currently running on the calling thread, or null.
+  static Loop* Current() noexcept;
+
+  uv_loop_t* raw() noexcept;
+  const uv_loop_t* raw() const noexcept;
+
+  /// Runs the loop until Stop() is called. Blocking, loop thread only.
+  /// Returns true when the loop was actually run.
+  bool Run();
+
+  /// Runs one iteration, blocking until at least one event was handled.
+  /// Loop thread only.
+  bool RunOnce();
+
+  /// Runs one iteration without blocking. Loop thread only.
+  bool RunNoWait();
+
+  /// Asks the loop to leave Run(). Thread-safe, idempotent.
+  void Stop();
+
+  bool IsRunning() const noexcept;
+  /// True once the destructor started tearing the loop down.
+  bool IsClosed() const noexcept;
+  /// True when the calling thread is the thread that runs this loop.
+  bool IsLoopThread() const noexcept;
+  std::thread::id thread_id() const noexcept;
+
+  /// Queues |task| for execution on the loop thread. Thread-safe.
+  /// Returns false when the loop is shutting down or the queue is full.
+  bool Post(Task task);
+  /// Executor-style alias of Post().
+  bool RunInLoop(Task task);
+
+  /// Queues |task| and waits for it. When called on the loop thread the task is
+  /// executed inline instead, so this never deadlocks. Returns false on
+  /// timeout / shutdown.
+  bool RunInLoopSync(Task task, std::chrono::milliseconds timeout = std::chrono::seconds(5));
+
+  std::size_t PendingTasks() const;
+
+  /// Refreshes the cached time used by timers (uv_update_time).
+  void UpdateTime();
+
+  // --- convenience factories -------------------------------------------------
+  // Handles must be created on the loop thread (or before the loop runs).
+
+  std::shared_ptr<Async> MakeAsync(std::function<void()> callback);
+
+  /// One-shot timer; closes itself after firing.
+  std::shared_ptr<Timer> RunAfter(std::chrono::milliseconds delay, std::function<void()> callback);
+  /// Repeating timer; stays alive until the returned pointer is released.
+  std::shared_ptr<Timer> RunEvery(std::chrono::milliseconds interval, std::function<void()> callback);
+
+  std::shared_ptr<Poll> MakePoll(int fd, unsigned events,
+                                 std::function<void(int, unsigned)> callback);
+  std::shared_ptr<Signal> MakeSignal(int signum, std::function<void(int)> callback,
+                                     bool oneshot = false);
+  std::shared_ptr<Idle> MakeIdle(std::function<void()> callback);
+  std::shared_ptr<Prepare> MakePrepare(std::function<void()> callback);
+  std::shared_ptr<Check> MakeCheck(std::function<void()> callback);
+
+ private:
+  struct Impl;
+
+  static void OnWakeup(uv_async_t* handle);
+
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace uvpp

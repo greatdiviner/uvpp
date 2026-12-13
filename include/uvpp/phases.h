@@ -1,0 +1,58 @@
+// uvpp - a small RAII / smart-pointer C++ wrapper around libuv.
+//
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <functional>
+#include <memory>
+
+#include <uvpp/handle.h>
+
+namespace uvpp {
+
+/// uv_idle_t: runs once per loop iteration, before polling for I/O.
+///
+/// Only useful in specialised cases (back-to-back batch processing). An idle
+/// handle keeps the loop from ever blocking, so it burns CPU - prefer a zero
+/// timeout Timer unless you really need "whenever the loop is free".
+class Idle : public Handle {
+ public:
+  using Callback = std::function<void()>;
+
+  Idle(Loop* loop, Callback callback);
+  void Start(Callback callback);
+  void Stop();
+
+ private:
+  static void OnIdle(uv_idle_t* handle);
+};
+
+/// uv_prepare_t: runs once per iteration just before the loop polls for I/O.
+class Prepare : public Handle {
+ public:
+  using Callback = std::function<void()>;
+
+  Prepare(Loop* loop, Callback callback);
+  void Start(Callback callback);
+  void Stop();
+
+ private:
+  static void OnPrepare(uv_prepare_t* handle);
+};
+
+/// uv_check_t: runs once per iteration right after the loop polled for I/O.
+/// Prepare + Check bracket the poll, which is the usual way to measure it.
+class Check : public Handle {
+ public:
+  using Callback = std::function<void()>;
+
+  Check(Loop* loop, Callback callback);
+  void Start(Callback callback);
+  void Stop();
+
+ private:
+  static void OnCheck(uv_check_t* handle);
+};
+
+}  // namespace uvpp
