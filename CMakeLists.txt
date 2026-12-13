@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 2.1.0
+  VERSION 2.2.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/"
   LANGUAGES C CXX)
@@ -98,8 +98,10 @@ add_library(uvpp
   src/loop.cc
   src/loop_thread.cc
   src/phases.cc
+  src/pipe.cc
   src/poll.cc
   src/signal.cc
+  src/stream.cc
   src/tcp.cc
   src/timer.cc
   src/udp.cc
@@ -181,6 +183,7 @@ if(UVPP_BUILD_TESTS)
     tests/test_signal.cc
     tests/test_work.cc
     tests/test_lifetime.cc
+    tests/test_pipe.cc
     tests/test_tcp.cc
     tests/test_udp.cc
     tests/test_resolve.cc)
@@ -201,7 +204,7 @@ endif()
 
 if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   set(_uvpp_examples basic_timer async_pingpong poll_readiness signal_watch work_pool
-                      tcp_echo udp_echo)
+                      tcp_echo udp_echo pipe_echo)
   if(UVPP_DNS)
     list(APPEND _uvpp_examples dns_resolve)
   endif()

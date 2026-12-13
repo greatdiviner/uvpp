@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT
 
 #include <atomic>
 #include <chrono>
@@ -295,6 +295,65 @@ UVPP_TEST(resolve, empty_host_is_rejected) {
     request = resolver->Resolve("", "80", [](int, std::vector<Address>) {});
   }));
   CHECK_TRUE(request == nullptr);
+
+  CHECK_TRUE(thread.RunInLoopSync([&]() { resolver.reset(); }));
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(resolve, reverse_lookup_returns_a_host_name) {
+  LoopThread thread("uvpp.dns.reverse");
+  thread.Start();
+
+  std::atomic<bool> done{false};
+  std::atomic<int> status{-2};
+  std::atomic<bool> on_loop{false};
+  std::mutex mutex;
+  std::string host;
+
+  std::shared_ptr<Resolver> resolver;
+  int submit_status = -1;
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    resolver = thread.loop()->MakeResolver();
+    submit_status = resolver->Reverse("127.0.0.1", [&](int in_status, std::string in_host) {
+      on_loop.store(thread.loop()->IsLoopThread());
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        host = std::move(in_host);
+      }
+      status.store(in_status);
+      done.store(true);
+    });
+  }));
+
+  CHECK_EQ(submit_status, 0);
+  CHECK_TRUE(WaitFor([&]() { return done.load(); }, 15s));
+  // Loopback almost always has a PTR record ("localhost"), but a container or a
+  // stripped down /etc/hosts may answer with the numeric address and status 0.
+  CHECK_EQ(status.load(), 0);
+  CHECK_TRUE(on_loop.load());
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    CHECK_FALSE(host.empty());
+  }
+  CHECK_TRUE(WaitFor([&]() { return resolver->pending() == 0; }, 5s));
+
+  CHECK_TRUE(thread.RunInLoopSync([&]() { resolver.reset(); }));
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(resolve, reverse_lookup_rejects_a_non_numeric_address) {
+  LoopThread thread("uvpp.dns.reverse_bad");
+  thread.Start();
+
+  std::shared_ptr<Resolver> resolver;
+  int status = 0;
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    resolver = thread.loop()->MakeResolver();
+    status = resolver->Reverse("not-an-ip", [](int, std::string) {});
+  }));
+  CHECK_EQ(status, UV_EINVAL);
 
   CHECK_TRUE(thread.RunInLoopSync([&]() { resolver.reset(); }));
   thread.Stop();

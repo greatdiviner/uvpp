@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include <uvpp/detail/stream_state.h>
 #include <uvpp/error.h>
 #include <uvpp/loop.h>
 
@@ -128,7 +129,10 @@ void Udp::OnAlloc(uv_handle_t* handle, std::size_t suggested_size, uv_buf_t* buf
   }
 
   buf->base = core->recv_buffer.data();
-  buf->len = core->recv_buffer.size();
+  // uv_buf_t::len is a 32 bit unsigned on Windows and size_t elsewhere.
+  buf->len = static_cast<unsigned>(core->recv_buffer.size() > 0xFFFFFFFFu
+                                       ? 0xFFFFFFFFu
+                                       : core->recv_buffer.size());
 }
 
 void Udp::OnRecv(uv_udp_t* handle, ssize_t nread, const uv_buf_t* buf, const sockaddr* addr,
@@ -273,6 +277,55 @@ int Udp::SetMulticastLoop(bool enable) {
     return UV_EBADF;
   }
   return uv_udp_set_multicast_loop(&core->udp, enable ? 1 : 0);
+}
+
+int Udp::SetKernelSendBufferSize(std::size_t bytes) {
+  auto* core = core_as<UdpCore>();
+  if (core == nullptr) {
+    return UV_EBADF;
+  }
+  return detail::StreamSetKernelBuffer(reinterpret_cast<uv_handle_t*>(&core->udp), true, bytes);
+}
+
+int Udp::SetKernelRecvBufferSize(std::size_t bytes) {
+  auto* core = core_as<UdpCore>();
+  if (core == nullptr) {
+    return UV_EBADF;
+  }
+  return detail::StreamSetKernelBuffer(reinterpret_cast<uv_handle_t*>(&core->udp), false, bytes);
+}
+
+std::size_t Udp::SendQueueSize() const {
+  auto* core = core_as<UdpCore>();
+  if (core == nullptr) {
+    return 0;
+  }
+  return core->udp.send_queue_size;
+}
+
+std::size_t Udp::SendQueueCount() const {
+  auto* core = core_as<UdpCore>();
+  if (core == nullptr) {
+    return 0;
+  }
+  return core->udp.send_queue_count;
+}
+
+int Udp::NativeSocket(uv_os_sock_t* socket) const noexcept {
+  if (socket == nullptr) {
+    return UV_EINVAL;
+  }
+  uv_os_fd_t fd = static_cast<uv_os_fd_t>(0);
+  const int rc = Fileno(&fd);
+  if (rc < 0) {
+    return rc;
+  }
+#if defined(_WIN32)
+  *socket = reinterpret_cast<uv_os_sock_t>(fd);
+#else
+  *socket = static_cast<uv_os_sock_t>(fd);
+#endif
+  return 0;
 }
 
 void Udp::SetRecvBufferSize(std::size_t bytes) {

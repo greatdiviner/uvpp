@@ -15,6 +15,10 @@ namespace uvpp {
 class Handle;
 class Loop;
 
+namespace detail {
+struct StreamState;
+}  // namespace detail
+
 enum class HandleType {
   kAsync,
   kTimer,
@@ -25,6 +29,7 @@ enum class HandleType {
   kCheck,
   kWork,
   kTcp,
+  kPipe,
   kUdp,
   kInternal,
 };
@@ -60,6 +65,11 @@ struct HandleCore {
   /// Loop this handle belongs to; null only for detached cores.
   Loop* loop = nullptr;
   HandleType type = HandleType::kInternal;
+
+  /// Non-null only for uv_stream_t based handles (Tcp, Pipe). It is what the
+  /// shared read/write helpers in detail/stream_state.h operate on, so those
+  /// helpers can stay free functions instead of templates.
+  virtual detail::StreamState* stream_state() noexcept { return nullptr; }
 
   /// Wrapper currently owning this core. Cleared (atomically) when the wrapper
   /// dies or when libuv reports the handle closed, whichever happens first.

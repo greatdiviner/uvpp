@@ -5,13 +5,41 @@
 #include <uvpp/handle.h>
 
 #include <cstring>
-#include <future>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <utility>
 
 #include <uvpp/loop.h>
 
 namespace uvpp {
+
+namespace {
+
+/// Rendezvous for CloseAndWait(). A condition variable instead of
+/// std::promise/future on purpose: <future> drags MSVC's <ppltasks.h> into a
+/// translation unit that is compiled with /EHs-c-, which warns about exception
+/// machinery the library does not have.
+struct CloseWait {
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool done = false;
+
+  void Signal() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      done = true;
+    }
+    condition.notify_all();
+  }
+
+  bool WaitFor(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex);
+    return condition.wait_for(lock, timeout, [this]() { return done; });
+  }
+};
+
+}  // namespace
 
 const char* HandleTypeName(HandleType type) noexcept {
   switch (type) {
@@ -33,6 +61,8 @@ const char* HandleTypeName(HandleType type) noexcept {
       return "work";
     case HandleType::kTcp:
       return "tcp";
+    case HandleType::kPipe:
+      return "pipe";
     case HandleType::kUdp:
       return "udp";
     case HandleType::kInternal:
@@ -158,15 +188,14 @@ bool Handle::CloseAndWait(std::chrono::milliseconds timeout) {
     return false;
   }
 
-  auto promise = std::make_shared<std::promise<void>>();
-  auto future = promise->get_future();
+  auto wait = std::make_shared<CloseWait>();
   {
     std::lock_guard<std::mutex> lock(core->mutex);
-    core->on_close = [promise]() { promise->set_value(); };
+    core->on_close = [wait]() { wait->Signal(); };
   }
 
   Close();
-  return future.wait_for(timeout) == std::future_status::ready;
+  return wait->WaitFor(timeout);
 }
 
 void Handle::SetCloseCallback(CloseCallback callback) {
@@ -201,6 +230,23 @@ HandleType Handle::type() const noexcept {
 Loop* Handle::loop() const noexcept {
   HandleCore* core = core_.load(std::memory_order_acquire);
   return core != nullptr ? core->loop : nullptr;
+}
+
+int Handle::Fileno(uv_os_fd_t* fd) const noexcept {
+  if (fd == nullptr) {
+    return UV_EINVAL;
+  }
+  HandleCore* core = core_.load(std::memory_order_acquire);
+  if (core == nullptr || core->node == nullptr || core->closed.load(std::memory_order_acquire)) {
+    return UV_EBADF;
+  }
+  uv_os_fd_t value = static_cast<uv_os_fd_t>(0);
+  const int rc = uv_fileno(core->node, &value);
+  if (rc < 0) {
+    return rc;
+  }
+  *fd = value;
+  return 0;
 }
 
 void Handle::DetachCore() noexcept {

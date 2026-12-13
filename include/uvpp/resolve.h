@@ -109,6 +109,10 @@ class ResolveRequest {
 class Resolver : public detail::LoopChild {
  public:
   using Callback = std::function<void(int status, std::vector<Address> addresses)>;
+  /// |status| == 0: |host| is the name the OS returned. When the address has no
+  /// PTR record the OS returns the numeric address and still reports success, so
+  /// callers must not assume |host| is a name.
+  using ReverseCallback = std::function<void(int status, std::string host)>;
 
   explicit Resolver(Loop* loop, int* error) noexcept;
   ~Resolver() override;
@@ -126,6 +130,18 @@ class Resolver : public detail::LoopChild {
                                           Callback callback, int* error = nullptr);
   std::shared_ptr<ResolveRequest> Resolve(std::string host, std::string service, Callback callback,
                                           int* error = nullptr);
+
+  /// Reverse lookup: numeric address -> host name, via uv_getnameinfo().
+  ///
+  /// This always goes through the libuv thread pool: no platform offers an
+  /// asynchronous getnameinfo(), and the resolver backends above only cover the
+  /// forward direction (GetAddrInfoExW / CFHost). The query therefore blocks one
+  /// pool thread, exactly like getaddrinfo() on the kThreadPool path.
+  ///
+  /// Returns 0 when the query was submitted, or a negative code (UV_EINVAL for a
+  /// bad address / empty callback, UV_EBADF once the loop is gone). |callback|
+  /// runs on the loop thread; the request is counted in pending().
+  int Reverse(const std::string& ip, ReverseCallback callback);
 
   Loop* loop() const noexcept { return loop_; }
   ResolveKind kind() const noexcept;

@@ -4,7 +4,7 @@
 
 - libuv 版本：**v1.53.0**（CMake 默认值，可通过 `UVPP_LIBUV_TAG` 改）
 - 语言 / 编译期：C++17，无第三方依赖（除 libuv 本身）；库目标默认以 `-fno-exceptions` / `/EHs-c-` 编译
-- 已实测：Windows 10/11 x64 + MSVC 14.44（Debug / Release，65 个单测全绿）
+- 已实测：Windows 10/11 x64 + MSVC 14.44（Debug / Release，74 个单测全绿）
 - 已具备构建支持：macOS arm64、Linux x86_64、Android arm64-v8a、iOS arm64（交叉编译默认关测试，需对应 SDK/NDK 实机验证）
 
 ## 错误处理：只有错误码
@@ -32,12 +32,13 @@ if (rc < 0) { /* ... */ }
 | `Signal` | `uv_signal_t` | 进程信号 → 回调，支持 oneshot | 启动/停止在 loop 线程 |
 | `Idle` / `Prepare` / `Check` | `uv_idle_t` 等 | 每次迭代的三个钩子（Prepare/Check 可夹住 poll 测耗时） | 同上 |
 | `Work` | `uv_queue_work` | 线程池跑阻塞任务，回调回 loop 线程 | `Submit()` 任意线程 |
-| `Tcp` | `uv_tcp_t` | **客户端**（`Connect`）与**服务端**（`Bind`+`Listen`+accept 回调），`ReadStart/Write/TryWrite/Shutdown/SetNoDelay/SetKeepAlive` | loop 线程（`Close()` 除外） |
-| `Udp` | `uv_udp_t` | **服务端**（`Bind`+`RecvStart`+`SendTo`）与**客户端**（`Connect`+`Send`+`RecvStart`），广播/TTL/组播选项 | 同上 |
+| `Tcp` | `uv_tcp_t` | **客户端**（`Connect`）与**服务端**（`Bind`+`Listen`+accept 回调），`ReadStart/Write/TryWrite/Shutdown/SetNoDelay/SetKeepAlive`，`WriteQueueSize/NativeSocket` | loop 线程（`Close()` 除外） |
+| `Pipe` | `uv_pipe_t` | **Unix domain socket / Windows 命名管道**，客户端 + 服务端，`Adopt()` 接管已有 fd，`LocalName/PeerName` | 同上 |
+| `Udp` | `uv_udp_t` | **服务端**（`Bind`+`RecvStart`+`SendTo`）与**客户端**（`Connect`+`Send`+`RecvStart`），广播/TTL/组播选项，`SendQueueSize/NativeSocket` | 同上 |
 | `Endpoint` | — | IPv4/IPv6 地址值类型，`Parse/ToString/Local/Remote` | 无约束 |
 | `Fs` | `uv_fs_*` | **异步文件 IO**：`Open/Read/ReadV/Write/WriteV/SendFile/Fsync/Fstat/Stat/Scandir/Rename/CopyFile/...`，带偏移、零拷贝 | 调用在 loop 线程，回调在 loop 线程 |
 | `File` | `uv_file` | fd 的 RAII 拥有者，析构即 `close(2)`，`Read/Write/Fstat/...` 转发给 `Fs` | `Close()` 任意线程 |
-| `Resolver` / `ResolveRequest` | `GetAddrInfoExW` / `CFHost` / `uv_getaddrinfo` | 异步域名解析，返回值是 `Address` 而非 `addrinfo*` | `Resolve()` 任意线程，回调在 loop 线程 |
+| `Resolver` / `ResolveRequest` | `GetAddrInfoExW` / `CFHost` / `uv_getaddrinfo` | 异步域名解析，返回值是 `Address` 而非 `addrinfo*`；`Reverse()` 做反向解析 | `Resolve()` 任意线程，回调在 loop 线程 |
 
 设计取舍与参考实现缺陷逐条分析见 [docs/DESIGN.md](docs/DESIGN.md)。
 
@@ -55,7 +56,7 @@ target_link_libraries(app PRIVATE uvpp::uvpp)
 
 # 方式二：先安装，再 find_package
 #   cmake --install build --prefix /opt/uvpp
-#   find_package(uvpp 2.1 REQUIRED)
+#   find_package(uvpp 2.2 REQUIRED)
 # 方式三：add_subdirectory(third_party/uvpp)
 ```
 
@@ -190,6 +191,40 @@ fs->Open(path, uvpp::fs::kReadWrite | uvpp::fs::kCreate | uvpp::fs::kTruncate, 0
 未封装：`mkstemp/mkdtemp`、`futime/lutime/fchmod/chown`、`statfs`、`opendir/readdir` 流式遍历、`uv_fs_event`/`uv_fs_poll`（平台语义差异大，见 DESIGN §11）。
 `-DUVPP_FS=OFF` 可以整块关掉，此时 `Loop::MakeFs()` 与 `uvpp/fs.h` 都不参与编译。
 
+## 管道与底层逃生口：uv_pipe 与 uv_fileno
+
+`Pipe` 就是 `uv_pipe_t`：POSIX 上是 Unix domain socket，Windows 上是命名管道。客户端/服务端两套角色与 `Tcp` 完全对称，因为它们共用同一份读写状态机（`detail::StreamState`，见 DESIGN §15）：
+
+```cpp
+auto server = uvpp::Pipe::Create(loop, &rc);
+rc = server->Bind(uvpp::Pipe::Name("uvpp-demo"));      // 平台名字差异封在这一个函数里
+rc = server->Listen(64, [](int status, std::shared_ptr<uvpp::Pipe> conn) {
+  conn->ReadStart([conn](int, std::string_view data) { conn->Write(data); });
+});
+
+auto client = uvpp::Pipe::Create(loop, &rc);
+client->Connect(uvpp::Pipe::Name("uvpp-demo"), [](int status) { /* status < 0 见下表 */ });
+```
+
+**名字是唯一不能跨平台统一的东西**，所以 uvpp 不装作统一，只提供 `Pipe::Name()` 拼装：
+
+| 平台 | `Pipe::Name("x")` | 说明 |
+| --- | --- | --- |
+| Windows | `\\.\pipe\x` | libuv 原样交给 `CreateNamedPipe()`，前缀属于名字的一部分；`LocalName()` 会返回 `\\?\pipe\x` 形式，同一条管道 |
+| Linux / macOS / iOS | `x`（通常给 `/tmp/x.sock`） | 真实文件路径；libuv **不会**在关闭时 unlink，需要自己删 |
+| Linux / Android | `"\0x"`（首字节是 NUL） | abstract namespace：不落文件系统，最后一个 socket 关闭即消失。uvpp 用 `uv_pipe_bind2/connect2` 传长度，不会被 `strlen` 截断 |
+
+`Pipe::Adopt(loop, file)` 接管一个已有描述符（POSIX 的 fd，Windows 上注意是 **CRT 描述符**而不是 HANDLE——libuv 内部会 `_get_osfhandle`）。这是把 stdio、继承来的 socket、systemd socket activation 接进 loop 的入口。
+
+**逃生口**：libuv 没包但 OS 有的能力（`setsockopt`、`ioctl`、`SO_REUSEPORT`、未来的 io_uring）都从这两个函数进入：
+
+| 函数 | 返回 | 用来做什么 |
+| --- | --- | --- |
+| `Handle::Fileno(uv_os_fd_t*)` | `0` / 负错误码 | 任意有描述符的句柄；`uv_timer`/`uv_async` 会失败（Windows 是 `UV_EINVAL`，别只判 `UV_EBADF`） |
+| `Tcp/Udp::NativeSocket(uv_os_sock_t*)` | `0` / 负错误码 | socket 专用：Windows 上 socket 是 `SOCKET`，不是 `HANDLE`，混用会在 `setsockopt` 里炸 |
+
+配套的三个观测/调优接口，别和 uvpp 自己的缓冲搞混：`SetKernelSendBufferSize/SetKernelRecvBufferSize` 改的是**内核** `SO_SNDBUF/SO_RCVBUF`（`0` 表示回到系统默认，OS 可能翻倍），`Tcp::SetReadBufferSize` 改的是 uvpp 复用给 `uv_read_start` 的那块用户态缓冲，`WriteQueueSize()`（TCP/Pipe）与 `SendQueueSize()/SendQueueCount()`（UDP）是背压信号——持续增长就该自己限流。
+
 ## 线程模型
 
 libuv 的硬约束：**一个 loop 只能被一个线程驱动；`uv_close`、`uv_timer_start`、`uv_stop` 都不是线程安全的**。uvpp 把这条规则显式化：
@@ -219,7 +254,7 @@ libuv 的硬约束：**一个 loop 只能被一个线程驱动；`uv_close`、`u
 
 | 平台 | 最低版本 | 状态 | 构建命令 |
 | --- | --- | --- | --- |
-| Windows x64 (MSVC) | Windows 10 | 已编译 + 65 单测通过（Debug/Release，DNS 走 `GetAddrInfoExW`） | `cmake -S . -B build -G "Visual Studio 17 2022" -A x64` 然后 `cmake --build build --config Release` |
+| Windows x64 (MSVC) | Windows 10 | 已编译 + 74 单测通过（Debug/Release，DNS 走 `GetAddrInfoExW`） | `cmake -S . -B build -G "Visual Studio 17 2022" -A x64` 然后 `cmake --build build --config Release` |
 | macOS arm64 | macOS 11 Big Sur (2020) | 无本机验证，CI 覆盖（DNS 走 `CFHost`，已链 CFNetwork/CoreFoundation） | `cmake --preset macos-arm64 && cmake --build --preset macos-arm64` |
 | Linux x86_64 | Ubuntu 20.04 LTS | CI 覆盖（DNS 为线程池后端） | `cmake --preset linux-x64 && cmake --build --preset linux-x64` |
 | Android arm64-v8a | Android 10 (API 29) | 工具链就绪，需 NDK 验证（DNS 为线程池后端） | `ANDROID_NDK=/path/to/ndk cmake --preset android-arm64 && cmake --build --preset android-arm64` |
@@ -242,22 +277,22 @@ cmake --build build --config Debug          # 单配置生成器去掉 --config
 ./build/Debug/uvpp_tests.exe timer           # 按名字子串过滤
 ```
 
-测试是自带的轻量框架（`tests/test_framework.h`），覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
+测试是自带的轻量框架（`tests/test_framework.h`），覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
 
 ## 目录结构
 
 ```
-include/uvpp/     公共头文件（uvpp.h 为伞头；DNS 见 resolve.h，文件 IO 见 fs.h）
-src/              实现（resolve.cc + 每平台一个后端：windows / apple / threadpool；fs.cc）
-tests/            自研轻量测试框架 + 11 组用例
-examples/         8 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / DNS / 文件复制）
+include/uvpp/     公共头文件（uvpp.h 为伞头；DNS 见 resolve.h，文件 IO 见 fs.h，管道见 pipe.h）
+src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；resolve.cc + 每平台一个后端；fs.cc）
+tests/            自研轻量测试框架 + 12 组用例
+examples/         9 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 管道 / DNS / 文件复制）
 cmake/            Findlibuv.cmake、包配置模板、Android/iOS 工具链
 docs/DESIGN.md    设计说明 + 参考实现缺陷对照
 ```
 
 ## 明确不做的事
 
-- 不接管管道、子进程、终端与文件变更监听（`uv_pipe_t`、`uv_spawn`、`uv_tty`、`uv_fs_event`）——需要这些请在 uvpp 之上再包一层，或等后续的 `uvpp_pipe` / `uvpp_spawn` 可选模块。
+- 不接管子进程、终端与文件变更监听（`uv_spawn`、`uv_tty`、`uv_fs_event`）——需要这些请在 uvpp 之上再包一层，或等后续的 `uvpp_spawn` 可选模块（`uv_pipe_t` 已在 2.2 覆盖，它是 `uv_spawn` 的前置条件）。
 - 不做 Promise/Future 风格的 API：回调 + `Cancel()` 已经够表达，协程适配属于使用方。
 - 不做跨 loop 的句柄迁移（libuv 不支持）。
 - 不隐藏线程规则：除了上表列出的接口，其余都要求 loop 线程，uvpp 用 `IsLoopThread()` 显式暴露而不是猜测。

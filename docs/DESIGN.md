@@ -195,17 +195,18 @@ while (state == kRunning) { uv_run(UV_RUN_DEFAULT); if (!uv_loop_alive) break; }
 
 ## 11. 能力边界与可扩展方向
 
-已封装的：`uv_loop`、`uv_async`、`uv_timer`、`uv_poll`、`uv_signal`、`uv_idle`/`prepare`/`check`、`uv_queue_work`、`uv_tcp`、`uv_udp`、`uv_fs_*`（见 §14）、`uv_getaddrinfo`（Windows/Apple 上是系统异步解析）。
+已封装的：`uv_loop`、`uv_async`、`uv_timer`、`uv_poll`、`uv_signal`、`uv_idle`/`prepare`/`check`、`uv_queue_work`、`uv_tcp`、`uv_pipe_t`（见 §15）、`uv_udp`、`uv_fs_*`（见 §14）、`uv_getaddrinfo`（Windows/Apple 上是系统异步解析）、`uv_getnameinfo`（见 §15）、`uv_fileno`/`uv_send_buffer_size`/`uv_recv_buffer_size`/写队列计量。
 
-libuv 还有一批原语 uvpp 没有包：`uv_pipe_t`（管道/Unix domain socket）、`uv_getnameinfo`（反向解析）、`uv_spawn`（子进程 + 管道 stdio）、`uv_tty`（终端）、`uv_fs_event`/`uv_fs_poll`（文件变更）、`uv_udp` 组播加入/退出、`uv_random`、`uv_os_*`（环境变量/主机名/网卡）、`uv_thread`/`uv_rwlock`/`uv_sem`（跨线程同步原语）、`uv_key_t`（线程局部）、`uv_metrics`（loop 计量）。
+libuv 还有一批原语 uvpp 没有包：`uv_spawn`（子进程 + 管道 stdio）、`uv_tty`（终端）、`uv_fs_event`/`uv_fs_poll`（文件变更）、`uv_udp` 组播加入/退出、`uv_random`、`uv_os_*`（环境变量/主机名/网卡/cgroup 内存上限）、`uv_thread`/`uv_rwlock`/`uv_sem`（跨线程同步原语）、`uv_key_t`（线程局部）、`uv_metrics`（loop 计量）、`uv_loop_fork`、`uv_dlopen`。
 
 按收益/成本排序，后续扩展的建议是：
 
-1. **`Pipe`**（复用 §13 的 stream 骨架：`uv_pipe_t` 与 `uv_tcp_t` 的读写路径完全相同，只差 `open`/`bind`/`listen`），Unix domain socket 和 stdio 管道都靠它。
-2. **`uv_getnameinfo` 反向解析 + `uv_spawn`**：前者可以并进 §9 的 `Resolver`（`Reverse()`），后者是"写工具"的刚需，并且要复用 `Pipe`。
-3. **`uv_random` / `uv_os_*` 的零碎补全**：都是同步的薄取值函数，套 `int* error` 风格即可。
-4. **Promises/coroutine 外观**（`co_await loop->Await(...)`）：纯增值，等 1、2 稳定后再做，否则会锁死 API 形状。
-5. **代价高、收益低的**：`uv_fs_event`（平台差异极大：inotify/FSEvents/RDCW，且语义不一致）、`uv_tty`（终端能力弱，Windows 上更弱）、`uv_thread` 系列（C++ 标准库已经够用，包了只是增加不一致）。
+1. **`uv_spawn`**：`Pipe` 已在 2.2 落地，stdio 三件套的前置条件就齐了；剩下的坑是父进程必须立刻关掉自己那份写端（否则子进程读不到 EOF），以及 Windows 的命令行引号必须交给 libuv 处理、不要自己拼字符串。
+2. **`uv_udp` 组播加入/退出 + `uv_random`**：组播要 `uv_udp_set_membership`，IPv6 链路本地还需要 scope id（`Endpoint` 目前没有这个字段，得先补）。
+3. **`uv_os_*` 薄封装**：`ExePath/TmpDir/HomeDir/Pid/Cwd/InterfaceAddresses/ConstrainedMemory`，都是同步取值套 `int* error`。其中 `uv_get_constrained_memory` 是容器里唯一正确的内存上限口径。
+4. **`uv_metrics`**：`event_count` 直接可用，`idle_time` 需先 `uv_loop_configure(UV_METRICS_IDLE_TIME)`；这是判断"loop 是否饱和"的唯一量化依据。
+5. **Promises/coroutine 外观**（`co_await loop->Await(...)`）：纯增值，等上面几项稳定后再做，否则会锁死 API 形状。
+6. **代价高、收益低的**：`uv_fs_event`（平台差异极大：inotify/FSEvents/RDCW，且语义不一致）、`uv_tty`（终端能力弱，Windows 上更弱）、`uv_thread` 系列（C++ 标准库已经够用，包了只是增加不一致）、`uv_backend_fd`/`uv_backend_timeout`（只有要把 loop 嵌进 Qt/glib 才需要）、`uv_replace_allocator`（全局副作用）。
 
 ## 12. 没有异常：错误码契约怎么落到 API 形状上
 
@@ -263,3 +264,23 @@ cleanup **必须**放在用户回调之后：`uv_fs_stat()` 的 `statbuf`、`uv_
 结论要说得直白：**`uv_fs` 能保证的是"不阻塞 loop"，吞吐上限是线程池**。真要吃满 NVMe 得上 `io_uring`（Linux）、`kqueue`+`aio`、或 IOCP 的 overlapped 文件句柄——那是另一套绑定，不该伪装成 uvpp 的默认路径。`ReadV/WriteV`+offset 已经把"在池子里能拿到的并行度"拿满了。
 
 **没封装的 fs 能力，以及为什么**：`uv_fs_opendir/readdir/closedir`（流式遍历，`Scandir` 一次性读全目录已经覆盖 99% 场景）、`statfs`（Windows 上语义和字段都不齐）、`futime`/`lutime`/`fchmod`/`chown`（低频，且 Windows 基本是空操作）、`mkstemp`/`mkdtemp`（`Open` + `EXCL` 能拼出来）、`uv_fs_event`/`uv_fs_poll`（平台差异极大，见 §11）。
+
+## 15. Pipe 与 stream 骨架：一份读写状态机，两条创建路径
+
+`uv_tcp_t` 和 `uv_pipe_t` 在 libuv 里是同一个类型族：都是 `uv_stream_t`。`uv_read_start`、`uv_write`、`uv_shutdown`、`uv_accept` 收的都是 `uv_stream_t*`，差别只在创建（`uv_tcp_init` / `uv_pipe_init`）、绑定/监听（`uv_tcp_bind` / `uv_pipe_bind2`）和连接（`uv_tcp_connect` / `uv_pipe_connect2`）。
+
+所以 uvpp 把读写这部分抽成 `detail::StreamState` + 一组自由函数（`src/stream.cc`）：一个复用读缓冲、一堆 `uv_write_t` 请求、一个 `uv_connect_t`。`TcpCore` 和 `PipeCore` 各自内嵌一个 `StreamState`，通过 `HandleCore::stream_state()` 暴露；回调里 `static_cast<HandleCore*>(handle->data)` 之后就能拿到它。每次读写回调多一次虚调用，相对于一次 `read(2)` 是噪声。
+
+没有用模板，也没有为复用去重构 `Tcp` 的公开类型：一个库的公开类型是资产，为了内部省 200 行去改它，代价（ABI、使用方代码、已有用例）远高于收益。也没有让 `Pipe` 继承 `Tcp`：继承会把 `Bind(Endpoint)` 之类毫无意义的方法带到管道上。
+
+**`Adopt()` 的参数是 `uv_file`，不是 `uv_os_fd_t`。** 这两个在 Windows 上不是一回事：`uv_file` 是 `int`（CRT 描述符），`uv_os_fd_t` 是 `HANDLE`，libuv 的 `uv_pipe_open()` 内部会 `_get_osfhandle()`。强行统一成 `uv_os_fd_t` 会让 Windows 调用方传进一个 HANDLE 然后拿到晦涩的失败。POSIX 上两者都是 `int`，没有这个问题。
+
+**名字差异不隐藏。** Windows 的 `\\.\pipe\x` 前缀是 `CreateNamedPipe` 名字的一部分，POSIX 是文件路径（关闭不自动 unlink），Linux/Android 的 abstract namespace 靠首字节 `\0`。`Pipe::Name()` 只做前缀拼装，其余原样透传；用 `uv_pipe_bind2/connect2` 是为了让 embedded NUL 不被 `strlen` 截断——老接口做不到这件事，所以 `UV_VERSION_HEX < 1.41` 时直接拒绝带 NUL 的名字，而不是悄悄绑到一个空名字上。
+
+**逃生口为什么有两只。** `Handle::Fileno(uv_os_fd_t*)` 返回 HANDLE（Windows）或 int（POSIX）；`Tcp/Udp::NativeSocket(uv_os_sock_t*)` 返回 SOCKET（Windows）或 int（POSIX）。在 Windows 上 `HANDLE` 和 `SOCKET` 不能互换，一个返回 `int` 的"通用 fd"接口会在 `setsockopt` 里静默出错。两只函数、两个类型，调用方必须明确自己要的是哪一个。
+
+`Fileno()` 失败时返回什么也不统一：`uv_timer`/`uv_async` 没有描述符，libuv 在 Windows 上给 `UV_EINVAL`、在 POSIX 上给 `UV_EBADF`。文档里写的是"`>= 0` 才算成功"，测试也是这么断言的——依赖具体错误码迟早会在另一个平台上失败。
+
+**内核缓冲和用户态缓冲是两件事，名字必须能区分。** `SetKernelSendBufferSize/SetKernelRecvBufferSize` 动 `SO_SNDBUF/SO_RCVBUF`（`0` 表示交还系统默认，OS 常把它翻倍），`SetReadBufferSize` / `SetRecvBufferSize` 动 uvpp 自己复用给 `uv_read_start` 的那块内存。名字里带 `Kernel` 就是为了不让调用方以为"把 uvpp 的缓冲调大就能防丢包"——UDP 丢包由内核缓冲决定。
+
+**`uv_getnameinfo` 只能走线程池。** 三平台都没有异步的 `getnameinfo()`，Windows 的 `GetNameInfoW` 是同步的，Apple 的 `CFHost` 只做正向。所以 `Resolver::Reverse()` 和 `uv_getaddrinfo` 的线程池路径一样：占一个池线程直到返回。它和 `Fs`、`uv_queue_work` 抢的是同一批线程，文档里写明了，不假装它是"原生异步"。请求结构体自己带 `shared_ptr<pending>`，所以 Resolver 先死、请求后回调也不会碰到悬垂计数。

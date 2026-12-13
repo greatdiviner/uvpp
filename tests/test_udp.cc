@@ -63,7 +63,7 @@ UVPP_TEST(udp, server_echoes_datagram_to_connected_client) {
 
     client = Udp::Create(thread.loop(), &create_status);
     connect_status = client->Connect(bound);
-    client->RecvStart([&](int status, const Endpoint& from, std::string_view data) {
+    client->RecvStart([&](int status, const Endpoint&, std::string_view data) {
       if (status == 0) {
         received.append(data.data(), data.size());
       }

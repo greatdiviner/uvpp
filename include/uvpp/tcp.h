@@ -80,6 +80,22 @@ class Tcp : public Handle {
   /// |delay_seconds| == 0 keeps the OS default.
   int SetKeepAlive(bool enable, unsigned delay_seconds = 0);
 
+  /// Kernel socket buffer (SO_SNDBUF / SO_RCVBUF), *not* the uvpp read buffer.
+  /// |bytes| == 0 asks the OS to go back to its default. The OS may round the
+  /// value up (Linux/Windows both account for their own overhead), so read it
+  /// back through uv_send_buffer_size()/uv_recv_buffer_size() when it matters.
+  int SetKernelSendBufferSize(std::size_t bytes);
+  int SetKernelRecvBufferSize(std::size_t bytes);
+
+  /// Bytes that libuv queued but the kernel has not accepted yet
+  /// (uv_stream_get_write_queue_size). A number that keeps growing is the
+  /// backpressure signal - apply your own limit with Write().
+  std::size_t WriteQueueSize() const;
+
+  /// The raw socket, for setsockopt()/ioctl()/kqueue()-style calls.
+  /// Returns 0 and stores it, or a negative code when the handle is gone/closing.
+  int NativeSocket(uv_os_sock_t* socket) const noexcept;
+
   Endpoint Local() const;
   Endpoint Remote() const;
 
@@ -94,11 +110,6 @@ class Tcp : public Handle {
   static uv_stream_t* RawStream(uv_tcp_t* tcp);
 
   static void OnConnection(uv_stream_t* server, int status);
-  static void OnAlloc(uv_handle_t* handle, std::size_t suggested_size, uv_buf_t* buf);
-  static void OnRead(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf);
-  static void OnWrite(uv_write_t* request, int status);
-  static void OnShutdown(uv_shutdown_t* request, int status);
-  static void OnConnect(uv_connect_t* request, int status);
 };
 
 }  // namespace uvpp

@@ -4,10 +4,14 @@
 
 #include <uvpp/resolve.h>
 
+#include <atomic>
+#include <memory>
+#include <string>
 #include <utility>
 
 #include <uvpp/detail/resolve_backend.h>
 #include <uvpp/detail/resolve_job.h>
+#include <uvpp/endpoint.h>
 #include <uvpp/loop.h>
 
 namespace uvpp {
@@ -234,6 +238,73 @@ ResolveKind Resolver::kind() const noexcept {
 
 std::size_t Resolver::pending() const noexcept {
   return pending_ != nullptr ? pending_->load(std::memory_order_relaxed) : 0;
+}
+
+namespace {
+
+/// uv_getnameinfo() is a request, not a handle: it cannot be closed or cancelled
+/// and libuv will call back exactly once, so it lives on the heap and frees
+/// itself. |pending| is copied (not the Resolver) so a request that outlives the
+/// Resolver still keeps the counter honest.
+struct NameInfoRequest {
+  uv_getnameinfo_t request{};
+  Resolver::ReverseCallback callback;
+  std::shared_ptr<std::atomic<std::size_t>> pending;
+  std::string numeric_host;
+};
+
+void OnNameInfo(uv_getnameinfo_t* request, int status, const char* hostname, const char* service) {
+  (void)service;
+  // uv_getnameinfo_t is the first member of NameInfoRequest, so the addresses
+  // coincide (static_cast does not compile here).
+  std::unique_ptr<NameInfoRequest> holder(reinterpret_cast<NameInfoRequest*>(request));
+
+  std::string host = holder->numeric_host;
+  if (status == 0 && hostname != nullptr && hostname[0] != '\0') {
+    host = hostname;  // no PTR record: the OS hands back the numeric address
+  }
+  if (holder->pending != nullptr) {
+    holder->pending->fetch_sub(1, std::memory_order_relaxed);
+  }
+  if (holder->callback) {
+    holder->callback(status, std::move(host));
+  }
+}
+
+}  // namespace
+
+int Resolver::Reverse(const std::string& ip, ReverseCallback callback) {
+  if (loop_ == nullptr) {
+    return UV_EBADF;
+  }
+  if (ip.empty() || !callback) {
+    return UV_EINVAL;
+  }
+
+  Endpoint endpoint;
+  if (Endpoint::ParseIpv4(ip.c_str(), 0, &endpoint) < 0 &&
+      Endpoint::ParseIpv6(ip.c_str(), 0, &endpoint) < 0) {
+    return UV_EINVAL;
+  }
+
+  auto* request = new NameInfoRequest();
+  request->callback = std::move(callback);
+  request->pending = pending_;
+  request->numeric_host = ip;
+  if (pending_ != nullptr) {
+    // Counted before submitting: uv_getnameinfo() may complete immediately for
+    // an address it can answer without a query, and OnNameInfo() decrements.
+    pending_->fetch_add(1, std::memory_order_relaxed);
+  }
+
+  const int rc = uv_getnameinfo(loop_->raw(), &request->request, &OnNameInfo, endpoint.raw(), 0);
+  if (rc < 0) {
+    if (pending_ != nullptr) {
+      pending_->fetch_sub(1, std::memory_order_relaxed);
+    }
+    delete request;
+  }
+  return rc;
 }
 
 void Resolver::OnLoopShutdown() {

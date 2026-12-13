@@ -66,6 +66,20 @@ class Handle : public std::enable_shared_from_this<Handle> {
   HandleType type() const noexcept;
   Loop* loop() const noexcept;
 
+  /// The OS descriptor behind the handle (uv_fileno).
+  ///
+  /// Returns 0 and stores the descriptor, or a negative libuv code for handles
+  /// that have none (uv_timer, uv_async, ...): UV_EBADF or UV_EINVAL depending on
+  /// the platform, so test for ">= 0" rather than for a specific code. This is
+  /// the escape hatch for everything libuv does not wrap: setsockopt(), ioctl(),
+  /// a future io_uring bridge, ...
+  ///
+  /// |fd| is a HANDLE on Windows and an int elsewhere, so never compare or print
+  /// it, only hand it to OS APIs. Sockets want uv_os_sock_t: use
+  /// Tcp::NativeSocket() / Udp::NativeSocket(), because on Windows a socket is a
+  /// SOCKET and not an HANDLE.
+  int Fileno(uv_os_fd_t* fd) const noexcept;
+
  protected:
   Handle(Loop* loop, HandleType type, HandleCore* core) noexcept;
 

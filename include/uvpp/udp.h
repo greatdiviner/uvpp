@@ -70,6 +70,21 @@ class Udp : public Handle {
   int SetMulticastTtl(int ttl);
   int SetMulticastLoop(bool enable);
 
+  /// Kernel socket buffer (SO_SNDBUF / SO_RCVBUF), *not* the uvpp receive buffer
+  /// above. |bytes| == 0 asks the OS for its default. Datagram sockets silently
+  /// drop what does not fit, so this is the one to grow for bursts.
+  int SetKernelSendBufferSize(std::size_t bytes);
+  int SetKernelRecvBufferSize(std::size_t bytes);
+
+  /// Bytes queued for sending (uv_udp_t::send_queue_size): what libuv accepted
+  /// from Send() but the kernel has not taken yet.
+  std::size_t SendQueueSize() const;
+  /// Number of send requests still waiting (uv_udp_t::send_queue_count).
+  std::size_t SendQueueCount() const;
+
+  /// The raw socket, for setsockopt() (IP_ADD_MEMBERSHIP, SO_REUSEPORT, ...).
+  int NativeSocket(uv_os_sock_t* socket) const noexcept;
+
   Endpoint Local() const;
   Endpoint Remote() const;
 
