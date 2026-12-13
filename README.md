@@ -266,7 +266,7 @@ Apple 的 deployment target 现在由 `CMakeLists.txt` 兜底：不传 `-DCMAKE_
 
 - **Windows**：`uv_poll` 只支持 socket（用 `Poll::FromSocket`；`Poll::FromFd` 返回 `nullptr` + `UV_ENOSYS`）；`uv_signal` 只有 `SIGINT` / `SIGBREAK` 会被真正投递，注册其它信号返回 `UV_ENOSYS`。
 - **POSIX**：`Poll::FromFd` 与 `FromSocket` 都能用（socket 走 `uv_poll_init_socket`）；信号全量可用。
-- **Android**：loop 跑在你自己创建的线程上，注意 JNI 线程附着与 `ALooper` 无关（libuv 用 epoll，不依赖 UI 线程）；建议 `ANDROID_PLATFORM=android-29`（Android 10）起。
+- **Android**：loop 跑在你自己创建的线程上，注意 JNI 线程附着与 `ALooper` 无关（libuv 用 epoll，不依赖 UI 线程）；建议 `ANDROID_PLATFORM=android-29`（Android 10）起。工具链默认 `ANDROID_STL=c++_static`——库不该逼使用方额外打包 `libc++_shared.so`，也不该让一个 APK 里出现两份 C++ 运行时；如果宿主 App 本身用 `c++_shared`，configure 时传 `-DANDROID_STL=c++_shared` 保持一致。
 - **iOS**：信号可用但应用挂起时会延迟；后台任务受系统限制，长连接/定时请结合 `BGTaskScheduler` 自行调度。
 - 交叉编译（Android/iOS）默认 `UVPP_BUILD_TESTS=OFF`：测试与示例是宿主可执行文件，跑不了。
 

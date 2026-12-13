@@ -27,6 +27,11 @@ endif()
 
 set(ANDROID_ABI "arm64-v8a" CACHE STRING "Android ABI")
 set(ANDROID_PLATFORM "android-29" CACHE STRING "Minimum Android API level")
-set(ANDROID_STL "c++_shared" CACHE STRING "C++ standard library")
+# c++_static by default: a library that ships as c++_shared forces every
+# consumer to package libc++_shared.so and to match our NDK's ABI exactly, and
+# two different NDK versions in one APK is a link error nobody enjoys debugging.
+# An app that already uses c++_shared should pass -DANDROID_STL=c++_shared so
+# that only one copy of the runtime ends up in the APK.
+set(ANDROID_STL "c++_static" CACHE STRING "C++ standard library")
 
 include("${ANDROID_NDK}/build/cmake/android.toolchain.cmake")
