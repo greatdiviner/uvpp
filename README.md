@@ -296,3 +296,7 @@ docs/DESIGN.md    设计说明 + 参考实现缺陷对照
 - 不做 Promise/Future 风格的 API：回调 + `Cancel()` 已经够表达，协程适配属于使用方。
 - 不做跨 loop 的句柄迁移（libuv 不支持）。
 - 不隐藏线程规则：除了上表列出的接口，其余都要求 loop 线程，uvpp 用 `IsLoopThread()` 显式暴露而不是猜测。
+
+## 许可
+
+MIT，见 `LICENSE`。uvpp 静态或动态链接了 libuv（MIT），分发二进制时需要一并附上 libuv 的许可声明；更细的来源与义务见 `THIRD_PARTY_NOTICES.md`。

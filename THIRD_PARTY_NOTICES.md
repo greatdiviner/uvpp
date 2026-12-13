@@ -1,0 +1,35 @@
+# Third-party notices
+
+uvpp itself is MIT licensed (see `LICENSE`). It depends on the following
+third-party components at build or run time.
+
+## libuv
+
+- Upstream: https://github.com/libuv/libuv
+- License: MIT (libuv is distributed under the same MIT text as `LICENSE`,
+  with copyright held by the libuv contributors)
+- How it arrives: by default `CMakeLists.txt` fetches the tag pinned in
+  `UVPP_LIBUV_TAG` through `FetchContent`, so libuv source is **not** vendored
+  in this repository. `-DUVPP_LIBUV_PROVIDER=vendored` expects a checkout in
+  `third_party/libuv`, and `-DUVPP_LIBUV_PROVIDER=system` uses a libuv that is
+  already installed on the machine.
+- Because libuv is linked into the same binary as uvpp, any distributed
+  artifact that contains uvpp also contains libuv. Ship libuv's MIT notice with
+  it; if you build statically, the notice is the only obligation.
+
+## Apple system frameworks
+
+`Resolver` on iOS and macOS uses CFNetwork and CoreFoundation through
+`src/resolve_apple.cc`. These are part of the operating system; nothing is
+redistributed, and they are linked with `find_library(... REQUIRED)`.
+
+## Windows system libraries
+
+`src/resolve_windows.cc` uses `GetAddrInfoExW` from `Ws2_32.lib`, which ships
+with Windows. Nothing is redistributed.
+
+## Optional components
+
+- Android builds link the NDK C++ runtime (`c++_static` by default, see
+  `cmake/toolchains/android-aarch64.cmake`). The NDK runtime is covered by the
+  NDK's own notices, which your app's packaging step already carries.
