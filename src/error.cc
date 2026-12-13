@@ -9,30 +9,22 @@
 #include <uv.h>
 
 namespace uvpp {
-namespace {
 
-class UvErrorCategory : public std::error_category {
- public:
-  const char* name() const noexcept override { return "uvpp"; }
-
-  std::string message(int code) const override { return StrError(code); }
-};
-
-std::string BuildMessage(int code, const std::string& context) {
-  std::string text = context;
-  if (!text.empty()) {
-    text.append(": ");
+const char* ErrorName(int code) {
+  if (code == 0) {
+    return "OK";
   }
-  text.append(StrError(code));
-  text.append(" (");
-  text.append(std::to_string(code));
-  text.append(")");
-  return text;
+  // uv_err_name() points into thread local static storage, valid until the next
+  // call on this thread - fine for a "format and forget" API.
+  const char* name = uv_err_name(code);
+  return name != nullptr ? name : "UNKNOWN";
 }
 
-}  // namespace
-
 std::string StrError(int code) {
+  if (code == 0) {
+    return "OK";
+  }
+
   char name_buffer[64] = {0};
   char message_buffer[256] = {0};
 
@@ -48,26 +40,4 @@ std::string StrError(int code) {
   return text;
 }
 
-const std::error_category& ErrorCategory() {
-  static const UvErrorCategory kCategory;
-  return kCategory;
-}
-
-Error::Error(int code, std::string context) : std::runtime_error(BuildMessage(code, context)), code_(code) {}
-
-std::error_code Error::ToErrorCode() const noexcept { return std::error_code(code_, ErrorCategory()); }
-
-namespace detail {
-
-void ThrowIfError(int code, const char* context) {
-  if (code < 0) {
-    throw Error(code, context);
-  }
-}
-
-void ThrowInvalid(const char* context, const char* reason) {
-  throw Error(UV_EINVAL, std::string(context) + ": " + reason);
-}
-
-}  // namespace detail
 }  // namespace uvpp

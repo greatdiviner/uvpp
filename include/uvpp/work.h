@@ -37,15 +37,20 @@ class Work {
   Work(const Work&) = delete;
   Work& operator=(const Work&) = delete;
 
-  static std::shared_ptr<Work> Submit(Loop* loop, WorkFn work, AfterFn after = {});
+  /// Returns null and writes the negative libuv code to |error| when the request
+  /// could not be queued (UV_EINVAL on a null loop, ...). No exceptions.
+  static std::shared_ptr<Work> Submit(Loop* loop, WorkFn work, AfterFn after = {},
+                                      int* error = nullptr);
 
   /// Best effort: only succeeds while the item is still queued, not once the
   /// pool thread picked it up.
-  bool Cancel();
+  int Cancel();
 
   bool IsDone() const noexcept;
 
  private:
+  Work(Loop* loop, WorkFn work, AfterFn after, int* error) noexcept;
+
   struct State;
 
   static void OnWork(uv_work_t* request);

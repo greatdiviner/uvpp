@@ -17,7 +17,8 @@ namespace uvpp {
 ///   * POSIX: any file descriptor (pipes, eventfds, sockets, ...) via
 ///     uv_poll_init().
 ///   * Windows: sockets only, via uv_poll_init_socket().
-/// Use FromFd() on POSIX and FromSocket() on Windows (FromFd() throws there).
+/// Use FromFd() on POSIX and FromSocket() on Windows; FromFd() reports
+/// UV_ENOSYS there instead of pretending to work.
 ///
 /// A poll handle does not own the descriptor: closing the handle never closes
 /// the fd/socket.
@@ -33,19 +34,19 @@ class Poll : public Handle {
   /// status < 0 signals an error, events is a bitmask of Event.
   using Callback = std::function<void(int status, unsigned events)>;
 
-  /// POSIX file descriptor. Throws on Windows.
-  static std::shared_ptr<Poll> FromFd(Loop* loop, int fd);
+  /// POSIX file descriptor; UV_ENOSYS on Windows.
+  static std::shared_ptr<Poll> FromFd(Loop* loop, int fd, int* error = nullptr);
   /// Socket (SOCKET on Windows). Works on every platform.
-  static std::shared_ptr<Poll> FromSocket(Loop* loop, uv_os_sock_t socket);
+  static std::shared_ptr<Poll> FromSocket(Loop* loop, uv_os_sock_t socket, int* error = nullptr);
 
   /// Starts watching |events|. Re-calling replaces the mask.
-  void Start(unsigned events, Callback callback);
+  int Start(unsigned events, Callback callback);
   void Stop();
   /// Changes the event mask; requires Start() to have been called before.
-  void SetEvents(unsigned events);
+  int SetEvents(unsigned events);
 
  private:
-  Poll(Loop* loop, intptr_t fd, bool is_socket);
+  Poll(Loop* loop, intptr_t fd, bool is_socket, int* error) noexcept;
 
   intptr_t fd_;
   bool is_socket_;

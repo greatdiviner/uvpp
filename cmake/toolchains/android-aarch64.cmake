@@ -26,7 +26,7 @@ if(NOT DEFINED ANDROID_NDK)
 endif()
 
 set(ANDROID_ABI "arm64-v8a" CACHE STRING "Android ABI")
-set(ANDROID_PLATFORM "android-24" CACHE STRING "Minimum Android API level")
+set(ANDROID_PLATFORM "android-29" CACHE STRING "Minimum Android API level")
 set(ANDROID_STL "c++_shared" CACHE STRING "C++ standard library")
 
 include("${ANDROID_NDK}/build/cmake/android.toolchain.cmake")

@@ -11,7 +11,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <utility>
 
 #include <uvpp/loop.h>
@@ -20,17 +19,18 @@ namespace uvpp {
 
 /// An event loop that lives on its own thread.
 ///
-/// Start() spawns the thread, Stop() asks the loop to leave Run(), Join() waits
-/// for it. The destructor does Stop() + Join(); the Loop itself is destroyed on
-/// the thread that owns this object *after* the loop thread has exited, so no
-/// libuv call ever races with another thread.
+/// Start() spawns the thread (uv_thread_create - a plain C call that cannot
+/// throw), Stop() asks the loop to leave Run(), Join() waits for it. The
+/// destructor does Stop() + Join(); the Loop itself is destroyed on the thread
+/// that owns this object *after* the loop thread has exited, so no libuv call
+/// ever races with another thread.
 ///
 /// Every handle must be created on the loop thread; MakeOnLoop() does that for
 /// you:
 ///
 ///     uvpp::LoopThread thread("worker");
-///     thread.Start();
-///     auto timer = thread.MakeOnLoop<uvpp::Timer>(thread.loop());
+///     int rc = thread.Start();
+///     auto timer = thread.MakeOnLoop<uvpp::Timer>(&rc);
 ///
 /// Stop() may be called from the loop thread itself (for instance from a task);
 /// in that case Join() is a no-op to avoid joining the current thread.
@@ -42,8 +42,10 @@ class LoopThread {
   LoopThread(const LoopThread&) = delete;
   LoopThread& operator=(const LoopThread&) = delete;
 
-  /// Starts the thread. Throws uvpp::Error when the loop cannot be created.
-  void Start();
+  /// Creates the loop and starts the thread. Returns 0, or a negative libuv
+  /// code when the loop or the thread could not be created (UV_EALREADY when
+  /// already started).
+  int Start();
 
   /// Thread-safe, idempotent.
   void Stop();
@@ -60,12 +62,17 @@ class LoopThread {
   bool RunInLoopSync(Loop::Task task, std::chrono::milliseconds timeout = std::chrono::seconds(5));
 
   /// Creates a handle on the loop thread and returns it.
-  /// |Args| are forwarded to the handle constructor.
+  ///
+  /// |Args| are forwarded to T::Create(); the trailing `int* error` parameter is
+  /// mandatory so the failure code travels back to the caller:
+  ///
+  ///     int rc = 0;
+  ///     auto timer = thread.MakeOnLoop<uvpp::Timer>(&rc);
   template <typename T, typename... Args>
   std::shared_ptr<T> MakeOnLoop(Args&&... args) {
     std::shared_ptr<T> result;
     const bool ok = RunInLoopSync([this, &result, &args...]() {
-      result = std::make_shared<T>(args...);
+      result = T::Create(args...);
     });
     if (!ok) {
       return nullptr;
@@ -76,7 +83,8 @@ class LoopThread {
   const std::string& name() const noexcept { return name_; }
 
  private:
-  static void ThreadMain(const std::shared_ptr<Loop>& loop, const std::string& name);
+  static void ThreadEntry(void* arg);
+  void ThreadMain();
 
   std::string name_;
   Loop::Options options_;
@@ -84,7 +92,8 @@ class LoopThread {
   std::mutex mutex_;
   std::shared_ptr<Loop> loop_;
   std::atomic<Loop*> loop_ptr_{nullptr};
-  std::thread thread_;
+  uv_thread_t thread_{};
+  bool started_ = false;
 };
 
 }  // namespace uvpp

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 1.1.0
+  VERSION 2.0.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/"
   LANGUAGES C CXX)
@@ -91,6 +91,7 @@ message(STATUS "uvpp: libuv target = ${UVPP_LIBUV_TARGET}")
 # ---------------------------------------------------------------------------
 add_library(uvpp
   src/async.cc
+  src/endpoint.cc
   src/error.cc
   src/handle.cc
   src/loop.cc
@@ -98,7 +99,9 @@ add_library(uvpp
   src/phases.cc
   src/poll.cc
   src/signal.cc
+  src/tcp.cc
   src/timer.cc
+  src/udp.cc
   src/work.cc)
 
 add_library(uvpp::uvpp ALIAS uvpp)
@@ -137,8 +140,22 @@ target_link_libraries(uvpp PUBLIC libuv::libuv)
 if(MSVC)
   target_compile_options(uvpp PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
   target_compile_definitions(uvpp PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  # Windows 10 is the oldest supported target.
+  target_compile_definitions(uvpp PRIVATE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
 else()
   target_compile_options(uvpp PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# uvpp itself never throws: prove it at compile time instead of trusting the
+# documentation. The test suite keeps its own (unrelated) exception based
+# assertion framework, so the flag stays on the library target only.
+option(UVPP_NO_EXCEPTIONS "Compile the library with C++ exceptions disabled" ON)
+if(UVPP_NO_EXCEPTIONS)
+  if(MSVC)
+    target_compile_options(uvpp PRIVATE /EHs-c-)
+  else()
+    target_compile_options(uvpp PRIVATE -fno-exceptions)
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -156,6 +173,8 @@ if(UVPP_BUILD_TESTS)
     tests/test_signal.cc
     tests/test_work.cc
     tests/test_lifetime.cc
+    tests/test_tcp.cc
+    tests/test_udp.cc
     tests/test_resolve.cc)
   target_link_libraries(uvpp_tests PRIVATE uvpp)
   if(MSVC)
@@ -170,7 +189,8 @@ if(UVPP_BUILD_TESTS)
 endif()
 
 if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
-  set(_uvpp_examples basic_timer async_pingpong poll_readiness signal_watch work_pool)
+  set(_uvpp_examples basic_timer async_pingpong poll_readiness signal_watch work_pool
+                      tcp_echo udp_echo)
   if(UVPP_DNS)
     list(APPEND _uvpp_examples dns_resolve)
   endif()

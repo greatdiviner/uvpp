@@ -141,13 +141,18 @@ const std::string& ResolveRequest::host() const noexcept {
   return job_ != nullptr ? job_->host : kEmpty;
 }
 
-Resolver::Resolver(Loop* loop)
+Resolver::Resolver(Loop* loop, int* error) noexcept
     : pending_(std::make_shared<std::atomic<std::size_t>>(0)), loop_(loop) {
+  detail::StoreError(error, 0);
   if (loop == nullptr) {
-    detail::ThrowInvalid("uvpp::Resolver", "loop must not be null");
+    detail::StoreError(error, UV_EINVAL);
+    loop_ = nullptr;
+    return;
   }
   if (!loop->AddChild(this)) {
-    detail::ThrowInvalid("uvpp::Resolver", "loop is already shut down");
+    detail::StoreError(error, UV_EBADF);
+    loop_ = nullptr;
+    return;
   }
 
   // Preferred: the platform's own asynchronous resolver.
@@ -169,7 +174,7 @@ Resolver::Resolver(Loop* loop)
   if (backend_ == nullptr) {
     loop->RemoveChild(this);
     loop_ = nullptr;
-    detail::ThrowIfError(UV_EAI_FAIL, "uvpp::Resolver: no usable resolver backend");
+    detail::StoreError(error, UV_EAI_FAIL);
   }
 }
 
@@ -184,13 +189,27 @@ Resolver::~Resolver() {
   }
 }
 
-std::shared_ptr<Resolver> Resolver::Create(Loop* loop) {
-  return std::make_shared<Resolver>(loop);
+std::shared_ptr<Resolver> Resolver::Create(Loop* loop, int* error) {
+  detail::StoreError(error, 0);
+  std::shared_ptr<Resolver> resolver(new Resolver(loop, error));
+  if (resolver->loop_ == nullptr || resolver->backend_ == nullptr) {
+    if (error != nullptr && *error == 0) {
+      *error = UV_EAI_FAIL;
+    }
+    return nullptr;
+  }
+  return resolver;
 }
 
 std::shared_ptr<ResolveRequest> Resolver::Resolve(std::string host, ResolveOptions options,
-                                                  Callback callback) {
-  if (loop_ == nullptr || backend_ == nullptr || host.empty()) {
+                                                  Callback callback, int* error) {
+  detail::StoreError(error, 0);
+  if (loop_ == nullptr || backend_ == nullptr) {
+    detail::StoreError(error, UV_EBADF);
+    return nullptr;
+  }
+  if (host.empty()) {
+    detail::StoreError(error, UV_EINVAL);
     return nullptr;
   }
   auto job = std::make_shared<detail::ResolveJob>(loop_, std::move(host), std::move(callback),
@@ -203,10 +222,10 @@ std::shared_ptr<ResolveRequest> Resolver::Resolve(std::string host, ResolveOptio
 }
 
 std::shared_ptr<ResolveRequest> Resolver::Resolve(std::string host, std::string service,
-                                                  Callback callback) {
+                                                  Callback callback, int* error) {
   ResolveOptions options;
   options.service = std::move(service);
-  return Resolve(std::move(host), std::move(options), std::move(callback));
+  return Resolve(std::move(host), std::move(options), std::move(callback), error);
 }
 
 ResolveKind Resolver::kind() const noexcept {

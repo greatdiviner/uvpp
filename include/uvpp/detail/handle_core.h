@@ -24,6 +24,8 @@ enum class HandleType {
   kPrepare,
   kCheck,
   kWork,
+  kTcp,
+  kUdp,
   kInternal,
 };
 

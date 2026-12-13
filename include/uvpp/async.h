@@ -22,16 +22,21 @@ class Async : public Handle {
  public:
   using Callback = std::function<void()>;
 
-  Async(Loop* loop, Callback callback);
+  /// Returns null and writes the negative libuv code to |error| when the handle
+  /// could not be created. No exceptions.
+  static std::shared_ptr<Async> Create(Loop* loop, Callback callback, int* error = nullptr);
 
-  /// Thread-safe. Returns false when the handle is already closing.
-  bool Send();
+  /// Thread-safe. Returns 0 on success, UV_EBADF once the handle is closing or
+  /// already closed.
+  int Send();
 
   /// Replaces the callback. Thread-safe; the new callback takes effect on the
   /// next invocation.
   void SetCallback(Callback callback);
 
  private:
+  Async(Loop* loop, Callback callback, int* error) noexcept;
+
   static void OnAsync(uv_async_t* handle);
 };
 

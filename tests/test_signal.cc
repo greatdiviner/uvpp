@@ -42,20 +42,18 @@ UVPP_TEST(signal, start_and_stop_on_windows) {
   thread.Join();
 }
 
-UVPP_TEST(signal, unsupported_signal_throws) {
+UVPP_TEST(signal, unsupported_signal_is_rejected) {
   LoopThread thread("uvpp.signal.unsupported");
   thread.Start();
 
-  bool threw = false;
+  int status = 0;
+  std::shared_ptr<Signal> probe;
   CHECK_TRUE(thread.RunInLoopSync([&]() {
-    try {
-      // SIGUSR1 does not exist on Windows.
-      Signal probe(thread.loop(), 10, [](int) {});
-    } catch (const Error&) {
-      threw = true;
-    }
+    // SIGUSR1 does not exist on Windows.
+    probe = Signal::Create(thread.loop(), 10, [](int) {}, false, &status);
   }));
-  CHECK_TRUE(threw);
+  CHECK_TRUE(probe == nullptr);
+  CHECK_EQ(status, UV_ENOSYS);
 
   thread.Stop();
   thread.Join();

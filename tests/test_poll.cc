@@ -98,15 +98,14 @@ UVPP_TEST(poll, from_fd_is_rejected_on_windows) {
   LoopThread thread("uvpp.poll.fd");
   thread.Start();
 
-  bool threw = false;
+  int status = 0;
+  std::shared_ptr<Poll> poll;
   CHECK_TRUE(thread.RunInLoopSync([&]() {
-    try {
-      Poll::FromFd(thread.loop(), 0);
-    } catch (const Error&) {
-      threw = true;
-    }
+    poll = Poll::FromFd(thread.loop(), 0, &status);
   }));
-  CHECK_TRUE(threw);
+  // libuv on Windows can only poll sockets: report it, do not pretend.
+  CHECK_TRUE(poll == nullptr);
+  CHECK_EQ(status, UV_ENOSYS);
 
   thread.Stop();
   thread.Join();

@@ -19,32 +19,46 @@ LoopThread::~LoopThread() {
   Join();
 }
 
-void LoopThread::Start() {
+int LoopThread::Start() {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (loop_ != nullptr) {
-    return;
+  if (loop_ != nullptr || started_) {
+    return UV_EALREADY;
   }
 
-  std::shared_ptr<Loop> loop = std::make_shared<Loop>(options_);
+  int rc = 0;
+  std::shared_ptr<Loop> loop = Loop::Create(options_, &rc);
+  if (!loop) {
+    return rc < 0 ? rc : UV_EINVAL;
+  }
+
   loop_ = loop;
   loop_ptr_.store(loop.get(), std::memory_order_release);
 
-  try {
-    thread_ = std::thread([loop, name = name_]() { ThreadMain(loop, name); });
-  } catch (...) {
+  // uv_thread_create is plain C: it reports failure through its return value,
+  // there is nothing to catch here.
+  rc = uv_thread_create(&thread_, &LoopThread::ThreadEntry, this);
+  if (rc < 0) {
     loop_ptr_.store(nullptr, std::memory_order_release);
     loop_.reset();
-    throw;
+    return rc;
   }
+  started_ = true;
+  return 0;
 }
 
-void LoopThread::ThreadMain(const std::shared_ptr<Loop>& loop, const std::string& name) {
-  detail::SetCurrentThreadName(name.c_str());
-  try {
+void LoopThread::ThreadEntry(void* arg) {
+  static_cast<LoopThread*>(arg)->ThreadMain();
+}
+
+void LoopThread::ThreadMain() {
+  std::shared_ptr<Loop> loop;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    loop = loop_;
+  }
+  detail::SetCurrentThreadName(name_.c_str());
+  if (loop) {
     loop->Run();
-  } catch (...) {
-    // A loop thread must never take the process down; Run() only throws on
-    // programming errors, and those are reported by the owning thread.
   }
 }
 
@@ -60,19 +74,22 @@ void LoopThread::Stop() {
 }
 
 void LoopThread::Join() {
-  if (!thread_.joinable()) {
-    return;
-  }
-  if (thread_.get_id() == std::this_thread::get_id()) {
-    // Called from the loop thread itself (e.g. inside a task): detach instead of
-    // dead-locking on ourselves. The destructor path never hits this because it
-    // runs on the owner thread.
+  if (!started_) {
     return;
   }
 
-  thread_.join();
+  const uv_thread_t self = uv_thread_self();
+  if (uv_thread_equal(&thread_, &self) != 0) {
+    // Called from the loop thread itself (e.g. inside a task): joining ourselves
+    // would dead-lock. The destructor path never hits this because it runs on the
+    // owner thread.
+    return;
+  }
+
+  uv_thread_join(&thread_);
 
   std::lock_guard<std::mutex> lock(mutex_);
+  started_ = false;
   loop_ptr_.store(nullptr, std::memory_order_release);
   loop_.reset();  // destroyed here, after the loop thread finished
 }

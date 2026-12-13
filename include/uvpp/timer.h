@@ -20,16 +20,17 @@ class Timer : public Handle {
  public:
   using Callback = std::function<void()>;
 
-  explicit Timer(Loop* loop);
+  /// Returns null and writes the negative libuv code to |error| on failure.
+  static std::shared_ptr<Timer> Create(Loop* loop, int* error = nullptr);
 
-  /// One-shot timer.
-  void Start(std::chrono::milliseconds delay, Callback callback);
+  /// One-shot timer. Returns 0 or a negative libuv code.
+  int Start(std::chrono::milliseconds delay, Callback callback);
   /// Repeating timer; |repeat| == 0 means "repeat once" - use Start(delay, cb).
-  void Start(std::chrono::milliseconds delay, std::chrono::milliseconds repeat, Callback callback);
+  int Start(std::chrono::milliseconds delay, std::chrono::milliseconds repeat, Callback callback);
 
   void Stop();
   /// Restarts with the timeout/repeat the timer was started with.
-  void Again();
+  int Again();
   /// Changes the repeat interval used by Again().
   void SetRepeat(std::chrono::milliseconds repeat);
 
@@ -41,6 +42,8 @@ class Timer : public Handle {
   void SetSelfClosing(bool self_closing) noexcept;
 
  private:
+  Timer(Loop* loop, int* error) noexcept;
+
   static void OnTimer(uv_timer_t* handle);
 };
 

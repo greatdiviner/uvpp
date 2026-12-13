@@ -4,7 +4,7 @@
 
 ## 1. 目标与不变量
 
-设计目标只有两条：**接口是 C++ 的**（RAII + `shared_ptr` + 异常，不需要用户记住 `uv_close` 和 `h->data`），**语义是 libuv 的**（不重新发明调度，不掩盖线程规则）。
+设计目标只有三条：**接口是 C++ 的**（RAII + `shared_ptr`，不需要用户记住 `uv_close` 和 `h->data`），**错误是 C 的**（只有 `int` 错误码，库内不用 C++ 异常），**语义是 libuv 的**（不重新发明调度，不掩盖线程规则）。
 
 由此推出四条不变量，代码里所有看似绕的地方都在维护它们：
 
@@ -187,24 +187,49 @@ while (state == kRunning) { uv_run(UV_RUN_DEFAULT); if (!uv_loop_alive) break; }
 
 ## 10. 平台差异与取舍
 
-- **`uv_poll`**：Windows 只支持 socket，所以 `Poll::FromFd()` 在 Windows 抛 `Error`，`FromSocket()` 全平台可用。想统一体验就永远用 socket。
-- **`uv_signal`**：Windows 只有 `SIGINT`/`SIGBREAK` 会真正投递。libuv 对 `SIGUSR1`（=10）这类非法值只做 `signum <= 0 || >= NSIG` 的范围检查，会"注册成功但永不触发"——uvpp 在 Windows 上主动抛 `Error(UV_ENOSYS)`，避免用户等一个不会来的事件。
+- **`uv_poll`**：Windows 只支持 socket，所以 `Poll::FromFd()` 在 Windows 直接返回 `nullptr` + `UV_ENOSYS`，`FromSocket()` 全平台可用。想统一体验就永远用 socket。
+- **`uv_signal`**：Windows 只有 `SIGINT`/`SIGBREAK` 会真正投递。libuv 对 `SIGUSR1`（=10）这类非法值只做 `signum <= 0 || >= NSIG` 的范围检查，会"注册成功但永不触发"——uvpp 在 Windows 上主动返回 `UV_ENOSYS`，避免用户等一个不会来的事件。
 - **`uv_work_t` 不是 handle**：没有 close 回调、不能 `uv_close`。`Work` 因此不继承 `Handle`，改用独立的 `Work::State`（`refs = 2`：wrapper + 请求），after 回调里释放请求侧引用。这也让"Work 对象先死、任务后完成"成为合法用法（`work.survives_work_object_destruction`）。
 - **iOS/Android**：都是"库能编，运行要贴平台"，所以 uvpp 不做 `ALooper`/`BGTaskScheduler` 集成，只在文档里说明 loop 必须跑在自己拥有的线程上。
 - **DNS 后端**：Windows 走 `GetAddrInfoExW`、Apple 走 `CFHost`、Linux/Android 只能是线程池（§9）。这条差异不像 `uv_poll` 那样能在编译期报错，所以用 `Resolver::kind()` 暴露出来，让调用方自己决定要不要在 Linux 上换方案。
 
 ## 11. 能力边界与可扩展方向
 
-libuv 还有一大批原语 uvpp 没有包：`uv_fs_*`（异步文件 IO）、`uv_tcp_t`/`uv_udp_t`/`uv_pipe_t`（流式套接字与管道）、`uv_getnameinfo`（反向解析，`uv_getaddrinfo` 已由 §9 的 DNS 模块接管）、`uv_spawn`（子进程 + 管道 stdio）、`uv_tty`（终端）、`uv_fs_event`/`uv_fs_poll`（文件变更）、`uv_udp` 组播、`uv_random`、`uv_os_*`（环境变量/主机名/网卡）、`uv_thread`/`uv_rwlock`/`uv_sem`（跨线程同步原语）、`uv_key_t`（线程局部）、`uv_metrics`（loop 计量）。
+已封装的：`uv_loop`、`uv_async`、`uv_timer`、`uv_poll`、`uv_signal`、`uv_idle`/`prepare`/`check`、`uv_queue_work`、`uv_tcp`、`uv_udp`、`uv_getaddrinfo`（Windows/Apple 上是系统异步解析）。
+
+libuv 还有一批原语 uvpp 没有包：`uv_fs_*`（异步文件 IO）、`uv_pipe_t`（管道/Unix domain socket）、`uv_getnameinfo`（反向解析）、`uv_spawn`（子进程 + 管道 stdio）、`uv_tty`（终端）、`uv_fs_event`/`uv_fs_poll`（文件变更）、`uv_udp` 组播加入/退出、`uv_random`、`uv_os_*`（环境变量/主机名/网卡）、`uv_thread`/`uv_rwlock`/`uv_sem`（跨线程同步原语）、`uv_key_t`（线程局部）、`uv_metrics`（loop 计量）。
 
 其中 `uv_fs_*` 值得单独说：它是**请求型 API**（和 `uv_work` 一样没有 close 回调），语义是"提交到线程池、回调回 loop 线程"，天然适合套 §8 里 `Work` 的 `State` 模式，加一层 `Fs::ReadFile(path, cb)` 之类的封装成本不高。真正的坑不在封装，而在**它是线程池实现的**：默认 4 个线程，大文件吞吐受限于池大小（`UV_THREADPOOL_SIZE`），且和 `uv_getaddrinfo`、`uv_work` 抢同一批线程——所以"异步文件读写"能给的是"不阻塞 loop"，不是"高吞吐 IO"。要吞吐得上 `io_uring`/`kqueue`/`IOCP` 的专用方案。
 
 按收益/成本排序，后续扩展的建议是：
 
-1. **流抽象**（`Stream` 基类 + `Tcp`/`Pipe` 读写、`connect`、`listen`、backpressure 用 `uv_read_start/stop`）：这是 libuv 最有价值的部分，也是 uvpp 现在最明显的缺口；封装重点是"读回调里必须能把 `shared_ptr` 续命"和"写队列 + `uv_write` 的 buffer 生命周期"。
-2. **`uv_fs` 的薄封装**（建议做成可选模块 `uvpp_fs`）：只包常用项（read/write/open/close/stat/mkdir/unlink/rename/scandir），统一 `callback(Error, result)`；注意它会和 DNS/`Work` 抢同一批线程池线程。
+1. **`uv_fs` 的薄封装**（建议做成可选模块 `uvpp_fs`）：只包常用项（read/write/open/close/stat/mkdir/unlink/rename/scandir），统一 `callback(int status, ...)`；注意它会和 DNS/`Work` 抢同一批线程池线程，且 `uv_fs_*` 的 callback 里拿到的 `uv_fs_t` 必须 `uv_fs_req_cleanup`。
+2. **`Pipe`**（复用 §13 的 stream 骨架：`uv_pipe_t` 与 `uv_tcp_t` 的读写路径完全相同，只差 `open`/`bind`/`listen`），Unix domain socket 和 stdio 管道都靠它。
 3. **`uv_getnameinfo` 反向解析 + `uv_spawn`**：前者可以并进 §9 的 `Resolver`（`Reverse()`），后者是"写工具"的刚需。
 4. **Promises/coroutine 外观**（`co_await loop->Await(...)`）：纯增值，等 1、2 稳定后再做，否则会锁死 API 形状。
 5. **代价高、收益低的**：`uv_fs_event`（平台差异极大：inotify/FSEvents/RDCW，且语义不一致）、`uv_tty`（终端能力弱，Windows 上更弱）、`uv_thread` 系列（C++ 标准库已经够用，包了只是增加不一致）。
 
-uvpp 当前选择"不做"而不是"做一半"，是因为 `uv_poll` + `uv_work` + `uv_timer` + `Resolver` 已经能覆盖"事件循环骨架 + 网络客户端第一步"，剩下的按需增量添加不会破坏已有 API。
+## 12. 没有异常：错误码契约怎么落到 API 形状上
+
+"不用 C++ 异常"不是把 `throw` 换成 `return -1`，它改变了三件事：
+
+1. **构造函数不能失败**。`uv_timer_init` / `uv_loop_init` 都会返回错误码，而构造函数无法把它们交出去。uvpp 的做法是：所有句柄的构造函数改成私有的 `T(Loop*, int* error) noexcept`，对外只留 `static std::shared_ptr<T> Create(Loop*, ..., int* error = nullptr)`。构造失败时构造函数调用 `Handle::AbortInit()`——把 core 的 wrapper 引用放掉、必要时 `uv_close`，于是对象退化成"空壳"（`core() == nullptr`），`Create` 看到空壳就返回 `nullptr` 并把错误码留在 `error` 里。工厂里用 `new T(...)` 而不是 `std::make_shared`，因为 `make_shared` 无法访问私有构造函数。
+2. **返回值要能同时表达"成功"和"结果"**。规则很简单：`0` 成功、负值 = libuv 错误码；需要返回对象的地方返回 `shared_ptr`/`int`（如 `Tcp::TryWrite` 返回已写字节数，`UV_EAGAIN` 表示写不动），需要返回多个值的地方用出参（`Endpoint*`、`int* error`）。
+3. **回调签名不许抛**。用户回调一旦抛异常，异常会穿过 libuv 的 C 栈（`uv_run` 的帧）——那是未定义行为，不是"能兜住"。uvpp 的选择是**不去 catch**：库内没有 `try/catch`（`LoopThread` 改用 `uv_thread_create`，连 `std::thread` 的 `system_error` 都不给它机会），并且把这条约束写进每个回调类型的注释。库目标默认加 `-fno-exceptions` / `/EHs-c-`（`UVPP_NO_EXCEPTIONS=ON`），让"偷偷 `throw`"直接编译失败。
+
+顺带的好处：`LoopThread` 不再需要 `std::thread`（`uv_thread_create`/`uv_thread_join`/`uv_thread_equal` 是纯 C，失败只返回错误码），`Loop::Create`、`Resolver::Create` 也能如实报告 `uv_loop_init` 的失败，而不是在构造期把程序打断。
+
+## 13. TCP / UDP：两个角色、两套 request 生命周期
+
+**角色划分**直接映射 libuv：
+
+| 角色 | TCP | UDP |
+| --- | --- | --- |
+| 服务端 | `Bind` → `Listen(backlog, cb)`，`uv_accept` 出来的连接以 `shared_ptr<Tcp>` 交给回调 | `Bind` → `RecvStart(cb)`，用 `SendTo(from)` 回到对端 |
+| 客户端 | `Create` → `Connect(endpoint, cb)` → `ReadStart` / `Write` | `Connect(endpoint)` → `Send` / `RecvStart`（首个 `Send` 自动分配本地端口） |
+
+**accept 的语义**：libuv 要求 `uv_accept` 必须在 `uv_connection_cb` 里对一个新的 client handle 调用，所以 uvpp 在回调内部 `Tcp::Create` 一个新句柄再 accept，成功才把 `shared_ptr` 交给用户；失败则 `Close()` 掉并回调 `(status, nullptr)`。**回调不是最后一个 owner**：把 `connection` 捕获进它自己的回调会形成环（core → `on_read` → `shared_ptr<Tcp>` → …），正确做法是服务端自己用容器持有会话（示例和测试都这么写）。
+
+**请求的生命周期**：`uv_write_t` / `uv_shutdown_t` / `uv_udp_send_t` 都不是 handle，不能 `uv_close`，而且 libuv 只保证"buffers 在回调前有效"。因此每次写都 `new` 一个请求结构（`uv_xxx_t` 必须是第一个成员，回调里用 `reinterpret_cast` 还原），里面放 `std::string` 拷贝 + 回调；`uv_write` 返回错误时立刻 `delete`，否则等回调里释放。关闭句柄时 libuv 会以 `UV_ECANCELED` 回调未完成的请求，所以这条路径不会泄漏。
+
+**读缓冲**：每个连接/套接字持有一块 `std::vector<char>`（TCP 默认 16 KiB，UDP 默认 64 KiB），在 `alloc_cb` 里复用，并把 `string_view` 交给回调——只在本次回调内有效。省掉了"每次 read 都 malloc/free"，代价是"回调里不能保存 `string_view`"，这一点写在 `ReadCallback` / `RecvCallback` 的注释里。UDP 的 `UV_UDP_PARTIAL` 映射成 `UV_EMSGSIZE`，让"数据被截断"和"完整收到"在错误码上可区分。

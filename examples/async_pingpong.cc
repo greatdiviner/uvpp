@@ -22,12 +22,16 @@ int main() {
   std::shared_ptr<uvpp::Async> async;
   loop_thread.RunInLoopSync([&]() {
     // The callback runs on the loop thread; the producer does not.
-    async = std::make_shared<uvpp::Async>(loop_thread.loop(), [&]() {
+    int rc = 0;
+    async = uvpp::Async::Create(loop_thread.loop(), [&]() {
       const int value = handled.fetch_add(1) + 1;
       if (value % 100 == 0) {
         std::printf("loop handled %d notifications\n", value);
       }
-    });
+    }, &rc);
+    if (!async) {
+      std::printf("Async::Create failed: %s\n", uvpp::StrError(rc).c_str());
+    }
   });
 
   // A producer thread hammering the loop. Sends are coalesced, so the loop will

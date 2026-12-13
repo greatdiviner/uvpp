@@ -80,6 +80,12 @@ class Handle : public std::enable_shared_from_this<Handle> {
   /// Called by detail::FinishClose() and by the loop teardown.
   void DetachCore() noexcept;
 
+  /// Called by a derived constructor when the underlying uv_xxx_init() failed.
+  /// Closes the (node-less or half-initialised) core and leaves the wrapper
+  /// empty, so the object is inert and `core() == nullptr`. There are no
+  /// exceptions in uvpp: every factory returns null plus an error code instead.
+  void AbortInit() noexcept;
+
  private:
   friend void detail::FinishClose(uv_handle_t* node);
   friend class Loop;  // closes and detaches handles during loop teardown

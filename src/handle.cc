@@ -31,6 +31,10 @@ const char* HandleTypeName(HandleType type) noexcept {
       return "check";
     case HandleType::kWork:
       return "work";
+    case HandleType::kTcp:
+      return "tcp";
+    case HandleType::kUdp:
+      return "udp";
     case HandleType::kInternal:
       return "internal";
   }
@@ -210,6 +214,23 @@ void Handle::DetachCore() noexcept {
   // freed memory.
   Handle* self = this;
   core->owner.compare_exchange_strong(self, nullptr, std::memory_order_acq_rel);
+  core->Release();
+}
+
+void Handle::AbortInit() noexcept {
+  HandleCore* core = core_.exchange(nullptr, std::memory_order_acq_rel);
+  if (core == nullptr) {
+    return;
+  }
+  Handle* self = this;
+  core->owner.compare_exchange_strong(self, nullptr, std::memory_order_acq_rel);
+
+  // Never published (a failed timer still returns UV_EINVAL before the handle is
+  // registered), but be defensive: if the node got attached, close it properly
+  // instead of leaking it.
+  if (core->node != nullptr) {
+    detail::CloseCore(core);
+  }
   core->Release();
 }
 

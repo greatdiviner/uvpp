@@ -22,58 +22,94 @@ struct SignalCore : HandleCore {
 // control handler can only ever deliver SIGINT and SIGBREAK - anything else
 // would register a watcher that never fires. Reject it up front instead of
 // letting the user wait for an event that cannot happen.
-void ValidateSignal(int signum) {
+int ValidateSignal(int signum) {
   if (signum <= 0) {
-    detail::ThrowInvalid("uvpp: uv_signal_start", "signal number must be positive");
+    return UV_EINVAL;
   }
 #if defined(_WIN32)
   if (signum != SIGINT && signum != SIGBREAK) {
-    detail::ThrowIfError(UV_ENOSYS, "uvpp: unsupported signal on Windows (SIGINT/SIGBREAK only)");
+    return UV_ENOSYS;
   }
 #endif
   // On POSIX libuv validates the range itself and reports UV_EINVAL.
+  return 0;
 }
 
 }  // namespace
 
-Signal::Signal(Loop* loop, int signum, Callback callback, bool oneshot)
+std::shared_ptr<Signal> Signal::Create(Loop* loop, int signum, Callback callback, bool oneshot,
+                                       int* error) {
+  detail::StoreError(error, 0);
+  if (loop == nullptr) {
+    detail::StoreError(error, UV_EINVAL);
+    return nullptr;
+  }
+  if (const int invalid = ValidateSignal(signum); invalid < 0) {
+    detail::StoreError(error, invalid);
+    return nullptr;
+  }
+
+  int rc = 0;
+  std::shared_ptr<Signal> signal(new Signal(loop, signum, std::move(callback), &rc));
+  if (signal->core() == nullptr) {
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+
+  rc = oneshot ? signal->StartOnce(signum) : signal->Start(signum);
+  if (rc < 0) {
+    signal->Close();
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+
+  return signal;
+}
+
+Signal::Signal(Loop* loop, int signum, Callback callback, int* error) noexcept
     : Handle(loop, HandleType::kSignal, new SignalCore()), signum_(signum) {
   auto* core = core_as<SignalCore>();
-  detail::ThrowIfError(uv_signal_init(loop->raw(), &core->signal), "uv_signal_init");
+
+  const int rc = uv_signal_init(loop->raw(), &core->signal);
+  if (rc < 0) {
+    detail::StoreError(error, rc);
+    AbortInit();
+    return;
+  }
   detail::AttachNode(core, reinterpret_cast<uv_handle_t*>(&core->signal));
 
-  {
-    std::lock_guard<std::mutex> lock(core->mutex);
-    core->callback = std::move(callback);
-  }
-
-  if (oneshot) {
-    StartOnce(signum);
-  } else {
-    Start(signum);
-  }
+  std::lock_guard<std::mutex> lock(core->mutex);
+  core->callback = std::move(callback);
 }
 
-void Signal::Start(int signum) {
+int Signal::Start(int signum) {
   auto* core = core_as<SignalCore>();
   if (core == nullptr) {
-    return;
+    return UV_EBADF;
   }
-  ValidateSignal(signum);
+  if (const int invalid = ValidateSignal(signum); invalid < 0) {
+    return invalid;
+  }
   const int result = uv_signal_start(&core->signal, &Signal::OnSignal, signum);
-  detail::ThrowIfError(result, "uv_signal_start");
-  signum_ = signum;
+  if (result == 0) {
+    signum_ = signum;
+  }
+  return result;
 }
 
-void Signal::StartOnce(int signum) {
+int Signal::StartOnce(int signum) {
   auto* core = core_as<SignalCore>();
   if (core == nullptr) {
-    return;
+    return UV_EBADF;
   }
-  ValidateSignal(signum);
+  if (const int invalid = ValidateSignal(signum); invalid < 0) {
+    return invalid;
+  }
   const int result = uv_signal_start_oneshot(&core->signal, &Signal::OnSignal, signum);
-  detail::ThrowIfError(result, "uv_signal_start_oneshot");
-  signum_ = signum;
+  if (result == 0) {
+    signum_ = signum;
+  }
+  return result;
 }
 
 void Signal::Stop() {

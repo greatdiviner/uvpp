@@ -20,11 +20,15 @@ class Idle : public Handle {
  public:
   using Callback = std::function<void()>;
 
-  Idle(Loop* loop, Callback callback);
-  void Start(Callback callback);
+  /// Creates and starts the handle; null + |error| on failure.
+  static std::shared_ptr<Idle> Create(Loop* loop, Callback callback, int* error = nullptr);
+
+  int Start(Callback callback);
   void Stop();
 
  private:
+  Idle(Loop* loop, int* error) noexcept;
+
   static void OnIdle(uv_idle_t* handle);
 };
 
@@ -33,11 +37,14 @@ class Prepare : public Handle {
  public:
   using Callback = std::function<void()>;
 
-  Prepare(Loop* loop, Callback callback);
-  void Start(Callback callback);
+  static std::shared_ptr<Prepare> Create(Loop* loop, Callback callback, int* error = nullptr);
+
+  int Start(Callback callback);
   void Stop();
 
  private:
+  Prepare(Loop* loop, int* error) noexcept;
+
   static void OnPrepare(uv_prepare_t* handle);
 };
 
@@ -47,11 +54,14 @@ class Check : public Handle {
  public:
   using Callback = std::function<void()>;
 
-  Check(Loop* loop, Callback callback);
-  void Start(Callback callback);
+  static std::shared_ptr<Check> Create(Loop* loop, Callback callback, int* error = nullptr);
+
+  int Start(Callback callback);
   void Stop();
 
  private:
+  Check(Loop* loop, int* error) noexcept;
+
   static void OnCheck(uv_check_t* handle);
 };
 

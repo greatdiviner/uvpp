@@ -15,7 +15,7 @@ set(CMAKE_SYSTEM_PROCESSOR arm64)
 set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "iOS architecture")
 set(CMAKE_OSX_SYSROOT "iphoneos" CACHE STRING "iOS SDK")
 if(NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
-  set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "iOS deployment target")
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "iOS deployment target")
 endif()
 
 # uvpp is a library: nothing to sign, and code signing requires a provisioning

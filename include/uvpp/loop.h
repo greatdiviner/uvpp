@@ -23,6 +23,8 @@ class Idle;
 class Prepare;
 class Check;
 class Resolver;
+class Tcp;
+class Udp;
 
 namespace detail {
 class LoopChild;
@@ -55,13 +57,14 @@ class Loop {
     std::size_t max_pending_tasks = 1u << 20;
   };
 
-  explicit Loop(Options options = {});
   ~Loop();
 
   Loop(const Loop&) = delete;
   Loop& operator=(const Loop&) = delete;
 
-  static std::shared_ptr<Loop> Create(Options options = {});
+  /// Creates a loop. Returns null when uv_loop_init()/uv_async_init() failed, in
+  /// which case |error| holds the negative libuv code. There are no exceptions.
+  static std::shared_ptr<Loop> Create(Options options = {}, int* error = nullptr);
 
   /// Loop currently running on the calling thread, or null.
   static Loop* Current() noexcept;
@@ -108,30 +111,38 @@ class Loop {
 
   // --- convenience factories -------------------------------------------------
   // Handles must be created on the loop thread (or before the loop runs).
+  // Every factory returns null and writes the negative libuv code to |error|
+  // when the handle could not be created.
 
-  std::shared_ptr<Async> MakeAsync(std::function<void()> callback);
+  std::shared_ptr<Async> MakeAsync(std::function<void()> callback, int* error = nullptr);
+
+  std::shared_ptr<Timer> MakeTimer(int* error = nullptr);
 
   /// One-shot timer; closes itself after firing.
-  std::shared_ptr<Timer> RunAfter(std::chrono::milliseconds delay, std::function<void()> callback);
+  std::shared_ptr<Timer> RunAfter(std::chrono::milliseconds delay, std::function<void()> callback,
+                                  int* error = nullptr);
   /// Repeating timer; stays alive until the returned pointer is released.
-  std::shared_ptr<Timer> RunEvery(std::chrono::milliseconds interval, std::function<void()> callback);
+  std::shared_ptr<Timer> RunEvery(std::chrono::milliseconds interval, std::function<void()> callback,
+                                  int* error = nullptr);
 
-  std::shared_ptr<Poll> MakePoll(int fd, unsigned events,
-                                 std::function<void(int, unsigned)> callback);
-  std::shared_ptr<Signal> MakeSignal(int signum, std::function<void(int)> callback,
-                                     bool oneshot = false);
-  std::shared_ptr<Idle> MakeIdle(std::function<void()> callback);
-  std::shared_ptr<Prepare> MakePrepare(std::function<void()> callback);
-  std::shared_ptr<Check> MakeCheck(std::function<void()> callback);
+  std::shared_ptr<Poll> MakePoll(int fd, unsigned events, std::function<void(int, unsigned)> callback,
+                                 int* error = nullptr);
+  std::shared_ptr<Signal> MakeSignal(int signum, std::function<void(int)> callback, bool oneshot = false,
+                                     int* error = nullptr);
+  std::shared_ptr<Idle> MakeIdle(std::function<void()> callback, int* error = nullptr);
+  std::shared_ptr<Prepare> MakePrepare(std::function<void()> callback, int* error = nullptr);
+  std::shared_ptr<Check> MakeCheck(std::function<void()> callback, int* error = nullptr);
 
 #if defined(UVPP_HAS_DNS)
   /// Asynchronous DNS resolver bound to this loop (see uvpp/resolve.h).
   /// Only available when the library was built with -DUVPP_DNS=ON (default).
-  std::shared_ptr<Resolver> MakeResolver();
+  std::shared_ptr<Resolver> MakeResolver(int* error = nullptr);
 #endif
 
  private:
   struct Impl;
+
+  explicit Loop(Options options, int* error);
 
   /// Loop-bound objects that are not libuv handles (so uv_walk() cannot find
   /// them) and therefore have to be stopped before the loop is torn down.

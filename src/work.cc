@@ -30,7 +30,7 @@ struct Work::State {
   }
 };
 
-Work::Work(Loop* loop, WorkFn work, AfterFn after) {
+Work::Work(Loop* loop, WorkFn work, AfterFn after, int* error) noexcept {
   state_ = new State();
   state_->fn = std::move(work);
   state_->after = std::move(after);
@@ -41,7 +41,7 @@ Work::Work(Loop* loop, WorkFn work, AfterFn after) {
     state_->Release();
     state_->Release();
     state_ = nullptr;
-    detail::ThrowIfError(result, "uv_queue_work");
+    detail::StoreError(error, result);
   }
 }
 
@@ -52,15 +52,24 @@ Work::~Work() {
   }
 }
 
-std::shared_ptr<Work> Work::Submit(Loop* loop, WorkFn work, AfterFn after) {
-  return std::make_shared<Work>(loop, std::move(work), std::move(after));
+std::shared_ptr<Work> Work::Submit(Loop* loop, WorkFn work, AfterFn after, int* error) {
+  detail::StoreError(error, 0);
+  if (loop == nullptr) {
+    detail::StoreError(error, UV_EINVAL);
+    return nullptr;
+  }
+  std::shared_ptr<Work> request(new Work(loop, std::move(work), std::move(after), error));
+  if (request->state_ == nullptr) {
+    return nullptr;
+  }
+  return request;
 }
 
-bool Work::Cancel() {
+int Work::Cancel() {
   if (state_ == nullptr) {
-    return false;
+    return UV_EBADF;
   }
-  return uv_cancel(reinterpret_cast<uv_req_t*>(&state_->work)) == 0;
+  return uv_cancel(reinterpret_cast<uv_req_t*>(&state_->work));
 }
 
 bool Work::IsDone() const noexcept {

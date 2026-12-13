@@ -32,6 +32,13 @@ jobs:
               -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
             build: cmake --build build --parallel
             test: ctest --test-dir build --output-on-failure
+          - name: linux-x64-gcc-ubuntu20
+            os: ubuntu-20.04
+            configure: >
+              cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+              -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
+            build: cmake --build build --parallel
+            test: ctest --test-dir build --output-on-failure
           - name: linux-x64-clang
             os: ubuntu-latest
             configure: >

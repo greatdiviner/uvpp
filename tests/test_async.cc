@@ -32,7 +32,7 @@ UVPP_TEST(async, wakes_the_loop_from_another_thread) {
   CHECK_TRUE(async != nullptr);
 
   for (int i = 0; i < 100; ++i) {
-    CHECK_TRUE(async->Send());
+    CHECK_EQ(async->Send(), 0);
   }
   main_thread_sent.store(true);
 
@@ -60,7 +60,7 @@ UVPP_TEST(async, callback_can_be_replaced) {
   CHECK_TRUE(thread.RunInLoopSync(
       [&]() { async->SetCallback([&]() { second.fetch_add(1); }); }));
 
-  CHECK_TRUE(async->Send());
+  CHECK_EQ(async->Send(), 0);
   CHECK_TRUE(WaitFor([&]() { return second.load() > 0; }, 3s));
   CHECK_EQ(first.load(), 0);
 
@@ -77,7 +77,7 @@ UVPP_TEST(async, send_after_close_is_rejected) {
   CHECK_TRUE(async != nullptr);
 
   CHECK_TRUE(async->CloseAndWait());
-  CHECK_FALSE(async->Send());
+  CHECK(async->Send() != 0);
   CHECK_FALSE(async->IsOpen());
 
   thread.Stop();

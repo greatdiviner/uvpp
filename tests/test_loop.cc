@@ -17,7 +17,7 @@ using uvpp_test::WaitFor;
 
 UVPP_TEST(loop, destroy_active_timer_before_the_loop_runs) {
   auto loop = Loop::Create();
-  auto timer = std::make_shared<Timer>(loop.get());
+  auto timer = Timer::Create(loop.get());
   timer->Start(50ms, []() {});
   // Destroying the only owner has to request the close even though the loop
   // never ran; the teardown of the loop finishes it.
@@ -165,7 +165,7 @@ UVPP_TEST(loop, manual_iteration_without_a_thread) {
   CHECK_FALSE(loop->IsLoopThread());
 
   std::atomic<int> hits{0};
-  auto timer = std::make_shared<Timer>(loop.get());
+  auto timer = Timer::Create(loop.get());
   timer->Start(5ms, [&]() { hits.fetch_add(1, std::memory_order_relaxed); });
 
   const auto deadline = std::chrono::steady_clock::now() + 5s;

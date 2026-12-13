@@ -1,26 +1,41 @@
 # uvpp
 
-把 libuv 封装成 C++17 的 RAII / 智能指针接口：句柄由 `std::shared_ptr` 拥有，析构即关闭，跨线程用 `uv_async` 唤醒，loop 与线程解耦，全部错误走异常。
+把 libuv 封装成 C++17 的 RAII / 智能指针接口：句柄由 `std::shared_ptr` 拥有，析构即关闭，跨线程用 `uv_async` 唤醒，loop 与线程解耦，**全部错误走错误码，库内不使用 C++ 异常**。
 
 - libuv 版本：**v1.53.0**（CMake 默认值，可通过 `UVPP_LIBUV_TAG` 改）
-- 语言 / 编译期：C++17，无第三方依赖（除 libuv 本身）
-- 已实测：Windows 10/11 x64 + MSVC 14.44（Debug / Release，44 个单测全绿）
+- 语言 / 编译期：C++17，无第三方依赖（除 libuv 本身）；库目标默认以 `-fno-exceptions` / `/EHs-c-` 编译
+- 已实测：Windows 10/11 x64 + MSVC 14.44（Debug / Release，54 个单测全绿）
 - 已具备构建支持：macOS arm64、Linux x86_64、Android arm64-v8a、iOS arm64（交叉编译默认关测试，需对应 SDK/NDK 实机验证）
+
+## 错误处理：只有错误码
+
+```cpp
+int rc = 0;
+auto tcp = uvpp::Tcp::Create(loop, &rc);       // 失败返回 nullptr，原因在 rc
+if (!tcp) { fprintf(stderr, "%s\n", uvpp::StrError(rc).c_str()); return rc; }
+
+rc = tcp->Connect(addr, [](int status) {});    // 0 成功，负值是 libuv 的 UV_E*
+if (rc < 0) { /* ... */ }
+```
+
+约定：`0` 成功，负值 = libuv 负错误码（`UV_ECONNREFUSED` 等）；所有可能失败的调用返回 `int`，所有工厂是 `static Create(..., int* error = nullptr)`。没有 `try`、没有 `throw`、没有 `std::error_code`。
 
 ## 能力一览
 
 | uvpp 类型 | libuv 原语 | 用途 | 线程约束 |
 | --- | --- | --- | --- |
 | `Loop` | `uv_loop_t` | 单线程事件循环 + 线程安全任务队列 | 创建/运行/销毁在同一线程；`Stop/Post/RunInLoopSync` 任意线程 |
-| `LoopThread` | — | 自带线程的事件循环，`MakeOnLoop<T>()` 在 loop 线程建句柄 | 任意线程调用 |
+| `LoopThread` | `uv_thread_t` | 自带线程的事件循环，`MakeOnLoop<T>()` 在 loop 线程建句柄 | 任意线程调用 |
 | `Async` | `uv_async_t` | 跨线程唤醒 / 投递（libuv 唯一线程安全的句柄） | `Send()` 任意线程 |
 | `Timer` | `uv_timer_t` | 一次性 / 重复定时器，`Again()`、`SetSelfClosing()` | 启动/停止在 loop 线程 |
 | `Poll` | `uv_poll_t` | fd / socket 可读可写、断开、优先级 | 启动/停止在 loop 线程 |
 | `Signal` | `uv_signal_t` | 进程信号 → 回调，支持 oneshot | 启动/停止在 loop 线程 |
 | `Idle` / `Prepare` / `Check` | `uv_idle_t` 等 | 每次迭代的三个钩子（Prepare/Check 可夹住 poll 测耗时） | 同上 |
 | `Work` | `uv_queue_work` | 线程池跑阻塞任务，回调回 loop 线程 | `Submit()` 任意线程 |
+| `Tcp` | `uv_tcp_t` | **客户端**（`Connect`）与**服务端**（`Bind`+`Listen`+accept 回调），`ReadStart/Write/TryWrite/Shutdown/SetNoDelay/SetKeepAlive` | loop 线程（`Close()` 除外） |
+| `Udp` | `uv_udp_t` | **服务端**（`Bind`+`RecvStart`+`SendTo`）与**客户端**（`Connect`+`Send`+`RecvStart`），广播/TTL/组播选项 | 同上 |
+| `Endpoint` | — | IPv4/IPv6 地址值类型，`Parse/ToString/Local/Remote` | 无约束 |
 | `Resolver` / `ResolveRequest` | `GetAddrInfoExW` / `CFHost` / `uv_getaddrinfo` | 异步域名解析，返回值是 `Address` 而非 `addrinfo*` | `Resolve()` 任意线程，回调在 loop 线程 |
-| `Error` | — | `uvpp::Error : std::runtime_error`，带 `code()` / `ToErrorCode()` | — |
 
 设计取舍与参考实现缺陷逐条分析见 [docs/DESIGN.md](docs/DESIGN.md)。
 
@@ -52,12 +67,13 @@ libuv 来源由 `UVPP_LIBUV_PROVIDER` 决定：`auto`（默认，有 `third_part
 
 int main() {
   uvpp::LoopThread thread("worker");
-  thread.Start();
+  int rc = thread.Start();
+  if (rc < 0) { std::printf("start: %s\n", uvpp::StrError(rc).c_str()); return 1; }
 
   // 句柄必须在 loop 线程创建：MakeOnLoop 帮你 marshalling 过去。
-  auto timer = thread.MakeOnLoop<uvpp::Timer>(thread.loop());
+  auto timer = thread.MakeOnLoop<uvpp::Timer>(&rc);
   thread.RunInLoopSync([&] {
-    timer->Start(std::chrono::milliseconds(100), [] { std::puts("tick"); });
+    rc = timer->Start(std::chrono::milliseconds(100), [] { std::puts("tick"); });
   });
 
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -66,7 +82,27 @@ int main() {
 }
 ```
 
-`Loop::RunAfter / RunEvery / MakeAsync / MakePoll / MakeSignal / MakeResolver` 是不用自己 `make_shared` 的便捷工厂；一次性定时器可以直接 `loop->RunAfter(1s, cb)`。
+`Loop::RunAfter / RunEvery / MakeAsync / MakePoll / MakeSignal / MakeTcp / MakeResolver` 是不用自己 `Create` 的便捷工厂；一次性定时器可以直接 `loop->RunAfter(1s, cb)`。
+
+## TCP 与 UDP：客户端 + 服务端
+
+```cpp
+// 服务端
+auto server = uvpp::Tcp::Create(loop, &rc);
+rc = server->Bind(uvpp::Endpoint::AnyIpv4(8080));
+rc = server->Listen(128, [&sessions](int status, std::shared_ptr<uvpp::Tcp> conn) {
+  if (status != 0 || !conn) return;
+  sessions.push_back(conn);          // 会话由你自己持有
+  conn->ReadStart([conn](int s, std::string_view data) { if (s == 0) conn->Write(data); });
+});
+
+// 客户端
+auto client = uvpp::Tcp::Create(loop, &rc);
+rc = client->Connect(uvpp::Endpoint::Parse("127.0.0.1:8080", 0, &addr), [](int status) { ... });
+client->Write("hello");
+```
+
+UDP 两个角色同理：服务端 `Bind` + `RecvStart` + `SendTo(from)`，客户端 `Connect` + `Send` + `RecvStart`（第一个 `Send` 自动分配本地端口）。
 
 ## 异步 DNS 解析
 
@@ -128,19 +164,19 @@ libuv 的硬约束：**一个 loop 只能被一个线程驱动；`uv_close`、`u
 
 ## 平台支持
 
-| 平台 | 状态 | 构建命令 |
-| --- | --- | --- |
-| Windows x64 (MSVC) | 已编译 + 44 单测通过（DNS 走 `GetAddrInfoExW`） | `cmake -S . -B build -G "Visual Studio 17 2022" -A x64` 然后 `cmake --build build --config Release` |
-| macOS arm64 | 无本机验证，CI 覆盖（DNS 走 `CFHost`，已链 CFNetwork/CoreFoundation） | `cmake --preset macos-arm64 && cmake --build --preset macos-arm64` |
-| Linux x86_64 | 无本机验证，CI 覆盖（DNS 为线程池后端） | `cmake --preset linux-x64 && cmake --build --preset linux-x64` |
-| Android arm64-v8a | 工具链就绪，需 NDK 验证（DNS 为线程池后端） | `ANDROID_NDK=/path/to/ndk cmake --preset android-arm64 && cmake --build --preset android-arm64` |
-| iOS arm64 | 工具链就绪，需 Xcode 验证（DNS 走 `CFHost`） | `cmake --preset ios-arm64 && cmake --build --preset ios-arm64` |
+| 平台 | 最低版本 | 状态 | 构建命令 |
+| --- | --- | --- | --- |
+| Windows x64 (MSVC) | Windows 10 | 已编译 + 54 单测通过（Debug/Release，DNS 走 `GetAddrInfoExW`） | `cmake -S . -B build -G "Visual Studio 17 2022" -A x64` 然后 `cmake --build build --config Release` |
+| macOS arm64 | macOS 11 Big Sur (2020) | 无本机验证，CI 覆盖（DNS 走 `CFHost`，已链 CFNetwork/CoreFoundation） | `cmake --preset macos-arm64 && cmake --build --preset macos-arm64` |
+| Linux x86_64 | Ubuntu 20.04 LTS | CI 覆盖（DNS 为线程池后端） | `cmake --preset linux-x64 && cmake --build --preset linux-x64` |
+| Android arm64-v8a | Android 10 (API 29) | 工具链就绪，需 NDK 验证（DNS 为线程池后端） | `ANDROID_NDK=/path/to/ndk cmake --preset android-arm64 && cmake --build --preset android-arm64` |
+| iOS arm64 | iOS 14 (2020) | 工具链就绪，需 Xcode 验证（DNS 走 `CFHost`） | `cmake --preset ios-arm64 && cmake --build --preset ios-arm64` |
 
 平台差异（会在编译期或运行期明确报错，而不是静默失效）：
 
-- **Windows**：`uv_poll` 只支持 socket（用 `Poll::FromSocket`，`Poll::FromFd` 抛 `Error`）；`uv_signal` 只有 `SIGINT` / `SIGBREAK` 会被真正投递，注册其它信号抛 `Error(UV_ENOSYS)`。
+- **Windows**：`uv_poll` 只支持 socket（用 `Poll::FromSocket`；`Poll::FromFd` 返回 `nullptr` + `UV_ENOSYS`）；`uv_signal` 只有 `SIGINT` / `SIGBREAK` 会被真正投递，注册其它信号返回 `UV_ENOSYS`。
 - **POSIX**：`Poll::FromFd` 与 `FromSocket` 都能用（socket 走 `uv_poll_init_socket`）；信号全量可用。
-- **Android**：loop 跑在你自己创建的线程上，注意 JNI 线程附着与 `ALooper` 无关（libuv 用 epoll，不依赖 UI 线程）；建议 `ANDROID_PLATFORM=android-24` 起。
+- **Android**：loop 跑在你自己创建的线程上，注意 JNI 线程附着与 `ALooper` 无关（libuv 用 epoll，不依赖 UI 线程）；建议 `ANDROID_PLATFORM=android-29`（Android 10）起。
 - **iOS**：信号可用但应用挂起时会延迟；后台任务受系统限制，长连接/定时请结合 `BGTaskScheduler` 自行调度。
 - 交叉编译（Android/iOS）默认 `UVPP_BUILD_TESTS=OFF`：测试与示例是宿主可执行文件，跑不了。
 

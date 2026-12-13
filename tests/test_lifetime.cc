@@ -23,7 +23,7 @@ UVPP_TEST(lifetime, dropping_a_timer_without_close_is_safe) {
   std::vector<std::shared_ptr<Timer>> dropped;
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     for (int i = 0; i < 100; ++i) {
-      auto timer = std::make_shared<Timer>(thread.loop());
+      auto timer = Timer::Create(thread.loop());
       timer->Start(1ms, [&]() { fired.fetch_add(1, std::memory_order_relaxed); });
       // No Close(): the destructor has to request it.
       dropped.push_back(timer);
@@ -50,7 +50,7 @@ UVPP_TEST(lifetime, destroying_on_loop_thread_cancels_callback) {
 
   std::atomic<int> fired{0};
   CHECK_TRUE(thread.RunInLoopSync([&]() {
-    auto timer = std::make_shared<Timer>(thread.loop());
+    auto timer = Timer::Create(thread.loop());
     timer->Start(30ms, [&]() { fired.fetch_add(1, std::memory_order_relaxed); });
     // Destroyed on the loop thread: uv_close() can run right away, so the
     // pending timeout must never be delivered.
@@ -95,7 +95,7 @@ UVPP_TEST(lifetime, many_handles_create_and_destroy) {
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     timers.reserve(2000);
     for (int i = 0; i < 2000; ++i) {
-      auto timer = std::make_shared<Timer>(thread.loop());
+      auto timer = Timer::Create(thread.loop());
       timer->Start(50ms, []() {});
       timers.push_back(timer);
     }
@@ -149,7 +149,7 @@ UVPP_TEST(lifetime, handle_outlives_loop_and_is_destroyed_last) {
     thread.Start();
     async = thread.MakeOnLoop<Async>(thread.loop(), []() {});
     CHECK_TRUE(async != nullptr);
-    CHECK_TRUE(async->Send());
+    CHECK_EQ(async->Send(), 0);
     thread.Stop();
     thread.Join();
   }
@@ -166,9 +166,9 @@ UVPP_TEST(lifetime, rapid_create_close_cycles) {
   std::atomic<int> ticks{0};
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     for (int round = 0; round < 50; ++round) {
-      auto timer = std::make_shared<Timer>(thread.loop());
+      auto timer = Timer::Create(thread.loop());
       timer->Start(1ms, []() {});
-      auto async = std::make_shared<Async>(thread.loop(), []() {});
+      auto async = Async::Create(thread.loop(), []() {});
       async->Send();
       timer->Close();
       async->Close();

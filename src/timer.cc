@@ -27,24 +27,43 @@ uint64_t ToMillis(std::chrono::milliseconds duration) {
 
 }  // namespace
 
-Timer::Timer(Loop* loop) : Handle(loop, HandleType::kTimer, new TimerCore()) {
+std::shared_ptr<Timer> Timer::Create(Loop* loop, int* error) {
+  detail::StoreError(error, 0);
+  if (loop == nullptr) {
+    detail::StoreError(error, UV_EINVAL);
+    return nullptr;
+  }
+  std::shared_ptr<Timer> timer(new Timer(loop, error));
+  if (timer->core() == nullptr) {
+    return nullptr;
+  }
+  return timer;
+}
+
+Timer::Timer(Loop* loop, int* error) noexcept : Handle(loop, HandleType::kTimer, new TimerCore()) {
   auto* core = core_as<TimerCore>();
-  detail::ThrowIfError(uv_timer_init(loop->raw(), &core->timer), "uv_timer_init");
+
+  const int rc = uv_timer_init(loop->raw(), &core->timer);
+  if (rc < 0) {
+    detail::StoreError(error, rc);
+    AbortInit();
+    return;
+  }
   detail::AttachNode(core, reinterpret_cast<uv_handle_t*>(&core->timer));
 
   // uv_loop_init() zeroes the repeat value, but be explicit about it.
   uv_timer_set_repeat(&core->timer, 0);
 }
 
-void Timer::Start(std::chrono::milliseconds delay, Callback callback) {
-  Start(delay, std::chrono::milliseconds(0), std::move(callback));
+int Timer::Start(std::chrono::milliseconds delay, Callback callback) {
+  return Start(delay, std::chrono::milliseconds(0), std::move(callback));
 }
 
-void Timer::Start(std::chrono::milliseconds delay, std::chrono::milliseconds repeat_interval,
-                  Callback callback) {
+int Timer::Start(std::chrono::milliseconds delay, std::chrono::milliseconds repeat_interval,
+                 Callback callback) {
   auto* core = core_as<TimerCore>();
   if (core == nullptr) {
-    return;
+    return UV_EBADF;
   }
 
   {
@@ -52,9 +71,7 @@ void Timer::Start(std::chrono::milliseconds delay, std::chrono::milliseconds rep
     core->callback = std::move(callback);
   }
 
-  detail::ThrowIfError(
-      uv_timer_start(&core->timer, &Timer::OnTimer, ToMillis(delay), ToMillis(repeat_interval)),
-      "uv_timer_start");
+  return uv_timer_start(&core->timer, &Timer::OnTimer, ToMillis(delay), ToMillis(repeat_interval));
 }
 
 void Timer::Stop() {
@@ -65,12 +82,12 @@ void Timer::Stop() {
   uv_timer_stop(&core->timer);
 }
 
-void Timer::Again() {
+int Timer::Again() {
   auto* core = core_as<TimerCore>();
   if (core == nullptr) {
-    return;
+    return UV_EBADF;
   }
-  detail::ThrowIfError(uv_timer_again(&core->timer), "uv_timer_again");
+  return uv_timer_again(&core->timer);
 }
 
 void Timer::SetRepeat(std::chrono::milliseconds repeat_interval) {

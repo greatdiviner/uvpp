@@ -25,23 +25,48 @@ struct IdleCore : HandleCore {
 
 }  // namespace
 
-Idle::Idle(Loop* loop, Callback callback) : Handle(loop, HandleType::kIdle, new IdleCore()) {
-  auto* core = core_as<IdleCore>();
-  detail::ThrowIfError(uv_idle_init(loop->raw(), &core->idle), "uv_idle_init");
-  detail::AttachNode(core, reinterpret_cast<uv_handle_t*>(&core->idle));
-  Start(std::move(callback));
+std::shared_ptr<Idle> Idle::Create(Loop* loop, Callback callback, int* error) {
+  detail::StoreError(error, 0);
+  if (loop == nullptr) {
+    detail::StoreError(error, UV_EINVAL);
+    return nullptr;
+  }
+  int rc = 0;
+  std::shared_ptr<Idle> idle(new Idle(loop, &rc));
+  if (idle->core() == nullptr) {
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+  rc = idle->Start(std::move(callback));
+  if (rc < 0) {
+    idle->Close();
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+  return idle;
 }
 
-void Idle::Start(Callback callback) {
+Idle::Idle(Loop* loop, int* error) noexcept : Handle(loop, HandleType::kIdle, new IdleCore()) {
+  auto* core = core_as<IdleCore>();
+  const int rc = uv_idle_init(loop->raw(), &core->idle);
+  if (rc < 0) {
+    detail::StoreError(error, rc);
+    AbortInit();
+    return;
+  }
+  detail::AttachNode(core, reinterpret_cast<uv_handle_t*>(&core->idle));
+}
+
+int Idle::Start(Callback callback) {
   auto* core = core_as<IdleCore>();
   if (core == nullptr) {
-    return;
+    return UV_EBADF;
   }
   {
     std::lock_guard<std::mutex> lock(core->mutex);
     core->callback = std::move(callback);
   }
-  detail::ThrowIfError(uv_idle_start(&core->idle, &Idle::OnIdle), "uv_idle_start");
+  return uv_idle_start(&core->idle, &Idle::OnIdle);
 }
 
 void Idle::Stop() {
@@ -76,23 +101,48 @@ struct PrepareCore : HandleCore {
 
 }  // namespace
 
-Prepare::Prepare(Loop* loop, Callback callback) : Handle(loop, HandleType::kPrepare, new PrepareCore()) {
-  auto* core = core_as<PrepareCore>();
-  detail::ThrowIfError(uv_prepare_init(loop->raw(), &core->prepare), "uv_prepare_init");
-  detail::AttachNode(core, reinterpret_cast<uv_handle_t*>(&core->prepare));
-  Start(std::move(callback));
+std::shared_ptr<Prepare> Prepare::Create(Loop* loop, Callback callback, int* error) {
+  detail::StoreError(error, 0);
+  if (loop == nullptr) {
+    detail::StoreError(error, UV_EINVAL);
+    return nullptr;
+  }
+  int rc = 0;
+  std::shared_ptr<Prepare> prepare(new Prepare(loop, &rc));
+  if (prepare->core() == nullptr) {
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+  rc = prepare->Start(std::move(callback));
+  if (rc < 0) {
+    prepare->Close();
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+  return prepare;
 }
 
-void Prepare::Start(Callback callback) {
+Prepare::Prepare(Loop* loop, int* error) noexcept : Handle(loop, HandleType::kPrepare, new PrepareCore()) {
+  auto* core = core_as<PrepareCore>();
+  const int rc = uv_prepare_init(loop->raw(), &core->prepare);
+  if (rc < 0) {
+    detail::StoreError(error, rc);
+    AbortInit();
+    return;
+  }
+  detail::AttachNode(core, reinterpret_cast<uv_handle_t*>(&core->prepare));
+}
+
+int Prepare::Start(Callback callback) {
   auto* core = core_as<PrepareCore>();
   if (core == nullptr) {
-    return;
+    return UV_EBADF;
   }
   {
     std::lock_guard<std::mutex> lock(core->mutex);
     core->callback = std::move(callback);
   }
-  detail::ThrowIfError(uv_prepare_start(&core->prepare, &Prepare::OnPrepare), "uv_prepare_start");
+  return uv_prepare_start(&core->prepare, &Prepare::OnPrepare);
 }
 
 void Prepare::Stop() {
@@ -127,23 +177,48 @@ struct CheckCore : HandleCore {
 
 }  // namespace
 
-Check::Check(Loop* loop, Callback callback) : Handle(loop, HandleType::kCheck, new CheckCore()) {
-  auto* core = core_as<CheckCore>();
-  detail::ThrowIfError(uv_check_init(loop->raw(), &core->check), "uv_check_init");
-  detail::AttachNode(core, reinterpret_cast<uv_handle_t*>(&core->check));
-  Start(std::move(callback));
+std::shared_ptr<Check> Check::Create(Loop* loop, Callback callback, int* error) {
+  detail::StoreError(error, 0);
+  if (loop == nullptr) {
+    detail::StoreError(error, UV_EINVAL);
+    return nullptr;
+  }
+  int rc = 0;
+  std::shared_ptr<Check> check(new Check(loop, &rc));
+  if (check->core() == nullptr) {
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+  rc = check->Start(std::move(callback));
+  if (rc < 0) {
+    check->Close();
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+  return check;
 }
 
-void Check::Start(Callback callback) {
+Check::Check(Loop* loop, int* error) noexcept : Handle(loop, HandleType::kCheck, new CheckCore()) {
+  auto* core = core_as<CheckCore>();
+  const int rc = uv_check_init(loop->raw(), &core->check);
+  if (rc < 0) {
+    detail::StoreError(error, rc);
+    AbortInit();
+    return;
+  }
+  detail::AttachNode(core, reinterpret_cast<uv_handle_t*>(&core->check));
+}
+
+int Check::Start(Callback callback) {
   auto* core = core_as<CheckCore>();
   if (core == nullptr) {
-    return;
+    return UV_EBADF;
   }
   {
     std::lock_guard<std::mutex> lock(core->mutex);
     core->callback = std::move(callback);
   }
-  detail::ThrowIfError(uv_check_start(&core->check, &Check::OnCheck), "uv_check_start");
+  return uv_check_start(&core->check, &Check::OnCheck);
 }
 
 void Check::Stop() {

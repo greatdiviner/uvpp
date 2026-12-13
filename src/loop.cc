@@ -57,6 +57,9 @@ struct Loop::Impl {
   std::atomic<LoopState> state{LoopState::kCreated};
   std::thread::id thread;
   bool wakeup_initialized = false;
+  bool loop_initialized = false;
+  /// First failure of uv_loop_init()/uv_async_init(); reported by Create().
+  int init_error = 0;
   std::atomic<bool> tearing_down{false};
 
   bool IsLoopThread() const { return std::this_thread::get_id() == thread; }
@@ -145,20 +148,35 @@ struct Loop::Impl {
   }
 };
 
-std::shared_ptr<Loop> Loop::Create(Options options) {
-  return std::make_shared<Loop>(std::move(options));
+std::shared_ptr<Loop> Loop::Create(Options options, int* error) {
+  detail::StoreError(error, 0);
+  std::shared_ptr<Loop> loop(new Loop(std::move(options), error));
+  if (loop->impl_->init_error < 0) {
+    return nullptr;
+  }
+  return loop;
 }
 
 Loop* Loop::Current() noexcept { return t_current_loop; }
 
-Loop::Loop(Options options) : impl_(new Impl(std::move(options))) {
+Loop::Loop(Options options, int* error) : impl_(new Impl(std::move(options))) {
   Impl& impl = *impl_;
-  detail::ThrowIfError(uv_loop_init(&impl.loop), "uv_loop_init");
 
-  const int rc = uv_async_init(&impl.loop, &impl.wakeup, &Loop::OnWakeup);
+  int rc = uv_loop_init(&impl.loop);
+  if (rc < 0) {
+    impl.init_error = rc;
+    detail::StoreError(error, rc);
+    return;
+  }
+  impl.loop_initialized = true;
+
+  rc = uv_async_init(&impl.loop, &impl.wakeup, &Loop::OnWakeup);
   if (rc < 0) {
     uv_loop_close(&impl.loop);
-    detail::ThrowIfError(rc, "uv_async_init");
+    impl.loop_initialized = false;
+    impl.init_error = rc;
+    detail::StoreError(error, rc);
+    return;
   }
   impl.wakeup.data = &impl;
   impl.wakeup_initialized = true;
@@ -170,6 +188,11 @@ Loop::Loop(Options options) : impl_(new Impl(std::move(options))) {
 
 Loop::~Loop() {
   Impl& impl = *impl_;
+
+  if (!impl.loop_initialized) {
+    // uv_loop_init() failed: nothing to tear down.
+    return;
+  }
 
   const LoopState previous = impl.state.exchange(LoopState::kClosed);
   if (previous == LoopState::kRunning) {
@@ -424,47 +447,86 @@ void Loop::OnWakeup(uv_async_t* handle) {
 
 // --- convenience factories ---------------------------------------------------
 
-std::shared_ptr<Async> Loop::MakeAsync(std::function<void()> callback) {
-  return std::make_shared<Async>(this, std::move(callback));
+std::shared_ptr<Async> Loop::MakeAsync(std::function<void()> callback, int* error) {
+  return Async::Create(this, std::move(callback), error);
 }
 
-std::shared_ptr<Timer> Loop::RunAfter(std::chrono::milliseconds delay, std::function<void()> callback) {
-  auto timer = std::make_shared<Timer>(this);
+std::shared_ptr<Timer> Loop::MakeTimer(int* error) { return Timer::Create(this, error); }
+
+std::shared_ptr<Timer> Loop::RunAfter(std::chrono::milliseconds delay, std::function<void()> callback,
+                                      int* error) {
+  int rc = 0;
+  auto timer = Timer::Create(this, &rc);
+  if (!timer) {
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
   timer->SetSelfClosing(true);
-  timer->Start(delay, std::move(callback));
+  rc = timer->Start(delay, std::move(callback));
+  if (rc < 0) {
+    timer->Close();
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+  detail::StoreError(error, 0);
   return timer;
 }
 
-std::shared_ptr<Timer> Loop::RunEvery(std::chrono::milliseconds interval, std::function<void()> callback) {
-  auto timer = std::make_shared<Timer>(this);
-  timer->Start(interval, interval, std::move(callback));
+std::shared_ptr<Timer> Loop::RunEvery(std::chrono::milliseconds interval, std::function<void()> callback,
+                                      int* error) {
+  int rc = 0;
+  auto timer = Timer::Create(this, &rc);
+  if (!timer) {
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+  rc = timer->Start(interval, interval, std::move(callback));
+  if (rc < 0) {
+    timer->Close();
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+  detail::StoreError(error, 0);
   return timer;
 }
 
-std::shared_ptr<Poll> Loop::MakePoll(int fd, unsigned events, std::function<void(int, unsigned)> callback) {
-  auto poll = Poll::FromFd(this, fd);
-  poll->Start(events, std::move(callback));
+std::shared_ptr<Poll> Loop::MakePoll(int fd, unsigned events, std::function<void(int, unsigned)> callback,
+                                     int* error) {
+  int rc = 0;
+  auto poll = Poll::FromFd(this, fd, &rc);
+  if (!poll) {
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+  rc = poll->Start(events, std::move(callback));
+  if (rc < 0) {
+    poll->Close();
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+  detail::StoreError(error, 0);
   return poll;
 }
 
-std::shared_ptr<Signal> Loop::MakeSignal(int signum, std::function<void(int)> callback, bool oneshot) {
-  return std::make_shared<Signal>(this, signum, std::move(callback), oneshot);
+std::shared_ptr<Signal> Loop::MakeSignal(int signum, std::function<void(int)> callback, bool oneshot,
+                                         int* error) {
+  return Signal::Create(this, signum, std::move(callback), oneshot, error);
 }
 
-std::shared_ptr<Idle> Loop::MakeIdle(std::function<void()> callback) {
-  return std::make_shared<Idle>(this, std::move(callback));
+std::shared_ptr<Idle> Loop::MakeIdle(std::function<void()> callback, int* error) {
+  return Idle::Create(this, std::move(callback), error);
 }
 
-std::shared_ptr<Prepare> Loop::MakePrepare(std::function<void()> callback) {
-  return std::make_shared<Prepare>(this, std::move(callback));
+std::shared_ptr<Prepare> Loop::MakePrepare(std::function<void()> callback, int* error) {
+  return Prepare::Create(this, std::move(callback), error);
 }
 
-std::shared_ptr<Check> Loop::MakeCheck(std::function<void()> callback) {
-  return std::make_shared<Check>(this, std::move(callback));
+std::shared_ptr<Check> Loop::MakeCheck(std::function<void()> callback, int* error) {
+  return Check::Create(this, std::move(callback), error);
 }
 
 #if defined(UVPP_HAS_DNS)
-std::shared_ptr<Resolver> Loop::MakeResolver() { return Resolver::Create(this); }
+std::shared_ptr<Resolver> Loop::MakeResolver(int* error) { return Resolver::Create(this, error); }
 #endif
 
 // --- loop-bound children -----------------------------------------------------

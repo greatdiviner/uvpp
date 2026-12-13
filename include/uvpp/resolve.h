@@ -110,19 +110,22 @@ class Resolver : public detail::LoopChild {
  public:
   using Callback = std::function<void(int status, std::vector<Address> addresses)>;
 
-  explicit Resolver(Loop* loop);
+  explicit Resolver(Loop* loop, int* error) noexcept;
   ~Resolver() override;
 
   Resolver(const Resolver&) = delete;
   Resolver& operator=(const Resolver&) = delete;
 
-  static std::shared_ptr<Resolver> Create(Loop* loop);
+  /// Creates a resolver for |loop|. Returns null and writes the negative libuv
+  /// code to |error| when the loop is null/shut down or no backend is usable.
+  static std::shared_ptr<Resolver> Create(Loop* loop, int* error = nullptr);
 
-  /// Returns null when the loop is already shut down or |host| is empty.
+  /// Returns null when the loop is already shut down or |host| is empty; |error|
+  /// then holds UV_EINVAL (or UV_EBADF once the loop is gone).
   std::shared_ptr<ResolveRequest> Resolve(std::string host, ResolveOptions options,
-                                          Callback callback);
-  std::shared_ptr<ResolveRequest> Resolve(std::string host, std::string service,
-                                          Callback callback);
+                                          Callback callback, int* error = nullptr);
+  std::shared_ptr<ResolveRequest> Resolve(std::string host, std::string service, Callback callback,
+                                          int* error = nullptr);
 
   Loop* loop() const noexcept { return loop_; }
   ResolveKind kind() const noexcept;
