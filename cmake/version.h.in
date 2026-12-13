@@ -16,3 +16,14 @@
 /// Integer form for compile-time comparisons: (major * 10000 + minor * 100 + patch).
 #define UVPP_VERSION_NUMBER \
   (@PROJECT_VERSION_MAJOR@ * 10000 + @PROJECT_VERSION_MINOR@ * 100 + @PROJECT_VERSION_PATCH@)
+
+#ifdef __cplusplus
+namespace uvpp {
+
+/// libuv version uvpp was compiled against, e.g. "1.53.0". Useful in a bug
+/// report when the runtime libuv and the build-time libuv differ.
+const char* LibuvVersionString() noexcept;
+
+}  // namespace uvpp
+#endif
+

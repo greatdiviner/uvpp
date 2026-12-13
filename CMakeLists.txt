@@ -61,6 +61,8 @@ set(UVPP_LIBUV_PROVIDER "auto" CACHE STRING
 set_property(CACHE UVPP_LIBUV_PROVIDER PROPERTY STRINGS auto fetch vendored system)
 set(UVPP_LIBUV_TAG "v1.53.0" CACHE STRING
     "libuv git tag/branch fetched when UVPP_LIBUV_PROVIDER is auto/fetch")
+set(UVPP_LIBUV_MIN_VERSION "1.41.0" CACHE STRING
+    "Oldest libuv uvpp compiles against (uv_pipe_bind2 / UV_VERSION_HEX floor)")
 
 # ---------------------------------------------------------------------------
 # libuv
@@ -80,6 +82,57 @@ function(uvpp_resolve_libuv_target)
   else()
     message(FATAL_ERROR "uvpp: libuv was configured but no known target was created")
   endif()
+endfunction()
+
+# uv_pipe_bind2 / uv_pipe_connect2 arrived in 1.41 and are the only way to pass
+# an abstract-namespace name (a leading NUL). Without them uvpp still builds,
+# but Pipe::Name() has to reject such names at run time - a silent downgrade.
+# Fail at configure time instead, and let src/version.cc enforce the same floor
+# with a static_assert for providers whose headers we cannot inspect here.
+function(uvpp_require_libuv_version)
+  set(_uvpp_hdr "")
+  foreach(_candidate
+      "${UVPP_LIBUV_DIR}/include/uv/version.h"
+      "${libuv_SOURCE_DIR}/include/uv/version.h"
+      "${LIBUV_INCLUDE_DIR}/uv/version.h")
+    if(_uvpp_hdr STREQUAL "" AND _candidate AND EXISTS "${_candidate}")
+      set(_uvpp_hdr "${_candidate}")
+    endif()
+  endforeach()
+
+  if(_uvpp_hdr STREQUAL "")
+    message(STATUS "uvpp: uv/version.h not found; the static_assert in src/version.cc "
+                   "still enforces the ${UVPP_LIBUV_MIN_VERSION} floor at compile time")
+    return()
+  endif()
+
+  file(READ "${_uvpp_hdr}" _uvpp_version_text)
+  foreach(_part MAJOR MINOR PATCH)
+    if(NOT _uvpp_version_text MATCHES "UV_VERSION_${_part}[ \t]+([0-9]+)")
+      message(STATUS "uvpp: could not parse UV_VERSION_${_part} from ${_uvpp_hdr}")
+      return()
+    endif()
+    set(_uvpp_${_part} "${CMAKE_MATCH_1}")
+  endforeach()
+
+  if(NOT UVPP_LIBUV_MIN_VERSION MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)$")
+    message(FATAL_ERROR "uvpp: UVPP_LIBUV_MIN_VERSION must look like 1.41.0")
+  endif()
+  set(_uvpp_min_major "${CMAKE_MATCH_1}")
+  set(_uvpp_min_minor "${CMAKE_MATCH_2}")
+  set(_uvpp_min_patch "${CMAKE_MATCH_3}")
+
+  math(EXPR _uvpp_have "${_uvpp_MAJOR} * 10000 + ${_uvpp_MINOR} * 100 + ${_uvpp_PATCH}")
+  math(EXPR _uvpp_need "${_uvpp_min_major} * 10000 + ${_uvpp_min_minor} * 100 + ${_uvpp_min_patch}")
+
+  if(_uvpp_have LESS _uvpp_need)
+    message(FATAL_ERROR
+      "uvpp: libuv ${_uvpp_MAJOR}.${_uvpp_MINOR}.${_uvpp_PATCH} found at ${_uvpp_hdr}, "
+      "but uvpp requires >= ${UVPP_LIBUV_MIN_VERSION}. Bump UVPP_LIBUV_TAG or install "
+      "a newer libuv.")
+  endif()
+  message(STATUS "uvpp: libuv ${_uvpp_MAJOR}.${_uvpp_MINOR}.${_uvpp_PATCH} "
+                 "(floor ${UVPP_LIBUV_MIN_VERSION})")
 endfunction()
 
 if(UVPP_LIBUV_PROVIDER STREQUAL "system")
@@ -113,6 +166,8 @@ endif()
 
 message(STATUS "uvpp: libuv target = ${UVPP_LIBUV_TARGET}")
 
+uvpp_require_libuv_version()
+
 # ---------------------------------------------------------------------------
 # Library
 # ---------------------------------------------------------------------------
@@ -131,6 +186,7 @@ add_library(uvpp
   src/tcp.cc
   src/timer.cc
   src/udp.cc
+  src/version.cc
   src/work.cc)
 
 add_library(uvpp::uvpp ALIAS uvpp)

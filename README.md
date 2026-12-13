@@ -2,7 +2,7 @@
 
 把 libuv 封装成 C++17 的 RAII / 智能指针接口：句柄由 `std::shared_ptr` 拥有，析构即关闭，跨线程用 `uv_async` 唤醒，loop 与线程解耦，**全部错误走错误码，库内不使用 C++ 异常**。
 
-- libuv 版本：**v1.53.0**（CMake 默认值，可通过 `UVPP_LIBUV_TAG` 改）
+- libuv 版本：**v1.53.0**（CMake 默认值，可通过 `UVPP_LIBUV_TAG` 改）；**最低 1.41.0**，低版本在 configure 阶段直接失败，`src/version.cc` 的 `static_assert` 再兜一层
 - 语言 / 编译期：C++17，无第三方依赖（除 libuv 本身）；库目标默认以 `-fno-exceptions` / `/EHs-c-` 编译
 - 已实测：Windows 10/11 x64 + MSVC 14.44（Debug / Release，74 个单测全绿）
 - 已具备构建支持：macOS arm64、Linux x86_64、Android arm64-v8a、iOS arm64（交叉编译默认关测试，需对应 SDK/NDK 实机验证）
