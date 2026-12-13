@@ -25,15 +25,15 @@ jobs:
               -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
             build: cmake --build build --config Debug --parallel
             test: ctest --test-dir build -C Debug --output-on-failure
+          - name: windows-x64-msvc-release
+            os: windows-latest
+            configure: >
+              cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+              -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
+            build: cmake --build build --config Release --parallel
+            test: ctest --test-dir build -C Release --output-on-failure
           - name: linux-x64-gcc
             os: ubuntu-latest
-            configure: >
-              cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
-              -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
-            build: cmake --build build --parallel
-            test: ctest --test-dir build --output-on-failure
-          - name: linux-x64-gcc-ubuntu20
-            os: ubuntu-20.04
             configure: >
               cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
               -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
@@ -63,6 +63,37 @@ jobs:
         run: ${{ matrix.build }}
       - name: Test
         run: ${{ matrix.test }}
+
+  # Ubuntu 20.04 is the oldest supported Linux: glibc 2.31, libstdc++ 9,
+  # GCC 9. GitHub retired the ubuntu-20.04 hosted runner on 2025-04-15, so the
+  # only way to keep testing that floor is a container on a newer host. The
+  # distribution CMake (3.16) is older than our cmake_minimum_required(3.20),
+  # hence the pip wheel.
+  ubuntu2004:
+    name: linux-x64-gcc-ubuntu20.04-container
+    runs-on: ubuntu-latest
+    container: ubuntu:20.04
+    steps:
+      - name: Install toolchain
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential python3 python3-pip
+          pip3 install --quiet --upgrade "cmake>=3.20" ninja
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Report the toolchain actually used
+        run: |
+          cmake --version | head -n 1
+          g++ --version | head -n 1
+          ldd --version | head -n 1
 
   android:
     name: android-aarch64
