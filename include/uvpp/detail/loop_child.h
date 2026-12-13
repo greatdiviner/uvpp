@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 namespace uvpp {
 
 class Loop;
@@ -17,7 +19,7 @@ namespace detail {
 /// A child is registered with Loop::AddChild() and removed again with
 /// Loop::RemoveChild(); ~Loop calls OnLoopShutdown() on every remaining child
 /// while the loop is still valid.
-class LoopChild {
+class UVPP_API LoopChild {
  public:
   virtual ~LoopChild() = default;
 

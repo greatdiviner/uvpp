@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <uv.h>
 
 #include <cstddef>
@@ -30,7 +32,7 @@ constexpr std::size_t kDefaultStreamReadBuffer = 16 * 1024;
 /// Only creation, bind/listen and the connect syscall differ, and those stay in
 /// the concrete class. The point of the split is that there is exactly one
 /// implementation of the read/write state machine, so a fix lands in both.
-struct StreamState {
+struct UVPP_API StreamState {
   std::function<void(int, std::string_view)> read_callback;
   std::vector<char> read_buffer;
   std::size_t read_buffer_size = kDefaultStreamReadBuffer;

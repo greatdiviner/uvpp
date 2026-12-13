@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <functional>
 #include <memory>
 
@@ -20,7 +22,7 @@ namespace uvpp {
 ///     some subsystems. Registering anything else fails with UV_ENOSYS.
 ///   * iOS/Android: signals work, but iOS may deliver them late while the app is
 ///     suspended; do not rely on them for timing.
-class Signal : public Handle {
+class UVPP_API Signal : public Handle {
  public:
   using Callback = std::function<void(int signum)>;
 

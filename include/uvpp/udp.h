@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -36,7 +38,7 @@ namespace uvpp {
 /// A client that never calls Bind() gets an ephemeral local port on the first
 /// Send()/SendTo(). Datagrams are not a stream: one callback == one datagram,
 /// and the buffer is only valid during the callback.
-class Udp : public Handle {
+class UVPP_API Udp : public Handle {
  public:
   /// |status| == 0: one datagram; |from| is the sender. UV_EMSGSIZE: the
   /// datagram was truncated to our buffer. Other negative values: error.

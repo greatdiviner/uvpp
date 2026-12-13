@@ -55,6 +55,9 @@ option(UVPP_DNS_NATIVE_ASYNC
   "Use the platform's own asynchronous resolver (GetAddrInfoExW / CFHost) instead of libuv's thread pool"
   ON)
 option(UVPP_FS "Build the asynchronous filesystem module (uvpp::Fs)" ON)
+option(UVPP_BUILD_SHARED
+  "Build uvpp as a shared library with an explicit export surface (default: static)"
+  OFF)
 
 set(UVPP_LIBUV_PROVIDER "auto" CACHE STRING
     "Where libuv comes from: auto | fetch | vendored | system")
@@ -171,7 +174,13 @@ uvpp_require_libuv_version()
 # ---------------------------------------------------------------------------
 # Library
 # ---------------------------------------------------------------------------
-add_library(uvpp
+if(UVPP_BUILD_SHARED)
+  set(UVPP_LIBRARY_TYPE SHARED)
+else()
+  set(UVPP_LIBRARY_TYPE STATIC)
+endif()
+
+add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/async.cc
   src/endpoint.cc
   src/error.cc
@@ -220,8 +229,35 @@ endif()
 target_compile_features(uvpp PUBLIC cxx_std_17)
 set_target_properties(uvpp PROPERTIES
   CXX_EXTENSIONS OFF
-  POSITION_INDEPENDENT_CODE ON
-  WINDOWS_EXPORT_ALL_SYMBOLS ON)
+  POSITION_INDEPENDENT_CODE ON)
+
+# A static library needs no export control: every symbol is visible, and the
+# linker drops what is unused. A shared one does, otherwise `detail::` helpers,
+# std:: templates instantiated in our units and any accidental global all end up
+# in the host application's symbol table.
+if(UVPP_BUILD_SHARED)
+  target_compile_definitions(uvpp PUBLIC UVPP_SHARED=1)
+  target_compile_definitions(uvpp PRIVATE UVPP_BUILDING_LIBRARY=1)
+  if(MSVC)
+    # UVPP_API already marks the API with __declspec(dllexport); the blanket
+    # "export everything" switch would also export internals.
+    set_target_properties(uvpp PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS OFF)
+    # C4251 fires on every pimpl / std::shared_ptr member of an exported class.
+    # Those members are private and their types come from the same C runtime the
+    # consumer links, so the warning is noise - but only for MSVC, and only for
+    # a shared build.
+    target_compile_options(uvpp INTERFACE $<$<COMPILE_LANGUAGE:CXX>:/wd4251>)
+    target_compile_options(uvpp PRIVATE /wd4251)
+  else()
+    set_target_properties(uvpp PROPERTIES
+      C_VISIBILITY_PRESET hidden
+      CXX_VISIBILITY_PRESET hidden
+      VISIBILITY_INLINES_HIDDEN ON)
+  endif()
+else()
+  # Kept for the historical behaviour of static MSVC builds.
+  set_target_properties(uvpp PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+endif()
 
 # A shared uvpp gets a versioned SONAME so that 2.x stays a compatible range:
 # libuvpp.so.2 -> libuvpp.so.2.2.0. Static builds ignore both properties.

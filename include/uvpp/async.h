@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <functional>
 #include <memory>
 
@@ -18,7 +20,7 @@ namespace uvpp {
 /// a thousand times may produce a single callback. Keep one Async per producer
 /// thread and let the callback drain a queue (uvpp::Loop::Post does exactly
 /// that internally).
-class Async : public Handle {
+class UVPP_API Async : public Handle {
  public:
   using Callback = std::function<void()>;
 

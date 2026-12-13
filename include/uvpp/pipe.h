@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -46,7 +48,7 @@ namespace uvpp {
 /// Threading: everything except Close() must run on the loop thread. The read
 /// buffer handed to the read callback is only valid for the duration of that
 /// callback - copy it if you need to keep it.
-class Pipe : public Handle {
+class UVPP_API Pipe : public Handle {
  public:
   using ConnectionCallback = std::function<void(int status, std::shared_ptr<Pipe> connection)>;
   /// |status| == 0: |data| holds the bytes that arrived (valid only during this

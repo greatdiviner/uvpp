@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <uv.h>
 
 #include <atomic>
@@ -36,7 +38,7 @@ class Loop;
 /// factories). If the last reference is dropped, the destructor requests the
 /// close for you; no uv_close() call is needed. Callbacks are never invoked
 /// after Close() has been requested.
-class Handle : public std::enable_shared_from_this<Handle> {
+class UVPP_API Handle : public std::enable_shared_from_this<Handle> {
  public:
   using CloseCallback = std::function<void()>;
 

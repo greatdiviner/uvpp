@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -24,7 +26,7 @@ namespace detail {
 ///
 /// Exactly one thread "wins" the completion; Complete() and RequestCancel()
 /// are the only mutating entry points and both are thread-safe.
-struct ResolveJob : std::enable_shared_from_this<ResolveJob> {
+struct UVPP_API ResolveJob : std::enable_shared_from_this<ResolveJob> {
   ResolveJob(Loop* in_loop, std::string in_host, Resolver::Callback in_callback,
              std::shared_ptr<std::atomic<std::size_t>> in_pending);
 

@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <uv.h>
 
 #include <cstdint>
@@ -19,7 +21,7 @@ namespace uvpp {
 ///
 ///     uvpp::Endpoint addr;
 ///     int rc = uvpp::Endpoint::Parse("127.0.0.1:8080", 0, &addr);
-class Endpoint {
+class UVPP_API Endpoint {
  public:
   Endpoint() noexcept = default;
   Endpoint(const Endpoint&) noexcept = default;

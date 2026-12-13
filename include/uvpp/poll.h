@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <functional>
 #include <memory>
 
@@ -22,7 +24,7 @@ namespace uvpp {
 ///
 /// A poll handle does not own the descriptor: closing the handle never closes
 /// the fd/socket.
-class Poll : public Handle {
+class UVPP_API Poll : public Handle {
  public:
   enum Event : unsigned {
     kReadable = UV_READABLE,

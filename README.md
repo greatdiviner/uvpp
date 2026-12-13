@@ -306,6 +306,16 @@ target_link_libraries(app PRIVATE uvpp::uvpp)
 
 `include/uvpp/detail/` 是装出来的实现细节，不是 API 承诺，别在业务代码里直接 include。**libuv 的静态/动态选择由构建它的那份 CMake 决定**：如果 `libuv::libuv` 解析到共享版（Windows 上会装出 `uv.dll` + `uv.lib`），那么 uvpp 的消费者运行时也需要 `uv.dll` 在 PATH 或 exe 同目录；发布静态产物时请让 libuv 走 `uv_a`。`tests/package-consumer/` 是一个只靠 `CMAKE_PREFIX_PATH` 就能 configure 的最小消费者，CI 的 `install-and-consume` 作业就是跑它——这是唯一能发现导出目标或包配置写错的办法。
 
+### 共享库与符号可见性
+
+默认构建静态库（所有符号可见、链接器丢弃未用的部分）。需要 `.so`/`.dll` 时：
+
+```bash
+cmake -S . -B build -DUVPP_BUILD_SHARED=ON
+```
+
+打开后 uvpp 走**显式导出**：公共类型在头文件里用 `UVPP_API` 标注，Windows 上是 `dllexport/dllimport`（不再用把内部符号一起导出的 `WINDOWS_EXPORT_ALL_SYMBOLS`），ELF/Mach-O 上以 `-fvisibility=hidden` 编译、只有标了 `UVPP_API` 的符号导出。这也是一道自检：漏标的函数在消费者链接时会立刻变成未定义符号，本地已用 `build/shared`（Windows 共享构建，74 单测全绿）验证过。
+
 ## 目录结构
 
 ```

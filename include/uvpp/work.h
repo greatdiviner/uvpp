@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <functional>
 #include <memory>
 
@@ -25,7 +27,7 @@ namespace uvpp {
 ///
 /// Nothing inside |work| may touch the loop or objects owned by it; it runs on a
 /// thread pool thread.
-class Work {
+class UVPP_API Work {
  public:
   using WorkFn = std::function<void()>;
   /// status is 0 on success, UV_ECANCELED after a successful Cancel().

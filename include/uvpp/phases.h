@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <functional>
 #include <memory>
 
@@ -16,7 +18,7 @@ namespace uvpp {
 /// Only useful in specialised cases (back-to-back batch processing). An idle
 /// handle keeps the loop from ever blocking, so it burns CPU - prefer a zero
 /// timeout Timer unless you really need "whenever the loop is free".
-class Idle : public Handle {
+class UVPP_API Idle : public Handle {
  public:
   using Callback = std::function<void()>;
 
@@ -33,7 +35,7 @@ class Idle : public Handle {
 };
 
 /// uv_prepare_t: runs once per iteration just before the loop polls for I/O.
-class Prepare : public Handle {
+class UVPP_API Prepare : public Handle {
  public:
   using Callback = std::function<void()>;
 
@@ -50,7 +52,7 @@ class Prepare : public Handle {
 
 /// uv_check_t: runs once per iteration right after the loop polled for I/O.
 /// Prepare + Check bracket the poll, which is the usual way to measure it.
-class Check : public Handle {
+class UVPP_API Check : public Handle {
  public:
   using Callback = std::function<void()>;
 

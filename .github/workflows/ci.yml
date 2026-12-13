@@ -47,6 +47,13 @@ jobs:
               -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
             build: cmake --build build --parallel
             test: ctest --test-dir build --output-on-failure
+          - name: linux-x64-shared
+            os: ubuntu-latest
+            configure: >
+              cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+              -DUVPP_BUILD_SHARED=ON -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
+            build: cmake --build build --parallel
+            test: ctest --test-dir build --output-on-failure
           - name: macos-arm64-appleclang
             os: macos-latest
             configure: >

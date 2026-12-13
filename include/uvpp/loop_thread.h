@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <uv.h>
 
 #include <atomic>
@@ -34,7 +36,7 @@ namespace uvpp {
 ///
 /// Stop() may be called from the loop thread itself (for instance from a task);
 /// in that case Join() is a no-op to avoid joining the current thread.
-class LoopThread {
+class UVPP_API LoopThread {
  public:
   explicit LoopThread(std::string name = {}, Loop::Options options = {});
   ~LoopThread();

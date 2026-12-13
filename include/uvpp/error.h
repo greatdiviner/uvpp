@@ -6,6 +6,8 @@
 
 #include <string>
 
+#include <uvpp/export.h>
+
 namespace uvpp {
 
 /// 错误码约定（全库统一，没有异常）：
@@ -20,10 +22,10 @@ namespace uvpp {
 using ErrorCode = int;
 
 /// "EBUSY: resource busy or locked"（|code| 为 0 时返回 "OK"）。
-std::string StrError(int code);
+UVPP_API std::string StrError(int code);
 
 /// 只要符号名："EBUSY"（|code| 为 0 时返回 "OK"）。
-const char* ErrorName(int code);
+UVPP_API const char* ErrorName(int code);
 
 namespace detail {
 

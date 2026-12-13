@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 // The filesystem module is optional: configure with -DUVPP_FS=OFF to drop it.
 #if defined(UVPP_HAS_FS)
 
@@ -163,7 +165,7 @@ struct FsState {
 ///   than freed under a live request.
 /// - Closing a descriptor while a request on it is still in flight is a race;
 ///   wait for the callback first.
-class Fs {
+class UVPP_API Fs {
  public:
   using StatusCallback = std::function<void(int status)>;
   /// |transferred| is the number of bytes read or written, 0 on error.
@@ -256,7 +258,7 @@ class Fs {
 /// The destructor closes the descriptor with a plain close(2) on the calling
 /// thread - cheap, and safe from any thread because it does not touch the loop.
 /// Like every other uvpp object a File must not outlive its Loop.
-class File : public std::enable_shared_from_this<File> {
+class UVPP_API File : public std::enable_shared_from_this<File> {
  public:
   using OpenCallback = std::function<void(int status, std::shared_ptr<File> file)>;
 

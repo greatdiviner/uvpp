@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <memory>
 
 #include <uvpp/detail/resolve_job.h>
@@ -17,7 +19,7 @@ namespace detail {
 
 /// Platform glue behind uvpp::Resolver. Exactly one implementation is compiled
 /// in (resolve_windows.cc / resolve_apple.cc / resolve_threadpool.cc).
-class ResolverBackend {
+class UVPP_API ResolverBackend {
  public:
   virtual ~ResolverBackend() = default;
 

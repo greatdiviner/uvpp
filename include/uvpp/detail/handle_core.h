@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <uv.h>
 
 #include <atomic>
@@ -53,7 +55,7 @@ const char* HandleTypeName(HandleType type) noexcept;
 /// Whoever releases last frees the memory. The wrapper never touches |node|
 /// after it dropped its reference, and libuv never touches |owner| after the
 /// close callback cleared it, so neither side can dereference freed memory.
-struct HandleCore {
+struct UVPP_API HandleCore {
   HandleCore() = default;
   virtual ~HandleCore();
 

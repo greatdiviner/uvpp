@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -37,7 +39,7 @@ namespace uvpp {
 /// Threading: everything except Close() must run on the loop thread. The read
 /// buffer handed to the read callback is only valid for the duration of that
 /// callback - copy it if you need to keep it.
-class Tcp : public Handle {
+class UVPP_API Tcp : public Handle {
  public:
   /// Called once per accepted connection, on the loop thread. |status| < 0 means
   /// the accept itself failed (|connection| is then null).

@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -26,7 +28,7 @@ class ResolverBackend;
 }  // namespace detail
 
 /// One resolved endpoint, in the shape callers actually need.
-struct Address {
+struct UVPP_API Address {
   int family = 0;             ///< AF_INET / AF_INET6
   int socktype = 0;           ///< SOCK_STREAM / SOCK_DGRAM
   int protocol = 0;           ///< IPPROTO_TCP / IPPROTO_UDP
@@ -63,9 +65,9 @@ enum class ResolveKind {
   kThreadPool,
 };
 
-const char* ResolveKindName(ResolveKind kind) noexcept;
+UVPP_API const char* ResolveKindName(ResolveKind kind) noexcept;
 
-class ResolveRequest {
+class UVPP_API ResolveRequest {
  public:
   ~ResolveRequest();
 
@@ -106,7 +108,7 @@ class ResolveRequest {
 /// Threading: Resolve() may be called from any thread (it is marshalled), the
 /// callback always runs on the loop thread, and every request is closed out
 /// exactly once - including when the loop is shutting down.
-class Resolver : public detail::LoopChild {
+class UVPP_API Resolver : public detail::LoopChild {
  public:
   using Callback = std::function<void(int status, std::vector<Address> addresses)>;
   /// |status| == 0: |host| is the name the OS returned. When the address has no

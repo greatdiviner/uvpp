@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <uv.h>
 
 #include <atomic>
@@ -46,7 +48,7 @@ class LoopChild;
 /// until Stop() is called even when no user handle is registered - exactly what
 /// you want for a long lived worker loop, and why RunOnce()/RunNoWait() exist
 /// for the "iterate once and come back" style.
-class Loop {
+class UVPP_API Loop {
  public:
   using Task = std::function<void()>;
 

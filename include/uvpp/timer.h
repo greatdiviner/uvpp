@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/export.h>
+
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -16,7 +18,7 @@ namespace uvpp {
 ///
 /// Start()/Stop()/Again() must be called on the loop thread. Use
 /// Loop::RunInLoop() when you are elsewhere.
-class Timer : public Handle {
+class UVPP_API Timer : public Handle {
  public:
   using Callback = std::function<void()>;
 
