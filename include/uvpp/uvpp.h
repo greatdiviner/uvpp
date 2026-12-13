@@ -9,6 +9,7 @@
 #include <uvpp/async.h>
 #include <uvpp/endpoint.h>
 #include <uvpp/error.h>
+#include <uvpp/fs.h>
 #include <uvpp/handle.h>
 #include <uvpp/loop.h>
 #include <uvpp/loop_thread.h>
@@ -22,6 +23,6 @@
 #include <uvpp/work.h>
 
 #define UVPP_VERSION_MAJOR 2
-#define UVPP_VERSION_MINOR 0
+#define UVPP_VERSION_MINOR 1
 #define UVPP_VERSION_PATCH 0
-#define UVPP_VERSION_STRING "2.0.0"
+#define UVPP_VERSION_STRING "2.1.0"

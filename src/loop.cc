@@ -15,6 +15,7 @@
 #include <uvpp/async.h>
 #include <uvpp/detail/loop_child.h>
 #include <uvpp/error.h>
+#include <uvpp/fs.h>
 #include <uvpp/phases.h>
 #include <uvpp/poll.h>
 #include <uvpp/resolve.h>
@@ -527,6 +528,10 @@ std::shared_ptr<Check> Loop::MakeCheck(std::function<void()> callback, int* erro
 
 #if defined(UVPP_HAS_DNS)
 std::shared_ptr<Resolver> Loop::MakeResolver(int* error) { return Resolver::Create(this, error); }
+#endif
+
+#if defined(UVPP_HAS_FS)
+std::shared_ptr<Fs> Loop::MakeFs(int* error) { return Fs::Create(this, error); }
 #endif
 
 // --- loop-bound children -----------------------------------------------------

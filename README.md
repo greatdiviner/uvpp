@@ -4,7 +4,7 @@
 
 - libuv 版本：**v1.53.0**（CMake 默认值，可通过 `UVPP_LIBUV_TAG` 改）
 - 语言 / 编译期：C++17，无第三方依赖（除 libuv 本身）；库目标默认以 `-fno-exceptions` / `/EHs-c-` 编译
-- 已实测：Windows 10/11 x64 + MSVC 14.44（Debug / Release，54 个单测全绿）
+- 已实测：Windows 10/11 x64 + MSVC 14.44（Debug / Release，65 个单测全绿）
 - 已具备构建支持：macOS arm64、Linux x86_64、Android arm64-v8a、iOS arm64（交叉编译默认关测试，需对应 SDK/NDK 实机验证）
 
 ## 错误处理：只有错误码
@@ -35,6 +35,8 @@ if (rc < 0) { /* ... */ }
 | `Tcp` | `uv_tcp_t` | **客户端**（`Connect`）与**服务端**（`Bind`+`Listen`+accept 回调），`ReadStart/Write/TryWrite/Shutdown/SetNoDelay/SetKeepAlive` | loop 线程（`Close()` 除外） |
 | `Udp` | `uv_udp_t` | **服务端**（`Bind`+`RecvStart`+`SendTo`）与**客户端**（`Connect`+`Send`+`RecvStart`），广播/TTL/组播选项 | 同上 |
 | `Endpoint` | — | IPv4/IPv6 地址值类型，`Parse/ToString/Local/Remote` | 无约束 |
+| `Fs` | `uv_fs_*` | **异步文件 IO**：`Open/Read/ReadV/Write/WriteV/SendFile/Fsync/Fstat/Stat/Scandir/Rename/CopyFile/...`，带偏移、零拷贝 | 调用在 loop 线程，回调在 loop 线程 |
+| `File` | `uv_file` | fd 的 RAII 拥有者，析构即 `close(2)`，`Read/Write/Fstat/...` 转发给 `Fs` | `Close()` 任意线程 |
 | `Resolver` / `ResolveRequest` | `GetAddrInfoExW` / `CFHost` / `uv_getaddrinfo` | 异步域名解析，返回值是 `Address` 而非 `addrinfo*` | `Resolve()` 任意线程，回调在 loop 线程 |
 
 设计取舍与参考实现缺陷逐条分析见 [docs/DESIGN.md](docs/DESIGN.md)。
@@ -53,7 +55,7 @@ target_link_libraries(app PRIVATE uvpp::uvpp)
 
 # 方式二：先安装，再 find_package
 #   cmake --install build --prefix /opt/uvpp
-#   find_package(uvpp 1.0 REQUIRED)
+#   find_package(uvpp 2.1 REQUIRED)
 # 方式三：add_subdirectory(third_party/uvpp)
 ```
 
@@ -82,7 +84,7 @@ int main() {
 }
 ```
 
-`Loop::RunAfter / RunEvery / MakeAsync / MakePoll / MakeSignal / MakeTcp / MakeResolver` 是不用自己 `Create` 的便捷工厂；一次性定时器可以直接 `loop->RunAfter(1s, cb)`。
+`Loop::RunAfter / RunEvery / MakeAsync / MakePoll / MakeSignal / MakeTcp / MakeResolver / MakeFs` 是不用自己 `Create` 的便捷工厂；一次性定时器可以直接 `loop->RunAfter(1s, cb)`。
 
 ## TCP 与 UDP：客户端 + 服务端
 
@@ -137,6 +139,57 @@ dns->kind();                                // 实际用的是哪个后端
 - Linux/Android 的 `Cancel()` 是立即把请求标记为 `UV_ECANCELED`，不会真的打断线程池里那次 `getaddrinfo()`（`uv_cancel()` 对已开始执行的请求返回 `UV_EBUSY`）。
 - `-DUVPP_DNS=OFF` 可以整块关掉（Android 等裁剪场景），此时 `Loop::MakeResolver()` 不参与编译。
 
+## 异步文件 IO：uv_fs
+
+`uv_fs_*` 是**请求式** API（不是句柄，不能 `uv_close`、不能取消），所以 uvpp 的形状是"提交返回 `int`，结果在回调里"：
+
+```cpp
+auto fs = loop->MakeFs(&rc);                  // 一个 loop 一个就够，但可以建多个
+
+static char buffer[64 * 1024];                // 缓冲区归调用方，uvpp 不拷贝
+fs->Open(path, uvpp::fs::kReadWrite | uvpp::fs::kCreate | uvpp::fs::kTruncate, 0644,
+         [fs](int status, int fd) {
+           if (status < 0) { std::printf("%s\n", uvpp::StrError(status).c_str()); return; }
+           fs->Write(fd, uvpp::Buffer(buffer, sizeof buffer), 0,      // offset 0 = pwrite
+                     [](int write_status, std::size_t written) { ... });
+         });
+```
+
+`File` 是 fd 的 RAII 拥有者：`File::Open(fs, path, flags, mode, cb)` 成功后拿到 `shared_ptr<File>`，最后一个引用析构时用 `close(2)` 释放（不经过 loop，任意线程安全）。
+
+**为高效读写做的四件事**
+
+| 设计 | 换来什么 |
+| --- | --- |
+| 显式 `offset`（`>= 0` 就是 pread/pwrite） | 同一个 fd 上多个请求可以在池里**并行**跑，没有 seek 竞争，uvpp 内部不加锁；`fs::kCurrentOffset` 仍然走共享文件位置 |
+| 不拷贝数据 | `Buffer` 只是 `{char*, size}`，每个请求只分配一个请求结构体 |
+| `ReadV` / `WriteV` | 一次 readv/writev 覆盖多个缓冲区（scatter/gather） |
+| `SendFile` | 内核内部拷贝，用户态不落缓冲区 |
+
+**实测：64 MiB 文件复制（Windows 10 x64、Release、页缓存热、线程池默认 4 线程）**
+
+| 在飞块数 | 吞吐（3 次） |
+| --- | --- |
+| 1 | 1.05 / 1.02 / 1.36 GiB/s |
+| 2 | 1.39 / 1.37 / 1.38 GiB/s |
+| 4 | 1.39 / 1.39 / 1.42 GiB/s |
+| 8 | 1.44 / 1.43 / 1.42 GiB/s |
+| 16 | 1.09 / 1.07 / 1.08 GiB/s |
+
+复现：`uvpp_example_file_copy <parallel>`（不带参数就是 64 MiB 自生成自校验）。结论：offset 化让单 fd 的读写能重叠，2–8 块就到顶；16 块反而退化——libuv 线程池默认只有 4 个线程，再多的请求只是在队列里排队并让写操作互相打断。想突破这个上限得换 `io_uring` / IOCP 的专用通道，那不是封装层能解决的。
+
+**边界与坑**
+
+- 请求不是句柄，**不能取消**；libuv 一定会回调（除非进程没了）。`uv_fs_req_cleanup` 由 uvpp 在回调之后自动做，用户不需要碰 `uv_fs_t`。
+- 单个 `Buffer` 上限 4 GiB：`uv_buf_t::len` 在 Windows 上是 32 位，uvpp 直接返回 `UV_EINVAL` 而不是静默截断。
+- `Pending()` 是在飞请求数；**不要在有请求在飞时销毁 `Loop`**——`uv_loop_close()` 会返回 `UV_EBUSY`，uvpp 的拆除逻辑会宁可泄漏也不 UAF，但这不该被依赖。
+- 在某个 fd 的请求还没回调时关闭它，是竞态；先等回调。
+- `Scandir` 一次性把整个目录读进内存（`std::vector<DirEntry>`）；百万级目录请用 libuv 的 `uv_fs_opendir/readdir` 流式接口（本模块未封装）。
+
+已封装：`Open/Close/Read/ReadV/Write/WriteV/SendFile/Fsync/Fdatasync/Ftruncate/Fstat/Stat/Lstat/Unlink/Mkdir/Rmdir/Rename/CopyFile/Access/Chmod/Utime/Link/Symlink/Readlink/Realpath/Scandir`。
+未封装：`mkstemp/mkdtemp`、`futime/lutime/fchmod/chown`、`statfs`、`opendir/readdir` 流式遍历、`uv_fs_event`/`uv_fs_poll`（平台语义差异大，见 DESIGN §11）。
+`-DUVPP_FS=OFF` 可以整块关掉，此时 `Loop::MakeFs()` 与 `uvpp/fs.h` 都不参与编译。
+
 ## 线程模型
 
 libuv 的硬约束：**一个 loop 只能被一个线程驱动；`uv_close`、`uv_timer_start`、`uv_stop` 都不是线程安全的**。uvpp 把这条规则显式化：
@@ -166,7 +219,7 @@ libuv 的硬约束：**一个 loop 只能被一个线程驱动；`uv_close`、`u
 
 | 平台 | 最低版本 | 状态 | 构建命令 |
 | --- | --- | --- | --- |
-| Windows x64 (MSVC) | Windows 10 | 已编译 + 54 单测通过（Debug/Release，DNS 走 `GetAddrInfoExW`） | `cmake -S . -B build -G "Visual Studio 17 2022" -A x64` 然后 `cmake --build build --config Release` |
+| Windows x64 (MSVC) | Windows 10 | 已编译 + 65 单测通过（Debug/Release，DNS 走 `GetAddrInfoExW`） | `cmake -S . -B build -G "Visual Studio 17 2022" -A x64` 然后 `cmake --build build --config Release` |
 | macOS arm64 | macOS 11 Big Sur (2020) | 无本机验证，CI 覆盖（DNS 走 `CFHost`，已链 CFNetwork/CoreFoundation） | `cmake --preset macos-arm64 && cmake --build --preset macos-arm64` |
 | Linux x86_64 | Ubuntu 20.04 LTS | CI 覆盖（DNS 为线程池后端） | `cmake --preset linux-x64 && cmake --build --preset linux-x64` |
 | Android arm64-v8a | Android 10 (API 29) | 工具链就绪，需 NDK 验证（DNS 为线程池后端） | `ANDROID_NDK=/path/to/ndk cmake --preset android-arm64 && cmake --build --preset android-arm64` |
@@ -189,22 +242,22 @@ cmake --build build --config Debug          # 单配置生成器去掉 --config
 ./build/Debug/uvpp_tests.exe timer           # 按名字子串过滤
 ```
 
-测试是自带的轻量框架（`tests/test_framework.h`），覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
+测试是自带的轻量框架（`tests/test_framework.h`），覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
 
 ## 目录结构
 
 ```
-include/uvpp/     公共头文件（uvpp.h 为伞头；DNS 见 resolve.h）
-src/              实现（resolve.cc + 每平台一个后端：windows / apple / threadpool）
-tests/            自研轻量测试框架 + 9 组用例
-examples/         6 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / DNS）
+include/uvpp/     公共头文件（uvpp.h 为伞头；DNS 见 resolve.h，文件 IO 见 fs.h）
+src/              实现（resolve.cc + 每平台一个后端：windows / apple / threadpool；fs.cc）
+tests/            自研轻量测试框架 + 11 组用例
+examples/         8 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / DNS / 文件复制）
 cmake/            Findlibuv.cmake、包配置模板、Android/iOS 工具链
 docs/DESIGN.md    设计说明 + 参考实现缺陷对照
 ```
 
 ## 明确不做的事
 
-- 不接管 TCP/UDP/管道/文件系统的封装（`uv_tcp_t`、`uv_fs_*`、`uv_spawn`、`uv_thread_*`）——需要这些请在 uvpp 之上再包一层，或等后续的 `uvpp_stream` / `uvpp_fs` 可选模块。
+- 不接管管道、子进程、终端与文件变更监听（`uv_pipe_t`、`uv_spawn`、`uv_tty`、`uv_fs_event`）——需要这些请在 uvpp 之上再包一层，或等后续的 `uvpp_pipe` / `uvpp_spawn` 可选模块。
 - 不做 Promise/Future 风格的 API：回调 + `Cancel()` 已经够表达，协程适配属于使用方。
 - 不做跨 loop 的句柄迁移（libuv 不支持）。
 - 不隐藏线程规则：除了上表列出的接口，其余都要求 loop 线程，uvpp 用 `IsLoopThread()` 显式暴露而不是猜测。

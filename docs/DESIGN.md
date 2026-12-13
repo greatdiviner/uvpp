@@ -195,17 +195,15 @@ while (state == kRunning) { uv_run(UV_RUN_DEFAULT); if (!uv_loop_alive) break; }
 
 ## 11. 能力边界与可扩展方向
 
-已封装的：`uv_loop`、`uv_async`、`uv_timer`、`uv_poll`、`uv_signal`、`uv_idle`/`prepare`/`check`、`uv_queue_work`、`uv_tcp`、`uv_udp`、`uv_getaddrinfo`（Windows/Apple 上是系统异步解析）。
+已封装的：`uv_loop`、`uv_async`、`uv_timer`、`uv_poll`、`uv_signal`、`uv_idle`/`prepare`/`check`、`uv_queue_work`、`uv_tcp`、`uv_udp`、`uv_fs_*`（见 §14）、`uv_getaddrinfo`（Windows/Apple 上是系统异步解析）。
 
-libuv 还有一批原语 uvpp 没有包：`uv_fs_*`（异步文件 IO）、`uv_pipe_t`（管道/Unix domain socket）、`uv_getnameinfo`（反向解析）、`uv_spawn`（子进程 + 管道 stdio）、`uv_tty`（终端）、`uv_fs_event`/`uv_fs_poll`（文件变更）、`uv_udp` 组播加入/退出、`uv_random`、`uv_os_*`（环境变量/主机名/网卡）、`uv_thread`/`uv_rwlock`/`uv_sem`（跨线程同步原语）、`uv_key_t`（线程局部）、`uv_metrics`（loop 计量）。
-
-其中 `uv_fs_*` 值得单独说：它是**请求型 API**（和 `uv_work` 一样没有 close 回调），语义是"提交到线程池、回调回 loop 线程"，天然适合套 §8 里 `Work` 的 `State` 模式，加一层 `Fs::ReadFile(path, cb)` 之类的封装成本不高。真正的坑不在封装，而在**它是线程池实现的**：默认 4 个线程，大文件吞吐受限于池大小（`UV_THREADPOOL_SIZE`），且和 `uv_getaddrinfo`、`uv_work` 抢同一批线程——所以"异步文件读写"能给的是"不阻塞 loop"，不是"高吞吐 IO"。要吞吐得上 `io_uring`/`kqueue`/`IOCP` 的专用方案。
+libuv 还有一批原语 uvpp 没有包：`uv_pipe_t`（管道/Unix domain socket）、`uv_getnameinfo`（反向解析）、`uv_spawn`（子进程 + 管道 stdio）、`uv_tty`（终端）、`uv_fs_event`/`uv_fs_poll`（文件变更）、`uv_udp` 组播加入/退出、`uv_random`、`uv_os_*`（环境变量/主机名/网卡）、`uv_thread`/`uv_rwlock`/`uv_sem`（跨线程同步原语）、`uv_key_t`（线程局部）、`uv_metrics`（loop 计量）。
 
 按收益/成本排序，后续扩展的建议是：
 
-1. **`uv_fs` 的薄封装**（建议做成可选模块 `uvpp_fs`）：只包常用项（read/write/open/close/stat/mkdir/unlink/rename/scandir），统一 `callback(int status, ...)`；注意它会和 DNS/`Work` 抢同一批线程池线程，且 `uv_fs_*` 的 callback 里拿到的 `uv_fs_t` 必须 `uv_fs_req_cleanup`。
-2. **`Pipe`**（复用 §13 的 stream 骨架：`uv_pipe_t` 与 `uv_tcp_t` 的读写路径完全相同，只差 `open`/`bind`/`listen`），Unix domain socket 和 stdio 管道都靠它。
-3. **`uv_getnameinfo` 反向解析 + `uv_spawn`**：前者可以并进 §9 的 `Resolver`（`Reverse()`），后者是"写工具"的刚需。
+1. **`Pipe`**（复用 §13 的 stream 骨架：`uv_pipe_t` 与 `uv_tcp_t` 的读写路径完全相同，只差 `open`/`bind`/`listen`），Unix domain socket 和 stdio 管道都靠它。
+2. **`uv_getnameinfo` 反向解析 + `uv_spawn`**：前者可以并进 §9 的 `Resolver`（`Reverse()`），后者是"写工具"的刚需，并且要复用 `Pipe`。
+3. **`uv_random` / `uv_os_*` 的零碎补全**：都是同步的薄取值函数，套 `int* error` 风格即可。
 4. **Promises/coroutine 外观**（`co_await loop->Await(...)`）：纯增值，等 1、2 稳定后再做，否则会锁死 API 形状。
 5. **代价高、收益低的**：`uv_fs_event`（平台差异极大：inotify/FSEvents/RDCW，且语义不一致）、`uv_tty`（终端能力弱，Windows 上更弱）、`uv_thread` 系列（C++ 标准库已经够用，包了只是增加不一致）。
 
@@ -233,3 +231,35 @@ libuv 还有一批原语 uvpp 没有包：`uv_fs_*`（异步文件 IO）、`uv_p
 **请求的生命周期**：`uv_write_t` / `uv_shutdown_t` / `uv_udp_send_t` 都不是 handle，不能 `uv_close`，而且 libuv 只保证"buffers 在回调前有效"。因此每次写都 `new` 一个请求结构（`uv_xxx_t` 必须是第一个成员，回调里用 `reinterpret_cast` 还原），里面放 `std::string` 拷贝 + 回调；`uv_write` 返回错误时立刻 `delete`，否则等回调里释放。关闭句柄时 libuv 会以 `UV_ECANCELED` 回调未完成的请求，所以这条路径不会泄漏。
 
 **读缓冲**：每个连接/套接字持有一块 `std::vector<char>`（TCP 默认 16 KiB，UDP 默认 64 KiB），在 `alloc_cb` 里复用，并把 `string_view` 交给回调——只在本次回调内有效。省掉了"每次 read 都 malloc/free"，代价是"回调里不能保存 `string_view`"，这一点写在 `ReadCallback` / `RecvCallback` 的注释里。UDP 的 `UV_UDP_PARTIAL` 映射成 `UV_EMSGSIZE`，让"数据被截断"和"完整收到"在错误码上可区分。
+
+## 14. uv_fs：请求型 API、offset 化，以及线程池的天花板
+
+**它不是句柄。** `uv_fs_t` 和 `uv_work_t` 一样不能 `uv_close`、不能取消，libuv 只保证"回调会来，或者进程没了"。所以形状是"提交返回 int，结果在回调里"，请求必须堆分配：`FsRequest` 里 `uv_fs_t` 是第一个成员，回调里 `reinterpret_cast` 还原成结构体，调完用户回调再 `uv_fs_req_cleanup()`，最后析构释放。
+
+cleanup **必须**放在用户回调之后：`uv_fs_stat()` 的 `statbuf`、`uv_fs_scandir()` 的 `dirents`、`uv_fs_readlink()`/`realpath()` 的 `ptr` 都挂在 `req` 上，cleanup 会把它们 free 掉。顺序反了就是 UAF。
+
+**`req->result` 是"结果"，不是"状态"。** `open` 返回 fd、`read`/`write`/`sendfile` 返回字节数、`scandir` 返回条目数、其余返回 0，出错才是负值。如果把它直接当 status 交出去，调用方拿到的 `status == 5` 既不是成功也不是失败。uvpp 在 `CompleteRequest()` 里统一归一成 `status = result < 0 ? result : 0`，真实结果从 `raw->result` 取——一次归一，而不是 25 个回调各写一遍（第一版就是各写一遍，测出来 `open_status == 5`，全组用例红）。
+
+**为什么把 offset 做成必填参数。** 只提供"读当前文件位置"的话，同一个描述符上的多个读必须串行，否则 seek 竞争；要并行就得 `dup()` 一堆 fd。`pread`/`pwrite` 把位置放进参数，于是**一个 fd 就能承载任意多个并行分块**，uvpp 内部也不需要为 fd 加锁。`fs::kCurrentOffset`（-1）保留顺序语义给"追加写""流式读"这类场景。
+
+**零拷贝与缓冲复用。** `Buffer` 就是 `{char*, size}`，uvpp 只存指针；请求结构体是唯一分配。单缓冲区路径（最常见）不碰 `std::vector`，只有 `ReadV/WriteV` 才把 `uv_buf_t` 数组放进请求。`ReadV/WriteV` 一次系统调用处理多段（scatter/gather），`SendFile` 在内核里拷，用户态不出缓冲区。
+
+**4 GiB 上限来自 libuv，不是 uvpp。** `uv_buf_init()` 收 `unsigned int`，Windows 上 `uv_buf_t::len` 是 `ULONG`。所以超限的 `Buffer` 直接返回 `UV_EINVAL`，不静默截断。
+
+**在飞计数用 `shared_ptr<detail::FsState>` 而不是裸成员。** 这样请求比 `Fs` 活得久也不 UAF：回调只碰 `state`，不碰 `Fs`。代价是每个请求一次 `shared_ptr` 拷贝。`Pending()` 读到的是真实在飞数。
+
+**`~Loop` 与在飞请求。** 有未完成请求时 `uv_loop_close()` 返回 `UV_EBUSY`，§7 的 teardown 走的是"宁可泄漏内存也不 UAF"的分支。所以规则写在 `Fs` 的类注释里：销毁 loop 前等 `Pending() == 0`。
+
+**`File` 的析构为什么同步 `close(2)`。** 关闭不需要 loop：`close` 是一次系统调用（微秒级），任意线程都安全。如果改成 post 给 loop，loop 已经停了就永远关不掉，fd 泄漏；而"等 loop 下一次迭代"还会让析构的语义依赖 loop 状态。代价是析构里可能有一次系统调用——对 RAII 来说这是正确取舍。`File::Close()` 则先把 `fd_` 置 -1（之后的调用立刻 `UV_EBADF`），再把关闭投给线程池。
+
+**实测：64 MiB 复制（Windows 10 x64、Release、页缓存热、`UV_THREADPOOL_SIZE` 默认 4）**
+
+| 在飞块数 | 1 | 2 | 4 | 8 | 16 |
+| --- | --- | --- | --- | --- | --- |
+| 吞吐 GiB/s | 1.02–1.36 | 1.37–1.39 | 1.39–1.42 | 1.42–1.44 | 1.07–1.09 |
+
+单流已经接近页缓存带宽，2–8 流再多挤出 ~35%，16 流反而退化。原因不是 uvpp 的开销，而是**线程池只有 4 个线程**：每个 1 MiB 块要一次 read + 一次 write，两个系统调用都要抢线程；在飞请求超过池容量后只是排队，而且 16 个块交替写同一个文件会打乱内核的写合并。
+
+结论要说得直白：**`uv_fs` 能保证的是"不阻塞 loop"，吞吐上限是线程池**。真要吃满 NVMe 得上 `io_uring`（Linux）、`kqueue`+`aio`、或 IOCP 的 overlapped 文件句柄——那是另一套绑定，不该伪装成 uvpp 的默认路径。`ReadV/WriteV`+offset 已经把"在池子里能拿到的并行度"拿满了。
+
+**没封装的 fs 能力，以及为什么**：`uv_fs_opendir/readdir/closedir`（流式遍历，`Scandir` 一次性读全目录已经覆盖 99% 场景）、`statfs`（Windows 上语义和字段都不齐）、`futime`/`lutime`/`fchmod`/`chown`（低频，且 Windows 基本是空操作）、`mkstemp`/`mkdtemp`（`Open` + `EXCL` 能拼出来）、`uv_fs_event`/`uv_fs_poll`（平台差异极大，见 §11）。

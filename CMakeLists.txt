@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 2.0.0
+  VERSION 2.1.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/"
   LANGUAGES C CXX)
@@ -28,6 +28,7 @@ option(UVPP_DNS "Build the asynchronous resolver (uvpp::Resolver)" ON)
 option(UVPP_DNS_NATIVE_ASYNC
   "Use the platform's own asynchronous resolver (GetAddrInfoExW / CFHost) instead of libuv's thread pool"
   ON)
+option(UVPP_FS "Build the asynchronous filesystem module (uvpp::Fs)" ON)
 
 set(UVPP_LIBUV_PROVIDER "auto" CACHE STRING
     "Where libuv comes from: auto | fetch | vendored | system")
@@ -125,6 +126,13 @@ if(UVPP_DNS)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_DNS=1)
 endif()
 
+# Asynchronous filesystem access: a single translation unit, no platform
+# specific code, so it builds everywhere libuv builds.
+if(UVPP_FS)
+  target_sources(uvpp PRIVATE src/fs.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_FS=1)
+endif()
+
 target_compile_features(uvpp PUBLIC cxx_std_17)
 set_target_properties(uvpp PROPERTIES
   CXX_EXTENSIONS OFF
@@ -176,6 +184,9 @@ if(UVPP_BUILD_TESTS)
     tests/test_tcp.cc
     tests/test_udp.cc
     tests/test_resolve.cc)
+  if(UVPP_FS)
+    target_sources(uvpp_tests PRIVATE tests/test_fs.cc)
+  endif()
   target_link_libraries(uvpp_tests PRIVATE uvpp)
   if(MSVC)
     target_compile_options(uvpp_tests PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
@@ -193,6 +204,9 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
                       tcp_echo udp_echo)
   if(UVPP_DNS)
     list(APPEND _uvpp_examples dns_resolve)
+  endif()
+  if(UVPP_FS)
+    list(APPEND _uvpp_examples file_copy)
   endif()
   foreach(example ${_uvpp_examples})
     add_executable(uvpp_example_${example} examples/${example}.cc)

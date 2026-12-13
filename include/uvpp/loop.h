@@ -23,6 +23,7 @@ class Idle;
 class Prepare;
 class Check;
 class Resolver;
+class Fs;
 class Tcp;
 class Udp;
 
@@ -137,6 +138,12 @@ class Loop {
   /// Asynchronous DNS resolver bound to this loop (see uvpp/resolve.h).
   /// Only available when the library was built with -DUVPP_DNS=ON (default).
   std::shared_ptr<Resolver> MakeResolver(int* error = nullptr);
+#endif
+
+#if defined(UVPP_HAS_FS)
+  /// Asynchronous filesystem access bound to this loop (see uvpp/fs.h).
+  /// Only available when the library was built with -DUVPP_FS=ON (default).
+  std::shared_ptr<Fs> MakeFs(int* error = nullptr);
 #endif
 
  private:
