@@ -281,6 +281,31 @@ cmake --build build --config Debug          # 单配置生成器去掉 --config
 
 测试是自带的轻量框架（`tests/test_framework.h`），覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
 
+## 安装与接入
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+cmake --install build --prefix /path/to/prefix
+```
+
+装出来的东西：
+
+```
+include/uvpp/*.h                 公共头（version.h 由 CMake 生成）
+include/uvpp/detail/*.h          实现细节，跟着一起装（公共头会引用）
+lib/cmake/uvpp/                  uvpp-config.cmake / uvpp-targets.cmake / Findlibuv.cmake
+```
+
+接入方只需要：
+
+```cmake
+find_package(uvpp 2.2 REQUIRED)
+target_link_libraries(app PRIVATE uvpp::uvpp)
+```
+
+`include/uvpp/detail/` 是装出来的实现细节，不是 API 承诺，别在业务代码里直接 include。**libuv 的静态/动态选择由构建它的那份 CMake 决定**：如果 `libuv::libuv` 解析到共享版（Windows 上会装出 `uv.dll` + `uv.lib`），那么 uvpp 的消费者运行时也需要 `uv.dll` 在 PATH 或 exe 同目录；发布静态产物时请让 libuv 走 `uv_a`。`tests/package-consumer/` 是一个只靠 `CMAKE_PREFIX_PATH` 就能 configure 的最小消费者，CI 的 `install-and-consume` 作业就是跑它——这是唯一能发现导出目标或包配置写错的办法。
+
 ## 目录结构
 
 ```

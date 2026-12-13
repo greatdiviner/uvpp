@@ -95,6 +95,31 @@ jobs:
           g++ --version | head -n 1
           ldd --version | head -n 1
 
+  # The exported package is only worth anything if a project that has never
+  # seen the source tree can find_package(uvpp) and link. This job installs to a
+  # throw-away prefix and builds tests/package-consumer against it with nothing
+  # but CMAKE_PREFIX_PATH.
+  package-consumer:
+    name: install-and-consume
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test uvpp
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DUVPP_BUILD_TESTS=OFF -DUVPP_BUILD_EXAMPLES=OFF
+          cmake --build build --parallel
+      - name: Install to a prefix
+        run: cmake --install build --config Release --prefix "${PWD}/stage"
+      - name: Configure and build a consumer that only knows the prefix
+        run: |
+          cmake -S tests/package-consumer -B build/consumer -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${PWD}/stage"
+          cmake --build build/consumer --parallel
+      - name: Run the consumer
+        run: LD_LIBRARY_PATH="${PWD}/stage/lib" ./build/consumer/uvpp_package_consumer
+
   android:
     name: android-aarch64
     runs-on: ubuntu-latest
