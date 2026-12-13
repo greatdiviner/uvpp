@@ -117,6 +117,7 @@ while (state == kRunning) { uv_run(UV_RUN_DEFAULT); if (!uv_loop_alive) break; }
 ## 7. `~Loop` 的 teardown 顺序（每一步都有原因）
 
 ```
+0. 注册的子对象 OnLoopShutdown()              // DNS resolver 先停泵
 1. state = kClosed；tearing_down = true        // Post 从此失败，不再接受新任务
 2. DiscardTasks()                              // 丢弃，不执行
 3. uv_walk 收集句柄到 vector                    // 不在 walk 回调里改队列
@@ -126,6 +127,7 @@ while (state == kRunning) { uv_run(UV_RUN_DEFAULT); if (!uv_loop_alive) break; }
 7. uv_loop_close()
 ```
 
+- **第 0 步是给"不是句柄的东西"留的**：DNS resolver 自带泵线程并会往 loop 里 `Post`，但它不是 `uv_handle_t`，`uv_walk` 看不见它。如果等第 2 步之后才发现它，它会继续往已关闭的队列里投递、并在 loop 死后回调。所以 `Loop` 维护一个 `std::vector<detail::LoopChild*>`（`AddChild`/`RemoveChild`），析构时先快照再逐个 `OnLoopShutdown()`。
 - **第 2 步丢弃而不是执行**：队列里的任务常常捕获了调用方的栈变量（`RunInLoopSync` 超时后尤其如此），loop 销毁时这些栈帧早已不在，执行它们就是 UAF。真正需要"跑完再退"的语义由 `Stop()` + 正常 `Run()` 退出提供，而不是靠析构兜底。
 - **第 3 步先收集**：`uv_walk` 的回调里调用 `uv_close` 会改动 libuv 的 handle 队列，边遍历边改是未定义行为。
 - **第 4 步必须早于第 6 步**：`uv_async_t` 一旦 init 就是 active handle，只要它还开着，`uv_loop_alive()` 永远为真，drain 必然跑满全部预算。早期版本把它放在 drain 之后，`stop_returns_promptly` 用例实测多花 2 秒，就是这个原因。
@@ -151,25 +153,58 @@ while (state == kRunning) { uv_run(UV_RUN_DEFAULT); if (!uv_loop_alive) break; }
 1. **loop 线程归属误判**：`Loop` 构造函数把 `thread` 设成创建线程 id，于是主线程调 `RunInLoopSync` 时被误判为 loop 线程、任务就地执行，绕过了队列（顺序断言失败）。修正：构造时 thread id 为空（"未运行前无人是 loop 线程"），另设 `AdoptDriverThread()` 供手动驱动场景登记。
 2. **析构期执行残留任务**：断言抛异常后栈展开，`~Loop` 又去 `DrainAll()` 执行队列里 200 个捕获了已销毁栈变量的 lambda，直接 AV（`0xC0000005`）。修正：改为 `DiscardTasks()`，语义写进注释和本文 §7。
 
-## 9. 平台差异与取舍
+## 9. 异步 DNS：为什么不能只用 `uv_getaddrinfo`
+
+需求原话是"尽量不要包装系统同步 api 为异步，而是直接基于系统异步解析接口"，而 `uv_getaddrinfo()` 恰好是前者：它是 `getaddrinfo()` + libuv 线程池。所以这里做了三层结构，而不是一行包装。
+
+**结构**：`detail::ResolverBackend`（`Start / Submit / Stop / kind`）抽象出"后端"，每个平台一个 TU（`resolve_windows.cc` / `resolve_apple.cc` / `resolve_threadpool.cc`），由 `CreateResolverBackend()` 工厂选一个；`uvpp::Resolver` 只管 pending 计数、loop 归属和回调派发，不关心底下是谁。线程池后端始终一起编译，既做 Linux/Android 的实现，也做原生后端 `Start()` 失败时的兜底。
+
+**Windows：`GetAddrInfoExW()` + OVERLAPPED + 完成例程**
+
+- 为什么必须有泵线程：完成例程是 APC，只投递给**发起调用的线程**，而且要在 alertable wait 里才会执行。libuv 的 loop 线程永远不进 alertable wait，所以"发起"和"等待"都得放在一个我们自己的线程上。
+- 本机探针实测（`build/probe_async_dns.cc`）：`GetAddrInfoExW("localhost")` 返回 **997 `WSA_IO_PENDING`**，完成例程在 **另一个线程**（池线程 14984，发起线程 10388）里执行。也就是说 Windows 的实现既可能把完成例程当 APC 投给发起线程，也可能用池线程回调。
+- 两个直接结论：① 泵线程不能用 `SleepEx(INFINITE, TRUE)` 傻等（探针这样写就挂死了），必须 `WaitForMultipleObjectsEx(..., TRUE)` 轮询 alertable 等待；② `Finish()` 必须假定"回调可能在任何线程"，因此全锁保护 + `finished.exchange()` 抢占。
+- 同步完成路径（缓存命中时返回 0）也必须处理：此时不会有 APC，直接 `Finish()`。
+- 取消：`GetAddrInfoExCancel(&cancel_handle)`，完成例程随后回报 `ERROR_CANCELLED` → `UV_ECANCELED`；还在排队没发出去的请求直接就地完成，不必等泵。
+
+**Apple：`CFHost`（mDNSResponder）**
+
+- 它是系统解析器本体，所以 `/etc/hosts`、scoped resolver、`.local` 语义全都保留——这不是"另一个 DNS 客户端"。
+- `CFHost` 不是线程安全的：发起、取消、释放全部只在泵线程；其它线程只置标志 + 唤醒。
+- 回调只在 run loop 跑着时到达，所以泵线程用 `CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true)` 推进。
+- `CFHost` 没有 port/family 入参：端口只能来自数字型 service，family 只能解析后过滤，二者都写进了 README 的限制清单。
+
+**Linux / Android：诚实标注，不假装**
+
+内核没有异步 NSS 解析器（glibc `getaddrinfo_a` 内部也是线程），要"彻底无线程"只能自己发 UDP DNS 报文，但那会绕过 `/etc/hosts`、`nsswitch.conf`、systemd-resolved、mDNS 和搜索域——语义变了，不该由封装层偷偷替换。所以这里保留线程池后端，并通过 `Resolver::kind()` 让调用方在运行时能看出拿到的是哪一种。
+
+**生命周期上的四个坑**
+
+1. `ResolveJob` 必须 `shared_ptr` 双持有（用户手里的 `ResolveRequest` + 后端记录）：用户丢掉 request 不代表查询结束，OS 还会回调。
+2. 取消需要"反向指针"：`SetCancelHook` 装一个后端回调，**后端销毁前必须清空**，否则用户线程调 `Cancel()` 时会回调到已死的后端。
+3. `Resolver` 不是 handle，`uv_walk` 找不到它 → 就是 §7 第 0 步的 `LoopChild`。另外 pending 计数要在 `Submit()` **之前** +1，因为后端可能同步完成（空 host、数字 IP、已取消）。
+4. 泵线程退出后仍可能有一两个请求没等到系统回调。此时选择**故意泄漏**那条后端记录（`GetAddrInfoExW` 还要往里写 OVERLAPPED），把 job 标成 cancelled 后不再触碰——"泄漏 100 字节"远好于 UAF。
+
+## 10. 平台差异与取舍
 
 - **`uv_poll`**：Windows 只支持 socket，所以 `Poll::FromFd()` 在 Windows 抛 `Error`，`FromSocket()` 全平台可用。想统一体验就永远用 socket。
 - **`uv_signal`**：Windows 只有 `SIGINT`/`SIGBREAK` 会真正投递。libuv 对 `SIGUSR1`（=10）这类非法值只做 `signum <= 0 || >= NSIG` 的范围检查，会"注册成功但永不触发"——uvpp 在 Windows 上主动抛 `Error(UV_ENOSYS)`，避免用户等一个不会来的事件。
 - **`uv_work_t` 不是 handle**：没有 close 回调、不能 `uv_close`。`Work` 因此不继承 `Handle`，改用独立的 `Work::State`（`refs = 2`：wrapper + 请求），after 回调里释放请求侧引用。这也让"Work 对象先死、任务后完成"成为合法用法（`work.survives_work_object_destruction`）。
 - **iOS/Android**：都是"库能编，运行要贴平台"，所以 uvpp 不做 `ALooper`/`BGTaskScheduler` 集成，只在文档里说明 loop 必须跑在自己拥有的线程上。
+- **DNS 后端**：Windows 走 `GetAddrInfoExW`、Apple 走 `CFHost`、Linux/Android 只能是线程池（§9）。这条差异不像 `uv_poll` 那样能在编译期报错，所以用 `Resolver::kind()` 暴露出来，让调用方自己决定要不要在 Linux 上换方案。
 
-## 10. 能力边界与可扩展方向
+## 11. 能力边界与可扩展方向
 
-libuv 还有一大批原语 uvpp 没有包：`uv_fs_*`（异步文件 IO）、`uv_tcp_t`/`uv_udp_t`/`uv_pipe_t`（流式套接字与管道）、`uv_dns`（`uv_getaddrinfo`/`uv_getnameinfo`）、`uv_spawn`（子进程 + 管道 stdio）、`uv_tty`（终端）、`uv_fs_event`/`uv_fs_poll`（文件变更）、`uv_udp` 组播、`uv_random`、`uv_os_*`（环境变量/主机名/网卡）、`uv_thread`/`uv_rwlock`/`uv_sem`（跨线程同步原语）、`uv_key_t`（线程局部）、`uv_metrics`（loop 计量）。
+libuv 还有一大批原语 uvpp 没有包：`uv_fs_*`（异步文件 IO）、`uv_tcp_t`/`uv_udp_t`/`uv_pipe_t`（流式套接字与管道）、`uv_getnameinfo`（反向解析，`uv_getaddrinfo` 已由 §9 的 DNS 模块接管）、`uv_spawn`（子进程 + 管道 stdio）、`uv_tty`（终端）、`uv_fs_event`/`uv_fs_poll`（文件变更）、`uv_udp` 组播、`uv_random`、`uv_os_*`（环境变量/主机名/网卡）、`uv_thread`/`uv_rwlock`/`uv_sem`（跨线程同步原语）、`uv_key_t`（线程局部）、`uv_metrics`（loop 计量）。
 
 其中 `uv_fs_*` 值得单独说：它是**请求型 API**（和 `uv_work` 一样没有 close 回调），语义是"提交到线程池、回调回 loop 线程"，天然适合套 §8 里 `Work` 的 `State` 模式，加一层 `Fs::ReadFile(path, cb)` 之类的封装成本不高。真正的坑不在封装，而在**它是线程池实现的**：默认 4 个线程，大文件吞吐受限于池大小（`UV_THREADPOOL_SIZE`），且和 `uv_getaddrinfo`、`uv_work` 抢同一批线程——所以"异步文件读写"能给的是"不阻塞 loop"，不是"高吞吐 IO"。要吞吐得上 `io_uring`/`kqueue`/`IOCP` 的专用方案。
 
 按收益/成本排序，后续扩展的建议是：
 
-1. **流抽象**（`Stream` 基类 + `Tcp`/`Pipe` 读写、`connect`、`listen`、backpressure 用 `uv_read_start/stop`）：这是 libuv 最有价值的部分，也是 uvpp 最明显的缺口；封装重点是"读回调里必须能把 `shared_ptr` 续命"和"写队列 + `uv_write` 的 buffer 生命周期"。
-2. **`uv_fs` 的薄封装**：只包常用项（read/write/open/close/stat/mkdir/unlink/rename/scandir），统一 `callback(Error, result)`。
-3. **DNS**（`uv_getaddrinfo`）与 **`uv_spawn`**：前者是网络客户端的第一步，后者是"写工具"的刚需。
+1. **流抽象**（`Stream` 基类 + `Tcp`/`Pipe` 读写、`connect`、`listen`、backpressure 用 `uv_read_start/stop`）：这是 libuv 最有价值的部分，也是 uvpp 现在最明显的缺口；封装重点是"读回调里必须能把 `shared_ptr` 续命"和"写队列 + `uv_write` 的 buffer 生命周期"。
+2. **`uv_fs` 的薄封装**（建议做成可选模块 `uvpp_fs`）：只包常用项（read/write/open/close/stat/mkdir/unlink/rename/scandir），统一 `callback(Error, result)`；注意它会和 DNS/`Work` 抢同一批线程池线程。
+3. **`uv_getnameinfo` 反向解析 + `uv_spawn`**：前者可以并进 §9 的 `Resolver`（`Reverse()`），后者是"写工具"的刚需。
 4. **Promises/coroutine 外观**（`co_await loop->Await(...)`）：纯增值，等 1、2 稳定后再做，否则会锁死 API 形状。
 5. **代价高、收益低的**：`uv_fs_event`（平台差异极大：inotify/FSEvents/RDCW，且语义不一致）、`uv_tty`（终端能力弱，Windows 上更弱）、`uv_thread` 系列（C++ 标准库已经够用，包了只是增加不一致）。
 
-uvpp 当前选择"不做"而不是"做一半"，是因为 `uv_poll` + `uv_work` + `uv_timer` 已经能覆盖"事件循环骨架"，剩下的按需增量添加不会破坏已有 API。
+uvpp 当前选择"不做"而不是"做一半"，是因为 `uv_poll` + `uv_work` + `uv_timer` + `Resolver` 已经能覆盖"事件循环骨架 + 网络客户端第一步"，剩下的按需增量添加不会破坏已有 API。

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 1.0.0
+  VERSION 1.1.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/"
   LANGUAGES C CXX)
@@ -24,6 +24,10 @@ endif()
 option(UVPP_BUILD_TESTS "Build the uvpp test suite" ${_uvpp_default_tools})
 option(UVPP_BUILD_EXAMPLES "Build the uvpp examples" ${_uvpp_default_tools})
 option(UVPP_INSTALL "Generate install and export rules" ON)
+option(UVPP_DNS "Build the asynchronous resolver (uvpp::Resolver)" ON)
+option(UVPP_DNS_NATIVE_ASYNC
+  "Use the platform's own asynchronous resolver (GetAddrInfoExW / CFHost) instead of libuv's thread pool"
+  ON)
 
 set(UVPP_LIBUV_PROVIDER "auto" CACHE STRING
     "Where libuv comes from: auto | fetch | vendored | system")
@@ -99,6 +103,25 @@ add_library(uvpp
 
 add_library(uvpp::uvpp ALIAS uvpp)
 
+# Asynchronous DNS: one platform translation unit per build. The Apple one is a
+# CFNetwork translation unit, the Windows one needs ws2tcpip.h and the thread
+# pool flavour builds everywhere (it is also the fallback and always linked, so
+# a native backend that cannot start still leaves a working Resolver).
+if(UVPP_DNS)
+  target_sources(uvpp PRIVATE src/resolve.cc src/resolve_threadpool.cc)
+  if(UVPP_DNS_NATIVE_ASYNC AND WIN32)
+    target_sources(uvpp PRIVATE src/resolve_windows.cc)
+    target_compile_definitions(uvpp PRIVATE UVPP_DNS_WINDOWS=1)
+  elseif(UVPP_DNS_NATIVE_ASYNC AND APPLE)
+    target_sources(uvpp PRIVATE src/resolve_apple.cc)
+    target_compile_definitions(uvpp PRIVATE UVPP_DNS_APPLE=1)
+    find_library(UVPP_CFNETWORK_FRAMEWORK CFNetwork REQUIRED)
+    find_library(UVPP_COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
+    target_link_libraries(uvpp PRIVATE ${UVPP_CFNETWORK_FRAMEWORK} ${UVPP_COREFOUNDATION_FRAMEWORK})
+  endif()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_DNS=1)
+endif()
+
 target_compile_features(uvpp PUBLIC cxx_std_17)
 set_target_properties(uvpp PROPERTIES
   CXX_EXTENSIONS OFF
@@ -132,7 +155,8 @@ if(UVPP_BUILD_TESTS)
     tests/test_poll.cc
     tests/test_signal.cc
     tests/test_work.cc
-    tests/test_lifetime.cc)
+    tests/test_lifetime.cc
+    tests/test_resolve.cc)
   target_link_libraries(uvpp_tests PRIVATE uvpp)
   if(MSVC)
     target_compile_options(uvpp_tests PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
@@ -146,7 +170,11 @@ if(UVPP_BUILD_TESTS)
 endif()
 
 if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
-  foreach(example basic_timer async_pingpong poll_readiness signal_watch work_pool)
+  set(_uvpp_examples basic_timer async_pingpong poll_readiness signal_watch work_pool)
+  if(UVPP_DNS)
+    list(APPEND _uvpp_examples dns_resolve)
+  endif()
+  foreach(example ${_uvpp_examples})
     add_executable(uvpp_example_${example} examples/${example}.cc)
     target_link_libraries(uvpp_example_${example} PRIVATE uvpp)
     if(MSVC)

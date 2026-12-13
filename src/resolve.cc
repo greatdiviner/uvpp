@@ -1,0 +1,230 @@
+// uvpp - a small RAII / smart-pointer C++ wrapper around libuv.
+//
+// SPDX-License-Identifier: MIT
+
+#include <uvpp/resolve.h>
+
+#include <utility>
+
+#include <uvpp/detail/resolve_backend.h>
+#include <uvpp/detail/resolve_job.h>
+#include <uvpp/loop.h>
+
+namespace uvpp {
+
+std::string Address::ToString() const {
+  if (port == 0) {
+    return ip;
+  }
+  if (family == AF_INET6) {
+    return "[" + ip + "]:" + std::to_string(port);
+  }
+  return ip + ":" + std::to_string(port);
+}
+
+const char* ResolveKindName(ResolveKind kind) noexcept {
+  switch (kind) {
+    case ResolveKind::kNativeAsync:
+      return "native-async";
+    case ResolveKind::kThreadPool:
+      return "thread-pool";
+  }
+  return "unknown";
+}
+
+namespace detail {
+
+ResolveJob::ResolveJob(Loop* in_loop, std::string in_host, Resolver::Callback in_callback,
+                       std::shared_ptr<std::atomic<std::size_t>> in_pending)
+    : loop(in_loop),
+      host(std::move(in_host)),
+      callback_(std::move(in_callback)),
+      pending_(std::move(in_pending)) {}
+
+void ResolveJob::Complete(int in_status, std::vector<Address> in_addresses) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (done_) {
+      return;
+    }
+    done_ = true;
+    status_ = in_status;
+    addresses_ = std::move(in_addresses);
+    // From here on the backend must not try to cancel through us anymore.
+    on_cancel_ = nullptr;
+  }
+  if (pending_) {
+    pending_->fetch_sub(1, std::memory_order_relaxed);
+  }
+
+  auto self = shared_from_this();
+  Loop* target = loop;
+  const bool posted = target != nullptr && target->Post([self]() {
+    Resolver::Callback callback;
+    int status = 0;
+    std::vector<Address> addresses;
+    {
+      std::lock_guard<std::mutex> lock(self->mutex_);
+      callback = std::move(self->callback_);
+      self->callback_ = nullptr;
+      status = self->status_;
+      addresses = self->addresses_;
+    }
+    if (callback) {
+      callback(status, std::move(addresses));
+    }
+  });
+
+  if (!posted) {
+    // The loop is gone: nothing can observe the result any more.
+    std::lock_guard<std::mutex> lock(mutex_);
+    callback_ = nullptr;
+  }
+}
+
+bool ResolveJob::RequestCancel() {
+  std::function<void(ResolveJob*)> hook;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (done_) {
+      return false;
+    }
+    hook = on_cancel_;
+  }
+  if (hook) {
+    hook(this);
+  }
+  return true;
+}
+
+void ResolveJob::SetCancelHook(std::function<void(ResolveJob*)> hook) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (done_) {
+    return;
+  }
+  on_cancel_ = std::move(hook);
+}
+
+bool ResolveJob::IsDone() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return done_;
+}
+
+int ResolveJob::status() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return status_;
+}
+
+std::vector<Address> ResolveJob::addresses() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return addresses_;
+}
+
+}  // namespace detail
+
+ResolveRequest::ResolveRequest(std::shared_ptr<detail::ResolveJob> job) : job_(std::move(job)) {}
+
+ResolveRequest::~ResolveRequest() = default;
+
+bool ResolveRequest::Cancel() { return job_ != nullptr && job_->RequestCancel(); }
+
+bool ResolveRequest::IsDone() const noexcept { return job_ == nullptr || job_->IsDone(); }
+
+int ResolveRequest::status() const noexcept { return job_ != nullptr ? job_->status() : 0; }
+
+std::vector<Address> ResolveRequest::addresses() const {
+  return job_ != nullptr ? job_->addresses() : std::vector<Address>();
+}
+
+const std::string& ResolveRequest::host() const noexcept {
+  static const std::string kEmpty;
+  return job_ != nullptr ? job_->host : kEmpty;
+}
+
+Resolver::Resolver(Loop* loop)
+    : pending_(std::make_shared<std::atomic<std::size_t>>(0)), loop_(loop) {
+  if (loop == nullptr) {
+    detail::ThrowInvalid("uvpp::Resolver", "loop must not be null");
+  }
+  if (!loop->AddChild(this)) {
+    detail::ThrowInvalid("uvpp::Resolver", "loop is already shut down");
+  }
+
+  // Preferred: the platform's own asynchronous resolver.
+  std::unique_ptr<detail::ResolverBackend> native = detail::CreateResolverBackend(loop);
+  if (native != nullptr && native->Start()) {
+    backend_ = std::move(native);
+  } else if (native != nullptr) {
+    native->Stop();
+  }
+
+  // Fallback: libuv's thread pool (blocking getaddrinfo on a pool thread).
+  if (backend_ == nullptr) {
+    std::unique_ptr<detail::ResolverBackend> pool = detail::CreateThreadPoolResolverBackend(loop);
+    if (pool != nullptr && pool->Start()) {
+      backend_ = std::move(pool);
+    }
+  }
+
+  if (backend_ == nullptr) {
+    loop->RemoveChild(this);
+    loop_ = nullptr;
+    detail::ThrowIfError(UV_EAI_FAIL, "uvpp::Resolver: no usable resolver backend");
+  }
+}
+
+Resolver::~Resolver() {
+  if (backend_ != nullptr) {
+    backend_->Stop();
+    backend_.reset();
+  }
+  if (loop_ != nullptr) {
+    loop_->RemoveChild(this);
+    loop_ = nullptr;
+  }
+}
+
+std::shared_ptr<Resolver> Resolver::Create(Loop* loop) {
+  return std::make_shared<Resolver>(loop);
+}
+
+std::shared_ptr<ResolveRequest> Resolver::Resolve(std::string host, ResolveOptions options,
+                                                  Callback callback) {
+  if (loop_ == nullptr || backend_ == nullptr || host.empty()) {
+    return nullptr;
+  }
+  auto job = std::make_shared<detail::ResolveJob>(loop_, std::move(host), std::move(callback),
+                                                  pending_);
+  // Counted before submitting: a backend may complete the job synchronously
+  // (invalid host, immediate cancel) and Complete() decrements.
+  pending_->fetch_add(1, std::memory_order_relaxed);
+  backend_->Submit(job, options);
+  return std::shared_ptr<ResolveRequest>(new ResolveRequest(std::move(job)));
+}
+
+std::shared_ptr<ResolveRequest> Resolver::Resolve(std::string host, std::string service,
+                                                  Callback callback) {
+  ResolveOptions options;
+  options.service = std::move(service);
+  return Resolve(std::move(host), std::move(options), std::move(callback));
+}
+
+ResolveKind Resolver::kind() const noexcept {
+  return backend_ != nullptr ? backend_->kind() : ResolveKind::kThreadPool;
+}
+
+std::size_t Resolver::pending() const noexcept {
+  return pending_ != nullptr ? pending_->load(std::memory_order_relaxed) : 0;
+}
+
+void Resolver::OnLoopShutdown() {
+  // The loop is still valid here, but no task posted from now on will run, so
+  // every backend has to let go of its pending jobs without expecting a
+  // callback delivery.
+  if (backend_ != nullptr) {
+    backend_->Stop();
+  }
+  loop_ = nullptr;
+}
+
+}  // namespace uvpp

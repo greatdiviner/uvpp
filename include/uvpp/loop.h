@@ -22,6 +22,11 @@ class Signal;
 class Idle;
 class Prepare;
 class Check;
+class Resolver;
+
+namespace detail {
+class LoopChild;
+}
 
 /// A libuv event loop plus a thread-safe task queue.
 ///
@@ -119,8 +124,22 @@ class Loop {
   std::shared_ptr<Prepare> MakePrepare(std::function<void()> callback);
   std::shared_ptr<Check> MakeCheck(std::function<void()> callback);
 
+#if defined(UVPP_HAS_DNS)
+  /// Asynchronous DNS resolver bound to this loop (see uvpp/resolve.h).
+  /// Only available when the library was built with -DUVPP_DNS=ON (default).
+  std::shared_ptr<Resolver> MakeResolver();
+#endif
+
  private:
   struct Impl;
+
+  /// Loop-bound objects that are not libuv handles (so uv_walk() cannot find
+  /// them) and therefore have to be stopped before the loop is torn down.
+  /// Returns false when the loop is already closed.
+  bool AddChild(detail::LoopChild* child);
+  void RemoveChild(detail::LoopChild* child);
+
+  friend class Resolver;
 
   static void OnWakeup(uv_async_t* handle);
 

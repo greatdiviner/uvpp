@@ -13,11 +13,12 @@
 #include <uvpp/loop_thread.h>
 #include <uvpp/phases.h>
 #include <uvpp/poll.h>
+#include <uvpp/resolve.h>
 #include <uvpp/signal.h>
 #include <uvpp/timer.h>
 #include <uvpp/work.h>
 
 #define UVPP_VERSION_MAJOR 1
-#define UVPP_VERSION_MINOR 0
+#define UVPP_VERSION_MINOR 1
 #define UVPP_VERSION_PATCH 0
-#define UVPP_VERSION_STRING "1.0.0"
+#define UVPP_VERSION_STRING "1.1.0"

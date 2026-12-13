@@ -13,9 +13,11 @@
 #include <vector>
 
 #include <uvpp/async.h>
+#include <uvpp/detail/loop_child.h>
 #include <uvpp/error.h>
 #include <uvpp/phases.h>
 #include <uvpp/poll.h>
+#include <uvpp/resolve.h>
 #include <uvpp/signal.h>
 #include <uvpp/timer.h>
 
@@ -48,6 +50,9 @@ struct Loop::Impl {
   mutable std::mutex mutex;
   std::deque<Task> queue;
   std::atomic<bool> wakeup_armed{false};
+
+  /// Non-handle objects bound to this loop (currently: the DNS resolver).
+  std::vector<detail::LoopChild*> children;
 
   std::atomic<LoopState> state{LoopState::kCreated};
   std::thread::id thread;
@@ -173,6 +178,22 @@ Loop::~Loop() {
     uv_stop(&impl.loop);
   }
   impl.tearing_down.store(true, std::memory_order_release);
+
+  // 0. Stop the loop-bound objects that are not handles first (the DNS resolver
+  //    and its helper thread). They must not post into the queue after step 1,
+  //    and they need the loop to still be a valid object.
+  {
+    std::vector<detail::LoopChild*> children;
+    {
+      std::lock_guard<std::mutex> lock(impl.mutex);
+      children.swap(impl.children);
+    }
+    for (detail::LoopChild* child : children) {
+      if (child != nullptr) {
+        child->OnLoopShutdown();
+      }
+    }
+  }
 
   // 1. Drop queued work instead of running it: see DiscardTasks().
   impl.DiscardTasks();
@@ -440,6 +461,39 @@ std::shared_ptr<Prepare> Loop::MakePrepare(std::function<void()> callback) {
 
 std::shared_ptr<Check> Loop::MakeCheck(std::function<void()> callback) {
   return std::make_shared<Check>(this, std::move(callback));
+}
+
+#if defined(UVPP_HAS_DNS)
+std::shared_ptr<Resolver> Loop::MakeResolver() { return Resolver::Create(this); }
+#endif
+
+// --- loop-bound children -----------------------------------------------------
+
+bool Loop::AddChild(detail::LoopChild* child) {
+  if (child == nullptr) {
+    return false;
+  }
+  Impl& impl = *impl_;
+  std::lock_guard<std::mutex> lock(impl.mutex);
+  if (!impl.IsAliveState()) {
+    return false;
+  }
+  impl.children.push_back(child);
+  return true;
+}
+
+void Loop::RemoveChild(detail::LoopChild* child) {
+  if (child == nullptr) {
+    return;
+  }
+  Impl& impl = *impl_;
+  std::lock_guard<std::mutex> lock(impl.mutex);
+  for (auto it = impl.children.begin(); it != impl.children.end(); ++it) {
+    if (*it == child) {
+      impl.children.erase(it);
+      return;
+    }
+  }
 }
 
 }  // namespace uvpp
