@@ -21,9 +21,5 @@
 #include <uvpp/tcp.h>
 #include <uvpp/timer.h>
 #include <uvpp/udp.h>
+#include <uvpp/version.h>
 #include <uvpp/work.h>
-
-#define UVPP_VERSION_MAJOR 2
-#define UVPP_VERSION_MINOR 2
-#define UVPP_VERSION_PATCH 0
-#define UVPP_VERSION_STRING "2.2.0"

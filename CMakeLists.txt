@@ -3,12 +3,22 @@ cmake_minimum_required(VERSION 3.20)
 project(uvpp
   VERSION 2.2.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
-  HOMEPAGE_URL "https://github.com/"
+  HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 
 include(GNUInstallDirs)
+
+# ---------------------------------------------------------------------------
+# Version header
+# ---------------------------------------------------------------------------
+# project(... VERSION ...) is the one place the version lives; uvpp.h used to
+# carry a second copy of the numbers and they drift apart on the first bump.
+configure_file(
+  "${CMAKE_CURRENT_LIST_DIR}/cmake/version.h.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/uvpp/version.h"
+  @ONLY)
 
 # ---------------------------------------------------------------------------
 # Options
@@ -141,8 +151,15 @@ set_target_properties(uvpp PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
+# A shared uvpp gets a versioned SONAME so that 2.x stays a compatible range:
+# libuvpp.so.2 -> libuvpp.so.2.2.0. Static builds ignore both properties.
+set_target_properties(uvpp PROPERTIES
+  VERSION ${PROJECT_VERSION}
+  SOVERSION ${PROJECT_VERSION_MAJOR})
+
 target_include_directories(uvpp PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 
 target_link_libraries(uvpp PUBLIC libuv::libuv)
@@ -233,6 +250,8 @@ if(UVPP_INSTALL)
     INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
   install(DIRECTORY include/uvpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/uvpp/version.h"
+          DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/uvpp)
   install(FILES cmake/Findlibuv.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/uvpp)
 
   include(CMakePackageConfigHelpers)
