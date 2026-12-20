@@ -385,10 +385,11 @@ UVPP_TEST(fs, sendfile_copies_the_source) {
   std::shared_ptr<Fs> fs;
   int from_fd = -1;
   int to_fd = -1;
-  int opened = 0;
-  int copied = kPending;
-  std::size_t copied_bytes = 0;
-  std::uint64_t size = 0;
+  std::atomic<int> opened{0};
+  std::atomic<int> copied{kPending};
+  std::atomic<std::size_t> copied_bytes{0};
+  std::atomic<std::uint64_t> size{0};
+  std::atomic<int> read_status{kPending};
 
   std::string payload = "the quick brown fox jumps over the lazy dog";
   char check[64] = {0};
@@ -401,36 +402,53 @@ UVPP_TEST(fs, sendfile_copies_the_source) {
       if (status < 0) {
         return;
       }
-      fs->Write(fd, Buffer(&payload[0], payload.size()), 0);
-      fs->Open(to, create_flags, 0644, [&, fs](int status2, int fd2) {
-        to_fd = fd2;
-        if (status2 < 0) {
-          return;
-        }
-        ++opened;
-        // sendfile: the copy happens inside the kernel, no user space buffer.
-        fs->SendFile(fd2, from_fd, 0, payload.size(), [&](int result, std::size_t count) {
-          copied = result;
-          copied_bytes = count;
-        });
-      });
+      // SendFile() reads from_fd and runs on the same thread pool as Write():
+      // issuing it before the write completed made this test copy a half
+      // written file once in every few dozen runs. Chain it on the write.
+      fs->Write(fd, Buffer(&payload[0], payload.size()), 0,
+                [&, fs, create_flags](int write_status, std::size_t) {
+                  if (write_status < 0) {
+                    return;
+                  }
+                  fs->Open(to, create_flags, 0644, [&, fs](int status2, int fd2) {
+                    to_fd = fd2;
+                    if (status2 < 0) {
+                      return;
+                    }
+                    opened.store(1);
+                    // sendfile: the copy happens inside the kernel, no user space buffer.
+                    fs->SendFile(fd2, from_fd, 0, payload.size(),
+                                 [&](int result, std::size_t count) {
+                                   copied_bytes.store(count);
+                                   copied.store(result);
+                                 });
+                  });
+                });
     });
   }));
 
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return opened == 1 && copied != kPending; }));
-  CHECK_EQ(copied, 0);
-  CHECK_EQ(copied_bytes, payload.size());
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return opened.load() == 1 && copied.load() != kPending; }));
+  CHECK_EQ(copied.load(), 0);
+  CHECK_EQ(copied_bytes.load(), payload.size());
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     fs->Fstat(to_fd, [&](int status, FileStat value) {
       if (status == 0) {
-        size = value.size;
+        size.store(value.size);
       }
     });
-    fs->Read(to_fd, Buffer(check, payload.size()), 0);
   }));
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return size != 0; }));
-  CHECK_EQ(size, static_cast<std::uint64_t>(payload.size()));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return size.load() != 0; }));
+  CHECK_EQ(size.load(), static_cast<std::uint64_t>(payload.size()));
+
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    fs->Read(to_fd, Buffer(check, payload.size()), 0,
+             [&](int status, std::size_t transferred) {
+               read_status.store(status == 0 && transferred == payload.size() ? 0 : -1);
+             });
+  }));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return read_status.load() != kPending; }));
+  CHECK_EQ(read_status.load(), 0);
   CHECK_EQ(std::string(check, payload.size()), payload);
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
