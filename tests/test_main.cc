@@ -2,6 +2,8 @@
 
 #include "test_framework.h"
 
+#include <uvpp/loop.h>
+
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -38,8 +40,18 @@ int RunAll(const char* filter) {
     ++ran;
     std::printf("[ RUN      ] %s\n", test.name);
     std::fflush(stdout);
+    const std::size_t close_failures_before = uvpp::Loop::CloseFailures();
     try {
       test.function();
+      // A loop that could not close cleanly means a raw uv_xxx_t outlived its
+      // owner. Checking here covers every test without asking each one to
+      // remember, and costs one relaxed atomic load.
+      const std::size_t close_failures_after = uvpp::Loop::CloseFailures();
+      if (close_failures_after != close_failures_before) {
+        throw Failure("a uv_loop_t reported leftover handles at teardown (" +
+                      std::to_string(close_failures_after - close_failures_before) +
+                      " loop(s) hit UV_EBUSY)");
+      }
       std::printf("[       OK ] %s\n", test.name);
     } catch (const Failure& failure) {
       ++failed;

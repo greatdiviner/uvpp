@@ -112,6 +112,18 @@ class UVPP_API Loop {
   /// Refreshes the cached time used by timers (uv_update_time).
   void UpdateTime();
 
+  /// Handles currently attached to this loop, including uvpp's internal wakeup
+  /// handle (so an idle loop reports 1). Walking is not thread safe: call it on
+  /// the loop thread, or before the loop is running.
+  std::size_t OpenHandleCount() const noexcept;
+
+  /// Process-wide count of loops whose final uv_loop_close() reported leftover
+  /// handles (UV_EBUSY). Every Loop closes what it still owns in its
+  /// destructor, so this only grows when something kept a raw uv_xxx_t open
+  /// behind uvpp's back. A test suite asserting this stays constant is a
+  /// leak check that costs nothing.
+  static std::size_t CloseFailures() noexcept;
+
   // --- convenience factories -------------------------------------------------
   // Handles must be created on the loop thread (or before the loop runs).
   // Every factory returns null and writes the negative libuv code to |error|

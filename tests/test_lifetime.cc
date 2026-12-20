@@ -187,3 +187,47 @@ UVPP_TEST(lifetime, rapid_create_close_cycles) {
   thread.Stop();
   thread.Join();
 }
+
+UVPP_TEST(loop, open_handle_count_tracks_handles) {
+  auto loop = Loop::Create();
+  CHECK_TRUE(loop != nullptr);
+
+  // The internal wakeup uv_async_t is always attached, so an idle loop is 1.
+  CHECK_EQ(loop->OpenHandleCount(), static_cast<std::size_t>(1));
+
+  auto timer = loop->MakeTimer();
+  CHECK_TRUE(timer != nullptr);
+  CHECK_EQ(loop->OpenHandleCount(), static_cast<std::size_t>(2));
+
+  auto async = loop->MakeAsync([]() {});
+  CHECK_TRUE(async != nullptr);
+  CHECK_EQ(loop->OpenHandleCount(), static_cast<std::size_t>(3));
+
+  timer.reset();
+  async.reset();
+
+  // Closing is asynchronous: pump until libuv finished the close callbacks.
+  const auto deadline = std::chrono::steady_clock::now() + 3s;
+  while (loop->OpenHandleCount() > 1 && std::chrono::steady_clock::now() < deadline) {
+    loop->RunNoWait();
+    std::this_thread::sleep_for(1ms);
+  }
+  CHECK_EQ(loop->OpenHandleCount(), static_cast<std::size_t>(1));
+}
+
+UVPP_TEST(loop, clean_shutdown_is_not_counted_as_a_failure) {
+  const std::size_t before = Loop::CloseFailures();
+
+  {
+    auto loop = Loop::Create();
+    CHECK_TRUE(loop != nullptr);
+    auto timer = loop->MakeTimer();
+    CHECK_TRUE(timer != nullptr);
+    CHECK_EQ(timer->Start(1ms, []() {}), 0);
+    CHECK_TRUE(loop->RunOnce());
+  }
+
+  // The destructor closed the timer and the wakeup handle, so uv_loop_close()
+  // must have returned 0 - anything else is a leak the runner would report.
+  CHECK_EQ(Loop::CloseFailures(), before);
+}

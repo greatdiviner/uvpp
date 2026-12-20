@@ -28,6 +28,10 @@ namespace {
 /// Loop currently driving the calling thread (set by Run()/Poll()).
 thread_local Loop* t_current_loop = nullptr;
 
+/// Loops whose final uv_loop_close() reported a leftover handle. See
+/// Loop::CloseFailures().
+std::atomic<std::size_t> g_close_failures{0};
+
 enum class LoopState {
   kCreated,
   kRunning,
@@ -275,7 +279,29 @@ Loop::~Loop() {
   // 5. A leftover handle means somebody leaked a uv_xxx_t that uvpp does not
   //    own (or a handle that ignored the close). uv_loop_close() fails then and
   //    the loop memory is released with the Impl anyway.
-  uv_loop_close(&impl.loop);
+  if (uv_loop_close(&impl.loop) != 0) {
+    g_close_failures.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+std::size_t Loop::CloseFailures() noexcept {
+  return g_close_failures.load(std::memory_order_relaxed);
+}
+
+std::size_t Loop::OpenHandleCount() const noexcept {
+  if (!impl_->loop_initialized) {
+    return 0;
+  }
+  std::size_t count = 0;
+  uv_walk(
+      const_cast<uv_loop_t*>(&impl_->loop),
+      [](uv_handle_t* handle, void* arg) {
+        if (handle != nullptr) {
+          *static_cast<std::size_t*>(arg) += 1;
+        }
+      },
+      &count);
+  return count;
 }
 
 bool Loop::Run() {
