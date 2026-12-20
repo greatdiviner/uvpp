@@ -36,6 +36,11 @@ class UVPP_API Endpoint {
   /// filled with |default_port|. |out| is untouched on failure.
   static int Parse(const char* text, unsigned short default_port, Endpoint* out) noexcept;
 
+  /// Expression form of Parse(): returns an empty endpoint (valid() == false)
+  /// for malformed text. Handy where an out-parameter is awkward, e.g.
+  /// `co_await ConnectTo(tcp, Endpoint::FromString("127.0.0.1:8080"))`.
+  static Endpoint FromString(const char* text, unsigned short default_port = 0) noexcept;
+
   /// Copies |len| bytes of |sa| (struct sockaddr / sockaddr_in / sockaddr_in6).
   static int FromSockaddr(const sockaddr* sa, unsigned len, Endpoint* out) noexcept;
 

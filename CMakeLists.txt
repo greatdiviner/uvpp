@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 2.2.0
+  VERSION 2.3.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -24,6 +24,27 @@ if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
   endif()
   message(STATUS "uvpp: default deployment target = ${CMAKE_OSX_DEPLOYMENT_TARGET}")
+endif()
+
+# ---------------------------------------------------------------------------
+# Compiler floor
+# ---------------------------------------------------------------------------
+# C++23 is required for <coroutine>, and the coroutine layer needs a compiler
+# that actually implements it: GCC 11 (10 has coroutines but not enough C++23),
+# Clang 16, MSVC 19.35 (VS 2022 17.5). Fail with a sentence instead of a wall of
+# template errors from <coroutine>.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11.0)
+  message(FATAL_ERROR
+    "uvpp requires GCC >= 11 for C++23 coroutines; found ${CMAKE_CXX_COMPILER_VERSION}. "
+    "Ubuntu 22.04 or newer ships a suitable compiler.")
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$" AND
+       CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16.0)
+  message(FATAL_ERROR
+    "uvpp requires Clang >= 16 for C++23 coroutines; found ${CMAKE_CXX_COMPILER_VERSION}.")
+elseif(MSVC AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 19.35)
+  message(FATAL_ERROR
+    "uvpp requires MSVC >= 19.35 (Visual Studio 2022 17.5) for C++23 coroutines; "
+    "found ${CMAKE_CXX_COMPILER_VERSION}.")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -182,6 +203,7 @@ endif()
 
 add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/async.cc
+  src/coro_io.cc
   src/endpoint.cc
   src/error.cc
   src/handle.cc
@@ -192,6 +214,7 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/poll.cc
   src/signal.cc
   src/stream.cc
+  src/task.cc
   src/tcp.cc
   src/timer.cc
   src/udp.cc
@@ -226,7 +249,10 @@ if(UVPP_FS)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_FS=1)
 endif()
 
-target_compile_features(uvpp PUBLIC cxx_std_17)
+# C++23: std::coroutine is what uvpp::Task is built on, and std::expected /
+# std::move_only_function are used in the coroutine layer. Consumers inherit
+# this through the PUBLIC feature so their translation units agree with ours.
+target_compile_features(uvpp PUBLIC cxx_std_23)
 set_target_properties(uvpp PROPERTIES
   CXX_EXTENSIONS OFF
   POSITION_INDEPENDENT_CODE ON)
@@ -288,6 +314,11 @@ option(UVPP_NO_EXCEPTIONS "Compile the library with C++ exceptions disabled" ON)
 if(UVPP_NO_EXCEPTIONS)
   if(MSVC)
     target_compile_options(uvpp PRIVATE /EHs-c-)
+    # C4530 is reported from inside MSVC's own headers (<chrono> instantiates
+    # code that mentions unwind tables) once we build with /std:c++latest. Our
+    # translation units contain no try/catch/throw - CI enforces that with a
+    # grep over src/ - so the warning is about the STL, not about uvpp.
+    target_compile_options(uvpp PRIVATE /wd4530)
   else()
     target_compile_options(uvpp PRIVATE -fno-exceptions)
   endif()
@@ -311,7 +342,8 @@ if(UVPP_BUILD_TESTS)
     tests/test_pipe.cc
     tests/test_tcp.cc
     tests/test_udp.cc
-    tests/test_resolve.cc)
+    tests/test_resolve.cc
+    tests/test_coro.cc)
   if(UVPP_FS)
     target_sources(uvpp_tests PRIVATE tests/test_fs.cc)
   endif()
@@ -329,7 +361,7 @@ endif()
 
 if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   set(_uvpp_examples basic_timer async_pingpong poll_readiness signal_watch work_pool
-                      tcp_echo udp_echo pipe_echo)
+                      tcp_echo udp_echo pipe_echo coro_echo)
   if(UVPP_DNS)
     list(APPEND _uvpp_examples dns_resolve)
   endif()

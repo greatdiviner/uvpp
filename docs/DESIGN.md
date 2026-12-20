@@ -284,3 +284,101 @@ cleanup **必须**放在用户回调之后：`uv_fs_stat()` 的 `statbuf`、`uv_
 **内核缓冲和用户态缓冲是两件事，名字必须能区分。** `SetKernelSendBufferSize/SetKernelRecvBufferSize` 动 `SO_SNDBUF/SO_RCVBUF`（`0` 表示交还系统默认，OS 常把它翻倍），`SetReadBufferSize` / `SetRecvBufferSize` 动 uvpp 自己复用给 `uv_read_start` 的那块内存。名字里带 `Kernel` 就是为了不让调用方以为"把 uvpp 的缓冲调大就能防丢包"——UDP 丢包由内核缓冲决定。
 
 **`uv_getnameinfo` 只能走线程池。** 三平台都没有异步的 `getnameinfo()`，Windows 的 `GetNameInfoW` 是同步的，Apple 的 `CFHost` 只做正向。所以 `Resolver::Reverse()` 和 `uv_getaddrinfo` 的线程池路径一样：占一个池线程直到返回。它和 `Fs`、`uv_queue_work` 抢的是同一批线程，文档里写明了，不假装它是"原生异步"。请求结构体自己带 `shared_ptr<pending>`，所以 Resolver 先死、请求后回调也不会碰到悬垂计数。
+
+## 16. 协程层：Task、go/defer 与 co_await 的 I/O
+
+**为什么要有这一层。** 回调层（`Connect(addr, cb)`、`ReadStart(cb)`）在单个连接上是够用的，但业务逻辑一旦变成"连上 → 发请求 → 读响应 → 再发 → 再读"，状态机就要么被拆成一堆成员变量，要么嵌套成箭头函数金字塔。协程层解决的是**表达**问题，不是性能问题：`Task` 的调度成本是一次函数调用 + 一次 `std::function` 投递，和手写回调同量级。
+
+### 16.1 帧的所有权与四条路径
+
+`Task<T>` 是惰性的（`initial_suspend` 返回 `suspend_always`），构造它不执行任何代码。之后只有四条路径：
+
+| 归宿 | 谁 destroy 帧 | 什么时候 |
+| --- | --- | --- |
+| `co_await task` | 持有它的 `Task` 对象（表达式结束时的临时量） | 子协程 `final_suspend` 之后 |
+| `Spawn()` / `UVPP_GO` | 协程自己 | `final_suspend` 里返回 `std::noop_coroutine()` 并 `handle.destroy()` |
+| 从未启动就析构 | `~Task()` | 立即，body 一行都没跑，但 `defer` 已经登记、也随之析构 |
+| 停在某个 awaiter 上时被析构 | `~Task()` | 立即，帧里所有局部对象（含 `defer` 作用域）按逆序销毁 |
+
+被 `co_await` 时用的是**对称转移**：`Task::await_suspend` 把父协程的 `coroutine_handle` 存进子协程的 promise，然后 `return child_handle`，由运行时直接跳进子协程，栈上不留一个额外的蹦床；子协程 `final_suspend` 再把 `continuation` 返回去。这条路径上没有 `std::function`、没有虚调用。
+
+**为什么 detached 要自毁帧。** 没有 owner 的协程，如果 `final_suspend` 返回 `suspend_always`，帧就永久泄漏。返回 `noop_coroutine()` 之前先 `destroy()` 是 folly/cppcoro 一系的成熟做法：销毁发生在 `final_suspend` 内、所有局部对象都已经析构之后，因此 `defer` 恰好在这一刻执行完毕，不存在"销毁正在执行的帧"。
+
+### 16.2 宏而不是 `go` / `defer` 关键字
+
+用户最初问的是 `go XXX`、`defer XXX` 这种"看起来像 Go"的写法。三个候选方案都验证过：
+
+| 方案 | 结论 |
+| --- | --- |
+| 小写函数式宏 `#define go(...)` | **否决**。`go` 是极普通的变量名/成员名，一旦在公共头里定义成宏，包含它的每个 TU 里所有叫 `go` 的标识符都会被改写成 `uvpp::Spawn`，报错点离原因很远 |
+| 函数形式 `uvpp::Defer([&]{ ... })` | **可行但啰嗦**：每个清理点都要写一层 lambda 加一层括号，且 `[&]` 捕获要每次重复 |
+| 大写前缀宏 `UVPP_GO(loop, expr)` / `UVPP_DEFER(stmt)` | **采用**。前缀保证零命名冲突；`__VA_ARGS__` 让语句里的逗号不用额外括号；`__COUNTER__` 生成唯一变量名，同一行写两个 `defer` 也不会撞名；`[[maybe_unused]]` 压掉 MSVC 的 C4189 |
+
+`UVPP_DEFER` 展开成一个局部 `DeferScope` 对象，`[&]` 捕获当前作用域。协程里这个作用域就是帧本身，所以"帧被销毁"和"作用域退出"是同一件事——这正是 Go `defer` 的语义，而且是唯一一种能覆盖"协程被提前丢弃"的写法。
+
+**`defer` 不允许 `co_await`。** 它是普通 lambda，不是协程。理由：`defer` 的执行时机之一是"帧正在销毁"，此时再挂起没有任何人能恢复它；允许 `co_await` 只会制造一个必然死锁的形状。
+
+### 16.3 `await_suspend` 的同步完成门闩
+
+libuv 允许某些调用**同步**触发回调（`uv_write` 在内核缓冲够大时直接完成）。如果 awaiter 在 `await_suspend` 里就把自己 `resume()`，那是未定义行为；如果它假定一定会挂起，就会永远停住。所以每个 awaiter 都带两个 bool：
+
+```cpp
+bool await_suspend(std::coroutine_handle<> handle) {
+  handle_ = handle;
+  const int rc = stream_->Write(payload_, [this](int status) {
+    status_ = status;
+    completed_ = true;
+    if (suspended_) { handle_.resume(); }      // 只有真的挂起了才 resume
+  });
+  if (rc < 0)          { status_ = rc; return false; }   // 启动失败：不挂起
+  if (completed_)      { return false; }                 // 回调已同步跑过
+  suspended_ = true;
+  return true;
+}
+```
+
+`await_suspend` 返回 `bool` 是这里的核心：**返回 false = 不挂起，直接把控制权交回协程**，由 `await_resume()` 把错误码交出去。错误因此是值，而不是异常或者"回调里传 error 再让业务自己判断"。
+
+这个协议有一处必须靠纪律：**绝不能 resume 一个还没真正挂起的协程**，也**绝不能 resume 之后又 `return true`**。所有 awaiter 都只有这两行状态位，review 时一眼能看完。
+
+### 16.4 accept 不做成 `co_await`（有意为之）
+
+`Connect`、`Read`（一次一块）、`Write`、`Resolve` 是"一次性未来"，适合 `co_await`。`accept` 不是：它是一条**事件流**。硬包成 `co_await AcceptFrom(server)` 只有两个结果——要么返回后剩余连接被丢弃（服务器静默丢连接），要么内部排队（那就等于自己再实现一个 accept 队列，而 libuv 已经在替你做了）。
+
+所以 uvpp 的形态是回调里起协程，一句话，且顺序全部落在协程体内：
+
+```cpp
+server->Listen(64, [loop](int status, std::shared_ptr<Tcp> conn) {
+  if (status != 0 || !conn) return;
+  UVPP_GO(loop, Session(loop, conn));   // 每个连接一个协程
+});
+```
+
+### 16.5 Sleep / SchedYield 的实现细节
+
+`Sleep` 用 `Loop::RunAfter`（一次性、自关闭定时器）实现。回调里先**复制**一份 `shared_ptr<Timer>` 再 `resume()`：
+
+```cpp
+timer_ = loop_->RunAfter(delay_, [this]() {
+  auto keep_alive = timer_;   // resume 之后帧可能立刻销毁，Timer 不能在自己的回调里释放
+  handle_.resume();
+});
+```
+
+少了这一行，`co_await Sleep(loop, 1ms)` 后面紧跟 `co_return` 时，帧析构会把 `timer_` 的最后一个引用放掉，于是 `Timer` 在自己的回调栈上被析构。
+
+`SchedYield` 就是 `loop->Post([h]{ h.resume(); })`，等价 `runtime.Gosched()`：让出当前 tick，已排队的任务先跑。`Post` 失败（loop 正在关停）时返回 `false` 直接继续，而不是把协程永久挂起。
+
+**名字是 `SchedYield` 不是 `Yield`**：`winnt.h` 里有一个函数式宏 `Yield()`（`YieldProcessor` 的一部分），`Yield(loop)` 在包含 Windows 头的 TU 里会被改写成一个参数都不接受的宏。库的公共名字不能和平台头文件抢。
+
+### 16.6 没有取消，只有"关掉 loop"
+
+v1 不提供协程取消。真正的取消需要 Go 的 `context` 那种传播机制（父协程要能通知所有子协程、awaiter 要能在挂起时被唤醒并返回 `UV_ECANCELED`），半吊子版本（比如"设置一个 flag 下次 resume 时退出"）在 `co_await ReadFrom` 这种无限期挂起上是无效的。`Loop::Stop()` + 析构 loop 会关闭所有句柄、让挂起的协程不再被恢复；帧随之由 `Task` 的析构（或 detached 时无人持有）释放。文档写清楚这一点，比提供一个会泄漏或者会 UAF 的 `Cancel()` 好。
+
+**已知边界（必须知道）：** 一个 detached 协程如果在 loop 销毁时仍停在某个 awaiter 上（例如 `co_await ReadFrom`），没有任何东西会恢复它，也没有 owner 去 `destroy()` 它的帧——这一帧会泄漏，连同它按值持有的一切（`shared_ptr<Tcp>` 等）。loop 的拆除路径仍然会 `uv_walk` 关掉那些句柄，所以不会 UAF，但"每轮重建 loop"的长跑进程要自己保证协程先自然结束（关掉对端、让读回调看到 `UV_EOF`）。uvpp 的测试就是这么做的：等会话协程跑完再停 loop。
+
+### 16.7 与句柄生命周期的配合
+
+协程的参数是**按值**存进帧的。因此把 `std::shared_ptr<Tcp>` 传进 `Session()`，这个句柄的寿命就自动延长到"协程结束或帧被销毁"，不需要外部的 session 容器。再配一行 `UVPP_DEFER(connection->Close())`，连接的关闭时机就落在协程退出点上——这是协程层最实用的一个副作用：**句柄的寿命和逻辑的作用域重合了**。
+
+反过来，如果协程里持有的是裸 `Tcp*`，调用方必须自己保证它活到协程结束，否则第一个 `co_await` 之后就是 UAF。头文件里所有 awaiter 的签名都接受裸指针（不强制所有权），而示例与测试统一用 `shared_ptr`。

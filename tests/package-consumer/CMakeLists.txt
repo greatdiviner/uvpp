@@ -17,7 +17,7 @@ message(STATUS "consumer: uvpp package version = ${uvpp_VERSION}")
 
 add_executable(uvpp_package_consumer main.cc)
 target_link_libraries(uvpp_package_consumer PRIVATE uvpp::uvpp)
-target_compile_features(uvpp_package_consumer PRIVATE cxx_std_17)
+target_compile_features(uvpp_package_consumer PRIVATE cxx_std_23)
 
 if(MSVC)
   target_compile_options(uvpp_package_consumer PRIVATE /W4 /utf-8)

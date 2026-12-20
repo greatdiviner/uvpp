@@ -131,6 +131,14 @@ int Endpoint::Parse(const char* text, unsigned short default_port, Endpoint* out
   return ParseIpv4(host.c_str(), port, out);
 }
 
+Endpoint Endpoint::FromString(const char* text, unsigned short default_port) noexcept {
+  Endpoint result;
+  if (Parse(text, default_port, &result) != 0) {
+    return Endpoint();
+  }
+  return result;
+}
+
 int Endpoint::FromSockaddr(const sockaddr* sa, unsigned len, Endpoint* out) noexcept {
   if (sa == nullptr || out == nullptr) {
     return UV_EINVAL;

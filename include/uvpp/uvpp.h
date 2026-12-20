@@ -7,6 +7,7 @@
 /// Umbrella header.
 
 #include <uvpp/async.h>
+#include <uvpp/coro_io.h>
 #include <uvpp/endpoint.h>
 #include <uvpp/error.h>
 #include <uvpp/fs.h>
@@ -18,6 +19,7 @@
 #include <uvpp/poll.h>
 #include <uvpp/resolve.h>
 #include <uvpp/signal.h>
+#include <uvpp/task.h>
 #include <uvpp/tcp.h>
 #include <uvpp/timer.h>
 #include <uvpp/udp.h>

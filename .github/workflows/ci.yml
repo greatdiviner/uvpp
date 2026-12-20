@@ -11,6 +11,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The library promises error codes only. /EHs-c- (MSVC) and -fno-exceptions
+  # make a stray throw fail loudly, but MSVC's STL headers need C4530 suppressed
+  # to build <chrono> at all, so the guarantee is also checked textually here.
+  no-exceptions:
+    name: no-exceptions-in-src
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail if src/ or include/ mention throw or catch
+        run: |
+          hits=$(grep -rnE '\b(throw|try|catch)\b' src include \
+                   --include='*.cc' --include='*.h' \
+                 | sed 's://.*::' \
+                 | grep -E '\b(throw|try|catch)\b' || true)
+          if [ -n "$hits" ]; then
+            echo "$hits"
+            echo "::error::uvpp must not use C++ exceptions; see docs/DESIGN.md"
+            exit 1
+          fi
+          echo "clean: no throw/try/catch in src/ or include/"
+
   desktop:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -71,15 +92,15 @@ jobs:
       - name: Test
         run: ${{ matrix.test }}
 
-  # Ubuntu 20.04 is the oldest supported Linux: glibc 2.31, libstdc++ 9,
-  # GCC 9. GitHub retired the ubuntu-20.04 hosted runner on 2025-04-15, so the
-  # only way to keep testing that floor is a container on a newer host. The
-  # distribution CMake (3.16) is older than our cmake_minimum_required(3.20),
-  # hence the pip wheel.
-  ubuntu2004:
-    name: linux-x64-gcc-ubuntu20.04-container
+  # Ubuntu 22.04 is the oldest supported Linux since the C++23 move: glibc 2.35,
+  # GCC 11 (needed for <coroutine> + C++23), CMake 3.22 (above our 3.20 floor).
+  # GitHub retired the ubuntu-20.04 hosted runner on 2025-04-15 and Ubuntu 20.04
+  # ships GCC 9.4, which cannot compile this code base at all - hence 22.04 in a
+  # container, so the runtime floor stays pinned no matter what the host image is.
+  ubuntu2204:
+    name: linux-x64-gcc-ubuntu22.04-container
     runs-on: ubuntu-latest
-    container: ubuntu:20.04
+    container: ubuntu:22.04
     steps:
       - name: Install toolchain
         run: |

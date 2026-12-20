@@ -1,10 +1,10 @@
 # uvpp
 
-把 libuv 封装成 C++17 的 RAII / 智能指针接口：句柄由 `std::shared_ptr` 拥有，析构即关闭，跨线程用 `uv_async` 唤醒，loop 与线程解耦，**全部错误走错误码，库内不使用 C++ 异常**。
+把 libuv 封装成 **C++23** 的 RAII / 智能指针接口：句柄由 `std::shared_ptr` 拥有，析构即关闭，跨线程用 `uv_async` 唤醒，loop 与线程解耦，**全部错误走错误码，库内不使用 C++ 异常**。C++23 不是装饰：`uvpp::Task` 建立在 `std::coroutine` 上，`uvpp::expected` 用的是 `std::expected`。
 
 - libuv 版本：**v1.53.0**（CMake 默认值，可通过 `UVPP_LIBUV_TAG` 改）；**最低 1.41.0**，低版本在 configure 阶段直接失败，`src/version.cc` 的 `static_assert` 再兜一层
-- 语言 / 编译期：C++17，无第三方依赖（除 libuv 本身）；库目标默认以 `-fno-exceptions` / `/EHs-c-` 编译
-- 已实测：Windows 10/11 x64 + MSVC 14.44（Debug / Release，74 个单测全绿）
+- 语言 / 编译器下限：**C++23**，GCC ≥ 11、Clang ≥ 16、MSVC ≥ 19.35（VS 2022 17.5）；低于门槛时 configure 直接给出人话报错。无第三方依赖（除 libuv 本身）；库目标默认以 `-fno-exceptions` / `/EHs-c-` 编译
+- 已实测：Windows 10/11 x64 + MSVC 14.44（Debug / Release，90 个单测全绿；静态与共享构建均 0 警告）
 - 已具备构建支持：macOS arm64、Linux x86_64、Android arm64-v8a、iOS arm64（交叉编译默认关测试，需对应 SDK/NDK 实机验证）
 
 ## 错误处理：只有错误码
@@ -39,8 +39,62 @@ if (rc < 0) { /* ... */ }
 | `Fs` | `uv_fs_*` | **异步文件 IO**：`Open/Read/ReadV/Write/WriteV/SendFile/Fsync/Fstat/Stat/Scandir/Rename/CopyFile/...`，带偏移、零拷贝 | 调用在 loop 线程，回调在 loop 线程 |
 | `File` | `uv_file` | fd 的 RAII 拥有者，析构即 `close(2)`，`Read/Write/Fstat/...` 转发给 `Fs` | `Close()` 任意线程 |
 | `Resolver` / `ResolveRequest` | `GetAddrInfoExW` / `CFHost` / `uv_getaddrinfo` | 异步域名解析，返回值是 `Address` 而非 `addrinfo*`；`Reverse()` 做反向解析 | `Resolve()` 任意线程，回调在 loop 线程 |
+| `Task<T>` / `Spawn` | `std::coroutine` | **Go 风格协程**：惰性、move-only、帧随作用域销毁；`UVPP_GO` 起一个 detached 协程 | `Spawn()` 任意线程（跨线程自动 marshal） |
+| `Sleep` / `SchedYield` | `uv_timer` / `uv_async` | 协程内定时等待与让出 tick（`time.Sleep` / `runtime.Gosched`） | 协程内，loop 线程 |
+| `ConnectTo` / `WriteTo` / `ReadFrom` / `ConnectPipe` / `Lookup` | `uv_connect` / `uv_write` / `uv_read` / `getaddrinfo` | **`co_await` 版 I/O**，失败以 `int` 错误码返回，不用异常 | 协程内，loop 线程 |
 
 设计取舍与参考实现缺陷逐条分析见 [docs/DESIGN.md](docs/DESIGN.md)。
+
+## Go 风格的协程层
+
+回调层解决"一个事件"，协程层解决"一串事件"。同一个回显服务，用 `co_await` 写成顺序代码：
+
+```cpp
+using namespace std::chrono_literals;
+
+uvpp::Task<void> Session(uvpp::Loop* loop, std::shared_ptr<uvpp::Tcp> connection) {
+  UVPP_DEFER(connection->Close());                 // 协程退出（含帧被销毁）时执行
+  for (;;) {
+    uvpp::ReadResult result = co_await uvpp::ReadFrom(connection.get());
+    if (result.status != 0) co_return;             // UV_EOF / 错误都是返回值
+    const int rc = co_await uvpp::WriteTo(connection.get(), result.data);
+    if (rc != 0) co_return;
+  }
+}
+
+uvpp::Task<void> Client(uvpp::Loop* loop, uvpp::Endpoint server) {
+  int error = 0;
+  auto socket = uvpp::Tcp::Create(loop, &error);
+  if (!socket) co_return;
+  UVPP_DEFER(socket->Close());
+
+  if (co_await uvpp::ConnectTo(socket.get(), server) != 0) co_return;
+  if (co_await uvpp::WriteTo(socket.get(), "hello\n") != 0) co_return;
+
+  uvpp::ReadResult echo = co_await uvpp::ReadFrom(socket.get());
+  std::printf("echo: %.*s", int(echo.data.size()), echo.data.data());
+
+  co_await uvpp::Sleep(loop, 50ms);                // 协程内的定时等待
+  loop->Stop();
+}
+
+// 一个连接一个协程，和 Go 的 `go handle(conn)` 是同一件事
+server->Listen(64, [loop](int status, std::shared_ptr<uvpp::Tcp> conn) {
+  if (status != 0 || !conn) return;
+  UVPP_GO(loop, Session(loop, conn));
+});
+```
+
+语义（完整推演见 [DESIGN §16](docs/DESIGN.md)）：
+
+- `uvpp::Task<T>` **惰性**：构造不执行代码，`co_await` 或 `UVPP_GO` 才开始跑。move-only，析构即销毁帧。
+- `UVPP_GO(loop, expr)` = Go 的 `go`：detached，无 join，跑完自毁帧并执行它的 `defer`；在 loop 线程外调用会自动 marshal 过去。
+- `UVPP_DEFER(stmt)` = Go 的 `defer`：作用域退出时执行，多个按逆序；协程里"作用域"就是帧，所以**被提前丢弃的协程也会执行 defer**。它不 `co_await`（帧销毁时挂起没有意义）。
+- 没有异常：awaiter 返回 `int` 错误码或 `{status, data}` 结构体，`await_suspend` 返回 `false` 表示"同步就失败了，直接往下走"。
+- 没有取消（v1）：`Loop::Stop()` + 销毁 loop 是唯一的停止手段，文档不装作有 `context`。
+- 不做 `co_await AcceptFrom(server)`：accept 是事件流不是一次性未来，硬包成 await 只会在"返回后拒绝后续连接"和"自己实现一个 accept 队列"之间二选一。
+
+可用 awaiter：`ConnectTo(Tcp*, Endpoint)`、`ConnectPipe(Pipe*, name)`、`WriteTo(stream*, view)`、`ReadFrom(stream*)`（一次一块，配 `UV_EOF` 判断收尾）、`Lookup(Resolver*, host, service)`、`Sleep(loop, ms)`、`SchedYield(loop)`。
 
 ## 快速开始
 
@@ -56,7 +110,7 @@ target_link_libraries(app PRIVATE uvpp::uvpp)
 
 # 方式二：先安装，再 find_package
 #   cmake --install build --prefix /opt/uvpp
-#   find_package(uvpp 2.2 REQUIRED)
+#   find_package(uvpp 2.3 REQUIRED)
 # 方式三：add_subdirectory(third_party/uvpp)
 ```
 
@@ -254,13 +308,15 @@ libuv 的硬约束：**一个 loop 只能被一个线程驱动；`uv_close`、`u
 
 | 平台 | 最低版本 | 状态 | 构建命令 |
 | --- | --- | --- | --- |
-| Windows x64 (MSVC) | Windows 10 | 已编译 + 74 单测通过（Debug/Release，DNS 走 `GetAddrInfoExW`） | `cmake -S . -B build -G "Visual Studio 17 2022" -A x64` 然后 `cmake --build build --config Release` |
+| Windows x64 (MSVC) | Windows 10 | 已编译 + 90 单测通过（Debug/Release，DNS 走 `GetAddrInfoExW`） | `cmake -S . -B build -G "Visual Studio 17 2022" -A x64` 然后 `cmake --build build --config Release` |
 | macOS arm64 | macOS 11 Big Sur (2020) | 无本机验证，CI 覆盖（DNS 走 `CFHost`，已链 CFNetwork/CoreFoundation） | `cmake --preset macos-arm64 && cmake --build --preset macos-arm64` |
-| Linux x86_64 | Ubuntu 20.04 LTS | CI 覆盖（DNS 为线程池后端） | `cmake --preset linux-x64 && cmake --build --preset linux-x64` |
+| Linux x86_64 | Ubuntu 22.04 LTS（GCC 11，C++23 下限） | CI 覆盖（DNS 为线程池后端） | `cmake --preset linux-x64 && cmake --build --preset linux-x64` |
 | Android arm64-v8a | Android 10 (API 29) | 工具链就绪，需 NDK 验证（DNS 为线程池后端） | `ANDROID_NDK=/path/to/ndk cmake --preset android-arm64 && cmake --build --preset android-arm64` |
 | iOS arm64 | iOS 14 (2020) | 工具链就绪，需 Xcode 验证（DNS 走 `CFHost`） | `cmake --preset ios-arm64 && cmake --build --preset ios-arm64` |
 
 Apple 的 deployment target 现在由 `CMakeLists.txt` 兜底：不传 `-DCMAKE_OSX_DEPLOYMENT_TARGET` 时，macOS 取 `11.0`、iOS 取 `14.0`，不再是“跟着宿主 SDK 走”。显式传参仍然优先——上一版本只有 preset 里写了这两个数字，手写 configure 会静默生成一个要求更高系统版本的二进制。
+
+Linux 的下限从 Ubuntu 20.04 提到了 **22.04**：20.04 默认的 GCC 9.4 既没有 `<coroutine>`（需要 GCC 10）也不支持 C++23（需要 GCC 11），协程层在它上面无法编译。想在 20.04 上用，得自己装 `gcc-11`（`ubuntu-toolchain-r` 源）再 `-DCMAKE_CXX_COMPILER=g++-11`；这条路径没有 CI 覆盖，不作为承诺。
 
 平台差异（会在编译期或运行期明确报错，而不是静默失效）：
 
@@ -279,7 +335,7 @@ cmake --build build --config Debug          # 单配置生成器去掉 --config
 ./build/Debug/uvpp_tests.exe timer           # 按名字子串过滤
 ```
 
-测试是自带的轻量框架（`tests/test_framework.h`），覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
+测试是自带的轻量框架（`tests/test_framework.h`），覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数）、协程层（惰性、嵌套 `co_await` 的返回值、跨线程 `UVPP_GO` 的线程归属、`defer` 的逆序/可撤销/在协程完成与被销毁帧上执行、`Sleep` 实际等待时长与无 loop 时立即返回、`SchedYield` 真的让出 tick、TCP 与管道回显、连接失败以错误码返回、`Lookup` 解析 localhost），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
 
 ## 安装与接入
 
@@ -300,7 +356,7 @@ lib/cmake/uvpp/                  uvpp-config.cmake / uvpp-targets.cmake / Findli
 接入方只需要：
 
 ```cmake
-find_package(uvpp 2.2 REQUIRED)
+find_package(uvpp 2.3 REQUIRED)
 target_link_libraries(app PRIVATE uvpp::uvpp)
 ```
 
@@ -314,15 +370,15 @@ target_link_libraries(app PRIVATE uvpp::uvpp)
 cmake -S . -B build -DUVPP_BUILD_SHARED=ON
 ```
 
-打开后 uvpp 走**显式导出**：公共类型在头文件里用 `UVPP_API` 标注，Windows 上是 `dllexport/dllimport`（不再用把内部符号一起导出的 `WINDOWS_EXPORT_ALL_SYMBOLS`），ELF/Mach-O 上以 `-fvisibility=hidden` 编译、只有标了 `UVPP_API` 的符号导出。这也是一道自检：漏标的函数在消费者链接时会立刻变成未定义符号，本地已用 `build/shared`（Windows 共享构建，74 单测全绿）验证过。
+打开后 uvpp 走**显式导出**：公共类型在头文件里用 `UVPP_API` 标注，Windows 上是 `dllexport/dllimport`（不再用把内部符号一起导出的 `WINDOWS_EXPORT_ALL_SYMBOLS`），ELF/Mach-O 上以 `-fvisibility=hidden` 编译、只有标了 `UVPP_API` 的符号导出。这也是一道自检：漏标的函数在消费者链接时会立刻变成未定义符号，本地已用 `build/shared`（Windows 共享构建，90 单测全绿）验证过。
 
 ## 目录结构
 
 ```
-include/uvpp/     公共头文件（uvpp.h 为伞头；DNS 见 resolve.h，文件 IO 见 fs.h，管道见 pipe.h）
-src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；resolve.cc + 每平台一个后端；fs.cc）
-tests/            自研轻量测试框架 + 12 组用例
-examples/         9 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 管道 / DNS / 文件复制）
+include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h，文件 IO 见 fs.h，管道见 pipe.h）
+src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；task.cc + coro_io.cc 为协程层；resolve.cc + 每平台一个后端；fs.cc）
+tests/            自研轻量测试框架 + 13 组用例
+examples/         11 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 管道 / 协程回显 / DNS / 文件复制）
 cmake/            Findlibuv.cmake、包配置模板、Android/iOS 工具链
 docs/DESIGN.md    设计说明 + 参考实现缺陷对照
 ```
@@ -330,7 +386,8 @@ docs/DESIGN.md    设计说明 + 参考实现缺陷对照
 ## 明确不做的事
 
 - 不接管子进程、终端与文件变更监听（`uv_spawn`、`uv_tty`、`uv_fs_event`）——需要这些请在 uvpp 之上再包一层，或等后续的 `uvpp_spawn` 可选模块（`uv_pipe_t` 已在 2.2 覆盖，它是 `uv_spawn` 的前置条件）。
-- 不做 Promise/Future 风格的 API：回调 + `Cancel()` 已经够表达，协程适配属于使用方。
+- 不做 Promise/Future 风格的 API：`std::future` 需要线程来等待，和单线程 loop 是反的。异步表达用上面的 `co_await` 协程层，或者直接用回调 + `Cancel()`。
+- 不做协程取消（v1）：真正的取消需要 `context` 级别的传播机制，半吊子版本在"永久挂起"的 awaiter 上无效，见 DESIGN §16.6。
 - 不做跨 loop 的句柄迁移（libuv 不支持）。
 - 不隐藏线程规则：除了上表列出的接口，其余都要求 loop 线程，uvpp 用 `IsLoopThread()` 显式暴露而不是猜测。
 
