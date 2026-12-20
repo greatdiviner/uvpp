@@ -130,6 +130,8 @@ class Task {
   }
 
   T await_resume() {
+    // Precondition: this Task owns a frame that ran to completion. Awaiting a
+    // moved-from Task is a programming error - valid() is the test.
     T value = std::move(*handle_.promise().result);
     handle_.promise().result.reset();
     return value;
