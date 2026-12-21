@@ -9,6 +9,7 @@
 #include <uvpp/async.h>
 #include <uvpp/buffer.h>
 #include <uvpp/cancel.h>
+#include <uvpp/codec.h>
 #include <uvpp/coro_io.h>
 #include <uvpp/endpoint.h>
 #include <uvpp/error.h>
@@ -17,6 +18,7 @@
 #include <uvpp/handle.h>
 #include <uvpp/loop.h>
 #include <uvpp/loop_thread.h>
+#include <uvpp/mock_stream.h>
 #include <uvpp/phases.h>
 #include <uvpp/pipe.h>
 #include <uvpp/poll.h>

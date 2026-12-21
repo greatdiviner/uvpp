@@ -607,12 +607,16 @@ UVPP_TEST(coro, cancel_stops_a_parked_coroutine_and_runs_its_defer) {
   LoopThread thread("uvpp.coro.cancel");
   CHECK_EQ(thread.Start(), 0);
 
-  std::atomic<int> cancel_code{1};
+  std::atomic<int> cancel_code{1};  // sentinel: 1 is never a uvpp status
   std::atomic<int> deferred{0};
   UVPP_GO(thread.loop(), CancelWorker(&cancel_code, &deferred));
 
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return deferred.load() == 1; }));
+  // Wait for the *result*, not for the defer. The defer runs while the frame is
+  // being destroyed, i.e. before the join resolves, so "defer ran -> read the
+  // code" is a race that loses under load.
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return cancel_code.load() != 1; }));
   CHECK_EQ(cancel_code.load(), static_cast<int>(UV_ECANCELED));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return deferred.load() == 1; }));
 
   thread.Stop();
   thread.Join();

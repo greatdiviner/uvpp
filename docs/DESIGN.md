@@ -877,6 +877,52 @@ for (pref : server_prefs)      // 外层是服务端的偏好
 
 公开头 `uvpp/tls.h` 里 **不 include 任何 OpenSSL 头**（`SSL*`/`SSL_CTX*` 都在 pimpl 里）：接入方的编译单元不需要 OpenSSL 的 include 路径，ABI 也不随 OpenSSL 小版本变化。代价是链接依赖——静态库把 `OpenSSL::SSL`/`OpenSSL::Crypto` 以 `$<LINK_ONLY:...>` 传给接入方，并在 `uvpp-config.cmake` 里带上 `find_dependency(OpenSSL 3.0 COMPONENTS SSL Crypto)`，所以接入方仍然只写 `target_link_libraries(app PRIVATE uvpp::uvpp)`。
 
+## 17.11 消息层：`Codec` 与 `MockStream`
+
+分帧不是"再包一层 socket"，而是把"字节流 → 消息"这件事的**边界语义**固化下来。它和 `Stream` 的契约、写路径的原子性、以及测试的形态是同一个问题的三面。
+
+### 17.11.1 为什么 `Codec` 持有 `shared_ptr<Stream>` 而不是 `Stream&`
+
+`Codec` 的生命周期必须能比创建它的那个作用域长：一个 `Serve` 的 handler 拿到 stream，建 codec，然后在一个循环里处理消息，中间可能 `co_await` 很久。如果持引用，"codec 比 stream 活得久"就变成纯粹的调用方纪律；持 `shared_ptr` 则把 `Tcp`/`Pipe`/`TlsStream` 已有的所有权一路延伸过来，`Serve` 的会话集合回收时才真正关闭。代价是一个引用计数的原子操作，与 `TlsStream` 的做法一致。
+
+`MockStream::CreatePair` 返回 `Pair{client, server}` 也是这个道理：两端各自持有对方 `weak_ptr`，谁先死谁就先让另一端的读结束。
+
+### 17.11.2 为什么 `ReadMessage` 内部是 `ReadExactly` 循环
+
+`Stream::Read` 的语义是"有多少给多少"（和 `recv(2)` 一致），这是对的：它是唯一不会替调用方做缓冲决策的形态。但"读到 4 字节头部"和"读到 4 字节头部还要再读 N 字节体"如果散落在每个协议里，每个协议都会自己写一遍 `while (got < want)` 并各自漏掉一两处 EOF 边界。
+
+`Codec` 把它们收进库，于是只有三种失败：`UV_EOF`（在**消息边界**上的正常关闭）、`UV_EMSGSIZE`（超长）、以及传输层原样透传的错误码。半条消息 + EOF 不会变成一个"看起来正常"的短消息——这是协议实现最常见的静默错误。
+
+### 17.11.3 超长报文为什么在读前缀时就拒绝
+
+先分配再截断（"读满 N 字节，超过就丢"）在对端恶意时等于把内存交给对端：一个 u32 前缀就能要求 4 GiB。`max_message` 在前缀解析完之后、任何 payload 分配之前检查，所以拒绝的代价是常数级内存。`FramePrefix::kVarint` 还有一个上限：LEB128 超过 10 字节就不是 u64，直接 `UV_EINVAL`。
+
+### 17.11.4 写为什么是一条原子消息
+
+`WriteMessage` 把 header 与 payload 合成一次 `WriteV`（写路径会合并成一次 `uv_write`），于是"两个协程各写半条"这种交错在库层面不可能发生。这里依赖的仍是 `Stream` 的老约定：**一个 stream 一个写者**（多个协程并发 `Write` 时，`uv_write` 自身的顺序保证的是"请求顺序"，不是"消息顺序"；要并发写就得自己串行化）。`Codec` 不引入锁，也不假装自己是线程安全的。
+
+### 17.11.5 varint 前缀为什么值得做
+
+u32 前缀对 20 字节的 RPC 报文是 20% 的恒定开销，对高频小消息就是纯浪费。LEB128 让小消息只花 1 字节（< 128）、中消息 2 字节（< 16384），代价是前缀长度可变、必须逐字节读——而逐字节读在协程里就是十次 `ReadExactly(1)`，在 socket 已经缓冲的情况下几乎全部命中内存。默认仍用 u32 大端：它是"别想太多"的选择，`kVarint` 是给明确知道自己在优化什么的协议。
+
+### 17.11.6 `kNone` 存在的理由
+
+"读到对端关闭为止算一条消息"看起来是退化情况，但它是 HTTP/1.0 响应体、`gRPC-Web` 尾段、以及一堆"发完就 shutdown 写端"的私有协议的形态。有了它，这些协议不用自己写"循环 Read 直到 EOF 再拼起来"。
+
+### 17.11.7 `MockStream`：把"分片位置"变成可控输入
+
+真 socket 上的分片取决于内核：同一份代码在本机能过、在对端 MTU 不同的链路上挂掉，是分帧 bug 的典型症状。`MockStream` 把这件事变成显式参数：
+
+- `SetReadChunk(n)`：每次 `Read()` 最多返回 n 字节。设成 1，任何"假设一次读能拿到整个头部"的实现立刻暴露。
+- `FailNextRead(code)` / `FailNextWrite(code)`：一次性错误。它们**即使有缓冲也会触发**——这一点是有意为之：真实的 `read(2)` 可以带着在飞数据返回 `EINTR`/`EAGAIN`，这正是"错误处理写对了没"最容易被漏掉的路径。测试用"先失败一次、再成功"证明重试逻辑真的存在。
+- `written()` / `TakeWritten()`：断言"线上到底发了什么字节"，而不是断言"我们调用了写函数"。
+
+它实现的是 `Stream` 的**全部**接口（含 `WriteV`/`WriteShared`/水位/`Drain`/`Shutdown`/`WaitClosed`），所以 `TcpStream` 上跑得通的用例换到它上面不需要改一行；反过来也一样（`test_codec.cc` 里同一份 handler 在 `CreatePair()` 和真 TCP 上各跑一遍）。
+
+### 17.11.8 边界：消息层不做什么
+
+不做压缩、不做序列化、不做多路复用、不做流控。前两者要选型（zstd? protobuf? 自有 TLV?），第三个是 HTTP/2 与 QUIC 的语义（一个连接上多个逻辑流，`Stream` 表达不了），第四个已经由写水位解决。`Codec` 只负责"消息边界"这一件事，因为只有它和 `Stream` 的契约强耦合。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

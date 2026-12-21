@@ -56,6 +56,8 @@ if (rc < 0) { /* ... */ }
 | `ByteBuffer` / `ByteBufferPool` | — | **写路径的字节容器**：可增长/可消费的连续字节，按 5 档 size class 池化复用（`Acquire` 返回 `shared_ptr`，池先死则直接 delete）；`WriteV` 与 `WriteShared` 都从池里拿 | 无约束（池内部加锁） |
 | **`SessionSet` / `Serve` / `GracefulStop`** | — | **服务外壳**：`Serve` 是"接、登记、派发"三合一的 accept 循环；`GracefulStop` 是 `http.Server.Shutdown` 的形状——停接新连接 → 半关闭所有会话（对端看到正常 EOF）→ 等 handler 收尾 → 超时强关并给出 `StopReport{sessions, forced}` | 协程内，loop 线程 |
 | **`TlsContext` / `TlsStream`**（`-DUVPP_TLS=ON`） | OpenSSL 3，无 libuv 原语 | **TLS 是 `Stream` 的装饰器**：内层是任意 `Stream`（TCP、管道、甚至另一个 `TlsStream`），握手与 `Read/Write` 都是协程；memory BIO + 显式 WANT_READ/WANT_WRITE 泵，不受 fd 限制、不碰 `uv_poll`；证书/私钥/信任根全部走 PEM 字符串，`server_name` 同时做 SNI 与主机名校验，ALPN 按服务端偏好协商 | 协程内，loop 线程（一个 `TlsStream` 不跨线程） |
+| **`Codec`**：`LengthPrefixedCodec` / `LineCodec` | 无（纯 `Stream` 之上） | **分帧**：长度前缀（u8/u16/u32/varint/无前缀，可选大小端）与行分隔两种最常见的消息边界；`ReadMessage()` / `WriteMessage()` / `WriteMessageV()` 都是协程，超长报文以 `UV_EMSGSIZE` 拒绝而不是把内存吃光 | 协程内，loop 线程 |
+| **`MockStream`** | 无（内存） | **协议的单测传输**：`CreatePair()` 得到一条双向内存线，`Feed()` 灌入、`written()` 取出；`SetReadChunk()` 强制部分读，`FailNextRead`/`FailNextWrite` 注入错误，`Shutdown()` 即对端 EOF。同一份协议代码在它和真 socket 上跑同样的用例 | 任意线程（`Feed/written` 加锁） |
 | `ConnectTo` / `WriteTo` / `ReadFrom` / `ConnectPipe` / `Lookup` | `uv_connect` / `uv_write` / `uv_read` / `getaddrinfo` | **`co_await` 版 I/O**，失败以 `int` 错误码返回，不用异常 | 协程内，loop 线程 |
 
 设计取舍与参考实现缺陷逐条分析见 [docs/DESIGN.md](docs/DESIGN.md)。
@@ -428,6 +430,53 @@ co_await tls->Write("GET / HTTP/1.1\r\n\r\n");
 
 构建：`-DUVPP_TLS=ON`（默认 OFF，核心保持无第三方依赖），需要 OpenSSL ≥ 3.0；开启后 `uvpp-config.cmake` 里会带上 `find_dependency(OpenSSL)`，静态库把 `OpenSSL::SSL/Crypto` 以 `$<LINK_ONLY:...>` 传给接入方，接入方不需要自己写链接规则。
 
+## 消息层：`Codec` 与 `MockStream`
+
+`Stream` 给的是字节流，协议要的是消息。分帧是每次写服务端都要重写一遍、每次都写出不同 bug 的那段代码，所以它进库：
+
+```cpp
+// 长度前缀：u32 大端，16 MiB 上限，都是默认值
+auto codec = uvpp::LengthPrefixedCodec::Create(stream);
+for (;;) {
+  auto message = co_await codec->ReadMessage();     // Result<std::string>
+  if (uvpp::IsError(message, UV_EOF)) break;        // 对端在消息边界上正常关闭
+  if (!message) break;                              // 半截消息/超长/传输错误
+  UVPP_TRY_VOID(co_await codec->WriteMessage(Handle(*message)));
+}
+
+// 行分隔（Redis inline / SMTP / HTTP 头这类）：
+uvpp::LineCodecOptions options;
+options.delimiter = "\r\n";
+options.max_message = 8 * 1024;
+options.keep_delimiter = false;                     // 剥掉分隔符，只给内容
+auto lines = uvpp::LineCodec::Create(stream, options);
+```
+
+`LengthPrefixedCodec` 支持 u8/u16/u32/varint/无前缀五种前缀，大小端可选；`FramePrefix::kVarint` 用 LEB128，小消息只花 1–2 字节。`kNone` 是"读到对端关闭为止算一条消息"，用于一次性响应体这类天然有边界的场景。
+
+三条不变量，和 `Stream` 的契约严丝合缝：
+
+- **一条消息要么完整、要么是错误**：内部用 `ReadExactly` 循环，不可能把半条消息交出去；超长（超过 `max_message`）在读前缀时就返回 `UV_EMSGSIZE`，不会先分配再截断。
+- **写是一条原子消息**：header 与 payload 拼进一个 `WriteV`（写请求合并成一次系统调用），不会出现"两个协程各写半条"的交错——前提自然是"一个 codec 一个写者"，这也是 `Stream` 一直以来的约定。
+- **底层是谁都行**：`Create` 收 `std::shared_ptr<Stream>`，所以明文 TCP、命名管道、`TlsStream` 用法完全一样。
+
+### `MockStream`：不碰内核地测协议
+
+协议 bug 大多藏在"分片位置不对"上：一个 4 字节头被拆成 1+3，两个消息粘在一次读里。真 socket 很难稳定复现这些，`MockStream` 让它变成一行：
+
+```cpp
+auto wire = uvpp::MockStream::CreatePair(loop);      // 一条双向内存线
+wire.client->Feed("GET / HTTP/1.1\r\n");            // 想让它"收到"什么就灌什么
+wire.server->SetReadChunk(3);                        // 每次 Read 最多 3 字节：强制部分读
+wire.server->FailNextRead(UV_EAGAIN);                // 一次性错误，模拟 EINTR 类抖动
+// ... 跑同一份协议代码 ...
+CHECK_EQ(wire.client->written(), "HTTP/1.1 200 OK\r\n");
+```
+
+`Shutdown()` 一侧、另一侧读到 `UV_EOF`，`Close()` 会让挂起的 `Read` 以 `UV_EOF` 返回——和真 `TcpStream` 的语义一致，所以用例换到真 socket 上不需要改逻辑（`codec_framing` 示例就是把同一份协议在两种传输上各跑一遍）。
+
+边界（有意不做）：不做压缩/加密/序列化（那是 codec 之上的一层，且各自要选型），不做流控（`Stream` 的水位已经压住慢对端），不做多路复用（一个连接上跑多个逻辑流是 HTTP/2/QUIC 的语义，`Stream` 表达不了）。
+
 ## 异步文件 IO：uv_fs
 
 `uv_fs_*` 是**请求式** API（不是句柄，不能 `uv_close`、不能取消），所以 uvpp 的形状是"提交返回 `int`，结果在回调里"：
@@ -571,7 +620,7 @@ cmake --build build --config Debug          # 单配置生成器去掉 --config
 ./build/Debug/uvpp_tests.exe timer           # 按名字子串过滤
 ```
 
-测试是自带的轻量框架（`tests/test_framework.h`），当前 **149 个用例**，覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数）、协程层（惰性、嵌套 `co_await` 的返回值、跨线程 `UVPP_GO` 的线程归属、`defer` 的逆序/可撤销/在协程完成与被销毁帧上执行、`Sleep` 实际等待时长与无 loop 时立即返回、`SchedYield` 真的让出 tick、`Result`/`UVPP_TRY` 的错误传播、`JoinHandle` 的 join 与 `Cancel`、`TaskGroup`/`WhenAll`/`WhenAny`、`Deadline` 超时、`Channel` 的缓冲/无缓冲/关闭语义与取消收发、`WaitGroup`/`Event`/`Mutex`、`NextSignal` 的信号投递/超时取消/句柄关闭即失败、accept 循环与半关闭、fs 协程 `ReadFile`/`WriteFile`/`EnsureDir`/`Unlink`、`RunBlocking`、`RunUntilIdle` 的退出条件、TCP 与管道回显、连接失败以错误码返回、`Lookup` 解析 localhost、TLS 握手与回显、ALPN 服务端偏好、受信证书 + 主机名通过、不受信证书/主机名不匹配被拒、1 MiB 双向传输、`WriteShared` 越界 slice 被拒），写路径（`ByteBuffer` 追加/消费/零填充、池的 size class 复用与上限、buffer 比池活得久、`WriteV` 合并成一次写、`WriteShared` 的所有权交接、水位把慢对端的队列压住、`Drain` 在队列空时才返回/取消/流被关停时返回 `UV_ECANCELED`），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
+测试是自带的轻量框架（`tests/test_framework.h`），当前 **162 个用例**，覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数）、协程层（惰性、嵌套 `co_await` 的返回值、跨线程 `UVPP_GO` 的线程归属、`defer` 的逆序/可撤销/在协程完成与被销毁帧上执行、`Sleep` 实际等待时长与无 loop 时立即返回、`SchedYield` 真的让出 tick、`Result`/`UVPP_TRY` 的错误传播、`JoinHandle` 的 join 与 `Cancel`、`TaskGroup`/`WhenAll`/`WhenAny`、`Deadline` 超时、`Channel` 的缓冲/无缓冲/关闭语义与取消收发、`WaitGroup`/`Event`/`Mutex`、`NextSignal` 的信号投递/超时取消/句柄关闭即失败、accept 循环与半关闭、fs 协程 `ReadFile`/`WriteFile`/`EnsureDir`/`Unlink`、`RunBlocking`、`RunUntilIdle` 的退出条件、TCP 与管道回显、连接失败以错误码返回、`Lookup` 解析 localhost、TLS 握手与回显、ALPN 服务端偏好、受信证书 + 主机名通过、不受信证书/主机名不匹配被拒、1 MiB 双向传输、`WriteShared` 越界 slice 被拒）、消息层（`MockStream` 的灌入/部分读/一次性错误注入/半关闭即对端 EOF/关闭打断挂起读、varint 编解码与截断拒绝、长度前缀三种前缀与两种字节序、超长报文 `UV_EMSGSIZE`、无前缀读到对端关闭、行分帧剥分隔符与长度上限、codec 在真 TCP 上跨分片重组），写路径（`ByteBuffer` 追加/消费/零填充、池的 size class 复用与上限、buffer 比池活得久、`WriteV` 合并成一次写、`WriteShared` 的所有权交接、水位把慢对端的队列压住、`Drain` 在队列空时才返回/取消/流被关停时返回 `UV_ECANCELED`），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
 
 ## 安装与接入
 
@@ -611,10 +660,10 @@ cmake -S . -B build -DUVPP_BUILD_SHARED=ON
 ## 目录结构
 
 ```
-include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h / dns.h，拨号见 dialer.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h）
+include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h / dns.h，拨号见 dialer.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h，分帧见 codec.h，内存传输见 mock_stream.h）
 src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；task.cc + coro_io.cc 为协程层；service.cc 为会话登记与优雅关停；resolve.cc + 每平台一个后端；dns.cc 为解析缓存；dialer.cc 为 Happy Eyeballs 竞速；fs.cc）
-tests/            自研轻量测试框架 + 19 组用例（141 个）
-examples/         16 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停 / 拨号竞速），全部跑通
+tests/            自研轻量测试框架 + 21 组用例（162 个）
+examples/         18 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停 / 拨号竞速 / TLS 回显 / 消息分帧），全部跑通
 cmake/            Findlibuv.cmake、包配置模板、Android/iOS 工具链
 docs/DESIGN.md    设计说明 + 参考实现缺陷对照
 CHANGELOG.md      按版本记录的变更（3.0.0 起）

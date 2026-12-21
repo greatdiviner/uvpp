@@ -2,6 +2,30 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.6.0
+
+消息层：`Codec`（分帧）与 `MockStream`（不碰内核的传输）。**无破坏性变化**（只新增）。
+
+### 新增：`uvpp/codec.h`
+
+- `LengthPrefixedCodec`：`FramePrefix::{kU8,kU16,kU32,kVarint,kNone}` + `big_endian` + `max_message`（默认 u32 大端、16 MiB）。`ReadMessage()` / `WriteMessage(std::string)` / `WriteMessageV(span<const BufferSlice>)` 均为协程，超长报文在读前缀时就返回 `UV_EMSGSIZE`。
+- `LineCodec`：`LineCodecOptions{delimiter, max_message, keep_delimiter}`，用 `ReadUntil` 分帧，可按需剥除分隔符。
+- `codec::AppendVarint` / `VarintSize` / `DecodeVarint`：LEB128，> 10 字节或截断返回 `UV_EINVAL`。
+- 抽象基类 `Codec{stream(), max_message_size(), ReadMessage, WriteMessage, WriteMessageV}`：自定义协议实现这几个就能被上层代码接受。
+- 一条消息要么完整、要么是错误码（内部走 `ReadExactly`）；写是一条原子消息（header + payload 合并成一次 `WriteV`）。
+- `Codec`/`MockStream` 都建在纯 `Stream` 之上，所以明文 TCP、命名管道、`TlsStream` 上用法完全一致。
+
+### 新增：`uvpp/mock_stream.h`
+
+- `MockStream : Stream`，`Create(Loop* = nullptr)`（`nullptr` = 全同步，便于纯逻辑测试）与 `CreatePair(Loop*)` → `Pair{client, server}` 双向内存线。
+- 测试旋钮：`Feed()`、`written()` / `TakeWritten()` / `ClearWritten()`、`ReadableSize()`、`SetReadChunk()`（强制部分读）、`FailNextRead()` / `FailNextWrite()`（一次性错误，即使有缓冲也会触发——真实读可以带着在飞数据失败）、`SetWriteChunk()`。
+- 语义与真流一致：`Shutdown()` 是"对端读到 `UV_EOF`"，`Close()` 让挂起的读以 `UV_EOF` 返回，写后关闭返回 `UV_EBADF`，半关闭后写返回 `UV_EPIPE`。
+
+### 测试与示例
+
+- 新增 `tests/test_codec.cc`（13 个用例，总计 **162 个用例**）：`MockStream` 的分块投递/双向线/半关闭即 EOF/一次性错误注入/关闭打断挂起读、varint 往返与截断拒绝、长度前缀的三种前缀与两种字节序、超长报文被拒、无前缀读到对端关闭、行分帧剥分隔符与长度上限、codec 在真 TCP 上跨分片重组、codec 可以坐在任意 `Stream` 上。
+- 新示例 `examples/codec_framing.cc`：varint 长度前缀协议在内存线和真 TCP 上各跑一遍（同一份 handler、同一个 codec）。
+
 ## 3.5.0
 
 TLS：`Stream` 的装饰器，不是第二个传输。**无破坏性变化**（新增一个可选模块，默认不编译）。
