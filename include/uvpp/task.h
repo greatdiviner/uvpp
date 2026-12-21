@@ -629,6 +629,9 @@ class UVPP_API Deadline {
   /// |loop| must be the loop the operations run on; pass Loop::Current() (the
   /// default) when constructing on the loop thread.
   explicit Deadline(Loop* loop, std::chrono::milliseconds timeout);
+  /// Also cancelled when |parent| is cancelled - `context.WithTimeout(parent)`.
+  /// The child cancelling does not touch the parent.
+  Deadline(Loop* loop, std::chrono::milliseconds timeout, CancelToken parent);
   ~Deadline();
 
   Deadline(const Deadline&) = delete;

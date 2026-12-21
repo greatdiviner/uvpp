@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.3.0
+  VERSION 3.4.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -217,6 +217,8 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/buffer.cc
   src/stream.cc
   src/service.cc
+  src/dns.cc
+  src/dialer.cc
   src/stream_adapters.cc
   src/task.cc
   src/tcp.cc
@@ -350,7 +352,8 @@ if(UVPP_BUILD_TESTS)
     tests/test_coro.cc
     tests/test_buffer.cc
     tests/test_service.cc
-    tests/test_stream.cc)
+    tests/test_stream.cc
+    tests/test_dialer.cc)
   if(UVPP_FS)
     target_sources(uvpp_tests PRIVATE tests/test_fs.cc)
   endif()
@@ -369,7 +372,7 @@ endif()
 if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   set(_uvpp_examples basic_timer async_pingpong poll_readiness signal_watch work_pool
                       tcp_echo udp_echo pipe_echo coro_echo coro_signal stream_echo
-                      stream_backpressure service_shutdown)
+                      stream_backpressure service_shutdown dialer_happy_eyeballs)
   if(UVPP_DNS)
     list(APPEND _uvpp_examples dns_resolve)
   endif()

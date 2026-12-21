@@ -2,6 +2,35 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.4.0
+
+拨号：DNS 缓存 + Happy Eyeballs v2 竞速。**无破坏性变化**（只新增）。
+
+### 新增：`uvpp/dns.h`
+
+- `DnsCache`：`(host, service, family)` → 地址表的 TTL 表。`Lookup` / `Store` / `StoreNegative` / `Invalidate(host)` / `Clear` / `Trim` / `Snapshot`（hit/miss/negative_hit/expired/evicted/stores）/ `SetOptions`；正向默认 TTL 60s，负向 5s，容量上限 256，"先淘汰最早过期的"。`Default()` 是进程级共享实例。只存值、不持有 `Resolver`，因此可以跨 loop 共享、比 loop 活得久。
+- `IsNameError(code)`：`UV_EAI_NONAME/NODATA/FAIL` 这一族才是"这个名字不存在"，值得记负缓存；`UV_EAI_AGAIN` 这类瞬时错误不缓存。
+- `ResolveWithCache(resolver, cache, host, options, token)`：命中直接返回（`from_cache=true`），未命中一次 `Resolve` 后写回；名称错误写负缓存。协程内使用。
+
+### 新增：`uvpp/dialer.h`
+
+- `ConnectAny(candidates, options, token)`：RFC 8305 形状的竞速——第 i 个候选延后 `i * DialOptions::happy_eyeballs_delay` 出发，第一个成功者胜出并取消其余；落败的 attempt 当场关掉自己的 socket；全部失败返回最后一个完成者的错误（`UV_ECANCELED` 不参与聚合）。
+- `Dialer`：`Dial(host, port, token)` 是 Go `net.Dialer` 的形状——数值地址短路（不碰解析器、不碰缓存）、域名走 `DnsCache`、按族交错排序后进竞速；`DialEndpoint()` 直连已解析地址；`options()` / `SetOptions()` / `cache()` / `SetCache()`。一个 Dialer 可重复 dial，每个 loop 只建一个 `Resolver`。
+- `DialOptions`：`connect_timeout`（每 attempt 一份预算，默认 10s）、`happy_eyeballs_delay`（默认 250ms，0 = 全部立即出发）、`ipv4` / `ipv6` 开关、`bypass_cache`。
+- `DialResult{stream, remote, from_cache, attempts}`。
+- `EndpointsFromAddresses(addresses, default_port, wanted_family)`：解析结果 → 端点列表，补端口、按族过滤。
+
+### 新增的能力（为了让上面两件事成立，本身也通用）
+
+- `Deadline(loop, timeout, parent_token)`：子取消，`context.WithTimeout(parent)` 的形状。父取消时子跟着取消，定时到点子自己取消。
+- `ConnectTo(tcp, endpoint, token)`：显式 token 重载，用于"一次操作要同时服从两份取消"。
+- `Lookup(resolver, host, ResolveOptions)`：带 family 过滤 / `numeric_host` / 超时的解析；`ResolveAwaiter` 因此持有完整 `ResolveOptions`。
+
+### 测试与示例
+
+- 新增 `tests/test_dialer.cc`（8 个用例 / 19 组，总计 **141 个用例**）：缓存命中/过期/淘汰/负缓存与失效、`EndpointsFromAddresses` 的端口填充与族过滤、数值地址短路（`attempts==1` 且缓存 miss 不增长）、域名→缓存复用（第二次 `from_cache=true`）、全候选失败的错误聚合、竞速用活的候选胜出（`attempts==2` 且远早于超时）、预取消 token 的快速失败。
+- 新示例 `examples/dialer_happy_eyeballs.cc`：IPv4-only 监听 + `localhost` 双栈解析，打印真正胜出的地址与第二次 dial 的缓存命中。
+
 ## 3.3.0
 
 服务外壳：把"自己写 accept 循环 + 自己记账 + 关停时通知谁"收成一个函数和一个报告。**无破坏性变化**。

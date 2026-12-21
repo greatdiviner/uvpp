@@ -38,6 +38,8 @@ if (rc < 0) { /* ... */ }
 | `Endpoint` | — | IPv4/IPv6 地址值类型，`Parse/ToString/Local/Remote` | 无约束 |
 | `Fs` | `uv_fs_*` | **异步文件 IO**：`Open/Read/ReadV/Write/WriteV/SendFile/Fsync/Fstat/Stat/Scandir/Rename/CopyFile/...`，带偏移、零拷贝 | 调用在 loop 线程，回调在 loop 线程 |
 | `File` | `uv_file` | fd 的 RAII 拥有者，析构即 `close(2)`，`Read/Write/Fstat/...` 转发给 `Fs` | `Close()` 任意线程 |
+| `DnsCache` | — | **解析结果缓存**：`(host, service, family)` → 地址表，TTL 表 + 负缓存（域名不存在记住 5s，别让重试循环压垮解析器）+ 容量上限（先淘汰最早过期的）；`ResolveWithCache()` 一行接起 `Lookup()`，命中不产生任何解析流量 | 方法内部加锁；协程侧在 loop 线程 |
+| `Dialer` / `ConnectAny` | `uv_tcp_connect` | **Go `net.Dialer` 的形状**：数值地址短路、域名走缓存、按 RFC 8305 家族交错排序、每 250ms 错开发起下一个候选、第一个成功者胜出并取消其余（每个 attempt 自带超时且是竞速的子取消）；`Dial(host, port)` 返回 `DialResult{stream, remote, from_cache, attempts}` | 协程内，loop 线程；一个 Dialer 可重复 dial |
 | `Resolver` / `ResolveRequest` | `GetAddrInfoExW` / `CFHost` / `uv_getaddrinfo` | 异步域名解析，返回值是 `Address` 而非 `addrinfo*`；`Reverse()` 做反向解析 | `Resolve()` 任意线程，回调在 loop 线程 |
 | `Task<T>` / `Spawn` | `std::coroutine` | **Go 风格协程**：惰性、move-only、帧随作用域销毁；`UVPP_GO` 起一个 detached 协程 | `Spawn()` 任意线程（跨线程自动 marshal） |
 | `Sleep` / `SchedYield` | `uv_timer` / `uv_async` | 协程内定时等待与让出 tick（`time.Sleep` / `runtime.Gosched`） | 协程内，loop 线程 |
@@ -347,6 +349,35 @@ dns->kind();                                // 实际用的是哪个后端
 - Linux/Android 的 `Cancel()` 是立即把请求标记为 `UV_ECANCELED`，不会真的打断线程池里那次 `getaddrinfo()`（`uv_cancel()` 对已开始执行的请求返回 `UV_EBUSY`）。
 - `-DUVPP_DNS=OFF` 可以整块关掉（Android 等裁剪场景），此时 `Loop::MakeResolver()` 不参与编译。
 
+## 拨号：DNS 缓存 + Happy Eyeballs
+
+`Resolver` 解决"怎么异步解析"，`Dialer` 解决"解析完怎么连"——这两件事分开写的时候，每个项目都会写出同一个 bug：按顺序试地址，第一个地址的网络不通就烧掉整个超时。
+
+```cpp
+auto cache  = uvpp::DnsCache::Create(uvpp::DnsCacheOptions{});   // 或 DnsCache::Default()
+auto dialer = uvpp::Dialer::Create(cache);                       // 同一个 Dialer 可重复用
+
+uvpp::DialOptions options;
+options.connect_timeout       = 10s;    // 每个 attempt 自己的预算
+options.happy_eyeballs_delay  = 250ms;  // 第 k 个候选延后 k*250ms 出发
+dialer->SetOptions(options);
+
+auto conn = co_await dialer->Dial("example.com", 443, token);
+if (!conn) std::fprintf(stderr, "%s\n", uvpp::StrError(conn.error()).c_str());
+// conn->stream 是普通 TcpStream；conn->remote 是真正连上的那个地址
+```
+
+行为要点：
+
+- **数值地址短路**：`Dial("127.0.0.1", 8080)` 不进解析器、不碰缓存（`attempts == 1`），因为对一个字面量做 getaddrinfo 纯粹是浪费一次线程池往返。
+- **竞速而不是串行**：候选按 RFC 8305 交错两个地址族（IPv6 优先），第 k 个延后 `k * delay` 出发；任意一个连上就立即取消其余（它们的 socket 在同一轮就关掉），所以"IPv6 有路由黑洞"的机器上 250ms 就能落到 IPv4，而不是等满 10s。
+- **每个 attempt 的双重取消**：attempt 的 `Deadline` 挂在竞速的 token 上（`Deadline(loop, connect_timeout, race_token)`），所以"别人赢了"和"自己超时"是同一个信号，不需要第二个定时器，也不需要多一个协程盯着。
+- **失败语义**：全部失败时返回最后一个真正完成的 attempt 的错误（`UV_ECONNREFUSED` 等）；`UV_ECANCELED` 不参与聚合——它是"被取消"，不是"连不上"。调用方取消时整体返回 `UV_ECANCELED`。
+- **缓存**：`DnsCache` 只存值（地址表），不持有 `Resolver`，所以能跨 loop 共享、也能活得比某个 loop 更久。命中返回 `from_cache=true`。域名不存在的负缓存只有 5s：目的是打断重试风暴，不是把刚创建的名字藏一分钟。瞬时错误（`UV_EAI_AGAIN`）不缓存，否则"网络刚恢复"这件事会被缓存掩盖。
+- `bypass_cache = true` 让单次 dial 无视缓存（换网后重连想要新答案）。
+
+示例：[`examples/dialer_happy_eyeballs.cc`](examples/dialer_happy_eyeballs.cc)（IPv4-only 监听 + `localhost` 双栈解析 → 打印 `attempts=2`、真正胜出的地址、以及第二次 dial 的 `from_cache=yes`）。
+
 ## 异步文件 IO：uv_fs
 
 `uv_fs_*` 是**请求式** API（不是句柄，不能 `uv_close`、不能取消），所以 uvpp 的形状是"提交返回 `int`，结果在回调里"：
@@ -529,10 +560,10 @@ cmake -S . -B build -DUVPP_BUILD_SHARED=ON
 ## 目录结构
 
 ```
-include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h）
-src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；task.cc + coro_io.cc 为协程层；service.cc 为会话登记与优雅关停；resolve.cc + 每平台一个后端；fs.cc）
-tests/            自研轻量测试框架 + 18 组用例（133 个）
-examples/         15 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停），全部跑通
+include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h / dns.h，拨号见 dialer.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h）
+src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；task.cc + coro_io.cc 为协程层；service.cc 为会话登记与优雅关停；resolve.cc + 每平台一个后端；dns.cc 为解析缓存；dialer.cc 为 Happy Eyeballs 竞速；fs.cc）
+tests/            自研轻量测试框架 + 19 组用例（141 个）
+examples/         16 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停 / 拨号竞速），全部跑通
 cmake/            Findlibuv.cmake、包配置模板、Android/iOS 工具链
 docs/DESIGN.md    设计说明 + 参考实现缺陷对照
 CHANGELOG.md      按版本记录的变更（3.0.0 起）

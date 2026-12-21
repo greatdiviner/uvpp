@@ -184,6 +184,16 @@ Deadline::Deadline(Loop* loop, std::chrono::milliseconds timeout)
   timer_ = target->RunAfter(timeout, [source]() { source->Cancel(); });
 }
 
+Deadline::Deadline(Loop* loop, std::chrono::milliseconds timeout, CancelToken parent)
+    : source_(std::make_shared<CancelSource>(CancelSource::Derived(std::move(parent), loop))) {
+  Loop* target = loop != nullptr ? loop : Loop::Current();
+  if (target == nullptr) {
+    return;
+  }
+  auto source = source_;
+  timer_ = target->RunAfter(timeout, [source]() { source->Cancel(); });
+}
+
 Deadline::~Deadline() {
   // Cancelling the timer is enough: it must not fire after we are gone. The
   // source itself is shared with every awaiter that uses its token.

@@ -705,6 +705,92 @@ auto report = co_await uvpp::GracefulStop(listener, sessions, 2s, token);
 - `sessions.Add` 返回 false 表示已经开始停止：这条连接直接 `Close`，不派发。已经连接的会话不受影响。
 - handler 为空时仍然 `Remove` + `Close`：登记与释放是外壳的责任，不是 handler 的责任。
 
+## 17.9 拨号：缓存 + Happy Eyeballs
+
+`Dial` 是"解析 + 连接"两个阶段的组合，而这两个阶段各自都藏着一个常见错误。
+
+### 17.9.1 为什么串行试地址是错的
+
+朴素实现是：解析，拿地址列表，按顺序 `co_await ConnectTo(...)`，失败换下一个。
+
+在"IPv6 地址存在但路由不通"的网络里（企业网、云上双栈机器的常见状态），对 `::1`/`2001:` 的 `connect()` 不是立刻失败，而是**挂到超时为止**——于是第二个候选地址要等满整个 connect 预算才开始试。用户看到的是"打开网页要 10 秒"。
+
+RFC 8305（Happy Eyeballs v2）的答案不是"并行全发"，也不是"串行重试"，而是**错开发起 + 先到先得**：
+
+```
+attempt i 出发时间 = 竞速开始 + i * Connection Attempt Delay   (默认 250 ms)
+第一个成功者 → 取消其余
+```
+
+- 全并行的问题：双栈机器上每个 dial 都会向两个地址族各建一条连接，一半立即被丢弃，服务器侧日志全是"连上就断"。
+- 串行的问题：如上，一个坏地址吃掉全部预算。
+- 错开 250 ms 是一个经验上界：足够让"第一个地址能用"的常见情况只发生一次连接，又足够短，不至于让用户感到等待。
+
+uvpp 的实现里，第 i 个 attempt 先 `co_await SleepFor(i * delay, race_token)`，睡醒后检查 `race->winner`——与 Go `dialParallel` 同构，不需要 select。
+
+### 17.9.2 一个 attempt 为什么需要两份取消
+
+attempt 有两种"该放弃"的理由：
+
+1. 别人已经赢了（或调用方取消了）——必须**立刻**放手，否则落败的连接会活到自己的超时；
+2. 自己的 `connect_timeout` 到了——connect 黑洞不会自己报错。
+
+如果给这两件事各配一个定时器和一个协程，每个 attempt 就多两个对象、多一条取消路径。uvpp 用 `Deadline(loop, connect_timeout, race_token)` 把"超时"和"父取消"合成一个 token：deadline 是一个挂在竞速 token 上的子 source，父取消时子跟着取消，定时到了子自己取消。于是 attempt 里只有一句话：
+
+```cpp
+Deadline deadline(loop, options.connect_timeout, race_token);
+TcpConnectAwaiter awaiter = ConnectTo(socket.get(), endpoint, deadline.Token());
+auto connected = co_await awaiter;
+```
+
+这也是把 `Deadline` 加上"父 token"参数、给 `ConnectTo` 加上"显式 token"重载的原因——不是为 dialer 特设，而是这两个能力本来就该有（Go 里就是 `context.WithTimeout(parent)`）。
+
+### 17.9.3 落败者自己关 socket
+
+竞速里最容易漏的是资源：赢家的 `stream` 返回给调用方，落败的 attempt 手里的 socket 必须当场关掉，不能"等协程自然结束"。所以 attempt 的每条退出路径都显式 `stream->Close()`（连接失败、`race->winner` 已存在、取消）。`AttemptScope` 只负责计数与唤醒，不负责 fd——把两件事混在一起，正是泄漏的来源。
+
+### 17.9.4 协调者用 ParkNode，不用轮询
+
+`ConnectAny` 是协程，它等待的是"有事发生"：赢家出现，或最后一个 attempt 放弃。这个"或"用轮询实现（每 20ms 醒一次看标志位）会给每个 dial 加上最多 20ms 的额外延迟，且与"到底有没有事"无关。
+
+uvpp 直接复用协程层已有的 `detail::ParkNode`：协调者 park 自己的 handle，attempt 结束时 `Finish + Wake`。三个细节：
+
+- **先判后挂**：`await_ready()` 在 `winner != nullptr || pending == 0` 时为真，避免"attempt 已经在 `Spawn` 里同步跑完"时白挂一次（在 loop 线程上，`Spawn` 会立刻执行到第一个挂起点）。
+- **析构时摘 handle**：协调者的帧可能在 parked 状态下被 loop 拆除（`~Loop`），所以 `~RaceAwaiter` 把 node 的 handle 清空并置 `done`——否则一个迟到的 attempt 会去 resume 已经释放的帧。这是 §16.10 的同一类问题，Channel 的 `Abandon()` 也是同一个手法。
+- **取消钩子只标记不恢复**：钩子里只 `Finish(UV_ECANCELED) + Wake()`，绝不在钩子栈上直接 resume（钩子可能在任何栈帧里跑）。
+
+### 17.9.5 失败怎么聚合
+
+全部候选都失败时，`ConnectAny` 返回**最后一个真正完成的 attempt 的错误**，`UV_ECANCELED` 不参与覆盖：被取消的落败者是"别人赢了"的副产品，把它当最终错误会把"连接被拒绝"报成"操作被取消"。这条规则在 `tests/test_dialer.cc` 的 `connect_any_reports_the_last_error_when_every_candidate_fails` 里锁死（两个死端口 → `UV_ECONNREFUSED`）。
+
+### 17.9.6 缓存为什么只存值
+
+`DnsCache` 里没有 `Resolver`，只有 `(host, service, family) → 地址表` 和过期时间。三个后果都是想要的：
+
+- 缓存能比 loop 活得久（进程级 `Default()` 就是给这种用法）；
+- 多个 loop、多个 `Dialer` 能共享同一份结果，不需要跨线程调 resolver；
+- 缓存不会把"解析失败"变成"解析器坏了"——它只是个表。
+
+TTL 的选择有依据：
+
+- **正向 60s**：`getaddrinfo` 的可移植接口拿不到记录的真实 TTL（`GetAddrInfoExW`/`CFHost` 也不给统一口径），所以取一个"比一次 dial 风暴长、比真实 TTL 短"的值。想要更准就只能自己实现 DNS 报文，那已经超出"libuv 的 C++ 外壳"。
+- **负向 5s**：目的只有一个——打断"失败即重试"的循环，不让它把解析器打穿。5s 足够覆盖一次 UI 重试，又不至于把刚上线的记录藏起来。
+- **瞬时错误不缓存**：`UV_EAI_AGAIN` 是"现在解析不了"，缓存它等于把网络恢复也一起缓存了。
+
+容量上限 256 + "先淘汰最早过期的"：这是个 TTL 表，不是 LRU——过期时间最早的那个本来就最没用，且不需要维护链表。
+
+### 17.9.7 数值地址为什么要短路
+
+`Dial("10.0.0.7", 80)` 完全没必要进解析器：在 Linux/macOS 上它要走 libuv 线程池（一次 `getaddrinfo`），在 Windows 上要走 `GetAddrInfoExW` 的完成例程线程。`AI_NUMERICHOST` 语义上是"别解析"，但 libuv 的实现仍是一次后端调用。
+
+uvpp 的 `Dial` 先试 `Endpoint::ParseIpv4/ParseIpv6`，命中就直接 `ConnectAny({literal})`——`attempts == 1`，缓存 `misses` 不增加（有测试盯着这两点）。这也是 `net.Dial` 的行为。
+
+### 17.9.8 为什么排序要交错而不是"先全部 v6 再全部 v4"
+
+RFC 8305 要求两个地址族**交错**排列，而不是分组。原因是错开机制：如果前 4 个候选都是 v6 而 v6 全坏，用户要等 4×250ms 才开始试 v4；交错之后，第二个候选就是另一个地址族，一个 delay 就能覆盖到。
+
+实现里 `OrderForHappyEyeballs()` 保留解析器返回的顺序（那是系统按 RFC 3484/6724 排过优先级的），只是把它们按族拆开后交错，起点族由 `DialOptions::ipv6/ipv4` 决定；单族时原样返回。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

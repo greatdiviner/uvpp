@@ -31,6 +31,9 @@ namespace uvpp {
 TcpConnectAwaiter::TcpConnectAwaiter(Tcp* tcp, Endpoint remote) noexcept
     : tcp_(tcp), remote_(std::move(remote)) {}
 
+TcpConnectAwaiter::TcpConnectAwaiter(Tcp* tcp, Endpoint remote, CancelToken token) noexcept
+    : tcp_(tcp), remote_(std::move(remote)), token_(std::move(token)) {}
+
 TcpConnectAwaiter::~TcpConnectAwaiter() {
   hook_.Reset();
   if (slot_) {
@@ -236,7 +239,12 @@ Result<int> SignalAwaiter::await_resume() noexcept {
 // --- DNS ----------------------------------------------------------------------
 
 ResolveAwaiter::ResolveAwaiter(Resolver* resolver, std::string host, std::string service)
-    : resolver_(resolver), host_(std::move(host)), service_(std::move(service)) {}
+    : resolver_(resolver), host_(std::move(host)) {
+  options_.service = std::move(service);
+}
+
+ResolveAwaiter::ResolveAwaiter(Resolver* resolver, std::string host, ResolveOptions options)
+    : resolver_(resolver), host_(std::move(host)), options_(std::move(options)) {}
 
 ResolveAwaiter::~ResolveAwaiter() {
   hook_.Reset();
@@ -257,7 +265,7 @@ bool ResolveAwaiter::await_suspend(std::coroutine_handle<> handle) {
 
   int error = 0;
   auto request = resolver_->Resolve(
-      host_, service_,
+      host_, options_,
       [slot](int status, std::vector<Address> addresses) {
         if (slot->aborted) {
           return;

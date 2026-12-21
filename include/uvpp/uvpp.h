@@ -25,6 +25,8 @@
 #include <uvpp/signal.h>
 #include <uvpp/stream.h>
 #include <uvpp/service.h>
+#include <uvpp/dns.h>
+#include <uvpp/dialer.h>
 #include <uvpp/task.h>
 #include <uvpp/tcp.h>
 #include <uvpp/timer.h>

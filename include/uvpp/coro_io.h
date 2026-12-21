@@ -68,6 +68,7 @@ using StatusSlot = IoSlot<int>;
 class UVPP_API TcpConnectAwaiter {
  public:
   TcpConnectAwaiter(Tcp* tcp, Endpoint remote) noexcept;
+  TcpConnectAwaiter(Tcp* tcp, Endpoint remote, CancelToken token) noexcept;
   ~TcpConnectAwaiter();
 
   void OnLoop(Loop* loop) noexcept { loop_ = loop; }
@@ -88,6 +89,15 @@ class UVPP_API TcpConnectAwaiter {
 
 inline TcpConnectAwaiter ConnectTo(Tcp* tcp, Endpoint remote) noexcept {
   return TcpConnectAwaiter(tcp, std::move(remote));
+}
+
+/// Same, with an explicit token: needed when one operation has to obey two sources
+/// of cancellation (the caller's and a per-attempt deadline), which is what a
+/// Happy Eyeballs race does. The promise only injects its own token when the
+/// awaiter has none, so the explicit one wins.
+inline TcpConnectAwaiter ConnectTo(Tcp* tcp, Endpoint remote, CancelToken token) noexcept {
+  // A prvalue return: the awaiter is deliberately not copyable or movable.
+  return TcpConnectAwaiter(tcp, std::move(remote), std::move(token));
 }
 
 /// Same for uvpp::Pipe (Unix domain socket / Windows named pipe).
@@ -384,6 +394,8 @@ inline StreamReadAwaiter<Stream> ReadFrom(Stream* stream, CancelToken token) noe
 class UVPP_API ResolveAwaiter {
  public:
   ResolveAwaiter(Resolver* resolver, std::string host, std::string service);
+  /// Same, with the full option set (family filter, numeric_host, timeout).
+  ResolveAwaiter(Resolver* resolver, std::string host, ResolveOptions options);
   ~ResolveAwaiter();
 
   void OnLoop(Loop* loop) noexcept { loop_ = loop; }
@@ -397,7 +409,7 @@ class UVPP_API ResolveAwaiter {
   Resolver* resolver_ = nullptr;
   Loop* loop_ = nullptr;
   std::string host_;
-  std::string service_;
+  ResolveOptions options_;
   CancelToken token_;
   std::shared_ptr<detail::IoSlot<std::vector<Address>>> slot_;
   std::shared_ptr<ResolveRequest> request_;
@@ -406,6 +418,12 @@ class UVPP_API ResolveAwaiter {
 
 inline ResolveAwaiter Lookup(Resolver* resolver, std::string host, std::string service) {
   return ResolveAwaiter(resolver, std::move(host), std::move(service));
+}
+
+/// `co_await Lookup(resolver, "example.com", ResolveOptions{.service = "443",
+/// .family = AF_INET})` - when the family filter or numeric_host matters.
+inline ResolveAwaiter Lookup(Resolver* resolver, std::string host, ResolveOptions options) {
+  return ResolveAwaiter(resolver, std::move(host), std::move(options));
 }
 
 /// `co_await ReverseLookup(resolver, "8.8.8.8")` -> the host name.
