@@ -30,6 +30,7 @@
 #include <uvpp/resolve.h>
 #include <uvpp/result.h>
 #include <uvpp/signal.h>
+#include <uvpp/socket_options.h>
 #include <uvpp/stream.h>
 #include <uvpp/service.h>
 #include <uvpp/dns.h>

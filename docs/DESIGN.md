@@ -1207,6 +1207,37 @@ WebSocket 的握手是 HTTP，而 HTTP 层可能已经把帧字节读进自己�
 
 "这个 loop 正在 `uv_run()` 里"是一个**调度状态**，`Start()` 返回后立刻查询必然时真时假。池的 `IsRunning()` 因此定义为"worker 已启动且尚未 Join"，`Loop::IsRunning()` 保留原语义（它本来就用于"从回调里判断自己是否在跑"）。把这两件事混成一个 API，测试会变成碰运气，用户会在生产里看到一个会自己变的值。
 
+## 17.17 Socket 选项：把平台差异收进返回值
+
+`setsockopt` 是最容易被"封装"成一段到处 `#ifdef` 的库内死代码的东西。uvpp 的做法是：一套值语义的输入（`SocketOptions`，全 `optional`）、一份逐项记账的输出（`SocketOptionsReport`），平台差异只出现在"某一项的状态"里。
+
+### 17.17.1 为什么不复用 libuv 的那几个封装
+
+libuv 已经提供了 `uv_tcp_nodelay`、`uv_tcp_keepalive`、`uv_send_buffer_size`、`uv_udp_set_broadcast` 等，但它们有三个问题：只覆盖最浅的一层（keep-alive 只有一个布尔 + 一个粗粒度延时）；绑定在 `uv_tcp_t`/`uv_udp_t` 上，拿不到纯 fd 的场合（例如 `uv_tcp_open` 之前、`uv_pipe_t` 转出来的 socket）就用不了；每加一个选项就要多一个句柄方法。fd 级工具反过来：一套函数覆盖 TCP/UDP/未来任何 socket，句柄层只留一个 `SetOptions()` 转发。
+
+### 17.17.2 批量语义：继续应用，逐项报告
+
+一个选项"这台机器做不到"和"你给的值不合法"是两件事。批量应用因此不会在第一个 `UV_ENOTSUP` 处停下：每个请求项都会被执行或明确标记，`SocketOptionsReport` 记录 `{option, status}`，返回值只报**第一个**非零状态。调用方想看全局就看报告（`applied()/unsupported()/failed()` + `Summary()`），想严格失败就检查返回值。
+
+这条规则是为真实场景定的：一个跨平台服务同时想设 `SO_LINGER` 和 `TCP_USER_TIMEOUT`，在 Windows 上前者可行、后者不存在——如果批量"遇错即停"，它会在 Windows 上连 linger 都丢掉。
+
+### 17.17.3 编译期能力表，而不是运行期试错
+
+每个选项的可用性在编译期就由宏决定（`SO_REUSEPORT`/`TCP_USER_TIMEOUT`/`SO_NOSIGPIPE`/`TCP_FASTOPEN*`/`SO_EXCLUSIVEADDRUSE`/`SO_SNDLOWAT`）。不存在的直接记 `UV_ENOTSUP` 而不去调 `setsockopt`：既省一次系统调用，也避免"调用成功但毫无效果"的假象（macOS 上 `SO_SNDLOWAT` 就是会返回 `ENOPROTOOPT`，而某些平台对 `SO_REUSEADDR` 是静默接受）。
+
+例外是 keep-alive 调优：Windows 在 10 1709 之前没有 `TCP_KEEPIDLE`/`TCP_KEEPINTVL`，只有一个 `WSAIoctl(SIO_KEEPALIVE_VALS)`，而它**同时**设置 idle 与 interval。所以那条路径只在两个值都给了时才用，否则退回逐项设置并诚实报 `UV_ENOTSUP`——宁可少设，也不静默覆盖用户没提的那个值。
+
+### 17.17.4 "绑定期"和"任意时刻"必须分开说
+
+`reuse_address`、`reuse_port`、`ipv6_only` 由内核在 `bind()` 时读取。对 uvpp 句柄来说，`Bind()` 之前根本还没有 fd（`uv_tcp_init` 不建 socket），所以"先设选项再绑定"这条路在句柄 API 上不存在。结论有两半：
+
+- 绑定期选项的正确入口是 `Tcp::Bind(ep, flags)` / `Udp::Bind(ep, flags)`，libuv 在那里把 flag 变成 `SO_REUSEPORT`/`IPV6_V6ONLY`；`SO_REUSEADDR` 由 libuv 在 bind 内部统一设置。
+- fd 级的 `reuse_*`/`ipv6_only` 字段依然保留：自己创建 socket、或查询当前状态时需要它们。文档明确写"绑定之后再设会被接受但不生效"，而不是假装它生效。
+
+### 17.17.5 监听 socket 上的继承是省事的正确做法
+
+在监听 socket 上设置 `no_delay`、keep-alive 调优、缓冲区，accept 出来的连接会继承——这是内核行为，不是 uvpp 的魔法。它把"每条连接都配一遍"降成"监听时配一次"，也就顺带避免了"某条路径忘了设 `TCP_NODELAY`"这类只在压测时才会暴露的问题。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

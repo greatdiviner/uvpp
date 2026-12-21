@@ -431,6 +431,18 @@ std::size_t Tcp::WriteQueueSize() const {
   return uv_stream_get_write_queue_size(RawStream(&core->tcp));
 }
 
+int Tcp::SetOptions(const SocketOptions& options, SocketOptionsReport* report) {
+  uv_os_sock_t socket = static_cast<uv_os_sock_t>(0);
+  const int rc = NativeSocket(&socket);
+  if (rc < 0) {
+    if (report != nullptr) {
+      *report = SocketOptionsReport{};
+    }
+    return rc;
+  }
+  return ApplySocketOptions(socket, options, report);
+}
+
 int Tcp::NativeSocket(uv_os_sock_t* socket) const noexcept {
   if (socket == nullptr) {
     return UV_EINVAL;

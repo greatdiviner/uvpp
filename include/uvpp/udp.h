@@ -13,6 +13,7 @@
 
 #include <uvpp/endpoint.h>
 #include <uvpp/handle.h>
+#include <uvpp/socket_options.h>
 
 namespace uvpp {
 
@@ -83,6 +84,12 @@ class UVPP_API Udp : public Handle {
   std::size_t SendQueueSize() const;
   /// Number of send requests still waiting (uv_udp_t::send_queue_count).
   std::size_t SendQueueCount() const;
+
+  /// Applies |options| to the underlying socket (see uvpp/socket_options.h):
+  /// `broadcast`, buffers, `type_of_service`, `no_sig_pipe`, ... Needs the socket
+  /// to exist (after Bind()/Connect()); UV_EBADF before that. `reuse_address` /
+  /// `reuse_port` are bind-time knobs - pass them to `Bind(endpoint, flags)`.
+  int SetOptions(const SocketOptions& options, SocketOptionsReport* report = nullptr);
 
   /// The raw socket, for setsockopt() (IP_ADD_MEMBERSHIP, SO_REUSEPORT, ...).
   int NativeSocket(uv_os_sock_t* socket) const noexcept;

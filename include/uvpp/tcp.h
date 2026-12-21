@@ -18,6 +18,7 @@
 #include <uvpp/detail/accept_slot.h>
 #include <uvpp/endpoint.h>
 #include <uvpp/handle.h>
+#include <uvpp/socket_options.h>
 
 namespace uvpp {
 
@@ -147,6 +148,19 @@ class UVPP_API Tcp : public Handle {
   /// The raw socket, for setsockopt()/ioctl()/kqueue()-style calls.
   /// Returns 0 and stores it, or a negative code when the handle is gone/closing.
   int NativeSocket(uv_os_sock_t* socket) const noexcept;
+
+  /// Applies |options| to the underlying socket (see uvpp/socket_options.h).
+  ///
+  /// Needs the socket to exist, i.e. after Bind()/Connect(); before that the
+  /// handle has no descriptor and this returns UV_EBADF. Options set on a
+  /// *listening* socket are inherited by the connections it accepts, which is the
+  /// cheap way to configure a whole server (`no_delay`, keep-alive tuning,
+  /// buffers) instead of doing it per connection. Bind-time options
+  /// (`reuse_address`/`reuse_port`/`ipv6_only`) belong to `Bind(ep, flags)`.
+  ///
+  /// Returns 0 when every requested option was applied; otherwise the first
+  /// failure, with |report| carrying the per-option detail.
+  int SetOptions(const SocketOptions& options, SocketOptionsReport* report = nullptr);
 
   Endpoint Local() const;
   Endpoint Remote() const;

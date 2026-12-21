@@ -2,6 +2,23 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.11.0
+
+跨平台 socket 选项工具。**无破坏性变化**（新增 `uvpp/socket_options.h`；`Tcp`/`Udp` 各多一个 `SetOptions()`）。
+
+### 新增：`uvpp/socket_options.h`
+
+- `SocketOptions`：全 `std::optional` 的声明式输入，只改赋过值的字段。覆盖 `reuse_address`、`exclusive_address_use`(Win)、`reuse_port`、`ipv6_only`、`no_delay`、`keep_alive` + `keep_alive_idle/interval/count`、`linger`、`send_buffer`/`recv_buffer`、`recv_low_water`/`send_low_water`、`broadcast`、`no_sig_pipe`(Apple)、`user_timeout_ms`(Linux/Android)、`type_of_service`（v4 走 `IP_TOS`、v6 走 `IPV6_TCLASS`，按 socket 的 family 自动选）、`fast_open`、`fast_open_connect`、`max_segment`、`not_sent_low_water`。
+- `ApplySocketOptions(fd, options, report)`：fd 级批量应用。**平台表达不了的那一项记 `UV_ENOTSUP` 并继续应用其余项**，返回值为第一个非零状态；`SocketOptionsReport` 逐项记录 `{option, status}`，提供 `Status/unsupported/applied/unsupported_count/failed/Summary()`。
+- `GetSocketOption(fd, option, int*)` 与 `GetLinger(fd, Linger*)`：读回校验。缓冲区读回的是内核放大后的值（Linux/Windows 都会翻倍），不是请求值。
+- `Tcp::SetOptions()` / `Udp::SetOptions()`：句柄便利版。需要 socket 已存在（`Bind()`/`Connect()` 之后），否则返回 `UV_EBADF`——绑定期选项（`reuse_*`/`ipv6_only`）归 `Bind(ep, flags)`。
+- 平台实现要点：keep-alive 三旋钮三套映射（Linux/Android 走 `TCP_KEEPIDLE/TCP_KEEPINTVL/TCP_KEEPCNT`；Apple 的 idle 叫 `TCP_KEEPALIVE`；Windows 10 1709+ 同名，更早只能 `WSAIoctl(SIO_KEEPALIVE_VALS)`，且该 ioctl 同时设置 idle 与 interval，所以只在两者都给时才用，否则逐项报 `UV_ENOTSUP`）。`SO_SNDLOWAT` 在 macOS 被拒、Windows 没有；`SO_RCVLOWAT` 只在 POSIX；`SO_NOSIGPIPE` 只在 Apple（Linux 上 libuv 本来就用 `MSG_NOSIGNAL`，因此标为"已是行为"而不是失败）。
+
+### 测试与文档
+
+- 新增 `tests/test_socket_options.cc`（11 个用例）：空批次是 no-op、写入与读回（no_delay/keep_alive/buffers）、内核放大的缓冲仍不小于请求值、linger 往返、keep-alive 三旋钮、`reuse_port` 的平台诚实行为、不支持项不中断批量、`Summary()` 指名被拒项、非法 fd、`SetOptions` 在 `Bind()` 前返回 `UV_EBADF`、UDP 广播与缓冲、TOS 的权限依赖。合计 **252 个用例**。
+- README 新增"Socket 选项"一节；DESIGN 新增 §17.17（为什么不复用 libuv 的几个封装、批量语义、编译期能力表、绑定期 vs 任意时刻、监听 socket 的继承）。
+
 ## 3.10.0
 
 多 loop：池化、内核分发与可观测性。**无破坏性变化**（新增 `uvpp/loop_pool.h` 与两个可选参数；`Tcp::Bind` 多了一个带 flags 的重载，旧签名保留）。

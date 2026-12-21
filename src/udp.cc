@@ -311,6 +311,18 @@ std::size_t Udp::SendQueueCount() const {
   return core->udp.send_queue_count;
 }
 
+int Udp::SetOptions(const SocketOptions& options, SocketOptionsReport* report) {
+  uv_os_sock_t socket = static_cast<uv_os_sock_t>(0);
+  const int rc = NativeSocket(&socket);
+  if (rc < 0) {
+    if (report != nullptr) {
+      *report = SocketOptionsReport{};
+    }
+    return rc;
+  }
+  return ApplySocketOptions(socket, options, report);
+}
+
 int Udp::NativeSocket(uv_os_sock_t* socket) const noexcept {
   if (socket == nullptr) {
     return UV_EINVAL;

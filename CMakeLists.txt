@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.10.0
+  VERSION 3.11.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -237,6 +237,7 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/pipe.cc
   src/poll.cc
   src/signal.cc
+  src/socket_options.cc
   src/buffer.cc
   src/stream.cc
   src/service.cc
@@ -448,7 +449,8 @@ if(UVPP_BUILD_TESTS)
     tests/test_dialer.cc
     tests/test_codec.cc
     tests/test_filter.cc
-    tests/test_loop_pool.cc)
+    tests/test_loop_pool.cc
+    tests/test_socket_options.cc)
   if(UVPP_FS)
     target_sources(uvpp_tests PRIVATE tests/test_fs.cc)
   endif()
