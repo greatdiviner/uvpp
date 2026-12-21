@@ -52,6 +52,7 @@ if (rc < 0) { /* ... */ }
 | `NextSignal` | `uv_signal_t` | Go 的 `<-sigCh`：`Result<int>` 拿到信号号；`UV_ECANCELED` 超时、`UV_EOF` 句柄已关 | 协程内，loop 线程 |
 | **`Stream` / `Listener`** + `TcpStream` / `TcpListener` / `PipeStream` / `PipeListener` | — | **传输抽象**：TCP 与管道的统一读写面（`Read`/`Write`/`WriteV`/`WriteShared`/`Drain`/`Shutdown`/`WaitClosed`/`Close` + `Accept`），协议代码写一次；`ReadExactly`/`ReadUntil` 是建在它上面的分帧；测试里可换成 `MemoryStream` | 协程内，loop 线程 |
 | `ByteBuffer` / `ByteBufferPool` | — | **写路径的字节容器**：可增长/可消费的连续字节，按 5 档 size class 池化复用（`Acquire` 返回 `shared_ptr`，池先死则直接 delete）；`WriteV` 与 `WriteShared` 都从池里拿 | 无约束（池内部加锁） |
+| **`SessionSet` / `Serve` / `GracefulStop`** | — | **服务外壳**：`Serve` 是"接、登记、派发"三合一的 accept 循环；`GracefulStop` 是 `http.Server.Shutdown` 的形状——停接新连接 → 半关闭所有会话（对端看到正常 EOF）→ 等 handler 收尾 → 超时强关并给出 `StopReport{sessions, forced}` | 协程内，loop 线程 |
 | `ConnectTo` / `WriteTo` / `ReadFrom` / `ConnectPipe` / `Lookup` | `uv_connect` / `uv_write` / `uv_read` / `getaddrinfo` | **`co_await` 版 I/O**，失败以 `int` 错误码返回，不用异常 | 协程内，loop 线程 |
 
 设计取舍与参考实现缺陷逐条分析见 [docs/DESIGN.md](docs/DESIGN.md)。
@@ -188,6 +189,38 @@ UVPP_TRY_VOID(co_await stream->Drain(0));
 > **编译器坑（GCC 11）**：`co_await f(cond ? A() : B())` 里如果 `A()/B()` 产出**类类型临时量**，GCC 11.4 会先无条件求值第一个分支再判断条件（`-O0/-O2` 都复现，20 行可复现，与 uvpp 无关）。写成先落一个具名局部再传进去即可。uvpp 自己的测试就是这样写的。
 
 可用 awaiter：`ConnectTo`、`ConnectPipe`、`Accept`、`WriteTo`、`ReadFrom`、`Lookup`、`ReverseLookup`、`NextSignal`、`SleepFor`、`SchedYield`、`RunBlocking`、`OpenFile`/`ReadSome`/`WriteSome`/`StatPath`/`ListDir`/`Mkdir`/`Unlink`/`Rmdir`/`Rename`/`CopyFile`/`Access`，以及 `ReadFile`/`WriteFile`/`EnsureDir` 三个整文件协程。
+
+### 服务外壳：`Serve` + `GracefulStop`
+
+自己写 accept 循环时，"接连接、记账、关停时通知谁"这三件事会被每个服务抄一遍。`uvpp/service.h` 把它收成一个函数和一个报告：
+
+```cpp
+uvpp::SessionSet sessions;
+
+// 接、登记、派发；handler 返回即关连接，登记与释放不用 handler 操心
+uvpp::Spawn(loop, uvpp::Serve(listener, sessions,
+                              [](std::shared_ptr<uvpp::Stream> conn) {
+                                return EchoUntilEof(std::move(conn));
+                              }));
+
+// 停：不再 accept → 每条连接 Shutdown（对端看到正常 EOF）→ 等 handler 返回
+auto stopped = co_await uvpp::GracefulStop(listener, sessions, std::chrono::seconds(2), token);
+if (!stopped) return stopped.error();
+if (!stopped->graceful()) {
+  // 有 forced 个 handler 没在宽限期内结束：它们的 socket 已被强关，handler 可能还在跑
+  log("forced shutdown of %zu sessions", stopped->forced);
+}
+```
+
+语义要点：
+
+- **先半关闭再等**，所以"让 handler 自然退出"不需要新机制——它本来就在 `Read()` 返回 `UV_EOF` 时收尾；直接 `Close()` 会让对端看到 `ECONNRESET`。
+- `SessionSet` 统计的是**还在跑的 handler**，不是打开的 fd。强制阶段关掉 socket 后，一个只睡不读的 handler 仍占着槽位直到它返回——C++ 没法安全杀掉挂起的协程帧（见 [DESIGN §17.8](docs/DESIGN.md)）。
+- 宽限期到点后 `GracefulStop` 先 `CloseAll()`、再 `co_await` 这些 fd 真正回收，才返回，避免"函数返回了、端口还没释放"。
+- `Serve` 的 accept 循环对任何失败都收摊：`UV_EOF` 是监听器被关（正常关停），其余是错误，重试只会空转。
+- 停过之后 `sessions.Add()` 返回 false，新连接直接被关掉，不会被派发。
+
+示例：[`examples/service_shutdown.cc`](examples/service_shutdown.cc)（3 个只连不走的客户端 → 优雅关停 → 3 个都看到 EOF、报告中 `forced=0`、端口已拒绝新连接）。
 
 ## 快速开始
 
@@ -496,10 +529,10 @@ cmake -S . -B build -DUVPP_BUILD_SHARED=ON
 ## 目录结构
 
 ```
-include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h，文件 IO 见 fs.h，管道见 pipe.h）
-src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；task.cc + coro_io.cc 为协程层；resolve.cc + 每平台一个后端；fs.cc）
-tests/            自研轻量测试框架 + 17 组用例（128 个）
-examples/         13 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压），全部跑通
+include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h）
+src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；task.cc + coro_io.cc 为协程层；service.cc 为会话登记与优雅关停；resolve.cc + 每平台一个后端；fs.cc）
+tests/            自研轻量测试框架 + 18 组用例（133 个）
+examples/         15 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停），全部跑通
 cmake/            Findlibuv.cmake、包配置模板、Android/iOS 工具链
 docs/DESIGN.md    设计说明 + 参考实现缺陷对照
 CHANGELOG.md      按版本记录的变更（3.0.0 起）

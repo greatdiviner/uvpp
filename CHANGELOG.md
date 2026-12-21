@@ -2,6 +2,28 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.3.0
+
+服务外壳：把"自己写 accept 循环 + 自己记账 + 关停时通知谁"收成一个函数和一个报告。**无破坏性变化**。
+
+### 新增：`uvpp/service.h`
+
+- `Serve(listener, sessions, handler, token)`：accept → 登记 → 派发三合一。handler 返回即 `Remove` + `Close`；`sessions.Add` 失败（已经开始停止）时新连接直接关闭、不派发；accept 的任何失败都结束循环（`UV_EOF` = 监听器被关，其余是错误，重试只会空转）。
+- `SessionSet`：连接登记表（`Add` / `Remove` / `size` / `empty` / `StopAccepting` / `stopping` / `ShutdownAll` / `CloseAll` / `WaitEmpty(token)` / `Snapshot` / `WaitAllClosed`）。条目在 handler 返回时才移除，因此"集合为空"= **所有 handler 都返回了**，而不是"所有 fd 都关了"。
+- `GracefulStop(listener, sessions, grace, token) -> Result<StopReport>`：`http.Server.Shutdown` 的形状——`StopAccepting` → 关监听器 → `ShutdownAll`（每条连接半关闭，对端看到**正常 EOF**，不是 `ECONNRESET`）→ `Deadline` + `WaitEmpty` 等 handler 收尾 → 超时 `CloseAll` 并 `co_await` fd 真正回收 → 返回 `StopReport{sessions, forced, graceful()}`。
+- `ShutdownAll` 用 `Spawn` 广播而不是串行 `co_await`：否则关停耗时等于 N 个连接的 RTT 之和。
+- `WaitEmpty` 的等待者用**成员函数内的局部类**实现：既拿到 `waiters_` 的访问权，又不用把它公开；取消钩子只把槽位标记成 `UV_ECANCELED` 并唤醒，不在钩子里恢复协程。
+
+### 语义说明（写进文档，避免误读）
+
+- 强制关停之后，一个"只挂起、不读 socket"的 handler 仍占着自己的槽位直到它返回：C++ 没有安全手段销毁挂起的协程帧，假装清空会让 `WaitEmpty` 撒谎。真正的收尾由 `~Loop` 保证（按树序销毁残余帧）。
+- `StopReport::forced` 就是给这种情形的信号，而不是把问题藏起来。
+
+### 测试与示例
+
+- 新增 `tests/test_service.cc`（5 个用例 / 18 组，总计 **133 个用例**）：会话登记的挂起与唤醒、取消返回 `UV_ECANCELED`、停止后 `Add` 被拒、`Serve` 派发并在 handler 返回后自动释放、优雅关停让 3 个客户端都看到 EOF、宽限期到点强制关停并报告 `forced=1`。
+- 新示例 `examples/service_shutdown.cc`。
+
 ## 3.2.0
 
 写路径。核心是"一个协议帧一次写"和"对端读得慢时队列有上界"。**一处破坏性变化**：`Stream::Write` 从纯虚变成非虚（见下）。

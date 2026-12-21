@@ -659,6 +659,52 @@ Tok t = co_await sub(0, p ? p->Token() : Tok());   // GCC 11: calls p->Token() o
 
 uvpp 自己的测试与示例都按这个写法来（`tests/test_stream.cc` 的 `DrainAfterQueuing` 里有注释说明），因为**API 不应该让使用者踩到编译器坑却无从查起**。
 
+## 17.8 服务外壳：会话登记与优雅关停
+
+`GracefulStop` 的形状直接抄 `http.Server.Shutdown`：不再接新连接 → 让现有连接自己结束 → 到点强制收尾 → 报告发生了什么。三句话对应三个必须分开的动作：
+
+```cpp
+uvpp::SessionSet sessions;
+uvpp::Spawn(loop, uvpp::Serve(listener, sessions, handler));   // 接、登记、派发
+
+auto report = co_await uvpp::GracefulStop(listener, sessions, 2s, token);
+// report.sessions 停止前的连接数；report.forced 被强关的数量；report.graceful() == forced == 0
+```
+
+### 17.8.1 为什么关停要"先 `Shutdown` 再等，而不是直接 `Close`"
+
+`Close()` 立刻拆掉 fd，在途的读会被打断、对端看到的是 `ECONNRESET` 而不是干净的 EOF。`Shutdown()` 是半关闭：flush 完队列、发 FIN，对端读到一个**正常的 EOF**——这正是每个写好的 handler 已经在处理的"对端结束"信号。于是"让 handler 自然退出"不需要任何新机制：它本来就会在 `Read()` 返回 `UV_EOF` 时收尾。
+
+也正因为如此，`ShutdownAll()` 用 `Spawn(loop, session->Shutdown())` **广播**而不是 `for (… ) co_await Shutdown()` 串行等待：串行会让关停时间等于 N 个连接的 RTT 之和。
+
+### 17.8.2 会话集合统计的是 handler，不是 socket
+
+`SessionSet` 里的条目在 `Session::Run` 的末尾才移除（先 `Remove` 再 `Close`），所以"集合为空"的含义是**所有 handler 都返回了**，而不是"所有 fd 都关掉了"。这两件事在强制关停时正好分离：`CloseAll()` 之后 socket 已经全部关闭，但一个只 `co_await SleepFor` 的 handler 仍然占着自己的槽位。
+
+这一点是刻意的：
+
+- C++ 没有安全的手段去杀掉一个挂起的协程帧（不存在 `StopIteration`，硬销毁会让栈上的对象不析构）。假装"强制关停 = 全清"会让 `WaitEmpty()` 变成一句谎话，也会让仍在运行的 handler 对已销毁的状态继续操作。
+- 真实的收尾保证由**进程**提供：`~Loop` 会按树序销毁仍未完成的帧（§16.10），强关之后仍然挂着的 handler 在 loop 退出时被拆除。
+- 这就是 `GracefulStop` 报告 `forced` 的原因：它告诉调用方"这些连接不是优雅结束的，它们的 handler 可能还在跑"，而不是静默地把它们从账上划掉。
+
+### 17.8.3 `WaitEmpty` 的等待者用成员函数里的局部类
+
+`WaitEmpty` 需要 park 当前协程并支持取消，这要碰 `waiters_`——一个不该出现在公开接口里的成员。用成员函数内的局部类实现 `awaiter` 是这里最省的写法：局部类与成员函数有相同的访问权限（C++11 起），既不需要 `friend`，也不需要把等待者暴露成 `public` 类型。
+
+取消钩子走 `detail::HookRegistration(token.state(), fn)`：token 触发时从 `waiters_` 摘掉自己并 `Finish(UV_ECANCELED)`，唤醒后 `await_resume` 只读槽位里的结果——**不在钩子里直接恢复协程**（钩子可能在任意栈帧上执行）。
+
+### 17.8.4 强制阶段为什么要 `WaitAllClosed`
+
+`CloseAll()` 只是投递 `uv_close` 请求；fd 真正回收在 close 回调里。事件循环的下一轮才跑回调，所以在返回前 `co_await SessionSet::WaitAllClosed(snapshot)`：它逐个 `WaitClosed()`（让出 loop 等 close 回调），避免"函数返回了，fd 还在，端口还没释放"。
+
+这一步用的是**快照**而不是 `sessions_`：强制阶段的 handler 可能还在 `Remove` 自己，边遍历边改容器是自找的。
+
+### 17.8.5 `Serve` 的失败策略
+
+- `Accept` 任何失败都结束循环。`UV_EOF` 是"监听器被关了"（正常关停），其余是错误——两种情况重试都没有意义，继续循环只会空转。
+- `sessions.Add` 返回 false 表示已经开始停止：这条连接直接 `Close`，不派发。已经连接的会话不受影响。
+- handler 为空时仍然 `Remove` + `Close`：登记与释放是外壳的责任，不是 handler 的责任。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
