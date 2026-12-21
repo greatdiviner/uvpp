@@ -5,6 +5,10 @@ include(CMakeFindDependencyMacro)
 # Findlibuv.cmake is installed next to this file.
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
 find_dependency(libuv)
+
+# TLS is a build-time option of the installed library; the requirement is baked
+# into this file so a consumer inherits it instead of guessing.
+@UVPP_CONFIG_FIND_OPENSSL@
 list(REMOVE_AT CMAKE_MODULE_PATH -1)
 
 include("${CMAKE_CURRENT_LIST_DIR}/uvpp-targets.cmake")

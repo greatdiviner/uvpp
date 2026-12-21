@@ -28,6 +28,7 @@
 #include <uvpp/dns.h>
 #include <uvpp/dialer.h>
 #include <uvpp/task.h>
+#include <uvpp/tls.h>
 #include <uvpp/tcp.h>
 #include <uvpp/timer.h>
 #include <uvpp/udp.h>

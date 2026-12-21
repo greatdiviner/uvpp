@@ -55,6 +55,7 @@ if (rc < 0) { /* ... */ }
 | **`Stream` / `Listener`** + `TcpStream` / `TcpListener` / `PipeStream` / `PipeListener` | — | **传输抽象**：TCP 与管道的统一读写面（`Read`/`Write`/`WriteV`/`WriteShared`/`Drain`/`Shutdown`/`WaitClosed`/`Close` + `Accept`），协议代码写一次；`ReadExactly`/`ReadUntil` 是建在它上面的分帧；测试里可换成 `MemoryStream` | 协程内，loop 线程 |
 | `ByteBuffer` / `ByteBufferPool` | — | **写路径的字节容器**：可增长/可消费的连续字节，按 5 档 size class 池化复用（`Acquire` 返回 `shared_ptr`，池先死则直接 delete）；`WriteV` 与 `WriteShared` 都从池里拿 | 无约束（池内部加锁） |
 | **`SessionSet` / `Serve` / `GracefulStop`** | — | **服务外壳**：`Serve` 是"接、登记、派发"三合一的 accept 循环；`GracefulStop` 是 `http.Server.Shutdown` 的形状——停接新连接 → 半关闭所有会话（对端看到正常 EOF）→ 等 handler 收尾 → 超时强关并给出 `StopReport{sessions, forced}` | 协程内，loop 线程 |
+| **`TlsContext` / `TlsStream`**（`-DUVPP_TLS=ON`） | OpenSSL 3，无 libuv 原语 | **TLS 是 `Stream` 的装饰器**：内层是任意 `Stream`（TCP、管道、甚至另一个 `TlsStream`），握手与 `Read/Write` 都是协程；memory BIO + 显式 WANT_READ/WANT_WRITE 泵，不受 fd 限制、不碰 `uv_poll`；证书/私钥/信任根全部走 PEM 字符串，`server_name` 同时做 SNI 与主机名校验，ALPN 按服务端偏好协商 | 协程内，loop 线程（一个 `TlsStream` 不跨线程） |
 | `ConnectTo` / `WriteTo` / `ReadFrom` / `ConnectPipe` / `Lookup` | `uv_connect` / `uv_write` / `uv_read` / `getaddrinfo` | **`co_await` 版 I/O**，失败以 `int` 错误码返回，不用异常 | 协程内，loop 线程 |
 
 设计取舍与参考实现缺陷逐条分析见 [docs/DESIGN.md](docs/DESIGN.md)。
@@ -378,6 +379,55 @@ if (!conn) std::fprintf(stderr, "%s\n", uvpp::StrError(conn.error()).c_str());
 
 示例：[`examples/dialer_happy_eyeballs.cc`](examples/dialer_happy_eyeballs.cc)（IPv4-only 监听 + `localhost` 双栈解析 → 打印 `attempts=2`、真正胜出的地址、以及第二次 dial 的 `from_cache=yes`）。
 
+## TLS：`TlsStream`
+
+libuv 没有 TLS。一个"网络编程统一基础设施库"没有 TLS 就只是个套接字库，所以第 5 步补上它——但补的方式决定了它能不能和其余部分组合。
+
+**它不是一个新传输，而是 `Stream` 的装饰器**：`TlsStream` 持有内层 `Stream`，对它来说"对端有数据了"就是 `co_await inner->Read()`。因此：
+
+- 不需要 fd，也不需要 `uv_poll`。常见封装走"raw socket + `uv_poll` 等可读"，那是因为它只有 fd；uvpp 的传输层本身就以"可等待的 Read"暴露就绪，装饰器直接继承这件事。
+- 能套在任何 `Stream` 上：TCP、命名管道/Unix socket，甚至另一个 `TlsStream`（TLS-in-TLS、端到端加密里嵌一层代理隧道）。
+- `ReadExactly` / `ReadUntil` / 分帧 / `Serve` / 写水位全部照旧可用，因为它们在 `Stream` 上，不知道下面是明文还是密文。
+
+```cpp
+int rc = 0;
+// 服务端：一份 context 给所有连接用（SSL_CTX 每连接新建一次会重解析信任库）
+uvpp::TlsOptions server_options;
+server_options.role = uvpp::TlsRole::kServer;
+server_options.alpn_protocols = {"h2", "http/1.1"};        // 服务端偏好，决定协商结果
+auto server_context = uvpp::TlsContext::Create(server_options, &rc);
+server_context->UseCertificatePem(cert_pem, key_pem);       // PEM 字符串，不碰磁盘
+
+// 每条连接：装饰 accept 来的 Stream
+auto tls = uvpp::TlsStream::Create(std::move(conn), server_context, &rc);
+UVPP_TRY_VOID(co_await tls->Handshake());
+UVPP_TRY_VOID(co_await tls->Write("HTTP/1.1 200 OK\r\n\r\n"));
+// 之后的协议代码只认 Stream：ReadUntil/ReadExactly/WriteV/水位/Serve 的 handler 都不用改
+
+// 客户端：SNI + 主机名校验 + 信任根
+uvpp::TlsOptions client_options;
+client_options.server_name = "example.com";                 // 同时用于 SNI 和证书校验
+auto client_context = uvpp::TlsContext::Create(client_options, &rc);
+client_context->AddTrustedCertificatePem(ca_pem);
+auto conn = co_await dialer->Dial("example.com", 443, token);
+auto tls  = uvpp::TlsStream::Create(conn->stream, client_context, &rc);
+UVPP_TRY_VOID(co_await tls->Handshake());
+co_await tls->Write("GET / HTTP/1.1\r\n\r\n");
+```
+
+行为要点：
+
+- **握手是普通的协程**：`Handshake()` 在等对端握手报文时让出 loop，所以一个 loop 能同时握手上千条连接；`Read/Write` 在握手完成前返回 `UV_EPROTO`，不会悄悄放行明文。
+- **校验在握手内完成**：`SSL_set1_host` 让主机名不匹配直接中断握手（而不是握手成功后再"补一句警告"），`verify_peer=true` 且信任库为空时握手必然失败——默认安全，示例里要连自签证书得显式 `verify_peer=false`。
+- **没有异常、没有半截错误**：`SSL_ERROR_ZERO_RETURN` → `UV_EOF`（对端正常关闭），`SSL_ERROR_SSL`（证书校验失败、协议错误）→ `UV_EPROTO`，`SSL_ERROR_SYSCALL` → `UV_ECONNRESET`；取消走内层 `Read` 的 token，返回 `UV_ECANCELED`。
+- **写路径服从内层水位**：`WriteV` 合并成一块再 `SSL_write`（开 `SSL_MODE_ENABLE_PARTIAL_WRITE`），循环处理部分写与 `WANT_WRITE`；`WriteQueueSize()`/`Drain()` 转发给内层，所以慢对端一样会被 1 MiB 的写水位压住。
+- **关停是 best-effort 的 `close_notify`**：发一次 `SSL_shutdown` 并把待发字节冲出去，然后内层 `Shutdown()`；对端已经消失不会让关停变成错误。
+- **单线程所有权**：一个 `TlsStream` 与它的 `SSL*` 不跨线程（和 `Tcp`/`Pipe` 一致）；`TlsContext` 是 `shared_ptr`，可跨线程共享，但只能在没有在飞握手时修改（`UseCertificatePem`/`SetAlpnProtocols` 在启动阶段调用）。
+
+边界（有意不做）：不做 0-RTT / early data、不做 `SSL_SESSION` 复用 API（OpenSSL 的 ticket 默认就生效）、不做 QUIC（那是 `Stream` 之外的另一套语义）、不自己实现 TLS 也不引入第三套 TLS 栈。最低协议版本 TLS 1.2。
+
+构建：`-DUVPP_TLS=ON`（默认 OFF，核心保持无第三方依赖），需要 OpenSSL ≥ 3.0；开启后 `uvpp-config.cmake` 里会带上 `find_dependency(OpenSSL)`，静态库把 `OpenSSL::SSL/Crypto` 以 `$<LINK_ONLY:...>` 传给接入方，接入方不需要自己写链接规则。
+
 ## 异步文件 IO：uv_fs
 
 `uv_fs_*` 是**请求式** API（不是句柄，不能 `uv_close`、不能取消），所以 uvpp 的形状是"提交返回 `int`，结果在回调里"：
@@ -515,12 +565,13 @@ Linux 的下限从 Ubuntu 20.04 提到了 **22.04**：20.04 默认的 GCC 9.4 �
 
 ```bash
 cmake -S . -B build -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
+# TLS 是唯一需要外部依赖的模块：加 -DUVPP_TLS=ON 并保证能找到 OpenSSL ≥ 3.0
 cmake --build build --config Debug          # 单配置生成器去掉 --config
 ./build/Debug/uvpp_tests.exe                # 或 ctest --test-dir build -C Debug
 ./build/Debug/uvpp_tests.exe timer           # 按名字子串过滤
 ```
 
-测试是自带的轻量框架（`tests/test_framework.h`），当前 **128 个用例**，覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数）、协程层（惰性、嵌套 `co_await` 的返回值、跨线程 `UVPP_GO` 的线程归属、`defer` 的逆序/可撤销/在协程完成与被销毁帧上执行、`Sleep` 实际等待时长与无 loop 时立即返回、`SchedYield` 真的让出 tick、`Result`/`UVPP_TRY` 的错误传播、`JoinHandle` 的 join 与 `Cancel`、`TaskGroup`/`WhenAll`/`WhenAny`、`Deadline` 超时、`Channel` 的缓冲/无缓冲/关闭语义与取消收发、`WaitGroup`/`Event`/`Mutex`、`NextSignal` 的信号投递/超时取消/句柄关闭即失败、accept 循环与半关闭、fs 协程 `ReadFile`/`WriteFile`/`EnsureDir`/`Unlink`、`RunBlocking`、`RunUntilIdle` 的退出条件、TCP 与管道回显、连接失败以错误码返回、`Lookup` 解析 localhost），写路径（`ByteBuffer` 追加/消费/零填充、池的 size class 复用与上限、buffer 比池活得久、`WriteV` 合并成一次写、`WriteShared` 的所有权交接、水位把慢对端的队列压住、`Drain` 在队列空时才返回/取消/流被关停时返回 `UV_ECANCELED`），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
+测试是自带的轻量框架（`tests/test_framework.h`），当前 **149 个用例**，覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数）、协程层（惰性、嵌套 `co_await` 的返回值、跨线程 `UVPP_GO` 的线程归属、`defer` 的逆序/可撤销/在协程完成与被销毁帧上执行、`Sleep` 实际等待时长与无 loop 时立即返回、`SchedYield` 真的让出 tick、`Result`/`UVPP_TRY` 的错误传播、`JoinHandle` 的 join 与 `Cancel`、`TaskGroup`/`WhenAll`/`WhenAny`、`Deadline` 超时、`Channel` 的缓冲/无缓冲/关闭语义与取消收发、`WaitGroup`/`Event`/`Mutex`、`NextSignal` 的信号投递/超时取消/句柄关闭即失败、accept 循环与半关闭、fs 协程 `ReadFile`/`WriteFile`/`EnsureDir`/`Unlink`、`RunBlocking`、`RunUntilIdle` 的退出条件、TCP 与管道回显、连接失败以错误码返回、`Lookup` 解析 localhost、TLS 握手与回显、ALPN 服务端偏好、受信证书 + 主机名通过、不受信证书/主机名不匹配被拒、1 MiB 双向传输、`WriteShared` 越界 slice 被拒），写路径（`ByteBuffer` 追加/消费/零填充、池的 size class 复用与上限、buffer 比池活得久、`WriteV` 合并成一次写、`WriteShared` 的所有权交接、水位把慢对端的队列压住、`Drain` 在队列空时才返回/取消/流被关停时返回 `UV_ECANCELED`），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
 
 ## 安装与接入
 

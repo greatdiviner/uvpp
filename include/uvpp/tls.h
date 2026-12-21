@@ -1,0 +1,160 @@
+// uvpp - a small RAII / smart-pointer C++ wrapper around libuv.
+//
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <uvpp/export.h>
+#include <uvpp/result.h>
+#include <uvpp/stream.h>
+#include <uvpp/task.h>
+
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace uvpp {
+
+#if defined(UVPP_HAS_TLS)
+
+/// Which side of the handshake this context is for.
+enum class TlsRole {
+  kClient,
+  kServer,
+};
+
+struct UVPP_API TlsOptions {
+  TlsRole role = TlsRole::kClient;
+  /// Client: verify the server certificate (and fail if it does not verify).
+  /// Server: request a client certificate - still off by default, because most
+  /// services authenticate the user above the transport.
+  bool verify_peer = true;
+  /// Client: SNI value and the name checked against the certificate. Empty means
+  /// "use the name the caller dialed" - Dialer + TlsStream fill it in.
+  std::string server_name;
+  /// ALPN protocols in preference order (client) or server preference order
+  /// (server; the first one the client also offers wins).
+  std::vector<std::string> alpn_protocols;
+  /// Server only: reject connections that do not present a certificate. Pair it
+  /// with `AddTrustedCertificatePem()` (or the default trust store), otherwise
+  /// nothing can verify and every client is rejected.
+  bool require_client_certificate = false;
+};
+
+/// A TLS context: certificates, trust roots, ALPN, and policy.
+///
+/// Owned by a shared_ptr and shared by every stream that uses it, which is the
+/// only sane lifetime for an SSL_CTX (creating one per connection re-parses the
+/// trust store every time).
+///
+/// PEM in, not files: a service that embeds its certificate, or loads it from a
+/// secret store, should not have to write it to disk first.
+class UVPP_API TlsContext {
+ public:
+  static std::shared_ptr<TlsContext> Create(TlsOptions options, int* error = nullptr);
+  ~TlsContext();
+
+  TlsContext(const TlsContext&) = delete;
+  TlsContext& operator=(const TlsContext&) = delete;
+
+  const TlsOptions& options() const noexcept;
+
+  /// Server: certificate chain + private key, both PEM.
+  int UseCertificatePem(std::string_view certificate_pem, std::string_view private_key_pem);
+
+  /// Client: add one trusted root (a self-signed peer counts as its own root).
+  /// Returns the number of certificates added, or a negative libuv code.
+  int AddTrustedCertificatePem(std::string_view ca_pem);
+
+  /// Client: also load the platform default trust store.
+  int UseDefaultTrustStore();
+
+  /// Changes the ALPN list after creation (before the first stream).
+  int SetAlpnProtocols(std::vector<std::string> protocols);
+
+ private:
+  friend class TlsStream;
+
+  TlsContext(TlsOptions options, int* error);
+
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+/// A `Stream` whose bytes are TLS records carried by another `Stream`.
+///
+/// Why memory BIOs and not `uv_poll` on a raw socket: the layer below already
+/// hands out readiness as a coroutine (`co_await inner->Read()`), so the TLS layer
+/// never needs a file descriptor - which also means it composes: TLS over TCP, TLS
+/// over a pipe, TLS inside TLS, all without a second event loop registration.
+/// `uv_poll` only becomes necessary when the transport is a bare fd, and uvpp's
+/// transports are not.
+///
+///     auto conn = co_await dialer->Dial("example.com", 443);
+///     auto tls  = TlsStream::Create(std::move(conn->stream), client_context);
+///     UVPP_TRY_VOID(co_await tls->Handshake());
+///     co_await tls->Write("GET / HTTP/1.1\r\n\r\n");
+///
+/// Everything above `Stream` keeps working: `ReadExactly`, `ReadUntil`, framing,
+/// `Serve`, the write watermark (it forwards to the inner stream's queue).
+class UVPP_API TlsStream final : public Stream {
+ public:
+  static std::shared_ptr<TlsStream> Create(std::shared_ptr<Stream> inner,
+                                           std::shared_ptr<TlsContext> context,
+                                           int* error = nullptr);
+  ~TlsStream() override;
+
+  /// Runs the handshake to completion. Nothing may be read or written before this
+  /// returns success; `Read()`/`Write()` return `UV_EPROTO` when it did not.
+  Task<Result<void>> Handshake(CancelToken token = {});
+  bool handshake_done() const noexcept { return handshake_done_; }
+
+  /// The ALPN protocol both sides settled on ("" when none was negotiated).
+  const std::string& AlpnProtocol() const noexcept { return alpn_; }
+
+  /// The transport underneath, e.g. for `PeerName()` or socket options.
+  const std::shared_ptr<Stream>& inner() const noexcept { return inner_; }
+
+  // --- Stream ---------------------------------------------------------------
+  Loop* loop() const noexcept override;
+  bool IsOpen() const noexcept override;
+  std::string LocalName() const override;
+  std::string PeerName() const override;
+
+  Task<Result<std::string>> Read(CancelToken token = {}) override;
+  Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
+                                   CancelToken token = {}) override;
+  Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,
+                                        std::string_view slice = {},
+                                        CancelToken token = {}) override;
+
+  std::size_t WriteQueueSize() const noexcept override;
+  Task<Result<void>> Drain(std::size_t low = 0, CancelToken token = {}) override;
+
+  Task<Result<void>> Shutdown(CancelToken token = {}) override;
+  Task<Result<void>> WaitClosed(CancelToken token = {}) override;
+  void Close() noexcept override;
+
+ private:
+  TlsStream(std::shared_ptr<Stream> inner, std::shared_ptr<TlsContext> context, int* error);
+
+  /// Writes every pending TLS record to the inner stream.
+  Task<Result<void>> FlushPending(CancelToken token);
+  /// Reads ciphertext from the inner stream into the read BIO.
+  Task<Result<void>> PumpCiphertext(CancelToken token);
+  /// The shared write loop: partial writes, WANT_READ (renegotiation), WANT_WRITE.
+  Task<Result<std::size_t>> WriteSome(const char* data, std::size_t size, CancelToken token);
+
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Stream> inner_;
+  std::shared_ptr<TlsContext> context_;
+  std::string alpn_;
+  bool handshake_done_ = false;
+};
+
+#endif  // UVPP_HAS_TLS
+
+}  // namespace uvpp

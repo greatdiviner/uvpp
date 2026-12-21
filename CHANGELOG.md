@@ -2,6 +2,28 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.5.0
+
+TLS：`Stream` 的装饰器，不是第二个传输。**无破坏性变化**（新增一个可选模块，默认不编译）。
+
+### 新增：`uvpp/tls.h`（`-DUVPP_TLS=ON`，需要 OpenSSL ≥ 3.0）
+
+- `TlsContext::Create(TlsOptions, int* error)`：一个 `shared_ptr` 服务所有连接（`SSL_CTX` 每连接新建会重解析系统信任库）。`UseCertificatePem(cert, key)` / `AddTrustedCertificatePem(ca)` / `UseDefaultTrustStore()` / `SetAlpnProtocols()` 全部返回 `int`，证书解析失败是错误码而不是日志。
+- `TlsOptions{role, verify_peer, server_name, alpn_protocols, require_client_certificate}`：`server_name` 同时用于 SNI 与证书主机名校验；`verify_peer` 默认 `true`。
+- `TlsStream::Create(inner, context, int* error)`：内层是**任意** `Stream`（TCP、命名管道、甚至另一个 `TlsStream`）。`Handshake(token)` 是协程，等对端时让出 loop；`AlpnProtocol()` / `handshake_done()` / `inner()`。实现 `Stream` 全部接口，所以 `ReadExactly` / `ReadUntil` / `WriteV` / `WriteShared` / 水位 / `Serve` 原样可用。
+- 实现走 memory BIO，**不注册 `uv_poll`**：就绪源就是内层的 `Read()`，因此与 fd 无关（理由与完整取舍见 `docs/DESIGN.md` §17.10）。
+- 错误映射：`SSL_ERROR_ZERO_RETURN → UV_EOF`、`SSL_ERROR_SSL → UV_EPROTO`、`SSL_ERROR_SYSCALL → UV_ECONNRESET`；握手前后的 `Read/Write` 返回 `UV_EPROTO`，不会放行明文。
+
+### 构建
+
+- `UVPP_TLS`（默认 `OFF`）：开启后 `find_package(OpenSSL 3.0 COMPONENTS SSL Crypto)`；公开头不包含任何 OpenSSL 头（pimpl），静态库通过 `$<LINK_ONLY:...>` 传递链接需求，`uvpp-config.cmake` 自动 `find_dependency(OpenSSL)`。
+- `UVPP_HAS_TLS` 编译宏，与 `UVPP_HAS_FS`/`UVPP_HAS_DNS` 一致。
+
+### 测试与示例
+
+- 新增 `tests/test_tls.cc`（8 个用例，总计 **149 个用例**）：握手 + 回显、ALPN 按服务端偏好协商、受信证书 + 主机名通过、不受信证书被拒、主机名不匹配被拒、1 MiB 双向传输（`WriteV` 四段 + `ReadExactly`）、`WriteShared` 走池化缓冲且越界 slice 被拒、`Deadline` 打断挂起的握手（返回 `UV_ECANCELED`）。
+- 新示例 `examples/tls_echo.cc`：内嵌自签证书，演示"同一个 `EchoLines` 跑在 `TlsStream` 上"、ALPN 协商、不受信证书被拒、以及把该证书当作信任根后通过主机名校验。
+
 ## 3.4.0
 
 拨号：DNS 缓存 + Happy Eyeballs v2 竞速。**无破坏性变化**（只新增）。

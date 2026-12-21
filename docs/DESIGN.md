@@ -791,6 +791,92 @@ RFC 8305 要求两个地址族**交错**排列，而不是分组。原因是错�
 
 实现里 `OrderForHappyEyeballs()` 保留解析器返回的顺序（那是系统按 RFC 3484/6724 排过优先级的），只是把它们按族拆开后交错，起点族由 `DialOptions::ipv6/ipv4` 决定；单族时原样返回。
 
+## 17.10 TLS：`TlsStream` 是 `Stream` 的装饰器，不是新传输
+
+### 17.10.1 为什么不用 `uv_poll`
+
+几乎所有"C++ 封装 TLS"的实现都是同一个形状：拿 raw fd，`uv_poll_start(UV_READABLE)`，等可读了再 `SSL_read`。这个形状是被"底层只有 fd"逼出来的，而 uvpp 的底层不是 fd——`Stream::Read()` 本身就是"等到有字节"这一件事的可等待表达式。于是 TLS 层可以完全不持有描述符：
+
+- 不注册第二个 `uv_poll`：一条连接在 loop 里只有一个就绪源，不会出现"poll 说可读、`SSL_read` 说 WANT_WRITE"这种双向等待还要额外注册事件的情况（要注册的话得在 READABLE/WRITABLE 之间来回切换 `uv_poll_start`）。
+- 能装饰任何 `Stream`：TCP、`PipeStream`、测试里的 `MemoryStream`、另一个 `TlsStream`。fd 绑定的话这条全部作废。
+- 少一层"谁在 poll 什么时候停"的生命周期问题：`TlsStream` 的 `Close()` 就是把内层关掉，没有自己的句柄要关。
+
+### 17.10.2 memory BIO + 显式泵：状态机只有三个分支
+
+每个 `TlsStream` 有一对 memory BIO（`BIO_s_mem`）交给 `SSL_set_bio` 拥有。密文进（`BIO_write` 到 rbio）密文出（`BIO_read` 从 wbio）都由我们自己做，于是 OpenSSL 永远不会碰 socket，也就不存在"阻塞的 SSL 调用"：
+
+| `SSL_*` 返回 | 含义 | 动作 |
+| --- | --- | --- |
+| `WANT_READ` | 需要更多密文 | 先 `FlushPending()`，再 `PumpCiphertext()`（`co_await inner->Read()` → `BIO_write`） |
+| `WANT_WRITE` | wbio 里攒了要发的记录 | `FlushPending()`，不读 socket |
+| 其他 | 结束或错误 | `SSL_ERROR_ZERO_RETURN → UV_EOF`、`SSL_ERROR_SSL → UV_EPROTO`、`SSL_ERROR_SYSCALL → UV_ECONNRESET` |
+
+一个细节：`WANT_READ` 时先看 `BIO_ctrl_pending(rbio)`，只有 rbio 空了才去读 socket。握手报文常常一个 TCP 段里来了两条记录，多读一次 socket 就会把多余的密文留在内层 `Stream` 的 `pending_` 里——虽然不会丢，但会平白多一次唤醒和一次拷贝。
+
+`BIO_set_mem_eof_return(rbio, -1)` 是必须的：空的 memory BIO 默认返回 0，也就是"EOF"，那会让 OpenSSL 把"还没读到东西"当成"对端关了"。
+
+### 17.10.3 证书走 PEM 字符串，不走文件
+
+`UseCertificatePem` / `AddTrustedCertificatePem` 收 PEM 文本。理由不是"少一个函数"，而是：
+
+- 嵌入式/移动端（Android assets、iOS bundle、密钥在 KMS 里）本来就没有一个"文件路径"。
+- 测试与示例可以内嵌证书，不写临时文件、不依赖 `openssl` 命令行。
+- 解析失败是返回值（`UV_EINVAL`），不是"打了一行日志然后继续用空证书"。
+
+`TlsContext` 是 `shared_ptr` 且一份 context 服务所有连接：`SSL_CTX_new` + `UseDefaultTrustStore()` 会读整个系统信任库（Linux 上是几百个文件），每连接做一次是纯粹的浪费。
+
+### 17.10.4 主机名校验放在握手里
+
+客户端 `server_name` 同时用于两件事：SNI（`SSL_set_tlsext_host_name`）和证书里的名字校验（`SSL_set1_host`，走 `X509_VERIFY_PARAM`）。后者让主机名不匹配**中断握手**，而不是"握手成功，返回一个 `verify_result` 让调用方记得检查"——后者是这个 API 里最经典的安全漏洞来源。
+
+`verify_peer` 默认 `true`：默认能连上自签证书的 TLS 封装，等于默认不安全。示例里连自签证书的那条路径显式写了 `verify_peer=false`。
+
+握手之后再查一次 `SSL_get_verify_result`，是因为 `SSL_VERIFY_NONE` 下 OpenSSL 不中断握手但仍会记录结果；两道检查让"我关了校验又以为开了"这种状态无处藏身。
+
+### 17.10.5 ALPN：服务端偏好胜出
+
+`SSL_CTX_set_alpn_select_cb` 的回调是"由服务端挑"，所以遍历顺序必须先服务端偏好、再在客户端列表里找：
+
+```
+for (pref : server_prefs)      // 外层是服务端的偏好
+  if (client_offers(pref)) return pref
+```
+
+反过来的写法（外层客户端列表）看起来也能跑，测试里也能过——直到客户端把 `h2` 放在第一位、而服务端只实现了 HTTP/1.1：那时协商出 `h2`，服务端拿到一个自己不认识的协议。这个 bug 在 uvpp 的第一版实现里真实出现过，被 `tls.alpn_settles_on_the_server_preference` 抓住。回调返回的指针必须指向 OpenSSL 传进来的客户端缓冲（它不复制），所以 `*out` 指向 `in` 里的那一段，不能指向自己的 `std::string`。
+
+### 17.10.6 写路径：一块缓冲 + 部分写 + 水位转发
+
+`WriteV` 先把 N 段合并进一块 `std::string` 再一次 `SSL_write`（理由同 §17.6.1：TLS 只有一条记录流，分散的 `uv_buf_t` 在加密后本来也会拼成一条记录）。`SSL_MODE_ENABLE_PARTIAL_WRITE` 让 `SSL_write` 可以只写一部分就返回，于是循环推进 offset；`SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER` 允许两次调用之间缓冲地址变化（我们传的是同一块的偏移，但开了这条就不依赖"实现没动过"这件事）。
+
+`WriteShared` 直接在 owner 指针上 `SSL_write`：多一次 memcpy 才能把它变成"合并缓冲"，而这块缓冲本来就是池化的大块。slice 的范围检查在**任何字节发出之前**做（越界 slice 返回 `UV_EINVAL`），否则会出现"发了一半才发现参数错了"。
+
+`WriteQueueSize()` / `Drain()` 原样转发给内层：TLS 自己不留队列（wbio 每次操作后都冲干净），真正的背压在 socket 的 `uv_write` 队列上，所以 1 MiB 水位对 TLS 连接同样生效。
+
+### 17.10.7 关停：`close_notify` 是 best-effort
+
+`Shutdown()` 做一次 `SSL_shutdown`（发 `close_notify`）、把 wbio 冲干净、然后内层 `Shutdown()`（发 FIN）。不做"等对端也发 `close_notify`"的完整双向关闭，因为：
+
+- 那会把半关闭变成"必须等对端配合"的操作，一个不发 `close_notify` 的对端就能把调用方挂住（很多 TLS 实现对截断攻击就是这么处理的）。
+- 想要优雅关停语义的调用方本来就用 `GracefulStop`，它先半关闭所有会话、再等 handler 收尾。
+
+对端已经消失（`SSL_ERROR_SYSCALL`）、或者已经发过 `close_notify`（`ZERO_RETURN`）时，`SSL_shutdown` 的失败不算错误——FIN 才是调用方要的东西。
+
+### 17.10.8 边界：TLS 层不做什么
+
+| 不做 | 理由 |
+| --- | --- |
+| 0-RTT / early data | 重放语义要业务层决定，库不该默认开一个可重放的写路径 |
+| `SSL_SESSION` 复用 API | OpenSSL 的 session ticket 默认生效；显式做还要一个跨连接的缓存（那是 `DnsCache` 形状的东西，等有需求再加） |
+| QUIC / HTTP3 | 不是"`Stream` 上的装饰器"：多路复用、连接迁移、0-RTT 都在 `Stream` 的语义之外；libuv 只提供 UDP 数据报 |
+| OCSP / CRL 拉取 | 属于信任策略与网络请求的组合，交给调用方在启动时准备信任根 |
+| 自己实现 TLS 栈 | 密码学实现不该由"事件循环封装库"提供 |
+
+### 17.10.9 构建：默认 OFF，且依赖只有一个
+
+`-DUVPP_TLS=ON`（默认 OFF）才编译 `src/tls.cc`、才 `#define UVPP_HAS_TLS=1`。核心库因此保持"零第三方依赖"，裁剪场景（Android 小包、嵌入式）不必为一个用不到的模块付 OpenSSL 的体积。
+
+公开头 `uvpp/tls.h` 里 **不 include 任何 OpenSSL 头**（`SSL*`/`SSL_CTX*` 都在 pimpl 里）：接入方的编译单元不需要 OpenSSL 的 include 路径，ABI 也不随 OpenSSL 小版本变化。代价是链接依赖——静态库把 `OpenSSL::SSL`/`OpenSSL::Crypto` 以 `$<LINK_ONLY:...>` 传给接入方，并在 `uvpp-config.cmake` 里带上 `find_dependency(OpenSSL 3.0 COMPONENTS SSL Crypto)`，所以接入方仍然只写 `target_link_libraries(app PRIVATE uvpp::uvpp)`。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
@@ -800,5 +886,6 @@ RFC 8305 要求两个地址族**交错**排列，而不是分组。原因是错�
 | `select` | 见 §16.6 |
 | 常驻 `StreamReader` / `WriteAll(span)` 零拷贝 | 前者制造第二个"谁拥有缓冲"的生命周期问题（`Read()` + `ReadExactly`/`ReadUntil` 的残留缓冲已覆盖分帧）；后者要么多一次拷贝，要么要求调用方保证缓冲活到写完，等 `Buffer`/写请求池落地再谈 |
 | M:N 调度器 | 协程帧与句柄、loop、线程强绑定；`uv_*` 不支持跨 loop 迁移，包一层也变不出来 |
+| QUIC / HTTP3 | 见 §17.10.8：多路复用、连接迁移、0-RTT 都不是 `Stream` 装饰器能表达的语义，libuv 只给 UDP 数据报 |
 | `uv_tty` / `uv_fs_event` / `uv_replace_allocator` / `uv_backend_fd` | 平台语义差异大或与"库不该接管全局"冲突，见 §11 |
 | `uv_spawn` / `uv_os_*` / `uv_random` / `uv_metrics` | 能力上完全可做，属于"下一批"而不是"不做"：它们不改变协程层形状，可以按需增量加 |

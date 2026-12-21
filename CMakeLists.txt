@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.4.0
+  VERSION 3.5.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -76,6 +76,9 @@ option(UVPP_DNS_NATIVE_ASYNC
   "Use the platform's own asynchronous resolver (GetAddrInfoExW / CFHost) instead of libuv's thread pool"
   ON)
 option(UVPP_FS "Build the asynchronous filesystem module (uvpp::Fs)" ON)
+option(UVPP_TLS
+  "Build the TLS transport (uvpp::TlsStream); needs OpenSSL 3, the only external dependency"
+  OFF)
 option(UVPP_BUILD_SHARED
   "Build uvpp as a shared library with an explicit export surface (default: static)"
   OFF)
@@ -255,6 +258,21 @@ if(UVPP_FS)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_FS=1)
 endif()
 
+# TLS: the one optional external dependency. Off by default so the core stays
+# dependency-free; when on, the public header still does not include OpenSSL
+# (TLS state is a pimpl), which keeps the include graph and the ABI small - the
+# link requirement is all a consumer inherits.
+if(UVPP_TLS)
+  find_package(OpenSSL 3.0 REQUIRED COMPONENTS SSL Crypto)
+  target_sources(uvpp PRIVATE src/tls.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_TLS=1)
+  target_link_libraries(uvpp PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+  set(UVPP_CONFIG_FIND_OPENSSL "find_dependency(OpenSSL 3.0 COMPONENTS SSL Crypto)")
+  message(STATUS "uvpp: TLS enabled (OpenSSL ${OPENSSL_VERSION})")
+else()
+  set(UVPP_CONFIG_FIND_OPENSSL "")
+endif()
+
 # C++23: std::coroutine is what uvpp::Task is built on, and std::expected /
 # std::move_only_function are used in the coroutine layer. Consumers inherit
 # this through the PUBLIC feature so their translation units agree with ours.
@@ -357,6 +375,9 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_FS)
     target_sources(uvpp_tests PRIVATE tests/test_fs.cc)
   endif()
+  if(UVPP_TLS)
+    target_sources(uvpp_tests PRIVATE tests/test_tls.cc)
+  endif()
   target_link_libraries(uvpp_tests PRIVATE uvpp)
   if(MSVC)
     target_compile_options(uvpp_tests PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
@@ -378,6 +399,9 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   endif()
   if(UVPP_FS)
     list(APPEND _uvpp_examples file_copy)
+  endif()
+  if(UVPP_TLS)
+    list(APPEND _uvpp_examples tls_echo)
   endif()
   foreach(example ${_uvpp_examples})
     add_executable(uvpp_example_${example} examples/${example}.cc)
