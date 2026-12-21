@@ -33,6 +33,7 @@ enum class HandleType {
   kTcp,
   kPipe,
   kUdp,
+  kProcess,
   kInternal,
 };
 

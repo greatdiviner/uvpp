@@ -1282,6 +1282,28 @@ libuv 已经提供了 `uv_tcp_nodelay`、`uv_tcp_keepalive`、`uv_send_buffer_si
 
 MSVC 只支持 ASan 且需要 `/Zi`，`UVPP_SANITIZE` 因此对 MSVC 只接受 `address`，其他取值在 configure 期直接失败——比生成一个静默失效的构建好。
 
+## 17.20 子进程：`uv_spawn` 的四个坑
+
+### 17.20.1 `UV_*_PIPE` 描述的是子进程那一端
+
+libuv 的 `uv_stdio_container_t.flags` 里 `UV_READABLE_PIPE` 的意思是"**子进程**能读这一端"，`UV_WRITABLE_PIPE` 是"**子进程**能写这一端"。父进程 `uv__process_open_stream` 拿到的是反面：子端可写 → 父端 `UV_HANDLE_READABLE`。
+
+按"父进程读 stdout 所以给 READABLE"的直觉写，会得到一个**能写不能读**的管道：`ReadStart` 永远不回调，也没有 EOF，因为父进程手里是写端、而另一端的子进程已经退出。这类 bug 不会报错，只会"静默不触发"，所以 uvpp 把这个方向写进头注释。
+
+### 17.20.2 失败也要关句柄，但只能用 `AbortInit` 关
+
+libuv 的 `uv_spawn` 在 exec 失败时**不**走它自己的 `error:` 标签（那段被 `#if 0` 掉了，见注释里指向的 nodejs issue），而是直接返回 `exec_errorno`。此时 `uv_process_t` 已经被 `uv__handle_init` 挂进 `loop->handle_queue`，却没有进入 `process_handles`、也没有 active 位。
+
+后果：不关 → `uv_loop_close()` 永远 `UV_EBUSY`；关 → `uv__process_close()` 会对 `handle->queue` 做 `uv__queue_remove()`，而那个节点在 `uv_spawn` 里已经被 `uv__queue_init()` 成自环，插删是安全的空操作。所以正确做法是：**先 `AttachNode`（让 uvpp 的记账完整，`AbortInit` 才有 node 可关），再 `AbortInit()`**，而不是"失败就直接丢掉 core"。
+
+### 17.20.3 取消信号 ≠ 进程结束
+
+`uv_process_kill` 只负责把信号送出去，`pid` 的回收点仍然是 `exit_cb`。因此 `Process::Kill()` 返回 0 只说明信号送达，`status()` 在 `HasExited()` 之前一直是零值。想在协程里"杀完就安全地往下走"，要写 `co_await child->Wait()` 而不是 `child->Kill(); child->Close();` —— 后者会在子进程还活着时先把句柄关掉（libuv 允许，但那意味着放弃回收，POSIX 上留下僵尸）。
+
+### 17.20.4 `Wait()` 必须自己保活
+
+`Process::Wait()` 拿 `shared_from_this()` 存成局部量再 `co_await`。理由：调用方常常是 `UVPP_GO(loop, Task(child.get()))` 这种"只借指针"的形状，如果协程在恢复前外部最后一个 `shared_ptr` 被丢掉，wrapper（和它的 core）会先死，挂起中的协程恢复时就是 UAF。库内的 I/O 协程用同样的手法（见 §17.6），这不是 `Process` 的特例。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
@@ -1297,4 +1319,4 @@ MSVC 只支持 ASan 且需要 `/Zi`，`UVPP_SANITIZE` 因此对 MSVC 只接受 `
 | HTTP 路由 / 中间件 / cookie / 会话 | 应用策略，不是传输设施；进了库就变成"要么全用、要么绕过" |
 | WebSocket 扩展（`permessage-deflate`） | 扩展要跨消息保持压缩上下文，且 RSV 位的语义由扩展定义；层内只留"RSV 置位即错误"。需要压缩就套 `filter::MakeCompressor` |
 | `uv_tty` / `uv_fs_event` / `uv_replace_allocator` / `uv_backend_fd` | 平台语义差异大或与"库不该接管全局"冲突，见 §11 |
-| `uv_spawn` / `uv_random` | 能力上完全可做，属于"下一批"而不是"不做"：它们不改变协程层形状，可以按需增量加（`uv_metrics` 已在 3.10 落地，见 §17.16.4；`uv_interface_addresses` 已在 3.12 落地，见 §17.18；`uv_os_*` 已在 3.13 落地，见 §17.19） |
+| `uv_random` | 能力上完全可做，属于"下一批"而不是"不做"：一行封装，不改变协程层形状（`uv_metrics` 已在 3.10 落地，见 §17.16.4；`uv_interface_addresses` 已在 3.12 落地，见 §17.18；`uv_os_*` 已在 3.13 落地，见 §17.19；`uv_spawn` 已在 3.14 落地，见 §17.20） |

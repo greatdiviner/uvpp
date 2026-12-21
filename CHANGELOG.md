@@ -2,6 +2,28 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.14.0
+
+子进程（`uv_spawn`）。**无破坏性变化**（新增 `uvpp/process.h`；`Handle` 多一个 `raw_handle()`）。
+
+### 新增：`uvpp/process.h`
+
+- `Process::Spawn(loop, ProcessOptions, int* error = nullptr)`：`ProcessOptions{file, args（不含 argv[0]）, env（非空 = 替换，空 = 继承）, cwd, stdin_mode/stdout_mode/stderr_mode, detached, uid, gid}`；失败返回 null + `UV_ENOENT`/`UV_EACCES`/`UV_E2BIG`。
+- `StdioMode{kInherit, kIgnore, kCreatePipe}`：`kCreatePipe` 时 `StdinPipe()/StdoutPipe()/StderrPipe()` 给出三个**普通 `Pipe`**，读写、`ReadUntil`、`Shutdown`、`Close` 全部复用现有流设施。
+- `ExitStatus{code, signal}` + `Exited()/Signaled()/Ok()/ToString()`；`OnExit(cb)` 在 loop 线程回调，`HasExited()`/`status()` 任意线程可读，`Kill(signum = SIGTERM)`。
+- `Task<Result<ExitStatus>> Process::Wait()`：协程里 `auto status = co_await child->Wait();`，`Wait()` 自己保活 wrapper，子进程比所有外部引用活得久也不会 UAF。
+- `Handle::raw_handle()`：`uv_handle_t*` 逃生口（把 `uv_pipe_t` 交给 `uv_spawn` 就是靠它）。
+
+### 两个真实缺陷（写进 DESIGN §17.20）
+
+- **`UV_*_PIPE` 标明的是子进程那一端**：子进程读 stdin 是 `UV_READABLE_PIPE`、写 stdout 是 `UV_WRITABLE_PIPE`，父进程拿到相反能力。第一版按直觉反过来写，测试表现为"子进程输出永远读不到 EOF"——因为父进程拿到的是写端。
+- **`uv_spawn` 失败时句柄已经在 loop 的 handle 队列里**：libuv 的 exec 失败路径（`#if 0` 掉的那段 `goto error`）直接返回错误码，`uv_process_t` 留在队列里，不 `uv_close` 就会让 `uv_loop_close()` 永远 `UV_EBUSY`（表现为"测试报 loop 有残留句柄"）。失败路径必须先 `AttachNode` 再 `AbortInit()`；未 spawn 的 `uv_process_t.queue` 是自环，`uv__process_close` 的 `queue_remove` 因此是安全的空操作（libuv `uv_spawn` 里那句 `uv__queue_init(&process->queue)`）。
+
+### 示例与测试
+
+- `examples/process_info.cc`：跑一条命令读它的 stdout，再拉起一个 `sleep 60` 的子进程 200ms 后 `Kill()`，打印 `exit 0` / `signal 15`。示例数 **26**。
+- `tests/test_process.cc`（9 个用例）：退出码、stdout 读到 `UV_EOF`、`OnExit` 回调、`co_await Wait()`、`cwd` + 替换环境、`Kill()` 真杀掉（`sleep 30`）、不存在的程序是 `UV_ENOENT` 且 loop 能干净关闭、stdin 管道喂给 `cat`、`type() == kProcess` 且 `raw_handle()` 非空。合计 **279 个用例**。
+
 ## 3.13.0
 
 主机事实 + 一个 sanitizer 开关。**无破坏性变化**（新增 `uvpp/os.h`）。

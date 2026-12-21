@@ -90,6 +90,15 @@ class UVPP_API Handle : public std::enable_shared_from_this<Handle> {
   /// SOCKET and not an HANDLE.
   int Fileno(uv_os_fd_t* fd) const noexcept;
 
+  /// The libuv handle behind this wrapper: the escape hatch for uv_* calls uvpp
+  /// does not wrap (handing a pipe to uv_spawn, uv_process_kill_signal, ...).
+  /// Null once the wrapper has no core or after the close. The returned pointer
+  /// is only valid while this object is alive and not closed.
+  uv_handle_t* raw_handle() const noexcept {
+    HandleCore* core_now = core();
+    return core_now != nullptr ? core_now->node : nullptr;
+  }
+
  protected:
   Handle(Loop* loop, HandleType type, HandleCore* core) noexcept;
 

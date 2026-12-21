@@ -61,6 +61,8 @@ const char* HandleTypeName(HandleType type) noexcept {
       return "work";
     case HandleType::kTcp:
       return "tcp";
+    case HandleType::kProcess:
+      return "process";
     case HandleType::kPipe:
       return "pipe";
     case HandleType::kUdp:
