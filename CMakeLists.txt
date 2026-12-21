@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.8.0
+  VERSION 3.9.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -78,6 +78,9 @@ option(UVPP_DNS_NATIVE_ASYNC
 option(UVPP_FS "Build the asynchronous filesystem module (uvpp::Fs)" ON)
 option(UVPP_FEC
   "Build the forward error correction module (uvpp::fec); no dependencies, only GF(256)"
+  ON)
+option(UVPP_HTTP
+  "Build the HTTP/1.1 and WebSocket message layers (uvpp::http, uvpp::ws); no dependencies"
   ON)
 option(UVPP_TLS
   "Build the TLS transport (uvpp::TlsStream); needs OpenSSL 3, the only external dependency"
@@ -260,6 +263,13 @@ if(UVPP_FEC)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_FEC=1)
 endif()
 
+# HTTP/1.1 and WebSocket: head/body framing and frame codec. Message layers only -
+# they never touch a socket themselves, so nothing here needs a dependency.
+if(UVPP_HTTP)
+  target_sources(uvpp PRIVATE src/http.cc src/websocket.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_HTTP=1)
+endif()
+
 # Asynchronous DNS: one platform translation unit per build. The Apple one is a
 # CFNetwork translation unit, the Windows one needs ws2tcpip.h and the thread
 # pool flavour builds everywhere (it is also the fallback and always linked, so
@@ -308,6 +318,15 @@ if(UVPP_FILTER_ZLIB)
   find_package(ZLIB REQUIRED)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_ZLIB=1)
   target_link_libraries(uvpp PRIVATE ZLIB::ZLIB)
+  # A *static* uvpp exports this dependency in its interface, so the installed
+  # package config has to look it up for the consumer - otherwise configuring a
+  # consumer fails on a missing ZLIB::ZLIB target. A shared uvpp keeps it private,
+  # so consumers of that flavour are not asked to have zlib development files.
+  if(UVPP_BUILD_SHARED)
+    set(UVPP_CONFIG_FIND_ZLIB "")
+  else()
+    set(UVPP_CONFIG_FIND_ZLIB "find_dependency(ZLIB)")
+  endif()
   message(STATUS "uvpp: message compressors enabled (zlib ${ZLIB_VERSION_STRING})")
 endif()
 
@@ -321,6 +340,10 @@ if(UVPP_FILTER_CRYPTO)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_CRYPTO=1)
   target_link_libraries(uvpp PRIVATE OpenSSL::Crypto)
   message(STATUS "uvpp: message ciphers enabled (OpenSSL ${OPENSSL_VERSION})")
+endif()
+
+if(NOT UVPP_FILTER_ZLIB)
+  set(UVPP_CONFIG_FIND_ZLIB "")
 endif()
 
 # C++23: std::coroutine is what uvpp::Task is built on, and std::expected /
@@ -430,6 +453,9 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_FEC)
     target_sources(uvpp_tests PRIVATE tests/test_fec.cc)
   endif()
+  if(UVPP_HTTP)
+    target_sources(uvpp_tests PRIVATE tests/test_http.cc tests/test_websocket.cc)
+  endif()
   if(UVPP_TLS)
     target_sources(uvpp_tests PRIVATE tests/test_tls.cc)
   endif()
@@ -461,6 +487,9 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   endif()
   if(UVPP_FEC)
     list(APPEND _uvpp_examples fec_lossy_link)
+  endif()
+  if(UVPP_HTTP)
+    list(APPEND _uvpp_examples http_server websocket_echo)
   endif()
   foreach(example ${_uvpp_examples})
     add_executable(uvpp_example_${example} examples/${example}.cc)

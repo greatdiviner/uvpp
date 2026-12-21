@@ -20,6 +20,8 @@
 #include <uvpp/loop_thread.h>
 #include <uvpp/mock_stream.h>
 #include <uvpp/fec.h>
+#include <uvpp/http.h>
+#include <uvpp/websocket.h>
 #include <uvpp/filter.h>
 #include <uvpp/phases.h>
 #include <uvpp/pipe.h>

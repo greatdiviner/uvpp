@@ -2,6 +2,39 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.9.0
+
+HTTP/1.1 与 WebSocket：报文边界与连接复用。**无破坏性变化**（新增 `uvpp/http.h`、`uvpp/websocket.h`，零依赖，默认 ON）。
+
+### 新增：`uvpp/http.h`（`-DUVPP_HTTP=ON`，默认开）
+
+- `http::Connection`：`Stream` 之上的一层，服务端与客户端共用同一个对象。`ReadRequest()` / `ReadResponse(body_expected)` / `WriteRequestHead` / `WriteResponseHead` / `ReadBodyChunk` / `ReadBody` / `WriteBody` / `EndBody` / `WriteRequest` / `WriteResponse`（整条消息的便捷版）/ `WriteContinue()`（100-continue 交给应用决定）。
+- 报文头：`CRLF` 行、obs-fold 拒绝、字段名必须是 token、字段值不含 CR/LF/控制字符；`Limits{max_head_bytes=32KiB, max_headers=100, max_body_bytes=64MiB, max_chunk_bytes=8MiB}` 三个维度各自成限。
+- 报文体：按 RFC 9112 §6.3 的优先级判定——`Transfer-Encoding: chunked` 优先于 `Content-Length`（后者被忽略）、请求无分帧头即无体、响应无分帧头即 close-delimited。chunk 扩展跳过、trailer 吃掉、长度截断 = `UV_EPROTO`。
+- 写侧：响应头"允许有体"但既无 `Content-Length` 也无 `Transfer-Encoding` 时自动补 `Transfer-Encoding: chunked`（HTTP/1.1）或退化为 close-delimited + `Connection: close`（HTTP/1.0）；整条消息的便捷写自动补 `Content-Length`；多写 `UV_EINVAL`、少写 `UV_EPROTO`；头注入（值里有 CR/LF）`UV_EINVAL`。
+- 复用：`keep_alive()` 由"版本 + `Connection` 字段 + 本侧是否 close-delimited + 是否发生过排空"合成；`ReadRequest`/`ReadResponse` 在体没读完时先排空（上限 64 KiB）并**粘性作废**该连接。
+- 交接：`TakeBuffered()` 把已读过报文头的字节交给下一个协议（WebSocket 用）。
+- `Headers` 保留顺序与重复字段，查找大小写不敏感；`Trim` / `IEquals` / `ContainsToken` / `MethodText` / `MethodFromString` / `StatusText` 一并导出。
+
+### 新增：`uvpp/websocket.h`（`-DUVPP_HTTP=ON`）
+
+- `ws::Connection`：帧编解码 + 分片重组 + 掩码方向 + 控制帧 + 关闭握手。`ReadMessage()` 只返回数据消息与 `Close`（ping 自动 pong、pong 吸收），`WriteMessage(opcode, payload)` / `Ping` / `Pong` / `WriteClose(code, reason)`，`closed()` / `close_code()` / `close_reason()`。
+- 握手：`ws::Accept(http::Connection&, const http::Request&, Options)`（校验 `GET` / `Upgrade` / `Connection` / 版本 13 / key 是 16 字节 base64，失败写 400 并返回 `UV_EPROTO`，成功写 101 并交接已读字节）与 `ws::Dial(stream, HandshakeOptions{host,target,headers,subprotocol}, Options)`（随机 key、校验 `Sec-WebSocket-Accept`）。`AcceptKey()` / `ValidateClientKey()` 导出。
+- 帧校验：RSV 置位、未知 opcode、非最小编码（126<126、127≤0xFFFF、最高位 1）、掩码方向错误、控制帧分片或 >125 字节一律 `UV_EPROTO`，并回一个**只带状态码**的 close（1002/1007/1009），不把实现字符串冻进线格式。
+- 文本消息做严格 UTF-8 校验（分片在重组后校验），失败 1007；超 `max_message_bytes` 在读载荷前就以 `UV_EMSGSIZE` + 1009 拒绝。
+- 自带 SHA-1 与 base64（约 70 行），所以 WebSocket 不引入 crypto 依赖；`Options{max_message_bytes=8MiB, auto_pong=true, validate_utf8=true}`。
+
+### 模块与构建
+
+- `-DUVPP_HTTP=ON`（默认）控制两个模块，`UVPP_HAS_HTTP` 为 `PUBLIC` 定义，关掉时两个头文件与测试/示例一起退出构建。
+- `http::Connection::Create` 对 `Limits` 的下限校验放在 64 字节（能装下一行起始行），不是策略。
+- 修复安装包缺陷：静态构型下 `ZLIB::ZLIB` 会随 interface 导出，但 `uvpp-config.cmake` 没有 `find_dependency(ZLIB)`，导致"带 zlib 的静态 uvpp"无法被 `find_package` 消费（configure 阶段报 `ZLIB::ZLIB` 目标缺失）。现在按构型生成：静态加 `find_dependency(ZLIB)`，共享保持私有、不向消费者索取 zlib 开发文件。
+
+### 测试与示例
+
+- 新增 `tests/test_http.cc`（22 个用例）与 `tests/test_websocket.cc`（18 个用例），总计 **234 个用例**：头解析与复用判定、预算与字段数上限、四种畸形头、定长体、chunked 重组与扩展/trailer、chunked 压过 `Content-Length`、close-delimited 读到 EOF、响应头序列化、流式自动 chunked、1.0 退化为 close、`Content-Length` 多写/少写、自动补长度、头注入、未读体排空后作废、`TakeBuffered` 交接、204 无体后连接仍可复用、HEAD 响应不读体、真 socket 一次连接两个请求；RFC 样例 Accept 键、key 校验、101/400 两条握手路径、掩码帧解出、分片与控制帧交织、ping 自动 pong、未掩码帧回 1002、分片控制帧、非法 UTF-8 回 1007、超长回 1009、关闭回显、非法关闭码、客户端掩码帧被服务端按字节解出、关闭后写 `UV_EPIPE`、内存线完整握手、错误 Accept 键、真 socket 握手与 4 KiB 回显。
+- 新示例 `examples/http_server.cc`（三个路由 + 流式 chunked + 一条连接四次往返）与 `examples/websocket_echo.cc`（握手、文本/4 KiB 二进制回显、ping 留在层内、关闭握手），示例总数 22。
+
 ## 3.8.0
 
 前向纠错：块码 + 擦除解码 + 自适应参数。**无破坏性变化**（新增 `uvpp/fec.h`，零依赖，默认 ON）。
