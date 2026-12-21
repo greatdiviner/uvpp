@@ -34,6 +34,7 @@ if (rc < 0) { /* ... */ }
 | `Idle` / `Prepare` / `Check` | `uv_idle_t` 等 | 每次迭代的三个钩子（Prepare/Check 可夹住 poll 测耗时） | 同上 |
 | `Work` | `uv_queue_work` | 线程池跑阻塞任务，回调回 loop 线程 | `Submit()` 任意线程 |
 | **`Process`** | `uv_spawn` | **子进程**：`Spawn(loop, ProcessOptions{file, args, env, cwd, stdin_mode/stdout_mode/stderr_mode, detached, uid/gid})`，三个 `*Pipe()` 就是普通 `Pipe`，`OnExit()`、`HasExited()`、`Kill(sig)`，协程里 `co_await child->Wait()` | 创建/启动在 loop 线程；`Kill()`/`HasExited()`/`status()` 任意线程 |
+| **`Random`**（`uvpp/random.h`） | `uv_random` | **OS CSPRNG**：`RandomBytes(buf, size)`（阻塞、无 loop、任意线程）、`RandomUInt64(&v)`、`RandomHex(&str, bytes)`（小写 hex id，按 1 KiB 分块）、协程 `co_await RandomFill(loop, buf, size)`（走线程池） | 同步形式任意线程；`RandomFill` 在协程内，loop 线程 |
 | `Tcp` | `uv_tcp_t` | **客户端**（`Connect`）与**服务端**（`Bind`+`Listen`+accept 回调），`ReadStart/Write/TryWrite/Shutdown/SetNoDelay/SetKeepAlive`，`WriteQueueSize/NativeSocket` | loop 线程（`Close()` 除外） |
 | `Pipe` | `uv_pipe_t` | **Unix domain socket / Windows 命名管道**，客户端 + 服务端，`Adopt()` 接管已有 fd，`LocalName/PeerName` | 同上 |
 | `Udp` | `uv_udp_t` | **服务端**（`Bind`+`RecvStart`+`SendTo`）与**客户端**（`Connect`+`Send`+`RecvStart`），广播、TTL、**组播**（`JoinMulticastGroup`/`LeaveMulticastGroup`/`SetMulticastInterface`/`SetMulticastLoop`/`SetMulticastTtl`），`SendQueueSize/NativeSocket` | 同上 |
@@ -772,6 +773,29 @@ if (uvpp::GetEnv("REGION", &region) == UV_ENOENT) {   // 未设置 != 空值
 
 `Chdir()` 改的是**进程**工作目录（全局状态），库内部不调用它；多线程下别的线程解析相对路径会跟着漂移。
 
+## 随机数：`uvpp/random.h`
+
+`uv_random` 是 OS 的 CSPRNG（`getrandom`/`getentropy`/`/dev/urandom`/`BCryptGenRandom`），uvpp 把它拆成两种形状：
+
+```cpp
+unsigned char token[32];
+uvpp::RandomBytes(token, sizeof(token));           // 阻塞，但只是几次系统调用
+
+std::uint64_t id = 0;
+uvpp::RandomUInt64(&id);                           // 一个 64 位值
+
+std::string trace;
+uvpp::RandomHex(&trace, 8);                        // "9f3ab1c04e77d215"，日志/头部友好
+
+co_await uvpp::RandomFill(loop, big_buffer, 64 * 1024 * 1024);   // 线程池，大块
+```
+
+三个判断：
+
+- **默认给阻塞形式**。内核 CSPRNG 的读取是内存拷贝，不是 I/O 等待；把它做成"回调 + 句柄"只会让 `Token()` 这种一行的函数变成三部曲。真正需要不阻塞 loop 的场景（一次几十 MB 的随机数据）才用 `RandomFill`。
+- **失败就给错误码，不给"弱随机"**。`std::random_device` 在某些实现上是确定性的，`mt19937` 更是可预测；`uv_random` 要么给真熵，要么返回 `UV_ENOSYS`/`UV_EIO`。用于 session id、nonce、盐、幂等键时，这个区别就是安全边界。
+- **`RandomHex` 按 1 KiB 分块**：优先不用堆（`5000` 字节的 hex 也走栈上 1 KiB 缓冲循环），`out` 先清空，失败时也保持空串。
+
 ## 子进程：`uvpp/process.h`
 
 `uv_spawn` 是 libuv 里唯一"一次调用把进程拉起来"的能力，uvpp 把它包成和句柄同一套形状：工厂返回 `shared_ptr`，失败给负错误码，回调都在 loop 线程，没有异常。
@@ -951,7 +975,7 @@ cmake --build build-asan --parallel && ./build-asan/uvpp_tests
 # MSVC：-DUVPP_SANITIZE=address（只有 ASan），其余取值会直接报错
 ```
 
-测试是自带的轻量框架（`tests/test_framework.h`），当前 **279 个用例**，覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数）、协程层（惰性、嵌套 `co_await` 的返回值、跨线程 `UVPP_GO` 的线程归属、`defer` 的逆序/可撤销/在协程完成与被销毁帧上执行、`Sleep` 实际等待时长与无 loop 时立即返回、`SchedYield` 真的让出 tick、`Result`/`UVPP_TRY` 的错误传播、`JoinHandle` 的 join 与 `Cancel`、`TaskGroup`/`WhenAll`/`WhenAny`、`Deadline` 超时、`Channel` 的缓冲/无缓冲/关闭语义与取消收发、`WaitGroup`/`Event`/`Mutex`、`NextSignal` 的信号投递/超时取消/句柄关闭即失败、accept 循环与半关闭、fs 协程 `ReadFile`/`WriteFile`/`EnsureDir`/`Unlink`、`RunBlocking`、`RunUntilIdle` 的退出条件、TCP 与管道回显、连接失败以错误码返回、`Lookup` 解析 localhost、TLS 握手与回显、ALPN 服务端偏好、受信证书 + 主机名通过、不受信证书/主机名不匹配被拒、1 MiB 双向传输、`WriteShared` 越界 slice 被拒）、前向纠错（配置与符号校验、单/双擦除的全部 21 种组合、XOR 只救一个、k=2..64 的实块、任意分片切分、半块 flush 的尾部、重复符号、丢块即报洞、内存上限跳洞、参数中途变更、`Expect` 钉住起点、发送/接收账目、二项尾概率、策略随丢包单调、迟滞不抖、开销预算、EWMA 估计）、过滤器（字节计数、base64 往返与坏输入、protobuf 式 varint 序列化挂载、deflate 跨消息往返与解压上限、AEAD 往返与篡改检测、中毒后不再挂起、压缩链只对明文生效、空栈原样返回、全链在内存线与真 TCP 上的回显）、消息层（`MockStream` 的灌入/部分读/一次性错误注入/半关闭即对端 EOF/关闭打断挂起读、varint 编解码与截断拒绝、长度前缀三种前缀与两种字节序、超长报文 `UV_EMSGSIZE`、无前缀读到对端关闭、行分帧剥分隔符与长度上限、codec 在真 TCP 上跨分片重组），写路径（`ByteBuffer` 追加/消费/零填充、池的 size class 复用与上限、buffer 比池活得久、`WriteV` 合并成一次写、`WriteShared` 的所有权交接、水位把慢对端的队列压住、`Drain` 在队列空时才返回/取消/流被关停时返回 `UV_ECANCELED`），HTTP（GET/1.0/close 三种复用判定、头部预算与字段数上限、畸形头四种、Content-Length 体、chunked 重组与扩展/trailer、chunked 压过 Content-Length、close-delimited 体读到 EOF、响应头序列化、流式响应自动 chunked、1.0 退化为 close、`Content-Length` 多写/少写的错误码、自动补 `Content-Length`、头注入被拒、未读体被排空且连接作废、`TakeBuffered` 交接、真 socket 上一次连接两个请求），WebSocket（RFC 样例 Accept 键、key 校验、101 与 400 两条握手路径、掩码帧解出、分片与控制帧交织、ping 自动 pong 且不外泄、未掩码帧即协议错误并回 1002、分片控制帧被拒、非法 UTF-8 回 1007、超长消息回 1009、关闭帧浮现并回显、非法关闭码、客户端掩码帧被服务端按字节解出、关闭后写入 `UV_EPIPE`、内存线上完整握手 + 回显、错误 Accept 键被拒、真 socket 上的握手与 4 KiB 回显），接口枚举（快照里必有环回、掩码与地址同族、MAC 要么 17 字符要么占位符、`FindByName` 命中环回、`FindFor` 对环回走回退、非法/空地址没有接口、组播入组与退组、非组播地址与未知网卡被拒、空地址报 `UV_EINVAL`、`SetMulticastInterface` 接受地址与空串、同机组播往返), socket 选项（空批次是 no-op、no_delay/keep_alive/buffer 的写入与读回、buffer 被内核放大仍不小于请求值、linger 往返、keep-alive 三旋钮读回、`reuse_port` 在 Windows 报 `UV_ENOTSUP` 而 POSIX 成功、不支持项不中断其余项、`Summary()` 指名被拒项、非法 fd 报错、句柄在 `Bind()` 前调用 `SetOptions` 得到 `UV_EBADF`、UDP 广播与缓冲、TOS 的权限依赖），循环池（3 个 worker 的线程归属与 `IndexOfCurrentThread`、`Next()` 的轮转顺序、`Post` 在两个 worker 上均分、`Metrics` 的迭代数与空闲时间、没开 `metrics_idle_time` 时 idle 恒为 0、同端口两个 `UV_TCP_REUSEPORT` 监听而第三个无 flag 的 socket 被内核拒绝、两个 worker 同端口各自 `Serve` 且 8 个客户端全部回显），主机事实（hostname/uname、四个标准目录都是绝对路径且 exe 指向测试自身、`Chdir` 往返后进程回到原处、环境变量的设置/读取/删除与"未设置 vs 空值"、环境快照含刚设的变量、`CpuInfo` 计数器在增长且 `AvailableParallelism` 不超过逻辑核数、uptime/loadavg/rss 合理、pid/ppid、空指针与空名字一律 `UV_EINVAL`），子进程（退出码与 `ExitStatus` 文案、stdout 读到 `UV_EOF`、`OnExit` 回调、`co_await Wait()`、替换环境 + `cwd` 生效、`Kill()` 真的杀掉在跑的子进程、不存在的程序是 `UV_ENOENT` 且 loop 仍能干净关闭、stdin 管道喂给 `cat`、`type() == kProcess` 与 `raw_handle()`），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
+测试是自带的轻量框架（`tests/test_framework.h`），当前 **286 个用例**，覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数）、协程层（惰性、嵌套 `co_await` 的返回值、跨线程 `UVPP_GO` 的线程归属、`defer` 的逆序/可撤销/在协程完成与被销毁帧上执行、`Sleep` 实际等待时长与无 loop 时立即返回、`SchedYield` 真的让出 tick、`Result`/`UVPP_TRY` 的错误传播、`JoinHandle` 的 join 与 `Cancel`、`TaskGroup`/`WhenAll`/`WhenAny`、`Deadline` 超时、`Channel` 的缓冲/无缓冲/关闭语义与取消收发、`WaitGroup`/`Event`/`Mutex`、`NextSignal` 的信号投递/超时取消/句柄关闭即失败、accept 循环与半关闭、fs 协程 `ReadFile`/`WriteFile`/`EnsureDir`/`Unlink`、`RunBlocking`、`RunUntilIdle` 的退出条件、TCP 与管道回显、连接失败以错误码返回、`Lookup` 解析 localhost、TLS 握手与回显、ALPN 服务端偏好、受信证书 + 主机名通过、不受信证书/主机名不匹配被拒、1 MiB 双向传输、`WriteShared` 越界 slice 被拒）、前向纠错（配置与符号校验、单/双擦除的全部 21 种组合、XOR 只救一个、k=2..64 的实块、任意分片切分、半块 flush 的尾部、重复符号、丢块即报洞、内存上限跳洞、参数中途变更、`Expect` 钉住起点、发送/接收账目、二项尾概率、策略随丢包单调、迟滞不抖、开销预算、EWMA 估计）、过滤器（字节计数、base64 往返与坏输入、protobuf 式 varint 序列化挂载、deflate 跨消息往返与解压上限、AEAD 往返与篡改检测、中毒后不再挂起、压缩链只对明文生效、空栈原样返回、全链在内存线与真 TCP 上的回显）、消息层（`MockStream` 的灌入/部分读/一次性错误注入/半关闭即对端 EOF/关闭打断挂起读、varint 编解码与截断拒绝、长度前缀三种前缀与两种字节序、超长报文 `UV_EMSGSIZE`、无前缀读到对端关闭、行分帧剥分隔符与长度上限、codec 在真 TCP 上跨分片重组），写路径（`ByteBuffer` 追加/消费/零填充、池的 size class 复用与上限、buffer 比池活得久、`WriteV` 合并成一次写、`WriteShared` 的所有权交接、水位把慢对端的队列压住、`Drain` 在队列空时才返回/取消/流被关停时返回 `UV_ECANCELED`），HTTP（GET/1.0/close 三种复用判定、头部预算与字段数上限、畸形头四种、Content-Length 体、chunked 重组与扩展/trailer、chunked 压过 Content-Length、close-delimited 体读到 EOF、响应头序列化、流式响应自动 chunked、1.0 退化为 close、`Content-Length` 多写/少写的错误码、自动补 `Content-Length`、头注入被拒、未读体被排空且连接作废、`TakeBuffered` 交接、真 socket 上一次连接两个请求），WebSocket（RFC 样例 Accept 键、key 校验、101 与 400 两条握手路径、掩码帧解出、分片与控制帧交织、ping 自动 pong 且不外泄、未掩码帧即协议错误并回 1002、分片控制帧被拒、非法 UTF-8 回 1007、超长消息回 1009、关闭帧浮现并回显、非法关闭码、客户端掩码帧被服务端按字节解出、关闭后写入 `UV_EPIPE`、内存线上完整握手 + 回显、错误 Accept 键被拒、真 socket 上的握手与 4 KiB 回显），接口枚举（快照里必有环回、掩码与地址同族、MAC 要么 17 字符要么占位符、`FindByName` 命中环回、`FindFor` 对环回走回退、非法/空地址没有接口、组播入组与退组、非组播地址与未知网卡被拒、空地址报 `UV_EINVAL`、`SetMulticastInterface` 接受地址与空串、同机组播往返), socket 选项（空批次是 no-op、no_delay/keep_alive/buffer 的写入与读回、buffer 被内核放大仍不小于请求值、linger 往返、keep-alive 三旋钮读回、`reuse_port` 在 Windows 报 `UV_ENOTSUP` 而 POSIX 成功、不支持项不中断其余项、`Summary()` 指名被拒项、非法 fd 报错、句柄在 `Bind()` 前调用 `SetOptions` 得到 `UV_EBADF`、UDP 广播与缓冲、TOS 的权限依赖），循环池（3 个 worker 的线程归属与 `IndexOfCurrentThread`、`Next()` 的轮转顺序、`Post` 在两个 worker 上均分、`Metrics` 的迭代数与空闲时间、没开 `metrics_idle_time` 时 idle 恒为 0、同端口两个 `UV_TCP_REUSEPORT` 监听而第三个无 flag 的 socket 被内核拒绝、两个 worker 同端口各自 `Serve` 且 8 个客户端全部回显），主机事实（hostname/uname、四个标准目录都是绝对路径且 exe 指向测试自身、`Chdir` 往返后进程回到原处、环境变量的设置/读取/删除与"未设置 vs 空值"、环境快照含刚设的变量、`CpuInfo` 计数器在增长且 `AvailableParallelism` 不超过逻辑核数、uptime/loadavg/rss 合理、pid/ppid、空指针与空名字一律 `UV_EINVAL`），随机数（64 字节两次抽取不同且不是全零、零长度是 no-op 且不动缓冲、空指针 `UV_EINVAL`、`RandomUInt64` 的抽取互异、hex 的长度/字符集/分块路径、协程 `RandomFill` 与两路并发、协程形式的参数校验），子进程（退出码与 `ExitStatus` 文案、stdout 读到 `UV_EOF`、`OnExit` 回调、`co_await Wait()`、替换环境 + `cwd` 生效、`Kill()` 真的杀掉在跑的子进程、不存在的程序是 `UV_ENOENT` 且 loop 仍能干净关闭、stdin 管道喂给 `cat`、`type() == kProcess` 与 `raw_handle()`），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
 
 ## 安装与接入
 
@@ -991,7 +1015,7 @@ cmake -S . -B build -DUVPP_BUILD_SHARED=ON
 ## 目录结构
 
 ```
-include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h / dns.h，拨号见 dialer.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h，多 loop 见 loop_pool.h，接口枚举见 interface.h，主机事实见 os.h，子进程见 process.h，socket 选项见 socket_options.h，分帧见 codec.h，内存传输见 mock_stream.h，过滤器见 filter.h，前向纠错见 fec.h，HTTP 与 WebSocket 见 http.h / websocket.h）
+include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h / dns.h，拨号见 dialer.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h，多 loop 见 loop_pool.h，接口枚举见 interface.h，主机事实见 os.h，随机数见 random.h，子进程见 process.h，socket 选项见 socket_options.h，分帧见 codec.h，内存传输见 mock_stream.h，过滤器见 filter.h，前向纠错见 fec.h，HTTP 与 WebSocket 见 http.h / websocket.h）
 src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；task.cc + coro_io.cc 为协程层；service.cc 为会话登记与优雅关停；resolve.cc + 每平台一个后端；dns.cc 为解析缓存；dialer.cc 为 Happy Eyeballs 竞速；fs.cc）
 tests/            自研轻量测试框架 + 29 组用例（270 个）
 examples/         25 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 组播与接口 / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停 / 拨号竞速 / TLS 回显 / 消息分帧 / 过滤链 / 丢包链上的 FEC / HTTP / WebSocket / 多 loop 同端口服务 / 主机事实），全部跑通

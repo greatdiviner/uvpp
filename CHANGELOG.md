@@ -2,6 +2,24 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.15.0
+
+OS CSPRNG（`uv_random`）。**无破坏性变化**（新增 `uvpp/random.h`）。
+
+### 新增：`uvpp/random.h`
+
+- `RandomBytes(void* buffer, size_t size)`：阻塞形式（`uv_random` 的 `cb == NULL` 分支），无 loop、无句柄、任意线程；空指针非零长度 `UV_EINVAL`，超过 2 GiB `UV_E2BIG`。
+- `RandomUInt64(uint64_t*)`、`RandomHex(std::string*, size_t bytes)`：后者产出 2×bytes 个小写 hex 字符，内部按 1 KiB 分块，**失败时把出参清空**，不留半截 id。
+- `Task<Result<void>> RandomFill(Loop*, void* buffer, size_t size)`：`uv_random` 的线程池形式；`uv_random` 的 `flags` 在这个 libuv 版本里必须是 0，同步形式也不需要 `UV_RANDOM_WAIT`（`uv_random` 会直接 `return UV_EINVAL`）。
+
+### 一个生命周期细节（DESIGN §17.21.3）
+
+请求状态用 `shared_ptr` 引用计数，请求本身由完成回调 `delete`：等到一半被取消（协程帧销毁）时，worker 线程仍在跑且一定会回调，光靠"协程帧里的局部量"会 UAF。回调只碰 `req->data` 与 `shared_ptr<RandomState>`，因此帧先死、请求后死都是安全的。
+
+### 示例与测试
+
+- `tests/test_random.cc`（7 个用例）：两次 64 字节抽取不同且都不是全零、零长度 no-op 不动原缓冲、`RandomUInt64` 的 8 次抽取互异、hex 的长度/字符集/两次不同/5 KiB 分块路径/`nullptr` 报错、协程 `RandomFill` 填满 loop、两路并发同时完成、协程形式的 `loop == nullptr` 与 `buffer == nullptr`。合计 **286 个用例**。
+
 ## 3.14.0
 
 子进程（`uv_spawn`）。**无破坏性变化**（新增 `uvpp/process.h`；`Handle` 多一个 `raw_handle()`）。

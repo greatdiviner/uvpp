@@ -34,6 +34,7 @@
 #include <uvpp/interface.h>
 #include <uvpp/os.h>
 #include <uvpp/process.h>
+#include <uvpp/random.h>
 #include <uvpp/stream.h>
 #include <uvpp/service.h>
 #include <uvpp/dns.h>

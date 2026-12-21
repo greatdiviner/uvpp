@@ -1304,6 +1304,24 @@ libuv 的 `uv_spawn` 在 exec 失败时**不**走它自己的 `error:` 标签（
 
 `Process::Wait()` 拿 `shared_from_this()` 存成局部量再 `co_await`。理由：调用方常常是 `UVPP_GO(loop, Task(child.get()))` 这种"只借指针"的形状，如果协程在恢复前外部最后一个 `shared_ptr` 被丢掉，wrapper（和它的 core）会先死，挂起中的协程恢复时就是 UAF。库内的 I/O 协程用同样的手法（见 §17.6），这不是 `Process` 的特例。
 
+## 17.21 随机数：为什么默认阻塞
+
+### 17.21.1 这不是 `std::random_device`
+
+`std::random_device` 只承诺"非确定性来源"，实现允许在拿不到熵时退化成确定性 PRNG（老 MinGW 就是 `rand()`）；`mt19937` 连这个承诺都没有。`uv_random` 走的是 OS 的 CSPRNG 接口，拿不到就返回负错误码，不存在"悄悄给你可预测的数"这条路径。库里的随机数只有一个用途假设：**这个值会进 session id、nonce、盐、幂等键**，所以接口形状必须是"要么真熵，要么失败"。
+
+### 17.21.2 阻塞形式才是常用形式
+
+`uv_random` 的阻塞分支是 `read(/dev/urandom)` / `getrandom(2)` / `BCryptGenRandom`：微秒级的内存拷贝，且内核保证不会因为"熵不够"而卡住（Linux 5.6 之后 `getrandom` 的阻塞语义也已收敛）。给它套一层回调 + 请求对象的代价，是让 `GenerateToken()` 这种一行的函数变成"创建句柄 → 启动 → 回调里拼字符串"，而且调用方要处理"回调还没来"的中间态。
+
+所以 uvpp 的默认形状是同步函数，`RandomFill()` 只服务"一次几十 MB、真的不想占着 loop"的场景。
+
+### 17.21.3 请求状态必须引用计数
+
+异步请求有一个和 §17.20.4 同源的坑：`co_await` 期间被取消（帧销毁）时，worker 线程还在跑，回调一定会到达。如果回调要写"协程帧里的局部 amount"，那就是 UAF。
+
+解法是两层：`RandomRequest`（libuv 的 `uv_random_t` + `shared_ptr<RandomState>`）由回调 `delete`；`RandomState`（`Event` + `status`）由协程与请求各持一份引用。于是"帧先死、请求后死"和"请求先死、帧后死"都安全，剩下的只是 `Event::Set()` 对一个没有等待者的 Event 做一次空唤醒。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
@@ -1319,4 +1337,5 @@ libuv 的 `uv_spawn` 在 exec 失败时**不**走它自己的 `error:` 标签（
 | HTTP 路由 / 中间件 / cookie / 会话 | 应用策略，不是传输设施；进了库就变成"要么全用、要么绕过" |
 | WebSocket 扩展（`permessage-deflate`） | 扩展要跨消息保持压缩上下文，且 RSV 位的语义由扩展定义；层内只留"RSV 置位即错误"。需要压缩就套 `filter::MakeCompressor` |
 | `uv_tty` / `uv_fs_event` / `uv_replace_allocator` / `uv_backend_fd` | 平台语义差异大或与"库不该接管全局"冲突，见 §11 |
-| `uv_random` | 能力上完全可做，属于"下一批"而不是"不做"：一行封装，不改变协程层形状（`uv_metrics` 已在 3.10 落地，见 §17.16.4；`uv_interface_addresses` 已在 3.12 落地，见 §17.18；`uv_os_*` 已在 3.13 落地，见 §17.19；`uv_spawn` 已在 3.14 落地，见 §17.20） |
+
+最后一类原本包含 `uv_metrics`、`uv_interface_addresses`、`uv_os_*`、`uv_spawn`、`uv_random`：它们都属于"不改变协程层形状、可以按需增量加"，现已分别在 3.10 / 3.12 / 3.13 / 3.14 / 3.15 落地（§17.16.4、§17.18、§17.19、§17.20、§17.21）。libuv 的公开能力里，uvpp **不再有意留白**的部分只剩上表列出的那些。
