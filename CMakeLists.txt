@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.6.0
+  VERSION 3.7.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -78,6 +78,12 @@ option(UVPP_DNS_NATIVE_ASYNC
 option(UVPP_FS "Build the asynchronous filesystem module (uvpp::Fs)" ON)
 option(UVPP_TLS
   "Build the TLS transport (uvpp::TlsStream); needs OpenSSL 3, the only external dependency"
+  OFF)
+option(UVPP_FILTER_ZLIB
+  "Build the zlib based message compressors (uvpp::filter MakeCompressor); needs zlib"
+  OFF)
+option(UVPP_FILTER_CRYPTO
+  "Build the AEAD message ciphers (uvpp::filter MakeCipher); needs OpenSSL 3 Crypto"
   OFF)
 option(UVPP_BUILD_SHARED
   "Build uvpp as a shared library with an explicit export surface (default: static)"
@@ -224,6 +230,9 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/dialer.cc
   src/codec.cc
   src/mock_stream.cc
+  src/filter.cc
+  src/filter_deflate.cc
+  src/filter_crypto.cc
   src/stream_adapters.cc
   src/task.cc
   src/tcp.cc
@@ -273,6 +282,28 @@ if(UVPP_TLS)
   message(STATUS "uvpp: TLS enabled (OpenSSL ${OPENSSL_VERSION})")
 else()
   set(UVPP_CONFIG_FIND_OPENSSL "")
+endif()
+
+# Message compressors: zlib is the reference implementation, not a hard dependency.
+# The filter header and the whole chain work without it - only the resulting
+# factory returns UV_ENOTSUP, which is what "not compiled in" looks like.
+if(UVPP_FILTER_ZLIB)
+  find_package(ZLIB REQUIRED)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_ZLIB=1)
+  target_link_libraries(uvpp PRIVATE ZLIB::ZLIB)
+  message(STATUS "uvpp: message compressors enabled (zlib ${ZLIB_VERSION_STRING})")
+endif()
+
+# Message ciphers: AEAD only (no ECB/CBC convenience), because a mode without
+# authentication is the wrong default to hand to a library user.
+if(UVPP_FILTER_CRYPTO)
+  if(NOT UVPP_TLS)
+    find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
+    set(UVPP_CONFIG_FIND_OPENSSL "find_dependency(OpenSSL 3.0 COMPONENTS Crypto)")
+  endif()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_CRYPTO=1)
+  target_link_libraries(uvpp PRIVATE OpenSSL::Crypto)
+  message(STATUS "uvpp: message ciphers enabled (OpenSSL ${OPENSSL_VERSION})")
 endif()
 
 # C++23: std::coroutine is what uvpp::Task is built on, and std::expected /
@@ -374,7 +405,8 @@ if(UVPP_BUILD_TESTS)
     tests/test_service.cc
     tests/test_stream.cc
     tests/test_dialer.cc
-    tests/test_codec.cc)
+    tests/test_codec.cc
+    tests/test_filter.cc)
   if(UVPP_FS)
     target_sources(uvpp_tests PRIVATE tests/test_fs.cc)
   endif()
@@ -397,7 +429,7 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   set(_uvpp_examples basic_timer async_pingpong poll_readiness signal_watch work_pool
                       tcp_echo udp_echo pipe_echo coro_echo coro_signal stream_echo
                       stream_backpressure service_shutdown dialer_happy_eyeballs
-                      codec_framing)
+                      codec_framing filter_pipeline)
   if(UVPP_DNS)
     list(APPEND _uvpp_examples dns_resolve)
   endif()

@@ -2,6 +2,31 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.7.0
+
+过滤器层：可插拔的变换链。**无破坏性变化**（新增 `uvpp/filter.h`，两个可选模块默认 OFF）。
+
+### 新增：`uvpp/filter.h`
+
+- **两层基类**：`filter::StreamFilter : Stream`（字节级，`Encode`/`Decode`/`Finish`，其余 `Stream` 接口全转发）与 `filter::MessageFilter : Codec`（消息级，`Encode`/`Decode`/`max_wire_size`）。分开是硬要求：AEAD 的 nonce 只有消息级能对齐，记录分帧/混淆只有字节级能做。
+- **压缩**：`filter::Compressor{kNone,kDeflate,kGzip,kZlib}` + `MakeCompressor(codec, impl, level=6, max_expansion=64MiB, &error)`。逐消息压缩（`Z_FINISH` 一次收尾），因此没有 flush 策略、没有队头延迟，`max_expansion` 在 inflate 里边解边查（压缩炸弹被拒为 `UV_EPROTO`，不是先分配再判断）。
+- **AEAD**：`filter::Cipher{kNone,kAes256Gcm,kChaCha20Poly1305}` + `AeadOptions{key[32], nonce_prefix[4], aad}` + `MakeCipher(codec, impl, options, &error)`。线格式 `ciphertext || tag(16)`，nonce 不上线路（`nonce_prefix(4) || 序号(8)` 双方各自计数）；解封失败即中毒，之后每次调用立即 `UV_EPROTO`，不会挂到超时。
+- **base64**：`MakeBase64(codec, &error)`。故意不是 `Stack` 的字段——它编码的是载荷，帧头仍是二进制；要端到端文本必须配文本分帧（`MakeBase64(LineCodec::Create(stream))`）。
+- **序列化挂载点**：`EncodeFilterFns{encode, decode}` + `MakeEncodeFilter(codec, fns, &error)`。protobuf / JSON / TLV 都以一对 `std::function<Result<std::string>(std::string_view)>` 接进来，库不背序列化依赖。
+- **字节级**：`filter::Counts{bytes_in,bytes_out,reads,writes}` + `MakeByteCounter(stream, counts, &error)`。
+- **一条链的配置**：`filter::Stack{compressor, compress_level, max_expansion, cipher, aead}` + `Build(codec, stack, &error)`；空栈原样返回。
+- 装饰器顺序 = 线序的相反，`Build` 固定产出 `Compressor(Cipher(frame))`（先压缩、后加密），**没有** `order` 字段：压缩密文零收益，加密"压缩过的明文"是 CRIME/BREACH 的攻击面。
+
+### 模块与构建
+
+- `-DUVPP_FILTER_ZLIB=ON`（zlib）、`-DUVPP_FILTER_CRYPTO=ON`（OpenSSL Crypto），均默认 OFF；`UVPP_HAS_ZLIB` / `UVPP_HAS_CRYPTO` 为 `PUBLIC` 定义。未编译进来时工厂返回 `UV_ENOTSUP`（单文件内 `#if` 实现 / `#else` 桩，永远参与链接），业务代码可用宏在编译期选配置。
+
+### 测试与示例
+
+- 新增 `tests/test_filter.cc`（14 个用例，总计 **175 个用例**）：字节计数、base64 往返与坏输入、protobuf 式 varint 序列化挂载、deflate 跨消息往返与解压上限、AEAD 往返与篡改检测、中毒后不再挂起、全链只压缩明文（2018 明文 → 90 线上字节）、空栈原样返回、全链在内存线与真 TCP 上的回显。
+- 新示例 `examples/filter_pipeline.cc`：同一条链先在内存线（`MockStream`）上跑，再在真 TCP 上跑；模块全关时自动退化成空栈并照常跑通。
+- 顺手修掉既有用例的一处竞态：`tests/test_coro.cc` 的 `cancel_stops_a_parked_coroutine_and_runs_its_defer` 原来先等 defer 再读 join 结果（defer 在帧析构时执行、早于 join 完成），改为等取消码再验 defer。
+
 ## 3.6.0
 
 消息层：`Codec`（分帧）与 `MockStream`（不碰内核的传输）。**无破坏性变化**（只新增）。

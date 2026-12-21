@@ -923,6 +923,72 @@ u32 前缀对 20 字节的 RPC 报文是 20% 的恒定开销，对高频小消�
 
 不做压缩、不做序列化、不做多路复用、不做流控。前两者要选型（zstd? protobuf? 自有 TLV?），第三个是 HTTP/2 与 QUIC 的语义（一个连接上多个逻辑流，`Stream` 表达不了），第四个已经由写水位解决。`Codec` 只负责"消息边界"这一件事，因为只有它和 `Stream` 的契约强耦合。
 
+## 17.12 过滤器：字节级与消息级两层
+
+`Codec` 定边界，`filter` 变形内容。这一节记的是"为什么是两层、为什么顺序不可调、为什么 base64 不是配置项"。
+
+### 17.12.1 为什么必须分两层
+
+一个过滤器要回答两个问题：变换的输入是**字节**还是**消息**，以及"计数器"由谁维护。这两件事不是风格问题，是能否正确的问题：
+
+- AEAD 的 nonce 必须绑定一个双方**都能独立计数**的单元。字节级装饰器只见到任意切分的 chunk，同一个明文在不同分片下会算出不同 nonce，收发两侧永远对不上；即使凑巧对上，也没有完整性边界——攻击者可以静默截断尾部。所以 `MakeCipher` 挂在 `MessageFilter` 上：一条消息一个 nonce、一个 tag。
+- 记录分帧（SOCKS5 风格的长度+地址头）、混淆、字节计数这类变换天然以字节为单位，而且**必须**在分帧之下，因为帧头本身也要被变换。它们只能是 `StreamFilter`。
+
+于是两个基类，都实现完整接口，上层无感：
+
+- `filter::StreamFilter : Stream`：`Encode(src, out)` / `Decode(src, out)` / `Finish(out)`（尾部收尾，例如排空一个块密码的缓冲）。`Read` 把内层拿到的字节喂给 `Decode`，`Write`/`WriteV`/`WriteShared` 先 `Encode` 再转发；`Drain`/水位/`Shutdown`/`WaitClosed`/`Close` 全部转发。
+- `filter::MessageFilter : Codec`：`Encode(std::string_view) -> Result<std::string>` / `Decode(...)`，`ReadMessage` 从内层取一条、`Decode` 一次、最多交出一条；`WriteMessage` 先 `Encode` 再写内层。`max_wire_size()` 可覆写，用来把"解出来最多能有多大"告诉上层。
+
+### 17.12.2 装饰器顺序是线序的**相反**
+
+`MessageFilter::WriteMessageV` 的实现是"先 `Encode`、再交给 `inner_`"。也就是说：**装饰器越靠内（越贴近分帧），编码越晚发生**。想在线上先压缩再加密，链就得写成 `Compressor(Cipher(frame))`。
+
+第一版 `Build()` 写反了（先套 compressor 再套 cipher，得到 `Cipher(Compressor(frame))`，即"加密后压缩"），示例立刻把它暴露出来：2018 字节明文上线变成 **2080** 字节——压的是密文，不但没压小，还多了 tag 与帧头。改对之后同一份输入是 **90** 字节。这条教训现在有两个去处：`src/filter.cc` 的 `Build()` 里有注释，示例的字节数也被写进了测试断言（`< 500`，原来写 `< 2200`，宽松到能放过错误顺序）。
+
+顺序不可调的理由是攻击面，不是偏好：压缩密文零收益；加密"混了秘密与攻击者可控输入的压缩流"就是 CRIME/BREACH。所以 `Stack` 里没有 `order` 字段。
+
+### 17.12.3 逐消息压缩，而不是压缩流
+
+`MakeCompressor` 对**每条消息**独立 `deflate` 到 `Z_FINISH`。理由：
+
+- 没有 flush 策略要调（整套 `Z_SYNC_FLUSH`/`Z_PARTIAL_FLUSH` 的调参地狱消失），也没有"上一条消息卡在压缩器缓冲里"的队头延迟；
+- 有天然的、可执行的上限：`max_expansion`（默认 64 MiB）在 inflate 循环里边解边查，压缩炸弹不会先分配再判断；
+- 每条消息独立 → 丢一条不影响后面（对消息层来说本来就是独立单元）。
+
+代价是每条消息重发一次 zlib 头（2–6 字节）与被截断的字典，跨消息重复率高的协议（例如大量同构 JSON）压缩率不如流式。这是有意识的取舍：**正确性与可控性优先于压缩率**，需要跨消息字典时应该换算法（zstd 的 `ZSTD_CCtx` 复用），而不是把流式 deflate 塞进消息层。
+
+`window_bits` 直接暴露算法选择：`-15` raw deflate、`15` zlib、`31` gzip。三者线格式不同，选错了对方解不开——所以用枚举 `Compressor{kNone,kDeflate,kGzip,kZlib}` 而不是让用户传魔数。
+
+### 17.12.4 AEAD 的线格式：nonce 不上线路
+
+线格式就是 `ciphertext || tag(16)`，**不传 nonce**。nonce 由双方各自算：`nonce_prefix(4) || sequence(8, big-endian)`，`sequence` 是本地计数器，每成功加/解一条消息 +1。
+
+这么做的依据是：消息层跑在有序、可靠、连接内唯一的传输上（TCP/管道/TLS 之上），所以"第 n 条消息"这个概念收发两侧天然一致，12 字节 nonce 不必重复传输。代价是**顺序即状态**：一旦丢消息，计数器就会失步——这在本层语境下不成立（有序可靠），但把它挪到 UDP 上就不成立，所以 `MakeCipher` 只承诺消息级。
+
+失败即**中毒**：`EVP_DecryptFinal_ex` 失败时置 `poisoned_`，之后每次 `ReadMessage`/`WriteMessage` 直接返回 `UV_EPROTO`。并且 `AeadFilter::ReadMessage` 被重写成"中毒判定在读取之前"——否则"检测到攻击"会退化成"挂到超时"（这是第一版实现里的真 bug，测试用 5s 超时抓到）。
+
+### 17.12.5 base64 为什么不是 `Stack` 的字段
+
+base64 编码的是**载荷**，帧头仍然是二进制的。要端到端纯文本，必须同时换文本分帧（`MakeBase64(LineCodec::Create(stream))`）。把 base64 放成 `Stack.base64 = true` 就制造了一个"只在某些组合下才正确"的配置项——那是最坏的一种开关。所以它是一个工厂函数，位置由调用方在装饰顺序里显式表达。
+
+### 17.12.6 序列化的挂载点：`EncodeFilterFns`
+
+`MakeEncodeFilter(codec, {encode, decode}, &error)` 收一对 `std::function<Result<std::string>(std::string_view)>`。protobuf、JSON、TLV 都靠这一对函数接进来，库本身不引入任何序列化依赖、也不替用户选。这就是"库提供插槽、应用提供实现"的边界。
+
+### 17.12.7 模块化：默认 OFF，缺失是错误码
+
+`UVPP_FILTER_ZLIB` / `UVPP_FILTER_CRYPTO` 默认 OFF，因为它们是**可选依赖**：一个只做 TCP 服务端的项目不该被迫装 OpenSSL。`filter_deflate.cc` / `filter_crypto.cc` 都是单文件内 `#if` 实现 / `#else` 桩，永远参与编译，所以"没编译进来"表现为工厂返回 `UV_ENOTSUP`，而不是链接错误——业务代码可以用 `UVPP_HAS_ZLIB` / `UVPP_HAS_CRYPTO`（`PUBLIC` 定义）在编译期决定配置，`filter_pipeline` 示例的 `Config()` 就是这么写的：模块全关时自动退化成空栈，同一个示例照跑。
+
+### 17.12.8 FEC 为什么不在这里
+
+前向纠错（FEC）经常被念成"再加一个过滤器"，但它的作用单位**不是消息，是块与数据报**：
+
+- 编码器要吃掉 `k` 个符号才产出 `k+r` 个，输出条数与输入条数不是 1:1；解码器收到 1 个符号时可能产出 0 条消息，也可能一次吐出 `k` 条。`MessageFilter` 的"一条进、至多一条出"契约表达不了 N:M。
+- FEC 只在**会丢包的传输**上有意义。跑在 TCP/管道上时，下面的重传已经保证不丢，FEC 只是纯开销。
+- 恢复需要"块号 + 块内下标 + 本块的 k/r"这些信息，也就是一个**数据报头**；而 `Codec` 的头是给流用的。
+
+所以 FEC 属于数据报层（见 §17.13），不进 `filter` 链；两者可以并存，但不能互相嵌套。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
