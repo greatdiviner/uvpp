@@ -1238,6 +1238,28 @@ libuv 已经提供了 `uv_tcp_nodelay`、`uv_tcp_keepalive`、`uv_send_buffer_si
 
 在监听 socket 上设置 `no_delay`、keep-alive 调优、缓冲区，accept 出来的连接会继承——这是内核行为，不是 uvpp 的魔法。它把"每条连接都配一遍"降成"监听时配一次"，也就顺带避免了"某条路径忘了设 `TCP_NODELAY`"这类只在压测时才会暴露的问题。
 
+## 17.18 组播与接口枚举：路由在谁手里
+
+组播的失败几乎从不发生在"发不出去"，而是发生在"发到了一条不该走的网卡上"。一台机器有两块网卡（有线 + Wi-Fi，或物理网卡 + VPN 隧道）时，`IP_MULTICAST_IF` 和 `IP_ADD_MEMBERSHIP` 的默认选择是内核按路由表猜的，而内核的猜测在 VPN 场景下经常是错的。所以这一层不提供"一个方法搞定组播"，而是先让调用方能看见接口表。
+
+### 17.18.1 为什么按地址而不是按接口名
+
+`uv_udp_set_membership` 的第三个参数在 libuv 里是 `const char* interface_addr`：Linux 上它被解析成 `ip_mreq.imr_interface`（一个 IPv4 地址），也能接受接口名由内核再解析；Windows 上要求的是地址。接口名是"可变的命名"（`en0` → `en1`、`eth0` → `enp3s0`、Wi-Fi 从"Wi-Fi 2"变成"Wi-Fi 3"），地址是"稳定的标识"。因此 `InterfaceList` 的主键是地址，`NameFor()` 只是把地址翻译成名字的便利函数——给需要名字的 API（比如按名字绑定的 `SetMulticastInterface` 某些平台实现）用。
+
+### 17.18.2 快照，而不是监听
+
+`uv_interface_addresses` 没有对应的变更通知（`uv_fs_event` 都不覆盖，更不用说接口表）。假装"活视图"会诱使调用方缓存一个永远不刷新的选择：VPN 断开后往隧道地址发组播，全部静默丢弃。所以 API 的形状是明确的 `Refresh()`，且失败时**保留旧快照**——一次 `ENOMEM` 不该让调用方突然失去所有接口信息。
+
+`FindFor(peer)` 只做"地址 + 掩码"的前缀匹配，不查路由表：路由表能回答"下一跳是谁"，而这里要回答"这块网卡是否与对端同网段"，前缀匹配就是正确答案，且不需要打开 netlink/`GetIpForwardTable` 这些平台专用接口。
+
+### 17.18.3 入组与出方向是两套旋钮
+
+`JoinMulticastGroup` 控制**收**（内核把该组的报文交给这个 socket），`SetMulticastInterface` 控制**发**（报文从哪个网卡的源地址出去），`SetMulticastLoop` 控制**同机回环**（默认关闭，同机收发的自测必须打开）。三者独立，缺一个就会得到"发了收不到"或"只在本机通、跨机不通"。头注释把这三条写成了使用顺序（先 `Bind()` 再入组），因为成员关系挂在已绑定的 socket 上——绑完再改端口，入组的还是旧 socket。
+
+### 17.18.4 端口在 Endpoint 里但组播不用它
+
+`uv_udp_set_membership` 只接受地址，`Endpoint` 带端口。两种处理方式：拒绝带端口的输入（不友好，因为调用方通常手里就是一个 `Endpoint`），或者忽略端口（`239.255.0.1:9000` 入组，端口交给后面的 `Bind()`/`SendTo()`）。选后者，并在文档里说明——组播的"组"是地址，端口是会话。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
@@ -1253,4 +1275,4 @@ libuv 已经提供了 `uv_tcp_nodelay`、`uv_tcp_keepalive`、`uv_send_buffer_si
 | HTTP 路由 / 中间件 / cookie / 会话 | 应用策略，不是传输设施；进了库就变成"要么全用、要么绕过" |
 | WebSocket 扩展（`permessage-deflate`） | 扩展要跨消息保持压缩上下文，且 RSV 位的语义由扩展定义；层内只留"RSV 置位即错误"。需要压缩就套 `filter::MakeCompressor` |
 | `uv_tty` / `uv_fs_event` / `uv_replace_allocator` / `uv_backend_fd` | 平台语义差异大或与"库不该接管全局"冲突，见 §11 |
-| `uv_spawn` / `uv_os_*` / `uv_random` | 能力上完全可做，属于"下一批"而不是"不做"：它们不改变协程层形状，可以按需增量加（`uv_metrics` 已在 3.10 落地，见 §17.16.4） |
+| `uv_spawn` / `uv_os_*` / `uv_random` | 能力上完全可做，属于"下一批"而不是"不做"：它们不改变协程层形状，可以按需增量加（`uv_metrics` 已在 3.10 落地，见 §17.16.4；`uv_interface_addresses` 已在 3.12 落地，见 §17.18） |

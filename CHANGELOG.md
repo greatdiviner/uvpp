@@ -2,6 +2,32 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.12.0
+
+组播与接口枚举：补齐 UDP 的另一半，并给"该用哪块网卡"一个可编程答案。**无破坏性变化**（`Udp` 多三个方法；新增 `uvpp/interface.h`）。
+
+### 新增：`uvpp/interface.h`
+
+- `InterfaceAddress{name, internal, mac[6], address, netmask}`：每个**地址**一条，双栈接口出现两次（同名同 MAC，家族不同）。`family()`、`IsIpv6()`、`MacString()`（`"aa:bb:cc:dd:ee:ff"` 或 `"-"`）、`Contains(peer)`（地址 + 掩码做前缀匹配）。
+- `InterfaceList`：`Refresh()` 重读 `uv_interface_addresses`（失败时保留旧快照，不被一次瞬时错误清空）、`FindFirst(family, include_internal)`（没有可路由地址时回落到环回，而不是返回 `nullptr`）、`FindByName(name, family)`、`FindFor(peer)`（非 internal 优先、同族、子网命中）、`NameFor(peer)` 直接产出组播/绑定要用的接口名。
+- 快照语义：接口表变化没有回调，VPN 上下线、Wi-Fi 漫游后必须重新 `Refresh()`。这是一次显式读 OS 表，`uv_free_interface_addresses` 的内存不会逃出 `Refresh()`。
+
+### 新增：`Udp` 组播
+
+- `JoinMulticastGroup(group, interface_address = {})` / `LeaveMulticastGroup(...)`：`uv_udp_set_membership` 的两侧。`group` 走 `Endpoint`（端口被忽略，成员关系是按地址的），内部用 `uv_ip4_name`/`uv_ip6_name` 取裸地址，所以 `[ff02::1]:0` 这种写法不会把方括号传给内核。空接口地址 = 让内核挑（单网卡正确、多网卡不可靠）。
+- `SetMulticastInterface(interface_address)`：出方向的 `IP_MULTICAST_IF`，与入组的接口是两件事。
+- 约定写进头注释：**先 `Bind()` 再入组**（成员关系挂在绑定的 socket 上）；同机自收自发必须 `SetMulticastLoop(true)`。
+
+### 示例与测试
+
+- `examples/udp_multicast.cc`：打印本机接口表 + 在 `127.0.0.1` 上做一次本地域组播往返（`239.255.0.1`，不出主机，无需组播路由）。示例数 **24**。
+- `tests/test_interface.cc`（9 个用例）：快照必有环回、掩码与地址同族、MAC 格式、`FindByName` 命中环回、`FindFor` 对环回走回退、空/非法地址没有接口、`FindFirst` 的回落、组播入组退组、非组播地址与未知网卡被拒、空 group 报 `UV_EINVAL`、`SetMulticastInterface` 接受地址与空串、同机组播真实往返。合计 **261 个用例**。
+- 修掉 3.11.0 测试里一处对**临时 `optional`** 解引用（`*report.Status(...)` 传进断言辅助函数时临时量已销毁，ASan 报 `stack-use-after-scope`）：改为先取具名局部量。库本身无此问题，但这条坑写进了用例注释。
+
+### 文档
+
+- README 新增"组播与接口枚举"一节（三条实战约定：先 bind 再入组、loop/interface 是出方向、接口名会随改名失效）；能力表补 `InterfaceList` 行，`Udp` 行补组播方法。DESIGN 新增 §17.18。
+
 ## 3.11.0
 
 跨平台 socket 选项工具。**无破坏性变化**（新增 `uvpp/socket_options.h`；`Tcp`/`Udp` 各多一个 `SetOptions()`）。

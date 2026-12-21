@@ -73,6 +73,27 @@ class UVPP_API Udp : public Handle {
   int SetMulticastTtl(int ttl);
   int SetMulticastLoop(bool enable);
 
+  /// Joins |group| (239.x.x.x or ff00::/8 style; the port is ignored - membership
+  /// is per address). Call after `Bind()`: the kernel attaches the membership to
+  /// the bound socket, and a bind afterwards would move the socket to another
+  /// port while the membership stays. |interface_address| is a local address
+  /// ("192.168.1.10", "::1") or an interface name ("eth0"); empty means "let the
+  /// kernel pick", which is right for a single-homed host and wrong on a box with
+  /// several NICs - use `InterfaceList::NameFor()` to pick deliberately.
+  ///
+  /// Returns 0, UV_EINVAL for a bad address, or the OS error (UV_ENODEV when the
+  /// interface has no IPv4/IPv6 membership support, UV_ENOPROTOOPT when the group
+  /// is not multicast, UV_EADDRINUSE for a duplicate join).
+  int JoinMulticastGroup(const Endpoint& group, const std::string& interface_address = {});
+  /// Leaves a group joined with the same pair. Not an error to leave twice on
+  /// most kernels, but the returned code is the OS's, so check it if it matters.
+  int LeaveMulticastGroup(const Endpoint& group, const std::string& interface_address = {});
+
+  /// Default interface for *outgoing* multicast (IP_MULTICAST_IF). Unlike the
+  /// membership call this takes the address the packets leave from; on a host
+  /// with one NIC it is a no-op, with two it decides which way the traffic goes.
+  int SetMulticastInterface(const std::string& interface_address);
+
   /// Kernel socket buffer (SO_SNDBUF / SO_RCVBUF), *not* the uvpp receive buffer
   /// above. |bytes| == 0 asks the OS for its default. Datagram sockets silently
   /// drop what does not fit, so this is the one to grow for bursts.

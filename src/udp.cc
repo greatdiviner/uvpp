@@ -279,6 +279,73 @@ int Udp::SetMulticastLoop(bool enable) {
   return uv_udp_set_multicast_loop(&core->udp, enable ? 1 : 0);
 }
 
+namespace {
+
+/// "239.255.0.1" / "ff02::1": uv_udp_set_membership wants a bare address, while
+/// Endpoint::ToString() carries a port and brackets IPv6.
+int NumericHost(const Endpoint& endpoint, std::string* out) {
+  if (!endpoint.valid()) {
+    return UV_EINVAL;
+  }
+  char buffer[64];
+  int rc = UV_EINVAL;
+  if (endpoint.family() == AF_INET) {
+    sockaddr_in in{};
+    std::memcpy(&in, endpoint.raw(), sizeof(in));
+    rc = uv_ip4_name(&in, buffer, sizeof(buffer));
+  } else if (endpoint.family() == AF_INET6) {
+    sockaddr_in6 in6{};
+    std::memcpy(&in6, endpoint.raw(), sizeof(in6));
+    rc = uv_ip6_name(&in6, buffer, sizeof(buffer));
+  }
+  if (rc != 0) {
+    return rc;
+  }
+  out->assign(buffer);
+  return 0;
+}
+
+}  // namespace
+
+int Udp::JoinMulticastGroup(const Endpoint& group, const std::string& interface_address) {
+  auto* core = core_as<UdpCore>();
+  if (core == nullptr) {
+    return UV_EBADF;
+  }
+  std::string address;
+  const int rc = NumericHost(group, &address);
+  if (rc != 0) {
+    return rc;
+  }
+  return uv_udp_set_membership(&core->udp, address.c_str(),
+                               interface_address.empty() ? nullptr : interface_address.c_str(),
+                               UV_JOIN_GROUP);
+}
+
+int Udp::LeaveMulticastGroup(const Endpoint& group, const std::string& interface_address) {
+  auto* core = core_as<UdpCore>();
+  if (core == nullptr) {
+    return UV_EBADF;
+  }
+  std::string address;
+  const int rc = NumericHost(group, &address);
+  if (rc != 0) {
+    return rc;
+  }
+  return uv_udp_set_membership(&core->udp, address.c_str(),
+                               interface_address.empty() ? nullptr : interface_address.c_str(),
+                               UV_LEAVE_GROUP);
+}
+
+int Udp::SetMulticastInterface(const std::string& interface_address) {
+  auto* core = core_as<UdpCore>();
+  if (core == nullptr) {
+    return UV_EBADF;
+  }
+  return uv_udp_set_multicast_interface(
+      &core->udp, interface_address.empty() ? nullptr : interface_address.c_str());
+}
+
 int Udp::SetKernelSendBufferSize(std::size_t bytes) {
   auto* core = core_as<UdpCore>();
   if (core == nullptr) {
