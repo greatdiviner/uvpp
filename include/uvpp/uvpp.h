@@ -19,6 +19,7 @@
 #include <uvpp/loop.h>
 #include <uvpp/loop_thread.h>
 #include <uvpp/mock_stream.h>
+#include <uvpp/fec.h>
 #include <uvpp/filter.h>
 #include <uvpp/phases.h>
 #include <uvpp/pipe.h>

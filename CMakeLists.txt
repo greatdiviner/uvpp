@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.7.0
+  VERSION 3.8.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -76,6 +76,9 @@ option(UVPP_DNS_NATIVE_ASYNC
   "Use the platform's own asynchronous resolver (GetAddrInfoExW / CFHost) instead of libuv's thread pool"
   ON)
 option(UVPP_FS "Build the asynchronous filesystem module (uvpp::Fs)" ON)
+option(UVPP_FEC
+  "Build the forward error correction module (uvpp::fec); no dependencies, only GF(256)"
+  ON)
 option(UVPP_TLS
   "Build the TLS transport (uvpp::TlsStream); needs OpenSSL 3, the only external dependency"
   OFF)
@@ -168,6 +171,13 @@ function(uvpp_require_libuv_version)
                  "(floor ${UVPP_LIBUV_MIN_VERSION})")
 endfunction()
 
+# A shared uvpp needs a position independent libuv, and libuv's own build leaves PIC
+# off for its static default. Setting it here (before libuv is added) makes every
+# target below inherit it, including the vendored/fetched one.
+if(UVPP_BUILD_SHARED)
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
+
 if(UVPP_LIBUV_PROVIDER STREQUAL "system")
   find_package(libuv REQUIRED)
   set(UVPP_LIBUV_TARGET "libuv::libuv")
@@ -242,6 +252,13 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/work.cc)
 
 add_library(uvpp::uvpp ALIAS uvpp)
+
+# Forward error correction: pure arithmetic over GF(256), no dependency, so it is
+# on by default - but it is still one switch away from leaving the build entirely.
+if(UVPP_FEC)
+  target_sources(uvpp PRIVATE src/fec.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_FEC=1)
+endif()
 
 # Asynchronous DNS: one platform translation unit per build. The Apple one is a
 # CFNetwork translation unit, the Windows one needs ws2tcpip.h and the thread
@@ -410,6 +427,9 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_FS)
     target_sources(uvpp_tests PRIVATE tests/test_fs.cc)
   endif()
+  if(UVPP_FEC)
+    target_sources(uvpp_tests PRIVATE tests/test_fec.cc)
+  endif()
   if(UVPP_TLS)
     target_sources(uvpp_tests PRIVATE tests/test_tls.cc)
   endif()
@@ -438,6 +458,9 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   endif()
   if(UVPP_TLS)
     list(APPEND _uvpp_examples tls_echo)
+  endif()
+  if(UVPP_FEC)
+    list(APPEND _uvpp_examples fec_lossy_link)
   endif()
   foreach(example ${_uvpp_examples})
     add_executable(uvpp_example_${example} examples/${example}.cc)

@@ -2,6 +2,24 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.8.0
+
+前向纠错：块码 + 擦除解码 + 自适应参数。**无破坏性变化**（新增 `uvpp/fec.h`，零依赖，默认 ON）。
+
+### 新增：`uvpp/fec.h`（`-DUVPP_FEC=ON`，默认开）
+
+- `fec::Sender`：字节流进、数据报出。`Add(payload)` 追加字节并返回"现在该发的符号"（块填满时一次给出 `k + r` 个），`Flush()` 提前收尾半块（尾部补零，`payload_length` 保证补的零不进字节流），`SetConfig()` 从下一块生效，`stats()` 给账目。
+- `fec::Receiver`：数据报进、**连续**字节出。`Put(symbol)` 每次返回"流的下一段"（可能为空），`SkipTo(block)` 是应用自己的抖动预算（库不发明超时），`Expect(block)` 钉住流的起点（乱序链路上必须显式声明），`next_block()` / `stats()`。
+- 码字：`fec::Scheme::{kXor, kReedSolomon}`。RS 用系统 Cauchy 构造（`C[i][j] = 1/(x_i ^ y_j)`，任意 `k` 行非奇异），**擦除解码**——每个符号带 `(block, index)`，所以缺哪个下标是已知量，解码退化成求逆 `k × k` 矩阵，不需要 Berlekamp-Massey / Forney。`kXor` 是 `r = 1` 的退化特例，一个 XOR 救一个丢包。
+- 线格式：16 字节自描述头（magic/version/scheme/k/r/index/block/symbol_size/payload_length），每个符号自带 k/r/scheme/symbol_size，所以参数中途可改、接收端自动跟随；非法符号 `UV_EPROTO`，超大 `UV_EMSGSIZE`。
+- 内存有界：`max_buffered_blocks` 同时约束"未解出的块"和"解出但前面有洞的块"，超限时放弃最老的洞并在下一个 `Output` 里报 `lost_blocks` / `lost_symbols`。
+- 自适应：`LossEstimator`（按块计数的 EWMA）、`BlockLossProbability(k, r, p)`（二项尾，导出供测试）、`Policy`（目标残损率 / 迟滞 / 开销上限）、`Recommend` / `RecommendedConfig`（对 `(k, r)` 穷举，取满足目标的最小开销；当前参数带迟滞折扣参与竞争，不抖）。**纯函数，闭环由应用驱动**——库看不见网络，也不猜。
+
+### 测试与示例
+
+- 新增 `tests/test_fec.cc`（19 个用例，总计 **194 个用例**）：配置与符号校验、`k=4,r=2` 的全部 21 种单/双擦除、XOR 只救一个、`k=2/10/32/64` 的实块、任意分片切分、半块 `Flush` 的尾部、重复符号、丢块即报洞、内存上限跳洞、参数中途变更、`Expect` 钉住起点、发送/接收账目、二项尾概率、策略随丢包单调、迟滞不抖、开销预算、EWMA 估计（含整块全丢与非法计数）。
+- 新示例 `examples/fec_lossy_link.cc`：四条相位（0% / 3% / 20% / 回到 0%）的丢包+重复+乱序链路，`r` 跟着实测丢包率调整，逐段校验字节内容；顺带演示"洞要由应用按 `SkipTo` 放弃"。
+
 ## 3.7.0
 
 过滤器层：可插拔的变换链。**无破坏性变化**（新增 `uvpp/filter.h`，两个可选模块默认 OFF）。
