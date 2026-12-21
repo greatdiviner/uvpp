@@ -1260,6 +1260,28 @@ libuv 已经提供了 `uv_tcp_nodelay`、`uv_tcp_keepalive`、`uv_send_buffer_si
 
 `uv_udp_set_membership` 只接受地址，`Endpoint` 带端口。两种处理方式：拒绝带端口的输入（不友好，因为调用方通常手里就是一个 `Endpoint`），或者忽略端口（`239.255.0.1:9000` 入组，端口交给后面的 `Bind()`/`SendTo()`）。选后者，并在文档里说明——组播的"组"是地址，端口是会话。
 
+## 17.19 主机事实与 sanitizer 开关
+
+### 17.19.1 为什么这部分是自由函数而不是 `Os` 对象
+
+`uv_os_*` 没有生命周期，也没有事件：进程的 hostname、home、tmpdir、cwd、环境变量、CPU 计数都是"读一次就完"的查询。做成单例会引入不必要的全局状态与析构顺序问题（尤其 `Chdir` 会改进程状态）；做成 `Loop` 的成员则错误地暗示它们属于某个事件循环。自由函数 + 出参，答案最直白。
+
+出参只在成功时写：调用方可以放心把"上一次的好值"留在变量里，`if (GetEnv("REGION", &region) == UV_ENOENT) region = "default";` 这种写法才成立。
+
+### 17.19.2 `(buffer, size)` 家族的统一重试
+
+`uv_os_gethostname` / `homedir` / `tmpdir` / `exepath` / `cwd` / `getenv` 六个 API 形状相同、返回 `UV_ENOBUFS` 时把所需容量写回 `size`。与其抄六遍增长循环（每遍都可能忘记 `+1` 放 NUL），不如一个模板 `GetString(fn, out)`：起 256 字节，`UV_ENOBUFS` 时按报告值重分配，成功后按 `strlen` 截断——因为平台对"size 是否含 NUL"的约定并不一致，只信终止符。
+
+### 17.19.3 `AvailableParallelism` 与 `CpuInfo().size()` 不是一回事
+
+容器里两者会给出不同答案：`uv_cpu_info` 报宿主机的逐核信息（96 个），`uv_available_parallelism` 按 cgroup 配额与亲和性收敛（2 个）。前者适合写日志（"我在什么机器上"），后者适合做决策（"开几个 loop"）。库不能替调用方选，但必须把两者都摆出来，并在文档里指认哪个用于容量规划——否则默认会用错那个更好拿的。
+
+### 17.19.4 sanitizer 必须是全局编译选项
+
+`UVPP_SANITIZE` 在 `add_subdirectory(libuv)` 与任何 `add_library` 之前设置 `add_compile_options`/`add_link_options`。理由：ASan 的 interceptor 只有在链接期同样带 `-fsanitize=address` 时才生效，而 malloc/free 的配对检查依赖"每一处分配都在插桩代码里发起"。只给 uvpp 加、漏掉 libuv 或测试主程序，会得到"跑得起来、什么也不报"的假绿。
+
+MSVC 只支持 ASan 且需要 `/Zi`，`UVPP_SANITIZE` 因此对 MSVC 只接受 `address`，其他取值在 configure 期直接失败——比生成一个静默失效的构建好。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
@@ -1275,4 +1297,4 @@ libuv 已经提供了 `uv_tcp_nodelay`、`uv_tcp_keepalive`、`uv_send_buffer_si
 | HTTP 路由 / 中间件 / cookie / 会话 | 应用策略，不是传输设施；进了库就变成"要么全用、要么绕过" |
 | WebSocket 扩展（`permessage-deflate`） | 扩展要跨消息保持压缩上下文，且 RSV 位的语义由扩展定义；层内只留"RSV 置位即错误"。需要压缩就套 `filter::MakeCompressor` |
 | `uv_tty` / `uv_fs_event` / `uv_replace_allocator` / `uv_backend_fd` | 平台语义差异大或与"库不该接管全局"冲突，见 §11 |
-| `uv_spawn` / `uv_os_*` / `uv_random` | 能力上完全可做，属于"下一批"而不是"不做"：它们不改变协程层形状，可以按需增量加（`uv_metrics` 已在 3.10 落地，见 §17.16.4；`uv_interface_addresses` 已在 3.12 落地，见 §17.18） |
+| `uv_spawn` / `uv_random` | 能力上完全可做，属于"下一批"而不是"不做"：它们不改变协程层形状，可以按需增量加（`uv_metrics` 已在 3.10 落地，见 §17.16.4；`uv_interface_addresses` 已在 3.12 落地，见 §17.18；`uv_os_*` 已在 3.13 落地，见 §17.19） |

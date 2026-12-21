@@ -2,6 +2,30 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.13.0
+
+主机事实 + 一个 sanitizer 开关。**无破坏性变化**（新增 `uvpp/os.h`）。
+
+### 新增：`uvpp/os.h`
+
+纯查询，无句柄、无 loop、任意线程：`Hostname`、`Homedir`、`Tmpdir`、`ExePath`、`Cwd`、`Chdir`、`GetEnv`/`SetEnv`/`UnsetEnv`/`Environment`、`GetUname`（`Uname{sysname, release, version, machine}`）、`AvailableParallelism`、`CpuInfo`（`Cpu{model, speed_mhz, times{user,nice,sys,idle,irq}}`）、`Uptime`、`LoadAvg`、`ResidentSetMemory`、`Pid`、`Ppid`。
+
+三条语义：
+
+- **字符串出参只在成功时写**：失败不会留下半填的值；libuv 的 `(buffer, size)` 家族统一走一个 `UV_ENOBUFS` 重试循环（起点 256 字节），长度按 NUL 终止符取，不信任平台间不一致的计数。
+- **`GetEnv` 未设置返回 `UV_ENOENT`**，与"设成空串"区分开。
+- **`AvailableParallelism()` 是容量决策的正确来源**：`uv_available_parallelism`（≥1.44）尊重 cgroup 配额与亲和性；`UVPP_LIBUV_MIN_VERSION` 仍是 1.41，所以老 libuv 回落到 `uv_cpu_info` 的逻辑核数。
+
+### 新增：`UVPP_SANITIZE`
+
+`-DUVPP_SANITIZE=address,undefined`（MSVC 只接受 `address`，其他取值直接 `FATAL_ERROR`）在创建任何 target 之前 `add_compile_options`/`add_link_options`，因此库、测试、示例、vendored libuv **全部插桩**——只插一半的构型恰好会漏掉它要抓的 bug。配 `-fno-omit-frame-pointer -g`。这一步把之前手工拼的 sanitizer 命令固化成一条。
+
+### 示例与测试
+
+- `examples/os_info.cc`：打印主机名、内核、pid、路径、可用核数、CPU 型号与 idle、uptime/loadavg/rss、环境变量数。示例数 **25**。
+- `tests/test_os.cc`（9 个用例，含 `Chdir` 往返后必须复原进程目录、环境变量"未设置 vs 空值"、`AvailableParallelism <= CpuInfo().size()`、空指针一律 `UV_EINVAL`）。合计 **270 个用例**。
+- 顺带修掉两处命名冲突：`uv_exepath`（不是 `uv_os_exepath`）；`Uname` 结构与同名函数不能共存于一个命名空间，函数定名 `GetUname`。
+
 ## 3.12.0
 
 组播与接口枚举：补齐 UDP 的另一半，并给"该用哪块网卡"一个可编程答案。**无破坏性变化**（`Udp` 多三个方法；新增 `uvpp/interface.h`）。

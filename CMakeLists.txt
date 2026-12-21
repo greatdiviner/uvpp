@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.12.0
+  VERSION 3.13.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -9,6 +9,29 @@ project(uvpp
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 
 include(GNUInstallDirs)
+
+# One switch for the sanitizer builds CI and local debugging need, so nobody has to
+# remember the flag spelling per compiler. Accepts a comma separated list:
+#   -DUVPP_SANITIZE=address,undefined   (GCC/Clang)  -> -fsanitize=...
+#   -DUVPP_SANITIZE=address             (MSVC)       -> /fsanitize=address
+# Applied with add_compile_options()/add_link_options() *before* any target is
+# created, so the library, the tests, the examples and the vendored libuv are all
+# instrumented: a partially instrumented build hides exactly the bugs it exists to
+# find.
+set(UVPP_SANITIZE "" CACHE STRING "Sanitizers to enable (e.g. address,undefined or thread)")
+if(UVPP_SANITIZE)
+  if(MSVC)
+    if(NOT UVPP_SANITIZE MATCHES "^address$")
+      message(FATAL_ERROR "MSVC only supports UVPP_SANITIZE=address")
+    endif()
+    add_compile_options(/fsanitize=address /Zi)
+    add_link_options(/DEBUG)
+  else()
+    add_compile_options(-fsanitize=${UVPP_SANITIZE} -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=${UVPP_SANITIZE})
+  endif()
+  message(STATUS "uvpp: sanitizers enabled (${UVPP_SANITIZE})")
+endif()
 
 # ---------------------------------------------------------------------------
 # Apple deployment targets
@@ -239,6 +262,7 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/signal.cc
   src/socket_options.cc
   src/interface.cc
+  src/os.cc
   src/buffer.cc
   src/stream.cc
   src/service.cc
@@ -452,7 +476,8 @@ if(UVPP_BUILD_TESTS)
     tests/test_filter.cc
     tests/test_loop_pool.cc
     tests/test_socket_options.cc
-    tests/test_interface.cc)
+    tests/test_interface.cc
+    tests/test_os.cc)
   if(UVPP_FS)
     target_sources(uvpp_tests PRIVATE tests/test_fs.cc)
   endif()
@@ -481,7 +506,7 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   set(_uvpp_examples basic_timer async_pingpong poll_readiness signal_watch work_pool
                       tcp_echo udp_echo pipe_echo coro_echo coro_signal stream_echo
                       stream_backpressure service_shutdown dialer_happy_eyeballs
-                      codec_framing filter_pipeline pool_server udp_multicast)
+                      codec_framing filter_pipeline pool_server udp_multicast os_info)
   if(UVPP_DNS)
     list(APPEND _uvpp_examples dns_resolve)
   endif()
