@@ -131,6 +131,22 @@ int Tcp::Bind(const Endpoint& local) {
   return uv_tcp_bind(&core->tcp, local.raw(), 0);
 }
 
+int Tcp::Bind(const Endpoint& local, unsigned flags) {
+  auto* core = core_as<TcpCore>();
+  if (core == nullptr) {
+    return UV_EBADF;
+  }
+  if (!local.valid()) {
+    return UV_EINVAL;
+  }
+#if UV_VERSION_HEX < ((1 << 16) | (49 << 8))
+  if ((flags & 2u) != 0) {  // UV_TCP_REUSEPORT did not exist before 1.49
+    return UV_ENOTSUP;
+  }
+#endif
+  return uv_tcp_bind(&core->tcp, local.raw(), flags);
+}
+
 int Tcp::Listen(int backlog, ConnectionCallback on_connection) {
   auto* core = core_as<TcpCore>();
   if (core == nullptr) {

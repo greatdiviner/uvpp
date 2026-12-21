@@ -18,6 +18,7 @@
 #include <uvpp/handle.h>
 #include <uvpp/loop.h>
 #include <uvpp/loop_thread.h>
+#include <uvpp/loop_pool.h>
 #include <uvpp/mock_stream.h>
 #include <uvpp/fec.h>
 #include <uvpp/http.h>

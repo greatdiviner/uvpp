@@ -278,6 +278,14 @@ Loop::Loop(Options options, int* error) : impl_(new Impl(std::move(options))) {
   }
   impl.loop_initialized = true;
 
+#if UV_VERSION_HEX >= ((1 << 16) | (45 << 8))
+  if (impl.options.metrics_idle_time) {
+    // Best effort: an older kernel/libuv combination may refuse it, and losing
+    // the idle counter is not a reason to fail creating a loop.
+    uv_loop_configure(&impl.loop, UV_METRICS_IDLE_TIME);
+  }
+#endif
+
   rc = uv_async_init(&impl.loop, &impl.wakeup, &Loop::OnWakeup);
   if (rc < 0) {
     uv_loop_close(&impl.loop);
@@ -665,6 +673,29 @@ void Loop::UnregisterCoroutine(void* frame) noexcept {
 uv_loop_t* Loop::raw() noexcept { return &impl_->loop; }
 
 const uv_loop_t* Loop::raw() const noexcept { return &impl_->loop; }
+
+int Loop::GetMetrics(Metrics* out) noexcept {
+  if (out == nullptr) {
+    return UV_EINVAL;
+  }
+#if UV_VERSION_HEX >= ((1 << 16) | (45 << 8))
+  uv_metrics_t metrics{};
+  const int rc = uv_metrics_info(&impl_->loop, &metrics);
+  if (rc < 0) {
+    return rc;
+  }
+  out->loop_count = metrics.loop_count;
+  out->events = metrics.events;
+  out->events_waiting = metrics.events_waiting;
+  out->idle_time_ns = impl_->options.metrics_idle_time
+                          ? static_cast<std::uint64_t>(uv_metrics_idle_time(&impl_->loop))
+                          : 0;
+  return 0;
+#else
+  (void)out;
+  return UV_ENOTSUP;
+#endif
+}
 
 void Loop::UpdateTime() { uv_update_time(&impl_->loop); }
 

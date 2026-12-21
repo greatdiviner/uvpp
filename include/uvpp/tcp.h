@@ -62,6 +62,19 @@ class UVPP_API Tcp : public Handle {
 
   /// Binds to |local|; port 0 asks the OS for an ephemeral port (see Local()).
   int Bind(const Endpoint& local);
+
+  /// Same, with libuv bind flags:
+  ///
+  ///  * `UV_TCP_IPV6ONLY` - an IPv6 socket that does not also grab the v4 address.
+  ///  * `UV_TCP_REUSEPORT` (libuv 1.49+, POSIX) - several sockets may bind the
+  ///    same address:port and the **kernel** spreads incoming connections across
+  ///    them. This is what lets N loops (or N processes) accept on one port with
+  ///    no user-space dispatcher: pair it with `uvpp::LoopPool`, one listener per
+  ///    worker. Windows has no SO_REUSEPORT: libuv rejects the bind there, while
+  ///    Linux accepts the bind and only refuses the **listen** when a socket
+  ///    without the flag tries to join the group - so check both returns and fall
+  ///    back to a single accepting loop when either says no.
+  int Bind(const Endpoint& local, unsigned flags);
   /// Starts accepting. uv_listen() only becomes effective after Bind().
   int Listen(int backlog, ConnectionCallback on_connection);
 

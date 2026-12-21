@@ -1170,6 +1170,43 @@ WebSocket 的握手是 HTTP，而 HTTP 层可能已经把帧字节读进自己�
 
 不做扩展协商（`permessage-deflate` 需要跨消息保持压缩上下文，是"状态机套状态机"；要压缩就在握手之后套 `filter::MakeCompressor`）；不做客户端 ping 超时/重连策略（那是会话管理，属于应用或更上层的 `ws` 客户端封装）；不做 subprotocol 协商的服务端选择（`HandshakeOptions::subprotocol` 只在请求里声明；选哪个是业务）；不做 HTTP/2 的 WebSocket 引导（RFC 8441，依赖 H2）。
 
+## 17.16 多 loop：池化、内核分发与可观测性
+
+单线程事件循环的性能上限是"一个核"。要吃掉多核，唯一合法的做法是多个 loop —— libuv 的句柄、回调和 `uv_run` 都不是线程安全的，没有第二条路。
+
+### 17.16.1 池只负责分配，不负责调度
+
+`LoopPool` 是 `LoopThread × N` 加一个原子游标：`Next()` 轮转、`Post()` 落到 `Next()`、`RunInLoopSync(i, ...)`/`MakeOn<T>(i, ...)` 指到具体 worker。没有"最小负载 worker"这类选择——池子不知道一个 task 要跑多久，假装知道只会把一把锁塞进热路径，然后做出一个比轮转更差的决定。
+
+### 17.16.2 两种拓扑，库不替你选
+
+- **零共享**（默认，配 TCP）：每个 worker 自己 `Bind(UV_TCP_REUSEPORT)` + `Listen` + `Serve`。连接从内核进来就已经在某个 worker 的 loop 上，句柄永不跨 loop，会话表、缓冲、metrics 全部按 worker 独立，所以没有锁也没有原子竞争。
+- **卸载**：一个接收 loop，把阻塞或 CPU 活 `Post()` 给其他 worker。数据只有值语义的拷贝，同样零共享。
+
+"把这条连接迁到空闲 worker"不在选项里：`uv_tcp_t` 属于创建它的 loop，迁移等于重造 socket（`uv_tcp_open` 接管 fd），那是"接收线程 + 传递 fd"的架构，不是池的属性。硬把它做成 API 会得到一个到处是隐藏边界的池。
+
+### 17.16.3 为什么是 `SO_REUSEPORT` 而不是用户态分发
+
+用户态分发（一个 accept 线程 + 队列）要额外一次唤醒、一次跨线程交接，还要自己实现负载判断与队列上限；`SO_REUSEPORT` 让内核在 `bind` 时就把 socket 编成一组，新连接按 4 元组哈希落到其中一个，全程没有用户态队列。代价是**不能挑**：落在哪个 worker 由哈希决定，某个 worker 稍忙也换不过去。对"连接生命周期长、每连接成本相近"的服务，这个代价可以忽略；对"请求极短且耗时差异大"的形态，就该换成分片（按 key 路由）而不是指望池子。
+
+平台差异必须在返回值里体现：Windows 没有 `SO_REUSEPORT`，libuv 直接拒绝带 `UV_TCP_REUSEPORT` 的 `uv_tcp_bind`；Linux 上"没带 flag 的 socket 想挤进这个组"的报错点可能落在 `bind` 也可能落在 `listen`（本机实测是 `listen`）。所以文档和用例都只保证一件事：**三处返回里必有一处说不**，调用方据此退回单 loop 接收。
+
+### 17.16.4 观测：`uv_metrics_info` 的正确读法
+
+`Loop::GetMetrics()` 暴露 `loop_count`（迭代次数）、`events`（累计回调数）、`events_waiting`（此刻待处理）、`idle_time_ns`（阻塞在 backend 的时间，需 `Options::metrics_idle_time` 打开 `UV_METRICS_IDLE_TIME`，代价是每次迭代多一次取时）。
+
+判定方式：
+
+- `loop_count` 涨、`events` 不涨 → 空转（有人在 `RunNoWait()` 轮询，或有句柄一直就绪但回调什么都不做）。
+- `events_waiting` 大涨而 `events` 停滞 → 单个回调把 loop 拖住了，任务在排队而不是内核没数据。
+- `idle_time_ns` 占比高 → loop 在等 I/O，瓶颈在网络或对端，不在 CPU。
+
+`GetMetrics()` 从别的线程读会与 libuv 自身更新计数竞争，所以 `LoopPool::Metrics()` 是**在每个 worker 自己的线程上**读的（`RunInLoopSync`），这也是它比直接遍历 `uv_loop_t` 更可靠的原因。
+
+### 17.16.5 `IsRunning()` 的语义陷阱
+
+"这个 loop 正在 `uv_run()` 里"是一个**调度状态**，`Start()` 返回后立刻查询必然时真时假。池的 `IsRunning()` 因此定义为"worker 已启动且尚未 Join"，`Loop::IsRunning()` 保留原语义（它本来就用于"从回调里判断自己是否在跑"）。把这两件事混成一个 API，测试会变成碰运气，用户会在生产里看到一个会自己变的值。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
@@ -1178,10 +1215,11 @@ WebSocket 的握手是 HTTP，而 HTTP 层可能已经把帧字节读进自己�
 | 基于 libuv 的共享内存日志库 | 那是日志管道（共享内存布局 + 消费端 + 落盘 + 轮转 + 崩溃恢复），libuv 只能提供"谁来定时 flush"。把它塞进事件循环库，会让"库的职责"从"把 libuv 变成 C++"变成"造一个日志系统" |
 | `select` | 见 §16.6 |
 | 常驻 `StreamReader` / `WriteAll(span)` 零拷贝 | 前者制造第二个"谁拥有缓冲"的生命周期问题（`Read()` + `ReadExactly`/`ReadUntil` 的残留缓冲已覆盖分帧）；后者要么多一次拷贝，要么要求调用方保证缓冲活到写完，等 `Buffer`/写请求池落地再谈 |
-| M:N 调度器 | 协程帧与句柄、loop、线程强绑定；`uv_*` 不支持跨 loop 迁移，包一层也变不出来 |
+| M:N 调度器 | 协程帧与句柄、loop、线程强绑定；`uv_*` 不支持跨 loop 迁移，包一层也变不出来。`LoopPool` 给的是 N 个**独立** loop（多进程/多线程各自为战），不是"把协程在 loop 之间搬" |
+| 池内工作窃取 / 连接迁移 | 见 §17.16.2：`uv_tcp_t` 属于创建它的 loop，迁移等于重造 socket；要让连接跟着负载走，正确答案是"分片路由"或"接收线程传 fd"，不是池 |
 | QUIC / HTTP3 | 见 §17.10.8：多路复用、连接迁移、0-RTT 都不是 `Stream` 装饰器能表达的语义，libuv 只给 UDP 数据报 |
 | HTTP/2 | 二进制分帧 + 连接级流控 + HPACK 动态表，逐连接状态机（不是逐消息变换）。它要的是一个"多路复用传输"，与 `Stream` 的"一条流 = 一条连接"模型冲突；真要做得先有 §17.10.8 那套多路复用层 |
 | HTTP 路由 / 中间件 / cookie / 会话 | 应用策略，不是传输设施；进了库就变成"要么全用、要么绕过" |
 | WebSocket 扩展（`permessage-deflate`） | 扩展要跨消息保持压缩上下文，且 RSV 位的语义由扩展定义；层内只留"RSV 置位即错误"。需要压缩就套 `filter::MakeCompressor` |
 | `uv_tty` / `uv_fs_event` / `uv_replace_allocator` / `uv_backend_fd` | 平台语义差异大或与"库不该接管全局"冲突，见 §11 |
-| `uv_spawn` / `uv_os_*` / `uv_random` / `uv_metrics` | 能力上完全可做，属于"下一批"而不是"不做"：它们不改变协程层形状，可以按需增量加 |
+| `uv_spawn` / `uv_os_*` / `uv_random` | 能力上完全可做，属于"下一批"而不是"不做"：它们不改变协程层形状，可以按需增量加（`uv_metrics` 已在 3.10 落地，见 §17.16.4） |

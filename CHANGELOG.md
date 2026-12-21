@@ -2,6 +2,37 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.10.0
+
+多 loop：池化、内核分发与可观测性。**无破坏性变化**（新增 `uvpp/loop_pool.h` 与两个可选参数；`Tcp::Bind` 多了一个带 flags 的重载，旧签名保留）。
+
+### 新增：`uvpp/loop_pool.h`
+
+- `LoopPool`：N 个 `LoopThread` 的宿主。`Options{workers=0(=hardware_concurrency), name_prefix, loop, metrics_idle_time}`，`Create()` 只分配、`Start()` 才起线程；`Start()` 失败会把先起来的 worker 停掉，不留半活状态。
+- 寻址：`size()` / `At(i)` / `Next()`（原子轮转，线程安全）/ `IndexOfCurrentThread()`（任务判断自己落在哪个 worker，`size()` 表示"不是本池 worker"）。
+- 派发：`Post()`（落到 `Next()`）、`RunInLoop(i, ...)`、`RunInLoopSync(i, ...)`、`template MakeOn<T>(i, args...)`（在指定 worker 上建句柄）。
+- 观测：`Metrics(bool* ok)` 返回每个 worker 的 `Loop::Metrics`，**在各自 worker 线程上读取**；`TotalMetrics()` 求和；`ForEach(fn)` 遍历。
+- 生命周期：`Stop()`/`Join()` 幂等，析构即停止并 join；`IsRunning()` 的语义是"worker 已启动且未 Join"，不是"此刻都在 `uv_run()` 里"（后者是调度状态，启动后立刻查询必然时真时假）。
+- 不做：工作窃取、连接迁移、最小负载路由。`uv_tcp_t` 属于创建它的 loop，迁移等于重造 socket；池只分配，不假装调度。
+
+### 新增：`Loop::GetMetrics` 与 `Loop::Options::metrics_idle_time`
+
+- `Loop::Metrics{loop_count, events, events_waiting, idle_time_ns}`，来自 `uv_metrics_info`（libuv 1.45+，更老的版本返回 `UV_ENOTSUP`）。
+- `idle_time_ns` 需要 `Options::metrics_idle_time = true`（`uv_loop_configure(UV_METRICS_IDLE_TIME)`）：每次迭代多一次取时，所以默认关闭；没开时该字段恒为 0，不是"没空闲过"。
+- 读法：`loop_count` 涨而 `events` 不涨 = 空转；`events_waiting` 涨而 `events` 停滞 = 单个回调把 loop 拖住；`idle_time_ns` 占比高 = 在等 I/O。跨线程读会与 libuv 的计数更新竞争，跑着的时候请在 loop 线程读。
+
+### 新增：`Tcp::Bind(const Endpoint&, unsigned flags)`
+
+- `UV_TCP_IPV6ONLY` / `UV_TCP_REUSEPORT`（libuv 1.49+，POSIX）。配合 `LoopPool` 就是"每 worker 一个监听、内核按 4 元组哈希分发、句柄不跨 loop"，无需用户态 accept 队列。
+- 平台差异落在返回值里：Windows 没有 `SO_REUSEPORT`，libuv 直接拒绝该 flag；Linux 上"不带 flag 的 socket 想加入该组"的报错点可能在 `bind` 也可能在 `listen`（本机实测是 `listen`，`UV_EADDRINUSE`）。所以判断标准是"两者之一说不"，据此退回单 loop 接收。
+- `uv_tcp_bind` 本身对 `IPV6ONLY` 的语义不变；旧的一参数 `Bind()` 行为完全不变。
+
+### 测试与文档
+
+- 新增 `tests/test_loop_pool.cc`（7 个用例）：线程归属与 `IndexOfCurrentThread`、`Next()` 轮转顺序、`Post` 在两个 worker 上均分、`Metrics` 的迭代数与空闲时间、未开 `metrics_idle_time` 时 idle 恒为 0、同端口两个 `REUSEPORT` 监听而第三个无 flag 的 socket 被拒、两个 worker 同端口各自 `Serve` 且 8 个客户端全部回显。合计 **241 个用例**。
+- 新增 `examples/pool_server.cc`（第 23 个示例）：两个 worker 各绑同端口、内核分发、打印每个 worker 的 accepted/iterations/events/idle，然后优雅停。
+- README 增加"多 loop 与 SO_REUSEPORT"一节；DESIGN 增加 §17.16（池化拓扑、为什么用内核分发、`uv_metrics_info` 的正确读法、`IsRunning()` 的语义陷阱）并更新 §18 表。
+
 ## 3.9.0
 
 HTTP/1.1 与 WebSocket：报文边界与连接复用。**无破坏性变化**（新增 `uvpp/http.h`、`uvpp/websocket.h`，零依赖，默认 ON）。

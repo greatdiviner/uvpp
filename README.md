@@ -24,8 +24,9 @@ if (rc < 0) { /* ... */ }
 
 | uvpp 类型 | libuv 原语 | 用途 | 线程约束 |
 | --- | --- | --- | --- |
-| `Loop` | `uv_loop_t` | 单线程事件循环 + 线程安全任务队列 | 创建/运行/销毁在同一线程；`Stop/Post/RunInLoopSync` 任意线程 |
+| `Loop` | `uv_loop_t` | 单线程事件循环 + 线程安全任务队列；`GetMetrics()` 给出 `loop_count`/`events`/`events_waiting`（`Options::metrics_idle_time` 打开后还有空闲时间） | 创建/运行/销毁在同一线程；`Stop/Post/RunInLoopSync` 任意线程 |
 | `LoopThread` | `uv_thread_t` | 自带线程的事件循环，`MakeOnLoop<T>()` 在 loop 线程建句柄 | 任意线程调用 |
+| **`LoopPool`** | `uv_thread_t` × N | **多 loop 池**：N 个自带线程的 loop；`Next()` 轮转、`Post`/`RunInLoopSync`/`MakeOn<T>` 按 worker 寻址、`IndexOfCurrentThread()` 让任务知道自己落在哪；`Metrics()`/`TotalMetrics()` 汇总每个 worker 的迭代数、事件数、空闲时间。配 `Tcp::Bind(ep, UV_TCP_REUSEPORT)` 就是"每 worker 一个监听，内核分发" | `Start/Stop/Join/Post` 任意线程 |
 | `Async` | `uv_async_t` | 跨线程唤醒 / 投递（libuv 唯一线程安全的句柄） | `Send()` 任意线程 |
 | `Timer` | `uv_timer_t` | 一次性 / 重复定时器，`Again()`、`SetSelfClosing()` | 启动/停止在 loop 线程 |
 | `Poll` | `uv_poll_t` | fd / socket 可读可写、断开、优先级 | 启动/停止在 loop 线程 |
@@ -726,6 +727,51 @@ libuv 的硬约束：**一个 loop 只能被一个线程驱动；`uv_close`、`u
 
 `Loop` 不自带线程：需要"后台 loop"就用 `LoopThread`。`LoopThread::Join()` 先 `join()` 线程再释放 `Loop`，所以 `~Loop` 的清理永远发生在 loop 线程退出之后，不存在"析构时另一个线程还在跑回调"的竞态。
 
+## 多 loop 与 SO_REUSEPORT：`uvpp/loop_pool.h`
+
+一个 `uv_loop_t` 只能被一个线程驱动，所以"用满所有核"的唯一办法就是多个 loop。`LoopPool` 只做分配与寻址，不做事后调度：
+
+```cpp
+#include <uvpp/uvpp.h>
+
+uvpp::LoopPool::Options options;
+options.workers = 4;              // 0 = hardware_concurrency()
+options.metrics_idle_time = true; // 想读 Metrics() 就打开
+int rc = 0;
+auto pool = uvpp::LoopPool::Create(options, &rc);
+rc = pool->Start();               // 4 个线程，4 个 loop
+
+// 每个 worker 一监听：同一个端口、内核分发、句柄不跨 loop
+std::shared_ptr<uvpp::TcpListener> listeners[4];
+uvpp::SessionSet sessions[4];
+uvpp::Endpoint bound;
+for (std::size_t i = 0; i < pool->size(); ++i) {
+  auto socket = pool->MakeOn<uvpp::Tcp>(i, pool->At(i), &rc);
+  pool->RunInLoopSync(i, [&]() {
+    // POSIX: 内核按 4 元组哈希把新连接分到各 socket；Windows 没有 SO_REUSEPORT，
+    // 这里会失败，退回"单 loop 接收"即可（代码路径一样，只是只有 0 号 worker）
+    if (socket->Bind(bound.valid() ? bound : uvpp::Endpoint::AnyIpv4(8080),
+                     UV_TCP_REUSEPORT) != 0) { /* fallback */ return; }
+    bound = socket->Local();
+    if (socket->Listen(128) != 0) { return; }
+    listeners[i] = uvpp::TcpListener::Create(socket);
+    UVPP_GO(pool->At(i), uvpp::Serve(listeners[i], sessions[i], Handler));
+  });
+}
+
+// 观测：每个 worker 各自计数，汇总就是整机
+for (const auto& m : pool->Metrics()) {
+  // m.loop_count / m.events / m.events_waiting / m.idle_time_ns
+}
+```
+
+四条设计取舍：
+
+- **不做工作窃取，也不搬连接**。libuv 句柄属于创建它的 loop，`uv_tcp_t` 跨 loop 迁移不是"没实现"而是不存在；真需要那种模型，正确答案是"接收线程把 fd 传给 worker 再 `uv_tcp_open`"，那是另一种架构，不该伪装成一个池的属性。
+- **内核分发优于用户态分发**。`SO_REUSEPORT` 让每个 worker 拥有自己的监听 socket：没有惊群、没有中央 accept 队列、没有跨线程唤醒，worker 之间**零共享**，所以也没有锁。代价是连接落在哪个 worker 由 4 元组哈希决定，不能挑。
+- **`Metrics` 是观测而不是调度输入**。`loop_count`/`events` 涨而 `idle_time_ns` 不涨，说明这个 loop 被单个长回调拖住（不是被内核拖住）；这是先看指标再改结构的那种指标，拿它做负载均衡只会引入抖动。
+- **`IsRunning()` 报的是"池子起来了"，不是"此刻每个 loop 都在 `uv_run()` 里"**。后者依赖线程调度，启动后立刻查询必然时真时假。
+
 ## 生命周期
 
 - 句柄用 `std::shared_ptr` 持有。**最后一个引用析构 = 请求关闭**，不需要手动 `uv_close`；`Close()` 只是提前关闭的手段，幂等。
@@ -767,7 +813,7 @@ cmake --build build --config Debug          # 单配置生成器去掉 --config
 ./build/Debug/uvpp_tests.exe timer           # 按名字子串过滤
 ```
 
-测试是自带的轻量框架（`tests/test_framework.h`），当前 **234 个用例**，覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数）、协程层（惰性、嵌套 `co_await` 的返回值、跨线程 `UVPP_GO` 的线程归属、`defer` 的逆序/可撤销/在协程完成与被销毁帧上执行、`Sleep` 实际等待时长与无 loop 时立即返回、`SchedYield` 真的让出 tick、`Result`/`UVPP_TRY` 的错误传播、`JoinHandle` 的 join 与 `Cancel`、`TaskGroup`/`WhenAll`/`WhenAny`、`Deadline` 超时、`Channel` 的缓冲/无缓冲/关闭语义与取消收发、`WaitGroup`/`Event`/`Mutex`、`NextSignal` 的信号投递/超时取消/句柄关闭即失败、accept 循环与半关闭、fs 协程 `ReadFile`/`WriteFile`/`EnsureDir`/`Unlink`、`RunBlocking`、`RunUntilIdle` 的退出条件、TCP 与管道回显、连接失败以错误码返回、`Lookup` 解析 localhost、TLS 握手与回显、ALPN 服务端偏好、受信证书 + 主机名通过、不受信证书/主机名不匹配被拒、1 MiB 双向传输、`WriteShared` 越界 slice 被拒）、前向纠错（配置与符号校验、单/双擦除的全部 21 种组合、XOR 只救一个、k=2..64 的实块、任意分片切分、半块 flush 的尾部、重复符号、丢块即报洞、内存上限跳洞、参数中途变更、`Expect` 钉住起点、发送/接收账目、二项尾概率、策略随丢包单调、迟滞不抖、开销预算、EWMA 估计）、过滤器（字节计数、base64 往返与坏输入、protobuf 式 varint 序列化挂载、deflate 跨消息往返与解压上限、AEAD 往返与篡改检测、中毒后不再挂起、压缩链只对明文生效、空栈原样返回、全链在内存线与真 TCP 上的回显）、消息层（`MockStream` 的灌入/部分读/一次性错误注入/半关闭即对端 EOF/关闭打断挂起读、varint 编解码与截断拒绝、长度前缀三种前缀与两种字节序、超长报文 `UV_EMSGSIZE`、无前缀读到对端关闭、行分帧剥分隔符与长度上限、codec 在真 TCP 上跨分片重组），写路径（`ByteBuffer` 追加/消费/零填充、池的 size class 复用与上限、buffer 比池活得久、`WriteV` 合并成一次写、`WriteShared` 的所有权交接、水位把慢对端的队列压住、`Drain` 在队列空时才返回/取消/流被关停时返回 `UV_ECANCELED`），HTTP（GET/1.0/close 三种复用判定、头部预算与字段数上限、畸形头四种、Content-Length 体、chunked 重组与扩展/trailer、chunked 压过 Content-Length、close-delimited 体读到 EOF、响应头序列化、流式响应自动 chunked、1.0 退化为 close、`Content-Length` 多写/少写的错误码、自动补 `Content-Length`、头注入被拒、未读体被排空且连接作废、`TakeBuffered` 交接、真 socket 上一次连接两个请求），WebSocket（RFC 样例 Accept 键、key 校验、101 与 400 两条握手路径、掩码帧解出、分片与控制帧交织、ping 自动 pong 且不外泄、未掩码帧即协议错误并回 1002、分片控制帧被拒、非法 UTF-8 回 1007、超长消息回 1009、关闭帧浮现并回显、非法关闭码、客户端掩码帧被服务端按字节解出、关闭后写入 `UV_EPIPE`、内存线上完整握手 + 回显、错误 Accept 键被拒、真 socket 上的握手与 4 KiB 回显），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
+测试是自带的轻量框架（`tests/test_framework.h`），当前 **241 个用例**，覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数）、协程层（惰性、嵌套 `co_await` 的返回值、跨线程 `UVPP_GO` 的线程归属、`defer` 的逆序/可撤销/在协程完成与被销毁帧上执行、`Sleep` 实际等待时长与无 loop 时立即返回、`SchedYield` 真的让出 tick、`Result`/`UVPP_TRY` 的错误传播、`JoinHandle` 的 join 与 `Cancel`、`TaskGroup`/`WhenAll`/`WhenAny`、`Deadline` 超时、`Channel` 的缓冲/无缓冲/关闭语义与取消收发、`WaitGroup`/`Event`/`Mutex`、`NextSignal` 的信号投递/超时取消/句柄关闭即失败、accept 循环与半关闭、fs 协程 `ReadFile`/`WriteFile`/`EnsureDir`/`Unlink`、`RunBlocking`、`RunUntilIdle` 的退出条件、TCP 与管道回显、连接失败以错误码返回、`Lookup` 解析 localhost、TLS 握手与回显、ALPN 服务端偏好、受信证书 + 主机名通过、不受信证书/主机名不匹配被拒、1 MiB 双向传输、`WriteShared` 越界 slice 被拒）、前向纠错（配置与符号校验、单/双擦除的全部 21 种组合、XOR 只救一个、k=2..64 的实块、任意分片切分、半块 flush 的尾部、重复符号、丢块即报洞、内存上限跳洞、参数中途变更、`Expect` 钉住起点、发送/接收账目、二项尾概率、策略随丢包单调、迟滞不抖、开销预算、EWMA 估计）、过滤器（字节计数、base64 往返与坏输入、protobuf 式 varint 序列化挂载、deflate 跨消息往返与解压上限、AEAD 往返与篡改检测、中毒后不再挂起、压缩链只对明文生效、空栈原样返回、全链在内存线与真 TCP 上的回显）、消息层（`MockStream` 的灌入/部分读/一次性错误注入/半关闭即对端 EOF/关闭打断挂起读、varint 编解码与截断拒绝、长度前缀三种前缀与两种字节序、超长报文 `UV_EMSGSIZE`、无前缀读到对端关闭、行分帧剥分隔符与长度上限、codec 在真 TCP 上跨分片重组），写路径（`ByteBuffer` 追加/消费/零填充、池的 size class 复用与上限、buffer 比池活得久、`WriteV` 合并成一次写、`WriteShared` 的所有权交接、水位把慢对端的队列压住、`Drain` 在队列空时才返回/取消/流被关停时返回 `UV_ECANCELED`），HTTP（GET/1.0/close 三种复用判定、头部预算与字段数上限、畸形头四种、Content-Length 体、chunked 重组与扩展/trailer、chunked 压过 Content-Length、close-delimited 体读到 EOF、响应头序列化、流式响应自动 chunked、1.0 退化为 close、`Content-Length` 多写/少写的错误码、自动补 `Content-Length`、头注入被拒、未读体被排空且连接作废、`TakeBuffered` 交接、真 socket 上一次连接两个请求），WebSocket（RFC 样例 Accept 键、key 校验、101 与 400 两条握手路径、掩码帧解出、分片与控制帧交织、ping 自动 pong 且不外泄、未掩码帧即协议错误并回 1002、分片控制帧被拒、非法 UTF-8 回 1007、超长消息回 1009、关闭帧浮现并回显、非法关闭码、客户端掩码帧被服务端按字节解出、关闭后写入 `UV_EPIPE`、内存线上完整握手 + 回显、错误 Accept 键被拒、真 socket 上的握手与 4 KiB 回显），循环池（3 个 worker 的线程归属与 `IndexOfCurrentThread`、`Next()` 的轮转顺序、`Post` 在两个 worker 上均分、`Metrics` 的迭代数与空闲时间、没开 `metrics_idle_time` 时 idle 恒为 0、同端口两个 `UV_TCP_REUSEPORT` 监听而第三个无 flag 的 socket 被内核拒绝、两个 worker 同端口各自 `Serve` 且 8 个客户端全部回显），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
 
 ## 安装与接入
 
@@ -807,10 +853,10 @@ cmake -S . -B build -DUVPP_BUILD_SHARED=ON
 ## 目录结构
 
 ```
-include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h / dns.h，拨号见 dialer.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h，分帧见 codec.h，内存传输见 mock_stream.h，过滤器见 filter.h，前向纠错见 fec.h，HTTP 与 WebSocket 见 http.h / websocket.h）
+include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h / dns.h，拨号见 dialer.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h，多 loop 见 loop_pool.h，分帧见 codec.h，内存传输见 mock_stream.h，过滤器见 filter.h，前向纠错见 fec.h，HTTP 与 WebSocket 见 http.h / websocket.h）
 src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；task.cc + coro_io.cc 为协程层；service.cc 为会话登记与优雅关停；resolve.cc + 每平台一个后端；dns.cc 为解析缓存；dialer.cc 为 Happy Eyeballs 竞速；fs.cc）
-tests/            自研轻量测试框架 + 25 组用例（234 个）
-examples/         20 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停 / 拨号竞速 / TLS 回显 / 消息分帧 / 过滤链 / 丢包链上的 FEC），全部跑通
+tests/            自研轻量测试框架 + 26 组用例（241 个）
+examples/         23 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停 / 拨号竞速 / TLS 回显 / 消息分帧 / 过滤链 / 丢包链上的 FEC / HTTP / WebSocket / 多 loop 同端口服务），全部跑通
 cmake/            Findlibuv.cmake、包配置模板、Android/iOS 工具链
 docs/DESIGN.md    设计说明 + 参考实现缺陷对照
 CHANGELOG.md      按版本记录的变更（3.0.0 起）

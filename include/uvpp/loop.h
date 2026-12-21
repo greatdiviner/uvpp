@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <thread>
@@ -61,6 +62,26 @@ class UVPP_API Loop {
     std::size_t max_tasks_per_tick = 256;
     /// Backpressure guard: Post() fails once this many tasks are queued.
     std::size_t max_pending_tasks = 1u << 20;
+    /// Asks libuv to bookkeep idle time (uv_loop_configure(UV_METRICS_IDLE_TIME)).
+    /// Off by default because it costs one extra clock read per iteration; it is
+    /// what makes Metrics::idle_time_ns non-zero, i.e. what tells you how much
+    /// of the loop's life was spent waiting for the kernel.
+    bool metrics_idle_time = false;
+  };
+
+  /// Counters from uv_metrics_info(): the numbers a saturated server has to show.
+  ///
+  /// `loop_count` is how many times the loop iterated, `events` how many callbacks
+  /// it dispatched in its life, `events_waiting` what is queued right now. A
+  /// growing `events_waiting` with a flat `events` means the loop is starved by a
+  /// single long callback, not by the kernel.
+  struct Metrics {
+    std::uint64_t loop_count = 0;
+    std::uint64_t events = 0;
+    std::uint64_t events_waiting = 0;
+    /// Nanoseconds spent blocked in the backend. Zero unless the loop was created
+    /// with Options::metrics_idle_time (or LoopPool asked for it).
+    std::uint64_t idle_time_ns = 0;
   };
 
   ~Loop();
@@ -131,6 +152,14 @@ class UVPP_API Loop {
 
   /// Refreshes the cached time used by timers (uv_update_time).
   void UpdateTime();
+
+  /// Reads the loop counters. Returns 0, or UV_ENOTSUP when built against libuv
+  /// older than 1.45, UV_EINVAL when |out| is null.
+  ///
+  /// Reading it from another thread while the loop runs races with libuv's own
+  /// update of the counters, so call it on the loop thread when the loop is live
+  /// (`RunInLoopSync`) and anywhere once it stopped.
+  int GetMetrics(Metrics* out) noexcept;
 
   /// Handles currently attached to this loop, including uvpp's internal wakeup
   /// handle (so an idle loop reports 1). Walking is not thread safe: call it on
