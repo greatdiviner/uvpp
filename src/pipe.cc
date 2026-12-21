@@ -21,6 +21,10 @@ struct PipeCore : HandleCore {
   std::function<void(int, std::shared_ptr<Pipe>)> connection_callback;
 
   detail::StreamState* stream_state() noexcept override { return &stream; }
+
+  /// The pipe is gone: a coroutine parked in Drain() would wait for a queue that
+  /// can no longer fall, so wake it now.
+  void OnClosed() noexcept override { detail::StreamFailDrainWaiters(this); }
 };
 
 /// uv_pipe_bind2()/uv_pipe_connect2() exist since libuv 1.41. They are the only
@@ -226,6 +230,27 @@ int Pipe::Write(std::string_view data, WriteCallback done) {
     return UV_EBADF;
   }
   return detail::StreamWrite(core, RawStream(&core->pipe), data, std::move(done));
+}
+
+int Pipe::WriteV(std::span<const std::string_view> parts, WriteCallback done) {
+  auto* core = core_as<PipeCore>();
+  if (core == nullptr) {
+    return UV_EBADF;
+  }
+  return detail::StreamWriteV(core, parts.data(), parts.size(), std::move(done));
+}
+
+int Pipe::WriteShared(std::shared_ptr<const ByteBuffer> owner, std::string_view slice,
+                      WriteCallback done) {
+  auto* core = core_as<PipeCore>();
+  if (core == nullptr) {
+    return UV_EBADF;
+  }
+  return detail::StreamWriteShared(core, std::move(owner), slice, std::move(done));
+}
+
+void Pipe::SetWritePool(std::shared_ptr<ByteBufferPool> pool) {
+  detail::StreamSetWritePool(core(), std::move(pool));
 }
 
 int Pipe::TryWrite(std::string_view data) {

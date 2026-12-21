@@ -38,7 +38,9 @@ namespace uvpp {
 /// in that case Join() is a no-op to avoid joining the current thread.
 class UVPP_API LoopThread {
  public:
-  explicit LoopThread(std::string name = {}, Loop::Options options = {});
+  // Same GCC 11 constraint as Loop::Create(): no `Loop::Options options = {}`.
+  explicit LoopThread(std::string name = {});
+  LoopThread(std::string name, Loop::Options options);
   ~LoopThread();
 
   LoopThread(const LoopThread&) = delete;

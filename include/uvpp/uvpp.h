@@ -7,10 +7,13 @@
 /// Umbrella header.
 
 #include <uvpp/async.h>
+#include <uvpp/buffer.h>
+#include <uvpp/cancel.h>
 #include <uvpp/coro_io.h>
 #include <uvpp/endpoint.h>
 #include <uvpp/error.h>
 #include <uvpp/fs.h>
+#include <uvpp/go.h>
 #include <uvpp/handle.h>
 #include <uvpp/loop.h>
 #include <uvpp/loop_thread.h>
@@ -18,7 +21,9 @@
 #include <uvpp/pipe.h>
 #include <uvpp/poll.h>
 #include <uvpp/resolve.h>
+#include <uvpp/result.h>
 #include <uvpp/signal.h>
+#include <uvpp/stream.h>
 #include <uvpp/task.h>
 #include <uvpp/tcp.h>
 #include <uvpp/timer.h>

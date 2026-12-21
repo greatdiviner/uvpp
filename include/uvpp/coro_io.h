@@ -4,15 +4,22 @@
 
 #pragma once
 
-#include <uvpp/export.h>
+#include <uvpp/cancel.h>
 #include <uvpp/endpoint.h>
+#include <uvpp/export.h>
+#if defined(UVPP_HAS_FS)
+#include <uvpp/fs.h>
+#endif
 #include <uvpp/pipe.h>
 #include <uvpp/resolve.h>
+#include <uvpp/result.h>
+#include <uvpp/signal.h>
 #include <uvpp/task.h>
 #include <uvpp/tcp.h>
 
 #include <coroutine>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -21,38 +28,62 @@
 
 namespace uvpp {
 
-/// One read from a stream: |status| == 0 means bytes arrived, UV_EOF means the
-/// peer closed, anything else is an error. |data| is a copy of the chunk libuv
-/// handed us (the original buffer is only valid during the callback).
-struct ReadResult {
-  int status = 0;
-  std::string data;
+class Work;
+
+namespace detail {
+
+/// Shared result slot of one awaited libuv operation.
+///
+/// The callback owns a shared_ptr to it, the awaiter owns another one. That is
+/// what makes abandoning an operation safe: if the frame goes away while the
+/// request is still in flight (cancellation, loop teardown, a dropped task), the
+/// late callback completes a slot nobody waits for instead of resuming freed
+/// memory - the classic way coroutine wrappers crash.
+///
+/// |error| holds the libuv code, |result| the value, and |aborted| is set when
+/// the await was cancelled: the operation may still finish inside libuv, but the
+/// coroutine has to observe UV_ECANCELED.
+template <class T>
+struct IoSlot : Op {
+  T result{};
+  int error = 0;
+  bool aborted = false;
+
+  void Cancel() noexcept {
+    aborted = true;
+    Complete();
+  }
 };
 
-/// Result of Lookup().
-struct ResolveResult {
-  int status = 0;
-  std::vector<Address> addresses;
-};
+using StatusSlot = IoSlot<int>;
 
-/// `co_await ConnectTo(tcp, Endpoint::FromString("127.0.0.1:80"))` -> 0 or a
-/// negative libuv code. The awaiter lives in the coroutine frame, so the libuv
-/// request cannot outlive it.
+}  // namespace detail
+
+// --- connect ------------------------------------------------------------------
+
+/// `co_await ConnectTo(tcp, Endpoint::FromString("127.0.0.1:80"))`.
+///
+/// The first argument stays explicit (the Tcp owns the socket; the awaiter only
+/// borrows it). Loop and cancellation token are injected by the promise.
 class UVPP_API TcpConnectAwaiter {
  public:
   TcpConnectAwaiter(Tcp* tcp, Endpoint remote) noexcept;
+  ~TcpConnectAwaiter();
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+  void OnToken(CancelToken token) noexcept { if (!token_.valid()) token_ = std::move(token); }
 
   bool await_ready() const noexcept { return tcp_ == nullptr; }
   bool await_suspend(std::coroutine_handle<> handle);
-  int await_resume() const noexcept { return status_; }
+  Result<void> await_resume() const noexcept;
 
  private:
   Tcp* tcp_ = nullptr;
+  Loop* loop_ = nullptr;
   Endpoint remote_;
-  std::coroutine_handle<> handle_{};
-  int status_ = 0;
-  bool suspended_ = false;
-  bool completed_ = false;
+  CancelToken token_;
+  std::shared_ptr<detail::StatusSlot> slot_;
+  detail::HookRegistration hook_;
 };
 
 inline TcpConnectAwaiter ConnectTo(Tcp* tcp, Endpoint remote) noexcept {
@@ -63,38 +94,126 @@ inline TcpConnectAwaiter ConnectTo(Tcp* tcp, Endpoint remote) noexcept {
 class UVPP_API PipeConnectAwaiter {
  public:
   PipeConnectAwaiter(Pipe* pipe, std::string name);
+  ~PipeConnectAwaiter();
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+  void OnToken(CancelToken token) noexcept { if (!token_.valid()) token_ = std::move(token); }
 
   bool await_ready() const noexcept { return pipe_ == nullptr; }
   bool await_suspend(std::coroutine_handle<> handle);
-  int await_resume() const noexcept { return status_; }
+  Result<void> await_resume() const noexcept;
 
  private:
   Pipe* pipe_ = nullptr;
+  Loop* loop_ = nullptr;
   std::string name_;
-  std::coroutine_handle<> handle_{};
-  int status_ = 0;
-  bool suspended_ = false;
-  bool completed_ = false;
+  CancelToken token_;
+  std::shared_ptr<detail::StatusSlot> slot_;
+  detail::HookRegistration hook_;
 };
 
 inline PipeConnectAwaiter ConnectPipe(Pipe* pipe, std::string name) {
   return PipeConnectAwaiter(pipe, std::move(name));
 }
 
-/// `co_await WriteTo(tcp, payload)` -> 0 when the whole buffer was accepted.
+// --- accept -------------------------------------------------------------------
+
+/// `co_await Accept(server)` - the next connection of a Listen(backlog) server.
 ///
-/// |payload| only has to live until the co_await statement finishes: Write()
-/// copies it before returning. Works for Tcp and Pipe (both have the same
-/// Write/ReadStart shape).
+///     for (;;) {
+///       auto accepted = co_await Accept(server.get());
+///       if (!accepted) break;                 // UV_ECANCELED / UV_EOF
+///       UVPP_GO(loop, Serve((*accepted).get()));
+///     }
+class UVPP_API AcceptAwaiter {
+ public:
+  explicit AcceptAwaiter(Tcp* server) noexcept : server_(server) {}
+  ~AcceptAwaiter();
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+  void OnToken(CancelToken token) noexcept {
+    if (!token_.valid()) {
+      token_ = std::move(token);
+    }
+  }
+
+  bool await_ready() const noexcept { return server_ == nullptr; }
+  bool await_suspend(std::coroutine_handle<> handle);
+  Result<std::shared_ptr<Tcp>> await_resume() noexcept;
+
+ private:
+  Tcp* server_ = nullptr;
+  Loop* loop_ = nullptr;
+  CancelToken token_;
+  std::shared_ptr<detail::AcceptSlot> slot_;
+  detail::HookRegistration hook_;
+};
+
+inline AcceptAwaiter Accept(Tcp* server) noexcept { return AcceptAwaiter(server); }
+
+// --- signals ------------------------------------------------------------------
+
+/// `co_await NextSignal(sig)` - one delivery of the watched signal, Go's
+/// `sig := <-ch` after `signal.Notify(ch, syscall.SIGTERM)`.
+///
+/// Resolves with the signal number, or with an error:
+///   * UV_ECANCELED - the token fired first (a Deadline is just a token);
+///   * UV_EOF       - the Signal was closed, so no delivery can ever arrive.
+/// The Signal keeps its callback: deliveries go to the oldest parked waiter, and
+/// to the callback (if any) when nobody is waiting.
+class UVPP_API SignalAwaiter {
+ public:
+  explicit SignalAwaiter(Signal* signal, CancelToken token = {}) noexcept
+      : signal_(signal), token_(std::move(token)) {}
+  ~SignalAwaiter();
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+  void OnToken(CancelToken token) noexcept {
+    if (!token_.valid()) {
+      token_ = std::move(token);
+    }
+  }
+
+  bool await_ready() const noexcept { return signal_ == nullptr; }
+  bool await_suspend(std::coroutine_handle<> handle);
+  Result<int> await_resume() noexcept;
+
+ private:
+  Signal* signal_ = nullptr;
+  Loop* loop_ = nullptr;
+  CancelToken token_;
+  std::shared_ptr<detail::SignalSlot> slot_;
+  detail::HookRegistration hook_;
+};
+
+inline SignalAwaiter NextSignal(Signal* signal, CancelToken token = {}) noexcept {
+  return SignalAwaiter(signal, std::move(token));
+}
+
+// --- write / read -------------------------------------------------------------
+
+/// `co_await WriteTo(tcp, payload)` - the whole buffer, or an error.
+///
+/// |payload| only has to live until the co_await statement ends: Write() copies
+/// it before returning. Works for Tcp and Pipe (same Write()/ReadStart() shape).
 template <class Stream>
 class StreamWriteAwaiter {
  public:
   StreamWriteAwaiter(Stream* stream, std::string_view payload) noexcept
-      : stream_(stream), payload_(payload) {
-    if (stream_ == nullptr) {
-      status_ = UV_EINVAL;
+      : stream_(stream), payload_(payload) {}
+
+  StreamWriteAwaiter(Stream* stream, std::string_view payload, CancelToken token) noexcept
+      : stream_(stream), payload_(payload), token_(std::move(token)) {}
+
+  ~StreamWriteAwaiter() {
+    hook_.Reset();
+    if (slot_) {
+      slot_->Abandon();
     }
   }
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+  void OnToken(CancelToken token) noexcept { if (!token_.valid()) token_ = std::move(token); }
 
   bool await_ready() const noexcept { return stream_ == nullptr; }
 
@@ -102,34 +221,46 @@ class StreamWriteAwaiter {
     if (stream_ == nullptr) {
       return false;
     }
-    handle_ = handle;
-    const int rc = stream_->Write(payload_, [this](int status) {
-      status_ = status;
-      completed_ = true;
-      if (suspended_) {
-        handle_.resume();
-      }
-    });
-    if (rc < 0) {
-      status_ = rc;
+    if (token_.cancelled()) {
       return false;
     }
-    if (completed_) {
-      return false;  // libuv finished inside Write(): nothing to suspend for
+    auto slot = std::make_shared<detail::StatusSlot>();
+    slot->handle = handle;
+    const int rc = stream_->Write(payload_, [slot](int status) {
+      if (slot->aborted) {
+        return;  // the coroutine already observed UV_ECANCELED
+      }
+      slot->error = status;
+      slot->Complete();
+    });
+    if (rc < 0) {
+      slot->error = rc;
+      return false;
     }
-    suspended_ = true;
+    slot_ = slot;
+    if (token_.valid()) {
+      hook_ = detail::HookRegistration(token_.state(), [slot]() { slot->Cancel(); });
+    }
     return true;
   }
 
-  int await_resume() const noexcept { return status_; }
+  Result<void> await_resume() const noexcept {
+    if (!slot_) {
+      return token_.cancelled() ? Result<void>(Error(UV_ECANCELED)) : Result<void>{};
+    }
+    if (slot_->aborted) {
+      return Error(UV_ECANCELED);
+    }
+    return slot_->error < 0 ? Result<void>(Error(slot_->error)) : Result<void>{};
+  }
 
  private:
   Stream* stream_ = nullptr;
+  Loop* loop_ = nullptr;
   std::string_view payload_;
-  std::coroutine_handle<> handle_{};
-  int status_ = 0;
-  bool suspended_ = false;
-  bool completed_ = false;
+  CancelToken token_;
+  std::shared_ptr<detail::StatusSlot> slot_;
+  detail::HookRegistration hook_;
 };
 
 template <class Stream>
@@ -137,25 +268,41 @@ inline StreamWriteAwaiter<Stream> WriteTo(Stream* stream, std::string_view paylo
   return StreamWriteAwaiter<Stream>(stream, payload);
 }
 
-/// `co_await ReadFrom(tcp)` -> one chunk, then ReadStop() and resume.
+/// `co_await WriteTo(tcp, payload, token)` - the explicit token wins over the
+/// frame's own, so a shared helper can bound a write the caller did not.
+template <class Stream>
+inline StreamWriteAwaiter<Stream> WriteTo(Stream* stream, std::string_view payload,
+                                          CancelToken token) noexcept {
+  return StreamWriteAwaiter<Stream>(stream, payload, std::move(token));
+}
+
+/// `co_await ReadFrom(tcp)` - one chunk, then ReadStop() and resume.
 ///
-/// One chunk, not "until EOF": that is what the underlying socket does, and it
-/// keeps backpressure in the caller's hands. Loop for more:
+/// One chunk, not "until EOF": that is what the socket does and it keeps
+/// backpressure in the caller's hands. EOF is an error code, like Go's io.EOF:
 ///
 ///     for (;;) {
-///       ReadResult r = co_await ReadFrom(tcp);
-///       if (r.status == UV_EOF) break;
-///       if (r.status < 0) co_return;
-///       handle(r.data);
+///       Result<std::string> chunk = co_await ReadFrom(tcp);
+///       if (IsError(chunk, UV_EOF)) break;
+///       if (!chunk) co_return Error(chunk.error());
+///       handle(*chunk);
 ///     }
 template <class Stream>
 class StreamReadAwaiter {
  public:
-  explicit StreamReadAwaiter(Stream* stream) noexcept : stream_(stream) {
-    if (stream_ == nullptr) {
-      result_.status = UV_EINVAL;
+  explicit StreamReadAwaiter(Stream* stream) noexcept : stream_(stream) {}
+  StreamReadAwaiter(Stream* stream, CancelToken token) noexcept
+      : stream_(stream), token_(std::move(token)) {}
+
+  ~StreamReadAwaiter() {
+    hook_.Reset();
+    if (slot_) {
+      slot_->Abandon();
     }
   }
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+  void OnToken(CancelToken token) noexcept { if (!token_.valid()) token_ = std::move(token); }
 
   bool await_ready() const noexcept { return stream_ == nullptr; }
 
@@ -163,35 +310,59 @@ class StreamReadAwaiter {
     if (stream_ == nullptr) {
       return false;
     }
-    handle_ = handle;
-    const int rc = stream_->ReadStart([this](int status, std::string_view data) {
-      result_.status = status;
-      result_.data.assign(data.data(), data.size());
-      stream_->ReadStop();  // one chunk per co_await
-      completed_ = true;
-      if (suspended_) {
-        handle_.resume();
+    if (token_.cancelled()) {
+      return false;
+    }
+    auto slot = std::make_shared<detail::IoSlot<std::string>>();
+    slot->handle = handle;
+    Stream* stream = stream_;
+    const int rc = stream_->ReadStart([slot, stream](int status, std::string_view data) {
+      stream->ReadStop();  // exactly one chunk per co_await
+      if (slot->aborted) {
+        return;
       }
+      slot->error = status;
+      if (status == 0) {
+        slot->result.assign(data.data(), data.size());
+      }
+      slot->Complete();
     });
     if (rc < 0) {
-      result_.status = rc;
+      slot->error = rc;
       return false;
     }
-    if (completed_) {
-      return false;
+    slot_ = slot;
+    if (token_.valid()) {
+      hook_ = detail::HookRegistration(token_.state(), [slot, stream]() {
+        if (!slot->aborted) {
+          stream->ReadStop();
+        }
+        slot->Cancel();
+      });
     }
-    suspended_ = true;
     return true;
   }
 
-  ReadResult await_resume() { return std::move(result_); }
+  Result<std::string> await_resume() noexcept {
+    if (!slot_) {
+      return token_.cancelled() ? Result<std::string>(Error(UV_ECANCELED))
+                                : Result<std::string>(Error(UV_EINVAL));
+    }
+    if (slot_->aborted) {
+      return Error(UV_ECANCELED);
+    }
+    if (slot_->error < 0) {
+      return Error(slot_->error);
+    }
+    return std::move(slot_->result);
+  }
 
  private:
   Stream* stream_ = nullptr;
-  ReadResult result_;
-  std::coroutine_handle<> handle_{};
-  bool suspended_ = false;
-  bool completed_ = false;
+  Loop* loop_ = nullptr;
+  CancelToken token_;
+  std::shared_ptr<detail::IoSlot<std::string>> slot_;
+  detail::HookRegistration hook_;
 };
 
 template <class Stream>
@@ -199,33 +370,305 @@ inline StreamReadAwaiter<Stream> ReadFrom(Stream* stream) noexcept {
   return StreamReadAwaiter<Stream>(stream);
 }
 
+/// `co_await ReadFrom(tcp, token)` - same, with an explicit token.
+template <class Stream>
+inline StreamReadAwaiter<Stream> ReadFrom(Stream* stream, CancelToken token) noexcept {
+  return StreamReadAwaiter<Stream>(stream, std::move(token));
+}
+
 #if defined(UVPP_HAS_DNS)
 /// `co_await Lookup(resolver, "example.com", "443")`.
 ///
-/// Forward lookups only; use Resolver::Reverse() for PTR, which always goes
-/// through the thread pool (see resolve.h).
+/// Forward lookups only; use ReverseLookup() for PTR, which always goes through
+/// the thread pool (see resolve.h).
 class UVPP_API ResolveAwaiter {
  public:
   ResolveAwaiter(Resolver* resolver, std::string host, std::string service);
+  ~ResolveAwaiter();
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+  void OnToken(CancelToken token) noexcept { if (!token_.valid()) token_ = std::move(token); }
 
   bool await_ready() const noexcept { return resolver_ == nullptr; }
   bool await_suspend(std::coroutine_handle<> handle);
-  ResolveResult await_resume() { return std::move(result_); }
+  Result<std::vector<Address>> await_resume() noexcept;
 
  private:
   Resolver* resolver_ = nullptr;
+  Loop* loop_ = nullptr;
   std::string host_;
   std::string service_;
-  std::coroutine_handle<> handle_{};
-  ResolveResult result_;
+  CancelToken token_;
+  std::shared_ptr<detail::IoSlot<std::vector<Address>>> slot_;
   std::shared_ptr<ResolveRequest> request_;
-  bool suspended_ = false;
-  bool completed_ = false;
+  detail::HookRegistration hook_;
 };
 
 inline ResolveAwaiter Lookup(Resolver* resolver, std::string host, std::string service) {
   return ResolveAwaiter(resolver, std::move(host), std::move(service));
 }
+
+/// `co_await ReverseLookup(resolver, "8.8.8.8")` -> the host name.
+class UVPP_API ReverseAwaiter {
+ public:
+  ReverseAwaiter(Resolver* resolver, std::string ip);
+  ~ReverseAwaiter();
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+
+  bool await_ready() const noexcept { return resolver_ == nullptr; }
+  bool await_suspend(std::coroutine_handle<> handle);
+  Result<std::string> await_resume() noexcept;
+
+ private:
+  Resolver* resolver_ = nullptr;
+  Loop* loop_ = nullptr;
+  std::string ip_;
+  std::shared_ptr<detail::IoSlot<std::string>> slot_;
+};
+
+inline ReverseAwaiter ReverseLookup(Resolver* resolver, std::string ip) {
+  return ReverseAwaiter(resolver, std::move(ip));
+}
 #endif  // UVPP_HAS_DNS
+
+/// Runs |work| on the libuv thread pool and resumes on the loop thread.
+///
+/// The one escape hatch for blocking calls (a legacy library, a synchronous
+/// database driver, a CPU heavy parse): never block the loop, park the coroutine
+/// instead. |work| runs on a pool thread and must not touch uvpp objects.
+class UVPP_API BlockingAwaiter {
+ public:
+  explicit BlockingAwaiter(std::function<int()> work) : work_(std::move(work)) {}
+  ~BlockingAwaiter();
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+
+  bool await_ready() const noexcept { return !work_ || loop_ == nullptr; }
+  bool await_suspend(std::coroutine_handle<> handle);
+  Result<int> await_resume() const noexcept {
+    if (!slot_) {
+      return Result<int>(Error(UV_EINVAL));
+    }
+    if (slot_->aborted) {
+      return Error(UV_ECANCELED);
+    }
+    return slot_->error < 0 ? Result<int>(Error(slot_->error)) : Result<int>(slot_->error);
+  }
+
+ private:
+  Loop* loop_ = nullptr;
+  std::function<int()> work_;
+  std::shared_ptr<detail::StatusSlot> slot_;
+  std::shared_ptr<Work> work_handle_;
+};
+
+inline BlockingAwaiter RunBlocking(std::function<int()> work) { return BlockingAwaiter(std::move(work)); }
+
+#if defined(UVPP_HAS_FS)
+
+// --- files --------------------------------------------------------------------
+
+/// `co_await OpenFile(fs, "data.bin", O_RDONLY)` -> an RAII File.
+class UVPP_API FsOpenAwaiter {
+ public:
+  FsOpenAwaiter(Fs* fs, std::string path, unsigned flags, int mode) noexcept
+      : fs_(fs), path_(std::move(path)), flags_(flags), mode_(mode) {}
+  ~FsOpenAwaiter();
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+
+  bool await_ready() const noexcept { return fs_ == nullptr; }
+  bool await_suspend(std::coroutine_handle<> handle);
+  Result<std::shared_ptr<File>> await_resume() noexcept;
+
+ private:
+  Fs* fs_ = nullptr;
+  Loop* loop_ = nullptr;
+  std::string path_;
+  unsigned flags_ = 0;
+  int mode_ = 0644;
+  std::shared_ptr<detail::IoSlot<std::shared_ptr<File>>> slot_;
+};
+
+inline FsOpenAwaiter OpenFile(Fs* fs, std::string path, unsigned flags, int mode = 0644) {
+  return FsOpenAwaiter(fs, std::move(path), flags, mode);
+}
+
+/// `co_await ReadSome(file, buffer, offset)` -> bytes read (0 at EOF).
+class UVPP_API FsReadAwaiter {
+ public:
+  FsReadAwaiter(File* file, Buffer buffer, std::int64_t offset) noexcept
+      : file_(file), buffer_(buffer), offset_(offset) {}
+  ~FsReadAwaiter();
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+
+  bool await_ready() const noexcept { return file_ == nullptr; }
+  bool await_suspend(std::coroutine_handle<> handle);
+  Result<std::size_t> await_resume() noexcept;
+
+ private:
+  File* file_ = nullptr;
+  Loop* loop_ = nullptr;
+  Buffer buffer_;
+  std::int64_t offset_ = 0;
+  std::shared_ptr<detail::IoSlot<std::size_t>> slot_;
+};
+
+inline FsReadAwaiter ReadSome(File* file, Buffer buffer,
+                              std::int64_t offset = fs::kCurrentOffset) noexcept {
+  return FsReadAwaiter(file, buffer, offset);
+}
+
+/// `co_await WriteSome(file, buffer, offset)` -> bytes written.
+class UVPP_API FsWriteAwaiter {
+ public:
+  FsWriteAwaiter(File* file, Buffer buffer, std::int64_t offset) noexcept
+      : file_(file), buffer_(buffer), offset_(offset) {}
+  ~FsWriteAwaiter();
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+
+  bool await_ready() const noexcept { return file_ == nullptr; }
+  bool await_suspend(std::coroutine_handle<> handle);
+  Result<std::size_t> await_resume() noexcept;
+
+ private:
+  File* file_ = nullptr;
+  Loop* loop_ = nullptr;
+  Buffer buffer_;
+  std::int64_t offset_ = 0;
+  std::shared_ptr<detail::IoSlot<std::size_t>> slot_;
+};
+
+inline FsWriteAwaiter WriteSome(File* file, Buffer buffer,
+                                std::int64_t offset = fs::kCurrentOffset) noexcept {
+  return FsWriteAwaiter(file, buffer, offset);
+}
+
+/// `co_await StatPath(fs, "x")`.
+class UVPP_API FsStatAwaiter {
+ public:
+  FsStatAwaiter(Fs* fs, std::string path, bool follow) noexcept
+      : fs_(fs), path_(std::move(path)), follow_(follow) {}
+  ~FsStatAwaiter();
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+
+  bool await_ready() const noexcept { return fs_ == nullptr; }
+  bool await_suspend(std::coroutine_handle<> handle);
+  Result<FileStat> await_resume() noexcept;
+
+ private:
+  Fs* fs_ = nullptr;
+  Loop* loop_ = nullptr;
+  std::string path_;
+  bool follow_ = true;
+  std::shared_ptr<detail::IoSlot<FileStat>> slot_;
+};
+
+inline FsStatAwaiter StatPath(Fs* fs, std::string path, bool follow = true) {
+  return FsStatAwaiter(fs, std::move(path), follow);
+}
+
+/// `co_await ListDir(fs, "dir")`.
+class UVPP_API FsScandirAwaiter {
+ public:
+  FsScandirAwaiter(Fs* fs, std::string path) noexcept : fs_(fs), path_(std::move(path)) {}
+  ~FsScandirAwaiter();
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+
+  bool await_ready() const noexcept { return fs_ == nullptr; }
+  bool await_suspend(std::coroutine_handle<> handle);
+  Result<std::vector<DirEntry>> await_resume() noexcept;
+
+ private:
+  Fs* fs_ = nullptr;
+  Loop* loop_ = nullptr;
+  std::string path_;
+  std::shared_ptr<detail::IoSlot<std::vector<DirEntry>>> slot_;
+};
+
+inline FsScandirAwaiter ListDir(Fs* fs, std::string path) { return FsScandirAwaiter(fs, std::move(path)); }
+
+/// `co_await Mkdir(fs, "dir", 0755)` / `Unlink` / `Rmdir` / `Rename` /
+/// `CopyFile` / `Access`.
+///
+/// One awaiter for every fs call whose only output is a status code. The
+/// operation and its arguments are stored as plain members, *not* as a
+/// `std::function` that the caller has to fill in: type erasure is pointless
+/// here (every call site knows the operation), it allocates, and a closure kept
+/// inside a coroutine frame is exactly the construct that made GCC 11 release a
+/// captured `shared_ptr` twice.
+class UVPP_API FsStatusAwaiter {
+ public:
+  enum class Op { kMkdir, kUnlink, kRmdir, kRename, kCopyFile, kAccess };
+
+  FsStatusAwaiter(Fs* fs, Op op, std::string first, std::string second = {}, int arg = 0,
+                  unsigned flags = 0) noexcept
+      : fs_(fs),
+        op_(op),
+        first_(std::move(first)),
+        second_(std::move(second)),
+        arg_(arg),
+        flags_(flags) {}
+  ~FsStatusAwaiter();
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+
+  bool await_ready() const noexcept { return fs_ == nullptr; }
+  bool await_suspend(std::coroutine_handle<> handle);
+  Result<void> await_resume() const noexcept;
+
+ private:
+  Fs* fs_ = nullptr;
+  Op op_ = Op::kUnlink;
+  std::string first_;
+  std::string second_;
+  int arg_ = 0;
+  unsigned flags_ = 0;
+  Loop* loop_ = nullptr;
+  std::shared_ptr<detail::StatusSlot> slot_;
+};
+
+inline FsStatusAwaiter Mkdir(Fs* fs, std::string path, int mode = 0755) {
+  return FsStatusAwaiter(fs, FsStatusAwaiter::Op::kMkdir, std::move(path), {}, mode);
+}
+
+inline FsStatusAwaiter Unlink(Fs* fs, std::string path) {
+  return FsStatusAwaiter(fs, FsStatusAwaiter::Op::kUnlink, std::move(path));
+}
+
+inline FsStatusAwaiter Rmdir(Fs* fs, std::string path) {
+  return FsStatusAwaiter(fs, FsStatusAwaiter::Op::kRmdir, std::move(path));
+}
+
+inline FsStatusAwaiter Rename(Fs* fs, std::string from, std::string to) {
+  return FsStatusAwaiter(fs, FsStatusAwaiter::Op::kRename, std::move(from), std::move(to));
+}
+
+inline FsStatusAwaiter CopyFile(Fs* fs, std::string from, std::string to, unsigned flags = 0) {
+  return FsStatusAwaiter(fs, FsStatusAwaiter::Op::kCopyFile, std::move(from), std::move(to), 0, flags);
+}
+
+inline FsStatusAwaiter Access(Fs* fs, std::string path, int mode) {
+  return FsStatusAwaiter(fs, FsStatusAwaiter::Op::kAccess, std::move(path), {}, mode);
+}
+
+// --- file helpers -------------------------------------------------------------
+
+/// Whole-file helpers built on the awaiters above; each one is a coroutine, so it
+/// needs a loop (Loop::Current() inside a Task). `WriteFile` truncates by default
+/// and always opens for writing - pass `fs::kAppend` (plus `fs::kAppend`-style
+/// flags) when appending instead.
+Task<Result<std::string>> ReadFile(Fs* fs, std::string path);
+Task<Result<void>> WriteFile(Fs* fs, std::string path, std::string data,
+                             unsigned flags = fs::kWriteOnly);
+/// mkdir -p: an existing directory is success, anything else is an error.
+Task<Result<void>> EnsureDir(Fs* fs, std::string path, int mode = 0755);
+
+#endif  // UVPP_HAS_FS
 
 }  // namespace uvpp

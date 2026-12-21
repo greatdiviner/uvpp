@@ -7,10 +7,15 @@
 #include <uvpp/export.h>
 
 #include <cstddef>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string_view>
+#include <vector>
 
+#include <uvpp/buffer.h>
+#include <uvpp/detail/accept_slot.h>
 #include <uvpp/endpoint.h>
 #include <uvpp/handle.h>
 
@@ -60,6 +65,29 @@ class UVPP_API Tcp : public Handle {
   /// Starts accepting. uv_listen() only becomes effective after Bind().
   int Listen(int backlog, ConnectionCallback on_connection);
 
+  /// Starts accepting in *queue* mode: no callback, connections wait for
+  /// Accept()/TryAccept() instead (the whole point of the coroutine layer).
+  ///
+  /// Up to |backlog| connections are queued; beyond that a new connection is
+  /// closed immediately - a full accept queue must push back, not grow without
+  /// bound.
+  int Listen(int backlog);
+
+  /// Pops the oldest queued connection. False when the queue is empty.
+  bool TryAccept(std::shared_ptr<Tcp>* out);
+
+  /// Parks |slot| until a connection arrives, or hands it a queued one.
+  /// The delivery is always posted to the loop, never run inside the call, so an
+  /// awaiter may call this from await_suspend(). |slot| must be non-null.
+  int Accept(const std::shared_ptr<detail::AcceptSlot>& slot);
+
+  /// Removes |slot| from the parked list (cancellation). No-op when it is not
+  /// parked - slot delivery already won the race in that case.
+  void DropAccept(const std::shared_ptr<detail::AcceptSlot>& slot);
+
+  /// Connections waiting in the queue plus parked Accept() calls.
+  std::size_t PendingAccepts() const;
+
   // --- client ---------------------------------------------------------------
 
   /// Starts a non-blocking connect; |done| runs on the loop thread.
@@ -72,6 +100,15 @@ class UVPP_API Tcp : public Handle {
 
   /// Copies |data| and queues it; |done| runs after the whole buffer was written.
   int Write(std::string_view data, WriteCallback done = {});
+  /// Same, but all segments go out as one write (one request, one writev()).
+  int WriteV(std::span<const std::string_view> parts, WriteCallback done = {});
+  /// Zero copy: |owner| is kept alive by the request until libuv finished, so a
+  /// cancelled or abandoned write never frees memory libuv still points at.
+  /// |slice| must be a view into |owner| (empty = the whole buffer).
+  int WriteShared(std::shared_ptr<const ByteBuffer> owner, std::string_view slice = {},
+                  WriteCallback done = {});
+  /// Pool the coalescing writes copy into (null = the process-wide default).
+  void SetWritePool(std::shared_ptr<ByteBufferPool> pool);
   /// Writes what the socket accepts right now. Returns the number of bytes
   /// written (> 0), 0, or UV_EAGAIN when the kernel buffer is full.
   int TryWrite(std::string_view data);

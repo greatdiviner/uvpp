@@ -39,6 +39,18 @@ enum class HandleType {
 /// "async", "timer", ... (never null).
 const char* HandleTypeName(HandleType type) noexcept;
 
+namespace detail {
+
+/// Bookkeeping of "uv_handle_t owned by a uvpp core on |loop|".
+///
+/// Used by the loop destructor instead of uv_walk(): a handle uvpp does not own
+/// has an arbitrary `data` pointer, so walking the loop and casting `data` to a
+/// HandleCore crashes as soon as a third party shares the loop.
+void RegisterHandleNode(Loop* loop, uv_handle_t* node) noexcept;
+void UnregisterHandleNode(Loop* loop, uv_handle_t* node) noexcept;
+
+}  // namespace detail
+
 /// Shared state of exactly one libuv handle.
 ///
 /// Why a heap allocated, reference counted core instead of a plain member?
@@ -72,6 +84,15 @@ struct UVPP_API HandleCore {
   /// shared read/write helpers in detail/stream_state.h operate on, so those
   /// helpers can stay free functions instead of templates.
   virtual detail::StreamState* stream_state() noexcept { return nullptr; }
+
+  /// Called on the loop thread when libuv reports the handle closed, before the
+  /// core loses its last reference.
+  ///
+  /// Derived cores override it to fail what is still parked on them - an accepted
+  /// connection that never came, a read that will never happen. Without it those
+  /// waiters would hang until the loop itself stops, which is a hang that is very
+  /// hard to attribute from the outside.
+  virtual void OnClosed() noexcept {}
 
   /// Wrapper currently owning this core. Cleared (atomically) when the wrapper
   /// dies or when libuv reports the handle closed, whichever happens first.

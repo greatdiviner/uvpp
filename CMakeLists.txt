@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 2.3.0
+  VERSION 3.2.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -203,6 +203,7 @@ endif()
 
 add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/async.cc
+  src/cancel.cc
   src/coro_io.cc
   src/endpoint.cc
   src/error.cc
@@ -213,7 +214,9 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/pipe.cc
   src/poll.cc
   src/signal.cc
+  src/buffer.cc
   src/stream.cc
+  src/stream_adapters.cc
   src/task.cc
   src/tcp.cc
   src/timer.cc
@@ -343,7 +346,9 @@ if(UVPP_BUILD_TESTS)
     tests/test_tcp.cc
     tests/test_udp.cc
     tests/test_resolve.cc
-    tests/test_coro.cc)
+    tests/test_coro.cc
+    tests/test_buffer.cc
+    tests/test_stream.cc)
   if(UVPP_FS)
     target_sources(uvpp_tests PRIVATE tests/test_fs.cc)
   endif()
@@ -361,7 +366,8 @@ endif()
 
 if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   set(_uvpp_examples basic_timer async_pingpong poll_readiness signal_watch work_pool
-                      tcp_echo udp_echo pipe_echo coro_echo)
+                      tcp_echo udp_echo pipe_echo coro_echo coro_signal stream_echo
+                      stream_backpressure)
   if(UVPP_DNS)
     list(APPEND _uvpp_examples dns_resolve)
   endif()

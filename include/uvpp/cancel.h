@@ -1,0 +1,164 @@
+// uvpp - a small RAII / smart-pointer C++ wrapper around libuv.
+//
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <uvpp/export.h>
+
+#include <atomic>
+#include <coroutine>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+namespace uvpp {
+
+class Loop;
+
+namespace detail {
+
+/// One pending operation, shared between an awaiter and the libuv callback that
+/// completes it.
+///
+/// The callback owns a shared_ptr to it, the awaiter owns another one. That is
+/// what makes abandoning an operation safe: if the coroutine frame goes away
+/// while the request is still in flight (loop teardown, a failed join), the
+/// slot is a null handle and the late callback simply completes an Op nobody is
+/// waiting for - instead of resuming a freed frame, which is the classic way
+/// coroutine wrappers crash.
+struct UVPP_API Op {
+  std::coroutine_handle<> handle{};
+  bool completed = false;
+
+  /// Resumes the coroutine exactly once; a no-op if it was abandoned, or if a
+  /// second completion arrives (e.g. a cancelled write that still finishes).
+  void Complete() noexcept {
+    if (completed) {
+      return;
+    }
+    completed = true;
+    if (auto handle_now = std::exchange(handle, {})) {
+      handle_now.resume();
+    }
+  }
+
+  /// Called from the awaiter's destructor: never touch the frame again.
+  void Abandon() noexcept { handle = {}; }
+
+  bool abandoned() const noexcept { return !completed && !handle; }
+};
+
+using OpPtr = std::shared_ptr<Op>;
+
+struct CancelHook {
+  std::function<void()> fn;
+  bool active = true;
+};
+
+/// Shared state behind CancelSource / CancelToken.
+///
+/// States form a tree when a child is derived from a parent (Go's
+/// `context.WithCancel(parent)`): the child registers one hook on the parent, so
+/// cancelling the parent cancels the child, and the hook is removed by the
+/// child's destructor (it holds the parent alive for exactly that long, which is
+/// also why the hook keeps a *weak* reference back to the child - a strong one
+/// would be a cycle).
+struct UVPP_API CancelState : std::enable_shared_from_this<CancelState> {
+  std::atomic<bool> cancelled{false};
+  Loop* loop = nullptr;
+
+  std::mutex mutex;
+  std::vector<std::shared_ptr<CancelHook>> hooks;
+
+  std::shared_ptr<CancelState> parent;
+  std::shared_ptr<CancelHook> parent_hook;
+
+  ~CancelState();
+
+  /// Cancels this state whenever |parent| is cancelled. Idempotent; a parent
+  /// that is already cancelled cancels this state before returning.
+  void AttachParent(const std::shared_ptr<CancelState>& parent_state);
+
+  /// Marks the state cancelled and runs every live hook. Thread-safe: hooks are
+  /// dispatched on the loop thread (via Loop::Post) when Cancel() is called from
+  /// anywhere else, because they resume coroutines and touch libuv handles.
+  void Cancel() noexcept;
+
+  std::shared_ptr<CancelHook> Add(std::function<void()> fn);
+
+  void Remove(const std::shared_ptr<CancelHook>& hook) noexcept;
+
+  void RunHooks() noexcept;
+};
+
+/// RAII registration of one hook; unregisters on destruction, so an awaiter can
+/// be destroyed at any point without leaving a dangling callback behind.
+class UVPP_API HookRegistration {
+ public:
+  HookRegistration() = default;
+  HookRegistration(std::shared_ptr<CancelState> state, std::function<void()> fn);
+  ~HookRegistration();
+
+  HookRegistration(HookRegistration&& other) noexcept;
+  HookRegistration& operator=(HookRegistration&& other) noexcept;
+  HookRegistration(const HookRegistration&) = delete;
+  HookRegistration& operator=(const HookRegistration&) = delete;
+
+  void Reset() noexcept;
+  explicit operator bool() const noexcept { return hook_ != nullptr; }
+
+ private:
+  std::shared_ptr<CancelState> state_;
+  std::shared_ptr<CancelHook> hook_;
+};
+
+}  // namespace detail
+
+/// Read-only half of a cancellation: hand it to every operation that should be
+/// interruptible.
+///
+///     Deadline deadline(loop, 500ms);          // cancel + timer in one object
+///     UVPP_TRY(n, co_await ReadFrom(&conn, deadline.Token()));
+class CancelToken {
+ public:
+  CancelToken() noexcept = default;
+  explicit CancelToken(std::shared_ptr<detail::CancelState> state) noexcept
+      : state_(std::move(state)) {}
+
+  bool cancelled() const noexcept { return state_ != nullptr && state_->cancelled.load(std::memory_order_acquire); }
+  bool valid() const noexcept { return state_ != nullptr; }
+
+  const std::shared_ptr<detail::CancelState>& state() const noexcept { return state_; }
+
+ private:
+  std::shared_ptr<detail::CancelState> state_;
+};
+
+/// The writable half: Cancel() is thread-safe and may be called from any thread,
+/// at most once is meaningful (further calls are no-ops).
+class UVPP_API CancelSource {
+ public:
+  /// |loop| is where cancellation is delivered; pass Loop::Current() (the
+  /// default) when constructing on the loop thread.
+  explicit CancelSource(Loop* loop = nullptr);
+
+  CancelToken Token() const noexcept { return CancelToken(state_); }
+  void Cancel() noexcept { state_->Cancel(); }
+  bool cancelled() const noexcept { return state_->cancelled.load(std::memory_order_acquire); }
+
+  /// A child source that is cancelled when |parent| is cancelled - Go's
+  /// `context.WithCancel(parent)`. Cancelling the child does not affect the
+  /// parent, and a child may have children of its own.
+  ///
+  ///     CancelSource request = CancelSource::Derived(conn.Token());
+  ///     UVPP_GO(loop, Serve(conn, request.Token()));   // dies with the conn
+  static CancelSource Derived(CancelToken parent, Loop* loop = nullptr);
+
+ private:
+  std::shared_ptr<detail::CancelState> state_;
+};
+
+}  // namespace uvpp

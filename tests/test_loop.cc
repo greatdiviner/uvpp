@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -193,4 +195,36 @@ UVPP_TEST(loop, cross_thread_post_after_stop_is_rejected) {
 
   CHECK_FALSE(thread.Post([]() {}));
   CHECK_TRUE(thread.loop() == nullptr);
+}
+
+UVPP_TEST(loop, run_until_idle_returns_when_nothing_is_left) {
+  auto loop = Loop::Create();
+
+  std::atomic<int> fired{0};
+  // RunAfter() owns its timer until it fired, so the loop has real work and the
+  // handle is gone by the time RunUntilIdle() looks for something to do.
+  CHECK_TRUE(loop->RunAfter(5ms, [&]() { fired.fetch_add(1, std::memory_order_relaxed); }) != nullptr);
+
+  CHECK_TRUE(loop->RunUntilIdle());
+  CHECK_EQ(fired.load(), 1);
+}
+
+UVPP_TEST(loop, destroy_with_a_foreign_closing_handle) {
+  auto loop = Loop::Create();
+
+  // A handle uvpp does not own. Its `data` is garbage on purpose: the teardown
+  // used to uv_walk() the loop and cast `data` to a HandleCore, which crashed as
+  // soon as any third party shared the loop.
+  auto* foreign = static_cast<uv_timer_t*>(std::malloc(sizeof(uv_timer_t)));
+  CHECK_TRUE(foreign != nullptr);
+  CHECK_EQ(uv_timer_init(loop->raw(), foreign), 0);
+  foreign->data = reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+  // Closed but not yet reaped: it is exactly the state that made uv_walk() hand
+  // a foreign handle to the destructor.
+  uv_close(reinterpret_cast<uv_handle_t*>(foreign), nullptr);
+
+  loop.reset();
+  std::free(foreign);
+
+  CHECK_EQ(Loop::CloseFailures(), 0u);
 }

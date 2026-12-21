@@ -4,8 +4,10 @@
 
 #include <uvpp/signal.h>
 
+#include <algorithm>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 #include <uvpp/error.h>
 #include <uvpp/loop.h>
@@ -16,6 +18,23 @@ namespace {
 struct SignalCore : HandleCore {
   uv_signal_t signal{};
   std::function<void(int)> callback;
+
+  // Coroutines parked in NextSignal(), oldest first. Guarded by HandleCore::mutex.
+  std::vector<std::shared_ptr<detail::SignalSlot>> waiters;
+
+  /// The handle is closed: no delivery can ever arrive, so fail the waiters
+  /// instead of leaving them parked until the loop itself stops.
+  void OnClosed() noexcept override {
+    std::vector<std::shared_ptr<detail::SignalSlot>> parked;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      callback = nullptr;
+      parked.swap(waiters);
+    }
+    for (auto& slot : parked) {
+      slot->Deliver(UV_EOF, 0);
+    }
+  }
 };
 
 // libuv's Windows backend accepts almost any in-range number, but the console
@@ -120,13 +139,74 @@ void Signal::Stop() {
   uv_signal_stop(&core->signal);
 }
 
+int Signal::Park(const std::shared_ptr<detail::SignalSlot>& slot) {
+  auto* core = core_as<SignalCore>();
+  if (core == nullptr) {
+    return UV_EOF;  // already closed and detached: no delivery can arrive
+  }
+  if (!slot) {
+    return UV_EBADF;
+  }
+  std::lock_guard<std::mutex> lock(core->mutex);
+  if (core->closed.load(std::memory_order_acquire)) {
+    return UV_EOF;
+  }
+  core->waiters.push_back(slot);
+  return 0;
+}
+
+void Signal::Unpark(const std::shared_ptr<detail::SignalSlot>& slot) {
+  auto* core = core_as<SignalCore>();
+  if (core == nullptr) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(core->mutex);
+  core->waiters.erase(std::remove(core->waiters.begin(), core->waiters.end(), slot),
+                      core->waiters.end());
+}
+
+std::size_t Signal::PendingWaiters() const {
+  auto* core = core_as<SignalCore>();
+  if (core == nullptr) {
+    return 0;
+  }
+  std::lock_guard<std::mutex> lock(core->mutex);
+  return core->waiters.size();
+}
+
 void Signal::OnSignal(uv_signal_t* handle, int signum) {
   auto* core = static_cast<SignalCore*>(handle->data);
 
+  std::shared_ptr<detail::SignalSlot> waiter;
   std::function<void(int)> callback;
   {
     std::lock_guard<std::mutex> lock(core->mutex);
-    callback = core->callback;
+
+    // A cancelled wait leaves its slot behind as a dead entry: it is cheap to
+    // drop here, and the awaiter may already be gone.
+    core->waiters.erase(
+        std::remove_if(core->waiters.begin(), core->waiters.end(),
+                       [](const std::shared_ptr<detail::SignalSlot>& parked) {
+                         return parked->completed;
+                       }),
+        core->waiters.end());
+
+    if (!core->waiters.empty()) {
+      waiter = core->waiters.front();
+      core->waiters.erase(core->waiters.begin());
+    } else {
+      callback = core->callback;
+    }
+  }
+
+  if (waiter) {
+    // One loop hop, for the same reason as Tcp::Accept(): a uniform delivery
+    // contract, never resuming a coroutine from inside a libuv callback.
+    Loop* loop = core->loop;
+    if (loop == nullptr || !loop->Post([waiter, signum]() { waiter->Deliver(0, signum); })) {
+      waiter->Deliver(0, signum);
+    }
+    return;
   }
 
   if (callback) {

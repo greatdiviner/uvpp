@@ -10,8 +10,12 @@
 
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <string_view>
 #include <vector>
+
+#include <uvpp/buffer.h>
+#include <uvpp/cancel.h>
 
 namespace uvpp {
 
@@ -28,7 +32,8 @@ constexpr std::size_t kDefaultStreamReadBuffer = 16 * 1024;
 ///
 /// Tcp and Pipe are the same handle kind to libuv (uv_stream_t), so they share
 /// the read path (alloc/read callbacks over one reusable buffer), the write path
-/// (heap allocated uv_write_t requests) and the connect path (uv_connect_t).
+/// (heap allocated uv_write_t requests), the write-queue watermark and the
+/// connect path (uv_connect_t).
 /// Only creation, bind/listen and the connect syscall differ, and those stay in
 /// the concrete class. The point of the split is that there is exactly one
 /// implementation of the read/write state machine, so a fix lands in both.
@@ -39,6 +44,17 @@ struct UVPP_API StreamState {
 
   uv_connect_t connect_request{};
   std::function<void(int)> connect_callback;
+
+  /// Where coalesced writes get their bytes. Null means `ByteBufferPool::Default()`.
+  std::shared_ptr<ByteBufferPool> write_pool;
+
+  /// Coroutines parked in `Drain()`: "wake me when the write queue is <= low".
+  /// Guarded by HandleCore::mutex, like the rest of the cross-thread state.
+  struct DrainWaiter {
+    std::size_t low = 0;
+    std::shared_ptr<Op> slot;
+  };
+  std::vector<DrainWaiter> write_drains;
 };
 
 // --- reading -----------------------------------------------------------------
@@ -54,9 +70,39 @@ void StreamSetReadBufferSize(HandleCore* core, std::size_t bytes);
 
 // --- writing -----------------------------------------------------------------
 
-/// Copies |data| into a request and queues it.
+/// Copies |data| into a request and queues it (one segment through StreamWriteV).
 int StreamWrite(HandleCore* core, uv_stream_t* stream, std::string_view data,
                 std::function<void(int)> done);
+
+/// Queues |count| segments as *one* write: they are coalesced into a single
+/// pooled buffer and handed to `uv_write` in one call, so a header + body pair
+/// costs one request and one writev(), not two of each.
+int StreamWriteV(HandleCore* core, const std::string_view* parts, std::size_t count,
+                 std::function<void(int)> done);
+
+/// Queues one write of bytes the caller owns. `uv_write` does not copy, so
+/// |owner| is kept alive by the request until libuv finished - that is what makes
+/// a zero-copy write safe against cancellation and handle teardown.
+/// |slice| must be a view into |owner| (empty means "the whole buffer").
+int StreamWriteShared(HandleCore* core, std::shared_ptr<const ByteBuffer> owner, std::string_view slice,
+                      std::function<void(int)> done);
+
+/// uv_stream_get_write_queue_size(): bytes queued but not accepted by the kernel.
+std::size_t StreamWriteQueueSize(HandleCore* core);
+
+/// Parks |slot| until the write queue is at most |low| bytes. Returns 0 when that
+/// is already true (nothing parked), 1 when parked, a negative code otherwise.
+int StreamAwaitDrain(HandleCore* core, std::size_t low, const std::shared_ptr<Op>& slot);
+
+/// Removes a parked drain slot (cancellation, or an awaiter that went away).
+void StreamRemoveDrain(HandleCore* core, const Op* slot);
+
+/// Sets the pool coalesced writes acquire from (null restores the default).
+void StreamSetWritePool(HandleCore* core, std::shared_ptr<ByteBufferPool> pool);
+
+/// Fails every parked drain waiter: the handle is closing and the queue will
+/// never fall on its own. Called from the stream cores' OnClosed().
+void StreamFailDrainWaiters(HandleCore* core) noexcept;
 /// Hands |data| to the kernel if it has room right now, without queueing.
 int StreamTryWrite(HandleCore* core, uv_stream_t* stream, std::string_view data);
 int StreamShutdown(HandleCore* core, uv_stream_t* stream, std::function<void(int)> done);

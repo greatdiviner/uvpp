@@ -17,7 +17,15 @@
 
 namespace uvpp {
 
+class Handle;
 class Loop;
+
+namespace detail {
+/// The core behind a wrapper, for the stream helpers that need it (the write-queue
+/// `Drain()` wait). Public on purpose: `Handle::core()` is protected, and the
+/// transport adapters are not subclasses of the handle they wrap.
+HandleCore* CoreOf(const Handle* handle) noexcept;
+}  // namespace detail
 
 /// Base class of every uvpp handle wrapper.
 ///
@@ -104,6 +112,7 @@ class UVPP_API Handle : public std::enable_shared_from_this<Handle> {
 
  private:
   friend void detail::FinishClose(uv_handle_t* node);
+  friend HandleCore* detail::CoreOf(const Handle* handle) noexcept;
   friend class Loop;  // closes and detaches handles during loop teardown
 
   std::atomic<HandleCore*> core_{nullptr};

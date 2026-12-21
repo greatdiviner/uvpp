@@ -13,6 +13,7 @@
 
 #include <uvpp/detail/resolve_backend.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -63,11 +64,24 @@ void OnResolved(uv_getaddrinfo_t* request, int status, addrinfo* result) {
 
   std::vector<Address> addresses;
   if (status == 0 && result != nullptr) {
+    const bool transport_unspecified = state->hints.ai_socktype == 0;
     for (addrinfo* it = result; it != nullptr; it = it->ai_next) {
       Address address;
-      address.socktype = it->ai_socktype;
-      address.protocol = it->ai_protocol;
-      if (it->ai_addr != nullptr && FillAddress(it->ai_addr, &address)) {
+      // getaddrinfo() returns one entry per socket type (stream / datagram /
+      // raw) when the caller did not pin a transport, so the same IP shows up
+      // up to three times. uvpp::Address models "one IP:port", so collapse
+      // those and report the transport as unspecified unless it was requested;
+      // this keeps Linux byte-for-byte compatible with the Windows / Apple
+      // backends, which never fan out by transport.
+      address.socktype = transport_unspecified ? 0 : it->ai_socktype;
+      address.protocol = transport_unspecified ? 0 : it->ai_protocol;
+      if (it->ai_addr == nullptr || !FillAddress(it->ai_addr, &address)) {
+        continue;
+      }
+      const bool duplicate = std::any_of(addresses.begin(), addresses.end(), [&](const Address& seen) {
+        return seen.family == address.family && seen.ip == address.ip && seen.port == address.port;
+      });
+      if (!duplicate) {
         addresses.push_back(std::move(address));
       }
     }
@@ -160,6 +174,14 @@ class ThreadPoolResolverBackend final : public ResolverBackend {
 std::unique_ptr<ResolverBackend> CreateThreadPoolResolverBackend(Loop* loop) {
   return std::unique_ptr<ResolverBackend>(new ThreadPoolResolverBackend(loop));
 }
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+// Platforms with no public asynchronous resolver API (Linux, Android, *BSD):
+// there is no native backend, so uvpp::Resolver falls back to the thread pool
+// above. Defining the factory here keeps every target linkable; without it
+// libuvpp simply fails to link on Linux.
+std::unique_ptr<ResolverBackend> CreateResolverBackend(Loop*) { return nullptr; }
+#endif
 
 }  // namespace detail
 }  // namespace uvpp

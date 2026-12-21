@@ -1,5 +1,10 @@
 // Thread pool work: fan out N blocking jobs, collect the results on the loop.
 //
+// The shape worth copying: submit from the loop thread, do the blocking part on
+// a pool thread, and treat the completion callback as "we are on the loop thread
+// again". The last completion owns the shutdown, so Join() is the only thing
+// main() has to wait for.
+//
 // SPDX-License-Identifier: MIT
 
 #include <atomic>
@@ -11,13 +16,20 @@
 
 #include <uvpp/uvpp.h>
 
+namespace {
+
+constexpr int kJobs = 8;  // file scope: the callbacks compare against it
+
+}  // namespace
+
 int main() {
   using namespace std::chrono_literals;
 
-  constexpr int kJobs = 8;
-
   uvpp::LoopThread loop_thread("uvpp.example.work");
-  loop_thread.Start();
+  if (loop_thread.Start() < 0) {
+    std::fprintf(stderr, "could not start the loop thread\n");
+    return 1;
+  }
 
   std::atomic<int> done{0};
   std::vector<std::shared_ptr<uvpp::Work>> jobs;
@@ -26,24 +38,26 @@ int main() {
   loop_thread.RunInLoopSync([&]() {
     for (int i = 0; i < kJobs; ++i) {
       jobs.push_back(uvpp::Work::Submit(
-          loop_thread.loop(),
+          uvpp::Loop::Current(),
           [i]() {
-            // Runs on a pool thread: blocking is fine here, touching the loop
-            // is not.
+            // Pool thread: blocking is fine here, touching the loop is not.
             std::this_thread::sleep_for(std::chrono::milliseconds(100 + 20 * i));
           },
-          [&, i](int status) {
+          [&done, i](int status) {
+            // Loop thread again, so Loop::Current() is the right way to reach
+            // it. Do not call LoopThread::loop() here: it is null once the
+            // thread has joined, and callbacks can still be drained afterwards.
+            uvpp::Loop* loop = uvpp::Loop::Current();
             std::printf("job %d finished with status %d (on loop thread: %d)\n", i, status,
-                        loop_thread.loop()->IsLoopThread() ? 1 : 0);
+                        loop != nullptr && loop->IsLoopThread() ? 1 : 0);
             if (done.fetch_add(1) + 1 == kJobs) {
-              loop_thread.loop()->Stop();
+              loop->Stop();
             }
           }));
     }
   });
 
-  loop_thread.Stop();
-  loop_thread.Join();
+  loop_thread.Join();  // returns once the last completion stopped the loop
   std::printf("%d jobs completed\n", done.load());
-  return 0;
+  return done.load() == kJobs ? 0 : 1;
 }

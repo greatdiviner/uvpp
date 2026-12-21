@@ -23,22 +23,76 @@ constexpr std::size_t kMaxUvBufLength = 0xFFFFFFFFu;
 /// One in-flight uv_write() request. Lives until libuv reports completion, which
 /// includes the "handle got closed" case (libuv then calls back with
 /// UV_ECANCELED), just like the core reference of a handle.
+///
+/// |owner| is the lifetime story of the bytes: uv_write() never copies, it only
+/// remembers the pointer until the callback. Owning a shared_ptr to the buffer
+/// (pooled, or one the caller handed to WriteShared) means the write can be
+/// cancelled, abandoned or outlived by its handle and libuv still writes into
+/// live memory.
 struct WriteRequest {
   uv_write_t request{};
-  std::string data;
+  std::shared_ptr<const ByteBuffer> owner;
   std::function<void(int)> callback;
 };
+
+/// The empty payload uv_write() needs for a zero length write.
+char kEmptyPayload = 0;
 
 struct ShutdownRequest {
   uv_shutdown_t request{};
   std::function<void(int)> callback;
 };
 
+/// Wakes the coroutines parked in Drain() whose watermark the queue has fallen to.
+///
+/// Called *after* the completion callback, because resuming a coroutine there may
+/// itself queue another write: the decision "is the queue low now" has to be made
+/// after that, not before. The waiters are collected under the mutex and resumed
+/// without it - a resumed coroutine may call Drain() again, and parking is
+/// exactly what takes the same mutex.
+void NotifyDrainWaiters(HandleCore* core, uv_stream_t* stream) {
+  StreamState* state = core->stream_state();
+  if (state == nullptr) {
+    return;
+  }
+  std::vector<std::shared_ptr<Op>> ready;
+  {
+    std::lock_guard<std::mutex> lock(core->mutex);
+    const std::size_t queued = uv_stream_get_write_queue_size(stream);
+    auto& parked = state->write_drains;
+    for (auto it = parked.begin(); it != parked.end();) {
+      if (queued <= it->low) {
+        ready.push_back(std::move(it->slot));
+        it = parked.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (auto& slot : ready) {
+    slot->Complete();
+  }
+}
+
 void OnWrite(uv_write_t* request, int status) {
   // uv_write_t is the first member, so the addresses coincide.
   std::unique_ptr<WriteRequest> holder(reinterpret_cast<WriteRequest*>(request));
+  auto* stream = reinterpret_cast<uv_stream_t*>(request->handle);
+  auto* core = stream != nullptr ? static_cast<HandleCore*>(request->handle->data) : nullptr;
+
   if (holder->callback) {
     holder->callback(status);
+  }
+  holder->owner.reset();  // release before waking anyone: a woken write may reuse it
+  if (core != nullptr && stream != nullptr) {
+    if (uv_is_closing(reinterpret_cast<uv_handle_t*>(stream))) {
+      // Closing discards whatever is still queued, so the queue does fall to zero -
+      // but the bytes were thrown away, not drained. Reporting success here would
+      // let an application believe a peer received data that never left.
+      StreamFailDrainWaiters(core);
+    } else {
+      NotifyDrainWaiters(core, stream);
+    }
   }
 }
 
@@ -160,29 +214,173 @@ void StreamSetReadBufferSize(HandleCore* core, std::size_t bytes) {
 
 int StreamWrite(HandleCore* core, uv_stream_t* stream, std::string_view data,
                 std::function<void(int)> done) {
-  if (core == nullptr || stream == nullptr) {
+  if (stream == nullptr) {
+    return UV_EBADF;
+  }
+  return StreamWriteV(core, &data, 1, std::move(done));
+}
+
+int StreamWriteV(HandleCore* core, const std::string_view* parts, std::size_t count,
+                 std::function<void(int)> done) {
+  if (core == nullptr) {
+    return UV_EBADF;
+  }
+  auto* stream = reinterpret_cast<uv_stream_t*>(core->node);
+  if (stream == nullptr) {
     return UV_EBADF;
   }
   if (core->close_requested.load(std::memory_order_acquire)) {
     return UV_ECANCELED;
   }
-  // uv_buf_t::len is a 32 bit unsigned on every platform.
-  if (data.size() > UINT_MAX) {
-    return UV_EINVAL;
+
+  std::size_t total = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    // uv_buf_t::len is a 32 bit unsigned on every platform.
+    if (parts[i].size() > UINT_MAX || total > UINT_MAX - parts[i].size()) {
+      return UV_EINVAL;
+    }
+    total += parts[i].size();
   }
 
   auto* request = new WriteRequest();
-  request->data.assign(data.data(), data.size());
   request->callback = std::move(done);
 
-  uv_buf_t buf = uv_buf_init(request->data.empty() ? const_cast<char*>("") : &request->data[0],
-                             static_cast<unsigned>(request->data.size()));
+  if (total == 0) {
+    // Nothing to copy and nothing to own: uv_write() with a zero length buffer.
+    uv_buf_t buf = uv_buf_init(&kEmptyPayload, 0);
+    const int rc = uv_write(&request->request, stream, &buf, 1, &OnWrite);
+    if (rc < 0) {
+      delete request;
+    }
+    return rc;
+  }
 
+  const std::shared_ptr<ByteBufferPool> pool = [&] {
+    StreamState* state = core->stream_state();
+    if (state != nullptr && state->write_pool) {
+      return state->write_pool;
+    }
+    return ByteBufferPool::Default();
+  }();
+  std::shared_ptr<ByteBuffer> buffer = pool->Acquire(total);
+  for (std::size_t i = 0; i < count; ++i) {
+    buffer->Append(parts[i]);
+  }
+  request->owner = buffer;
+
+  uv_buf_t buf = uv_buf_init(buffer->Data(), static_cast<unsigned>(buffer->Size()));
   const int rc = uv_write(&request->request, stream, &buf, 1, &OnWrite);
   if (rc < 0) {
     delete request;
   }
   return rc;
+}
+
+int StreamWriteShared(HandleCore* core, std::shared_ptr<const ByteBuffer> owner, std::string_view slice,
+                      std::function<void(int)> done) {
+  if (core == nullptr || !owner) {
+    return UV_EBADF;
+  }
+  auto* stream = reinterpret_cast<uv_stream_t*>(core->node);
+  if (stream == nullptr) {
+    return UV_EBADF;
+  }
+  if (core->close_requested.load(std::memory_order_acquire)) {
+    return UV_ECANCELED;
+  }
+  if (slice.empty()) {
+    slice = owner->View();
+  } else {
+    // The slice must be a view into |owner|: the request keeps that buffer alive
+    // and nothing else, so a view into someone else's memory would dangle.
+    const char* base = owner->Data();
+    const char* end = base + owner->Size();
+    if (slice.data() < base || slice.data() > end || slice.size() > static_cast<std::size_t>(end - slice.data())) {
+      return UV_EINVAL;
+    }
+  }
+  if (slice.size() > UINT_MAX) {
+    return UV_EINVAL;
+  }
+
+  auto* request = new WriteRequest();
+  request->callback = std::move(done);
+  request->owner = std::move(owner);
+
+  uv_buf_t buf = uv_buf_init(slice.empty() ? &kEmptyPayload : const_cast<char*>(slice.data()),
+                             static_cast<unsigned>(slice.size()));
+  const int rc = uv_write(&request->request, stream, &buf, 1, &OnWrite);
+  if (rc < 0) {
+    delete request;
+  }
+  return rc;
+}
+
+std::size_t StreamWriteQueueSize(HandleCore* core) {
+  if (core == nullptr) {
+    return 0;
+  }
+  auto* stream = reinterpret_cast<uv_stream_t*>(core->node);
+  return stream == nullptr ? 0 : uv_stream_get_write_queue_size(stream);
+}
+
+int StreamAwaitDrain(HandleCore* core, std::size_t low, const std::shared_ptr<Op>& slot) {
+  StreamState* state = core != nullptr ? core->stream_state() : nullptr;
+  if (state == nullptr || !slot) {
+    return UV_EBADF;
+  }
+  auto* stream = reinterpret_cast<uv_stream_t*>(core->node);
+  {
+    std::lock_guard<std::mutex> lock(core->mutex);
+    if (stream == nullptr || uv_stream_get_write_queue_size(stream) <= low) {
+      return 0;  // already low: nothing to park
+    }
+    state->write_drains.push_back(StreamState::DrainWaiter{low, slot});
+  }
+  return 1;
+}
+
+void StreamRemoveDrain(HandleCore* core, const Op* slot) {
+  StreamState* state = core != nullptr ? core->stream_state() : nullptr;
+  if (state == nullptr || slot == nullptr) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(core->mutex);
+  auto& parked = state->write_drains;
+  for (auto it = parked.begin(); it != parked.end(); ++it) {
+    if (it->slot.get() == slot) {
+      parked.erase(it);
+      return;
+    }
+  }
+}
+
+void StreamSetWritePool(HandleCore* core, std::shared_ptr<ByteBufferPool> pool) {
+  StreamState* state = core != nullptr ? core->stream_state() : nullptr;
+  if (state == nullptr) {
+    return;
+  }
+  state->write_pool = std::move(pool);
+}
+
+void StreamFailDrainWaiters(HandleCore* core) noexcept {
+  StreamState* state = core != nullptr ? core->stream_state() : nullptr;
+  if (state == nullptr) {
+    return;
+  }
+  std::vector<std::shared_ptr<Op>> parked;
+  {
+    std::lock_guard<std::mutex> lock(core->mutex);
+    for (auto& waiter : state->write_drains) {
+      parked.push_back(std::move(waiter.slot));
+    }
+    state->write_drains.clear();
+  }
+  // The waiter derives "the stream went away" from the handle state (IsClosing or
+  // !IsOpen), so there is nothing to write into the slot besides "you may run".
+  for (auto& slot : parked) {
+    slot->Complete();
+  }
 }
 
 int StreamTryWrite(HandleCore* core, uv_stream_t* stream, std::string_view data) {

@@ -9,9 +9,11 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 
+#include <uvpp/buffer.h>
 #include <uvpp/endpoint.h>
 #include <uvpp/handle.h>
 
@@ -92,6 +94,13 @@ class UVPP_API Pipe : public Handle {
 
   /// Copies |data| and queues it; |done| runs after the whole buffer was written.
   int Write(std::string_view data, WriteCallback done = {});
+  /// All segments as one write (one request, one writev()).
+  int WriteV(std::span<const std::string_view> parts, WriteCallback done = {});
+  /// Zero copy; |owner| outlives the request. |slice| must view into |owner|.
+  int WriteShared(std::shared_ptr<const ByteBuffer> owner, std::string_view slice = {},
+                  WriteCallback done = {});
+  /// Pool the coalescing writes copy into (null = the process-wide default).
+  void SetWritePool(std::shared_ptr<ByteBufferPool> pool);
   /// Writes what the pipe accepts right now (> 0, 0, or UV_EAGAIN).
   int TryWrite(std::string_view data);
   /// Half-closes the sending side. |done| runs when libuv finished.

@@ -1,10 +1,10 @@
 # uvpp
 
-把 libuv 封装成 **C++23** 的 RAII / 智能指针接口：句柄由 `std::shared_ptr` 拥有，析构即关闭，跨线程用 `uv_async` 唤醒，loop 与线程解耦，**全部错误走错误码，库内不使用 C++ 异常**。C++23 不是装饰：`uvpp::Task` 建立在 `std::coroutine` 上，`uvpp::expected` 用的是 `std::expected`。
+把 libuv 封装成 **C++23** 的 RAII / 智能指针接口：句柄由 `std::shared_ptr` 拥有，析构即关闭，跨线程用 `uv_async` 唤醒，loop 与线程解耦，**全部错误走错误码，库内不使用 C++ 异常**。C++23 不是装饰：`uvpp::Task` 建立在 `std::coroutine` 上，写起来接近 Go（`UVPP_GO` / `UVPP_DEFER` / `Channel` / `WaitGroup` / `Event` / `Mutex`），错误用自带的 `uvpp::Result<T>`（`std::expected` 要 GCC 12，而地板是 Ubuntu 22.04 的 GCC 11）。
 
 - libuv 版本：**v1.53.0**（CMake 默认值，可通过 `UVPP_LIBUV_TAG` 改）；**最低 1.41.0**，低版本在 configure 阶段直接失败，`src/version.cc` 的 `static_assert` 再兜一层
 - 语言 / 编译器下限：**C++23**，GCC ≥ 11、Clang ≥ 16、MSVC ≥ 19.35（VS 2022 17.5）；低于门槛时 configure 直接给出人话报错。无第三方依赖（除 libuv 本身）；库目标默认以 `-fno-exceptions` / `/EHs-c-` 编译
-- 已实测：Windows 10/11 x64 + MSVC 14.44（Debug / Release，90 个单测全绿；静态与共享构建均 0 警告）
+- 已实测：Linux x86_64 / GCC 11.4 —— **128 单测全绿**（3 次连续运行无 flake）、ASan + UBSan + LeakSan 全量 0 报告、clean 重编 0 警告、13 个示例全部 exit 0、shared + install + `find_package(uvpp 3.2)` 的外部 consumer 通过；Windows 10/11 x64 + MSVC 14.44 在 v3.1 时代实测全绿（Debug / Release、静态与共享均 0 警告），v3.2 的写路径待 Windows 侧复测
 - 已具备构建支持：macOS arm64、Linux x86_64、Android arm64-v8a、iOS arm64（交叉编译默认关测试，需对应 SDK/NDK 实机验证）
 
 ## 错误处理：只有错误码
@@ -29,7 +29,7 @@ if (rc < 0) { /* ... */ }
 | `Async` | `uv_async_t` | 跨线程唤醒 / 投递（libuv 唯一线程安全的句柄） | `Send()` 任意线程 |
 | `Timer` | `uv_timer_t` | 一次性 / 重复定时器，`Again()`、`SetSelfClosing()` | 启动/停止在 loop 线程 |
 | `Poll` | `uv_poll_t` | fd / socket 可读可写、断开、优先级 | 启动/停止在 loop 线程 |
-| `Signal` | `uv_signal_t` | 进程信号 → 回调，支持 oneshot | 启动/停止在 loop 线程 |
+| `Signal` | `uv_signal_t` | 进程信号 → 回调，支持 oneshot；协程里用 `co_await NextSignal(sig)` 直接等一次投递 | 启动/停止在 loop 线程 |
 | `Idle` / `Prepare` / `Check` | `uv_idle_t` 等 | 每次迭代的三个钩子（Prepare/Check 可夹住 poll 测耗时） | 同上 |
 | `Work` | `uv_queue_work` | 线程池跑阻塞任务，回调回 loop 线程 | `Submit()` 任意线程 |
 | `Tcp` | `uv_tcp_t` | **客户端**（`Connect`）与**服务端**（`Bind`+`Listen`+accept 回调），`ReadStart/Write/TryWrite/Shutdown/SetNoDelay/SetKeepAlive`，`WriteQueueSize/NativeSocket` | loop 线程（`Close()` 除外） |
@@ -41,6 +41,17 @@ if (rc < 0) { /* ... */ }
 | `Resolver` / `ResolveRequest` | `GetAddrInfoExW` / `CFHost` / `uv_getaddrinfo` | 异步域名解析，返回值是 `Address` 而非 `addrinfo*`；`Reverse()` 做反向解析 | `Resolve()` 任意线程，回调在 loop 线程 |
 | `Task<T>` / `Spawn` | `std::coroutine` | **Go 风格协程**：惰性、move-only、帧随作用域销毁；`UVPP_GO` 起一个 detached 协程 | `Spawn()` 任意线程（跨线程自动 marshal） |
 | `Sleep` / `SchedYield` | `uv_timer` / `uv_async` | 协程内定时等待与让出 tick（`time.Sleep` / `runtime.Gosched`） | 协程内，loop 线程 |
+| `JoinHandle` / `Spawn` | — | **可等待的 `go`**：`co_await` 即 join，`Cancel()` 触发协作取消，`done()` 轮询 | `Spawn()` 任意线程 |
+| `TaskGroup` / `WhenAll` / `WhenAny` | — | 一组协程的统一 join / 统一取消 | 协程内 |
+| `ErrGroup` | — | Go 的 `errgroup`：第一个失败决定组错误并取消其余成员；**自己取消不算失败** | 协程内 |
+| `AsyncOnce` / `Semaphore` / `Ticker` | `uv_timer` | `sync.Once`（失败粘住、取消可重试）、计数信号量、`time.Ticker`（慢订阅者合并 tick） | 协程内 |
+| `CancelToken` / `CancelSource` / `Deadline` | `uv_timer` | **协作取消**：`context.WithCancel` / `WithTimeout`；被取消的 `co_await` 返回 `UV_ECANCELED` | `Cancel()` 任意线程 |
+| `Result<T>` / `UVPP_TRY` | — | 错误码 + 值的联合体（`std::expected` 的最小子集），没有异常也能 `?` 式传播 | 无约束 |
+| `Channel<T>` | — | Go 的有缓冲/无缓冲 channel：`Send/Recv/TrySend/TryRecv/Close`，可选 `CancelToken` 限时 | 协程内；`Close` 任意线程 |
+| `WaitGroup` / `Event` / `Mutex` | — | `sync.WaitGroup`、`close(done)` 广播、公平协程互斥量 | 协程内 |
+| `NextSignal` | `uv_signal_t` | Go 的 `<-sigCh`：`Result<int>` 拿到信号号；`UV_ECANCELED` 超时、`UV_EOF` 句柄已关 | 协程内，loop 线程 |
+| **`Stream` / `Listener`** + `TcpStream` / `TcpListener` / `PipeStream` / `PipeListener` | — | **传输抽象**：TCP 与管道的统一读写面（`Read`/`Write`/`WriteV`/`WriteShared`/`Drain`/`Shutdown`/`WaitClosed`/`Close` + `Accept`），协议代码写一次；`ReadExactly`/`ReadUntil` 是建在它上面的分帧；测试里可换成 `MemoryStream` | 协程内，loop 线程 |
+| `ByteBuffer` / `ByteBufferPool` | — | **写路径的字节容器**：可增长/可消费的连续字节，按 5 档 size class 池化复用（`Acquire` 返回 `shared_ptr`，池先死则直接 delete）；`WriteV` 与 `WriteShared` 都从池里拿 | 无约束（池内部加锁） |
 | `ConnectTo` / `WriteTo` / `ReadFrom` / `ConnectPipe` / `Lookup` | `uv_connect` / `uv_write` / `uv_read` / `getaddrinfo` | **`co_await` 版 I/O**，失败以 `int` 错误码返回，不用异常 | 协程内，loop 线程 |
 
 设计取舍与参考实现缺陷逐条分析见 [docs/DESIGN.md](docs/DESIGN.md)。
@@ -52,49 +63,131 @@ if (rc < 0) { /* ... */ }
 ```cpp
 using namespace std::chrono_literals;
 
-uvpp::Task<void> Session(uvpp::Loop* loop, std::shared_ptr<uvpp::Tcp> connection) {
-  UVPP_DEFER(connection->Close());                 // 协程退出（含帧被销毁）时执行
+uvpp::Task<uvpp::Result<void>> Session(std::shared_ptr<uvpp::Tcp> connection) {
+  UVPP_DEFER(connection->Close());                       // 离开作用域（含帧被销毁）时执行
   for (;;) {
-    uvpp::ReadResult result = co_await uvpp::ReadFrom(connection.get());
-    if (result.status != 0) co_return;             // UV_EOF / 错误都是返回值
-    const int rc = co_await uvpp::WriteTo(connection.get(), result.data);
-    if (rc != 0) co_return;
+    auto chunk = co_await uvpp::ReadFrom(connection.get());
+    if (!chunk) co_return uvpp::Result<void>{};          // UV_EOF：对端关了，读完就走
+    UVPP_TRY_VOID(co_await uvpp::WriteTo(connection.get(), *chunk));
   }
 }
 
-uvpp::Task<void> Client(uvpp::Loop* loop, uvpp::Endpoint server) {
-  int error = 0;
-  auto socket = uvpp::Tcp::Create(loop, &error);
-  if (!socket) co_return;
-  UVPP_DEFER(socket->Close());
-
-  if (co_await uvpp::ConnectTo(socket.get(), server) != 0) co_return;
-  if (co_await uvpp::WriteTo(socket.get(), "hello\n") != 0) co_return;
-
-  uvpp::ReadResult echo = co_await uvpp::ReadFrom(socket.get());
-  std::printf("echo: %.*s", int(echo.data.size()), echo.data.data());
-
-  co_await uvpp::Sleep(loop, 50ms);                // 协程内的定时等待
-  loop->Stop();
+uvpp::Task<uvpp::Result<void>> Serve(uvpp::Loop* loop, std::shared_ptr<uvpp::Tcp> server) {
+  for (;;) {                                             // accept 循环就是一个协程
+    auto accepted = co_await uvpp::Accept(server.get());
+    if (!accepted) co_return uvpp::Error(accepted.error());   // UV_EOF: 服务端已关闭
+    UVPP_GO(loop, Session(std::move(*accepted)));             // 一个连接一个协程
+  }
 }
 
-// 一个连接一个协程，和 Go 的 `go handle(conn)` 是同一件事
-server->Listen(64, [loop](int status, std::shared_ptr<uvpp::Tcp> conn) {
-  if (status != 0 || !conn) return;
-  UVPP_GO(loop, Session(loop, conn));
-});
+int main() {
+  auto loop = uvpp::Loop::Create();
+  auto server = uvpp::Tcp::Create(loop.get());
+  server->Bind(uvpp::Endpoint::AnyIpv4(8080));
+  server->Listen(128);                                   // 队列模式：连接由 Accept() 取
+
+  uvpp::Spawn(loop.get(), Serve(loop.get(), server));
+  loop->RunUntilIdle();                                  // 干完活自己返回，不需要 Stop()
+}
 ```
 
-语义（完整推演见 [DESIGN §16](docs/DESIGN.md)）：
+语义（完整推演见 [DESIGN §17](docs/DESIGN.md)）：
 
-- `uvpp::Task<T>` **惰性**：构造不执行代码，`co_await` 或 `UVPP_GO` 才开始跑。move-only，析构即销毁帧。
-- `UVPP_GO(loop, expr)` = Go 的 `go`：detached，无 join，跑完自毁帧并执行它的 `defer`；在 loop 线程外调用会自动 marshal 过去。
-- `UVPP_DEFER(stmt)` = Go 的 `defer`：作用域退出时执行，多个按逆序；协程里"作用域"就是帧，所以**被提前丢弃的协程也会执行 defer**。它不 `co_await`（帧销毁时挂起没有意义）。
-- 没有异常：awaiter 返回 `int` 错误码或 `{status, data}` 结构体，`await_suspend` 返回 `false` 表示"同步就失败了，直接往下走"。
-- 没有取消（v1）：`Loop::Stop()` + 销毁 loop 是唯一的停止手段，文档不装作有 `context`。
-- 不做 `co_await AcceptFrom(server)`：accept 是事件流不是一次性未来，硬包成 await 只会在"返回后拒绝后续连接"和"自己实现一个 accept 队列"之间二选一。
+- `uvpp::Task<T>` **惰性**：构造不执行代码，`co_await` 或 `Spawn()` 才开始跑。move-only。
+- `UVPP_GO(loop, expr)` = Go 的 `go`：detached，无 join，跑完自毁帧并执行它的 `defer`；在 loop 线程外调用会自动 marshal 过去。需要 join/取消时用 `uvpp::Spawn`，它返回 `JoinHandle`。
+- `UVPP_DEFER(stmt)` = Go 的 `defer`：作用域退出时执行，多个按逆序；协程里"作用域"就是帧，所以**被取消或被丢弃的协程也会执行 defer**。它不 `co_await`（帧销毁时挂起没有意义）。
+- 没有异常：`co_await` 的结果是 `Result<T>`（值或负错误码），`UVPP_TRY(name, expr)` / `UVPP_TRY_VOID(expr)` 做 `?` 式提前返回；await `JoinHandle` 得到 `UV_ECANCELED` 表示它被取消了。`await_suspend` 返回 `false` 表示"同步就失败了，直接往下走"。
+- loop 与 token 由 promise 自动注入：`co_await SleepFor(50ms)` 不用传 loop，每个协程自带 `CancelToken`，`JoinHandle::Cancel()` 开箱可用。
+- `Loop::Run()` 是"worker 线程"语义（只由 `Stop()` 退出），`Loop::RunUntilIdle()` 是"跑完就回来"语义（没有任务、没有挂起协程、没有 armed 句柄就返回）。
+  注意"armed 句柄"包含**一直不结束的 watcher**：一个还开着的 `Signal` 监听、一个 `RunEvery` 定时器，都会让 `RunUntilIdle()` 不返回——关停路径里要把它们 `Close()`/`Stop()`（`examples/coro_signal.cc` 就是这么做的）。
 
-可用 awaiter：`ConnectTo(Tcp*, Endpoint)`、`ConnectPipe(Pipe*, name)`、`WriteTo(stream*, view)`、`ReadFrom(stream*)`（一次一块，配 `UV_EOF` 判断收尾）、`Lookup(Resolver*, host, service)`、`Sleep(loop, ms)`、`SchedYield(loop)`。
+### 与 Go 的对应关系
+
+| Go | uvpp | 说明 |
+| --- | --- | --- |
+| `go f()` | `UVPP_GO(loop, f())` / `Spawn(loop, f())` | 后者返回 `JoinHandle`，可 join、可取消 |
+| `defer f()` | `UVPP_DEFER(f())` | 逆序执行；协程被销毁时也执行 |
+| `ctx, cancel := context.WithCancel(ctx)` | `CancelSource source{loop}; source.Token(); source.Cancel();` | 取消是协作式：只在可中断的 `co_await` 点生效 |
+| `context.WithTimeout(ctx, d)` | `Deadline deadline(loop, 500ms); deadline.Token();` | 内部就是一个 `Timer` |
+| `ch := make(chan T, n)` / `ch <- v` / `<-ch` / `close(ch)` | `Channel<T> ch(n); co_await ch.Send(v); co_await ch.Recv(); ch.Close();` | 关闭后 `Recv` 先读空缓冲再返回 `UV_EOF`，`Send` 返回 `UV_EPIPE` |
+| `var wg sync.WaitGroup` | `WaitGroup wg; wg.Add(); wg.Done(); co_await wg;` | `Count()==0` 时 `co_await` 立即返回 |
+| `close(done)` 广播 | `Event ev; ev.Set(); co_await ev;` | 一次性广播：`Set()` 幂等，唤醒当前与之后的等待者 |
+| `sync.Mutex` | `Mutex m; co_await m.Lock(); m.Unlock();` | FIFO 公平，`TryLock()` 不阻塞 |
+| `signal.Notify(ch, SIGINT)` / `<-ch` | `auto sig = Signal::Create(loop, SIGINT, {}); Result<int> s = co_await NextSignal(sig.get());` | 投递给最老的等待者；没人等时回落到回调；句柄关闭时等待者拿 `UV_EOF` |
+| `errgroup.Group` / `WithContext` | `ErrGroup g(loop); g.Go([](CancelToken t){...}); co_await g;` | 首个失败即取消兄弟并作为组结果；`g.Cancel()` 属于正常退出 |
+| `TaskGroup` / `WhenAll` / `WhenAny` | — | `~TaskGroup` 取消还没跑完的协程；join 完成后的唤醒走 `Post`，不在成员帧里内联恢复 |
+| `context.WithCancel(parent)` | `CancelSource child = CancelSource::Derived(parent.Token());` | 父子单向传播（父取消→子取消），子取消不影响父，可多级 |
+| `sync.Once` | `AsyncOnce once; co_await once.Do(init);` | 并发调用者共享一次初始化的结论；真实失败不重试，取消则允许重试 |
+| `semaphore.Weighted` | `Semaphore slots(8); co_await slots.Acquire(); slots.Release();` | FIFO；`Release()` 不必由持有者调用 |
+| `time.Ticker` | `Ticker t(loop, 1s); co_await t.Tick();` | 容量 1 的 channel：读得慢就合并 tick，`dropped()` 计数 |
+| `_, ok := <-ch` | `Result<T> r = co_await ch.Recv();` | `IsError(r, UV_EOF)` 就是 `!ok` |
+
+**为什么没有 `select`**：C++ 里 select 的每个分支都是不同类型（`Channel<int>` 与 `Channel<string>`），要统一就得类型擦除 + 每个分支注册/反注册 + 抢占仲裁，出错面比它解决的问题大。等价写法是 `Recv(token)` + `Deadline` + `WhenAny`：
+
+```cpp
+uvpp::Deadline deadline(loop, 1s);
+uvpp::Result<int> value = co_await ch.Recv(deadline.Token());   // 超时 -> UV_ECANCELED
+```
+
+### 传输抽象：`Stream` / `Listener`
+
+`Tcp` 和 `Pipe` 对 libuv 都是 `uv_stream_t`，但 C++ 层是两个独立类型、两套读写实现。上层（分帧、HTTP、代理、mock）如果要同时支持两者，就只能写模板或写两遍。`Stream` 就是那个缺失的接缝：
+
+```cpp
+Task<Result<void>> ServeLines(std::shared_ptr<uvpp::Stream> stream) {
+  UVPP_DEFER(stream->Close());
+  for (;;) {
+    auto line = co_await stream->ReadUntil("\n");       // 分帧建在 Read() 上
+    if (IsError(line, UV_EOF)) co_return Result<void>{};  // 对端关了
+    if (!line) co_return Error(line.error());
+    UVPP_TRY_VOID(co_await stream->Write(*line));         // 整块写完或报错
+  }
+}
+
+auto listener = TcpListener::Listen(Endpoint::AnyIpv4(8080));
+for (;;) {
+  auto accepted = co_await (*listener)->Accept();         // 换 PipeListener 即可换传输
+  if (!accepted) break;
+  UVPP_GO(Loop::Current(), ServeLines(*accepted));
+}
+```
+
+语义选择（都是为了不把问题藏起来）：
+
+- `Read()` 返回**一块**，不是"读到 EOF"——否则缓冲区无上界，背压就只能靠运气；`UV_EOF` 是"对端结束"的错误码，等价 Go 的 `io.EOF`。
+- `Write()` 吃掉**整个** buffer（内部循环处理部分写），调用方不必再写这个循环。
+- `ReadExactly(n)` / `ReadUntil(delim, limit)` 多读的字节留在流里，下次照用，不丢；`limit` 超了返回 `UV_EMSGSIZE` 而不是无限涨；`UV_EOF` 时残留的半条消息作为**成功**返回，最后一次调用才报 EOF。
+- `Shutdown()` 是半关闭（对端看到 EOF，自己还能读），`WaitClosed()` 让出 loop 等 `uv_close` 的回调跑完——阻塞式 `CloseAndWait()` 会冻住整条 loop，协程里不能用。
+
+### 写路径：`WriteV`、`WriteShared`、水位与 `Drain`
+
+`Write()` 只解决"这段字节发出去"，不解决"发四段拼起来的一个报文"和"对端读得慢时队列别无限涨"。这三件事由写路径负责：
+
+```cpp
+// 1) 多段一次写出：N 段先合并进一个池化 buffer，只发一次 uv_write
+auto sent = co_await stream->WriteV({http_header, body_prefix});
+
+// 2) 零拷贝借用：请求持有 buffer 的所有权，字节不进第二个副本
+co_await stream->WriteShared(pooled_body, std::string_view(pooled_body->Data() + off, len));
+
+// 3) 背压：队列高于水位时 Write 挂起这个协程（不是冻结 loop），降到 1/4 水位再继续
+stream->SetWriteHighWatermark(256 * 1024);
+
+// 4) 队列真的空了（生产者不是协程时的收尾）
+UVPP_TRY_VOID(co_await stream->Drain(0));
+```
+
+为什么合并而不是把 N 个 `uv_buf_t` 一次丢给 `uv_write`：libuv 的 iovec 写入要求**每个段的内存活到完成回调**，N 段就意味着 N 个所有权要跟着请求走、取消时逐个收回；合并成一块后请求只持有一个 `shared_ptr<const ByteBuffer>`，取消/关停路径只有一个所有权要管，代价是一次 `memcpy`——对 4 KiB~64 KiB 的协议帧，这比管 N 份生命周期便宜。
+
+水位默认 1 MiB，`SetWriteHighWatermark(0)` 关闭。它拦的是**并发写同一个流的多个协程**：单协程顺序 `co_await Write` 时队列本来就是空的（`Write` 返回即已交给内核），水位不会触发。
+
+`Drain(low)` 的语义是"队列降到 `low` 以内"，`Drain(0)` 就是"空了"。写路径被 `uv_close` 丢弃时它返回 `UV_ECANCELED` 而不是成功——队列归零也可能是"字节被扔掉"，两者不能混为一谈。
+
+示例：[`examples/stream_backpressure.cc`](examples/stream_backpressure.cc)（4 个生产者 × 1 MiB → 一个慢读者，打印观测到的队列峰值）。
+
+> **编译器坑（GCC 11）**：`co_await f(cond ? A() : B())` 里如果 `A()/B()` 产出**类类型临时量**，GCC 11.4 会先无条件求值第一个分支再判断条件（`-O0/-O2` 都复现，20 行可复现，与 uvpp 无关）。写成先落一个具名局部再传进去即可。uvpp 自己的测试就是这样写的。
+
+可用 awaiter：`ConnectTo`、`ConnectPipe`、`Accept`、`WriteTo`、`ReadFrom`、`Lookup`、`ReverseLookup`、`NextSignal`、`SleepFor`、`SchedYield`、`RunBlocking`、`OpenFile`/`ReadSome`/`WriteSome`/`StatPath`/`ListDir`/`Mkdir`/`Unlink`/`Rmdir`/`Rename`/`CopyFile`/`Access`，以及 `ReadFile`/`WriteFile`/`EnsureDir` 三个整文件协程。
 
 ## 快速开始
 
@@ -110,7 +203,7 @@ target_link_libraries(app PRIVATE uvpp::uvpp)
 
 # 方式二：先安装，再 find_package
 #   cmake --install build --prefix /opt/uvpp
-#   find_package(uvpp 2.3 REQUIRED)
+#   find_package(uvpp 3.0 REQUIRED)
 # 方式三：add_subdirectory(third_party/uvpp)
 ```
 
@@ -140,6 +233,33 @@ int main() {
 ```
 
 `Loop::RunAfter / RunEvery / MakeAsync / MakePoll / MakeSignal / MakeTcp / MakeResolver / MakeFs` 是不用自己 `Create` 的便捷工厂；一次性定时器可以直接 `loop->RunAfter(1s, cb)`。
+
+写协程程序时更短的路子是"一个 loop + `Spawn` + `RunUntilIdle`"，不需要自己建线程：
+
+```cpp
+#include <uvpp/uvpp.h>
+
+uvpp::Task<uvpp::Result<void>> Fetch() {
+  int rc = 0;
+  auto tcp = uvpp::Tcp::Create(uvpp::Loop::Current(), &rc);
+  if (!tcp) co_return uvpp::Error(rc);
+  UVPP_DEFER(tcp->Close());                                  // 帧被丢弃时也会执行
+
+  UVPP_TRY_VOID(co_await uvpp::ConnectTo(tcp.get(), uvpp::Endpoint::FromString("93.184.216.34:80")));
+  UVPP_TRY_VOID(co_await uvpp::WriteTo(tcp.get(), "HEAD / HTTP/1.0\r\n\r\n"));
+
+  auto reply = co_await uvpp::ReadFrom(tcp.get());            // Result<std::string>
+  if (!reply) co_return uvpp::Error(reply.error());
+  std::printf("%.*s", static_cast<int>(reply->size()), reply->data());
+  co_return uvpp::Result<void>{};
+}
+
+int main() {
+  auto loop = uvpp::Loop::Create();
+  uvpp::JoinHandle handle = uvpp::Spawn(loop.get(), Fetch());  // 可 join、可 Cancel
+  loop->RunUntilIdle();          // 协程全部结束（或 Stop()）后返回
+}
+```
 
 ## TCP 与 UDP：客户端 + 服务端
 
@@ -302,13 +422,14 @@ libuv 的硬约束：**一个 loop 只能被一个线程驱动；`uv_close`、`u
 - 关闭是异步的，但内存安全：每次 `Close()` 之后 libuv 还要跑一次 close 回调，uvpp 内部的引用计数保证那块内存活到那一刻（见 DESIGN 里的 `HandleCore` 协议）。
 - `CloseAndWait(timeout)` 阻塞到关闭真正完成；在 loop 线程内调用会退化为异步关闭并返回 `false`（否则会自锁）。
 - 在 loop 线程上析构句柄会**立即**关闭，之后不会再收到该句柄的任何回调。
-- `~Loop` 会关闭并解绑所有还活着的句柄（`uv_walk`），不执行队列里残余的任务（它们捕获的栈变量可能已经失效），然后在有界预算内 drain 掉 close 回调。
+- `~Loop` 只关闭并解绑 **uvpp 自己拥有的**句柄（内部维护注册表，不用 `uv_walk`：loop 被第三方共享时，别人的 `uv_handle_t::data` 是任意值，强转成 uvpp 的内部结构会崩），不执行队列里残余的任务（它们捕获的栈变量可能已经失效），然后在有界预算内 drain 掉 close 回调。
+- 拆除时**仍然挂起的协程帧会被 `destroy()`**（不是 `resume()`：此时句柄正在关闭，跑用户代码比丢弃更危险），它们的 `defer` 块照常执行；`Loop::LiveCoroutines()` 可以在关停前查还有多少个。
 
 ## 平台支持
 
 | 平台 | 最低版本 | 状态 | 构建命令 |
 | --- | --- | --- | --- |
-| Windows x64 (MSVC) | Windows 10 | 已编译 + 90 单测通过（Debug/Release，DNS 走 `GetAddrInfoExW`） | `cmake -S . -B build -G "Visual Studio 17 2022" -A x64` 然后 `cmake --build build --config Release` |
+| Windows x64 (MSVC) | Windows 10 | 已编译 + 单测通过（Debug/Release，DNS 走 `GetAddrInfoExW`） | `cmake -S . -B build -G "Visual Studio 17 2022" -A x64` 然后 `cmake --build build --config Release` |
 | macOS arm64 | macOS 11 Big Sur (2020) | 无本机验证，CI 覆盖（DNS 走 `CFHost`，已链 CFNetwork/CoreFoundation） | `cmake --preset macos-arm64 && cmake --build --preset macos-arm64` |
 | Linux x86_64 | Ubuntu 22.04 LTS（GCC 11，C++23 下限） | CI 覆盖（DNS 为线程池后端） | `cmake --preset linux-x64 && cmake --build --preset linux-x64` |
 | Android arm64-v8a | Android 10 (API 29) | 工具链就绪，需 NDK 验证（DNS 为线程池后端） | `ANDROID_NDK=/path/to/ndk cmake --preset android-arm64 && cmake --build --preset android-arm64` |
@@ -335,7 +456,7 @@ cmake --build build --config Debug          # 单配置生成器去掉 --config
 ./build/Debug/uvpp_tests.exe timer           # 按名字子串过滤
 ```
 
-测试是自带的轻量框架（`tests/test_framework.h`），覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数）、协程层（惰性、嵌套 `co_await` 的返回值、跨线程 `UVPP_GO` 的线程归属、`defer` 的逆序/可撤销/在协程完成与被销毁帧上执行、`Sleep` 实际等待时长与无 loop 时立即返回、`SchedYield` 真的让出 tick、TCP 与管道回显、连接失败以错误码返回、`Lookup` 解析 localhost），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
+测试是自带的轻量框架（`tests/test_framework.h`），当前 **128 个用例**，覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数）、协程层（惰性、嵌套 `co_await` 的返回值、跨线程 `UVPP_GO` 的线程归属、`defer` 的逆序/可撤销/在协程完成与被销毁帧上执行、`Sleep` 实际等待时长与无 loop 时立即返回、`SchedYield` 真的让出 tick、`Result`/`UVPP_TRY` 的错误传播、`JoinHandle` 的 join 与 `Cancel`、`TaskGroup`/`WhenAll`/`WhenAny`、`Deadline` 超时、`Channel` 的缓冲/无缓冲/关闭语义与取消收发、`WaitGroup`/`Event`/`Mutex`、`NextSignal` 的信号投递/超时取消/句柄关闭即失败、accept 循环与半关闭、fs 协程 `ReadFile`/`WriteFile`/`EnsureDir`/`Unlink`、`RunBlocking`、`RunUntilIdle` 的退出条件、TCP 与管道回显、连接失败以错误码返回、`Lookup` 解析 localhost），写路径（`ByteBuffer` 追加/消费/零填充、池的 size class 复用与上限、buffer 比池活得久、`WriteV` 合并成一次写、`WriteShared` 的所有权交接、水位把慢对端的队列压住、`Drain` 在队列空时才返回/取消/流被关停时返回 `UV_ECANCELED`），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
 
 ## 安装与接入
 
@@ -356,7 +477,7 @@ lib/cmake/uvpp/                  uvpp-config.cmake / uvpp-targets.cmake / Findli
 接入方只需要：
 
 ```cmake
-find_package(uvpp 2.3 REQUIRED)
+find_package(uvpp 3.0 REQUIRED)
 target_link_libraries(app PRIVATE uvpp::uvpp)
 ```
 
@@ -370,24 +491,29 @@ target_link_libraries(app PRIVATE uvpp::uvpp)
 cmake -S . -B build -DUVPP_BUILD_SHARED=ON
 ```
 
-打开后 uvpp 走**显式导出**：公共类型在头文件里用 `UVPP_API` 标注，Windows 上是 `dllexport/dllimport`（不再用把内部符号一起导出的 `WINDOWS_EXPORT_ALL_SYMBOLS`），ELF/Mach-O 上以 `-fvisibility=hidden` 编译、只有标了 `UVPP_API` 的符号导出。这也是一道自检：漏标的函数在消费者链接时会立刻变成未定义符号，本地已用 `build/shared`（Windows 共享构建，90 单测全绿）验证过。
+打开后 uvpp 走**显式导出**：公共类型在头文件里用 `UVPP_API` 标注，Windows 上是 `dllexport/dllimport`（不再用把内部符号一起导出的 `WINDOWS_EXPORT_ALL_SYMBOLS`），ELF/Mach-O 上以 `-fvisibility=hidden` 编译、只有标了 `UVPP_API` 的符号导出。这也是一道自检：漏标的函数在消费者链接时会立刻变成未定义符号，本地已用 `build/shared`（Windows 共享构建，单测全绿）验证过。
 
 ## 目录结构
 
 ```
 include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h，文件 IO 见 fs.h，管道见 pipe.h）
 src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；task.cc + coro_io.cc 为协程层；resolve.cc + 每平台一个后端；fs.cc）
-tests/            自研轻量测试框架 + 13 组用例
-examples/         11 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 管道 / 协程回显 / DNS / 文件复制）
+tests/            自研轻量测试框架 + 17 组用例（128 个）
+examples/         13 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压），全部跑通
 cmake/            Findlibuv.cmake、包配置模板、Android/iOS 工具链
 docs/DESIGN.md    设计说明 + 参考实现缺陷对照
+CHANGELOG.md      按版本记录的变更（3.0.0 起）
 ```
 
 ## 明确不做的事
 
 - 不接管子进程、终端与文件变更监听（`uv_spawn`、`uv_tty`、`uv_fs_event`）——需要这些请在 uvpp 之上再包一层，或等后续的 `uvpp_spawn` 可选模块（`uv_pipe_t` 已在 2.2 覆盖，它是 `uv_spawn` 的前置条件）。
 - 不做 Promise/Future 风格的 API：`std::future` 需要线程来等待，和单线程 loop 是反的。异步表达用上面的 `co_await` 协程层，或者直接用回调 + `Cancel()`。
-- 不做协程取消（v1）：真正的取消需要 `context` 级别的传播机制，半吊子版本在"永久挂起"的 awaiter 上无效，见 DESIGN §16.6。
+- 不做 `Channel` 的 `select`：异构分支要用类型擦除 + 抢占仲裁，代价大于收益；用 `Recv(token)` + `Deadline` + `WhenAny` 表达同样的语义（见上文）。
+- 不做常驻 `StreamReader`（"后台一直读、前方走队列"）：会让"谁拥有缓冲"变成第二个生命周期问题。`Read()` 每次一块 + `ReadExactly`/`ReadUntil` 的残留缓冲已经覆盖分帧需求。`Write()` 仍是拷贝语义（libuv 的 `uv_write` 拷贝到请求里）：零拷贝版本要调用方保证缓冲活到写完，等 `Buffer`/写请求池落地再谈。
+- 不做 M:N 调度器（把 N 个 loop 上的协程搬来搬去）：协程帧与句柄、loop、线程都强绑定，跨 loop 迁移就是 `uv_*` 层面的不支持，包一层也变不出来。
+- 不做 `ping` / `tracert`：`uv_poll` 能等到 ICMP 原始套接字可读，但收发 ICMP、构造/校验报文、TTL 递减与路由推断都是网络诊断模块的活，不属于"libuv 的 C++ 壳"。真的需要时用 `Tcp/Udp` + `RawSocket` 的建议方案见 DESIGN §18。
+- 不做基于 libuv 的共享内存日志库：那是日志管道（共享内存布局 + 消费端 + 落盘 + 轮转），libuv 只能提供"谁来定时 flush"，把它塞进 uvpp 会让一个事件循环库背上日志语义。
 - 不做跨 loop 的句柄迁移（libuv 不支持）。
 - 不隐藏线程规则：除了上表列出的接口，其余都要求 loop 线程，uvpp 用 `IsLoopThread()` 显式暴露而不是猜测。
 

@@ -81,10 +81,13 @@ void HandleCore::Release() noexcept {
 
 namespace detail {
 
+HandleCore* CoreOf(const Handle* handle) noexcept { return handle != nullptr ? handle->core() : nullptr; }
+
 void AttachNode(HandleCore* core, uv_handle_t* node) {
   node->data = core;
   core->node = node;
   core->AddRef();  // the reference libuv holds until the close callback ran
+  RegisterHandleNode(core->loop, node);
 }
 
 void CloseCore(HandleCore* core) {
@@ -102,6 +105,11 @@ void FinishClose(uv_handle_t* node) {
   }
 
   core->closed.store(true, std::memory_order_release);
+  UnregisterHandleNode(core->loop, node);
+
+  // Fail whatever is still parked on the handle while the core is still whole
+  // and we are still on the loop thread.
+  core->OnClosed();
 
   // Detach the wrapper first: after this point libuv must not reach into it and
   // the wrapper must not reach into the core.

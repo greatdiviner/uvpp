@@ -4,17 +4,23 @@
 
 #pragma once
 
+#include <uvpp/cancel.h>
 #include <uvpp/export.h>
 #include <uvpp/loop.h>
+#include <uvpp/result.h>
 #include <uvpp/timer.h>
 
+#include <atomic>
 #include <chrono>
+#include <concepts>
 #include <coroutine>
-#include <exception>
+#include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace uvpp {
 
@@ -23,19 +29,95 @@ class Task;
 
 namespace detail {
 
-/// Shared half of every Task promise: continuation, detach flag and the final
-/// suspend point that decides who runs next.
+template <class T>
+struct TaskPromise;
+
+/// Per-coroutine state shared by every Task<T> / Task<void> promise.
 ///
-/// The frame is *not* destroyed at the final suspend point of an awaited task:
-/// the Task object that owns it is what destroys it, right after the awaiting
-/// coroutine consumed the value. A detached task (UVPP_GO) has no owner, so it
-/// destroys its own frame instead - which is the standard way to implement
-/// fire-and-forget coroutines and makes `defer` run at that exact moment.
+/// Ownership is an explicit reference count, not a shared_ptr held by the frame:
+/// a frame owning a shared_ptr to its own control block could never be freed
+/// (the classic self-cycle). |refs| counts *owners*: the Task object, a
+/// JoinHandle, or the frame itself once it was spawned.
+///
+///   1. promise ctor      : refs = 1            (owned by whoever got the Task)
+///   2. co_await task     : the Task keeps its ref until the co_await statement
+///                          ends, then releases it (refs -> 0, frame destroyed)
+///   3. Spawn() detached  : the frame takes the ref ("self_owned"), plus one more
+///                          ref per JoinHandle
+///   4. final_suspend     : a self_owned frame drops its own ref; the last owner
+///                          destroys the frame
 struct TaskPromiseBase {
-  std::coroutine_handle<> continuation{};
-  bool detached = false;
+  std::coroutine_handle<> continuation{};  ///< the coroutine that co_awaits us
+  std::coroutine_handle<> waiter{};        ///< the coroutine awaiting our JoinHandle
+  std::function<void()> on_done;           ///< used by WhenAny
+
+  Loop* loop = nullptr;
+  std::shared_ptr<CancelState> cancel_state;
+
+  std::atomic<int> refs{1};
+  bool self_owned = false;
+  bool done = false;
+  bool cancelled = false;
+  bool registered = false;
+
+  TaskPromiseBase() = default;
+  TaskPromiseBase(const TaskPromiseBase&) = delete;
+  TaskPromiseBase& operator=(const TaskPromiseBase&) = delete;
 
   std::suspend_always initial_suspend() noexcept { return {}; }
+
+  /// Hands out this coroutine's cancellation state, creating it on first use.
+  /// Every coroutine has one: it is what JoinHandle::Cancel() and the default
+  /// argument of every interruptible awaiter use.
+  CancelToken MakeToken() noexcept {
+    if (cancel_state == nullptr) {
+      cancel_state = std::make_shared<CancelState>();
+      cancel_state->loop = loop;
+    }
+    return CancelToken(cancel_state);
+  }
+
+  void CancelFromOwner() noexcept {
+    cancelled = true;
+    MakeToken();
+    cancel_state->Cancel();
+  }
+
+  /// Injects this coroutine's loop and token into an awaiter that understands
+  /// them. Opt-in: the awaiter declares OnLoop() / OnToken(), the promise fills
+  /// them in. That is why `co_await SleepFor(50ms)` needs no Loop* argument and
+  /// why every awaiter is cancellable for free.
+  template <class Awaiter>
+  void Inject(Awaiter& awaiter) noexcept {
+    using Type = std::remove_cvref_t<Awaiter>;
+    if constexpr (requires(Type& a) { a.OnLoop(static_cast<Loop*>(nullptr)); }) {
+      awaiter.OnLoop(loop != nullptr ? loop : Loop::Current());
+    }
+    if constexpr (requires(Type& a) { a.OnToken(CancelToken{}); }) {
+      awaiter.OnToken(MakeToken());
+    }
+  }
+
+  /// Loop/token injection plus support for operands that carry their own
+  /// `operator co_await` (Event, WaitGroup): the injection has to reach the
+  /// awaiter they produce, not the operand.
+  ///
+  /// The operand case returns an lvalue reference (no copy, no move - that is what
+  /// lets a non-movable awaiter work). The operand-with-operator-co_await case
+  /// returns the awaiter by value; those awaiters are movable by construction.
+  template <class Awaiter>
+  decltype(auto) await_transform(Awaiter&& awaiter) noexcept {
+    using Type = std::remove_cvref_t<Awaiter>;
+    if constexpr (requires(Type& a) { a.operator co_await(); }) {
+      using Inner = std::remove_cvref_t<decltype(awaiter.operator co_await())>;
+      Inner inner = awaiter.operator co_await();
+      Inject(inner);
+      return Inner(std::move(inner));
+    } else {
+      Inject(awaiter);
+      return std::forward<Awaiter>(awaiter);
+    }
+  }
 
   struct FinalAwaiter {
     bool await_ready() const noexcept { return false; }
@@ -43,16 +125,30 @@ struct TaskPromiseBase {
     template <class Promise>
     std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) noexcept {
       Promise& promise = handle.promise();
-      if (promise.detached) {
-        handle.destroy();
-        return std::noop_coroutine();
+      promise.done = true;
+      UnregisterFrame(handle);
+
+      auto waiter = std::exchange(promise.waiter, {});
+      auto continuation = std::exchange(promise.continuation, {});
+      auto on_done = std::move(promise.on_done);
+      promise.on_done = nullptr;
+
+      std::coroutine_handle<> next =
+          waiter ? waiter : (continuation ? continuation : std::noop_coroutine());
+
+      if (on_done) {
+        on_done();
       }
-      if (promise.continuation) {
-        return std::exchange(promise.continuation, {});
+
+      // Everything below is the last use of |promise|: dropping the last
+      // reference destroys the frame we are currently suspended in.
+      if (promise.self_owned) {
+        if (promise.refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          UnregisterFrame(handle);  // a destroyed frame must leave the teardown registry
+          handle.destroy();
+        }
       }
-      // Nobody awaits us and nobody detached us: stay suspended, the owner
-      // Task destroys the frame.
-      return std::noop_coroutine();
+      return next;
     }
 
     void await_resume() const noexcept {}
@@ -61,9 +157,157 @@ struct TaskPromiseBase {
   FinalAwaiter final_suspend() noexcept { return {}; }
 
   /// uvpp is built without exceptions, so this is unreachable in a library-only
-  /// program. It exists because the language requires it, and it terminates
-  /// rather than silently continuing with a broken frame.
+  /// program. The language requires it; terminate rather than continue with a
+  /// broken frame.
   void unhandled_exception() noexcept { std::terminate(); }
+
+  /// Drops the frame from its loop's registry (no-op if it was never added).
+  template <class Promise>
+  static void UnregisterFrame(std::coroutine_handle<Promise> handle) noexcept {
+    Promise& promise = handle.promise();
+    if (!promise.registered) {
+      return;
+    }
+    promise.registered = false;
+    if (promise.loop != nullptr) {
+      promise.loop->UnregisterCoroutine(handle.address());
+    }
+  }
+
+  /// The frame that co_awaits this one, or null for a root (a spawned task).
+  /// The teardown needs it to destroy parents before their children: destroying a
+  /// child first would leave the parent's `Task` decrementing freed memory.
+  template <class Promise>
+  static void* ContinuationOf(void* address) noexcept {
+    auto next = std::coroutine_handle<Promise>::from_address(address).promise().continuation;
+    return next ? next.address() : nullptr;
+  }
+
+  /// Reports a frame's owner count to the teardown without knowing its type.
+  template <class Promise>
+  static unsigned RefCountOf(void* address) noexcept {
+    return std::coroutine_handle<Promise>::from_address(address).promise().refs.load(
+        std::memory_order_relaxed);
+  }
+
+  /// Adds the frame to its loop's registry so the loop can destroy what is still
+  /// suspended when it shuts down; Loop::LiveCoroutines() is the diagnostic.
+  template <class Promise>
+  void RegisterWithLoop(std::coroutine_handle<Promise> handle) noexcept {
+    if (registered || loop == nullptr) {
+      return;
+    }
+    registered = loop->RegisterCoroutine(handle.address(), &RefCountOf<Promise>, &ContinuationOf<Promise>);
+  }
+
+  template <class Promise>
+  void UnregisterSelf(std::coroutine_handle<Promise> handle) noexcept {
+    UnregisterFrame(handle);
+  }
+};
+
+/// Type-erased frame operations, so JoinHandle does not have to be a template.
+struct FrameOps {
+  void (*release)(std::coroutine_handle<>);
+  bool (*done)(std::coroutine_handle<>);
+  bool (*cancelled)(std::coroutine_handle<>);
+  void (*set_waiter)(std::coroutine_handle<>, std::coroutine_handle<>);
+  void (*set_on_done)(std::coroutine_handle<>, std::function<void()>);
+  void (*cancel)(std::coroutine_handle<>);
+  CancelToken (*token)(std::coroutine_handle<>);
+};
+
+template <class Promise>
+struct FrameOpsFor {
+  static void Release(std::coroutine_handle<> handle) noexcept {
+    auto typed = std::coroutine_handle<Promise>::from_address(handle.address());
+    if (typed.promise().refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      TaskPromiseBase::UnregisterFrame(typed);
+      typed.destroy();
+    }
+  }
+  static bool Done(std::coroutine_handle<> handle) noexcept {
+    return std::coroutine_handle<Promise>::from_address(handle.address()).promise().done;
+  }
+  static bool Cancelled(std::coroutine_handle<> handle) noexcept {
+    return std::coroutine_handle<Promise>::from_address(handle.address()).promise().cancelled;
+  }
+  static void SetWaiter(std::coroutine_handle<> handle, std::coroutine_handle<> waiter) noexcept {
+    std::coroutine_handle<Promise>::from_address(handle.address()).promise().waiter = waiter;
+  }
+  static void SetOnDone(std::coroutine_handle<> handle, std::function<void()> fn) noexcept {
+    std::coroutine_handle<Promise>::from_address(handle.address()).promise().on_done = std::move(fn);
+  }
+  static void Cancel(std::coroutine_handle<> handle) noexcept {
+    std::coroutine_handle<Promise>::from_address(handle.address()).promise().CancelFromOwner();
+  }
+  static CancelToken Token(std::coroutine_handle<> handle) noexcept {
+    return std::coroutine_handle<Promise>::from_address(handle.address()).promise().MakeToken();
+  }
+
+  static const FrameOps* Get() noexcept {
+    static const FrameOps ops = {&Release, &Done, &Cancelled, &SetWaiter, &SetOnDone, &Cancel, &Token};
+    return &ops;
+  }
+};
+
+/// A frame handle that owns exactly one reference.
+class FrameRef {
+ public:
+  FrameRef() noexcept = default;
+  FrameRef(std::coroutine_handle<> handle, const FrameOps* ops) noexcept : handle_(handle), ops_(ops) {}
+
+  FrameRef(FrameRef&& other) noexcept : handle_(std::exchange(other.handle_, {})), ops_(other.ops_) {}
+
+  FrameRef& operator=(FrameRef&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      handle_ = std::exchange(other.handle_, {});
+      ops_ = other.ops_;
+    }
+    return *this;
+  }
+
+  FrameRef(const FrameRef&) = delete;
+  FrameRef& operator=(const FrameRef&) = delete;
+
+  ~FrameRef() { Reset(); }
+
+  bool valid() const noexcept { return static_cast<bool>(handle_); }
+  bool done() const noexcept { return !valid() || ops_->done(handle_); }
+  bool cancelled() const noexcept { return valid() && ops_->cancelled(handle_); }
+  void set_waiter(std::coroutine_handle<> waiter) noexcept { ops_->set_waiter(handle_, waiter); }
+  void set_on_done(std::function<void()> fn) noexcept { ops_->set_on_done(handle_, std::move(fn)); }
+  void cancel() noexcept { if (valid()) ops_->cancel(handle_); }
+  CancelToken token() const noexcept { return valid() ? ops_->token(handle_) : CancelToken{}; }
+
+  void Reset() noexcept {
+    if (handle_) {
+      auto handle = std::exchange(handle_, {});
+      ops_->release(handle);
+      ops_ = nullptr;
+    }
+  }
+
+ private:
+  std::coroutine_handle<> handle_{};
+  const FrameOps* ops_ = nullptr;
+};
+
+template <class T>
+struct TaskPromise : TaskPromiseBase {
+  std::optional<T> result;
+
+  void return_value(T value) { result.emplace(std::move(value)); }
+
+  Task<T> get_return_object() noexcept;
+};
+
+template <>
+struct TaskPromise<void> : TaskPromiseBase {
+  void return_void() noexcept {}
+
+  Task<void> get_return_object() noexcept;
 };
 
 }  // namespace detail
@@ -71,192 +315,226 @@ struct TaskPromiseBase {
 /// A lazy coroutine that produces a T.
 ///
 /// Lazy: nothing runs until it is co_awaited or handed to Spawn()/UVPP_GO().
-/// Move-only, and the frame is destroyed by the destructor when nobody consumed
-/// it - which is what makes a dropped task run its `defer` blocks.
+/// Move-only; the frame is destroyed when the last owner lets go, which is what
+/// makes dropping a task run its `defer` blocks.
 ///
-/// Errors are returned as values (int codes); there is no exception path in or
-/// out of a Task.
+/// Errors are values (`Result<T>`), never exceptions:
 ///
-///     Task<int> Fetch(Tcp* tcp) {
-///       int rc = co_await ConnectTo(tcp, Endpoint::FromString("127.0.0.1:80"));
-///       if (rc < 0) co_return rc;
-///       co_return co_await WriteTo(tcp, "GET / HTTP/1.0\r\n\r\n");
+///     Task<Result<void>> Fetch(Tcp* tcp) {
+///       UVPP_TRY_VOID(co_await ConnectTo(tcp, Endpoint::FromString("127.0.0.1:80")));
+///       co_return Result<void>{};
 ///     }
 template <class T>
 class Task {
  public:
-  struct promise_type : detail::TaskPromiseBase {
-    void return_value(T value) { result.emplace(std::move(value)); }
-
-    Task get_return_object() noexcept {
-      return Task{std::coroutine_handle<promise_type>::from_promise(*this)};
-    }
-
-    std::optional<T> result;
-  };
-
+  using value_type = T;
+  using promise_type = detail::TaskPromise<T>;
   using Handle = std::coroutine_handle<promise_type>;
 
   Task() noexcept = default;
-
   Task(Task&& other) noexcept : handle_(std::exchange(other.handle_, Handle{})) {}
 
   Task& operator=(Task&& other) noexcept {
     if (this != &other) {
-      Destroy();
+      Reset();
       handle_ = std::exchange(other.handle_, Handle{});
     }
     return *this;
   }
 
-  ~Task() { Destroy(); }
+  ~Task() { Reset(); }
 
   Task(const Task&) = delete;
   Task& operator=(const Task&) = delete;
 
   bool valid() const noexcept { return static_cast<bool>(handle_); }
-  bool done() const noexcept { return handle_ && handle_.done(); }
+  bool done() const noexcept { return handle_ && handle_.promise().done; }
 
-  /// Gives up ownership of the frame. The caller must resume() or destroy() it.
+  /// Transfers ownership of the frame; the caller must resume()/destroy() it, or
+  /// hand it to Spawn().
   Handle release() noexcept { return std::exchange(handle_, Handle{}); }
 
   // --- awaiter --------------------------------------------------------------
 
-  bool await_ready() const noexcept { return !handle_ || handle_.done(); }
+  bool await_ready() const noexcept { return !handle_ || handle_.promise().done; }
 
   std::coroutine_handle<> await_suspend(std::coroutine_handle<> awaiting) noexcept {
     handle_.promise().continuation = awaiting;
-    return handle_;  // symmetric transfer: the child starts running now
+    return handle_;  // symmetric transfer: start the child right now
   }
 
-  T await_resume() {
-    // Precondition: this Task owns a frame that ran to completion. Awaiting a
-    // moved-from Task is a programming error - valid() is the test.
-    T value = std::move(*handle_.promise().result);
-    handle_.promise().result.reset();
-    return value;
+  decltype(auto) await_resume() {
+    // Precondition: this Task owns a frame that ran to completion, and the value
+    // has not been consumed yet. Awaiting a task twice is a programming error.
+    promise_type& promise = handle_.promise();
+    if constexpr (std::is_void_v<T>) {
+      return;
+    } else {
+      T value = std::move(*promise.result);
+      promise.result.reset();
+      return value;
+    }
   }
+
+  /// This coroutine's own cancellation (what JoinHandle::Cancel() triggers).
+  CancelToken Token() noexcept { return handle_ ? handle_.promise().MakeToken() : CancelToken{}; }
 
  private:
+  template <class U>
+  friend struct detail::TaskPromise;
+
   explicit Task(Handle handle) noexcept : handle_(handle) {}
 
-  void Destroy() noexcept {
+  void Reset() noexcept {
     if (handle_) {
-      handle_.destroy();
-      handle_ = Handle{};
+      auto handle = std::exchange(handle_, Handle{});
+      detail::FrameOpsFor<promise_type>::Release(handle);
     }
   }
 
   Handle handle_{};
 };
 
-/// Task<void>: same contract, no value.
-template <>
-class Task<void> {
+namespace detail {
+
+template <class T>
+inline Task<T> TaskPromise<T>::get_return_object() noexcept {
+  auto handle = std::coroutine_handle<TaskPromise<T>>::from_promise(*this);
+  loop = loop != nullptr ? loop : Loop::Current();
+  if (registered || loop == nullptr) {
+    return Task<T>(handle);
+  }
+  registered = loop->RegisterCoroutine(handle.address(), &TaskPromiseBase::RefCountOf<TaskPromise<T>>,
+                                      &TaskPromiseBase::ContinuationOf<TaskPromise<T>>);
+  return Task<T>(handle);
+}
+
+inline Task<void> TaskPromise<void>::get_return_object() noexcept {
+  auto handle = std::coroutine_handle<TaskPromise<void>>::from_promise(*this);
+  loop = loop != nullptr ? loop : Loop::Current();
+  if (registered || loop == nullptr) {
+    return Task<void>(handle);
+  }
+  registered = loop->RegisterCoroutine(handle.address(), &TaskPromiseBase::RefCountOf<TaskPromise<void>>,
+                                      &TaskPromiseBase::ContinuationOf<TaskPromise<void>>);
+  return Task<void>(handle);
+}
+
+}  // namespace detail
+
+/// Type-erased, *joinable* handle to a spawned coroutine: what Go's `go` does not
+/// give you and what this layer adds.
+///
+///     JoinHandle worker = Spawn(loop, Serve(conn));
+///     ...
+///     UVPP_TRY_VOID(co_await worker);   // waits; UV_ECANCELED if cancelled
+class UVPP_API JoinHandle {
  public:
-  struct promise_type : detail::TaskPromiseBase {
-    void return_void() noexcept {}
+  using Handle = detail::FrameRef;
 
-    Task get_return_object() noexcept {
-      return Task{std::coroutine_handle<promise_type>::from_promise(*this)};
+  JoinHandle() noexcept = default;
+  explicit JoinHandle(Handle frame) noexcept : frame_(std::move(frame)) {}
+
+  bool valid() const noexcept { return frame_.valid(); }
+  bool done() const noexcept { return frame_.done(); }
+  bool cancelled() const noexcept { return frame_.cancelled(); }
+
+  /// Asks the coroutine to stop: every interruptible co_await inside it returns
+  /// UV_ECANCELED and the body unwinds, running its `defer` blocks.
+  void Cancel() noexcept { frame_.cancel(); }
+
+  /// The coroutine's own cancellation token, for callers that pass it explicitly
+  /// instead of relying on JoinHandle::Cancel().
+  CancelToken Token() const noexcept { return frame_.token(); }
+
+  /// `co_await handle` - Result<void> is UV_ECANCELED when it was cancelled.
+  bool await_ready() const noexcept { return !frame_.valid() || frame_.done(); }
+
+  bool await_suspend(std::coroutine_handle<> waiter) noexcept {
+    if (!frame_.valid()) {
+      return false;
     }
-  };
-
-  using Handle = std::coroutine_handle<promise_type>;
-
-  Task() noexcept = default;
-
-  Task(Task&& other) noexcept : handle_(std::exchange(other.handle_, Handle{})) {}
-
-  Task& operator=(Task&& other) noexcept {
-    if (this != &other) {
-      Destroy();
-      handle_ = std::exchange(other.handle_, Handle{});
-    }
-    return *this;
+    frame_.set_waiter(waiter);
+    return true;
   }
 
-  ~Task() { Destroy(); }
-
-  Task(const Task&) = delete;
-  Task& operator=(const Task&) = delete;
-
-  bool valid() const noexcept { return static_cast<bool>(handle_); }
-  bool done() const noexcept { return handle_ && handle_.done(); }
-
-  Handle release() noexcept { return std::exchange(handle_, Handle{}); }
-
-  bool await_ready() const noexcept { return !handle_ || handle_.done(); }
-
-  std::coroutine_handle<> await_suspend(std::coroutine_handle<> awaiting) noexcept {
-    handle_.promise().continuation = awaiting;
-    return handle_;
+  Result<void> await_resume() const noexcept {
+    if (frame_.cancelled()) {
+      return Error(UV_ECANCELED);
+    }
+    return {};
   }
 
-  void await_resume() noexcept {}
+  /// Used by WhenAny(): fires when the coroutine reaches its final suspend point.
+  void SetOnDone(std::function<void()> fn) noexcept { frame_.set_on_done(std::move(fn)); }
+
+  detail::FrameRef& frame() noexcept { return frame_; }
+  const detail::FrameRef& frame() const noexcept { return frame_; }
 
  private:
-  explicit Task(Handle handle) noexcept : handle_(handle) {}
-
-  void Destroy() noexcept {
-    if (handle_) {
-      handle_.destroy();
-      handle_ = Handle{};
-    }
-  }
-
-  Handle handle_{};
+  detail::FrameRef frame_;
 };
 
-/// Starts |task| as a detached coroutine on |loop|: fire and forget, like `go`.
+/// Starts |task| on |loop|: Go's `go` with a handle.
 ///
 /// The task runs on the loop thread. Called from that thread it starts
-/// immediately, from anywhere else it is queued; if the loop is already shutting
+/// immediately, from anywhere else it is queued. If the loop is already shutting
 /// down the task is destroyed without running (its `defer` blocks still run).
 ///
-/// There is no join and no cancellation: a detached task owns its own frame and
-/// destroys it when it finishes. Close the loop to stop everything.
+/// The returned handle owns the frame: drop it and the coroutine keeps running
+/// to completion on its own (fire and forget), co_await it to join, Cancel() it
+/// to ask it to stop early.
 template <class T>
-void Spawn(Loop* loop, Task<T> task) {
+[[nodiscard]] JoinHandle Spawn(Loop* loop, Task<T> task) {
   if (!task.valid()) {
-    return;
+    return JoinHandle();
   }
+  using promise_type = typename Task<T>::promise_type;
+  auto handle = task.release();
 
-  auto holder = std::make_shared<Task<T>>(std::move(task));
-  auto start = [holder]() {
-    auto handle = holder->release();
-    if (!handle) {
+  promise_type& promise = handle.promise();
+  promise.loop = loop;
+  promise.self_owned = true;
+  promise.refs.fetch_add(1, std::memory_order_relaxed);  // the JoinHandle's reference
+  if (promise.cancel_state != nullptr && promise.cancel_state->loop == nullptr) {
+    promise.cancel_state->loop = loop;
+  }
+  promise.RegisterWithLoop(handle);
+
+  auto start = [handle]() mutable {
+    if (handle.promise().done) {
       return;
     }
-    handle.promise().detached = true;
-    handle.resume();  // the frame destroys itself at final_suspend()
+    handle.resume();
   };
 
   if (loop == nullptr) {
-    auto handle = holder->release();
-    if (handle) {
-      handle.destroy();
-    }
-    return;
+    detail::FrameOpsFor<promise_type>::Release(handle);
+    return JoinHandle();
   }
+
+  bool started = false;
   if (loop->IsLoopThread()) {
     start();
-    return;
+    started = true;
+  } else {
+    started = loop->Post(start);
   }
-  if (loop->Post(start)) {
-    return;
+
+  if (!started) {
+    // The loop is shutting down: nobody will ever run the body. Destroying the
+    // frame here runs its `defer` blocks, which is the documented behaviour.
+    detail::FrameOpsFor<promise_type>::Release(handle);
+    return JoinHandle();
   }
-  // Loop is shutting down: nobody will ever run the body.
-  auto handle = holder->release();
-  if (handle) {
-    handle.destroy();
-  }
+
+  return JoinHandle(detail::FrameRef(handle, detail::FrameOpsFor<promise_type>::Get()));
 }
 
 /// Runs the body at scope exit - including when the scope is a coroutine frame
 /// that is being destroyed, which is what makes it behave like Go's defer.
 ///
-/// The body may not co_await: it is a plain lambda, synchrounous by design, so
+/// The body may not co_await: it is a plain lambda, synchronously executed, so
 /// that cleanup never suspends while the owning frame is going away.
 template <class F>
 class DeferScope {
@@ -272,7 +550,6 @@ class DeferScope {
   DeferScope(const DeferScope&) = delete;
   DeferScope& operator=(const DeferScope&) = delete;
 
-  /// Cancels the deferred call.
   void Dismiss() noexcept { active_ = false; }
 
  private:
@@ -285,45 +562,235 @@ template <class F>
   return DeferScope<F>(std::move(f));
 }
 
-/// Suspends the coroutine for |delay|. Returns immediately for <= 0.
+/// Suspends until |delay| elapsed or the coroutine is cancelled.
+///
+/// The loop and this coroutine's own token are injected by the promise, so no
+/// argument is needed: `co_await SleepFor(50ms)`.
 class UVPP_API SleepAwaiter {
  public:
-  SleepAwaiter(Loop* loop, std::chrono::milliseconds delay) noexcept;
+  explicit SleepAwaiter(std::chrono::milliseconds delay) noexcept : delay_(delay) {}
+  SleepAwaiter(std::chrono::milliseconds delay, CancelToken token) noexcept
+      : token_(std::move(token)), delay_(delay) {}
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+  void OnToken(CancelToken token) noexcept { if (!token_.valid()) token_ = std::move(token); }
 
   bool await_ready() const noexcept { return delay_.count() <= 0; }
   bool await_suspend(std::coroutine_handle<> handle);
-  void await_resume() const noexcept {}
+  Result<void> await_resume() const noexcept;
+
+  ~SleepAwaiter();
 
  private:
   Loop* loop_ = nullptr;
+  CancelToken token_;
   std::chrono::milliseconds delay_;
   std::shared_ptr<Timer> timer_;
-  std::coroutine_handle<> handle_{};
+  detail::OpPtr op_;
+  detail::HookRegistration hook_;
 };
 
-inline SleepAwaiter Sleep(Loop* loop, std::chrono::milliseconds delay) noexcept {
-  return SleepAwaiter(loop, delay);
+inline SleepAwaiter SleepFor(std::chrono::milliseconds delay) noexcept { return SleepAwaiter(delay); }
+inline SleepAwaiter SleepFor(std::chrono::milliseconds delay, CancelToken token) noexcept {
+  return SleepAwaiter(delay, std::move(token));
 }
 
 /// Yields to the loop: the coroutine resumes on a later tick, after the tasks
 /// already queued (the cooperative equivalent of `runtime.Gosched()`).
 ///
-/// Named SchedYield() and not Yield(): <windows.h>/winnt.h defines a function
-/// like macro called Yield(), so a public name of that spelling would be
-/// rewritten away in every consumer that includes Windows headers.
+/// Named SchedYield() and not Yield(): winnt.h defines a function-like macro
+/// called Yield(), which would rewrite a public name of that spelling away.
 class UVPP_API YieldAwaiter {
  public:
-  explicit YieldAwaiter(Loop* loop) noexcept : loop_(loop) {}
+  YieldAwaiter() noexcept = default;
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
 
   bool await_ready() const noexcept { return loop_ == nullptr; }
   bool await_suspend(std::coroutine_handle<> handle);
   void await_resume() const noexcept {}
 
+  ~YieldAwaiter();
+
  private:
   Loop* loop_ = nullptr;
+  detail::OpPtr op_;
 };
 
-inline YieldAwaiter SchedYield(Loop* loop) noexcept { return YieldAwaiter(loop); }
+inline YieldAwaiter SchedYield() noexcept { return YieldAwaiter(); }
+
+/// Cancels a CancelSource after a timeout - Go's `context.WithTimeout`.
+///
+///     Deadline deadline(loop, 500ms);
+///     Result<std::string> r = co_await reader.Read(deadline.Token());
+///     if (IsError(r, UV_ECANCELED)) { /* timed out */ }
+class UVPP_API Deadline {
+ public:
+  /// |loop| must be the loop the operations run on; pass Loop::Current() (the
+  /// default) when constructing on the loop thread.
+  explicit Deadline(Loop* loop, std::chrono::milliseconds timeout);
+  ~Deadline();
+
+  Deadline(const Deadline&) = delete;
+  Deadline& operator=(const Deadline&) = delete;
+
+  CancelToken Token() const noexcept { return source_->Token(); }
+  bool expired() const noexcept { return source_->cancelled(); }
+
+ private:
+  std::shared_ptr<CancelSource> source_;
+  std::shared_ptr<Timer> timer_;
+};
+
+/// A set of spawned coroutines that stop together.
+///
+///     TaskGroup group(loop);
+///     for (auto& conn : connections) group.Spawn(Serve(conn));
+///     UVPP_TRY_VOID(co_await group.Wait());
+///
+/// The destructor cancels every coroutine that is still running, then drops the
+/// handles (the frames finish their cancellation path on their own).
+class UVPP_API TaskGroup {
+ public:
+  explicit TaskGroup(Loop* loop) noexcept : loop_(loop) {}
+  ~TaskGroup();
+
+  TaskGroup(const TaskGroup&) = delete;
+  TaskGroup& operator=(const TaskGroup&) = delete;
+
+  template <class T>
+  void Spawn(Task<T> task) {
+    handles_.push_back(uvpp::Spawn(loop_, std::move(task)));
+  }
+
+  void Cancel() noexcept {
+    for (auto& handle : handles_) {
+      handle.Cancel();
+    }
+  }
+
+  std::size_t size() const noexcept { return handles_.size(); }
+
+  bool await_ready() const noexcept;
+  bool await_suspend(std::coroutine_handle<> waiter) noexcept;
+  Result<void> await_resume() noexcept;
+
+ private:
+  struct WaitState;
+  Loop* loop_ = nullptr;
+  std::vector<JoinHandle> handles_;
+  std::shared_ptr<WaitState> wait_state_;
+};
+
+namespace detail {
+
+/// Shared state of one ErrGroup: the first failure, and the source that cancels
+/// the siblings once it is recorded.
+struct UVPP_API ErrGroupState {
+  std::atomic<int> error{0};
+  std::shared_ptr<CancelSource> source;
+
+  /// Records |code| as the group's failure and cancels the siblings. Later
+  /// failures are ignored, and so is a cancellation the group itself caused.
+  void Fail(int code) noexcept;
+};
+
+/// Wraps a group member so the group can see the verdict. JoinHandle erases the
+/// task's value type, so the group cannot read the child's Result any other way.
+template <class Fn>
+  requires std::invocable<Fn&>
+Task<void> RunInGroup(Fn fn, std::shared_ptr<ErrGroupState> state) {
+  auto task = fn();
+  auto result = co_await task;
+  if (!result) {
+    state->Fail(result.error());
+  }
+}
+
+/// The same, for a member that wants the group's token handed to it - the
+/// `fn(CancelToken)` form, so a member cannot forget to observe cancellation.
+template <class Fn>
+  requires(!std::invocable<Fn&>) && std::invocable<Fn&, CancelToken>
+Task<void> RunInGroup(Fn fn, std::shared_ptr<ErrGroupState> state) {
+  auto task = fn(state->source->Token());
+  auto result = co_await task;
+  if (!result) {
+    state->Fail(result.error());
+  }
+}
+
+}  // namespace detail
+
+/// Go's `errgroup.Group`, with the cancellation that Go adds on top of it.
+///
+/// Every member runs concurrently; the first member to fail decides the group's
+/// error and cancels the rest, and `co_await group` returns after every member
+/// has finished (with that first error). A cancellation that the group itself
+/// issued - because a sibling failed, or because someone called Cancel() - is
+/// not reported as a failure, so awaiting a group you cancelled yourself
+/// succeeds.
+///
+///     ErrGroup group(loop);
+///     for (auto& shard : shards) {
+///       group.Go([&shard, token = group.Token()]() { return Fetch(shard, token); });
+///     }
+///     UVPP_TRY_VOID(co_await group);   // first failure, everything cancelled
+///
+/// The group is single-loop and must be awaited on its loop thread; every Go()
+/// must happen before that await.
+class UVPP_API ErrGroup {
+ public:
+  explicit ErrGroup(Loop* loop = nullptr);
+
+  ~ErrGroup();
+
+  ErrGroup(const ErrGroup&) = delete;
+  ErrGroup& operator=(const ErrGroup&) = delete;
+
+  /// Adds a member and starts it. |fn| is a callable returning a Task, either
+  /// nullary or taking the group's CancelToken; only whether it succeeds matters,
+  /// so the task's value type is free. The token-taking form is the reliable one:
+  /// a member that never looks at it cannot be cancelled by its siblings'
+  /// failures (Go has the same requirement - you have to thread the ctx in).
+  ///
+  /// The group owns the member's handle from here on (per-member cancel is not
+  /// part of Go's errgroup either: Cancel() stops the whole group).
+  template <class Fn>
+  requires std::invocable<Fn&> || std::invocable<Fn&, CancelToken>
+  void Go(Fn&& fn) {
+    handles_.push_back(
+        uvpp::Spawn(loop_, detail::RunInGroup(std::decay_t<Fn>(std::forward<Fn>(fn)), state_)));
+  }
+
+  /// Cancels every member. Failure already recorded stays recorded.
+  void Cancel() noexcept { state_->source->Cancel(); }
+
+  /// The token to hand to every member (already cancelled when the group failed
+  /// or was cancelled): `group.Go([token = group.Token()]{ return Work(token); });`
+  CancelToken Token() const noexcept { return state_->source->Token(); }
+
+  bool cancelled() const noexcept { return state_->source->cancelled(); }
+
+  std::size_t size() const noexcept { return handles_.size(); }
+
+  bool await_ready() const noexcept;
+  bool await_suspend(std::coroutine_handle<> waiter) noexcept;
+  Result<void> await_resume() noexcept;
+
+ private:
+  struct WaitState;
+
+  Loop* loop_ = nullptr;
+  std::shared_ptr<detail::ErrGroupState> state_;
+  std::vector<JoinHandle> handles_;
+  std::shared_ptr<WaitState> wait_state_;
+};
+
+/// Waits for all handles. They already run concurrently; this only joins.
+UVPP_API Task<Result<void>> WhenAll(std::vector<JoinHandle> handles);
+
+/// Waits for the first handle to finish and returns its index.
+UVPP_API Task<Result<std::size_t>> WhenAny(std::vector<JoinHandle> handles);
 
 }  // namespace uvpp
 
@@ -333,7 +800,7 @@ inline YieldAwaiter SchedYield(Loop* loop) noexcept { return YieldAwaiter(loop);
 /// perfectly ordinary variable name, and a function-like macro with that name
 /// would break unrelated code in every translation unit that includes this
 /// header.
-#define UVPP_GO(loop, ...) ::uvpp::Spawn((loop), (__VA_ARGS__))
+#define UVPP_GO(loop, ...) static_cast<void>(::uvpp::Spawn((loop), (__VA_ARGS__)))
 
 #define UVPP_DEFER_CAT_INNER(a, b) a##b
 #define UVPP_DEFER_CAT(a, b) UVPP_DEFER_CAT_INNER(a, b)
@@ -343,6 +810,6 @@ inline YieldAwaiter SchedYield(Loop* loop) noexcept { return YieldAwaiter(loop);
 /// Works in ordinary functions and in coroutines (the scope then ends when the
 /// frame is destroyed). Multiple defers run in reverse order of declaration,
 /// like Go. __COUNTER__ keeps several defers on one line distinct.
-#define UVPP_DEFER(...)                                                              \
-  [[maybe_unused]] auto UVPP_DEFER_CAT(uvpp_defer_, __COUNTER__) =                    \
+#define UVPP_DEFER(...)                                                     \
+  [[maybe_unused]] auto UVPP_DEFER_CAT(uvpp_defer_, __COUNTER__) =           \
       ::uvpp::MakeDefer([&]() { __VA_ARGS__; })

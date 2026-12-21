@@ -1,5 +1,6 @@
-// The echo example again, but written as sequential coroutine code: connect,
-// write, read - in order, with UVPP_DEFER for cleanup and no nested callbacks.
+// The echo server again, but written the way the coroutine layer wants it:
+// sequential code, results as values, an accept loop instead of a callback, a
+// defer for cleanup, and cancellation instead of flags.
 //
 // SPDX-License-Identifier: MIT
 
@@ -14,60 +15,69 @@ using namespace std::chrono_literals;
 
 namespace {
 
+using uvpp::Accept;
+using uvpp::Endpoint;
 using uvpp::Loop;
+using uvpp::Result;
 using uvpp::Task;
 using uvpp::Tcp;
 
-/// Server side: echo until the peer closes. The connection is kept alive by the
-/// |connection| parameter of the coroutine frame, and closed by the defer.
-Task<void> Session(Loop* loop, std::shared_ptr<Tcp> connection) {
+/// Server side: echo until the peer closes. The connection stays alive because
+/// the frame owns the shared_ptr, and the defer closes it on every exit path.
+Task<Result<void>> Session(std::shared_ptr<Tcp> connection) {
   UVPP_DEFER(connection->Close());
   for (;;) {
-    uvpp::ReadResult result = co_await uvpp::ReadFrom(connection.get());
-    if (result.status != 0) {
-      co_return;  // UV_EOF (peer closed) or a real error
+    auto chunk = co_await uvpp::ReadFrom(connection.get());
+    if (!chunk) {
+      co_return Result<void>{};  // UV_EOF: the peer is gone
     }
-    const int rc = co_await uvpp::WriteTo(connection.get(), result.data);
-    if (rc != 0) {
-      co_return;
-    }
+    UVPP_TRY_VOID(co_await uvpp::WriteTo(connection.get(), *chunk));
   }
 }
 
-/// Client side: connect, send three lines, read what comes back.
-Task<void> Client(Loop* loop, uvpp::Endpoint server) {
+/// The accept loop: one coroutine, no callback nesting, no manual state machine.
+Task<void> Serve(std::shared_ptr<Tcp> server) {
+  for (;;) {
+    auto accepted = co_await Accept(server.get());
+    if (!accepted) {
+      std::printf("accept loop finished: %s\n", uvpp::StrError(accepted.error()).c_str());
+      co_return;
+    }
+    UVPP_GO(Loop::Current(), Session(std::move(*accepted)));
+  }
+}
+
+/// Client side: connect, send three lines, read the echo of each one.
+Task<Result<void>> Client(Endpoint server, Loop* loop) {
   int error = 0;
   auto socket = Tcp::Create(loop, &error);
   if (!socket) {
-    std::fprintf(stderr, "client create failed: %s\n", uvpp::StrError(error).c_str());
-    loop->Stop();
-    co_return;
+    co_return uvpp::Error(error != 0 ? error : UV_EINVAL);
   }
   UVPP_DEFER(socket->Close());
 
-  int rc = co_await uvpp::ConnectTo(socket.get(), server);
-  if (rc != 0) {
-    std::fprintf(stderr, "connect failed: %s\n", uvpp::StrError(rc).c_str());
-    loop->Stop();
-    co_return;
-  }
+  UVPP_TRY_VOID(co_await uvpp::ConnectTo(socket.get(), server));
 
   const std::string_view lines[] = {"hello from a coroutine\n", "second line\n", "third line\n"};
   for (std::string_view line : lines) {
-    rc = co_await uvpp::WriteTo(socket.get(), line);
-    if (rc != 0) {
-      std::fprintf(stderr, "write failed: %s\n", uvpp::StrError(rc).c_str());
-      break;
-    }
-    uvpp::ReadResult echo = co_await uvpp::ReadFrom(socket.get());
-    if (echo.status != 0) {
-      break;
-    }
-    std::printf("echo: %.*s", static_cast<int>(echo.data.size()), echo.data.data());
-  }
+    UVPP_TRY_VOID(co_await uvpp::WriteTo(socket.get(), line));
 
-  // Give the server a moment to react, then leave the loop.
-  co_await uvpp::Sleep(loop, 50ms);
+    auto echo = co_await uvpp::ReadFrom(socket.get());
+    if (!echo) {
+      co_return uvpp::Error(echo.error());
+    }
+    std::printf("echo: %.*s", static_cast<int>(echo->size()), echo->data());
+  }
+  co_return Result<void>{};
+}
+
+/// The client plus the shutdown: one coroutine, top to bottom.
+Task<void> Run(Loop* loop, Endpoint bound) {
+  auto result = co_await Client(bound, loop);
+  if (!result) {
+    std::fprintf(stderr, "client failed: %s\n", uvpp::StrError(result.error()).c_str());
+  }
+  co_await uvpp::SleepFor(20ms);  // let the last session finish
   loop->Stop();
 }
 
@@ -87,27 +97,23 @@ int main() {
     return 1;
   }
 
-  int rc = server->Bind(uvpp::Endpoint::LoopbackIpv4(0));
+  int rc = server->Bind(Endpoint::LoopbackIpv4(0));
   if (rc != 0) {
     std::fprintf(stderr, "bind failed: %s\n", uvpp::StrError(rc).c_str());
     return 1;
   }
-  const uvpp::Endpoint bound = server->Local();
+  const Endpoint bound = server->Local();
 
-  Loop* raw_loop = loop.get();
-  rc = server->Listen(64, [raw_loop](int status, std::shared_ptr<Tcp> connection) {
-    if (status != 0 || !connection) {
-      return;
-    }
-    UVPP_GO(raw_loop, Session(raw_loop, connection));
-  });
+  // Queue mode: Listen() without a callback, Accept() hands out the connections.
+  rc = server->Listen(64);
   if (rc != 0) {
     std::fprintf(stderr, "listen failed: %s\n", uvpp::StrError(rc).c_str());
     return 1;
   }
 
   std::printf("serving on %s\n", bound.ToString().c_str());
-  UVPP_GO(raw_loop, Client(raw_loop, bound));
+  UVPP_GO(loop.get(), Serve(server));
+  UVPP_GO(loop.get(), Run(loop.get(), bound));
 
   loop->Run();
 

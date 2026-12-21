@@ -1,0 +1,146 @@
+# 变更记录
+
+按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
+
+## 3.2.0
+
+写路径。核心是"一个协议帧一次写"和"对端读得慢时队列有上界"。**一处破坏性变化**：`Stream::Write` 从纯虚变成非虚（见下）。
+
+### 破坏性变化
+
+| 变化 | 迁移 |
+| --- | --- |
+| `Stream::Write` 不再是纯虚函数（改为单段 → `WriteV` 的封装）；子类必须实现 `WriteV` | 自己写的 `Stream` 子类：把 `Write` 改名为 `WriteV`（`std::span<const std::string_view>`），`Write` 会继承基类实现 |
+| `find_package(uvpp 3.1)` → `3.2` | 更新版本约束 |
+
+### 新增：`ByteBuffer` / `ByteBufferPool`（`uvpp/buffer.h`）
+
+- `ByteBuffer`：连续字节容器。`Reserve`（精确扩容）/ `Resize`（增长部分零填充）/ `Append(string_view)`（1.5x 增长）/ `Consume(n)`（前移剩余）/ `Clear` / `Data` / `Size` / `Capacity` / `Empty` / `View()` / `Bytes()` / `MutableBytes()`。
+- `ByteBufferPool`：5 档 size class（1/4/16/64/256 KiB），每档默认上限 32 个；`Acquire(min_bytes)` 返回 `shared_ptr<ByteBuffer>`，deleter 持 `weak_ptr`（池先死则直接 delete，`buffer` 可以比池活得久）；`Stats{acquired, reused, released, dropped}` / `Snapshot()` / `Trim()`；`Default()` 是进程级共享池。超过 256 KiB 不池化，按精确容量分配。
+- 注意与既有的 `uvpp::Buffer`（`fs.h` 里的 POD `{char* data; size_t size;}`）区分：新类型叫 `ByteBuffer`，不是改名。
+
+### 新增：写路径
+
+- `Stream::WriteV(std::span<const std::string_view>, token)`：N 段合并进一个池化 buffer，**只发一次** `uv_write`（语义是向量写，实现是合并：请求只持有一个所有权，取消/关停路径只有一个所有权要管）。
+- `Stream::WriteShared(std::shared_ptr<const ByteBuffer>, slice, token)`：零拷贝借用，请求持 `owner`；`slice` 必须落在 `owner` 内，否则 `UV_EINVAL`。
+- `Stream::WriteQueueSize()`：`uv_stream_get_write_queue_size`。
+- `Stream::SetWriteHighWatermark(n)` / `WriteHighWatermark()`：默认 1 MiB，`0` 关闭。写前查队列，超水位先 `Drain(n/4)`（降到 1/4 才恢复，避免每次写都刚好越过水位再停）。
+- `Stream::Drain(low, token)`：等待队列降到 `low` 以内。事件驱动（写完成回调唤醒等待者），不是轮询；已在阈值内立即返回；等待中被取消或**流被关停**都返回 `UV_ECANCELED`——`uv_close` 会丢弃队列、队列大小同样归零，那不能算"发完了"。
+- `Tcp` / `Pipe` 增加同名的低层版本：`WriteV` / `WriteShared` / `SetWritePool`（回调式，不经过协程）。
+- 新示例 `examples/stream_backpressure.cc`：4 个并发生产者 × 1 MiB → 一个慢读者，观测到的队列峰值压在水位以下。
+
+### 修复
+
+- **协程帧拆除顺序（此前版本就有的真 UAF）**：`~Loop` 的 `DestroyCoroutines()` 按 `refs == 1` 销毁帧，而"被父帧 `co_await` 的嵌套子帧"也满足这个条件，于是子帧先被销毁、父帧的 `Task` 析构再减一次已释放的引用计数（ASan: `heap-use-after-free` in `FrameOpsFor::Release`），且被销毁的帧还留在注册表里留下悬垂 key。现在注册表为每个帧额外记录 `continuation`（谁在 await 它），拆除时反复挑"没有活着的父帧"的那个销毁——树从根往叶子剥，每一步都先 `UnregisterFrame`。
+- `Drain` 在"流正在关闭"时不再误报成功（见上）。
+
+### 测试
+
+- 新增 `tests/test_buffer.cc`（4 个用例）与 `tests/test_stream.cc` 的 6 个写路径用例，共 **128 个用例 / 17 组**。新增用例里有 3 个是"队列真的堆起来了"的确定性场景：用 fire-and-forget 提交 32 MiB 到不读的对端（loopback 会吞掉 256 KiB 这类小量，用大 backlog 才不会被内核缓冲掩盖）。
+
+## 3.1.0
+
+传输抽象与分帧。纯新增，无破坏性变化（`3.0.0` 的 `Tcp` / `Pipe` / awaiter 全部保持原样）。
+
+### 新增：`Stream` / `Listener`（`uvpp/stream.h`）
+
+- `Stream`：`Read(token)`（一块，`UV_EOF` 表示对端结束）、`Write(data, token)`（整块写完或报错）、`Shutdown(token)`（半关闭）、`WaitClosed(token)`（让出 loop 等 `uv_close` 回调，不冻结 loop）、`Close()`、`loop()`、`IsOpen()`、`LocalName()`/`PeerName()`。
+- `Listener`：`Accept(token)` 返回 `Result<std::shared_ptr<Stream>>`，关闭后以 `UV_EOF` 结束 accept 循环。
+- 适配器：`TcpStream` / `TcpListener`（`TcpListener::Listen(Endpoint, backlog)` 一步 bind+listen）、`PipeStream` / `PipeListener`。`PipeListener` 的队列是一个 `Channel`（容量 = backlog，满了直接关新连接），关闭监听器即关闭 channel，挂起的 `Accept()` 以 `UV_EOF` 收尾。
+- 分帧助手（写在 `Stream` 上，只实现一次）：`ReadExactly(n)`、`ReadUntil(delim, limit)`；多读的字节留在流里，`limit` 超限返回 `UV_EMSGSIZE`，EOF 前的半条消息作为成功返回。
+- `WriteTo(handle, data, token)` / `ReadFrom(handle, token)` 增加显式 token 重载（此前只能靠帧注入）。
+- 新示例 `examples/stream_echo.cc`：同一份协议代码跑 TCP 与 Unix domain socket 两条路径。
+- 新用例 `tests/test_stream.cc`：`MemoryStream`（无内核）验证分帧；TCP 与管道各一条 echo 用例（含关闭监听器后 accept 以 `UV_EOF` 退出）。
+
+## 3.0.0
+
+协程层从"能跑"变成"能用"。所有变化都在 `include/uvpp/` 的公共头里，**回调层 API 有 5 处破坏性修正**（见下），其余为纯新增。已实测：Linux x86_64 / GCC 11.4 全量 114 个用例通过，ASan + UBSan + LeakSan 无报告。
+
+### 破坏性变化
+
+| 变化 | 迁移 |
+| --- | --- |
+| `Loop::Create(Options = {})` 拆成 `Create(int* error = nullptr)` + `Create(Options, int* error = nullptr)` | 调用点不变；显式传 `Options` 的写法不变 |
+| `LoopThread(std::string = {}, Loop::Options = {})` 拆成 `LoopThread(std::string)` + `LoopThread(std::string, Loop::Options)` | 调用点不变 |
+| `Tcp::Listen(int backlog, AcceptCallback)` 与新增的队列模式 `Listen(int backlog)` 并存；`Listen()` 不再必须给回调 | 需要 `co_await Accept()` 时改用 `Listen(backlog)` |
+| 项目版本号 `3.0.0`，`find_package(uvpp 3.0)` | 依赖方更新 `find_package` 的版本约束 |
+| `CMakeLists.txt` 的 C++ 标准固定为 C++23（协程必需） | 不需要 `std::expected`，GCC 11 可用 |
+
+### 新增：错误处理
+
+- `uvpp::Result<T>` / `Result<void>` —— 与 `std::expected` 同形的错误值类型，仅用 `std::optional` 实现（GCC 11 的 libstdc++ 没有 `<expected>`）。
+- `uvpp::Error(int)`、`uvpp::IsError(r, code)`。
+- 宏 `UVPP_TRY(name, expr)` / `UVPP_TRY_VOID(expr)` —— 失败时 `co_return Error(...)`，只能用在返回 `Task<Result<...>>` 的协程里。
+
+### 新增：取消
+
+- `CancelToken` / `CancelSource` —— 与 Go `context.WithCancel` 同语义，可跨线程 `Cancel()`（在 loop 线程上执行 hook）。
+- `Deadline(Loop*, milliseconds)` —— `Token()` / `expired()`，超时的 `co_await` 返回 `UV_ECANCELED`。
+- 所有可中断 awaiter（`Read/Write/Accept/Connect/Lookup/SleepFor/Channel::Send/Recv/WaitGroup::Wait/Event::Wait/Mutex::Lock`）都接受可选 `CancelToken`；不传时使用**协程自己的** token，因此 `JoinHandle::Cancel()` 无需传参即可生效。
+
+### 新增：join 与结构化并发
+
+- `JoinHandle` —— 类型擦除的协程句柄，`valid/done/cancelled/Cancel/Token/SetOnDone/co_await`。
+- `Spawn(Loop*, Task<T>) -> JoinHandle`、`TaskGroup`、`WhenAll(vector<JoinHandle>)`、`WhenAny(vector<JoinHandle>)`。
+- `JoinHandle` 可放进容器（`TaskGroup`/`WhenAll`/`WhenAny` 都依赖它），不需要模板参数。
+
+### 新增：Go 风格同步原语（`uvpp/go.h`）
+
+- `Channel<T>`：有缓冲 / 无缓冲、`Send/Recv/TrySend/TryRecv/Close`、`Close` 后缓冲读空再返回 `UV_EOF`、`Send` 返回 `UV_EPIPE`、`ParkedSenders/ParkedReceivers` 诊断。
+- `Send(v, token)` / `Recv(token)`：一次收发可以被单独的 `CancelToken`（`Deadline`）限时；**被取消的 `Send` 返回 `UV_ECANCELED`，不会假装成功**，被取消的等待也从 channel 的队列里撤销，之后的收发照常工作。
+- `WaitGroup`：`Add/Done/Count/Wait` + `operator co_await`。
+- `Event`：`Set/Reset/IsSet/Wait` + `operator co_await`，`Set()` 等价 Go 的 `close(done)`（幂等广播）。
+- `Mutex`：FIFO 公平，`Unlock()` 直接移交所有权，`TryLock` 不阻塞。
+
+### 新增：向 Go 语义收口的最后一批原语
+
+- `ErrGroup`（`task.h`）：Go 的 `errgroup.Group`。`Go(fn)` 里的 `fn` 可以是无参的，也可以接一个 `CancelToken`（推荐后者：成员不会忘记观察取消）。第一个失败决定组错误并取消其余成员；**组自己发出的取消（兄弟失败连带、或外部 `g.Cancel()`）不算失败**，`co_await group` 返回首个真实错误。组只等全部成员收尾后才返回，成员帧不由组内联销毁。
+- `CancelSource::Derived(parent, loop)`：`context.WithCancel(parent)`。子在父上注册一个 hook，父取消即子取消，子取消不影响父，可多级；hook 对子持弱引用，`~CancelState` 主动摘链，父/子不会成环。缺省 loop 取父的 loop（否则 `Cancel()` 不会跑 hook）。
+- `AsyncOnce`（`go.h`）：`sync.Once` 的协程版。并发调用者拿同一结论；真实失败粘住不重试，**被取消的初始化不记账**，下一个调用者可重试；状态与 `AsyncOnce` 对象共享，初始化还在飞时对象可以先走。
+- `Semaphore`（`go.h`）：计数信号量，FIFO，`Acquire/token/TryAcquire/Release/count/waiters`；许可不是"所有权"，`Release()` 不必由持有者调用。
+- `Ticker`（`go.h`，内部 `uv_timer`）：`time.Ticker`，容量 1 的 channel 语义——读得慢就把 tick 合并掉（`dropped()` 计数），`Stop()` 后缓冲先读完再 `UV_EOF`。
+
+### 修复：loop 拆除时按 owner 计数自底向上销毁协程帧
+
+`DestroyCoroutines()` 现在按帧的 owner 计数（`refs == 1` 即只有帧自己）分批销毁、循环到不动点为止，剩下的再兜底销毁。之前是"注册表里拿到谁就 `destroy()` 谁"：嵌套协程（父帧的 `Task` 持着子帧）里，先销毁子帧会让父帧析构时对已释放的 `refs` 做减法（ASan：`heap-use-after-free ... FrameOpsFor::Release`），先销毁父帧又会留下没人销毁的子帧。注册表现在额外存一个 `unsigned (*)(void*)` 的计数 thunk（`Loop::RegisterCoroutine(frame, refcount)`），`Loop::LiveCoroutines()` 语义不变。
+
+### 新增：信号的协程化（`NextSignal`）
+
+- `co_await NextSignal(sig[, token])` —— Go 的 `signal.Notify(ch, ...)` + `<-ch`，返回 `Result<int>`（信号号）。
+- 投递给最老的等待者，没人等时回落到原有回调；`Signal::Park/Unpark/PendingWaiters` 是它的挂接点。
+- 取消返回 `UV_ECANCELED`；`Signal` 被 `Close()` 时所有等待者以 `UV_EOF` 失败（不会永久挂起）。
+- 新增示例 `examples/coro_signal.cc`：`NextSignal` + `Deadline` + `JoinHandle::Cancel()` 的优雅关停。
+- 注意：还开着的 `Signal` watcher 会让 `Loop::RunUntilIdle()` 不返回，关停路径要 `Close()` 它（示例里有这行）。
+
+### 新增：协程化的 I/O
+
+- `ConnectTo` / `ConnectPipe` / `WriteTo` / `ReadFrom` / `Lookup` / `ReverseLookup` / `Accept` / `SleepFor` / `SchedYield`。
+- `Tcp::Listen(backlog)` + `TryAccept` / `Accept(slot)` / `DropAccept` / `PendingAccepts`：accept 变成可 `co_await` 的队列，服务端关闭时挂起的 `Accept()` 以 `UV_EOF` 失败，不会永久挂起。
+- 文件系统：`OpenFile` / `ReadSome` / `WriteSome` / `StatPath` / `ListDir` / `ReadFile` / `WriteFile` / `EnsureDir`，以及 `co_await` 形式的 `Mkdir` / `Unlink` / `Rmdir` / `Rename` / `CopyFile` / `Access`（全部返回 `Result<void>`）。
+- `RunBlocking(Loop*, Task<T>)`：在非 loop 线程上同步等待一个协程，等价 `task.Wait()`。**不能在 loop 线程调用**。
+
+### 新增：`Loop::RunUntilIdle()`
+
+"跑完就回来"的语义：没有排队任务、没有 armed 句柄、没有挂起协程（或 `Stop()`）时返回。`Run()` 仍是 worker 线程语义（只有 `Stop()` 能退出）。两者的差别与实现见 `docs/DESIGN.md` §17。
+
+### 修复
+
+1. **GCC 11 编译失败**：`Loop::Create(Options = {})`、`LoopThread(std::string = {}, Loop::Options = {})` 使用了"带默认成员初始化的嵌套聚合"作默认实参，GCC 11 拒绝。改为双重重载。
+2. **Linux/Android 链接失败**：`detail::CreateResolverBackend` 只有 Windows / Apple 的定义。补了"其他平台返回 nullptr、走线程池"的分支。
+3. **`RunAfter` / `RunEvery` 丢弃返回值即静默失效**：临时 `shared_ptr<Timer>` 析构触发 `Close()`，把刚启动的定时器取消掉。仓库自带的 `examples/basic_timer.cc`、`examples/signal_watch.cc` 正是这种写法。现在工厂内部让 handle 自持，丢弃返回值也能正常触发。
+4. **`Run()` 在 `uv_stop()` 后重入 `uv_run` 永不返回**：`uv_run` 返回非零表示"被 stop 中断"，此时必须跳出循环。
+5. **解析结果按传输类型重复**：glibc 的 `getaddrinfo` 在 `ai_socktype == 0` 时按 stream/dgram/raw 各回一条。现在按 `(family, ip, port)` 去重，未指定传输时把 `socktype/protocol` 归零。
+6. **`~Loop` 用 `uv_walk` 枚举句柄并强转 `node->data`**：loop 被第三方共享（别人的 `uv_timer_init`、`uv_async_init`）时 `data` 是任意值，析构会 SEGV。改为 loop 自己的句柄注册表（`AddHandle/RemoveHandle/TakeHandles`），不再触碰别人的 `data`。
+7. **`WriteFile` 缺 `fs::kWriteOnly`**：默认 `flags = 0` 时 libuv 以只读 + truncate 打开，每次写入都返回 `UV_EINVAL`。默认参数改为 `fs::kWriteOnly`，内部再补 `kCreate | kTruncate`。
+8. **`FsStatusAwaiter` 的 `std::function` 参数在 GCC 11 上导致双重释放**：ASan 报 `attempting free on address which was not malloc()-ed`，`shared_ptr<Fs>` 的 `use_count` 在 `co_await` 语句结束时少 1。删掉 `std::function` 形式的 awaiter，改成类型化的操作枚举 + 参数成员；库内协程统一把 awaiter 绑到具名局部变量。见 `docs/DESIGN.md` §16.12。
+9. **`examples/work_pool.cc` 在 ASan/UBSan 下崩溃**：示例提交完工作就 `Stop()`，于是 pool 的完成回调在 loop 拆除期间才被 drain；此时 `LoopThread::loop()` 已经按文档返回 null，回调里的 `loop()->IsLoopThread()` 是空指针解引用。示例改为"最后一次完成由回调自己 `Stop()`，main 只 `Join()`"，并用 `Loop::Current()` 取当前 loop。
+10. **`Task` / 协程帧在 loop 关停时泄漏**：改为显式引用计数（`refs` + `self_owned`），最后一个所有者销毁帧；`~Loop` 显式 `DestroyCoroutines()`（`destroy()` 而不是 `resume()`），并在句柄关闭之前执行，让 `defer` 里的 `Close()/Post()` 仍然有效。
+
+### 测试
+
+- 15 组、107 个用例，新增协程取消 / join / `Result` / Go 原语 / `NextSignal` / accept 循环 / fs 协程 / `RunUntilIdle` / 外部句柄随 loop 关闭 / 2000 句柄批量创建销毁等用例。
+- 新增 ASan + UBSan + LeakSan 全量验证（`-DUVPP_BUILD_TESTS=ON`，见 README）。
+
+## 2.3.0 及更早
+
+见 git 历史。

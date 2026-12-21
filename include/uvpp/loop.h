@@ -28,10 +28,13 @@ class Resolver;
 class Fs;
 class Tcp;
 class Udp;
+class Loop;
 
 namespace detail {
 class LoopChild;
-}
+void RegisterHandleNode(Loop* loop, uv_handle_t* node) noexcept;
+void UnregisterHandleNode(Loop* loop, uv_handle_t* node) noexcept;
+}  // namespace detail
 
 /// A libuv event loop plus a thread-safe task queue.
 ///
@@ -67,7 +70,13 @@ class UVPP_API Loop {
 
   /// Creates a loop. Returns null when uv_loop_init()/uv_async_init() failed, in
   /// which case |error| holds the negative libuv code. There are no exceptions.
-  static std::shared_ptr<Loop> Create(Options options = {}, int* error = nullptr);
+  // Two overloads instead of `Options options = {}`: GCC 11 rejects a
+  // brace-initialised default argument for a nested aggregate with default
+  // member initialisers ("default member initializer required before the end of
+  // its enclosing class"), which made the whole library uncompilable on the
+  // Ubuntu 22.04 floor compiler.
+  static std::shared_ptr<Loop> Create(int* error = nullptr);
+  static std::shared_ptr<Loop> Create(Options options, int* error = nullptr);
 
   /// Loop currently running on the calling thread, or null.
   static Loop* Current() noexcept;
@@ -78,6 +87,17 @@ class UVPP_API Loop {
   /// Runs the loop until Stop() is called. Blocking, loop thread only.
   /// Returns true when the loop was actually run.
   bool Run();
+
+  /// Runs the loop until nothing is left to do: no queued task, no armed handle,
+  /// no suspended coroutine. Stop() still works and makes it return. Blocking,
+  /// loop thread only.
+  ///
+  /// This is the "run my program and come back" companion of Run(): Run() stays
+  /// alive for a worker thread (the internal wakeup keeps the loop alive, so it
+  /// only returns on Stop()), while RunUntilIdle() leaves as soon as the last
+  /// coroutine finished. Parked coroutines that only another thread can wake
+  /// (Channel, WaitGroup, Event) keep it blocked instead of spinning.
+  bool RunUntilIdle();
 
   /// Runs one iteration, blocking until at least one event was handled.
   /// Loop thread only.
@@ -116,6 +136,26 @@ class UVPP_API Loop {
   /// handle (so an idle loop reports 1). Walking is not thread safe: call it on
   /// the loop thread, or before the loop is running.
   std::size_t OpenHandleCount() const noexcept;
+
+  /// Coroutines whose frame is still suspended on this loop.
+  ///
+  /// The loop destroys whatever is left when it shuts down (after running the
+  /// frames' `defer` blocks), so this is a diagnostic: a test asserting it is 0
+  /// after a scenario is the coroutine equivalent of a leak check.
+  std::size_t LiveCoroutines() const noexcept;
+
+  /// Registers/drops a coroutine frame; called by the coroutine machinery, not by
+  /// application code. Returns false when the frame was not registered (loop
+  /// gone, or already registered).
+  /// Registers a suspended-capable frame. |refcount| reports the frame's owner
+  /// count (1 == only the frame itself) and lets the teardown destroy a tree of
+  /// coroutines leaves-last without ever touching a frame twice.
+  /// |refcount| reports how many owners a frame has, |continuation| the frame that
+  /// awaits it (null for a spawned root). The teardown destroys parents before
+  /// children; without knowing the parent it would have to guess.
+  bool RegisterCoroutine(void* frame, unsigned (*refcount)(void*) noexcept = nullptr,
+                         void* (*continuation)(void*) noexcept = nullptr) noexcept;
+  void UnregisterCoroutine(void* frame) noexcept;
 
   /// Process-wide count of loops whose final uv_loop_close() reported leftover
   /// handles (UV_EBUSY). Every Loop closes what it still owns in its
@@ -172,6 +212,8 @@ class UVPP_API Loop {
   void RemoveChild(detail::LoopChild* child);
 
   friend class Resolver;
+  friend void detail::RegisterHandleNode(Loop* loop, uv_handle_t* node) noexcept;
+  friend void detail::UnregisterHandleNode(Loop* loop, uv_handle_t* node) noexcept;
 
   static void OnWakeup(uv_async_t* handle);
 

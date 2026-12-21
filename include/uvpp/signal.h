@@ -6,9 +6,11 @@
 
 #include <uvpp/export.h>
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 
+#include <uvpp/detail/signal_slot.h>
 #include <uvpp/handle.h>
 
 namespace uvpp {
@@ -39,6 +41,24 @@ class UVPP_API Signal : public Handle {
   void Stop();
 
   int signum() const noexcept { return signum_; }
+
+  // --- coroutine support (see uvpp/coro_io.h, NextSignal) ---------------------
+  //
+  // Go spells this "signal.Notify(ch)": signals become values a goroutine can
+  // wait for. The C++ shape is one parked SignalSlot per waiting coroutine;
+  // a delivery goes to the oldest waiter, and only falls back to the callback
+  // when nobody is waiting.
+
+  /// Parks |slot| for the next delivery. Returns 0, or UV_EOF when the handle is
+  /// already closed (in which case nothing is parked).
+  int Park(const std::shared_ptr<detail::SignalSlot>& slot);
+
+  /// Withdraws a parked |slot|. Called by the awaiter on cancellation or when it
+  /// goes away; safe to call for a slot that was already removed.
+  void Unpark(const std::shared_ptr<detail::SignalSlot>& slot);
+
+  /// Number of parked coroutines (diagnostics and tests).
+  std::size_t PendingWaiters() const;
 
  private:
   Signal(Loop* loop, int signum, Callback callback, int* error) noexcept;

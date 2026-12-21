@@ -5,10 +5,13 @@
 #include <uvpp/loop.h>
 
 #include <atomic>
+#include <coroutine>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -58,6 +61,44 @@ struct Loop::Impl {
 
   /// Non-handle objects bound to this loop (currently: the DNS resolver).
   std::vector<detail::LoopChild*> children;
+
+  /// uv_handle_t owned by uvpp cores on this loop.
+  ///
+  /// The destructor has to close our handles, and it may *not* discover them with
+  /// uv_walk(): a handle that uvpp does not own (a library sharing the loop, a
+  /// raw uv_timer_t in user code) carries an arbitrary `data` pointer, so
+  /// dereferencing it as a HandleCore segfaults. Keeping our own set makes the
+  /// teardown independent of anybody else's handles.
+  mutable std::mutex handle_mutex;
+  std::unordered_set<uv_handle_t*> handles;
+
+  void AddHandle(uv_handle_t* node) {
+    std::lock_guard<std::mutex> lock(handle_mutex);
+    handles.insert(node);
+  }
+
+  void RemoveHandle(uv_handle_t* node) {
+    std::lock_guard<std::mutex> lock(handle_mutex);
+    handles.erase(node);
+  }
+
+  /// Moves the owned nodes out; the caller closes them one by one.
+  void TakeHandles(std::vector<uv_handle_t*>& out) {
+    std::lock_guard<std::mutex> lock(handle_mutex);
+    out.assign(handles.begin(), handles.end());
+    handles.clear();
+  }
+
+  /// Coroutine frames that are suspended on this loop (see Loop::LiveCoroutines).
+  /// Guarded because Spawn() may be called from another thread.
+  mutable std::mutex coro_mutex;
+  /// One registered coroutine frame: how many owners it has, and who awaits it
+  /// (null for a spawned root). Both are type-erased thunks into the promise.
+  struct CoroutineEntry {
+    unsigned (*refcount)(void*) noexcept = nullptr;
+    void* (*continuation)(void*) noexcept = nullptr;
+  };
+  std::unordered_map<void*, CoroutineEntry> coroutines;
 
   std::atomic<LoopState> state{LoopState::kCreated};
   std::thread::id thread;
@@ -133,6 +174,66 @@ struct Loop::Impl {
     }
   }
 
+  /// Destroys every coroutine frame still suspended on this loop.
+  ///
+  /// Deliberately destroy() and not resume(): resuming would run arbitrary user
+  /// code against handles that are about to be closed, while destroy() only runs
+  /// the destructors (that is, the `defer` blocks) of frames that will never be
+  /// resumed again. The frame is removed from the set *before* being destroyed so
+  /// a nested unregister (the promise still thinks it is registered) is a no-op.
+  void DestroyCoroutines() {
+    // Order matters, and a refcount cannot express it: a nested frame awaits its
+    // child by value, so the *child's* refcount is 1 while the parent is still
+    // alive. Destroying the child first would make the parent's `Task` destructor
+    // decrement freed memory (a real heap-use-after-free, seen in ASan).
+    //
+    // The registry therefore also records each frame's `continuation` - the frame
+    // that awaits it - and the teardown repeatedly destroys a frame that nothing
+    // waits on. Destroying it runs its destructors, which release the Tasks it
+    // owns, which destroys the children (and unregisters them): a tree peels from
+    // the top down, and the registry stays consistent because every destroy path
+    // unregisters first.
+    //
+    // One entry at a time, never holding the mutex across destroy(): a destroy
+    // unregisters (or registers) other frames, and that takes the same lock.
+    for (;;) {
+      void* victim = nullptr;
+      {
+        std::lock_guard<std::mutex> lock(coro_mutex);
+        for (const auto& entry : coroutines) {
+          void* parent = entry.second.continuation != nullptr ? entry.second.continuation(entry.first) : nullptr;
+          const bool awaited = parent != nullptr && coroutines.find(parent) != coroutines.end();
+          if (!awaited) {
+            victim = entry.first;
+            coroutines.erase(entry.first);  // erase before destroy: the frame is going away
+            break;
+          }
+        }
+      }
+      if (victim == nullptr) {
+        break;
+      }
+      std::coroutine_handle<>::from_address(victim).destroy();
+    }
+
+    // Anything left awaits a frame that is not registered (a cycle, which the
+    // language cannot produce, or a frame owned from outside the registry by a
+    // JoinHandle the caller still holds). Destroy it anyway: a loop teardown must
+    // not leave frames behind, and a handle outliving its loop is unsupported.
+    for (;;) {
+      void* leftover = nullptr;
+      {
+        std::lock_guard<std::mutex> lock(coro_mutex);
+        if (coroutines.empty()) {
+          break;
+        }
+        leftover = coroutines.begin()->first;
+        coroutines.erase(coroutines.begin());
+      }
+      std::coroutine_handle<>::from_address(leftover).destroy();
+    }
+  }
+
   /// Drops every queued task without running it.
   ///
   /// Called from the destructor: at that point the tasks' captures may already
@@ -152,6 +253,8 @@ struct Loop::Impl {
     return queue.size();
   }
 };
+
+std::shared_ptr<Loop> Loop::Create(int* error) { return Create(Options{}, error); }
 
 std::shared_ptr<Loop> Loop::Create(Options options, int* error) {
   detail::StoreError(error, 0);
@@ -223,21 +326,19 @@ Loop::~Loop() {
     }
   }
 
+  // 0.5 Destroy the coroutines that are still suspended. Doing it here - after
+  //     the loop children stopped, before the handles are closed - means their
+  //     `defer` blocks still see a fully working loop: they can Close() a handle
+  //     or Post() a last task and it will be honoured.
+  impl.DestroyCoroutines();
+
   // 1. Drop queued work instead of running it: see DiscardTasks().
   impl.DiscardTasks();
 
-  // 2. Collect every handle first: uv_walk() must not observe the queue being
-  //    modified from inside its callback.
+  // 2. Collect our own handles (never uv_walk(), see Impl::handles).
   std::vector<uv_handle_t*> nodes;
   nodes.reserve(16);
-  uv_walk(
-      &impl.loop,
-      [](uv_handle_t* handle, void* arg) {
-        if (handle != nullptr) {
-          static_cast<std::vector<uv_handle_t*>*>(arg)->push_back(handle);
-        }
-      },
-      &nodes);
+  impl.TakeHandles(nodes);
 
   // 3. Close the internal wakeup together with the user handles, and *before*
   //    the drain loop: as long as it stays open it counts as an active handle,
@@ -304,6 +405,84 @@ std::size_t Loop::OpenHandleCount() const noexcept {
   return count;
 }
 
+namespace detail {
+
+void RegisterHandleNode(Loop* loop, uv_handle_t* node) noexcept {
+  if (loop == nullptr || node == nullptr) {
+    return;
+  }
+  loop->impl_->AddHandle(node);
+}
+
+void UnregisterHandleNode(Loop* loop, uv_handle_t* node) noexcept {
+  if (loop == nullptr || node == nullptr) {
+    return;
+  }
+  loop->impl_->RemoveHandle(node);
+}
+
+}  // namespace detail
+
+bool Loop::RunUntilIdle() {
+  Impl& impl = *impl_;
+
+  LoopState expected = LoopState::kCreated;
+  if (!impl.state.compare_exchange_strong(expected, LoopState::kRunning)) {
+    return false;
+  }
+
+  impl.thread = std::this_thread::get_id();
+
+  Loop* previous = t_current_loop;
+  t_current_loop = this;
+
+  // The wakeup handle is what keeps a worker loop alive; for "run my program and
+  // come back" it has to stop counting, otherwise uv_run(UV_RUN_DEFAULT) would
+  // never return once the last coroutine finished. Unref is loop-thread only,
+  // which is where we are.
+  uv_unref(reinterpret_cast<uv_handle_t*>(&impl.wakeup));
+
+  for (;;) {
+    // Tasks posted before the loop ran are still in the queue: the wakeup is
+    // unref'd, so uv_run() will not poll for it. Draining here is what
+    // OnWakeup() would have done.
+    if (impl.Pending() != 0) {
+      impl.Drain(impl.options.max_tasks_per_tick);
+    }
+
+    if (uv_run(&impl.loop, UV_RUN_DEFAULT) != 0) {
+      break;  // uv_stop() - Stop() was called
+    }
+    if (impl.state.load(std::memory_order_acquire) != LoopState::kRunning) {
+      break;
+    }
+    if (impl.Pending() != 0) {
+      continue;  // a cross-thread Post() landed while we were leaving
+    }
+    if (uv_loop_alive(&impl.loop) != 0) {
+      continue;
+    }
+    if (LiveCoroutines() == 0) {
+      break;  // nothing queued, no handle armed, no suspended frame: done
+    }
+    // Coroutines are parked with nothing armed (a Channel, a WaitGroup, an
+    // Event). Only another thread can wake them, so block on the wakeup instead
+    // of spinning.
+    uv_ref(reinterpret_cast<uv_handle_t*>(&impl.wakeup));
+    uv_run(&impl.loop, UV_RUN_DEFAULT);
+    uv_unref(reinterpret_cast<uv_handle_t*>(&impl.wakeup));
+    if (impl.state.load(std::memory_order_acquire) != LoopState::kRunning) {
+      break;
+    }
+  }
+
+  uv_ref(reinterpret_cast<uv_handle_t*>(&impl.wakeup));
+
+  t_current_loop = previous;
+  impl.state.store(LoopState::kStopped, std::memory_order_release);
+  return true;
+}
+
 bool Loop::Run() {
   Impl& impl = *impl_;
 
@@ -318,7 +497,12 @@ bool Loop::Run() {
   t_current_loop = this;
 
   while (impl.state.load(std::memory_order_acquire) == LoopState::kRunning) {
-    uv_run(&impl.loop, UV_RUN_DEFAULT);
+    // uv_run() returns non-zero when uv_stop() interrupted it. Re-entering it in
+    // that case never returns (the internal uv_async wakeup keeps the loop
+    // "alive"), which used to make Run() impossible to leave from a callback.
+    if (uv_run(&impl.loop, UV_RUN_DEFAULT) != 0) {
+      break;
+    }
     if (uv_loop_alive(&impl.loop) == 0) {
       break;
     }
@@ -456,6 +640,28 @@ bool Loop::RunInLoopSync(Task task, std::chrono::milliseconds timeout) {
 
 std::size_t Loop::PendingTasks() const { return impl_->Pending(); }
 
+std::size_t Loop::LiveCoroutines() const noexcept {
+  std::lock_guard<std::mutex> lock(impl_->coro_mutex);
+  return impl_->coroutines.size();
+}
+
+bool Loop::RegisterCoroutine(void* frame, unsigned (*refcount)(void*) noexcept,
+                             void* (*continuation)(void*) noexcept) noexcept {
+  if (frame == nullptr) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(impl_->coro_mutex);
+  return impl_->coroutines.insert_or_assign(frame, Impl::CoroutineEntry{refcount, continuation}).second;
+}
+
+void Loop::UnregisterCoroutine(void* frame) noexcept {
+  if (frame == nullptr) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(impl_->coro_mutex);
+  impl_->coroutines.erase(frame);
+}
+
 uv_loop_t* Loop::raw() noexcept { return &impl_->loop; }
 
 const uv_loop_t* Loop::raw() const noexcept { return &impl_->loop; }
@@ -489,7 +695,16 @@ std::shared_ptr<Timer> Loop::RunAfter(std::chrono::milliseconds delay, std::func
     return nullptr;
   }
   timer->SetSelfClosing(true);
-  rc = timer->Start(delay, std::move(callback));
+  // These factories *start* something, so the handle has to survive the caller
+  // dropping the returned shared_ptr: `loop->RunAfter(1s, cb);` is the natural
+  // spelling, and it used to close (and silently cancel) the timer before the
+  // shot ever fired. The handle keeps itself alive until libuv reports it
+  // closed, which for a one-shot timer is right after the callback.
+  rc = timer->Start(delay, [self = std::shared_ptr<Handle>(timer),
+                            cb = std::move(callback)]() mutable {
+    (void)self;
+    cb();
+  });
   if (rc < 0) {
     timer->Close();
     detail::StoreError(error, rc);
@@ -507,7 +722,14 @@ std::shared_ptr<Timer> Loop::RunEvery(std::chrono::milliseconds interval, std::f
     detail::StoreError(error, rc);
     return nullptr;
   }
-  rc = timer->Start(interval, interval, std::move(callback));
+  // Same self-ownership as RunAfter(): a repeating timer returned by the factory
+  // must keep running when the caller discards the handle, and stop when it is
+  // closed explicitly (Close()) or when the loop is torn down.
+  rc = timer->Start(interval, interval, [self = std::shared_ptr<Handle>(timer),
+                                         cb = std::move(callback)]() mutable {
+    (void)self;
+    cb();
+  });
   if (rc < 0) {
     timer->Close();
     detail::StoreError(error, rc);

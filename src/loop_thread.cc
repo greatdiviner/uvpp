@@ -11,6 +11,8 @@
 
 namespace uvpp {
 
+LoopThread::LoopThread(std::string name) : LoopThread(std::move(name), Loop::Options{}) {}
+
 LoopThread::LoopThread(std::string name, Loop::Options options)
     : name_(std::move(name)), options_(std::move(options)) {}
 
