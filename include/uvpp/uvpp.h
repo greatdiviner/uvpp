@@ -54,6 +54,7 @@
 #include <uvpp/ice.h>
 #include <uvpp/signaling.h>
 #include <uvpp/signaling_catalog.h>
+#include <uvpp/signaling_query.h>
 #include <uvpp/p2p.h>
 #include <uvpp/dns.h>
 #include <uvpp/dialer.h>

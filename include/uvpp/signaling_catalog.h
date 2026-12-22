@@ -79,10 +79,14 @@ class UVPP_API CatalogStore {
   virtual Task<Result<void>> Upsert(const ReplicaRecord& record) = 0;
   virtual Task<Result<void>> Erase(const ClientId& owner, std::string_view file_id,
                                    std::uint32_t block_id) = 0;
-  /// 清空某个 owner 的全部行，返回删除条数（下线清理与全量替换都走它）。
-  virtual Task<Result<std::size_t>> EraseOwner(const ClientId& owner) = 0;
-  /// 物理删除已过期行，返回删除条数。
-  virtual Task<Result<std::size_t>> EraseExpired(std::uint64_t now_ms) = 0;
+  /// 清空某个 owner 的全部行，返回**被删掉的行**（下线清理与全量替换都走它）。
+  ///
+  /// 返回记录而不是条数，是因为"删了什么"必须能被观察到：订阅者要知道某一块下线了，
+  /// 而只有存储知道刚才删的是哪几行。返回一个 `size_t` 会让上层的 `notify` 只能靠猜
+  /// （或者再查一次库、拿到一个已经空了的答案）。
+  virtual Task<Result<std::vector<ReplicaRecord>>> EraseOwner(const ClientId& owner) = 0;
+  /// 物理删除已过期行，返回被删掉的行（理由同上：租期到期也要能推给订阅者）。
+  virtual Task<Result<std::vector<ReplicaRecord>>> EraseExpired(std::uint64_t now_ms) = 0;
   virtual Task<Result<std::vector<ReplicaRecord>>> Lookup(std::string_view file_id,
                                                           std::uint32_t block_id) = 0;
   virtual Task<Result<std::size_t>> CountOwner(const ClientId& owner) = 0;
@@ -95,8 +99,8 @@ class UVPP_API MemoryCatalogStore final : public CatalogStore {
   Task<Result<void>> Upsert(const ReplicaRecord& record) override;
   Task<Result<void>> Erase(const ClientId& owner, std::string_view file_id,
                            std::uint32_t block_id) override;
-  Task<Result<std::size_t>> EraseOwner(const ClientId& owner) override;
-  Task<Result<std::size_t>> EraseExpired(std::uint64_t now_ms) override;
+  Task<Result<std::vector<ReplicaRecord>>> EraseOwner(const ClientId& owner) override;
+  Task<Result<std::vector<ReplicaRecord>>> EraseExpired(std::uint64_t now_ms) override;
   Task<Result<std::vector<ReplicaRecord>>> Lookup(std::string_view file_id,
                                                   std::uint32_t block_id) override;
   Task<Result<std::size_t>> CountOwner(const ClientId& owner) override;
@@ -115,6 +119,35 @@ class UVPP_API MemoryCatalogStore final : public CatalogStore {
   using Key = std::tuple<ClientId, std::string, std::uint32_t>;
   std::map<Key, ReplicaRecord> rows_;
   std::function<std::uint64_t()> now_ms_;
+};
+
+// ---------------------------------------------------------------------------
+// 变更观察者：目录变了，谁想被通知
+// ---------------------------------------------------------------------------
+//
+// 目录是"谁有哪一块"的唯一事实来源，所以"副本新增/下线/损坏"这件事也只有它知道。
+// 订阅推送（3.32 的 `notify`）如果自己去查库比较前后两次查询的差集，就永远慢一拍
+// （或者干脆靠轮询），所以这里给一个同步观察口。
+//
+// 三条契约：
+//  * **在 loop 线程、在写入成功之后同步调用。** 观察者不许阻塞、不许长循环；
+//    要发消息就 `UVPP_GO` 出去（`QueryService` 就是这么做的）。
+//  * **一次真实变更加一次调用。** `kMod` 即使字段完全相同也会被调用一次——库不做
+//    "值比较去重"，因为"同值不算变更"是业务判断（续租就是同值但必须算活跃）。
+//  * **过期/下线清理也会触发**（`change == kDel` 且 `expired == true`）：那是"副本
+//    下线"最主要的形式，比客户端主动 `kDel` 常见得多。
+struct UVPP_API ReplicaEvent {
+  CatalogChange change = CatalogChange::kAdd;
+  ClientId owner;
+  Replica replica;
+  /// 由租期到期或 owner 下线产生（不是客户端发来的 `kDel`）。
+  bool expired = false;
+};
+
+class UVPP_API CatalogObserver {
+ public:
+  virtual ~CatalogObserver() = default;
+  virtual void OnReplicaChanged(const ReplicaEvent& event) = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -187,6 +220,12 @@ class UVPP_API CatalogService final : public Service, public std::enable_shared_
   Task<Result<void>> SweepLoop(CancelToken token = {},
                                std::chrono::milliseconds interval = std::chrono::seconds{30});
 
+  /// 挂一个变更观察者（订阅推送、热点缓存都用它）。重复挂同一个指针是无效操作。
+  void AddObserver(std::shared_ptr<CatalogObserver> observer);
+  /// 摘掉。观察者自毁（例如 `QueryService` 析构）时**必须**摘，否则下一次变更
+  /// 会调用一个已经析构的对象——这是同步回调天然的危险。
+  void RemoveObserver(const CatalogObserver* observer);
+
   std::shared_ptr<CatalogStore> store() const { return store_; }
   const CatalogOptions& options() const noexcept { return options_; }
   CatalogStats stats() const { return stats_; }
@@ -221,9 +260,13 @@ class UVPP_API CatalogService final : public Service, public std::enable_shared_
   /// 校验一条副本（不改任何状态）。`UV_EINVAL` = 可以整条拒的字段错误。
   Result<void> Validate(const Replica& replica) const;
 
+  /// 把所有观察者叫一遍（拷贝一份再调：观察者可能在回调里摘自己）。
+  void Notify(CatalogChange change, const ClientId& owner, const Replica& replica, bool expired);
+
   std::shared_ptr<CatalogStore> store_;
   CatalogOptions options_;
   std::map<ClientId, ClientState> clients_;
+  std::vector<std::shared_ptr<CatalogObserver>> observers_;
   CatalogStats stats_;
 };
 

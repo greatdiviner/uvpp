@@ -4,10 +4,11 @@
 哪些明确不做、按什么顺序做、每版怎么验收**。它不是需求文档的复述——需求里每一条都在这张表里有归属。
 
 状态：**3.26（`tlv::`）、3.27（`ice::`）、3.28（`signaling::` 核心）、3.29（`signaling::CatalogService`）
-、3.30（`p2p::Socket` 单端口复用）与 3.31（可达性注册 + 信令走 KCP）已实现并发布**（v3.26.0 / v3.27.0 /
-v3.28.0 / v3.29.0 / v3.30.0 / v3.31.0，见 `uvpp/tlv.h`、`uvpp/ice.h`、`uvpp/signaling.h`、
-`uvpp/signaling_catalog.h`、`uvpp/p2p.h` 与 DESIGN §17.34、§17.35、§17.36、§17.37、§17.38、§17.39）；
-3.32 起的部分仍是计划。
+、3.30（`p2p::Socket` 单端口复用）、3.31（可达性注册 + 信令走 KCP）与 3.32（资源查询与订阅）已实现并
+发布**（v3.26.0 / v3.27.0 / v3.28.0 / v3.29.0 / v3.30.0 / v3.31.0 / v3.32.0，见 `uvpp/tlv.h`、
+`uvpp/ice.h`、`uvpp/signaling.h`、`uvpp/signaling_catalog.h`、`uvpp/signaling_query.h`、`uvpp/p2p.h` 与
+DESIGN §17.34、§17.35、§17.36、§17.37、§17.38、§17.39、§17.40）；
+3.33 起的部分仍是计划。
 已实现的前置能力见 §10 的"现成"列。
 
 ---
@@ -331,10 +332,15 @@ freshness keepalive、`SelectedPair()`、`OnStateChange`）、`RelayAllocator` �
 退出条件：KCP 上传三种情形各一条用例，服务端 `reachability()` 与 `peer_endpoint()` 与客户端自述可对照；
 无映射时 `kMapped` 不出现；出口地址与本地地址不同（本机 loopback 下用假网关构造）。
 
-**3.32 资源查询与订阅**（`signaling::QueryService`）
-`query`/`offers`（打分器 `Ranker` 接口 + 参考打分：内网/同运营商/RTT/负载/避开计费）、
-一次性票据签发、结果码三分（不存在/无副本/正常）、订阅（`notify` 推送 + 去重）、热点计数。
+**3.32 资源查询与订阅**（`signaling::QueryService`）——**已实现（v3.32.0）**
+`query`/`offers`（`Ranker` 纯函数接口 + `DefaultRanker`：内网/同运营商/RTT/负载/避开计费）、一次性票据
+签发（`TicketSigner`，台账 `TicketRegistry` 是独立服务，兑现点在 3.33）、结果码**四档**（不存在 / 无副本 /
+同步中 / 正常）、订阅（`notify` 推送 + `seq` 去重 + 租约）、热点计数、`ServiceChain`（服务串成一条，顺序即
+优先级）。
+两处顺带的结构性修补：`CatalogService::EraseOwner`/`EraseExpired` 改为返回被删记录（否则"租期到期/节点
+退出"这两种最常见的下线发不出事件，订阅推送等于缺一半），并新增 `CatalogObserver` + 快照差分通知。
 退出条件：三档偏好给出不同排序；订阅后在副本下线时收到 `notify`；票据只能用一次。
+（6 条用例，见 `tests/test_signaling_query.cc`；DESIGN §17.40。）
 
 **3.33 P2P 协商与策略**（`signaling::NegotiationService` / `PolicyService`）
 `negotiate`/`negotiate_answer`/`negotiate_cancel`，服务端预校验（在线、权限、票据）、跨节点转发、

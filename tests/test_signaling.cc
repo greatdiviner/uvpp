@@ -303,7 +303,7 @@ Task<void> DeliverScenario(Server* server, ClientId client, uvpp_test::Cell<int>
                            uvpp_test::Cell<int>* realtime) {
   for (int i = 0; i < 3; ++i) {
     uvpp::signaling::Unknown notify;
-    notify.type = MessageType::kNotify;
+    notify.type = static_cast<MessageType>(0x90);  // 业务扩展类型：解析后仍是 Unknown
     notify.body = ExtensionBody(std::string("n") + std::to_string(i));
     auto placed = co_await server->Deliver(client, Message{notify}, uvpp::signaling::flags::kReliable);
     if (!placed || *placed != Server::Delivery::kQueued) {
@@ -314,7 +314,7 @@ Task<void> DeliverScenario(Server* server, ClientId client, uvpp_test::Cell<int>
   *queued = 0;
 
   uvpp::signaling::Unknown live;
-  live.type = MessageType::kNotify;
+  live.type = static_cast<MessageType>(0x90);
   live.body = ExtensionBody("live");
   auto now = co_await server->Deliver(client, Message{live}, 0);
   *realtime = now ? static_cast<int>(*now) : now.error();

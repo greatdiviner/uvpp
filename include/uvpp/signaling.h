@@ -174,6 +174,9 @@ enum class Status : std::uint16_t {
   kTokenRejected = 1002,
   kResourceNotFound = 2001,
   kNoReplica = 2002,
+  /// 资源存在、副本也在，但**全部**处于 `kBusy`（正在写/正在被别的任务占用）。
+  /// 与 `kNoReplica` 的区别是"再等等就有"而不是"得回源"。
+  kSyncing = 2003,
   kP2pDenied = 3001,
   kPeerOffline = 3002,
   kCancelled = 3003,
@@ -231,6 +234,9 @@ enum class MessageType : std::uint8_t {
   /// 12.31：我这儿怎么才能连上我（见 `Reachability`）。握手之后的第一件事。
   kReachability = 18,
   kReachabilityOk = 19,
+  /// 订阅/退订资源块（3.32）。`notify` 是它的推送方向。
+  kSubscribe = 20,
+  kSubscribeOk = 21,
   kError = 0xFF,
 };
 
@@ -536,6 +542,163 @@ struct UVPP_API CatalogStatus {
   std::vector<Replica> entries;
 };
 
+// ---------------------------------------------------------------------------
+// 查询与订阅：我能从谁那儿拉这一块
+// ---------------------------------------------------------------------------
+//
+// 查询是整套信令里**唯一**会把"某个资源"与"某个节点"关联起来的入口，所以它的形状
+// 决定了三件事：调度质量、票据是否可信、以及客户端会不会去轮询。
+//
+//   * 偏好是**位**，不是一个枚举：`优先内网 + 同运营商 + 避开计费` 可以同时成立，
+//     枚举会逼调用方把它们排成不存在的优先级。
+//   * 报价里带**打分**和**票据**。打分让调度可解释（同一个请求在不同偏好下的顺序不同），
+//     票据让"我能连你"这件事可以被对方校验——而不是谁都能拉。
+//   * 列表与状态码**正交**：`status` 是诊断（不存在 / 没有副本 / 都在忙），列表是候选。
+//     只有"不存在"和"没有副本"时列表才必然为空。
+
+/// 调度偏好位。库里只定义语义，不定义权重（权重在 `Ranker` 里，业务可换）。
+namespace query_preference {
+
+inline constexpr std::uint32_t kPreferLan = 1u << 0;
+inline constexpr std::uint32_t kPreferSameOperator = 1u << 1;
+inline constexpr std::uint32_t kPreferLowRtt = 1u << 2;
+inline constexpr std::uint32_t kAvoidMetered = 1u << 3;
+
+/// 全部位都被本版本理解（用来拒绝"你不认识我这条偏好"的静默降级）。
+inline constexpr std::uint32_t kKnownMask = kPreferLan | kPreferSameOperator | kPreferLowRtt | kAvoidMetered;
+
+}  // namespace query_preference
+
+/// `Replica::quality` 的**参考**位约定（`DefaultRanker` 按它解释；换 `Ranker` 就作废）。
+///
+/// 为什么库要定这份约定：`quality` 是"业务标签位"，可如果库里连"哪个位是内网"都不知道，
+/// 内置打分器就只能是个空壳，调用方要么自己写一遍、要么拿到随机顺序。定一份**参考**约定，
+/// 自定义打分器读取同样这几个位、给出不同权重，是成本最低的协作方式。
+namespace quality_bits {
+
+/// 内网 / 同机房。
+inline constexpr std::uint32_t kLan = 1u << 0;
+/// 计费/流量付费出口（调度不希望把大流量派给它）。
+inline constexpr std::uint32_t kMetered = 1u << 1;
+/// 节点自报"我现在很忙"（与 `ReplicaState::kBusy` 并存：那个是"这块正在写"，
+/// 这个是"这个节点整体吃紧"，粒度不同）。
+inline constexpr std::uint32_t kBusy = 1u << 2;
+
+inline constexpr std::uint32_t kOperatorShift = 8;
+inline constexpr std::uint32_t kOperatorMask = 0x7u << kOperatorShift;
+
+inline std::uint32_t Operator(std::uint32_t quality) noexcept {
+  return (quality & kOperatorMask) >> kOperatorShift;
+}
+inline bool Lan(std::uint32_t quality) noexcept { return (quality & kLan) != 0; }
+inline bool Metered(std::uint32_t quality) noexcept { return (quality & kMetered) != 0; }
+inline bool Busy(std::uint32_t quality) noexcept { return (quality & kBusy) != 0; }
+
+}  // namespace quality_bits
+
+/// `query`：我要这一块，按这些偏好给我候选。
+struct UVPP_API Query {
+  std::string file_id;
+  std::uint32_t block_id = 0;
+  /// `query_preference::` 位。本版本不认识的位是 `kBadRequest`，而不是"当没看见"：
+  /// 悄悄忽略了 `kAvoidMetered`，调用方会以为自己在省钱。
+  std::uint32_t preference = 0;
+  /// 0 = 用服务端默认（`QueryOptions::max_offers`）。超过上限按上限截断。
+  std::uint32_t max_offers = 0;
+  /// 请求方自称的运营商 id（0 = 未知）。只是打分提示，从不作为凭据。
+  std::uint32_t operator_id = 0;
+  /// 顺手订阅这一块（省一个往返）。`lease_s` 只在这里被使用。
+  bool subscribe = false;
+  std::uint32_t lease_s = 0;
+  /// 发起方生成的 16 字节（hex）。空 = 服务端生成，并在 `offers` 里带回来。
+  std::string p2p_session_id;
+};
+
+/// `offers` 里的一条候选。
+struct UVPP_API Offer {
+  /// 对端 `ClientId`。
+  ClientId peer;
+  /// 服务端打分，`0..1'000'000`，越大越优先。同分时按 `ClientId` 升序（结果可复现）。
+  std::uint32_t score = 0;
+  /// 到对端的预估 RTT（微秒）。`0` = 未知（打分时按保守值处理，不当作 0 延迟）。
+  std::uint32_t rtt_us = 0;
+  /// 对端自报内网（`quality_bits::kLan` 的展开，方便调用方不必自己位运算）。
+  bool lan = false;
+  /// 报价这一刻它在线。**不是承诺**：报价发出去的下一秒它就可能掉线，
+  /// 所以协商层拿到"不在线"时仍然是正常流程，不是协议错误。
+  bool online = true;
+  /// 对端业务标签位（原样转发，`quality_bits::` 是参考约定）。
+  std::uint32_t quality = 0;
+  /// 对端这一块的 `ReplicaState`（原样转发：`kBusy` 的候选排在后面，但不会被藏起来）。
+  std::uint32_t state = 0;
+  /// 服务端签的一次性票据。空 = 服务端没配 `TicketSigner`（协商层会因此拒绝）。
+  std::string ticket;
+  std::string p2p_session_id;
+};
+
+/// `offers`：候选列表 + 诊断码。
+struct UVPP_API Offers {
+  /// `kOk` / `kResourceNotFound` / `kNoReplica` / `kSyncing`。
+  Status status = Status::kOk;
+  std::string file_id;
+  std::uint32_t block_id = 0;
+  /// 截断之前的候选数：客户端据此知道"还有人，只是服务端没给"。
+  std::uint32_t total = 0;
+  std::string p2p_session_id;
+  std::vector<Offer> offers;
+};
+
+enum class SubscribeAction : std::uint8_t {
+  kAdd = 0,
+  kRemove = 1,
+};
+
+struct UVPP_API SubscribeOp {
+  std::string file_id;
+  std::uint32_t block_id = 0;
+  SubscribeAction action = SubscribeAction::kAdd;
+};
+
+/// `subscribe`：订阅/退订若干个块。一条消息里放多个操作是有意的——客户端重连后
+/// 恢复 N 条订阅不该产生 N 个往返（也正是 N 次限流扣减）。
+struct UVPP_API Subscribe {
+  std::uint32_t lease_s = 0;
+  std::vector<SubscribeOp> ops;
+};
+
+/// `subscribe_ok`：当前订阅条数（幂等：重复订阅不涨）。
+struct UVPP_API SubscribeOk {
+  std::uint32_t active = 0;
+  std::uint32_t lease_s = 0;
+};
+
+/// 推送事件。刻意只有四种：`kAdded`/`kRemoved`/`kCorrupt`/`kUpdated`。
+/// "正在同步中"不是事件，是状态（它在 `Offer::state` 与 `Offers::status` 里）。
+enum class NotifyEvent : std::uint8_t {
+  kAdded = 0,
+  kRemoved = 1,
+  kCorrupt = 2,
+  kUpdated = 3,
+};
+
+/// `notify`：服务端主动推送的副本变更。
+///
+/// 它是**可靠**消息（`flags::kReliable`）：客户端不在线就进离线队列。这与"实时类消息
+/// 不进队列"的规则不冲突——一条订阅变更在十分钟后仍然有意义（它说的是目录事实），
+/// 而过期的 ICE 候选没有意义。
+struct UVPP_API Notify {
+  std::string file_id;
+  std::uint32_t block_id = 0;
+  NotifyEvent event = NotifyEvent::kAdded;
+  /// 变更的持有者（谁上/下线了这一块）。与订阅者相同也是合法的（自己看自己的变更）。
+  ClientId owner;
+  /// 每个 `(订阅者, 块)` 单调 +1。断线重连后重复推送是必然的，客户端按它去重
+  /// （`NotifyFilter`）。用同一个 `seq` 重发同一条事件是幂等的。
+  std::uint32_t seq = 0;
+  /// 变更后的副本状态。
+  std::uint32_t state = 0;
+};
+
 /// 本版本不解释、但要原样带过的消息（query/negotiate... 以及业务扩展）。
 struct UVPP_API Unknown {
   MessageType type = MessageType::kError;
@@ -543,8 +706,8 @@ struct UVPP_API Unknown {
 };
 
 using Message = std::variant<Hello, HelloOk, AllocateClientId, Heartbeat, Ack, Resume, Reachability,
-                             ReachabilityOk, CatalogDelta, CatalogSnapshot, CatalogStatus, Bye,
-                             ErrorReply, Unknown>;
+                             ReachabilityOk, CatalogDelta, CatalogSnapshot, CatalogStatus, Query,
+                             Offers, Subscribe, SubscribeOk, Notify, Bye, ErrorReply, Unknown>;
 
 /// 从帧解析出强类型消息。`UV_EPROTO` = 体不合法。
 UVPP_API Result<Message> ParseMessage(const Envelope& envelope);
@@ -607,6 +770,22 @@ inline constexpr std::uint32_t kMappedAddr = 0x2A;        // string "ip:port"（
 inline constexpr std::uint32_t kNatMapping = 0x2B;        // uint（stun::Mapping）
 inline constexpr std::uint32_t kNatFiltering = 0x2C;      // uint（stun::Filtering）
 inline constexpr std::uint32_t kObservedAddr = 0x2D;      // string "ip:port"（服务端观察）
+inline constexpr std::uint32_t kPref = 0x2E;              // uint（调度偏好位）
+inline constexpr std::uint32_t kMaxOffers = 0x2F;         // uint（最多返回几条候选）
+inline constexpr std::uint32_t kOperator = 0x30;          // uint（运营商 id，0 = 未知）
+inline constexpr std::uint32_t kOffer = 0x31;             // bytes（一条候选的嵌套 TLV），repeated
+inline constexpr std::uint32_t kScore = 0x32;             // uint（打分，0..1e6）
+inline constexpr std::uint32_t kLan = 0x33;               // uint（0/1）
+inline constexpr std::uint32_t kOnline = 0x34;            // uint（0/1）
+inline constexpr std::uint32_t kTicket = 0x35;            // bytes（一次性票据）
+inline constexpr std::uint32_t kP2pSessionId = 0x36;      // bytes（16 字节，发起方生成）
+inline constexpr std::uint32_t kTotal = 0x37;             // uint（截断前的候选总数）
+inline constexpr std::uint32_t kSubOp = 0x38;             // bytes（一条订阅操作的嵌套 TLV），repeated
+inline constexpr std::uint32_t kAction = 0x39;            // uint（SubscribeAction）
+inline constexpr std::uint32_t kEvent = 0x3A;             // uint（NotifyEvent）
+inline constexpr std::uint32_t kNotifySeq = 0x3B;         // uint（每个订阅块的推送序号）
+inline constexpr std::uint32_t kActive = 0x3C;            // uint（当前订阅条数）
+inline constexpr std::uint32_t kWantSubscribe = 0x3D;     // uint（0/1，查询顺手订阅）
 
 }  // namespace tags
 
@@ -856,6 +1035,29 @@ class UVPP_API Service {
   virtual ~Service() = default;
   virtual Task<Result<std::optional<Message>>> Handle(std::shared_ptr<Session> session,
                                                       const Envelope& request) = 0;
+};
+
+/// 把多条业务线挂到同一个 `Server` 上（catalog + query + negotiate…）。
+///
+/// 为什么需要它而不是"一个大 Service 里 switch"：每条业务线有自己的存储、自己的限流、
+/// 自己的测试；`ServerDependencies::service` 只有一个槽位，是**部署形状**的限制，不该
+/// 反过来决定代码形状。按注册顺序问，第一个返回非 `nullopt` 的赢——顺序即优先级，
+/// 且完全确定（不依赖 map 遍历顺序）。
+class UVPP_API ServiceChain final : public Service, public std::enable_shared_from_this<ServiceChain> {
+ public:
+  static Result<std::shared_ptr<ServiceChain>> Create(std::vector<std::shared_ptr<Service>> services = {});
+
+  /// 追加一条业务线。空指针忽略（`UVPP_TRY` 风格的部署代码里"这项没开"很常见）。
+  void Add(std::shared_ptr<Service> service);
+
+  std::size_t size() const noexcept { return services_.size(); }
+
+  Task<Result<std::optional<Message>>> Handle(std::shared_ptr<Session> session,
+                                              const Envelope& request) override;
+
+ private:
+  ServiceChain() = default;
+  std::vector<std::shared_ptr<Service>> services_;
 };
 
 struct UVPP_API ServerDependencies {

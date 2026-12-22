@@ -340,7 +340,7 @@ Task<void> SweepStoreScenario(std::shared_ptr<MemoryCatalogStore> store, std::ui
     out->status = swept.error();
     co_return;
   }
-  out->swept = *swept;
+  out->swept = swept->size();
   auto total = co_await store->Count();
   if (!total) {
     out->status = total.error();

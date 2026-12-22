@@ -213,6 +213,16 @@ MessageType TypeOf(const Message& message) {
           return MessageType::kCatalogSnapshot;
         } else if constexpr (std::is_same_v<T, CatalogStatus>) {
           return MessageType::kCatalogStatus;
+        } else if constexpr (std::is_same_v<T, Query>) {
+          return MessageType::kQuery;
+        } else if constexpr (std::is_same_v<T, Offers>) {
+          return MessageType::kOffers;
+        } else if constexpr (std::is_same_v<T, Subscribe>) {
+          return MessageType::kSubscribe;
+        } else if constexpr (std::is_same_v<T, SubscribeOk>) {
+          return MessageType::kSubscribeOk;
+        } else if constexpr (std::is_same_v<T, Notify>) {
+          return MessageType::kNotify;
         } else if constexpr (std::is_same_v<T, ErrorReply>) {
           return MessageType::kError;
         } else {
@@ -350,6 +360,8 @@ const char* ToString(Status status) noexcept {
       return "resource_not_found";
     case Status::kNoReplica:
       return "no_replica";
+    case Status::kSyncing:
+      return "syncing";
     case Status::kP2pDenied:
       return "p2p_denied";
     case Status::kPeerOffline:
@@ -418,6 +430,10 @@ const char* ToString(MessageType type) noexcept {
       return "query";
     case MessageType::kOffers:
       return "offers";
+    case MessageType::kSubscribe:
+      return "subscribe";
+    case MessageType::kSubscribeOk:
+      return "subscribe_ok";
     case MessageType::kNegotiate:
       return "negotiate";
     case MessageType::kNegotiateAnswer:
@@ -461,6 +477,8 @@ bool IsKnownMessageType(MessageType type) noexcept {
     case MessageType::kPolicy:
     case MessageType::kStats:
     case MessageType::kNotify:
+    case MessageType::kSubscribe:
+    case MessageType::kSubscribeOk:
     case MessageType::kReachability:
     case MessageType::kReachabilityOk:
     case MessageType::kBye:
@@ -771,6 +789,85 @@ Envelope MakeEnvelope(const Message& message) {
           for (const Replica& entry : value.entries) {
             WriteReplica(&writer, tags::kEntry, entry);
           }
+        } else if constexpr (std::is_same_v<T, Query>) {
+          writer.WriteString(tags::kFileId, value.file_id);
+          writer.WriteUint(tags::kBlockId, value.block_id);
+          if (value.preference != 0) {
+            writer.WriteUint(tags::kPref, value.preference);
+          }
+          if (value.max_offers != 0) {
+            writer.WriteUint(tags::kMaxOffers, value.max_offers);
+          }
+          if (value.operator_id != 0) {
+            writer.WriteUint(tags::kOperator, value.operator_id);
+          }
+          if (value.subscribe) {
+            writer.WriteUint(tags::kWantSubscribe, 1);
+            if (value.lease_s != 0) {
+              writer.WriteUint(tags::kLeaseS, value.lease_s);
+            }
+          }
+          if (!value.p2p_session_id.empty()) {
+            writer.WriteString(tags::kP2pSessionId, value.p2p_session_id);
+          }
+        } else if constexpr (std::is_same_v<T, Offers>) {
+          writer.WriteUint(tags::kStatus, static_cast<std::uint64_t>(value.status));
+          writer.WriteString(tags::kFileId, value.file_id);
+          writer.WriteUint(tags::kBlockId, value.block_id);
+          writer.WriteUint(tags::kTotal, value.total);
+          if (!value.p2p_session_id.empty()) {
+            writer.WriteString(tags::kP2pSessionId, value.p2p_session_id);
+          }
+          for (const Offer& offer : value.offers) {
+            std::string offer_body;
+            tlv::Writer inner(&offer_body);
+            if (offer.peer.valid()) {
+              inner.WriteBytes(tags::kClientId,
+                               std::string_view(reinterpret_cast<const char*>(offer.peer.bytes.data()), 8));
+            }
+            inner.WriteUint(tags::kScore, offer.score);
+            inner.WriteUint(tags::kRttUs, offer.rtt_us);
+            inner.WriteUint(tags::kLan, offer.lan ? 1 : 0);
+            inner.WriteUint(tags::kOnline, offer.online ? 1 : 0);
+            inner.WriteUint(tags::kQuality, offer.quality);
+            inner.WriteUint(tags::kState, offer.state);
+            if (!offer.ticket.empty()) {
+              inner.WriteString(tags::kTicket, offer.ticket);
+            }
+            if (!offer.p2p_session_id.empty()) {
+              inner.WriteString(tags::kP2pSessionId, offer.p2p_session_id);
+            }
+            if (inner.ok()) {
+              writer.WriteBytes(tags::kOffer, offer_body);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, Subscribe>) {
+          if (value.lease_s != 0) {
+            writer.WriteUint(tags::kLeaseS, value.lease_s);
+          }
+          for (const SubscribeOp& op : value.ops) {
+            std::string op_body;
+            tlv::Writer inner(&op_body);
+            inner.WriteString(tags::kFileId, op.file_id);
+            inner.WriteUint(tags::kBlockId, op.block_id);
+            inner.WriteUint(tags::kAction, static_cast<std::uint64_t>(op.action));
+            if (inner.ok()) {
+              writer.WriteBytes(tags::kSubOp, op_body);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, SubscribeOk>) {
+          writer.WriteUint(tags::kActive, value.active);
+          writer.WriteUint(tags::kLeaseS, value.lease_s);
+        } else if constexpr (std::is_same_v<T, Notify>) {
+          writer.WriteString(tags::kFileId, value.file_id);
+          writer.WriteUint(tags::kBlockId, value.block_id);
+          writer.WriteUint(tags::kEvent, static_cast<std::uint64_t>(value.event));
+          if (value.owner.valid()) {
+            writer.WriteBytes(tags::kClientId,
+                              std::string_view(reinterpret_cast<const char*>(value.owner.bytes.data()), 8));
+          }
+          writer.WriteUint(tags::kNotifySeq, value.seq);
+          writer.WriteUint(tags::kState, value.state);
         } else if constexpr (std::is_same_v<T, Reachability>) {
           writer.WriteUint(tags::kReachKind, static_cast<std::uint64_t>(value.kind));
           if (value.local.valid()) {
@@ -824,6 +921,11 @@ Result<Message> ParseMessage(const Envelope& envelope) {
     case MessageType::kCatalogDelta:
     case MessageType::kCatalogSnapshot:
     case MessageType::kCatalogStatus:
+    case MessageType::kQuery:
+    case MessageType::kOffers:
+    case MessageType::kSubscribe:
+    case MessageType::kSubscribeOk:
+    case MessageType::kNotify:
     case MessageType::kBye:
     case MessageType::kError:
       break;
@@ -839,7 +941,8 @@ Result<Message> ParseMessage(const Envelope& envelope) {
   // 目录类消息天生是"一串条目"，字段数由帧的字节上限约束，而不是被 1024 这个
   // 全局防爆值卡住——64 KiB 的帧里塞不进 8192 个字段以外的东西。
   if (envelope.type == MessageType::kCatalogDelta || envelope.type == MessageType::kCatalogSnapshot ||
-      envelope.type == MessageType::kCatalogStatus) {
+      envelope.type == MessageType::kCatalogStatus || envelope.type == MessageType::kOffers ||
+      envelope.type == MessageType::kSubscribe) {
     limits.max_fields = 8192;
   }
   auto parsed = envelope.Fields(limits);
@@ -1073,6 +1176,129 @@ Result<Message> ParseMessage(const Envelope& envelope) {
         status.entries.push_back(std::move(*replica));
       }
       return Message{std::move(status)};
+    }
+    case MessageType::kQuery: {
+      Query query;
+      query.file_id = StringField(map, tags::kFileId);
+      auto block = UintField(map, tags::kBlockId, 0);
+      auto pref = UintField(map, tags::kPref, 0);
+      auto offers = UintField(map, tags::kMaxOffers, 0);
+      auto op = UintField(map, tags::kOperator, 0);
+      auto want = UintField(map, tags::kWantSubscribe, 0);
+      auto lease = UintField(map, tags::kLeaseS, 0);
+      if (!block || !pref || !offers || !op || !want || !lease) {
+        return Error(UV_EPROTO);
+      }
+      query.block_id = static_cast<std::uint32_t>(*block);
+      query.preference = static_cast<std::uint32_t>(*pref);
+      query.max_offers = static_cast<std::uint32_t>(*offers);
+      query.operator_id = static_cast<std::uint32_t>(*op);
+      query.subscribe = *want != 0;
+      query.lease_s = static_cast<std::uint32_t>(*lease);
+      query.p2p_session_id = StringField(map, tags::kP2pSessionId);
+      return Message{std::move(query)};
+    }
+    case MessageType::kOffers: {
+      Offers offers;
+      auto status = UintField(map, tags::kStatus, 0);
+      auto block = UintField(map, tags::kBlockId, 0);
+      auto total = UintField(map, tags::kTotal, 0);
+      if (!status || !block || !total) {
+        return Error(UV_EPROTO);
+      }
+      offers.status = static_cast<Status>(static_cast<std::uint16_t>(*status));
+      offers.file_id = StringField(map, tags::kFileId);
+      offers.block_id = static_cast<std::uint32_t>(*block);
+      offers.total = static_cast<std::uint32_t>(*total);
+      offers.p2p_session_id = StringField(map, tags::kP2pSessionId);
+      for (std::string_view offer_body : NestedFields(map, tags::kOffer)) {
+        auto inner = tlv::Map::Parse(offer_body, tlv::Limits{}, /*allow_repeated=*/false);
+        if (!inner) {
+          return Error(inner.error());
+        }
+        Offer offer;
+        auto peer = ReadClientId(*inner, tags::kClientId);
+        if (!peer) {
+          return Error(peer.error());
+        }
+        offer.peer = *peer;
+        auto score = UintField(*inner, tags::kScore, 0);
+        auto rtt = UintField(*inner, tags::kRttUs, 0);
+        auto lan = UintField(*inner, tags::kLan, 0);
+        auto online = UintField(*inner, tags::kOnline, 1);
+        auto quality = UintField(*inner, tags::kQuality, 0);
+        auto state = UintField(*inner, tags::kState, 0);
+        if (!score || !rtt || !lan || !online || !quality || !state) {
+          return Error(UV_EPROTO);
+        }
+        offer.score = static_cast<std::uint32_t>(*score);
+        offer.rtt_us = static_cast<std::uint32_t>(*rtt);
+        offer.lan = *lan != 0;
+        offer.online = *online != 0;
+        offer.quality = static_cast<std::uint32_t>(*quality);
+        offer.state = static_cast<std::uint32_t>(*state);
+        offer.ticket = StringField(*inner, tags::kTicket);
+        offer.p2p_session_id = StringField(*inner, tags::kP2pSessionId);
+        offers.offers.push_back(std::move(offer));
+      }
+      return Message{std::move(offers)};
+    }
+    case MessageType::kSubscribe: {
+      Subscribe subscribe;
+      auto lease = UintField(map, tags::kLeaseS, 0);
+      if (!lease) {
+        return Error(UV_EPROTO);
+      }
+      subscribe.lease_s = static_cast<std::uint32_t>(*lease);
+      for (std::string_view op_body : NestedFields(map, tags::kSubOp)) {
+        auto inner = tlv::Map::Parse(op_body, tlv::Limits{}, /*allow_repeated=*/false);
+        if (!inner) {
+          return Error(inner.error());
+        }
+        SubscribeOp op;
+        op.file_id = StringField(*inner, tags::kFileId);
+        auto block = UintField(*inner, tags::kBlockId, 0);
+        auto action = UintField(*inner, tags::kAction, 0);
+        if (!block || !action) {
+          return Error(UV_EPROTO);
+        }
+        op.block_id = static_cast<std::uint32_t>(*block);
+        op.action = static_cast<SubscribeAction>(static_cast<std::uint8_t>(*action));
+        subscribe.ops.push_back(std::move(op));
+      }
+      return Message{std::move(subscribe)};
+    }
+    case MessageType::kSubscribeOk: {
+      SubscribeOk ok;
+      auto active = UintField(map, tags::kActive, 0);
+      auto lease = UintField(map, tags::kLeaseS, 0);
+      if (!active || !lease) {
+        return Error(UV_EPROTO);
+      }
+      ok.active = static_cast<std::uint32_t>(*active);
+      ok.lease_s = static_cast<std::uint32_t>(*lease);
+      return Message{std::move(ok)};
+    }
+    case MessageType::kNotify: {
+      Notify notify;
+      notify.file_id = StringField(map, tags::kFileId);
+      auto block = UintField(map, tags::kBlockId, 0);
+      auto event = UintField(map, tags::kEvent, 0);
+      auto seq = UintField(map, tags::kNotifySeq, 0);
+      auto state = UintField(map, tags::kState, 0);
+      if (!block || !event || !seq || !state) {
+        return Error(UV_EPROTO);
+      }
+      notify.block_id = static_cast<std::uint32_t>(*block);
+      notify.event = static_cast<NotifyEvent>(static_cast<std::uint8_t>(*event));
+      notify.seq = static_cast<std::uint32_t>(*seq);
+      notify.state = static_cast<std::uint32_t>(*state);
+      auto owner = ReadClientId(map, tags::kClientId);
+      if (!owner) {
+        return Error(owner.error());
+      }
+      notify.owner = *owner;
+      return Message{std::move(notify)};
     }
     case MessageType::kBye: {
       Bye bye;
@@ -2870,6 +3096,41 @@ bool Client::connected() const noexcept { return impl_->connected; }
 const std::string& Client::migration_target() const noexcept { return impl_->migration; }
 ClientStats Client::stats() const { return impl_->stats; }
 Loop* Client::loop() const noexcept { return impl_->loop; }
+
+// ---------------------------------------------------------------------------
+// ServiceChain
+// ---------------------------------------------------------------------------
+
+Result<std::shared_ptr<ServiceChain>> ServiceChain::Create(std::vector<std::shared_ptr<Service>> services) {
+  auto chain = std::shared_ptr<ServiceChain>(new ServiceChain());
+  for (std::shared_ptr<Service>& service : services) {
+    chain->Add(std::move(service));
+  }
+  return chain;
+}
+
+void ServiceChain::Add(std::shared_ptr<Service> service) {
+  if (service) {
+    services_.push_back(std::move(service));
+  }
+}
+
+Task<Result<std::optional<Message>>> ServiceChain::Handle(std::shared_ptr<Session> session,
+                                                          const Envelope& request) {
+  // 顺序即优先级，且**错误立即上抛**：一条业务线说"这条消息我处理了但失败了"，
+  // 就不该再让后面的业务线去猜它能不能处理——那会把一次明确的业务失败变成
+  // 一条看起来无关的 `kUnsupported`。
+  for (const std::shared_ptr<Service>& service : services_) {
+    auto reply = co_await service->Handle(session, request);
+    if (!reply) {
+      co_return Error(reply.error());
+    }
+    if (reply->has_value()) {
+      co_return reply;
+    }
+  }
+  co_return std::optional<Message>{};
+}
 
 }  // namespace signaling
 }  // namespace uvpp

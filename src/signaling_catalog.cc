@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
+#include <utility>
 
 #include <uvpp/clock.h>
 #include <uvpp/error.h>
@@ -62,12 +64,12 @@ std::uint64_t MemoryCatalogStore::NowMs() const {
   return now_ms_ ? now_ms_() : NowMsDefault();
 }
 
-Task<Result<std::size_t>> MemoryCatalogStore::EraseOwner(const ClientId& owner) {
-  std::size_t removed = 0;
+Task<Result<std::vector<ReplicaRecord>>> MemoryCatalogStore::EraseOwner(const ClientId& owner) {
+  std::vector<ReplicaRecord> removed;
   for (auto it = rows_.begin(); it != rows_.end();) {
     if (std::get<0>(it->first) == owner) {
+      removed.push_back(it->second);
       it = rows_.erase(it);
-      ++removed;
     } else {
       ++it;
     }
@@ -75,12 +77,12 @@ Task<Result<std::size_t>> MemoryCatalogStore::EraseOwner(const ClientId& owner) 
   co_return removed;
 }
 
-Task<Result<std::size_t>> MemoryCatalogStore::EraseExpired(std::uint64_t now_ms) {
-  std::size_t removed = 0;
+Task<Result<std::vector<ReplicaRecord>>> MemoryCatalogStore::EraseExpired(std::uint64_t now_ms) {
+  std::vector<ReplicaRecord> removed;
   for (auto it = rows_.begin(); it != rows_.end();) {
     if (it->second.expired(now_ms)) {
+      removed.push_back(it->second);
       it = rows_.erase(it);
-      ++removed;
     } else {
       ++it;
     }
@@ -210,7 +212,12 @@ Task<Result<std::size_t>> CatalogService::DropOwner(const ClientId& owner) {
   if (!erased) {
     co_return Error(erased.error());
   }
-  co_return *erased;
+  // 下线清理同样是"副本下线"，订阅者必须收到推送——否则一个节点退出后，
+  // 订阅方只能等到下一次主动查询才发现候选没了。
+  for (const ReplicaRecord& record : *erased) {
+    Notify(CatalogChange::kDel, record.owner, record.replica, /*expired=*/true);
+  }
+  co_return erased->size();
 }
 
 Task<Result<std::size_t>> CatalogService::Sweep(std::uint64_t now_ms) {
@@ -218,7 +225,52 @@ Task<Result<std::size_t>> CatalogService::Sweep(std::uint64_t now_ms) {
     now_ms = NowMs();
   }
   auto removed = co_await store_->EraseExpired(now_ms);
-  co_return removed;
+  if (!removed) {
+    co_return Error(removed.error());
+  }
+  for (const ReplicaRecord& record : *removed) {
+    Notify(CatalogChange::kDel, record.owner, record.replica, /*expired=*/true);
+  }
+  co_return removed->size();
+}
+
+void CatalogService::AddObserver(std::shared_ptr<CatalogObserver> observer) {
+  if (!observer) {
+    return;
+  }
+  for (const std::shared_ptr<CatalogObserver>& existing : observers_) {
+    if (existing.get() == observer.get()) {
+      return;
+    }
+  }
+  observers_.push_back(std::move(observer));
+}
+
+void CatalogService::RemoveObserver(const CatalogObserver* observer) {
+  for (auto it = observers_.begin(); it != observers_.end(); ++it) {
+    if (it->get() == observer) {
+      observers_.erase(it);
+      return;
+    }
+  }
+}
+
+void CatalogService::Notify(CatalogChange change, const ClientId& owner, const Replica& replica,
+                            bool expired) {
+  if (observers_.empty()) {
+    return;
+  }
+  // 先拷一份再遍历：观察者在回调里摘掉自己是完全合法的（对象正在析构），
+  // 直接遍历成员容器会在那一刻迭代已释放的内存。
+  const std::vector<std::shared_ptr<CatalogObserver>> observers = observers_;
+  ReplicaEvent event;
+  event.change = change;
+  event.owner = owner;
+  event.replica = replica;
+  event.expired = expired;
+  for (const std::shared_ptr<CatalogObserver>& observer : observers) {
+    observer->OnReplicaChanged(event);
+  }
 }
 
 Task<Result<void>> CatalogService::SweepLoop(CancelToken token,
@@ -309,6 +361,9 @@ Task<Result<std::optional<Message>>> CatalogService::OnDelta(const std::shared_p
     if (op.change == CatalogChange::kDel) {
       co_await store_->Erase(owner, op.replica.file_id, op.replica.block_id);
       ++applied_ops;
+      // 通知用**客户端给的**那一份（`kDel` 只带 file_id/block_id，其余字段是空的，
+      // 但它已经足够让订阅者定位"哪一块没了"）。
+      Notify(CatalogChange::kDel, owner, op.replica, /*expired=*/false);
       continue;
     }
     ReplicaRecord record;
@@ -322,6 +377,8 @@ Task<Result<std::optional<Message>>> CatalogService::OnDelta(const std::shared_p
         record.replica.lease_s == 0 ? 0 : now + static_cast<std::uint64_t>(LeaseToMillis(record.replica.lease_s));
     co_await store_->Upsert(record);
     ++applied_ops;
+    // 通知带**存进去的**那一份（租期已被服务端钳过），订阅者看到的到期时间才是真的。
+    Notify(op.change, owner, record.replica, /*expired=*/false);
   }
 
   state.last_seq = delta.seq;
@@ -367,7 +424,16 @@ Task<Result<std::optional<Message>>> CatalogService::OnSnapshot(
 
   // 全量是"替换"，不是"合并"：先清空这个人的旧行，再整体写入。否则客户端删掉的块
   // 会永远留在目录里——全量同步存在的意义正是修掉这种漂移。
-  co_await store_->EraseOwner(owner);
+  auto before = co_await store_->EraseOwner(owner);
+  if (!before) {
+    co_return Error(before.error());
+  }
+  // 通知走**差分**，不是"先全删再全加"：全量通常发生在重连时，那一刻订阅者的列表
+  // 与目录几乎完全重合，把重合部分翻成 del+add 会让每个订阅者收到两倍噪声推送。
+  std::map<std::pair<std::string, std::uint32_t>, Replica> previous;
+  for (const ReplicaRecord& record : *before) {
+    previous.emplace(std::make_pair(record.replica.file_id, record.replica.block_id), record.replica);
+  }
   const std::uint64_t now = NowMs();
   for (const Replica& entry : snapshot.entries) {
     ReplicaRecord record;
@@ -380,6 +446,19 @@ Task<Result<std::optional<Message>>> CatalogService::OnSnapshot(
     record.expires_ms =
         record.replica.lease_s == 0 ? 0 : now + static_cast<std::uint64_t>(LeaseToMillis(record.replica.lease_s));
     co_await store_->Upsert(record);
+    auto seen = previous.find(std::make_pair(record.replica.file_id, record.replica.block_id));
+    if (seen != previous.end()) {
+      const Replica prior = seen->second;
+      previous.erase(seen);
+      if (prior.state != record.replica.state) {
+        Notify(CatalogChange::kMod, owner, record.replica, /*expired=*/false);
+      }
+      continue;
+    }
+    Notify(CatalogChange::kAdd, owner, record.replica, /*expired=*/false);
+  }
+  for (const auto& gone : previous) {
+    Notify(CatalogChange::kDel, owner, gone.second, /*expired=*/false);
   }
   state.last_seq = 0;  // 全量之后增量从 0 重新起算
   state.applied.clear();
@@ -437,6 +516,9 @@ Task<Result<std::optional<Message>>> CatalogService::OnStatus(const std::shared_
     record.expires_ms =
         record.replica.lease_s == 0 ? 0 : now + static_cast<std::uint64_t>(LeaseToMillis(record.replica.lease_s));
     co_await store_->Upsert(record);
+    // 续租也算一次变更：`kCorrupt → kAvailable` 的修复必须能被订阅者看见，
+    // 而"续租"本身不代表内容变了，所以对外发 `kMod`（订阅层再映射成 `kUpdated`）。
+    Notify(CatalogChange::kMod, owner, record.replica, /*expired=*/false);
   }
   ++stats_.statuses;
 

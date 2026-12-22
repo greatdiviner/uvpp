@@ -2,6 +2,132 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.32.0
+
+### `signaling::QueryService`：把"谁能给我这个块"答成一份可下单的报价单
+
+查询不是查找——**查找返回的是"有"，查询返回的是"现在该连谁"**。所以一条 `offers` 里除了 `ClientId` 还带
+预估 RTT、打分、是否内网、在线状态、负载标签，以及**一张只能用一次的票据**；业务拿票据去
+`NegotiationService`（3.33）换打洞许可，服务端凭票据台账确认"这一次连接是查询过的"。
+
+```cpp
+signaling::QueryService::Deps deps;
+deps.store    = catalog;      // 3.29
+deps.ranker   = ranker;       // 可换；留空 = DefaultRanker
+deps.tickets  = signer;       // TicketSigner；留空 = 报价不带票（协商层会拒）
+deps.routing  = routing;      // 在线状态从这里取
+deps.rtt_to   = rtt_lookup;   // 留空 = 一律按 unknown_rtt_us
+auto service  = *signaling::QueryService::Create(deps);
+service->AttachServer(server);   // weak_ptr：服务端先死不会留下悬挂回调
+service->AttachCatalog(catalog); // 析构自动摘观察者
+
+signaling::Query query;
+query.file_id  = "f8a1c0...";
+query.block_id = 42;
+query.preference = signaling::query_preference::kPreferLan | signaling::query_preference::kPreferLowRtt;
+query.max_offers = 8;
+auto query_client = *signaling::QueryClient::Create(client);
+auto offers = co_await query_client->Query(query);   // → Offers{status, total, offers[]}
+```
+
+四个结果码各自回答一个不同的问题，混用会让业务无从决策：
+
+| 码 | 含义 | 业务该做什么 |
+| --- | --- | --- |
+| `kOk` | 有可用候选 | 按顺序连（首位最优） |
+| `kResourceNotFound` | 这个 `file_id` 从没被任何节点发布过 | 回源 / 判 404；**不要重试** |
+| `kNoReplica` | 文件存在，但此刻没有可连的副本 | 等推送（订阅）或稍后重试 |
+| `kSyncing` | 有副本但全在 `kBusy` | 仍给列表，让业务自己决定等不等 |
+
+### 打分是**纯函数**，不是服务内策略
+
+`Ranker::Score(RankInput) -> 0..1e6` 不碰时钟、不碰 I/O、不看全局状态——同一份输入永远同一个分。这不是
+洁癖：分数要能上报表、能离线回放、能被单测逐项钉住，否则"为什么这条排第一"永远只有线上日志能回答。
+
+`DefaultRanker` 的构成（`kMaxScore = 1'000'000`，基线 300k）：内网 400k / 否则 150k；同运营商 250k / 否则
+60k；RTT 项在 300ms 清零、每毫秒罚 1k；计费 −250k / 否则 −50k；忙 −80k×2。`quality` 的低位是库定义的
+参考约定（`quality_bits::kLan/kMetered/kBusy`、高字节存运营商号），业务想换语义就换 `Ranker`。
+
+**`kPreferLowRtt` 改的是曲线形状，不是给 RTT 项乘个系数再封顶。** 早先的写法（`min(300k, 项×2)`）会让
+5ms 和 20ms 两条都撞到 300k，偏好等于没开——封顶把快的那一端压平了。现在偏好档是"450ms 清零、每毫秒
+罚 1.5k"，斜率与量程一起放大，差距才会真的被拉开。这条是用例
+`query.preferences_reorder_the_candidates` 逼出来的：它断言的不是"5ms 的远端反超 20ms 的同机房"（那在
+成本模型上是错的，同机房 150k 的加分不该被 15ms 翻掉），而是"两条都不在内网时，快慢差距必须被拉大"。
+
+### 票据：`Consume` 是 `SETNX`，不是 `GET`+`DEL`
+
+```cpp
+auto signer = *signaling::HmacTicketSigner::Create(current_key, previous_key);
+signaling::TicketClaims claims;   // p2p_session_id / issuer / peer / file_id / block_id / expires_unix
+auto ticket = *signer->Sign(claims, now_unix);   // 签出来是一段自解释的字符串
+
+// 兑现点在协商层（3.33），台账是独立的服务：单机用内存实现，集群用 Redis。
+auto registry = signaling::MemoryTicketRegistry{};
+auto first  = co_await registry.Consume(ticket, now_unix);   // true
+auto second = co_await registry.Consume(ticket, now_unix);   // false
+```
+
+一次性语义必须落在**一个原子动作**上：先查再删的窗口里，两个并发的协商请求会同时拿到 `true`，票据就成了
+摆设。`MemoryTicketRegistry` 用 `insert-if-absent` 实现，`Sweep(now, max_age_s)` 只回收内存，**不**让旧票
+重新可用——"用过就是用过"不能被 GC 撤销。多条 `Query` 之间共享 `p2p_session_id`（同一轮查询签出的票
+属于同一次 P2P 尝试），空则 `RandomHex` 现生成。
+
+### 订阅：`CatalogService` 现在会告诉别人"什么变了"
+
+推送的前提是能观察到变化，而原来的 `EraseOwner`/`EraseExpired` 只返回**条数**——租期到期和节点退出（最常见
+的两种下线）根本发不出事件。所以这是一处**有意的破坏性改动**：
+
+```cpp
+Task<Result<std::vector<ReplicaRecord>>> EraseOwner(owner, now);
+Task<Result<std::vector<ReplicaRecord>>> EraseExpired(now);
+```
+
+`CatalogObserver::OnReplicaChanged(ReplicaEvent)` 在 loop 线程同步回调，`change ∈ {kAdd,kMod,kDel}`、`expired`
+标出"不是节点自己删的"。三处接线各有讲究：
+
+- **`OnSnapshot` 走差分**：重连时的全量同步若逐条 `kAdd`，订阅者会收到"全部下线 + 全部上线"的双倍噪声。
+  现在重合且状态相同不发，状态变了发 `kMod`，新出现发 `kAdd`，消失发 `kDel`。
+- **`OnStatus` 每条发 `kMod`**：在线/负载变化是订阅者最关心的实时信号。
+- **回调里摘自己**：`Notify` 先拷贝观察者列表再遍历，允许在回调里 `RemoveObserver`。
+
+推送本身用 `UVPP_GO` 起协程（`PostNotify`），**绝不阻塞目录写**：一次慢客户端的 `Deliver` 不该让整个目录
+同步变慢。投递失败或不在线计入 `notify_dropped`，`seq` 按 `(订阅者, 块)` 递增，客户端用 `NotifyFilter` 丢旧帧。
+
+```cpp
+// 简单形状（单块）：
+auto ok = co_await query_client->Subscribe("f8a1c0...", 42, 600);  // ok->active / ok->lease_s
+
+// 批量形状（重连后恢复 N 条订阅，一个往返）：
+signaling::Subscribe batch;
+batch.lease_s = 600;
+batch.ops.push_back({"f8a1c0...", 42, signaling::SubscribeAction::kAdd});
+batch.ops.push_back({"f8a1c0...", 43, signaling::SubscribeAction::kRemove});
+auto ack = co_await client->Request(...);   // 服务端回 subscribe_ok 或 error(kQuotaExceeded)
+```
+
+推送到达时用 `NotifyFilter` 去重：`Accept(notify)` 返回 `false` 就当作没收到。
+
+订阅有租期（默认 300s，上限 3600s）与条数上限（默认 256），过期靠 `SweepSubscriptions(now)` 惰性清理——
+订阅是**租约**不是注册：客户端崩了，服务端不能永远替它保留兴趣。
+
+### `ServiceChain`：一个槽位是部署形状，不该决定代码形状
+
+`ServerDependencies::service` 只有一个指针，于是"目录服务 + 查询服务 + 协商服务"要么互相继承，要么由一个
+上帝类转发。`ServiceChain` 把 N 个服务串成一条：**顺序即优先级**，返回 `false` 表示"不是我处理的"继续往下，
+返回错误立即上抛。这样每个服务都能独立测试、独立部署、独立替换。
+
+### 顺带修掉的一个解析面变化
+
+`kNotify` 从"业务自便的扩展类型"变成了建模类型（`Notify{events[], seq}`），于是老测试里拿 `kNotify` 当
+通用载荷载体的写法失效了——`tests/test_signaling.cc` 的离线补发用例改用协议约定的扩展段 `0x90`。这提醒
+一件事：**协议里留出的扩展区间要真的用扩展区间**（0x80+），别临时借用自己将来要建模的类型号。
+
+### 验证
+
+Linux x86_64 / GCC 11.4：全量 **488 用例 0 失败**（56 组），其中 `query.*` 6 条覆盖"偏好重排与未知 RTT 不当 0
+延迟""票据只能花一次""报价打分 + 票据验签 + 四个结果码 + 热度计数""订阅推送 `kAdded/kCorrupt` 与去重"
+"租期到期后不再推送"。
+
 ## 3.31.0
 
 ### 信令走 KCP + 可达性上报：把"别人怎么连到我"变成一条协议
