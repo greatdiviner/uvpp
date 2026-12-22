@@ -33,6 +33,7 @@
 #include <uvpp/throttle.h>
 #include <uvpp/cache.h>
 #include <uvpp/hash.h>
+#include <uvpp/heat.h>
 #include <uvpp/kcp.h>
 #include <uvpp/kcp_stream.h>
 #include <uvpp/phases.h>

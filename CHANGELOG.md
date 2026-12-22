@@ -1,3 +1,49 @@
+## 3.40.0
+
+### `uvpp/heat.h`：`heat::Counter`——"谁在被要、要多热、现在还算不算热"
+
+PCDN 的热度要同时回答三个问题：谁最热（预热什么）、某个 key 有多热（走 P2P 还是回源）、
+现在还热吗（上周的热点还要不要占预算）。一个 `unordered_map<Key, uint64_t>` 三个都答不好：
+无界、不衰减、下不发。v3.40 用两个经典结构各答一半：
+
+| 结构 | 回答 | 代价 |
+| --- | --- | --- |
+| count-min 草图（4 行 × width，32 位计数） | 任意 key 的热度**上界** | 固定 `4 × width × 8` 字节，与 key 数量无关 |
+| Space-Saving 候选集（`candidates` 条） | TopK 与**误差界** | 固定条数，可整体快照下发 |
+
+```cpp
+#include <uvpp/heat.h>
+
+uvpp::heat::Options options;                  // 256 候选 / 1024 宽 / 60s 半衰
+uvpp::heat::Counter<std::string> heat(options);
+heat.Record(key, uvpp::MonotonicNanos());     // 可带权重：一次请求代表 N 个分片
+auto hot = heat.Estimate(key);                // 上界估计
+for (const auto& e : heat.TopK(8)) { Use(e.key, e.count, e.error); }
+std::string snapshot; heat.Snapshot(snapshot); // 一条消息就能下发给对端
+```
+
+四个不是可选项的决定：
+
+1. **衰减是惰性的（epoch 差），不是定时遍历。** 每格带写入时的 epoch，读的时候才右移，
+   于是 `Advance()` 是 O(1)；跨窗口只重建一次大小为 `candidates` 的堆，与窗口数无关。
+   "每秒扫一遍全表做衰减"在边缘节点上是不可接受的（4 MiB 表 × 每秒 = 白烧一个核）。
+2. **估计只给上界，误差单独记账。** `Estimate()` 是 count-min 的 `min`，只会高估；
+   `TopK()` 的每项带 `error`，`count - error` 才是真值下界（Space-Saving 的经典保证）。
+   这对调度很关键：高估导致"多预热一次"，低估导致"该预热的没预热"。
+3. **快照只带候选集，不带草图。** 草图是本地近似（MB 级），下游真正需要的是"谁最热"。
+   接收方容量更小时按热度截断而不是撑大——下发方与接收方的 `candidates` 可以不同。
+   快照显式写死小端字节序 + 版本字节 + 尾随零字节检查，`Restore` 遇到坏内容返 `UV_EPROTO`，
+   而不是读成"一批 0 热度"。
+4. **窗口为 0 = 不衰减，`Clear()` 连历史一起清。** 前者给"热度不随时间变化"的场景留口子；
+   后者是"清空之后的历史不该影响将来"——留着 epoch 或草图会让新 key 一直进不来。
+
+### 记录一个测试宏的坑
+
+用例第一版写成 `CHECK_EQ(heat.TopK(1)[0].key, std::string("old"))` 并直接段错误。
+原因不是库：`TopK()` 返回临时 vector，`operator[]` 是**函数调用**，`const auto&` 绑到它的元素上
+不做 lifetime extension，临时在表达式结束就销毁了——崩溃点落在 `CHECK_EQ` 展开后的比较行，
+看着像库的 bug。已改为先把返回值绑到具名变量（`tests/test_heat.cc` 里留了注释）。
+
 ## 3.39.0
 
 ### `uvpp/cache.h`：新增 `WTinyLfu` 与 `Arc` 两个可选策略，以及"哪个策略真的更好"的实测答案

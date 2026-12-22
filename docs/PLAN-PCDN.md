@@ -167,7 +167,7 @@
 | --- | --- | --- | --- |
 | **3.38** ✅ | `uvpp/hash.h`：`hash::Hasher` 流式（**XXH64 内置**、SHA-256 走 OpenSSL、XXH3/`libxxhash` 缺失即 `UV_ENOTSUP`、BLAKE3 待接）+ `verify::Policy`/`Algorithms`/`Stats`（三模式 + 算法期校验 + 两级失败分列）——**已完成 v3.38.0**：17 组长度 × 2 seed 对上游逐位一致、9 种分块 == 一次性、534 单测全绿 | P0 | 已知向量；流式分块 == 一次性；算法不可用 `UV_ENOTSUP`；两种失败计数分列 |
 | **3.39** ✅ | `cache::WTinyLfu` + `cache::Arc`（可选）+ `benchmarks/cache_trace.cc`（同一 trace 对比 SLRU）——**已完成 v3.39.0**：`Find`/`Get` 喂频率（未命中也喂、`Put` 不喂）、严格大于准入、草图宽度下限 64、`Arc` 影子命中入 T2 且 T1 命中不升段；四类 trace × 六策略命中率表进 `docs/DESIGN.md` §17.47，**默认仍为 `Slru`**（wtlfu 扫��� 11.33% vs 12.30%、漂移 67.58% vs 68.17%，未过"不劣于"的线） | P1 | 命中率对比表进文档（已进）；不劣于 SLRU 才改默认（未过，默认不动） |
-| **3.40** | `uvpp/heat.h`：`heat::Counter`（count-min + 衰减窗口 + `TopK`）+ 快照格式 | P1 | 衰减后旧热点掉出 TopK；误差界有界；快照可被信令下发 |
+| **3.40** ✅ | `uvpp/heat.h`：`heat::Counter`（count-min 上界估计 + Space-Saving `TopK` 与误差界 + epoch 惰性半衰 + 候选集快照）——**已完成 v3.40.0**：5 个窗口后 `100 → 3` 且掉出 TopK；`count >= 真值` 且 `count - 真值 <= error`；快照往返一致、坏快照一律 `UV_EPROTO`；549 单测全绿 | P1 | 衰减后旧热点掉出 TopK；误差界有界；快照可被信令下发 |
 | **3.41** | `piece::Cache`（键编码、piece 计数容量、级联删除）+ `piece::Reader`（预读窗口 4、随机模式、IO 并发上限） | P0 | 命中/淘汰/级联删除记账正确；随机访问不触发预读；缓存满由策略决定牺牲者 |
 | **3.42** | `block::Store`（元数据 + 数据、`kPartial→kVerifying→kSealed/kCorrupt`、块数配额 + LRU、隔离、**崩溃自愈**） | P0 | 半截 block 不可见；损坏块进隔离且不进候选集；重启后孤儿/半成品被正确处理 |
 | **3.43** | `pcdn::Scheduler`（range 批次、在途去重、失败重排+排除上次传输、源打分、P2P→HTTPS Range fallback） | P0 | 单 piece 同时只有一个 owner；源全失败自动回源；慢源不拖住整体 |
