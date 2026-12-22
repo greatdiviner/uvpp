@@ -1,3 +1,59 @@
+## 3.41.0
+
+### `uvpp/piece.h`：分片缓存与预读——"这一片在不在手上，接下来要不要顺手多拿几片"
+
+PCDN 节点每秒只做两个决策，它们看着像一件事（都要碰缓存、都要发请求），
+混在一个类里就没法验证——尤其"随机访问**不**触发预读"这句话，得真发一次请求才知道。
+v3.41 因此拆成两个组件，边界写死在头文件里：
+
+| 组件 | 管什么 | 不管什么 |
+| --- | --- | --- |
+| `piece::Cache` | 有界存储（条数 + 字节双预算）、按块级联删除、命中/淘汰记账 | 不发起 IO、不判断"值不值得预读" |
+| `piece::Reader` | 顺序检测、预读窗口、在途去重、`max_inflight` 让路、随机模式退让 | **不做 IO**：只产出 `Plan`，取回的片由调用方 `OnFetched` 交回 |
+
+```cpp
+#include <uvpp/piece.h>
+
+uvpp::piece::CacheOptions cache_options;   // 4096 片 / 64 MiB / 单片上限 8 MiB
+uvpp::piece::Cache cache(cache_options);
+uvpp::piece::Reader reader(cache);         // 预读 4 片 / 在途 4 条 / 连续 2 次错序进随机模式
+
+auto plan = reader.Begin(block, index);
+if (plan.data != nullptr) { /* 命中 */ }
+for (const auto& key : plan.fetch) {        // 第一项恒为本次需求，其余为预读
+  // co_await 取 key.group / key.index 这一片
+  reader.OnFetched(key.group, key.index, bytes);   // 成功
+  // reader.OnFailed(key.group, key.index);        // 失败：摘在途，不推进游标
+}
+```
+
+四处不是可选项的决定：
+
+1. **不套 `cache::Slru`。** 分片缓存多了三件 `cache::` 刻意不做的事——按**字节**预算淘汰、
+   按 `Group` **级联**删除、淘汰时**回调记账**。这是"块存储索引"的语义，不是"有界容器"的语义。
+   `cache::` 仍是资源目录、DNS、票据的正解。
+2. **键用 `(Group, Index)`，不用分片内容哈希。** 同一份内容可能出现在多个块里，
+   按内容键删一个块会把别的块里同内容的片一起删掉——"跑得通、偶尔少一片、事后查不出来"。
+3. **单片超上限是拒收，不是清场。** 一个 9 MiB 片进来就把 64 MiB 缓存按 LRU 洗一遍，
+   是为一颗本来就要失败的请求付全局代价。两个预算都为 0 视为"缓存关闭"，一律拒收并记在
+   `rejected_too_large` 上——不精确，但是可观测的配置错误信号。
+4. **`plan.fetch` 必须逐条回执。** 只回执需求片、把预读片丢掉，它们会永远留在在途表里，
+   `max_inflight` 迟早占满、预读彻底停摆。这条风险在用例里真发生过一次：
+   `piece.reader_failure_keeps_the_sequential_cursor` 第一版只对需求片调 `OnFailed`，
+   断言 `inflight() == 0` 失败——不是实现错，是用例自己没履行契约；改成遍历 `plan.fetch`
+   后通过，这段注释留在用例里记录调用方的义务。
+
+另外两处细节：**失败不推进游标**（重试同一片仍算顺序访问，一次超时不会打乱预读窗口），
+**序号不回绕**（窗口在 `2^32-1` 处停住，否则会把块头当块尾预热）。
+
+新增 9 条用例（`piece` 组）：LRU 提升与条数淘汰、字节账目闭合、超上限拒收且缓存不动、
+级联删除不误伤别块同内容片、顺序访问满窗预读、随机访问零预读、在途满时预读让路与需求去重、
+失败不推进游标、末片不回绕。
+
+验证：558 用例 / 66 组 / 0 失败（连跑两次）；ASan+UBSan+LeakSan 558/0/0；34 个示例全 exit 0；
+静态安装 + `find_package(uvpp 3.41)` 外部 consumer 通过（输出 `uvpp 3.41.0, protocol 1`）；
+默认构型 504 用例 0 失败；两构型 0 警告。设计说明见 `docs/DESIGN.md` §17.49。
+
 ## 3.40.0
 
 ### `uvpp/heat.h`：`heat::Counter`——"谁在被要、要多热、现在还算不算热"

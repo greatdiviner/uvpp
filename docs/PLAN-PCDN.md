@@ -56,11 +56,11 @@
 | P0 LRU 基准 | **已有** | `cache::Lru` |
 | P1 SLRU / 衰减 LFU / W-TinyLFU（生产默认） | **部分已有（补 W-TinyLFU）** | SLRU、LFU+`Decay` 已交付（v3.37）；W-TinyLFU 作为**可选策略**新增，默认值由 trace 实测决定（§2.5、3.39） |
 | P2 ARC | **采纳（可选策略）** | 3.39；不进默认路径 |
-| key = FileID+BlockID+piece_index；容量按 piece 数 | **采纳（新增）** | 3.41：`piece::Key`（file_id 字符串 → 稳定 id 映射，避免每 key 一次 string 哈希） |
+| key = FileID+BlockID+piece_index；容量按 piece 数 | **采纳（改形）** | 3.41 落地为 `piece::Key{Group, Index}`：`Group` 是 64 位**块标识**（通常是块内容哈希），`Index` 是块内序号。file_id/block_id → `Group` 的稳定映射放在 catalog/block 层做，不进缓存键——缓存不该为一次查表付一次 string 哈希。**不用分片内容哈希当唯一键**：同内容片可能出现在多个块里，按内容键删除会误删别块 |
 | block 失效/磁盘淘汰时清理该 block 全部 piece | **采纳（新增）** | 3.42 → 3.41 的级联删除，必须有交叉用例（§7 风险 3） |
 | 输出命中率/命中数/淘汰数 | **已有** | `cache::Stats`；3.41 保证口径是 piece 而不是条目 |
 | 预读：顺序请求 N 预读 N+1..N+3；随机访问关闭；仅磁盘未命中触发 | **采纳（新增）** | 3.41：`piece::Reader` 的顺序探测 + 窗口（默认 4）+ 随机模式开关 |
-| IO 并发队列 + 并发上限 | **采纳（新增）** | 3.41：`fs::` 之上的并发闸门（复用 `throttle` 的形状，不做限速只做在途计数） |
+| IO 并发队列 + 并发上限 | **部分采纳（拆两步）** | 3.41 的 `piece::Reader` 只做**在途计数与让路**（`max_inflight` + 需求优先 + `preread_dropped`），因为 Reader 本身不发 IO；真正的并发闸门（排队、到底让谁先发）归 3.43 `pcdn::Scheduler` 的 range 批次，避免两处各有一份队列 |
 | 磁盘 block 持久缓存 + 独立元数据（哈希/状态/引用/租期/损坏） | **采纳（新增）** | 3.42：`block::Store`（元数据与数据分离、fsync 策略、崩溃后自愈） |
 | 全部 piece 到齐 + 整体校验通过才可对外共享 | **采纳（新增）** | 3.42 的状态机 `kPartial → kVerifying → kSealed / kCorrupt` |
 | 磁盘配额 + 磁盘 LRU 淘汰 | **采纳但改规格** | 配额按**块数**算（§2.2）；淘汰用 `cache::Lru` 的索引而不是另写一套 |
@@ -168,7 +168,7 @@
 | **3.38** ✅ | `uvpp/hash.h`：`hash::Hasher` 流式（**XXH64 内置**、SHA-256 走 OpenSSL、XXH3/`libxxhash` 缺失即 `UV_ENOTSUP`、BLAKE3 待接）+ `verify::Policy`/`Algorithms`/`Stats`（三模式 + 算法期校验 + 两级失败分列）——**已完成 v3.38.0**：17 组长度 × 2 seed 对上游逐位一致、9 种分块 == 一次性、534 单测全绿 | P0 | 已知向量；流式分块 == 一次性；算法不可用 `UV_ENOTSUP`；两种失败计数分列 |
 | **3.39** ✅ | `cache::WTinyLfu` + `cache::Arc`（可选）+ `benchmarks/cache_trace.cc`（同一 trace 对比 SLRU）——**已完成 v3.39.0**：`Find`/`Get` 喂频率（未命中也喂、`Put` 不喂）、严格大于准入、草图宽度下限 64、`Arc` 影子命中入 T2 且 T1 命中不升段；四类 trace × 六策略命中率表进 `docs/DESIGN.md` §17.47，**默认仍为 `Slru`**（wtlfu 扫��� 11.33% vs 12.30%、漂移 67.58% vs 68.17%，未过"不劣于"的线） | P1 | 命中率对比表进文档（已进）；不劣于 SLRU 才改默认（未过，默认不动） |
 | **3.40** ✅ | `uvpp/heat.h`：`heat::Counter`（count-min 上界估计 + Space-Saving `TopK` 与误差界 + epoch 惰性半衰 + 候选集快照）——**已完成 v3.40.0**：5 个窗口后 `100 → 3` 且掉出 TopK；`count >= 真值` 且 `count - 真值 <= error`；快照往返一致、坏快照一律 `UV_EPROTO`；549 单测全绿 | P1 | 衰减后旧热点掉出 TopK；误差界有界；快照可被信令下发 |
-| **3.41** | `piece::Cache`（键编码、piece 计数容量、级联删除）+ `piece::Reader`（预读窗口 4、随机模式、IO 并发上限） | P0 | 命中/淘汰/级联删除记账正确；随机访问不触发预读；缓存满由策略决定牺牲者 |
+| **3.41** ✅ | `piece::Cache`（条数 + 字节双预算 LRU、按 `Group` 级联删除、超单片上限拒收）+ `piece::Reader`（顺序检测、预读窗口、在途去重、`max_inflight` 让路、随机模式退让、失败不推进游标、序号不回绕），Reader **不做 IO** 只产出 `Plan`——**已完成 v3.41.0**：`bytes_resident`/`evicted_bytes` 账目闭合；级联删除不误伤别块同内容片；随机访问零预读；末片不回绕；558 单测全绿 | P0 | 命中/淘汰/级联删除记账正确；随机访问不触发预读；缓存满由策略决定牺牲者 |
 | **3.42** | `block::Store`（元数据 + 数据、`kPartial→kVerifying→kSealed/kCorrupt`、块数配额 + LRU、隔离、**崩溃自愈**） | P0 | 半截 block 不可见；损坏块进隔离且不进候选集；重启后孤儿/半成品被正确处理 |
 | **3.43** | `pcdn::Scheduler`（range 批次、在途去重、失败重排+排除上次传输、源打分、P2P→HTTPS Range fallback） | P0 | 单 piece 同时只有一个 owner；源全失败自动回源；慢源不拖住整体 |
 | **3.44** | `pcdn::Server`（票据兑现、对端 in-flight 配额、只服务 `Sealed`）+ 三路独立 `Limiter` + `p2p::Mux`（一条 ICE 通路多流） | P0 | 服务端只从已封块取数；三路限速互不挤压；多流共享一条通路且可单独关流 |
