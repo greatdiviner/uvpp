@@ -1,3 +1,68 @@
+## 3.39.0
+
+### `uvpp/cache.h`：新增 `WTinyLfu` 与 `Arc` 两个可选策略，以及"哪个策略真的更好"的实测答案
+
+v3.37 的 `Lru`/`Fifo`/`Lfu`/`Slru` 解决的是"有界 + 可解释"，但它们都是**单段**结构：
+`Lru` 一次全量扫描就全丢，`Slru` 靠"进来先进 probation、被再次访问才升 protected"来挡扫描，
+效果不错但仍然是"一次机会"。v3.39 补上两个工业界更常用的结构，并给出**同一份 trace 上的实测对比**——
+因为"W-TinyLFU 比 SLRU 强"这句话在没有数字的情况下只是传闻。
+
+| 新增 | 结构 | 它回答的问题 |
+| --- | --- | --- |
+| `cache::WTinyLfu` | 1% window + 主段（probation 20% / protected 80%）+ 4 行 × 1 字节 count-min 频率草图 | 扫描流过境时，能不能**只让真正被访问过的 key** 进主段 |
+| `cache::Arc` | T1/T2 双段 + B1/B2 影子列表 + 自适应目标 `p` | 不预设"热点稳定"还是"热点漂移"，让影子命中自己调 `p` |
+
+```cpp
+#include <uvpp/cache.h>
+
+uvpp::cache::Options options;
+options.capacity = 8192;
+options.window_share = 0.01;     // 只对 WTinyLfu 生效
+options.protected_share = 0.8;   // SLRU / WTinyLfu 共用
+
+uvpp::cache::WTinyLfu<Key, Blob> cache(options);
+if (auto* hit = cache.Find(key)) { return *hit; }   // Find/Get 会喂频率（未命中也喂）
+cache.Put(key, blob);
+// 诊断：window_size() / probation_size() / protected_size() / sketch_width()
+// Arc：t1_size() / t2_size() / b1_size() / b2_size() / target()
+```
+
+五个不是可选项的决定：
+
+1. **频率只在 `Find`/`Get` 里累积，`Put` 不算，而且未命中也算。** 这两条各管一件事：
+   写入不算，扫描流（每个 key 只写一次）频率恒为 0，永远赢不了常驻受害者；
+   未命中也算，被淘汰出去的热点下次回源时还在涨分，不至于被永久驱逐。开发过程中这两条都踩过——
+   写入也计数时 `cache.wtinylfu_resists_a_full_scan` 直接失败（同分靠掷硬币，扫描稳定污染主段）；
+   未命中不计数时 `benchmarks/cache_trace` 的 zipf 命中率从 56% 掉到 51%（热点一旦出门就再也进不来）。
+2. **准入是严格大于，没有"相等就掷硬币"。** 相等放行等于按 1/4 概率给扫描流开门；
+   而被拒的 key 并不吃亏——它下次被访问时频率自然 +1，涨过受害者就进来了。
+3. **草图宽度下限 64（4 × 64 = 256 字节）。** 容量很小的实例（单测里的 8、16）若照 capacity 取宽度，
+   4 行几十个计数器会被几百个 key 一起打到饱和，"按频率准入"退化成"按碰撞准入"。
+4. **`Arc` 里 T1 命中不升级到 T2。** 经典 ARC 的 T2 入口只有"影子命中"一条路；
+   若 T1 命中就升 T2，"顺序扫一遍"就能把全表顶进 T2，抗扫描性质立刻消失。
+   两个影子列表都裁剪到 `capacity`，否则一次扫描会把 B1 撑到与访问量同阶。
+5. **默认策略仍然是 `Slru`。** 见下面的实测：W-TinyLFU 在稳定热点上略胜（57.16% vs 56.72%），
+   但在"周期性全量扫描"（11.33% vs 12.30%）与"热点漂移"（67.58% vs 68.17%）上略负。
+   "不劣于 SLRU 才改默认"这条验收线没过，于是默认不动——新策略是可选件，不是替换件。
+
+### `benchmarks/cache_trace.cc`：四个 trace × 六个策略的命中率表
+
+新目标 `uvpp_bench_cache_trace`（`-DUVPP_BUILD_BENCHMARKS=ON`，默认关、不进 ctest）。
+trace 全部确定性生成（splitmix64 + 逆变换 Zipf），容量 1024、2 万 key、40 万次访问，
+`Find` 未命中才 `Put`：
+
+| trace | lru | fifo | lfu | slru | wtlfu | arc | 结论 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `zipf`（热点稳定） | 48.05% | 43.71% | 56.44% | 56.72% | **57.16%** | 55.85% | 带频率的都赢 LRU 8 个点；wtlfu 最高但只领先 slru 0.4 |
+| `zipf+scan`（每 4096 次一次全量扫描） | 8.88% | 8.30% | 13.58% | 12.30% | 11.33% | 10.38% | 扫描把 LRU/FIFO 打掉 4/5；lfu 靠不衰减的历史最强 |
+| `shift`（热点分三段漂移） | 65.79% | 62.42% | 22.97% | **68.17%** | 67.58% | 66.06% | 不衰减的 LFU 崩到 23%——旧热点永远占着位置 |
+| `uniform`（无热点） | 5.12% | 5.11% | 5.16% | 5.09% | 5.09% | 5.12% | 上限就是 cap/keys ≈ 5.1%，六个实现全贴在理论上限 |
+
+四条可直接用的判断：**有热点就用带频率的**（LRU 差 8 个点）；**有周期性扫描别用 LRU**（差 4/5 的命中）；
+**热点会漂移别用不衰减的 LFU**（差 45 个点）；**没有热点时策略无关**（都等于 cap/keys，缓存救不了）。
+`Arc` 在三种有结构的 trace 上都不进前二：影子列表要"再出现一次"才能学到东西，
+而这里的热点要么一直在（wtlfu 的频率就够）、要么再也不来（arc 的 `p` 追不上）。
+
 ## 3.38.0
 
 ### `uvpp/hash.h`：XXH64 与上游逐字节一致的两级校验底座

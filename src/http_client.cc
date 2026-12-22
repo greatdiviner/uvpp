@@ -36,14 +36,6 @@ bool IsIdempotent(Method method) noexcept {
          method == Method::kDelete || method == Method::kOptions || method == Method::kTrace;
 }
 
-std::string_view StripBrackets(std::string_view host) noexcept {
-  if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
-    host.remove_prefix(1);
-    host.remove_suffix(1);
-  }
-  return host;
-}
-
 }  // namespace
 
 Client::Client(Loop* loop, ClientOptions options) : loop_(loop), options_(std::move(options)) {}
@@ -65,6 +57,16 @@ Result<std::shared_ptr<Client>> Client::Create(Loop* loop, ClientOptions options
 }
 
 #if defined(UVPP_HAS_TLS)
+/// 只在 TLS 路径里用（SNI 不能带 IPv6 的方括号）：默认构型下这个函数不
+/// 存在，于是 G++ 的 `-Wunused-function` 不会拿它开刀。
+std::string_view StripBrackets(std::string_view host) noexcept {
+  if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+    host.remove_prefix(1);
+    host.remove_suffix(1);
+  }
+  return host;
+}
+
 std::shared_ptr<TlsContext> Client::TlsFor(Url& url) {
   if (options_.tls_context) return options_.tls_context;
   OriginState& state = origins_[url.Origin()];

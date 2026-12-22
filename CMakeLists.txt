@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.38.0
+  VERSION 3.39.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -93,6 +93,8 @@ endif()
 
 option(UVPP_BUILD_TESTS "Build the uvpp test suite" ${_uvpp_default_tools})
 option(UVPP_BUILD_EXAMPLES "Build the uvpp examples" ${_uvpp_default_tools})
+option(UVPP_BUILD_BENCHMARKS
+  "Build the offline benchmarks (hit-rate traces, micro-benchmarks)" OFF)
 option(UVPP_INSTALL "Generate install and export rules" ON)
 option(UVPP_DNS "Build the asynchronous resolver (uvpp::Resolver)" ON)
 option(UVPP_DNS_NATIVE_ASYNC
@@ -617,6 +619,21 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
     if(MSVC)
       target_compile_options(uvpp_example_${example} PRIVATE /utf-8 /Zc:__cplusplus)
       target_compile_definitions(uvpp_example_${example} PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
+  endforeach()
+endif()
+
+# ---------------------------------------------------------------------------
+# Benchmarks（默认关：它们是"选型证据"，不是构建产物的一部分，也不进 ctest）
+# ---------------------------------------------------------------------------
+if(UVPP_BUILD_BENCHMARKS AND NOT CMAKE_CROSSCOMPILING)
+  set(_uvpp_benchmarks cache_trace)
+  foreach(benchmark ${_uvpp_benchmarks})
+    add_executable(uvpp_bench_${benchmark} benchmarks/${benchmark}.cc)
+    target_link_libraries(uvpp_bench_${benchmark} PRIVATE uvpp)
+    if(MSVC)
+      target_compile_options(uvpp_bench_${benchmark} PRIVATE /utf-8 /Zc:__cplusplus)
+      target_compile_definitions(uvpp_bench_${benchmark} PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
     endif()
   endforeach()
 endif()
