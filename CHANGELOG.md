@@ -1,3 +1,62 @@
+## 3.42.0
+
+### `uvpp/block.h`：块存储——"半截的块不可见"
+
+PCDN 存储侧只有一条硬规则：对外可服务的集合里，只允许出现**校验过的完整块**。
+v3.42 把这条规则拆成四次落地：
+
+| 场合 | 做法 |
+| --- | --- |
+| 正在下 | `kPartial`：`Read` 返回 `UV_EAGAIN`，不进候选集 |
+| 片到齐、校验中 | 内存态 `kVerifying`（**不落盘**）：崩溃后回落 `kPartial`，重封会重新校验 |
+| 校验通过 | `kSealed` + 摘要入 meta，此后只读 |
+| 摘要不符 / 缺片 | `kCorrupt`：整块目录挪进 `quarantine/`，出索引，`corruptions` +1 |
+
+```cpp
+#include <uvpp/block.h>
+
+uvpp::block::Options options;
+options.root = "/var/lib/mycdn";
+options.max_bytes = 40ull << 30;
+auto store = uvpp::block::Store::Open(options);   // 打开即自愈
+
+(*store)->PutPiece(group, index, piece_bytes, /*expected=*/total_pieces);
+auto digest = (*store)->Seal(group, expected_block_digest);   // 校验并封块
+auto data = (*store)->Read(group, index);                     // 只读 kSealed
+```
+
+磁盘布局是"一块一目录"：`blocks/<group:16hex>/meta` + 每片一个 `p%08u` 文件；
+删块 = 删目录，这就是 `piece::Cache::EraseGroup` 的持久化版。
+
+四处关于"崩溃之后"的决定：
+
+1. **meta 是唯一真相，且最后写、带尾校验。** 片先落地、meta 后落地；meta 尾部是整段的
+   XXH64，半截 meta 与"压根没有 meta"同等对待——那种目录整个进隔离区（`orphans`）。
+   另有一条踩出来的规则：**第一片写入前就要写一份 meta**。最初只在"期望片数变化"时写，
+   结果重启后所有在途块都没有 meta、全部被当孤儿隔离——`reopen_recovers_a_partial_block`
+   直接把这件事钉住了（`resumed` 从 0 变成 1）。
+2. **片写入 = 写 `p*.tmp` 再 rename。** rename 是原子替换，任何时刻磁盘上的 `p%08u`
+   要么旧、要么新，不会是半个。**不做 fsync**：8 KB 粒度 fsync 会把吞吐钉在磁盘 IOPS 上，
+   而最坏结果只是"少一片、重拉一次"；meta 例外（一块一次，值得）。
+3. **重启扫描重建，不信任内存。** 目录里有什么片就以什么为准；`kSealed` 但片数与期望不符
+   的块直接判损坏进隔离——"标记已封"不等于"内容还在"。启动时**不重算摘要**（那会把启动时间
+   绑在数据量上），要校验就显式 `Verify(group)`；位翻转由 `verify_catches_a_bit_flip` 证明。
+4. **淘汰只挑最久没用的已封块，且绝不淘汰本次刚写的那一块。** 只剩半截块时才动半截块：
+   它最没价值，但淘汰等于白下载。配额在写入/封块后即时收口（`EvictToFit`）。
+
+另外两点：`Seal` 在片不齐/序号有洞时返回 `UV_ENOENT` 而**不**判损坏——那不是损坏，是没下完，
+块仍是 `kPartial`，可以继续补；已封块再 `PutPiece` 返回 `UV_EEXIST`（封块是单向门，
+否则索引与磁盘会分叉）。整个 `Store` 是同步的：它跑在 `uvpp::work` 线程或低优先级组里，
+异步外壳（排队、并发上限）归 3.43 的 `pcdn::Scheduler`——理由与 `piece::Reader` 不做 IO 相同。
+
+新增 9 条用例（`block` 组）：写入→封块→读回、半截块不可见（`UV_EAGAIN` + 片不齐封块失败后
+仍可续写）、错摘要进隔离、重开恢复半截块并补完、孤儿目录隔离、已封块丢片重开即判损坏、
+配额 LRU 淘汰、显式删除、`Verify` 抓位翻转。
+
+验证：567 用例 / 67 组 / 0 失败（连跑两次）；ASan+UBSan+LeakSan 567/0/0；34 个示例全 exit 0；
+静态安装 + `find_package(uvpp 3.42)` 外部 consumer 通过（`uvpp 3.42.0, protocol 1`）；
+默认构型 513 用例 0 失败；两构型 0 警告。设计说明见 `docs/DESIGN.md` §17.50。
+
 ## 3.41.0
 
 ### `uvpp/piece.h`：分片缓存与预读——"这一片在不在手上，接下来要不要顺手多拿几片"
