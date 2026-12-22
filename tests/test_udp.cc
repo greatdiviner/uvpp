@@ -29,7 +29,7 @@ UVPP_TEST(udp, server_echoes_datagram_to_connected_client) {
 
   std::shared_ptr<Udp> server;
   std::shared_ptr<Udp> client;
-  std::string received;
+  uvpp_test::Text received;
   Endpoint bound;
   int create_status = 0;
   int bind_status = 1;
@@ -143,8 +143,8 @@ UVPP_TEST(udp, empty_datagram_is_delivered) {
       if (status != 0) {
         return;
       }
-      datagrams = datagrams.get() + 1;
       last_size = data.size();
+      datagrams = datagrams.get() + 1;  // flag last: it publishes |last_size|
     });
 
     client = Udp::Create(thread.loop(), &create_status);

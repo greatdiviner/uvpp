@@ -29,7 +29,10 @@ UVPP_TEST(timer, one_shot_fires_once) {
   CHECK_TRUE(WaitFor([&]() { return hits.load() == 1; }, 2s));
   std::this_thread::sleep_for(60ms);
   CHECK_EQ(hits.load(), 1);
-  CHECK_FALSE(timer->IsActive());
+  // Handle state belongs to the loop thread: ask there instead of racing.
+  bool active = true;
+  CHECK_TRUE(thread.RunInLoopSync([&]() { active = timer->IsActive(); }));
+  CHECK_FALSE(active);
 
   CHECK_TRUE(timer->CloseAndWait());
   thread.Stop();
@@ -49,7 +52,9 @@ UVPP_TEST(timer, repeating_timer_and_stop) {
   }));
 
   CHECK_TRUE(WaitFor([&]() { return hits.load() >= 3; }, 3s));
-  CHECK_TRUE(timer->IsRepeating());
+  bool repeating = false;
+  CHECK_TRUE(thread.RunInLoopSync([&]() { repeating = timer->IsRepeating(); }));
+  CHECK_TRUE(repeating);
 
   thread.RunInLoopSync([&]() { timer->Stop(); });
   const int snapshot = hits.load();

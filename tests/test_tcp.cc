@@ -35,7 +35,7 @@ UVPP_TEST(tcp, server_echoes_back_to_client) {
   std::shared_ptr<Tcp> server;
   std::shared_ptr<Tcp> client;
   std::vector<std::shared_ptr<Tcp>> sessions;
-  std::string received;
+  uvpp_test::Text received;
   Endpoint bound;
   int create_status = 0;
   int bind_status = 1;

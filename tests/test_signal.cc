@@ -98,7 +98,13 @@ UVPP_TEST(signal, oneshot_stops_after_first_delivery) {
 
   CHECK_EQ(::kill(::getpid(), SIGUSR2), 0);
   CHECK_TRUE(WaitFor([&]() { return hits.load() == 1; }, 3s));
-  CHECK_TRUE(WaitFor([&]() { return !signal->IsActive(); }, 2s));
+  CHECK_TRUE(WaitFor(
+      [&]() {
+        bool active = true;
+        thread.RunInLoopSync([&]() { active = signal->IsActive(); });
+        return !active;
+      },
+      2s));
 
   CHECK_TRUE(signal->CloseAndWait());
   thread.Stop();

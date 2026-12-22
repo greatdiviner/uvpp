@@ -242,7 +242,8 @@ Task<void> Consume(Channel<int>* channel, std::vector<int>* values, std::atomic<
     }
     values->push_back(*value);
   }
-  done->fetch_add(1, std::memory_order_relaxed);
+  // Release: the counter publishes everything this coroutine wrote to |values|.
+  done->fetch_add(1, std::memory_order_release);
 }
 
 Task<Result<void>> ProduceThenClose(Channel<int>* channel, std::atomic<int>* send_error) {

@@ -124,12 +124,10 @@ jobs:
           ldd --version | head -n 1
 
 
-  # ThreadSanitizer gate. The library must be report-free; the *harness* has a
-  # known set of "loop-thread callback writes a local, main thread polls it"
-  # races (DESIGN 17.22) - real UB, but in test code, and it would drown the
-  # signal if the gate simply failed on any report. So the step fails only when a
-  # report's stack names src/ or include/uvpp/, which is where a regression would
-  # show up.
+  # ThreadSanitizer gate. The suite runs with every translation unit instrumented
+  # and must come out with zero reports: the harness keeps its own "callback
+  # writes, main polls" handshakes race-free through uvpp_test::Cell/Text/Guarded
+  # (DESIGN 17.22), so any report here is a real one.
   tsan:
     name: linux-x64-gcc-tsan
     runs-on: ubuntu-latest
@@ -141,19 +139,18 @@ jobs:
           -DUVPP_BUILD_TESTS=ON -DUVPP_SANITIZE=thread
       - name: Build
         run: cmake --build build --parallel
-      - name: Run the suite and fail on a library-side report
+      - name: Run the suite under ThreadSanitizer
         run: |
           set -o pipefail
           TSAN_OPTIONS=halt_on_error=0:history_size=4 ./build/uvpp_tests 2>&1 | tee tsan.log || true
-          echo "reports: $(grep -c 'WARNING: ThreadSanitizer' tsan.log)"
-          # Only the two access-location frames (#0) matter; deeper frames are context.
-          if grep -E '^  (Previous )?(Read|Write|Atomic)' -A1 tsan.log \
-             | grep '^    #0' | grep -E '/(src|include/uvpp)/' \
-             | grep -vE '_deps|libsanitizer'; then
-            echo '::error::ThreadSanitizer reported a race inside uvpp'
+          reports=$(grep -c 'WARNING: ThreadSanitizer' tsan.log || true)
+          echo "reports: $reports"
+          if [ "$reports" != "0" ]; then
+            grep -A12 'WARNING: ThreadSanitizer' tsan.log | head -80
+            echo '::error::ThreadSanitizer reported a race (see DESIGN 17.22)'
             exit 1
           fi
-          echo 'no uvpp-side reports'
+          echo 'ThreadSanitizer: clean'
 
   # The exported package is only worth anything if a project that has never
   # seen the source tree can find_package(uvpp) and link. This job installs to a

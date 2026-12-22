@@ -75,14 +75,14 @@ UVPP_TEST(fs, write_then_read_back_at_offset) {
   std::shared_ptr<Fs> fs;
   int make_status = 0;
   uvpp_test::Cell<int> open_status{kPending};
-  int fd = -1;
+  uvpp_test::Cell<int> fd{-1};
   uvpp_test::Cell<int> write_status{kPending};
-  std::size_t written = 0;
+  uvpp_test::Cell<std::size_t> written{0};
   uvpp_test::Cell<int> fsync_status{kPending};
   uvpp_test::Cell<int> stat_status{kPending};
-  FileStat stat;
+  uvpp_test::Guarded<FileStat> stat;
   uvpp_test::Cell<int> read_status{kPending};
-  std::size_t read_bytes = 0;
+  uvpp_test::Cell<std::size_t> read_bytes{0};
   uvpp_test::Cell<int> close_status{kPending};
   uvpp_test::Cell<int> unlink_status{kPending};
 
@@ -97,8 +97,8 @@ UVPP_TEST(fs, write_then_read_back_at_offset) {
     CHECK_EQ(fs->Pending(), 0);
     CHECK_EQ(fs->Open(path, uvpp::fs::kReadWrite | uvpp::fs::kCreate | uvpp::fs::kTruncate, 0644,
                       [&](int status, int opened) {
-                        open_status = status;
                         fd = opened;
+                        open_status = status;  // flag last: it publishes |fd|
                       }),
              0);
   }));
@@ -111,43 +111,44 @@ UVPP_TEST(fs, write_then_read_back_at_offset) {
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     CHECK_EQ(fs->Write(fd, Buffer(out, sizeof(out) - 1), 0,
                        [&](int status, std::size_t count) {
-                         write_status = status;
                          written = count;
+                         write_status = status;  // flag last: publishes |written|
                        }),
              0);
   }));
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return write_status != kPending; }));
   CHECK_EQ(write_status, 0);
-  CHECK_EQ(written, std::size_t{11});
+  CHECK_EQ(written.get(), std::size_t{11});
   CHECK_EQ(fs->Pending(), 0);
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     CHECK_EQ(fs->Fsync(fd, [&](int status) { fsync_status = status; }), 0);
     CHECK_EQ(fs->Fstat(fd, [&](int status, FileStat value) {
-               stat_status = status;
-               stat = value;
+               stat.with([&](FileStat& slot) { slot = value; });
+               stat_status = status;  // flag last: it publishes |stat|
              }),
              0);
   }));
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return fsync_status != kPending && stat_status != kPending; }));
   CHECK_EQ(fsync_status, 0);
   CHECK_EQ(stat_status, 0);
-  CHECK_EQ(stat.size, std::uint64_t{11});
-  CHECK_TRUE(stat.IsFile());
+  CHECK_EQ(stat.with([](const FileStat& value) { return value.size; }), std::uint64_t{11});
+  CHECK_TRUE(stat.with([](const FileStat& value) { return value.IsFile(); }));
 
   // Positioned read: 5 bytes starting at offset 6.
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     CHECK_EQ(fs->Read(fd, Buffer(in, 5), 6,
                       [&](int status, std::size_t count) {
-                        read_status = status;
                         read_bytes = count;
+                        read_status = status;  // flag last: publishes |read_bytes|
                       }),
              0);
   }));
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return read_status != kPending; }));
   CHECK_EQ(read_status, 0);
-  CHECK_EQ(read_bytes, std::size_t{5});
-  CHECK_EQ(std::string(in, 5), std::string("world"));
+  CHECK_EQ(read_bytes.get(), std::size_t{5});
+  // |in| is filled by the thread pool, so it is read on the loop thread.
+  thread.RunInLoopSync([&]() { CHECK_EQ(std::string(in, 5), std::string("world")); });
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     CHECK_EQ(fs->Close(fd, [&](int status) { close_status = status; }), 0);
@@ -171,12 +172,12 @@ UVPP_TEST(fs, parallel_chunk_writes_and_reads_share_one_descriptor) {
 
   std::shared_ptr<Fs> fs;
   uvpp_test::Cell<int> open_status{kPending};
-  int fd = -1;
-  int writes_done = 0;
-  int reads_done = 0;
-  int write_error = 0;
-  int read_error = 0;
-  std::uint64_t final_size = 0;
+  uvpp_test::Cell<int> fd{-1};
+  uvpp_test::Cell<int> writes_done{0};
+  uvpp_test::Cell<int> reads_done{0};
+  uvpp_test::Cell<int> write_error{0};
+  uvpp_test::Cell<int> read_error{0};
+  uvpp_test::Cell<std::uint64_t> final_size{0};
 
   std::vector<char> source[kChunks];
   std::vector<char> target[kChunks];
@@ -206,7 +207,7 @@ UVPP_TEST(fs, parallel_chunk_writes_and_reads_share_one_descriptor) {
                              if (result != 0 || count != kChunk) {
                                write_error = result != 0 ? result : UV_EIO;
                              }
-                             ++writes_done;
+                             writes_done = writes_done.get() + 1;
                            });
                }
              });
@@ -214,9 +215,9 @@ UVPP_TEST(fs, parallel_chunk_writes_and_reads_share_one_descriptor) {
 
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return open_status != kPending; }));
   CHECK_EQ(open_status, 0);
-  CHECK(fd >= 0);
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return writes_done == kChunks; }));
-  CHECK_EQ(write_error, 0);
+  CHECK(fd.get() >= 0);
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return writes_done.get() == kChunks; }));
+  CHECK_EQ(write_error.get(), 0);
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     fs->Fstat(fd, [&](int status, FileStat value) {
@@ -231,18 +232,23 @@ UVPP_TEST(fs, parallel_chunk_writes_and_reads_share_one_descriptor) {
                  if (result != 0 || count != kChunk) {
                    read_error = result != 0 ? result : UV_EIO;
                  }
-                 ++reads_done;
+                 reads_done = reads_done.get() + 1;
                });
     }
   }));
 
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return reads_done == kChunks && final_size != 0; }));
-  CHECK_EQ(read_error, 0);
-  CHECK_EQ(final_size, static_cast<std::uint64_t>(kChunks) * kChunk);
-  for (int i = 0; i < kChunks; ++i) {
-    CHECK(source[i] == target[i]);
-  }
-  CHECK_EQ(fs->Pending(), 0);
+  CHECK_TRUE(uvpp_test::WaitFor([&]() {
+    return reads_done.get() == kChunks && final_size.get() != 0;
+  }));
+  CHECK_EQ(read_error.get(), 0);
+  CHECK_EQ(final_size.get(), static_cast<std::uint64_t>(kChunks) * kChunk);
+  // |target| is filled by the thread pool, so it is compared on the loop thread.
+  thread.RunInLoopSync([&]() {
+    for (int i = 0; i < kChunks; ++i) {
+      CHECK(source[i] == target[i]);
+    }
+    CHECK_EQ(fs->Pending(), 0);
+  });
 
   CHECK_TRUE(thread.RunInLoopSync([&]() { fs->Close(fd); }));
   RemoveFile(path);
@@ -258,11 +264,11 @@ UVPP_TEST(fs, vectored_write_and_read) {
 
   std::shared_ptr<Fs> fs;
   uvpp_test::Cell<int> open_status{kPending};
-  int fd = -1;
+  uvpp_test::Cell<int> fd{-1};
   uvpp_test::Cell<int> write_status{kPending};
-  std::size_t written = 0;
+  uvpp_test::Cell<std::size_t> written{0};
   uvpp_test::Cell<int> read_status{kPending};
-  std::size_t read_bytes = 0;
+  uvpp_test::Cell<std::size_t> read_bytes{0};
 
   char alpha[] = "alpha";
   char dash[] = "-";
@@ -286,30 +292,33 @@ UVPP_TEST(fs, vectored_write_and_read) {
     // One writev() for the three buffers.
     CHECK_EQ(fs->WriteV(fd, parts, 3, 0,
                         [&](int status, std::size_t count) {
-                          write_status = status;
                           written = count;
+                          write_status = status;  // flag last: publishes |written|
                         }),
              0);
   }));
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return write_status != kPending; }));
   CHECK_EQ(write_status, 0);
-  CHECK_EQ(written, std::size_t{10});
+  CHECK_EQ(written.get(), std::size_t{10});
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     Buffer parts[2] = {Buffer(first, 5), Buffer(second, 5)};
     // One readv() into two buffers.
     CHECK_EQ(fs->ReadV(fd, parts, 2, 0,
                        [&](int status, std::size_t count) {
-                         read_status = status;
                          read_bytes = count;
+                         read_status = status;  // flag last: publishes |read_bytes|
                        }),
              0);
   }));
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return read_status != kPending; }));
   CHECK_EQ(read_status, 0);
-  CHECK_EQ(read_bytes, std::size_t{10});
-  CHECK_EQ(std::string(first, 5), std::string("alpha"));
-  CHECK_EQ(std::string(second, 5), std::string("-beta"));
+  CHECK_EQ(read_bytes.get(), std::size_t{10});
+  // The readv() payload is filled by the thread pool: compare on the loop thread.
+  thread.RunInLoopSync([&]() {
+    CHECK_EQ(std::string(first, 5), std::string("alpha"));
+    CHECK_EQ(std::string(second, 5), std::string("-beta"));
+  });
 
   CHECK_TRUE(thread.RunInLoopSync([&]() { fs->Close(fd); }));
   RemoveFile(path);
@@ -325,10 +334,10 @@ UVPP_TEST(fs, append_mode_writes_at_the_end) {
 
   std::shared_ptr<Fs> fs;
   uvpp_test::Cell<int> open_status{kPending};
-  int fd = -1;
-  int writes_done = 0;
-  int write_error = 0;
-  std::uint64_t size = 0;
+  uvpp_test::Cell<int> fd{-1};
+  uvpp_test::Cell<int> writes_done{0};
+  uvpp_test::Cell<int> write_error{0};
+  uvpp_test::Cell<std::uint64_t> size{0};
 
   char one[] = "one";
   char two[] = "two";
@@ -349,15 +358,15 @@ UVPP_TEST(fs, append_mode_writes_at_the_end) {
                              if (result != 0 || count == 0) {
                                write_error = result != 0 ? result : UV_EIO;
                              }
-                             ++writes_done;
+                             writes_done = writes_done.get() + 1;
                            });
                }
              });
   }));
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return open_status != kPending; }));
   CHECK_EQ(open_status, 0);
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return writes_done == 2; }));
-  CHECK_EQ(write_error, 0);
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return writes_done.get() == 2; }));
+  CHECK_EQ(write_error.get(), 0);
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     fs->Fstat(fd, [&](int status, FileStat value) {
@@ -366,8 +375,8 @@ UVPP_TEST(fs, append_mode_writes_at_the_end) {
       }
     });
   }));
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return size != 0; }));
-  CHECK_EQ(size, std::uint64_t{6});
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return size.get() != 0; }));
+  CHECK_EQ(size.get(), std::uint64_t{6});
 
   CHECK_TRUE(thread.RunInLoopSync([&]() { fs->Close(fd); }));
   RemoveFile(path);
@@ -475,10 +484,10 @@ UVPP_TEST(fs, mkdir_scandir_copyfile_rename_and_rmdir) {
 
   std::shared_ptr<Fs> fs;
   uvpp_test::Cell<int> mkdir_status{kPending};
-  int status_open = 0;
-  int created = 0;
+  uvpp_test::Cell<int> status_open{0};
+  uvpp_test::Cell<int> created{0};
   uvpp_test::Cell<int> scandir_status{kPending};
-  std::vector<uvpp::DirEntry> entries;
+  uvpp_test::Guarded<std::vector<uvpp::DirEntry>> entries;
   uvpp_test::Cell<int> copy_status{kPending};
   uvpp_test::Cell<int> rename_status{kPending};
   uvpp_test::Cell<int> unlink_status{kPending};
@@ -493,7 +502,7 @@ UVPP_TEST(fs, mkdir_scandir_copyfile_rename_and_rmdir) {
                if (status < 0) {
                  return;
                }
-               ++created;
+               created = created.get() + 1;
                fs->Close(fd);
              });
     fs->Open(b, uvpp::fs::kWriteOnly | uvpp::fs::kCreate | uvpp::fs::kTruncate, 0644,
@@ -502,28 +511,32 @@ UVPP_TEST(fs, mkdir_scandir_copyfile_rename_and_rmdir) {
                  status_open = status;
                  return;
                }
-               ++created;
+               created = created.get() + 1;
                fs->Close(fd);
              });
   }));
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return created == 2 && mkdir_status != kPending; }));
-  CHECK_EQ(status_open, 0);
+  CHECK_TRUE(uvpp_test::WaitFor([&]() {
+    return created.get() == 2 && mkdir_status != kPending;
+  }));
+  CHECK_EQ(status_open.get(), 0);
   CHECK_EQ(mkdir_status, 0);
   CHECK_TRUE(FileExists(extra));
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     fs->Scandir(dir, [&](int status, std::vector<uvpp::DirEntry> list) {
       scandir_status = status;
-      entries = std::move(list);
+      entries.with([&](std::vector<uvpp::DirEntry>& slot) { slot = std::move(list); });
     });
   }));
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return scandir_status != kPending; }));
   CHECK_EQ(scandir_status, 0);
-  CHECK_EQ(entries.size(), std::size_t{2});
-  for (const auto& entry : entries) {
-    CHECK_TRUE(entry.name == "a.txt" || entry.name == "b.txt");
-    CHECK_TRUE(entry.type == uvpp::FileType::kFile);
-  }
+  entries.with([](const std::vector<uvpp::DirEntry>& list) {
+    CHECK_EQ(list.size(), std::size_t{2});
+    for (const auto& entry : list) {
+      CHECK_TRUE(entry.name == "a.txt" || entry.name == "b.txt");
+      CHECK_TRUE(entry.type == uvpp::FileType::kFile);
+    }
+  });
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     fs->CopyFile(a, copy, 0, [&](int status) { copy_status = status; });
@@ -665,9 +678,12 @@ UVPP_TEST(fs, file_raii_closes_the_descriptor) {
   }));
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return open_status != kPending; }));
   CHECK_EQ(open_status, 0);
-  CHECK_TRUE(file != nullptr);
-  CHECK_TRUE(file->IsOpen());
-  CHECK(fs->Pending() == 0);
+  // |file| is handed over by the loop-thread callback: inspect it there.
+  thread.RunInLoopSync([&]() {
+    CHECK_TRUE(file != nullptr);
+    CHECK_TRUE(file->IsOpen());
+    CHECK_EQ(fs->Pending(), 0);
+  });
 
   // The File forwards to its Fs.
   uvpp_test::Cell<int> write_status{kPending};
@@ -731,19 +747,20 @@ UVPP_TEST(fs, pending_counts_in_flight_requests) {
   CHECK_EQ(thread.Start(), 0);
 
   std::shared_ptr<Fs> fs;
-  int observed = -1;
-  int done = 0;
+  uvpp_test::Cell<int> observed{-1};
+  uvpp_test::Cell<int> done{0};
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     fs = thread.loop()->MakeFs();
-    fs->Stat(".", [&](int, FileStat) { ++done; });
-    fs->Stat(".", [&](int, FileStat) { ++done; });
+    fs->Stat(".", [&](int, FileStat) { done = done.get() + 1; });
+    fs->Stat(".", [&](int, FileStat) { done = done.get() + 1; });
     observed = fs->Pending();
   }));
-  CHECK_EQ(observed, 2);
+  CHECK_EQ(observed.get(), 2);
 
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return done == 2; }));
-  CHECK_EQ(fs->Pending(), 0);
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return done.get() == 2; }));
+  // Pending() reads loop-owned bookkeeping: ask on the loop thread.
+  thread.RunInLoopSync([&]() { CHECK_EQ(fs->Pending(), 0); });
 
   thread.Stop();
   thread.Join();

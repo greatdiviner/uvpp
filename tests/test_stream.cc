@@ -701,12 +701,22 @@ UVPP_TEST(stream, high_watermark_bounds_the_write_queue_against_a_slow_peer) {
     UVPP_GO(thread.loop(), SlowReader(server_side, kTotal, &read_bytes, &reader_status));
   }));
 
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return report.status != -1; }, 20s));
-  CHECK_EQ(report.status, 0);
-  CHECK_EQ(report.written, kTotal);
-  // The gate keeps the queue around the watermark: at most one chunk overshoot,
-  // instead of "everything the writer produced, buffered in RAM".
-  CHECK(report.peak_queue <= kWatermark + kChunk);
+  // |report| is filled by the writer coroutine (loop thread): poll and assert
+  // it on that same thread instead of racing the main thread against it.
+  CHECK_TRUE(uvpp_test::WaitFor(
+      [&]() {
+        bool finished = false;
+        thread.RunInLoopSync([&]() { finished = report.status != -1; });
+        return finished;
+      },
+      20s));
+  thread.RunInLoopSync([&]() {
+    CHECK_EQ(report.status, 0);
+    CHECK_EQ(report.written, kTotal);
+    // The gate keeps the queue around the watermark: at most one chunk
+    // overshoot, instead of "everything the writer produced, buffered in RAM".
+    CHECK(report.peak_queue <= kWatermark + kChunk);
+  });
 
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return reader_status.load() != -1; }, 20s));
   CHECK_EQ(reader_status.load(), 0);
@@ -762,8 +772,10 @@ UVPP_TEST(stream, drain_returns_only_when_the_queue_is_empty) {
 
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return drain_status.load() != -1; }, 20s));
   CHECK_EQ(drain_status.load(), 0);
-  CHECK(queued_before > 0);        // the drain really parked: the bytes were pending
-  CHECK_EQ(left, std::size_t{0});  // "drained" means the queue really is empty
+  thread.RunInLoopSync([&]() {
+    CHECK(queued_before > 0);        // the drain really parked: bytes were pending
+    CHECK_EQ(left, std::size_t{0});  // "drained" means the queue really is empty
+  });
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return reader_status.load() != -1; }, 20s));
   CHECK_EQ(read_bytes.load(), static_cast<int>(kTotal));
 

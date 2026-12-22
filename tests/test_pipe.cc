@@ -69,7 +69,7 @@ UVPP_TEST(pipe, server_echoes_back_to_client) {
   std::shared_ptr<Pipe> server;
   std::shared_ptr<Pipe> client;
   std::vector<std::shared_ptr<Pipe>> sessions;
-  std::string received;
+  uvpp_test::Text received;
   std::string local_name;
   int create_status = 0;
   int bind_status = 1;
@@ -195,7 +195,7 @@ UVPP_TEST(pipe, adopt_wraps_an_existing_descriptor) {
   CHECK_EQ(uv_pipe(fds, UV_NONBLOCK_PIPE, UV_NONBLOCK_PIPE), 0);
 
   std::shared_ptr<Pipe> pipe;
-  std::string received;
+  uvpp_test::Text received;
   int adopt_status = 1;
   int write_status = 1;
 

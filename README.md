@@ -974,9 +974,9 @@ cmake -S . -B build-asan -DUVPP_BUILD_TESTS=ON -DUVPP_SANITIZE=address,undefined
 cmake --build build-asan --parallel && ./build-asan/uvpp_tests
 # MSVC：-DUVPP_SANITIZE=address（只有 ASan），其余取值会直接报错
 
-# TSan：全量插桩（库 + 测试驱动）。库层必须是 0 条，测试驱动层有已知的
-# "回调写局部量、主线程轮询读"噪声，CI 门按报告栈是否出现 src/ 或
-# include/uvpp/ 判绿（见 docs/DESIGN.md §17.22）。
+# TSan：全量插桩（库 + 测试驱动），必须 0 条报告。测试自己的"回调写、主线程
+# 轮询读"握手走 uvpp_test::Cell/Text/Guarded，CI 门是"报告数必须为 0"
+# （见 docs/DESIGN.md §17.22）。
 cmake -S . -B build-tsan -DUVPP_BUILD_TESTS=ON -DUVPP_SANITIZE=thread
 cmake --build build-tsan --parallel && TSAN_OPTIONS=halt_on_error=0 ./build-tsan/uvpp_tests
 ```

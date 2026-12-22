@@ -2,6 +2,28 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.17.0
+
+TSan 全绿：全量插桩下 **0 条报告**，CI 门也从"按帧过滤"收紧成"报告数必须为 0"。改动全在 `tests/`，库的 API 一行没动。
+
+### 为什么值得做
+
+上一版把库层的两处跨线程握手改成了原子标志，但把剩下 34 条报告**归到了测试侧噪声**里。这版把噪声清干净，理由是"门只有两种状态才有意义"：要么 0，要么红。允许 34 条的过滤器会让人习惯忽略日志，真正的第 35 条就淹在里面了。
+
+### 怎么清的
+
+- **载荷换成 `Cell` / `Text` / `Guarded`**。`tests/test_fs.cc`（`fd`、`written`、`read_bytes`、`final_size`、`FileStat`、`DirEntry` 列表）、`tests/test_udp.cc`（`received`、`datagrams`、`last_size`、对端端口）、`tests/test_pipe.cc` 与 `tests/test_tcp.cc`（`received`）、`tests/test_stream.cc`（`PressureReport`、`left`、`queued_before`）。容器类载荷用新加的 `uvpp_test::Guarded<T>`（mutex + `with(fn)`），标量用 `Cell<T>`。
+- **"在测试线程读 loop 所属状态"的一律搬上 loop 线程**：`timer->IsActive()` / `IsRepeating()`、`signal->IsActive()`、`fs->Pending()`、`channel->ParkedReceivers()`、`file` 句柄本身，都用 `RunInLoopSync` 或 `MakeOnLoop` 回传。
+- **线程池填充的缓冲区在 loop 线程上比较**：`test_fs` 的 `in` / `target[i]` / `first` / `second` 由 uv 的线程池写入，主线程比较就是竞争，改到一个 `RunInLoopSync` 里做。
+
+### 一个真被这次清出来的语义错误：发布顺序
+
+把 `read_status` / `read_bytes` 拆成两个原子之后，`test_fs` 在 TSan 构型下开始偶发失败（`read_bytes == 0` 但 `read_status == 0`）。原因不是竞态而是**顺序**：回调先写 `read_status` 再写 `read_bytes`，而主线程只等 `read_status`——它可能看到"完成"却看不到数据。规则是 **flag 最后写**：payload 存完再存那个被 `WaitFor` 轮询的格子。`test_udp` 的 `last_size`/`datagrams` 同病同修。这条规则现在写在 DESIGN §17.22 里，因为它是所有"poll 一个格子、读另一个格子"的测试的通用陷阱。
+
+### 结果
+
+`-DUVPP_SANITIZE=thread`、全量插桩、286 个用例：**0 条报告、0 失败**。CI 的 `linux-x64-gcc-tsan` job 现在只要出现任何一条报告就红。
+
 ## 3.16.0
 
 跨线程握手的原子化 + 一条只盯库层的 TSan CI 门。**无破坏性变化**（`RunInLoopSync`/`CloseAndWait` 的实现改了，语义不变）。
