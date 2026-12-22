@@ -1746,6 +1746,76 @@ using ContextHandler = std::function<Task<void>(DatagramServer& self, const Endp
 - 一份代码要在 TCP / 管道 / KCP 之间切换：用引擎（`StreamServer` + `Listener`、`Stream` 回调），或者干脆模板化在 `Stream` 上——门面的价值是"说清是哪种传输"，不是"抹平传输差异"。
 - 需要 `Adopt`、`SessionSet::Snapshot`、`DialResult` 的细节、或一个客户端拨多种传输：用引擎，`engine()` 就在门面上。
 
+## 17.32 `stun::`：NAT 行为探测，以及为什么库里带一个服务端
+
+### 为什么这件事属于这个库
+
+§18 拒绝 `ping`/`tracert` 的理由是"要原始套接字，等于把平台权限问题塞给使用者"。STUN 正好相反：binding 报文是**普通 UDP**，不需要任何额外权限，也不需要动 `Stream` 抽象——它就是"在 `Udp` 之上问一句话、读一句回答"。而 NAT 后面的进程有两件事只能问外面：
+
+1. 我的公网地址是什么（`MAPPED-ADDRESS` / `XOR-MAPPED-ADDRESS`）；
+2. 别人从第三地发来的包会不会被丢掉（过滤行为）。
+
+这两件事决定打洞值不值得试。把它们留在业务层，等于每个项目各写一遍 XOR 编解码和三段探测；放进库里，它和 `kcp::`、`fec::` 是同一层的东西——**求一条能走的路**，而 FEC/ARQ 是**在这条路上跑得好**。
+
+### 只做 binding
+
+- 没有 TURN 分配（那是"租一个中继端口"，要鉴权、要分配状态机、要服务端）。
+- 没有 MESSAGE-INTEGRITY：应答一个 binding 请求不需要鉴权，公网 STUN 服务也不要求。
+- 没有 SDP / trickle-ICE / DTLS-SRTP：那是 WebRTC 的栈，信令格式属于业务。
+- 没有 STUN over TCP/TLS：`Stream` 上的 STUN 没有实践价值（TCP 已经告诉你对端地址）。
+
+### 报文：20 字节头 + 4 字节对齐 + 属性透传
+
+`Message` 只解析它认识的属性，其余原样保留在 `std::vector<Attr>` 里，`Encode()` 原样写回——**编解码不是白名单**。这条很重要：STUN 的扩展属性全是注册制的，一个"只认自己知道的那几个"的解码器会在遇到 `PRIORITY`、`USE-CANDIDATE`（都是 ICE 的）时把消息弄坏。
+
+XOR 编码两套：IPv4 只 XOR `0x2112A442`；IPv6 的地址还要再 XOR 12 字节 transaction id（因为 IPv6 地址 16 字节，cookie 只有 4 字节）。端口一律 XOR `0x2112`。`XOR-MAPPED-ADDRESS` 缺失时 `xor_mapped_address()` 返回 `UV_EPROTO` 而不是空 `Endpoint`——一个没有映射地址的 binding 成功应答是不能用的。
+
+`Message::Decode` 的拒绝清单很短但每条都是攻击面：短于 20 字节、cookie 不对、声明长度超出数据报、属性长度超出声明长度。全部 `UV_EINVAL`。
+
+### 为什么必须有 `Responder`
+
+RFC 5780 的探测要**两个 IP、两个端口**：
+
+| 探测 | 发往 | 看什么 |
+| --- | --- | --- |
+| I | `A:P1` | 映射 X1 |
+| II | `A2:P1` | 映射 X2（换 IP，同端口） |
+| III | `A2:P2` | 映射 X3（换 IP，换端口） |
+
+X1=X2=X3 → 端点无关映射；X1≠X2 且 X2=X3 → 地址相关；X1≠X2 且 X2≠X3 → 地址端口相关。
+
+公网 STUN 服务只有单地址单端口，做不了分类。所以要么让用户自己搭一台（那就得给工具），要么这半功能永远是 `kUnknown`。加上"服务端让客户端那一半可以在进程内被真 socket 测到"——`tests/test_stun.cc` 里的 `Discover` 用例就是本机起 `Responder`、本机探测，断言"平坦主机 = 端点无关/端点无关"，不需要外网，也不会 flake。
+
+`Responder` 没有会话状态：每个应答都从"请求 + 它落在哪个 socket 上"算出来。所以它在 `Listen` 之后直接开始收——没有状态机需要 `Serve()` 去驱动，硬加一个 `Serve()` 只是让调用方多写一行。
+
+四个属性它必须回对：
+
+- `XOR-MAPPED-ADDRESS`（也回 `MAPPED-ADDRESS`，照顾 RFC 3489 的老客户端）；
+- `RESPONSE-ORIGIN`：**这条应答是从哪个地址发出的**，客户端靠它验证"换源应答真的换了源"；
+- `OTHER-ADDRESS`：这台服务的另一对坐标（`A2:P2`）；
+- `CHANGE-REQUEST` 的处理：换 IP 就从 `A2:P1` 那一把 socket 发，换 IP+端口就从 `A2:P2` 发。
+
+`change-port` 单独出现时不处理：经典 2x2 里没有 `A:P2` 这个坐标，硬答等于说谎；答不出来的属性就不假装能答，客户端那边的判定（"来源必须不同"）自然把它算成未应答。
+
+### 客户端：一个端口，三到五次探测
+
+```cpp
+auto client = stun::Client::Create(loop);
+auto mapped = co_await (*client)->Bind(server);        // 公网地址
+auto shape  = co_await (*client)->Discover(server);    // 映射 + 过滤
+```
+
+- **每个地址族一个 socket，三次探测共用**：这才是"一个映射"的定义——三个目标看到的必须是同一个 socket。`Client::local_endpoint()` 因此返回 `0.0.0.0:P`（socket 绑在通配地址上，内核只在发包时按路由选源地址），这是诚实的答案，不是 bug；想核对"哪个 IP"就看 `Bind` 回来的映射地址。
+- **回包按 transaction id 关联，不按源地址**：过滤探测的整个要点就是"应答从另一个地址回来"，按源地址匹配会把唯一有意义的那个包丢掉。`Exchange` 因此返回 `Reply{from, message}`，让调用方自己看来源。
+- **每个探测独立超时 + 重试**：`ClientOptions{timeout, attempts}`，`Discover` 是三到五次探测（映射三次，过滤再一次或两次）。UDP 会丢，一次探测就是一个数据报，`attempts=2` 是公网 STUN 的现实值。
+- **不完整就报 `kUnknown`**：缺坐标、探测超时，都不猜。`ClassifyMapping`/`ClassifyFiltering` 是纯函数，`MappingProbe` 里空 `Endpoint` 就是"没测到"，这条规则让"报告"和"测量"永远对得上。
+
+RFC 5780 的三条分类规则严格照抄，只有一处补充：`X1=X2` 但 `X2≠X3`（只跟端口相关、不跟 IP 相关）不在它的三行表里，这种"离经 NAT"被归到**最严的那一档**（地址端口相关），因为它至少要求对端知道用哪个端口。
+
+### 顺手修掉的一个真 bug
+
+`StreamServer::Shutdown` 原本只在 `Serve` 协程恢复之后才清 `serving_`。也就是说 `co_await server->Shutdown(1s)` 已经返回 graceful 了，`serving()` 还可能读成 `true`——两个协程谁先被调度决定答案。这在 3.24 的测试负载下暴露出来了（`stream_server.serves_echo_and_tracks_sessions` 偶发失败）。修法：`Shutdown` 里在 `co_return` 之前清标志。**一次操作完成后，它的状态查询必须只有一个答案**，不能靠调用方轮询等另一个协程。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
@@ -1761,6 +1831,8 @@ using ContextHandler = std::function<Task<void>(DatagramServer& self, const Endp
 | HTTP 路由 / 中间件 / cookie / 会话 | 应用策略，不是传输设施；进了库就变成"要么全用、要么绕过" |
 | WebSocket 的其它扩展（`permessage-deflate` 除外） | RSV 位的语义由扩展定义，每加一个就是一层新的状态机。只实现了 RFC 7692 这一个有广泛实现的扩展（§17.26）；其余扩展一律"RSV 置位即错误" |
 | 密码学摘要 / HKDF（MD5、SHA-2、BLAKE3） | 见 §17.23.2：这是"有人改过吗"的问题，需要一份审计过的实现与它的授权；`util.h` 只放校验和（CRC32/CRC64）与编码，AEAD 走可选的 `filter::MakeCipher`。要摘要的调用方接自己的 crypto 栈，比库内嵌一份源码更安全 |
+| TURN 分配（客户端或服务端） | 那是"租一个中继端口"：鉴权、分配生命周期、permission/channel 绑定、服务端的端口池与配额。对称 NAT 互打只能靠它，但它是一个独立的服务，不是一个传输装饰器。`stun::` 留了位置（`ice::` 的 `kRelay` 候选），要做时按 §17.32 的形状再加一个 `turn::` |
+| SDP / trickle-ICE 线上格式 / DTLS-SRTP | WebRTC 的栈。候选怎么交换是业务决定（WebSocket、KCP 信令、自己的调度中心都能用），一旦把 SDP 解析写进库，"某家浏览器的方言"就会变成库的兼容性负担 |
 | `uv_tty` / `uv_fs_event` / `uv_replace_allocator` / `uv_backend_fd` | 平台语义差异大或与"库不该接管全局"冲突，见 §11 |
 | 自研 KCP / 多路径 KCP | KCP 是 2000 行、有十年公网验证的 ARQ，自己重写只会更快地重写同样的 bug；多方已经把"多路径"做成了上游特性，uvpp 只要保证 `KcpConn` 的 `OutputFn` 允许多个出口，接线留给业务。要新传输（QUIC/SRT）就按 `KcpStream` 的形状再加一个 `Stream`，而不是把 KCP 改成万能协议 |
 | KCP 作长肥管道的主力 | ARQ + 激进重传的正确场景是"小包 + 弱网 + 低延迟"，不是"大流量 + 跨洋"。KCP 不分片感知拥塞、不区分丢包与拥塞，大流量下只会把链路压垮；那类流量交给 `Tcp`/TLS 或 QUIC |

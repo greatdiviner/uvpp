@@ -48,6 +48,7 @@
 #include <uvpp/stream_client.h>
 #include <uvpp/stream_server.h>
 #include <uvpp/datagram.h>
+#include <uvpp/stun.h>
 #include <uvpp/dns.h>
 #include <uvpp/dialer.h>
 #include <uvpp/task.h>

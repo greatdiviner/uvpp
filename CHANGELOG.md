@@ -2,6 +2,70 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.24.0
+
+### 为什么加 STUN
+
+NAT 后面的进程有两件事只能问外面：自己的公网地址，以及别人从第三地发来的包会不会被丢掉。这两件事决定
+"打洞值不值得试"。它们是普通 UDP 上的一次问答，不需要任何额外权限——和 §18 拒绝 `ping`/`tracert`
+的理由（原始套接字要管理员权限）正好相反，所以它属于这个库。
+
+范围严格限定在 binding 请求/应答：没有 TURN 分配、没有 MESSAGE-INTEGRITY、没有 SDP/DTLS、
+没有 STUN over TCP（见 DESIGN §18 新增两行）。
+
+### `stun::Message`
+
+RFC 5389 报文：20 字节头（类型、长度、`0x2112A442`、96 位 transaction id）+ 4 字节对齐的 TLV 属性。
+
+- 只解析认识的属性，其余**原样透传**：`Decode`/`Encode` 不是白名单（STUN 的扩展属性是注册制的，
+  一个只认自己那几个的解码器会在遇到 ICE 的属性时把消息弄坏）。
+- XOR 两套：IPv4 地址 XOR cookie；IPv6 地址再 XOR 12 字节 transaction id；端口一律 XOR `0x2112`。
+- 拒绝清单：短于 20 字节、cookie 不对、声明长度越界、属性长度越界，全部 `UV_EINVAL`。
+- `xor_mapped_address()` 缺失时返回 `UV_EPROTO`，不是空 `Endpoint`——没有映射地址的应答不能用。
+
+### `stun::Client`
+
+- `Bind(server)`：公网地址。`XOR-MAPPED-ADDRESS` 优先，没有就退到 `MAPPED-ADDRESS`（RFC 3489 服务器）。
+- `Discover(server)`：RFC 5780 的映射 + 过滤分类，三到五次探测（每个探测自带超时与重试）。
+- `Exchange(to, message)`：低层入口，返回 `Reply{from, message}`——**来源也返回**，因为过滤探测要看的正是来源。
+- 回包按 **transaction id** 关联，不按源地址：过滤探测的整个要点就是"应答从另一个地址回来"。
+- 每个地址族一个 socket（绑 `0.0.0.0:0` / `[::]:0`），所有探测共用同一个端口——那才叫一个映射。
+  `local_endpoint()` 因此是 `0.0.0.0:P`：绑在通配地址上的 socket 只有发包时才知道源地址。
+- 每探测独立超时 + 重试（`ClientOptions{timeout, attempts}`），全程协程、可取消。
+
+### `stun::Responder`：为什么库里带服务端
+
+RFC 5780 要 **两个 IP、两个端口**（`A:P1`、`A2:P1`、`A2:P2`），公网 STUN 只给单地址单端口，做不了分类。
+`Responder` 就是那台服务：`CHANGE-REQUEST` 决定应答从哪把 socket 发出，回 `RESPONSE-ORIGIN`、
+`OTHER-ADDRESS`、`XOR-MAPPED-ADDRESS`（外加 `MAPPED-ADDRESS` 给老客户端），认 `RESPONSE-PORT`。
+没有 per-client 状态，所以 `Listen` 之后直接开始收，没有 `Serve()` 可驱动。
+
+`change-port` 单独出现时不处理：经典 2x2 里没有 `A:P2` 这个坐标，答不出来的属性不假装能答。
+
+### 分类：纯函数，且不猜
+
+`ClassifyMapping(MappingProbe)` / `ClassifyFiltering(FilteringProbe)` 是导出函数——分类逻辑不需要 NAT 就能测。
+`MappingProbe` 里空 `Endpoint` 表示"没测到"，因此不完整的坐标集给出 `kUnknown` 而不是一个猜的答案。
+
+RFC 5780 的三行表严格照抄，只有一处补充：`X1=X2` 但 `X2≠X3`（只跟端口相关）不在它的表里，归到最严那一档。
+
+### 顺手修掉的一个真 bug
+
+`StreamServer::Shutdown` 原先只在 `Serve` 协程恢复后才清 `serving_`：`co_await Shutdown(1s)` 已返回
+graceful，`serving()` 还能读成 `true`，答案取决于两个协程谁先被调度。3.24 的测试负载把它暴露出来
+（`stream_server.serves_echo_and_tracks_sessions` 偶发失败，5 次单独跑又能过）。现在 `Shutdown` 在
+`co_return` 之前清标志：**一次操作完成后，它的状态查询只有一个答案**。
+
+### 用例与验证
+
+- 新增 8 个用例（`stun.*`）：报文往返（含奇数长度属性的填充、四种地址属性、ERROR-CODE、v4/v6 XOR）、
+  畸形报文四种拒绝 + 未知属性透传、分类器全组合、`Bind` 经真 `Responder`（平网映射 = 本地端口）、
+  `Discover` 在双 IP 双端口上得到"端点无关/端点无关"、`Responder` 没有 alternate 时不假装处理
+  `CHANGE-REQUEST`、`Exchange` 的超时与 transaction 过滤（回显改写成 0x0101 才被接受、错 tid 被忽略）、
+  取消返回 `UV_ECANCELED`。
+- 主构型 **399 用例 0 失败**（连续跑 3 次），无 zlib **381**，ASan+UBSan **393**，0 警告。
+- 示例 **32 个全部 exit 0**（新增 `stun_probe`：进程内起双 IP 双端口 responder，再探测它）。
+
 ## 3.23.0
 
 命名对齐：把六个传输并排看之后剩下的五处不一致一次收掉。**无破坏性变化**——能只加不改的都只加了新接口，必须改的保留旧名转发；行为与默认值一律不变。

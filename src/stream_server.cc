@@ -99,6 +99,10 @@ Task<Result<StopReport>> StreamServer::Shutdown(std::chrono::milliseconds grace,
     co_return Error(UV_EBADF);
   }
   Result<StopReport> report = co_await GracefulStop(listener_, sessions_, grace, token);
+  // Clear the flag here rather than waiting for the parked `Serve` coroutine to
+  // resume: once Shutdown resolves, "is this server serving?" has one answer, and a
+  // caller must not have to spin until an unrelated coroutine gets scheduled.
+  serving_ = false;
   co_return report;
 }
 
