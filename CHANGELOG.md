@@ -2,6 +2,65 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.31.0
+
+### 信令走 KCP + 可达性上报：把"别人怎么连到我"变成一条协议
+
+节点最需要告诉服务端的一句话不是"我在线"，而是"别人该往哪儿发"。三种情形互斥，按"能不能直连"排优先级：
+
+| 情形 | 上报 | 谁给出这个地址 |
+| --- | --- | --- |
+| 本机有公网地址 | `kDirect`：公网 IP + **TCP** 监听端口 | 客户端（它自己知道） |
+| 没有公网地址 | `kNatted`：NAT 行为 + 本地 IP + **KCP** 端口 | 客户端测 NAT 行为，**服务端**补出口地址 |
+| 有端口映射 | `kMapped`：映射出的公网 IP:port（优先级最高） | 客户端（NAT-PMP/PCP/UPnP 换来的） |
+
+```cpp
+signaling::ClientOptions options;
+options.transport = signaling::Transport::kKcp;
+options.shared_socket = p2p_socket;   // 和 STUN/NAT-PMP 是同一个 UDP 端口
+auto client = *signaling::Client::Create(loop, options);
+co_await client->Connect();
+auto report = co_await p2p_socket->Probe(stun_server);   // 行为 + srflx + 映射
+signaling::Reachability reach;
+reach.kind    = report.mapped ? ReachabilityKind::kMapped : ReachabilityKind::kNatted;
+reach.local   = p2p_socket->local_endpoint();
+reach.address = report.mapped_endpoint;                  // kMapped 才有
+reach.behavior = report.behavior;
+auto ack = co_await client->ReportReachability(reach);
+// ack->observed = 服务端在这条连接上看到的我的出口 IP:port —— 没有 STUN 也能知道
+```
+
+三个刻意的选择：
+
+- **服务端记录"它看见的"，不信"客户端说的"。** `Reachability::observed` 由服务端填，来自这条连接的源地址；
+  `Session::peer_endpoint()` 就是它。NAT 的真实映射只有对端看得见，客户端自述只能当线索。
+- **形状不对就当场拒绝（`kBadRequest`），不静默存一条用不了的记录。** 一条指向不存在端口的可达性记录，
+  比没有记录更糟：它会让别人去连一个永远打不通的地址。拒绝用 `kResponse` 打标，`Request()` 立刻拿到错误，
+  而不是挂 5 秒等超时。
+- **信令与数据面必须同端口。** `shared_socket` 不是优化项：不同端口的 STUN/NAT-PMP 结论对数据面无效，
+  所以节点只要有 `p2p::Socket` 就必须把它交进来（`KcpStream` 直接跑在那个 socket 上）。
+
+### `Transport`：会话层与底下是 TCP 还是 KCP 无关
+
+`ClientOptions::transport` / `ServerOptions::transport` 只是"拨号/accept 从哪来"的开关：`seq/ack/去重/续传/
+离线队列` 全部复用，因为两者都满足 `Stream` 契约。服务端一侧是 `StreamServer::ListenKcp`（一个 socket、按
+conv 分流），客户端一侧是 `p2p::Socket::DialKcp`（单端口）或 `KcpStream::Dial`（自建端口）。
+
+为什么信令值得走 KCP：控制面要的是"小包 + 弱网 + 低延迟"，TCP 在丢包链路上会被重传串行化，几十字节的心跳/
+候选受害最大；反之**长肥管道**绝不要走 KCP。
+
+### 修掉一个会"升级即断链"的解析缺陷
+
+`ParseMessage` 以前对所有类型都先按 TLV 校验体。于是业务扩展类型（0x80+）带一个非 TLV 的体时，客户端会把
+一条**正常的**扩展消息判成线格式损坏，直接断开连接——`Unknown`（"本版本不解释、原样带过"）形同虚设。
+现在只有建模过的类型才解释体，其余原样带走（`tests/test_signaling_reachability.cc` 里有一条用例钉住它）。
+
+### 验证
+
+Linux x86_64 / GCC 11.4：全量 **483 用例 0 失败**（55 组），其中 `signaling.reachability.*` 5 条覆盖
+"KCP 信令跑在与 NAT 检测同一个 socket 上（服务端看到的端口 == 客户端数据端口）""自建端口的 KCP 信令"
+"`kDirect` 缺地址被拒且不留记录""重复上报后者覆盖前者""非 TLV 的扩展体不断链"。
+
 ## 3.30.0
 
 ### `p2p::Socket`：一个 UDP 端口，一个 `RecvStart`，三班房客

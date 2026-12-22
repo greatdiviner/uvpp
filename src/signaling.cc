@@ -124,6 +124,21 @@ void WriteEndpointList(tlv::Writer* writer, std::uint32_t tag,
   }
 }
 
+/// 取一个 "ip:port" 字段；缺失或解析出来不合理（0 端口、地址为空）都当缺失。
+/// 不合法**不报错**：可达性上报里的坏字段由服务端按 `kBadRequest` 统一拒，
+/// 放在这里报错只会让「字段缺一个」和「字段是垃圾」看起来一样。
+Endpoint ReadEndpointField(const tlv::Map& map, std::uint32_t tag) {
+  auto value = map.GetBytes(tag);
+  if (!value) {
+    return Endpoint{};
+  }
+  Endpoint endpoint = Endpoint::FromString(std::string(*value).c_str());
+  if (!endpoint.valid() || endpoint.port() == 0) {
+    return Endpoint{};
+  }
+  return endpoint;
+}
+
 std::vector<Endpoint> ReadEndpointList(const tlv::Map& map, std::uint32_t tag) {
   std::vector<Endpoint> out;
   for (const tlv::Field& field : map.fields()) {
@@ -186,6 +201,10 @@ MessageType TypeOf(const Message& message) {
           return MessageType::kAck;
         } else if constexpr (std::is_same_v<T, Resume>) {
           return MessageType::kResume;
+        } else if constexpr (std::is_same_v<T, Reachability>) {
+          return MessageType::kReachability;
+        } else if constexpr (std::is_same_v<T, ReachabilityOk>) {
+          return MessageType::kReachabilityOk;
         } else if constexpr (std::is_same_v<T, Bye>) {
           return MessageType::kBye;
         } else if constexpr (std::is_same_v<T, CatalogDelta>) {
@@ -351,6 +370,8 @@ const char* ToString(Status status) noexcept {
       return "quota_exceeded";
     case Status::kUnsupported:
       return "unsupported";
+    case Status::kBadRequest:
+      return "bad_request";
   }
   return "unknown";
 }
@@ -409,6 +430,10 @@ const char* ToString(MessageType type) noexcept {
       return "stats";
     case MessageType::kNotify:
       return "notify";
+    case MessageType::kReachability:
+      return "reachability";
+    case MessageType::kReachabilityOk:
+      return "reachability_ok";
     case MessageType::kBye:
       return "bye";
     case MessageType::kError:
@@ -436,6 +461,8 @@ bool IsKnownMessageType(MessageType type) noexcept {
     case MessageType::kPolicy:
     case MessageType::kStats:
     case MessageType::kNotify:
+    case MessageType::kReachability:
+    case MessageType::kReachabilityOk:
     case MessageType::kBye:
     case MessageType::kError:
       return true;
@@ -621,6 +648,8 @@ std::uint8_t DefaultFlags(MessageType type) noexcept {
     case MessageType::kHeartbeat:
     case MessageType::kAck:
     case MessageType::kResume:
+    case MessageType::kReachability:
+    case MessageType::kReachabilityOk:
     case MessageType::kBye:
     case MessageType::kError:
       return flags::kControl;
@@ -742,6 +771,20 @@ Envelope MakeEnvelope(const Message& message) {
           for (const Replica& entry : value.entries) {
             WriteReplica(&writer, tags::kEntry, entry);
           }
+        } else if constexpr (std::is_same_v<T, Reachability>) {
+          writer.WriteUint(tags::kReachKind, static_cast<std::uint64_t>(value.kind));
+          if (value.local.valid()) {
+            writer.WriteString(tags::kLocalAddr, value.local.ToString());
+          }
+          if (value.address.valid()) {
+            writer.WriteString(tags::kMappedAddr, value.address.ToString());
+          }
+          writer.WriteUint(tags::kNatMapping, static_cast<std::uint64_t>(value.behavior.mapping));
+          writer.WriteUint(tags::kNatFiltering, static_cast<std::uint64_t>(value.behavior.filtering));
+        } else if constexpr (std::is_same_v<T, ReachabilityOk>) {
+          if (value.observed.valid()) {
+            writer.WriteString(tags::kObservedAddr, value.observed.ToString());
+          }
         } else if constexpr (std::is_same_v<T, Bye>) {
           writer.WriteUint(tags::kReason, static_cast<std::uint64_t>(value.reason));
           if (!value.detail.empty()) {
@@ -765,6 +808,33 @@ Envelope MakeEnvelope(const Message& message) {
 }
 
 Result<Message> ParseMessage(const Envelope& envelope) {
+  // 只有"建模过"的类型才解释体。其余（业务扩展 0x80+、未来版本新增）原样带走：
+  // 它们的存在意义就是"本版本不解释"，所以体是不是合法 TLV 不该由这一层裁决——
+  // 用 TLV 校验去否掉一个扩展类型的帧，等于让老节点把新协议的一条正常消息当成
+  // 线格式损坏并断开连接。
+  switch (envelope.type) {
+    case MessageType::kHello:
+    case MessageType::kHelloOk:
+    case MessageType::kAllocateClientId:
+    case MessageType::kHeartbeat:
+    case MessageType::kAck:
+    case MessageType::kResume:
+    case MessageType::kReachability:
+    case MessageType::kReachabilityOk:
+    case MessageType::kCatalogDelta:
+    case MessageType::kCatalogSnapshot:
+    case MessageType::kCatalogStatus:
+    case MessageType::kBye:
+    case MessageType::kError:
+      break;
+    default: {
+      Unknown unknown;
+      unknown.type = envelope.type;
+      unknown.body = envelope.body;
+      return Message{std::move(unknown)};
+    }
+  }
+
   tlv::Limits limits;
   // 目录类消息天生是"一串条目"，字段数由帧的字节上限约束，而不是被 1024 这个
   // 全局防爆值卡住——64 KiB 的帧里塞不进 8192 个字段以外的东西。
@@ -905,6 +975,39 @@ Result<Message> ParseMessage(const Envelope& envelope) {
       }
       resume.last_server_seq = static_cast<std::uint32_t>(*last);
       return Message{resume};
+    }
+    case MessageType::kReachability: {
+      Reachability reach;
+      auto kind = UintField(map, tags::kReachKind, 0);
+      if (!kind) {
+        return Error(kind.error());
+      }
+      if (*kind > static_cast<std::uint64_t>(ReachabilityKind::kMapped)) {
+        return Error(UV_EPROTO);
+      }
+      reach.kind = static_cast<ReachabilityKind>(*kind);
+      reach.local = ReadEndpointField(map, tags::kLocalAddr);
+      reach.address = ReadEndpointField(map, tags::kMappedAddr);
+      auto mapping = UintField(map, tags::kNatMapping, 0);
+      if (!mapping) {
+        return Error(mapping.error());
+      }
+      if (*mapping <= static_cast<std::uint64_t>(stun::Mapping::kUnknown)) {
+        reach.behavior.mapping = static_cast<stun::Mapping>(*mapping);
+      }
+      auto filtering = UintField(map, tags::kNatFiltering, 0);
+      if (!filtering) {
+        return Error(filtering.error());
+      }
+      if (*filtering <= static_cast<std::uint64_t>(stun::Filtering::kUnknown)) {
+        reach.behavior.filtering = static_cast<stun::Filtering>(*filtering);
+      }
+      return Message{reach};
+    }
+    case MessageType::kReachabilityOk: {
+      ReachabilityOk ok;
+      ok.observed = ReadEndpointField(map, tags::kObservedAddr);
+      return Message{ok};
     }
     case MessageType::kCatalogDelta: {
       CatalogDelta delta;
@@ -1363,6 +1466,11 @@ struct SessionImpl : public std::enable_shared_from_this<SessionImpl> {
   bool ready = false;
   bool closing = false;
   std::size_t replayed = 0;
+  /// 这条连接的对端地址（KCP 下是观察到的出口 IP:port，不是客户端自述）。
+  Endpoint peer;
+  /// 客户端上报的可达性；`observed` 由服务端填。
+  bool have_reachability = false;
+  Reachability reachability;
 
   SessionImpl(std::shared_ptr<ServerImpl> server_in, std::shared_ptr<Stream> stream_in)
       : server(std::move(server_in)),
@@ -1456,6 +1564,19 @@ struct SessionImpl : public std::enable_shared_from_this<SessionImpl> {
     Post(std::move(envelope));
   }
 
+  /// 回错误但**不关**连接，并打上 `kResponse`：这是"你这条消息不合法"，
+  /// 不是"链路坏了"。请求方 `Request()` 靠 `kResponse` 配对，缺这一位就只能等超时——
+  /// 把一个可以立即纠正的调用错误，变成一次 5 秒的挂起。
+  void SendErrorResponse(Status status, std::uint32_t request_id, std::string detail = {}) {
+    ErrorReply error;
+    error.status = status;
+    error.detail = std::move(detail);
+    Envelope envelope = MakeEnvelope(error);
+    envelope.flags = static_cast<std::uint8_t>(flags::kControl | flags::kResponse);
+    envelope.request_id = request_id;
+    Post(std::move(envelope));
+  }
+
   /// 回错误并关连接：握手阶段的致命错误（版本不对、token 不对）都属于这类。
   void Reject(Status status, std::uint32_t request_id, std::string detail = {}) {
     ++server->stats.rejected;
@@ -1544,6 +1665,7 @@ struct SessionImpl : public std::enable_shared_from_this<SessionImpl> {
   Task<void> OnHeartbeat(const Envelope& envelope);
   void OnAck(const Envelope& envelope);
   void OnResume(const Envelope& envelope);
+  Task<void> OnReachability(const Envelope& envelope);
   Task<void> OnService(const Envelope& envelope);
 
   Task<void> Greet(const Hello& hello, const UserId& user_id, const ClientId& id,
@@ -1597,6 +1719,45 @@ Task<void> SessionImpl::ReadLoop() {
   co_return;
 }
 
+Task<void> SessionImpl::OnReachability(const Envelope& envelope) {
+  auto parsed = ParseMessage(envelope);
+  if (!parsed) {
+    ++server->stats.malformed;
+    SendErrorResponse(Status::kBadRequest, envelope.request_id);
+    co_return;
+  }
+  auto* reach = std::get_if<Reachability>(&*parsed);
+  if (reach == nullptr) {
+    SendErrorResponse(Status::kBadRequest, envelope.request_id);
+    co_return;
+  }
+  // 形状校验在服务端做，因为「一条用不了的可达性」比「没有可达性」更糟：前者会让
+  // 别人去连一个不存在的端口。三种情形各自必须带哪一半，见 `ReachabilityKind`。
+  const bool address_required = reach->kind != ReachabilityKind::kNatted;
+  if (!reach->local.valid() || reach->local.port() == 0) {
+    SendErrorResponse(Status::kBadRequest, envelope.request_id);
+    co_return;
+  }
+  if (address_required && (!reach->address.valid() || reach->address.port() == 0)) {
+    SendErrorResponse(Status::kBadRequest, envelope.request_id);
+    co_return;
+  }
+  reachability = *reach;
+  reachability.observed = peer;
+  have_reachability = true;
+  ++server->stats.reachability_reports;
+
+  Message reply = ReachabilityOk{peer};
+  Envelope out = MakeEnvelope(reply);
+  out.request_id = envelope.request_id;
+  out.flags = static_cast<std::uint8_t>(flags::kResponse | flags::kControl);
+  auto sent = PostRaw(std::move(out));
+  if (!sent) {
+    closing = true;
+  }
+  co_return;
+}
+
 Task<void> SessionImpl::Dispatch(const Envelope& envelope) {
   ++server->stats.frames_in;
   if (envelope.version != kProtocolVersion) {
@@ -1630,6 +1791,9 @@ Task<void> SessionImpl::Dispatch(const Envelope& envelope) {
       co_return;
     case MessageType::kResume:
       OnResume(envelope);
+      co_return;
+    case MessageType::kReachability:
+      co_await OnReachability(envelope);
       co_return;
     case MessageType::kBye:
       // 对端主动走：不回头再发一个 bye。
@@ -1975,6 +2139,9 @@ struct SessionFactory {
   static std::shared_ptr<Session> Create(std::shared_ptr<ServerImpl> server,
                                          std::shared_ptr<Stream> stream) {
     auto impl = std::make_shared<SessionImpl>(std::move(server), std::move(stream));
+    // 观察到的对端地址：KCP 下这是数据报的源地址，也就是 NAT 分配给这个客户端的
+    // 出口 `IP:port`——客户端自己看不见、也自述不了的那一半信息。
+    impl->peer = Endpoint::FromString(impl->stream->PeerName().c_str());
     auto session = std::shared_ptr<Session>(new Session());
     impl->owner = session;
     session->impl_ = std::move(impl);
@@ -2036,6 +2203,13 @@ const UserId& Session::user_id() const noexcept {
   return impl_ ? impl_->user : kEmpty;
 }
 std::string Session::peer_name() const { return impl_ ? impl_->stream->PeerName() : std::string(); }
+Endpoint Session::peer_endpoint() const { return impl_ ? impl_->peer : Endpoint{}; }
+std::optional<Reachability> Session::reachability() const {
+  if (!impl_ || !impl_->have_reachability) {
+    return std::nullopt;
+  }
+  return impl_->reachability;
+}
 bool Session::ready() const noexcept { return impl_ && impl_->ready; }
 std::uint32_t Session::last_ack() const noexcept { return impl_ ? impl_->last_ack() : 0; }
 std::uint32_t Session::next_seq() const noexcept { return impl_ ? impl_->next_seq() : 0; }
@@ -2112,24 +2286,37 @@ Result<std::shared_ptr<Server>> Server::Create(Loop* loop, ServerOptions options
   // （ASan 的泄漏报告里每个 `signaling::Server` 都漏一份 impl）。这里只拿
   // weak_ptr，接入时再升级：升级失败说明服务端已经在收尾，直接关掉这条新连接。
   std::weak_ptr<detail::ServerImpl> weak = impl;
-  auto streams = StreamServer::Listen(
-      loop, impl->options.bind,
-      // 故意写成**非协程** lambda：协程 lambda 的帧只保存闭包对象的 this，
-      // 闭包随 std::function 销毁后捕获的 weak_ptr 就悬空了。这里只是把
-      // Task 交出去，捕获的生命周期与调用同长。
-      [weak](std::shared_ptr<Stream> stream) -> Task<void> {
-        auto owner = weak.lock();
-        if (!owner) {
-          stream->Close();
-          co_return;
-        }
-        co_await detail::HandleStream(owner, std::move(stream));
-      },
-      listen);
-  if (!streams) {
-    return Error(streams.error());
+  // 故意写成**非协程** lambda：协程 lambda 的帧只保存闭包对象的 this，
+  // 闭包随 std::function 销毁后捕获的 weak_ptr 就悬空了。这里只是把
+  // Task 交出去，捕获的生命周期与调用同长。
+  auto handler = [weak](std::shared_ptr<Stream> stream) -> Task<void> {
+    auto owner = weak.lock();
+    if (!owner) {
+      stream->Close();
+      co_return;
+    }
+    co_await detail::HandleStream(owner, std::move(stream));
+  };
+
+#if defined(UVPP_HAS_KCP)
+  if (impl->options.transport == Transport::kKcp) {
+    // KCP 服务端没有"监听句柄"：一个 socket、按 conv 分流，未知 conv 现建成会话。
+    // 会话层完全不变——这正是把传输抽象成 `Stream` 的回报。
+    auto streams = StreamServer::ListenKcp(loop, impl->options.bind, std::move(handler),
+                                           impl->options.kcp, impl->options.socket, listen);
+    if (!streams) {
+      return Error(streams.error());
+    }
+    impl->streams = *streams;
+  } else
+#endif
+  {
+    auto streams = StreamServer::Listen(loop, impl->options.bind, std::move(handler), listen);
+    if (!streams) {
+      return Error(streams.error());
+    }
+    impl->streams = *streams;
   }
-  impl->streams = *streams;
 
   auto server = std::shared_ptr<Server>(new Server());
   server->impl_ = std::move(impl);
@@ -2378,16 +2565,40 @@ Task<Result<HelloOk>> ClientImpl::Connect(CancelToken token) {
   }
 
   int error = 0;
-  auto tcp = Tcp::Create(loop, &error);
-  if (!tcp) {
-    co_return Error(error);
+  std::shared_ptr<Stream> new_stream;
+#if defined(UVPP_HAS_KCP)
+  if (options.transport == Transport::kKcp) {
+    // KCP 的"建连"是本地动作（bind + 记住 peer），所以没有 TCP 那样的三次握手，
+    // 也没有"连不上的超时"——真正证明可达的是第一次 `hello` 的往返。
+    if (options.shared_socket) {
+      // 节点已经把 KCP/NAT/映射都压在同一个端口上：信令必须复用那个 socket，
+      // 否则服务端看到的出口与 NAT 检测的结论不是同一个端口。
+      auto kcp_stream = co_await options.shared_socket->DialKcp(options.server, options.kcp, token);
+      if (!kcp_stream) {
+        co_return Error(kcp_stream.error());
+      }
+      new_stream = std::move(*kcp_stream);
+    } else {
+      auto kcp_stream = KcpStream::Dial(loop, options.server, options.kcp, options.socket);
+      if (!kcp_stream) {
+        co_return Error(kcp_stream.error());
+      }
+      new_stream = std::move(*kcp_stream);
+    }
+  } else
+#endif
+  {
+    auto tcp = Tcp::Create(loop, &error);
+    if (!tcp) {
+      co_return Error(error);
+    }
+    auto connected_rc = co_await ConnectTo(tcp.get(), options.server, token);
+    if (!connected_rc) {
+      tcp->Close();
+      co_return Error(connected_rc.error());
+    }
+    new_stream = TcpStream::Create(std::move(tcp));
   }
-  auto connected_rc = co_await ConnectTo(tcp.get(), options.server, token);
-  if (!connected_rc) {
-    tcp->Close();
-    co_return Error(connected_rc.error());
-  }
-  std::shared_ptr<Stream> new_stream = TcpStream::Create(std::move(tcp));
 
 #if defined(UVPP_HAS_TLS)
   if (options.tls) {
@@ -2612,6 +2823,24 @@ Result<void> Client::Send(const Message& message, std::uint8_t message_flags) {
 }
 
 Result<void> Client::SendFrame(Envelope envelope) { return impl_->Post(std::move(envelope)); }
+
+Task<Result<ReachabilityOk>> Client::ReportReachability(Reachability reachability, CancelToken token) {
+  auto answer = co_await Request(Message{reachability}, token);
+  if (!answer) {
+    co_return Error(answer.error());
+  }
+  if (auto* error = std::get_if<ErrorReply>(&*answer)) {
+    // 协议级拒绝：形状不合法是调用方的 bug（`UV_EINVAL`），其余是"这条链路/这个节点
+    // 做不了"（`UV_EPROTO`）。业务状态码本身在 `ErrorReply::status` 里，需要细分的
+    // 调用方可以自己收 `Receive()`。
+    co_return Error(error->status == Status::kBadRequest ? UV_EINVAL : UV_EPROTO);
+  }
+  auto* ok = std::get_if<ReachabilityOk>(&*answer);
+  if (ok == nullptr) {
+    co_return Error(UV_EPROTO);
+  }
+  co_return *ok;
+}
 
 Task<Result<Message>> Client::Request(const Message& message, CancelToken token) {
   co_return co_await impl_->Request(message, std::move(token));

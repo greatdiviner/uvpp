@@ -8,6 +8,7 @@
 #include <uvpp/result.h>
 #include <uvpp/service.h>
 #include <uvpp/stream.h>
+#include <uvpp/stun.h>
 #include <uvpp/task.h>
 #include <uvpp/tlv.h>
 
@@ -22,6 +23,11 @@
 #include <string_view>
 #include <variant>
 #include <vector>
+
+#if defined(UVPP_HAS_KCP)
+#include <uvpp/kcp.h>
+#include <uvpp/p2p.h>
+#endif
 
 #if defined(UVPP_HAS_TLS)
 #include <uvpp/tls.h>
@@ -182,6 +188,8 @@ enum class Status : std::uint16_t {
   kQuotaExceeded = 4006,
   /// 消息类型认识但不支持（老节点收到新消息），客户端应降级而不是重连。
   kUnsupported = 4007,
+  /// 消息体形状不合法（例如 `kNatted` 的可达性里没有 `local`）。
+  kBadRequest = 4008,
 };
 
 UVPP_API const char* ToString(Status status) noexcept;
@@ -220,6 +228,9 @@ enum class MessageType : std::uint8_t {
   kStats = 15,
   kNotify = 16,
   kBye = 17,
+  /// 12.31：我这儿怎么才能连上我（见 `Reachability`）。握手之后的第一件事。
+  kReachability = 18,
+  kReachabilityOk = 19,
   kError = 0xFF,
 };
 
@@ -310,6 +321,49 @@ class UVPP_API FrameReader {
 // ---------------------------------------------------------------------------
 // 消息
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 可达性：一个节点怎么才能被别人连上
+// ---------------------------------------------------------------------------
+//
+// 这不是「我的地址是什么」的自述，而是「请把这个地址发给别人」的注册。三种情形
+// 互斥且按优先级排列，因为它们是同一个端口在不同 NAT 环境下的三种答案：
+//
+//   * `kDirect`  本机就有公网地址 —— 报公网 IP + **TCP** 监听端口；
+//   * `kNatted`  没有公网地址 —— 报 NAT 行为 + 本地 IP + **KCP** 端口，
+//                并**由服务端**记录这条连接观察到的出口 IP:port（客户端自述不可信，
+//                而 NAT 的真实映射只有对端看得见）；
+//   * `kMapped`  有端口映射（NAT-PMP/PCP/UPnP）—— 外加映射出的公网 IP:port，
+//                它比 `kNatted` 更有用（打洞前就能直连），所以优先级最高。
+//
+// 三种情形的共同前提是「一个端口」：KCP、STUN、NAT-PMP 必须共用同一个 UDP socket，
+// 否则探测出来的 NAT 类型和映射端口都不是数据面的那个（`p2p::Socket` 就是为此而生）。
+enum class ReachabilityKind : std::uint8_t {
+  kDirect = 0,
+  kNatted = 1,
+  kMapped = 2,
+};
+
+struct UVPP_API Reachability {
+  ReachabilityKind kind = ReachabilityKind::kNatted;
+  /// 本地 IP + 监听端口（KCP 端口）。
+  Endpoint local;
+  /// `kDirect`：公网 IP + TCP 端口；`kMapped`：映射出的公网 IP:port；`kNatted`：不用。
+  Endpoint address;
+  /// 仅 `kNatted` 有意义：STUN 测出的映射/过滤行为（同一端口上测的）。
+  stun::Behavior behavior;
+  /// **服务端填**：这条连接观察到的出口 `IP:port`。客户端上报时留空——
+  /// 它自己看不见这个地址，而服务端口径的记录比任何自述都可信。
+  Endpoint observed;
+};
+
+/// `reachability_ok`：服务端确认，并把它**观察到**的出口地址回给客户端。
+///
+/// 这是客户端在**没有任何 STUN 服务器**时也能知道自己公网地址的唯一途径——
+/// 信令连接本身就是一个"看见了你"的观察点，白扔了太可惜。
+struct UVPP_API ReachabilityOk {
+  Endpoint observed;
+};
 
 /// `hello` / `hello_ok` 里交换的能力位。业务只应把它当**提示**：对端说支持
 /// FEC 不等于这条链路上 FEC 有意义，真正的开关是协商结果。
@@ -488,8 +542,9 @@ struct UVPP_API Unknown {
   std::string body;
 };
 
-using Message = std::variant<Hello, HelloOk, AllocateClientId, Heartbeat, Ack, Resume, CatalogDelta,
-                             CatalogSnapshot, CatalogStatus, Bye, ErrorReply, Unknown>;
+using Message = std::variant<Hello, HelloOk, AllocateClientId, Heartbeat, Ack, Resume, Reachability,
+                             ReachabilityOk, CatalogDelta, CatalogSnapshot, CatalogStatus, Bye,
+                             ErrorReply, Unknown>;
 
 /// 从帧解析出强类型消息。`UV_EPROTO` = 体不合法。
 UVPP_API Result<Message> ParseMessage(const Envelope& envelope);
@@ -546,6 +601,12 @@ inline constexpr std::uint32_t kLeaseS = 0x24;            // uint（租期秒，
 inline constexpr std::uint32_t kState = 0x25;             // uint（ReplicaState）
 inline constexpr std::uint32_t kQuality = 0x26;           // uint（业务标签位）
 inline constexpr std::uint32_t kChange = 0x27;            // uint（CatalogChange）
+inline constexpr std::uint32_t kReachKind = 0x28;         // uint（ReachabilityKind）
+inline constexpr std::uint32_t kLocalAddr = 0x29;         // string "ip:port"（本地监听地址）
+inline constexpr std::uint32_t kMappedAddr = 0x2A;        // string "ip:port"（公网/映射地址）
+inline constexpr std::uint32_t kNatMapping = 0x2B;        // uint（stun::Mapping）
+inline constexpr std::uint32_t kNatFiltering = 0x2C;      // uint（stun::Filtering）
+inline constexpr std::uint32_t kObservedAddr = 0x2D;      // string "ip:port"（服务端观察）
 
 }  // namespace tags
 
@@ -750,6 +811,23 @@ struct UVPP_API ServerStats {
   std::uint64_t delivered = 0;
   std::uint64_t not_online = 0;
   std::uint64_t sessions_closed = 0;
+  /// 收到过多少次可达性上报（重复上报也计：它是一次成功的心跳级交互）。
+  std::uint64_t reachability_reports = 0;
+};
+
+// ---------------------------------------------------------------------------
+// 传输：信令跑在哪种 stream 上
+// ---------------------------------------------------------------------------
+//
+// 会话层（seq/ack/去重/续传/离线队列）与底下是 TCP 还是 KCP **无关**：两者都满足
+// `Stream` 契约。所以这里只是"拨号/accept 从哪来"的一个开关，不是两套协议。
+//
+// 为什么信令值得走 KCP：节点控制面要的是"小包 + 弱网 + 低延迟"，而 TCP 在丢包链路上
+// 会被重传串行化（一个包丢了后面全等），心跳/邀请/候选这类几十字节的消息受害最大。
+// 反过来说，**长肥管道**（分片分发）不要走 KCP——ARQ 不分片感知拥塞，会把链路压垮。
+enum class Transport : std::uint8_t {
+  kTcp = 0,
+  kKcp = 1,
 };
 
 // ---------------------------------------------------------------------------
@@ -803,6 +881,14 @@ struct UVPP_API ClosedSession {
 
 struct UVPP_API ServerOptions {
   Endpoint bind = Endpoint::AnyIpv4(0);
+#if defined(UVPP_HAS_KCP)
+  /// `kKcp` = 用 KCP 收信令（同一个 UDP 端口上多会话，按 conv 分流）。
+  Transport transport = Transport::kTcp;
+  /// `transport == kKcp` 时的 ARQ 参数（信令用小包低延迟档：`nodelay` + 快速重传）。
+  KcpOptions kcp;
+  /// `transport == kKcp` 时的 socket 选项（`reuse_port` 在多进程收包时有意义）。
+  SocketOptions socket;
+#endif
   /// 节点名，进 `hello_ok.node` 和路由记录。空 = 用 `bind.ToString()`。
   std::string node;
   /// 空 = 明文（测试、内网私有链路上有意义）。
@@ -849,6 +935,11 @@ class UVPP_API Session final : public std::enable_shared_from_this<Session> {
   const UserId& user_id() const noexcept;
   /// 对端地址（日志用）。
   std::string peer_name() const;
+  /// 对端地址的**结构化**形式：KCP 下就是这条连接观察到的出口 `IP:port`，
+  /// 而这正是 `kNatted` 客户端自述不了、只有服务端知道的那一半信息。
+  Endpoint peer_endpoint() const;
+  /// 这个客户端上报的可达性（没报过 = `nullopt`；`observed` 字段由服务端填）。
+  std::optional<Reachability> reachability() const;
   bool ready() const noexcept;
   /// 客户端最后一条已确认收到的服务端 seq（用于观测落后多少）。
   std::uint32_t last_ack() const noexcept;
@@ -923,6 +1014,17 @@ class UVPP_API Server final : public std::enable_shared_from_this<Server> {
 
 struct UVPP_API ClientOptions {
   Endpoint server;
+#if defined(UVPP_HAS_KCP)
+  /// `kKcp` = 走 KCP 建连。与 TCP 的差别只在"怎么建立这条 `Stream`"。
+  Transport transport = Transport::kTcp;
+  /// `transport == kKcp` 时的 ARQ 参数。
+  KcpOptions kcp;
+  /// `transport == kKcp` 且没有 `shared_socket` 时，自建 socket 的选项。
+  SocketOptions socket;
+  /// 已经有 `p2p::Socket` 的节点**必须**把它传进来：NAT 类型、映射端口、KCP 数据面
+  /// 只有共用同一个 UDP 端口才互相成立。传了它，`kcp`/`socket` 就不再用于建连。
+  std::shared_ptr<p2p::Socket> shared_socket;
+#endif
   /// 首次安装时无效：先 `allocate_client_id` 再 `hello`（`Connect()` 自动做）。
   ClientId client_id;
   std::string token;
@@ -958,6 +1060,12 @@ class UVPP_API Client final : public std::enable_shared_from_this<Client> {
   /// 直接发一帧：`request_id`、标志位、体都由调用方决定（转发、以及需要
   /// 「同一个 request_id 发两次」这种测试/重放场景）。
   Result<void> SendFrame(Envelope envelope);
+
+  /// 上报"别人怎么连到我"，并拿回服务端观察到的出口地址。
+  ///
+  /// 服务端会校验形状：`kDirect`/`kMapped` 必须带 `address`，`kNatted` 必须带
+  /// `local`；不合法回 `error{kBadRequest}`，不会静默存一条用不了的记录。
+  Task<Result<ReachabilityOk>> ReportReachability(Reachability reachability, CancelToken token = {});
 
   /// 发一条并等应答（按 `request_id` 配对）。等不到 = `UV_ETIMEDOUT`。
   Task<Result<Message>> Request(const Message& message, CancelToken token = {});

@@ -4,9 +4,10 @@
 哪些明确不做、按什么顺序做、每版怎么验收**。它不是需求文档的复述——需求里每一条都在这张表里有归属。
 
 状态：**3.26（`tlv::`）、3.27（`ice::`）、3.28（`signaling::` 核心）、3.29（`signaling::CatalogService`）
-与 3.30（`p2p::Socket` 单端口复用）已实现并发布**（v3.26.0 / v3.27.0 / v3.28.0 / v3.29.0 / v3.30.0，见
-`uvpp/tlv.h`、`uvpp/ice.h`、`uvpp/signaling.h`、`uvpp/signaling_catalog.h`、`uvpp/p2p.h` 与 DESIGN
-§17.34、§17.35、§17.36、§17.37、§17.38）；3.31 起的部分仍是计划。
+、3.30（`p2p::Socket` 单端口复用）与 3.31（可达性注册 + 信令走 KCP）已实现并发布**（v3.26.0 / v3.27.0 /
+v3.28.0 / v3.29.0 / v3.30.0 / v3.31.0，见 `uvpp/tlv.h`、`uvpp/ice.h`、`uvpp/signaling.h`、
+`uvpp/signaling_catalog.h`、`uvpp/p2p.h` 与 DESIGN §17.34、§17.35、§17.36、§17.37、§17.38、§17.39）；
+3.32 起的部分仍是计划。
 已实现的前置能力见 §10 的"现成"列。
 
 ---
@@ -316,7 +317,7 @@ freshness keepalive、`SelectedPair()`、`OnStateChange`）、`RelayAllocator` �
 退出条件：2x2 备用地址面前得出 endpoint independent；NAT-PMP 映射用的是本端口；KCP dial/accept 与读写共享
 同一端口；未知报文计入 `stats().unknown`。（7 条用例，见 `tests/test_p2p.cc`；DESIGN §17.38。）
 
-**3.31 可达性注册**（`signaling::Client` 走 KCP + `RegisterReachability`）——下一版
+**3.31 可达性注册**（`signaling::Client` 走 KCP + `ReportReachability`）——**已实现（v3.31.0）**
 信令通道本身跑在 `kcp::Stream` 上（`ClientOptions::transport`），建连后立刻上报"别人怎么连到我"：
 
 | 情形 | 上报内容 |
