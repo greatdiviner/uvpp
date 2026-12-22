@@ -41,8 +41,8 @@ UVPP_TEST(tcp, server_echoes_back_to_client) {
   int bind_status = 1;
   int listen_status = 1;
   int connect_call = 1;
-  int connect_status = kPending;
-  int write_status = kPending;
+  uvpp_test::Cell<int> connect_status{kPending};
+  uvpp_test::Cell<int> write_status{kPending};
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     server = Tcp::Create(thread.loop(), &create_status);
@@ -109,13 +109,13 @@ UVPP_TEST(tcp, several_clients_are_served_concurrently) {
   std::shared_ptr<Tcp> server;
   std::vector<std::shared_ptr<Tcp>> sessions;
   std::vector<std::shared_ptr<Tcp>> clients(kClients);
-  std::set<std::string> echoed;
+  uvpp_test::Guarded<std::set<std::string>> echoed;
   Endpoint bound;
-  int accepted = 0;
+  uvpp_test::Cell<int> accepted{0};
   int create_status = 0;
   int bind_status = 1;
   int listen_status = 1;
-  int connected = 0;
+  uvpp_test::Cell<int> connected{0};
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     server = Tcp::Create(thread.loop(), &create_status);
@@ -125,7 +125,7 @@ UVPP_TEST(tcp, several_clients_are_served_concurrently) {
       if (status != 0 || !connection) {
         return;
       }
-      ++accepted;
+      accepted = accepted.get() + 1;
       sessions.push_back(connection);
       Tcp* session = connection.get();
       session->ReadStart([session](int read_status, std::string_view data) {
@@ -143,10 +143,10 @@ UVPP_TEST(tcp, several_clients_are_served_concurrently) {
         if (status != 0) {
           return;
         }
-        ++connected;
+        connected = connected.get() + 1;
         client->ReadStart([client, &echoed](int read_status, std::string_view data) {
           if (read_status == 0) {
-            echoed.insert(std::string(data));
+            echoed.with([&](std::set<std::string>& seen) { seen.insert(std::string(data)); });
           }
         });
         client->Write(payload);
@@ -157,9 +157,13 @@ UVPP_TEST(tcp, several_clients_are_served_concurrently) {
   CHECK_EQ(create_status, 0);
   CHECK_EQ(bind_status, 0);
   CHECK_EQ(listen_status, 0);
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return connected == kClients; }));
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return echoed.size() >= static_cast<std::size_t>(kClients); }));
-  CHECK_EQ(accepted, kClients);
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return connected.get() == kClients; }));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() {
+    return echoed.with([](const std::set<std::string>& seen) {
+             return seen.size() >= static_cast<std::size_t>(kClients);
+           });
+  }));
+  CHECK_EQ(accepted.get(), kClients);
 
   for (auto& client : clients) {
     client->Close();
@@ -178,7 +182,7 @@ UVPP_TEST(tcp, connect_to_closed_port_reports_refused) {
   Endpoint dead;
   int create_status = 0;
   int connect_call = 1;
-  int connect_status = kPending;
+  uvpp_test::Cell<int> connect_status{kPending};
 
   // Bind an ephemeral port and close the listener, so the port is (almost
   // certainly) not accepting.
@@ -216,8 +220,8 @@ UVPP_TEST(tcp, half_close_is_reported_as_eof) {
   std::string server_received;
   Endpoint bound;
   int create_status = 0;
-  int eof_status = kPending;
-  int shutdown_status = kPending;
+  uvpp_test::Cell<int> eof_status{kPending};
+  uvpp_test::Cell<int> shutdown_status{kPending};
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     server = Tcp::Create(thread.loop(), &create_status);

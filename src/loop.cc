@@ -622,19 +622,20 @@ bool Loop::RunInLoopSync(Task task, std::chrono::milliseconds timeout) {
     return true;
   }
 
+  // The flag is atomic and only the *waiting* thread ever locks `mutex`: the loop
+  // thread's job is "publish the result, then wake one sleeper". Letting both
+  // sides take the mutex buys nothing here (the payload is a bool) and would make
+  // every handshake a cross-thread lock handoff.
   struct SyncState {
     std::mutex mutex;
     std::condition_variable cv;
-    bool done = false;
+    std::atomic<bool> done{false};
   };
 
   auto state = std::make_shared<SyncState>();
   const bool posted = Post([state, task = std::move(task)]() mutable {
     task();
-    {
-      std::lock_guard<std::mutex> lock(state->mutex);
-      state->done = true;
-    }
+    state->done.store(true, std::memory_order_release);
     state->cv.notify_all();
   });
 
@@ -643,7 +644,9 @@ bool Loop::RunInLoopSync(Task task, std::chrono::milliseconds timeout) {
   }
 
   std::unique_lock<std::mutex> lock(state->mutex);
-  return state->cv.wait_for(lock, timeout, [&state]() { return state->done; });
+  return state->cv.wait_for(lock, timeout, [&state]() {
+    return state->done.load(std::memory_order_acquire);
+  });
 }
 
 std::size_t Loop::PendingTasks() const { return impl_->Pending(); }

@@ -75,8 +75,8 @@ UVPP_TEST(pipe, server_echoes_back_to_client) {
   int bind_status = 1;
   int listen_status = 1;
   int connect_call = 1;
-  int connect_status = kPending;
-  int write_status = kPending;
+  uvpp_test::Cell<int> connect_status{kPending};
+  uvpp_test::Cell<int> write_status{kPending};
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     server = Pipe::Create(thread.loop(), &create_status);
@@ -143,7 +143,7 @@ UVPP_TEST(pipe, connect_without_a_server_reports_enoent) {
   const std::string name = UniquePipeName("missing");
   std::shared_ptr<Pipe> client;
   int connect_call = 1;
-  int connect_status = kPending;
+  uvpp_test::Cell<int> connect_status{kPending};
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     client = Pipe::Create(thread.loop());

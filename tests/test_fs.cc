@@ -74,17 +74,17 @@ UVPP_TEST(fs, write_then_read_back_at_offset) {
 
   std::shared_ptr<Fs> fs;
   int make_status = 0;
-  int open_status = kPending;
+  uvpp_test::Cell<int> open_status{kPending};
   int fd = -1;
-  int write_status = kPending;
+  uvpp_test::Cell<int> write_status{kPending};
   std::size_t written = 0;
-  int fsync_status = kPending;
-  int stat_status = kPending;
+  uvpp_test::Cell<int> fsync_status{kPending};
+  uvpp_test::Cell<int> stat_status{kPending};
   FileStat stat;
-  int read_status = kPending;
+  uvpp_test::Cell<int> read_status{kPending};
   std::size_t read_bytes = 0;
-  int close_status = kPending;
-  int unlink_status = kPending;
+  uvpp_test::Cell<int> close_status{kPending};
+  uvpp_test::Cell<int> unlink_status{kPending};
 
   char out[] = "hello world";
   char in[32] = {0};
@@ -170,7 +170,7 @@ UVPP_TEST(fs, parallel_chunk_writes_and_reads_share_one_descriptor) {
   constexpr int kChunks = 4;
 
   std::shared_ptr<Fs> fs;
-  int open_status = kPending;
+  uvpp_test::Cell<int> open_status{kPending};
   int fd = -1;
   int writes_done = 0;
   int reads_done = 0;
@@ -257,11 +257,11 @@ UVPP_TEST(fs, vectored_write_and_read) {
   const std::string path = UniquePath("vectored");
 
   std::shared_ptr<Fs> fs;
-  int open_status = kPending;
+  uvpp_test::Cell<int> open_status{kPending};
   int fd = -1;
-  int write_status = kPending;
+  uvpp_test::Cell<int> write_status{kPending};
   std::size_t written = 0;
-  int read_status = kPending;
+  uvpp_test::Cell<int> read_status{kPending};
   std::size_t read_bytes = 0;
 
   char alpha[] = "alpha";
@@ -324,7 +324,7 @@ UVPP_TEST(fs, append_mode_writes_at_the_end) {
   const std::string path = UniquePath("append");
 
   std::shared_ptr<Fs> fs;
-  int open_status = kPending;
+  uvpp_test::Cell<int> open_status{kPending};
   int fd = -1;
   int writes_done = 0;
   int write_error = 0;
@@ -474,15 +474,15 @@ UVPP_TEST(fs, mkdir_scandir_copyfile_rename_and_rmdir) {
   MakeDir(dir);
 
   std::shared_ptr<Fs> fs;
-  int mkdir_status = kPending;
+  uvpp_test::Cell<int> mkdir_status{kPending};
   int status_open = 0;
   int created = 0;
-  int scandir_status = kPending;
+  uvpp_test::Cell<int> scandir_status{kPending};
   std::vector<uvpp::DirEntry> entries;
-  int copy_status = kPending;
-  int rename_status = kPending;
-  int unlink_status = kPending;
-  int rmdir_status = kPending;
+  uvpp_test::Cell<int> copy_status{kPending};
+  uvpp_test::Cell<int> rename_status{kPending};
+  uvpp_test::Cell<int> unlink_status{kPending};
+  uvpp_test::Cell<int> rmdir_status{kPending};
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     fs = thread.loop()->MakeFs();
@@ -588,9 +588,9 @@ UVPP_TEST(fs, missing_paths_report_enoent) {
 
   const std::string missing = UniquePath("missing", ".nope");
   std::shared_ptr<Fs> fs;
-  int stat_status = kPending;
-  int open_status = kPending;
-  int access_status = kPending;
+  uvpp_test::Cell<int> stat_status{kPending};
+  uvpp_test::Cell<int> open_status{kPending};
+  uvpp_test::Cell<int> access_status{kPending};
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     fs = thread.loop()->MakeFs();
@@ -617,7 +617,7 @@ UVPP_TEST(fs, invalid_arguments_are_rejected_with_error_codes) {
 
   int create_status = 0;
   std::shared_ptr<Fs> fs;
-  int open_status = kPending;
+  uvpp_test::Cell<int> open_status{kPending};
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     CHECK_TRUE(Fs::Create(nullptr, &create_status) == nullptr);
@@ -652,8 +652,8 @@ UVPP_TEST(fs, file_raii_closes_the_descriptor) {
 
   std::shared_ptr<Fs> fs;
   std::shared_ptr<File> file;
-  int open_status = kPending;
-  int unlink_status = kPending;
+  uvpp_test::Cell<int> open_status{kPending};
+  uvpp_test::Cell<int> unlink_status{kPending};
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     fs = thread.loop()->MakeFs();
@@ -670,7 +670,7 @@ UVPP_TEST(fs, file_raii_closes_the_descriptor) {
   CHECK(fs->Pending() == 0);
 
   // The File forwards to its Fs.
-  int write_status = kPending;
+  uvpp_test::Cell<int> write_status{kPending};
   char data[] = "abc";
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     CHECK_EQ(file->Write(Buffer(data, 3), uvpp::fs::kCurrentOffset, [&](int status, std::size_t) { write_status = status; }),
@@ -703,8 +703,8 @@ UVPP_TEST(fs, file_destructor_closes_an_unclosed_descriptor) {
   const std::string path = UniquePath("file_dtor");
 
   std::shared_ptr<Fs> fs;
-  int open_status = kPending;
-  int unlink_status = kPending;
+  uvpp_test::Cell<int> open_status{kPending};
+  uvpp_test::Cell<int> unlink_status{kPending};
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     fs = thread.loop()->MakeFs();

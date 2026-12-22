@@ -1322,6 +1322,32 @@ libuv 的 `uv_spawn` 在 exec 失败时**不**走它自己的 `error:` 标签（
 
 解法是两层：`RandomRequest`（libuv 的 `uv_random_t` + `shared_ptr<RandomState>`）由回调 `delete`；`RandomState`（`Event` + `status`）由协程与请求各持一份引用。于是"帧先死、请求后死"和"请求先死、帧后死"都安全，剩下的只是 `Event::Set()` 对一个没有等待者的 Event 做一次空唤醒。
 
+## 17.22 跨线程握手为什么是"单向锁 + 原子标志"
+
+### 17.22.1 对称加锁只换来一次锁交接
+
+`RunInLoopSync` 的载荷是"任务跑完了没有"，一个 bool。最初的写法是教科书式的双向加锁：回调线程 `lock; done = true; unlock; notify`，等待线程 `lock; wait; unlock`。功能正确，但每次同步都是**一次跨线程的锁所有权交接**，而 TSan 对"同一把锁先由 A 持有、再由 B 持有、A 又在同一帧里加锁"的模式会同时报 `double lock` 和 `data race` 两条，噪声比它抓到的真问题还多。
+
+现在的形状：`std::atomic<bool> done`（release/acquire）+ `notify_all()`（不持锁）。丢失唤醒是不可能的——等待方在进入 `wait` 前会先重查谓词，而谓词的读与 `done.store` 之间有 acquire/release 配对。`Handle::CloseAndWait` 的 `CloseWait` 同理。
+
+### 17.22.2 TSan 必须是全量插桩，不能只插库
+
+试过"只插库、不插测试驱动"（为了让 harness 的轮询噪声消失）：结果反而出现**自相矛盾**的报告——同一个 `SyncState` 被主线程 `~SyncState`（`pthread_cond_destroy`）和被 loop 线程 `~<lambda>`（`operator delete`）分别析构。两条报告不可能同时为真，它们来自"一半代码没有插桩，TSan 的 happens-before 图缺边"。这正是 `UVPP_SANITIZE` 一开始就选择全局 `add_compile_options` 的原因（§17.19.4），TSan 上也一样。
+
+### 17.22.3 那条 CI 门为什么按栈过滤
+
+全量插桩下，报告里**每一条的竞争访问点（`#0`）都不在 `src/` 或 `include/`**（0 条，实测两轮：改原子握手前 83 条、之后 49 条，再修掉下面三个测试侧问题后 34 条），报告全部落在 `tests/`，分两类：
+
+1. **回调写局部量、主线程轮询读**。`uvpp_test::Cell`/`Text` 已经收掉了 74 处；剩下的是 vector / struct / `Endpoint` 之类"一次写、一次读"的载荷，改成带锁容器会把测试体改得比被测代码还复杂。
+2. **在测试线程读句柄状态**（`timer->IsActive()`、`signal->IsActive()`、`LoopThread::Start()` 的返回值）。头文件写得很清楚：句柄状态归 loop 线程，别的地方只能 `Close()`。这类"报告"其实是测试违反了文档契约，正确修法是把查询也搬进 `RunInLoopSync`。
+
+这轮里真被抓到并修掉的三处（都属于第二类，但报告栈顶落在 uvpp 的帧上，所以必须处理）：
+
+- `Channel::ParkedReceivers()` / `ParkedSenders()` 会在计数时**顺手剪掉死节点**，也就是说它们是会改容器的方法。原来头文件只写"diagnostics for tests"，测试就在主线程直接调 → 与 loop 线程改游标并发。现在注释明确写"loop-thread call like every other Channel operation"，测试改成 `RunInLoopSync` 里查。
+- `udp_sendto_without_connect` / `udp_empty_datagram` / `tcp_several_clients` 里由回调写入的 `Endpoint`、`std::string`、`std::size_t`、`std::set<std::string>` 载荷：前者改成"回调里只取 `port()` 存进 `Cell<int>`"，后三者用 `Cell` / 新加的 `uvpp_test::Guarded<T>`（带锁的 payload，`with(fn)` 访问）。
+
+所以 CI 门不按"报告数为 0"判绿，而是按"竞争访问点（`#0` 帧）里没有 `src/` 或 `include/uvpp/`"判绿：库的回归会立刻变红，harness 的已知噪声不会挡住合并。剩下的 34 条列在 backlog 里（`tests/test_fs.cc` 12 条、`test_stream.cc` 4 条、`test_coro.cc` 4 条、libuv 内部帧 3 条、插桩库自身 4 条…），按"逐个把载荷换成 `Cell`/`Guarded` 或把查询搬上 loop 线程"收敛。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

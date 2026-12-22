@@ -773,7 +773,14 @@ UVPP_TEST(coro, channel_recv_with_a_deadline_times_out) {
   CHECK_EQ(timed_out.load(), static_cast<int>(UV_ECANCELED));
 
   // The cancelled waiter withdrew its node, so the next receive parks exactly one.
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return channel->ParkedReceivers() == 1; }, 3s));
+  // ParkedReceivers() prunes while it counts, so it belongs to the loop thread.
+  CHECK_TRUE(uvpp_test::WaitFor(
+      [&]() {
+        std::size_t parked = 0;
+        thread.RunInLoopSync([&]() { parked = channel->ParkedReceivers(); });
+        return parked == 1;
+      },
+      3s));
   CHECK_TRUE(channel->TrySend(11));
 
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return after.load() != 0; }, 3s));

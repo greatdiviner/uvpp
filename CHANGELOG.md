@@ -2,6 +2,36 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.16.0
+
+跨线程握手的原子化 + 一条只盯库层的 TSan CI 门。**无破坏性变化**（`RunInLoopSync`/`CloseAndWait` 的实现改了，语义不变）。
+
+### 修：两处跨线程握手改成 atomic + 无锁通知
+
+`Loop::RunInLoopSync` 与 `Handle::CloseAndWait` 原来是"回调线程加锁写 `bool done`、等待线程加锁等"的对称写法。现在只有**等待线程**碰 mutex，回调线程改成 `done.store(release)` + `notify_all()`，等待线程的谓词 `done.load(acquire)`。理由有两条：
+
+- 载荷就是一个 bool，双向加锁只买到一次跨线程锁交接（TSan 会把这种"同一把锁被两个线程轮流持有"的模式报成 `double lock` / `data race` 对，噪声压住了真信号）。
+- 语义没变：`notify` 丢不掉唤醒——等待方在进 `wait` 之前先重查谓词。
+
+`uvpp_test::Cell<T>`（回调写、主线程轮询读的计数器，74 处改成 acquire/release）与 `uvpp_test::Text`（同类字符串）也在这版里，测试体一行没动。
+
+### 新增：TSan CI 门（只对库层报错）
+
+`.github/workflows/ci.yml` 多一个 `linux-x64-gcc-tsan` job：`-DUVPP_SANITIZE=thread` 构建后跑全量用例，**只有当某条报告的竞争访问点（`#0` 帧）落在 `src/` 或 `include/uvpp/` 时失败**（vendored libuv 与 sanitizer 运行时自身的帧不算）。实测基线：库层 **0** 条，测试驱动层 **34** 条（`tests/` 的"回调写局部量、主线程轮询读"以及"在测试线程读 loop 所属句柄状态"，后者本来就是头文件明确禁止的用法，见 DESIGN §17.22）。
+
+### 修：三处"报告栈顶落在 uvpp 帧上"的测试侧问题
+
+TSan 顺带把三个真实的 footgun 照出来了：
+
+- `Channel::ParkedReceivers()` / `ParkedSenders()` 计数时会剪掉死节点，也就是**会改容器**，而它原来只被标成"diagnostics for tests"，测试就在主线程直接调。现在注释写明"loop-thread call"，测试改到 `RunInLoopSync` 里查。
+- UDP 两例与 TCP 多客户端一例里，回调写入的 `Endpoint` / `std::string` / `std::size_t` / `std::set<std::string>` 载荷被主线程读。改成"回调只取标量进 `Cell`"，容器用新加的 `uvpp_test::Guarded<T>`（带锁 payload）。
+
+改完 34 条报告里没有一条的访问点在库层。
+
+### 文档
+
+DESIGN §17.22 记了这一版的方法论：为什么握手不用双向锁、为什么 TSan 的混合插桩会产出互相矛盾的报告（曾在"只插库"的构型下看到同一个 `SyncState` 同时被主线程与 loop 线程析构的两条报告——那是不完全插桩的假象，已回退）。
+
 ## 3.15.0
 
 OS CSPRNG（`uv_random`）。**无破坏性变化**（新增 `uvpp/random.h`）。

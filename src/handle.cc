@@ -4,6 +4,7 @@
 
 #include <uvpp/handle.h>
 
+#include <atomic>
 #include <cstring>
 #include <condition_variable>
 #include <memory>
@@ -21,21 +22,22 @@ namespace {
 /// translation unit that is compiled with /EHs-c-, which warns about exception
 /// machinery the library does not have.
 struct CloseWait {
+  // Only the waiter locks `mutex`; the closing thread just publishes the flag and
+  // notifies. A bool payload does not need a cross-thread lock handoff.
   std::mutex mutex;
   std::condition_variable condition;
-  bool done = false;
+  std::atomic<bool> done{false};
 
   void Signal() {
-    {
-      std::lock_guard<std::mutex> lock(mutex);
-      done = true;
-    }
+    done.store(true, std::memory_order_release);
     condition.notify_all();
   }
 
   bool WaitFor(std::chrono::milliseconds timeout) {
     std::unique_lock<std::mutex> lock(mutex);
-    return condition.wait_for(lock, timeout, [this]() { return done; });
+    return condition.wait_for(lock, timeout, [this]() {
+      return done.load(std::memory_order_acquire);
+    });
   }
 };
 

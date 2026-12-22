@@ -123,6 +123,38 @@ jobs:
           g++ --version | head -n 1
           ldd --version | head -n 1
 
+
+  # ThreadSanitizer gate. The library must be report-free; the *harness* has a
+  # known set of "loop-thread callback writes a local, main thread polls it"
+  # races (DESIGN 17.22) - real UB, but in test code, and it would drown the
+  # signal if the gate simply failed on any report. So the step fails only when a
+  # report's stack names src/ or include/uvpp/, which is where a regression would
+  # show up.
+  tsan:
+    name: linux-x64-gcc-tsan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DUVPP_BUILD_TESTS=ON -DUVPP_SANITIZE=thread
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Run the suite and fail on a library-side report
+        run: |
+          set -o pipefail
+          TSAN_OPTIONS=halt_on_error=0:history_size=4 ./build/uvpp_tests 2>&1 | tee tsan.log || true
+          echo "reports: $(grep -c 'WARNING: ThreadSanitizer' tsan.log)"
+          # Only the two access-location frames (#0) matter; deeper frames are context.
+          if grep -E '^  (Previous )?(Read|Write|Atomic)' -A1 tsan.log \
+             | grep '^    #0' | grep -E '/(src|include/uvpp)/' \
+             | grep -vE '_deps|libsanitizer'; then
+            echo '::error::ThreadSanitizer reported a race inside uvpp'
+            exit 1
+          fi
+          echo 'no uvpp-side reports'
+
   # The exported package is only worth anything if a project that has never
   # seen the source tree can find_package(uvpp) and link. This job installs to a
   # throw-away prefix and builds tests/package-consumer against it with nothing

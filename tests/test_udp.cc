@@ -35,7 +35,7 @@ UVPP_TEST(udp, server_echoes_datagram_to_connected_client) {
   int bind_status = 1;
   int recv_status = 1;
   int connect_status = 1;
-  int send_status = kPending;
+  uvpp_test::Cell<int> send_status{kPending};
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     server = Udp::Create(thread.loop(), &create_status);
@@ -88,12 +88,12 @@ UVPP_TEST(udp, sendto_without_connect_reaches_the_server) {
 
   std::shared_ptr<Udp> server;
   std::shared_ptr<Udp> client;
-  std::string received;
+  uvpp_test::Text received;
   Endpoint bound;
   Endpoint client_local;
-  Endpoint peer_seen_by_server;
+  uvpp_test::Cell<int> peer_port{0};
   int create_status = 0;
-  int send_status = kPending;
+  uvpp_test::Cell<int> send_status{kPending};
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     server = Udp::Create(thread.loop(), &create_status);
@@ -103,7 +103,7 @@ UVPP_TEST(udp, sendto_without_connect_reaches_the_server) {
       if (status != 0) {
         return;
       }
-      peer_seen_by_server = from;
+      peer_port = from.port();
       received.assign(data.data(), data.size());
     });
 
@@ -115,7 +115,7 @@ UVPP_TEST(udp, sendto_without_connect_reaches_the_server) {
   CHECK_EQ(create_status, 0);
   CHECK_EQ(send_status, 0);
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return received == "unconnected"; }));
-  CHECK(peer_seen_by_server.port() != 0);
+  CHECK(peer_port.get() != 0);
   CHECK(client_local.port() != 0);
 
   client->Close();
@@ -132,8 +132,8 @@ UVPP_TEST(udp, empty_datagram_is_delivered) {
   std::shared_ptr<Udp> client;
   Endpoint bound;
   int create_status = 0;
-  int datagrams = 0;
-  std::size_t last_size = 1;
+  uvpp_test::Cell<int> datagrams{0};
+  uvpp_test::Cell<std::size_t> last_size{1};
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     server = Udp::Create(thread.loop(), &create_status);
@@ -143,7 +143,7 @@ UVPP_TEST(udp, empty_datagram_is_delivered) {
       if (status != 0) {
         return;
       }
-      ++datagrams;
+      datagrams = datagrams.get() + 1;
       last_size = data.size();
     });
 
@@ -152,8 +152,8 @@ UVPP_TEST(udp, empty_datagram_is_delivered) {
   }));
 
   CHECK_EQ(create_status, 0);
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return datagrams >= 1; }));
-  CHECK_EQ(last_size, static_cast<std::size_t>(0));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return datagrams.get() >= 1; }));
+  CHECK_EQ(last_size.get(), static_cast<std::size_t>(0));
 
   client->Close();
   server->Close();

@@ -394,6 +394,9 @@ class Channel {
   std::size_t capacity() const noexcept { return capacity_; }
 
   /// Receivers currently parked (diagnostics for tests).
+  ///
+  /// It prunes dead nodes while it counts, so it mutates the park list and is
+  /// therefore a loop-thread call like every other Channel operation.
   std::size_t ParkedReceivers() noexcept {
     PruneReceivers();
     return receivers_.size();
