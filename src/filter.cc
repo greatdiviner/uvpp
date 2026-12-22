@@ -128,9 +128,42 @@ void StreamFilter::Close() noexcept { inner_->Close(); }
 // MessageFilter: a Codec that transforms messages
 // ---------------------------------------------------------------------------
 
-MessageFilter::MessageFilter(std::shared_ptr<Codec> inner) : inner_(std::move(inner)) {}
+MessageFilter::MessageFilter(std::shared_ptr<Codec> inner, Stage stage)
+    : inner_(std::move(inner)), stage_(stage) {}
 
 std::size_t MessageFilter::max_message_size() const noexcept { return inner_->max_message_size(); }
+
+/// 最外层的 stage：`MessageFilter` 才知道自己叠在哪一层，其它 codec（长度前缀、
+/// 行分帧、一个用户自己写的 Codec）都算帧层。
+Stage OuterStage(const Codec* codec) noexcept {
+  if (codec == nullptr) {
+    return Stage::kFraming;
+  }
+  const auto* message_filter = dynamic_cast<const MessageFilter*>(codec);
+  if (message_filter == nullptr) {
+    return Stage::kFraming;
+  }
+  return message_filter->stage();
+}
+
+bool IsOrderValid(Stage outer, Stage inner) noexcept {
+  if (outer == Stage::kOpaque || inner == Stage::kOpaque) {
+    return true;
+  }
+  // 帧层之间可以任意叠：分隔符、长度前缀、base64 描述的都是"一条消息在字节流里
+  // 怎么摆放"，没有谁比谁更安全的问题（`MakeBase64(LineCodec)` 就是这么用的）。
+  if (outer == Stage::kFraming && inner == Stage::kFraming) {
+    return true;
+  }
+  return static_cast<int>(outer) > static_cast<int>(inner);
+}
+
+Result<void> CheckStageOrder(const Codec* inner, Stage mine) {
+  if (!IsOrderValid(mine, OuterStage(inner))) {
+    return Error(UV_EINVAL);
+  }
+  return Result<void>{};
+}
 
 std::size_t MessageFilter::max_wire_size() const noexcept { return inner_->max_message_size(); }
 
@@ -275,7 +308,14 @@ Result<std::string> Base64Decode(std::string_view in) {
 
 class Base64Filter final : public MessageFilter {
  public:
-  explicit Base64Filter(std::shared_ptr<Codec> inner) : MessageFilter(std::move(inner)) {}
+  /// `kOpaque`, not `kFraming`: base64 is a byte-level *transcription*, not a
+  /// semantic layer. It changes neither the information nor the threat model,
+  /// and text channels legitimately want it both under and over the crypto
+  /// stack (`base64(encrypt(...))` for line protocols, `encrypt(base64(...))`
+  /// when the plaintext already arrives as text). So it takes part in no
+  /// ordering rule at all, exactly like a user-supplied filter.
+  explicit Base64Filter(std::shared_ptr<Codec> inner)
+      : MessageFilter(std::move(inner), Stage::kOpaque) {}
 
  protected:
   Result<std::string> Encode(std::string_view plain) override { return Base64Encode(plain); }
@@ -289,7 +329,7 @@ class Base64Filter final : public MessageFilter {
 class FnFilter final : public MessageFilter {
  public:
   FnFilter(std::shared_ptr<Codec> inner, EncodeFilterFns fns)
-      : MessageFilter(std::move(inner)), fns_(std::move(fns)) {}
+      : MessageFilter(std::move(inner), Stage::kSerde), fns_(std::move(fns)) {}
 
  protected:
   Result<std::string> Encode(std::string_view plain) override { return fns_.encode(plain); }
@@ -318,6 +358,10 @@ std::shared_ptr<Codec> MakeCompressor(std::shared_ptr<Codec> inner, Compressor a
     if (error != nullptr) *error = UV_EINVAL;
     return nullptr;
   }
+  if (!IsOrderValid(Stage::kCompress, OuterStage(inner.get()))) {
+    if (error != nullptr) *error = UV_EINVAL;
+    return nullptr;
+  }
   switch (algorithm) {
     case Compressor::kNone:
       return inner;
@@ -339,6 +383,10 @@ std::shared_ptr<Codec> MakeCipher(std::shared_ptr<Codec> inner, Cipher algorithm
     if (error != nullptr) *error = UV_EINVAL;
     return nullptr;
   }
+  if (!IsOrderValid(Stage::kCipher, OuterStage(inner.get()))) {
+    if (error != nullptr) *error = UV_EINVAL;
+    return nullptr;
+  }
   if (algorithm == Cipher::kNone) return inner;
   return internal::CreateAead(std::move(inner), algorithm, std::move(options), error);
 }
@@ -349,6 +397,8 @@ std::shared_ptr<Codec> MakeBase64(std::shared_ptr<Codec> inner, int* error) {
     if (error != nullptr) *error = UV_EINVAL;
     return nullptr;
   }
+  // No ordering check on purpose: see `Base64Filter`. Rejecting "base64 over
+  // cipher" would have been the one rule that breaks a real, documented use.
   return std::make_shared<Base64Filter>(std::move(inner));
 }
 
@@ -356,6 +406,10 @@ std::shared_ptr<Codec> MakeEncodeFilter(std::shared_ptr<Codec> inner, EncodeFilt
                                         int* error) {
   if (error != nullptr) *error = 0;
   if (inner == nullptr || !fns.encode || !fns.decode) {
+    if (error != nullptr) *error = UV_EINVAL;
+    return nullptr;
+  }
+  if (!IsOrderValid(Stage::kSerde, OuterStage(inner.get()))) {
     if (error != nullptr) *error = UV_EINVAL;
     return nullptr;
   }

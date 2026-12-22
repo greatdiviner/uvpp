@@ -43,6 +43,12 @@ class UVPP_API TokenBucket {
   /// Takes |tokens| if the bucket has them. Never blocks, never partially fills.
   bool TryTake(double tokens, std::uint64_t now_nanos = MonotonicNanos());
 
+  /// Puts |tokens| back (capped at the capacity). The mirror of `TryTake`: a caller
+  /// that reserved bandwidth and then found out it does not need it - a cancelled
+  /// write, a shard that turned out to be a duplicate - must return it, or a burst
+  /// of cancellations silently becomes a rate cut.
+  void Deposit(double tokens, std::uint64_t now_nanos = MonotonicNanos());
+
   /// Tokens available right now (refilled, capped at the capacity).
   double Available(std::uint64_t now_nanos = MonotonicNanos());
 

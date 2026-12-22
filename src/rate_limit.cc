@@ -54,6 +54,17 @@ bool TokenBucket::TryTake(double tokens, std::uint64_t now_nanos) {
   return true;
 }
 
+void TokenBucket::Deposit(double tokens, std::uint64_t now_nanos) {
+  if (!(tokens > 0.0)) {
+    return;
+  }
+  Refill(now_nanos);
+  tokens_ += tokens;
+  if (tokens_ > burst_) {
+    tokens_ = burst_;
+  }
+}
+
 double TokenBucket::Available(std::uint64_t now_nanos) {
   Refill(now_nanos);
   return tokens_;

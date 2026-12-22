@@ -2836,6 +2836,96 @@ uvpp_link_loss_ratio{node="node-a",peer="node-b"} 0.000
 （A 的 `remote`/`inbound`/`node_frames`、B 的 `inbound`/`remote`、
 `NegotiationStats::forwarded`）非零，才说明整条环路通了，而不是"恰好本节点投递成功"。
 
+## 17.44 流水线顺序与两级限速：两条"错了也能跑"的错误，各在构造期/扣费点拦住
+
+这两个问题有同一个形状：**写错了不会崩、也不会报错，只会悄悄变差**。一种变差是算力白烧
+（压密文、压完再序列化），另一种变差是账目失真（一次取消变成一次看不见的限速，监控里凭空
+多出流量）。它们都不该靠注释和 review 保证。
+
+### 17.44.1 为什么顺序必须是"构造期"检查
+
+`filter::Stack` 的顺序一旦反了，链还是能建、数据还是能通，只有两类后果：
+
+- `MakeCipher(MakeCompressor(...))`：压的是密文。密文与随机不可区分，压缩率≈0，CPU 白烧，
+  而 3.22 的例子把这件事量化了出来——2018 字节明文在线路上变成 2080 字节。
+- `MakeCompressor(MakeEncodeFilter(...))`：压的是已经拍平的对象字节，压缩率同样崩掉；
+  并且"压缩在序列化外面"会让 `max_expansion` 的上限语义和实际数据对不上。
+
+这两种错误在运行期只会表现为"带宽比预期高"，与拥塞、丢包、对端限速混在一起，几乎无法归因。
+放到构造期，它就是 `UV_EINVAL` 加一句"哪一层套错了"。
+
+层号的定义只回答一个问题：**这个过滤器在最外层时，它编码得早不早**。数字越大 = 越靠近
+应用 = 出去时越早编码：
+
+| 层 | 值 | 典型实现 |
+| --- | --- | --- |
+| `kFraming` | 0 | 长度前缀、行分隔（任何不是 `MessageFilter` 的 codec 都算这层） |
+| `kCipher` | 1 | AEAD |
+| `kCompress` | 2 | deflate / zlib / gzip |
+| `kSerde` | 3 | 对象 → 字节 |
+| `kOpaque` | 100 | 自定义过滤器、base64/hex 等字节转写 |
+
+规则：`outer > inner` 严格递增，三种例外——`kOpaque` 任一侧（不参与排序）、
+`kFraming` 套 `kFraming`（分隔符/长度前缀/base64 都在描述"一条消息怎么摆放"）、
+以及 `MakeBase64` 自己的层号取 `kOpaque`。
+
+**base64 这一条是踩出来的，不是想出来的。** 最初把 `Base64Filter` 标成 `kFraming`，
+于是 `base64(encrypt(...))`——把密文塞进行协议、日志、配置文件，这是文本链路的标准做法——
+被顺序规则拒了，而 `compress(base64(...))` 这种只是"效率差一点"的组合反而被放行。
+结论：base64/hex 是**字节转写**，不改信息、不改威胁模型，因此它不属于任何一层；
+把"编码形状"和"语义层"混在一个序里，规则一定会伤到真实用法。
+
+`stage_` 必须由**派生类构造函数**传给基类：基类构造期里调 `stage()` 只会走到基类实现
+（此时派生类还没构造），拿到的是默认值。`MessageFilter::stage()` 默认返回 `kOpaque`，
+所以已有的自定义过滤器不改一行就能继续编译、继续按原样工作。
+
+### 17.44.2 为什么"共享预算"必须是一个对象
+
+`TokenBucket` 是单桶。想表达"这一组流共 8 MB/s、但高优要能抢占"，用 N 个桶各限 8 MB/s
+是不行的：100 条流就变成 800 MB/s，组上限形同虚设。所以 `throttle::Limiter` 是**一个**
+被多条流共同持有的对象（`RateLimitedStream` 只拿 `shared_ptr<Limiter>`），内部三个桶按份额
+切分同一份预算：
+
+```
+rate 8 MB/s, share {0.70, 0.25, 0.05}
+  → 高优 5.6 MB/s、普通 2.0 MB/s、后台 0.4 MB/s，三者之和 = 8 MB/s
+```
+
+份额之和 > 1 在构造期就拒（承诺出去的比总量还多，迟早互相违约）。
+
+借用是单向的：**高优可以吃低优的空闲额度**（低优闲着也是浪费），低优不能借高优的，
+否则"高优"只是个名字。实现上 `MayBorrowFrom(lender, borrower)` 只允许 `lender` 索引更大
+（更低优先级）；`background_borrows = true` 是显式放弃这条性质，只有纯后台链路（预取、
+离线上传）该开。借用记在**使用者**名下（`served[borrower]` 增加），所以从统计能看出
+"高优实际吃掉了多少"。
+
+### 17.44.3 先付后写，取消退额度
+
+限速器唯一不能出错的地方是**扣费点**：额度必须在真正调用 `inner_->Write*` 之前扣，
+`WriteV` 按总字节一次扣（不是按分片扣，否则"凑够第一片就发"会让多片写绕过预算）。
+
+取消路径更要紧：`Reserve` 在 `CancelToken` 被置位时 `Refund` 并返回 `UV_ECANCELED`。
+不退回的后果有两层——一层是这条流被白白扣了额度（取消变成了限速），另一层更难查：
+`stats().served` 会记上从未发出去的字节，监控里凭空多出流量，与真实拥塞对不上账。
+所以 `served` 是**净**放行量，`Refund` 用新加的 `TokenBucket::Deposit`（"还回去但不超
+burst"，`Configure` 是重置语义，做不到这件事）。
+
+时间全部外部注入（`now_nanos`），`TryTake` / `NanosUntil` / `Refund` 因此都是纯函数；
+等待粒度 1 ms（`SleepFor` 的下限，再细也只是调度抖动）。`NanosUntil` 对"永远得不到"
+（该档份额为 0、超过 burst）返回 `UINT64_MAX`，让调用方能区分"等一会儿"和"别等了"。
+
+### 17.44.4 用例怎么证"这两件事真的成立"
+
+- 顺序：`filter.stage_order_is_checked_at_construction` 用一张小表把"哪条流水线合法"
+  变成可读的断言；`filter.factories_reject_a_wrong_wrap` 让四个工厂逐个吃错误嵌套，
+  要求 `nullptr` + `UV_EINVAL`，同时要求 `base64(encrypt(...))` 这条真实用法通过。
+- 限速：`throttle.shares_split_the_budget_and_reject_bad_config` 让三档依次各拿自己那份，
+  三个数相加正好 1000（预算是硬上限）；`throttle.borrowing_is_one_way` 用一个"fresh"
+  实例证明后台档拿不到高优的额度；`throttle.stream_cancel_sends_nothing_and_refunds`
+  把突发压到小于一个写块，取消后要求对端**一个字节都没收到**、`served` 为 0、`waits ≥ 1`；
+  `throttle.two_streams_share_one_budget` 让两条流各写 8 KB，要求最慢者 ≥ 100 ms
+  ——如果预算是各算各的，两条流会同时完成。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

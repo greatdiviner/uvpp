@@ -724,4 +724,96 @@ UVPP_TEST(filter, an_empty_stack_returns_the_codec_unchanged) {
 
 #endif  // UVPP_HAS_ZLIB && UVPP_HAS_CRYPTO
 
+
+// --- 流水线顺序：构造期就该拒绝，而不是留到生产里悄悄变慢 ----------------------
+
+UVPP_TEST(filter, stage_order_is_checked_at_construction) {
+  using filter::Stage;
+  // 表驱动：这张表就是"哪条流水线合法"的完整定义，读代码的人不用去猜。
+  CHECK_TRUE(filter::IsOrderValid(Stage::kSerde, Stage::kCompress));    // 序列化最外
+  CHECK_TRUE(filter::IsOrderValid(Stage::kCompress, Stage::kCipher));   // 先压后加
+  CHECK_TRUE(filter::IsOrderValid(Stage::kCipher, Stage::kFraming));    // 加密贴着帧
+  CHECK_TRUE(filter::IsOrderValid(Stage::kFraming, Stage::kFraming));   // 帧层自由组合
+  CHECK_TRUE(filter::IsOrderValid(Stage::kOpaque, Stage::kSerde));      // 自定义不参与
+  CHECK_TRUE(filter::IsOrderValid(Stage::kFraming, Stage::kOpaque));
+
+  // 三种典型的错序，每一种都"能跑、能通，只是更慢更弱"——所以必须拒绝。
+  CHECK_TRUE(!filter::IsOrderValid(Stage::kCipher, Stage::kCompress));  // 压密文
+  CHECK_TRUE(!filter::IsOrderValid(Stage::kCompress, Stage::kSerde));   // 压缩后再序列化
+  CHECK_TRUE(!filter::IsOrderValid(Stage::kCipher, Stage::kCipher));    // 同层叠加
+  CHECK_TRUE(!filter::IsOrderValid(Stage::kCompress, Stage::kCompress));
+}
+
+UVPP_TEST(filter, factories_reject_a_wrong_wrap) {
+  auto wire = MockStream::CreatePair(nullptr);
+  auto framing = LengthPrefixedCodec::Create(wire.client, VarintFrames());
+  // 帧层的最外层 stage 是 kFraming：任何消息过滤器都可以直接叠上去。
+  CHECK_TRUE(filter::OuterStage(framing.get()) == filter::Stage::kFraming);
+
+  filter::AeadOptions key;
+  key.key[0] = 1;
+  int error = 0;
+
+#if defined(UVPP_HAS_CRYPTO)
+  // 正确：Compressor(Cipher(frame)) —— 出去时先压后加。
+  auto cipher = filter::MakeCipher(framing, filter::Cipher::kChaCha20Poly1305, key, &error);
+  CHECK_TRUE(cipher != nullptr);
+  CHECK_EQ(error, 0);
+  CHECK_TRUE(filter::OuterStage(cipher.get()) == filter::Stage::kCipher);
+
+#if defined(UVPP_HAS_ZLIB)
+  auto compressed = filter::MakeCompressor(cipher, filter::Compressor::kDeflate, 6, 1 << 20, &error);
+  CHECK_TRUE(compressed != nullptr);
+  CHECK_EQ(error, 0);
+  CHECK_TRUE(filter::OuterStage(compressed.get()) == filter::Stage::kCompress);
+
+  // 错误一：给压缩后的字节再加密（压的是密文，等于白干）。
+  error = 0;
+  CHECK_TRUE(filter::MakeCipher(compressed, filter::Cipher::kChaCha20Poly1305, key, &error) ==
+             nullptr);
+  CHECK_EQ(error, static_cast<int>(UV_EINVAL));
+
+  // base64 是字节转写而不是语义层：它可以出现在任何位置，所以这里不设顺序规则。
+  // 出去时先加密、再 base64，正是文本链路（line codec / 日志 / 配置文件）的标准做法。
+  error = 0;
+  auto text = filter::MakeBase64(cipher, &error);
+  CHECK_TRUE(text != nullptr);
+  CHECK_EQ(error, 0);
+  CHECK_TRUE(filter::OuterStage(text.get()) == filter::Stage::kOpaque);
+
+  error = 0;
+  auto text_over_compressed = filter::MakeBase64(compressed, &error);
+  CHECK_TRUE(text_over_compressed != nullptr);
+  CHECK_EQ(error, 0);
+#endif  // UVPP_HAS_ZLIB
+#endif  // UVPP_HAS_CRYPTO
+
+  // 序列化之上不能再压：serde 是"对象 → 字节"，它必须编码最早。
+  auto serde_fns = filter::EncodeFilterFns{
+      [](std::string_view in) -> Result<std::string> { return std::string(in); },
+      [](std::string_view in) -> Result<std::string> { return std::string(in); }};
+  auto serde = filter::MakeEncodeFilter(framing, serde_fns, &error);
+  CHECK_TRUE(serde != nullptr);
+  CHECK_TRUE(filter::OuterStage(serde.get()) == filter::Stage::kSerde);
+
+#if defined(UVPP_HAS_ZLIB)
+  error = 0;
+  CHECK_TRUE(filter::MakeCompressor(serde, filter::Compressor::kDeflate, 6, 1 << 20, &error) ==
+             nullptr);
+  CHECK_EQ(error, static_cast<int>(UV_EINVAL));
+
+  // 正确方向：序列化套在压缩外面。
+  error = 0;
+  auto inner = filter::MakeCompressor(framing, filter::Compressor::kDeflate, 6, 1 << 20, &error);
+  CHECK_TRUE(inner != nullptr);
+  error = 0;
+  auto outer = filter::MakeEncodeFilter(inner, serde_fns, &error);
+  CHECK_TRUE(outer != nullptr);
+  CHECK_EQ(error, 0);
+#endif  // UVPP_HAS_ZLIB
+
+  // 自定义 `MessageFilter` 默认是 `kOpaque`：老代码不改就能继续编译、继续按原样叠。
+  CHECK_TRUE(filter::OuterStage(nullptr) == filter::Stage::kFraming);
+}
+
 }  // namespace

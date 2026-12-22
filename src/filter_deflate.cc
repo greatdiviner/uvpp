@@ -45,7 +45,7 @@ class DeflateFilter final : public MessageFilter {
  public:
   DeflateFilter(std::shared_ptr<Codec> inner, int window_bits, int level,
                 std::size_t max_expansion)
-      : MessageFilter(std::move(inner)),
+      : MessageFilter(std::move(inner), Stage::kCompress),
         window_bits_(window_bits),
         level_(level),
         max_expansion_(max_expansion) {}

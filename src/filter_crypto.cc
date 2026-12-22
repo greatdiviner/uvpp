@@ -69,7 +69,9 @@ std::string MakeNonce(const std::array<std::uint8_t, 4>& prefix, std::uint64_t s
 class AeadFilter final : public MessageFilter {
  public:
   AeadFilter(std::shared_ptr<Codec> inner, const EVP_CIPHER* cipher, AeadOptions options)
-      : MessageFilter(std::move(inner)), cipher_(cipher), options_(std::move(options)) {}
+      : MessageFilter(std::move(inner), Stage::kCipher),
+        cipher_(cipher),
+        options_(std::move(options)) {}
 
   /// The tag travels inside the frame, so the plaintext ceiling is the frame
   /// ceiling minus the tag - otherwise the largest legal message could not be sent.

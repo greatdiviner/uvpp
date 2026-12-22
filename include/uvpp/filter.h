@@ -119,6 +119,27 @@ class UVPP_API StreamFilter : public Stream {
   std::string decoded_;
 };
 
+/// 一条消息过滤器在流水线里的位置。**数字越大，离应用越近**（也越早编码）。
+///
+/// 这个枚举存在的理由只有一个：把"能不能这么叠"从文档变成构造期检查。写错的顺序
+/// （先加密再压缩、给压缩后的字节套 base64）两种都不会报错——它们只是**更慢更弱**，
+/// 于是会在生产里活很久。见 `IsOrderValid`。
+enum class Stage : int {
+  /// 与帧格式绑定：长度前缀、分隔符、以及把载荷编码成文本的 base64。
+  /// 它能在最内层，因为它不关心载荷内容。
+  kFraming = 0,
+  /// AEAD。必须贴着一个双方都计数的单位（消息），否则 nonce 会重用。
+  kCipher = 1,
+  /// 压缩。必须在加密**之前**，否则压的是密文（无用），或者把秘密与攻击者可控的
+  /// 输入压进同一个上下文（CRIME/BREACH）。
+  kCompress = 2,
+  /// 序列化（protobuf / JSON / TLV 适配器）：对象 → 字节，所以它编码最早。
+  kSerde = 3,
+  /// 自定义过滤器：不参与顺序检查。给"一个字节计数器""一个 MAC"这类与阶段无关的
+  /// 过滤器留的位置，也是老代码不改就能继续编译的保证。
+  kOpaque = 100,
+};
+
 /// A `Codec` that transforms whole messages.
 ///
 /// `ReadMessage()` decodes after the inner codec found the boundary;
@@ -139,12 +160,18 @@ class UVPP_API MessageFilter : public Codec {
   /// Largest wire message accepted from the peer, before decoding.
   virtual std::size_t max_wire_size() const noexcept;
 
+  /// Where this filter sits in the pipeline. Defaults to `kOpaque` (no ordering
+  /// constraint) so an existing subclass keeps compiling and keeps behaving;
+  /// the built-in filters override it, and their factories reject a wrong wrap.
+  virtual Stage stage() const noexcept { return stage_; }
+
   Task<Result<std::string>> ReadMessage(CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteMessageV(std::span<const std::string_view> parts,
                                           CancelToken token = {}) override;
 
  protected:
-  explicit MessageFilter(std::shared_ptr<Codec> inner);
+  /// |stage| is what `stage()` will report; subclasses pass their own.
+  explicit MessageFilter(std::shared_ptr<Codec> inner, Stage stage = Stage::kOpaque);
 
   /// Plaintext message -> wire message.
   virtual Result<std::string> Encode(std::string_view plain) = 0;
@@ -153,7 +180,27 @@ class UVPP_API MessageFilter : public Codec {
 
  private:
   std::shared_ptr<Codec> inner_;
+  Stage stage_ = Stage::kOpaque;
 };
+
+/// The outermost `Stage` of |codec|: a non-`MessageFilter` (a length-prefixed or
+/// line codec) is framing, and a nested chain reports its outside.
+Stage OuterStage(const Codec* codec) noexcept;
+
+/// Can |outer| legally wrap |inner|? `kOpaque` on either side is always allowed,
+/// and so is `kFraming` around `kFraming` (delimiters, length prefixes and base64
+/// describe the same thing - where a message sits in the byte stream - so they
+/// compose freely; `MakeBase64(LineCodec(...))` is the documented pairing).
+///
+/// Otherwise the rule is a strict order: the outer filter must have a **larger**
+/// stage, which is the same as "it encodes earlier on the way out". Compression
+/// around compression is rejected too - not because it is unsafe, but because it
+/// makes `max_expansion` a product of two ceilings and turns "which one failed"
+/// into a guess.
+bool IsOrderValid(Stage outer, Stage inner) noexcept;
+
+/// What the factories call before constructing: `UV_EINVAL` when the wrap is wrong.
+Result<void> CheckStageOrder(const Codec* inner, Stage mine);
 
 // ---------------------------------------------------------------------------
 // Byte level: the one built-in filter

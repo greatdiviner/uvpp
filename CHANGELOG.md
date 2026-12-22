@@ -2,6 +2,92 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.36.0
+
+### 流水线顺序：从"文档里写清楚"变成"构造期就拒绝"
+
+3.21 起 `filter::Stack` 一直有一个只能靠注释约束的规矩：先序列化、再压缩、再加密、最后帧。
+写反了不会崩、也不会报错，只会**悄悄变差**——`MakeCipher(MakeCompressor(...))` 压的是
+密文（压不动、白烧 CPU），`MakeCompressor(MakeEncodeFilter(...))` 压的是已经拍平成字节的
+对象（压缩率崩掉），两层面板叠两层面板（`max_expansion` 上限相乘，"谁超了"变成猜谜）。
+
+这一版给每种过滤器一个显式的层号，并在**工厂里**检查：
+
+```cpp
+namespace filter {
+enum class Stage : int {
+  kFraming = 0,   // 离线路最近：长度前缀 / 行分隔（不是 MessageFilter 的 codec 都算这层）
+  kCipher = 1,    // AEAD
+  kCompress = 2,  // deflate / zlib / gzip
+  kSerde = 3,     // 对象 -> 字节
+  kOpaque = 100,  // 自定义 / 纯字节转写：不参与排序，放哪儿都行
+};
+
+Stage OuterStage(const Codec* codec) noexcept;      // 一个 codec 的最外层是哪一层
+bool IsOrderValid(Stage outer, Stage inner) noexcept;
+}
+```
+
+规则只有一句：**装饰器是"外层"，外层必须比内层更靠近应用**（数字更大），除了三种明确放行的情形：
+
+| 组合 | 结果 | 理由 |
+| --- | --- | --- |
+| `kOpaque` 任一侧 | 放行 | 不参与排序：用户自定义过滤器、base64/hex 都是字节转写 |
+| `kFraming` 套 `kFraming` | 放行 | 分隔符 / 长度前缀 / base64 描述的都是"一条消息怎么摆放"，没有谁更安全 |
+| 其余 | `outer > inner` 严格递增 | 压密文、压完再序列化、同层叠加都是"能跑但更差"的错误 |
+
+四个工厂在构造前检查，不合法就 `*error = UV_EINVAL` 并返回 `nullptr`：`MakeCompressor`
+（`kCompress`）、`MakeCipher`（`kCipher`）、`MakeBase64`（`kOpaque`）、`MakeEncodeFilter`
+（`kSerde`）。**检查在构造期，不是运行期**：错的嵌套是一条死链，越早死越便宜。
+
+`Base64Filter` 特意标成 `kOpaque` 而不是 `kFraming`：文本链路里 `base64(encrypt(...))`
+（把密文塞进行协议、日志、配置文件）是标准做法，若按"帧层必须在最外面"去排队，
+唯一被拒的恰好是这个真实用法。字节转写不改信息、不改威胁模型，就不该有顺序。
+
+自定义过滤器不受影响：`MessageFilter` 的 `stage()` 默认返回 `kOpaque`，`stage_` 由
+**派生类构造函数**传给基类（基类构造期虚调用拿不到派生类的值），老代码不改一行就能编译、
+继续按原样工作。
+
+### 限速与优先级：`uvpp/throttle.h`
+
+`TokenBucket` 是单桶，回答不了"这一组流共用一个预算、但高优要能抢占"这个问题。新模块给出
+两层：`throttle::Limiter`（预算与策略）和 `throttle::RateLimitedStream`（把它接到流上）。
+
+```cpp
+#include <uvpp/throttle.h>
+
+throttle::Options options;
+options.rate_per_second = 8.0 * 1024 * 1024;   // 一个组的总预算
+options.burst = 1.0 * 1024 * 1024;             // 突发额度；0 = 自动（100ms 额度，下限 64 KiB）
+options.share = {0.70, 0.25, 0.05};            // 高 / 普通 / 后台 的份额
+options.background_borrows = false;            // 默认禁止后台向上借
+auto limiter = throttle::Limiter::Create(options);
+
+// 单条流：写之前等额度，先付后写
+auto stream = throttle::RateLimitedStream::Create(inner, limiter);
+stream->SetPriority(throttle::Priority::kHigh);
+co_await stream->Write(payload);               // 额度不够就在这里挂起，且可取消
+
+// 组视角：两条流共用一个 limiter 就共用一个预算
+auto stats = limiter->stats();                 // served[3] / waits / waited_ns / borrows / refunds
+```
+
+三条设计选择，都不是可调项：
+
+1. **共享预算必须是同一个对象**，而不是"每条流各限 1 MB/s"。后者在 100 条流时是 100 MB/s，
+   组上限形同虚设；`RateLimitedStream` 只持有 `shared_ptr<Limiter>`，谁挂上去都吃同一份额度。
+2. **借用是单向的**：高优可以吃低优的空闲额度（低优闲着也是浪费），低优不能借高优的——
+   否则"高优"就只是个名字。`background_borrows = true` 是显式放弃这条性质，只有纯后台链路该开。
+3. **先付后写、取消退额度**：额度在真正调用 `inner_->Write*` 之前扣，`WriteV` 按总字节一次扣；
+   等待被取消时 `Refund` 把额度还回去。否则一次取消会变成一次看不见的限速，
+   而 `stats().served` 会记上从未发出去的字节——监控里凭空多出流量是最难查的一类账。
+
+时间一律外部注入（`now_nanos`），所以 `TryTake` / `NanosUntil` / `Refund` 都是纯函数，
+可以完全单测；等待粒度 1 ms（`SleepFor` 的下限，再细也只是抖）。
+
+`TokenBucket` 顺手加了 `Deposit(tokens, now)`：退额度要能"还回去但不超过 burst"，
+`Configure` 是重置语义，做不到这件事。
+
 ## 3.35.0
 
 ### 集群起步：`Router` / `LocalRouter` / `ClusterRouter`（跨节点投递 + `neg_id` 归属）
