@@ -103,6 +103,11 @@ void StreamSetWritePool(HandleCore* core, std::shared_ptr<ByteBufferPool> pool);
 /// Fails every parked drain waiter: the handle is closing and the queue will
 /// never fall on its own. Called from the stream cores' OnClosed().
 void StreamFailDrainWaiters(HandleCore* core) noexcept;
+
+/// Fails a parked read with UV_EOF: libuv stops reading when the handle closes
+/// but never calls the read callback, so without this a coroutine parked in
+/// `Read()` would hang until the loop itself stopped. Called from OnClosed().
+void StreamFailReadWaiters(HandleCore* core) noexcept;
 /// Hands |data| to the kernel if it has room right now, without queueing.
 int StreamTryWrite(HandleCore* core, uv_stream_t* stream, std::string_view data);
 int StreamShutdown(HandleCore* core, uv_stream_t* stream, std::function<void(int)> done);

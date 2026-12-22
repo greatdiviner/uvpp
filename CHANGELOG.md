@@ -2,6 +2,93 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.28.0
+
+### `signaling::`：一条"不丢、不重、断线能续"的控制通道
+
+`stun::`/`ice::` 解决了"路在哪"，但两端还得先能**说话**：谁是谁、我上一条收到第几条、这条指令是不是刚才那条的重发。
+这件事的形状也是固定的（帧、序号、确认、去重、重连补发、迁移、优雅关停），所以它进库；身份怎么签发、
+资源目录里有什么、P2P 允不允许，都是业务，所以它们只是接口。
+
+```cpp
+// 服务端
+signaling::ServerOptions options;
+options.bind = Endpoint::AnyIpv4(9000);
+options.node = "node-a";
+signaling::ServerDependencies deps;            // clients/routing/auth/ids/service，缺省装内存版
+auto server = signaling::Server::Create(loop, options, deps);
+UVPP_GO(loop, (*server)->Serve());             // 监听 + 每条连接一个 Session
+
+// 客户端
+auto client = signaling::Client::Create(loop, signaling::ClientOptions{.server = ..., .token = ...});
+auto ok = co_await (*client)->Connect();       // allocate（可选）→ hello → hello_ok → 心跳
+co_await (*client)->SendFrame(...);            // 或 Send(Message)、Request(Message, timeout)
+auto pushed = co_await (*client)->Receive();   // 服务端推下来的消息
+```
+
+- **线格式**：`varint(总长) + 20 字节头 + TLV body`。头是
+  `ver|type|flags|reserved`、`seq`、`ack`、`request_id`、`body_len`，全部大端。`body_len` 必须与 varint 总长
+  自洽（`varint == 20 + body_len`），这是刻意的**长度前缀自校验**：一个字节的偏差就是 `UV_EPROTO`，而不是
+  在 TLV 层错位后读出"看起来合理"的垃圾。`max_message_bytes` 默认 64 KiB，超限**在收全之前**就报 `UV_EMSGSIZE`。
+- **`seq`/`ack` 不是重传**。底下是 TCP，重传是它的事；这里的三件事是 ①重连续传的基线 ②去重锚点
+  ③目录增量的位点。服务端方向的 seq 是 **per-`ClientId` 一条流，不是 per-connection**——否则重连后
+  `last_server_seq` 永远对不上，队列会被整条重发或整条丢掉。`hello`/`hello_ok` 都带 `node`：节点变了就
+  把 `last_server_seq` 归零，服务端也照此从队列头补（`SeqAfter` 按环形空间比较，u32 回绕不会算错）。
+- **一份队列两种解释**：`ClientSlot.pending` 在线时是"已分配 seq、未 ack"，离线时就是"待补发"。
+  ack 到达即出队；超 `offline_queue` 丢最旧的**非 control** 条目并计 `offline_dropped`（不静默）；
+  补发时丢弃超 `offline_ttl` 的条目。`after` 会被夹到 `min(last_server_seq, next_seq-1)`，
+  客户端编造"我收到第 1000 条"压不掉整个队列。
+- **去重靠 `request_id`**：线性窗口（默认 256）跨重连存活，命中回 `error{kDuplicate}` 且**不执行副作用**。
+  只对非应答、非心跳/ack/resume/bye 的消息生效。
+- **出帧单写者**：所有出帧走一个 `Channel<Outgoing>` + `RunWriter` 协程，保证"seq 顺序 == 线序"且不会半帧
+  交错；队列满（对端不读）直接关连接——等它只会拖垮整个节点。
+- **关停是"让连接体面地走"**：`Shutdown()` 先给每个会话发 `bye{kShutdown}`，再逐个等它把 bye 刷上线并自己
+  关连接（`WaitClosed`），宽限期剩下的才交给 `StreamServer` 强制关闭；`Close()` 才是立刻掐断。
+  会话侧的读循环退出后，写循环有一个「宽限期排空」窗口，对端彻底不读也不会把会话永久钉住。
+- **迁移**：`Migrate(client, "host:port")` 先发 `policy{reconnect_to}`（可靠的 control）再发
+  `bye{kMigrate, detail=target}`；客户端 `migration_target()` 拿到跳板，用同一个 `ClientId` 连新节点，
+  新节点看到 `hello.node` 变了就重新对齐 seq。
+- **业务错误不是传输错误**：`Status`（1001 客户端未知、1002 票据被拒、4001 重复、4003 未握手、4004 需要
+  重新对齐…）走 `error` 消息且**连接不断**；`ByeReason`（正常/关停/迁移/被踢/协议错/空闲超时）才是"这条
+  连接结束的原因"，两者分开，各有 `ToString`。
+- **五个接口就是全部扩展点**：`ClientStore`（身份）、`RoutingStore`（谁在哪个节点，TTL 自带过期）、
+  `AuthVerifier`（没有默认实现——缺了它就是 `UV_ENOTSUP`，绝不放行匿名）、`IdGenerator`（雪花：41 位毫秒 +
+  10 位节点 + 12 位序列，时钟回拨沿用上一毫秒、序列用满就等到时钟追上，绝不倒退）、`TicketSigner`
+  （`HmacTicketSigner`：`base64url(payload).base64url(HMAC-SHA256)`，`kid` 支持换钥，`CRYPTO_memcmp` 比对）。
+  内存实现在头里，单机与测试开箱可用。
+
+不在这一版：目录/查询/协商三条业务线（3.29–3.31）、集群运维面、TLS 之外的鉴权框架、多租户计费。
+细节与取舍见 DESIGN §17.36。
+
+### 顺带修掉一个真 bug：本地 `Close()` 不会唤醒停着的 `Read()`
+
+写这一版时发现 `Session` 关不掉：读循环永远停在 `reader.Read()` 里，`sessions_closed` 一直是 0。根因在
+libuv 的语义——`uv_close()` 会让正在读的流**静默停止读取**，但**不会**回调读回调（写、shutdown、connect
+的请求会被以 `UV_ECANCELED` 回调，读不会）。于是"我自己关掉这条连接"之后，停在那次读上的协程就再没有
+任何事件能唤醒它，只能等 loop 整个停掉。
+
+修法是把它变成和 `Drain()` 一样的事件：新增 `detail::StreamFailReadWaiters(core)`，在
+`TcpCore::OnClosed()`/`PipeCore::OnClosed()` 里以 `UV_EOF` 唤醒停着的读；`StreamReadStop()` 顺手把
+`read_callback` 清空（一次 `Read()` 只收一个块，收完就不该再有人被回调）。README 里"`Close()` 会让挂起的
+`Read` 以 `UV_EOF` 返回"这句承诺，从此对真 `TcpStream` 也成立——新增用例
+`stream.read_fails_when_the_stream_closes_underneath_it` 把它钉住。
+
+### 其它
+
+- 修掉一处真 UAF（ASan 报 `heap-use-after-free`，栈顶 `SessionImpl::Finish`）：成员协程 `Run()` 的帧里只
+  保存 `this`，一旦上层 handler 先走掉，读/写循环收尾就会踩到已释放的 impl。现在 `Run()` 的帧自己持一个
+  `shared_ptr<SessionImpl>`，`SessionFactory::Run` 按值收 `Session`。
+- `RunWriter` 改收 `shared_ptr<Channel<Outgoing>>` 而不是裸指针（重连时换队列不再可能悬空），并支持
+  `CancelToken`：关停排空有上限。
+- 写循环的回调不再持 `shared_from_this()`：`Run()` 的帧里已经有 `self` 覆盖整条写循环，写循环再从
+  `std::function` 参数里多持一个强引用，会让 impl 的引用计数在收尾时多减一次（ASan 里表现为 `~Session`
+  上的 `heap-use-after-free`）。**协程帧里用到的对象由帧持有，不要让传出去的回调替它续命。**
+- 监听句柄不再强引用 `ServerImpl`（ASan 泄漏报告里每个 `signaling::Server` 都漏掉整份 impl）：`StreamServer`
+  是 impl 的成员，监听回调又存在 `StreamServer` 里，两个强引用刚好成环。改成接入时 `weak_ptr::lock()`，
+  锁不到就说明服务端已在收尾，直接关掉新连接。
+- 单元测试 442 → 458（新增 `tests/test_signaling.cc` 15 条 + `stream` 组 1 条回归用例）。三个构型全绿：
+  主构型 458、无 zlib 439、ASan+UBSan 451（**含泄漏检查**，`detect_leaks=1`）。
+
 ## 3.27.0
 
 ### `ice::`：从"有一堆候选"到"有一条已验证的路"

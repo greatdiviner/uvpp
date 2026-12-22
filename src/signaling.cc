@@ -1,0 +1,2456 @@
+// uvpp - signaling: wire format, sessions, server, client.
+//
+// SPDX-License-Identifier: MIT
+#include <uvpp/signaling.h>
+
+#include <uvpp/cancel.h>
+#include <uvpp/clock.h>
+#include <uvpp/codec.h>
+#include <uvpp/coro_io.h>
+#include <uvpp/dialer.h>
+#include <uvpp/go.h>
+#include <uvpp/random.h>
+#include <uvpp/stream_server.h>
+#include <uvpp/tcp.h>
+#include <uvpp/util.h>
+
+#include <algorithm>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <set>
+#include <thread>
+#include <tuple>
+
+#if defined(UVPP_HAS_CRYPTO)
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#endif
+
+namespace uvpp {
+namespace signaling {
+namespace {
+
+// ---------------------------------------------------------------------------
+// 小工具
+// ---------------------------------------------------------------------------
+
+void PutU32(std::string& out, std::uint32_t value) {
+  out.push_back(static_cast<char>((value >> 24) & 0xff));
+  out.push_back(static_cast<char>((value >> 16) & 0xff));
+  out.push_back(static_cast<char>((value >> 8) & 0xff));
+  out.push_back(static_cast<char>(value & 0xff));
+}
+
+std::uint32_t GetU32(std::string_view in) {
+  return (static_cast<std::uint32_t>(static_cast<std::uint8_t>(in[0])) << 24) |
+         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(in[1])) << 16) |
+         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(in[2])) << 8) |
+         static_cast<std::uint32_t>(static_cast<std::uint8_t>(in[3]));
+}
+
+/// seq 对比必须按「环形空间」比：u32 会回绕，`a > b` 在回绕点上是错的。
+/// 差值的符号位就是答案（两个 seq 的差距永远远小于 2^31）。
+bool SeqAfter(std::uint32_t a, std::uint32_t b) {
+  return static_cast<std::int32_t>(a - b) > 0;
+}
+
+std::uint32_t NowMs() {
+  return static_cast<std::uint32_t>(uvpp::MonotonicNanos() / 1'000'000ull);
+}
+
+std::int64_t NowUnix() {
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+/// TLV 数字字段：缺省给 fallback，但**格式坏了要报错**。
+/// `Map::GetUint(tag, fallback)` 会把「格式坏了」也吞成 fallback，解码侧
+/// 用它会悄悄接受畸形报文，所以这里显式区分两种情况。
+Result<std::uint64_t> UintField(const tlv::Map& map, std::uint32_t tag, std::uint64_t fallback) {
+  auto value = map.GetUint(tag);
+  if (value) {
+    return *value;
+  }
+  if (IsError(value, UV_ENOENT)) {
+    return fallback;
+  }
+  return Error(value.error());
+}
+
+std::string StringField(const tlv::Map& map, std::uint32_t tag, std::string fallback = {}) {
+  auto value = map.GetBytes(tag);
+  if (!value) {
+    return fallback;
+  }
+  return std::string(*value);
+}
+
+std::vector<std::string> ListField(const tlv::Map& map, std::uint32_t tag) {
+  std::vector<std::string> out;
+  for (const tlv::Field& field : map.fields()) {
+    if (field.tag == tag) {
+      out.emplace_back(field.value);
+    }
+  }
+  return out;
+}
+
+std::uint8_t CapsBits(const Caps& caps) {
+  std::uint8_t bits = 0;
+  if (caps.fec) {
+    bits |= 0x01;
+  }
+  if (caps.push) {
+    bits |= 0x02;
+  }
+  return bits;
+}
+
+Caps CapsFromBits(std::uint64_t bits) {
+  Caps caps;
+  caps.fec = (bits & 0x01) != 0;
+  caps.push = (bits & 0x02) != 0;
+  return caps;
+}
+
+void WriteEndpointList(tlv::Writer* writer, std::uint32_t tag,
+                       const std::vector<Endpoint>& endpoints) {
+  for (const Endpoint& endpoint : endpoints) {
+    if (endpoint.valid()) {
+      writer->WriteString(tag, endpoint.ToString());
+    }
+  }
+}
+
+std::vector<Endpoint> ReadEndpointList(const tlv::Map& map, std::uint32_t tag) {
+  std::vector<Endpoint> out;
+  for (const tlv::Field& field : map.fields()) {
+    if (field.tag != tag) {
+      continue;
+    }
+    Endpoint endpoint = Endpoint::FromString(std::string(field.value).c_str());
+    if (endpoint.valid()) {
+      out.push_back(endpoint);
+    }
+  }
+  return out;
+}
+
+Result<ClientId> ReadClientId(const tlv::Map& map, std::uint32_t tag) {
+  auto value = map.GetBytes(tag);
+  if (!value) {
+    if (IsError(value, UV_ENOENT)) {
+      return ClientId{};
+    }
+    return Error(value.error());
+  }
+  if (value->size() != 8) {
+    return Error(UV_EPROTO);
+  }
+  ClientId id;
+  std::memcpy(id.bytes.data(), value->data(), 8);
+  return id;
+}
+
+Result<SessionId> ReadSessionId(const tlv::Map& map, std::uint32_t tag) {
+  auto value = map.GetBytes(tag);
+  if (!value) {
+    if (IsError(value, UV_ENOENT)) {
+      return SessionId{};
+    }
+    return Error(value.error());
+  }
+  if (value->size() != 16) {
+    return Error(UV_EPROTO);
+  }
+  SessionId id;
+  std::memcpy(id.bytes.data(), value->data(), 16);
+  return id;
+}
+
+MessageType TypeOf(const Message& message) {
+  return std::visit(
+      [](const auto& value) -> MessageType {
+        using T = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<T, Hello>) {
+          return MessageType::kHello;
+        } else if constexpr (std::is_same_v<T, HelloOk>) {
+          return MessageType::kHelloOk;
+        } else if constexpr (std::is_same_v<T, AllocateClientId>) {
+          return MessageType::kAllocateClientId;
+        } else if constexpr (std::is_same_v<T, Heartbeat>) {
+          return MessageType::kHeartbeat;
+        } else if constexpr (std::is_same_v<T, Ack>) {
+          return MessageType::kAck;
+        } else if constexpr (std::is_same_v<T, Resume>) {
+          return MessageType::kResume;
+        } else if constexpr (std::is_same_v<T, Bye>) {
+          return MessageType::kBye;
+        } else if constexpr (std::is_same_v<T, ErrorReply>) {
+          return MessageType::kError;
+        } else {
+          return value.type;
+        }
+      },
+      message);
+}
+
+/// 队列里的一条：帧 + 入队时间（TTL 用）。
+struct Queued {
+  Envelope envelope;
+  std::chrono::steady_clock::time_point at;
+};
+
+/// 写循环的一条：编码好的帧 + 「写完就关」。
+struct Outgoing {
+  Envelope envelope;
+  bool close_after = false;
+};
+
+/// 单写者：所有出帧都经过它，所以 seq 顺序 == 线序，也不会出现两个协程
+/// 同时写同一个 socket 的半帧交错。
+Task<void> RunWriter(std::shared_ptr<Stream> stream, std::shared_ptr<Channel<Outgoing>> out,
+                     std::function<void(std::size_t)> on_written = {}, CancelToken token = {}) {
+  for (;;) {
+    auto next = co_await out->Recv(token);
+    if (!next) {
+      break;  // UV_EOF（队列关了）或取消
+    }
+    std::string bytes;
+    EncodeFrame(next->envelope, &bytes);
+    auto written = co_await stream->Write(bytes, token);
+    if (!written) {
+      break;
+    }
+    if (on_written) {
+      on_written(bytes.size());
+    }
+    if (next->close_after) {
+      co_await stream->Shutdown();
+      stream->Close();
+      break;
+    }
+  }
+  out->Close();
+}
+
+/// 关停看门狗：读循环退出后最多再给写循环 |grace| 把剩下的帧刷出去。
+/// 对端彻底不读时 `Write` 会一直等可写，不设上限就会把会话永久钉在那里。
+Task<void> DrainWatchdog(std::shared_ptr<std::atomic<bool>> done,
+                         std::shared_ptr<CancelSource> drain, std::chrono::milliseconds grace,
+                         CancelToken token) {
+  co_await SleepFor(grace, std::move(token));
+  if (!done->load()) {
+    drain->Cancel();
+  }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// ClientId / SessionId
+// ---------------------------------------------------------------------------
+
+std::uint64_t ClientId::value() const noexcept {
+  std::uint64_t out = 0;
+  for (std::uint8_t byte : bytes) {
+    out = (out << 8) | byte;
+  }
+  return out;
+}
+
+ClientId ClientId::FromUint64(std::uint64_t value) noexcept {
+  ClientId id;
+  for (std::size_t i = 0; i < 8; ++i) {
+    id.bytes[7 - i] = static_cast<std::uint8_t>((value >> (8 * i)) & 0xff);
+  }
+  return id;
+}
+
+std::string ClientId::ToString() const {
+  std::string out;
+  HexEncode(&out, bytes);
+  return out;
+}
+
+Result<ClientId> ClientId::FromString(std::string_view text) {
+  if (text.size() != 16) {
+    return Error(UV_EINVAL);
+  }
+  std::vector<std::uint8_t> raw;
+  int rc = HexDecode(&raw, text);
+  if (rc < 0 || raw.size() != 8) {
+    return Error(UV_EINVAL);
+  }
+  ClientId id;
+  std::memcpy(id.bytes.data(), raw.data(), 8);
+  return id;
+}
+
+std::string SessionId::ToString() const {
+  std::string out;
+  HexEncode(&out, bytes);
+  return out;
+}
+
+Result<SessionId> SessionId::FromString(std::string_view text) {
+  if (text.size() != 32) {
+    return Error(UV_EINVAL);
+  }
+  std::vector<std::uint8_t> raw;
+  int rc = HexDecode(&raw, text);
+  if (rc < 0 || raw.size() != 16) {
+    return Error(UV_EINVAL);
+  }
+  SessionId id;
+  std::memcpy(id.bytes.data(), raw.data(), 16);
+  return id;
+}
+
+// ---------------------------------------------------------------------------
+// 枚举名
+// ---------------------------------------------------------------------------
+
+const char* ToString(Status status) noexcept {
+  switch (status) {
+    case Status::kOk:
+      return "ok";
+    case Status::kClientUnknown:
+      return "client_unknown";
+    case Status::kTokenRejected:
+      return "token_rejected";
+    case Status::kResourceNotFound:
+      return "resource_not_found";
+    case Status::kNoReplica:
+      return "no_replica";
+    case Status::kP2pDenied:
+      return "p2p_denied";
+    case Status::kPeerOffline:
+      return "peer_offline";
+    case Status::kCancelled:
+      return "cancelled";
+    case Status::kDuplicate:
+      return "duplicate";
+    case Status::kTimeout:
+      return "timeout";
+    case Status::kNotReady:
+      return "not_ready";
+    case Status::kResyncRequired:
+      return "resync_required";
+    case Status::kVersionUnsupported:
+      return "version_unsupported";
+    case Status::kQuotaExceeded:
+      return "quota_exceeded";
+    case Status::kUnsupported:
+      return "unsupported";
+  }
+  return "unknown";
+}
+
+const char* ToString(ByeReason reason) noexcept {
+  switch (reason) {
+    case ByeReason::kNormal:
+      return "normal";
+    case ByeReason::kShutdown:
+      return "shutdown";
+    case ByeReason::kMigrate:
+      return "migrate";
+    case ByeReason::kKicked:
+      return "kicked";
+    case ByeReason::kProtocolError:
+      return "protocol_error";
+    case ByeReason::kIdleTimeout:
+      return "idle_timeout";
+  }
+  return "unknown";
+}
+
+const char* ToString(MessageType type) noexcept {
+  switch (type) {
+    case MessageType::kHello:
+      return "hello";
+    case MessageType::kHelloOk:
+      return "hello_ok";
+    case MessageType::kAllocateClientId:
+      return "allocate_client_id";
+    case MessageType::kHeartbeat:
+      return "heartbeat";
+    case MessageType::kAck:
+      return "ack";
+    case MessageType::kResume:
+      return "resume";
+    case MessageType::kCatalogDelta:
+      return "catalog_delta";
+    case MessageType::kCatalogSnapshot:
+      return "catalog_snapshot";
+    case MessageType::kCatalogStatus:
+      return "catalog_status";
+    case MessageType::kQuery:
+      return "query";
+    case MessageType::kOffers:
+      return "offers";
+    case MessageType::kNegotiate:
+      return "negotiate";
+    case MessageType::kNegotiateAnswer:
+      return "negotiate_answer";
+    case MessageType::kNegotiateCancel:
+      return "negotiate_cancel";
+    case MessageType::kPolicy:
+      return "policy";
+    case MessageType::kStats:
+      return "stats";
+    case MessageType::kNotify:
+      return "notify";
+    case MessageType::kBye:
+      return "bye";
+    case MessageType::kError:
+      return "error";
+  }
+  return "unknown";
+}
+
+bool IsKnownMessageType(MessageType type) noexcept {
+  switch (type) {
+    case MessageType::kHello:
+    case MessageType::kHelloOk:
+    case MessageType::kAllocateClientId:
+    case MessageType::kHeartbeat:
+    case MessageType::kAck:
+    case MessageType::kResume:
+    case MessageType::kCatalogDelta:
+    case MessageType::kCatalogSnapshot:
+    case MessageType::kCatalogStatus:
+    case MessageType::kQuery:
+    case MessageType::kOffers:
+    case MessageType::kNegotiate:
+    case MessageType::kNegotiateAnswer:
+    case MessageType::kNegotiateCancel:
+    case MessageType::kPolicy:
+    case MessageType::kStats:
+    case MessageType::kNotify:
+    case MessageType::kBye:
+    case MessageType::kError:
+      return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// 帧
+// ---------------------------------------------------------------------------
+
+Result<tlv::Map> Envelope::Fields(tlv::Limits limits) const {
+  return tlv::Map::Parse(body, limits, /*allow_repeated=*/true);
+}
+
+void EncodeFrame(const Envelope& envelope, std::string* out) {
+  const std::size_t total = kHeaderBytes + envelope.body.size();
+  codec::AppendVarint(*out, total);
+  out->push_back(static_cast<char>(envelope.version));
+  out->push_back(static_cast<char>(static_cast<std::uint8_t>(envelope.type)));
+  out->push_back(static_cast<char>(envelope.flags));
+  out->push_back(0);  // reserved，必须为 0（留给未来的「压缩」「加密」位）
+  PutU32(*out, envelope.seq);
+  PutU32(*out, envelope.ack);
+  PutU32(*out, envelope.request_id);
+  PutU32(*out, static_cast<std::uint32_t>(envelope.body.size()));
+  out->append(envelope.body);
+}
+
+Result<std::size_t> DecodeFrame(std::string_view in, Envelope* out, std::size_t max_message_bytes) {
+  std::size_t pos = 0;
+  std::uint64_t total = 0;
+  int shift = 0;
+  for (;;) {
+    if (pos >= in.size()) {
+      return Error(UV_EAGAIN);
+    }
+    const std::uint8_t byte = static_cast<std::uint8_t>(in[pos++]);
+    total |= static_cast<std::uint64_t>(byte & 0x7f) << shift;
+    if ((byte & 0x80) == 0) {
+      break;
+    }
+    shift += 7;
+    if (shift >= 64) {
+      return Error(UV_EPROTO);  // 长度前缀本身就不可能合法
+    }
+  }
+  if (total > max_message_bytes) {
+    // 还没收全就已经知道超限：立刻报，不等对端把剩下的发完。
+    return Error(UV_EMSGSIZE);
+  }
+  if (total < kHeaderBytes) {
+    return Error(UV_EPROTO);
+  }
+  if (in.size() < pos + total) {
+    return Error(UV_EAGAIN);
+  }
+  const std::string_view header = in.substr(pos, kHeaderBytes);
+  Envelope envelope;
+  envelope.version = static_cast<std::uint8_t>(header[0]);
+  envelope.type = static_cast<MessageType>(static_cast<std::uint8_t>(header[1]));
+  envelope.flags = static_cast<std::uint8_t>(header[2]);
+  envelope.seq = GetU32(header.substr(4));
+  envelope.ack = GetU32(header.substr(8));
+  envelope.request_id = GetU32(header.substr(12));
+  const std::uint32_t body_bytes = GetU32(header.substr(16));
+  if (static_cast<std::uint64_t>(body_bytes) + kHeaderBytes != total) {
+    return Error(UV_EPROTO);
+  }
+  envelope.body.assign(in.substr(pos + kHeaderBytes, body_bytes));
+  *out = std::move(envelope);
+  return pos + total;
+}
+
+Task<Result<Envelope>> FrameReader::Read(Stream& stream, CancelToken token) {
+  for (;;) {
+    if (!pending_.empty()) {
+      Envelope envelope;
+      auto used = DecodeFrame(pending_, &envelope, max_message_bytes_);
+      if (used) {
+        pending_.erase(0, *used);
+        co_return envelope;
+      }
+      if (!IsError(used, UV_EAGAIN)) {
+        co_return Error(used.error());
+      }
+    }
+    auto chunk = co_await stream.Read(token);
+    if (!chunk) {
+      co_return Error(chunk.error());
+    }
+    if (chunk->empty()) {
+      continue;
+    }
+    pending_.append(*chunk);
+  }
+}
+
+void FrameReader::Reset() { pending_.clear(); }
+
+// ---------------------------------------------------------------------------
+// 消息编解码
+// ---------------------------------------------------------------------------
+
+std::uint8_t DefaultFlags(MessageType type) noexcept {
+  switch (type) {
+    case MessageType::kHello:
+    case MessageType::kHelloOk:
+    case MessageType::kAllocateClientId:
+    case MessageType::kHeartbeat:
+    case MessageType::kAck:
+    case MessageType::kResume:
+    case MessageType::kBye:
+    case MessageType::kError:
+      return flags::kControl;
+    case MessageType::kPolicy:
+      // 策略必须能追上离线的客户端，所以既要可靠也是 control（不占数据配额）。
+      return static_cast<std::uint8_t>(flags::kControl | flags::kReliable);
+    default:
+      return flags::kReliable;
+  }
+}
+
+Envelope MakeEnvelope(const Message& message) {
+  Envelope envelope;
+  envelope.type = TypeOf(message);
+  // 未建模的类型：body 本来就是一整块不透明的 TLV，原样带走。
+  // 绝不能过 tlv::Writer —— 它写的是 field，会把「已经是 body」的字节再包一层。
+  if (const auto* unknown = std::get_if<Unknown>(&message)) {
+    envelope.flags = DefaultFlags(envelope.type);
+    envelope.body = unknown->body;
+    return envelope;
+  }
+  envelope.flags = DefaultFlags(envelope.type);
+  tlv::Writer writer(&envelope.body);
+
+  std::visit(
+      [&writer](const auto& value) {
+        using T = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<T, Hello>) {
+          if (value.client_id.valid()) {
+            writer.WriteBytes(tags::kClientId,
+                              std::string_view(reinterpret_cast<const char*>(value.client_id.bytes.data()), 8));
+          }
+          if (value.session_hint.valid()) {
+            writer.WriteBytes(tags::kSessionId,
+                              std::string_view(reinterpret_cast<const char*>(value.session_hint.bytes.data()), 16));
+          }
+          writer.WriteString(tags::kToken, value.token);
+          writer.WriteString(tags::kDeviceHint, value.device_hint);
+          for (const std::string& label : value.labels) {
+            writer.WriteString(tags::kLabel, label);
+          }
+          writer.WriteUint(tags::kCaps, CapsBits(value.caps));
+          if (value.caps.max_p2p != 0) {
+            writer.WriteUint(tags::kMaxP2p, value.caps.max_p2p);
+          }
+          writer.WriteUint(tags::kLastServerSeq, value.last_server_seq);
+          writer.WriteUint(tags::kNetType, value.net.type);
+          writer.WriteUint(tags::kRttUs, value.net.rtt_us);
+          writer.WriteUint(tags::kJitterUs, value.net.jitter_us);
+          if (!value.node.empty()) {
+            writer.WriteString(tags::kNode, value.node);
+          }
+        } else if constexpr (std::is_same_v<T, HelloOk>) {
+          writer.WriteBytes(tags::kSessionId,
+                            std::string_view(reinterpret_cast<const char*>(value.session_id.bytes.data()), 16));
+          writer.WriteBytes(tags::kClientId,
+                            std::string_view(reinterpret_cast<const char*>(value.client_id.bytes.data()), 8));
+          writer.WriteUint(tags::kHeartbeatMs, value.heartbeat_ms);
+          writer.WriteUint(tags::kMaxMessageBytes, value.max_message_bytes);
+          WriteEndpointList(&writer, tags::kStun, value.stun);
+          WriteEndpointList(&writer, tags::kTurn, value.turn);
+          if (!value.policy.empty()) {
+            writer.WriteBytes(tags::kPolicy, value.policy);
+          }
+          writer.WriteUint(tags::kCaps, CapsBits(value.caps));
+          writer.WriteUint(tags::kMaxP2p, value.caps.max_p2p);
+          writer.WriteUint(tags::kBlockBytes, value.caps.block_bytes);
+          if (!value.node.empty()) {
+            writer.WriteString(tags::kNode, value.node);
+          }
+          writer.WriteUint(tags::kServerSeq, value.server_seq);
+        } else if constexpr (std::is_same_v<T, AllocateClientId>) {
+          if (value.client_id.valid()) {
+            writer.WriteBytes(tags::kClientId,
+                              std::string_view(reinterpret_cast<const char*>(value.client_id.bytes.data()), 8));
+          }
+          writer.WriteString(tags::kToken, value.token);
+          writer.WriteString(tags::kDeviceHint, value.device_hint);
+          for (const std::string& label : value.labels) {
+            writer.WriteString(tags::kLabel, label);
+          }
+        } else if constexpr (std::is_same_v<T, Heartbeat>) {
+          writer.WriteUint(tags::kRttUs, value.rtt_us);
+          writer.WriteUint(tags::kJitterUs, value.jitter_us);
+          writer.WriteUint(tags::kLoadUpBps, value.load_up_bps);
+          writer.WriteUint(tags::kP2pCount, value.p2p_count);
+          writer.WriteUint(tags::kTs, value.ts);
+        } else if constexpr (std::is_same_v<T, Ack>) {
+          writer.WriteUint(tags::kServerSeq, value.seq);
+        } else if constexpr (std::is_same_v<T, Resume>) {
+          writer.WriteUint(tags::kLastServerSeq, value.last_server_seq);
+        } else if constexpr (std::is_same_v<T, Bye>) {
+          writer.WriteUint(tags::kReason, static_cast<std::uint64_t>(value.reason));
+          if (!value.detail.empty()) {
+            writer.WriteString(tags::kDetail, value.detail);
+          }
+        } else if constexpr (std::is_same_v<T, ErrorReply>) {
+          writer.WriteUint(tags::kStatus, static_cast<std::uint64_t>(value.status));
+          if (!value.detail.empty()) {
+            writer.WriteString(tags::kDetail, value.detail);
+          }
+        } else {
+          writer.WriteRaw(value.body);
+        }
+      },
+      message);
+
+  if (envelope.type == MessageType::kAck) {
+    envelope.ack = std::get<Ack>(message).seq;
+  }
+  return envelope;
+}
+
+Result<Message> ParseMessage(const Envelope& envelope) {
+  const tlv::Limits limits;
+  auto parsed = envelope.Fields(limits);
+  if (!parsed) {
+    return Error(parsed.error());
+  }
+  const tlv::Map& map = *parsed;
+
+  switch (envelope.type) {
+    case MessageType::kHello: {
+      Hello hello;
+      auto client = ReadClientId(map, tags::kClientId);
+      if (!client) {
+        return Error(client.error());
+      }
+      hello.client_id = *client;
+      auto session = ReadSessionId(map, tags::kSessionId);
+      if (!session) {
+        return Error(session.error());
+      }
+      hello.session_hint = *session;
+      hello.token = StringField(map, tags::kToken);
+      hello.device_hint = StringField(map, tags::kDeviceHint);
+      hello.labels = ListField(map, tags::kLabel);
+      auto caps = UintField(map, tags::kCaps, 0);
+      if (!caps) {
+        return Error(caps.error());
+      }
+      hello.caps = CapsFromBits(*caps);
+      auto max_p2p = UintField(map, tags::kMaxP2p, 0);
+      if (!max_p2p) {
+        return Error(UV_EPROTO);
+      }
+      hello.caps.max_p2p = static_cast<std::uint32_t>(*max_p2p);
+      auto last = UintField(map, tags::kLastServerSeq, 0);
+      if (!last) {
+        return Error(last.error());
+      }
+      hello.last_server_seq = static_cast<std::uint32_t>(*last);
+      auto net_type = UintField(map, tags::kNetType, 0);
+      auto rtt = UintField(map, tags::kRttUs, 0);
+      auto jitter = UintField(map, tags::kJitterUs, 0);
+      if (!net_type || !rtt || !jitter) {
+        return Error(UV_EPROTO);
+      }
+      hello.net.type = static_cast<std::uint32_t>(*net_type);
+      hello.net.rtt_us = static_cast<std::uint32_t>(*rtt);
+      hello.net.jitter_us = static_cast<std::uint32_t>(*jitter);
+      hello.node = StringField(map, tags::kNode);
+      return Message{std::move(hello)};
+    }
+    case MessageType::kHelloOk: {
+      HelloOk ok;
+      auto session = ReadSessionId(map, tags::kSessionId);
+      if (!session) {
+        return Error(session.error());
+      }
+      ok.session_id = *session;
+      auto client = ReadClientId(map, tags::kClientId);
+      if (!client) {
+        return Error(client.error());
+      }
+      ok.client_id = *client;
+      auto heartbeat = UintField(map, tags::kHeartbeatMs, 0);
+      auto max_bytes = UintField(map, tags::kMaxMessageBytes, 0);
+      if (!heartbeat || !max_bytes) {
+        return Error(UV_EPROTO);
+      }
+      ok.heartbeat_ms = static_cast<std::uint32_t>(*heartbeat);
+      ok.max_message_bytes = static_cast<std::uint32_t>(*max_bytes);
+      ok.stun = ReadEndpointList(map, tags::kStun);
+      ok.turn = ReadEndpointList(map, tags::kTurn);
+      ok.policy = StringField(map, tags::kPolicy);
+      auto caps = UintField(map, tags::kCaps, 0);
+      if (!caps) {
+        return Error(caps.error());
+      }
+      ok.caps = CapsFromBits(*caps);
+      auto max_p2p = UintField(map, tags::kMaxP2p, 0);
+      auto block_bytes = UintField(map, tags::kBlockBytes, 0);
+      if (!max_p2p || !block_bytes) {
+        return Error(UV_EPROTO);
+      }
+      ok.caps.max_p2p = static_cast<std::uint32_t>(*max_p2p);
+      ok.caps.block_bytes = static_cast<std::uint32_t>(*block_bytes);
+      ok.node = StringField(map, tags::kNode);
+      auto server_seq = UintField(map, tags::kServerSeq, 0);
+      if (!server_seq) {
+        return Error(server_seq.error());
+      }
+      ok.server_seq = static_cast<std::uint32_t>(*server_seq);
+      return Message{std::move(ok)};
+    }
+    case MessageType::kAllocateClientId: {
+      AllocateClientId allocate;
+      auto client = ReadClientId(map, tags::kClientId);
+      if (!client) {
+        return Error(client.error());
+      }
+      allocate.client_id = *client;
+      allocate.token = StringField(map, tags::kToken);
+      allocate.device_hint = StringField(map, tags::kDeviceHint);
+      allocate.labels = ListField(map, tags::kLabel);
+      return Message{std::move(allocate)};
+    }
+    case MessageType::kHeartbeat: {
+      Heartbeat heartbeat;
+      auto rtt = UintField(map, tags::kRttUs, 0);
+      auto jitter = UintField(map, tags::kJitterUs, 0);
+      auto load = UintField(map, tags::kLoadUpBps, 0);
+      auto count = UintField(map, tags::kP2pCount, 0);
+      auto ts = UintField(map, tags::kTs, 0);
+      if (!rtt || !jitter || !load || !count || !ts) {
+        return Error(UV_EPROTO);
+      }
+      heartbeat.rtt_us = static_cast<std::uint32_t>(*rtt);
+      heartbeat.jitter_us = static_cast<std::uint32_t>(*jitter);
+      heartbeat.load_up_bps = static_cast<std::uint32_t>(*load);
+      heartbeat.p2p_count = static_cast<std::uint32_t>(*count);
+      heartbeat.ts = *ts;
+      return Message{heartbeat};
+    }
+    case MessageType::kAck: {
+      Ack ack;
+      ack.seq = envelope.ack;
+      return Message{ack};
+    }
+    case MessageType::kResume: {
+      Resume resume;
+      auto last = UintField(map, tags::kLastServerSeq, 0);
+      if (!last) {
+        return Error(last.error());
+      }
+      resume.last_server_seq = static_cast<std::uint32_t>(*last);
+      return Message{resume};
+    }
+    case MessageType::kBye: {
+      Bye bye;
+      auto reason = UintField(map, tags::kReason, 0);
+      if (!reason) {
+        return Error(reason.error());
+      }
+      bye.reason = static_cast<ByeReason>(static_cast<std::uint16_t>(*reason));
+      bye.detail = StringField(map, tags::kDetail);
+      return Message{bye};
+    }
+    case MessageType::kError: {
+      ErrorReply error;
+      auto status = UintField(map, tags::kStatus, 0);
+      if (!status) {
+        return Error(status.error());
+      }
+      error.status = static_cast<Status>(static_cast<std::uint16_t>(*status));
+      error.detail = StringField(map, tags::kDetail);
+      return Message{error};
+    }
+    default:
+      break;
+  }
+  Unknown unknown;
+  unknown.type = envelope.type;
+  unknown.body = envelope.body;
+  return Message{std::move(unknown)};
+}
+
+
+// ---------------------------------------------------------------------------
+// 存储的参考实现
+// ---------------------------------------------------------------------------
+
+Task<Result<ClientRecord>> MemoryClientStore::FindByDevice(const UserId& user,
+                                                           std::string_view device_hint) {
+  if (device_hint.empty()) {
+    co_return Error(UV_ENOENT);
+  }
+  for (const auto& [id, record] : records_) {
+    if (record.user == user && record.device_hint == device_hint) {
+      co_return record;
+    }
+  }
+  co_return Error(UV_ENOENT);
+}
+
+Task<Result<ClientRecord>> MemoryClientStore::Find(const ClientId& id) {
+  auto it = records_.find(id);
+  if (it == records_.end()) {
+    co_return Error(UV_ENOENT);
+  }
+  co_return it->second;
+}
+
+Task<Result<void>> MemoryClientStore::Insert(const ClientRecord& record) {
+  auto inserted = records_.emplace(record.id, record);
+  if (!inserted.second) {
+    co_return Error(UV_EEXIST);
+  }
+  co_return Result<void>{};
+}
+
+Task<Result<void>> MemoryClientStore::SetState(const ClientId& id, ClientState state) {
+  auto it = records_.find(id);
+  if (it == records_.end()) {
+    co_return Error(UV_ENOENT);
+  }
+  it->second.state = state;
+  co_return Result<void>{};
+}
+
+void MemoryRoutingStore::Expire() {
+  const auto now = std::chrono::steady_clock::now();
+  for (auto it = records_.begin(); it != records_.end();) {
+    if (it->second.expires <= now) {
+      it = records_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+Task<Result<void>> MemoryRoutingStore::Upsert(const SessionRecord& record) {
+  Expire();
+  Entry entry;
+  entry.record = record;
+  entry.expires = std::chrono::steady_clock::now() + record.ttl;
+  records_[record.client] = std::move(entry);
+  co_return Result<void>{};
+}
+
+Task<Result<SessionRecord>> MemoryRoutingStore::Lookup(const ClientId& id) {
+  Expire();
+  auto it = records_.find(id);
+  if (it == records_.end()) {
+    co_return Error(UV_ENOENT);
+  }
+  co_return it->second.record;
+}
+
+Task<Result<void>> MemoryRoutingStore::Touch(const ClientId& id, std::chrono::milliseconds ttl) {
+  Expire();
+  auto it = records_.find(id);
+  if (it == records_.end()) {
+    co_return Error(UV_ENOENT);
+  }
+  it->second.record.ttl = ttl;
+  it->second.expires = std::chrono::steady_clock::now() + ttl;
+  co_return Result<void>{};
+}
+
+Task<Result<void>> MemoryRoutingStore::Remove(const SessionId& session) {
+  for (auto it = records_.begin(); it != records_.end();) {
+    if (it->second.record.session == session) {
+      it = records_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  co_return Result<void>{};
+}
+
+// ---------------------------------------------------------------------------
+// 雪花发号
+// ---------------------------------------------------------------------------
+
+SnowflakeIds::SnowflakeIds(std::uint16_t node_id) : node_id_(static_cast<std::uint16_t>(node_id & 0x3ff)) {}
+
+Result<ClientId> SnowflakeIds::Next() {
+  constexpr std::uint32_t kSequenceMask = 0x0fff;  // 12 bit
+  std::int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+  if (now_ms < last_ms_) {
+    // 时钟回拨：绝不倒退发号（倒退还可能撞上已经持久化的 id），沿用上一毫秒
+    // 继续把序列用满，用满就等时钟追上。
+    now_ms = last_ms_;
+  }
+  if (now_ms == last_ms_) {
+    sequence_ = (sequence_ + 1) & kSequenceMask;
+    if (sequence_ == 0) {
+      // 同一毫秒的 4096 个号用完了：等到下一毫秒（时钟回拨时就是等它追上）。
+      while (now_ms <= last_ms_) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::system_clock::now().time_since_epoch())
+                     .count();
+      }
+      last_ms_ = now_ms;
+    }
+  } else {
+    last_ms_ = now_ms;
+    sequence_ = 0;
+  }
+  const std::uint64_t id = (static_cast<std::uint64_t>(last_ms_ & 0x1ffffffffffLL) << 22) |
+                           (static_cast<std::uint64_t>(node_id_) << 12) | sequence_;
+  return ClientId::FromUint64(id);
+}
+
+// ---------------------------------------------------------------------------
+// 票据签名
+// ---------------------------------------------------------------------------
+
+#if defined(UVPP_HAS_CRYPTO)
+namespace {
+
+namespace ticket_tags {
+constexpr std::uint32_t kP2pSession = 0x40;
+constexpr std::uint32_t kIssuer = 0x41;
+constexpr std::uint32_t kPeer = 0x42;
+constexpr std::uint32_t kFileId = 0x43;
+constexpr std::uint32_t kBlockId = 0x44;
+constexpr std::uint32_t kExpires = 0x45;
+constexpr std::uint32_t kExtra = 0x46;
+constexpr std::uint32_t kKeyId = 0x47;
+}  // namespace ticket_tags
+
+std::string HmacSha256(std::string_view key, std::string_view data) {
+  std::string mac(32, '\0');
+  unsigned int length = 0;
+  ::HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()),
+         reinterpret_cast<const unsigned char*>(data.data()), data.size(),
+         reinterpret_cast<unsigned char*>(mac.data()), &length);
+  mac.resize(length);
+  return mac;
+}
+
+std::string Base64Url(std::string_view raw) {
+  std::string out;
+  Base64Encode(&out, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(raw.data()),
+                                                   raw.size()),
+               /*url_safe=*/true, /*padding=*/false);
+  return out;
+}
+
+Result<std::string> FromBase64Url(std::string_view text) {
+  std::vector<std::uint8_t> raw;
+  int rc = Base64Decode(&raw, text);
+  if (rc < 0) {
+    return Error(UV_EPROTO);
+  }
+  return std::string(reinterpret_cast<const char*>(raw.data()), raw.size());
+}
+
+}  // namespace
+
+Result<std::shared_ptr<HmacTicketSigner>> HmacTicketSigner::Create(std::string_view current_key,
+                                                                  std::string_view previous_key) {
+  if (current_key.empty()) {
+    return Error(UV_EINVAL);
+  }
+  return std::shared_ptr<HmacTicketSigner>(
+      new HmacTicketSigner(std::string(current_key), std::string(previous_key)));
+}
+
+HmacTicketSigner::HmacTicketSigner(std::string current, std::string previous)
+    : current_(std::move(current)), previous_(std::move(previous)) {}
+
+Result<std::string> HmacTicketSigner::Sign(const TicketClaims& claims, std::int64_t now_unix) {
+  if (claims.expires_unix <= now_unix) {
+    return Error(UV_EINVAL);
+  }
+  std::string payload;
+  tlv::Writer writer(&payload);
+  writer.WriteBytes(ticket_tags::kP2pSession, claims.p2p_session_id);
+  writer.WriteBytes(ticket_tags::kIssuer,
+                    std::string_view(reinterpret_cast<const char*>(claims.issuer.bytes.data()), 8));
+  writer.WriteBytes(ticket_tags::kPeer,
+                    std::string_view(reinterpret_cast<const char*>(claims.peer.bytes.data()), 8));
+  writer.WriteString(ticket_tags::kFileId, claims.file_id);
+  writer.WriteUint(ticket_tags::kBlockId, claims.block_id);
+  writer.WriteUint(ticket_tags::kExpires, static_cast<std::uint64_t>(claims.expires_unix));
+  if (!claims.extra.empty()) {
+    writer.WriteString(ticket_tags::kExtra, claims.extra);
+  }
+  // kid=1 是当前密钥，0 是上一代：轮换期间两把都能验，新签的只用新的。
+  writer.WriteUint(ticket_tags::kKeyId, 1);
+  if (!writer.ok()) {
+    return Error(UV_EMSGSIZE);
+  }
+  const std::string mac = HmacSha256(current_, payload);
+  return Base64Url(payload) + "." + Base64Url(mac);
+}
+
+Result<TicketClaims> HmacTicketSigner::Verify(std::string_view ticket, std::int64_t now_unix) {
+  const std::size_t dot = ticket.find('.');
+  if (dot == std::string_view::npos) {
+    return Error(UV_EPROTO);
+  }
+  auto payload = FromBase64Url(ticket.substr(0, dot));
+  auto mac = FromBase64Url(ticket.substr(dot + 1));
+  if (!payload || !mac) {
+    return Error(UV_EPROTO);
+  }
+  auto map = tlv::Map::Parse(*payload, tlv::Limits{}, /*allow_repeated=*/true);
+  if (!map) {
+    return Error(UV_EPROTO);
+  }
+  const std::uint64_t kid = map->GetUint(ticket_tags::kKeyId, 1);
+  const std::string* key = kid == 1 ? &current_ : &previous_;
+  if (key->empty()) {
+    return Error(UV_EACCES);
+  }
+  const std::string expected = HmacSha256(*key, *payload);
+  if (expected.size() != mac->size() ||
+      CRYPTO_memcmp(expected.data(), mac->data(), expected.size()) != 0) {
+    return Error(UV_EACCES);
+  }
+  TicketClaims claims;
+  auto session = map->GetBytes(ticket_tags::kP2pSession);
+  auto issuer = map->GetBytes(ticket_tags::kIssuer);
+  auto peer = map->GetBytes(ticket_tags::kPeer);
+  auto expires = map->GetUint(ticket_tags::kExpires);
+  if (!session || session->size() != 16 || !issuer || issuer->size() != 8 || !peer ||
+      peer->size() != 8 || !expires) {
+    return Error(UV_EPROTO);
+  }
+  claims.p2p_session_id = std::string(*session);
+  std::memcpy(claims.issuer.bytes.data(), issuer->data(), 8);
+  std::memcpy(claims.peer.bytes.data(), peer->data(), 8);
+  claims.file_id = StringField(*map, ticket_tags::kFileId);
+  claims.block_id = static_cast<std::uint32_t>(map->GetUint(ticket_tags::kBlockId, 0));
+  claims.expires_unix = static_cast<std::int64_t>(*expires);
+  claims.extra = StringField(*map, ticket_tags::kExtra);
+  if (claims.expires_unix <= now_unix) {
+    return Error(UV_EACCES);
+  }
+  return claims;
+}
+#endif  // UVPP_HAS_CRYPTO
+
+namespace detail {
+
+// ---------------------------------------------------------------------------
+// ServerImpl：监听、路由表、离线队列
+// ---------------------------------------------------------------------------
+
+struct SessionImpl;
+
+struct ServerImpl : public std::enable_shared_from_this<ServerImpl> {
+  /// 每个客户端一份的服务端状态。**跟 ClientId 走，不跟连接走**：seq 连续、
+  /// 未确认的可靠消息、去重窗口都必须跨重连存活，否则「续传」和「去重」不成立。
+  struct ClientSlot {
+    std::uint32_t next_seq = 1;
+    std::uint32_t last_ack = 0;
+    /// 已分配 seq、尚未被 ack 的可靠消息，按 seq 升序。在线时它们是「在途」，
+    /// 离线时它们就是「待补发」——同一份数据，两种解释。
+    std::deque<Queued> pending;
+    std::deque<std::uint32_t> dedupe;
+    std::weak_ptr<Session> live;
+  };
+
+  Loop* loop = nullptr;
+  ServerOptions options;
+  ServerDependencies deps;
+  std::shared_ptr<StreamServer> streams;
+  std::map<ClientId, ClientSlot> slots;
+  ServerStats stats;
+  std::vector<std::weak_ptr<Session>> sessions;
+  bool serving = false;
+
+  ClientSlot& Slot(const ClientId& id) { return slots[id]; }
+
+  /// 入队并守住上限：超了丢最旧的**非 control** 消息（并且是记数丢，不静默）。
+  void Enqueue(ClientSlot& slot, Queued queued) {
+    slot.pending.push_back(std::move(queued));
+    const std::size_t limit = options.offline_queue == 0 ? 1 : options.offline_queue;
+    while (slot.pending.size() > limit) {
+      auto victim = std::find_if(slot.pending.begin(), slot.pending.end(),
+                                 [](const Queued& queued_item) {
+                                   return !queued_item.envelope.control();
+                                 });
+      if (victim == slot.pending.end()) {
+        victim = slot.pending.begin();
+      }
+      slot.pending.erase(victim);
+      ++stats.offline_dropped;
+    }
+  }
+
+  /// 取出 seq 在 |after| 之后、还没过 TTL 的消息（原 seq、原字节）。
+  std::vector<Envelope> TakeReplay(ClientSlot& slot, std::uint32_t after) {
+    std::vector<Envelope> replay;
+    const auto cutoff = std::chrono::steady_clock::now() - options.offline_ttl;
+    for (auto it = slot.pending.begin(); it != slot.pending.end();) {
+      if (it->at < cutoff || !SeqAfter(it->envelope.seq, after)) {
+        it = slot.pending.erase(it);
+        continue;
+      }
+      replay.push_back(it->envelope);
+      ++it;
+    }
+    return replay;
+  }
+
+  std::vector<std::shared_ptr<Session>> LiveSessions() {
+    std::vector<std::shared_ptr<Session>> live;
+    live.reserve(sessions.size());
+    for (auto it = sessions.begin(); it != sessions.end();) {
+      auto session = it->lock();
+      if (!session) {
+        it = sessions.erase(it);
+        continue;
+      }
+      live.push_back(std::move(session));
+      ++it;
+    }
+    return live;
+  }
+
+  Task<void> Handle(std::shared_ptr<Stream> stream);
+};
+
+// ---------------------------------------------------------------------------
+// SessionImpl：一条连接的读循环 + 写循环 + 状态机
+// ---------------------------------------------------------------------------
+
+struct SessionImpl : public std::enable_shared_from_this<SessionImpl> {
+  std::shared_ptr<ServerImpl> server;
+  std::shared_ptr<Stream> stream;
+  std::weak_ptr<Session> owner;
+  FrameReader reader;
+  std::shared_ptr<Channel<Outgoing>> out;
+  CancelSource cancel;
+  std::uint32_t peer_seq = 0;
+  ClientId client_id;
+  SessionId session_id;
+  UserId user;
+  bool ready = false;
+  bool closing = false;
+  std::size_t replayed = 0;
+
+  SessionImpl(std::shared_ptr<ServerImpl> server_in, std::shared_ptr<Stream> stream_in)
+      : server(std::move(server_in)),
+        stream(std::move(stream_in)),
+        reader(server->options.max_message_bytes),
+        out(std::make_shared<Channel<Outgoing>>(64)),
+        cancel(server->loop) {}
+
+  Loop* loop() const noexcept { return server->loop; }
+
+  ServerImpl::ClientSlot* Slot() {
+    if (!client_id.valid()) {
+      return nullptr;
+    }
+    return &server->Slot(client_id);
+  }
+
+  std::uint32_t NextSeq() {
+    if (auto* slot = Slot()) {
+      return slot->next_seq++;
+    }
+    return local_seq_++;
+  }
+
+  std::uint32_t last_ack() const noexcept {
+    if (!client_id.valid()) {
+      return 0;
+    }
+    auto it = server->slots.find(client_id);
+    return it == server->slots.end() ? 0 : it->second.last_ack;
+  }
+
+  std::uint32_t next_seq() const noexcept {
+    if (!client_id.valid()) {
+      return local_seq_;
+    }
+    auto it = server->slots.find(client_id);
+    return it == server->slots.end() ? 1 : it->second.next_seq;
+  }
+
+  // --- 出帧 ---------------------------------------------------------------
+
+  Result<void> PostRaw(Envelope envelope, bool close_after = false) {
+    if (closing) {
+      return Error(UV_EPIPE);
+    }
+    envelope.version = kProtocolVersion;
+    envelope.ack = peer_seq;
+    if (close_after) {
+      closing = true;
+    }
+    auto queued = out->TrySend(Outgoing{std::move(envelope), close_after});
+    if (!queued) {
+      // 队列满 = 对端不读。等它只会拖垮整个节点，所以直接关。
+      stream->Close();
+      closing = true;
+      return queued;
+    }
+    return Result<void>{};
+  }
+
+  Result<void> Post(Envelope envelope, bool close_after = false) {
+    if (closing) {
+      return Error(UV_EPIPE);
+    }
+    envelope.version = kProtocolVersion;
+    envelope.seq = NextSeq();
+    envelope.ack = peer_seq;
+    // 可靠 + 不是应答：进在途表，等 ack 出队，断线时自然成为待补发。
+    if (envelope.reliable() && !envelope.response()) {
+      if (auto* slot = Slot()) {
+        server->Enqueue(*slot, Queued{envelope, std::chrono::steady_clock::now()});
+      }
+    }
+    return PostRaw(std::move(envelope), close_after);
+  }
+
+  Result<void> SendMessage(const Message& message, std::uint8_t flags) {
+    Envelope envelope = MakeEnvelope(message);
+    envelope.flags = flags;
+    return Post(std::move(envelope));
+  }
+
+  void SendError(Status status, std::uint32_t request_id, std::string detail = {}) {
+    ErrorReply error;
+    error.status = status;
+    error.detail = std::move(detail);
+    Envelope envelope = MakeEnvelope(error);
+    envelope.flags = flags::kControl;
+    envelope.request_id = request_id;
+    Post(std::move(envelope));
+  }
+
+  /// 回错误并关连接：握手阶段的致命错误（版本不对、token 不对）都属于这类。
+  void Reject(Status status, std::uint32_t request_id, std::string detail = {}) {
+    ++server->stats.rejected;
+    ErrorReply error;
+    error.status = status;
+    error.detail = std::move(detail);
+    Envelope envelope = MakeEnvelope(error);
+    envelope.flags = flags::kControl;
+    envelope.request_id = request_id;
+    Post(std::move(envelope), /*close_after=*/true);
+  }
+
+  void RequestClose(ByeReason reason, std::string detail = {}) {
+    if (closing) {
+      return;
+    }
+    Bye bye;
+    bye.reason = reason;
+    bye.detail = std::move(detail);
+    Envelope envelope = MakeEnvelope(bye);
+    envelope.flags = flags::kControl;
+    Post(std::move(envelope), /*close_after=*/true);
+  }
+
+  // --- 去重 ---------------------------------------------------------------
+
+  bool SeenRequest(std::uint32_t request_id) {
+    auto* slot = Slot();
+    if (slot == nullptr || request_id == 0) {
+      return false;
+    }
+    const std::size_t window = server->options.dedupe_window;
+    auto found = std::find(slot->dedupe.begin(), slot->dedupe.end(), request_id);
+    if (found != slot->dedupe.end()) {
+      ++server->stats.duplicates;
+      return true;
+    }
+    slot->dedupe.push_back(request_id);
+    while (slot->dedupe.size() > (window == 0 ? 1 : window)) {
+      slot->dedupe.pop_front();
+    }
+    return false;
+  }
+
+  // --- 循环 ---------------------------------------------------------------
+
+  Task<void> Run() {
+    // 帧里必须自己持有一个强引用：`Run` 只保存 `this`，一旦 `Session` 门面
+    // （或者上层 handler）先走掉，读/写循环收尾时就会踩到已经释放的 impl。
+    const std::shared_ptr<SessionImpl> self = shared_from_this();
+    // 写循环是唯一的写者：所有出帧都走 out 队列，seq 顺序 == 线序，也不会有半帧交错。
+    // 读循环决定连接寿命；它退出后关掉队列，写循环把剩下的帧（多半是 bye）刷完再退。
+    auto drain = std::make_shared<CancelSource>(loop());
+    auto drained = std::make_shared<std::atomic<bool>>(false);
+    TaskGroup group(loop());
+    group.Spawn(WriteLoop(drain->Token()));
+    co_await ReadLoop();
+    out->Close();
+    UVPP_GO(loop(), DrainWatchdog(drained, drain, server->options.shutdown_grace, cancel.Token()));
+    co_await group;
+    drained->store(true);
+    drain->Cancel();  // 让还在睡的看门狗立刻收摊
+    Finish();
+  }
+
+  Task<void> WriteLoop(CancelToken token) {
+    // 回调只拿 `this`，不 `shared_from_this()`：`Run()` 的帧里有 `self` 覆盖整条
+    // 写循环（`group` 就是在那个帧里 join 的），所以 `this` 在回调可能被调用的
+    // 一切时刻都有效。反过来，让这个 `std::function` 再持有一个强引用，会让 impl
+    // 的引用计数在写循环收尾时正好多减一次——ASan 报的是 `~Session` 上的
+    // heap-use-after-free：门面还活着，它指向的对象却已经没了。规则：协程帧里用到
+    // 的对象由帧持有，不要让传出去的回调替它续命。
+    co_await RunWriter(
+        stream, out,
+        [this](std::size_t bytes) {
+          server->stats.frames_out++;
+          server->stats.bytes_out += bytes;
+        },
+        std::move(token));
+  }
+
+  Task<void> ReadLoop();
+  Task<void> Dispatch(const Envelope& envelope);
+  Task<void> OnAllocate(const Envelope& envelope);
+  Task<void> OnHello(const Envelope& envelope);
+  Task<void> OnHeartbeat(const Envelope& envelope);
+  void OnAck(const Envelope& envelope);
+  void OnResume(const Envelope& envelope);
+  Task<void> OnService(const Envelope& envelope);
+
+  Task<void> Greet(const Hello& hello, const UserId& user_id, const ClientId& id,
+                   std::uint32_t request_id);
+
+  void Finish();
+
+  /// 等这条会话的连接真的关掉（bye 刷完之后它自己会关）。
+  Task<void> WaitClosed(CancelToken token) { co_await stream->WaitClosed(token); }
+
+  std::uint32_t local_seq_ = 1;
+};
+
+// ---------------------------------------------------------------------------
+// SessionImpl：状态机
+// ---------------------------------------------------------------------------
+
+Task<void> SessionImpl::ReadLoop() {
+  for (;;) {
+    bool timed_out = false;
+    Result<Envelope> frame = Error(UV_EOF);
+    if (server->options.idle_timeout.count() > 0) {
+      Deadline idle(loop(), server->options.idle_timeout, cancel.Token());
+      frame = co_await reader.Read(*stream, idle.Token());
+      timed_out = idle.expired() && !cancel.cancelled();
+    } else {
+      frame = co_await reader.Read(*stream, cancel.Token());
+    }
+    if (!frame) {
+      if (IsError(frame, UV_EOF) || cancel.cancelled()) {
+        break;
+      }
+      if (timed_out) {
+        RequestClose(ByeReason::kIdleTimeout);
+        // 让写循环把 bye 发完：读已经失败，但写还在跑。
+        co_await SleepFor(std::chrono::milliseconds(1));
+        break;
+      }
+      ++server->stats.malformed;
+      // 帧层坏了（长度前缀自相矛盾 / 超限）：不试图继续读，直说再关。
+      RequestClose(ByeReason::kProtocolError);
+      co_await SleepFor(std::chrono::milliseconds(1));
+      break;
+    }
+    ++server->stats.bytes_in;
+    co_await Dispatch(*frame);
+    if (closing) {
+      break;
+    }
+  }
+  co_return;
+}
+
+Task<void> SessionImpl::Dispatch(const Envelope& envelope) {
+  ++server->stats.frames_in;
+  if (envelope.version != kProtocolVersion) {
+    Reject(Status::kVersionUnsupported, envelope.request_id);
+    co_return;
+  }
+  if (SeqAfter(envelope.seq, peer_seq)) {
+    peer_seq = envelope.seq;
+  }
+
+  if (!ready) {
+    if (envelope.type == MessageType::kAllocateClientId) {
+      co_await OnAllocate(envelope);
+      co_return;
+    }
+    if (envelope.type == MessageType::kHello) {
+      co_await OnHello(envelope);
+      co_return;
+    }
+    // 握手之前只有申领和 hello：其他一律 kNotReady（连接留着，客户端可以补上）。
+    SendError(Status::kNotReady, envelope.request_id);
+    co_return;
+  }
+
+  switch (envelope.type) {
+    case MessageType::kHeartbeat:
+      co_await OnHeartbeat(envelope);
+      co_return;
+    case MessageType::kAck:
+      OnAck(envelope);
+      co_return;
+    case MessageType::kResume:
+      OnResume(envelope);
+      co_return;
+    case MessageType::kBye:
+      // 对端主动走：不回头再发一个 bye。
+      closing = true;
+      co_return;
+    case MessageType::kHello:
+      co_await OnHello(envelope);
+      co_return;
+    default:
+      break;
+  }
+
+  // 业务消息：request_id 是「副作用坐标」，重复到达就不执行第二遍。
+  if (!envelope.response() && envelope.request_id != 0 && SeenRequest(envelope.request_id)) {
+    SendError(Status::kDuplicate, envelope.request_id);
+    co_return;
+  }
+  co_await OnService(envelope);
+}
+
+Task<void> SessionImpl::OnAllocate(const Envelope& envelope) {
+  auto parsed = ParseMessage(envelope);
+  if (!parsed) {
+    ++server->stats.malformed;
+    Reject(Status::kUnsupported, envelope.request_id);
+    co_return;
+  }
+  auto* allocate = std::get_if<AllocateClientId>(&*parsed);
+  if (allocate == nullptr || allocate->token.empty()) {
+    Reject(Status::kTokenRejected, envelope.request_id);
+    co_return;
+  }
+  auto verified = co_await server->deps.auth->Verify(allocate->token, nullptr);
+  if (!verified) {
+    Reject(Status::kTokenRejected, envelope.request_id);
+    co_return;
+  }
+
+  ClientId id;
+  if (!allocate->device_hint.empty()) {
+    auto existing = co_await server->deps.clients->FindByDevice(*verified, allocate->device_hint);
+    if (existing && existing->state == ClientState::kActive) {
+      id = existing->id;
+    }
+  }
+  if (!id.valid()) {
+    auto made = server->deps.ids->Next();
+    if (!made) {
+      Reject(Status::kQuotaExceeded, envelope.request_id);
+      co_return;
+    }
+    ClientRecord record;
+    record.id = *made;
+    record.user = *verified;
+    record.device_hint = allocate->device_hint;
+    record.state = ClientState::kActive;
+    record.created_unix = NowUnix();
+    auto inserted = co_await server->deps.clients->Insert(record);
+    if (!inserted) {
+      Reject(Status::kQuotaExceeded, envelope.request_id);
+      co_return;
+    }
+    id = record.id;
+  }
+
+  client_id = id;
+  user = *verified;
+
+  AllocateClientId reply;
+  reply.client_id = id;
+  Envelope out_envelope = MakeEnvelope(reply);
+  out_envelope.flags = static_cast<std::uint8_t>(flags::kControl | flags::kResponse);
+  out_envelope.request_id = envelope.request_id;
+  Post(std::move(out_envelope));
+  co_return;
+}
+
+Task<void> SessionImpl::OnHello(const Envelope& envelope) {
+  auto parsed = ParseMessage(envelope);
+  if (!parsed) {
+    ++server->stats.malformed;
+    Reject(Status::kUnsupported, envelope.request_id);
+    co_return;
+  }
+  auto* hello = std::get_if<Hello>(&*parsed);
+  if (hello == nullptr) {
+    Reject(Status::kUnsupported, envelope.request_id);
+    co_return;
+  }
+  if (hello->token.empty()) {
+    Reject(Status::kTokenRejected, envelope.request_id);
+    co_return;
+  }
+
+  UserId user_id;
+  ClientId id = hello->client_id;
+  if (id.valid()) {
+    // 「我回来了」：token 必须真的属于这个 client_id，否则拿到别人 token 的人
+    // 就能接管别人的会话。
+    auto verified = co_await server->deps.auth->Verify(hello->token, &id);
+    if (!verified) {
+      Reject(Status::kTokenRejected, envelope.request_id);
+      co_return;
+    }
+    auto found = co_await server->deps.clients->Find(id);
+    if (!found || found->state != ClientState::kActive) {
+      Reject(Status::kClientUnknown, envelope.request_id);
+      co_return;
+    }
+    if (found->user != *verified) {
+      Reject(Status::kTokenRejected, envelope.request_id);
+      co_return;
+    }
+    user_id = *verified;
+  } else {
+    auto verified = co_await server->deps.auth->Verify(hello->token, nullptr);
+    if (!verified) {
+      Reject(Status::kTokenRejected, envelope.request_id);
+      co_return;
+    }
+    user_id = *verified;
+    if (!hello->device_hint.empty()) {
+      auto existing = co_await server->deps.clients->FindByDevice(user_id, hello->device_hint);
+      if (existing && existing->state == ClientState::kActive) {
+        id = existing->id;
+      }
+    }
+    if (!id.valid()) {
+      auto made = server->deps.ids->Next();
+      if (!made) {
+        Reject(Status::kQuotaExceeded, envelope.request_id);
+        co_return;
+      }
+      ClientRecord record;
+      record.id = *made;
+      record.user = user_id;
+      record.device_hint = hello->device_hint;
+      record.state = ClientState::kActive;
+      record.created_unix = NowUnix();
+      auto inserted = co_await server->deps.clients->Insert(record);
+      if (!inserted) {
+        Reject(Status::kQuotaExceeded, envelope.request_id);
+        co_return;
+      }
+      id = record.id;
+    }
+  }
+
+  co_await Greet(*hello, user_id, id, envelope.request_id);
+}
+
+Task<void> SessionImpl::Greet(const Hello& hello, const UserId& user_id, const ClientId& id,
+                              std::uint32_t request_id) {
+  client_id = id;
+  user = user_id;
+
+  SessionId fresh;
+  for (std::size_t half = 0; half < 2; ++half) {
+    std::uint64_t random = 0;
+    if (RandomUInt64(&random) != 0) {
+      Reject(Status::kUnsupported, request_id, "no entropy");
+      co_return;
+    }
+    for (std::size_t byte = 0; byte < 8; ++byte) {
+      fresh.bytes[half * 8 + byte] =
+          static_cast<std::uint8_t>((random >> (8 * (7 - byte))) & 0xff);
+    }
+  }
+  session_id = fresh;
+  ready = true;
+
+  auto* slot = Slot();
+  if (slot == nullptr) {
+    Reject(Status::kUnsupported, request_id);
+    co_return;
+  }
+  slot->live = owner;
+
+  SessionRecord record;
+  record.session = session_id;
+  record.client = client_id;
+  record.node = server->options.node;
+  record.ttl = std::chrono::milliseconds(server->options.heartbeat.count() * 5 / 2);
+  auto upserted = co_await server->deps.routing->Upsert(record);
+  if (!upserted) {
+    Reject(Status::kQuotaExceeded, request_id, "routing store");
+    co_return;
+  }
+
+  HelloOk ok;
+  ok.session_id = session_id;
+  ok.client_id = client_id;
+  ok.heartbeat_ms = static_cast<std::uint32_t>(server->options.heartbeat.count());
+  ok.max_message_bytes = static_cast<std::uint32_t>(server->options.max_message_bytes);
+  ok.stun = server->options.stun_servers;
+  ok.turn = server->options.turn_servers;
+  ok.policy = server->options.policy;
+  ok.caps = server->options.caps;
+  ok.node = server->options.node;
+  ok.server_seq = slot->next_seq;
+  Envelope greeting = MakeEnvelope(ok);
+  greeting.flags = static_cast<std::uint8_t>(flags::kControl | flags::kResponse);
+  greeting.request_id = request_id;
+  Post(std::move(greeting));
+
+  // 续传：不同节点的 seq 不连续，跨节点时从队列头补（客户端会照单全收）。
+  std::uint32_t after = hello.last_server_seq;
+  if (!hello.node.empty() && hello.node != server->options.node) {
+    after = 0;
+  }
+  if (SeqAfter(after, slot->next_seq)) {
+    after = slot->next_seq - 1;  // 编造的「我收到了第 1000 条」不许压掉整个队列
+  }
+  auto replay = server->TakeReplay(*slot, after);
+  for (Envelope& envelope : replay) {
+    PostRaw(std::move(envelope));
+    ++replayed;
+    ++server->stats.offline_replayed;
+  }
+  ++server->stats.handshakes;
+  co_return;
+}
+
+Task<void> SessionImpl::OnHeartbeat(const Envelope& envelope) {
+  auto parsed = ParseMessage(envelope);
+  if (!parsed) {
+    SendError(Status::kUnsupported, envelope.request_id);
+    co_return;
+  }
+  auto* beat = std::get_if<Heartbeat>(&*parsed);
+  if (beat == nullptr) {
+    SendError(Status::kUnsupported, envelope.request_id);
+    co_return;
+  }
+  Heartbeat reply;
+  reply.ts = beat->ts;
+  reply.rtt_us = beat->rtt_us;
+  reply.jitter_us = beat->jitter_us;
+  reply.load_up_bps = beat->load_up_bps;
+  reply.p2p_count = beat->p2p_count;
+  Envelope out_envelope = MakeEnvelope(reply);
+  out_envelope.flags = static_cast<std::uint8_t>(flags::kControl | flags::kResponse);
+  out_envelope.request_id = envelope.request_id;
+  Post(std::move(out_envelope));
+
+  // 心跳续路由 TTL；记录已过期就补一条（节点长时间停顿后仍能自愈）。
+  const auto ttl = std::chrono::milliseconds(server->options.heartbeat.count() * 5 / 2);
+  auto touched = co_await server->deps.routing->Touch(client_id, ttl);
+  if (IsError(touched, UV_ENOENT)) {
+    SessionRecord record;
+    record.session = session_id;
+    record.client = client_id;
+    record.node = server->options.node;
+    record.ttl = ttl;
+    co_await server->deps.routing->Upsert(record);
+  }
+  co_return;
+}
+
+void SessionImpl::OnAck(const Envelope& envelope) {
+  auto* slot = Slot();
+  if (slot == nullptr) {
+    return;
+  }
+  if (SeqAfter(envelope.ack, slot->last_ack)) {
+    slot->last_ack = envelope.ack;
+  }
+  while (!slot->pending.empty() &&
+         !SeqAfter(slot->pending.front().envelope.seq, slot->last_ack)) {
+    slot->pending.pop_front();
+  }
+}
+
+void SessionImpl::OnResume(const Envelope& envelope) {
+  auto parsed = ParseMessage(envelope);
+  if (!parsed) {
+    return;
+  }
+  auto* resume = std::get_if<Resume>(&*parsed);
+  if (resume == nullptr) {
+    return;
+  }
+  auto* slot = Slot();
+  if (slot == nullptr) {
+    return;
+  }
+  auto replay = server->TakeReplay(*slot, resume->last_server_seq);
+  for (Envelope& queued : replay) {
+    PostRaw(std::move(queued));
+    ++replayed;
+    ++server->stats.offline_replayed;
+  }
+}
+
+Task<void> SessionImpl::OnService(const Envelope& envelope) {
+  auto session = owner.lock();
+  if (!server->deps.service || !session) {
+    SendError(Status::kUnsupported, envelope.request_id);
+    co_return;
+  }
+  auto handled = co_await server->deps.service->Handle(session, envelope);
+  if (!handled || !*handled) {
+    if (!handled) {
+      ++server->stats.malformed;
+    }
+    SendError(Status::kUnsupported, envelope.request_id);
+    co_return;
+  }
+  Envelope reply = MakeEnvelope(**handled);
+  reply.flags = static_cast<std::uint8_t>(reply.flags | flags::kResponse);
+  reply.request_id = envelope.request_id;
+  Post(std::move(reply));
+}
+
+void SessionImpl::Finish() {
+  out->Close();
+  stream->Close();
+  cancel.Cancel();
+  if (client_id.valid()) {
+    auto it = server->slots.find(client_id);
+    if (it != server->slots.end()) {
+      it->second.live.reset();
+    }
+  }
+  ++server->stats.sessions_closed;
+}
+
+// ---------------------------------------------------------------------------
+// 会话/服务的构造入口
+// ---------------------------------------------------------------------------
+
+struct SessionFactory {
+  static std::shared_ptr<Session> Create(std::shared_ptr<ServerImpl> server,
+                                         std::shared_ptr<Stream> stream) {
+    auto impl = std::make_shared<SessionImpl>(std::move(server), std::move(stream));
+    auto session = std::shared_ptr<Session>(new Session());
+    impl->owner = session;
+    session->impl_ = std::move(impl);
+    return session;
+  }
+
+  static Task<void> Run(std::shared_ptr<Session> session) {
+    // 按值传：帧里留住门面，Run 期间 impl 一定活着。
+    co_await session->impl_->Run();
+  }
+
+  static Task<void> WaitClosed(const std::shared_ptr<Session>& session, CancelToken token) {
+    if (session->impl_) {
+      co_await session->impl_->WaitClosed(std::move(token));
+    }
+  }
+};
+
+Task<void> HandleStream(std::shared_ptr<ServerImpl> self, std::shared_ptr<Stream> stream) {
+  co_await self->Handle(std::move(stream));
+}
+
+Task<void> ServerImpl::Handle(std::shared_ptr<Stream> stream) {
+  ++stats.accepted;
+#if defined(UVPP_HAS_TLS)
+  if (options.tls) {
+    int error = 0;
+    auto tls = TlsStream::Create(stream, options.tls, &error);
+    if (!tls) {
+      stream->Close();
+      co_return;
+    }
+    auto handshake = co_await tls->Handshake();
+    if (!handshake) {
+      tls->Close();
+      co_return;
+    }
+    stream = std::move(tls);
+  }
+#endif
+  auto session = SessionFactory::Create(shared_from_this(), std::move(stream));
+  sessions.push_back(session);
+  co_await SessionFactory::Run(session);
+}
+
+}  // namespace detail
+
+// ---------------------------------------------------------------------------
+// Session 的公共门面
+// ---------------------------------------------------------------------------
+
+Session::Session() = default;
+Session::~Session() = default;
+
+ClientId Session::client_id() const noexcept { return impl_ ? impl_->client_id : ClientId{}; }
+SessionId Session::session_id() const noexcept { return impl_ ? impl_->session_id : SessionId{}; }
+const UserId& Session::user_id() const noexcept {
+  static const UserId kEmpty;
+  return impl_ ? impl_->user : kEmpty;
+}
+std::string Session::peer_name() const { return impl_ ? impl_->stream->PeerName() : std::string(); }
+bool Session::ready() const noexcept { return impl_ && impl_->ready; }
+std::uint32_t Session::last_ack() const noexcept { return impl_ ? impl_->last_ack() : 0; }
+std::uint32_t Session::next_seq() const noexcept { return impl_ ? impl_->next_seq() : 0; }
+std::size_t Session::replayed() const noexcept { return impl_ ? impl_->replayed : 0; }
+
+Result<void> Session::Send(const Message& message) { return Send(message, DefaultFlags(TypeOf(message))); }
+
+Result<void> Session::Send(const Message& message, std::uint8_t flags) {
+  if (!impl_) {
+    return Error(UV_EPIPE);
+  }
+  return impl_->SendMessage(message, flags);
+}
+
+Result<void> Session::SendFrame(Envelope envelope) {
+  if (!impl_) {
+    return Error(UV_EPIPE);
+  }
+  return impl_->Post(std::move(envelope));
+}
+
+void Session::Close(ByeReason reason, std::string detail) {
+  if (impl_) {
+    impl_->RequestClose(reason, std::move(detail));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Server
+// ---------------------------------------------------------------------------
+
+Server::Server() = default;
+Server::~Server() = default;
+
+Result<std::shared_ptr<Server>> Server::Create(Loop* loop, ServerOptions options,
+                                               ServerDependencies dependencies) {
+  if (loop == nullptr) {
+    return Error(UV_EINVAL);
+  }
+  // 没有 AuthVerifier 就没有身份：一个「谁都能连」的信令节点不是默认值，
+  // 是安全事故。宁可构造失败（并且是可诊断的 UV_ENOTSUP）。
+  if (!dependencies.auth) {
+    return Error(UV_ENOTSUP);
+  }
+  if (options.max_message_bytes <= kHeaderBytes) {
+    return Error(UV_EINVAL);
+  }
+  if (!options.bind.valid()) {
+    return Error(UV_EINVAL);
+  }
+  if (!dependencies.clients) {
+    dependencies.clients = std::make_shared<MemoryClientStore>();
+  }
+  if (!dependencies.routing) {
+    dependencies.routing = std::make_shared<MemoryRoutingStore>();
+  }
+  if (!dependencies.ids) {
+    dependencies.ids = std::make_shared<SnowflakeIds>(0);
+  }
+
+  auto impl = std::make_shared<detail::ServerImpl>();
+  impl->loop = loop;
+  impl->options = std::move(options);
+  impl->deps = std::move(dependencies);
+  if (impl->options.node.empty()) {
+    impl->options.node = impl->options.bind.ToString();
+  }
+
+  StreamServerOptions listen;
+  listen.shutdown_grace = impl->options.shutdown_grace;
+  listen.max_connections = impl->options.max_connections;
+  // 监听句柄不能强引用 impl：`StreamServer` 是 `impl` 的成员，而监听回调又存在
+  // `StreamServer` 里，两个强引用正好成环——`Server` 一析构整棵树就永远活着
+  // （ASan 的泄漏报告里每个 `signaling::Server` 都漏一份 impl）。这里只拿
+  // weak_ptr，接入时再升级：升级失败说明服务端已经在收尾，直接关掉这条新连接。
+  std::weak_ptr<detail::ServerImpl> weak = impl;
+  auto streams = StreamServer::Listen(
+      loop, impl->options.bind,
+      // 故意写成**非协程** lambda：协程 lambda 的帧只保存闭包对象的 this，
+      // 闭包随 std::function 销毁后捕获的 weak_ptr 就悬空了。这里只是把
+      // Task 交出去，捕获的生命周期与调用同长。
+      [weak](std::shared_ptr<Stream> stream) -> Task<void> {
+        auto owner = weak.lock();
+        if (!owner) {
+          stream->Close();
+          co_return;
+        }
+        co_await detail::HandleStream(owner, std::move(stream));
+      },
+      listen);
+  if (!streams) {
+    return Error(streams.error());
+  }
+  impl->streams = *streams;
+
+  auto server = std::shared_ptr<Server>(new Server());
+  server->impl_ = std::move(impl);
+  return server;
+}
+
+Task<Result<void>> Server::Serve(CancelToken token) {
+  if (!impl_) {
+    co_return Error(UV_EINVAL);
+  }
+  impl_->serving = true;
+  auto served = co_await impl_->streams->Serve(token);
+  impl_->serving = false;
+  co_return served;
+}
+
+Task<Result<StopReport>> Server::Shutdown(std::chrono::milliseconds grace) {
+  if (!impl_) {
+    co_return Error(UV_EINVAL);
+  }
+  impl_->serving = false;
+  const auto effective = grace.count() < 0 ? impl_->options.shutdown_grace : grace;
+  const auto started = MonotonicNanos();
+  auto live = impl_->LiveSessions();
+  for (const auto& session : live) {
+    session->Close(ByeReason::kShutdown);
+  }
+  // 关停不是「把连接掐掉」：先让每个会话把自己的 bye 刷上线、自己关连接。
+  // 只有超出宽限期的那部分才交给 StreamServer 强制关闭。
+  {
+    Deadline deadline(impl_->loop, effective);
+    for (const auto& session : live) {
+      co_await detail::SessionFactory::WaitClosed(session, deadline.Token());
+    }
+  }
+  const auto spent_ns = MonotonicNanos() - started;
+  const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::nanoseconds(spent_ns));
+  const auto remaining = spent >= effective ? std::chrono::milliseconds(0) : effective - spent;
+  co_return co_await impl_->streams->Shutdown(remaining);
+}
+
+void Server::Close() {
+  if (!impl_) {
+    return;
+  }
+  impl_->serving = false;
+  impl_->streams->Close();
+}
+
+Task<Result<Server::Delivery>> Server::Deliver(const ClientId& client, const Message& message,
+                                               std::uint8_t delivery_flags) {
+  if (!impl_) {
+    co_return Error(UV_EINVAL);
+  }
+  auto& slot = impl_->Slot(client);
+  auto live = slot.live.lock();
+  if (live && live->ready()) {
+    Envelope envelope = MakeEnvelope(message);
+    envelope.flags = delivery_flags;
+    auto posted = live->SendFrame(std::move(envelope));
+    if (posted) {
+      ++impl_->stats.delivered;
+      co_return Delivery::kSent;
+    }
+    // 发不出去（队列满/正在关）：落回离线队列，别把消息丢了。
+  }
+  if ((delivery_flags & flags::kReliable) == 0) {
+    ++impl_->stats.not_online;
+    co_return Delivery::kNotOnline;
+  }
+  Envelope envelope = MakeEnvelope(message);
+  envelope.version = kProtocolVersion;
+  envelope.flags = delivery_flags;
+  envelope.seq = slot.next_seq++;
+  envelope.ack = slot.last_ack;
+  impl_->Enqueue(slot, Queued{envelope, std::chrono::steady_clock::now()});
+  ++impl_->stats.offline_queued;
+  co_return Delivery::kQueued;
+}
+
+Task<Result<void>> Server::Migrate(const ClientId& client, std::string reconnect_to) {
+  if (!impl_) {
+    co_return Error(UV_EINVAL);
+  }
+  auto& slot = impl_->Slot(client);
+  auto live = slot.live.lock();
+  if (!live) {
+    co_return Error(UV_ENOENT);
+  }
+  // 先给策略（不透明），再给 bye：两句都必须到，所以 policy 是可靠的。
+  std::string body;
+  tlv::Writer writer(&body);
+  writer.WriteString(tags::kPolicy, reconnect_to);
+  Envelope policy;
+  policy.type = MessageType::kPolicy;
+  policy.flags = static_cast<std::uint8_t>(flags::kControl | flags::kReliable);
+  policy.body = std::move(body);
+  auto posted = live->SendFrame(std::move(policy));
+  if (!posted) {
+    co_return Error(posted.error());
+  }
+  live->Close(ByeReason::kMigrate, std::move(reconnect_to));
+  co_return Result<void>{};
+}
+
+Endpoint Server::local_endpoint() const { return impl_ ? impl_->streams->local_endpoint() : Endpoint{}; }
+std::size_t Server::session_count() const { return impl_ ? impl_->LiveSessions().size() : 0; }
+bool Server::serving() const noexcept { return impl_ && impl_->serving; }
+const ServerOptions& Server::options() const noexcept {
+  static const ServerOptions kEmpty;
+  return impl_ ? impl_->options : kEmpty;
+}
+ServerStats Server::stats() const { return impl_ ? impl_->stats : ServerStats{}; }
+Loop* Server::loop() const noexcept { return impl_ ? impl_->loop : nullptr; }
+
+// ---------------------------------------------------------------------------
+// ClientImpl
+// ---------------------------------------------------------------------------
+
+namespace detail {
+
+struct ClientImpl : public std::enable_shared_from_this<ClientImpl> {
+  ClientImpl(Loop* loop_in, ClientOptions options_in)
+      : loop(loop_in),
+        options(std::move(options_in)),
+        reader(options.max_message_bytes),
+        cancel(std::make_shared<CancelSource>(loop_in)) {
+    // 带着已知身份启动：第一次连接就走 hello（而不是先申领一个），
+    // 否则「我要回到原来的 client_id」这件事在重连边界上做不到。
+    client_id = options.client_id;
+  }
+
+  Loop* loop = nullptr;
+  ClientOptions options;
+  FrameReader reader;
+  std::shared_ptr<Stream> stream;
+  std::shared_ptr<Channel<Outgoing>> out;
+  std::shared_ptr<Channel<Envelope>> inbox;
+  std::shared_ptr<CancelSource> cancel;
+  std::map<std::uint32_t, std::shared_ptr<Channel<Message>>> pending;
+  std::uint32_t next_request_id = 1;
+  std::uint32_t next_seq = 1;
+  std::uint32_t last_server_seq = 0;
+  std::uint32_t peer_seq = 0;
+  std::uint32_t last_rtt_us = 0;
+  std::chrono::milliseconds heartbeat_interval{15'000};
+  ClientId client_id;
+  SessionId session_id;
+  std::string node;
+  std::string migration;
+  bool connected = false;
+  bool closed = false;
+  ClientStats stats;
+
+  Result<void> Post(Envelope envelope, bool close_after = false) {
+    if (!out || closed) {
+      return Error(UV_EPIPE);
+    }
+    envelope.version = kProtocolVersion;
+    envelope.seq = next_seq++;
+    envelope.ack = peer_seq;
+    auto queued = out->TrySend(Outgoing{std::move(envelope), close_after});
+    if (!queued) {
+      return queued;
+    }
+    return Result<void>{};
+  }
+
+  Result<void> SendMessage(const Message& message, std::uint8_t message_flags) {
+    Envelope envelope = MakeEnvelope(message);
+    envelope.flags = message_flags;
+    return Post(std::move(envelope));
+  }
+
+  Task<Result<HelloOk>> Connect(CancelToken token);
+  Task<Result<Message>> Request(Message message, CancelToken token);
+  Task<Result<void>> Close();
+  Task<void> ReadLoop(std::shared_ptr<CancelSource> source);
+  Task<void> HeartbeatLoop(std::shared_ptr<CancelSource> source);
+};
+
+// 读循环 / 心跳循环的驱动壳：把 impl 的 shared_ptr 放进帧里，这样即使用户
+// 丢掉 Client，正在跑的循环也不会踩到已释放的对象。
+Task<void> DriveRead(std::shared_ptr<ClientImpl> self, std::shared_ptr<CancelSource> source);
+Task<void> DriveHeartbeat(std::shared_ptr<ClientImpl> self, std::shared_ptr<CancelSource> source);
+
+Task<Result<Message>> ClientImpl::Request(Message message, CancelToken token) {
+  if (!stream || closed) {
+    co_return Error(UV_ENOTCONN);
+  }
+  std::uint32_t id = next_request_id++;
+  if (next_request_id == 0) {
+    next_request_id = 1;  // request_id 0 表示「不配对」
+  }
+  if (id == 0) {
+    id = next_request_id++;
+  }
+  auto channel = std::make_shared<Channel<Message>>(1);
+  pending[id] = channel;
+
+  Envelope envelope = MakeEnvelope(message);
+  envelope.request_id = id;
+  envelope.flags = static_cast<std::uint8_t>(envelope.flags | flags::kAckRequested);
+  auto posted = Post(std::move(envelope));
+  if (!posted) {
+    pending.erase(id);
+    co_return Error(posted.error());
+  }
+  ++stats.requests;
+
+  Result<Message> reply = Error(UV_ETIMEDOUT);
+  if (options.request_timeout.count() > 0) {
+    Deadline deadline(loop, options.request_timeout, token);
+    reply = co_await channel->Recv(deadline.Token());
+    if (IsError(reply, UV_ECANCELED)) {
+      reply = deadline.expired() ? Error(UV_ETIMEDOUT) : Error(UV_ECANCELED);
+    }
+  } else {
+    reply = co_await channel->Recv(token);
+  }
+  pending.erase(id);
+
+  if (reply) {
+    ++stats.responses;
+    if (std::holds_alternative<ErrorReply>(*reply)) {
+      ++stats.errors;
+    }
+    co_return std::move(*reply);
+  }
+  if (IsError(reply, UV_ETIMEDOUT)) {
+    ++stats.timeouts;
+  }
+  if (IsError(reply, UV_EOF)) {
+    co_return Error(UV_ENOTCONN);
+  }
+  co_return Error(reply.error());
+}
+
+Task<Result<HelloOk>> ClientImpl::Connect(CancelToken token) {
+  if (connected) {
+    co_return Error(UV_EALREADY);
+  }
+  if (!options.server.valid()) {
+    co_return Error(UV_EINVAL);
+  }
+
+  int error = 0;
+  auto tcp = Tcp::Create(loop, &error);
+  if (!tcp) {
+    co_return Error(error);
+  }
+  auto connected_rc = co_await ConnectTo(tcp.get(), options.server, token);
+  if (!connected_rc) {
+    tcp->Close();
+    co_return Error(connected_rc.error());
+  }
+  std::shared_ptr<Stream> new_stream = TcpStream::Create(std::move(tcp));
+
+#if defined(UVPP_HAS_TLS)
+  if (options.tls) {
+    auto tls = TlsStream::Create(new_stream, options.tls, &error);
+    if (!tls) {
+      new_stream->Close();
+      co_return Error(error);
+    }
+    auto handshake = co_await tls->Handshake(token);
+    if (!handshake) {
+      tls->Close();
+      co_return Error(handshake.error());
+    }
+    new_stream = std::move(tls);
+  }
+#endif
+
+  const bool reconnect = stream != nullptr;
+  reader.Reset();  // 死连接上的半帧不能喂给新连接
+  stream = new_stream;
+  out = std::make_shared<Channel<Outgoing>>(64);
+  if (!inbox) {
+    inbox = std::make_shared<Channel<Envelope>>(options.inbox == 0 ? 1 : options.inbox);
+  }
+  closed = false;
+  cancel = std::make_shared<CancelSource>(loop);
+  auto source = cancel;
+
+  UVPP_GO(loop, RunWriter(new_stream, out, [impl = shared_from_this()](std::size_t bytes) {
+            impl->stats.frames_out++;
+            impl->stats.bytes_out += bytes;
+          }));
+  UVPP_GO(loop, detail::DriveRead(shared_from_this(), source));
+
+  if (!client_id.valid()) {
+    AllocateClientId allocate;
+    allocate.token = options.token;
+    allocate.device_hint = options.device_hint;
+    allocate.labels = options.labels;
+    auto granted = co_await Request(Message{allocate}, token);
+    if (!granted) {
+      co_return Error(granted.error());
+    }
+    auto* reply = std::get_if<AllocateClientId>(&*granted);
+    if (reply == nullptr || !reply->client_id.valid()) {
+      co_return Error(UV_EPROTO);
+    }
+    client_id = reply->client_id;
+  }
+
+  Hello hello;
+  hello.client_id = client_id;
+  hello.token = options.token;
+  hello.device_hint = options.device_hint;
+  hello.labels = options.labels;
+  hello.caps = options.caps;
+  hello.last_server_seq = last_server_seq;
+  hello.node = node;
+  auto greeted = co_await Request(Message{hello}, token);
+  if (!greeted) {
+    co_return Error(greeted.error());
+  }
+  if (auto* failure = std::get_if<ErrorReply>(&*greeted)) {
+    co_return Error(failure->status == Status::kTokenRejected ? UV_EACCES : UV_EPROTO);
+  }
+  auto* ok = std::get_if<HelloOk>(&*greeted);
+  if (ok == nullptr || !ok->client_id.valid() || !ok->session_id.valid()) {
+    co_return Error(UV_EPROTO);
+  }
+  client_id = ok->client_id;
+  session_id = ok->session_id;
+  if (!node.empty() && node != ok->node) {
+    // 换了节点：seq 不连续，重新对齐（服务端也是这么理解的）。
+    last_server_seq = 0;
+  }
+  node = ok->node;
+  if (ok->heartbeat_ms > 0) {
+    heartbeat_interval = std::chrono::milliseconds(ok->heartbeat_ms);
+  }
+  if (ok->max_message_bytes > 0) {
+    // 自己的上限和对端声明的上限取小的：两边都不会因为「对方允许更大」而放大缓冲。
+    std::size_t limit = std::min<std::size_t>(options.max_message_bytes, ok->max_message_bytes);
+    reader.SetMaxMessageBytes(limit);
+  }
+  connected = true;
+  if (reconnect) {
+    ++stats.reconnects;
+  }
+  UVPP_GO(loop, detail::DriveHeartbeat(shared_from_this(), source));
+  co_return *ok;
+}
+
+Task<void> ClientImpl::ReadLoop(std::shared_ptr<CancelSource> source) {
+  for (;;) {
+    auto frame = co_await reader.Read(*stream, source->Token());
+    if (!frame) {
+      break;
+    }
+    ++stats.frames_in;
+    stats.bytes_in += kHeaderBytes + frame->body.size();
+    if (SeqAfter(frame->seq, peer_seq)) {
+      peer_seq = frame->seq;
+    }
+    if (SeqAfter(frame->seq, last_server_seq)) {
+      last_server_seq = frame->seq;
+    }
+
+    auto parsed = ParseMessage(*frame);
+    if (!parsed) {
+      break;  // 线格式坏了：按断线处理，让上层重连
+    }
+    if (frame->response() && frame->request_id != 0) {
+      auto it = pending.find(frame->request_id);
+      if (it != pending.end()) {
+        auto waiter = it->second;
+        pending.erase(it);
+        waiter->TrySend(std::move(*parsed));
+        continue;
+      }
+    }
+    if (auto* bye = std::get_if<Bye>(&*parsed)) {
+      if (bye->reason == ByeReason::kMigrate && !bye->detail.empty()) {
+        migration = bye->detail;
+      }
+    }
+    auto queued = inbox->TrySend(*frame);
+    if (!queued) {
+      // 收件箱满了：等业务读走，背压传回 TCP（丢帧是不可接受的）。
+      co_await inbox->Send(std::move(*frame));
+    }
+  }
+  connected = false;
+  co_return;
+}
+
+Task<void> ClientImpl::HeartbeatLoop(std::shared_ptr<CancelSource> source) {
+  for (;;) {
+    auto slept = co_await SleepFor(heartbeat_interval, source->Token());
+    if (!slept) {
+      break;
+    }
+    Heartbeat beat;
+    beat.ts = NowMs();
+    auto reply = co_await Request(Message{beat}, source->Token());
+    if (!reply) {
+      if (IsError(reply, UV_ECANCELED)) {
+        break;
+      }
+      continue;
+    }
+    auto* echo = std::get_if<Heartbeat>(&*reply);
+    if (echo == nullptr) {
+      continue;
+    }
+    const std::uint32_t elapsed = NowMs() - static_cast<std::uint32_t>(echo->ts);
+    const std::uint32_t rtt_us = elapsed * 1000;
+    if (stats.rtt_us == 0) {
+      stats.rtt_us = rtt_us;
+    } else {
+      stats.rtt_us = (stats.rtt_us * 7 + rtt_us) / 8;
+    }
+    const std::uint32_t diff = rtt_us > last_rtt_us ? rtt_us - last_rtt_us : last_rtt_us - rtt_us;
+    stats.jitter_us = (stats.jitter_us * 3 + diff) / 4;
+    last_rtt_us = rtt_us;
+  }
+  co_return;
+}
+
+Task<void> DriveRead(std::shared_ptr<ClientImpl> self, std::shared_ptr<CancelSource> source) {
+  co_await self->ReadLoop(std::move(source));
+}
+
+Task<void> DriveHeartbeat(std::shared_ptr<ClientImpl> self, std::shared_ptr<CancelSource> source) {
+  co_await self->HeartbeatLoop(std::move(source));
+}
+
+Task<Result<void>> ClientImpl::Close() {
+  if (closed) {
+    co_return Result<void>{};
+  }
+  if (stream) {
+    Bye bye;
+    bye.reason = ByeReason::kNormal;
+    Post(MakeEnvelope(bye), /*close_after=*/true);
+    Deadline deadline(loop, std::chrono::milliseconds(1'000));
+    co_await stream->WaitClosed(deadline.Token());
+  }
+  closed = true;
+  if (cancel) {
+    cancel->Cancel();
+  }
+  if (inbox) {
+    inbox->Close();
+  }
+  connected = false;
+  co_return Result<void>{};
+}
+
+}  // namespace detail
+
+// ---------------------------------------------------------------------------
+// Client 的公共门面
+// ---------------------------------------------------------------------------
+
+Client::Client() = default;
+Client::~Client() = default;
+
+Result<std::shared_ptr<Client>> Client::Create(Loop* loop, ClientOptions options) {
+  if (loop == nullptr || !options.server.valid()) {
+    return Error(UV_EINVAL);
+  }
+  auto impl = std::make_shared<detail::ClientImpl>(loop, std::move(options));
+  auto client = std::shared_ptr<Client>(new Client());
+  client->impl_ = std::move(impl);
+  return client;
+}
+
+Task<Result<HelloOk>> Client::Connect(CancelToken token) { co_return co_await impl_->Connect(token); }
+
+Result<void> Client::Send(const Message& message, std::uint8_t message_flags) {
+  return impl_->SendMessage(message, message_flags);
+}
+
+Result<void> Client::SendFrame(Envelope envelope) { return impl_->Post(std::move(envelope)); }
+
+Task<Result<Message>> Client::Request(const Message& message, CancelToken token) {
+  co_return co_await impl_->Request(message, std::move(token));
+}
+
+Task<Result<Message>> Client::Request(const Message& message, std::chrono::milliseconds timeout) {
+  if (timeout.count() <= 0) {
+    co_return co_await impl_->Request(message, CancelToken{});
+  }
+  Deadline deadline(impl_->loop, timeout);
+  co_return co_await impl_->Request(message, deadline.Token());
+}
+
+Task<Result<Envelope>> Client::Receive(CancelToken token) {
+  if (!impl_->inbox) {
+    co_return Error(UV_ENOTCONN);
+  }
+  co_return co_await impl_->inbox->Recv(token);
+}
+
+Task<Result<void>> Client::Close() { co_return co_await impl_->Close(); }
+
+ClientId Client::client_id() const noexcept { return impl_->client_id; }
+SessionId Client::session_id() const noexcept { return impl_->session_id; }
+const std::string& Client::node() const noexcept { return impl_->node; }
+bool Client::connected() const noexcept { return impl_->connected; }
+const std::string& Client::migration_target() const noexcept { return impl_->migration; }
+ClientStats Client::stats() const { return impl_->stats; }
+Loop* Client::loop() const noexcept { return impl_->loop; }
+
+}  // namespace signaling
+}  // namespace uvpp

@@ -3,7 +3,9 @@
 本文把《netuv 分布式信令 & PCDN-P2P 信令服务》那份需求文档落到这个库的具体形状上：**哪些进库、哪些留接口、
 哪些明确不做、按什么顺序做、每版怎么验收**。它不是需求文档的复述——需求里每一条都在这张表里有归属。
 
-状态：**3.26（`tlv::`）与 3.27（`ice::`）已实现并发布**（v3.26.0 / v3.27.0，见 `uvpp/tlv.h`、`uvpp/ice.h` 与 DESIGN §17.34、§17.35）；3.28 起的部分仍是计划。
+状态：**3.26（`tlv::`）、3.27（`ice::`）与 3.28（`signaling::` 核心）已实现并发布**
+（v3.26.0 / v3.27.0 / v3.28.0，见 `uvpp/tlv.h`、`uvpp/ice.h`、`uvpp/signaling.h` 与 DESIGN §17.34、§17.35、
+§17.36）；3.29 起的部分仍是计划。
 已实现的前置能力见 §10 的"现成"列。
 
 ---
@@ -291,7 +293,7 @@ freshness keepalive、`SelectedPair()`、`OnStateChange`）、`RelayAllocator` �
 退出条件：本机两个 Agent 用 host 候选互相打通并选出 pair；srflx 候选经进程内 `stun::Responder` 采集；
 打不通时状态是 `kFailed` 而不是挂着；全程可取消。
 
-**3.28 `signaling::` 核心**（`uvpp/signaling.h` + `src/signaling/*.cc`）
+**3.28 `signaling::` 核心**（`uvpp/signaling.h` + `src/signaling.cc`）——**已实现（v3.28.0）**
 `Envelope`/`Message`/`Codec`、`Client`/`Server`/`Session`、`allocate_client_id`/`hello`/`hello_ok`/
 `heartbeat`/`resume`/`ack`/`bye`/`error`、seq+ack+去重+离线队列、`ClientStore`/`RoutingStore`/
 `TicketSigner` 接口 + 内存实现、`SnowflakeIds`、TLS 接线、`GracefulStop`。
@@ -324,8 +326,8 @@ freshness keepalive、`SelectedPair()`、`OnStateChange`）、`RelayAllocator` �
 ## 11. 与既有设计的一处顺序调整
 
 需求 §6 的第 5 步要求"两端收到候选后，本地 ICE 模块开始连通探测"，而需求的前置依赖把 ICE 列为"已有"。
-实际状态：`stun::`（3.24）、`nat::`（3.25）已有，**`ice::` 还没有**。所以 `ice::`（3.27）排在
-`signaling::`（3.28）之前——否则协商层写出来也只能测"报文转发"，测不到"真的能连"。
+实际状态：`stun::`（3.24）、`nat::`（3.25）、`ice::`（3.27）已有（`signaling::` 核心 3.28 也已实现）。
+`ice::` 之所以排在 `signaling::` 之前，就是因为否则协商层写出来也只能测"报文转发"，测不到"真的能连"。
 
 `ice::` 不实现：TURN 客户端（`RelayAllocator` 挂点）、多 component（只做 component 1）、
 ICE restart（重建 Agent 即可）、DTLS-SRTP（§18）。

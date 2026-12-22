@@ -196,6 +196,17 @@ void StreamReadStop(HandleCore* core, uv_stream_t* stream) {
     return;
   }
   uv_read_stop(stream);
+  StreamState* state = core->stream_state();
+  if (state == nullptr) {
+    return;
+  }
+  std::function<void(int, std::string_view)> dropped;
+  {
+    std::lock_guard<std::mutex> lock(core->mutex);
+    dropped = std::move(state->read_callback);
+    state->read_callback = nullptr;
+  }
+  // |dropped| is destroyed here: one chunk per Read(), nobody else may be called.
 }
 
 void StreamSetReadBufferSize(HandleCore* core, std::size_t bytes) {
@@ -380,6 +391,24 @@ void StreamFailDrainWaiters(HandleCore* core) noexcept {
   // !IsOpen), so there is nothing to write into the slot besides "you may run".
   for (auto& slot : parked) {
     slot->Complete();
+  }
+}
+
+void StreamFailReadWaiters(HandleCore* core) noexcept {
+  StreamState* state = core != nullptr ? core->stream_state() : nullptr;
+  if (state == nullptr) {
+    return;
+  }
+  std::function<void(int, std::string_view)> callback;
+  {
+    std::lock_guard<std::mutex> lock(core->mutex);
+    callback = std::move(state->read_callback);
+    state->read_callback = nullptr;
+  }
+  // EOF is the honest answer: the stream is gone, and no more bytes will come.
+  // The callback runs on the loop thread, exactly like a real read completion.
+  if (callback) {
+    callback(UV_EOF, std::string_view());
   }
 }
 

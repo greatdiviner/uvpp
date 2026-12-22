@@ -23,8 +23,12 @@ struct PipeCore : HandleCore {
   detail::StreamState* stream_state() noexcept override { return &stream; }
 
   /// The pipe is gone: a coroutine parked in Drain() would wait for a queue that
-  /// can no longer fall, so wake it now.
-  void OnClosed() noexcept override { detail::StreamFailDrainWaiters(this); }
+  /// can no longer fall, and one parked in Read() would wait for a callback that
+  /// never comes. Wake both now.
+  void OnClosed() noexcept override {
+    detail::StreamFailDrainWaiters(this);
+    detail::StreamFailReadWaiters(this);
+  }
 };
 
 /// uv_pipe_bind2()/uv_pipe_connect2() exist since libuv 1.41. They are the only

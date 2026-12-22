@@ -52,6 +52,7 @@
 #include <uvpp/nat.h>
 #include <uvpp/tlv.h>
 #include <uvpp/ice.h>
+#include <uvpp/signaling.h>
 #include <uvpp/dns.h>
 #include <uvpp/dialer.h>
 #include <uvpp/task.h>

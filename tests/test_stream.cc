@@ -444,6 +444,23 @@ Task<void> DrainAfterQueuing(std::shared_ptr<Stream> stream, std::shared_ptr<Tcp
   }
 }
 
+/// 先连上，再停在 Read() 里：连接被本地关掉时必须拿到 UV_EOF，而不是永远挂着。
+Task<void> ConnectThenRead(std::shared_ptr<Tcp> tcp, std::shared_ptr<Stream> stream, Endpoint target,
+                           std::atomic<int>* status) {
+  auto connected = co_await uvpp::ConnectTo(tcp.get(), target);
+  if (!connected) {
+    status->store(connected.error());
+    co_return;
+  }
+  auto chunk = co_await stream->Read();
+  status->store(chunk ? 0 : chunk.error());
+}
+
+Task<void> CloseSoon(std::shared_ptr<Stream> stream, std::size_t delay_ms) {
+  co_await uvpp::SleepFor(std::chrono::milliseconds(delay_ms));
+  stream->Close();
+}
+
 }  // namespace
 
 UVPP_TEST(stream, read_exactly_keeps_the_surplus_for_the_next_call) {
@@ -878,6 +895,55 @@ UVPP_TEST(stream, drain_fails_when_the_stream_closes_underneath_it) {
   CHECK(queued_before > 0);  // it really was parked when the stream went away
 
   CHECK_TRUE(thread.RunInLoopSync([&]() { listener->Close(); }));
+  server_side.reset();
+  listener.reset();
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(stream, read_fails_when_the_stream_closes_underneath_it) {
+  LoopThread thread("uvpp.stream.read.close");
+  CHECK_EQ(thread.Start(), 0);
+
+  std::atomic<int> accept_done{-1};
+  std::atomic<int> read_status{-1};
+  std::shared_ptr<Stream> server_side;
+  std::shared_ptr<TcpListener> listener;
+  Endpoint bound;
+
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    auto created = TcpListener::Listen(Endpoint::AnyIpv4(0), 4);
+    if (!created) {
+      return;
+    }
+    listener = *created;
+    bound = listener->handle()->Local();
+    UVPP_GO(thread.loop(), AcceptOne(listener, &server_side, &accept_done));
+  }));
+
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    int create_error = 0;
+    auto client = Tcp::Create(thread.loop(), &create_error);
+    if (!client) {
+      return;
+    }
+    auto stream = TcpStream::Create(client);
+    UVPP_GO(thread.loop(), ConnectThenRead(client, stream, bound, &read_status));
+    // 对端一个字节都不发，读协程就这么停在 Read() 里。
+    // 本地 Close() 必须把它放行（UV_EOF），不能让它等到 loop 停掉。
+    UVPP_GO(thread.loop(), CloseSoon(stream, 20));
+  }));
+
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return accept_done.load() == 0; }, 10s));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return read_status.load() != -1; }, 10s));
+  CHECK_EQ(read_status.load(), static_cast<int>(UV_EOF));
+
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    if (server_side) {
+      server_side->Close();
+    }
+    listener->Close();
+  }));
   server_side.reset();
   listener.reset();
   thread.Stop();

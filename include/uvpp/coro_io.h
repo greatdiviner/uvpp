@@ -338,11 +338,16 @@ class StreamReadAwaiter {
     }
     auto slot = std::make_shared<detail::IoSlot<std::string>>();
     slot->handle = handle;
-    Stream* stream = stream_;
-    const int rc = stream_->ReadStart([slot, stream](int status, std::string_view data) {
-      stream->ReadStop();  // exactly one chunk per co_await
-      if (slot->aborted) {
-        return;
+    // The callback captures the shared slot *and nothing else*. It must not touch
+    // `stream_`: closing the handle runs StreamFailReadWaiters() -> this callback,
+    // and that can happen after the coroutine frame (and the wrapper it points at)
+    // is gone - so a raw stream pointer captured here is a heap-use-after-free
+    // waiting for a loop teardown. ReadStop() therefore moved to await_resume(),
+    // which by definition runs while the frame - and hence the stream it owns - is
+    // alive.
+    const int rc = stream_->ReadStart([slot](int status, std::string_view data) {
+      if (slot->aborted || slot->abandoned()) {
+        return;  // nobody is waiting any more (cancelled, or frame destroyed)
       }
       slot->error = status;
       if (status == 0) {
@@ -356,10 +361,11 @@ class StreamReadAwaiter {
     }
     slot_ = slot;
     if (token_.valid()) {
-      hook_ = detail::HookRegistration(token_.state(), [slot, stream]() {
-        if (!slot->aborted) {
-          stream->ReadStop();
-        }
+      // Same rule as the read callback: the hook resumes a coroutine, so it must be
+      // gone before that frame can be destroyed - and while it is live the frame
+      // owns the stream, which is why `stream` is safe to use here.
+      hook_ = detail::HookRegistration(token_.state(), [slot, stream = stream_]() {
+        stream->ReadStop();
         slot->Cancel();
       });
     }
@@ -374,6 +380,9 @@ class StreamReadAwaiter {
     if (slot_->aborted) {
       return Error(UV_ECANCELED);
     }
+    // One chunk per co_await: stop reading before handing the bytes out, so the
+    // next ReadFrom() starts a fresh read exactly when the caller asks for one.
+    stream_->ReadStop();
     if (slot_->error < 0) {
       return Error(slot_->error);
     }

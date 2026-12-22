@@ -51,6 +51,9 @@ struct TcpCore : HandleCore {
     // A connection torn down while somebody waits for its write queue to drain:
     // the queue will never fall on its own, so release those waiters too.
     detail::StreamFailDrainWaiters(this);
+    // And a coroutine parked in Read(): uv_close stops reading without ever
+    // calling the read callback, so it has to be failed here or it hangs.
+    detail::StreamFailReadWaiters(this);
   }
 };
 
