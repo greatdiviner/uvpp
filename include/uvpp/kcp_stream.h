@@ -116,7 +116,12 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
   // --- KCP specific -------------------------------------------------------
   KcpStats Stats() const;
   std::uint32_t conv() const noexcept;
-  const Endpoint& peer_endpoint() const noexcept;
+  /// The peer address. Value, not reference: it is the same accessor every other
+  /// `Stream` has (`Stream::peer_endpoint()`), so protocol code never has to know
+  /// it is talking to KCP.
+  Endpoint peer_endpoint() const override;
+  /// The local address this session's socket is bound to.
+  Endpoint local_endpoint() const override;
   /// True once the peer's FIN arrived (or the ARQ gave up).
   bool PeerFinished() const noexcept;
   /// Feeds one datagram from the demultiplexing socket; returns the `Input()`
@@ -170,8 +175,13 @@ class UVPP_API KcpListener final : public Listener,
   Task<Result<std::shared_ptr<Stream>>> Accept(CancelToken token = {}) override;
   void Close() noexcept override;
 
-  const Endpoint& local_endpoint() const noexcept;
-  std::size_t SessionCount() const noexcept;
+  Endpoint local_endpoint() const override;
+  /// Sessions currently open on this listener - the same count, under the same
+  /// name, as `StreamServer::connection_count()` and
+  /// `http::Server::connection_count()`.
+  std::size_t connection_count() const noexcept;
+  /// 3.22 spelling; kept so call sites written against it keep compiling.
+  std::size_t SessionCount() const noexcept { return connection_count(); }
   /// Reaps sessions silent for longer than |timeout|; 0 disables.
   void SetIdleTimeout(std::chrono::milliseconds timeout) noexcept;
 

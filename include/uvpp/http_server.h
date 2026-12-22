@@ -213,8 +213,12 @@ class UVPP_API Server : public std::enable_shared_from_this<Server> {
   /// Hard stop: closes the listener and every live connection now.
   void Close() noexcept;
 
-  const Endpoint& local_endpoint() const noexcept { return local_; }
-  std::size_t ConnectionCount() const noexcept { return sessions_.size(); }
+  Endpoint local_endpoint() const noexcept { return local_; }
+  /// Live connections - the same name and meaning as
+  /// `StreamServer::connection_count()`.
+  std::size_t connection_count() const noexcept { return sessions_.size(); }
+  /// 3.22 spelling.
+  std::size_t ConnectionCount() const noexcept { return connection_count(); }
   SessionSet& sessions() noexcept { return sessions_; }
   const ServerOptions& options() const noexcept { return options_; }
 

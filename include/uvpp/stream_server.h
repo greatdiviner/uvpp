@@ -25,9 +25,9 @@
 
 namespace uvpp {
 
-/// The policy a transport server runs under. `ListenOptions` is the shared part
+/// The options a transport server runs under. `ListenOptions` is the shared part
 /// (backlog); the rest is what "a server" adds on top of "a listener".
-struct StreamServerPolicy {
+struct StreamServerOptions {
   ListenOptions listen;
   /// Connections served at once. Beyond it an accepted connection is closed
   /// immediately rather than queued - a cap that queues is not a cap.
@@ -35,6 +35,9 @@ struct StreamServerPolicy {
   /// `Shutdown()` default grace period.
   std::chrono::milliseconds shutdown_grace{5000};
 };
+
+/// 3.22 name; kept so code written against it keeps compiling.
+using StreamServerPolicy = StreamServerOptions;
 
 /// A listener, the sessions it accepted, and the policy between them.
 ///
@@ -56,25 +59,25 @@ class UVPP_API StreamServer final : public std::enable_shared_from_this<StreamSe
   /// the accept loop, run it with `UVPP_GO`.
   static Result<std::shared_ptr<StreamServer>> Listen(Loop* loop, const Endpoint& local,
                                                       Handler handler,
-                                                      StreamServerPolicy policy = {});
+                                                      StreamServerOptions options = {});
   /// Same over any listener (`PipeListener`, `KcpListener`, ...). |local| is only
   /// used for `local_endpoint()`; pass a zero endpoint when unknown.
   static Result<std::shared_ptr<StreamServer>> Adopt(std::shared_ptr<Listener> listener,
                                                      Handler handler,
-                                                     StreamServerPolicy policy = {},
+                                                     StreamServerOptions options = {},
                                                      Endpoint local = {});
 
   /// `Listen` for a named pipe / Unix domain socket. Same object, same policy -
   /// the transport differs, the layer does not.
   static Result<std::shared_ptr<StreamServer>> ListenPipe(Loop* loop, std::string_view name,
                                                           Handler handler,
-                                                          StreamServerPolicy policy = {});
+                                                          StreamServerOptions options = {});
   /// `Listen` for KCP. `kcp` and `socket` tune the ARQ engine and the UDP socket.
   static Result<std::shared_ptr<StreamServer>> ListenKcp(Loop* loop, const Endpoint& local,
                                                          Handler handler,
                                                          KcpOptions kcp = {},
                                                          SocketOptions socket = {},
-                                                         StreamServerPolicy policy = {});
+                                                         StreamServerOptions options = {});
 
   StreamServer(const StreamServer&) = delete;
   StreamServer& operator=(const StreamServer&) = delete;
@@ -88,7 +91,7 @@ class UVPP_API StreamServer final : public std::enable_shared_from_this<StreamSe
   /// force what is left. Same shape as `http.Server.Shutdown`.
   Task<Result<StopReport>> Shutdown(std::chrono::milliseconds grace, CancelToken token = {});
   Task<Result<StopReport>> Shutdown(CancelToken token = {}) {
-    return Shutdown(policy_.shutdown_grace, token);
+    return Shutdown(options_.shutdown_grace, token);
   }
 
   /// Hard stop: close the listener and every live session now.
@@ -96,12 +99,21 @@ class UVPP_API StreamServer final : public std::enable_shared_from_this<StreamSe
 
   Loop* loop() const noexcept { return loop_; }
   Listener* listener() const noexcept { return listener_.get(); }
-  const Endpoint& local_endpoint() const noexcept { return local_; }
-  const StreamServerPolicy& policy() const noexcept { return policy_; }
-  void SetPolicy(StreamServerPolicy policy) noexcept { policy_ = policy; }
+  Endpoint local_endpoint() const noexcept { return local_; }
+  const StreamServerOptions& options() const noexcept { return options_; }
+  /// Runtime-adjustable part of the options: `max_connections` and
+  /// `shutdown_grace` take effect on the next accept / next `Shutdown()`; the
+  /// listener's backlog was already used at `Listen()` time and cannot change here.
+  void SetOptions(StreamServerOptions options) noexcept { options_ = options; }
+
+  /// 3.22 spellings.
+  const StreamServerOptions& policy() const noexcept { return options_; }
+  void SetPolicy(StreamServerOptions options) noexcept { SetOptions(options); }
 
   SessionSet& sessions() noexcept { return sessions_; }
-  std::size_t ConnectionCount() const noexcept { return sessions_.size(); }
+  std::size_t connection_count() const noexcept { return sessions_.size(); }
+  /// 3.22 spelling.
+  std::size_t ConnectionCount() const noexcept { return connection_count(); }
   /// "Is it accepting connections right now?" - the listener is open *and* a
   /// `Serve` owns it. Derived rather than remembered: after `Shutdown()` the stop
   /// coroutine and the accept loop resume at different ticks, and a stale flag
@@ -109,13 +121,13 @@ class UVPP_API StreamServer final : public std::enable_shared_from_this<StreamSe
   bool serving() const noexcept { return serving_.load() && listener_ && listener_->IsOpen(); }
 
  private:
-  StreamServer(std::shared_ptr<Listener> listener, Handler handler, StreamServerPolicy policy,
+  StreamServer(std::shared_ptr<Listener> listener, Handler handler, StreamServerOptions options,
                Endpoint local);
 
   Loop* loop_ = nullptr;
   std::shared_ptr<Listener> listener_;
   Handler handler_;
-  StreamServerPolicy policy_;
+  StreamServerOptions options_;
   Endpoint local_;
   SessionSet sessions_;
   std::atomic<bool> serving_{false};

@@ -386,6 +386,10 @@ std::string TcpStream::LocalName() const { return tcp_ ? tcp_->Local().ToString(
 
 std::string TcpStream::PeerName() const { return tcp_ ? tcp_->Remote().ToString() : std::string(); }
 
+Endpoint TcpStream::local_endpoint() const { return tcp_ ? tcp_->Local() : Endpoint{}; }
+
+Endpoint TcpStream::peer_endpoint() const { return tcp_ ? tcp_->Remote() : Endpoint{}; }
+
 Task<Result<std::string>> TcpStream::Read(CancelToken token) {
   if (!tcp_ || !tcp_->IsOpen()) {
     co_return Error(UV_EOF);
@@ -523,6 +527,8 @@ Result<std::shared_ptr<TcpListener>> TcpListener::Listen(const Endpoint& local, 
 Loop* TcpListener::loop() const noexcept { return server_ ? server_->loop() : nullptr; }
 
 bool TcpListener::IsOpen() const noexcept { return server_ && server_->IsOpen(); }
+
+Endpoint TcpListener::local_endpoint() const { return server_ ? server_->Local() : Endpoint{}; }
 
 Task<Result<std::shared_ptr<Stream>>> TcpListener::Accept(CancelToken token) {
   if (!server_) {
@@ -707,6 +713,10 @@ Result<std::shared_ptr<PipeListener>> PipeListener::Listen(const std::string& na
 Loop* PipeListener::loop() const noexcept { return server_ ? server_->loop() : nullptr; }
 
 bool PipeListener::IsOpen() const noexcept { return server_ && server_->IsOpen(); }
+
+// A pipe is addressed by name, not by an address: `local_endpoint()` stays empty
+// (the base default) and this is the accessor that answers.
+std::string PipeListener::local_name() const { return server_ ? server_->LocalName() : std::string(); }
 
 Task<Result<std::shared_ptr<Stream>>> PipeListener::Accept(CancelToken token) {
   if (!queue_) {

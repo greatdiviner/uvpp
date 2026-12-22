@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,9 +25,9 @@ using uvpp::Loop;
 using uvpp::LoopThread;
 using uvpp::Stream;
 using uvpp::StreamClient;
-using uvpp::StreamClientPolicy;
+using uvpp::StreamClientOptions;
 using uvpp::StreamServer;
-using uvpp::StreamServerPolicy;
+using uvpp::StreamServerOptions;
 using uvpp::Task;
 
 Task<void> EchoLine(std::shared_ptr<Stream> stream) {
@@ -83,7 +84,7 @@ Task<void> RunDial(StreamClient* client, Endpoint target, DialOutcome* out) {
   out->done = 1;
 }
 
-std::shared_ptr<StreamClient> MakeClient(LoopThread& thread, StreamClientPolicy policy) {
+std::shared_ptr<StreamClient> MakeClient(LoopThread& thread, StreamClientOptions policy) {
   std::shared_ptr<StreamClient> client;
   thread.RunInLoopSync([&]() {
     auto created = StreamClient::Create(thread.loop(), policy);
@@ -92,18 +93,40 @@ std::shared_ptr<StreamClient> MakeClient(LoopThread& thread, StreamClientPolicy 
   return client;
 }
 
+/// A name nothing else in the test run uses (POSIX sockets leave the path behind).
+std::string UniquePipeName(const char* tag) {
+  static std::atomic<int> counter{0};
+  const int seq = counter.fetch_add(1);
+#if defined(_WIN32)
+  const std::string base = std::string("uvpp-test-") + tag + "-" +
+                           std::to_string(::_getpid()) + "-" + std::to_string(seq);
+#else
+  const std::string base = std::string("/tmp/uvpp-test-") + tag + "-" +
+                           std::to_string(::getpid()) + "-" + std::to_string(seq) + ".sock";
+#endif
+  return uvpp::Pipe::Name(base);
+}
+
+void RemovePipeName(const std::string& name) {
+#if !defined(_WIN32)
+  std::remove(name.c_str());
+#else
+  (void)name;
+#endif
+}
+
 }  // namespace
 
 UVPP_TEST(stream_client, retries_a_refused_port_and_counts_attempts) {
   LoopThread thread("uvpp.stream_client.retry");
   CHECK_EQ(thread.Start(), 0);
 
-  StreamClientPolicy policy;
+  StreamClientOptions policy;
   policy.attempts = 3;
   policy.backoff = 5ms;
   std::shared_ptr<StreamClient> client = MakeClient(thread, policy);
   CHECK_TRUE(client != nullptr);
-  CHECK_EQ(client->policy().attempts, 3);
+  CHECK_EQ(client->options().attempts, 3);
 
   const unsigned short port = ClosedPort(thread);
   CHECK_TRUE(port != 0);
@@ -127,7 +150,7 @@ UVPP_TEST(stream_client, first_attempt_wins_against_a_live_server) {
   unsigned short port = 0;
   thread.RunInLoopSync([&]() {
     auto listened = StreamServer::Listen(thread.loop(), Endpoint::LoopbackIpv4(0), EchoLine,
-                                         StreamServerPolicy{});
+                                         StreamServerOptions{});
     if (!listened) return;
     server = *listened;
     port = server->local_endpoint().port();
@@ -135,7 +158,7 @@ UVPP_TEST(stream_client, first_attempt_wins_against_a_live_server) {
   });
   CHECK_TRUE(server != nullptr);
 
-  StreamClientPolicy policy;
+  StreamClientOptions policy;
   policy.attempts = 3;
   policy.backoff = 5ms;
   std::shared_ptr<StreamClient> client = MakeClient(thread, policy);
@@ -165,9 +188,9 @@ UVPP_TEST(stream_client, cancellation_and_bad_arguments) {
   CHECK_FALSE(created);
   CHECK_EQ(created.error(), UV_EINVAL);
 
-  std::shared_ptr<StreamClient> client = MakeClient(thread, StreamClientPolicy{});
+  std::shared_ptr<StreamClient> client = MakeClient(thread, StreamClientOptions{});
   CHECK_TRUE(client != nullptr);
-  CHECK_EQ(client->policy().attempts, 1);
+  CHECK_EQ(client->options().attempts, 1);
 
   uvpp::CancelSource source;
   std::atomic<int> status{-1};
@@ -185,6 +208,184 @@ UVPP_TEST(stream_client, cancellation_and_bad_arguments) {
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return done.load() == 1; }, 10s));
   CHECK_TRUE(status.load() != 0);
 
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(stream_client, the_stream_reports_the_same_endpoints_as_the_server) {
+  LoopThread thread("uvpp.stream_client.endpoints");
+  CHECK_EQ(thread.Start(), 0);
+
+  std::shared_ptr<StreamServer> server;
+  unsigned short port = 0;
+  thread.RunInLoopSync([&]() {
+    auto listened = StreamServer::Listen(thread.loop(), Endpoint::LoopbackIpv4(0), EchoLine);
+    if (!listened) return;
+    server = *listened;
+    port = server->local_endpoint().port();
+    UVPP_GO(thread.loop(), server->Serve());
+  });
+  CHECK_TRUE(server != nullptr);
+  CHECK_TRUE(port != 0);
+
+  std::shared_ptr<StreamClient> client = MakeClient(thread, StreamClientOptions{});
+  DialOutcome out;
+  UVPP_GO(thread.loop(), RunDial(client.get(), Endpoint::LoopbackIpv4(port), &out));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return out.done.get() == 1; }, 10s));
+  CHECK_EQ(out.status.get(), 0);
+
+  thread.RunInLoopSync([&]() {
+    // Layer by layer: the server, its listener and the connected stream all
+    // answer with the same port, and the stream also knows who it is talking to.
+    CHECK_EQ(server->local_endpoint().port(), port);
+    CHECK_TRUE(server->listener() != nullptr);
+    CHECK_EQ(server->listener()->local_endpoint().port(), port);
+    CHECK_TRUE(out.stream->local_endpoint().valid());
+    CHECK_EQ(out.stream->peer_endpoint().port(), port);
+    CHECK_TRUE(!out.stream->peer_name().empty());
+    CHECK_TRUE(!out.stream->local_name().empty());
+    CHECK_TRUE(out.stream->local_name() == out.stream->LocalName());
+    CHECK_EQ(server->connection_count(), std::size_t{1});
+    CHECK_EQ(server->ConnectionCount(), server->connection_count());
+  });
+
+  thread.RunInLoopSync([&]() {
+    if (out.stream) out.stream->Close();
+    server->Close();
+  });
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(stream_client, dial_pipe_uses_the_same_entry_point) {
+  LoopThread thread("uvpp.stream_client.pipe");
+  CHECK_EQ(thread.Start(), 0);
+
+  const std::string name = UniquePipeName("client-dial");
+  std::shared_ptr<StreamServer> server;
+  thread.RunInLoopSync([&]() {
+    auto listened = StreamServer::ListenPipe(thread.loop(), name, EchoLine);
+    if (!listened) return;
+    server = *listened;
+    UVPP_GO(thread.loop(), server->Serve());
+  });
+  CHECK_TRUE(server != nullptr);
+  // A pipe has a name, not an address - one of the two accessors answers.
+  thread.RunInLoopSync([&]() {
+    CHECK_FALSE(server->local_endpoint().valid());
+    CHECK_EQ(server->listener()->local_name(), name);
+  });
+
+  StreamClientOptions options;
+  options.attempts = 3;
+  options.backoff = 20ms;
+  std::shared_ptr<StreamClient> client = MakeClient(thread, options);
+
+  uvpp_test::Cell<int> status{-1};
+  uvpp_test::Cell<int> done{0};
+  uvpp_test::Text echoed;
+  std::shared_ptr<uvpp::PipeStream> dialed_stream;
+  thread.RunInLoopSync([&]() {
+    UVPP_GO(thread.loop(), [](StreamClient* target, std::string path,
+                              uvpp_test::Cell<int>* out_status, uvpp_test::Cell<int>* out_done,
+                              uvpp_test::Text* out_text,
+                              std::shared_ptr<uvpp::PipeStream>* out_stream) -> Task<void> {
+      auto dialed = co_await target->DialPipe(path);
+      if (!dialed) {
+        *out_status = dialed.error();
+        *out_done = 1;
+        co_return;
+      }
+      if ((*dialed).attempts != 1 || (*dialed).name != path) {
+        *out_status = UV_EINVAL;
+        *out_done = 1;
+        co_return;
+      }
+      *out_stream = (*dialed).stream;
+      auto wrote = co_await (*dialed).stream->Write("ping\n");
+      if (!wrote) {
+        *out_status = wrote.error();
+        *out_done = 1;
+        co_return;
+      }
+      auto line = co_await (*dialed).stream->ReadUntil("\n");
+      if (!line) {
+        *out_status = line.error();
+        *out_done = 1;
+        co_return;
+      }
+      out_text->append(line->data(), line->size());
+      *out_status = 0;
+      *out_done = 1;
+    }(client.get(), name, &status, &done, &echoed, &dialed_stream));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return done.get() == 1; }, 10s));
+  CHECK_EQ(status.get(), 0);
+  CHECK_EQ(echoed.str(), std::string("ping\n"));
+  CHECK_EQ(client->dial_count(), 1u);
+
+  thread.RunInLoopSync([&]() {
+    if (dialed_stream) dialed_stream->Close();
+    server->Close();
+  });
+  thread.Stop();
+  thread.Join();
+  RemovePipeName(name);
+}
+
+UVPP_TEST(stream_client, dial_kcp_uses_the_same_entry_point) {
+  LoopThread thread("uvpp.stream_client.kcp");
+  CHECK_EQ(thread.Start(), 0);
+
+  std::shared_ptr<StreamServer> server;
+  unsigned short port = 0;
+  thread.RunInLoopSync([&]() {
+    auto listened = StreamServer::ListenKcp(thread.loop(), Endpoint::LoopbackIpv4(0), EchoLine);
+    if (!listened) return;
+    server = *listened;
+    port = server->local_endpoint().port();
+    UVPP_GO(thread.loop(), server->Serve());
+  });
+  CHECK_TRUE(server != nullptr);
+  CHECK_TRUE(port != 0);
+
+  std::shared_ptr<StreamClient> client = MakeClient(thread, StreamClientOptions{});
+  uvpp_test::Cell<int> status{-1};
+  uvpp_test::Cell<int> done{0};
+  uvpp_test::Text echoed;
+  thread.RunInLoopSync([&]() {
+    UVPP_GO(thread.loop(), [](StreamClient* target, unsigned short kcp_port,
+                              uvpp_test::Cell<int>* out_status, uvpp_test::Cell<int>* out_done,
+                              uvpp_test::Text* out_text) -> Task<void> {
+      auto dialed = co_await target->DialKcp(Endpoint::LoopbackIpv4(kcp_port));
+      if (!dialed) {
+        *out_status = dialed.error();
+        *out_done = 1;
+        co_return;
+      }
+      auto wrote = co_await (*dialed)->Write("ping\n");
+      if (!wrote) {
+        *out_status = wrote.error();
+        *out_done = 1;
+        co_return;
+      }
+      auto line = co_await (*dialed)->ReadUntil("\n");
+      if (!line) {
+        *out_status = line.error();
+        *out_done = 1;
+        co_return;
+      }
+      out_text->append(line->data(), line->size());
+      *out_status = 0;
+      *out_done = 1;
+    }(client.get(), port, &status, &done, &echoed));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return done.get() == 1; }, 20s));
+  CHECK_EQ(status.get(), 0);
+  CHECK_EQ(echoed.str(), std::string("ping\n"));
+  CHECK_EQ(client->dial_count(), 1u);
+
+  thread.RunInLoopSync([&]() { server->Close(); });
   thread.Stop();
   thread.Join();
 }

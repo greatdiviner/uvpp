@@ -85,6 +85,21 @@ class UVPP_API Stream {
   virtual std::string LocalName() const = 0;
   virtual std::string PeerName() const = 0;
 
+  /// Canonical 3.23 spelling; `LocalName()` / `PeerName()` stay as the 3.x
+  /// names, so this is an addition rather than a rename.
+  std::string local_name() const { return LocalName(); }
+  std::string peer_name() const { return PeerName(); }
+
+  /// The local / peer **address**, when the transport has one.
+  ///
+  /// Empty for a transport that has a name instead of an address (a pipe) and
+  /// before a connection is up, so protocol code can ask unconditionally - the
+  /// same answer `StreamServer::local_endpoint()` and `DatagramServer` give one
+  /// layer up. Returned by value: `Endpoint` is a small value type, and a
+  /// reference into a handle that can close under you is a trap.
+  virtual Endpoint local_endpoint() const { return Endpoint{}; }
+  virtual Endpoint peer_endpoint() const { return Endpoint{}; }
+
   /// One chunk. `UV_EOF` when the peer closed its side.
   virtual Task<Result<std::string>> Read(CancelToken token = {}) = 0;
 
@@ -202,6 +217,16 @@ class UVPP_API Listener {
   virtual Task<Result<std::shared_ptr<Stream>>> Accept(CancelToken token = {}) = 0;
   virtual void Close() noexcept = 0;
 
+  /// Address / name this listener is bound to.
+  ///
+  /// The same pair every endpoint layer reports (`StreamServer`,
+  /// `http::Server`, `DatagramServer`), available on the transport object so a
+  /// caller that holds a bare `Listener` does not have to downcast to name its
+  /// own port. One of the two is empty by construction: a socket has an address,
+  /// a pipe has a name.
+  virtual Endpoint local_endpoint() const { return Endpoint{}; }
+  virtual std::string local_name() const { return {}; }
+
  protected:
   Listener() = default;
 };
@@ -220,6 +245,8 @@ class UVPP_API TcpStream final : public Stream {
   bool IsOpen() const noexcept override;
   std::string LocalName() const override;
   std::string PeerName() const override;
+  Endpoint local_endpoint() const override;
+  Endpoint peer_endpoint() const override;
 
   Task<Result<std::string>> Read(CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
@@ -268,6 +295,7 @@ class UVPP_API TcpListener final : public Listener {
   bool IsOpen() const noexcept override;
   Task<Result<std::shared_ptr<Stream>>> Accept(CancelToken token = {}) override;
   void Close() noexcept override;
+  Endpoint local_endpoint() const override;
 
  private:
   explicit TcpListener(std::shared_ptr<Tcp> server) noexcept;
@@ -330,6 +358,7 @@ class UVPP_API PipeListener final : public Listener {
   bool IsOpen() const noexcept override;
   Task<Result<std::shared_ptr<Stream>>> Accept(CancelToken token = {}) override;
   void Close() noexcept override;
+  std::string local_name() const override;
 
  private:
   PipeListener(std::shared_ptr<Pipe> server, int backlog);

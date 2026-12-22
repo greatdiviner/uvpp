@@ -2,6 +2,80 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.23.0
+
+命名对齐：把六个传输并排看之后剩下的五处不一致一次收掉。**无破坏性变化**——能只加不改的都只加了新接口，必须改的保留旧名转发；行为与默认值一律不变。
+
+### 为什么会有这一版
+
+3.22.0 立起三层之后，把 `tcp / pipe / kcp / udp / http(s) / ws(s)` 的类名与接口名放到一张表里看，剩下的问题只有两类：**同一件事有两个名字**，和**同一件事在某一层没有答案**。
+
+### 1. 地址访问器补到每一层
+
+- `Listener` 新增 `local_endpoint()` / `local_name()`（有默认实现，返回空）：手里只有一个 `Listener` 的人（`Adopt` 进来的、自己写 accept 循环的）不必再 `dynamic_cast` 到 `TcpListener` 才能报出监听端口。
+- `Stream` 新增 `local_endpoint()` / `peer_endpoint()`：协议层只在 `Stream&` 上工作，但记日志、做 ACL、按四元组分流都要地址。`TcpStream`/`KcpStream` 覆盖，`TlsStream`/`StreamFilter` 转给内层——TLS 之上的代码看到的是同一对地址。
+- `StreamServer` / `http::Server` / `KcpListener` 的 `local_endpoint()` 从 `const Endpoint&` 改为返回值：`Endpoint` 是 136 字节的值类型，而指向句柄内部缓冲的引用在句柄关闭后就是悬垂引用。源码兼容（`auto`/`const auto&`/直接取 `.port()` 都不受影响）。
+- `Stream` 新增 `local_name()` / `peer_name()`，`LocalName()`/`PeerName()` 保留（转发）。
+- **必须改的一处**：`KcpStream::peer_endpoint()` 从 `const Endpoint&` 改成 `Endpoint peer_endpoint() const override`。同名的基类/派生类访问器返回类型不同会触发**名字隐藏**——通过 `Stream*` 调用会静默拿到基类的空实现。
+
+### 2. `XxxPolicy` → `XxxOptions`：一个角色一个词
+
+`StreamServerPolicy` / `StreamClientPolicy` / `DatagramServerPolicy` / `DatagramClientPolicy` 改名为 `...Options`，旧名保留为 `using`；访问器 `policy()`/`SetPolicy()` 保留为一行的转发，规范形式是 `options()`/`SetOptions()`。库里其他每一种旋钮集合本来就叫 `XxxOptions`（`KcpOptions`/`SocketOptions`/`ListenOptions`/`ClientOptions`/`ServerOptions`/`TlsOptions`）。
+
+`fec::Policy` 不改：它描述"冗余怎么算"的算法策略并会在运行期按链路质量重算，不是构造旋钮。
+
+`DatagramServer` 顺便补上 `options()` / `SetOptions()`（原先只有构造时那份，没有读口）。
+
+### 3. `StreamClient` 覆盖全部连接型传输
+
+新增 `DialPipe(name, token)` 与 `DialKcp(endpoint, kcp, socket, token)`，与 `Dial`/`DialEndpoint` 同名同尾：
+
+| 方法 | 目标 | 重试 |
+| --- | --- | --- |
+| `Dial(host, port)` | TCP（解析 + 竞速） | 按 `attempts`/`backoff` |
+| `DialEndpoint(endpoint)` | TCP（已解析） | 按 `attempts`/`backoff` |
+| `DialPipe(name)` | pipe | 按 `attempts`/`backoff`，每次尝试新建句柄（失败的 `uv_pipe_connect` 不能复用） |
+| `DialKcp(endpoint)` | KCP | 一次。KCP 的 connect 是本地动作，没有握手可失败，"重试"没有意义 |
+
+`DialKcp` 返回 `Task` 但同步完成：统一的是调用形状（`co_await client->DialXxx(...)`），不是执行方式。保真层原样保留（`KcpStream::Dial`、`co_await ConnectPipe(pipe, name)`、`TcpStream::Create`、`Tcp::Connect`）。
+`DialPipe` 返回 `PipeDial{stream, name, attempts}`——pipe 有名字没有地址，塞一个永远空的 `Endpoint` 只会让返回值说谎。
+
+### 4. 一个计数，一个名字
+
+`connection_count()` 成为规范名（`KcpListener`、`StreamServer`、`http::Server`）；`SessionCount()` / `ConnectionCount()` 保留为转发。`SessionSet::size()` 不动，它是容器的 `size()`。
+
+### 5. 大小写：只给新接口定规矩
+
+新接口一律 snake_case；`IsOpen()`/`ReadStart()`/`WriteQueueSize()` 等 `uv_*` 直译名不动。为统一大小写去改 9 个头文件、11 个源文件、11 个测试文件，换来的只是审美一致，代价是这一版的 diff 全是噪音、看不出哪些是真语义变化。统一留给 4.0（同时删掉上面所有 3.x 别名），那时它是一次单独的机械重命名提交。
+
+### 6. 六个传输 = 六个命名空间：`tcp::` / `udp::` / `pipe::` / `kcp::` / `http::` / `ws::`
+
+新增 `uvpp/transports.h`（`uvpp.h` 已包含），给每个传输一份 `Client` / `Server` / `Session`：
+
+| 命名空间 | `Client` | `Server` | `Session` | 备注 |
+| --- | --- | --- | --- | --- |
+| `tcp::` | 新（包 `StreamClient`，只有 `Dial`/`DialEndpoint`） | 新（包 `StreamServer`） | `TcpStream` | `Listener` = `TcpListener` |
+| `pipe::` | 新（`Dial(name)`） | 新（`Listen(loop, name, ...)`） | `PipeStream` | `Server::local_name()` 而不是 `local_endpoint()` |
+| `kcp::` | 新（`Dial(endpoint, kcp, socket)`） | 新（`Listen(..., kcp, socket, options)`） | `KcpStream` | `Listener` = `KcpListener` |
+| `udp::` | `DatagramClient` | `DatagramServer` | **无** | 报文没有会话 |
+| `http::` | 已有 | 已有 | 新（= `Connection`） | |
+| `ws::` | 已有 | 新（= `http::Server`） | 新（= `ws::Connection`） | 升级发生在 `http::Server` 里 |
+
+**门面，不是第二套实现**：`tcp::Client` 只是持有 `StreamClient` 的 8 行转发，`engine()` 在每处都开着。所以"两种写法"里的第二种是引擎（跨传输、`Adopt`、`DialResult::from_cache`），不是另一条代码路径。
+
+- 门面的 `Dial` 统一返回 `Session`（`Result<shared_ptr<...::Session>>`），不再暴露 `DialResult`：门面回答"连上的是什么"，引擎回答"过程花了多少"（`engine()->dial_count()`）。
+- `udp` 故意没有 `Session`：一次交换的全部状态是 `from` + `payload`，两者都在 `Handler` 签名里；空壳 `Session` 只会让人问"它代表什么"。
+- `udp::Client`/`udp::Server` 是别名（那两个类本来就是 UDP 专属），`http::Session`/`ws::Session`/`ws::Server` 也是别名——零成本。
+- 门面的静态断言钉在 `tests/test_transports.cc` 里（`is_same`），别名不许悄悄变成子类或拷贝。
+
+- `udp::Server::ContextHandler`：新增 `(self, from, payload)` 签名 + 对应的 `Listen` 重载。原来的 `(from, payload)` 保留（只统计/只记日志的 handler 不需要 server），但"收到什么回什么"不再需要把 server 存进全局变量——`self.socket()->SendTo(...)` 就在参数里。至此三种服务端的 handler 一致：能回的东西都在参数里（`Stream` / `Connection&` / `self + from`）。
+`fec::Policy`、`KcpConfig` 这类历史别名不受影响。
+
+### 用例与验证
+
+- 369 → **391** 个用例（主构型，46 组 → 48 组）。新增 `transports.*`（4 个：`tcp::`/`pipe::`/`kcp::`/`udp::` 各一条端到端，外加 13 条 `is_same` 静态断言）、`stream_client.the_stream_reports_the_same_endpoints_as_the_server`（server / listener / stream 三层地址一致、`connection_count()` 与旧名一致）、`stream_client.dial_pipe_uses_the_same_entry_point`、`stream_client.dial_kcp_uses_the_same_entry_point`。
+- 无 zlib 构型 373 用例、ASan/UBSan 构型 385 用例，均 0 失败；30 个示例全部 exit 0。
+
 ## 3.22.0
 
 三层化：`XxxClient` / `XxxServer` / `XxxService`。**无破坏性变化**（`http::Server` 的路由成员全部保留为转发）。新增 `uvpp/stream_server.h`、`uvpp/stream_client.h`、`uvpp/http_service.h`、`uvpp/datagram.h`，`ws_client.h` 补 `ws::Client`。

@@ -21,9 +21,9 @@ using uvpp::Endpoint;
 using uvpp::Loop;
 using uvpp::Stream;
 using uvpp::StreamClient;
-using uvpp::StreamClientPolicy;
+using uvpp::StreamClientOptions;
 using uvpp::StreamServer;
-using uvpp::StreamServerPolicy;
+using uvpp::StreamServerOptions;
 using uvpp::Task;
 
 /// One session: echo lines until the peer closes. The server owns the `Stream`
@@ -40,7 +40,7 @@ Task<void> EchoSession(std::shared_ptr<Stream> stream) {
 /// The client: one dial, one line, one answer. Retries are the client layer's job,
 /// so this code does not contain a loop or a backoff.
 Task<int> ClientRound(Loop* loop, Endpoint server, std::string* echoed) {
-  auto client = StreamClient::Create(loop, StreamClientPolicy{.attempts = 3, .backoff = 50ms});
+  auto client = StreamClient::Create(loop, StreamClientOptions{.attempts = 3, .backoff = 50ms});
   if (!client) co_return client.error();
   auto conn = co_await (*client)->DialEndpoint(server);
   if (!conn) co_return conn.error();
@@ -74,11 +74,11 @@ Task<int> DatagramRound(Loop* loop) {
   auto server = DatagramServer::Listen(
       loop, Endpoint::LoopbackIpv4(0),
       [echo](const Endpoint& from, std::string_view payload) { return (*echo)(from, payload); },
-      uvpp::DatagramServerPolicy{});
+      uvpp::DatagramServerOptions{});
   if (!server) co_return server.error();
   std::shared_ptr<DatagramServer> running = *server;
   echo->server = running.get();
-  uvpp::Spawn(loop, running->Serve());
+  UVPP_GO(loop, running->Serve());
 
   auto client = DatagramClient::Create(loop);
   if (!client) co_return client.error();
@@ -110,18 +110,18 @@ int main() {
   }
 
   auto server = StreamServer::Listen(loop.get(), Endpoint::LoopbackIpv4(0), EchoSession,
-                                     StreamServerPolicy{});
+                                     StreamServerOptions{});
   if (!server) {
     std::fprintf(stderr, "listen failed: %s\n", uvpp::StrError(server.error()).c_str());
     return 1;
   }
   const Endpoint bound = (*server)->local_endpoint();
   std::printf("serving on %s\n", bound.ToString().c_str());
-  uvpp::Spawn(loop.get(), (*server)->Serve());
+  UVPP_GO(loop.get(), (*server)->Serve());
 
   std::string echoed;
   int status = -1;
-  uvpp::Spawn(loop.get(), Run(loop.get(), bound, &echoed, &status));
+  UVPP_GO(loop.get(), Run(loop.get(), bound, &echoed, &status));
   loop->Run();
   (*server)->Close();
 

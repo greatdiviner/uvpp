@@ -28,13 +28,14 @@ bool Retryable(int error) noexcept {
 
 }  // namespace
 
-StreamClient::StreamClient(Loop* loop, StreamClientPolicy policy, std::shared_ptr<Dialer> dialer)
-    : loop_(loop), policy_(policy), dialer_(std::move(dialer)) {}
+StreamClient::StreamClient(Loop* loop, StreamClientOptions options,
+                           std::shared_ptr<Dialer> dialer)
+    : loop_(loop), options_(options), dialer_(std::move(dialer)) {}
 
 StreamClient::~StreamClient() = default;
 
 Result<std::shared_ptr<StreamClient>> StreamClient::Create(Loop* loop,
-                                                           StreamClientPolicy policy) {
+                                                           StreamClientOptions options) {
   if (loop == nullptr) {
     return Error(UV_EINVAL);
   }
@@ -43,19 +44,19 @@ Result<std::shared_ptr<StreamClient>> StreamClient::Create(Loop* loop,
   if (!dialer) {
     return Error(rc != 0 ? rc : UV_ENOMEM);
   }
-  dialer->SetOptions(policy.dial);
-  if (policy.attempts < 1) {
-    policy.attempts = 1;
+  dialer->SetOptions(options.dial);
+  if (options.attempts < 1) {
+    options.attempts = 1;
   }
-  return std::shared_ptr<StreamClient>(new StreamClient(loop, policy, std::move(dialer)));
+  return std::shared_ptr<StreamClient>(new StreamClient(loop, options, std::move(dialer)));
 }
 
 Task<Result<DialResult>> StreamClient::Dial(std::string host, unsigned short port,
-                                           CancelToken token) {
+                                            CancelToken token) {
   Result<DialResult> last = Error(UV_ECONNREFUSED);
-  for (int attempt = 0; attempt < policy_.attempts; ++attempt) {
-    if (attempt > 0 && policy_.backoff.count() > 0) {
-      co_await SleepFor(policy_.backoff, token);
+  for (int attempt = 0; attempt < options_.attempts; ++attempt) {
+    if (attempt > 0 && options_.backoff.count() > 0) {
+      co_await SleepFor(options_.backoff, token);
     }
     if (token.cancelled()) {
       co_return Error(UV_ECANCELED);
@@ -74,9 +75,9 @@ Task<Result<DialResult>> StreamClient::Dial(std::string host, unsigned short por
 
 Task<Result<DialResult>> StreamClient::DialEndpoint(Endpoint remote, CancelToken token) {
   Result<DialResult> last = Error(UV_ECONNREFUSED);
-  for (int attempt = 0; attempt < policy_.attempts; ++attempt) {
-    if (attempt > 0 && policy_.backoff.count() > 0) {
-      co_await SleepFor(policy_.backoff, token);
+  for (int attempt = 0; attempt < options_.attempts; ++attempt) {
+    if (attempt > 0 && options_.backoff.count() > 0) {
+      co_await SleepFor(options_.backoff, token);
     }
     if (token.cancelled()) {
       co_return Error(UV_ECANCELED);
@@ -91,6 +92,52 @@ Task<Result<DialResult>> StreamClient::DialEndpoint(Endpoint remote, CancelToken
     }
   }
   co_return last;
+}
+
+Task<Result<PipeDial>> StreamClient::DialPipe(std::string name, CancelToken token) {
+  Result<PipeDial> last = Error(UV_ENOENT);
+  for (int attempt = 0; attempt < options_.attempts; ++attempt) {
+    if (attempt > 0 && options_.backoff.count() > 0) {
+      co_await SleepFor(options_.backoff, token);
+    }
+    if (token.cancelled()) {
+      co_return Error(UV_ECANCELED);
+    }
+    ++dial_count_;
+    // A fresh handle per attempt: a failed `uv_pipe_connect` leaves the handle
+    // unusable, so reusing it would turn "retry" into "fail twice".
+    int rc = 0;
+    std::shared_ptr<Pipe> pipe = Pipe::Create(loop_, &rc);
+    if (!pipe) {
+      co_return Result<PipeDial>(Error(rc != 0 ? rc : UV_ENOMEM));
+    }
+    Result<void> connected = co_await ConnectPipe(pipe.get(), name);
+    if (!connected) {
+      last = Result<PipeDial>(Error(connected.error()));
+      if (!Retryable(connected.error())) {
+        co_return last;
+      }
+      continue;
+    }
+    co_return PipeDial{PipeStream::Create(std::move(pipe)), std::move(name),
+                       static_cast<std::size_t>(attempt) + 1};
+  }
+  co_return last;
+}
+
+Task<Result<std::shared_ptr<KcpStream>>> StreamClient::DialKcp(Endpoint remote,
+                                                               const KcpOptions& config,
+                                                               const SocketOptions& socket,
+                                                               CancelToken token) {
+  if (token.cancelled()) {
+    co_return Error(UV_ECANCELED);
+  }
+  ++dial_count_;
+  // `KcpStream::Dial` is synchronous (bind + connect on a datagram socket have no
+  // handshake to wait for). Wrapped in a `Task` anyway so every transport is
+  // dialed with the same `co_await client->DialXxx(...)` shape; it completes
+  // without ever suspending.
+  co_return KcpStream::Dial(loop_, remote, config, socket);
 }
 
 #endif  // UVPP_HAS_DNS

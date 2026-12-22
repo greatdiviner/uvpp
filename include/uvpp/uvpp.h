@@ -54,6 +54,7 @@
 #include <uvpp/tls.h>
 #include <uvpp/tcp.h>
 #include <uvpp/timer.h>
+#include <uvpp/transports.h>
 #include <uvpp/udp.h>
 #include <uvpp/version.h>
 #include <uvpp/work.h>

@@ -36,6 +36,10 @@ std::string StreamFilter::LocalName() const { return inner_->LocalName(); }
 
 std::string StreamFilter::PeerName() const { return inner_->PeerName(); }
 
+Endpoint StreamFilter::local_endpoint() const { return inner_->local_endpoint(); }
+
+Endpoint StreamFilter::peer_endpoint() const { return inner_->peer_endpoint(); }
+
 Task<Result<std::string>> StreamFilter::Read(CancelToken token) {
   for (;;) {
     if (!decoded_.empty()) {

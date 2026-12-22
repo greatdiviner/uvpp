@@ -542,7 +542,9 @@ KcpStats KcpStream::Stats() const { return impl_->conn ? impl_->conn->Stats() : 
 
 std::uint32_t KcpStream::conv() const noexcept { return impl_->conv; }
 
-const Endpoint& KcpStream::peer_endpoint() const noexcept { return impl_->peer; }
+Endpoint KcpStream::peer_endpoint() const { return impl_->peer; }
+
+Endpoint KcpStream::local_endpoint() const { return impl_->local; }
 
 bool KcpStream::PeerFinished() const noexcept { return impl_->fin_received; }
 
@@ -824,9 +826,9 @@ Loop* KcpListener::loop() const noexcept { return impl_->loop; }
 
 bool KcpListener::IsOpen() const noexcept { return !impl_->closed; }
 
-const Endpoint& KcpListener::local_endpoint() const noexcept { return impl_->local; }
+Endpoint KcpListener::local_endpoint() const { return impl_->local; }
 
-std::size_t KcpListener::SessionCount() const noexcept {
+std::size_t KcpListener::connection_count() const noexcept {
   std::size_t live = 0;
   for (const auto& entry : impl_->sessions) {
     if (entry.second->IsOpen() || entry.second->IsClosing()) ++live;

@@ -22,7 +22,7 @@ using uvpp::Loop;
 using uvpp::LoopThread;
 using uvpp::Stream;
 using uvpp::StreamServer;
-using uvpp::StreamServerPolicy;
+using uvpp::StreamServerOptions;
 using uvpp::Task;
 using uvpp::TcpStream;
 
@@ -40,7 +40,7 @@ struct Server {
   unsigned short port = 0;
 };
 
-bool StartEchoServer(LoopThread& thread, StreamServerPolicy policy, Server* out) {
+bool StartEchoServer(LoopThread& thread, StreamServerOptions policy, Server* out) {
   bool ok = false;
   thread.RunInLoopSync([&]() {
     auto listened = StreamServer::Listen(thread.loop(), Endpoint::LoopbackIpv4(0), EchoLine,
@@ -102,7 +102,7 @@ UVPP_TEST(stream_server, serves_echo_and_tracks_sessions) {
   CHECK_EQ(thread.Start(), 0);
 
   Server server;
-  CHECK_TRUE(StartEchoServer(thread, StreamServerPolicy{}, &server));
+  CHECK_TRUE(StartEchoServer(thread, StreamServerOptions{}, &server));
   CHECK_TRUE(server.server != nullptr);
   CHECK_TRUE(server.port != 0);
   CHECK_TRUE(server.server->serving());
@@ -115,7 +115,7 @@ UVPP_TEST(stream_server, serves_echo_and_tracks_sessions) {
 
   // The session is removed once its handler returns; the accept loop keeps going.
   CHECK_TRUE(uvpp_test::WaitFor(
-      [&]() { return server.server->ConnectionCount() == 0; }, 10s));
+      [&]() { return server.server->connection_count() == 0; }, 10s));
 
   std::atomic<int> graceful{-1};
   thread.RunInLoopSync([&]() {
@@ -137,7 +137,7 @@ UVPP_TEST(stream_server, connection_cap_closes_the_excess) {
   LoopThread thread("uvpp.stream_server.cap");
   CHECK_EQ(thread.Start(), 0);
 
-  StreamServerPolicy policy;
+  StreamServerOptions policy;
   policy.max_connections = 1;
   Server server;
   CHECK_TRUE(StartEchoServer(thread, policy, &server));
@@ -155,7 +155,7 @@ UVPP_TEST(stream_server, connection_cap_closes_the_excess) {
     }(thread.loop(), server.port, &held));
   });
   CHECK_TRUE(uvpp_test::WaitFor(
-      [&]() { return server.server->ConnectionCount() == 1; }, 10s));
+      [&]() { return server.server->connection_count() == 1; }, 10s));
 
   // The second connection is accepted and closed straight away: read gets EOF.
   ClientOutcome out;
@@ -201,6 +201,11 @@ UVPP_TEST(stream_server, listen_kcp_shares_the_same_lifecycle) {
   });
   CHECK_TRUE(server != nullptr);
   CHECK_TRUE(server->local_endpoint().port() != 0);
+  // The listener answers the same question as the server wrapping it - that is the
+  // point of putting `local_endpoint()` on `Listener` rather than only on the
+  // concrete transports.
+  CHECK_EQ(server->listener()->local_endpoint().port(), server->local_endpoint().port());
+  CHECK_TRUE(server->listener()->local_name().empty());
 
   thread.RunInLoopSync([&]() { server->Close(); });
   thread.Stop();

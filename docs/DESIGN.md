@@ -1612,6 +1612,140 @@ GCC 11.4 对 `co_await` 完整表达式里创建的**聚合初始化临时量**�
 - `Server` 不做协议编解码，`Client` 不做重定向之类的协议语义——那些属于 `http::Client`/`http::Server` 这一层，而不是 `StreamClient`/`StreamServer`。
 - `Adopt(listener, ...)` 是"我已经有一个别人给的 listener"的出口（测试、`reuse_port` 多进程共享、从别处接管）：`StreamServer` 因此不必知道每一种 listener 的构造方式。
 
+## 17.30 命名对齐：地址、Options、Dial 的最后一公里
+
+3.22.0 把三层立起来之后，把六个传输的类名和接口名并排放，剩下的不一致只有五处——它们都不是"好不好看"，而是"同一件事有两个名字"或"同一件事某一层没答案"。3.23.0 一次收掉，原则是：**能只加不改的就只加，必须改的留旧名，行为一律不变**。
+
+### 1. 地址：三层给同一个答案
+
+| 层 | 访问器 | 谁需要它 |
+| --- | --- | --- |
+| `Listener` | `local_endpoint()` / `local_name()` | 手里只有一个 `Listener` 的人（`Adopt` 进来的、自己写 accept 循环的）不该为了报一句"监听在 8080"去 `dynamic_cast` 到 `TcpListener` |
+| `Stream` | `local_endpoint()` / `peer_endpoint()` | 协议层只在 `Stream&` 上工作，却经常要记日志、做 ACL、按四元组分流 |
+| `Client` / `Server` | `local_endpoint()` | 已经存在，现在与上面两层同名同义 |
+
+三个决定：
+
+- **成对**：`local_endpoint()` 与 `local_name()` 都返回**值**，默认空。socket 有地址、pipe 有名字，所以"哪个是空的"由传输决定，调用方不必先问类型。返回 `Endpoint` 而不是 `const Endpoint&`：`Endpoint` 是 136 字节的值类型，而一个指向句柄内部缓冲的引用在句柄关闭后就是悬垂引用——这类 bug 不值 136 字节。
+- **非纯虚 + 默认空**：`Stream` 是给协议层用的接口，给它加纯虚函数等于让每个实现（含测试里的 `MockStream`、用户自己的装饰器）都改一遍。默认实现返回空，`TcpStream`/`KcpStream` 覆盖，`TlsStream`/`StreamFilter` 把问题转给内层——所以"TLS 之上的 protocol code 看到的是同一对地址"是构造出来的，不是碰巧。
+- **`KcpStream::peer_endpoint()` 从 `const Endpoint&` 改成 `Endpoint`**：同一个名字在基类里返回值、在派生类里返回引用，会导致**名字隐藏**——通过 `Stream*` 调用拿到的是基类的空实现，而不是 KCP 的真实地址，编译期一声不响。这是必须改的那一类。
+
+### 2. `Policy` → `Options`：一个词
+
+3.22.0 引入了 `StreamServerPolicy`/`StreamClientPolicy`/`DatagramServerPolicy`/`DatagramClientPolicy`，而库里其他每一种旋钮集合都叫 `XxxOptions`（`KcpOptions`、`SocketOptions`、`ListenOptions`、`ClientOptions`、`ServerOptions`、`TlsOptions`…）。同一个角色两个词，只说明它是分两次写的。
+
+3.23.0 统一成 `XxxOptions`，旧的三个名字保留为 `using`：
+
+```cpp
+struct StreamServerOptions { ListenOptions listen; std::size_t max_connections = 1024;
+                             std::chrono::milliseconds shutdown_grace{5000}; };
+using StreamServerPolicy = StreamServerOptions;   // 3.22 名字，保留到 4.0
+```
+
+访问器同理：`options()` / `SetOptions()` 是规范形式，`policy()` / `SetPolicy()` 作为一行的转发保留。
+
+`fec::Policy` **不改**：它描述的是"冗余怎么算"的算法策略（自适应参数、冗余比），不是"这个对象怎么构造"的旋钮，而且它会真的在运行期被 FEC 引擎按链路质量重算。同名不同义的两个东西，不该为了字面整齐合并。
+
+### 3. `Dial`：三个传输，一个动词，但不假装语义相同
+
+`StreamClient` 现在覆盖全部连接型传输：
+
+| 方法 | 目标 | 会不会重试 | 为什么 |
+| --- | --- | --- | --- |
+| `Dial(host, port)` | TCP | 会（`attempts`/`backoff`） | 解析、竞速、连接都可能失败且可恢复 |
+| `DialEndpoint(endpoint)` | TCP（已解析） | 会 | 同上，只是省掉 DNS |
+| `DialPipe(name)` | Unix socket / 命名管道 | 会 | 对端还没起来时是 `ENOENT`/`ECONNREFUSED`，正是重试的典型场景 |
+| `DialKcp(endpoint)` | KCP over UDP | **不会**（一次） | KCP 的 connect 是本地动作：bind + 记下对端，没有握手可失败，也就没有"再试一次"可言 |
+
+三条落地细节：
+
+- `DialPipe` 每次尝试都新建 `Pipe` 句柄。`uv_pipe_connect` 失败后句柄不能复用，复用会把"重试"变成"失败两次"。
+- `DialKcp` 返回 `Task<Result<...>>` 但仍然同步完成：统一的是**调用形状**（`co_await client->DialXxx(...)`），不是执行方式。写文档比写一个假的异步更有价值。
+- 保真层原样保留：`KcpStream::Dial`、`co_await ConnectPipe(pipe, name)`、`TcpStream::Create(tcp)`、`Tcp::Connect`。它们是"我就要这一个句柄，别替我重试"的出口，也是 `StreamClient` 内部的实现。
+
+### 4. 一个计数，一个名字
+
+`SessionCount()`（`KcpListener`）、`ConnectionCount()`（`StreamServer`、`http::Server`）、`sessions().size()` 说的是同一件事。规范名 `connection_count()`；`ConnectionCount()` / `SessionCount()` 保留为一行转发。`SessionSet::size()` 不动——它是容器的 `size()`，跟 STL 一致。
+
+### 5. 大小写：为什么不趁机全改成 snake_case
+
+库里两种风格都有来源：`IsOpen()`/`ReadStart()`/`WriteQueueSize()` 是 `uv_is_active`/`uv_read_start` 的逐条直译，出现在句柄层与 `Stream` 的传输契约上；`local_endpoint()`/`serving()`/`dial_count()` 是 3.20 之后新写的，贴 C++ 标准库。
+
+3.23.0 的决定是：**新接口一律 snake_case，已有名字不动**。理由不是"改不动"，而是"改了不值"——`IsOpen → is_open` 要动 9 个头文件、11 个源文件、11 个测试文件，换来的只是审美一致，却把这一版的 diff 埋进噪音里，还让"哪些是真语义变化"变得难审。统一大小写留给 4.0（配合删掉所有 3.x 别名），那时它是一次纯粹的机械重命名，可以单独一个提交、单独验证。
+
+### 别名清单（4.0 删除）
+
+```cpp
+using StreamServerPolicy   = StreamServerOptions;    using StreamClientPolicy   = StreamClientOptions;
+using DatagramServerPolicy = DatagramServerOptions;  using DatagramClientPolicy = DatagramClientOptions;
+Xxx::policy() / SetPolicy()        -> options() / SetOptions()
+ConnectionCount() / SessionCount() -> connection_count()
+LocalName() / PeerName()           -> local_name() / peer_name()（Stream 上两者都在，转发）
+```
+
+## 17.31 六个传输，六个命名空间：`tcp::` / `udp::` / `pipe::` / `kcp::` / `http::` / `ws::`
+
+§17.28 解释了为什么后缀说明**责任**而不是传输（`Stream` 是连接、`Listener` 是 acceptor）。但那张表只回答了"这是个什么东西"，没有回答"我要做 TCP 的时候写哪三个名字"。把六个传输按同一句式写出来，差集就露出来了：
+
+| 想要 | 3.22 的写法 | 3.23 的写法 |
+| --- | --- | --- |
+| TCP 客户端 / 服务端 / 连接 | `StreamClient` / `StreamServer` / `TcpStream` | `tcp::Client` / `tcp::Server` / `tcp::Session` |
+| 管道 | 同一个 `StreamClient`（`DialPipe`）/ `StreamServer`（`ListenPipe`）/ `PipeStream` | `pipe::Client` / `pipe::Server` / `pipe::Session` |
+| KCP | 同上（`DialKcp`/`ListenKcp`）/ `KcpStream` | `kcp::Client` / `kcp::Server` / `kcp::Session` |
+| UDP | `DatagramClient` / `DatagramServer` / — | `udp::Client` / `udp::Server` / **没有** `Session` |
+| HTTP | `http::Client` / `http::Server` / `http::Connection` | `http::Client` / `http::Server` / `http::Session` |
+| WebSocket | `ws::Client` / `http::Server` / `ws::Connection` | `ws::Client` / `ws::Server` / `ws::Session` |
+
+### 门面，不是第二套实现
+
+`transports.h` 里没有新的 I/O。`tcp::Client` 持一个 `uvpp::StreamClient`，`tcp::Server` 持一个 `uvpp::StreamServer`，每个门面 8~12 行转发。这一条很重要：**两套实现会分叉，两层名字不会**。`engine()` 在每个门面上都开着，需要 `DialResult::from_cache`、需要在同一个客户端上拨两种传输、需要 `Adopt` 一个别人给的 listener 时，回到引擎即可。
+
+三个后果，都是想要的：
+
+1. **门面比引擎窄**：`tcp::Client` 没有 `DialPipe`，`pipe::Server` 没有 `ListenKcp`，`kcp::Server` 没有 `local_name()`。以前"`StreamServer` 能听 KCP"这件事靠文档说明，现在靠类型说不了谎。
+2. **返回值统一成 `Session`**：`tcp::Client::Dial` 返回 `Result<shared_ptr<tcp::Session>>`，不是 `DialResult`。重试次数、`from_cache` 这类信息留在 `engine()->dial_count()` 上——门面回答"连上了吗、连到的是什么"，引擎回答"过程花了多少"。
+3. **`udp` 没有 `Session`**。报文没有身份：一次交换的全部状态就是 `from` + `payload`，两者都在 `udp::Server::Handler` 的签名里。造一个 `struct Session {}` 只会让表格好看，然后每个使用者都要问"它到底代表什么"。
+
+### `ws::Server` 是 `http::Server`，这是结论不是偷懒
+
+§17.28 写过"不造 `ws::Server`"，理由仍然成立：升级发生在 `http::Server::OnWebSocket` 里，101 之后两端都是 `ws::Connection`。所以 3.23 给的是**别名**：
+
+```cpp
+namespace ws { using Server = http::Server; using Session = Connection; }
+```
+
+也就是说 `ws::Server` 确实存在、确实是那个能收 WebSocket 的东西，而它同时还能收普通 HTTP——因为那本来就是它。硬包一层"只暴露 WS 相关方法"的类，会让"HTTP 与 WS 共享一个 listener"这件事从类型层面消失，而那正是这个库想要的形状。
+
+### 处理函数的签名跟着"有没有会话"走
+
+统一命名的收益到 handler 这一步会遇到一个真实差异：流式服务端的 handler 拿到的是 session（`std::shared_ptr<Stream>`，读它的请求、写它的响应），报文的 handler 没有 session 可拿——一次交换的全部信息是"谁发的 + 发了什么"。
+
+`DatagramServer` 原本只有 `(from, payload)` 这一种签名，于是"收到什么就回什么"必须先把 server 存到一个全局变量里才能在 handler 里调 `socket()->SendTo(...)`：`Server` 明明就在那儿，却拿不到。3.23 加了第二种签名：
+
+```cpp
+using Handler        = std::function<Task<void>(const Endpoint& from, std::string_view payload)>;
+using ContextHandler = std::function<Task<void>(DatagramServer& self, const Endpoint& from,
+                                                std::string_view payload)>;
+```
+
+两个 `Listen` 重载，同一个 server。旧签名保留：只统计、只打日志、只做校验的 handler 确实不需要 server。需要回复就写 `ContextHandler`，`self.socket()->SendTo(from, payload)`——没有全局变量，也没有"这个指针会不会在 handler 跑之前死掉"的问题（`self` 是引用，生命周期由 `Serve` 保证）。
+
+因此三层的 handler 形状是一致的，差异只在**被回复的载体**：
+
+| | handler 收到的 | 怎么回 |
+| --- | --- | --- |
+| `StreamServer`（tcp/pipe/kcp） | `std::shared_ptr<Stream>` | `co_await session->Write(...)` |
+| `http::Server` | `Connection&`（引用，活在调用期间） | `co_await conn.Respond(...)` |
+| `DatagramServer` | `(self, from, payload)` | `self.socket()->SendTo(from, ...)` |
+
+三者的共同点：**能回的东西都在参数里**，库里没有一个需要 handler 去全局找的隐式上下文。
+
+### 什么时候用门面，什么时候用引擎
+
+- 只涉及一种传输：用门面。这是推荐写法，也 `examples/transport_namespaces.cc` 演示的写法。
+- 一份代码要在 TCP / 管道 / KCP 之间切换：用引擎（`StreamServer` + `Listener`、`Stream` 回调），或者干脆模板化在 `Stream` 上——门面的价值是"说清是哪种传输"，不是"抹平传输差异"。
+- 需要 `Adopt`、`SessionSet::Snapshot`、`DialResult` 的细节、或一个客户端拨多种传输：用引擎，`engine()` 就在门面上。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

@@ -10,22 +10,22 @@
 namespace uvpp {
 
 StreamServer::StreamServer(std::shared_ptr<Listener> listener, Handler handler,
-                           StreamServerPolicy policy, Endpoint local)
+                           StreamServerOptions options, Endpoint local)
     : loop_(listener ? listener->loop() : nullptr),
       listener_(std::move(listener)),
       handler_(std::move(handler)),
-      policy_(policy),
+      options_(options),
       local_(local) {}
 
 StreamServer::~StreamServer() = default;
 
 Result<std::shared_ptr<StreamServer>> StreamServer::Listen(Loop* loop, const Endpoint& local,
                                                            Handler handler,
-                                                           StreamServerPolicy policy) {
+                                                           StreamServerOptions options) {
   if (loop == nullptr) {
     return Error(UV_EINVAL);
   }
-  Result<std::shared_ptr<TcpListener>> listener = TcpListener::Listen(loop, local, policy.listen);
+  Result<std::shared_ptr<TcpListener>> listener = TcpListener::Listen(loop, local, options.listen);
   if (!listener) {
     return Error(listener.error());
   }
@@ -34,49 +34,49 @@ Result<std::shared_ptr<StreamServer>> StreamServer::Listen(Loop* loop, const End
     bound = handle->Local();
   }
   return std::shared_ptr<StreamServer>(
-      new StreamServer(std::move(*listener), std::move(handler), policy, bound));
+      new StreamServer(std::move(*listener), std::move(handler), options, bound));
 }
 
 Result<std::shared_ptr<StreamServer>> StreamServer::ListenPipe(Loop* loop, std::string_view name,
                                                                Handler handler,
-                                                               StreamServerPolicy policy) {
+                                                               StreamServerOptions options) {
   if (loop == nullptr) {
     return Error(UV_EINVAL);
   }
   Result<std::shared_ptr<PipeListener>> listener =
-      PipeListener::Listen(loop, std::string(name), policy.listen);
+      PipeListener::Listen(loop, std::string(name), options.listen);
   if (!listener) {
     return Error(listener.error());
   }
   // A pipe name is not a socket address; `local_endpoint()` stays empty.
-  return Adopt(std::move(*listener), std::move(handler), policy, Endpoint{});
+  return Adopt(std::move(*listener), std::move(handler), options, Endpoint{});
 }
 
 Result<std::shared_ptr<StreamServer>> StreamServer::ListenKcp(Loop* loop, const Endpoint& local,
                                                              Handler handler, KcpOptions kcp,
                                                              SocketOptions socket,
-                                                             StreamServerPolicy policy) {
+                                                             StreamServerOptions options) {
   if (loop == nullptr) {
     return Error(UV_EINVAL);
   }
   Result<std::shared_ptr<KcpListener>> listener =
-      KcpListener::Listen(loop, local, kcp, socket, policy.listen);
+      KcpListener::Listen(loop, local, kcp, socket, options.listen);
   if (!listener) {
     return Error(listener.error());
   }
-  return Adopt(std::move(*listener), std::move(handler), policy,
+  return Adopt(std::move(*listener), std::move(handler), options,
                (*listener)->local_endpoint());
 }
 
 Result<std::shared_ptr<StreamServer>> StreamServer::Adopt(std::shared_ptr<Listener> listener,
                                                           Handler handler,
-                                                          StreamServerPolicy policy,
+                                                          StreamServerOptions options,
                                                           Endpoint local) {
   if (!listener) {
     return Error(UV_EINVAL);
   }
   return std::shared_ptr<StreamServer>(
-      new StreamServer(std::move(listener), std::move(handler), policy, local));
+      new StreamServer(std::move(listener), std::move(handler), options, local));
 }
 
 Task<Result<void>> StreamServer::Serve(CancelToken token) {
@@ -88,7 +88,7 @@ Task<Result<void>> StreamServer::Serve(CancelToken token) {
   // The handler is captured by value into a fresh function per accept: the
   // SessionSet bookkeeping (`Remove` then `Close`) is `uvpp::Serve`'s job.
   Handler handler = handler_;
-  co_await uvpp::Serve(listener_, sessions_, handler, policy_.max_connections, token);
+  co_await uvpp::Serve(listener_, sessions_, handler, options_.max_connections, token);
   serving_ = false;
   co_return Result<void>();
 }

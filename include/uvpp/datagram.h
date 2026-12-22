@@ -25,12 +25,15 @@
 
 namespace uvpp {
 
-struct DatagramServerPolicy {
+struct DatagramServerOptions {
   /// Datagrams being handled at once. Beyond it a datagram is dropped (and
   /// counted) rather than queued: a queue in front of an overloaded handler only
   /// adds latency to work that is already going to be stale.
   std::size_t max_inflight = 64;
 };
+
+/// 3.22 name; `XxxOptions` is what every other knob bag in the library is called.
+using DatagramServerPolicy = DatagramServerOptions;
 
 /// One bound UDP socket, one handler per datagram.
 ///
@@ -40,14 +43,29 @@ struct DatagramServerPolicy {
 ///
 /// The handler gets the payload **by value-ish** (`std::string_view` that is only
 /// valid during the call) plus the sender; anything that outlives the call must be
-/// copied by the handler. Replies go through `socket()->SendTo(...)`.
+/// copied by the handler. Replies go through `socket()->SendTo(...)`, and the
+/// `ContextHandler` form hands the server in so that call needs no global.
 class UVPP_API DatagramServer final : public std::enable_shared_from_this<DatagramServer> {
  public:
+  /// `(from, payload)`. The 3.x shape, kept because a handler that only inspects
+  /// the datagram - a counter, a log line, a stat - does not need the server.
   using Handler = std::function<Task<void>(const Endpoint& from, std::string_view payload)>;
 
+  /// `(self, from, payload)`. The same contract with the server handed in, so an
+  /// echo/reply handler reaches `self.socket()->SendTo(...)` without stashing the
+  /// server in a global. Prefer this one whenever the handler answers.
+  using ContextHandler = std::function<Task<void>(DatagramServer& self, const Endpoint& from,
+                                                  std::string_view payload)>;
+
+  /// Either handler shape: a lambda taking `(from, payload)` binds to `Handler`, one
+  /// taking `(self, from, payload)` to `ContextHandler`. A generic lambda (`auto&&`)
+  /// is ambiguous - spell the parameters, or wrap it explicitly.
   static Result<std::shared_ptr<DatagramServer>> Listen(Loop* loop, const Endpoint& local,
                                                         Handler handler,
-                                                        DatagramServerPolicy policy = {});
+                                                        DatagramServerOptions options = {});
+  static Result<std::shared_ptr<DatagramServer>> Listen(Loop* loop, const Endpoint& local,
+                                                        ContextHandler handler,
+                                                        DatagramServerOptions options = {});
 
   DatagramServer(const DatagramServer&) = delete;
   DatagramServer& operator=(const DatagramServer&) = delete;
@@ -65,7 +83,11 @@ class UVPP_API DatagramServer final : public std::enable_shared_from_this<Datagr
 
   Udp* socket() const noexcept { return socket_.get(); }
   Loop* loop() const noexcept { return loop_; }
-  const Endpoint& local_endpoint() const noexcept { return local_; }
+  Endpoint local_endpoint() const noexcept { return local_; }
+
+  const DatagramServerOptions& options() const noexcept { return options_; }
+  /// Runtime-adjustable: the cap only affects the next datagram.
+  void SetOptions(DatagramServerOptions options) noexcept { options_ = options; }
 
   std::size_t datagrams() const noexcept { return datagrams_; }
   std::size_t dropped() const noexcept { return dropped_; }
@@ -74,8 +96,8 @@ class UVPP_API DatagramServer final : public std::enable_shared_from_this<Datagr
   bool serving() const noexcept { return serving_.load() && !stopping_.load(); }
 
  private:
-  DatagramServer(Loop* loop, std::shared_ptr<Udp> socket, Endpoint local, Handler handler,
-                 DatagramServerPolicy policy);
+  DatagramServer(Loop* loop, std::shared_ptr<Udp> socket, Endpoint local,
+                 ContextHandler handler, DatagramServerOptions options);
 
   void OnDatagram(const Endpoint& from, std::string payload);
   Task<void> Handle(Endpoint from, std::string payload);
@@ -83,8 +105,8 @@ class UVPP_API DatagramServer final : public std::enable_shared_from_this<Datagr
   Loop* loop_ = nullptr;
   std::shared_ptr<Udp> socket_;
   Endpoint local_;
-  Handler handler_;
-  DatagramServerPolicy policy_;
+  ContextHandler handler_;
+  DatagramServerOptions options_;
   std::shared_ptr<Channel<int>> stop_;
   std::size_t datagrams_ = 0;
   std::size_t dropped_ = 0;
@@ -93,13 +115,15 @@ class UVPP_API DatagramServer final : public std::enable_shared_from_this<Datagr
   std::atomic<bool> stopping_{false};
 };
 
-struct DatagramClientPolicy {
+struct DatagramClientOptions {
   /// Replies buffered before the client starts dropping them. A request takes one
   /// out; anything unsolicited has to fit here.
   std::size_t reply_queue = 64;
   /// Default per-request timeout.
   std::chrono::milliseconds timeout{1000};
 };
+
+using DatagramClientPolicy = DatagramClientOptions;
 
 /// The outgoing half: send a datagram, wait for the answer.
 ///
@@ -112,7 +136,7 @@ struct DatagramClientPolicy {
 class UVPP_API DatagramClient final : public std::enable_shared_from_this<DatagramClient> {
  public:
   static Result<std::shared_ptr<DatagramClient>> Create(Loop* loop,
-                                                        DatagramClientPolicy policy = {});
+                                                        DatagramClientOptions options = {});
 
   DatagramClient(const DatagramClient&) = delete;
   DatagramClient& operator=(const DatagramClient&) = delete;
@@ -124,7 +148,7 @@ class UVPP_API DatagramClient final : public std::enable_shared_from_this<Datagr
                                     std::chrono::milliseconds timeout, CancelToken token = {});
   Task<Result<std::string>> Request(const Endpoint& to, std::string_view payload,
                                     CancelToken token = {}) {
-    return Request(to, payload, policy_.timeout, token);
+    return Request(to, payload, options_.timeout, token);
   }
 
   /// Fire and forget (delivery still goes through the loop).
@@ -134,7 +158,9 @@ class UVPP_API DatagramClient final : public std::enable_shared_from_this<Datagr
 
   Udp* socket() const noexcept { return socket_.get(); }
   Loop* loop() const noexcept { return loop_; }
-  const DatagramClientPolicy& policy() const noexcept { return policy_; }
+  const DatagramClientOptions& options() const noexcept { return options_; }
+  /// 3.22 spelling.
+  const DatagramClientOptions& policy() const noexcept { return options_; }
 
  private:
   struct Incoming {
@@ -142,11 +168,11 @@ class UVPP_API DatagramClient final : public std::enable_shared_from_this<Datagr
     std::string payload;
   };
 
-  DatagramClient(Loop* loop, std::shared_ptr<Udp> socket, DatagramClientPolicy policy);
+  DatagramClient(Loop* loop, std::shared_ptr<Udp> socket, DatagramClientOptions options);
 
   Loop* loop_ = nullptr;
   std::shared_ptr<Udp> socket_;
-  DatagramClientPolicy policy_;
+  DatagramClientOptions options_;
   std::shared_ptr<Channel<Incoming>> replies_;
   bool receiving_ = false;
 };

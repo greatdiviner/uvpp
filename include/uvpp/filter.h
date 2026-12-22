@@ -76,6 +76,8 @@ class UVPP_API StreamFilter : public Stream {
   bool IsOpen() const noexcept override;
   std::string LocalName() const override;
   std::string PeerName() const override;
+  Endpoint local_endpoint() const override;
+  Endpoint peer_endpoint() const override;
 
   /// Decoded bytes, one chunk at a time. A filter may need several wire chunks
   /// before it can produce output (and may produce several chunks from one), so

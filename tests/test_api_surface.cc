@@ -10,6 +10,7 @@
 //
 // SPDX-License-Identifier: MIT
 
+#include <concepts>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -116,11 +117,41 @@ UVPP_TEST(api, the_knob_structs_are_named_options) {
   // `KcpConfig` predates the contract; it is an alias, not a second type.
   static_assert(std::is_same_v<uvpp::KcpConfig, uvpp::KcpOptions>,
                 "KcpConfig must stay an alias of KcpOptions");
+  // 3.22 spelled these `Policy`; the names stay as aliases so nothing breaks,
+  // but there is exactly one type behind each pair.
+  static_assert(std::is_same_v<uvpp::StreamServerPolicy, uvpp::StreamServerOptions>);
+  static_assert(std::is_same_v<uvpp::StreamClientPolicy, uvpp::StreamClientOptions>);
+  static_assert(std::is_same_v<uvpp::DatagramServerPolicy, uvpp::DatagramServerOptions>);
+  static_assert(std::is_same_v<uvpp::DatagramClientPolicy, uvpp::DatagramClientOptions>);
   CHECK_EQ(ListenOptions{}.backlog, 128);
 
   ListenOptions tuned;
   tuned.backlog = 4;
   CHECK_EQ(tuned.backlog, 4);
+}
+
+UVPP_TEST(api, addresses_are_answered_by_every_layer) {
+  // Compile-time pins: the accessors exist on the *interfaces* users hold, not
+  // only on the concrete transports. If one of these disappears, this file stops
+  // compiling - which is the point.
+  static_assert(requires(const uvpp::Listener& l) {
+    { l.local_endpoint() } -> std::convertible_to<Endpoint>;
+    { l.local_name() } -> std::convertible_to<std::string>;
+  });
+  static_assert(requires(const uvpp::Stream& st) {
+    { st.local_endpoint() } -> std::convertible_to<Endpoint>;
+    { st.peer_endpoint() } -> std::convertible_to<Endpoint>;
+    { st.local_name() } -> std::convertible_to<std::string>;
+    { st.peer_name() } -> std::convertible_to<std::string>;
+  });
+  static_assert(requires(const uvpp::StreamServer& sv) { sv.connection_count(); });
+  static_assert(requires(const uvpp::KcpListener& kl) { kl.connection_count(); });
+
+  // The default is "empty", so protocol code can ask a `MockStream` or a pipe for
+  // an address without first testing the transport.
+  auto mock = uvpp::MockStream::Create();
+  CHECK_FALSE(mock->local_endpoint().valid());
+  CHECK_FALSE(mock->peer_endpoint().valid());
 }
 
 }  // namespace

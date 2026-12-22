@@ -484,6 +484,12 @@ std::string TlsStream::LocalName() const { return inner_->LocalName(); }
 
 std::string TlsStream::PeerName() const { return inner_->PeerName(); }
 
+// TLS wraps a transport, it does not have an address of its own: the endpoints
+// are the ones underneath, so protocol code above TLS sees the same answer.
+Endpoint TlsStream::local_endpoint() const { return inner_->local_endpoint(); }
+
+Endpoint TlsStream::peer_endpoint() const { return inner_->peer_endpoint(); }
+
 std::size_t TlsStream::WriteQueueSize() const noexcept { return inner_->WriteQueueSize(); }
 
 Task<Result<void>> TlsStream::Drain(std::size_t low, CancelToken token) {

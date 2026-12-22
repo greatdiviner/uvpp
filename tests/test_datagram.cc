@@ -17,9 +17,9 @@ using namespace std::chrono_literals;
 namespace {
 
 using uvpp::DatagramClient;
-using uvpp::DatagramClientPolicy;
+using uvpp::DatagramClientOptions;
 using uvpp::DatagramServer;
-using uvpp::DatagramServerPolicy;
+using uvpp::DatagramServerOptions;
 using uvpp::Endpoint;
 using uvpp::Loop;
 using uvpp::LoopThread;
@@ -32,7 +32,7 @@ struct Server {
 
 /// Echo, addressed back to the sender. `slow` answers late so the in-flight cap
 /// has something to overflow.
-bool StartServer(LoopThread& thread, DatagramServerPolicy policy, Server* out, bool serve = true) {
+bool StartServer(LoopThread& thread, DatagramServerOptions policy, Server* out, bool serve = true) {
   bool ok = false;
   Server* slot = out;
   thread.RunInLoopSync([&]() {
@@ -77,7 +77,7 @@ Task<void> Ask(DatagramClient* client, Endpoint to, std::string payload,
   out->done = 1;
 }
 
-std::shared_ptr<DatagramClient> MakeClient(LoopThread& thread, DatagramClientPolicy policy) {
+std::shared_ptr<DatagramClient> MakeClient(LoopThread& thread, DatagramClientOptions policy) {
   std::shared_ptr<DatagramClient> client;
   thread.RunInLoopSync([&]() {
     auto created = DatagramClient::Create(thread.loop(), policy);
@@ -93,11 +93,11 @@ UVPP_TEST(datagram, request_reply_round_trip) {
   CHECK_EQ(thread.Start(), 0);
 
   Server server;
-  CHECK_TRUE(StartServer(thread, DatagramServerPolicy{}, &server));
+  CHECK_TRUE(StartServer(thread, DatagramServerOptions{}, &server));
   CHECK_TRUE(server.server != nullptr);
   CHECK_TRUE(server.local.port() != 0);
 
-  std::shared_ptr<DatagramClient> client = MakeClient(thread, DatagramClientPolicy{});
+  std::shared_ptr<DatagramClient> client = MakeClient(thread, DatagramClientOptions{});
   CHECK_TRUE(client != nullptr);
 
   Reply reply;
@@ -122,8 +122,8 @@ UVPP_TEST(datagram, request_times_out_without_an_answer) {
   CHECK_EQ(thread.Start(), 0);
 
   Server server;
-  CHECK_TRUE(StartServer(thread, DatagramServerPolicy{}, &server));
-  std::shared_ptr<DatagramClient> client = MakeClient(thread, DatagramClientPolicy{});
+  CHECK_TRUE(StartServer(thread, DatagramServerOptions{}, &server));
+  std::shared_ptr<DatagramClient> client = MakeClient(thread, DatagramClientOptions{});
   CHECK_TRUE(client != nullptr);
 
   // Address the request at the server but make the server ignore it: port 1 on
@@ -145,11 +145,13 @@ UVPP_TEST(datagram, inflight_cap_drops_instead_of_queueing) {
   LoopThread thread("uvpp.datagram.cap");
   CHECK_EQ(thread.Start(), 0);
 
-  DatagramServerPolicy policy;
-  policy.max_inflight = 1;
+  DatagramServerOptions server_options;
+  server_options.max_inflight = 1;
   Server server;
-  CHECK_TRUE(StartServer(thread, policy, &server));
-  std::shared_ptr<DatagramClient> client = MakeClient(thread, DatagramClientPolicy{});
+  CHECK_TRUE(StartServer(thread, server_options, &server));
+  // The same knob bag, under the same name as every other layer: readable back.
+  CHECK_EQ(server.server->options().max_inflight, std::size_t{1});
+  std::shared_ptr<DatagramClient> client = MakeClient(thread, DatagramClientOptions{});
   CHECK_TRUE(client != nullptr);
 
   // Five "slow" datagrams into a one-slot server: at least four are dropped.
@@ -174,7 +176,7 @@ UVPP_TEST(datagram, serve_returns_when_shutdown) {
   CHECK_EQ(thread.Start(), 0);
 
   Server server;
-  CHECK_TRUE(StartServer(thread, DatagramServerPolicy{}, &server, false));
+  CHECK_TRUE(StartServer(thread, DatagramServerOptions{}, &server, false));
   CHECK_FALSE(server.server->serving());
 
   std::atomic<int> stopped{-1};

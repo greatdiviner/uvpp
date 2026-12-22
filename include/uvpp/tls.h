@@ -122,6 +122,8 @@ class UVPP_API TlsStream final : public Stream {
   bool IsOpen() const noexcept override;
   std::string LocalName() const override;
   std::string PeerName() const override;
+  Endpoint local_endpoint() const override;
+  Endpoint peer_endpoint() const override;
 
   Task<Result<std::string>> Read(CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
