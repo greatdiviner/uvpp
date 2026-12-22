@@ -2,6 +2,94 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.25.0
+
+### 为什么加 NAT-PMP / PCP
+
+`stun::`（3.24）回答"我在 NAT 后面长什么样"，但它只能**观察**：CGNAT 后面、酒店 Wi-Fi 后面，永远只能
+打洞。NAT-PMP / PCP 是同一枚硬币的另一面——**问自己的网关开一个洞**。成功时的结果比打洞好得多：
+一条入向可达的固定端口映射，对端不需要配合，也能续期。它和 `kcp::`/`fec::` 是同一层的能力：求一条
+能走的路。
+
+范围只有 `MAP`：没有 UPnP/IGD（SSDP + SOAP 是另一套栈，成功率的现实值低，定位是加速项，见 §18 新行），
+没有 PCP `PEER`/`ANNOUNCE`/`THIRD_PARTY`/`FILTER`，没有 IPv6 pinhole。
+
+### `FindDefaultGatewayIpv4()`
+
+三个平台、三种"默认路由"：Linux/Android 读 `/proc/net/route`，macOS/iOS 走 `PF_ROUTE` sysctl 表，
+Windows 用 `GetBestRoute2`。没有 IPv4 默认路由时返回 `UV_ENOENT`（这是一个合法状态，不是错误）。
+`interface_name` 在 Windows 上为空——翻译 LUID 需要第二次调用，而它为一条**能用**的路由失败时并不代表
+路由不能用；这个字段只是信息性的，库里没有判定依赖它。
+
+这是一次快照，不是订阅：换网之后重新 `Create` 一个 mapper 就够（`Create` 会重读路由表）。
+
+### `nat::Pmp` / `nat::Pcp`
+
+```cpp
+auto mapper = nat::Pmp::Create(loop);                       // 网关地址可选
+auto mapped = co_await (*mapper)->ExternalAddress();        // 公网地址（NAT-PMP 才有）
+auto mapping = co_await (*mapper)->Map({.internal_port = 51820});
+
+auto pcp = nat::Pcp::Create(loop);
+auto assigned = co_await (*pcp)->Map({.protocol = nat::Protocol::kTcp,
+                                     .internal_port = 8080,
+                                     .lifetime_seconds = 600});
+```
+
+- **`Pcp` 没有 `ExternalAddress()`**：PCP 没有"我的地址是什么"这个 opcode，`MAP` 的应答本身就带着分配
+  到的外部地址。补一个只会失败的方法等于给使用者挖坑。
+- **`Pmp::Map` 的 `external_address` 是空的**：NAT-PMP 的映射应答真的不带地址。文档写清楚，比编一个
+  值出来诚实；要地址就再问一次 `ExternalAddress()`。
+- **`lifetime_seconds = 0` 就是删除**（两个 RFC 都这么定义），`Unmap()` 是它的便利封装。
+- **续期是调用方的事**：RFC 让你在授权时长的一半续期，而"这条映射还重不重要"只有调用方知道。
+- **IPv6 网关直接 `UV_ENOTSUP`**：本库还没有 IPv6 路由发现，发出去的 client address 必然对不上，
+  30 秒超时是最差的答案。
+
+### 报文：两套编解码，一份校验契约
+
+| | NAT-PMP | PCP |
+| --- | --- | --- |
+| 请求 | 12 字节（`ver op rsv internal suggested lifetime`） | 60 字节（24 头 + nonce 12 + proto 1 + rsv 3 + internal 2 + external 2 + suggested IP 16） |
+| 结果码 | 头 offset 2（16 位） | 头 **byte 3**（8 位） |
+| 绑定 | opcode + 源地址 | 96 位 nonce + 回显的 client IP |
+
+错误码映射到 libuv：`1/4/5/9` → `UV_ENOTSUP`、`2` → `UV_EACCES`、`7` → `UV_ENETUNREACH`、
+`4/8/10` → `UV_ENOSPC`（libuv 没有 `UV_EDQUOT`/`UV_EUSERS`）、`11/12` → `UV_EADDRNOTAVAIL`、
+其余 `UV_EPROTO`。
+
+**"不是我的应答"不等于"协议错误"**：回显了别的 internal port 的 NAT-PMP 成功应答、nonce 对不上的 PCP
+应答，都当成"没收到"继续等（校验在 accept 谓词里，不消耗一次重传）；只有确定是给我的应答才轮到
+`UV_EPROTO`（长度不够、字段自相矛盾）。这和 STUN 按 transaction id 关联是同一个契约：关联靠请求自带的
+标识，不靠源地址。
+
+### 重传与取消
+
+RFC 的初始 250ms、逐次翻倍、9 次照抄，但**窗口封顶 30 秒**——否则 `attempts` 再大就变成"睡一小时"。
+`initial_timeout`/`attempts` 可调（测试要 5ms，示例要 200ms，真实网关要默认值）。
+`UV_ETIMEDOUT`（网关不说话）、`UV_ECANCELED`（调用方取消）、`UV_EACCES`（网关拒绝）是三种不同的
+处理方式：重试、放弃、换路径。
+
+每个 mapper 一个 `Session`：一条 `Connect` 到网关的 `Udp`（内核过滤其他来源，`Local()` 直接给出 PCP
+需要的源地址）+ 一个 `Channel<Inbox>`。所以两个协程并发调用 `Map`/`ExternalAddress` 共用一把 socket，
+靠 opcode / nonce 区分。
+
+### `gateway_port` 只在地址不带端口时生效
+
+一个很实际的坑：网关自己也可能在端口转发后面（云的 NAT 网关、容器里的 miniupnpd）。最初的实现无条件
+用 `gateway_port` 覆盖 `gateway` 里显式写的端口，结果"我明明指定了 `192.168.1.1:50605`，包却打到
+`:5351`"，一个应答都收不到。现在：**显式端口优先，`gateway_port` 只是"没写端口时"的默认值**，
+`set_options` 同理。
+
+### 用例与验证
+
+- 新增 11 个用例（`nat.*`）：NAT-PMP 地址查询、映射与删除的字段、拒绝码映射、回显别的端口时**超时**
+  而不是报协议错、重传后超时、取消；PCP 映射读到分配的地址、nonce 不匹配时忽略、结果码映射、
+  IPv6 网关的明确拒绝；默认网关查询在三种平台上给出自洽结果。
+- 用例全部是**进程内假网关**（loopback `Udp` + 手写应答），不需要真路由器、不需要外网，也不 flake。
+- 主构型 **410 用例 0 失败**，无 zlib **392**，ASan+UBSan **404**，0 警告。
+- 示例 **33 个全部 exit 0**（新增 `nat_map`：打印网关与 NAT-PMP 地址查询结果，`--map udp|tcp:PORT`
+  时用 PCP 建一条 60 秒映射并立刻撤掉；网关不支持时报说明并 exit 0）。
+
 ## 3.24.0
 
 ### 为什么加 STUN

@@ -1,0 +1,226 @@
+// NAT port mapping over the gateway's own control protocol: NAT-PMP (RFC 6886)
+// and PCP (RFC 6887).
+//
+// STUN (`uvpp/stun.h`) answers "what am I behind". This header answers the other
+// half of the same question: "make the gateway open a hole for me". They are
+// different tools for different situations:
+//
+//   * STUN tells you the shape of the NAT without asking for anything. It works
+//     behind CGNAT, hotel Wi-Fi, and everything else that does not care about you.
+//   * NAT-PMP/PCP ask *your own* gateway to forward a port, which only works when
+//     the gateway speaks it - a home router, some CPE, a few VPS providers. When it
+//     works it is better than hole punching: a stable, inbound-reachable mapping
+//     that survives restarts and needs no peer cooperation.
+//
+// Scope, deliberately narrow:
+//
+//   * NAT-PMP (RFC 6886) and PCP (RFC 6887) `MAP` only. No UPnP/IGD (SSDP + SOAP is
+//     a different stack and a later version), no PCP `PEER`/`ANNOUNCE`, no IPv6
+//     pinholes, no `THIRD_PARTY`/`FILTER` options.
+//   * The gateway address is either given or read from the OS routing table
+//     (`FindDefaultGatewayIpv4`). Nothing is sent until a call is made; nothing
+//     blocks; nothing throws.
+//   * Retransmission follows the RFC schedule (initial timeout doubling) and is
+//     cancellable, so a gateway that silently drops the request costs one cancels,
+//     not a hung thread.
+//
+// Naming: accessors and knobs are snake_case, factories and RPCs keep the verb form
+// (`Create`, `ExternalAddress`, `Map`, `Unmap`) - the same split 3.23/3.24 settled on.
+//
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <uvpp/cancel.h>
+#include <uvpp/endpoint.h>
+#include <uvpp/export.h>
+#include <uvpp/result.h>
+#include <uvpp/task.h>
+
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace uvpp {
+
+/// The IPv4 default gateway this host would use, plus the interface that owns it.
+///
+/// `interface_name` is empty on Windows (the routing API there returns an index, and
+/// translating it needs a second call that can fail for a route that is still
+/// usable). It is informational: nothing in this library keys on it.
+struct DefaultGateway {
+  Endpoint gateway;
+  std::string interface_name;
+};
+
+/// Reads the OS IPv4 routing table and returns the default route's next hop.
+///
+/// Linux/Android: `/proc/net/route`. macOS/iOS: the `PF_ROUTE` sysctl table.
+/// Windows: `GetBestRoute`. Returns `UV_ENOENT` when there is no IPv4 default route
+/// (a valid state: an isolated host, or IPv6-only), and the OS error otherwise.
+///
+/// This is a snapshot, not a subscription. A laptop that moves between networks must
+/// call it again - `nat::Pmp`/`nat::Pcp` re-read it on every `Create`, so simply
+/// making a new mapper after a network change is enough.
+Result<DefaultGateway> FindDefaultGatewayIpv4();
+
+namespace nat {
+
+/// The transport the mapping is for. The numbers are the on-the-wire ones: IANA
+/// protocol numbers for PCP, and the RFC 6886 opcode offset for NAT-PMP (UDP = 1,
+/// TCP = 2 in both, which is a coincidence that the constants below can rely on only
+/// because both specs chose it deliberately).
+enum class Protocol : std::uint8_t {
+  kUdp = 1,
+  kTcp = 2,
+};
+
+/// What to ask the gateway for.
+struct MappingRequest {
+  Protocol protocol = Protocol::kUdp;
+  /// The port on *this* host that should become reachable.
+  std::uint16_t internal_port = 0;
+  /// The port to ask for on the outside. `0` lets the gateway pick, which is what
+  /// you want unless a peer expects a fixed port.
+  std::uint16_t suggested_external_port = 0;
+  /// Seconds. `0` asks the gateway to *remove* the mapping (both RFCs define
+  /// deletion this way, which is why `Unmap` is a convenience and not a wire op).
+  /// A gateway may grant less than asked - read the answer, do not assume.
+  std::uint32_t lifetime_seconds = 3600;
+  /// Ignored by NAT-PMP and PCP (neither carries a description); UPnP uses it.
+  std::string description;
+};
+
+/// What the gateway granted.
+struct Mapping {
+  Protocol protocol = Protocol::kUdp;
+  /// NAT-PMP does not return the external address in a mapping reply, so this is
+  /// empty unless the caller filled it from `Pmp::ExternalAddress()`. PCP returns it.
+  Endpoint external_address;
+  std::uint16_t internal_port = 0;
+  std::uint16_t external_port = 0;
+  /// Granted lifetime. `0` means "not mapped" (a successful delete).
+  std::uint32_t lifetime_seconds = 0;
+
+  bool active() const noexcept { return lifetime_seconds > 0; }
+};
+
+/// Transport knobs shared by both protocols.
+struct TransportOptions {
+  /// Empty: `FindDefaultGatewayIpv4()` at `Create` time.
+  Endpoint gateway;
+  /// Used only when `gateway` names an address without a port. A gateway behind a
+  /// port-forward of its own is a real case, so an explicit port wins.
+  std::uint16_t gateway_port = 5351;
+  /// First retransmission delay. The RFC schedule doubles it per attempt:
+  /// 250ms, 500ms, 1s, ... A test wants 5ms; a real gateway wants the default.
+  std::chrono::milliseconds initial_timeout{250};
+  /// Total sends per request. RFC 6886 §3.1 uses 9, i.e. about two minutes of
+  /// retries before giving up - long enough for a busy gateway, short enough that a
+  /// gateway which does not speak the protocol is detected in reasonable time.
+  int attempts = 9;
+};
+
+using PmpOptions = TransportOptions;
+using PcpOptions = TransportOptions;
+
+/// NAT-PMP client (RFC 6886).
+///
+///     auto mapper = uvpp::nat::Pmp::Create(loop);
+///     auto public_ip = co_await (*mapper)->ExternalAddress();
+///     auto mapping = co_await (*mapper)->Map({.protocol = Protocol::kUdp,
+///                                             .internal_port = 51820});
+///
+/// One object == one gateway. Every call is one request/response exchange (with
+/// retransmission); two calls from two coroutines share the socket and are matched
+/// by opcode, so concurrent use is safe.
+///
+/// Renewal is the caller's job: the RFC tells you to renew at half the granted
+/// lifetime, and only the caller knows whether the mapping still matters.
+class UVPP_API Pmp final : public std::enable_shared_from_this<Pmp> {
+ public:
+  /// `options.gateway` empty means "read the routing table"; `UV_ENOENT` if there is
+  /// no default route. No datagram is sent here - a gateway that does not exist is
+  /// only discovered by the first call timing out.
+  static Result<std::shared_ptr<Pmp>> Create(Loop* loop, PmpOptions options = {});
+
+  Pmp(const Pmp&) = delete;
+  Pmp& operator=(const Pmp&) = delete;
+  ~Pmp();
+
+  /// The gateway's idea of this host's public address.
+  ///
+  /// Returns `UV_ENOTSUP` when the gateway answers "unsupported version" - the
+  /// honest reading is "this box does not speak NAT-PMP", and a caller that gets
+  /// that once should stop asking rather than retry.
+  Task<Result<Endpoint>> ExternalAddress(CancelToken token = {});
+
+  /// Asks for a mapping. `request.lifetime_seconds == 0` deletes it.
+  ///
+  /// `external_address` in the answer is empty by design (the protocol does not
+  /// carry it); pair this with `ExternalAddress()` when the caller needs the address
+  /// too. `UV_ETIMEDOUT` after `attempts` sends; `UV_EACCES` when the gateway
+  /// refuses; `UV_EPROTO` for a reply that does not match the request.
+  Task<Result<Mapping>> Map(const MappingRequest& request, CancelToken token = {});
+
+  /// `Map()` with `lifetime_seconds = 0`.
+  Task<Result<Mapping>> Unmap(Protocol protocol, std::uint16_t internal_port,
+                              CancelToken token = {});
+
+  /// The address requests are sent to (never empty after a successful `Create`).
+  Endpoint gateway() const;
+  Loop* loop() const noexcept;
+  const PmpOptions& options() const noexcept;
+  void set_options(PmpOptions options) noexcept;
+
+ private:
+  struct Impl;
+  explicit Pmp(std::unique_ptr<Impl> impl) noexcept;
+  std::unique_ptr<Impl> impl_;
+};
+
+/// PCP client (RFC 6887), `MAP` opcode only.
+///
+///     auto mapper = uvpp::nat::Pcp::Create(loop);
+///     auto mapping = co_await (*mapper)->Map({.internal_port = 51820});
+///     // mapping.external_address / external_port / lifetime_seconds
+///
+/// Differences from `Pmp` that the API does not hide:
+///
+///   * PCP has no "what is my address" opcode: the `MAP` reply *is* the answer
+///     (`Mapping::external_address` is filled). There is therefore no
+///     `ExternalAddress()` here - a method that would always fail is worse than no
+///     method.
+///   * The reply is tied to a 96-bit nonce chosen by the client and to the client's
+///     own source address, so a stray UDP datagram cannot be mistaken for an answer.
+///   * IPv4 only for now. PCP is the protocol that would make an IPv6 pinhole
+///     possible, but a pinhole without an IPv6 address to put in it is not something
+///     this library can guess; `Create` returns `UV_ENOTSUP` on an IPv6 gateway.
+class UVPP_API Pcp final : public std::enable_shared_from_this<Pcp> {
+ public:
+  static Result<std::shared_ptr<Pcp>> Create(Loop* loop, PcpOptions options = {});
+
+  Pcp(const Pcp&) = delete;
+  Pcp& operator=(const Pcp&) = delete;
+  ~Pcp();
+
+  /// `request.lifetime_seconds == 0` deletes the mapping (RFC 6887 §11).
+  Task<Result<Mapping>> Map(const MappingRequest& request, CancelToken token = {});
+
+  /// `Map()` with `lifetime_seconds = 0`.
+  Task<Result<Mapping>> Unmap(Protocol protocol, std::uint16_t internal_port,
+                              CancelToken token = {});
+
+  Endpoint gateway() const;
+  Loop* loop() const noexcept;
+  const PcpOptions& options() const noexcept;
+  void set_options(PcpOptions options) noexcept;
+
+ private:
+  struct Impl;
+  explicit Pcp(std::unique_ptr<Impl> impl) noexcept;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace nat
+}  // namespace uvpp

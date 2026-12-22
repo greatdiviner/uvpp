@@ -1508,6 +1508,8 @@ GCC 11.4 对 `co_await` 完整表达式里创建的**聚合初始化临时量**�
 - `http_server.cc` 的 `idle ? idle->Token() : CancelToken{}` 改成无条件局部 `CancelToken idle_token;`。
 - **默认实参也算调用点**：`const HandshakeOptions& handshake = {}` 里的 `{}` 会在**调用者**的帧里物化一个聚合临时量，写进 `co_await` 就掉进同一个坑（`examples/http_client.cc` 实测 `free(): invalid pointer`，ASan 栈顶落在 `~HandshakeOptions`）。所以公开 API 不再给 owning 聚合体做默认实参，改为少参数重载：`ws::DialUrl(loop, url)` 在函数体内部构造 `HandshakeOptions`/`Options`（函数体内不是 `co_await` 完整表达式，安全），另一个重载要求显式传 `handshake`。判定标准很简单——**只要类型的析构会释放内存，就不能在调用点凭空造**。
 
+第三次实例出现在 3.25 的 `nat::`：`co_await session.RoundTrip(wire, token, [gateway, nonce, local](...){...})` 里捕获了 `std::string nonce`，ASan 报 `free(): invalid size`，栈顶是 lambda 的析构。修法写在 §17.33 末尾（谓词具名 + 捕获只留平凡可复制类型），但根因是同一件事：**带拥有的临时量不能直接写在 `co_await` 操作数里**。
+
 同一族问题还有一条：**协程参数按值传递后又被 move/copy 进别的协程**，GCC 11 会把参数副本析构两次（`docs/DESIGN.md` §16.12 是同一族的早期形态）。规范是"协程参数只收指针/`shared_ptr`，owning 数据放进堆对象"。
 
 ## 17.28 入口点契约：一个库只该有一种"拿到 client / server"的形状
@@ -1816,6 +1818,87 @@ RFC 5780 的三条分类规则严格照抄，只有一处补充：`X1=X2` 但 `X
 
 `StreamServer::Shutdown` 原本只在 `Serve` 协程恢复之后才清 `serving_`。也就是说 `co_await server->Shutdown(1s)` 已经返回 graceful 了，`serving()` 还可能读成 `true`——两个协程谁先被调度决定答案。这在 3.24 的测试负载下暴露出来了（`stream_server.serves_echo_and_tracks_sessions` 偶发失败）。修法：`Shutdown` 里在 `co_return` 之前清标志。**一次操作完成后，它的状态查询必须只有一个答案**，不能靠调用方轮询等另一个协程。
 
+## 17.33 `nat::`：向网关要一个端口，以及为什么"没有映射地址"要说清楚
+
+### 为什么这条协议也属于这个库
+
+`stun::`（§17.32）回答的是"我在 NAT 后面长什么样"，代价是**只能观察，不能改变**：CGNAT 后面、酒店 Wi-Fi 后面，你永远只能打洞。NAT-PMP / PCP 是同一枚硬币的另一面——**问自己的网关开一个洞**：
+
+| 手段 | 前提 | 拿到什么 | 稳定性 |
+| --- | --- | --- | --- |
+| STUN | 任何能发 UDP 的地方 | 公网地址 + 过滤行为 | 每次启动都要重新观察 |
+| NAT-PMP/PCP `MAP` | 网关自己支持（家庭路由、部分 CPE、少数 VPS） | 一条**入向可达**的固定端口映射 | 能续期，能跨重启（网关允许时） |
+| 打洞 | 两头都能出网，且 NAT 形状配合 | 一条会话级通路 | 需要信令，需要保活，形状不配合就白试 |
+
+映射成功时它比打洞好得多：对端不需要配合，端口不会变，第三方（比如一个 tracker、一条 RTMP 拉流）可以直接来连。所以这条能力和 `kcp::`/`fec::` 是同一层的——**求一条能走的路**，只是这次求的是"网关替我开一条"。
+
+这里只做 `MAP`：
+
+- 没有 UPnP/IGD：SSDP 组播发现 + SOAP 是另一套栈（要一个最小 XML 抽取器、要处理设备描述树），它是"尽力而为的加速项"而不是"基础设施"，排在后面。
+- 没有 PCP `PEER` / `ANNOUNCE` / `THIRD_PARTY` / `FILTER`：PEER 是"给两个客户端牵线"，那是 `ice::`（下一版）的活；ANNOUNCE 要求客户端定期向网关汇报存活，语义更像 daemon 而不是一次 RPC。
+- 没有 IPv6 pinhole：见下面 `Pcp::Create` 的 `UV_ENOTSUP`。
+
+### 两个协议的报文都是"定长头 + 定长体"，但布局不共享
+
+| | NAT-PMP (RFC 6886) | PCP (RFC 6887) |
+| --- | --- | --- |
+| 版本 | `0` | `2` |
+| 地址查询 | 2 字节 `[0,0]`，应答 12 字节（IP 在 offset 8） | **没有这个 opcode** |
+| 映射请求 | 12 字节：`ver(1) op(1) rsv(2) internal(2) suggested(2) lifetime(4)` | 60 字节：24 字节头 + nonce(12) + proto(1) + rsv(3) + internal(2) + external(2) + suggested IP(16) |
+| 应答标志 | `opcode | 0x80` | `R` 位 + opcode 低 7 位 |
+| 结果码 | 头 offset 2（16 位） | 头 **byte 3**（8 位），lifetime 在 4..7 |
+| 请求与应答的绑定 | 只有 opcode + 源地址 | nonce(96 位) + 回显的 client IP |
+
+两套编解码没有共用代码，因为**能共用的只有"定长读取"那几个 helper**，硬抽象成一张表反而让"哪个字段在哪个偏移"变得不可读。校验清单才是真内容：
+
+- NAT-PMP：版本、`opcode|0x80`、长度，以及**成功应答里回显的 internal port**；
+- PCP：版本、`R` 位与 opcode、**回显的 client IP**（IPv4-mapped IPv6 形式）、**nonce** 必须逐字节相同。
+
+### "不是我的应答"不等于"协议错误"
+
+这是 3.25 里唯一一处必须写进规范的语义：
+
+- 一个回显了**别的 internal port** 的 NAT-PMP 成功应答，或者一个 **nonce 对不上**的 PCP 应答，都不该变成 `UV_EPROTO` 直接失败——它们是"别人（或上一次请求）的包"，正确反应是**当成没收到，继续等**，重传计划不因此多走一步。
+- 所以这类校验放在 accept 谓词里（`RoundTrip` 的第三个参数），而不是放在拿到应答之后。只有**已经确定是给我的**应答，才轮到 `UV_EPROTO`：长度不够、字段自相矛盾。
+- 这条和 STUN 的 transaction id（§17.32）是同一个契约：**关联靠请求自带的标识，不靠源地址**。
+
+`Pmp::Map` 的复用点在于同一个 socket 上可能同时有 `ExternalAddress` 和多个 `Map`（不同协议、不同端口），它们靠 opcode + internal port 区分；`Pcp::Map` 靠 nonce 区分。两个协程并发调用是安全的，这也是为什么 `Session` 里只有一个 `Udp` + 一个 `Channel<Inbox>`。
+
+### 为什么 `Pcp` 没有 `ExternalAddress()`
+
+PCP 没有"我的地址是什么"这个 opcode——`MAP` 的应答本身就带着分配到的外部地址（offset 44..59），所以 `Mapping::external_address` 是填好的。给 `Pcp` 补一个永远只会失败的 `ExternalAddress()` 是负资产：**使用者会调用它，然后困惑**。同样的理由，`Pmp::Map` 的 `Mapping::external_address` 是空的——NAT-PMP 的映射应答真的不带地址，想要地址就再问一次 `ExternalAddress()`，文档写清楚比编一个值出来诚实。
+
+### IPv6 网关：`UV_ENOTSUP`，不是"以后再实现"
+
+PCP 是唯一能让 IPv6 pinhole 成立的协议，但一个 pinhole 需要"要放的 IPv6 地址 + 内部端口"，而本库此刻还没有 IPv6 路由发现（`FindDefaultGatewayIpv4` 只读 v4 表）。在网关是 IPv6 的情况下继续发 IPv4-mapped 的 client IP，得到的应答必然对不上——那不如在 `Create` 就明确拒绝。`UV_ENOTSUP` + 文档 = 使用者知道该换路径（STUN 或打洞），而不是等一个 30 秒的 `UV_ETIMEDOUT`。
+
+### 网关发现：三个平台，三种"默认路由"
+
+| 平台 | 来源 | 备注 |
+| --- | --- | --- |
+| Linux / Android | `/proc/net/route` | 第二列是 destination，全 0 的那一行就是默认路由；网关是十六进制小端 |
+| macOS / iOS | `PF_ROUTE` 的 sysctl 表 | 遍历 `RTF_GATEWAY` 的 `AF_INET` 项 |
+| Windows | `GetBestRoute2(nullptr, ..., 0.0.0.0)` | 返回 `MIB_IPFORWARD_ROW2`，`NextHop` 即网关 |
+
+`interface_name` 在 Windows 上是空的：那需要 `ConvertInterfaceLuidToNameA`，而它为一条**能用**的路由失败时并不代表路由不能用。这个字段只是信息性的，库里没有任何判定依赖它。
+
+### 重传：照抄 RFC 的翻倍，但封顶 30 秒
+
+RFC 6886 §3.1 / RFC 6887 §8.1.1 的调度是"初始 250ms，每次翻倍，共 9 次"。照抄会让一条"网关根本不说话"的路径耗时两分钟——那是 RFC 的意图（它假设网关很忙）。两处调整：
+
+- **窗口封顶 30 秒**：第 7 次之后不再翻倍，`attempts` 再大也不会变成"睡一小时"；
+- **`initial_timeout` / `attempts` 可调**：测试要 5ms、示例要 200ms，真实网关要默认值。可调不等于要调。
+
+超时回 `UV_ETIMEDOUT`，取消回 `UV_ECANCELED`，两个都要能和"网关拒绝"（`UV_EACCES`）区分开——这三种情况的处理方式完全不同：重试、放弃、换路径。
+
+### `gateway_port` 只在地址不带端口时生效
+
+一个很实际的坑：网关自己也可能在端口转发后面（云的 NAT 网关、容器里的 miniupnpd），所以 `TransportOptions::gateway` 允许带端口。最初的实现无条件用 `gateway_port` 覆盖它，结果是"我明明指定了 `192.168.1.1:50605`，包却打到 `:5351`"——测试里一个应答都收不到。现在的规则：**显式端口优先，`gateway_port` 只是"没写端口时"的默认值**。`set_options` 同理。
+
+### 又一次踩到 GCC 11 的临时量
+
+第一版把 accept 谓词写成 `co_await session.RoundTrip(wire, token, [gateway, nonce, local](...){...})`，其中 `nonce` 是 `std::string`。ASan 立刻报 `free(): invalid size`，栈顶落在 lambda 的析构——§17.27 那族 bug 的第三次实例。修法是**两手都上**：谓词先具名成局部变量（`auto accept = ...`），捕获只留平凡可复制的类型（`Endpoint`、`std::string_view`、整数），owning 的 `std::string` 留在协程帧里、用视图引用它。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
@@ -1833,6 +1916,7 @@ RFC 5780 的三条分类规则严格照抄，只有一处补充：`X1=X2` 但 `X
 | 密码学摘要 / HKDF（MD5、SHA-2、BLAKE3） | 见 §17.23.2：这是"有人改过吗"的问题，需要一份审计过的实现与它的授权；`util.h` 只放校验和（CRC32/CRC64）与编码，AEAD 走可选的 `filter::MakeCipher`。要摘要的调用方接自己的 crypto 栈，比库内嵌一份源码更安全 |
 | TURN 分配（客户端或服务端） | 那是"租一个中继端口"：鉴权、分配生命周期、permission/channel 绑定、服务端的端口池与配额。对称 NAT 互打只能靠它，但它是一个独立的服务，不是一个传输装饰器。`stun::` 留了位置（`ice::` 的 `kRelay` 候选），要做时按 §17.32 的形状再加一个 `turn::` |
 | SDP / trickle-ICE 线上格式 / DTLS-SRTP | WebRTC 的栈。候选怎么交换是业务决定（WebSocket、KCP 信令、自己的调度中心都能用），一旦把 SDP 解析写进库，"某家浏览器的方言"就会变成库的兼容性负担 |
+| UPnP / IGD（SSDP + SOAP） | 不在 §17.33 一起做的原因不是「没用」，而是「形状不同」：它要组播发现设备、拉设备描述 XML、拼 SOAP 动作，是一套 HTTP 客户端 + 最小 XML 抽取器的组合。它能复用 `http::Client`，但成功率的现实值远低于 NAT-PMP/PCP（大量 CPE 实现残缺），定位是**加速项**而不是前提，排在 `ice::` 之后再评估 |
 | `uv_tty` / `uv_fs_event` / `uv_replace_allocator` / `uv_backend_fd` | 平台语义差异大或与"库不该接管全局"冲突，见 §11 |
 | 自研 KCP / 多路径 KCP | KCP 是 2000 行、有十年公网验证的 ARQ，自己重写只会更快地重写同样的 bug；多方已经把"多路径"做成了上游特性，uvpp 只要保证 `KcpConn` 的 `OutputFn` 允许多个出口，接线留给业务。要新传输（QUIC/SRT）就按 `KcpStream` 的形状再加一个 `Stream`，而不是把 KCP 改成万能协议 |
 | KCP 作长肥管道的主力 | ARQ + 激进重传的正确场景是"小包 + 弱网 + 低延迟"，不是"大流量 + 跨洋"。KCP 不分片感知拥塞、不区分丢包与拥塞，大流量下只会把链路压垮；那类流量交给 `Tcp`/TLS 或 QUIC |

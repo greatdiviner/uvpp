@@ -28,3 +28,14 @@ compile_commands.json
 *.exp
 xcuserdata/
 DerivedData/
+
+# In-source configure leftovers (`cmake .` is supported, its droppings are not tracked)
+/CMakeCache.txt
+/CMakeFiles/
+/Makefile
+/CTestTestfile.cmake
+/cmake_install.cmake
+/uvpp-config.cmake
+/uvpp-config-version.cmake
+/_deps/
+/generated/
