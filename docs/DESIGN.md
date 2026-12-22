@@ -1994,6 +1994,107 @@ C++ 结构体 + 手写的 `Decode`/`Encode`，没有生成步骤，字段语义�
 - **没有 `Map` 的原地修改**。解码得到的是视图，改字段 = 重新编码。允许原地改会引出"改后的长度变了
   怎么办"，而答案永远是"重新编码"，那不如不给这个 API。
 
+## 17.35 `ice::`：一个 socket 就是一台 agent
+
+ICE 不是"更多 STUN 消息"，它回答的是另一个问题：**手里有 N 个本地地址和 M 个对端地址，哪一对能通，
+通了之后数据走哪条路。** 这个问题只有一个正确答案的形状，所以它进库；凭据和候选怎么交换则是业务决定，
+所以它不进库（`signaling::` 的事，见 `docs/PLAN-SIGNALING.md` §3）。
+
+### 为什么一台 agent 独占一个 UDP socket
+
+候选的语义就是"某个传输地址上能收到包"。STUN 请求必须从**将来要发数据的那个端口**发出，否则映射到的
+是另一个端口，拿回来的 srflx 候选没有任何用。反过来，收到的数据报也必须能区分"这是检查/答复"还是
+"这是对端的数据"——两者共用同一个 5 元组，只能靠报文内容区分。
+
+于是 `Agent` 从一开始就拥有 socket，而不是"先有一个 socket 再挂一个 agent"：
+
+```
+             ┌──────────── Agent ────────────┐
+   socket ──▶│ OnDatagram                     │
+             │   ├─ LooksLikeStun → HandleStun │→ 检查/答复/重传/角色/提名
+             │   └─ 其它        → 数据队列     │→ Receive()（仅选中对端）
+             └────────────────────────────────┘
+```
+
+这条链上只有一个不变量：**非 STUN 报文只有在"已连接且源地址等于选中对端的地址"时才入队**，其余全部计入
+`data_dropped`。没有这个判断，agent 就变成"把任意人发来的包转给业务的端口放大器"。
+
+`bind` 的 family 决定这台 agent 采哪一族地址，一个 `Agent` 只管一族、一个 component。做成双栈的理由不足：
+真正的双栈 ICE 是两台 agent + 一次角色协调，硬塞进一个对象只会让"候选属于哪一半"变成隐式状态。
+
+### 候选算术：三个公式，一个都不能错
+
+三条公式都在公共头里，是自由函数，不需要 socket 就能测（`ice.priority_arithmetic_matches_rfc_8445`）：
+
+- `CandidatePriority = (type<<24) | (local<<8) | (256-component)`：type preference 直接决定**直连优先于映射**
+  （host 126 > prflx 110 > srflx 100 > relay 0）。顺序反了，同一台机器上的 agent 会挑一条绕 NAT 的路。
+- `Foundation`：type + base + related + component 的 FNV-1a，8 位小写 hex。它刻意**不含候选自己的地址**——
+  foundation 的语义是"这些候选会产生同一个检查"，同一 base 上采到的两个 srflx 地址共享 foundation。
+- `PairPriority = min<<32 | max<<1 | (g>d)`：`g`/`d` 由**自己是哪一侧**决定，所以两台 agent 对同一 pair
+  算出同一个数，排序才一致。写反了不会立刻出错，只会在"双方都以为对方该先发起"时表现为偶发连不上。
+
+### MESSAGE-INTEGRITY / FINGERPRINT 必须在编码之后追加
+
+这是本次唯一新写的密码学代码（`src/ice.cc` 的 `EncodeProtected` / `VerifyProtected`），原因是两者都覆盖
+**已编码报文的前缀**，而且长度字段要按"已经包含自己"来修补：
+
+1. `MESSAGE-INTEGRITY`：把长度字段改成含 MI 的长度 → 对到 MI 之前的字节做 HMAC-SHA1 → 追加 MI。
+2. `FINGERPRINT`：长度字段改成含 FP 的长度 → CRC32 前 20 字节前缀 → XOR `0x5354554E` → 追加 FP。
+
+所以 `stun::Message::Encode()` 给不出带这两个属性的报文：它不知道"后面还要加什么"。校验侧对称——先扫一遍
+属性表记住 MI/FP 的**字节偏移**，再各自修补长度、计算前缀（`ScanAttributes`）。顺序上也刻意先验 FP 再验 MI：
+FP 便宜，而且它能第一时间抓住截断或错投。
+
+SHA-1 从 `src/websocket.cc` 抽到 `src/sha1_internal.h`（`detail::Sha1` + 新增 `detail::HmacSha1`），
+WebSocket 的握手和 ICE 的 MI 共用一份实现，不再各写一遍。
+
+### 一个 `stun::Message::Set` 的坑：零长度属性会被吞掉
+
+第一次跑通双 agent 对连时，受控侧的 `connected()` 永远是 false，而控制侧一切正常：检查通了、答复也回来了，
+就是提名没生效。根因在 `stun::Message::Set(type, value)`——它约定"空值 = 删除该属性"，于是
+`USE-CANDIDATE`（按 RFC 8445 就是零长度属性）在编码时被静默丢掉，受控侧压根看不到提名。
+
+修法是把这个语义拆开：**具名 setter 保留"空即删除"**（`SetSoftware("")` 的含义是"别带这个属性"），
+新增 `Message::SetRawAttribute(type, value)` 原样追加，**包括空值**。这类"编码器有自己的小规则，而协议恰好
+用到规则边界"的 bug 用类型系统抓不到，只能靠"两台真 agent 对连"的用例抓——这也是为什么 §17.32 之后
+`stun::` 必须有一个能跑在真 socket 上的端到端用例。
+
+### 固定到单个地址的 socket 只采一个候选
+
+`uv_interface_addresses` 给出的是整机的地址表，但 socket 绑在 `127.0.0.1:P` 上时它**只能**从那个地址发包。
+把这台机器的其它地址也变成候选，等于往检查列表里塞必然失败项，白花 Ta 节奏和 RTO。所以
+`GatherHostCandidates()` 先看 `bind` 是不是通配（`0.0.0.0` / `::`）：通配才采全集，否则只留与 bind 同地址
+的那一个。`include_loopback` 单独一个开关也是同一个理由——回环候选在跨机部署里是错的路径，而且它的
+priority 最高，会赢掉排序。
+
+### 节奏、退避、角色、提名、存活
+
+- **Ta 节奏**：每对检查之间 `SleepFor(ta)`（默认 20ms）。把 20 对候选一次性砸出去，在 NAT 眼里和攻击没有区别。
+- **RTO 退避**：每次超时把等待翻倍，上限 3s。上限是必须的——`attempts(6) × RTO(250ms)` 若不封顶，一对坏候选
+  能耗掉半分钟，而候选表可能有十几对。
+- **角色冲突**（RFC 8445 §7.3.1.1）：双方都是 controlling 时比 64 位 tiebreaker，大的那个保持 controlling，
+  另一个翻成 controlled 并计 `role_conflicts`。翻完之后不再发提名，改为等对方提名——这条分支不写，表现为
+  "两台都以为自己提名成功，但对端不认"。
+- **提名**：控制侧对第一个成功的 pair 再发一次带 `USE-CANDIDATE` 的检查，收到答复才算选定；受控侧只在收到
+  `USE-CANDIDATE` 时选定，并通过 `Channel<SelectedPair> nominated` 交给 `Connect()`。受控侧的 `Connect()`
+  因此是"等提名"，而不是"自己发检查"。
+- **peer-reflexive**：控制侧收到答复时比较 `XOR-MAPPED-ADDRESS` 与预期地址，不一致计 `peer_reflexive`；
+  受控侧从入站检查的**源地址**学习候选（`EnsureRemoteCandidate`），所以"对端候选表还没同步过来"也能通。
+- **consent freshness**（§11）：连上之后每 5s 带 MI 发一次检查，连续 3 次无答复就 `Disconnect()`：`connected`
+  变 false、`selected_pair()` 清空、数据队列关闭（挂着的 `Receive()` 拿 `UV_EOF`）。一次丢包是正常的，
+  连着三次（且每次都重传过）就是路径没了——这个判断必须由库做，业务层没有足够信息区分"安静"和"断了"。
+  `Disconnect()` 关掉的队列在下次 `Select()` 时重建，所以 consent 失败之后重新 `Connect()` 不会永久失聪。
+
+### 没有做的事
+
+- **不做信令**：ufrag/password/候选怎么送到对端是业务（`signaling::`）。`Agent` 只保证
+  "`local_candidates()` + 两个凭据"是一份完整的、可以原样传出去的描述。
+- **不做 TURN**：`kRelay` 只是给未来的 `turn::` 留了位置，现在没有任何代码会产出它。对称 NAT 的兜底
+  必须靠中继，但那是"租端口"的服务，不是传输装饰器（§18 同条）。
+- **不做 trickle / ICE restart / SDP**：增量候选 = 再调一次 `AddRemoteCandidate()`（本来就支持），
+  restart = 换凭据重建 agent；SDP 的 `candidate:` 行是文本格式，属于信令层。
+- **不做双栈单 agent**：见上文，两台 agent 才对。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

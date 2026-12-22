@@ -154,6 +154,18 @@ class UVPP_API Message {
   void SetError(int code, std::string_view reason);
 
   /// Removes every attribute of that type.
+  /// Appends an attribute this header has no named setter for.
+  ///
+  /// The codec is not a whitelist on the way in (unknown attributes survive
+  /// `Decode`/`Encode`), so it cannot be one on the way out either: ICE's
+  /// PRIORITY / USE-CANDIDATE / ICE-CONTROLLING and every future extension are
+  /// exactly this case. |value| is copied verbatim - **including an empty one**,
+  /// because a zero-length attribute is legal and load-bearing (USE-CANDIDATE is
+  /// exactly that). The named setters keep their "empty means remove" meaning.
+  /// Ordering is preserved, which matters because MESSAGE-INTEGRITY must follow
+  /// everything it protects.
+  void SetRawAttribute(std::uint16_t type, std::string value);
+
   void Remove(Attribute type);
 
  private:

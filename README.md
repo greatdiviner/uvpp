@@ -4,7 +4,7 @@
 
 - libuv 版本：**v1.53.0**（CMake 默认值，可通过 `UVPP_LIBUV_TAG` 改）；**最低 1.41.0**，低版本在 configure 阶段直接失败，`src/version.cc` 的 `static_assert` 再兜一层
 - 语言 / 编译器下限：**C++23**，GCC ≥ 11、Clang ≥ 16、MSVC ≥ 19.35（VS 2022 17.5）；低于门槛时 configure 直接给出人话报错。无第三方依赖（除 libuv 本身）；库目标默认以 `-fno-exceptions` / `/EHs-c-` 编译
-- 已实测：Linux x86_64 / GCC 11.4 —— **427 单测全绿**（51 组，多次连续运行无 flake）、ASan + UBSan + LeakSan 全量 0 报告、clean 重编 0 警告、33 个示例全部 exit 0、shared + static 安装与 `find_package(uvpp 3.26)` 的外部 consumer 均通过；Windows 10/11 x64 + MSVC 14.44 在 v3.1 时代实测全绿（Debug / Release、静态与共享均 0 警告），v3.21 的 HTTP/WebSocket 层待 Windows 侧复测
+- 已实测：Linux x86_64 / GCC 11.4 —— **442 单测全绿**（51 组，多次连续运行无 flake）、ASan + UBSan + LeakSan 全量 0 报告、clean 重编 0 警告、33 个示例全部 exit 0、shared + static 安装与 `find_package(uvpp 3.27)` 的外部 consumer 均通过；Windows 10/11 x64 + MSVC 14.44 在 v3.1 时代实测全绿（Debug / Release、静态与共享均 0 警告），v3.21 的 HTTP/WebSocket 层待 Windows 侧复测
 - 已具备构建支持：macOS arm64、Linux x86_64、Android arm64-v8a、iOS arm64（交叉编译默认关测试，需对应 SDK/NDK 实机验证）
 
 ## 错误处理：只有错误码
@@ -100,6 +100,7 @@ auto session = co_await (*client)->Dial("example.com", 9000);   // tcp::Session 
 | `Pipe` | `uv_pipe_t` | **Unix domain socket / Windows 命名管道**，客户端 + 服务端，`Adopt()` 接管已有 fd，`LocalName/PeerName` | 同上 |
 | `Udp` | `uv_udp_t` | **服务端**（`Bind`+`RecvStart`+`SendTo`）与**客户端**（`Connect`+`Send`+`RecvStart`），广播、TTL、**组播**（`JoinMulticastGroup`/`LeaveMulticastGroup`/`SetMulticastInterface`/`SetMulticastLoop`/`SetMulticastTtl`），`SendQueueSize/NativeSocket` | 同上 |
 | **`stun::Client` / `stun::Responder` / `stun::Message`**（`uvpp/stun.h`） | `uv_udp_t` | **NAT 行为探测**（RFC 5389 + 5780）：`Message` 是 binding 报文的编解码（4 字节对齐、属性透传、XOR-MAPPED 的 v4 cookie / v6 cookie+transaction），`Client::Bind` 拿回自己的公网地址，`Client::Discover` 跑三到五次探测给出**映射行为 + 过滤行为**（各四档），`Client::Exchange` 是低层逃生口（回包按 transaction id 关联，所以能收「换源地址发回来的答复」）；`Responder` 是双 IP 双端口的服务端，认 `CHANGE-REQUEST`/`RESPONSE-PORT`，回 `RESPONSE-ORIGIN`/`OTHER-ADDRESS`——RFC 5780 的行为分类必须有这样一个服务，公网 STUN 不提供 | 协程内，loop 线程 |
+| **`ice::Agent`**（`uvpp/ice.h`） | `uv_udp_t` | **把候选变成一条已验证的路**（RFC 8445）：一个 agent 独占一个 UDP socket（STUN 与数据同端口），host / srflx 候选采集、pair priority 排序、Ta 节奏与 RTO 退避、MESSAGE-INTEGRITY（HMAC-SHA1）+ FINGERPRINT（CRC32）校验、角色冲突按 tiebreaker 收敛、nomination、prflx 学习、consent 存活（连续 3 次无答复即 `Disconnect()`），以及只在选中对端上转发的数据通路；`CandidatePriority`/`Foundation`/`PairPriority` 是不需要 socket 的纯函数 | 协程内，loop 线程 |
 | **`nat::Pmp` / `nat::Pcp`**（`uvpp/nat.h`） | `uv_udp_t` | **端口映射**（NAT-PMP RFC 6886 + PCP RFC 6887）：`FindDefaultGatewayIpv4()` 读路由表拿网关（Linux `/proc/net/route`、macOS/iOS `PF_ROUTE`、Windows `GetBestRoute2`）；`Pmp::ExternalAddress` 拿公网地址、`Map`/`Unmap` 建/撤映射；`Pcp::Map` 一条 RPC 拿回分配到的外部地址与端口；回包按 opcode + internal port（PMP）或 96 位 nonce + client IP（PCP）关联，不是我的包不算重传；重传按 RFC 翻倍、封顶 30 秒、可取消；错误码覆盖 `UV_ETIMEDOUT`/`UV_EACCES`/`UV_ENOSPC`/`UV_ENETUNREACH`/`UV_ENOTSUP` | 协程内，loop 线程 |
 | **`tlv::Reader` / `tlv::Writer` / `tlv::Map`**（`uvpp/tlv.h`） | 纯内存 | **带编号字段的消息体编解码**（`tag varint + len varint + value`）：`Reader` 逐字段零分配迭代、`Map` 一次解析 + 按 tag 取值（`GetBytes`/`GetUint`），`Writer` 追加到调用方的 `std::string`；**未知 tag 用 `Field::raw` 原样透传**（`CopyUnknown`），这是"新增字段不破坏旧解析"唯一靠得住的落地方式；非规范 varint、tag 0、截断体一律 `UV_EPROTO`，单字段/字段数/总额三个上限分别 `UV_EMSGSIZE`/`UV_E2BIG`/`UV_EMSGSIZE`；写端失败粘滞且单次失败不落半条字段 | 任意线程，无 I/O |
 | `Endpoint` | — | IPv4/IPv6 地址值类型，`Parse/ToString/Local/Remote` | 无约束 |
@@ -951,6 +952,36 @@ auto assigned = co_await (*pcp)->Map({.internal_port = 8080, .lifetime_seconds =
 
 两套报文布局、错误码映射、以及"为什么 `Pcp` 没有 `ExternalAddress()`"见 `docs/DESIGN.md` §17.33。
 
+## 打洞：`uvpp/ice.h`
+
+`stun::` 观察 NAT、`nat::` 请求开洞，但真正的问题是：**手里的这些地址，哪一对能通，通了之后数据走哪条路。**
+
+```cpp
+auto agent = uvpp::ice::Agent::Create(loop);         // 拥有一个 UDP socket
+(*agent)->GatherHostCandidates();                     // 每个接口地址一个候选，端口 = socket 端口
+co_await (*agent)->GatherReflexive({stun_server});    // 同一个 socket 上问 STUN，拿 srflx 候选
+
+// 通过信令把 local_ufrag()/local_password()/local_candidates() 发给对端，并收下对方的
+(*agent)->SetRemoteCredentials(peer_ufrag, peer_pwd);
+(*agent)->SetRemoteCandidates(peer_candidates);
+
+auto pair = co_await (*agent)->Connect();             // 按 pair priority 逐对检查 + 提名
+if (pair) {
+  (*agent)->Send("hello");                            // 只发给选中对端
+  auto packet = co_await (*agent)->Receive();         // 只收选中对端
+}
+```
+
+- **一个 agent = 一个 socket**：STUN 报文和数据报共用同一个端口（这就是"候选"的含义），所以二者必须在同一个对象里解复用。非 STUN 报文只有在"已连接且源地址 = 选中对端"时才入队，其余计 `data_dropped`。
+- **一台 agent 一族地址**：`bind` 的 family 决定采集哪一族，一个 agent 只管一族一个 component；真正的双栈是两台 agent。
+- **检查是带节奏的**：每对之间停 `ta`（默认 20ms），单次超时按 RTO 翻倍、封顶 3s——把 20 对候选一次性砸出去，在 NAT 看来和攻击没区别。
+- **角色冲突有确定结论**：双方都 controlling 时比 tiebreaker，大的保持 controlling，另一方翻成 controlled 并计 `role_conflicts`。
+- **存活由库判断**：连上后每 5s 做一次 consent 检查，连续 3 次无答复就 `Disconnect()`——`connected()` 变 false、挂着的 `Receive()` 拿 `UV_EOF`、下次 `Connect()` 重建数据队列。
+- **零长度属性是协议的一部分**：`USE-CANDIDATE` 就是空值属性，所以 `stun::Message::SetRawAttribute()` 原样追回（具名 setter 仍是"空即删除"）。
+- **不做信令 / TURN / trickle / SDP**：候选与凭据怎么交换是业务（`signaling::`，见 `docs/PLAN-SIGNALING.md`），`kRelay` 只是给未来的 `turn::` 留了位置。
+
+候选算术、MI/FP 为什么必须在编码后追加、以及"固定到单地址的 socket 只采一个候选"的理由见 `docs/DESIGN.md` §17.35。
+
 ## Socket 选项：`uvpp/socket_options.h`
 
 `setsockopt` 的每个常用开关在不同平台上叫法不同、有的根本不存在（`SO_REUSEPORT` 在 Windows 不存在，`TCP_USER_TIMEOUT` 只有 Linux/Android，`SO_NOSIGPIPE` 只有 Apple，keep-alive 的三个旋钮在 Windows 上是 `WSAIoctl(SIO_KEEPALIVE_VALS)`）。这一层把它们收成一套值语义 API：
@@ -1434,7 +1465,7 @@ CHANGELOG.md      按版本记录的变更（3.0.0 起）
 | 版本 | 内容 | 依赖 |
 | --- | --- | --- |
 | 3.26 | `uvpp/tlv.h`：TLV 编解码（保序、未知字段透传）——**已完成**（v3.26.0） | — |
-| 3.27 | `uvpp/ice.h`：`ice::Agent` / 候选 / 连通性检查 / nomination | `stun::`（3.24）、`nat::`（3.25） |
+| 3.27 | `uvpp/ice.h`：`ice::Agent` / 候选 / 连通性检查 / nomination——**已完成**（v3.27.0） | `stun::`（3.24）、`nat::`（3.25） |
 | 3.28 | `uvpp/signaling.h`：帧/消息/`Client`/`Server`/`Session`、seq+ack+去重+离线队列、内存后端 | 3.26、3.27 |
 | 3.29 | 资源目录同步（增量/全量/状态、租期、限流） | 3.28 |
 | 3.30 | 资源查询与订阅（打分器、一次性票据、推送） | 3.29 |

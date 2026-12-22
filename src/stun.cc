@@ -261,6 +261,13 @@ std::optional<std::string_view> Message::raw(Attribute type) const noexcept {
   return std::string_view(attr->value);
 }
 
+void Message::SetRawAttribute(std::uint16_t type, std::string value) {
+  // Not Set(): that helper treats an empty value as "remove", which would make a
+  // zero-length attribute (USE-CANDIDATE) impossible to express.
+  Remove(static_cast<Attribute>(type));
+  attributes_.push_back(Attr{type, std::move(value)});
+}
+
 void Message::Remove(Attribute type) {
   const auto wanted = static_cast<std::uint16_t>(type);
   attributes_.erase(std::remove_if(attributes_.begin(), attributes_.end(),

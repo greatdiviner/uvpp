@@ -2,6 +2,55 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.27.0
+
+### `ice::`：从"有一堆候选"到"有一条已验证的路"
+
+`stun::` 能告诉你 NAT 把你映射成什么，`nat::` 能让网关开个洞，但它们都不回答最后那个问题：**这么多地址，
+哪一对真的能通，通了之后数据从哪走。** 这件事的形状是固定的（检查、节奏、重传、角色、提名、存活），
+所以它进库；凭据和候选怎么交换是业务决定，所以它不进库。
+
+```cpp
+auto agent = ice::Agent::Create(loop);              // 拥有一个 UDP socket
+(*agent)->GatherHostCandidates();                    // 每个接口地址一个候选，端口 = socket 端口
+co_await (*agent)->GatherReflexive({stun_server});   // 同一个 socket 上问 STUN，拿 srflx
+
+// 通过信令交换：local_ufrag()/local_password()/local_candidates() ↔ 对端
+(*agent)->SetRemoteCredentials(peer_ufrag, peer_pwd);
+(*agent)->SetRemoteCandidates(peer_candidates);
+
+auto pair = co_await (*agent)->Connect();            // 按 pair priority 逐对检查
+(*agent)->Send("hello");                             // 只发给选中对端
+auto packet = co_await (*agent)->Receive();          // 只收选中对端
+```
+
+- **一个 `Agent` = 一个 UDP socket**：STUN 与数据共用端口（这就是"候选"的定义），所以解复用、完整性校验、
+  数据通路是同一个对象。非 STUN 报文只有在 `connected && 源地址 == 选中对端` 时才入队，其余计 `data_dropped`。
+- **候选算术是自由函数**：`CandidatePriority` / `TypePreference` / `Foundation` / `PairPriority` 不需要 socket
+  就能测；type preference 的顺序（host > prflx > srflx > relay）决定"直连优先于映射"，写反了只是变慢，
+  而 `PairPriority` 的 `g`/`d` 写反会让两端排序不一致、偶发连不上。
+- **MESSAGE-INTEGRITY 与 FINGERPRINT** 都覆盖"编码后报文的前缀"且长度字段要按含自己修补，所以它们在
+  `Encode()` 之后追加（`EncodeProtected`），校验侧先扫属性表拿字节偏移再各自验（`VerifyProtected`，
+  先 FP 后 MI）。SHA-1/HMAC-SHA1 抽到 `src/sha1_internal.h`，与 WebSocket 握手共用。
+- **零长度属性**：`USE-CANDIDATE` 按规范就是空值，而 `stun::Message::Set()` 把空值当"删除"。新增
+  `Message::SetRawAttribute(type, value)`：具名 setter 保留"空即删除"，raw 版原样追加（含空值）。
+- **通配才采全集**：socket 绑在单个地址上时只生成那一个 host 候选（其它地址发不出去，只会白花 Ta 和 RTO）；
+  `include_loopback` 默认关，因为回环候选 priority 最高，会赢掉真实路径。
+- **角色、提名、prflx、存活**：双方都 controlling 时按 64 位 tiebreaker 收敛（`role_conflicts`）；控制侧对
+  第一个成功的 pair 发 `USE-CANDIDATE`，受控侧收到后才选定（`Connect()` 在受控侧就是"等提名"）；受控侧从
+  入站检查源地址学习 prflx 候选；连上后每 5s 做一次 consent 检查，连续 3 次无答复即 `Disconnect()`——
+  `connected()` 变 false、挂着的 `Receive()` 拿 `UV_EOF`，下次 `Connect()` 会重建数据队列。
+
+不在这一版：信令（`signaling::`）、TURN（`kRelay` 只留位置）、trickle/ICE restart、SDP、双栈单 agent。
+细节与取舍见 DESIGN §17.35。
+
+### 其它
+
+- `stun::Message::SetRawAttribute()` 新增（上游可写任意属性，包括零长度）；`stun::Message::Set()` 语义不变。
+- `src/sha1_internal.h`：`detail::Sha1` 从 `websocket.cc` 抽出，新增 `detail::HmacSha1`。
+- 单元测试 427 → 442（新增 `tests/test_ice.cc` 15 条，含双 agent 真实对连、错误密码、取消、角色冲突、
+  prflx 学习、consent 断开、数据前置丢弃）。
+
 ## 3.26.0
 
 ### 为什么加一层 TLV

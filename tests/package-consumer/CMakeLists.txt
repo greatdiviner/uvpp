@@ -11,7 +11,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(uvpp_package_consumer LANGUAGES CXX)
 
-find_package(uvpp 3.26 REQUIRED)
+find_package(uvpp 3.27 REQUIRED)
 
 message(STATUS "consumer: uvpp package version = ${uvpp_VERSION}")
 

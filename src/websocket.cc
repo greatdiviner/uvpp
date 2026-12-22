@@ -4,6 +4,8 @@
 
 #include <uvpp/websocket.h>
 
+#include "sha1_internal.h"
+
 #include <uv.h>
 
 #include <algorithm>
@@ -20,103 +22,6 @@ namespace uvpp {
 namespace ws {
 
 namespace {
-
-// --- SHA-1 ------------------------------------------------------------------
-//
-// The handshake needs exactly one digest, on 60 bytes, once per connection.
-// Pulling OpenSSL in for that would make `UVPP_TLS=OFF` builds depend on crypto
-// anyway, so the 40 lines live here.
-
-struct Sha1 {
-  std::uint32_t state[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
-  std::uint64_t total = 0;
-  unsigned char block[64] = {};
-  std::size_t used = 0;
-
-  static std::uint32_t Rotate(std::uint32_t value, int bits) {
-    return (value << bits) | (value >> (32 - bits));
-  }
-
-  void Compress(const unsigned char* data) {
-    std::uint32_t w[80];
-    for (int i = 0; i < 16; ++i) {
-      w[i] = (static_cast<std::uint32_t>(data[i * 4]) << 24) |
-             (static_cast<std::uint32_t>(data[i * 4 + 1]) << 16) |
-             (static_cast<std::uint32_t>(data[i * 4 + 2]) << 8) |
-             static_cast<std::uint32_t>(data[i * 4 + 3]);
-    }
-    for (int i = 16; i < 80; ++i) {
-      w[i] = Rotate(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
-    }
-    std::uint32_t a = state[0];
-    std::uint32_t b = state[1];
-    std::uint32_t c = state[2];
-    std::uint32_t d = state[3];
-    std::uint32_t e = state[4];
-    for (int i = 0; i < 80; ++i) {
-      std::uint32_t f = 0;
-      std::uint32_t k = 0;
-      if (i < 20) {
-        f = (b & c) | (~b & d);
-        k = 0x5A827999u;
-      } else if (i < 40) {
-        f = b ^ c ^ d;
-        k = 0x6ED9EBA1u;
-      } else if (i < 60) {
-        f = (b & c) | (b & d) | (c & d);
-        k = 0x8F1BBCDCu;
-      } else {
-        f = b ^ c ^ d;
-        k = 0xCA62C1D6u;
-      }
-      const std::uint32_t temp = Rotate(a, 5) + f + e + k + w[i];
-      e = d;
-      d = c;
-      c = Rotate(b, 30);
-      b = a;
-      a = temp;
-    }
-    state[0] += a;
-    state[1] += b;
-    state[2] += c;
-    state[3] += d;
-    state[4] += e;
-  }
-
-  void Update(const unsigned char* data, std::size_t size) {
-    total += size;
-    while (size > 0) {
-      const std::size_t take = size < (64 - used) ? size : (64 - used);
-      std::memcpy(block + used, data, take);
-      used += take;
-      data += take;
-      size -= take;
-      if (used == 64) {
-        Compress(block);
-        used = 0;
-      }
-    }
-  }
-
-  void Final(unsigned char out[20]) {
-    const std::uint64_t bits = total * 8;
-    const unsigned char one = 0x80;
-    Update(&one, 1);
-    const unsigned char zero = 0;
-    while (used != 56) Update(&zero, 1);
-    unsigned char length[8];
-    for (int i = 0; i < 8; ++i) {
-      length[i] = static_cast<unsigned char>((bits >> (56 - i * 8)) & 0xff);
-    }
-    Update(length, 8);
-    for (int i = 0; i < 5; ++i) {
-      out[i * 4] = static_cast<unsigned char>(state[i] >> 24);
-      out[i * 4 + 1] = static_cast<unsigned char>(state[i] >> 16);
-      out[i * 4 + 2] = static_cast<unsigned char>(state[i] >> 8);
-      out[i * 4 + 3] = static_cast<unsigned char>(state[i]);
-    }
-  }
-};
 
 const char kBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -309,7 +214,7 @@ bool IsControl(Opcode opcode) {
 
 std::string AcceptKey(std::string_view client_key) {
   static const char kMagic[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-  Sha1 sha;
+  ::uvpp::detail::Sha1 sha;
   sha.Update(reinterpret_cast<const unsigned char*>(client_key.data()), client_key.size());
   sha.Update(reinterpret_cast<const unsigned char*>(kMagic), sizeof kMagic - 1);
   unsigned char digest[20];
