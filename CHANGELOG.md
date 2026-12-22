@@ -2,6 +2,36 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.18.0
+
+四块"零依赖、纯计算、可完全单测"的基础设施：时钟、编码与校验和、链路质量观测、令牌桶限速。**无破坏性变化**，只在 `uvpp/` 里新增四个头文件与一个示例。
+
+### 新增：`uvpp/clock.h`
+
+`MonotonicNanos/Seconds`（`uv_hrtime`，与 libuv 定时器同源）、`UnixMillis/UnixSeconds`、`Stopwatch`（`ElapsedNanos/Micros/Millis/Seconds`、`Restart`）、`NanosFromMillis/Micros/Seconds`、`FormatRfc3339`/`ParseRfc3339`。RFC 3339 用 Howard Hinnant 的 civil-from-days 纯整数算术，不走 `strftime`/locale/`gmtime_r`：跨平台行为一致，也不受 locale 把数字换成别的东西的影响。解析只接受 `Z`（`+08:00` 明确 `UV_EINVAL`），小数位任意长度但截断到毫秒。
+
+### 新增：`uvpp/util.h`
+
+hex、base64（url-safe / padding 开关 / 双字母表兼容解码）、percent-encoding、`Crc32`（IEEE，zlib 同款）、`Crc64`（XZ 同款）、`HexDump`（对齐 `hexdump -C`）。两个 CRC 都支持把上一次结果当 `seed` 串联分段。`util` 里**没有** MD5/SHA/BLAKE3：那是密码学，会把这个头文件从零依赖变成"依赖一个 crypto 库"，需要 AEAD 时 `filter::MakeCipher` 已经在。
+
+### 新增：`uvpp/quality.h`
+
+`LinkQuality`：固定 256 样本环算 RTT 的 min/mean/p50/p95/p99/max（nearest-rank，微秒级，可挂在指标定时器上）、RFC 3550 jitter、三口径丢包（显式 / 序号缺口 / 重排）、最近 1 秒的滑动 goodput、重传与 FEC 恢复计数。纯计算：不碰 loop、不发包、不启线程。
+
+### 新增：`uvpp/rate_limit.h`
+
+`TokenBucket`：`TryTake(n, now)` / `Available(now)` / `NanosUntil(n, now)` / `Configure(rate, burst, now)`，时间全部显式入参，所以决策是纯函数、可完全单测。`NanosUntil` 对"永远得不到"（请求量超过 burst、或 rate 为 0）返回 `UINT64_MAX`；时间倒退不铸币；`Configure` 收紧容量时会把已有令牌夹到新容量。
+
+### 一个被自己的用例抓出来的环形窗口错误
+
+`LinkQuality` 的 goodput 环第一版把"下一个写入槽"当成了"最老的槽"：写入永远落在同一个槽里，滑窗推进时反而把刚写满的那个槽清掉，实测 60 Hz 模拟下速率每 7 个 tick 归零一次。正确做法是——写入槽是**当前**区间，推进时要清的是**前方 steps 个即将复用的槽**，当前槽那不足一桶的流量必须留着。改完后 1100 B × 60 tick/s 的模拟给出 54.8 KiB/s（应得约 63 kB/s 的最后 1 秒窗口），单测也从错误的 8 000 bps 期望改成正确的 80 000 bps（1000 B / 100 ms = 10 000 B/s）。
+
+另外两个同源的小坑：`window_start_ == 0` 当"还没开始"的哨兵是错的（0 是合法时间戳，测试全程用显式时间），改成独立的 `window_started_` 标志；`TokenBucket::NanosUntil` 的无条件 `+1.0` 取整把精确的 100 ms 变成 100 ms + 1 ns，改成先减亚飞秒 epsilon 再 `ceil`。
+
+### 示例与测试
+
+新增 `examples/link_quality.cc`：60 Hz 模拟链路 2 秒，一路喂 `LinkQuality` 与 `TokenBucket`，打印 RTT 分位、jitter、三个丢包口径、goodput、FEC 计数、桶剩余，末尾再演示 base64/CRC/时间戳。新增 `tests/test_clock.cc`（6 例）、`tests/test_util.cc`（9 例）、`tests/test_quality.cc`（9 例）、`tests/test_rate_limit.cc`（7 例），全部用已知答案：CRC32("123456789") = `0xCBF43926`、CRC64 = `0x995DC9BBDF1939FA`、RFC 4648 七组 base64 向量、`2026-12-22T05:00:00.123Z` = `1797915600123`。用例数 286 → **317**。
+
 ## 3.17.0
 
 TSan 全绿：全量插桩下 **0 条报告**，CI 门也从"按帧过滤"收紧成"报告数必须为 0"。改动全在 `tests/`，库的 API 一行没动。

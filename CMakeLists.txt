@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.17.0
+  VERSION 3.18.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -249,6 +249,7 @@ endif()
 add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/async.cc
   src/cancel.cc
+  src/clock.cc
   src/coro_io.cc
   src/endpoint.cc
   src/error.cc
@@ -273,6 +274,9 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/codec.cc
   src/mock_stream.cc
   src/filter.cc
+  src/quality.cc
+  src/rate_limit.cc
+  src/util.cc
   src/filter_deflate.cc
   src/filter_crypto.cc
   src/stream_adapters.cc
@@ -481,7 +485,11 @@ if(UVPP_BUILD_TESTS)
     tests/test_interface.cc
     tests/test_os.cc
     tests/test_process.cc
-    tests/test_random.cc)
+    tests/test_random.cc
+    tests/test_clock.cc
+    tests/test_util.cc
+    tests/test_quality.cc
+    tests/test_rate_limit.cc)
   if(UVPP_FS)
     target_sources(uvpp_tests PRIVATE tests/test_fs.cc)
   endif()
@@ -510,7 +518,8 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   set(_uvpp_examples basic_timer async_pingpong poll_readiness signal_watch work_pool
                       tcp_echo udp_echo pipe_echo coro_echo coro_signal stream_echo
                       stream_backpressure service_shutdown dialer_happy_eyeballs
-                      codec_framing filter_pipeline pool_server udp_multicast os_info process_info)
+                      codec_framing filter_pipeline pool_server udp_multicast os_info process_info
+                      link_quality)
   if(UVPP_DNS)
     list(APPEND _uvpp_examples dns_resolve)
   endif()

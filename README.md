@@ -42,6 +42,10 @@ if (rc < 0) { /* ... */ }
 | **`InterfaceList`** | `uv_interface_addresses` | 本机网络接口快照（`uvpp/interface.h`）：每个地址一条 `InterfaceAddress{name, internal, mac, address, netmask}`，`Refresh()` 重读（VPN/漫游后必须刷），`FindFirst(family)`、`FindByName`、`FindFor(peer)` 按网段匹配、`NameFor(peer)` 直接给出组播接口名 | 无约束（一次性读表） |
 | **`Os`**（`uvpp/os.h`） | `uv_os_*`、`uv_cpu_info`、`uv_uptime` | **主机事实**：`Hostname/Homedir/Tmpdir/ExePath/Cwd/Chdir`、`GetEnv/SetEnv/UnsetEnv/Environment`（未设置与空值是两个答案）、`GetUname`、`AvailableParallelism`（尊重 cgroup 配额与亲和性，才是 `LoopPool` 该用的数）、`CpuInfo`、`Uptime/LoadAvg/ResidentSetMemory`、`Pid/Ppid` | 无约束（纯查询，任意线程） |
 | **`SocketOptions`** / `ApplySocketOptions` | `setsockopt` | **一组跨平台的 socket 选项**（`uvpp/socket_options.h`）：`no_delay`、`keep_alive`（含 idle/interval/count 调优）、`linger`、send/recv buffer、low water、`broadcast`、`no_sig_pipe`（Apple）、`type_of_service`、`user_timeout`（Linux/Android）、`fast_open`/`fast_open_connect`、`max_segment`、`not_sent_low_water`；外加 `reuse_address`/`reuse_port`/`ipv6_only`/`exclusive_address_use` 的 fd 级设置与查询。平台表达不了的那一项回 `UV_ENOTSUP` 并**继续应用其余项**，`SocketOptionsReport` 逐项记账 | 任意线程（`Tcp::SetOptions`/`Udp::SetOptions` 需要 loop 线程取 fd） |
+| **`clock`**（`uvpp/clock.h`） | `uv_hrtime` | **两种时钟**：`MonotonicNanos/Seconds` 与 libuv 定时器同源（RTT、重传、拥塞、超时都该用它，系统时间回拨不影响），`UnixMillis/UnixSeconds` 是墙上时间；`Stopwatch` 只记起点；`FormatRfc3339`/`ParseRfc3339` 用 civil-from-days 纯算术，不依赖 `strftime`/locale/`gmtime_r`（解析只认 UTC，`+08:00` 明确拒绝） | 无约束（纯查询） |
+| **`util`**（`uvpp/util.h`） | 无（纯算术） | **链路上的小工具**：`HexEncode/HexDecode`、`Base64Encode/Base64Decode`（url-safe、padding 可关，解码两套字母表通吃）、`PercentEncode/PercentDecode`、`Crc32`（IEEE，zlib 同款）与 `Crc64`（XZ 同款，seed 可串联）、`HexDump`（offset + hex + `|ascii|`，按 `max_bytes` 截断）。**是校验和不是密码学**——`util` 里没有 MD5/SHA/BLAKE3 | 无约束（纯计算） |
+| **`LinkQuality`**（`uvpp/quality.h`） | 无（纯计算） | **链路观测器**：RTT 的 last/min/mean/p50/p95/p99/max（固定 256 样本环 + nearest-rank，不急分配、不驻留堆）、RFC 3550 jitter、丢包三口径（显式 `OnPacketLost`、序号缺口 `ObserveSequence`、重排）、滑动 1 秒 goodput（定长环）、重传与 FEC 恢复/失败计数。`Snapshot(now)` 可挂在指标定时器上 | 无约束（一个实例一个线程；`Snapshot` 是 const） |
+| **`TokenBucket`**（`uvpp/rate_limit.h`） | 无（纯计算） | **限速**：`TryTake(n, now)` / `Available(now)` / `NanosUntil(n, now)` / `Configure(rate, burst, now)`，每个 API 都接受显式 `now_nanos`，所以决策是纯函数、可完全单测；`NanosUntil` 对"永远得不到"（超过 burst、rate 为 0）返回 `UINT64_MAX` | 无约束（一个实例一个线程） |
 | `Fs` | `uv_fs_*` | **异步文件 IO**：`Open/Read/ReadV/Write/WriteV/SendFile/Fsync/Fstat/Stat/Scandir/Rename/CopyFile/...`，带偏移、零拷贝 | 调用在 loop 线程，回调在 loop 线程 |
 | `File` | `uv_file` | fd 的 RAII 拥有者，析构即 `close(2)`，`Read/Write/Fstat/...` 转发给 `Fs` | `Close()` 任意线程 |
 | `DnsCache` | — | **解析结果缓存**：`(host, service, family)` → 地址表，TTL 表 + 负缓存（域名不存在记住 5s，别让重试循环压垮解析器）+ 容量上限（先淘汰最早过期的）；`ResolveWithCache()` 一行接起 `Lookup()`，命中不产生任何解析流量 | 方法内部加锁；协程侧在 loop 线程 |
@@ -830,6 +834,96 @@ auto status = co_await child->Wait();                  // Result<ExitStatus>
 
 `detached = true` 对应 `UV_PROCESS_DETACHED`（POSIX `setsid()`）：子进程活过父进程，且 Windows 上不带控制台。`uid`/`gid` 只在 POSIX 生效，Windows 忽略。**`spawn` 失败也要把 `uv_process_t` 关掉**——libuv 已经把这个句柄挂进了 loop 的 handle 队列，不关就会让 `uv_loop_close` 永远 `UV_EBUSY`；uvpp 在失败路径上做了这件事（见 DESIGN §17.20.3）。
 
+## 时钟：`uvpp/clock.h`
+
+libuv 的定时器、`uv_now`、`uv_hrtime` 都是单调时钟，RTT、重传超时、拥塞窗口、限速令牌必须建立在同一个时基上，否则系统时间被 NTP 拨一下就出现"负延迟"。uvpp 把这件事固定成两条：
+
+```cpp
+const std::uint64_t t0 = uvpp::MonotonicNanos();   // 与 uv_timer / uv_hrtime 同源
+...
+const std::uint64_t rtt = uvpp::MonotonicNanos() - t0;
+
+uvpp::Stopwatch watch;                              // 只是记起点的糖
+DoWork();
+const std::uint64_t micros = watch.ElapsedMicros();
+
+const std::int64_t now_ms = uvpp::UnixMillis();     // 墙上时间：只用于日志、证书、文件名
+std::string stamp;
+uvpp::FormatRfc3339(now_ms, &stamp);                // "2026-12-22T05:00:00.123Z"
+std::int64_t parsed = 0;
+uvpp::ParseRfc3339("2026-12-22T05:00:00.123456Z", &parsed);
+```
+
+三个决定：
+
+- **RFC 3339 自己算，不调 `strftime`/`gmtime_r`**。`strftime` 受 locale 影响（在某些 locale 下连数字都能变成别的字符），`gmtime_r` 在 Windows 上是 `_gmtime64_s`、命名和签名都不一样；civil-from-days 是十几行整数运算，跨平台行为完全一致，还能顺手处理 `9999-12-31` 与 year 10000 的越界（`UV_EINVAL`）。
+- **解析只接受 UTC**。`2026-12-22T05:00:00+08:00` 明确返回 `UV_EINVAL`：接受偏移就得处理"本地时间 + 夏令时 + 时区数据库"，那是另一个库的活。真要本地时间，先按 UTC 解析再自己加偏移，比一个悄悄错一小时的 API 好。
+- **`FormatRfc3339` 的毫秒恒为三位**。线序稳定（日志和头部都当它是定长），`ParseRfc3339` 则宽松接受任意位数的小数（`.5` 是 500 ms，多余位数截断而不是四舍五入）。
+
+## 编解码与校验和：`uvpp/util.h`
+
+链路上真正天天用的不是 SHA-256，而是 hex/base64/percent 三个编码和 CRC 两个校验和：
+
+```cpp
+std::string text;
+uvpp::Base64Encode(&text, bytes, /*url_safe=*/true, /*padding=*/false);
+uvpp::PercentEncode(&text, "a b/c?d=e&f");        // a%20b%2Fc%3Fd%3De%26f
+
+std::uint32_t crc = uvpp::Crc32(first_half);
+crc = uvpp::Crc32(second_half, crc);              // 分段串联 == 一次算完
+uvpp::Crc64(whole);
+
+std::printf("%s", uvpp::HexDump(packet, 64).c_str());
+// 00000000  68 65 6c 6c 6f 20 77 6f  72 6c 64 0a              |hello world.|
+```
+
+四个决定：
+
+- **`util` 里没有密码学**。SHA-2/BLAKE3/HKDF 各有自己的实现与授权，塞进"工具集"会让这个头文件从"零依赖"变成"依赖一个 crypto 库"；需要摘要的调用方自己接 OpenSSL（要 AEAD 的话 `filter::MakeCipher` 已经在了）。CRC 明确的定位是"非密码学校验"。
+- **base64 解码同时认两套字母表和缺 padding 的写法**。服务端把 `+/` 写成 `-_`、把 `=` 省掉是日常；解码端宽容、编码端严格（`padding` 参数决定输出），比两侧都严格少一类线上事故。
+- **`PercentEncode` 默认编码一切非 unreserved**，`extra_unsafe` 只能往里**加**字符。这样默认值就是"路径段/查询值都安全"的那个集合，忘记传参数不会产生一个能注入 `&` 的 URL。
+- **`HexDump` 对齐 `hexdump -C`**。同一份日志在 Linux 上用 `hexdump -C` 看、在应用里用 `HexDump` 看，列位置一致才能对照；`max_bytes` 截断后打一行 `... N more bytes`，不会让一个 4 MB 的包把日志撑爆。
+
+## 链路质量：`uvpp/quality.h`
+
+拥塞控制、FEC 参数、告警阈值都要同一组数字，而这些数字的算法一旦散落在各处就会各算一套（"我的 p95 和你的 p95 差 3 ms"）。`LinkQuality` 是一个**纯计算**的观测器，不碰 loop、不发包、不启线程：
+
+```cpp
+uvpp::LinkQuality quality;
+quality.AddRttSample(rtt_nanos);
+quality.ObserveSequence(seq);          // 缺口计 missing，滞后计 reordered
+quality.OnPacketSent(payload);         // 也收 OnPacketReceived / OnPacketLost /
+quality.OnRetransmit();                // OnFecRecovered / OnFecFailed
+const auto snapshot = quality.Snapshot();   // 挂在 1 s 的指标定时器上
+```
+
+`Snapshot()` 给出的字段：RTT 的 last/min/mean/p50/p95/p99/max、jitter、`packets_sent/received/lost/missing/reordered`、`loss_ratio`（显式丢包）、`inferred_loss_ratio`（序号缺口）、`bytes_sent/received`、`goodput_bps`、`retransmits`/`fec_recovered`/`fec_failed`。
+
+四个决定：
+
+- **百分位用定长环 + nearest-rank，不做 t-digest**。256 个 `uint64` 拷贝一遍加三次 `nth_element` 是微秒级，可以放心在指标定时器里调；t-digest 的合并误差在"p99 决定要不要降码率"这种场景里是负价值。
+- **jitter 用 RFC 3550 的 `J += (|D| - J) / 16`**，与 RTP 的 `jitter` 字段同一定义，抓包工具算出来的数能直接对上。
+- **丢包给两个口径**：显式（传输层知道哪个包没了）和推断（序号缺口）。两者都要，因为 FEC 场景下"包丢了但被恢复"既不该计入推断丢包，也要在 `fec_recovered` 里留痕。
+- **goodput 是最近 1 秒的滑动窗口，不是累计平均**。累计平均在链路中途变化时永远滞后；环里放的是"当前窗口内的字节数"，窗口长度 = `buckets × bucket_nanos`，`Snapshot` 只读不推。
+
+## 令牌桶：`uvpp/rate_limit.h`
+
+```cpp
+uvpp::TokenBucket bucket(/*rate=*/8.0 * 1024 * 1024, /*burst=*/256 * 1024);
+if (bucket.TryTake(frame.size(), uvpp::MonotonicNanos())) {
+  Send(frame);
+} else {
+  const std::uint64_t wait = bucket.NanosUntil(frame.size(), uvpp::MonotonicNanos());
+  // wait == UINT64_MAX：这一帧比桶还大（或 rate 为 0），等多久都没用
+  ArmTimerFor(wait);
+}
+```
+
+三个决定：
+
+- **时间从参数进来，不从时钟读**。`TryTake(n, now)` 的 `now` 是显式入参，所以限速决策是纯函数：测试不需要 sleep，重放一段抓包也能算出"当时该不该发"。
+- **`NanosUntil` 而不是 `Wait`**。库不该替你睡；返回"还差多少纳秒"让调用方决定是挂定时器、降码率还是丢帧，这一层选择权留在应用。
+- **时间倒退不铸币**。`now` 比上次小（两个 shaper 共用一个时间读数、或者调用方传错了）时按 0 处理，不会因为一次时基错误凭空多出一桶令牌。
 ## 管道与底层逃生口：uv_pipe 与 uv_fileno
 
 `Pipe` 就是 `uv_pipe_t`：POSIX 上是 Unix domain socket，Windows 上是命名管道。客户端/服务端两套角色与 `Tcp` 完全对称，因为它们共用同一份读写状态机（`detail::StreamState`，见 DESIGN §15）：
@@ -981,7 +1075,7 @@ cmake -S . -B build-tsan -DUVPP_BUILD_TESTS=ON -DUVPP_SANITIZE=thread
 cmake --build build-tsan --parallel && TSAN_OPTIONS=halt_on_error=0 ./build-tsan/uvpp_tests
 ```
 
-测试是自带的轻量框架（`tests/test_framework.h`），当前 **286 个用例**，覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数）、协程层（惰性、嵌套 `co_await` 的返回值、跨线程 `UVPP_GO` 的线程归属、`defer` 的逆序/可撤销/在协程完成与被销毁帧上执行、`Sleep` 实际等待时长与无 loop 时立即返回、`SchedYield` 真的让出 tick、`Result`/`UVPP_TRY` 的错误传播、`JoinHandle` 的 join 与 `Cancel`、`TaskGroup`/`WhenAll`/`WhenAny`、`Deadline` 超时、`Channel` 的缓冲/无缓冲/关闭语义与取消收发、`WaitGroup`/`Event`/`Mutex`、`NextSignal` 的信号投递/超时取消/句柄关闭即失败、accept 循环与半关闭、fs 协程 `ReadFile`/`WriteFile`/`EnsureDir`/`Unlink`、`RunBlocking`、`RunUntilIdle` 的退出条件、TCP 与管道回显、连接失败以错误码返回、`Lookup` 解析 localhost、TLS 握手与回显、ALPN 服务端偏好、受信证书 + 主机名通过、不受信证书/主机名不匹配被拒、1 MiB 双向传输、`WriteShared` 越界 slice 被拒）、前向纠错（配置与符号校验、单/双擦除的全部 21 种组合、XOR 只救一个、k=2..64 的实块、任意分片切分、半块 flush 的尾部、重复符号、丢块即报洞、内存上限跳洞、参数中途变更、`Expect` 钉住起点、发送/接收账目、二项尾概率、策略随丢包单调、迟滞不抖、开销预算、EWMA 估计）、过滤器（字节计数、base64 往返与坏输入、protobuf 式 varint 序列化挂载、deflate 跨消息往返与解压上限、AEAD 往返与篡改检测、中毒后不再挂起、压缩链只对明文生效、空栈原样返回、全链在内存线与真 TCP 上的回显）、消息层（`MockStream` 的灌入/部分读/一次性错误注入/半关闭即对端 EOF/关闭打断挂起读、varint 编解码与截断拒绝、长度前缀三种前缀与两种字节序、超长报文 `UV_EMSGSIZE`、无前缀读到对端关闭、行分帧剥分隔符与长度上限、codec 在真 TCP 上跨分片重组），写路径（`ByteBuffer` 追加/消费/零填充、池的 size class 复用与上限、buffer 比池活得久、`WriteV` 合并成一次写、`WriteShared` 的所有权交接、水位把慢对端的队列压住、`Drain` 在队列空时才返回/取消/流被关停时返回 `UV_ECANCELED`），HTTP（GET/1.0/close 三种复用判定、头部预算与字段数上限、畸形头四种、Content-Length 体、chunked 重组与扩展/trailer、chunked 压过 Content-Length、close-delimited 体读到 EOF、响应头序列化、流式响应自动 chunked、1.0 退化为 close、`Content-Length` 多写/少写的错误码、自动补 `Content-Length`、头注入被拒、未读体被排空且连接作废、`TakeBuffered` 交接、真 socket 上一次连接两个请求），WebSocket（RFC 样例 Accept 键、key 校验、101 与 400 两条握手路径、掩码帧解出、分片与控制帧交织、ping 自动 pong 且不外泄、未掩码帧即协议错误并回 1002、分片控制帧被拒、非法 UTF-8 回 1007、超长消息回 1009、关闭帧浮现并回显、非法关闭码、客户端掩码帧被服务端按字节解出、关闭后写入 `UV_EPIPE`、内存线上完整握手 + 回显、错误 Accept 键被拒、真 socket 上的握手与 4 KiB 回显），接口枚举（快照里必有环回、掩码与地址同族、MAC 要么 17 字符要么占位符、`FindByName` 命中环回、`FindFor` 对环回走回退、非法/空地址没有接口、组播入组与退组、非组播地址与未知网卡被拒、空地址报 `UV_EINVAL`、`SetMulticastInterface` 接受地址与空串、同机组播往返), socket 选项（空批次是 no-op、no_delay/keep_alive/buffer 的写入与读回、buffer 被内核放大仍不小于请求值、linger 往返、keep-alive 三旋钮读回、`reuse_port` 在 Windows 报 `UV_ENOTSUP` 而 POSIX 成功、不支持项不中断其余项、`Summary()` 指名被拒项、非法 fd 报错、句柄在 `Bind()` 前调用 `SetOptions` 得到 `UV_EBADF`、UDP 广播与缓冲、TOS 的权限依赖），循环池（3 个 worker 的线程归属与 `IndexOfCurrentThread`、`Next()` 的轮转顺序、`Post` 在两个 worker 上均分、`Metrics` 的迭代数与空闲时间、没开 `metrics_idle_time` 时 idle 恒为 0、同端口两个 `UV_TCP_REUSEPORT` 监听而第三个无 flag 的 socket 被内核拒绝、两个 worker 同端口各自 `Serve` 且 8 个客户端全部回显），主机事实（hostname/uname、四个标准目录都是绝对路径且 exe 指向测试自身、`Chdir` 往返后进程回到原处、环境变量的设置/读取/删除与"未设置 vs 空值"、环境快照含刚设的变量、`CpuInfo` 计数器在增长且 `AvailableParallelism` 不超过逻辑核数、uptime/loadavg/rss 合理、pid/ppid、空指针与空名字一律 `UV_EINVAL`），随机数（64 字节两次抽取不同且不是全零、零长度是 no-op 且不动缓冲、空指针 `UV_EINVAL`、`RandomUInt64` 的抽取互异、hex 的长度/字符集/分块路径、协程 `RandomFill` 与两路并发、协程形式的参数校验），子进程（退出码与 `ExitStatus` 文案、stdout 读到 `UV_EOF`、`OnExit` 回调、`co_await Wait()`、替换环境 + `cwd` 生效、`Kill()` 真的杀掉在跑的子进程、不存在的程序是 `UV_ENOENT` 且 loop 仍能干净关闭、stdin 管道喂给 `cat`、`type() == kProcess` 与 `raw_handle()`），以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
+测试是自带的轻量框架（`tests/test_framework.h`），当前 **317 个用例**，覆盖：loop 任务顺序/线程归属/同步语义/停止时延、定时器、async 合并与关闭后拒绝、poll 事件掩码切换、signal 平台限制、work 取消与对象先死的场景、DNS（localhost 解析、`AI_NUMERICHOST` 不发查询、不可解析名字、20 个并发、取消只回调一次、loop 拆除时请求还在飞、resolver 先于请求销毁、后端种类断言、反向解析与非法地址）、TCP/UDP 双角色（回显、多客户端并发、连接被拒、半关闭 EOF、关闭后写被拒、UDP 空报文与选项、内核缓冲与写队列）、管道（回显、无服务端 ENOENT、重名 bind 失败、`Adopt` 接管 fd、名字回读）、句柄逃生口（`Fileno`/`NativeSocket`，无描述符的句柄返回错误）、文件 IO（定位读写、单 fd 并发块读写、vectored IO、append、sendfile、目录树 scandir/copyfile/rename、ENOENT/EBADF/EINVAL 错误码、`File` 的 RAII 关闭、`Pending()` 计数）、协程层（惰性、嵌套 `co_await` 的返回值、跨线程 `UVPP_GO` 的线程归属、`defer` 的逆序/可撤销/在协程完成与被销毁帧上执行、`Sleep` 实际等待时长与无 loop 时立即返回、`SchedYield` 真的让出 tick、`Result`/`UVPP_TRY` 的错误传播、`JoinHandle` 的 join 与 `Cancel`、`TaskGroup`/`WhenAll`/`WhenAny`、`Deadline` 超时、`Channel` 的缓冲/无缓冲/关闭语义与取消收发、`WaitGroup`/`Event`/`Mutex`、`NextSignal` 的信号投递/超时取消/句柄关闭即失败、accept 循环与半关闭、fs 协程 `ReadFile`/`WriteFile`/`EnsureDir`/`Unlink`、`RunBlocking`、`RunUntilIdle` 的退出条件、TCP 与管道回显、连接失败以错误码返回、`Lookup` 解析 localhost、TLS 握手与回显、ALPN 服务端偏好、受信证书 + 主机名通过、不受信证书/主机名不匹配被拒、1 MiB 双向传输、`WriteShared` 越界 slice 被拒）、前向纠错（配置与符号校验、单/双擦除的全部 21 种组合、XOR 只救一个、k=2..64 的实块、任意分片切分、半块 flush 的尾部、重复符号、丢块即报洞、内存上限跳洞、参数中途变更、`Expect` 钉住起点、发送/接收账目、二项尾概率、策略随丢包单调、迟滞不抖、开销预算、EWMA 估计）、过滤器（字节计数、base64 往返与坏输入、protobuf 式 varint 序列化挂载、deflate 跨消息往返与解压上限、AEAD 往返与篡改检测、中毒后不再挂起、压缩链只对明文生效、空栈原样返回、全链在内存线与真 TCP 上的回显）、消息层（`MockStream` 的灌入/部分读/一次性错误注入/半关闭即对端 EOF/关闭打断挂起读、varint 编解码与截断拒绝、长度前缀三种前缀与两种字节序、超长报文 `UV_EMSGSIZE`、无前缀读到对端关闭、行分帧剥分隔符与长度上限、codec 在真 TCP 上跨分片重组），写路径（`ByteBuffer` 追加/消费/零填充、池的 size class 复用与上限、buffer 比池活得久、`WriteV` 合并成一次写、`WriteShared` 的所有权交接、水位把慢对端的队列压住、`Drain` 在队列空时才返回/取消/流被关停时返回 `UV_ECANCELED`），HTTP（GET/1.0/close 三种复用判定、头部预算与字段数上限、畸形头四种、Content-Length 体、chunked 重组与扩展/trailer、chunked 压过 Content-Length、close-delimited 体读到 EOF、响应头序列化、流式响应自动 chunked、1.0 退化为 close、`Content-Length` 多写/少写的错误码、自动补 `Content-Length`、头注入被拒、未读体被排空且连接作废、`TakeBuffered` 交接、真 socket 上一次连接两个请求），WebSocket（RFC 样例 Accept 键、key 校验、101 与 400 两条握手路径、掩码帧解出、分片与控制帧交织、ping 自动 pong 且不外泄、未掩码帧即协议错误并回 1002、分片控制帧被拒、非法 UTF-8 回 1007、超长消息回 1009、关闭帧浮现并回显、非法关闭码、客户端掩码帧被服务端按字节解出、关闭后写入 `UV_EPIPE`、内存线上完整握手 + 回显、错误 Accept 键被拒、真 socket 上的握手与 4 KiB 回显），接口枚举（快照里必有环回、掩码与地址同族、MAC 要么 17 字符要么占位符、`FindByName` 命中环回、`FindFor` 对环回走回退、非法/空地址没有接口、组播入组与退组、非组播地址与未知网卡被拒、空地址报 `UV_EINVAL`、`SetMulticastInterface` 接受地址与空串、同机组播往返), socket 选项（空批次是 no-op、no_delay/keep_alive/buffer 的写入与读回、buffer 被内核放大仍不小于请求值、linger 往返、keep-alive 三旋钮读回、`reuse_port` 在 Windows 报 `UV_ENOTSUP` 而 POSIX 成功、不支持项不中断其余项、`Summary()` 指名被拒项、非法 fd 报错、句柄在 `Bind()` 前调用 `SetOptions` 得到 `UV_EBADF`、UDP 广播与缓冲、TOS 的权限依赖），循环池（3 个 worker 的线程归属与 `IndexOfCurrentThread`、`Next()` 的轮转顺序、`Post` 在两个 worker 上均分、`Metrics` 的迭代数与空闲时间、没开 `metrics_idle_time` 时 idle 恒为 0、同端口两个 `UV_TCP_REUSEPORT` 监听而第三个无 flag 的 socket 被内核拒绝、两个 worker 同端口各自 `Serve` 且 8 个客户端全部回显），主机事实（hostname/uname、四个标准目录都是绝对路径且 exe 指向测试自身、`Chdir` 往返后进程回到原处、环境变量的设置/读取/删除与"未设置 vs 空值"、环境快照含刚设的变量、`CpuInfo` 计数器在增长且 `AvailableParallelism` 不超过逻辑核数、uptime/loadavg/rss 合理、pid/ppid、空指针与空名字一律 `UV_EINVAL`），随机数（64 字节两次抽取不同且不是全零、零长度是 no-op 且不动缓冲、空指针 `UV_EINVAL`、`RandomUInt64` 的抽取互异、hex 的长度/字符集/分块路径、协程 `RandomFill` 与两路并发、协程形式的参数校验），子进程（退出码与 `ExitStatus` 文案、stdout 读到 `UV_EOF`、`OnExit` 回调、`co_await Wait()`、替换环境 + `cwd` 生效、`Kill()` 真的杀掉在跑的子进程、不存在的程序是 `UV_ENOENT` 且 loop 仍能干净关闭、stdin 管道喂给 `cat`、`type() == kProcess` 与 `raw_handle()`），时钟与编码（单调/墙上时间、`Stopwatch`、RFC 3339 的往返与越界、hex/base64/percent 的已知向量与坏输入、CRC32/CRC64 的目录值与分段串联、`HexDump` 的列位置），链路观测与限速（RTT 分位、RFC 3550 jitter、序号缺口与重排、显式与推断丢包、滑动 goodput 的淘汰、令牌桶的补充/夹取/时间倒退）、以及一组专门针对生命周期与 UAF 的用例（2000 个句柄批量创建销毁、句柄比 loop 活得久、快速 create/close 循环）。
 
 ## 安装与接入
 
