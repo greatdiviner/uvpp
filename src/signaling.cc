@@ -223,6 +223,12 @@ MessageType TypeOf(const Message& message) {
           return MessageType::kSubscribeOk;
         } else if constexpr (std::is_same_v<T, Notify>) {
           return MessageType::kNotify;
+        } else if constexpr (std::is_same_v<T, Negotiate>) {
+          return MessageType::kNegotiate;
+        } else if constexpr (std::is_same_v<T, NegotiateAnswer>) {
+          return MessageType::kNegotiateAnswer;
+        } else if constexpr (std::is_same_v<T, NegotiateCancel>) {
+          return MessageType::kNegotiateCancel;
         } else if constexpr (std::is_same_v<T, ErrorReply>) {
           return MessageType::kError;
         } else {
@@ -402,6 +408,18 @@ const char* ToString(ByeReason reason) noexcept {
       return "protocol_error";
     case ByeReason::kIdleTimeout:
       return "idle_timeout";
+  }
+  return "unknown";
+}
+
+const char* ToString(FallbackKind kind) noexcept {
+  switch (kind) {
+    case FallbackKind::kNone:
+      return "none";
+    case FallbackKind::kRelay:
+      return "relay";
+    case FallbackKind::kOrigin:
+      return "origin";
   }
   return "unknown";
 }
@@ -868,6 +886,54 @@ Envelope MakeEnvelope(const Message& message) {
           }
           writer.WriteUint(tags::kNotifySeq, value.seq);
           writer.WriteUint(tags::kState, value.state);
+        } else if constexpr (std::is_same_v<T, Negotiate>) {
+          if (!value.p2p_session_id.empty()) {
+            writer.WriteString(tags::kP2pSessionId, value.p2p_session_id);
+          }
+          if (!value.neg_id.empty()) {
+            writer.WriteString(tags::kNegId, value.neg_id);
+          }
+          if (value.peer.valid()) {
+            writer.WriteBytes(tags::kPeer,
+                              std::string_view(reinterpret_cast<const char*>(value.peer.bytes.data()), 8));
+          }
+          if (!value.file_id.empty()) {
+            writer.WriteString(tags::kFileId, value.file_id);
+          }
+          writer.WriteUint(tags::kBlockId, value.block_id);
+          if (!value.ticket.empty()) {
+            writer.WriteString(tags::kTicket, value.ticket);
+          }
+          if (!value.body.empty()) {
+            writer.WriteString(tags::kBody, value.body);
+          }
+          writer.WriteUint(tags::kNegFlags, value.flags);
+        } else if constexpr (std::is_same_v<T, NegotiateAnswer>) {
+          if (!value.p2p_session_id.empty()) {
+            writer.WriteString(tags::kP2pSessionId, value.p2p_session_id);
+          }
+          if (!value.neg_id.empty()) {
+            writer.WriteString(tags::kNegId, value.neg_id);
+          }
+          writer.WriteUint(tags::kStatus, static_cast<std::uint64_t>(value.status));
+          if (!value.body.empty()) {
+            writer.WriteString(tags::kBody, value.body);
+          }
+          writer.WriteUint(tags::kFallbackKind, static_cast<std::uint64_t>(value.fallback_kind));
+          if (value.fallback.valid()) {
+            writer.WriteString(tags::kFallbackAddr, value.fallback.ToString());
+          }
+          if (!value.detail.empty()) {
+            writer.WriteString(tags::kDetail, value.detail);
+          }
+        } else if constexpr (std::is_same_v<T, NegotiateCancel>) {
+          if (!value.p2p_session_id.empty()) {
+            writer.WriteString(tags::kP2pSessionId, value.p2p_session_id);
+          }
+          if (!value.neg_id.empty()) {
+            writer.WriteString(tags::kNegId, value.neg_id);
+          }
+          writer.WriteUint(tags::kStatus, static_cast<std::uint64_t>(value.reason));
         } else if constexpr (std::is_same_v<T, Reachability>) {
           writer.WriteUint(tags::kReachKind, static_cast<std::uint64_t>(value.kind));
           if (value.local.valid()) {
@@ -926,6 +992,9 @@ Result<Message> ParseMessage(const Envelope& envelope) {
     case MessageType::kSubscribe:
     case MessageType::kSubscribeOk:
     case MessageType::kNotify:
+    case MessageType::kNegotiate:
+    case MessageType::kNegotiateAnswer:
+    case MessageType::kNegotiateCancel:
     case MessageType::kBye:
     case MessageType::kError:
       break;
@@ -1299,6 +1368,60 @@ Result<Message> ParseMessage(const Envelope& envelope) {
       }
       notify.owner = *owner;
       return Message{std::move(notify)};
+    }
+    case MessageType::kNegotiate: {
+      Negotiate negotiate;
+      negotiate.p2p_session_id = StringField(map, tags::kP2pSessionId);
+      negotiate.neg_id = StringField(map, tags::kNegId);
+      negotiate.file_id = StringField(map, tags::kFileId);
+      negotiate.ticket = StringField(map, tags::kTicket);
+      negotiate.body = StringField(map, tags::kBody);
+      auto peer = ReadClientId(map, tags::kPeer);
+      if (!peer) {
+        return Error(peer.error());
+      }
+      negotiate.peer = *peer;
+      auto block = UintField(map, tags::kBlockId, 0);
+      auto bits = UintField(map, tags::kNegFlags, 0);
+      if (!block || !bits) {
+        return Error(UV_EPROTO);
+      }
+      negotiate.block_id = static_cast<std::uint32_t>(*block);
+      negotiate.flags = static_cast<std::uint32_t>(*bits);
+      return Message{std::move(negotiate)};
+    }
+    case MessageType::kNegotiateAnswer: {
+      NegotiateAnswer answer;
+      answer.p2p_session_id = StringField(map, tags::kP2pSessionId);
+      answer.neg_id = StringField(map, tags::kNegId);
+      answer.body = StringField(map, tags::kBody);
+      answer.detail = StringField(map, tags::kDetail);
+      answer.fallback = ReadEndpointField(map, tags::kFallbackAddr);
+      auto status = UintField(map, tags::kStatus, 0);
+      auto kind = UintField(map, tags::kFallbackKind, 0);
+      if (!status || !kind) {
+        return Error(UV_EPROTO);
+      }
+      answer.status = static_cast<Status>(static_cast<std::uint16_t>(*status));
+      auto fallback = static_cast<FallbackKind>(static_cast<std::uint8_t>(*kind));
+      // 声明了兜底却没给地址 = 形状不合法：静默按"没有兜底"处理会让调用方
+      // 在一个 invalid endpoint 上发起连接，失败原因显示在最难查的那一侧。
+      if (fallback != FallbackKind::kNone && !answer.fallback.valid()) {
+        return Error(UV_EPROTO);
+      }
+      answer.fallback_kind = fallback;
+      return Message{std::move(answer)};
+    }
+    case MessageType::kNegotiateCancel: {
+      NegotiateCancel cancel;
+      cancel.p2p_session_id = StringField(map, tags::kP2pSessionId);
+      cancel.neg_id = StringField(map, tags::kNegId);
+      auto reason = UintField(map, tags::kStatus, 0);
+      if (!reason) {
+        return Error(reason.error());
+      }
+      cancel.reason = static_cast<Status>(static_cast<std::uint16_t>(*reason));
+      return Message{std::move(cancel)};
     }
     case MessageType::kBye: {
       Bye bye;
@@ -2457,6 +2580,17 @@ Result<void> Session::SendFrame(Envelope envelope) {
   return impl_->Post(std::move(envelope));
 }
 
+Result<void> Session::Reply(std::uint32_t request_id, const Message& message,
+                           std::uint8_t reply_flags) {
+  if (!impl_) {
+    return Error(UV_EPIPE);
+  }
+  Envelope envelope = MakeEnvelope(message);
+  envelope.flags = static_cast<std::uint8_t>(reply_flags | flags::kResponse);
+  envelope.request_id = request_id;
+  return impl_->Post(std::move(envelope));
+}
+
 void Session::Close(ByeReason reason, std::string detail) {
   if (impl_) {
     impl_->RequestClose(reason, std::move(detail));
@@ -2617,6 +2751,37 @@ Task<Result<Server::Delivery>> Server::Deliver(const ClientId& client, const Mes
   Envelope envelope = MakeEnvelope(message);
   envelope.version = kProtocolVersion;
   envelope.flags = delivery_flags;
+  envelope.seq = slot.next_seq++;
+  envelope.ack = slot.last_ack;
+  impl_->Enqueue(slot, Queued{envelope, std::chrono::steady_clock::now()});
+  ++impl_->stats.offline_queued;
+  co_return Delivery::kQueued;
+}
+
+Task<Result<Server::Delivery>> Server::DeliverReply(const ClientId& client,
+                                                    std::uint32_t request_id,
+                                                    const Message& message,
+                                                    std::uint8_t delivery_flags) {
+  if (!impl_) {
+    co_return Error(UV_EINVAL);
+  }
+  auto& slot = impl_->Slot(client);
+  auto live = slot.live.lock();
+  if (live && live->ready()) {
+    auto posted = live->Reply(request_id, message, delivery_flags);
+    if (posted) {
+      ++impl_->stats.delivered;
+      co_return Delivery::kSent;
+    }
+  }
+  if ((delivery_flags & flags::kReliable) == 0) {
+    ++impl_->stats.not_online;
+    co_return Delivery::kNotOnline;
+  }
+  Envelope envelope = MakeEnvelope(message);
+  envelope.version = kProtocolVersion;
+  envelope.flags = static_cast<std::uint8_t>(delivery_flags | flags::kResponse);
+  envelope.request_id = request_id;
   envelope.seq = slot.next_seq++;
   envelope.ack = slot.last_ack;
   impl_->Enqueue(slot, Queued{envelope, std::chrono::steady_clock::now()});

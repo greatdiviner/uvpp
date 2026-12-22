@@ -2546,6 +2546,109 @@ Task<Result<std::vector<ReplicaRecord>>> EraseExpired(now);
 （`Notify{file_id, block_id, event, owner, seq, state}`），那条用例随之失效，改用协议约定的 `0x90`。
 教训很短：**别临时借用自己将来要建模的类型号**。
 
+## 17.41 `signaling::NegotiationService`：中间人要管的三件事
+
+打洞的两个端点通常都没法"自己协商"：它们的地址是 NAT 后面临时分配的，谁先说话、谁等谁、
+等多久，只有中间人知道。这个服务因此要管三件事——**转发、守时、给退路**，而每一件都有一个
+"看起来能省、实际会出人命"的省法。
+
+### 转发：改写是语义的一部分，不是顺手
+
+服务端把 `negotiate` 转给对端时，必须同时做三件事：
+
+| 字段 | 转发时改成 | 不改会怎样 |
+| --- | --- | --- |
+| `neg_id` | 服务端新生成（16 hex） | 两端各自编 id，回答对不上号，只能靠 `p2p_session_id` 猜 |
+| `peer` | 发起方 | 对端看到的 `peer` 是自己，回报错也找不到人 |
+| `ticket` | **清空** | 票据是"发起方与服务端之间"的凭证，转发出去等于给对端一张可重放的串 |
+
+`body` 是**不透明载荷**（ICE 候选 / 私有握手），库不定义它的线格式——这一条与"不做 SDP /
+trickle-ICE 线格式"的边界是一致的：一旦库开始解释候选，就得跟着浏览器规范走，而这个库的
+用户是要自己做私有握手的 PCDN 节点。
+
+### 守时：超时是一条正常路径，不是异常分支
+
+协商的结论可能十秒后才到，而调用方在 `co_await` 一条应答。所以：
+
+- 服务端为每条挂起项起一条自由协程 `ExpireLater(self, neg_id, timeout)`，
+  `SleepFor` 醒来后调 `ExpirePending(neg_id)`：清挂起项、`timed_out++`、给发起方
+  `kTimeout` + 兜底地址、同时给对端一条 `negotiate_cancel{reason=kTimeout}`
+  （对端不该继续为一轮已经结束的协商准备候选）。
+- 与正常回答**共用同一段代答代码**：两条路径的副作用必须一致，否则"超时后的迟到回答"和
+  "正常回答"会走出两套行为。
+- 迟到的回答只计 `stale_answers` 并**静默丢弃**。回答是单向消息——回一条错误只会在对端
+  制造一个它无法处理的收件箱事件（它没有对应的 `Request` 在等）。
+
+### 给退路：`kRelay` / `kOrigin` 必须带地址
+
+`FallbackFor` 先看 `PolicyDocument::relay`（业务配的中继），再看 `Deps::origin(file_id)`
+（回源）。两者都没有就返回 `kNone`。这条规则在**编解码层**也有回响：`negotiate_answer` 声明了
+`fallback_kind != kNone` 却没给地址，直接 `UV_EPROTO`——静默按"没有兜底"处理，会让调用方在
+一个 invalid endpoint 上发起连接，失败原因显示在最难查的那一侧。
+
+### 预校验的顺序是有理由的
+
+```
+限速（令牌桶）→ 策略（allow_p2p / 配额 / 阻断）→ 票据（验签 + 逐字段 + 一次性兑现）→ 在线 → 配额
+```
+
+票据是一次性的：先扣配额再验票，"配额满"就会**烧掉**一张票，用户下次带着同一张票来会被判
+重放。所以票据排在配额之前。反过来，策略排在票据之前是"别让被禁的人浪费一次验签"。
+
+预校验失败一律**当场回 `kXxx`**，绝不转发：被骚扰的会是那个无辜的对端，而且它收到的是一条
+它无法处理的协商（它没有任何挂起项可以配对）。
+
+### 代答 API：`Reply` / `DeliverReply`
+
+```cpp
+co_await session->Reply(request_id, message, flags);        // 会话内
+co_await server->DeliverReply(client, request_id, msg, flags);  // 跨会话
+```
+
+信封带 `kResponse` + `request_id`，客户端 `Request()` 据此配对。**没有它们，异步结论就只能
+退化成超时**——这是这一版唯一新增的协议能力，也是最容易被"以后再说"掉的一条。
+
+### 撤回：两个方向都要有结论
+
+| 谁撤回 | 要做的两件事 |
+| --- | --- |
+| 发起方 | 给对端 `negotiate_cancel`（单向）+ `DeliverReply` 结束**自己**那条挂起的 `Negotiate()` |
+| 对端 | `DeliverReply` 结束发起方那条请求（对端自己没有挂起项） |
+
+第二列里"结束自己那条"最容易被漏。漏了会怎样：`Cancel()` 拿到 `kCancelled`，而同一个客户端的
+`Negotiate()` 一路挂到超时——**同一个客户端对同一次尝试看到两个互相矛盾的结果**。这种不一致在
+生产里表现为"偶发超时"，而且只在用户手快撤回时出现。
+
+`Cancel` 本身是一条 `Request`，服务端**必须**应答（`negotiate_answer{status=kCancelled}`），
+哪怕挂起项已经没了（那时回"没有挂起项"的 `kCancelled`，语义上仍是"现在没有这轮协商"）。
+
+### 策略：告诉，而不是掐线
+
+`PolicyService` 只做两件事：拉（`kPolicy` 请求 → `Unknown{kPolicy, PackPolicy(...)}`）和推
+（`Push` / `Block` / `Unblock`）。**它不关连接**：阻断的语义是"P2P 行为被停"，掐掉信令连接会让
+这个客户端连心跳、订阅、策略更新都收不到——它连"我被封了"都学不到，只会不停重连。
+
+强制拒绝发生在 `NegotiationService`（`Precheck` 共享同一个 `PolicyStore`）。两层分工：
+服务端拒绝是**执行**，下发是**通知**；只有执行没有通知，客户端会一直重试一个注定被拒的对端。
+
+`kPolicy` 在协议里仍是不透明字节（`Server::Migrate` 已经往里写 `tags::kPolicy` 当
+`reconnect_to`），所以 `PolicyDocument` 复用同一套 TLV map：未知 tag 原样保留，加字段不打断
+老客户端。
+
+### 两个踩过的坑（值一份记录）
+
+**一、别把非平凡对象按值穿过协程边界。** `PolicyStore::Set(client, PolicyDocument policy)`
+一开始是按值的。症状：测试里第二次 `Set` 之后 `free(): invalid pointer`，ASan 指向
+`PolicyDocument::~PolicyDocument`，而那块内存"1488 字节在一个 1624 字节的已释放区域里"——
+那个区域是**调用方协程的帧**。GCC 11 会把"按值参数"和调用点附近的临时对象折叠/搬运，帧里的
+`std::string`（SSO 小字符串）指针因此指向已经销毁的那一边。定论：**接口改成
+`const PolicyDocument&`**，实现需要跨挂起持有副本时自己拷。
+
+**二、协程里别用嵌套花括号声明带析构的局部对象。** 同一条用例里，`{ PolicyDocument d; ... }`
+这种写法也会让 GCC 11 把对象复制到帧里另一处再析构（SSO 指针留在旧位置）。把局部对象提到函数
+顶层（单作用域）就没有了。两条都不是库的语义问题，但都会让"新写的一条用例"变成一场三小时的
+排查——所以写进这里。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

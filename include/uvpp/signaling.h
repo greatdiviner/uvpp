@@ -705,9 +705,77 @@ struct UVPP_API Unknown {
   std::string body;
 };
 
+/// `negotiate` 的标志位。协商层的职责是**把两个人拉到一个房间里**，不是替他们谈。
+/// 所以载荷是 `body`（`ice::` 的候选、SDP 片段、私有握手都行），库只保证"对面收到了"。
+namespace negotiate_flags {
+/// 希望服务端在对端失败/超时后给一个兜底地址（中继或回源）。
+inline constexpr std::uint32_t kWantFallback = 1u;
+/// 只做"告诉对面我在"（心跳式保活），不期待一份 `negotiate_answer`。
+inline constexpr std::uint32_t kFireAndForget = 2u;
+}  // namespace negotiate_flags
+
+/// 兜底通道。打洞失败总要有下一步，而"下一步"只有服务端知道（中继在哪、回源去哪）。
+enum class FallbackKind : std::uint8_t {
+  kNone = 0,
+  /// 中继：把数据交给这个地址转发（TURN 或自建中继）。
+  kRelay = 1,
+  /// 回源：连这个地址直接取（PCDN 的源站）。
+  kOrigin = 2,
+};
+
+UVPP_API const char* ToString(FallbackKind kind) noexcept;
+
+/// `negotiate`：请求与某个副本持有者建 P2P。
+///
+/// 同时它也是服务端**转发**给对端的那条消息（同类型、不是应答），区别只有两个字段：
+/// `neg_id` 由服务端填（相关性 id），`ticket` 在转发方向被清掉（票据是发起方与
+/// 服务端之间的事，对端不需要、也**不该**看到一张能被人拿去重放的串）。
+struct UVPP_API Negotiate {
+  /// 查询给出的一轮 P2P 尝试 id（`Offers::p2p_session_id`）。
+  std::string p2p_session_id;
+  /// 想连谁（应答/转发方向 = 发起方）。
+  ClientId peer;
+  std::string file_id;
+  std::uint32_t block_id = 0;
+  /// 发起方带：`Offer::ticket`。转发与应答方向为空。
+  std::string ticket;
+  /// 协商层不解释的载荷（ICE 候选等）。
+  std::string body;
+  /// `negotiate_flags::`
+  std::uint32_t flags = 0;
+  /// 服务端注入的相关性 id（客户端请求方向为空）。
+  std::string neg_id;
+};
+
+/// `negotiate_answer`：对端的回答，或服务端代答（预校验失败/超时/兜底）。
+///
+/// 服务端代答时 `neg_id` 有值、`status` 是失败原因；它回给发起方时**带 `kResponse`
+/// 与发起方的 `request_id`**，所以发起方的 `Request()` 是直接拿到结论，而不是自己
+/// 在收件箱里配对。
+struct UVPP_API NegotiateAnswer {
+  std::string p2p_session_id;
+  std::string neg_id;
+  Status status = Status::kOk;
+  /// 对端的回答载荷（`kOk` 才有意义）。
+  std::string body;
+  FallbackKind fallback_kind = FallbackKind::kNone;
+  /// `fallback_kind != kNone` 时有效。
+  Endpoint fallback;
+  /// 人类可读的原因（日志与报表用；不要拿它做分支）。
+  std::string detail;
+};
+
+/// `negotiate_cancel`：任一方撤回。服务端据此清掉挂起项，并告诉另一方别等了。
+struct UVPP_API NegotiateCancel {
+  std::string p2p_session_id;
+  std::string neg_id;
+  Status reason = Status::kCancelled;
+};
+
 using Message = std::variant<Hello, HelloOk, AllocateClientId, Heartbeat, Ack, Resume, Reachability,
                              ReachabilityOk, CatalogDelta, CatalogSnapshot, CatalogStatus, Query,
-                             Offers, Subscribe, SubscribeOk, Notify, Bye, ErrorReply, Unknown>;
+                             Offers, Subscribe, SubscribeOk, Notify, Negotiate, NegotiateAnswer,
+                             NegotiateCancel, Bye, ErrorReply, Unknown>;
 
 /// 从帧解析出强类型消息。`UV_EPROTO` = 体不合法。
 UVPP_API Result<Message> ParseMessage(const Envelope& envelope);
@@ -786,6 +854,16 @@ inline constexpr std::uint32_t kEvent = 0x3A;             // uint（NotifyEvent�
 inline constexpr std::uint32_t kNotifySeq = 0x3B;         // uint（每个订阅块的推送序号）
 inline constexpr std::uint32_t kActive = 0x3C;            // uint（当前订阅条数）
 inline constexpr std::uint32_t kWantSubscribe = 0x3D;     // uint（0/1，查询顺手订阅）
+inline constexpr std::uint32_t kNegId = 0x3E;             // string（服务端相关性 id，16 hex）
+inline constexpr std::uint32_t kPeer = 0x3F;              // bytes(8)（对端 ClientId）
+inline constexpr std::uint32_t kBody = 0x40;              // bytes（协商层不解释的载荷）
+inline constexpr std::uint32_t kFallbackKind = 0x41;      // uint（FallbackKind）
+inline constexpr std::uint32_t kFallbackAddr = 0x42;      // string "host:port"
+inline constexpr std::uint32_t kNegFlags = 0x43;          // uint（negotiate_flags）
+inline constexpr std::uint32_t kAllowP2p = 0x44;          // uint（0/1，业务策略）
+inline constexpr std::uint32_t kMaxP2pPerMin = 0x45;      // uint（每分钟协商次数上限）
+inline constexpr std::uint32_t kBlockedClient = 0x46;     // bytes(8), repeated（阻断名单）
+inline constexpr std::uint32_t kPolicyFlags = 0x47;       // uint（业务自定义策略位）
 
 }  // namespace tags
 
@@ -1155,6 +1233,14 @@ class UVPP_API Session final : public std::enable_shared_from_this<Session> {
   /// 直接发一帧（转发场景：业务不想解码再编码）。
   Result<void> SendFrame(Envelope envelope);
 
+  /// 回一条**异步到达**的应答：`request_id` 是请求方那条请求的 `Envelope::request_id`。
+  ///
+  /// `Service::Handle` 返回 `nullopt` 之后，结论可能是几秒后才有的（协商要等对端回答、
+  /// 定时器要到期）。那时必须走这里：`Request()` 是按 `request_id` + `kResponse` 配对的，
+  /// 少一位，调用方就只会看到"超时"——而真正的原因（对端拒绝/打洞失败）丢在了半路上。
+  Result<void> Reply(std::uint32_t request_id, const Message& message,
+                     std::uint8_t flags = flags::kReliable);
+
   /// 发 `bye`（如果是协议原因还要带 `error`）然后关连接。幂等。
   void Close(ByeReason reason, std::string detail = {});
 
@@ -1192,6 +1278,12 @@ class UVPP_API Server final : public std::enable_shared_from_this<Server> {
   enum class Delivery { kSent, kQueued, kNotOnline };
   Task<Result<Delivery>> Deliver(const ClientId& client, const Message& message,
                                  std::uint8_t flags = flags::kReliable);
+
+  /// 给某个客户端的**已发出请求**回一条应答（异步代答）。语义同 `Deliver`，
+  /// 只是信封带上 `request_id` 与 `kResponse`，请求方的 `Request()` 才能配对。
+  Task<Result<Delivery>> DeliverReply(const ClientId& client, std::uint32_t request_id,
+                                      const Message& message,
+                                      std::uint8_t flags = flags::kReliable);
 
   /// 让某个客户端迁移到另一台节点：发 `policy{reconnect_to}` + `bye{kMigrate}`。
   Task<Result<void>> Migrate(const ClientId& client, std::string reconnect_to);

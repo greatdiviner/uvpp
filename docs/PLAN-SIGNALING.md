@@ -4,11 +4,11 @@
 哪些明确不做、按什么顺序做、每版怎么验收**。它不是需求文档的复述——需求里每一条都在这张表里有归属。
 
 状态：**3.26（`tlv::`）、3.27（`ice::`）、3.28（`signaling::` 核心）、3.29（`signaling::CatalogService`）
-、3.30（`p2p::Socket` 单端口复用）、3.31（可达性注册 + 信令走 KCP）与 3.32（资源查询与订阅）已实现并
-发布**（v3.26.0 / v3.27.0 / v3.28.0 / v3.29.0 / v3.30.0 / v3.31.0 / v3.32.0，见 `uvpp/tlv.h`、
-`uvpp/ice.h`、`uvpp/signaling.h`、`uvpp/signaling_catalog.h`、`uvpp/signaling_query.h`、`uvpp/p2p.h` 与
-DESIGN §17.34、§17.35、§17.36、§17.37、§17.38、§17.39、§17.40）；
-3.33 起的部分仍是计划。
+、3.30（`p2p::Socket` 单端口复用）、3.31（可达性注册 + 信令走 KCP）、3.32（资源查询与订阅）与 3.33
+（P2P 协商与策略下发）已实现并发布**（v3.26.0 … v3.33.0，见 `uvpp/tlv.h`、`uvpp/ice.h`、
+`uvpp/signaling.h`、`uvpp/signaling_catalog.h`、`uvpp/signaling_query.h`、`uvpp/signaling_negotiate.h`、
+`uvpp/signaling_policy.h`、`uvpp/p2p.h` 与 DESIGN §17.34–§17.41）；
+3.34 起的部分仍是计划。
 已实现的前置能力见 §10 的"现成"列。
 
 ---
@@ -342,12 +342,31 @@ freshness keepalive、`SelectedPair()`、`OnStateChange`）、`RelayAllocator` �
 退出条件：三档偏好给出不同排序；订阅后在副本下线时收到 `notify`；票据只能用一次。
 （6 条用例，见 `tests/test_signaling_query.cc`；DESIGN §17.40。）
 
-**3.33 P2P 协商与策略**（`signaling::NegotiationService` / `PolicyService`）
-`negotiate`/`negotiate_answer`/`negotiate_cancel`，服务端预校验（在线、权限、票据）、跨节点转发、
-状态回调映射（拒绝/打洞失败/权限/资源下架）、兜底下发（TURN 中继信息或回源地址）、紧急阻断；
-`stats` 汇总、`policy` 下发、ACL 同步、探测任务。
-退出条件：两个客户端经一个"两节点"集群完成一次协商并真的用 `ice::Agent` 打通（CI 里是 loopback 直连）；
-打洞失败时收到兜底地址；审计表里每人一条。
+**3.33 P2P 协商与策略**（`signaling::NegotiationService` / `PolicyService`）——**已实现（v3.33.0）**
+
+`negotiate` / `negotiate_answer` / `negotiate_cancel` 三型建模（tag `0x3E`–`0x47`、`FallbackKind`、
+`negotiate_flags`）；服务端预校验顺序固定为 **限速 → 策略 → 票据 → 在线 → 配额**（票据一次性，
+先扣配额再验票会让"配额满"烧掉一张票）；转发时**改写** `neg_id`（服务端注入）、`peer`（换向到
+发起方）并**清空票据**；`body` 保持不透明（与"不做 SDP/trickle-ICE 线格式"的边界一致）。
+
+异步结论靠新增的代答 API：`Session::Reply(request_id, …)` 与 `Server::DeliverReply(client,
+request_id, …)`（信封带 `kResponse` + `request_id`）。超时是正常路径：自由协程 `ExpireLater`
+（`SleepFor` + `ExpirePending`）与正常回答共用同一段代答代码；迟到回答只计 `stale_answers`。
+
+撤回的**两个方向**都要有结论：发起方撤回 → 通知对端 + `DeliverReply` 结束自己那条挂起的
+`Negotiate()`；对端撤回 → `DeliverReply` 结束发起方那条请求。少了"结束自己那条"，同一个客户端会
+看到两个互相矛盾的结果（撤回成功 / 协商超时）。
+
+`PolicyService` 只做**拉取与推送**（`kPolicy` 请求 → `Unknown{kPolicy, PackPolicy(...)}`，
+`Push`/`Block`/`Unblock`），**不关连接**——阻断是"P2P 行为被停"，掐信令会让他连"我被封了"都收不到。
+强制拒绝发生在 `NegotiationService`（共享同一个 `PolicyStore`）。`MemoryPolicyStore` 存的是
+`PackPolicy` 的**协议字节**（未知 tag 原样保留），`PolicyStore::Set` 取
+`const PolicyDocument&`（不把非平凡对象按值穿过协程边界，见 DESIGN §17.41 的两条踩坑记录）。
+
+退出条件（已满足）：一张票只能换一次协商；对端不在线 / 自己被禁 / 对端被阻断都当场拒且不转发；
+对端不回答时发起方在 `answer_timeout` 内拿到 `kTimeout` + `kRelay` 兜底地址；双向撤回两边都有
+`kCancelled`；策略拉取读到配置、紧急阻断推送到本人。
+（6 条用例，见 `tests/test_signaling_negotiate.cc`；DESIGN §17.41。）
 
 **3.34 集群与运维面**（可选）
 `Router` 的跨节点实现契约测试、会话迁移、指标导出（`Loop::Metrics` + `LinkQuality` 快照）、

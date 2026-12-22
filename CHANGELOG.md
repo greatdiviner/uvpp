@@ -2,6 +2,65 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.33.0
+
+### `signaling::NegotiationService` / `PolicyService`：协商要有人管，策略要有人发
+
+查询告诉你"该连谁"，协商负责"能不能连上"。这一版补齐 P2P 打洞的**中间人**和**规则来源**：
+服务端在两个客户端之间转发协商、替慢的那一端守超时、失败时给出兜底地址；策略（放行 / 配额 /
+紧急阻断 / 兜底中继）既有结构化文档，也有主动推送。
+
+```cpp
+// 服务端：一条 ServiceChain 把四件套挂上去
+signaling::NegotiationService::Deps off;
+off.routing  = routing;    // 在线检查
+off.tickets  = signer;     // 3.32 签的票在这里验
+off.registry = registry;   // 一次性台账（重放 = kP2pDenied）
+off.policy   = policies;   // 3.33 新增：ACL / 配额 / 阻断
+off.origin   = origin_of;  // 可选：`file_id` → 回源地址（kOrigin 兜底）
+auto negotiate = *signaling::NegotiationService::Create(off, options);
+negotiate->AttachServer(server);
+
+auto policy = *signaling::PolicyService::Create(policies);
+policy->AttachServer(server);
+auto chain = *signaling::ServiceChain::Create({catalog, query, negotiate, policy});
+
+// 客户端：发起 + 回答 + 撤回
+auto answer = co_await negotiation->Negotiate(request);   // 挂起到对端回答/超时/撤回
+co_await negotiation->Respond(answer);                    // 对端那条：不产生"再被回答"
+co_await negotiation->Cancel(session_id, neg_id);          // 撤回，两边都收到 kCancelled
+```
+
+**预校验的顺序是设计，不是实现细节**：限速 → 策略（`allow_p2p`/配额/阻断）→ 票据（验签 +
+逐字段比对 + 一次性兑现）→ 在线 → 配额（全局 / 单客户端）。票据一次性，先扣配额再验票会让
+"配额满"烧掉一张票，所以票据排在配额之前。
+
+**转发出去的那条消息必须被改写**：`neg_id` 由服务端注入、`peer` 改成发起方、**票据清空**
+（票据是发起方与服务端之间的事，转发等于给对端一张可重放串）。
+
+**结论可能十秒后才到**，所以新增两个代答 API：`Session::Reply(request_id, msg, flags)` 与
+`Server::DeliverReply(client, request_id, msg, flags)`（信封带 `kResponse` + `request_id`）。
+没有它们，调用方的 `Request()` 只能看到超时，真正的原因（对端拒绝 / 打洞失败）丢在半路上。
+
+**超时是一条正常路径**：`ExpireLater` 是一条自由协程（`SleepFor` + `ExpirePending`），与正常
+回答共用同一段代答代码；迟到的回答只计 `stale_answers`，不再回错误——回答是单向消息，回错误
+只会给对端制造一个它无法处理的收件箱事件。
+
+**撤回的两种方向都要有结论**：发起方撤回 → 给对端一条 `negotiate_cancel`，同时用
+`DeliverReply` 结束自己那条还挂着的 `Negotiate()`；对端撤回 → 直接 `DeliverReply` 结束发起方
+那条请求。少了任何一半，同一个客户端对同一次尝试就会看到两个互相矛盾的结果。
+
+**`PolicyService` 只管"告诉"，不关连接**：阻断的语义是"P2P 行为被停"，掐掉信令连接会让他连
+心跳、订阅、策略更新都收不到。强制拒绝发生在 `NegotiationService`（共享同一个 `PolicyStore`）。
+
+**`MemoryPolicyStore` 存协议字节，不存结构体**：① 结构体里有 `std::string`/`std::vector`，
+而入口是协程——把它的 SSO 小字符串搬进容器等于把"指向协程帧的指针"带出去；② 协议字节是唯一
+真相，未知 tag 原样保留，增删字段不丢数据。顺带把 `PolicyStore::Set` 的第二个参数从值改成
+`const PolicyDocument&`：**别把非平凡对象按值穿过协程边界**（见 DESIGN §17.41 的踩坑记录）。
+
+新增测试 6 条（协商正常路径 / 三种预校验拒绝 / 超时 + 兜底 / 双向撤回 / 策略拉取与紧急阻断 /
+三种消息线格式与兜底形状校验）。全量 **494 用例 / 0 失败（57 组）**，ASan + UBSan + LeakSan 0 报告。
+
 ## 3.32.0
 
 ### `signaling::QueryService`：把"谁能给我这个块"答成一份可下单的报价单
