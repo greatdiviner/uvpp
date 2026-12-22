@@ -44,6 +44,10 @@ class Result {
   bool has_value() const noexcept { return value_.has_value(); }
   explicit operator bool() const noexcept { return has_value(); }
 
+  /// A reference into this result. Note the corollary: never bind a reference to
+  /// `.value()` of a *temporary* result (`auto& v = Make().value();`) - the temporary
+  /// dies at the end of that statement and the reference dangles. Copy it, or keep the
+  /// result in a named variable first.
   T& value() & { return *value_; }
   const T& value() const& { return *value_; }
   T&& value() && { return std::move(*value_); }

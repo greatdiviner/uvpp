@@ -2,6 +2,52 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.26.0
+
+### 为什么加一层 TLV
+
+`signaling::` 的消息体是"编号字段的集合"（`docs/PLAN-SIGNALING.md` §3），而它有一条硬需求：**新版本加的字段，
+老版本不认识的解析器必须能原样放过**（需求 §10.5）。固定结构体的解码器做不到——它按偏移读，多一个字段
+就错位；protobuf 做到了，但代价是一个代码生成环节和一套运行时。TLV 用两条 varint 买到同一个性质，
+而且 20 个字段的消息只多花 20 字节左右的长度头。
+
+它和 `stun::Message` 的属性透传是同一个契约（DESIGN §17.32），只是这里的属性是数字 tag。
+
+### `tlv::Reader` / `tlv::Writer` / `tlv::Map`
+
+```cpp
+std::string body;
+tlv::Writer writer(&body);
+writer.WriteUint(0x01, seq);
+writer.WriteString(0x02, peer_name);
+writer.WriteBytes(0x03, token_bytes);
+
+auto map = tlv::Map::Parse(body);
+auto seq  = (*map).GetUint(0x01);       // Result<uint64_t>
+auto name = (*map).GetBytes(0x02);      // Result<string_view>，指向 body 内部
+auto dflt = (*map).GetUint(0x09, 3);    // 缺省值重载
+```
+
+- **零分配解码**：`Field::value` / `Field::raw` 是 `std::string_view`，指向传进来的 buffer；`Map` 只存视图。
+- **透传只有一条路**：`Field::raw`（tag+len+value 的原始字节）→ `Writer::WriteRaw`，或
+  `tlv::CopyUnknown(map, {懂的 tag}, &writer)` 一把拷所有不认识的字段。`WriteRaw` 会把字节先按"恰好一个
+  合法字段"校验一遍，透传不是注入畸形数据的后门。
+- **严格的地方都是有原因的**：非规范 varint（`0x80 0x00`）→ `UV_EPROTO`（否则同一个 tag 有两种写法，
+  重复检测和"再编码逐字节相同"都不再成立）；tag 0 → `UV_EPROTO`（清零缓冲应当报错，而不是"字段 0 空值"）；
+  截断 → `UV_EPROTO`；重复 tag 默认 `UV_EPROTO`，`allow_repeated=true` 放行地址列表这类真需求。
+- **三个上限**：`Limits::max_field_bytes`（1 MiB，超了 `UV_EMSGSIZE`——长度字节根本不是长度，流已失步）、
+  `max_fields`（1024，超了 `UV_E2BIG`，它同时界定重复检测的二次代价）、`max_bytes`（4 MiB，`Writer` 总额）。
+- **写端失败粘滞**：需要多少字节先算清楚再 `append`，所以单次失败**不落半条字段**，输出串永远停在字段边界；
+  失败之后所有写入都是 no-op（`ok()` 保持 false），避免"半条消息被当成整条发出去"。
+
+### 明确不做
+
+没有 schema、没有必填标记、没有默认值表（"哪些 tag 必填"只对某个消息类型成立，属于 `signaling::Message`）；
+没有压缩/加密/校验（`filter::` 的活）；没有定宽整数访问器（定宽是消息层的约定，`GetUint` 遇到非 varint
+直接 `UV_EPROTO`，不猜）。
+
+新增 17 个用例（`tests/test_tlv.cc`）：全量 **427 用例 / 51 组**。
+
 ## 3.25.0
 
 ### 为什么加 NAT-PMP / PCP
