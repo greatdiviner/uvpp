@@ -67,14 +67,6 @@ int StatusForHeadError(int code) noexcept {
   }
 }
 
-std::string NormalizeRoutePath(std::string path, bool* prefix) {
-  *prefix = !path.empty() && path.back() == '*';
-  if (*prefix) path.pop_back();
-  if (path.empty() || path.front() != '/') path.insert(path.begin(), '/');
-  if (path.size() > 1 && path.back() == '/') path.pop_back();
-  return path;
-}
-
 }  // namespace
 
 // --- RequestContext ---------------------------------------------------------
@@ -185,7 +177,11 @@ Task<Result<void>> RequestContext::WriteHead(int status, std::string_view conten
 
 Server::Server(Loop* loop, Endpoint local, ServerOptions options,
                std::shared_ptr<TcpListener> listener)
-    : loop_(loop), local_(local), options_(std::move(options)), listener_(std::move(listener)) {}
+    : loop_(loop),
+      local_(local),
+      options_(std::move(options)),
+      listener_(std::move(listener)),
+      service_(std::make_shared<Service>()) {}
 
 Server::~Server() = default;
 
@@ -199,92 +195,42 @@ Result<std::shared_ptr<Server>> Server::Listen(Loop* loop, const Endpoint& local
   return server;
 }
 
+void Server::UseService(std::shared_ptr<Service> service) {
+  if (service) {
+    service_ = std::move(service);
+  }
+}
+
 void Server::On(Method method, std::string path, Handler handler) {
-  Route route;
-  route.method = method;
-  route.path = NormalizeRoutePath(std::move(path), &route.prefix);
-  route.handler = std::move(handler);
-  routes_.push_back(std::move(route));
+  service_->On(method, std::move(path), std::move(handler));
 }
 
 void Server::OnGet(std::string path, Handler handler) {
-  On(Method::kGet, std::move(path), std::move(handler));
+  service_->OnGet(std::move(path), std::move(handler));
 }
 
 void Server::OnHead(std::string path, Handler handler) {
-  On(Method::kHead, std::move(path), std::move(handler));
+  service_->OnHead(std::move(path), std::move(handler));
 }
 
 void Server::OnPost(std::string path, Handler handler) {
-  On(Method::kPost, std::move(path), std::move(handler));
+  service_->OnPost(std::move(path), std::move(handler));
 }
 
 void Server::OnPut(std::string path, Handler handler) {
-  On(Method::kPut, std::move(path), std::move(handler));
+  service_->OnPut(std::move(path), std::move(handler));
 }
 
 void Server::OnDel(std::string path, Handler handler) {
-  On(Method::kDelete, std::move(path), std::move(handler));
+  service_->OnDel(std::move(path), std::move(handler));
 }
 
 void Server::OnAny(std::string path, Handler handler) {
-  Route route;
-  route.any_method = true;
-  route.path = NormalizeRoutePath(std::move(path), &route.prefix);
-  route.handler = std::move(handler);
-  routes_.push_back(std::move(route));
+  service_->OnAny(std::move(path), std::move(handler));
 }
 
 void Server::OnWebSocket(std::string path, UpgradeHandler handler) {
-  UpgradeRoute route;
-  route.path = NormalizeRoutePath(std::move(path), &route.prefix);
-  route.handler = std::move(handler);
-  upgrades_.push_back(std::move(route));
-}
-
-const Server::Route* Server::Find(Method method, std::string_view path) const {
-  for (const Route& route : routes_) {
-    if (!route.any_method && route.method != method) continue;
-    const bool match = route.prefix ? path.size() >= route.path.size() &&
-                                          path.compare(0, route.path.size(), route.path) == 0
-                                    : path == route.path;
-    if (match) return &route;
-  }
-  return nullptr;
-}
-
-const Server::UpgradeRoute* Server::FindUpgrade(std::string_view path) const {
-  for (const UpgradeRoute& route : upgrades_) {
-    const bool match = route.prefix ? path.size() >= route.path.size() &&
-                                          path.compare(0, route.path.size(), route.path) == 0
-                                    : path == route.path;
-    if (match) return &route;
-  }
-  return nullptr;
-}
-
-std::string Server::AllowHeader(std::string_view path) const {
-  std::string allow;
-  auto add = [&allow](std::string_view text) {
-    if (allow.find(text) != std::string::npos) return;
-    if (!allow.empty()) allow.append(", ");
-    allow.append(text);
-  };
-  for (const Route& route : routes_) {
-    const bool match = route.prefix ? path.size() >= route.path.size() &&
-                                          path.compare(0, route.path.size(), route.path) == 0
-                                    : path == route.path;
-    if (!match) continue;
-    if (route.any_method) {
-      for (Method method : {Method::kGet, Method::kHead, Method::kPost, Method::kPut,
-                            Method::kDelete, Method::kOptions, Method::kPatch}) {
-        add(MethodText(method));
-      }
-    } else {
-      add(MethodText(route.method));
-    }
-  }
-  return allow;
+  service_->OnWebSocket(std::move(path), std::move(handler));
 }
 
 Task<Result<void>> Server::Serve(CancelToken token) {
@@ -412,8 +358,8 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
         options_.websocket && upgrade_header != nullptr && ContainsToken(*upgrade_header, "websocket") &&
         connection_header != nullptr && ContainsToken(*connection_header, "upgrade");
     if (wants_upgrade) {
-      const UpgradeRoute* route = FindUpgrade(target.path);
-      if (route != nullptr) {
+      const Service::Match upgrade = service_->ResolveUpgrade(target.path);
+      if (upgrade.upgrade != nullptr) {
         Result<std::shared_ptr<ws::Connection>> upgraded =
             co_await ws::Accept(*connection, request, options_.websocket_options);
         if (upgraded) {
@@ -427,7 +373,7 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
           ctx.peer_ = peer;
           ctx.responded_ = true;
           ctx.upgraded_ = true;
-          co_await route->handler(ctx, *upgraded);
+          co_await (*upgrade.upgrade)(ctx, *upgraded);
           std::shared_ptr<ws::Connection> framed = *upgraded;
           if (!framed->closed()) {
             const Result<void> closed = co_await framed->WriteClose(1000);
@@ -439,23 +385,21 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
       // No upgrade route: answer like any other unknown path (404 below).
     }
 
-    // --- routing -------------------------------------------------------------
-    const Route* route = Find(request.method, target.path);
-    bool head_fallback = false;
-    if (route == nullptr && request.method == Method::kHead) {
-      route = Find(Method::kGet, target.path);
-      head_fallback = route != nullptr;
-    }
-
-    if (route == nullptr) {
-      const std::string allow = AllowHeader(target.path);
+    // --- routing (the service layer decides, this layer only writes) ---------
+    //
+    // `Resolve` already folded the HEAD->GET fallback and the 404/405 decision
+    // into its answer, so the two layers cannot disagree about which one it is.
+    const Service::Match match = service_->Resolve(request.method, target.path);
+    if (match.handler == nullptr) {
+      const bool not_allowed = match.method_not_allowed();
+      const int status = not_allowed ? 405 : 404;
       Response head;
-      head.reason = StatusText(allow.empty() ? 404 : 405);
-      head.status = allow.empty() ? 404 : 405;
-      if (!allow.empty()) head.headers.Set("Allow", allow);
+      head.reason = StatusText(status);
+      head.status = status;
+      if (not_allowed && !match.allow.empty()) head.headers.Set("Allow", match.allow);
       head.headers.Set("Content-Type", "text/plain; charset=utf-8");
       if (!options_.server_header.empty()) head.headers.Set("Server", options_.server_header);
-      const char* text = allow.empty() ? "Not Found" : "Method Not Allowed";
+      const char* text = not_allowed ? "Method Not Allowed" : "Not Found";
       co_await connection->WriteResponse(head, text);
       if (!connection->keep_alive() || sessions_.stopping()) break;
       continue;
@@ -469,9 +413,9 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
     ctx.query_ = target.query;
     ctx.body_ = std::move(body);
     ctx.peer_ = peer;
-    ctx.head_request_ = head_fallback || request.method == Method::kHead;
+    ctx.head_request_ = request.method == Method::kHead;
 
-    co_await route->handler(ctx);
+    co_await (*match.handler)(ctx);
 
     if (!ctx.responded_) {
       // Silence is treated as a bug, not as "no content": a keep-alive connection

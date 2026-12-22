@@ -9,6 +9,7 @@
 #include <uvpp/endpoint.h>
 #include <uvpp/export.h>
 #include <uvpp/http.h>
+#include <uvpp/http_service.h>
 #include <uvpp/result.h>
 #include <uvpp/service.h>
 #include <uvpp/stream.h>
@@ -152,12 +153,17 @@ class UVPP_API RequestContext {
   bool upgraded_ = false;
 };
 
+/// The server layer: listener + sessions + keep-alive + limits + graceful stop.
+///
+/// Routing is *not* here - it is `http::Service`, the business layer: a pure
+/// lookup table with no sockets, which can be built once, shared by several
+/// servers and tested without a network. `Server` keeps a default service of its
+/// own and forwards `OnGet`/`OnPost`/... to it, so the small case stays one
+/// object; `UseService()` swaps in a shared one (docs/DESIGN.md, "Three layers").
 class UVPP_API Server : public std::enable_shared_from_this<Server> {
  public:
-  using Handler = std::function<Task<void>(RequestContext&)>;
-  /// Called after the 101 went out. Return to end the conversation; the server
-  /// then sends the close frame (code 1000) and closes the transport.
-  using UpgradeHandler = std::function<Task<void>(RequestContext&, std::shared_ptr<ws::Connection>)>;
+  using Handler = Service::Handler;
+  using UpgradeHandler = Service::UpgradeHandler;
 
   /// Binds and listens. The returned server is not serving yet: run `Serve()`.
   static Result<std::shared_ptr<Server>> Listen(Loop* loop, const Endpoint& local,
@@ -172,6 +178,15 @@ class UVPP_API Server : public std::enable_shared_from_this<Server> {
   // First match wins, in registration order. A path ending in `*` is a prefix
   // match (`/api/*` matches `/api/v1/x`), everything else is exact. Query strings
   // are not part of the match.
+
+  // --- the service (the business layer this server dispatches to) -------------
+
+  /// Replaces the internal service. Must be called before `Serve()`; the pointer
+  /// is shared, so one `Service` can back several servers.
+  void UseService(std::shared_ptr<Service> service);
+  Service& service() noexcept { return *service_; }
+  const Service& service() const noexcept { return *service_; }
+  std::shared_ptr<Service> shared_service() const noexcept { return service_; }
 
   void On(Method method, std::string path, Handler handler);
   void OnGet(std::string path, Handler handler);
@@ -207,34 +222,14 @@ class UVPP_API Server : public std::enable_shared_from_this<Server> {
   Server(Loop* loop, Endpoint local, ServerOptions options,
          std::shared_ptr<TcpListener> listener);
 
-  struct Route {
-    Method method = Method::kGet;
-    bool any_method = false;
-    std::string path;
-    bool prefix = false;
-    std::size_t upgrade = 0;  ///< index into upgrades_, 0 = plain route
-    Handler handler;
-  };
-
-  struct UpgradeRoute {
-    std::string path;
-    bool prefix = false;
-    UpgradeHandler handler;
-  };
-
   Task<void> HandleConnection(std::shared_ptr<Stream> raw);
-
-  const Route* Find(Method method, std::string_view path) const;
-  const UpgradeRoute* FindUpgrade(std::string_view path) const;
-  std::string AllowHeader(std::string_view path) const;
 
   Loop* loop_;
   Endpoint local_;
   ServerOptions options_;
   std::shared_ptr<TcpListener> listener_;
   SessionSet sessions_;
-  std::vector<Route> routes_;
-  std::vector<UpgradeRoute> upgrades_;
+  std::shared_ptr<Service> service_;
   bool serving_ = false;
 };
 

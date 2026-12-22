@@ -1547,19 +1547,70 @@ GCC 11.4 对 `co_await` 完整表达式里创建的**聚合初始化临时量**�
 | 无后缀 | libuv 句柄的 1:1 包装 | 名字与 `uv_*` 类型一一对应；同步动词 + 回调 | `Tcp`、`Udp`、`Pipe`、`Timer`、`Poll`、`Signal`、`Process`、`Fs`、`Work` |
 | `Stream` | **一条已建立的连接** | 只有 `Read`/`WriteV`/`WriteShared`/`Drain`/`Shutdown`/`WaitClosed`/`Close`；没有任何策略 | `TcpStream`、`PipeStream`、`KcpStream`、`TlsStream`、`StreamFilter`、`MockStream` |
 | `Listener` | **传输层 acceptor** | 唯一产出是 `Accept()` 返回 `Stream`；不持有会话、不懂协议、不做优雅停 | `TcpListener`、`PipeListener`、`KcpListener` |
-| `Client` / `Server` | **协议层端点**（在协议命名空间里） | 拥有策略：连接池/重定向/截止时间，或路由/keep-alive/会话/优雅停 | `http::Client`、`http::Server` |
+| `Client` / `Server` | **端点层**：客户端拥有 1..N 个 `Stream`，服务端拥有 listener + 会话集合 | 拥有策略：竞速/重试/连接池/截止时间，或上限/会话/优雅停 | `StreamClient`、`StreamServer`、`DatagramClient`、`DatagramServer`、`http::Client`、`http::Server`、`ws::Client` |
+| `Service` | **业务层**：路由、请求响应、协议编解码 | 不碰 socket 生命周期；输入是已经建立好的连接或一条请求 | `http::Service` |
 | `Connection` | 一次协议会话（两端同型） | 握手完成后不再区分发起方 | `http::Connection`、`ws::Connection` |
 
 四个具体的"不"：
 
 - **不叫 `TcpClient`**：`TcpStream` 是"已经连上的连接"。叫 `TcpClient` 会让人期待池、重连、重试——这些它没有，也不该有；需要那套的是 `Dialer`（DNS 缓存 + Happy Eyeballs 竞速）。
 - **不叫 `TcpServer`**：`TcpListener` 不持有会话、不懂协议、不做优雅停。会话管理与停机策略在 `service.h`（`Serve` + `SessionSet` + `GracefulStop`）。把它叫 Server，"为什么这个 Server 不会路由"就会变成 FAQ。
-- **不造 `ws::Client` / `ws::Server`**：WebSocket 没有独立的服务端对象——升级发生在 `http::Server::OnWebSocket` 里，101 之后两端都只是 `ws::Connection`。硬造 `ws::Server` 等于把 HTTP 那一半藏起来，硬造 `ws::Client` 则会与 `ws::DialUrl` 的"一次调用拿到连接"重复。
+- **不造 `ws::Server`**：WebSocket 没有独立的服务端对象——升级发生在 `http::Server::OnWebSocket` 里，101 之后两端都只是 `ws::Connection`。硬造 `ws::Server` 等于把 HTTP 那一半藏起来。（`ws::Client` 在 3.22.0 补上了，因为它确实有一件 `DialUrl` 没有的职责：持有"每次拨号都该带的默认值"，见 §17.29。）
 - **`http::Client` 不能叫 `HttpConnection`**：那就丢了"池 + 重定向 + 截止时间"这一整层策略。
 
 唯一被记下的观察项：`KcpConn`（无 socket 的 ARQ 引擎）与 `KcpStream`（`Stream` 胶合层）的命名不提示层次，`KcpSession` 会更准。3.x 里改名的破坏面大于收益，先保留。
 
 `ListenOptions` 只装"每个监听 socket 都有"的东西（目前是 `backlog`，同时也是 accept 队列上限）；传输自己的旋钮（`KcpOptions`、`SocketOptions`）不进它，否则它会变成第二个"什么都往里塞"的垃圾场。
+
+## 17.29 三层：谁拥有会话、谁拥有策略、谁写业务
+
+3.21.0 统一了入口点的**形状**，但没回答"这段代码该住在哪个类里"。把现有类型按"谁拥有什么"摆开，三个缺位立刻显形：`TcpListener` 有 accept 但没有会话集合，`SessionSet` + `GracefulStop` 是自由函数，`http::Server` 既管 socket 又管路由表。结果是每个新传输都要把这三件事重新拼一遍，而且拼法各不相同。
+
+用户给出的模型是唯一自洽的切法，3.22.0 按它落地：
+
+```
+   Client                       Server                         Service
+   ──────                       ──────                         ───────
+   Dial(...)                    Listen(...)                    OnGet("/x", h)
+     ├─ Stream 1 (racing)         ├─ Listener                   Resolve(method, path)
+     ├─ Stream 2 (pool)           ├─ SessionSet (cap)             └─ Match{handler, 404, 405}
+     └─ retry / backoff           └─ Shutdown(grace)               业务逻辑全在这里
+```
+
+**判据**：一个类型要知道"socket 现在开到哪一步"吗？
+
+- 知道，并且要决定开几条、什么时候重开 → `Client`（`StreamClient`、`DatagramClient`、`http::Client`、`ws::Client`）。
+- 知道，并且要决定同时存在几条、怎么收场 → `Server`（`StreamServer`、`DatagramServer`、`http::Server`）。
+- 不知道，只关心"这条连接上收发了什么" → `Service`（`http::Service`）。
+
+### 连接型 vs 报文型：为什么是两对而不是一对
+
+`StreamServer` 的 `Handler` 收一个 `std::shared_ptr<Stream>`，它假设"这条连接活多久、会话就是多久"。UDP 没有这个前提：一个 socket、无数发送方、没有会话可以收场。把 `Udp` 塞进 `StreamServer` 有两种做法，两种都是说谎——要么为每个对端伪造一个 `Stream`（那就等于在库内部实现了一套自造的连接管理，而它的语义还没人定义过），要么让 `Handler` 收 `(from, payload)`（那 `StreamServer` 的名字就开始骗人）。
+
+所以分成两对，后缀含义不变、前缀说明传输的形状：
+
+| | 连接型（字节流，有会话） | 报文型（数据报，无会话） |
+| --- | --- | --- |
+| 客户端 | `StreamClient`（重试/退避/竞速） | `DatagramClient`（请求/应答/超时） |
+| 服务端 | `StreamServer`（上限/会话/优雅停） | `DatagramServer`（在途上限/丢弃计数） |
+
+同一个 `StreamServer` 覆盖 TCP / pipe / KCP（`Listen`、`ListenPipe`、`ListenKcp`）：传输换了，层号没换，这正是"统一"该带来的东西。协议层再往上（`http::Server`）不是第四种 server，而是"在 `StreamServer` 之上按 HTTP 语义解释字节"。
+
+### `DatagramServer` 的两个决定
+
+1. **过载就丢，不排队**。`max_inflight` 之外的报文直接丢弃并计数（`dropped()`）。在已经过载的 handler 前面排队，只会让注定过期的活儿再加一段延迟；DNS/NTP 这类交互里，"这次没答"本来就是协议要处理的情况。要有队列就在 `Channel` 里自己做，因为只有调用方知道该丢哪一条。
+2. **`Serve()` 是电平触发的**。停止之后再调用 `Serve` 立刻返回 `UV_EOF`，而不是在一个已经没人会发的信号上永久挂起；同时只允许一个 `Serve`（第二个 `UV_EALREADY`），否则两个协程会抢同一个接收槽。这条是 3.22.0 开发中真实踩到的：第一版用"一次性信号 + 允许重复 Serve"，第二个 `Serve` 永久挂住，用例 `datagram.serve_returns_when_shutdown` 抓住了它。
+
+### `ws::Client` 与 `http::Service` 为什么值得单独存在
+
+- **`ws::Client`**：`ws::DialUrl` 是"一次调用拿到连接"，但每次调用都要重复 `HandshakeOptions`（Origin、Cookie、子协议）和 `Options`（帧上限、deflate）。把默认值放成员里不是重复，是"这一类连接都这么建"的声明；顺便解决 `co_await ws::DialUrl(loop, url, {})` 会在调用点物化聚合临时量的问题（§17.27）。
+- **`http::Service`**：路由表 + 匹配结果（`Match` 里已经有 404/405 判定与 `HEAD → GET` 回退）是纯业务对象，抽出来之后两件事同时成立——`http::Server` 只剩"accept、收请求、调 handler、写响应"；同一份路由可以挂到多个 server（HTTP 与 HTTPS 两个端口、测试里的假 server）。
+
+### 这一层的边界
+
+- `Service` 不知道 socket、不知道 `Loop`、不知道 `CancelToken`；给它传这些东西就等于把业务层重新绑回事件循环。
+- `Server` 不做协议编解码，`Client` 不做重定向之类的协议语义——那些属于 `http::Client`/`http::Server` 这一层，而不是 `StreamClient`/`StreamServer`。
+- `Adopt(listener, ...)` 是"我已经有一个别人给的 listener"的出口（测试、`reuse_port` 多进程共享、从别处接管）：`StreamServer` 因此不必知道每一种 listener 的构造方式。
 
 ## 18. 明确不做的能力，以及为什么
 

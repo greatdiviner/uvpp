@@ -56,6 +56,57 @@ Task<Result<std::shared_ptr<Connection>>> DialUrl(Loop* loop, std::string_view u
                                                  const Options& options = {},
                                                  CancelToken token = {});
 
+/// Everything a `ws::Client` dials with. Per-dial overrides win.
+struct ClientOptions {
+  /// Default headers (Origin, Cookie, Authorization, ...) and the subprotocol the
+  /// caller wants offered. `host`/`target` are filled from the URL per dial, so
+  /// they are normally left empty here.
+  HandshakeOptions handshake;
+  /// Frame limits and `permessage-deflate`.
+  Options connection;
+  /// Required for `wss://`; ignored for `ws://`.
+  std::shared_ptr<TlsContext> tls_context;
+};
+
+/// `ws::DialUrl` with the defaults attached - the client layer of WebSocket.
+///
+///     ws::ClientOptions options;
+///     options.connection.deflate.enabled = true;
+///     auto client = ws::Client::Create(loop, options);
+///     auto socket = co_await (*client)->Dial("wss://example.com/feed");
+///
+/// There is no `ws::Server` on purpose: the server side is an upgrade inside
+/// `http::Server` (`http::Service::OnWebSocket`), because a `ws://` connection is
+/// an HTTP/1.1 connection that changed protocol. A `ws::Server` would have to
+/// re-implement the HTTP half or hide it.
+class UVPP_API Client final : public std::enable_shared_from_this<Client> {
+ public:
+  static Result<std::shared_ptr<Client>> Create(Loop* loop);
+  static Result<std::shared_ptr<Client>> Create(Loop* loop, ClientOptions options);
+
+  Client(const Client&) = delete;
+  Client& operator=(const Client&) = delete;
+  ~Client();
+
+  /// Dials with `options()`.
+  Task<Result<std::shared_ptr<Connection>>> Dial(std::string_view url, CancelToken token = {});
+  /// Dials with |handshake| merged over the defaults (`host`/`target` still come
+  /// from the URL when empty).
+  Task<Result<std::shared_ptr<Connection>>> Dial(std::string_view url,
+                                                const HandshakeOptions& handshake,
+                                                CancelToken token = {});
+
+  const ClientOptions& options() const noexcept { return options_; }
+  void SetOptions(ClientOptions options) { options_ = std::move(options); }
+  Loop* loop() const noexcept { return loop_; }
+
+ private:
+  Client(Loop* loop, ClientOptions options);
+
+  Loop* loop_ = nullptr;
+  ClientOptions options_;
+};
+
 #endif  // UVPP_HAS_DNS
 
 }  // namespace ws

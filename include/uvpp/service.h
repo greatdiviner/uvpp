@@ -97,6 +97,13 @@ Task<void> Serve(std::shared_ptr<Listener> listener, SessionSet& sessions,
                  std::function<Task<void>(std::shared_ptr<Stream>)> handler,
                  CancelToken token = {});
 
+/// Same, with a ceiling on concurrent sessions: a connection accepted while
+/// `sessions.size() >= max_connections` is closed at once instead of queued (a
+/// cap that queues is not a cap). `StreamServer` passes its policy through here.
+Task<void> Serve(std::shared_ptr<Listener> listener, SessionSet& sessions,
+                 std::function<Task<void>(std::shared_ptr<Stream>)> handler,
+                 std::size_t max_connections, CancelToken token = {});
+
 /// Graceful stop: the Go `http.Server.Shutdown` shape.
 ///
 ///     sessions.StopAccepting();          // Add() refuses new connections

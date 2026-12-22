@@ -81,6 +81,50 @@ Task<Result<std::shared_ptr<Connection>>> DialUrl(Loop* loop, std::string_view u
 
 #endif  // UVPP_HAS_DNS
 
+// --- ws::Client --------------------------------------------------------------
+
+Client::Client(Loop* loop, ClientOptions options) : loop_(loop), options_(std::move(options)) {}
+
+Client::~Client() = default;
+
+Result<std::shared_ptr<Client>> Client::Create(Loop* loop) {
+  ClientOptions options;
+  return Create(loop, std::move(options));
+}
+
+Result<std::shared_ptr<Client>> Client::Create(Loop* loop, ClientOptions options) {
+  if (loop == nullptr) {
+    return Error(UV_EINVAL);
+  }
+  return std::shared_ptr<Client>(new Client(loop, std::move(options)));
+}
+
+Task<Result<std::shared_ptr<Connection>>> Client::Dial(std::string_view url, CancelToken token) {
+  HandshakeOptions handshake = options_.handshake;
+  Result<std::shared_ptr<Connection>> dialed =
+      co_await DialUrl(loop_, url, handshake, options_.tls_context, options_.connection,
+                       std::move(token));
+  co_return dialed;
+}
+
+Task<Result<std::shared_ptr<Connection>>> Client::Dial(std::string_view url,
+                                                       const HandshakeOptions& handshake,
+                                                       CancelToken token) {
+  // The per-call handshake wins field by field: empty fields fall back to the
+  // defaults, which is what "override" has to mean for optional strings.
+  HandshakeOptions merged = options_.handshake;
+  if (!handshake.host.empty()) merged.host = handshake.host;
+  if (!handshake.target.empty() && handshake.target != "/") merged.target = handshake.target;
+  if (!handshake.subprotocol.empty()) merged.subprotocol = handshake.subprotocol;
+  for (const auto& header : handshake.headers) {
+    merged.headers.push_back(header);
+  }
+  Result<std::shared_ptr<Connection>> dialed =
+      co_await DialUrl(loop_, url, merged, options_.tls_context, options_.connection,
+                       std::move(token));
+  co_return dialed;
+}
+
 }  // namespace ws
 
 }  // namespace uvpp

@@ -25,6 +25,7 @@
 #include <uvpp/http.h>
 #include <uvpp/http_client.h>
 #include <uvpp/http_server.h>
+#include <uvpp/http_service.h>
 #include <uvpp/url.h>
 #include <uvpp/websocket.h>
 #include <uvpp/ws_client.h>
@@ -44,6 +45,9 @@
 #include <uvpp/random.h>
 #include <uvpp/stream.h>
 #include <uvpp/service.h>
+#include <uvpp/stream_client.h>
+#include <uvpp/stream_server.h>
+#include <uvpp/datagram.h>
 #include <uvpp/dns.h>
 #include <uvpp/dialer.h>
 #include <uvpp/task.h>

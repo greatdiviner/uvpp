@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.21.0
+  VERSION 3.22.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -272,6 +272,9 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/buffer.cc
   src/stream.cc
   src/service.cc
+  src/datagram.cc
+  src/stream_client.cc
+  src/stream_server.cc
   src/dns.cc
   src/dialer.cc
   src/codec.cc
@@ -321,7 +324,8 @@ endif()
 # they never touch a socket themselves, so nothing here needs a dependency.
 if(UVPP_HTTP)
   target_sources(uvpp PRIVATE src/http.cc src/websocket.cc src/url.cc src/compress.cc
-                              src/http_server.cc src/http_client.cc src/ws_client.cc)
+                              src/http_server.cc src/http_service.cc src/http_client.cc
+                              src/ws_client.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_HTTP=1)
 endif()
 
@@ -512,7 +516,10 @@ if(UVPP_BUILD_TESTS)
     tests/test_util.cc
     tests/test_quality.cc
     tests/test_rate_limit.cc
-    tests/test_api_surface.cc)
+    tests/test_api_surface.cc
+    tests/test_stream_server.cc
+    tests/test_stream_client.cc
+    tests/test_datagram.cc)
   if(UVPP_FS)
     target_sources(uvpp_tests PRIVATE tests/test_fs.cc)
   endif()
@@ -525,7 +532,7 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_HTTP)
     target_sources(uvpp_tests PRIVATE tests/test_http.cc tests/test_websocket.cc tests/test_url.cc
                                      tests/test_http_server.cc tests/test_compress.cc
-                                     tests/test_ws_deflate.cc)
+                                     tests/test_ws_deflate.cc tests/test_ws_client.cc)
   endif()
   if(UVPP_TLS)
     target_sources(uvpp_tests PRIVATE tests/test_tls.cc)
@@ -547,7 +554,7 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
                       tcp_echo udp_echo pipe_echo coro_echo coro_signal stream_echo
                       stream_backpressure service_shutdown dialer_happy_eyeballs
                       codec_framing filter_pipeline pool_server udp_multicast os_info process_info
-                      link_quality)
+                      link_quality three_layers)
   if(UVPP_DNS)
     list(APPEND _uvpp_examples dns_resolve)
   endif()

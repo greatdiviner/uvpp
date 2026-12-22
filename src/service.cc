@@ -162,6 +162,13 @@ Task<void> SessionSet::WaitAllClosed(std::vector<std::shared_ptr<Stream>> snapsh
 
 Task<void> Serve(std::shared_ptr<Listener> listener, SessionSet& sessions,
                  std::function<Task<void>(std::shared_ptr<Stream>)> handler, CancelToken token) {
+  co_await Serve(std::move(listener), sessions, std::move(handler), static_cast<std::size_t>(-1),
+                 std::move(token));
+}
+
+Task<void> Serve(std::shared_ptr<Listener> listener, SessionSet& sessions,
+                 std::function<Task<void>(std::shared_ptr<Stream>)> handler,
+                 std::size_t max_connections, CancelToken token) {
   if (!listener) {
     co_return;
   }
@@ -175,6 +182,10 @@ Task<void> Serve(std::shared_ptr<Listener> listener, SessionSet& sessions,
       co_return;
     }
     std::shared_ptr<Stream> stream = *accepted;
+    if (sessions.size() >= max_connections) {
+      stream->Close();  // at the cap: refuse now, do not queue
+      continue;
+    }
     if (!sessions.Add(stream)) {
       stream->Close();  // stopping: refuse the connection instead of serving it
       continue;

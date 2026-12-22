@@ -2,6 +2,52 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.22.0
+
+三层化：`XxxClient` / `XxxServer` / `XxxService`。**无破坏性变化**（`http::Server` 的路由成员全部保留为转发）。新增 `uvpp/stream_server.h`、`uvpp/stream_client.h`、`uvpp/http_service.h`、`uvpp/datagram.h`，`ws_client.h` 补 `ws::Client`。
+
+### 为什么要有这一层
+
+3.21.0 把入口点的**参数**统一了，但"谁拥有会话、谁拥有策略、业务逻辑放哪"还是散的：`service.h` 是四个自由函数，`http::Server` 把路由表和监听器混在一个类里。用户给出的模型把责任切成三段，这一版按它落地：
+
+- **`XxxClient`**：拥有 1..N 个 `XxxStream`（竞速、连接池、重连重试），入口 `Dial`。
+- **`XxxServer`**：拥有 listener + 会话集合 + 上限 + 优雅停，入口 `Listen` / `Serve` / `Shutdown`。
+- **`XxxService`**：业务逻辑（路由、请求响应、协议编解码），不碰 socket 生命周期。
+
+### 新增：`uvpp::StreamServer`（连接型传输的服务端层）
+
+`StreamServerPolicy{listen, max_connections = 1024, shutdown_grace = 5s}`；`Listen(loop, local, Handler, policy)`、`ListenPipe(loop, name, Handler, policy)`、`ListenKcp(loop, local, Handler, KcpOptions, SocketOptions, policy)`、`Adopt(listener, Handler, policy, local)`、`Serve(token)`、`Shutdown(grace, token)` / `Shutdown(token)`、`Close()`，以及 `loop()/listener()/local_endpoint()/policy()/SetPolicy()/sessions()/ConnectionCount()/serving()`。`Handler` 是 `std::function<Task<void>(std::shared_ptr<Stream>)>`，协议形状的东西留在上层。
+
+同一条对象覆盖 TCP / pipe / KCP：传输不同，层号不变。
+
+### 新增：`uvpp::StreamClient`（连接型传输的客户端层）
+
+`StreamClientPolicy{DialOptions dial, int attempts = 1, ms backoff = 200}`；`Create(loop, policy)`、`Dial(host, port, token)`、`DialEndpoint(Endpoint, token)`、`dial_count()`。重试用 `SleepFor(backoff)`，`Retryable()` 排除 `UV_ECANCELED/EINVAL/ENOTSUP/EPROTONOSUPPORT` —— 重试一个参数错误只是把同一个错误再犯一次。
+
+`Dial` 返回 `DialResult`（`stream` + `remote` + `from_cache` + `attempts`），而不是裸 stream：重试次数是调用方判断链路健康要用的信息。
+
+### 新增：`uvpp::DatagramServer` / `uvpp::DatagramClient`（报文型）
+
+UDP 没有连接也没有会话，硬塞进 `StreamServer` 只会得到一个说谎的抽象，所以单列一对，`Server`/`Client` 后缀的含义与别处一致，前缀说明"报文，不是字节流"。
+
+- `DatagramServer::Listen(loop, local, Handler, DatagramServerPolicy{max_inflight = 64})`，`Handler` 是 `(from, payload) -> Task<void>`。`Serve()` 只允许一个（第二个 `UV_EALREADY`，停止后 `UV_EOF`），事件是**电平触发**的：停止之后再 `Serve` 立刻返回而不是永久挂起。
+- 超过 `max_inflight` 直接丢并计数：在已经过载的 handler 前面排队，只会给注定过期的活儿再加一段延迟。`datagrams()/dropped()/inflight()` 是观测口。
+- `DatagramClient::Create(loop, DatagramClientPolicy{reply_queue = 64, timeout = 1s})`，`Request(to, payload, timeout, token)` 发出后按**发送方地址**匹配第一个应答，超时 `UV_ETIMEDOUT`、取消 `UV_ECANCELED`；`SendTo` 是 fire-and-forget，`local_endpoint()` 在首次发送后才有值。
+
+### 新增：`http::Service`（HTTP 的路由/业务层）
+
+路由表从 `http::Server` 抽出来：`Service` 持 `On*`/`OnWebSocket`/`Resolve(method, path)`/`ResolveUpgrade(path)`/`AllowHeader(path)`/`route_count()`/`upgrade_count()`，`Match{handler, upgrade, allow, path_known, method_not_allowed()}`。`http::Server` 现在持 `std::shared_ptr<Service>`，`On*` 全部转发，新增 `UseService(shared_ptr<Service>)` / `service()` / `shared_service()` —— 路由可以在多个 server 之间共享（同一份 API 挂 HTTP 和 HTTPS 两个端口，不用注册两遍）。
+
+`Resolve` 内部已经折叠了 `HEAD → GET` 回退与 404/405 判定，`Server` 只剩"拿 match、调 handler、写响应"。
+
+### 新增：`ws::Client`
+
+`ClientOptions{handshake, connection, tls_context}` + `Create(loop[, options])` + `Dial(url[, handshake], token)`，内部就是 `ws::DialUrl`，把"每次拨号都重复一遍的默认值"收成成员。**没有 `ws::Server`**：`ws://` 是 HTTP/1.1 连接换了协议，服务端在 `http::Server` 里是一次升级（`http::Service::OnWebSocket`），单独造一个 `ws::Server` 就得重写或藏起 HTTP 那一半。逐次 `Dial` 的 handshake 按字段合并（空的字段回落到默认值）。
+
+### 用例
+
+新增 `tests/test_stream_server.cc`（4）、`tests/test_stream_client.cc`（3）、`tests/test_datagram.cc`（4）、`tests/test_ws_client.cc`（3）。用例 369 → **383**。
+
 ## 3.21.0
 
 入口点契约：一个库只该有一种"拿到 client / server"的形状。**一处破坏性变化**（`http::Client::Create` 的返回类型），其余全部向后兼容。
