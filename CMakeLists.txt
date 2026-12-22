@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.18.0
+  VERSION 3.19.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -101,6 +101,9 @@ option(UVPP_DNS_NATIVE_ASYNC
 option(UVPP_FS "Build the asynchronous filesystem module (uvpp::Fs)" ON)
 option(UVPP_FEC
   "Build the forward error correction module (uvpp::fec); no dependencies, only GF(256)"
+  ON)
+option(UVPP_KCP
+  "Build the KCP transport core (uvpp::KcpConn / uvpp::KcpStream); vendors MIT-licensed ikcp"
   ON)
 option(UVPP_HTTP
   "Build the HTTP/1.1 and WebSocket message layers (uvpp::http, uvpp::ws); no dependencies"
@@ -294,6 +297,24 @@ add_library(uvpp::uvpp ALIAS uvpp)
 if(UVPP_FEC)
   target_sources(uvpp PRIVATE src/fec.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_FEC=1)
+endif()
+
+# KCP: the ARQ state machine over a lossy datagram pipe. The protocol itself is
+# the vendored ikcp (MIT, see third_party/kcp/README.md) - uvpp contributes the
+# socket-free wrapper, the kcptun tuning presets and the backpressure accounting.
+# OFF removes both the vendored C file and uvpp/kcp.h's implementation entirely.
+if(UVPP_KCP)
+  # Compiled straight into uvpp (a separate static lib would have to join the
+  # export set, and it is not part of the public interface at all).
+  target_sources(uvpp PRIVATE src/kcp.cc src/kcp_stream.cc third_party/kcp/ikcp.c)
+  target_include_directories(uvpp SYSTEM PRIVATE third_party/kcp)
+  # Vendored upstream code: build it as-is, but keep its warnings out of our log.
+  if(MSVC)
+    set_source_files_properties(third_party/kcp/ikcp.c PROPERTIES COMPILE_OPTIONS "/W0")
+  else()
+    set_source_files_properties(third_party/kcp/ikcp.c PROPERTIES COMPILE_OPTIONS "-w")
+  endif()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP=1)
 endif()
 
 # HTTP/1.1 and WebSocket: head/body framing and frame codec. Message layers only -
@@ -496,6 +517,9 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_FEC)
     target_sources(uvpp_tests PRIVATE tests/test_fec.cc)
   endif()
+  if(UVPP_KCP)
+    target_sources(uvpp_tests PRIVATE tests/test_kcp.cc tests/test_kcp_stream.cc)
+  endif()
   if(UVPP_HTTP)
     target_sources(uvpp_tests PRIVATE tests/test_http.cc tests/test_websocket.cc)
   endif()
@@ -531,6 +555,9 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   endif()
   if(UVPP_FEC)
     list(APPEND _uvpp_examples fec_lossy_link)
+  endif()
+  if(UVPP_KCP)
+    list(APPEND _uvpp_examples kcp_echo)
   endif()
   if(UVPP_HTTP)
     list(APPEND _uvpp_examples http_server websocket_echo)

@@ -33,6 +33,8 @@ class Loop;
 
 namespace detail {
 class LoopChild;
+bool AttachLoopChild(Loop* loop, LoopChild* child) noexcept;
+void DetachLoopChild(Loop* loop, LoopChild* child) noexcept;
 void RegisterHandleNode(Loop* loop, uv_handle_t* node) noexcept;
 void UnregisterHandleNode(Loop* loop, uv_handle_t* node) noexcept;
 }  // namespace detail
@@ -241,6 +243,8 @@ class UVPP_API Loop {
   void RemoveChild(detail::LoopChild* child);
 
   friend class Resolver;
+  friend bool detail::AttachLoopChild(Loop* loop, detail::LoopChild* child) noexcept;
+  friend void detail::DetachLoopChild(Loop* loop, detail::LoopChild* child) noexcept;
   friend void detail::RegisterHandleNode(Loop* loop, uv_handle_t* node) noexcept;
   friend void detail::UnregisterHandleNode(Loop* loop, uv_handle_t* node) noexcept;
 

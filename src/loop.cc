@@ -818,6 +818,16 @@ std::shared_ptr<Fs> Loop::MakeFs(int* error) { return Fs::Create(this, error); }
 
 // --- loop-bound children -----------------------------------------------------
 
+bool detail::AttachLoopChild(Loop* loop, detail::LoopChild* child) noexcept {
+  if (loop == nullptr) return false;
+  return loop->AddChild(child);
+}
+
+void detail::DetachLoopChild(Loop* loop, detail::LoopChild* child) noexcept {
+  if (loop == nullptr) return;
+  loop->RemoveChild(child);
+}
+
 bool Loop::AddChild(detail::LoopChild* child) {
   if (child == nullptr) {
     return false;

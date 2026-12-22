@@ -28,5 +28,12 @@ class UVPP_API LoopChild {
   virtual void OnLoopShutdown() = 0;
 };
 
+/// Attach/detach a child from code outside Loop's friend list. Both must be
+/// called on the loop thread; Attach is a no-op when the loop is already closing
+/// (libuv or uvpp teardown in progress), which is exactly the case a caller has
+/// to handle by falling back to an immediate teardown.
+bool AttachLoopChild(Loop* loop, LoopChild* child) noexcept;
+void DetachLoopChild(Loop* loop, LoopChild* child) noexcept;
+
 }  // namespace detail
 }  // namespace uvpp

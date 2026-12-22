@@ -1401,6 +1401,60 @@ bucket_next_ = (bucket_next_ + steps) % buckets
 
 `NanosUntil` 而不是 `Wait`：库不知道调用方想怎么等——挂定时器、降码率、丢帧都可能正确，把"还差多少纳秒"返回出去，选择权留给策略层。请求量超过 burst 或 `rate == 0` 时返回 `UINT64_MAX`，明确表示"等多久都没用"，避免调用方把它塞进定时器变成一个永不过期的任务。
 
+## 17.24 KCP：为什么 ARQ 不带 socket，为什么 FIN 是 8 字节
+
+### 17.24.1 ARQ 与 socket 分开，测试才有办法
+
+`KcpConn` 的构造参数里没有 fd、没有 `Udp`、没有 loop，只有一个 `OutputFn`。这不是为了"抽象得漂亮"，是为了**它可测**：KCP 的行为全在时间与丢包上（RTO、`fast_resend`、`dead_link`、窗口），而公网链路不能重现。`test_kcp.cc` 的 `SimulatedLink` 用虚拟时钟推进 `Update(now_ms)`，让时间以 50ms 为单位前进，可以精确地验证"`dead_link=20` 的段在 120 轮之后判死"，整个过程 0 秒真实时间、0 个端口。
+
+代价是 `KcpStream` 这一层要自己把三件事接起来：`Udp` 的收（`RecvStart` → `Feed`）、`Timer` 的推（每 tick 调 `Update`）、以及"数据报该从哪来"（listener 按 conv 分用，dialer 单会话直连）。这三件事都是 socket 层的知识，不该泄漏进 ARQ。
+
+### 17.24.2 FIN 必须是非法数据报
+
+KCP 本身没有关闭语义：ikcp 只会一直重传，直到 `dead_link` 判死，中间没有任何"对端走了"的信号。要让 `Stream` 的 `Read` 能返回 `UV_EOF`，就必须自己造一个结束标记。第一版设计成 24 字节、`cmd=0x52`，理由是"和 ikcp 头一样大，好解析"。**这个理由本身就是 bug**：`IKCP_CMD_ACK` 是 82，也就是 0x52，而一个只带 ACK 的 ikcp 数据报正好 24 字节——所有纯 ACK 都被识别成 FIN，连接在第一个 ACK 就 EOF。实测时表现为"小包能通，一旦有大量数据就提前断"。
+
+正确做法是**长度上不可混淆**：FIN 是 8 字节（conv + `"uvpp"`），最小合法 ikcp 数据报是 24 字节，两者不可能互看。判据从"看第 24 字节"变成"看长度"，这个判据不依赖 ikcp 的任何字段，所以 ikcp 升级也不会破。
+
+FIN 还要重发：UDP 不保证送达，loopback 在高负载下也会丢。`fin_sends`/`fin_last_at` 让它每 200ms 重发、最多 20 次；并且**收到对端 FIN 不停止重发**——`fin_received` 只说明对方半关闭了，我方的 FIN 该不该到、到没到，跟它无关。这个门曾经写在 `SendFin()` 里，导致"双方都半关闭就都卡住"，是 200KB echo 用例最后一个卡点。
+
+### 17.24.3 为什么沿用 kcptun 的档位名
+
+因为运维的词汇表里已经有这些名字。`nodelay`/`interval`/`fast_resend`/`nc` 四个数字的组合有几十种，每一种在某个场景下都"有道理"，结果就是每个项目自己拍一套、互相不兼容。kcptun 的 `normal/fast/fast2/fast3` 是事实标准：`fast2` 意味着 `nodelay=1, interval=20ms, resend=2`，`fast3` 是 `interval=10ms`。uvpp 直接继承这套名字与数值（`KcpConfig::Preset`），只在 `kManual` 时读用户字段。四个档位全部默认 `no_congestion_control = true`——这不是疏忽，KCP 在丢包链路上胜过 TCP 的原因就是它不把丢包当拥塞。
+
+`nodelay` 的具体含义值得写下来，因为名字很误导：它不等于"不发 ACK 延迟"这么简单，而是三件事一起发生——ACK 立即发、RTO 不退避（不翻倍）、最小 RTO 降到 30ms。再加上 `fast_resend=2`（两个后续段被 ACK 就重传，不等超时），这才是"激进重传"的完整含义。
+
+### 17.24.4 为什么改 ikcp 的 wire codec
+
+上游的 `ikcp_encode32u` 是 `*(IUINT32*)p = l`，靠 `IWORDS_BIG_ENDIAN || IWORDS_MUST_ALIGN` 这个编译期宏躲避未对齐问题。问题在于这个宏描述的是"CPU 类型"，而 UB 取决于"指针值"：一个 2 字节偏移的 `char*` 在 x86 上"能跑"，在 aarch64 上不保证，UBSan 一定会报。KCP 头正好从 IP 头之后开始，偏移不受控制。
+
+patch 0001 把四个函数换成 `uvpp_store_le16/load_le16/store_le32/load_le32`（`memcpy` + 显式小端），线上字节一个不变（仍然与 stock ikcp / kcptun 互通），但把"KCP 头长什么样"收敛到 `detail/endian.h` 一处。副作用是 `ikcp.c` 需要 include 一个 uvpp 头文件，因此这个 vendored 文件不再是"可以整体替换的上游原文"——所以 `third_party/kcp/README.md` 记了出处、日期、两个 hash 和补丁的完整说明，升级时照单重打。
+
+### 17.24.5 单读者槽：park 节点为什么会消失
+
+`Read` 第一版把等待者 push 进 `std::vector<std::shared_ptr<ParkNode>>`，唤醒时遍历。实测在"第二次挂起"之后节点从列表里消失（打印确证 `readers.size() == 0`，但协程仍然挂着，`rx` 涨到 128KB 没人取）。同一个形状在 `WriteV` 上也复现过。这类 bug 的根因通常是"列表的拥有者与节点的拥有者不是同一个人"，但**修法不该是继续调试所有权，而是去掉那个列表**：
+
+- `Stream` 只有一个读者。单槽（`std::shared_ptr<ParkNode> reader`）比列表更诚实：不需要公平策略，不需要 prun，唤醒就是一次 compare-and-reset。
+- 写者不再 park：KCP 只在 tick 上推进，所以 `Send` 返回 0 时 `co_await SleepFor(tick)` 再试，语义完全等价（一个 tick 之内 ARQ 状态不会变），代码少一半，也没有"唤醒丢失"的窗口。
+- 真正需要多等待者的只有 `Accept` 与 `WaitClosed`，它们继续用列表 + prun，因为那里"多个人等"是合法需求。
+
+结论写进文档，是因为它是协程 + 回调混合编程的通用教训：**能用单槽/轮询表达的状态，不要用"谁在等"的集合来表达**；集合一旦需要跨两个拥有者维护，节点丢失只是时间问题。
+
+### 17.24.6 `Close()` 必须先排空，否则就是静默丢数据
+
+第一版 `Close()` 的形状很自然：发 FIN、关 socket、`WakeReaders(UV_EOF)`。它是错的，而且错得没有任何征兆——`Write()` 的契约是"字节进了 ARQ"，不是"已经送达"，所以"写 200KB → `Close()`"在回环上只到了 107016 字节，客户端拿到的是**截断的流 + 一个干净的 EOF**：没有错误码、没有异常、没有任何东西提示调用方数据丢了。同样的写法搬到业务里，就是"上传完成、服务端少了半截"这类最难查的故障。
+
+正确的模型是 TCP 的 close 语义：**`close()` 之后内核仍然把发送缓冲传完**。KCP 的发送缓冲在我们自己手里，所以必须自己排空：
+
+- `Close()` 时若 `Waitsnd() > 0`，进入 lingering 状态：读者立刻拿 `UV_EOF`（不再有用户可见的数据）、写者拿 `UV_EPIPE`、tick 继续跑（这是唯一能推进 ARQ 的东西）、新到达的载荷直接丢弃（没人会读，留着只会无界增长），但 ACK 照常喂进 ikcp。
+- `Waitsnd() == 0` 才发 FIN，然后重复 3 次（间隔 200ms）再拆 socket：FIN 不是 KCP 控制段、不会重传，丢一个就让对端等到 `dead_link`。
+- 整个过程由 `SetLingerTimeout()`（默认 5s）封顶，`dead_link` 或超时立即收尾——lingering 的边界是"有界"，否则一个消失的对端能把会话永久钉住。
+- 队列为空时（绝大多数用例、所有空闲会话）行为与旧版完全一致：立即拆。**这是刻意设计**，否则每个 `Close()` 都多出至少 600ms 的 FIN 重发等待。
+- lingering 期间对象必须活着，所以 `Impl` 持一份 `weak_from_this().lock()`；`FinishNow()` 最后一步释放它，并因此可能销毁自己——那一行之后不再碰 `Impl`。用 `weak_from_this()` 而不是 `shared_from_this()`，是因为 `Close()` 是 `noexcept`，`bad_weak_ptr` 会直接 terminate。
+- lingering 会让会话自持一份 `shared_ptr`，所以 `~Loop` 必须能把它收掉：`~Loop` 在销毁协程、关闭句柄**之前**先跑所有 `detail::LoopChild::OnLoopShutdown()`，lingering 会话就挂在那个点上（`StartClose` 注册 `Linger` 子对象，`FinishNow` 摘掉）。那时关掉自己的 timer/socket、丢掉自持引用即可，**不唤醒**等待者——紧接着这些挂起的帧就会被 `~Loop` 销毁，在一条正在死掉的 loop 上恢复用户协程比丢弃更危险。
+- `Abort()` 是硬关（丢队列、best-effort FIN），给"脚下的 socket 就要关了"的场合用：`KcpListener::Close()`（共享 socket）、`dead_link`、`SetIdleTimeout` 超时。listener 的 `Reap()`/`SessionCount()` 也把 lingering 会话算作"还活着"，否则会话被从 map 摘掉之后就再也拿不到 ACK。
+
+这条的通用教训：**封装一个"可靠"的传输，凡是自己缓冲了用户字节的地方，关闭路径都必须回答"这些字节怎么办"**。默认答案只能是"排空"，不能是"丢掉"，更不能用"发个 FIN 就算通知过了"。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
@@ -1417,5 +1471,7 @@ bucket_next_ = (bucket_next_ + steps) % buckets
 | WebSocket 扩展（`permessage-deflate`） | 扩展要跨消息保持压缩上下文，且 RSV 位的语义由扩展定义；层内只留"RSV 置位即错误"。需要压缩就套 `filter::MakeCompressor` |
 | 密码学摘要 / HKDF（MD5、SHA-2、BLAKE3） | 见 §17.23.2：这是"有人改过吗"的问题，需要一份审计过的实现与它的授权；`util.h` 只放校验和（CRC32/CRC64）与编码，AEAD 走可选的 `filter::MakeCipher`。要摘要的调用方接自己的 crypto 栈，比库内嵌一份源码更安全 |
 | `uv_tty` / `uv_fs_event` / `uv_replace_allocator` / `uv_backend_fd` | 平台语义差异大或与"库不该接管全局"冲突，见 §11 |
+| 自研 KCP / 多路径 KCP | KCP 是 2000 行、有十年公网验证的 ARQ，自己重写只会更快地重写同样的 bug；多方已经把"多路径"做成了上游特性，uvpp 只要保证 `KcpConn` 的 `OutputFn` 允许多个出口，接线留给业务。要新传输（QUIC/SRT）就按 `KcpStream` 的形状再加一个 `Stream`，而不是把 KCP 改成万能协议 |
+| KCP 作长肥管道的主力 | ARQ + 激进重传的正确场景是"小包 + 弱网 + 低延迟"，不是"大流量 + 跨洋"。KCP 不分片感知拥塞、不区分丢包与拥塞，大流量下只会把链路压垮；那类流量交给 `Tcp`/TLS 或 QUIC |
 
 最后一类原本包含 `uv_metrics`、`uv_interface_addresses`、`uv_os_*`、`uv_spawn`、`uv_random`：它们都属于"不改变协程层形状、可以按需增量加"，现已分别在 3.10 / 3.12 / 3.13 / 3.14 / 3.15 落地（§17.16.4、§17.18、§17.19、§17.20、§17.21）。libuv 的公开能力里，uvpp **不再有意留白**的部分只剩上表列出的那些。

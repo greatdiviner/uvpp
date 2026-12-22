@@ -202,11 +202,24 @@ inline SignalAwaiter NextSignal(Signal* signal, CancelToken token = {}) noexcept
 
 // --- write / read -------------------------------------------------------------
 
+/// The callback transports (`Tcp`, `Pipe`) take a chunk and hand it to a callback;
+/// the awaiters below need exactly that shape. Anything else that *is* a `Stream`
+/// - KCP, a filter chain, a mock - does not have `ReadStart`/`Write`, so it is
+/// excluded here and picked up by the `Stream*` overloads in `stream.h` instead.
+/// Without this constraint a mistyped pointer deduces into the template and fails
+/// deep inside `await_suspend` instead of resolving to the polymorphic overload.
+template <class S>
+concept CallbackTransport = requires(S* stream) {
+  stream->ReadStop();
+  stream->ReadStart([](int status, std::string_view data) { (void)status; (void)data; });
+  stream->Write(std::string_view{}, [](int status) { (void)status; });
+};
+
 /// `co_await WriteTo(tcp, payload)` - the whole buffer, or an error.
 ///
 /// |payload| only has to live until the co_await statement ends: Write() copies
 /// it before returning. Works for Tcp and Pipe (same Write()/ReadStart() shape).
-template <class Stream>
+template <CallbackTransport Stream>
 class StreamWriteAwaiter {
  public:
   StreamWriteAwaiter(Stream* stream, std::string_view payload) noexcept
@@ -273,14 +286,14 @@ class StreamWriteAwaiter {
   detail::HookRegistration hook_;
 };
 
-template <class Stream>
+template <CallbackTransport Stream>
 inline StreamWriteAwaiter<Stream> WriteTo(Stream* stream, std::string_view payload) noexcept {
   return StreamWriteAwaiter<Stream>(stream, payload);
 }
 
 /// `co_await WriteTo(tcp, payload, token)` - the explicit token wins over the
 /// frame's own, so a shared helper can bound a write the caller did not.
-template <class Stream>
+template <CallbackTransport Stream>
 inline StreamWriteAwaiter<Stream> WriteTo(Stream* stream, std::string_view payload,
                                           CancelToken token) noexcept {
   return StreamWriteAwaiter<Stream>(stream, payload, std::move(token));
@@ -297,7 +310,7 @@ inline StreamWriteAwaiter<Stream> WriteTo(Stream* stream, std::string_view paylo
 ///       if (!chunk) co_return Error(chunk.error());
 ///       handle(*chunk);
 ///     }
-template <class Stream>
+template <CallbackTransport Stream>
 class StreamReadAwaiter {
  public:
   explicit StreamReadAwaiter(Stream* stream) noexcept : stream_(stream) {}
@@ -375,13 +388,13 @@ class StreamReadAwaiter {
   detail::HookRegistration hook_;
 };
 
-template <class Stream>
+template <CallbackTransport Stream>
 inline StreamReadAwaiter<Stream> ReadFrom(Stream* stream) noexcept {
   return StreamReadAwaiter<Stream>(stream);
 }
 
 /// `co_await ReadFrom(tcp, token)` - same, with an explicit token.
-template <class Stream>
+template <CallbackTransport Stream>
 inline StreamReadAwaiter<Stream> ReadFrom(Stream* stream, CancelToken token) noexcept {
   return StreamReadAwaiter<Stream>(stream, std::move(token));
 }

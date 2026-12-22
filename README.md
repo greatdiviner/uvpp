@@ -75,6 +75,8 @@ if (rc < 0) { /* ... */ }
 | **`fec::LossEstimator`** / `fec::Policy` / `Recommend` | — | **自适应参数**：把实测丢包率变成 `(k, r)` 的**纯函数**决策（二项尾概率 + 迟滞），库不猜网络、不藏超时，闭环由应用显式完成 | 无约束 |
 | **`http::Connection`**（`-DUVPP_HTTP=ON`，默认开） | 无（纯 `Stream` 之上） | **HTTP/1.1 消息层**：报文头解析（字节预算 + 字段数上限 + 注入拒绝）与报文体分帧（Content-Length / chunked + trailer / close-delimited，按 RFC 9112 优先级），`keep_alive()` 由头部推导；`ReadBodyChunk`/`WriteBody` 流式收发，`ReadBody` 是带上限的便利；服务端与客户端共用同一个对象 | 协程内，loop 线程（一个连接不跨线程） |
 | **`ws::Connection`** + `ws::Accept` / `ws::Dial`（`-DUVPP_HTTP=ON`） | 无（自带 SHA-1 与 base64） | **WebSocket（RFC 6455）**：握手复用 `http::Connection`（`TakeBuffered()` 交接已读到的帧字节）；掩码方向、分片重组、控制帧（ping 自动 pong、pong 吸收）、关闭握手（回显对端状态码）、文本 UTF-8 校验全在层内；不协商扩展，RSV 位置位即协议错误 | 协程内，loop 线程 |
+| **`KcpConn`**（`-DUVPP_KCP=ON`，默认开） | vendored `ikcp`，无 libuv 原语 | **socket-free 的 ARQ**：`Send`/`Recv`/`Input`/`Update`/`Check` 全是对内存状态的调用，唯一出口是 `OutputFn`——所以它能在测试里跑虚拟链路（虚拟时钟 + 丢包模型），也能接在任何数据报通道上 | 无约束（不碰 loop，不碰 socket） |
+| **`KcpStream` / `KcpListener`** | `uv_udp_t` + `uv_timer_t` | **KCP 当传输用**：`KcpListener` 一个 socket 按 conv 分用会话，`KcpStream` 是 `Stream`（`Read`/`WriteV`/`Drain`/`Shutdown` 全可用；`Read` 单读者，第二个并发读者拿 `UV_EBUSY`），半关闭是 8 字节 FIN 数据报（每 200ms 重发，最多 20 次）；档位 `normal/fast/fast2/fast3/manual` 与 kcptun 同名同参 | 协程内，loop 线程 |
 | `ConnectTo` / `WriteTo` / `ReadFrom` / `ConnectPipe` / `Lookup` | `uv_connect` / `uv_write` / `uv_read` / `getaddrinfo` | **`co_await` 版 I/O**，失败以 `int` 错误码返回，不用异常 | 协程内，loop 线程 |
 
 设计取舍与参考实现缺陷逐条分析见 [docs/DESIGN.md](docs/DESIGN.md)。
@@ -633,6 +635,59 @@ auto session = co_await uvpp::ws::Dial(stream, handshake, {});
 - **WebSocket 不碰扩展**。`permessage-deflate` 需要压缩上下文在两条消息之间保持，那是状态机套状态机；需要压缩就把 `filter::MakeCompressor` 套在握手之后的传输上。控制帧在层内应答，应用只看数据消息与关闭——读循环只有一种形状。
 
 边界（有意不做）：不做 HTTP/2、HTTP/3（一个连接多路复用要另一套流控，`QUIC` 更是独立栈）；不做路由/中间件/cookie（应用策略，不是传输设施）；不做 `Expect: 100-continue` 的自动应答（`WriteContinue()` 交给应用决定要不要收这个体）；不内建 WebSocket 压缩扩展与 subprotocol 协商（`HandshakeOptions::subprotocol` 只负责在请求里声明）。
+
+## KCP 传输：`uvpp/kcp.h`、`uvpp/kcp_stream.h`
+
+KCP 是"用带宽换延迟"的可靠 ARQ：不做慢启动、不等 RTO 退避、不合并小包，因此在不丢包的长肥管道上不如 TCP，但在有丢包、有抖动、包又小的链路上（节点控制、信令、心跳）明显更快。uvpp 直接 vendor 了 `skywind3000/kcp`（MIT，出处与补丁见 `third_party/kcp/README.md`），在它上面做两层：
+
+```cpp
+// 一层：socket-free 的 ARQ，自己不碰任何 fd
+auto conn = uvpp::KcpConn::Create(uvpp::KcpConfig::Preset(uvpp::KcpMode::kFast2),
+                                  [](std::span<const std::uint8_t> datagram) {
+                                    socket->Send(datagram);   // 唯一出口
+                                  },
+                                  &error);
+conn->Send(payload);        // 入 ARQ 队列，返回真正被接受的字节数（背压）
+conn->Input(received);      // 收到的数据报
+conn->Update(now_ms);       // 驱动重传与 ACK
+
+// 二层：KCP 当传输用，形状和 Tcp/Pipe 一样
+auto listener = uvpp::KcpListener::Listen(loop, uvpp::Endpoint::AnyIpv4(9000),
+                                          uvpp::KcpConfig::Preset(uvpp::KcpMode::kFast2));
+for (;;) {
+  auto session = co_await listener->Accept();          // std::shared_ptr<Stream>
+  UVPP_GO(loop, Echo(std::move(*session)));            // Echo 里 ReadFrom/WriteTo 照旧
+}
+```
+
+### 档位：kcptun 的四个名字，一套参数
+
+| mode | nodelay | interval | fast_resend | no_congestion_control | 适用 |
+| --- | --- | --- | --- | --- | --- |
+| `kNormal` | 0 | 40 ms | 2 | 是 | 大流量、愿意用带宽换稳定 |
+| `kFast` | 0 | 30 ms | 2 | 是 | 默认值 |
+| `kFast2` | 1 | 20 ms | 2 | 是 | 信令、控制面：延迟优先 |
+| `kFast3` | 1 | 10 ms | 2 | 是 | 内网 / 短 RTT，10ms 的 tick 才有意义 |
+| `kManual` | 自定义 | 自定义 | 自定义 | 自定义 | 自己算过链路再填 |
+
+名字和 kcptun 的 `-mode` 一一对应，因为运维说的是"我们跑 fast2"，不是"我们跑 nodelay=1,interval=20"。`nodelay=1` 的含义是：ACK 不延迟、RTO 不退避、最小 RTO 降到 30ms；`fast_resend=2` 的含义是：后面有两个段被 ACK 了就立刻重传，不等超时。这两条合起来就是"激进重传"——它让 KCP 在丢包链路上很快，也让它在共享链路上很没礼貌。
+
+### 六个决定
+
+- **ARQ 不持有 socket**。`KcpConn` 只有一个 `OutputFn`。这样它能在用例里跑"虚拟时钟 + 丢包 + 重排"的链路模型（`test_kcp.cc` 的 `SimulatedLink`，6 秒虚拟时间验 `dead_link`），也能接在 TCP、WebRTC DataChannel、共享内存队列上，而不只是 UDP。
+- **一个 socket 分用所有会话**。`KcpListener` 只 bind 一个 `Udp`，用数据报头里的 conv 找会话。这既是服务端该有的样子（端口只占一个），也顺手解决 NAT：客户端换端口后，只要 conv 不变，会话继续。
+- **conv 由 dialer 随机生成**。`KcpConfig::conv` 是服务端的分用键，客户端照抄配置就会所有会话撞在同一个 conv 上。所以 `KcpStream::Dial` 忽略它、每次取随机值；只有 `Adopt`/`Listen` 用得到这个字段。
+- **FIN 是 8 字节的独立数据报**，不是"KCP 里的一个特殊段"。第一版用了 24 字节 + `cmd=0x52`，结果和 ikcp 的 `IKCP_CMD_ACK`（82 = 0x52）撞车：一个只有 ACK 的数据报正好 24 字节，被对面当成 FIN，连接提前 EOF。8 字节（conv + `"uvpp"`）短于任何合法 ikcp 数据报（≥ 24 字节），永不误判；UDP 会丢包，所以它每 200ms 重发一次，最多 20 次，收到对端 FIN 也照发不误——两个方向是独立的。
+- **`retransmits` 是累计计数**。ikcp 只暴露"当前 snd_buf 里每段重传了几次"，段被 ACK 后就从 snd_buf 消失、数字归零。uvpp 在每次 `Update()` 前后各采一次样，只累加正增量，于是 `Stats().retransmits` 是"这个会话一共重传了多少次"——指标该有的语义。
+- **`Send` 一次最多 127 个段**。`ikcp_send()` 有 `count >= IKCP_WND_RCV(128)` 就返回 -2 的硬上限，200KB 一次写进去直接被拒。`KcpConn::Send` 把单次入队量夹到 127 段，超出的部分靠背压（返回值 = 实际接收字节数）交给调用方重试。
+
+### 线格式：改了实现，没改字节
+
+`third_party/kcp/ikcp.c` 打了 patch 0001：`ikcp_encode16u/decode16u/encode32u/decode32u` 四个函数改成调用 `uvpp/detail/endian.h` 的 `memcpy` + 显式小端实现。上游是 `*(IUINT32*)p = l`（未对齐即 UB，靠 `IWORDS_BIG_ENDIAN || IWORDS_MUST_ALIGN` 这种"猜 CPU"的宏来躲），uvpp 的版本没有对齐与别名问题，且把 KCP 头的布局收敛到全库唯一一处。**线上 24 字节头一个 bit 都没变**，仍然和 stock ikcp / kcptun 互通。
+
+### 线程模型与关闭
+
+一个 `KcpStream`/`KcpListener` 归属一个 loop：`Send` 走 ARQ 队列、`Tick` 是 loop 上的 `Timer`（间隔 = `interval_ms`，最小 10ms）。`Shutdown()` 先 `Drain(0)` 把队列写完，再发 FIN，然后等对端的 FIN 变成 `UV_EOF`。`Close()` 不会丢你已经写进去的字节：队列非空时它进入**有界 linger**（读者拿 `UV_EOF`、写者 `UV_EPIPE`、tick 继续推 ARQ，`Waitsnd() == 0` 之后发 FIN 并重发 3 次才拆 socket），上限由 `SetLingerTimeout()`（默认 5s）封死；队列为空则立即关闭。硬关是 `Abort()`（listener 关停与超时路径用它）。空闲回收用 `SetIdleTimeout()`，默认关。
 
 ## 组播与接口枚举：`uvpp/interface.h`
 

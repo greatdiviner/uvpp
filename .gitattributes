@@ -1,6 +1,11 @@
 # Lines are LF in the repository, whatever the platform.
 * text=auto eol=lf
 
+# Vendored sources keep their bytes, byte for byte: third_party/kcp/README.md
+# quotes their sha256, and those hashes are the reason the directory can be
+# re-verified. Re-encoding them (CRLF <-> LF) would silently break that.
+third_party/** -text
+
 *.bat text eol=crlf
 *.cmd text eol=crlf
 *.ps1 text eol=crlf

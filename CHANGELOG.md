@@ -2,6 +2,41 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.19.0
+
+KCP：一个 socket-free 的 ARQ，加上一层把它变成 `Stream` 的胶合。**无破坏性变化**；vendor 了 `skywind3000/kcp`（MIT）并打了一个补丁。新组件默认开启，`-DUVPP_KCP=OFF` 可以完全关掉（不编 `ikcp.c`、不定义 `UVPP_HAS_KCP`、不进安装导出）。
+
+### 新增：`uvpp/kcp.h` —— `KcpConn`
+
+`Send`/`Recv`/`PeekSize`/`Input`/`Update`/`Check`/`Waitsnd`/`Stats`/`ApplyMode`/`SetStreamMode`，加上 `KcpConfig`（`Preset(KcpMode)` 给出 kcptun 的 normal/fast/fast2/fast3 四档）、`KcpStats`（23 个字段，含 `retransmits`/`waitsnd`/`rto_ms`/`dead`）。`KcpConn` 不持有 socket：构造时只给一个 `OutputFn`，所有出站数据报从这里离开。这让它可以跑在虚拟链路上（用例里是"虚拟时钟 + 丢包 + 重排"），也可以挂在 UDP 之外的数据报通道上。
+
+### 新增：`uvpp/kcp_stream.h` —— `KcpStream` / `KcpListener`
+
+`KcpListener::Listen(loop, local, config)` 一个 `Udp` + 一个 `Timer`，按数据报里的 conv 分用会话；`KcpStream::Dial(loop, remote, config)` 同步返回（不是 `Task`，因为 bind/connect 都是即时的），`Adopt()` 接管 listener 的会话。两者都实现 `Stream`/`Listener`，所以 `ReadFrom`/`WriteTo`/`Drain`/`Shutdown`/`Serve`/`GracefulStop` 一行不改就能用。`Stream` 基类顺带补了 `ReadFrom(Stream*)`/`WriteTo(Stream*, ...)` 重载：`Accept()` 返回的是 `shared_ptr<Stream>`，没有这两个重载，多态代码拿不到 `co_await` 的写法（模板版需要具体类型的 `ReadStart`/`Write`，用概念 `CallbackTransport` 把两者隔开了）。
+
+### 新增：`uvpp/detail/endian.h` 与 `third_party/kcp/`
+
+`uvpp_load_le16/32/64`、`uvpp_store_le16/32/64`、`uvpp_load_be16/32`、`uvpp_store_be16/32`（C 兼容的 `static inline`，`memcpy` 实现，无对齐/别名 UB）。vendored ikcp 打 patch 0001：四个 wire codec 函数改用它们，线上格式不变、与 stock ikcp / kcptun 互通，但把 KCP 头的布局收敛到全库唯一一处。出处、日期、hash 与补丁说明见 `third_party/kcp/README.md`。
+
+### 十一个被用例和探针抓出来的 bug
+
+1. **FIN 和 ACK 撞命令码**。第一版 FIN 是 24 字节、`cmd=0x52`，而 ikcp 的 `IKCP_CMD_ACK` 正好是 82=0x52：只有 ACK 的数据报恰好 24 字节，于是所有 ACK 都被当成 FIN，200KB 回环在第一个 ACK 就 EOF。改成 8 字节（conv + `"uvpp"`）：任何合法 ikcp 数据报都 ≥ 24 字节，永不误判。
+2. **FIN 只发一次**。loopback 高负载下 UDP 会丢，单个 FIN 丢了对面就挂到 `dead_link`。改成每 200ms 重发、最多 20 次。
+3. **`SendFin` 被 `fin_received` 挡住**。对端先半关闭时 `fin_received` 已经是 true，我们自己的 FIN 永远不发，对端的 `Read` 永远等不到 EOF——两个方向是独立的，这个门必须去掉。这是 200KB echo 用例最后卡住的原因。
+4. **`Stats().retransmits` 被当成瞬时值**。遍历 snd_buf 累加 `xmit-1`，段被 ACK 后离开 snd_buf、计数归零，用例断言"发生过重传"必然失败。改成在 `Update()` 前后各采样一次、只累加正增量。
+5. **未 bind 的 `uv_udp_t` 上 `SetOptions` 返回 -9**（libuv 惰性建 fd，`UV_EBADF`）。`Listen` 改为先 bind 再设选项，并把 `reuse_address/reuse_port` 转成 `Bind()` 的 flags。
+6. **已 connect 的 UDP 上调 `SendTo` 返回 `UV_EISCONN`**。加 `connected` 标志，出站走 `Send()`。
+7. **`ikcp_send` 的单次上限**是 `IKCP_WND_RCV = 128` 段（`ikcp.c` 里的 `const`，不在头文件），一次 `Send(200KB)` 被拒。`KcpConn::Send` 夹到 127 段/次，其余靠返回值背压。
+8. **listener 的会话被 conv 撞掉**。`Dial` 沿用 `KcpConfig::conv`，多个客户端拿到同一个 conv，服务端 demux 到一个会话上。`Dial` 改为总是随机 conv。
+9. **park 的等待者会第二次消失**。`WriteV`/`Drain`/`Read` 用 vector-of-ParkNode 记等待者，第二次挂起后节点从列表里凭空消失（打印确证 `readers=0`、`rx=128360` 无人取、coroutine 永不 resume）。`Read` 改成单读者槽（`Stream` 只有一个读者，槽位比列表诚实，唤醒就是一次 compare-and-reset）；`WriteV`/`Drain` 改成按 tick 轮询——KCP 只在 tick 上推进，等一个 tick 是零成本，而 `WaitClosed`/`Accept` 仍用列表（它们真的可以多人等）。
+
+10. **`KcpStream::loop()` 恒为 null**。构造函数先把 `socket` move 进 `impl_`，再用 `socket->loop()` 取 loop——此时形参已经是空指针，于是每个 dial 出来的流的 `loop()` 都返回 null。后果是 `UVPP_GO(stream->loop(), ...)` 把任务**静默丢弃**（`Spawn(nullptr, ...)` 只释放帧、不运行），而这正是头文件注释里推荐的用法。修法是 move 之前先取 loop；那个新加的"`loop()` 必须等于 dial 用的 loop"断言就是抓它的用例。
+11. **`Close()` 丢掉发送队列**。这是最后抓到、也最危险的一个：`Close()` 发完 FIN 立刻关 socket，而 `Write()` 只保证"交给 ARQ"，不保证"已送达"——所以 `写 200KB → Close()` 在 loopback 上只到 107016 字节，剩下的被 FIN 截断，且没有任何错误返回（`Shutdown()` 才是排空的那个，但没人会想到必须先用它）。现在 `Close()` 是**优雅关闭**：队列非空则进入 lingering 状态——停止读（读者拿 `UV_EOF`）、拒绝写（`UV_EPIPE`）、保留 tick 继续推进 ARQ，等 `Waitsnd() == 0` 再发 FIN，FIN 重发 3 次后拆 socket；整个过程由 `SetLingerTimeout`（默认 5s）封顶，对端消失（`dead_link`）或超时立即收尾。队列为空的关闭（绝大多数用例和空闲会话）行为不变，仍然是立即拆。配套加了 `Abort()`（硬关，丢弃队列，listener 关闭与超时路径用）、`IsClosing()`，listener 的 `Reap()`/`SessionCount()` 不再把 lingering 会话当成已死会话丢掉（否则它们拿不到 ACK）。lingering 期间会话自持一份 `shared_ptr`，所以 `~Loop` 也要能收掉它：`Loop` 原有的 `detail::LoopChild` 关机链（DNS resolver 用的那个）现在有 `detail::AttachLoopChild`/`DetachLoopChild` 两个适配器，lingering 会话挂在它上面，在协程销毁与句柄关闭之前干净收尾——ASan 的 leak 检查就是在 echo 用例上发现这一步缺失的。
+
+### 示例与测试
+
+新增 `examples/kcp_echo.cc`：listener 用 fast2 档位 echo，客户端依次发 15B / 4KB / 96KB 并读回，打印 `rtt/retransmits/waitsnd`，然后 `Shutdown()` 等到对端 FIN 变 EOF。新增 `tests/test_kcp.cc`（12 例：虚拟链路上的投递、重排、丢包恢复、`dead_link`、背压、stream/message 两种模式、`ApplyMode` 热切换）与 `tests/test_kcp_stream.cc`（6 例：真 loopback UDP 上的 echo、半关闭变 EOF、每 peer 一个会话、parked read 可取消、第二个并发 `Read` 拿 `UV_EBUSY` 且 `loop()` 是 dial 用的那个、`写满 200KB 直接 Close()` 不截断）。用例数 317 → **335**，示例 27 → 28。
+
 ## 3.18.0
 
 四块"零依赖、纯计算、可完全单测"的基础设施：时钟、编码与校验和、链路质量观测、令牌桶限速。**无破坏性变化**，只在 `uvpp/` 里新增四个头文件与一个示例。

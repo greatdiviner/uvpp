@@ -24,6 +24,8 @@
 #include <uvpp/http.h>
 #include <uvpp/websocket.h>
 #include <uvpp/filter.h>
+#include <uvpp/kcp.h>
+#include <uvpp/kcp_stream.h>
 #include <uvpp/phases.h>
 #include <uvpp/pipe.h>
 #include <uvpp/poll.h>

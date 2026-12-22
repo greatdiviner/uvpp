@@ -317,4 +317,36 @@ class UVPP_API PipeListener final : public Listener {
   std::shared_ptr<Channel<std::shared_ptr<Pipe>>> queue_;
 };
 
+// --- polymorphic I/O ----------------------------------------------------------
+//
+// `ReadFrom`/`WriteTo` in `coro_io.h` are templates over the concrete transport
+// (they need `ReadStart`/`ReadStop`). Code that holds a `std::shared_ptr<Stream>` -
+// what `Listener::Accept()` returns, what a session map or a filter chain stores -
+// uses these overloads instead: `Read()`/`WriteV()` are already coroutines, so the
+// spelling stays identical and the polymorphism is free.
+
+inline Task<Result<std::string>> ReadFrom(Stream* stream) { return stream->Read(); }
+
+inline Task<Result<std::string>> ReadFrom(Stream* stream, CancelToken token) {
+  return stream->Read(std::move(token));
+}
+
+inline Task<Result<void>> WriteTo(Stream* stream, std::string_view payload) {
+  const std::string_view parts[] = {payload};
+  auto written = co_await stream->WriteV(parts);
+  if (!written) {
+    co_return Error(written.error());
+  }
+  co_return Result<void>{};
+}
+
+inline Task<Result<void>> WriteTo(Stream* stream, std::string_view payload, CancelToken token) {
+  const std::string_view parts[] = {payload};
+  auto written = co_await stream->WriteV(parts, std::move(token));
+  if (!written) {
+    co_return Error(written.error());
+  }
+  co_return Result<void>{};
+}
+
 }  // namespace uvpp
