@@ -1419,7 +1419,7 @@ FIN 还要重发：UDP 不保证送达，loopback 在高负载下也会丢。`fi
 
 ### 17.24.3 为什么沿用 kcptun 的档位名
 
-因为运维的词汇表里已经有这些名字。`nodelay`/`interval`/`fast_resend`/`nc` 四个数字的组合有几十种，每一种在某个场景下都"有道理"，结果就是每个项目自己拍一套、互相不兼容。kcptun 的 `normal/fast/fast2/fast3` 是事实标准：`fast2` 意味着 `nodelay=1, interval=20ms, resend=2`，`fast3` 是 `interval=10ms`。uvpp 直接继承这套名字与数值（`KcpConfig::Preset`），只在 `kManual` 时读用户字段。四个档位全部默认 `no_congestion_control = true`——这不是疏忽，KCP 在丢包链路上胜过 TCP 的原因就是它不把丢包当拥塞。
+因为运维的词汇表里已经有这些名字。`nodelay`/`interval`/`fast_resend`/`nc` 四个数字的组合有几十种，每一种在某个场景下都"有道理"，结果就是每个项目自己拍一套、互相不兼容。kcptun 的 `normal/fast/fast2/fast3` 是事实标准：`fast2` 意味着 `nodelay=1, interval=20ms, resend=2`，`fast3` 是 `interval=10ms`。uvpp 直接继承这套名字与数值（`KcpOptions::Preset`，`KcpConfig` 是它的旧别名），只在 `kManual` 时读用户字段。四个档位全部默认 `no_congestion_control = true`——这不是疏忽，KCP 在丢包链路上胜过 TCP 的原因就是它不把丢包当拥塞。
 
 `nodelay` 的具体含义值得写下来，因为名字很误导：它不等于"不发 ACK 延迟"这么简单，而是三件事一起发生——ACK 立即发、RTO 不退避（不翻倍）、最小 RTO 降到 30ms。再加上 `fast_resend=2`（两个后续段被 ACK 就重传，不等超时），这才是"激进重传"的完整含义。
 
@@ -1509,6 +1509,57 @@ GCC 11.4 对 `co_await` 完整表达式里创建的**聚合初始化临时量**�
 - **默认实参也算调用点**：`const HandshakeOptions& handshake = {}` 里的 `{}` 会在**调用者**的帧里物化一个聚合临时量，写进 `co_await` 就掉进同一个坑（`examples/http_client.cc` 实测 `free(): invalid pointer`，ASan 栈顶落在 `~HandshakeOptions`）。所以公开 API 不再给 owning 聚合体做默认实参，改为少参数重载：`ws::DialUrl(loop, url)` 在函数体内部构造 `HandshakeOptions`/`Options`（函数体内不是 `co_await` 完整表达式，安全），另一个重载要求显式传 `handshake`。判定标准很简单——**只要类型的析构会释放内存，就不能在调用点凭空造**。
 
 同一族问题还有一条：**协程参数按值传递后又被 move/copy 进别的协程**，GCC 11 会把参数副本析构两次（`docs/DESIGN.md` §16.12 是同一族的早期形态）。规范是"协程参数只收指针/`shared_ptr`，owning 数据放进堆对象"。
+
+## 17.28 入口点契约：一个库只该有一种"拿到 client / server"的形状
+
+把所有层的入口点并排写出来，接缝立刻显形（3.20.0 之前）：
+
+| 想要 | 3.20.0 之前 | 问题 |
+| --- | --- | --- |
+| TCP 服务端 | `TcpListener::Listen(local, backlog)` | loop 取自 `Loop::Current()`，在别的线程调用直接 `UV_EBADF` |
+| 管道服务端 | `PipeListener::Listen(name, backlog)` | 同上 |
+| KCP 服务端 | `KcpListener::Listen(loop, local, config, socket_options, backlog)` | loop 显式，但尾巴是裸 `size_t` |
+| HTTP 服务端 | `http::Server::Listen(loop, local, ServerOptions)` | 已是 `Result` |
+| HTTP 客户端 | `http::Client::Create(loop, ClientOptions, int* error)` | 唯一用 `int*` 出参的"客户端入口" |
+| WS 客户端 | `ws::DialUrl(loop, url, handshake, tls, options, token)` | 已是 `Result` |
+
+六个入口，三种"怎么报错"、两种"loop 从哪来"。这不是风格问题：调用方为了写一段"起服务"的代码，得对每个传输记住不同的签名，写错了也只是编译错误以外的运行期 `EBADF`。
+
+**契约**（`tests/test_api_surface.cc` 钉住，防止回退）：
+
+1. **动词**：客户端 `Dial`（要等 → `Task<Result<...>>`，构造即同步 → `Result<...>`），服务端 `Listen`，accept `co_await listener->Accept(token)`，优雅停 `GracefulStop`/`Shutdown(grace)`。`Connect`/`Bind` 是 libuv 保真层的原动词，只在 `Tcp`/`Udp`/`Pipe` 这类句柄包装上出现。
+2. **参数顺序**：`(loop, 目标, 自己的 Options, 通用 ListenOptions, CancelToken)`。loop 永远是显式第一个参数——它决定句柄属于哪个线程，让 API 去猜 `Loop::Current()` 只会把跨线程误用推迟到运行期。
+3. **报错**：入口点返回 `Result<T>`，不返回 `int* error`、不抛异常。`Result` 里带的是 libuv 错误码（`UV_EINVAL` 之类），与 `StrError` 配合。低层工厂 `Tcp::Create(loop, int* error)`、`TlsStream::Create(..., int* error)` 保留 `int*` 形态：它们是"给 libuv 句柄套一层壳"，与 libuv 的调用风格一致，且不承担"这层是面向用户的入口"的责任。
+4. **命名**：旋钮结构体一律 `XxxOptions`（`ClientOptions`/`ServerOptions`/`KcpOptions`/`TlsOptions`/`SocketOptions`/`ListenOptions`/`CompressionOptions`/`DeflateOptions`/`ResolveOptions`），默认值写在结构体里，入口点只接一个 `const XxxOptions& = {}`。`KcpConfig` 是 3.21.0 之前的名字，保留为 `using KcpConfig = KcpOptions;`，不是第二套类型。
+5. **`nullptr` 不是"随便挑一个 loop"**：`Listen(nullptr, ...)`、`Client::Create(nullptr)` 一律 `UV_EINVAL`。
+
+由此带来的两个具体改动：
+
+- `TcpListener::Listen(loop, local, ListenOptions)` 与 `PipeListener::Listen(loop, name, ListenOptions)` 成为规范形式；旧的 `(local, backlog)` 保留，内部转发到新形式，`Loop::Current()` 为空时仍然是 `UV_EBADF`（语义不变，只是不再是唯一的路）。
+- `http::Client::Create` 从 `shared_ptr + int*` 改成 `Result<shared_ptr<Client>>`。这一条是破坏性变化，改在 3.21.0 并写进 CHANGELOG：客户端入口不该是全库唯一一个用出参报错的地方。
+
+### 类型后缀就是层号：为什么不统一成 `XxxClient` / `XxxServer` / `XxxStream`
+
+"每个传输都叫 `XxxClient` / `XxxServer`"看起来很整齐，但那会把三种语义完全不同的东西压成同一个词。uvpp 的规则是**后缀说明它承担的责任**，而不是说明它属于哪个传输：
+
+| 后缀 | 语义 | 判据（能做什么 / 不做什么） | 现有类型 |
+| --- | --- | --- | --- |
+| 无后缀 | libuv 句柄的 1:1 包装 | 名字与 `uv_*` 类型一一对应；同步动词 + 回调 | `Tcp`、`Udp`、`Pipe`、`Timer`、`Poll`、`Signal`、`Process`、`Fs`、`Work` |
+| `Stream` | **一条已建立的连接** | 只有 `Read`/`WriteV`/`WriteShared`/`Drain`/`Shutdown`/`WaitClosed`/`Close`；没有任何策略 | `TcpStream`、`PipeStream`、`KcpStream`、`TlsStream`、`StreamFilter`、`MockStream` |
+| `Listener` | **传输层 acceptor** | 唯一产出是 `Accept()` 返回 `Stream`；不持有会话、不懂协议、不做优雅停 | `TcpListener`、`PipeListener`、`KcpListener` |
+| `Client` / `Server` | **协议层端点**（在协议命名空间里） | 拥有策略：连接池/重定向/截止时间，或路由/keep-alive/会话/优雅停 | `http::Client`、`http::Server` |
+| `Connection` | 一次协议会话（两端同型） | 握手完成后不再区分发起方 | `http::Connection`、`ws::Connection` |
+
+四个具体的"不"：
+
+- **不叫 `TcpClient`**：`TcpStream` 是"已经连上的连接"。叫 `TcpClient` 会让人期待池、重连、重试——这些它没有，也不该有；需要那套的是 `Dialer`（DNS 缓存 + Happy Eyeballs 竞速）。
+- **不叫 `TcpServer`**：`TcpListener` 不持有会话、不懂协议、不做优雅停。会话管理与停机策略在 `service.h`（`Serve` + `SessionSet` + `GracefulStop`）。把它叫 Server，"为什么这个 Server 不会路由"就会变成 FAQ。
+- **不造 `ws::Client` / `ws::Server`**：WebSocket 没有独立的服务端对象——升级发生在 `http::Server::OnWebSocket` 里，101 之后两端都只是 `ws::Connection`。硬造 `ws::Server` 等于把 HTTP 那一半藏起来，硬造 `ws::Client` 则会与 `ws::DialUrl` 的"一次调用拿到连接"重复。
+- **`http::Client` 不能叫 `HttpConnection`**：那就丢了"池 + 重定向 + 截止时间"这一整层策略。
+
+唯一被记下的观察项：`KcpConn`（无 socket 的 ARQ 引擎）与 `KcpStream`（`Stream` 胶合层）的命名不提示层次，`KcpSession` 会更准。3.x 里改名的破坏面大于收益，先保留。
+
+`ListenOptions` 只装"每个监听 socket 都有"的东西（目前是 `backlog`，同时也是 accept 队列上限）；传输自己的旋钮（`KcpOptions`、`SocketOptions`）不进它，否则它会变成第二个"什么都往里塞"的垃圾场。
 
 ## 18. 明确不做的能力，以及为什么
 

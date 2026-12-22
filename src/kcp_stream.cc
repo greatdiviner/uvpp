@@ -420,7 +420,7 @@ struct KcpStream::Impl {
   }
 };
 
-KcpStream::KcpStream(std::shared_ptr<Udp> socket, Endpoint peer, const KcpConfig& config,
+KcpStream::KcpStream(std::shared_ptr<Udp> socket, Endpoint peer, const KcpOptions& config,
                      std::uint32_t conv, bool owns_socket)
     : impl_(new Impl) {
   impl_->owner = this;
@@ -434,7 +434,7 @@ KcpStream::KcpStream(std::shared_ptr<Udp> socket, Endpoint peer, const KcpConfig
   impl_->peer_known = impl_->peer.valid();
   impl_->last_activity = MonotonicNanos();
 
-  KcpConfig cfg = config;
+  KcpOptions cfg = config;
   cfg.conv = conv;
   int error = 0;
   impl_->conn = KcpConn::Create(cfg, &error);
@@ -449,7 +449,7 @@ KcpStream::KcpStream(std::shared_ptr<Udp> socket, Endpoint peer, const KcpConfig
 KcpStream::~KcpStream() = default;
 
 Result<std::shared_ptr<KcpStream>> KcpStream::Dial(Loop* loop, const Endpoint& remote,
-                                                   const KcpConfig& config,
+                                                   const KcpOptions& config,
                                                    const SocketOptions& options) {
   if (loop == nullptr || !remote.valid()) return Error(UV_EINVAL);
   int error = 0;
@@ -459,7 +459,7 @@ Result<std::shared_ptr<KcpStream>> KcpStream::Dial(Loop* loop, const Endpoint& r
   if (auto rc = socket->SetOptions(options); rc < 0) return Error(rc);
 
   // A demultiplexing listener keys its sessions by conv, so every client needs
-  // a fresh one - `KcpConfig::conv` is the server-side key, not the client's.
+  // a fresh one - `KcpOptions::conv` is the server-side key, not the client's.
   std::uint64_t raw = 0;
   if (RandomUInt64(&raw) < 0) raw = MonotonicNanos();
   std::uint32_t conv = static_cast<std::uint32_t>(raw);
@@ -498,7 +498,7 @@ Result<std::shared_ptr<KcpStream>> KcpStream::Dial(Loop* loop, const Endpoint& r
 }
 
 std::shared_ptr<KcpStream> KcpStream::Adopt(std::shared_ptr<Udp> socket, const Endpoint& peer,
-                                            const KcpConfig& config, std::uint32_t conv) {
+                                            const KcpOptions& config, std::uint32_t conv) {
   if (socket == nullptr) return nullptr;
   std::uint32_t id = conv;
   if (id == 0) {
@@ -726,7 +726,7 @@ struct KcpListener::Impl {
   Loop* loop = nullptr;
   std::shared_ptr<Udp> socket;
   Endpoint local;
-  KcpConfig config;
+  KcpOptions config;
   std::size_t backlog = 128;
   bool closed = false;
   std::unordered_map<std::uint32_t, std::shared_ptr<KcpStream>> sessions;
@@ -777,7 +777,7 @@ struct KcpListener::Impl {
   }
 };
 
-KcpListener::KcpListener(std::shared_ptr<Udp> socket, Endpoint local, const KcpConfig& config,
+KcpListener::KcpListener(std::shared_ptr<Udp> socket, Endpoint local, const KcpOptions& config,
                          std::size_t backlog)
     : impl_(new Impl) {
   impl_->socket = std::move(socket);
@@ -790,9 +790,10 @@ KcpListener::KcpListener(std::shared_ptr<Udp> socket, Endpoint local, const KcpC
 KcpListener::~KcpListener() = default;
 
 Result<std::shared_ptr<KcpListener>> KcpListener::Listen(Loop* loop, const Endpoint& local,
-                                                         const KcpConfig& config,
+                                                         const KcpOptions& config,
                                                          const SocketOptions& options,
-                                                         std::size_t backlog) {
+                                                         ListenOptions listen) {
+  const std::size_t backlog = listen.backlog > 0 ? static_cast<std::size_t>(listen.backlog) : 1;
   if (loop == nullptr || !local.valid()) return Error(UV_EINVAL);
   int error = 0;
   auto socket = Udp::Create(loop, &error);

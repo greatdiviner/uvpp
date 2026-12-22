@@ -175,6 +175,18 @@ class UVPP_API Stream {
   std::size_t write_high_watermark_ = kDefaultWriteHighWatermark;
 };
 
+/// The tuning knobs every listening socket has, wherever the transport comes from.
+///
+/// It exists so that `TcpListener::Listen`, `PipeListener::Listen` and
+/// `KcpListener::Listen` take the same tail: `(loop, target, own-options,
+/// ListenOptions)`. A bare `int backlog` at the end of one of them and not the
+/// other is exactly the kind of drift that makes a library feel arbitrary.
+struct ListenOptions {
+  /// Also caps the accept queue: beyond it a new connection is closed at once
+  /// instead of being queued (a full queue must push back).
+  int backlog = 128;
+};
+
 /// The accepting half: "give me the next connection, whatever the transport is".
 class UVPP_API Listener {
  public:
@@ -238,9 +250,14 @@ class UVPP_API TcpStream final : public Stream {
 ///     }
 class UVPP_API TcpListener final : public Listener {
  public:
-  /// Creates, binds and starts queueing accepts. |backlog| also caps the accept
-  /// queue: beyond it, a new connection is closed immediately instead of being
-  /// queued (a full queue must push back).
+  /// Creates, binds and starts queueing accepts on |loop|.
+  ///
+  /// Explicit `loop` is the canonical form - same parameter order as
+  /// `KcpListener::Listen` and `http::Server::Listen` - and it is the only form
+  /// that works from a thread that is not the loop thread.
+  static Result<std::shared_ptr<TcpListener>> Listen(Loop* loop, const Endpoint& local,
+                                                     ListenOptions options = {});
+  /// Same, on `Loop::Current()`; `UV_EBADF` when called off a loop thread.
   static Result<std::shared_ptr<TcpListener>> Listen(const Endpoint& local, int backlog = 128);
   /// Wraps a `Tcp` that is already bound and listening in queue mode.
   static std::shared_ptr<TcpListener> Create(std::shared_ptr<Tcp> server);
@@ -299,8 +316,12 @@ class UVPP_API PipeStream final : public Stream {
 /// fails every parked `Accept()` with `UV_EOF`.
 class UVPP_API PipeListener final : public Listener {
  public:
-  /// Creates, binds and starts listening. A Unix socket file that already exists
-  /// makes `Bind()` fail with `UV_EADDRINUSE`; pass a fresh name (or unlink it).
+  /// Creates, binds and starts listening on |loop|. A Unix socket file that
+  /// already exists makes `Bind()` fail with `UV_EADDRINUSE`; pass a fresh name
+  /// (or unlink it).
+  static Result<std::shared_ptr<PipeListener>> Listen(Loop* loop, const std::string& name,
+                                                      ListenOptions options = {});
+  /// Same, on `Loop::Current()`; `UV_EBADF` when called off a loop thread.
   static Result<std::shared_ptr<PipeListener>> Listen(const std::string& name, int backlog = 128);
 
   Pipe* handle() const noexcept { return server_.get(); }

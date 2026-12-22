@@ -50,20 +50,17 @@ Client::Client(Loop* loop, ClientOptions options) : loop_(loop), options_(std::m
 
 Client::~Client() = default;
 
-std::shared_ptr<Client> Client::Create(Loop* loop, ClientOptions options, int* error) {
+Result<std::shared_ptr<Client>> Client::Create(Loop* loop, ClientOptions options) {
   if (loop == nullptr) {
-    if (error != nullptr) *error = UV_EINVAL;
-    return nullptr;
+    return Error(UV_EINVAL);
   }
   std::shared_ptr<Client> client(new Client(loop, std::move(options)));
   int rc = 0;
   client->dialer_ = Dialer::Create(nullptr, &rc);
   if (!client->dialer_) {
-    if (error != nullptr) *error = rc != 0 ? rc : UV_ENOMEM;
-    return nullptr;
+    return Error(rc != 0 ? rc : UV_ENOMEM);
   }
   client->dialer_->SetOptions(client->options_.dial);
-  if (error != nullptr) *error = 0;
   return client;
 }
 

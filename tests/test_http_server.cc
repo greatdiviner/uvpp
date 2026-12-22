@@ -310,10 +310,10 @@ UVPP_TEST(http_server, routing_keep_alive_and_error_shapes) {
 
   ClientOptions options;
   options.request_timeout = 5s;
-  int error = 0;
-  std::shared_ptr<Client> client = Client::Create(thread.loop(), options, &error);
+  uvpp::Result<std::shared_ptr<Client>> created = Client::Create(thread.loop(), options);
+  CHECK_TRUE(created);
+  std::shared_ptr<Client> client = created ? *created : nullptr;
   CHECK_TRUE(client != nullptr);
-  CHECK_EQ(error, 0);
 
   Outcome out;
   UVPP_GO(thread.loop(), ScenarioRouting(client.get(), port, &out));
@@ -354,8 +354,9 @@ UVPP_TEST(http_server, redirects_are_followed_and_loops_are_capped) {
 
   ClientOptions options;
   options.max_redirects = 3;
-  int error = 0;
-  std::shared_ptr<Client> client = Client::Create(thread.loop(), options, &error);
+  uvpp::Result<std::shared_ptr<Client>> created = Client::Create(thread.loop(), options);
+  CHECK_TRUE(created);
+  std::shared_ptr<Client> client = created ? *created : nullptr;
   CHECK_TRUE(client != nullptr);
 
   Outcome out;
@@ -392,8 +393,9 @@ UVPP_TEST(http_server, head_has_headers_but_no_body_and_streaming_works) {
   });
   CHECK_TRUE(server != nullptr);
 
-  int error = 0;
-  std::shared_ptr<Client> client = Client::Create(thread.loop(), ClientOptions{}, &error);
+  uvpp::Result<std::shared_ptr<Client>> created = Client::Create(thread.loop(), ClientOptions{});
+  CHECK_TRUE(created);
+  std::shared_ptr<Client> client = created ? *created : nullptr;
   CHECK_TRUE(client != nullptr);
 
   Outcome out;
@@ -428,8 +430,9 @@ UVPP_TEST(http_server, a_handler_that_never_responds_becomes_a_500) {
   });
   CHECK_TRUE(server != nullptr);
 
-  int error = 0;
-  std::shared_ptr<Client> client = Client::Create(thread.loop(), ClientOptions{}, &error);
+  uvpp::Result<std::shared_ptr<Client>> created = Client::Create(thread.loop(), ClientOptions{});
+  CHECK_TRUE(created);
+  std::shared_ptr<Client> client = created ? *created : nullptr;
   CHECK_TRUE(client != nullptr);
 
   Outcome out;
@@ -496,8 +499,9 @@ UVPP_TEST(http_server, https_round_trip_verifies_the_certificate) {
   ClientOptions client_options;
   client_options.tls_context = uvpp_test::ClientTlsContext();
   CHECK_TRUE(client_options.tls_context != nullptr);
-  int error = 0;
-  std::shared_ptr<Client> client = Client::Create(thread.loop(), client_options, &error);
+  uvpp::Result<std::shared_ptr<Client>> created = Client::Create(thread.loop(), client_options);
+  CHECK_TRUE(created);
+  std::shared_ptr<Client> client = created ? *created : nullptr;
   CHECK_TRUE(client != nullptr);
 
   Outcome out;

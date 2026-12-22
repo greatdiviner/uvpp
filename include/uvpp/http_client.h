@@ -120,8 +120,10 @@ struct ClientResponse {
 class UVPP_API Client {
  public:
   /// `loop` is required: the client keeps a dialer and a pool on it.
-  static std::shared_ptr<Client> Create(Loop* loop, ClientOptions options = {},
-                                        int* error = nullptr);
+  /// Same shape as every other client entry point (`ws::Dial`, `KcpStream::Dial`,
+  /// `TcpListener::Listen`): `Result` carrying the error code, no `int*` out
+  /// parameter, no exceptions (docs/DESIGN.md, "Entry-point contract").
+  static Result<std::shared_ptr<Client>> Create(Loop* loop, ClientOptions options = {});
 
   Client(const Client&) = delete;
   Client& operator=(const Client&) = delete;

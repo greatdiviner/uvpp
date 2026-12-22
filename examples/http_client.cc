@@ -95,14 +95,14 @@ Task<void> Demo(std::atomic<int>* failures) {
   ClientOptions client_options;
   client_options.user_agent = "uvpp-example/1.0";
   client_options.request_timeout = 5s;
-  int error = 0;
-  std::shared_ptr<Client> client = Client::Create(loop, client_options, &error);
-  if (!client) {
-    std::fprintf(stderr, "client: %s\n", uvpp::StrError(error).c_str());
+  uvpp::Result<std::shared_ptr<Client>> created = Client::Create(loop, client_options);
+  if (!created) {
+    std::fprintf(stderr, "client: %s\n", uvpp::StrError(created.error()).c_str());
     failures->fetch_add(1);
     loop->Stop();
     co_return;
   }
+  std::shared_ptr<Client> client = std::move(*created);
 
   auto report = [failures](const char* label, const uvpp::http::ClientResponse& response) {
     std::printf("  %-18s %d  %zu bytes  redirects=%d pooled=%s\n", label, response.head.status,

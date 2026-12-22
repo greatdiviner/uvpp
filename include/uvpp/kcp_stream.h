@@ -35,7 +35,7 @@ namespace uvpp {
 /// Client:
 ///
 ///     auto dialed = KcpStream::Dial(loop, Endpoint::Parse("1.2.3.4:9000"),
-///                                   KcpConfig::Preset(KcpMode::kFast2));
+///                                   KcpOptions::Preset(KcpMode::kFast2));
 ///     if (!dialed) co_return Error(dialed.error());   // Dial is synchronous:
 ///     std::shared_ptr<KcpStream> stream = *dialed;    // bind/connect are instant
 ///     co_await stream->WriteV(parts);
@@ -61,18 +61,18 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
   /// Creates its own `Udp` and connects it to |remote|. The socket is closed by
   /// `Close()`.
   ///
-  /// `KcpConfig::conv` is ignored here: a `KcpListener` keys its sessions by
+  /// `KcpOptions::conv` is ignored here: a `KcpListener` keys its sessions by
   /// conv, so a dialer must use a fresh one per connection (it picks a random
   /// value). Only `KcpListener`/`Adopt` care about the field.
   static Result<std::shared_ptr<KcpStream>> Dial(Loop* loop, const Endpoint& remote,
-                                                 const KcpConfig& config = {},
+                                                 const KcpOptions& config = {},
                                                  const SocketOptions& options = {});
 
   /// Server-side session over a listener's socket. The socket is *lent*: its
   /// lifetime stays with whoever passed it (`KcpListener`), and `Close()` on the
   /// session never closes it.
   static std::shared_ptr<KcpStream> Adopt(std::shared_ptr<Udp> socket, const Endpoint& peer,
-                                          const KcpConfig& config, std::uint32_t conv = 0);
+                                          const KcpOptions& config, std::uint32_t conv = 0);
 
   ~KcpStream() override;
 
@@ -134,7 +134,7 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
   static constexpr std::size_t kHeaderSize = 24;
 
  private:
-  KcpStream(std::shared_ptr<Udp> socket, Endpoint peer, const KcpConfig& config,
+  KcpStream(std::shared_ptr<Udp> socket, Endpoint peer, const KcpOptions& config,
             std::uint32_t conv, bool owns_socket);
 
   struct Impl;
@@ -144,7 +144,7 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
 /// A KCP server: one socket, one session per peer, demultiplexed by `conv`.
 ///
 ///     auto listener = co_await KcpListener::Listen(loop, Endpoint::AnyIpv4(9000),
-///                                                 KcpConfig::Preset(KcpMode::kFast));
+///                                                 KcpOptions::Preset(KcpMode::kFast));
 ///     for (;;) {
 ///       auto conn = co_await listener->Accept();
 ///       if (!conn) break;
@@ -153,10 +153,12 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
 class UVPP_API KcpListener final : public Listener,
                                    public std::enable_shared_from_this<KcpListener> {
  public:
+  /// Same tail as every other listener: `(loop, local, own-options,
+  /// socket-options, ListenOptions)`.
   static Result<std::shared_ptr<KcpListener>> Listen(Loop* loop, const Endpoint& local,
-                                                     const KcpConfig& config = {},
+                                                     const KcpOptions& config = {},
                                                      const SocketOptions& options = {},
-                                                     std::size_t backlog = 128);
+                                                     ListenOptions listen = {});
 
   ~KcpListener() override;
 
@@ -174,7 +176,7 @@ class UVPP_API KcpListener final : public Listener,
   void SetIdleTimeout(std::chrono::milliseconds timeout) noexcept;
 
  private:
-  KcpListener(std::shared_ptr<Udp> socket, Endpoint local, const KcpConfig& config,
+  KcpListener(std::shared_ptr<Udp> socket, Endpoint local, const KcpOptions& config,
               std::size_t backlog);
 
   struct Impl;

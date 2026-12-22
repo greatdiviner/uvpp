@@ -44,8 +44,8 @@ std::string_view KcpModeName(KcpMode mode) noexcept {
   return "manual";
 }
 
-KcpConfig KcpConfig::Preset(KcpMode mode) {
-  KcpConfig config;
+KcpOptions KcpOptions::Preset(KcpMode mode) {
+  KcpOptions config;
   config.mode = mode;
   switch (mode) {
     // kcptun's four profiles, verbatim: `-mode normal|fast|fast2|fast3`.
@@ -63,7 +63,7 @@ KcpConfig KcpConfig::Preset(KcpMode mode) {
 
 struct KcpConn::Impl {
   ikcpcb* kcp = nullptr;
-  KcpConfig config;
+  KcpOptions config;
   OutputFn output;
 
   // Cumulative retransmissions. ikcp keeps `xmit` per segment but the segment
@@ -124,7 +124,7 @@ struct KcpConn::Impl {
   }
 };
 
-KcpConn::KcpConn(const KcpConfig& config) : impl_(std::make_unique<Impl>()) {
+KcpConn::KcpConn(const KcpOptions& config) : impl_(std::make_unique<Impl>()) {
   impl_->config = config;
 }
 
@@ -135,7 +135,7 @@ KcpConn::~KcpConn() {
   }
 }
 
-std::unique_ptr<KcpConn> KcpConn::Create(const KcpConfig& config, int* error) {
+std::unique_ptr<KcpConn> KcpConn::Create(const KcpOptions& config, int* error) {
   if (error != nullptr) {
     *error = 0;
   }
@@ -146,9 +146,9 @@ std::unique_ptr<KcpConn> KcpConn::Create(const KcpConfig& config, int* error) {
     return nullptr;
   }
 
-  KcpConfig clamped = config;
+  KcpOptions clamped = config;
   if (clamped.mode != KcpMode::kManual) {
-    const KcpConfig preset = KcpConfig::Preset(clamped.mode);
+    const KcpOptions preset = KcpOptions::Preset(clamped.mode);
     clamped.nodelay = preset.nodelay;
     clamped.interval_ms = preset.interval_ms;
     clamped.fast_resend = preset.fast_resend;
@@ -183,7 +183,7 @@ std::unique_ptr<KcpConn> KcpConn::Create(const KcpConfig& config, int* error) {
 
 void KcpConn::SetOutput(OutputFn output) { impl_->output = std::move(output); }
 
-const KcpConfig& KcpConn::config() const noexcept { return impl_->config; }
+const KcpOptions& KcpConn::config() const noexcept { return impl_->config; }
 
 std::uint32_t KcpConn::conv() const noexcept { return impl_->config.conv; }
 
@@ -357,10 +357,10 @@ int KcpConn::SetStreamMode(bool stream_mode) {
   return 0;
 }
 
-int KcpConn::ApplyMode(const KcpConfig& config) {
+int KcpConn::ApplyMode(const KcpOptions& config) {
   impl_->config.mode = config.mode;
   if (config.mode != KcpMode::kManual) {
-    const KcpConfig preset = KcpConfig::Preset(config.mode);
+    const KcpOptions preset = KcpOptions::Preset(config.mode);
     impl_->config.nodelay = preset.nodelay;
     impl_->config.interval_ms = preset.interval_ms;
     impl_->config.fast_resend = preset.fast_resend;

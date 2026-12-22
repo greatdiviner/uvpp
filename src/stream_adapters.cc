@@ -489,10 +489,10 @@ std::shared_ptr<TcpListener> TcpListener::Create(std::shared_ptr<Tcp> server) {
   return std::shared_ptr<TcpListener>(new TcpListener(std::move(server)));
 }
 
-Result<std::shared_ptr<TcpListener>> TcpListener::Listen(const Endpoint& local, int backlog) {
-  Loop* loop = Loop::Current();
+Result<std::shared_ptr<TcpListener>> TcpListener::Listen(Loop* loop, const Endpoint& local,
+                                                         ListenOptions options) {
   if (loop == nullptr) {
-    return Error(UV_EBADF);  // no loop thread: create the listener there
+    return Error(UV_EINVAL);
   }
   int rc = 0;
   auto server = Tcp::Create(loop, &rc);
@@ -503,11 +503,21 @@ Result<std::shared_ptr<TcpListener>> TcpListener::Listen(const Endpoint& local, 
   if (rc < 0) {
     return Error(rc);
   }
-  rc = server->Listen(backlog);
+  rc = server->Listen(options.backlog);
   if (rc < 0) {
     return Error(rc);
   }
   return Create(std::move(server));
+}
+
+Result<std::shared_ptr<TcpListener>> TcpListener::Listen(const Endpoint& local, int backlog) {
+  Loop* loop = Loop::Current();
+  if (loop == nullptr) {
+    return Error(UV_EBADF);  // no loop thread: the caller must name one
+  }
+  ListenOptions options;
+  options.backlog = backlog;
+  return Listen(loop, local, options);
 }
 
 Loop* TcpListener::loop() const noexcept { return server_ ? server_->loop() : nullptr; }
@@ -650,11 +660,12 @@ PipeListener::PipeListener(std::shared_ptr<Pipe> server, int backlog)
     : server_(std::move(server)),
       queue_(std::make_shared<Channel<std::shared_ptr<Pipe>>>(backlog > 0 ? backlog : 1)) {}
 
-Result<std::shared_ptr<PipeListener>> PipeListener::Listen(const std::string& name, int backlog) {
-  Loop* loop = Loop::Current();
+Result<std::shared_ptr<PipeListener>> PipeListener::Listen(Loop* loop, const std::string& name,
+                                                          ListenOptions options) {
   if (loop == nullptr) {
-    return Error(UV_EBADF);
+    return Error(UV_EINVAL);
   }
+  const int backlog = options.backlog;
   int rc = 0;
   auto server = Pipe::Create(loop, &rc);
   if (!server) {
@@ -681,6 +692,16 @@ Result<std::shared_ptr<PipeListener>> PipeListener::Listen(const std::string& na
     return Error(rc);
   }
   return listener;
+}
+
+Result<std::shared_ptr<PipeListener>> PipeListener::Listen(const std::string& name, int backlog) {
+  Loop* loop = Loop::Current();
+  if (loop == nullptr) {
+    return Error(UV_EBADF);  // no loop thread: the caller must name one
+  }
+  ListenOptions options;
+  options.backlog = backlog;
+  return Listen(loop, name, options);
 }
 
 Loop* PipeListener::loop() const noexcept { return server_ ? server_->loop() : nullptr; }

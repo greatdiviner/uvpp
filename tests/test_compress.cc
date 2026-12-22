@@ -282,11 +282,12 @@ void StopFixture(Fixture* fixture) {
   fixture->thread.Join();
 }
 
-std::shared_ptr<Client> MakeClient(LoopThread& thread, bool compression, int* error) {
+std::shared_ptr<Client> MakeClient(LoopThread& thread, bool compression) {
   ClientOptions options;
   options.request_timeout = 5s;
   options.compression.enabled = compression;
-  return Client::Create(thread.loop(), options, error);
+  uvpp::Result<std::shared_ptr<Client>> created = Client::Create(thread.loop(), options);
+  return created ? *created : nullptr;
 }
 
 bool WaitDone(const Outcome& out) {
@@ -299,10 +300,8 @@ UVPP_TEST(compress, server_negotiates_and_client_decodes) {
   Fixture fixture;
   CHECK_TRUE(StartFixture(&fixture));
 
-  int error = 0;
-  std::shared_ptr<Client> client = MakeClient(fixture.thread, true, &error);
+  std::shared_ptr<Client> client = MakeClient(fixture.thread, true);
   CHECK_TRUE(client != nullptr);
-  CHECK_EQ(error, 0);
 
   const std::string base = "http://127.0.0.1:" + std::to_string(fixture.port);
   // Named, not `{}` inline: see the GCC 11 coroutine note in include/uvpp/coro_io.h.
@@ -355,8 +354,7 @@ UVPP_TEST(compress, client_asking_for_deflate_gets_deflate) {
   Fixture fixture;
   CHECK_TRUE(StartFixture(&fixture));
 
-  int error = 0;
-  std::shared_ptr<Client> client = MakeClient(fixture.thread, true, &error);
+  std::shared_ptr<Client> client = MakeClient(fixture.thread, true);
   CHECK_TRUE(client != nullptr);
 
   const std::string url = "http://127.0.0.1:" + std::to_string(fixture.port) + "/text";
@@ -383,8 +381,7 @@ UVPP_TEST(compress, head_describes_the_encoded_body_it_does_not_send) {
   Fixture fixture;
   CHECK_TRUE(StartFixture(&fixture));
 
-  int error = 0;
-  std::shared_ptr<Client> client = MakeClient(fixture.thread, true, &error);
+  std::shared_ptr<Client> client = MakeClient(fixture.thread, true);
   CHECK_TRUE(client != nullptr);
 
   const std::string url = "http://127.0.0.1:" + std::to_string(fixture.port) + "/text";
@@ -433,8 +430,7 @@ UVPP_TEST(compress, client_with_compression_off_gets_plain_bytes) {
   Fixture fixture;
   CHECK_TRUE(StartFixture(&fixture));
 
-  int error = 0;
-  std::shared_ptr<Client> client = MakeClient(fixture.thread, false, &error);
+  std::shared_ptr<Client> client = MakeClient(fixture.thread, false);
   CHECK_TRUE(client != nullptr);
 
   const std::string url = "http://127.0.0.1:" + std::to_string(fixture.port) + "/text";

@@ -39,9 +39,10 @@ Task<Result<std::shared_ptr<Connection>>> RunDialUrl(std::shared_ptr<DialUrlOp> 
 
   http::ClientOptions client_options;
   client_options.tls_context = op->tls_context;
-  int error = 0;
-  std::shared_ptr<http::Client> client = http::Client::Create(op->loop, std::move(client_options), &error);
-  if (!client) co_return Error(error != 0 ? error : UV_ENOMEM);
+  Result<std::shared_ptr<http::Client>> created =
+      http::Client::Create(op->loop, std::move(client_options));
+  if (!created) co_return Error(created.error());
+  std::shared_ptr<http::Client> client = std::move(*created);
 
   Result<std::shared_ptr<Stream>> stream = co_await client->Open(*url, op->token);
   if (!stream) co_return Error(stream.error());

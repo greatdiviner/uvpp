@@ -26,7 +26,7 @@ namespace uvpp {
 /// | kFast    | 0       | 30 ms    | 2           | yes                   |
 /// | kFast2   | 1       | 20 ms    | 2           | yes                   |
 /// | kFast3   | 1       | 10 ms    | 2           | yes                   |
-/// | kManual  | whatever `KcpConfig` says                            ||
+/// | kManual  | whatever `KcpOptions` says                            ||
 ///
 /// `nodelay = 1` means: no delayed ACK (every ACK goes out immediately), the
 /// retransmit timeout never backs off by doubling, and the minimum RTO drops to
@@ -48,7 +48,7 @@ UVPP_API std::string_view KcpModeName(KcpMode mode) noexcept;
 /// Everything the ARQ state machine needs. Values out of ikcp's accepted range
 /// are clamped (never rejected) at `KcpConn::Create`, because a config that a
 /// user typed by hand should degrade, not fail to start.
-struct KcpConfig {
+struct KcpOptions {
   /// Conversation id: 1..0xFFFFFFFF. Both ends must agree; the listener demuxes
   /// incoming datagrams by it, so it doubles as the session key on a shared
   /// socket. 0 is rejected (ikcp reserves it and `ikcp_getconv` cannot tell a
@@ -93,8 +93,13 @@ struct KcpConfig {
 
   /// Fill nodelay/interval/fast_resend/nc from |mode|. For `kManual` the fields
   /// are left exactly as they are.
-  static KcpConfig Preset(KcpMode mode);
+  static KcpOptions Preset(KcpMode mode);
 };
+
+/// Name used by everything before 3.21.0. Kept so existing code compiles; new
+/// code should say `KcpOptions`, because every other knobs struct in the library
+/// is `XxxOptions` (docs/DESIGN.md, "Entry-point contract").
+using KcpConfig = KcpOptions;
 
 /// A snapshot of the ARQ state, cheap enough to log once a second.
 struct KcpStats {
@@ -132,7 +137,7 @@ struct KcpStats {
 /// `KcpStream` (in `uvpp/kcp_stream.h`) is the thin glue that points `OutputFn`
 /// at a `Udp` and drives `Update` from a timer.
 ///
-///     auto conn = uvpp::KcpConn::Create(uvpp::KcpConfig::Preset(uvpp::KcpMode::kFast3));
+///     auto conn = uvpp::KcpConn::Create(uvpp::KcpOptions::Preset(uvpp::KcpMode::kFast3));
 ///     conn->SetOutput([&](std::span<const std::uint8_t> dg) {
 ///       socket->SendTo(peer, std::string_view((const char*)dg.data(), dg.size()));
 ///       return 0;
@@ -151,7 +156,7 @@ class UVPP_API KcpConn {
 
   /// Returns null and writes the negative code to |error| when ikcp cannot
   /// allocate. |config| is clamped to ikcp's accepted ranges.
-  static std::unique_ptr<KcpConn> Create(const KcpConfig& config, int* error = nullptr);
+  static std::unique_ptr<KcpConn> Create(const KcpOptions& config, int* error = nullptr);
 
   ~KcpConn();
   KcpConn(const KcpConn&) = delete;
@@ -162,7 +167,7 @@ class UVPP_API KcpConn {
   /// only exercises the receiving side wants).
   void SetOutput(OutputFn output);
 
-  const KcpConfig& config() const noexcept;
+  const KcpOptions& config() const noexcept;
   std::uint32_t conv() const noexcept;
 
   /// Feeds one datagram from the peer. Returns 0, `UV_EINVAL` (not a KCP
@@ -214,10 +219,10 @@ class UVPP_API KcpConn {
   int SetDeadLink(int dead_link);
   int SetStreamMode(bool stream_mode);
   /// Applies a preset (or the manual fields) in one call.
-  int ApplyMode(const KcpConfig& config);
+  int ApplyMode(const KcpOptions& config);
 
  private:
-  explicit KcpConn(const KcpConfig& config);
+  explicit KcpConn(const KcpOptions& config);
 
   struct Impl;
   std::unique_ptr<Impl> impl_;

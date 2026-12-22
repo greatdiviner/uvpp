@@ -2,6 +2,49 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.21.0
+
+入口点契约：一个库只该有一种"拿到 client / server"的形状。**一处破坏性变化**（`http::Client::Create` 的返回类型），其余全部向后兼容。
+
+### 入口点契约（`docs/DESIGN.md` §17.28）
+
+把所有层的入口点并排写出来，接缝立刻显形：六个入口三种报错方式（`int* error` / `Result` / 裸指针）、两种 loop 来源（显式参数 / `Loop::Current()`）。契约把它们收成一条：
+
+- **动词**：客户端 `Dial`，服务端 `Listen`，accept `co_await listener->Accept(token)`。`Connect`/`Bind` 只属于 libuv 保真层（`Tcp`/`Udp`/`Pipe`）。
+- **参数顺序**：`(loop, 目标, 自己的 Options, 通用 ListenOptions, CancelToken)`；loop 永远显式。
+- **报错**：入口点返回 `Result<T>`；`int* error` 只留在"给 libuv 句柄套壳"的工厂上（`Tcp::Create`、`TlsStream::Create`）。
+- **命名**：旋钮结构体一律 `XxxOptions`。
+
+### 破坏性：`http::Client::Create` 改成 `Result`
+
+```cpp
+// 之前
+int error = 0;
+std::shared_ptr<Client> client = Client::Create(loop, options, &error);
+// 现在
+Result<std::shared_ptr<Client>> created = Client::Create(loop, options);
+if (!created) return created.error();
+std::shared_ptr<Client> client = std::move(*created);
+```
+
+客户端入口不该是全库唯一用出参报错的地方。`ws::DialUrl` 内部同步改掉。
+
+### 新增：`ListenOptions` 与显式 loop 的 `Listen`
+
+`struct ListenOptions { int backlog = 128; }` 装"每个监听 socket 都有"的东西（backlog 同时是 accept 队列上限）。`TcpListener::Listen(loop, local, ListenOptions)`、`PipeListener::Listen(loop, name, ListenOptions)`、`KcpListener::Listen(loop, local, KcpOptions, SocketOptions, ListenOptions)` 现在尾巴一致。旧的 `(local, backlog)` 与 `(name, backlog)` 保留并转发到新形式（仍走 `Loop::Current()`，为空的语义不变）；`nullptr` 显式传入是 `UV_EINVAL`，不再去猜。
+
+### `KcpConfig` → `KcpOptions`
+
+与其他旋钮结构体对齐；`using KcpConfig = KcpOptions;` 保留，老代码原样编译（`tests/test_api_surface.cc` 里用 `static_assert` 钉住"是别名，不是第二套类型"）。
+
+### 类型后缀规则（只写进文档，不改名）
+
+`Stream` = 一条已建立的连接（无策略）；`Listener` = 传输层 acceptor（只 accept，不持会话）；`Client`/`Server` = 协议层端点（有池/路由/优雅停）；`Connection` = 一次协议会话。所以**不**把 `TcpStream` 改成 `TcpClient`、也**不**把 `TcpListener` 改成 `TcpServer`：那会许诺它们并不具备的策略层。规则与四个反例写进 `docs/DESIGN.md` §17.28，选型表写进 README。
+
+### 用例
+
+新增 `tests/test_api_surface.cc`（4 例）：`nullptr` loop 是 `UV_EINVAL`（TCP/pipe/client 三条）、显式 loop 的 `Listen` 真的绑上并回读端口、`Client::Create` 的 `Result` 形态、旋钮结构体命名与 `ListenOptions` 默认值。用例 365 → **369**。
+
 ## 3.20.0
 
 HTTP/1.1 与 WebSocket 的高层封装，加上一层**应用层内容编码**。**无破坏性变化**。新增 `uvpp/url.h`、`uvpp/http_client.h`、`uvpp/http_server.h`、`uvpp/ws_client.h`、`uvpp/compress.h`；`http.h`/`websocket.h` 补了 HTTP 客户端与服务端所需的少量成员（`ClientResponse` 加了 `content_encoding`/`decoded`，`Options` 加了 `deflate`）。
