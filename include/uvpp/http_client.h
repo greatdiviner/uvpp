@@ -23,9 +23,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(UVPP_HAS_TLS)
 #include <uvpp/tls.h>
-#endif
 
 namespace uvpp {
 

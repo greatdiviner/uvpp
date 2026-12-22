@@ -1,6 +1,75 @@
+## 3.38.0
+
+### `uvpp/hash.h`：XXH64 与上游逐字节一致的两级校验底座
+
+PCDN 那条链路上，摘要要回答两个不同的问题，而它们**不该用同一个算法、也不该混成一个数字**：
+
+| 问题 | 粒度 | 算法 | 失败之后 |
+| --- | --- | --- | --- |
+| 这一片 8 KB 在传输里被改坏了吗？ | piece | `XXH64`（内置，8 字节） | 只重传这一片 |
+| 这个 64 MB 块的内容可信吗？ | block | `SHA-256`（OpenSSL，32 字节） | 整块重拉并隔离来源 |
+
+```cpp
+#include <uvpp/hash.h>
+
+// 一次性
+auto sum = uvpp::hash::Xxh64Sum(bytes);              // Result<uint64_t>
+auto mac = uvpp::hash::Digest(uvpp::hash::Algorithm::kSha256, bytes);
+
+// 流式（block 放不进内存时唯一可用的形态）
+auto hasher = uvpp::hash::Create(uvpp::hash::Algorithm::kSha256);
+UVPP_TRY_VOID((*hasher)->Update(first));
+UVPP_TRY_VOID((*hasher)->Update(second));
+auto digest = (*hasher)->Finish();                   // 8 / 32 字节二进制
+
+// 两级策略：三选一，没有"两个都关但以为还在校验"的第四种
+uvpp::verify::Policy policy = uvpp::verify::Policy::Dual();
+uvpp::verify::Algorithms algorithms;                 // XXH64 + SHA-256
+auto ok = algorithms.Validate();                     // 配置期就拒绝弱算法/不可用算法
+```
+
+四个不是可选项的决定：
+
+1. **内置 XXH64，XXH3 如实报 `UV_ENOTSUP`**。XXH3 依赖上游 xxhash 的 192 字节官方 secret 与 SIMD 路径；
+   手写一份"看起来像 XXH3"的实现，结果是两端摘要差一个字节、而错误只在小概率长度上出现——
+   这比"没有 XXH3"糟糕得多。`Available(kXxh3)` 恒为 false，`Create` 返 `UV_ENOTSUP`，
+   配置校验在这一步就失败，而不是跑到线上才发现两端不一致。已实测 17 组长度（0/1/3/4/7/8/9/15/31/32/33/63/64/100/255/1000/8192）
+   × 2 个 seed（0 / 12345）与上游 `libxxhash.so.0` 的输出**逐位相等**，含 `XXH64("") = 0xef46db3751d8e999` 这个锚点。
+2. **摘要以二进制 `std::string` 交付，十六进制只在 `FinishHex()` 里**。wire 上放 hex 会让长度翻倍，
+   而长度翻倍意味着每片多一次分配、多 8 字节带宽——8 KB 粒度上这是纯浪费。字节序固定小端（`memcmp` 即可比较），
+   所以 `XXH64("")` 的十六进制显示是 `99e9d85137db46ef`，与上游 `XXH64_canonicalFromHash` 相反，这是刻意的。
+3. **`Hasher` 是对象且 `Finish()` 后自动 `Reset()`**。8 KB 粒度的校验每秒几万次，不能每次都构造/销毁
+   摘要上下文（SHA-256 的 `EVP_MD_CTX` 尤其贵）。单线程受限，与 `cache` / `TokenBucket` 同一约定。
+4. **block 级必须 ≥ 32 字节**（`verify::Algorithms::Validate()` 拒 `XXH64` 当 block 算法）。非密码学哈希的碰撞可以
+   人为构造，把它抬成"内容可信"的基线不是优化，是漏洞。piece 级反过来必须正好 8 字节：那是"每 8 KB 算一次"的成本模型。
+
+`verify::Mode` 用三值枚举而不是两个 `bool`：`{false, false}` 和 `None()` 无法区分，而"以为还在校验、其实什么都没校验"
+是最危险的配置错误。`Stats` 把 `piece_failures` 与 `block_failures` 分开计数，因为处置不同（重传 vs 整块隔离）。
+
 # 变更记录
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
+
+### 兼容性：默认构型（`UVPP_TLS=OFF`、无 OpenSSL/zlib）现在能编译
+
+三个可选依赖默认都是 OFF，而这条路径一直编译不过：`http_server.h` / `http_client.h` /
+`ws_client.h` / `signaling.h` 无条件使用 `std::shared_ptr<TlsContext>`，而 `TlsContext`
+声明在 `tls.h` 的 `#if defined(UVPP_HAS_TLS)` 里面。修法不是把每个字段都套 `#ifdef`
+（那样使用者的结构体定义会随构型变化，ABI 变得更脆），而是把
+
+```cpp
+class TlsContext;
+class TlsStream;
+```
+
+两个**前置声明**提到 `tls.h` 的宏外面：字段永远声明得出来，但类型不完整，
+**赋值照样编译不过**——"TLS 没编进来"是编译期事实，不是运行期开关。
+`ws_client.h` 另外补上它一直缺的 `#include <uvpp/tls.h>`（此前靠 `http_client.h` 顺带引入）。
+
+随之收口的一处测试登记：`test_signaling{,_query,_negotiate}.cc` 依赖 `HmacTicketSigner`
+（HMAC-SHA256 = OpenSSL），在没有 crypto 的构型里这个类型根本不存在——于是这三组用例
+在该构型下不编译（`CMakeLists.txt` 里 `if(UVPP_TLS OR UVPP_FILTER_CRYPTO)`），
+而不是用一个 stub 签名器测出"通过"。
 
 ## 3.37.0
 

@@ -17,6 +17,16 @@
 
 namespace uvpp {
 
+/// 前置声明，**无条件可见**。
+///
+/// 未编译 TLS 的构建（`UVPP_TLS=OFF`，默认）里，`http::ServerOptions::tls`、
+/// `ws::ClientOptions::tls_context`、`signaling::ServerOptions::tls` 这些字段仍然
+/// 声明得出来 —— 否则「默认构型编不过」，而默认构型是没有外部依赖的那一套。
+/// 类型不完整意味着**赋值也编译不过**：`TLS 没编进来`是编译期事实，不是运行期开关，
+/// 这一点不该靠一个恒为 nullptr 的字段来表达。
+class TlsContext;
+class TlsStream;
+
 #if defined(UVPP_HAS_TLS)
 
 /// Which side of the handshake this context is for.

@@ -65,7 +65,7 @@
 | 全部 piece 到齐 + 整体校验通过才可对外共享 | **采纳（新增）** | 3.42 的状态机 `kPartial → kVerifying → kSealed / kCorrupt` |
 | 磁盘配额 + 磁盘 LRU 淘汰 | **采纳但改规格** | 配额按**块数**算（§2.2）；淘汰用 `cache::Lru` 的索引而不是另写一套 |
 | 损坏 block 隔离、上报、不再对外服务 | **采纳（新增）** | 3.42：隔离区 + `MetricSink` 计数 + 不再进 `pcdn` 候选集 |
-| 两级校验：piece XXH3 / block BLAKE3（SHA-256 兼容） | **采纳但改规格** | 默认 **XXH3 + SHA-256（OpenSSL 已有）**，BLAKE3 作构建开关（§2.6、3.38） |
+| 两级校验：piece XXH3 / block BLAKE3（SHA-256 兼容） | **采纳但改规格** | 默认 **XXH64 + SHA-256**：XXH64 内置（v3.38 已实现，对上游 libxxhash 逐位一致），XXH3 需上游 libxxhash（缺则 `UV_ENOTSUP`），BLAKE3 作构建开关（§2.6、3.38） |
 | `Hasher` 抽象（流式更新/摘要/重置） | **采纳（新增）** | 3.38 |
 | 三种校验策略（仅 block / 双校验 / 关 piece 校验） | **采纳（新增）** | 3.38 的 `verify::Policy`，默认双校验 |
 | 校验失败计数分列上报 | **采纳（新增）** | 3.38：piece 与 block 的失败含义不同（重传 vs 整块重拉 + 隔离），指标必须分开 |
@@ -111,8 +111,12 @@
    （请求-响应）+ `transport::Router`（选路与 fallback）。
 4. **可靠消息层不叠在 TCP/QUIC 上**：只在 UDP 裸通道用 KCP；应用层幂等键负责去重。
 5. **W-TinyLFU / ARC 作为可选策略**，默认值由同一份 trace 的实测结果决定（不靠直觉）。
-6. **校验算法分层**：piece XXH3-64（内含实现），block 默认 SHA-256（OpenSSL 已有），
-   BLAKE3 走 `UVPP_HAS_BLAKE3`。理由：块校验是 64 MB 一次的大活，SHA-256 有硬件加速且零新依赖。
+6. **校验算法分层**：piece 默认 **XXH64**（v3.38 已内置，对上游 17 组向量逐位一致），
+   block 默认 SHA-256（OpenSSL 已有），BLAKE3 走 `UVPP_HAS_BLAKE3`。
+   **XXH3 修正为"需上游 libxxhash"**：它的规范含 192 字节官方 secret 与 SIMD 路径，
+   手写实现只会在部分长度上与官方不一致（两端摘要不同、短流不复现），所以 `hash::Available(kXxh3)`
+   返 false、`Create` 报 `UV_ENOTSUP`；链上 `libxxhash` 再接线即可。理由：块校验是 64 MB 一次的大活，
+   SHA-256 有硬件加速且零新依赖。
 7. **ICMP/tracert 与既有「不做」不冲突**：TCP/UDP/DNS/TLS/HTTP 拨测进库；ICMP/tracert
    作可选模块 + 能力探测，缺权限只标「能力不可用」。
 8. **QUIC 只封装上游（msquic）**；**TURN 只做客户端**，挂 `ice::RelayAllocator`。
@@ -161,7 +165,7 @@
 
 | 版本 | 内容 | 优先级 | 退出条件 |
 | --- | --- | --- | --- |
-| **3.38** | `uvpp/hash.h`：`hash::Hasher` + XXH3-64 + SHA-256（OpenSSL）+ 可选 BLAKE3；`verify::Policy`（仅 block / 双校验 / 关 piece） | P0 | 已知向量；流式分块 == 一次性；算法不可用 `UV_ENOTSUP`；两种失败计数分列 |
+| **3.38** ✅ | `uvpp/hash.h`：`hash::Hasher` 流式（**XXH64 内置**、SHA-256 走 OpenSSL、XXH3/`libxxhash` 缺失即 `UV_ENOTSUP`、BLAKE3 待接）+ `verify::Policy`/`Algorithms`/`Stats`（三模式 + 算法期校验 + 两级失败分列）——**已完成 v3.38.0**：17 组长度 × 2 seed 对上游逐位一致、9 种分块 == 一次性、534 单测全绿 | P0 | 已知向量；流式分块 == 一次性；算法不可用 `UV_ENOTSUP`；两种失败计数分列 |
 | **3.39** | `cache::WTinyLfu` + `cache::Arc`（可选）+ `benchmarks/cache_trace.cc`（同一 trace 对比 SLRU） | P1 | 命中率对比表进文档；不劣于 SLRU 才改默认 |
 | **3.40** | `uvpp/heat.h`：`heat::Counter`（count-min + 衰减窗口 + `TopK`）+ 快照格式 | P1 | 衰减后旧热点掉出 TopK；误差界有界；快照可被信令下发 |
 | **3.41** | `piece::Cache`（键编码、piece 计数容量、级联删除）+ `piece::Reader`（预读窗口 4、随机模式、IO 并发上限） | P0 | 命中/淘汰/级联删除记账正确；随机访问不触发预读；缓存满由策略决定牺牲者 |

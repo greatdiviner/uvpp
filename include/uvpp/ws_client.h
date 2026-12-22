@@ -5,6 +5,7 @@
 #pragma once
 
 #include <uvpp/cancel.h>
+#include <uvpp/tls.h>
 #include <uvpp/http_client.h>
 #include <uvpp/result.h>
 #include <uvpp/task.h>

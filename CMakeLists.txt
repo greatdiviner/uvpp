@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.37.0
+  VERSION 3.38.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -280,6 +280,7 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/codec.cc
   src/mock_stream.cc
   src/filter.cc
+  src/hash.cc
   src/throttle.cc
   src/quality.cc
   src/rate_limit.cc
@@ -520,6 +521,7 @@ if(UVPP_BUILD_TESTS)
     tests/test_codec.cc
     tests/test_filter.cc
     tests/test_cache.cc
+    tests/test_hash.cc
   tests/test_throttle.cc
     tests/test_loop_pool.cc
     tests/test_socket_options.cc
@@ -540,14 +542,19 @@ if(UVPP_BUILD_TESTS)
     tests/test_nat.cc
     tests/test_tlv.cc
     tests/test_ice.cc
-    tests/test_signaling.cc
     tests/test_signaling_catalog.cc
-    tests/test_signaling_query.cc
-  tests/test_signaling_negotiate.cc
-  tests/test_signaling_ops.cc
-  tests/test_signaling_router.cc
+    tests/test_signaling_ops.cc
+    tests/test_signaling_router.cc
     tests/test_p2p.cc
     tests/test_signaling_reachability.cc)
+  # Ticket 签名是 HMAC-SHA256（OpenSSL）。没有 crypto 的构型里 `HmacTicketSigner`
+  # 根本不存在（而不是退化成一个假签名器），所以这几组用例在该构型下不编译 ——
+  # 少了它们，也不会有"用一个 stub 测出来的通过"。
+  if(UVPP_TLS OR UVPP_FILTER_CRYPTO)
+    target_sources(uvpp_tests PRIVATE tests/test_signaling.cc
+                                     tests/test_signaling_query.cc
+                                     tests/test_signaling_negotiate.cc)
+  endif()
   if(UVPP_FS)
     target_sources(uvpp_tests PRIVATE tests/test_fs.cc)
   endif()
