@@ -2338,6 +2338,55 @@ impl。规则和 §17.33 一样——**协程帧必须自己持有它要用的�
 `Touch` 续租改状态且不占位点、超块大小整批拒绝、纪元不符两级拒绝、限流不丢批次、会话关闭 `DropOwner`、
 按块删除只删那一行。
 
+## 17.38 `p2p::Socket`：为什么一个端口只能有一个接收泵，以及谁来分派
+
+P2P 节点的第一性问题不是"用哪个协议"，而是"我有几个端口"。答案是一个：**NAT 的映射是按本地端口算的**，
+公网 `IP:port` 是这个本地端口 × 这个目的地算出来的。于是：
+
+- 另起一个 socket 去问 STUN"我长什么样"，得到的答案是**另一个端口**的映射，对数据面毫无意义；
+- 用 `nat::Pmp` 自带的 socket 去开映射，网关映射的是一个没人在听的端口，严格实现还会按源端口校验并拒；
+- 而 libuv 里一个 `uv_udp_t` **只能有一个 `RecvStart`**，第二个调用者拿到 `UV_EALREADY`。
+
+所以"共用 socket"不可能靠各子系统各自注册回调实现，必须有一个分发点：`p2p::Socket` 拥有唯一的 socket 与
+唯一的接收回调，按载荷形状分派。
+
+### 分派规则与顺序
+
+1. **STUN：magic cookie 在固定偏移**（`bytes[4..7] == 0x2112A442`）。放在第一位是刻意的——过滤行为探测
+   **就是**要收到来自别的源地址的应答，所以这条分支绝不能按"谁发的"过滤。
+2. **NAT-PMP：来自网关 + 版本 0**（`bytes[0] == 0`）。请求 2/12 字节、应答 8/12/16 字节，全都短于 KCP 的
+   24 字节头，不存在误判空间；`from == gateway` 这一条把"别人扫你的端口"挡在外面。
+3. **KCP：前 4 字节是小端 conv**。查会话表喂 `Feed`；查不到且开了 server 模式、且长度 ≥ 24，才 `Adopt`。
+4. 都不认 → `stats().unknown++`。**必须计数**：静默丢弃会让端口扫描、协议错配、上游改包在生产里全部隐身。
+
+### 三个刻意的选择
+
+- **可达性只认映射，不认 srflx。** `NatReport::directly_reachable()` 返回 `mapping.active()`。srflx 只对产生
+  它的那个目的地有效（凡不是 endpoint-independent 的 NAT 都这样），拿它当"别人能连进来"的依据，在真实网络
+  上会稳定地错。过滤行为的 `kUnknown` 同理：一个地址的服务器测不出过滤，就诚实地报未知。
+- **会话所有权在应用。** 会话表只存 `weak_ptr`：应用放下最后一个句柄，槽位就退掉。自己持有会话的 mux 会把
+  应用忘掉的流全部泄漏；代价是"应用先撒手、对端还在发"的报文计入 `kcp_rejected`——这正是无会话端口该做的。
+  同一条规则也让 `session_count()` 是一个可信的"活着几条"。
+- **`AcceptKcp` 在没开 server 模式时立刻 `UV_EINVAL`。** 挂起一个永远等不到东西的协程，是把配置错误伪装成
+  "对端没连上来"，是最难查的一类线上问题。
+
+### NAT-PMP 的线格式为什么公开
+
+一份编解码两个调用方：`nat::Pmp`（自带 socket，适合"我只要个映射"）和 `p2p::Socket`（必须用数据端口发）。
+所以 `nat.h` 增加 6 个公开函数（`PmpEncodeAddressQuery`/`PmpEncodeMap`/`PmpReplyOpcode`/`IsPmpReply`/
+`DecodePmpMapReply`/`DecodePmpAddressReply`），`Pmp` 自己走同一套。`DecodePmpMapReply` 会核对回显的
+`internal_port`：不是我们的应答就当 `UV_EPROTO`，而不是当成自己的映射（串包在多出口主机上是真实存在的）。
+
+### 用例怎么证明"共享"这件事
+
+- 一个带 2x2 备用地址的 `stun::Responder` 面前，`DiscoverNat` 必须得到 endpoint independent。如果实现给每个
+  探测开一个 socket，三个探测的端口各不相同，结论会退化成 address-and-port dependent——**这个断言就是为抓
+  这个 bug 写的**，而且它只在这一处能抓到。
+- NAT-PMP 的假网关记录它被要求映射的内部端口，断言它等于 `socket->port()`。
+- KCP 的 dial/accept 与双向读写全部走这一个端口；顺带用"撒手即退槽"锁住所有权规则。
+- 一个 4 字节垃圾报文必须落进 `unknown`，且 `datagrams == stun + nat + kcp + unknown`。
+
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

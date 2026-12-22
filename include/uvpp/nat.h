@@ -105,6 +105,27 @@ struct Mapping {
   bool active() const noexcept { return lifetime_seconds > 0; }
 };
 
+// --- NAT-PMP 线格式，给"映射必须从数据端口发出"的调用方 ------------------------
+//
+// `Pmp` 自带一个 UDP socket 并 `Connect(gateway)`：对"我只要开个映射"是对的，
+// 对 P2P 节点是错的 —— 映射必须**从数据真正流的那个端口**发出去，否则网关映射的是
+// 一个没人在听的端口（严格实现会直接按源端口校验并拒绝）。所以线格式公开出来，
+// `p2p::Socket` 在自己的端口上发同一个请求；`Pmp` 也走这几个函数（一份编解码，两个调用方）。
+
+/// `version=0, opcode=0`（"我的公网地址是什么"），2 字节。
+UVPP_API std::string PmpEncodeAddressQuery();
+/// `version=0, opcode=1|2, reserved, internal_port, suggested_external_port, lifetime`，12 字节。
+UVPP_API std::string PmpEncodeMap(const MappingRequest& request);
+/// 映射应答的 opcode：请求 opcode 置高位（RFC 6886 §3.2）。
+UVPP_API std::uint8_t PmpReplyOpcode(Protocol protocol) noexcept;
+/// 这条载荷是不是对 |opcode| 的 NAT-PMP 应答（**不看源地址**：源地址由调用方判）。
+UVPP_API bool IsPmpReply(std::string_view payload, std::uint8_t request_opcode) noexcept;
+/// 解映射应答；`internal_port` 用来确认"这是我们发的那个请求"（不对就 `UV_EPROTO`）。
+UVPP_API Result<Mapping> DecodePmpMapReply(std::string_view payload, Protocol protocol,
+                                           std::uint16_t internal_port);
+/// 解"我的公网地址"应答（12 字节，带 4 字节外部地址）。
+UVPP_API Result<Endpoint> DecodePmpAddressReply(std::string_view payload);
+
 /// Transport knobs shared by both protocols.
 struct TransportOptions {
   /// Empty: `FindDefaultGatewayIpv4()` at `Create` time.

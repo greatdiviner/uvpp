@@ -2,6 +2,49 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.30.0
+
+### `p2p::Socket`：一个 UDP 端口，一个 `RecvStart`，三班房客
+
+P2P 节点有个物理约束：**NAT 的映射是按本地端口算的**。所以"用 STUN 问我在外面长什么样""用 NAT-PMP 开一个
+映射""用 KCP 跟信令服务器说话"这三件事必须发生在**同一个 socket** 上——另起端口的 STUN 结果对数据面毫无
+意义，而 NAT-PMP 若从别的端口发出，网关映射的是一个没人在听的端口（严格实现还会按源端口校验并拒绝）。
+
+libuv 不允许：一个 `uv_udp_t` 只能有一个 `RecvStart`，第二个调用者拿到 `UV_EALREADY`。于是这个类拥有唯一的
+socket 和唯一的接收回调，按载荷形状分派：STUN 看 magic cookie、NAT-PMP 看"来自网关 + 版本 0"、KCP 看前
+4 字节的 conv；都不认就计数丢弃（`stats().unknown`——静默丢弃会让端口扫描在生产里隐身）。
+
+```cpp
+auto socket = *p2p::Socket::Create(loop);          // 一个端口，端口号回读
+auto report = co_await socket->Probe(stun_server);  // 我是什么 NAT + 我的公网地址 + 有没有映射
+auto mapped = co_await socket->MapPort(nat::Protocol::kUdp);   // 同一个端口开映射
+auto session = co_await socket->DialKcp(peer);      // 同一个端口跑 KCP
+// 三件事看到的都是 socket->local_endpoint() 这一个端口
+```
+
+几个刻意的选择：
+
+- **`NatReport::directly_reachable()` 只看映射，不看 STUN。** srflx 只对产生它的那个目的地有效（凡是不是
+  endpoint-independent 的 NAT 都这样），拿它当"别人能连进来"的依据，在真实网络上会稳定地错；只有端口映射
+  才是"外部可以主动连进来"的事实。
+- **KCP 会话的所有权在调用方。** 分发器只存 `weak_ptr`：应用放下最后一个句柄，端口上的槽位就退掉。一个
+  自己持有会话的 mux 会把应用忘掉的流全部泄漏；代价是"应用先撒手、对端还在发"的报文会被计入
+  `kcp_rejected`（这也正是无会话端口该有的行为）。
+- **未知 conv 只在 `SetKcpServer()` 之后才被建成会话。** 纯客户端的端口不该被任何人的报文创建状态。
+- **`AcceptKcp` 在没有开 server 模式时立刻 `UV_EINVAL`**，而不是挂起一个永远等不到东西的协程。
+- **`nat::` 的 NAT-PMP 线格式公开了**（`PmpEncodeMap` / `IsPmpReply` / `DecodePmpMapReply` /
+  `DecodePmpAddressReply` / `PmpEncodeAddressQuery` / `PmpReplyOpcode`）：一份编解码两个调用方——`nat::Pmp`
+  （自己带 socket）和 `p2p::Socket`（必须用数据端口发）。`DecodePmpMapReply` 会核对回显的内部端口，
+  不是我们的应答就当协议错误，而不是当成自己的映射。
+
+用例把这些**共享**本身锁住：一个带 2x2 备用地址的 `stun::Responder` 面前，`DiscoverNat` 必须得到
+"endpoint independent"（如果实现给每个探测开一个 socket，每个探测的端口都不同，结论会变成 address-and-port
+dependent——这个用例就是为抓这个 bug 写的）；NAT-PMP 的假网关必须收到**本 socket 的端口**；KCP 的
+dial/accept 与读写全部走这一个端口。
+
+新增：`include/uvpp/p2p.h`（`P2pOptions` / `P2pStats` / `NatReport` / `Socket`）、`src/p2p.cc`、
+`tests/test_p2p.cc`（7 个用例）、`nat.h` 里 6 个公开线格式函数。
+
 ## 3.29.0
 
 ### `signaling::CatalogService`：目录怎么同步，才不会丢块也不会重发

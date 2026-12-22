@@ -3,9 +3,10 @@
 本文把《netuv 分布式信令 & PCDN-P2P 信令服务》那份需求文档落到这个库的具体形状上：**哪些进库、哪些留接口、
 哪些明确不做、按什么顺序做、每版怎么验收**。它不是需求文档的复述——需求里每一条都在这张表里有归属。
 
-状态：**3.26（`tlv::`）、3.27（`ice::`）、3.28（`signaling::` 核心）与 3.29（`signaling::CatalogService`）
-已实现并发布**（v3.26.0 / v3.27.0 / v3.28.0 / v3.29.0，见 `uvpp/tlv.h`、`uvpp/ice.h`、`uvpp/signaling.h`、
-`uvpp/signaling_catalog.h` 与 DESIGN §17.34、§17.35、§17.36、§17.37）；3.30 起的部分仍是计划。
+状态：**3.26（`tlv::`）、3.27（`ice::`）、3.28（`signaling::` 核心）、3.29（`signaling::CatalogService`）
+与 3.30（`p2p::Socket` 单端口复用）已实现并发布**（v3.26.0 / v3.27.0 / v3.28.0 / v3.29.0 / v3.30.0，见
+`uvpp/tlv.h`、`uvpp/ice.h`、`uvpp/signaling.h`、`uvpp/signaling_catalog.h`、`uvpp/p2p.h` 与 DESIGN
+§17.34、§17.35、§17.36、§17.37、§17.38）；3.31 起的部分仍是计划。
 已实现的前置能力见 §10 的"现成"列。
 
 ---
@@ -307,19 +308,41 @@ freshness keepalive、`SelectedPair()`、`OnStateChange`）、`RelayAllocator` �
 退出条件：增量→断线→再用旧位点→被要求全量的完整链路；租期到期后副本不再出现在查询结果里。
 （13 条用例，见 `tests/test_signaling_catalog.cc`；DESIGN §17.37。）
 
-**3.30 资源查询与订阅**（`signaling::QueryService`）
+**3.30 单端口复用**（`uvpp/p2p.h` + `src/p2p.cc`）——**已实现（v3.30.0）**
+`p2p::Socket` 拥有唯一的 UDP socket 与唯一的 `RecvStart`，按载荷形状把同一个端口分给 KCP（conv）、STUN
+（magic cookie）与 NAT-PMP（网关 + 版本 0）；`Probe` 把"我是什么 NAT + 我的公网地址 + 有没有映射"一次算齐，
+`NatReport::directly_reachable()` 只认映射不认 srflx。可达性注册与"信令走 KCP"都以它为前提：一个节点只能
+有一个对外端口，STUN/NAT-PMP/KCP 必须共用它。
+退出条件：2x2 备用地址面前得出 endpoint independent；NAT-PMP 映射用的是本端口；KCP dial/accept 与读写共享
+同一端口；未知报文计入 `stats().unknown`。（7 条用例，见 `tests/test_p2p.cc`；DESIGN §17.38。）
+
+**3.31 可达性注册**（`signaling::Client` 走 KCP + `RegisterReachability`）——下一版
+信令通道本身跑在 `kcp::Stream` 上（`ClientOptions::transport`），建连后立刻上报"别人怎么连到我"：
+
+| 情形 | 上报内容 |
+| --- | --- |
+| 有公网 IP | `public_ip` + `tcp_port`（`Reachability::kind = kDirect`） |
+| 无公网 IP | `nat_behavior` + `local_ip` + `kcp_port`（`kNatted`）；**服务端同时记录这条 KCP 连接观察到的出口 IP:port**（`Session::peer_endpoint()`，不信任客户端自述） |
+| 有端口映射 | 外加 `mapped_ip`/`mapped_port`（`kMapped`，优先级高于 `kNatted`），映射端口必须等于 KCP 端口 |
+
+三种情形的共同前提是"一个端口"：KCP、STUN、NAT-PMP 共用 `p2p::Socket` 的那一个 socket（v3.30）。
+`socket` 选项允许把已有的 `p2p::Socket` 交给 `Client`，这样检测到的 NAT 类型就是数据面的 NAT 类型。
+退出条件：KCP 上传三种情形各一条用例，服务端 `reachability()` 与 `peer_endpoint()` 与客户端自述可对照；
+无映射时 `kMapped` 不出现；出口地址与本地地址不同（本机 loopback 下用假网关构造）。
+
+**3.32 资源查询与订阅**（`signaling::QueryService`）
 `query`/`offers`（打分器 `Ranker` 接口 + 参考打分：内网/同运营商/RTT/负载/避开计费）、
 一次性票据签发、结果码三分（不存在/无副本/正常）、订阅（`notify` 推送 + 去重）、热点计数。
 退出条件：三档偏好给出不同排序；订阅后在副本下线时收到 `notify`；票据只能用一次。
 
-**3.31 P2P 协商与策略**（`signaling::NegotiationService` / `PolicyService`）
+**3.33 P2P 协商与策略**（`signaling::NegotiationService` / `PolicyService`）
 `negotiate`/`negotiate_answer`/`negotiate_cancel`，服务端预校验（在线、权限、票据）、跨节点转发、
 状态回调映射（拒绝/打洞失败/权限/资源下架）、兜底下发（TURN 中继信息或回源地址）、紧急阻断；
 `stats` 汇总、`policy` 下发、ACL 同步、探测任务。
 退出条件：两个客户端经一个"两节点"集群完成一次协商并真的用 `ice::Agent` 打通（CI 里是 loopback 直连）；
 打洞失败时收到兜底地址；审计表里每人一条。
 
-**3.32 集群与运维面**（可选）
+**3.34 集群与运维面**（可选）
 `Router` 的跨节点实现契约测试、会话迁移、指标导出（`Loop::Metrics` + `LinkQuality` 快照）、
 压测示例（1k 空闲连接 + 心跳风暴）。
 

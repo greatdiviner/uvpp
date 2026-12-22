@@ -269,35 +269,10 @@ std::uint8_t PmpOpcode(nat::Protocol protocol) {
   return protocol == nat::Protocol::kTcp ? 2 : 1;
 }
 
-std::string PmpEncodeMap(const nat::MappingRequest& request) {
-  std::string out;
-  out.push_back(static_cast<char>(kPmpVersion));
-  out.push_back(static_cast<char>(PmpOpcode(request.protocol)));
-  PutU16(out, 0);  // reserved
-  PutU16(out, request.internal_port);
-  PutU16(out, request.suggested_external_port);
-  PutU32(out, request.lifetime_seconds);
-  return out;
-}
-
-std::string PmpEncodeAddressQuery() {
-  std::string out;
-  out.push_back(static_cast<char>(kPmpVersion));
-  out.push_back(0x00);  // opcode 0: "what is my external address"
-  return out;
-}
-
 /// True when |payload| is a NAT-PMP reply to |opcode| from the gateway.
 bool PmpAccepts(const Endpoint& gateway, std::uint8_t opcode, const Endpoint& from,
                 std::string_view payload) {
-  if (from != gateway || payload.size() < kPmpHeaderSize) {
-    return false;
-  }
-  if (static_cast<std::uint8_t>(payload[0]) != kPmpVersion) {
-    return false;
-  }
-  // A reply carries the request opcode with the high bit set (RFC 6886 §3.2).
-  return static_cast<std::uint8_t>(payload[1]) == static_cast<std::uint8_t>(opcode | 0x80);
+  return from == gateway && nat::IsPmpReply(payload, opcode);
 }
 
 // --- PCP wire format (RFC 6887 §7.2) ------------------------------------------
@@ -706,6 +681,85 @@ void Pmp::set_options(PmpOptions options) noexcept {
   impl_->options = options;
   impl_->session.initial_timeout = options.initial_timeout;
   impl_->session.attempts = options.attempts;
+}
+
+
+// --- NAT-PMP wire format: the public half (see nat.h) -------------------------
+
+std::uint8_t PmpReplyOpcode(Protocol protocol) noexcept {
+  return static_cast<std::uint8_t>(PmpOpcode(protocol) | 0x80);
+}
+
+bool IsPmpReply(std::string_view payload, std::uint8_t request_opcode) noexcept {
+  if (payload.size() < kPmpHeaderSize) {
+    return false;
+  }
+  if (static_cast<std::uint8_t>(payload[0]) != kPmpVersion) {
+    return false;
+  }
+  // A reply carries the request opcode with the high bit set (RFC 6886 §3.2).
+  return static_cast<std::uint8_t>(payload[1]) == static_cast<std::uint8_t>(request_opcode | 0x80);
+}
+
+std::string PmpEncodeMap(const MappingRequest& request) {
+  std::string out;
+  out.push_back(static_cast<char>(kPmpVersion));
+  out.push_back(static_cast<char>(PmpOpcode(request.protocol)));
+  PutU16(out, 0);  // reserved
+  PutU16(out, request.internal_port);
+  PutU16(out, request.suggested_external_port);
+  PutU32(out, request.lifetime_seconds);
+  return out;
+}
+
+std::string PmpEncodeAddressQuery() {
+  std::string out;
+  out.push_back(static_cast<char>(kPmpVersion));
+  out.push_back(0x00);  // opcode 0: "what is my external address"
+  return out;
+}
+
+Result<Mapping> DecodePmpMapReply(std::string_view payload, Protocol protocol,
+                                 std::uint16_t internal_port) {
+  if (internal_port == 0) {
+    return Error(UV_EINVAL);
+  }
+  if (payload.size() < kPmpMapReplySize) {
+    return Error(UV_EPROTO);
+  }
+  if (static_cast<std::uint8_t>(payload[1]) != PmpReplyOpcode(protocol)) {
+    return Error(UV_EPROTO);
+  }
+  const int error = PmpError(GetU16(payload, 2));
+  if (error != 0) {
+    return Error(error);
+  }
+  if (GetU16(payload, 8) != internal_port) {
+    // 回显的内部端口不是我们的：这是别人的应答（或者网关串了），不能当成自己的映射。
+    return Error(UV_EPROTO);
+  }
+  Mapping mapping;
+  mapping.protocol = protocol;
+  mapping.internal_port = internal_port;
+  mapping.external_port = GetU16(payload, 10);
+  mapping.lifetime_seconds = GetU32(payload, 12);
+  return mapping;
+}
+
+Result<Endpoint> DecodePmpAddressReply(std::string_view payload) {
+  if (payload.size() < kPmpAddressReplySize) {
+    return Error(UV_EPROTO);
+  }
+  const int error = PmpError(GetU16(payload, 2));
+  if (error != 0) {
+    return Error(error);
+  }
+  const auto* address = reinterpret_cast<const std::uint8_t*>(payload.data()) + kPmpHeaderSize;
+  Endpoint endpoint = Ipv4FromBytes(address, 0);
+  if (!endpoint.valid()) {
+    return Error(UV_EPROTO);
+  }
+  return endpoint;
 }
 
 Task<Result<Endpoint>> Pmp::ExternalAddress(CancelToken token) {
