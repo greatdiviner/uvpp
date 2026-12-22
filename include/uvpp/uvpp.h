@@ -10,6 +10,7 @@
 #include <uvpp/buffer.h>
 #include <uvpp/cancel.h>
 #include <uvpp/codec.h>
+#include <uvpp/compress.h>
 #include <uvpp/coro_io.h>
 #include <uvpp/endpoint.h>
 #include <uvpp/error.h>
@@ -22,7 +23,11 @@
 #include <uvpp/mock_stream.h>
 #include <uvpp/fec.h>
 #include <uvpp/http.h>
+#include <uvpp/http_client.h>
+#include <uvpp/http_server.h>
+#include <uvpp/url.h>
 #include <uvpp/websocket.h>
+#include <uvpp/ws_client.h>
 #include <uvpp/filter.h>
 #include <uvpp/kcp.h>
 #include <uvpp/kcp_stream.h>

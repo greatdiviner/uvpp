@@ -128,6 +128,15 @@ class CancelToken {
   explicit CancelToken(std::shared_ptr<detail::CancelState> state) noexcept
       : state_(std::move(state)) {}
 
+  // Left implicitly declared on purpose: a user-declared destructor or copy
+  // constructor would suppress the move operations and every token would become a
+  // shared_ptr copy.
+  CancelToken(const CancelToken&) noexcept = default;
+  CancelToken& operator=(const CancelToken&) noexcept = default;
+  CancelToken(CancelToken&&) noexcept = default;
+  CancelToken& operator=(CancelToken&&) noexcept = default;
+  ~CancelToken() = default;
+
   bool cancelled() const noexcept { return state_ != nullptr && state_->cancelled.load(std::memory_order_acquire); }
   bool valid() const noexcept { return state_ != nullptr; }
 

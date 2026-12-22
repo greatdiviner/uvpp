@@ -178,14 +178,23 @@ class UVPP_API Loop {
   /// Registers/drops a coroutine frame; called by the coroutine machinery, not by
   /// application code. Returns false when the frame was not registered (loop
   /// gone, or already registered).
-  /// Registers a suspended-capable frame. |refcount| reports the frame's owner
-  /// count (1 == only the frame itself) and lets the teardown destroy a tree of
-  /// coroutines leaves-last without ever touching a frame twice.
-  /// |refcount| reports how many owners a frame has, |continuation| the frame that
-  /// awaits it (null for a spawned root). The teardown destroys parents before
-  /// children; without knowing the parent it would have to guess.
+  /// Registers a suspended-capable frame; the teardown uses the three thunks to
+  /// dismantle it safely.
+  ///
+  ///  * |refcount| reports the frame's owner count: 1 means "only the frame
+  ///    itself", so nobody outside can still hand out a `Task`/`JoinHandle` for
+  ///    it. The teardown only destroys such a frame; one with more owners is left
+  ///    for those owners (which are frames being torn down as well), because
+  ///    destroying it here would leave them with a dangling handle.
+  ///  * |continuation| is the frame that awaits this one (null for a spawned
+  ///    root); the teardown destroys parents before children.
+  ///  * |release| drops one owner reference without destroying a frame that still
+  ///    has owners. The teardown uses it for frames whose owner lives outside the
+  ///    registry (a `JoinHandle` the application still holds): the frame survives
+  ///    the loop and its owner finishes it off later.
   bool RegisterCoroutine(void* frame, unsigned (*refcount)(void*) noexcept = nullptr,
-                         void* (*continuation)(void*) noexcept = nullptr) noexcept;
+                         void* (*continuation)(void*) noexcept = nullptr,
+                         void (*release)(void*) noexcept = nullptr) noexcept;
   void UnregisterCoroutine(void* frame) noexcept;
 
   /// Process-wide count of loops whose final uv_loop_close() reported leftover

@@ -261,10 +261,21 @@ TlsStream::TlsStream(std::shared_ptr<Stream> inner, std::shared_ptr<TlsContext> 
   if (options.role == TlsRole::kClient) {
     SSL_set_connect_state(impl_->ssl);
     if (!options.server_name.empty()) {
-      SSL_set_tlsext_host_name(impl_->ssl, options.server_name.c_str());
-      // Hostname check inside the handshake rather than after it: a mismatch must
-      // abort before any application byte is exchanged.
-      SSL_set1_host(impl_->ssl, options.server_name.c_str());
+      // An IP literal is verified against the certificate's IP SAN and is never
+      // sent as SNI (RFC 6066 §3 forbids it); a name is verified as a host name.
+      unsigned char address[16];
+      const bool is_ip = uv_inet_pton(AF_INET, options.server_name.c_str(), address) == 0 ||
+                         uv_inet_pton(AF_INET6, options.server_name.c_str(), address) == 0;
+      if (is_ip) {
+        X509_VERIFY_PARAM* param = SSL_get0_param(impl_->ssl);
+        X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        X509_VERIFY_PARAM_set1_ip_asc(param, options.server_name.c_str());
+      } else {
+        SSL_set_tlsext_host_name(impl_->ssl, options.server_name.c_str());
+        // Hostname check inside the handshake rather than after it: a mismatch
+        // must abort before any application byte is exchanged.
+        SSL_set1_host(impl_->ssl, options.server_name.c_str());
+      }
     }
     SSL_set_verify(impl_->ssl, options.verify_peer ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, nullptr);
   } else {

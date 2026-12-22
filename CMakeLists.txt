@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.19.0
+  VERSION 3.20.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -320,7 +320,8 @@ endif()
 # HTTP/1.1 and WebSocket: head/body framing and frame codec. Message layers only -
 # they never touch a socket themselves, so nothing here needs a dependency.
 if(UVPP_HTTP)
-  target_sources(uvpp PRIVATE src/http.cc src/websocket.cc)
+  target_sources(uvpp PRIVATE src/http.cc src/websocket.cc src/url.cc src/compress.cc
+                              src/http_server.cc src/http_client.cc src/ws_client.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_HTTP=1)
 endif()
 
@@ -521,7 +522,9 @@ if(UVPP_BUILD_TESTS)
     target_sources(uvpp_tests PRIVATE tests/test_kcp.cc tests/test_kcp_stream.cc)
   endif()
   if(UVPP_HTTP)
-    target_sources(uvpp_tests PRIVATE tests/test_http.cc tests/test_websocket.cc)
+    target_sources(uvpp_tests PRIVATE tests/test_http.cc tests/test_websocket.cc tests/test_url.cc
+                                     tests/test_http_server.cc tests/test_compress.cc
+                                     tests/test_ws_deflate.cc)
   endif()
   if(UVPP_TLS)
     target_sources(uvpp_tests PRIVATE tests/test_tls.cc)
@@ -560,7 +563,7 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
     list(APPEND _uvpp_examples kcp_echo)
   endif()
   if(UVPP_HTTP)
-    list(APPEND _uvpp_examples http_server websocket_echo)
+    list(APPEND _uvpp_examples http_server websocket_echo http_client)
   endif()
   foreach(example ${_uvpp_examples})
     add_executable(uvpp_example_${example} examples/${example}.cc)

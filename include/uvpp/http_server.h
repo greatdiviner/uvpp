@@ -1,0 +1,243 @@
+// uvpp - a small RAII / smart-pointer C++ wrapper around libuv.
+//
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <uvpp/cancel.h>
+#include <uvpp/compress.h>
+#include <uvpp/endpoint.h>
+#include <uvpp/export.h>
+#include <uvpp/http.h>
+#include <uvpp/result.h>
+#include <uvpp/service.h>
+#include <uvpp/stream.h>
+#include <uvpp/task.h>
+#include <uvpp/websocket.h>
+
+#include <chrono>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#if defined(UVPP_HAS_TLS)
+#include <uvpp/tls.h>
+#endif
+
+namespace uvpp {
+
+namespace http {
+
+struct ServerOptions;
+class RequestContext;
+class Server;
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 server: listener + routing + keep-alive loop + TLS + upgrades
+// ---------------------------------------------------------------------------
+//
+// The pieces below `Connection` that every service writes by hand: an accept
+// loop with a connection cap, one keep-alive loop per connection with an idle
+// deadline, a route table, error responses that are actually correct (405 with
+// `Allow`, 413 when the body is over budget, 431 when the head is), graceful
+// shutdown, and the WebSocket upgrade handoff.
+//
+// Deliberate choices:
+//
+//   * **Bodies are read before the handler runs, bounded by
+//     `Limits::max_body_bytes`.** A handler that needs to stream a 10 GB upload
+//     takes `connection()` and reads chunks itself; the default path is the one
+//     that cannot be used to exhaust memory.
+//   * **A handler that returns without responding gets a 500.** Silence on a
+//     keep-alive connection is indistinguishable from a hang, and turning it into
+//     a response keeps the connection reusable - and makes the bug visible.
+//   * **`HEAD` falls back to the `GET` route** and suppresses the body while
+//     keeping `Content-Length`, which is what RFC 9110 §9.3.2 asks for and what
+//     clients actually expect.
+//   * **No cookies, no middleware chain, no content negotiation.** Those are
+//     policy; the route table is not the place to grow them.
+
+struct ServerOptions {
+  Limits limits{};
+
+  /// Connections served at once. The accept loop stops accepting while at the
+  /// cap instead of queueing without bound.
+  std::size_t max_connections = 1024;
+
+  /// A keep-alive connection that sends nothing for this long is closed. Zero
+  /// disables the idle deadline (a client that never speaks then holds a
+  /// descriptor forever - leave it on unless you mean it).
+  std::chrono::milliseconds idle_timeout{60'000};
+
+  /// Default grace period for `Shutdown()`.
+  std::chrono::milliseconds shutdown_grace{5'000};
+
+  /// When set, every connection is wrapped in a `TlsStream` (HTTPS/WSS).
+  std::shared_ptr<TlsContext> tls;
+
+  /// Answer `Upgrade: websocket` requests (there must be a matching
+  /// `OnWebSocket` route; otherwise the request falls through to the normal
+  /// table and a plain 404).
+  bool websocket = true;
+  ws::Options websocket_options{};
+
+  /// `Server:` header, sent unless the response sets its own.
+  std::string server_header = "uvpp";
+
+  /// Compress buffered responses when the peer asked for it. Off by default, and
+  /// deliberately blind to the streaming path: a handler that writes its own
+  /// chunks chooses its own coding. See `CompressionOptions` for the BREACH note.
+  CompressionOptions compression{};
+};
+
+/// What a handler is given: the request, its body, and the way to answer.
+///
+/// One context per request; valid only until the handler returns.
+class UVPP_API RequestContext {
+ public:
+  RequestContext(const RequestContext&) = delete;
+  RequestContext& operator=(const RequestContext&) = delete;
+
+  const Request& request() const noexcept { return *request_; }
+  /// Path only, percent-encoded exactly as it arrived.
+  std::string_view path() const noexcept { return path_; }
+  /// Query string without `?`, or empty.
+  std::string_view query() const noexcept { return query_; }
+  /// Whole buffered body (empty when the request had none).
+  std::string_view body() const noexcept { return body_; }
+  /// For streaming out a large response, or reading an upload the framework did
+  /// not buffer.
+  Connection& connection() noexcept { return *connection_; }
+  Loop* loop() const noexcept;
+  /// `peer_name` of the transport, e.g. `127.0.0.1:53012`.
+  std::string_view peer() const noexcept { return peer_; }
+  /// True when the method was `HEAD` (the body is suppressed automatically).
+  bool head_request() const noexcept { return head_request_; }
+  /// True once a response was written (or a WebSocket upgraded the connection).
+  bool responded() const noexcept { return responded_; }
+
+  /// Status + body, `Content-Type` set when non-empty.
+  Task<Result<void>> Respond(int status, std::string_view body,
+                             std::string_view content_type = "text/plain; charset=utf-8",
+                             CancelToken token = {});
+  Task<Result<void>> RespondJson(int status, std::string_view json, CancelToken token = {});
+  /// Full control over the head; the body is written with `Content-Length`.
+  Task<Result<void>> Respond(const Response& head, std::string_view body, CancelToken token = {});
+  /// Writes only the head (chunked unless `Content-Length` is set); the handler
+  /// then uses `connection().WriteBody()` / `EndBody()`.
+  Task<Result<void>> WriteHead(int status,
+                               std::string_view content_type = "text/plain; charset=utf-8",
+                               CancelToken token = {});
+
+ private:
+  friend class Server;
+
+  RequestContext() = default;
+
+  const ServerOptions* options_ = nullptr;
+  const Request* request_ = nullptr;
+  Connection* connection_ = nullptr;
+  std::string path_;
+  std::string query_;
+  std::string body_;
+  std::string peer_;
+  /// Fills |out_body| and rewrites |head| when this response should be encoded.
+  bool MaybeCompress(Response& head, std::string_view body, std::string* out_body) const;
+
+  bool head_request_ = false;
+  bool responded_ = false;
+  bool upgraded_ = false;
+};
+
+class UVPP_API Server : public std::enable_shared_from_this<Server> {
+ public:
+  using Handler = std::function<Task<void>(RequestContext&)>;
+  /// Called after the 101 went out. Return to end the conversation; the server
+  /// then sends the close frame (code 1000) and closes the transport.
+  using UpgradeHandler = std::function<Task<void>(RequestContext&, std::shared_ptr<ws::Connection>)>;
+
+  /// Binds and listens. The returned server is not serving yet: run `Serve()`.
+  static Result<std::shared_ptr<Server>> Listen(Loop* loop, const Endpoint& local,
+                                                ServerOptions options = {});
+
+  Server(const Server&) = delete;
+  Server& operator=(const Server&) = delete;
+  ~Server();
+
+  // --- routes ----------------------------------------------------------------
+  //
+  // First match wins, in registration order. A path ending in `*` is a prefix
+  // match (`/api/*` matches `/api/v1/x`), everything else is exact. Query strings
+  // are not part of the match.
+
+  void On(Method method, std::string path, Handler handler);
+  void OnGet(std::string path, Handler handler);
+  void OnHead(std::string path, Handler handler);
+  void OnPost(std::string path, Handler handler);
+  void OnPut(std::string path, Handler handler);
+  void OnDel(std::string path, Handler handler);
+  void OnAny(std::string path, Handler handler);
+  void OnWebSocket(std::string path, UpgradeHandler handler);
+
+  // --- lifecycle -------------------------------------------------------------
+
+  /// The accept loop. One connection at a time is dispatched to its own
+  /// coroutine; returns when the listener stops (any accept error ends the loop).
+  Task<Result<void>> Serve(CancelToken token = {});
+
+  /// `http.Server.Shutdown` shape: stop accepting, half-close every connection,
+  /// wait for the last handler, then force what is left.
+  Task<Result<StopReport>> Shutdown(std::chrono::milliseconds grace, CancelToken token = {});
+  Task<Result<StopReport>> Shutdown(CancelToken token = {}) {
+    return Shutdown(options_.shutdown_grace, token);
+  }
+
+  /// Hard stop: closes the listener and every live connection now.
+  void Close() noexcept;
+
+  const Endpoint& local_endpoint() const noexcept { return local_; }
+  std::size_t ConnectionCount() const noexcept { return sessions_.size(); }
+  SessionSet& sessions() noexcept { return sessions_; }
+  const ServerOptions& options() const noexcept { return options_; }
+
+ private:
+  Server(Loop* loop, Endpoint local, ServerOptions options,
+         std::shared_ptr<TcpListener> listener);
+
+  struct Route {
+    Method method = Method::kGet;
+    bool any_method = false;
+    std::string path;
+    bool prefix = false;
+    std::size_t upgrade = 0;  ///< index into upgrades_, 0 = plain route
+    Handler handler;
+  };
+
+  struct UpgradeRoute {
+    std::string path;
+    bool prefix = false;
+    UpgradeHandler handler;
+  };
+
+  Task<void> HandleConnection(std::shared_ptr<Stream> raw);
+
+  const Route* Find(Method method, std::string_view path) const;
+  const UpgradeRoute* FindUpgrade(std::string_view path) const;
+  std::string AllowHeader(std::string_view path) const;
+
+  Loop* loop_;
+  Endpoint local_;
+  ServerOptions options_;
+  std::shared_ptr<TcpListener> listener_;
+  SessionSet sessions_;
+  std::vector<Route> routes_;
+  std::vector<UpgradeRoute> upgrades_;
+  bool serving_ = false;
+};
+
+}  // namespace http
+
+}  // namespace uvpp

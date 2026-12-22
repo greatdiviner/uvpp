@@ -97,6 +97,7 @@ struct Loop::Impl {
   struct CoroutineEntry {
     unsigned (*refcount)(void*) noexcept = nullptr;
     void* (*continuation)(void*) noexcept = nullptr;
+    void (*release)(void*) noexcept = nullptr;
   };
   std::unordered_map<void*, CoroutineEntry> coroutines;
 
@@ -181,33 +182,44 @@ struct Loop::Impl {
   /// the destructors (that is, the `defer` blocks) of frames that will never be
   /// resumed again. The frame is removed from the set *before* being destroyed so
   /// a nested unregister (the promise still thinks it is registered) is a no-op.
+  ///
+  /// Two invariants keep this from touching a frame twice, which used to show up
+  /// as a heap-use-after-free in a `Task`/`JoinHandle` destructor:
+  ///
+  ///  1. **Parents before children.** A nested frame awaits its child by value,
+  ///     so the child's owner count is 1 while the parent is still alive.
+  ///     Destroying the child first would make the parent's `Task` destructor
+  ///     decrement freed memory. The registry records each frame's
+  ///     `continuation` - the frame that awaits it - and the teardown destroys a
+  ///     frame only when nothing left in the registry awaits it.
+  ///  2. **Only unowned frames are destroyed.** A spawned frame with a live
+  ///     `JoinHandle` elsewhere counts 2 owners (itself plus the handle).
+  ///     Destroying it anyway would leave the handle pointing at freed memory, so
+  ///     the teardown skips it and revisits it after the owner's frame is gone
+  ///     (destroying that frame releases the handle, dropping the count to 1).
+  ///     Frames whose extra owner lives *outside* the registry never reach 1; for
+  ///     those the teardown gives up its own reference and leaves the frame for
+  ///     its owner, which destroys it later without ever touching this loop.
+  ///
+  /// One entry at a time, never holding the mutex across destroy(): a destroy
+  /// unregisters (or registers) other frames, and that takes the same lock.
   void DestroyCoroutines() {
-    // Order matters, and a refcount cannot express it: a nested frame awaits its
-    // child by value, so the *child's* refcount is 1 while the parent is still
-    // alive. Destroying the child first would make the parent's `Task` destructor
-    // decrement freed memory (a real heap-use-after-free, seen in ASan).
-    //
-    // The registry therefore also records each frame's `continuation` - the frame
-    // that awaits it - and the teardown repeatedly destroys a frame that nothing
-    // waits on. Destroying it runs its destructors, which release the Tasks it
-    // owns, which destroys the children (and unregisters them): a tree peels from
-    // the top down, and the registry stays consistent because every destroy path
-    // unregisters first.
-    //
-    // One entry at a time, never holding the mutex across destroy(): a destroy
-    // unregisters (or registers) other frames, and that takes the same lock.
     for (;;) {
       void* victim = nullptr;
       {
         std::lock_guard<std::mutex> lock(coro_mutex);
         for (const auto& entry : coroutines) {
           void* parent = entry.second.continuation != nullptr ? entry.second.continuation(entry.first) : nullptr;
-          const bool awaited = parent != nullptr && coroutines.find(parent) != coroutines.end();
-          if (!awaited) {
-            victim = entry.first;
-            coroutines.erase(entry.first);  // erase before destroy: the frame is going away
-            break;
+          if (parent != nullptr && coroutines.find(parent) != coroutines.end()) {
+            continue;  // still awaited: its owner goes first
           }
+          const unsigned refs = entry.second.refcount != nullptr ? entry.second.refcount(entry.first) : 1u;
+          if (refs > 1u) {
+            continue;  // a handle outside this registry owns it; revisit it later
+          }
+          victim = entry.first;
+          coroutines.erase(entry.first);  // erase before destroy: the frame is going away
+          break;
         }
       }
       if (victim == nullptr) {
@@ -216,21 +228,33 @@ struct Loop::Impl {
       std::coroutine_handle<>::from_address(victim).destroy();
     }
 
-    // Anything left awaits a frame that is not registered (a cycle, which the
-    // language cannot produce, or a frame owned from outside the registry by a
-    // JoinHandle the caller still holds). Destroy it anyway: a loop teardown must
-    // not leave frames behind, and a handle outliving its loop is unsupported.
+    // What is left is either awaited from outside the registry (a `JoinHandle`
+    // the application still holds) or waits on such a frame. Destroying them here
+    // would hand their owners a dangling handle, so drop this loop's own
+    // reference instead: the frame stays alive, unregistered (a later release
+    // will not touch the loop that is about to disappear), and its owner destroys
+    // it. A loop teardown must not leave frames *running* - these are suspended
+    // and can never be resumed again, they only wait for their owner's release.
     for (;;) {
       void* leftover = nullptr;
+      void (*release)(void*) noexcept = nullptr;
       {
         std::lock_guard<std::mutex> lock(coro_mutex);
         if (coroutines.empty()) {
           break;
         }
-        leftover = coroutines.begin()->first;
-        coroutines.erase(coroutines.begin());
+        auto it = coroutines.begin();
+        leftover = it->first;
+        release = it->second.release;
+        coroutines.erase(it);
       }
-      std::coroutine_handle<>::from_address(leftover).destroy();
+      if (release != nullptr) {
+        release(leftover);
+      } else {
+        // Registered without a release thunk: nothing can own it besides this
+        // registry, so destroying it cannot dangle.
+        std::coroutine_handle<>::from_address(leftover).destroy();
+      }
     }
   }
 
@@ -657,12 +681,13 @@ std::size_t Loop::LiveCoroutines() const noexcept {
 }
 
 bool Loop::RegisterCoroutine(void* frame, unsigned (*refcount)(void*) noexcept,
-                             void* (*continuation)(void*) noexcept) noexcept {
+                             void* (*continuation)(void*) noexcept,
+                             void (*release)(void*) noexcept) noexcept {
   if (frame == nullptr) {
     return false;
   }
   std::lock_guard<std::mutex> lock(impl_->coro_mutex);
-  return impl_->coroutines.insert_or_assign(frame, Impl::CoroutineEntry{refcount, continuation}).second;
+  return impl_->coroutines.insert_or_assign(frame, Impl::CoroutineEntry{refcount, continuation, release}).second;
 }
 
 void Loop::UnregisterCoroutine(void* frame) noexcept {

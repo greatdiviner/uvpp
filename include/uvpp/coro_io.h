@@ -433,8 +433,14 @@ inline ResolveAwaiter Lookup(Resolver* resolver, std::string host, std::string s
   return ResolveAwaiter(resolver, std::move(host), std::move(service));
 }
 
-/// `co_await Lookup(resolver, "example.com", ResolveOptions{.service = "443",
-/// .family = AF_INET})` - when the family filter or numeric_host matters.
+/// `ResolveOptions options{.service = "443", .family = AF_INET};
+/// co_await Lookup(resolver, "example.com", options)` - when the family filter or
+/// the numeric host matters. Named, never braced-inline: GCC 11 double-destroys
+/// an aggregate temporary created inside a `co_await` full-expression
+/// (docs/DESIGN.md, "GCC 11 coroutine caveats"). A *defaulted* argument such as
+/// `const ResolveOptions& = {}` is the same trap - it is materialised in the
+/// caller's frame - which is why the public API never defaults an owning
+/// aggregate and offers a short overload instead.
 inline ResolveAwaiter Lookup(Resolver* resolver, std::string host, ResolveOptions options) {
   return ResolveAwaiter(resolver, std::move(host), std::move(options));
 }

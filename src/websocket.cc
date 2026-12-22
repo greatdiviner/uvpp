@@ -6,7 +6,14 @@
 
 #include <uv.h>
 
+#include <algorithm>
 #include <cstring>
+#include <string>
+#include <vector>
+
+#if defined(UVPP_HAS_ZLIB)
+#include <zlib.h>
+#endif
 
 namespace uvpp {
 
@@ -320,9 +327,193 @@ bool ValidateClientKey(std::string_view key) {
 // Connection
 // ---------------------------------------------------------------------------
 
+
+// --- permessage-deflate (RFC 7692) ------------------------------------------
+//
+// One direction of the extension. A fresh context per message is the default
+// (what browsers do); a kept context is only allowed when the peer negotiated it,
+// and it is what `no_context_takeover = false` buys. Both modes share the code:
+// "fresh" is just a reset before every message.
+namespace {
+
+#if defined(UVPP_HAS_ZLIB)
+
+/// Raw deflate/inflate (RFC 1951 - the 4-byte sync tail is what makes it a
+/// message boundary, not a stream header).
+class DeflateCodec {
+ public:
+  DeflateCodec() = default;
+  DeflateCodec(const DeflateCodec&) = delete;
+  DeflateCodec& operator=(const DeflateCodec&) = delete;
+
+  ~DeflateCodec() { Close(); }
+
+  bool Ready() const noexcept { return ready_; }
+
+  void Close() noexcept {
+    if (!ready_) return;
+    if (compress_) {
+      deflateEnd(&stream_);
+    } else {
+      inflateEnd(&stream_);
+    }
+    ready_ = false;
+  }
+
+  bool Start(bool compress, int level, int window_bits) {
+    Close();
+    std::memset(&stream_, 0, sizeof(stream_));
+    compress_ = compress;
+    const int window = window_bits < 8 ? 8 : (window_bits > 15 ? 15 : window_bits);
+    const int rc = compress
+                       ? deflateInit2(&stream_, level, Z_DEFLATED, -window, 8, Z_DEFAULT_STRATEGY)
+                       : inflateInit2(&stream_, -window);
+    if (rc != Z_OK) return false;
+    ready_ = true;
+    return true;
+  }
+
+  /// Compresses one message and drops the `00 00 FF FF` sync tail, which
+  /// permessage-deflate carries out of band.
+  Result<std::string> Compress(std::string_view input) {
+    if (!ready_ || !compress_) return Error(UV_EINVAL);
+    stream_.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
+    stream_.avail_in = static_cast<uInt>(input.size());
+    std::string out;
+    out.resize(std::max<std::size_t>(64, input.size() / 2 + 64));
+    std::size_t produced = 0;
+    for (;;) {
+      stream_.next_out = reinterpret_cast<Bytef*>(out.data()) + produced;
+      stream_.avail_out = static_cast<uInt>(out.size() - produced);
+      const int rc = deflate(&stream_, Z_SYNC_FLUSH);
+      produced = out.size() - stream_.avail_out;
+      if (rc != Z_OK && rc != Z_BUF_ERROR) return Error(UV_EIO);
+      if (stream_.avail_out != 0) break;  // the flush fit: done
+      out.resize(out.size() * 2);
+    }
+    out.resize(produced);
+    if (out.size() >= 4 &&
+        std::memcmp(out.data() + out.size() - 4, "\x00\x00\xff\xff", 4) == 0) {
+      out.resize(out.size() - 4);
+    }
+    return out;
+  }
+
+  /// Inflates one message, bounded by |max_output| (the decompression-bomb guard
+  /// has to be here: the wire size says nothing about the decoded size).
+  Result<std::string> Decompress(std::string_view input, std::size_t max_output) {
+    if (!ready_ || compress_) return Error(UV_EINVAL);
+    std::string fed(input);
+    fed.append("\x00\x00\xff\xff", 4);  // restore the tail the wire format strips
+    stream_.next_in = reinterpret_cast<Bytef*>(fed.data());
+    stream_.avail_in = static_cast<uInt>(fed.size());
+    const std::size_t ceiling = max_output > (1u << 30) ? max_output : max_output + 1;
+    std::string out;
+    out.resize(std::max<std::size_t>(256, std::min<std::size_t>(ceiling, input.size() * 4 + 64)));
+    std::size_t produced = 0;
+    for (;;) {
+      stream_.next_out = reinterpret_cast<Bytef*>(out.data()) + produced;
+      stream_.avail_out = static_cast<uInt>(out.size() - produced);
+      const int rc = inflate(&stream_, Z_NO_FLUSH);
+      produced = out.size() - stream_.avail_out;
+      if (produced > max_output) return Error(UV_EMSGSIZE);
+      if (rc == Z_STREAM_END) break;
+      if (rc != Z_OK && rc != Z_BUF_ERROR) return Error(UV_EIO);
+      if (stream_.avail_out != 0 && stream_.avail_in == 0) break;  // drained
+      if (produced >= out.size()) {
+        if (out.size() >= ceiling) return Error(UV_EMSGSIZE);
+        out.resize(std::min(ceiling, out.size() * 2));
+      } else if (rc == Z_BUF_ERROR) {
+        return Error(UV_EIO);  // no input, no output, nowhere to go
+      }
+    }
+    out.resize(produced);
+    return out;
+  }
+
+ private:
+  z_stream stream_{};
+  bool ready_ = false;
+  bool compress_ = false;
+};
+
+#else
+
+/// Without zlib the extension simply cannot be negotiated; the stubs keep the
+/// call sites unconditional.
+class DeflateCodec {
+ public:
+  bool Ready() const noexcept { return false; }
+  void Close() noexcept {}
+  bool Start(bool, int, int) { return false; }
+  Result<std::string> Compress(std::string_view) { return Error(UV_ENOTSUP); }
+  Result<std::string> Decompress(std::string_view, std::size_t) { return Error(UV_ENOTSUP); }
+};
+
+#endif  // UVPP_HAS_ZLIB
+
+/// The one extension token this layer knows.
+bool IsPerMessageDeflate(std::string_view entry) {
+  const std::string_view token = http::Trim(entry.substr(0, entry.find(';')));
+  return http::IEquals(token, "permessage-deflate");
+}
+
+/// True when |extension| (an `Sec-WebSocket-Extensions` value, possibly a list)
+/// carries a `permessage-deflate` entry whose `server_max_window_bits`, if any, we
+/// can honour. We only do 15-bit windows, so anything else is declined rather than
+/// silently ignored - a peer that asked for a smaller window and got 15 would be
+/// entitled to drop the connection.
+bool OffersPerMessageDeflate(std::string_view extension, bool* peer_server_no_takeover,
+                            bool* peer_client_no_takeover) {
+  std::string_view rest = extension;
+  while (!rest.empty()) {
+    const std::size_t comma = rest.find(',');
+    const std::string_view entry = rest.substr(0, comma);
+    rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+    if (!IsPerMessageDeflate(entry)) continue;
+    bool ok = true;
+    std::string_view params = entry.substr(entry.find(';') == std::string_view::npos
+                                               ? entry.size()
+                                               : entry.find(';') + 1);
+    while (!params.empty()) {
+      const std::size_t semi = params.find(';');
+      const std::string_view param = http::Trim(params.substr(0, semi));
+      params = semi == std::string_view::npos ? std::string_view{} : params.substr(semi + 1);
+      if (param.empty()) continue;
+      const std::size_t equals = param.find('=');
+      const std::string_view name = http::Trim(param.substr(0, equals));
+      const std::string_view value =
+          equals == std::string_view::npos ? std::string_view{} : http::Trim(param.substr(equals + 1));
+      if (http::IEquals(name, "server_max_window_bits") ||
+          http::IEquals(name, "client_max_window_bits")) {
+        // An empty value is the client saying "pick one"; we pick 15.
+        if (!value.empty() && value != "15") ok = false;
+      } else if (http::IEquals(name, "server_no_context_takeover")) {
+        *peer_server_no_takeover = true;
+      } else if (http::IEquals(name, "client_no_context_takeover")) {
+        *peer_client_no_takeover = true;
+      }
+      // Unknown parameters are ignored, as RFC 7692 requires.
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+/// `permessage-deflate; server_no_context_takeover; client_no_context_takeover`.
+std::string DeflateExtensionHeader(bool no_context_takeover) {
+  std::string value = "permessage-deflate";
+  if (no_context_takeover) value += "; server_no_context_takeover; client_no_context_takeover";
+  return value;
+}
+
+}  // namespace
+
 struct Connection::Impl {
   struct FrameHeader {
     bool fin = true;
+    /// Reserved bits, raw (bit 2 is RSV1). Only permessage-deflate may use one.
+    unsigned char rsv = 0;
     Opcode opcode = Opcode::kText;
     std::uint64_t length = 0;
     bool masked = false;
@@ -337,6 +528,37 @@ struct Connection::Impl {
   bool close_sent = false;
   std::uint16_t close_code = 0;
   std::string close_reason;
+
+  // permessage-deflate state. `deflate` is true only when the handshake agreed.
+  bool deflate = false;
+  bool send_takeover = false;
+  bool recv_takeover = false;
+  DeflateCodec send_codec;
+  DeflateCodec recv_codec;
+  std::size_t deflate_min_bytes = 128;
+  int deflate_level = 6;
+
+  /// Compresses one outgoing message; on |out_compressed| == false the caller
+  /// sends the payload as-is, without RSV1.
+  Result<std::string> EncodeMessage(std::string_view payload, bool* out_compressed) {
+    *out_compressed = false;
+    if (!deflate || payload.size() < deflate_min_bytes) return std::string(payload);
+    if (!send_takeover || !send_codec.Ready()) {
+      if (!send_codec.Start(true, deflate_level, 15)) return Error(UV_ENOTSUP);
+    }
+    Result<std::string> encoded = send_codec.Compress(payload);
+    if (!encoded) return Error(encoded.error());
+    if (encoded->size() >= payload.size()) return std::string(payload);  // deflate lost
+    *out_compressed = true;
+    return encoded;
+  }
+
+  Result<std::string> DecodeMessage(std::string_view payload, std::size_t max_output) {
+    if (!recv_takeover || !recv_codec.Ready()) {
+      if (!recv_codec.Start(false, 0, 15)) return Error(UV_ENOTSUP);
+    }
+    return recv_codec.Decompress(payload, max_output);
+  }
 
   Task<Result<bool>> Fill(CancelToken token) {
     auto chunk = co_await stream->Read(std::move(token));
@@ -368,7 +590,7 @@ struct Connection::Impl {
     const auto b1 = static_cast<unsigned char>(raw[1]);
     FrameHeader header;
     header.fin = (b0 & 0x80) != 0;
-    if ((b0 & 0x70) != 0) co_return Error(UV_EPROTO);  // no extensions negotiated
+    header.rsv = static_cast<unsigned char>((b0 & 0x70) >> 4);  // validated by ReadMessage
     header.opcode = static_cast<Opcode>(b0 & 0x0f);
     switch (header.opcode) {
       case Opcode::kContinuation:
@@ -426,12 +648,14 @@ struct Connection::Impl {
     co_return Result<void>();
   }
 
-  Task<Result<void>> WriteFrame(Opcode opcode, std::string_view payload, CancelToken token) {
+  Task<Result<void>> WriteFrame(Opcode opcode, std::string_view payload, CancelToken token,
+                                bool rsv1 = false) {
     if (close_sent && opcode != Opcode::kClose) co_return Error(UV_EPIPE);
 
     std::string header;
     header.reserve(14);
-    header.push_back(static_cast<char>(0x80 | static_cast<std::uint8_t>(opcode)));
+    header.push_back(static_cast<char>(0x80 | (rsv1 ? 0x40 : 0x00) |
+                                       static_cast<std::uint8_t>(opcode)));
     const bool mask = is_client;
     const unsigned char mask_bit = mask ? 0x80 : 0x00;
     if (payload.size() < 126) {
@@ -488,8 +712,27 @@ struct Connection::Impl {
 Connection::Connection() : impl_(std::make_unique<Impl>()) {}
 Connection::~Connection() = default;
 
+bool DeflateAvailable() noexcept {
+#if defined(UVPP_HAS_ZLIB)
+  return true;
+#else
+  return false;
+#endif
+}
+
 std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, bool is_client,
                                                Options options, std::string leftover, int* error) {
+  detail::WsNegotiated negotiated;
+  negotiated.deflate = options.deflate.enabled && DeflateAvailable();
+  negotiated.send_takeover = !options.deflate.no_context_takeover;
+  negotiated.recv_takeover = !options.deflate.no_context_takeover;
+  return Create(std::move(stream), is_client, std::move(options), std::move(leftover), negotiated,
+                error);
+}
+
+std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, bool is_client,
+                                               Options options, std::string leftover,
+                                               const detail::WsNegotiated& negotiated, int* error) {
   if (stream == nullptr || options.max_message_bytes == 0) {
     if (error != nullptr) *error = UV_EINVAL;
     return nullptr;
@@ -497,7 +740,13 @@ std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, b
   auto connection = std::shared_ptr<Connection>(new Connection());
   connection->impl_->stream = std::move(stream);
   connection->impl_->is_client = is_client;
-  connection->impl_->options = options;
+  connection->impl_->deflate = negotiated.deflate;
+  connection->impl_->send_takeover = negotiated.send_takeover;
+  connection->impl_->recv_takeover = negotiated.recv_takeover;
+  connection->impl_->deflate_min_bytes = options.deflate.min_bytes;
+  const int level = options.deflate.level;
+  connection->impl_->deflate_level = level < 1 ? 1 : (level > 9 ? 9 : level);
+  connection->impl_->options = std::move(options);
   connection->impl_->buffer = std::move(leftover);
   if (error != nullptr) *error = 0;
   return connection;
@@ -509,6 +758,8 @@ bool Connection::is_client() const { return impl_->is_client; }
 
 bool Connection::closed() const { return impl_->closed; }
 
+bool Connection::deflate_active() const { return impl_->deflate; }
+
 std::uint16_t Connection::close_code() const { return impl_->close_code; }
 
 std::string Connection::close_reason() const { return impl_->close_reason; }
@@ -517,6 +768,7 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
   if (impl_->closed) co_return Error(UV_EOF);
 
   bool started = false;
+  bool compressed = false;
   Message message;
 
   for (;;) {
@@ -526,6 +778,16 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
       co_return co_await impl_->Fail(UV_EPROTO, 1002);
     }
     const Impl::FrameHeader& hdr = *hdr_result;
+
+    if (hdr.rsv != 0) {
+      // RSV1 means "this message is deflated" and may only appear on the first
+      // frame of a data message that was negotiated for it. Everything else is a
+      // protocol error, not something to guess about.
+      if (hdr.rsv != 0x4 || !impl_->deflate || IsControl(hdr.opcode) || started) {
+        co_return co_await impl_->Fail(UV_EPROTO, 1002);
+      }
+      compressed = true;
+    }
 
     if (IsControl(hdr.opcode)) {
       std::string payload;
@@ -588,6 +850,8 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
       message.payload.clear();
     }
 
+    // Bounded on the wire *and* (after inflation) on the message, so a 1 KB
+    // compressed bomb cannot expand past the same limit.
     if (message.payload.size() + hdr.length > impl_->options.max_message_bytes) {
       co_return co_await impl_->Fail(UV_EMSGSIZE, 1009);
     }
@@ -598,6 +862,15 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
     message.payload += payload;
 
     if (!hdr.fin) continue;
+
+    if (compressed) {
+      Result<std::string> plain = impl_->DecodeMessage(message.payload, impl_->options.max_message_bytes);
+      if (!plain) {
+        if (plain.error() == UV_EMSGSIZE) co_return co_await impl_->Fail(UV_EMSGSIZE, 1009);
+        co_return co_await impl_->Fail(UV_EPROTO, 1007);
+      }
+      message.payload = std::move(*plain);
+    }
 
     if (message.opcode == Opcode::kText && impl_->options.validate_utf8 &&
         !ValidUtf8(message.payload)) {
@@ -615,7 +888,10 @@ Task<Result<void>> Connection::WriteMessage(Opcode opcode, std::string_view payl
   if (opcode == Opcode::kText && impl_->options.validate_utf8 && !ValidUtf8(payload)) {
     co_return Error(UV_EINVAL);
   }
-  co_return co_await impl_->WriteFrame(opcode, payload, token);
+  bool compressed = false;
+  Result<std::string> encoded = impl_->EncodeMessage(payload, &compressed);
+  if (!encoded) co_return Error(encoded.error());
+  co_return co_await impl_->WriteFrame(opcode, *encoded, token, compressed);
 }
 
 Task<Result<void>> Connection::Ping(std::string_view payload, CancelToken token) {
@@ -657,9 +933,40 @@ std::string RandomKey() {
 
 }  // namespace
 
-Task<Result<std::shared_ptr<Connection>>> Accept(http::Connection& http,
-                                                 const http::Request& request, Options options,
-                                                 CancelToken token) {
+// --- owning inputs, kept out of the coroutine frame ------------------------
+//
+// Resumed coroutines on GCC 11 mis-handle class-type parameters: a reference
+// parameter gets aliased with a local derived from it and the parameter copy is
+// destroyed twice, which shows up as a double free of a std::string buffer the
+// moment the frame dies. Pointers and shared_ptr parameters are fine, so the
+// public coroutines below take only those and keep everything that owns memory
+// in a heap object (docs/DESIGN.md, "Coroutine parameters").
+namespace {
+
+struct AcceptOp {
+  AcceptOp(http::Connection& c, const http::Request& r, const Options& o, CancelToken t)
+      : connection(&c), request(r), options(o), token(std::move(t)) {}
+
+  http::Connection* connection;
+  http::Request request;
+  Options options;
+  CancelToken token;
+};
+
+struct DialOp {
+  DialOp(std::shared_ptr<Stream> s, const HandshakeOptions& h, const Options& o, CancelToken t)
+      : stream(std::move(s)), handshake(h), options(o), token(std::move(t)) {}
+
+  std::shared_ptr<Stream> stream;
+  HandshakeOptions handshake;
+  Options options;
+  CancelToken token;
+};
+
+Task<Result<std::shared_ptr<Connection>>> RunAccept(std::shared_ptr<AcceptOp> op) {
+  http::Connection& http = *op->connection;
+  const http::Request& request = op->request;
+  const CancelToken& token = op->token;
 
   const std::string* upgrade = request.headers.Get("Upgrade");
   const std::string* connection = request.headers.Get("Connection");
@@ -697,16 +1004,43 @@ Task<Result<std::shared_ptr<Connection>>> Accept(http::Connection& http,
   switching.headers.Set("Connection", "Upgrade");
   switching.headers.Set("Sec-WebSocket-Accept", AcceptKey(http::Trim(*key)));
 
+  detail::WsNegotiated negotiated;
+  if (op->options.deflate.enabled && DeflateAvailable()) {
+    const std::string* extension = request.headers.Get("Sec-WebSocket-Extensions");
+    bool peer_server_no_takeover = false;
+    bool peer_client_no_takeover = false;
+    if (extension != nullptr &&
+        OffersPerMessageDeflate(*extension, &peer_server_no_takeover, &peer_client_no_takeover)) {
+      negotiated.deflate = true;
+      if (op->options.deflate.no_context_takeover) {
+        // Our choice, and it binds the peer: both directions get a fresh context.
+        negotiated.send_takeover = false;
+        negotiated.recv_takeover = false;
+        switching.headers.Set("Sec-WebSocket-Extensions",
+                              DeflateExtensionHeader(true));
+      } else {
+        // We keep our send context; honour a peer that asked us not to.
+        negotiated.send_takeover = !peer_server_no_takeover;
+        negotiated.recv_takeover = !peer_client_no_takeover;
+        switching.headers.Set("Sec-WebSocket-Extensions",
+                              DeflateExtensionHeader(false));
+      }
+    }
+  }
+
   UVPP_TRY_VOID(co_await http.WriteResponse(switching, {}, token));
 
   auto stream = http.stream();
   std::string leftover = http.TakeBuffered();
-  co_return Connection::Create(std::move(stream), false, options, std::move(leftover));
+  co_return Connection::Create(std::move(stream), false, op->options, std::move(leftover),
+                               negotiated, nullptr);
 }
 
-Task<Result<std::shared_ptr<Connection>>> Dial(std::shared_ptr<Stream> stream,
-                                               HandshakeOptions handshake, Options options,
-                                               CancelToken token) {
+Task<Result<std::shared_ptr<Connection>>> RunDial(std::shared_ptr<DialOp> op) {
+  std::shared_ptr<Stream>& stream = op->stream;
+  HandshakeOptions& handshake = op->handshake;
+  const CancelToken& token = op->token;
+
   if (stream == nullptr || handshake.host.empty()) co_return Error(UV_EINVAL);
 
   auto http = http::Connection::Create(stream);
@@ -723,6 +1057,11 @@ Task<Result<std::shared_ptr<Connection>>> Dial(std::shared_ptr<Stream> stream,
   request.headers.Set("Sec-WebSocket-Version", "13");
   if (!handshake.subprotocol.empty()) {
     request.headers.Set("Sec-WebSocket-Protocol", handshake.subprotocol);
+  }
+  if (op->options.deflate.enabled && DeflateAvailable() &&
+      !request.headers.Has("Sec-WebSocket-Extensions")) {
+    request.headers.Set("Sec-WebSocket-Extensions",
+                        DeflateExtensionHeader(op->options.deflate.no_context_takeover));
   }
   for (const auto& header : handshake.headers) {
     request.headers.Set(header.first, header.second);
@@ -744,8 +1083,35 @@ Task<Result<std::shared_ptr<Connection>>> Dial(std::shared_ptr<Stream> stream,
     co_return Error(UV_EPROTO);
   }
 
+  detail::WsNegotiated negotiated;
+  if (const std::string* extension = response.headers.Get("Sec-WebSocket-Extensions")) {
+    bool peer_server_no_takeover = false;
+    bool peer_client_no_takeover = false;
+    if (OffersPerMessageDeflate(*extension, &peer_server_no_takeover, &peer_client_no_takeover)) {
+      // The server accepted; its parameters decide who keeps a context, and it may
+      // have granted less than we asked for.
+      negotiated.deflate = true;
+      negotiated.send_takeover = !peer_client_no_takeover;
+      negotiated.recv_takeover = !peer_server_no_takeover;
+    }
+  }
+
   std::string leftover = http->TakeBuffered();
-  co_return Connection::Create(std::move(stream), true, options, std::move(leftover));
+  co_return Connection::Create(std::move(stream), true, op->options, std::move(leftover),
+                               negotiated, nullptr);
+}
+
+}  // namespace
+
+Task<Result<std::shared_ptr<Connection>>> Accept(http::Connection& http, const http::Request& request,
+                                                 const Options& options, CancelToken token) {
+  return RunAccept(std::make_shared<AcceptOp>(http, request, options, std::move(token)));
+}
+
+Task<Result<std::shared_ptr<Connection>>> Dial(std::shared_ptr<Stream> stream,
+                                               const HandshakeOptions& handshake,
+                                               const Options& options, CancelToken token) {
+  return RunDial(std::make_shared<DialOp>(std::move(stream), handshake, options, std::move(token)));
 }
 
 }  // namespace ws

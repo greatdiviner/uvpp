@@ -2,6 +2,50 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.20.0
+
+HTTP/1.1 与 WebSocket 的高层封装，加上一层**应用层内容编码**。**无破坏性变化**。新增 `uvpp/url.h`、`uvpp/http_client.h`、`uvpp/http_server.h`、`uvpp/ws_client.h`、`uvpp/compress.h`；`http.h`/`websocket.h` 补了 HTTP 客户端与服务端所需的少量成员（`ClientResponse` 加了 `content_encoding`/`decoded`，`Options` 加了 `deflate`）。
+
+### 新增：`uvpp/url.h`
+
+`Url::Parse()` 按 RFC 3986 拆五段，`Resolve()` 处理 `Location:` 的全部形状（绝对、`//host`、`/abs`、`rel`、`../`、`?q`），`Origin()` 是连接池的键，`Target()` 是请求行上的 origin-form。不做 percent 解码（由应用决定），不做 IDNA（非 ASCII 主机名直接拒绝，而不是静默改写）。
+
+### 新增：`http::Client`
+
+连接池（`max_idle_per_origin` / `idle_timeout`）、重定向（301/302/303/307/308，303 与 301/302 上的 POST 退化成 GET，307/308 重放方法与体）、每请求总截止时间、`Accept-Encoding` 与透明解码、TLS（`https` 自动握手并校验主机名）、以及"池里的连接可能已经死了"的重放规则：一个字节都没发出去（或方法幂等）时在新连接上重试一次。入口：`Get`/`Head`/`Post`/`Put`/`Del`/`Do`/`Open`。
+
+### 新增：`http::Server`
+
+accept 循环（`max_connections` 上限）、每连接一个 keep-alive 协程（空闲截止时间）、路由表（`On*` + 末尾 `*` 前缀匹配，先注册先赢）、正确的错误响应（405 带 `Allow`、413/431 来自 `Limits`）、`HEAD` 落到 `GET` 路由并抑制体、`Expect: 100-continue` 自动应答、`Shutdown(grace)` 优雅停（报告 `forced`）、以及 WebSocket 升级交棒（`OnWebSocket`）。
+
+### 新增：`ws::DialUrl` 与 `permessage-deflate`
+
+`DialUrl(loop, "ws://…")` / `wss://` 一次调用完成 TCP/TLS + 握手。`Options::deflate`（`enabled`/`level`/`min_bytes`/`no_context_takeover`）打开 RFC 7692：客户端 offer、服务端在 101 里接受，默认双向 `no_context_takeover`（与浏览器一致）；RSV1 只在"已协商 + 数据消息首帧"合法，其余 1002；解压后仍受 `max_message_bytes` 约束；压不动的消息自动退回不压缩帧。
+
+### 新增：`uvpp/compress.h`
+
+`ContentCodec`（identity/gzip/deflate）、`AdvertisedEncodings`、`NegotiateEncoding`（q 值、`*` 通配、`identity` 作下限）、`Compress`/`Decompress`/`DecompressDeflateLenient`、`IsCompressedMediaType`、`CompressionOptions`。服务端只在 `min_bytes` 以上、非已压缩类型、handler 没自己设 `Content-Encoding`、非 204/304 时压缩，并补 `Vary: Accept-Encoding` 与压缩后的 `Content-Length`；客户端解码有 `max_decoded_bytes` 上限（默认 16 MiB）。zlib 仍是可选依赖（`UVPP_FILTER_ZLIB`），没有它时相关 API 返回 `UV_ENOTSUP`，HTTP/WS 其余部分不受影响。
+
+### GCC 11 的协程坑：这次是聚合临时量
+
+崩溃现场是 HTTP/WS 用例在 GCC 11.4 上偶发 double-free，ASan 指在调用方帧。最后用跨 TU 的最小复现（一个含 `std::string` + `vector` 的聚合体，15 种调用形态）钉死了机制：**`co_await` 完整表达式里创建的、聚合初始化出来的非平凡临时量，会被 GCC 11 在错误位置/错误次数析构**；具名局部变量、工厂返回值、`shared_ptr` 参数都安全。
+
+修法不是绕过，而是改形状（含"默认实参也算调用点"，见下条"修掉的问题"第 7 条）：`ws::Accept`/`Dial`/`DialUrl` 改成 Op 对象模式（公开函数是普通函数，owning 输入进堆上的 `AcceptOp`/`DialOp`/`DialUrlOp`，协程只收 `shared_ptr<Op>`）；库内与测试里不再把 `{}` 写在 `co_await` 表达式内。规则写进 `docs/DESIGN.md` §17.27 与 `include/uvpp/coro_io.h`，后来所有新代码都按它写。
+
+### 修掉的问题
+
+1. **`websocket_and_wss_upgrade_over_the_same_server` 这个用例本身不成立**：库不做 TLS 嗅探（也不该做），TLS 端口只服务 TLS，明文 ws 到 TLS 端口必然 `EPROTO`。改成起两个监听器（明文 + TLS）共用同一份帧层代码，各自跑一遍回显。
+2. **`Content-Length` 与压缩顺序**：先编码再算长度，`HEAD` 与 `GET` 的长度必须一致（用例 `head_describes_the_encoded_body_it_does_not_send` 钉住）。
+3. **`HEAD` 响应的空体不能被解码**：`payload.empty()` 时跳过解码，`content_encoding` 仍然如实上报。
+4. **`application/wasm` 不是压缩格式**：从"已压缩 media type"名单里移出（gzip 它仍有收益）。
+5. **小窗口协商要么满足要么拒绝**：`server_max_window_bits` 非 15 时直接不接受扩展，而不是假装接受。
+6. **解压炸弹**：HTTP 侧 `max_decoded_bytes`、WS 侧解压后再查 `max_message_bytes`，两条用例分别验证。
+7. **`ws::DialUrl` 不再给 `handshake` 默认实参**：`const HandshakeOptions& handshake = {}` 会在**调用点**物化出一个聚合临时量，正好落进上面那条 GCC 11 的坑（示例 `co_await ws::DialUrl(loop, url)` 实测 `free(): invalid pointer`）。拆成 `DialUrl(loop, url)`（内部自建默认值）与"显式传 `handshake` + 可选 TLS/选项/取消"两个重载，最简单的那次调用不再在用户帧里造临时量；行为不变，只是没有静默的地雷。
+
+### 用例与示例
+
+`tests/test_url.cc`（URL 解析/解析相对引用）、`tests/test_http_server.cc`（路由、keep-alive 复用、重定向、HEAD、405/404、TLS、WS/WSS、优雅停）、`tests/test_compress.cc`（协商矩阵、gzip/deflate 往返、炸弹与截断、服务端协商与客户端解码、HEAD 一致性）、`tests/test_ws_deflate.cc`（帧层双向、RSV1 未协商即 1002、握手协商、对端没要求就退化成明文、解压上限）。用例数 335 → **365**；示例 28 → **29**（`examples/http_client.cc`）。
+
 ## 3.19.0
 
 KCP：一个 socket-free 的 ARQ，加上一层把它变成 `Stream` 的胶合。**无破坏性变化**；vendor 了 `skywind3000/kcp`（MIT）并打了一个补丁。新组件默认开启，`-DUVPP_KCP=OFF` 可以完全关掉（不编 `ikcp.c`、不定义 `UVPP_HAS_KCP`、不进安装导出）。

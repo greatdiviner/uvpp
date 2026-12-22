@@ -47,6 +47,13 @@ struct TaskPromise;
 ///   4. final_suspend     : a self_owned frame drops its own ref; the last owner
 ///                          destroys the frame
 struct TaskPromiseBase {
+#if defined(UVPP_DEBUG_FRAMES)
+  static void DbgFrame(const char* what, const void* frame, int refs = -1, int extra = -1) noexcept {
+    std::fprintf(stderr, "frame %s %p refs=%d extra=%d\n", what, frame, refs, extra);
+  }
+#else
+  static void DbgFrame(const char*, const void*, int = -1, int = -1) noexcept {}
+#endif
   std::coroutine_handle<> continuation{};  ///< the coroutine that co_awaits us
   std::coroutine_handle<> waiter{};        ///< the coroutine awaiting our JoinHandle
   std::function<void()> on_done;           ///< used by WhenAny
@@ -60,7 +67,7 @@ struct TaskPromiseBase {
   bool cancelled = false;
   bool registered = false;
 
-  TaskPromiseBase() = default;
+  TaskPromiseBase() { DbgFrame("ctor", this, refs.load()); }
   TaskPromiseBase(const TaskPromiseBase&) = delete;
   TaskPromiseBase& operator=(const TaskPromiseBase&) = delete;
 
@@ -125,6 +132,7 @@ struct TaskPromiseBase {
     template <class Promise>
     std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) noexcept {
       Promise& promise = handle.promise();
+      TaskPromiseBase::DbgFrame("final", handle.address(), promise.refs.load(), promise.self_owned ? 1 : 0);
       promise.done = true;
       UnregisterFrame(handle);
 
@@ -190,6 +198,20 @@ struct TaskPromiseBase {
         std::memory_order_relaxed);
   }
 
+  /// Drops one owner reference *and* the frame's link to its loop, so that a
+  /// frame which outlives the loop can still be released safely afterwards.
+  /// Used by the loop teardown for frames an outside owner still holds.
+  template <class Promise>
+  static void ReleaseOf(void* address) noexcept {
+    auto handle = std::coroutine_handle<Promise>::from_address(address);
+    Promise& promise = handle.promise();
+    promise.registered = false;
+    promise.loop = nullptr;
+    if (promise.refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      handle.destroy();
+    }
+  }
+
   /// Adds the frame to its loop's registry so the loop can destroy what is still
   /// suspended when it shuts down; Loop::LiveCoroutines() is the diagnostic.
   template <class Promise>
@@ -197,7 +219,8 @@ struct TaskPromiseBase {
     if (registered || loop == nullptr) {
       return;
     }
-    registered = loop->RegisterCoroutine(handle.address(), &RefCountOf<Promise>, &ContinuationOf<Promise>);
+    registered = loop->RegisterCoroutine(handle.address(), &RefCountOf<Promise>, &ContinuationOf<Promise>,
+                                         &ReleaseOf<Promise>);
   }
 
   template <class Promise>
@@ -221,9 +244,12 @@ template <class Promise>
 struct FrameOpsFor {
   static void Release(std::coroutine_handle<> handle) noexcept {
     auto typed = std::coroutine_handle<Promise>::from_address(handle.address());
-    if (typed.promise().refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    int before = typed.promise().refs.fetch_sub(1, std::memory_order_acq_rel);
+    TaskPromiseBase::DbgFrame("release", handle.address(), before, before == 1 ? 1 : 0);
+    if (before == 1) {
       TaskPromiseBase::UnregisterFrame(typed);
       typed.destroy();
+      TaskPromiseBase::DbgFrame("released-destroy", handle.address(), 0, 0);
     }
   }
   static bool Done(std::coroutine_handle<> handle) noexcept {
@@ -359,6 +385,7 @@ class Task {
   bool await_ready() const noexcept { return !handle_ || handle_.promise().done; }
 
   std::coroutine_handle<> await_suspend(std::coroutine_handle<> awaiting) noexcept {
+    detail::TaskPromiseBase::DbgFrame("suspend-child", handle_.address(), 0, 0);
     handle_.promise().continuation = awaiting;
     return handle_;  // symmetric transfer: start the child right now
   }
@@ -400,23 +427,31 @@ namespace detail {
 template <class T>
 inline Task<T> TaskPromise<T>::get_return_object() noexcept {
   auto handle = std::coroutine_handle<TaskPromise<T>>::from_promise(*this);
+#if defined(UVPP_DEBUG_FRAMES)
+  std::fprintf(stderr, "obj %p T=%s\n", handle.address(), __PRETTY_FUNCTION__);
+#endif
   loop = loop != nullptr ? loop : Loop::Current();
   if (registered || loop == nullptr) {
     return Task<T>(handle);
   }
   registered = loop->RegisterCoroutine(handle.address(), &TaskPromiseBase::RefCountOf<TaskPromise<T>>,
-                                      &TaskPromiseBase::ContinuationOf<TaskPromise<T>>);
+                                      &TaskPromiseBase::ContinuationOf<TaskPromise<T>>,
+                                      &TaskPromiseBase::ReleaseOf<TaskPromise<T>>);
   return Task<T>(handle);
 }
 
 inline Task<void> TaskPromise<void>::get_return_object() noexcept {
   auto handle = std::coroutine_handle<TaskPromise<void>>::from_promise(*this);
+#if defined(UVPP_DEBUG_FRAMES)
+  std::fprintf(stderr, "obj %p T=%s\n", handle.address(), __PRETTY_FUNCTION__);
+#endif
   loop = loop != nullptr ? loop : Loop::Current();
   if (registered || loop == nullptr) {
     return Task<void>(handle);
   }
   registered = loop->RegisterCoroutine(handle.address(), &TaskPromiseBase::RefCountOf<TaskPromise<void>>,
-                                      &TaskPromiseBase::ContinuationOf<TaskPromise<void>>);
+                                      &TaskPromiseBase::ContinuationOf<TaskPromise<void>>,
+                                      &TaskPromiseBase::ReleaseOf<TaskPromise<void>>);
   return Task<void>(handle);
 }
 

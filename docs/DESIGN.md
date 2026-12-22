@@ -1455,6 +1455,61 @@ patch 0001 把四个函数换成 `uvpp_store_le16/load_le16/store_le32/load_le32
 
 这条的通用教训：**封装一个"可靠"的传输，凡是自己缓冲了用户字节的地方，关闭路径都必须回答"这些字节怎么办"**。默认答案只能是"排空"，不能是"丢掉"，更不能用"发个 FIN 就算通知过了"。
 
+## 17.25 HTTP/1.1 与 WebSocket：分层的接缝在哪
+
+`http::Connection` 只做"一条 TCP（或 TLS）连接上的 HTTP 报文"，不碰路由、不碰池、不碰连接生命周期。这条线画得很硬，理由是它决定了后面所有东西能不能被复用：
+
+- **报文层只认 `Stream`**。`http::Connection::Create(std::shared_ptr<Stream>)` 接受任意传输：`TcpStream`、`TlsStream`、`PipeStream`、`MockStream`。所以同一份 HTTP 代码既能在真 socket 上跑，也能在内存线上跑单测，还能套在 KCP 上（一个可靠有序的 `Stream` 就够了）。
+- **高层（`http::Server` / `http::Client`）只认报文层**。路由、keep-alive 循环、连接池、重定向、超时都在这一层，因为它们都是"策略"：池大小是策略、重定向上限是策略、`Server:` 头是策略。策略出错不会污染报文层的正确性。
+- **升级（101）是一条单向交接**。`http::Connection::TakeBuffered()` 把"已经读进缓冲区、但属于下一个协议"的字节交出去，然后 `ws::Connection` 从这些字节开始解析帧。WebSocket 因此不需要"嗅探"：调用方决定这条连接升级，库不猜。这也是为什么**一个端口不能同时服务 HTTP 和 HTTPS**：TLS 是传输层，嗅探 TLS 握手还是 HTTP 请求行属于"猜协议"，而错误猜测的代价是安全边界。
+- **`HEAD` 与 `Content-Length`**：`HEAD` 落到 `GET` 路由，头和长度照发、体不发（RFC 9110 §9.3.2）。这条看似细节，但它是缓存与 CDN 正确性的基础，也让"压缩后的 HEAD"有一个明确的答案（长度按压缩后算）。
+- **handler 不响应就是 500**。keep-alive 连接上的沉默和挂死对客户端是同一件事；把它变成一个响应，既不泄漏 bug，也让连接可继续复用。
+
+## 17.26 内容编码：为什么是两层，以及压缩炸掉过什么
+
+压缩在协议栈里有两个完全不同的位置，混在一起就会做错：
+
+- **传输过滤器链**（`filter.h`）：两端的私有约定，peer 之间不协商。适合"我知道对端也跑 uvpp"的场景（PCDN 分片、私有信令）。
+- **应用层内容编码**（`compress.h`）：HTTP `Content-Encoding` / WS `permessage-deflate`，必须**按 peer 协商**，而且要能被 CDN、代理、浏览器正确解释。
+
+所以 `compress.h` 只提供编码器和策略值（`CompressionOptions`），把"什么时候用"留给 client/server 钩子。几个必须写死的规则：
+
+- **`Vary: Accept-Encoding`**。协商出来的响应对缓存来说是另一个变体，漏了这个头等于让 CDN 把 gzip 版本发给不支持它的客户端。
+- **`Content-Length` 必须是压缩后的长度**，`HEAD` 只改头不写体但长度必须与 `GET` 一致（`test_compress.cc` 的 HEAD 用例就是为了钉住这一条）。
+- **不碰已压缩的 media type**（`image/*`、`video/*`、`zip`、`woff2`、`7z`…）：再压一遍只会更大更慢。`application/wasm` **不在**这个名单里——它是二进制编码，不是压缩格式，gzip 它通常还能省 20% 以上。
+- **小报文不压**（`min_bytes`，默认 1 KiB；WS 默认 128 B）：deflate 的固定开销在小报文上必然亏。
+- **解压必须独立设上限**（`max_decoded_bytes`，默认 16 MiB）。线上 1 KB 能解出 4 GB，`Content-Length` 管不了这件事；WS 侧同理，`max_message_bytes` 在解压之后还要再检查一次（`test_ws_deflate.cc` 的 `an_inflated_message_is_still_bounded_by_max_message_bytes`）。
+- **未知/不支持的 coding 直接失败**，不要"尽力而为"地把压缩字节当明文交给应用。客户端在 `Attempt` 里解码，失败返回 `UV_ENOTSUP`/`UV_EIO`。
+- **BREACH/CRIME 是使用者的决策**：压缩 + 攻击者可控输入 + 机密内容 = 可恢复明文。所以 `enabled` 默认 false，文档里明写。
+
+`permessage-deflate`（RFC 7692）的四个实现决定：
+
+1. **只做 15 位窗口**。客户端 offer 里不带 `client_max_window_bits`；服务端如果收到 `server_max_window_bits=10` 这类无法满足的请求，就**不接受扩展**（而不是假装接受后用 15 位）——对端有权因为被违约而断连。
+2. **默认双向 `no_context_takeover`**，与浏览器一致：每消息一个全新 deflate 上下文，省内存、免疫"跨消息窗口投毒"。`no_context_takeover = false` 时才保留上下文（省 CPU，代价是窗口可被对端塑形）。
+3. **RSV1 的合法性由状态决定**：只有"已协商 + 数据消息首帧"能带 RSV1，控制帧、续帧、未协商一律 1002。帧头解析只记录 bit，语义判断在 `ReadMessage` 里做——一处判断，一处失败。
+4. **压不动就不压**。`EncodeMessage` 在压缩结果不小于原文时返回原文并且不置 RSV1：扩展是机会，不是义务。
+
+## 17.27 GCC 11 的协程临时量：一个必须写进规范的 bug
+
+GCC 11.4 对 `co_await` 完整表达式里创建的**聚合初始化临时量**会在错误位置/错误次数析构。最小复现（`/home/user/vm/probe/p10`，一个含 `std::string` + `vector` 的聚合体 `Opt`）：
+
+| 写法 | 结果 |
+| --- | --- |
+| `co_await ByValue(Opt{})` / `ByRef(Opt{})` | 崩（ASan：double-free / free 非 malloc 地址） |
+| `co_await ByValue(local)` / `ByRef(local)` | 通过 |
+| `co_await ByShared(std::make_shared<Opt>(...))` | 通过 |
+| `PlainReturningTask(Opt{})`（普通函数转 Task） | 崩 |
+| `TakeView(std::string临时)`、`CancelToken{}`（有构造函数，非聚合） | 通过 |
+
+结论写成了库内规范：**非平凡的聚合临时量不得直接写在 `co_await` 表达式里，先具名**。落地方式：
+
+- 库内的 Op 对象模式：`ws::Accept`/`ws::Dial`/`ws::DialUrl` 的公开函数都是普通函数，把 owning 输入拷进堆上的 `AcceptOp`/`DialOp`/`DialUrlOp`，协程只收 `std::shared_ptr<Op>`。
+- 测试与示例里的 `{}` 一律先具名（`HandshakeOptions handshake;`、`std::vector<std::pair<std::string,std::string>> no_headers;`）。
+- `http_server.cc` 的 `idle ? idle->Token() : CancelToken{}` 改成无条件局部 `CancelToken idle_token;`。
+- **默认实参也算调用点**：`const HandshakeOptions& handshake = {}` 里的 `{}` 会在**调用者**的帧里物化一个聚合临时量，写进 `co_await` 就掉进同一个坑（`examples/http_client.cc` 实测 `free(): invalid pointer`，ASan 栈顶落在 `~HandshakeOptions`）。所以公开 API 不再给 owning 聚合体做默认实参，改为少参数重载：`ws::DialUrl(loop, url)` 在函数体内部构造 `HandshakeOptions`/`Options`（函数体内不是 `co_await` 完整表达式，安全），另一个重载要求显式传 `handshake`。判定标准很简单——**只要类型的析构会释放内存，就不能在调用点凭空造**。
+
+同一族问题还有一条：**协程参数按值传递后又被 move/copy 进别的协程**，GCC 11 会把参数副本析构两次（`docs/DESIGN.md` §16.12 是同一族的早期形态）。规范是"协程参数只收指针/`shared_ptr`，owning 数据放进堆对象"。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
@@ -1468,7 +1523,7 @@ patch 0001 把四个函数换成 `uvpp_store_le16/load_le16/store_le32/load_le32
 | QUIC / HTTP3 | 见 §17.10.8：多路复用、连接迁移、0-RTT 都不是 `Stream` 装饰器能表达的语义，libuv 只给 UDP 数据报 |
 | HTTP/2 | 二进制分帧 + 连接级流控 + HPACK 动态表，逐连接状态机（不是逐消息变换）。它要的是一个"多路复用传输"，与 `Stream` 的"一条流 = 一条连接"模型冲突；真要做得先有 §17.10.8 那套多路复用层 |
 | HTTP 路由 / 中间件 / cookie / 会话 | 应用策略，不是传输设施；进了库就变成"要么全用、要么绕过" |
-| WebSocket 扩展（`permessage-deflate`） | 扩展要跨消息保持压缩上下文，且 RSV 位的语义由扩展定义；层内只留"RSV 置位即错误"。需要压缩就套 `filter::MakeCompressor` |
+| WebSocket 的其它扩展（`permessage-deflate` 除外） | RSV 位的语义由扩展定义，每加一个就是一层新的状态机。只实现了 RFC 7692 这一个有广泛实现的扩展（§17.26）；其余扩展一律"RSV 置位即错误" |
 | 密码学摘要 / HKDF（MD5、SHA-2、BLAKE3） | 见 §17.23.2：这是"有人改过吗"的问题，需要一份审计过的实现与它的授权；`util.h` 只放校验和（CRC32/CRC64）与编码，AEAD 走可选的 `filter::MakeCipher`。要摘要的调用方接自己的 crypto 栈，比库内嵌一份源码更安全 |
 | `uv_tty` / `uv_fs_event` / `uv_replace_allocator` / `uv_backend_fd` | 平台语义差异大或与"库不该接管全局"冲突，见 §11 |
 | 自研 KCP / 多路径 KCP | KCP 是 2000 行、有十年公网验证的 ARQ，自己重写只会更快地重写同样的 bug；多方已经把"多路径"做成了上游特性，uvpp 只要保证 `KcpConn` 的 `OutputFn` 允许多个出口，接线留给业务。要新传输（QUIC/SRT）就按 `KcpStream` 的形状再加一个 `Stream`，而不是把 KCP 改成万能协议 |
