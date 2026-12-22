@@ -404,14 +404,92 @@ struct UVPP_API ErrorReply {
   std::string detail;
 };
 
-/// 本版本不解释、但要原样带过的消息（catalog/query/negotiate... 以及业务扩展）。
+// ---------------------------------------------------------------------------
+// 目录（catalog）：谁有哪一块
+// ---------------------------------------------------------------------------
+//
+// 这两个标识的语义是整套目录的地基，写错一个字段，目录/查询/协商/缓存四处会一起歪，
+// 所以在进入任何结构体之前先说清楚（详见 docs/PLAN-SIGNALING.md §3）：
+//
+//   ・`file_id` 是**资源的唯一标识**，不是长整型 id，而是从 URL 去掉前缀/query/fragment
+//     之后得到的唯一资源字符串（业务定义规范化规则，库只搬字节，按字节比较相等）。
+//     用 u64 要么多一张外部映射表（每次查目录多一跳），要么走哈希（引入碰撞语义，
+//     而且 URL 一改历史缓存全废）——直接拿规范化 URL 当 ID 是零映射的做法。
+//   ・`block_id` 是**块索引**（第 0 块、第 1 块…），不是字节偏移。按 8 MiB 一块算，
+//     2^32 块 = 32 PiB 的单文件上限；换块大小只是乘法变了，不用重编号，
+//     "我有哪些块"用位图按 index 直接建，目录增量也天然对齐。
+//     `(file_id, block_id)` 唯一确定一块，`size` 是**这一块**的字节数（尾块可以更小）。
+
+/// 一条目录变更的种类。
+enum class CatalogChange : std::uint8_t {
+  kAdd = 0,
+  kDel = 1,
+  kMod = 2,
+};
+
+/// 副本的可用性。`kCorrupt` 之后服务端不再调度它，等下一次 `kMod` 说它修好了。
+enum class ReplicaState : std::uint8_t {
+  kAvailable = 0,
+  kBusy = 1,
+  kCorrupt = 2,
+};
+
+/// 一块副本的元数据（客户端声明"我这儿有这一块"）。
+struct UVPP_API Replica {
+  std::string file_id;
+  std::uint32_t block_id = 0;
+  /// 业务算好的块摘要（≤ 64 字节）。库不解释算法，只做相等比较与透传。
+  std::string hash;
+  std::uint64_t size = 0;
+  /// 从服务端收到起算的租期（秒）。`0` = 不过期（不推荐：客户端崩了副本永远在）。
+  std::uint32_t lease_s = 0;
+  ReplicaState state = ReplicaState::kAvailable;
+  /// 业务标签位（运营商、是否内网、带宽档…）。库只透传，3.30 的打分器才解释它。
+  std::uint32_t quality = 0;
+};
+
+struct UVPP_API CatalogOp {
+  CatalogChange change = CatalogChange::kAdd;
+  /// `kDel` 只用 `file_id` + `block_id`，其余字段忽略。
+  Replica replica;
+};
+
+/// 增量同步：`base_seq` 是"我做这批变更时，服务端已经确认到哪一条"。
+///
+/// 服务端拿它判断三种情况——正好接上（应用）、已经应用过（去重，回同一个位点）、
+/// 已经滑出重放窗口（回 `error{kResyncRequired}`，让客户端改发全量）。
+/// `seq` 是客户端自己的变更序号（每发一批 +1），服务端据此记位点。
+struct UVPP_API CatalogDelta {
+  std::uint32_t base_seq = 0;
+  std::uint32_t seq = 0;
+  /// 客户端看到的目录纪元（块大小一变就换纪元）。`0` = 老客户端，不校验。
+  std::uint32_t epoch = 0;
+  std::vector<CatalogOp> ops;
+};
+
+/// 全量同步：这一批就是这个客户端的全部副本，服务端先清空他的旧条目再整体替换。
+/// 只在"位点对不上"或"长期没同步"时用——它的大小是 O(本地副本数)。
+struct UVPP_API CatalogSnapshot {
+  std::uint32_t epoch = 0;
+  std::vector<Replica> entries;
+};
+
+/// 轻量状态：客户端→服务端是"只改可用性/续租/标损坏，资源本身不变"；
+/// 服务端→客户端是"你这批变更我确认到位点 `applied_seq`"（`entries` 通常为空）。
+struct UVPP_API CatalogStatus {
+  std::uint32_t applied_seq = 0;
+  std::uint32_t epoch = 0;
+  std::vector<Replica> entries;
+};
+
+/// 本版本不解释、但要原样带过的消息（query/negotiate... 以及业务扩展）。
 struct UVPP_API Unknown {
   MessageType type = MessageType::kError;
   std::string body;
 };
 
-using Message =
-    std::variant<Hello, HelloOk, AllocateClientId, Heartbeat, Ack, Resume, Bye, ErrorReply, Unknown>;
+using Message = std::variant<Hello, HelloOk, AllocateClientId, Heartbeat, Ack, Resume, CatalogDelta,
+                             CatalogSnapshot, CatalogStatus, Bye, ErrorReply, Unknown>;
 
 /// 从帧解析出强类型消息。`UV_EPROTO` = 体不合法。
 UVPP_API Result<Message> ParseMessage(const Envelope& envelope);
@@ -454,6 +532,20 @@ inline constexpr std::uint32_t kDetail = 0x16;           // string
 inline constexpr std::uint32_t kStatus = 0x17;           // uint (Status)
 inline constexpr std::uint32_t kNode = 0x18;             // string
 inline constexpr std::uint32_t kServerSeq = 0x19;        // uint
+inline constexpr std::uint32_t kBaseSeq = 0x1A;           // uint（目录增量位点）
+inline constexpr std::uint32_t kSeq = 0x1B;               // uint（目录变更序号）
+inline constexpr std::uint32_t kEpoch = 0x1C;             // uint（目录纪元）
+inline constexpr std::uint32_t kAppliedSeq = 0x1D;        // uint（服务端已确认的位点）
+inline constexpr std::uint32_t kOp = 0x1E;                // bytes（一条变更的嵌套 TLV），repeated
+inline constexpr std::uint32_t kEntry = 0x1F;             // bytes（一条副本的嵌套 TLV），repeated
+inline constexpr std::uint32_t kFileId = 0x20;            // bytes（规范化 URL，非空）
+inline constexpr std::uint32_t kBlockId = 0x21;           // uint（块索引，0 起）
+inline constexpr std::uint32_t kHash = 0x22;              // bytes（≤ 64）
+inline constexpr std::uint32_t kSize = 0x23;              // uint（块的字节数）
+inline constexpr std::uint32_t kLeaseS = 0x24;            // uint（租期秒，0 = 不过期）
+inline constexpr std::uint32_t kState = 0x25;             // uint（ReplicaState）
+inline constexpr std::uint32_t kQuality = 0x26;           // uint（业务标签位）
+inline constexpr std::uint32_t kChange = 0x27;            // uint（CatalogChange）
 
 }  // namespace tags
 
@@ -699,6 +791,16 @@ struct UVPP_API ServerDependencies {
   std::shared_ptr<Service> service;
 };
 
+/// 一条会话结束时的摘要（`on_session_closed` 的参数）。
+///
+/// `ready == false` 的会话没有身份（`client`/`user` 为空）：它在握手完成前就断了。
+struct UVPP_API ClosedSession {
+  ClientId client;
+  SessionId session;
+  UserId user;
+  bool ready = false;
+};
+
 struct UVPP_API ServerOptions {
   Endpoint bind = Endpoint::AnyIpv4(0);
   /// 节点名，进 `hello_ok.node` 和路由记录。空 = 用 `bind.ToString()`。
@@ -727,6 +829,12 @@ struct UVPP_API ServerOptions {
   std::chrono::milliseconds shutdown_grace{5'000};
   /// 连接上限，透传给 `StreamServer`。
   std::size_t max_connections = 1024;
+  /// 会话结束（连接已关、`bye` 已尽力刷出）时回调，在 loop 线程上**同步**执行。
+  ///
+  /// 业务用它做"人走了就摘掉他的副本 / 订阅 / 在线状态"这类清理：`CatalogService`
+  /// 就是挂在这里做 `DropOwner` 的，否则只能等租期到期。回调里不要长时间阻塞
+  /// （要 I/O 就 `UVPP_GO` 出去），也不要再调 `Server` 的阻塞式接口。
+  std::function<void(const ClosedSession&)> on_session_closed;
 };
 
 /// 服务端一条连接的会话对象。

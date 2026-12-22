@@ -3,9 +3,9 @@
 本文把《netuv 分布式信令 & PCDN-P2P 信令服务》那份需求文档落到这个库的具体形状上：**哪些进库、哪些留接口、
 哪些明确不做、按什么顺序做、每版怎么验收**。它不是需求文档的复述——需求里每一条都在这张表里有归属。
 
-状态：**3.26（`tlv::`）、3.27（`ice::`）与 3.28（`signaling::` 核心）已实现并发布**
-（v3.26.0 / v3.27.0 / v3.28.0，见 `uvpp/tlv.h`、`uvpp/ice.h`、`uvpp/signaling.h` 与 DESIGN §17.34、§17.35、
-§17.36）；3.29 起的部分仍是计划。
+状态：**3.26（`tlv::`）、3.27（`ice::`）、3.28（`signaling::` 核心）与 3.29（`signaling::CatalogService`）
+已实现并发布**（v3.26.0 / v3.27.0 / v3.28.0 / v3.29.0，见 `uvpp/tlv.h`、`uvpp/ice.h`、`uvpp/signaling.h`、
+`uvpp/signaling_catalog.h` 与 DESIGN §17.34、§17.35、§17.36、§17.37）；3.30 起的部分仍是计划。
 已实现的前置能力见 §10 的"现成"列。
 
 ---
@@ -300,10 +300,12 @@ freshness keepalive、`SelectedPair()`、`OnStateChange`）、`RelayAllocator` �
 退出条件：进程内起两个"节点"（各自 loop）+ 一个客户端，覆盖"申领→上线→心跳→断线→续传补发→被迁移"；
 重复 `request_id` 只执行一次；坏版本/超大帧被拒且连接被关。
 
-**3.29 资源目录同步**（`signaling::CatalogService`）
+**3.29 资源目录同步**（`uvpp/signaling_catalog.h` + `src/signaling_catalog.cc`）——**已实现（v3.29.0）**
 `catalog_delta`（位点 + 重放窗口 + `kResyncRequired`）、`catalog_snapshot`、`catalog_status`、
-租期与续约、按 ClientId 的同步限流（`TokenBucket`）、stale 清理。
+租期与续约、按 ClientId 的同步限流（`TokenBucket`）、stale 清理，外加 `CatalogStore`/`MemoryCatalogStore`、
+`CatalogService`（服务端状态机）与 `CatalogClient`（本地镜像 + 待发队列 + 自动全量 + 续租循环）。
 退出条件：增量→断线→再用旧位点→被要求全量的完整链路；租期到期后副本不再出现在查询结果里。
+（13 条用例，见 `tests/test_signaling_catalog.cc`；DESIGN §17.37。）
 
 **3.30 资源查询与订阅**（`signaling::QueryService`）
 `query`/`offers`（打分器 `Ranker` 接口 + 参考打分：内网/同运营商/RTT/负载/避开计费）、

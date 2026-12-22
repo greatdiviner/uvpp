@@ -188,6 +188,12 @@ MessageType TypeOf(const Message& message) {
           return MessageType::kResume;
         } else if constexpr (std::is_same_v<T, Bye>) {
           return MessageType::kBye;
+        } else if constexpr (std::is_same_v<T, CatalogDelta>) {
+          return MessageType::kCatalogDelta;
+        } else if constexpr (std::is_same_v<T, CatalogSnapshot>) {
+          return MessageType::kCatalogSnapshot;
+        } else if constexpr (std::is_same_v<T, CatalogStatus>) {
+          return MessageType::kCatalogStatus;
         } else if constexpr (std::is_same_v<T, ErrorReply>) {
           return MessageType::kError;
         } else {
@@ -534,6 +540,79 @@ void FrameReader::Reset() { pending_.clear(); }
 // 消息编解码
 // ---------------------------------------------------------------------------
 
+namespace {
+
+/// 一条副本编成**独立的一段 TLV body**，再作为 `kOp`/`kEntry` 的值写出去。
+///
+/// 嵌套是为了让外层 `Map` 保持"每个 tag 一个值"：如果把 `file_id`/`block_id`/`hash`
+/// 摊平到外层，N 条副本就会变成 N 个重复 tag 的交叉，解码器只能靠顺序猜边界。
+/// 嵌套的代价是每条多一次小拷贝（几十字节），换来的是"一条副本 = 一个可校验单元"。
+void WriteReplicaBody(tlv::Writer* writer, const Replica& replica) {
+  writer->WriteBytes(tags::kFileId, replica.file_id);
+  writer->WriteUint(tags::kBlockId, replica.block_id);
+  if (!replica.hash.empty()) {
+    writer->WriteBytes(tags::kHash, replica.hash);
+  }
+  writer->WriteUint(tags::kSize, replica.size);
+  if (replica.lease_s != 0) {
+    writer->WriteUint(tags::kLeaseS, replica.lease_s);
+  }
+  writer->WriteUint(tags::kState, static_cast<std::uint64_t>(replica.state));
+  if (replica.quality != 0) {
+    writer->WriteUint(tags::kQuality, replica.quality);
+  }
+}
+
+void WriteReplica(tlv::Writer* writer, std::uint32_t tag, const Replica& replica) {
+  std::string body;
+  tlv::Writer inner(&body);
+  WriteReplicaBody(&inner, replica);
+  if (!inner.ok()) {
+    return;  // 粘滞失败：外层 writer 会在 size 上体现，不必二次报告
+  }
+  writer->WriteBytes(tag, body);
+}
+
+Result<Replica> ReadReplicaBody(std::string_view body) {
+  auto map = tlv::Map::Parse(body, tlv::Limits{}, /*allow_repeated=*/false);
+  if (!map) {
+    return Error(map.error());
+  }
+  Replica replica;
+  replica.file_id = StringField(*map, tags::kFileId);
+  if (replica.file_id.empty()) {
+    return Error(UV_EPROTO);  // file_id 是主键的一部分，空了就无从索引
+  }
+  auto block = UintField(*map, tags::kBlockId, 0);
+  auto size = UintField(*map, tags::kSize, 0);
+  auto lease = UintField(*map, tags::kLeaseS, 0);
+  auto state = UintField(*map, tags::kState, 0);
+  auto quality = UintField(*map, tags::kQuality, 0);
+  if (!block || !size || !lease || !state || !quality) {
+    return Error(UV_EPROTO);
+  }
+  replica.block_id = static_cast<std::uint32_t>(*block);
+  replica.hash = StringField(*map, tags::kHash);
+  replica.size = *size;
+  replica.lease_s = static_cast<std::uint32_t>(*lease);
+  replica.state = static_cast<ReplicaState>(static_cast<std::uint8_t>(*state));
+  replica.quality = static_cast<std::uint32_t>(*quality);
+  return replica;
+}
+
+/// 取一个 repeated tag 里的全部嵌套 body（顺序保留）。
+std::vector<std::string_view> NestedFields(const tlv::Map& map, std::uint32_t tag) {
+  std::vector<std::string_view> out;
+  for (const tlv::Field& field : map.fields()) {
+    if (field.tag == tag) {
+      out.push_back(field.value);
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
 std::uint8_t DefaultFlags(MessageType type) noexcept {
   switch (type) {
     case MessageType::kHello:
@@ -633,6 +712,36 @@ Envelope MakeEnvelope(const Message& message) {
           writer.WriteUint(tags::kServerSeq, value.seq);
         } else if constexpr (std::is_same_v<T, Resume>) {
           writer.WriteUint(tags::kLastServerSeq, value.last_server_seq);
+        } else if constexpr (std::is_same_v<T, CatalogDelta>) {
+          writer.WriteUint(tags::kBaseSeq, value.base_seq);
+          writer.WriteUint(tags::kSeq, value.seq);
+          if (value.epoch != 0) {
+            writer.WriteUint(tags::kEpoch, value.epoch);
+          }
+          for (const CatalogOp& op : value.ops) {
+            std::string op_body;
+            tlv::Writer inner(&op_body);
+            inner.WriteUint(tags::kChange, static_cast<std::uint64_t>(op.change));
+            WriteReplicaBody(&inner, op.replica);
+            if (inner.ok()) {
+              writer.WriteBytes(tags::kOp, op_body);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, CatalogSnapshot>) {
+          if (value.epoch != 0) {
+            writer.WriteUint(tags::kEpoch, value.epoch);
+          }
+          for (const Replica& entry : value.entries) {
+            WriteReplica(&writer, tags::kEntry, entry);
+          }
+        } else if constexpr (std::is_same_v<T, CatalogStatus>) {
+          writer.WriteUint(tags::kAppliedSeq, value.applied_seq);
+          if (value.epoch != 0) {
+            writer.WriteUint(tags::kEpoch, value.epoch);
+          }
+          for (const Replica& entry : value.entries) {
+            WriteReplica(&writer, tags::kEntry, entry);
+          }
         } else if constexpr (std::is_same_v<T, Bye>) {
           writer.WriteUint(tags::kReason, static_cast<std::uint64_t>(value.reason));
           if (!value.detail.empty()) {
@@ -656,7 +765,13 @@ Envelope MakeEnvelope(const Message& message) {
 }
 
 Result<Message> ParseMessage(const Envelope& envelope) {
-  const tlv::Limits limits;
+  tlv::Limits limits;
+  // 目录类消息天生是"一串条目"，字段数由帧的字节上限约束，而不是被 1024 这个
+  // 全局防爆值卡住——64 KiB 的帧里塞不进 8192 个字段以外的东西。
+  if (envelope.type == MessageType::kCatalogDelta || envelope.type == MessageType::kCatalogSnapshot ||
+      envelope.type == MessageType::kCatalogStatus) {
+    limits.max_fields = 8192;
+  }
   auto parsed = envelope.Fields(limits);
   if (!parsed) {
     return Error(parsed.error());
@@ -790,6 +905,71 @@ Result<Message> ParseMessage(const Envelope& envelope) {
       }
       resume.last_server_seq = static_cast<std::uint32_t>(*last);
       return Message{resume};
+    }
+    case MessageType::kCatalogDelta: {
+      CatalogDelta delta;
+      auto base = UintField(map, tags::kBaseSeq, 0);
+      auto seq = UintField(map, tags::kSeq, 0);
+      auto epoch = UintField(map, tags::kEpoch, 0);
+      if (!base || !seq || !epoch) {
+        return Error(UV_EPROTO);
+      }
+      delta.base_seq = static_cast<std::uint32_t>(*base);
+      delta.seq = static_cast<std::uint32_t>(*seq);
+      delta.epoch = static_cast<std::uint32_t>(*epoch);
+      for (std::string_view op_body : NestedFields(map, tags::kOp)) {
+        auto inner = tlv::Map::Parse(op_body, limits, /*allow_repeated=*/false);
+        if (!inner) {
+          return Error(inner.error());
+        }
+        CatalogOp op;
+        auto change = UintField(*inner, tags::kChange, 0);
+        if (!change) {
+          return Error(UV_EPROTO);
+        }
+        op.change = static_cast<CatalogChange>(static_cast<std::uint8_t>(*change));
+        auto replica = ReadReplicaBody(op_body);  // kChange 对它是未知 tag，跳过
+        if (!replica) {
+          return Error(replica.error());
+        }
+        op.replica = std::move(*replica);
+        delta.ops.push_back(std::move(op));
+      }
+      return Message{std::move(delta)};
+    }
+    case MessageType::kCatalogSnapshot: {
+      CatalogSnapshot snapshot;
+      auto epoch = UintField(map, tags::kEpoch, 0);
+      if (!epoch) {
+        return Error(epoch.error());
+      }
+      snapshot.epoch = static_cast<std::uint32_t>(*epoch);
+      for (std::string_view entry_body : NestedFields(map, tags::kEntry)) {
+        auto replica = ReadReplicaBody(entry_body);
+        if (!replica) {
+          return Error(replica.error());
+        }
+        snapshot.entries.push_back(std::move(*replica));
+      }
+      return Message{std::move(snapshot)};
+    }
+    case MessageType::kCatalogStatus: {
+      CatalogStatus status;
+      auto applied = UintField(map, tags::kAppliedSeq, 0);
+      auto epoch = UintField(map, tags::kEpoch, 0);
+      if (!applied || !epoch) {
+        return Error(UV_EPROTO);
+      }
+      status.applied_seq = static_cast<std::uint32_t>(*applied);
+      status.epoch = static_cast<std::uint32_t>(*epoch);
+      for (std::string_view entry_body : NestedFields(map, tags::kEntry)) {
+        auto replica = ReadReplicaBody(entry_body);
+        if (!replica) {
+          return Error(replica.error());
+        }
+        status.entries.push_back(std::move(*replica));
+      }
+      return Message{std::move(status)};
     }
     case MessageType::kBye: {
       Bye bye;
@@ -1775,6 +1955,16 @@ void SessionImpl::Finish() {
     }
   }
   ++server->stats.sessions_closed;
+  if (server->options.on_session_closed) {
+    // 会话已经不可能再收到帧了（读循环已退出、写队列已关），现在通知业务是安全的：
+    // 回调里要摘的副本/订阅，不会再有同一条连接的消息冒出来重建它们。
+    ClosedSession closed;
+    closed.client = client_id;
+    closed.session = session_id;
+    closed.user = user;
+    closed.ready = ready;
+    server->options.on_session_closed(closed);
+  }
 }
 
 // ---------------------------------------------------------------------------

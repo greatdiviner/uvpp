@@ -2,6 +2,49 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.29.0
+
+### `signaling::CatalogService`：目录怎么同步，才不会丢块也不会重发
+
+`signaling::` 解决了"这一条是不是刚才那条"，但 PCDN 的目录（谁有哪一块）不是一条条消息，而是一份**会长会缩的状态**：
+节点上线要报块、下线要撤块、崩了要让它的块自然过期、断线重连要接着说而不是从头说。三个消息就是这个形状的全部
+（`catalog_delta` / `catalog_snapshot` / `catalog_status`），服务端的状态机与客户端的本地镜像都在库里，副本表在外面。
+
+```cpp
+// 服务端：一个业务 handler，挂在 signaling::Server 上
+CatalogOptions options;
+options.epoch = 1;                    // 块大小一变就换纪元，老客户端会被要求全量
+options.block_bytes = 8u << 20;
+auto service = *signaling::CatalogService::Create(std::make_shared<signaling::MemoryCatalogStore>(), options);
+deps.service = service;               // ServerOptions::on_session_closed = DropOwner 即可下线即清
+
+// 客户端：本地镜像 + 待发队列，改完 Flush，位点自动推进
+auto index = *signaling::CatalogClient::Create(client);
+index->Set({.file_id = "/movie/a.mp4", .block_id = 0, .hash = h, .size = 8u << 20, .lease_s = 600});
+auto reply = co_await index->FlushAll();   // 位点滑出窗口时自动改发全量
+index->Touch("/movie/a.mp4", 0, 600, signaling::ReplicaState::kBusy);  // 续租走 catalog_status，不占位点
+```
+
+- **`file_id` 是规范化后的 URL 字符串，`block_id` 是块索引（不是字节偏移）**。前者省掉一张外部映射表，后者让
+  "我有哪些块"天然是一张位图（8 MiB 一块 → 2^32 块 = 32 PiB 单文件上限），换块大小只换纪元不重编号。
+- **位点 + 重放窗口 + `kResyncRequired`**：`base_seq` 是"我这批变更基于服务端已确认到哪一条"。正好接上就应用；
+  已经应用过就吞掉；滑出窗口就回 `kResyncRequired` 让客户端改发全量——三种情况由一个整数字段判定，不需要协商。
+- **去重的身份是 `(seq, 批次指纹)`，不是 `seq`**。只用 seq 会把"断线重发同一条批次"和"另一个实例从位点 0 重新
+  开始、恰好也用 seq 1"混成一种，后者会被误判成"已经同步过"然后静默丢块。指纹取整条 body 的 CRC32。
+- **整批全应用或全拒**：先静态校验（`max_ops`/`max_entries`/`max_file_id_bytes`/`block_bytes`/纪元），任何一条
+  不合法就整批拒绝，一条都不落库——半批写入会让目录进入一个谁也没声明过的状态。
+- **租期用服务端单调时钟算**（`expires_ms`，可注入假时钟），过期是**读时行为**（`Lookup` 自己过滤），
+  `EraseExpired`/`Sweep` 只回收内存：清扫一停就把死副本派给客户端是不可接受的。
+- **续租/改状态走 `catalog_status`，不推位点**。占位点的续租会在一次位点错位时让一串续租全回 `kResyncRequired`，
+  把"轻量续租"变成"动辄全量重传"；`catalog_status` 幂等、重发无副作用。
+- **按 ClientId 限流**（`TokenBucket`，默认 32/s、突发 64，snapshot/status 按条目数计费）：一个进程本地扫一遍
+  目录就能把服务端打满，这条防线必须在协议层而不是业务层。
+- **`ServerOptions::on_session_closed`**（`ClosedSession{client, session, user, ready}`）：会话收尾后同步回调，
+  `DropOwner` 挂在这里就做到了"客户端崩了，它的块跟着消失"，不用等最长一小时的租期。
+- 实测：主构型 **471 用例全绿**（53 组）、无 zlib **452 全绿**、ASan + UBSan + LeakSan **464 全绿 0 报告**，
+  新增 13 条用例覆盖三消息往返、位点推进、重发去重、滑窗重全量、租期到期、续租改状态、整批拒绝、纪元不符、
+  限流、会话关闭清理、按块删除。
+
 ## 3.28.0
 
 ### `signaling::`：一条"不丢、不重、断线能续"的控制通道
