@@ -2,6 +2,62 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.37.0
+
+### `uvpp/cache.h`：四个有界缓存 + 统一 TTL 与统计
+
+"能存"从来不是问题，问题是有界、可解释、可观测。这一版给出四个策略，接口完全一致，
+选择只看**"什么该活下来"**：
+
+| 策略 | 活下来的是 | 什么时候选它 |
+| --- | --- | --- |
+| `cache::Lru` | 最近被访问过的 | 默认。热点会持续被访问，访问间隔能反映价值 |
+| `cache::Fifo` | 最早进来的 | 访问顺序与价值无关（一次性扫表、纯回放），或需要可离线复现的淘汰序列 |
+| `cache::Lfu` | 访问次数最多的 | 热点集合稳定（节点画像、静态资源）；`Decay()` 让过去的热度掉价 |
+| `cache::Slru` | 先证明过自己、再被反复访问的 | 有周期性全量扫描（备份/巡检/审计），需要抵抗扫描污染 |
+
+四个类的构造与调用方式完全一样，换策略只换类型名：
+
+```cpp
+#include <uvpp/cache.h>
+
+uvpp::cache::Options options;
+options.capacity = 4096;             // 0 = 不按容量淘汰，只有 TTL / Erase 能让条目消失
+options.ttl_nanos = 30'000'000'000;  // 30s；0 = 不过期
+uvpp::cache::Slru<std::string, Blob> cache(options);   // 换成 Lru / Fifo / Lfu 即可
+
+if (auto* hit = cache.Find(key, uvpp::MonotonicNanos())) return *hit;   // 命中即提权
+cache.Put(key, std::move(blob), uvpp::MonotonicNanos());
+cache.PutWithTtl(ticket, value, 90'000'000'000, now);   // 逐条覆盖 TTL
+
+auto stats = cache.stats();          // hits/misses/inserts/updates/evictions/expirations/...
+cache.SweepExpired(now, 64);         // 有界清扫：每轮最多看 64 条，长跑不卡 loop
+```
+
+三个不是可选项的设计决定：
+
+1. **值类型、单线程受限**（与 `TokenBucket` / `throttle::Limiter` 同一约定）。不做内置锁：
+   一把全局互斥量的缓存会在高并发下退化成串行点；分片（每线程一份 + 按 key 哈希选片）
+   本来就是使用者的选择，库不该替他决定，也不该假装自己更懂。
+2. **时间一律外部注入**（`now_nanos`）。于是淘汰与过期是纯函数，能完全单测；
+   `ttl_nanos = 0` 表示永不过期，而"过期时刻"在 `Put` 时算死、**不做滑动续期**——
+   续期会让"永不过期"悄悄发生，那是最难查的一类缓存 bug。
+3. **`evictions` 与 `expirations` 分开记**。前者说明"容量不够"，后者说明"TTL 太短"，
+   两者的处置完全相反；混成一个数字，监控就只能告诉你"缓存有问题"。
+
+`cache::Lru` 与 `cache::Fifo` 用 `std::list` + `unordered_map<K, iterator>`：命中 O(1) 且
+**不失效指针**，所以 `Find` 返回 `Value*`，可以命中后原地改值而不必再 `Put` 一次
+（后者会被记成 `updates` 并重排到队首，把"改值"变成"再用一次"）。
+
+`cache::Lfu` 是 O(1) 的（不是每次淘汰都遍历）：`std::map<频次, 桶内 LRU 链表>`，
+最低频次里最旧的那个就是 `levels_.begin()->second.back()`。频次有饱和上限（`1 << 40`），
+并提供 `Decay()` 把每档减半——LFU 的固有缺陷是"老热点长期压制真热点"，这是唯一的解药。
+
+`cache::Slru` 的 protected 段上限 = `capacity * protected_share`（默认 0.8），
+protected 溢出时把队尾**降级**回 probation 而不是直接淘汰：刚被证明过的条目值得再给一次机会。
+代价与新条目必须在 probation 里被第二次访问才升段，所以"每条只读一次"的负载在它上面
+命中率会略低——这正是选择它的理由，它为"扫描 + 稳定热点"的混合负载准备。
+
 ## 3.36.0
 
 ### 流水线顺序：从"文档里写清楚"变成"构造期就拒绝"
