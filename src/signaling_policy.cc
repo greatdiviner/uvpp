@@ -196,18 +196,18 @@ Result<Message> PolicyService::MakePolicyMessage(const PolicyDocument& policy) {
   return Message{std::move(message)};
 }
 
-Task<Result<std::optional<Message>>> PolicyService::Handle(std::shared_ptr<Session> session,
-                                                           const Envelope& request) {
+Task<Result<ServiceReply>> PolicyService::Handle(std::shared_ptr<Session> session,
+                                                const Envelope& request) {
   if (request.type != MessageType::kPolicy) {
-    co_return std::optional<Message>{};
+    co_return ServiceReply::Ignored();
   }
   // `kResponse` 置位 = 这是别人推下来的策略（例如迁移前那条），不是请求。
   if ((request.flags & flags::kResponse) != 0) {
-    co_return std::optional<Message>{};
+    co_return ServiceReply::Ignored();
   }
   const ClientId client = session ? session->client_id() : ClientId{};
   if (!client.valid()) {
-    co_return std::optional<Message>{};
+    co_return ServiceReply::Ignored();
   }
   auto policy = co_await store_->Get(client);
   if (!policy) {
@@ -229,7 +229,7 @@ Task<Result<std::optional<Message>>> PolicyService::Handle(std::shared_ptr<Sessi
   if (!message) {
     co_return Error(message.error());
   }
-  co_return std::optional<Message>{std::move(*message)};
+  co_return ServiceReply::Of(std::move(*message));
 }
 
 Task<Result<Server::Delivery>> PolicyService::Push(const ClientId& client) {

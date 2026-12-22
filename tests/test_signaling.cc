@@ -60,17 +60,17 @@ class CountingService final : public Service {
  public:
   std::uint64_t calls = 0;
 
-  Task<uvpp::Result<std::optional<Message>>> Handle(std::shared_ptr<Session> session,
-                                                    const Envelope& request) override {
+  Task<uvpp::Result<uvpp::signaling::ServiceReply>> Handle(std::shared_ptr<Session> session,
+                                                           const Envelope& request) override {
     (void)session;
     ++calls;
     if (request.type == static_cast<MessageType>(0x90)) {
       uvpp::signaling::Unknown echo;
       echo.type = request.type;
       echo.body = request.body;
-      co_return std::optional<Message>{Message{std::move(echo)}};
+      co_return uvpp::signaling::ServiceReply::Of(Message{std::move(echo)});
     }
-    co_return std::optional<Message>{};
+    co_return uvpp::signaling::ServiceReply::Ignored();
   }
 };
 

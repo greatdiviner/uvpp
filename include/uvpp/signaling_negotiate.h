@@ -100,8 +100,8 @@ class UVPP_API NegotiationService final : public Service,
   /// 转发与代答都要 `Server`。**持有 weak_ptr**：Server 持有 Service，强引用就是环。
   void AttachServer(std::shared_ptr<Server> server);
 
-  Task<Result<std::optional<Message>>> Handle(std::shared_ptr<Session> session,
-                                              const Envelope& request) override;
+  Task<Result<ServiceReply>> Handle(std::shared_ptr<Session> session,
+                                    const Envelope& request) override;
 
   /// 清掉一个到期的挂起项并代答。公开只是因为超时协程需要一个可命名的入口；
   /// 业务不需要直接调用。
@@ -127,12 +127,12 @@ class UVPP_API NegotiationService final : public Service,
 
   NegotiationService(Deps deps, NegotiationOptions options);
 
-  Task<Result<std::optional<Message>>> OnNegotiate(std::shared_ptr<Session> session,
-                                                   const Envelope& request);
-  Task<Result<std::optional<Message>>> OnAnswer(std::shared_ptr<Session> session,
-                                                const Envelope& request);
-  Task<Result<std::optional<Message>>> OnCancel(std::shared_ptr<Session> session,
-                                                const Envelope& request);
+  Task<Result<ServiceReply>> OnNegotiate(std::shared_ptr<Session> session,
+                                         const Envelope& request);
+  Task<Result<ServiceReply>> OnAnswer(std::shared_ptr<Session> session,
+                                      const Envelope& request);
+  Task<Result<ServiceReply>> OnCancel(std::shared_ptr<Session> session,
+                                      const Envelope& request);
 
   /// 预校验（票据 + 在线 + 策略 + 配额 + 限速）。失败返回该回给发起方的 `Status`。
   Task<Result<Status>> Precheck(const ClientId& initiator, const Negotiate& request);

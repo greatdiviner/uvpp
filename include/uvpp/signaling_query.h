@@ -208,8 +208,8 @@ class UVPP_API QueryService final : public Service,
   /// 走这里就没有这个隐患——析构时自己摘。
   void AttachCatalog(std::shared_ptr<CatalogService> catalog);
 
-  Task<Result<std::optional<Message>>> Handle(std::shared_ptr<Session> session,
-                                              const Envelope& request) override;
+  Task<Result<ServiceReply>> Handle(std::shared_ptr<Session> session,
+                                    const Envelope& request) override;
 
   /// 目录变更 → 推给订阅者。同步回调，内部只做"查表 + `UVPP_GO` 投递"。
   void OnReplicaChanged(const ReplicaEvent& event) override;

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.33.0
+  VERSION 3.34.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -295,6 +295,7 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/signaling_query.cc
   src/signaling_negotiate.cc
   src/signaling_policy.cc
+  src/signaling_ops.cc
   src/p2p.cc
   src/task.cc
   src/tcp.cc
@@ -539,6 +540,7 @@ if(UVPP_BUILD_TESTS)
     tests/test_signaling_catalog.cc
     tests/test_signaling_query.cc
   tests/test_signaling_negotiate.cc
+  tests/test_signaling_ops.cc
     tests/test_p2p.cc
     tests/test_signaling_reachability.cc)
   if(UVPP_FS)
@@ -594,6 +596,9 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   if(UVPP_HTTP)
     list(APPEND _uvpp_examples http_server websocket_echo http_client)
   endif()
+  # 信令是一条独立产品线（signaling 下面还有 catalog/query/negotiate/ops），
+  # 示例放在 HTTP 之外单独列：它不依赖 HTTP，只依赖信令本体。
+  list(APPEND _uvpp_examples signaling_soak)
   foreach(example ${_uvpp_examples})
     add_executable(uvpp_example_${example} examples/${example}.cc)
     target_link_libraries(uvpp_example_${example} PRIVATE uvpp)

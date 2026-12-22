@@ -85,8 +85,8 @@ struct ProbeService final : public Service {
   uvpp_test::Cell<unsigned>* peer_port = nullptr;
   uvpp_test::Cell<unsigned>* local_port = nullptr;
 
-  Task<uvpp::Result<std::optional<Message>>> Handle(std::shared_ptr<Session> session,
-                                                    const Envelope& request) override {
+  Task<uvpp::Result<uvpp::signaling::ServiceReply>> Handle(std::shared_ptr<Session> session,
+                                                           const Envelope& request) override {
     if (request.type == kProbe) {
       auto reach = session->reachability();
       *have = reach ? 1 : 0;
@@ -101,9 +101,9 @@ struct ProbeService final : public Service {
       Unknown echo;
       echo.type = request.type;
       echo.body = request.body;
-      co_return std::optional<Message>{Message{std::move(echo)}};
+      co_return uvpp::signaling::ServiceReply::Of(Message{std::move(echo)});
     }
-    co_return std::optional<Message>{};
+    co_return uvpp::signaling::ServiceReply::Ignored();
   }
 };
 

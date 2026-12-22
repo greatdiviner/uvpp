@@ -17,6 +17,8 @@
 #include <uvpp/go.h>
 #include <uvpp/random.h>
 #include <uvpp/signaling_query.h>
+
+#include "signaling_internal.h"
 #include <uvpp/util.h>
 
 namespace uvpp {
@@ -301,8 +303,8 @@ std::size_t QueryService::subscription_count(const ClientId& client) const {
   return found == subscriptions_.end() ? 0 : found->second.keys.size();
 }
 
-Task<Result<std::optional<Message>>> QueryService::Handle(std::shared_ptr<Session> session,
-                                                          const Envelope& request) {
+Task<Result<ServiceReply>> QueryService::Handle(std::shared_ptr<Session> session,
+                                               const Envelope& request) {
   if (!session || !session->ready()) {
     co_return Error(UV_EINVAL);
   }
@@ -311,12 +313,12 @@ Task<Result<std::optional<Message>>> QueryService::Handle(std::shared_ptr<Sessio
     co_return Error(parsed.error());
   }
   if (auto* query = std::get_if<Query>(&*parsed)) {
-    co_return co_await OnQuery(session, *query);
+    co_return internal::AsServiceReply(co_await OnQuery(session, *query));
   }
   if (auto* subscribe = std::get_if<Subscribe>(&*parsed)) {
-    co_return co_await OnSubscribe(session, *subscribe);
+    co_return internal::AsServiceReply(co_await OnSubscribe(session, *subscribe));
   }
-  co_return std::optional<Message>{};
+  co_return ServiceReply::Ignored();
 }
 
 Task<Result<std::optional<Message>>> QueryService::OnQuery(const std::shared_ptr<Session>& session,

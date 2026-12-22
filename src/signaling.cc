@@ -2440,18 +2440,28 @@ void SessionImpl::OnResume(const Envelope& envelope) {
 Task<void> SessionImpl::OnService(const Envelope& envelope) {
   auto session = owner.lock();
   if (!server->deps.service || !session) {
-    SendError(Status::kUnsupported, envelope.request_id);
+    // "这台节点没有能处理它的业务线"是一条**可立即纠正的调用错误**：必须带上
+    // `kResponse` 让 `Request()` 当场配对。用 `SendError`（无 `kResponse`）会让
+    // 调用方白等满一个 `request_timeout`，把"没装这个服务"报成"网络超时"。
+    SendErrorResponse(Status::kUnsupported, envelope.request_id);
     co_return;
   }
   auto handled = co_await server->deps.service->Handle(session, envelope);
-  if (!handled || !*handled) {
-    if (!handled) {
-      ++server->stats.malformed;
-    }
-    SendError(Status::kUnsupported, envelope.request_id);
+  if (!handled) {
+    ++server->stats.malformed;
+    SendErrorResponse(Status::kUnsupported, envelope.request_id);
     co_return;
   }
-  Envelope reply = MakeEnvelope(**handled);
+  if (handled->deferred) {
+    // 业务线自己会答复（协商超时、异步取数都是这一类）。这里**必须**什么都不发：
+    // 补一个 `kUnsupported` 会让成功的异步业务先收到一个失败。
+    co_return;
+  }
+  if (!handled->message) {
+    SendErrorResponse(Status::kUnsupported, envelope.request_id);
+    co_return;
+  }
+  Envelope reply = MakeEnvelope(*handled->message);
   reply.flags = static_cast<std::uint8_t>(reply.flags | flags::kResponse);
   reply.request_id = envelope.request_id;
   Post(std::move(reply));
@@ -3280,8 +3290,8 @@ void ServiceChain::Add(std::shared_ptr<Service> service) {
   }
 }
 
-Task<Result<std::optional<Message>>> ServiceChain::Handle(std::shared_ptr<Session> session,
-                                                          const Envelope& request) {
+Task<Result<ServiceReply>> ServiceChain::Handle(std::shared_ptr<Session> session,
+                                                 const Envelope& request) {
   // 顺序即优先级，且**错误立即上抛**：一条业务线说"这条消息我处理了但失败了"，
   // 就不该再让后面的业务线去猜它能不能处理——那会把一次明确的业务失败变成
   // 一条看起来无关的 `kUnsupported`。
@@ -3290,11 +3300,12 @@ Task<Result<std::optional<Message>>> ServiceChain::Handle(std::shared_ptr<Sessio
     if (!reply) {
       co_return Error(reply.error());
     }
-    if (reply->has_value()) {
+    if (!reply->ignored()) {
+      // `Of` 和 `Deferred` 都是终局：别的业务线不该再为同一条请求答复两次。
       co_return reply;
     }
   }
-  co_return std::optional<Message>{};
+  co_return ServiceReply::Ignored();
 }
 
 }  // namespace signaling

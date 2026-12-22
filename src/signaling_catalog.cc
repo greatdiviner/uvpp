@@ -21,6 +21,8 @@
 #include <uvpp/signaling_catalog.h>
 #include <uvpp/util.h>
 
+#include "signaling_internal.h"
+
 namespace uvpp {
 namespace signaling {
 
@@ -185,8 +187,8 @@ Result<void> CatalogService::Validate(const Replica& replica) const {
   return Result<void>{};
 }
 
-Task<Result<std::optional<Message>>> CatalogService::Handle(std::shared_ptr<Session> session,
-                                                            const Envelope& request) {
+Task<Result<ServiceReply>> CatalogService::Handle(std::shared_ptr<Session> session,
+                                                 const Envelope& request) {
   if (!session || !session->ready()) {
     co_return Error(UV_EINVAL);
   }
@@ -195,15 +197,15 @@ Task<Result<std::optional<Message>>> CatalogService::Handle(std::shared_ptr<Sess
     co_return Error(parsed.error());
   }
   if (auto* delta = std::get_if<CatalogDelta>(&*parsed)) {
-    co_return co_await OnDelta(session, *delta, request.body);
+    co_return internal::AsServiceReply(co_await OnDelta(session, *delta, request.body));
   }
   if (auto* snapshot = std::get_if<CatalogSnapshot>(&*parsed)) {
-    co_return co_await OnSnapshot(session, *snapshot);
+    co_return internal::AsServiceReply(co_await OnSnapshot(session, *snapshot));
   }
   if (auto* status = std::get_if<CatalogStatus>(&*parsed)) {
-    co_return co_await OnStatus(session, *status);
+    co_return internal::AsServiceReply(co_await OnStatus(session, *status));
   }
-  co_return std::optional<Message>{};
+  co_return ServiceReply::Ignored();
 }
 
 Task<Result<std::size_t>> CatalogService::DropOwner(const ClientId& owner) {

@@ -205,8 +205,8 @@ class UVPP_API CatalogService final : public Service, public std::enable_shared_
   static Result<std::shared_ptr<CatalogService>> Create(std::shared_ptr<CatalogStore> store,
                                                         CatalogOptions options = {});
 
-  Task<Result<std::optional<Message>>> Handle(std::shared_ptr<Session> session,
-                                              const Envelope& request) override;
+  Task<Result<ServiceReply>> Handle(std::shared_ptr<Session> session,
+                                    const Envelope& request) override;
 
   /// 某个客户端下线：把他的副本摘掉（挂到 `ServerOptions::on_session_closed` 上）。
   /// 不做这件事也能靠租期兜住，但"人走了副本还挂在目录里"会让调度把请求派给一个

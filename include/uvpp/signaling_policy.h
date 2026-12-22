@@ -123,8 +123,8 @@ class UVPP_API PolicyService final : public Service,
   /// 推送要走 `Server::Deliver`。**持有 weak_ptr**（同上层的环问题）。
   void AttachServer(std::shared_ptr<Server> server);
 
-  Task<Result<std::optional<Message>>> Handle(std::shared_ptr<Session> session,
-                                              const Envelope& request) override;
+  Task<Result<ServiceReply>> Handle(std::shared_ptr<Session> session,
+                                    const Envelope& request) override;
 
   /// 把 `client` 的策略推给它（不在线不报错，计入 `stats().dropped`）。
   Task<Result<Server::Delivery>> Push(const ClientId& client);

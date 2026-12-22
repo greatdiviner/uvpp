@@ -34,7 +34,7 @@ std::string NewNegId() {
   return id;
 }
 
-std::optional<Message> Replied(Message message) { return std::optional<Message>{std::move(message)}; }
+ServiceReply Replied(Message message) { return ServiceReply::Of(std::move(message)); }
 
 /// 超时协程：等 `timeout` 之后请服务清掉挂起项。它拿着 `shared_ptr`，所以服务比它先
 /// 析构也不会 UAF；而"醒来发现挂起项已经没了"是正常路径（对端及时答了）。
@@ -230,7 +230,7 @@ Task<NegotiateAnswer> NegotiationService::Failure(const ClientId& initiator,
   co_return answer;
 }
 
-Task<Result<std::optional<Message>>> NegotiationService::Handle(
+Task<Result<ServiceReply>> NegotiationService::Handle(
     std::shared_ptr<Session> session, const Envelope& request) {
   switch (request.type) {
     case MessageType::kNegotiate:
@@ -240,11 +240,11 @@ Task<Result<std::optional<Message>>> NegotiationService::Handle(
     case MessageType::kNegotiateCancel:
       co_return co_await OnCancel(std::move(session), request);
     default:
-      co_return std::optional<Message>{};
+      co_return ServiceReply::Ignored();
   }
 }
 
-Task<Result<std::optional<Message>>> NegotiationService::OnNegotiate(
+Task<Result<ServiceReply>> NegotiationService::OnNegotiate(
     std::shared_ptr<Session> session, const Envelope& request) {
   ++stats_.requested;
   auto parsed = ParseMessage(request);
@@ -362,10 +362,13 @@ Task<Result<std::optional<Message>>> NegotiationService::OnNegotiate(
   // 超时是**唯一**必须主动推进的路径：调用方在等一条应答，不会再来问。
   auto self = shared_from_this();
   UVPP_GO(server->loop(), ExpireLater(self, neg_id, options_.answer_timeout));
-  co_return std::optional<Message>{};
+  // 转发成功 = **已接手**：答复（或超时兜底）稍后由本服务自己送。这里必须用
+  // `Deferred()` 而不是 `Ignored()`，否则核心会给这条请求补一个 `kUnsupported`，
+  // 发起方的 `Request()` 立刻配对到那个假失败。
+  co_return ServiceReply::Deferred();
 }
 
-Task<Result<std::optional<Message>>> NegotiationService::OnAnswer(
+Task<Result<ServiceReply>> NegotiationService::OnAnswer(
     std::shared_ptr<Session> session, const Envelope& request) {
   auto parsed = ParseMessage(request);
   if (!parsed) {
@@ -381,7 +384,9 @@ Task<Result<std::optional<Message>>> NegotiationService::OnAnswer(
     // 已超时、已取消、或根本不是这条协商的对端。**不回报错**：回答是一条单向消息，
     // 回一条错误只会在对端制造一个它无法处理的收件箱事件。
     ++stats_.stale_answers;
-    co_return std::optional<Message>{};
+    // 已经处理（这条消息归我管），只是没有可回的东西：`Deferred` 而不是 `Ignored`，
+    // 免得核心给应答方补一个 `kUnsupported`。
+    co_return ServiceReply::Deferred();
   }
   Pending pending = it->second;
   pending_.erase(it);
@@ -417,10 +422,10 @@ Task<Result<std::optional<Message>>> NegotiationService::OnAnswer(
     (void)co_await server->DeliverReply(pending.initiator, pending.request_id,
                                         Message{delivered}, flags::kReliable);
   }
-  co_return std::optional<Message>{};
+  co_return ServiceReply::Deferred();
 }
 
-Task<Result<std::optional<Message>>> NegotiationService::OnCancel(
+Task<Result<ServiceReply>> NegotiationService::OnCancel(
     std::shared_ptr<Session> session, const Envelope& request) {
   auto parsed = ParseMessage(request);
   if (!parsed) {

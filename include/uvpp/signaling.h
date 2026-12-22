@@ -1094,25 +1094,59 @@ enum class Transport : std::uint8_t {
 class Server;
 class Session;
 
+/// 业务线对一条请求的**三种**结论。三态是必须的，不是风格问题：
+///
+///   * `Ignored()` —— 这个类型不是我的（`ServiceChain` 继续问下一条业务线）。
+///   * `Of(reply)` —— 这是我的答复，现在就发。
+///   * `Deferred()` —— 我收下了，答复稍后由我自己用 `Session::Reply` /
+///     `Server::DeliverReply` 送（带上**原请求的** `request_id`）。
+///
+/// v3.33 及以前只有两态（`optional<Message>`），于是"已接手、稍后回"只能借用
+/// "不是我的"来表达。后果是核心会给那条请求补发一个 `error{kUnsupported}`：协商
+/// 这类异步业务线明明成功了，客户端却先收到一个失败（v3.34 修的就是这个 bug——
+/// 它同时也让 `error{kUnsupported}` 拿不到 `kResponse`，于是"没装这个服务"被报成
+/// 十秒超时）。
+struct UVPP_API ServiceReply {
+  /// 有值 = 现在就回这条。
+  std::optional<Message> message;
+  /// `true` = 已接手，答复稍后到；`message` 必须为空。
+  bool deferred = false;
+
+  static ServiceReply Ignored() { return ServiceReply{}; }
+  static ServiceReply Of(Message reply) {
+    ServiceReply out;
+    out.message.emplace(std::move(reply));
+    return out;
+  }
+  static ServiceReply Deferred() {
+    ServiceReply out;
+    out.deferred = true;
+    return out;
+  }
+
+  bool ignored() const noexcept { return !message.has_value() && !deferred; }
+};
+
 /// 业务侧的分派器：核心处理完握手/心跳/续传/关停之后，剩下的类型（catalog、
 /// query、negotiate...）交到这里。
 ///
 ///     class MyService : public signaling::Service {
-///       Task<Result<std::optional<signaling::Message>>> Handle(
+///       Task<Result<signaling::ServiceReply>> Handle(
 ///           std::shared_ptr<signaling::Session> session,
 ///           const signaling::Envelope& request) override;
 ///     };
 ///
-/// 返回 `std::nullopt` = 「这个类型我不认识」：核心回 `error{kUnsupported}`，
-/// 客户端据此降级（老节点 + 新消息），不会误当成断线去重连。
+/// `ServiceReply::Ignored()` = 「这个类型我不认识」：核心回 `error{kUnsupported}`
+/// 并置 `kResponse`，客户端据此**当场**降级（老节点 + 新消息），不会误当成断线
+/// 去重连，也不必等满一个 `request_timeout`。
 /// 返回 `Result` 的错误 = handler 自己失败了：核心同样回 `kUnsupported` 并把
 /// 错误计入 `malformed`——对客户端来说「这条消息处理不了」是一样的意思，
 /// 而内部细节不应该泄漏到线上。
 class UVPP_API Service {
  public:
   virtual ~Service() = default;
-  virtual Task<Result<std::optional<Message>>> Handle(std::shared_ptr<Session> session,
-                                                      const Envelope& request) = 0;
+  virtual Task<Result<ServiceReply>> Handle(std::shared_ptr<Session> session,
+                                            const Envelope& request) = 0;
 };
 
 /// 把多条业务线挂到同一个 `Server` 上（catalog + query + negotiate…）。
@@ -1130,8 +1164,8 @@ class UVPP_API ServiceChain final : public Service, public std::enable_shared_fr
 
   std::size_t size() const noexcept { return services_.size(); }
 
-  Task<Result<std::optional<Message>>> Handle(std::shared_ptr<Session> session,
-                                              const Envelope& request) override;
+  Task<Result<ServiceReply>> Handle(std::shared_ptr<Session> session,
+                                    const Envelope& request) override;
 
  private:
   ServiceChain() = default;

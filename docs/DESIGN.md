@@ -2649,6 +2649,98 @@ co_await server->DeliverReply(client, request_id, msg, flags);  // 跨会话
 顶层（单作用域）就没有了。两条都不是库的语义问题，但都会让"新写的一条用例"变成一场三小时的
 排查——所以写进这里。
 
+## 17.42 `signaling::OpsService` 与 `ServiceReply`：运维数据走协议，业务结论要三态
+
+### 17.42.1 一个真 bug：`optional<Message>` 表达不了"我收下了，稍后回"
+
+`Service::Handle` 从 3.28 起返回 `optional<Message>`。这个类型只有两个状态，而业务线实际上有
+三种结论：
+
+| 业务线的意思 | 3.33 的表达 | 核心的理解 | 后果 |
+| --- | --- | --- | --- |
+| 这条不是我的 | `nullopt` | 回 `error{kUnsupported}` | 正确 |
+| 这是我的答复 | `Message` | 回这条（加 `kResponse` + `request_id`） | 正确 |
+| 我收下了，答复稍后到 | **也只能 `nullopt`** | 回 `error{kUnsupported}` | **错** |
+
+协商就是第三行：`NegotiationService::OnNegotiate` 转发成功后 `co_return nullopt`，等对端回答或
+超时再 `DeliverReply`。于是那条**成功的**协商请求会被核心补一个 `kUnsupported`，而客户端
+`Request()` 的配对逻辑是"谁的 `request_id` 先到谁赢"——发起方拿到的是假失败，真正的答复后到、
+被塞进收件箱当成推送。3.30 的协商用例在 3.33 交付时全绿，是因为那个补发的 `error` 恰好**没带
+`kResponse`**，`Request()` 不认识它、直接忽略；这个巧合同时制造了第二个 bug（见下），
+所以两个 bug 互相掩盖了整整两版。
+
+第二个 bug 在 `SessionImpl::OnService`：`SendError(Status::kUnsupported, ...)` 不带 `kResponse`。
+于是"这个节点没装这条业务线"对调用方来说**不是**一个可立即处理的调用错误，而是"等满
+`request_timeout`（默认 10s）再说"。运维排障时这条会被读成"网络不通"，而真相是一个装配错误。
+
+修法是让类型表达三态（而不是加一个 `bool handled` 参数——那种"两态 + 一个标志位"的写法在
+第一个新业务线上就会被误用）：
+
+```cpp
+struct ServiceReply {
+  std::optional<Message> message;
+  bool deferred = false;
+  static ServiceReply Ignored();  static ServiceReply Of(Message);  static ServiceReply Deferred();
+};
+```
+
+核心侧只有三条分支：`deferred` → 什么都不发；`message` → 发（`kResponse` + 原 `request_id`）；
+空 → `SendErrorResponse(kUnsupported)`（**带** `kResponse`）。`ServiceChain` 只在 `Ignored()`
+时继续问下一条：`Of`/`Deferred` 都是终局，否则同一条请求可能被两条业务线各答一次——那会让
+"一条请求一个副作用"的保证破产。
+
+库内 5 条业务线（catalog / query / negotiate / policy / ops）全部迁移。为了让内部处理器不必
+改签名（`OnDelta`/`OnQuery` 这类有 3~6 个返回点，改签名只会制造 diff），加了一个内部助手
+`src/signaling_internal.h::AsServiceReply(Result<optional<Message>>)`：**协议边界只有一个**，
+就是 `Handle`，三态只在这一层表达。
+
+回归用例（`tests/test_signaling_ops.cc` 的 `service.tri_state_reply_is_honoured`）用一条"收下
+就 `Deferred()`、20ms 后 `DeliverReply`"的业务线钉住两件事：拿到的是业务自己的答复（且 20ms
+之内收件箱里没有任何东西）、`Ignored()` 的类型在 1 秒内失败（而不是 10 秒）。时间断言是刻意的：
+只断言"结果对"的话，把 `Deferred` 改回 `Ignored` 仍然可能因为"答复先到"而偶尔通过。
+
+### 17.42.2 运维数据走协议，不走旁路
+
+`stats` 类型从 3.28 就占着号（15），一直没有结构体。这一版补上，并且刻意让它走**同一条通道**：
+
+* 与 `query`/`negotiate` 同一套鉴权、同一套限流、同一套 `request_id` 语义——"客户端库看着健康、
+  服务端其实在丢包"这类问题，正是要在业务通道上看出来的；
+* 进程内导出（HTTP `/metrics`）与线上 `stats` 请求共用 `NodeSnapshot` + `ToPrometheus`，
+  两条路的字段不可能漂移。
+
+`NodeSnapshot` 只装**可数的东西**：`node`、`version`、`uptime_ms`、`taken_unix`、`sessions`、
+`clients`、`routes`、`Loop::Metrics`、`ServerStats`。主机名、路径、环境变量一概不进——那是
+"部署是谁"，不是"现在怎么样"，混进来会让快照变成一份服务器指纹。
+
+三条实现纪律：
+
+1. **计数来自存储，不来自本节点缓存。** `clients`/`routes` 由 `OpsOptions` 的探针注入（Redis 就是
+   `SCARD`，内存实现就是 `size()`）。缓存一份本地计数在多节点部署里必然对不上，而"对不上的
+   监控"比没有监控更危险。
+2. **畸形 varint 必须失败，不能折叠成 0。** `tlv::Map::GetUint(tag, fallback)` 会把"存在但解不出"
+   也折成 fallback。对计数器这是**撒谎**：监控上表现为"这台机器一切归零"，读起来像刚重启过。
+   所以 `ParseSnapshot` 先对 25 个 uint tag 做一遍严格校验，只有 `UV_ENOENT`（真的没有这个字段）
+   才允许 0。
+3. **格式化是纯函数。** `ToPrometheus(snapshot, prefix)` 不碰 loop、不碰 `Server`，可以在测试里
+   逐行比对。标签值里的 `"`、`\\`、换行按 Prometheus 文本格式转义——一个带引号的节点名足以让
+   整个抓取点解析失败，而这类节点名在"按机器名自动命名"的部署里很常见。
+
+### 17.42.3 压测示例存在的意义是自检，不是打数字
+
+`examples/signaling_soak.cc` 除了"N 条空闲连接 + 心跳风暴"，收尾时校验
+`accepted == sessions_closed + live`。这条守恒关系能抓到一类只在压测里出现、上线后表现为 fd
+泄漏的 bug：会话没有走到 `SessionImpl::Finish()`（例如协程被取消在 `Finish()` 之前、或者
+`owner.lock()` 失败走了提前返回）。压测不带自检，等于只测了"能跑"。
+
+`--storm` 把服务端心跳压到 20ms：这是"节点被大量小包打满"的最短复现路径，也是 KCP 信令在
+生产上真正会遇到的形状（小包 + 弱网 + 低延迟）。实测 200 条连接 ≈ 10k 帧/秒、`malformed=0`、
+账平。
+
+`Router`（跨节点投递）**没有**在这一版出现，原因是它躲不开的下一半：`neg_id` 目前只保证
+"本节点唯一"，跨节点协商需要 ①`neg_id` 里编码归属节点、②服务级转发语义（`Service::Handle`
+只收真实 `Session`，伪造不了）。只出接口不出实现的 `Router` 是给使用者挖坑，所以整块留到 3.35，
+与真正的跨节点投递一起做。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

@@ -2,6 +2,108 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.34.0
+
+### `signaling::ServiceReply`：业务线的结论从两态变三态（**这会改你的 `Handle` 签名**）
+
+**先说修掉的 bug。** 3.33 及以前 `Service::Handle` 只返回 `optional<Message>`：
+`nullopt` 同时表示"这条不是我的"和"我收下了、答复稍后到"。协商正是后者——转发成功之后
+`co_return nullopt`，于是核心按"没人处理"给那条请求补了一个 `error{kUnsupported}`。
+两个后果叠在一起：
+
+1. 发起方 `Request(kNegotiate)` 会先配对到那个假失败（`kUnsupported`），而真正的答复后到、
+   被当成一条普通推送丢进收件箱——**协商成功却报失败**；
+2. 那个补发的 `error` 没带 `kResponse`，所以从 3.28 起"节点没装这个服务"一律表现为
+   **等满 `request_timeout`（默认 10s）才超时**，"调用错误"被伪装成"网络故障"。
+
+三态把这两件事一起解决：
+
+```cpp
+struct ServiceReply {
+  std::optional<Message> message;  // 有值 = 现在就回这条
+  bool deferred = false;           // true = 已接手，答复稍后由业务自己送
+
+  static ServiceReply Ignored();   // 不是我的：ServiceChain 继续问下一条
+  static ServiceReply Of(Message); // 这就是答复
+  static ServiceReply Deferred();  // 我收下了，稍后用 Session::Reply/DeliverReply 回
+};
+```
+
+```cpp
+class MyService : public signaling::Service {
+  Task<Result<signaling::ServiceReply>> Handle(
+      std::shared_ptr<signaling::Session> session,
+      const signaling::Envelope& request) override;
+};
+```
+
+核心侧行为：`Deferred()` → **一条都不发**（答复归业务）；`Ignored()` → 立刻回
+`error{kUnsupported}` 并置 `kResponse`（调用方当场拿到结论）；错误 → 同上并计入 `malformed`。
+`ServiceChain` 只在 `Ignored()` 时继续往下问，`Of`/`Deferred` 都是终局（同一条请求不会被两条
+业务线各答一次）。
+
+**迁移**：自定义 `Service` 把 `co_return std::optional<Message>{}` 换成
+`co_return signaling::ServiceReply::Ignored()`，把 `co_return std::optional<Message>{msg}` 换成
+`signaling::ServiceReply::Of(msg)`。库内 5 条业务线（catalog / query / negotiate / policy / ops）
+已全部迁移，`NegotiationService` 的转发成功路径改回 `Deferred()`。
+
+### `signaling::OpsService`：节点自述、`stats` 应答、Prometheus 导出
+
+运维要看"这台节点现在什么状况"，不该靠登录机器翻日志。`kStats` 类型从 3.28 起就占着号，
+这一版把它接上：
+
+```cpp
+signaling::OpsOptions options;
+options.node    = "edge-sh-3";                  // 空 = 取 ServerOptions::node
+options.clients = [store] { return store->size(); };   // 计数来自存储，不来自本节点缓存
+options.routes  = [routing] { return routing->size(); };
+auto ops = *signaling::OpsService::Create(options);
+ops->AttachServer(server);
+auto chain = *signaling::ServiceChain::Create({catalog, query, ops});
+
+// 进程内（HTTP `/metrics` 端点）：
+auto text = ops->Prometheus();                  // 或 ToPrometheus(ops->Snapshot())
+```
+
+- `NodeSnapshot{node, version, uptime_ms, taken_unix, sessions, clients, routes, loop, server}`：
+  只装可数的东西（没有主机名、路径、环境变量——那是部署，不是运行状态）。
+- `PackSnapshot` / `ParseSnapshot`：线格式是 TLV，未知 tag 透传；**畸形 varint 直接失败**，
+  不会被折叠成 0（计数器"归零"在监控上等于"这机器刚重启过"，比报错更危险）。
+- `ToPrometheus(snapshot, prefix = "uvpp")`：纯函数，`# HELP`/`# TYPE` + 26 条样本，
+  标签值里的 `"` / `\` / 换行按规范转义（否则一个带引号的节点名能把整个抓取点搞挂）。
+- `OpsOptions::expose_as_service = false`：只在进程内导出，协议面回 `kUnsupported`。
+- 线程约束：`Snapshot()` 读 `Server::stats()`/`Loop::Metrics`，只能在 loop 线程调。
+
+### 会话迁移的端到端用例
+
+`Server::Migrate` 自 3.28 就有，一直只有"跨节点迁移时的 `policy`+`bye` 与 seq 重对齐"那一条
+偏协议的断言。这一版补上客户端视角：迁移后 `Client::migration_target()` 拿到新地址**且**连接
+已断（先 `policy{reconnect_to}` 再 `bye{kMigrate}` 的顺序就是这么用的）。
+
+### `examples/signaling_soak.cc`：N 条空闲连接 + 心跳风暴 + 收尾自检
+
+```bash
+./uvpp_example_signaling_soak --connections 1000 --seconds 30 --storm
+```
+
+默认 1000 条连接、5s 心跳；`--storm` 把心跳压到 20ms（"节点被大量小包打满"的最短复现路径）。
+压测中途用**一条真实客户端走线上 `stats` 请求**取快照并打印 Prometheus 文本，收尾时校验
+`accepted == sessions_closed + live`——账不平就退出码 1，这是最容易在压测里被忽视、
+上线后变成 fd 泄漏的一类 bug。
+
+实测（Linux x86_64 / 2 核 / GCC 11.4）：`--connections 200 --seconds 3 --storm` 下
+200 条连接、约 10k 帧/秒、`malformed=0`、账平。
+
+### 测试与文档
+
+- 新增 `tests/test_signaling_ops.cc`（7 条）：快照往返与 26 个计数器逐一比对、未知 tag 透传、
+  畸形 varint 必须失败、`stats` 请求换回完整快照、探针计数随时间变化、`Prometheus` 文本逐行
+  合法（名字/标签引号成对/数值可解析）与前缀覆盖、关掉服务后协议面 `kUnsupported` 而进程内
+  导出照旧、会话迁移两条消息都到；外加一条**三态回归用例**：`Deferred()` 拿到的是业务自己的
+  答复且收件箱里没有假失败，`Ignored()` 在 1 秒内失败（而不是等满 10 秒）。
+- 全量 **501 用例 / 0 失败（59 组）**；ASan + UBSan + LeakSan 全量 501/0、0 报告；
+  34 个示例全部 exit 0（新增的 soak 两种模式各跑一遍）。
+
 ## 3.33.0
 
 ### `signaling::NegotiationService` / `PolicyService`：协商要有人管，策略要有人发

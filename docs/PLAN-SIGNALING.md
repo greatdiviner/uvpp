@@ -4,11 +4,11 @@
 哪些明确不做、按什么顺序做、每版怎么验收**。它不是需求文档的复述——需求里每一条都在这张表里有归属。
 
 状态：**3.26（`tlv::`）、3.27（`ice::`）、3.28（`signaling::` 核心）、3.29（`signaling::CatalogService`）
-、3.30（`p2p::Socket` 单端口复用）、3.31（可达性注册 + 信令走 KCP）、3.32（资源查询与订阅）与 3.33
-（P2P 协商与策略下发）已实现并发布**（v3.26.0 … v3.33.0，见 `uvpp/tlv.h`、`uvpp/ice.h`、
-`uvpp/signaling.h`、`uvpp/signaling_catalog.h`、`uvpp/signaling_query.h`、`uvpp/signaling_negotiate.h`、
-`uvpp/signaling_policy.h`、`uvpp/p2p.h` 与 DESIGN §17.34–§17.41）；
-3.34 起的部分仍是计划。
+、3.30（`p2p::Socket` 单端口复用）、3.31（可达性注册 + 信令走 KCP）、3.32（资源查询与订阅）、3.33
+（P2P 协商与策略下发）与 3.34（运维面 + 业务线三态）已实现并发布**（v3.26.0 … v3.34.0，见
+`uvpp/tlv.h`、`uvpp/ice.h`、`uvpp/signaling.h`、`uvpp/signaling_catalog.h`、`uvpp/signaling_query.h`、
+`uvpp/signaling_negotiate.h`、`uvpp/signaling_policy.h`、`uvpp/signaling_ops.h`、`uvpp/p2p.h`
+与 DESIGN §17.34–§17.42）；3.35 起的部分仍是计划。
 已实现的前置能力见 §10 的"现成"列。
 
 ---
@@ -368,9 +368,39 @@ request_id, …)`（信封带 `kResponse` + `request_id`）。超时是正常路
 `kCancelled`；策略拉取读到配置、紧急阻断推送到本人。
 （6 条用例，见 `tests/test_signaling_negotiate.cc`；DESIGN §17.41。）
 
-**3.34 集群与运维面**（可选）
-`Router` 的跨节点实现契约测试、会话迁移、指标导出（`Loop::Metrics` + `LinkQuality` 快照）、
-压测示例（1k 空闲连接 + 心跳风暴）。
+**3.34 运维面与业务线三态**（已实现，v3.34.0）
+
+原计划里的四项，按"能不能交付完整语义"重新排了：
+
+1. **`signaling::ServiceReply` 三态（新增）** —— 这一项不在原计划里，但它是 3.33 的一个真 bug：
+   `optional<Message>` 表达不了"我收下了，答复稍后到"，协商用 `nullopt` 表达了它，于是成功的协商
+   被核心补了一个 `error{kUnsupported}`；同一个补发路径又因为不带 `kResponse`，把"没装这个服务"
+   伪装成 10 秒超时。三态（`Ignored` / `Of` / `Deferred`）一次解决两件事。DESIGN §17.42.1。
+2. **指标导出：`signaling::OpsService`** —— `NodeSnapshot`（`node/version/uptime/taken/sessions/
+   clients/routes` + `Loop::Metrics` + `ServerStats`）、`PackSnapshot`/`ParseSnapshot`
+   （畸形 varint 必须失败，不许折成 0）、`ToPrometheus`（纯函数 + 标签转义）、线上 `stats` 请求
+   与进程内 `/metrics` 共用同一份快照；计数由探针从存储取，不由本节点缓存。`LinkQuality` 快照
+   这一半**没做**：它没有对端标识，硬编成无标签的聚合值会在多流场景里失去意义，留到 3.35 与
+   `Router` 一起设计（届时按 `node` + `peer` 两个标签出）。
+3. **会话迁移** —— `Server::Migrate` 自 3.28 就有，这一版补上客户端视角的端到端用例
+   （`policy{reconnect_to}` + `bye{kMigrate}` 两条都到、`migration_target()` 非空且连接已断）。
+4. **压测示例** —— `examples/signaling_soak.cc`：N 条空闲连接、`--storm` 心跳压到 20ms、压测中途
+   用真实客户端走线上 `stats` 取快照、收尾校验 `accepted == sessions_closed + live`（账不平即
+   退出码 1）。DESIGN §17.42.3。
+5. **跨节点 `Router` 契约（推迟到 3.35）** —— 只出接口不出实现是给使用者挖坑：跨节点协商还需要
+   `neg_id` 编码归属节点 + 服务级转发语义（`Service::Handle` 只收真实 `Session`，伪造不了）。
+   这两半必须同时到，所以整块后移。
+
+退出条件（已满足）：`stats` 请求能换回一份可解析的快照且 26 个计数器逐一往返；`ToPrometheus`
+的每一行都是合法样本（含带引号/反斜杠的节点名）；关掉协议面后调用方**一秒内**拿到
+`kUnsupported`（不是 10 秒超时）；`Deferred()` 的业务线拿到的是自己的答复、收件箱无残留；
+迁移的两条消息都到客户端；soak 在 `--connections 200 --seconds 3 --storm` 下账平。
+（7 条用例，见 `tests/test_signaling_ops.cc`；DESIGN §17.42。）
+
+**3.35 集群（待实现）**
+`Router` 接口 + `LocalRouter` 实现 + 跨节点实现契约测试；`neg_id` 编码归属节点；服务级转发
+（`Service::Handle` 之上的 peer 语义）；`LinkQuality` 按 `node`+`peer` 标签导出；`NegotiationService`
+与 `PolicyService` 改走 `Router`（路由为空则退回本节点直投）。
 
 ---
 
