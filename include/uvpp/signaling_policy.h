@@ -22,6 +22,7 @@
 #include <vector>
 
 #include <uvpp/signaling.h>
+#include <uvpp/signaling_router.h>
 
 namespace uvpp {
 
@@ -123,6 +124,11 @@ class UVPP_API PolicyService final : public Service,
   /// 推送要走 `Server::Deliver`。**持有 weak_ptr**（同上层的环问题）。
   void AttachServer(std::shared_ptr<Server> server);
 
+  /// 推送改走 `Router`（3.35）：被推的人可能在另一个节点上，`Server::Deliver`
+  /// 只会把他当"本节点离线"塞进离线队列，那条队列对他永远送不出去。
+  /// **持有 weak_ptr**；空 = 退回本节点直投。
+  void AttachRouter(std::shared_ptr<Router> router);
+
   Task<Result<ServiceReply>> Handle(std::shared_ptr<Session> session,
                                     const Envelope& request) override;
 
@@ -153,6 +159,7 @@ class UVPP_API PolicyService final : public Service,
   std::shared_ptr<PolicyStore> store_;
   PolicyOptions options_;
   std::weak_ptr<Server> server_;
+  std::weak_ptr<Router> router_;
   PolicyStats stats_;
 };
 

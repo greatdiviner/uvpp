@@ -2741,6 +2741,101 @@ struct ServiceReply {
 只收真实 `Session`，伪造不了）。只出接口不出实现的 `Router` 是给使用者挖坑，所以整块留到 3.35，
 与真正的跨节点投递一起做。
 
+## 17.43 集群投递：两种收件人，一条受信边界
+
+`signaling::Server` 从 3.28 起是**单点**：`Deliver` 找不到会话就进离线队列，它无从知道
+"这个人在另一个节点上"。3.35 把"投递"抽成 `Router` 接口（`Route` / `RouteToNode`），
+给了单机实现 `LocalRouter`（直接落到本节点 `Server`）与集群实现 `ClusterRouter`
+（先问台账，投不出去包一层 `forward` 走对端链路）。
+
+### 17.43.1 为什么必须有两个方法
+
+初版设计只有一个 `Route(client, frame)`，然后在实现里发现它无法承载协商应答：
+
+- **`Route(client, frame)` 是"给人"。** 任何持有台账的节点都能算出收件人在哪个节点，
+  所以 `ClusterRouter` 自己就能决定往哪送——本节点直投，否则转发。这一层不需要收件人
+  节点配合，转发帧里带 `target` 就够了。
+- **`RouteToNode(node, frame)` 是"给节点"。** 它存在的唯一理由是协商应答：挂起项
+  （pending）**只在发起方节点上**，而应答要配上那条已发出的请求，得靠发起方的
+  `request_id`；这个 id 从来没进过 wire，只有归属节点自己知道。所以应答必须点名回到
+  `neg_id` 里记的那个节点，由它把 `request_id` 认回来，而不能"跟着对方"。
+
+把两件事塞进一个方法，就得让应答帧"猜"自己的归属——猜错了的表现是静默丢弃，而业务层
+看到的是 `request_timeout` 到期（"打洞失败"）。
+
+### 17.43.2 `neg_id` 编进归属，但不改线格式
+
+`neg_id` 的格式从 `"<16hex>"` 变成 `"<owner>/<16hex>"`：
+
+- wire 上它一直是 `string`，老节点收到带 `/` 的值只会原样回带、不解释，所以这是**零
+  线格式变更**的升级：3.34 节点与 3.35 节点可以混跑（老节点的应答永远不会跨节点，
+  因为它根本不会转发）。
+- 老格式（无 `/`）解析出空 owner → `Conclude` 走"本节点处理"分支，与 3.34 等价。
+- `Server::Create` 校验节点名：长度 ≤ 64、不含 `/`、不含 ≤ `0x20` 或 `0x7f` 字节。
+  名字进了归属前缀，含分隔符会让"谁认领这条应答"从确定变成猜谜（而且日志里读不出边界）。
+
+判据是**精确前缀**而不是 `find`：`node-a` 与 `node-ab` 必须分得开。
+
+### 17.43.3 转发的四条边界
+
+1. **受信边界。** 节点之间的链路与共享台账属于同一个信任域：`forward` 不解密、不验签、
+   不重写内层头。跨不可信网络必须让链路本身是 `Transport::kTls`。
+2. **只有一跳。** 台账权威：X 在哪个节点就直投那个节点。不做多跳，因此不需要环检测，
+   也不需要 hop 计数。
+3. **转发本身不可靠。** 外层 `forward` 的 `flags=0`（`kReliable` 清掉），可靠性在内层帧
+   自己的标志位里：内层带 `kReliable` 时由收件方节点的 `DeliverFrame` 决定进离线队列，
+   外层丢了则由发起方 `request_timeout` 兜底。
+4. **"没有这个节点" ≠ "这个人不在线"。** `RouteToNode` 到未知节点是 `UV_ENOENT`
+   （部署里就没有它，重试没有意义），收件人不在线是 `Delivery::kNotOnline`
+   （等他回来有意义）。两者混成一个值，运维就没法判断该扩容还是该等。
+
+### 17.43.4 链的顺序即优先级
+
+`forward` 必须排在业务线之前：
+
+```cpp
+auto chain = signaling::ServiceChain::Create({});
+auto server = signaling::Server::Create(loop, options, deps);  // deps.service = chain
+auto router = signaling::ClusterRouter::Create(cluster_options, *server);
+(*chain)->Add(router);        // 先：forward
+(*chain)->Add(negotiate);     // 后：业务
+```
+
+顺序反了，转发帧会落到业务线，而业务线不认识它 → 核心回一条 `error{kUnsupported}` →
+兄弟节点把"我发的东西被拒"读成链路异常。这里先建空链、把链交给 `Server`、再建路由器
+并 `Add`：路由器要拿 `Server` 的节点名，而 `Server` 要链，这个顺序把循环依赖绕开。
+
+### 17.43.4b 一个装配方式决定的弱引用
+
+`Server → ServiceChain → LocalRouter → Server` 是这一版推荐的装配，于是路由器**不能**
+强引用 `Server`：那是一个环，`Server`（连同会话表、离线队列、统计）永远不会析构。
+ASan 的 LeakSan 在本版第一次跑全量时就抓到了它：42 KB / 289 次分配，栈里全是
+`ServerImpl::ClientSlot`。改成 `std::weak_ptr`，并把节点名在构造期拷出来（`node()` 返回
+`string_view`，不能指向一个可能消失的对象）。`Server` 先走时 `Route` → `kNotOnline`、
+`RouteToNode` → `UV_EINVAL`：前者是"投不出去"，后者是装配错误。
+
+### 17.43.5 链路质量必须带两个标签
+
+3.34 把 `LinkQuality` 推迟了一版，理由很具体：只有 `rtt_us` 的聚合值既不能定位是哪条
+链路抖了，也不能决定该摘哪一条。3.35 的样本是 `{node, peer, rtt_us, jitter_us,
+loss_ppm, frames, failures}`，`ToPrometheus` 每条样本重写 `{node="…",peer="…"}`：
+
+```
+uvpp_link_rtt_seconds{node="node-a",peer="node-b"} 0.001
+uvpp_link_loss_ratio{node="node-a",peer="node-b"} 0.000
+```
+
+`loss_ppm` 由 `failed*1e6/(sent+failed)` 现场算，不另存一份（两份计数迟早会不一致）。
+单机部署 `links` 为空 → 这些族一条都不输出，3.34 的 26 条样本一条不多。
+
+### 17.43.6 用例怎么证"真的跨节点"
+
+`tests/test_signaling_router.cc` 在**一个 loop 上跑两个节点**（两个独立 `Server`、
+共享一份台账、两条 `ClientPeerLink`）。断言里最关键的一条不是"消息到了"，而是接收方
+看到的 `neg_id` 以 `node-a/` 开头——单节点部署下这个前缀根本不会出现。加上四处转发记账
+（A 的 `remote`/`inbound`/`node_frames`、B 的 `inbound`/`remote`、
+`NegotiationStats::forwarded`）非零，才说明整条环路通了，而不是"恰好本节点投递成功"。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

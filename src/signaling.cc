@@ -219,6 +219,8 @@ MessageType TypeOf(const Message& message) {
           return MessageType::kOffers;
         } else if constexpr (std::is_same_v<T, Subscribe>) {
           return MessageType::kSubscribe;
+        } else if constexpr (std::is_same_v<T, Forward>) {
+          return MessageType::kForward;
         } else if constexpr (std::is_same_v<T, SubscribeOk>) {
           return MessageType::kSubscribeOk;
         } else if constexpr (std::is_same_v<T, Notify>) {
@@ -452,6 +454,8 @@ const char* ToString(MessageType type) noexcept {
       return "subscribe";
     case MessageType::kSubscribeOk:
       return "subscribe_ok";
+    case MessageType::kForward:
+      return "forward";
     case MessageType::kNegotiate:
       return "negotiate";
     case MessageType::kNegotiateAnswer:
@@ -497,6 +501,7 @@ bool IsKnownMessageType(MessageType type) noexcept {
     case MessageType::kNotify:
     case MessageType::kSubscribe:
     case MessageType::kSubscribeOk:
+    case MessageType::kForward:
     case MessageType::kReachability:
     case MessageType::kReachabilityOk:
     case MessageType::kBye:
@@ -873,6 +878,17 @@ Envelope MakeEnvelope(const Message& message) {
               writer.WriteBytes(tags::kSubOp, op_body);
             }
           }
+        } else if constexpr (std::is_same_v<T, Forward>) {
+          if (value.target.valid()) {
+            writer.WriteBytes(tags::kTarget,
+                              std::string_view(reinterpret_cast<const char*>(value.target.bytes.data()), 8));
+          }
+          if (!value.origin.empty()) {
+            writer.WriteString(tags::kOrigin, value.origin);
+          }
+          std::string inner;
+          EncodeFrame(value.inner, &inner);
+          writer.WriteBytes(tags::kInner, inner);
         } else if constexpr (std::is_same_v<T, SubscribeOk>) {
           writer.WriteUint(tags::kActive, value.active);
           writer.WriteUint(tags::kLeaseS, value.lease_s);
@@ -991,6 +1007,7 @@ Result<Message> ParseMessage(const Envelope& envelope) {
     case MessageType::kOffers:
     case MessageType::kSubscribe:
     case MessageType::kSubscribeOk:
+    case MessageType::kForward:
     case MessageType::kNotify:
     case MessageType::kNegotiate:
     case MessageType::kNegotiateAnswer:
@@ -1422,6 +1439,35 @@ Result<Message> ParseMessage(const Envelope& envelope) {
       }
       cancel.reason = static_cast<Status>(static_cast<std::uint16_t>(*reason));
       return Message{std::move(cancel)};
+    }
+    case MessageType::kForward: {
+      Forward forward;
+      auto target = ReadClientId(map, tags::kTarget);
+      if (!target) {
+        return Error(target.error());
+      }
+      forward.target = *target;
+      forward.origin = StringField(map, tags::kOrigin);
+      // 内层必须是**一整帧**：解不出来就是这条转发坏了。不能"跳过继续"——
+      // 跳过的转发等价于静默丢一条应答，发起方只会看到超时。
+      auto inner = map.GetBytes(tags::kInner);
+      if (!inner) {
+        return Error(IsError(inner, UV_ENOENT) ? UV_EPROTO : inner.error());
+      }
+      if (inner->empty()) {
+        return Error(UV_EPROTO);
+      }
+      auto consumed = DecodeFrame(*inner, &forward.inner, kDefaultMaxMessageBytes * 2);
+      if (!consumed) {
+        // 内层已经不处于"流里还可能长出来"的处境：外层帧是完整的，里面的字节集
+        // 不会再多。所以 `UV_EAGAIN`（帧还没收全）在这里也只能是坏帧，统一报 `UV_EPROTO`。
+        return Error(IsError(consumed, UV_EAGAIN) ? UV_EPROTO : consumed.error());
+      }
+      if (*consumed != inner->size()) {
+        // 内层帧后面还有垃圾：要么是坏的，要么是把两帧拼在了一起——都不接受。
+        return Error(UV_EPROTO);
+      }
+      return Message{std::move(forward)};
     }
     case MessageType::kBye: {
       Bye bye;
@@ -2630,6 +2676,20 @@ Result<std::shared_ptr<Server>> Server::Create(Loop* loop, ServerOptions options
   if (!options.bind.valid()) {
     return Error(UV_EINVAL);
   }
+  // 节点名进 `neg_id` 的归属前缀（`MakeNegId`），所以它必须是一个**不含分隔符的单段**：
+  // 带 `/` 的名字会让"这条应答该回哪个节点"变成猜谜，而猜错的后果是一条应答永久
+  // 找不到它的挂起项（发起方只会看到超时）。空名字允许，构造期会填成 `bind`。
+  if (!options.node.empty()) {
+    if (options.node.size() > 64) {
+      return Error(UV_EINVAL);
+    }
+    for (const char c : options.node) {
+      const auto byte = static_cast<unsigned char>(c);
+      if (c == '/' || byte <= 0x20 || byte == 0x7f) {
+        return Error(UV_EINVAL);
+      }
+    }
+  }
   if (!dependencies.clients) {
     dependencies.clients = std::make_shared<MemoryClientStore>();
   }
@@ -2768,6 +2828,37 @@ Task<Result<Server::Delivery>> Server::Deliver(const ClientId& client, const Mes
   co_return Delivery::kQueued;
 }
 
+Task<Result<Server::Delivery>> Server::DeliverFrame(const ClientId& client, Envelope envelope) {
+  if (!impl_) {
+    co_return Error(UV_EINVAL);
+  }
+  if (envelope.version != kProtocolVersion) {
+    // 版本的语义在两端都成立才成立：把一条别的版本的帧塞进我们的 seq/ack 流，
+    // 只会让对端的续传位点错乱。
+    co_return Error(UV_EPROTO);
+  }
+  const std::uint8_t delivery_flags = envelope.flags;
+  auto& slot = impl_->Slot(client);
+  auto live = slot.live.lock();
+  if (live && live->ready()) {
+    // 头字段（seq/ack）由会话在出帧时统一盖，这里只保证体与标志位原样过去。
+    auto posted = live->SendFrame(std::move(envelope));
+    if (posted) {
+      ++impl_->stats.delivered;
+      co_return Delivery::kSent;
+    }
+  }
+  if ((delivery_flags & flags::kReliable) == 0) {
+    ++impl_->stats.not_online;
+    co_return Delivery::kNotOnline;
+  }
+  envelope.seq = slot.next_seq++;
+  envelope.ack = slot.last_ack;
+  impl_->Enqueue(slot, Queued{std::move(envelope), std::chrono::steady_clock::now()});
+  ++impl_->stats.offline_queued;
+  co_return Delivery::kQueued;
+}
+
 Task<Result<Server::Delivery>> Server::DeliverReply(const ClientId& client,
                                                     std::uint32_t request_id,
                                                     const Message& message,
@@ -2825,6 +2916,10 @@ Task<Result<void>> Server::Migrate(const ClientId& client, std::string reconnect
 }
 
 Endpoint Server::local_endpoint() const { return impl_ ? impl_->streams->local_endpoint() : Endpoint{}; }
+const std::string& Server::node() const noexcept {
+  static const std::string empty;
+  return impl_ ? impl_->options.node : empty;
+}
 std::size_t Server::session_count() const { return impl_ ? impl_->LiveSessions().size() : 0; }
 bool Server::serving() const noexcept { return impl_ && impl_->serving; }
 const ServerOptions& Server::options() const noexcept {
@@ -3270,6 +3365,7 @@ const std::string& Client::node() const noexcept { return impl_->node; }
 bool Client::connected() const noexcept { return impl_->connected; }
 const std::string& Client::migration_target() const noexcept { return impl_->migration; }
 ClientStats Client::stats() const { return impl_->stats; }
+std::size_t Client::max_message_bytes() const noexcept { return impl_->options.max_message_bytes; }
 Loop* Client::loop() const noexcept { return impl_->loop; }
 
 // ---------------------------------------------------------------------------

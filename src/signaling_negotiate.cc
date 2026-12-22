@@ -51,7 +51,11 @@ Task<void> ExpireLater(std::shared_ptr<NegotiationService> service, std::string 
 // ---------------------------------------------------------------------------
 
 NegotiationService::NegotiationService(Deps deps, NegotiationOptions options)
-    : deps_(std::move(deps)), options_(options) {}
+    : deps_(std::move(deps)), options_(options) {
+  if (deps_.router) {
+    router_ = deps_.router;
+  }
+}
 
 NegotiationService::~NegotiationService() = default;
 
@@ -309,8 +313,16 @@ Task<Result<ServiceReply>> NegotiationService::OnNegotiate(
                                               "negotiate: 服务端未就绪")});
   }
 
+  // `neg_id` 带上归属节点：跨节点时对端凭它把应答送回持有挂起项的节点。
+  // 没有归属（NodeName 为空）就没法做跨节点认领，此时退回老格式（只有随机串）——
+  // 单机部署里那正是正确行为，而集群部署里 NodeName 必然非空。
+  const std::string node = NodeName();
   Pending pending;
-  pending.neg_id = NewNegId();
+  if (!node.empty()) {
+    pending.neg_id = MakeNegId(node, NewNegId());
+  } else {
+    pending.neg_id = NewNegId();
+  }
   if (pending.neg_id.empty()) {
     co_return Error(UV_ENOMEM);
   }
@@ -342,7 +354,17 @@ Task<Result<ServiceReply>> NegotiationService::OnNegotiate(
   ++per_client_[initiator];
 
   // 协商是**实时**消息：对端此刻不在线，排队十分钟后送到毫无意义（那时发起方早走了）。
-  auto placed = co_await server->Deliver(pending.peer, Message{forward}, 0);
+  //
+  // 有路由器就走路由器（对端可能在另一个节点上），否则退回本节点直投。两条路返回的
+  // `kSent` 语义一致：本节点会话队列 / 已交给对端链路。
+  Result<Server::Delivery> placed = Server::Delivery::kNotOnline;
+  if (auto router = router_.lock()) {
+    Envelope frame = MakeEnvelope(Message{forward});
+    frame.flags = 0;
+    placed = co_await router->Route(pending.peer, std::move(frame));
+  } else {
+    placed = co_await server->Deliver(pending.peer, Message{forward}, 0);
+  }
   if (!placed || *placed != Server::Delivery::kSent) {
     // 转发不出去就把登记撤掉，否则这一条会占着配额直到超时。
     pending_.erase(neg_id);
@@ -379,10 +401,33 @@ Task<Result<ServiceReply>> NegotiationService::OnAnswer(
     co_return Error(UV_EPROTO);
   }
   const ClientId responder = session ? session->client_id() : ClientId{};
-  auto it = pending_.find(answer->neg_id);
-  if (it == pending_.end() || it->second.peer != responder) {
-    // 已超时、已取消、或根本不是这条协商的对端。**不回报错**：回答是一条单向消息，
-    // 回一条错误只会在对端制造一个它无法处理的收件箱事件。
+  co_return co_await Conclude(*answer, request, responder, /*from_node=*/false);
+}
+
+Task<Result<ServiceReply>> NegotiationService::Conclude(const NegotiateAnswer& answer,
+                                                        const Envelope& request,
+                                                        const ClientId& responder, bool from_node) {
+  auto it = pending_.find(answer.neg_id);
+  if (it == pending_.end() || (!from_node && it->second.peer != responder)) {
+    // 三种可能：已超时/已取消、根本不是这条协商的对端、或者这条协商的挂起项**不在
+    // 本节点**（跨节点：发起方在别的节点上）。最后一种是 3.35 才有的，而且必须在这里
+    // 处理：`neg_id` 带归属前缀，认得出就送回归属节点，否则一条跨节点协商永远只能等到超时。
+    const std::string_view owner = NegIdOwner(answer.neg_id);
+    if (!from_node && !owner.empty()) {
+      auto router = router_.lock();
+      if (router && owner != router->node()) {
+        // 原帧送回去：归属节点自己知道那条请求的 `request_id`，也知道该回给谁。
+        auto sent = co_await router->RouteToNode(owner, request);
+        if (sent) {
+          ++stats_.forwarded;
+        } else {
+          ++stats_.stale_answers;
+        }
+        co_return ServiceReply::Deferred();
+      }
+    }
+    // **不回报错**：回答是一条单向消息，回一条错误只会在对端制造一个它无法处理的
+    // 收件箱事件。
     ++stats_.stale_answers;
     // 已经处理（这条消息归我管），只是没有可回的东西：`Deferred` 而不是 `Ignored`，
     // 免得核心给应答方补一个 `kUnsupported`。
@@ -401,13 +446,13 @@ Task<Result<ServiceReply>> NegotiationService::OnAnswer(
     }
   }
 
-  NegotiateAnswer delivered = *answer;
+  NegotiateAnswer delivered = answer;
   delivered.neg_id = pending.neg_id;
   delivered.p2p_session_id = pending.p2p_session_id;
   if (delivered.status != Status::kOk) {
     ++stats_.failed;
     auto fallback = co_await FallbackFor(pending.initiator, pending.file_id);
-    if (answer->fallback_kind == FallbackKind::kNone && fallback &&
+    if (answer.fallback_kind == FallbackKind::kNone && fallback &&
         fallback->first != FallbackKind::kNone) {
       delivered.fallback_kind = fallback->first;
       delivered.fallback = fallback->second;
@@ -443,12 +488,22 @@ Task<Result<ServiceReply>> NegotiationService::OnCancel(
     co_return Replied(Message{std::move(bad)});
   }
   const ClientId who = session ? session->client_id() : ClientId{};
-  auto it = pending_.find(cancel->neg_id);
+  auto ack = co_await ConcludeCancel(*cancel, who, /*from_node=*/false);
+  if (!ack) {
+    co_return Error(ack.error());
+  }
+  co_return Replied(Message{std::move(*ack)});
+}
+
+Task<Result<NegotiateAnswer>> NegotiationService::ConcludeCancel(const NegotiateCancel& cancel,
+                                                                 const ClientId& who,
+                                                                 bool from_node) {
+  auto it = pending_.find(cancel.neg_id);
   if (it == pending_.end()) {
-    if (!cancel->p2p_session_id.empty()) {
+    if (!cancel.p2p_session_id.empty()) {
       for (const auto& entry : pending_) {
-        if (entry.second.p2p_session_id == cancel->p2p_session_id &&
-            (entry.second.initiator == who || entry.second.peer == who)) {
+        if (entry.second.p2p_session_id == cancel.p2p_session_id &&
+            (from_node || entry.second.initiator == who || entry.second.peer == who)) {
           it = pending_.find(entry.first);
           break;
         }
@@ -456,20 +511,39 @@ Task<Result<ServiceReply>> NegotiationService::OnCancel(
     }
   }
   if (it == pending_.end()) {
+    // 跨节点：撤回来自对端节点，而挂起项在归属节点上 → 送回归属节点，由它给发起方结论。
+    const std::string_view owner = NegIdOwner(cancel.neg_id);
+    if (!from_node && !owner.empty()) {
+      auto router = router_.lock();
+      if (router && owner != router->node()) {
+        Envelope frame = MakeEnvelope(Message{cancel});
+        auto sent = co_await router->RouteToNode(owner, std::move(frame));
+        if (sent) {
+          ++stats_.forwarded;
+        }
+        // 给撤回方一个结论：它只关心"撤了没有"，而路已经走对了。
+        NegotiateAnswer forwarded;
+        forwarded.p2p_session_id = cancel.p2p_session_id;
+        forwarded.neg_id = cancel.neg_id;
+        forwarded.status = Status::kCancelled;
+        forwarded.detail = "negotiate_cancel: 已送到归属节点";
+        co_return forwarded;
+      }
+    }
     NegotiateAnswer gone;
-    gone.p2p_session_id = cancel->p2p_session_id;
-    gone.neg_id = cancel->neg_id;
+    gone.p2p_session_id = cancel.p2p_session_id;
+    gone.neg_id = cancel.neg_id;
     gone.status = Status::kCancelled;
     gone.detail = "negotiate_cancel: 没有挂起项";
-    co_return Replied(Message{std::move(gone)});
+    co_return gone;
   }
-  if (it->second.initiator != who && it->second.peer != who) {
+  if (!from_node && it->second.initiator != who && it->second.peer != who) {
     NegotiateAnswer denied;
-    denied.p2p_session_id = cancel->p2p_session_id;
-    denied.neg_id = cancel->neg_id;
+    denied.p2p_session_id = cancel.p2p_session_id;
+    denied.neg_id = cancel.neg_id;
     denied.status = Status::kP2pDenied;
     denied.detail = "negotiate_cancel: 不是这条协商的参与方";
-    co_return Replied(Message{std::move(denied)});
+    co_return denied;
   }
 
   Pending pending = it->second;
@@ -484,18 +558,25 @@ Task<Result<ServiceReply>> NegotiationService::OnCancel(
   ++stats_.cancelled;
 
   auto server = server_.lock();
+  auto router = router_.lock();
   NegotiateCancel notice;
   notice.p2p_session_id = pending.p2p_session_id;
   notice.neg_id = pending.neg_id;
-  notice.reason = cancel->reason != Status::kCancelled ? cancel->reason : Status::kCancelled;
+  notice.reason = cancel.reason != Status::kCancelled ? cancel.reason : Status::kCancelled;
 
+  const bool initiator_cancelled = from_node || who == pending.initiator;
   if (server) {
-    if (who == pending.initiator) {
+    if (initiator_cancelled) {
       // 撤回方是发起方 → 告诉对端别谈了（单向：对端不需要再回答），
       // 同时**必须**给自己那条还挂着的 `Negotiate()` 一个结论。少了这一步，
       // `Cancel()` 拿到 `kCancelled` 而 `Negotiate()` 一路挂到超时——同一个客户端
       // 对同一次尝试得到两个互相矛盾的结论，最难查的那种不一致。
-      (void)co_await server->Deliver(pending.peer, Message{notice}, 0);
+      if (router) {
+        Envelope frame = MakeEnvelope(Message{notice});
+        (void)co_await router->Route(pending.peer, std::move(frame));
+      } else {
+        (void)co_await server->Deliver(pending.peer, Message{notice}, 0);
+      }
       NegotiateAnswer withdrawn;
       withdrawn.p2p_session_id = pending.p2p_session_id;
       withdrawn.neg_id = pending.neg_id;
@@ -519,7 +600,53 @@ Task<Result<ServiceReply>> NegotiationService::OnCancel(
   ack.p2p_session_id = pending.p2p_session_id;
   ack.neg_id = pending.neg_id;
   ack.status = Status::kCancelled;
-  co_return Replied(Message{std::move(ack)});
+  co_return ack;
+}
+
+Task<Result<bool>> NegotiationService::HandleNodeFrame(std::string_view from_node,
+                                                       const Envelope& frame) {
+  (void)from_node;  // 节点间链路是受信边界：认领只看 neg_id 的归属，不看是谁送来的。
+  if (frame.type != MessageType::kNegotiateAnswer &&
+      frame.type != MessageType::kNegotiateCancel) {
+    co_return false;
+  }
+  auto parsed = ParseMessage(frame);
+  if (!parsed) {
+    co_return Error(parsed.error());
+  }
+  const std::string node = NodeName();
+  if (node.empty()) {
+    co_return false;
+  }
+  if (auto* answer = std::get_if<NegotiateAnswer>(&*parsed)) {
+    if (!NegIdOwnedBy(answer->neg_id, node)) {
+      co_return false;
+    }
+    (void)co_await Conclude(*answer, frame, ClientId{}, /*from_node=*/true);
+    co_return true;
+  }
+  if (auto* cancel = std::get_if<NegotiateCancel>(&*parsed)) {
+    if (!NegIdOwnedBy(cancel->neg_id, node)) {
+      co_return false;
+    }
+    (void)co_await ConcludeCancel(*cancel, ClientId{}, /*from_node=*/true);
+    co_return true;
+  }
+  co_return false;
+}
+
+std::string NegotiationService::NodeName() const {
+  if (auto router = router_.lock()) {
+    return std::string(router->node());
+  }
+  if (auto server = server_.lock()) {
+    return server->node();
+  }
+  return {};
+}
+
+void NegotiationService::AttachRouter(std::shared_ptr<Router> router) {
+  router_ = std::move(router);
 }
 
 Task<void> NegotiationService::ExpirePending(std::string neg_id) {
@@ -558,7 +685,12 @@ Task<void> NegotiationService::ExpirePending(std::string neg_id) {
   notice.p2p_session_id = pending.p2p_session_id;
   notice.neg_id = pending.neg_id;
   notice.reason = Status::kTimeout;
-  (void)co_await server->Deliver(pending.peer, Message{notice}, 0);
+  if (auto router = router_.lock()) {
+    Envelope frame = MakeEnvelope(Message{notice});
+    (void)co_await router->Route(pending.peer, std::move(frame));
+  } else {
+    (void)co_await server->Deliver(pending.peer, Message{notice}, 0);
+  }
 }
 
 // ---------------------------------------------------------------------------

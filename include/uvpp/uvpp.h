@@ -57,6 +57,7 @@
 #include <uvpp/signaling_query.h>
 #include <uvpp/signaling_negotiate.h>
 #include <uvpp/signaling_ops.h>
+#include <uvpp/signaling_router.h>
 #include <uvpp/signaling_policy.h>
 #include <uvpp/p2p.h>
 #include <uvpp/dns.h>

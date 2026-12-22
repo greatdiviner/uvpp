@@ -237,6 +237,9 @@ enum class MessageType : std::uint8_t {
   /// 订阅/退订资源块（3.32）。`notify` 是它的推送方向。
   kSubscribe = 20,
   kSubscribeOk = 21,
+  /// 节点间转发（3.35，见 `uvpp/signaling_router.h`）：把一帧原样交给另一个节点的
+  /// 会话表，或者交给那个节点上的节点级处理器（`target` 为空）。
+  kForward = 22,
   kError = 0xFF,
 };
 
@@ -772,10 +775,24 @@ struct UVPP_API NegotiateCancel {
   Status reason = Status::kCancelled;
 };
 
+/// `forward`：节点间转发的一帧（3.35）。
+///
+/// 它就是"把一帧套起来寄给另一个节点"。`inner` 是**整帧**（头 + 体，含 `request_id`
+/// 与标志位），因为转发必须保留发起方那条请求的全部头字段——重新编码会丢掉它，
+/// 而丢掉 `request_id` 的应答在发起方看来只是一条无处配对的推送。
+///
+/// `target` 为空 = 节点级帧（收件人是节点，不是某个客户端）。
+struct UVPP_API Forward {
+  ClientId target;
+  /// 发出方节点名（回程诊断用；路由仍以共享台账为准，不靠它）。
+  std::string origin;
+  Envelope inner;
+};
+
 using Message = std::variant<Hello, HelloOk, AllocateClientId, Heartbeat, Ack, Resume, Reachability,
                              ReachabilityOk, CatalogDelta, CatalogSnapshot, CatalogStatus, Query,
                              Offers, Subscribe, SubscribeOk, Notify, Negotiate, NegotiateAnswer,
-                             NegotiateCancel, Bye, ErrorReply, Unknown>;
+                             NegotiateCancel, Forward, Bye, ErrorReply, Unknown>;
 
 /// 从帧解析出强类型消息。`UV_EPROTO` = 体不合法。
 UVPP_API Result<Message> ParseMessage(const Envelope& envelope);
@@ -864,6 +881,14 @@ inline constexpr std::uint32_t kAllowP2p = 0x44;          // uint（0/1，业务
 inline constexpr std::uint32_t kMaxP2pPerMin = 0x45;      // uint（每分钟协商次数上限）
 inline constexpr std::uint32_t kBlockedClient = 0x46;     // bytes(8), repeated（阻断名单）
 inline constexpr std::uint32_t kPolicyFlags = 0x47;       // uint（业务自定义策略位）
+// 3.35：节点间转发与链路质量。
+inline constexpr std::uint32_t kTarget = 0x62;           // bytes(8)（转发：最终收件人，空 = 节点级帧）
+inline constexpr std::uint32_t kOrigin = 0x63;           // string（转发：发出方的节点名）
+inline constexpr std::uint32_t kInner = 0x64;            // bytes（转发：内层整帧，含头）
+inline constexpr std::uint32_t kLink = 0x65;             // bytes（一条链路质量的嵌套 TLV），repeated
+inline constexpr std::uint32_t kLossPpm = 0x66;          // uint（应用层失败率，百万分比）
+inline constexpr std::uint32_t kLinkFrames = 0x67;       // uint（链路上交出去的帧数）
+inline constexpr std::uint32_t kFailures = 0x68;         // uint（链路失败数）
 
 }  // namespace tags
 
@@ -1313,6 +1338,11 @@ class UVPP_API Server final : public std::enable_shared_from_this<Server> {
   Task<Result<Delivery>> Deliver(const ClientId& client, const Message& message,
                                  std::uint8_t flags = flags::kReliable);
 
+  /// 投递一条**已经成帧**的消息（转发场景：帧从另一个节点来，重新编码等于丢掉头字段）。
+  ///
+  /// 可靠性由 `envelope.flags` 里的 `kReliable` 决定，与其他投递入口一致。
+  Task<Result<Delivery>> DeliverFrame(const ClientId& client, Envelope envelope);
+
   /// 给某个客户端的**已发出请求**回一条应答（异步代答）。语义同 `Deliver`，
   /// 只是信封带上 `request_id` 与 `kResponse`，请求方的 `Request()` 才能配对。
   Task<Result<Delivery>> DeliverReply(const ClientId& client, std::uint32_t request_id,
@@ -1323,6 +1353,8 @@ class UVPP_API Server final : public std::enable_shared_from_this<Server> {
   Task<Result<void>> Migrate(const ClientId& client, std::string reconnect_to);
 
   Endpoint local_endpoint() const;
+  /// 本节点名（`ServerOptions::node`；为空时构造期就填成 `bind.ToString()`）。
+  const std::string& node() const noexcept;
   std::size_t session_count() const;
   bool serving() const noexcept;
   const ServerOptions& options() const noexcept;
@@ -1413,6 +1445,8 @@ class UVPP_API Client final : public std::enable_shared_from_this<Client> {
   /// 最近一次 `bye{kMigrate}` 带来的目标（空 = 没被迁移）。
   const std::string& migration_target() const noexcept;
   ClientStats stats() const;
+  /// 收帧上限（节点间链路拿它算"包一层还能不能塞下"）。
+  std::size_t max_message_bytes() const noexcept;
   Loop* loop() const noexcept;
 
   ~Client();

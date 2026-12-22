@@ -25,6 +25,8 @@
 
 #include <uvpp/loop.h>
 #include <uvpp/signaling.h>
+#include <uvpp/signaling_router.h>
+#include <vector>
 
 namespace uvpp {
 
@@ -79,6 +81,11 @@ struct UVPP_API NodeSnapshot {
 
   Loop::Metrics loop;
   ServerStats server;
+
+  /// 每条节点间链路的链路质量（v3.35）。**按 `node` + `peer` 两个标签**导出：
+  /// v3.34 把这一项推迟，就是因为没有对端标识的聚合 rtt 既不能定位链路，也不能
+  /// 决定该摘掉哪一条。空 = 单机部署（`ToPrometheus` 里就不出现这些行）。
+  std::vector<LinkQuality> links;
 };
 
 UVPP_API Result<std::string> PackSnapshot(const NodeSnapshot& snapshot);
@@ -97,6 +104,8 @@ struct UVPP_API OpsOptions {
   std::function<std::size_t()> clients;
   /// 路由表条数。空 = 不导出。
   std::function<std::size_t()> routes;
+  /// 节点间链路质量。典型接法：`[router] { return router->links(); }`。空 = 不导出。
+  std::function<std::vector<LinkQuality>()> links;
   /// 是否在 `ServiceChain` 里响应 `stats` 请求。`false` = 只用于进程内导出
   /// （典型用法：HTTP `/metrics` 端点直接调 `Snapshot()`）。
   bool expose_as_service = true;

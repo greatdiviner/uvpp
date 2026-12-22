@@ -29,6 +29,7 @@
 
 #include <uvpp/rate_limit.h>
 #include <uvpp/signaling.h>
+#include <uvpp/signaling_router.h>
 #include <uvpp/signaling_policy.h>
 #include <uvpp/signaling_query.h>  // TicketRegistry（票据台账，兑现点在这一层）
 #include <uvpp/task.h>
@@ -73,11 +74,14 @@ struct UVPP_API NegotiationStats {
   std::uint64_t quota = 0;
   std::uint64_t stale_answers = 0; ///< 找不到挂起项的回答（已超时/已取消）
   std::uint64_t fallback_offered = 0;
+  /// 跨节点转发的帧数（发起方向 + 应答方向各算一次）。
+  std::uint64_t forwarded = 0;
   std::size_t pending = 0;
 };
 
 /// P2P 协商业务线。
 class UVPP_API NegotiationService final : public Service,
+                                          public NodeFrameHandler,
                                           public std::enable_shared_from_this<NegotiationService> {
  public:
   struct Deps {
@@ -92,6 +96,11 @@ class UVPP_API NegotiationService final : public Service,
     std::shared_ptr<PolicyStore> policy;
     /// 回源兜底：给一个 `file_id` 换一个能直接取数据的地址。空 = 只中继。
     std::function<Result<Endpoint>(std::string_view file_id)> origin;
+    /// 跨节点投递（3.35）。空 = 只投本节点（单机行为，与 v3.34 完全一致）。
+    ///
+    /// 给了它，`neg_id` 会带上归属节点：对端节点认不出挂起项时，按归属把应答送回
+    /// 本节点（`HandleNodeFrame`），否则一条跨节点协商只能等到超时。
+    std::shared_ptr<Router> router;
   };
 
   static Result<std::shared_ptr<NegotiationService>> Create(Deps deps,
@@ -100,8 +109,19 @@ class UVPP_API NegotiationService final : public Service,
   /// 转发与代答都要 `Server`。**持有 weak_ptr**：Server 持有 Service，强引用就是环。
   void AttachServer(std::shared_ptr<Server> server);
 
+  /// 挂上跨节点路由器（晚于构造时用这个）。**持有 weak_ptr**，理由同上。
+  /// 路由器必须同时注册成节点级帧处理器：`router->AddNodeHandler(negotiation)`。
+  void AttachRouter(std::shared_ptr<Router> router);
+
   Task<Result<ServiceReply>> Handle(std::shared_ptr<Session> session,
                                     const Envelope& request) override;
+
+  /// 节点级帧：兄弟节点把一条"回不到自己挂起项的"应答/撤回送回来。
+  ///
+  /// 认领判据只有一条：`neg_id` 的归属前缀是本节点（`NegIdOwnedBy`）。**不校验**
+  /// 发送方是谁——节点间链路是受信边界（与共享台账同一信任域），把校验做在这里
+  /// 得到的是"多一层不像鉴权的鉴权"。
+  Task<Result<bool>> HandleNodeFrame(std::string_view from_node, const Envelope& frame) override;
 
   /// 清掉一个到期的挂起项并代答。公开只是因为超时协程需要一个可命名的入口；
   /// 业务不需要直接调用。
@@ -134,6 +154,20 @@ class UVPP_API NegotiationService final : public Service,
   Task<Result<ServiceReply>> OnCancel(std::shared_ptr<Session> session,
                                       const Envelope& request);
 
+  /// `OnAnswer` 与 `HandleNodeFrame` 的公共尾巴：按 `neg_id` 找挂起项、收尾、回发起方。
+  ///
+  /// |responder| 为空 = 这条结论来自节点链路（没有"谁答的"这回事）；
+  /// |from_node| 为真时既不校验答方身份、也不再往别的节点转（防环）。
+  Task<Result<ServiceReply>> Conclude(const NegotiateAnswer& answer, const Envelope& request,
+                                      const ClientId& responder, bool from_node);
+
+  /// 撤回的公共尾巴：找出挂起项、清配额、给两端各自一个结论。
+  Task<Result<NegotiateAnswer>> ConcludeCancel(const NegotiateCancel& cancel, const ClientId& who,
+                                               bool from_node);
+
+  /// 本节点名（`router` 优先，其次 `server`）。空 = 两个都没挂上。
+  std::string NodeName() const;
+
   /// 预校验（票据 + 在线 + 策略 + 配额 + 限速）。失败返回该回给发起方的 `Status`。
   Task<Result<Status>> Precheck(const ClientId& initiator, const Negotiate& request);
 
@@ -150,6 +184,7 @@ class UVPP_API NegotiationService final : public Service,
   Deps deps_;
   NegotiationOptions options_;
   std::weak_ptr<Server> server_;
+  std::weak_ptr<Router> router_;
   std::map<std::string, Pending> pending_;
   std::map<ClientId, std::size_t> per_client_;
   std::map<ClientId, TokenBucket> buckets_;

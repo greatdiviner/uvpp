@@ -2,6 +2,127 @@
 
 按版本倒序。只记录对使用者有影响的变化；内部重构不单列。
 
+## 3.35.0
+
+### 集群起步：`Router` / `LocalRouter` / `ClusterRouter`（跨节点投递 + `neg_id` 归属）
+
+3.28 的 `Server` 是一个**单点**：`Deliver` 找不到会话就进离线队列，它不知道"这个人在另一个节点上"。
+这一版把"投递"抽成接口，并给出两套实现：单机（`LocalRouter`）和集群（`ClusterRouter`）。
+
+```cpp
+#include <uvpp/signaling_router.h>
+
+// 单机：路由器就是本节点的 Server
+auto local = signaling::LocalRouter::Create(server);
+
+// 集群：台账（共享 Redis / DB）权威，本节点投不出去就问台账
+signaling::ClusterOptions options;
+options.node = "node-a";          // 必须与 ServerOptions::node 一致
+options.routing = routing_store;  // 与 Server 用同一份台账
+auto router = signaling::ClusterRouter::Create(options, server);
+
+// 节点之间：一条普通的 signaling 连接即可承载转发（不需要新协议）
+router->AttachPeer(*signaling::ClientPeerLink::Create(peer_client, "node-b"));
+
+auto placed = co_await router->Route(target, frame);   // 收件人是客户端
+auto placed = co_await router->RouteToNode("node-b", frame);  // 收件人是节点
+```
+
+**两种收件人必须分开，这是这一版唯一的设计选择。** `Route(client, frame)` 是"给人"：
+任何持有台账的节点都能算出该往哪送，所以 `ClusterRouter` 自己就能决定（本节点直投、
+否则包一层 `forward` 走对端链路）。`RouteToNode(node, frame)` 是"给节点"：它存在的
+唯一理由是**协商应答**——挂起项（pending）只在发起方节点上，而应答要配上那条已发出的
+请求还得靠发起方的 `request_id`；只有归属节点知道这个 id。所以应答必须点名回到
+`neg_id` 里那个节点，由它自己把 `request_id` 认回来。
+
+### `neg_id` 编码归属节点
+
+格式从 16 位十六进制变成 `"<owner>/<16hex>"`：
+
+- **wire 仍是 `string`**，老节点收到带 `/` 的值只是原样回带、不解释，所以**零线格式变更**；
+- 老格式（无 `/`）→ `NegIdOwner()` 返回空 → 退化成"本节点处理"，与 3.34 行为一致；
+- `Server::Create` 现在校验节点名：长度 ≤ 64、不含 `/`、不含 ≤ `0x20` 或 `0x7f` 字节，
+  否则 `UV_EINVAL`。名字进归属前缀，含分隔符会让"谁认领这条应答"变成猜谜。
+
+```cpp
+signaling::MakeNegId("node-a", "00ff");   // "node-a/00ff"
+signaling::NegIdOwner("node-a/00ff");     // "node-a"
+signaling::NegIdOwnedBy(id, "node-a");    // 精确前缀，node-ab 不等于 node-a
+```
+
+### 服务级转发：`NegotiationService` 与 `PolicyService` 改走 `Router`
+
+两者都新增 `AttachRouter(std::shared_ptr<Router>)`：设了就走 `Route`，没设就退回
+`Server::Deliver`（单机部署一行都不用改）。`NegotiationService` 另外实现
+`NodeFrameHandler`，因此它既是"业务线"也是"节点级帧的收件人"：
+
+```cpp
+negotiate->AttachServer(server);
+negotiate->AttachRouter(router);
+router->AddNodeHandler(negotiate);   // 应答回到本节点时由它认领
+```
+
+链的顺序即优先级，`forward` 必须排在业务线之前（否则转发帧会被当成"本节点不支持 forward"）：
+
+```cpp
+auto chain = signaling::ServiceChain::Create({});
+auto server = signaling::Server::Create(loop, options, deps);  // deps.service = chain
+auto router = signaling::ClusterRouter::Create(cluster_options, *server);
+(*chain)->Add(router);        // 先：forward
+(*chain)->Add(negotiate);     // 后：业务
+```
+
+### 转发的边界（写进契约，不是实现细节）
+
+- **受信边界**：节点之间是受信的（与共享台账同一个信任域）。`forward` 不解密、不验签、
+  不重写内层头；跨不可信网络请在链路上套 TLS（`signaling::Transport::kTls`）。
+- **只有一跳**：台账权威，X 在哪个节点就直投那个节点，不做多跳，因此也没有环检测。
+- **转发本身不可靠**：外层 `forward` 的 `flags=0`，可靠性在内层帧自己的标志位里；
+  丢失由发起方的 `request_timeout` 兜底（语义是"这次协商没成"，不是"链路坏了"）。
+- `RouteToNode` 到不存在的节点 → `UV_ENOENT`（这个部署里没有它），与 `kNotOnline`
+  （这个人暂时不在线）严格区分。
+
+### `LinkQuality` 按 `node` + `peer` 两个标签导出
+
+3.34 把这一项推迟，是因为没有对端标识的聚合 RTT 既不能定位链路，也不能决定该摘哪一条。
+现在每条链路一份：
+
+```cpp
+struct LinkQuality {
+  std::string node, peer;
+  std::uint32_t rtt_us, jitter_us, loss_ppm;
+  std::uint64_t frames, failures;
+};
+```
+
+`NodeSnapshot::links` 随快照编解码（`kLink` 嵌套 TLV），`ToPrometheus` 每条样本重写
+`{node="…",peer="…"}` 标签，新增 5 个族：`uvpp_link_rtt_seconds`、
+`uvpp_link_jitter_seconds`、`uvpp_link_loss_ratio`、`uvpp_link_frames_total`、
+`uvpp_link_failures_total`。单机部署（`links` 为空）不输出这些族，3.34 的 26 条样本一条不多。
+
+### 一处必须记住的生命周期约定：路由器弱引用 `Server`
+
+典型装配是 `Server → ServiceChain → LocalRouter → Server`。`LocalRouter` 内部若存
+`std::shared_ptr<Server>`，这条链就是一个环：`Server` 连同它的会话表、离线队列、统计
+永远不会析构（LeakSan 会直接抓到，42 KB / 289 次分配）。所以现在存的是
+`std::weak_ptr<Server>`：
+
+- `node()` 在构造期拷出节点名（`string_view` 不能指向一个会消失的 `Server`）；
+- `Server` 先于路由器销毁时，`Route` 返回 `kNotOnline`（对调用方与"这个人不在线"同形：
+  投不出去），`RouteToNode` 返回 `UV_EINVAL`（这是装配错误，不是网络状态）。
+
+另外 `RouteToNode` 转发内层帧时，`DecodeFrame` 的 `UV_EAGAIN`（帧没长全）现在映射成
+`UV_EPROTO`：外层帧是完整的，里面的字节集不会再多，"还没收全"在这里只能是坏帧。
+
+### 新增用例（6 条，`tests/test_signaling_router.cc`）
+
+`neg_id` 归属编码与老格式退化、`forward` 帧往返（含内层不是整帧 / 帧后挂垃圾两条坏路径）、
+`LocalRouter` 的三种投递结果（`kSent` / `kQueued` / `kNotOnline` + 未知节点 `UV_ENOENT`）、
+跨节点投递到对端节点上的客户端（含链路质量与 Prometheus 标签）、跨节点协商端到端
+（应答回到发起方挂起项、`forwarded`/`node_frames` 四处记账非零）、节点名含分隔符被拒。
+
+全量 **507 用例 / 0 失败（60 组）**，ASan + UBSan + LeakSan 全量 0 报告。
+
 ## 3.34.0
 
 ### `signaling::ServiceReply`：业务线的结论从两态变三态（**这会改你的 `Handle` 签名**）

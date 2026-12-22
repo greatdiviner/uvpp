@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <utility>
+#include <vector>
 
 #include <uvpp/clock.h>
 #include <uvpp/task.h>
@@ -27,6 +28,20 @@ void WriteUintIf(tlv::Writer& writer, std::uint32_t tag, std::uint64_t value) {
 
 std::uint64_t UintOr(const tlv::Map& map, std::uint32_t tag, std::uint64_t fallback) {
   return map.GetUint(tag, fallback);
+}
+
+/// 取一个 repeated bytes 字段的全部值（嵌套 TLV 用）。
+///
+/// `tlv::Map` 只给单值访问，而链路质量是 repeated——这里按"扫一遍同样的 tag"读，
+/// 逻辑与 `src/signaling.cc` 里的 `NestedFields` 一致（那边是内部静态函数，不导出）。
+std::vector<std::string_view> RepeatedBytes(const tlv::Map& map, std::uint32_t tag) {
+  std::vector<std::string_view> out;
+  for (const tlv::Field& field : map.fields()) {
+    if (field.tag == tag) {
+      out.push_back(field.value);
+    }
+  }
+  return out;
 }
 
 std::string_view BytesOr(const tlv::Map& map, std::uint32_t tag, std::string_view fallback) {
@@ -95,6 +110,24 @@ Result<std::string> PackSnapshot(const NodeSnapshot& snapshot) {
   WriteUintIf(writer, stats_tags::kOfflineDropped, server.offline_dropped);
   WriteUintIf(writer, stats_tags::kReachReports, server.reachability_reports);
 
+  // 链路质量：每条一个嵌套 TLV。没有链路就一个字节都不写（单机快照与 v3.34 完全一致）。
+  for (const LinkQuality& link : snapshot.links) {
+    std::string entry;
+    tlv::Writer nested(&entry);
+    if (!link.node.empty()) {
+      nested.WriteString(tags::kNode, link.node);
+    }
+    if (!link.peer.empty()) {
+      nested.WriteString(tags::kPeer, link.peer);
+    }
+    WriteUintIf(nested, tags::kRttUs, link.rtt_us);
+    WriteUintIf(nested, tags::kJitterUs, link.jitter_us);
+    WriteUintIf(nested, tags::kLossPpm, link.loss_ppm);
+    WriteUintIf(nested, tags::kLinkFrames, link.frames);
+    WriteUintIf(nested, tags::kFailures, link.failures);
+    writer.WriteBytes(tags::kLink, entry);
+  }
+
   if (!writer.ok()) {
     return Error(writer.error());
   }
@@ -144,6 +177,31 @@ Result<NodeSnapshot> ParseSnapshot(std::string_view body) {
   server.offline_replayed = UintOr(*map, stats_tags::kOfflineReplayed, 0);
   server.offline_dropped = UintOr(*map, stats_tags::kOfflineDropped, 0);
   server.reachability_reports = UintOr(*map, stats_tags::kReachReports, 0);
+
+  // 链路质量是 repeated 的嵌套 TLV。**畸形条目必须失败**，理由与上面的严格 uint 校验
+  // 相同：把一条读不出数字的链路当成 rtt=0，会让监控看到"链路突然变完美"。
+  for (std::string_view entry : RepeatedBytes(*map, tags::kLink)) {
+    auto nested = tlv::Map::Parse(entry, tlv::Limits{});
+    if (!nested) {
+      return Error(nested.error());
+    }
+    for (std::uint32_t tag : {tags::kRttUs, tags::kJitterUs, tags::kLossPpm, tags::kLinkFrames,
+                              tags::kFailures}) {
+      auto value = nested->GetUint(tag);
+      if (!value && !IsError(value, UV_ENOENT)) {
+        return Error(value.error());
+      }
+    }
+    LinkQuality link;
+    link.node.assign(BytesOr(*nested, tags::kNode, std::string_view{}));
+    link.peer.assign(BytesOr(*nested, tags::kPeer, std::string_view{}));
+    link.rtt_us = static_cast<std::uint32_t>(UintOr(*nested, tags::kRttUs, 0));
+    link.jitter_us = static_cast<std::uint32_t>(UintOr(*nested, tags::kJitterUs, 0));
+    link.loss_ppm = static_cast<std::uint32_t>(UintOr(*nested, tags::kLossPpm, 0));
+    link.frames = UintOr(*nested, tags::kLinkFrames, 0);
+    link.failures = UintOr(*nested, tags::kFailures, 0);
+    snapshot.links.push_back(std::move(link));
+  }
 
   return snapshot;
 }
@@ -299,6 +357,32 @@ std::string ToPrometheus(const NodeSnapshot& snapshot, std::string_view prefix) 
     writer.Uint(counter.name, counter.value);
   }
 
+  // 链路质量按 node + peer 两个标签导出（v3.35）。标签在**每条样本上重写**：
+  // 同一份文本里各条链路的 peer 不同，共用 `writer.labels` 只会让所有链路看起来
+  // 都是同一条。
+  if (!snapshot.links.empty()) {
+    writer.Header("link_rtt_seconds", "到对端节点的 RTT（按 node/peer 标签）", "gauge");
+    writer.Header("link_jitter_seconds", "到对端节点的 RTT 抖动（按 node/peer 标签）", "gauge");
+    writer.Header("link_loss_ratio", "跨节点投递的应用层失败率（按 node/peer 标签）", "gauge");
+    writer.Header("link_frames_total", "交到这条链路上的帧数", "counter");
+    writer.Header("link_failures_total", "这条链路上投递失败的帧数", "counter");
+    const std::string base_labels = writer.labels;
+    for (const LinkQuality& link : snapshot.links) {
+      std::string labels = "{node=\"";
+      AppendLabelValue(&labels, link.node.empty() ? snapshot.node : link.node);
+      labels.append("\",peer=\"");
+      AppendLabelValue(&labels, link.peer);
+      labels.append("\"}");
+      writer.labels = labels;
+      writer.Double("link_rtt_seconds", static_cast<double>(link.rtt_us) / 1e6);
+      writer.Double("link_jitter_seconds", static_cast<double>(link.jitter_us) / 1e6);
+      writer.Double("link_loss_ratio", static_cast<double>(link.loss_ppm) / 1e6);
+      writer.Uint("link_frames_total", link.frames);
+      writer.Uint("link_failures_total", link.failures);
+    }
+    writer.labels = base_labels;
+  }
+
   return out;
 }
 
@@ -351,6 +435,11 @@ NodeSnapshot OpsService::Build() {
   }
   if (options_.routes) {
     snapshot.routes = options_.routes();
+  }
+  if (options_.links) {
+    snapshot.links = options_.links();
+    // 快照里的 `node` 是这份快照的归属节点；链路条目各自带 node（= 本节点）。
+    // 这里不替它们改：业务可能在一个进程里聚合多台节点的快照。
   }
   return snapshot;
 }

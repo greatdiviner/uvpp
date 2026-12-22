@@ -397,10 +397,16 @@ request_id, …)`（信封带 `kResponse` + `request_id`）。超时是正常路
 迁移的两条消息都到客户端；soak 在 `--connections 200 --seconds 3 --storm` 下账平。
 （7 条用例，见 `tests/test_signaling_ops.cc`；DESIGN §17.42。）
 
-**3.35 集群（待实现）**
-`Router` 接口 + `LocalRouter` 实现 + 跨节点实现契约测试；`neg_id` 编码归属节点；服务级转发
-（`Service::Handle` 之上的 peer 语义）；`LinkQuality` 按 `node`+`peer` 标签导出；`NegotiationService`
-与 `PolicyService` 改走 `Router`（路由为空则退回本节点直投）。
+**3.35 集群（已实现，v3.35.0）**
+`uvpp/signaling_router.h`：`Router`（`Route` 给人 / `RouteToNode` 给节点）+ `LocalRouter` +
+`ClusterRouter` + `PeerLink`/`ClientPeerLink` + `NodeFrameHandler`；`neg_id` 编成
+`"<owner>/<16hex>"`（wire 仍是 `string`，老格式无 `/` → 退化为本节点处理，零线格式变更），
+`Server::Create` 校验节点名（≤64、无 `/`、无控制字符）；`NegotiationService` 与
+`PolicyService` 改走 `Router`（未挂路由器则退回 `Server::Deliver`），`NegotiationService`
+同时实现 `NodeFrameHandler` 认领回到本节点的应答；`LinkQuality{node,peer,rtt_us,jitter_us,
+loss_ppm,frames,failures}` 随 `NodeSnapshot` 编解码并按 `{node,peer}` 导出 5 个 Prometheus 族。
+边界：节点间是受信域、只一跳、转发本身不可靠、`UV_ENOENT`（没有这个节点）≠ `kNotOnline`
+（这个人不在线）。6 条用例（`tests/test_signaling_router.cc`，一个 loop 上两个节点的拓扑）。
 
 ---
 

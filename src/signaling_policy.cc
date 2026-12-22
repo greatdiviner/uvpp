@@ -185,6 +185,10 @@ void PolicyService::AttachServer(std::shared_ptr<Server> server) {
   server_ = std::move(server);
 }
 
+void PolicyService::AttachRouter(std::shared_ptr<Router> router) {
+  router_ = std::move(router);
+}
+
 Result<Message> PolicyService::MakePolicyMessage(const PolicyDocument& policy) {
   auto body = PackPolicy(policy);
   if (!body) {
@@ -234,7 +238,8 @@ Task<Result<ServiceReply>> PolicyService::Handle(std::shared_ptr<Session> sessio
 
 Task<Result<Server::Delivery>> PolicyService::Push(const ClientId& client) {
   auto server = server_.lock();
-  if (!server) {
+  auto router = router_.lock();
+  if (!server && !router) {
     co_return Error(UV_ENOTCONN);
   }
   auto policy = co_await store_->Get(client);
@@ -255,7 +260,15 @@ Task<Result<Server::Delivery>> PolicyService::Push(const ClientId& client) {
   if (!message) {
     co_return Error(message.error());
   }
-  auto placed = co_await server->Deliver(client, *message, flags::kControl | flags::kReliable);
+  // 有路由器就走路由器：被推的人可能在另一个节点上。
+  Result<Server::Delivery> placed = Server::Delivery::kNotOnline;
+  if (router) {
+    Envelope frame = MakeEnvelope(*message);
+    frame.flags = static_cast<std::uint8_t>(flags::kControl | flags::kReliable);
+    placed = co_await router->Route(client, std::move(frame));
+  } else {
+    placed = co_await server->Deliver(client, *message, flags::kControl | flags::kReliable);
+  }
   if (!placed) {
     ++stats_.dropped;
     co_return placed;
