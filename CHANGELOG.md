@@ -1,3 +1,33 @@
+## 3.45.0
+
+### `uvpp/deploy_task.h`：`deploy::TaskManager`——任务编排只做判决，不做 IO
+
+下载任务的调度容易写成一团：定时器、socket、回调、重试、上报搅在同一个类里，出问题只能靠日志猜。
+v3.45 把它拆成**纯决策层**：`TaskManager` 不持有 loop、不碰 socket、**时间由调用方传入**
+（`Now`、`NextReport(now)`、`OnReport(seq, ok, now)`），所以单测里的"退避 200 ms"就是一个数字，
+不依赖任何等待。
+
+- **提交即校验**：空 `file_id`、`block_count == 0`、`first_group + block_count` 越过 32 位块号上界，
+  一律 `UV_EINVAL`；被拒的提交**不消耗 id**，所以 id 序列只反映真正被接受的请求。
+- **断点跳过在 `Submit` 里做**：有 `block::Store` 时扫一次块号区间，已经 `kSealed` 的块直接计入
+  `blocks_skipped`，不进待取队列；**全跳过则立即 `kSuccess`**，且不占 `max_running` 名额——
+  续传一个"其实已经下完"的任务不该挤掉正在跑的任务。
+- **优先级只在待跑队列里比较**：`priority` 大者先跑，同 `priority` 按 id 小者先（先来先服务），
+  `max_running` 满了 `StartNext()` 返空而不排队等待。取块则相反，永远是**小号块优先**——
+  顺序读的盘面比"哪个块先失败"更重要。
+- **准入失败不降级**：`Registry::Reserve(kConnection, file_id)` 被拒时记 `denied_resource` 并**返回空**，
+  而不是跳过它去跑低优先级的任务。跳过会让"高优先级任务饿死"这件事在统计里彻底看不见。
+- **重试按块记账**：`max_block_attempts` 用尽即 `kFailed` 并把最后一次的 `reason` 留在状态里；
+  没到上限的失败块放回待取集合（保留 `attempts`），下一次还取它。
+- **取消是幂等的单向门**：`pending`/`running` → `kCancelled`，重复 `Cancel` 返回成功但不再计数，
+  终态任务再 `Cancel` 是 `UV_EINVAL`；取消会清在途、把名字从启动队列里摘掉、归还 `Registry` 名额。
+- **上报与任务状态解耦**：任务进终态只是"该报了"，真正发出去要靠 `NextReport(now)`。
+  没有待发时先 `CoalesceDirty()` 把脏任务合成 `queued_reports_`，每次取**id 最小的一条**并分配新 `seq`；
+  `OnReport(seq, ...)` 的 `seq` 对不上就是 `UV_EINVAL`——**旧回执不能把新一次上报清掉**。
+  失败则 `attempts++` 并按 `base → 2× → … → max` 退避（夹在上限），`now < next_due_nanos_` 时返空。
+- 17 项 `TaskManagerStats`：提交/启动/成功/失败/取消、块级 done/skipped/retried/rejected、
+  准入拒绝、上报 created/sent/acked/failed。
+
 ## 3.44.0
 
 ### `uvpp/resource.h`：资源水位与准入——先记准，再拦早

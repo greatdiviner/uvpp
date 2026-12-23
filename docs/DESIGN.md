@@ -3719,6 +3719,54 @@ v3.44 一次落地三件东西，它们共享同一个前提：**决策与计数
 | 六种畸形报文 `UV_EPROTO` | `p2p_mux.malformed_datagrams_are_rejected_without_touching_state` |
 | `max_streams`：本端拒、对端开超被 `kReset` | `p2p_mux.max_streams_caps_open_and_refuses_peer_opens` |
 
+## 17.53 任务编排：为什么"上报"必须和"任务状态"解耦
+
+`deploy::TaskManager` 是 PCDN 客户端里最容易写乱的一块：它要同时管队列、并发、重试、取消、
+以及"把进度告诉信令服务"。把这几件事塞进同一个带定时器的类，出问题只能靠日志猜。
+v3.45 的做法是**把它压成一个不碰 IO 的判决层**，所有时间都是入参。
+
+### 17.53.1 时间入参，不是定时器
+
+`StartNext()`、`NextBlock()`、`OnBlock()` 都不看时钟；只有上报路径需要时间，于是
+`NextReport(now_nanos)` 与 `OnReport(seq, ok, now_nanos)` 把 `now` 显式传进来。
+好处是"退避 200 ms 后该重发"这条规则可以在单测里用一个数字验证，不需要真等，也不会偶发失败。
+
+### 17.53.2 断点跳过放在 `Submit`，不放在取块时
+
+续传的语义是"这块盘上已经有了，就不要再下载"。若放到 `NextBlock()` 里跳过，任务会先占一个
+`max_running` 名额、再逐块空转，最后才成功——一条"其实已经下完"的任务会白占并发。
+所以在 `Submit()` 里扫一次区间：已 `kSealed` 的块计入 `blocks_skipped`，**全跳过就直接 `kSuccess`
+且不占名额**。代价是 `Submit` 会摸一遍存储的块状态，但这个代价只在提交时付一次。
+
+### 17.53.3 准入失败要"卡住"，不要"绕过"
+
+`Registry::Reserve(kConnection, file_id)` 被拒时，正确的反应是**返回空**并把 `denied_resource` +1，
+而不是跳过高优先级任务去跑低优先级的。后者会让系统在资源耗尽时表现成"永远在跑小任务"，
+而"高优先级任务一直没被启动"这件事在统计里完全看不见——这是最难查的一类饥饿。
+同理，取块时"在途满"必须是 `UV_EAGAIN` 而不是返回一个别的块：调用方需要知道"该等回执了"。
+
+### 17.53.4 上报是独立的状态机，`seq` 是它的护栏
+
+任务进终态只意味着"这个任务脏了"。`NextReport(now)` 先 `CoalesceDirty()` 把脏任务合成
+`queued_reports_`，再取 id 最小的一条、分配新 `seq`；`OnReport(seq, ...)` 只认当前 `seq`，
+旧回执（网络延迟、重发交错）一律 `UV_EINVAL`。**没有这道校验，"迟到的成功回执"会把新一轮上报
+错误地标成已确认，而真正该重发的进度就永远丢了。** 失败时 `attempts++` 并按
+`base → 2× → … → max` 退避，`now` 还没到点就返空，把"什么时候能发"这件事也变成可断言的。
+
+| 行为 | 用例 |
+| --- | --- |
+| 提交 → 启动 → 逐块取 → 全部成功，终态后拒取拒回执 | `deploy_task.submit_start_and_finish_all_blocks` |
+| 优先级大者先、同优先级按 id、`max_running` 满返空 | `deploy_task.priority_order_and_running_cap` |
+| 在途上限 `UV_EAGAIN`；失败块放回且小号优先、`attempt` 递增 | `deploy_task.per_task_inflight_cap_and_retry_same_block` |
+| 重试用尽即 `kFailed` 带 `reason`，之后回执被拒 | `deploy_task.block_failure_exhausts_attempts_and_fails_the_task` |
+| 已 `kSealed` 的块在提交时被跳过 | `deploy_task.sealed_blocks_are_skipped_at_submit` |
+| 全跳过即刻 `kSuccess` 且不占并发名额 | `deploy_task.fully_sealed_task_succeeds_without_starting` |
+| 取消幂等、名额归还、迟到回执被拒 | `deploy_task.cancel_releases_resources_and_rejects_late_callbacks` |
+| 非法状态迁移（重复启动/终态取块）一律 `UV_EINVAL` | `deploy_task.state_machine_rejects_illegal_transitions` |
+| 上报 `seq` 递增、失败按指数退避并夹到上限 | `deploy_task.reports_carry_seq_and_back_off_exponentially` |
+| 提交校验：空 `file_id`/零块/块号回绕；被拒不占 id | `deploy_task.submit_validates_the_spec` |
+| 取消也要上报（上报与任务状态解耦） | `deploy_task.cancel_is_reported_as_a_terminal_state` |
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
