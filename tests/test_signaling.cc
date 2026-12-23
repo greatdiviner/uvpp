@@ -6,6 +6,7 @@
 #include <chrono>
 #include <memory>
 #include <optional>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,28 @@ class CountingService final : public Service {
   }
 };
 
+/// 记录握手协商后的 Session::capabilities() 位图，供集成测试断言。
+class CapsProbeService final : public Service {
+ public:
+  std::atomic<std::uint64_t> mask{0};
+
+  Task<uvpp::Result<uvpp::signaling::ServiceReply>> Handle(std::shared_ptr<Session> session,
+                                                           const Envelope& request) override {
+    const auto& caps = session->capabilities();
+    std::uint64_t bits = 0;
+    if (caps.fec) bits |= 1;
+    if (caps.push) bits |= 2;
+    if (caps.quic) bits |= 4;
+    if (caps.metrics) bits |= 8;
+    if (caps.block_bytes == (8u << 20)) bits |= 16;
+    mask.store(bits, std::memory_order_release);
+    uvpp::signaling::Unknown echo;
+    echo.type = request.type;
+    echo.body = request.body;
+    co_return uvpp::signaling::ServiceReply::Of(Message{std::move(echo)});
+  }
+};
+
 struct Node {
   std::shared_ptr<uvpp::signaling::MemoryClientStore> clients =
       std::make_shared<uvpp::signaling::MemoryClientStore>();
@@ -86,7 +109,9 @@ struct Node {
 
 bool StartNode(LoopThread& thread, Node* node, const std::string& name,
                std::size_t max_message_bytes = uvpp::signaling::kDefaultMaxMessageBytes,
-               bool with_service = true) {
+               bool with_service = true,
+               const uvpp::signaling::Caps& caps = uvpp::signaling::Caps{},
+               std::shared_ptr<Service> override_service = nullptr) {
   bool started = false;
   thread.RunInLoopSync([&]() {
     ServerOptions options;
@@ -95,13 +120,18 @@ bool StartNode(LoopThread& thread, Node* node, const std::string& name,
     options.heartbeat = 200ms;
     options.idle_timeout = 10s;
     options.max_message_bytes = max_message_bytes;
-    options.caps.block_bytes = 8u << 20;
+    options.caps = caps;
+    if (options.caps.block_bytes == 0) {
+      options.caps.block_bytes = 8u << 20;
+    }
     uvpp::signaling::ServerDependencies deps;
     deps.clients = node->clients;
     deps.routing = node->routing;
     deps.ids = std::make_shared<uvpp::signaling::SnowflakeIds>(7);
     deps.auth = std::make_shared<TestAuth>();
-    if (with_service) {
+    if (override_service) {
+      deps.service = std::move(override_service);
+    } else if (with_service) {
       deps.service = node->service;
     }
     auto created = Server::Create(thread.loop(), options, deps);
@@ -1105,6 +1135,68 @@ UVPP_TEST(signaling, not_ready_before_hello) {
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return status.get() != -1; }, 10s));
   CHECK_EQ(status.get(), 0);
 
+  thread.RunInLoopSync([&]() { node.server->Close(); });
+  thread.Stop();
+  thread.Join();
+}
+
+
+Task<void> CapsSendScenario(std::shared_ptr<Client> client, uvpp_test::Cell<int>* out) {
+  Envelope frame;
+  frame.type = static_cast<MessageType>(0x90);
+  frame.body = ExtensionBody("caps");
+  frame.request_id = 501;
+  frame.flags = uvpp::signaling::flags::kReliable;
+  auto sent = client->SendFrame(frame);
+  *out = sent ? 0 : sent.error();
+  co_return;
+}
+
+UVPP_TEST(signaling, capabilities_negotiated_and_exposed) {
+  LoopThread thread("uvpp.signaling.caps");
+  CHECK_EQ(thread.Start(), 0);
+
+  uvpp::signaling::Caps server_caps;
+  server_caps.fec = true;
+  server_caps.push = false;
+  server_caps.quic = true;
+  server_caps.metrics = true;
+  server_caps.block_bytes = 8u << 20;
+
+  Node node;
+  auto probe = std::make_shared<CapsProbeService>();
+  CHECK_TRUE(StartNode(thread, &node, "node-caps",
+                       uvpp::signaling::kDefaultMaxMessageBytes, true, server_caps, probe));
+  CHECK_TRUE(node.port != 0);
+
+  ClientOptions options;
+  options.caps.fec = true;
+  options.caps.push = true;   // 服务端没开 push：协商结果必须关闭
+  options.caps.quic = true;
+  options.caps.metrics = true;
+  options.caps.max_p2p = 4;
+  ClientRun run;
+  MakeClient(thread, node.port, options, &run);
+  CHECK_TRUE(run.client != nullptr);
+  UVPP_GO(thread.loop(), ConnectScenario(run.client, &run));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return run.status.get() != -1; }, 10s));
+  CHECK_EQ(run.status.get(), 0);
+  CHECK_TRUE(run.hello.caps.fec);
+  CHECK_FALSE(run.hello.caps.push);
+  CHECK_TRUE(run.hello.caps.quic);
+  CHECK_TRUE(run.hello.caps.metrics);
+  CHECK_EQ(run.hello.caps.max_p2p, 4u);
+  CHECK_EQ(run.hello.caps.block_bytes, 8u << 20);
+
+  uvpp_test::Cell<int> sent{-1};
+  thread.RunInLoopSync([&]() { UVPP_GO(thread.loop(), CapsSendScenario(run.client, &sent)); });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return sent.get() != -1; }, 5s));
+  CHECK_EQ(sent.get(), 0);
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return probe->mask.load() != 0; }, 5s));
+  // fec=1, push=0, quic=4, metrics=8, block_bytes=16 -> 29
+  CHECK_EQ(probe->mask.load(), 29ull);
+
+  CloseClient(thread, run.client);
   thread.RunInLoopSync([&]() { node.server->Close(); });
   thread.Stop();
   thread.Join();

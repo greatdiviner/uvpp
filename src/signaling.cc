@@ -115,6 +115,106 @@ Caps CapsFromBits(std::uint64_t bits) {
   return caps;
 }
 
+/// 3.55：把扩展能力编码成 `kCapsTlv` 的嵌套 TLV body；未知 `extra` 原样追加。
+std::string EncodeCapsTlv(const Caps& caps) {
+  std::string body;
+  tlv::Writer writer(&body);
+  writer.WriteUint(caps_tags::kFec, caps.fec ? 1 : 0);
+  writer.WriteUint(caps_tags::kPush, caps.push ? 1 : 0);
+  writer.WriteUint(caps_tags::kQuic, caps.quic ? 1 : 0);
+  writer.WriteUint(caps_tags::kMetrics, caps.metrics ? 1 : 0);
+  if (!caps.extra.empty()) {
+    // extra 是一串合法 TLV 字段；逐字段校验后原样写入，不能塞进畸形字节。
+    tlv::Reader reader(caps.extra);
+    tlv::Field field;
+    for (;;) {
+      auto more = reader.Next(&field);
+      if (!more) {
+        break;  // 畸形 extra 不往线上写；正常路径永远进不来
+      }
+      if (!*more) {
+        break;
+      }
+      writer.WriteRaw(field.raw);
+    }
+  }
+  return body;
+}
+
+/// 解出 `kCapsTlv` 的子字段：已知项覆盖 legacy 位图，未知项按原字节收进 `extra`。
+Result<void> DecodeCapsTlv(const tlv::Map& map, Caps* caps) {
+  auto sub = map.GetBytes(tags::kCapsTlv);
+  if (IsError(sub, UV_ENOENT)) {
+    return Result<void>();
+  }
+  if (!sub) {
+    return Error(sub.error());
+  }
+  auto inner = tlv::Map::Parse(*sub, tlv::Limits{}, /*allow_repeated=*/true);
+  if (!inner) {
+    return Error(inner.error());
+  }
+  for (const tlv::Field& field : inner->fields()) {
+    switch (field.tag) {
+      case caps_tags::kFec:
+      case caps_tags::kPush:
+      case caps_tags::kQuic:
+      case caps_tags::kMetrics: {
+        auto one = tlv::Map::Parse(field.raw);
+        if (!one) {
+          return Error(UV_EPROTO);
+        }
+        auto value = one->GetUint(field.tag);
+        if (!value) {
+          return Error(UV_EPROTO);
+        }
+        const bool on = *value != 0;
+        if (field.tag == caps_tags::kFec) {
+          caps->fec = on;
+        } else if (field.tag == caps_tags::kPush) {
+          caps->push = on;
+        } else if (field.tag == caps_tags::kQuic) {
+          caps->quic = on;
+        } else {
+          caps->metrics = on;
+        }
+        break;
+      }
+      default:
+        caps->extra.append(field.raw.data(), field.raw.size());
+        break;
+    }
+  }
+  return Result<void>();
+}
+
+void WriteCapsFields(tlv::Writer* writer, const Caps& caps, bool include_block_bytes,
+                     bool include_zero_max_p2p) {
+  writer->WriteUint(tags::kCaps, CapsBits(caps));
+  if (include_zero_max_p2p || caps.max_p2p != 0) {
+    writer->WriteUint(tags::kMaxP2p, caps.max_p2p);
+  }
+  if (include_block_bytes) {
+    writer->WriteUint(tags::kBlockBytes, caps.block_bytes);
+  }
+  if (caps.fec || caps.push || caps.quic || caps.metrics || !caps.extra.empty()) {
+    writer->WriteBytes(tags::kCapsTlv, EncodeCapsTlv(caps));
+  }
+}
+
+Caps IntersectCaps(const Caps& client, const Caps& server) {
+  Caps out = server;
+  out.fec = client.fec && server.fec;
+  out.push = client.push && server.push;
+  out.quic = client.quic && server.quic;
+  out.metrics = client.metrics && server.metrics;
+  if (client.max_p2p != 0 && (out.max_p2p == 0 || client.max_p2p < out.max_p2p)) {
+    out.max_p2p = client.max_p2p;
+  }
+  // 业务自定义子字段无法解释，协商结果只保留服务端自己的声明。
+  return out;
+}
+
 void WriteEndpointList(tlv::Writer* writer, std::uint32_t tag,
                        const std::vector<Endpoint>& endpoints) {
   for (const Endpoint& endpoint : endpoints) {
@@ -732,10 +832,8 @@ Envelope MakeEnvelope(const Message& message) {
           for (const std::string& label : value.labels) {
             writer.WriteString(tags::kLabel, label);
           }
-          writer.WriteUint(tags::kCaps, CapsBits(value.caps));
-          if (value.caps.max_p2p != 0) {
-            writer.WriteUint(tags::kMaxP2p, value.caps.max_p2p);
-          }
+          WriteCapsFields(&writer, value.caps, /*include_block_bytes=*/false,
+                          /*include_zero_max_p2p=*/false);
           writer.WriteUint(tags::kLastServerSeq, value.last_server_seq);
           writer.WriteUint(tags::kNetType, value.net.type);
           writer.WriteUint(tags::kRttUs, value.net.rtt_us);
@@ -755,9 +853,8 @@ Envelope MakeEnvelope(const Message& message) {
           if (!value.policy.empty()) {
             writer.WriteBytes(tags::kPolicy, value.policy);
           }
-          writer.WriteUint(tags::kCaps, CapsBits(value.caps));
-          writer.WriteUint(tags::kMaxP2p, value.caps.max_p2p);
-          writer.WriteUint(tags::kBlockBytes, value.caps.block_bytes);
+          WriteCapsFields(&writer, value.caps, /*include_block_bytes=*/true,
+                          /*include_zero_max_p2p=*/true);
           if (!value.node.empty()) {
             writer.WriteString(tags::kNode, value.node);
           }
@@ -1058,6 +1155,10 @@ Result<Message> ParseMessage(const Envelope& envelope) {
         return Error(caps.error());
       }
       hello.caps = CapsFromBits(*caps);
+      auto decoded_caps = DecodeCapsTlv(map, &hello.caps);
+      if (!decoded_caps) {
+        return Error(decoded_caps.error());
+      }
       auto max_p2p = UintField(map, tags::kMaxP2p, 0);
       if (!max_p2p) {
         return Error(UV_EPROTO);
@@ -1107,6 +1208,10 @@ Result<Message> ParseMessage(const Envelope& envelope) {
         return Error(caps.error());
       }
       ok.caps = CapsFromBits(*caps);
+      auto decoded_caps = DecodeCapsTlv(map, &ok.caps);
+      if (!decoded_caps) {
+        return Error(decoded_caps.error());
+      }
       auto max_p2p = UintField(map, tags::kMaxP2p, 0);
       auto block_bytes = UintField(map, tags::kBlockBytes, 0);
       if (!max_p2p || !block_bytes) {
@@ -1866,6 +1971,8 @@ struct SessionImpl : public std::enable_shared_from_this<SessionImpl> {
   /// 客户端上报的可达性；`observed` 由服务端填。
   bool have_reachability = false;
   Reachability reachability;
+  /// v3.55：协商后的能力（hello.caps ∩ server.options.caps）。
+  Caps negotiated_caps;
 
   SessionImpl(std::shared_ptr<ServerImpl> server_in, std::shared_ptr<Stream> stream_in)
       : server(std::move(server_in)),
@@ -2344,6 +2451,7 @@ Task<void> SessionImpl::Greet(const Hello& hello, const UserId& user_id, const C
                               std::uint32_t request_id) {
   client_id = id;
   user = user_id;
+  negotiated_caps = IntersectCaps(hello.caps, server->options.caps);
 
   SessionId fresh;
   for (std::size_t half = 0; half < 2; ++half) {
@@ -2386,7 +2494,7 @@ Task<void> SessionImpl::Greet(const Hello& hello, const UserId& user_id, const C
   ok.stun = server->options.stun_servers;
   ok.turn = server->options.turn_servers;
   ok.policy = server->options.policy;
-  ok.caps = server->options.caps;
+  ok.caps = negotiated_caps;
   ok.node = server->options.node;
   ok.server_seq = slot->next_seq;
   Envelope greeting = MakeEnvelope(ok);
@@ -2614,6 +2722,10 @@ std::optional<Reachability> Session::reachability() const {
     return std::nullopt;
   }
   return impl_->reachability;
+}
+const Caps& Session::capabilities() const noexcept {
+  static const Caps kEmpty;
+  return impl_ ? impl_->negotiated_caps : kEmpty;
 }
 bool Session::ready() const noexcept { return impl_ && impl_->ready; }
 std::uint32_t Session::last_ack() const noexcept { return impl_ ? impl_->last_ack() : 0; }

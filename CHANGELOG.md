@@ -1,3 +1,20 @@
+## 3.55.0
+
+### 配置快照与能力协商（`config.h` / `signaling.h`）
+
+- **`config::Snapshot`**：不可变配置快照，携带 `version`、`gray` 与字符串 `values`；TLV 规范编码 +
+  末尾 8 字节小端 FNV-1a 校验和，`Parse()` 对校验和失败/截断/畸形一律返回 `UV_EPROTO`。
+- **`config::SnapshotStore`**：`Apply()` 校验通过且版本严格递增才原子替换当前快照，失败保持上一版并
+  计入 `Rejected()`；`Rollback()` 回到历史上一版（无历史 `UV_ENOENT`）；`Current()` 可在读侧并发调用。
+- **灰度表达式**：`MatchGray()` / `Snapshot::Matches()` 支持 tag 存在性、`key=value`、`!`、`&&`、`||`
+  与括号，`*`/空串恒真，语法错误按不匹配处理。
+- **`signaling` caps 扩展**：新增 `tags::kCapsTlv` 嵌套 TLV 子字段（`caps_tags::kFec/kPush/kQuic/kMetrics`）；
+  保留 legacy `kCaps` 位图使老端忽略未知 tag 并自动降级；未知 caps 子字段按 `Caps::extra` 原字节透传。
+- **协商与可观测**：服务端 `Greet` 计算 `hello.caps ∩ server.options.caps`，`hello_ok.caps` 下发协商
+  结果，并通过 `Session::capabilities()` 暴露给业务。
+- **测试与示例**：新增 `tests/test_config.cc` 4 条 + `signaling.capabilities_negotiated_and_exposed` 1 条；
+  `examples/config_rollout.cc` 演示热更新、灰度与回滚。默认构型 672 / 79 组，QUIC 构型 693 / 80 组。
+
 ## 3.53.0
 
 ### 取消原因传播、资源回收计数与协程帧自动审计（`cancel.h` / `resource.h`）

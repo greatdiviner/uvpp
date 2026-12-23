@@ -377,11 +377,24 @@ struct UVPP_API ReachabilityOk {
 struct UVPP_API Caps {
   bool fec = false;
   bool push = false;
+  /// 3.55 起的 TLV 扩展能力：老端只读 legacy 位图，会忽略 `kCapsTlv` 并自然降级。
+  bool quic = false;
+  bool metrics = false;
   std::uint32_t max_p2p = 0;
   /// 块大小（字节）。`block_id` 是块索引，没有块大小就没法换算成偏移，
   /// 所以它随 `hello_ok` 下发、随 `catalog_snapshot.epoch` 一起版本化。
   std::uint32_t block_bytes = 0;
+  /// 不认识的 caps 子字段原样字节（合法的 TLV 字段拼接），解码再编码时逐字节透传。
+  std::string extra;
 };
+
+/// `kCapsTlv` 内层子字段编号（`tlv` 编码，未知子字段保存在 `Caps::extra`）。
+namespace caps_tags {
+inline constexpr std::uint32_t kFec = 1;      // uint 0/1
+inline constexpr std::uint32_t kPush = 2;     // uint 0/1
+inline constexpr std::uint32_t kQuic = 3;     // uint 0/1
+inline constexpr std::uint32_t kMetrics = 4;  // uint 0/1
+}  // namespace caps_tags
 
 /// 客户端的网络自述（只用于选路打分，不作为任何凭据）。
 struct UVPP_API NetInfo {
@@ -887,6 +900,8 @@ inline constexpr std::uint32_t kLink = 0x65;             // bytes（一条链路
 inline constexpr std::uint32_t kLossPpm = 0x66;          // uint（应用层失败率，百万分比）
 inline constexpr std::uint32_t kLinkFrames = 0x67;       // uint（链路上交出去的帧数）
 inline constexpr std::uint32_t kFailures = 0x68;         // uint（链路失败数）
+// 3.55：caps 的 TLV 子字段（bytes，内层 tag 见 caps_tags）。
+inline constexpr std::uint32_t kCapsTlv = 0x69;
 
 }  // namespace tags
 
@@ -1277,6 +1292,8 @@ class UVPP_API Session final : public std::enable_shared_from_this<Session> {
   Endpoint peer_endpoint() const;
   /// 这个客户端上报的可达性（没报过 = `nullopt`；`observed` 字段由服务端填）。
   std::optional<Reachability> reachability() const;
+  /// 协商后的能力：客户端 hello.caps 与服务端 options.caps 的交集。
+  const Caps& capabilities() const noexcept;
   bool ready() const noexcept;
   /// 客户端最后一条已确认收到的服务端 seq（用于观测落后多少）。
   std::uint32_t last_ack() const noexcept;

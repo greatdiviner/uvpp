@@ -4240,6 +4240,35 @@ DNS localhost、TLS 受信 CA + 主机名握手、HTTP 200/404、ICMP 能力不�
   **667 用例 / 79 组**，QUIC 构型 **688 用例 / 80 组**。
 
 
+## 17.63 配置快照与 TLV 能力协商（v3.55.0）
+
+### 17.63.1 为什么是"不可变快照 + 原子换指针"
+
+配置读取在 IO 主路径上，不能每次读都抢锁；热更新又必须"要么全部生效，要么保持上一版"。`config::Snapshot`
+因此做成发布后不再修改的纯数据结构，`SnapshotStore::Current()` 原子返回 `shared_ptr<const Snapshot>`，
+读者拿到后生命周期由引用计数兜住，写入方在互斥区里完成校验、入历史栈与指针替换。
+
+线上格式直接复用 `tlv::`：`version`（tag 1）、`gray`（tag 2）、`values`（tag 3，每条 `key\0value`）按
+规范顺序编码，末尾追加 8 字节小端 FNV-1a 校验和。`Parse()` 先验校验和再解析，篡改、截断、重复键都
+返回 `UV_EPROTO`；`Apply()` 额外要求版本严格大于当前版本，否则 `UV_EINVAL`，因此重复下发/乱序旧包
+不会覆盖新配置。回滚走 `Rollback()`，从历史栈弹出上一版并恢复；`applied`/`rejected` 计数用于运营观测。
+
+灰度表达式是属性布尔式：`canary && !beta`、`region=cn-xa || tier=gold`、支持括号与 `*`。裸标识符
+要求属性存在且值不是 `0/false/no`，`key=value` 做精确匹配；语法错误返回 `false`，避免坏规则把全量
+流量放进灰度池。
+
+### 17.63.2 caps 的 TLV 子字段与老端降级
+
+`hello`/`hello_ok` 的 legacy `kCaps` 只有一个 8 位位图，无法承载 QUIC、指标等后续能力。v3.55 保留
+`kCaps` 位图与 `kMaxP2p`/`kBlockBytes` 原字段，新增顶层 `kCapsTlv`（tag 0x69），其值是嵌套 TLV：
+`kFec/kPush/kQuic/kMetrics`。老端解码器不认识 tag 0x69，会忽略它，只按位图工作——新能力自然关闭，
+旧能力不受影响。新端解码时已知子字段覆盖位图，未知子字段原始字节存入 `Caps::extra`，再次编码时用
+`tlv::Writer::WriteRaw` 逐字节写回，保证中间节点转发不丢扩展。
+
+服务端 `Greet` 用 `IntersectCaps(hello.caps, server->options.caps)` 得到协商结果：fec/push/quic/metrics
+取逻辑与，`max_p2p` 取双方非零较小值，`block_bytes` 沿用服务端声明；结果写入 `hello_ok.caps`，并
+通过 `Session::capabilities()` 暴露给业务，业务不需要自己再解析握手帧。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
