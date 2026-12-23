@@ -111,6 +111,7 @@ Task<Result<std::shared_ptr<Stream>>> Client::Connect(const Url& url, CancelToke
 #else
   if (url.secure()) co_return Error(UV_ENOTSUP);
 #endif
+  ++connections_created_;
   co_return stream;
 }
 
@@ -401,6 +402,35 @@ Task<Result<ClientResponse>> Client::Del(std::string_view url, CancelToken token
   if (!parsed) co_return Error(parsed.error());
   Result<ClientResponse> response = co_await Do(Method::kDelete, *parsed, {}, {}, token);
   co_return response;
+}
+
+std::size_t Client::IdleConnections(std::string_view origin) const noexcept {
+  auto it = origins_.find(std::string(origin));
+  return it == origins_.end() ? 0 : it->second.idle.size();
+}
+
+Task<Result<std::size_t>> Client::Prewarm(std::string_view url_text, std::size_t count,
+                                         CancelToken token) {
+  Result<Url> parsed = Url::Parse(url_text);
+  if (!parsed) co_return Error(parsed.error());
+  if (parsed->host.empty() || parsed->scheme.empty()) co_return Error(UV_EINVAL);
+  if (count == 0) co_return std::size_t{0};
+  Url url = *parsed;
+  const std::string origin = url.Origin();
+  std::size_t kept = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    Result<std::shared_ptr<Stream>> stream = co_await Connect(url, token);
+    if (!stream) co_return Error(stream.error());
+    int error = 0;
+    std::shared_ptr<Connection> connection = Connection::Create(*stream, options_.limits, &error);
+    if (!connection) {
+      if (*stream) (*stream)->Close();
+      co_return Error(error != 0 ? error : UV_ENOMEM);
+    }
+    Recycle(origin, std::move(connection));
+    ++kept;
+  }
+  co_return kept;
 }
 
 Task<Result<std::shared_ptr<Stream>>> Client::Open(const Url& url, CancelToken token) {

@@ -215,6 +215,8 @@ class UVPP_API KcpConn {
   int SetNoDelay(int nodelay, int interval_ms, int fast_resend, bool no_congestion_control);
   int SetWindow(int send_window, int recv_window);
   int SetMtu(int mtu);
+  /// 当前 MTU（字节，含 KCP 头）。
+  int Mtu() const;
   int SetMinRto(int min_rto_ms);
   int SetDeadLink(int dead_link);
   int SetStreamMode(bool stream_mode);

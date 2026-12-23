@@ -24,6 +24,7 @@
 #include <uvpp/fec.h>
 #include <uvpp/http.h>
 #include <uvpp/http_client.h>
+#include <uvpp/http_pool.h>
 #include <uvpp/http_server.h>
 #include <uvpp/http_service.h>
 #include <uvpp/url.h>
@@ -31,6 +32,7 @@
 #include <uvpp/ws_client.h>
 #include <uvpp/filter.h>
 #include <uvpp/throttle.h>
+#include <uvpp/path_mtu.h>
 #include <uvpp/cache.h>
 #include <uvpp/hash.h>
 #include <uvpp/heat.h>

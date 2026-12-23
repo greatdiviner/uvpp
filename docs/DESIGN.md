@@ -4358,6 +4358,37 @@ DNS localhost、TLS 受信 CA + 主机名握手、HTTP 200/404、ICMP 能力不�
   越界 CPU 记 `UV_EINVAL`，平台不支持记 libuv 返回码；所有失败只累计 `AffinityReport{failed,last_error}`
   并在 `Affinity()` 暴露，不改变 `Start()` 成功语义。
 
+## 17.67 http::Pool 有界并发与 net::PathMtu（v3.59.0）
+
+**http::Pool**（`include/uvpp/http_pool.h`）：
+
+- `Pool` 持有一个 `http::Client` 与 `Map<string, unique_ptr<Bucket>>`：每个 origin 的 Bucket 带
+  `Semaphore(max_per_origin)` 与在途计数，全局再有 `Semaphore(max_total)`。请求按 origin→全局
+  固定顺序取许可（取消时归还已取部分），完成后先还全局再还 origin；满额请求在 `Acquire` 上 FIFO
+  排队，`stats().queued_waits` 记录发生过等待的次数，因此不会有无限并发建连。
+- `Prewarm(url, count)` 逐条获取全局许可后调用 `Client::Prewarm` 建立并回收空闲连接，遵守总并发
+  上限；`IdleConnections()` 汇总全部 origin，`Origins()` 分桶给出 limit/in_flight/idle/requests/
+  completed/reused。`Client::Connect` 成功（TCP+TLS）后累计 `connections_created_`，由
+  `Pool::stats().new_connections` 暴露；`ClientResponse::reused` 汇总为 `stats().reused`，复用率
+  = `reused / completed`。
+- `Client::Prewarm` 对每个连接执行与普通请求相同的 `Connect`（DNS/拨号/TLS 握手 + ALPN），用
+  `Connection::Create` 包装后 `Recycle` 进 per-origin 空闲表，受 `max_idle_per_origin` 与
+  `idle_timeout` 既有规则约束。
+
+**net::PathMtu**（`include/uvpp/path_mtu.h`）：
+
+- 状态机保存 `current_mtu`（当前发送上限）、`candidate_mtu`（下一探测尺寸）、`confirmed_mtu`
+  （已确认成功档）、`converged`、`blackhole_detected`、`last_activity`、`next_probe_at`。
+  `NextProbe(now)` 只有在收敛前、已过探测间隔、且距最后业务流量不少于 `idle_gate_nanos` 时返回
+  `candidate_mtu`；有业务流量时返回 nullopt 并累加 `idle_deferred`。
+- `OnProbeResult(size, false)` 立即把候选与当前 MTU 下调 `step`（不低于 `min_mtu`），让发送侧马上
+  停止发超大包；降到下限仍失败则收敛在 `min_mtu`。`OnProbeResult(size, true)` 确认并收敛。
+  `Apply(KcpStream&)` 通过 `KcpStream::SetMtu` 把当前值写入 KCP 会话的 ikcp mtu（KcpConn 同步更新
+  `config.mtu`），`KcpStream::Mtu()` 可回读。
+- `SetDontFragment(Udp&, bool)` 通过 `Udp::NativeSocket()` 取得原生 fd，在 Linux 设置
+  `IP_MTU_DISCOVER`（`IP_PMTUDISC_DO`/`WANT`），在 BSD/macOS 设置 `IP_DONTFRAG`，Windows 设置
+  `IP_DONTFRAGMENT`；不支持的平台返回 `UV_ENOTSUP`，无效 socket 返回 `UV_EBADF`。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

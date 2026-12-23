@@ -339,6 +339,8 @@ int KcpConn::SetMtu(int mtu) {
   return ikcp_setmtu(impl_->kcp, impl_->config.mtu);
 }
 
+int KcpConn::Mtu() const { return impl_->config.mtu; }
+
 int KcpConn::SetMinRto(int min_rto_ms) {
   impl_->config.min_rto_ms = std::max(min_rto_ms, 10);
   impl_->kcp->rx_minrto = static_cast<IINT32>(impl_->config.min_rto_ms);

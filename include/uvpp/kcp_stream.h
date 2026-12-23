@@ -133,6 +133,12 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
   /// the application's call.
   void SetIdleTimeout(std::chrono::milliseconds timeout) noexcept;
 
+  /// 运行时调整本会话的 KCP MTU（字节，含 KCP 头）；负值/过小被库钳位，
+  /// 返回 0 成功或 libuv/ikcp 错误码。用于 `net::PathMtu` 探测后动态收敛。
+  int SetMtu(int mtu);
+  /// 当前会话 MTU。
+  int Mtu() const;
+
   /// A FIN is an 8 byte datagram - conv + "uvpp" - which no valid ikcp datagram
   /// (>= 24 bytes) can be confused with.
   static constexpr std::size_t kFinSize = 8;

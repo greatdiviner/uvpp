@@ -1,3 +1,25 @@
+## 3.59.0
+
+### http::Pool 有界连接池与 net::PathMtu 路径 MTU 探测（`http_pool.h` / `path_mtu.h`）
+
+- **`http::Pool`**：薄封装 `http::Client`，按 origin 分桶维护同时在途请求上限
+  （`max_per_origin` / `max_total`），满额时通过 `Semaphore` FIFO 排队而不是无限建连；提供
+  `Get/Head/Post/Put/Del/Do`、`Prewarm(url, count)`（预热含 TLS 握手的空闲连接）、`CloseIdle()`、
+  `IdleConnections()`；`stats()` 暴露 requests/completed/failed/reused/queued_waits/prewarm_dials/
+  prewarm_failed/in_flight/idle_connections/new_connections，`Origins()` 暴露各 origin 的
+  in_flight/limit/idle/completed/reused。底层 `http::Client` 新增 `Prewarm`、
+  `IdleConnections(origin)` 与 `ConnectionsCreated()`。
+- **`net::PathMtu`**：DF 探测控制器，起始 MTU 探测失败立即按 `step` 阶梯下调 `current_mtu()`
+  并置 `blackhole_detected`，成功后确认 `confirmed_mtu` 并收敛；探测仅在业务空闲
+  `idle_gate_nanos` 且距上次探测 `probe_interval_nanos` 时由 `NextProbe` 放行，否则返回 nullopt
+  并累计 `idle_deferred`。`SetDontFragment(Udp&, bool)` 设置 DF（Linux IP_MTU_DISCOVER /
+  BSD IP_DONTFRAG / Windows IP_DONTFRAGMENT，不支持返回 `UV_ENOTSUP`）；`PathMtu::Apply(KcpStream&)`
+  调用新增的 `KcpStream::SetMtu/Mtu` 动态收敛 KCP 报文大小。
+- **测试与示例**：新增 `http_server.pool_limits_queues_prewarms_and_reuses`、
+  `path_mtu.stepped_fallback_1500_to_1420_and_idle_gate`、`path_mtu.floor_min_mtu_converges_after_failure`、
+  `path_mtu.apply_to_kcp_stream_and_set_dont_fragment` 共 4 条；`examples/http_pool.cc`。
+  默认构型 691 / 79 组，QUIC 构型 712 / 80 组。
+
 ## 3.58.0
 
 ### 片级加权发送队列与 pacing、未知报文限速 + CookieGuard、LoopPool 角色与可选亲和（`throttle.h` / `p2p.h` / `loop_pool.h`）

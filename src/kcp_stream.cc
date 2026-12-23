@@ -715,6 +715,10 @@ void KcpStream::Abort() noexcept { impl_->Abort(); }
 
 bool KcpStream::IsClosing() const noexcept { return impl_->closing; }
 
+int KcpStream::SetMtu(int mtu) { return impl_->conn->SetMtu(mtu); }
+
+int KcpStream::Mtu() const { return impl_->conn->Mtu(); }
+
 void KcpStream::SetLingerTimeout(std::chrono::milliseconds timeout) noexcept {
   impl_->linger_max =
       timeout.count() <= 0 ? 0 : static_cast<std::uint64_t>(timeout.count()) * kNanosPerMs;

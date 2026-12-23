@@ -279,6 +279,131 @@ Task<void> ScenarioWebSocket(Loop* loop, unsigned short port, bool secure, const
   out->error = closed ? 0 : closed.error();
   out->done.store(1);
 }
+namespace {
+
+Task<void> PoolRequest(uvpp::http::Pool* pool, const std::string& url, Outcome* out) {
+  auto response = co_await pool->Get(url);
+  if (!response) {
+    out->error = response.error();
+  } else {
+    out->status = response->head.status;
+    out->body = response->body;
+    out->reused = response->reused;
+  }
+  out->done.store(1);
+}
+
+}  // namespace
+
+UVPP_TEST(http_server, pool_limits_queues_prewarms_and_reuses) {
+  LoopThread thread("uvpp.http.pool");
+  CHECK_EQ(thread.Start(), 0);
+  std::atomic<int> active{0};
+  std::atomic<int> max_active{0};
+  std::shared_ptr<Server> server;
+  unsigned short port = 0;
+  bool started = false;
+  thread.RunInLoopSync([&]() {
+    auto listened = Server::Listen(thread.loop(), Endpoint::LoopbackIpv4(0), ServerOptions{});
+    if (!listened) return;
+    server = *listened;
+    port = server->local_endpoint().port();
+    server->OnGet("/slow", [&](RequestContext& ctx) -> Task<void> {
+      const int current = active.fetch_add(1) + 1;
+      int seen = max_active.load();
+      while (current > seen && !max_active.compare_exchange_weak(seen, current)) {
+      }
+      co_await uvpp::SleepFor(80ms);
+      active.fetch_sub(1);
+      co_await ctx.Respond(200, "slow");
+    });
+    UVPP_GO(thread.loop(), RunServer(server));
+    started = true;
+  });
+  CHECK_TRUE(started);
+  CHECK_TRUE(server != nullptr);
+
+  uvpp::http::PoolOptions options;
+  options.client.request_timeout = 5s;
+  options.max_per_origin = 2;
+  options.max_total = 4;
+  std::shared_ptr<uvpp::http::Pool> pool;
+  int create_error = 0;
+  thread.RunInLoopSync([&]() {
+    auto created = uvpp::http::Pool::Create(thread.loop(), options);
+    if (!created) create_error = created.error();
+    if (created) pool = *created;
+  });
+  CHECK_EQ(create_error, 0);
+  CHECK_TRUE(pool != nullptr);
+  if (pool == nullptr) {
+    thread.Stop();
+    thread.Join();
+    return;
+  }
+  const std::string url = Url(port, "/slow");
+
+  // 预热 2 条连接后请求应直接复用，不新建传输连接。
+  int warmed = -1;
+  UVPP_GO(thread.loop(), (([&]() -> Task<void> {
+    auto result = co_await pool->Prewarm(url, 2);
+    warmed = result ? static_cast<int>(*result) : result.error();
+  })()));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return warmed != -1; }, 5s));
+  CHECK_EQ(warmed, 2);
+  CHECK_EQ(pool->IdleConnections(), std::size_t{2});
+  CHECK_EQ(pool->stats().prewarm_dials, std::uint64_t{2});
+  CHECK_EQ(pool->stats().new_connections, std::uint64_t{2});
+
+  std::vector<std::unique_ptr<Outcome>> outcomes;
+  for (int i = 0; i < 4; ++i) {
+    outcomes.push_back(std::make_unique<Outcome>());
+    UVPP_GO(thread.loop(), PoolRequest(pool.get(), url, outcomes.back().get()));
+  }
+  CHECK_TRUE(uvpp_test::WaitFor(
+      [&]() {
+        for (const auto& outcome : outcomes) {
+          if (outcome->done.load() != 1) return false;
+        }
+        return true;
+      },
+      10s));
+  int reused = 0;
+  for (const auto& outcome : outcomes) {
+    CHECK_EQ(outcome->error, 0);
+    CHECK_EQ(outcome->status, 200);
+    CHECK_EQ(outcome->body, std::string("slow"));
+    if (outcome->reused) ++reused;
+  }
+  // 并发受 max_per_origin=2 限制：服务器看到的最大同时处理数不超过 2，其余请求排队。
+  CHECK_TRUE(max_active.load() <= 2);
+  CHECK_TRUE(max_active.load() >= 2);
+  const auto stats = pool->stats();
+  CHECK_EQ(stats.requests, std::uint64_t{4});
+  CHECK_EQ(stats.completed, std::uint64_t{4});
+  CHECK_EQ(stats.failed, std::uint64_t{0});
+  CHECK_TRUE(stats.queued_waits > 0);
+  CHECK_TRUE(stats.reused >= 2);
+  CHECK_EQ(reused, static_cast<int>(stats.reused));
+  // 预热的两条连接已够两路并发，没有无限建连。
+  CHECK_EQ(stats.new_connections, std::uint64_t{2});
+  const auto origins = pool->Origins();
+  CHECK_EQ(origins.size(), std::size_t{1});
+  if (!origins.empty()) {
+    CHECK_EQ(origins[0].limit, std::size_t{2});
+    CHECK_EQ(origins[0].completed, std::uint64_t{4});
+    CHECK_EQ(origins[0].reused, stats.reused);
+  }
+  CHECK_GE(pool->IdleConnections(), std::size_t{1});
+  thread.RunInLoopSync([&]() {
+    pool->CloseIdle();
+    server->Close();
+  });
+  CHECK_EQ(pool->IdleConnections(), std::size_t{0});
+  thread.Stop();
+  thread.Join();
+}
+
 #endif  // UVPP_HAS_TLS
 
 #endif  // UVPP_HAS_DNS

@@ -159,6 +159,17 @@ class UVPP_API Client {
   /// Closes every idle connection now. Live requests are unaffected.
   void CloseIdle();
   std::size_t IdleConnections() const noexcept;
+  /// 某个 origin 的空闲连接数（与 `IdleConnections()` 合计口径一致）。
+  std::size_t IdleConnections(std::string_view origin) const noexcept;
+
+  /// 预热水池：为 |url| 的 origin 预先建立 |count| 条空闲连接（含 TLS 握手），
+  /// 受 `max_idle_per_origin` 限制，多出的旧连接按 FIFO 关闭。返回实际保留在池中
+  /// 的新连接数（<= count）。取消/连接失败返回对应错误码，已建立的连接保留在池中。
+  Task<Result<std::size_t>> Prewarm(std::string_view url, std::size_t count = 1,
+                                    CancelToken token = {});
+
+  /// 累计新建传输连接数（TCP + 可选 TLS 握手完成；重试的新连接也计入）。
+  std::uint64_t ConnectionsCreated() const noexcept { return connections_created_; }
 
  private:
   Client(Loop* loop, ClientOptions options);
@@ -195,6 +206,7 @@ class UVPP_API Client {
 
   Loop* loop_;
   ClientOptions options_;
+  std::uint64_t connections_created_ = 0;
   std::shared_ptr<Dialer> dialer_;
   std::map<std::string, OriginState> origins_;
 };
