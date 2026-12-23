@@ -13,9 +13,11 @@
 #include <uvpp/task.h>
 
 #include <array>
+#include <deque>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -189,6 +191,89 @@ class UVPP_API RateLimitedStream final : public Stream {
   std::shared_ptr<Stream> inner_;
   std::shared_ptr<Limiter> limiter_;
   Priority priority_ = Priority::kNormal;
+};
+
+// ---------------------------------------------------------------------------
+// WeightedQueue: 片级加权发送队列 + 可选发送 pacing
+// ---------------------------------------------------------------------------
+//
+// 与 `Limiter`（按流限速）互补：`Limiter` 决定一条流平均能拿多少字节，这里决定
+// 同一个发送口上**多档之间谁先出队**。用 WFQ（虚拟完成时间）而不是固定优先级：
+// 每片按 `bytes / weight[priority]` 累计虚拟时间，每次弹最小完成时间的队首。
+// 权重 4:1 时高优吞吐约 4 倍；低优只会在自己那一片的完成时间轮到后出队，**不会
+// 被饿死**，也不需要靠"每隔 N 片插队一片"的硬编码保底。
+//
+// pacing 可选：配置 `pacing_rate_per_second > 0` 后，`TryPop` 需要从令牌桶扣出
+// 整片字节数才放行，否则返回 false 且队列不变；调用方用 `NanosUntilNext()` 得到
+// 下一次可发送的等待时间（或直接轮询 TryPop）。不配 pacing 时 TryPop 总是立即可弹。
+struct UVPP_API WeightedQueueOptions {
+  /// 各档权重（kHigh/kNormal/kBackground），必须全部 > 0（否则低优会被饿死）。
+  std::array<double, kPriorities> weights{4.0, 1.0, 1.0};
+  /// 单档在 1:1 权重下的名义片字节数，仅用于计算默认 burst 与文档参考。
+  std::size_t quantum_bytes = 1200;
+  /// 队列中待发送字节上限（含所有档）；超过时 Push 返回 `UV_ENOBUFS` 并计数。
+  std::size_t max_queued_bytes = 4 * 1024 * 1024;
+  /// 发送 pacing 速率（字节/秒）；0 = 关闭 pacing。
+  double pacing_rate_per_second = 0.0;
+  /// pacing 令牌桶容量（字节）；<= 0 时取 `max(rate * 0.01, 1.0)`。
+  double pacing_burst = 0.0;
+};
+
+struct UVPP_API WeightedQueueStats {
+  std::array<std::uint64_t, kPriorities> dequeued_slices{};
+  std::array<std::uint64_t, kPriorities> dequeued_bytes{};
+  std::uint64_t enqueued_slices = 0;
+  std::uint64_t queue_cap_rejections = 0;
+  std::uint64_t pacing_waits = 0;
+  std::size_t queued_slices = 0;
+  std::size_t queued_bytes = 0;
+};
+
+class UVPP_API WeightedQueue {
+ public:
+  /// 校验选项并创建队列；非法权重/零上限/负 pacing 速率返回 `UV_EINVAL`。
+  static Result<WeightedQueue> Create(WeightedQueueOptions options = {});
+
+  WeightedQueue(WeightedQueue&&) noexcept = default;
+  WeightedQueue& operator=(WeightedQueue&&) noexcept = default;
+  WeightedQueue(const WeightedQueue&) = delete;
+  WeightedQueue& operator=(const WeightedQueue&) = delete;
+
+  /// 入队一片（`BufferChain` 只复制 shared_ptr 段视图，不复制载荷）。
+  /// 空片忽略并返回成功；超过 `max_queued_bytes` 返回 `UV_ENOBUFS`。
+  Result<void> Push(Priority priority, BufferChain slice);
+
+  /// 非阻塞弹出一片。队列空、或启用 pacing 但额度不足时返回 false，
+  /// 后者 `*out` 不变且 `pacing_waits` 加一。
+  bool TryPop(BufferChain* out, std::uint64_t now_nanos = MonotonicNanos());
+
+  /// 距下一片可以发送还需等待的纳秒数；队列空或未启用 pacing 返回 0。
+  std::uint64_t NanosUntilNext(std::uint64_t now_nanos = MonotonicNanos());
+
+  bool Empty() const noexcept { return queued_slices_ == 0; }
+  std::size_t QueuedSlices() const noexcept { return queued_slices_; }
+  std::size_t QueuedBytes() const noexcept { return queued_bytes_; }
+  const WeightedQueueOptions& options() const noexcept { return options_; }
+  const WeightedQueueStats& stats() const noexcept { return stats_; }
+  WeightedQueueStats TakeStats() noexcept;
+
+ private:
+  struct Entry {
+    BufferChain chain;
+    double finish = 0.0;
+  };
+
+  WeightedQueue() = default;
+  std::optional<std::size_t> NextPriority() const noexcept;
+
+  WeightedQueueOptions options_;
+  std::array<std::deque<Entry>, kPriorities> queues_;
+  std::array<double, kPriorities> vtime_{0.0, 0.0, 0.0};
+  double virtual_now_ = 0.0;
+  std::optional<TokenBucket> pace_;
+  WeightedQueueStats stats_;
+  std::size_t queued_slices_ = 0;
+  std::size_t queued_bytes_ = 0;
 };
 
 }  // namespace throttle

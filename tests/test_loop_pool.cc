@@ -83,6 +83,50 @@ Task<void> OneRoundTrip(Endpoint target, std::atomic<int>* out, std::atomic<int>
   done->store(1);
 }
 
+
+UVPP_TEST(loop_pool, role_labels_and_affinity_failure_is_warning_only) {
+  LoopPool::Options options;
+  options.workers = 3;
+  options.roles = {uvpp::LoopRole::kIo, uvpp::LoopRole::kCompute,
+                   uvpp::LoopRole::kAuxiliary};
+  options.cpu_affinity = true;
+  options.affinity_cpus = {99999, -1, -1};
+  int error = 0;
+  auto pool = LoopPool::Create(options, &error);
+  CHECK_EQ(error, 0);
+  CHECK_TRUE(pool != nullptr);
+  if (pool == nullptr) {
+    return;
+  }
+  CHECK_EQ(pool->CountRole(uvpp::LoopRole::kIo), std::size_t{1});
+  CHECK_EQ(pool->CountRole(uvpp::LoopRole::kCompute), std::size_t{1});
+  CHECK_EQ(pool->CountRole(uvpp::LoopRole::kAuxiliary), std::size_t{1});
+  CHECK_TRUE(pool->ForRole(uvpp::LoopRole::kCompute) == pool->At(1));
+  CHECK_TRUE(pool->RoleOf(2) == uvpp::LoopRole::kAuxiliary);
+  CHECK_TRUE(pool->RoleOf(99) == uvpp::LoopRole::kIo);
+  CHECK_EQ(pool->Start(), 0);
+  CHECK_TRUE(uvpp_test::WaitFor([&]() {
+    const auto report = pool->Affinity();
+    return report.applied + report.failed >= 1;
+  }, 3s));
+  const auto report = pool->Affinity();
+  CHECK_TRUE(report.requested);
+  CHECK_EQ(report.applied, std::size_t{0});
+  CHECK_EQ(report.failed, std::size_t{1});
+  CHECK_TRUE(report.last_error != 0);
+  pool->Stop();
+  pool->Join();
+
+  // 非法角色长度：创建失败 EINVAL。
+  LoopPool::Options bad;
+  bad.workers = 2;
+  bad.roles = {uvpp::LoopRole::kIo};
+  int bad_error = 0;
+  auto bad_pool = LoopPool::Create(bad, &bad_error);
+  CHECK_TRUE(bad_pool == nullptr);
+  CHECK_EQ(bad_error, UV_EINVAL);
+}
+
 }  // namespace
 
 UVPP_TEST(loop_pool, starts_one_loop_per_worker) {

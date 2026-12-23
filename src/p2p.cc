@@ -4,10 +4,14 @@
 
 #include <uvpp/p2p.h>
 
+#include <uvpp/hash.h>
+#include <uvpp/rate_limit.h>
+
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <utility>
 
 #include <uvpp/clock.h>
@@ -78,6 +82,18 @@ struct Socket::Impl {
   Endpoint gateway;
   bool gateway_resolved = false;
   P2pStats stats;
+  std::optional<TokenBucket> unknown_bucket;
+
+  bool AllowUnclassified() {
+    if (!unknown_bucket.has_value()) {
+      return true;
+    }
+    if (unknown_bucket->TryTake(1.0)) {
+      return true;
+    }
+    ++stats.unknown_rate_limited;
+    return false;
+  }
 
   void Dispatch(const Endpoint& from, std::string_view data);
   Result<Endpoint> ResolveGateway();
@@ -118,6 +134,7 @@ void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
   // 3. KCP: conv in the first four bytes, little endian (ikcp wire order).
   if (data.size() < 8) {
     ++stats.unknown;
+    (void)AllowUnclassified();
     return;
   }
   const std::uint32_t conv = LoadLe32(bytes);
@@ -131,11 +148,19 @@ void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
     sessions.erase(found);  // dead entry, keep the table honest
   }
   if (!server_mode || data.size() < kKcpMinDatagram || sessions.size() >= options.max_sessions) {
+    if (!AllowUnclassified()) {
+      ++stats.unknown;
+      return;
+    }
     ++stats.kcp_rejected;
     return;
   }
   auto session = KcpStream::Adopt(socket, from, server_config, conv);
   if (!session) {
+    if (!AllowUnclassified()) {
+      ++stats.unknown;
+      return;
+    }
     ++stats.kcp_rejected;
     return;
   }
@@ -319,6 +344,12 @@ Result<std::shared_ptr<Socket>> Socket::Create(Loop* loop, P2pOptions options) {
   }
   impl->inbox = std::make_shared<Channel<Inbox>>(kInboxDepth);
   impl->accept = std::make_shared<Channel<std::shared_ptr<KcpStream>>>(std::max<std::size_t>(1, impl->options.backlog));
+  if (impl->options.unknown_rate_per_second > 0.0) {
+    const double burst = impl->options.unknown_burst > 0.0
+                             ? impl->options.unknown_burst
+                             : std::max(impl->options.unknown_rate_per_second * 0.01, 1.0);
+    impl->unknown_bucket.emplace(impl->options.unknown_rate_per_second, burst);
+  }
   auto self = std::shared_ptr<Socket>(new Socket(std::move(impl)));
 
   // The single `RecvStart` for the whole port. Everything downstream - KCP, STUN,
@@ -546,6 +577,82 @@ Task<Result<NatReport>> Socket::Probe(const stun::Server& server, bool try_mappi
     }
   }
   co_return report;
+}
+
+
+// ---------------------------------------------------------------------------
+// CookieGuard
+// ---------------------------------------------------------------------------
+
+Result<CookieGuard> CookieGuard::Create(CookieGuardOptions options) {
+  if (options.window_nanos == 0 || options.large_response_threshold == 0 ||
+      options.amplification_factor < 2) {
+    return Error(UV_EINVAL);
+  }
+  if (options.secret.empty()) {
+    options.secret.resize(32);
+    const int rc = RandomBytes(options.secret.data(), options.secret.size());
+    if (rc < 0) {
+      return Error(rc);
+    }
+  }
+  CookieGuard guard;
+  guard.options_ = std::move(options);
+  return guard;
+}
+
+bool CookieGuard::RequiresProbe(std::size_t request_bytes, std::size_t response_bytes) const noexcept {
+  if (response_bytes <= options_.large_response_threshold) {
+    return false;
+  }
+  return response_bytes > request_bytes * options_.amplification_factor;
+}
+
+std::string CookieGuard::Compute(const Endpoint& peer, std::uint64_t window) const {
+  std::string message = options_.secret;
+  message.push_back('|');
+  message.append(peer.ToString());
+  message.push_back('|');
+  message.append(std::to_string(window));
+  const std::span<const std::byte> bytes(reinterpret_cast<const std::byte*>(message.data()),
+                                         message.size());
+  auto digest = hash::Digest(hash::Algorithm::kSha256, bytes);
+  if (!digest) {
+    return {};
+  }
+  digest->resize(kCookieBytes);
+  return *digest;
+}
+
+std::string CookieGuard::Issue(const Endpoint& peer, std::uint64_t now_nanos) {
+  (void)stats_;
+  ++stats_.issued;
+  return Compute(peer, now_nanos / options_.window_nanos);
+}
+
+bool CookieGuard::Verify(const Endpoint& peer, std::string_view cookie, std::uint64_t now_nanos) {
+  (void)stats_;
+  if (cookie.size() != kCookieBytes) {
+    ++stats_.rejected;
+    return false;
+  }
+  const std::uint64_t current = now_nanos / options_.window_nanos;
+  for (std::size_t back = 0; back <= options_.previous_windows && back <= current; ++back) {
+    const std::string expected = Compute(peer, current - back);
+    if (expected.size() != cookie.size()) {
+      continue;
+    }
+    unsigned char diff = 0;
+    for (std::size_t i = 0; i < cookie.size(); ++i) {
+      diff |= static_cast<unsigned char>(expected[i] ^ cookie[i]);
+    }
+    if (diff == 0) {
+      ++stats_.verified;
+      return true;
+    }
+  }
+  ++stats_.rejected;
+  return false;
 }
 
 }  // namespace p2p

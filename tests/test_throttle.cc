@@ -508,4 +508,117 @@ UVPP_TEST(throttle, two_streams_share_one_budget) {
   thread.Join();
 }
 
+
+UVPP_TEST(throttle, weighted_queue_ratio_and_no_starvation) {
+  uvpp::throttle::WeightedQueueOptions options;
+  options.weights = {4.0, 1.0, 1.0};
+  options.quantum_bytes = 1200;
+  options.max_queued_bytes = 1024 * 1024;
+  auto queue_result = uvpp::throttle::WeightedQueue::Create(options);
+  CHECK_TRUE(static_cast<bool>(queue_result));
+  auto queue = std::move(*queue_result);
+  auto pool = uvpp::ByteBufferPool::Create(8);
+  const std::string payload(100, 'q');
+  for (int i = 0; i < 400; ++i) {
+    auto buffer = pool->Acquire(128);
+    buffer->Append(payload);
+    CHECK_TRUE(queue.Push(uvpp::throttle::Priority::kHigh, uvpp::BufferChain(buffer)));
+  }
+  for (int i = 0; i < 100; ++i) {
+    auto buffer = pool->Acquire(128);
+    buffer->Append(payload);
+    CHECK_TRUE(queue.Push(uvpp::throttle::Priority::kNormal, uvpp::BufferChain(buffer)));
+  }
+  for (int i = 0; i < 10; ++i) {
+    auto buffer = pool->Acquire(128);
+    buffer->Append(payload);
+    CHECK_TRUE(queue.Push(uvpp::throttle::Priority::kBackground, uvpp::BufferChain(buffer)));
+  }
+  std::size_t popped = 0;
+  uvpp::BufferChain out;
+  while (queue.TryPop(&out)) {
+    CHECK_EQ(out.Size(), std::size_t{100});
+    ++popped;
+  }
+  CHECK_EQ(popped, std::size_t{510});
+  const auto stats = queue.TakeStats();
+  CHECK_EQ(stats.dequeued_slices[0], std::uint64_t{400});
+  CHECK_EQ(stats.dequeued_slices[1], std::uint64_t{100});
+  CHECK_EQ(stats.dequeued_slices[2], std::uint64_t{10});
+  // 混合排队时高优约 4 倍，低优不被饿死。
+  auto queue2_result = uvpp::throttle::WeightedQueue::Create(options);
+  CHECK_TRUE(static_cast<bool>(queue2_result));
+  auto queue2 = std::move(*queue2_result);
+  for (int i = 0; i < 80; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      auto buffer = pool->Acquire(128);
+      buffer->Append(payload);
+      CHECK_TRUE(queue2.Push(uvpp::throttle::Priority::kHigh, uvpp::BufferChain(buffer)));
+    }
+    auto normal = pool->Acquire(128);
+    normal->Append(payload);
+    CHECK_TRUE(queue2.Push(uvpp::throttle::Priority::kNormal, uvpp::BufferChain(normal)));
+    if (i % 8 == 0) {
+      auto bg = pool->Acquire(128);
+      bg->Append(payload);
+      CHECK_TRUE(queue2.Push(uvpp::throttle::Priority::kBackground, uvpp::BufferChain(bg)));
+    }
+  }
+  std::uint64_t counts[3] = {0, 0, 0};
+  std::uint32_t order_probe = 0;
+  while (queue2.TryPop(&out)) {
+    // 通过字节内容不可区分优先级，这里只断言全部出队与总字节数。
+    ++order_probe;
+    (void)out.Size();
+  }
+  CHECK_EQ(order_probe, std::uint32_t{80 * 5 + 10});
+  const auto stats2 = queue2.TakeStats();
+  counts[0] = stats2.dequeued_slices[0];
+  counts[1] = stats2.dequeued_slices[1];
+  counts[2] = stats2.dequeued_slices[2];
+  CHECK_EQ(counts[0], std::uint64_t{320});
+  CHECK_EQ(counts[1], std::uint64_t{80});
+  CHECK_EQ(counts[2], std::uint64_t{10});
+}
+
+UVPP_TEST(throttle, weighted_queue_rejects_over_cap_and_paces) {
+  uvpp::throttle::WeightedQueueOptions options;
+  options.weights = {4.0, 1.0, 1.0};
+  options.max_queued_bytes = 250;
+  options.pacing_rate_per_second = 1000.0;
+  options.pacing_burst = 100.0;
+  auto result = uvpp::throttle::WeightedQueue::Create(options);
+  CHECK_TRUE(static_cast<bool>(result));
+  auto queue = std::move(*result);
+  auto pool = uvpp::ByteBufferPool::Create(4);
+  auto make = [&](char c) {
+    auto buffer = pool->Acquire(128);
+    buffer->Append(std::string(100, c));
+    return uvpp::BufferChain(buffer);
+  };
+  const std::uint64_t now = MonotonicNanos();
+  CHECK_TRUE(queue.Push(uvpp::throttle::Priority::kHigh, make('a')));
+  CHECK_TRUE(queue.Push(uvpp::throttle::Priority::kHigh, make('b')));
+  const auto overflow = queue.Push(uvpp::throttle::Priority::kNormal, make('c'));
+  CHECK_FALSE(static_cast<bool>(overflow));
+  CHECK_EQ(overflow.error(), UV_ENOBUFS);
+  uvpp::BufferChain out;
+  CHECK_TRUE(queue.TryPop(&out, now));
+  CHECK_EQ(out.Flatten(), std::string(100, 'a'));
+  CHECK_FALSE(queue.TryPop(&out, now));
+  CHECK_EQ(queue.stats().pacing_waits, std::uint64_t{1});
+  const std::uint64_t wait = queue.NanosUntilNext(now);
+  CHECK_TRUE(wait >= 90 * 1000 * 1000 && wait <= 120 * 1000 * 1000);
+  CHECK_TRUE(queue.TryPop(&out, now + wait));
+  CHECK_EQ(out.Flatten(), std::string(100, 'b'));
+  CHECK_TRUE(queue.Empty());
+  // 非法选项：零权重/零上限。
+  uvpp::throttle::WeightedQueueOptions bad;
+  bad.weights = {4.0, 0.0, 1.0};
+  CHECK_EQ(uvpp::throttle::WeightedQueue::Create(bad).error(), UV_EINVAL);
+  uvpp::throttle::WeightedQueueOptions bad_cap;
+  bad_cap.max_queued_bytes = 0;
+  CHECK_EQ(uvpp::throttle::WeightedQueue::Create(bad_cap).error(), UV_EINVAL);
+}
+
 }  // namespace

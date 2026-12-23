@@ -328,5 +328,116 @@ Task<Result<void>> RateLimitedStream::WaitClosed(CancelToken token) {
 
 void RateLimitedStream::Close() noexcept { inner_->Close(); }
 
+// ---------------------------------------------------------------------------
+// WeightedQueue
+// ---------------------------------------------------------------------------
+
+Result<WeightedQueue> WeightedQueue::Create(WeightedQueueOptions options) {
+  if (options.quantum_bytes == 0 || options.max_queued_bytes == 0) {
+    return Error(UV_EINVAL);
+  }
+  if (options.pacing_rate_per_second < 0.0 || !std::isfinite(options.pacing_rate_per_second)) {
+    return Error(UV_EINVAL);
+  }
+  for (const double weight : options.weights) {
+    if (!(weight > 0.0) || !std::isfinite(weight)) {
+      return Error(UV_EINVAL);
+    }
+  }
+  WeightedQueue queue;
+  queue.options_ = options;
+  if (options.pacing_rate_per_second > 0.0) {
+    const double burst = options.pacing_burst > 0.0
+                             ? options.pacing_burst
+                             : std::max(options.pacing_rate_per_second * 0.01, 1.0);
+    queue.pace_.emplace(options.pacing_rate_per_second, burst);
+  }
+  return queue;
+}
+
+Result<void> WeightedQueue::Push(Priority priority, BufferChain slice) {
+  const std::size_t index = PriorityIndex(priority);
+  if (index >= kPriorities) {
+    return Error(UV_EINVAL);
+  }
+  const std::size_t bytes = slice.Size();
+  if (bytes == 0) {
+    return {};
+  }
+  if (bytes > options_.max_queued_bytes - queued_bytes_) {
+    ++stats_.queue_cap_rejections;
+    return Error(UV_ENOBUFS);
+  }
+  // WFQ 虚拟完成时间：同一档内按字节/权重线性推进；刚到达的空闲档从系统虚拟时间起算。
+  const double start = std::max(vtime_[index], virtual_now_);
+  const double finish = start + static_cast<double>(bytes) / options_.weights[index];
+  vtime_[index] = finish;
+  queues_[index].push_back(Entry{std::move(slice), finish});
+  ++stats_.enqueued_slices;
+  ++queued_slices_;
+  queued_bytes_ += bytes;
+  return {};
+}
+
+std::optional<std::size_t> WeightedQueue::NextPriority() const noexcept {
+  std::optional<std::size_t> best;
+  double best_finish = 0.0;
+  for (std::size_t i = 0; i < kPriorities; ++i) {
+    if (queues_[i].empty()) {
+      continue;
+    }
+    const double finish = queues_[i].front().finish;
+    if (!best.has_value() || finish < best_finish) {
+      best = i;
+      best_finish = finish;
+    }
+  }
+  return best;
+}
+
+bool WeightedQueue::TryPop(BufferChain* out, std::uint64_t now_nanos) {
+  const std::optional<std::size_t> next = NextPriority();
+  if (!next.has_value()) {
+    return false;
+  }
+  Entry& head = queues_[*next].front();
+  const std::size_t bytes = head.chain.Size();
+  if (pace_.has_value() && !pace_->TryTake(static_cast<double>(bytes), now_nanos)) {
+    ++stats_.pacing_waits;
+    return false;
+  }
+  if (out != nullptr) {
+    *out = std::move(head.chain);
+  }
+  const double finish = head.finish;
+  queues_[*next].pop_front();
+  virtual_now_ = std::max(virtual_now_, finish);
+  --queued_slices_;
+  queued_bytes_ -= bytes;
+  ++stats_.dequeued_slices[*next];
+  stats_.dequeued_bytes[*next] += bytes;
+  stats_.queued_slices = queued_slices_;
+  stats_.queued_bytes = queued_bytes_;
+  return true;
+}
+
+std::uint64_t WeightedQueue::NanosUntilNext(std::uint64_t now_nanos) {
+  const std::optional<std::size_t> next = NextPriority();
+  if (!next.has_value() || !pace_.has_value()) {
+    return 0;
+  }
+  return pace_->NanosUntil(static_cast<double>(queues_[*next].front().chain.Size()), now_nanos);
+}
+
+WeightedQueueStats WeightedQueue::TakeStats() noexcept {
+  WeightedQueueStats snapshot = stats_;
+  snapshot.queued_slices = queued_slices_;
+  snapshot.queued_bytes = queued_bytes_;
+  stats_ = WeightedQueueStats{};
+  stats_.queued_slices = queued_slices_;
+  stats_.queued_bytes = queued_bytes_;
+  return snapshot;
+}
+
 }  // namespace throttle
 }  // namespace uvpp

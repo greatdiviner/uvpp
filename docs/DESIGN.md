@@ -4326,6 +4326,38 @@ DNS localhost、TLS 受信 CA + 主机名握手、HTTP 200/404、ICMP 能力不�
   `PendingWindow()` 可观测。`window_updates_sent` / `window_updates_received` 计入 `MuxStats`，
   未知流调用两个控制方法返回 `UV_ENOENT`。
 
+## 17.66 片级加权发送队列、未知报文限速与 LoopPool 亲和（v3.58.0）
+
+**WeightedQueue**（`include/uvpp/throttle.h`）：
+
+- 与按流限速的 `Limiter` 互补：同一个发送口上三档之间按 WFQ 虚拟完成时间排序。每片进入时记录
+  `finish = max(vtime[p], virtual_now) + bytes / weight[p]`，`TryPop` 每次弹队首 `finish` 最小的档；
+  权重 4:1:1 时高优吞吐约 4 倍、低优由自己的完成时间兜底不会饿死。入队只移动 `BufferChain` 的
+  shared_ptr 段视图，不复制载荷；队列总字节超过 `max_queued_bytes` 时返回 `UV_ENOBUFS` 并记
+  `queue_cap_rejections`。
+- pacing 可选：`pacing_rate_per_second > 0` 时内部持有 `TokenBucket`（默认 burst `max(rate*1%,1)`），
+  `TryPop` 需要整片字节令牌才出队，否则不改队列并累加 `pacing_waits`；`NanosUntilNext` 给出 `TokenBucket`
+  计算的等待纳秒数。`TakeStats` 返回各档片数/字节、入队片数、上限拒绝、pacing 等待并累加计数。
+
+**未知报文限速 + CookieGuard**（`include/uvpp/p2p.h`）：
+
+- `P2pOptions::unknown_rate_per_second/unknown_burst` 构造独立的 `TokenBucket`，只拦"短于 8 字节的
+  未知报文"以及"无会话/backlog 满/Adopt 失败的拒收报文"；被拦时 `unknown` 与
+  `unknown_rate_limited` 同时加一，`datagrams == stun + nat + kcp + unknown` 的守恒不被破坏。
+- `CookieGuard::Create(options)` 校验窗口/阈值/放大系数，空 `secret` 用系统随机源生成 32 字节。
+  `Issue(peer, now)` 返回 `SHA-256(secret | peer.ToString() | window)[:16]`；`Verify` 常量时间比较，
+  回看 `previous_windows` 个窗口；`RequiresProbe(req_bytes, resp_bytes)` 在响应超过
+  `large_response_threshold` 且大于请求 `amplification_factor` 倍时要求先经 cookie 探测。
+
+**LoopPool 角色标签与可选亲和**（`include/uvpp/loop_pool.h`）：
+
+- `LoopRole{kIo,kCompute,kAuxiliary}`；`roles` 为空全部 `kIo`，非空必须与解析后的 worker 数一致，
+  非法长度/枚举值创建返回 `UV_EINVAL`。`RoleOf`/`ForRole`/`CountRole` 提供无状态选路。
+- `cpu_affinity` 开启后，`Start()` 向每个 worker Post 一次性任务，在 worker 自身线程用
+  `uv_thread_self()` + `uv_thread_setaffinity` 设置按 CPU 字节的 cpumask（`requested_cpu < 0` 跳过）。
+  越界 CPU 记 `UV_EINVAL`，平台不支持记 libuv 返回码；所有失败只累计 `AffinityReport{failed,last_error}`
+  并在 `Affinity()` 暴露，不改变 `Start()` 成功语义。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

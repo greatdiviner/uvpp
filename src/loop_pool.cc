@@ -42,6 +42,31 @@ LoopPool::LoopPool(Options options, int* error) : options_(std::move(options)) {
     detail::StoreError(error, init_error_);
     return;
   }
+  if (!options_.roles.empty() && options_.roles.size() != workers) {
+    init_error_ = UV_EINVAL;
+    detail::StoreError(error, init_error_);
+    return;
+  }
+  if (options_.roles.empty()) {
+    roles_.assign(workers, LoopRole::kIo);
+  } else {
+    for (const LoopRole role : options_.roles) {
+      if (role != LoopRole::kIo && role != LoopRole::kCompute && role != LoopRole::kAuxiliary) {
+        init_error_ = UV_EINVAL;
+        detail::StoreError(error, init_error_);
+        return;
+      }
+    }
+    roles_ = options_.roles;
+  }
+  if (!options_.affinity_cpus.empty() && options_.affinity_cpus.size() != workers) {
+    init_error_ = UV_EINVAL;
+    detail::StoreError(error, init_error_);
+    return;
+  }
+  affinity_applied_ = std::make_shared<std::atomic<std::size_t>>(0);
+  affinity_failed_ = std::make_shared<std::atomic<std::size_t>>(0);
+  affinity_last_error_ = std::make_shared<std::atomic<int>>(0);
 
   Loop::Options loop_options = options_.loop;
   if (options_.metrics_idle_time) {
@@ -83,6 +108,45 @@ int LoopPool::Start() {
 
   cursor_.store(0, std::memory_order_relaxed);
   started_ = true;
+  if (options_.cpu_affinity) {
+    // 亲和是可选优化：worker 启动后各自在自身线程调用 uv_thread_setaffinity，
+    // 失败只记账告警，不影响 Start() 成功（容器/cgroup 往往不允许改亲和）。
+    for (std::size_t i = 0; i < threads_.size(); ++i) {
+      const int requested_cpu =
+          options_.affinity_cpus.empty() ? static_cast<int>(i) : options_.affinity_cpus[i];
+      if (requested_cpu < 0) {
+        continue;
+      }
+      Loop* loop = threads_[i]->loop();
+      if (loop == nullptr) {
+        affinity_failed_->fetch_add(1, std::memory_order_relaxed);
+        affinity_last_error_->store(UV_EINVAL, std::memory_order_relaxed);
+        continue;
+      }
+      auto applied = affinity_applied_;
+      auto failed = affinity_failed_;
+      auto last_error = affinity_last_error_;
+      (void)loop->Post([requested_cpu, applied, failed, last_error]() {
+        const int mask_size = uv_cpumask_size();
+        if (mask_size <= 0 || requested_cpu >= mask_size) {
+          failed->fetch_add(1, std::memory_order_relaxed);
+          last_error->store(mask_size <= 0 ? mask_size : UV_EINVAL, std::memory_order_relaxed);
+          return;
+        }
+        // libuv 的 cpumask 是"每个 CPU 一个字节"（非位图）：1 表示允许运行。
+        std::vector<char> mask(static_cast<std::size_t>(mask_size), 0);
+        mask[static_cast<std::size_t>(requested_cpu)] = 1;
+        uv_thread_t self = uv_thread_self();
+        const int rc = uv_thread_setaffinity(&self, mask.data(), nullptr, mask.size());
+        if (rc < 0) {
+          failed->fetch_add(1, std::memory_order_relaxed);
+          last_error->store(rc, std::memory_order_relaxed);
+        } else {
+          applied->fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+    }
+  }
   return 0;
 }
 
@@ -120,6 +184,38 @@ Loop* LoopPool::At(std::size_t index) const noexcept {
     return nullptr;
   }
   return threads_[index]->loop();
+}
+
+LoopRole LoopPool::RoleOf(std::size_t index) const noexcept {
+  return index < roles_.size() ? roles_[index] : LoopRole::kIo;
+}
+
+Loop* LoopPool::ForRole(LoopRole role) const noexcept {
+  for (std::size_t i = 0; i < roles_.size(); ++i) {
+    if (roles_[i] == role) {
+      return At(i);
+    }
+  }
+  return nullptr;
+}
+
+std::size_t LoopPool::CountRole(LoopRole role) const noexcept {
+  return static_cast<std::size_t>(std::count(roles_.begin(), roles_.end(), role));
+}
+
+LoopPool::AffinityReport LoopPool::Affinity() const noexcept {
+  AffinityReport report;
+  report.requested = options_.cpu_affinity;
+  if (affinity_applied_ != nullptr) {
+    report.applied = affinity_applied_->load(std::memory_order_relaxed);
+  }
+  if (affinity_failed_ != nullptr) {
+    report.failed = affinity_failed_->load(std::memory_order_relaxed);
+  }
+  if (affinity_last_error_ != nullptr) {
+    report.last_error = affinity_last_error_->load(std::memory_order_relaxed);
+  }
+  return report;
 }
 
 Loop* LoopPool::Next() noexcept {

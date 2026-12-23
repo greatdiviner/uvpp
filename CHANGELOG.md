@@ -1,3 +1,27 @@
+## 3.58.0
+
+### 片级加权发送队列与 pacing、未知报文限速 + CookieGuard、LoopPool 角色与可选亲和（`throttle.h` / `p2p.h` / `loop_pool.h`）
+
+- **`throttle::WeightedQueue`**：WFQ 虚拟完成时间片级调度（权重默认 kHigh:kNormal:kBackground =
+  4:1:1），`Push` 入队零拷贝 `BufferChain` 并以 `max_queued_bytes` 硬上限拒绝 `UV_ENOBUFS`；
+  `TryPop`/`NanosUntilNext` 可选发送 pacing（令牌桶按整片字节放行，额度不足返回 false 且队列不变，
+  `pacing_waits` 计数）；`TakeStats` 暴露各档出队片数/字节、入队片数、队列上限拒绝与 pacing 等待。
+- **未知报文限速与 CookieGuard**：`p2p::Socket` 对未知/被拒报文使用独立令牌桶
+  （`unknown_rate_per_second`/`unknown_burst`，默认 2000/s 突发 500），永不触碰 STUN/KCP 会话流量；
+  新增 `unknown_rate_limited` 统计（同时保留 `unknown` 计数不破坏分派守恒）。`p2p::CookieGuard`
+  提供无状态 16 字节 cookie（随机密钥 + 对端地址 + 时间窗口 SHA-256 截断），时间窗口轮换只接受当前
+  及前 `previous_windows` 个窗口，`RequiresProbe` 按大响应阈值与 3 倍放大系数判断是否先探测。
+- **LoopPool 角色与亲和**：`LoopRole{kIo,kCompute,kAuxiliary}` 与 `Options::roles`（空 = 全 kIo，
+  长度不符创建失败 `UV_EINVAL`），`RoleOf`/`ForRole`/`CountRole`；`Options::cpu_affinity` 与
+  `affinity_cpus`（空默认按 worker 下标，-1 不绑定），worker 启动后在自身线程调用
+  `uv_thread_setaffinity`，失败只累计 `AffinityReport{failed,last_error}` 告警，`Start()` 仍返回 0。
+- **测试与示例**：新增 `throttle.weighted_queue_ratio_and_no_starvation`、
+  `throttle.weighted_queue_rejects_over_cap_and_paces`、
+  `loop_pool.role_labels_and_affinity_failure_is_warning_only`、
+  `p2p.unknown_flood_is_rate_limited_without_touching_legal_traffic`、
+  `p2p.cookie_guard_amplification_threshold_rotation` 共 5 条；`examples/weighted_queue.cc`。
+  默认构型 687 / 79 组，QUIC 构型 708 / 80 组。
+
 ## 3.57.0
 
 ### BufferChain 零拷贝链式缓冲、内存池水位与 PCDN 接收窗口背压（`buffer.h` / `p2p_mux.h`）

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <uvpp/cancel.h>
+#include <uvpp/clock.h>
 #include <uvpp/endpoint.h>
 #include <uvpp/export.h>
 #include <uvpp/kcp.h>
@@ -60,6 +61,11 @@ struct UVPP_API P2pOptions {
   std::size_t max_sessions = 128;
   /// 被动连接的 accept 队列深度。
   std::size_t backlog = 64;
+  /// 未知/被拒报文限速（每秒令牌数）；<= 0 关闭限速。未知洪水只消耗自己的桶，
+  /// 不影响已建立的 STUN/KCP 合法流。
+  double unknown_rate_per_second = 2000.0;
+  /// 未知报文限速桶容量（突发）。<= 0 时取 `max(rate * 0.01, 1.0)`。
+  double unknown_burst = 500.0;
 };
 
 struct UVPP_API P2pStats {
@@ -73,6 +79,65 @@ struct UVPP_API P2pStats {
   std::uint64_t kcp_sessions = 0;
   /// 因为 `max_sessions` / backlog 满而拒掉的入向会话。
   std::uint64_t kcp_rejected = 0;
+  /// 被未知报文令牌桶拦下的数量（这些报文同时仍计入 `unknown`）。
+  std::uint64_t unknown_rate_limited = 0;
+};
+
+/// 大响应源地址校验（无状态 cookie，防 UDP 放大/反射）。
+///
+/// 服务端对 `RequiresProbe(request_bytes, response_bytes)` 成立的大响应，先向来源
+/// 回一个短探测（例如小尺寸 challenge），客户端必须带回 `Issue(peer)` 生成的 16 字节
+/// cookie；服务端 `Verify` 通过后才发送大响应。cookie 由进程内随机密钥对
+/// `peer + 时间窗口` 做 SHA-256 截断得到，不存储每个客户端状态；时间窗口轮换后
+/// 只接受当前及前 `previous_windows` 个窗口，过期 cookie 自动失效。
+struct UVPP_API CookieGuardOptions {
+  /// 服务端密钥；空 = 创建时用系统随机源生成 32 字节。
+  std::string secret;
+  /// 时间窗口长度（纳秒）；默认 30 秒。
+  std::uint64_t window_nanos = 30'000'000'000ULL;
+  /// 允许回看的旧窗口数；默认 1（即当前 + 上一个窗口）。
+  std::size_t previous_windows = 1;
+  /// 响应超过多少字节才要求 cookie 探测；默认 512。
+  std::size_t large_response_threshold = 512;
+  /// 响应大于请求的放大倍数才要求探测；默认 3 倍（RFC 5389 口径）。
+  std::size_t amplification_factor = 3;
+};
+
+struct UVPP_API CookieGuardStats {
+  std::uint64_t issued = 0;
+  std::uint64_t verified = 0;
+  std::uint64_t rejected = 0;
+  std::uint64_t probes_required = 0;
+};
+
+class UVPP_API CookieGuard {
+ public:
+  static Result<CookieGuard> Create(CookieGuardOptions options = {});
+
+  CookieGuard(CookieGuard&&) noexcept = default;
+  CookieGuard& operator=(CookieGuard&&) noexcept = default;
+  CookieGuard(const CookieGuard&) = delete;
+  CookieGuard& operator=(const CookieGuard&) = delete;
+
+  /// 该请求是否触发放大防护（大响应且放大倍数超阈值）。
+  bool RequiresProbe(std::size_t request_bytes, std::size_t response_bytes) const noexcept;
+  /// 为 |peer| 在当前窗口生成 16 字节二进制 cookie。
+  std::string Issue(const Endpoint& peer, std::uint64_t now_nanos = MonotonicNanos());
+  /// 校验 cookie：当前或允许回看的旧窗口匹配即通过。
+  bool Verify(const Endpoint& peer, std::string_view cookie,
+              std::uint64_t now_nanos = MonotonicNanos());
+  std::string_view secret() const noexcept { return options_.secret; }
+  const CookieGuardStats& stats() const noexcept { return stats_; }
+
+  /// cookie 二进制长度。
+  static constexpr std::size_t kCookieBytes = 16;
+
+ private:
+  CookieGuard() = default;
+  std::string Compute(const Endpoint& peer, std::uint64_t window) const;
+
+  CookieGuardOptions options_;
+  CookieGuardStats stats_;
 };
 
 /// 探测结果：一个端口能问出来的关于自己的全部事实。

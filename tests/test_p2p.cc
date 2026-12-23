@@ -606,4 +606,82 @@ UVPP_TEST(p2p, unknown_datagrams_are_counted_not_swallowed) {
   thread.Join();
 }
 
+
+UVPP_TEST(p2p, unknown_flood_is_rate_limited_without_touching_legal_traffic) {
+  uvpp::LoopThread thread("uvpp.p2p.unknown-flood");
+  CHECK_EQ(thread.Start(), 0);
+  uvpp::p2p::P2pOptions options;
+  options.bind = Endpoint::LoopbackIpv4(0);
+  options.unknown_rate_per_second = 50.0;
+  options.unknown_burst = 5.0;
+  std::shared_ptr<uvpp::p2p::Socket> socket;
+  std::shared_ptr<uvpp::Udp> sender;
+  thread.RunInLoopSync([&]() {
+    auto created = uvpp::p2p::Socket::Create(thread.loop(), options);
+    CHECK_TRUE(static_cast<bool>(created));
+    if (created) {
+      socket = *created;
+    }
+    int error = 0;
+    sender = uvpp::Udp::Create(thread.loop(), &error);
+    if (sender != nullptr) {
+      CHECK_GE(sender->Bind(Endpoint::LoopbackIpv4(0), 0), 0);
+    }
+  });
+  CHECK_TRUE(socket != nullptr && sender != nullptr);
+  if (socket == nullptr || sender == nullptr) {
+    thread.Stop();
+    thread.Join();
+    return;
+  }
+  thread.RunInLoopSync([&]() {
+    for (int i = 0; i < 100; ++i) {
+      (void)sender->SendTo(socket->local_endpoint(), "abcd");
+    }
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return socket->stats().unknown >= 100; }, 3s));
+  auto stats = socket->stats();
+  CHECK_TRUE(stats.unknown_rate_limited > 0);
+  CHECK_TRUE(stats.unknown_rate_limited < stats.unknown);
+  CHECK_TRUE(stats.unknown_rate_limited >= 90);
+  thread.RunInLoopSync([&]() {
+    socket.reset();
+    sender.reset();
+  });
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(p2p, cookie_guard_amplification_threshold_rotation) {
+  uvpp::p2p::CookieGuardOptions options;
+  options.secret = "unit-test-secret";
+  options.window_nanos = 1000;
+  options.previous_windows = 1;
+  options.large_response_threshold = 512;
+  options.amplification_factor = 3;
+  auto created = uvpp::p2p::CookieGuard::Create(options);
+  CHECK_TRUE(static_cast<bool>(created));
+  if (!created) {
+    return;
+  }
+  auto& guard = *created;
+  CHECK_FALSE(guard.RequiresProbe(100, 300));
+  CHECK_FALSE(guard.RequiresProbe(100, 512));
+  CHECK_TRUE(guard.RequiresProbe(100, 600));
+  CHECK_FALSE(guard.RequiresProbe(400, 600));
+  const Endpoint peer = Endpoint::LoopbackIpv4(4000);
+  const Endpoint other = Endpoint::LoopbackIpv4(4001);
+  const std::string cookie = guard.Issue(peer, 100);
+  CHECK_EQ(cookie.size(), uvpp::p2p::CookieGuard::kCookieBytes);
+  CHECK_TRUE(guard.Verify(peer, cookie, 100));
+  CHECK_TRUE(guard.Verify(peer, cookie, 1100));
+  CHECK_FALSE(guard.Verify(peer, cookie, 2100));
+  CHECK_FALSE(guard.Verify(peer, cookie, 3100));
+  CHECK_FALSE(guard.Verify(other, cookie, 100));
+  CHECK_FALSE(guard.Verify(peer, "short", 100));
+  CHECK_EQ(guard.stats().issued, std::uint64_t{1});
+  CHECK_EQ(guard.stats().verified, std::uint64_t{2});
+  CHECK_EQ(guard.stats().rejected, std::uint64_t{4});
+}
+
 }  // namespace

@@ -20,6 +20,26 @@
 
 namespace uvpp {
 
+/// 池内工作线程的角色标签：把 IO、计算后台、低优先级拨测/预取分到不同 loop 上，
+/// 避免一段 CPU/阻塞任务把主 IO loop 拖住。角色只是标签与选路约定，不改变 loop 本身。
+enum class LoopRole : std::uint8_t {
+  kIo = 0,         ///< 网络 IO / 定时器 / 主路径
+  kCompute = 1,    ///< CPU 计算、序列化、压缩
+  kAuxiliary = 2,  ///< 低优先级：拨测、预取、后台清理
+};
+
+inline const char* Name(LoopRole role) noexcept {
+  switch (role) {
+    case LoopRole::kIo:
+      return "io";
+    case LoopRole::kCompute:
+      return "compute";
+    case LoopRole::kAuxiliary:
+      return "auxiliary";
+  }
+  return "unknown";
+}
+
 /// N event loops, each on its own thread, addressed by index.
 ///
 /// Why this exists: a single `uv_loop_t` is single threaded, so the only way to
@@ -63,6 +83,22 @@ class UVPP_API LoopPool {
     /// Shorthand for `loop.metrics_idle_time = true`; set it if you intend to
     /// report `Metrics()` - otherwise idle time stays 0.
     bool metrics_idle_time = false;
+    /// 每个 worker 的角色标签。空 = 全部 `kIo`；非空时长度必须等于 `workers`
+    /// （`workers == 0` 解析为硬件线程数之后比较），否则创建失败 `UV_EINVAL`。
+    std::vector<LoopRole> roles;
+    /// 可选 CPU 亲和（Linux：`uv_thread_setaffinity`）。每个 worker 一个 CPU 号，
+    /// 空 = 默认绑定到 `worker index`；`-1` 表示该 worker 不绑定。
+    /// **失败只告警不报错**：容器/cgroup 或平台不支持时 `Start()` 仍返回 0，
+    /// 失败计入 `AffinityReport::failed` 与 `last_error`。
+    bool cpu_affinity = false;
+    std::vector<int> affinity_cpus;
+  };
+
+  struct AffinityReport {
+    bool requested = false;
+    std::size_t applied = 0;
+    std::size_t failed = 0;
+    int last_error = 0;
   };
 
   ~LoopPool();
@@ -105,6 +141,15 @@ class UVPP_API LoopPool {
   /// so N posts from one thread land on N different workers before repeating.
   Loop* Next() noexcept;
 
+  /// 角色标签：第 |index| 个 worker 的角色；越界返回 `kIo`。
+  LoopRole RoleOf(std::size_t index) const noexcept;
+  /// 第一个持有该角色的 worker；没有该角色返回 nullptr。无状态、线程安全。
+  Loop* ForRole(LoopRole role) const noexcept;
+  /// 该角色的 worker 数量。
+  std::size_t CountRole(LoopRole role) const noexcept;
+  /// 亲和执行结果快照（`Start()` 后异步生效，可轮询等待 applied+failed 达到请求数）。
+  AffinityReport Affinity() const noexcept;
+
   /// Index of the calling thread's worker, or size() when the caller is not a
   /// worker of this pool. The cheap way for a task to know where it runs (for
   /// sharded state, per-worker caches, or logging).
@@ -146,8 +191,12 @@ class UVPP_API LoopPool {
 
   std::vector<std::unique_ptr<LoopThread>> threads_;
   Options options_;
+  std::vector<LoopRole> roles_;
   int init_error_ = 0;
   bool started_ = false;
+  std::shared_ptr<std::atomic<std::size_t>> affinity_applied_;
+  std::shared_ptr<std::atomic<std::size_t>> affinity_failed_;
+  std::shared_ptr<std::atomic<int>> affinity_last_error_;
   std::atomic<std::size_t> cursor_{0};
 };
 
