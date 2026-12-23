@@ -96,6 +96,7 @@ int SetDontFragment(Udp& socket, bool enable) noexcept {
   return 0;
 #elif defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DO)
   // Linux：IP_PMTUDISC_DO 强制 DF；关闭时恢复内核默认 WANT。
+  (void)on;
   const int mode = enable ? IP_PMTUDISC_DO : IP_PMTUDISC_WANT;
   if (setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &mode, sizeof(mode)) != 0) {
     return UV_ENOTSUP;

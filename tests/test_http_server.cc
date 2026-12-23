@@ -345,10 +345,13 @@ UVPP_TEST(http_server, pool_limits_queues_prewarms_and_reuses) {
 
   // 预热 2 条连接后请求应直接复用，不新建传输连接。
   int warmed = -1;
-  UVPP_GO(thread.loop(), (([&]() -> Task<void> {
+  // Keep the coroutine lambda alive for the whole request: a temporary closure
+  // would be destroyed before the spawned frame runs.
+  auto warm_task = [&]() -> Task<void> {
     auto result = co_await pool->Prewarm(url, 2);
     warmed = result ? static_cast<int>(*result) : result.error();
-  })()));
+  };
+  UVPP_GO(thread.loop(), warm_task());
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return warmed != -1; }, 5s));
   CHECK_EQ(warmed, 2);
   CHECK_EQ(pool->IdleConnections(), std::size_t{2});

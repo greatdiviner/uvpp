@@ -4420,6 +4420,26 @@ DNS localhost、TLS 受信 CA + 主机名握手、HTTP 200/404、ICMP 能力不�
   offered/delivered/dropped/duplicated/corrupted/delayed/total_delay_ms，`Apply` 返回每份
   `Delivery{payload,corrupted,delay}`；不进入 `uvpp` 库或安装头。
 
+## 17.69 统一日志抽象与可选 Mars xlog 适配（v3.61.0）
+
+**log::Logger / log::Sink**（`include/uvpp/log.h`）：
+
+- `Level` 为 `kTrace < kDebug < kInfo < kWarn < kError < kFatal`，`Record` 携带级别、单调/墙钟纳秒时间戳、
+  线程 id、tag 与消息；`Sink::Write(const Record&) noexcept` 是唯一后端接口，`Sink::Flush() noexcept`
+  默认空实现。`Logger` 用原子变量保存级别与 `std::shared_ptr<Sink>`（`SetSink` 原子替换并保留旧后端到
+  调用方释放），统计 `written/filtered/no_sink/failed` 全部原子累加；`Log` 无 try/catch（库禁用异常），
+  对空 Sink 或级别过滤只计数，不改变业务错误码。`Default()` 的默认 Sink 为空实现，方便核心代码零依赖接入；
+  `MemorySink` 提供线程安全记录保存、按级别统计与清空，测试与示例可直接替换默认后端。
+- `MarsXlog` 以 PIMPL 隔离 Mars 头文件，仅在 `UVPP_HAS_MARS_XLOG` 时包含 `mars/xlog/xlogger_interface.h`；
+  `Create(Options)` 映射 `XLogConfig`（目录/前缀、缓存目录、异步/同步、压缩级别、单文件大小、存活期、
+  控制台开关），用 `NewXloggerInstance(config, TLogLevel)` 获取分类，`Write` 填充 `XLoggerInfo`
+  （级别/时间/线程/文件 tag/函数/行）后调用 `XloggerWrite`；`Flush/Close` 分别调用 `Flush` 与
+  `ReleaseXloggerInstance`，析构自动关闭。关闭开关时整个类退化为返回 `UV_ENOTSUP` 的 stub，
+  `available()` 为 false。
+- 构建：`UVPP_LOG_MARS_XLOG` 默认 OFF；开启时 `find_path` 查找 `mars/xlog/xlogger_interface.h`，
+  `find_library` 查找 `UVPP_MARS_XLOG_LIBRARY` 或 `xlog/marsxlog`，缺失时配置期直接失败，避免静默漏链。
+  Mars xlog 本身跨 Windows/Linux/Android/iOS/macOS，适配层只用标准 C++ 与 Mars 公开 C 接口，不引入新依赖。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

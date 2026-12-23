@@ -160,8 +160,11 @@ UVPP_TEST(datagram, inflight_cap_drops_instead_of_queueing) {
       (void)client->SendTo(server.local, "slow");
     }
   });
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return server.server->dropped() >= 1; }, 5s));
+  // Every send is queued asynchronously: wait until all five reached the server
+  // (the dropped counter can flip after the second datagram arrives).
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return server.server->datagrams() >= 5; }, 5s));
   CHECK_EQ(server.server->datagrams(), 5u);
+  CHECK_TRUE(server.server->dropped() >= 1);
 
   thread.RunInLoopSync([&]() {
     server.server->Close();

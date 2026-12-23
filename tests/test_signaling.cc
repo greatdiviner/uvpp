@@ -1206,7 +1206,7 @@ UVPP_TEST(signaling, capabilities_negotiated_and_exposed) {
 
 
 Task<void> RekeyScenario(Server* server, std::shared_ptr<Client> client,
-                         std::uint32_t request_id, const std::string& marker,
+                         std::uint32_t request_id, std::string marker,
                          uvpp_test::Cell<int>* out) {
   auto rekeyed = co_await server->Rekey();
   if (!rekeyed) {

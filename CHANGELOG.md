@@ -1,3 +1,27 @@
+## 3.61.0
+
+### 统一日志抽象 `log::Logger` / `log::Sink` 与可选 Mars xlog 适配（`log.h`）
+
+- **日志抽象**：`log::Level{kTrace,kDebug,kInfo,kWarn,kError,kFatal}`、`Record{level,timestamp_ns,thread_id,tag,message}`；
+  抽象 `Sink::Write(const Record&) noexcept`。`Logger` 以原子级别与原子指针持有 Sink，`SetSink/SetLevel`
+  线程安全，`written/filtered/no_sink/failed` 计数；`Log/Trace/Debug/Info/Warn/Error/Fatal` 写失败只计数、
+  不抛异常、不改变业务错误码。`Default()` 返回进程默认 Logger，`log::Info/Warn/...` 便捷函数路由到它；
+  内置 `MemorySink` 便于测试与示例，外部业务可注入任意自定义 `log::Sink` 替换后端而调用点不变。
+- **Mars xlog 可选组件**：`log::MarsXlog` 实现 `log::Sink`（PIMPL，`Create(Options)` 返回 `Result`），
+  选项含目录/前缀、异步/同步、压缩级别、单文件大小、存活期、控制台开关；通过 Mars 的
+  `NewXloggerInstance/XloggerWrite/Flush/ReleaseXloggerInstance`、`XLogConfig`、`XLoggerInfo`
+  复用其 mmap 环形缓冲、压缩与崩溃保日志能力。仅 `-DUVPP_LOG_MARS_XLOG=ON`（默认 OFF）时编译适配分支并
+  按 `UVPP_MARS_XLOG_ROOT`/`UVPP_MARS_XLOG_LIBRARY` 查找头与 `xlog/marsxlog` 库；关闭时 `MarsXlog::available()`
+  为 false、`Create` 返回 `UV_ENOTSUP`、`Write` 返回 `UV_ENOTSUP`，核心零新增依赖、二进制无 Mars 符号。
+- **测试与示例**：新增 `log.levels_filter_and_stats`、
+  `log.custom_sink_replaces_backend_without_changing_call_sites`、
+  `log.default_logger_free_functions_route_to_sink`、
+  `log.mars_xlog_component_is_optional_and_off_by_default` 共 4 条；`examples/logging.cc`。
+  默认构型 700 / 84 组，QUIC 构型 721 / 85 组。
+- 顺带修复 `-O0` 构型暴露的问题：`src/path_mtu.cc` 中 Windows/BSD 分支的 `on` 在 Linux 构型下未使用的编译警告；
+  `tests/test_http_server.cc` 中临时 lambda 协程闭包提前析构、`tests/test_signaling.cc` 中协程按 `const std::string&`
+  引用临时字符串、`tests/test_datagram.cc` 异步发送尚未全部到达就断言计数这三处测试生命周期/同步问题。
+
 ## 3.60.0
 
 ### 跨节点 trace-id、loop 阻塞看门狗与测试专用故障注入（`trace.h` / `stall.h`）

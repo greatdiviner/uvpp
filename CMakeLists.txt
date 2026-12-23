@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.60.0
+  VERSION 3.61.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -127,6 +127,14 @@ option(UVPP_FILTER_CRYPTO
 option(UVPP_BUILD_SHARED
   "Build uvpp as a shared library with an explicit export surface (default: static)"
   OFF)
+
+option(UVPP_LOG_MARS_XLOG
+  "Build the optional log::MarsXlog adapter (requires Mars xlog headers + library)"
+  OFF)
+set(UVPP_MARS_XLOG_ROOT "" CACHE PATH
+    "Mars repository root (contains mars/xlog/xlogger_interface.h) when UVPP_LOG_MARS_XLOG=ON")
+set(UVPP_MARS_XLOG_LIBRARY "" CACHE FILEPATH
+    "Prebuilt Mars xlog library path when UVPP_LOG_MARS_XLOG=ON (auto-detected if empty)")
 
 set(UVPP_LIBUV_PROVIDER "auto" CACHE STRING
     "Where libuv comes from: auto | fetch | vendored | system")
@@ -294,6 +302,7 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/path_mtu.cc
   src/trace.cc
   src/stall.cc
+  src/log.cc
   src/quality.cc
   src/config.cc
   src/probe.cc
@@ -469,6 +478,33 @@ if(NOT UVPP_FILTER_ZLIB)
   set(UVPP_CONFIG_FIND_ZLIB "")
 endif()
 
+if(UVPP_LOG_MARS_XLOG)
+  if(UVPP_MARS_XLOG_ROOT STREQUAL "")
+    message(FATAL_ERROR "UVPP_LOG_MARS_XLOG=ON needs -DUVPP_MARS_XLOG_ROOT=<mars checkout root>")
+  endif()
+  find_path(UVPP_MARS_XLOG_INCLUDE_DIR
+    NAMES mars/xlog/xlogger_interface.h
+    HINTS "${UVPP_MARS_XLOG_ROOT}" NO_DEFAULT_PATH)
+  if(NOT UVPP_MARS_XLOG_INCLUDE_DIR)
+    message(FATAL_ERROR "UVPP_LOG_MARS_XLOG=ON: mars/xlog/xlogger_interface.h not found under ${UVPP_MARS_XLOG_ROOT}")
+  endif()
+  if(UVPP_MARS_XLOG_LIBRARY STREQUAL "")
+    find_library(UVPP_MARS_XLOG_LIBRARY_FOUND NAMES xlog marsxlog
+      HINTS "${UVPP_MARS_XLOG_ROOT}/lib" "${UVPP_MARS_XLOG_ROOT}/build"
+            "${UVPP_MARS_XLOG_ROOT}/mars/xlog")
+    if(NOT UVPP_MARS_XLOG_LIBRARY_FOUND)
+      message(FATAL_ERROR "UVPP_LOG_MARS_XLOG=ON: prebuilt xlog library not found; pass -DUVPP_MARS_XLOG_LIBRARY=<path>")
+    endif()
+    set(UVPP_MARS_XLOG_LIBRARY "${UVPP_MARS_XLOG_LIBRARY_FOUND}")
+  endif()
+  target_compile_definitions(uvpp PRIVATE UVPP_HAS_MARS_XLOG=1)
+  target_include_directories(uvpp PRIVATE
+    "${UVPP_MARS_XLOG_ROOT}"
+    "${UVPP_MARS_XLOG_ROOT}/mars/xlog"
+    "${UVPP_MARS_XLOG_ROOT}/mars/comm/xlogger")
+  target_link_libraries(uvpp PRIVATE "${UVPP_MARS_XLOG_LIBRARY}")
+endif()
+
 # C++23: std::coroutine is what uvpp::Task is built on, and std::expected /
 # std::move_only_function are used in the coroutine layer. Consumers inherit
 # this through the PUBLIC feature so their translation units agree with ours.
@@ -590,6 +626,7 @@ if(UVPP_BUILD_TESTS)
     tests/test_path_mtu.cc
     tests/test_trace_watchdog.cc
     tests/test_chaos.cc
+    tests/test_log.cc
     tests/test_loop_pool.cc
     tests/test_socket_options.cc
     tests/test_interface.cc
@@ -644,6 +681,9 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_QUIC)
     target_sources(uvpp_tests PRIVATE tests/test_quic.cc)
   endif()
+  if(UVPP_LOG_MARS_XLOG)
+    target_compile_definitions(uvpp_tests PRIVATE UVPP_HAS_MARS_XLOG=1)
+  endif()
   target_link_libraries(uvpp_tests PRIVATE uvpp)
   if(MSVC)
     target_compile_options(uvpp_tests PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
@@ -661,7 +701,7 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
                       tcp_echo udp_echo pipe_echo coro_echo coro_signal stream_echo
                       stream_backpressure service_shutdown dialer_happy_eyeballs
                       codec_framing filter_pipeline pool_server udp_multicast os_info process_info
-                      link_quality probe_diag router_fallback three_layers transport_namespaces config_rollout buffer_chain weighted_queue http_pool stun_probe nat_map trace_watchdog)
+                      link_quality probe_diag router_fallback three_layers transport_namespaces config_rollout buffer_chain weighted_queue http_pool stun_probe nat_map trace_watchdog logging)
   if(UVPP_DNS)
     list(APPEND _uvpp_examples dns_resolve)
   endif()
