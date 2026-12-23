@@ -23,7 +23,7 @@
 | 1 | 协程级联取消树 | **大部分已有**：`CancelSource::Derived(parent)` 就是 Go 的 `context.WithCancel`（子取消不影响父、可多层）；`TaskGroup::Cancel` 一次取消全组；`JoinHandle::Cancel`；`Deadline`；每个 `Stream::Read/Write/Drain` 都接 `CancelToken` | **采纳（补三处）** | 3.51 |
 | 2 | 连接熔断 + 坏连接自动剔除 | **无**：`quality.h` 只有 RTT/丢包/goodput 观测，没有任何熔断；`signaling` 的 `SetPeerPolicy` 是"人工阻断"，不是"自动降权" | **采纳** | 3.52 |
 | 3 | 分级内存池 + 引用计数链式 Buffer | **大部分已有**：`ByteBuffer` + `ByteBufferPool`（size class、每类上限、`Default()`、`Stream::SetWritePool`）、`WriteShared(shared_ptr<const ByteBuffer>)` 所有权交接、`WriteV` 合并成一次写 | **采纳但改规格** | 3.55 |
-| 4 | FD/句柄水位监控 + 资源审计 | **无**：`Loop::Metrics` 只有 `loop_count/events/events_waiting/idle_time_ns`，没有句柄数、fd 数、协程帧数 | **采纳（成本真实，见 §3.2）** | 3.51 |
+| 4 | FD/句柄水位监控 + 资源审计 | **无**：`Loop::Metrics` 只有 `loop_count/events/events_waiting/idle_time_ns`，没有句柄数、fd 数、协程帧数 | **采纳（成本真实，见 §3.2）**；四类桶/`Reserve`/告警已在 **v3.44.0** 随 `resource::Registry` 先落地并接进 `Handle`，3.51 补齐 fd 与连接的自动源头与巡检 | 3.51 |
 | 5 | 协议能力协商 + 优雅降级 | **部分**：`signaling` 有线格式版本协商（`kVersionUnsupported` 回 `error` 后关连接）、`tlv::` 的未知 tag 逐字节透传 | **采纳但改规格**：用 `tlv` 承载 caps，不新造位图协议 | 3.53 |
 | 6 | TLS 证书生命周期 | **部分**：`TlsContext::Create(TlsOptions)` 已含证书/私钥/`verify_peer`/SNI 名/ALPN；无热加载、无多证书、无过期预警 | **采纳但改规格**：轮换 = 换 context，不做 in-place reload | 3.54 |
 | 7 | 基础流量背压 | **大部分已有**：写侧 `SetWriteHighWatermark` + `Drain()`（水位触发的等待在一又四分之一处恢复）；读侧是 **pull 模型**（不 `co_await Read()` 就不读），接收缓冲天然有界 | **采纳但改规格**：不做通用"暂停接收"API，做协议级窗口 | 3.55 |

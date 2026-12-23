@@ -3591,6 +3591,134 @@ Range 请求。遇缺口、或后一片按当前分数会选到另一个源，�
 | `origin_fallback=false` 时宁可不派 | `origin_fallback_can_be_disabled` |
 | 注销源 → 在途片回队列，旧 token 无效 | `removing_a_source_requeues_its_inflight_keys` |
 
+## 17.52 资源水位、出片服务与多流复用：把"先记准"和"拦得早"分开
+
+v3.44 一次落地三件东西，它们共享同一个前提：**决策与计数必须在 IO 之外就能断言**。
+`resource::Registry` 不讲 IO，只认数字；`pcdn::Server` 不做 socket，只对一片做"能不能给"的判决；
+`p2p::Mux` 不碰 UDP，只把报文与流状态机对起来。三条都能在内存里的单测里逐条验。
+
+### 17.52.1 `resource::Registry`：计数求准，准入求早
+
+**为什么 `Handle` 无条件扣账、却不在构造前拦截。** 资源审计的第一性要求是"账是真的"：
+库里说活着 500 个句柄，就必须真是 500 个。所以 `Handle::Handle` 末尾 `Acquire(kHandle)`、
+`~Handle` 末尾 `Release(kHandle)`，没有任何条件分支——`resource.handle_count_is_conserved_across_create_and_destroy`
+用 2000 个 `Timer` 创建销毁后回到基线来证明这条守恒。反过来，构造前不拦，是因为
+`uv_xxx_init` 失败时没有"半成品"可回退，而在 `Handle` 基类里拦会让失败路径多出一个
+"对象构造了一半但析构不能被调"的坑。要拦在建资源**之前**，用 `Reserve(kind, tag)`：它先
+检查硬上限、成功就返回一个 move-only 的 `Slot`，`Slot` 析构即归还——准入与归还都是 RAII，
+不存在"忘了减"或"减两次"（`slot_move_does_not_double_release` 钉住 move 后源对象不再归还）。
+
+**告警只报一次，回落到半线以下才重新武装。** 水位在 `warn` 附近抖动时，每次加减都回调
+等于把告警通道自己打爆。所以"越过 `warn`"是一次沿事件，只有回落到 `warn/2` 以下才复位；
+回调在释放锁之后执行，避免用户在回调里再调 `Registry` 造成重入死锁
+（`warn_fires_once_and_rearms_only_below_half`）。
+
+**归属表有界，总数不受影响。** tag（通常是 peer id 或流 id）只为了"泄漏时知道是谁"，
+表满（默认 4096）之后新 tag 不记归属、但 `current` 照常加减；tag 计数归零就从表里删，
+不会因为长跑时出现过多少 peer 而把表撑成 peer 总数的函数（`tags_are_attributed_and_bounded`）。
+`Release` 对不存在的持有是无操作而不是下溢（`release_without_acquire_never_underflows`）——
+计数器下溢变成 `UINT64_MAX` 会把"闸门"永远打开，比漏记账更危险。
+
+四类桶（`kHandle`/`kFd`/`kCoroutine`/`kConnection`）沿用加固清单的划分，不给
+`pcdn::Server` 的在途请求另开第五类：一个在途请求就是一个正在服务它的协程帧，记在
+`kCoroutine` 里，`tag` 填 peer id。
+
+### 17.52.2 `pcdn::Server`：只从已封块出货，三道闸的顺序是算出来的
+
+**票据三查 + 一次性台账。** `TicketValidator` 只负责把票据串验成 `pcdn::Ticket`（具体签名
+算法留给 `signaling::TicketSigner`，`Server` 不需要知道是 HMAC 还是别的）。`Server` 自己
+再查三件事：`peer` 绑定、`bind_group` 时的 group 绑定、过期（单独计 `denied_expired`，因为它
+是"正常过期的旧票"而不是"假票"）。有 `id` 的票记进台账，第二次出现计 `replays`；台账有界
+（`max_ledger`，默认 65536，超了丢最老的）——一次性票据的账不可能无限涨，这是内存上界
+换"极老票可能被再利用"的取舍，窗口远大于票据本身的有效期时不是问题。空 `id` 的票不查
+重放：那类票的生命周期归验证器管。
+
+**配额在 `Begin` 扣，`Lease` 析构/`Release` 还。** `max_inflight_per_peer` 与
+`max_inflight_total` 先做便宜的内存判断（`UV_EBUSY`），过了才动 `Registry::Reserve`
+（到硬上限是 `UV_EMFILE`）。顺序不能反：否则被对端配额拒掉的请求也会去动一把全局锁。
+`Lease` 是 move-only 的 RAII，`Serve` 一步到位、`Begin`+`Read` 分两步时中途失败也归还；
+`peer_inflight_` 映射在计数归零时删键，不让表随见过多少 peer 增长。拒掉的请求**不留半条
+记录**（`global_inflight_cap_counts_every_peer` 断言被拒的 peer 在途数仍为 0）。
+
+**只服务 `kSealed`，错误分类跟着 `block::Store` 走。** 先 `Get(group)` 判状态，再 `Read`：
+半截块是 `UV_EAGAIN`（`not_ready`），不存在的块是 `UV_ENOENT`（`not_found`）——这样上层
+能把"等一会再来"和"换个源"分开做决定。`max_piece_bytes` 挡住异常大块（`UV_EFBIG`），
+防止一份坏索引把整块内存吃光。
+
+**三路限速是三个独立桶，整片放行。** `Limits` 里 `kUpload`/`kDownload`/`kOrigin` 各一个
+`throttle::Limiter`：用完一带不影响另一带（`three_routes_are_independent_budgets`）。
+`Route`（哪个方向的带宽）与 `throttle::Priority`（信令/实时/后台的档位）是两个维度，不能
+合并成一个枚举。`Lease::Read` 先 `NanosUntil` 问"这一整片现在能不能放"，能才 `TryTake`；
+不够就 `throttled` + `UV_EAGAIN`，**不**读了半片再卡住调用方。`Limits::Create` 三路是
+"全成或全不成"：某一路速率非法就整组失败，不留下"两路好的、一路坏的"半套对象。
+`Serve` 只碰 `kUpload`；另外两路由回源/下行侧各自取用。
+
+**命名避让。** v3.43 的 `Scheduler` 已经占了 `pcdn::Options` 与 `pcdn::Stats`，`Server` 的
+对应类型叫 `ServerOptions`/`ServerStats`，两个头文件才能同时被 `uvpp.h` 包含。
+
+### 17.52.3 `p2p::Mux`：一条 ICE 通路，多条流，窗口是信用制
+
+**奇偶 id 必须有角色，否则两端同时 `Open` 必撞号。** 最初写的约定是"本端开奇数、对端开
+偶数"，这在单边看能自洽、两边一跑就露馅：A 开 1、B 也开 1，彼此都会把对方的 `kOpen(1)`
+当成非法。修正为 `MuxOptions::role`（`Role::kClient` 开奇数、`Role::kServer` 开偶数），
+对端的 `kOpen` 必须是另一半奇偶；角色在建立通路时就定了（谁发起连接谁是 client），
+不需要额外握手。`Role` 只影响 id 分配与 `kOpen` 的奇偶校验，别的行为两端完全对称。
+
+**一报一帧，12 字节大端头。** `| type(1) | flags(1) | reserved(2) | stream(4) | length(4) |`。
+`length` 必须等于报文长度减头长；`flags`/`reserved` 现在必须为 0（留给未来）；`stream == 0`
+保留。任何一条不满足整条丢弃、返回 `UV_EPROTO`、`malformed++`——**不建流、不改状态**。
+`kOpen` 的 payload 是 u32 窗口，`kFin` 的 payload 必须为空（`Close` 曾误用 `EmitU32` 发了
+4 字节 0，对端判畸形导致"半关之后对方根本没见过 `kFin`"，被 `close_is_a_half_close_and_stream_is_reaped_when_done` 抓住）。
+
+**信用制窗口。** 发送方 `Write` 最多写对方宣布的 `send_window`，写满返回 0（"现在不行"，
+不是错误——调用方等 `kWindow`）。接收方 `Read` 把数据读走后累计 `pending_window`，攒够
+半个窗口才回一个 `kWindow(increment)`：逐片回的话一个 8 KB 窗口会被拆成 20 个控制帧
+（`window_credits_gate_the_sender_and_refill_on_read` 验证读 32 回 32、读 64 回 64）。
+对端的数据让本端缓冲超过本端窗口 = 违约：**只 `Reset` 这一条流**并记
+`window_violations`，同通路别的流照常跑（`a_window_violation_resets_only_that_stream`）。
+`kWindow` 的增量把 `send_window` 夹到 `2×window`，防止对端算错或恶意把额度补爆。
+
+**`kReset` 是唯一"立刻"的关流，`Close` 是半关。** `Close` 只置 `local_fin` 并发 `kFin`，
+之后本端写是 `UV_EPIPE`，但仍可 `Read` 对端后续数据；只有 `local_fin && remote_fin && 收件缓冲空`
+才回收并记 `streams_closed`。`Reset` 立即丢弃收发缓冲、通知对方、发 `TakeResets()` 事件。
+对端收到 `kReset` 后 `DropStream`；对端在一个本端已经没了的流上继续发非 Open 帧（帧在路上
+时本地刚关掉），本端回 `kReset(UV_ENOENT)` 并记 `unknown_stream`——静默忽略会让对端一直
+把窗口占着。`Reset` 不伤别的流、未知流回 `kReset`、半关可回写，三条各有用例
+（`reset_closes_one_stream_without_touching_the_other`、`data_for_an_unknown_stream_is_answered_with_reset`、
+`close_is_a_half_close_and_stream_is_reaped_when_done`）。
+
+**流数上限。** 本端 `Open` 到 `max_streams` 返 `UV_EMFILE`；对端开过来超过上限或待
+`Accept` 队列满，本端不建流、直接回 `kReset(UV_EMFILE)`，对方收到后那条流消失
+（`max_streams_caps_open_and_refuses_peer_opens`）。
+
+### 17.52.4 用例对照
+
+| 断言 | 用例 |
+| --- | --- |
+| 硬上限拒 `UV_EMFILE`；`Slot` 析构/`Release` 归还；别的类不受影响 | `resource.reserve_refuses_at_the_hard_limit_and_slot_releases` |
+| `Slot` move 不双释放 | `resource.slot_move_does_not_double_release` |
+| 越线告警一次；回落 `warn/2` 以下重武装 | `resource.warn_fires_once_and_rearms_only_below_half` |
+| tag 归属、归零即清、`max_tags` 有界但总数照常 | `resource.tags_are_attributed_and_bounded` |
+| 释放不下溢 | `resource.release_without_acquire_never_underflows` |
+| `Handle` 计数守恒（2000 句柄） | `resource.handle_count_is_conserved_across_create_and_destroy` |
+| 有效票据出封好的片 | `pcdn_server.serves_a_sealed_piece_with_a_valid_ticket` |
+| 缺票/坏票/错 peer/错 group/过期各自计数 | `pcdn_server.ticket_rejections_are_classified` |
+| 票据一次性与重放；空 id 不查 | `pcdn_server.a_ticket_is_redeemable_once` |
+| 半截块 `UV_EAGAIN`、缺块 `UV_ENOENT` | `pcdn_server.partial_blocks_are_not_ready_not_missing` |
+| 对端配额独立，释放后可再用 | `pcdn_server.per_peer_quota_is_independent_across_peers` |
+| 全局在途上限，拒了不留记录 | `pcdn_server.global_inflight_cap_counts_every_peer` |
+| `Registry` 名额拒绝 `UV_EMFILE` 与归还 | `pcdn_server.registry_refuses_when_the_coroutine_bucket_is_full` |
+| 三路限速独立；`Create` 全成或全不成 | `pcdn_server.three_routes_are_independent_budgets` |
+| 上行桶空 `throttled` 且不计 `served`；时间到再放行 | `pcdn_server.upload_limiter_defers_when_the_bucket_is_empty` |
+| 打开→写→Accept→读 | `p2p_mux.open_write_accept_read_roundtrip` |
+| 窗口满返回 0；读后 `kWindow` 补额 | `p2p_mux.window_credits_gate_the_sender_and_refill_on_read` |
+| 超窗只 Reset 那流 | `p2p_mux.a_window_violation_resets_only_that_stream` |
+| `Reset` 不伤别流、对方收到事件 | `p2p_mux.reset_closes_one_stream_without_touching_the_other` |
+| 半关可回写、读尽才回收 | `p2p_mux.close_is_a_half_close_and_stream_is_reaped_when_done` |
+| 未知流回 `kReset(UV_ENOENT)` | `p2p_mux.data_for_an_unknown_stream_is_answered_with_reset` |
+| 六种畸形报文 `UV_EPROTO` | `p2p_mux.malformed_datagrams_are_rejected_without_touching_state` |
+| `max_streams`：本端拒、对端开超被 `kReset` | `p2p_mux.max_streams_caps_open_and_refuses_peer_opens` |
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

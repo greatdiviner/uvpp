@@ -12,6 +12,7 @@
 #include <utility>
 
 #include <uvpp/loop.h>
+#include <uvpp/resource.h>
 
 namespace uvpp {
 
@@ -152,11 +153,14 @@ Handle::Handle(Loop* loop, HandleType type, HandleCore* core) noexcept : core_(c
   core->loop = loop;
   core->type = type;
   core->owner.store(this, std::memory_order_relaxed);
+  // 计数求准：真实存在的句柄必须被记上，超限与否不在这里管（准入在 resource::Reserve）。
+  resource::Registry::Global().Acquire(resource::Kind::kHandle);
 }
 
 Handle::~Handle() {
   Close();
   DetachCore();
+  resource::Registry::Global().Release(resource::Kind::kHandle);
 }
 
 void Handle::Close() {

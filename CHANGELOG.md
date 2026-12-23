@@ -1,3 +1,87 @@
+## 3.44.0
+
+### `uvpp/resource.h`：资源水位与准入——先记准，再拦早
+
+`resource::Registry` 管四类资源：`kHandle` / `kFd` / `kCoroutine` / `kConnection`。类目与
+`docs/PLAN-HARDENING.md` 的四类一致，不为 `pcdn::Server` 在途请求另开第五类。
+
+- **计数求准、准入求早**：`Handle` 基类在构造末尾 `Acquire(kHandle)`、析构末尾 `Release(kHandle)`
+  （`src/handle.cc` 一行对一行），所以"库里到底活着多少个句柄"永远是真的；构造前不拦，
+  因为句柄构造失败在这里没有可回退的半成品，拦在建资源之前由调用方 `Reserve` 做。
+- **`Reserve(kind, tag) -> Result<Slot>`** 是准入：到 `hard` 上限返回 `UV_EMFILE` 并记
+  `refusals`；`Slot` 只能 move，析构即 `Release`，不会双重归还、也不会下溢。
+- **告警不刷屏**：越过 `warn` 只回调一次，回落到 `warn/2` 以下才重新武装。回调在锁外执行。
+- **归属表有界**：`max_tags`（默认 4096）用完时新 tag 只计总数、不记归属，计数不受影响；
+  tag 计数归零即从表里删掉。
+
+### `uvpp/pcdn_server.h`：`pcdn::Server`——只从已封块出货
+
+`Server` 是 header-only 的判决层，IO 与网络留给上层：
+
+- **票据三查 + 一次性台账**：`TicketValidator` 只负责验出 `Ticket`（可接
+  `signaling::TicketSigner` 的验签结果）；服务器自己查 peer 绑定、`bind_group` 时的 group 绑定、
+  过期（`denied_expired`），再把有 id 的票据记进有界台账防重放（`replays`）。空 id 票据
+  不做一次性检查（让验证器决定生命周期）。
+- **配额在 `Begin` 扣、在 `Lease` 析构/`Release` 还**：`max_inflight_per_peer` 与
+  `max_inflight_total` 两道闸，先便宜的内存判断，再动 `Registry::Reserve(kCoroutine, peer)`。
+- **只服务 `kSealed`**：半截块是 `UV_EAGAIN`（`not_ready`），不存在的块是 `UV_ENOENT`
+  （`not_found`）——与 `block::Store` 的语义逐条对齐；`max_piece_bytes` 挡住异常大块
+  （`UV_EFBIG`）。
+- **三路独立限速**：`Limits` 内部是三个互不相干的 `throttle::Limiter`（`kUpload`/`kDownload`/
+  `kOrigin`），整片放行——先问 `NanosUntil`，额度够才 `TryTake`，不够就 `throttled` +
+  `UV_EAGAIN`，不会"读了一半卡住"。`Route` 与 `throttle::Priority` 是两个维度，不合并。
+- `ServerOptions`/`ServerStats` 带 `Server` 前缀：`pcdn::Options`/`pcdn::Stats` 已被
+  v3.43 的 `Scheduler` 占用，同名会让两个头文件不能同时被伞头包含。
+
+### `uvpp/p2p_mux.h`：`p2p::Mux`——一条 ICE 通路跑多条流
+
+12 字节大端头（type/flags/reserved/stream/length），一报一帧，五类帧：`kOpen`/`kData`/
+`kFin`/`kReset`/`kWindow`。**不做 IO**：`OnDatagram()` 吃收到报文，`NextOutbound()` 吐要发的。
+
+- **奇偶 id 靠 `Role` 分开**：`Role::kClient` 开奇数（1,3,5…）、`Role::kServer` 开偶数
+  （2,4,6…），对端只能开另一半；这样两条通路同时 `Open` 也不会撞号。角色在建立通路时
+  约定（谁发起连接谁是 client），不需要额外握手。
+- **信用制窗口**：`Write` 最多写对方宣布的额度，写满返回 0（不是错误）；`Read` 攒够
+  半个窗口才回一个 `kWindow`；对方数据超过本端窗口只 `Reset` 那一条流并记
+  `window_violations`，同通路别的流继续跑。`kWindow` 增量夹到 `2×window`，防止恶意补爆。
+- **`Close` 是半关**：只关写方向（`kFin` 的 payload 必须为空），对方还能回写；双方都关且
+  缓冲读尽才回收并记 `streams_closed`。`Reset` 立刻丢弃收发缓冲并通知对方。
+- **未知流的非 Open 帧回 `kReset(UV_ENOENT)`**：报文在路上时对端可能已经关了这条流，
+  静默忽略会让对方一直占着窗口。
+- **畸形报文**（短包、长度不符、flags/reserved 非 0、stream 0、奇偶错的 `kOpen`、空 payload
+  的 `kFin` 带字节……）整条丢弃返回 `UV_EPROTO` 并 `malformed++`，不建流、不改状态。
+
+### 用例（23 条新增）
+
+| 断言 | 用例 |
+| --- | --- |
+| `Reserve` 到硬上限拒 `UV_EMFILE`，`Slot` 析构/`Release` 归还，别的类不受影响 | `resource.reserve_refuses_at_the_hard_limit_and_slot_releases` |
+| `Slot` move 后不双释放 | `resource.slot_move_does_not_double_release` |
+| 越线只告警一次，回落到 `warn/2` 以下才重新武装 | `resource.warn_fires_once_and_rearms_only_below_half` |
+| tag 归属记账、归零即清、`max_tags` 有界但总数照常 | `resource.tags_are_attributed_and_bounded` |
+| 释放多于持有不下溢 | `resource.release_without_acquire_never_underflows` |
+| 2000 个 `Timer` 创建销毁后 `kHandle` 计数回到基线 | `resource.handle_count_is_conserved_across_create_and_destroy` |
+| 有效票据服务已封片，内容一致、台账 +1 | `pcdn_server.serves_a_sealed_piece_with_a_valid_ticket` |
+| 缺票/坏票/错 peer/错 group/过期分类计数 | `pcdn_server.ticket_rejections_are_classified` |
+| 同一张票第二次兑现即 `replays` | `pcdn_server.a_ticket_is_redeemable_once` |
+| 半截块 `UV_EAGAIN`（`not_ready`），缺块 `UV_ENOENT`（`not_found`） | `pcdn_server.partial_blocks_are_not_ready_not_missing` |
+| 对端配额互不影响，释放后可再用 | `pcdn_server.per_peer_quota_is_independent_across_peers` |
+| 全局在途上限，拒了不留半条记录 | `pcdn_server.global_inflight_cap_counts_every_peer` |
+| `Registry` 协程桶满返 `UV_EMFILE`，`Lease` 析构归还 | `pcdn_server.registry_refuses_when_the_coroutine_bucket_is_full` |
+| 三路限速互不挤占；整组创建失败不留半套 | `pcdn_server.three_routes_are_independent_budgets` |
+| 上行桶空时 `throttled`/`UV_EAGAIN` 且不计 `served`，时间到了再放行 | `pcdn_server.upload_limiter_defers_when_the_bucket_is_empty` |
+| 打开→写→Accept→读，数据一致 | `p2p_mux.open_write_accept_read_roundtrip` |
+| 窗口写满返回 0，读走后 `kWindow` 补额度 | `p2p_mux.window_credits_gate_the_sender_and_refill_on_read` |
+| 超窗只 Reset 那一条流，别的流照常 | `p2p_mux.a_window_violation_resets_only_that_stream` |
+| `Reset` 一条流不影响另一条，对方收到 resets 事件 | `p2p_mux.reset_closes_one_stream_without_touching_the_other` |
+| 半关后还能写回；双方都关且读尽才回收 | `p2p_mux.close_is_a_half_close_and_stream_is_reaped_when_done` |
+| 未知流的数据帧回 `kReset(UV_ENOENT)` | `p2p_mux.data_for_an_unknown_stream_is_answered_with_reset` |
+| 六种畸形报文一律 `UV_EPROTO` 且不建流 | `p2p_mux.malformed_datagrams_are_rejected_without_touching_state` |
+| 流数上限：本端 `Open` 拒 `UV_EMFILE`，对端开超被 `kReset` | `p2p_mux.max_streams_caps_open_and_refuses_peer_opens` |
+
+结果：600 用例 / 71 组全绿；ASan+UBSan+LeakSan 600/0/0；默认构型 546 全绿；34 个示例全部
+exit 0；安装后外部 consumer（`find_package(uvpp 3.44)`）报 `uvpp 3.44.0, protocol 1`。
+
 ## 3.43.0
 
 ### `uvpp/pcdn_scheduler.h`：取片调度——一片一个 owner，慢源不拖住整体
