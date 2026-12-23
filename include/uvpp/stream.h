@@ -132,6 +132,24 @@ class UVPP_API Stream {
     co_return co_await WriteV(std::span<const std::string_view>(parts, 1), std::move(token));
   }
 
+  /// Zero-copy write of a chained buffer view: each segment is handed to
+  /// `WriteShared()` in order while the chain keeps every owning buffer alive.
+  Task<Result<std::size_t>> WriteChain(const BufferChain& chain, CancelToken token = {}) {
+    std::size_t total = 0;
+    for (const auto& segment : chain.Segments()) {
+      const auto view = segment.View();
+      if (view.empty()) {
+        continue;
+      }
+      auto written = co_await WriteShared(segment.buffer, view, token);
+      if (!written) {
+        co_return Error(written.error());
+      }
+      total += *written;
+    }
+    co_return total;
+  }
+
   /// Bytes queued by `uv_write` that the kernel has not accepted yet. Growing
   /// without bound is the "peer is not reading" signal; the watermark acts on it.
   virtual std::size_t WriteQueueSize() const noexcept { return 0; }

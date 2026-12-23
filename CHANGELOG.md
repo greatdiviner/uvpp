@@ -1,3 +1,23 @@
+## 3.57.0
+
+### BufferChain 零拷贝链式缓冲、内存池水位与 PCDN 接收窗口背压（`buffer.h` / `p2p_mux.h`）
+
+- **`BufferChain`**：对引用计数 `ByteBuffer` 的零拷贝分段视图，保存每段 `(buffer, offset, length)`，
+  `Append`/切片追加共享所有权；`BuildIoVec()` 产出 libuv `uv_buf_t` 散列/聚合布局，`Views()` 产出
+  `WriteV` 连续视图，`Consume()` 游标推进不拷贝，`CopyTo()`/`Flatten()` 按需物化；`Stream::WriteChain()`
+  逐段 `WriteShared()` 保持零拷贝，与逐段写字节等价。
+- **池水位统计**：`ByteBufferPool::Stats` 新增 `in_use_buffers/in_use_bytes/peak_in_use_bytes/cached_bytes/
+  watermark_events/watermark_bytes`；`SetWatermark(high, low)`、`OverWatermark()`、`InUseBytes()`、
+  `InUseBuffers()`；活跃缓冲越过 high 升水位并记事件、回落到 low 才解除，`Trim()` 同步清空缓存字节账。
+- **PCDN 多流窗口背压**：`p2p::Mux` 新增 `PauseReceive(stream)` / `ResumeReceive(stream)` /
+  `ReceivePaused` / `PendingWindow`；暂停期间 `Read()` 消耗的数据记入待宣布额度但不发 `kWindow`，
+  对端发送额度耗尽时 `Write()` 返回 0 停止发片（上游降速）；恢复时一次聚合补发 `kWindow`。
+  统计新增 `window_updates_sent` / `window_updates_received`。
+- **测试与示例**：新增 `buffer.chain_views_slices_iovec_and_consume`、
+  `buffer.pool_watermark_tracks_live_bytes_and_clears_on_low`、`stream.write_chain_matches_segment_writes_byte_for_byte`、
+  `p2p_mux.receive_pause_withholds_window_updates_until_resumed` 共 4 条；`examples/buffer_chain.cc`。
+  默认构型 682 / 79 组，QUIC 构型 703 / 80 组。
+
 ## 3.56.0
 
 ### TLS 证书生命周期与信令密钥轮转（`tls.h` / `signaling.h`）

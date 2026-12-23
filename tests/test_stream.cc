@@ -111,6 +111,7 @@ class MemoryStream final : public Stream {
   void Close() noexcept override {}
 
   const std::string& written() const noexcept { return written_; }
+  void clear_written() noexcept { written_.clear(); }
 
  private:
   std::vector<std::string> chunks_;
@@ -948,4 +949,52 @@ UVPP_TEST(stream, read_fails_when_the_stream_closes_underneath_it) {
   listener.reset();
   thread.Stop();
   thread.Join();
+}
+
+
+Task<void> WriteChainReport(MemoryStream* stream, uvpp::ByteBufferPool* pool, std::string* chain_out,
+                            std::string* views_out, std::size_t* chain_total, std::size_t* views_total) {
+  auto a = pool->Acquire(16);
+  a->Append("header:");
+  auto b = pool->Acquire(16);
+  b->Append("payload-");
+  auto c = pool->Acquire(16);
+  c->Append("tail-ignored");
+  uvpp::BufferChain chain;
+  chain.Append(a);
+  chain.Append(b);
+  chain.Append(c, 0, 4);  // "tail"
+  auto written = co_await stream->WriteChain(chain);
+  if (written) {
+    *chain_total = *written;
+  }
+  *chain_out = stream->written();
+
+  // The same chain rendered through the contiguous-views path writes identical bytes.
+  stream->clear_written();
+  auto views = chain.Views();
+  auto via_views = co_await stream->WriteV(std::span<const std::string_view>(views), {});
+  if (via_views) {
+    *views_total = *via_views;
+  }
+  *views_out = stream->written();
+  co_return;
+}
+
+UVPP_TEST(stream, write_chain_matches_segment_writes_byte_for_byte) {
+  auto loop = Loop::Create();
+  CHECK_TRUE(loop != nullptr);
+  auto pool = uvpp::ByteBufferPool::Create(4);
+  MemoryStream stream({});
+  std::string chain_out;
+  std::string views_out;
+  std::size_t chain_total = 0;
+  std::size_t views_total = 0;
+  UVPP_GO(loop.get(), WriteChainReport(&stream, pool.get(), &chain_out, &views_out, &chain_total,
+                                       &views_total));
+  loop->RunUntilIdle();
+  CHECK_EQ(chain_total, std::string("header:payload-tail").size());
+  CHECK_EQ(views_total, chain_total);
+  CHECK_EQ(chain_out, std::string("header:payload-tail"));
+  CHECK_EQ(views_out, chain_out);
 }

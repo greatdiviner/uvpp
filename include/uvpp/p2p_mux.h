@@ -139,6 +139,8 @@ struct MuxStats {
   std::uint64_t streams_closed = 0;   ///< 正常关闭（双方 FIN）的流数
   std::uint64_t streams_reset = 0;    ///< 本端或对端 Reset 的流数
   std::uint64_t window_violations = 0;  ///< 对端超出本端窗口 → 本端 Reset 该流
+  std::uint64_t window_updates_sent = 0;  ///< 本端发出的 kWindow（自动补额 + ResumeReceive）
+  std::uint64_t window_updates_received = 0;  ///< 收到并接受的 kWindow
   std::uint64_t unknown_stream = 0;   ///< 收到未知流的非 Open 帧（已回 kReset）
   std::uint64_t malformed = 0;        ///< 头不对/长度不符/未知 type
 };
@@ -177,6 +179,15 @@ class Mux {
   /// 某流当前的接收缓冲字节数 / 剩余发送额度（观测与测试用）。
   std::size_t RecvBuffered(std::uint32_t stream) const noexcept;
   std::uint32_t SendWindow(std::uint32_t stream) const noexcept;
+
+  /// 暂停对某流自动补接收窗口（背压/上游降速）：之后 `Read()` 消耗的数据记入
+  /// 待宣布额度但不发 `kWindow`，对端发送额度耗尽后 `Write()` 返回 0 停发；
+  /// `ResumeReceive()` 一次性把累积额度补回去。流不存在返回 `UV_ENOENT`。
+  Result<void> PauseReceive(std::uint32_t stream);
+  Result<void> ResumeReceive(std::uint32_t stream);
+  bool ReceivePaused(std::uint32_t stream) const noexcept;
+  /// 已读走但尚未向对端宣布的额度（诊断用）。
+  std::uint32_t PendingWindow(std::uint32_t stream) const noexcept;
 
   // --- 读写 -----------------------------------------------------------------
 
@@ -217,6 +228,7 @@ class Mux {
     std::vector<std::byte> recv;
     std::size_t recv_head = 0;        ///< `recv` 里已读走的前缀（懒删除，避免 O(n) erase）
     std::uint32_t pending_window = 0; ///< 已读走、还没向对端宣布的字节数
+    bool receive_paused = false;      ///< 暂停补窗口（背压）
     bool reset = false;
   };
 
@@ -391,6 +403,40 @@ inline std::uint32_t Mux::SendWindow(std::uint32_t stream) const noexcept {
   return found == nullptr ? 0 : found->send_window;
 }
 
+inline Result<void> Mux::PauseReceive(std::uint32_t stream) {
+  Stream* found = Find(stream);
+  if (found == nullptr) {
+    return Error(UV_ENOENT);
+  }
+  found->receive_paused = true;
+  return Result<void>{};
+}
+
+inline Result<void> Mux::ResumeReceive(std::uint32_t stream) {
+  Stream* found = Find(stream);
+  if (found == nullptr) {
+    return Error(UV_ENOENT);
+  }
+  found->receive_paused = false;
+  if (found->pending_window > 0) {
+    const std::uint32_t increment = found->pending_window;
+    found->pending_window = 0;
+    EmitU32(FrameType::kWindow, stream, increment);
+    ++stats_.window_updates_sent;
+  }
+  return Result<void>{};
+}
+
+inline bool Mux::ReceivePaused(std::uint32_t stream) const noexcept {
+  const Stream* found = Find(stream);
+  return found == nullptr ? false : found->receive_paused;
+}
+
+inline std::uint32_t Mux::PendingWindow(std::uint32_t stream) const noexcept {
+  const Stream* found = Find(stream);
+  return found == nullptr ? 0 : found->pending_window;
+}
+
 inline Result<std::size_t> Mux::Write(std::uint32_t stream, std::span<const std::byte> data) {
   Stream* found = Find(stream);
   if (found == nullptr) {
@@ -428,10 +474,12 @@ inline Result<std::size_t> Mux::Read(std::uint32_t stream, std::span<std::byte> 
     }
     found->pending_window += static_cast<std::uint32_t>(take);
     // 攒够半个窗口才宣布：逐片回会让一个 8 KB 窗口被拆成 20 个控制帧。
-    if (found->pending_window >= options_.window / 2 && found->pending_window > 0) {
+    if (!found->receive_paused && found->pending_window >= options_.window / 2 &&
+        found->pending_window > 0) {
       const std::uint32_t increment = found->pending_window;
       found->pending_window = 0;
       EmitU32(FrameType::kWindow, stream, increment);
+      ++stats_.window_updates_sent;
     }
   }
   ReapIfDone(stream, *found);
@@ -513,6 +561,7 @@ inline void Mux::HandleWindow(std::uint32_t stream, std::span<const std::byte> p
     return;
   }
   const std::uint32_t increment = GetU32(payload.data());
+  ++stats_.window_updates_received;
   // 夹到 2×窗口：对端算错或恶意补爆额度时，本端缓冲仍然有界。
   const std::uint64_t cap = static_cast<std::uint64_t>(options_.window) * 2;
   const std::uint64_t sum = static_cast<std::uint64_t>(found->send_window) + increment;

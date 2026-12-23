@@ -4297,6 +4297,35 @@ DNS localhost、TLS 受信 CA + 主机名握手、HTTP 200/404、ICMP 能力不�
 - 可观测：`Session::key_id()` / `Client::key_id()` 暴露当前密钥编号；重连时客户端把 `key_id` 归零，
   以新握手对应的初始密钥重新开始nonce 序列。
 
+## 17.65 BufferChain、池水位与 PCDN 接收窗口背压（v3.57.0）
+
+**零拷贝链式缓冲**（`include/uvpp/buffer.h`）：
+
+- `BufferChain::Segment{buffer, offset, length}` 共享持有 `shared_ptr<const ByteBuffer>`，链本身只维护
+  段表与总字节数，`Append(buffer)` / `Append(buffer, offset, length)` / `Append(other)` 都不复制载荷。
+- 视图：`BuildIoVec()` 生成 `std::vector<uv_buf_t>`（指向仍存活的段内存，可直接喂 `uv_write`/`writev`）；
+  `Views()` 生成 `std::vector<std::string_view>` 供 `WriteV` 使用；`Consume(n)` 前向推进游标并可丢弃
+  已耗尽段，`CopyTo(span)` / `Flatten()` 只在需要连续内存时拷贝。
+- `Stream::WriteChain(chain, token)` 逐段调用 `WriteShared(segment.buffer, segment.View(), token)`，
+  因此库写路径依旧零拷贝且与逐段写字节等价（测试用 `MemoryStream` 对 `WriteChain` 与 `WriteV(Views())` 比对）。
+
+**内存池水位**（`ByteBufferPool`）：
+
+- `Stats` 记录活跃缓冲数与容量字节、峰值、缓存区字节（`cached_bytes`）、水位事件数；`Acquire` 从空闲表
+  复用或新建时增加活跃账，`Release` 归还时扣减活跃并累加缓存字节，超类上限/过大直接释放计 `dropped`。
+- `SetWatermark(high, low)`：`in_use_bytes >= high` 且此前未越线时置 `over_watermark_` 并递增
+  `watermark_events`；回落到 `low` 以下才复位，避免高水位附近抖动重复告警。`OverWatermark()` 可被
+  接收队列/业务轮询作为背压信号，`Trim()` 同步扣减 `cached_bytes`。
+
+**PCDN 多流窗口背压**（`p2p::Mux`）：
+
+- 已有信用制窗口（`kOpen` 携带窗口、`kData` 消耗发送额度、`Read()` 消耗一半窗口自动回 `kWindow`）
+  之外，新增显式暂停：`PauseReceive(stream)` 后 `Read()` 仍正常取数据，但已消耗额度只累积在
+  `pending_window` 不宣布；对端 `send_window` 耗尽后 `Write()` 返回 0（不是错误），即上游停止发片。
+- `ResumeReceive(stream)` 一次性补发聚合 `kWindow(pending_window)`，对端恢复发送；`ReceivePaused()` /
+  `PendingWindow()` 可观测。`window_updates_sent` / `window_updates_received` 计入 `MuxStats`，
+  未知流调用两个控制方法返回 `UV_ENOENT`。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

@@ -390,3 +390,74 @@ UVPP_TEST(p2p_mux, max_streams_caps_open_and_refuses_peer_opens) {
   CHECK_FALSE(b.HasPendingAccept());
   CHECK_TRUE(static_cast<bool>(c.TakeResets().size() == 1));
 }
+
+// ---------------------------------------------------------------------------
+// 窗口背压：暂停补额 → 对端发送额度耗尽停发 → 恢复后一次性 WindowUpdate
+// ---------------------------------------------------------------------------
+
+UVPP_TEST(p2p_mux, receive_pause_withholds_window_updates_until_resumed) {
+  p2p::MuxOptions opts;
+  opts.window = 8;  // 小窗口便于把额度打满
+  opts.max_datagram = 64;
+  opts.role = p2p::Role::kClient;
+  p2p::Mux sender(opts);
+  opts.role = p2p::Role::kServer;
+  p2p::Mux receiver(opts);
+  auto a = sender.Open();
+  CHECK_TRUE(static_cast<bool>(a));
+  Pump(sender, receiver);
+  auto accepted = receiver.Accept();
+  CHECK_TRUE(static_cast<bool>(accepted));
+  const std::uint32_t stream = *accepted;
+
+  const std::string first8 = "12345678";
+  auto w1 = sender.Write(stream, std::span<const std::byte>(
+                                     reinterpret_cast<const std::byte*>(first8.data()), first8.size()));
+  CHECK_TRUE(static_cast<bool>(w1));
+  CHECK_EQ(*w1, std::size_t{8});
+  Pump(sender, receiver);
+  CHECK_EQ(receiver.RecvBuffered(stream), std::size_t{8});
+  // No credit left at the sender: Write must accept 0 bytes (pause, not error).
+  const std::string more = "abcdefgh";
+  auto blocked = sender.Write(stream, std::span<const std::byte>(
+                                        reinterpret_cast<const std::byte*>(more.data()), more.size()));
+  CHECK_TRUE(static_cast<bool>(blocked));
+  CHECK_EQ(*blocked, std::size_t{0});
+  CHECK_EQ(sender.SendWindow(stream), std::uint32_t{0});
+
+  // Receiver reads everything while paused: credits accumulate but no kWindow
+  // is emitted, so the upstream stays throttled.
+  CHECK_TRUE(static_cast<bool>(receiver.PauseReceive(stream)));
+  CHECK_TRUE(receiver.ReceivePaused(stream));
+  std::byte sink[8];
+  auto r1 = receiver.Read(stream, sink);
+  CHECK_TRUE(static_cast<bool>(r1));
+  CHECK_EQ(*r1, std::size_t{8});
+  CHECK_EQ(receiver.PendingWindow(stream), std::uint32_t{8});
+  CHECK_FALSE(receiver.HasOutbound());
+  Pump(receiver, sender);
+  CHECK_EQ(sender.SendWindow(stream), std::uint32_t{0});
+  auto still_blocked = sender.Write(stream, std::span<const std::byte>(
+                                              reinterpret_cast<const std::byte*>(more.data()), more.size()));
+  CHECK_TRUE(static_cast<bool>(still_blocked));
+  CHECK_EQ(*still_blocked, std::size_t{0});
+
+  // Resume flushes one aggregate WindowUpdate; the sender can send again.
+  CHECK_TRUE(static_cast<bool>(receiver.ResumeReceive(stream)));
+  CHECK_FALSE(receiver.ReceivePaused(stream));
+  CHECK_EQ(receiver.PendingWindow(stream), std::uint32_t{0});
+  CHECK_TRUE(receiver.HasOutbound());
+  Pump(receiver, sender);
+  CHECK_EQ(sender.SendWindow(stream), std::uint32_t{8});
+  auto resumed = sender.Write(stream, std::span<const std::byte>(
+                                          reinterpret_cast<const std::byte*>(more.data()), more.size()));
+  CHECK_TRUE(static_cast<bool>(resumed));
+  CHECK_EQ(*resumed, std::size_t{8});
+  CHECK_EQ(receiver.stats().window_updates_sent, static_cast<std::uint64_t>(1));
+  CHECK_EQ(sender.stats().window_updates_received, static_cast<std::uint64_t>(1));
+
+  // Unknown stream and manual pause without a read are harmless error paths.
+  CHECK_EQ(receiver.PauseReceive(999).error(), UV_ENOENT);
+  CHECK_EQ(receiver.ResumeReceive(999).error(), UV_ENOENT);
+  CHECK_FALSE(receiver.ReceivePaused(999));
+}

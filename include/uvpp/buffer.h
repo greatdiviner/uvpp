@@ -6,6 +6,8 @@
 
 #include <uvpp/export.h>
 
+#include <uv.h>
+
 #include <cstddef>
 #include <memory>
 #include <mutex>
@@ -89,6 +91,12 @@ class UVPP_API ByteBufferPool : public std::enable_shared_from_this<ByteBufferPo
     std::size_t reused = 0;    ///< served from a free list
     std::size_t released = 0;  ///< returned to a free list
     std::size_t dropped = 0;   ///< deleted instead (bin full, too large, pool gone)
+    std::size_t in_use_buffers = 0;  ///< buffers currently held by callers
+    std::size_t in_use_bytes = 0;    ///< capacity of buffers currently held
+    std::size_t peak_in_use_bytes = 0;
+    std::size_t cached_bytes = 0;    ///< capacity parked in free lists
+    std::size_t watermark_events = 0;  ///< times live bytes crossed high watermark
+    std::size_t watermark_bytes = 0;   ///< configured high watermark (0 = disabled)
   };
 
   /// |max_per_class| caps how many buffers of one size class are kept; the rest
@@ -102,6 +110,13 @@ class UVPP_API ByteBufferPool : public std::enable_shared_from_this<ByteBufferPo
   std::shared_ptr<ByteBuffer> Acquire(std::size_t min_capacity);
 
   Stats Snapshot() const;
+  /// Configure memory watermark (bytes held by live buffers). Crossing `high`
+  /// increments `watermark_events` and raises `OverWatermark()`; falling back to
+  /// `low` clears it so a slow oscillation does not spam alerts.
+  void SetWatermark(std::size_t high_bytes, std::size_t low_bytes = 0);
+  bool OverWatermark() const noexcept;
+  std::size_t InUseBytes() const noexcept;
+  std::size_t InUseBuffers() const noexcept;
   /// Frees every pooled buffer (keep-alive traffic dropped after a burst).
   void Trim();
   std::size_t MaxPerClass() const noexcept { return max_per_class_; }
@@ -121,6 +136,60 @@ class UVPP_API ByteBufferPool : public std::enable_shared_from_this<ByteBufferPo
   mutable std::mutex mutex_;
   std::vector<std::unique_ptr<ByteBuffer>> free_[kClassCount];
   Stats stats_;
+  std::size_t watermark_high_ = 0;
+  std::size_t watermark_low_ = 0;
+  bool over_watermark_ = false;
+};
+
+/// A zero-copy chain view over reference-counted `ByteBuffer`s.
+///
+/// Segments keep the owning `shared_ptr<const ByteBuffer>` alive, so a chain can
+/// safely outlive the caller that filled the buffers. `BuildIoVec()` produces the
+/// scatter/gather layout for `writev`/`uv_write`; `Consume()` advances a cursor
+/// without touching payload bytes; `CopyTo()`/`Flatten()` materialise only when a
+/// caller truly needs contiguous memory.
+class UVPP_API BufferChain {
+ public:
+  struct Segment {
+    std::shared_ptr<const ByteBuffer> buffer;
+    std::size_t offset = 0;
+    std::size_t length = 0;
+
+    std::span<const char> Bytes() const noexcept;
+    std::string_view View() const noexcept;
+  };
+
+  BufferChain() = default;
+  explicit BufferChain(std::shared_ptr<const ByteBuffer> buffer);
+
+  void Append(std::shared_ptr<const ByteBuffer> buffer);
+  void Append(std::shared_ptr<const ByteBuffer> buffer, std::size_t offset, std::size_t length);
+  void Append(const BufferChain& other);
+
+  bool Empty() const noexcept { return Size() == 0; }
+  std::size_t Size() const noexcept { return size_; }
+  std::size_t SegmentCount() const noexcept { return segments_.size(); }
+  const std::vector<Segment>& Segments() const noexcept { return segments_; }
+
+  /// Scatter/gather view for libuv (`uv_buf_t` points into live segment memory).
+  std::vector<uv_buf_t> BuildIoVec() const;
+  /// Contiguous views over each segment (for `WriteV`-style APIs).
+  std::vector<std::string_view> Views() const;
+
+  /// Drops |bytes| from the front; segments fully consumed are released.
+  void Consume(std::size_t bytes) noexcept;
+  /// Copies up to out.size() bytes into |out|, advancing the chain? No: const.
+  /// Returns bytes written without consuming.
+  std::size_t CopyTo(std::span<char> out) const noexcept;
+  std::string Flatten() const;
+  void Clear() noexcept {
+    segments_.clear();
+    size_ = 0;
+  }
+
+ private:
+  std::vector<Segment> segments_;
+  std::size_t size_ = 0;
 };
 
 }  // namespace uvpp

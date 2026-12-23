@@ -15,6 +15,7 @@
 namespace {
 
 using uvpp::ByteBuffer;
+using uvpp::BufferChain;
 using uvpp::ByteBufferPool;
 
 bool AllZero(std::span<const char> bytes) {
@@ -106,4 +107,90 @@ UVPP_TEST(buffer, buffers_outlive_their_pool) {
   }
   CHECK_EQ(std::string(survivor->View()), std::string("still here"));
   survivor.reset();  // no pool left: plain delete
+}
+
+
+UVPP_TEST(buffer, chain_views_slices_iovec_and_consume) {
+  auto pool = ByteBufferPool::Create(4);
+  auto first = pool->Acquire(16);
+  first->Append("hello ");
+  auto second = pool->Acquire(16);
+  second->Append("brave new world");
+
+  BufferChain chain(first);
+  chain.Append(second, 6, 3);  // "new"
+  CHECK_EQ(chain.SegmentCount(), std::size_t{2});
+  CHECK_EQ(chain.Size(), std::size_t{9});  // "hello " + "new"
+  CHECK_EQ(chain.Flatten(), std::string("hello new"));
+
+  auto views = chain.Views();
+  CHECK_EQ(views.size(), std::size_t{2});
+  CHECK_EQ(views[0], std::string_view("hello "));
+  CHECK_EQ(views[1], std::string_view("new"));
+
+  auto iov = chain.BuildIoVec();
+  CHECK_EQ(iov.size(), std::size_t{2});
+  CHECK_EQ(std::string(iov[0].base, iov[0].len), std::string("hello "));
+  CHECK_EQ(std::string(iov[1].base, iov[1].len), std::string("new"));
+
+  char partial[5] = {};
+  CHECK_EQ(chain.CopyTo(partial), std::size_t{5});
+  CHECK_EQ(std::string(partial, 5), std::string("hello"));
+
+  // A second chain shares ownership of the same buffers.
+  BufferChain copy;
+  copy.Append(chain);
+  CHECK_EQ(copy.Size(), chain.Size());
+
+  chain.Consume(3);  // cuts into the first segment, keeps the second alive
+  CHECK_EQ(chain.Flatten(), std::string("lo new"));
+  CHECK_EQ(chain.SegmentCount(), std::size_t{2});
+  chain.Consume(10);  // drops everything left, clamps instead of wrapping
+  CHECK_TRUE(chain.Empty());
+  CHECK_EQ(chain.SegmentCount(), std::size_t{0});
+  CHECK_EQ(copy.Flatten(), std::string("hello new"));  // untouched
+
+  BufferChain empty;
+  CHECK_TRUE(empty.Empty());
+  CHECK_TRUE(empty.BuildIoVec().empty());
+}
+
+UVPP_TEST(buffer, pool_watermark_tracks_live_bytes_and_clears_on_low) {
+  auto pool = ByteBufferPool::Create(4);
+  pool->SetWatermark(2 * ByteBufferPool::ClassCapacity(0), ByteBufferPool::ClassCapacity(0));
+  CHECK_EQ(pool->Snapshot().watermark_bytes, std::size_t{2 * ByteBufferPool::ClassCapacity(0)});
+  CHECK_FALSE(pool->OverWatermark());
+  CHECK_EQ(pool->InUseBytes(), std::size_t{0});
+
+  auto one = pool->Acquire(64);
+  CHECK_EQ(pool->InUseBuffers(), std::size_t{1});
+  CHECK_EQ(pool->InUseBytes(), ByteBufferPool::ClassCapacity(0));
+  CHECK_FALSE(pool->OverWatermark());
+
+  auto two = pool->Acquire(64);
+  CHECK_TRUE(pool->OverWatermark());
+  CHECK_EQ(pool->Snapshot().watermark_events, std::size_t{1});
+  CHECK_EQ(pool->Snapshot().peak_in_use_bytes, std::size_t{2 * ByteBufferPool::ClassCapacity(0)});
+
+  // Still over the high mark: no repeated event without falling to low first.
+  auto three = pool->Acquire(64);
+  CHECK_EQ(pool->Snapshot().watermark_events, std::size_t{1});
+  two.reset();
+  CHECK_TRUE(pool->OverWatermark());  // 2 classes > low (1 class)
+  one.reset();
+  CHECK_FALSE(pool->OverWatermark());  // back at low
+  CHECK_EQ(pool->InUseBuffers(), std::size_t{1});
+
+  // Crossing high again raises a fresh event.
+  auto four = pool->Acquire(64);
+  CHECK_TRUE(pool->OverWatermark());
+  CHECK_EQ(pool->Snapshot().watermark_events, std::size_t{2});
+  three.reset();
+  four.reset();
+  CHECK_EQ(pool->InUseBytes(), std::size_t{0});
+  const auto stats = pool->Snapshot();
+  CHECK_EQ(stats.in_use_buffers, std::size_t{0});
+  CHECK_EQ(stats.cached_bytes, std::size_t{3 * ByteBufferPool::ClassCapacity(0)});
+  pool->Trim();
+  CHECK_EQ(pool->Snapshot().cached_bytes, std::size_t{0});
 }
