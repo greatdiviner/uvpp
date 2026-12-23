@@ -470,6 +470,10 @@ class UVPP_API Client {
   /// The socket for one address family, created on demand (nullptr before that).
   Udp* socket(int family) const;
 
+  /// 确保某个族的 socket 已经建好并返回它。给"自己要收发原始报文"的调用方用
+  /// （`turn::Client` 的 TURN 控制面就是这种：事务匹配要自己做，所以不能走 `Exchange`）。
+  Result<Udp*> EnsureSocket(int family);
+
   Loop* loop() const noexcept;
   const ClientOptions& options() const noexcept;
   void set_options(ClientOptions options) noexcept;

@@ -4,14 +4,18 @@
 
 #include <uvpp/turn.h>
 
+#include <uvpp/cancel.h>
 #include <uvpp/coro_io.h>
 #include <uvpp/error.h>
+#include <uvpp/go.h>
 #include <uvpp/task.h>
 #include <uvpp/udp.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
+#include <map>
 #include <utility>
 
 namespace uvpp {
@@ -153,7 +157,7 @@ Result<ChannelData> ParseChannelData(std::string_view datagram) {
 // Client
 // ---------------------------------------------------------------------------
 
-struct Client::Impl {
+struct Client::Impl : std::enable_shared_from_this<Impl> {
   Loop* loop = nullptr;
   Endpoint server;
   Options options;
@@ -161,6 +165,102 @@ struct Client::Impl {
   std::optional<Allocation> allocation;
   std::vector<std::pair<Endpoint, std::uint16_t>> channels;
   Stats stats;
+
+  /// 数据面收件箱：ChannelData 与 Data indication 解出来的应用数据。
+  std::shared_ptr<Channel<stun::RawDatagram>> inbox;
+  /// 等应答的控制面事务。泵按事务 id 投递，`Request` 自己负责登记/摘除。
+  std::map<stun::TransactionId, std::shared_ptr<Channel<stun::Message>>> waiting;
+
+  /// "泵"：唯一往 socket 上读原始报文的协程。有人等报文（控制面请求或数据面
+  /// `Receive`）时它才活着——没人等就不必占着 socket 读，也不会在客户端销毁后
+  /// 还留一个谁也不管的协程。`waiters` 只在 loop 线程上增减。
+  int waiters = 0;
+  bool pumping = false;
+  CancelSource pump_source;
+
+  void EnsurePump() {
+    ++waiters;
+    if (pumping) {
+      return;
+    }
+    pumping = true;
+    pump_source = CancelSource(loop);
+    UVPP_GO(loop, Pump(shared_from_this(), pump_source.Token()));
+  }
+
+  /// 最后一个等待者走了以后**不要立刻停泵**：连续的 `Receive`（中继读协程就是
+  /// 这样用的）否则每个报文都要重启一次协程。把停泵推到本 tick 末尾，这期间
+  /// 又有人来等就继续用同一个泵。
+  void DropPump() {
+    if (--waiters > 0) {
+      return;
+    }
+    std::shared_ptr<Impl> self = shared_from_this();
+    (void)loop->Post([self]() {
+      if (self->waiters == 0 && self->pumping) {
+        self->pumping = false;
+        self->pump_source.Cancel();
+      }
+    });
+  }
+
+  static Task<void> Pump(std::shared_ptr<Impl> impl, CancelToken token);
+
+  /// 一条入站报文按形状分派：控制面响应 → 对应事务；通道数据 / 数据指示 → 数据面。
+  /// 这就是"一边挂 Receive 一边发 Control 请求"不会互相抢包的原因。
+  void Dispatch(const stun::RawDatagram& datagram) {
+    const std::string_view bytes = datagram.payload;
+    if (bytes.size() >= kChannelDataHeaderSize) {
+      const std::uint16_t first = static_cast<std::uint16_t>(
+          (static_cast<std::uint8_t>(bytes[0]) << 8) | static_cast<std::uint8_t>(bytes[1]));
+      if (IsChannelNumber(first)) {
+        Result<ChannelData> parsed = ParseChannelData(bytes);
+        if (parsed) {
+          stun::RawDatagram out;
+          out.from = PeerFor(parsed->channel);
+          out.payload.assign(parsed->payload.data(), parsed->payload.size());
+          if (inbox) {
+            (void)inbox->TrySend(std::move(out));
+          }
+          return;
+        }
+      }
+    }
+    Result<stun::Message> message = stun::Message::Decode(bytes);
+    if (!message) {
+      return;  // 不是 STUN，也不是通道数据：扔掉
+    }
+    const std::uint16_t type = static_cast<std::uint16_t>(message->type());
+    const Class cls = ClassOf(type);
+    if (cls == Class::kSuccess || cls == Class::kError) {
+      // 先取一份 `shared_ptr` 再投递：`TrySend` 会就地唤醒等它的协程，那个协程
+      // 返回时会把本事务从 `waiting` 里摘掉——直接拿 map 里的对象投递等于在它
+      // 自己的成员函数里把它析构掉（use-after-free）。
+      std::shared_ptr<Channel<stun::Message>> target;
+      const auto entry = waiting.find(message->transaction());
+      if (entry != waiting.end()) {
+        target = entry->second;
+      }
+      if (target) {
+        (void)target->TrySend(std::move(*message));
+      }
+      return;  // 迟到的响应：没有事务在等它
+    }
+    if (cls != Class::kIndication || MethodOf(type) != Method::kData) {
+      return;
+    }
+    Result<Endpoint> peer = message->xor_address(stun::Attribute::kXorPeerAddress);
+    const std::optional<std::string_view> data = message->raw(stun::Attribute::kData);
+    if (!peer || !data) {
+      return;
+    }
+    stun::RawDatagram out;
+    out.from = *peer;
+    out.payload.assign(data->data(), data->size());
+    if (inbox) {
+      (void)inbox->TrySend(std::move(out));
+    }
+  }
 
   Result<std::string> Secret() const {
     if (options.username.empty()) {
@@ -190,8 +290,23 @@ struct Client::Impl {
   /// 发一个请求并吃掉应答；`authenticated` 的请求先签名，遇到 401/438 学一次挑战再重试。
   Task<Result<stun::Message>> Request(stun::Message request, bool authenticated,
                                       CancelToken token) {
+    // 事务登记在读协程的待办表里：响应由读协程按事务 id 投递，不再由请求自己去
+    // 抢原始报文——否则挂着的数据面读协程会把控制面响应吃掉。
+    auto self = shared_from_this();
+    EnsurePump();
+    auto pump_guard = MakeDefer([self]() { self->DropPump(); });
+    const stun::TransactionId transaction = request.transaction();
+    auto channel = std::make_shared<Channel<stun::Message>>(1);
+    waiting[transaction] = channel;
+    auto cleanup = MakeDefer([self, transaction]() { self->waiting.erase(transaction); });
+
     const bool can_authenticate = !options.username.empty();
+    const int family = server.family() == AF_INET6 ? AF_INET6 : AF_INET;
+    std::chrono::milliseconds wait = options.timeout;
+    stun::Message request_reply(static_cast<stun::MessageType>(0));
+    bool answered = false;
     for (int round = 0; round < 2; ++round) {
+      answered = false;
       // 没有 realm/nonce 时**不要**签名：第一轮就该匿名发出去，靠 401 把挑战学回来。
       // 这样调用方只需要给用户名和口令，不必预先知道服务器的 realm。
       const bool signable =
@@ -204,32 +319,50 @@ struct Client::Impl {
       } else if (authenticated && round > 0) {
         co_return Error(UV_EACCES);  // 挑战回来了却拼不出凭证：别再重试
       }
+      Result<Udp*> ensured = probe->EnsureSocket(family);
+      if (!ensured) {
+        co_return Error(ensured.error());
+      }
+      const int sent = (*ensured)->TrySend(server, request.Encode());
+      if (sent < 0) {
+        co_return Error(sent);
+      }
       ++stats.requests;
-      Result<stun::Reply> reply = co_await probe->Exchange(server, request, token);
-      if (!reply) {
-        co_return Error(reply.error());
+      Deadline deadline(loop, wait, token);
+      Result<stun::Message> message = co_await channel->Recv(deadline.Token());
+      if (message) {
+        request_reply = std::move(*message);
+        answered = true;
+      } else if (token.cancelled()) {
+        co_return Error(UV_ECANCELED);
+      } else if (!deadline.expired() && !IsError(message, UV_ECANCELED)) {
+        co_return Error(message.error());
+      }
+      if (!answered) {
+        wait = std::min<std::chrono::milliseconds>(wait * 2, std::chrono::milliseconds(3000));
+        continue;  // 这一轮等满了：重发
       }
       ++stats.responses;
 
-      const std::uint16_t type = static_cast<std::uint16_t>(reply->message.type());
+      const std::uint16_t type = static_cast<std::uint16_t>(request_reply.type());
       const Class cls = ClassOf(type);
       if (cls == Class::kSuccess) {
-        co_return std::move(reply->message);
+        co_return std::move(request_reply);
       }
       if (cls != Class::kError) {
         co_return Error(UV_EPROTO);
       }
 
       ++stats.errors;
-      const std::optional<int> code = ErrorCodeOf(reply->message);
+      const std::optional<int> code = ErrorCodeOf(request_reply);
       stats.last_error_code = code.value_or(0);
       const bool challenge = code && (*code == 401 || *code == 438);
       if (challenge) {
         ++stats.challenges;
         const std::optional<std::string_view> realm =
-            reply->message.raw(stun::Attribute::kRealm);
+            request_reply.raw(stun::Attribute::kRealm);
         const std::optional<std::string_view> nonce =
-            reply->message.raw(stun::Attribute::kNonce);
+            request_reply.raw(stun::Attribute::kNonce);
         if (realm) {
           options.realm.assign(realm->data(), realm->size());
         }
@@ -273,7 +406,7 @@ struct Client::Impl {
   void Remember(Allocation value) { allocation = std::move(value); }
 };
 
-Client::Client(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+Client::Client(std::shared_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 Client::~Client() = default;
 
@@ -294,11 +427,14 @@ Result<std::shared_ptr<Client>> Client::Create(Loop* loop, Endpoint server, Opti
   if (!probe) {
     return Error(probe.error());
   }
-  auto impl = std::make_unique<Impl>();
+  auto impl = std::make_shared<Impl>();
   impl->loop = loop;
   impl->server = server;
   impl->options = std::move(options);
   impl->probe = std::move(*probe);
+  // 数据面收件箱容量：够一段突发，又不至于把应用不读的报文堆到 OOM。
+  constexpr std::size_t kInboxCapacity = 64;
+  impl->inbox = std::make_shared<Channel<stun::RawDatagram>>(kInboxCapacity);
   return std::shared_ptr<Client>(new Client(std::move(impl)));
 }
 
@@ -441,33 +577,29 @@ Task<Result<void>> Client::BindChannel(std::uint16_t channel, const Endpoint& pe
   co_return Result<void>{};
 }
 
-Task<Result<void>> Client::Send(const Endpoint& peer, std::string_view payload,
-                                CancelToken token) {
+int Client::SendNow(const Endpoint& peer, std::string_view payload) {
   if (!peer.valid()) {
-    co_return Error(UV_EINVAL);
-  }
-  if (token.cancelled()) {
-    co_return Error(UV_ECANCELED);
+    return UV_EINVAL;
   }
   Udp* socket = impl_->probe->socket(peer.family() == AF_INET6 ? AF_INET6 : AF_INET);
   if (socket == nullptr) {
-    co_return Error(UV_ENOTCONN);  // 还没分配过：连 socket 都没有
+    return UV_ENOTCONN;  // 还没分配过：连 socket 都没有
   }
 
   const std::optional<std::uint16_t> channel = impl_->ChannelFor(peer);
   if (channel) {
     const int sent = socket->TrySend(impl_->server, EncodeChannelData(*channel, payload));
     if (sent < 0) {
-      co_return Error(sent);
+      return sent;
     }
     ++impl_->stats.channel_data;
-    co_return Result<void>{};
+    return 0;
   }
 
   stun::Message indication = NewMessage(Method::kSend, Class::kIndication);
   Result<std::string> value = stun::EncodeXorAddress(peer, indication.transaction());
   if (!value) {
-    co_return Error(value.error());
+    return value.error();
   }
   indication.SetRawAttribute(static_cast<std::uint16_t>(stun::Attribute::kXorPeerAddress),
                              std::move(*value));
@@ -475,57 +607,62 @@ Task<Result<void>> Client::Send(const Endpoint& peer, std::string_view payload,
                              std::string(payload));
   const int sent = socket->TrySend(impl_->server, indication.Encode());
   if (sent < 0) {
-    co_return Error(sent);
+    return sent;
   }
   ++impl_->stats.indications;
+  return 0;
+}
+
+Task<Result<void>> Client::Send(const Endpoint& peer, std::string_view payload,
+                                CancelToken token) {
+  if (token.cancelled()) {
+    co_return Error(UV_ECANCELED);
+  }
+  const int rc = SendNow(peer, payload);
+  if (rc != 0) {
+    co_return Error(rc);
+  }
   co_return Result<void>{};
 }
 
 Task<Result<stun::RawDatagram>> Client::Receive(CancelToken token) {
-  const int family = impl_->server.family() == AF_INET6 ? AF_INET6 : AF_INET;
+  std::shared_ptr<Impl> impl = impl_;
+  impl->EnsurePump();
+  auto pump_guard = MakeDefer([impl]() { impl->DropPump(); });
+  // 收件箱里可能已经有泵解好的数据；没有就等泵投递。
+  Result<stun::RawDatagram> ready = impl->inbox->TryRecv();
+  if (ready) {
+    co_return std::move(*ready);
+  }
+  if (!IsError(ready, UV_EAGAIN)) {
+    co_return Error(ready.error());
+  }
+  Result<stun::RawDatagram> datagram = co_await impl->inbox->Recv(token);
+  if (!datagram) {
+    co_return Error(datagram.error());
+  }
+  co_return std::move(*datagram);
+}
+
+Task<void> Client::Impl::Pump(std::shared_ptr<Impl> impl, CancelToken token) {
+  const int family = impl->server.family() == AF_INET6 ? AF_INET6 : AF_INET;
+  Result<Udp*> ensured = impl->probe->EnsureSocket(family);
+  if (!ensured) {
+    impl->pumping = false;
+    co_return;
+  }
   for (;;) {
-    Result<stun::RawDatagram> datagram = co_await impl_->probe->ReceiveRaw(family, token);
+    Result<stun::RawDatagram> datagram = co_await impl->probe->ReceiveRaw(family, token);
     if (!datagram) {
-      co_return Error(datagram.error());
-    }
-    const std::string_view bytes = datagram->payload;
-
-    // 通道数据：头 4 字节、通道号在 0x4000 以上，和 STUN 的类型字段不重叠。
-    if (bytes.size() >= kChannelDataHeaderSize) {
-      const std::uint16_t first = static_cast<std::uint16_t>(
-          (static_cast<std::uint8_t>(bytes[0]) << 8) | static_cast<std::uint8_t>(bytes[1]));
-      if (IsChannelNumber(first)) {
-        Result<ChannelData> parsed = ParseChannelData(bytes);
-        if (parsed) {
-          const Endpoint peer = impl_->PeerFor(parsed->channel);
-          stun::RawDatagram out;
-          out.from = peer;
-          out.payload.assign(parsed->payload.data(), parsed->payload.size());
-          co_return out;
-        }
+      // 取消是 `DropPump` 干的（它已经把 `pumping` 置假并停掉了本泵），这里不能
+      // 再动状态——可能已经有新泵接上了。其余错误（socket 没了）才需要复位，
+      // 让下一个等待者重新起泵。
+      if (!token.cancelled()) {
+        impl->pumping = false;
       }
+      co_return;
     }
-
-    Result<stun::Message> message = stun::Message::Decode(bytes);
-    if (!message) {
-      continue;  // 不是我们的东西，扔掉接着等
-    }
-    const Class cls = ClassOf(static_cast<std::uint16_t>(message->type()));
-    if (cls != Class::kIndication) {
-      continue;  // 迟到的控制面响应：不是在等数据的时候该处理的
-    }
-    if (MethodOf(static_cast<std::uint16_t>(message->type())) != Method::kData) {
-      continue;
-    }
-    Result<Endpoint> peer = message->xor_address(stun::Attribute::kXorPeerAddress);
-    const std::optional<std::string_view> data = message->raw(stun::Attribute::kData);
-    if (!peer || !data) {
-      continue;
-    }
-    stun::RawDatagram out;
-    out.from = *peer;
-    out.payload.assign(data->data(), data->size());
-    co_return out;
+    impl->Dispatch(*datagram);
   }
 }
 
@@ -586,6 +723,67 @@ Task<Result<ice::Candidate>> Allocator::AllocateRelay(CancelToken token) {
   candidate.priority = ice::CandidatePriority(ice::CandidateType::kRelay, 0, 1);
   candidate.foundation = ice::Foundation(candidate);
   co_return candidate;
+}
+
+// ---------------------------------------------------------------------------
+// Allocator 的数据面：permission 是 TURN 的前置条件，不是可选优化
+// ---------------------------------------------------------------------------
+
+bool Allocator::IsPermitted(const Endpoint& peer) const {
+  for (const Endpoint& entry : permitted_) {
+    if (entry == peer) {
+      return true;
+    }
+  }
+  return false;
+}
+
+Task<Result<void>> Allocator::SendViaRelay(const Endpoint& peer, std::string_view data,
+                                           CancelToken token) {
+  if (!client_) {
+    co_return Error(UV_EINVAL);
+  }
+  if (!client_->allocation()) {
+    co_return Error(UV_ENOTCONN);
+  }
+  if (!IsPermitted(peer)) {
+    auto permission = co_await client_->CreatePermission({peer}, token);
+    if (!permission) {
+      co_return Error(permission.error());
+    }
+    permitted_.push_back(peer);
+  }
+  const int rc = client_->SendNow(peer, data);
+  if (rc != 0) {
+    co_return Error(rc);
+  }
+  co_return Result<void>{};
+}
+
+int Allocator::TrySendViaRelay(const Endpoint& peer, std::string_view data) {
+  if (!client_ || !client_->allocation()) {
+    return UV_ENOTCONN;
+  }
+  if (!IsPermitted(peer)) {
+    // 同步路径不能等 CreatePermission：调用方（`Agent::Send()`）没有协程上下文。
+    // 正常流程里检查阶段已经建过 permission，走到这里说明调用方跳过了一次检查。
+    return UV_ENOTSUP;
+  }
+  return client_->SendNow(peer, data);
+}
+
+Task<Result<ice::Packet>> Allocator::ReceiveViaRelay(CancelToken token) {
+  if (!client_) {
+    co_return Error(UV_EINVAL);
+  }
+  auto datagram = co_await client_->Receive(token);
+  if (!datagram) {
+    co_return Error(datagram.error());
+  }
+  ice::Packet packet;
+  packet.from = datagram->from;
+  packet.data = std::move(datagram->payload);
+  co_return packet;
 }
 
 }  // namespace turn

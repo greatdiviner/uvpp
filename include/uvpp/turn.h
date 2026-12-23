@@ -154,10 +154,15 @@ class UVPP_API Client {
   /// indication 没有应答，所以这里只报告"交给内核"的结果，不代表对端收到了。
   Task<Result<void>> Send(const Endpoint& peer, std::string_view payload, CancelToken token = {});
 
+  /// 同步发送：通路已经就绪时用它（`ice::RelayAllocator::TrySendViaRelay` 就在这个
+  /// 形状上）。有通道走 ChannelData，否则发 Send indication——两者都不确认送达。
+  int SendNow(const Endpoint& peer, std::string_view payload);
+
   /// 收一条应用数据：ChannelData 与 Data indication 都会被解出来，`from` 是**对端**地址。
   ///
-  /// 与 `stun` 的控制请求共用一个收件箱：不要在等数据的同时发起请求（见
-  /// `stun::Client::ReceiveRaw` 的说明）。控制面来的响应会被跳过。
+  /// **控制面与数据面互不干扰**：入站报文由"谁在等谁读"——`Receive` 和请求方都
+  /// 会把原始报文读出来，按形状分派（事务响应交给登记的事务，通道数据/数据指示进
+  /// 数据队列），所以一边挂着 `Receive` 一边发 `CreatePermission` 不会互相抢包。
   Task<Result<stun::RawDatagram>> Receive(CancelToken token = {});
 
   const std::optional<Allocation>& allocation() const noexcept;
@@ -178,9 +183,9 @@ class UVPP_API Client {
 
  private:
   struct Impl;
-  explicit Client(std::unique_ptr<Impl> impl) noexcept;
+  explicit Client(std::shared_ptr<Impl> impl) noexcept;
 
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 };
 
 /// 把 `Client` 接成 ICE 的中继候选来源：`ice::Agent::GatherRelay(*allocator)`。
@@ -195,10 +200,23 @@ class UVPP_API Allocator : public ice::RelayAllocator {
   /// 不会给同一个五元组申请第二条（TURN 会以 437 拒绝）。
   Task<Result<ice::Candidate>> AllocateRelay(CancelToken token = {}) override;
 
+  /// 数据面。`SendViaRelay` 会先补 CreatePermission（TURN 没有 permission 就丢包），
+  /// 再发；`TrySendViaRelay` 只走已经 permitted 的对端（同步路径不能去等一个请求）。
+  Task<Result<void>> SendViaRelay(const Endpoint& peer, std::string_view data,
+                                  CancelToken token) override;
+  int TrySendViaRelay(const Endpoint& peer, std::string_view data) override;
+  Task<Result<ice::Packet>> ReceiveViaRelay(CancelToken token) override;
+
   const std::shared_ptr<Client>& client() const noexcept { return client_; }
+  /// 已经建立过 permission 的对端（TURN 的 permission 是有寿命的，这里只做缓存，
+  /// 过期后服务器回 403、下一次检查会重新申请）。
+  const std::vector<Endpoint>& permitted() const noexcept { return permitted_; }
 
  private:
+  bool IsPermitted(const Endpoint& peer) const;
+
   std::shared_ptr<Client> client_;
+  std::vector<Endpoint> permitted_;
 };
 
 }  // namespace turn

@@ -897,6 +897,21 @@ Task<Result<Reply>> Client::ExchangeRto(const Endpoint& to, const Message& reque
   }
 }
 
+Result<Udp*> Client::EnsureSocket(int family) {
+  if (family != AF_INET && family != AF_INET6) {
+    return Error(UV_EINVAL);
+  }
+  std::shared_ptr<Impl::Family>* slot = family == AF_INET6 ? &impl_->v6 : &impl_->v4;
+  if (!*slot) {
+    Result<std::shared_ptr<Impl::Family>> opened = impl_->Open(family);
+    if (!opened) {
+      return Error(opened.error());
+    }
+    *slot = std::move(*opened);
+  }
+  return (*slot)->socket.get();
+}
+
 Task<Result<Reply>> Client::Exchange(const Endpoint& to, const Message& request, CancelToken token) {
   if (!to.valid()) {
     co_return Error(UV_EINVAL);

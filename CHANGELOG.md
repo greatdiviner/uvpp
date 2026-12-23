@@ -1,3 +1,71 @@
+## 3.49.0
+
+### `uvpp/ice.h`：中继数据面接线、ICE-Lite、`Restart()`、每对失败预算
+
+3.48 只交出了 relay 候选——登记得到、却打不出去（检查从 host socket 发出，服务器一看源端口
+不对就丢）。v3.49 让中继真正成为一条可连通的数据面，同时补上长会话必需的 Lite、重协商与
+探测限速。
+
+- **检查必须从分配自己的五元组出去**：`DoTransaction` 多了一个 `local` 候选参数，
+  `local.type == kRelay` 时改走 `RelayAllocator::SendViaRelay(peer, wire, token)`
+  （内部先 `CreatePermission` 再 `Send indication`；`turn::Allocator` 缓存已授权的对端，
+  同一对端只申请一次权限），否则才是 `socket->SendTo`。`Stats::relay_checks` 单独计数。
+- **数据面同样按选中对走**：`Agent::Send` 在 `selected_pair.local.type == kRelay` 时
+  调 `RelayAllocator::TrySendViaRelay(peer, data)`（同步、返回 int），计 `relay_data_sent`。
+  入站方向由 `RelayReader` 协程循环 `ReceiveViaRelay` 拿回 `ice::Packet`，复用 `OnDatagram`
+  同一条分派（计数 `relay_data_received`）。
+- **分配器没有数据面就明说**：`RelayAllocator` 的三个新虚函数都有默认实现（`UV_ENOTSUP`）。
+  `BuildPairs` 只在 `relay == nullptr` 或数据面被标成不可用（发送遇 `UV_ENOTSUP`）时才跳过
+  relay 对并计 `relay_pairs_skipped`；能发就照常建对、照常检查，`relay_pairs_skipped == 0`。
+- **ICE-Lite（`Role::kLite`）**：只应答、不发检查、不提名，也不做角色冲突——受控方收到
+  `USE-CANDIDATE` 就认选中。`HandleRequest` 的提名分支从 `role == kControlled` 放宽为
+  `kControlled || kLite`。Lite 侧 `checks_sent == 0`、`requests_answered > 0`。
+- **`Restart()`**：同一 `Agent` 换一轮凭证（新 ufrag/password）、丢光已选对与失败计数、
+  **保留对端候选**、本地候选只留 relay 后重收集（拿不到 relay 分配就收集 host）。
+  没有对端凭证时返 `UV_EINVAL`（连对方是谁都不知道，重协商没有意义）。
+- **每对失败预算 + 全局检查速率**：`AgentOptions::max_pair_failures`（默认 2）——
+  同一对连续失败到这个数就从候选里剔除，`max_checks_per_second`（默认 50）把
+  相邻检查的间隔下限卡在 `max(ta, 1000/rate)`。NAT 上大量"死对"不会把检查风暴
+  拖成 O(N²) 的 UDP 洪流。
+
+### `uvpp/turn.h`：数据面接口 + 控制面/数据面统一分派
+
+- `Client::SendNow(peer, payload)` 是同步核心：有通道走 ChannelData、没通道发 Send
+  indication，返回 0 表示已交给内核；`Send()` 退化成"校验取消 + 调 `SendNow`"。
+  `Allocator::SendViaRelay` 就是"先 `IsPermitted`、没有就 `CreatePermission`，再 `SendNow`"，
+  `TrySendViaRelay` 在权限还没批下来时如实返回 `UV_ENOTSUP`（不偷偷阻塞）。
+- **控制面与数据面不再互相抢包**：TURN 响应、ChannelData、Data indication 走同一个五元组。
+  现在 `Client` 里有一个按需启动的"泵"（有请求或 `Receive` 在等时才读 socket）——
+  `Dispatch` 按报文形状分派：事务响应 → 登记的事务，通道数据/数据指示 → 数据收件箱。
+  所以一边挂着 `Receive` 一边发 `CreatePermission` 不会把对方的响应吃掉，这也是
+  `RelayReader` 能长期挂在 `ReceiveViaRelay` 上的前提。
+- 等待者计数归零时**不立刻停泵**：停泵动作推到本 tick 末尾（`Loop::Post`），连续 `Receive`
+  复用同一个泵；最后一个引用放掉后泵自己随 `Impl` 的 `shared_ptr` 消失，不留孤儿协程。
+- `stun::Client::EnsureSocket(family)`：给"自己要上 socket 收发"的调用方用（`turn::Client`
+  的请求重发就是这样做的）。
+
+### 两处踩过的坑（写进代码注释）
+
+- `Udp::TrySend` **成功时返回字节数（正数）**，失败才是负错误码。判 `!= 0` 会把每一次
+  成功发送都当成错误——假中继链路上的用例就是这么超时 20 秒的；所有数据面都判 `< 0`。
+- 投递响应会就地唤醒等它的协程，那个协程返回时会把事务从 `waiting` 里摘掉。分派时必须先
+  把 `shared_ptr<Channel>` 取出来再 `TrySend`，否则等于在对象自己的成员函数里把它析构掉
+  （ASan 报 heap-use-after-free，不报的时候就是段错误）。
+
+### 验证
+
+- 新增 `tests/test_ice_relay.cc` 5 条：两 Agent 经中继链路端到端双向收发（`chosen.local.type==kRelay`、
+  `relay_checks>0`、`checks_sent==relay_checks`、`relay_pairs_skipped==0`、`relay_data_sent==1`、
+  `relay_data_received==1`）；只实现 `AllocateRelay` 的分配器 → `relay_ready()` 变 false、
+  `Connect` 返 `UV_ENOENT`、`relay_pairs_skipped==1`；ICE-Lite 侧只应答不检查；`Restart()`
+  换凭证、保留远程候选、重收集本地且无远程凭证返 `UV_EINVAL`；死对预算（首次 `UV_ETIMEDOUT`，
+  二次仍超时但 `checks_sent` 不再增长）。
+- `tests/test_turn.cc` 第 6 条改写：`turn::Allocator` 喂 `GatherRelay` → `Connect` 超时但
+  服务器上 `permission_requests == 1`、`indications >= 1`、`relay_checks == indications`、
+  `relay_pairs_skipped == 0`、`relay_ready()`。
+- 断言基线：**647 用例 / 76 组**（默认构型 583），ASan 647/0/0，34 示例全绿，consumer 打印
+  `uvpp 3.49.0, protocol 1`。
+
 ## 3.48.0
 
 ### `uvpp/turn.h`：TURN 客户端（RFC 5766 控制面 + 通道数据面）

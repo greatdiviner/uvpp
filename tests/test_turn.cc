@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -435,6 +436,8 @@ UVPP_TEST(turn, send_without_a_channel_uses_the_indication) {
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return status.get() != -1; }, 10s));
   CHECK_EQ(status.get(), 0);
+  // 假服务器在 loop 线程上处理入站报文，`Send` 只保证交给了内核——先等它收到再断言。
+  CHECK_TRUE(uvpp_test::WaitFor([&] { return server.indications >= 1; }, 5s));
   CHECK_EQ(server.indications, 1);
   CHECK_EQ(server.channel_datagrams, 0);
   CHECK_EQ(client->stats().indications, static_cast<std::uint64_t>(1));
@@ -460,7 +463,8 @@ UVPP_TEST(turn, allocator_feeds_a_relay_candidate_to_ice) {
     uvpp::turn::Options options;
     options.username = kUser;
     options.password = kPassword;
-    options.timeout = 800ms;
+    options.timeout = 300ms;
+    options.attempts = 1;
     auto created = uvpp::turn::Client::Create(thread.loop(), server.address, options);
     if (created) client = *created;
     uvpp::ice::AgentOptions ice_options;
@@ -476,21 +480,22 @@ UVPP_TEST(turn, allocator_feeds_a_relay_candidate_to_ice) {
 
   uvpp_test::Cell<int> status{-1};
   uvpp_test::Guarded<uvpp::ice::Candidate> candidate;
+  // 分配器必须活在 agent 之后：`GatherRelay` 只存指针，数据面每次收发都回到它身上。
+  // 放进协程里会变成一个悬垂栈地址（这也是 `RelayAllocator` 文档里那条约束的由来）。
+  uvpp::turn::Allocator allocator(client);
   thread.RunInLoopSync([&]() {
-    UVPP_GO(thread.loop(), [](std::shared_ptr<uvpp::turn::Client> turn,
-                              uvpp::ice::Agent* ice_agent,
+    UVPP_GO(thread.loop(), [](uvpp::turn::Allocator* relay, uvpp::ice::Agent* ice_agent,
                               uvpp_test::Guarded<uvpp::ice::Candidate>* out,
                               uvpp_test::Cell<int>* result) -> Task<void> {
-      uvpp::turn::Allocator allocator(turn);
-      auto relayed = co_await allocator.AllocateRelay();
+      auto relayed = co_await relay->AllocateRelay();
       if (!relayed) {
         *result = relayed.error();
         co_return;
       }
       out->with([&](uvpp::ice::Candidate& slot) { slot = *relayed; });
-      auto added = co_await ice_agent->GatherRelay(allocator);
+      auto added = co_await ice_agent->GatherRelay(*relay);
       *result = added ? 0 : added.error();
-    }(client, agent.get(), &candidate, &status));
+    }(&allocator, agent.get(), &candidate, &status));
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return status.get() != -1; }, 10s));
   CHECK_EQ(status.get(), 0);
@@ -503,7 +508,7 @@ UVPP_TEST(turn, allocator_feeds_a_relay_candidate_to_ice) {
   CHECK_TRUE(relay.base.valid());
   CHECK_TRUE(!relay.foundation.empty());
 
-  // 收下一个 relay 候选；本版不会为它建 pair，但必须记账而不是静默失败。
+  // 收下一个 relay 候选，然后真的打一次：3.49 起中继是接通的数据面。
   CHECK_EQ(agent->local_candidates().size(), static_cast<std::size_t>(1));
   const auto added_remote = agent->AddRemoteCandidate(uvpp::ice::Candidate{
       uvpp::ice::CandidateType::kHost, Endpoint::LoopbackIpv4(9999), Endpoint(), Endpoint(), 1, 0,
@@ -518,8 +523,19 @@ UVPP_TEST(turn, allocator_feeds_a_relay_candidate_to_ice) {
     }(agent.get(), &connect_status));
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return connect_status.get() != -1; }, 10s));
-  CHECK_EQ(connect_status.get(), UV_ENOENT);  // 没有远程候选，没有可检查的对
-  CHECK_EQ(agent->stats().relay_pairs_skipped, static_cast<std::uint64_t>(1));
+  // 这里等的是"对端不回话"的超时，而不是"没有可检查的对"：检查真的从这条分配上
+  // 发出去了。服务器侧的两个计数就是证据——先 CreatePermission，再一条 Send indication。
+  CHECK_EQ(connect_status.get(), UV_ETIMEDOUT);
+  // 一个假 TURN 服务器不会把数据转给对端，所以这次检查注定超时；要看的是"检查
+  // 真的从分配上出去了"。每个事务都重发到 attempts 用尽，条数不固定——而且
+  // 服务器在 loop 线程上计数，等它至少收到一条再比，别和它抢时序。
+  CHECK_TRUE(uvpp_test::WaitFor([&] { return server.indications >= 1; }, 5s));
+  CHECK_TRUE(uvpp_test::WaitFor([&] { return server.permission_requests >= 1; }, 5s));
+  CHECK_EQ(server.permission_requests, 1);
+  CHECK_TRUE(agent->stats().relay_checks >= 1);
+  CHECK_EQ(agent->stats().relay_pairs_skipped, static_cast<std::uint64_t>(0));
+  CHECK_TRUE(server.indications <= static_cast<int>(agent->stats().relay_checks));
+  CHECK_TRUE(agent->relay_ready());
 
   StopFakeTurn(thread, &server);
   thread.RunInLoopSync([&]() { agent->Close(); });

@@ -28,10 +28,12 @@
 //   * No signaling: telling the peer your ufrag/password/candidates is
 //     `signaling::`'s job (§3 of docs/PLAN-SIGNALING.md). `Agent` gives you the
 //     candidate list and accepts theirs.
-//   * No TURN. A relay candidate needs a TURN allocation (`kRelay` exists so a
-//     future `turn::` can slot in, but nothing produces one).
-//   * No trickle-ICE state export, no ICE restart, no dual-stack in one agent:
-//     one `Agent` is one family, one component (the socket it owns).
+//   * No TURN *server*, and no TURN codec here: a relay candidate comes from a
+//     `RelayAllocator` (`turn::Allocator` is one). The agent owns the checks and
+//     the data path; the allocation owns the five-tuple they run on.
+//   * No trickle-ICE state export, no dual-stack in one agent: one `Agent` is one
+//     family, one component (the socket it owns). `Restart()` is a full restart
+//     (new credentials, re-gather), not an incremental one.
 //   * No SDP. Candidate attributes in SDP are a text format; `signaling::` carries
 //     them as opaque bytes and the application decides.
 //
@@ -80,7 +82,12 @@ UVPP_API const char* ToString(CandidateType type) noexcept;
 
 /// Which side of the check runs the nomination. RFC 8445: the controlling agent
 /// orders pairs and nominates; the controlled agent answers.
-enum class Role : std::uint8_t { kControlling = 0, kControlled = 1 };
+///
+/// `kLite`（RFC 8445 §2.5）是"只应答"的从属角色：永远不发检查、不做提名、
+/// 也不做角色冲突判定。它是给有公网地址的服务器用的——服务器不需要为自己探测通路，
+/// 只要能被客户端打到、并把 USE-CANDIDATE 认下来。`Connect()` 在 Lite 上等价于
+/// "等对端提名"。
+enum class Role : std::uint8_t { kControlling = 0, kControlled = 1, kLite = 2 };
 
 /// One candidate: an address, the base it came from, and its priority.
 ///
@@ -124,21 +131,41 @@ UVPP_API std::string Foundation(const Candidate& candidate);
 UVPP_API std::uint64_t PairPriority(Role local_role, std::uint32_t local_priority,
                                     std::uint32_t remote_priority) noexcept;
 
+/// One datagram that arrived on the selected pair.
+struct Packet {
+  Endpoint from;
+  std::string data;
+};
+
 /// 中继分配器：ICE 只需要"给我一个别人能连的地址"，不关心它是不是 TURN。
 ///
-/// 存在的理由是把 `ice.h` 与 `turn.h` 解耦：TURN 是实现，ICE 只认这一个虚函数。
+/// 存在的理由是把 `ice.h` 与 `turn.h` 解耦：TURN 是实现，ICE 只认这四个虚函数。
 /// `turn::Allocator` 是最直接的那个实现。
+///
+/// 后三个是**数据面**：relay 候选的连通性检查必须从分配自己的五元组上发出，
+/// 否则服务器看到的源地址与它分配的映射不一致，检查必然失败。只做"收集候选"的实现
+/// 可以沿用默认实现（一律 `UV_ENOTSUP`），此时 `Agent` 会把这些对明确跳过并计入
+/// `Stats::relay_pairs_skipped`，而不是让它们白等一轮超时。
+///
+/// 生命周期：分配器必须比 `Agent` 活得久（`Agent` 只存裸指针）。
 class UVPP_API RelayAllocator {
  public:
   virtual ~RelayAllocator();
   /// 申请一个中继地址。失败就把错误码往回传，ICE 不会伪造一个候选。
   virtual Task<Result<Candidate>> AllocateRelay(CancelToken token) = 0;
-};
 
-/// One datagram that arrived on the selected pair.
-struct Packet {
-  Endpoint from;
-  std::string data;
+  /// 从这条分配上发给 |peer|。实现负责按需建立 permission（TURN 的
+  /// CreatePermission / ChannelBind），否则服务器会直接丢掉这个包。
+  virtual Task<Result<void>> SendViaRelay(const Endpoint& peer, std::string_view data,
+                                          CancelToken token);
+
+  /// 同步版本：通路已经选定之后 `Agent::Send()` 走它（那里没有协程上下文）。
+  /// 只允许在 permission 已经建立好之后调用，否则实现应返回 `UV_ENOTSUP`。
+  virtual int TrySendViaRelay(const Endpoint& peer, std::string_view data);
+
+  /// 收一个数据报（来源地址 + 载荷）。`Agent` 起一个读取协程把结果喂回自己的
+  /// 分派逻辑，所以 STUN 应答与业务数据都从这里进来。
+  virtual Task<Result<Packet>> ReceiveViaRelay(CancelToken token);
 };
 
 /// The path that won: which local candidate, which remote address, and the role.
@@ -182,6 +209,14 @@ struct AgentOptions {
   /// Consent freshness interval (RFC 8445 §11 says 5s). Zero disables the loop.
   std::chrono::milliseconds consent_interval{5000};
 
+  /// 同一个 pair 最多被检查几轮。超过就记成"这条对已经被判死"，后续 `Connect()`
+  /// 不再为它花时间（RFC 8445 §6.1.4 的"失败的对不再重试"）。0 表示不限。
+  int max_pair_failures = 2;
+
+  /// 全局检查速率上限（每秒）。`ta` 只管相邻两包的间隔，管不住"一次 Connect 里
+  /// 几百个对"这种量；两者同时生效。0 表示不限。
+  int max_checks_per_second = 50;
+
   /// Depth of the data queue, in datagrams. A full queue drops the newest packet
   /// and counts it: blocking the read loop would stall the STUN checks that share
   /// the same socket.
@@ -205,8 +240,12 @@ struct Stats {
   std::uint64_t data_dropped = 0;
   std::uint64_t consent_checks = 0;
   std::uint64_t consent_failures = 0;
-  /// 本地是 relay 候选、本版还打不了的对数（收集可以，接线在下一版）。
+  /// 本地是 relay 候选、但分配器没有数据面能力而被跳过的对数。
+  /// 走通了中继的对不再计入这里，而是计入 `relay_checks` / `relay_data_sent`。
   std::uint64_t relay_pairs_skipped = 0;
+  std::uint64_t relay_checks = 0;      ///< 从分配上发出的检查报文
+  std::uint64_t relay_data_sent = 0;   ///< 从分配上发出的业务数据报
+  std::uint64_t relay_data_received = 0;
 };
 
 /// One ICE agent: a UDP socket, its candidates, and the session on top of them.
@@ -250,13 +289,16 @@ class UVPP_API Agent {
   Task<Result<std::size_t>> GatherReflexive(const std::vector<Endpoint>& servers,
                                             CancelToken token = {});
 
-  /// 通过一个中继分配器收一个 relay 候选（类型偏好 0，最低）。
+  /// 通过一个中继分配器收一个 relay 候选（类型偏好 0，最低），并把它的数据面接上：
+  /// 之后凡是"本地是 relay 候选"的对，检查报文都从分配上发出、应答也从分配上收回来，
+  /// 选定通路后的业务数据同样走它（`Send()` 同步、`Receive()` 照旧）。
   ///
-  /// 本版只做到**收集**：候选会被加进 `local_candidates()`，可以随信令/SDP 发出去。
-  /// 经过中继的连通性检查要走在分配器自己的五元组上，接线在下一版；
-  /// 在那之前 `BuildPairs` 会把"本地是 relay 候选"的对跳过并记
-  /// `Stats::relay_pairs_skipped`——不是让它悄悄失败。
+  /// 分配器只实现了 `AllocateRelay`（数据面一律 `UV_ENOTSUP`）时，这些对会被跳过并
+  /// 计入 `Stats::relay_pairs_skipped`——不是让它们悄悄失败。分配器必须比 agent 活得久。
   Task<Result<Candidate>> GatherRelay(RelayAllocator& allocator, CancelToken token = {});
+
+  /// 中继数据面是否可用（`GatherRelay` 之后、第一次真正收发之后才确定）。
+  bool relay_ready() const noexcept;
 
   const std::vector<Candidate>& local_candidates() const noexcept;
   Endpoint local_endpoint() const;
@@ -277,6 +319,13 @@ class UVPP_API Agent {
   /// nominates. `UV_ECANCELED` when |token| fires, `UV_ETIMEDOUT` when every pair
   /// failed, `UV_ENOENT` when there is nothing to check.
   Task<Result<SelectedPair>> Connect(CancelToken token = {});
+
+  /// ICE restart（RFC 8445 §9）：换一套本地凭证、重新收集本地候选，丢掉已选通路与
+  /// 失败计数；**对端候选保留**（对端的地址没变，变的只是我们这一侧的 ufrag/password
+  /// 与端口）。调用方必须把新的 `local_ufrag()`/`local_password()`/候选重新发出去。
+  /// 中继分配与它的候选保留（重新分配只会浪费一个配额）。Lite agent 也可以重启，
+  /// 意义只是换凭证。
+  Result<void> Restart();
 
   std::optional<SelectedPair> selected_pair() const;
   bool connected() const noexcept;

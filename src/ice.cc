@@ -352,6 +352,27 @@ std::uint32_t CandidatePriority(CandidateType type, std::uint32_t local_preferen
 
 RelayAllocator::~RelayAllocator() = default;
 
+// 数据面默认实现：只有"收集候选"能力的分配器什么都不用写。
+// 用 UV_ENOTSUP 而不是 UV_ENOENT，是因为调用方要能区分"这条路不存在"与"这个实现不支持它"。
+Task<Result<void>> RelayAllocator::SendViaRelay(const Endpoint& peer, std::string_view data,
+                                               CancelToken token) {
+  (void)peer;
+  (void)data;
+  (void)token;
+  co_return Error(UV_ENOTSUP);
+}
+
+int RelayAllocator::TrySendViaRelay(const Endpoint& peer, std::string_view data) {
+  (void)peer;
+  (void)data;
+  return UV_ENOTSUP;
+}
+
+Task<Result<Packet>> RelayAllocator::ReceiveViaRelay(CancelToken token) {
+  (void)token;
+  co_return Error(UV_ENOTSUP);
+}
+
 std::string Foundation(const Candidate& candidate) {
   // FNV-1a: tiny, deterministic, and good enough that collisions do not happen by
   // accident. The foundation only has to group candidates that would produce the
@@ -432,6 +453,17 @@ struct Agent::Impl : std::enable_shared_from_this<Impl> {
   /// `BuildPairs` 是 const，但跳过计数得累加，所以 mutable。
   mutable std::uint64_t relay_skipped = 0;
 
+  /// 中继分配器（裸指针：`GatherRelay` 的契约是"分配器必须比 agent 活得久"）。
+  RelayAllocator* relay = nullptr;
+  /// 中继数据面是否可用。拿到 UV_ENOTSUP 之前都当可用，否则第一次 BuildPairs
+  /// 就会把所有 relay 对判死——那正好是"实现其实支持、只是还没试过"的情况。
+  bool relay_data = true;
+  bool relay_reader_started = false;
+
+  /// 失败过的对：key = 本地 foundation + "|" + 对端 foundation，值 = 失败轮数。
+  /// RFC 8445 §6.1.4：判死的对不再重试，否则一次 Connect 会在同一条死路上耗光预算。
+  std::map<std::string, int> pair_failures;
+
   int Start();
   void OnDatagram(int status, const Endpoint& from, std::string_view data);
   void HandleStun(const Endpoint& from, std::string_view data);
@@ -456,12 +488,14 @@ struct Agent::Impl : std::enable_shared_from_this<Impl> {
   // The coroutine half. Static members rather than free functions because `Impl`
   // is a private nested type: friendship would have to be declared for every one
   // of them, and a helper that is only reachable from here belongs here.
-  static Task<Result<stun::Message>> DoTransaction(std::shared_ptr<Impl> impl, Endpoint to,
+  static Task<Result<stun::Message>> DoTransaction(std::shared_ptr<Impl> impl,
+                                                   const Candidate* local, Endpoint to,
                                                    std::string wire,
                                                    stun::TransactionId transaction,
                                                    std::string password, int attempts,
                                                    std::chrono::milliseconds rto,
                                                    CancelToken token);
+  static Task<void> RelayReader(std::shared_ptr<Impl> impl, CancelToken token);
   static Task<Result<SelectedPair>> ConnectControlling(std::shared_ptr<Impl> impl,
                                                        CancelToken token);
   static Task<Result<SelectedPair>> ConnectControlled(std::shared_ptr<Impl> impl,
@@ -520,6 +554,9 @@ void Agent::Impl::OnDatagram(int status, const Endpoint& from, std::string_view 
     auto sent = incoming->TrySend(Packet{from, std::string(data)});
     if (sent) {
       ++stats.data_received;
+      if (selected->local.type == CandidateType::kRelay) {
+        ++stats.relay_data_received;
+      }
     } else {
       ++stats.data_dropped;
     }
@@ -598,7 +635,10 @@ void Agent::Impl::HandleRequest(const Endpoint& from, const stun::Message& messa
 
   // The controlled agent learns the path from the nomination, not from its own
   // checks: a USE-CANDIDATE request is the peer saying "use this one".
-  if (role == Role::kControlled &&
+  // Lite 与 controlled 一样"只认提名"：它永远不发检查，通路是靠对端的 USE-CANDIDATE
+  // 学到的。少了这一条，Lite agent 会老实回答每一个检查、却永远选不出一条通路。
+  const bool answers_nomination = role == Role::kControlled || role == Role::kLite;
+  if (answers_nomination &&
       message.raw(static_cast<stun::Attribute>(kAttrUseCandidate)).has_value()) {
     Pair pair;
     pair.local = LocalCandidateFor(from);
@@ -679,9 +719,9 @@ void Agent::Impl::EnsureRemoteCandidate(const Endpoint& from, std::uint32_t prio
 std::vector<Pair> Agent::Impl::BuildPairs() const {
   std::vector<Pair> pairs;
   for (const Candidate& l : local) {
-    if (l.type == CandidateType::kRelay) {
-      // 中继候选只能从中继分配器自己的五元组上打——那是下一版的事。
-      // 这一版把它明确记账，而不是让每个 relay 对都白等一轮超时。
+    if (l.type == CandidateType::kRelay && (relay == nullptr || !relay_data)) {
+      // relay 候选只能从分配自己的五元组上打：没有分配器、或分配器没有数据面时，
+      // 明确记账跳过，而不是让每个 relay 对都白等一轮超时。
       ++relay_skipped;
       continue;
     }
@@ -767,7 +807,8 @@ stun::Message Agent::Impl::BuildCheck(const Candidate& local_candidate, bool use
   return message;
 }
 
-Task<Result<stun::Message>> Agent::Impl::DoTransaction(std::shared_ptr<Impl> impl, Endpoint to,
+Task<Result<stun::Message>> Agent::Impl::DoTransaction(std::shared_ptr<Impl> impl,
+                                                       const Candidate* local, Endpoint to,
                                                        std::string wire,
                                                        stun::TransactionId transaction,
                                                        std::string password, int attempts,
@@ -787,7 +828,21 @@ Task<Result<stun::Message>> Agent::Impl::DoTransaction(std::shared_ptr<Impl> imp
     if (token.cancelled()) {
       co_return Error(UV_ECANCELED);
     }
-    const int rc = impl->socket->SendTo(to, wire);
+    int rc = 0;
+    if (local != nullptr && local->type == CandidateType::kRelay) {
+      // 检查必须从分配自己的五元组上发出，否则服务器看到的源地址与它分配的映射
+      // 不一致，检查会静默失败（服务器直接丢包）。
+      if (impl->relay == nullptr) {
+        co_return Error(UV_ENOTSUP);
+      }
+      auto sent = co_await impl->relay->SendViaRelay(to, wire, token);
+      rc = sent ? 0 : sent.error();
+      if (rc == 0) {
+        ++impl->stats.relay_checks;
+      }
+    } else {
+      rc = impl->socket->SendTo(to, wire);
+    }
     if (rc != 0) {
       co_return Error(rc);
     }
@@ -818,13 +873,34 @@ Task<Result<SelectedPair>> Agent::Impl::ConnectControlling(std::shared_ptr<Impl>
     co_return Error(UV_ENOENT);
   }
 
+  // Two pacing limits, both needed: `ta` spaces two adjacent checks, the rate cap
+  // bounds a whole sweep. A list of a hundred pairs would otherwise be a burst.
+  std::chrono::milliseconds gap = impl->options.ta;
+  if (impl->options.max_checks_per_second > 0) {
+    const auto rate_gap = std::chrono::milliseconds(1000 / impl->options.max_checks_per_second);
+    if (rate_gap > gap) {
+      gap = rate_gap;
+    }
+  }
+
   for (const Pair& pair : pairs) {
     if (token.cancelled()) {
       co_return Error(UV_ECANCELED);
     }
+    // A pair that already failed `max_pair_failures` sweeps is dead: retrying it in
+    // every Connect() only spends the budget that a live pair needs.
+    const std::string key = pair.local.foundation + "|" + pair.remote.foundation;
+    if (impl->options.max_pair_failures > 0) {
+      const auto seen = impl->pair_failures.find(key);
+      if (seen != impl->pair_failures.end() &&
+          seen->second >= impl->options.max_pair_failures) {
+        continue;
+      }
+    }
+
     // Ta pacing: a candidate list must not turn into a burst that a NAT reads as
     // an attack (RFC 8445 §6.1.4).
-    co_await SleepFor(impl->options.ta, token);
+    co_await SleepFor(gap, token);
     if (token.cancelled()) {
       co_return Error(UV_ECANCELED);
     }
@@ -832,14 +908,21 @@ Task<Result<SelectedPair>> Agent::Impl::ConnectControlling(std::shared_ptr<Impl>
     stun::Message check = impl->BuildCheck(pair.local, false);
     const stun::TransactionId transaction = check.transaction();
     std::string wire = EncodeProtected(check, impl->options.remote_password, true);
-    auto reply = co_await DoTransaction(impl, pair.remote.address, wire, transaction,
+    auto reply = co_await DoTransaction(impl, &pair.local, pair.remote.address, wire, transaction,
                                        impl->options.remote_password, impl->options.attempts,
                                        impl->options.rto, token);
     if (!reply) {
       if (token.cancelled()) {
         co_return Error(UV_ECANCELED);
       }
+      if (reply.error() == UV_ENOTSUP && pair.local.type == CandidateType::kRelay) {
+        // 分配器没有数据面：把中继整个关掉并记账，剩下的 relay 对全部跳过。
+        ++impl->relay_skipped;
+        impl->relay_data = false;
+        continue;
+      }
       ++impl->stats.checks_failed;
+      ++impl->pair_failures[key];
       continue;
     }
     ++impl->stats.checks_succeeded;
@@ -857,14 +940,15 @@ Task<Result<SelectedPair>> Agent::Impl::ConnectControlling(std::shared_ptr<Impl>
       const stun::TransactionId nom_transaction = nomination.transaction();
       std::string nom_wire = EncodeProtected(nomination, impl->options.remote_password, true);
       auto nom_reply =
-          co_await DoTransaction(impl, pair.remote.address, nom_wire, nom_transaction,
-                                 impl->options.remote_password, impl->options.attempts,
-                                 impl->options.rto, token);
+          co_await DoTransaction(impl, &pair.local, pair.remote.address, nom_wire,
+                                 nom_transaction, impl->options.remote_password,
+                                 impl->options.attempts, impl->options.rto, token);
       if (!nom_reply) {
         if (token.cancelled()) {
           co_return Error(UV_ECANCELED);
         }
         ++impl->stats.checks_failed;
+        ++impl->pair_failures[key];
         continue;
       }
     }
@@ -908,8 +992,9 @@ Task<void> Agent::Impl::ConsentLoop(std::shared_ptr<Impl> impl, CancelToken toke
     stun::Message check = impl->BuildCheck(current.local, false);
     const stun::TransactionId transaction = check.transaction();
     std::string wire = EncodeProtected(check, impl->options.remote_password, true);
-    auto reply = co_await DoTransaction(impl, current.remote.address, wire, transaction,
-                                       impl->options.remote_password, 2, impl->options.rto, token);
+    auto reply = co_await DoTransaction(impl, &current.local, current.remote.address, wire,
+                                       transaction, impl->options.remote_password, 2,
+                                       impl->options.rto, token);
     if (token.cancelled() || impl->closed) {
       co_return;
     }
@@ -973,6 +1058,51 @@ Result<std::shared_ptr<Agent>> Agent::Create(Loop* loop, AgentOptions options) {
     return Error(rc);
   }
   return std::shared_ptr<Agent>(new Agent(std::move(impl)));
+}
+
+Result<void> Agent::Restart() {
+  if (impl_->closed) {
+    return Error(UV_EBADF);
+  }
+  if (impl_->options.remote_ufrag.empty()) {
+    // 没有对端凭证就没有"会话"可重启：调用方还没开始过一轮协商。
+    return Error(UV_EINVAL);
+  }
+
+  // 1. 停掉旧的 consent 循环（它握着旧通路的地址），换一条新的子上下文。
+  impl_->consent_source.Cancel();
+  impl_->consent_source = CancelSource::Derived(impl_->closed_source.Token(), impl_->loop);
+  impl_->consent_started = false;
+  impl_->consent_strikes = 0;
+
+  // 2. 丢掉已选通路。Disconnect() 关掉数据队列，下一轮 Select() 会重新开一个。
+  impl_->Disconnect();
+  impl_->selected.reset();
+  impl_->connected = false;
+
+  // 3. 换一套本地凭证。旧凭证下的检查必须全部作废——这正是 restart 的意义。
+  impl_->options.local_ufrag = RandomHex(4);
+  impl_->options.local_password = RandomHex(12);
+
+  // 4. 重新收集本地候选：host 全清，relay 候选**保留**（重新分配只会浪费一个配额，
+  //    而且中继地址与本地端口无关，restart 之后它照样能用）。
+  std::vector<Candidate> kept;
+  for (const Candidate& candidate : impl_->local) {
+    if (candidate.type == CandidateType::kRelay) {
+      kept.push_back(candidate);
+    }
+  }
+  impl_->local = std::move(kept);
+
+  // 5. 失败计数清零：对端可能换了地址，判死的对要重新给一次机会。
+  impl_->pair_failures.clear();
+
+  // 对端候选**保留**：restart 换的是我们这一侧的凭证与端口，对端的地址没有变。
+  const auto gathered = GatherHostCandidates();
+  if (!gathered) {
+    return Error(gathered.error());
+  }
+  return Result<void>{};
 }
 
 Loop* Agent::loop() const noexcept { return impl_->loop; }
@@ -1061,8 +1191,8 @@ Task<Result<std::size_t>> Agent::Impl::GatherReflexiveCandidates(std::shared_ptr
     // A public STUN server knows no credentials, so no MESSAGE-INTEGRITY; the
     // fingerprint still catches a truncated or misdirected reply.
     std::string wire = EncodeProtected(request, std::string_view(), false);
-    auto reply = co_await DoTransaction(impl, server, wire, transaction, std::string(), 2,
-                                       impl->options.rto, token);
+    auto reply = co_await DoTransaction(impl, nullptr, server, wire, transaction, std::string(),
+                                       2, impl->options.rto, token);
     if (!reply) {
       if (token.cancelled()) {
         co_return Error(UV_ECANCELED);
@@ -1149,7 +1279,47 @@ Task<Result<Candidate>> Agent::GatherRelay(RelayAllocator& allocator, CancelToke
   }
   Candidate stored = *candidate;
   impl->local.push_back(std::move(stored));
+
+  // 数据面接线：从这里开始，凡"本地是 relay 候选"的对都走分配器自己的五元组。
+  // 读取协程与 socket 的收包回调喂的是同一个分派函数，所以 STUN 应答、迟到应答、
+  // 业务数据三条路径只有一份逻辑。
+  impl->relay = &allocator;
+  if (!impl->relay_reader_started) {
+    impl->relay_reader_started = true;
+    UVPP_GO(impl->loop, Impl::RelayReader(impl, impl->closed_source.Token()));
+  }
   co_return *candidate;
+}
+
+Task<void> Agent::Impl::RelayReader(std::shared_ptr<Impl> impl, CancelToken token) {
+  while (!token.cancelled() && !impl->closed) {
+    if (impl->relay == nullptr) {
+      co_return;
+    }
+    auto packet = co_await impl->relay->ReceiveViaRelay(token);
+    if (!packet) {
+      if (packet.error() == UV_ENOTSUP) {
+        // 只有收集能力的分配器：把中继数据面整个关掉，让 BuildPairs 去记账。
+        impl->relay_data = false;
+        co_return;
+      }
+      if (token.cancelled() || impl->closed || packet.error() == UV_EOF ||
+          packet.error() == UV_ECANCELED) {
+        co_return;
+      }
+      // 一次读错误不等于这条路没了（收件箱瞬时忙）；歇一拍再试，避免空转。
+      co_await SleepFor(std::chrono::milliseconds(10), token);
+      continue;
+    }
+    if (impl->closed) {
+      co_return;
+    }
+    impl->OnDatagram(0, packet->from, packet->data);
+  }
+}
+
+bool Agent::relay_ready() const noexcept {
+  return impl_->relay != nullptr && impl_->relay_data;
 }
 
 const std::vector<Candidate>& Agent::local_candidates() const noexcept { return impl_->local; }
@@ -1237,7 +1407,21 @@ int Agent::Send(std::string_view data) {
   if (!impl_->connected || !impl_->selected.has_value()) {
     return UV_ENOTCONN;
   }
-  const int rc = impl_->socket->SendTo(impl_->selected->remote.address, data);
+  const SelectedPair& current = *impl_->selected;
+  if (current.local.type == CandidateType::kRelay) {
+    if (impl_->relay == nullptr) {
+      return UV_ENOTSUP;
+    }
+    // 通路选定后 permission 已经在检查阶段建立好，所以这里是同步发送
+    // （`Agent::Send()` 没有协程上下文，也不该为一个已经就绪的通路去等）。
+    const int relayed = impl_->relay->TrySendViaRelay(current.remote.address, data);
+    if (relayed == 0) {
+      ++impl_->stats.data_sent;
+      ++impl_->stats.relay_data_sent;
+    }
+    return relayed;
+  }
+  const int rc = impl_->socket->SendTo(current.remote.address, data);
   if (rc == 0) {
     ++impl_->stats.data_sent;
   }

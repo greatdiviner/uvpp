@@ -3962,6 +3962,101 @@ pair 的结局是"每一对都白等一轮超时再放弃"——把一个 5 秒�
 静默丢掉一半 pair 是最坏的做法：上层看到的只是"连不上"，而计数器一眼就能看出是"中继还没接线"。
 真正的接线（用分配的 socket 收发、permission 生命周期、让 relay pair 参与检查与提名）在 3.49。
 
+## 17.57 ICE 中继数据面、Lite、`Restart` 与检查预算：四个不显然的决定
+
+3.48 交出了 relay 候选却"打不出去"（§17.56.4）。3.49 把它接成一条真正能连通的数据面，
+顺带补上长会话要的三个能力：ICE-Lite、`Restart()`、每对失败预算与全局检查限速。
+
+### 17.57.1 检查从哪条五元组出去，决定它成不成
+
+中继候选的检查必须**从分配自己的那个五元组**发出去。用 host socket 发，服务器看到的源地址
+与它分配的映射对不上，直接静默丢包——没有错误码，没有回显，只有一轮又一轮的超时。
+所以 `DoTransaction` 多了一个 `local` 候选参数：`local.type == kRelay` 时走
+`RelayAllocator::SendViaRelay(peer, wire, token)`（`turn::Allocator` 的实现是"没权限就
+`CreatePermission`，然后 `Send indication`"），否则才是 `socket->SendTo`。
+
+五个调用点（控制方检查、受控方检查、consent、提名、重传）全都补了 `local`——少补一个，
+那条路径上的中继检查就会"看起来发出去了"，实际从错的端口出去。
+
+### 17.57.2 中继数据面是"有默认实现的接口"：没有数据面才算跳过
+
+`RelayAllocator` 新增的三个虚函数都有默认实现（`SendViaRelay` 返 `UV_ENOTSUP`、
+`TrySendViaRelay` 返 `UV_ENOTSUP`、`ReceiveViaRelay` 返 `UV_ENOTSUP`），所以：
+
+- **只实现了 `AllocateRelay` 的旧分配器照样能编译**。`BuildPairs` 先照常为 relay 建对；
+  检查在 `ConnectControlling` 里发送遇 `UV_ENOTSUP` 时，把 `relay_data` 置 false、记
+  `relay_pairs_skipped`、该对失败。之后的 pair 才从一开始就跳过。
+- **真实的 `turn::Allocator` 走的是另一条路**：权限申请成功 → 发 indication → 正常等应答。
+  `relay_pairs_skipped == 0`，`relay_checks == checks_sent`（relay 检查数全部来自中继）。
+- **收发数据面同理**：`Agent::Send` 在 `selected_pair.local.type == kRelay` 时走
+  `TrySendViaRelay`（同步、返回 int，计 `relay_data_sent`）；入站方向由 `RelayReader`
+  协程循环 `ReceiveViaRelay` 拿回 `ice::Packet`，塞进同一条 `OnDatagram` 分派（计
+  `relay_data_received`）。复用同一条分派意味着 STUN 检查与中继数据走的是同一套解析、
+  同一套去重与 consent——没有"那条路的数据不认识"的分叉。
+
+### 17.57.3 控制面与数据面共用一个五元组：按需启动的"泵" + 按形状分派
+
+TURN 的响应、ChannelData、Data indication 全从 `server` 这一个五元组回来。3.48 的
+`Receive()` 是"自己读原始报文、跳过控制响应"——一旦中继读协程长期挂在 `Receive()` 上，
+控制面的 `CreatePermission` 应答就会被它读走并当"迟到的响应"扔掉，于是权限申请永远等不到，
+`Send indication` 也就永远不会发。
+
+修法不是加锁、也不是"谁先读谁赢"，而是**只有一个读者，按形状分派**：
+
+- `Client::Impl` 里有一个按需启动的"泵"（`Pump` 协程）：有请求或 `Receive` 在等时它才活着；
+  `Dispatch` 按报文形状投递——事务响应 → `waiting[transaction]` 里的那个通道；
+  通道数据 / 数据指示 → 数据收件箱；都不是就扔掉。
+- **最后一个等待者走了不立刻停泵**：停泵动作 `Post` 到本 tick 末尾，连续的 `Receive`
+  （`RelayReader` 就是这样）复用同一个泵，不会每条报文重启一次协程。
+- 泵持有 `Impl` 的 `shared_ptr`，`Client` 由 `~Client` 释放最后一个引用后 `Impl` 随泵退出
+  一起消失——没有"客户端没了、协程还挂着"的孤儿。
+
+这条决定是被段错误逼出来的：第一版用一个常驻读协程 + 在 `~Client` 里就地 `Cancel()`，
+结果 `TrySend` 就地唤醒了等响应的协程，它一路返回把最后一个 `Client` 引用放掉，
+`~Client` 就跑在读协程自己的栈上。ASan 报的是 heap-use-after-free（`Loop::Post` 里读了
+已被释放的 `Loop`），不报的时候就是段错误。现在的形态没有"在回调里析构自己"的路径。
+
+### 17.57.4 `Restart()` 只换凭证：对端候选是对方的资产，不能丢
+
+`Restart()` 的语义是"同一条 ICE 会话重新协商"：
+
+- 换新的 `ufrag`/`password`（本地），停掉旧的 consent 与所有派生上下文；
+- **清掉已选对与每对失败计数**（旧的失败账不该让新的一轮继承）；
+- **保留远程候选**——它们是对方已经收集好、通过信令告诉我们的地址，丢了就要重新等一轮
+  信令；本地候选只留 relay 后重收集（中继分配还在，host 可能已经换了网卡）。
+- 没有远程凭证（`remote_ufrag` 为空）时返 `UV_EINVAL`：连对方是谁都不知道，重协商没有对象。
+
+`HandleRequest` 的提名分支从 `role == kControlled` 放宽为 `kControlled || kLite`——
+Lite 侧也认 `USE-CANDIDATE`。
+
+### 17.57.5 Lite 与预算：把"永远不该发生的事"变成计数器
+
+- **ICE-Lite（`Role::kLite`）**：只应答、不发检查、不提名、不做角色冲突。`checks_sent == 0`
+  而 `requests_answered > 0`，两侧 `Connect()` 都能成功——断言的就是"Lite 一个检查都没发"。
+- **每对失败预算**（`max_pair_failures`，默认 2）：同一对连续失败到这个数就不再检查。
+- **全局检查速率**（`max_checks_per_second`，默认 50）：相邻检查的间隔下限是
+  `max(ta, 1000/rate)`。NAT 上几十个死对不会变成 O(N²) 的 UDP 洪流。
+  两个旋钮都是 `AgentOptions` 字段，缺省值对局域网无感、对公网够用。
+
+| 用例（`tests/test_ice_relay.cc`） | 断言的是哪条决定 |
+| --- | --- |
+| 中继链路端到端 | `chosen.local.type == kRelay`、对端看到的是中继地址、`relay_checks > 0`、`checks_sent == relay_checks`、`relay_pairs_skipped == 0`、收发各计 1 |
+| 只有 `AllocateRelay` 的分配器 | `relay_ready()` 变假、`Connect` 返 `UV_ENOENT`、`relay_pairs_skipped == 1`、`checks_sent == 0` |
+| ICE-Lite | Lite 侧 `checks_sent == 0`、`requests_answered > 0`、两侧 Connect 均成功 |
+| `Restart()` | 凭证变了、`connected() == false`、远程候选保留、本地重收集；无远程凭证返 `UV_EINVAL` |
+| 死对预算 | 首次 `UV_ETIMEDOUT` 且 `checks_sent == 1`；第二次仍超时但 `checks_sent` 不再增长 |
+| `turn::Allocator` 喂给 `GatherRelay`（`test_turn.cc`） | `Connect` 超时但服务器上 `permission_requests == 1`、`indications >= 1`、`relay_pairs_skipped == 0`、`relay_ready()` |
+
+### 17.57.6 两条踩过的坑
+
+- **`Udp::TrySend` 成功时返回字节数（正数）**，失败才是负错误码。假中继链路判 `!= 0`，
+  于是每一次成功发送都变成了"错误"——用例整整超时 20 秒才暴露。所有数据面都判 `< 0`。
+- **分派时先取 `shared_ptr` 再 `TrySend`**：`TrySend` 会就地唤醒等它的协程，那个协程返回
+  时会把事务从 `waiting` 里摘掉。直接拿 map 里的对象投递，等于在对象自己的成员函数里把它
+  析构掉。
+- 用例侧：假服务器在 loop 线程上计数，`Send` 只保证交给了内核——断言服务器计数前先
+  `WaitFor`，否则在 ASan 下必现"1 != 1"（比较读到 0、打印读到 1）。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
