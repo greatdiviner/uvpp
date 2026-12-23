@@ -1,0 +1,202 @@
+[
+{
+"workload": "bulk",
+"stack": "tquic",
+"mode": "enc",
+"scenario": "clean",
+"rep": 0,
+"elapsed": 0.399,
+"proxy": {
+"c2s_rx": 113,
+"c2s_drop": 0,
+"c2s_tx": 113,
+"s2c_rx": 2972,
+"s2c_drop": 0,
+"s2c_tx": 2972
+},
+"res": {
+"xfer_ms": 156.558,
+"total_ms": 200.257721,
+"mbps": 214.32588561427713,
+"bytes": 4194304,
+"recv_pkts": 2973,
+"sent_pkts": 114,
+"lost_pkts": 0
+}
+},
+{
+"workload": "bulk",
+"stack": "tquic",
+"mode": "enc",
+"scenario": "clean",
+"rep": 1,
+"elapsed": 0.347,
+"proxy": {
+"c2s_rx": 165,
+"c2s_drop": 0,
+"c2s_tx": 165,
+"s2c_rx": 3026,
+"s2c_drop": 0,
+"s2c_tx": 3026
+},
+"res": {
+"xfer_ms": 186.034,
+"total_ms": 202.322538,
+"mbps": 180.36720169431393,
+"bytes": 4194304,
+"recv_pkts": 3013,
+"sent_pkts": 166,
+"lost_pkts": 0
+}
+},
+{
+"workload": "bulk",
+"stack": "tquic",
+"mode": "enc",
+"scenario": "clean",
+"rep": 2,
+"elapsed": 0.223,
+"proxy": {
+"c2s_rx": 113,
+"c2s_drop": 0,
+"c2s_tx": 113,
+"s2c_rx": 2992,
+"s2c_drop": 0,
+"s2c_tx": 2992
+},
+"res": {
+"xfer_ms": 135.915,
+"total_ms": 150.888369,
+"mbps": 246.8780634955671,
+"bytes": 4194304,
+"recv_pkts": 2968,
+"sent_pkts": 114,
+"lost_pkts": 0
+}
+},
+{
+"workload": "bulk",
+"stack": "tquic",
+"mode": "enc",
+"scenario": "rtt20",
+"rep": 0,
+"elapsed": 11.126,
+"proxy": {
+"c2s_rx": 1296,
+"c2s_drop": 0,
+"c2s_tx": 1296,
+"s2c_rx": 3309,
+"s2c_drop": 0,
+"s2c_tx": 3309
+},
+"res": {
+"xfer_ms": 10927.3,
+"total_ms": 10966.308283,
+"mbps": 3.070697427543858,
+"bytes": 4194304,
+"recv_pkts": 3309,
+"sent_pkts": 1297,
+"lost_pkts": 0
+}
+},
+{
+"workload": "bulk",
+"stack": "tquic",
+"mode": "enc",
+"scenario": "rtt20",
+"rep": 1,
+"elapsed": 11.06,
+"proxy": {
+"c2s_rx": 1264,
+"c2s_drop": 0,
+"c2s_tx": 1264,
+"s2c_rx": 3401,
+"s2c_drop": 0,
+"s2c_tx": 3401
+},
+"res": {
+"xfer_ms": 10894.772,
+"total_ms": 10930.432071000001,
+"mbps": 3.079865462076673,
+"bytes": 4194304,
+"recv_pkts": 3402,
+"sent_pkts": 1265,
+"lost_pkts": 0
+}
+},
+{
+"workload": "bulk",
+"stack": "tquic",
+"mode": "enc",
+"scenario": "rtt20",
+"rep": 2,
+"elapsed": 11.384,
+"proxy": {
+"c2s_rx": 1302,
+"c2s_drop": 0,
+"c2s_tx": 1302,
+"s2c_rx": 3338,
+"s2c_drop": 0,
+"s2c_tx": 3338
+},
+"res": {
+"xfer_ms": 11176.75,
+"total_ms": 11212.246509,
+"mbps": 3.0021635985416153,
+"bytes": 4194304,
+"recv_pkts": 3339,
+"sent_pkts": 1303,
+"lost_pkts": 0
+}
+},
+{
+"workload": "bulk",
+"stack": "tquic",
+"mode": "enc",
+"scenario": "rtt50",
+"rep": 0,
+"elapsed": 27.628,
+"proxy": {
+"c2s_rx": 1329,
+"c2s_drop": 0,
+"c2s_tx": 1329,
+"s2c_rx": 3403,
+"s2c_drop": 0,
+"s2c_tx": 3403
+},
+"res": {
+"xfer_ms": 27198.104,
+"total_ms": 27284.184027,
+"mbps": 1.2337048200124539,
+"bytes": 4194304,
+"recv_pkts": 3404,
+"sent_pkts": 1330,
+"lost_pkts": 0
+}
+},
+{
+"workload": "bulk",
+"stack": "tquic",
+"mode": "enc",
+"scenario": "rtt50",
+"rep": 1,
+"elapsed": 27.738,
+"proxy": {
+"c2s_rx": 1305,
+"c2s_drop": 0,
+"c2s_tx": 1305,
+"s2c_rx": 3390,
+"s2c_drop": 0,
+"s2c_tx": 3390
+},
+"res": {
+"xfer_ms": 27355.822,
+"total_ms": 27418.182338000002,
+"mbps": 1.2265919846970783,
+"bytes": 4194304,
+"recv_pkts": 3391,
+"sent_pkts": 1306,
+"lost_pkts": 0
+}
+}
+]

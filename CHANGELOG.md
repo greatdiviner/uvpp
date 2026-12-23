@@ -1,3 +1,13 @@
+## 未发布（文档）
+
+### `docs/QUIC-EVAL.md`：msquic / xquic / tquic 三栈加密与明文实测，3.50 维持封装 msquic
+
+- 同一台 2 vCPU 主机、同一个用户态 UDP 损伤代理（时延/抖动/丢包/限速），统一 CUBIC，
+  4 MiB 下载 ×3 次中位数 + 100 次 16 B 顺序请求；覆盖加密与 1-RTT 明文；原始数据与脚本在
+  `benchmarks/quic_eval/`。结论：性能同一档，xquic 无 Windows 支持淘汰，tquic 的默认 pacing 与
+  明文路径各有问题，v3.50 按原计划只封装 msquic；`quic::Options::allow_plaintext` 仅作基准开关。
+- `docs/PLAN-PCDN.md`（§1.2、§2.8、§4 3.50 行）与 `docs/DESIGN.md` §17.58 同步选型结论。
+
 ## 3.49.0
 
 ### `uvpp/ice.h`：中继数据面接线、ICE-Lite、`Restart()`、每对失败预算

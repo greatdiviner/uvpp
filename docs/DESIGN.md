@@ -4057,6 +4057,46 @@ Lite 侧也认 `USE-CANDIDATE`。
 - 用例侧：假服务器在 loop 线程上计数，`Send` 只保证交给了内核——断言服务器计数前先
   `WaitFor`，否则在 ASan 下必现"1 != 1"（比较读到 0、打印读到 1）。
 
+## 17.58 QUIC 后端选型：实测三栈后维持 msquic 的四个决定
+
+3.50 要封装 `quic::Client/Server/Session`，候选是 msquic（微软，MIT）、xquic（阿里，Apache-2.0）、
+tquic（腾讯，Apache-2.0）。三个都在同一台 2 vCPU 主机上经同一个用户态 UDP 损伤代理跑了 9 个网络场景
+（4 MiB 下载 ×3 次取中位 + 100 次 16 B 顺序请求），加密与 1-RTT 明文各测一遍，数据与复现脚本在
+`benchmarks/quic_eval/`，完整分析见 `docs/QUIC-EVAL.md`。
+
+### 17.58.1 三栈性能同一档，选型由平台矩阵决定
+
+实测（表 A/C）：RTT 20/50ms 下 msquic 41.7/19.8 Mbps 最好（xquic 20.2/13.8、tquic 关闭 pacing 后 37.1/14.1）；
+带宽受限 20Mbps+40ms 时 xquic 6.4 / tquic 6.8 高于 msquic 3.8；1% 丢包下 tquic 6.2 最好；
+抖动场景 msquic 3.9 最好；小包 p50 时延 msquic ≈ RTT+0.1ms、xquic ≈ RTT+0.6ms、tquic ≈ RTT+3ms。
+差距最多 2 倍、没有任何一家全胜——那就不是性能定胜负，而是 uvpp 的平台矩阵（Win10+/Win11 与
+Ubuntu 20.04+ 都是主目标）：**xquic 不支持 Windows，淘汰**；tquic 要 Rust 工具链且暴露了
+pacing/明文两个问题，留作备选；**msquic 是唯一同时把 Windows 与 Linux 当一等公民的候选**。
+
+### 17.58.2 加密开销不是变量，明文模式只做基准开关
+
+三家都有「TLS 1.3 握手照常、握手后 1-RTT 包不加密」的非标准开关（msquic `QUIC_PARAM_CONN_DISABLE_1RTT_ENCRYPTION`
+在 `QUIC_API_ENABLE_INSECURE_FEATURES` 宏下、xquic `-N`、tquic 两端 `--disable-encryption`）。
+实测加密 vs 明文在 9 个场景里差异都在重复方差内（AES-NI 下 4 MiB 的加解密只有几毫秒）。
+所以 uvpp 的 `quic::Options::allow_plaintext` 默认 false、只在文档里标「自测/基准用，非标准，不可用于生产」，
+不把「支持明文」当作选型加分项。
+
+### 17.58.3 tquic 的两个坑：1 ms 粒度 pacing 与明文挂起
+
+`tquic_tools` 默认 `enable_pacing=true`、粒度 1 ms：在本机虚拟化定时器 + 单线程事件循环下，
+发速被压成「每次唤醒 1~2 个包」，RTT 20/50ms 只有 3.07/1.23 Mbps（关闭 pacing 后是 37.1/14.1）。
+另外 tquic 明文 + 关闭 pacing 在带 RTT 的路径上，4 MiB 响应会停在「服务端部分写 → 等可写」，
+客户端等到空闲超时（5/5 重试超时；加密 27/27 成功）。教训是：**把「1 ms 粒度定时器」当通用设计前提，
+在 uvpp 自己的 libuv 循环里一样会踩**——这是 tquic 不作主后端的具体理由，而不是「Rust 不好」。
+
+### 17.58.4 封装只贴公共 C API，不把后端做成插件
+
+最终 v3.50 只依赖 msquic 公共头文件与 `QUIC_API_ENABLE_INSECURE_FEATURES`（仅基准编译单元打开），
+`quic::Client/Server/Session` 与 `tcp::` 同形状；测试与示例照常不进默认 CI。若将来要换后端，
+是在 `src/quic.cc` 内部换实现，不引入虚接口层——多一个后端不是当前需求，抽象层本身是成本。
+
+---
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
