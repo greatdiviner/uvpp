@@ -151,9 +151,11 @@
 清单只有下载侧。没有服务端就没有「对端并发请求限流」「票据兑现」「损坏块不再提供」的落点。
 形状：`pcdn::Server`（应答 piece 请求、按票据校验、按对端 in-flight 配额限流、只从 `Sealed` block 取数）。
 
-### 3.5 `MetricSink`（P1，3.51）
+### 3.5 `MetricSink`（P1，3.51；指标聚合框架见 3.62）
 现在每个模块自带 `Stats` + 一个 Prometheus 文本导出。清单要求「日志 & 指标回调钩子」，
 需要一层统一接口（counter/gauge/histogram + 事件），否则每个新模块都要再写一套导出。
+v3.62 在此基础上补齐**轻量、无依赖的指标聚合框架**：`MetricSink` 只作为定时批量上报出口，
+不再等于「每模块自己维护 Stats + 导出文本」；**uvpp 不引入 OpenTelemetry SDK / OTLP**。
 
 ### 3.6 `ConnectionState` 与事件钩子（P2，3.51）
 显式状态枚举 + `OnStateChange`，让上层不必从「读返回 `UV_EOF`」反推连接处于什么阶段。
@@ -184,11 +186,14 @@
 | **3.51** | `probe::`：Tcp/Udp/Dns/Tls/Http 五类 + 可选 `probe::Icmp`（ping/tracert，能力探测） | P1/P2 | 五类各自给出耗时/丢包/状态；无权限只标能力不可用；全部走 `kBackground` 档 |
 | **3.52** | `transport::Router`（策略选路 + fallback）+ `MetricSink` + `ConnectionState`/`OnStateChange` + `BandwidthEstimator` + 整机联调（netem）+ 部署手册 | P0 | 同一业务消息在 TCP/KCP/QUIC 间切换不改调用方；netem 报告含 goodput、P95/P99、CPU、Jain |
 | **3.61** | `log::Logger` 统一日志抽象 + 可选 Mars xlog 适配组件（`-DUVPP_LOG_MARS_XLOG=ON`，默认关） | P1/P2 | 统一 `log::Sink` 回调接口（级别/时间戳/线程/tag/消息，纯错误码不抛异常）；`log::MarsXlog` 复用 xlog 的 mmap 环形缓冲、压缩与崩溃保日志，支持 Windows/Linux/Android/iOS/macOS；默认关闭且核心零新增依赖；外部业务可注入自定义 `log::Sink` 替换后端而调用点不变 |
+| **3.62** | `metrics::` 轻量无依赖指标统计框架：内存聚合连接 / 传输 / 缓存 / 打洞核心指标，定时批量上报；采样策略由业务层控制（不引入 OpenTelemetry） | P1 | 热路径仅预注册句柄的原子累加（无锁、无堆分配）；`metrics::Registry` 聚合四类核心指标，`metrics::Reporter` 按配置间隔批量拉取快照/差量回调业务上报口（不内置网络发送）；采样（全量/概率/按 key 上限）由业务层回调决定；零 OTel/Prometheus 第三方依赖，关闭开关零开销 |
 
 依赖：3.38 → 3.41/3.42（校验是存储前置）→ 3.43 → 3.44 → 3.45 → 3.46；
 3.39/3.40 可并行；3.47 → 3.48（TURN 的报文要用 3.47 的完整性；本版只交出候选）→ 3.49（relay 数据面接线 + ICE-Lite + Restart + 检查预算，已完成）；3.50/3.51 互不依赖，可穿插。3.46（熔断）只依赖 3.45 的并发压力样本，与 3.47 之后无耦合。
 
 **3.61 日志抽象与 Mars xlog 可选适配**：`log::Logger` 作为 uvpp 内部唯一日志出口，核心默认只保留可注入的 `log::Sink` 回调（默认空实现，不硬链日志库）；`log::MarsXlog` 作为独立编译组件（`-DUVPP_LOG_MARS_XLOG=ON`）封装 Mars xlog，复用其 mmap 环形缓冲、日志压缩、崩溃保日志，覆盖 Windows / Linux / Android / iOS / macOS 五平台；可按需开关，关闭时核心零新增依赖；业务方可替换自定义 `log::Sink` 后端，调用方 API 不变。日志写入失败只计数/降级，不改变业务错误码；验收含五平台构建、关闭开关无 xlog 符号依赖、崩溃后最后日志可恢复、自定义 sink 替换用例。3.61 与 3.51/3.52/3.53–3.60 均不耦合，可独立穿插。
+
+**3.62 指标统计框架（不引入 OpenTelemetry）**：uvpp 内部提供轻量、无第三方依赖的 `metrics::` 框架（自研原子计数 + 固定桶直方图，自建快照格式），不引入 OpenTelemetry SDK / OTLP 导出器。核心在内存中聚合四类指标：连接（新建/活跃/关闭/失败/超时）、传输（收发字节/包数、RTT/jitter、重传/丢包、队列深度）、缓存（命中/未命中/淘汰/驻留字节）、打洞（STUN/ICE 候选对成功失败、检查耗时、relay 降级次数）；业务可按需扩展自定义指标。热路径只做预注册 `Counter/Gauge/Histogram` 句柄的原子操作（不做 map 查找、不加全局锁、不堆分配）；`metrics::Reporter` 按配置周期批量拉取差量快照并交给业务上报回调（不内置网络发送/重试）；采样策略（全量/概率/按 key 上限/只采异常）完全由业务层控制，库不强制采样，也不改变业务错误码。验收：四类指标聚合值与真实事件一致；定时批量上报间隔与总数准确；采样开关由业务回调决定；关闭指标后热路径无额外分支/分配；高并发压测主 IO 路径 P99 开销在预算内；编译产物无 OTel/Prometheus 依赖。3.62 与 3.51/3.52/3.53–3.61 均不耦合，可独立穿插。
 
 ---
 
@@ -197,6 +202,7 @@
 | 能力 | 原因 |
 | --- | --- |
 | TURN 服务端 / SDP / trickle-ICE / DTLS-SRTP | 既有边界（`PLAN-SIGNALING.md` §12、DESIGN §18） |
+| OpenTelemetry SDK / OTLP 导出器 | 不引入第三方可观测 SDK；3.62 自研轻量 `metrics::` 框架 + 业务回调批量上报，需要 OTLP 时由业务侧在回调外接 |
 | 自研 QUIC 栈 | 只封装上游 |
 | 媒体编码 / RTP / SFU | 需求本身排除 |
 | 调度权重、计费表、多租户 | `Ranker` 接口 + 参考实现；权重是业务数据 |

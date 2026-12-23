@@ -8,7 +8,7 @@
 > 清单里描述的能力如果在本库的模型下不成立（例如无栈协程没有"栈"），就改规格，而不是照着名字实现。
 >
 > 前提：`PLAN-PCDN.md` 的 v3.38–v3.51（PCDN 部署分发 + 拨测 + 热度汇聚）在进行中，
-> 本清单排在 **v3.53–v3.60**（v3.61 为独立可选的日志抽象 + Mars xlog 适配，见 PLAN-PCDN §4）；其中两项 P0 给了"提前插入点"，理由见 §5——`resource::Registry` 已随 **v3.44.0** 落地，`circuit::Breaker` 已作为 **v3.46.0** 落地。
+> 本清单排在 **v3.53–v3.60**（v3.61 为独立可选的日志抽象 + Mars xlog 适配，v3.62 为轻量无依赖指标框架且不引入 OpenTelemetry，见 PLAN-PCDN §4）；其中两项 P0 给了"提前插入点"，理由见 §5——`resource::Registry` 已随 **v3.44.0** 落地，`circuit::Breaker` 已作为 **v3.46.0** 落地。
 
 ---
 
@@ -34,7 +34,7 @@
 | --- | --- | --- | --- | --- |
 | 1 | 多组隔离调度器 + CPU 亲和 | **部分**：`LoopPool`（N 个独立 loop、`Post` 轮转、每 worker `Metrics`、`reuse_port` 同端口多监听）；无角色标签、无亲和 | **采纳但改规格**：亲和是"尽力而为"，不跨平台承诺 | 3.58 |
 | 2 | 连接池（按对端/协议/标签） | **部分**：`http::Client` 的 keep-alive 复用 + `CloseIdle()` + `idle_timeout`；`signaling::Client` 也有长连接与重连。无按 origin 分桶上限、无预热、无优先级池 | **采纳**：`http::Pool` 薄封装，不重写 Client | 3.59 |
-| 3 | 百分位指标 + 链路追踪 | **部分**：`quality.h` 已有 P95/P99、RFC 3550 jitter、显式/推断丢包、滑动 goodput；`signaling::ops` 已有 Prometheus 文本导出（标签转义、数值可解析）。无 span、无 trace-id 透传 | **采纳但改规格**：自建 `trace::TraceId`，不引 OTel SDK | 3.60 |
+| 3 | 百分位指标 + 链路追踪 | **部分**：`quality.h` 已有 P95/P99、RFC 3550 jitter、显式/推断丢包、滑动 goodput；`signaling::ops` 已有 Prometheus 文本导出（标签转义、数值可解析）。无 span、无 trace-id 透传 | **采纳但改规格**：自建 `trace::TraceId`，不引 OTel SDK/OTLP；统一指标聚合归 3.62 的 `metrics::` 框架（无依赖，批量上报，业务控制采样） | 3.60（trace-id）/ 3.62（指标框架） |
 | 4 | 动态配置抽象层 | **部分**：`signaling` 有 policy 拉取、紧急阻断推送、版本校验、会话迁移；没有通用配置快照/回滚 | **采纳**：`config::Snapshot` 不可变快照 + 原子换指针 | 3.55 |
 | 5 | 流优先级加权队列（WFQ） | **部分**：`throttle::Limiter` 已是三档共享预算（700/250/50 份额）、单向借用、`Refund` 退额度——粗粒度优先级已成立 | **采纳（补片级加权）**：不做包级 WFQ | 3.58 |
 | 6 | 自适应 MTU + PMTUD 黑洞规避 | **部分**：`kcp::Options::mtu` 固定（默认 1200，注释已说明为什么是 1200）；无探测 | **采纳但改规格**：只对 UDP 通道，探测必须限速+闲时 | 3.59 |
@@ -150,7 +150,7 @@ PCDN 的实际单位是 **8 KB 的 piece**，按片加权已经能表达"信令 
 | **3.57** | `BufferChain`（iovec 视图）+ pool 水位统计；PCDN `WindowUpdate`（接收窗口 + 上游降速） | P0/P1 | 链式写与逐段写字节等价；pool 超过水位时指标非零；窗口为 0 时对端停止发片 |
 | **3.58** | `throttle::WeightedQueue`（片级加权）+ 发送 pacing；未知报文限速 + 大响应 cookie 探测；`LoopPool` 角色标签与可选亲和 | P1 | 权重 4:1 时高优档吞吐约为低优 4 倍且低优不被饿死；未知报文洪水被限速且不影响合法流；亲和失败只告警不报错 |
 | **3.59** | `http::Pool`（按 origin 分桶 + 上限 + 预热 + `CloseIdle`）；`net::PathMtu`（DF 探测 + 阶梯回退 + 闲时门控） | P1 | 复用率与新建数可观测；池满时排队而不是无限建连；MTU 探测把 1500 探到 1420 时 KCP 不再发超大包 |
-| **3.60** | `trace::TraceId`（128-bit）+ 跨节点透传 + 可选 OTLP 推送；`stall::Watchdog` + 协程帧计数；chaos 工具（仅测试二进制） | P1/P2 | trace-id 在 A→B→C 三段日志里一致；人为阻塞 loop 时 watchdog 在阈值内报警；chaos 注入不影响库二进制 |
+| **3.60** | `trace::TraceId`（128-bit）+ 跨节点透传（**不含 OTLP 推送**，不引入 OpenTelemetry）；`stall::Watchdog` + 协程帧计数；chaos 工具（仅测试二进制） | P1/P2 | trace-id 在 A→B→C 三段日志里一致；人为阻塞 loop 时 watchdog 在阈值内报警；chaos 注入不影响库二进制 |
 
 依赖：3.53（资源计数）→ 熔断已在 **v3.46.0** 提前落地 → 3.55/3.56（配置与轮换都靠快照换指针）
 → 3.57 → 3.58 → 3.59 → 3.60。
