@@ -736,6 +736,7 @@ int Loop::GetMetrics(Metrics* out) noexcept {
   out->idle_time_ns = impl_->options.metrics_idle_time
                           ? static_cast<std::uint64_t>(uv_metrics_idle_time(&impl_->loop))
                           : 0;
+  out->live_coroutines = LiveCoroutines();
   return 0;
 #else
   (void)out;

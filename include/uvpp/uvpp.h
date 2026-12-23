@@ -33,6 +33,8 @@
 #include <uvpp/filter.h>
 #include <uvpp/throttle.h>
 #include <uvpp/path_mtu.h>
+#include <uvpp/trace.h>
+#include <uvpp/stall.h>
 #include <uvpp/cache.h>
 #include <uvpp/hash.h>
 #include <uvpp/heat.h>

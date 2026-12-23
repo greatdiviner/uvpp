@@ -4389,6 +4389,37 @@ DNS localhost、TLS 受信 CA + 主机名握手、HTTP 200/404、ICMP 能力不�
   `IP_MTU_DISCOVER`（`IP_PMTUDISC_DO`/`WANT`），在 BSD/macOS 设置 `IP_DONTFRAG`，Windows 设置
   `IP_DONTFRAGMENT`；不支持的平台返回 `UV_ENOTSUP`，无效 socket 返回 `UV_EBADF`。
 
+## 17.68 跨节点 trace-id、协程帧观测与 loop 阻塞看门狗（v3.60.0）
+
+**trace::TraceId**（`include/uvpp/trace.h`）：
+
+- `TraceId{uint64_t hi, lo}` 对应 32 个小写 hex 字符；`ToHex` 无效 ID 输出 32 个 `'0'`，
+  `Parse` 只接受恰好 32 位 hex（大小写均可），长度/字符非法返回 `UV_EINVAL`。`Generate()` 用
+  `RandomBytes` 16 字节，失败退化为 `MonotonicNanos ^ 常量` 与原子计数器混合，保证非全零。
+- 线程局部 `Current()`/`SetCurrent()` 保存当前上下文，`Scope` RAII 构造时设置、析构恢复旧值；
+  `Recorder` 加锁保存 `Event{trace,node,message,timestamp_ns}`，`ForTrace` 按记录顺序返回同
+  trace-id 的全部事件。跨节点载体：文本头固定 `x-uvpp-trace-id`（`Carrier = map<string,string>`，
+  `Inject` 对无效 ID 删除键，`Extract` 对缺失/坏头返回无效 ID），二进制用 TLV tag `0x7F`
+  （`WriteField` 写 hex 字符串，`ReadField` 解出）。不引入 OpenTelemetry/OTLP 依赖。
+
+**stall::Watchdog 与协程帧计数**（`include/uvpp/stall.h`）：
+
+- `WatchdogOptions{stall_threshold=200ms,poll_interval=20ms}`；`Create(loop, options, cb)` 校验
+  loop 与正数间隔，`Start()` 必须在 loop 线程调用（创建并启动重复 `Timer`），定时器回调读取
+  `MonotonicNanos()` 计算与上次心跳间隔并更新 `max_gap_ns/last_gap_ns/loop_beats/live_coroutines`。
+- 心跳线程每 `max(poll_interval/2, 1ms)` 检查 `now - last_beat > threshold`，进入 stall 只报一次
+  （`in_stall_` 去重，恢复后复位），`AlertCallback` 在心跳线程执行并携带 `gap_ns` 与当时
+  `Loop::LiveCoroutines()`。`Stop()` 原子置停并 join 心跳线程，再把停止定时器投递到 loop 线程；
+  `~Watchdog` 调用 `Stop()`。
+- C++20 无栈协程没有独立栈，因此不提供 Guard Page；`Loop::Metrics` 新增 `live_coroutines`，
+  `GetMetrics` 填充 `Loop::LiveCoroutines()`，配合 Watchdog 定位未回收协程帧。
+
+**chaos 测试注入**（`tests/chaos.h`，仅测试二进制）：
+
+- 确定性 `mt19937_64(seed)` 按 drop → delay → duplicate → corrupt 顺序应用规则，`Outcome` 记录
+  offered/delivered/dropped/duplicated/corrupted/delayed/total_delay_ms，`Apply` 返回每份
+  `Delivery{payload,corrupted,delay}`；不进入 `uvpp` 库或安装头。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

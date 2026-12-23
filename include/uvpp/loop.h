@@ -84,6 +84,9 @@ class UVPP_API Loop {
     /// Nanoseconds spent blocked in the backend. Zero unless the loop was created
     /// with Options::metrics_idle_time (or LoopPool asked for it).
     std::uint64_t idle_time_ns = 0;
+    /// Suspended coroutine frames currently registered on this loop
+    /// (same value as LiveCoroutines(); snapshot for metrics readers).
+    std::size_t live_coroutines = 0;
   };
 
   ~Loop();

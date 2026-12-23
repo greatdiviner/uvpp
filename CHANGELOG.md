@@ -1,3 +1,25 @@
+## 3.60.0
+
+### 跨节点 trace-id、loop 阻塞看门狗与测试专用故障注入（`trace.h` / `stall.h`）
+
+- **`trace::TraceId`**：128 位链路追踪 ID（32 位小写 hex），`Generate()` 用系统随机源生成、
+  失败退化为单调时钟 + 进程内计数；`Parse` 严格校验长度与十六进制字符并返回错误码。`Inject`/
+  `Extract` 通过固定头 `x-uvpp-trace-id` 跨节点透传，`WriteField`/`ReadField` 用 TLV tag `0x7F`
+  写入/读取，缺失或非法值按无 trace 处理；线程局部 `Current/SetCurrent` + RAII `Scope` 维护当前
+  上下文，`trace::Recorder` 线程安全保存事件并按 trace 过滤，支持 A→B→C 三段日志同一 ID 关联。
+- **`stall::Watchdog`**：每 loop 定时器推进心跳时间戳，后台线程按 `poll_interval/2` 检查间隔；
+  超过 `stall_threshold` 即记录 `stalls/max_gap_ns/last_gap_ns` 并仅首次回调 `AlertCallback`，
+  恢复后重新武装；`Stop` 投递到 loop 线程停止定时器并回收心跳线程。`Loop::Metrics` 新增
+  `live_coroutines`，由 `Loop::LiveCoroutines()` 提供无栈协程帧存活计数，阻塞报警时一并带出。
+- **仅测试的 chaos 注入**：`tests/chaos.h` 提供确定性（seed 可复现）drop/duplicate/corrupt/delay
+  规则与账目 `Outcome`，只编译进测试二进制，不影响库产物。
+- **测试与示例**：新增 `trace.id_generation_parse_and_carrier_round_trip`、
+  `trace.three_nodes_log_same_trace_id_across_headers_and_tlv`、
+  `stall.watchdog_alerts_when_loop_thread_is_blocked`、
+  `stall.loop_metrics_reports_live_coroutine_frames`、
+  `chaos.deterministic_faults_are_reproducible_and_bounded` 共 5 条；`examples/trace_watchdog.cc`。
+  默认构型 696 / 83 组，QUIC 构型 717 / 84 组。
+
 ## 3.59.0
 
 ### http::Pool 有界连接池与 net::PathMtu 路径 MTU 探测（`http_pool.h` / `path_mtu.h`）
