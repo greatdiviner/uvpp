@@ -335,6 +335,7 @@ Task<Report> Prober::Http(std::string url, CancelToken token) {
   http::ClientOptions client_options;
   client_options.request_timeout = options_.timeout;
   client_options.follow_redirects = true;
+#if defined(UVPP_HAS_TLS)
   if (!options_.verify_peer) {
     TlsOptions tls_options;
     tls_options.role = TlsRole::kClient;
@@ -342,6 +343,7 @@ Task<Report> Prober::Http(std::string url, CancelToken token) {
     int error = 0;
     client_options.tls_context = TlsContext::Create(tls_options, &error);
   }
+#endif
   auto created = http::Client::Create(loop_, std::move(client_options));
   if (!created) {
     Finish(&report, created.error(), "cannot create HTTP client");
