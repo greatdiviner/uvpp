@@ -64,6 +64,7 @@
 #include <uvpp/nat.h>
 #include <uvpp/tlv.h>
 #include <uvpp/ice.h>
+#include <uvpp/turn.h>
 #include <uvpp/signaling.h>
 #include <uvpp/signaling_catalog.h>
 #include <uvpp/signaling_query.h>

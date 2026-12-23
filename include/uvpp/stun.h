@@ -149,6 +149,12 @@ UVPP_API Result<std::string> LongTermSecret(std::string_view username, std::stri
 /// `UV_EACCES` 摘要不匹配；`UV_ENOTSUP` 没编 OpenSSL。
 UVPP_API Result<IntegrityAlgorithm> VerifyIntegrity(std::string_view wire, std::string_view secret);
 
+/// 把一个地址编码成 XOR-* 属性的值（`reserved, family, port^cookie, addr^cookie^(id)`）。
+///
+/// 库里原来只有解码方向是公开的：编解码器自己会写 XOR-MAPPED-ADDRESS，但 TURN 这类
+/// "以客户端身份造属性"的代码需要显式编码，所以把它提出来。地址非法时 `UV_EINVAL`。
+UVPP_API Result<std::string> EncodeXorAddress(const Endpoint& address, const TransactionId& id);
+
 /// One STUN message.
 ///
 ///     stun::Message request(stun::MessageType::kBindingRequest, transaction);
@@ -192,6 +198,12 @@ class UVPP_API Message {
   /// XOR-MAPPED-ADDRESS. `UV_EPROTO` when the attribute is missing (a binding
   /// success without it is not usable) or its address family is unknown.
   Result<Endpoint> xor_mapped_address() const;
+  /// 任意 XOR-* 地址属性（XOR-PEER-ADDRESS / XOR-RELAYED-ADDRESS / XOR-MAPPED-ADDRESS）。
+  ///
+  /// TURN 的 peer 与 relay 地址与 XOR-MAPPED-ADDRESS 是同一套混淆（cookie + transaction id），
+  /// 所以解码只需把属性类型当参数传进来。缺属性或地址族未知是 `UV_EPROTO`。
+  Result<Endpoint> xor_address(Attribute type) const;
+
   /// OTHER-ADDRESS: the alternate pair a RFC 5780 server offers.
   std::optional<Endpoint> other_address() const;
   /// RESPONSE-ORIGIN: the address this response was actually sent from. What makes
@@ -387,6 +399,12 @@ struct FailoverOptions {
   std::chrono::milliseconds max_rto{3000};
 };
 
+/// 一条原始数据报（`ReceiveRaw` 的返回值）。
+struct RawDatagram {
+  Endpoint from;
+  std::string payload;
+};
+
 /// 主备重传的结果：应答本身 + **是谁答的** + 花了多少次。
 struct FailoverReply {
   Reply reply;
@@ -435,6 +453,16 @@ class UVPP_API Client {
   /// 全部失败返回最后一个错误（通常是 `UV_ETIMEDOUT`，取消则是 `UV_ECANCELED`）。
   Task<Result<FailoverReply>> ExchangeAny(const std::vector<Endpoint>& servers, const Message& request,
                                          FailoverOptions options = {}, CancelToken token = {});
+
+  /// 一条原始数据报：不解 STUN、不按 transaction 匹配。
+  ///
+  /// 存在的理由：TURN 的数据面（ChannelData、Data indication）和 STUN 响应走同一个
+  /// 五元组，而 `Exchange` 只认自己那个 transaction。`family` 指定收哪个 socket 的收件箱
+  /// （`AF_INET`/`AF_INET6`；那个族还没建 socket 时 `UV_ENOENT`）。
+  ///
+  /// **不要同时**在这儿和 `Exchange` 上等：它们共用一个收件箱，谁先拿到就是谁的。
+  /// 控制面与数据面按阶段分开用。
+  Task<Result<RawDatagram>> ReceiveRaw(int family, CancelToken token = {});
 
   /// The local address of the primary socket (0.0.0.0:0 before the first probe).
   Endpoint local_endpoint() const;

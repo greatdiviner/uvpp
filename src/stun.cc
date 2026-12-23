@@ -585,6 +585,26 @@ Result<Endpoint> Message::xor_mapped_address() const {
   return *address;
 }
 
+Result<std::string> EncodeXorAddress(const Endpoint& address, const TransactionId& id) {
+  std::string value = EncodeAddress(address, true, id);
+  if (value.empty()) {
+    return Error(UV_EINVAL);
+  }
+  return value;
+}
+
+Result<Endpoint> Message::xor_address(Attribute type) const {
+  const Attr* attr = Find(static_cast<std::uint16_t>(type));
+  if (attr == nullptr) {
+    return Error(UV_ENOENT);
+  }
+  std::optional<Endpoint> address = DecodeAddress(attr->value, true, transaction_);
+  if (!address) {
+    return Error(UV_EPROTO);
+  }
+  return *address;
+}
+
 std::optional<Endpoint> Message::other_address() const {
   return Address(static_cast<std::uint16_t>(Attribute::kOtherAddress), false);
 }
@@ -934,6 +954,22 @@ Task<Result<FailoverReply>> Client::ExchangeAny(const std::vector<Endpoint>& ser
     }
   }
   co_return Error(last_error);
+}
+
+Task<Result<RawDatagram>> Client::ReceiveRaw(int family, CancelToken token) {
+  std::shared_ptr<Impl::Family>* slot = family == AF_INET6 ? &impl_->v6 : &impl_->v4;
+  if (!*slot) {
+    co_return Error(UV_ENOENT);
+  }
+  Result<Inbox> datagram = co_await (*slot)->inbox->Recv(token);
+  if (!datagram) {
+    // 收件箱只在 client 析构时关闭；那之前失败只可能是取消或 loop 停了。
+    co_return Error(token.cancelled() ? UV_ECANCELED : UV_EOF);
+  }
+  RawDatagram out;
+  out.from = (*datagram).from;
+  out.payload = std::move((*datagram).payload);
+  co_return out;
 }
 
 Task<Result<Endpoint>> Client::BindAt(const Endpoint& target, CancelToken token) {

@@ -1,3 +1,48 @@
+## 3.48.0
+
+### `uvpp/turn.h`：TURN 客户端（RFC 5766 控制面 + 通道数据面）
+
+此前 `ice::` 只认 host 与 srflx：对称型 NAT 后面的两端永远握不上手，因为双方看到的外部端口
+都是"只对某个服务器有效"的。v3.48 补上中继这条路——但也只补客户端，服务端不做。
+
+- **挑战不是错误，是流程**：第一次 Allocate 故意不带凭证（此时还不知道 realm/nonce），
+  收到 401 后从 `ERROR-CODE`/`REALM`/`NONCE` 里学到参数，**用同一个事务号重发一次**并签名。
+  换事务号会让服务器把第二次当成新请求，nonce 的有效性判定也跟着变——这是很多客户端的第一个坑。
+- **签名只签一次**：`Sign()` 先把 USERNAME/REALM/NONCE/MESSAGE-INTEGRITY 统统摘掉再按序追加，
+  否则重发时属性会叠成两份，HMAC 覆盖范围里就多了不该有的字节。
+- **方法号只占低 4 位**：`TypeOf`/`MethodOf` 用 `0x000F` 掩码，类位 C0/C1 落在 bit4 与 bit8。
+  用 `0x0FFF` 会在 indication（如 `0x0013`）上把类位当方法位读出来（读成 19 而不是 Allocate）。
+- **ChannelData 的头不是 STUN**：4 字节（通道号 2 + 长度 2），通道号落在 `0x4000–0x7FFF`，
+  与 STUN 的类型字段天然不重叠，所以 `Receive()` 先按这个前缀分流，再退回 `Message::Decode`。
+  通道绑定后每条数据省掉 36 字节的 STUN 头，这是通道存在的唯一理由。
+- **通道与对端是双向一对一**：`BindChannel` 会同时清掉"同对端的旧通道"和"同通道号的旧对端"，
+  否则一个过期映射会把别人的数据投到错的 peer 上。
+- **`Send` 有两条路**：有通道走 ChannelData（无应答，只保证交给内核），没有通道才发 Send
+  indication。二者都不确认送达——TURN 的数据面本来就没有确认，可靠性是上层的事。
+- **`Receive` 会跳过迟到的控制响应**：并发请求时服务器的应答可能晚于数据到达，
+  那些包不是数据，不能当数据交给调用方。
+- **`Deallocate` 就是 `Refresh(lifetime=0)`**，撤销之后 `allocation()` 变成空；
+  `RenewalInterval()` 返回寿命的一半，这才是应该续约的时刻（等到 0 再续必然掉线）。
+- **中继地址只有服务器说了算**：`XOR-RELAYED-ADDRESS` 是服务器分配的，客户端不做任何推测；
+  `XOR-MAPPED-ADDRESS` 顺带拿回来当 srflx 用。
+- **错误码要翻译**：486(Allocation Quota Reached)/508(Insufficient Capacity) → `UV_ENOSPC`，
+  5xx → `UV_EIO`，其余 4xx → `UV_EACCES`。把 486 报成 "permission denied" 会让人查错方向。
+
+### `uvpp/ice.h`：`RelayAllocator` 与中继候选
+
+- `ice::RelayAllocator` 是一个只有一个纯虚函数的接口，`GatherRelay()` 拿它取一个候选；
+  `turn::Allocator` 就是它的一个实现（复用已有分配，不重复申请——同一五元组申请第二条会被 437 拒）。
+- **本版只为 relay 候选登记、不为它建 pair**：relay 候选必须从"中继分配自己的那个 socket"
+  上打，而 `Agent` 现在还只有一个 socket。硬着头皮建对只会让每一对都白等一轮超时，
+  所以 `BuildPairs` 明确跳过并计入 `Stats::relay_pairs_skipped`——静默少一半 pair 比报错更难看。
+- 完整的 relay 数据面接线（用分配的 socket 收发、permission 生命周期）留到 3.49。
+
+6 条用例覆盖：方法号/类位全组合往返（`0x0016` 这类 indication 不串味）、ChannelData 分帧
+（正常/空载荷/不足 4 字节/通道号越界/长度越界）、完整一轮（401→Allocate→Permission→
+ChannelBind→ChannelData 收发→Refresh→Deallocate，并断言对端地址不是服务器地址）、
+口令错误必须 `UV_EACCES` 且 `last_error_code==401`、无通道时退化为 Send indication、
+`turn::Allocator` 喂给 `ice::Agent::GatherRelay` 后候选字段齐全且 `relay_pairs_skipped==1`。
+
 ## 3.47.0
 
 ### `uvpp/stun.h`：MESSAGE-INTEGRITY、FINGERPRINT 重算、主备重传

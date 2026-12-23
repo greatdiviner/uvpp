@@ -3900,6 +3900,68 @@ RFC 5389 §10.2 的 key 是 `MD5(username ":" realm ":" password)` 的 16 字节
 | 全死 / 零重传次数 | `UV_ETIMEDOUT` / `UV_EINVAL` |
 | 无 TLS 构型 | 四个入口一律 `UV_ENOTSUP` |
 
+## 17.56 TURN 客户端：为什么"挑战"是流程而不是错误，以及 relay 候选为什么先只登记
+
+`turn::Client` 只做客户端：Allocate / Refresh / CreatePermission / ChannelBind / Send /
+Receive / Deallocate。服务端明确不做（见 §18）。这一节记三个不显然的决定。
+
+### 17.56.1 401 不是失败，是第一次握手的正常一步
+
+TURN 的长期凭证需要 `realm`/`nonce`，而这两个值**只有服务器会告诉你**——客户端在第一次
+Allocate 之前根本不知道它们。所以"先匿名发一条、拿 401 学参数、再用**同一个事务号**重发
+并签名"才是标准路径。三个细节都不能省：
+
+- **事务号必须复用**。换一个新事务号，服务器会把它当成另一条请求，nonce 的有效期与限速
+  配额也各自计一遍；有些实现还会因为"同一会话短时间两条 Allocate"直接回 486。
+- **签名只签一次**。`Sign()` 先把 USERNAME/REALM/NONCE/MESSAGE-INTEGRITY 全部摘掉再按序
+  追加，否则重发时属性叠成两份：HMAC 的覆盖范围里就多出重复字节，而对端扫属性时只认第一份。
+- **第二轮仍拼不出凭证就是 `UV_EACCES`**，不是"继续匿名试"。匿名重试只会被一直 401，
+  把超时伪装成准入失败会让调用方查错方向。
+
+### 17.56.2 方法号只有 4 位，类位在 bit4 与 bit8
+
+TURN 复用了 STUN 的 16 位类型字段，但语义是 `方法(低 4 位) + 类(bit4 = C0, bit8 = C1)`：
+Allocate=0x003、Refresh=0x004、Send=0x006、Data=0x007、CreatePermission=0x008、
+ChannelBind=0x009；类位拼上去以后 0x0103 是 Allocate success、0x0113 是 Allocate error、
+0x0013 是 Allocate indication。
+
+一开始 `MethodOf` 用了 12 位掩码，于是 `0x0013` 被还原成"方法 19"——所有 indication 与
+success/error 的分支都错位，而 request 恰好正确（类位为 0），于是只有一半用例会炸。
+掩码改成 `0x000F` 后方法号与类位的正交性才真正成立。用例里对 6 个方法 × 4 个类做了全组合往返，
+就是为了钉死这条，而不是只测一个 Allocate。
+
+### 17.56.3 ChannelData 的头不是 STUN，靠前缀分流而不是靠端口
+
+通道数据是 4 字节头（通道号 2 + 载荷长 2），通道号强制落在 `0x4000–0x7FFF`；STUN 类型的
+低两位恒为 0，所以这个区间与任何合法 STUN 类型都不重叠。于是 `Receive()` 用"前 2 字节是不是
+通道号"分流就够了，不需要第二个端口、也不需要"先试 STUN 再试通道"的歧义判断。
+
+其余两条决定的理由：
+
+- **`BindChannel` 双向清旧**：一个 peer 只能有一条通道、一个通道号只能属于一个 peer。
+  只清一侧会让过期映射把数据投到错的 peer 上——这类错误在应用层表现为"串流"，很难查。
+- **`Receive` 跳过迟到的控制响应**：并发请求（例如 Refresh 与 Permission 同时飞）时
+  服务器的应答可能晚于数据抵达；那些包不是数据，当数据交给调用方就是把控制面包进了载荷。
+
+| 用例 | 断言的是哪条决定 |
+| --- | --- |
+| 方法号/类位全组合 | `0x0013` 这类 indication 不会被读成方法 19 |
+| ChannelData 分帧 | 4 字节头、`0x4000` 下界、空载荷合法、越界/截断即 `UV_EPROTO` |
+| 完整一轮 | 401→Allocate→Permission→ChannelBind→收发→Refresh→Deallocate 全通，且**对端地址不是服务器地址** |
+| 口令错误 | `UV_EACCES` 且 `last_error_code == 401`，挑战计数为 2（匿名 + 带错凭证） |
+| 无通道时发送 | 退化为 Send indication，`indications` 计数加一、没有通道数据 |
+| ICE 桥接 | relay 候选字段齐全（type/related/base/priority/foundation），`relay_pairs_skipped == 1` |
+
+### 17.56.4 relay 候选为什么本版只登记、不建 pair
+
+`ice::Agent` 现在只有一个 socket。relay 候选的检查必须**从中继分配自己那个五元组**上发出
+（否则服务器看到的源地址与它分配的映射不匹配，检查必然失败），所以这一版拿 relay 候选建
+pair 的结局是"每一对都白等一轮超时再放弃"——把一个 5 秒的等待变成 N 个 5 秒。
+
+于是 `BuildPairs` 里 `type == kRelay` 直接 `continue` 并记账到 `Stats::relay_pairs_skipped`。
+静默丢掉一半 pair 是最坏的做法：上层看到的只是"连不上"，而计数器一眼就能看出是"中继还没接线"。
+真正的接线（用分配的 socket 收发、permission 生命周期、让 relay pair 参与检查与提名）在 3.49。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

@@ -124,6 +124,17 @@ UVPP_API std::string Foundation(const Candidate& candidate);
 UVPP_API std::uint64_t PairPriority(Role local_role, std::uint32_t local_priority,
                                     std::uint32_t remote_priority) noexcept;
 
+/// 中继分配器：ICE 只需要"给我一个别人能连的地址"，不关心它是不是 TURN。
+///
+/// 存在的理由是把 `ice.h` 与 `turn.h` 解耦：TURN 是实现，ICE 只认这一个虚函数。
+/// `turn::Allocator` 是最直接的那个实现。
+class UVPP_API RelayAllocator {
+ public:
+  virtual ~RelayAllocator();
+  /// 申请一个中继地址。失败就把错误码往回传，ICE 不会伪造一个候选。
+  virtual Task<Result<Candidate>> AllocateRelay(CancelToken token) = 0;
+};
+
 /// One datagram that arrived on the selected pair.
 struct Packet {
   Endpoint from;
@@ -194,6 +205,8 @@ struct Stats {
   std::uint64_t data_dropped = 0;
   std::uint64_t consent_checks = 0;
   std::uint64_t consent_failures = 0;
+  /// 本地是 relay 候选、本版还打不了的对数（收集可以，接线在下一版）。
+  std::uint64_t relay_pairs_skipped = 0;
 };
 
 /// One ICE agent: a UDP socket, its candidates, and the session on top of them.
@@ -236,6 +249,14 @@ class UVPP_API Agent {
   /// as `kServerReflexive` with `base` = the host candidate that reaches |server|.
   Task<Result<std::size_t>> GatherReflexive(const std::vector<Endpoint>& servers,
                                             CancelToken token = {});
+
+  /// 通过一个中继分配器收一个 relay 候选（类型偏好 0，最低）。
+  ///
+  /// 本版只做到**收集**：候选会被加进 `local_candidates()`，可以随信令/SDP 发出去。
+  /// 经过中继的连通性检查要走在分配器自己的五元组上，接线在下一版；
+  /// 在那之前 `BuildPairs` 会把"本地是 relay 候选"的对跳过并记
+  /// `Stats::relay_pairs_skipped`——不是让它悄悄失败。
+  Task<Result<Candidate>> GatherRelay(RelayAllocator& allocator, CancelToken token = {});
 
   const std::vector<Candidate>& local_candidates() const noexcept;
   Endpoint local_endpoint() const;

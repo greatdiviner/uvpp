@@ -350,6 +350,8 @@ std::uint32_t CandidatePriority(CandidateType type, std::uint32_t local_preferen
   return (type_preference << 24) | (local << 8) | (256u - clamped);
 }
 
+RelayAllocator::~RelayAllocator() = default;
+
 std::string Foundation(const Candidate& candidate) {
   // FNV-1a: tiny, deterministic, and good enough that collisions do not happen by
   // accident. The foundation only has to group candidates that would produce the
@@ -427,6 +429,8 @@ struct Agent::Impl : std::enable_shared_from_this<Impl> {
   int consent_strikes = 0;
 
   Stats stats;
+  /// `BuildPairs` 是 const，但跳过计数得累加，所以 mutable。
+  mutable std::uint64_t relay_skipped = 0;
 
   int Start();
   void OnDatagram(int status, const Endpoint& from, std::string_view data);
@@ -675,6 +679,12 @@ void Agent::Impl::EnsureRemoteCandidate(const Endpoint& from, std::uint32_t prio
 std::vector<Pair> Agent::Impl::BuildPairs() const {
   std::vector<Pair> pairs;
   for (const Candidate& l : local) {
+    if (l.type == CandidateType::kRelay) {
+      // 中继候选只能从中继分配器自己的五元组上打——那是下一版的事。
+      // 这一版把它明确记账，而不是让每个 relay 对都白等一轮超时。
+      ++relay_skipped;
+      continue;
+    }
     for (const Candidate& r : remote) {
       if (l.address.family() != r.address.family()) {
         continue;
@@ -1110,6 +1120,38 @@ Task<Result<std::size_t>> Agent::GatherReflexive(const std::vector<Endpoint>& se
   co_return co_await Impl::GatherReflexiveCandidates(std::move(impl), std::move(copy), token);
 }
 
+Task<Result<Candidate>> Agent::GatherRelay(RelayAllocator& allocator, CancelToken token) {
+  auto impl = impl_;
+  if (impl->closed) {
+    co_return Error(UV_EBADF);
+  }
+  Result<Candidate> candidate = co_await allocator.AllocateRelay(token);
+  if (!candidate) {
+    co_return Error(candidate.error());
+  }
+  if (!candidate->valid()) {
+    co_return Error(UV_EINVAL);
+  }
+  candidate->type = CandidateType::kRelay;
+  if (candidate->component == 0) {
+    candidate->component = 1;
+  }
+  if (candidate->priority == 0) {
+    candidate->priority = CandidatePriority(CandidateType::kRelay, 0, candidate->component);
+  }
+  if (candidate->foundation.empty()) {
+    candidate->foundation = Foundation(*candidate);
+  }
+  for (const Candidate& existing : impl->local) {
+    if (SameAddress(existing.address, candidate->address)) {
+      co_return *candidate;  // 已经收过同一个中继地址
+    }
+  }
+  Candidate stored = *candidate;
+  impl->local.push_back(std::move(stored));
+  co_return *candidate;
+}
+
 const std::vector<Candidate>& Agent::local_candidates() const noexcept { return impl_->local; }
 
 Endpoint Agent::local_endpoint() const { return impl_->bound; }
@@ -1209,7 +1251,10 @@ Task<Result<Packet>> Agent::Receive(CancelToken token) {
 
 void Agent::Close() { impl_->Close(); }
 
-const Stats& Agent::stats() const noexcept { return impl_->stats; }
+const Stats& Agent::stats() const noexcept {
+  impl_->stats.relay_pairs_skipped = impl_->relay_skipped;
+  return impl_->stats;
+}
 
 }  // namespace ice
 }  // namespace uvpp

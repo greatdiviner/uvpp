@@ -16,11 +16,11 @@
 | --- | --- | --- |
 | 统一异步 stream 协程封装（读写/关闭/半关闭/超时/取消） | **已有** | `stream.h` + `task.h` + `coro_io.h` + `cancel.h`；超时用 `Deadline` |
 | 统一 `Transport` 适配 TCP/UDP/pipe/HTTP(s)/WS(s)/KCP/QUIC | **采纳但改规格** | 见 §2.3：不是一层接口，而是 `Stream` + `Datagram` + `http::Client` 两层 + `transport::Router` |
-| 连接状态机 idle/connecting/connected/closing/closed/error | **采纳（补）** | 现在由 `StreamClient`/`Session` 的关闭语义隐式表达；补一个显式 `ConnectionState` 枚举 + `OnStateChange`（3.51） |
+| 连接状态机 idle/connecting/connected/closing/closed/error | **采纳（补）** | 现在由 `StreamClient`/`Session` 的关闭语义隐式表达；补一个显式 `ConnectionState` 枚举 + `OnStateChange`（3.52） |
 | 定时器池（复用 libuv 定时器） | **不做（降为 P2 待量化）** | libuv timer 是堆操作，10⁴ 以下并发无可测收益；先由 3.51 的 benchmark 量化，有数据再说 |
 | 内存对象池（报文/ICE 候选/缓存条目） | **部分已有（补缓存条目）** | `buffer.h` 的 `ByteBuffer` 池已覆盖报文；3.41 的 piece 缓冲复用同一套 size class；ICE 候选是小对象，不值得单独池化 |
 | 链路质量统计器（RTT/抖动/丢包/goodput/滑动窗口） | **已有** | `quality.h`：RFC 3550 jitter、显式与推断丢包、P95/P99、goodput |
-| 链路质量「单向延迟 / 带宽估算 / 回调」 | **采纳（补）** | `quality.h` 是纯累加器（无回调、无带宽估计）；补 `BandwidthEstimator`（基于 send/receive 时间戳的 pair 估算）+ `OnSnapshot` 回调（3.51） |
+| 链路质量「单向延迟 / 带宽估算 / 回调」 | **采纳（补）** | `quality.h` 是纯累加器（无回调、无带宽估计）；补 `BandwidthEstimator`（基于 send/receive 时间戳的 pair 估算）+ `OnSnapshot` 回调（3.52） |
 | TLV 帧编解码 + 粘包分包 + 扩展字段 | **已有** | `tlv.h`（tag/len/value、未知字段保真）+ `codec.h`（长度前缀/行分帧） |
 | 消息头 `msg_id/seq/flag/payload_len` + 去重 + 累积 ACK + 窗口重传 | **已有（仅会话层）** | `signaling` 的 `Envelope` 已有 seq/ack/dedupe/离线补发；**通用可靠消息层不叠在 TCP/QUIC 上**，见 §2.4 |
 | 地址工具（IPv4/IPv6/内网判定/网卡枚举/过滤 VPN 与链路本地） | **已有** | `endpoint.h` + `interface.h`（`FindByName`/`FindFor`/组播） |
@@ -35,14 +35,14 @@
 | WS/WSS 长连接双向消息 | **已有** | `ws::Client/Server` + permessage-deflate |
 | KCP（弱网、可配重传/快速重传/拥塞参数） | **已有** | `kcp.h`/`kcp_stream.h`，全参数暴露 + 链路质量上报 |
 | QUIC | **采纳但改规格** | 只封装 msquic，`UVPP_HAS_QUIC` 默认关（§2.8、3.49） |
-| 按策略自动选传输 + 故障 fallback | **采纳（补）** | 新增 `transport::Router`（3.51）；现有 `StreamClient` 只是同协议多地址重试 |
+| 按策略自动选传输 + 故障 fallback | **采纳（补）** | 新增 `transport::Router`（3.52）；现有 `StreamClient` 只是同协议多地址重试 |
 | STUN 客户端（Binding/XOR-MAPPED/Fingerprint/多服务器/重传） | **部分已有** | Binding/XOR-MAPPED/Fingerprint 已有；**缺 MESSAGE-INTEGRITY**（`0x0008`，TURN 长期凭证的前提），多服务器主备与重传策略需补（3.47） |
 | NAT 四类检测 | **已有** | `p2p::Probe` + `nat.h`（2x2 备用地址面） |
 | TURN 客户端（Allocate/Refresh/Permission/ChannelData/续约） | **采纳（新增）** | 3.47；挂在 `ice::RelayAllocator` |
 | ICE：候选/优先级/配对/连通检查/最优通路 | **已有** | `ice.h`（RFC 8445：Ta pacing、RTO 退避、role conflict、nomination、prflx、consent freshness） |
-| ICE-Lite | **采纳（补）** | 3.48；Lite 是从属角色，只需要响应检查、不主动提名 |
-| 网络切换（网卡变更）重新收集 + 通路迁移 | **采纳但改规格** | 单 `Agent` 不跨地址族、不支持重启（`ice.h` 的边界）。做法：`ice::Restart`（同 agent 重新 gather + 保留对端候选）+ 双栈用两个 `Agent` + 会话级复合，而不是把双栈塞进一个 agent（3.48） |
-| 连通探测限流（防探测风暴） | **已有（补每对预算）** | Ta pacing 已是全局节奏；补「每 pair 每秒检查数」上限与失败退避（3.48） |
+| ICE-Lite | **采纳（补）** | 3.49；Lite 是从属角色，只需要响应检查、不主动提名 |
+| 网络切换（网卡变更）重新收集 + 通路迁移 | **采纳但改规格** | 单 `Agent` 不跨地址族、不支持重启（`ice.h` 的边界）。做法：`ice::Restart`（同 agent 重新 gather + 保留对端候选）+ 双栈用两个 `Agent` + 会话级复合，而不是把双栈塞进一个 agent（3.49） |
+| 连通探测限流（防探测风暴） | **已有（补每对预算）** | Ta pacing 已是全局节奏；补「每 pair 每秒检查数」上限与失败退避（3.49） |
 | P2P datagram 抽象：一条 ICE 通路多路复用多条业务流 | **采纳（新增）** | 3.44：`p2p::Mux`（stream_id 前缀 + 每流窗口 + 关流），KCP/自定义可靠/裸 UDP 都能挂 |
 | P2P 请求协议（FileID+BlockID+piece_index+一次性票据） | **采纳但改规格** | 票据与幂等键已有先例（`signaling` 的 `TicketSigner`）；**请求单位是 range 批次，不是单 piece**（§2.1，3.43） |
 | 单 piece 超时 / 去重 / 对端并发限流 | **采纳（新增）** | 3.43/3.44：超时与去重在调度器，对端并发上限在被请求侧（`pcdn::Server` 的 in-flight 配额） |
@@ -161,7 +161,7 @@
 
 ---
 
-## 4. 排期（v3.38 → v3.51）
+## 4. 排期（v3.38 → v3.52）
 
 | 版本 | 内容 | 优先级 | 退出条件 |
 | --- | --- | --- | --- |
@@ -175,14 +175,14 @@
 | **3.45** ✅ | `deploy::TaskManager`（队列/优先级/并发上限、状态机、取消回收、进度上报、断点跳过、资源增量上报带 seq+退避）——**已完成 v3.45.0**：纯决策层，时间全部入参（`NextReport(now)`/`OnReport(seq,ok,now)`），退避规则在用例里只是一个数字；断点跳过放在 `Submit` 里做（全跳过即 `kSuccess` 且不占 `max_running`）；`Registry::Reserve(kConnection)` 被拒时返空并记 `denied_resource`（**不跳队去跑低优先级**，否则饥饿在统计里看不见）；上报与任务状态解耦，`seq` 只认当前值（旧回执 `UV_EINVAL`）；11 条用例、611 单测全绿 | P0 | 取消后无泄漏；上报重试不产生重复副作用；已 `Sealed` 的块直接跳过 |
 | **3.46** ✅ | `circuit::Breaker`（原 PLAN-HARDENING 3.52，按 §5 提前插入）——**已完成 v3.46.0**：键是 `(peer, transport)`（TCP 与 KCP 各记各的账）；三条触发线 = 连续失败 / 超时率 / 失败率（`min_samples` 之后才判）；窗口用样本数而非时间窗；冷却期内失败**不延长**冷却（只记 `late_feedback`）；半开只放 `half_open_probes` 个受控探测，成功累计达标即整段恢复并清窗，探测失败立刻重熔；人工阻断 `SetManual` 与熔断状态互不覆盖；键表按 `max_keys` LRU 有界；`OpenKeys()` 给剔坏连接用；14 条用例、625 单测全绿 | P0 | 连续失败达阈值后新请求立即失败并带原因；冷却后半开探测一次成功即恢复；与 `SetPeerPolicy` 的人工阻断互不覆盖 |
 | **3.47** ✅ | STUN 补 `MESSAGE-INTEGRITY`（HMAC-SHA1 `0x0008` + HMAC-SHA256 `0x001C`、FINGERPRINT 重算、`LongTermSecret` 的 MD5 派生、`VerifyIntegrity` 常量时间校验）+ 多服务器主备重传 `Client::ExchangeAny`——**已完成 v3.47.0**：`Encode()` 不知道密钥、写不了自指的 length，所以签名顺序固定为"摘旧 MI/指纹 → 按含 MI 的长度算 HMAC → 追加 MI → 重算指纹并留在尾部"；校验吃**原始字节**（`Decode` 之后 length 已丢）；同一服务器先按 `backoff` 打死再换下一个，换服务器时 RTO 归零；`UV_ECANCELED` 不参与切换；无 OpenSSL 构型一律 `UV_ENOTSUP`（走 `EVP_Digest` 自拼 HMAC，不用废弃的 `HMAC()`，否则 0 警告破功）；RFC 5769 §2.1/§2.4 逐字节向量验过；10 条用例、636 单测全绿 | P0 | 篡改任一覆盖字节即 `UV_EACCES`；指纹仍在尾部且 CRC 独立可验；主挂备快时 `server_index == 1` 且不继承主服务器的退避 |
-| **3.48** | `turn::Client`（Allocate/Refresh/Permission/ChannelData + 续约）挂 `ice::RelayAllocator`——从 3.47 拆出：TURN 的报文构造依赖 3.47 的完整性，但体量与 STUN 侧不是同一档，混在一版里两边都测不透 | P1 | 假 TURN 服务端下四条路径；分配失败/超时都回调；映射端口与 `p2p::Socket` 一致 |
-| **3.49** | ICE 增强：ICE-Lite、`Restart`（同 agent 重收集 + 保留对端候选）、每 pair 检查预算与失败退避、relay 候选接线 | P1 | Lite 只应答不提名；Restart 后旧 pair 被丢弃且新 pair 选出；探测风暴被预算挡住 |
+| **3.48** ✅ | `turn::Client`（Allocate/Refresh/Permission/ChannelData + 续约）挂 `ice::RelayAllocator`——从 3.47 拆出：TURN 的报文构造依赖 3.47 的完整性，但体量与 STUN 侧不是同一档，混在一版里两边都测不透——**已完成 v3.48.0**：方法号只占低 4 位（类位在 bit4/bit8，用 `0x0FFF` 会把 `0x0013` 读成 19）；401 挑战后用**同一事务号**重发并签名；`Sign()` 先摘 USERNAME/REALM/NONCE/MI 再加（防叠加）；ChannelData 4 字节头与 STUN 类型天然不重叠，`Receive()` 先按它分流、再退回 `Message::Decode`，迟到的控制响应被跳过；`BindChannel` 双向清旧映射；486/508 → `UV_ENOSPC`、5xx → `UV_EIO`、其余 4xx → `UV_EACCES`；`ice::RelayAllocator` 只收集 relay 候选，`BuildPairs` 明确跳过并计 `relay_pairs_skipped`（硬建对只会白等超时）；6 条用例、642 单测全绿（默认构型 578） | P1 | 假 TURN 服务端下四条路径（401→Allocate→Permission→ChannelBind→收发→Refresh→Deallocate）；分配失败/超时都回调；映射端口与 `p2p::Socket` 一致（留 3.49） |
+| **3.49** | ICE 增强：ICE-Lite、`Restart`（同 agent 重收集 + 保留对端候选）、每 pair 检查预算与失败退避、**relay 候选的数据面接线**（用分配的 socket 收发 + permission 生命周期 + 让 relay pair 真正参与检查） | P1 | Lite 只应答不提名；Restart 后旧 pair 被丢弃且新 pair 选出；探测风暴被预算挡住；relay pair 能连通且 `relay_pairs_skipped` 归零 |
 | **3.50** | `quic::Client/Server/Session`（封装 msquic，`UVPP_HAS_QUIC` 默认关） | P1 | 与 `tcp::` 同形状；关掉开关零依赖；独立 CI job |
 | **3.51** | `probe::`：Tcp/Udp/Dns/Tls/Http 五类 + 可选 `probe::Icmp`（ping/tracert，能力探测） | P1/P2 | 五类各自给出耗时/丢包/状态；无权限只标能力不可用；全部走 `kBackground` 档 |
 | **3.52** | `transport::Router`（策略选路 + fallback）+ `MetricSink` + `ConnectionState`/`OnStateChange` + `BandwidthEstimator` + 整机联调（netem）+ 部署手册 | P0 | 同一业务消息在 TCP/KCP/QUIC 间切换不改调用方；netem 报告含 goodput、P95/P99、CPU、Jain |
 
 依赖：3.38 → 3.41/3.42（校验是存储前置）→ 3.43 → 3.44 → 3.45 → 3.46；
-3.39/3.40 可并行；3.47 → 3.48（TURN 的报文要用 3.47 的完整性，relay 候选又是 ICE 增强的前置）→ 3.49；3.50/3.51 互不依赖，可穿插。3.46（熔断）只依赖 3.45 的并发压力样本，与 3.47 之后无耦合。
+3.39/3.40 可并行；3.47 → 3.48（TURN 的报文要用 3.47 的完整性；本版只交出候选，relay pair 的接线留在下一版）→ 3.49；3.50/3.51 互不依赖，可穿插。3.46（熔断）只依赖 3.45 的并发压力样本，与 3.47 之后无耦合。
 
 ---
 
