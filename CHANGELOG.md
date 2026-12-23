@@ -1,3 +1,29 @@
+## 3.63.0
+
+### 自研 mmap 环形缓冲日志插件 `log::MmapSink`（`log_mmap.h`，零 Mars 依赖）
+
+- **可选编译插件**：`MmapSink` 实现 `log::Sink`，保留 `log::Logger`/`log::Sink` 抽象与业务调用点；
+  `-DUVPP_LOG_MMAP=ON` 开启（默认 OFF），开关只作用于插件翻译单元；关闭时 `MmapSink::available()`
+  为 false、`Create/Write/Flush` 返回 `UV_ENOTSUP`，核心零新增依赖、无 Mars/mmaps 平台符号。
+- **mmap 环形缓冲**：固定 4 KiB 文件头（magic `UVLR`/version/ring_size/write_pos/flushed_pos）+
+  `ring_bytes` 环形数据区，POSIX 用 `mmap/msync`、Windows 用 `CreateFileMappingW/MapViewOfFile/
+  FlushViewOfFile`；写入路径把帧（magic `UVRF` + payload 长度 + FNV-1a 校验 + 级别/时间戳/线程/tag/消息）
+  写入环形缓冲并返回，不做磁盘 IO，跨环形末尾自动拆分；后台线程按 `flush_interval` 或 `Flush()` 把未刷帧
+  解析为 `[时间][LEVEL][tid=..][tag] message` 文本行追加归档并推进持久化 checkpoint。
+- **滚动、保留与恢复**：归档命名 `<prefix>_<YYYYMMDD>_<seq>.log`，支持按单行写入前检查 `max_file_bytes`
+  滚动、跨日滚动、`max_keep_files`/`max_keep_days` 清理（保留当前文件）；进程异常退出后下次 `Create()`
+  扫描 mmap 中已写未刷帧恢复到归档并累计 `recovered_frames`。
+- **降级兜底与统计**：环形缓冲满丢帧返回 `UV_ENOBUFS`、IO 错误返回负错误码；均可选用 `Options::fallback`
+  兜底 Sink，只计数（`frames_dropped_full/frames_dropped_io/fallback_writes/io_errors`）不阻塞业务、
+  不改变业务错误码；`stats()` 暴露 enqueued/flushed/dropped/rolls/recovered/archive_bytes。
+- **测试与示例**：新增 `mmap_log.normal_write_flush_and_archive_text`、
+  `mmap_log.size_rolling_and_retention_cleanup`、
+  `mmap_log.ring_full_drops_with_count_and_fallback_then_recovers_space`、
+  `mmap_log.background_flusher_drains_periodically`、
+  `mmap_log.crash_without_close_recovers_pending_frames_to_archive`（Linux fork 强杀恢复）、
+  `mmap_log.build_switch_controls_availability` 共 6 条；`examples/mmap_logging.cc`（仅开关 ON 构建）。
+  默认 OFF 构型 706 / 86 组（ON 构型 711 / 86 组），QUIC OFF 构型 727 / 87 组。
+
 ## 3.62.0
 
 ### 轻量无依赖指标框架 `metrics::`（`metrics.h`，不引入 OpenTelemetry）

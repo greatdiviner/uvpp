@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.62.0
+  VERSION 3.63.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -134,6 +134,9 @@ option(UVPP_LOG_MARS_XLOG
 option(UVPP_METRICS
   "Build the lightweight in-memory metrics framework (uvpp::metrics, no OTel dependency)"
   ON)
+option(UVPP_LOG_MMAP
+  "Build the self-contained mmap ring-buffer log::MmapSink plugin (no Mars dependency)"
+  OFF)
 set(UVPP_MARS_XLOG_ROOT "" CACHE PATH
     "Mars repository root (contains mars/xlog/xlogger_interface.h) when UVPP_LOG_MARS_XLOG=ON")
 set(UVPP_MARS_XLOG_LIBRARY "" CACHE FILEPATH
@@ -306,6 +309,7 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/trace.cc
   src/stall.cc
   src/log.cc
+  src/log_mmap.cc
   src/metrics.cc
   src/quality.cc
   src/config.cc
@@ -488,6 +492,12 @@ if(NOT UVPP_METRICS)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_METRICS=0)
 endif()
 
+if(UVPP_LOG_MMAP)
+  # Keep the switch local to the plugin translation unit so toggling it does not
+  # rewrite compile lines (or trigger rebuilds) across the rest of the library.
+  set_source_files_properties(src/log_mmap.cc PROPERTIES COMPILE_DEFINITIONS UVPP_HAS_LOG_MMAP=1)
+endif()
+
 if(UVPP_LOG_MARS_XLOG)
   if(UVPP_MARS_XLOG_ROOT STREQUAL "")
     message(FATAL_ERROR "UVPP_LOG_MARS_XLOG=ON needs -DUVPP_MARS_XLOG_ROOT=<mars checkout root>")
@@ -637,6 +647,7 @@ if(UVPP_BUILD_TESTS)
     tests/test_trace_watchdog.cc
     tests/test_chaos.cc
     tests/test_log.cc
+    tests/test_log_mmap.cc
     tests/test_metrics.cc
     tests/test_loop_pool.cc
     tests/test_socket_options.cc
@@ -695,6 +706,9 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_LOG_MARS_XLOG)
     target_compile_definitions(uvpp_tests PRIVATE UVPP_HAS_MARS_XLOG=1)
   endif()
+  if(UVPP_LOG_MMAP)
+    set_source_files_properties(tests/test_log_mmap.cc PROPERTIES COMPILE_DEFINITIONS UVPP_HAS_LOG_MMAP=1)
+  endif()
   target_link_libraries(uvpp_tests PRIVATE uvpp)
   if(MSVC)
     target_compile_options(uvpp_tests PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
@@ -727,6 +741,9 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   endif()
   if(UVPP_METRICS)
     list(APPEND _uvpp_examples metrics_report)
+  endif()
+  if(UVPP_LOG_MMAP)
+    list(APPEND _uvpp_examples mmap_logging)
   endif()
   if(UVPP_FEC)
     list(APPEND _uvpp_examples fec_lossy_link)

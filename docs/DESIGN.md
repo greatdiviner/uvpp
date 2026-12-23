@@ -4459,6 +4459,31 @@ DNS localhost、TLS 受信 CA + 主机名握手、HTTP 200/404、ICMP 能力不�
 - `UVPP_METRICS=OFF` 时 CMake 定义 `UVPP_HAS_METRICS=0`，头文件里的句柄方法变成空内联函数，
   不产生原子操作和分支；`metrics.cc` 仍提供链接符号但默认不创建任何全局实例。
 
+## 17.71 自研 mmap 环形缓冲日志插件（v3.63.0）
+
+**插件模型**（`include/uvpp/log_mmap.h`）：`MmapSink : public log::Sink`，`Create(Options)` 返回
+`Result<std::unique_ptr<MmapSink>>`；`Options` 含 `log_dir/cache_dir/name_prefix/ring_bytes/
+max_file_bytes/max_keep_files/max_keep_days/flush_interval/sync_flush/fallback`。默认 `UVPP_LOG_MMAP=OFF`，
+`src/log_mmap.cc` 走 stub 分支（`available()==false`，`Create/Write/Flush` 返回 `UV_ENOTSUP`）；开启时由
+CMake 对 `src/log_mmap.cc` 单独定义 `UVPP_HAS_LOG_MMAP=1`，不依赖 Mars 头文件/库。跨平台映射封装在
+`MappedFile`：POSIX `open+ftruncate+mmap/msync/munmap`，Windows `CreateFileW+CreateFileMappingW+
+MapViewOfFile/FlushViewOfFile`。
+
+**数据布局与写入路径**：mmap 文件 = 4 KiB `RingHeader{magic=UVLR,version,ring_size,write_pos,flushed_pos}`
++ `ring_bytes` 数据区。`Write(Record)` 构造 `FrameHeader{magic=UVRF,payload_len,checksum=FNV32}`
++ payload（level u8、timestamp_ns u64、thread_id u64、tag_len u16、msg_len u32、tag bytes、message），
+在 `ring_mutex` 下检查 `ring_size - (write_pos - flushed_pos) >= frame.size()`，从 `write_pos % ring_size`
+写入并在越界时拆成两段，随后推进 `write_pos` 并持久化头部。环形缓冲满返回 `UV_ENOBUFS`，已关闭/IO 错误
+返回 `UV_EBADF/EIO`；按 `Options::fallback` 可选转发兜底 Sink 并计数。
+
+**刷盘、滚动与恢复**：`FlushInternal` 在 `flush_mutex` 下快照未刷区间（`CopyPendingLocked` 处理环形回绕）、
+`ParseFrames` 校验 magic/FNV/长度并渲染文本行，`AppendToArchive` 按行检查 `max_file_bytes` 滚动后写入
+当前归档（文件名 `<prefix>_<YYYYMMDD>_<seq6>.log`），成功后推进 `flushed_pos`；跨日触发重开新文件。
+`CleanupArchives` 排除当前文件按最后写入时间清理超 `max_keep_days` 与只保留最近 `max_keep_files` 个文件。
+`Create()` 加载头部，若 `write_pos/flushed_pos` 校验非法则重置；对上次残留的未刷区间直接 `RecoverPending`
+追加到归档并累计 `recovered_frames`，实现强杀后恢复最后日志。后台 `FlushLoop` 以 `flush_interval`
+周期调用 `FlushInternal`，`Close()` 停线程、最终排空、`msync`/解除映射并可重复调用。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
