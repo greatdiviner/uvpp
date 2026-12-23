@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 namespace uvpp {
 
@@ -109,6 +110,12 @@ class UVPP_API LinkQuality {
 
   LinkQualitySnapshot Snapshot(std::uint64_t now_nanos = MonotonicNanos()) const;
 
+  /// Optional push hook: invoked synchronously by Snapshot() with the completed
+  /// snapshot, so a sampler can forward it to a scheduler / MetricSink without
+  /// polling. Empty by default (zero overhead beyond one std::function check).
+  using SnapshotCallback = std::function<void(const LinkQualitySnapshot&)>;
+  void SetOnSnapshot(SnapshotCallback callback);
+
   void Reset();
 
  private:
@@ -138,6 +145,7 @@ class UVPP_API LinkQuality {
   std::uint64_t retransmits_ = 0;
   std::uint64_t fec_recovered_ = 0;
   std::uint64_t fec_failed_ = 0;
+  SnapshotCallback on_snapshot_;
 
   std::uint64_t highest_sequence_ = 0;
   bool have_sequence_ = false;

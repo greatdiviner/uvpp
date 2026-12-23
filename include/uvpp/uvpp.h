@@ -47,6 +47,10 @@
 #include <uvpp/phases.h>
 #include <uvpp/pipe.h>
 #include <uvpp/poll.h>
+#include <uvpp/bandwidth_estimator.h>
+#include <uvpp/connection_state.h>
+#include <uvpp/metric_sink.h>
+#include <uvpp/transport_router.h>
 #include <uvpp/probe.h>
 #include <uvpp/quic.h>
 #include <uvpp/resolve.h>

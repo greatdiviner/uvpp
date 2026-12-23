@@ -50,6 +50,10 @@ void LinkQuality::Configure(LinkQualityConfig config) {
   Reset();
 }
 
+void LinkQuality::SetOnSnapshot(SnapshotCallback callback) {
+  on_snapshot_ = std::move(callback);
+}
+
 void LinkQuality::Reset() {
   rtts_.fill(0);
   rtt_count_ = 0;
@@ -230,6 +234,7 @@ LinkQualitySnapshot LinkQuality::Snapshot(std::uint64_t now_nanos) const {
   snapshot.retransmits = retransmits_;
   snapshot.fec_recovered = fec_recovered_;
   snapshot.fec_failed = fec_failed_;
+  if (on_snapshot_) on_snapshot_(snapshot);
   return snapshot;
 }
 

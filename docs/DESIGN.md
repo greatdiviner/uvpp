@@ -4192,6 +4192,34 @@ DNS localhost、TLS 受信 CA + 主机名握手、HTTP 200/404、ICMP 能力不�
 `examples/probe_diag.cc` 打印全部探针结果。默认构型 654 用例 / 77 组，QUIC 构型 675 用例 / 78 组。
 
 
+---
+
+## 17.61 路由、状态与指标钩子（v3.52.0）
+
+- **`transport::Router`**（`transport_router.h`）：`Create(loop, Options)` 后 `Dial(Endpoint)` 按
+  `Options::order` 展开，`Dial(vector<Route>)` 直接使用显式路由；每条路由按 `attempts_per_route`
+  重试，单次超时由 `Deadline` 派生 token，调用方取消保持 `UV_ECANCELED`、超时映射 `UV_ETIMEDOUT`。
+  失败时若 `fallback=true` 进入下一条路由并上报 `Degraded`，全部失败上报 `Failed`；`fallback=false`
+  在首条路由失败立即返回。所有成功结果都是 `Stream`（内部 `RouterStream` 转发全部虚函数），
+  因此业务代码的 `Write`/`Read` 不随 TCP/KCP/QUIC 切换而改写；QUIC 分支仅在 `UVPP_HAS_QUIC`
+  下编译，未开启时该路由返回 `UV_ENOTSUP` 并按策略回退。
+- **`metrics::MetricSink`**（`metric_sink.h`）：统一 `OnCounter/OnGauge/OnHistogram/OnEvent`，
+  提供 `NullMetricSink` 与空指针安全的 `Emit*` 辅助；Router 上报
+  `transport.dial.attempts`/`success`/`failures`、`transport.bytes_written` 与 `transport.closed` 事件。
+- **`ConnectionState` / `ConnectionStateTracker`**（`connection_state.h`）：显式枚举
+  `Idle/Connecting/Connected/Degraded/Closing/Closed/Failed`，`Transition()` 去重并回调
+  `OnStateChange(previous, next, reason)`；`RouterStream` 在 EOF/Close/Shutdown 时推进关闭态。
+- **`BandwidthEstimator`**（`bandwidth_estimator.h`）：pair 内三段式估算——`OnSend` 记在途字节并开启
+  区间，`OnAck` 结算已交付字节、区间达到 `min_interval_ns` 时产出样本（max-filter 窗口内取峰值、
+  超 `max_sample_age_ns` 失效），`OnStall` 标记 app-limited 并重置区间避免把空闲算成低带宽；
+  `SetOnSample` 同步推送样本。`LinkQuality::SetOnSnapshot` 增加快照推送回调，默认空实现。
+- **强度与边界**：本机无 `CAP_NET_ADMIN`，`tc netem` 矩阵与验收口径写入 `docs/DEPLOYMENT.md`，
+  需在具权限测试机执行；本机以 TCP/KCP 真 socket 回显、回退与状态/指标用例验证功能面。
+- **测试与示例**：`tests/test_transport_router.cc` 7 条 `router.*` 用例（三段式估算与回调、
+  状态机去重、`LinkQuality` 快照回调、TCP 状态与指标、闭口端口回退、关闭 fallback、TCP/KCP
+  同一消息回显），`examples/router_fallback.cc`；默认构型 661 用例 / 78 组，QUIC 构型 682 / 79 组。
+
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

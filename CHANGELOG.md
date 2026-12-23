@@ -1,3 +1,21 @@
+## 3.52.0
+
+### `transport_router.h` / `metric_sink.h` / `connection_state.h` / `bandwidth_estimator.h`
+
+- **`transport::Router`**：统一 `Stream` 拨号入口，支持 TCP/KCP/QUIC 路由、`order` 与显式
+  `routes`、每路由重试、`fallback` 开关、`trail` 诊断与 `stats`（attempts/successes/failures/
+  fallbacks）。QUIC 仅在 `UVPP_HAS_QUIC` 下接入，关闭时回退；`fallback=false` 首败即停。
+- **连接状态与钩子**：`ConnectionState` / `ConnectionStateTracker` / `OnStateChange`，`RouterStream`
+  在 EOF、Shutdown、Close、WaitClosed 时推进 `Closing→Closed`；状态变化回调在 loop 线程触发。
+- **指标接口**：`metrics::MetricSink`（counter/gauge/histogram/event）+ `NullMetricSink`；
+  Router 上报 `transport.dial.attempts/success/failures`、`transport.bytes_written`、`transport.closed`。
+- **带宽估算与链路回调**：`BandwidthEstimator` send/stall/ack 三段式估算（bits/s，max-filter 窗口、
+  样本过期、app-limited 标记、`SetOnSample`）；`LinkQuality::SetOnSnapshot` 推送快照。
+- **部署与联调**：`docs/DEPLOYMENT.md` 覆盖构建安装、systemd/ulimit/sysctl、路由降级、`tc netem`
+  弱网矩阵、goodput/P95/P99/CPU/Jain 口径与故障排查；本机权限不足处已如实标注。
+- **测试与示例**：`tests/test_transport_router.cc` 7 条用例，`examples/router_fallback.cc`；
+  默认构型 661 用例 / 78 组，QUIC 构型 682 用例 / 79 组，37 个示例 exit 0，外部 consumer 通过。
+
 ## 3.51.0
 
 ### `uvpp/probe.h`：`probe::Prober` 拨测诊断（TCP/UDP/DNS/TLS/HTTP + 可选 ICMP 能力探测）
