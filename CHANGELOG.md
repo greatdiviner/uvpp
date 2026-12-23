@@ -1,3 +1,20 @@
+## 3.51.0
+
+### `uvpp/probe.h`：`probe::Prober` 拨测诊断（TCP/UDP/DNS/TLS/HTTP + 可选 ICMP 能力探测）
+
+- **统一模型**：`probe::Options`（timeout / attempts / payload_bytes / service / verify_peer / ca_pem /
+  共享 `throttle::Limiter`）、`probe::Report`（耗时、RTT min/avg/max、sent/received/lost、bytes、
+  http_status、`capability_unavailable`、detail）与 `probe::Kind`；`Prober::Create(loop, options)` 校验参数。
+- **五类探针**：`Tcp` 实测 TCP 建连耗时；`Udp` 按次数发包统计丢包与 RTT；`Dns` 走 `Resolver + Lookup`
+  返回地址数；`Tls` 做 TCP+TLS 握手（CA/SNI/ALPN）；`Http` 返回状态码与 body 字节数，4xx/5xx 置
+  `ok=false`。所有探针在发车前从 `throttle::Limiter` 的 `Priority::kBackground` 档取预算，额度不足
+  时按 `NanosUntil` 退避并响应取消，不抢占前台流量。
+- **ICMP/Tracert 能力探测**：默认关闭；`DetectCapabilities()` 报告 raw socket 权限/编译开关原因，
+  `Icmp`/`Tracert` 在不可用时返回 `UV_ENOTSUP` 且 `capability_unavailable=true`。
+- **测试与示例**：`tests/test_probe.cc` 7 条 `probe.*` 用例（TCP+background 配额、UDP 三包 RTT、
+  DNS localhost、TLS 受信 CA、HTTP 200/404、ICMP 能力不可用），`examples/probe_diag.cc`；
+  默认构型 654 用例 / 77 组，QUIC 构型 675 用例 / 78 组，36 个示例 exit 0。
+
 ## 3.50.0
 
 ### `uvpp/quic.h`：`quic::Client/Server/Session`（封装 msquic，`UVPP_QUIC` 默认关）

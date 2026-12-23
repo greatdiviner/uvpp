@@ -4164,6 +4164,34 @@ msquic 的 stream 在双方 FIN 交换完后会自己发 `SHUTDOWN_COMPLETE`，`
 
 ---
 
+---
+
+## 17.60 `probe::` 拨测诊断（v3.51.0）
+
+`probe::Prober` 是 loop 绑定的拨测器，统一入口 `Create(loop, Options)`，五类探针全部返回
+`probe::Report`（kind/target/ok/status/started_ns/duration_ns/rtt_min/avg/max/sent/received/lost/bytes/
+http_status/capability_unavailable/detail）。每类探针开始前都经可选 `throttle::Limiter::TryTake` 从
+`Priority::kBackground` 取预算，额度不足时 `SleepFor` 等 `NanosUntil` 并响应取消，因此批量拨测不会
+抢前台流量；`Options` 同时注入 `timeout`、UDP `attempts`/`payload_bytes`、TLS `verify_peer`/`ca_pem`。
+
+- **Tcp**：`Tcp::Create` + `ConnectTo(target, deadline.Token())`，`duration_ns` 即 TCP 建连耗时；
+  失败把派生 token 的 `UV_ECANCELED` 映射成 `UV_ETIMEDOUT`，调用方主动取消保持 `UV_ECANCELED`。
+- **Udp**：`DatagramClient::Request` 循环 `attempts` 次，统计 sent/received/lost、rtt_min/avg/max
+  与回包字节数；至少收到一个回包即 `ok`，全丢返回最后一次错误（通常是 `UV_ETIMEDOUT`）。
+- **Dns**：`Resolver::Create` + `Lookup(host, ResolveOptions{service, timeout})`，`bytes` 记地址条数。
+- **Tls**：单次 TCP 建连后建 `TlsContext`（`ca_pem` 或默认信任库 + `server_name` SNI）并
+  `TlsStream::Handshake(deadline.Token())`；整体耗时含 TCP 与握手，detail 记录 ALPN。
+- **Http**：`http::Client::Get(url)`，`http_status` 记响应码、`bytes` 记 body 字节，4xx/5xx 仍
+  保留 status 但 `ok=false`；`verify_peer=false` 时注入不校验的客户端 TLS 上下文。
+- **Icmp / Tracert**：默认关闭（`UVPP_PROBE_ICMP` 开启且宿主允许 raw socket 才可用）。默认构建
+  `DetectCapabilities()` 返回 `icmp=false` 与原因，`Icmp`/`Tracert` 返回 `UV_ENOTSUP` 且
+  `capability_unavailable=true`，不因无权限阻塞或抛出。
+
+测试 `tests/test_probe.cc` 7 条：TCP 建连耗时与 `kBackground` 额度消耗、UDP 三包收发与 RTT 统计、
+DNS localhost、TLS 受信 CA + 主机名握手、HTTP 200/404、ICMP 能力不可用标记；示例
+`examples/probe_diag.cc` 打印全部探针结果。默认构型 654 用例 / 77 组，QUIC 构型 675 用例 / 78 组。
+
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
