@@ -1278,6 +1278,63 @@ client->Connect(uvpp::Pipe::Name("uvpp-demo"), [](int status) { /* status < 0 �
 
 配套的三个观测/调优接口，别和 uvpp 自己的缓冲搞混：`SetKernelSendBufferSize/SetKernelRecvBufferSize` 改的是**内核** `SO_SNDBUF/SO_RCVBUF`（`0` 表示回到系统默认，OS 可能翻倍），`Tcp::SetReadBufferSize` 改的是 uvpp 复用给 `uv_read_start` 的那块用户态缓冲，`WriteQueueSize()`（TCP/Pipe）与 `SendQueueSize()/SendQueueCount()`（UDP）是背压信号——持续增长就该自己限流。
 
+## 日志与指标：`log.h`、`log_mmap.h`、`metrics.h`（v3.61–v3.64）
+
+### 统一日志抽象与可选后端
+
+`uvpp::log::Logger` 只依赖回调接口 `log::Sink`：`Record` 带级别、Unix 纳秒时间戳、线程 ID、tag 与消息；`Write()` 返回错误码，失败只计入 `stats()`，不影响业务。默认全局实例为 `log::Default()`（便捷函数 `log::Info/Warn/Error...`），可用 `MemorySink` 做测试，也可注入任意自定义 `Sink` 替换后端。核心不硬链任何日志库；日志写入失败不抛异常、不改变业务错误码。
+
+```cpp
+#include <uvpp/log.h>
+
+uvpp::log::MemorySink sink;
+uvpp::log::SetSink(&sink);
+uvpp::log::SetLevel(uvpp::log::Level::kDebug);
+uvpp::log::Info("boot", "service started");
+```
+
+两个可选插件（均默认关闭，关闭时返回 `UV_ENOTSUP` 且不引入额外依赖）：
+
+- **`log::MmapSink`**（`-DUVPP_LOG_MMAP=ON`）：纯自研 mmap 环形缓冲日志，不依赖 Mars。写入只推环形缓冲，后台按 `flush_interval` 刷成文本归档，支持按大小/日期滚动、按天数与文件数清理、进程异常退出后恢复未刷帧；环满或 IO 失败可丢帧计数并可配置 `fallback` Sink。跨 POSIX `mmap/msync` 与 Windows `CreateFileMappingW/MapViewOfFile`。
+- **`log::MarsXlog`**（`-DUVPP_LOG_MARS_XLOG=ON`）：可选适配 Mars xlog（需提供 `mars/xlog/xlogger_interface.h` 与 xlog 库），复用其 mmap 缓冲、zlib/zstd 压缩与崩溃保日志能力；`Create(Options)` 失败或未编译时返回 `UV_ENOTSUP`，`available()` 可查询。
+
+### 轻量无依赖指标框架
+
+`metrics::Registry` 在内存中预注册四类核心句柄，热路径只做原子操作：
+
+| 类别 | 核心指标 |
+| --- | --- |
+| 连接 | `uvpp.connections.attempts/created/active/closed/failed/timeouts` |
+| 传输 | 收发字节/包数、RTT/jitter 直方图、重传/丢包、队列深度 |
+| 缓存 | 命中/未命中/淘汰/驻留字节 |
+| 打洞 | STUN 请求、候选对成功/失败、检查耗时直方图、relay 降级 |
+
+`Counter`/`Gauge`/`Histogram` 无锁原子累加；`Reporter` 按 `interval` 定时批量产出 `ReportBatch`（counter/histogram 差量、gauge 当前值），采样策略（`All`/`None`/`Probability`/`MaxKeys` 或自定义回调）完全由业务决定；库不内置网络发送，也不引入 OpenTelemetry/Prometheus。`UVPP_METRICS=OFF`（`UVPP_HAS_METRICS=0`）时所有句柄内联为空，热路径零开销。
+
+```cpp
+#include <uvpp/metrics.h>
+
+uvpp::metrics::Registry registry;
+auto* requests = registry.AddCounter("biz.requests");
+requests->Inc();
+
+uvpp::metrics::ReporterOptions options;
+options.interval = std::chrono::seconds(5);
+options.callback = [](const uvpp::metrics::ReportBatch& batch) {
+  // 这里交给业务日志/消息队列/监控服务
+};
+auto reporter = uvpp::metrics::Reporter::Create(&registry, std::move(options));
+if (reporter) (*reporter)->Start();
+```
+
+### 与现有组件接线
+
+- **`transport::Router`**：设置 `Router::Options::sink = std::make_shared<metrics::BridgeSink>(&registry)`，`BridgeSink` 把既有 `MetricSink` 字符串事件无锁映射到 `Registry` 预注册句柄；`RouterStream` 同时上报 `transport.bytes_written` 与 `bytes_read`。未知事件只累计 `BridgeSink::stats().unmapped`。
+- **`piece::Cache`**：`CacheOptions::metrics = &registry.core()`，`Put/Find` 与淘汰/删除路径直接更新命中、未命中、淘汰、驻留字节。
+- **`ice::Agent`**：`AgentOptions::metrics = &registry.core()`，连接性检查更新 STUN 请求、候选对成功/失败、检查耗时与 relay 降级计数；不改变原有 `ice::Stats`。
+
+`Registry` 必须比组件或 `BridgeSink` 活得久；`metrics` 字段默认 `nullptr`，不接线时无额外分配。完整设计见 `docs/DESIGN.md` §17.69–§17.72，新增测试覆盖真实 Router TCP 事件、真实分片缓存与双 Agent loopback ICE 连接。
+
 ## 线程模型
 
 libuv 的硬约束：**一个 loop 只能被一个线程驱动；`uv_close`、`uv_timer_start`、`uv_stop` 都不是线程安全的**。uvpp 把这条规则显式化：
@@ -1435,11 +1492,11 @@ cmake -S . -B build -DUVPP_BUILD_SHARED=ON
 ## 目录结构
 
 ```
-include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h / dns.h，拨号见 dialer.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h，多 loop 见 loop_pool.h，接口枚举见 interface.h，主机事实见 os.h，随机数见 random.h，子进程见 process.h，socket 选项见 socket_options.h，分帧见 codec.h，内存传输见 mock_stream.h，过滤器见 filter.h，前向纠错见 fec.h，HTTP 与 WebSocket 见 http.h / websocket.h，高层见 http_client.h / http_server.h / ws_client.h / url.h，内容编码见 compress.h，信令见 signaling*.h（含 signaling_router.h），限速与优先级见 throttle.h，缓存见 cache.h（`Lru`/`Fifo`/`Lfu`/`Slru` + 可选 `WTinyLfu`/`Arc`），热度统计见 heat.h，分片缓存与预读见 piece.h，块存储见 block.h，取片调度见 pcdn_scheduler.h，资源水位见 resource.h，CDN 出片服务见 pcdn_server.h，P2P 多流复用见 p2p_mux.h，任务编排与进度上报见 deploy_task.h，熔断见 circuit_breaker.h，STUN 完整性与主备重传见 stun.h，TURN 客户端见 turn.h（控制面/数据面统一分派 + `SendNow` 同步数据面；中继数据面、ICE-Lite、`Restart()`、每对失败预算与检查限速见 ice.h），摘要与两级校验见 hash.h，QUIC 见 quic.h（封装 msquic，`-DUVPP_QUIC=ON` 默认关），拨测见 probe.h，路由与状态见 transport_router.h / connection_state.h / metric_sink.h / bandwidth_estimator.h，部署与弱网联调见 docs/DEPLOYMENT.md）
+include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h / dns.h，拨号见 dialer.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h，多 loop 见 loop_pool.h，日志见 log.h / log_mmap.h，指标见 metrics.h，接口枚举见 interface.h，主机事实见 os.h，随机数见 random.h，子进程见 process.h，socket 选项见 socket_options.h，分帧见 codec.h，内存传输见 mock_stream.h，过滤器见 filter.h，前向纠错见 fec.h，HTTP 与 WebSocket 见 http.h / websocket.h，高层见 http_client.h / http_server.h / ws_client.h / url.h，内容编码见 compress.h，信令见 signaling*.h（含 signaling_router.h），限速与优先级见 throttle.h，缓存见 cache.h（`Lru`/`Fifo`/`Lfu`/`Slru` + 可选 `WTinyLfu`/`Arc`），热度统计见 heat.h，分片缓存与预读见 piece.h，块存储见 block.h，取片调度见 pcdn_scheduler.h，资源水位见 resource.h，CDN 出片服务见 pcdn_server.h，P2P 多流复用见 p2p_mux.h，任务编排与进度上报见 deploy_task.h，熔断见 circuit_breaker.h，STUN 完整性与主备重传见 stun.h，TURN 客户端见 turn.h（控制面/数据面统一分派 + `SendNow` 同步数据面；中继数据面、ICE-Lite、`Restart()`、每对失败预算与检查限速见 ice.h），摘要与两级校验见 hash.h，QUIC 见 quic.h（封装 msquic，`-DUVPP_QUIC=ON` 默认关），拨测见 probe.h，路由与状态见 transport_router.h / connection_state.h / metric_sink.h / bandwidth_estimator.h，部署与弱网联调见 docs/DEPLOYMENT.md）
 docs/             DEPLOYMENT.md（部署与 netem 联调手册）、DESIGN.md（设计说明）、PLAN-SIGNALING.md（信令与 P2P 排期）、PLAN-PCDN.md（PCDN 部署分发与拨测评估排期）、PLAN-HARDENING.md（21 条加固清单的逐条判定与 v3.53–v3.60 排期）、QUIC-EVAL.md（msquic/xquic/tquic 三栈实测对比与 3.50 选型结论）
 src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；task.cc + coro_io.cc 为协程层；service.cc 为会话登记与优雅关停；resolve.cc + 每平台一个后端；dns.cc 为解析缓存；dialer.cc 为 Happy Eyeballs 竞速；fs.cc）
 tests/            自研轻量测试框架 + 87 组用例（730 个；非 QUIC 构型 709 个）
-examples/         43 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 组播与接口 / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停 / 拨号竞速 / TLS 回显与证书轮换 / QUIC 回显（`UVPP_QUIC=ON`） / 消息分帧 / 过滤链 / 丢包链上的 FEC / HTTP / WebSocket / HTTP 客户端（含 ws 回显与优雅停） / 多 loop 同端口服务  / 配置热更新与灰度回滚 / BufferChain 与池水位 / WeightedQueue 与 CookieGuard / HTTP 连接池与路径 MTU / 跨节点 trace 与 loop 看门狗 / 主机事实），全部跑通
+examples/         45 个可运行示例（默认/QUIC 构型；`UVPP_LOG_MMAP=ON` 含 `mmap_logging` 共 46 个；定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 组播与接口 / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停 / 拨号竞速 / TLS 回显与证书轮换 / QUIC 回显（`UVPP_QUIC=ON`） / 消息分帧 / 过滤链 / 丢包链上的 FEC / HTTP / WebSocket / HTTP 客户端（含 ws 回显与优雅停） / 多 loop 同端口服务  / 配置热更新与灰度回滚 / BufferChain 与池水位 / WeightedQueue 与 CookieGuard / HTTP 连接池与路径 MTU / 跨节点 trace 与 loop 看门狗 / 主机事实），全部跑通
 cmake/            Findlibuv.cmake、包配置模板、Android/iOS 工具链
 docs/DESIGN.md    设计说明 + 参考实现缺陷对照
 benchmarks/       离线基准（cache_trace：命中率对比，`-DUVPP_BUILD_BENCHMARKS=ON`）
@@ -1454,45 +1511,20 @@ CHANGELOG.md      按版本记录的变更（3.0.0 起）
 - 不做常驻 `StreamReader`（"后台一直读、前方走队列"）：会让"谁拥有缓冲"变成第二个生命周期问题。`Read()` 每次一块 + `ReadExactly`/`ReadUntil` 的残留缓冲已经覆盖分帧需求。`Write()` 仍是拷贝语义（libuv 的 `uv_write` 拷贝到请求里）：零拷贝版本要调用方保证缓冲活到写完，等 `Buffer`/写请求池落地再谈。
 - 不做 M:N 调度器（把 N 个 loop 上的协程搬来搬去）：协程帧与句柄、loop、线程都强绑定，跨 loop 迁移就是 `uv_*` 层面的不支持，包一层也变不出来。
 - 不做 `ping` / `tracert`：`uv_poll` 能等到 ICMP 原始套接字可读，但收发 ICMP、构造/校验报文、TTL 递减与路由推断都是网络诊断模块的活，不属于"libuv 的 C++ 壳"。真的需要时用 `Tcp/Udp` + `RawSocket` 的建议方案见 DESIGN §18。
-- 不做基于 libuv 的共享内存日志库：那是日志管道（共享内存布局 + 消费端 + 落盘 + 轮转），libuv 只能提供"谁来定时 flush"，把它塞进 uvpp 会让一个事件循环库背上日志语义。
+- 不把日志后端绑定到核心：`log::` 只提供 `Sink` 抽象，`MmapSink`/`MarsXlog` 都是默认关闭的可选插件；业务可随时替换自定义 Sink，核心不硬链日志库。
 - 不做跨 loop 的句柄迁移（libuv 不支持）。
 - 不隐藏线程规则：除了上表列出的接口，其余都要求 loop 线程，uvpp 用 `IsLoopThread()` 显式暴露而不是猜测。
 
-## 计划中：分布式信令与 PCDN-P2P 信令服务
+## 已落地：分布式信令与 PCDN-P2P 能力（v3.26–v3.64）
 
-一份完整的服务端/客户端需求（身份分配、资源目录同步、资源查询、P2P 协商、调度与策略、集群路由）已经拆成
-可落地的形状，写在 **`docs/PLAN-SIGNALING.md`**：哪些进库、哪些留接口、线格式（帧头 + TLV）、会话状态机、
-可靠性模型、存储与集群契约、错误码表、以及分版验收标准。命名空间用 `signaling::`（`signal.h` 已经是
-`uv_signal` 的封装，不复用那个名字）。
+`docs/PLAN-SIGNALING.md`、`docs/PLAN-PCDN.md` 与 `docs/PLAN-HARDENING.md` 中的计划版本均已实现并标记完成（逐版记录见 `CHANGELOG.md`）：
 
-排期与前置依赖（每版的退出条件在计划文档里）：
+- **信令与组网**：`tlv::`、`signaling::`（帧/会话/目录同步/查询订阅/协商/策略/运维面/集群路由）、`p2p::Socket` 单端口复用、`stun::`（含 MESSAGE-INTEGRITY 与主备重传）、`ice::`（含 Lite、Restart、relay 数据面与候选对预算）、`turn::` 客户端、`nat::`（NAT-PMP/PCP）。
+- **PCDN 与加固**：`hash::`/`verify::` 两级校验、`piece::Cache`/`Reader`、`block::Store`、`pcdn::Scheduler`/`Server`、`deploy::TaskManager`、`resource::Registry`、`p2p::Mux`、`circuit::Breaker`、`config::SnapshotStore`、`transport::Router`、`probe::`、`watchdog`/`chaos` 测试注入，以及 TLS 轮换/多证书、WFQ/pacing、Path MTU、TraceId 等生产加固能力。
+- **QUIC**：`-DUVPP_QUIC=ON -DUVPP_MSQUIC_ROOT=<prefix>` 接入 msquic，三栈实测对比见 `docs/QUIC-EVAL.md`；关闭开关时核心零 QUIC 依赖。
+- **可观测性（v3.61–v3.64）**：统一日志抽象、可选 Mars xlog 适配、自研 mmap 日志插件、无依赖指标框架，以及 Router / 分片缓存 / ICE 的真实指标接线（见上文「日志与指标」）。
 
-| 版本 | 内容 | 依赖 |
-| --- | --- | --- |
-| 3.26 | `uvpp/tlv.h`：TLV 编解码（保序、未知字段透传）——**已完成**（v3.26.0） | — |
-| 3.27 | `uvpp/ice.h`：`ice::Agent` / 候选 / 连通性检查 / nomination——**已完成**（v3.27.0） | `stun::`（3.24）、`nat::`（3.25） |
-| 3.28 | `uvpp/signaling.h`：帧/消息/`Client`/`Server`/`Session`、seq+ack+去重+离线队列、内存后端——**已完成**（v3.28.0） | 3.26、3.27 |
-| 3.29 | `uvpp/signaling_catalog.h`：资源目录同步（增量/全量/状态、租期、限流）——**已完成**（v3.29.0） | 3.28 |
-| 3.30 | `uvpp/p2p.h`：`p2p::Socket` 单端口复用（KCP + STUN + NAT-PMP 共用一个 `RecvStart`、`Probe` 把可达性一次算齐）——**已完成**（v3.30.0） | 3.24、3.25、3.19 |
-| 3.31 | `uvpp/signaling.h`：可达性注册（`Transport::kKcp`、`Reachability` 三情形、服务端 `peer_endpoint()` 观察出口、`shared_socket` 保证与 NAT 检测同端口）——**已完成**（v3.31.0） | 3.30、3.28 |
-| 3.32 | `uvpp/signaling_query.h`：资源查询与订阅（`QueryService`/`QueryClient`、纯函数打分器、一次性票据台账、订阅推送与去重）——**已完成**（v3.32.0） | 3.31、3.29 |
-| 3.33 | `uvpp/signaling_negotiate.h` + `signaling_policy.h`：P2P 协商与策略下发（预校验顺序、代答 API、超时兜底、双向撤回、策略拉取与紧急阻断）——**已完成**（v3.33.0） | 3.32、3.27 |
-| 3.34 | `uvpp/signaling_ops.h`：节点自述与 `stats` 应答（`NodeSnapshot` + `Pack`/`Parse` + `ToPrometheus`）、`ServiceReply` 三态、会话迁移用例、`examples/signaling_soak.cc`——**已完成**（v3.34.0） | 3.33 |
-| 3.35 | `uvpp/signaling_router.h`：`Router`/`LocalRouter`/`ClusterRouter`/`PeerLink`、`neg_id` 编码归属节点、服务级转发（`NegotiationService`/`PolicyService` 走路由器）、`LinkQuality` 按 `node`+`peer` 导出——**已完成**（v3.35.0） | 3.34 |
-| 3.49 | ICE 增强：`ice::Role::kLite`（只应答不检查不提名）、`Agent::Restart()`（换 ufrag/password、清 pairs、保留远程候选、只留 relay 后重收集本地）、`max_pair_failures` 失败预算 + `max_checks_per_second` 检查限速、relay 数据面接线（`RelayAllocator::SendViaRelay/TrySendViaRelay/ReceiveViaRelay`、`turn::Allocator` 权限缓存 + `Client::SendNow`、中继上的检查与收发、`Stats::relay_checks/relay_data_sent/relay_data_received`，无数据面才计 `relay_pairs_skipped`）+ `turn::Client` 按形状统一分派控制面/数据面——**已完成**（v3.49.0） | 3.48、3.27 |
-| 3.48 | `uvpp/turn.h`：TURN 客户端——`turn::Client`（401 挑战后同事务号重发并签名、Allocate/Refresh/CreatePermission/BindChannel/Deallocate、ChannelData 4 字节头分流收发、Send indication 退化、`RenewalInterval` 半寿命续约、486/508→`UV_ENOSPC` 等错误码翻译）+ `turn::Allocator` 实现 `ice::RelayAllocator`，`ice::Agent::GatherRelay` 收下 relay 候选而本版不建 pair（计入 `Stats::relay_pairs_skipped`）——**已完成**（v3.48.0） | 3.47、3.27 |
-| 3.47 | `uvpp/stun.h`：MESSAGE-INTEGRITY（HMAC-SHA1/SHA-256，RFC 5769 向量验过）+ FINGERPRINT 重算 + `LongTermSecret`（MD5(username:realm:password)）+ `Client::ExchangeAny` 主备重传（同一服务器先打死、RTO 指数退避夹上限、换服务器归零、取消不参与切换）——**已完成**（v3.47.0） | 3.46、3.24 |
-| 3.46 | `uvpp/circuit_breaker.h`：熔断——`circuit::Breaker`（按 `(peer, transport)` 记样本窗：连续失败/超时率/失败率三条触发线、冷却期内失败不延长冷却、半开受控探测与恢复清窗、人工阻断互不覆盖、迟到回执只记账、键表 LRU 有界、`OpenKeys`/`Forget`）——**已完成**（v3.46.0） | 3.45、3.44 |
-| 3.45 | `uvpp/deploy_task.h`：PCDN 任务编排——`deploy::TaskManager`（纯决策层、时间由调用方传入：提交校验 + 断点跳过、优先级与并发上限、每任务在途块上限、失败重试与终态原因、取消回收、进度上报带 `seq` 与指数退避、17 项统计）——**已完成**（v3.45.0） | 3.44、3.43、3.42 |
-| 3.44 | `uvpp/resource.h` + `uvpp/pcdn_server.h` + `uvpp/p2p_mux.h`：资源水位与准入（`resource::Registry`/`Slot`，`Handle` 自动扣账、四类桶、tag 归属、越线告警一次、硬上限拒 `UV_EMFILE`）、CDN 出片服务（`pcdn::Server`：票据三查 + 一次性台账、对端/全局在途配额、只服务 `kSealed`、三路独立 `Limiter`）、P2P 多流复用（`p2p::Mux`：`Role` 分奇偶流 id、12 字节大端头一报一帧、信用制窗口、半关/Reset、未知流回 `kReset`、畸形报文拒收）——**已完成**（v3.44.0） | 3.43、3.42 |
-| 3.43 | `uvpp/pcdn_scheduler.h`：取片调度——`pcdn::Scheduler`（按分数挑源 + 每源/全局在途上限、连续分片组批、一片一个 owner、失败换源并排除、超时收回降权、P2P 全失败自动回源）——**已完成**（v3.43.0） | 3.41、3.42 |
-| 3.42 | `uvpp/block.h`：块存储——`block::Store`（一块一目录、meta 尾校验 + 原子 rename、`kPartial→kSealed`/`kCorrupt` 隔离、重启扫描自愈、块数/字节配额 + LRU、按需 `Verify`），半截块对外不可见（`UV_EAGAIN`），封块单向门——**已完成**（v3.42.0） | 3.41、3.38 |
-| 3.41 | `uvpp/piece.h`：分片缓存与预读调度——`piece::Cache`（条数 + 字节双预算、LRU、按 `Group` 级联删除、`evicted_bytes`/`bytes_resident` 记账、超单片上限拒收而不清场）+ `piece::Reader`（顺序检测、预读窗口、在途去重、`max_inflight` 让路、随机模式退让、失败不推进游标、序号不回绕），Reader **不做 IO**，只产出 `Plan`——**已完成**（v3.41.0） | 3.39 |
-| 3.40 | `uvpp/heat.h`：`heat::Counter`（count-min 上界估计 + Space-Saving TopK 与误差界 + epoch 惰性半衰 + 可下发的候选集快照）——**已完成**（v3.40.0） | 3.37 |
-| 3.39 | `uvpp/cache.h` 新增 `cache::WTinyLfu`（1% window + 主段 + count-min 频率草图）与 `cache::Arc`（T1/T2 + B1/B2 影子 + 自适应 `p`），`Stats` 增 `admissions`/`rejections`、`Options` 增 `window_share`；`benchmarks/cache_trace.cc` 给出四类 trace × 六个策略的命中率表（默认仍是 `Slru`：wtlfu 在扫描/漂移上略负）——**已完成**（v3.39.0） | 3.37 |
-| 3.38 | `uvpp/hash.h`：`hash::Hasher` 流式摘要（`XXH64` 内置、`SHA-256` 走 OpenSSL、`XXH3` 无上游时如实 `UV_ENOTSUP`）+ `verify::Policy`/`Algorithms`/`Stats` 两级校验与分开计数的失败指标——**已完成**（v3.38.0） | 3.22、3.37 |
-| 3.37 | `uvpp/cache.h`：`cache::Lru`/`Fifo`/`Lfu`/`Slru` 四个策略 + 统一 `Options`（容量、TTL、SLRU 段配额）与 `Stats`（命中/未命中/插入/覆盖/淘汰/过期/升降段），`SweepExpired` 有界清扫——**已完成**（v3.37.0） | 3.36 |
-| 3.36 | `filter::Stage` 顺序校验（构造期拒绝压密文/压完再序列化/同层叠加）+ `uvpp/throttle.h`：`throttle::Limiter`（三档共享预算、单向借用、`Refund` 退额度）与 `throttle::RateLimitedStream`（写前等额度、先付后写、取消退回）——**已完成**（v3.36.0） | 3.22、3.34 |
+各版本验收条件、设计取舍与遗留限制分别见 `docs/PLAN-SIGNALING.md`、`docs/PLAN-PCDN.md`、`docs/PLAN-HARDENING.md` 与 `docs/DESIGN.md`。
 
 ## 许可
 
