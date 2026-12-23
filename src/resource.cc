@@ -4,6 +4,7 @@
 
 #include <uvpp/resource.h>
 
+#include <algorithm>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -45,6 +46,8 @@ struct Registry::Impl {
   std::function<void(Kind, std::uint64_t)> warn_handler;  // 只在锁内读写，锁外调用
   std::uint64_t refusals = 0;
   std::uint64_t warnings = 0;
+  std::array<std::uint64_t, kKindCount> acquired{};
+  std::array<std::uint64_t, kKindCount> released{};
 
   explicit Impl(Options opt) : options(std::move(opt)) {
     for (std::size_t i = 0; i < kKindCount; ++i) {
@@ -140,6 +143,7 @@ Result<Slot> Registry::Reserve(Kind kind, std::string_view tag) {
     }
     state.current.fetch_add(1, std::memory_order_relaxed);
     ++current;
+    ++impl_->acquired[i];
     impl_->AddTag(i, std::string(tag), 1);
     fire = impl_->AfterChange(i);
   }
@@ -155,6 +159,7 @@ void Registry::Acquire(Kind kind, std::string_view tag) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     KindState& state = impl_->kinds[i];
     current = state.current.fetch_add(1, std::memory_order_relaxed) + 1;
+    ++impl_->acquired[i];
     impl_->AddTag(i, std::string(tag), 1);
     fire = impl_->AfterChange(i);
   }
@@ -173,6 +178,7 @@ void Registry::Release(Kind kind, std::string_view tag) {
       return;  // 释放多于持有：忽略，绝不让计数下溢成 2^64
     }
     current = state.current.fetch_sub(1, std::memory_order_relaxed) - 1;
+    ++impl_->released[i];
     impl_->AddTag(i, std::string(tag), -1);
     fire = impl_->AfterChange(i);
   }
@@ -197,9 +203,57 @@ Snapshot Registry::Get() const {
     snapshot.current[i] = impl_->kinds[i].current.load(std::memory_order_relaxed);
     snapshot.limits[i] = impl_->kinds[i].limits;
   }
+  for (std::size_t i = 0; i < kKindCount; ++i) {
+    snapshot.acquired[i] = impl_->acquired[i];
+    snapshot.released[i] = impl_->released[i];
+  }
   snapshot.refusals = impl_->refusals;
   snapshot.warnings = impl_->warnings;
   return snapshot;
+}
+
+std::vector<TagCount> Registry::LiveTags(Kind kind) const {
+  std::vector<TagCount> result;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    const auto& tags = impl_->kinds[Index(kind)].tags;
+    result.reserve(tags.size());
+    for (const auto& entry : tags) {
+      if (entry.second != 0) result.push_back(TagCount{entry.first, entry.second});
+    }
+  }
+  std::sort(result.begin(), result.end(), [](const TagCount& a, const TagCount& b) {
+    if (a.count != b.count) return a.count > b.count;
+    return a.tag < b.tag;
+  });
+  return result;
+}
+
+Audit Registry::Inspect() const {
+  Audit audit;
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  for (std::size_t i = 0; i < kKindCount; ++i) {
+    const KindState& state = impl_->kinds[i];
+    audit.snapshot.current[i] = state.current.load(std::memory_order_relaxed);
+    audit.snapshot.limits[i] = state.limits;
+    audit.snapshot.acquired[i] = impl_->acquired[i];
+    audit.snapshot.released[i] = impl_->released[i];
+    std::uint64_t tagged = 0;
+    for (const auto& entry : state.tags) {
+      if (entry.second == 0) continue;
+      audit.tags[i].push_back(TagCount{entry.first, entry.second});
+      tagged += entry.second;
+    }
+    std::sort(audit.tags[i].begin(), audit.tags[i].end(),
+              [](const TagCount& a, const TagCount& b) {
+                if (a.count != b.count) return a.count > b.count;
+                return a.tag < b.tag;
+              });
+    audit.untagged[i] = audit.snapshot.current[i] > tagged ? audit.snapshot.current[i] - tagged : 0;
+  }
+  audit.snapshot.refusals = impl_->refusals;
+  audit.snapshot.warnings = impl_->warnings;
+  return audit;
 }
 
 void Registry::SetWarnHandler(std::function<void(Kind, std::uint64_t)> handler) {
@@ -227,6 +281,8 @@ void Registry::ResetForTest() {
   }
   impl_->refusals = 0;
   impl_->warnings = 0;
+  impl_->acquired.fill(0);
+  impl_->released.fill(0);
 }
 
 // ---------------------------------------------------------------------------

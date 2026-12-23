@@ -143,7 +143,7 @@ PCDN 的实际单位是 **8 KB 的 piece**，按片加权已经能表达"信令 
 
 | 版本 | 内容 | 优先级 | 退出条件 |
 | --- | --- | --- | --- |
-| **3.53** | `CancelCause`（reason code + 传播）+ 回收计数 + 孤儿巡检；`resource::Registry`（句柄/fd/协程帧/连接四类计数、tag 归属、阈值拒绝新建） | P0 | 取消根任务后子流/定时器全部关闭且计数归零；超阈值时 `Create` 返 `UV_EMFILE` 而不是继续吃 fd |
+| **3.53** ✅ | `CancelCause`（reason code + 传播）+ 回收计数 + 孤儿巡检；`resource::Registry`（句柄/fd/协程帧/连接四类计数、tag 归属、阈值拒绝新建）——**已完成 v3.53.0**：`CancelCause{reason,text}` 随父取消原样传播、首次原因获胜、`Cancel()` 默认 `UV_ECANCELED`，并修复无 loop 的取消源不执行 hooks 导致子源收不到取消的问题；`Deadline` 置 `UV_ETIMEDOUT/"deadline"`、`ErrGroup` 首个失败传播真实错误码；`resource::Registry` 增加 `acquired/released` 计数、`LiveTags()` 与 `Inspect()` 孤儿巡检；`Loop::RegisterCoroutine/UnregisterCoroutine` 自动计入/归还 `kCoroutine`（销毁清场路径同步扣账）；新增 6 条用例、**667 用例 / 79 组**（默认构型） | P0 | 取消根任务后子流/定时器全部关闭且计数归零；超阈值时 `Reserve` 返 `UV_EMFILE` 而不是继续吃 fd（全部满足） |
 | ~~3.54~~ | `circuit::Breaker`——**已提前到 v3.46.0 交付**（按 `(peer, transport)` 样本窗失败率/超时率/连续失败三条线、冷却不延长、半开受控探测、恢复清窗、人工阻断互不覆盖、键表 LRU 有界、14 条用例） | P0 | 已满足：熔断后新请求立刻失败并带 `Reason`；冷却后半开一次成功即恢复；与 `SetPeerPolicy` 互不覆盖 |
 | **3.55** | `signaling` caps（`tlv` 子字段）+ `Session::capabilities()`；`config::Snapshot`（不可变 + 版本 + 校验和 + 原子换指针 + 回滚 + 灰度 tag 表达式） | P0/P1 | 老端收到未知 caps tag 逐字节透传且功能降级；坏快照被校验和拒绝且保留上一版 |
 | **3.56** | TLS context 轮换（`NotAfter()` + 过期预警 + 多证书 SNI + 套件白名单）；`signaling` `kRekey` | P0 | 轮换后新连接用新证书、老连接不断；过期前 N 天指标非零；rekey 后双方用新 key 收发 |

@@ -4220,6 +4220,26 @@ DNS localhost、TLS 受信 CA + 主机名握手、HTTP 200/404、ICMP 能力不�
   同一消息回显），`examples/router_fallback.cc`；默认构型 661 用例 / 78 组，QUIC 构型 682 / 79 组。
 
 
+## 17.62 取消原因、资源回收与孤儿巡检（v3.53.0）
+
+- **`CancelCause`**（`cancel.h`）：每个取消状态带 `{reason, text}`（`reason==0` 表示未取消）。
+  `CancelSource::Cancel(reason=0, text=nullptr)` 的 `0` 归一化为 `UV_ECANCELED`，首次取消获胜、
+  后到调用不改原因；`CancelToken::reason()/cause()` 读取。`CancelSource::Derived()` 的父 hook
+  把父状态完整原因传给子状态；无 loop 的取消源也同步执行 hooks（修复此前提前 return 导致子源收不到
+  取消的问题）。`Deadline` 到点置 `UV_ETIMEDOUT/"deadline"`；`ErrGroup` 把首个成员失败错误码
+  作为取消原因传给其余成员。
+- **资源回收计数与孤儿巡检**（`resource.h`）：`Snapshot` 增加 `acquired[]`/`released[]`（含 `Slot`
+  析构自动归还），`LiveTags(kind)` 返回仍存活的 tag 及数量（按数量降序），`Inspect()` 返回完整
+  `Audit{snapshot, tags[], untagged[]}`；`ResetForTest()` 同步清零累计计数。
+- **协程帧自动源头**：`Loop::RegisterCoroutine()` 成功登记时 `Acquire(kCoroutine)`，
+  `UnregisterCoroutine()`、loop 析构的 `DestroyCoroutines()` 清场路径对称 `Release(kCoroutine)`；
+  因此 `resource::Registry::Global().Current(kCoroutine)` 可直接观测在飞协程帧，根任务取消后与
+  `LiveCoroutines()` 一起归零。
+- **测试**：`tests/test_cancel_resource.cc` 6 条（默认原因/首次获胜、派生继承与父不受影响、`Deadline`
+  超时原因、资源计数与孤儿审计、协程帧自动计数与回收、根取消回收子任务后计数回基线）；默认构型
+  **667 用例 / 79 组**，QUIC 构型 **688 用例 / 80 组**。
+
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

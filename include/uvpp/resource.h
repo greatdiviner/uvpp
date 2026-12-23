@@ -46,6 +46,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include <uvpp/export.h>
 #include <uvpp/result.h>
@@ -86,8 +87,24 @@ struct Options {
 struct Snapshot {
   std::array<std::uint64_t, kKindCount> current{};
   std::array<Limits, kKindCount> limits{};
+  std::array<std::uint64_t, kKindCount> acquired{};  ///< 累计成功计数（Reserve/Acquire）
+  std::array<std::uint64_t, kKindCount> released{};  ///< 累计回收计数（Release，含 Slot 析构）
   std::uint64_t refusals = 0;  ///< `Reserve` 被拒的次数（全部类别合计）
   std::uint64_t warnings = 0;  ///< 越线告警次数
+};
+
+/// 一个仍存活的归属标签（孤儿巡检用）。
+struct TagCount {
+  std::string tag;
+  std::uint64_t count = 0;
+};
+
+/// 一次完整审计：水位快照 + 各类仍存活的标签。`tags` 里非零项就是当前
+/// 还没归还的资源归属，排在前面的通常是泄漏或长连接热点。
+struct Audit {
+  Snapshot snapshot;
+  std::array<std::vector<TagCount>, kKindCount> tags;
+  std::array<std::uint64_t, kKindCount> untagged{};
 };
 
 class Registry;
@@ -139,6 +156,10 @@ class UVPP_API Registry {
   std::uint64_t Current(Kind kind) const noexcept;
   std::uint64_t Tagged(Kind kind, std::string_view tag) const;
   Snapshot Get() const;
+  /// 仍存活的归属标签，按 count 降序、同数按 tag 升序。
+  std::vector<TagCount> LiveTags(Kind kind) const;
+  /// 完整孤儿巡检：快照 + 各标签存活量 + 未归属余量。
+  Audit Inspect() const;
 
   /// 越线时的回调（在锁外调用）。同一类在回落到 `warn` 一半以下之前不会再次触发。
   void SetWarnHandler(std::function<void(Kind, std::uint64_t)> handler);

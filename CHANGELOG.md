@@ -1,3 +1,17 @@
+## 3.53.0
+
+### 取消原因传播、资源回收计数与协程帧自动审计（`cancel.h` / `resource.h`）
+
+- **`CancelCause`**：`CancelSource::Cancel(reason=0, text=nullptr)`、`CancelToken::reason()/cause()`；
+  默认原因 `UV_ECANCELED`，首次取消原因获胜；`Derived()` 子源继承父源的完整原因；无 loop 的取消源
+  也同步传播 hooks。`Deadline` 标记 `UV_ETIMEDOUT/"deadline"`，`ErrGroup` 传播首个成员错误码。
+- **资源审计**：`resource::Snapshot` 新增 `acquired`/`released` 累计计数；`LiveTags(kind)` 与
+  `Inspect()` 返回存活 tag 及数量、未归属余量，用于孤儿/泄漏巡检。
+- **自动源头**：`Loop` 的协程帧登记/注销/销毁清场路径自动 `Acquire/Release(kCoroutine)`；
+  `Registry::Global().Current(kCoroutine)` 可直接观测在飞协程。
+- **测试**：新增 `tests/test_cancel_resource.cc` 6 条；默认构型 667 用例 / 79 组，QUIC 构型 688 /
+  80 组。
+
 ## 3.52.0
 
 ### `transport_router.h` / `metric_sink.h` / `connection_state.h` / `bandwidth_estimator.h`

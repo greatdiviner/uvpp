@@ -181,7 +181,7 @@ Deadline::Deadline(Loop* loop, std::chrono::milliseconds timeout)
     return;
   }
   auto source = source_;
-  timer_ = target->RunAfter(timeout, [source]() { source->Cancel(); });
+  timer_ = target->RunAfter(timeout, [source]() { source->Cancel(UV_ETIMEDOUT, "deadline"); });
 }
 
 Deadline::Deadline(Loop* loop, std::chrono::milliseconds timeout, CancelToken parent)
@@ -191,7 +191,7 @@ Deadline::Deadline(Loop* loop, std::chrono::milliseconds timeout, CancelToken pa
     return;
   }
   auto source = source_;
-  timer_ = target->RunAfter(timeout, [source]() { source->Cancel(); });
+  timer_ = target->RunAfter(timeout, [source]() { source->Cancel(UV_ETIMEDOUT, "deadline"); });
 }
 
 Deadline::~Deadline() {
@@ -270,7 +270,7 @@ void ErrGroupState::Fail(int code) noexcept {
     return;  // first failure wins
   }
   if (source != nullptr) {
-    source->Cancel();
+    source->Cancel(code, "group member failed");
   }
 }
 

@@ -6,15 +6,24 @@
 
 #include <uvpp/loop.h>
 
+#include <uv.h>
+
 namespace uvpp {
 namespace detail {
 
-void CancelState::Cancel() noexcept {
-  if (cancelled.exchange(true, std::memory_order_acq_rel)) {
-    return;
+void CancelState::Cancel(int reason, const char* text) noexcept {
+  const int effective = reason != 0 ? reason : UV_ECANCELED;
+  int expected = 0;
+  if (!cancel_reason.compare_exchange_strong(expected, effective, std::memory_order_acq_rel)) {
+    return;  // already cancelled: the first cause wins, later calls are no-ops
   }
+  cancel_text.store(text, std::memory_order_release);
+  cancelled.store(true, std::memory_order_release);
   Loop* target = loop;
   if (target == nullptr) {
+    // A loop-less source (and its derived children) still propagates to child
+    // states synchronously; there is no loop to hop to.
+    RunHooks();
     return;
   }
   // Hooks resume coroutines and touch libuv handles, so they must run on the
@@ -31,6 +40,11 @@ void CancelState::Cancel() noexcept {
   // runs unless the loop itself is gone - in which case nothing will run and
   // nobody is waiting any more either.
   target->Post([self]() { self->RunHooks(); });
+}
+
+CancelCause CancelState::cause() const noexcept {
+  return {cancel_reason.load(std::memory_order_acquire),
+          cancel_text.load(std::memory_order_acquire)};
 }
 
 CancelState::~CancelState() {
@@ -51,9 +65,14 @@ void CancelState::AttachParent(const std::shared_ptr<CancelState>& parent_state)
   // Weak on purpose: a strong capture would be a cycle (parent hook -> child ->
   // parent) and the pair would never be freed.
   std::weak_ptr<CancelState> weak = weak_from_this();
-  parent_hook = parent_state->Add([weak]() {
+  std::weak_ptr<CancelState> weak_parent = parent_state;
+  parent_hook = parent_state->Add([weak, weak_parent]() {
     if (auto self = weak.lock()) {
-      self->Cancel();
+      const CancelCause cause = [&]() {
+        if (auto parent = weak_parent.lock()) return parent->cause();
+        return CancelCause{};
+      }();
+      self->Cancel(cause.reason, cause.text);
     }
   });
 }

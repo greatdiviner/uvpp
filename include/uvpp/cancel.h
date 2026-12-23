@@ -18,6 +18,18 @@ namespace uvpp {
 
 class Loop;
 
+/// Why a token was cancelled. `reason` is 0 while live, otherwise a libuv
+/// error code (default `UV_ECANCELED`) or an application-defined code; `text`
+/// is an optional static string owned by the caller. A child derived from a
+/// cancelled parent inherits the parent's whole cause.
+struct CancelCause {
+  int reason = 0;
+  const char* text = nullptr;
+
+  bool cancelled() const noexcept { return reason != 0; }
+};
+
+
 namespace detail {
 
 /// One pending operation, shared between an awaiter and the libuv callback that
@@ -68,6 +80,8 @@ struct CancelHook {
 /// would be a cycle).
 struct UVPP_API CancelState : std::enable_shared_from_this<CancelState> {
   std::atomic<bool> cancelled{false};
+  std::atomic<int> cancel_reason{0};
+  std::atomic<const char*> cancel_text{nullptr};
   Loop* loop = nullptr;
 
   std::mutex mutex;
@@ -85,7 +99,11 @@ struct UVPP_API CancelState : std::enable_shared_from_this<CancelState> {
   /// Marks the state cancelled and runs every live hook. Thread-safe: hooks are
   /// dispatched on the loop thread (via Loop::Post) when Cancel() is called from
   /// anywhere else, because they resume coroutines and touch libuv handles.
-  void Cancel() noexcept;
+  /// Cancels once; later calls keep the first cause. `reason == 0` means
+  /// `UV_ECANCELED`; |text| must stay alive for as long as anyone can inspect
+  /// the cause (a string literal is the intended use).
+  void Cancel(int reason = 0, const char* text = nullptr) noexcept;
+  CancelCause cause() const noexcept;
 
   std::shared_ptr<CancelHook> Add(std::function<void()> fn);
 
@@ -139,6 +157,14 @@ class CancelToken {
 
   bool cancelled() const noexcept { return state_ != nullptr && state_->cancelled.load(std::memory_order_acquire); }
   bool valid() const noexcept { return state_ != nullptr; }
+  int reason() const noexcept {
+    return state_ != nullptr ? state_->cancel_reason.load(std::memory_order_acquire) : 0;
+  }
+  CancelCause cause() const noexcept {
+    if (state_ == nullptr) return {};
+    return {state_->cancel_reason.load(std::memory_order_acquire),
+            state_->cancel_text.load(std::memory_order_acquire)};
+  }
 
   const std::shared_ptr<detail::CancelState>& state() const noexcept { return state_; }
 
@@ -155,8 +181,9 @@ class UVPP_API CancelSource {
   explicit CancelSource(Loop* loop = nullptr);
 
   CancelToken Token() const noexcept { return CancelToken(state_); }
-  void Cancel() noexcept { state_->Cancel(); }
+  void Cancel(int reason = 0, const char* text = nullptr) noexcept { state_->Cancel(reason, text); }
   bool cancelled() const noexcept { return state_->cancelled.load(std::memory_order_acquire); }
+  CancelCause cause() const noexcept { return state_->cause(); }
 
   /// A child source that is cancelled when |parent| is cancelled - Go's
   /// `context.WithCancel(parent)`. Cancelling the child does not affect the

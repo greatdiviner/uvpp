@@ -22,6 +22,7 @@
 #include <uvpp/phases.h>
 #include <uvpp/poll.h>
 #include <uvpp/resolve.h>
+#include <uvpp/resource.h>
 #include <uvpp/signal.h>
 #include <uvpp/timer.h>
 
@@ -219,6 +220,7 @@ struct Loop::Impl {
           }
           victim = entry.first;
           coroutines.erase(entry.first);  // erase before destroy: the frame is going away
+          resource::Registry::Global().Release(resource::Kind::kCoroutine);
           break;
         }
       }
@@ -247,6 +249,7 @@ struct Loop::Impl {
         leftover = it->first;
         release = it->second.release;
         coroutines.erase(it);
+        resource::Registry::Global().Release(resource::Kind::kCoroutine);
       }
       if (release != nullptr) {
         release(leftover);
@@ -686,16 +689,31 @@ bool Loop::RegisterCoroutine(void* frame, unsigned (*refcount)(void*) noexcept,
   if (frame == nullptr) {
     return false;
   }
-  std::lock_guard<std::mutex> lock(impl_->coro_mutex);
-  return impl_->coroutines.insert_or_assign(frame, Impl::CoroutineEntry{refcount, continuation, release}).second;
+  bool inserted = false;
+  {
+    std::lock_guard<std::mutex> lock(impl_->coro_mutex);
+    inserted = impl_->coroutines.insert_or_assign(
+                   frame, Impl::CoroutineEntry{refcount, continuation, release})
+                   .second;
+  }
+  if (inserted) {
+    resource::Registry::Global().Acquire(resource::Kind::kCoroutine);
+  }
+  return inserted;
 }
 
 void Loop::UnregisterCoroutine(void* frame) noexcept {
   if (frame == nullptr) {
     return;
   }
-  std::lock_guard<std::mutex> lock(impl_->coro_mutex);
-  impl_->coroutines.erase(frame);
+  bool erased = false;
+  {
+    std::lock_guard<std::mutex> lock(impl_->coro_mutex);
+    erased = impl_->coroutines.erase(frame) > 0;
+  }
+  if (erased) {
+    resource::Registry::Global().Release(resource::Kind::kCoroutine);
+  }
 }
 
 uv_loop_t* Loop::raw() noexcept { return &impl_->loop; }
