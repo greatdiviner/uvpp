@@ -60,6 +60,9 @@ class RouterStream final : public Stream {
     auto result = co_await inner_->Read(std::move(token));
     if (!result) {
       if (result.error() == UV_EOF) MarkClosed("peer eof");
+    } else {
+      metrics::EmitCounter(sink_.get(), "transport.bytes_read",
+                           static_cast<double>(result->size()), LabelFor(kind_), "bytes");
     }
     co_return result;
   }

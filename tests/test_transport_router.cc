@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include <uvpp/metrics.h>
 #include <uvpp/quality.h>
 #include <uvpp/uvpp.h>
 
@@ -69,6 +70,30 @@ struct RecordingSink final : uvpp::metrics::MetricSink {
       if (event == name) return true;
     }
     return false;
+  }
+};
+
+struct TeeSink final : uvpp::metrics::MetricSink {
+  std::shared_ptr<uvpp::metrics::MetricSink> first;
+  std::shared_ptr<uvpp::metrics::MetricSink> second;
+  void OnCounter(std::string_view name, double value, std::string_view labels,
+                 std::string_view unit) override {
+    uvpp::metrics::EmitCounter(first.get(), name, value, labels, unit);
+    uvpp::metrics::EmitCounter(second.get(), name, value, labels, unit);
+  }
+  void OnGauge(std::string_view name, double value, std::string_view labels,
+               std::string_view unit) override {
+    uvpp::metrics::EmitGauge(first.get(), name, value, labels, unit);
+    uvpp::metrics::EmitGauge(second.get(), name, value, labels, unit);
+  }
+  void OnHistogram(std::string_view name, double value, std::string_view labels,
+                   std::string_view unit) override {
+    uvpp::metrics::EmitHistogram(first.get(), name, value, labels, unit);
+    uvpp::metrics::EmitHistogram(second.get(), name, value, labels, unit);
+  }
+  void OnEvent(std::string_view name, std::string_view labels, std::string_view detail) override {
+    uvpp::metrics::EmitEvent(first.get(), name, labels, detail);
+    uvpp::metrics::EmitEvent(second.get(), name, labels, detail);
   }
 };
 
@@ -217,11 +242,16 @@ UVPP_TEST(router, tcp_dial_reports_state_metrics_and_writes) {
   });
   CHECK_TRUE(server != nullptr);
 
+  uvpp::metrics::Registry registry;
   auto sink = std::make_shared<RecordingSink>();
+  auto bridge = std::make_shared<uvpp::metrics::BridgeSink>(&registry);
+  auto tee = std::make_shared<TeeSink>();
+  tee->first = sink;
+  tee->second = bridge;
   StateLog states;
   uvpp::transport::Options options;
   options.connect_timeout = 2s;
-  options.sink = sink;
+  options.sink = tee;
   states.Attach(&options);
   std::shared_ptr<Router> router;
   thread.RunInLoopSync([&]() {
@@ -242,6 +272,16 @@ UVPP_TEST(router, tcp_dial_reports_state_metrics_and_writes) {
   CHECK_TRUE(sink->Counter("transport.dial.success") == 1.0);
   CHECK_TRUE(sink->Counter("transport.bytes_written") >= 12.0);
   CHECK_TRUE(sink->HasEvent("transport.closed"));
+#if UVPP_HAS_METRICS
+  const auto& core = registry.core();
+  CHECK_EQ(core.connections_attempts->value(), std::uint64_t{1});
+  CHECK_EQ(core.connections_created->value(), std::uint64_t{1});
+  CHECK_EQ(core.connections_closed->value(), std::uint64_t{1});
+  CHECK_EQ(core.connections_active->value(), std::int64_t{0});
+  CHECK_TRUE(core.transport_tx_bytes->value() >= 12);
+  CHECK_TRUE(core.transport_rx_bytes->value() >= 12);
+#endif
+  CHECK_EQ(bridge->stats().unmapped, std::uint64_t{0});
   CHECK_TRUE(states.Saw(ConnectionState::kIdle, ConnectionState::kConnecting));
   CHECK_TRUE(states.Saw(ConnectionState::kConnecting, ConnectionState::kConnected));
   CHECK_TRUE(states.Saw(ConnectionState::kConnected, ConnectionState::kClosing));

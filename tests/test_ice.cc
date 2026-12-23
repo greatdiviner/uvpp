@@ -14,6 +14,7 @@
 
 #include <uv.h>
 
+#include <uvpp/metrics.h>
 #include <uvpp/uvpp.h>
 
 #include "test_framework.h"
@@ -42,7 +43,8 @@ constexpr int kPending = -1;
 
 std::shared_ptr<Agent> CreateAgent(LoopThread& thread, Role role,
                                    std::chrono::milliseconds consent = 5000ms,
-                                   std::chrono::milliseconds rto = 50ms, int attempts = 3) {
+                                   std::chrono::milliseconds rto = 50ms, int attempts = 3,
+                                   const uvpp::metrics::CoreMetrics* metrics = nullptr) {
   std::shared_ptr<Agent> agent;
   thread.RunInLoopSync([&]() {
     AgentOptions options;
@@ -52,6 +54,7 @@ std::shared_ptr<Agent> CreateAgent(LoopThread& thread, Role role,
     options.consent_interval = consent;
     options.rto = rto;
     options.attempts = attempts;
+    options.metrics = metrics;
     auto created = Agent::Create(thread.loop(), options);
     if (created) {
       agent = *created;
@@ -484,6 +487,49 @@ UVPP_TEST(ice, host_pair_connects_and_carries_data) {
   thread.Stop();
   thread.Join();
 }
+
+#if UVPP_HAS_METRICS
+UVPP_TEST(ice, checks_update_core_metrics) {
+  LoopThread thread("uvpp.ice.metrics");
+  CHECK_EQ(thread.Start(), 0);
+  uvpp::metrics::Registry registry;
+  const auto& core = registry.core();
+
+  auto controlling = CreateAgent(thread, Role::kControlling, 5000ms, 50ms, 3, &core);
+  auto controlled = CreateAgent(thread, Role::kControlled, 5000ms, 50ms, 3, &core);
+  CHECK_TRUE(controlling != nullptr && controlled != nullptr);
+
+  uvpp_test::Cell<int> controlling_status{kPending};
+  uvpp_test::Cell<int> controlled_status{kPending};
+  thread.RunInLoopSync([&]() {
+    CHECK_EQ(Gather(*controlling), std::size_t{1});
+    CHECK_EQ(Gather(*controlled), std::size_t{1});
+    controlling->SetRemoteCredentials(controlled->local_ufrag(), controlled->local_password());
+    controlled->SetRemoteCredentials(controlling->local_ufrag(), controlling->local_password());
+    ShareCandidates(*controlled, *controlling);
+    ShareCandidates(*controlling, *controlled);
+    StartConnect(thread, controlling, &controlling_status);
+    StartConnect(thread, controlled, &controlled_status);
+  });
+  CHECK_TRUE(WaitStatus(controlling_status));
+  CHECK_TRUE(WaitStatus(controlled_status));
+  CHECK_EQ(controlling_status.get(), 0);
+  CHECK_EQ(controlled_status.get(), 0);
+
+  CHECK_TRUE(core.hole_punch_stun_requests->value() >= 2);
+  CHECK_TRUE(core.hole_punch_pairs_succeeded->value() >= 1);
+  CHECK_EQ(core.hole_punch_pairs_failed->value(), std::uint64_t{0});
+  CHECK_TRUE(core.hole_punch_check_ms->count() >= 1);
+  CHECK_EQ(core.hole_punch_relay_fallbacks->value(), std::uint64_t{0});
+
+  thread.RunInLoopSync([&]() {
+    controlling->Close();
+    controlled->Close();
+  });
+  thread.Stop();
+  thread.Join();
+}
+#endif  // UVPP_HAS_METRICS
 
 UVPP_TEST(ice, wrong_password_fails_every_check) {
   LoopThread thread("uvpp.ice.badkey");

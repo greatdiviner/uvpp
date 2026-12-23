@@ -1,3 +1,27 @@
+## 3.64.0
+
+### 核心组件真实指标接入与 `metrics::BridgeSink`
+
+- **`metrics::BridgeSink`**（`metrics.h`/`metrics.cc`）：实现既有 `metrics::MetricSink`，把事件源
+  （如 `transport::Router`）映射到 `Registry::core()` 的预注册原子句柄；热路径无锁、无 map 查找、
+  无堆分配，线程安全。新增 `uvpp.connections.attempts` 核心计数器；映射连接尝试/成功/关闭/失败/超时、
+  收发字节/包数、RTT/jitter/队列深度、缓存命中/未命中/淘汰/驻留字节、打洞请求/成功/失败/耗时/relay
+  降级；`transport.closed` 同时关闭计数与活跃连接非负递减（`Gauge::DecNonNegative`）；未识别指标累计
+  `BridgeSink::stats().unmapped`，不阻塞生产者；`Registry* == nullptr` 时全部计入 `unmapped`。
+- **Router**：`RouterStream::Read` 成功读取时补发 `transport.bytes_read` 事件，使接收字节数能与发送
+  字节数一起进入 `BridgeSink`；`Options::sink` 可挂 `std::make_shared<metrics::BridgeSink>(&registry)`。
+- **分片缓存**：`piece::CacheOptions::metrics` 可传 `&registry.core()`，`Put`/`Find`/`EvictUntilWithinBudget`/
+  `Erase`/`EraseGroup`/`Clear` 直接更新预注册缓存句柄（命中、未命中、淘汰、驻留字节），无额外分配；
+  编译关闭 `UVPP_HAS_METRICS=0` 时相关代码完全消失。
+- **ICE**：`ice::AgentOptions::metrics` 可传 `&registry.core()`，连接性检查发送计入 STUN 请求数，
+  候选对最终成功/失败计入 pairs 指标，检查耗时计入 `hole_punch_check_ms`，选中的中继通路计入
+  `hole_punch_relay_fallbacks`；不改变既有 `ice::Stats` 语义与返回值。
+- **测试**：`metrics.bridge_sink_maps_core_events_and_counts_unmapped`、
+  `piece.cache_updates_core_metrics_on_hit_miss_eviction_and_erase`、
+  `ice.checks_update_core_metrics` 新增；`router.tcp_dial_reports_state_metrics_and_writes`
+  通过 `TeeSink` 同时验证真实 TCP 连接事件进入 `Registry`（attempts/created/closed/active/tx/rx）。
+  默认构型 709 用例 / 86 组；QUIC 构型 730 / 87 组。
+
 ## 3.63.0
 
 ### 自研 mmap 环形缓冲日志插件 `log::MmapSink`（`log_mmap.h`，零 Mars 依赖）

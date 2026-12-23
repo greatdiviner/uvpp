@@ -9,6 +9,7 @@
 #include <limits>
 #include <vector>
 
+#include <uvpp/metrics.h>
 #include <uvpp/uvpp.h>
 
 #include "test_framework.h"
@@ -300,3 +301,40 @@ UVPP_TEST(piece, reader_prefetch_stops_at_the_last_index) {
   CHECK_EQ(last.fetch.size(), static_cast<std::size_t>(1));
   CHECK_EQ(fresh.stats().preread_dropped, static_cast<std::uint64_t>(0));
 }
+
+#if UVPP_HAS_METRICS
+UVPP_TEST(piece, cache_updates_core_metrics_on_hit_miss_eviction_and_erase) {
+  uvpp::metrics::Registry registry;
+  const auto& core = registry.core();
+  CacheOptions options = Pieces(2);
+  options.metrics = &core;
+  Cache cache(options);
+
+  const Blob piece = Bytes(10);
+  CHECK_TRUE(cache.Put(Key{1, 0}, piece));
+  CHECK_EQ(core.cache_resident_bytes->value(), std::int64_t{10});
+  CHECK_TRUE(cache.Put(Key{1, 1}, piece));
+  CHECK_EQ(core.cache_resident_bytes->value(), std::int64_t{20});
+
+  CHECK_TRUE(cache.Find(Key{1, 0}) != nullptr);
+  CHECK_TRUE(cache.Find(Key{9, 9}) == nullptr);
+  CHECK_EQ(core.cache_hits->value(), std::uint64_t{1});
+  CHECK_EQ(core.cache_misses->value(), std::uint64_t{1});
+
+  CHECK_TRUE(cache.Put(Key{1, 2}, piece));  // 淘汰最久未用的 {1,1}
+  CHECK_EQ(core.cache_evictions->value(), std::uint64_t{1});
+  CHECK_EQ(core.cache_resident_bytes->value(), std::int64_t{20});
+
+  CHECK_TRUE(cache.Erase(Key{1, 0}));
+  CHECK_EQ(core.cache_resident_bytes->value(), std::int64_t{10});
+  CHECK_TRUE(cache.EraseGroup(1) >= 1);
+  CHECK_EQ(core.cache_resident_bytes->value(), std::int64_t{0});
+
+  CHECK_TRUE(cache.Put(Key{2, 0}, piece));
+  cache.Clear();
+  CHECK_EQ(core.cache_resident_bytes->value(), std::int64_t{0});
+  CHECK_EQ(cache.stats().hits, core.cache_hits->value());
+  CHECK_EQ(cache.stats().misses, core.cache_misses->value());
+  CHECK_EQ(cache.stats().evictions, core.cache_evictions->value());
+}
+#endif  // UVPP_HAS_METRICS

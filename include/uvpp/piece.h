@@ -42,6 +42,8 @@
 /// 注意 `plan.fetch` 是**必须逐条回执**的清单：只回执需求片、把预读片丢掉，
 /// 那些预读片会永远留在在途表里（`max_inflight` 迟早被占满，预读彻底停摆）。
 
+#include <uvpp/metrics.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <list>
@@ -97,6 +99,9 @@ struct CacheOptions {
   /// 单片的字节上限：超过就直接拒收（不进缓存，也不淘汰别人）。
   /// 理由是"进不来的一片"不该引发一次全局淘汰风暴。
   std::uint64_t max_piece_bytes = 8ull << 20;
+  /// 可选的核心指标句柄（传 `&registry.core()`）；Registry 须比 Cache 活得久。
+  /// 仅做预注册句柄的原子累加，不做 map 查找；默认 nullptr 时热路径无额外分支。
+  const metrics::CoreMetrics* metrics = nullptr;
 };
 
 struct CacheStats {
@@ -156,6 +161,7 @@ class Cache {
       stats_.bytes_resident += node.data.size();
       order_.splice(order_.begin(), order_, it->second);
       ++stats_.updates;
+      MetricResident();
       return true;
     }
     Node node;
@@ -167,6 +173,7 @@ class Cache {
     stats_.bytes_resident += order_.front().data.size();
     ++stats_.inserts;
     EvictUntilWithinBudget();
+    MetricResident();
     return true;
   }
 
@@ -175,10 +182,12 @@ class Cache {
     auto it = index_.find(key);
     if (it == index_.end()) {
       ++stats_.misses;
+      MetricMiss();
       return nullptr;
     }
     order_.splice(order_.begin(), order_, it->second);
     ++stats_.hits;
+    MetricHit();
     return &it->second->data;
   }
 
@@ -195,6 +204,7 @@ class Cache {
     }
     EraseIterator(it->second);
     ++stats_.pieces_erased;
+    MetricResident();
     return true;
   }
 
@@ -219,6 +229,7 @@ class Cache {
       ++removed;
     }
     stats_.pieces_erased += removed;
+    MetricResident();
     return removed;
   }
 
@@ -227,6 +238,7 @@ class Cache {
     index_.clear();
     groups_.clear();
     stats_.bytes_resident = 0;
+    MetricResident();
   }
 
  private:
@@ -234,6 +246,36 @@ class Cache {
     Key key{};
     Blob data;
   };
+
+  void MetricHit() noexcept {
+#if UVPP_HAS_METRICS
+    if (options_.metrics != nullptr && options_.metrics->cache_hits != nullptr) {
+      options_.metrics->cache_hits->Inc();
+    }
+#endif
+  }
+  void MetricMiss() noexcept {
+#if UVPP_HAS_METRICS
+    if (options_.metrics != nullptr && options_.metrics->cache_misses != nullptr) {
+      options_.metrics->cache_misses->Inc();
+    }
+#endif
+  }
+  void MetricEviction() noexcept {
+#if UVPP_HAS_METRICS
+    if (options_.metrics != nullptr && options_.metrics->cache_evictions != nullptr) {
+      options_.metrics->cache_evictions->Inc();
+    }
+#endif
+  }
+  void MetricResident() noexcept {
+#if UVPP_HAS_METRICS
+    if (options_.metrics != nullptr && options_.metrics->cache_resident_bytes != nullptr) {
+      options_.metrics->cache_resident_bytes->Set(
+          static_cast<std::int64_t>(stats_.bytes_resident));
+    }
+#endif
+  }
 
   void EraseIterator(typename std::list<Node>::iterator node) {
     const Key key = node->key;
@@ -265,6 +307,7 @@ class Cache {
       EraseIterator(victim);
       ++stats_.evictions;
       stats_.evicted_bytes += bytes;
+      MetricEviction();
     }
   }
 

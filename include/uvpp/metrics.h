@@ -5,6 +5,7 @@
 #pragma once
 
 #include <uvpp/export.h>
+#include <uvpp/metric_sink.h>
 #include <uvpp/result.h>
 
 #include <algorithm>
@@ -79,6 +80,13 @@ class Gauge {
   void Add(std::int64_t delta) noexcept { value_.fetch_add(delta, std::memory_order_relaxed); }
   void Inc() noexcept { Add(1); }
   void Dec() noexcept { Add(-1); }
+  /// 减一但不在 0 以下回绕：用于"关闭事件可能丢失/乱序"的活跃连接计数。
+  void DecNonNegative() noexcept {
+    std::int64_t current = value_.load(std::memory_order_relaxed);
+    while (current > 0 &&
+           !value_.compare_exchange_weak(current, current - 1, std::memory_order_relaxed)) {
+    }
+  }
   std::int64_t value() const noexcept { return value_.load(std::memory_order_relaxed); }
   void Reset() noexcept { Set(0); }
 
@@ -90,6 +98,7 @@ class Gauge {
   void Add(std::int64_t = 0) noexcept {}
   void Inc() noexcept {}
   void Dec() noexcept {}
+  void DecNonNegative() noexcept {}
   std::int64_t value() const noexcept { return 0; }
   void Reset() noexcept {}
 #endif
@@ -152,7 +161,8 @@ class Histogram {
 
 /// 四类核心指标的预注册句柄集合，由 `Registry::core()` 返回。
 struct CoreMetrics {
-  // 连接：新建 / 活跃 / 关闭 / 失败 / 超时
+  // 连接：尝试 / 新建 / 活跃 / 关闭 / 失败 / 超时
+  Counter* connections_attempts = nullptr;
   Counter* connections_created = nullptr;
   Gauge* connections_active = nullptr;
   Counter* connections_closed = nullptr;
@@ -206,6 +216,36 @@ class UVPP_API Registry {
   friend class Reporter;
   struct Impl;
   std::unique_ptr<Impl> impl_;
+};
+
+/// 把既有的 `MetricSink` 事件源（如 `transport::Router`）汇聚进 `Registry` 的预注册核心句柄。
+/// 热路径只做句柄原子操作与短名匹配：不加锁、不做 map 查找、不堆分配；未识别的事件只累计
+/// `unmapped`，不会阻塞或影响生产者。线程安全，回调可直接在 IO 线程上调用。
+class UVPP_API BridgeSink final : public MetricSink {
+ public:
+  struct Stats {
+    std::uint64_t mapped = 0;
+    std::uint64_t unmapped = 0;
+  };
+
+  /// `registry` 必须比本对象活得久；传 nullptr 时所有事件进入 `unmapped`。
+  explicit BridgeSink(Registry* registry) noexcept;
+
+  void OnCounter(std::string_view name, double value, std::string_view labels,
+                 std::string_view unit) override;
+  void OnGauge(std::string_view name, double value, std::string_view labels,
+               std::string_view unit) override;
+  void OnHistogram(std::string_view name, double value, std::string_view labels,
+                   std::string_view unit) override;
+  void OnEvent(std::string_view name, std::string_view labels,
+               std::string_view detail) override;
+
+  Stats stats() const noexcept;
+
+ private:
+  const CoreMetrics* core_ = nullptr;
+  std::atomic<std::uint64_t> mapped_{0};
+  std::atomic<std::uint64_t> unmapped_{0};
 };
 
 /// 一次批量上报中的单个指标样本。根据 `kind` 读取对应字段。

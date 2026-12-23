@@ -403,4 +403,62 @@ UVPP_TEST(metrics, concurrent_hot_path_operations_are_exact_and_lock_free) {
   CHECK_TRUE(hist->sum() > expected_sum - 1.0 && hist->sum() < expected_sum + 1.0);
 }
 
+UVPP_TEST(metrics, bridge_sink_maps_core_events_and_counts_unmapped) {
+  Registry registry;
+  uvpp::metrics::BridgeSink bridge(&registry);
+  const auto& core = registry.core();
+
+  uvpp::metrics::EmitCounter(&bridge, "transport.dial.attempts", 2.0, "kind=tcp", "count");
+  uvpp::metrics::EmitCounter(&bridge, "transport.dial.success", 1.0, "kind=tcp", "count");
+  uvpp::metrics::EmitCounter(&bridge, "transport.dial.failures", 1.0, "kind=kcp", "count");
+  uvpp::metrics::EmitCounter(&bridge, "transport.dial.timeouts", 1.0);
+  uvpp::metrics::EmitCounter(&bridge, "transport.bytes_written", 128.0, "kind=tcp", "bytes");
+  uvpp::metrics::EmitCounter(&bridge, "transport.bytes_read", 64.0, "kind=tcp", "bytes");
+  uvpp::metrics::EmitCounter(&bridge, "cache.hits", 9.0);
+  uvpp::metrics::EmitCounter(&bridge, "cache.misses", 3.0);
+  uvpp::metrics::EmitCounter(&bridge, "cache.evictions", 2.0);
+  uvpp::metrics::EmitCounter(&bridge, "holepunch.stun.requests", 7.0);
+  uvpp::metrics::EmitCounter(&bridge, "holepunch.pairs.succeeded", 4.0);
+  uvpp::metrics::EmitCounter(&bridge, "holepunch.pairs.failed", 2.0);
+  uvpp::metrics::EmitCounter(&bridge, "holepunch.relay.fallbacks", 1.0);
+  uvpp::metrics::EmitGauge(&bridge, "transport.queue_depth", 5.0);
+  uvpp::metrics::EmitGauge(&bridge, "cache.resident_bytes", 4096.0);
+  uvpp::metrics::EmitHistogram(&bridge, "transport.rtt_ms", 12.0);
+  uvpp::metrics::EmitHistogram(&bridge, "transport.jitter_ms", 3.0);
+  uvpp::metrics::EmitHistogram(&bridge, "holepunch.check_ms", 25.0);
+  uvpp::metrics::EmitEvent(&bridge, "transport.closed", "kind=tcp", "local close");
+  // 再关一次也不能把活跃连接减成负数。
+  uvpp::metrics::EmitEvent(&bridge, "transport.closed", "kind=tcp", "duplicate");
+  uvpp::metrics::EmitCounter(&bridge, "unknown.metric", 1.0);
+  uvpp::metrics::EmitEvent(&bridge, "unknown.event");
+
+  CHECK_EQ(core.connections_attempts->value(), std::uint64_t{2});
+  CHECK_EQ(core.connections_created->value(), std::uint64_t{1});
+  CHECK_EQ(core.connections_failed->value(), std::uint64_t{1});
+  CHECK_EQ(core.connections_timeout->value(), std::uint64_t{1});
+  CHECK_EQ(core.connections_closed->value(), std::uint64_t{2});
+  CHECK_EQ(core.connections_active->value(), std::int64_t{0});
+  CHECK_EQ(core.transport_tx_bytes->value(), std::uint64_t{128});
+  CHECK_EQ(core.transport_rx_bytes->value(), std::uint64_t{64});
+  CHECK_EQ(core.cache_hits->value(), std::uint64_t{9});
+  CHECK_EQ(core.cache_misses->value(), std::uint64_t{3});
+  CHECK_EQ(core.cache_evictions->value(), std::uint64_t{2});
+  CHECK_EQ(core.cache_resident_bytes->value(), std::int64_t{4096});
+  CHECK_EQ(core.hole_punch_stun_requests->value(), std::uint64_t{7});
+  CHECK_EQ(core.hole_punch_pairs_succeeded->value(), std::uint64_t{4});
+  CHECK_EQ(core.hole_punch_pairs_failed->value(), std::uint64_t{2});
+  CHECK_EQ(core.hole_punch_relay_fallbacks->value(), std::uint64_t{1});
+  CHECK_EQ(core.transport_queue_depth->value(), std::int64_t{5});
+  CHECK_EQ(core.transport_rtt_ms->count(), std::uint64_t{1});
+  CHECK_EQ(core.transport_jitter_ms->count(), std::uint64_t{1});
+  CHECK_EQ(core.hole_punch_check_ms->count(), std::uint64_t{1});
+  const auto stats = bridge.stats();
+  CHECK_EQ(stats.mapped, std::uint64_t{20});
+  CHECK_EQ(stats.unmapped, std::uint64_t{2});
+
+  uvpp::metrics::BridgeSink detached(nullptr);
+  uvpp::metrics::EmitCounter(&detached, "transport.bytes_written", 1.0);
+  CHECK_EQ(detached.stats().unmapped, std::uint64_t{1});
+}
+
 #endif  // UVPP_HAS_METRICS

@@ -123,6 +123,8 @@ struct Registry::Impl {
 Registry::Registry() : impl_(std::make_unique<Impl>()) {
   auto& core = impl_->core;
   // 连接
+  core.connections_attempts = impl_->RegisterCounter("uvpp.connections.attempts", "连接尝试数",
+                                                     CoreCategory::kConnection);
   core.connections_created = impl_->RegisterCounter("uvpp.connections.created", "新建连接数",
                                                    CoreCategory::kConnection);
   core.connections_active = impl_->RegisterGauge("uvpp.connections.active", "活跃连接数",
@@ -204,6 +206,156 @@ std::vector<MetricMeta> Registry::metadata() const {
 std::size_t Registry::size() const {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   return impl_->entries.size();
+}
+
+namespace {
+
+void AddCounterValue(Counter* counter, double value) noexcept {
+  if (counter == nullptr || !(value > 0.0)) return;
+  counter->Add(static_cast<std::uint64_t>(value + 0.5));
+}
+
+}  // namespace
+
+BridgeSink::BridgeSink(Registry* registry) noexcept
+    : core_(registry == nullptr ? nullptr : &registry->core()) {}
+
+void BridgeSink::OnCounter(std::string_view name, double value, std::string_view,
+                           std::string_view) {
+  if (core_ == nullptr) {
+    unmapped_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  bool handled = true;
+  if (name == "transport.dial.attempts") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->connections_attempts, value);
+  } else if (name == "transport.dial.success") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->connections_created, value);
+    if (core_ != nullptr && core_->connections_active != nullptr && value > 0.0) {
+      core_->connections_active->Add(static_cast<std::int64_t>(value + 0.5));
+    }
+  } else if (name == "transport.dial.failures") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->connections_failed, value);
+  } else if (name == "transport.dial.timeouts") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->connections_timeout, value);
+  } else if (name == "transport.bytes_written") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->transport_tx_bytes, value);
+  } else if (name == "transport.bytes_read") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->transport_rx_bytes, value);
+  } else if (name == "transport.packets_sent") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->transport_tx_packets, value);
+  } else if (name == "transport.packets_received") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->transport_rx_packets, value);
+  } else if (name == "transport.retransmits") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->transport_retransmits, value);
+  } else if (name == "transport.packet_loss") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->transport_packet_loss, value);
+  } else if (name == "cache.hits") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->cache_hits, value);
+  } else if (name == "cache.misses") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->cache_misses, value);
+  } else if (name == "cache.evictions") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->cache_evictions, value);
+  } else if (name == "holepunch.stun.requests") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->hole_punch_stun_requests, value);
+  } else if (name == "holepunch.pairs.succeeded") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->hole_punch_pairs_succeeded, value);
+  } else if (name == "holepunch.pairs.failed") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->hole_punch_pairs_failed, value);
+  } else if (name == "holepunch.relay.fallbacks") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->hole_punch_relay_fallbacks, value);
+  } else {
+    handled = false;
+  }
+  if (handled) {
+    mapped_.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    unmapped_.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void BridgeSink::OnGauge(std::string_view name, double value, std::string_view,
+                         std::string_view) {
+  if (core_ == nullptr) {
+    unmapped_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  bool handled = true;
+  if (name == "transport.queue_depth") {
+    if (core_ != nullptr && core_->transport_queue_depth != nullptr) {
+      core_->transport_queue_depth->Set(static_cast<std::int64_t>(value));
+    }
+  } else if (name == "cache.resident_bytes") {
+    if (core_ != nullptr && core_->cache_resident_bytes != nullptr) {
+      core_->cache_resident_bytes->Set(static_cast<std::int64_t>(value));
+    }
+  } else {
+    handled = false;
+  }
+  if (handled) {
+    mapped_.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    unmapped_.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void BridgeSink::OnHistogram(std::string_view name, double value, std::string_view,
+                             std::string_view) {
+  if (core_ == nullptr) {
+    unmapped_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  bool handled = true;
+  if (name == "transport.rtt_ms") {
+    if (core_ != nullptr && core_->transport_rtt_ms != nullptr) {
+      core_->transport_rtt_ms->Observe(value);
+    }
+  } else if (name == "transport.jitter_ms") {
+    if (core_ != nullptr && core_->transport_jitter_ms != nullptr) {
+      core_->transport_jitter_ms->Observe(value);
+    }
+  } else if (name == "holepunch.check_ms") {
+    if (core_ != nullptr && core_->hole_punch_check_ms != nullptr) {
+      core_->hole_punch_check_ms->Observe(value);
+    }
+  } else {
+    handled = false;
+  }
+  if (handled) {
+    mapped_.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    unmapped_.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void BridgeSink::OnEvent(std::string_view name, std::string_view, std::string_view) {
+  if (core_ == nullptr) {
+    unmapped_.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  bool handled = true;
+  if (name == "transport.closed") {
+    if (core_ != nullptr) {
+      AddCounterValue(core_->connections_closed, 1.0);
+      if (core_->connections_active != nullptr) core_->connections_active->DecNonNegative();
+    }
+  } else if (name == "transport.timeout") {
+    AddCounterValue(core_ == nullptr ? nullptr : core_->connections_timeout, 1.0);
+  } else {
+    handled = false;
+  }
+  if (handled) {
+    mapped_.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    unmapped_.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+BridgeSink::Stats BridgeSink::stats() const noexcept {
+  Stats out;
+  out.mapped = mapped_.load(std::memory_order_relaxed);
+  out.unmapped = unmapped_.load(std::memory_order_relaxed);
+  return out;
 }
 
 namespace sampling {

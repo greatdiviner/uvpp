@@ -52,6 +52,7 @@
 #include <uvpp/cancel.h>
 #include <uvpp/endpoint.h>
 #include <uvpp/export.h>
+#include <uvpp/metrics.h>
 #include <uvpp/result.h>
 #include <uvpp/task.h>
 
@@ -221,6 +222,10 @@ struct AgentOptions {
   /// and counts it: blocking the read loop would stall the STUN checks that share
   /// the same socket.
   std::size_t data_queue = 64;
+
+  /// 可选核心指标句柄（传 `&registry.core()`）；Registry 须比 Agent 活得久。
+  /// 直接对预注册的 atomic 句柄累加，不做 map 查找/不加锁；默认 nullptr 无额外开销。
+  const metrics::CoreMetrics* metrics = nullptr;
 };
 
 /// Counters. Every drop has a counter, because "the path works but some packets

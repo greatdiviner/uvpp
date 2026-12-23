@@ -652,6 +652,18 @@ void Agent::Impl::HandleRequest(const Endpoint& from, const stun::Message& messa
     pair.priority = PairPriority(role, pair.local.priority, pair.remote.priority);
     if (!selected.has_value()) {
       const SelectedPair chosen = Select(pair);
+#if UVPP_HAS_METRICS
+      if (options.metrics != nullptr) {
+        if (options.metrics->hole_punch_pairs_succeeded != nullptr) {
+          options.metrics->hole_punch_pairs_succeeded->Inc();
+        }
+        if (options.metrics->hole_punch_relay_fallbacks != nullptr &&
+            (pair.local.type == CandidateType::kRelay ||
+             pair.remote.type == CandidateType::kRelay)) {
+          options.metrics->hole_punch_relay_fallbacks->Inc();
+        }
+      }
+#endif
       auto sent = nominated->TrySend(chosen);
       (void)sent;
     }
@@ -847,6 +859,12 @@ Task<Result<stun::Message>> Agent::Impl::DoTransaction(std::shared_ptr<Impl> imp
       co_return Error(rc);
     }
     ++impl->stats.checks_sent;
+#if UVPP_HAS_METRICS
+    if (impl->options.metrics != nullptr &&
+        impl->options.metrics->hole_punch_stun_requests != nullptr) {
+      impl->options.metrics->hole_punch_stun_requests->Inc();
+    }
+#endif
 
     Deadline deadline(impl->loop, wait, token);
     auto reply = co_await channel->Recv(deadline.Token());
@@ -908,9 +926,13 @@ Task<Result<SelectedPair>> Agent::Impl::ConnectControlling(std::shared_ptr<Impl>
     stun::Message check = impl->BuildCheck(pair.local, false);
     const stun::TransactionId transaction = check.transaction();
     std::string wire = EncodeProtected(check, impl->options.remote_password, true);
+    const auto check_started = std::chrono::steady_clock::now();
     auto reply = co_await DoTransaction(impl, &pair.local, pair.remote.address, wire, transaction,
                                        impl->options.remote_password, impl->options.attempts,
                                        impl->options.rto, token);
+    const double check_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - check_started)
+                                .count();
     if (!reply) {
       if (token.cancelled()) {
         co_return Error(UV_ECANCELED);
@@ -923,6 +945,16 @@ Task<Result<SelectedPair>> Agent::Impl::ConnectControlling(std::shared_ptr<Impl>
       }
       ++impl->stats.checks_failed;
       ++impl->pair_failures[key];
+#if UVPP_HAS_METRICS
+      if (impl->options.metrics != nullptr) {
+        if (impl->options.metrics->hole_punch_pairs_failed != nullptr) {
+          impl->options.metrics->hole_punch_pairs_failed->Inc();
+        }
+        if (impl->options.metrics->hole_punch_check_ms != nullptr) {
+          impl->options.metrics->hole_punch_check_ms->Observe(check_ms);
+        }
+      }
+#endif
       continue;
     }
     ++impl->stats.checks_succeeded;
@@ -949,12 +981,40 @@ Task<Result<SelectedPair>> Agent::Impl::ConnectControlling(std::shared_ptr<Impl>
         }
         ++impl->stats.checks_failed;
         ++impl->pair_failures[key];
+#if UVPP_HAS_METRICS
+        if (impl->options.metrics != nullptr) {
+          if (impl->options.metrics->hole_punch_pairs_failed != nullptr) {
+            impl->options.metrics->hole_punch_pairs_failed->Inc();
+          }
+          if (impl->options.metrics->hole_punch_check_ms != nullptr) {
+            impl->options.metrics->hole_punch_check_ms->Observe(
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - check_started)
+                    .count());
+          }
+        }
+#endif
         continue;
       }
     }
 
     const SelectedPair chosen = impl->Select(pair);
     impl->StartConsent();
+#if UVPP_HAS_METRICS
+    if (impl->options.metrics != nullptr) {
+      if (impl->options.metrics->hole_punch_pairs_succeeded != nullptr) {
+        impl->options.metrics->hole_punch_pairs_succeeded->Inc();
+      }
+      if (impl->options.metrics->hole_punch_check_ms != nullptr) {
+        impl->options.metrics->hole_punch_check_ms->Observe(check_ms);
+      }
+      if (impl->options.metrics->hole_punch_relay_fallbacks != nullptr &&
+          (pair.local.type == CandidateType::kRelay ||
+           pair.remote.type == CandidateType::kRelay)) {
+        impl->options.metrics->hole_punch_relay_fallbacks->Inc();
+      }
+    }
+#endif
     co_return chosen;
   }
 

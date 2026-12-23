@@ -4484,6 +4484,29 @@ MapViewOfFile/FlushViewOfFile`。
 追加到归档并累计 `recovered_frames`，实现强杀后恢复最后日志。后台 `FlushLoop` 以 `flush_interval`
 周期调用 `FlushInternal`，`Close()` 停线程、最终排空、`msync`/解除映射并可重复调用。
 
+## 17.72 核心组件真实指标接入与 BridgeSink（v3.64.0）
+
+**为什么需要桥接层**：v3.62 的 `metrics::Registry` 提供了预注册句柄与 `Reporter`，但既有组件用的是
+v3.52 的 `metrics::MetricSink`（字符串事件）或直接维护自己的 `Stats`。两种形状不能自动互通，于是
+`Router` 的连接/字节事件、`piece::Cache` 的命中/淘汰、`ice::Agent` 的检查结果都只能靠测试手工累加。
+v3.64 补的是"真实事件 -> 预注册句柄"这最后一公里，同时不把 Registry 全局化，也不改变旧接口。
+
+**BridgeSink 的边界**：`metrics::BridgeSink` 实现 `MetricSink`，持有 `const CoreMetrics*`（构造时从
+`Registry::core()` 取得）。`OnCounter/OnGauge/OnHistogram/OnEvent` 用固定名称的 `if/else` 链直接映射到
+预注册句柄；不加锁、不做 map 查找、不在热路径分配。`Registry` 由调用方管理生命周期且必须比 sink 活得久；
+`Registry* == nullptr` 时所有事件只累计 `unmapped`，便于先接线后开关。未识别的名称不影响生产者，
+只让 `stats().unmapped` 增长，避免静默丢弃又不在热路径失败。连接关闭时活跃连接用
+`Gauge::DecNonNegative()`（CAS 到 0 为止），这样重复 close 或漏掉 open 也不会把活跃数减成负数。
+
+**组件接入方式**：`transport::Options::sink` 本来是 `shared_ptr<MetricSink>`，业务传
+`std::make_shared<metrics::BridgeSink>(&registry)` 即可；`RouterStream::Read` 补发 `transport.bytes_read`，
+与 `bytes_written` 对称。`piece::CacheOptions::metrics` 与 `ice::AgentOptions::metrics` 直接接收
+`const CoreMetrics*`：前者在 `Put/Find/EvictUntilWithinBudget/Erase/EraseGroup/Clear` 更新缓存句柄，
+后者在 DoTransaction 每次发送计 STUN 请求、在 ConnectControlling/HandleRequest 计 pair 成功失败与
+检查耗时、选中 relay 通路时计降级。二者都用 `#if UVPP_HAS_METRICS` 包裹，编译关闭后热路径不生成任何
+分支/原子操作；默认 `nullptr` 时只有一个可预测的指针判断，无额外分配。既有 `CacheStats`/`ice::Stats`
+保持原样并继续累加，指标句柄是额外的汇聚视图，不替换组件原有的细粒度统计。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
