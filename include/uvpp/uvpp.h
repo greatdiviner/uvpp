@@ -47,6 +47,7 @@
 #include <uvpp/phases.h>
 #include <uvpp/pipe.h>
 #include <uvpp/poll.h>
+#include <uvpp/quic.h>
 #include <uvpp/resolve.h>
 #include <uvpp/result.h>
 #include <uvpp/signal.h>

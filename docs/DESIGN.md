@@ -4097,6 +4097,73 @@ pacing/明文两个问题，留作备选；**msquic 是唯一同时把 Windows �
 
 ---
 
+## 17.59 QUIC 封装：msquic 回调与 uvpp 生命周期之间的五个决定
+
+3.50 用 `src/quic.cc` 把 msquic 包成 `quic::Client/Server/Session`（`include/uvpp/quic.h`）。
+`quic::Session` 实现 `Stream`，所以 `http::`/`Codec` 这类只依赖 `Stream&` 的代码不用改；
+但 msquic 的回调线程、缓冲所有权与 QUIC stream 的结束语义都与 libuv 的 `uv_tcp_t` 不同，
+下面五处是这一版真正花时间的地方。
+
+### 17.59.1 一条 bidi 流 = 一个 `Session`，形状照抄 `tcp::`
+
+`Client::Dial`/`DialEndpoint` 建一条连接并在其上开一条双向流；`Server::Listen` 用
+`QUIC_LISTENER_EVENT_NEW_CONNECTION` 接连接、`PEER_STREAM_STARTED` 接流。多路复用没有丢给
+用户：一个 `Session` 就是一条 bidi 流，关掉客户端会话会 `ConnectionShutdown` 整条连接
+（一条 dial 一条流，这正是 `tcp::` 的语义）；服务端会话关闭不动连接，等对端关或 idle timeout。
+`Server::Serve()` 只是因为形状对齐 `tcp::Listener::Accept` 循环而存在，实际收流在 msquic 回调里。
+
+### 17.59.2 `StreamSend` 不拷贝：描述符和字节都要活到 `SEND_COMPLETE`
+
+`SendBufferingEnabled=1` 只表示允许超过 cwnd 排队，**不是**内部复制。早期的
+`global-buffer-overflow in QuicStreamSendBufferRequest` 就是 `QUIC_BUFFER` 描述符在栈上、
+或 `std::string` 用完即毁造成的。现在每次发送分配
+`Outgoing{QUIC_BUFFER buffer; std::shared_ptr<const void> keep;}`，放进 `send_keeps`，
+`keep` 持有合并后的字节或 `WriteShared` 的 `ByteBuffer` 所有权；`SEND_COMPLETE` 与
+`SHUTDOWN_COMPLETE` 回收（后者清掉 msquic 永远不会完成的尾巴）。
+
+### 17.59.3 `LoopGate`：回调线程不是 loop 线程，且 loop 可能先死
+
+msquic 有自己的工作线程，回调在它上面触发；而 `~Loop` 之后回调仍可能到达（连接正在
+`ConnectionClose`），直接 `Loop::Post` 或读 `SessionImpl` 都是 UAF。每个 `Loop` 挂一个
+`LoopGate : detail::LoopChild`：`~Loop` 先调用 `OnLoopShutdown()` 把 `alive` 置 false 并
+释放自持引用；`Hop(gate, fn)` 活着就 `Post` 回 loop，死了就在回调线程内联跑 teardown
+branch（各 `On*` 先判 `LoopAlive()` 直接返回，不唤醒已随 loop 销毁的协程）。
+
+**坑：死 gate 不能按 `Loop*` 地址复用。** 顺序测试里每个用例新建/销毁 `LoopThread`，
+堆分配器会把同一个地址给下一个 `Loop`；而 msquic 还在关旧连接，旧 `ConnState` 仍持有旧
+`LoopGate`（`weak_ptr` 没过期）。`AcquireLoopGate` 若只按地址返回 `weak_ptr::lock()`，
+新 loop 就拿到一个已死的 gate，所有回调都走内联 teardown，dial 永久挂起（全量套件里
+时有时无、单跑全过）。修法：取到 existing 后检查 `Alive()`，死的条目换成绑定新 loop 的新 gate。
+
+### 17.59.4 `Close` 的两条路径：对端 FIN 后要发 FIN，客户端还要关连接
+
+msquic 的 stream 在双方 FIN 交换完后会自己发 `SHUTDOWN_COMPLETE`，`SessionImpl::OnShutdownComplete`
+把 `local_closed` 置 true。两个后果：
+
+- 客户端稍后调用 `Close()` 时，`BeginLocalClose` 若因 `local_closed` 直接返回，就漏掉了
+  `conn->ShutdownConnection()`，服务端连接直到 idle timeout 才消失（测试里表现为
+  `connection_count()` 10 秒不归零）。现在流状态已关也照样执行客户端连接关闭。
+- 通用 `Stream` handler 常常"读到 EOF 就返回、由 `Close()` 收尾"，不显式调 `Shutdown()`。
+  对端已经 FIN（`read_eof`）时若还发 `ABORT`，对端挂起的 `Read` 会收到 `UV_ECONNRESET`
+  而不是干净 EOF。现在 `Close()` 在 `read_eof` 时用 `GRACEFUL` 发 FIN；只有对端尚未结束
+  才是真中止（`ABORT` → 对端 `RESET_STREAM` → `UV_ECONNRESET`）；已 `Shutdown()` 过则只
+  `ABORT_RECEIVE`，避免把已发出的 FIN 变成 RESET。
+
+### 17.59.5 明文协商要回读，错误码要区分来源
+
+- **1-RTT 明文仅在两端都设** `QUIC_PARAM_CONN_DISABLE_1RTT_ENCRYPTION` 时生效；单侧请求被
+  msquic 忽略、连接照常加密。`ConnState::OnConnected` 用 `GetParam` 回读协商结果写
+  `plaintext`，`Session::plaintext()` 返回的是真实值——测试 `plaintext_requires_both_sides`
+  钉住"单侧请求 `plaintext()==false` 且回显正常"。
+- `Read()` 先判 `read_eof` 再判 `local_closed/shutdown_complete`：对端 `RESET_STREAM` 后
+  msquic 会紧跟 `SHUTDOWN_COMPLETE`，顺序反了就会把 `UV_ECONNRESET` 盖成 `UV_EOF`。
+- 握手等待用 `Deadline` 派生 token，超时先报 `UV_ECANCELED`；`Dial` 里仅当
+  `waited.error()==UV_ECANCELED && derived.cancelled() && !caller.cancelled()` 时映射为
+  `UV_ETIMEDOUT`，调用方自己的取消仍是 `UV_ECANCELED`。msquic POSIX `QUIC_STATUS` 是正 errno，
+  `FromStatus` 统一翻成负的 libuv 错误码。
+
+---
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

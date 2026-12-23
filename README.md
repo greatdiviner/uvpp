@@ -4,7 +4,7 @@
 
 - libuv 版本：**v1.53.0**（CMake 默认值，可通过 `UVPP_LIBUV_TAG` 改）；**最低 1.41.0**，低版本在 configure 阶段直接失败，`src/version.cc` 的 `static_assert` 再兜一层
 - 语言 / 编译器下限：**C++23**，GCC ≥ 11、Clang ≥ 16、MSVC ≥ 19.35（VS 2022 17.5）；低于门槛时 configure 直接给出人话报错。无第三方依赖（除 libuv 本身）；库目标默认以 `-fno-exceptions` / `/EHs-c-` 编译
-- 已实测：Linux x86_64 / GCC 11.4 —— **647 单测全绿**（76 组，多次连续运行无 flake）、ASan + UBSan + LeakSan 全量 0 报告、clean 重编 0 警告、34 个示例全部 exit 0、shared + static 安装与 `find_package(uvpp 3.49)` 的外部 consumer 均通过；默认构型（`UVPP_TLS` / `UVPP_FILTER_ZLIB` / `UVPP_FILTER_CRYPTO` 全 OFF，无 OpenSSL/zlib）同样可构建并跑通 583 个用例；Windows 10/11 x64 + MSVC 14.44 在 v3.1 时代实测全绿（Debug / Release、静态与共享均 0 警告），v3.21 的 HTTP/WebSocket 层待 Windows 侧复测
+- 已实测：Linux x86_64 / GCC 11.4 —— **668 单测全绿**（77 组，含 `UVPP_QUIC=ON` + msquic 构型；非 QUIC 构型 647）、ASan 下 `quic.*` 21/21 通过、clean 重编 0 警告、35 个示例全部 exit 0、shared + static 安装与 `find_package(uvpp 3.50)` 的外部 consumer 均通过；默认构型（`UVPP_TLS` / `UVPP_QUIC` / `UVPP_FILTER_ZLIB` / `UVPP_FILTER_CRYPTO` 全 OFF，无 OpenSSL/zlib/msquic）保持可构建，QUIC 关闭时核心零新依赖；Windows 10/11 x64 + MSVC 14.44 在 v3.1 时代实测全绿（Debug / Release、静态与共享均 0 警告），v3.21 的 HTTP/WebSocket 层待 Windows 侧复测
 - 已具备构建支持：macOS arm64、Linux x86_64、Android arm64-v8a、iOS arm64（交叉编译默认关测试，需对应 SDK/NDK 实机验证）
 
 ## 错误处理：只有错误码
@@ -146,6 +146,7 @@ auto session = co_await (*client)->Dial("example.com", 9000);   // tcp::Session 
 | **`compress.h`**（依赖可选 zlib） | zlib（`-DUVPP_FILTER_ZLIB=ON`） | **应用层内容编码**：`Content-Encoding` 的协商/编码/解码（gzip、deflate、`Vary`、压缩后长度、`max_decoded_bytes` 炸弹防护），以及 WS `permessage-deflate` 的编解码底座；与传输过滤器链是两件事 | 无约束（纯计算） |
 | **`KcpConn`**（`-DUVPP_KCP=ON`，默认开） | vendored `ikcp`，无 libuv 原语 | **socket-free 的 ARQ**：`Send`/`Recv`/`Input`/`Update`/`Check` 全是对内存状态的调用，唯一出口是 `OutputFn`——所以它能在测试里跑虚拟链路（虚拟时钟 + 丢包模型），也能接在任何数据报通道上 | 无约束（不碰 loop，不碰 socket） |
 | **`KcpStream` / `KcpListener`** | `uv_udp_t` + `uv_timer_t` | **KCP 当传输用**：`KcpListener` 一个 socket 按 conv 分用会话，`KcpStream` 是 `Stream`（`Read`/`WriteV`/`Drain`/`Shutdown` 全可用；`Read` 单读者，第二个并发读者拿 `UV_EBUSY`），半关闭是 8 字节 FIN 数据报（每 200ms 重发，最多 20 次）；档位 `normal/fast/fast2/fast3/manual` 与 kcptun 同名同参 | 协程内，loop 线程 |
+| **`quic::Client` / `quic::Server` / `quic::Session`**（`-DUVPP_QUIC=ON`，默认关，需 msquic） | msquic（`libmsquic`，`-DUVPP_MSQUIC_ROOT=<prefix>`） | **QUIC 传输**：`Session` 实现 `Stream`（一条双向流 = 一个会话），形状对齐 `tcp::`；`Shutdown()` 是 FIN，`Close()` 在对端已 FIN 时优雅发 FIN/否则 RESET，客户端关闭会关连接；证书/私钥走文件、ALPN 两端匹配、`verify_peer` 可校验证书；`Options::allow_plaintext` 仅基准用且需两端同时开启；回调经 `LoopGate` 回到 loop 线程，loop 先销毁也不 UAF | 协程内，loop 线程（msquic 回调跨线程 `Post`） |
 | `ConnectTo` / `WriteTo` / `ReadFrom` / `ConnectPipe` / `Lookup` | `uv_connect` / `uv_write` / `uv_read` / `getaddrinfo` | **`co_await` 版 I/O**，失败以 `int` 错误码返回，不用异常 | 协程内，loop 线程 |
 
 设计取舍与参考实现缺陷逐条分析见 [docs/DESIGN.md](docs/DESIGN.md)。
@@ -514,7 +515,7 @@ co_await tls->Write("GET / HTTP/1.1\r\n\r\n");
 - **关停是 best-effort 的 `close_notify`**：发一次 `SSL_shutdown` 并把待发字节冲出去，然后内层 `Shutdown()`；对端已经消失不会让关停变成错误。
 - **单线程所有权**：一个 `TlsStream` 与它的 `SSL*` 不跨线程（和 `Tcp`/`Pipe` 一致）；`TlsContext` 是 `shared_ptr`，可跨线程共享，但只能在没有在飞握手时修改（`UseCertificatePem`/`SetAlpnProtocols` 在启动阶段调用）。
 
-边界（有意不做）：不做 0-RTT / early data、不做 `SSL_SESSION` 复用 API（OpenSSL 的 ticket 默认就生效）、不做 QUIC（那是 `Stream` 之外的另一套语义）、不自己实现 TLS 也不引入第三套 TLS 栈。最低协议版本 TLS 1.2。
+边界（有意不做）：不做 0-RTT / early data、不做 `SSL_SESSION` 复用 API（OpenSSL 的 ticket 默认就生效）、不在 `TlsStream` 里承载 QUIC（QUIC 见独立模块 `quic.h`，封装 msquic）、不自己实现 TLS 也不引入第三套 TLS 栈。最低协议版本 TLS 1.2。
 
 构建：`-DUVPP_TLS=ON`（默认 OFF，核心保持无第三方依赖），需要 OpenSSL ≥ 3.0；开启后 `uvpp-config.cmake` 里会带上 `find_dependency(OpenSSL)`，静态库把 `OpenSSL::SSL/Crypto` 以 `$<LINK_ONLY:...>` 传给接入方，接入方不需要自己写链接规则。
 
@@ -1374,7 +1375,7 @@ Linux 的下限从 Ubuntu 20.04 提到了 **22.04**：20.04 默认的 GCC 9.4 �
 
 ```bash
 cmake -S . -B build -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
-# TLS 是唯一需要外部依赖的模块：加 -DUVPP_TLS=ON 并保证能找到 OpenSSL ≥ 3.0
+# 可选外部依赖：TLS 加 -DUVPP_TLS=ON（OpenSSL ≥ 3.0）；QUIC 加 -DUVPP_QUIC=ON -DUVPP_MSQUIC_ROOT=<msquic 前缀>
 cmake --build build --config Debug          # 单配置生成器去掉 --config
 ./build/Debug/uvpp_tests.exe                # 或 ctest --test-dir build -C Debug
 ./build/Debug/uvpp_tests.exe timer           # 按名字子串过滤
@@ -1434,11 +1435,11 @@ cmake -S . -B build -DUVPP_BUILD_SHARED=ON
 ## 目录结构
 
 ```
-include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h / dns.h，拨号见 dialer.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h，多 loop 见 loop_pool.h，接口枚举见 interface.h，主机事实见 os.h，随机数见 random.h，子进程见 process.h，socket 选项见 socket_options.h，分帧见 codec.h，内存传输见 mock_stream.h，过滤器见 filter.h，前向纠错见 fec.h，HTTP 与 WebSocket 见 http.h / websocket.h，高层见 http_client.h / http_server.h / ws_client.h / url.h，内容编码见 compress.h，信令见 signaling*.h（含 signaling_router.h），限速与优先级见 throttle.h，缓存见 cache.h（`Lru`/`Fifo`/`Lfu`/`Slru` + 可选 `WTinyLfu`/`Arc`），热度统计见 heat.h，分片缓存与预读见 piece.h，块存储见 block.h，取片调度见 pcdn_scheduler.h，资源水位见 resource.h，CDN 出片服务见 pcdn_server.h，P2P 多流复用见 p2p_mux.h，任务编排与进度上报见 deploy_task.h，熔断见 circuit_breaker.h，STUN 完整性与主备重传见 stun.h，TURN 客户端见 turn.h（控制面/数据面统一分派 + `SendNow` 同步数据面；中继数据面、ICE-Lite、`Restart()`、每对失败预算与检查限速见 ice.h），摘要与两级校验见 hash.h）
+include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h / dns.h，拨号见 dialer.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h，多 loop 见 loop_pool.h，接口枚举见 interface.h，主机事实见 os.h，随机数见 random.h，子进程见 process.h，socket 选项见 socket_options.h，分帧见 codec.h，内存传输见 mock_stream.h，过滤器见 filter.h，前向纠错见 fec.h，HTTP 与 WebSocket 见 http.h / websocket.h，高层见 http_client.h / http_server.h / ws_client.h / url.h，内容编码见 compress.h，信令见 signaling*.h（含 signaling_router.h），限速与优先级见 throttle.h，缓存见 cache.h（`Lru`/`Fifo`/`Lfu`/`Slru` + 可选 `WTinyLfu`/`Arc`），热度统计见 heat.h，分片缓存与预读见 piece.h，块存储见 block.h，取片调度见 pcdn_scheduler.h，资源水位见 resource.h，CDN 出片服务见 pcdn_server.h，P2P 多流复用见 p2p_mux.h，任务编排与进度上报见 deploy_task.h，熔断见 circuit_breaker.h，STUN 完整性与主备重传见 stun.h，TURN 客户端见 turn.h（控制面/数据面统一分派 + `SendNow` 同步数据面；中继数据面、ICE-Lite、`Restart()`、每对失败预算与检查限速见 ice.h），摘要与两级校验见 hash.h，QUIC 见 quic.h（封装 msquic，`-DUVPP_QUIC=ON` 默认关））
 docs/             DESIGN.md（设计说明）、PLAN-SIGNALING.md（信令与 P2P 排期）、PLAN-PCDN.md（PCDN 部署分发与拨测评估排期）、PLAN-HARDENING.md（21 条加固清单的逐条判定与 v3.53–v3.60 排期）、QUIC-EVAL.md（msquic/xquic/tquic 三栈实测对比与 3.50 选型结论）
 src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；task.cc + coro_io.cc 为协程层；service.cc 为会话登记与优雅关停；resolve.cc + 每平台一个后端；dns.cc 为解析缓存；dialer.cc 为 Happy Eyeballs 竞速；fs.cc）
-tests/            自研轻量测试框架 + 76 组用例（647 个）
-examples/         29 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 组播与接口 / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停 / 拨号竞速 / TLS 回显 / 消息分帧 / 过滤链 / 丢包链上的 FEC / HTTP / WebSocket / HTTP 客户端（含 ws 回显与优雅停） / 多 loop 同端口服务 / 主机事实），全部跑通
+tests/            自研轻量测试框架 + 77 组用例（668 个；非 QUIC 构型 647 个）
+examples/         35 个可运行示例（定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 组播与接口 / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停 / 拨号竞速 / TLS 回显 / QUIC 回显（`UVPP_QUIC=ON`） / 消息分帧 / 过滤链 / 丢包链上的 FEC / HTTP / WebSocket / HTTP 客户端（含 ws 回显与优雅停） / 多 loop 同端口服务 / 主机事实），全部跑通
 cmake/            Findlibuv.cmake、包配置模板、Android/iOS 工具链
 docs/DESIGN.md    设计说明 + 参考实现缺陷对照
 benchmarks/       离线基准（cache_trace：命中率对比，`-DUVPP_BUILD_BENCHMARKS=ON`）

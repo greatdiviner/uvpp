@@ -113,6 +113,11 @@ option(UVPP_HTTP
 option(UVPP_TLS
   "Build the TLS transport (uvpp::TlsStream); needs OpenSSL 3, the only external dependency"
   OFF)
+option(UVPP_QUIC
+  "Build the QUIC transport (uvpp::quic::Client/Server/Session) on msquic; needs msquic.h + libmsquic"
+  OFF)
+set(UVPP_MSQUIC_ROOT "" CACHE PATH
+    "msquic install prefix (include/msquic.h + bin or lib/libmsquic.so) when UVPP_QUIC=ON")
 option(UVPP_FILTER_ZLIB
   "Build the zlib based message compressors (uvpp::filter MakeCompressor); needs zlib"
   OFF)
@@ -389,6 +394,38 @@ else()
   set(UVPP_CONFIG_FIND_OPENSSL "")
 endif()
 
+# QUIC: msquic, off by default so the default build stays dependency-free. There
+# is no CMake package in msquic's prebuilt tarballs, so the imported target is
+# assembled here from UVPP_MSQUIC_ROOT (or a system /usr/local install).
+if(UVPP_QUIC)
+  find_path(UVPP_MSQUIC_INCLUDE_DIR msquic.h
+    HINTS ${UVPP_MSQUIC_ROOT} ${UVPP_MSQUIC_ROOT}/include ENV MSQUIC_ROOT
+    PATH_SUFFIXES include)
+  find_library(UVPP_MSQUIC_LIBRARY NAMES msquic libmsquic
+    HINTS ${UVPP_MSQUIC_ROOT} ${UVPP_MSQUIC_ROOT}/bin ${UVPP_MSQUIC_ROOT}/lib
+          ${UVPP_MSQUIC_ROOT}/lib64 ENV MSQUIC_ROOT)
+  if(NOT UVPP_MSQUIC_INCLUDE_DIR OR NOT UVPP_MSQUIC_LIBRARY)
+    message(FATAL_ERROR
+      "UVPP_QUIC=ON needs msquic.h and libmsquic; set -DUVPP_MSQUIC_ROOT=<prefix> "
+      "(a release tarball with include/ and bin/libmsquic.so).")
+  endif()
+  add_library(msquic::msquic SHARED IMPORTED)
+  set_target_properties(msquic::msquic PROPERTIES
+    IMPORTED_LOCATION "${UVPP_MSQUIC_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${UVPP_MSQUIC_INCLUDE_DIR}"
+    INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${UVPP_MSQUIC_INCLUDE_DIR}")
+  target_sources(uvpp PRIVATE src/quic.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_QUIC=1)
+  target_link_libraries(uvpp PRIVATE msquic::msquic)
+  # Consumers of a *static* uvpp inherit $<LINK_ONLY:msquic::msquic>, so the
+  # installed package config recreates the imported target at the same paths.
+  set(UVPP_CONFIG_FIND_QUIC
+    "if(NOT TARGET msquic::msquic)\n  add_library(msquic::msquic SHARED IMPORTED)\n  set_target_properties(msquic::msquic PROPERTIES IMPORTED_LOCATION \"${UVPP_MSQUIC_LIBRARY}\" INTERFACE_INCLUDE_DIRECTORIES \"${UVPP_MSQUIC_INCLUDE_DIR}\")\nendif()")
+  message(STATUS "uvpp: QUIC enabled (msquic ${UVPP_MSQUIC_LIBRARY})")
+else()
+  set(UVPP_CONFIG_FIND_QUIC "")
+endif()
+
 # Message compressors: zlib is the reference implementation, not a hard dependency.
 # The filter header and the whole chain work without it - only the resulting
 # factory returns UV_ENOTSUP, which is what "not compiled in" looks like.
@@ -589,6 +626,9 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_TLS)
     target_sources(uvpp_tests PRIVATE tests/test_tls.cc)
   endif()
+  if(UVPP_QUIC)
+    target_sources(uvpp_tests PRIVATE tests/test_quic.cc)
+  endif()
   target_link_libraries(uvpp_tests PRIVATE uvpp)
   if(MSVC)
     target_compile_options(uvpp_tests PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
@@ -615,6 +655,9 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   endif()
   if(UVPP_TLS)
     list(APPEND _uvpp_examples tls_echo)
+  endif()
+  if(UVPP_QUIC)
+    list(APPEND _uvpp_examples quic_echo)
   endif()
   if(UVPP_FEC)
     list(APPEND _uvpp_examples fec_lossy_link)

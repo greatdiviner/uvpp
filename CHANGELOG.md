@@ -1,4 +1,38 @@
-## 未发布（文档）
+## 3.50.0
+
+### `uvpp/quic.h`：`quic::Client/Server/Session`（封装 msquic，`UVPP_QUIC` 默认关）
+
+QUIC 不是 `Stream` 的装饰器（多路复用、连接迁移、0-RTT 都是连接级语义），所以按独立模块交付：
+`-DUVPP_QUIC=ON` 打开，`UVPP_HAS_QUIC` 为 `PUBLIC` 宏，默认关时核心仍零第三方依赖。
+`-DUVPP_MSQUIC_ROOT=<prefix>` 指向 `msquic.h` 与 `libmsquic`；安装导出里带上 `msquic::msquic`
+IMPORTED 目标，consumer 的 `find_package(uvpp 3.50)` 照常可用。
+
+- **形状对齐 `tcp::`**：`Server::Listen(loop, endpoint, handler, options)` + `Serve()` +
+  `Shutdown()` 返回 `StopReport`；`Client::Create(loop, options)` + `Dial` / `DialEndpoint` 返回
+  `quic::Session`，`Session` 实现 `Stream`（`Read/WriteV/WriteShared/Drain/Shutdown/Close`），
+  协议代码只拿 `Stream&` 即可原样跑在 QUIC 上。证书/私钥走文件（msquic 只从文件加载），ALPN 两端匹配，
+  `verify_peer` 可用 CA 文件校验（测试内嵌 EC P-256 自签证书写 `/tmp`）。
+- **发送缓冲契约**：msquic `StreamSend` 不拷贝字节，描述符与数据必须活到 `SEND_COMPLETE`。
+  `Outgoing{QUIC_BUFFER, shared_ptr<const void> keep}` 堆分配进 `send_keeps` 保活，
+  `WriteV` 合并进 `shared_ptr<std::string>`，`WriteShared` 直接交出 `ByteBuffer` 所有权；
+  `OnSendComplete` / `OnShutdownComplete` 同步回收（否则 ASan 报 `global-buffer-overflow`）。
+- **LoopGate 生命周期闸门**：msquic 回调在自有工作线程上、且 `Loop` 销毁后仍可能到来。每个 loop 一个
+  `LoopGate`（`detail::LoopChild`），`Hop(gate, fn)` 经 `Loop::Post` 回 loop 线程；loop 先死则回调走
+  纯 teardown 内联路径、不再触碰已释放的 loop。**死 gate 绝不复用**：`Loop*` 地址会被新 loop
+  复用，而旧连接 teardown 仍钉着旧 gate，若不检查 `Alive()` 新 loop 的所有回调都会被吞（dial 永久挂起）。
+- **Close 语义**：`Shutdown()` 是 FIN（等 `SEND_SHUTDOWN_COMPLETE` 返回）；`Close()` 若对端已 FIN
+  （通用 `Stream` handler “读完就 Close”）则用 `GRACEFUL` 发 FIN 让对端读到干净 EOF，否则 `ABORT`
+  发 `RESET_STREAM`。客户端会话即使 stream 已 `SHUTDOWN_COMPLETE`（`local_closed=true`）也必须
+  `ConnectionShutdown` 连接，否则服务端连接要等 idle timeout 才回收。
+- **细节修正**：`Read` 错误优先级（`peer_aborted` 的 `UV_ECONNRESET` 不被后续 `SHUTDOWN_COMPLETE`
+  盖成 `UV_EOF`）；握手超时的派生 token `UV_ECANCELED` 映射为 `UV_ETIMEDOUT`（调用方自己的 token
+  才是 `UV_ECANCELED`）；`plaintext()` 回读 `QUIC_PARAM_CONN_DISABLE_1RTT_ENCRYPTION` 的真实协商结果
+  （msquic 仅两端都开才明文，单侧保持加密）；`connection_count()` 用 `connections` 而非 `sessions`。
+- **测试与示例**：`tests/test_quic.cc` 21 条 `quic.*` 用例（回显/空流/`WriteV`+`WriteShared`/4 MiB
+  下载与背压/主机名拨号/ALPN 不匹配/静默端口握手超时/取消/明文双端协商/CA 校验证书/优雅与强制停/
+  并发读 `UV_EBUSY`/对端 RESET `UV_ECONNRESET`/连接上限/跨线程关闭/关停后写/对端 FIN 后 Close 干净 EOF/
+  参数校验），`examples/quic_echo.cc`；QUIC 构型全量 **668 用例 / 77 组**（非 QUIC 构型 647），
+  ASan 下 `quic.*` 21/21 通过、全 35 个示例 exit 0。
 
 ### `docs/QUIC-EVAL.md`：msquic / xquic / tquic 三栈加密与明文实测，3.50 维持封装 msquic
 
@@ -6,7 +40,7 @@
   4 MiB 下载 ×3 次中位数 + 100 次 16 B 顺序请求；覆盖加密与 1-RTT 明文；原始数据与脚本在
   `benchmarks/quic_eval/`。结论：性能同一档，xquic 无 Windows 支持淘汰，tquic 的默认 pacing 与
   明文路径各有问题，v3.50 按原计划只封装 msquic；`quic::Options::allow_plaintext` 仅作基准开关。
-- `docs/PLAN-PCDN.md`（§1.2、§2.8、§4 3.50 行）与 `docs/DESIGN.md` §17.58 同步选型结论。
+- `docs/PLAN-PCDN.md`（§1.2、§2.8、§4 3.50 行）与 `docs/DESIGN.md` §17.58/§17.59 同步选型与实现结论。
 
 ## 3.49.0
 

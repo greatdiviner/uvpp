@@ -34,7 +34,7 @@
 | HTTP/HTTPS 作为传输（Range、回源、TLS） | **已有** | `http::Client/Server` + `http_service.h`（含内容编码）；Range 已支持 |
 | WS/WSS 长连接双向消息 | **已有** | `ws::Client/Server` + permessage-deflate |
 | KCP（弱网、可配重传/快速重传/拥塞参数） | **已有** | `kcp.h`/`kcp_stream.h`，全参数暴露 + 链路质量上报 |
-| QUIC | **采纳但改规格** | 只封装 msquic，`UVPP_HAS_QUIC` 默认关（§2.8、3.49）；三栈（msquic / xquic / tquic）加密+明文实测对比见 `docs/QUIC-EVAL.md`，结论维持 msquic |
+| QUIC | **已落地（v3.50.0）** | 只封装 msquic，`UVPP_HAS_QUIC` 默认关（§2.8、3.49 → 3.50）；三栈（msquic / xquic / tquic）加密+明文实测对比见 `docs/QUIC-EVAL.md`，结论维持 msquic；`quic::Client/Server/Session` 与 `tcp::` 同形状 |
 | 按策略自动选传输 + 故障 fallback | **采纳（补）** | 新增 `transport::Router`（3.52）；现有 `StreamClient` 只是同协议多地址重试 |
 | STUN 客户端（Binding/XOR-MAPPED/Fingerprint/多服务器/重传） | **部分已有** | Binding/XOR-MAPPED/Fingerprint 已有；**缺 MESSAGE-INTEGRITY**（`0x0008`，TURN 长期凭证的前提），多服务器主备与重传策略需补（3.47） |
 | NAT 四类检测 | **已有** | `p2p::Probe` + `nat.h`（2x2 备用地址面） |
@@ -122,7 +122,7 @@
 8. **QUIC 只封装上游（msquic）**；**TURN 只做客户端**，挂 `ice::RelayAllocator`。
    （3.50 动工前用同一损伤代理实测了 msquic / xquic / tquic 三栈的加密与 1-RTT 明文模式，
    结论维持 msquic：xquic 无 Windows 支持、tquic 默认 pacing 在虚拟化定时器上吞吐塌缩且明文带 RTT 会挂起，
-   详见 `docs/QUIC-EVAL.md`。）
+   详见 `docs/QUIC-EVAL.md`；v3.50.0 已按此落地。）
 
 另：清单写 C++20，仓库地板是 C++23（`Result` 因 GCC 11 无 `std::expected`）。维持 C++23。
 
@@ -180,7 +180,7 @@
 | **3.47** ✅ | STUN 补 `MESSAGE-INTEGRITY`（HMAC-SHA1 `0x0008` + HMAC-SHA256 `0x001C`、FINGERPRINT 重算、`LongTermSecret` 的 MD5 派生、`VerifyIntegrity` 常量时间校验）+ 多服务器主备重传 `Client::ExchangeAny`——**已完成 v3.47.0**：`Encode()` 不知道密钥、写不了自指的 length，所以签名顺序固定为"摘旧 MI/指纹 → 按含 MI 的长度算 HMAC → 追加 MI → 重算指纹并留在尾部"；校验吃**原始字节**（`Decode` 之后 length 已丢）；同一服务器先按 `backoff` 打死再换下一个，换服务器时 RTO 归零；`UV_ECANCELED` 不参与切换；无 OpenSSL 构型一律 `UV_ENOTSUP`（走 `EVP_Digest` 自拼 HMAC，不用废弃的 `HMAC()`，否则 0 警告破功）；RFC 5769 §2.1/§2.4 逐字节向量验过；10 条用例、636 单测全绿 | P0 | 篡改任一覆盖字节即 `UV_EACCES`；指纹仍在尾部且 CRC 独立可验；主挂备快时 `server_index == 1` 且不继承主服务器的退避 |
 | **3.48** ✅ | `turn::Client`（Allocate/Refresh/Permission/ChannelData + 续约）挂 `ice::RelayAllocator`——从 3.47 拆出：TURN 的报文构造依赖 3.47 的完整性，但体量与 STUN 侧不是同一档，混在一版里两边都测不透——**已完成 v3.48.0**：方法号只占低 4 位（类位在 bit4/bit8，用 `0x0FFF` 会把 `0x0013` 读成 19）；401 挑战后用**同一事务号**重发并签名；`Sign()` 先摘 USERNAME/REALM/NONCE/MI 再加（防叠加）；ChannelData 4 字节头与 STUN 类型天然不重叠，`Receive()` 先按它分流、再退回 `Message::Decode`，迟到的控制响应被跳过；`BindChannel` 双向清旧映射；486/508 → `UV_ENOSPC`、5xx → `UV_EIO`、其余 4xx → `UV_EACCES`；`ice::RelayAllocator` 只收集 relay 候选，`BuildPairs` 明确跳过并计 `relay_pairs_skipped`（硬建对只会白等超时）；6 条用例、642 单测全绿（默认构型 578） | P1 | 假 TURN 服务端下四条路径（401→Allocate→Permission→ChannelBind→收发→Refresh→Deallocate）；分配失败/超时都回调；映射端口与 `p2p::Socket` 一致（留 3.49） |
 | **3.49** ✅ | ICE 增强：ICE-Lite、`Restart`（同 agent 重收集 + 保留对端候选）、每 pair 检查预算与失败退避、**relay 候选的数据面接线**（用分配的 socket 收发 + permission 生命周期 + 让 relay pair 真正参与检查）——**已完成 v3.49.0**：`RelayAllocator` 三个数据面虚函数（默认 `UV_ENOTSUP`），`DoTransaction(local, …)` 在 `local.type==kRelay` 时走 `SendViaRelay` 并计 `relay_checks`；`Agent::Send` 对 `kRelay` 对走 `TrySendViaRelay`（`relay_data_sent`），`RelayReader` 协程循环 `ReceiveViaRelay` 复用 `OnDatagram`（`relay_data_received`）；`BuildPairs` 仅在分配器缺数据面时才跳过并计 `relay_pairs_skipped`；`Role::kLite` 只应答不检查（`checks_sent==0`、`requests_answered>0`）；`Restart()` 换 ufrag/password、清 pairs 与失败计数、保留远程候选、只留 relay 重收集本地（无远程凭证 `UV_EINVAL`）；`max_pair_failures`（默认 2）+ `max_checks_per_second`（默认 50，间隔 ≥ `max(ta, 1000/rate)`）；`turn::Client` 改为按形状统一分派控制面/数据面（按需启动的泵 + 事务表 + 数据收件箱）并新增 `SendNow`，`turn::Allocator` 缓存 permission；新增 `tests/test_ice_relay.cc` 5 条，`test_turn.cc` 6 条，**647 用例 / 76 组**（默认 583） | P1 | Lite 只应答不提名；Restart 后旧 pair 被丢弃且新 pair 选出；探测风暴被预算挡住；relay pair 能连通且 `relay_pairs_skipped` 归零（全部满足） |
-| **3.50** | `quic::Client/Server/Session`（封装 msquic，`UVPP_HAS_QUIC` 默认关；选型见 `docs/QUIC-EVAL.md`） | P1 | 与 `tcp::` 同形状；关掉开关零依赖；独立 CI job；`Options::allow_plaintext` 仅基准用 |
+| **3.50** ✅ | `quic::Client/Server/Session`（封装 msquic，`UVPP_HAS_QUIC` 默认关；选型见 `docs/QUIC-EVAL.md`）——**已完成 v3.50.0**：`quic::Session` 实现 `Stream`，`-DUVPP_QUIC=ON -DUVPP_MSQUIC_ROOT=<prefix>` 接 msquic（安装导出带 `msquic::msquic` IMPORTED 目标）；`Outgoing` 保活到 `SEND_COMPLETE`（msquic 不拷贝发送缓冲）；`LoopGate` 把回调 Hop 回 loop 且 loop 先死时走 teardown 内联路径，**死 gate 不按 `Loop*` 地址复用**；`Close` 在对端 FIN 后发 FIN（干净 EOF）、客户端关闭必关连接；`plaintext()` 回读两端协商结果；`Read` 错误优先 ECONNRESET、握手超时 ECANCELED→ETIMEDOUT；21 条 `quic.*` 用例 + `examples/quic_echo.cc`，**668 用例 / 77 组**（非 QUIC 构型 647，ASan `quic.*` 21/21，35 示例 exit 0） | P1 | 与 `tcp::` 同形状；关掉开关零依赖；独立 CI job；`Options::allow_plaintext` 仅基准用（21 条用例覆盖全部验收点） |
 | **3.51** | `probe::`：Tcp/Udp/Dns/Tls/Http 五类 + 可选 `probe::Icmp`（ping/tracert，能力探测） | P1/P2 | 五类各自给出耗时/丢包/状态；无权限只标能力不可用；全部走 `kBackground` 档 |
 | **3.52** | `transport::Router`（策略选路 + fallback）+ `MetricSink` + `ConnectionState`/`OnStateChange` + `BandwidthEstimator` + 整机联调（netem）+ 部署手册 | P0 | 同一业务消息在 TCP/KCP/QUIC 间切换不改调用方；netem 报告含 goodput、P95/P99、CPU、Jain |
 
