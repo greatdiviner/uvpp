@@ -36,6 +36,7 @@
 #include <uvpp/heat.h>
 #include <uvpp/piece.h>
 #include <uvpp/block.h>
+#include <uvpp/pcdn_scheduler.h>
 #include <uvpp/kcp.h>
 #include <uvpp/kcp_stream.h>
 #include <uvpp/phases.h>

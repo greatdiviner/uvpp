@@ -170,7 +170,7 @@
 | **3.40** ✅ | `uvpp/heat.h`：`heat::Counter`（count-min 上界估计 + Space-Saving `TopK` 与误差界 + epoch 惰性半衰 + 候选集快照）——**已完成 v3.40.0**：5 个窗口后 `100 → 3` 且掉出 TopK；`count >= 真值` 且 `count - 真值 <= error`；快照往返一致、坏快照一律 `UV_EPROTO`；549 单测全绿 | P1 | 衰减后旧热点掉出 TopK；误差界有界；快照可被信令下发 |
 | **3.41** ✅ | `piece::Cache`（条数 + 字节双预算 LRU、按 `Group` 级联删除、超单片上限拒收）+ `piece::Reader`（顺序检测、预读窗口、在途去重、`max_inflight` 让路、随机模式退让、失败不推进游标、序号不回绕），Reader **不做 IO** 只产出 `Plan`——**已完成 v3.41.0**：`bytes_resident`/`evicted_bytes` 账目闭合；级联删除不误伤别块同内容片；随机访问零预读；末片不回绕；558 单测全绿 | P0 | 命中/淘汰/级联删除记账正确；随机访问不触发预读；缓存满由策略决定牺牲者 |
 | **3.42** ✅ | `block::Store`（一块一目录、meta 尾校验 + 原子 rename、`kPartial→kSealed`、`kCorrupt` 隔离、块数/字节配额 + LRU、按需 `Verify`、**崩溃自愈**）——**已完成 v3.42.0**：meta 是唯一真相且第一片前就落盘（否则在途块全变孤儿）、片写入 rename 不 fsync（理由见 DESIGN §17.50.3）、启动只校验片数不重算摘要、已封块丢片重开即判损坏、孤儿目录进隔离、配额只淘汰最久没用的已封块且不淘汰刚写的那一块；9 条用例、567 单测全绿 | P0 | 半截 block 不可见；损坏块进隔离且不进候选集；重启后孤儿/半成品被正确处理 |
-| **3.43** | `pcdn::Scheduler`（range 批次、在途去重、失败重排+排除上次传输、源打分、P2P→HTTPS Range fallback） | P0 | 单 piece 同时只有一个 owner；源全失败自动回源；慢源不拖住整体 |
+| **3.43** ✅ | `pcdn::Scheduler`（连续片组批、在途/排队去重、失败重排 + 排除刚失败的源、源打分 = base×成功率/(1+负载)、每源与全局在途上限、`Tick` 超时收回并降权、P2P 全失败自动回源）——**已完成 v3.43.0**：header-only 纯决策组件，时间由调用方传入（用例里"超时"就是一个数字）；10 条用例、577 单测全绿 | P0 | 单 piece 同时只有一个 owner；源全失败自动回源；慢源不拖住整体 |
 | **3.44** | `pcdn::Server`（票据兑现、对端 in-flight 配额、只服务 `Sealed`）+ 三路独立 `Limiter` + `p2p::Mux`（一条 ICE 通路多流） | P0 | 服务端只从已封块取数；三路限速互不挤压；多流共享一条通路且可单独关流 |
 | **3.45** | `deploy::TaskManager`（队列/优先级/并发上限、状态机、取消回收、进度上报、断点跳过、资源增量上报带 seq+退避） | P0 | 取消后无泄漏；上报重试不产生重复副作用；已 `Sealed` 的块直接跳过 |
 | **3.46** | STUN 补 `MESSAGE-INTEGRITY`（含 SHA-256 变体）+ 多服务器主备重传；`turn::Client`（Allocate/Refresh/Permission/ChannelData + 续约）挂 `ice::RelayAllocator` | P1 | 假 TURN 服务端下四条路径；分配失败/超时都回调；映射端口与 `p2p::Socket` 一致 |

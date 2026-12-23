@@ -3511,6 +3511,86 @@ magic 不对、尾校验不符**——一律当"没有 meta"，目录整个进�
 | 显式删除幂等（第二次 `UV_ENOENT`） | `erase_removes_the_directory_and_the_index_entry` |
 | 位翻转被 `Verify` 抓住 | `verify_catches_a_bit_flip` |
 
+## 17.51 取片调度：为什么"一片只能有一个 owner"是省带宽的第一条
+
+PCDN 客户端最常见的带宽浪费不是选错了源，而是**同一片被派了两遍**：播放器重试一次、
+预读窗口和需求窗口重叠一次，一片 1 MiB 就从两个对端各下一遍。所以 `pcdn::Scheduler`
+的第一条规则是"一片同一时刻只有一个 owner"，第二条才是"挑哪个源"。
+
+与 `piece::Reader`（§17.49）一样，它**只做决定、不做 IO**。理由也一样：下面每一条断言
+（"同一片不会有两个 owner"、"排除了刚失败的源"、"超时的源被降权"）要成立都得能在单测里
+逐条验证，而在用例里发网络请求既慢又不稳定。时间由调用方传入：`now` 是纳秒，
+"两秒后超时"在用例里就是"传一个更大的数字"。
+
+### 17.51.1 需求、批次、结果：三个入口
+
+| 入口 | 做什么 | 不做 |
+| --- | --- | --- |
+| `Demand` / `DemandRange` | 登记片；已在途/已在队列的只记账 | 不立刻挑源（挑源发生在 `Next`） |
+| `Next(now)` | 从队首找一片，挑源，顺带把**紧邻**且选到同一源的片并成一批 | 不发请求；不和 `range_batch` 之外的片组批 |
+| `OnResult(token, ok, now)` | 成功删状态；失败重排并排除该源 | 不认识 token = 忽略（超时后迟到的结果） |
+| `Tick(now)` | 收回超过 `deadline_nanos` 的在途批次并降权其源 | 不做别的（清理都走 `OnResult`） |
+
+`token` 而不是"用片列表匹配结果"：批次可能被超时收回、片可能已被重排，用片列表去对
+很容易把"迟到的成功"算到一次新的尝试头上。
+
+### 17.51.2 组批为什么必须"连续"
+
+一次派发最多带 `range_batch` 片**紧邻**的分片：P2P 上省掉 N 次往返，HTTP 上正好是一段
+Range 请求。遇缺口、或后一片按当前分数会选到另一个源，就停——跨缺口会让一次请求多取
+不该现在取的数据。`batches_only_contiguous_pieces` 同时验了两件事：正常连续 6 片按 4+2 切；
+有缺口的 0、2、3 只带 1 片（2、3 留给下一批，因为"从 0 起连续"在 1 处就断了）。
+
+### 17.51.3 源打分：成功率是学出来的，在途数是实时的
+
+```
+分数 = base × (rate × w + (1 − w)) / (1 + load_weight × 在途批次数)
+```
+
+- `rate` 只按成败统计；**没有历史时按 1.0 处理**——新源不该因为"还没成功过"被判死。
+- 分母是在途数：这是"慢源不拖住整体"的第二道闸（第一道是每源 `max_inflight`，
+  慢源给 1：不是等它超时，而是根本不把第二个批次交给它）。
+- 同分按"在途少者优先"，再同分按 id 定序：输出确定，调试时不会因为容器顺序变来变去。
+- `AddSource` 对同 id 是"换描述、不擦历史"：重新注册不是洗白，否则一个总失败的源
+  只要被重注册一次就又能排到队首。
+
+### 17.51.4 超时按失败计，但代价不小于失败
+
+`Tick` 收回的批次，其源记一次 `failure`——占着槽位的时间也是成本。`slow_source_times_out_and_the_key_moves`
+四步钉住这条：1 µs 超时 → `Tick(500)` 不动、`Tick(1000)` 收回 → A 的分数掉到 B 以下 →
+重派给 B。第五步是幂等性：**迟到的 `OnResult(stuck->token, true)` 什么也不做**，不会把
+已重排的片"完成"掉（这正是用 token 而不是片列表的收益）。
+
+`RemoveSource` 同理：它手上的在途片全部重新排队（否则那些片永远等不到结果），
+旧 token 的结果同样无效。`removing_a_source_requeues_its_inflight_keys` 覆盖。
+
+### 17.51.5 回源的两种关法
+
+- **尝试用尽**：`max_attempts` 次之后该片 `origin_only = true`，此后只选非对端源。
+- **对端全被排除**：没有剩下的对端时同样进入 `origin_only`。
+
+两种都记一次 `exhaustions`。另有 `origin_fallback=false` 的部署开关：内网纯 P2P 场景
+"宁可把片留在队列里，也不打源站"——`origin_fallback_can_be_disabled` 验的就是
+`Next` 返回 `nullopt`、片仍在队列、`origin_dispatches == 0`。
+
+一个容易忽略的边界：队列里"暂时没有可用源"的片**留在队里但让位**（`Next` 把它放回队尾
+并记 `dropped`），这样别的片还能被派出去；否则队首被一个没有源的片卡死，整个调度就停了。
+
+### 17.51.6 用例怎么证"实现是对的"
+
+| 断言 | 用例 |
+| --- | --- |
+| 先验分高的先上，成功后状态清除 | `dispatches_to_the_best_scored_source` |
+| 只对连续片组批，缺口打断 | `batches_only_contiguous_pieces` |
+| 在途/排队中的重复需求被合并，不再派发 | `duplicate_demand_while_inflight_is_deduped` |
+| 失败重排排除刚失败的源，`attempt` 递增 | `failed_source_is_excluded_on_retry` |
+| 两个对端都失败 → 回源 | `all_peers_failing_falls_back_to_origin` |
+| 每源 `max_inflight` 满了就换源 | `per_source_inflight_cap_spreads_load` |
+| 全局 `max_inflight` 封顶 | `global_inflight_cap_limits_dispatch` |
+| 超时收回 → 降权 → 换源；迟到结果无效 | `slow_source_times_out_and_the_key_moves` |
+| `origin_fallback=false` 时宁可不派 | `origin_fallback_can_be_disabled` |
+| 注销源 → 在途片回队列，旧 token 无效 | `removing_a_source_requeues_its_inflight_keys` |
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

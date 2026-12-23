@@ -1,3 +1,52 @@
+## 3.43.0
+
+### `uvpp/pcdn_scheduler.h`：取片调度——一片一个 owner，慢源不拖住整体
+
+`pcdn::Scheduler` 只做决定、不做 IO（与 `piece::Reader` 同一个理由：这些断言只有把决策从
+网络里拆出来才能在单测里逐条验证）。IO 在 3.44 的 `pcdn::Server` 与回源侧，它们把结果交回
+`OnResult(token, ok, now)`。时间由调用方传入（纳秒，通常 `uvpp::MonotonicNanos()`）：
+"两秒后超时"在用例里就是"传一个更大的数字"，不需要 sleep。
+
+```cpp
+uvpp::pcdn::Scheduler scheduler(uvpp::pcdn::Options{});
+scheduler.AddSource({.id = peer_id, .kind = uvpp::pcdn::SourceKind::kPeer, .base_score = 1.0});
+scheduler.AddSource({.id = 0,       .kind = uvpp::pcdn::SourceKind::kOrigin, .base_score = 0.8});
+scheduler.Demand({group, index}, now);
+while (auto dispatch = scheduler.Next(now)) {
+  // 取 dispatch->keys（连续分片，或 HTTP Range 一段），取完：
+  scheduler.OnResult(dispatch->token, /*ok=*/true, now);
+}
+scheduler.Tick(now);   // 收回超时的批次
+```
+
+五条规则与对应断言：
+
+| 规则 | 做法 | 用例 |
+| --- | --- | --- |
+| 一片一个 owner | 在途/在队列的重复需求只记账（`deduped_inflight`/`deduped_queued`），不再派发 | `duplicate_demand_while_inflight_is_deduped` |
+| 批次必须连续 | 一次派发最多 `range_batch` 片**紧邻**分片；遇缺口或"后一片选了别的源"即停 | `batches_only_contiguous_pieces` |
+| 失败换源 | 重排并**排除刚失败的源**（排除表随片携带） | `failed_source_is_excluded_on_retry` |
+| P2P 全失败回源 | 对端全被排除或尝试次数用尽 → 该片 `origin_only`，只回源 | `all_peers_failing_falls_back_to_origin` |
+| 慢源不拖整体 | 每源 `max_inflight`（慢源给 1）+ 全局 `max_inflight` + `Tick` 超时收回并降权 | `per_source_inflight_cap_spreads_load`、`slow_source_times_out_and_the_key_moves` |
+
+分数 = `base × (rate × w + (1−w)) / (1 + load_weight × 在途数)`，其中 `rate` 只按成败统计
+（没有历史时按 1.0 处理，新源不该因为"还没成功过"被判死）。三个细节：
+
+- **超时按失败计，且代价不小于失败**：占着槽位的时间也是成本，降权之后同分时自然换源。
+- **迟到的结果幂等忽略**：超时收回后旧 token 再来 `ok=true`，不会把已重排的片"完成"掉。
+- **注销一个源会把它手上的在途片全部重新排队**（否则那些片永远等不到结果）。
+
+另两条边界：`origin_fallback=false` 时"宁可失败也不回源"（内网纯 P2P 部署，
+`origin_fallback_can_be_disabled`）；`DemandRange` 与预读窗口一样在 `2^32-1` 处停住，不回绕。
+
+新增 10 条用例（`pcdn_scheduler` 组）。
+
+验证：577 用例 / 68 组 / 0 失败（连跑两次）；ASan+UBSan+LeakSan 577/0/0；34 个示例全 exit 0；
+静态安装 + `find_package(uvpp 3.43)` 外部 consumer 通过（`uvpp 3.43.0, protocol 1`）；
+默认构型 523 用例 0 失败（首跑有一次既有的 `datagram.inflight_cap_drops_instead_of_queueing`
+抖动——UDP 环回丢包，与本次改动无关，复跑与分组各 3 次全绿）；两构型 0 警告。
+设计说明见 `docs/DESIGN.md` §17.51。
+
 ## 3.42.0
 
 ### `uvpp/block.h`：块存储——"半截的块不可见"
