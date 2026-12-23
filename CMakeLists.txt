@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.61.0
+  VERSION 3.62.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -131,6 +131,9 @@ option(UVPP_BUILD_SHARED
 option(UVPP_LOG_MARS_XLOG
   "Build the optional log::MarsXlog adapter (requires Mars xlog headers + library)"
   OFF)
+option(UVPP_METRICS
+  "Build the lightweight in-memory metrics framework (uvpp::metrics, no OTel dependency)"
+  ON)
 set(UVPP_MARS_XLOG_ROOT "" CACHE PATH
     "Mars repository root (contains mars/xlog/xlogger_interface.h) when UVPP_LOG_MARS_XLOG=ON")
 set(UVPP_MARS_XLOG_LIBRARY "" CACHE FILEPATH
@@ -303,6 +306,7 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   src/trace.cc
   src/stall.cc
   src/log.cc
+  src/metrics.cc
   src/quality.cc
   src/config.cc
   src/probe.cc
@@ -478,6 +482,12 @@ if(NOT UVPP_FILTER_ZLIB)
   set(UVPP_CONFIG_FIND_ZLIB "")
 endif()
 
+if(NOT UVPP_METRICS)
+  # metrics.h defaults UVPP_HAS_METRICS to 1; an explicit 0 keeps the hot-path
+  # handles as inline no-ops for both the library and its consumers.
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_METRICS=0)
+endif()
+
 if(UVPP_LOG_MARS_XLOG)
   if(UVPP_MARS_XLOG_ROOT STREQUAL "")
     message(FATAL_ERROR "UVPP_LOG_MARS_XLOG=ON needs -DUVPP_MARS_XLOG_ROOT=<mars checkout root>")
@@ -627,6 +637,7 @@ if(UVPP_BUILD_TESTS)
     tests/test_trace_watchdog.cc
     tests/test_chaos.cc
     tests/test_log.cc
+    tests/test_metrics.cc
     tests/test_loop_pool.cc
     tests/test_socket_options.cc
     tests/test_interface.cc
@@ -714,6 +725,9 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   if(UVPP_QUIC)
     list(APPEND _uvpp_examples quic_echo)
   endif()
+  if(UVPP_METRICS)
+    list(APPEND _uvpp_examples metrics_report)
+  endif()
   if(UVPP_FEC)
     list(APPEND _uvpp_examples fec_lossy_link)
   endif()
@@ -741,6 +755,9 @@ endif()
 # ---------------------------------------------------------------------------
 if(UVPP_BUILD_BENCHMARKS AND NOT CMAKE_CROSSCOMPILING)
   set(_uvpp_benchmarks cache_trace)
+  if(UVPP_METRICS)
+    list(APPEND _uvpp_benchmarks metrics_overhead)
+  endif()
   foreach(benchmark ${_uvpp_benchmarks})
     add_executable(uvpp_bench_${benchmark} benchmarks/${benchmark}.cc)
     target_link_libraries(uvpp_bench_${benchmark} PRIVATE uvpp)

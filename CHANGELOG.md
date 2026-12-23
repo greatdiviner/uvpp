@@ -1,3 +1,25 @@
+## 3.62.0
+
+### 轻量无依赖指标框架 `metrics::`（`metrics.h`，不引入 OpenTelemetry）
+
+- **预注册句柄**：`Registry` 构造时自动注册四类核心指标（连接 created/active/closed/failed/timeouts，
+  传输 tx/rx bytes+packets、RTT/jitter 直方图、retransmits/packet_loss/queue_depth，缓存
+  hits/misses/evictions/resident_bytes，打洞 STUN 请求、候选对成功/失败、检查耗时直方图、relay 降级），
+  业务可用 `AddCounter/AddGauge/AddHistogram` 扩展；重名、空名或非法直方图 bounds 返回 nullptr。
+  `Counter::Inc/Add`、`Gauge::Set/Add/Inc/Dec` 均为预注册句柄上的无锁原子操作；`Histogram::Observe`
+  用固定桶数组 + 原子计数与 CAS 浮点求和，热路径无 map 查找、无全局锁、无堆分配。
+- **Reporter**：后台线程按 `interval` 批量构造 `ReportBatch`（可设 `delta=true` 上报自上次以来的
+  差量，counter 回绕按当前值处理；gauge 恒为当前值；支持 `ReportNow` 同步补报与 `Stop` 回收线程）；
+  采样由业务 `SamplePolicy` 决定，内置 `sampling::All/None/Probability/MaxKeys`，库不强制采样，
+  不内置网络发送/重试，也不引入 OTel/Prometheus 依赖。
+- **编译开关与零开销**：`UVPP_METRICS` 默认 ON；OFF 时对外公开 `UVPP_HAS_METRICS=0`，
+  `Counter/Gauge/Histogram` 的热路径方法全部退化为内联空操作，不改变业务错误码。
+- **测试与示例**：新增 `metrics.core_four_domains_aggregate_events_and_snapshot`、
+  `metrics.deltas_and_cumulative_snapshots_are_exact`、`metrics.periodic_reporter_batches_and_stop_are_clean`、
+  `metrics.sampling_policy_is_controlled_by_business`、
+  `metrics.concurrent_hot_path_operations_are_exact_and_lock_free` 共 5 条；`examples/metrics_report.cc`；
+  基准 `benchmarks/metrics_overhead.cc`。默认构型 705 / 85 组，QUIC 构型 726 / 86 组。
+
 ## 3.61.0
 
 ### 统一日志抽象 `log::Logger` / `log::Sink` 与可选 Mars xlog 适配（`log.h`）

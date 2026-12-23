@@ -4440,6 +4440,25 @@ DNS localhost、TLS 受信 CA + 主机名握手、HTTP 200/404、ICMP 能力不�
   `find_library` 查找 `UVPP_MARS_XLOG_LIBRARY` 或 `xlog/marsxlog`，缺失时配置期直接失败，避免静默漏链。
   Mars xlog 本身跨 Windows/Linux/Android/iOS/macOS，适配层只用标准 C++ 与 Mars 公开 C 接口，不引入新依赖。
 
+## 17.70 轻量无依赖指标框架（v3.62.0）
+
+**句柄与注册表**（`include/uvpp/metrics.h`）：
+
+- `Kind{kCounter,kGauge,kHistogram}`、`CoreCategory{kConnection,kTransport,kCache,kHolePunch,kCustom}`、
+  `MetricMeta{name,description,kind,category,bounds}`。`Counter`/`Gauge` 内部是单个 `std::atomic<int64/uint64>`；
+  `Histogram` 用固定桶上界和 `unique_ptr<atomic<uint64>[]>` 桶计数（上界个数 +1 个 +Inf 桶），
+  `Observe` 通过 `lower_bound` 定位桶、relaxed 原子递增计数并用 CAS 原子更新 double 总和。
+- `Registry` 构造函数预注册四类核心指标并暴露 `core()` 句柄指针；`AddCounter/AddGauge/AddHistogram`
+  校验名字非空、不重名、直方图 bounds 严格递增。`metadata()` 加锁返回元数据快照，`size()` 返回注册总数。
+  框架不依赖 OpenTelemetry/Prometheus，也不全局隐式注册，业务/组件按需持有 `Registry` 或其句柄。
+- `Reporter`：`ReporterOptions{interval,delta,sample,callback}`；后台线程在 `interval` 到期后调用
+  `BuildBatch`，在 `Reporter` 互斥下按注册顺序快照全部指标：delta 模式下 counter 记录上次原始值并求差
+  （回绕时取当前值），histogram 保存上次 count/sum/buckets 并逐桶求差，gauge 恒输出当前值；
+  每个 `MetricSample` 带 `sequence`，业务采样回调可据它做 `MaxKeys` 等批次级策略。`ReportNow` 同步
+  执行同一路径，`Start/Stop` 幂等，`stats()` 暴露 reports/emitted_samples/filtered_samples/callback_failures。
+- `UVPP_METRICS=OFF` 时 CMake 定义 `UVPP_HAS_METRICS=0`，头文件里的句柄方法变成空内联函数，
+  不产生原子操作和分支；`metrics.cc` 仍提供链接符号但默认不创建任何全局实例。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
