@@ -183,9 +183,12 @@
 | **3.50** ✅ | `quic::Client/Server/Session`（封装 msquic，`UVPP_HAS_QUIC` 默认关；选型见 `docs/QUIC-EVAL.md`）——**已完成 v3.50.0**：`quic::Session` 实现 `Stream`，`-DUVPP_QUIC=ON -DUVPP_MSQUIC_ROOT=<prefix>` 接 msquic（安装导出带 `msquic::msquic` IMPORTED 目标）；`Outgoing` 保活到 `SEND_COMPLETE`（msquic 不拷贝发送缓冲）；`LoopGate` 把回调 Hop 回 loop 且 loop 先死时走 teardown 内联路径，**死 gate 不按 `Loop*` 地址复用**；`Close` 在对端 FIN 后发 FIN（干净 EOF）、客户端关闭必关连接；`plaintext()` 回读两端协商结果；`Read` 错误优先 ECONNRESET、握手超时 ECANCELED→ETIMEDOUT；21 条 `quic.*` 用例 + `examples/quic_echo.cc`，**668 用例 / 77 组**（非 QUIC 构型 647，ASan `quic.*` 21/21，35 示例 exit 0） | P1 | 与 `tcp::` 同形状；关掉开关零依赖；独立 CI job；`Options::allow_plaintext` 仅基准用（21 条用例覆盖全部验收点） |
 | **3.51** | `probe::`：Tcp/Udp/Dns/Tls/Http 五类 + 可选 `probe::Icmp`（ping/tracert，能力探测） | P1/P2 | 五类各自给出耗时/丢包/状态；无权限只标能力不可用；全部走 `kBackground` 档 |
 | **3.52** | `transport::Router`（策略选路 + fallback）+ `MetricSink` + `ConnectionState`/`OnStateChange` + `BandwidthEstimator` + 整机联调（netem）+ 部署手册 | P0 | 同一业务消息在 TCP/KCP/QUIC 间切换不改调用方；netem 报告含 goodput、P95/P99、CPU、Jain |
+| **3.61** | `log::Logger` 统一日志抽象 + 可选 Mars xlog 适配组件（`-DUVPP_LOG_MARS_XLOG=ON`，默认关） | P1/P2 | 统一 `log::Sink` 回调接口（级别/时间戳/线程/tag/消息，纯错误码不抛异常）；`log::MarsXlog` 复用 xlog 的 mmap 环形缓冲、压缩与崩溃保日志，支持 Windows/Linux/Android/iOS/macOS；默认关闭且核心零新增依赖；外部业务可注入自定义 `log::Sink` 替换后端而调用点不变 |
 
 依赖：3.38 → 3.41/3.42（校验是存储前置）→ 3.43 → 3.44 → 3.45 → 3.46；
 3.39/3.40 可并行；3.47 → 3.48（TURN 的报文要用 3.47 的完整性；本版只交出候选）→ 3.49（relay 数据面接线 + ICE-Lite + Restart + 检查预算，已完成）；3.50/3.51 互不依赖，可穿插。3.46（熔断）只依赖 3.45 的并发压力样本，与 3.47 之后无耦合。
+
+**3.61 日志抽象与 Mars xlog 可选适配**：`log::Logger` 作为 uvpp 内部唯一日志出口，核心默认只保留可注入的 `log::Sink` 回调（默认空实现，不硬链日志库）；`log::MarsXlog` 作为独立编译组件（`-DUVPP_LOG_MARS_XLOG=ON`）封装 Mars xlog，复用其 mmap 环形缓冲、日志压缩、崩溃保日志，覆盖 Windows / Linux / Android / iOS / macOS 五平台；可按需开关，关闭时核心零新增依赖；业务方可替换自定义 `log::Sink` 后端，调用方 API 不变。日志写入失败只计数/降级，不改变业务错误码；验收含五平台构建、关闭开关无 xlog 符号依赖、崩溃后最后日志可恢复、自定义 sink 替换用例。3.61 与 3.51/3.52/3.53–3.60 均不耦合，可独立穿插。
 
 ---
 
