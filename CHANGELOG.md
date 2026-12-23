@@ -1,3 +1,44 @@
+## 3.47.0
+
+### `uvpp/stun.h`：MESSAGE-INTEGRITY、FINGERPRINT 重算、主备重传
+
+STUN 之前是"能编能解但不可信"：任何人都能伪造一个 `XOR-MAPPED-ADDRESS` 骗过客户端，
+服务器也没法确认应答不是中间人编的。v3.47 把 RFC 5389 §15 的完整性补上，并把
+"一个目标重发 N 次"升级成"一串目标按主备顺序打死再换"。
+
+- **两种算法都实现**：`0x0008`(HMAC-SHA1) 与 `0x001C`(HMAC-SHA256，RFC 8489 不做截断)。
+  `IntegrityAlgorithm` 是显式参数而不是"自动猜"——猜错就等于没验。
+- **先定长、再算摘要**：`Encode()` 是 const 且不知道密钥，而 HMAC 的输入要求头部 `length`
+  **已经算上 MESSAGE-INTEGRITY 自己**。所以 `SetMessageIntegrity` 的顺序是：摘掉旧的 MI 与
+  FINGERPRINT → 组装属性区 → 算出含 MI 的 `length` → 拼 20 字节头 + 属性区做 HMAC → 追加 MI
+  → 若原来有 FINGERPRINT 则按新长度**重算并放回最后**。这个顺序是唯一能"一次成功"的。
+- **FINGERPRINT 必须留在最后一个**：中继与防火墙会把"指纹不在尾部"的报文当畸形丢掉。
+  重算用的 CRC-32 是库内自带的查表实现（`src/stun.cc` 匿名命名空间），与 RFC 5769 的
+  样例逐字节对齐。
+- **校验按"到 MI 结尾"重算 length**：报文里的 `length` 可能把 FINGERPRINT 与别的尾随属性
+  也算进去了，而 HMAC 的覆盖范围只到 MI 结束。`VerifyIntegrity` 拿**原始字节**（`Decode` 之后
+  那个数字已经不存在了），把属性区扫一遍找 MI（两种都在时优先 SHA-256），再用调整后的长度
+  重算 HMAC。
+- **摘要比较是常量时间**：逐字节 early-return 会把"前几个字节对了"泄漏给对端。
+- **长期凭证就是 MD5(username:realm:password)**，输出 16 字节二进制（不是 hex）——
+  `LongTermSecret()` 返回它，直接喂给 `IntegrityKey::secret`。RFC 5769 §2.4 的中日文用户名
+  样例（含 SASLprep 之后的口令）验得过，说明 MD5 的输入拼对了。
+- **主备重传不是轮询**：`FailoverOptions` 让**同一个服务器**先被打死（`attempts_per_server` 次、
+  RTO 每次 ×`backoff`、夹在 `max_rto`），再换列表里的下一个；返回第一个成功的
+  `FailoverReply{reply, server, server_index, attempt, rto}`。反过来（每次换一个服务器）会让每个
+  服务器都只收到一个包，而丢包恰恰是最常见的失败——那不是重传，是轮询。
+- **换服务器时 RTO 归零**：备服务器不该继承主服务器已经翻倍到 3 秒的等待，它有自己的第一次。
+- **取消与超时分开**：`UV_ECANCELED` 立刻向上抛，不参与"换下一个"——用户取消不是网络故障。
+- **无 OpenSSL 构型一律 `UV_ENOTSUP`**：与 `hash.h` 的 XXH3 先例一致，不"算一个错的值"出来。
+  加密走 `EVP_Digest` 自己拼 HMAC（ipad/opad 各 64 字节），不用已废弃的 `HMAC()`/`MD5()`，
+  否则 clean 重编就不是 0 警告。
+
+10 条用例覆盖：RFC 5769 §2.1 逐字节向量验签、篡改覆盖字节/摘要/密码均 `UV_EACCES`、
+§2.4 长期凭证（UTF-8 用户名 + MD5 派生）、SHA-1/SHA-256 编解往返、重复签名不叠加、
+FINGERPRINT 重算且留在尾部（用逐位 CRC 独立校验）、畸形/缺属性/空密钥错误码、
+主备切换、同服务器指数退避（第一次装死第二次答话）、全死报超时、参数校验、无 TLS 构型不可用。
+
+
 ## 3.46.0
 
 ### `uvpp/circuit_breaker.h`：`circuit::Breaker`——把"等超时"换成"立刻失败"

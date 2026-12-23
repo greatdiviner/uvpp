@@ -12,9 +12,14 @@
 #include <uvpp/udp.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <utility>
+
+#if defined(UVPP_HAS_TLS)
+#include <openssl/evp.h>
+#endif
 
 namespace uvpp {
 namespace stun {
@@ -44,6 +49,117 @@ std::uint32_t GetU32(std::string_view bytes, std::size_t offset) {
          (static_cast<std::uint32_t>(static_cast<std::uint8_t>(bytes[offset + 1])) << 16) |
          (static_cast<std::uint32_t>(static_cast<std::uint8_t>(bytes[offset + 2])) << 8) |
          static_cast<std::uint32_t>(static_cast<std::uint8_t>(bytes[offset + 3]));
+}
+
+#if defined(UVPP_HAS_TLS)
+
+const EVP_MD* DigestFor(IntegrityAlgorithm algorithm) {
+  return algorithm == IntegrityAlgorithm::kSha256 ? EVP_sha256() : EVP_sha1();
+}
+
+/// HMAC，用两次单发摘要拼出来：H((K^opad) || H((K^ipad) || m))。
+///
+/// 为什么不直接调 `HMAC()`：那个函数在 OpenSSL 3.0 里已经标了 deprecated，
+/// 而本库要求"clean 重编 0 警告"。EVP_MAC 那一套又要额外 fetch/params 两张表，
+/// 为两个固定算法不值当。SHA-1 与 SHA-256 的 block 都是 64 字节，所以这里不用查表。
+bool Hmac(IntegrityAlgorithm algorithm, std::string_view key, std::string_view data,
+          std::string* out) {
+  const EVP_MD* md = DigestFor(algorithm);
+  constexpr std::size_t kBlock = 64;
+  std::array<unsigned char, kBlock> padded{};
+  if (key.size() > kBlock) {
+    unsigned char hashed[EVP_MAX_MD_SIZE];
+    unsigned int hashed_size = 0;
+    if (EVP_Digest(key.data(), key.size(), hashed, &hashed_size, md, nullptr) != 1) {
+      return false;
+    }
+    std::memcpy(padded.data(), hashed, hashed_size);
+  } else if (!key.empty()) {
+    std::memcpy(padded.data(), key.data(), key.size());
+  }
+
+  std::string inner;
+  inner.reserve(kBlock + data.size());
+  std::string outer;
+  outer.reserve(kBlock + EVP_MAX_MD_SIZE);
+  for (unsigned char byte : padded) {
+    inner.push_back(static_cast<char>(byte ^ 0x36));
+    outer.push_back(static_cast<char>(byte ^ 0x5C));
+  }
+  inner.append(data.data(), data.size());
+
+  unsigned char inner_digest[EVP_MAX_MD_SIZE];
+  unsigned int inner_size = 0;
+  if (EVP_Digest(inner.data(), inner.size(), inner_digest, &inner_size, md, nullptr) != 1) {
+    return false;
+  }
+  outer.append(reinterpret_cast<const char*>(inner_digest), inner_size);
+
+  unsigned char final_digest[EVP_MAX_MD_SIZE];
+  unsigned int final_size = 0;
+  if (EVP_Digest(outer.data(), outer.size(), final_digest, &final_size, md, nullptr) != 1) {
+    return false;
+  }
+  out->assign(reinterpret_cast<const char*>(final_digest), final_size);
+  return true;
+}
+
+bool Md5Digest(std::string_view in, std::string* out) {
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int size = 0;
+  if (EVP_Digest(in.data(), in.size(), digest, &size, EVP_md5(), nullptr) != 1) {
+    return false;
+  }
+  out->assign(reinterpret_cast<const char*>(digest), size);
+  return true;
+}
+
+/// 比较摘要必须与内容无关：逐字节 early-return 会把"前几个字节对了"泄漏出去。
+bool ConstantTimeEqual(std::string_view lhs, std::string_view rhs) {
+  if (lhs.size() != rhs.size()) {
+    return false;
+  }
+  unsigned char diff = 0;
+  for (std::size_t i = 0; i < lhs.size(); ++i) {
+    diff |= static_cast<unsigned char>(lhs[i]) ^ static_cast<unsigned char>(rhs[i]);
+  }
+  return diff == 0;
+}
+
+#endif  // UVPP_HAS_TLS
+
+/// FINGERPRINT 用的 CRC-32（IEEE 802.3），与 STUN 的 `^ 0x5354554e` 配合。
+std::uint32_t Crc32(std::string_view bytes) {
+  static const std::array<std::uint32_t, 256> kTable = [] {
+    std::array<std::uint32_t, 256> table{};
+    for (std::uint32_t i = 0; i < 256; ++i) {
+      std::uint32_t value = i;
+      for (int bit = 0; bit < 8; ++bit) {
+        value = (value & 1U) != 0U ? (value >> 1) ^ 0xEDB88320U : value >> 1;
+      }
+      table[i] = value;
+    }
+    return table;
+  }();
+  std::uint32_t crc = 0xFFFFFFFFU;
+  for (char byte : bytes) {
+    crc = kTable[(crc ^ static_cast<std::uint8_t>(byte)) & 0xFFU] ^ (crc >> 8);
+  }
+  return crc ^ 0xFFFFFFFFU;
+}
+
+/// 把一个 message 的属性区编码成 body（每项 4 字节对齐）。
+std::string EncodeAttributes(const std::vector<std::pair<std::uint16_t, std::string>>& attributes) {
+  std::string body;
+  for (const auto& attribute : attributes) {
+    PutU16(body, attribute.first);
+    PutU16(body, static_cast<std::uint16_t>(attribute.second.size()));
+    body.append(attribute.second);
+    while (body.size() % 4 != 0) {
+      body.push_back('\0');
+    }
+  }
+  return body;
 }
 
 /// The value of MAPPED-ADDRESS / XOR-MAPPED-ADDRESS / RESPONSE-ORIGIN / OTHER-ADDRESS:
@@ -273,6 +389,169 @@ void Message::Remove(Attribute type) {
   attributes_.erase(std::remove_if(attributes_.begin(), attributes_.end(),
                                    [wanted](const Attr& attr) { return attr.type == wanted; }),
                     attributes_.end());
+}
+
+bool Message::has_message_integrity() const noexcept {
+  return Find(static_cast<std::uint16_t>(Attribute::kMessageIntegrity)) != nullptr ||
+         Find(static_cast<std::uint16_t>(Attribute::kMessageIntegritySha256)) != nullptr;
+}
+
+Result<void> Message::SetMessageIntegrity(const IntegrityKey& key) {
+#if !defined(UVPP_HAS_TLS)
+  (void)key;
+  return Error(UV_ENOTSUP);
+#else
+  if (key.secret.empty()) {
+    return Error(UV_EINVAL);
+  }
+  const bool had_fingerprint = Find(static_cast<std::uint16_t>(Attribute::kFingerprint)) != nullptr;
+  Remove(Attribute::kMessageIntegrity);
+  Remove(Attribute::kMessageIntegritySha256);
+  Remove(Attribute::kFingerprint);
+
+  std::vector<std::pair<std::uint16_t, std::string>> attributes;
+  attributes.reserve(attributes_.size());
+  for (const Attr& attr : attributes_) {
+    attributes.emplace_back(attr.type, attr.value);
+  }
+  const std::string body = EncodeAttributes(attributes);
+  const std::size_t mi_total = 4 + IntegrityDigestSize(key.algorithm);
+
+  // HMAC 的输入 = 头（length 已经算上 MI）+ 属性区（不含 MI 自己）。
+  // 顺序不能反：先把长度定死，再算摘要，才可能"一次成功"。
+  std::string input;
+  input.reserve(20 + body.size());
+  PutU16(input, static_cast<std::uint16_t>(type_));
+  PutU16(input, static_cast<std::uint16_t>(body.size() + mi_total));
+  PutU32(input, kMagicCookie);
+  input.append(reinterpret_cast<const char*>(transaction_.data()), transaction_.size());
+  input.append(body);
+
+  std::string digest;
+  if (!Hmac(key.algorithm, key.secret, input, &digest)) {
+    return Error(UV_EINVAL);
+  }
+  attributes_.push_back(Attr{IntegrityAttributeType(key.algorithm), std::move(digest)});
+
+  if (had_fingerprint) {
+    // FINGERPRINT 必须仍是最后一个，且它自己的 length 要把它算进去。
+    std::vector<std::pair<std::uint16_t, std::string>> framed;
+    framed.reserve(attributes_.size());
+    for (const Attr& attr : attributes_) {
+      framed.emplace_back(attr.type, attr.value);
+    }
+    const std::string framed_body = EncodeAttributes(framed);
+    std::string head;
+    head.reserve(20 + framed_body.size());
+    PutU16(head, static_cast<std::uint16_t>(type_));
+    PutU16(head, static_cast<std::uint16_t>(framed_body.size() + 8));
+    PutU32(head, kMagicCookie);
+    head.append(reinterpret_cast<const char*>(transaction_.data()), transaction_.size());
+    head.append(framed_body);
+    std::string value;
+    PutU32(value, Crc32(head) ^ 0x5354554EU);
+    attributes_.push_back(Attr{static_cast<std::uint16_t>(Attribute::kFingerprint), std::move(value)});
+  }
+  return Result<void>{};
+#endif
+}
+
+Result<std::string> Message::EncodeWithIntegrity(const IntegrityKey& key) const {
+  Message copy = *this;
+  Result<void> signed_rc = copy.SetMessageIntegrity(key);
+  if (!signed_rc) {
+    return Error(signed_rc.error());
+  }
+  return copy.Encode();
+}
+
+Result<std::string> LongTermSecret(std::string_view username, std::string_view realm,
+                                   std::string_view password) {
+#if !defined(UVPP_HAS_TLS)
+  (void)username;
+  (void)realm;
+  (void)password;
+  return Error(UV_ENOTSUP);
+#else
+  if (username.empty() || realm.empty()) {
+    return Error(UV_EINVAL);
+  }
+  std::string material;
+  material.reserve(username.size() + realm.size() + password.size() + 2);
+  material.append(username);
+  material.push_back(':');
+  material.append(realm);
+  material.push_back(':');
+  material.append(password);
+  std::string secret;
+  if (!Md5Digest(material, &secret)) {
+    return Error(UV_EINVAL);
+  }
+  return secret;
+#endif
+}
+
+Result<IntegrityAlgorithm> VerifyIntegrity(std::string_view wire, std::string_view secret) {
+#if !defined(UVPP_HAS_TLS)
+  (void)wire;
+  (void)secret;
+  return Error(UV_ENOTSUP);
+#else
+  if (wire.size() < 20 || GetU32(wire, 4) != kMagicCookie) {
+    return Error(UV_EPROTO);
+  }
+  const std::uint16_t length = GetU16(wire, 2);
+  const std::size_t end = 20 + static_cast<std::size_t>(length);
+  if (end > wire.size()) {
+    return Error(UV_EPROTO);
+  }
+
+  std::size_t offset = 20;
+  std::size_t integrity_offset = 0;
+  std::size_t integrity_size = 0;
+  IntegrityAlgorithm algorithm = IntegrityAlgorithm::kSha1;
+  bool found = false;
+  while (offset + 4 <= end) {
+    const std::uint16_t type = GetU16(wire, offset);
+    const std::uint16_t size = GetU16(wire, offset + 2);
+    const std::size_t value_offset = offset + 4;
+    if (value_offset + size > end) {
+      return Error(UV_EPROTO);
+    }
+    if (!found && (type == 0x0008U || type == 0x001CU)) {
+      found = true;
+      integrity_offset = offset;
+      integrity_size = size;
+      algorithm = type == 0x001CU ? IntegrityAlgorithm::kSha256 : IntegrityAlgorithm::kSha1;
+    }
+    offset = value_offset + ((static_cast<std::size_t>(size) + 3U) & ~std::size_t{3});
+  }
+  if (!found) {
+    return Error(UV_ENOENT);
+  }
+  if (integrity_size != IntegrityDigestSize(algorithm)) {
+    return Error(UV_EPROTO);
+  }
+
+  // 校验用的 length 是"到 MESSAGE-INTEGRITY 结尾"，而不是报文里的原值：
+  // 原值可能还把 FINGERPRINT 与别的尾随属性算在内，那些不在 HMAC 覆盖范围里。
+  const std::size_t adjusted = integrity_offset - 20 + 4 + integrity_size;
+  if (adjusted > 0xFFFFU) {
+    return Error(UV_EPROTO);
+  }
+  std::string input(wire.data(), integrity_offset);
+  input[2] = static_cast<char>((adjusted >> 8) & 0xFFU);
+  input[3] = static_cast<char>(adjusted & 0xFFU);
+
+  std::string digest;
+  if (!Hmac(algorithm, secret, input, &digest)) {
+    return Error(UV_EINVAL);
+  }
+  if (!ConstantTimeEqual(digest, wire.substr(integrity_offset + 4, integrity_size))) {
+    return Error(UV_EACCES);
+  }
+  return algorithm;
+#endif
 }
 
 void Message::Set(std::uint16_t type, std::string value) {
@@ -560,10 +839,8 @@ Udp* Client::socket(int family) const {
   return nullptr;
 }
 
-Task<Result<Reply>> Client::Exchange(const Endpoint& to, const Message& request, CancelToken token) {
-  if (!to.valid()) {
-    co_return Error(UV_EINVAL);
-  }
+Task<Result<Reply>> Client::ExchangeRto(const Endpoint& to, const Message& request,
+                                         std::chrono::milliseconds rto, CancelToken token) {
   const int family = to.family() == AF_INET6 ? AF_INET6 : AF_INET;
   std::shared_ptr<Impl::Family>* slot = family == AF_INET6 ? &impl_->v6 : &impl_->v4;
   if (!*slot) {
@@ -573,42 +850,90 @@ Task<Result<Reply>> Client::Exchange(const Endpoint& to, const Message& request,
   Impl::Family& transport = **slot;
 
   const std::string wire = request.Encode();
+  const int sent = transport.socket->TrySend(to, wire);
+  if (sent < 0) {
+    co_return Error(sent);
+  }
+
+  Deadline deadline(impl_->loop, rto, token);
+  for (;;) {
+    Result<Inbox> datagram = co_await transport.inbox->Recv(deadline.Token());
+    if (!datagram) {
+      co_return Error(token.cancelled() ? UV_ECANCELED : UV_ETIMEDOUT);
+    }
+    Result<Message> decoded = Message::Decode((*datagram).payload);
+    if (!decoded) {
+      continue;  // garbage: still waiting for ours
+    }
+    // The transaction id is the correlation, not the source address: a filtering
+    // probe *expects* the answer to come from somewhere else.
+    if ((*decoded).transaction() != request.transaction()) {
+      continue;
+    }
+    if ((*decoded).type() == MessageType::kBindingRequest) {
+      continue;  // someone else's request, not an answer
+    }
+    co_return Reply{(*datagram).from, std::move(*decoded)};
+  }
+}
+
+Task<Result<Reply>> Client::Exchange(const Endpoint& to, const Message& request, CancelToken token) {
+  if (!to.valid()) {
+    co_return Error(UV_EINVAL);
+  }
   Result<Reply> last = Error(UV_ETIMEDOUT);
   for (int attempt = 0; attempt < impl_->options.attempts; ++attempt) {
     if (token.cancelled()) {
       co_return Error(UV_ECANCELED);
     }
-    const int sent = transport.socket->TrySend(to, wire);
-    if (sent < 0) {
-      co_return Error(sent);
-    }
-
-    Deadline deadline(impl_->loop, impl_->options.timeout, token);
-    for (;;) {
-      Result<Inbox> datagram = co_await transport.inbox->Recv(deadline.Token());
-      if (!datagram) {
-        last = Error(token.cancelled() ? UV_ECANCELED : UV_ETIMEDOUT);
-        break;  // another attempt, or out of attempts
-      }
-      Result<Message> decoded = Message::Decode((*datagram).payload);
-      if (!decoded) {
-        continue;  // garbage: still waiting for ours
-      }
-      // The transaction id is the correlation, not the source address: a filtering
-      // probe *expects* the answer to come from somewhere else.
-      if ((*decoded).transaction() != request.transaction()) {
-        continue;
-      }
-      if ((*decoded).type() == MessageType::kBindingRequest) {
-        continue;  // someone else's request, not an answer
-      }
-      co_return Reply{(*datagram).from, std::move(*decoded)};
+    last = co_await ExchangeRto(to, request, impl_->options.timeout, token);
+    if (last) {
+      co_return last;
     }
     if (last.error() == UV_ECANCELED) {
       co_return last;
     }
   }
   co_return last;
+}
+
+Task<Result<FailoverReply>> Client::ExchangeAny(const std::vector<Endpoint>& servers,
+                                               const Message& request, FailoverOptions options,
+                                               CancelToken token) {
+  if (servers.empty()) {
+    co_return Error(UV_EINVAL);
+  }
+  if (options.initial_rto.count() <= 0 || options.attempts_per_server <= 0 ||
+      options.backoff < 1.0 || options.max_rto.count() <= 0) {
+    co_return Error(UV_EINVAL);
+  }
+
+  int last_error = UV_ETIMEDOUT;
+  for (std::size_t index = 0; index < servers.size(); ++index) {
+    if (!servers[index].valid()) {
+      last_error = UV_EINVAL;
+      continue;
+    }
+    std::chrono::milliseconds rto = options.initial_rto;
+    for (int attempt = 1; attempt <= options.attempts_per_server; ++attempt) {
+      if (token.cancelled()) {
+        co_return Error(UV_ECANCELED);
+      }
+      Result<Reply> reply = co_await ExchangeRto(servers[index], request, rto, token);
+      if (reply) {
+        co_return FailoverReply{std::move(*reply), servers[index], index, attempt, rto};
+      }
+      last_error = reply.error();
+      if (last_error == UV_ECANCELED) {
+        co_return Error(last_error);
+      }
+      // 指数退避，夹到上限：主备切换前先把这一个服务器打到"确实不响"。
+      const auto next = std::chrono::milliseconds(
+          static_cast<long long>(static_cast<double>(rto.count()) * options.backoff));
+      rto = next > options.max_rto ? options.max_rto : next;
+    }
+  }
+  co_return Error(last_error);
 }
 
 Task<Result<Endpoint>> Client::BindAt(const Endpoint& target, CancelToken token) {

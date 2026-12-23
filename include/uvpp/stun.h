@@ -67,14 +67,87 @@ enum class MessageType : std::uint16_t {
 enum class Attribute : std::uint16_t {
   kMappedAddress = 0x0001,
   kChangeRequest = 0x0003,
+  kUsername = 0x0006,
+  kMessageIntegrity = 0x0008,
   kErrorCode = 0x0009,
+  kUnknownAttributes = 0x000A,
+  kRealm = 0x0014,
+  kNonce = 0x0015,
+  kMessageIntegritySha256 = 0x001C,
+  kPriority = 0x0024,
+  kUseCandidate = 0x0025,
   kXorMappedAddress = 0x0020,
+  kXorRelayedAddress = 0x0016,
+  kXorPeerAddress = 0x0012,
+  kRequestedTransport = 0x0019,
+  kRequestedAddressFamily = 0x0017,
+  kChannelNumber = 0x000C,
+  kLifetime = 0x000D,
+  kData = 0x0013,
+  kEvenPort = 0x0018,
+  kDontFragment = 0x001A,
+  kReservationToken = 0x0022,
   kResponsePort = 0x0027,
+  kIceControlled = 0x8029,
+  kIceControlling = 0x802A,
   kSoftware = 0x8022,
   kFingerprint = 0x8028,
   kResponseOrigin = 0x802B,
   kOtherAddress = 0x802C,
 };
+
+// --- MESSAGE-INTEGRITY (RFC 5389 §15, RFC 8489 §14) ---------------------------
+
+/// 两种完整性算法：`kSha1` 是 0x0008（RFC 5389），`kSha256` 是 0x001C（RFC 8489）。
+enum class IntegrityAlgorithm : std::uint8_t {
+  kSha1 = 0,
+  kSha256 = 1,
+};
+
+/// 属性类型：0x0008 / 0x001C。
+inline std::uint16_t IntegrityAttributeType(IntegrityAlgorithm algorithm) noexcept {
+  return algorithm == IntegrityAlgorithm::kSha256 ? 0x001CU : 0x0008U;
+}
+
+/// 摘要长度：SHA-1 20 字节、SHA-256 32 字节（RFC 8489 不做截断）。
+inline std::size_t IntegrityDigestSize(IntegrityAlgorithm algorithm) noexcept {
+  return algorithm == IntegrityAlgorithm::kSha256 ? 32U : 20U;
+}
+
+inline const char* Name(IntegrityAlgorithm algorithm) noexcept {
+  return algorithm == IntegrityAlgorithm::kSha256 ? "sha256" : "sha1";
+}
+
+/// 一把完整性密钥。
+///
+/// 短凭证（RFC 5389 §10.1.2）直接用口令当密钥；长期凭证要先算
+/// MD5(`username ":" realm ":" password`)——那就是 `LongTermSecret()`。
+///
+/// @code
+/// auto secret = uvpp::stun::LongTermSecret(user, realm, password);
+/// uvpp::stun::IntegrityKey key{*secret, uvpp::stun::IntegrityAlgorithm::kSha1};
+/// auto wire = request.EncodeWithIntegrity(key);
+/// @endcode
+struct IntegrityKey {
+  std::string secret;
+  IntegrityAlgorithm algorithm = IntegrityAlgorithm::kSha1;
+};
+
+/// 长期凭证密钥：MD5(`username ":" realm ":" password`)，16 字节二进制（不是 hex）。
+///
+/// 需要 OpenSSL 的摘要实现：无 TLS 构型返回 `UV_ENOTSUP`（与本库其它可选组件一致）。
+UVPP_API Result<std::string> LongTermSecret(std::string_view username, std::string_view realm,
+                                           std::string_view password);
+
+/// 校验一条**原始报文**上的 MESSAGE-INTEGRITY。
+///
+/// 为什么要原始字节：校验要求把头部里的 length 改成"到 MESSAGE-INTEGRITY 结尾为止"
+/// 再算 HMAC，而 `Decode` 之后那个数字已经不存在了。返回值是**实际验过的算法**
+/// （两种属性都存在时优先 SHA-256，与 RFC 8489 的建议一致）。
+///
+/// 错误码：`UV_ENOENT` 没有这个属性；`UV_EPROTO` 报文畸形或摘要长度不对；
+/// `UV_EACCES` 摘要不匹配；`UV_ENOTSUP` 没编 OpenSSL。
+UVPP_API Result<IntegrityAlgorithm> VerifyIntegrity(std::string_view wire, std::string_view secret);
 
 /// One STUN message.
 ///
@@ -167,6 +240,23 @@ class UVPP_API Message {
   void SetRawAttribute(std::uint16_t type, std::string value);
 
   void Remove(Attribute type);
+
+  /// 有没有 MESSAGE-INTEGRITY（0x0008）或 MESSAGE-INTEGRITY-SHA256（0x001C）。
+  bool has_message_integrity() const noexcept;
+
+  /// 算一遍 HMAC 并把 MESSAGE-INTEGRITY 追加到**最后一个属性**（FINGERPRINT 之前）。
+  ///
+  /// 为什么不是让 `Encode()` 自己算：`Encode()` 是 const 且不知道密钥，而 HMAC 的输入
+  /// 依赖"头里的 length 已经算上了这个属性"——先把长度算准、再追加属性值，是唯一能
+  /// 一次成功的顺序。这个方法会把报文改成"已签名"状态，之后 `Encode()` 直接可用。
+  ///
+  /// 已存在的 MI 会被替换；FINGERPRINT 存在时按新长度重算（它必须仍是最后一个）。
+  /// 空密钥返回 `UV_EINVAL`；无 TLS 构型返回 `UV_ENOTSUP`。
+  Result<void> SetMessageIntegrity(const IntegrityKey& key);
+
+  /// `SetMessageIntegrity` + `Encode()` 的便捷组合（不修改 *this*）。
+  Result<std::string> EncodeWithIntegrity(const IntegrityKey& key) const;
+
 
  private:
   struct Attr {
@@ -282,7 +372,31 @@ struct Reply {
   Message message;
 };
 
-/// A STUN client: one bound UDP port per address family, shared by every probe.
+/// 主备重传的旋钮（RFC 5389 §7.2.1：首发 500 ms，逐次翻倍）。
+///
+/// "主备"的实际顺序是：**先把这个服务器打死**（`attempts_per_server` 次、RTO 翻倍），
+/// 再换成列表里的下一个。反过来（每次换一个服务器）会让每个服务器都只收到一个包，
+/// 而丢包恰恰是最常见的失败——那不是重传，是轮询。
+struct FailoverOptions {
+  std::chrono::milliseconds initial_rto{500};
+  /// 每个服务器最多发几次（含首发）。`1` 表示不重传，超时就换下一个。
+  int attempts_per_server = 3;
+  /// 每次重传的 RTO 倍数；`2.0` 是 RFC 的指数退避。
+  double backoff = 2.0;
+  /// 单次 RTO 的上限，防止 `backoff` 把等待拉到分钟级。
+  std::chrono::milliseconds max_rto{3000};
+};
+
+/// 主备重传的结果：应答本身 + **是谁答的** + 花了多少次。
+struct FailoverReply {
+  Reply reply;
+  Endpoint server;           ///< 答话的服务器（列表里的那一个）
+  std::size_t server_index = 0;
+  int attempt = 1;           ///< 在这个服务器上的第几次发送（1 起）
+  std::chrono::milliseconds rto{0};  ///< 成功那次的 RTO
+};
+
+/// 一个 STUN client：一个地址族一个绑定端口，所有探测共用。
 ///
 ///     auto client = stun::Client::Create(loop);
 ///     auto mapped = co_await (*client)->Bind(server);      // my public address
@@ -314,6 +428,14 @@ class UVPP_API Client {
   /// probe sees an answer from the alternate address).
   Task<Result<Reply>> Exchange(const Endpoint& to, const Message& request, CancelToken token = {});
 
+  /// 主备重传：按顺序把每个服务器"打死"（RTO 翻倍）再换下一个，返回第一个应答。
+  ///
+  /// 与 `Exchange` 的差别是重传策略：`Exchange` 用 `ClientOptions::timeout/attempts`
+  /// 对**一个**目标做固定 RTO 重发；这里对**一串**目标做指数退避 + 主备切换。
+  /// 全部失败返回最后一个错误（通常是 `UV_ETIMEDOUT`，取消则是 `UV_ECANCELED`）。
+  Task<Result<FailoverReply>> ExchangeAny(const std::vector<Endpoint>& servers, const Message& request,
+                                         FailoverOptions options = {}, CancelToken token = {});
+
   /// The local address of the primary socket (0.0.0.0:0 before the first probe).
   Endpoint local_endpoint() const;
 
@@ -330,6 +452,10 @@ class UVPP_API Client {
 
   /// `Bind` against one concrete coordinate; `Discover` needs each of the three.
   Task<Result<Endpoint>> BindAt(const Endpoint& target, CancelToken token);
+
+  /// 一次发送一次等待，RTO 由调用方给（`Exchange` 与 `ExchangeAny` 共用）。
+  Task<Result<Reply>> ExchangeRto(const Endpoint& to, const Message& request,
+                                  std::chrono::milliseconds rto, CancelToken token);
 
   std::unique_ptr<Impl> impl_;
 };

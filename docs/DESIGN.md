@@ -3826,6 +3826,80 @@ KCP 走 UDP 却常常是通的。按 peer 熔断的结果是：**一条坏链路
 | `max_keys` 淘汰最久未用 | `circuit.max_keys_evicts_the_least_recently_used` |
 | `OpenKeys()` 列坏 peer、`Forget()` 清账 | `circuit.open_keys_lists_bad_peers_and_forget_clears_them` |
 
+## 17.55 STUN 完整性：为什么 `Encode()` 不能自己算签名
+
+`stun::Message` 是一个"属性表 + 编解码"的容器，`Encode()` 是 const、不知道任何密钥。
+把 MESSAGE-INTEGRITY 塞进 `Encode()` 看起来很自然，实际做不到——因为 HMAC 的输入里包含
+**头部的 length 字段**，而那个数字必须已经算上 MESSAGE-INTEGRITY 自己。
+
+### 17.55.1 唯一的可行顺序：先定长，再算摘要，最后追加
+
+一条 STUN 报文的 HMAC 覆盖范围是"20 字节头 + 属性区"，其中头部 length 的值等于
+"从这个属性开始到属性区结束"的字节数。换句话说是**自指**的。三种写法只有一种能对：
+
+1. 先 `Encode()` 再把 MI 拼在尾部 —— length 不对，验签端算不出同样的输入。
+2. 先拼 MI 再改 length —— 改了 length 就得重算 HMAC，而 MI 的值已经在报文里了（循环）。
+3. **先算 length（把 MI 的 4+摘要长 计入），用这个长度拼头 + 现有属性区做 HMAC，再追加 MI** —— 对。
+
+`SetMessageIntegrity` 走的就是第 3 条，并且顺手处理两个尾巴问题：
+
+- 旧的 MI（0x0008 或 0x001C）必须先摘掉，否则签名会覆盖上一次的签名值；
+- FINGERPRINT 必须摘掉再按新长度重算并**放回最后**。中继与防火墙里有实现会检查
+  "FINGERPRINT 是不是最后一个属性"，不在尾部就当畸形丢弃——签名加在指纹后面等于自毁。
+
+### 17.55.2 校验为什么必须吃原始字节
+
+`VerifyIntegrity(wire, secret)` 的入参是未解析的 `std::string_view`，不是 `Message`。
+原因不是图省事，而是 `Decode()` 之后信息就丢了：报文里的 length 可能把 FINGERPRINT
+与其它尾随属性也算进"属性区总长"，而 HMAC 的覆盖范围只到 MI 结束。校验必须
+
+- 按报文的 length 找到属性区边界（超出实际字节即 `UV_EPROTO`）；
+- 扫属性找到 MI 的**偏移**（两种都在时优先 SHA-256，与 RFC 8489 一致）；
+- 把头部 length 改写成 `mi_offset - 20 + 4 + 摘要长`，再拿 `wire[0, mi_offset)` 算 HMAC；
+- 用**常量时间**比较摘要。
+
+`Decode()` 也能拿原始属性值，但它丢掉了 padding 的原始字节与属性顺序的完整上下文，
+而且"解析后再重新编码"会引入 padding 归零这类差异——验签失败时会指向错误的方向。
+
+### 17.55.3 长期凭证是 MD5，不是 SHA
+
+RFC 5389 §10.2 的 key 是 `MD5(username ":" realm ":" password)` 的 16 字节二进制。
+这条看起来"过时"的规定必须照做：对端算的是 MD5，我们算 SHA-256 就永远验不过。
+`LongTermSecret()` 返回二进制而不是 hex，因为下游要直接当 HMAC key 用；
+转 hex 再转回来只会多一个出错的机会。RFC 5769 §2.4 那条带日文用户名、
+口令经 SASLprep 处理的样例就是这条路径的回归测试。
+
+### 17.55.4 主备重传不是轮询
+
+`ClientOptions::attempts` 是"对一个目标重发 N 次"，`FailoverOptions` 是"对一串目标、
+每个先打死再换下一个"。两者不能合并成一个"总次数"，因为它们的时序完全不同：
+
+- **同一服务器先打死**（`attempts_per_server` 次，RTO 每次 ×`backoff`、夹 `max_rto`）：
+  丢包是最常见的失败，第一次没回往往是抖动，立刻换服务器等于把"一个包的丢失"
+  变成"一次完整的重新握手"。
+- **换服务器时 RTO 归零**：备服务器不该继承主服务器已经翻倍到 3 秒的等待，那是主服务器的
+  路径特征，不是它的。继承会让"主挂备快"这个最常见的好情况变得和主一样慢。
+- **`UV_ECANCELED` 不参与切换**：用户取消不是网络故障，继续换下一个服务器是在违背调用方意图。
+- **返回 `server_index`/`attempt`/`rto`**：上层要靠这三个数字判断"是不是该把主服务器降级"，
+  只回一个 `Reply` 就把这个信息丢了。
+
+`ExchangeRto` 是从 `Exchange` 里抽出来的单次收发，两个策略共用它——这样"发送一次、
+按 transaction id 匹配、忽略别人的 request、收包错误折算超时"这套逻辑只有一份。
+
+| 用例 | 断言的是哪条决定 |
+| --- | --- |
+| RFC 5769 §2.1 样例请求 | HMAC 的输入拼对了（length 自指、padding 未归零） |
+| 篡改覆盖字节 / 摘要 / 密码 | 三种失败都归到 `UV_EACCES`，不与"畸形"混在一起 |
+| RFC 5769 §2.4 长期凭证 | MD5 的输入是 `user:realm:password`，UTF-8 不参与规范化 |
+| SHA-1 / SHA-256 编解往返 | 两种摘要长度都对，且 `EncodeWithIntegrity` 不改原对象 |
+| 重复签名 | 摘旧 MI，不是叠加一条 |
+| FINGERPRINT 重算 | 指纹留在尾部，且 CRC 用逐位实现独立校验 |
+| 畸形 / 缺 MI / 空密钥 | `UV_EPROTO` / `UV_ENOENT` / `UV_EINVAL` 三码分明 |
+| 主备切换 | 死的主服务器被跳过，`server_index == 1` |
+| 同服务器退避 | 第一次丢包、第二次才答时 `attempt == 2` 且 `rto` 翻倍 |
+| 全死 / 零重传次数 | `UV_ETIMEDOUT` / `UV_EINVAL` |
+| 无 TLS 构型 | 四个入口一律 `UV_ENOTSUP` |
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

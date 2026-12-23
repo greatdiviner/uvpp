@@ -8,7 +8,7 @@
 > 清单里描述的能力如果在本库的模型下不成立（例如无栈协程没有"栈"），就改规格，而不是照着名字实现。
 >
 > 前提：`PLAN-PCDN.md` 的 v3.38–v3.51（PCDN 部署分发 + 拨测 + 热度汇聚）在进行中，
-> 本清单排在 **v3.52–v3.59**；其中两项 P0 给了"提前插入点"，理由见 §5——`resource::Registry` 已随 **v3.44.0** 落地，`circuit::Breaker` 已作为 **v3.46.0** 落地。
+> 本清单排在 **v3.53–v3.60**；其中两项 P0 给了"提前插入点"，理由见 §5——`resource::Registry` 已随 **v3.44.0** 落地，`circuit::Breaker` 已作为 **v3.46.0** 落地。
 
 ---
 
@@ -20,37 +20,37 @@
 
 | # | 清单条目 | 现状（实测） | 判定 | 落点 |
 | --- | --- | --- | --- | --- |
-| 1 | 协程级联取消树 | **大部分已有**：`CancelSource::Derived(parent)` 就是 Go 的 `context.WithCancel`（子取消不影响父、可多层）；`TaskGroup::Cancel` 一次取消全组；`JoinHandle::Cancel`；`Deadline`；每个 `Stream::Read/Write/Drain` 都接 `CancelToken` | **采纳（补三处）** | 3.52 |
-| 2 | 连接熔断 + 坏连接自动剔除 | **无**：`quality.h` 只有 RTT/丢包/goodput 观测，没有任何熔断；`signaling` 的 `SetPeerPolicy` 是"人工阻断"，不是"自动降权" | **采纳（已交付）** | **v3.46.0 已落地**（原计划 3.52，按 §5 提前插入）：`circuit::Breaker` |
-| 3 | 分级内存池 + 引用计数链式 Buffer | **大部分已有**：`ByteBuffer` + `ByteBufferPool`（size class、每类上限、`Default()`、`Stream::SetWritePool`）、`WriteShared(shared_ptr<const ByteBuffer>)` 所有权交接、`WriteV` 合并成一次写 | **采纳但改规格** | 3.56 |
-| 4 | FD/句柄水位监控 + 资源审计 | **无**：`Loop::Metrics` 只有 `loop_count/events/events_waiting/idle_time_ns`，没有句柄数、fd 数、协程帧数 | **采纳（成本真实，见 §3.2）**；四类桶/`Reserve`/告警已在 **v3.44.0** 随 `resource::Registry` 先落地并接进 `Handle`，3.52 补齐 fd 与连接的自动源头与巡检 | 3.52 |
-| 5 | 协议能力协商 + 优雅降级 | **部分**：`signaling` 有线格式版本协商（`kVersionUnsupported` 回 `error` 后关连接）、`tlv::` 的未知 tag 逐字节透传 | **采纳但改规格**：用 `tlv` 承载 caps，不新造位图协议 | 3.54 |
-| 6 | TLS 证书生命周期 | **部分**：`TlsContext::Create(TlsOptions)` 已含证书/私钥/`verify_peer`/SNI 名/ALPN；无热加载、无多证书、无过期预警 | **采纳但改规格**：轮换 = 换 context，不做 in-place reload | 3.55 |
-| 7 | 基础流量背压 | **大部分已有**：写侧 `SetWriteHighWatermark` + `Drain()`（水位触发的等待在一又四分之一处恢复）；读侧是 **pull 模型**（不 `co_await Read()` 就不读），接收缓冲天然有界 | **采纳但改规格**：不做通用"暂停接收"API，做协议级窗口 | 3.56 |
+| 1 | 协程级联取消树 | **大部分已有**：`CancelSource::Derived(parent)` 就是 Go 的 `context.WithCancel`（子取消不影响父、可多层）；`TaskGroup::Cancel` 一次取消全组；`JoinHandle::Cancel`；`Deadline`；每个 `Stream::Read/Write/Drain` 都接 `CancelToken` | **采纳（补三处）** | 3.53 |
+| 2 | 连接熔断 + 坏连接自动剔除 | **无**：`quality.h` 只有 RTT/丢包/goodput 观测，没有任何熔断；`signaling` 的 `SetPeerPolicy` 是"人工阻断"，不是"自动降权" | **采纳（已交付）** | **v3.46.0 已落地**（原计划 3.53，按 §5 提前插入）：`circuit::Breaker` |
+| 3 | 分级内存池 + 引用计数链式 Buffer | **大部分已有**：`ByteBuffer` + `ByteBufferPool`（size class、每类上限、`Default()`、`Stream::SetWritePool`）、`WriteShared(shared_ptr<const ByteBuffer>)` 所有权交接、`WriteV` 合并成一次写 | **采纳但改规格** | 3.57 |
+| 4 | FD/句柄水位监控 + 资源审计 | **无**：`Loop::Metrics` 只有 `loop_count/events/events_waiting/idle_time_ns`，没有句柄数、fd 数、协程帧数 | **采纳（成本真实，见 §3.2）**；四类桶/`Reserve`/告警已在 **v3.44.0** 随 `resource::Registry` 先落地并接进 `Handle`，3.53 补齐 fd 与连接的自动源头与巡检 | 3.53 |
+| 5 | 协议能力协商 + 优雅降级 | **部分**：`signaling` 有线格式版本协商（`kVersionUnsupported` 回 `error` 后关连接）、`tlv::` 的未知 tag 逐字节透传 | **采纳但改规格**：用 `tlv` 承载 caps，不新造位图协议 | 3.55 |
+| 6 | TLS 证书生命周期 | **部分**：`TlsContext::Create(TlsOptions)` 已含证书/私钥/`verify_peer`/SNI 名/ALPN；无热加载、无多证书、无过期预警 | **采纳但改规格**：轮换 = 换 context，不做 in-place reload | 3.56 |
+| 7 | 基础流量背压 | **大部分已有**：写侧 `SetWriteHighWatermark` + `Drain()`（水位触发的等待在一又四分之一处恢复）；读侧是 **pull 模型**（不 `co_await Read()` 就不读），接收缓冲天然有界 | **采纳但改规格**：不做通用"暂停接收"API，做协议级窗口 | 3.57 |
 
 ### P1（规模化运营）
 
 | # | 清单条目 | 现状（实测） | 判定 | 落点 |
 | --- | --- | --- | --- | --- |
-| 1 | 多组隔离调度器 + CPU 亲和 | **部分**：`LoopPool`（N 个独立 loop、`Post` 轮转、每 worker `Metrics`、`reuse_port` 同端口多监听）；无角色标签、无亲和 | **采纳但改规格**：亲和是"尽力而为"，不跨平台承诺 | 3.57 |
-| 2 | 连接池（按对端/协议/标签） | **部分**：`http::Client` 的 keep-alive 复用 + `CloseIdle()` + `idle_timeout`；`signaling::Client` 也有长连接与重连。无按 origin 分桶上限、无预热、无优先级池 | **采纳**：`http::Pool` 薄封装，不重写 Client | 3.58 |
-| 3 | 百分位指标 + 链路追踪 | **部分**：`quality.h` 已有 P95/P99、RFC 3550 jitter、显式/推断丢包、滑动 goodput；`signaling::ops` 已有 Prometheus 文本导出（标签转义、数值可解析）。无 span、无 trace-id 透传 | **采纳但改规格**：自建 `trace::TraceId`，不引 OTel SDK | 3.59 |
-| 4 | 动态配置抽象层 | **部分**：`signaling` 有 policy 拉取、紧急阻断推送、版本校验、会话迁移；没有通用配置快照/回滚 | **采纳**：`config::Snapshot` 不可变快照 + 原子换指针 | 3.54 |
-| 5 | 流优先级加权队列（WFQ） | **部分**：`throttle::Limiter` 已是三档共享预算（700/250/50 份额）、单向借用、`Refund` 退额度——粗粒度优先级已成立 | **采纳（补片级加权）**：不做包级 WFQ | 3.57 |
-| 6 | 自适应 MTU + PMTUD 黑洞规避 | **部分**：`kcp::Options::mtu` 固定（默认 1200，注释已说明为什么是 1200）；无探测 | **采纳但改规格**：只对 UDP 通道，探测必须限速+闲时 | 3.58 |
-| 7 | 防攻击校验 | **部分**：STUN 有 magic cookie + `FINGERPRINT`(CRC32)；`p2p::Socket` 按载荷形状分派且未知报文计数；**没有** `MESSAGE-INTEGRITY`（已在 PLAN-PCDN 3.47）；不做 TURN 服务端 → 没有放大攻击面 | **采纳但改规格**：不加自定义魔术头 | 3.57 |
+| 1 | 多组隔离调度器 + CPU 亲和 | **部分**：`LoopPool`（N 个独立 loop、`Post` 轮转、每 worker `Metrics`、`reuse_port` 同端口多监听）；无角色标签、无亲和 | **采纳但改规格**：亲和是"尽力而为"，不跨平台承诺 | 3.58 |
+| 2 | 连接池（按对端/协议/标签） | **部分**：`http::Client` 的 keep-alive 复用 + `CloseIdle()` + `idle_timeout`；`signaling::Client` 也有长连接与重连。无按 origin 分桶上限、无预热、无优先级池 | **采纳**：`http::Pool` 薄封装，不重写 Client | 3.59 |
+| 3 | 百分位指标 + 链路追踪 | **部分**：`quality.h` 已有 P95/P99、RFC 3550 jitter、显式/推断丢包、滑动 goodput；`signaling::ops` 已有 Prometheus 文本导出（标签转义、数值可解析）。无 span、无 trace-id 透传 | **采纳但改规格**：自建 `trace::TraceId`，不引 OTel SDK | 3.60 |
+| 4 | 动态配置抽象层 | **部分**：`signaling` 有 policy 拉取、紧急阻断推送、版本校验、会话迁移；没有通用配置快照/回滚 | **采纳**：`config::Snapshot` 不可变快照 + 原子换指针 | 3.55 |
+| 5 | 流优先级加权队列（WFQ） | **部分**：`throttle::Limiter` 已是三档共享预算（700/250/50 份额）、单向借用、`Refund` 退额度——粗粒度优先级已成立 | **采纳（补片级加权）**：不做包级 WFQ | 3.58 |
+| 6 | 自适应 MTU + PMTUD 黑洞规避 | **部分**：`kcp::Options::mtu` 固定（默认 1200，注释已说明为什么是 1200）；无探测 | **采纳但改规格**：只对 UDP 通道，探测必须限速+闲时 | 3.59 |
+| 7 | 防攻击校验 | **部分**：STUN 有 magic cookie + `FINGERPRINT`(CRC32)；`p2p::Socket` 按载荷形状分派且未知报文计数；**没有** `MESSAGE-INTEGRITY`（已在 PLAN-PCDN 3.47）；不做 TURN 服务端 → 没有放大攻击面 | **采纳但改规格**：不加自定义魔术头 | 3.58 |
 
 ### P2（高阶增强）
 
 | # | 清单条目 | 现状（实测） | 判定 | 落点 |
 | --- | --- | --- | --- | --- |
 | 1 | 多路径传输（MP-QUIC / 自定义） | 无；`kcp::KcpConn` 的 `OutputFn` 已允许多个出口（多路径的接线口在） | **不做** | — |
-| 2 | CC 热切换（BBR/CUBIC）+ Pacing | `kcp::Options` 有 `no_congestion_control`、`cwnd`、nodelay 四元组；无 pacing、无 BBR | **采纳但改规格**：只做 pacing（用现有令牌桶），**不做 BBR** | 3.57 |
-| 3 | 内置故障注入框架 | `MockStream` 已有一次性错误注入、部分读、半关闭注入（测试用）；`PLAN-PCDN` 3.51 有 netem 联调 | **采纳但改规格**：只进测试二进制 | 3.59 |
-| 4 | 协程栈保护与泄漏检测 | C++20 **无栈**协程：没有独立栈 | **采纳但改规格（关键，见 §2.1）** | 3.59 |
+| 2 | CC 热切换（BBR/CUBIC）+ Pacing | `kcp::Options` 有 `no_congestion_control`、`cwnd`、nodelay 四元组；无 pacing、无 BBR | **采纳但改规格**：只做 pacing（用现有令牌桶），**不做 BBR** | 3.58 |
+| 3 | 内置故障注入框架 | `MockStream` 已有一次性错误注入、部分读、半关闭注入（测试用）；`PLAN-PCDN` 3.51 有 netem 联调 | **采纳但改规格**：只进测试二进制 | 3.60 |
+| 4 | 协程栈保护与泄漏检测 | C++20 **无栈**协程：没有独立栈 | **采纳但改规格（关键，见 §2.1）** | 3.60 |
 | 5 | 流量镜像/旁路钩子 | 无；`filter::` 链可插只读旁路 | **不做** | — |
 | 6 | DSCP 标记 + 租户带宽预算 | **已有**：`socket_options.h::type_of_service`（v4 `IP_TOS` / v6 `IPV6_TCLASS`）；租户预算 = 每租户一个 `throttle::Limiter` | **已有，不新增** | 文档示例 |
-| 7 | 密钥定期轮转 | TLS 的密钥更新由 OpenSSL 处理；`filter::MakeCipher` 每次构造可换 key；长连接缺应用层 `kRekey` | **采纳（补 `kRekey`）** | 3.55 |
+| 7 | 密钥定期轮转 | TLS 的密钥更新由 OpenSSL 处理；`filter::MakeCipher` 每次构造可换 key；长连接缺应用层 `kRekey` | **采纳（补 `kRekey`）** | 3.56 |
 
 ---
 
@@ -76,7 +76,7 @@ uvpp 的协程是 **C++20 无栈协程**（`std::coroutine`），协程帧分配
 除非使用者在两个 `Read()` 之间把数据堆进自己的 `std::string`。
 
 缺的是**跨节点的**窗口：P2P 里 A 从 B 拉 piece，B 的磁盘慢时 A 不知道。那是应用层
-`WindowUpdate` 帧的事（PCDN 层，3.56），不是 `Stream` 的 API。
+`WindowUpdate` 帧的事（PCDN 层，3.57），不是 `Stream` 的 API。
 
 ### 2.3 TLS 证书"热加载"不应该做成 in-place reload
 
@@ -139,21 +139,21 @@ PCDN 的实际单位是 **8 KB 的 piece**，按片加权已经能表达"信令 
 
 ---
 
-## 4. 排期（v3.52 → v3.59）
+## 4. 排期（v3.53 → v3.60）
 
 | 版本 | 内容 | 优先级 | 退出条件 |
 | --- | --- | --- | --- |
-| **3.52** | `CancelCause`（reason code + 传播）+ 回收计数 + 孤儿巡检；`resource::Registry`（句柄/fd/协程帧/连接四类计数、tag 归属、阈值拒绝新建） | P0 | 取消根任务后子流/定时器全部关闭且计数归零；超阈值时 `Create` 返 `UV_EMFILE` 而不是继续吃 fd |
-| ~~3.53~~ | `circuit::Breaker`——**已提前到 v3.46.0 交付**（按 `(peer, transport)` 样本窗失败率/超时率/连续失败三条线、冷却不延长、半开受控探测、恢复清窗、人工阻断互不覆盖、键表 LRU 有界、14 条用例） | P0 | 已满足：熔断后新请求立刻失败并带 `Reason`；冷却后半开一次成功即恢复；与 `SetPeerPolicy` 互不覆盖 |
-| **3.54** | `signaling` caps（`tlv` 子字段）+ `Session::capabilities()`；`config::Snapshot`（不可变 + 版本 + 校验和 + 原子换指针 + 回滚 + 灰度 tag 表达式） | P0/P1 | 老端收到未知 caps tag 逐字节透传且功能降级；坏快照被校验和拒绝且保留上一版 |
-| **3.55** | TLS context 轮换（`NotAfter()` + 过期预警 + 多证书 SNI + 套件白名单）；`signaling` `kRekey` | P0 | 轮换后新连接用新证书、老连接不断；过期前 N 天指标非零；rekey 后双方用新 key 收发 |
-| **3.56** | `BufferChain`（iovec 视图）+ pool 水位统计；PCDN `WindowUpdate`（接收窗口 + 上游降速） | P0/P1 | 链式写与逐段写字节等价；pool 超过水位时指标非零；窗口为 0 时对端停止发片 |
-| **3.57** | `throttle::WeightedQueue`（片级加权）+ 发送 pacing；未知报文限速 + 大响应 cookie 探测；`LoopPool` 角色标签与可选亲和 | P1 | 权重 4:1 时高优档吞吐约为低优 4 倍且低优不被饿死；未知报文洪水被限速且不影响合法流；亲和失败只告警不报错 |
-| **3.58** | `http::Pool`（按 origin 分桶 + 上限 + 预热 + `CloseIdle`）；`net::PathMtu`（DF 探测 + 阶梯回退 + 闲时门控） | P1 | 复用率与新建数可观测；池满时排队而不是无限建连；MTU 探测把 1500 探到 1420 时 KCP 不再发超大包 |
-| **3.59** | `trace::TraceId`（128-bit）+ 跨节点透传 + 可选 OTLP 推送；`stall::Watchdog` + 协程帧计数；chaos 工具（仅测试二进制） | P1/P2 | trace-id 在 A→B→C 三段日志里一致；人为阻塞 loop 时 watchdog 在阈值内报警；chaos 注入不影响库二进制 |
+| **3.53** | `CancelCause`（reason code + 传播）+ 回收计数 + 孤儿巡检；`resource::Registry`（句柄/fd/协程帧/连接四类计数、tag 归属、阈值拒绝新建） | P0 | 取消根任务后子流/定时器全部关闭且计数归零；超阈值时 `Create` 返 `UV_EMFILE` 而不是继续吃 fd |
+| ~~3.54~~ | `circuit::Breaker`——**已提前到 v3.46.0 交付**（按 `(peer, transport)` 样本窗失败率/超时率/连续失败三条线、冷却不延长、半开受控探测、恢复清窗、人工阻断互不覆盖、键表 LRU 有界、14 条用例） | P0 | 已满足：熔断后新请求立刻失败并带 `Reason`；冷却后半开一次成功即恢复；与 `SetPeerPolicy` 互不覆盖 |
+| **3.55** | `signaling` caps（`tlv` 子字段）+ `Session::capabilities()`；`config::Snapshot`（不可变 + 版本 + 校验和 + 原子换指针 + 回滚 + 灰度 tag 表达式） | P0/P1 | 老端收到未知 caps tag 逐字节透传且功能降级；坏快照被校验和拒绝且保留上一版 |
+| **3.56** | TLS context 轮换（`NotAfter()` + 过期预警 + 多证书 SNI + 套件白名单）；`signaling` `kRekey` | P0 | 轮换后新连接用新证书、老连接不断；过期前 N 天指标非零；rekey 后双方用新 key 收发 |
+| **3.57** | `BufferChain`（iovec 视图）+ pool 水位统计；PCDN `WindowUpdate`（接收窗口 + 上游降速） | P0/P1 | 链式写与逐段写字节等价；pool 超过水位时指标非零；窗口为 0 时对端停止发片 |
+| **3.58** | `throttle::WeightedQueue`（片级加权）+ 发送 pacing；未知报文限速 + 大响应 cookie 探测；`LoopPool` 角色标签与可选亲和 | P1 | 权重 4:1 时高优档吞吐约为低优 4 倍且低优不被饿死；未知报文洪水被限速且不影响合法流；亲和失败只告警不报错 |
+| **3.59** | `http::Pool`（按 origin 分桶 + 上限 + 预热 + `CloseIdle`）；`net::PathMtu`（DF 探测 + 阶梯回退 + 闲时门控） | P1 | 复用率与新建数可观测；池满时排队而不是无限建连；MTU 探测把 1500 探到 1420 时 KCP 不再发超大包 |
+| **3.60** | `trace::TraceId`（128-bit）+ 跨节点透传 + 可选 OTLP 推送；`stall::Watchdog` + 协程帧计数；chaos 工具（仅测试二进制） | P1/P2 | trace-id 在 A→B→C 三段日志里一致；人为阻塞 loop 时 watchdog 在阈值内报警；chaos 注入不影响库二进制 |
 
-依赖：3.52（资源计数）→ 熔断已在 **v3.46.0** 提前落地 → 3.54/3.55（配置与轮换都靠快照换指针）
-→ 3.56 → 3.57 → 3.58 → 3.59。
+依赖：3.53（资源计数）→ 熔断已在 **v3.46.0** 提前落地 → 3.55/3.56（配置与轮换都靠快照换指针）
+→ 3.57 → 3.58 → 3.59 → 3.60。
 
 ---
 
@@ -161,10 +161,10 @@ PCDN 的实际单位是 **8 KB 的 piece**，按片加权已经能表达"信令 
 
 只有两项值得打断 3.38–3.51 的节奏，其余提前做没有意义：
 
-1. **`resource::Registry`（3.52 的一半）→ 插到 3.44 之前**。理由：`pcdn::Server` 一旦开始接
+1. **`resource::Registry`（3.53 的一半）→ 插到 3.44 之前**。理由：`pcdn::Server` 一旦开始接
    外部 peer 的请求，fd 与在途请求就是攻击面；没有"到上限就拒绝"的能力，一个坏 peer 就能把进程
    拖到 `EMFILE`，而那个时候的错误表现（`accept` 失败循环）极难归因。
-2. **`circuit::Breaker`（原 3.52）→ 已在 v3.46.0 插到 3.45 之后落地**。理由：它需要真实的失败样本才能验证阈值，
+2. **`circuit::Breaker`（原 3.54，再编号前 3.52）→ 已在 v3.46.0 插到 3.45 之后落地**。理由：它需要真实的失败样本才能验证阈值，
    而在 `deploy::TaskManager`（3.45）之前没有"多任务并发压同一个源"的场景，提前做等于空跑。
 
 其余条目（能力协商、TLS 轮换、加权队列、PMTUD、trace）都需要先有"多客户端、跨节点"的

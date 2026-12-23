@@ -174,14 +174,15 @@
 | **3.44** ✅ | `pcdn::Server`（票据兑现、对端 in-flight 配额、只服务 `Sealed`）+ 三路独立 `Limiter` + `p2p::Mux`（一条 ICE 通路多流）——**已完成 v3.44.0**：`resource::Registry` 按"插到 3.44 前"的要求随本版先落地并接进 `Handle`；`pcdn::ServerOptions/ServerStats` 加前缀避开 `Scheduler` 的 `pcdn::Options/Stats`；`p2p::Mux` 用 `Role::kClient/kServer` 分奇偶流 id（否则两端同时 `Open` 撞号）、`kFin` 必须空 payload；23 条新用例、600 单测全绿 | P0 | 服务端只从已封块取数；三路限速互不挤压；多流共享一条通路且可单独关流 |
 | **3.45** ✅ | `deploy::TaskManager`（队列/优先级/并发上限、状态机、取消回收、进度上报、断点跳过、资源增量上报带 seq+退避）——**已完成 v3.45.0**：纯决策层，时间全部入参（`NextReport(now)`/`OnReport(seq,ok,now)`），退避规则在用例里只是一个数字；断点跳过放在 `Submit` 里做（全跳过即 `kSuccess` 且不占 `max_running`）；`Registry::Reserve(kConnection)` 被拒时返空并记 `denied_resource`（**不跳队去跑低优先级**，否则饥饿在统计里看不见）；上报与任务状态解耦，`seq` 只认当前值（旧回执 `UV_EINVAL`）；11 条用例、611 单测全绿 | P0 | 取消后无泄漏；上报重试不产生重复副作用；已 `Sealed` 的块直接跳过 |
 | **3.46** ✅ | `circuit::Breaker`（原 PLAN-HARDENING 3.52，按 §5 提前插入）——**已完成 v3.46.0**：键是 `(peer, transport)`（TCP 与 KCP 各记各的账）；三条触发线 = 连续失败 / 超时率 / 失败率（`min_samples` 之后才判）；窗口用样本数而非时间窗；冷却期内失败**不延长**冷却（只记 `late_feedback`）；半开只放 `half_open_probes` 个受控探测，成功累计达标即整段恢复并清窗，探测失败立刻重熔；人工阻断 `SetManual` 与熔断状态互不覆盖；键表按 `max_keys` LRU 有界；`OpenKeys()` 给剔坏连接用；14 条用例、625 单测全绿 | P0 | 连续失败达阈值后新请求立即失败并带原因；冷却后半开探测一次成功即恢复；与 `SetPeerPolicy` 的人工阻断互不覆盖 |
-| **3.47** | STUN 补 `MESSAGE-INTEGRITY`（含 SHA-256 变体）+ 多服务器主备重传；`turn::Client`（Allocate/Refresh/Permission/ChannelData + 续约）挂 `ice::RelayAllocator` | P1 | 假 TURN 服务端下四条路径；分配失败/超时都回调；映射端口与 `p2p::Socket` 一致 |
-| **3.48** | ICE 增强：ICE-Lite、`Restart`（同 agent 重收集 + 保留对端候选）、每 pair 检查预算与失败退避、relay 候选接线 | P1 | Lite 只应答不提名；Restart 后旧 pair 被丢弃且新 pair 选出；探测风暴被预算挡住 |
-| **3.49** | `quic::Client/Server/Session`（封装 msquic，`UVPP_HAS_QUIC` 默认关） | P1 | 与 `tcp::` 同形状；关掉开关零依赖；独立 CI job |
-| **3.50** | `probe::`：Tcp/Udp/Dns/Tls/Http 五类 + 可选 `probe::Icmp`（ping/tracert，能力探测） | P1/P2 | 五类各自给出耗时/丢包/状态；无权限只标能力不可用；全部走 `kBackground` 档 |
-| **3.51** | `transport::Router`（策略选路 + fallback）+ `MetricSink` + `ConnectionState`/`OnStateChange` + `BandwidthEstimator` + 整机联调（netem）+ 部署手册 | P0 | 同一业务消息在 TCP/KCP/QUIC 间切换不改调用方；netem 报告含 goodput、P95/P99、CPU、Jain |
+| **3.47** ✅ | STUN 补 `MESSAGE-INTEGRITY`（HMAC-SHA1 `0x0008` + HMAC-SHA256 `0x001C`、FINGERPRINT 重算、`LongTermSecret` 的 MD5 派生、`VerifyIntegrity` 常量时间校验）+ 多服务器主备重传 `Client::ExchangeAny`——**已完成 v3.47.0**：`Encode()` 不知道密钥、写不了自指的 length，所以签名顺序固定为"摘旧 MI/指纹 → 按含 MI 的长度算 HMAC → 追加 MI → 重算指纹并留在尾部"；校验吃**原始字节**（`Decode` 之后 length 已丢）；同一服务器先按 `backoff` 打死再换下一个，换服务器时 RTO 归零；`UV_ECANCELED` 不参与切换；无 OpenSSL 构型一律 `UV_ENOTSUP`（走 `EVP_Digest` 自拼 HMAC，不用废弃的 `HMAC()`，否则 0 警告破功）；RFC 5769 §2.1/§2.4 逐字节向量验过；10 条用例、636 单测全绿 | P0 | 篡改任一覆盖字节即 `UV_EACCES`；指纹仍在尾部且 CRC 独立可验；主挂备快时 `server_index == 1` 且不继承主服务器的退避 |
+| **3.48** | `turn::Client`（Allocate/Refresh/Permission/ChannelData + 续约）挂 `ice::RelayAllocator`——从 3.47 拆出：TURN 的报文构造依赖 3.47 的完整性，但体量与 STUN 侧不是同一档，混在一版里两边都测不透 | P1 | 假 TURN 服务端下四条路径；分配失败/超时都回调；映射端口与 `p2p::Socket` 一致 |
+| **3.49** | ICE 增强：ICE-Lite、`Restart`（同 agent 重收集 + 保留对端候选）、每 pair 检查预算与失败退避、relay 候选接线 | P1 | Lite 只应答不提名；Restart 后旧 pair 被丢弃且新 pair 选出；探测风暴被预算挡住 |
+| **3.50** | `quic::Client/Server/Session`（封装 msquic，`UVPP_HAS_QUIC` 默认关） | P1 | 与 `tcp::` 同形状；关掉开关零依赖；独立 CI job |
+| **3.51** | `probe::`：Tcp/Udp/Dns/Tls/Http 五类 + 可选 `probe::Icmp`（ping/tracert，能力探测） | P1/P2 | 五类各自给出耗时/丢包/状态；无权限只标能力不可用；全部走 `kBackground` 档 |
+| **3.52** | `transport::Router`（策略选路 + fallback）+ `MetricSink` + `ConnectionState`/`OnStateChange` + `BandwidthEstimator` + 整机联调（netem）+ 部署手册 | P0 | 同一业务消息在 TCP/KCP/QUIC 间切换不改调用方；netem 报告含 goodput、P95/P99、CPU、Jain |
 
 依赖：3.38 → 3.41/3.42（校验是存储前置）→ 3.43 → 3.44 → 3.45 → 3.46；
-3.39/3.40 可并行；3.47 → 3.48（TURN 是 relay 候选的前置）；3.49/3.50 互不依赖，可穿插。3.46（熔断）只依赖 3.45 的并发压力样本，与 3.47 之后无耦合。
+3.39/3.40 可并行；3.47 → 3.48（TURN 的报文要用 3.47 的完整性，relay 候选又是 ICE 增强的前置）→ 3.49；3.50/3.51 互不依赖，可穿插。3.46（熔断）只依赖 3.45 的并发压力样本，与 3.47 之后无耦合。
 
 ---
 
