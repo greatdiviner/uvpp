@@ -15,6 +15,7 @@
 #include <uvpp/util.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -305,6 +306,8 @@ MessageType TypeOf(const Message& message) {
           return MessageType::kReachability;
         } else if constexpr (std::is_same_v<T, ReachabilityOk>) {
           return MessageType::kReachabilityOk;
+        } else if constexpr (std::is_same_v<T, Rekey>) {
+          return MessageType::kRekey;
         } else if constexpr (std::is_same_v<T, Bye>) {
           return MessageType::kBye;
         } else if constexpr (std::is_same_v<T, CatalogDelta>) {
@@ -572,6 +575,8 @@ const char* ToString(MessageType type) noexcept {
       return "reachability";
     case MessageType::kReachabilityOk:
       return "reachability_ok";
+    case MessageType::kRekey:
+      return "rekey";
     case MessageType::kBye:
       return "bye";
     case MessageType::kError:
@@ -602,6 +607,7 @@ bool IsKnownMessageType(MessageType type) noexcept {
     case MessageType::kSubscribe:
     case MessageType::kSubscribeOk:
     case MessageType::kForward:
+    case MessageType::kRekey:
     case MessageType::kReachability:
     case MessageType::kReachabilityOk:
     case MessageType::kBye:
@@ -791,6 +797,7 @@ std::uint8_t DefaultFlags(MessageType type) noexcept {
     case MessageType::kResume:
     case MessageType::kReachability:
     case MessageType::kReachabilityOk:
+    case MessageType::kRekey:
     case MessageType::kBye:
     case MessageType::kError:
       return flags::kControl;
@@ -986,6 +993,12 @@ Envelope MakeEnvelope(const Message& message) {
           std::string inner;
           EncodeFrame(value.inner, &inner);
           writer.WriteBytes(tags::kInner, inner);
+        } else if constexpr (std::is_same_v<T, Rekey>) {
+          writer.WriteUint(tags::kKeyId, value.key_id);
+          writer.WriteUint(tags::kKeyAck, value.ack ? 1 : 0);
+          if (!value.key.empty()) {
+            writer.WriteBytes(tags::kSessionKey, value.key);
+          }
         } else if constexpr (std::is_same_v<T, SubscribeOk>) {
           writer.WriteUint(tags::kActive, value.active);
           writer.WriteUint(tags::kLeaseS, value.lease_s);
@@ -1109,6 +1122,7 @@ Result<Message> ParseMessage(const Envelope& envelope) {
     case MessageType::kNegotiate:
     case MessageType::kNegotiateAnswer:
     case MessageType::kNegotiateCancel:
+    case MessageType::kRekey:
     case MessageType::kBye:
     case MessageType::kError:
       break;
@@ -1574,6 +1588,24 @@ Result<Message> ParseMessage(const Envelope& envelope) {
       }
       return Message{std::move(forward)};
     }
+    case MessageType::kRekey: {
+      Rekey rekey;
+      auto key_id = UintField(map, tags::kKeyId, 0);
+      auto ack = UintField(map, tags::kKeyAck, 0);
+      if (!key_id || !ack) {
+        return Error(UV_EPROTO);
+      }
+      rekey.key_id = static_cast<std::uint32_t>(*key_id);
+      rekey.ack = (*ack != 0);
+      rekey.key = StringField(map, tags::kSessionKey);
+      if (!rekey.ack && rekey.key.size() != 32) {
+        return Error(UV_EPROTO);
+      }
+      if (rekey.ack && !rekey.key.empty()) {
+        return Error(UV_EPROTO);
+      }
+      return Message{std::move(rekey)};
+    }
     case MessageType::kBye: {
       Bye bye;
       auto reason = UintField(map, tags::kReason, 0);
@@ -1866,6 +1898,207 @@ Result<TicketClaims> HmacTicketSigner::Verify(std::string_view ticket, std::int6
 }
 #endif  // UVPP_HAS_CRYPTO
 
+// ---------------------------------------------------------------------------
+// 应用层帧加密与密钥轮转（v3.56）
+// ---------------------------------------------------------------------------
+
+struct FrameCipher {
+  std::array<std::uint8_t, 32> c2s{};
+  std::array<std::uint8_t, 32> s2c{};
+  std::uint64_t send_counter = 0;
+  std::uint64_t recv_counter = 0;
+  bool enabled = false;
+};
+
+std::shared_ptr<FrameCipher> MakeFrameCipher(std::string_view key, int* error) {
+#if defined(UVPP_HAS_CRYPTO)
+  if (key.empty()) {
+    if (error != nullptr) *error = 0;
+    return nullptr;
+  }
+  if (key.size() != 32) {
+    if (error != nullptr) *error = UV_EINVAL;
+    return nullptr;
+  }
+  auto cipher = std::make_shared<FrameCipher>();
+  const std::string c2s_key = HmacSha256(key, "uvpp-signaling-c2s");
+  const std::string s2c_key = HmacSha256(key, "uvpp-signaling-s2c");
+  std::memcpy(cipher->c2s.data(), c2s_key.data(), 32);
+  std::memcpy(cipher->s2c.data(), s2c_key.data(), 32);
+  cipher->enabled = true;
+  if (error != nullptr) *error = 0;
+  return cipher;
+#else
+  (void)key;
+  if (!key.empty() && error != nullptr) *error = UV_ENOTSUP;
+  return nullptr;
+#endif
+}
+
+#if defined(UVPP_HAS_CRYPTO)
+std::string FrameAad(const Envelope& envelope) {
+  std::string aad = "uvpp-signaling-frame";
+  aad.push_back(static_cast<char>(envelope.version));
+  aad.push_back(static_cast<char>(envelope.type));
+  aad.push_back(static_cast<char>(envelope.flags & ~flags::kEncrypted));
+  PutU32(aad, envelope.seq);
+  PutU32(aad, envelope.ack);
+  PutU32(aad, envelope.request_id);
+  return aad;
+}
+
+void MakeNonce(std::uint64_t counter, std::uint8_t out[12]) {
+  std::memset(out, 0, 12);
+  for (int i = 0; i < 8; ++i) {
+    out[4 + i] = static_cast<std::uint8_t>((counter >> (8 * (7 - i))) & 0xff);
+  }
+}
+
+int AesGcmSeal(const std::uint8_t key[32], const std::uint8_t nonce[12],
+               std::string_view aad, std::string_view plaintext, std::string* out) {
+  EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+  if (ctx == nullptr) return UV_ENOMEM;
+  int rc = UV_EPROTO;
+  int len = 0;
+  if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) != 1 ||
+      EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) != 1 ||
+      EVP_EncryptInit_ex(ctx, nullptr, nullptr, key, nonce) != 1) {
+    EVP_CIPHER_CTX_free(ctx);
+    return rc;
+  }
+  if (!aad.empty() &&
+      EVP_EncryptUpdate(ctx, nullptr, &len, reinterpret_cast<const unsigned char*>(aad.data()),
+                        static_cast<int>(aad.size())) != 1) {
+    EVP_CIPHER_CTX_free(ctx);
+    return rc;
+  }
+  std::string ciphertext(plaintext.size() + 16, '\0');
+  int produced = 0;
+  if (!plaintext.empty() &&
+      EVP_EncryptUpdate(ctx, reinterpret_cast<unsigned char*>(ciphertext.data()), &len,
+                        reinterpret_cast<const unsigned char*>(plaintext.data()),
+                        static_cast<int>(plaintext.size())) != 1) {
+    EVP_CIPHER_CTX_free(ctx);
+    return rc;
+  }
+  produced += len;
+  if (EVP_EncryptFinal_ex(ctx, reinterpret_cast<unsigned char*>(ciphertext.data()) + produced,
+                          &len) != 1) {
+    EVP_CIPHER_CTX_free(ctx);
+    return rc;
+  }
+  produced += len;
+  if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16,
+                          ciphertext.data() + produced) != 1) {
+    EVP_CIPHER_CTX_free(ctx);
+    return rc;
+  }
+  ciphertext.resize(static_cast<std::size_t>(produced) + 16);
+  *out = std::move(ciphertext);
+  EVP_CIPHER_CTX_free(ctx);
+  return 0;
+}
+
+int AesGcmOpen(const std::uint8_t key[32], const std::uint8_t nonce[12],
+               std::string_view aad, std::string_view wire, std::string* out) {
+  if (wire.size() < 16) return UV_EPROTO;
+  const std::string_view ciphertext = wire.substr(0, wire.size() - 16);
+  const unsigned char* tag = reinterpret_cast<const unsigned char*>(wire.data() + ciphertext.size());
+  EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+  if (ctx == nullptr) return UV_ENOMEM;
+  int rc = UV_EPROTO;
+  int len = 0;
+  if (EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) != 1 ||
+      EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) != 1 ||
+      EVP_DecryptInit_ex(ctx, nullptr, nullptr, key, nonce) != 1) {
+    EVP_CIPHER_CTX_free(ctx);
+    return rc;
+  }
+  if (!aad.empty() &&
+      EVP_DecryptUpdate(ctx, nullptr, &len, reinterpret_cast<const unsigned char*>(aad.data()),
+                        static_cast<int>(aad.size())) != 1) {
+    EVP_CIPHER_CTX_free(ctx);
+    return rc;
+  }
+  std::string plaintext(ciphertext.size(), '\0');
+  int produced = 0;
+  if (!ciphertext.empty() &&
+      EVP_DecryptUpdate(ctx, reinterpret_cast<unsigned char*>(plaintext.data()), &len,
+                        reinterpret_cast<const unsigned char*>(ciphertext.data()),
+                        static_cast<int>(ciphertext.size())) != 1) {
+    EVP_CIPHER_CTX_free(ctx);
+    return rc;
+  }
+  produced += len;
+  if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, const_cast<unsigned char*>(tag)) != 1) {
+    EVP_CIPHER_CTX_free(ctx);
+    return rc;
+  }
+  if (EVP_DecryptFinal_ex(ctx, reinterpret_cast<unsigned char*>(plaintext.data()) + produced,
+                          &len) != 1) {
+    EVP_CIPHER_CTX_free(ctx);
+    return rc;
+  }
+  produced += len;
+  plaintext.resize(static_cast<std::size_t>(produced));
+  *out = std::move(plaintext);
+  EVP_CIPHER_CTX_free(ctx);
+  return 0;
+}
+#endif  // UVPP_HAS_CRYPTO
+
+int SealEnvelope(FrameCipher* cipher, bool server_to_client, Envelope* envelope) {
+  if (cipher == nullptr || !cipher->enabled || envelope->encrypted()) {
+    return 0;
+  }
+#if defined(UVPP_HAS_CRYPTO)
+  const auto& key = server_to_client ? cipher->s2c : cipher->c2s;
+  std::uint8_t nonce[12];
+  MakeNonce(cipher->send_counter, nonce);
+  const std::string aad = FrameAad(*envelope);
+  std::string sealed;
+  const int rc = AesGcmSeal(key.data(), nonce, aad, envelope->body, &sealed);
+  if (rc < 0) return rc;
+  ++cipher->send_counter;
+  envelope->flags = static_cast<std::uint8_t>(envelope->flags | flags::kEncrypted);
+  envelope->body = std::move(sealed);
+  return 0;
+#else
+  (void)server_to_client;
+  (void)envelope;
+  return UV_ENOTSUP;
+#endif
+}
+
+int OpenEnvelope(FrameCipher* cipher, bool server_to_client, Envelope* envelope) {
+  const bool enabled = cipher != nullptr && cipher->enabled;
+  if (!enabled) {
+    // 没配密钥却收到密文帧：不猜，按协议错误断开。
+    if (envelope->encrypted()) return UV_EPROTO;
+    return 0;
+  }
+  if (!envelope->encrypted()) {
+    return UV_EPROTO;  // 已启用加密时明文帧是降级攻击
+  }
+#if defined(UVPP_HAS_CRYPTO)
+  const auto& key = server_to_client ? cipher->s2c : cipher->c2s;
+  std::uint8_t nonce[12];
+  MakeNonce(cipher->recv_counter, nonce);
+  const std::string aad = FrameAad(*envelope);
+  std::string plaintext;
+  const int rc = AesGcmOpen(key.data(), nonce, aad, envelope->body, &plaintext);
+  if (rc < 0) return rc;
+  ++cipher->recv_counter;
+  envelope->flags = static_cast<std::uint8_t>(envelope->flags & ~flags::kEncrypted);
+  envelope->body = std::move(plaintext);
+  return 0;
+#else
+  (void)server_to_client;
+  (void)envelope;
+  return UV_ENOTSUP;
+#endif
+}
+
 namespace detail {
 
 // ---------------------------------------------------------------------------
@@ -1973,13 +2206,21 @@ struct SessionImpl : public std::enable_shared_from_this<SessionImpl> {
   Reachability reachability;
   /// v3.55：协商后的能力（hello.caps ∩ server.options.caps）。
   Caps negotiated_caps;
+  /// v3.56：应用层帧加密与密钥编号。
+  std::shared_ptr<FrameCipher> cipher;
+  /// 密钥轮转期间保留旧密钥解密：客户端处理 rekey 前已在途的旧密钥帧
+  /// 仍然合法；收到新密钥 ack 后立刻丢弃，不接受长期降级。
+  std::shared_ptr<FrameCipher> previous_cipher;
+  std::uint32_t key_id = 0;
 
   SessionImpl(std::shared_ptr<ServerImpl> server_in, std::shared_ptr<Stream> stream_in)
       : server(std::move(server_in)),
         stream(std::move(stream_in)),
         reader(server->options.max_message_bytes),
         out(std::make_shared<Channel<Outgoing>>(64)),
-        cancel(server->loop) {}
+        cancel(server->loop) {
+    cipher = MakeFrameCipher(server->options.cipher_key, nullptr);
+  }
 
   Loop* loop() const noexcept { return server->loop; }
 
@@ -2023,6 +2264,10 @@ struct SessionImpl : public std::enable_shared_from_this<SessionImpl> {
     envelope.ack = peer_seq;
     if (close_after) {
       closing = true;
+    }
+    const int seal_rc = SealEnvelope(cipher.get(), /*server_to_client=*/true, &envelope);
+    if (seal_rc < 0) {
+      return Error(seal_rc);
     }
     auto queued = out->TrySend(Outgoing{std::move(envelope), close_after});
     if (!queued) {
@@ -2160,6 +2405,35 @@ struct SessionImpl : public std::enable_shared_from_this<SessionImpl> {
         std::move(token));
   }
 
+  Result<void> StartRekey() {
+    if (!cipher) {
+      return Error(UV_ENOTSUP);
+    }
+    std::string new_key(32, '\0');
+    if (RandomBytes(new_key.data(), new_key.size()) != 0) {
+      return Error(UV_EIO);
+    }
+    int err = 0;
+    auto next = MakeFrameCipher(new_key, &err);
+    if (!next) {
+      return Error(err != 0 ? err : UV_EINVAL);
+    }
+    const std::uint32_t next_id = key_id + 1;
+    Rekey rekey;
+    rekey.key_id = next_id;
+    rekey.key = new_key;
+    Envelope envelope = MakeEnvelope(rekey);
+    envelope.flags = static_cast<std::uint8_t>(flags::kControl);
+    auto posted = Post(std::move(envelope));
+    if (!posted) {
+      return posted;
+    }
+    previous_cipher = cipher;
+    cipher = std::move(next);
+    key_id = next_id;
+    return Result<void>();
+  }
+
   Task<void> ReadLoop();
   Task<void> Dispatch(const Envelope& envelope);
   Task<void> OnAllocate(const Envelope& envelope);
@@ -2211,6 +2485,22 @@ Task<void> SessionImpl::ReadLoop() {
       RequestClose(ByeReason::kProtocolError);
       co_await SleepFor(std::chrono::milliseconds(1));
       break;
+    }
+    if (OpenEnvelope(cipher.get(), /*server_to_client=*/false, &*frame) < 0) {
+      bool recovered = false;
+      if (previous_cipher != nullptr) {
+        Envelope old_frame = *frame;
+        if (OpenEnvelope(previous_cipher.get(), /*server_to_client=*/false, &old_frame) >= 0) {
+          *frame = std::move(old_frame);
+          recovered = true;
+        }
+      }
+      if (!recovered) {
+        ++server->stats.malformed;
+        RequestClose(ByeReason::kProtocolError);
+        co_await SleepFor(std::chrono::milliseconds(1));
+        break;
+      }
     }
     ++server->stats.bytes_in;
     co_await Dispatch(*frame);
@@ -2297,6 +2587,20 @@ Task<void> SessionImpl::Dispatch(const Envelope& envelope) {
     case MessageType::kReachability:
       co_await OnReachability(envelope);
       co_return;
+    case MessageType::kRekey: {
+      auto parsed = ParseMessage(envelope);
+      if (!parsed) {
+        SendErrorResponse(Status::kBadRequest, envelope.request_id);
+        co_return;
+      }
+      auto* rekey = std::get_if<Rekey>(&*parsed);
+      if (rekey == nullptr || !rekey->ack || rekey->key_id != key_id) {
+        SendErrorResponse(Status::kBadRequest, envelope.request_id);
+        co_return;
+      }
+      previous_cipher.reset();
+      co_return;
+    }
     case MessageType::kBye:
       // 对端主动走：不回头再发一个 bye。
       closing = true;
@@ -2727,6 +3031,7 @@ const Caps& Session::capabilities() const noexcept {
   static const Caps kEmpty;
   return impl_ ? impl_->negotiated_caps : kEmpty;
 }
+std::uint32_t Session::key_id() const noexcept { return impl_ ? impl_->key_id : 0; }
 bool Session::ready() const noexcept { return impl_ && impl_->ready; }
 std::uint32_t Session::last_ack() const noexcept { return impl_ ? impl_->last_ack() : 0; }
 std::uint32_t Session::next_seq() const noexcept { return impl_ ? impl_->next_seq() : 0; }
@@ -2784,6 +3089,12 @@ Result<std::shared_ptr<Server>> Server::Create(Loop* loop, ServerOptions options
   }
   if (options.max_message_bytes <= kHeaderBytes) {
     return Error(UV_EINVAL);
+  }
+  if (!options.cipher_key.empty()) {
+    int cipher_error = 0;
+    if (!MakeFrameCipher(options.cipher_key, &cipher_error)) {
+      return Error(cipher_error != 0 ? cipher_error : UV_EINVAL);
+    }
   }
   if (!options.bind.valid()) {
     return Error(UV_EINVAL);
@@ -3033,6 +3344,19 @@ const std::string& Server::node() const noexcept {
   return impl_ ? impl_->options.node : empty;
 }
 std::size_t Server::session_count() const { return impl_ ? impl_->LiveSessions().size() : 0; }
+
+Task<Result<std::size_t>> Server::Rekey() {
+  if (!impl_) {
+    co_return Error(UV_EINVAL);
+  }
+  std::size_t count = 0;
+  for (const auto& session : impl_->LiveSessions()) {
+    if (session && session->impl_ && session->impl_->StartRekey()) {
+      ++count;
+    }
+  }
+  co_return count;
+}
 bool Server::serving() const noexcept { return impl_ && impl_->serving; }
 const ServerOptions& Server::options() const noexcept {
   static const ServerOptions kEmpty;
@@ -3078,6 +3402,8 @@ struct ClientImpl : public std::enable_shared_from_this<ClientImpl> {
   std::string migration;
   bool connected = false;
   bool closed = false;
+  std::shared_ptr<FrameCipher> cipher;
+  std::uint32_t key_id = 0;
   ClientStats stats;
 
   Result<void> Post(Envelope envelope, bool close_after = false) {
@@ -3087,6 +3413,10 @@ struct ClientImpl : public std::enable_shared_from_this<ClientImpl> {
     envelope.version = kProtocolVersion;
     envelope.seq = next_seq++;
     envelope.ack = peer_seq;
+    const int seal_rc = SealEnvelope(cipher.get(), /*server_to_client=*/false, &envelope);
+    if (seal_rc < 0) {
+      return Error(seal_rc);
+    }
     auto queued = out->TrySend(Outgoing{std::move(envelope), close_after});
     if (!queued) {
       return queued;
@@ -3170,6 +3500,14 @@ Task<Result<HelloOk>> ClientImpl::Connect(CancelToken token) {
   }
   if (!options.server.valid()) {
     co_return Error(UV_EINVAL);
+  }
+  {
+    int cipher_error = 0;
+    cipher = MakeFrameCipher(options.cipher_key, &cipher_error);
+    if (!options.cipher_key.empty() && !cipher) {
+      co_return Error(cipher_error != 0 ? cipher_error : UV_EINVAL);
+    }
+    key_id = 0;
   }
 
   int error = 0;
@@ -3305,6 +3643,9 @@ Task<void> ClientImpl::ReadLoop(std::shared_ptr<CancelSource> source) {
     if (!frame) {
       break;
     }
+    if (OpenEnvelope(cipher.get(), /*server_to_client=*/true, &*frame) < 0) {
+      break;
+    }
     ++stats.frames_in;
     stats.bytes_in += kHeaderBytes + frame->body.size();
     if (SeqAfter(frame->seq, peer_seq)) {
@@ -3317,6 +3658,26 @@ Task<void> ClientImpl::ReadLoop(std::shared_ptr<CancelSource> source) {
     auto parsed = ParseMessage(*frame);
     if (!parsed) {
       break;  // 线格式坏了：按断线处理，让上层重连
+    }
+    if (auto* rekey = std::get_if<Rekey>(&*parsed)) {
+      if (rekey->ack) {
+        continue;
+      }
+      int cipher_error = 0;
+      auto next = MakeFrameCipher(rekey->key, &cipher_error);
+      if (!next) {
+        break;
+      }
+      cipher = std::move(next);
+      key_id = rekey->key_id;
+      Rekey ack;
+      ack.key_id = key_id;
+      ack.ack = true;
+      auto acked = Post(MakeEnvelope(ack));
+      if (!acked) {
+        break;
+      }
+      continue;
     }
     if (frame->response() && frame->request_id != 0) {
       auto it = pending.find(frame->request_id);
@@ -3418,6 +3779,12 @@ Result<std::shared_ptr<Client>> Client::Create(Loop* loop, ClientOptions options
   if (loop == nullptr || !options.server.valid()) {
     return Error(UV_EINVAL);
   }
+  if (!options.cipher_key.empty()) {
+    int cipher_error = 0;
+    if (!MakeFrameCipher(options.cipher_key, &cipher_error)) {
+      return Error(cipher_error != 0 ? cipher_error : UV_EINVAL);
+    }
+  }
   auto impl = std::make_shared<detail::ClientImpl>(loop, std::move(options));
   auto client = std::shared_ptr<Client>(new Client());
   client->impl_ = std::move(impl);
@@ -3472,6 +3839,7 @@ Task<Result<Envelope>> Client::Receive(CancelToken token) {
 Task<Result<void>> Client::Close() { co_return co_await impl_->Close(); }
 
 ClientId Client::client_id() const noexcept { return impl_->client_id; }
+std::uint32_t Client::key_id() const noexcept { return impl_ ? impl_->key_id : 0; }
 SessionId Client::session_id() const noexcept { return impl_->session_id; }
 const std::string& Client::node() const noexcept { return impl_->node; }
 bool Client::connected() const noexcept { return impl_->connected; }

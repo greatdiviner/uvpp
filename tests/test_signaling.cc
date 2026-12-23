@@ -111,7 +111,8 @@ bool StartNode(LoopThread& thread, Node* node, const std::string& name,
                std::size_t max_message_bytes = uvpp::signaling::kDefaultMaxMessageBytes,
                bool with_service = true,
                const uvpp::signaling::Caps& caps = uvpp::signaling::Caps{},
-               std::shared_ptr<Service> override_service = nullptr) {
+               std::shared_ptr<Service> override_service = nullptr,
+               const std::string& cipher_key = {}) {
   bool started = false;
   thread.RunInLoopSync([&]() {
     ServerOptions options;
@@ -121,6 +122,7 @@ bool StartNode(LoopThread& thread, Node* node, const std::string& name,
     options.idle_timeout = 10s;
     options.max_message_bytes = max_message_bytes;
     options.caps = caps;
+    options.cipher_key = cipher_key;
     if (options.caps.block_bytes == 0) {
       options.caps.block_bytes = 8u << 20;
     }
@@ -1195,6 +1197,124 @@ UVPP_TEST(signaling, capabilities_negotiated_and_exposed) {
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return probe->mask.load() != 0; }, 5s));
   // fec=1, push=0, quic=4, metrics=8, block_bytes=16 -> 29
   CHECK_EQ(probe->mask.load(), 29ull);
+
+  CloseClient(thread, run.client);
+  thread.RunInLoopSync([&]() { node.server->Close(); });
+  thread.Stop();
+  thread.Join();
+}
+
+
+Task<void> RekeyScenario(Server* server, std::shared_ptr<Client> client,
+                         std::uint32_t request_id, const std::string& marker,
+                         uvpp_test::Cell<int>* out) {
+  auto rekeyed = co_await server->Rekey();
+  if (!rekeyed) {
+    *out = rekeyed.error();
+    co_return;
+  }
+  if (*rekeyed != 1) {
+    *out = -2;
+    co_return;
+  }
+  Envelope frame;
+  frame.type = static_cast<MessageType>(0x90);
+  frame.body = ExtensionBody(marker);
+  frame.request_id = request_id;
+  frame.flags = uvpp::signaling::flags::kReliable;
+  auto sent = client->SendFrame(frame);
+  if (!sent) {
+    *out = sent.error();
+    co_return;
+  }
+  Deadline deadline(Loop::Current(), 5s);
+  auto reply = co_await client->Receive(deadline.Token());
+  if (!reply) {
+    *out = reply.error();
+    co_return;
+  }
+  if (reply->request_id != request_id || !reply->response()) {
+    *out = -3;
+    co_return;
+  }
+  if (ExtensionText(reply->body) != marker) {
+    *out = -4;
+    co_return;
+  }
+  *out = 0;
+  co_return;
+}
+
+UVPP_TEST(signaling, encrypted_frames_and_rekey_round_trip) {
+  LoopThread thread("uvpp.signaling.rekey");
+  CHECK_EQ(thread.Start(), 0);
+
+  const std::string key(32, 'k');
+  Node node;
+  CHECK_TRUE(StartNode(thread, &node, "node-rekey", uvpp::signaling::kDefaultMaxMessageBytes,
+                       true, uvpp::signaling::Caps{}, nullptr, key));
+
+  ClientOptions options;
+  options.cipher_key = key;
+  ClientRun run;
+  MakeClient(thread, node.port, options, &run);
+  CHECK_TRUE(run.client != nullptr);
+  UVPP_GO(thread.loop(), ConnectScenario(run.client, &run));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return run.status.get() != -1; }, 10s));
+  CHECK_EQ(run.status.get(), 0);
+  CHECK_EQ(run.client->key_id(), 0u);
+
+  uvpp_test::Cell<int> result{-1};
+  thread.RunInLoopSync([&]() {
+    UVPP_GO(thread.loop(), RekeyScenario(node.server.get(), run.client, 601, "after-rekey", &result));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return result.get() != -1; }, 10s));
+  CHECK_EQ(result.get(), 0);
+  CHECK_EQ(run.client->key_id(), 1u);
+
+  // A second rotation keeps both directions in sync.
+  uvpp_test::Cell<int> second{-1};
+  thread.RunInLoopSync([&]() {
+    UVPP_GO(thread.loop(), RekeyScenario(node.server.get(), run.client, 602, "after-rekey-2", &second));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return second.get() != -1; }, 10s));
+  CHECK_EQ(second.get(), 0);
+  CHECK_EQ(run.client->key_id(), 2u);
+
+  CloseClient(thread, run.client);
+  thread.RunInLoopSync([&]() { node.server->Close(); });
+  thread.Stop();
+  thread.Join();
+}
+
+Task<void> ConnectWithDeadlineScenario(std::shared_ptr<Client> client, ClientRun* run,
+                                      std::chrono::milliseconds budget) {
+  Deadline deadline(Loop::Current(), budget);
+  auto hello = co_await client->Connect(deadline.Token());
+  if (!hello) {
+    run->status = hello.error();
+    co_return;
+  }
+  run->hello = *hello;
+  run->status = 0;
+  co_return;
+}
+
+UVPP_TEST(signaling, cipher_key_mismatch_rejects_connection) {
+  LoopThread thread("uvpp.signaling.cipher-mismatch");
+  CHECK_EQ(thread.Start(), 0);
+
+  Node node;
+  CHECK_TRUE(StartNode(thread, &node, "node-cipher", uvpp::signaling::kDefaultMaxMessageBytes,
+                       true, uvpp::signaling::Caps{}, nullptr, std::string(32, 'a')));
+
+  ClientOptions plain;  // 明文客户端连加密服务端：握手应答无法解开，必须失败
+  ClientRun run;
+  MakeClient(thread, node.port, plain, &run);
+  CHECK_TRUE(run.client != nullptr);
+  UVPP_GO(thread.loop(), ConnectWithDeadlineScenario(run.client, &run, 800ms));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return run.status.get() != -1; }, 5s));
+  CHECK_TRUE(run.status.get() < 0);
 
   CloseClient(thread, run.client);
   thread.RunInLoopSync([&]() { node.server->Close(); });

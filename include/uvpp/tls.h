@@ -10,6 +10,7 @@
 #include <uvpp/task.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -51,6 +52,12 @@ struct UVPP_API TlsOptions {
   /// with `AddTrustedCertificatePem()` (or the default trust store), otherwise
   /// nothing can verify and every client is rejected.
   bool require_client_certificate = false;
+  /// 叶子证书到期前多少天 `ExpiringSoon()` 返回 true（默认 30）。
+  int expiry_warning_days = 30;
+  /// TLS 1.2 及以下的 OpenSSL cipher list 白名单（空 = OpenSSL 默认）。
+  std::vector<std::string> cipher_list;
+  /// TLS 1.3 ciphersuites 白名单（空 = OpenSSL 默认）。
+  std::vector<std::string> ciphersuites;
 };
 
 /// A TLS context: certificates, trust roots, ALPN, and policy.
@@ -73,6 +80,22 @@ class UVPP_API TlsContext {
 
   /// Server: certificate chain + private key, both PEM.
   int UseCertificatePem(std::string_view certificate_pem, std::string_view private_key_pem);
+
+  /// Server: 为指定 SNI 主机名登记一套证书（与私钥），握手时按 SNI 精确/通配符选择；
+  /// 未命中时回退到 `UseCertificatePem()` 的默认证书。
+  int AddCertificatePem(std::string_view server_name, std::string_view certificate_pem,
+                        std::string_view private_key_pem);
+
+  /// 当前默认叶子证书的 NotAfter（Unix 秒）；未加载证书返回 0。
+  std::int64_t NotAfterUnix() const noexcept;
+  /// 默认证书是否会在 `days` 天内到期（`now_unix` 可注入便于测试）。
+  bool ExpiresWithin(int days, std::int64_t now_unix) const noexcept;
+  /// 使用 `TlsOptions::expiry_warning_days` 判断是否接近过期。
+  bool ExpiringSoon(std::int64_t now_unix) const noexcept;
+
+  /// 设置 TLS 1.2 / TLS 1.3 套件白名单（空向量保持该代际当前配置不变）。
+  int SetCipherSuites(std::vector<std::string> cipher_list,
+                      std::vector<std::string> ciphersuites);
 
   /// Client: add one trusted root (a self-signed peer counts as its own root).
   /// Returns the number of certificates added, or a negative libuv code.

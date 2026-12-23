@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.55.0
+  VERSION 3.56.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -663,7 +663,7 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
     list(APPEND _uvpp_examples file_copy)
   endif()
   if(UVPP_TLS)
-    list(APPEND _uvpp_examples tls_echo)
+    list(APPEND _uvpp_examples tls_echo tls_rotation)
   endif()
   if(UVPP_QUIC)
     list(APPEND _uvpp_examples quic_echo)

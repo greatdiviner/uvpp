@@ -238,6 +238,8 @@ enum class MessageType : std::uint8_t {
   /// 节点间转发（3.35，见 `uvpp/signaling_router.h`）：把一帧原样交给另一个节点的
   /// 会话表，或者交给那个节点上的节点级处理器（`target` 为空）。
   kForward = 22,
+  /// 应用层密钥轮转（3.56）：服务端下发新 key，客户端切换后回 ack。
+  kRekey = 23,
   kError = 0xFF,
 };
 
@@ -256,6 +258,8 @@ inline constexpr std::uint8_t kAckRequested = 0x02;
 inline constexpr std::uint8_t kResponse = 0x04;
 /// 控制帧：不占离线队列配额（`bye`、`policy` 这类必须能塞进去）。
 inline constexpr std::uint8_t kControl = 0x08;
+/// 体已用会话密钥 AEAD 加密（3.56）。
+inline constexpr std::uint8_t kEncrypted = 0x10;
 
 }  // namespace flags
 
@@ -280,6 +284,7 @@ struct UVPP_API Envelope {
   bool ack_requested() const noexcept { return (flags & flags::kAckRequested) != 0; }
   bool response() const noexcept { return (flags & flags::kResponse) != 0; }
   bool control() const noexcept { return (flags & flags::kControl) != 0; }
+  bool encrypted() const noexcept { return (flags & 0x10) != 0; }  // flags::kEncrypted
 
   /// 把 `body` 解析成 TLV map。`body` 必须比返回值活得久（`Map` 里是 view）。
   Result<tlv::Map> Fields(tlv::Limits limits = {}) const;
@@ -466,6 +471,14 @@ struct UVPP_API Ack {
 /// 自己漏了帧时的显式对齐手段。）
 struct UVPP_API Resume {
   std::uint32_t last_server_seq = 0;
+};
+
+/// `rekey`：长连接应用层帧加密密钥轮转。
+struct UVPP_API Rekey {
+  std::uint32_t key_id = 0;
+  /// 32 字节新密钥；ack 帧为空。
+  std::string key;
+  bool ack = false;
 };
 
 struct UVPP_API Bye {
@@ -803,7 +816,7 @@ struct UVPP_API Forward {
 using Message = std::variant<Hello, HelloOk, AllocateClientId, Heartbeat, Ack, Resume, Reachability,
                              ReachabilityOk, CatalogDelta, CatalogSnapshot, CatalogStatus, Query,
                              Offers, Subscribe, SubscribeOk, Notify, Negotiate, NegotiateAnswer,
-                             NegotiateCancel, Forward, Bye, ErrorReply, Unknown>;
+                             NegotiateCancel, Forward, Rekey, Bye, ErrorReply, Unknown>;
 
 /// 从帧解析出强类型消息。`UV_EPROTO` = 体不合法。
 UVPP_API Result<Message> ParseMessage(const Envelope& envelope);
@@ -902,6 +915,10 @@ inline constexpr std::uint32_t kLinkFrames = 0x67;       // uint（链路上交�
 inline constexpr std::uint32_t kFailures = 0x68;         // uint（链路失败数）
 // 3.55：caps 的 TLV 子字段（bytes，内层 tag 见 caps_tags）。
 inline constexpr std::uint32_t kCapsTlv = 0x69;
+// 3.56：rekey 字段。
+inline constexpr std::uint32_t kKeyId = 0x6A;       // uint
+inline constexpr std::uint32_t kSessionKey = 0x6B;  // bytes(32)
+inline constexpr std::uint32_t kKeyAck = 0x6C;      // uint（0/1）
 
 }  // namespace tags
 
@@ -1248,6 +1265,8 @@ struct UVPP_API ServerOptions {
   std::shared_ptr<TlsContext> tls;
 #endif
   std::size_t max_message_bytes = kDefaultMaxMessageBytes;
+  /// 32 字节应用层帧加密密钥（空 = 明文）。与客户端相同；支持 `Rekey()` 轮转。
+  std::string cipher_key;
   /// 下发给客户端的建议心跳间隔。
   std::chrono::milliseconds heartbeat{15'000};
   /// 这么久没收到任何帧就断（默认 3 个心跳）。`0` = 不断。
@@ -1294,6 +1313,8 @@ class UVPP_API Session final : public std::enable_shared_from_this<Session> {
   std::optional<Reachability> reachability() const;
   /// 协商后的能力：客户端 hello.caps 与服务端 options.caps 的交集。
   const Caps& capabilities() const noexcept;
+  /// 当前生效的应用层帧密钥编号（0 = 未启用加密）。
+  std::uint32_t key_id() const noexcept;
   bool ready() const noexcept;
   /// 客户端最后一条已确认收到的服务端 seq（用于观测落后多少）。
   std::uint32_t last_ack() const noexcept;
@@ -1323,6 +1344,7 @@ class UVPP_API Session final : public std::enable_shared_from_this<Session> {
  private:
   friend struct detail::SessionFactory;
   friend struct detail::ServerImpl;
+  friend class Server;
   Session();
   std::shared_ptr<detail::SessionImpl> impl_;
 };
@@ -1371,6 +1393,9 @@ class UVPP_API Server final : public std::enable_shared_from_this<Server> {
   /// 本节点名（`ServerOptions::node`；为空时构造期就填成 `bind.ToString()`）。
   const std::string& node() const noexcept;
   std::size_t session_count() const;
+  /// 为所有在线会话下发新的应用层帧密钥（需双方配置相同初始 cipher_key）。
+  /// 返回成功排入队列的会话数。
+  Task<Result<std::size_t>> Rekey();
   bool serving() const noexcept;
   const ServerOptions& options() const noexcept;
   ServerStats stats() const;
@@ -1412,6 +1437,8 @@ struct UVPP_API ClientOptions {
   std::shared_ptr<TlsContext> tls;
 #endif
   std::size_t max_message_bytes = kDefaultMaxMessageBytes;
+  /// 32 字节应用层帧加密密钥（空 = 明文）。
+  std::string cipher_key;
   std::chrono::milliseconds connect_timeout{5'000};
   /// `Request()` 的默认超时（0 = 不超时，不推荐）。
   std::chrono::milliseconds request_timeout{10'000};
@@ -1453,6 +1480,8 @@ class UVPP_API Client final : public std::enable_shared_from_this<Client> {
   Task<Result<void>> Close();
 
   ClientId client_id() const noexcept;
+  /// 当前生效的应用层帧密钥编号（0 = 未启用加密）。
+  std::uint32_t key_id() const noexcept;
   SessionId session_id() const noexcept;
   /// 服务端节点名（`hello_ok.node`）。
   const std::string& node() const noexcept;

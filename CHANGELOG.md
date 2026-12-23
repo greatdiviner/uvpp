@@ -1,3 +1,24 @@
+## 3.56.0
+
+### TLS 证书生命周期与信令密钥轮转（`tls.h` / `signaling.h`）
+
+- **证书生命周期**：`TlsOptions` 新增 `expiry_warning_days`、`cipher_list`（TLS 1.2 及以下）与
+  `ciphersuites`（TLS 1.3）；`TlsContext::NotAfterUnix()` 解析默认叶子证书到期时间，
+  `ExpiresWithin(days, now)` / `ExpiringSoon(now)` 提供可注入时钟的过期预警；非法或弱套件配置在
+  `Create()` / `SetCipherSuites()` 返回 `UV_EPROTO` 并拒绝构造（不再静默放行）。
+- **SNI 多证书**：`TlsContext::AddCertificatePem(server_name, cert, key)` 登记精确主机名或 `*.` 通配证书，
+  握手时由证书回调按客户端 SNI 选择，未命中回退默认证书；证书与私钥配对在登记时校验。
+- **TLS context 轮换**：服务端接受新连接时读取新的 `TlsContext`，已建立连接仍持有旧 context 继续正常收发；
+  过期预警可基于 `NotAfterUnix()` 驱动指标/告警。
+- **应用层帧加密 + `kRekey`**：`ServerOptions/ClientOptions::cipher_key`（32 字节）启用 AES-256-GCM
+  帧加密，方向密钥由 HMAC-SHA256 派生，nonce 为每方向计数器，AAD 绑定帧头；启用加密时明文帧或未启用
+  时密文帧一律 `UV_EPROTO`。新增 `MessageType::kRekey`、`Rekey{key_id,key,ack}`、`flags::kEncrypted`、
+  `Server::Rekey()` 与 `Session/Client::key_id()`。服务端轮转时保留上一把 key 仅用于解密过渡期在途帧，
+  收到客户端新 key ack 后立即丢弃，防止降级；加解密计数器仅在认证成功后递增。
+- **测试与示例**：新增 4 条 TLS 用例（NotAfter/过期预警、SNI 精确/通配、套件白名单、轮换老连接不断）与
+  2 条 signaling 用例（加密帧与连续两次 rekey、密钥不匹配拒绝连接）；`examples/tls_rotation.cc`。
+  默认构型 678 / 79 组，QUIC 构型 699 / 80 组。
+
 ## 3.55.0
 
 ### 配置快照与能力协商（`config.h` / `signaling.h`）

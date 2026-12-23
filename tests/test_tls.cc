@@ -694,3 +694,279 @@ UVPP_TEST(tls, a_deadline_cancels_a_stalled_handshake) {
   thread.Stop();
   thread.Join();
 }
+
+// Second throwaway certificate for SNI tests (CN=sni.test, SAN sni.test and
+// *.wild.test), generated with the same long validity window.
+constexpr char kSniCertificatePem[] = R"(-----BEGIN CERTIFICATE-----
+MIIBoDCCAUWgAwIBAgIUGGV0lWDvRxcZwXAmJwXj/AWbUbEwCgYIKoZIzj0EAwIw
+EzERMA8GA1UEAwwIc25pLnRlc3QwIBcNMjYxMjIzMTMzNDAzWhgPMjEyNjExMjkx
+MzM0MDNaMBMxETAPBgNVBAMMCHNuaS50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEK63slBrW5By9UlI+d+FE7IvGs2H7ilb2AFRD4fz6LBjxyP3ALzTqhbQU
+/U/2QUkP6pcqyf43i1Ony46rnKCcmaN1MHMwHQYDVR0OBBYEFPZztQiF6HnJi03e
+v+zYQK4vbY7dMB8GA1UdIwQYMBaAFPZztQiF6HnJi03ev+zYQK4vbY7dMA8GA1Ud
+EwEB/wQFMAMBAf8wIAYDVR0RBBkwF4IIc25pLnRlc3SCCyoud2lsZC50ZXN0MAoG
+CCqGSM49BAMCA0kAMEYCIQCJfQyWFCNXjJqe++WtuZG6+ZBqG2qCX7RNXRwIzsZb
+ZgIhAII6rAEEs02MhvSxO44K6cy43PFhhAZplXEWzCHdNdRQ
+-----END CERTIFICATE-----
+)";
+constexpr char kSniPrivateKeyPem[] = R"(-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEILCifetZAISELmBbKld8LtvRvxfNNd/7fBzUP8FrWzV7oAoGCCqGSM49
+AwEHoUQDQgAEK63slBrW5By9UlI+d+FE7IvGs2H7ilb2AFRD4fz6LBjxyP3ALzTq
+hbQU/U/2QUkP6pcqyf43i1Ony46rnKCcmQ==
+-----END EC PRIVATE KEY-----
+)";
+
+/// Echo server that keeps the TLS session alive for exactly @p lines lines.
+Task<void> MultiLineEchoServer(std::shared_ptr<TlsStream> tls, int lines, ServerOutcome* out) {
+  auto handshake = co_await tls->Handshake();
+  if (!handshake) {
+    out->status.store(handshake.error());
+    out->done.store(1);
+    co_return;
+  }
+  for (int i = 0; i < lines; ++i) {
+    auto line = co_await tls->ReadUntil("\n");
+    if (!line) {
+      out->status.store(line.error());
+      out->done.store(1);
+      co_return;
+    }
+    out->received += *line;
+    auto written = co_await tls->Write(*line);
+    if (!written) {
+      out->status.store(written.error());
+      out->done.store(1);
+      co_return;
+    }
+  }
+  (void)co_await tls->Shutdown();
+  out->status.store(0);
+  out->done.store(1);
+}
+
+/// Sends one line, waits until @p gate is set, then sends a second line; proves
+/// an established session keeps working after the server swaps its context.
+Task<void> TwoPhaseClient(unsigned short port, std::shared_ptr<TlsContext> context,
+                          std::atomic<int>* first_echo, std::atomic<int>* gate, ClientOutcome* out,
+                          std::string* second_reply) {
+  auto raw = co_await ConnectRaw(Endpoint::LoopbackIpv4(port));
+  if (raw == nullptr) {
+    out->status.store(UV_ECONNREFUSED);
+    out->done.store(1);
+    co_return;
+  }
+  UVPP_DEFER(raw->Close());
+  int error = 0;
+  auto tls = TlsStream::Create(raw, context, &error);
+  if (tls == nullptr) {
+    out->status.store(error != 0 ? error : UV_EINVAL);
+    out->done.store(1);
+    co_return;
+  }
+  auto handshake = co_await tls->Handshake();
+  if (!handshake) {
+    out->status.store(handshake.error());
+    out->done.store(1);
+    co_return;
+  }
+  auto written = co_await tls->Write("first\n");
+  if (!written) {
+    out->status.store(written.error());
+    out->done.store(1);
+    co_return;
+  }
+  auto first = co_await tls->ReadUntil("\n");
+  if (!first) {
+    out->status.store(first.error());
+    out->done.store(1);
+    co_return;
+  }
+  out->reply = *first;
+  first_echo->store(1);
+  for (int i = 0; i < 100 && gate->load() == 0; ++i) {
+    co_await uvpp::SleepFor(10ms);
+  }
+  written = co_await tls->Write("second\n");
+  if (!written) {
+    out->status.store(written.error());
+    out->done.store(1);
+    co_return;
+  }
+  auto second = co_await tls->ReadUntil("\n");
+  if (!second) {
+    out->status.store(second.error());
+    out->done.store(1);
+    co_return;
+  }
+  *second_reply = *second;
+  (void)co_await tls->Shutdown();
+  out->status.store(0);
+  out->done.store(1);
+}
+
+UVPP_TEST(tls, certificate_not_after_and_expiry_warning) {
+  auto options = uvpp::TlsOptions{};
+  options.role = TlsRole::kServer;
+  options.expiry_warning_days = 30;
+  auto context = TlsContext::Create(options, nullptr);
+  CHECK_TRUE(context != nullptr);
+  CHECK_TRUE(context->UseCertificatePem(kCertificatePem, kPrivateKeyPem) >= 0);
+  const auto not_after = context->NotAfterUnix();
+  CHECK_TRUE(not_after > 4900000000LL);
+  CHECK_FALSE(context->ExpiringSoon(not_after - 31 * 86400));
+  CHECK_TRUE(context->ExpiresWithin(30, not_after - 10 * 86400));
+  CHECK_FALSE(context->ExpiresWithin(30, not_after - 40 * 86400));
+  CHECK_TRUE(context->ExpiringSoon(not_after));
+  CHECK_TRUE(context->ExpiringSoon(not_after + 1));
+  CHECK_FALSE(context->ExpiringSoon(not_after - 31 * 86400));
+}
+
+UVPP_TEST(tls, multi_certificate_sni_selection_and_wildcard) {
+  LoopThread thread("uvpp.tls.sni");
+  CHECK_EQ(thread.Start(), 0);
+
+  auto options = uvpp::TlsOptions{};
+  options.role = TlsRole::kServer;
+  auto server_context = TlsContext::Create(options, nullptr);
+  CHECK_TRUE(server_context != nullptr);
+  CHECK_TRUE(server_context->UseCertificatePem(kCertificatePem, kPrivateKeyPem) >= 0);
+  CHECK_TRUE(server_context->AddCertificatePem("sni.test", kSniCertificatePem, kSniPrivateKeyPem) >= 0);
+  CHECK_TRUE(server_context->AddCertificatePem("*.wild.test", kSniCertificatePem, kSniPrivateKeyPem) >= 0);
+
+  ServerOutcome server;
+  SessionSet sessions;
+  ServerRig rig;
+  CHECK_TRUE(StartServer(thread, sessions,
+                         TlsHandler(server_context,
+                                    [&server](std::shared_ptr<TlsStream> tls) -> Task<void> {
+                                      return EchoServer(std::move(tls), &server);
+                                    }),
+                         &rig));
+
+  // Only trusts the SNI certificate: succeeds only if the server picks it.
+  auto sni_options = uvpp::TlsOptions{};
+  sni_options.role = TlsRole::kClient;
+  sni_options.verify_peer = true;
+  sni_options.server_name = "sni.test";
+  auto sni_ca = TlsContext::Create(sni_options, nullptr);
+  CHECK_TRUE(sni_ca != nullptr);
+  CHECK_TRUE(sni_ca->AddTrustedCertificatePem(kSniCertificatePem) >= 1);
+
+  ClientOutcome client;
+  UVPP_GO(thread.loop(), ExchangeClient(rig.port, sni_ca, "sni\n", &client));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return client.done.load() == 1; }, 10s));
+  CHECK_EQ(client.status.load(), 0);
+  CHECK_EQ(client.reply, std::string("sni\n"));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return server.done.load() == 1; }, 10s));
+  CHECK_EQ(server.status.load(), 0);
+
+  // A second connection using the wildcard name still selects the SNI cert.
+  server.done.store(0);
+  server.status.store(-1);
+  sni_options.server_name = "a.wild.test";
+  auto wild_trust = TlsContext::Create(sni_options, nullptr);
+  CHECK_TRUE(wild_trust != nullptr);
+  CHECK_TRUE(wild_trust->AddTrustedCertificatePem(kSniCertificatePem) >= 1);
+  ClientOutcome wild;
+  UVPP_GO(thread.loop(), ExchangeClient(rig.port, wild_trust, "wild\n", &wild));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return wild.done.load() == 1; }, 10s));
+  CHECK_EQ(wild.status.load(), 0);
+  CHECK_EQ(wild.reply, std::string("wild\n"));
+
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(tls, cipher_suite_allowlist_rejects_unknown_and_accepts_known) {
+  auto bad = uvpp::TlsOptions{};
+  bad.role = TlsRole::kServer;
+  bad.cipher_list = {"NOT-A-REAL-CIPHER"};
+  CHECK_TRUE(TlsContext::Create(bad, nullptr) == nullptr);
+  auto bad13 = uvpp::TlsOptions{};
+  bad13.role = TlsRole::kServer;
+  bad13.ciphersuites = {"TLS_NOT_A_REAL_SUITE"};
+  CHECK_TRUE(TlsContext::Create(bad13, nullptr) == nullptr);
+  auto good = uvpp::TlsOptions{};
+  good.role = TlsRole::kServer;
+  good.cipher_list = {"ECDHE-ECDSA-AES128-GCM-SHA256"};
+  good.ciphersuites = {"TLS_AES_128_GCM_SHA256"};
+  auto context = TlsContext::Create(good, nullptr);
+  CHECK_TRUE(context != nullptr);
+  CHECK_TRUE(context->UseCertificatePem(kCertificatePem, kPrivateKeyPem) >= 0);
+  CHECK_TRUE(context->SetCipherSuites({"NOT-A-REAL-CIPHER"}, {}) < 0);
+  CHECK_TRUE(context->SetCipherSuites({}, {"TLS_NOT_A_REAL_SUITE"}) < 0);
+}
+
+UVPP_TEST(tls, rotation_keeps_established_session_working) {
+  LoopThread thread("uvpp.tls.rotate");
+  CHECK_EQ(thread.Start(), 0);
+
+  auto make_server = [](const char* cert, const char* key) {
+    auto options = uvpp::TlsOptions{};
+    options.role = TlsRole::kServer;
+    auto context = TlsContext::Create(options, nullptr);
+    if (context != nullptr) {
+      (void)context->UseCertificatePem(cert, key);
+    }
+    return context;
+  };
+  auto active = std::make_shared<std::shared_ptr<TlsContext>>(make_server(kCertificatePem, kPrivateKeyPem));
+  CHECK_TRUE(*active != nullptr);
+
+  ServerOutcome old_server;
+  ServerOutcome new_server;
+  auto accepted = std::make_shared<std::atomic<int>>(0);
+  SessionSet sessions;
+  ServerRig rig;
+  CHECK_TRUE(StartServer(thread, sessions, [&](std::shared_ptr<Stream> stream) -> Task<void> {
+    auto context = *active;
+    auto tls = TlsStream::Create(std::move(stream), context, nullptr);
+    if (accepted->fetch_add(1) == 0) {
+      return MultiLineEchoServer(std::move(tls), 2, &old_server);
+    }
+    return EchoServer(std::move(tls), &new_server);
+  }, &rig));
+
+  auto old_client_options = uvpp::TlsOptions{};
+  old_client_options.role = TlsRole::kClient;
+  old_client_options.verify_peer = false;
+  old_client_options.server_name = "localhost";
+  auto old_client_context = TlsContext::Create(old_client_options, nullptr);
+  CHECK_TRUE(old_client_context != nullptr);
+
+  std::atomic<int> first_echo{0};
+  std::atomic<int> gate{0};
+  ClientOutcome old_client;
+  std::string second_reply;
+  UVPP_GO(thread.loop(), TwoPhaseClient(rig.port, old_client_context, &first_echo, &gate, &old_client,
+                                        &second_reply));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return first_echo.load() == 1; }, 10s));
+
+  // Swap the live context for new connections; the established session already
+  // holds the old context and must keep working.
+  thread.RunInLoopSync([&]() { *active = make_server(kSniCertificatePem, kSniPrivateKeyPem); });
+  CHECK_TRUE(*active != nullptr);
+  gate.store(1);
+
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return old_client.done.load() == 1; }, 10s));
+  CHECK_EQ(old_client.status.load(), 0);
+  CHECK_EQ(second_reply, std::string("second\n"));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return old_server.done.load() == 1; }, 10s));
+  CHECK_EQ(old_server.received, std::string("first\nsecond\n"));
+
+  auto new_client_options = uvpp::TlsOptions{};
+  new_client_options.role = TlsRole::kClient;
+  new_client_options.verify_peer = true;
+  new_client_options.server_name = "sni.test";
+  auto new_client_context = TlsContext::Create(new_client_options, nullptr);
+  CHECK_TRUE(new_client_context != nullptr);
+  CHECK_TRUE(new_client_context->AddTrustedCertificatePem(kSniCertificatePem) >= 1);
+  ClientOutcome new_client;
+  UVPP_GO(thread.loop(), ExchangeClient(rig.port, new_client_context, "new\n", &new_client));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return new_client.done.load() == 1; }, 10s));
+  CHECK_EQ(new_client.status.load(), 0);
+  CHECK_EQ(new_client.reply, std::string("new\n"));
+
+  thread.Stop();
+  thread.Join();
+}

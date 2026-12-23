@@ -4269,6 +4269,34 @@ DNS localhost、TLS 受信 CA + 主机名握手、HTTP 200/404、ICMP 能力不�
 取逻辑与，`max_p2p` 取双方非零较小值，`block_bytes` 沿用服务端声明；结果写入 `hello_ok.caps`，并
 通过 `Session::capabilities()` 暴露给业务，业务不需要自己再解析握手帧。
 
+## 17.64 TLS 证书生命周期与信令密钥轮转（v3.56.0）
+
+**TLS 证书生命周期**（`include/uvpp/tls.h`）：
+
+- `TlsOptions::expiry_warning_days`（默认 30）与 `not_after` 解析：`UseCertificatePem()` 记录叶子证书
+  `X509_get0_notAfter` 的 Unix 秒；`NotAfterUnix()`、`ExpiresWithin(days, now)`、`ExpiringSoon(now)`
+  允许业务注入时钟，驱动过期预警指标。无证书时 `NotAfterUnix()` 返回 0、预警恒 false。
+- **多证书 SNI**：`AddCertificatePem(server_name, cert_pem, key_pem)` 登记精确名或 `*.` 通配；
+  `SSL_CTX_set_cert_cb` 回调按 `SSL_get_servername` 先精确后通配选择证书，未命中回退默认证书。
+  登记时用 `X509_check_private_key` 校验配对，避免把坏组合拖到握手期才暴露。
+- **套件白名单**：`TlsOptions::cipher_list`（TLS 1.2 及以下）与 `ciphersuites`（TLS 1.3），或
+  `SetCipherSuites()` 动态设置；OpenSSL 拒绝未知/弱配置时返回 `UV_EPROTO`，`Create()` 传播错误
+  返回空指针，不留下半配置的 context。
+- **轮换模型**：按计划保持“换 context”而非原地 reload。服务端监听回调捕获当前 `shared_ptr<TlsContext>`；
+  切换到新 context 后新连接使用新证书，已建立连接各自持有旧 context 不受影响（测试用两段式会话钉住）。
+
+**应用层帧加密与 `kRekey`**（`include/uvpp/signaling.h`）：
+
+- 配置 `cipher_key`（32 字节 raw；空 = 明文）。`FrameCipher` 以 HMAC-SHA256 派生 `c2s`/`s2c` 独立方向密钥，
+  AES-256-GCM 的 nonce = `8 字节 0 + 8 字节大端方向计数器`，AAD 绑定版本/类型/去掉 `kEncrypted` 的
+  flags/seq/ack/request_id。启用加密后明文帧（降级）或未启用时密文帧一律 `UV_EPROTO`。
+- `Rekey{key_id, key, ack}`：`Server::Rekey()` 为每个在线会话生成随机 32 字节新 key 与递增 `key_id`，
+  用旧 key 发出；服务端随后切到新 key 发送，但保留 `previous_cipher` 仅解密轮转过渡期内客户端尚未
+  感知 rekey 时发出的旧 key 在途帧；客户端收到后切新 key 并用新 key 回 ack，服务端校验 `key_id`
+  后丢弃旧 key。计数器只在 seal/open 成功后递增，失败尝试不会破坏下一帧 nonce。
+- 可观测：`Session::key_id()` / `Client::key_id()` 暴露当前密钥编号；重连时客户端把 `key_id` 归零，
+  以新握手对应的初始密钥重新开始nonce 序列。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

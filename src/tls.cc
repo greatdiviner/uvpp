@@ -10,6 +10,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -92,10 +93,120 @@ int AlpnSelect(SSL* /*ssl*/, const unsigned char** out, unsigned char* outlen,
 
 // --- context ------------------------------------------------------------------
 
+namespace {
+
+std::int64_t DaysFromCivil(int year, unsigned month, unsigned day) {
+  const int y = year - (month <= 2 ? 1 : 0);
+  const int era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = static_cast<unsigned>(y - era * 400);
+  const unsigned doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return static_cast<std::int64_t>(era) * 146097 + static_cast<std::int64_t>(doe) - 719468;
+}
+
+std::int64_t NotAfterOf(const X509* cert) {
+  if (cert == nullptr) {
+    return 0;
+  }
+  struct tm tm_value {};
+  if (ASN1_TIME_to_tm(X509_get0_notAfter(cert), &tm_value) != 1) {
+    return 0;
+  }
+  const std::int64_t days =
+      DaysFromCivil(tm_value.tm_year + 1900, static_cast<unsigned>(tm_value.tm_mon + 1),
+                    static_cast<unsigned>(tm_value.tm_mday));
+  return days * 86400 + tm_value.tm_hour * 3600 + tm_value.tm_min * 60 + tm_value.tm_sec;
+}
+
+std::string NormalizeSni(std::string_view name) {
+  std::string out;
+  out.reserve(name.size());
+  for (const char c : name) {
+    if (c == '\0') {
+      break;
+    }
+    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  while (!out.empty() && out.back() == '.') {
+    out.pop_back();
+  }
+  return out;
+}
+
+bool SniMatches(std::string_view pattern, std::string_view host) {
+  if (pattern == host) {
+    return true;
+  }
+  if (pattern.size() > 2 && pattern[0] == '*' && pattern[1] == '.') {
+    const std::string_view suffix = pattern.substr(1);  // ".example.com"
+    if (host.size() > suffix.size() &&
+        host.compare(host.size() - suffix.size(), suffix.size(), suffix) == 0) {
+      return host.find('.') == host.size() - suffix.size();
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 struct TlsContext::Impl {
+  struct CertPair {
+    std::string cert_pem;
+    std::string key_pem;
+  };
+
   TlsOptions options;
   SSL_CTX* ctx = nullptr;
+  std::map<std::string, CertPair> sni_certs;
+  std::int64_t not_after = 0;
+
+  static int SelectCallback(SSL* ssl, void* arg);
 };
+
+int TlsContext::Impl::SelectCallback(SSL* ssl, void* arg) {
+  auto* impl = static_cast<Impl*>(arg);
+  if (impl == nullptr || impl->sni_certs.empty()) {
+    return 1;
+  }
+  const char* raw = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+  if (raw == nullptr || *raw == '\0') {
+    return 1;
+  }
+  const std::string host = NormalizeSni(raw);
+  const CertPair* selected = nullptr;
+  auto exact = impl->sni_certs.find(host);
+  if (exact != impl->sni_certs.end()) {
+    selected = &exact->second;
+  } else {
+    for (const auto& [pattern, cert] : impl->sni_certs) {
+      if (SniMatches(pattern, host)) {
+        selected = &cert;
+        break;
+      }
+    }
+  }
+  if (selected == nullptr) {
+    return 1;
+  }
+  BIO* cert_bio = BIO_new_mem_buf(selected->cert_pem.data(),
+                                  static_cast<int>(selected->cert_pem.size()));
+  if (cert_bio == nullptr) return 0;
+  X509* cert = PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr);
+  BIO_free(cert_bio);
+  if (cert == nullptr) return 0;
+  const bool cert_ok = SSL_use_certificate(ssl, cert) == 1;
+  X509_free(cert);
+  if (!cert_ok) return 0;
+  BIO* key_bio = BIO_new_mem_buf(selected->key_pem.data(),
+                                 static_cast<int>(selected->key_pem.size()));
+  if (key_bio == nullptr) return 0;
+  EVP_PKEY* key = PEM_read_bio_PrivateKey(key_bio, nullptr, nullptr, nullptr);
+  BIO_free(key_bio);
+  if (key == nullptr) return 0;
+  const bool key_ok = SSL_use_PrivateKey(ssl, key) == 1;
+  EVP_PKEY_free(key);
+  return key_ok ? 1 : 0;
+}
 
 TlsContext::TlsContext(TlsOptions options, int* error) : impl_(new Impl) {
   impl_->options = std::move(options);
@@ -108,6 +219,17 @@ TlsContext::TlsContext(TlsOptions options, int* error) : impl_(new Impl) {
   SSL_CTX_set_min_proto_version(impl_->ctx, TLS1_2_VERSION);
   SSL_CTX_set_options(impl_->ctx, SSL_OP_NO_COMPRESSION);
   SSL_CTX_set_mode(impl_->ctx, SSL_MODE_RELEASE_BUFFERS);
+  if (impl_->options.role == TlsRole::kServer) {
+    SSL_CTX_set_cert_cb(impl_->ctx, &TlsContext::Impl::SelectCallback, impl_.get());
+  }
+  if (!impl_->options.cipher_list.empty() || !impl_->options.ciphersuites.empty()) {
+    const int cipher_rc =
+        SetCipherSuites(impl_->options.cipher_list, impl_->options.ciphersuites);
+    if (cipher_rc < 0) {
+      if (error != nullptr) *error = cipher_rc;
+      return;
+    }
+  }
   if (!impl_->options.alpn_protocols.empty()) {
     const int rc = SetAlpnProtocols(impl_->options.alpn_protocols);
     if (rc < 0) {
@@ -123,8 +245,10 @@ TlsContext::~TlsContext() {
 }
 
 std::shared_ptr<TlsContext> TlsContext::Create(TlsOptions options, int* error) {
-  std::shared_ptr<TlsContext> context(new TlsContext(std::move(options), error));
-  if (error != nullptr && *error != 0) return nullptr;
+  int local_error = 0;
+  std::shared_ptr<TlsContext> context(new TlsContext(std::move(options), &local_error));
+  if (error != nullptr) *error = local_error;
+  if (local_error != 0) return nullptr;
   return context;
 }
 
@@ -142,6 +266,7 @@ int TlsContext::UseCertificatePem(std::string_view certificate_pem,
   BIO_free(cert_bio);
   if (cert == nullptr) return UV_EINVAL;
   const int cert_rc = SSL_CTX_use_certificate(impl_->ctx, cert) == 1 ? 0 : UV_EPROTO;
+  const std::int64_t not_after = NotAfterOf(cert);
   X509_free(cert);
   if (cert_rc < 0) return cert_rc;
 
@@ -155,7 +280,94 @@ int TlsContext::UseCertificatePem(std::string_view certificate_pem,
   EVP_PKEY_free(key);
   if (key_rc < 0) return key_rc;
 
-  return SSL_CTX_check_private_key(impl_->ctx) == 1 ? 0 : UV_EPROTO;
+  if (SSL_CTX_check_private_key(impl_->ctx) != 1) {
+    return UV_EPROTO;
+  }
+  impl_->not_after = not_after;
+  return 0;
+}
+
+int TlsContext::AddCertificatePem(std::string_view server_name,
+                                  std::string_view certificate_pem,
+                                  std::string_view private_key_pem) {
+  if (impl_ == nullptr || impl_->ctx == nullptr || impl_->options.role != TlsRole::kServer) {
+    return UV_EINVAL;
+  }
+  const std::string name = NormalizeSni(server_name);
+  if (name.empty() || certificate_pem.empty() || private_key_pem.empty()) {
+    return UV_EINVAL;
+  }
+  BIO* cert_bio = BIO_new_mem_buf(certificate_pem.data(),
+                                  static_cast<int>(certificate_pem.size()));
+  if (cert_bio == nullptr) return UV_ENOMEM;
+  X509* cert = PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr);
+  BIO_free(cert_bio);
+  if (cert == nullptr) return UV_EINVAL;
+  BIO* key_bio = BIO_new_mem_buf(private_key_pem.data(),
+                                 static_cast<int>(private_key_pem.size()));
+  if (key_bio == nullptr) {
+    X509_free(cert);
+    return UV_ENOMEM;
+  }
+  EVP_PKEY* key = PEM_read_bio_PrivateKey(key_bio, nullptr, nullptr, nullptr);
+  BIO_free(key_bio);
+  if (key == nullptr) {
+    X509_free(cert);
+    return UV_EINVAL;
+  }
+  const bool pair_ok = X509_check_private_key(cert, key) == 1;
+  EVP_PKEY_free(key);
+  X509_free(cert);
+  if (!pair_ok) {
+    return UV_EPROTO;
+  }
+  impl_->sni_certs[name] = {std::string(certificate_pem), std::string(private_key_pem)};
+  return 0;
+}
+
+std::int64_t TlsContext::NotAfterUnix() const noexcept {
+  return impl_ != nullptr ? impl_->not_after : 0;
+}
+
+bool TlsContext::ExpiresWithin(int days, std::int64_t now_unix) const noexcept {
+  if (impl_ == nullptr || impl_->not_after == 0) {
+    return false;
+  }
+  return now_unix >= impl_->not_after - static_cast<std::int64_t>(days) * 86400;
+}
+
+bool TlsContext::ExpiringSoon(std::int64_t now_unix) const noexcept {
+  return ExpiresWithin(impl_ != nullptr ? impl_->options.expiry_warning_days : 0, now_unix);
+}
+
+int TlsContext::SetCipherSuites(std::vector<std::string> cipher_list,
+                                std::vector<std::string> ciphersuites) {
+  if (impl_ == nullptr || impl_->ctx == nullptr) return UV_EINVAL;
+  if (!cipher_list.empty()) {
+    std::string joined;
+    for (const std::string& suite : cipher_list) {
+      if (suite.empty()) return UV_EINVAL;
+      if (!joined.empty()) joined.push_back(':');
+      joined.append(suite);
+    }
+    if (SSL_CTX_set_cipher_list(impl_->ctx, joined.c_str()) != 1) {
+      return UV_EPROTO;
+    }
+    impl_->options.cipher_list = std::move(cipher_list);
+  }
+  if (!ciphersuites.empty()) {
+    std::string joined;
+    for (const std::string& suite : ciphersuites) {
+      if (suite.empty()) return UV_EINVAL;
+      if (!joined.empty()) joined.push_back(':');
+      joined.append(suite);
+    }
+    if (SSL_CTX_set_ciphersuites(impl_->ctx, joined.c_str()) != 1) {
+      return UV_EPROTO;
+    }
+    impl_->options.ciphersuites = std::move(ciphersuites);
+  }
+  return 0;
 }
 
 int TlsContext::AddTrustedCertificatePem(std::string_view ca_pem) {
