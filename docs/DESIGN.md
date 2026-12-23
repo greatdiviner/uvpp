@@ -3767,6 +3767,65 @@ v3.45 的做法是**把它压成一个不碰 IO 的判决层**，所有时间都
 | 提交校验：空 `file_id`/零块/块号回绕；被拒不占 id | `deploy_task.submit_validates_the_spec` |
 | 取消也要上报（上报与任务状态解耦） | `deploy_task.cancel_is_reported_as_a_terminal_state` |
 
+## 17.54 熔断：为什么阈值不是"失败率 > 50%"这么一句话
+
+`circuit::Breaker` 的形状是：`Acquire` 判准入、`Record` 记账、`Get` 看快照，时间全部入参。
+真正需要解释的不是代码，而是四个决定——它们每一个都对应一类"看起来更简单、实际会坏掉"的写法。
+
+### 17.54.1 键必须是 `(peer, transport)`
+
+最自然的写法是"按 peer 熔断"。但 PCDN 客户端的实际拓扑是：同一个 peer 同时提供 KCP 与 TCP
+两条通路，而它们的故障模式完全不同——TCP 会被中间设备按五元组重置、被运营商 QoS 掐，
+KCP 走 UDP 却常常是通的。按 peer 熔断的结果是：**一条坏链路把一条好链路一起关掉**，
+而且日志里只会显示"这个 peer 不可用"，把真正的原因藏起来。
+
+代价是键表变大（peer 数 × 传输数），所以 `max_keys` 与 LRU 淘汰是必须的，不是可选的。
+
+### 17.54.2 窗口用样本数，不用时间窗
+
+时间窗（"最近 30 秒的失败率"）有两个毛病：第一，它要求调用方持续供给样本，低频链路
+（比如只在冷启动时握手的 peer）在 30 秒里只有 2 个样本，失败率动辄 50% 或 0%，判决全靠运气；
+第二，它把单测变成"等 31 秒再断言"，而等待是 flake 的温床。
+
+样本窗（"最近 20 个样本"）也有代价：一个每秒 1000 次请求的 peer，20 个样本只能反映 20 毫秒，
+对"刚被限速"这类慢变故障不敏感。这个代价是明确接受的——熔断要抓的是"立刻能看出来的坏死"，
+慢变降权是 `quality.h` 与 `pcdn::Scheduler` 的源打分该做的事，两者不重叠。
+
+### 17.54.3 冷却期不因后续失败而延长
+
+"失败就多关一会儿"是直觉上最舒服的规则，也是最容易写出永久熔断的规则：一个持续坏掉的 peer
+每次回执都推远一次 `opened_until`，而它的回执恰恰永远会来（在途请求 + 上层重试）。
+结果是"越坏越不恢复"，但恢复能力才是熔断存在的意义（否则直接拉黑就行）。
+
+所以：冷却期内到达的回执只记 `late_feedback`，`opened_until` 一动不动。
+"持续坏"由**冷却到期后的探测失败**来表达——那次失败会立刻重新计时，这才是正确的信号源。
+
+### 17.54.4 半开只做一次受控试错
+
+半开的常见误区是"逐渐放量"（1 → 2 → 4 …）。在没有真实流量的库层，放量没有依据：
+谁来决定增长速度？失败了要不要退回上一档？这些都是策略，不是设施。
+
+这里只做一件事：**放 `half_open_probes` 个探测，成功够 `half_open_successes` 次就整段恢复
+（窗口清空、`reason` 归零），失败一次就重熔并重新计时**。窗口清空是关键——上一轮的失败样本
+如果留着，恢复后会立刻按旧账再熔一次，表现为"恢复了但马上又断"，极难归因。
+
+| 行为 | 用例 |
+| --- | --- |
+| 健康链路放行并逐项记账 | `circuit.healthy_requests_pass_and_are_counted` |
+| 连续失败熔断、冷却期拒且不延长 | `circuit.consecutive_failures_trip_and_cooling_denies` |
+| 冷却到期只放一个探测，名额满即 `kProbing` | `circuit.cooling_expiry_opens_one_probe_only` |
+| 探测成功累计达标 → 恢复并清空窗口 | `circuit.probe_success_recovers_and_clears_the_window` |
+| 探测失败 → 立刻重熔（`kProbeFailed`）并重新计时 | `circuit.probe_failure_trips_again_immediately` |
+| 失败率必须等够 `min_samples` | `circuit.failure_ratio_waits_for_min_samples` |
+| 超时率是独立的一条线 | `circuit.timeout_ratio_is_a_separate_line` |
+| 窗口滑动：老失败滑出后不再算账 | `circuit.window_slides_and_old_failures_leave` |
+| 人工阻断不动熔断状态，解除后照旧 | `circuit.manual_block_is_independent_of_breaker_state` |
+| 未知键 `Record`/`Get` 都是 `UV_ENOENT` | `circuit.unknown_keys_are_reported_as_missing` |
+| 键按 `(peer, transport)` 分开 | `circuit.keys_are_per_transport` |
+| 空键被拒、`Validate` 抓坏配置、构造时夹取 | `circuit.invalid_keys_and_bad_options` |
+| `max_keys` 淘汰最久未用 | `circuit.max_keys_evicts_the_least_recently_used` |
+| `OpenKeys()` 列坏 peer、`Forget()` 清账 | `circuit.open_keys_lists_bad_peers_and_forget_clears_them` |
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

@@ -41,6 +41,7 @@
 #include <uvpp/pcdn_server.h>
 #include <uvpp/p2p_mux.h>
 #include <uvpp/deploy_task.h>
+#include <uvpp/circuit_breaker.h>
 #include <uvpp/kcp.h>
 #include <uvpp/kcp_stream.h>
 #include <uvpp/phases.h>
