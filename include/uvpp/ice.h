@@ -31,11 +31,13 @@
 //   * No TURN *server*, and no TURN codec here: a relay candidate comes from a
 //     `RelayAllocator` (`turn::Allocator` is one). The agent owns the checks and
 //     the data path; the allocation owns the five-tuple they run on.
-//   * No trickle-ICE state export, no dual-stack in one agent: one `Agent` is one
-//     family, one component (the socket it owns). `Restart()` is a full restart
-//     (new credentials, re-gather), not an incremental one.
-//   * No SDP. Candidate attributes in SDP are a text format; `signaling::` carries
-//     them as opaque bytes and the application decides.
+//   * No dual-stack in one agent: one `Agent` is one family, one component (the
+//     socket it owns). `Restart()` is a full restart (new credentials, re-gather),
+//     not an incremental one.
+//   * Trickle is transport-agnostic: `on_local_candidate` announces gathered
+//     candidates, `AddRemoteCandidate()` wakes a waiting `Connect()`, and
+//     `SignalEndOfRemoteCandidates()` ends the wait. No SDP: `signaling::` carries
+//     candidate fields as opaque bytes and the application decides the encoding.
 //
 // Two things a caller must know:
 //
@@ -58,6 +60,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -169,6 +172,64 @@ class UVPP_API RelayAllocator {
   virtual Task<Result<Packet>> ReceiveViaRelay(CancelToken token);
 };
 
+/// 路径质量提示（Trickle / 选路策略用）：RTT、丢包率由上层测量或策略注入。
+struct PathQuality {
+  bool known = false;       ///< false 时其余字段忽略（未知不等于 0 延迟）
+  double rtt_ms = 0.0;      ///< 往返时延（毫秒，>= 0）
+  double loss_rate = 0.0;   ///< 丢包率（0..1）
+};
+
+/// 候选对选择策略：直连优先、中继兜底、RTT/丢包/成本权重、优先级与 foundation 可配置。
+///
+/// 默认行为保持 RFC 8445 的 type-preference 直觉：host > srflx > prflx > relay，
+/// 直连对先打、全部失败后再尝试中继（`relay_fallback`）；`allow_relay=false` 时
+/// 中继对不参与检查，若只剩中继可达则 `Connect()` 返回 `UV_EHOSTUNREACH`。
+struct UVPP_API SelectionPolicy {
+  /// 直连（非 relay）对优先于中继对。
+  bool prefer_direct = true;
+  /// 是否允许检查中继对；false 时中继候选被策略排除。
+  bool allow_relay = true;
+  /// 直连对全部失败后才尝试中继（仅在 `prefer_direct` 为真时生效）。
+  bool relay_fallback = true;
+
+  /// 候选类型代价权重：host=0, srflx=1, prflx=2, relay=10（越低越好）。
+  double cost_weight = 100.0;
+  /// RTT 权重（毫秒 * 权重）。
+  double rtt_weight = 1.0;
+  /// 丢包权重（loss_rate * 1000 * 权重）。
+  double loss_weight = 1000.0;
+
+  /// 可选的路径质量查询；`known=false` 表示暂无数据，不参与评分。
+  using QualityLookup = std::function<PathQuality(const Candidate& local, const Candidate& remote)>;
+  /// 自定义候选优先级：`(type, local_preference, component)`；返回 0 回落默认算法。
+  using PriorityFn =
+      std::function<std::uint32_t(CandidateType, std::uint32_t local_preference, std::uint32_t component)>;
+  /// 自定义 foundation：返回空串回落默认 `Foundation()`。
+  using FoundationFn = std::function<std::string(const Candidate&)>;
+
+  QualityLookup quality;
+  PriorityFn priority;
+  FoundationFn foundation;
+
+  static SelectionPolicy Default() noexcept { return SelectionPolicy{}; }
+};
+
+/// 该候选对是否包含中继候选（本地或远端为 relay）。
+UVPP_API bool IsRelayPair(const Candidate& local, const Candidate& remote) noexcept;
+
+/// 候选对评分，越低越优先；包含类型代价与可选 RTT/丢包权重。
+UVPP_API double PairScore(const SelectionPolicy& policy, const Candidate& local,
+                          const Candidate& remote) noexcept;
+
+/// 当前候选对计划（按策略排序）：Trickle 增量添加远端候选后可随时查看。
+struct CandidatePair {
+  Candidate local;
+  Candidate remote;
+  std::uint64_t priority = 0;
+  double score = 0.0;
+  bool relay = false;
+};
+
 /// The path that won: which local candidate, which remote address, and the role.
 struct SelectedPair {
   Candidate local;
@@ -226,6 +287,18 @@ struct AgentOptions {
   /// 可选核心指标句柄（传 `&registry.core()`）；Registry 须比 Agent 活得久。
   /// 直接对预注册的 atomic 句柄累加，不做 map 查找/不加锁；默认 nullptr 无额外开销。
   const metrics::CoreMetrics* metrics = nullptr;
+
+  /// 候选对选择策略（直连优先、中继兜底、RTT/丢包权重、优先级/foundation 钩子）。
+  SelectionPolicy selection{};
+
+  /// Trickle ICE：为 true 时，Controlling `Connect()` 可在远端候选尚未到达时等待，
+  /// 并在 `AddRemoteCandidate()` 增量到达后继续检查；默认 false 保持一次性交换语义。
+  bool trickle = false;
+
+  /// 每新增一个本地候选（host/srflx/relay/restart 后新收集）在 loop 线程回调一次。
+  std::function<void(const Candidate&)> on_local_candidate;
+  /// `SignalEndOfLocalCandidates()` 后回调一次（Restart 后重新允许触发）。
+  std::function<void()> on_local_candidates_complete;
 };
 
 /// Counters. Every drop has a counter, because "the path works but some packets
@@ -308,6 +381,13 @@ class UVPP_API Agent {
   const std::vector<Candidate>& local_candidates() const noexcept;
   Endpoint local_endpoint() const;
 
+  /// Trickle：宣告本地候选已收集完毕，触发 `on_local_candidates_complete`（幂等）。
+  void SignalEndOfLocalCandidates();
+  /// Trickle：告知对端候选已收集完毕；等待中的 `Connect()` 不再等新候选。
+  void SignalEndOfRemoteCandidates();
+  /// 远端候选是否已通过 `SignalEndOfRemoteCandidates()` 结束。
+  bool remote_candidates_complete() const noexcept;
+
   // --- remote side ----------------------------------------------------------
 
   void SetRemoteCredentials(std::string ufrag, std::string password);
@@ -316,6 +396,9 @@ class UVPP_API Agent {
   Result<void> AddRemoteCandidate(Candidate candidate);
   void SetRemoteCandidates(std::vector<Candidate> candidates);
   const std::vector<Candidate>& remote_candidates() const noexcept;
+
+  /// 当前候选对计划（已按 SelectionPolicy 过滤与排序；relay 数据面不可用的对不列出）。
+  std::vector<CandidatePair> candidate_pairs() const;
 
   // --- connectivity ---------------------------------------------------------
 

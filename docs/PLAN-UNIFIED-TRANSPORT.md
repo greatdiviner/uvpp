@@ -135,6 +135,19 @@
 - 复用现有 `stun::`/`turn::`/`nat::`，不新增第三方库；DTLS 不在此版本。
 - **验收**：Trickle 与标准 ICE 两种流程都能连通；候选到达顺序打乱仍能选出同一对；
   中继回落触发条件与错误码明确；跨族/IPv6 回归。
+- **落地（已完成）**：`include/uvpp/ice.h` + `src/ice.cc`：
+  - Trickle：`AgentOptions::trickle`、`on_local_candidate` / `on_local_candidates_complete` 回调；
+    `SignalEndOfLocalCandidates()`、`SignalEndOfRemoteCandidates()`、`remote_candidates_complete()`；
+    `AddRemoteCandidate()` 增量入表并通过 loop 内 `Event` 唤醒等待中的 Controlling `Connect()`，检查进行中
+    新到的候选会在下一轮候选对重建时被纳入；`Connect()` 返回错误码明确：无候选且对端结束 `UV_ENOENT`，
+    候选全部失败且对端结束 `UV_ETIMEDOUT`，被策略禁用中继且无直连可用 `UV_EHOSTUNREACH`，取消 `UV_ECANCELED`。
+  - `SelectionPolicy`：`prefer_direct` / `allow_relay` / `relay_fallback`、`cost_weight` / `rtt_weight` /
+    `loss_weight`、可选 `quality`（RTT/丢包提示）、`priority` 与 `foundation` 钩子；`PairScore` 越低越优先；
+    `candidate_pairs()` 导出按策略过滤排序的候选对计划（直连优先、中继兜底；同分按 pair priority、foundation、
+    地址确定性排序，与远端候选到达顺序无关）。
+  - 测试：`tests/unit/transport/ice_trickle_policy_test.cc`（8 个用例：评分/钩子、乱序候选对顺序、回调与结束标记、
+    等待增量候选、检查中新增候选、结束/取消错误码、relay 策略 `UV_EHOSTUNREACH` 与回落排序、IPv6 Trickle 连通）；
+    全量 **732 tests, 0 failed**。
 
 ### v3.70 — P1 多路径评估与迁移 hint
 

@@ -1,3 +1,26 @@
+## 3.69.0
+
+### 统一传输底座 P1：ICE Trickle 与选路策略 `SelectionPolicy`
+
+- `include/uvpp/ice.h`：
+  - 新增 `PathQuality`（known/rtt_ms/loss_rate）与 `SelectionPolicy`：`prefer_direct`、`allow_relay`、
+    `relay_fallback`、`cost_weight`（host 0 / srflx 1 / prflx 2 / relay 10）、`rtt_weight`、`loss_weight`，
+    可选 `quality` 查询、`priority` / `foundation` 自定义钩子；`Default()` 保持 RFC 8445 type-preference 行为。
+  - 新增 `IsRelayPair()`、`PairScore()`（越低越优先）、`CandidatePair` 与 `Agent::candidate_pairs()`
+    导出当前候选对计划（已按策略过滤排序）。
+  - Trickle：`AgentOptions::trickle`、`on_local_candidate`、`on_local_candidates_complete`；
+    `Agent::SignalEndOfLocalCandidates()`、`SignalEndOfRemoteCandidates()`、`remote_candidates_complete()`。
+- `src/ice.cc`：
+  - `AddRemoteCandidate()`/`SetRemoteCandidates()` 与 peer-reflexive 学习都会通知等待中的 `Connect()`；
+    Trickle Controlling `Connect()` 在远端候选尚未到达或已尝试完现有对时等待增量事件，新候选到达后重建候选对继续检查；
+    检查事务进行中新到的候选不会丢失，当前对结束后立即纳入下一轮。`Close()`/`Restart()` 正确唤醒/重置状态。
+  - `BuildPairs()` 按 `SelectionPolicy` 过滤（`allow_relay=false` 排除 relay 对）与排序：直连优先、
+    中继兜底（`relay_fallback`）、同组按 `PairScore` 升序，再按 pair priority / foundation / 地址确定性 tie-break，
+    候选到达顺序打乱不影响选择结果；本地与远端候选的 priority/foundation 支持策略钩子覆盖。
+  - 错误码：无可检查候选且对端结束 `UV_ENOENT`；候选全部失败且对端结束 `UV_ETIMEDOUT`；
+    存在可用中继但被 `allow_relay=false` 禁用且无直连成功 `UV_EHOSTUNREACH`；取消 `UV_ECANCELED`。
+- 测试：新增 `tests/unit/transport/ice_trickle_policy_test.cc`（8 个用例），全量 **732 tests, 0 failed**。
+
 ## 3.68.0
 
 ### 统一传输底座 P0（第三步）：统一流适配 + 能力协商

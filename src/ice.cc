@@ -21,6 +21,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -318,9 +319,40 @@ struct Pair {
   Candidate local;
   Candidate remote;
   std::uint64_t priority = 0;
+  double score = 0.0;
+  bool relay = false;
 };
 
+double CandidateTypeCost(CandidateType type) noexcept {
+  switch (type) {
+    case CandidateType::kHost: return 0.0;
+    case CandidateType::kServerReflexive: return 1.0;
+    case CandidateType::kPeerReflexive: return 2.0;
+    case CandidateType::kRelay: return 10.0;
+  }
+  return 10.0;
+}
+
 }  // namespace
+
+bool IsRelayPair(const Candidate& local, const Candidate& remote) noexcept {
+  return local.type == CandidateType::kRelay || remote.type == CandidateType::kRelay;
+}
+
+double PairScore(const SelectionPolicy& policy, const Candidate& local,
+                 const Candidate& remote) noexcept {
+  double score =
+      (CandidateTypeCost(local.type) + CandidateTypeCost(remote.type)) * policy.cost_weight;
+  if (policy.quality) {
+    const PathQuality quality = policy.quality(local, remote);
+    if (quality.known) {
+      const double rtt = quality.rtt_ms > 0.0 ? quality.rtt_ms : 0.0;
+      const double loss = std::clamp(quality.loss_rate, 0.0, 1.0);
+      score += rtt * policy.rtt_weight + loss * 1000.0 * policy.loss_weight;
+    }
+  }
+  return score;
+}
 
 const char* ToString(CandidateType type) noexcept {
   switch (type) {
@@ -464,6 +496,11 @@ struct Agent::Impl : std::enable_shared_from_this<Impl> {
   /// RFC 8445 §6.1.4：判死的对不再重试，否则一次 Connect 会在同一条死路上耗光预算。
   std::map<std::string, int> pair_failures;
 
+  /// Trickle：远端候选增量通知与"对端候选已结束"标记。
+  Event remote_event;
+  bool remote_complete = false;
+  bool local_complete_signaled = false;
+
   int Start();
   void OnDatagram(int status, const Endpoint& from, std::string_view data);
   void HandleStun(const Endpoint& from, std::string_view data);
@@ -477,6 +514,14 @@ struct Agent::Impl : std::enable_shared_from_this<Impl> {
 
   Candidate LocalCandidateFor(const Endpoint& peer) const;
   void EnsureRemoteCandidate(const Endpoint& from, std::uint32_t priority);
+  std::uint32_t SelectionPriority(CandidateType type, std::uint32_t local_preference,
+                                  std::uint32_t component,
+                                  std::uint32_t fallback) const;
+  std::string SelectionFoundation(const Candidate& candidate,
+                                  std::string fallback) const;
+  void AnnounceLocalCandidate(const Candidate& candidate);
+  void NotifyRemoteUpdate();
+  bool HasRelayPairForPolicy() const;
   std::vector<Pair> BuildPairs() const;
   SelectedPair Select(const Pair& pair);
   void Disconnect();
@@ -726,6 +771,48 @@ void Agent::Impl::EnsureRemoteCandidate(const Endpoint& from, std::uint32_t prio
   candidate.foundation = Foundation(candidate);
   remote.push_back(candidate);
   ++stats.peer_reflexive;
+  NotifyRemoteUpdate();
+}
+
+std::uint32_t Agent::Impl::SelectionPriority(CandidateType type, std::uint32_t local_preference,
+                                             std::uint32_t component,
+                                             std::uint32_t fallback) const {
+  if (options.selection.priority) {
+    const std::uint32_t custom = options.selection.priority(type, local_preference, component);
+    if (custom != 0) return custom;
+  }
+  return fallback;
+}
+
+std::string Agent::Impl::SelectionFoundation(const Candidate& candidate,
+                                             std::string fallback) const {
+  if (options.selection.foundation) {
+    std::string custom = options.selection.foundation(candidate);
+    if (!custom.empty()) return custom;
+  }
+  return fallback;
+}
+
+void Agent::Impl::AnnounceLocalCandidate(const Candidate& candidate) {
+  if (options.on_local_candidate) {
+    options.on_local_candidate(candidate);
+  }
+}
+
+void Agent::Impl::NotifyRemoteUpdate() { remote_event.Set(); }
+
+bool Agent::Impl::HasRelayPairForPolicy() const {
+  for (const Candidate& l : local) {
+    if (l.type == CandidateType::kRelay && (relay == nullptr || !relay_data)) {
+      continue;
+    }
+    for (const Candidate& r : remote) {
+      if (l.address.family() != r.address.family()) continue;
+      if (l.component != r.component) continue;
+      if (IsRelayPair(l, r)) return true;
+    }
+  }
+  return false;
 }
 
 std::vector<Pair> Agent::Impl::BuildPairs() const {
@@ -744,15 +831,32 @@ std::vector<Pair> Agent::Impl::BuildPairs() const {
       if (l.component != r.component) {
         continue;
       }
+      const bool relay_pair = IsRelayPair(l, r);
+      if (relay_pair && !options.selection.allow_relay) {
+        continue;
+      }
       Pair pair;
       pair.local = l;
       pair.remote = r;
       pair.priority = PairPriority(role, l.priority, r.priority);
+      pair.score = PairScore(options.selection, l, r);
+      pair.relay = relay_pair;
       pairs.push_back(std::move(pair));
     }
   }
-  std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) {
-    return a.priority > b.priority;
+  const SelectionPolicy& policy = options.selection;
+  std::sort(pairs.begin(), pairs.end(), [&policy](const Pair& a, const Pair& b) {
+    if (policy.prefer_direct && policy.relay_fallback && a.relay != b.relay) {
+      return !a.relay;
+    }
+    if (a.score != b.score) return a.score < b.score;
+    if (a.priority != b.priority) return a.priority > b.priority;
+    if (a.local.foundation != b.local.foundation) return a.local.foundation < b.local.foundation;
+    if (a.remote.foundation != b.remote.foundation) return a.remote.foundation < b.remote.foundation;
+    const std::string la = a.local.address.ToString();
+    const std::string lb = b.local.address.ToString();
+    if (la != lb) return la < lb;
+    return a.remote.address.ToString() < b.remote.address.ToString();
   });
   return pairs;
 }
@@ -802,6 +906,7 @@ void Agent::Impl::Close() {
   pending.clear();
   nominated->Close();
   incoming->Close();
+  remote_event.Set();
 }
 
 stun::Message Agent::Impl::BuildCheck(const Candidate& local_candidate, bool use_candidate) const {
@@ -886,10 +991,9 @@ Task<Result<stun::Message>> Agent::Impl::DoTransaction(std::shared_ptr<Impl> imp
 
 Task<Result<SelectedPair>> Agent::Impl::ConnectControlling(std::shared_ptr<Impl> impl,
                                                           CancelToken token) {
-  std::vector<Pair> pairs = impl->BuildPairs();
-  if (pairs.empty()) {
-    co_return Error(UV_ENOENT);
-  }
+  // 本次 Connect 已经尝试过的对（key = 本地 foundation + "|" + 对端 foundation）。
+  // Trickle 会在检查过程中不断把新候选并入 pairs，attempted 保证每条对只打一轮。
+  std::set<std::string> attempted;
 
   // Two pacing limits, both needed: `ta` spaces two adjacent checks, the rate cap
   // bounds a whole sweep. A list of a hundred pairs would otherwise be a burst.
@@ -901,20 +1005,76 @@ Task<Result<SelectedPair>> Agent::Impl::ConnectControlling(std::shared_ptr<Impl>
     }
   }
 
-  for (const Pair& pair : pairs) {
+  for (;;) {
     if (token.cancelled()) {
       co_return Error(UV_ECANCELED);
     }
-    // A pair that already failed `max_pair_failures` sweeps is dead: retrying it in
-    // every Connect() only spends the budget that a live pair needs.
-    const std::string key = pair.local.foundation + "|" + pair.remote.foundation;
-    if (impl->options.max_pair_failures > 0) {
-      const auto seen = impl->pair_failures.find(key);
-      if (seen != impl->pair_failures.end() &&
-          seen->second >= impl->options.max_pair_failures) {
-        continue;
-      }
+    if (impl->closed) {
+      co_return Error(UV_EBADF);
     }
+
+    std::vector<Pair> pairs = impl->BuildPairs();
+    const Pair* next = nullptr;
+    std::string next_key;
+    for (const Pair& candidate : pairs) {
+      const std::string key =
+          candidate.local.foundation + "|" + candidate.remote.foundation;
+      if (attempted.count(key) != 0) continue;
+      // A pair that already failed `max_pair_failures` sweeps is dead: retrying it in
+      // every Connect() only spends the budget that a live pair needs.
+      if (impl->options.max_pair_failures > 0) {
+        const auto seen = impl->pair_failures.find(key);
+        if (seen != impl->pair_failures.end() &&
+            seen->second >= impl->options.max_pair_failures) {
+          continue;
+        }
+      }
+      next = &candidate;
+      next_key = key;
+      break;
+    }
+
+    if (next == nullptr) {
+      const bool policy_blocked_relay =
+          !impl->options.selection.allow_relay && impl->HasRelayPairForPolicy();
+      if (pairs.empty()) {
+        // Trickle: 远端候选还没到齐时，Controlling 等待增量通知，而不是立刻报空表。
+        if (impl->options.trickle && !impl->remote_complete) {
+          impl->remote_event.Reset();
+          if (!impl->remote_complete) {
+            auto waited = co_await impl->remote_event.Wait(token);
+            if (!waited) {
+              if (token.cancelled()) co_return Error(UV_ECANCELED);
+              if (impl->closed) co_return Error(UV_EBADF);
+              co_return Error(waited.error());
+            }
+            continue;
+          }
+        }
+        if (policy_blocked_relay) co_return Error(UV_EHOSTUNREACH);
+        co_return Error(UV_ENOENT);
+      }
+      if (impl->options.trickle && !impl->remote_complete) {
+        impl->remote_event.Reset();
+        if (!impl->remote_complete) {
+          auto waited = co_await impl->remote_event.Wait(token);
+          if (!waited) {
+            if (token.cancelled()) co_return Error(UV_ECANCELED);
+            if (impl->closed) co_return Error(UV_EBADF);
+            co_return Error(waited.error());
+          }
+          continue;
+        }
+      }
+      if (policy_blocked_relay) co_return Error(UV_EHOSTUNREACH);
+      co_return Error(UV_ETIMEDOUT);
+    }
+
+    // Copy the pair: a Trickle update can rebuild the vector while we are parked in
+    // a transaction, and the check must keep using the pair it started with.
+    const Pair pair = *next;
+    const std::string key = next_key;
+    attempted.insert(key);
 
     // Ta pacing: a candidate list must not turn into a burst that a NAT reads as
     // an attack (RFC 8445 §6.1.4).
@@ -1017,8 +1177,6 @@ Task<Result<SelectedPair>> Agent::Impl::ConnectControlling(std::shared_ptr<Impl>
 #endif
     co_return chosen;
   }
-
-  co_return Error(UV_ETIMEDOUT);
 }
 
 Task<Result<SelectedPair>> Agent::Impl::ConnectControlled(std::shared_ptr<Impl> impl,
@@ -1156,6 +1314,9 @@ Result<void> Agent::Restart() {
 
   // 5. 失败计数清零：对端可能换了地址，判死的对要重新给一次机会。
   impl_->pair_failures.clear();
+  impl_->remote_complete = false;
+  impl_->local_complete_signaled = false;
+  impl_->remote_event.Reset();
 
   // 对端候选**保留**：restart 换的是我们这一侧的凭证与端口，对端的地址没有变。
   const auto gathered = GatherHostCandidates();
@@ -1222,10 +1383,14 @@ Result<std::size_t> Agent::GatherHostCandidates() {
     candidate.component = 1;
     // Local preference: higher for the interfaces earlier in the OS list, which is
     // the only ordering hint the platform gives without a full route lookup.
-    candidate.priority =
-        CandidatePriority(CandidateType::kHost, 65535u - std::min(ordinal, 4095u));
-    candidate.foundation = Foundation(candidate);
+    const std::uint32_t local_preference = 65535u - std::min(ordinal, 4095u);
+    candidate.priority = impl_->SelectionPriority(
+        CandidateType::kHost, local_preference, candidate.component,
+        CandidatePriority(CandidateType::kHost, local_preference, candidate.component));
+    candidate.foundation =
+        impl_->SelectionFoundation(candidate, Foundation(candidate));
     impl_->local.push_back(std::move(candidate));
+    impl_->AnnounceLocalCandidate(impl_->local.back());
     ++added;
     ++ordinal;
   }
@@ -1280,12 +1445,14 @@ Task<Result<std::size_t>> Agent::Impl::GatherReflexiveCandidates(std::shared_ptr
     candidate.base = local.address;
     candidate.related = local.address;
     candidate.component = 1;
-    candidate.priority = CandidatePriority(CandidateType::kServerReflexive,
-                                           65535u - std::min<std::uint32_t>(
-                                                        static_cast<std::uint32_t>(
-                                                            impl->local.size()),
-                                                        4095u));
-    candidate.foundation = Foundation(candidate);
+    const std::uint32_t local_preference =
+        65535u - std::min<std::uint32_t>(
+                      static_cast<std::uint32_t>(impl->local.size()), 4095u);
+    candidate.priority = impl->SelectionPriority(
+        CandidateType::kServerReflexive, local_preference, candidate.component,
+        CandidatePriority(CandidateType::kServerReflexive, local_preference,
+                          candidate.component));
+    candidate.foundation = impl->SelectionFoundation(candidate, Foundation(candidate));
 
     bool duplicate = false;
     for (const Candidate& existing : impl->local) {
@@ -1298,6 +1465,7 @@ Task<Result<std::size_t>> Agent::Impl::GatherReflexiveCandidates(std::shared_ptr
       continue;
     }
     impl->local.push_back(std::move(candidate));
+    impl->AnnounceLocalCandidate(impl->local.back());
     ++added;
   }
   co_return added;
@@ -1326,12 +1494,14 @@ Task<Result<Candidate>> Agent::GatherRelay(RelayAllocator& allocator, CancelToke
   if (candidate->component == 0) {
     candidate->component = 1;
   }
-  if (candidate->priority == 0) {
-    candidate->priority = CandidatePriority(CandidateType::kRelay, 0, candidate->component);
-  }
-  if (candidate->foundation.empty()) {
-    candidate->foundation = Foundation(*candidate);
-  }
+  candidate->priority = impl->SelectionPriority(
+      CandidateType::kRelay, 0, candidate->component,
+      candidate->priority != 0
+          ? candidate->priority
+          : CandidatePriority(CandidateType::kRelay, 0, candidate->component));
+  candidate->foundation = impl->SelectionFoundation(
+      *candidate, candidate->foundation.empty() ? Foundation(*candidate)
+                                                : candidate->foundation);
   for (const Candidate& existing : impl->local) {
     if (SameAddress(existing.address, candidate->address)) {
       co_return *candidate;  // 已经收过同一个中继地址
@@ -1339,6 +1509,7 @@ Task<Result<Candidate>> Agent::GatherRelay(RelayAllocator& allocator, CancelToke
   }
   Candidate stored = *candidate;
   impl->local.push_back(std::move(stored));
+  impl->AnnounceLocalCandidate(impl->local.back());
 
   // 数据面接线：从这里开始，凡"本地是 relay 候选"的对都走分配器自己的五元组。
   // 读取协程与 socket 的收包回调喂的是同一个分派函数，所以 STUN 应答、迟到应答、
@@ -1404,15 +1575,17 @@ Result<void> Agent::AddRemoteCandidate(Candidate candidate) {
   if (candidate.component == 0) {
     return Error(UV_EINVAL);
   }
+  const std::uint32_t local_preference =
+      65535u - std::min<std::uint32_t>(
+                    static_cast<std::uint32_t>(impl_->remote.size()), 4095u);
   if (candidate.priority == 0) {
-    candidate.priority =
-        CandidatePriority(candidate.type, 65535u - std::min<std::uint32_t>(
-                                                          static_cast<std::uint32_t>(
-                                                              impl_->remote.size()),
-                                                          4095u));
+    candidate.priority = impl_->SelectionPriority(
+        candidate.type, local_preference, candidate.component,
+        CandidatePriority(candidate.type, local_preference, candidate.component));
   }
   if (candidate.foundation.empty()) {
-    candidate.foundation = Foundation(candidate);
+    candidate.foundation =
+        impl_->SelectionFoundation(candidate, Foundation(candidate));
   }
   for (const Candidate& existing : impl_->remote) {
     if (SameAddress(existing.address, candidate.address)) {
@@ -1420,6 +1593,7 @@ Result<void> Agent::AddRemoteCandidate(Candidate candidate) {
     }
   }
   impl_->remote.push_back(std::move(candidate));
+  impl_->NotifyRemoteUpdate();
   return Result<void>{};
 }
 
@@ -1429,9 +1603,39 @@ void Agent::SetRemoteCandidates(std::vector<Candidate> candidates) {
     auto added = AddRemoteCandidate(std::move(candidate));
     (void)added;
   }
+  impl_->NotifyRemoteUpdate();
 }
 
 const std::vector<Candidate>& Agent::remote_candidates() const noexcept { return impl_->remote; }
+
+std::vector<CandidatePair> Agent::candidate_pairs() const {
+  std::vector<CandidatePair> out;
+  for (const Pair& pair : impl_->BuildPairs()) {
+    CandidatePair view;
+    view.local = pair.local;
+    view.remote = pair.remote;
+    view.priority = pair.priority;
+    view.score = pair.score;
+    view.relay = pair.relay;
+    out.push_back(std::move(view));
+  }
+  return out;
+}
+
+void Agent::SignalEndOfLocalCandidates() {
+  if (impl_->closed || impl_->local_complete_signaled) return;
+  impl_->local_complete_signaled = true;
+  if (impl_->options.on_local_candidates_complete) {
+    impl_->options.on_local_candidates_complete();
+  }
+}
+
+void Agent::SignalEndOfRemoteCandidates() {
+  impl_->remote_complete = true;
+  impl_->NotifyRemoteUpdate();
+}
+
+bool Agent::remote_candidates_complete() const noexcept { return impl_->remote_complete; }
 
 Task<Result<SelectedPair>> Agent::Impl::Connect(std::shared_ptr<Impl> impl, CancelToken token) {
   if (impl->closed) {
@@ -1440,7 +1644,7 @@ Task<Result<SelectedPair>> Agent::Impl::Connect(std::shared_ptr<Impl> impl, Canc
   if (impl->options.remote_ufrag.empty() || impl->options.remote_password.empty()) {
     co_return Error(UV_EINVAL);
   }
-  if (impl->remote.empty()) {
+  if (impl->remote.empty() && !impl->options.trickle) {
     co_return Error(UV_ENOENT);
   }
   if (impl->role == Role::kControlling) {
