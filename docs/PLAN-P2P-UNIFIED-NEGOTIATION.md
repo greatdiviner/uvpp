@@ -1,8 +1,9 @@
 # 统一 P2P 打洞建连与多传输协商规划（v4.06–v4.10）
 
-> 状态：**v4.06–v4.07 已落地**（v4.06：UVNP v1 消息层/能力交集/确定性选型/信令竞速；v4.07：
-> 单 UDP 主套接字、UVNP v2 公共头与 proto 子集、Binder/Probe/PMTU、PathSet 排名与冷却；默认
-> 构型 810 tests 全绿）；v4.08–v4.10 规划中，已并入最新「PCDN-P2P 单 UDP 主套接字 + Protobuf
+> 状态：**v4.06–v4.08 已落地**（v4.06：UVNP v1 消息层/能力交集/确定性选型/信令竞速；v4.07：
+> 单 UDP 主套接字、UVNP v2 公共头与 proto 子集、Binder/Probe/PMTU、PathSet 排名与冷却；v4.08：
+> X25519+HKDF 密钥调度、Protobuf 信令分片、KCP 数据面与内置可选 FEC；默认构型 820 tests 全绿）；
+> v4.09–v4.10 规划中，已并入最新「PCDN-P2P 单 UDP 主套接字 + Protobuf
 > 载荷 + 统一报文格式」完整方案（见 §2.3）。排期 **v4.06–v4.10**，接在 KCP conv/迁移计划
 > （v4.03–v4.05）之后。
 > 目标：在统一打洞建连协议（下称 **UVNP**，uvpp Negotiation Protocol）之上，同时支持
@@ -285,8 +286,9 @@ v1。未知版本/未知 critical 字段/未知 msg_type 一律拒绝或丢弃�
   QUIC 拥塞控制判断。`KCP 密文+FEC` 只在 KCP 会话内启用；密文认证失败的分片在进入 KCP/FEC
   解码前丢弃。
 - QUIC 不默认附加底层 FEC；若业务需要冗余纠错，放在 QUIC 上层应用层实现。
-- KCP、QUIC 收包走主 UDP 入口回调分发，发包回调统一 `sendto`；`UVPP_KCP_FEC` 默认 OFF，
-  未启用该编译开关的构建拒绝该模式并回退 `KCP 密文`。
+- KCP、QUIC 收包走主 UDP 入口回调分发，发包回调统一 `sendto`；`UVPP_KCP_FEC` 编译默认 ON
+  （运行时由 `P2pKcpFecOptions.enabled` opt-in），未启用该编译开关的构建拒绝该模式并回退
+  `KCP 密文`。
 
 ### 2.3.6 架构取舍、扩展与可观测性
 
@@ -653,7 +655,9 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 - `UVPP_P2P_MULTI_SOCKET`（预留，v4.10+，默认 OFF）：高隔离/多网卡场景可选独立数据 socket；
 - `UVPP_P2P_QUIC`（默认 OFF，依赖 `UVPP_QUIC`）：QUIC 密文数据面适配器（初始默认模式）；
 - `UVPP_P2P_TCP`（默认 ON，依赖 `UVPP_TLS`）：可选公网直连 TCP/TLS 快速路径（打洞前）；
-- `UVPP_KCP_FEC`（默认 OFF，随 KCP 内置可选 FEC 启用）：`KCP 密文 + FEC` 模式；由 KCP 内置 FEC 提供，不依赖 uvpp 独立应用层 `fec::` 模块；
+- `UVPP_P2P_CRYPTO`（默认 ON，需 `UVPP_TLS || UVPP_FILTER_CRYPTO`）：X25519+HKDF-SHA256 密钥调度与 AES-256-GCM KCP provider；
+- `UVPP_P2P_KCP`（默认 ON，依赖 `UVPP_P2P_UDP`/`UVPP_KCP`/`UVPP_KCP_CONV_MIGRATION`）：KCP 数据面接入 `UdpMainSocket`；
+- `UVPP_KCP_FEC`（编译默认 ON，运行时可关，随 KCP 内置可选 FEC 启用）：`KCP 密文 + FEC` 模式；由 KCP 数据面内置 XOR-FEC 提供，不依赖 uvpp 独立应用层 `fec::` 模块；
 - `UVPP_KCP_CONV_MIGRATION`（已有）：KCP 侧 conv/Tag/迁移；
 - `UVPP_P2P_RELAY`（默认 OFF）：中继候选与 TURN 回落。
 
@@ -707,7 +711,7 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
   开关语义按实际落地：`UVPP_P2P_PROTOBUF_WIRE=OFF` 时提供 Binder/Probe 与 v1 解码、不提供
   v2 编码入口（而非编码回退 v1），`UVPP_P2P_UDP=OFF` 同时裁剪 `p2p_udp.cc`/`p2p_path.cc`。
 
-### v4.08 — 密钥调度、Protobuf 协商闭环与 KCP 数据面统一接入
+### v4.08 — 密钥调度、Protobuf 协商闭环与 KCP 数据面统一接入（已落地）
 - 新增 `KcpAuthProvider` 的 X25519+HKDF-SHA256 适配器（或可插拔密码适配器接口）；
   transcript hash、角色方向密钥、`k_path/k_migrate/k_cookie/k_confirm` 派生；
 - P2P `Offer/Answer/Candidate/Select/Commit/Abort` 全部切到 Protobuf 载荷并走
@@ -721,6 +725,12 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 - 测试：双方密钥一致、篡改 Offer/Answer/候选/选型导致密钥不一致并关闭、PSK 错误失败、
   KCP AEAD/Tag 端到端收发与迁移、KCP 内置可选 FEC 的丢包恢复、篡改包不进入 FEC 解码器、
   旧 raw 兼容、Protobuf 信令分片/4KB 超限拒绝、候选列表经信令补全。
+- 落地结果：新增 `p2p_crypto`、`p2p_signaling_wire`、`p2p_kcp` 与 `KcpStream::AdoptDatagramTransport`/
+  `KcpSessionRegistry::ActivateNegotiated`；因 vendored ikcp 无原生 FEC 钩子，`KCP 密文 + FEC`
+  以 KCP 数据面内置 XOR-FEC 实现（每分片独立 AES-GCM、先认证后解码），不是 UDP 全局 FEC；
+  `UVPP_KCP_FEC` 编译默认 ON、运行时 opt-in。默认构型 820 tests / 0 failed（crypto 2、signaling 3、
+  KCP 5），插件全开 835、`UVPP_P2P_NEGOTIATION=OFF` 765、`UVPP_KCP_FEC=OFF` 820、无 OpenSSL
+  739 均 0 failed；21 个新增/修改对象在 Windows x64/macOS arm64/Android arm64 编译通过。
 
 ### v4.09 — QUIC/TCP 适配器、单 socket 回调、三模式自适应切换与迁移
 - `p2p_transport.h` 定义 `P2pDataTransport`；KCP/QUIC 适配器与可选公网直连 TCP/TLS

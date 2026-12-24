@@ -130,3 +130,25 @@ message Abort {
   bytes extra_tlvs = 12;
   uint32 version = 13;
 }
+
+
+// Inner signaling message carried (possibly fragmented) in a TYPE_SIGNALING_FIRST/
+// TYPE_SIGNALING_LAST body with flags=kUvnpFlagProtobuf. Single message <= 4096B;
+// larger payloads are split by the envelope below.
+message SignalingEnvelope {
+  uint32 message_id = 1;       // non-zero; unique per session while reassembling
+  uint32 fragment_index = 2;   // 0-based, < fragment_count
+  uint32 fragment_count = 3;   // 1..max_fragments (default 256)
+  bytes chunk = 4;             // opaque slice of the serialized SignalingMessage
+}
+
+message SignalingMessage {
+  uint32 kind = 1;             // 1=identity,2=token,3=candidate,4=schedule,5=resource_index,6=error,7=keepalive
+  uint64 session_id = 2;       // non-zero
+  string peer_id = 3;
+  string token = 4;
+  Candidate candidate = 5;     // present iff kind == 3
+  bytes extra_tlvs = 6;        // canonical TLV blob; critical TLVs rejected
+  bytes payload = 7;
+  string resource_id = 8;
+}

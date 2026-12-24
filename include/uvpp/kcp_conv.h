@@ -102,6 +102,12 @@ class UVPP_API KcpSessionRegistry final
   Result<void> Activate(std::uint32_t conv, std::string peer_id, std::uint32_t session_tag,
                         std::string session_token = {});
 
+  /// Activates a conv agreed out-of-band (e.g. UVNP P2P commit) without a KCP
+  /// handshake reservation. Rejects component or full-conv collisions with any
+  /// active/pending session; an identical active conv+peer is idempotent.
+  Result<void> ActivateNegotiated(std::uint32_t conv, std::string peer_id,
+                                  std::uint32_t session_tag, std::string session_token = {});
+
   /// Idempotent release: removes conv from active/pending sets and both 16-bit
   /// component sets so the tag/components can never be reused by the dead session.
   void ReleaseConv(std::uint32_t conv);

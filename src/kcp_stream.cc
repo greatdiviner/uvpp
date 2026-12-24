@@ -143,6 +143,8 @@ detail::HookRegistration HookCancel(std::vector<std::shared_ptr<detail::ParkNode
 struct KcpStream::Impl {
   Loop* loop = nullptr;
   std::shared_ptr<Udp> socket;
+  /// When set, datagrams are sent through this callback instead of |socket|.
+  KcpDatagramSendFn external_send;
   std::unique_ptr<KcpConn> conn;
   std::shared_ptr<Timer> timer;
   Endpoint peer;
@@ -209,7 +211,7 @@ struct KcpStream::Impl {
   void SendFin() {
     // `fin_received` must not gate this: the two directions are independent, and
     // a peer that half-closed first still needs our FIN to see its own EOF.
-    if (socket == nullptr || !peer_known) return;
+    if ((socket == nullptr && !external_send) || !peer_known) return;
     const std::string fin = MakeFin(conv);
     const int rc = SendDatagram(std::span<const std::uint8_t>(
         reinterpret_cast<const std::uint8_t*>(fin.data()), fin.size()));
@@ -220,11 +222,16 @@ struct KcpStream::Impl {
   }
 
   int SendDatagram(std::span<const std::uint8_t> datagram) {
-    if (closed || !peer_known || socket == nullptr) {
+    if (closed || !peer_known || (socket == nullptr && !external_send)) {
       return UV_ENOTCONN;
     }
-    const std::string_view view(reinterpret_cast<const char*>(datagram.data()), datagram.size());
-    const int rc = connected ? socket->Send(view) : socket->SendTo(peer, view);
+    int rc = 0;
+    if (external_send) {
+      rc = external_send(peer, datagram);
+    } else {
+      const std::string_view view(reinterpret_cast<const char*>(datagram.data()), datagram.size());
+      rc = connected ? socket->Send(view) : socket->SendTo(peer, view);
+    }
     if (rc < 0) return rc;
     last_activity = MonotonicNanos();
     return 0;
@@ -305,6 +312,7 @@ struct KcpStream::Impl {
       socket->Close();
       socket.reset();
     }
+    external_send = nullptr;
     WakeAll(close_waiters, 0);
     if (linger) {
       detail::DetachLoopChild(loop, linger.get());
@@ -342,6 +350,7 @@ struct KcpStream::Impl {
       socket->Close();
       socket.reset();
     }
+    external_send = nullptr;
     std::shared_ptr<KcpStream> self = std::move(keepalive);
     keepalive.reset();
     self.reset();
@@ -356,7 +365,8 @@ struct KcpStream::Impl {
     rx.clear();
     WakeReaders(UV_EOF);
     const bool queued = conn != nullptr && conn->Waitsnd() > 0;
-    if (queued && socket != nullptr && timer != nullptr && !conn->Stats().dead) {
+    if (queued && (socket != nullptr || external_send) && timer != nullptr &&
+        !conn->Stats().dead) {
       closing = true;
       linger_deadline = MonotonicNanos() + linger_max;
       // weak_from_this(), not shared_from_this(): Close() is noexcept and a
@@ -467,6 +477,32 @@ KcpStream::KcpStream(std::shared_ptr<Udp> socket, Endpoint peer, const KcpOption
   impl_->peer = std::move(peer);
   impl_->conv = conv;
   impl_->owns_socket = owns_socket;
+  impl_->peer_known = impl_->peer.valid();
+  impl_->last_activity = MonotonicNanos();
+
+  KcpOptions cfg = config;
+  cfg.conv = conv;
+  int error = 0;
+  impl_->conn = KcpConn::Create(cfg, &error);
+  if (!impl_->conn) return;
+  impl_->conn->SetStreamMode(cfg.stream_mode);
+  Impl* impl = impl_.get();
+  impl_->conn->SetOutput([impl](std::span<const std::uint8_t> datagram) {
+    return impl->SendKcpDatagram(datagram);
+  });
+}
+
+KcpStream::KcpStream(Loop* loop, Endpoint local, Endpoint peer, const KcpOptions& config,
+                     std::uint32_t conv, KcpDatagramSendFn send)
+    : impl_(new Impl) {
+  impl_->owner = this;
+  impl_->loop = loop;
+  impl_->external_send = std::move(send);
+  impl_->local = std::move(local);
+  impl_->peer = std::move(peer);
+  impl_->conv = conv;
+  impl_->owns_socket = false;
+  impl_->connected = false;
   impl_->peer_known = impl_->peer.valid();
   impl_->last_activity = MonotonicNanos();
 
@@ -687,6 +723,30 @@ std::shared_ptr<KcpStream> KcpStream::Adopt(std::shared_ptr<Udp> socket, const E
                              std::chrono::milliseconds(interval_ms), [impl]() { impl->Tick(); });
       rc < 0) {
     return nullptr;
+  }
+  stream->impl_->timer = std::move(timer);
+  return stream;
+}
+
+Result<std::shared_ptr<KcpStream>> KcpStream::AdoptDatagramTransport(
+    Loop* loop, Endpoint local, Endpoint peer, const KcpOptions& config,
+    std::uint32_t conv, KcpDatagramSendFn send) {
+  if (loop == nullptr || !local.valid() || !peer.valid() || conv == 0 || !send) {
+    return Error(UV_EINVAL);
+  }
+  std::shared_ptr<KcpStream> stream(
+      new KcpStream(loop, std::move(local), std::move(peer), config, conv, std::move(send)));
+  if (!stream->impl_->conn) return Error(UV_ENOMEM);
+  int error = 0;
+  auto timer = Timer::Create(loop, &error);
+  if (!timer) return Error(error);
+  Impl* impl = stream->impl_.get();
+  const std::uint64_t interval_ms = static_cast<std::uint64_t>(std::max(config.interval_ms, 10));
+  stream->impl_->tick_interval = std::chrono::milliseconds(interval_ms);
+  if (auto rc = timer->Start(std::chrono::milliseconds(interval_ms),
+                             std::chrono::milliseconds(interval_ms), [impl]() { impl->Tick(); });
+      rc < 0) {
+    return Error(rc);
   }
   stream->impl_->timer = std::move(timer);
   return stream;

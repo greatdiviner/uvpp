@@ -653,6 +653,9 @@ UVPP_TEST(p2p, unknown_flood_is_rate_limited_without_touching_legal_traffic) {
 }
 
 UVPP_TEST(p2p, cookie_guard_amplification_threshold_rotation) {
+  // CookieGuard issues HMAC-style SHA-256 cookies; without OpenSSL SHA-256 is
+  // unavailable, so the observable contract is an empty cookie and no verify.
+  if (!uvpp::hash::Available(uvpp::hash::Algorithm::kSha256)) return;
   uvpp::p2p::CookieGuardOptions options;
   options.secret = "unit-test-secret";
   options.window_nanos = 1000;

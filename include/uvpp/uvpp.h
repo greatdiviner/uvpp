@@ -98,6 +98,9 @@
 #include <uvpp/p2p_wire.h>
 #include <uvpp/p2p_udp.h>
 #include <uvpp/p2p_path.h>
+#include <uvpp/p2p_crypto.h>
+#include <uvpp/p2p_kcp.h>
+#include <uvpp/p2p_signaling_wire.h>
 #include <uvpp/signaling_transport.h>
 #include <uvpp/dns.h>
 #include <uvpp/dialer.h>

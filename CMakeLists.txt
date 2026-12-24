@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 4.7.0
+  VERSION 4.8.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -125,9 +125,15 @@ option(UVPP_P2P_UDP
 option(UVPP_P2P_PROTOBUF_WIRE
   "Enable UVNP v2 built-in proto3 wire codec and Protobuf negotiation payloads (no libprotobuf)"
   ON)
+option(UVPP_P2P_CRYPTO
+  "Enable P2P X25519+HKDF-SHA256 key schedule and AES-256-GCM KCP provider (needs OpenSSL Crypto via UVPP_TLS or UVPP_FILTER_CRYPTO)"
+  ON)
+option(UVPP_P2P_KCP
+  "Build the KCP data plane over UdpMainSocket (TYPE_KCP_PAYLOAD, migration/PlainTag support)"
+  ON)
 option(UVPP_KCP_FEC
-  "Enable KCP built-in optional FEC (lands with the KCP FEC adapter in v4.08; OFF until vendored ikcp exposes it)"
-  OFF)
+  "Enable the KCP built-in optional XOR-FEC layer (runtime opt-in per P2pKcpOptions::fec)"
+  ON)
 option(UVPP_P2P_RELAY
   "Enable P2P relay fallback policy hooks (TURN relay candidate support)"
   OFF)
@@ -575,29 +581,41 @@ endif()
 
 # Unified P2P negotiation (UVNP message layer, deterministic selection, signaling
 # transport race). The transport adapters are independently switchable: QUIC
-# requires UVPP_QUIC, TLS-TCP requires UVPP_TLS, and KCP FEC is rejected until
-# the vendored KCP exposes the built-in FEC interface (v4.08).
-if(UVPP_KCP_FEC)
-  message(FATAL_ERROR
-    "UVPP_KCP_FEC=ON needs KCP built-in FEC support, which the vendored ikcp does not expose yet; "
-    "keep UVPP_KCP_FEC=OFF until the v4.08 KCP FEC adapter lands")
-endif()
+# requires UVPP_QUIC, TLS-TCP requires UVPP_TLS, and KCP's built-in optional
+# FEC layer is compiled with UVPP_KCP_FEC (runtime opt-in per session).
 if(UVPP_P2P_NEGOTIATION)
   target_sources(uvpp PRIVATE src/p2p_negotiate.cc src/signaling_transport.cc src/p2p_wire.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_NEGOTIATION=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_NEGOTIATION=0)
 endif()
+set(_uvpp_p2p_crypto_available FALSE)
+if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_CRYPTO AND (UVPP_TLS OR UVPP_FILTER_CRYPTO))
+  set(_uvpp_p2p_crypto_available TRUE)
+  target_sources(uvpp PRIVATE src/p2p_crypto.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_CRYPTO=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_CRYPTO=0)
+endif()
 if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_PROTOBUF_WIRE)
+  target_sources(uvpp PRIVATE src/p2p_signaling_wire.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_PROTOBUF_WIRE=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_PROTOBUF_WIRE=0)
 endif()
+set(_uvpp_p2p_udp_available FALSE)
 if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_UDP)
+  set(_uvpp_p2p_udp_available TRUE)
   target_sources(uvpp PRIVATE src/p2p_udp.cc src/p2p_path.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_UDP=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_UDP=0)
+endif()
+if(_uvpp_p2p_udp_available AND UVPP_P2P_KCP AND UVPP_KCP AND UVPP_KCP_CONV_MIGRATION)
+  target_sources(uvpp PRIVATE src/p2p_kcp.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_KCP=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_KCP=0)
 endif()
 if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_QUIC AND UVPP_QUIC)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC=1)
@@ -609,7 +627,12 @@ if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_TCP AND UVPP_TLS)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_TCP=0)
 endif()
-target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP_FEC=0)
+if(_uvpp_p2p_udp_available AND UVPP_P2P_KCP AND UVPP_KCP AND UVPP_KCP_CONV_MIGRATION
+   AND UVPP_KCP_FEC)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP_FEC=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP_FEC=0)
+endif()
 if(UVPP_P2P_RELAY)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_RELAY=1)
 else()
@@ -1067,13 +1090,20 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_P2P_NEGOTIATION)
     target_sources(uvpp_tests PRIVATE tests/test_p2p_negotiate.cc tests/test_signaling_transport.cc)
     if(UVPP_P2P_PROTOBUF_WIRE)
-      target_sources(uvpp_tests PRIVATE tests/test_p2p_wire.cc)
+      target_sources(uvpp_tests PRIVATE tests/test_p2p_wire.cc tests/test_p2p_signaling_wire.cc)
     endif()
     if(UVPP_P2P_UDP)
       target_sources(uvpp_tests PRIVATE tests/test_p2p_path.cc)
       if(UVPP_P2P_PROTOBUF_WIRE)
         target_sources(uvpp_tests PRIVATE tests/test_p2p_udp.cc)
       endif()
+    endif()
+    if(_uvpp_p2p_crypto_available)
+      target_sources(uvpp_tests PRIVATE tests/test_p2p_crypto.cc)
+    endif()
+    if(_uvpp_p2p_udp_available AND UVPP_P2P_KCP AND UVPP_KCP AND UVPP_KCP_CONV_MIGRATION
+       AND _uvpp_p2p_crypto_available)
+      target_sources(uvpp_tests PRIVATE tests/test_p2p_kcp.cc)
     endif()
   endif()
   if(UVPP_HTTP)

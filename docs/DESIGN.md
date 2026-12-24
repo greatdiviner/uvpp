@@ -4798,6 +4798,70 @@ proto 与 v2 协商入口、公共头/Binder/Probe 仍可用；两种独立开�
 Android arm64 目标对象编译通过。`docs/PROTOBUF.md` + `docs/uvnp_v2.proto` 为冻结线格式契约，
 后续 v4.08 接入 X25519+HKDF-SHA256 密钥调度、KCP 数据面与完整 Protobuf 协商闭环。
 
+## 17.80 密钥调度、Protobuf 信令分片与 KCP 数据面统一接入（v4.08.0）
+
+**问题**：v4.07 已有单 UDP 主 socket、UVNP v2 公共头与路径探测，但协商结果还缺可验证的端到端
+密钥、信令服务还需要可演进且带硬上限的载荷格式，KCP 也还没有真正接入主 UDP 数据面与可选 FEC。
+v4.08 用 `p2p_crypto.h`、`p2p_signaling_wire.h`、`p2p_kcp.h` 三个头文件收口，并在 `KcpStream`
+上增加外部数据报适配口，不新增第三方依赖（密码学复用 OpenSSL Crypto）。
+
+**密钥调度与 AEAD 适配器（`p2p_crypto.h/.cc`）**：`GenerateP2pX25519KeyPair` 生成 32B 密钥对，
+`DeriveP2pX25519SharedSecret` 拒绝错误长度与全零低阶点；`EncodeUvnpTranscriptV2` 把 Offer/
+Answer/Candidate/Select/Commit 的规范字段（含 session_id/nonce/候选/选型/能力）确定性地编码为
+transcript。`DeriveP2pKeySchedule` 输入 transcript、本端私钥、对端公钥、可选 PSK 与 session_id：
+先做 X25519，再以 `SHA256(transcript)` 等为 salt/context 做 HKDF-SHA256，得到 `transcript_hash/
+confirm_key/confirm_tag/path_key/cookie_key/migrate_key` 以及角色方向密钥
+`initiator_to_responder`/`responder_to_initiator`（均 32B）。`VerifyP2pConfirmTag` 常量时间比较
+对端 confirm tag；`MakeP2pPathProbeAuth` 用 `path_key` 生成 16B 截断 HMAC 的 `k_path` 签名/校验
+回调。`P2pAeadAuthProvider` 实现 `KcpAuthProvider`：基密钥为 `k_migrate`，`DeriveKey` 对
+`session_token` 做 HKDF 派生（空 token 拒绝），`Seal` 输出 `nonce(12)||ciphertext||tag(16)`，
+`Open` 把 AAD 与密文一起验签，任何截断/篡改/错 token 返回 `UV_EACCES` 且不泄露明文。
+
+**信令 Protobuf 与有界分片（`p2p_signaling_wire.h/.cc`）**：`P2pSignalingKind` 定义七类消息
+（identity/token/candidate/schedule/resource_index/error/keepalive），`P2pSignalingMessage`
+序列化为 `SignalingMessage`（字段号：1 kind、2 session_id、3 peer_id、4 token、5 candidate、
+6 extra_tlvs、7 payload、8 resource_id）；候选复用 `NegotiateEnvelope` 的 Candidate 布局，
+`extra_tlvs` 继续走 v4.06 规范 TLV blob，critical 未知字段编解码两端 `UV_ENOTSUP`。单条信令
+整包硬上限 4096B；超过时 `FragmentP2pSignalingMessage` 用 `SignalingEnvelope{message_id,
+fragment_index, fragment_count, chunk}` 切片（默认 3500B chunk、最多 256 片、完整消息上限
+1MiB），每片仍走 UVNP v2 `kSignalingFirst/kSignalingLast` + Protobuf 公共头。重组器以
+`(session_id,message_id)` 为键，最多 64 个 pending，每消息累计字节受上限约束；乱序可收敛、
+重复片拒绝、fragment_count 变化或端点/flags 不一致 fail closed，完整消息解析成功后才交付。
+
+**KCP 统一数据面（`p2p_kcp.h/.cc` 与 `KcpStream::AdoptDatagramTransport`）**：`P2pKcpHub::Create`
+在 `UdpMainSocket` 上安装 `kKcpPayload` sink；回调拿到的是完整 UVNP 包，Hub 先 `ParseUvnpHeader`
+校验版本/类型/body 长度，再取 body 按 LE32 conv 查活跃会话并喂入 KCP。`Open` 校验 peer/认证
+参数/FEC 选项/conv 冲突，使用 UVNP commit 的 conv/peer_id/session_tag/token 和可插拔
+`KcpAuthProvider`；若传入 `P2pKcpOptions::registry`，先 `ActivateNegotiated` 校验完整 conv 与
+high/low 16 位组件不与任何 active/pending 会话冲突（同 conv+peer 幂等），再在流销毁时自动
+`ReleaseConv`。`KcpStream::AdoptDatagramTransport` 接受外部 `KcpDatagramSendFn`，跳过 socket
+绑定与 `connect`，所有 KCP 数据报经 Hub 封装为 `TYPE_KCP_PAYLOAD` 后由主 socket `sendto`，
+FIN/linger/Abort 与既有路径保持一致；`ConfigureMigration` 提供 AEAD 密文、显式 PlainTag 与
+旧 raw 兼容，迁移仍由认证信封 + 序列号窗口 + 2s 限流保护。发送/接收共享单一 UDP 端口与 NAT
+映射，不拆控制/数据 socket。
+
+**KCP 内置可选 FEC**：vendored ikcp 不提供 FEC 输出/恢复钩子，若把 FEC 做成 UDP 全局过滤层会
+干扰 QUIC/拥塞判断；因此把 XOR-FEC 放在 KCP 密文数据面层、仅由 `P2pKcpFecOptions.enabled`
+运行时开启。分片 body 为 24B 头（conv、`"UFEC"`、version、flags、group_id、shard_index、
+data_shards、parity_shards、sealed_len）+ 每分片独立 AES-256-GCM 密文，AAD 绑定 conv/group/
+shard/参数；明文数据分片为 `u16 len||payload||zero padding`，校验分片为 `u16 shard_size||
+XOR(padded data)`。首版只支持 `parity_shards=1`（其余 `UV_ENOTSUP`）、`data_shards` 2..8、
+`max_shard_bytes` 64..1400；解码器先 `Open` 认证，失败只计 `auth_failed`、不触碰 FEC 状态，
+随后按 group 收集并允许乱序恢复丢 1 数据分片；已投递 group 走 128 项窗口去重，pending 最多 64
+且按 group_id 老化，不同源端点分片不合并。Hub 发送端缓存加密后的 KCP 数据报，凑齐
+`data_shards` 或 flush 定时器（10ms 检查 `flush_interval`，默认 20ms）触发成组；组内仅 1 个
+数据报时直接发送 raw KCP body，避免无意义冗余。`UVPP_KCP_FEC` 默认 ON 且可编译关闭，关闭时
+启用 FEC 的 `Open`/`EncodeP2pKcpFecGroup` 返回 `UV_ENOTSUP`。
+
+**开关与验证**：新增 `UVPP_P2P_CRYPTO`（默认 ON，需 `UVPP_TLS || UVPP_FILTER_CRYPTO`，否则
+`UVPP_HAS_P2P_CRYPTO=0` 且不编译 `p2p_crypto.cc`）、`UVPP_P2P_KCP`（默认 ON，条件依赖
+`UVPP_P2P_NEGOTIATION && UVPP_P2P_UDP && UVPP_KCP && UVPP_KCP_CONV_MIGRATION`），
+`UVPP_KCP_FEC` 编译默认改为 ON、运行时 opt-in，宏 `UVPP_HAS_KCP_FEC` 按实际可用性 1/0。
+默认构型 820 tests / 0 failed（+10：crypto 2、signaling 3、KCP 5）；插件全开 835 / 0；
+`UVPP_P2P_NEGOTIATION=OFF` 765 / 0；`UVPP_KCP_FEC=OFF` 820 / 0；无 TLS/OpenSSL 739 / 0
+（CookieGuard 测试在 SHA-256 不可用时按前置条件跳过）；新增/修改的 4 个源码与 3 个测试共 21 个
+对象在 Windows x64/macOS arm64/Android arm64 目标对象编译通过（OpenSSL 头来自独立头目录）。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
@@ -4812,7 +4876,7 @@ Android arm64 目标对象编译通过。`docs/PROTOBUF.md` + `docs/uvnp_v2.prot
 | HTTP/2 | 二进制分帧 + 连接级流控 + HPACK 动态表，逐连接状态机（不是逐消息变换）。它要的是一个"多路复用传输"，与 `Stream` 的"一条流 = 一条连接"模型冲突；真要做得先有 §17.10.8 那套多路复用层 |
 | HTTP 路由 / 中间件 / cookie / 会话 | 应用策略，不是传输设施；进了库就变成"要么全用、要么绕过" |
 | WebSocket 的其它扩展（`permessage-deflate` 除外） | RSV 位的语义由扩展定义，每加一个就是一层新的状态机。只实现了 RFC 7692 这一个有广泛实现的扩展（§17.26）；其余扩展一律"RSV 置位即错误" |
-| 摘要算法自实现 / HKDF / BLAKE3 内置 | 内嵌一份自己的 SHA-2 或 BLAKE3 源码，等于把"密码学实现审计"变成库的义务：侧信道、长度扩展、secrets 处理都得自己兜。所以 v3.38 的 `hash::` 只做两件事：**内置 XXH64**（非密码学，8 KB 粒度的错误检测，不需要审计），**SHA-256 走已依赖的 OpenSSL**（`UVPP_HAS_CRYPTO`，与 TLS 是同一份实现）。BLAKE3 与 XXH3 同处理：`Available()` 返 false、`Create` 报 `UV_ENOTSUP`，要就链上游。HKDF 仍不做——它是密钥派生，属于 TLS/应用层，不是"校验"（§17.46） |
+| 摘要算法自实现 / HKDF / BLAKE3 内置 | 内嵌一份自己的 SHA-2 或 BLAKE3 源码，等于把"密码学实现审计"变成库的义务：侧信道、长度扩展、secrets 处理都得自己兜。所以 v3.38 的 `hash::` 只做两件事：**内置 XXH64**（非密码学，8 KB 粒度的错误检测，不需要审计），**SHA-256 走已依赖的 OpenSSL**（`UVPP_HAS_CRYPTO`，与 TLS 是同一份实现）。BLAKE3 与 XXH3 同处理：`Available()` 返 false、`Create` 报 `UV_ENOTSUP`，要就链上游。通用 `hash::` 仍不单独开放 HKDF；HKDF-SHA256 只在 v4.08 的 P2P 密钥调度适配器 `p2p_crypto` 内部使用（§17.80） |
 | TURN 分配（客户端或服务端） | 那是"租一个中继端口"：鉴权、分配生命周期、permission/channel 绑定、服务端的端口池与配额。对称 NAT 互打只能靠它，但它是一个独立的服务，不是一个传输装饰器。`stun::` 留了位置（`ice::` 的 `kRelay` 候选），要做时按 §17.32 的形状再加一个 `turn::` |
 | SDP / trickle-ICE 线上格式 / DTLS-SRTP | WebRTC 的栈。候选怎么交换是业务决定（WebSocket、KCP 信令、自己的调度中心都能用），一旦把 SDP 解析写进库，"某家浏览器的方言"就会变成库的兼容性负担 |
 | UPnP / IGD（SSDP + SOAP） | 不在 §17.33 一起做的原因不是「没用」，而是「形状不同」：它要组播发现设备、拉设备描述 XML、拼 SOAP 动作，是一套 HTTP 客户端 + 最小 XML 抽取器的组合。它能复用 `http::Client`，但成功率的现实值远低于 NAT-PMP/PCP（大量 CPE 实现残缺），定位是**加速项**而不是前提，排在 `ice::` 之后再评估 |

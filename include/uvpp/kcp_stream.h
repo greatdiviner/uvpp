@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -61,6 +62,12 @@ struct KcpNegotiatedDialOptions {
 
 class KcpConvNegotiator;
 class KcpSessionRegistry;
+
+/// Sends one already encoded KCP datagram to |peer| through a shared transport
+/// (for example p2p::UdpMainSocket's TYPE_KCP_PAYLOAD wrapper).  Returns 0 on
+/// success or a negative libuv error code.
+using KcpDatagramSendFn = std::function<int(const Endpoint& peer,
+                                           std::span<const std::uint8_t> datagram)>;
 
 /// One KCP session, exposed as an ordinary `Stream`.
 ///
@@ -122,6 +129,12 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
   /// session never closes it.
   static std::shared_ptr<KcpStream> Adopt(std::shared_ptr<Udp> socket, const Endpoint& peer,
                                           const KcpOptions& config, std::uint32_t conv = 0);
+  /// Adopts an external datagram transport owned by the caller (e.g. a shared
+  /// UdpMainSocket).  Owns no UDP handle; inbound datagrams are delivered with
+  /// Feed(), outbound ones go through |send|.  Starts the KCP tick timer.
+  static Result<std::shared_ptr<KcpStream>> AdoptDatagramTransport(
+      Loop* loop, Endpoint local, Endpoint peer, const KcpOptions& config,
+      std::uint32_t conv, KcpDatagramSendFn send);
 
   ~KcpStream() override;
 
@@ -217,6 +230,8 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
  private:
   KcpStream(std::shared_ptr<Udp> socket, Endpoint peer, const KcpOptions& config,
             std::uint32_t conv, bool owns_socket);
+  KcpStream(Loop* loop, Endpoint local, Endpoint peer, const KcpOptions& config,
+            std::uint32_t conv, KcpDatagramSendFn send);
   static Result<std::shared_ptr<KcpStream>> StartDialed(
       Loop* loop, std::shared_ptr<Udp> socket, const Endpoint& remote,
       const KcpOptions& config, std::uint32_t conv);

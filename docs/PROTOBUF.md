@@ -1,6 +1,7 @@
 # UVNP v2 线格式契约（内置 proto3 子集）
 
-本文件与 [`uvnp_v2.proto`](uvnp_v2.proto) 是 `src/p2p_wire.cc` 的冻结契约说明。uvpp 不依赖
+本文件与 [`uvnp_v2.proto`](uvnp_v2.proto) 是 `src/p2p_wire.cc` / `src/p2p_signaling_wire.cc`
+的冻结契约说明。uvpp 不依赖
 libprotobuf 或 protoc；实现只包含 proto3 wire 的受控子集：varint、fixed32/fixed64、
 length-delimited 与未知字段跳过。线类型 group（3/4）、字段号 0、越界/溢出 varint 一律拒绝。
 每个长度、嵌套、varint 与集合数量都有硬上限，超限返回 `UV_E2BIG`，畸形/截断返回 `UV_EINVAL`，
@@ -66,3 +67,27 @@ v4.06 的 `EncodeP2p*`/`DecodeP2pMessage`/`PeekP2pMessageType` 仍只处理 v1 T
 调用方与 9 个 `p2p_negotiate` 用例语义不变；v4.07 新入口 `EncodeUvnpNegotiationPacket`/
 `DecodeUvnpNegotiationPacket`/`PeekUvnpNegotiationType` 同时理解 v1/v2，v2 编码默认走
 `version=2` + Protobuf。`UVPP_P2P_PROTOBUF_WIRE=OFF` 时不提供 v2 编码器，解码保持 v1。
+
+
+## 6. 信令消息与分片（v4.08）
+
+信令通道（QUIC-TLS/TCP-TLS 竞速胜出的流）上承载 `SignalingMessage`，外层仍是 20B UVNP v2
+公共头，`type` 为 `kSignalingFirst=0x20` / `kSignalingLast=0x21`，`flags` 必须带
+`kUvnpFlagProtobuf`。单条信令推荐 ≤4096B，`kUvnpMaxSignalingBytes=4096` 为单包 body 硬上限；
+更大的消息用 `SignalingEnvelope` 分片：
+
+| 消息 | 字段 | 说明 |
+| --- | --- | --- |
+| `SignalingEnvelope` | `1 message_id` / `2 fragment_index` / `3 fragment_count` / `4 chunk` | `message_id != 0`，`fragment_index < fragment_count`，`chunk` 使整包 ≤4096B |
+| `SignalingMessage` | `1 kind` / `2 session_id` / `3 peer_id` / `4 token` / `5 candidate` / `6 extra_tlvs` / `7 payload` / `8 resource_id` | `kind` 1..7：identity/token/candidate/schedule/resource_index/error/keepalive；`session_id != 0`；`kind=candidate` 必须带 `candidate` |
+
+- 单条消息总长硬上限 `kP2pSignalingMaxMessageBytes=1MiB`，默认分片载荷 3500B，最多
+  `kP2pSignalingMaxFragments=256` 片；`peer_id`/`token`/`resource_id`/`payload` 各 ≤2048B，
+  `extra_tlvs` 仍走第 3 节规范 TLV blob，critical 未知字段编码/解码两端 `UV_ENOTSUP`。
+- 接收端 `P2pSignalingReassembler(max_message_bytes=1MiB, max_fragments=256, max_pending=64)`
+  按 `(session_id, message_id)` 有界重组：要求片元类型（First/单包/Last 与 flags）一致且
+  `fragment_count` 恒定，重复片元拒绝、乱序允许、越界/截断/未知关键字段 fail closed；不同
+  `(session_id, message_id)` 的 pending 数超限返回 `UV_E2BIG`，超出内存预算同样拒绝。
+- `kSignalingFirst + kSignalingLast` 可表示未分片的单包；只有 First 时等待 Last 追加，只有
+  Last 时要求已有 First 会话。重组成功后交付完整 `SignalingMessage` payload，不从信令通道
+  传输 PCDN 业务数据。

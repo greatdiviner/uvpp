@@ -236,6 +236,37 @@ Result<void> KcpSessionRegistry::Activate(std::uint32_t conv, std::string peer_i
   return Result<void>{};
 }
 
+Result<void> KcpSessionRegistry::ActivateNegotiated(std::uint32_t conv, std::string peer_id,
+                                                      std::uint32_t session_tag,
+                                                      std::string session_token) {
+  if (conv == 0 || peer_id.empty()) return Error(UV_EINVAL);
+  const auto hi = static_cast<std::uint16_t>(conv >> 16);
+  const auto lo = static_cast<std::uint16_t>(conv & 0xFFFF);
+  std::lock_guard<std::mutex> lock(mu_);
+  auto active = active_.find(conv);
+  if (active != active_.end()) {
+    if (active->second.peer_id == peer_id) return Result<void>{};
+    ++stats_.conflicts_peer;
+    return Error(UV_EADDRINUSE);
+  }
+  if (pending_conv_.find(conv) != pending_conv_.end() ||
+      active_high16_.find(hi) != active_high16_.end() ||
+      active_low16_.find(lo) != active_low16_.end() ||
+      pending_a_.find(hi) != pending_a_.end() ||
+      pending_low16_.find(lo) != pending_low16_.end()) {
+    ++stats_.conflicts_pending;
+    return Error(UV_EADDRINUSE);
+  }
+  active_conv_.insert(conv);
+  active_high16_.insert(hi);
+  active_low16_.insert(lo);
+  active_.emplace(conv, ActiveRecord{std::move(peer_id), session_tag, std::move(session_token)});
+  ++stats_.activated;
+  stats_.active_count = active_.size();
+  stats_.pending_count = pending_conv_.size() + pending_a_.size();
+  return Result<void>{};
+}
+
 void KcpSessionRegistry::ReleaseConv(std::uint32_t conv) {
   if (conv == 0) return;
   std::lock_guard<std::mutex> lock(mu_);

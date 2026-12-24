@@ -1,3 +1,60 @@
+## 4.8.0
+
+### 密钥调度、Protobuf 信令分片与 KCP 数据面统一接入（v4.08）
+
+- 新增 `include/uvpp/p2p_crypto.h` + `src/p2p_crypto.cc`（`UVPP_P2P_CRYPTO`，默认 ON，需要
+  `UVPP_TLS` 或 `UVPP_FILTER_CRYPTO` 提供 OpenSSL Crypto）：`GenerateP2pX25519KeyPair` /
+  `DeriveP2pX25519SharedSecret`（EVP X25519，拒绝错误长度与全零低阶点）、SHA-256 / HMAC-SHA256 /
+  HKDF-SHA256、`EncodeUvnpTranscriptV2`（Offer/Answer/Candidate/Select/Commit 规范 transcript）、
+  `DeriveP2pKeySchedule`（`transcript_hash/confirm_key/confirm_tag/path_key/cookie_key/
+  migrate_key/initiator_to_responder/responder_to_initiator`，支持可选 PSK 与 session_id 绑定）、
+  `VerifyP2pConfirmTag` 常量时间校验、`MakeP2pPathProbeAuth`（`k_path` HMAC 截断 16B）；新增
+  `P2pAeadAuthProvider : KcpAuthProvider`：`Create(k_migrate)` 后 `DeriveKey(session_token)` 走
+  HKDF-SHA256，空 token 拒绝；`Seal` 输出 `nonce(12)||ciphertext||tag(16)`，`Open` 校验 AAD
+  与 tag，篡改/截断 fail closed 返回 `UV_EACCES`。
+- 新增 `include/uvpp/p2p_signaling_wire.h` + `src/p2p_signaling_wire.cc`（`UVPP_P2P_PROTOBUF_WIRE`）：
+  `P2pSignalingKind` 覆盖 identity/token/candidate/schedule/resource_index/error/keepalive 七类；
+  `Encode/DecodeP2pSignalingMessage` 使用内置 proto3 wire（`SignalingMessage`，字段号冻结在
+  `docs/uvnp_v2.proto`），`extra_tlvs` 走规范 TLV blob 且 critical 未知字段 fail closed；
+  `EncodeP2pSignalingFragment` / `FragmentP2pSignalingMessage` 通过 `SignalingEnvelope{message_id,
+  fragment_index, fragment_count, chunk}` 自动分片，保证每个 UVNP v2 信令整包 ≤4096B；
+  `P2pSignalingReassembler` 按 `(session_id,message_id)` 有界重组（默认单消息 ≤1MiB、最多 256 片、
+  最多 64 个 pending，按序投递、乱序允许、重复片元拒绝、端点字段与 critical 字段 fail closed）。
+- 新增 `include/uvpp/p2p_kcp.h` + `src/p2p_kcp.cc`（`UVPP_P2P_KCP`，默认 ON，依赖
+  `UVPP_P2P_UDP`/`UVPP_KCP`/`UVPP_KCP_CONV_MIGRATION`）：`P2pKcpHub::Create(loop, UdpMainSocket)`
+  安装 `TYPE_KCP_PAYLOAD` sink，收包先校验 20B UVNP 头再取 body 按 conv 分派；`Open` 用 UVNP
+  commit 的 conv/peer_id/session_tag/token 建流（conv=0 随机分配、重复 conv `UV_EADDRINUSE`），
+  可选 `P2pKcpOptions::registry` 通过 `KcpSessionRegistry::ActivateNegotiated` 原子激活并校验
+  high/low 组件不冲突，流析构时释放；底层复用 `KcpStream::AdoptDatagramTransport` 外部数据报
+  发送回调，经主 socket 统一 `EncodeUvnpPacket(kKcpPayload)` 发出；接入 `ConfigureMigration`，
+  支持 KCP AEAD 密文、明文 Tag（需显式开启）与旧 raw 报文兼容，连接迁移沿用认证信封 + 序列号
+  窗口 + 限流。
+- KCP 内置可选 FEC（`UVPP_KCP_FEC` 默认 ON，运行时由 `P2pKcpFecOptions.enabled` opt-in）：因
+  vendored ikcp 无原生 FEC 接口，在 KCP 密文数据面层内置 XOR-FEC（`UFEC` 24B 头 + 每分片独立
+  AES-256-GCM 认证，AAD 绑定 conv/group/shard 参数；数据分片 `u16 len||payload||padding`，
+  校验分片 `shard_size||XOR`），仅支持 `parity_shards=1`、`data_shards` 2..8、`max_shard_bytes`
+  64..1400；解码器先认证再进入 FEC 状态，支持乱序与丢 1 分片恢复，已投递 group 去重、最多 64
+  pending、跨端点分片不合并；Hub 发送侧按 data_shards 或 10ms flush 定时成组，组内仅 1 个数据报
+  时直接发 raw KCP body；FEC 需要迁移密文认证 provider + 非空 token，否则 `UV_EACCES`；编译关闭
+  时 `Open`/`EncodeP2pKcpFecGroup` 返回 `UV_ENOTSUP`。分层上 FEC 只属于 KCP，不作为 UDP 全局
+  过滤器，也不默认叠加到 QUIC。
+- 扩展 `KcpStream`：新增 `KcpDatagramSendFn` 与 `KcpStream::AdoptDatagramTransport(loop, local,
+  peer, options, conv, send)`，可把 KCP 会话挂到外部数据报通道（不发 `connect`/UDP socket），
+  `SendDatagram` 优先走回调，FIN/linger/关闭路径同步适配；`KcpSessionRegistry::ActivateNegotiated`
+  支持 UVNP 等带外协商 conv 的激活与组件冲突检测。
+- CMake 版本升至 `4.8.0`：新增 `UVPP_P2P_CRYPTO`、`UVPP_P2P_KCP` 选项及 `UVPP_HAS_P2P_CRYPTO`/
+  `UVPP_HAS_P2P_KCP` 宏；`UVPP_KCP_FEC` 编译默认改为 ON、无需单独插件，宏 `UVPP_HAS_KCP_FEC`
+  按实际可用性为 1/0；`uvpp.h` 伞头接入三个新头；测试注册 `test_p2p_crypto.cc`（2 项）、
+  `test_p2p_signaling_wire.cc`（3 项）、`test_p2p_kcp.cc`（5 项），FEC 关闭与无 OpenSSL 构型
+  下自动裁剪/验证拒绝路径。
+- 文档：更新 `README.md`、`docs/DESIGN.md` §17.80、`docs/PLAN-P2P-UNIFIED-NEGOTIATION.md`
+  （v4.08 标记落地，下一步 v4.09）、`docs/PROTOBUF.md` §6 与 `docs/uvnp_v2.proto`
+  （`SignalingEnvelope`/`SignalingMessage` 冻结字段）。
+- 验证：默认构型 820 tests / 0 failed；插件全开构型 835 tests / 0 failed；
+  `UVPP_P2P_NEGOTIATION=OFF` 765 tests / 0 failed；`UVPP_KCP_FEC=OFF` 820 tests / 0 failed；
+  无 TLS/OpenSSL 构型 739 tests / 0 failed；新增/修改源码与测试共 21 个对象在 Windows x64
+  （Zig）、macOS arm64（Zig）、Android arm64（NDK）目标对象编译通过。
+
 ## 4.7.0
 
 ### 单 UDP 主套接字、UVNP v2 线格式与 PathSet/PMTU 探测（v4.07）
