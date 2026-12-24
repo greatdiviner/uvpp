@@ -252,12 +252,26 @@
   一元/通知/并发/未知方法、TCP 超时与显式取消传播、P2P mux 流回显与取消传播）；插件全开构型全量
   **764 tests, 0 failed**（98 组）；默认构型（插件全 OFF）**755 tests, 0 failed**（97 组）。
 
-### v3.74 — 跨场景观测、文档与加固收口
+### v3.74 — 跨场景观测、文档与加固收口（落地，已完成）
 
-- 指标按 `tag` 输出连接数、RTT、重传率、打洞成功率、pending 请求；
-  `deploy`/`probe` 示例覆盖三场景；更新 `README.md`/`DESIGN.md`/`THIRD_PARTY_NOTICES.md`。
-- 全构型矩阵回归：默认、`UVPP_DEPS_SHARED=ON`、`UVPP_BUILD_SHARED=ON`、QUIC、TLS、Zlib、全 OFF；
-  Linux/Android/macOS（基础库）/Windows 编译检查。
+- `metrics::Registry` 新增低基数标签注册 `AddLabeledCounter/AddLabeledGauge/AddLabeledHistogram`
+  与 `MetricMeta/MetricSample::labels`，`Reporter` 按 `(name, labels)` 独立差分。
+- 新增 `transport::ScenarioMetrics`（`UVPP_TRANSPORT_METRICS` 默认 ON，PUBLIC 宏
+  `UVPP_HAS_TRANSPORT_METRICS`）：固定 4 个 `ConnectionTag` 桶输出连接数（attempts/opened/active/
+  closed/failed/timeouts）、RTT 均值/直方图、重传率（retransmits/tx_packets）、打洞成功率
+  （succeeded/(succeeded+failed)）与 pending 请求；快照保留 transport kind 细分；可作 MetricSink
+  接在 `Router`/`Node`/`ConnectionManager`，`ice::AgentOptions::metric_sink` 输出带标签打洞事件，
+  `rpc::Options::metrics/tag/transport` 接入在途/活动请求，`Create({&registry})` 可导出到 Reporter。
+- 新增 `tests/unit/transport/observability_test.cc` 与 `examples/deploy_scenarios.cc`（同一进程
+  client↔server、p2p_peer、server↔server 三场景共享 Node/ConnectionManager 与 ScenarioMetrics，
+  打印按 tag 的连接/RTT/重传率/打洞成功率/pending 统计）。
+- 更新 `README.md`、`docs/DESIGN.md`、`THIRD_PARTY_NOTICES.md`（无新增第三方依赖）。
+- **验收（已完成）**：默认构型 **759 tests, 0 failed**（98 组）；四个 P2 插件全开构型
+  **769 tests, 0 failed**（99 组，含 RPC pending 用例）；`deploy_scenarios` exit 0 输出三 tag；
+  shared/shared、shared/static、static/shared、static/static 四种链接矩阵构建通过；插件全关且
+  `UVPP_TRANSPORT_METRICS=OFF` 构型构建通过；无 OpenSSL/zlib/msquic 构型与 `UVPP_QUIC=ON` 构型库构建通过；
+  Windows x64（Zig）、Android arm64（NDK）、macOS arm64（Zig）改动源文件对象编译通过；
+  同时补上 `src/coro_io.cc` 的 `UVPP_HAS_FS` 关闭守护。详见 CHANGELOG 3.74.0。
 
 ### 后续专项规划（独立文档、分波推进）
 
@@ -280,6 +294,7 @@
 | `UVPP_ACCESS_POLICY` | OFF | 接入限流/ACL/配额 | 现有 `throttle` |
 | `UVPP_DTLS` | OFF | P2P DTLS/PSK 可选插件 | OpenSSL（可选） |
 | `UVPP_TRANSFER_RANGE` | ON | 通用分片/范围请求抽象 | 无新增（复用 `piece`） |
+| `UVPP_TRANSPORT_METRICS` | ON | 按 tag 三场景观测 `ScenarioMetrics` | 无新增 |
 | `UVPP_DISCOVERY` / `UVPP_TAP` / `UVPP_SIGNAL_CHANNEL` / `UVPP_RPC` | OFF | P2 插件（节点发现 / 流量镜像 / 信令通道 / 最小 RPC） | 无新增 |
 
 > 轻量构型示例：`-DUVPP_TRANSPORT_MANAGER=OFF -DUVPP_TRANSPORT_NEGOTIATE=OFF -DUVPP_ICE_TRICKLE=OFF -DUVPP_TRANSFER_RANGE=OFF`

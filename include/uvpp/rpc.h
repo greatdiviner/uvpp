@@ -34,6 +34,10 @@
 #include <uvpp/stream.h>
 #include <uvpp/task.h>
 
+#if defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
+#include <uvpp/transport/metrics.h>
+#endif
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -72,6 +76,12 @@ struct UVPP_API Options {
   std::size_t max_frame_bytes = kDefaultMaxFrameBytes;
   /// Server only: requests handled concurrently before new ones get UV_EAGAIN.
   std::size_t max_concurrent_requests = 1024;
+#if defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
+  /// 可选：把在途请求（Client）/ 活动请求（Server）计入带标签的 ScenarioMetrics。
+  std::shared_ptr<transport::ScenarioMetrics> metrics;
+  transport::ConnectionTag tag = transport::ConnectionTag::kClient;
+  transport::Kind transport = transport::Kind::kTcp;
+#endif
 };
 
 struct UVPP_API CallOptions {

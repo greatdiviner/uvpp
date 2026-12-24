@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.73.0
+  VERSION 3.74.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -142,6 +142,9 @@ option(UVPP_TRANSPORT_MULTIPATH
   "Build multi-path PathSet/PathStream evaluation and migration hints (v3.70)" ON)
 option(UVPP_TRANSPORT_POLICY
   "Build transport access/QoS/budget/security policy helpers (v3.71)" ON)
+option(UVPP_TRANSPORT_METRICS
+  "Build tag-aware transport observability (uvpp::transport::ScenarioMetrics); no dependencies"
+  ON)
 option(UVPP_TRANSFER_RANGE
   "Build generic transfer Range/PieceSource/PieceFetcher helpers (v3.72)" ON)
 option(UVPP_DISCOVERY
@@ -458,6 +461,13 @@ if(UVPP_TRANSPORT_MULTIPATH)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_MULTIPATH=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_MULTIPATH=0)
+endif()
+
+if(UVPP_TRANSPORT_METRICS)
+  target_sources(uvpp PRIVATE src/transport/metrics.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_METRICS=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_METRICS=0)
 endif()
 
 if(UVPP_TRANSPORT_POLICY)
@@ -955,6 +965,9 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_DISCOVERY OR UVPP_TAP OR UVPP_SIGNAL_CHANNEL OR UVPP_RPC)
     target_sources(uvpp_tests PRIVATE tests/unit/transport/plugins_test.cc)
   endif()
+  if(UVPP_TRANSPORT_METRICS)
+    target_sources(uvpp_tests PRIVATE tests/unit/transport/observability_test.cc)
+  endif()
   # Ticket 签名是 HMAC-SHA256（OpenSSL）。没有 crypto 的构型里 `HmacTicketSigner`
   # 根本不存在（而不是退化成一个假签名器），所以这几组用例在该构型下不编译 ——
   # 少了它们，也不会有"用一个 stub 测出来的通过"。
@@ -1036,6 +1049,9 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   endif()
   if(UVPP_TRANSFER_RANGE)
     list(APPEND _uvpp_examples transfer_sync)
+  endif()
+  if(UVPP_TRANSPORT_METRICS)
+    list(APPEND _uvpp_examples deploy_scenarios)
   endif()
   # 信令是一条独立产品线（signaling 下面还有 catalog/query/negotiate/ops），
   # 示例放在 HTTP 之外单独列：它不依赖 HTTP，只依赖信令本体。

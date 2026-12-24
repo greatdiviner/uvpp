@@ -25,6 +25,16 @@ std::uint64_t UnixNanos() noexcept {
       std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
 }
 
+std::string EntryKey(const std::string& name, const std::string& labels) {
+  if (labels.empty()) return name;
+  std::string key;
+  key.reserve(name.size() + 1 + labels.size());
+  key.append(name);
+  key.push_back('\x1f');
+  key.append(labels);
+  return key;
+}
+
 std::uint64_t HashName(const std::string& name) noexcept {
   std::uint64_t h = 1469598103934665603ULL;
   for (unsigned char c : name) {
@@ -52,52 +62,58 @@ struct Registry::Impl {
   std::vector<std::unique_ptr<Histogram>> histograms;
   CoreMetrics core;
 
-  Counter* RegisterCounter(const std::string& name, const std::string& description,
-                           CoreCategory category) {
+  Counter* RegisterCounter(const std::string& name, const std::string& labels,
+                           const std::string& description, CoreCategory category) {
     if (name.empty()) return nullptr;
     std::lock_guard<std::mutex> lock(mutex);
-    if (names.find(name) != names.end()) return nullptr;
+    const std::string key = EntryKey(name, labels);
+    if (names.find(key) != names.end()) return nullptr;
     auto owned = std::make_unique<Counter>();
     Counter* raw = owned.get();
     counters.push_back(std::move(owned));
     Entry entry;
     entry.meta.name = name;
+    entry.meta.labels = labels;
     entry.meta.description = description;
     entry.meta.kind = Kind::kCounter;
     entry.meta.category = category;
     entry.counter = raw;
     entries.push_back(std::move(entry));
-    names.emplace(name, entries.size() - 1);
+    names.emplace(key, entries.size() - 1);
     return raw;
   }
 
-  Gauge* RegisterGauge(const std::string& name, const std::string& description,
-                       CoreCategory category) {
+  Gauge* RegisterGauge(const std::string& name, const std::string& labels,
+                       const std::string& description, CoreCategory category) {
     if (name.empty()) return nullptr;
     std::lock_guard<std::mutex> lock(mutex);
-    if (names.find(name) != names.end()) return nullptr;
+    const std::string key = EntryKey(name, labels);
+    if (names.find(key) != names.end()) return nullptr;
     auto owned = std::make_unique<Gauge>();
     Gauge* raw = owned.get();
     gauges.push_back(std::move(owned));
     Entry entry;
     entry.meta.name = name;
+    entry.meta.labels = labels;
     entry.meta.description = description;
     entry.meta.kind = Kind::kGauge;
     entry.meta.category = category;
     entry.gauge = raw;
     entries.push_back(std::move(entry));
-    names.emplace(name, entries.size() - 1);
+    names.emplace(key, entries.size() - 1);
     return raw;
   }
 
-  Histogram* RegisterHistogram(const std::string& name, std::vector<double> bounds,
-                               const std::string& description, CoreCategory category) {
+  Histogram* RegisterHistogram(const std::string& name, const std::string& labels,
+                               std::vector<double> bounds, const std::string& description,
+                               CoreCategory category) {
     if (name.empty()) return nullptr;
     for (std::size_t i = 1; i < bounds.size(); ++i) {
       if (!(bounds[i] > bounds[i - 1])) return nullptr;
     }
     std::lock_guard<std::mutex> lock(mutex);
-    if (names.find(name) != names.end()) return nullptr;
+    const std::string key = EntryKey(name, labels);
+    if (names.find(key) != names.end()) return nullptr;
     auto owned = std::make_unique<Histogram>();
     Histogram* raw = owned.get();
 #if UVPP_HAS_METRICS
@@ -109,13 +125,14 @@ struct Registry::Impl {
     histograms.push_back(std::move(owned));
     Entry entry;
     entry.meta.name = name;
+    entry.meta.labels = labels;
     entry.meta.description = description;
     entry.meta.kind = Kind::kHistogram;
     entry.meta.category = category;
     entry.meta.bounds = std::move(bounds);
     entry.histogram = raw;
     entries.push_back(std::move(entry));
-    names.emplace(name, entries.size() - 1);
+    names.emplace(key, entries.size() - 1);
     return raw;
   }
 };
@@ -123,74 +140,66 @@ struct Registry::Impl {
 Registry::Registry() : impl_(std::make_unique<Impl>()) {
   auto& core = impl_->core;
   // 连接
-  core.connections_attempts = impl_->RegisterCounter("uvpp.connections.attempts", "连接尝试数",
-                                                     CoreCategory::kConnection);
-  core.connections_created = impl_->RegisterCounter("uvpp.connections.created", "新建连接数",
-                                                   CoreCategory::kConnection);
-  core.connections_active = impl_->RegisterGauge("uvpp.connections.active", "活跃连接数",
-                                                  CoreCategory::kConnection);
-  core.connections_closed = impl_->RegisterCounter("uvpp.connections.closed", "正常关闭连接数",
-                                                   CoreCategory::kConnection);
-  core.connections_failed = impl_->RegisterCounter("uvpp.connections.failed", "连接失败数",
-                                                   CoreCategory::kConnection);
-  core.connections_timeout = impl_->RegisterCounter("uvpp.connections.timeouts", "连接超时数",
-                                                    CoreCategory::kConnection);
+  core.connections_attempts = impl_->RegisterCounter("uvpp.connections.attempts", "", "连接尝试数", CoreCategory::kConnection);
+  core.connections_created = impl_->RegisterCounter("uvpp.connections.created", "", "新建连接数", CoreCategory::kConnection);
+  core.connections_active = impl_->RegisterGauge("uvpp.connections.active", "", "活跃连接数", CoreCategory::kConnection);
+  core.connections_closed = impl_->RegisterCounter("uvpp.connections.closed", "", "正常关闭连接数", CoreCategory::kConnection);
+  core.connections_failed = impl_->RegisterCounter("uvpp.connections.failed", "", "连接失败数", CoreCategory::kConnection);
+  core.connections_timeout = impl_->RegisterCounter("uvpp.connections.timeouts", "", "连接超时数", CoreCategory::kConnection);
   // 传输
-  core.transport_tx_bytes = impl_->RegisterCounter("uvpp.transport.tx_bytes", "发送字节数",
-                                                   CoreCategory::kTransport);
-  core.transport_rx_bytes = impl_->RegisterCounter("uvpp.transport.rx_bytes", "接收字节数",
-                                                   CoreCategory::kTransport);
-  core.transport_tx_packets = impl_->RegisterCounter("uvpp.transport.tx_packets", "发送包数",
-                                                     CoreCategory::kTransport);
-  core.transport_rx_packets = impl_->RegisterCounter("uvpp.transport.rx_packets", "接收包数",
-                                                     CoreCategory::kTransport);
-  core.transport_rtt_ms = impl_->RegisterHistogram("uvpp.transport.rtt_ms", {1, 5, 10, 20, 50, 100, 250, 500, 1000},
-                                                   "RTT（ms）", CoreCategory::kTransport);
-  core.transport_jitter_ms = impl_->RegisterHistogram("uvpp.transport.jitter_ms", {1, 5, 10, 20, 50, 100, 250},
-                                                      "jitter（ms）", CoreCategory::kTransport);
-  core.transport_retransmits = impl_->RegisterCounter("uvpp.transport.retransmits", "重传包数",
-                                                      CoreCategory::kTransport);
-  core.transport_packet_loss = impl_->RegisterCounter("uvpp.transport.packet_loss", "丢失包数",
-                                                      CoreCategory::kTransport);
-  core.transport_queue_depth = impl_->RegisterGauge("uvpp.transport.queue_depth", "发送/接收队列深度",
-                                                    CoreCategory::kTransport);
+  core.transport_tx_bytes = impl_->RegisterCounter("uvpp.transport.tx_bytes", "", "发送字节数", CoreCategory::kTransport);
+  core.transport_rx_bytes = impl_->RegisterCounter("uvpp.transport.rx_bytes", "", "接收字节数", CoreCategory::kTransport);
+  core.transport_tx_packets = impl_->RegisterCounter("uvpp.transport.tx_packets", "", "发送包数", CoreCategory::kTransport);
+  core.transport_rx_packets = impl_->RegisterCounter("uvpp.transport.rx_packets", "", "接收包数", CoreCategory::kTransport);
+  core.transport_rtt_ms = impl_->RegisterHistogram("uvpp.transport.rtt_ms", "", {1, 5, 10, 20, 50, 100, 250, 500, 1000}, "RTT（ms）", CoreCategory::kTransport);
+  core.transport_jitter_ms = impl_->RegisterHistogram("uvpp.transport.jitter_ms", "", {1, 5, 10, 20, 50, 100, 250}, "jitter（ms）", CoreCategory::kTransport);
+  core.transport_retransmits = impl_->RegisterCounter("uvpp.transport.retransmits", "", "重传包数", CoreCategory::kTransport);
+  core.transport_packet_loss = impl_->RegisterCounter("uvpp.transport.packet_loss", "", "丢失包数", CoreCategory::kTransport);
+  core.transport_queue_depth = impl_->RegisterGauge("uvpp.transport.queue_depth", "", "发送/接收队列深度", CoreCategory::kTransport);
   // 缓存
-  core.cache_hits = impl_->RegisterCounter("uvpp.cache.hits", "缓存命中次数",
-                                           CoreCategory::kCache);
-  core.cache_misses = impl_->RegisterCounter("uvpp.cache.misses", "缓存未命中次数",
-                                             CoreCategory::kCache);
-  core.cache_evictions = impl_->RegisterCounter("uvpp.cache.evictions", "缓存淘汰次数",
-                                                CoreCategory::kCache);
-  core.cache_resident_bytes = impl_->RegisterGauge("uvpp.cache.resident_bytes", "缓存驻留字节",
-                                                   CoreCategory::kCache);
+  core.cache_hits = impl_->RegisterCounter("uvpp.cache.hits", "", "缓存命中次数", CoreCategory::kCache);
+  core.cache_misses = impl_->RegisterCounter("uvpp.cache.misses", "", "缓存未命中次数", CoreCategory::kCache);
+  core.cache_evictions = impl_->RegisterCounter("uvpp.cache.evictions", "", "缓存淘汰次数", CoreCategory::kCache);
+  core.cache_resident_bytes = impl_->RegisterGauge("uvpp.cache.resident_bytes", "", "缓存驻留字节", CoreCategory::kCache);
   // 打洞
-  core.hole_punch_stun_requests = impl_->RegisterCounter("uvpp.hole_punch.stun_requests", "STUN/ICE 请求数",
-                                                         CoreCategory::kHolePunch);
-  core.hole_punch_pairs_succeeded = impl_->RegisterCounter("uvpp.hole_punch.pairs_succeeded", "候选对连通成功数",
-                                                           CoreCategory::kHolePunch);
-  core.hole_punch_pairs_failed = impl_->RegisterCounter("uvpp.hole_punch.pairs_failed", "候选对连通失败数",
-                                                        CoreCategory::kHolePunch);
-  core.hole_punch_check_ms = impl_->RegisterHistogram("uvpp.hole_punch.check_ms", {5, 10, 25, 50, 100, 250, 500, 1000},
-                                                      "连通性检查耗时（ms）", CoreCategory::kHolePunch);
-  core.hole_punch_relay_fallbacks = impl_->RegisterCounter("uvpp.hole_punch.relay_fallbacks", "relay 降级次数",
-                                                           CoreCategory::kHolePunch);
+  core.hole_punch_stun_requests = impl_->RegisterCounter("uvpp.hole_punch.stun_requests", "", "STUN/ICE 请求数", CoreCategory::kHolePunch);
+  core.hole_punch_pairs_succeeded = impl_->RegisterCounter("uvpp.hole_punch.pairs_succeeded", "", "候选对连通成功数", CoreCategory::kHolePunch);
+  core.hole_punch_pairs_failed = impl_->RegisterCounter("uvpp.hole_punch.pairs_failed", "", "候选对连通失败数", CoreCategory::kHolePunch);
+  core.hole_punch_check_ms = impl_->RegisterHistogram("uvpp.hole_punch.check_ms", "", {5, 10, 25, 50, 100, 250, 500, 1000}, "连通性检查耗时（ms）", CoreCategory::kHolePunch);
+  core.hole_punch_relay_fallbacks = impl_->RegisterCounter("uvpp.hole_punch.relay_fallbacks", "", "relay 降级次数", CoreCategory::kHolePunch);
 }
 
 Registry::~Registry() = default;
 
 Counter* Registry::AddCounter(const std::string& name, const std::string& description,
                               CoreCategory category) {
-  return impl_->RegisterCounter(name, description, category);
+  return impl_->RegisterCounter(name, "", description, category);
 }
 
 Gauge* Registry::AddGauge(const std::string& name, const std::string& description,
                           CoreCategory category) {
-  return impl_->RegisterGauge(name, description, category);
+  return impl_->RegisterGauge(name, "", description, category);
 }
 
 Histogram* Registry::AddHistogram(const std::string& name, std::vector<double> bounds,
                                   const std::string& description, CoreCategory category) {
-  return impl_->RegisterHistogram(name, std::move(bounds), description, category);
+  return impl_->RegisterHistogram(name, "", std::move(bounds), description, category);
+}
+
+Counter* Registry::AddLabeledCounter(const std::string& name, const std::string& labels,
+                                     const std::string& description, CoreCategory category) {
+  return impl_->RegisterCounter(name, labels, description, category);
+}
+
+Gauge* Registry::AddLabeledGauge(const std::string& name, const std::string& labels,
+                                 const std::string& description, CoreCategory category) {
+  return impl_->RegisterGauge(name, labels, description, category);
+}
+
+Histogram* Registry::AddLabeledHistogram(const std::string& name, const std::string& labels,
+                                         std::vector<double> bounds,
+                                         const std::string& description, CoreCategory category) {
+  return impl_->RegisterHistogram(name, labels, std::move(bounds), description, category);
 }
 
 const CoreMetrics& Registry::core() const noexcept { return impl_->core; }
@@ -462,18 +471,20 @@ ReportBatch Reporter::BuildBatch() {
   for (const auto& view : views) {
     MetricSample sample;
     sample.name = view.meta.name;
+    sample.labels = view.meta.labels;
     sample.kind = view.meta.kind;
     sample.category = view.meta.category;
     sample.sequence = batch.sequence;
     sample.is_delta = batch.delta && view.meta.kind != Kind::kGauge;
 
+    const std::string sample_key = EntryKey(sample.name, sample.labels);
     if (view.meta.kind == Kind::kCounter && view.counter != nullptr) {
       const std::uint64_t current = view.counter->value();
       if (batch.delta) {
-        const auto it = impl_->prev_counters.find(sample.name);
+        const auto it = impl_->prev_counters.find(sample_key);
         const std::uint64_t previous = it == impl_->prev_counters.end() ? 0 : it->second;
         sample.counter_value = current >= previous ? current - previous : current;
-        impl_->prev_counters[sample.name] = current;
+        impl_->prev_counters[sample_key] = current;
       } else {
         sample.counter_value = current;
       }
@@ -485,7 +496,7 @@ ReportBatch Reporter::BuildBatch() {
       const std::uint64_t current_count = view.histogram->count();
       const double current_sum = view.histogram->sum();
       if (batch.delta) {
-        const auto it = impl_->prev_hists.find(sample.name);
+        const auto it = impl_->prev_hists.find(sample_key);
         if (it == impl_->prev_hists.end()) {
           sample.histogram_buckets = current_buckets;
           sample.histogram_count = current_count;
@@ -508,7 +519,7 @@ ReportBatch Reporter::BuildBatch() {
         now.count = current_count;
         now.sum = current_sum;
         now.buckets = current_buckets;
-        impl_->prev_hists[sample.name] = std::move(now);
+        impl_->prev_hists[sample_key] = std::move(now);
       } else {
         sample.histogram_buckets = current_buckets;
         sample.histogram_count = current_count;

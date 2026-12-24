@@ -38,6 +38,8 @@ enum class CoreCategory : std::uint8_t {
 
 struct MetricMeta {
   std::string name;
+  /// 低基数标签串（如 `"tag=client"`）；未打标签的指标为空。
+  std::string labels;
   std::string description;
   Kind kind = Kind::kCounter;
   CoreCategory category = CoreCategory::kCustom;
@@ -208,6 +210,19 @@ class UVPP_API Registry {
                           const std::string& description = "",
                           CoreCategory category = CoreCategory::kCustom);
 
+  /// 带低基数标签的预注册；唯一键是 (name, labels)。同名不同标签可以并存，
+  /// 同一 (name, labels) 重复注册返回 nullptr。标签必须由固定枚举拼接，禁止租户名等高基数值。
+  Counter* AddLabeledCounter(const std::string& name, const std::string& labels,
+                             const std::string& description = "",
+                             CoreCategory category = CoreCategory::kCustom);
+  Gauge* AddLabeledGauge(const std::string& name, const std::string& labels,
+                         const std::string& description = "",
+                         CoreCategory category = CoreCategory::kCustom);
+  Histogram* AddLabeledHistogram(const std::string& name, const std::string& labels,
+                                 std::vector<double> bounds,
+                                 const std::string& description = "",
+                                 CoreCategory category = CoreCategory::kCustom);
+
   const CoreMetrics& core() const noexcept;
   std::vector<MetricMeta> metadata() const;
   std::size_t size() const;
@@ -251,6 +266,8 @@ class UVPP_API BridgeSink final : public MetricSink {
 /// 一次批量上报中的单个指标样本。根据 `kind` 读取对应字段。
 struct MetricSample {
   std::string name;
+  /// 低基数标签串；未打标签时为空，Reporter 差量账目按 (name, labels) 独立计算。
+  std::string labels;
   Kind kind = Kind::kCounter;
   CoreCategory category = CoreCategory::kCustom;
   bool is_delta = true;  ///< counter/histogram 为 true 表示本次差量；gauge 恒为当前值

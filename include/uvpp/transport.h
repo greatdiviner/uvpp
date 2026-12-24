@@ -28,6 +28,9 @@
 #include <uvpp/transport/qos_policy.h>
 #include <uvpp/transport/security_profile.h>
 #endif
+#if defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
+#include <uvpp/transport/metrics.h>
+#endif
 #if defined(UVPP_HAS_DISCOVERY) && UVPP_HAS_DISCOVERY
 #include <uvpp/discovery.h>
 #endif

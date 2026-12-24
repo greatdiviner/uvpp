@@ -1,3 +1,36 @@
+## 3.74.0
+
+### 跨场景观测、文档与加固收口
+
+- 指标框架补齐低基数标签维度：`MetricMeta`/`MetricSample` 新增 `labels`，`Registry` 新增
+  `AddLabeledCounter/AddLabeledGauge/AddLabeledHistogram`，唯一键为 `(name, labels)`；`Reporter`
+  的 counter/histogram 差量账目按 `(name, labels)` 独立计算，同名不同 tag 不再互相串味。
+- 新增 `include/uvpp/transport/metrics.h` + `src/transport/metrics.cc`（`UVPP_TRANSPORT_METRICS`
+  默认 ON，PUBLIC 宏 `UVPP_HAS_TRANSPORT_METRICS`）：`transport::ScenarioMetrics` 同时作为
+  `MetricSink` 与原子分桶读模型，按固定 4 个 `ConnectionTag`（unknown/client/p2p_peer/
+  server_to_server）输出连接尝试/打开/活跃/关闭/失败/超时、收发字节与包数、RTT 均值与直方图、
+  重传率（retransmits / tx_packets）、打洞请求/成功/失败/检查耗时/成功率/relay 降级、
+  pending 请求；快照同时保留 transport kind 细分。构造时可传 `metrics::Registry`，把同一批
+  指标注册为 `tag=...` 标签指标供 `Reporter` 导出；`PendingScope` RAII 管理在途请求计数。
+- `ConnectionManager` 的 `transport.connections.active` delta gauge 与连接事件、`Router` 的
+  dial/bytes 事件可直接把 `ScenarioMetrics` 当作 `options.sink`；`ice::AgentOptions::metric_sink`
+  在发射 CoreMetrics 的同时输出 `tag=p2p_peer,transport=p2p` 的带标签打洞事件；`rpc::Options`
+  的 `metrics/tag/transport` 让 Client 在途调用与 Server 活动请求接入 `PendingScope`/pending gauge。
+- 新增 `tests/unit/transport/observability_test.cc`（4 个默认用例 + RPC 开启时 1 个用例）：
+  标签注册/独立差量、ScenarioMetrics 直接 API 与 Registry 导出、Router/Manager/ICE 事件消费与
+  非负 active、ConnectionManager + MockStream 真实接线、RPC pending 请求全生命周期。
+- 新增 `examples/deploy_scenarios.cc`：同一进程内 client↔server、p2p_peer、server↔server 三场景
+  共用 Node/ConnectionManager 与 ScenarioMetrics，退出前按 tag 打印 active/opened/closed/failed、
+  RTT、重传率、打洞成功率、pending 与 sink mapped/unmapped 统计。
+- 修复：`src/coro_io.cc` 的 FS awaiter/文件辅助实现补上 `UVPP_HAS_FS` 条件编译守护，关闭 FS 时不再引用未声明的类型。
+- 验证：默认构型 759 tests / 0 failed（98 组）、四个 P2 插件全开构型 769 tests / 0 failed（99 组）；
+  shared/shared、shared/static、static/shared、static/static 四种链接矩阵构建通过；插件全关且
+  `UVPP_TRANSPORT_METRICS=OFF` 构型构建通过；无 OpenSSL/zlib/msquic 构型与 `UVPP_QUIC=ON`（msquic）
+  构型库构建通过；v3.74 改动源文件在 Windows x64（Zig）、Android arm64（NDK）、macOS arm64（Zig）
+  目标下对象编译通过；`examples/deploy_scenarios.cc` 运行 exit 0。
+- 文档：更新 `README.md`、`docs/DESIGN.md`、`docs/PLAN-UNIFIED-TRANSPORT.md`、
+  `THIRD_PARTY_NOTICES.md`（无新增第三方依赖）。
+
 ## 3.73.0
 
 ### P2 插件化外围能力（Discovery / Tap / Channel / RPC，默认全部关闭）

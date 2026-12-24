@@ -708,6 +708,12 @@ void Agent::Impl::HandleRequest(const Endpoint& from, const stun::Message& messa
           options.metrics->hole_punch_relay_fallbacks->Inc();
         }
       }
+      metrics::EmitCounter(options.metric_sink.get(), "holepunch.pairs.succeeded", 1.0,
+                           "tag=p2p_peer,transport=p2p", "count");
+      if (pair.local.type == CandidateType::kRelay || pair.remote.type == CandidateType::kRelay) {
+        metrics::EmitCounter(options.metric_sink.get(), "holepunch.relay.fallbacks", 1.0,
+                             "tag=p2p_peer,transport=p2p", "count");
+      }
 #endif
       auto sent = nominated->TrySend(chosen);
       (void)sent;
@@ -969,6 +975,8 @@ Task<Result<stun::Message>> Agent::Impl::DoTransaction(std::shared_ptr<Impl> imp
         impl->options.metrics->hole_punch_stun_requests != nullptr) {
       impl->options.metrics->hole_punch_stun_requests->Inc();
     }
+    metrics::EmitCounter(impl->options.metric_sink.get(), "holepunch.stun.requests", 1.0,
+                         "tag=p2p_peer,transport=p2p", "count");
 #endif
 
     Deadline deadline(impl->loop, wait, token);
@@ -1114,6 +1122,10 @@ Task<Result<SelectedPair>> Agent::Impl::ConnectControlling(std::shared_ptr<Impl>
           impl->options.metrics->hole_punch_check_ms->Observe(check_ms);
         }
       }
+      metrics::EmitCounter(impl->options.metric_sink.get(), "holepunch.pairs.failed", 1.0,
+                           "tag=p2p_peer,transport=p2p", "count");
+      metrics::EmitHistogram(impl->options.metric_sink.get(), "holepunch.check_ms", check_ms,
+                             "tag=p2p_peer,transport=p2p", "ms");
 #endif
       continue;
     }
@@ -1153,6 +1165,13 @@ Task<Result<SelectedPair>> Agent::Impl::ConnectControlling(std::shared_ptr<Impl>
                     .count());
           }
         }
+        const double nom_check_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - check_started)
+                                        .count();
+        metrics::EmitCounter(impl->options.metric_sink.get(), "holepunch.pairs.failed", 1.0,
+                             "tag=p2p_peer,transport=p2p", "count");
+        metrics::EmitHistogram(impl->options.metric_sink.get(), "holepunch.check_ms", nom_check_ms,
+                               "tag=p2p_peer,transport=p2p", "ms");
 #endif
         continue;
       }
@@ -1173,6 +1192,14 @@ Task<Result<SelectedPair>> Agent::Impl::ConnectControlling(std::shared_ptr<Impl>
            pair.remote.type == CandidateType::kRelay)) {
         impl->options.metrics->hole_punch_relay_fallbacks->Inc();
       }
+    }
+    metrics::EmitCounter(impl->options.metric_sink.get(), "holepunch.pairs.succeeded", 1.0,
+                         "tag=p2p_peer,transport=p2p", "count");
+    metrics::EmitHistogram(impl->options.metric_sink.get(), "holepunch.check_ms", check_ms,
+                           "tag=p2p_peer,transport=p2p", "ms");
+    if (pair.local.type == CandidateType::kRelay || pair.remote.type == CandidateType::kRelay) {
+      metrics::EmitCounter(impl->options.metric_sink.get(), "holepunch.relay.fallbacks", 1.0,
+                           "tag=p2p_peer,transport=p2p", "count");
     }
 #endif
     co_return chosen;

@@ -33,3 +33,10 @@ with Windows. Nothing is redistributed.
 - Android builds link the NDK C++ runtime (`c++_static` by default, see
   `cmake/toolchains/android-aarch64.cmake`). The NDK runtime is covered by the
   NDK's own notices, which your app's packaging step already carries.
+
+## Observability components (v3.74)
+
+`transport::ScenarioMetrics`, labelled `metrics::Registry` buckets, `Tap`, `Discovery` and `rpc::` are
+implemented in-tree with the C++ standard library and libuv only. They introduce no new third-party
+dependency and add no new redistribution obligation beyond libuv and the optional OpenSSL/zlib/msquic
+components already listed in the build configuration.

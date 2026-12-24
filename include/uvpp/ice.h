@@ -288,6 +288,10 @@ struct AgentOptions {
   /// 直接对预注册的 atomic 句柄累加，不做 map 查找/不加锁；默认 nullptr 无额外开销。
   const metrics::CoreMetrics* metrics = nullptr;
 
+  /// 可选带标签指标接收器（例如 `transport::ScenarioMetrics`）；打洞事件会以
+  /// `tag=p2p_peer,transport=p2p` 标签上报。默认 nullptr 不产生额外事件。
+  std::shared_ptr<metrics::MetricSink> metric_sink;
+
   /// 候选对选择策略（直连优先、中继兜底、RTT/丢包权重、优先级/foundation 钩子）。
   SelectionPolicy selection{};
 

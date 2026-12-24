@@ -343,6 +343,10 @@ Task<Result<std::string>> Client::Call(std::string_view method, std::string_view
   auto pending = std::make_shared<Pending>();
   pending_[id] = pending;
   ++stats_.calls_started;
+#if defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
+  transport::ScenarioMetrics::PendingScope pending_metric(
+      options_.metrics.get(), options_.tag, options_.transport);
+#endif
 
   Frame frame;
   frame.type = MessageType::kRequest;
@@ -508,6 +512,9 @@ Task<void> Server::HandleRequest(Frame frame, std::shared_ptr<CancelSource> sour
   if (active != active_.end() && active->second == source) {
     active_.erase(active);
     stats_.active_requests = active_.size();
+#if defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
+    if (options_.metrics) options_.metrics->AddPendingRequests(options_.tag, options_.transport, -1);
+#endif
   }
   if (!source->cancelled() && !closed_) {
     Frame response;
@@ -542,6 +549,12 @@ void Server::CancelActive(int reason, const char* text) {
   auto active = std::move(active_);
   active_.clear();
   stats_.active_requests = 0;
+#if defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
+  if (options_.metrics && !active.empty()) {
+    options_.metrics->AddPendingRequests(options_.tag, options_.transport,
+                                         -static_cast<std::int64_t>(active.size()));
+  }
+#endif
   for (auto& [id, source] : active) {
     (void)id;
     source->Cancel(reason, text);
@@ -595,6 +608,9 @@ Task<Result<void>> Server::Run(CancelToken token) {
       auto source = std::make_shared<CancelSource>(CancelSource::Derived(run_source->Token(), loop_));
       active_.emplace(frame->id, source);
       stats_.active_requests = active_.size();
+#if defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
+      if (options_.metrics) options_.metrics->AddPendingRequests(options_.tag, options_.transport, 1);
+#endif
       UVPP_GO(loop_, self->HandleRequest(std::move(*frame), std::move(source), self));
     } else if (frame->type == MessageType::kNotify) {
       ++stats_.notifications_received;

@@ -399,6 +399,8 @@ bool BlockingAwaiter::await_suspend(std::coroutine_handle<> handle) {
 
 // --- files --------------------------------------------------------------------
 
+#if defined(UVPP_HAS_FS)
+
 FsOpenAwaiter::~FsOpenAwaiter() {
   if (slot_) {
     slot_->Abandon();
@@ -743,5 +745,7 @@ Task<Result<void>> EnsureDir(Fs* fs, std::string path, int mode) {
   }
   co_return Result<void>{};
 }
+
+#endif  // UVPP_HAS_FS
 
 }  // namespace uvpp

@@ -4507,6 +4507,38 @@ v3.64 补的是"真实事件 -> 预注册句柄"这最后一公里，同时不�
 分支/原子操作；默认 `nullptr` 时只有一个可预测的指针判断，无额外分配。既有 `CacheStats`/`ice::Stats`
 保持原样并继续累加，指标句柄是额外的汇聚视图，不替换组件原有的细粒度统计。
 
+## 17.74 跨场景按 tag 观测（v3.74.0）
+
+**问题**：`metrics::Registry` 的核心句柄是全局标量，`BridgeSink` 也把 `Router` 事件汇到同一组数字，
+无法回答"客户端连接的 RTT/重传率 vs P2P 打洞成功率 vs 服务器间同步"各自如何。把 `tag` 塞进指标名会
+制造无界字符串键，把租户/远端地址带进标签又会造成高基数爆炸。
+
+**固定维度设计**：`transport::ScenarioMetrics` 使用 `4 个 ConnectionTag × 7 个 Kind` 的固定原子桶，
+标签只由枚举拼成 `tag=client` 等短串（快照保留 transport 细分，但注册到 Registry 的按 tag 聚合指标
+只有 4 组）。热路径是一个 `atomic` 的 relaxed 加/减，无锁、无 map 查找、无堆分配；`active` 与
+`pending_requests` 用 CAS 夹到非负，重复 close 不会下溢。比率字段在快照中由其计数推导：
+`RetransmitRate = retransmits / tx_packets`（钳位到 [0,1]），
+`HolePunchSuccessRate = succeeded / (succeeded + failed)`；Registry 的 gauge 以千分比
+（`*_permille`）输出，避免把浮点计数塞进 int64 gauge。
+
+**数据来源**：`ScenarioMetrics` 本身是 `metrics::MetricSink`，可同时喂给 `Router::Options::sink` 与
+`ConnectionManager` 的 sink；它解析 `tag=` 与 `transport=`/`kind=` 标签。`ConnectionManager` 的
+`transport.connections.active` 沿用 v3.67 的 delta 语义，因此 `OnGauge` 对它做非负增量；连接
+opened/closed 由同名的 OnCounter 记账，OnEvent 不重复计数。`RouterStream` 的 legacy
+`transport.closed` 单独记入 `streams_closed`，避免与统一连接的 `transport.connection.closed` 重复。
+`ice::AgentOptions::metric_sink` 在原 `CoreMetrics*` 之外额外发带标签打洞事件（STUN 请求、pair
+成功/失败、check_ms、relay 降级）；`rpc::Options::metrics` 用 `ScenarioMetrics::PendingScope`/直接
+加减把客户端在途与服务端活动请求计入 pending。
+
+**标签化 Registry**：`MetricMeta`/`MetricSample` 新增 `labels` 字段；`Registry::AddLabeled*` 以
+`(name, labels)` 为唯一键注册，同名不同标签可并存；`Reporter` 的差量缓存键从 `name` 改为
+`(name, labels)`，否则同名的 client 与 p2p_peer 会互相吃掉差量。未打标签的既有指标写法/输出完全不变。
+`UVPP_TRANSPORT_METRICS=OFF` 时不编译源文件、不定义类型，轻量构型零成本。
+
+**示例**：`examples/deploy_scenarios.cc` 在同一事件循环内创建三个 `Node` 角色（client 监听/拨号、
+p2p 连接 Adopt、server_to_server 独立监听/拨号），把同一个 `ScenarioMetrics` 实例作为 sink，执行
+真实回显后按 tag 打印统计并展示打洞/RTT/重传的构造数据。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
