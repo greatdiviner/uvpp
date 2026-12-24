@@ -133,6 +133,7 @@ struct DialOutcome {
   int attempts = 0;
   std::string trail;
   std::string reply;
+  uvpp::transport::ConnectionContext context;
 };
 
 Task<void> DialAndPing(Router* router, std::vector<Route> routes, DialOutcome* out) {
@@ -145,6 +146,7 @@ Task<void> DialAndPing(Router* router, std::vector<Route> routes, DialOutcome* o
   out->kind = dialed->kind;
   out->attempts = dialed->attempts;
   out->trail = dialed->trail;
+  out->context = dialed->context;
   auto written = co_await dialed->stream->Write("ping-router\n");
   if (!written) {
     out->status = written.error();
@@ -252,6 +254,9 @@ UVPP_TEST(router, tcp_dial_reports_state_metrics_and_writes) {
   uvpp::transport::Options options;
   options.connect_timeout = 2s;
   options.sink = tee;
+  options.tag = uvpp::transport::ConnectionTag::kClient;
+  options.priority = uvpp::transport::TrafficPriority::kHigh;
+  options.tenant = "tenant-a";
   states.Attach(&options);
   std::shared_ptr<Router> router;
   thread.RunInLoopSync([&]() {
@@ -268,6 +273,18 @@ UVPP_TEST(router, tcp_dial_reports_state_metrics_and_writes) {
   CHECK_EQ(static_cast<int>(outcome.kind), static_cast<int>(Kind::kTcp));
   CHECK_EQ(outcome.attempts, 1);
   CHECK_EQ(outcome.reply, std::string("ping-router\n"));
+  CHECK_EQ(static_cast<int>(outcome.context.role),
+           static_cast<int>(uvpp::transport::ConnectionRole::kDialed));
+  CHECK_EQ(static_cast<int>(outcome.context.tag),
+           static_cast<int>(uvpp::transport::ConnectionTag::kClient));
+  CHECK_EQ(static_cast<int>(outcome.context.priority),
+           static_cast<int>(uvpp::transport::TrafficPriority::kHigh));
+  CHECK_EQ(static_cast<int>(outcome.context.transport), static_cast<int>(Kind::kTcp));
+  CHECK_EQ(outcome.context.tenant, std::string("tenant-a"));
+  CHECK_TRUE(outcome.context.remote.is_ip());
+  CHECK_TRUE(outcome.context.remote.ToEndpoint().value() == target);
+  CHECK_TRUE(outcome.context.local.valid());
+  CHECK_TRUE(outcome.context.Labels().find("tag=client") != std::string::npos);
   CHECK_TRUE(sink->Counter("transport.dial.attempts") >= 1.0);
   CHECK_TRUE(sink->Counter("transport.dial.success") == 1.0);
   CHECK_TRUE(sink->Counter("transport.bytes_written") >= 12.0);

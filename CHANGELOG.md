@@ -1,3 +1,49 @@
+## 3.66.0
+
+### 统一传输底座 P0（第一步）：`Address` 与 `ConnectionContext`
+
+- 新增 `include/uvpp/transport/kind.h`：统一 `transport::Kind`（tcp/kcp/quic/udp/pipe/ws/p2p）
+  与 `KindName`；`transport_router.h` 复用同一枚举，不破坏既有值。
+- 新增 `include/uvpp/transport/address.h`：`Address` 值类型统一表达 IPv4/IPv6、域名、STUN 反射、
+  TURN 中继与 ICE 候选；支持 `FromEndpoint`/`FromDomain`/`FromReflexive`/`FromRelay`/
+  `FromCandidate`、`ToEndpoint()`（域名返回 `UV_EAI_NONAME`，避免隐式阻塞 DNS）、`ToString()`、
+  `ParseAddress`（非法主机/端口返回 `UV_EINVAL`）。
+- 新增 `include/uvpp/transport/context.h`：`ConnectionContext`（角色/业务标签/优先级/传输/租户/
+  本端远端地址/连接 id/创建时间）与低基数 `Labels()`（租户仅在显式请求时附带并做标签清洗）；
+  `ConnectionRole`/`ConnectionTag`/`TrafficPriority` 与名称/解析辅助。
+- `transport::Router`：`Options` 新增 `tag`/`priority`/`tenant`；`DialResult` 新增 `context` 并在
+  建连成功后填充本地/远端地址、角色与标签；`RouterStream` 指标标签附带 `tag=`；既有指标名与
+  错误语义不变。
+- 目录布局：新头文件直接落在目标分层 `include/uvpp/transport/`，同时提供
+  `uvpp/transport_address.h`、`uvpp/transport_context.h`、`uvpp/transport.h` 兼容/伞头入口。
+- 测试：新增 `tests/unit/transport/context_test.cc`（3 个用例：地址解析/转换、反射/中继/候选、
+  上下文标签与枚举），并扩展 `router.tcp_dial_reports_state_metrics_and_writes` 断言
+  `DialResult::context`；全量 **712 tests, 0 failed**。
+- 规划：新增 `docs/PLAN-METADATA-STORE.md`（元数据存储抽象 + 可选 Memory/SQLite/SQLCipher 插件，
+  v3.83–v3.86 排期），并更新 `docs/PLAN-UNIFIED-TRANSPORT.md` 进展标记。
+
+## 3.66.0
+
+### 统一传输底座第一阶段：统一地址与连接上下文
+
+- **`transport/address.h`**：新增统一 `transport::Address`（`kIp`/`kDomain`/`kReflexive`/`kRelay`/`kCandidate`），
+  覆盖 IPv4/IPv6、域名、STUN 反射、TURN 中继与 ICE 候选；提供 `FromEndpoint`、`FromDomain`、
+  `FromReflexive`、`FromRelay`、`FromCandidate`、`ParseAddress`、`ToString`；`ToEndpoint()` 对域名返回
+  `UV_EAI_NONAME`（需先经 `Resolver` 解析），对无效地址返回 `UV_EINVAL`。
+- **`transport/context.h`**：新增 `ConnectionContext`（role/tag/priority/transport/local/remote/tenant/
+  connection_id/created_at）与 `ConnectionTag`（`client`/`p2p_peer`/`server_to_server`）、`TrafficPriority`；
+  `Labels()` 输出低基数标签 `tag=...,transport=...,priority=...`，租户默认不进入标签，显式开启时做值净化。
+- **`transport/kind.h`**：抽出共享 `transport::Kind`，在原有 `tcp`/`kcp`/`quic` 基础上补充
+  `udp`/`pipe`/`ws`/`p2p` 供上下文与指标描述连接类型。
+- **Router 接入**：`transport::Options` 增加 `tag`/`priority`/`tenant`；`DialResult` 增加 `context`，
+  成功拨号时填充 role=Dialed、传输类型、远端/本端地址与业务标签；Router 指标标签追加 `tag=`。
+- **兼容转发头**：新增 `uvpp/transport.h`、`uvpp/transport_address.h`、`uvpp/transport_context.h`，
+  后续目录重构按同一策略保留旧路径。公共头采用目标分层目录 `include/uvpp/transport/` 与
+  `src/transport/`（`docs/PLAN-PROJECT-LAYOUT.md` 的早期落位）。
+- **测试**：新增 `transport_context.address_from_endpoint_and_parse`、
+  `transport_context.address_reflexive_relay_and_candidate`、`transport_context.context_labels_and_names`，
+  并扩展 `router.tcp_dial_reports_state_metrics_and_writes` 断言上下文；默认构型 712 tests 全绿。
+
 ## 3.65.0
 
 ### 动静态链接矩阵：uvpp 与第三方依赖相互独立

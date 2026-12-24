@@ -13,6 +13,8 @@
 #include <uvpp/result.h>
 #include <uvpp/stream.h>
 #include <uvpp/task.h>
+#include <uvpp/transport/context.h>
+#include <uvpp/transport/kind.h>
 
 #include <chrono>
 #include <cstdint>
@@ -26,11 +28,6 @@ class Loop;
 
 namespace transport {
 
-/// Transports the router can dial. The caller always receives the same
-/// `Stream` interface, so protocol code does not change when a route falls back.
-enum class Kind : std::uint8_t { kTcp, kKcp, kQuic };
-
-UVPP_API const char* KindName(Kind kind) noexcept;
 
 /// One candidate route: a transport and the endpoint it should dial.
 struct Route {
@@ -59,6 +56,12 @@ struct Options {
   /// verbatim instead of expanding `order` against the target endpoint.
   std::vector<Route> routes;
   OnStateChange on_state_change;
+
+  /// Business context filled into every DialResult and used in metric labels.
+  ConnectionTag tag = ConnectionTag::kUnknown;
+  TrafficPriority priority = TrafficPriority::kNormal;
+  /// Optional tenant label; omitted from default low-cardinality metrics.
+  std::string tenant;
 };
 
 struct DialResult {
@@ -68,6 +71,8 @@ struct DialResult {
   int attempts = 0;
   /// Comma-separated route trail ("tcp:error,tcp:ok") for diagnostics.
   std::string trail;
+  /// Unified connection identity/labels for the established stream.
+  ConnectionContext context;
 };
 
 struct Stats {

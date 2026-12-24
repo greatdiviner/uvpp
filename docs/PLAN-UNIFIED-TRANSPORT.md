@@ -5,7 +5,7 @@
 > 业务策略不写死，全部做成可插拔、可配置、可编译关闭的能力。
 >
 > 本文档是能力盘点 + 差距分析 + 开发排期；实现状态以本文档「状态」列和 `CHANGELOG.md` 为准。
-> 规划基线：v3.65.0（动静态链接矩阵）；排期 **v3.66–v3.77**。
+> 规划基线：v3.65.0（动静态链接矩阵）；排期 **v3.66–v3.77**；**v3.66.0 已交付**。
 
 ---
 
@@ -77,9 +77,9 @@
 > 版本只表示建议交付顺序，不改变既有版本号的单一来源（`CMakeLists.txt`）。
 > 每一步都要求：默认构型 0 警告、无异常、跨平台可编译、对应编译开关可 OFF、测试覆盖失败路径与取消路径。
 
-### v3.66 — P0 上下文与地址：`ConnectionContext` + `Address`
+### v3.66 — P0 上下文与地址：`ConnectionContext` + `Address`（已完成，v3.66.0）
 
-- **新增头/实现**：`include/uvpp/transport_context.h`、`include/uvpp/transport_address.h`（或合并 `transport.h`）。
+- **新增头/实现**：实际落位 `include/uvpp/transport/{address,context,kind}.h` + `src/transport/`，并保留 `uvpp/transport.h` / `transport_address.h` / `transport_context.h` 转发头。
 - **`Address`**：`Kind { kIp, kDomain, kReflexive, kRelay, kCandidate }`，保存 `Endpoint`/域名+端口/候选类型/来源；
   `FromEndpoint`/`FromCandidate`/`ToEndpoint`（需要解析时返回 `UV_EAI_*` 错误）/`ToString`。
 - **`ConnectionContext`**：`role`（accepted/dialed/p2p）、`tag`（`kClient`/`kP2pPeer`/`kServerToServer`）、

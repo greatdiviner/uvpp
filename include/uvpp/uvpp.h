@@ -54,6 +54,10 @@
 #include <uvpp/bandwidth_estimator.h>
 #include <uvpp/connection_state.h>
 #include <uvpp/metric_sink.h>
+#include <uvpp/transport.h>
+#include <uvpp/transport/context.h>
+#include <uvpp/transport/address.h>
+#include <uvpp/transport/kind.h>
 #include <uvpp/transport_router.h>
 #include <uvpp/probe.h>
 #include <uvpp/quic.h>

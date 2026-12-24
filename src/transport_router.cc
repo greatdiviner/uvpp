@@ -19,19 +19,15 @@
 namespace uvpp {
 namespace transport {
 
-const char* KindName(Kind kind) noexcept {
-  switch (kind) {
-    case Kind::kTcp: return "tcp";
-    case Kind::kKcp: return "kcp";
-    case Kind::kQuic: return "quic";
-  }
-  return "unknown";
-}
-
 namespace {
 
-std::string LabelFor(Kind kind) {
-  return std::string("kind=") + KindName(kind);
+std::string LabelFor(Kind kind, ConnectionTag tag = ConnectionTag::kUnknown) {
+  std::string labels = std::string("kind=") + KindName(kind);
+  if (tag != ConnectionTag::kUnknown) {
+    labels += ",tag=";
+    labels += TagName(tag);
+  }
+  return labels;
 }
 
 int MapAttemptError(int error, const CancelToken& wait, const CancelToken& caller) {
@@ -43,11 +39,11 @@ int MapAttemptError(int error, const CancelToken& wait, const CancelToken& calle
 class RouterStream final : public Stream {
  public:
   RouterStream(std::shared_ptr<Stream> inner, std::shared_ptr<ConnectionStateTracker> state,
-               std::shared_ptr<metrics::MetricSink> sink, Kind kind)
+               std::shared_ptr<metrics::MetricSink> sink, Kind kind, ConnectionTag tag)
       : inner_(std::move(inner)),
         state_(std::move(state)),
         sink_(std::move(sink)),
-        kind_(kind) {}
+        labels_(LabelFor(kind, tag)) {}
 
   Loop* loop() const noexcept override { return inner_->loop(); }
   bool IsOpen() const noexcept override { return inner_->IsOpen(); }
@@ -62,7 +58,7 @@ class RouterStream final : public Stream {
       if (result.error() == UV_EOF) MarkClosed("peer eof");
     } else {
       metrics::EmitCounter(sink_.get(), "transport.bytes_read",
-                           static_cast<double>(result->size()), LabelFor(kind_), "bytes");
+                           static_cast<double>(result->size()), labels_, "bytes");
     }
     co_return result;
   }
@@ -72,7 +68,7 @@ class RouterStream final : public Stream {
     auto result = co_await inner_->WriteV(parts, std::move(token));
     if (result) {
       metrics::EmitCounter(sink_.get(), "transport.bytes_written",
-                           static_cast<double>(*result), LabelFor(kind_), "bytes");
+                           static_cast<double>(*result), labels_, "bytes");
     }
     co_return result;
   }
@@ -83,7 +79,7 @@ class RouterStream final : public Stream {
     auto result = co_await inner_->WriteShared(std::move(owner), slice, std::move(token));
     if (result) {
       metrics::EmitCounter(sink_.get(), "transport.bytes_written",
-                           static_cast<double>(*result), LabelFor(kind_), "bytes");
+                           static_cast<double>(*result), labels_, "bytes");
     }
     co_return result;
   }
@@ -116,13 +112,13 @@ class RouterStream final : public Stream {
     closed_ = true;
     (void)state_->Transition(ConnectionState::kClosing, reason);
     (void)state_->Transition(ConnectionState::kClosed, reason);
-    metrics::EmitEvent(sink_.get(), "transport.closed", LabelFor(kind_), reason);
+    metrics::EmitEvent(sink_.get(), "transport.closed", labels_, reason);
   }
 
   std::shared_ptr<Stream> inner_;
   std::shared_ptr<ConnectionStateTracker> state_;
   std::shared_ptr<metrics::MetricSink> sink_;
-  Kind kind_;
+  std::string labels_;
   bool closed_ = false;
 };
 
@@ -206,7 +202,7 @@ Task<Result<DialResult>> Router::Dial(std::vector<Route> routes, CancelToken tok
       ++result.attempts;
       ++impl.stats.attempts;
       metrics::EmitCounter(impl.options.sink.get(), "transport.dial.attempts", 1.0,
-                           LabelFor(route.kind), "count");
+                           LabelFor(route.kind, impl.options.tag), "count");
       Deadline deadline(impl.loop, impl.options.connect_timeout, token);
       CancelToken wait = deadline.Token();
       std::shared_ptr<Stream> stream;
@@ -302,8 +298,19 @@ Task<Result<DialResult>> Router::Dial(std::vector<Route> routes, CancelToken tok
       }
 
       if (stream) {
+        ConnectionContext context;
+        context.role = ConnectionRole::kDialed;
+        context.tag = impl.options.tag;
+        context.priority = impl.options.priority;
+        context.transport = route.kind;
+        context.tenant = impl.options.tenant;
+        context.remote = Address::FromEndpoint(route.endpoint);
+        if (stream->local_endpoint().valid()) {
+          context.local = Address::FromEndpoint(stream->local_endpoint());
+        }
+        result.context = context;
         result.stream = std::make_shared<RouterStream>(stream, impl.state, impl.options.sink,
-                                                       route.kind);
+                                                       route.kind, context.tag);
         result.kind = route.kind;
         result.remote = route.endpoint;
         result.trail += result.trail.empty() ? "" : ",";
@@ -312,7 +319,7 @@ Task<Result<DialResult>> Router::Dial(std::vector<Route> routes, CancelToken tok
         if (tried_fallback) ++impl.stats.fallbacks;
         impl.state->Transition(ConnectionState::kConnected, result.trail);
         metrics::EmitCounter(impl.options.sink.get(), "transport.dial.success", 1.0,
-                             LabelFor(route.kind), "count");
+                             LabelFor(route.kind, impl.options.tag), "count");
         co_return result;
       }
 
@@ -334,7 +341,7 @@ Task<Result<DialResult>> Router::Dial(std::vector<Route> routes, CancelToken tok
     }
     ++impl.stats.failures;
     metrics::EmitCounter(impl.options.sink.get(), "transport.dial.failures", 1.0,
-                         LabelFor(route.kind), "count");
+                         LabelFor(route.kind, impl.options.tag), "count");
     if (!impl.options.fallback) break;
     if (route_index + 1 < routes.size()) {
       tried_fallback = true;
