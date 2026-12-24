@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.69.0
+  VERSION 3.70.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -138,6 +138,8 @@ option(UVPP_TRANSPORT_NEGOTIATE
   "Build the transport capability bitmap negotiation (uvpp::transport::Capabilities)" ON)
 option(UVPP_TRANSPORT_ADAPTERS
   "Build unified Stream adapters for WebSocket and p2p::Mux" ON)
+option(UVPP_TRANSPORT_MULTIPATH
+  "Build multi-path PathSet/PathStream evaluation and migration hints (v3.70)" ON)
 option(UVPP_TRANSPORT_MANAGER
   "Build the unified transport Node and ConnectionManager (uvpp::transport)" ON)
 option(UVPP_METRICS
@@ -437,6 +439,13 @@ if(UVPP_TRANSPORT_ADAPTERS)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_ADAPTERS=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_ADAPTERS=0)
+endif()
+
+if(UVPP_TRANSPORT_MULTIPATH)
+  target_sources(uvpp PRIVATE src/transport/path_set.cc src/transport/migration.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_MULTIPATH=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_MULTIPATH=0)
 endif()
 
 if(UVPP_FEC)
@@ -863,6 +872,7 @@ if(UVPP_BUILD_TESTS)
     tests/unit/transport/capabilities_test.cc
     tests/unit/transport/stream_adapter_test.cc
     tests/unit/transport/ice_trickle_policy_test.cc
+    tests/unit/transport/path_set_test.cc
     tests/test_rate_limit.cc
     tests/test_api_surface.cc
     tests/test_stream_server.cc

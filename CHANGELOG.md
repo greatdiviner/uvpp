@@ -1,3 +1,24 @@
+## 3.70.0
+
+### 统一传输底座 P1：多路径评估（PathSet/PathStream）与迁移 hint（MigrationCoordinator）
+
+- 新增 `include/uvpp/transport/path_set.h` + `src/transport/path_set.cc`：
+  - `transport::PathSet`：并行探测候选路径（RTT/丢包/带宽/成本），按权重打分选择主路径与有序备路径；
+    支持健康/劣化/失败状态、连续失败阈值、`auto_switch=false` 保留可用旧主路径、运行时 `Report()` 遥测驱动切换、
+    `on_switch` 事件与 `SwitchReason`；默认探测复用单路由 `transport::Router` 拨号计时，可注入自定义并行探测钩子。
+  - `transport::PathStream`：统一 `Stream` 适配层；`SwitchTo()` 取消旧流挂起操作并关闭旧流，挂起的
+    Read/WriteV/WriteShared/Drain/Shutdown/WaitClosed 自动在新流重试，已交付字节不重放，切换无重复数据。
+- 新增 `include/uvpp/transport/migration.h` + `src/transport/migration.cc`：
+  - `NetworkKind` / `MigrationHint` / `MigrationMode` / `MigrationOptions` / `MigrationOutcome` / `MigrationStats`；
+  - `transport::MigrationCoordinator`：支持保持旧连接或立即迁移；迁移顺序为 QUIC 迁移钩子（msquic 支持范围内由
+    QUIC 层绑定）→ `ice::Agent::Restart()` → 重连并通过 `PathStream` 换入；超时 `UV_ETIMEDOUT` 或全部失败时
+    保留旧流并返回 `fallback_to_old=true`。
+- 新增编译开关 `UVPP_TRANSPORT_MULTIPATH`（默认 ON，PUBLIC 宏 `UVPP_HAS_TRANSPORT_MULTIPATH`，关闭后
+  头文件与源码完全裁剪）；`transport.h` 条件包含新头。
+- 测试：新增 `tests/unit/transport/path_set_test.cc`（7 个用例），全量 **739 tests, 0 failed**；
+  关闭 `UVPP_TRANSPORT_MULTIPATH`/`NEGOTIATE`/`ADAPTERS` 的独立构型编译并运行 726 用例通过；
+  ASan 下 7 个新用例通过；Android arm64（NDK）库构建、Windows x86_64 目标对象编译通过。
+
 ## 3.69.0
 
 ### 统一传输底座 P1：ICE Trickle 与选路策略 `SelectionPolicy`

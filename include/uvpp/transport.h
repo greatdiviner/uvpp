@@ -19,3 +19,7 @@
 #if defined(UVPP_HAS_TRANSPORT_ADAPTERS) && UVPP_HAS_TRANSPORT_ADAPTERS
 #include <uvpp/transport/stream_adapter.h>
 #endif
+#if defined(UVPP_HAS_TRANSPORT_MULTIPATH) && UVPP_HAS_TRANSPORT_MULTIPATH
+#include <uvpp/transport/migration.h>
+#include <uvpp/transport/path_set.h>
+#endif

@@ -156,6 +156,30 @@
 - `MigrationHint`：Wi-Fi/蜂窝切换事件后执行 QUIC 迁移（msquic 支持范围内）或
   `ice::Agent::Restart`/重连；业务可配置「保持旧连接/立即迁移」。
 - **验收**：模拟主路径劣化自动切换且无重复数据；迁移失败回退旧路径；Android/iOS/Windows 文件可编。
+- **落地（已完成）**：`include/uvpp/transport/{path_set,migration}.h` + `src/transport/{path_set,migration}.cc`，
+  编译开关 `UVPP_TRANSPORT_MULTIPATH`（默认 ON，PUBLIC 宏 `UVPP_HAS_TRANSPORT_MULTIPATH`）：
+  - `transport::PathSet`：`PathCandidate`（id/name/endpoint/kind/cost）、`PathMetrics`（reachable/rtt_ms/loss_rate/
+    bandwidth_mbps/status）、`PathHealth`（unknown/healthy/degraded/failed）；`Evaluate()` 并行探测所有路径
+    （`probe` 钩子可注入；默认用单路由 `transport::Router` 拨号计时，`probe_timeout` 到时报 `UV_ETIMEDOUT`），
+    按 `rtt_weight` / `loss_weight` / `bandwidth_weight` / `cost_weight` 计算越低越优的 score，阈值
+    （`max_rtt_ms` / `max_loss_rate` / `min_bandwidth_mbps`）判 degraded，连续失败达
+    `max_consecutive_failures` 判 failed；`Report()` 可喂入运行时遥测并即时重算。选 healthy 优先、按 score/id
+    确定性排序的主路径与备路径；`auto_switch=false` 时保留仍可用的旧主路径，主路径失效仍会切换；主路径变化
+    触发 `on_switch` 事件（previous/primary/reason），`SwitchReason` 区分 initial/degraded/failed/better_score。
+  - `transport::PathStream`：实现统一 `Stream` 接口的切换适配层；`SwitchTo()` 替换 active、递增 generation、
+    取消旧流上挂起操作并关闭旧流；挂起的 Read/WriteV/WriteShared/Drain/Shutdown/WaitClosed 在检测到 generation
+    变化且调用方未取消时自动在新流重试，已返回的字节不重放，因此切换不产生重复数据。
+  - `MigrationCoordinator`：`MigrationHint`（from/to network、trigger、interface、roaming、generation）与
+    `MigrationOptions`（`kKeepOldConnection` / `kMigrateImmediately`、`reconnect_on_failure`、`timeout`）；
+    `OnNetworkSwitch()`/`OnHint()` 优先执行 `SetQuicMigrator` QUIC 迁移钩子（msquic 支持范围内由 QUIC 层绑定），
+    其次 `SetIceAgent` 触发 `ice::Agent::Restart()`，最后按需 `SetReconnect` 新拨流并通过 `PathStream` 无缝换入；
+    全部失败或超时（`UV_ETIMEDOUT`）时不触碰旧流，`MigrationOutcome::fallback_to_old=true` 并带 `status`，
+    `MigrationStats` 记录 hints/kept_old/migrated/reconnected/fallback/failures。
+  - 测试：`tests/unit/transport/path_set_test.cc`（7 个用例：并行探测选主备、劣化/失效切换与 auto_switch、
+    PathStream 切换无重复数据、保持旧连接与 QUIC 迁移、ICE Restart、迁移失败回退旧流、重连切换与超时回退）；
+    全量 **739 tests, 0 failed**；关闭 `UVPP_TRANSPORT_MULTIPATH` 等开关构型编译并运行 726 用例通过；
+    ASan 下 7 个新增用例通过；Android arm64（NDK r27c）`libuvpp.a` 构建通过、Windows x86_64（zig c++ 目标）
+    `path_set.cc`/`migration.cc` 对象编译通过；iOS 仅依赖标准 C++/libuv 接口，正式验证仍走 macOS 构建节点。
 
 ### v3.71 — P1 接入控制、QoS 与安全策略
 
