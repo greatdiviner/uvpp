@@ -1,3 +1,40 @@
+## 4.6.0
+
+### 统一 P2P 协商消息层、能力交集、确定性选型与信令竞速（v4.06）
+
+- 新增 `include/uvpp/p2p_negotiate.h` + `src/p2p_negotiate.cc`（`UVPP_P2P_NEGOTIATION`，默认 ON）：
+  UVNP 固定 20 字节信封（`"UVNP"` + version + type + flags + session_id + body_len）与 TLV 扩展、
+  Offer/Answer/Candidate/Select/Commit/Abort 编解码与规范 transcript；未知版本/flags/critical TLV
+  返回 `UV_ENOTSUP`，截断/越界/类型错 `UV_EINVAL`，超限 `UV_E2BIG`，未知可选 TLV 透传；
+  能力交集（固定 8 项，不信任对端自报 modes）、整数权重评分与 tie-break 确定性选型
+  （T0 公网 TCP/TLS 直连 → QUIC → KCP → KCP+FEC；明文模式返回 `UV_EACCES`）、协商状态机
+  （重复/乱序/nonce 校验、deadline 超时、Cancel/Abort、transcript 哈希）。
+- 新增 `include/uvpp/signaling_transport.h` + `src/signaling_transport.cc`：信令通道
+  QUIC 密文 / TCP/TLS 密文并发 Happy Eyeballs 竞速（粘性缓存类型错峰 `happy_eyeballs_delay`），
+  先完成安全握手者留用、败者立即取消并关闭 stream；安全失败（`UV_EPROTO`/`UV_EACCES`）立即
+  终止不换传输绕过；全部失败按指数退避 + jitter 重试（`max_race_rounds` 可限）；胜出类型按
+  `(server_id, endpoint, server_name, alpn)` TTL 缓存 10min 作为下次粘性首选；`SignalingKeepalive`
+  计量 QUIC idle/TCP 应用层 ping/pong 与超时；默认适配器受 `UVPP_P2P_QUIC` / `UVPP_P2P_TCP`
+  编译开关控制，关闭返回 `UV_ENOTSUP`，强制 `allow_plaintext=false`。
+- 内部竞速候选改为命名自由协程 `RunCandidate(...)`、测试入口改为命名自由协程函数，避免
+  带捕获临时 lambda 协程挂起后闭包销毁导致捕获指针悬空；更新 CMake 开关
+  （`UVPP_P2P_NEGOTIATION`/`UVPP_P2P_QUIC`/`UVPP_P2P_TCP`/`UVPP_KCP_FEC`/`UVPP_P2P_RELAY`）、
+  `include/uvpp/uvpp.h` 伞头与测试注册。
+- 新增测试：`tests/test_p2p_negotiate.cc` 9 个用例（编解码/规范排序、未知字段/版本、越界与上限、
+  能力交集/伪造 modes、初始模式优先级/TCP/FEC、确定性选型/tie-break、Validate 拒绝伪造明文、
+  状态机 happy path/重复/transcript、乱序/nonce/abort/timeout/cancel）；
+  `tests/test_signaling_transport.cc` 9 个用例（缓存 TTL/key 隔离/参数校验、QUIC 竞速胜出与
+  败者取消/缓存粘性、TLS 胜出缓存、安全失败不回落、退避重试成功、全失败/轮次限制/取消、
+  caller cancel+close、keepalive 计量/超时/取消、默认适配器编译开关）。
+- 更新 `docs/PLAN-P2P-UNIFIED-NEGOTIATION.md`：加入最新「PCDN-P2P 单 UDP 主套接字 + 统一公共头 +
+  Protobuf 载荷（内置最小 wire，无 libprotobuf）+ STUN/TURN 原生透传 + 严格收包顺序/前置限流 +
+  回调分层 + Binder 24–64B / Probe ≤1200B / P2P negotiate ≤1200B / 信令 ≤4KB + 端口轮换上报 +
+  FEC 仅 KCP 内置」完整方案，并重排 v4.07–v4.10 交付项、API/开关与风险表；v1 TLV 保留兼容，
+  v2 Protobuf 经 version/flags 分派。
+- 验证：默认构型 798 tests / 0 failed；插件全开构型 808 tests / 0 failed；`UVPP_P2P_NEGOTIATION=OFF`
+  裁剪构型（其余开关同默认）780 tests / 0 failed；新增源码与测试在 Windows x64（Zig）/macOS arm64（Zig）/Android arm64（NDK）
+  目标对象编译通过。
+
 ## 4.5.0
 
 ### KCP 自动协商建连入口、示例与收口（v4.05）

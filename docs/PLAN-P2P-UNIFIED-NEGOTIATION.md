@@ -1,6 +1,8 @@
 # 统一 P2P 打洞建连与多传输协商规划（v4.06–v4.10）
 
-> 状态：规划中。排期 **v4.06–v4.10**，接在 KCP conv/迁移计划（v4.03–v4.05）之后。
+> 状态：**v4.06 已落地**（UVNP v1 消息层/能力交集/确定性选型/信令竞速，默认构型 798 tests 全绿）；
+> v4.07–v4.10 规划中，已并入最新「PCDN-P2P 单 UDP 主套接字 + Protobuf 载荷 + 统一报文格式」
+> 完整方案（见 §2.3）。排期 **v4.06–v4.10**，接在 KCP conv/迁移计划（v4.03–v4.05）之后。
 > 目标：在统一打洞建连协议（下称 **UVNP**，uvpp Negotiation Protocol）之上，同时支持
 > **TCP / QUIC / KCP** 三种数据面与 **密文认证 / 传输原生 TLS / 明文 Tag** 安全模式；信令通道
 > 与 P2P 数据面都按明确的加密传输优先级自动建连与回退，支持候选地址 Ping/Pong 探测、能力协商、
@@ -50,7 +52,10 @@
 | 复用 v4.03/v4.04 能力      |      | msquic (可选)             |
 +---------------------------+      +---------------------------+
         \                                   /
-         +-------- p2p::Mux / 单端口分用 --------+
+         +--- p2p::UdpMainSocket 单 UDP 主套接字 ---+
+         | STUN/TURN 原生报文 | UVNP 公共头私有报文 |
+         | Binder/Probe/Negotiate -> 回调分发给 KCP/QUIC |
+         +------------------------------------------+
 ```
 
 ### 2.1 统一消息分类
@@ -58,8 +63,10 @@
 | 通道 | 报文 | 说明 |
 | --- | --- | --- |
 | 信令通道 | `offer` / `answer` / `candidate` / `select` / `commit` / `abort` | 走现有 `signaling::` 或业务长连接；Trickle candidate 可多次发送 |
-| 候选地址 UDP | `UVNP Ping` / `UVNP Pong` | 对每个候选 `(ip,port,transport)` 探测；可带 nomination |
-| 数据面 UDP | `UVKC/UVKE/ikcp`（KCP）、QUIC 长/短头 | 选中后承载业务；UVNP/UVKC 与 KCP 信封按 magic 分派 |
+| 打洞敲门 UDP | 公共头 + `TYPE_BINDER` 固定二进制 | 单 UDP 主套接字向候选地址发极简敲门包（整包 24–64B） |
+| 候选地址 UDP | 公共头 + `TYPE_PROBE_PING`（Pong 置 response 位） | 对每个候选 `(ip,port,transport)` 探测 RTT/丢包/PMTU；可带 nomination |
+| 协商控制 UDP | 公共头 + `TYPE_P2P_NEGOTIATE` Protobuf | Offer/Answer/候选增量/Select/Commit/Abort，载荷 ≤1200B |
+| 数据面 UDP | 公共头 + `TYPE_KCP_PAYLOAD` / `TYPE_QUIC_PAYLOAD` | 选中后承载业务；主 socket 收包后回调喂入 KCP/QUIC 后端 |
 | 迁移控制 | UVNP `PathChallenge`/`PathResponse` 或数据面原生校验 | QUIC 用 `PATH_CHALLENGE`/`PATH_RESPONSE`；KCP 复用带认证的 UVNP Ping/Pong |
 
 ### 2.2 信令通道：QUIC 密文 / TCP 密文并发 Happy Eyeballs 竞速（客户端 ↔ 中心服务器）
@@ -122,6 +129,184 @@ struct SignalingRacePolicy {
 
 服务端同时监听 QUIC 与 TLS/TCP（或配置中心只下发其中一种，此时另一候选直接被剔除）；信令帧、
 鉴权、路由与会话状态和底层传输解耦，两种传输共用同一套 `signaling::Session`。
+
+
+---
+
+## 2.3 最新完整方案：PCDN-P2P 统一 UDP 主套接字与报文规范（v4.07 起）
+
+> 总原则：面向 PCDN-P2P，优先 NAT 穿透成功率；默认全部密文，公网不自动启用明文；复用单一
+> 绑定 UDP 主套接字，兼容标准 STUN/TURN；严格区分标准协议报文与私有 P2P 报文，不修改公网
+> 标准服务（公共 STUN、coturn 等）。
+
+### 2.3.1 中心信令通道（客户端 ↔ 信令服务器）
+
+- **传输优先级**：候选固定为 `QUIC-TLS`、`TCP-TLS`，并发竞速（Happy Eyeballs）；先安全握手
+  成功的保留，另一路立即关闭；全部失败执行指数退避重试。不加 WSS/KCP 作常规回落。
+- **传输记忆**：缓存本次胜出的传输类型（TTL 10min），下次重连优先尝试该类型，同时仍按
+  `happy_eyeballs_delay` 进入竞速；胜者刷新缓存。
+- **承载内容**：ICE 候选交换、peer 身份、token 下发、调度指令、资源索引同步、保活、错误回执。
+  业务数据/大文件不走信令通道。
+- **报文格式**：外层固定公共头（§2.3.2 `UvnpHeader`，信令使用独立 `msg_type` 区间）+ Protobuf
+  载荷；单条信令 **≤ 4KB**（`body_len <= 4096`，超限 `UV_E2BIG`，不截断）。候选/索引超过
+  4KB 时按序号分片为多条信令帧，或由业务通道拉取，不接受单帧无限增长。
+- **保活**：QUIC 使用原生 idle 探测；TCP 使用应用层 ping/pong 心跳（复用
+  `SignalingKeepalive` 计量），连续 N 次超时关闭会话并走竞速重连。
+
+### 2.3.2 统一私有公共头与报文分派
+
+所有 P2P 私有报文（包括信令帧）统一使用固定 20 字节公共头 `UvnpHeader`：
+
+| 字段 | 宽度 | 说明 |
+| --- | --- | --- |
+| `magic` | 4B | 固定 `"UVNP"`（`0x55 0x56 0x4E 0x50`），与 STUN/UVKC/UVKE 区分 |
+| `version` | 1B | `1` = v4.06 TLV 载荷（兼容保留）；`2` = Protobuf/固定二进制载荷 |
+| `msg_type` | 1B | 私有消息类型（见下表）；信令区间 `0x20..0x3F` |
+| `flags` | 2B LE | bit0=`kFlagProtobuf`、bit1=`kFlagCritical`、bit2=`kFlagResponse` 等 |
+| `session_id` | 8B LE | 协商/信令会话 ID；信令握手前可为 0 |
+| `body_len` | 4B LE | 后续载荷字节数；UDP 协商类 ≤1200，信令帧 ≤4096 |
+
+私有 `msg_type` 枚举（UDP 数据通道）：
+
+| 值 | 名称 | 载荷格式 | 上限 |
+| --- | --- | --- | --- |
+| `0x01` | `TYPE_BINDER` | 极简固定二进制（非 Protobuf）：session_id/txid/flags/challenge 等 | 整包 **24–64B** |
+| `0x02` | `TYPE_PROBE_PING` | 固定简单结构（flags bit2 表示 Pong），链路质量/PMTU 探测 | 基线载荷 **≤1200B** |
+| `0x03` | `TYPE_P2P_NEGOTIATE` | 公共头 + Protobuf（Offer/Answer/Select/Commit/Abort/候选增量） | 载荷 **≤1200B** |
+| `0x04` | `TYPE_KCP_PAYLOAD` | 公共头 + KCP 原始报文，喂给对应 KCP 会话 | 由 KCP/PMTU 管理 |
+| `0x05` | `TYPE_QUIC_PAYLOAD` | 公共头 + QUIC 原始报文，喂给 QUIC 后端 | 由 QUIC 栈管理 |
+| 其他 | — | 未知类型直接丢弃并计数 `udp_drop_unknown_type` | — |
+
+信令通道 `msg_type`（同公共头，Protobuf 载荷）：`0x20 HELLO/REGISTER`、`0x21 CANDIDATE_EXCHANGE`、
+`0x22 PEER_IDENTITY`、`0x23 TOKEN_ISSUE`、`0x24 SCHEDULE_DIRECTIVE`、
+`0x25 RESOURCE_INDEX_SYNC`、`0x26 KEEPALIVE_PING/PONG`、`0x27 ERROR_RECEIPT` 等；未知类型丢弃
+（信令可靠流上可回错误回执，不崩溃）。
+
+**Unified UDP Main Socket（核心）**：
+
+- 单个 UDP socket，`bind` 固定本地端口（地址 `0.0.0.0` / `::`，双栈按需配置），**不 `connect`**，
+  统一 `recvfrom` / `sendto`；所有 P2P 业务与 STUN/TURN 客户端流量复用这一个 socket，共用同一条
+  NAT 映射，最大化对称 NAT 穿透成功率。
+- **端口冲突与上报**：优先绑定配置的首选端口；`EADDRINUSE`/不可用时按配置顺序自动轮换备选端口
+  区间；绑定成功后把**最终本地端口**通过回调/信令上报，并作为 ICE host 候选参与交换；轮换事件
+  记 `socket_port_rotated` 日志/指标。
+- **发送侧规则**：发给 STUN/TURN 服务器使用原生标准 STUN/TURN 报文，**不加私有头**；发给 P2P
+  对端（binder/probe/negotiate/KCP/QUIC）统一携带私有公共头（STUN/TURN 内部封装在 UDP 发送
+  函数最底层，不经私有头拼装）。
+- **收包识别顺序（严格）**：
+  1. 基础长度校验（短于公共头/STUN 最小长度的包直接丢弃）；
+  2. 判断标准 STUN：前 4 字节为 `0x2112A442` → 交给 STUN/TURN 客户端，不进入私有解析；
+  3. 不是 STUN：校验私有 magic `"UVNP"`，不匹配直接丢弃；
+  4. magic 合法：校验 version/flags，读取 `msg_type` 分流到私有协议处理；
+  5. 所有入口统一前置风控：每源/全局令牌桶频率限流、非法包丢弃、抗 UDP 洪水；粗筛在分配会话
+     状态之前完成，会话级限流在分用之后执行；未知类型/畸形包只计数不分配资源。
+- **回调分层**：KCP、QUIC 采用回调模式——收包由主 UDP 入口分发后喂入（`FeedDatagram`）；
+  发包由传输栈回调上层 `SendFn`，统一经主 socket `sendto` 发出。KCP/QUIC 不各自持有独立
+  socket/NAT 映射（除非显式启用下述可选独立端口，且默认关闭）。
+- **默认不拆分控制/数据 socket**：双 socket 需要两次打洞，对称 NAT 失败风险更高；流量隔离
+  靠收包后的有界队列、按 `(tag, priority)` 的统计与限流/WFQ 实现。预留可选扩展：后续高隔离、
+  高吞吐、独立网卡队列场景可新增独立 socket（编译/配置开关默认 OFF），不是默认路径。
+
+### 2.3.3 P2P 协商与传输动态策略（与 §4 一致，落到新报文）
+
+- 通路打通后默认 `QUIC 密文`；可选三模式 `QUIC 密文 / KCP 密文 / KCP 密文+FEC`，仅在两端能力
+  交集内选择；`P2P_NEGOTIATE` Protobuf 携带能力位图、候选增量、双方传输+安全模式、最终选型。
+- 链路指标滑动窗口统计 + 滞回：优质（丢包<3% 且抖动<30ms）保持/切回 QUIC；轻微（3%≤丢包<8%
+  或 30–80ms）保持 QUIC；弱网（丢包≥8% 或抖动≥80ms）切 KCP 密文；恶劣（丢包≥20%）切
+  KCP 密文+FEC；已在 KCP 系列必须**持续 10s 稳定优质**才允许切回 QUIC；最小驻留 5s。
+- 迁移：QUIC 用原生 Connection ID + `PATH_CHALLENGE/PATH_RESPONSE`（path validation）；KCP 用
+  AEAD 认证 + 序列号窗口/防重放 + 限流校验（复用 v4.04）。
+- 明文：公网禁止自动选择；仅内网白名单 + 配置显式开启；不满足即 `UV_EACCES` 失败关闭。
+
+### 2.3.4 报文格式、大小限制与 Protobuf 载荷
+
+| 报文 | 线格式 | 大小/约束 |
+| --- | --- | --- |
+| Binder 打洞敲门包 | 公共头 + 固定二进制（非 Protobuf） | 整包 24–64B，不携带列表/字符串 |
+| 链路探测 ping/pong | 公共头 + 固定简单结构 | 保守基线载荷上限 1200B；PMTU 阶梯试探（如 1200→1024→512，超时/丢包回落），不依赖 IP 分片 |
+| P2P 协商消息 | 公共头 + Protobuf | 载荷 ≤1200B；超大候选/索引列表经中心可靠信令通道分片传输，不放大 UDP 协商帧 |
+| KCP / QUIC 载荷 | 公共头 + 原始报文 | 传输栈自行管理分片、PMTU、拥塞控制，业务层不干预 |
+| STUN/TURN | 标准原生报文 | 遵循 RFC，不套私有头，不修改公网标准服务 |
+| 信令帧 | 公共头 + Protobuf | 单条载荷 ≤4KB，超限 `UV_E2BIG` 或由上层分片 |
+
+**Protobuf 线协议**：不引入 `libprotobuf`/`protoc` 运行时依赖（保持零新增第三方依赖）。在
+`p2p_wire` 内置最小 proto3 wire 编解码器（varint、fixed32/64、length-delimited、oneof/嵌套
+message、未知字段透传），以 `docs` 中的 `.proto` 契约文件为单一事实来源并生成逐字节 golden
+测试；编码顺序规范化（字段号升序、未知字段保留策略明确）用于 transcript 哈希。核心消息：
+
+```proto
+syntax = "proto3";
+package uvpp.p2p.v2;
+
+message Endpoint { uint32 family = 1; uint32 port = 2; bytes addr = 3; string host = 4; }
+message Candidate {
+  uint32 id = 1; Endpoint endpoint = 2; uint32 priority = 3;
+  uint32 transport_mask = 4; uint32 reachability = 5;
+  bool direct_public = 6; uint32 relay_cost = 7;
+}
+message Capability {
+  uint32 data_mode_mask = 1; uint32 security_mask = 2;
+  bool migration = 3; bool relay = 4; bool fec = 5;
+  uint32 preference = 6; uint32 protocol_version = 7;
+}
+message Offer {
+  uint64 session_id = 1; uint64 nonce = 2; bytes key_share = 3;
+  string peer_id = 4; string signaling_ticket = 5; Capability caps = 6;
+  repeated Candidate candidates = 7; uint32 preferred_order = 8;
+  uint64 expires_ms = 9; uint32 tie_breaker = 10;
+}
+message Answer {
+  uint64 session_id = 1; uint64 nonce = 2; bytes key_share = 3;
+  Capability caps = 4; repeated Candidate candidates = 5;
+  repeated uint32 accepted_candidate_ids = 6; uint32 error = 7;
+}
+message Select { uint64 session_id = 1; uint32 path_id = 2; uint32 data_mode = 3;
+  uint32 security_mode = 4; bytes transcript_hash = 5; bytes confirm_mac = 6; }
+message Commit { uint64 session_id = 1; uint32 path_id = 2; uint32 data_mode = 3;
+  uint32 error = 4; bytes confirm_mac = 5; }
+message Abort  { uint64 session_id = 1; uint32 error = 2; string reason = 3; }
+```
+
+信令 Protobuf 载荷另含 `SignalingEnvelope`（`oneof` 上述控制/候选/身份/token/调度/索引同步/
+保活/错误回执），单帧 body ≤4KB，分片字段 `part_index/part_count/message_id`；资源索引大列表
+只走信令分片或业务通道。
+
+**与 v4.06 已实现线格式的兼容演进**：v4.06 的 `UVNP` 固定 20B 信封 + TLV body（`version=1`）
+保留解码器；v4.07 起新增 `version=2` 且 `flags` 置 `kFlagProtobuf`，body 为 Protobuf（上述
+message）；`PeekP2pMessageType` 同时理解 v1/v2；v1→v2 字段一一映射并保留 golden 互通测试。
+`UVPP_P2P_PROTOBUF_WIRE`（默认 ON）控制 v2 编解码；关闭时 encoder 退回 v1 TLV，decoder 仅接受
+v1。未知版本/未知 critical 字段/未知 msg_type 一律拒绝或丢弃，绝不按猜测解析。
+
+### 2.3.5 FEC 与分层约定
+
+- FEC 是 **KCP 内置可选组件**，与 KCP 重传逻辑协同；不实现为全局 UDP 下层过滤器，避免干扰
+  QUIC 拥塞控制判断。`KCP 密文+FEC` 只在 KCP 会话内启用；密文认证失败的分片在进入 KCP/FEC
+  解码前丢弃。
+- QUIC 不默认附加底层 FEC；若业务需要冗余纠错，放在 QUIC 上层应用层实现。
+- KCP、QUIC 收包走主 UDP 入口回调分发，发包回调统一 `sendto`；`UVPP_KCP_FEC` 默认 OFF，
+  未启用该编译开关的构建拒绝该模式并回退 `KCP 密文`。
+
+### 2.3.6 架构取舍、扩展与可观测性
+
+- 默认单 UDP 主 socket；不采用“控制 socket + 数据 socket 分离”（两次打洞、对称 NAT 失败风险
+  高）。流量隔离靠收包后有界队列、按 tag/priority 的 WFQ/限流、指标分桶。
+- 预留高隔离/高吞吐/独立网卡队列的独立 socket 扩展配置（默认 OFF，且必须显式配置才启用）；
+  QUIC 后端若无法共享外部 socket，不得静默切换双端口：仅允许显式 opt-in 的专用端口模式并
+  在候选中明确广告端口族，默认构型要求 QUIC 支持回调收发包。
+- 日志/指标：`stun_result`、`binder_tx/rx`、`punch_result`、`path_probe_rtt/loss`、
+  `negotiate_selected_mode`、`mode_switch`、`migrate_*`、`socket_bind_port`、
+  `socket_port_rotated`、`udp_drop_reason`、`negotiation_phase`；全部协商切换/链路指标/STUN 结果/
+  打洞结果埋结构化日志，便于调参和排障；指标标签不得包含原始 IP/peer_id 等高基数字段。
+
+### 2.3.7 整体流程顺序
+
+1. 客户端建立信令通道（QUIC/TCP 并发竞速，胜者留用 + 缓存）；
+2. 信令交换 ICE 候选，同时主 UDP socket 跑 STUN，拿到反射公网地址与最终绑定端口；
+3. 发起 P2P binder 打洞（主 UDP socket，私有头 + 固定二进制 binder 包）；
+4. 通路连通后，主 socket 上链路 ping/pong 探测，评估 RTT/丢包/抖动与 PMTU；
+5. 两端通过 Protobuf `P2P_NEGOTIATE` 协商，选定传输模式（QUIC 密文 / KCP 密文 / KCP 密文+FEC）；
+6. 业务传输持续采样链路指标，按丢包/抖动 + 滞回按需重协商切换模式；
+7. 全程保活、链路校验、异常回落（不降级公网明文，不静默绕过安全失败）。
 
 ---
 
@@ -290,9 +475,12 @@ host/srflx/relay 并新增 `reachability`（`kDirectPublic`/`kReflexive`/`kRelay
   跨会话复用。
 - QUIC 原生承担 TLS 1.3、丢包恢复与 `PATH_CHALLENGE/PATH_RESPONSE` 路径验证；UVNP 只负责
   "选 QUIC 还是 KCP、选哪条候选路径、何时迁移"的业务决策，不重复实现 QUIC 的拥塞控制。
-- 同一 UDP 节点优先单端口复用：按包首字节/signature 分派 STUN、UVNP、UVKC、KCP/UVKE 与
-  QUIC 长/短头；若 msquic 适配器无法共享外部 socket，则规划阶段允许 QUIC 使用独立端口，
-  `P2pCandidate` 同时广告 KCP port 与 QUIC port，并在 `offer` 中显式标注端口族。
+- 同一 UDP 节点**默认且优先**使用单一主套接字（§2.3.2）：先按前 4 字节识别标准 STUN
+  (`0x2112A442`)，再按 `"UVNP"` 公共头 + `msg_type` 分派 Binder/Probe/Negotiate/KCP/QUIC；
+  KCP/QUIC 采用回调收发，共用同一 NAT 映射。**不得静默为 QUIC 另开数据端口**：msquic 等
+  后端若不能注入外部 socket，v4.09 只允许显式 opt-in 的专用端口模式
+  （`UVPP_P2P_QUIC_DEDICATED_SOCKET`，默认 OFF），并在 `P2pCandidate` 显式广告端口族；
+  默认构型只启用支持回调收发的 QUIC 后端，否则 QUIC 候选不可用并回退 KCP 密文。
 
 ### 5.4 可选公网直连 TCP/TLS（打洞前快速路径）
 
@@ -322,7 +510,11 @@ host/srflx/relay 并新增 `reachability`（`kDirectPublic`/`kReflexive`/`kRelay
 
 ## 6. 候选探测：UVNP Ping/Pong 流程
 
-### 6.1 报文格式（固定头 ≤ 96 字节）
+### 6.1 报文格式（公共头之后固定 body；单包 ≤ 1200B 基线）
+
+> v4.07 收口：`magic/version/type/flags/session_id` 由 §2.3.2 统一 20B `UvnpHeader` 承载
+> （`msg_type=TYPE_PROBE_PING`，Pong 用 `flags` response 位），下表去掉重复字段后作为固定
+> body 布局；旧 v4.06 草案仅作字段语义参考，不与最终线格式并存两套定义。
 
 | 字段 | 宽度 | 说明 |
 | --- | --- | --- |
@@ -439,11 +631,24 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
   评分）、`PathManager`（迁移协调、降级/回滚）。
 - `include/uvpp/p2p_transport.h`：`P2pDataTransport` 抽象（`DialKcp`/`DialQuic`/`Migrate`/
   `Send/Recv`），KCP/QUIC 两个适配器；`KcpAuthProvider` 复用 v4.04。
+- `include/uvpp/p2p_wire.h`：`UvnpHeader` 固定 20B 编解码、私有 `msg_type` 枚举、Binder/Probe
+  固定二进制结构、内置最小 proto3 wire 编解码器与全部 Protobuf 消息类型（无 libprotobuf 依赖）。
+- `include/uvpp/p2p_udp.h`：`UdpMainSocket` 单 UDP 主套接字（固定端口优先/冲突轮换/最终端口
+  上报、不 `connect`、`recvfrom/sendto`）、STUN/TURN 原生透传、严格收包识别与前置限流、
+  `IRawDatagramSink` 回调分发（Binder/Probe/Negotiate/KCP/QUIC）与统一 `SendFn` 发包回调、
+  可观测事件/计数。
 
 编译开关：
 
 - `UVPP_P2P_NEGOTIATION`（默认 ON）：UVNP 编解码、状态机、选型、路径探测，以及信令通道
-  `SignalingTransportDialer`（QUIC → TLS/TCP 优先级）；实际 QUIC 协议依赖 `UVPP_QUIC`；
+  `SignalingTransportDialer`（QUIC → TLS/TCP 并发竞速）；实际 QUIC 协议依赖 `UVPP_QUIC`；
+- `UVPP_P2P_UDP`（v4.07 新增，默认 ON，依赖 `UVPP_P2P_NEGOTIATION`）：单 UDP 主套接字、
+  STUN/TURN 透传、私有公共头分用、Binder/Probe 回调收发；关闭时退回各自独立传输路径；
+- `UVPP_P2P_PROTOBUF_WIRE`（v4.07 新增，默认 ON）：启用 `version=2` Protobuf 载荷编解码
+  （内置最小 wire 实现，不引入 libprotobuf）；关闭时 encoder 回退 v1 TLV、decoder 仅收 v1；
+- `UVPP_P2P_QUIC_DEDICATED_SOCKET`（v4.09 新增，默认 OFF）：显式允许无法共享主 socket 的
+  QUIC 后端使用专用端口；开启才在候选广告端口族，绝不静默启用；
+- `UVPP_P2P_MULTI_SOCKET`（预留，v4.10+，默认 OFF）：高隔离/多网卡场景可选独立数据 socket；
 - `UVPP_P2P_QUIC`（默认 OFF，依赖 `UVPP_QUIC`）：QUIC 密文数据面适配器（初始默认模式）；
 - `UVPP_P2P_TCP`（默认 ON，依赖 `UVPP_TLS`）：可选公网直连 TCP/TLS 快速路径（打洞前）；
 - `UVPP_KCP_FEC`（默认 OFF，随 KCP 内置可选 FEC 启用）：`KCP 密文 + FEC` 模式；由 KCP 内置 FEC 提供，不依赖 uvpp 独立应用层 `fec::` 模块；
@@ -457,58 +662,82 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 
 ## 10. 分版本排期（v4.06–v4.10）
 
-### v4.06 — UVNP 消息层、能力交集、确定性选型与信令通道优先级
-- 新增 `p2p_negotiate.h/.cc`：Offer/Answer/Candidate/Select/Commit 编解码（固定上限、
-  version/flags、未知可选 TLV 透传）、规范序列化（canonical transcript）；
-- 实现能力交集、策略过滤、整数评分与 tie-break 选型；`P2pSelectionPolicy` 与默认权重表；
-  按 T0 公网 TCP/TLS → T1 QUIC（TLS/AEAD）→ T2 KCP+AEAD → T3 PlainTag 分层选型；
-- 新增 `signaling_transport.h/.cc` 的并发竞速拨号器：QUIC 密文与 TCP/TLS 密文 Happy Eyeballs
-  竞速，先完成安全握手者留用、另一路立即取消；都失败指数退避；成功类型缓存为下次粘性首选；
-  QUIC 原生 idle 探测与 TCP 应用层 PING/PONG 保活；不加入 WSS/KCP 常规回落；
-- 单元测试：每类报文逐字节往返/截断/越界/未知版本、P2P 三模式能力交集与起步选型、双方独立
-  计算一致、无公共套件/require_secure 失败关闭、乱序/重复/超时清理；信令竞速胜者唯一、
-  败者取消、单候选失败不等待超时、双失败退避、缓存粘性、保活超时重连、无明文默认回退。
+### v4.06 — UVNP 消息层、能力交集、确定性选型与信令通道优先级（✅ 已完成）
+- 新增 `p2p_negotiate.h/.cc`：UVNP v1 固定 20B 信封 + TLV body，Offer/Answer/Candidate/Select/
+  Commit/Abort 编解码、固定上限、version/flags、未知 critical TLV 拒绝/可选 TLV 透传、canonical
+  transcript；能力交集、整数评分与 tie-break 选型、`P2pSelectionPolicy` 默认权重、T0 公网
+  TCP/TLS → T1 QUIC → T2 KCP+AEAD 选型与明文拒绝；协商状态机（重复/乱序/nonce/超时/abort/cancel）；
+- 新增 `signaling_transport.h/.cc`：QUIC 密文与 TCP/TLS 密文 Happy Eyeballs 竞速、胜者留用
+  败者取消、安全失败不回落、指数退避+jitter、胜者类型 TTL 缓存粘性、QUIC idle/TCP 应用层告警
+  计量、默认适配器编译开关；内部候选协程使用命名自由函数避免临时 lambda 协程帧悬空；
+- 实测：默认构型 798 tests 全绿（含 `p2p_negotiate` 9 项 + `signaling_transport` 9 项）；
+  `UVPP_P2P_NEGOTIATION=OFF` 构型可构建。已落地为 v4.6.0。
 
-### v4.07 — UVNP Ping/Pong 候选探测与 PathSet
-- 新增 `p2p_path.h/.cc`：固定头 UVNP Ping/Pong/PathChallenge/PathResponse、`k_path` MAC、
-  cookie/防放大、令牌桶、并发 pair 探测（200ms×3，3s 预算）；
-- `PathSet` 统计 RTT/丢包/直连/中继/transport_mask；按评分选主备路径；Trickle candidates；
-- 单元 + 回环 UDP 集成：同一 socket 多候选探测、NAT 映射回显地址、失败 pair 冷却、
-  无可行路径 `kNoViablePath`、放大量/速率限制；
-- 真实双 `p2p::Socket` 跨 loop 打洞并回显测试（KCP 候选）。
+### v4.07 — 单 UDP 主套接字、统一报文头、Binder/Ping-Pong 与 PathSet
+- 新增 `p2p_wire.h/.cc`：`UvnpHeader` 固定 20B 编解码与私有 `msg_type` 枚举；
+  `TYPE_BINDER` 24–64B 固定二进制；`TYPE_PROBE_PING/PONG` 固定简单结构 ≤1200B；内置最小
+  proto3 wire 编解码器（varint/fixed/length-delimited/未知字段策略，**不引入 libprotobuf**），
+  为 v2 `TYPE_P2P_NEGOTIATE` Protobuf 与信令 Protobuf 提供基础；`v1 TLV` 解码保留，
+  `PeekP2pMessageType` 兼容 v1/v2，未知版本/critical 字段 fail closed；
+- 新增 `p2p_udp.h/.cc`：`UdpMainSocket` 单 UDP socket（`0.0.0.0`/`::` 可配、固定首选端口 +
+  `EADDRINUSE` 自动轮换备选端口、最终端口上报回调、不 `connect`、`recvfrom/sendto`）；
+  发送侧 STUN/TURN 原生报文不带私有头、P2P 私有报文统一带公共头；
+  收包严格顺序：长度 → STUN magic `0x2112A442` 透传 → 私有 magic → version/flags/msg_type
+  分派 → 未知丢弃；入口每源/全局令牌桶前置限流、畸形包计数、抗 UDP 洪水；回调分发接口
+  `IRawDatagramSink`（Binder/Probe/Negotiate/KCP/QUIC）与统一 `SendFn` 发包回调；
+- 新增 `p2p_path.h/.cc`：Binder 打洞、候选 pair 并发探测（200ms×3、3s 预算、最大 64 pair）、
+  PMTU 阶梯试探（1200 基线、逐级回落、不依赖 IP 分片）、`PathSet` 统计 RTT/丢包/直连/中继、
+  `k_path` MAC/cookie/防放大（Pong ≤ Ping+64B）、失败 pair 冷却、Trickle candidate 增量；
+- `p2p_negotiate` 编码切换到 v2 Protobuf `TYPE_P2P_NEGOTIATE`（载荷 ≤1200B；超限 `UV_E2BIG`，
+  超大候选列表改走信令分片），保留 v1 TLV 互通 golden 测试；`UVPP_P2P_UDP`、
+  `UVPP_P2P_PROTOBUF_WIRE` 编译开关（默认 ON，可关）；
+- 测试：公共头/msg_type/Binder/Probe 逐字节往返与截断越界、STUN 原生透传与并发收包、
+  私有 magic 冲突丢弃、端口占用自动轮换与最终端口上报、限流/畸形包/未知类型计数、
+  回环 UDP 双端打洞 + Binder + Probe + PathSet + PMTU 回落、Protobuf v1/v2 互通与 fuzz 基础用例。
 
-### v4.08 — 密钥调度与 KCP 数据面统一接入
+### v4.08 — 密钥调度、Protobuf 协商闭环与 KCP 数据面统一接入
 - 新增 `KcpAuthProvider` 的 X25519+HKDF-SHA256 适配器（或可插拔密码适配器接口）；
   transcript hash、角色方向密钥、`k_path/k_migrate/k_cookie/k_confirm` 派生；
+- P2P `Offer/Answer/Candidate/Select/Commit/Abort` 全部切到 Protobuf 载荷并走
+  `TYPE_P2P_NEGOTIATE`（≤1200B），启动信令通道 Protobuf 消息映射（候选/身份/token/调度/
+  资源索引同步，外层公共头 + Protobuf，单条载荷 ≤4KB，超限分片）；
 - KCP 适配器：用 UVNP commit 的 conv/a/b/tag/token 激活 `KcpSessionRegistry`，调用
-  `KcpStream::ConfigureMigration`/`KcpListener::ConfigureMigration`，支持 KCP AEAD 与
-  PlainTag 两条路径；接入 `KCP 密文 + FEC`（启用 KCP 内置可选 FEC，按模式能力协商与编译开关控制）；
+  `KcpStream::ConfigureMigration`/`KcpListener::ConfigureMigration`；收包由 `UdpMainSocket`
+  分派 `TYPE_KCP_PAYLOAD` 回调喂入、发包回调统一 `sendto`；支持 KCP AEAD 与 PlainTag；
+  接入 `KCP 密文 + FEC`（启用 KCP 内置可选 FEC，按能力协商与 `UVPP_KCP_FEC` 控制）；
   UVKC 作为 legacy 保留；
 - 测试：双方密钥一致、篡改 Offer/Answer/候选/选型导致密钥不一致并关闭、PSK 错误失败、
-  KCP AEAD/Tag 端到端收发与迁移、KCP 内置可选 FEC 的丢包恢复、篡改包不进入 FEC 解码器、旧 raw 兼容。
+  KCP AEAD/Tag 端到端收发与迁移、KCP 内置可选 FEC 的丢包恢复、篡改包不进入 FEC 解码器、
+  旧 raw 兼容、Protobuf 信令分片/4KB 超限拒绝、候选列表经信令补全。
 
-### v4.09 — QUIC/可选 TCP 适配器、三模式自适应切换与迁移
+### v4.09 — QUIC/TCP 适配器、单 socket 回调、三模式自适应切换与迁移
 - `p2p_transport.h` 定义 `P2pDataTransport`；KCP/QUIC 适配器与可选公网直连 TCP/TLS
-  快速路径；QUIC 使用 msquic（`UVPP_QUIC` + `UVPP_P2P_QUIC`）：
-  - 协商 CID/SCID/重置 token，TLS 1.3 验证，`UVNP select/commit` 后建连；
-  - 支持 `QUIC+kTransportNative` 与 `QUIC+kAead` 双模式（若适配器可提供 payload 信封）；
-  - QUIC 路径验证/迁移：UVNP PathChallenge 或原生 PATH_CHALLENGE，失败回滚旧路径；
+  快速路径；QUIC 后端实现回调式 `FeedDatagram`/`SendFn` 接入 `UdpMainSocket`
+  （`TYPE_QUIC_PAYLOAD` 收发，默认单 socket 共享 NAT 映射）；如需 msquic，先评估其外部
+  socket 注入能力，无法共享时仅允许 `UVPP_P2P_QUIC_DEDICATED_SOCKET=ON` 显式专用端口并
+  在候选中广告端口族，默认构型不静默启用；支持 `QUIC+kTransportNative` 与 `QUIC+kAead`、
+  CID/SCID/重置 token、TLS 1.3 校验、`UVNP select/commit` 后建连、原生 PATH_CHALLENGE 迁移与回滚；
 - 实现链路质量监控与模式切换状态机：默认 QUIC 密文起步；丢包/抖动四档阈值、弱网切 KCP 密文、
-  恶劣切 KCP 密文+FEC、KCP 系列持续 10s 优质才回 QUIC、FEC 退档滞回、能力交集跳过与
-  offerer 单方 `mode_switch` 协调；
+  恶劣切 KCP 密文+FEC、KCP 系列持续 10s 优质才回 QUIC、FEC 退档滞回、5s 最小驻留、能力交集
+  跳过与 offerer 单方 `mode_switch` 协调；
 - 选型测试：三模式能力矩阵、丢包/抖动注入驱动切换与防乒乓滞回、QUIC 不可用回退 KCP、
-  KCP+FEC 模式切换与失败回滚、可选 TCP 直连失败后进入打洞流程、QUIC 迁移与回滚。
+  KCP+FEC 模式切换与失败回滚、可选 TCP 直连失败后进入打洞流程、单 socket 收发 QUIC/KCP 分派、
+  QUIC 迁移与回滚。
 
-### v4.10 — 集成、示例、全矩阵收口
-- 新增 `examples/p2p_negotiate.cc`：信令模拟（QUIC/TCP 密文并发竞速与胜者缓存）+ 多候选
-  Ping/Pong + 能力协商 + P2P 三模式（QUIC 密文 / KCP 密文 / KCP 密文+FEC）与滞回切换 +
-  迁移/拒绝统计；
-  `deploy_scenarios` 增加打洞建连路径；
-- 接入 `p2p::Socket` 单端口分用与 `transport::ConnectionManager`/`ScenarioMetrics`
-  （`signaling_fallback_total`/`migrate_quic`/`migrate_rollback`/`path_probe_*`）；
-- fuzz/畸形报文预算（固定头解析、unknown TLV）、2000 次并发协商/取消/超时泄漏检查；
-- 默认/插件构型全量测试、Windows/Android/macOS 对象编译、四种链接矩阵、无 QUIC/无 OpenSSL
-  构型编译；更新 README/CHANGELOG/DESIGN/本计划并标记落地。
+### v4.10 — 信令 Protobuf 收口、集成示例、可观测性与全矩阵收口
+- 完成信令通道 Protobuf `SignalingEnvelope`（公共头 + Protobuf，≤4KB，候选/资源索引大列表
+  走分片或业务通道）、错误回执、保活映射；信令仍只做 QUIC-TLS/TCP-TLS 并发竞速与胜者缓存；
+- 新增 `examples/p2p_negotiate.cc` 全流程示例：信令竞速 → 候选交换 + STUN → 单 UDP 主 socket
+  Binder 打洞 → Probe/PMTU + PathSet → Protobuf 协商选型 → QUIC/KCP/KCP+FEC 业务传输与
+  滞回切换 → 迁移/拒绝统计/日志；`deploy_scenarios` 增加打洞建连路径；
+- 接入 `transport::ConnectionManager`/`ScenarioMetrics`，补齐 `stun_result`、`binder_tx/rx`、
+  `punch_result`、`path_probe_*`、`negotiate_selected_mode`、`mode_switch`、`migrate_*`、
+  `socket_port_rotated`、`udp_drop_reason`、`negotiation_phase` 日志/指标（按 tag 分桶、无高基数 IP）；
+  `p2p::Socket` 单端口分用与旧路径兼容切换；
+- fuzz/畸形报文预算（公共头、msg_type、Protobuf wire、unknown 字段、Binder/Probe）、
+  2000 次并发协商/取消/超时/端口轮换泄漏检查；
+- 默认/插件全开构型全量测试、Windows/Android/macOS 对象编译、四种链接矩阵、无 QUIC/无 OpenSSL/
+  `UVPP_P2P_UDP=OFF`/`UVPP_P2P_PROTOBUF_WIRE=OFF` 构型编译；更新 README/CHANGELOG/DESIGN/本计划并标记落地。
 
 ---
 
@@ -521,7 +750,12 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 | 两端选型结果不一致 | 固定整数权重、明确 tie-break、offerer `select` 锁定 + answerer `commit`；不一致 abort |
 | 迁移被伪造包触发 | 密文先认证、明文 Tag 先匹配 + 序列号窗口 + 限流；QUIC 用 PATH_CHALLENGE；只允许单角色发起 |
 | 迁移丢数据/长时间中断 | 保留旧路径与未确认队列；新路径验证通过后原子切换；失败回滚；连续失败进入 MIGRATION_HOLD 重新协商 |
-| QUIC 与 KCP 共用端口/双栈兼容 | 先支持独立端口候选并显式广告；单端口分用按 magic/QUIC 头位分派；msquic 无法共享 socket 时允许双端口配置 |
+| 单 UDP 主 socket 与 QUIC 后端共享 | 定义 `FeedDatagram`/`SendFn` 回调接口，默认只启用可共享主 socket 的 QUIC 后端；msquic 无外部 socket 注入时仅允许显式 `UVPP_P2P_QUIC_DEDICATED_SOCKET=ON` 并广告端口族，默认不静默开双端口（v4.09 验证适配） |
+| UDP 洪水/放大/畸形包 | 收包先长度/STUN/私有 magic 快速过滤，每源+全局令牌桶前置限流，未知类型直接丢弃；Binder 固定 24–64B、Probe Pong ≤ Ping+64B、未知 session cookie 挑战；全路径计数与 fuzz 测试 |
+| 内置 Protobuf wire 解析缺陷 | 仅实现受控 proto3 子集，所有长度/嵌套/varint 有硬上限并防溢出；未知字段按规则透传/拒绝；`.proto` 契约 + golden 向量 + diff/fuzz；不引入 libprotobuf 运行时依赖 |
+| 端口冲突轮换导致候选失效 | 绑定成功后上报最终端口并重新生成 host 候选参与信令交换；旧候选按 TTL 淘汰；`socket_port_rotated` 日志/指标与重试退避 |
+| v1 TLV 与 v2 Protobuf 双格式分裂 | version + flags 显式分派，decoder 双版本并存；v1↔v2 golden 互通测试；未知 critical 字段 fail closed；`UVPP_P2P_PROTOBUF_WIRE=OFF` 明确只走 v1 |
+| 单 socket 队头阻塞/QoS 竞争 | 收包后按 `(tag, priority)` 有界队列 + 限流/WFQ 调度，超限按优先级丢弃并计数；高隔离/多网卡场景预留默认 OFF 的独立 socket 扩展 |
 | 明文 Tag 被误解为认证 | 默认 `kAead`/`kTransportNative`；`kPlainTag` 仅显式允许 + 文档标明安全边界 + 指标区分 refused/invalid |
 | 复杂状态机泄漏候选/密钥 | 统一 `CancelToken` + `defer`/RAII + 超时器；每个状态限制候选数、pair 数、TTL；泄漏检查用例 |
 | QUIC 被墙/超时导致信令建连慢 | QUIC/TCP 密文并发 Happy Eyeballs 竞速（先握手成功者留用，另一路立即取消），不串行等待；成功类型缓存为下次粘性首选；都失败指数退避；绝不降级明文/WSS/KCP |
@@ -538,3 +772,6 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 | P2P（UDP 打洞后） | 初始默认 QUIC 密文；在 `QUIC 密文 / KCP 密文 / KCP 密文 + FEC` 三模式间按丢包/抖动与滞回协商切换：优质/中等保持 QUIC，弱网（丢包 ≥8% 或抖动 ≥80ms）切 KCP 密文，恶劣（丢包 ≥20%）切 KCP 密文+FEC（FEC 使用 KCP 内置可选功能）；已在 KCP 系列须持续 10s 优质才回 QUIC；目标模式必须两端能力交集支持，否则跳过 |
 | 迁移 | QUIC 原生 path validation；KCP 复用认证信封 + 序列号窗口/防重放 + 2s 限流 |
 | 明文边界 | 公网禁止自动选型；仅内网白名单配置手动开启 |
+| UDP 主套接字 | 单个未 `connect` 的 UDP socket 复用 STUN/TURN 与全部 P2P 业务，共用 NAT 映射；固定首选端口冲突自动轮换并上报最终端口；严格顺序识别 STUN/私有 magic/msg_type；前置限流；默认不拆控制/数据 socket |
+| 报文格式 | 私有公共头 20B `"UVNP"` + 业务 Protobuf（内置最小 wire，无 libprotobuf）；Binder 固定 24–64B、Probe ≤1200B、P2P negotiate ≤1200B、信令 ≤4KB；STUN/TURN 原生不改；v4.06 TLV 保留 v1 兼容 |
+| 分层回调 | 主 UDP 入口分发 KCP/QUIC 收包，发包经统一 `sendto` 回调；FEC 仅作 KCP 内置可选组件，QUIC 不默认底层 FEC，业务冗余放应用层 |

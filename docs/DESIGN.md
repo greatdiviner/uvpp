@@ -4658,6 +4658,69 @@ Reap/Close 释放幂等。`KcpConvNegotiator::CancelInitiator(a)` 删除匹配 `
 `KcpMigrationOptions{payload_auth=false,...}` 才走明文，且公网自动流程禁止。客户端自动
 UVKC 握手入口不改变 UVKC 线格式，旧 raw KCP 与 v4.03/v4.04 显式 API 保持兼容。
 
+## 17.78 统一 P2P 协商消息层、确定性选型与信令竞速（v4.06.0）
+
+**问题**：v4.03–v4.05 解决了 KCP 自身的 conv/会话 Tag/迁移，但客户端该连哪个信令传输、P2P 打洞
+后选 QUIC 还是 KCP、双方能力不一致时如何达成一致、信令竞速败者如何可靠取消，都还没有公共
+实现。v4.06 把控制面收进两个头文件，并用纯错误码/协程化的入口暴露。
+
+**信令竞速（`signaling_transport.h`）**：`SignalingEndpoint` 描述 `server_id`、QUIC 与 TLS/TCP
+端点、SNI/ALPN、TLS 上下文与 CA；`SignalingRacePolicy` 固定 `connect_timeout=3s`、
+`happy_eyeballs_delay=250ms`、`backoff 500ms..30s`、`jitter=0.2`、`cache_ttl=10min`、
+`max_race_rounds=0`（无限）与 `allow_plaintext=false`。`SignalingTransportDialer::Dial(token)` 每轮
+把 QUIC 与 TLS/TCP 两个候选喂进 `Channel<CandidateOutcome>`：未命中缓存时两路同时起跑；命中
+缓存时粘性类型立即起跑，另一类延迟 `happy_eyeballs_delay`。先拿到已安全握手且可用的 stream
+者胜出，取消共享 `CancelSource` 并关闭另一个已建立的 stream；安全类错误（`UV_EPROTO`/
+`UV_EACCES`）立即终止整轮与后续重试，不允许换传输绕过证书校验；只有可达性/超时/不支持类失败
+才按指数退避 + jitter 进入下一轮。胜者写 `SignalingTransportCache`，下次重连作为粘性首选但
+不跳过另一候选（除非上层配置单候选）。`SignalingKeepalive` 记录发送/接收/最后活动、missed
+次数与超时原因，QUIC 走原生 idle 探测，TCP 走应用层 ping/pong。
+
+**UVNP 消息层（`p2p_negotiate.h/.cc`）**：固定 20B 信封（`"UVNP"`、version、type、flags、
+`session_id`、`body_len`）+ 类型载荷 + TLV 扩展。TLV 编码前按 `(id, flags, value)` 排序保证
+canonical；限制单包 65535B、16 个 TLV、单个 TLV 1KiB、32 个候选、8 项能力；未知版本/非零
+未知 flags/未知 critical TLV 返回 `UV_ENOTSUP`，截断/越界/类型不匹配返回 `UV_EINVAL`，超限
+`UV_E2BIG`；未知可选 TLV 原样透传。`EncodeP2pTranscript` 把 canonical Offer/Answer/候选与选型
+串起来用于后续 ECDH/HKDF 与 commit MAC。
+
+**能力与确定性选型**：`P2pCapabilitySet` 是固定 8 项数组，同时声明传输 + 安全模式 + 迁移/中继/
+FEC/偏好。选型时先取双方能力交集，再与 `offer.modes & answer.modes` 以及本地
+`P2pLocalEnvironment`（quic/tcp_tls/kcp_fec 编译可用性）求交——不信任对端自报的 `modes`；
+`kPlain`/`kPlainTag` 在 `require_secure=true` 或 `allow_plaintext=false` 时返回 `UV_EACCES`，
+不会因为评分高而选中。优先级：`prefer_direct_public_tcp` 且存在双方确认的直连公网 TCP 候选时
+选 `kTcpDirect`；初始丢包 ≥20% 且双方支持 FEC 直达 `kKcpCipherFec`；否则 QUIC → KCP → FEC。
+同层按整数评分
+`migration_bonus*10000 + (pref_local+pref_remote)*1000 + latency_bucket*200 + loss_bucket*100 - relay_cost`，
+tie-break 由 `offer.tie_breaker & 1` 决定 `path_id` 高低；`path_id=(local_id<<16)|remote_id`。
+无交集/无候选返回 `UV_ENOTCONN`。
+
+**状态机**：`P2pNegotiationMachine` 校验 `session_id != 0`、`timeouts` 全为正；initiator 与
+responder 走 `Offer→Answer→Select→Commit` 两组对称转移；重复同会话/nonce 返回 `kDuplicate`
+且不重复生效；角色不符/乱序/错误 nonce 分别返回 `UV_EPERM`/`UV_EPROTO`/`UV_EINVAL`；
+`Expire(now_ms)` 用单调时钟，`now >= deadline` 或当前阶段 deadline 到期进入 `kFailed` +
+`UV_ETIMEDOUT`；`Cancel()` 只允许未 committed 的会话进 `kClosed`，committed 后返回 `UV_EPROTO`；
+`ReceiveAbort` 记录对端错误码并进 `kFailed`。
+
+**协程帧陷阱（实现记录）**：`UVPP_GO(loop, ([captures]() -> Task<void>{...})())` 这类带捕获的
+临时 lambda 协程不能使用——lambda 的 `operator()` 把 `this` 存进协程帧，临时闭包在完整表达式
+结束即销毁，首次 `co_await` 恢复后访问捕获就是悬空（实测 `outcome` 指针被堆地址覆盖、写坏
+邻居变量）。v4.06 源码的竞速候选改为命名自由函数 `RunCandidate(loop, endpoint, timeout, kind,
+delay, dial_fun, cancel, outcomes)`，测试入口改为 `RunDialTask`/`WaitKeepaliveTask`/
+`InvokeDialFnTask` 等命名协程，所有参数按值进入协程帧；后续 P2P/KCP/QUIC 新代码沿用此约定。
+
+**编译开关与测试**：`UVPP_P2P_NEGOTIATION`（默认 ON，注册两个源文件并定义
+`UVPP_HAS_P2P_NEGOTIATION`）；`UVPP_P2P_QUIC`（默认 OFF，依赖 `UVPP_QUIC`）；`UVPP_P2P_TCP`
+（默认 ON，需 `UVPP_TLS`）；`UVPP_KCP_FEC`（默认 OFF，当前 vendored ikcp 无 FEC 接口，ON 时
+`FATAL_ERROR`，留待 v4.08）；`UVPP_P2P_RELAY`（默认 OFF）。默认构型 798 tests，其中
+`test_p2p_negotiate` 9 项、`test_signaling_transport` 9 项。
+
+**最新完整方案已并入规划**：`docs/PLAN-P2P-UNIFIED-NEGOTIATION.md` §2.3 纳入 PCDN-P2P 单 UDP
+主套接字（`0.0.0.0`/`::`、不 connect、端口冲突轮换并上报、STUN/TURN 原生透传、严格收包
+顺序与前置限流、KCP/QUIC 回调收包与统一 `sendto`）、统一 20B 公共头 + 私有 `msg_type`
+（BINDER 固定 24–64B、PROBE ≤1200B、NEGOTIATE Protobuf ≤1200B、KCP/QUIC payload、信令
+Protobuf ≤4KB）、内置最小 proto3 wire 编解码（不引入 libprotobuf）、FEC 仅 KCP 内置可选组件
+以及 v4.06 TLV（v1）到 Protobuf（v2）的 version/flags 兼容演进，并重排 v4.07–v4.10 排期与风险表。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

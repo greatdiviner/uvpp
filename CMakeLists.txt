@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 4.5.0
+  VERSION 4.6.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -110,6 +110,21 @@ option(UVPP_KCP
 option(UVPP_KCP_CONV_MIGRATION
   "Build KCP Ping/Pong conv negotiation, session tag and migration core (uvpp::KcpSessionRegistry)"
   ON)
+option(UVPP_P2P_NEGOTIATION
+  "Build the unified P2P negotiation layer (UVNP messages, selection, signaling transport race)"
+  ON)
+option(UVPP_P2P_QUIC
+  "Enable the QUIC adapter for unified P2P negotiation (requires UVPP_P2P_NEGOTIATION and UVPP_QUIC)"
+  OFF)
+option(UVPP_P2P_TCP
+  "Enable the TLS-over-TCP adapter for unified P2P negotiation (requires UVPP_TLS to take effect)"
+  ON)
+option(UVPP_KCP_FEC
+  "Enable KCP built-in optional FEC (lands with the KCP FEC adapter in v4.08; OFF until vendored ikcp exposes it)"
+  OFF)
+option(UVPP_P2P_RELAY
+  "Enable P2P relay fallback policy hooks (TURN relay candidate support)"
+  OFF)
 option(UVPP_HTTP
   "Build the HTTP/1.1 and WebSocket message layers (uvpp::http, uvpp::ws); no dependencies"
   ON)
@@ -550,6 +565,38 @@ if(UVPP_KCP)
   endif()
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP_CONV_MIGRATION=0)
+endif()
+
+# Unified P2P negotiation (UVNP message layer, deterministic selection, signaling
+# transport race). The transport adapters are independently switchable: QUIC
+# requires UVPP_QUIC, TLS-TCP requires UVPP_TLS, and KCP FEC is rejected until
+# the vendored KCP exposes the built-in FEC interface (v4.08).
+if(UVPP_KCP_FEC)
+  message(FATAL_ERROR
+    "UVPP_KCP_FEC=ON needs KCP built-in FEC support, which the vendored ikcp does not expose yet; "
+    "keep UVPP_KCP_FEC=OFF until the v4.08 KCP FEC adapter lands")
+endif()
+if(UVPP_P2P_NEGOTIATION)
+  target_sources(uvpp PRIVATE src/p2p_negotiate.cc src/signaling_transport.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_NEGOTIATION=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_NEGOTIATION=0)
+endif()
+if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_QUIC AND UVPP_QUIC)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC=0)
+endif()
+if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_TCP AND UVPP_TLS)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_TCP=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_TCP=0)
+endif()
+target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP_FEC=0)
+if(UVPP_P2P_RELAY)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_RELAY=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_RELAY=0)
 endif()
 
 # HTTP/1.1 and WebSocket: head/body framing and frame codec. Message layers only -
@@ -999,6 +1046,9 @@ if(UVPP_BUILD_TESTS)
       target_sources(uvpp_tests PRIVATE tests/test_kcp_conv.cc tests/test_kcp_migration.cc
                                        tests/test_kcp_dial.cc)
     endif()
+  endif()
+  if(UVPP_P2P_NEGOTIATION)
+    target_sources(uvpp_tests PRIVATE tests/test_p2p_negotiate.cc tests/test_signaling_transport.cc)
   endif()
   if(UVPP_HTTP)
     target_sources(uvpp_tests PRIVATE tests/test_http.cc tests/test_websocket.cc tests/test_url.cc
