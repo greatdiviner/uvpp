@@ -279,7 +279,7 @@
 - 对外接口完全协程化、风格统一、命名对齐：`docs/PLAN-API-CONVERGENCE.md`。
 - 其余已登记专项：`PLAN-PROJECT-LAYOUT.md`、`PLAN-METADATA-STORE.md`、`PLAN-DEPENDENCY-ABSTRACTION.md`、
   `PLAN-DISK-CACHE-GC.md`、`PLAN-RESOURCE-QUERY.md`、`PLAN-DOWNLOAD-SCHEDULER.md`、
-  `PLAN-KCP-CONV-MIGRATION.md`（KCP 会话 conv 协商与简化连接迁移，v4.03–v4.05）。
+  `PLAN-KCP-CONV-MIGRATION.md`（KCP conv 协商、会话 Tag 与密文/明文双路径连接迁移，v4.03–v4.05）。
 
 ---
 
