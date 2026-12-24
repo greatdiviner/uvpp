@@ -1,3 +1,33 @@
+## 3.68.0
+
+### 统一传输底座 P0（第三步）：统一流适配 + 能力协商
+
+- 新增 `include/uvpp/transport/capabilities.h` + `src/transport/capabilities.cc`：
+  - `transport::cap` 位常量：transports（tcp/kcp/quic/udp/pipe/ws/p2p/http）、encryption（plain/tls/mtls/dtls）、
+    fec、compression、congestion（cubic/bbr/low-latency）、multipath（parallel/migration）、roles（client/server/p2p）。
+  - `Capabilities`（`version`、各 uint32 位图、`unknown_fields`）基于 `tlv` 编码/解码（tag 1..8）；未知 TLV tag
+    原样保留并在重编码时写回；缺失/0/非法 `version` 返回 `UV_EPROTO`。
+  - `LocalCapabilities()` 根据实际编译模块（FEC/KCP/QUIC/HTTP/TLS/ZLIB）组装；`LegacyCapabilities()` 为旧对端基线。
+  - `Negotiate(local, peer)` 取交集，输出 `NegotiationResult{local, peer, agreed, legacy_peer, compatible}`；
+    `Negotiate(local, false)` 按旧对端降级（TCP/plain）；`ExchangeCapabilities(Stream&, local, token)` 以 4 字节大端
+    长度 + TLV body 在任意统一 `Stream` 上交换。
+  - `CapabilityPolicy::Default()` 为 `client` / `server_to_server` / `p2p_peer` 提供不同默认角色与传输位图，
+    `For(tag)` / `NegotiateFor(tag, peer)` 按连接标签套用。
+- 新增 `include/uvpp/transport/stream_adapter.h` + `src/transport/stream_adapter.cc`：
+  - `WsStreamAdapter`：把 `ws::Connection` 适配为字节 `Stream`（每次写入一个 binary 消息；读取返回一个
+    text/binary 消息负载并跳过控制帧；对端关闭帧映射为 `UV_EOF`；`Shutdown` 发送 close；关闭后写入 `UV_EPIPE`）；
+    仅在 `UVPP_HTTP` 开启时编译。`Drain` 委托底层流，`WaitClosed` 响应连接关闭状态与取消。
+  - `P2pStreamAdapter`：把 `p2p::Mux` 的单条 stream id 适配为字节 `Stream`；调用方提供 `SendFn` 并喂入
+    `OnDatagram()`，`Pump()` 冲洗 `NextOutbound()`；窗口满/暂无数据时以 1ms 协作等待并响应 `CancelToken`；
+    远端 FIN 且无缓冲数据时 `Read` 返回 `UV_EOF`，`Shutdown` 半关，`Close` 立即 `Reset`。
+- 构建开关：`UVPP_TRANSPORT_NEGOTIATE` 与 `UVPP_TRANSPORT_ADAPTERS`（均默认 ON，PUBLIC 宏
+  `UVPP_HAS_TRANSPORT_NEGOTIATE` / `UVPP_HAS_TRANSPORT_ADAPTERS`）；`transport.h` 条件导出；两个开关关闭的
+  独立构型已编译验证。
+- 测试：新增 `tests/unit/transport/capabilities_test.cc`（编解码往返、未知字段透传、非法版本、交集协商与旧对端降级、
+  按 tag 默认策略、`MockStream` 上能力交换与畸形包拒绝）与 `tests/unit/transport/stream_adapter_test.cc`
+  （P2P mux 统一流读写/半关 EOF/关闭/取消；WebSocket 统一流多段写入合并/读取/关闭帧 EOF/关闭后写拒绝）；
+  全量 **724 tests, 0 failed**（ASan 单独验证两个新用例通过）。
+
 ## 3.67.0
 
 ### 统一传输底座 P0（第二步）：多角色 `Node` + 统一 `ConnectionManager`

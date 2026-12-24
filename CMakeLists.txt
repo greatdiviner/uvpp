@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.67.0
+  VERSION 3.68.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -134,6 +134,10 @@ option(UVPP_DEPS_SHARED
 option(UVPP_LOG_MARS_XLOG
   "Build the optional log::MarsXlog adapter (requires Mars xlog headers + library)"
   OFF)
+option(UVPP_TRANSPORT_NEGOTIATE
+  "Build the transport capability bitmap negotiation (uvpp::transport::Capabilities)" ON)
+option(UVPP_TRANSPORT_ADAPTERS
+  "Build unified Stream adapters for WebSocket and p2p::Mux" ON)
 option(UVPP_TRANSPORT_MANAGER
   "Build the unified transport Node and ConnectionManager (uvpp::transport)" ON)
 option(UVPP_METRICS
@@ -419,6 +423,20 @@ if(UVPP_TRANSPORT_MANAGER)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_MANAGER=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_MANAGER=0)
+endif()
+
+if(UVPP_TRANSPORT_NEGOTIATE)
+  target_sources(uvpp PRIVATE src/transport/capabilities.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_NEGOTIATE=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_NEGOTIATE=0)
+endif()
+
+if(UVPP_TRANSPORT_ADAPTERS)
+  target_sources(uvpp PRIVATE src/transport/stream_adapter.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_ADAPTERS=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_ADAPTERS=0)
 endif()
 
 if(UVPP_FEC)
@@ -842,6 +860,8 @@ if(UVPP_BUILD_TESTS)
     tests/test_transport_router.cc
     tests/unit/transport/context_test.cc
     tests/unit/transport/manager_test.cc
+    tests/unit/transport/capabilities_test.cc
+    tests/unit/transport/stream_adapter_test.cc
     tests/test_rate_limit.cc
     tests/test_api_surface.cc
     tests/test_stream_server.cc

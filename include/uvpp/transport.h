@@ -13,3 +13,9 @@
 #include <uvpp/transport/manager.h>
 #include <uvpp/transport/node.h>
 #endif
+#if defined(UVPP_HAS_TRANSPORT_NEGOTIATE) && UVPP_HAS_TRANSPORT_NEGOTIATE
+#include <uvpp/transport/capabilities.h>
+#endif
+#if defined(UVPP_HAS_TRANSPORT_ADAPTERS) && UVPP_HAS_TRANSPORT_ADAPTERS
+#include <uvpp/transport/stream_adapter.h>
+#endif

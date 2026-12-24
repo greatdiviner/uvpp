@@ -114,8 +114,19 @@
   `version`、`transports` 位图、`encryption`、`fec`、`compression`、`cc`、`multipath`、`roles`；
   两端取交集并输出 `NegotiationResult`；不支持字段忽略，未知扩展透传；旧对端无能力包时走默认降级。
 - **场景默认策略**：`CapabilityPolicy` 按 `tag` 提供默认值（客户端/服务器间/P2P 可不同）。
-- **开关**：`UVPP_TRANSPORT_NEGOTIATE`（默认 ON；能力包可通过配置关闭）。
+- **开关**：`UVPP_TRANSPORT_NEGOTIATE`（默认 ON；能力包可通过配置关闭）；流适配器独立开关
+  `UVPP_TRANSPORT_ADAPTERS`（默认 ON）；两者关闭时不编译对应源文件并导出
+  `UVPP_HAS_TRANSPORT_NEGOTIATE=0` / `UVPP_HAS_TRANSPORT_ADAPTERS=0`。
 - **验收**：TCP/KCP/QUIC/WS/P2P 上的能力交换与降级；未知能力兼容；每个流适配器跑同一套读写/半关/取消测试。
+- **落地（已完成）**：`include/uvpp/transport/{capabilities,stream_adapter}.h` +
+  `src/transport/{capabilities,stream_adapter}.cc`；`transport::cap` 位常量覆盖 transports/encryption/fec/
+  compression/congestion/multipath/roles，`Capabilities` 经 `tlv::Writer`/`tlv::Map` 编解码，未知字段透传，
+  缺失/非法 version 返回 `UV_EPROTO`；`Negotiate` 取交集并给出 `compatible`/`legacy_peer`，
+  `ExchangeCapabilities` 以 4 字节大端长度 + TLV 交换；`CapabilityPolicy` 按 `ConnectionTag` 给默认角色/传输；
+  `WsStreamAdapter`（依赖 `UVPP_HTTP`）把 WS 数据消息映射为字节流、关闭帧映射 `UV_EOF`，
+  `P2pStreamAdapter` 通过 `SendFn` + `Pump()`/`OnDatagram()` 驱动 `p2p::Mux`，窗口满/无数据时 1ms 协作让出并响应
+  `CancelToken`；`tests/unit/transport/{capabilities,stream_adapter}_test.cc`（6 个用例）；全量 **724 tests, 0 failed**；
+  关闭两个开关的独立构型编译通过。
 
 ### v3.69 — P1 ICE 套件增强（Trickle + 策略）
 
