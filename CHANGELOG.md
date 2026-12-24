@@ -1,3 +1,37 @@
+## 3.71.0
+
+### 统一传输底座 P1：接入控制、QoS/带宽预算与 TLS/mTLS 安全策略
+
+- 新增 `include/uvpp/transport/access_policy.h` + `src/transport/access_policy.cc`：
+  - `transport::Cidr`：IPv4/IPv6 CIDR 与裸地址解析（`/prefix` 范围校验），`Matches()` 支持 IPv4-mapped IPv6（`::ffff:a.b.c.d`）匹配 IPv4 网段；非法输入 `UV_EINVAL`。
+  - `transport::AccessPolicy`：IP/CIDR 白名单 + 黑名单（deny 优先；白名单非空时未命中拒；可配默认拒绝）、
+    按 `ConnectionTag` 的连接配额与总连接数配额、每 IP 与全局限速（令牌桶）；错误码区分 ACL 拒绝
+    `UV_EACCES`、配额拒绝 `UV_EMFILE`、限流 `UV_EAGAIN`；`AccessLease` 为 move-only RAII 租约，析构/`Reset()`
+    归还名额，拒绝时向全局桶回退已扣令牌；peer 跟踪表有界并按最久未使用淘汰。
+  - 预设策略：`Default()`、`StrictClient()`、`ServerToServer()`、`AllowlistOnly()`，服务器间宽松、客户端严格。
+  - `transport::NodeOptions::access_policy`：`Node::Listen()` 在 Adopt 前执行 `Acquire()`，被拒连接直接关闭且不进入
+    用户处理器，准入租约在用户处理器返回/连接结束时自动释放（`UVPP_DEFER`）。
+- 新增 `include/uvpp/transport/qos_policy.h` + `src/transport/qos_policy.cc`：
+  - `transport::QosPolicy`：把 `TrafficPriority` 映射为 `throttle::Priority`（信令/高 → high，普通/低 → normal，
+    后台 → background）并给出 `WeightedQueue` 权重/队列选项；`SignalingFirst()` 预设 16:2:1；
+    `Push()` 便捷封装按优先级或 `ConnectionContext` 入队。
+  - `transport::BudgetPolicy`：按 `ConnectionTag` 的带宽令牌桶（不限/限速、突发默认 `max(rate*0.1, 1)` 字节），
+    `TryConsume()` 不足报 `UV_EAGAIN`，`NanosUntil()` 返回等待时间（超突发返回 `UINT64_MAX`），`Refund()` 退回取消发送，
+    统计按 tag 记录消耗/拒绝/退回。
+- 新增 `include/uvpp/transport/security_profile.h` + `src/transport/security_profile.cc`：
+  - `transport::SecurityMode`（TLS client/server、mTLS client/server）与 `SecurityProfileOptions` 预设
+    `TlsClient()`/`TlsServer()`/`MutualTlsClient()`/`MutualTlsServer()`，封装 CA/系统信任库、SNI、ALPN、cipher 列表。
+  - `transport::SecurityProfile`：`Create()` 校验必填证书/CA 并构建 `TlsContext`；mTLS server 开启
+    `require_client_certificate`；`RotateCertificate()` 原子换入新上下文且失败保留旧上下文；
+    `CheckExpiry()` 输出证书到期时间、剩余天数与预警状态（支持注入时间）；TLS 未编译时返回 `UV_ENOTSUP`。
+- 新增编译开关 `UVPP_TRANSPORT_POLICY`（默认 ON，PUBLIC 宏 `UVPP_HAS_TRANSPORT_POLICY`；关闭后三个策略模块
+  源码与头文件完全裁剪，`NodeOptions` 不暴露 `access_policy`）；`transport.h` 条件包含新头。
+  DTLS 仍作为后续可选实验插件规划项，未纳入本版本默认构型。
+- 测试：新增 `tests/unit/transport/policy_test.cc`（9 个用例，覆盖 CIDR/ACL/配额与租约/限流与回退/Node 监听准入/
+  QoS 权重与防饿死/带宽预算/SecurityProfile 校验、轮换、到期/mTLS 握手成功与拒绝），全量 **748 tests, 0 failed**；
+  关闭 `UVPP_TRANSPORT_POLICY`/`MULTIPATH`/`NEGOTIATE`/`ADAPTERS` 的独立构型编译并运行 726 用例通过；
+  Windows x86_64（zig c++ 目标，且无 TLS 宏）与 Android arm64（NDK r27c）三个新源文件对象编译通过。
+
 ## 3.70.0
 
 ### 统一传输底座 P1：多路径评估（PathSet/PathStream）与迁移 hint（MigrationCoordinator）

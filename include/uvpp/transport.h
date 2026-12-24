@@ -23,3 +23,8 @@
 #include <uvpp/transport/migration.h>
 #include <uvpp/transport/path_set.h>
 #endif
+#if defined(UVPP_HAS_TRANSPORT_POLICY) && UVPP_HAS_TRANSPORT_POLICY
+#include <uvpp/transport/access_policy.h>
+#include <uvpp/transport/qos_policy.h>
+#include <uvpp/transport/security_profile.h>
+#endif

@@ -190,6 +190,22 @@ Result<std::shared_ptr<StreamServer>> Node::Listen(const Endpoint& local,
       co_return;
     }
     const ConnectionContext context = MakeAcceptedContext(*raw, self->impl_->options);
+#if defined(UVPP_HAS_TRANSPORT_POLICY) && UVPP_HAS_TRANSPORT_POLICY
+    AccessLease access_lease;
+    if (self->impl_->options.access_policy) {
+      AccessRequest request;
+      request.remote = context.remote;
+      request.tag = context.tag;
+      request.tenant = context.tenant;
+      auto acquired = self->impl_->options.access_policy->Acquire(request);
+      if (!acquired) {
+        raw->Close();
+        co_return;
+      }
+      access_lease = std::move(*acquired);
+    }
+    UVPP_DEFER(access_lease.Reset());
+#endif
     auto adopted = self->impl_->manager->Adopt(std::move(raw), context);
     if (!adopted) co_return;
     const ConnectionId id = adopted->id;

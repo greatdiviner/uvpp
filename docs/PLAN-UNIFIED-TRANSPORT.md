@@ -190,6 +190,22 @@
 - `SecurityProfile`：封装客户端 TLS 校验、服务器间 mTLS（`require_client_certificate`）、
   证书轮换/到期预警；DTLS 以 `UVPP_DTLS` 可选插件形式另立实验 API，不纳入默认构型。
 - **验收**：限流/配额拒绝路径错误码；ACL 命中；mTLS 双向认证失败/成功；QoS 权重下高优先级不被后台流量饿死。
+- **落地（已完成）**：`include/uvpp/transport/{access_policy,qos_policy,security_profile}.h` +
+  `src/transport/{access_policy,qos_policy,security_profile}.cc`，编译开关 `UVPP_TRANSPORT_POLICY`（默认 ON，
+  PUBLIC 宏 `UVPP_HAS_TRANSPORT_POLICY`）：
+  - `transport::Cidr`（IPv4/IPv6/裸地址解析，IPv4-mapped 匹配）与 `transport::AccessPolicy`（白/黑名单、默认拒绝、
+    每 tag/总连接配额、每 IP/全局限速，`UV_EACCES`/`UV_EMFILE`/`UV_EAGAIN`，move-only `AccessLease` RAII 归还，
+    有界 peer 表、`Default`/`StrictClient`/`ServerToServer`/`AllowlistOnly` 预设）；`NodeOptions::access_policy`
+    使 `Node::Listen()` 在 Adopt 前准入并在用户处理器结束时自动释放租约。
+  - `transport::QosPolicy`（`TrafficPriority` → `throttle::Priority` 映射与 `WeightedQueue` 权重，`SignalingFirst`
+    预设、`Push` 封装）与 `transport::BudgetPolicy`（按 tag 带宽令牌桶，`TryConsume`/`NanosUntil`/`Refund`/统计）。
+  - `transport::SecurityProfile`（TLS client/server 与 mTLS client/server 预设、CA/默认信任库、mTLS 服务端
+    `require_client_certificate`、`RotateCertificate` 原子轮换且失败保留旧上下文、`CheckExpiry` 支持注入时间）；
+    TLS 关闭时 `Create`/`CheckExpiry` 返回 `UV_ENOTSUP`。
+  - DTLS 保持为后续可选实验插件，不在本版本默认构型内。
+  - 验证：`tests/unit/transport/policy_test.cc` 9 用例；全量 **748 tests, 0 failed**；关闭
+    `UVPP_TRANSPORT_POLICY`/`MULTIPATH`/`NEGOTIATE`/`ADAPTERS` 的独立构型 726 全绿；Windows x86_64（zig c++，无 TLS 宏）与 Android arm64（NDK r27c）
+    新源文件对象编译通过。
 
 ### v3.72 — P1 通用分片传输与完整性钩子
 

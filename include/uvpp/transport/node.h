@@ -17,6 +17,9 @@
 #include <uvpp/transport/context.h>
 #include <uvpp/transport/manager.h>
 #include <uvpp/transport_router.h>
+#if defined(UVPP_HAS_TRANSPORT_POLICY) && UVPP_HAS_TRANSPORT_POLICY
+#include <uvpp/transport/access_policy.h>
+#endif
 
 #include <chrono>
 #include <cstdint>
@@ -38,6 +41,11 @@ struct NodeOptions {
   TrafficPriority accept_priority = TrafficPriority::kNormal;
   std::string tenant;
   bool auto_register = true;  ///< Dial/Listen results are adopted by the manager
+#if defined(UVPP_HAS_TRANSPORT_POLICY) && UVPP_HAS_TRANSPORT_POLICY
+  /// Optional inbound admission policy applied by Listen() before adopting
+  /// accepted streams; the lease is held until the user handler returns.
+  std::shared_ptr<AccessPolicy> access_policy;
+#endif
 };
 
 class UVPP_API Node final : public std::enable_shared_from_this<Node> {
