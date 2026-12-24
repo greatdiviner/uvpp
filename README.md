@@ -4,7 +4,7 @@
 
 - libuv 版本：**v1.53.0**（CMake 默认值，可通过 `UVPP_LIBUV_TAG` 改）；**最低 1.41.0**，低版本在 configure 阶段直接失败，`src/version.cc` 的 `static_assert` 再兜一层
 - 语言 / 编译器下限：**C++23**，GCC ≥ 11、Clang ≥ 16、MSVC ≥ 19.35（VS 2022 17.5）；低于门槛时 configure 直接给出人话报错。无第三方依赖（除 libuv 本身）；库目标默认以 `-fno-exceptions` / `/EHs-c-` 编译
-- 已实测（v4.06）：Linux x86_64 / GCC 11.4 —— 默认构型 **798 单测全绿**（103 组）、插件全开构型 **808 单测全绿**（104 组，含 RPC pending、KCP conv 协商/迁移/自动协商拨号与统一 P2P 协商用例）；`UVPP_P2P_NEGOTIATION=OFF` 可裁剪构型构建与测试通过；v4.06 新增的 `p2p_negotiate.cc`/`signaling_transport.cc` 与两个测试在 Windows x64（Zig）、Android arm64（NDK）、macOS arm64（Zig）目标对象编译通过；不涉及旧版独立完成的 shared+static 安装与 `find_package(uvpp)` consumer 验证
+- 已实测（v4.07）：Linux x86_64 / GCC 11.4 —— 默认构型 **810 单测全绿**（106 组）、插件全开构型 **820 单测全绿**（107 组，含 RPC pending、KCP conv 协商/迁移/自动协商拨号与统一 P2P 协商/单 UDP 主套接字用例）；`UVPP_P2P_NEGOTIATION=OFF` 可裁剪构型 **780 单测全绿**；v4.07 新增的 `p2p_wire.cc`/`p2p_udp.cc`/`p2p_path.cc` 与三个测试在 Windows x64（Zig）、Android arm64（NDK）、macOS arm64（Zig）目标对象编译通过；不涉及旧版独立完成的 shared+static 安装与 `find_package(uvpp)` consumer 验证
 - 已具备构建支持：macOS arm64、Linux x86_64、Android arm64-v8a、iOS arm64（交叉编译默认关测试，需对应 SDK/NDK 实机验证）
 
 ## 错误处理：只有错误码
@@ -147,6 +147,7 @@ auto session = co_await (*client)->Dial("example.com", 9000);   // tcp::Session 
 | **`KcpConn`**（`-DUVPP_KCP=ON`，默认开） | vendored `ikcp`，无 libuv 原语 | **socket-free 的 ARQ**：`Send`/`Recv`/`Input`/`Update`/`Check` 全是对内存状态的调用，唯一出口是 `OutputFn`——所以它能在测试里跑虚拟链路（虚拟时钟 + 丢包模型），也能接在任何数据报通道上 | 无约束（不碰 loop，不碰 socket） |
 | **`KcpStream` / `KcpListener`** | `uv_udp_t` + `uv_timer_t` | **KCP 当传输用**：`KcpListener` 一个 socket 按 conv 分用会话，`KcpStream` 是 `Stream`（`Read`/`WriteV`/`Drain`/`Shutdown` 全可用；`Read` 单读者，第二个并发读者拿 `UV_EBUSY`），半关闭是 8 字节 FIN 数据报（每 200ms 重发，最多 20 次）；档位 `normal/fast/fast2/fast3/manual` 与 kcptun 同名同参；可选 `kcp_conv.h` + `kcp_migration.h`（`UVPP_KCP_CONV_MIGRATION`，默认开）提供节点级 conv 分配表、UVKC Ping/Pong 协商与 4 字节会话 Tag，可通过 `AttachConvNegotiator`/`AttachKcpConvNegotiator` 挂到监听器或 P2P socket；`ConfigureMigration`/`ConfigureKcpMigration` 注入 `KcpAuthProvider` 后支持密文认证迁移，明文 Tag 自动迁移需显式开启（默认关，公网禁用） | 协程内，loop 线程 |；`DialNegotiated`/`p2p::Socket::DialKcpNegotiated` 为协程自动协商建连入口（UVKC Ping/Pong、conv/tag、fail closed）；`AttachConvRegistry` 在关闭/拆除时释放 conv
 | **`P2pNegotiation*` / `SignalingTransportDialer`**（`uvpp/p2p_negotiate.h`、`uvpp/signaling_transport.h`，v4.06） | 传输无关（信令竞速适配 QUIC/TCP+TLS） | **统一 P2P 打洞协商控制面**：UVNP 固定 20B 信封 + TLV（`Offer/Answer/Candidate/Select/Commit/Abort`）、canonical transcript、固定上限与未知 critical 拒绝/可选透传；能力交集（不信任对端自报 modes）、整数权重评分 + tie-break 确定性选型（公网 TCP/TLS 直连 → QUIC → KCP → KCP+FEC，明文 fail closed）；协商状态机（重复/乱序/nonce/超时/abort/cancel）；信令通道固定 QUIC 密文 + TCP/TLS 密文并发 Happy Eyeballs 竞速，先安全握手者留用、败者取消，安全失败不换传输绕过，全失败指数退避+jitter，胜出类型 TTL 缓存为下次粘性首选，`SignalingKeepalive` 计量 QUIC idle/TCP ping-pong | 协程内，loop 线程 |
+| **`UdpMainSocket` / `PathProbe` / `PathSet` / `EncodeUvnpProbe`**（`uvpp/p2p_udp.h`、`uvpp/p2p_path.h`、`uvpp/p2p_wire.h`，v4.07） | UDP 单主套接字 + 回调 sink（QUIC/KCP/STUN/Binder/Probe 共用） | **PCDN-P2P 数据面基础**：单 UDP socket 固定端口/冲突轮换/不 connect、STUN 原生透传与严格收包顺序、全局+每源令牌桶前置限流；20B UVNP 头 v1/v2 分派；固定 Binder/Probe（含 `k_path` MAC 与防放大）、内置 proto3 wire（无 libprotobuf）编码 v2 协商消息；候选 pair 并发打洞探测、PMTU 阶梯、PathSet 排名与失败冷却 | loop 线程 |
 | **`quic::Client` / `quic::Server` / `quic::Session`**（`-DUVPP_QUIC=ON`，默认关，需 msquic） | msquic（`libmsquic`，`-DUVPP_MSQUIC_ROOT=<prefix>`） | **QUIC 传输**：`Session` 实现 `Stream`（一条双向流 = 一个会话），形状对齐 `tcp::`；`Shutdown()` 是 FIN，`Close()` 在对端已 FIN 时优雅发 FIN/否则 RESET，客户端关闭会关连接；证书/私钥走文件、ALPN 两端匹配、`verify_peer` 可校验证书；`Options::allow_plaintext` 仅基准用且需两端同时开启；回调经 `LoopGate` 回到 loop 线程，loop 先销毁也不 UAF | 协程内，loop 线程（msquic 回调跨线程 `Post`） |
 | `ConnectTo` / `WriteTo` / `ReadFrom` / `ConnectPipe` / `Lookup` | `uv_connect` / `uv_write` / `uv_read` / `getaddrinfo` | **`co_await` 版 I/O**，失败以 `int` 错误码返回，不用异常 | 协程内，loop 线程 |
 
@@ -860,7 +861,57 @@ for (;;) {
 
 `third_party/kcp/ikcp.c` 打了 patch 0001：`ikcp_encode16u/decode16u/encode32u/decode32u` 四个函数改成调用 `uvpp/detail/endian.h` 的 `memcpy` + 显式小端实现。上游是 `*(IUINT32*)p = l`（未对齐即 UB，靠 `IWORDS_BIG_ENDIAN || IWORDS_MUST_ALIGN` 这种"猜 CPU"的宏来躲），uvpp 的版本没有对齐与别名问题，且把 KCP 头的布局收敛到全库唯一一处。**线上 24 字节头一个 bit 都没变**，仍然和 stock ikcp / kcptun 互通。
 
-### 线程模型与关闭
+### 单 UDP 主套接字与统一报文（v4.07）
+
+v4.07 在 v4.06 的 UVNP 协商层之上落地 PCDN-P2P 数据面基础，三个头文件默认开启且可独立裁剪：
+
+- **统一公共头与 v2 线格式**（`uvpp/p2p_wire.h`，`UVPP_P2P_PROTOBUF_WIRE`）：20B `"UVNP"`
+  头（version/type/flags/session_id/body_len）按 `version` 分派 v1 TLV 与 v2；v2 的
+  Binder 固定 24..64B、Probe 固定 40B body + 可选 payload + 16B MAC（整包 ≤1200B，Pong 回显
+  payload 防放大）、`TYPE_P2P_NEGOTIATE` 为内置最小 proto3 wire 编码的 `NegotiateEnvelope`
+  （整包 ≤1200B，无 libprotobuf 依赖），信令预留 `0x20..0x3F`（body ≤4KB）。冻结契约见
+  [`docs/PROTOBUF.md`](docs/PROTOBUF.md) 与 [`docs/uvnp_v2.proto`](docs/uvnp_v2.proto)。
+- **单 UDP 主套接字**（`uvpp/p2p_udp.h`，`UVPP_P2P_UDP`）：`UdpMainSocket::Create` 绑定固定本地
+  端口（`0.0.0.0`/`::` 可配、不 `connect`），首选端口冲突按 `fallback_port_count` 自动轮换并回调
+  `on_port_selected(final_port)`；发送侧 STUN/TURN 原生报文不加私有头、P2P 私有报文统一加头；
+  收包严格按「长度 → STUN magic `0x2112A442` 透传 → UVNP magic → version/flags/type 分派」
+  处理，入口前置全局 + 每源令牌桶限流，畸形/未知/无 sink 都计入 `UdpMainSocketStats`；
+  Binder、Probe、Negotiate、KCP、QUIC、信令分别通过 sink 回调分发，所有 P2P 流量复用同一 NAT 映射。
+- **打洞、路径探测与排名**（`uvpp/p2p_path.h`）：`PathProbe` 通过 `UdpMainSocket` 收发 Binder/
+  Probe，候选 pair 并发探测（每 pair 200ms × 3、整体 3s 预算、最大 64 pair），Pong 按 txid 匹配
+  并保留 `k_path` MAC 校验（`PathProbeAuth` 未注入时 fail closed `UV_EINVAL`）；`ProbePmtu`
+  按 `{1200,1024,512}` 阶梯探测并在丢包时回落，不依赖 IP 分片；`PathSet` 按「非中继 → 直连公网
+  → RTT 低 → 丢包低 → priority 高 → path_id 小」排名，失败 pair 进入冷却期并保留候选元数据。
+
+```cpp
+#include <uvpp/uvpp.h>
+
+uvpp::p2p::UdpMainSocketOptions opts;
+opts.bind_address = "0.0.0.0";
+opts.port = 0;  // 0 由系统分配；非 0 冲突时自动轮换
+auto sock = uvpp::p2p::UdpMainSocket::Create(&loop, opts);
+if (sock) {
+  auto probe = uvpp::p2p::PathProbe::Create(&loop, *sock, probe_opts);
+  if (probe) {
+    (*sock)->SetSink(uvpp::UvnpMsgType::kBinder,
+                     [p = *probe](const uvpp::Endpoint& from, std::span<const std::uint8_t> d) {
+                       p->OnBinder(from, d);
+                     });
+    (*sock)->SetSink(uvpp::UvnpMsgType::kProbePing,
+                     [p = *probe](const uvpp::Endpoint& from, std::span<const std::uint8_t> d) {
+                       p->OnProbe(from, d);
+                     });
+    auto paths = co_await (*probe)->Probe(candidates, cancel_token);
+  }
+}
+```
+
+测试：`test_p2p_wire` 5 项（proto 原语、公共头/STUN/Binder/Probe 逐字节、v2 六类消息往返、
+v1/v2 互通与 critical fail closed、尺寸上限与非法字段）、`test_p2p_udp` 3 项（严格分派顺序与
+STUN 透传、全局限流 + 每源限流、端口冲突轮换）、`test_p2p_path` 4 项（PathSet 排名与冷却、
+Binder + Ping/Pong 探测、错误 MAC 丢弃与不可达 pair 冷却、并发上限与 PMTU 回落）。
+
+## 线程模型与关闭
 
 一个 `KcpStream`/`KcpListener` 归属一个 loop：`Send` 走 ARQ 队列、`Tick` 是 loop 上的 `Timer`（间隔 = `interval_ms`，最小 10ms）。`Shutdown()` 先 `Drain(0)` 把队列写完，再发 FIN，然后等对端的 FIN 变成 `UV_EOF`。`Close()` 不会丢你已经写进去的字节：队列非空时它进入**有界 linger**（读者拿 `UV_EOF`、写者 `UV_EPIPE`、tick 继续推 ARQ，`Waitsnd() == 0` 之后发 FIN 并重发 3 次才拆 socket），上限由 `SetLingerTimeout()`（默认 5s）封死；队列为空则立即关闭。硬关是 `Abort()`（listener 关停与超时路径用它）。空闲回收用 `SetIdleTimeout()`，默认关。
 
@@ -1614,7 +1665,7 @@ cmake -S . -B build -DUVPP_BUILD_SHARED=ON
 
 ```
 include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h / dns.h，拨号见 dialer.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h，多 loop 见 loop_pool.h，日志见 log.h / log_mmap.h，指标见 metrics.h，接口枚举见 interface.h，主机事实见 os.h，随机数见 random.h，子进程见 process.h，socket 选项见 socket_options.h，分帧见 codec.h，内存传输见 mock_stream.h，过滤器见 filter.h，前向纠错见 fec.h，HTTP 与 WebSocket 见 http.h / websocket.h，高层见 http_client.h / http_server.h / ws_client.h / url.h，内容编码见 compress.h，信令见 signaling*.h（含 signaling_router.h），限速与优先级见 throttle.h，缓存见 cache.h（`Lru`/`Fifo`/`Lfu`/`Slru` + 可选 `WTinyLfu`/`Arc`），热度统计见 heat.h，分片缓存与预读见 piece.h，块存储见 block.h，取片调度见 pcdn_scheduler.h，资源水位见 resource.h，CDN 出片服务见 pcdn_server.h，P2P 多流复用见 p2p_mux.h，任务编排与进度上报见 deploy_task.h，熔断见 circuit_breaker.h，STUN 完整性与主备重传见 stun.h，TURN 客户端见 turn.h（控制面/数据面统一分派 + `SendNow` 同步数据面；中继数据面、ICE-Lite、`Restart()`、每对失败预算与检查限速见 ice.h），摘要与两级校验见 hash.h，KCP 会话与迁移见 kcp_conv.h / kcp_migration.h，QUIC 见 quic.h（封装 msquic，`-DUVPP_QUIC=ON` 默认关），拨测见 probe.h，路由与状态见 transport_router.h / connection_state.h / metric_sink.h / bandwidth_estimator.h，部署与弱网联调见 docs/DEPLOYMENT.md）
-docs/             DEPLOYMENT.md（部署与 netem 联调手册）、DESIGN.md（设计说明）、PLAN-SIGNALING.md（信令与 P2P 排期）、PLAN-PCDN.md（PCDN 部署分发与拨测评估排期）、PLAN-HARDENING.md（21 条加固清单的逐条判定与 v3.53–v3.60 排期）、PLAN-UNIFIED-TRANSPORT.md（统一异步传输底座：三类场景 P0/P1/P2 能力差距与 v3.66–v3.77 排期）、PLAN-PROJECT-LAYOUT.md（core/transport/platform/plugins 目录重构与 v3.78–v3.82 排期）、PLAN-METADATA-STORE.md（元数据存储抽象 + 可选 Memory/SQLite/SQLCipher 插件与 v3.83–v3.86 排期）、PLAN-DEPENDENCY-ABSTRACTION.md（第三方依赖统一抽象接口与适配器与 v3.87–v3.91 排期）、PLAN-DISK-CACHE-GC.md（基于元数据的磁盘缓存清理与 v3.92–v3.94 排期）、PLAN-RESOURCE-QUERY.md（资源节点查询 + block/piece 下载协议 + 并行节点调度/淘汰补充与 v3.95–v3.100 排期）、PLAN-DOWNLOAD-SCHEDULER.md（并行下载节点会话动态管理与请求分配与 v3.99–v4.02 排期）、PLAN-KCP-CONV-MIGRATION.md（KCP conv 协商、会话 Tag 与密文认证/明文 Tag 双路径连接迁移；v4.03–v4.04 已落地，v4.05 收口中）、PLAN-P2P-UNIFIED-NEGOTIATION.md（统一 P2P 打洞建连协议 UVNP：QUIC/KCP × 明文/密文能力协商、Ping/Pong 候选探测、conv/tag/密钥协商、确定性传输选型与连接迁移；v4.06 已落地，v4.07–v4.10 已并入单 UDP 主套接字 + Protobuf 载荷方案）、QUIC-EVAL.md（msquic/xquic/tquic 三栈实测对比与 3.50 选型结论）
+docs/             DEPLOYMENT.md（部署与 netem 联调手册）、DESIGN.md（设计说明）、PLAN-SIGNALING.md（信令与 P2P 排期）、PLAN-PCDN.md（PCDN 部署分发与拨测评估排期）、PLAN-HARDENING.md（21 条加固清单的逐条判定与 v3.53–v3.60 排期）、PLAN-UNIFIED-TRANSPORT.md（统一异步传输底座：三类场景 P0/P1/P2 能力差距与 v3.66–v3.77 排期）、PLAN-PROJECT-LAYOUT.md（core/transport/platform/plugins 目录重构与 v3.78–v3.82 排期）、PLAN-METADATA-STORE.md（元数据存储抽象 + 可选 Memory/SQLite/SQLCipher 插件与 v3.83–v3.86 排期）、PLAN-DEPENDENCY-ABSTRACTION.md（第三方依赖统一抽象接口与适配器与 v3.87–v3.91 排期）、PLAN-DISK-CACHE-GC.md（基于元数据的磁盘缓存清理与 v3.92–v3.94 排期）、PLAN-RESOURCE-QUERY.md（资源节点查询 + block/piece 下载协议 + 并行节点调度/淘汰补充与 v3.95–v3.100 排期）、PLAN-DOWNLOAD-SCHEDULER.md（并行下载节点会话动态管理与请求分配与 v3.99–v4.02 排期）、PLAN-KCP-CONV-MIGRATION.md（KCP conv 协商、会话 Tag 与密文认证/明文 Tag 双路径连接迁移；v4.03–v4.04 已落地，v4.05 收口中）、PLAN-P2P-UNIFIED-NEGOTIATION.md（统一 P2P 打洞建连协议 UVNP：QUIC/KCP × 明文/密文能力协商、Ping/Pong 候选探测、conv/tag/密钥协商、确定性传输选型与连接迁移；v4.06–v4.07 已落地，v4.08–v4.10 规划中；配套 PROTOBUF.md + uvnp_v2.proto 冻结线格式契约）、QUIC-EVAL.md（msquic/xquic/tquic 三栈实测对比与 3.50 选型结论）
 src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；task.cc + coro_io.cc 为协程层；service.cc 为会话登记与优雅关停；resolve.cc + 每平台一个后端；dns.cc 为解析缓存；dialer.cc 为 Happy Eyeballs 竞速；fs.cc）
 tests/            自研轻量测试框架 + 103 组用例（798 个；默认非 QUIC 构型）
 examples/         47 个可运行示例（本机构型，另有 QUIC 示例在 `UVPP_QUIC=ON` 时加入；新增 `deploy_scenarios` 覆盖 client/p2p_peer/server_to_server 三场景；`UVPP_LOG_MMAP=ON` 含 `mmap_logging` 共 46 个；定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 组播与接口 / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停 / 拨号竞速 / TLS 回显与证书轮换 / QUIC 回显（`UVPP_QUIC=ON`） / 消息分帧 / 过滤链 / 丢包链上的 FEC / HTTP / WebSocket / HTTP 客户端（含 ws 回显与优雅停） / 多 loop 同端口服务  / 配置热更新与灰度回滚 / BufferChain 与池水位 / WeightedQueue 与 CookieGuard / HTTP 连接池与路径 MTU / 跨节点 trace 与 loop 看门狗 / 主机事实），全部跑通

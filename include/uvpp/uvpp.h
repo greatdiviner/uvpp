@@ -95,6 +95,9 @@
 #include <uvpp/signaling_policy.h>
 #include <uvpp/p2p.h>
 #include <uvpp/p2p_negotiate.h>
+#include <uvpp/p2p_wire.h>
+#include <uvpp/p2p_udp.h>
+#include <uvpp/p2p_path.h>
 #include <uvpp/signaling_transport.h>
 #include <uvpp/dns.h>
 #include <uvpp/dialer.h>

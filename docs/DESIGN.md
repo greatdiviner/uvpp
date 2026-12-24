@@ -4721,6 +4721,83 @@ delay, dial_fun, cancel, outcomes)`，测试入口改为 `RunDialTask`/`WaitKeep
 Protobuf ≤4KB）、内置最小 proto3 wire 编解码（不引入 libprotobuf）、FEC 仅 KCP 内置可选组件
 以及 v4.06 TLV（v1）到 Protobuf（v2）的 version/flags 兼容演进，并重排 v4.07–v4.10 排期与风险表。
 
+## 17.79 单 UDP 主套接字、UVNP v2 线格式与路径探测（v4.07.0）
+
+**问题**：v4.06 的控制面已经能协商"选谁"，但数据面还缺三块基础设施：所有 P2P/STUN 流量如何
+共享同一条 NAT 映射、线格式如何从 v1 TLV 平滑演进到带硬上限的 Protobuf/固定二进制、以及打洞
+之后如何并发验证候选路径、测 PMTU 并维护可排序的路径集合。v4.07 用 `p2p_wire.h`、`p2p_udp.h`、
+`p2p_path.h` 三个头文件落地，不引入 libprotobuf，全部能力可用编译开关裁剪。
+
+**UVNP v2 线格式（`p2p_wire.h/.cc`）**：公共 20B 头为 `"UVNP" | version(1) | type(1) |
+flags(2) | session_id(8) | body_len(4)`（网络序）。`version=1` 仍按 v4.06 `P2pMessageType`
+与 `kP2pMsgFlag*` 解释，`version=2` 使用 `UvnpMsgType`：Binder `0x01`、ProbePing `0x02`、
+P2P Negotiate `0x03`、KCP `0x04`、QUIC `0x05`、信令 `0x20..0x3F`；flags 七位（Protobuf、
+Critical、Response、Nomination、Relay、Trickle、Authenticated），未知非零位 `UV_ENOTSUP`。
+`ParseUvnpHeader` 校验 magic/version/type/flags 与 `bytes.size() == 20 + body_len`；Binder 与
+Probe 禁止 Protobuf 标志，Negotiate 与信令必须带 Protobuf 标志，否则 `UV_EINVAL`。
+Binder body 固定 24B（txid/challenge/priority/nonce），整包 24..64B；Probe body 固定头 40B
+（path_id/txid/challenge/priority/ttl_ms/seq/payload_len/reserved/sent_ms）+ 不透明 padding
++ 可选 16B `k_path` MAC（`Authenticated` 标志由编码器在传入 MAC 时自动置位，置位却无 MAC
+或 MAC 长度不为 16 返回 `UV_EINVAL`；payload 超过 1124B 或整包超过 1200B 返回 `UV_E2BIG`）；
+`UvnpProbeMacInput` 返回最终包去掉末尾 16B MAC 的字节区间作为签名输入。
+
+**内置最小 proto3 wire**：`ProtoWriter`（受 max_bytes 预算约束，写满返回 `UV_E2BIG`）与
+`ProtoReader`（varint 最多 10 字节且末字节溢出拒绝、fixed32/64、length-delimited、按 wire type
+跳过未知字段，拒绝 group 与字段号 0，长度不得超过剩余缓冲）实现 proto3 子集，无 protoc/
+libprotobuf 依赖。`NegotiateEnvelope` oneof 字段 1..6 对应 Offer/Answer/CandidateSignal/
+Select/Commit/Abort；各消息字段号见 `docs/PROTOBUF.md` 与 `docs/uvnp_v2.proto`。Capability
+在 1..7 规划字段外追加 8=`transport`、9=`security`，编码写全、解码优先扩展否则由 mask 推断，
+保证逐项往返无损；v1 `extra_tlvs` 以规范 TLV blob 装入各消息扩展字段，critical TLV 编解码两端
+都 `UV_ENOTSUP`，未知可选 TLV 透传。所有长度/数量硬上限：整包 1200B（信令 4096B）、
+候选 32、能力 8、accepted ids 32、key_share/peer_id 256B、ticket/reason 2048B。v2 入口
+`EncodeUvnpNegotiationPacket`/`DecodeUvnpNegotiationPacket`/`PeekUvnpNegotiationType`
+同时理解 v1/v2；旧 `EncodeP2p*`/`DecodeP2pMessage` 保持不变以维持 v1 调用方与互通用例。
+
+**单 UDP 主套接字（`p2p_udp.h/.cc`）**：`UdpMainSocket::Create(loop, options)` 校验 loop/选项后
+在 `bind_address`（默认 `0.0.0.0`，可配 `::`）上绑定 `port`，不调用 `connect`，收发统一走
+`recvfrom/sendto`。首选端口绑定失败（如 `UV_EADDRINUSE`）时从 `fallback_port_start`（0 表示
+preferred+1，范围 1024..65535 回绕）起最多尝试 `fallback_port_count=8` 个备选，成功后
+`stats.port_rotations = 尝试序数` 并回调 `on_port_selected(final_port)`；port=0 时直接由系统
+分配。发送侧 `SendRaw` 原样发 STUN/TURN，`SendPrivate`/`SendPacket` 封装 v2 头，`SendPacket`
+接受已编码完整包。接收路径严格有序：状态失败计数 → `<4B` 丢弃 → 全局令牌桶（默认 50000/s、
+burst 10000）→ 每源令牌桶（默认 5000/s、burst 1000，FNV 哈希端点，最多跟踪 4096 源，表满淘汰
+最旧）→ 前 4 字节等于 STUN magic `0x2112A442` 时 `<20B` 记 malformed、否则原样交 `StunSink`
+→ `<20B` too_short → magic 非 `"UVNP"` 记 unknown_magic → 头解析（`UV_ENOTSUP` 计 unsupported，
+其余 malformed）→ v1 协商交 `SignalingSink`；v2 按类型校验 Binder 总长 24..64 且 body=24、
+Probe 总长 ≤1200 且 body≥40、Negotiate ≤1200 且带 Protobuf、信令 body≤4096 且带 Protobuf，
+然后调用对应 sink；sink 缺失计 `dropped_no_sink`；全部计数在 `UdpMainSocketStats`。KCP/QUIC
+通过 `SetSink(kKcpPayload/kQuicPayload)` 回调喂入、发包复用 `SendRaw/SendPacket`，共用同一个
+socket 与 NAT 映射，默认不拆控制/数据双 socket。
+
+**路径探测与 PathSet（`p2p_path.h/.cc`）**：`PathProbe::Create` 要求 `PathProbeAuth` 的
+`sign` 与 `verify` 同时有效，否则 fail closed `UV_EINVAL`；也要求 loop 与已绑定的
+`UdpMainSocket`。`SendBinder` 发固定 Binder，`OnBinder` 对同 session 的非应答包回显
+`Response`（保留入站方向位并清除出站方向位），`stats.binders_sent/received` 计数。
+`ProbePair` 对单个 `CandidatePair` 以 `retry_interval=200ms`、`max_attempts=3` 发送 Probe Ping
+（带 `ProbePmtu` 时按 payload 目标大小填充），等待 Pong 时通过 `waiters_`（txid → channel +
+challenge）唤醒，每次等待受 `Deadline` 约束并可被 `CancelToken` 取消；`OnProbe` 校验
+session/path/`k_path` MAC（`UvnpProbeMacInput` + `verify`，失败直接丢弃并计 `bad_mac`），
+收到 Ping 且 MAC 合法时回 Pong 并原样回显 payload 大小（防放大），收到 Pong 唤醒对应 waiter。
+`Probe` 用命名自由协程把最多 `max_pairs=64` 个 pair 并发启动，整体受 `check_timeout=3s`
+Deadline 与 `WhenAll` 约束，每个结果写入 `PathSet`；PMTU 步骤默认 `{1200,1024,512}` 表示
+整包总字节数（固定开销 76B = 20 头 + 40 body + 16 MAC），逐级探测并在超时/丢失时回落，
+成功返回实际可用 payload 字节数。`PathSet` 以 `path_id=(local_id<<16)|remote_id` 为键；
+`UpsertCandidate` 记录 relay/direct_public/priority 元数据，`RecordProbe` 对完整 pair 覆盖
+元数据、对仅含指标的局部结果保留候选属性；`loss_rate=(attempts - (reachable?1:0))/attempts`；
+排名顺序为非中继优先 → direct_public 优先 → RTT 低 → 丢包低 → priority 高 → path_id 小；
+不可达或 `MarkFailed` 的 pair 进入 `pair_cooldown=30s` 冷却并从 `Best()/Ranked()` 排除，到达
+`now_ms >= cooldown_until_ms` 自动恢复；TTL `clock` 由调用方传入毫秒单调时间。
+
+**编译开关与测试**：`UVPP_P2P_UDP`（默认 ON，依赖 `UVPP_P2P_NEGOTIATION`，裁剪时宏
+`UVPP_HAS_P2P_UDP=0` 且不编译 `p2p_udp.cc`/`p2p_path.cc`）；`UVPP_P2P_PROTOBUF_WIRE`（默认 ON，
+裁剪时提供 Binder/Probe 与 v1 解码，不提供 v2 编码入口与 `ProtoWriter/ProtoReader`）；
+`UVPP_P2P_UDP=OFF` 时 `p2p_udp.h`/`p2p_path.h` 为空壳，`UVPP_P2P_PROTOBUF_WIRE=OFF` 时仅隐藏
+proto 与 v2 协商入口、公共头/Binder/Probe 仍可用；两种独立开关组合已做源文件/测试对象编译检查。默认构型新增 `test_p2p_wire` 5 项、`test_p2p_udp` 3 项、
+`test_p2p_path` 4 项；默认构型 810 tests / 0 failed，插件全开 820 tests / 0 failed，
+`UVPP_P2P_NEGOTIATION=OFF` 780 tests / 0 failed，新增源码与测试在 Windows x64/macOS arm64/
+Android arm64 目标对象编译通过。`docs/PROTOBUF.md` + `docs/uvnp_v2.proto` 为冻结线格式契约，
+后续 v4.08 接入 X25519+HKDF-SHA256 密钥调度、KCP 数据面与完整 Protobuf 协商闭环。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

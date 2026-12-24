@@ -1,8 +1,10 @@
 # 统一 P2P 打洞建连与多传输协商规划（v4.06–v4.10）
 
-> 状态：**v4.06 已落地**（UVNP v1 消息层/能力交集/确定性选型/信令竞速，默认构型 798 tests 全绿）；
-> v4.07–v4.10 规划中，已并入最新「PCDN-P2P 单 UDP 主套接字 + Protobuf 载荷 + 统一报文格式」
-> 完整方案（见 §2.3）。排期 **v4.06–v4.10**，接在 KCP conv/迁移计划（v4.03–v4.05）之后。
+> 状态：**v4.06–v4.07 已落地**（v4.06：UVNP v1 消息层/能力交集/确定性选型/信令竞速；v4.07：
+> 单 UDP 主套接字、UVNP v2 公共头与 proto 子集、Binder/Probe/PMTU、PathSet 排名与冷却；默认
+> 构型 810 tests 全绿）；v4.08–v4.10 规划中，已并入最新「PCDN-P2P 单 UDP 主套接字 + Protobuf
+> 载荷 + 统一报文格式」完整方案（见 §2.3）。排期 **v4.06–v4.10**，接在 KCP conv/迁移计划
+> （v4.03–v4.05）之后。
 > 目标：在统一打洞建连协议（下称 **UVNP**，uvpp Negotiation Protocol）之上，同时支持
 > **TCP / QUIC / KCP** 三种数据面与 **密文认证 / 传输原生 TLS / 明文 Tag** 安全模式；信令通道
 > 与 P2P 数据面都按明确的加密传输优先级自动建连与回退，支持候选地址 Ping/Pong 探测、能力协商、
@@ -673,7 +675,7 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 - 实测：默认构型 798 tests 全绿（含 `p2p_negotiate` 9 项 + `signaling_transport` 9 项）；
   `UVPP_P2P_NEGOTIATION=OFF` 构型可构建。已落地为 v4.6.0。
 
-### v4.07 — 单 UDP 主套接字、统一报文头、Binder/Ping-Pong 与 PathSet
+### v4.07 — 单 UDP 主套接字、统一报文头、Binder/Ping-Pong 与 PathSet（✅ 已完成）
 - 新增 `p2p_wire.h/.cc`：`UvnpHeader` 固定 20B 编解码与私有 `msg_type` 枚举；
   `TYPE_BINDER` 24–64B 固定二进制；`TYPE_PROBE_PING/PONG` 固定简单结构 ≤1200B；内置最小
   proto3 wire 编解码器（varint/fixed/length-delimited/未知字段策略，**不引入 libprotobuf**），
@@ -694,6 +696,16 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 - 测试：公共头/msg_type/Binder/Probe 逐字节往返与截断越界、STUN 原生透传与并发收包、
   私有 magic 冲突丢弃、端口占用自动轮换与最终端口上报、限流/畸形包/未知类型计数、
   回环 UDP 双端打洞 + Binder + Probe + PathSet + PMTU 回落、Protobuf v1/v2 互通与 fuzz 基础用例。
+- **落地结果（v4.7.0）**：新增 `p2p_wire.h/.cc`、`p2p_udp.h/.cc`、`p2p_path.h/.cc` 与
+  `docs/PROTOBUF.md` + `docs/uvnp_v2.proto` 冻结契约；`UdpMainSocket` 单 socket 端口轮换/
+  STUN 透传/全局+每源令牌桶/严格分派顺序/统计；`NegotiateEnvelope` 六类消息 proto3 子集往返、
+  v1/v2 双版本入口与 critical TLV fail closed；`PathProbe` 并发探测/MAC 校验/防放大/PMTU
+  `{1200,1024,512}`，`PathSet` 直连优先排名、丢包统计与失败冷却，局部指标不覆盖候选元数据。
+  默认构型 810 tests / 0 failed（新增 `test_p2p_wire` 5、`test_p2p_udp` 3、`test_p2p_path` 4）；
+  插件全开 820 tests / 0 failed；`UVPP_P2P_NEGOTIATION=OFF` 780 tests / 0 failed；新增 6 个
+  源码/测试文件在 Windows x64、macOS arm64、Android arm64 目标对象编译通过。§9 中 v4.07
+  开关语义按实际落地：`UVPP_P2P_PROTOBUF_WIRE=OFF` 时提供 Binder/Probe 与 v1 解码、不提供
+  v2 编码入口（而非编码回退 v1），`UVPP_P2P_UDP=OFF` 同时裁剪 `p2p_udp.cc`/`p2p_path.cc`。
 
 ### v4.08 — 密钥调度、Protobuf 协商闭环与 KCP 数据面统一接入
 - 新增 `KcpAuthProvider` 的 X25519+HKDF-SHA256 适配器（或可插拔密码适配器接口）；

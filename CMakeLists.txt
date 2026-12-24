@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 4.6.0
+  VERSION 4.7.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -118,6 +118,12 @@ option(UVPP_P2P_QUIC
   OFF)
 option(UVPP_P2P_TCP
   "Enable the TLS-over-TCP adapter for unified P2P negotiation (requires UVPP_TLS to take effect)"
+  ON)
+option(UVPP_P2P_UDP
+  "Build the single UDP main socket and UDP path probing layer (requires UVPP_P2P_NEGOTIATION)"
+  ON)
+option(UVPP_P2P_PROTOBUF_WIRE
+  "Enable UVNP v2 built-in proto3 wire codec and Protobuf negotiation payloads (no libprotobuf)"
   ON)
 option(UVPP_KCP_FEC
   "Enable KCP built-in optional FEC (lands with the KCP FEC adapter in v4.08; OFF until vendored ikcp exposes it)"
@@ -577,10 +583,21 @@ if(UVPP_KCP_FEC)
     "keep UVPP_KCP_FEC=OFF until the v4.08 KCP FEC adapter lands")
 endif()
 if(UVPP_P2P_NEGOTIATION)
-  target_sources(uvpp PRIVATE src/p2p_negotiate.cc src/signaling_transport.cc)
+  target_sources(uvpp PRIVATE src/p2p_negotiate.cc src/signaling_transport.cc src/p2p_wire.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_NEGOTIATION=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_NEGOTIATION=0)
+endif()
+if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_PROTOBUF_WIRE)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_PROTOBUF_WIRE=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_PROTOBUF_WIRE=0)
+endif()
+if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_UDP)
+  target_sources(uvpp PRIVATE src/p2p_udp.cc src/p2p_path.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_UDP=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_UDP=0)
 endif()
 if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_QUIC AND UVPP_QUIC)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC=1)
@@ -1049,6 +1066,15 @@ if(UVPP_BUILD_TESTS)
   endif()
   if(UVPP_P2P_NEGOTIATION)
     target_sources(uvpp_tests PRIVATE tests/test_p2p_negotiate.cc tests/test_signaling_transport.cc)
+    if(UVPP_P2P_PROTOBUF_WIRE)
+      target_sources(uvpp_tests PRIVATE tests/test_p2p_wire.cc)
+    endif()
+    if(UVPP_P2P_UDP)
+      target_sources(uvpp_tests PRIVATE tests/test_p2p_path.cc)
+      if(UVPP_P2P_PROTOBUF_WIRE)
+        target_sources(uvpp_tests PRIVATE tests/test_p2p_udp.cc)
+      endif()
+    endif()
   endif()
   if(UVPP_HTTP)
     target_sources(uvpp_tests PRIVATE tests/test_http.cc tests/test_websocket.cc tests/test_url.cc

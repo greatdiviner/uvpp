@@ -1,3 +1,53 @@
+## 4.7.0
+
+### 单 UDP 主套接字、UVNP v2 线格式与 PathSet/PMTU 探测（v4.07）
+
+- 新增 `include/uvpp/p2p_wire.h` + `src/p2p_wire.cc`（`UVPP_P2P_NEGOTIATION`；v2 编码受
+  `UVPP_P2P_PROTOBUF_WIRE` 控制，默认 ON）：20B `"UVNP"` 公共头 `ParseUvnpHeader` 按 `version`
+  分派 v1 TLV 与 v2；v2 `UvnpMsgType` 定义 Binder/Probe/P2P Negotiate/KCP/QUIC 与信令区间
+  `0x20..0x3F`，flags 7 位已知掩码；Binder 固定 24B body（整包 24..64B）；Probe 固定 40B
+  body + 可变 padding + 可选 16B `k_path` MAC（整包 ≤1200B，payload 上限 1124B 超限 `UV_E2BIG`）；
+  内置最小 proto3 wire（`ProtoWriter`/`ProtoReader`，varint/fixed32/64/length-delimited/未知
+  字段跳过，拒绝 group 与字段 0，所有长度/嵌套/varint 硬上限）编码 `NegotiateEnvelope`
+  oneof（Offer/Answer/CandidateSignal/Select/Commit/Abort，整包 ≤1200B），不引入 libprotobuf；
+  新增双版本入口 `EncodeUvnpNegotiationPacket`/`DecodeUvnpNegotiationPacket`/
+  `PeekUvnpNegotiationType`，v4.06 的 `EncodeP2p*`/`DecodeP2pMessage` 保持 v1 语义；Negotiate
+  与信令必须带 `kUvnpFlagProtobuf`，Binder/Probe 禁止该标志；Answer flags 写字段 10、TLV blob
+  写字段 11（其余 flags=11/TLV=12/Offer TLV=13 version=14），Capability 追加字段 8/9
+  transport/security 保证无损往返；critical TLV 编解码两端 `UV_ENOTSUP`。
+- 新增 `include/uvpp/p2p_udp.h` + `src/p2p_udp.cc`（`UVPP_P2P_UDP`，默认 ON）：
+  `UdpMainSocket::Create` 单 UDP socket 绑定首选端口（`bind_address` 可配 `0.0.0.0`/`::`、
+  不 `connect`、`recvfrom/sendto`），首选端口 `EADDRINUSE` 时按 `fallback_port_start/count`
+  轮换（端口范围 1024..65535 回绕）并通过 `on_port_selected` 上报最终端口；发送侧
+  `SendRaw` 原样发 STUN/TURN、`SendPrivate/SendPacket` 加 20B UVNP 头；收包严格顺序：状态计数 →
+  `<4B` 丢弃 → 全局令牌桶 → 每源令牌桶（FNV 端点哈希，`max_tracked_sources` 淘汰最旧）→
+  STUN magic `0x2112A442` 原样交 `StunSink` → `<20B`/非 UVNP magic 计数 → 头解析 → v2 按
+  Binder 24..64/body24、Probe ≤1200/body≥40、Negotiate ≤1200+protobuf、信令 body≤4096+protobuf
+  校验并分发到对应 sink（v1 协商交 `SignalingSink`）；`UdpMainSocketStats` 覆盖 datagrams/
+  stun/binder/probe/negotiate/kcp/quic/signaling/too_short/unknown_magic/unknown_type/malformed/
+  unsupported/rate_limited/per_source_limited/dropped_no_sink/recv_errors/send_failures/
+  port_rotations；无 sink 计 `dropped_no_sink`。
+- 新增 `include/uvpp/p2p_path.h` + `src/p2p_path.cc`：`MakeP2pPathId=(local<<16)|remote`、
+  `PathProbeAuth{sign,verify}` 注入 `k_path` MAC（Create 时缺任一回调 fail closed `UV_EINVAL`）；
+  `PathProbe::Create/Probe/ProbePair/ProbePmtu/SendBinder/OnBinder/OnProbe` 协程化探测：每 pair
+  `retry_interval=200ms × max_attempts=3`，整体 `check_timeout=3s` 并发（`max_pairs=64`）后
+  `WhenAll`；waiter 按 txid/challenge 匹配 Pong，Pong 回显请求 payload（`Pong ≤ Ping + 64B`
+  防放大），错误/缺失 MAC 包直接丢弃；PMTU steps `{1200,1024,512}` 为整包总字节数、固定开销
+  76B，丢包逐级回落；`PathSet` Ranking：非中继优先 → direct_public 优先 → RTT 低 → 丢包低
+  （`loss_rate=(attempts - (reachable?1:0))/attempts`，即失败尝试占比）→ priority 高 → path_id 小，失败 pair 按
+  `pair_cooldown=30s` 冷却并从 `Best/Ranked` 排除；`RecordProbe` 对仅含指标的局部结果保留
+  `UpsertCandidate` 注册的 relay/direct/priority 元数据，完整 CandidatePair 结果才覆盖。
+- CMake 版本升至 `4.7.0`，新增 `UVPP_P2P_UDP`、`UVPP_P2P_PROTOBUF_WIRE` 选项与
+  `UVPP_HAS_P2P_UDP`/`UVPP_HAS_P2P_PROTOBUF_WIRE` 宏，`uvpp.h` 伞头接入三个新头，测试注册
+  `test_p2p_wire.cc`（5 项）/`test_p2p_udp.cc`（3 项）/`test_p2p_path.cc`（4 项）。
+- 文档：新增 `docs/PROTOBUF.md` + `docs/uvnp_v2.proto` 冻结线格式契约；更新 `README.md`、
+  `docs/DESIGN.md` §17.79、`docs/PLAN-P2P-UNIFIED-NEGOTIATION.md`（v4.07 标记落地，下一步 v4.08）。
+- 验证：默认构型 810 tests / 0 failed；插件全开构型 820 tests / 0 failed；
+  `UVPP_P2P_NEGOTIATION=OFF` 裁剪构型 780 tests / 0 failed；`UVPP_P2P_UDP=OFF`（仅保留 wire）
+  与 `UVPP_P2P_PROTOBUF_WIRE=OFF`（仅保留 UDP/Path + v1 解码）两种独立开关组合的源文件/测试
+  对象编译通过；测试注册随 `UVPP_P2P_PROTOBUF_WIRE`/`UVPP_P2P_UDP` 条件裁剪；新增源码与测试在
+  Windows x64（Zig）、macOS arm64（Zig）、Android arm64（NDK）目标对象编译通过。
+
 ## 4.6.0
 
 ### 统一 P2P 协商消息层、能力交集、确定性选型与信令竞速（v4.06）

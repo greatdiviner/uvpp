@@ -1,0 +1,132 @@
+// uvpp UVNP v2 wire contract (proto3 subset; no libprotobuf runtime dependency).
+// Frozen field numbers: see docs/PROTOBUF.md and src/p2p_wire.cc golden tests.
+// Every length-delimited field is length- and count-bounded by the decoder.
+
+syntax = "proto3";
+package uvpp.uvnp.v2;
+
+// Nested in a 20-byte UVNP common header (magic "UVNP", version=2, type=0x03,
+// flags=kUvnpFlagProtobuf, session_id, body_len) carried by TYPE_P2P_NEGOTIATE.
+message NegotiateEnvelope {
+  oneof payload {
+    Offer offer = 1;
+    Answer answer = 2;
+    CandidateSignal candidate_signal = 3;
+    Select select = 4;
+    Commit commit = 5;
+    Abort abort = 6;
+  }
+}
+
+message Endpoint {
+  uint32 family = 1;       // 4 or 6
+  uint32 port = 2;
+  bytes address = 3;       // 4 or 16 bytes, network order
+  string host = 4;         // informational only; numeric address is authoritative
+}
+
+message Capability {
+  uint32 data_mode_mask = 1;
+  uint32 security_mask = 2;
+  uint32 migration = 3;
+  uint32 relay = 4;
+  uint32 fec = 5;
+  uint32 preference = 6;
+  uint32 protocol_version = 7;
+  // Extensions keep the (transport, security) pair lossless.
+  uint32 transport = 8;    // 1=quic, 2=kcp, 3=tcp
+  uint32 security = 9;     // 1=aead, 2=transport_native, 3=plain_tag, 4=plain
+}
+
+message Candidate {
+  uint32 id = 1;
+  Endpoint endpoint = 2;
+  uint32 priority = 3;
+  uint32 transport_mask = 4;
+  uint32 reachability = 5;
+  uint32 direct_public = 6;
+  uint32 relay_cost = 7;
+  uint32 latency_ms = 8;
+  uint32 loss_permille = 9;
+}
+
+// v4.06 TLV extensions are carried as an opaque canonical blob:
+// u16 count + repeated (u16 id, u16 flags, u16 len, value bytes), sorted by
+// (id, flags, value). Unknown critical TLVs are rejected on both encode/decode.
+// extra_tlvs fields below hold that blob.
+
+message Offer {
+  uint64 session_id = 1;
+  uint64 nonce = 2;
+  bytes key_share = 3;
+  string local_peer_id = 4;
+  string signaling_ticket = 5;
+  repeated Capability capabilities = 6;
+  repeated Candidate candidates = 7;
+  uint32 preferred_order = 8;
+  uint64 expires_ms = 9;
+  uint32 tie_breaker = 10;
+  uint32 flags = 11;
+  uint32 modes = 12;
+  bytes extra_tlvs = 13;
+  uint32 version = 14;
+}
+
+message Answer {
+  uint64 session_id = 1;
+  uint64 nonce = 2;
+  bytes key_share = 3;
+  repeated Capability capabilities = 4;
+  repeated Candidate candidates = 5;
+  repeated uint32 accepted_candidate_ids = 6;  // varint or packed
+  int32 error_code = 7;
+  uint32 modes = 8;
+  string local_peer_id = 9;
+  uint32 flags = 10;
+  bytes extra_tlvs = 11;
+  uint32 version = 12;
+}
+
+message CandidateSignal {
+  Candidate candidate = 1;
+  uint32 flags = 11;
+  bytes extra_tlvs = 12;
+  uint32 version = 13;
+}
+
+message Select {
+  uint64 session_id = 1;
+  uint32 path_id = 2;
+  uint32 mode = 3;
+  uint32 security = 4;
+  uint32 transport = 7;
+  uint32 local_candidate_id = 8;
+  uint32 remote_candidate_id = 9;
+  uint32 tie_breaker = 10;
+  uint32 flags = 11;
+  bytes extra_tlvs = 12;
+  uint32 version = 13;
+}
+
+message Commit {
+  uint64 session_id = 1;
+  uint32 path_id = 2;
+  uint32 mode = 3;
+  uint32 reserved_error = 4;  // emitted as 0 for field-number compatibility
+  uint32 transport = 6;
+  uint32 security = 7;
+  uint32 conv = 8;
+  uint32 session_tag = 9;
+  uint32 flags = 11;
+  bytes extra_tlvs = 12;
+  uint32 version = 13;
+}
+
+message Abort {
+  uint64 session_id = 1;
+  int32 error_code = 2;
+  string reason = 3;
+  uint32 flags = 11;
+  bytes extra_tlvs = 12;
+  uint32 version = 13;
+}
