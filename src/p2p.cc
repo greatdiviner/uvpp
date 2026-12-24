@@ -91,6 +91,7 @@ struct Socket::Impl {
   bool migration_enabled = false;
   KcpMigrationOptions migration_options;
   std::shared_ptr<KcpAuthProvider> migration_provider;
+  std::map<std::uint16_t, std::shared_ptr<Channel<KcpHandshakeReply>>> pending_dials;
 #endif
 
   bool AllowUnclassified() {
@@ -125,9 +126,27 @@ void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
   const auto span = std::span<const std::uint8_t>(bytes, data.size());
   if (negotiator && IsKcpControl(span)) {
     ++stats.kcp;
-    const auto reply = negotiator->HandleControl(span, MonotonicNanos() / 1000000ull);
+    std::uint16_t pong_a = 0;
+    bool is_pong = false;
+    if (auto decoded = DecodeKcpControl(span);
+        decoded && (*decoded).type == KcpControlMessage::Type::kPong) {
+      is_pong = true;
+      pong_a = (*decoded).a;
+    }
+    auto reply = negotiator->HandleControl(span, MonotonicNanos() / 1000000ull);
     if (reply.send_control && !reply.control_datagram.empty()) {
       (void)socket->TrySend(from, reply.control_datagram);
+    }
+    if (is_pong) {
+      auto it = pending_dials.find(pong_a);
+      if (it != pending_dials.end() &&
+          (reply.established || reply.status == UV_ECONNREFUSED ||
+           reply.status == UV_EACCES || reply.status == UV_EPROTO ||
+           reply.status == UV_EEXIST || reply.status == UV_EBUSY ||
+           reply.status == UV_EADDRINUSE)) {
+        (void)it->second->TrySend(reply);
+        pending_dials.erase(it);
+      }
     }
     return;
   }
@@ -185,13 +204,16 @@ void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
     return;
   }
 #if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+  if (negotiator) session->AttachConvRegistry(negotiator->registry());
   if (migration_enabled) {
     if (!negotiator) {
+      session->Abort();
       ++stats.kcp_rejected;
       return;
     }
     auto info = negotiator->registry()->FindActive(conv);
     if (!info) {
+      session->Abort();
       ++stats.kcp_rejected;
       return;
     }
@@ -199,6 +221,7 @@ void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
                                               info->session_tag, migration_options,
                                               migration_provider);
         !rc) {
+      session->Abort();
       ++stats.kcp_rejected;
       return;
     }
@@ -508,6 +531,101 @@ Result<void> Socket::ConfigureKcpMigration(KcpMigrationOptions options,
   impl_->migration_provider = std::move(provider);
   impl_->migration_enabled = true;
   return Result<void>{};
+}
+
+Task<Result<std::shared_ptr<KcpStream>>> Socket::DialKcpNegotiated(
+    Endpoint peer, KcpNegotiatedDialOptions options, CancelToken token) {
+  if (impl_->negotiator == nullptr || !impl_->negotiator->options().enable_conv_negotiation ||
+      !peer.valid() || options.peer_id.empty() || options.session_token.empty() ||
+      options.retry_interval.count() <= 0 || options.max_attempts <= 0 ||
+      (options.negotiator != nullptr && options.negotiator != impl_->negotiator)) {
+    co_return Error(UV_EINVAL);
+  }
+  auto migration = options.migration;
+  auto provider = options.provider;
+  if (provider == nullptr && impl_->migration_enabled) {
+    migration = impl_->migration_options;
+    provider = impl_->migration_provider;
+  }
+  if (migration.payload_auth && provider == nullptr) {
+    co_return Error(UV_EINVAL);
+  }
+  if (token.cancelled()) co_return Error(UV_ECANCELED);
+  if (impl_->sessions.size() >= impl_->options.max_sessions) {
+    co_return Error(UV_EMFILE);
+  }
+
+  auto ping = impl_->negotiator->BeginInitiator(
+      options.peer_id, options.session_token, MonotonicNanos() / 1000000ull);
+  if (!ping) co_return Error(ping.error());
+  auto decoded = DecodeKcpControl(std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t*>(ping->data()), ping->size()));
+  if (!decoded || (*decoded).type != KcpControlMessage::Type::kPing) {
+    co_return Error(UV_EPROTO);
+  }
+  const std::uint16_t a = (*decoded).a;
+  auto result = std::make_shared<Channel<KcpHandshakeReply>>(1);
+  impl_->pending_dials.emplace(a, result);
+  struct PendingGuard {
+    Impl* impl;
+    std::uint16_t a;
+    bool armed = true;
+    ~PendingGuard() {
+      impl->pending_dials.erase(a);
+      if (armed) impl->negotiator->CancelInitiator(a);
+    }
+  } guard{impl_.get(), a};
+
+  auto timeout = impl_->negotiator->options().handshake_timeout;
+  if (timeout.count() <= 0) timeout = std::chrono::milliseconds(1);
+  Deadline total(impl_->loop, timeout, token);
+  for (int attempt = 0; attempt < options.max_attempts; ++attempt) {
+    if (token.cancelled()) co_return Error(UV_ECANCELED);
+    if (total.expired()) {
+      co_return Error(token.cancelled() ? UV_ECANCELED : UV_ETIMEDOUT);
+    }
+    if (const int sent = impl_->socket->TrySend(peer, *ping); sent < 0 && sent != UV_EAGAIN) {
+      co_return Error(sent);
+    }
+    Deadline step(impl_->loop, options.retry_interval, total.Token());
+    for (;;) {
+      auto reply = co_await result->Recv(step.Token());
+      if (reply) {
+        if (!(*reply).established) co_return Error((*reply).status);
+        if (impl_->sessions.size() >= impl_->options.max_sessions) {
+          impl_->negotiator->registry()->ReleaseConv((*reply).conv);
+          co_return Error(UV_EMFILE);
+        }
+        auto active = impl_->negotiator->registry()->FindActive((*reply).conv);
+        if (!active) {
+          impl_->negotiator->registry()->ReleaseConv((*reply).conv);
+          co_return Error(UV_ENOENT);
+        }
+        auto session = KcpStream::Adopt(impl_->socket, peer, options.config, (*reply).conv);
+        if (!session) {
+          impl_->negotiator->registry()->ReleaseConv((*reply).conv);
+          co_return Error(UV_ENOMEM);
+        }
+        session->AttachConvRegistry(impl_->negotiator->registry());
+        if (auto rc = session->ConfigureMigration(active->peer_id, active->session_token,
+                                                   active->session_tag, migration, provider);
+            !rc) {
+          session->Abort();
+          co_return Error(rc.error());
+        }
+        guard.armed = false;
+        impl_->sessions.emplace((*reply).conv, std::weak_ptr<KcpStream>(session));
+        ++impl_->stats.kcp_sessions;
+        co_return session;
+      }
+      if (token.cancelled()) co_return Error(UV_ECANCELED);
+      if (total.expired()) {
+        co_return Error(token.cancelled() ? UV_ECANCELED : UV_ETIMEDOUT);
+      }
+      break;  // retry window elapsed: resend Ping
+    }
+  }
+  co_return Error(token.cancelled() ? UV_ECANCELED : UV_ETIMEDOUT);
 }
 #endif
 

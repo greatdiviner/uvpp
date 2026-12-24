@@ -186,6 +186,13 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
   /// 给经协商建起的被动 KCP 会话套上数据面认证/迁移配置；需先 AttachKcpConvNegotiator。
   Result<void> ConfigureKcpMigration(KcpMigrationOptions options = {},
                                      std::shared_ptr<KcpAuthProvider> provider = nullptr);
+  /// Coroutine entry point: performs UVKC Ping/Pong on this single socket before
+  /// creating the KCP session. Requires `AttachKcpConvNegotiator()`; `options.negotiator`
+  /// may be null (the attached one is used) or must equal it. If this socket has
+  /// `ConfigureKcpMigration()` settings and `options.provider` is null, those
+  /// settings are reused; otherwise the per-call settings/provider must be valid.
+  Task<Result<std::shared_ptr<KcpStream>>> DialKcpNegotiated(
+      Endpoint peer, KcpNegotiatedDialOptions options = {}, CancelToken token = {});
 #endif
 
   // --- NAT：同一个端口 ------------------------------------------------------

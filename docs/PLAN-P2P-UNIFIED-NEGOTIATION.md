@@ -2,9 +2,10 @@
 
 > 状态：规划中。排期 **v4.06–v4.10**，接在 KCP conv/迁移计划（v4.03–v4.05）之后。
 > 目标：在统一打洞建连协议（下称 **UVNP**，uvpp Negotiation Protocol）之上，同时支持
-> **KCP / QUIC** 两种数据面与 **密文认证 / 明文 Tag** 两种业务安全模式，支持候选地址
-> Ping/Pong 探测、能力协商、确定性选型、密钥/conv/tag/CID 协商以及连接迁移；策略插件化、
-> 可编译关闭，不把选路和业务偏好写死进底座。
+> **TCP / QUIC / KCP** 三种数据面与 **密文认证 / 传输原生 TLS / 明文 Tag** 安全模式；信令通道
+> 与 P2P 数据面都按明确的加密传输优先级自动建连与回退，支持候选地址 Ping/Pong 探测、能力协商、
+> 确定性选型、密钥/conv/tag/CID 协商以及连接迁移；策略插件化、可编译关闭，不把选路和业务偏好
+> 写死进底座。
 
 ---
 
@@ -24,6 +25,11 @@
    密码适配器接入，核心不直接依赖 OpenSSL）。
 6. **统一可观测**：所有打洞/选型/迁移指标按既有 `(ConnectionTag, Kind)` 分桶，并增加
    `negotiation_phase` 固定枚举维度，禁止把候选地址/peer_id 放进标签。
+7. **信令并发竞速、P2P 三模式自适应、绝不自动明文**：信令通道固定把「QUIC 密文」与
+   「TCP 密文」并发 Happy Eyeballs 竞速，先完成安全握手者留用、另一路立即取消，两者都失败才
+   指数退避重试，不引入 WSS/KCP 常规回落；P2P 打洞后初始默认「QUIC 密文」，按丢包/抖动与
+   10s 滞回在 `QUIC 密文 / KCP 密文 / KCP 密文+FEC` 三模式间协商切换；明文仅内网白名单手动
+   开启，公网禁止自动选中。
 
 ---
 
@@ -56,6 +62,67 @@
 | 数据面 UDP | `UVKC/UVKE/ikcp`（KCP）、QUIC 长/短头 | 选中后承载业务；UVNP/UVKC 与 KCP 信封按 magic 分派 |
 | 迁移控制 | UVNP `PathChallenge`/`PathResponse` 或数据面原生校验 | QUIC 用 `PATH_CHALLENGE`/`PATH_RESPONSE`；KCP 复用带认证的 UVNP Ping/Pong |
 
+### 2.2 信令通道：QUIC 密文 / TCP 密文并发 Happy Eyeballs 竞速（客户端 ↔ 中心服务器）
+
+**固定候选只有两种：QUIC 密文、TCP 密文。并发竞速（Happy Eyeballs），谁先完成安全握手并
+建立可用信令会话就用谁，另一路立即取消；两者都失败才按指数退避重试。不把 WSS、KCP 加入
+常规回落。** 明文仅允许内网白名单显式配置，默认拒绝。
+
+```cpp
+enum class SignalingTransportKind : uint8_t { kQuic = 1, kTlsTcp = 2 };
+
+struct SignalingEndpoint {
+  Endpoint quic;                   // 可空：服务端未部署 QUIC 时仍保留 TCP 密文候选
+  Endpoint tls;                    // TCP + TLS 地址；至少一个候选必须存在
+  std::string server_name;         // TLS SNI / 证书主机名校验
+  std::string alpn = "uvpp-signaling/1";
+  std::shared_ptr<TlsContext> tls; // QUIC 与 TCP 共用信任根/证书校验策略
+};
+
+struct SignalingRacePolicy {
+  std::chrono::milliseconds connect_timeout{3000};  // 单候选总超时
+  std::chrono::milliseconds happy_eyeballs_delay{250}; // 粘性候选先发，另一候选错峰启动
+  bool allow_plaintext = false;    // 仅内网白名单调试，默认 false
+  std::chrono::milliseconds backoff_initial{500};
+  std::chrono::milliseconds backoff_max{30000};
+  double backoff_jitter = 0.2;
+  std::chrono::milliseconds transport_cache_ttl{10min};
+  int max_race_rounds = 0;         // 0 = 持续重试直到上层取消/总超时
+};
+```
+
+**竞速流程**：
+
+1. 同时准备两个候选任务：`RaceQuic`（QUIC + TLS 1.3，验证证书链/主机名/有效期/ALPN，
+   可叠加 mTLS 与信令票据鉴权）与 `RaceTlsTcp`（TCP + TLS 1.2/1.3，同样的证书/主机名/ALPN
+   校验与票据鉴权）。任一候选出现确定性失败（拒绝连接、TLS 校验失败、不支持）立即启动另一
+   候选；否则未命中缓存时两路同时发起（Happy Eyeballs 语义下也可以按 `happy_eyeballs_delay`
+   错峰，避免同时打满连接）。
+2. **胜者判定**：以「TLS 安全握手完成 + 信令会话建立/鉴权成功」为准，而不只是 TCP 建连或
+   UDP 可达。第一个完成者提交结果，另一个候选通过共享 `CancelSource` 立即取消；败者不再做
+   业务 I/O，也不允许在后台重连。
+3. **都失败**：一次竞速轮结束后按指数退避 `min(initial * 2^n, max)` + 抖动重试，受上层总
+   deadline / `CancelToken` 约束；每一轮仍同时提供两个加密候选，不降级到 WSS、KCP 或明文。
+4. **安全失败不绕过**：证书链/主机名/ALPN 校验失败属于安全失败，不得换另一个传输绕过；
+   只有候选不可达/超时/服务端不支持时才由另一候选胜出。默认 `allow_plaintext=false`；
+   明文仅内网白名单显式开启，且不进入常规选型/重试流程。
+5. **传输记忆**：按 `(server_id, 解析后的端点集合)` 缓存最近一次胜出的 `SignalingTransportKind`
+   （默认 TTL 10min）。下次重连把缓存类型作为粘性首选：先启动该类型，经过
+   `happy_eyeballs_delay` 或它直接失败后再启动另一类型，仍然先完成安全握手者胜出；胜者更新
+   缓存。缓存只影响起跑顺序，不允许跳过另一候选（除非上层配置了单候选）。服务端地址/证书
+   变化时清空对应缓存。
+6. **保活与失联**：QUIC 使用原生 idle timeout / keepalive 探测（msquic 的 idle/keep-alive
+   配置，定时发送 PING/ACK；连续 idle timeout 触发关闭）；TCP 使用应用层 PING/PONG 心跳
+   （固定间隔、连续 N 次超时判定失联）。任一传输失联都关闭当前信令会话，下一次按上述竞速
+   + 缓存偏好重连，业务会话状态通过 `resume`/`seq` 重对齐恢复。
+7. **指标**：按 `(tag, transport)` 记录 `signaling_race_started`、
+   `signaling_race_winner{transport}`、`signaling_race_cancelled{transport}`、
+   `signaling_race_failed{reason}`、`signaling_backoff_total`、`signaling_cached_preferred_hit`、
+   `signaling_keepalive_timeout`、`signaling_dial_rtt_ms`；日志明确标注当前传输与是否命中缓存。
+
+服务端同时监听 QUIC 与 TLS/TCP（或配置中心只下发其中一种，此时另一候选直接被剔除）；信令帧、
+鉴权、路由与会话状态和底层传输解耦，两种传输共用同一套 `signaling::Session`。
+
 ---
 
 ## 3. 能力模型与协商字段
@@ -63,21 +130,28 @@
 ### 3.1 传输与安全模式
 
 ```cpp
-enum class P2pTransport : uint8_t { kKcp = 1, kQuic = 2 };
+enum class P2pTransport : uint8_t { kKcp = 1, kQuic = 2, kTcp = 3 };
 
 enum class P2pSecurityMode : uint8_t {
-  kAead = 1,            // 业务层 AEAD/HMAC 信封（KCP 默认；QUIC 可选双保险）
-  kTransportNative = 2, // 仅 QUIC：TLS 1.3 传输保护，业务层不套信封
-  kPlainTag = 3,        // KCP 明文 + 4 字节 session_tag（受控内网）
+  kAead = 1,            // 业务层 AEAD/HMAC 信封（KCP 默认；QUIC/TCP 可选双保险）
+  kTransportNative = 2, // QUIC TLS 1.3 或 TCP TLS 1.2/1.3 传输保护，业务层不套信封
+  kPlainTag = 3,        // KCP 明文 + 4 字节 session_tag（受控内网，仅显式允许）
   kPlain = 4,           // 无认证明文（仅显式 loopback/调试，公网策略默认拒绝）
 };
 
+enum class P2pDataMode : uint8_t {
+  kQuicCipher = 1,   // 初始默认：QUIC + TLS 1.3（或叠加业务 AEAD）
+  kKcpCipher = 2,    // 弱网兜底：KCP + 密文认证
+  kKcpCipherFec = 3, // 恶劣链路：KCP 密文 + KCP 内置可选 FEC
+};
+
 struct P2pCapability {
-  P2pTransport transport;
+  P2pTransport transport;    // kTcp 仅用于可选公网直连快速路径，不作为 UDP 打洞后常规回落
   P2pSecurityMode security;
   bool supports_migration;   // QUIC CID 迁移 / KCP secure-or-tag 迁移
   bool supports_relay;       // 是否可经 TURN/中继降级
-  uint8_t preference;        // 本端偏好 0..255，越高越优先
+  bool supports_fec;         // 是否支持 KCP 内置可选 FEC（密文 + FEC 模式）
+  uint8_t preference;        // 本端偏好 0..255，越高越优先（只在同层/同模式内比较）
 };
 ```
 
@@ -104,8 +178,15 @@ struct P2pOffer {
 
 `P2pAnswer` 携带响应方 `session_id` 回显、`nonce`、`local_caps`、`key_share`、
 `candidates`、可接受的 `selected_by_offerer` 候选集合与错误码。`P2pCandidate` 统一抽象
-host/srflx/relay，地址字段复用 `Endpoint`，并用 `transport_mask` 标明该候选支持 KCP/QUIC：
-同一个 UDP 候选可被两套传输复用，避免重复打洞。
+host/srflx/relay 并新增 `reachability`（`kDirectPublic`/`kReflexive`/`kRelay`）与
+`direct_public` 标志：
+
+- `kTcp` 只允许绑定在 `reachability == kDirectPublic` 且探测确认可从对端直接访问的候选上
+  （全局单播公网 IP 或双方确认的直连地址），避免对私网/中继地址做无意义 TCP 尝试；
+- 同一个 UDP 候选可经 `transport_mask` 同时支持 KCP/QUIC，避免重复打洞；`kTcp` 使用独立
+  TCP 端口候选，由 Offer/Answer 明确列出 `quic/tcp/kcp` 端口族；
+- 公网直连判定不能只看字符串：必须结合 `Endpoint::IsPublicUnicast()` 语义 + STUN/TURN
+  映射证据或对端信令声明 + 实际 TCP/TLS 握手结果，未验证的候选不进入 `kDirectPublic`。
 
 ### 3.3 版本与兼容
 
@@ -115,43 +196,65 @@ host/srflx/relay，地址字段复用 `Endpoint`，并用 `transport_mask` 标�
 
 ---
 
-## 4. 确定性选型算法（双方独立计算，结果必须一致）
+## 4. P2P 数据通道：起步模式、链路自适应与滞回
 
-输入：`offer_caps × answer_caps` 交集、候选路径探测结果（RTT/丢包/路径类型）、双方偏好、
-业务策略（`require_secure`、`allow_plain_tag`、`allowed_transports`、`max_latency_ms`）、
-`tie_breaker` 与 `session_id`。
+**P2P 打洞打通后（UDP 数据面）只有三种可选模式：`QUIC 密文`、`KCP 密文`、`KCP 密文 + FEC`。
+初始默认 `QUIC 密文`；公网禁止自动选择明文。** 公网直连 TCP/TLS 属于打洞前的可选快速
+路径（见 §5.4），不是打洞后三模式之一，也不作为三模式的常规回落。
 
-步骤：
+### 4.1 模式能力交集与起步
 
-1. **硬过滤**：剔除策略不允许的 transport/security 组合；`kPlain` 默认全局拒绝；
-   `kPlainTag` 仅当双方都声明且策略允许；`kAead` / `kTransportNative` 始终优先。
-   `require_secure=true` 时只保留认证模式。
-2. **路径过滤**：只用已验证路径（UVNP Pong 或 QUIC 握手成功）；直连优先，中继仅在直连
-   失败或策略允许时参与。
-3. **评分**（固定整数运算，避免浮点端差异）：
+1. 双方在 Offer/Answer 中声明 `P2pDataMode` 支持位图（含 `supports_fec`）。取交集：
+   `QUIC 密文`要求 `UVPP_QUIC` 可用且双方支持 `kTransportNative`/`kAead`；
+   `KCP 密文+FEC`要求双方都开启/支持 KCP 内置 FEC；`KCP 密文`是加密兜底。
+2. 起步优先顺序：`QUIC 密文` →（若 QUIC 不可用/握手失败）`KCP 密文`；
+   若起始测量已处于恶劣链路（丢包 ≥20%）且双方支持 FEC，则直接进入 `KCP 密文+FEC`。
+   任一步目标模式不在交集内就跳到下一个可用模式，不协商未声明模式。
+3. 同一模式内的候选路径按固定整数评分选主备（RTT、丢包、中继成本、偏好），
+   平局按 `preferred_order`、`tie_breaker`、枚举序决定，确保双方独立计算结果一致：
    ```
-   score = security_weight * 100000
-         + migration_bonus * 10000
+   score = migration_bonus * 10000
          + preference_local * 1000 + preference_remote * 1000
-         + latency_bucket * 200
-         + loss_bucket * 100
-         - relay_cost
+         + latency_bucket * 200 + loss_bucket * 100 - relay_cost
    ```
-   默认 `security_weight`：`kAead/kTransportNative` = 3，`kPlainTag` = 1，`kPlain` = 0；
-   `latency_bucket` 由 RTT 分桶（<20ms: 5，<80: 4，<200: 3，其余 1）。所有参数带版本号，
-   双方使用同一份默认权重表；策略可覆盖权重但必须随 Offer 下发。
-4. **排序**：`score` 降序；平局时优先 `preferred_order` 列表中的靠前项，再按
-   `(tie_breaker 较大一方偏好的 transport, transport enum, security enum)` 决定，确保双方
-   独立计算得到同一结果。
-5. **锁定**：发起方发送 `select`（含 `selected_transport/security/path_id/session_id` 与
-   transcript hash），响应方校验后回 `commit`；双方在 `CONNECTED` 前收到 `commit` 才启用数据面。
-   任一侧对 `select` 不接受可回 `abort(kNoCommonSuite)`，绝不"各选各的"。
+4. 发起方发 `select` 锁定 `(mode, path_id, security)`，响应方校验能力交集后回 `commit`；
+   不一致或目标模式不支持则 `abort(kUnsupportedMode)`，不启用数据面。
 
-**默认优先级**（仅在没有探测结果时的兜底）：
-`QUIC+kTransportNative`（或 `QUIC+kAead` 双保险） > `KCP+kAead` > `QUIC+kPlainTag`（若允许）
-> `KCP+kPlainTag` > `QUIC+kPlain` / `KCP+kPlain`。有实测路径 RTT/丢包时评分覆盖默认顺序。
+### 4.2 链路质量自适应切换（带滞回，防乒乓）
 
----
+链路质量使用短窗口（如 2s）EWMA/滑动统计：`loss` 为丢包率，`jitter_ms` 为 RFC 3550
+抖动；由 offerer/client 单方发起 `mode_switch`，answerer 校验目标模式能力后 ACK，双方按
+同一 ACK 切模式，避免两端同时决策造成抖动。
+
+| 链路档位 | 判定条件（满足其一） | 动作（当前为 QUIC 密文时） |
+| --- | --- | --- |
+| 优质 | `loss < 3%` 且 `jitter < 30ms` | 保持 QUIC 密文；若已在 KCP 系列，见下方 10s 滞回 |
+| 中等弱网 | `3% ≤ loss < 8%` 或 `30ms ≤ jitter < 80ms` | 保持 QUIC 密文（不因短时波动切换） |
+| 弱网 | `loss ≥ 8%` 或 `jitter ≥ 80ms` | 切 `KCP 密文`（双方不支持则保持当前可用模式） |
+| 恶劣链路 | `loss ≥ 20%` | 切 `KCP 密文 + FEC`（双方支持 FEC；否则 `KCP 密文`） |
+
+- **切回 QUIC 的强滞回**：当前已在 `KCP 密文` 或 `KCP 密文+FEC` 时，必须**持续 10s** 稳定
+  满足优质指标（`loss < 3%` 且 `jitter < 30ms`）才允许发起切回 `QUIC 密文`；中途任一窗口
+  不满足即重置 10s 计时。目标模式必须在双方能力交集内，不支持则跳过保持现状。
+- **FEC 退档滞回**：从 `KCP 密文+FEC` 降到 `KCP 密文` 不应由单窗口触发；默认要求丢包连续
+  10s 低于 12%（可配置）且无恶化趋势；随后仍须再满足 10s 优质指标才可回 QUIC。
+- **最小驻留时间**：任何模式切换后至少驻留 5s 才评估下一次升级/降级，避免刚切就回切；
+  所有阈值/窗口/驻留时间都随 Offer 下发并版本化，两端一致。
+- **切换步骤**：发送 `mode_switch` → 对端校验能力并回 `mode_switch_ack` → 新模式下确认
+  可达（QUIC 完成路径验证 / KCP 完成认证首包）→ 原子切换主数据通道，旧通道保留短暂 standby
+  以便失败回滚 → 释放旧模式资源；切换期间不丢已提交数据（未确认队列迁移或重放）。
+- **迁移与安全**：QUIC 模式迁移使用原生 `PATH_CHALLENGE/PATH_RESPONSE`；KCP 模式迁移复用
+  v4.04 认证 + 序列号窗口/防重放 + 限流逻辑。三种自动模式都要求加密；明文只允许内网白名单
+  配置手动开启，公网自动流程禁止选择。
+
+### 4.3 可选：公网直连 TCP/TLS 快速路径（打洞前）
+
+- 若策略显式开启 `prefer_direct_public_tcp=true`，且 Offer/Answer 证明对端 address 是
+  **已验证的可直接连公网单播 IP**（`kTcp + kTransportNative` 在能力交集内），可在 UDP 打洞
+  之前先尝试 TCP+TLS/mTLS 直连；成功即建立 P2P 数据通道，使用统一 `Stream`/安全策略。
+- 直连 TCP 失败（拒绝/TLS 校验失败/超时）只记为候选失败，随后进入 UVNP 打洞与上面的
+  `QUIC 密文 → KCP 密文 → KCP 密文+FEC` 流程；TCP 不在打洞后的三模式内做常规回落。
+- 对私网/反射/NAT 后地址不生成 `kTcp` 候选；证书校验失败不得无 TLS 直连。
 
 ## 5. 密钥、conv、CID 与 Tag 协商
 
@@ -191,7 +294,31 @@ host/srflx/relay，地址字段复用 `Endpoint`，并用 `transport_mask` 标�
   QUIC 长/短头；若 msquic 适配器无法共享外部 socket，则规划阶段允许 QUIC 使用独立端口，
   `P2pCandidate` 同时广告 KCP port 与 QUIC port，并在 `offer` 中显式标注端口族。
 
----
+### 5.4 可选公网直连 TCP/TLS（打洞前快速路径）
+
+- `kTcp` 候选仅在 `kDirectPublic` 且策略 `prefer_direct_public_tcp=true` 下参与；客户端与
+  服务端复用 uvpp 现有 `TcpStream` + `TlsStream`，ALPN 建议 `uvpp-p2p/1`。默认验证服务端
+  证书/主机名；双向认证（mTLS）由策略 `require_mtls` 控制。证书校验失败直接判该 TCP 候选
+  失败并回退 UDP 打洞 + QUIC/KCP 三模式流程，不得无 TLS 直连。
+- TCP 数据面也接入统一 `Stream` 抽象与 `P2pDataTransport` 适配器；取消/超时/限速/指标与
+  QUIC/KCP 一致。TCP 的「加密」可以是传输层 TLS，也可以叠加业务层 `kAead`（由能力协商
+  决定）；默认至少有一层认证加密。
+- 若对端只有私网/反射地址（NAT 后不可直接入站），不生成 `kTcp` 候选，直接进入 UDP 打洞与
+  `QUIC 密文 → KCP 密文 → KCP 密文+FEC` 流程。
+
+### 5.5 KCP 密文 + FEC 模式（FEC 为 KCP 内置可选功能）
+
+- **FEC 是 KCP 协议栈内置的可选功能，不是 uvpp 应用层的独立 `fec::` 编解码外挂。**
+  `KCP 密文 + FEC` 模式在 KCP 会话内部启用其可选 FEC（与 KCP 分片/重传/拥塞控制同层协作），
+  业务层仍然只看到统一 `KcpStream`；密文认证信封位于 KCP 数据报之外，先由 KCP 内置 FEC
+  生成/恢复数据与校验分片，再对需上线的数据报做密文认证。不要把它实现成「在密文里再做一遍
+  应用层 FEC」或绕过 KCP 自身的 ARQ。
+- 运行时通过 `KcpOptions` 的可选 FEC 配置开关启用（默认关闭；参数如 `(data, parity)` 随
+  UVNP 能力协商下发，建议默认 10:2、开销上限 30%）；当前 vendored KCP 若未编译内置 FEC，
+  由 v4.08 在 KCP 适配层以编译开关接入其内置可选 FEC，不支持的构建直接拒绝该模式。
+- 仅在双方 `supports_fec` 且处于恶劣链路（丢包 ≥20%）时自动启用；中等丢包稳定后按 §4.2
+  滞回退出。旧对端或未启用 KCP 内置 FEC 的构建保持 `KCP 密文`，不发送 FEC 格式包；密文认证
+  失败的分片在进入 KCP/FEC 恢复前即被丢弃，不得用伪造分片污染 FEC 解码状态。
 
 ## 6. 候选探测：UVNP Ping/Pong 流程
 
@@ -315,8 +442,11 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 
 编译开关：
 
-- `UVPP_P2P_NEGOTIATION`（默认 ON）：UVNP 编解码、状态机、选型、路径探测；
-- `UVPP_P2P_QUIC`（默认 OFF，依赖 `UVPP_QUIC`）：QUIC 数据面适配器；
+- `UVPP_P2P_NEGOTIATION`（默认 ON）：UVNP 编解码、状态机、选型、路径探测，以及信令通道
+  `SignalingTransportDialer`（QUIC → TLS/TCP 优先级）；实际 QUIC 协议依赖 `UVPP_QUIC`；
+- `UVPP_P2P_QUIC`（默认 OFF，依赖 `UVPP_QUIC`）：QUIC 密文数据面适配器（初始默认模式）；
+- `UVPP_P2P_TCP`（默认 ON，依赖 `UVPP_TLS`）：可选公网直连 TCP/TLS 快速路径（打洞前）；
+- `UVPP_KCP_FEC`（默认 OFF，随 KCP 内置可选 FEC 启用）：`KCP 密文 + FEC` 模式；由 KCP 内置 FEC 提供，不依赖 uvpp 独立应用层 `fec::` 模块；
 - `UVPP_KCP_CONV_MIGRATION`（已有）：KCP 侧 conv/Tag/迁移；
 - `UVPP_P2P_RELAY`（默认 OFF）：中继候选与 TURN 回落。
 
@@ -327,12 +457,17 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 
 ## 10. 分版本排期（v4.06–v4.10）
 
-### v4.06 — UVNP 消息层、能力交集与确定性选型
+### v4.06 — UVNP 消息层、能力交集、确定性选型与信令通道优先级
 - 新增 `p2p_negotiate.h/.cc`：Offer/Answer/Candidate/Select/Commit 编解码（固定上限、
   version/flags、未知可选 TLV 透传）、规范序列化（canonical transcript）；
 - 实现能力交集、策略过滤、整数评分与 tie-break 选型；`P2pSelectionPolicy` 与默认权重表；
-- 单元测试：每类报文逐字节往返/截断/越界/未知版本、选型矩阵（QUIC/KCP × AEAD/Tag/Plain）、
-  双方独立计算一致、无公共套件/require_secure 失败关闭、乱序/重复/超时清理。
+  按 T0 公网 TCP/TLS → T1 QUIC（TLS/AEAD）→ T2 KCP+AEAD → T3 PlainTag 分层选型；
+- 新增 `signaling_transport.h/.cc` 的并发竞速拨号器：QUIC 密文与 TCP/TLS 密文 Happy Eyeballs
+  竞速，先完成安全握手者留用、另一路立即取消；都失败指数退避；成功类型缓存为下次粘性首选；
+  QUIC 原生 idle 探测与 TCP 应用层 PING/PONG 保活；不加入 WSS/KCP 常规回落；
+- 单元测试：每类报文逐字节往返/截断/越界/未知版本、P2P 三模式能力交集与起步选型、双方独立
+  计算一致、无公共套件/require_secure 失败关闭、乱序/重复/超时清理；信令竞速胜者唯一、
+  败者取消、单候选失败不等待超时、双失败退避、缓存粘性、保活超时重连、无明文默认回退。
 
 ### v4.07 — UVNP Ping/Pong 候选探测与 PathSet
 - 新增 `p2p_path.h/.cc`：固定头 UVNP Ping/Pong/PathChallenge/PathResponse、`k_path` MAC、
@@ -347,24 +482,30 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
   transcript hash、角色方向密钥、`k_path/k_migrate/k_cookie/k_confirm` 派生；
 - KCP 适配器：用 UVNP commit 的 conv/a/b/tag/token 激活 `KcpSessionRegistry`，调用
   `KcpStream::ConfigureMigration`/`KcpListener::ConfigureMigration`，支持 KCP AEAD 与
-  PlainTag 两条路径；UVKC 作为 legacy 保留；
+  PlainTag 两条路径；接入 `KCP 密文 + FEC`（启用 KCP 内置可选 FEC，按模式能力协商与编译开关控制）；
+  UVKC 作为 legacy 保留；
 - 测试：双方密钥一致、篡改 Offer/Answer/候选/选型导致密钥不一致并关闭、PSK 错误失败、
-  KCP AEAD/Tag 端到端收发与迁移、旧 raw 兼容。
+  KCP AEAD/Tag 端到端收发与迁移、KCP 内置可选 FEC 的丢包恢复、篡改包不进入 FEC 解码器、旧 raw 兼容。
 
-### v4.09 — QUIC 适配器、选型落地与 QUIC 迁移
-- `p2p_transport.h` 定义 `P2pDataTransport`；KCP/QUIC 适配器；QUIC 使用 msquic
-  （`UVPP_QUIC` + `UVPP_P2P_QUIC`）：
+### v4.09 — QUIC/可选 TCP 适配器、三模式自适应切换与迁移
+- `p2p_transport.h` 定义 `P2pDataTransport`；KCP/QUIC 适配器与可选公网直连 TCP/TLS
+  快速路径；QUIC 使用 msquic（`UVPP_QUIC` + `UVPP_P2P_QUIC`）：
   - 协商 CID/SCID/重置 token，TLS 1.3 验证，`UVNP select/commit` 后建连；
   - 支持 `QUIC+kTransportNative` 与 `QUIC+kAead` 双模式（若适配器可提供 payload 信封）；
   - QUIC 路径验证/迁移：UVNP PathChallenge 或原生 PATH_CHALLENGE，失败回滚旧路径；
-- 选型测试：Offer/Answer 能力矩阵、路径 RTT/丢包注入后的选型变化、QUIC 失败回退 KCP、
-  KCP 失败回退 QUIC（策略允许时）、QUIC 迁移与回滚。
+- 实现链路质量监控与模式切换状态机：默认 QUIC 密文起步；丢包/抖动四档阈值、弱网切 KCP 密文、
+  恶劣切 KCP 密文+FEC、KCP 系列持续 10s 优质才回 QUIC、FEC 退档滞回、能力交集跳过与
+  offerer 单方 `mode_switch` 协调；
+- 选型测试：三模式能力矩阵、丢包/抖动注入驱动切换与防乒乓滞回、QUIC 不可用回退 KCP、
+  KCP+FEC 模式切换与失败回滚、可选 TCP 直连失败后进入打洞流程、QUIC 迁移与回滚。
 
 ### v4.10 — 集成、示例、全矩阵收口
-- 新增 `examples/p2p_negotiate.cc`：信令模拟 + 多候选 Ping/Pong + 能力协商 + KCP/QUIC
-  选型 + 迁移/拒绝统计；`deploy_scenarios` 增加打洞建连路径；
+- 新增 `examples/p2p_negotiate.cc`：信令模拟（QUIC/TCP 密文并发竞速与胜者缓存）+ 多候选
+  Ping/Pong + 能力协商 + P2P 三模式（QUIC 密文 / KCP 密文 / KCP 密文+FEC）与滞回切换 +
+  迁移/拒绝统计；
+  `deploy_scenarios` 增加打洞建连路径；
 - 接入 `p2p::Socket` 单端口分用与 `transport::ConnectionManager`/`ScenarioMetrics`
-  （`migrate_quic`/`migrate_rollback`/`path_probe_*`）；
+  （`signaling_fallback_total`/`migrate_quic`/`migrate_rollback`/`path_probe_*`）；
 - fuzz/畸形报文预算（固定头解析、unknown TLV）、2000 次并发协商/取消/超时泄漏检查；
 - 默认/插件构型全量测试、Windows/Android/macOS 对象编译、四种链接矩阵、无 QUIC/无 OpenSSL
   构型编译；更新 README/CHANGELOG/DESIGN/本计划并标记落地。
@@ -383,13 +524,17 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 | QUIC 与 KCP 共用端口/双栈兼容 | 先支持独立端口候选并显式广告；单端口分用按 magic/QUIC 头位分派；msquic 无法共享 socket 时允许双端口配置 |
 | 明文 Tag 被误解为认证 | 默认 `kAead`/`kTransportNative`；`kPlainTag` 仅显式允许 + 文档标明安全边界 + 指标区分 refused/invalid |
 | 复杂状态机泄漏候选/密钥 | 统一 `CancelToken` + `defer`/RAII + 超时器；每个状态限制候选数、pair 数、TTL；泄漏检查用例 |
+| QUIC 被墙/超时导致信令建连慢 | QUIC/TCP 密文并发 Happy Eyeballs 竞速（先握手成功者留用，另一路立即取消），不串行等待；成功类型缓存为下次粘性首选；都失败指数退避；绝不降级明文/WSS/KCP |
+| 链路抖动导致模式乒乓 | 固定 5s 最小驻留；KCP 系列必须持续 10s 满足优质指标才允许回 QUIC；FEC 退档需连续 10s 低于 12% 丢包；阈值版本化随 Offer 下发并双端一致执行 |
+| 对私网候选误用 TCP 直连 | 可选公网直连快速路径只对 `kDirectPublic` 且策略显式开启的候选生成 `kTcp`；失败进入 UDP 打洞后的三模式流程，不作为打洞后回落模式 |
 
 ---
 
-## 12. 一句话计划
+## 12. 一句话总表
 
-uvpp 以 UVNP 为统一控制面：Offer/Answer 交换能力（KCP/QUIC × AEAD/原生TLS/PlainTag/Plain）、
-候选（host/srflx/relay）、X25519 公钥与业务策略；候选地址用带 MAC 的 Ping/Pong 并行探测并由
-固定整数评分选出唯一 `(transport, security, path)`；transcript 绑定 ECDH/HKDF 派生密钥、KCP
-conv/tag 或 QUIC CID；commit 后分别交给 KCP/QUIC 适配器承载；连接迁移先验证新路径再原子切换，
-保留旧路径回滚，所有能力可编译关闭、按 tag 观测。
+| 通道 | 策略 |
+| --- | --- |
+| 信令（客户端 ↔ 中心服务器） | QUIC 密文、TCP 密文并发 Happy Eyeballs 竞速，先安全握手成功者留用、另一路立即取消；都失败指数退避；成功类型缓存为下次粘性首选；QUIC 原生 idle 探测、TCP 应用层 ping；不加入 WSS/KCP 常规回落 |
+| P2P（UDP 打洞后） | 初始默认 QUIC 密文；在 `QUIC 密文 / KCP 密文 / KCP 密文 + FEC` 三模式间按丢包/抖动与滞回协商切换：优质/中等保持 QUIC，弱网（丢包 ≥8% 或抖动 ≥80ms）切 KCP 密文，恶劣（丢包 ≥20%）切 KCP 密文+FEC（FEC 使用 KCP 内置可选功能）；已在 KCP 系列须持续 10s 优质才回 QUIC；目标模式必须两端能力交集支持，否则跳过 |
+| 迁移 | QUIC 原生 path validation；KCP 复用认证信封 + 序列号窗口/防重放 + 2s 限流 |
+| 明文边界 | 公网禁止自动选型；仅内网白名单配置手动开启 |

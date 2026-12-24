@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 4.4.0
+  VERSION 4.5.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -996,7 +996,8 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_KCP)
     target_sources(uvpp_tests PRIVATE tests/test_kcp.cc tests/test_kcp_stream.cc)
     if(UVPP_KCP_CONV_MIGRATION)
-      target_sources(uvpp_tests PRIVATE tests/test_kcp_conv.cc tests/test_kcp_migration.cc)
+      target_sources(uvpp_tests PRIVATE tests/test_kcp_conv.cc tests/test_kcp_migration.cc
+                                       tests/test_kcp_dial.cc)
     endif()
   endif()
   if(UVPP_HTTP)
@@ -1057,6 +1058,9 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   endif()
   if(UVPP_KCP)
     list(APPEND _uvpp_examples kcp_echo)
+    if(UVPP_KCP_CONV_MIGRATION)
+      list(APPEND _uvpp_examples kcp_conv_migration)
+    endif()
   endif()
   if(UVPP_HTTP)
     list(APPEND _uvpp_examples http_server websocket_echo http_client)

@@ -637,6 +637,18 @@ KcpHandshakeReply KcpConvNegotiator::HandlePong(const KcpControlMessage& pong,
   return reply;
 }
 
+void KcpConvNegotiator::CancelInitiator(std::uint16_t a) {
+  std::lock_guard<std::mutex> lock(mu_);
+  for (auto it = pending_.begin(); it != pending_.end();) {
+    if (it->second.a == a) {
+      registry_->ReleaseInitiator(a);
+      it = pending_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 std::size_t KcpConvNegotiator::SweepExpired(std::uint64_t now_ms) {
   std::size_t removed = 0;
   {

@@ -4621,6 +4621,43 @@ v4.04/v4.05 计划推进，不在本版伪造未实现的能力。
 迁移认证、沿用原有 8 字节报文；明文 Tag 的防重放/限流弱于密文路径，不能作为公网安全边界。统一 P2P
 打洞阶段的多传输能力协商、最终协议选型与 QUIC 迁移见 `docs/PLAN-P2P-UNIFIED-NEGOTIATION.md`。
 
+## 17.77 KCP 自动协商建连入口与生命周期收口（v4.05.0）
+
+**问题**：v4.03/v4.04 提供了 `KcpConvNegotiator`、registry 与迁移状态机，但调用方仍要自己
+创建 UDP socket、编码/重发 Ping、解析 Pong、计算 conv、创建 `KcpStream` 并调用
+`ConfigureMigration`；同时客户端 conv、p2p 被动会话关闭后缺少 registry 释放点。v4.05 把
+这些步骤收敛为两个协程入口，并补齐取消/超时清理。
+
+**公共入口**：`KcpNegotiatedDialOptions` 聚合 `peer_id`、`session_token`、`negotiator`、
+`config`、`migration`、`provider`、`socket_options`（仅独立拨号使用）、`retry_interval`
+（默认 200ms）与 `max_attempts`（默认 3）。`KcpStream::DialNegotiated(loop, remote, options,
+token)` 与 `p2p::Socket::DialKcpNegotiated(peer, options, token)` 均返回
+`Task<Result<std::shared_ptr<KcpStream>>>`，纯错误码、无裸指针。
+
+**独立拨号流程**：校验参数与 `payload_auth` 对应 provider（缺 provider 直接 `UV_EINVAL`，
+fail closed）→ 创建并 `Connect(remote)` 的 UDP socket（内核过滤非对端报文）→
+`BeginInitiator` 生成 Ping 并解析 `a` → 在 `Deadline(negotiator.handshake_timeout, token)`
+内循环：发送 Ping，用 `retry_interval` 子截止时间从本地 `Channel` 等报文，只把 UVKC 控制
+报文交给 `HandleControl`；Pong 成功（`established`）后停止握手接收、复用同一个 socket 启动
+`StartDialed`（KCP tick 与收包回调），绑定 registry 并 `ConfigureMigration`。拒绝
+（`ECONNREFUSED`/`EEXIST`/`EBUSY`/`EADDRINUSE`）、认证/协议失败（`EACCES`/`EPROTO`）立即
+返回；乱序/无关 Pong 忽略以便重试。超时/取消/发送失败时 `CancelInitiator(a)` 原子清除
+pending 并释放 registry 分量，不留给下一次握手误用。
+
+**p2p 单端口流程**：`Socket::Impl` 维护 `pending_dials[a]` 到单槽 `Channel` 的映射。`Dispatch`
+收到 UVKC 控制报文时先解码 Pong 的 `a`，`HandleControl` 后把终态结果（established、拒绝、
+认证/协议错误）投递给对应等待者；`DialKcpNegotiated` 通过 socket 的 `TrySend`/无连接分用与
+一个循环完成重试等待，成功后 `Adopt`、`AttachConvRegistry`、装配迁移状态并登记会话表。
+`options.negotiator` 必须为空或等于 `AttachKcpConvNegotiator` 挂载的实例；若 socket 已
+`ConfigureKcpMigration` 且调用方未传 provider，则复用 socket 级配置与 provider。
+
+**生命周期与边界**：`KcpStream::AttachConvRegistry` 在 `FinishNow`（正常关闭/Abort/超时/
+dead-link）与 `FinishAtTeardown`（~Loop）中调用 `ReleaseConv(conv)`；与 `KcpListener` 的
+Reap/Close 释放幂等。`KcpConvNegotiator::CancelInitiator(a)` 删除匹配 `a` 的 pending 并调用
+`ReleaseInitiator(a)`，重复调用安全。默认安全策略仍为 `payload_auth=true`；只有显式
+`KcpMigrationOptions{payload_auth=false,...}` 才走明文，且公网自动流程禁止。客户端自动
+UVKC 握手入口不改变 UVKC 线格式，旧 raw KCP 与 v4.03/v4.04 显式 API 保持兼容。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

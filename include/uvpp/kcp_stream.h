@@ -24,10 +24,40 @@
 #include <uvpp/udp.h>
 
 #if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#include <uvpp/kcp_conv.h>
 #include <uvpp/kcp_migration.h>
 #endif
 
 namespace uvpp {
+
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+/// Inputs for the coroutine `KcpStream::DialNegotiated()` / `p2p::Socket::DialKcpNegotiated()`
+/// convenience entry points. The default security policy is authenticated
+/// (`payload_auth=true`), so a `KcpAuthProvider` is required unless the caller
+/// explicitly opts into plain text (`payload_auth=false`).
+struct KcpNegotiatedDialOptions {
+  /// Local identity asserted in Ping and bound into the session context.
+  std::string peer_id;
+  /// Short-lived token delivered by signaling; used to derive the session key.
+  std::string session_token;
+  /// Negotiation state machine whose registry allocates the conv. For
+  /// `p2p::Socket::DialKcpNegotiated()` the socket must also have attached the
+  /// same negotiator via `AttachKcpConvNegotiator()`.
+  std::shared_ptr<KcpConvNegotiator> negotiator;
+  /// ARQ parameters for the resulting session.
+  KcpOptions config;
+  /// Data-plane security/migration settings applied before any business bytes.
+  KcpMigrationOptions migration;
+  /// Required when `migration.payload_auth` is true (fail closed otherwise).
+  std::shared_ptr<KcpAuthProvider> provider;
+  /// Options for the client's own UDP socket (`KcpStream::DialNegotiated` only).
+  SocketOptions socket_options;
+  /// Ping retransmit interval while waiting for Pong.
+  std::chrono::milliseconds retry_interval{200};
+  /// Maximum Ping attempts within the negotiator's `handshake_timeout`.
+  int max_attempts = 3;
+};
+#endif
 
 class KcpConvNegotiator;
 class KcpSessionRegistry;
@@ -74,6 +104,18 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
   static Result<std::shared_ptr<KcpStream>> Dial(Loop* loop, const Endpoint& remote,
                                                  const KcpOptions& config = {},
                                                  const SocketOptions& options = {});
+
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+  /// Coroutine entry point: runs the UVKC Ping/Pong handshake on the same UDP
+  /// socket, uses the negotiated conv, installs `KcpAuthProvider` (or the
+  /// explicitly enabled plaintext Tag policy), and returns a ready `KcpStream`.
+  /// The handshake is bounded by `negotiator->options().handshake_timeout`;
+  /// Ping is retried up to `max_attempts` times at `retry_interval`. No plain
+  /// fallback is attempted on auth failure.
+  static Task<Result<std::shared_ptr<KcpStream>>> DialNegotiated(
+      Loop* loop, const Endpoint& remote, KcpNegotiatedDialOptions options = {},
+      CancelToken token = {});
+#endif
 
   /// Server-side session over a listener's socket. The socket is *lent*: its
   /// lifetime stays with whoever passed it (`KcpListener`), and `Close()` on the
@@ -157,6 +199,9 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
                                   std::uint32_t session_tag,
                                   KcpMigrationOptions options = {},
                                   std::shared_ptr<KcpAuthProvider> provider = nullptr);
+  /// Binds this session's lifetime to its negotiated conv: teardown calls
+  /// `registry->ReleaseConv(conv)` exactly once (idempotent with listener cleanup).
+  void AttachConvRegistry(std::shared_ptr<KcpSessionRegistry> registry);
   /// Current send/retransmit/ACK target (updated when a packet migrates).
   Endpoint primary_remote() const;
   std::string peer_id() const;
@@ -172,6 +217,9 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
  private:
   KcpStream(std::shared_ptr<Udp> socket, Endpoint peer, const KcpOptions& config,
             std::uint32_t conv, bool owns_socket);
+  static Result<std::shared_ptr<KcpStream>> StartDialed(
+      Loop* loop, std::shared_ptr<Udp> socket, const Endpoint& remote,
+      const KcpOptions& config, std::uint32_t conv);
 
   struct Impl;
   std::unique_ptr<Impl> impl_;

@@ -1,6 +1,6 @@
 # KCP 完整握手 + 会话 + 连接迁移规划（v4.03–v4.05）
 
-> 状态：**v4.03、v4.04 已落地（已完成）**；v4.05（客户端自动握手便捷入口、示例、联调与全矩阵收口）规划中。排期 **v4.03–v4.05**，接在下载调度计划（v3.99–v4.02）之后。
+> 状态：**v4.03、v4.04、v4.05 全部落地（已完成）**。排期 **v4.03–v4.05**，接在下载调度计划（v3.99–v4.02）之后。
 > 目标：为 uvpp 的 KCP 会话补齐 **conv 分量协商**、**Ping/Pong 一次往返握手**、**4 字节
 > session_tag 绑定**，以及 **密文认证 / 明文 Tag 双路径连接迁移**；在不修改 vendored `ikcp`
 > 语义的前提下，保持旧 raw KCP 兼容、所有新增能力可编译裁剪。
@@ -293,13 +293,21 @@
 - **剩余（v4.05）**：发起方自动完成 UVKC Ping/Pong 的高层便捷入口、示例与信令 token 下发联调、
   动静态链接矩阵与最终收口文档。
 
-### v4.05 — 集成、示例与全矩阵收口
+### v4.05 — 集成、示例与全矩阵收口（已落地，已完成）
 
-- `examples/kcp_conv_migration.cc` 演示协商、密文迁移、明文 Tag 迁移与拒绝统计；
-- 与信令 token 下发、P2P 单端口复用、transport 观测接线联调；
-- 更新 README/CHANGELOG/DESIGN/本计划，补齐开关表与明文 Tag 安全边界说明；
-- 全量单测、压力用例、动静态链接矩阵、Windows/Android/macOS 编译检查；
-- **验收**：默认/插件构型全绿，跨平台对象编译通过，清理账目闭合，计划标记「落地，已完成」。
+- **已实现**：`KcpStream::DialNegotiated(loop, remote, KcpNegotiatedDialOptions, token)` 与
+  `p2p::Socket::DialKcpNegotiated(peer, KcpNegotiatedDialOptions, token)` 协程便捷入口：自动
+  UVKC Ping/Pong、200ms 重试、`handshake_timeout` 总限时、`CancelToken` 取消、协商 conv/tag
+  后自动装配 `KcpAuthProvider`/迁移策略；无 provider、认证失败、拒绝、超时均 fail closed。
+- **已实现**：`KcpConvNegotiator::CancelInitiator(a)` 清理取消/超时/失败握手并释放 pending；
+  `KcpStream::AttachConvRegistry` 在会话关闭与 loop 拆除时幂等释放 active conv；p2p 单端口
+  Pong 按 `a` 分发到等待协程，被动接纳失败路径补齐 `Abort()` 与 registry 绑定。
+- **已实现**：`examples/kcp_conv_migration.cc` 演示信令 token 下发、密文协商回显与明文 Tag
+  显式路径；`tests/test_kcp_dial.cc` 4 个用例覆盖 KcpStream/P2P 协商、PlainTag 显式 opt-in、
+  缺 provider/取消/超时/token 拒绝与 conv 归零。
+- **验收**：默认构型 780 tests / 0 failed；插件全开 790 tests / 0 failed；
+  `UVPP_KCP_CONV_MIGRATION=OFF` 构建通过且不编译 `kcp_migration.cc`/`kcp_conv.cc`；
+  新测试与迁移源文件在 Windows x64/macOS arm64/Android arm64 目标对象编译通过；计划标记落地。
 
 ---
 

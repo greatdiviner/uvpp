@@ -228,6 +228,10 @@ class UVPP_API KcpConvNegotiator final
   /// Expires pending initiator handshakes and registry pending entries.
   std::size_t SweepExpired(std::uint64_t now_ms);
 
+  /// Aborts the pending initiator handshake identified by `a` and releases its
+  /// registry component. Used by dial timeouts/cancellation; idempotent.
+  void CancelInitiator(std::uint16_t a);
+
   std::shared_ptr<KcpSessionRegistry> registry() const noexcept { return registry_; }
   const KcpConvOptions& options() const noexcept { return options_; }
   KcpConvStats stats() const;

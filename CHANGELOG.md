@@ -1,3 +1,37 @@
+## 4.5.0
+
+### KCP 自动协商建连入口、示例与收口（v4.05）
+
+- `KcpStream` 新增协程入口 `DialNegotiated(loop, remote, KcpNegotiatedDialOptions, token)`：
+  在同一个 UDP socket 上自动完成 UVKC Ping/Pong（200ms 重试、由 `handshake_timeout` 总限时，
+  `CancelToken`/`Deadline` 可取消），使用协商得到的 conv/tag 建立会话，并在返回前安装
+  `KcpAuthProvider` 密文认证或显式 `payload_auth=false` 的明文 Tag 策略；缺 provider、空
+  token、认证失败、拒绝/冲突一律 fail closed，不回退明文。新增 `KcpNegotiatedDialOptions`
+  （peer_id、session_token、negotiator、config、migration、provider、socket_options、
+  retry_interval、max_attempts）。
+- `KcpConvNegotiator` 新增 `CancelInitiator(a)`：拨号超时/取消/发送失败时清除 pending 并释放
+  registry 分量，避免悬空握手；`KcpStream::AttachConvRegistry` 把会话生命周期与 conv 绑定，
+  会话关闭或 loop 拆除时幂等 `ReleaseConv`，不再泄漏 active conv。
+- `p2p::Socket` 新增协程入口 `DialKcpNegotiated(peer, KcpNegotiatedDialOptions, token)`：
+  复用单端口已挂载的 `KcpConvNegotiator`，Pong 在 `Dispatch` 内按 `a` 分发到等待协程；
+  支持复用 `ConfigureKcpMigration` 的 provider/配置，协商成功后自动装配被动/主动会话的迁移
+  状态与 conv 清理；被动接纳失败路径补齐 `Abort()` 与 registry 绑定。
+- 新增 `examples/kcp_conv_migration.cc`：演示信令 token → 协商建连 → 密文回显 → 明文 Tag
+  显式开启路径与迁移/拒绝统计。
+- 新增 `tests/test_kcp_dial.cc` 4 个用例：`KcpStream::DialNegotiated` 密文端到端（身份/conv/
+  tag/回显/关闭后 registry 归零）、无 provider 的显式 PlainTag 路径、缺 provider/预取消/
+  无服务端超时/认证 token 拒绝（pending 归零）、`p2p::Socket::DialKcpNegotiated` 单端口
+  协商端到端与 conv 释放。
+- 更新统一 P2P 规划：信令通道改为 QUIC 密文/TCP 密文并发 Happy Eyeballs 竞速（胜者留用、
+  败者取消、成功类型缓存、指数退避、原生/应用层保活，不加入 WSS/KCP 回落）；P2P 打洞后
+  默认 QUIC 密文，支持 `QUIC 密文 / KCP 密文 / KCP 密文+FEC` 三模式与丢包/抖动+10s 滞回的
+  自适应切换，并明确 FEC 使用 KCP 内置可选功能。
+- 验证：默认构型 780 tests / 0 failed；插件全开构型 790 tests / 0 failed；
+  `UVPP_KCP_CONV_MIGRATION=OFF` 构型构建通过且不编译迁移源文件；`kcp_dial.cc` 跨平台对象
+  编译通过（Windows x64/macOS arm64/Android arm64）。
+- 文档：更新 `README.md`、`docs/DESIGN.md`（§17.77）、`docs/PLAN-KCP-CONV-MIGRATION.md`
+  （v4.05 标记落地）、`docs/PLAN-P2P-UNIFIED-NEGOTIATION.md`（竞速/三模式/FEC 内置更正）。
+
 ## 4.4.0
 
 ### KCP 密文认证迁移与明文 Tag 可选迁移（v4.04）

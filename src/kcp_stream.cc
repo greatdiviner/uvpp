@@ -150,6 +150,7 @@ struct KcpStream::Impl {
   std::uint32_t conv = 1;
 #if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
   std::shared_ptr<KcpMigrationState> migration;
+  std::shared_ptr<KcpSessionRegistry> conv_registry;
   std::string peer_id;
   std::uint32_t session_tag = 0;
 #endif
@@ -283,6 +284,12 @@ struct KcpStream::Impl {
     if (closed) return;
     closed = true;
     closing = false;
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+    if (conv_registry) {
+      conv_registry->ReleaseConv(conv);
+      conv_registry.reset();
+    }
+#endif
     rx.clear();
     // A parked reader is released here as well as in StartClose(): Abort() skips
     // StartClose, and a session torn down by the listener must not leave one
@@ -317,6 +324,12 @@ struct KcpStream::Impl {
     if (closed) return;
     closed = true;
     closing = false;
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+    if (conv_registry) {
+      conv_registry->ReleaseConv(conv);
+      conv_registry.reset();
+    }
+#endif
     rx.clear();
     linger.reset();  // the loop is discarding its child list anyway
     if (timer) {
@@ -471,23 +484,10 @@ KcpStream::KcpStream(std::shared_ptr<Udp> socket, Endpoint peer, const KcpOption
 
 KcpStream::~KcpStream() = default;
 
-Result<std::shared_ptr<KcpStream>> KcpStream::Dial(Loop* loop, const Endpoint& remote,
-                                                   const KcpOptions& config,
-                                                   const SocketOptions& options) {
-  if (loop == nullptr || !remote.valid()) return Error(UV_EINVAL);
-  int error = 0;
-  auto socket = Udp::Create(loop, &error);
-  if (!socket) return Error(error);
-  if (auto rc = socket->Connect(remote); rc < 0) return Error(rc);
-  if (auto rc = socket->SetOptions(options); rc < 0) return Error(rc);
-
-  // A demultiplexing listener keys its sessions by conv, so every client needs
-  // a fresh one - `KcpOptions::conv` is the server-side key, not the client's.
-  std::uint64_t raw = 0;
-  if (RandomUInt64(&raw) < 0) raw = MonotonicNanos();
-  std::uint32_t conv = static_cast<std::uint32_t>(raw);
-  if (conv == 0) conv = 1;
-
+Result<std::shared_ptr<KcpStream>> KcpStream::StartDialed(
+    Loop* loop, std::shared_ptr<Udp> socket, const Endpoint& remote,
+    const KcpOptions& config, std::uint32_t conv) {
+  if (loop == nullptr || socket == nullptr || !remote.valid()) return Error(UV_EINVAL);
   std::shared_ptr<KcpStream> stream(new KcpStream(socket, remote, config, conv, true));
   if (!stream->impl_->conn) return Error(UV_ENOMEM);
   stream->impl_->local = socket->Local();
@@ -507,6 +507,7 @@ Result<std::shared_ptr<KcpStream>> KcpStream::Dial(Loop* loop, const Endpoint& r
   // finest granularity KCP can retransmit at.
   const std::uint64_t interval_ms = static_cast<std::uint64_t>(std::max(config.interval_ms, 10));
   stream->impl_->tick_interval = std::chrono::milliseconds(interval_ms);
+  int error = 0;
   auto timer = Timer::Create(loop, &error);
   if (!timer) return Error(error);
   Impl* impl = stream->impl_.get();
@@ -519,6 +520,148 @@ Result<std::shared_ptr<KcpStream>> KcpStream::Dial(Loop* loop, const Endpoint& r
   stream->impl_->timer = std::move(timer);
   return stream;
 }
+
+Result<std::shared_ptr<KcpStream>> KcpStream::Dial(Loop* loop, const Endpoint& remote,
+                                                   const KcpOptions& config,
+                                                   const SocketOptions& options) {
+  if (loop == nullptr || !remote.valid()) return Error(UV_EINVAL);
+  int error = 0;
+  auto socket = Udp::Create(loop, &error);
+  if (!socket) return Error(error);
+  if (auto rc = socket->Connect(remote); rc < 0) return Error(rc);
+  if (auto rc = socket->SetOptions(options); rc < 0) return Error(rc);
+
+  // A demultiplexing listener keys its sessions by conv, so every client needs
+  // a fresh one - `KcpOptions::conv` is the server-side key, not the client's.
+  std::uint64_t raw = 0;
+  if (RandomUInt64(&raw) < 0) raw = MonotonicNanos();
+  std::uint32_t conv = static_cast<std::uint32_t>(raw);
+  if (conv == 0) conv = 1;
+  return StartDialed(loop, std::move(socket), remote, config, conv);
+}
+
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+Task<Result<std::shared_ptr<KcpStream>>> KcpStream::DialNegotiated(
+    Loop* loop, const Endpoint& remote, KcpNegotiatedDialOptions options,
+    CancelToken token) {
+  if (loop == nullptr || !remote.valid() || options.negotiator == nullptr ||
+      !options.negotiator->options().enable_conv_negotiation ||
+      options.peer_id.empty() || options.session_token.empty() ||
+      options.retry_interval.count() <= 0 || options.max_attempts <= 0) {
+    co_return Error(UV_EINVAL);
+  }
+  if (options.migration.payload_auth && options.provider == nullptr) {
+    co_return Error(UV_EINVAL);
+  }
+  if (token.cancelled()) co_return Error(UV_ECANCELED);
+
+  int error = 0;
+  auto socket = Udp::Create(loop, &error);
+  if (!socket) co_return Error(error);
+  if (auto rc = socket->Connect(remote); rc < 0) co_return Error(rc);
+  if (auto rc = socket->SetOptions(options.socket_options); rc < 0) co_return Error(rc);
+
+  auto inbox = std::make_shared<Channel<std::string>>(8);
+  const int recv_rc = socket->RecvStart(
+      [inbox](int status, const Endpoint&, std::string_view data) {
+        if (status != 0) return;
+        (void)inbox->TrySend(std::string(data));
+      });
+  if (recv_rc < 0) co_return Error(recv_rc);
+
+  auto ping = options.negotiator->BeginInitiator(
+      options.peer_id, options.session_token, MonotonicNanos() / kNanosPerMs);
+  if (!ping) {
+    socket->RecvStop();
+    co_return Error(ping.error());
+  }
+  auto ping_decoded = DecodeKcpControl(std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t*>(ping->data()), ping->size()));
+  if (!ping_decoded || (*ping_decoded).type != KcpControlMessage::Type::kPing) {
+    socket->RecvStop();
+    co_return Error(UV_EPROTO);
+  }
+  const std::uint16_t initiator_a = (*ping_decoded).a;
+  struct PendingGuard {
+    KcpConvNegotiator* negotiator;
+    std::uint16_t a;
+    bool armed = true;
+    ~PendingGuard() {
+      if (armed) negotiator->CancelInitiator(a);
+    }
+  } guard{options.negotiator.get(), initiator_a};
+
+  auto timeout = options.negotiator->options().handshake_timeout;
+  if (timeout.count() <= 0) timeout = std::chrono::milliseconds(1);
+  Deadline total(loop, timeout, token);
+  for (int attempt = 0; attempt < options.max_attempts; ++attempt) {
+    if (token.cancelled()) {
+      socket->RecvStop();
+      co_return Error(UV_ECANCELED);
+    }
+    if (total.expired()) {
+      socket->RecvStop();
+      co_return Error(token.cancelled() ? UV_ECANCELED : UV_ETIMEDOUT);
+    }
+    if (auto sent = socket->Send(*ping); sent < 0) {
+      socket->RecvStop();
+      co_return Error(sent);
+    }
+    Deadline step(loop, options.retry_interval, total.Token());
+    while (!step.expired()) {
+      auto datagram = co_await inbox->Recv(step.Token());
+      if (!datagram) break;  // retry window elapsed or overall handshake cancelled
+      const auto* bytes = reinterpret_cast<const std::uint8_t*>(datagram->data());
+      const std::span<const std::uint8_t> span(bytes, datagram->size());
+      if (!IsKcpControl(span)) continue;
+      auto decoded = DecodeKcpControl(span);
+      const bool is_pong = decoded && (*decoded).type == KcpControlMessage::Type::kPong;
+      auto reply = options.negotiator->HandleControl(
+          span, MonotonicNanos() / kNanosPerMs);
+      if (reply.send_control && !reply.control_datagram.empty()) {
+        (void)socket->Send(reply.control_datagram);
+      }
+      if (!is_pong) continue;
+      if (reply.established) {
+        if (auto configured = options.negotiator->registry()->FindActive(reply.conv);
+            !configured) {
+          // Should not happen after a successful handshake, but fail closed rather
+          // than creating a session without its negotiated identity.
+          options.negotiator->registry()->ReleaseConv(reply.conv);
+          socket->RecvStop();
+          co_return Error(UV_ENOENT);
+        }
+        socket->RecvStop();
+        auto stream = StartDialed(loop, socket, remote, options.config, reply.conv);
+        if (!stream) {
+          options.negotiator->registry()->ReleaseConv(reply.conv);
+          co_return Error(stream.error());
+        }
+        guard.armed = false;
+        (*stream)->AttachConvRegistry(options.negotiator->registry());
+        if (auto rc = (*stream)->ConfigureMigration(options.peer_id, options.session_token,
+                                                     reply.session_tag, options.migration,
+                                                     options.provider);
+            !rc) {
+          (*stream)->Abort();
+          co_return Error(rc.error());
+        }
+        co_return *stream;
+      }
+      // A refusal / auth failure / conflict is terminal for this handshake; a
+      // stray or mismatched Pong is ignored so retries can still succeed.
+      if (reply.status == UV_ECONNREFUSED || reply.status == UV_EACCES ||
+          reply.status == UV_EPROTO || reply.status == UV_EEXIST ||
+          reply.status == UV_EBUSY || reply.status == UV_EADDRINUSE) {
+        socket->RecvStop();
+        co_return Error(reply.status);
+      }
+    }
+  }
+  socket->RecvStop();
+  co_return Error(token.cancelled() ? UV_ECANCELED : UV_ETIMEDOUT);
+}
+#endif
 
 std::shared_ptr<KcpStream> KcpStream::Adopt(std::shared_ptr<Udp> socket, const Endpoint& peer,
                                             const KcpOptions& config, std::uint32_t conv) {
@@ -757,6 +900,10 @@ void KcpStream::Abort() noexcept { impl_->Abort(); }
 bool KcpStream::IsClosing() const noexcept { return impl_->closing; }
 
 #if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+void KcpStream::AttachConvRegistry(std::shared_ptr<KcpSessionRegistry> registry) {
+  impl_->conv_registry = std::move(registry);
+}
+
 Result<void> KcpStream::ConfigureMigration(std::string peer_id, std::string session_token,
                                            std::uint32_t session_tag,
                                            KcpMigrationOptions options,
@@ -885,7 +1032,11 @@ struct KcpListener::Impl {
     auto session = KcpStream::Adopt(socket, from, config, conv);
     if (!session) return;
 #if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
-    if (!ApplyMigration(session, conv)) return;
+    if (negotiator) session->AttachConvRegistry(negotiator->registry());
+    if (!ApplyMigration(session, conv)) {
+      session->Abort();
+      return;
+    }
 #endif
     if (idle_timeout != 0) session->SetIdleTimeout(std::chrono::milliseconds(idle_timeout));
     (void)session->Feed(datagram, from);
