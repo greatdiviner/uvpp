@@ -1,3 +1,29 @@
+## 4.3.0
+
+### KCP conv 协商、会话 Tag 与节点分配表（v4.03）
+
+- 新增 `include/uvpp/kcp_conv.h` + `src/kcp_conv.cc`（`UVPP_KCP && UVPP_KCP_CONV_MIGRATION`，默认 ON，
+  PUBLIC 宏 `UVPP_HAS_KCP_CONV_MIGRATION=1`）：`KcpSessionRegistry` 维护 active/pending conv、活跃高/低 16 位集合、
+  `next_a`/`next_b` 游标与 65536 上限（耗尽返回 `UV_EADDRINUSE`），提供 `AllocateInitiator`/`ReleaseInitiator`/
+  `ConfirmInitiator`/`OfferResponder`/`Activate`/`ReleaseConv`/`ReleaseAll`/`SweepExpired` 与统计快照；
+  `ConfirmInitiator`/`OfferResponder` 对既有活跃 conv 按 `peer_id` 分流为 `kReconnectSamePeer`/`kConflictPeer`/`kPending`。
+- 新增 UVKC Ping/Pong 控制报文：`KcpControlMessage`（type/accept/a/b/4 字节 `session_tag`/8 字节 challenge/
+  `peer_id`/`session_token`/`signature`）、`IsKcpControl`、`EncodeKcpControl`/`DecodeKcpControl`；
+  固定 24 字节头 + 三个 LE16 长度前缀字段，单字段 ≤4096、整包 ≤16384，坏版本/标志/类型/截断/尾随一律 `UV_EPROTO`。
+- 新增 `KcpControlAuthenticator` 抽象（`Sign`/`Verify`，为空表示旧无签名路径）与 `KcpConvNegotiator::Create(registry, options)`：
+  `BeginInitiator` 分配 `a`、CSPRNG 生成 tag/challenge、编码并可选签名 Ping；`HandleControl` 处理 Ping（分配/复用 `b`、
+  `Activate`、回 PONG ACCEPT/拒绝）与 Pong（校验 challenge/a/tag/peer_id、`ConfirmInitiator`+`Activate` 或拒绝释放）；
+  `SweepExpired` 回收超时 pending。
+- `KcpListener` 新增 `AttachConvNegotiator`/`conv_registry()`，`p2p::Socket` 新增 `AttachKcpConvNegotiator`：
+  收包时优先识别并分派控制报文并回发应答；协商模式只接纳 registry 中 active 的 conv，会话过期/关闭时释放 conv；
+  未挂载 negotiator 时旧 raw KCP 行为保持不变。
+- 新增 `tests/test_kcp_conv.cc` 8 个用例：控制报文往返与畸形拒绝、分配/复用、65536 耗尽、Ping/Pong 绑定 tag 并激活、
+  拒绝与超时清理、认证失败不泄漏、8 线程并发分配无重复、listener attach 校验。
+- 原生依赖无新增；新增能力可被 `-DUVPP_KCP_CONV_MIGRATION=OFF` 完整裁剪（宏为 0，不编译 `src/kcp_conv.cc`）。
+- 验证：默认构型 767 tests / 0 failed；插件全开构型 777 tests / 0 failed（结果见全量日志）；
+  `UVPP_KCP_CONV_MIGRATION=OFF` 构型库与测试构建通过；v4.03 新源文件跨平台对象编译通过（见 README 验证条）。
+- 文档：更新 `README.md`、`docs/DESIGN.md`（§17.75）、`docs/PLAN-KCP-CONV-MIGRATION.md`（v4.03 标记落地）。
+
 ## 3.74.0
 
 ### 跨场景观测、文档与加固收口

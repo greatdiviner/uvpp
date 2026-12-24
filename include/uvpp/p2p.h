@@ -180,6 +180,10 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
   void SetKcpServer(KcpOptions config = {}, std::size_t backlog = 64);
   /// 等一条被动会话；没有开 server 模式时永远等不到（取消才返回）。
   Task<Result<std::shared_ptr<KcpStream>>> AcceptKcp(CancelToken token = {});
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+  /// 可选：让本端口的 KCP 房间识别 Ping/Pong 控制报文，状态机由 |negotiator| 驱动。
+  Result<void> AttachKcpConvNegotiator(std::shared_ptr<KcpConvNegotiator> negotiator);
+#endif
 
   // --- NAT：同一个端口 ------------------------------------------------------
   /// "我的公网地址是什么"（NAT-PMP opcode 0）。没有网关/不支持时是 `UV_ENOTSUP`。

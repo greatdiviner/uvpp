@@ -25,6 +25,9 @@
 
 namespace uvpp {
 
+class KcpConvNegotiator;
+class KcpSessionRegistry;
+
 /// One KCP session, exposed as an ordinary `Stream`.
 ///
 /// `KcpConn` is the ARQ core and knows nothing about sockets; this class is the
@@ -190,6 +193,13 @@ class UVPP_API KcpListener final : public Listener,
   std::size_t SessionCount() const noexcept { return connection_count(); }
   /// Reaps sessions silent for longer than |timeout|; 0 disables.
   void SetIdleTimeout(std::chrono::milliseconds timeout) noexcept;
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+  /// Opt-in: route Ping/Pong control datagrams through |negotiator| and admit
+  /// only conv values the registry marked active. Raw KCP stays default when
+  /// no negotiator is attached.
+  Result<void> AttachConvNegotiator(std::shared_ptr<KcpConvNegotiator> negotiator);
+  std::shared_ptr<KcpSessionRegistry> conv_registry() const;
+#endif
 
  private:
   KcpListener(std::shared_ptr<Udp> socket, Endpoint local, const KcpOptions& config,

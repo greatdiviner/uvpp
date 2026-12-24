@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.74.0
+  VERSION 4.3.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -106,6 +106,9 @@ option(UVPP_FEC
   ON)
 option(UVPP_KCP
   "Build the KCP transport core (uvpp::KcpConn / uvpp::KcpStream); vendors MIT-licensed ikcp"
+  ON)
+option(UVPP_KCP_CONV_MIGRATION
+  "Build KCP Ping/Pong conv negotiation, session tag and migration core (uvpp::KcpSessionRegistry)"
   ON)
 option(UVPP_HTTP
   "Build the HTTP/1.1 and WebSocket message layers (uvpp::http, uvpp::ws); no dependencies"
@@ -539,6 +542,14 @@ if(UVPP_KCP)
     set_source_files_properties(third_party/kcp/ikcp.c PROPERTIES COMPILE_OPTIONS "-w")
   endif()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP=1)
+  if(UVPP_KCP_CONV_MIGRATION)
+    target_sources(uvpp PRIVATE src/kcp_conv.cc)
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP_CONV_MIGRATION=1)
+  else()
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP_CONV_MIGRATION=0)
+  endif()
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP_CONV_MIGRATION=0)
 endif()
 
 # HTTP/1.1 and WebSocket: head/body framing and frame codec. Message layers only -
@@ -984,6 +995,9 @@ if(UVPP_BUILD_TESTS)
   endif()
   if(UVPP_KCP)
     target_sources(uvpp_tests PRIVATE tests/test_kcp.cc tests/test_kcp_stream.cc)
+    if(UVPP_KCP_CONV_MIGRATION)
+      target_sources(uvpp_tests PRIVATE tests/test_kcp_conv.cc)
+    endif()
   endif()
   if(UVPP_HTTP)
     target_sources(uvpp_tests PRIVATE tests/test_http.cc tests/test_websocket.cc tests/test_url.cc

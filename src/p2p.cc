@@ -18,6 +18,9 @@
 #include <uvpp/go.h>
 #include <uvpp/random.h>
 #include <uvpp/task.h>
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#include <uvpp/kcp_conv.h>
+#endif
 
 namespace uvpp {
 namespace p2p {
@@ -83,6 +86,9 @@ struct Socket::Impl {
   bool gateway_resolved = false;
   P2pStats stats;
   std::optional<TokenBucket> unknown_bucket;
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+  std::shared_ptr<KcpConvNegotiator> negotiator;
+#endif
 
   bool AllowUnclassified() {
     if (!unknown_bucket.has_value()) {
@@ -112,6 +118,17 @@ struct Socket::Impl {
 void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
   ++stats.datagrams;
   const auto* bytes = reinterpret_cast<const std::uint8_t*>(data.data());
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+  const auto span = std::span<const std::uint8_t>(bytes, data.size());
+  if (negotiator && IsKcpControl(span)) {
+    ++stats.kcp;
+    const auto reply = negotiator->HandleControl(span, MonotonicNanos() / 1000000ull);
+    if (reply.send_control && !reply.control_datagram.empty()) {
+      (void)socket->TrySend(from, reply.control_datagram);
+    }
+    return;
+  }
+#endif
 
   // 1. STUN: the magic cookie sits at a fixed offset and is 32 bits of 0x2112A442.
   //    Checking it first is deliberate - a STUN answer can come from any source
@@ -450,6 +467,16 @@ void Socket::SetKcpServer(KcpOptions config, std::size_t backlog) {
     impl_->accept = std::move(fresh);
   }
 }
+
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+Result<void> Socket::AttachKcpConvNegotiator(std::shared_ptr<KcpConvNegotiator> negotiator) {
+  if (negotiator == nullptr || !negotiator->options().enable_conv_negotiation) {
+    return Error(UV_EINVAL);
+  }
+  impl_->negotiator = std::move(negotiator);
+  return Result<void>{};
+}
+#endif
 
 Task<Result<std::shared_ptr<KcpStream>>> Socket::AcceptKcp(CancelToken token) {
   if (token.cancelled()) {

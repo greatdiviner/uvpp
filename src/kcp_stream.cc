@@ -20,6 +20,9 @@
 #include <uvpp/random.h>
 #include <uvpp/go.h>
 #include <uvpp/timer.h>
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#include <uvpp/kcp_conv.h>
+#endif
 
 #include <uvpp/detail/endian.h>
 
@@ -739,6 +742,9 @@ struct KcpListener::Impl {
   std::deque<std::shared_ptr<Stream>> ready;
   std::vector<std::shared_ptr<detail::ParkNode>> acceptors;
   std::uint64_t idle_timeout = 0;
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+  std::shared_ptr<KcpConvNegotiator> negotiator;
+#endif
 
   std::shared_ptr<KcpStream> Lookup(std::uint32_t conv) const {
     auto it = sessions.find(conv);
@@ -750,6 +756,9 @@ struct KcpListener::Impl {
       // A lingering session looks closed to the world but still needs its ACKs:
       // erasing it here would orphan the retransmit pump.
       if (!it->second->IsOpen() && !it->second->IsClosing()) {
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+        if (negotiator) negotiator->registry()->ReleaseConv(it->first);
+#endif
         it = sessions.erase(it);
       } else {
         ++it;
@@ -758,11 +767,21 @@ struct KcpListener::Impl {
   }
 
   void OnDatagram(const Endpoint& from, std::string_view data) {
-    // 8 bytes is the FIN; a real header needs 24. Anything shorter is junk.
-    if (closed || data.size() < 8) return;
+    if (closed) return;
     auto* bytes = reinterpret_cast<const std::uint8_t*>(data.data());
-    const std::uint32_t conv = ReadConv(bytes);
     const auto datagram = std::span<const std::uint8_t>(bytes, data.size());
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+    if (negotiator && IsKcpControl(datagram)) {
+      auto reply = negotiator->HandleControl(datagram, MonotonicNanos() / kNanosPerMs);
+      if (reply.send_control && !reply.control_datagram.empty()) {
+        (void)socket->SendTo(from, reply.control_datagram);
+      }
+      return;
+    }
+#endif
+    // 8 bytes is the FIN; a real header needs 24. Anything shorter is junk.
+    if (data.size() < 8) return;
+    const std::uint32_t conv = ReadConv(bytes);
     if (auto session = Lookup(conv)) {
       session->Feed(datagram, from);
       return;
@@ -770,6 +789,9 @@ struct KcpListener::Impl {
     if (IsFin(datagram)) return;             // a FIN for a session we already forgot
     if (data.size() < KcpStream::kHeaderSize) return;  // truncated: not a header
     if (sessions.size() >= backlog) return;  // backlog full: drop, the peer retries
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+    if (negotiator && !negotiator->registry()->IsActive(conv)) return;
+#endif
 
     // A new conversation: the conv in the header is the session key, so the
     // answer to the very first datagram already routes correctly.
@@ -869,10 +891,28 @@ Task<Result<std::shared_ptr<Stream>>> KcpListener::Accept(CancelToken token) {
   }
 }
 
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+Result<void> KcpListener::AttachConvNegotiator(std::shared_ptr<KcpConvNegotiator> negotiator) {
+  if (impl_->closed) return Error(UV_EBADF);
+  if (negotiator == nullptr || !negotiator->options().enable_conv_negotiation) {
+    return Error(UV_EINVAL);
+  }
+  impl_->negotiator = std::move(negotiator);
+  return Result<void>{};
+}
+
+std::shared_ptr<KcpSessionRegistry> KcpListener::conv_registry() const {
+  return impl_->negotiator ? impl_->negotiator->registry() : nullptr;
+}
+#endif
+
 void KcpListener::Close() noexcept {
   if (impl_->closed) return;
   impl_->closed = true;
   for (auto& entry : impl_->sessions) {
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+    if (impl_->negotiator) impl_->negotiator->registry()->ReleaseConv(entry.first);
+#endif
     entry.second->Abort();
   }
   impl_->sessions.clear();

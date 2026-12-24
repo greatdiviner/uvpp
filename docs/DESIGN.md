@@ -4539,6 +4539,46 @@ opened/closed 由同名的 OnCounter 记账，OnEvent 不重复计数。`RouterS
 p2p 连接 Adopt、server_to_server 独立监听/拨号），把同一个 `ScenarioMetrics` 实例作为 sink，执行
 真实回显后按 tag 打印统计并展示打洞/RTT/重传的构造数据。
 
+## 17.75 KCP conv 协商、会话 Tag 与节点分配表（v4.03.0）
+
+**问题**：原 KCP 流直接使用调用方指定的 `conv`，节点上两个并发会话可能选到同一个 conv，或者重启后
+旧对端的包误命中新会话；同时连接迁移需要一个由握手绑定、会话销毁即失效的 4 字节 Tag 作为明文路径的
+辅助校验。v4.03 先把"协商一个不冲突的 conv 并绑定 Tag"做成独立、可测试的状态机，再接入监听侧入口。
+
+**节点分配表**：`KcpSessionRegistry` 以节点为单位维护 active/pending conv。发起方分配高 16 位 `a`，必须在
+本节点活跃/待确认 conv 的高位中无冲突；响应方分配低 16 位 `b`，保证低位无冲突。内部除 map 外另维护
+`active_high16_`/`active_low16_` 与 `pending_high16_`/`pending_low16_` 位图，使分配/检查为 O(1) 均摊，
+65536 个候选全占用时返回 `UV_EADDRINUSE`（不无限自旋）。所有入口由同一互斥锁串行化，`ConfirmInitiator` 与
+`OfferResponder` 发现 conv 已存在时按 `peer_id` 分流：同 peer 返回 `kReconnectSamePeer`（不覆盖已有 active
+记录），不同 peer 返回 `kConflictPeer`，pending 中返回 `kPending`；`ReleaseConv` 幂等，`ReleaseAll` 供节点关闭清理。
+
+**控制报文**：`KcpControlMessage` 是唯一线上格式，Ping/Pong 共用：`magic="UVKC"`(4) + `version=1`(1) +
+`type`(1) + `flags`(1，bit0=accept) + `reserved`(1) + `a`(LE16) + `b`(LE16) + `session_tag`(LE32) +
+`challenge`(LE64) 固定 24 字节，随后依次为 `peer_id`/`session_token`/`signature` 三个 LE16 长度前缀字段。
+解码对版本、类型、flags、截断、尾随字节与上限（单字段 ≤4096、整包 ≤16384）严格拒绝并返回 `UV_EPROTO`；
+`session_tag` 允许 `0x00`，按完整 32 位二进制比较。`IsKcpControl` 只检查 magic 前缀，供 `KcpListener`/`p2p::Socket`
+在解析 KCP 数据包前分派，避免控制包被当作非法 KCP 报文丢弃。
+
+**协商状态机**：`KcpConvNegotiator` 持有 registry 与 `KcpConvOptions{enable_conv_negotiation, handshake_timeout,
+authenticator}`。发起方 `BeginInitiator(peer_id, token, now_ms)` 先 `AllocateInitiator` 取得 `a`，再用
+`RandomBytes`（CSPRNG）生成 4 字节 `session_tag` 与 8 字节 `challenge`，组装 Ping、可选 `Sign` 后编码；任一步失败
+都 `ReleaseInitiator`，不残留 pending。响应方收到 Ping 后 `OfferResponder` 分配 `b`：`kReserved` 时 `Activate`
+并回 PONG `accept=1`；`kReconnectSamePeer` 也回 `accept=1` 且置 `reply.reconnect=true`（不覆盖 active）；冲突、
+pending 冲突或耗尽回 `accept=0` 并带负错误码，绝不 `Activate`。发起方收到 Pong 先校验 challenge/a/tag/peer_id，
+`accept=0` 时 `ReleaseInitiator` 返回 `UV_ECONNREFUSED`；成功则 `ConfirmInitiator`+`Activate` 并置 `established=true`。
+`SweepExpired(now_ms)` 仅清理超时 pending，不误删 active。存在 `KcpControlAuthenticator` 时 Pong 会复制 Ping 的
+`session_token`，由 authenticator 对 Pong 再 `Sign`/`Verify`，任一验签失败即丢弃控制包。
+
+**监听侧接线**：`KcpListener` 与 `p2p::Socket` 通过 `AttachConvNegotiator`/`AttachKcpConvNegotiator` 挂载共享 negotiator，
+要求 `enable_conv_negotiation=true` 且非空。收包入口先用 `IsKcpControl` 分派，`HandleControl` 返回应答时用原 socket
+回发；`KcpListener` 协商模式下仅允许 registry `IsActive(conv)` 的新会话进入 `Adopt`，会话因超时/关闭被回收时
+调用 `ReleaseConv`。未挂载 negotiator 的监听器完全保留旧 raw KCP 行为（既有用例不受影响）。该能力整体受
+`UVPP_KCP && UVPP_KCP_CONV_MIGRATION` 控制，关闭时公共头为空壳、源文件不编译、宏定义为 0。
+
+**边界**：v4.03 只交付控制面协商与会话创建入口；`KcpStream` 客户端自动完成 Ping/Pong 协商的便捷入口、
+协商后 `primary_remote`/`peer_id`/`session_tag` 访问器，以及密文认证/明文 Tag 两条数据面迁移路径分别由
+v4.04/v4.05 计划推进，不在本版伪造未实现的能力。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
