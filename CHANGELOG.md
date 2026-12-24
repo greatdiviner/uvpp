@@ -1,3 +1,26 @@
+## 3.65.0
+
+### 动静态链接矩阵：uvpp 与第三方依赖相互独立
+
+- 新增 `UVPP_DEPS_SHARED`（默认 `OFF`）：与 `UVPP_BUILD_SHARED` 正交，支持
+  `uvpp static/shared × 第三方 static/shared` 四种组合；`UVPP_LIBUV_PROVIDER=auto/fetch/vendored`
+  通过 `LIBUV_BUILD_SHARED` / `BUILD_SHARED_LIBS` 选择 `uv` 或 `uv_a`，且不污染调用方的
+  `BUILD_SHARED_LIBS` 缓存值。
+- 共享 uvpp + 静态 libuv：libuv 以 `-fvisibility=hidden`、`UV_EXTERN=` 编译，ELF 追加
+  `-Wl,--exclude-libs,ALL`，将静态依赖符号隐藏在内嵌副本内；消费者仍可通过 `libuv::libuv`
+  直接使用 libuv API，且不会与 `libuvpp.so` 内嵌副本发生符号/ODR 冲突。
+- OpenSSL / zlib 遵循 `UVPP_DEPS_SHARED`：优先查找对应形态，找不到自动回落并在 configure 输出实际形态；
+  Apple 共享 uvpp + 静态依赖时自动回落为共享 OpenSSL/zlib（Mach-O 无 `--exclude-libs`）。
+- 同步修复 macOS/iOS 上 `uv_thread_t` 为 `pthread_t *` 导致 `src/log.cc` 无法转换线程 ID 的编译错误，
+  以及 libc++ 下 `MockStream` 隐式析构不完整的问题（Android/macOS Zig 交叉验证暴露）。
+- 验证：Linux x86_64 四种组合全部构建通过；`shared-static` 的 `libuvpp.so` 无 `libuv` 的
+  `DT_NEEDED` 且不导出 `uv_*` 符号，`shared-shared` 正确依赖 `libuv.so.1`；zlib 四组合配置
+  分别解析到 static/shared；macOS arm64 Zig 基础静态库构建通过；`shared-static` 安装包经
+  `tests/package-consumer` 链接与运行通过。
+- 规划文档：新增 `docs/PLAN-UNIFIED-TRANSPORT.md`（统一传输底座三类场景 P0/P1/P2 差距与
+  v3.66–v3.77 排期）与 `docs/PLAN-PROJECT-LAYOUT.md`（core/transport/platform/plugins 目录
+  重构与 v3.78–v3.82 排期）。
+
 ## 3.64.0
 
 ### 核心组件真实指标接入与 `metrics::BridgeSink`

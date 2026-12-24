@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.64.0
+  VERSION 3.65.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -127,6 +127,9 @@ option(UVPP_FILTER_CRYPTO
 option(UVPP_BUILD_SHARED
   "Build uvpp as a shared library with an explicit export surface (default: static)"
   OFF)
+option(UVPP_DEPS_SHARED
+  "Link third-party dependencies dynamically when the provider supports it (independent of UVPP_BUILD_SHARED)"
+  OFF)
 
 option(UVPP_LOG_MARS_XLOG
   "Build the optional log::MarsXlog adapter (requires Mars xlog headers + library)"
@@ -231,33 +234,93 @@ endif()
 if(UVPP_LIBUV_PROVIDER STREQUAL "system")
   find_package(libuv REQUIRED)
   set(UVPP_LIBUV_TARGET "libuv::libuv")
-elseif(UVPP_LIBUV_PROVIDER STREQUAL "vendored" OR
-       (UVPP_LIBUV_PROVIDER STREQUAL "auto" AND
-        EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libuv/CMakeLists.txt"))
-  set(UVPP_LIBUV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libuv")
-  message(STATUS "uvpp: building vendored libuv from ${UVPP_LIBUV_DIR}")
-  set(LIBUV_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-  set(LIBUV_BUILD_BENCH OFF CACHE BOOL "" FORCE)
-  set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-  add_subdirectory("${UVPP_LIBUV_DIR}" "${CMAKE_BINARY_DIR}/libuv" EXCLUDE_FROM_ALL)
-  uvpp_resolve_libuv_target()
-elseif(UVPP_LIBUV_PROVIDER STREQUAL "fetch" OR UVPP_LIBUV_PROVIDER STREQUAL "auto")
-  include(FetchContent)
-  set(LIBUV_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-  set(LIBUV_BUILD_BENCH OFF CACHE BOOL "" FORCE)
-  set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-  FetchContent_Declare(libuv
-    GIT_REPOSITORY https://github.com/libuv/libuv.git
-    GIT_TAG ${UVPP_LIBUV_TAG}
-    GIT_SHALLOW TRUE
-    GIT_PROGRESS TRUE)
-  FetchContent_MakeAvailable(libuv)
-  uvpp_resolve_libuv_target()
+  if(UVPP_DEPS_SHARED)
+    # A system finder gives us whatever the platform installed; if it only has
+    # a static archive we keep it instead of failing the configure.
+    if(DEFINED LIBUV_LIBRARY AND NOT LIBUV_LIBRARY MATCHES "\\.(so|dylib|dll)(\\..*)?$|\\.tbd$")
+      message(STATUS "uvpp: UVPP_DEPS_SHARED=ON requested, but system libuv is static; using static")
+    endif()
+  endif()
 else()
-  message(FATAL_ERROR "uvpp: unknown UVPP_LIBUV_PROVIDER='${UVPP_LIBUV_PROVIDER}'")
+  # libuv's own build selects uv (shared) vs uv_a (static) from
+  # BUILD_SHARED_LIBS, and only builds uv when LIBUV_BUILD_SHARED is ON. Drive
+  # it from UVPP_DEPS_SHARED without leaking that choice into unrelated targets.
+  set(_uvpp_saved_build_shared_libs "${BUILD_SHARED_LIBS}")
+  if(UVPP_DEPS_SHARED)
+    set(_uvpp_libuv_shared ON)
+  else()
+    set(_uvpp_libuv_shared OFF)
+  endif()
+  set(LIBUV_BUILD_SHARED ${_uvpp_libuv_shared} CACHE BOOL "" FORCE)
+  set(BUILD_SHARED_LIBS ${_uvpp_libuv_shared})
+  if(UVPP_LIBUV_PROVIDER STREQUAL "vendored" OR
+     (UVPP_LIBUV_PROVIDER STREQUAL "auto" AND
+      EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libuv/CMakeLists.txt"))
+    set(UVPP_LIBUV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libuv")
+    message(STATUS "uvpp: building vendored libuv from ${UVPP_LIBUV_DIR}")
+    set(LIBUV_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LIBUV_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${UVPP_LIBUV_DIR}" "${CMAKE_BINARY_DIR}/libuv" EXCLUDE_FROM_ALL)
+    uvpp_resolve_libuv_target()
+  elseif(UVPP_LIBUV_PROVIDER STREQUAL "fetch" OR UVPP_LIBUV_PROVIDER STREQUAL "auto")
+    include(FetchContent)
+    set(LIBUV_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LIBUV_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(libuv
+      GIT_REPOSITORY https://github.com/libuv/libuv.git
+      GIT_TAG ${UVPP_LIBUV_TAG}
+      GIT_SHALLOW TRUE
+      GIT_PROGRESS TRUE)
+    FetchContent_MakeAvailable(libuv)
+    uvpp_resolve_libuv_target()
+  else()
+    message(FATAL_ERROR "uvpp: unknown UVPP_LIBUV_PROVIDER='${UVPP_LIBUV_PROVIDER}'")
+  endif()
+  set(BUILD_SHARED_LIBS "${_uvpp_saved_build_shared_libs}")
 endif()
 
 message(STATUS "uvpp: libuv target = ${UVPP_LIBUV_TARGET}")
+if(UVPP_BUILD_SHARED)
+  set(_uvpp_self_flavour "shared")
+else()
+  set(_uvpp_self_flavour "static")
+endif()
+if(UVPP_DEPS_SHARED)
+  set(_uvpp_deps_flavour "shared")
+else()
+  set(_uvpp_deps_flavour "static")
+endif()
+message(STATUS "uvpp: linkage matrix = uvpp:${_uvpp_self_flavour} / third-party:${_uvpp_deps_flavour}")
+
+# Shared uvpp + static dependencies: the dependency archive is linked into
+# libuvpp.so. Its public symbols must not leak (otherwise a consumer that also
+# links libuv gets duplicate definitions / ODR violations). We hide libuv at
+# compile time (hidden visibility, and blank UV_EXTERN so its visibility
+# attributes cannot override that) and ask the ELF linker to exclude archive
+# symbols from the dynamic table as a second line of defence. MSVC only exports
+# symbols explicitly marked __declspec(dllexport), so nothing to do there;
+# Apple ld has no --exclude-libs, but hidden visibility covers the archive.
+if(UVPP_BUILD_SHARED AND NOT UVPP_DEPS_SHARED)
+  get_target_property(_uvpp_libuv_real ${UVPP_LIBUV_TARGET} ALIASED_TARGET)
+  if(NOT _uvpp_libuv_real)
+    set(_uvpp_libuv_real "${UVPP_LIBUV_TARGET}")
+  endif()
+  get_target_property(_uvpp_libuv_type "${_uvpp_libuv_real}" TYPE)
+  if(_uvpp_libuv_type STREQUAL "STATIC_LIBRARY")
+    set_target_properties("${_uvpp_libuv_real}" PROPERTIES
+      C_VISIBILITY_PRESET hidden
+      CXX_VISIBILITY_PRESET hidden
+      VISIBILITY_INLINES_HIDDEN ON)
+    if(NOT MSVC)
+      target_compile_definitions("${_uvpp_libuv_real}" PRIVATE UV_EXTERN=)
+    endif()
+    message(STATUS "uvpp: hiding static libuv symbols inside shared uvpp")
+  elseif(_uvpp_libuv_type STREQUAL "SHARED_LIBRARY")
+    message(STATUS "uvpp: UVPP_DEPS_SHARED=OFF requested, but libuv target is shared; using shared")
+  endif()
+endif()
 
 uvpp_require_libuv_version()
 
@@ -404,12 +467,101 @@ if(UVPP_FS)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_FS=1)
 endif()
 
+# Optional third-party libraries follow UVPP_DEPS_SHARED too. When the
+# requested flavour is not installed we fall back to the other one rather than
+# failing configure; on Apple a shared uvpp falls back to shared optional
+# libraries because Mach-O has no --exclude-libs and static archive symbols
+# cannot be reliably stripped from the dynamic export table.
+function(uvpp_find_openssl)
+  set(_prefer_shared ${UVPP_DEPS_SHARED})
+  if(APPLE AND UVPP_BUILD_SHARED AND NOT _prefer_shared)
+    message(STATUS "uvpp: shared uvpp on Apple falls back to shared OpenSSL "
+                   "(static archive symbols cannot be hidden reliably)")
+    set(_prefer_shared ON)
+  endif()
+  if(_prefer_shared)
+    set(_order FALSE TRUE)
+  else()
+    set(_order TRUE FALSE)
+  endif()
+  foreach(_static IN ITEMS ${_order})
+    set(OPENSSL_USE_STATIC_LIBS ${_static})
+    find_package(OpenSSL 3.0 COMPONENTS SSL Crypto QUIET)
+    if(TARGET OpenSSL::SSL AND TARGET OpenSSL::Crypto)
+      if(_static)
+        set(_flavour "static")
+      else()
+        set(_flavour "shared")
+      endif()
+      if(_prefer_shared AND _static)
+        set(_flavour "static (fallback)")
+      elseif(NOT _prefer_shared AND NOT _static)
+        set(_flavour "shared (fallback)")
+      endif()
+      message(STATUS "uvpp: OpenSSL ${OPENSSL_VERSION} (${_flavour})")
+      set(OPENSSL_FOUND TRUE PARENT_SCOPE)
+      set(OPENSSL_VERSION "${OPENSSL_VERSION}" PARENT_SCOPE)
+      return()
+    endif()
+  endforeach()
+  set(OpenSSL_FOUND FALSE PARENT_SCOPE)
+endfunction()
+
+function(uvpp_find_zlib)
+  set(_prefer_shared ${UVPP_DEPS_SHARED})
+  if(APPLE AND UVPP_BUILD_SHARED AND NOT _prefer_shared)
+    message(STATUS "uvpp: shared uvpp on Apple falls back to shared zlib "
+                   "(static archive symbols cannot be hidden reliably)")
+    set(_prefer_shared ON)
+  endif()
+  if(_prefer_shared)
+    set(_order FALSE TRUE)
+  else()
+    set(_order TRUE FALSE)
+  endif()
+  foreach(_static IN ITEMS ${_order})
+    set(ZLIB_USE_STATIC_LIBS ${_static})
+    if(NOT WIN32)
+      set(_saved_suffixes "${CMAKE_FIND_LIBRARY_SUFFIXES}")
+      if(_static)
+        set(CMAKE_FIND_LIBRARY_SUFFIXES "${CMAKE_STATIC_LIBRARY_SUFFIX}")
+      else()
+        set(CMAKE_FIND_LIBRARY_SUFFIXES "${CMAKE_SHARED_LIBRARY_SUFFIX}")
+      endif()
+    endif()
+    find_package(ZLIB QUIET)
+    if(NOT WIN32)
+      set(CMAKE_FIND_LIBRARY_SUFFIXES "${_saved_suffixes}")
+    endif()
+    if(TARGET ZLIB::ZLIB)
+      if(_static)
+        set(_flavour "static")
+      else()
+        set(_flavour "shared")
+      endif()
+      if(_prefer_shared AND _static)
+        set(_flavour "static (fallback)")
+      elseif(NOT _prefer_shared AND NOT _static)
+        set(_flavour "shared (fallback)")
+      endif()
+      message(STATUS "uvpp: zlib ${ZLIB_VERSION_STRING} (${_flavour})")
+      set(ZLIB_FOUND TRUE PARENT_SCOPE)
+      set(ZLIB_VERSION_STRING "${ZLIB_VERSION_STRING}" PARENT_SCOPE)
+      return()
+    endif()
+  endforeach()
+  set(ZLIB_FOUND FALSE PARENT_SCOPE)
+endfunction()
+
 # TLS: the one optional external dependency. Off by default so the core stays
 # dependency-free; when on, the public header still does not include OpenSSL
 # (TLS state is a pimpl), which keeps the include graph and the ABI small - the
 # link requirement is all a consumer inherits.
 if(UVPP_TLS)
-  find_package(OpenSSL 3.0 REQUIRED COMPONENTS SSL Crypto)
+  uvpp_find_openssl()
+  if(NOT OPENSSL_FOUND)
+    message(FATAL_ERROR "UVPP_TLS=ON needs OpenSSL 3 (static or shared libraries not found)")
+  endif()
   target_sources(uvpp PRIVATE src/tls.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TLS=1)
   target_link_libraries(uvpp PRIVATE OpenSSL::SSL OpenSSL::Crypto)
@@ -455,7 +607,10 @@ endif()
 # The filter header and the whole chain work without it - only the resulting
 # factory returns UV_ENOTSUP, which is what "not compiled in" looks like.
 if(UVPP_FILTER_ZLIB)
-  find_package(ZLIB REQUIRED)
+  uvpp_find_zlib()
+  if(NOT ZLIB_FOUND)
+    message(FATAL_ERROR "UVPP_FILTER_ZLIB=ON needs zlib (static or shared libraries not found)")
+  endif()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_ZLIB=1)
   target_link_libraries(uvpp PRIVATE ZLIB::ZLIB)
   # A *static* uvpp exports this dependency in its interface, so the installed
@@ -473,8 +628,11 @@ endif()
 # Message ciphers: AEAD only (no ECB/CBC convenience), because a mode without
 # authentication is the wrong default to hand to a library user.
 if(UVPP_FILTER_CRYPTO)
-  if(NOT UVPP_TLS)
-    find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
+  if(NOT TARGET OpenSSL::Crypto)
+    uvpp_find_openssl()
+    if(NOT OPENSSL_FOUND)
+      message(FATAL_ERROR "UVPP_FILTER_CRYPTO=ON needs OpenSSL 3 Crypto (static or shared libraries not found)")
+    endif()
     set(UVPP_CONFIG_FIND_OPENSSL "find_dependency(OpenSSL 3.0 COMPONENTS Crypto)")
   endif()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_CRYPTO=1)
@@ -555,6 +713,11 @@ if(UVPP_BUILD_SHARED)
       C_VISIBILITY_PRESET hidden
       CXX_VISIBILITY_PRESET hidden
       VISIBILITY_INLINES_HIDDEN ON)
+    if(NOT UVPP_DEPS_SHARED AND NOT APPLE)
+      # GNU/LLD on ELF: do not promote symbols from linked static archives
+      # (libuv, static OpenSSL/zlib) into libuvpp's dynamic symbol table.
+      target_link_options(uvpp PRIVATE "-Wl,--exclude-libs,ALL")
+    endif()
   endif()
 else()
   # Kept for the historical behaviour of static MSVC builds.
@@ -572,6 +735,11 @@ target_include_directories(uvpp PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 
+# Public headers include <uv.h>, and consumers have historically been able to
+# call libuv APIs directly through the uvpp package (tests/package-consumer does
+# so), so libuv stays in the public interface. With shared uvpp + static libuv,
+# libuv's symbols are hidden inside libuvpp.so (see above), which lets a
+# consumer link its own libuv copy without duplicate/ODR clashes.
 target_link_libraries(uvpp PUBLIC libuv::libuv)
 
 if(MSVC)

@@ -4,7 +4,7 @@
 
 - libuv 版本：**v1.53.0**（CMake 默认值，可通过 `UVPP_LIBUV_TAG` 改）；**最低 1.41.0**，低版本在 configure 阶段直接失败，`src/version.cc` 的 `static_assert` 再兜一层
 - 语言 / 编译器下限：**C++23**，GCC ≥ 11、Clang ≥ 16、MSVC ≥ 19.35（VS 2022 17.5）；低于门槛时 configure 直接给出人话报错。无第三方依赖（除 libuv 本身）；库目标默认以 `-fno-exceptions` / `/EHs-c-` 编译
-- 已实测：Linux x86_64 / GCC 11.4 —— **730 单测全绿**（87 组，含 `UVPP_QUIC=ON` + msquic 构型；非 QUIC 构型 709；`UVPP_LOG_MMAP=ON` 构型 714）、ASan 下 `quic.*` 21/21 通过、clean 重编 0 警告、45 个示例全部 exit 0、shared + static 安装与 `find_package(uvpp 3.64)` 的外部 consumer 均通过；默认构型（`UVPP_TLS` / `UVPP_QUIC` / `UVPP_FILTER_ZLIB` / `UVPP_FILTER_CRYPTO` 全 OFF，无 OpenSSL/zlib/msquic）保持可构建，QUIC 关闭时核心零新依赖；Windows 10/11 x64 + MSVC 14.44 在 v3.1 时代实测全绿（Debug / Release、静态与共享均 0 警告），v3.21 的 HTTP/WebSocket 层待 Windows 侧复测
+- 已实测：Linux x86_64 / GCC 11.4 —— **730 单测全绿**（87 组，含 `UVPP_QUIC=ON` + msquic 构型；非 QUIC 构型 709；`UVPP_LOG_MMAP=ON` 构型 714）、ASan 下 `quic.*` 21/21 通过、clean 重编 0 警告、45 个示例全部 exit 0、shared + static 安装与 `find_package(uvpp 3.65)` 的外部 consumer 均通过；默认构型（`UVPP_TLS` / `UVPP_QUIC` / `UVPP_FILTER_ZLIB` / `UVPP_FILTER_CRYPTO` 全 OFF，无 OpenSSL/zlib/msquic）保持可构建，QUIC 关闭时核心零新依赖；Windows 10/11 x64 + MSVC 14.44 在 v3.1 时代实测全绿（Debug / Release、静态与共享均 0 警告），v3.21 的 HTTP/WebSocket 层待 Windows 侧复测
 - 已具备构建支持：macOS arm64、Linux x86_64、Android arm64-v8a、iOS arm64（交叉编译默认关测试，需对应 SDK/NDK 实机验证）
 
 ## 错误处理：只有错误码
@@ -1477,7 +1477,33 @@ find_package(uvpp 3.0 REQUIRED)
 target_link_libraries(app PRIVATE uvpp::uvpp)
 ```
 
-`include/uvpp/detail/` 是装出来的实现细节，不是 API 承诺，别在业务代码里直接 include。**libuv 的静态/动态选择由构建它的那份 CMake 决定**：如果 `libuv::libuv` 解析到共享版（Windows 上会装出 `uv.dll` + `uv.lib`），那么 uvpp 的消费者运行时也需要 `uv.dll` 在 PATH 或 exe 同目录；发布静态产物时请让 libuv 走 `uv_a`。`tests/package-consumer/` 是一个只靠 `CMAKE_PREFIX_PATH` 就能 configure 的最小消费者，CI 的 `install-and-consume` 作业就是跑它——这是唯一能发现导出目标或包配置写错的办法。
+`include/uvpp/detail/` 是装出来的实现细节，不是 API 承诺，别在业务代码里直接 include。
+
+### 动静态组合（uvpp × 第三方依赖）
+
+`UVPP_BUILD_SHARED` 只决定 **uvpp 本体**的产形态，`UVPP_DEPS_SHARED` 独立决定 **第三方依赖**的链接形态（默认都 OFF，即静态 uvpp + 静态依赖），四种组合都受支持：
+
+| `UVPP_BUILD_SHARED` | `UVPP_DEPS_SHARED` | 结果 |
+| --- | --- | --- |
+| OFF | OFF | `libuvpp.a` + 静态 libuv/OpenSSL/zlib |
+| OFF | ON | `libuvpp.a`，运行时/最终链接依赖动态 libuv（Windows 需分发 `uv.dll`）、动态 OpenSSL/zlib |
+| ON | OFF | `libuvpp.so/.dylib/.dll`，第三方静态库被编入并**隐藏符号**（ELF 用 `-fvisibility=hidden` + `-Wl,--exclude-libs,ALL`，Windows 只导出 `UVPP_API`，Mach-O 依赖 hidden visibility） |
+| ON | ON | `libuvpp.so/.dylib/.dll` + 动态 libuv/OpenSSL/zlib（DT_NEEDED / DLL 依赖） |
+
+```bash
+# 例：动态 uvpp + 静态依赖（单文件交付，外部只看到 libuvpp 的符号）
+cmake -S . -B build -DUVPP_BUILD_SHARED=ON -DUVPP_DEPS_SHARED=OFF
+# 例：静态 uvpp + 动态 libuv
+cmake -S . -B build -DUVPP_BUILD_SHARED=OFF -DUVPP_DEPS_SHARED=ON
+```
+
+平台回落规则（配置日志会打印实际生效的形态）：
+
+- 内置/拉取的 libuv 由 `UVPP_DEPS_SHARED` 驱动 `LIBUV_BUILD_SHARED` 和 `uv`/`uv_a` 目标选择；`UVPP_LIBUV_PROVIDER=system` 时沿用系统提供的类型，请求与实得不同会给出提示。
+- OpenSSL、zlib 按 `UVPP_DEPS_SHARED` 优先查找静态或动态库；找不到时自动回落到另一种并在 configure 阶段说明。
+- **Apple 平台**没有 `--exclude-libs`，共享 uvpp + 静态第三方依赖无法可靠地从动态导出表剔除静态归档符号，因此自动回落为共享 OpenSSL/zlib（libuv 仍通过 hidden visibility 静态内嵌）；MSVC 只导出显式 `__declspec(dllexport)` 的符号，无需额外处理。
+- 动态 uvpp 链接静态 libuv 时，libuv 的 `uv_*` 符号被隐藏，消费者即使按包配置再链接静态/动态 libuv 也不会与内嵌副本发生符号/ODR 冲突；公共头文件包含 `<uv.h>`，因此 `libuv::libuv` 仍在包接口中（消费者可直接调用 libuv API）。
+- `tests/package-consumer/` 是只靠 `CMAKE_PREFIX_PATH` 就能 configure 的最小消费者，CI 的 `install-and-consume` 作业会验证安装导出。
 
 ### 共享库与符号可见性
 
@@ -1487,13 +1513,13 @@ target_link_libraries(app PRIVATE uvpp::uvpp)
 cmake -S . -B build -DUVPP_BUILD_SHARED=ON
 ```
 
-打开后 uvpp 走**显式导出**：公共类型在头文件里用 `UVPP_API` 标注，Windows 上是 `dllexport/dllimport`（不再用把内部符号一起导出的 `WINDOWS_EXPORT_ALL_SYMBOLS`），ELF/Mach-O 上以 `-fvisibility=hidden` 编译、只有标了 `UVPP_API` 的符号导出。这也是一道自检：漏标的函数在消费者链接时会立刻变成未定义符号，本地已用 `build/shared`（Windows 共享构建，单测全绿）验证过。
+打开后 uvpp 走**显式导出**：公共类型在头文件里用 `UVPP_API` 标注，Windows 上是 `dllexport/dllimport`（不再用把内部符号一起导出的 `WINDOWS_EXPORT_ALL_SYMBOLS`），ELF/Mach-O 上以 `-fvisibility=hidden` 编译、只有标了 `UVPP_API` 的符号导出。这也是一道自检：漏标的函数在消费者链接时会立刻变成未定义符号。
 
 ## 目录结构
 
 ```
 include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h / dns.h，拨号见 dialer.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h，多 loop 见 loop_pool.h，日志见 log.h / log_mmap.h，指标见 metrics.h，接口枚举见 interface.h，主机事实见 os.h，随机数见 random.h，子进程见 process.h，socket 选项见 socket_options.h，分帧见 codec.h，内存传输见 mock_stream.h，过滤器见 filter.h，前向纠错见 fec.h，HTTP 与 WebSocket 见 http.h / websocket.h，高层见 http_client.h / http_server.h / ws_client.h / url.h，内容编码见 compress.h，信令见 signaling*.h（含 signaling_router.h），限速与优先级见 throttle.h，缓存见 cache.h（`Lru`/`Fifo`/`Lfu`/`Slru` + 可选 `WTinyLfu`/`Arc`），热度统计见 heat.h，分片缓存与预读见 piece.h，块存储见 block.h，取片调度见 pcdn_scheduler.h，资源水位见 resource.h，CDN 出片服务见 pcdn_server.h，P2P 多流复用见 p2p_mux.h，任务编排与进度上报见 deploy_task.h，熔断见 circuit_breaker.h，STUN 完整性与主备重传见 stun.h，TURN 客户端见 turn.h（控制面/数据面统一分派 + `SendNow` 同步数据面；中继数据面、ICE-Lite、`Restart()`、每对失败预算与检查限速见 ice.h），摘要与两级校验见 hash.h，QUIC 见 quic.h（封装 msquic，`-DUVPP_QUIC=ON` 默认关），拨测见 probe.h，路由与状态见 transport_router.h / connection_state.h / metric_sink.h / bandwidth_estimator.h，部署与弱网联调见 docs/DEPLOYMENT.md）
-docs/             DEPLOYMENT.md（部署与 netem 联调手册）、DESIGN.md（设计说明）、PLAN-SIGNALING.md（信令与 P2P 排期）、PLAN-PCDN.md（PCDN 部署分发与拨测评估排期）、PLAN-HARDENING.md（21 条加固清单的逐条判定与 v3.53–v3.60 排期）、QUIC-EVAL.md（msquic/xquic/tquic 三栈实测对比与 3.50 选型结论）
+docs/             DEPLOYMENT.md（部署与 netem 联调手册）、DESIGN.md（设计说明）、PLAN-SIGNALING.md（信令与 P2P 排期）、PLAN-PCDN.md（PCDN 部署分发与拨测评估排期）、PLAN-HARDENING.md（21 条加固清单的逐条判定与 v3.53–v3.60 排期）、PLAN-UNIFIED-TRANSPORT.md（统一异步传输底座：三类场景 P0/P1/P2 能力差距与 v3.66–v3.77 排期）、PLAN-PROJECT-LAYOUT.md（core/transport/platform/plugins 目录重构与 v3.78–v3.82 排期）、QUIC-EVAL.md（msquic/xquic/tquic 三栈实测对比与 3.50 选型结论）
 src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；task.cc + coro_io.cc 为协程层；service.cc 为会话登记与优雅关停；resolve.cc + 每平台一个后端；dns.cc 为解析缓存；dialer.cc 为 Happy Eyeballs 竞速；fs.cc）
 tests/            自研轻量测试框架 + 87 组用例（730 个；非 QUIC 构型 709 个）
 examples/         45 个可运行示例（默认/QUIC 构型；`UVPP_LOG_MMAP=ON` 含 `mmap_logging` 共 46 个；定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 组播与接口 / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停 / 拨号竞速 / TLS 回显与证书轮换 / QUIC 回显（`UVPP_QUIC=ON`） / 消息分帧 / 过滤链 / 丢包链上的 FEC / HTTP / WebSocket / HTTP 客户端（含 ws 回显与优雅停） / 多 loop 同端口服务  / 配置热更新与灰度回滚 / BufferChain 与池水位 / WeightedQueue 与 CookieGuard / HTTP 连接池与路径 MTU / 跨节点 trace 与 loop 看门狗 / 主机事实），全部跑通

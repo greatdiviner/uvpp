@@ -8,7 +8,9 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <mutex>
+#include <type_traits>
 
 #if defined(UVPP_HAS_MARS_XLOG) && UVPP_HAS_MARS_XLOG
 #include <mars/xlog/xlogger_interface.h>
@@ -24,13 +26,25 @@ std::uint64_t UnixNanos() noexcept {
       std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
 }
 
-std::uint64_t CurrentThreadId() noexcept {
-#ifdef _WIN32
-  return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(uv_thread_self()));
-#else
-  return static_cast<std::uint64_t>(uv_thread_self());
-#endif
+template <class ThreadId>
+std::uint64_t ThreadIdToU64(ThreadId self) noexcept {
+  // uv_thread_t is a HANDLE (pointer) on Windows, pthread_t on POSIX: an
+  // unsigned long on Linux but an opaque pointer on macOS/iOS. Casting the
+  // value of a pointer to uint64_t does not compile there, so branch on the
+  // actual typedef instead of on the platform.
+  if constexpr (std::is_pointer_v<ThreadId>) {
+    return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(self));
+  } else if constexpr (std::is_integral_v<ThreadId>) {
+    return static_cast<std::uint64_t>(self);
+  } else {
+    static_assert(sizeof(self) <= sizeof(std::uint64_t), "unexpected uv_thread_t size");
+    std::uint64_t id = 0;
+    std::memcpy(&id, &self, sizeof(self));
+    return id;
+  }
 }
+
+std::uint64_t CurrentThreadId() noexcept { return ThreadIdToU64(uv_thread_self()); }
 
 }  // namespace
 

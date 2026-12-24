@@ -146,6 +146,8 @@ class CloseAwaiter {
 
 MockStream::MockStream(Loop* loop) : impl_(new Impl) { impl_->loop = loop; }
 
+MockStream::~MockStream() = default;
+
 std::shared_ptr<MockStream> MockStream::Create(Loop* loop) {
   return std::shared_ptr<MockStream>(new MockStream(loop));
 }

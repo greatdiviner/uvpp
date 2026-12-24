@@ -37,6 +37,8 @@ namespace uvpp {
 /// all.
 class UVPP_API MockStream final : public Stream {
  public:
+  ~MockStream() override;
+
   /// |loop| may be null (fully synchronous mode). The loop is only used to
   /// schedule the resumption of a parked reader, so a null loop resumes inline.
   static std::shared_ptr<MockStream> Create(Loop* loop = nullptr);

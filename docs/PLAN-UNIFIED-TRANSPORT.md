@@ -1,0 +1,200 @@
+# 统一异步传输底座规划（客户端 ↔ 服务端 / P2P / 服务器互联）
+
+> 定位：**uvpp = 统一的异步传输底座**。同一套库、同一进程内同时承载三类场景：
+> 终端客户端 ↔ 服务端、P2P 节点互联、服务器集群间通信。
+> 业务策略不写死，全部做成可插拔、可配置、可编译关闭的能力。
+>
+> 本文档是能力盘点 + 差距分析 + 开发排期；实现状态以本文档「状态」列和 `CHANGELOG.md` 为准。
+> 规划基线：v3.65.0（动静态链接矩阵）；排期 **v3.66–v3.77**。
+
+---
+
+## 1. 架构原则与边界
+
+### 1.1 两层划分
+
+- **底座原语（P0，三类场景共用）**：地址、流、连接上下文、连接管理器、握手能力协商、
+  统一错误/取消/超时模型。这些能力不包含业务决策，只提供稳定、可组合的抽象。
+- **场景策略（P1/P2，插件式）**：ICE/STUN/TURN 套件、多路径选路、接入限流/ACL、
+  QoS/WFQ、TLS/mTLS/DTLS 策略、分片传输、连接迁移、服务发现、流量镜像、RPC。
+  策略通过 `transport::ConnectionManager` 的回调/插件接口挂载，不进入核心数据路径。
+
+### 1.2 边界约定（防止越做越重）
+
+1. **不内置业务策略**：例如「P2P 优先直连」「服务器之间轮询负载均衡」属于策略插件，
+   不是库的强制行为。
+2. **不把媒体、语音、业务文件调度逻辑放进 uvpp**；只提供字节流、分片、优先级等原语。
+3. **所有新增能力都可通过编译开关关闭**；轻量构建只保留基础传输（TCP/UDP/Pipe + 统一流）。
+4. **指标按连接标签分流**：客户端、P2P、服务器互联分别观测打洞成功率、RTT、重传率、
+   连接数；标签必须是低基数枚举，租户名只进可选维度且做基数上限保护。
+5. **不引入新的强制外部依赖**：P0 全部零第三方依赖；P1 的 ICE/TLS/mTLS 复用现有
+   `stun::`/`ice::`/`turn::`/OpenSSL；DTLS/RPC 等可选模块不得反向拖入核心。
+6. **沿用既有模型**：所有错误走错误码、库内无异常、句柄由 `shared_ptr` 拥有、
+   协程取消统一走 `CancelToken`/`CancelSource` 树、资源释放优先 `defer`。
+
+---
+
+## 2. 现状盘点（v3.65.0）
+
+### 2.1 P0 基础必加（三类场景共用）
+
+| # | 能力 | 已有实现 | 差距 | 结论 |
+| --- | --- | --- | --- | --- |
+| 1 | 多角色身份抽象 | `Tcp`/`Pipe`/`Kcp`/`Quic` 各自有 client/server；`p2p::Socket` 同端口复用 STUN/KCP/NAT-PMP；`ice::Agent` 可同时 Gather/Connect | 没有**进程级统一角色对象**把「监听 + 主动出站 + P2P 候选接收」收在一个生命周期里；`transport::Router` 只有拨号 | 新增 `transport::Node`（或 `ConnectionManager` 的多角色入口），复用现有 listener/client，不重写协议 |
+| 2 | 统一连接上下文与标签 | `Endpoint`、`ConnectionState`、`metrics::Registry`、`signaling::Caps`、`resource::Registry` 可用 | 没有统一 `ConnectionContext`（role/tag/tenant/priority/local/remote/transport）；指标未按 `client/p2p_peer/server_to_server` 分流 | 新增 `transport::ConnectionContext` + 枚举标签；manager 与 metrics 接入 |
+| 3 | 统一连接管理器 | `transport::Router` 负责 TCP/KCP/QUIC 路由与 fallback；`http::Pool` 管 HTTP 复用；`circuit::Breaker`、`quality::`、`watchdog`、`resource::Registry` 已有 | 没有面向**所有传输链路**的统一管理器：保活、超时、重连、熔断、坏连接剔除分散在各协议外壳；策略不可挂载 | 新增 `transport::ConnectionManager`；把现有 `Router`/`Pool`/`Breaker` 作为策略适配，不复制逻辑 |
+| 4 | 地址抽象层 | `Endpoint` 仅 IPv4/IPv6 数值地址；`ice::Candidate` 有 host/srflx/relay；`turn::` 有中继地址；`Resolver` 支持域名 | 没有统一 `Address` 变体同时表达 IPv4/IPv6、域名、STUN 反射、TURN 中继、P2P 候选，并标注 scope/来源 | 新增 `transport::Address`（tagged union / variant），提供 `Endpoint` 互转、候选转换、可读文本 |
+| 5 | 统一流抽象 | `Stream` 是 TCP/Pipe/KCP/QUIC 的公共基类（`Read`/`Write`/`WriteV`/`WriteShared`/`Drain`/`Shutdown`/`WaitClosed`）；`ws::Connection`、`p2p::Mux::Stream` 尚未继承它 | WS 与 P2P mux 流没有适配到 `Stream`；不同传输的取消/关闭/背压语义需要统一测试矩阵 | 新增 `transport::StreamAdapter`/`Stream` 适配层，把 WS/P2P 流包成 `Stream`；统一语义用例 |
+| 6 | 可配置握手协商能力位图 | `signaling::Caps` 已存在；`tlv::` 可承载扩展；TLS ALPN、QUIC ALPN 已支持 | 没有建联首包的通用能力交换协议（加密/FEC/CC/压缩/协议版本/角色），也没有按场景选择默认协商策略的入口 | 新增 `transport::Capabilities` + `transport::Negotiate`（基于 `tlv`/现有 `Caps`），支持位图/版本与优雅降级 |
+| 7 | 统一错误、取消、超时模型 | `CancelSource::Derived` 树、`CancelToken`、`Deadline`、`Result<T>`、所有 IO 返回错误码 | manager/策略层尚未统一接入取消树；需要明确连接关闭→取消所有子任务、超时错误码与原因透传 | 在 `ConnectionManager`/`Node` 全链路接入 `CancelToken`；补级联取消与超时测试 |
+
+### 2.2 P1 三类场景差异化能力
+
+| # | 能力 | 已有实现 | 差距 | 结论 |
+| --- | --- | --- | --- | --- |
+| 1 | ICE/STUN/TURN 完整 P2P 套件 | `stun::`（含 MESSAGE-INTEGRITY/主备重传）、`ice::Agent`（host/srflx/relay、Lite、Restart、候选对预算）、`turn::`、`nat::`、`p2p::Socket` | 无 **Trickle ICE** 增量候选事件与增量交换；单 Agent 单地址族/单 component；候选优先级策略较固定 | 在现有 `ice::Agent` 上补 Trickle 回调与 `AddRemoteCandidate` 增量接口；策略（直连优先/中继兜底）作为 `ice::SelectionPolicy` |
+| 2 | 多路径与链路探测 | `transport::Router` 路由 fallback；`quality::` RTT/丢包/goodput；`BandwidthEstimator`；`ice::` 候选对探测 | 没有「一条业务流多候选路径并行评估、按 RTT/丢包/成本选优/切换」的路径集抽象 | 新增 `transport::PathSet`（策略层）：对候选/路由打分、探测、主备切换；不改变 `Stream` 接口 |
+| 3 | 接入限流、来源白名单、访问控制 | `throttle::Limiter`/`WeightedQueue`、`rate_limit.h`、`socket_options`、`signaling::` 的 peer policy | 监听端口级接入限速、IP 分级、连接数配额与 ACL 规则未统一；服务器间/客户端策略需可配 | 新增 `transport::AccessPolicy`（IP/CIDR/标签/角色/连接数/速率），挂在 `Node`/listener 前；按场景挂不同策略 |
+| 4 | 流量分级 QoS 与 WFQ | `throttle::WeightedQueue`、三档共享预算 700/250/50、借用/Refund；`fec`/`pacer` | QoS 尚未绑定 `ConnectionContext::priority/tag`；服务器间同步任务独立权重需要配置入口 | 在 `ConnectionContext` 上接入优先级枚举，复用 `WeightedQueue`；新增 `transport::QosPolicy` 映射 |
+| 5 | 灵活 TLS/mTLS/DTLS 策略 | `TlsContext` 支持 `verify_peer`、`require_client_certificate`、SNI 多证书、ALPN、密码套件白名单、轮换/到期预警 | 缺按场景的 TLS profile（客户端校验、服务器间 mTLS、P2P DTLS/PSK）；DTLS 尚未接入 | 新增 `transport::SecurityProfile`（包装 `TlsOptions`）；mTLS 直接复用现有能力；DTLS 作为可选编译插件（`UVPP_DTLS`，默认 OFF） |
+| 6 | 批量传输、piece 调度原语 | `piece::Cache`/`Reader`、`block::Store`、`pcdn::Scheduler`、`deploy::TaskManager`、`hash::`/`verify::` | 分片能力目前偏 PCDN 命名；缺面向通用大文件的 `RangeRequest`/并行拉取/完整性钩子抽象 | 从 `piece::` 抽 `transfer::Range`/`transfer::PieceSource` 薄层，PCDN 与服务器同步共用；不移动现有实现 |
+| 7 | 连接迁移 hint | `ice::Agent::Restart`、QUIC 会话管理、`p2p::Mux` 可重连 | 无统一网络切换事件/迁移 hint；msquic 连接迁移能力需能力探测与回退策略 | 新增 `transport::MigrationHint`（建议迁移/重新 ICE/保持）；移动端切换由业务触发，库只执行探测与回退 |
+
+### 2.3 P2 高阶可选插件
+
+| # | 能力 | 现状 | 规划 |
+| --- | --- | --- | --- |
+| 1 | 集群侧服务发现与节点列表刷新 | `signaling::` 有目录同步/节点列表；`dns::`/`Resolver` 可用 | 新增 `transport::Discovery` 抽象（DNS/配置中心/自定义回调），绝不内置负载均衡算法；策略由上层注册 |
+| 2 | 流量镜像、审计钩子 | `filter::` 链可插只读旁路；`trace::` 有 TraceId | 新增 `transport::Tap` 钩子（按 `ConnectionContext` 标签采样，默认关闭，不影响主路径） |
+| 3 | 带宽预算、按角色限速 | `throttle::Limiter`、`rate_limit.h` | 新增 `transport::BudgetPolicy`：按角色/租户/标签分配桶；默认无限制，业务配置后生效 |
+| 4 | 独立信令通道抽象 | `signaling::Transport` 可走 TCP/KCP；`p2p::Mux` 可传数据 | 新增 `transport::Channel` 抽象（可靠有序流/数据报/复用），信令与数据分离或同通道复用由配置决定 |
+| 5 | 可选私有 RPC 原语 | 无 | 新增 `rpc::`（`Request`/`Notify`/超时/取消/错误码），基于统一 `Stream`；默认 OFF，不引入 protobuf/gRPC 依赖 |
+
+---
+
+## 3. 开发计划（v3.66–v3.77）
+
+> 版本只表示建议交付顺序，不改变既有版本号的单一来源（`CMakeLists.txt`）。
+> 每一步都要求：默认构型 0 警告、无异常、跨平台可编译、对应编译开关可 OFF、测试覆盖失败路径与取消路径。
+
+### v3.66 — P0 上下文与地址：`ConnectionContext` + `Address`
+
+- **新增头/实现**：`include/uvpp/transport_context.h`、`include/uvpp/transport_address.h`（或合并 `transport.h`）。
+- **`Address`**：`Kind { kIp, kDomain, kReflexive, kRelay, kCandidate }`，保存 `Endpoint`/域名+端口/候选类型/来源；
+  `FromEndpoint`/`FromCandidate`/`ToEndpoint`（需要解析时返回 `UV_EAI_*` 错误）/`ToString`。
+- **`ConnectionContext`**：`role`（accepted/dialed/p2p）、`tag`（`kClient`/`kP2pPeer`/`kServerToServer`）、
+  `tenant`（可选短字符串）、`priority`（枚举，映射既有 QoS 档位）、`local`/`remote`、`transport::Kind`、
+  `connection_id`、创建时间。
+- **接入点**：`Stream` 暴露只读 `context()`（或由 `ConnectionManager` 持有 handle 附带 context）；
+  `transport::Router::DialResult` 填充 context；`metrics::BridgeSink` 支持按 tag 分桶（低基数）。
+- **开关**：`UVPP_TRANSPORT_CONTEXT`（默认 ON，零依赖、无额外线程）。
+- **验收**：三类标签的 context 往返/不可变拷贝；`Address` 与 `Endpoint`/`ice::Candidate` 互转单测；
+  metrics 标签分流单测；关闭开关后默认 API 不受影响。
+
+### v3.67 — P0 多角色 + 统一连接管理器
+
+- **`transport::Node`**：一个对象同时 `Listen`（TCP/QUIC/WS 等）、`Dial`、`AcceptP2pCandidate`；
+  内部复用 `StreamServer`/`Router`/`p2p::Socket`，不复制协议栈。
+- **`transport::ConnectionManager`**：按 `ConnectionContext` 管理所有活跃连接：
+  - 保活（心跳/空闲超时）、建连超时（复用 `CancelToken`/`Deadline`）；
+  - 重连策略（指数退避+抖动，可插拔）、熔断（复用 `circuit::Breaker`）、坏连接剔除；
+  - 所有子任务挂在同一 `CancelSource` 树，`Close()`/根取消自动回收流、IO、定时器；
+  - 策略接口 `ConnectionPolicy`（`OnConnected`/`ShouldEvict`/`ReconnectDelay`/`OnState`），默认实现保持现有 `Router` 行为。
+- **开关**：`UVPP_TRANSPORT_MANAGER`（默认 ON；若业务只用裸流可关闭）。
+- **验收**：同进程监听+出站+P2P 候选接收并发；取消根任务回收所有连接；坏连接自动剔除与
+  `Breaker` 半开探测联动；重连退避时间可注入测试时钟。
+
+### v3.68 — P0 统一流与能力协商
+
+- **统一流适配**：`ws::Connection` 与 `p2p::Mux` 的流通过 `transport::StreamAdapter` 适配为 `Stream`；
+  统一 `Read/Write/WriteV/WriteShared/Drain/Shutdown/WaitClosed/Cancel` 语义与背压测试矩阵。
+- **`transport::Capabilities`**：基于 `tlv` 编码的建联首包能力交换，字段：
+  `version`、`transports` 位图、`encryption`、`fec`、`compression`、`cc`、`multipath`、`roles`；
+  两端取交集并输出 `NegotiationResult`；不支持字段忽略，未知扩展透传；旧对端无能力包时走默认降级。
+- **场景默认策略**：`CapabilityPolicy` 按 `tag` 提供默认值（客户端/服务器间/P2P 可不同）。
+- **开关**：`UVPP_TRANSPORT_NEGOTIATE`（默认 ON；能力包可通过配置关闭）。
+- **验收**：TCP/KCP/QUIC/WS/P2P 上的能力交换与降级；未知能力兼容；每个流适配器跑同一套读写/半关/取消测试。
+
+### v3.69 — P1 ICE 套件增强（Trickle + 策略）
+
+- `ice::Agent` 增加 Trickle 候选回调与 `AddRemoteCandidate` 增量通知；保留一次性交换兼容。
+- `ice::SelectionPolicy`：直连优先、中继兜底、RTT/丢包/成本权重；候选优先级与 foundation 可配置。
+- 复用现有 `stun::`/`turn::`/`nat::`，不新增第三方库；DTLS 不在此版本。
+- **验收**：Trickle 与标准 ICE 两种流程都能连通；候选到达顺序打乱仍能选出同一对；
+  中继回落触发条件与错误码明确；跨族/IPv6 回归。
+
+### v3.70 — P1 多路径评估与迁移 hint
+
+- `transport::PathSet`：给一组候选/路由并行探测（RTT/丢包/带宽/成本），选主路径并保留备路径；
+  切换时通过 `Stream` 适配层保持上层无感；与 `transport::Router` fallback 复用状态机。
+- `MigrationHint`：Wi-Fi/蜂窝切换事件后执行 QUIC 迁移（msquic 支持范围内）或
+  `ice::Agent::Restart`/重连；业务可配置「保持旧连接/立即迁移」。
+- **验收**：模拟主路径劣化自动切换且无重复数据；迁移失败回退旧路径；Android/iOS/Windows 文件可编。
+
+### v3.71 — P1 接入控制、QoS 与安全策略
+
+- `transport::AccessPolicy`：监听端口接入限速、IP/CIDR 白黑名单、每标签连接数配额；
+  默认放过，服务器间可配宽松策略，客户端严格策略通过配置切换。
+- `transport::QosPolicy`：把 `ConnectionContext::priority` 映射到 `WeightedQueue` 权重；
+  `BudgetPolicy`（P2）可先落最小版本：按 tag 的基础带宽桶。
+- `SecurityProfile`：封装客户端 TLS 校验、服务器间 mTLS（`require_client_certificate`）、
+  证书轮换/到期预警；DTLS 以 `UVPP_DTLS` 可选插件形式另立实验 API，不纳入默认构型。
+- **验收**：限流/配额拒绝路径错误码；ACL 命中；mTLS 双向认证失败/成功；QoS 权重下高优先级不被后台流量饿死。
+
+### v3.72 — P1 通用分片传输与完整性钩子
+
+- 在 `piece::`/`block::` 之上抽 `transfer::Range`（offset/length/unit）、`PieceSource`（并行拉取/范围请求/校验钩子）；
+  `pcdn::Scheduler`/`deploy::TaskManager` 可作为其策略实现，业务不依赖 PCDN 命名。
+- **验收**：与现有 PCDN 行为兼容的回归；服务器间大文件同步示例复用同一套分片；校验失败隔离/重试。
+
+### v3.73 — P2 插件化外围能力
+
+- `Discovery` 抽象（DNS/配置中心/自定义回调）；`Tap` 流量镜像钩子（采样、默认关闭）；
+  `Channel` 信令通道抽象（可靠流/数据报/复用）；`rpc::` 最小请求-响应/通知/超时/取消。
+- 所有插件独立编译开关，默认关闭（`UVPP_DISCOVERY`/`UVPP_TAP`/`UVPP_RPC` 等）。
+- **验收**：RPC 在 TCP 与 P2P 统一流上均可用；取消传播到服务端；Tap 对主路径无观测外副作用；
+  关闭开关后二进制不增加目标文件。
+
+### v3.74 — 跨场景观测、文档与加固收口
+
+- 指标按 `tag` 输出连接数、RTT、重传率、打洞成功率、pending 请求；
+  `deploy`/`probe` 示例覆盖三场景；更新 `README.md`/`DESIGN.md`/`THIRD_PARTY_NOTICES.md`。
+- 全构型矩阵回归：默认、`UVPP_DEPS_SHARED=ON`、`UVPP_BUILD_SHARED=ON`、QUIC、TLS、Zlib、全 OFF；
+  Linux/Android/macOS（基础库）/Windows 编译检查。
+
+---
+
+## 4. 编译开关与轻量构型
+
+| 开关 | 默认 | 作用 | 依赖 |
+| --- | --- | --- | --- |
+| `UVPP_TRANSPORT_CONTEXT` | ON | `Address`/`ConnectionContext`/指标标签 | 无 |
+| `UVPP_TRANSPORT_MANAGER` | ON | `Node`/`ConnectionManager`/策略接口 | 无新增 |
+| `UVPP_TRANSPORT_NEGOTIATE` | ON | 能力位图协商 | 无新增（复用 `tlv`） |
+| `UVPP_ICE_TRICKLE` | ON | Trickle ICE 增量接口 | 现有 `ice`/`stun` |
+| `UVPP_PATH_SET` | OFF | 多路径评估与迁移 hint | 复用现有传输/ICE |
+| `UVPP_ACCESS_POLICY` | OFF | 接入限流/ACL/配额 | 现有 `throttle` |
+| `UVPP_DTLS` | OFF | P2P DTLS/PSK 可选插件 | OpenSSL（可选） |
+| `UVPP_TRANSFER_RANGE` | ON | 通用分片/范围请求抽象 | 无新增（复用 `piece`） |
+| `UVPP_DISCOVERY` / `UVPP_TAP` / `UVPP_RPC` | OFF | P2 插件 | 无新增 |
+
+> 轻量构型示例：`-DUVPP_TRANSPORT_MANAGER=OFF -DUVPP_TRANSPORT_NEGOTIATE=OFF -DUVPP_ICE_TRICKLE=OFF -DUVPP_TRANSFER_RANGE=OFF`
+> 只保留 TCP/UDP/Pipe + `Stream` + 现有基础工具。
+
+---
+
+## 5. 指标与可观测性约定
+
+- 统一前缀 `uvpp.transport.*`，核心维度：`tag=client|p2p_peer|server_to_server`、`transport=tcp|kcp|quic|ws|p2p`；
+- 三场景分别可查：连接尝试/成功/失败/活跃、握手耗时 p50/p95/p99、RTT、重传、打洞请求/成功/失败/中继回落；
+- 租户维度只允许低基数白名单，超过阈值自动折叠为 `other`，防止指标爆炸；
+- 关闭 `UVPP_METRICS` 时所有埋点为编译期空操作，不增加热路径开销。
+
+---
+
+## 6. 给 Agent 的一句话计划
+
+> uvpp 提供统一地址、流、连接上下文抽象，同一个进程同时支持客户端接入、P2P 节点建联、
+> 服务器间通信；P0 统一连接管理器、协商能力、取消与超时模型；P1 提供 ICE 套件、多路径评估、
+> mTLS、流量分级、分片传输；各类场景的策略（限流、选路、QoS）做成可插拔插件，
+> 可编译关闭，不强制业务逻辑。
