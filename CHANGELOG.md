@@ -1,3 +1,39 @@
+## 4.4.0
+
+### KCP 密文认证迁移与明文 Tag 可选迁移（v4.04）
+
+- 新增 `include/uvpp/kcp_migration.h` + `src/kcp_migration.cc`（`UVPP_KCP && UVPP_KCP_CONV_MIGRATION`，
+  默认 ON，PUBLIC 宏 `UVPP_HAS_KCP_CONV_MIGRATION=1`）：`KcpMigrationState` 统一处理会话内出站编码与入站
+  解码/认证/迁移；密文信封为 `conv(4) + "UVKE"(4) + version(1) + flags(1) + reserved(2)` 后接
+  `KcpAuthProvider::Seal` 生成的密文，AAD 绑定版本、flags、conv 与可选 `peer_id`，密文载荷不携带
+  `session_tag`；无 provider/key 或 `session_token` 为空时 fail closed，不退回明文。
+- 新增 `KcpAuthProvider` 抽象（`DeriveKey`/`Seal`/`Open`）：密钥派生与会话级 AEAD/HMAC 由业务注入，
+  uvpp 核心不引入 TLS/OpenSSL 依赖；认证、版本/flags/长度/conv 校验任一失败都丢弃并计数。
+- 新增明文 Tag 可选迁移路径：`KcpMigrationOptions::kcp_plain_auto_migrate` 默认 `false`（公网必须关闭）；
+  开启后线路格式为 `conv(4) + session_tag(4) + ikcp datagram`，外层 conv 保持 `KcpListener`/`p2p::Socket`
+  既有分用逻辑不变；Tag 不匹配计 `migrate_invalid_tag`，明文开关关闭时来自新地址的 raw 包计
+  `migrate_refused_plain` 并丢弃，主地址 raw 包保留兼容。
+- 迁移规则：先用 `KcpSequenceWindow`（窗口 64..65536 clamp，支持 uint32 序列号回绕）校验新地址包必须为
+  `kFresh`，再按 `migrate_min_interval`（默认 2000ms，时钟倒退也拒绝）限流，通过后更新 `primary_remote`
+  与 `migrate_last_time`，后续发送、重传与 ACK 全部改走新地址；主地址重传的重复序号只 `Observe` 不拒绝；
+  重放、窗口外、过频迁移分别计数且不改变主地址。
+- `KcpSessionRegistry` 的会话记录新增 `session_token`（`Activate` 第 4 参数默认空），`KcpStream` 新增
+  `ConfigureMigration`/`primary_remote`/`peer_id`/`session_tag`/`migration_stats`；`KcpListener` 与
+  `p2p::Socket` 分别新增 `ConfigureMigration`/`ConfigureKcpMigration`，要求先挂载协商器，新会话从
+  registry 取 peer_id/token/tag 自动装配，装配失败不接纳会话。
+- `transport::ScenarioMetrics` 新增 `kcp_migrate_secure`/`kcp_migrate_tag`/`kcp_migrate_refused_plain`/
+  `kcp_migrate_invalid_tag` 快照字段与按 tag/transport 记录方法，并注册 `uvpp.kcp.migrate_*` 导出指标。
+- 新增 `tests/test_kcp_migration.cc` 9 个用例：序列窗口（含回绕）、密文信封往返/AAD 绑定/篡改/fail closed、
+  密文迁移的认证/重放/限流/窗口边界、明文 Tag（含 Tag 0 合法与关闭拒绝）、流与监听器配置与身份填充、
+  真实 UDP 源端口变化后密文/明文迁移把 ACK 与发送重定向到新地址、明文关闭保持主地址、按 tag 的指标记账。
+- 原生依赖无新增；新增能力可被 `-DUVPP_KCP_CONV_MIGRATION=OFF` 完整裁剪（宏为 0，不编译
+  `src/kcp_conv.cc` 与 `src/kcp_migration.cc`）。
+- 验证：默认构型 776 tests / 0 failed；插件全开构型 786 tests / 0 failed；`UVPP_KCP_CONV_MIGRATION=OFF`
+  构型构建通过且不编译迁移源文件；`kcp_migration.cc` 在 Windows x64（Zig）、macOS arm64（Zig）、
+  Android arm64（NDK）目标对象编译通过。
+- 文档：更新 `README.md`、`docs/DESIGN.md`（§17.76）、`docs/PLAN-KCP-CONV-MIGRATION.md`（v4.04 标记落地）；
+  新增 `docs/PLAN-P2P-UNIFIED-NEGOTIATION.md`（统一 P2P 打洞建连与 QUIC/KCP 明文密文协商选型计划）。
+
 ## 4.3.0
 
 ### KCP conv 协商、会话 Tag 与节点分配表（v4.03）

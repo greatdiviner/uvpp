@@ -88,6 +88,9 @@ struct Socket::Impl {
   std::optional<TokenBucket> unknown_bucket;
 #if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
   std::shared_ptr<KcpConvNegotiator> negotiator;
+  bool migration_enabled = false;
+  KcpMigrationOptions migration_options;
+  std::shared_ptr<KcpAuthProvider> migration_provider;
 #endif
 
   bool AllowUnclassified() {
@@ -181,6 +184,26 @@ void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
     ++stats.kcp_rejected;
     return;
   }
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+  if (migration_enabled) {
+    if (!negotiator) {
+      ++stats.kcp_rejected;
+      return;
+    }
+    auto info = negotiator->registry()->FindActive(conv);
+    if (!info) {
+      ++stats.kcp_rejected;
+      return;
+    }
+    if (auto rc = session->ConfigureMigration(info->peer_id, info->session_token,
+                                              info->session_tag, migration_options,
+                                              migration_provider);
+        !rc) {
+      ++stats.kcp_rejected;
+      return;
+    }
+  }
+#endif
   sessions.emplace(conv, std::weak_ptr<KcpStream>(session));
   ++stats.kcp_sessions;
   ++stats.kcp;
@@ -474,6 +497,16 @@ Result<void> Socket::AttachKcpConvNegotiator(std::shared_ptr<KcpConvNegotiator> 
     return Error(UV_EINVAL);
   }
   impl_->negotiator = std::move(negotiator);
+  return Result<void>{};
+}
+
+Result<void> Socket::ConfigureKcpMigration(KcpMigrationOptions options,
+                                           std::shared_ptr<KcpAuthProvider> provider) {
+  if (impl_->negotiator == nullptr) return Error(UV_EINVAL);
+  if (options.payload_auth && provider == nullptr) return Error(UV_EINVAL);
+  impl_->migration_options = options;
+  impl_->migration_provider = std::move(provider);
+  impl_->migration_enabled = true;
   return Result<void>{};
 }
 #endif

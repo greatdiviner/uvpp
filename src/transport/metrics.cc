@@ -126,6 +126,10 @@ struct Cell {
   std::atomic<double> hole_punch_check_sum_ms{0.0};
   std::atomic<std::uint64_t> hole_punch_relay_fallbacks{0};
   std::atomic<std::uint64_t> streams_closed{0};
+  std::atomic<std::uint64_t> kcp_migrate_secure{0};
+  std::atomic<std::uint64_t> kcp_migrate_tag{0};
+  std::atomic<std::uint64_t> kcp_migrate_refused_plain{0};
+  std::atomic<std::uint64_t> kcp_migrate_invalid_tag{0};
   std::atomic<std::int64_t> pending_requests{0};
 
   void Reset() noexcept {
@@ -135,7 +139,9 @@ struct Cell {
                           &rx_packets, &retransmits, &packet_loss, &rtt_count,
                           &hole_punch_stun_requests, &hole_punch_pairs_succeeded,
                           &hole_punch_pairs_failed, &hole_punch_check_count,
-                          &hole_punch_relay_fallbacks, &streams_closed}) {
+                          &hole_punch_relay_fallbacks, &streams_closed,
+                          &kcp_migrate_secure, &kcp_migrate_tag, &kcp_migrate_refused_plain,
+                          &kcp_migrate_invalid_tag}) {
       counter->store(0, std::memory_order_relaxed);
     }
     connections_active.store(0, std::memory_order_relaxed);
@@ -167,6 +173,10 @@ struct TagHandles {
   metrics::Histogram* hole_punch_check_ms = nullptr;
   metrics::Gauge* hole_punch_success_rate_permille = nullptr;
   metrics::Counter* streams_closed = nullptr;
+  metrics::Counter* kcp_migrate_secure = nullptr;
+  metrics::Counter* kcp_migrate_tag = nullptr;
+  metrics::Counter* kcp_migrate_refused_plain = nullptr;
+  metrics::Counter* kcp_migrate_invalid_tag = nullptr;
   metrics::Gauge* pending_requests = nullptr;
 
   bool Valid() const noexcept {
@@ -179,7 +189,9 @@ struct TagHandles {
            hole_punch_stun_requests != nullptr && hole_punch_pairs_succeeded != nullptr &&
            hole_punch_pairs_failed != nullptr && hole_punch_relay_fallbacks != nullptr &&
            hole_punch_check_ms != nullptr && hole_punch_success_rate_permille != nullptr &&
-           streams_closed != nullptr && pending_requests != nullptr;
+           streams_closed != nullptr && kcp_migrate_secure != nullptr &&
+           kcp_migrate_tag != nullptr && kcp_migrate_refused_plain != nullptr &&
+           kcp_migrate_invalid_tag != nullptr && pending_requests != nullptr;
   }
 
   void Reset() noexcept {
@@ -187,7 +199,9 @@ struct TagHandles {
                           connections_failed, connections_timeouts, tx_bytes, rx_bytes,
                           tx_packets, rx_packets, retransmits, packet_loss,
                           hole_punch_stun_requests, hole_punch_pairs_succeeded,
-                          hole_punch_pairs_failed, hole_punch_relay_fallbacks, streams_closed}) {
+                          hole_punch_pairs_failed, hole_punch_relay_fallbacks, streams_closed,
+                          kcp_migrate_secure, kcp_migrate_tag, kcp_migrate_refused_plain,
+                          kcp_migrate_invalid_tag}) {
       if (counter != nullptr) counter->Reset();
     }
     for (auto* gauge : {connections_active, retransmit_rate_permille,
@@ -278,6 +292,14 @@ struct ScenarioMetrics::Impl {
           C::kHolePunch);
       h.streams_closed = registry->AddLabeledCounter(
           "uvpp.transport.streams_closed", labels, "路由层流关闭事件数（按 tag）", C::kConnection);
+      h.kcp_migrate_secure = registry->AddLabeledCounter(
+          "uvpp.kcp.migrate_secure", labels, "KCP 密文认证迁移成功数（按 tag）", C::kTransport);
+      h.kcp_migrate_tag = registry->AddLabeledCounter(
+          "uvpp.kcp.migrate_tag", labels, "KCP 明文 Tag 迁移成功数（按 tag）", C::kTransport);
+      h.kcp_migrate_refused_plain = registry->AddLabeledCounter(
+          "uvpp.kcp.migrate_refused_plain", labels, "KCP 明文拒绝迁移数（按 tag）", C::kTransport);
+      h.kcp_migrate_invalid_tag = registry->AddLabeledCounter(
+          "uvpp.kcp.migrate_invalid_tag", labels, "KCP 明文 Tag 不匹配数（按 tag）", C::kTransport);
       h.pending_requests = registry->AddLabeledGauge(
           "uvpp.transport.pending_requests", labels, "在途/活动请求数（按 tag）", C::kTransport);
       if (!h.Valid()) return false;
@@ -370,6 +392,10 @@ struct ScenarioMetrics::Impl {
     out.hole_punch_check_sum_ms = c.hole_punch_check_sum_ms.load(std::memory_order_relaxed);
     out.hole_punch_relay_fallbacks = c.hole_punch_relay_fallbacks.load(std::memory_order_relaxed);
     out.streams_closed = c.streams_closed.load(std::memory_order_relaxed);
+    out.kcp_migrate_secure = c.kcp_migrate_secure.load(std::memory_order_relaxed);
+    out.kcp_migrate_tag = c.kcp_migrate_tag.load(std::memory_order_relaxed);
+    out.kcp_migrate_refused_plain = c.kcp_migrate_refused_plain.load(std::memory_order_relaxed);
+    out.kcp_migrate_invalid_tag = c.kcp_migrate_invalid_tag.load(std::memory_order_relaxed);
     out.pending_requests = c.pending_requests.load(std::memory_order_relaxed);
     return out;
   }
@@ -522,6 +548,30 @@ void ScenarioMetrics::RecordHolePunchRelayFallback(ConnectionTag tag, Kind kind,
   if (auto* c = impl_->handle(tag).hole_punch_relay_fallbacks) c->Add(count);
 }
 
+void ScenarioMetrics::RecordKcpMigrateSecure(ConnectionTag tag, Kind kind,
+                                             std::uint64_t count) noexcept {
+  impl_->cell(tag, kind).kcp_migrate_secure.fetch_add(count, std::memory_order_relaxed);
+  if (auto* c = impl_->handle(tag).kcp_migrate_secure) c->Add(count);
+}
+
+void ScenarioMetrics::RecordKcpMigrateTag(ConnectionTag tag, Kind kind,
+                                          std::uint64_t count) noexcept {
+  impl_->cell(tag, kind).kcp_migrate_tag.fetch_add(count, std::memory_order_relaxed);
+  if (auto* c = impl_->handle(tag).kcp_migrate_tag) c->Add(count);
+}
+
+void ScenarioMetrics::RecordKcpMigrateRefusedPlain(ConnectionTag tag, Kind kind,
+                                                   std::uint64_t count) noexcept {
+  impl_->cell(tag, kind).kcp_migrate_refused_plain.fetch_add(count, std::memory_order_relaxed);
+  if (auto* c = impl_->handle(tag).kcp_migrate_refused_plain) c->Add(count);
+}
+
+void ScenarioMetrics::RecordKcpMigrateInvalidTag(ConnectionTag tag, Kind kind,
+                                                 std::uint64_t count) noexcept {
+  impl_->cell(tag, kind).kcp_migrate_invalid_tag.fetch_add(count, std::memory_order_relaxed);
+  if (auto* c = impl_->handle(tag).kcp_migrate_invalid_tag) c->Add(count);
+}
+
 void ScenarioMetrics::AddPendingRequests(ConnectionTag tag, Kind kind,
                                          std::int64_t delta) noexcept {
   AddNonNegative(impl_->cell(tag, kind).pending_requests, delta);
@@ -569,6 +619,10 @@ ScenarioTagSnapshot ScenarioMetrics::TagSnapshot(ConnectionTag tag) const noexce
     out.hole_punch_check_sum_ms += c.hole_punch_check_sum_ms;
     out.hole_punch_relay_fallbacks += c.hole_punch_relay_fallbacks;
     out.streams_closed += c.streams_closed;
+    out.kcp_migrate_secure += c.kcp_migrate_secure;
+    out.kcp_migrate_tag += c.kcp_migrate_tag;
+    out.kcp_migrate_refused_plain += c.kcp_migrate_refused_plain;
+    out.kcp_migrate_invalid_tag += c.kcp_migrate_invalid_tag;
     out.pending_requests += c.pending_requests;
   }
   return out;

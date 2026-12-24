@@ -148,6 +148,11 @@ struct KcpStream::Impl {
   Endpoint peer;
   Endpoint local;
   std::uint32_t conv = 1;
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+  std::shared_ptr<KcpMigrationState> migration;
+  std::string peer_id;
+  std::uint32_t session_tag = 0;
+#endif
   bool owns_socket = false;
   /// A dialed socket is `uv_udp_connect`ed, and libuv refuses an explicit
   /// address on uv_udp_send for such a socket (UV_EISCONN). The flag picks the
@@ -222,6 +227,21 @@ struct KcpStream::Impl {
     if (rc < 0) return rc;
     last_activity = MonotonicNanos();
     return 0;
+  }
+
+  /// KCP business datagrams pass through the migration codec (seal or Tag)
+  /// before hitting the socket; FIN is sent by SendFin() directly and stays
+  /// compatible with the 8-byte raw marker.
+  int SendKcpDatagram(std::span<const std::uint8_t> datagram) {
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+    if (migration) {
+      auto encoded = migration->EncodeOutgoing(datagram);
+      if (!encoded) return encoded.error();
+      return SendDatagram(std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t*>(encoded->data()), encoded->size()));
+    }
+#endif
+    return SendDatagram(datagram);
   }
 
   /// Moves everything ikcp holds for the reader into `rx`.
@@ -445,7 +465,7 @@ KcpStream::KcpStream(std::shared_ptr<Udp> socket, Endpoint peer, const KcpOption
   impl_->conn->SetStreamMode(cfg.stream_mode);
   Impl* impl = impl_.get();
   impl_->conn->SetOutput([impl](std::span<const std::uint8_t> datagram) {
-    return impl->SendDatagram(datagram);
+    return impl->SendKcpDatagram(datagram);
   });
 }
 
@@ -566,8 +586,8 @@ int KcpStream::Feed(std::span<const std::uint8_t> datagram, const Endpoint& from
     impl_->peer = from;
     impl_->peer_known = true;
   }
-  impl_->last_activity = MonotonicNanos();
   if (IsFin(datagram)) {
+    impl_->last_activity = MonotonicNanos();
     impl_->fin_received = true;
     impl_->DrainRecv();
     if (impl_->closing) return 0;
@@ -579,7 +599,25 @@ int KcpStream::Feed(std::span<const std::uint8_t> datagram, const Endpoint& from
     }
     return 0;
   }
-  const int rc = impl_->conn->Input(datagram);
+
+  std::span<const std::uint8_t> payload = datagram;
+  std::string decoded;
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+  if (impl_->migration) {
+    auto incoming = impl_->migration->HandleIncoming(
+        datagram, from, MonotonicNanos() / kNanosPerMs);
+    if (!incoming.deliver) return incoming.status;
+    if (incoming.migrated) {
+      impl_->peer = impl_->migration->primary_remote();
+      impl_->peer_known = true;
+    }
+    decoded = std::move(incoming.kcp_payload);
+    payload = std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(decoded.data()), decoded.size());
+  }
+#endif
+  impl_->last_activity = MonotonicNanos();
+  const int rc = impl_->conn->Input(payload);
   if (impl_->closing) {
     // The ACKs in this datagram are what the lingering close is waiting for; the
     // payload it carries is no longer anyone's.
@@ -718,6 +756,40 @@ void KcpStream::Abort() noexcept { impl_->Abort(); }
 
 bool KcpStream::IsClosing() const noexcept { return impl_->closing; }
 
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+Result<void> KcpStream::ConfigureMigration(std::string peer_id, std::string session_token,
+                                           std::uint32_t session_tag,
+                                           KcpMigrationOptions options,
+                                           std::shared_ptr<KcpAuthProvider> provider) {
+  if (impl_->closed) return Error(UV_EBADF);
+  KcpMigrationContext context;
+  context.conv = impl_->conv;
+  context.peer_id = std::move(peer_id);
+  context.session_token = std::move(session_token);
+  context.session_tag = session_tag;
+  context.primary_remote = impl_->peer;
+  auto state = KcpMigrationState::Create(std::move(context), options, std::move(provider));
+  if (!state) return Error(state.error());
+  impl_->migration = std::move(*state);
+  impl_->peer_id = impl_->migration->peer_id();
+  impl_->session_tag = session_tag;
+  return Result<void>{};
+}
+
+Endpoint KcpStream::primary_remote() const {
+  if (impl_->migration) return impl_->migration->primary_remote();
+  return impl_->peer;
+}
+
+std::string KcpStream::peer_id() const { return impl_->peer_id; }
+
+std::uint32_t KcpStream::session_tag() const noexcept { return impl_->session_tag; }
+
+KcpMigrationStats KcpStream::migration_stats() const {
+  return impl_->migration ? impl_->migration->stats() : KcpMigrationStats{};
+}
+#endif
+
 int KcpStream::SetMtu(int mtu) { return impl_->conn->SetMtu(mtu); }
 
 int KcpStream::Mtu() const { return impl_->conn->Mtu(); }
@@ -744,6 +816,9 @@ struct KcpListener::Impl {
   std::uint64_t idle_timeout = 0;
 #if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
   std::shared_ptr<KcpConvNegotiator> negotiator;
+  bool migration_enabled = false;
+  KcpMigrationOptions migration_options;
+  std::shared_ptr<KcpAuthProvider> migration_provider;
 #endif
 
   std::shared_ptr<KcpStream> Lookup(std::uint32_t conv) const {
@@ -765,6 +840,18 @@ struct KcpListener::Impl {
       }
     }
   }
+
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+  bool ApplyMigration(const std::shared_ptr<KcpStream>& session, std::uint32_t conv) {
+    if (!migration_enabled) return true;
+    if (!negotiator) return false;
+    auto info = negotiator->registry()->FindActive(conv);
+    if (!info) return false;
+    auto rc = session->ConfigureMigration(info->peer_id, info->session_token, info->session_tag,
+                                          migration_options, migration_provider);
+    return static_cast<bool>(rc);
+  }
+#endif
 
   void OnDatagram(const Endpoint& from, std::string_view data) {
     if (closed) return;
@@ -797,6 +884,9 @@ struct KcpListener::Impl {
     // answer to the very first datagram already routes correctly.
     auto session = KcpStream::Adopt(socket, from, config, conv);
     if (!session) return;
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+    if (!ApplyMigration(session, conv)) return;
+#endif
     if (idle_timeout != 0) session->SetIdleTimeout(std::chrono::milliseconds(idle_timeout));
     (void)session->Feed(datagram, from);
     sessions.emplace(conv, session);
@@ -903,6 +993,17 @@ Result<void> KcpListener::AttachConvNegotiator(std::shared_ptr<KcpConvNegotiator
 
 std::shared_ptr<KcpSessionRegistry> KcpListener::conv_registry() const {
   return impl_->negotiator ? impl_->negotiator->registry() : nullptr;
+}
+
+Result<void> KcpListener::ConfigureMigration(KcpMigrationOptions options,
+                                             std::shared_ptr<KcpAuthProvider> provider) {
+  if (impl_->closed) return Error(UV_EBADF);
+  if (impl_->negotiator == nullptr) return Error(UV_EINVAL);
+  if (options.payload_auth && provider == nullptr) return Error(UV_EINVAL);
+  impl_->migration_options = options;
+  impl_->migration_provider = std::move(provider);
+  impl_->migration_enabled = true;
+  return Result<void>{};
 }
 #endif
 

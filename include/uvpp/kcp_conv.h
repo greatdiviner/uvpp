@@ -33,6 +33,9 @@ struct KcpSessionInfo {
   std::uint32_t conv = 0;
   std::string peer_id;
   std::uint32_t session_tag = 0;
+  /// Short-lived signaling token received in Ping; kept in memory for the
+  /// session lifetime so KcpAuthProvider can derive the data-plane key.
+  std::string session_token;
 };
 
 struct KcpConvStats {
@@ -94,8 +97,10 @@ class UVPP_API KcpSessionRegistry final
   Result<KcpConvOffer> OfferResponder(std::uint16_t a, std::string peer_id,
                                       std::uint64_t now_ms, std::uint64_t timeout_ms);
 
-  /// Moves a pending conv into the active set and records peer_id/session_tag.
-  Result<void> Activate(std::uint32_t conv, std::string peer_id, std::uint32_t session_tag);
+  /// Moves a pending conv into the active set and records peer_id/session_tag
+  /// (plus the signaling token for data-plane key derivation when provided).
+  Result<void> Activate(std::uint32_t conv, std::string peer_id, std::uint32_t session_tag,
+                        std::string session_token = {});
 
   /// Idempotent release: removes conv from active/pending sets and both 16-bit
   /// component sets so the tag/components can never be reused by the dead session.
@@ -128,6 +133,7 @@ class UVPP_API KcpSessionRegistry final
   struct ActiveRecord {
     std::string peer_id;
     std::uint32_t session_tag = 0;
+    std::string session_token;
   };
 
   mutable std::mutex mu_;

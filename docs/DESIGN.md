@@ -4579,6 +4579,48 @@ pending 冲突或耗尽回 `accept=0` 并带负错误码，绝不 `Activate`。�
 协商后 `primary_remote`/`peer_id`/`session_tag` 访问器，以及密文认证/明文 Tag 两条数据面迁移路径分别由
 v4.04/v4.05 计划推进，不在本版伪造未实现的能力。
 
+## 17.76 KCP 密文认证迁移与明文 Tag 可选迁移（v4.04.0）
+
+**问题**：v4.03 解决了 conv 协商与 Tag 绑定，但移动端从 Wi-Fi 切到蜂窝后源地址变化，KCP 仍向旧
+`primary_remote` 发送 ACK/重传；同时公网迁移不能只凭 4 字节 Tag，必须有认证与防重放，而纯内网/旧对端
+又需要可控的明文兼容路径。v4.04 在 `UVPP_KCP && UVPP_KCP_CONV_MIGRATION` 下新增 `kcp_migration.h/.cc`，
+把"会话内报文编解码 + 迁移判定"收敛为一个状态机，由 `KcpStream`/`KcpListener`/`p2p::Socket` 接线。
+
+**两种线路格式**（都保留首 4 字节外层 conv，监听侧分用逻辑不变；内层 ikcp 数据报仍带自己的 conv）：
+
+- 密文：`conv(4) + "UVKE"(4) + version=1(1) + flags=0(1) + reserved=0(2) + provider-sealed bytes`。
+  `KcpMigrationOptions::payload_auth=true`（默认）时始终走密文；AAD 固定前缀 `"uvpp-kcp-aad-v1"` + 版本 +
+  flags + conv LE32 +（`peer_id_as_aad=true` 时）peer_id 长度与内容；密文载荷中**不携带** `session_tag`，
+  认证是唯一信任根。`KcpAuthProvider` 由业务注入（通常包 AEAD），`DeriveKey(session_token)` 在会话建立时
+  调用一次；缺 provider、空 token 或派生空密钥都在 `Create` 阶段 fail closed，不会回退成明文。
+- 明文 Tag：`conv(4) + session_tag(4) + ikcp datagram`，仅当 `payload_auth=false` 且
+  `kcp_plain_auto_migrate=true` 时启用；Tag 0 合法，按完整 32 位比较。该路径不提供机密性与来源认证，
+  只防误命中/扫描，默认关闭，公网禁用。关闭时来自新地址的 raw 包计 `migrate_refused_plain` 并丢弃，
+  来自 `primary_remote` 的 raw 包保留旧行为直接交付。
+
+**窗口与迁移规则**：`KcpSequenceWindow` 位图窗口长度 clamp 到 64..65536，最大序号用 `int32_t` 模差比较以
+支持 uint32 回绕；`Check` 返回 `kFresh/kDuplicate/kTooOld/kTooFar`。主地址来包只 `Observe`（KCP 本身会重传
+重复序号，不能当重放拒绝）；来自其他地址的包先完成密文认证/Tag 校验与 KCP ≥24 字节、conv 匹配，再要求
+`Check(sn)==kFresh`，随后检查 `migrate_min_interval`（默认 2000ms；首次迁移不限，时钟倒退 `now < last`
+也拒绝并计 `rate_limited`）。通过后 `CommitFresh` 并把 `primary_remote`/`migrate_last_time` 更新为新地址，
+本次解包出的 KCP 载荷照常交给 `KcpConn::Input`，后续 ACK、重传与新发送全部走新地址；被拒绝的包不改变
+任何会话地址状态。`HandleIncoming` 单线程使用，公共方法不加锁。
+
+**接线**：`KcpSessionRegistry` 的 active 记录新增 `session_token`（`Activate` 第 4 参数默认空），Ping/Pong
+激活时写入；`KcpStream::ConfigureMigration(peer_id, session_token, session_tag, options, provider)` 建立
+状态机并暴露 `primary_remote()`/`peer_id()`/`session_tag()`/`migration_stats()`，出站 KCP 数据报统一经
+`EncodeOutgoing`，入站先经 `HandleIncoming` 再解包喂给 `ikcp_input`，迁移成功时更新底层会话对端地址；
+8 字节 FIN 仍按原样发送以保持旧对端兼容。`KcpListener::ConfigureMigration` 与
+`p2p::Socket::ConfigureKcpMigration` 要求先挂载协商器，对新 `Adopt` 会话从 registry 取 peer_id/token/tag
+自动装配，装配失败计 `kcp_rejected` 不接纳会话。指标方面 `ScenarioCellSnapshot`/`ScenarioTagSnapshot`
+新增 `kcp_migrate_secure`/`kcp_migrate_tag`/`kcp_migrate_refused_plain`/`kcp_migrate_invalid_tag`，并按
+`tag` 与 transport 维度注册 `uvpp.kcp.migrate_*` 导出指标。
+
+**边界与后续**：本版交付数据面双路径与被动监听/p2p 接线，不伪造客户端自动完成 UVKC Ping/Pong 的高层
+入口（仍留给 v4.05 的便捷 API）；密文提供者由使用方选择与实现，uvpp 不新增 TLS/OpenSSL 依赖；FIN 未纳入
+迁移认证、沿用原有 8 字节报文；明文 Tag 的防重放/限流弱于密文路径，不能作为公网安全边界。统一 P2P
+打洞阶段的多传输能力协商、最终协议选型与 QUIC 迁移见 `docs/PLAN-P2P-UNIFIED-NEGOTIATION.md`。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

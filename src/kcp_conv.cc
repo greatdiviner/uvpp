@@ -213,7 +213,7 @@ Result<KcpConvOffer> KcpSessionRegistry::OfferResponder(std::uint16_t a, std::st
 }
 
 Result<void> KcpSessionRegistry::Activate(std::uint32_t conv, std::string peer_id,
-                                          std::uint32_t session_tag) {
+                                          std::uint32_t session_tag, std::string session_token) {
   if (conv == 0 || peer_id.empty()) return Error(UV_EINVAL);
   std::lock_guard<std::mutex> lock(mu_);
   auto pending = pending_conv_.find(conv);
@@ -229,7 +229,7 @@ Result<void> KcpSessionRegistry::Activate(std::uint32_t conv, std::string peer_i
   active_conv_.insert(conv);
   active_high16_.insert(static_cast<std::uint16_t>(conv >> 16));
   active_low16_.insert(static_cast<std::uint16_t>(conv & 0xFFFF));
-  active_.emplace(conv, ActiveRecord{std::move(peer_id), session_tag});
+  active_.emplace(conv, ActiveRecord{std::move(peer_id), session_tag, std::move(session_token)});
   ++stats_.activated;
   stats_.active_count = active_.size();
   stats_.pending_count = pending_conv_.size() + pending_a_.size();
@@ -303,7 +303,8 @@ std::optional<KcpSessionInfo> KcpSessionRegistry::FindActive(std::uint32_t conv)
   std::lock_guard<std::mutex> lock(mu_);
   auto it = active_.find(conv);
   if (it == active_.end()) return std::nullopt;
-  return KcpSessionInfo{conv, it->second.peer_id, it->second.session_tag};
+  return KcpSessionInfo{conv, it->second.peer_id, it->second.session_tag,
+                        it->second.session_token};
 }
 KcpConvStats KcpSessionRegistry::stats() const {
   std::lock_guard<std::mutex> lock(mu_);
@@ -510,7 +511,8 @@ KcpHandshakeReply KcpConvNegotiator::HandlePing(const KcpControlMessage& ping,
   }
 
   if ((*offer).status == KcpConvOfferStatus::kReserved) {
-    if (auto activated = registry_->Activate((*offer).conv, ping.peer_id, ping.session_tag);
+    if (auto activated = registry_->Activate((*offer).conv, ping.peer_id, ping.session_tag,
+                             ping.session_token);
         !activated) {
       registry_->ReleaseConv((*offer).conv);
       reply.status = activated.error();
@@ -616,7 +618,8 @@ KcpHandshakeReply KcpConvNegotiator::HandlePong(const KcpControlMessage& pong,
   reply.conv = (*offer).conv;
   reply.session_tag = pending.session_tag;
   if ((*offer).status == KcpConvOfferStatus::kReserved) {
-    if (auto activated = registry_->Activate((*offer).conv, pending.peer_id, pending.session_tag);
+    if (auto activated = registry_->Activate((*offer).conv, pending.peer_id, pending.session_tag,
+                             pending.session_token);
         !activated) {
       registry_->ReleaseConv((*offer).conv);
       reply.status = activated.error();

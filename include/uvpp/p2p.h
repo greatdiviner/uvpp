@@ -183,6 +183,9 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
 #if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
   /// 可选：让本端口的 KCP 房间识别 Ping/Pong 控制报文，状态机由 |negotiator| 驱动。
   Result<void> AttachKcpConvNegotiator(std::shared_ptr<KcpConvNegotiator> negotiator);
+  /// 给经协商建起的被动 KCP 会话套上数据面认证/迁移配置；需先 AttachKcpConvNegotiator。
+  Result<void> ConfigureKcpMigration(KcpMigrationOptions options = {},
+                                     std::shared_ptr<KcpAuthProvider> provider = nullptr);
 #endif
 
   // --- NAT：同一个端口 ------------------------------------------------------

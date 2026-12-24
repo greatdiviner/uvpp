@@ -72,6 +72,10 @@ struct ScenarioCellSnapshot {
   double hole_punch_check_sum_ms = 0.0;
   std::uint64_t hole_punch_relay_fallbacks = 0;
   std::uint64_t streams_closed = 0;
+  std::uint64_t kcp_migrate_secure = 0;
+  std::uint64_t kcp_migrate_tag = 0;
+  std::uint64_t kcp_migrate_refused_plain = 0;
+  std::uint64_t kcp_migrate_invalid_tag = 0;
   std::int64_t pending_requests = 0;
 };
 
@@ -103,6 +107,10 @@ struct ScenarioTagSnapshot {
   double hole_punch_check_sum_ms = 0.0;
   std::uint64_t hole_punch_relay_fallbacks = 0;
   std::uint64_t streams_closed = 0;
+  std::uint64_t kcp_migrate_secure = 0;
+  std::uint64_t kcp_migrate_tag = 0;
+  std::uint64_t kcp_migrate_refused_plain = 0;
+  std::uint64_t kcp_migrate_invalid_tag = 0;
   std::int64_t pending_requests = 0;
 
   /// RTT 均值（ms）；没有样本时为 0。
@@ -183,6 +191,12 @@ class UVPP_API ScenarioMetrics final : public metrics::MetricSink {
   void RecordHolePunchCheck(ConnectionTag tag, Kind kind, double check_ms) noexcept;
   void RecordHolePunchRelayFallback(ConnectionTag tag, Kind kind,
                                     std::uint64_t count = 1) noexcept;
+
+  /// KCP（或统一 P2P 数据面）地址迁移计数，按连接标签与传输类型分桶。
+  void RecordKcpMigrateSecure(ConnectionTag tag, Kind kind, std::uint64_t count = 1) noexcept;
+  void RecordKcpMigrateTag(ConnectionTag tag, Kind kind, std::uint64_t count = 1) noexcept;
+  void RecordKcpMigrateRefusedPlain(ConnectionTag tag, Kind kind, std::uint64_t count = 1) noexcept;
+  void RecordKcpMigrateInvalidTag(ConnectionTag tag, Kind kind, std::uint64_t count = 1) noexcept;
 
   /// pending 请求计数（客户端在途请求 / 服务端活动请求）。Add 后不会小于 0。
   void AddPendingRequests(ConnectionTag tag, Kind kind, std::int64_t delta) noexcept;

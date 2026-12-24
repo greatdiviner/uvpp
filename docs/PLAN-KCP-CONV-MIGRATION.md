@@ -1,6 +1,6 @@
 # KCP 完整握手 + 会话 + 连接迁移规划（v4.03–v4.05）
 
-> 状态：**v4.03 已落地（已完成）**；v4.04（密文认证迁移 + 明文 Tag 可选迁移）、v4.05（示例/集成/全矩阵收口）规划中。排期 **v4.03–v4.05**，接在下载调度计划（v3.99–v4.02）之后。
+> 状态：**v4.03、v4.04 已落地（已完成）**；v4.05（客户端自动握手便捷入口、示例、联调与全矩阵收口）规划中。排期 **v4.03–v4.05**，接在下载调度计划（v3.99–v4.02）之后。
 > 目标：为 uvpp 的 KCP 会话补齐 **conv 分量协商**、**Ping/Pong 一次往返握手**、**4 字节
 > session_tag 绑定**，以及 **密文认证 / 明文 Tag 双路径连接迁移**；在不修改 vendored `ikcp`
 > 语义的前提下，保持旧 raw KCP 兼容、所有新增能力可编译裁剪。
@@ -274,18 +274,24 @@
 - **待后续版本**：`KcpStream` 客户端自动协商标定 conv 的 `DialNegotiated` 入口、协商后 `primary_remote`/`peer_id`/
   `session_tag` 公共访问器、真实 UDP `Migrate` 与指标归入 v4.04/v4.05。
 
-### v4.04 — 密文认证迁移与明文 Tag 可选迁移双路径
+### v4.04 — 密文认证迁移与明文 Tag 可选迁移双路径（已落地，已完成）
 
-- 增加 `KcpAuthProvider` 与 AEAD/HMAC 密文信封：密文载荷不携带 Tag，认证通过取出 KCP 数据；
-  支持 `peer_id` 作为 AAD；
-- 实现迁移主流程：密文路径（认证 → 序列号窗口/防重放 → 限流 → 更新 `primary_remote`/
-  `migrate_last_time`）；明文路径（`kcp_plain_auto_migrate` 默认 false；开启时 4 字节 Tag 比对
-  → 窗口 → 限流 → 更新）；后续发送/重传/ACK 使用新地址；
-- `KcpMigrationOptions` 提供 `kcp_plain_auto_migrate`、`migrate_min_interval`、`payload_auth`，
-  接入 `ScenarioMetrics` 指标（`migrate_secure`/`migrate_tag`/`migrate_refused_plain`/
-  `migrate_invalid_tag`）；
-- **验收**：密文与明文 Tag 两条路径测试全绿；明文关闭不迁移；Tag 错误/重放/窗口外/限流不迁移；
-  `UVPP_KCP_CONV_MIGRATION=OFF` 可编译。
+- **已实现**：新增 `kcp_migration.h/.cc`，`KcpAuthProvider` 负责会话密钥派生与 AEAD/HMAC 加解密；
+  密文信封 `conv(4) + "UVKE"(4) + version(1) + flags(1) + reserved(2) + sealed`，AAD 绑定版本/flags/conv
+  与可选 `peer_id`，密文载荷不携带 Tag；缺 provider、空 token 或空派生密钥一律 fail closed。
+- **已实现**：`KcpSequenceWindow`（窗口 64..65536 clamp、支持 uint32 回绕）与 `KcpMigrationState`；
+  主地址包只 `Observe` 以兼容 KCP 重传，新地址包必须认证成功且序号 `kFresh`，再经
+  `migrate_min_interval`（默认 2000ms）限流后才更新 `primary_remote`/`migrate_last_time`。
+- **已实现**：明文 Tag 路径 `conv(4) + session_tag(4) + ikcp`，`kcp_plain_auto_migrate` 默认 false；
+  开启时逐会话比对 4 字节 Tag（Tag 0 合法），关闭时来自新地址的 raw 包拒绝且主地址 raw 包保持兼容。
+- **已实现**：`KcpSessionRegistry` 记录并下发 `session_token`；`KcpStream::ConfigureMigration`、
+  `KcpListener::ConfigureMigration`、`p2p::Socket::ConfigureKcpMigration` 完成数据面接线，迁移后
+  ACK/重传/新发送改用新地址；`ScenarioMetrics` 新增密文/Tag 迁移及两类拒绝的按标签指标。
+- **验收**：`tests/test_kcp_migration.cc` 9 个用例全绿（序列窗口/密文信封/密文迁移/明文 Tag/配置/
+  UDP 密文重定向/UDP 明文重定向/明文关闭/指标）；默认构型 776 tests、插件全开 786 tests 全绿；
+  `UVPP_KCP_CONV_MIGRATION=OFF` 构建通过且不编译迁移源文件；新源在 Windows/macOS/Android 目标对象编译通过。
+- **剩余（v4.05）**：发起方自动完成 UVKC Ping/Pong 的高层便捷入口、示例与信令 token 下发联调、
+  动静态链接矩阵与最终收口文档。
 
 ### v4.05 — 集成、示例与全矩阵收口
 

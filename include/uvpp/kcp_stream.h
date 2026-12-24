@@ -23,6 +23,10 @@
 #include <uvpp/task.h>
 #include <uvpp/udp.h>
 
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#include <uvpp/kcp_migration.h>
+#endif
+
 namespace uvpp {
 
 class KcpConvNegotiator;
@@ -142,6 +146,24 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
   /// 当前会话 MTU。
   int Mtu() const;
 
+#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+  // --- Conv negotiation / migration ----------------------------------------
+  /// Enables data-plane authentication and optional plaintext Tag migration on
+  /// this session. Must be called before exchanging business datagrams. With
+  /// `payload_auth=true` a non-null KcpAuthProvider and non-empty session_token
+  /// are required (fail closed); with it false and `kcp_plain_auto_migrate`
+  /// true outgoing datagrams carry the negotiated 4-byte session_tag.
+  Result<void> ConfigureMigration(std::string peer_id, std::string session_token,
+                                  std::uint32_t session_tag,
+                                  KcpMigrationOptions options = {},
+                                  std::shared_ptr<KcpAuthProvider> provider = nullptr);
+  /// Current send/retransmit/ACK target (updated when a packet migrates).
+  Endpoint primary_remote() const;
+  std::string peer_id() const;
+  std::uint32_t session_tag() const noexcept;
+  KcpMigrationStats migration_stats() const;
+#endif
+
   /// A FIN is an 8 byte datagram - conv + "uvpp" - which no valid ikcp datagram
   /// (>= 24 bytes) can be confused with.
   static constexpr std::size_t kFinSize = 8;
@@ -199,6 +221,11 @@ class UVPP_API KcpListener final : public Listener,
   /// no negotiator is attached.
   Result<void> AttachConvNegotiator(std::shared_ptr<KcpConvNegotiator> negotiator);
   std::shared_ptr<KcpSessionRegistry> conv_registry() const;
+  /// Applies data-plane auth/migration settings to sessions admitted through an
+  /// attached negotiator. Requires AttachConvNegotiator() first; accepted
+  /// sessions inherit peer_id/session_token/session_tag from KcpSessionRegistry.
+  Result<void> ConfigureMigration(KcpMigrationOptions options = {},
+                                  std::shared_ptr<KcpAuthProvider> provider = nullptr);
 #endif
 
  private:
