@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.71.0
+  VERSION 3.72.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -142,6 +142,8 @@ option(UVPP_TRANSPORT_MULTIPATH
   "Build multi-path PathSet/PathStream evaluation and migration hints (v3.70)" ON)
 option(UVPP_TRANSPORT_POLICY
   "Build transport access/QoS/budget/security policy helpers (v3.71)" ON)
+option(UVPP_TRANSFER_RANGE
+  "Build generic transfer Range/PieceSource/PieceFetcher helpers (v3.72)" ON)
 option(UVPP_TRANSPORT_MANAGER
   "Build the unified transport Node and ConnectionManager (uvpp::transport)" ON)
 option(UVPP_METRICS
@@ -458,6 +460,15 @@ if(UVPP_TRANSPORT_POLICY)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_POLICY=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_POLICY=0)
+endif()
+
+if(UVPP_TRANSFER_RANGE)
+  target_sources(uvpp PRIVATE
+    src/transfer/range.cc
+    src/transfer/piece_source.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSFER_RANGE=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSFER_RANGE=0)
 endif()
 
 if(UVPP_FEC)
@@ -886,6 +897,7 @@ if(UVPP_BUILD_TESTS)
     tests/unit/transport/ice_trickle_policy_test.cc
     tests/unit/transport/path_set_test.cc
     tests/unit/transport/policy_test.cc
+    tests/unit/transfer_test.cc
     tests/test_rate_limit.cc
     tests/test_api_surface.cc
     tests/test_stream_server.cc
@@ -979,6 +991,9 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   endif()
   if(UVPP_HTTP)
     list(APPEND _uvpp_examples http_server websocket_echo http_client)
+  endif()
+  if(UVPP_TRANSFER_RANGE)
+    list(APPEND _uvpp_examples transfer_sync)
   endif()
   # 信令是一条独立产品线（signaling 下面还有 catalog/query/negotiate/ops），
   # 示例放在 HTTP 之外单独列：它不依赖 HTTP，只依赖信令本体。

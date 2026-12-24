@@ -207,11 +207,27 @@
     `UVPP_TRANSPORT_POLICY`/`MULTIPATH`/`NEGOTIATE`/`ADAPTERS` 的独立构型 726 全绿；Windows x86_64（zig c++，无 TLS 宏）与 Android arm64（NDK r27c）
     新源文件对象编译通过。
 
-### v3.72 — P1 通用分片传输与完整性钩子
+### v3.72 — P1 通用分片传输与完整性钩子（落地，已完成）
 
-- 在 `piece::`/`block::` 之上抽 `transfer::Range`（offset/length/unit）、`PieceSource`（并行拉取/范围请求/校验钩子）；
-  `pcdn::Scheduler`/`deploy::TaskManager` 可作为其策略实现，业务不依赖 PCDN 命名。
-- **验收**：与现有 PCDN 行为兼容的回归；服务器间大文件同步示例复用同一套分片；校验失败隔离/重试。
+- 在 `piece::`/`block::` 之上抽 `transfer::Range`（offset/length/unit）：支持 `Bytes`/`Pieces`/`Blocks` 三种单位、
+  `Valid`/`Empty`/`End`/`Contains`/`Intersects`/`Intersect`/`Clamp`/`Split`/`Slice`，并与 HTTP Range 互转
+  （`ToHttpHeaderValue`/`ParseHttpHeader`，多段请求明确 `UV_ENOTSUP`）。实现见 `include/uvpp/transfer/range.h`、
+  `src/transfer/range.cc`。
+- 抽 `transfer::PieceSource`（分片/范围拉取回调 + 分片/范围校验钩子 + 按源统计）与 `transfer::PieceFetcher`
+  （协程化并行拉取、按在途最少选源、失败换源重试、校验失败累计达阈值自动隔离坏源、`Isolate`/`Reinstate`
+  人工干预、取消传播、`AddSource`/`RemoveSource` 并发安全）；结果分别按分片序号与范围输入顺序返回，业务不依赖
+  PCDN 命名。`pcdn::Scheduler`/`deploy::TaskManager` 仍作为上层策略使用，不需要修改即可共存。实现见
+  `include/uvpp/transfer/piece_source.h`、`src/transfer/piece_source.cc`，聚合头 `include/uvpp/transfer.h`。
+- 编译开关 `UVPP_TRANSFER_RANGE`（默认 ON，PUBLIC 宏 `UVPP_HAS_TRANSFER_RANGE`）；关闭后 `src/transfer/*`、测试与
+  示例均不编译，`uvpp.h` 不引入额外依赖。
+- **验收（已完成）**：`tests/unit/transfer_test.cc` 7 用例，覆盖 Range 单位/切分/交并/HTTP、PieceSource 回调与校验、
+  并行重试与自动隔离、失败重试耗尽、预取消与在途取消、范围拆分/校验/并行度，以及 `Range::Pieces(3,2)` 与
+  `pcdn::Scheduler::DemandRange(42,3,2)` 分片键对齐的 PCDN 兼容回归；示例 `examples/transfer_sync.cc` 用同一套
+  `PieceFetcher` 完成 2 MiB 范围同步，坏镜像两次校验失败后自动隔离并由好镜像补齐（retries=2、
+  verification_failures=2、bad_mirror_isolated=yes，exit 0）。
+- 验证：全量 **755 tests, 0 failed**（97 组）；关闭 `UVPP_TRANSPORT_POLICY`/`MULTIPATH`/`NEGOTIATE`/`ADAPTERS`/
+  `TRANSFER_RANGE` 的独立构型 **726 tests, 0 failed**；Windows x86_64（zig c++ 目标）与 Android arm64（NDK r27c）
+  新源文件对象编译通过。
 
 ### v3.73 — P2 插件化外围能力
 

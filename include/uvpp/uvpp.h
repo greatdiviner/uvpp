@@ -55,6 +55,7 @@
 #include <uvpp/connection_state.h>
 #include <uvpp/metric_sink.h>
 #include <uvpp/transport.h>
+#include <uvpp/transfer.h>
 #include <uvpp/transport/context.h>
 #include <uvpp/transport/address.h>
 #include <uvpp/transport/kind.h>

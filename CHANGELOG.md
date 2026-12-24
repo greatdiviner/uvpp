@@ -1,3 +1,34 @@
+## 3.72.0
+
+### P1 通用分片传输与完整性钩子（Range / PieceSource / PieceFetcher）
+
+- 新增 `include/uvpp/transfer/range.h` + `src/transfer/range.cc`：
+  - `transfer::Range`（`offset`/`length` + `RangeUnit`：`kBytes`/`kPieces`/`kBlocks`），工厂 `Bytes()`/`Pieces()`/`Blocks()`；
+    `Valid()`（无加法溢出）、`Empty()`、`End()`、`Contains()`、`Intersects()`、`Intersect()`（单位不一致/非法 `UV_EINVAL`）、
+    `Clamp(total)`、`Split(max_length)`（非法/零步长 `UV_EINVAL`）、`Slice(relative, length)`（越界 `UV_ERANGE`）。
+  - HTTP Range 互操作：`ToHttpHeaderValue()`（仅字节单位输出 `bytes=start-end`）、`ParseHttpHeader(header, total_size)`
+    支持 `start-end`/`start-`/`-suffix` 并按总长裁剪；多段 `UV_ENOTSUP`、语法错误 `UV_EINVAL`、不可满足 `UV_ERANGE`。
+- 新增 `include/uvpp/transfer/piece_source.h` + `src/transfer/piece_source.cc`：
+  - `PieceSource`：统一封装本地/对端/源站/镜像/服务器源（`SourceKind`），提供分片拉取与范围拉取两类回调
+    （`PieceFetchFn`/`RangeFetchFn`）、完整性校验钩子（`PieceVerifyFn`/`RangeVerifyFn`）与按源统计
+    （请求数/成功数/失败数/校验失败数）；未支持的能力返回 `UV_ENOTSUP`，取消返回取消原因或 `UV_ECANCELED`。
+  - `PieceFetcher`：协程化并行分片/范围拉取调度器。按在途请求最少选源（轮询打破平局），单目标失败或校验失败后
+    排除当前源并在 `max_attempts` 内换源重试；连续校验失败达到 `corruption_isolation_threshold` 自动隔离坏源，
+    `Isolate()`/`Reinstate()` 支持人工干预，成功或普通拉取失败清零连续校验失败计数；所有等待后按源 id 重新定位，
+    运行中 `AddSource`/`RemoveSource` 不会造成悬垂引用。`FetchPieces(group, first, count, token)` 结果按序号升序，
+    `FetchRanges(ranges, token)` 结果与输入同序并保持并行上限；空请求直接成功，无支持源 `UV_ENOTSUP`，
+    全部源被隔离/排除 `UV_EAGAIN`，非法参数 `UV_EINVAL`。
+- 新增编译开关 `UVPP_TRANSFER_RANGE`（默认 ON，PUBLIC 宏 `UVPP_HAS_TRANSFER_RANGE`）：关闭后 `src/transfer/*` 与
+  相关测试/示例不编译，`uvpp/transfer.h` 为空壳；聚合头 `include/uvpp/transfer.h` 已接入 `include/uvpp/uvpp.h`。
+- 新增示例 `examples/transfer_sync.cc`：两个镜像源（坏镜像翻转每个范围首字节、好镜像正常）同步 2 MiB 文件，
+  以 64 KiB `Range` 并行拉取并用 `hash::Xxh64Sum` 做范围级校验；坏镜像两次校验失败后被自动隔离并改由好镜像补齐
+  （`synced 2097152 bytes in 32 ranges (retries=2, verification_failures=2, bad_mirror_isolated=yes)`，exit 0）。
+- 测试：新增 `tests/unit/transfer_test.cc`（7 个用例：Range 单位/切分/交并/HTTP、PieceSource 回调与校验钩子、
+  并行重试与自动隔离、失败重试耗尽与不支持、预取消与在途取消、范围拆分校验重试与并行度、与 `pcdn::Scheduler`
+  分片键对齐回归），全量 **755 tests, 0 failed**（97 组）；关闭 `UVPP_TRANSPORT_POLICY`/`MULTIPATH`/`NEGOTIATE`/
+  `ADAPTERS`/`TRANSFER_RANGE` 的独立构型 **726 tests, 0 failed**；Windows x86_64（zig c++ 目标）与 Android arm64
+  （NDK r27c）新源文件对象编译通过。
+
 ## 3.71.0
 
 ### 统一传输底座 P1：接入控制、QoS/带宽预算与 TLS/mTLS 安全策略
