@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.66.0
+  VERSION 3.67.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -134,6 +134,8 @@ option(UVPP_DEPS_SHARED
 option(UVPP_LOG_MARS_XLOG
   "Build the optional log::MarsXlog adapter (requires Mars xlog headers + library)"
   OFF)
+option(UVPP_TRANSPORT_MANAGER
+  "Build the unified transport Node and ConnectionManager (uvpp::transport)" ON)
 option(UVPP_METRICS
   "Build the lightweight in-memory metrics framework (uvpp::metrics, no OTel dependency)"
   ON)
@@ -412,6 +414,13 @@ add_library(uvpp::uvpp ALIAS uvpp)
 
 # Forward error correction: pure arithmetic over GF(256), no dependency, so it is
 # on by default - but it is still one switch away from leaving the build entirely.
+if(UVPP_TRANSPORT_MANAGER)
+  target_sources(uvpp PRIVATE src/transport/manager.cc src/transport/node.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_MANAGER=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_MANAGER=0)
+endif()
+
 if(UVPP_FEC)
   target_sources(uvpp PRIVATE src/fec.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_FEC=1)
@@ -832,6 +841,7 @@ if(UVPP_BUILD_TESTS)
     tests/test_probe.cc
     tests/test_transport_router.cc
     tests/unit/transport/context_test.cc
+    tests/unit/transport/manager_test.cc
     tests/test_rate_limit.cc
     tests/test_api_surface.cc
     tests/test_stream_server.cc

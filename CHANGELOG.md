@@ -1,3 +1,35 @@
+## 3.67.0
+
+### 统一传输底座 P0（第二步）：多角色 `Node` + 统一 `ConnectionManager`
+
+- 新增 `include/uvpp/transport/manager.h`（`uvpp/transport_manager.h` 转发）：
+  - `ConnectionManager` 统一管理拨号/接入/P2P 的 `Stream`，分配连接 id，自动补全
+    `ConnectionContext` 的本端/远端地址与创建时间；返回 `ConnectionHandle`（managed stream +
+    context + 根取消树派生 `CancelToken`）。
+  - 托管流包装器记录读写活动与字节数，支持空闲超时/策略淘汰、后台定时清扫、显式关闭、
+    `Shutdown()` 关闭全部连接并取消根令牌；`max_connections` 拒绝超额接入（`UV_EMFILE`）。
+  - `ReconnectPolicy` 指数退避 + 确定性抖动（可注入 `unit_random`）；`ConnectionPolicy` 可挂接
+    `OnConnected`/`OnDisconnected`/`ShouldEvict`/`ReconnectDelay`。
+  - 复用 `circuit::Breaker` 提供 `AcquirePeer`/`RecordPeer`（按 peer+transport 熔断/半开探测）。
+  - 低基数指标：`transport.connections.active`、`transport.connection.opened/closed`
+    （标签来自 `ConnectionContext::Labels()`），并维护 `ManagerStats`（opened/closed/evicted/
+    pruned/rejected/bytes/按 tag 活跃数）。
+- 新增 `include/uvpp/transport/node.h`（`uvpp/transport_node.h` 转发）：
+  - `Node` 同进程同时 `Listen`（TCP `StreamServer`，接入流自动注册为 `kAccepted`）、
+    `Dial`/`DialWithRetry`（复用 `Router`，接入熔断、重试退避并由管理器托管）、
+    `AcceptP2pCandidate`（把 ICE/KCP 建立的流以 `role=kP2p`/`tag=kP2pPeer` 纳入统一管理）、
+    `Adopt` 自定义注册；`Shutdown` 优雅停监听并回收连接，`Close` 硬关闭。
+- 构建开关：`UVPP_TRANSPORT_MANAGER`（默认 ON，零新增依赖；OFF 时 `Node`/`ConnectionManager`
+  不编译，`uvpp.h` 条件导出，公开宏 `UVPP_HAS_TRANSPORT_MANAGER`）。
+- 测试：新增 `tests/unit/transport/manager_test.cc`（5 个用例：重连退避边界与抖动、托管流
+  活动/空闲淘汰/根取消/容量拒绝、熔断门控与冷却恢复、Node 监听+拨号+P2P 同进程并发与优雅停、
+  关闭端口拨号触发熔断 `UV_EAGAIN`）；全量 **718 tests, 0 failed**。
+- 规划补充：新增 `docs/PLAN-DEPENDENCY-ABSTRACTION.md`（第三方依赖抽象接口/适配器，v3.87–v3.91）、
+  `docs/PLAN-DISK-CACHE-GC.md`（基于元数据的磁盘缓存清理与水位线，v3.92–v3.94）、
+  `docs/PLAN-RESOURCE-QUERY.md`（资源节点查询 + block/piece 下载协议 + 并行节点会话调度/
+  劣质淘汰/动态补充，v3.95–v3.100）、`docs/PLAN-DOWNLOAD-SCHEDULER.md`（并行节点会话池与请求分配，v3.99–v4.02），README 规划索引同步更新；`docs/PLAN-UNIFIED-TRANSPORT.md`
+  标记 v3.67 已完成。
+
 ## 3.66.0
 
 ### 统一传输底座 P0（第一步）：`Address` 与 `ConnectionContext`

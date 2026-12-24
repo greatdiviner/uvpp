@@ -9,3 +9,7 @@
 #include <uvpp/transport/address.h>
 #include <uvpp/transport/context.h>
 #include <uvpp/transport/kind.h>
+#if defined(UVPP_HAS_TRANSPORT_MANAGER) && UVPP_HAS_TRANSPORT_MANAGER
+#include <uvpp/transport/manager.h>
+#include <uvpp/transport/node.h>
+#endif

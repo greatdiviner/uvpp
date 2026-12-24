@@ -91,7 +91,7 @@
 - **验收**：三类标签的 context 往返/不可变拷贝；`Address` 与 `Endpoint`/`ice::Candidate` 互转单测；
   metrics 标签分流单测；关闭开关后默认 API 不受影响。
 
-### v3.67 — P0 多角色 + 统一连接管理器
+### v3.67 — P0 多角色 + 统一连接管理器（已完成，v3.67.0）
 
 - **`transport::Node`**：一个对象同时 `Listen`（TCP/QUIC/WS 等）、`Dial`、`AcceptP2pCandidate`；
   内部复用 `StreamServer`/`Router`/`p2p::Socket`，不复制协议栈。
@@ -103,6 +103,8 @@
 - **开关**：`UVPP_TRANSPORT_MANAGER`（默认 ON；若业务只用裸流可关闭）。
 - **验收**：同进程监听+出站+P2P 候选接收并发；取消根任务回收所有连接；坏连接自动剔除与
   `Breaker` 半开探测联动；重连退避时间可注入测试时钟。
+- **落地**：`include/uvpp/transport/{manager,node}.h` + `src/transport/{manager,node}.cc`；
+  `UVPP_TRANSPORT_MANAGER`；`tests/unit/transport/manager_test.cc`；全量 717 tests 通过。
 
 ### v3.68 — P0 统一流与能力协商
 
