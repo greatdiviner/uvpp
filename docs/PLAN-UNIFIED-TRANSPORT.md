@@ -229,13 +229,28 @@
   `TRANSFER_RANGE` 的独立构型 **726 tests, 0 failed**；Windows x86_64（zig c++ 目标）与 Android arm64（NDK r27c）
   新源文件对象编译通过。
 
-### v3.73 — P2 插件化外围能力
+### v3.73 — P2 插件化外围能力（落地，已完成）
 
-- `Discovery` 抽象（DNS/配置中心/自定义回调）；`Tap` 流量镜像钩子（采样、默认关闭）；
-  `Channel` 信令通道抽象（可靠流/数据报/复用）；`rpc::` 最小请求-响应/通知/超时/取消。
-- 所有插件独立编译开关，默认关闭（`UVPP_DISCOVERY`/`UVPP_TAP`/`UVPP_RPC` 等）。
-- **验收**：RPC 在 TCP 与 P2P 统一流上均可用；取消传播到服务端；Tap 对主路径无观测外副作用；
-  关闭开关后二进制不增加目标文件。
+- 新增四个独立插件，开关默认 OFF、可按需单独开启：
+  - `Discovery`（`UVPP_DISCOVERY`，PUBLIC 宏 `UVPP_HAS_DISCOVERY`）：`transport::Discovery` 管理不可变节点快照
+    （version/refreshed_at/nodes），`NodeProvider` 抽象提供 `StaticNodeProvider`/`CallbackNodeProvider`/可选
+    `DnsNodeProvider`（`UVPP_HAS_DNS`）；`Refresh` 校验空列表/空字段/重复 id/节点上限，失败保留旧快照并计数，
+    未变化不升版本，变化通知 observer，预取消与 provider 取消正确传播。
+  - `Tap`（`UVPP_TAP`，`UVPP_HAS_TAP`）：`tap::Tap` 装饰任意 `Stream`，默认关闭纯透传；支持确定性采样
+    `sample_every`、总字节预算截断并标 `truncated`、按 `ConnectionTag` 过滤，事件携带方向/序号/时间戳/连接上下文，
+    读写/取消/关闭/背压结果原样透传。
+  - `Channel`（`UVPP_SIGNAL_CHANNEL`，`UVPP_HAS_SIGNAL_CHANNEL`）：`channel::Channel` 统一可靠流/数据报/复用三类
+    通道；`StreamChannel` 做 4 字节大端长度前缀分帧（超限 `UV_EMSGSIZE`、畸形计入 `protocol_errors`）；
+    `DatagramChannel` 基于 `Udp` + 有界入站队列（队满/超长丢弃计数），关闭后发送 `UV_EPIPE`、接收 `UV_EOF`。
+  - `rpc::`（`UVPP_RPC`，`UVPP_HAS_RPC`）：24 字节大端帧头 + 请求/响应/通知/取消四类帧；`Client::Call` 协程化
+    请求-响应，支持超时与外部取消并发送取消帧；`Server::On`/`OnNotify` 注册协程处理器，并发上限、坏帧/重复 id
+    计数、取消转发到派生取消源；可直接跑在 TCP `Stream` 或 P2P `Mux` 流上。
+- 聚合头 `include/uvpp/uvpp.h`、`transport.h` 条件接入；关闭开关时对应源码/PUBLIC 宏/测试对象不启用，
+  不增加目标文件与外部依赖。
+- **验收（已完成）**：新增 `tests/unit/transport/plugins_test.cc` 9 个用例（Discovery 刷新版本/校验/observer/取消与
+  DNS，Tap 透传/采样/预算/过滤/错误，Channel 流分帧与复用、UDP 收发/丢弃/关闭，RPC 帧编解码与坏帧拒绝、TCP
+  一元/通知/并发/未知方法、TCP 超时与显式取消传播、P2P mux 流回显与取消传播）；插件全开构型全量
+  **764 tests, 0 failed**（98 组）；默认构型（插件全 OFF）**755 tests, 0 failed**（97 组）。
 
 ### v3.74 — 跨场景观测、文档与加固收口
 
@@ -243,6 +258,13 @@
   `deploy`/`probe` 示例覆盖三场景；更新 `README.md`/`DESIGN.md`/`THIRD_PARTY_NOTICES.md`。
 - 全构型矩阵回归：默认、`UVPP_DEPS_SHARED=ON`、`UVPP_BUILD_SHARED=ON`、QUIC、TLS、Zlib、全 OFF；
   Linux/Android/macOS（基础库）/Windows 编译检查。
+
+### 后续专项规划（独立文档、分波推进）
+
+- 协程基础设施对标 Go（启动/select/context/channel/同步原语/定时器/组合器）：`docs/PLAN-GO-COROUTINE-PARITY.md`。
+- 对外接口完全协程化、风格统一、命名对齐：`docs/PLAN-API-CONVERGENCE.md`。
+- 其余已登记专项：`PLAN-PROJECT-LAYOUT.md`、`PLAN-METADATA-STORE.md`、`PLAN-DEPENDENCY-ABSTRACTION.md`、
+  `PLAN-DISK-CACHE-GC.md`、`PLAN-RESOURCE-QUERY.md`、`PLAN-DOWNLOAD-SCHEDULER.md`。
 
 ---
 
@@ -258,7 +280,7 @@
 | `UVPP_ACCESS_POLICY` | OFF | 接入限流/ACL/配额 | 现有 `throttle` |
 | `UVPP_DTLS` | OFF | P2P DTLS/PSK 可选插件 | OpenSSL（可选） |
 | `UVPP_TRANSFER_RANGE` | ON | 通用分片/范围请求抽象 | 无新增（复用 `piece`） |
-| `UVPP_DISCOVERY` / `UVPP_TAP` / `UVPP_RPC` | OFF | P2 插件 | 无新增 |
+| `UVPP_DISCOVERY` / `UVPP_TAP` / `UVPP_SIGNAL_CHANNEL` / `UVPP_RPC` | OFF | P2 插件（节点发现 / 流量镜像 / 信令通道 / 最小 RPC） | 无新增 |
 
 > 轻量构型示例：`-DUVPP_TRANSPORT_MANAGER=OFF -DUVPP_TRANSPORT_NEGOTIATE=OFF -DUVPP_ICE_TRICKLE=OFF -DUVPP_TRANSFER_RANGE=OFF`
 > 只保留 TCP/UDP/Pipe + `Stream` + 现有基础工具。

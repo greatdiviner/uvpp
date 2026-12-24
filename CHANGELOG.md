@@ -1,3 +1,33 @@
+## 3.73.0
+
+### P2 插件化外围能力（Discovery / Tap / Channel / RPC，默认全部关闭）
+
+- 新增 `include/uvpp/discovery.h` + `src/discovery.cc`（`UVPP_DISCOVERY`，PUBLIC 宏 `UVPP_HAS_DISCOVERY`）：
+  `transport::DiscoveryNode` / `DiscoverySnapshot` / `DiscoveryOptions` / `DiscoveryStats`；`NodeProvider` 抽象与
+  `StaticNodeProvider` / `CallbackNodeProvider` / 可选 `DnsNodeProvider`（复用 Resolver+DnsCache）；`Discovery::Refresh`
+  校验节点数量、空列表、空 id/address、重复 id，失败保留旧快照并计数，未变化不升 version，变化发布不可变快照并
+  通知 observer，取消在预取消与 provider 取消两条路径均正确返回取消码。
+- 新增 `include/uvpp/tap.h` + `src/tap.cc`（`UVPP_TAP`，`UVPP_HAS_TAP`）：`tap::Tap` 作为 `Stream` 装饰器包装任意
+  统一流，默认纯透传；按 `sample_every` 确定性采样、按总捕获字节预算截断并标 `truncated`、可按 `ConnectionTag`
+  过滤，Sink 回调收到 `Direction`/序号/时间戳/连接上下文；读写结果、取消与关闭语义原样透传。
+- 新增 `include/uvpp/signal_channel.h` + `src/signal_channel.cc`（`UVPP_SIGNAL_CHANNEL`，`UVPP_HAS_SIGNAL_CHANNEL`）：
+  统一 `channel::Channel` 抽象（可靠流/数据报/复用）与统计；`StreamChannel` 在任意 `Stream` 上做 4 字节大端长度
+  前缀分帧（支持 reliable/multiplexed，超限 `UV_EMSGSIZE`，畸形/超限计入 `protocol_errors`）；`DatagramChannel`
+  封装 `Udp` 收发，内部有界队列吸收入站突发并丢弃计数，超长 `UV_EMSGSIZE`，关闭后发送 `UV_EPIPE`/接收 `UV_EOF`。
+- 新增 `include/uvpp/rpc.h` + `src/rpc.cc`（`UVPP_RPC`，`UVPP_HAS_RPC`）：`rpc::` 最小 RPC 原语，24 字节大端帧头
+  （magic `UVR1`、类型、id、method_len、payload_len），请求/响应/通知/取消四类帧与编解码校验；`Client::Call`
+  协程化请求-响应，支持 `timeout` 与外部 `CancelToken`，超时/取消会立即结束本地等待并尽力发送取消帧；后台
+  reader 在 EOF/错误时唤醒全部挂起请求；`Server::On`/`OnNotify` 注册协程处理器，并发请求上限保护、重复 id
+  与坏帧计数、取消帧转发到对应请求的派生取消源，处理器不感知传输层；RPC 可直接运行在 TCP 或 P2P `Mux` 流上。
+- 四个插件独立编译开关均默认 OFF；关闭时对应源码与 PUBLIC 宏不启用，聚合头 `include/uvpp/uvpp.h` 与
+  `include/uvpp/transport.h` 条件包含，轻量构型不增加目标文件与外部依赖。
+- 测试：新增 `tests/unit/transport/plugins_test.cc`（9 个用例：Discovery 刷新/版本/校验/observer/取消与 DNS provider，
+  Tap 透传/采样/预算/过滤/错误，Channel 流分帧与复用、UDP 数据报收发/丢弃/关闭，RPC 帧编解码与畸形拒绝、
+  TCP 一元/通知/并发/未知方法、TCP 超时与显式取消传播到慢处理器、P2P mux 流回显与取消传播）；插件全开构型
+  全量 **764 tests, 0 failed**（98 组）；默认构型（插件全 OFF）**755 tests, 0 failed**（97 组）。
+- 规划：新增 `docs/PLAN-GO-COROUTINE-PARITY.md`（协程基础设施对标 Go）与 `docs/PLAN-API-CONVERGENCE.md`
+  （对外接口完全协程化、风格统一、命名对齐），并登记到 `docs/PLAN-UNIFIED-TRANSPORT.md` 后续专项索引。
+
 ## 3.72.0
 
 ### P1 通用分片传输与完整性钩子（Range / PieceSource / PieceFetcher）

@@ -56,6 +56,10 @@
 #include <uvpp/metric_sink.h>
 #include <uvpp/transport.h>
 #include <uvpp/transfer.h>
+#include <uvpp/discovery.h>
+#include <uvpp/tap.h>
+#include <uvpp/signal_channel.h>
+#include <uvpp/rpc.h>
 #include <uvpp/transport/context.h>
 #include <uvpp/transport/address.h>
 #include <uvpp/transport/kind.h>

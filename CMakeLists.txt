@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 3.72.0
+  VERSION 3.73.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -144,6 +144,14 @@ option(UVPP_TRANSPORT_POLICY
   "Build transport access/QoS/budget/security policy helpers (v3.71)" ON)
 option(UVPP_TRANSFER_RANGE
   "Build generic transfer Range/PieceSource/PieceFetcher helpers (v3.72)" ON)
+option(UVPP_DISCOVERY
+  "Build generic node Discovery abstraction and providers (v3.73, plugin)" OFF)
+option(UVPP_TAP
+  "Build Tap traffic mirroring Stream decorator (v3.73, plugin)" OFF)
+option(UVPP_SIGNAL_CHANNEL
+  "Build Channel signaling abstraction over stream/datagram (v3.73, plugin)" OFF)
+option(UVPP_RPC
+  "Build minimal rpc Client/Server over unified Stream (v3.73, plugin)" OFF)
 option(UVPP_TRANSPORT_MANAGER
   "Build the unified transport Node and ConnectionManager (uvpp::transport)" ON)
 option(UVPP_METRICS
@@ -470,6 +478,35 @@ if(UVPP_TRANSFER_RANGE)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSFER_RANGE=0)
 endif()
+
+if(UVPP_DISCOVERY)
+  target_sources(uvpp PRIVATE src/discovery.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_DISCOVERY=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_DISCOVERY=0)
+endif()
+
+if(UVPP_TAP)
+  target_sources(uvpp PRIVATE src/tap.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_TAP=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_TAP=0)
+endif()
+
+if(UVPP_SIGNAL_CHANNEL)
+  target_sources(uvpp PRIVATE src/signal_channel.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_SIGNAL_CHANNEL=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_SIGNAL_CHANNEL=0)
+endif()
+
+if(UVPP_RPC)
+  target_sources(uvpp PRIVATE src/rpc.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_RPC=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_RPC=0)
+endif()
+
 
 if(UVPP_FEC)
   target_sources(uvpp PRIVATE src/fec.cc)
@@ -913,6 +950,11 @@ if(UVPP_BUILD_TESTS)
     tests/test_signaling_router.cc
     tests/test_p2p.cc
     tests/test_signaling_reachability.cc)
+  # v3.73 opt-in plugins: only compile the plugin test object when at least one
+  # plugin switch is ON; all-OFF builds must not get an empty extra object.
+  if(UVPP_DISCOVERY OR UVPP_TAP OR UVPP_SIGNAL_CHANNEL OR UVPP_RPC)
+    target_sources(uvpp_tests PRIVATE tests/unit/transport/plugins_test.cc)
+  endif()
   # Ticket 签名是 HMAC-SHA256（OpenSSL）。没有 crypto 的构型里 `HmacTicketSigner`
   # 根本不存在（而不是退化成一个假签名器），所以这几组用例在该构型下不编译 ——
   # 少了它们，也不会有"用一个 stub 测出来的通过"。
