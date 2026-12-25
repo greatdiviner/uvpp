@@ -12,12 +12,12 @@
 /// `BudgetPolicy` adds a minimal per-`ConnectionTag` token-bucket budget so a
 /// tag can be shaped independently (for example background P2P uploads vs
 /// server-to-server sync) without pulling in a full scheduler.
-#include <uvpp/buffer.h>
-#include <uvpp/clock.h>
-#include <uvpp/export.h>
-#include <uvpp/rate_limit.h>
-#include <uvpp/result.h>
-#include <uvpp/throttle.h>
+#include <uvpp/core/buffer.h>
+#include <uvpp/core/clock.h>
+#include <uvpp/core/export.h>
+#include <uvpp/resilience/rate_limit.h>
+#include <uvpp/core/result.h>
+#include <uvpp/resilience/throttle.h>
 #include <uvpp/transport/context.h>
 
 #include <array>

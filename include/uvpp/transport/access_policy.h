@@ -16,10 +16,10 @@
 ///   * per-IP / global rate exceeded  -> `UV_EAGAIN`
 /// Default options allow everything; `StrictClient()` and `ServerToServer()`
 /// provide ready-made profiles for the two sides of the unified transport.
-#include <uvpp/clock.h>
-#include <uvpp/export.h>
-#include <uvpp/rate_limit.h>
-#include <uvpp/result.h>
+#include <uvpp/core/clock.h>
+#include <uvpp/core/export.h>
+#include <uvpp/resilience/rate_limit.h>
+#include <uvpp/core/result.h>
 #include <uvpp/transport/address.h>
 #include <uvpp/transport/context.h>
 

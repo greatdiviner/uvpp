@@ -4,7 +4,7 @@
 
 #include <uvpp/transport/metrics.h>
 
-#include <uvpp/metrics.h>
+#include <uvpp/observability/metrics.h>
 
 #include <algorithm>
 #include <atomic>

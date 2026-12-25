@@ -25,7 +25,7 @@
 /// 命中率 = hits / (hits + misses)；`Find` 未命中才 `Put`，与真实用法一致
 /// （先查、未命中再回源并写入）。
 
-#include <uvpp/cache.h>
+#include <uvpp/core/cache.h>
 
 #include <cmath>
 #include <cstdint>

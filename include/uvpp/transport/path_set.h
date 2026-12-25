@@ -14,12 +14,12 @@
 /// fails. `PathStream` is the upper-layer-facing `Stream`: it hides the switch
 /// and retries an interrupted read/write on the new active stream without
 /// replaying bytes that were already delivered.
-#include <uvpp/cancel.h>
-#include <uvpp/endpoint.h>
-#include <uvpp/export.h>
-#include <uvpp/result.h>
-#include <uvpp/stream.h>
-#include <uvpp/task.h>
+#include <uvpp/core/cancel.h>
+#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/export.h>
+#include <uvpp/core/result.h>
+#include <uvpp/core/stream.h>
+#include <uvpp/core/task.h>
 #include <uvpp/transport/kind.h>
 
 #include <chrono>

@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <uvpp/export.h>
+#include <uvpp/core/export.h>
 
 #include <cstdint>
 

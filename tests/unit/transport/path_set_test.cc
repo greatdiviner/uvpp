@@ -10,11 +10,11 @@
 #include <thread>
 #include <vector>
 
-#include <uvpp/mock_stream.h>
+#include <uvpp/core/mock_stream.h>
 #include <uvpp/uvpp.h>
 
-#include "../../test_framework.h"
-#include "../../test_support.h"
+#include "test_framework.h"
+#include "test_support.h"
 
 #if defined(UVPP_HAS_TRANSPORT_MULTIPATH) && UVPP_HAS_TRANSPORT_MULTIPATH
 

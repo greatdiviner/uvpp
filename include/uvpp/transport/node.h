@@ -10,13 +10,13 @@
 /// One Node can simultaneously accept inbound streams, dial outbound routes and
 /// adopt P2P candidate streams, all managed by a shared `ConnectionManager`.
 /// Protocol stacks are reused as-is (`StreamServer`, `Router`, `Stream`).
-#include <uvpp/export.h>
-#include <uvpp/stream.h>
-#include <uvpp/stream_server.h>
-#include <uvpp/task.h>
+#include <uvpp/core/export.h>
+#include <uvpp/core/stream.h>
+#include <uvpp/transport/stream_server.h>
+#include <uvpp/core/task.h>
 #include <uvpp/transport/context.h>
 #include <uvpp/transport/manager.h>
-#include <uvpp/transport_router.h>
+#include <uvpp/transport/transport_router.h>
 #if defined(UVPP_HAS_TRANSPORT_POLICY) && UVPP_HAS_TRANSPORT_POLICY
 #include <uvpp/transport/access_policy.h>
 #endif

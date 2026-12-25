@@ -10,13 +10,13 @@
 /// Both adapters implement the same byte-stream contract as TCP/KCP/QUIC
 /// (`Read`/`WriteV`/`WriteShared`/`Drain`/`Shutdown`/`WaitClosed`/`Close` and
 /// cancellation), so protocol code can switch transport with no changes.
-#include <uvpp/export.h>
-#include <uvpp/p2p_mux.h>
-#include <uvpp/stream.h>
-#include <uvpp/task.h>
+#include <uvpp/core/export.h>
+#include <uvpp/p2p/p2p_mux.h>
+#include <uvpp/core/stream.h>
+#include <uvpp/core/task.h>
 
 #if defined(UVPP_HAS_HTTP) && UVPP_HAS_HTTP
-#include <uvpp/websocket.h>
+#include <uvpp/web/websocket.h>
 #endif
 
 #include <cstddef>

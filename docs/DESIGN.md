@@ -5267,6 +5267,21 @@ C/C++ 可用性不变。CMake 不再解析或比对 `UVPP_VERSION_STRING`，只�
 `UVPP_VERSION_STRING == to_string(MAJOR)+"."+to_string(MINOR)+"."+to_string(PATCH)` 的
 断言直接覆盖该推导。版本升至 `4.19.1`。
 
+### 17.93 按模块划分目录与无旧路径兼容迁移（v5.0.0）
+
+v5.0.0 把平铺的公共头、实现、测试与示例按十个功能模块重组：`core / platform /
+transport / web / p2p / signaling / pcdn / resilience / observability / rpc`。139 个模块头（含 8 个模块 detail 头）
+迁到 `include/uvpp/<module>/`（`uvpp.h` 与 `version.h` 仍在根目录），122 个实现文件按同名目录
+迁到 `src/<module>/`（内部头在 `src/<module>/detail/`，`src/transfer/` 并入
+`src/pcdn/transfer/`），测试迁到 `tests/unit/<module>/` 与 `tests/integration/`，夹具在
+`tests/support/`，54 个示例迁到 `examples/<module>/`。按用户要求不保留旧 include 路径转发头：
+所有代码与 consumer 直接使用新的 `<uvpp/<module>/...>` 路径，旧到新映射由
+`docs/LAYOUT-MAP.md` 给出，`scripts/ci/check_layers.py` 强制检查头文件归属、根目录仅允许
+`uvpp.h`/`version.h`、include 路径存在以及不新增跨模块依赖（迁移前已存在的 42 条跨层边
+记录为基线）。`CMakeLists.txt` 的源/测试/示例清单同步改为模块路径；`tests/package-consumer`
+升级为 `find_package(uvpp 5.0 REQUIRED)`；版本升至 `5.0.0`。公共符号、`uvpp::` 命名空间、
+CMake 选项与协议线格式不变，但 include 路径变更是 BREAKING。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

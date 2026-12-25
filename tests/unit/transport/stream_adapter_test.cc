@@ -10,12 +10,12 @@
 #include <string_view>
 #include <vector>
 
-#include <uvpp/mock_stream.h>
-#include <uvpp/p2p_mux.h>
+#include <uvpp/core/mock_stream.h>
+#include <uvpp/p2p/p2p_mux.h>
 #include <uvpp/uvpp.h>
 
-#include "../../test_framework.h"
-#include "../../test_support.h"
+#include "test_framework.h"
+#include "test_support.h"
 
 #if defined(UVPP_HAS_TRANSPORT_ADAPTERS) && UVPP_HAS_TRANSPORT_ADAPTERS
 

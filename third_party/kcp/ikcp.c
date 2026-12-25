@@ -19,7 +19,7 @@
 //
 //=====================================================================
 #include "ikcp.h"
-#include <uvpp/detail/endian.h> /* uvpp patch 0001 */
+#include <uvpp/core/detail/endian.h> /* uvpp patch 0001 */
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -81,7 +81,7 @@ static inline const char *ikcp_decode8u(const char *p, unsigned char *c)
  * `IWORDS_BIG_ENDIAN || IWORDS_MUST_ALIGN`. The cast form is undefined behaviour
  * on misaligned storage (and the macro that is supposed to guard it is a
  * compile-time guess about the CPU, not about the pointer). uvpp's
- * <uvpp/detail/endian.h> is memcpy-based, always explicit little-endian, and is
+ * <uvpp/core/detail/endian.h> is memcpy-based, always explicit little-endian, and is
  * the single place the KCP header layout is written down. The wire format is
  * unchanged: same 24-byte header, same field order, still interoperates with
  * stock ikcp and kcptun.

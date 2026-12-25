@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <iostream>
 
-#include <uvpp/metrics.h>
+#include <uvpp/observability/metrics.h>
 
 int main() {
   uvpp::metrics::Registry registry;

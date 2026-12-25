@@ -1,0 +1,1024 @@
+// uvpp - a small RAII / smart-pointer C++ wrapper around libuv.
+//
+// SPDX-License-Identifier: MIT
+
+#include <uvpp/web/websocket.h>
+
+#include "../core/detail/sha1_internal.h"
+
+#include <uv.h>
+
+#include <algorithm>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#if defined(UVPP_HAS_ZLIB)
+#include <zlib.h>
+#endif
+
+namespace uvpp {
+
+namespace ws {
+
+namespace {
+
+const char kBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+std::string Base64Encode(const unsigned char* data, std::size_t size) {
+  std::string out;
+  out.reserve(((size + 2) / 3) * 4);
+  std::size_t i = 0;
+  while (i + 2 < size) {
+    const std::uint32_t triple = (static_cast<std::uint32_t>(data[i]) << 16) |
+                                 (static_cast<std::uint32_t>(data[i + 1]) << 8) |
+                                 static_cast<std::uint32_t>(data[i + 2]);
+    out.push_back(kBase64[(triple >> 18) & 0x3f]);
+    out.push_back(kBase64[(triple >> 12) & 0x3f]);
+    out.push_back(kBase64[(triple >> 6) & 0x3f]);
+    out.push_back(kBase64[triple & 0x3f]);
+    i += 3;
+  }
+  if (i + 1 == size) {
+    const std::uint32_t triple = static_cast<std::uint32_t>(data[i]) << 16;
+    out.push_back(kBase64[(triple >> 18) & 0x3f]);
+    out.push_back(kBase64[(triple >> 12) & 0x3f]);
+    out += "==";
+  } else if (i + 2 == size) {
+    const std::uint32_t triple = (static_cast<std::uint32_t>(data[i]) << 16) |
+                                 (static_cast<std::uint32_t>(data[i + 1]) << 8);
+    out.push_back(kBase64[(triple >> 18) & 0x3f]);
+    out.push_back(kBase64[(triple >> 12) & 0x3f]);
+    out.push_back(kBase64[(triple >> 6) & 0x3f]);
+    out.push_back('=');
+  }
+  return out;
+}
+
+int Base64Decode(std::string_view text, std::string* out) {
+  if (text.size() % 4 != 0) return UV_EINVAL;
+  out->clear();
+  out->reserve(text.size() / 4 * 3);
+  auto value_of = [](char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+  };
+  for (std::size_t i = 0; i < text.size(); i += 4) {
+    int quad[4];
+    int padding = 0;
+    for (int j = 0; j < 4; ++j) {
+      const char c = text[i + static_cast<std::size_t>(j)];
+      if (c == '=') {
+        quad[j] = 0;
+        ++padding;
+        if (i + 4 != text.size()) return UV_EINVAL;
+      } else {
+        quad[j] = value_of(c);
+        if (quad[j] < 0 || padding != 0) return UV_EINVAL;
+      }
+    }
+    const std::uint32_t triple = (static_cast<std::uint32_t>(quad[0]) << 18) |
+                                 (static_cast<std::uint32_t>(quad[1]) << 12) |
+                                 (static_cast<std::uint32_t>(quad[2]) << 6) |
+                                 static_cast<std::uint32_t>(quad[3]);
+    out->push_back(static_cast<char>((triple >> 16) & 0xff));
+    if (padding < 2) out->push_back(static_cast<char>((triple >> 8) & 0xff));
+    if (padding < 1) out->push_back(static_cast<char>(triple & 0xff));
+  }
+  return 0;
+}
+
+/// Masking keys must not be guessable across messages (RFC 6455 §5.3); a
+/// per-process seeded xorshift is enough for a key that even a passive observer
+/// only sees the effect of.
+std::uint64_t NextRandom() {
+  static std::uint64_t state = 0;
+  if (state == 0) {
+    state = static_cast<std::uint64_t>(uv_hrtime()) ^ 0x9E3779B97F4A7C15ull;
+    state ^= reinterpret_cast<std::uintptr_t>(&state);
+    if (state == 0) state = 0x123456789ABCDEFull;
+  }
+  state ^= state << 13;
+  state ^= state >> 7;
+  state ^= state << 17;
+  return state;
+}
+
+void FillRandom(unsigned char* out, std::size_t size) {
+  for (std::size_t i = 0; i < size; ++i) {
+    if (i % 8 == 0) {
+      const std::uint64_t value = NextRandom();
+      for (std::size_t j = 0; j < 8 && i + j < size; ++j) {
+        out[i + j] = static_cast<unsigned char>((value >> (j * 8)) & 0xff);
+      }
+    }
+  }
+}
+
+/// Strict UTF-8 (RFC 3629): no overlongs, no surrogates, nothing past U+10FFFF.
+bool ValidUtf8(std::string_view text) {
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const auto byte = static_cast<unsigned char>(text[i]);
+    if (byte < 0x80) {
+      ++i;
+      continue;
+    }
+    std::size_t extra = 0;
+    std::uint32_t code = 0;
+    if ((byte & 0xE0) == 0xC0) {
+      extra = 1;
+      code = byte & 0x1F;
+    } else if ((byte & 0xF0) == 0xE0) {
+      extra = 2;
+      code = byte & 0x0F;
+    } else if ((byte & 0xF8) == 0xF0) {
+      extra = 3;
+      code = byte & 0x07;
+    } else {
+      return false;
+    }
+    if (i + extra >= text.size()) return false;
+    for (std::size_t j = 1; j <= extra; ++j) {
+      const auto next = static_cast<unsigned char>(text[i + j]);
+      if ((next & 0xC0) != 0x80) return false;
+      code = (code << 6) | (next & 0x3F);
+    }
+    if (extra == 1 && code < 0x80) return false;
+    if (extra == 2 && code < 0x800) return false;
+    if (extra == 3 && code < 0x10000) return false;
+    if (code >= 0xD800 && code <= 0xDFFF) return false;
+    if (code > 0x10FFFF) return false;
+    i += extra + 1;
+  }
+  return true;
+}
+
+bool ValidCloseCode(std::uint16_t code) {
+  if (code >= 3000 && code <= 4999) return true;
+  switch (code) {
+    case 1000:
+    case 1001:
+    case 1002:
+    case 1003:
+    case 1007:
+    case 1008:
+    case 1009:
+    case 1010:
+    case 1011:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void AppendBE16(std::string* out, std::uint64_t value) {
+  out->push_back(static_cast<char>((value >> 8) & 0xff));
+  out->push_back(static_cast<char>(value & 0xff));
+}
+
+void AppendBE64(std::string* out, std::uint64_t value) {
+  for (int shift = 56; shift >= 0; shift -= 8) {
+    out->push_back(static_cast<char>((value >> shift) & 0xff));
+  }
+}
+
+std::uint64_t ReadBE(const unsigned char* data, std::size_t size) {
+  std::uint64_t value = 0;
+  for (std::size_t i = 0; i < size; ++i) value = (value << 8) | data[i];
+  return value;
+}
+
+}  // namespace
+
+const char* OpcodeName(Opcode opcode) {
+  switch (opcode) {
+    case Opcode::kContinuation: return "continuation";
+    case Opcode::kText: return "text";
+    case Opcode::kBinary: return "binary";
+    case Opcode::kClose: return "close";
+    case Opcode::kPing: return "ping";
+    case Opcode::kPong: return "pong";
+  }
+  return "unknown";
+}
+
+bool IsControl(Opcode opcode) {
+  const auto value = static_cast<std::uint8_t>(opcode);
+  return value >= 0x8;
+}
+
+std::string AcceptKey(std::string_view client_key) {
+  static const char kMagic[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  ::uvpp::detail::Sha1 sha;
+  sha.Update(reinterpret_cast<const unsigned char*>(client_key.data()), client_key.size());
+  sha.Update(reinterpret_cast<const unsigned char*>(kMagic), sizeof kMagic - 1);
+  unsigned char digest[20];
+  sha.Final(digest);
+  return Base64Encode(digest, 20);
+}
+
+bool ValidateClientKey(std::string_view key) {
+  std::string decoded;
+  if (Base64Decode(key, &decoded) != 0) return false;
+  return decoded.size() == 16;
+}
+
+// ---------------------------------------------------------------------------
+// Connection
+// ---------------------------------------------------------------------------
+
+
+// --- permessage-deflate (RFC 7692) ------------------------------------------
+//
+// One direction of the extension. A fresh context per message is the default
+// (what browsers do); a kept context is only allowed when the peer negotiated it,
+// and it is what `no_context_takeover = false` buys. Both modes share the code:
+// "fresh" is just a reset before every message.
+namespace {
+
+#if defined(UVPP_HAS_ZLIB)
+
+/// Raw deflate/inflate (RFC 1951 - the 4-byte sync tail is what makes it a
+/// message boundary, not a stream header).
+class DeflateCodec {
+ public:
+  DeflateCodec() = default;
+  DeflateCodec(const DeflateCodec&) = delete;
+  DeflateCodec& operator=(const DeflateCodec&) = delete;
+
+  ~DeflateCodec() { Close(); }
+
+  bool Ready() const noexcept { return ready_; }
+
+  void Close() noexcept {
+    if (!ready_) return;
+    if (compress_) {
+      deflateEnd(&stream_);
+    } else {
+      inflateEnd(&stream_);
+    }
+    ready_ = false;
+  }
+
+  bool Start(bool compress, int level, int window_bits) {
+    Close();
+    std::memset(&stream_, 0, sizeof(stream_));
+    compress_ = compress;
+    const int window = window_bits < 8 ? 8 : (window_bits > 15 ? 15 : window_bits);
+    const int rc = compress
+                       ? deflateInit2(&stream_, level, Z_DEFLATED, -window, 8, Z_DEFAULT_STRATEGY)
+                       : inflateInit2(&stream_, -window);
+    if (rc != Z_OK) return false;
+    ready_ = true;
+    return true;
+  }
+
+  /// Compresses one message and drops the `00 00 FF FF` sync tail, which
+  /// permessage-deflate carries out of band.
+  Result<std::string> Compress(std::string_view input) {
+    if (!ready_ || !compress_) return Error(UV_EINVAL);
+    stream_.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
+    stream_.avail_in = static_cast<uInt>(input.size());
+    std::string out;
+    out.resize(std::max<std::size_t>(64, input.size() / 2 + 64));
+    std::size_t produced = 0;
+    for (;;) {
+      stream_.next_out = reinterpret_cast<Bytef*>(out.data()) + produced;
+      stream_.avail_out = static_cast<uInt>(out.size() - produced);
+      const int rc = deflate(&stream_, Z_SYNC_FLUSH);
+      produced = out.size() - stream_.avail_out;
+      if (rc != Z_OK && rc != Z_BUF_ERROR) return Error(UV_EIO);
+      if (stream_.avail_out != 0) break;  // the flush fit: done
+      out.resize(out.size() * 2);
+    }
+    out.resize(produced);
+    if (out.size() >= 4 &&
+        std::memcmp(out.data() + out.size() - 4, "\x00\x00\xff\xff", 4) == 0) {
+      out.resize(out.size() - 4);
+    }
+    return out;
+  }
+
+  /// Inflates one message, bounded by |max_output| (the decompression-bomb guard
+  /// has to be here: the wire size says nothing about the decoded size).
+  Result<std::string> Decompress(std::string_view input, std::size_t max_output) {
+    if (!ready_ || compress_) return Error(UV_EINVAL);
+    std::string fed(input);
+    fed.append("\x00\x00\xff\xff", 4);  // restore the tail the wire format strips
+    stream_.next_in = reinterpret_cast<Bytef*>(fed.data());
+    stream_.avail_in = static_cast<uInt>(fed.size());
+    const std::size_t ceiling = max_output > (1u << 30) ? max_output : max_output + 1;
+    std::string out;
+    out.resize(std::max<std::size_t>(256, std::min<std::size_t>(ceiling, input.size() * 4 + 64)));
+    std::size_t produced = 0;
+    for (;;) {
+      stream_.next_out = reinterpret_cast<Bytef*>(out.data()) + produced;
+      stream_.avail_out = static_cast<uInt>(out.size() - produced);
+      const int rc = inflate(&stream_, Z_NO_FLUSH);
+      produced = out.size() - stream_.avail_out;
+      if (produced > max_output) return Error(UV_EMSGSIZE);
+      if (rc == Z_STREAM_END) break;
+      if (rc != Z_OK && rc != Z_BUF_ERROR) return Error(UV_EIO);
+      if (stream_.avail_out != 0 && stream_.avail_in == 0) break;  // drained
+      if (produced >= out.size()) {
+        if (out.size() >= ceiling) return Error(UV_EMSGSIZE);
+        out.resize(std::min(ceiling, out.size() * 2));
+      } else if (rc == Z_BUF_ERROR) {
+        return Error(UV_EIO);  // no input, no output, nowhere to go
+      }
+    }
+    out.resize(produced);
+    return out;
+  }
+
+ private:
+  z_stream stream_{};
+  bool ready_ = false;
+  bool compress_ = false;
+};
+
+#else
+
+/// Without zlib the extension simply cannot be negotiated; the stubs keep the
+/// call sites unconditional.
+class DeflateCodec {
+ public:
+  bool Ready() const noexcept { return false; }
+  void Close() noexcept {}
+  bool Start(bool, int, int) { return false; }
+  Result<std::string> Compress(std::string_view) { return Error(UV_ENOTSUP); }
+  Result<std::string> Decompress(std::string_view, std::size_t) { return Error(UV_ENOTSUP); }
+};
+
+#endif  // UVPP_HAS_ZLIB
+
+/// The one extension token this layer knows.
+bool IsPerMessageDeflate(std::string_view entry) {
+  const std::string_view token = http::Trim(entry.substr(0, entry.find(';')));
+  return http::IEquals(token, "permessage-deflate");
+}
+
+/// True when |extension| (an `Sec-WebSocket-Extensions` value, possibly a list)
+/// carries a `permessage-deflate` entry whose `server_max_window_bits`, if any, we
+/// can honour. We only do 15-bit windows, so anything else is declined rather than
+/// silently ignored - a peer that asked for a smaller window and got 15 would be
+/// entitled to drop the connection.
+bool OffersPerMessageDeflate(std::string_view extension, bool* peer_server_no_takeover,
+                            bool* peer_client_no_takeover) {
+  std::string_view rest = extension;
+  while (!rest.empty()) {
+    const std::size_t comma = rest.find(',');
+    const std::string_view entry = rest.substr(0, comma);
+    rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+    if (!IsPerMessageDeflate(entry)) continue;
+    bool ok = true;
+    std::string_view params = entry.substr(entry.find(';') == std::string_view::npos
+                                               ? entry.size()
+                                               : entry.find(';') + 1);
+    while (!params.empty()) {
+      const std::size_t semi = params.find(';');
+      const std::string_view param = http::Trim(params.substr(0, semi));
+      params = semi == std::string_view::npos ? std::string_view{} : params.substr(semi + 1);
+      if (param.empty()) continue;
+      const std::size_t equals = param.find('=');
+      const std::string_view name = http::Trim(param.substr(0, equals));
+      const std::string_view value =
+          equals == std::string_view::npos ? std::string_view{} : http::Trim(param.substr(equals + 1));
+      if (http::IEquals(name, "server_max_window_bits") ||
+          http::IEquals(name, "client_max_window_bits")) {
+        // An empty value is the client saying "pick one"; we pick 15.
+        if (!value.empty() && value != "15") ok = false;
+      } else if (http::IEquals(name, "server_no_context_takeover")) {
+        *peer_server_no_takeover = true;
+      } else if (http::IEquals(name, "client_no_context_takeover")) {
+        *peer_client_no_takeover = true;
+      }
+      // Unknown parameters are ignored, as RFC 7692 requires.
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+/// `permessage-deflate; server_no_context_takeover; client_no_context_takeover`.
+std::string DeflateExtensionHeader(bool no_context_takeover) {
+  std::string value = "permessage-deflate";
+  if (no_context_takeover) value += "; server_no_context_takeover; client_no_context_takeover";
+  return value;
+}
+
+}  // namespace
+
+struct Connection::Impl {
+  struct FrameHeader {
+    bool fin = true;
+    /// Reserved bits, raw (bit 2 is RSV1). Only permessage-deflate may use one.
+    unsigned char rsv = 0;
+    Opcode opcode = Opcode::kText;
+    std::uint64_t length = 0;
+    bool masked = false;
+    unsigned char mask[4] = {0, 0, 0, 0};
+  };
+
+  std::shared_ptr<Stream> stream;
+  bool is_client = false;
+  Options options;
+  std::string buffer;
+  bool closed = false;
+  bool close_sent = false;
+  std::uint16_t close_code = 0;
+  std::string close_reason;
+
+  // permessage-deflate state. `deflate` is true only when the handshake agreed.
+  bool deflate = false;
+  bool send_takeover = false;
+  bool recv_takeover = false;
+  DeflateCodec send_codec;
+  DeflateCodec recv_codec;
+  std::size_t deflate_min_bytes = 128;
+  int deflate_level = 6;
+
+  /// Compresses one outgoing message; on |out_compressed| == false the caller
+  /// sends the payload as-is, without RSV1.
+  Result<std::string> EncodeMessage(std::string_view payload, bool* out_compressed) {
+    *out_compressed = false;
+    if (!deflate || payload.size() < deflate_min_bytes) return std::string(payload);
+    if (!send_takeover || !send_codec.Ready()) {
+      if (!send_codec.Start(true, deflate_level, 15)) return Error(UV_ENOTSUP);
+    }
+    Result<std::string> encoded = send_codec.Compress(payload);
+    if (!encoded) return Error(encoded.error());
+    if (encoded->size() >= payload.size()) return std::string(payload);  // deflate lost
+    *out_compressed = true;
+    return encoded;
+  }
+
+  Result<std::string> DecodeMessage(std::string_view payload, std::size_t max_output) {
+    if (!recv_takeover || !recv_codec.Ready()) {
+      if (!recv_codec.Start(false, 0, 15)) return Error(UV_ENOTSUP);
+    }
+    return recv_codec.Decompress(payload, max_output);
+  }
+
+  Task<Result<bool>> Fill(CancelToken token) {
+    auto chunk = co_await stream->Read(std::move(token));
+    if (!chunk) {
+      if (chunk.error() == UV_EOF) co_return false;
+      co_return Error(chunk.error());
+    }
+    buffer.append(*chunk);
+    co_return true;
+  }
+
+  Task<Result<void>> ReadExact(std::size_t size, std::string* out, CancelToken token) {
+    while (buffer.size() < size) {
+      auto filled = co_await Fill(token);
+      if (!filled) co_return Error(filled.error());
+      if (!*filled) co_return Error(UV_EOF);
+    }
+    out->assign(buffer.data(), size);
+    buffer.erase(0, size);
+    co_return Result<void>();
+  }
+
+  Task<Result<FrameHeader>> ReadFrameHeader(CancelToken token) {
+    std::string raw;
+    auto two = co_await ReadExact(2, &raw, token);
+    if (!two) co_return Error(two.error());
+
+    const auto b0 = static_cast<unsigned char>(raw[0]);
+    const auto b1 = static_cast<unsigned char>(raw[1]);
+    FrameHeader header;
+    header.fin = (b0 & 0x80) != 0;
+    header.rsv = static_cast<unsigned char>((b0 & 0x70) >> 4);  // validated by ReadMessage
+    header.opcode = static_cast<Opcode>(b0 & 0x0f);
+    switch (header.opcode) {
+      case Opcode::kContinuation:
+      case Opcode::kText:
+      case Opcode::kBinary:
+      case Opcode::kClose:
+      case Opcode::kPing:
+      case Opcode::kPong:
+        break;
+      default:
+        co_return Error(UV_EPROTO);
+    }
+    header.masked = (b1 & 0x80) != 0;
+    if (header.masked == is_client) co_return Error(UV_EPROTO);  // wrong direction
+
+    const std::uint64_t short_length = b1 & 0x7f;
+    if (short_length == 126) {
+      auto extended = co_await ReadExact(2, &raw, token);
+      if (!extended) co_return Error(extended.error());
+      header.length = ReadBE(reinterpret_cast<const unsigned char*>(raw.data()), 2);
+      if (header.length < 126) co_return Error(UV_EPROTO);  // not minimal
+    } else if (short_length == 127) {
+      auto extended = co_await ReadExact(8, &raw, token);
+      if (!extended) co_return Error(extended.error());
+      const auto* bytes = reinterpret_cast<const unsigned char*>(raw.data());
+      if ((bytes[0] & 0x80) != 0) co_return Error(UV_EPROTO);  // top bit must be 0
+      header.length = ReadBE(bytes, 8);
+      if (header.length <= 0xffff) co_return Error(UV_EPROTO);
+    } else {
+      header.length = short_length;
+    }
+
+    if (IsControl(header.opcode)) {
+      if (!header.fin) co_return Error(UV_EPROTO);   // no fragmented control frames
+      if (header.length > 125) co_return Error(UV_EPROTO);
+    }
+
+    if (header.masked) {
+      auto key = co_await ReadExact(4, &raw, token);
+      if (!key) co_return Error(key.error());
+      std::memcpy(header.mask, raw.data(), 4);
+    }
+    co_return header;
+  }
+
+  Task<Result<void>> ReadPayload(const FrameHeader& header, std::string* out, CancelToken token) {
+    auto data = co_await ReadExact(static_cast<std::size_t>(header.length), out, token);
+    if (!data) co_return Error(data.error());
+    if (header.masked) {
+      for (std::size_t i = 0; i < out->size(); ++i) {
+        (*out)[i] = static_cast<char>(static_cast<unsigned char>((*out)[i]) ^
+                                      header.mask[i % 4]);
+      }
+    }
+    co_return Result<void>();
+  }
+
+  Task<Result<void>> WriteFrame(Opcode opcode, std::string_view payload, CancelToken token,
+                                bool rsv1 = false) {
+    if (close_sent && opcode != Opcode::kClose) co_return Error(UV_EPIPE);
+
+    std::string header;
+    header.reserve(14);
+    header.push_back(static_cast<char>(0x80 | (rsv1 ? 0x40 : 0x00) |
+                                       static_cast<std::uint8_t>(opcode)));
+    const bool mask = is_client;
+    const unsigned char mask_bit = mask ? 0x80 : 0x00;
+    if (payload.size() < 126) {
+      header.push_back(static_cast<char>(mask_bit | static_cast<unsigned char>(payload.size())));
+    } else if (payload.size() <= 0xffff) {
+      header.push_back(static_cast<char>(mask_bit | 126));
+      AppendBE16(&header, payload.size());
+    } else {
+      header.push_back(static_cast<char>(mask_bit | 127));
+      AppendBE64(&header, payload.size());
+    }
+
+    std::string masked;
+    if (mask) {
+      unsigned char key[4];
+      FillRandom(key, 4);
+      header.append(reinterpret_cast<const char*>(key), 4);
+      masked.assign(payload);
+      for (std::size_t i = 0; i < masked.size(); ++i) {
+        masked[i] = static_cast<char>(static_cast<unsigned char>(masked[i]) ^ key[i % 4]);
+      }
+    }
+
+    const std::string_view parts[2] = {header, mask ? std::string_view(masked) : payload};
+    auto written = co_await stream->WriteV(std::span<const std::string_view>(parts, 2), token);
+    if (!written) co_return Error(written.error());
+    co_return Result<void>();
+  }
+
+  /// Best effort: a close frame on a dying transport is not worth a failure.
+  Task<void> WriteCloseQuiet(std::uint16_t code, std::string_view reason) {
+    if (close_sent) co_return;
+    close_sent = true;
+    closed = true;
+    std::string payload;
+    if (code != 0) {
+      AppendBE16(&payload, code);
+      payload.append(reason);
+    }
+    auto ignored = co_await WriteFrame(Opcode::kClose, payload, {});
+    (void)ignored;
+    co_return;
+  }
+
+  /// Answers a protocol violation with a code-only close frame (no reason string:
+  /// the code is the contract, and the peer has no use for our wording) and then
+  /// reports the error.
+  Task<Result<Message>> Fail(int code, std::uint16_t close_code) {
+    co_await WriteCloseQuiet(close_code, {});
+    co_return Error(code);
+  }
+};
+
+Connection::Connection() : impl_(std::make_unique<Impl>()) {}
+Connection::~Connection() = default;
+
+bool DeflateAvailable() noexcept {
+#if defined(UVPP_HAS_ZLIB)
+  return true;
+#else
+  return false;
+#endif
+}
+
+std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, bool is_client,
+                                               Options options, std::string leftover, int* error) {
+  detail::WsNegotiated negotiated;
+  negotiated.deflate = options.deflate.enabled && DeflateAvailable();
+  negotiated.send_takeover = !options.deflate.no_context_takeover;
+  negotiated.recv_takeover = !options.deflate.no_context_takeover;
+  return Create(std::move(stream), is_client, std::move(options), std::move(leftover), negotiated,
+                error);
+}
+
+std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, bool is_client,
+                                               Options options, std::string leftover,
+                                               const detail::WsNegotiated& negotiated, int* error) {
+  if (stream == nullptr || options.max_message_bytes == 0) {
+    if (error != nullptr) *error = UV_EINVAL;
+    return nullptr;
+  }
+  auto connection = std::shared_ptr<Connection>(new Connection());
+  connection->impl_->stream = std::move(stream);
+  connection->impl_->is_client = is_client;
+  connection->impl_->deflate = negotiated.deflate;
+  connection->impl_->send_takeover = negotiated.send_takeover;
+  connection->impl_->recv_takeover = negotiated.recv_takeover;
+  connection->impl_->deflate_min_bytes = options.deflate.min_bytes;
+  const int level = options.deflate.level;
+  connection->impl_->deflate_level = level < 1 ? 1 : (level > 9 ? 9 : level);
+  connection->impl_->options = std::move(options);
+  connection->impl_->buffer = std::move(leftover);
+  if (error != nullptr) *error = 0;
+  return connection;
+}
+
+std::shared_ptr<Stream> Connection::stream() const { return impl_->stream; }
+
+bool Connection::is_client() const { return impl_->is_client; }
+
+bool Connection::closed() const { return impl_->closed; }
+
+bool Connection::deflate_active() const { return impl_->deflate; }
+
+std::uint16_t Connection::close_code() const { return impl_->close_code; }
+
+std::string Connection::close_reason() const { return impl_->close_reason; }
+
+Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
+  if (impl_->closed) co_return Error(UV_EOF);
+
+  bool started = false;
+  bool compressed = false;
+  Message message;
+
+  for (;;) {
+    auto hdr_result = co_await impl_->ReadFrameHeader(token);
+    if (!hdr_result) {
+      if (hdr_result.error() == UV_EOF) co_return Error(UV_EOF);
+      co_return co_await impl_->Fail(UV_EPROTO, 1002);
+    }
+    const Impl::FrameHeader& hdr = *hdr_result;
+
+    if (hdr.rsv != 0) {
+      // RSV1 means "this message is deflated" and may only appear on the first
+      // frame of a data message that was negotiated for it. Everything else is a
+      // protocol error, not something to guess about.
+      if (hdr.rsv != 0x4 || !impl_->deflate || IsControl(hdr.opcode) || started) {
+        co_return co_await impl_->Fail(UV_EPROTO, 1002);
+      }
+      compressed = true;
+    }
+
+    if (IsControl(hdr.opcode)) {
+      std::string payload;
+      auto read = co_await impl_->ReadPayload(hdr, &payload, token);
+      if (!read) co_return Error(read.error());
+
+      if (hdr.opcode == Opcode::kClose) {
+        if (payload.size() == 1) {
+          co_return co_await impl_->Fail(UV_EPROTO, 1002);
+        }
+        std::uint16_t code = 0;
+        std::string reason;
+        if (payload.size() >= 2) {
+          code = static_cast<std::uint16_t>(
+              (static_cast<unsigned char>(payload[0]) << 8) |
+              static_cast<unsigned char>(payload[1]));
+          reason = payload.substr(2);
+          if (!ValidCloseCode(code)) {
+            co_return co_await impl_->Fail(UV_EPROTO, 1002);
+          }
+          if (impl_->options.validate_utf8 && !ValidUtf8(reason)) {
+            co_return co_await impl_->Fail(UV_EPROTO, 1007);
+          }
+        }
+        impl_->close_code = code;
+        impl_->close_reason = reason;
+        // Echo the peer's close frame unless we already sent one.
+        if (!impl_->close_sent) {
+          co_await impl_->WriteCloseQuiet(code, reason);
+        }
+        impl_->closed = true;
+        Message close;
+        close.opcode = Opcode::kClose;
+        close.payload = std::move(payload);
+        co_return close;
+      }
+
+      if (hdr.opcode == Opcode::kPing) {
+        if (impl_->options.auto_pong) {
+          auto ignored = co_await impl_->WriteFrame(Opcode::kPong, payload, token);
+          (void)ignored;
+        }
+        continue;
+      }
+      // Pong: absorbed. Applications that need RTT measure it on their own ping
+      // by timing the round trip of a data message.
+      continue;
+    }
+
+    if (hdr.opcode == Opcode::kContinuation) {
+      if (!started) {
+        co_return co_await impl_->Fail(UV_EPROTO, 1002);
+      }
+    } else {
+      if (started) {
+        co_return co_await impl_->Fail(UV_EPROTO, 1002);
+      }
+      started = true;
+      message.opcode = hdr.opcode;
+      message.payload.clear();
+    }
+
+    // Bounded on the wire *and* (after inflation) on the message, so a 1 KB
+    // compressed bomb cannot expand past the same limit.
+    if (message.payload.size() + hdr.length > impl_->options.max_message_bytes) {
+      co_return co_await impl_->Fail(UV_EMSGSIZE, 1009);
+    }
+
+    std::string payload;
+    auto read = co_await impl_->ReadPayload(hdr, &payload, token);
+    if (!read) co_return Error(read.error());
+    message.payload += payload;
+
+    if (!hdr.fin) continue;
+
+    if (compressed) {
+      Result<std::string> plain = impl_->DecodeMessage(message.payload, impl_->options.max_message_bytes);
+      if (!plain) {
+        if (plain.error() == UV_EMSGSIZE) co_return co_await impl_->Fail(UV_EMSGSIZE, 1009);
+        co_return co_await impl_->Fail(UV_EPROTO, 1007);
+      }
+      message.payload = std::move(*plain);
+    }
+
+    if (message.opcode == Opcode::kText && impl_->options.validate_utf8 &&
+        !ValidUtf8(message.payload)) {
+      co_return co_await impl_->Fail(UV_EPROTO, 1007);
+    }
+    co_return message;
+  }
+}
+
+Task<Result<void>> Connection::WriteMessage(Opcode opcode, std::string_view payload,
+                                            CancelToken token) {
+  if (IsControl(opcode)) co_return Error(UV_EINVAL);
+  if (impl_->close_sent) co_return Error(UV_EPIPE);
+  if (payload.size() > impl_->options.max_message_bytes) co_return Error(UV_EMSGSIZE);
+  if (opcode == Opcode::kText && impl_->options.validate_utf8 && !ValidUtf8(payload)) {
+    co_return Error(UV_EINVAL);
+  }
+  bool compressed = false;
+  Result<std::string> encoded = impl_->EncodeMessage(payload, &compressed);
+  if (!encoded) co_return Error(encoded.error());
+  co_return co_await impl_->WriteFrame(opcode, *encoded, token, compressed);
+}
+
+Task<Result<void>> Connection::Ping(std::string_view payload, CancelToken token) {
+  if (payload.size() > 125) co_return Error(UV_EINVAL);
+  co_return co_await impl_->WriteFrame(Opcode::kPing, payload, token);
+}
+
+Task<Result<void>> Connection::Pong(std::string_view payload, CancelToken token) {
+  if (payload.size() > 125) co_return Error(UV_EINVAL);
+  co_return co_await impl_->WriteFrame(Opcode::kPong, payload, token);
+}
+
+Task<Result<void>> Connection::WriteClose(std::uint16_t code, std::string_view reason,
+                                          CancelToken token) {
+  if (impl_->close_sent) co_return Result<void>();
+  if (code != 0 && !ValidCloseCode(code)) co_return Error(UV_EINVAL);
+  if (reason.size() > 123) co_return Error(UV_EINVAL);
+  impl_->close_sent = true;
+  impl_->closed = true;
+  std::string payload;
+  if (code != 0) {
+    AppendBE16(&payload, code);
+    payload.append(reason);
+  }
+  co_return co_await impl_->WriteFrame(Opcode::kClose, payload, token);
+}
+
+// ---------------------------------------------------------------------------
+// Handshake
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string RandomKey() {
+  unsigned char raw[16];
+  FillRandom(raw, 16);
+  return Base64Encode(raw, 16);
+}
+
+}  // namespace
+
+// --- owning inputs, kept out of the coroutine frame ------------------------
+//
+// Resumed coroutines on GCC 11 mis-handle class-type parameters: a reference
+// parameter gets aliased with a local derived from it and the parameter copy is
+// destroyed twice, which shows up as a double free of a std::string buffer the
+// moment the frame dies. Pointers and shared_ptr parameters are fine, so the
+// public coroutines below take only those and keep everything that owns memory
+// in a heap object (docs/DESIGN.md, "Coroutine parameters").
+namespace {
+
+struct AcceptOp {
+  AcceptOp(http::Connection& c, const http::Request& r, const Options& o, CancelToken t)
+      : connection(&c), request(r), options(o), token(std::move(t)) {}
+
+  http::Connection* connection;
+  http::Request request;
+  Options options;
+  CancelToken token;
+};
+
+struct DialOp {
+  DialOp(std::shared_ptr<Stream> s, const HandshakeOptions& h, const Options& o, CancelToken t)
+      : stream(std::move(s)), handshake(h), options(o), token(std::move(t)) {}
+
+  std::shared_ptr<Stream> stream;
+  HandshakeOptions handshake;
+  Options options;
+  CancelToken token;
+};
+
+Task<Result<std::shared_ptr<Connection>>> RunAccept(std::shared_ptr<AcceptOp> op) {
+  http::Connection& http = *op->connection;
+  const http::Request& request = op->request;
+  const CancelToken& token = op->token;
+
+  const std::string* upgrade = request.headers.Get("Upgrade");
+  const std::string* connection = request.headers.Get("Connection");
+  const std::string* version = request.headers.Get("Sec-WebSocket-Version");
+  const std::string* key = request.headers.Get("Sec-WebSocket-Key");
+
+  const char* problem = nullptr;
+  if (request.method != http::Method::kGet) {
+    problem = "websocket upgrade requires GET";
+  } else if (upgrade == nullptr || !http::IEquals(http::Trim(*upgrade), "websocket")) {
+    problem = "missing Upgrade: websocket";
+  } else if (connection == nullptr || !http::ContainsToken(*connection, "upgrade")) {
+    problem = "missing Connection: Upgrade";
+  } else if (version == nullptr || http::Trim(*version) != "13") {
+    problem = "unsupported Sec-WebSocket-Version";
+  } else if (key == nullptr || !ValidateClientKey(http::Trim(*key))) {
+    problem = "malformed Sec-WebSocket-Key";
+  }
+
+  if (problem != nullptr) {
+    http::Response rejection;
+    rejection.status = 400;
+    rejection.headers.Set("Content-Type", "text/plain");
+    rejection.headers.Set("Connection", "close");
+    std::string body = "bad websocket handshake: ";
+    body += problem;
+    body += "\n";
+    (void)co_await http.WriteResponse(rejection, body, token);
+    co_return Error(UV_EPROTO);
+  }
+
+  http::Response switching;
+  switching.status = 101;
+  switching.headers.Set("Upgrade", "websocket");
+  switching.headers.Set("Connection", "Upgrade");
+  switching.headers.Set("Sec-WebSocket-Accept", AcceptKey(http::Trim(*key)));
+
+  detail::WsNegotiated negotiated;
+  if (op->options.deflate.enabled && DeflateAvailable()) {
+    const std::string* extension = request.headers.Get("Sec-WebSocket-Extensions");
+    bool peer_server_no_takeover = false;
+    bool peer_client_no_takeover = false;
+    if (extension != nullptr &&
+        OffersPerMessageDeflate(*extension, &peer_server_no_takeover, &peer_client_no_takeover)) {
+      negotiated.deflate = true;
+      if (op->options.deflate.no_context_takeover) {
+        // Our choice, and it binds the peer: both directions get a fresh context.
+        negotiated.send_takeover = false;
+        negotiated.recv_takeover = false;
+        switching.headers.Set("Sec-WebSocket-Extensions",
+                              DeflateExtensionHeader(true));
+      } else {
+        // We keep our send context; honour a peer that asked us not to.
+        negotiated.send_takeover = !peer_server_no_takeover;
+        negotiated.recv_takeover = !peer_client_no_takeover;
+        switching.headers.Set("Sec-WebSocket-Extensions",
+                              DeflateExtensionHeader(false));
+      }
+    }
+  }
+
+  UVPP_TRY_VOID(co_await http.WriteResponse(switching, {}, token));
+
+  auto stream = http.stream();
+  std::string leftover = http.TakeBuffered();
+  co_return Connection::Create(std::move(stream), false, op->options, std::move(leftover),
+                               negotiated, nullptr);
+}
+
+Task<Result<std::shared_ptr<Connection>>> RunDial(std::shared_ptr<DialOp> op) {
+  std::shared_ptr<Stream>& stream = op->stream;
+  HandshakeOptions& handshake = op->handshake;
+  const CancelToken& token = op->token;
+
+  if (stream == nullptr || handshake.host.empty()) co_return Error(UV_EINVAL);
+
+  auto http = http::Connection::Create(stream);
+  if (http == nullptr) co_return Error(UV_ENOMEM);
+
+  const std::string key = RandomKey();
+  http::Request request;
+  request.SetMethod(http::Method::kGet);
+  request.target = handshake.target.empty() ? std::string("/") : handshake.target;
+  request.headers.Set("Host", handshake.host);
+  request.headers.Set("Upgrade", "websocket");
+  request.headers.Set("Connection", "Upgrade");
+  request.headers.Set("Sec-WebSocket-Key", key);
+  request.headers.Set("Sec-WebSocket-Version", "13");
+  if (!handshake.subprotocol.empty()) {
+    request.headers.Set("Sec-WebSocket-Protocol", handshake.subprotocol);
+  }
+  if (op->options.deflate.enabled && DeflateAvailable() &&
+      !request.headers.Has("Sec-WebSocket-Extensions")) {
+    request.headers.Set("Sec-WebSocket-Extensions",
+                        DeflateExtensionHeader(op->options.deflate.no_context_takeover));
+  }
+  for (const auto& header : handshake.headers) {
+    request.headers.Set(header.first, header.second);
+  }
+
+  UVPP_TRY_VOID(co_await http->WriteRequest(request, {}, token));
+  UVPP_TRY(response_result, co_await http->ReadResponse(false, token));
+  const http::Response& response = *response_result;
+  if (response.status != 101) co_return Error(UV_EPROTO);
+
+  const std::string* accept = response.headers.Get("Sec-WebSocket-Accept");
+  const std::string* upgrade = response.headers.Get("Upgrade");
+  const std::string* connection = response.headers.Get("Connection");
+  if (accept == nullptr || http::Trim(*accept) != AcceptKey(key)) co_return Error(UV_EPROTO);
+  if (upgrade == nullptr || !http::IEquals(http::Trim(*upgrade), "websocket")) {
+    co_return Error(UV_EPROTO);
+  }
+  if (connection == nullptr || !http::ContainsToken(*connection, "upgrade")) {
+    co_return Error(UV_EPROTO);
+  }
+
+  detail::WsNegotiated negotiated;
+  if (const std::string* extension = response.headers.Get("Sec-WebSocket-Extensions")) {
+    bool peer_server_no_takeover = false;
+    bool peer_client_no_takeover = false;
+    if (OffersPerMessageDeflate(*extension, &peer_server_no_takeover, &peer_client_no_takeover)) {
+      // The server accepted; its parameters decide who keeps a context, and it may
+      // have granted less than we asked for.
+      negotiated.deflate = true;
+      negotiated.send_takeover = !peer_client_no_takeover;
+      negotiated.recv_takeover = !peer_server_no_takeover;
+    }
+  }
+
+  std::string leftover = http->TakeBuffered();
+  co_return Connection::Create(std::move(stream), true, op->options, std::move(leftover),
+                               negotiated, nullptr);
+}
+
+}  // namespace
+
+Task<Result<std::shared_ptr<Connection>>> Accept(http::Connection& http, const http::Request& request,
+                                                 const Options& options, CancelToken token) {
+  return RunAccept(std::make_shared<AcceptOp>(http, request, options, std::move(token)));
+}
+
+Task<Result<std::shared_ptr<Connection>>> Dial(std::shared_ptr<Stream> stream,
+                                               const HandshakeOptions& handshake,
+                                               const Options& options, CancelToken token) {
+  return RunDial(std::make_shared<DialOp>(std::move(stream), handshake, options, std::move(token)));
+}
+
+}  // namespace ws
+
+}  // namespace uvpp

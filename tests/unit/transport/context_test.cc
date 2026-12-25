@@ -6,7 +6,7 @@
 
 #include <uvpp/uvpp.h>
 
-#include "../../test_framework.h"
+#include "test_framework.h"
 
 using uvpp::Endpoint;
 using uvpp::ice::Candidate;

@@ -4,10 +4,10 @@
 
 #include <uvpp/transport/manager.h>
 
-#include <uvpp/clock.h>
-#include <uvpp/loop.h>
-#include <uvpp/metrics.h>
-#include <uvpp/timer.h>
+#include <uvpp/core/clock.h>
+#include <uvpp/core/loop.h>
+#include <uvpp/observability/metrics.h>
+#include <uvpp/core/timer.h>
 
 #include <algorithm>
 #include <atomic>

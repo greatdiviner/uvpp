@@ -13,7 +13,7 @@
 /// attach it to a connection without every transport having to know what a
 /// "tenant" or "traffic priority" means.
 
-#include <uvpp/export.h>
+#include <uvpp/core/export.h>
 #include <uvpp/transport/address.h>
 #include <uvpp/transport/kind.h>
 

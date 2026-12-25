@@ -63,7 +63,7 @@ for (i = 0; i < 4; i++) *p++ = (char)(l >> (8 * i));
 The cast form is undefined behaviour whenever the storage is not 4-byte aligned,
 and the guard is a compile-time guess about the CPU rather than a property of the
 pointer. Both forms are avoided here: the four functions now call
-`uvpp_store_le16/load_le16/store_le32/load_le32` from `<uvpp/detail/endian.h>`,
+`uvpp_store_le16/load_le16/store_le32/load_le32` from `<uvpp/core/detail/endian.h>`,
 which are `memcpy`-based and state little-endianness explicitly.
 
 Consequences, all of them wanted:

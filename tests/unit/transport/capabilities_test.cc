@@ -8,12 +8,12 @@
 #include <memory>
 #include <string>
 
-#include <uvpp/mock_stream.h>
-#include <uvpp/tlv.h>
+#include <uvpp/core/mock_stream.h>
+#include <uvpp/core/tlv.h>
 #include <uvpp/uvpp.h>
 
-#include "../../test_framework.h"
-#include "../../test_support.h"
+#include "test_framework.h"
+#include "test_support.h"
 
 #if defined(UVPP_HAS_TRANSPORT_NEGOTIATE) && UVPP_HAS_TRANSPORT_NEGOTIATE
 

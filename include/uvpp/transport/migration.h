@@ -14,11 +14,11 @@
 /// stream. If every migration attempt fails the old stream is left untouched
 /// and the outcome reports `fallback_to_old`; bytes already delivered through
 /// the `PathStream` are never replayed.
-#include <uvpp/cancel.h>
-#include <uvpp/export.h>
-#include <uvpp/result.h>
-#include <uvpp/stream.h>
-#include <uvpp/task.h>
+#include <uvpp/core/cancel.h>
+#include <uvpp/core/export.h>
+#include <uvpp/core/result.h>
+#include <uvpp/core/stream.h>
+#include <uvpp/core/task.h>
 #include <uvpp/transport/path_set.h>
 
 #include <chrono>

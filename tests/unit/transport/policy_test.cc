@@ -10,15 +10,15 @@
 #include <string>
 #include <vector>
 
-#include <uvpp/clock.h>
-#include <uvpp/mock_stream.h>
-#include <uvpp/task.h>
+#include <uvpp/core/clock.h>
+#include <uvpp/core/mock_stream.h>
+#include <uvpp/core/task.h>
 #include <uvpp/uvpp.h>
 
-#include "../../test_framework.h"
-#include "../../test_support.h"
+#include "test_framework.h"
+#include "test_support.h"
 #if defined(UVPP_HAS_TLS)
-#include "../../test_tls_certificate.h"
+#include "test_tls_certificate.h"
 #endif
 
 #if defined(UVPP_HAS_TRANSPORT_POLICY) && UVPP_HAS_TRANSPORT_POLICY

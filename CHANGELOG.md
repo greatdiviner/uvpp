@@ -1,3 +1,29 @@
+## 5.0.0
+
+### 破坏性变更：公共头与实现按模块目录重构（v5.0.0）
+
+- **无旧路径兼容**：按用户确认，旧平铺 `include/uvpp/<name>.h` 直接移动到
+  `include/uvpp/<module>/<name>.h`，不生成任何转发头；`uvpp/uvpp.h` 与 `uvpp/version.h`
+  保留在根目录。仓库内所有 `#include <uvpp/...>`（库、测试、示例、benchmark）与
+  `tests/package-consumer` 已同步改为模块路径。旧->新对照见 `docs/LAYOUT-MAP.md`。
+- **十个模块**：`core`、`platform`、`transport`、`web`、`p2p`、`signaling`、`pcdn`、
+  `resilience`、`observability`、`rpc`；139 个模块头（含 8 个 detail 头）迁入对应目录，`src/` 同步按模块组织
+  （`src/<module>/`，内部实现头放 `src/<module>/detail/`；`src/transfer/` 并入
+  `src/pcdn/transfer/`），原有 `include/uvpp/transport/` 14 个头保持在目标模块中。
+- **测试与示例归位**：测试迁入 `tests/unit/<module>/`、跨模块用例入 `tests/integration/`、
+  夹具入 `tests/support/`（CMake 给 `uvpp_tests` 增加 `tests/support` include 路径）；
+  54 个示例迁入 `examples/<module>/`；`scripts/build-all.ps1` 移至
+  `scripts/build/build-all.ps1`。
+- **构建与版本**：`CMakeLists.txt` 的库源、测试源、示例路径全部更新为模块目录；新增
+  `scripts/ci/check_layers.py` 校验头文件存在、根路径清零与模块依赖方向（记录 42 条
+  既有跨层依赖为基线，新增违规即失败）。`tests/package-consumer` 改为
+  `find_package(uvpp 5.0 REQUIRED)`；`include/uvpp/version.h` 升至 `5.0.0`（版本字符串继续
+  由数字宏自动字符串化）。
+- **文档**：新增 `docs/LAYOUT-MAP.md`，更新 `README.md` 安装/目录结构与示例/测试路径链接、
+  `docs/DESIGN.md` §17.93、`docs/PLAN-PROJECT-LAYOUT.md`（标记已落地）与 `docs/GO-COOKBOOK.md`
+  示例路径。公共符号、`uvpp::` 命名空间、CMake 选项语义与协议线格式不变；本版本为
+  源码 include 路径的 BREAKING 变更。
+
 ## 4.19.1
 
 ### UVPP_VERSION_STRING 由数字宏自动字符串化（v4.19.1）
@@ -16,7 +42,7 @@
   `find_package(uvpp 4.0)` consumer 回归通过（`headers report uvpp 4.19.1, package
   expected 4.19.1` / `OK (libuv 1.53.0)`）。
 - 跨平台编译验证：Windows x86_64（Zig）、Linux aarch64（Zig）、macOS arm64（Zig）、
-  Android aarch64（NDK）均通过 `src/version.cc` 与 `tests/test_version.cc` 交叉编译；iOS
+  Android aarch64（NDK）均通过 `src/core/version.cc` 与 `tests/unit/core/test_version.cc` 交叉编译；iOS
   arm64 本机无 Xcode SDK 未实编。
 - 同步更新 `README.md`、`docs/DESIGN.md` §17.92、`docs/PLAN-VERSION-HEADER.md` §8；
   版本升至 `4.19.1`。API/ABI 与协议线格式不变。
@@ -40,7 +66,7 @@
   `/tmp/uvpp-v419-install` 后 `include/uvpp/version.h` 与源码逐字节一致，`find_package(uvpp 4.0)`
   consumer 输出 `headers report uvpp 4.19.0, package expected 4.19.0` / `OK (libuv 1.53.0)`；
   跨平台编译验证：Windows x86_64（Zig）、Linux aarch64（Zig）、macOS arm64（Zig）、
-  Android aarch64（NDK）均通过 `src/version.cc` 与 `tests/test_version.cc` 交叉编译，C 侧
+  Android aarch64（NDK）均通过 `src/core/version.cc` 与 `tests/unit/core/test_version.cc` 交叉编译，C 侧
   `gcc -std=c11` 独立包含 `<uvpp/version.h>` 通过；iOS arm64 本机无 Xcode SDK 未实编。
 - 同步更新 `README.md`、`docs/DESIGN.md` §17.91、`docs/PLAN-VERSION-HEADER.md` §7；
   版本升至 `4.19.0`。协议线格式、公开宏/API 与 ABI 不变。
@@ -65,7 +91,7 @@
   `tests/package-consumer` 增加 `uvpp::VersionString()` 与头宏一致检查。CMake 版本升至
   `4.18.0`。
 - 同步修正 `tests/package-consumer/CMakeLists.txt` 的 `find_package(uvpp)` 请求从 `3.29` 到 `4.0`（v4 包使用 `SameMajorVersion` 兼容策略，旧请求会拒绝 4.x）。
-- 验证：`build/uvpp_tests` 全量 **860 tests, 0 failed（106 组）**；安装到临时前缀后 `include/uvpp/version.h` 与源码逐字节一致且不再安装旧生成头，`find_package(uvpp 4.0)` consumer 编译运行通过（报告 uvpp 4.18.0 / libuv 1.53.0）；人工把版本头 patch 改为 9 时 CMake 配置按预期失败并提示两处版本不一致；Windows x86_64（Zig）、Linux aarch64（Zig）、macOS arm64（Zig）、Android aarch64（NDK）均通过 `src/version.cc` 与 `tests/test_version.cc` 交叉编译，C 侧 `gcc -std=c11` 独立包含 `<uvpp/version.h>` 通过；Linux x86_64 本机全量构建与测试通过；iOS arm64 本机无 Xcode SDK 未实编。
+- 验证：`build/uvpp_tests` 全量 **860 tests, 0 failed（106 组）**；安装到临时前缀后 `include/uvpp/version.h` 与源码逐字节一致且不再安装旧生成头，`find_package(uvpp 4.0)` consumer 编译运行通过（报告 uvpp 4.18.0 / libuv 1.53.0）；人工把版本头 patch 改为 9 时 CMake 配置按预期失败并提示两处版本不一致；Windows x86_64（Zig）、Linux aarch64（Zig）、macOS arm64（Zig）、Android aarch64（NDK）均通过 `src/core/version.cc` 与 `tests/unit/core/test_version.cc` 交叉编译，C 侧 `gcc -std=c11` 独立包含 `<uvpp/version.h>` 通过；Linux x86_64 本机全量构建与测试通过；iOS arm64 本机无 Xcode SDK 未实编。
   README、`docs/DESIGN.md` §17.90、`docs/PLAN-VERSION-HEADER.md` 同步为已落地。
 
 ## 4.17.0

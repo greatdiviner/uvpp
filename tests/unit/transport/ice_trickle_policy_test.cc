@@ -12,8 +12,8 @@
 
 #include <uvpp/uvpp.h>
 
-#include "../../test_framework.h"
-#include "../../test_support.h"
+#include "test_framework.h"
+#include "test_support.h"
 
 using namespace std::chrono_literals;
 

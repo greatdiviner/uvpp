@@ -1,6 +1,6 @@
 # 项目目录结构重构规划（按模块划分目录，无旧路径兼容）
 
-> 状态：**开发计划（待实施）**。基线：v4.19.1（公共头 142 个：根目录 126 个文件含
+> 状态：**已落地（v5.0.0 工作树，待全量验收）**。基线：v4.19.1（公共头 142 个：根目录 126 个文件含
 > 根入口 `uvpp.h` / `version.h`、原有 `transport/` 14 个头与 `transfer/` 2 个头；
 > 另有 `detail/` 8 个内部头；`src/` 125 个文件；测试 104 个源文件、当前 **860 个用例**；
 > 示例 54 个）。
@@ -271,3 +271,30 @@ pcdn            -> core, platform, transport, p2p, signaling（按需）
 > 全仓改写 include 到 `<uvpp/<module>/...>`，不生成任何兼容转发头、不保留旧根路径头，
 > 同步 `cmake/modules/*.cmake`，每阶段用 860 用例、符号基线、安装 consumer、旧路径清零
 > 检查与跨平台矩阵验证，作为 `v5.0.0` 破坏性变更记录 BREAKING。
+
+
+---
+
+## 9. 实施结果（v5.0.0）
+
+按本计划一次完成破坏性目录迁移并用同一个提交交付（不再拆分 R0–R4 提交）：
+
+- 公共头：根目录只保留 `uvpp.h` / `version.h`；其余 **139 个头**（含 8 个模块
+  `detail/` 内部头）迁入 `include/uvpp/<module>/`，原 `transport/` 14 头与
+  `transfer/` 2 头（并入 `pcdn/transfer/`）随模块归位；无兼容转发头。
+- 实现：**122 个** `.cc`/内部头迁入 `src/<module>/`（`src/<module>/detail/` 放私有头，
+  `src/transfer/` 并为 `src/pcdn/transfer/`）；库源列表、所有库内 `#include` 同步改写。
+- 测试/示例/脚本：单元测试迁入 `tests/unit/<module>/`、跨模块 `tests/integration/`、
+  夹具 `tests/support/`（CMake 增加 `tests/support` include 路径）；54 个示例迁入
+  `examples/<module>/`；`scripts/build-all.ps1` 移至 `scripts/build/build-all.ps1`。
+- 守卫：`scripts/ci/check_layers.py` 检查根路径清零、include 目标存在、头文件归属与
+  模块依赖方向；迁移前已有的 42 条跨模块边记录为 `GRANDFATHERED` 基线，新增越层边失败。
+- 构建：`CMakeLists.txt` 的库/测试/示例路径全部按新目录重写；`tests/package-consumer`
+  改用 `find_package(uvpp 5.0 REQUIRED)`；`include/uvpp/version.h` 升到 `5.0.0`。
+  为降低一次性迁移风险，CMake 仍保持单一 `CMakeLists.txt`（所有路径已模块化），
+  `cmake/modules/*.cmake` 拆分留作后续纯构建重构，不阻塞目录结构迁移。
+- 文档：`docs/LAYOUT-MAP.md` 记录旧->新 include 对照；`CHANGELOG.md`、`README.md`、
+  `docs/DESIGN.md` §17.93、`docs/GO-COOKBOOK.md` 已同步新路径与新版本号。
+- 验收：`cmake --build build -j2` 全量编译、`./build/uvpp_tests` 全量用例、安装树
+  检查与 `tests/package-consumer`（find_package 5.0）运行；结果见提交说明与
+  `build/test_full_v500.log`（构建目录不入库）。

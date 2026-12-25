@@ -1,0 +1,915 @@
+// uvpp - a small RAII / smart-pointer C++ wrapper around libuv.
+//
+// SPDX-License-Identifier: MIT
+
+#include <uvpp/web/http.h>
+
+#include <uv.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <utility>
+
+namespace uvpp {
+
+namespace http {
+
+namespace {
+
+bool IsTokenChar(unsigned char c) {
+  if (std::isalnum(c) != 0) return true;
+  switch (c) {
+    case '!':
+    case '#':
+    case '$':
+    case '%':
+    case '&':
+    case '\'':
+    case '*':
+    case '+':
+    case '-':
+    case '.':
+    case '^':
+    case '_':
+    case '`':
+    case '|':
+    case '~':
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsToken(std::string_view text) {
+  if (text.empty()) return false;
+  for (char c : text) {
+    if (!IsTokenChar(static_cast<unsigned char>(c))) return false;
+  }
+  return true;
+}
+
+bool IsFieldValue(std::string_view text) {
+  for (char c : text) {
+    const auto value = static_cast<unsigned char>(c);
+    if (value == '\r' || value == '\n' || value == 0) return false;
+    if (value < 0x20 && value != '\t') return false;
+    if (value == 0x7f) return false;
+  }
+  return true;
+}
+
+int ParseLength(std::string_view text, std::uint64_t* out) {
+  text = Trim(text);
+  if (text.empty()) return UV_EPROTO;
+  std::uint64_t value = 0;
+  for (char c : text) {
+    if (c < '0' || c > '9') return UV_EPROTO;
+    const auto digit = static_cast<std::uint64_t>(c - '0');
+    if (value > (UINT64_MAX - digit) / 10) return UV_EPROTO;
+    value = value * 10 + digit;
+  }
+  *out = value;
+  return 0;
+}
+
+std::string Hex(std::uint64_t value) {
+  char buffer[17];
+  std::snprintf(buffer, sizeof buffer, "%llx", static_cast<unsigned long long>(value));
+  return std::string(buffer);
+}
+
+}  // namespace
+
+std::string_view Trim(std::string_view text) {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
+  while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) text.remove_suffix(1);
+  return text;
+}
+
+bool IEquals(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) !=
+        std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ContainsToken(std::string_view list, std::string_view token) {
+  std::size_t start = 0;
+  while (start <= list.size()) {
+    const std::size_t comma = list.find(',', start);
+    const std::size_t end = comma == std::string_view::npos ? list.size() : comma;
+    if (IEquals(Trim(list.substr(start, end - start)), token)) return true;
+    if (comma == std::string_view::npos) break;
+    start = comma + 1;
+  }
+  return false;
+}
+
+void Headers::Add(std::string name, std::string value) {
+  entries_.push_back(Header{std::move(name), std::move(value)});
+}
+
+void Headers::Set(std::string_view name, std::string_view value) {
+  Remove(name);
+  entries_.push_back(Header{std::string(name), std::string(value)});
+}
+
+bool Headers::Has(std::string_view name) const { return Get(name) != nullptr; }
+
+const std::string* Headers::Get(std::string_view name) const {
+  for (const Header& entry : entries_) {
+    if (IEquals(entry.name, name)) return &entry.value;
+  }
+  return nullptr;
+}
+
+std::vector<std::string> Headers::GetAll(std::string_view name) const {
+  std::vector<std::string> values;
+  for (const Header& entry : entries_) {
+    if (IEquals(entry.name, name)) values.push_back(entry.value);
+  }
+  return values;
+}
+
+void Headers::Remove(std::string_view name) {
+  entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
+                                [name](const Header& entry) { return IEquals(entry.name, name); }),
+                 entries_.end());
+}
+
+const char* MethodText(Method method) {
+  switch (method) {
+    case Method::kGet: return "GET";
+    case Method::kHead: return "HEAD";
+    case Method::kPost: return "POST";
+    case Method::kPut: return "PUT";
+    case Method::kDelete: return "DELETE";
+    case Method::kConnect: return "CONNECT";
+    case Method::kOptions: return "OPTIONS";
+    case Method::kTrace: return "TRACE";
+    case Method::kPatch: return "PATCH";
+    case Method::kOther: return "";
+  }
+  return "";
+}
+
+Method MethodFromString(std::string_view text) {
+  if (text == "GET") return Method::kGet;
+  if (text == "HEAD") return Method::kHead;
+  if (text == "POST") return Method::kPost;
+  if (text == "PUT") return Method::kPut;
+  if (text == "DELETE") return Method::kDelete;
+  if (text == "CONNECT") return Method::kConnect;
+  if (text == "OPTIONS") return Method::kOptions;
+  if (text == "TRACE") return Method::kTrace;
+  if (text == "PATCH") return Method::kPatch;
+  return Method::kOther;
+}
+
+const char* StatusText(int status) {
+  switch (status) {
+    case 100: return "Continue";
+    case 101: return "Switching Protocols";
+    case 200: return "OK";
+    case 201: return "Created";
+    case 202: return "Accepted";
+    case 204: return "No Content";
+    case 206: return "Partial Content";
+    case 301: return "Moved Permanently";
+    case 302: return "Found";
+    case 304: return "Not Modified";
+    case 307: return "Temporary Redirect";
+    case 308: return "Permanent Redirect";
+    case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 408: return "Request Timeout";
+    case 409: return "Conflict";
+    case 411: return "Length Required";
+    case 413: return "Content Too Large";
+    case 414: return "URI Too Long";
+    case 415: return "Unsupported Media Type";
+    case 416: return "Range Not Satisfiable";
+    case 426: return "Upgrade Required";
+    case 429: return "Too Many Requests";
+    case 431: return "Request Header Fields Too Large";
+    case 500: return "Internal Server Error";
+    case 501: return "Not Implemented";
+    case 502: return "Bad Gateway";
+    case 503: return "Service Unavailable";
+    case 504: return "Gateway Timeout";
+    case 505: return "HTTP Version Not Supported";
+    default: return "";
+  }
+}
+
+void Request::SetMethod(Method value) {
+  method = value;
+  method_text = MethodText(value);
+}
+
+// ---------------------------------------------------------------------------
+// Connection
+// ---------------------------------------------------------------------------
+
+struct Connection::Impl {
+  enum class Body { kNone, kLength, kChunked, kClose, kDone };
+  enum class Write { kNone, kLength, kChunked, kClose };
+
+  std::shared_ptr<Stream> stream;
+  Limits limits;
+  std::string buffer;
+  Body body = Body::kNone;
+  std::uint64_t remaining = 0;        // kLength
+  std::uint64_t chunk_remaining = 0;  // kChunked
+  Write write = Write::kNone;
+  std::uint64_t write_remaining = 0;  // kLength
+  std::uint64_t written = 0;
+  bool keep_alive = true;
+  bool body_pending = false;
+  bool drain_poisoned = false;
+
+  /// Pulls one more piece from the transport. `false` means the peer closed.
+  Task<Result<bool>> Fill(CancelToken token) {
+    auto chunk = co_await stream->Read(std::move(token));
+    if (!chunk) {
+      if (chunk.error() == UV_EOF) co_return false;
+      co_return Error(chunk.error());
+    }
+    buffer.append(*chunk);
+    co_return true;
+  }
+
+  /// One CRLF (or LF) terminated line out of the buffer, spending `budget`.
+  Task<Result<void>> ReadLine(std::string* line, std::size_t budget, std::size_t* spent,
+                              CancelToken token) {
+    for (;;) {
+      const std::size_t newline = buffer.find('\n');
+      if (newline != std::string::npos) {
+        std::string_view text(buffer.data(), newline);
+        if (!text.empty() && text.back() == '\r') text.remove_suffix(1);
+        *line = std::string(text);
+        *spent += newline + 1;
+        if (*spent > budget) co_return Error(UV_EMSGSIZE);
+        buffer.erase(0, newline + 1);
+        co_return Result<void>();
+      }
+      if (buffer.size() + *spent > budget) co_return Error(UV_EMSGSIZE);
+      auto filled = co_await Fill(token);
+      if (!filled) co_return Error(filled.error());
+      if (!*filled) co_return Error(UV_EPROTO);  // head truncated
+    }
+  }
+
+  int ParseRequestLine(const std::string& line, Request* request) {
+    const std::size_t first = line.find(' ');
+    if (first == std::string::npos) return UV_EPROTO;
+    const std::size_t second = line.find(' ', first + 1);
+    if (second == std::string::npos) return UV_EPROTO;
+
+    const std::string_view method(line.data(), first);
+    const std::string_view target(line.data() + first + 1, second - first - 1);
+    const std::string_view version(line.data() + second + 1, line.size() - second - 1);
+
+    if (!IsToken(method)) return UV_EPROTO;
+    if (target.empty() || !IsFieldValue(target)) return UV_EPROTO;
+    if (version.size() != 8 || version.substr(0, 7) != "HTTP/1.") return UV_EPROTO;
+    if (version[7] != '0' && version[7] != '1') return UV_EPROTO;
+
+    request->method_text = std::string(method);
+    request->method = MethodFromString(method);
+    request->target = std::string(target);
+    request->minor_version = version[7] == '1' ? 1 : 0;
+    return 0;
+  }
+
+  int ParseStatusLine(const std::string& line, Response* response) {
+    const std::size_t first = line.find(' ');
+    if (first == std::string::npos) return UV_EPROTO;
+    const std::string_view version(line.data(), first);
+    if (version.size() != 8 || version.substr(0, 7) != "HTTP/1.") return UV_EPROTO;
+    if (version[7] != '0' && version[7] != '1') return UV_EPROTO;
+    response->minor_version = version[7] == '1' ? 1 : 0;
+
+    std::size_t code_begin = first + 1;
+    while (code_begin < line.size() && line[code_begin] == ' ') ++code_begin;
+    std::size_t code_end = code_begin;
+    while (code_end < line.size() && line[code_end] >= '0' && line[code_end] <= '9') ++code_end;
+    if (code_end - code_begin != 3) return UV_EPROTO;
+    response->status = std::atoi(line.substr(code_begin, 3).c_str());
+    if (response->status < 100 || response->status > 999) return UV_EPROTO;
+
+    if (code_end < line.size()) {
+      if (line[code_end] != ' ') return UV_EPROTO;
+      response->reason = line.substr(code_end + 1);
+    } else {
+      response->reason.clear();
+    }
+    return 0;
+  }
+
+  Task<Result<void>> ReadHeaderBlock(Headers* headers, std::size_t* spent, CancelToken token) {
+    for (;;) {
+      std::string line;
+      auto read = co_await ReadLine(&line, limits.max_head_bytes, spent, token);
+      if (!read) co_return Error(read.error());
+      if (line.empty()) co_return Result<void>();
+
+      if (line[0] == ' ' || line[0] == '\t') co_return Error(UV_EPROTO);  // obs-fold
+
+      const std::size_t colon = line.find(':');
+      if (colon == std::string::npos) co_return Error(UV_EPROTO);
+      const std::string_view name(line.data(), colon);
+      if (!IsToken(name)) co_return Error(UV_EPROTO);
+      const std::string_view value = Trim(std::string_view(line).substr(colon + 1));
+      if (!IsFieldValue(value)) co_return Error(UV_EPROTO);
+
+      headers->Add(std::string(name), std::string(value));
+      if (headers->size() > limits.max_headers) co_return Error(UV_EMSGSIZE);
+    }
+  }
+
+  /// RFC 9112 §6.3: chunked wins, a stray Content-Length is ignored, and a
+  /// request without either has no body while a response without either is
+  /// close-delimited.
+  int SetupBody(const Headers& headers, bool is_request, int minor_version, int status,
+                bool body_expected) {
+    body = Body::kNone;
+    body_pending = false;
+    remaining = 0;
+    chunk_remaining = 0;
+
+    if (!body_expected) return 0;
+    if (status == 101 || status == 204 || status == 304) return 0;
+
+    const std::string* transfer = headers.Get("Transfer-Encoding");
+    if (transfer != nullptr) {
+      // The final coding must be chunked; anything else (gzip, deflate) leaves
+      // the length unknown, which is only legal for a close-delimited response.
+      const std::string& list = *transfer;
+      const std::size_t comma = list.rfind(',');
+      const std::string_view last =
+          Trim(std::string_view(list).substr(comma == std::string::npos ? 0 : comma + 1));
+      if (IEquals(last, "chunked")) {
+        body = Body::kChunked;
+        body_pending = true;
+        if (minor_version == 0) return UV_EPROTO;  // chunked needs HTTP/1.1
+        return 0;
+      }
+      if (is_request) return UV_EPROTO;
+      body = Body::kClose;
+      body_pending = true;
+      return 0;
+    }
+
+    const std::vector<std::string> lengths = headers.GetAll("Content-Length");
+    if (!lengths.empty()) {
+      std::uint64_t value = 0;
+      for (const std::string& text : lengths) {
+        std::uint64_t parsed = 0;
+        const int rc = ParseLength(text, &parsed);
+        if (rc != 0) return rc;
+        if (value == 0) {
+          value = parsed;
+        } else if (value != parsed) {
+          return UV_EPROTO;  // conflicting lengths
+        }
+      }
+      if (value > 0) {
+        body = Body::kLength;
+        body_pending = true;
+        remaining = value;
+      }
+      return 0;
+    }
+
+    if (is_request) return 0;
+    body = Body::kClose;
+    body_pending = true;
+    return 0;
+  }
+
+  /// Reuse is a property of both heads and of the state between them: a head that
+  /// asked for `close`, a close-delimited side, or a body we had to throw away all
+  /// mean "no second message".
+  void ApplyKeepAlive(const Headers& headers, int minor_version, bool from_write) {
+    const std::string* connection = headers.Get("Connection");
+    const bool close_token = connection != nullptr && ContainsToken(*connection, "close");
+    const bool keep_token = connection != nullptr && ContainsToken(*connection, "keep-alive");
+    bool reusable = minor_version == 0 ? (keep_token && !close_token) : !close_token;
+    if (!from_write && body == Body::kClose) reusable = false;
+    if (from_write && write == Write::kClose) reusable = false;
+    if (drain_poisoned) reusable = false;
+    keep_alive = reusable;
+  }
+
+  /// A head is only readable once the previous body is gone; leftovers are
+  /// drained up to a bound, and a connection that had to be drained is not
+  /// reused (the peer's framing is no longer trustworthy).
+  Task<Result<void>> DrainBody(CancelToken token) {
+    if (body == Body::kNone || body == Body::kDone) co_return Result<void>();
+    std::string sink;
+    std::size_t total = 0;
+    for (;;) {
+      auto piece = co_await ReadBodyChunkImpl(&sink, token);
+      if (!piece) co_return Error(piece.error());
+      if (*piece == 0) break;
+      total += *piece;
+      if (total > 64 * 1024) co_return Error(UV_EPROTO);
+    }
+    drain_poisoned = true;
+    keep_alive = false;
+    co_return Result<void>();
+  }
+
+  Task<Result<std::size_t>> ReadBodyChunkImpl(std::string* out, CancelToken token) {
+    for (;;) {
+      switch (body) {
+        case Body::kNone:
+        case Body::kDone:
+          co_return std::size_t{0};
+
+        case Body::kLength: {
+          if (remaining == 0) {
+            body = Body::kDone;
+            body_pending = false;
+            co_return std::size_t{0};
+          }
+          if (buffer.empty()) {
+            auto filled = co_await Fill(token);
+            if (!filled) co_return Error(filled.error());
+            if (!*filled) co_return Error(UV_EPROTO);  // truncated body
+            continue;
+          }
+          const auto take = static_cast<std::size_t>(
+              std::min<std::uint64_t>({buffer.size(), remaining, limits.max_chunk_bytes}));
+          out->assign(buffer.data(), take);
+          buffer.erase(0, take);
+          remaining -= take;
+          if (remaining == 0) {
+            body = Body::kDone;
+            body_pending = false;
+          }
+          co_return take;
+        }
+
+        case Body::kClose: {
+          if (buffer.empty()) {
+            auto filled = co_await Fill(token);
+            if (!filled) co_return Error(filled.error());
+            if (!*filled) {
+              body = Body::kDone;
+              body_pending = false;
+              keep_alive = false;
+              co_return std::size_t{0};
+            }
+          }
+          const auto take = std::min(buffer.size(), limits.max_chunk_bytes);
+          out->assign(buffer.data(), take);
+          buffer.erase(0, take);
+          co_return take;
+        }
+
+        case Body::kChunked: {
+          if (chunk_remaining == 0) {
+            std::string line;
+            std::size_t spent = 0;
+            auto read = co_await ReadLine(&line, limits.max_head_bytes, &spent, token);
+            if (!read) co_return Error(read.error());
+            const std::size_t semicolon = line.find(';');  // chunk extensions are ignored
+            const std::string_view size_text =
+                Trim(std::string_view(line).substr(0, semicolon));
+            std::uint64_t size = 0;
+            if (size_text.empty() || size_text.size() > 16) co_return Error(UV_EPROTO);
+            for (char c : size_text) {
+              int digit = 0;
+              if (c >= '0' && c <= '9') {
+                digit = c - '0';
+              } else if (c >= 'a' && c <= 'f') {
+                digit = c - 'a' + 10;
+              } else if (c >= 'A' && c <= 'F') {
+                digit = c - 'A' + 10;
+              } else {
+                co_return Error(UV_EPROTO);
+              }
+              size = size * 16 + static_cast<std::uint64_t>(digit);
+            }
+            if (size == 0) {
+              // Trailer section: header lines until an empty one, then done.
+              for (;;) {
+                std::string trailer;
+                std::size_t trailer_spent = 0;
+                auto more = co_await ReadLine(&trailer, limits.max_head_bytes, &trailer_spent,
+                                              token);
+                if (!more) co_return Error(more.error());
+                if (trailer.empty()) break;
+              }
+              body = Body::kDone;
+              body_pending = false;
+              co_return std::size_t{0};
+            }
+            chunk_remaining = size;
+          }
+
+          if (buffer.empty()) {
+            auto filled = co_await Fill(token);
+            if (!filled) co_return Error(filled.error());
+            if (!*filled) co_return Error(UV_EPROTO);
+            continue;
+          }
+
+          const auto take = static_cast<std::size_t>(
+              std::min<std::uint64_t>({buffer.size(), chunk_remaining, limits.max_chunk_bytes}));
+          out->assign(buffer.data(), take);
+          buffer.erase(0, take);
+          chunk_remaining -= take;
+
+          if (chunk_remaining == 0) {
+            // Trailing CRLF of this chunk.
+            while (buffer.size() < 2) {
+              auto filled = co_await Fill(token);
+              if (!filled) co_return Error(filled.error());
+              if (!*filled) co_return Error(UV_EPROTO);
+            }
+            const std::size_t skip = buffer.compare(0, 2, "\r\n") == 0 ? 2 : 1;
+            buffer.erase(0, skip);
+          }
+          co_return take;
+        }
+      }
+      co_return Error(UV_EPROTO);
+    }
+  }
+};
+
+namespace {
+
+std::string SerializeRequestHead(const Request& request) {
+  std::string out;
+  out.reserve(128);
+  if (!request.method_text.empty()) {
+    out += request.method_text;
+  } else {
+    out += MethodText(request.method);
+  }
+  out += ' ';
+  out += request.target;
+  out += " HTTP/1.";
+  out += request.minor_version >= 1 ? '1' : '0';
+  out += "\r\n";
+  for (const Header& header : request.headers.entries()) {
+    out += header.name;
+    out += ": ";
+    out += header.value;
+    out += "\r\n";
+  }
+  out += "\r\n";
+  return out;
+}
+
+std::string SerializeResponseHead(const Response& response) {
+  std::string out;
+  out.reserve(128);
+  out += "HTTP/1.";
+  out += response.minor_version >= 1 ? '1' : '0';
+  out += ' ';
+  out += std::to_string(response.status);
+  const std::string reason =
+      response.reason.empty() ? std::string(StatusText(response.status)) : response.reason;
+  if (!reason.empty()) {
+    out += ' ';
+    out += reason;
+  }
+  out += "\r\n";
+  for (const Header& header : response.headers.entries()) {
+    out += header.name;
+    out += ": ";
+    out += header.value;
+    out += "\r\n";
+  }
+  out += "\r\n";
+  return out;
+}
+
+int ValidateHead(const Headers& headers) {
+  for (const Header& header : headers.entries()) {
+    if (!IsToken(header.name)) return UV_EINVAL;
+    if (!IsFieldValue(header.value)) return UV_EINVAL;
+  }
+  return 0;
+}
+
+bool StatusAllowsBody(int status) {
+  if (status < 200) return false;
+  if (status == 204 || status == 304) return false;
+  return true;
+}
+
+}  // namespace
+
+Connection::Connection() : impl_(std::make_unique<Impl>()) {}
+Connection::~Connection() = default;
+
+std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, Limits limits,
+                                              int* error) {
+  if (stream == nullptr) {
+    if (error != nullptr) *error = UV_EINVAL;
+    return nullptr;
+  }
+  // A start line plus one header must fit; anything smaller is a caller bug, not a
+  // policy, so it is refused here instead of failing every parse.
+  if (limits.max_head_bytes < 64 || limits.max_headers < 1 || limits.max_chunk_bytes < 1) {
+    if (error != nullptr) *error = UV_EINVAL;
+    return nullptr;
+  }
+  auto connection = std::shared_ptr<Connection>(new Connection());
+  connection->impl_->stream = std::move(stream);
+  connection->impl_->limits = limits;
+  if (error != nullptr) *error = 0;
+  return connection;
+}
+
+std::shared_ptr<Stream> Connection::stream() const { return impl_->stream; }
+
+const Limits& Connection::limits() const { return impl_->limits; }
+
+Task<Result<Request>> Connection::ReadRequest(CancelToken token) {
+  UVPP_TRY_VOID(co_await impl_->DrainBody(token));
+
+  Request request;
+  std::size_t spent = 0;
+
+  // A clean close between requests is the normal end of a keep-alive connection.
+  while (impl_->buffer.empty()) {
+    auto filled = co_await impl_->Fill(token);
+    if (!filled) co_return Error(filled.error());
+    if (!*filled) co_return Error(UV_EOF);
+  }
+
+  std::string line;
+  auto start = co_await impl_->ReadLine(&line, impl_->limits.max_head_bytes, &spent, token);
+  if (!start) co_return Error(start.error());
+  // Tolerate a few empty lines before the request line (RFC 9112 §2.2).
+  while (line.empty()) {
+    auto again = co_await impl_->ReadLine(&line, impl_->limits.max_head_bytes, &spent, token);
+    if (!again) co_return Error(again.error());
+  }
+
+  const int line_rc = impl_->ParseRequestLine(line, &request);
+  if (line_rc != 0) co_return Error(line_rc);
+
+  auto headers = co_await impl_->ReadHeaderBlock(&request.headers, &spent, token);
+  if (!headers) co_return Error(headers.error());
+
+  const int body_rc = impl_->SetupBody(request.headers, true, request.minor_version, 0, true);
+  if (body_rc != 0) co_return Error(body_rc);
+
+  impl_->ApplyKeepAlive(request.headers, request.minor_version, false);
+  co_return request;
+}
+
+Task<Result<Response>> Connection::ReadResponse(bool body_expected, CancelToken token) {
+  UVPP_TRY_VOID(co_await impl_->DrainBody(token));
+
+  Response response;
+  std::size_t spent = 0;
+
+  std::string line;
+  for (;;) {
+    auto start = co_await impl_->ReadLine(&line, impl_->limits.max_head_bytes, &spent, token);
+    if (!start) co_return Error(start.error());
+    if (!line.empty()) break;
+  }
+
+  const int line_rc = impl_->ParseStatusLine(line, &response);
+  if (line_rc != 0) co_return Error(line_rc);
+
+  auto headers = co_await impl_->ReadHeaderBlock(&response.headers, &spent, token);
+  if (!headers) co_return Error(headers.error());
+
+  const bool expects_body = body_expected && response.status != 101 && response.status != 204 &&
+                            response.status != 304;
+  const int body_rc =
+      impl_->SetupBody(response.headers, false, response.minor_version, response.status,
+                       expects_body);
+  if (body_rc != 0) co_return Error(body_rc);
+
+  impl_->ApplyKeepAlive(response.headers, response.minor_version, false);
+  co_return response;
+}
+
+Task<Result<std::size_t>> Connection::ReadBodyChunk(std::string* out, CancelToken token) {
+  if (out == nullptr) co_return Error(UV_EINVAL);
+  out->clear();
+  co_return co_await impl_->ReadBodyChunkImpl(out, std::move(token));
+}
+
+Task<Result<std::string>> Connection::ReadBody(CancelToken token) {
+  std::string body;
+  for (;;) {
+    std::string piece;
+    auto read = co_await impl_->ReadBodyChunkImpl(&piece, token);
+    if (!read) co_return Error(read.error());
+    if (*read == 0) break;
+    if (body.size() + piece.size() > impl_->limits.max_body_bytes) {
+      co_return Error(UV_EMSGSIZE);
+    }
+    body += piece;
+  }
+  co_return body;
+}
+
+Task<Result<void>> Connection::WriteRequestHead(const Request& request, CancelToken token) {
+  if (!IsToken(request.method_text.empty() ? std::string_view(MethodText(request.method))
+                                          : std::string_view(request.method_text))) {
+    co_return Error(UV_EINVAL);
+  }
+  if (request.target.empty() || !IsFieldValue(request.target)) co_return Error(UV_EINVAL);
+  {
+    const int rc = ValidateHead(request.headers);
+    if (rc != 0) co_return Error(rc);
+  }
+
+  const std::string* transfer = request.headers.Get("Transfer-Encoding");
+  const std::string* length = request.headers.Get("Content-Length");
+  impl_->written = 0;
+  impl_->write_remaining = 0;
+  if (transfer != nullptr && ContainsToken(*transfer, "chunked")) {
+    impl_->write = Impl::Write::kChunked;
+  } else if (length != nullptr) {
+    std::uint64_t value = 0;
+    const int rc = ParseLength(*length, &value);
+    if (rc != 0) co_return Error(rc);
+    impl_->write = Impl::Write::kLength;
+    impl_->write_remaining = value;
+  } else {
+    impl_->write = Impl::Write::kNone;
+  }
+
+  impl_->ApplyKeepAlive(request.headers, request.minor_version, true);
+  // The serialized head is bound to a local: a temporary `std::string` converted to
+  // a view inside a `co_await` expression is destroyed at the wrong point by GCC 11.
+  const std::string bytes = SerializeRequestHead(request);
+  UVPP_TRY_VOID(co_await impl_->stream->Write(bytes, token));
+  co_return Result<void>();
+}
+
+Task<Result<void>> Connection::WriteResponseHead(const Response& response, CancelToken token) {
+  {
+    const int rc = ValidateHead(response.headers);
+    if (rc != 0) co_return Error(rc);
+  }
+
+  Response head = response;
+  const bool allows_body = StatusAllowsBody(response.status);
+  const bool has_transfer = head.headers.Has("Transfer-Encoding");
+  const bool has_length = head.headers.Has("Content-Length");
+
+  if (allows_body && !has_transfer && !has_length) {
+    if (head.minor_version >= 1) {
+      // Streaming without a known length: chunked is the only framing that keeps
+      // the connection reusable.
+      head.headers.Set("Transfer-Encoding", "chunked");
+    } else {
+      // HTTP/1.0 has no chunked: the body ends when the connection does.
+      head.headers.Set("Connection", "close");
+      head.minor_version = 0;
+    }
+  }
+
+  impl_->written = 0;
+  impl_->write_remaining = 0;
+  if (!allows_body) {
+    impl_->write = Impl::Write::kNone;
+  } else if (head.headers.Has("Transfer-Encoding") &&
+             ContainsToken(*head.headers.Get("Transfer-Encoding"), "chunked")) {
+    impl_->write = Impl::Write::kChunked;
+  } else if (head.headers.Has("Content-Length")) {
+    std::uint64_t value = 0;
+    const int rc = ParseLength(*head.headers.Get("Content-Length"), &value);
+    if (rc != 0) co_return Error(rc);
+    impl_->write = Impl::Write::kLength;
+    impl_->write_remaining = value;
+  } else {
+    impl_->write = Impl::Write::kClose;
+  }
+
+  impl_->ApplyKeepAlive(head.headers, head.minor_version, true);
+
+  const std::string bytes = SerializeResponseHead(head);
+  UVPP_TRY_VOID(co_await impl_->stream->Write(bytes, token));
+  co_return Result<void>();
+}
+
+Task<Result<std::size_t>> Connection::WriteBody(std::string_view data, CancelToken token) {
+  switch (impl_->write) {
+    case Impl::Write::kNone:
+      if (data.empty()) co_return std::size_t{0};
+      co_return Error(UV_EPROTO);  // the head announced no body
+
+    case Impl::Write::kLength: {
+      if (impl_->written + data.size() > impl_->write_remaining) co_return Error(UV_EINVAL);
+      auto written = co_await impl_->stream->Write(data, token);
+      if (!written) co_return Error(written.error());
+      impl_->written += *written;
+      co_return *written;
+    }
+
+    case Impl::Write::kChunked: {
+      if (data.empty()) co_return std::size_t{0};
+      const std::string prefix = Hex(data.size()) + "\r\n";
+      const std::string_view parts[3] = {prefix, data, std::string_view("\r\n", 2)};
+      auto written =
+          co_await impl_->stream->WriteV(std::span<const std::string_view>(parts, 3), token);
+      if (!written) co_return Error(written.error());
+      impl_->written += data.size();
+      co_return data.size();
+    }
+
+    case Impl::Write::kClose: {
+      auto written = co_await impl_->stream->Write(data, token);
+      if (!written) co_return Error(written.error());
+      impl_->written += *written;
+      co_return *written;
+    }
+  }
+  co_return Error(UV_EPROTO);
+}
+
+Task<Result<void>> Connection::EndBody(CancelToken token) {
+  switch (impl_->write) {
+    case Impl::Write::kNone:
+    case Impl::Write::kClose:
+      impl_->write = Impl::Write::kNone;
+      co_return Result<void>();
+
+    case Impl::Write::kLength:
+      if (impl_->written != impl_->write_remaining) co_return Error(UV_EPROTO);
+      impl_->write = Impl::Write::kNone;
+      co_return Result<void>();
+
+    case Impl::Write::kChunked:
+      impl_->write = Impl::Write::kNone;
+      UVPP_TRY_VOID(co_await impl_->stream->Write(std::string_view("0\r\n\r\n", 5), token));
+      co_return Result<void>();
+  }
+  co_return Error(UV_EPROTO);
+}
+
+Task<Result<void>> Connection::WriteRequest(const Request& request, std::string_view body,
+                                            CancelToken token) {
+  Request head = request;
+  const bool chunked = head.headers.Has("Transfer-Encoding");
+  if (!chunked && !head.headers.Has("Content-Length")) {
+    head.headers.Set("Content-Length", std::to_string(body.size()));
+  }
+  UVPP_TRY_VOID(co_await WriteRequestHead(head, token));
+  if (!body.empty()) UVPP_TRY_VOID(co_await WriteBody(body, token));
+  UVPP_TRY_VOID(co_await EndBody(token));
+  co_return Result<void>();
+}
+
+Task<Result<void>> Connection::WriteResponse(const Response& response, std::string_view body,
+                                             CancelToken token) {
+  Response head = response;
+  const bool chunked = head.headers.Has("Transfer-Encoding");
+  if (!chunked && !head.headers.Has("Content-Length") && StatusAllowsBody(head.status)) {
+    head.headers.Set("Content-Length", std::to_string(body.size()));
+  }
+  UVPP_TRY_VOID(co_await WriteResponseHead(head, token));
+  if (!body.empty()) UVPP_TRY_VOID(co_await WriteBody(body, token));
+  UVPP_TRY_VOID(co_await EndBody(token));
+  co_return Result<void>();
+}
+
+Task<Result<void>> Connection::WriteContinue(CancelToken token) {
+  auto written = co_await impl_->stream->Write(
+      std::string_view("HTTP/1.1 100 Continue\r\n\r\n", 25), std::move(token));
+  if (!written) co_return Error(written.error());
+  co_return Result<void>();
+}
+
+std::string Connection::TakeBuffered() {
+  std::string buffered = std::move(impl_->buffer);
+  impl_->buffer.clear();
+  impl_->body = Impl::Body::kDone;
+  impl_->body_pending = false;
+  return buffered;
+}
+
+bool Connection::body_pending() const { return impl_->body_pending; }
+
+bool Connection::keep_alive() const { return impl_->keep_alive; }
+
+}  // namespace http
+
+}  // namespace uvpp

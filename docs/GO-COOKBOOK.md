@@ -18,7 +18,7 @@ if (!waited && request.IsTimeout()) {
 
 - 值不可变：`WithValue` / `WithCancel` / `WithTimeout` 返回子 Context，拷贝共享取消状态。
 - 取消沿父子链单向传播；传给支持 `CancelToken` 的 awaiter 即可随时中断。
-- 可运行示例：`examples/go_context.cc`（`./build/uvpp_example_go_context`）。
+- 可运行示例：`examples/core/go_context.cc`（`./build/uvpp_example_go_context`）。
 
 ## 2. Channel：生产消费、缓冲、关闭/EOF
 
@@ -33,7 +33,7 @@ auto v = co_await jobs.Recv();
 
 - `capacity == 0` 是无缓冲（直接握手）；读写均在 loop 线程；跨线程生产者先 `Post`。
 - `Channel::Range(fn)` 读到关闭返回正常结束；`Len()/Cap()` 可观测。
-- 可运行示例：`examples/go_channel.cc`（`./build/uvpp_example_go_channel`）。
+- 可运行示例：`examples/core/go_channel.cc`（`./build/uvpp_example_go_channel`）。
 
 ## 3. Select：channel / timer / context 多路等待
 
@@ -47,7 +47,7 @@ auto index = co_await Select(
 - 非 default case 随机顺序尝试，最多执行一次 channel 操作；未命中分支持久化注册会被清理。
 - 支持 `SelectRecv` / `SelectSend` / `SelectSleep` / `SelectCancel` / `SelectHandle` / `SelectDefault`。
 - 显式 token 重载：`co_await Select(ctx.Done(), cases...)`。
-- 可运行示例：`examples/go_select.cc`（`./build/uvpp_example_go_select`）。
+- 可运行示例：`examples/core/go_select.cc`（`./build/uvpp_example_go_select`）。
 
 ## 4. ErrGroup：限流、首错取消兄弟、聚合错误
 
@@ -59,7 +59,7 @@ auto result = co_await group;   // 首个失败错误；兄弟被取消（UV_ECA
 
 - `limit` 为 FIFO 并发上限；排队期间被组取消不记失败；`aggregate_errors` 时 `errors()` 记录全部非取消失败。
 - 组必须在 loop 线程创建并等待（或作为 loop 上协程的局部对象）；先 `Go` 后 `co_await`。
-- 可运行示例：`examples/go_errgroup.cc`（`./build/uvpp_example_go_errgroup`）。
+- 可运行示例：`examples/core/go_errgroup.cc`（`./build/uvpp_example_go_errgroup`）。
 
 ## 5. Ticker：周期触发、Reset、Stop/EOF
 
@@ -70,7 +70,7 @@ ticker.Reset(5ms);
 ticker.Stop();                         // 缓冲 tick 先交付，随后 Tick() 返回 UV_EOF
 ```
 
-- 可运行示例：`examples/go_ticker.cc`（`./build/uvpp_example_go_ticker`）。
+- 可运行示例：`examples/core/go_ticker.cc`（`./build/uvpp_example_go_ticker`）。
 - 一次性等待用 `After(delay, token)`；回调定时器用 `AfterFunc(loop, delay, fn)`。
 
 ## 6. 公平性与观测约定

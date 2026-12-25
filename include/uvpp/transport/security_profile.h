@@ -13,8 +13,8 @@
 /// certificate rotation (new connections pick up the rotated context; existing
 /// streams keep their old one) and expiry reporting.  When `UVPP_TLS` is off,
 /// `Create()` returns `UV_ENOTSUP` while the profile/config types stay visible.
-#include <uvpp/export.h>
-#include <uvpp/result.h>
+#include <uvpp/core/export.h>
+#include <uvpp/core/result.h>
 
 #include <cstdint>
 #include <memory>

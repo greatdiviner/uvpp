@@ -1,0 +1,198 @@
+// uvpp - a small RAII / smart-pointer C++ wrapper around libuv.
+//
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <uvpp/core/cancel.h>
+#include <uvpp/core/export.h>
+#include <uvpp/core/result.h>
+#include <uvpp/core/stream.h>
+#include <uvpp/core/task.h>
+
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace uvpp {
+
+namespace http {
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 as a message layer over any Stream
+// ---------------------------------------------------------------------------
+//
+// The layer does exactly three things, because those three are where every
+// hand-written HTTP implementation loses days:
+//
+//   * **head framing**: start line + header block, bounded by a byte budget and a
+//     header count, validated before anything is allowed near a sink (a CR or LF
+//     inside a name or value is rejected, not sanitised);
+//   * **body framing**: `Content-Length`, `Transfer-Encoding: chunked`, or
+//     close-delimited - picked from the head, with the RFC 9112 precedence
+//     (chunked wins over a stray Content-Length) and no guessing;
+//   * **reuse**: keep-alive is a property of the head (version plus the
+//     `Connection` token list), so `keep_alive()` answers "may I read the next
+//     request" without the caller re-deriving it.
+//
+// It does *not* do routing, cookies, content negotiation, compression, or
+// connection pooling. Those are application policy or belong one layer up (the
+// filter chain already compresses, `TlsStream` already encrypts).
+//
+// Bodies are streamed, never buffered wholesale: `ReadBodyChunk` / `WriteBody`
+// hand you pieces, `ReadBody` is a bounded convenience for small ones. A request
+// head without `Content-Length` has no body; a response head without either
+// framing header is close-delimited (HTTP/1.0 style) and the connection is not
+// reusable.
+
+struct Header {
+  std::string name;
+  std::string value;
+};
+
+/// Ordered, case-insensitive-on-lookup header list. Order is preserved because
+/// proxies and signatures care; duplicates are preserved because `Set-Cookie`
+/// and friends are legitimately repeated.
+class UVPP_API Headers {
+ public:
+  void Add(std::string name, std::string value);
+  void Set(std::string_view name, std::string_view value);  // replaces all
+  bool Has(std::string_view name) const;
+  /// First value for `name`, or nullptr.
+  const std::string* Get(std::string_view name) const;
+  std::vector<std::string> GetAll(std::string_view name) const;
+  void Remove(std::string_view name);
+  const std::vector<Header>& entries() const { return entries_; }
+  std::size_t size() const { return entries_.size(); }
+  void Clear() { entries_.clear(); }
+
+ private:
+  std::vector<Header> entries_;
+};
+
+std::string_view Trim(std::string_view text);                  // optional whitespace
+bool IEquals(std::string_view a, std::string_view b);          // ASCII case-insensitive
+bool ContainsToken(std::string_view list, std::string_view token);  // comma list
+
+enum class Method {
+  kGet,
+  kHead,
+  kPost,
+  kPut,
+  kDelete,
+  kConnect,
+  kOptions,
+  kTrace,
+  kPatch,
+  kOther,
+};
+
+const char* MethodText(Method method);
+Method MethodFromString(std::string_view text);
+const char* StatusText(int status);  // "" for an unknown code
+
+struct Limits {
+  /// Start line plus header block, in bytes.
+  std::size_t max_head_bytes = 32 * 1024;
+  std::size_t max_headers = 100;
+  /// Whole-body convenience calls and `ReadBody` refuse past this; streaming
+  /// calls are unaffected (the caller owns its own budget).
+  std::size_t max_body_bytes = 64 * 1024 * 1024;
+  /// One chunk (or one close-delimited read) may not exceed this.
+  std::size_t max_chunk_bytes = 8 * 1024 * 1024;
+};
+
+struct Request {
+  Method method = Method::kGet;
+  std::string method_text;  ///< exact token (always set; `method` is kOther for extensions)
+  std::string target;       ///< origin-form path, or absolute-form as sent
+  int minor_version = 1;    ///< 0 for HTTP/1.0, 1 for HTTP/1.1
+  Headers headers;
+
+  void SetMethod(Method value);
+};
+
+struct Response {
+  int status = 200;
+  std::string reason;  ///< empty means `StatusText(status)`
+  int minor_version = 1;
+  Headers headers;
+};
+
+/// One endpoint of one HTTP/1.1 connection.
+class UVPP_API Connection {
+ public:
+  Connection(const Connection&) = delete;
+  Connection& operator=(const Connection&) = delete;
+  ~Connection();
+
+  static std::shared_ptr<Connection> Create(std::shared_ptr<Stream> stream, Limits limits = {},
+                                           int* error = nullptr);
+
+  std::shared_ptr<Stream> stream() const;
+  const Limits& limits() const;
+
+  // --- reading -----------------------------------------------------------------
+
+  /// Reads one request head (and sets up its body framing).
+  ///
+  /// `UV_EOF` means the peer closed cleanly between requests: that is how a
+  /// keep-alive connection ends, not an error.
+  Task<Result<Request>> ReadRequest(CancelToken token = {});
+
+  /// Reads one response head. `body_expected == false` for a `HEAD` request or a
+  /// `101`/`204`/`304` response, where no body follows.
+  Task<Result<Response>> ReadResponse(bool body_expected = true, CancelToken token = {});
+
+  /// Next piece of the body; `0` means the body ended. Never blocks for a full
+  /// message: whatever arrived is handed over.
+  Task<Result<std::size_t>> ReadBodyChunk(std::string* out, CancelToken token = {});
+
+  /// Whole body, bounded by `Limits::max_body_bytes`.
+  Task<Result<std::string>> ReadBody(CancelToken token = {});
+
+  // --- writing -----------------------------------------------------------------
+
+  Task<Result<void>> WriteRequestHead(const Request& request, CancelToken token = {});
+  /// Adds `Transfer-Encoding: chunked` when the head has no `Content-Length`
+  /// (and the status allows a body), so a streamed response needs no extra call.
+  Task<Result<void>> WriteResponseHead(const Response& response, CancelToken token = {});
+
+  /// One piece of the body. Framing follows the head written above.
+  Task<Result<std::size_t>> WriteBody(std::string_view data, CancelToken token = {});
+  /// Terminates a chunked body; checks a `Content-Length` body was complete.
+  Task<Result<void>> EndBody(CancelToken token = {});
+
+  /// Head + body + terminator in one call (sets `Content-Length` when the caller
+  /// did not choose chunked framing).
+  Task<Result<void>> WriteRequest(const Request& request, std::string_view body,
+                                  CancelToken token = {});
+  Task<Result<void>> WriteResponse(const Response& response, std::string_view body,
+                                   CancelToken token = {});
+
+  /// `HTTP/1.1 100 Continue\r\n\r\n`, for a server that inspects the head first.
+  Task<Result<void>> WriteContinue(CancelToken token = {});
+
+  // --- state -------------------------------------------------------------------
+
+  /// May another message be exchanged on this connection? Answers from the last
+  /// head read or written (version plus the `Connection` token list).
+  bool keep_alive() const;
+  /// Bytes read past the last head; a protocol that takes the connection over
+  /// (WebSocket) must consume them before reading its own framing.
+  std::string TakeBuffered();
+  /// Body framing chosen from the current head.
+  bool body_pending() const;
+
+ private:
+  Connection();
+
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace http
+
+}  // namespace uvpp

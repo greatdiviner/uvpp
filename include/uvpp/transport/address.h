@@ -14,9 +14,9 @@
 /// must be resolved through `Resolver` first, so `ToEndpoint()` returns
 /// `UV_EAI_NONAME` instead of silently doing blocking DNS.
 
-#include <uvpp/endpoint.h>
-#include <uvpp/export.h>
-#include <uvpp/result.h>
+#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/export.h>
+#include <uvpp/core/result.h>
 
 #include <cstdint>
 #include <string>

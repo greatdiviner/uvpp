@@ -11,12 +11,12 @@
 /// eviction, optional peer circuit breaking and low-cardinality metrics.  It is
 /// transport-agnostic: TCP/KCP/QUIC/P2P streams are adopted through the same
 /// `Stream` interface and carry a `ConnectionContext`.
-#include <uvpp/cancel.h>
-#include <uvpp/circuit_breaker.h>
-#include <uvpp/connection_state.h>
-#include <uvpp/export.h>
-#include <uvpp/metric_sink.h>
-#include <uvpp/stream.h>
+#include <uvpp/core/cancel.h>
+#include <uvpp/resilience/circuit_breaker.h>
+#include <uvpp/transport/connection_state.h>
+#include <uvpp/core/export.h>
+#include <uvpp/observability/metric_sink.h>
+#include <uvpp/core/stream.h>
 #include <uvpp/transport/context.h>
 
 #include <chrono>

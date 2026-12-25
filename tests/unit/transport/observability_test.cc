@@ -9,18 +9,18 @@
 #include <string>
 #include <vector>
 
-#include <uvpp/loop_thread.h>
-#include <uvpp/metrics.h>
-#include <uvpp/mock_stream.h>
-#include <uvpp/transport.h>
+#include <uvpp/core/loop_thread.h>
+#include <uvpp/observability/metrics.h>
+#include <uvpp/core/mock_stream.h>
+#include <uvpp/transport/transport.h>
 #include <uvpp/transport/manager.h>
 #include <uvpp/transport/metrics.h>
 #if defined(UVPP_HAS_RPC) && UVPP_HAS_RPC
-#include <uvpp/rpc.h>
+#include <uvpp/rpc/rpc.h>
 #endif
 
-#include "../../test_framework.h"
-#include "../../test_support.h"
+#include "test_framework.h"
+#include "test_support.h"
 
 using namespace std::chrono_literals;
 

@@ -10,13 +10,13 @@
 #include <string>
 #include <vector>
 
-#include <uvpp/loop_thread.h>
-#include <uvpp/mock_stream.h>
-#include <uvpp/p2p_mux.h>
+#include <uvpp/core/loop_thread.h>
+#include <uvpp/core/mock_stream.h>
+#include <uvpp/p2p/p2p_mux.h>
 #include <uvpp/uvpp.h>
 
-#include "../../test_framework.h"
-#include "../../test_support.h"
+#include "test_framework.h"
+#include "test_support.h"
 
 using namespace std::chrono_literals;
 using uvpp::CancelToken;

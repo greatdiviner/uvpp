@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Validate uvpp module layout: include paths exist and dependency directions hold.
+
+Usage: python3 scripts/ci/check_layers.py [--report]
+Default exits non-zero on any violation; --report prints violations but exits 0.
+"""
+from __future__ import annotations
+import argparse, re, sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+MODULES = {'core': ['async', 'buffer', 'cache', 'cancel', 'clock', 'codec', 'combinators', 'config', 'context', 'coro_io', 'error', 'export', 'go', 'handle', 'hash', 'loop', 'loop_pool', 'loop_thread', 'mock_stream', 'phases', 'poll', 'result', 'select', 'signal', 'stall', 'stream', 'task', 'timer', 'tlv', 'util', 'work'], 'platform': ['dns', 'fs', 'interface', 'os', 'process', 'random', 'resolve', 'socket_options', 'url'], 'transport': ['connection_state', 'datagram', 'dialer', 'dtls', 'endpoint', 'kcp', 'kcp_auth', 'kcp_migration', 'kcp_stream', 'kcp_v2', 'path_mtu', 'pipe', 'quic', 'service', 'stream_client', 'stream_server', 'tcp', 'tls', 'transport', 'transport_address', 'transport_context', 'transport_manager', 'transport_node', 'transport_router', 'transports', 'udp'], 'web': ['compress', 'filter', 'http', 'http_client', 'http_pool', 'http_server', 'http_service', 'websocket', 'ws_client'], 'p2p': ['ice', 'nat', 'p2p', 'p2p_crypto', 'p2p_kcp', 'p2p_metrics', 'p2p_mux', 'p2p_negotiate', 'p2p_path', 'p2p_scenario_metrics', 'p2p_signaling_wire', 'p2p_socket_group', 'p2p_transport', 'p2p_udp', 'p2p_wire', 'stun', 'turn'], 'signaling': ['discovery', 'signal_channel', 'signaling', 'signaling_catalog', 'signaling_negotiate', 'signaling_ops', 'signaling_policy', 'signaling_query', 'signaling_router', 'signaling_transport'], 'pcdn': ['block', 'deploy_task', 'heat', 'pcdn_scheduler', 'pcdn_server', 'piece', 'resource', 'transfer'], 'resilience': ['bandwidth_estimator', 'circuit_breaker', 'fec', 'probe', 'quality', 'rate_limit', 'tap', 'throttle'], 'observability': ['log', 'log_mmap', 'metric_sink', 'metrics', 'trace'], 'rpc': ['rpc']}
+ROOT_ALLOWED = {"uvpp.h", "version.h"}
+DEPENDENCIES = {
+    "core": set(),
+    "platform": {"core"},
+    "observability": {"core"},
+    "transport": {"core", "platform"},
+    "resilience": {"core", "platform", "transport"},
+    "web": {"core", "platform", "transport"},
+    "rpc": {"core", "transport"},
+    "p2p": {"core", "platform", "transport", "resilience"},
+    "signaling": {"core", "platform", "transport", "p2p"},
+    "pcdn": {"core", "platform", "transport", "p2p", "signaling"},
+}
+# Baseline captured at the v5.0.0 mechanical layout migration: these edges
+# already existed in the monolithic tree and are tracked for later cleanup.
+# Any NEW cross-module dependency fails this check.
+GRANDFATHERED = {
+    "include/uvpp/core/coro_io.h": ['platform', 'transport'],
+    "include/uvpp/core/stream.h": ['transport'],
+    "include/uvpp/pcdn/pcdn_server.h": ['resilience'],
+    "include/uvpp/platform/interface.h": ['transport'],
+    "include/uvpp/signaling/signaling_catalog.h": ['resilience'],
+    "include/uvpp/signaling/signaling_negotiate.h": ['resilience'],
+    "include/uvpp/signaling/signaling_query.h": ['resilience'],
+    "include/uvpp/transport/access_policy.h": ['resilience'],
+    "include/uvpp/transport/manager.h": ['resilience'],
+    "include/uvpp/transport/qos_policy.h": ['resilience'],
+    "include/uvpp/transport/stream_adapter.h": ['p2p', 'web'],
+    "include/uvpp/transport/transport.h": ['signaling'],
+    "include/uvpp/transport/transport_router.h": ['resilience'],
+    "include/uvpp/transport/transports.h": ['web'],
+    "src/core/handle.cc": ['pcdn'],
+    "src/core/loop.cc": ['pcdn', 'platform'],
+    "src/observability/trace.cc": ['platform'],
+    "src/p2p/p2p_signaling_wire.cc": ['signaling'],
+    "src/platform/process.cc": ['transport'],
+    "src/platform/resolve.cc": ['transport'],
+    "src/resilience/probe.cc": ['web'],
+    "src/signaling/signaling_negotiate.cc": ['resilience'],
+    "src/transport/address.cc": ['p2p'],
+    "src/transport/migration.cc": ['p2p'],
+    "tests/unit/core/test_config.cc": ['signaling'],
+    "tests/unit/transport/observability_test.cc": ['rpc'],
+    "tests/unit/transport/plugins_test.cc": ['p2p'],
+    "tests/unit/transport/stream_adapter_test.cc": ['p2p'],
+    "tests/unit/transport/test_transport_router.cc": ['resilience'],
+}
+
+INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]uvpp/([^>"]+)[>"]', re.MULTILINE)
+
+def file_module(rel: str):
+    parts = Path(rel).parts
+    if len(parts) >= 3 and parts[0] == "include" and parts[1] == "uvpp":
+        return parts[2] if parts[2] in MODULES and len(parts) >= 3 else None
+    if len(parts) >= 2 and parts[0] == "src" and parts[1] in MODULES:
+        return parts[1]
+    if len(parts) >= 4 and parts[0] == "tests" and parts[1] == "unit" and parts[2] in MODULES:
+        return parts[2]
+    if len(parts) >= 3 and parts[0] == "examples" and parts[1] in MODULES:
+        return parts[1]
+    return None
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--report", action="store_true")
+    args = ap.parse_args()
+    violations = []
+    grandfathered = 0
+    # root directory must contain only root entry headers as files
+    inc_root = ROOT / "include" / "uvpp"
+    for p in sorted(inc_root.iterdir()):
+        if p.is_file() and p.name not in ROOT_ALLOWED:
+            violations.append(f"stale root header: include/uvpp/{p.name}")
+    # all module headers must belong to declared module mapping
+    for m, hs in MODULES.items():
+        for h in hs:
+            p = inc_root / m / f"{h}.h"
+            if not p.is_file():
+                violations.append(f"missing declared header: include/uvpp/{m}/{h}.h")
+    # scan includes
+    scan_roots = ["include", "src", "tests", "examples", "benchmarks"]
+    for base in scan_roots:
+        b = ROOT / base
+        if not b.exists(): continue
+        for p in b.rglob("*"):
+            if not p.is_file() or p.suffix not in (".h", ".hh", ".hpp", ".cc", ".c", ".cpp"):
+                continue
+            rel = p.relative_to(ROOT).as_posix()
+            src_mod = file_module(rel)
+            for inc in INCLUDE_RE.findall(p.read_text(errors="ignore")):
+                target = inc_root / inc
+                if not target.is_file():
+                    violations.append(f"{rel}: include <uvpp/{inc}> does not exist")
+                    continue
+                parts = Path(inc).parts
+                if len(parts) == 1:
+                    if parts[0] not in ROOT_ALLOWED:
+                        violations.append(f"{rel}: non-module root include <uvpp/{inc}>")
+                    continue
+                dst_mod = parts[0]
+                if dst_mod not in MODULES:
+                    violations.append(f"{rel}: include <uvpp/{inc}> is not under a module")
+                    continue
+                if src_mod in DEPENDENCIES and dst_mod != src_mod:
+                    if dst_mod != "observability" and dst_mod not in DEPENDENCIES[src_mod]:
+                        line = f"{rel}: forbidden dependency {src_mod} -> {dst_mod} (<uvpp/{inc}>)"
+                        if dst_mod in GRANDFATHERED.get(rel, ()):
+                            grandfathered += 1
+                        else:
+                            violations.append(line)
+    if violations:
+        print(f"uvpp layout check: {len(violations)} violation(s)")
+        for v in violations:
+            print("  " + v)
+        return 0 if args.report else 1
+    print(f"uvpp layout check: OK (0 new violations, {grandfathered} grandfathered baseline edges)")
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

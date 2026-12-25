@@ -302,7 +302,7 @@ endfunction()
 # uv_pipe_bind2 / uv_pipe_connect2 arrived in 1.41 and are the only way to pass
 # an abstract-namespace name (a leading NUL). Without them uvpp still builds,
 # but Pipe::Name() has to reject such names at run time - a silent downgrade.
-# Fail at configure time instead, and let src/version.cc enforce the same floor
+# Fail at configure time instead, and let src/core/version.cc enforce the same floor
 # with a static_assert for providers whose headers we cannot inspect here.
 function(uvpp_require_libuv_version)
   set(_uvpp_hdr "")
@@ -316,7 +316,7 @@ function(uvpp_require_libuv_version)
   endforeach()
 
   if(_uvpp_hdr STREQUAL "")
-    message(STATUS "uvpp: uv/version.h not found; the static_assert in src/version.cc "
+    message(STATUS "uvpp: uv/version.h not found; the static_assert in src/core/version.cc "
                    "still enforces the ${UVPP_LIBUV_MIN_VERSION} floor at compile time")
     return()
   endif()
@@ -460,79 +460,79 @@ else()
 endif()
 
 add_library(uvpp ${UVPP_LIBRARY_TYPE}
-  src/async.cc
-  src/cancel.cc
-  src/clock.cc
-  src/coro_io.cc
-  src/endpoint.cc
-  src/error.cc
-  src/handle.cc
-  src/loop.cc
-  src/loop_thread.cc
-  src/loop_pool.cc
-  src/phases.cc
-  src/pipe.cc
-  src/poll.cc
-  src/signal.cc
-  src/socket_options.cc
-  src/interface.cc
-  src/os.cc
-  src/process.cc
-  src/random.cc
-  src/buffer.cc
-  src/stream.cc
-  src/service.cc
-  src/datagram.cc
-  src/stream_client.cc
-  src/stream_server.cc
-  src/dns.cc
-  src/dialer.cc
-  src/codec.cc
-  src/mock_stream.cc
-  src/filter.cc
-  src/hash.cc
-  src/block.cc
-  src/resource.cc
-  src/throttle.cc
-  src/path_mtu.cc
-  src/trace.cc
-  src/stall.cc
-  src/log.cc
-  src/log_mmap.cc
-  src/metrics.cc
-  src/quality.cc
-  src/config.cc
-  src/probe.cc
-  src/bandwidth_estimator.cc
-  src/connection_state.cc
-  src/transport_router.cc
-  src/rate_limit.cc
-  src/util.cc
-  src/filter_deflate.cc
-  src/filter_crypto.cc
-  src/stream_adapters.cc
+  src/core/async.cc
+  src/core/cancel.cc
+  src/core/clock.cc
+  src/core/coro_io.cc
+  src/transport/endpoint.cc
+  src/core/error.cc
+  src/core/handle.cc
+  src/core/loop.cc
+  src/core/loop_thread.cc
+  src/core/loop_pool.cc
+  src/core/phases.cc
+  src/transport/pipe.cc
+  src/core/poll.cc
+  src/core/signal.cc
+  src/platform/socket_options.cc
+  src/platform/interface.cc
+  src/platform/os.cc
+  src/platform/process.cc
+  src/platform/random.cc
+  src/core/buffer.cc
+  src/core/stream.cc
+  src/transport/service.cc
+  src/transport/datagram.cc
+  src/transport/stream_client.cc
+  src/transport/stream_server.cc
+  src/platform/dns.cc
+  src/transport/dialer.cc
+  src/core/codec.cc
+  src/core/mock_stream.cc
+  src/web/filter.cc
+  src/core/hash.cc
+  src/pcdn/block.cc
+  src/pcdn/resource.cc
+  src/resilience/throttle.cc
+  src/transport/path_mtu.cc
+  src/observability/trace.cc
+  src/core/stall.cc
+  src/observability/log.cc
+  src/observability/log_mmap.cc
+  src/observability/metrics.cc
+  src/resilience/quality.cc
+  src/core/config.cc
+  src/resilience/probe.cc
+  src/resilience/bandwidth_estimator.cc
+  src/transport/connection_state.cc
+  src/transport/transport_router.cc
+  src/resilience/rate_limit.cc
+  src/core/util.cc
+  src/web/filter_deflate.cc
+  src/web/filter_crypto.cc
+  src/transport/stream_adapters.cc
   src/transport/address.cc
   src/transport/context.cc
   src/transport/kind.cc
-  src/stun.cc
-  src/nat.cc
-  src/tlv.cc
-  src/ice.cc
-  src/turn.cc
-  src/signaling.cc
-  src/signaling_catalog.cc
-  src/signaling_query.cc
-  src/signaling_negotiate.cc
-  src/signaling_policy.cc
-  src/signaling_ops.cc
-  src/signaling_router.cc
-  src/p2p.cc
-  src/task.cc
-  src/tcp.cc
-  src/timer.cc
-  src/udp.cc
-  src/version.cc
-  src/work.cc)
+  src/p2p/stun.cc
+  src/p2p/nat.cc
+  src/core/tlv.cc
+  src/p2p/ice.cc
+  src/p2p/turn.cc
+  src/signaling/signaling.cc
+  src/signaling/signaling_catalog.cc
+  src/signaling/signaling_query.cc
+  src/signaling/signaling_negotiate.cc
+  src/signaling/signaling_policy.cc
+  src/signaling/signaling_ops.cc
+  src/signaling/signaling_router.cc
+  src/p2p/p2p.cc
+  src/core/task.cc
+  src/transport/tcp.cc
+  src/core/timer.cc
+  src/transport/udp.cc
+  src/core/version.cc
+  src/core/work.cc)
 
 add_library(uvpp::uvpp ALIAS uvpp)
 
@@ -585,36 +585,36 @@ endif()
 
 if(UVPP_TRANSFER_RANGE)
   target_sources(uvpp PRIVATE
-    src/transfer/range.cc
-    src/transfer/piece_source.cc)
+    src/pcdn/transfer/range.cc
+    src/pcdn/transfer/piece_source.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSFER_RANGE=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSFER_RANGE=0)
 endif()
 
 if(UVPP_DISCOVERY)
-  target_sources(uvpp PRIVATE src/discovery.cc)
+  target_sources(uvpp PRIVATE src/signaling/discovery.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_DISCOVERY=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_DISCOVERY=0)
 endif()
 
 if(UVPP_TAP)
-  target_sources(uvpp PRIVATE src/tap.cc)
+  target_sources(uvpp PRIVATE src/resilience/tap.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TAP=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TAP=0)
 endif()
 
 if(UVPP_SIGNAL_CHANNEL)
-  target_sources(uvpp PRIVATE src/signal_channel.cc)
+  target_sources(uvpp PRIVATE src/signaling/signal_channel.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_SIGNAL_CHANNEL=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_SIGNAL_CHANNEL=0)
 endif()
 
 if(UVPP_RPC)
-  target_sources(uvpp PRIVATE src/rpc.cc)
+  target_sources(uvpp PRIVATE src/rpc/rpc.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_RPC=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_RPC=0)
@@ -622,7 +622,7 @@ endif()
 
 
 if(UVPP_FEC)
-  target_sources(uvpp PRIVATE src/fec.cc)
+  target_sources(uvpp PRIVATE src/resilience/fec.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_FEC=1)
 endif()
 
@@ -633,7 +633,7 @@ endif()
 if(UVPP_KCP)
   # Compiled straight into uvpp (a separate static lib would have to join the
   # export set, and it is not part of the public interface at all).
-  target_sources(uvpp PRIVATE src/kcp.cc src/kcp_stream.cc third_party/kcp/ikcp.c)
+  target_sources(uvpp PRIVATE src/transport/kcp.cc src/transport/kcp_stream.cc third_party/kcp/ikcp.c)
   target_include_directories(uvpp SYSTEM PRIVATE third_party/kcp)
   # Vendored upstream code: build it as-is, but keep its warnings out of our log.
   if(MSVC)
@@ -643,7 +643,7 @@ if(UVPP_KCP)
   endif()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP=1)
   if(UVPP_KCP_CONV_MIGRATION)
-    target_sources(uvpp PRIVATE src/kcp_migration.cc src/kcp_v2.cc)
+    target_sources(uvpp PRIVATE src/transport/kcp_migration.cc src/transport/kcp_v2.cc)
     target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP_CONV_MIGRATION=1)
   else()
     target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP_CONV_MIGRATION=0)
@@ -657,9 +657,9 @@ endif()
 # requires UVPP_QUIC, TLS-TCP requires UVPP_TLS, and KCP's built-in optional
 # FEC layer is compiled with UVPP_KCP_FEC (runtime opt-in per session).
 if(UVPP_P2P_NEGOTIATION)
-  target_sources(uvpp PRIVATE src/p2p_negotiate.cc src/signaling_transport.cc src/p2p_wire.cc
-                           src/p2p_transport.cc src/p2p_signaling_wire.cc
-                           src/p2p_scenario_metrics.cc)
+  target_sources(uvpp PRIVATE src/p2p/p2p_negotiate.cc src/signaling/signaling_transport.cc src/p2p/p2p_wire.cc
+                           src/p2p/p2p_transport.cc src/p2p/p2p_signaling_wire.cc
+                           src/p2p/p2p_scenario_metrics.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_NEGOTIATION=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_NEGOTIATION=0)
@@ -667,13 +667,13 @@ endif()
 set(_uvpp_p2p_crypto_available FALSE)
 if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_CRYPTO AND (UVPP_TLS OR UVPP_FILTER_CRYPTO))
   set(_uvpp_p2p_crypto_available TRUE)
-  target_sources(uvpp PRIVATE src/p2p_crypto.cc)
+  target_sources(uvpp PRIVATE src/p2p/p2p_crypto.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_CRYPTO=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_CRYPTO=0)
 endif()
 if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_PROTOBUF_WIRE)
-  target_sources(uvpp PRIVATE src/p2p_signaling_wire.cc)
+  target_sources(uvpp PRIVATE src/p2p/p2p_signaling_wire.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_PROTOBUF_WIRE=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_PROTOBUF_WIRE=0)
@@ -681,19 +681,19 @@ endif()
 set(_uvpp_p2p_udp_available FALSE)
 if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_UDP)
   set(_uvpp_p2p_udp_available TRUE)
-  target_sources(uvpp PRIVATE src/p2p_udp.cc src/p2p_path.cc)
+  target_sources(uvpp PRIVATE src/p2p/p2p_udp.cc src/p2p/p2p_path.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_UDP=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_UDP=0)
 endif()
 if(_uvpp_p2p_udp_available AND UVPP_P2P_MULTI_SOCKET)
-  target_sources(uvpp PRIVATE src/p2p_socket_group.cc)
+  target_sources(uvpp PRIVATE src/p2p/p2p_socket_group.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_MULTI_SOCKET=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_MULTI_SOCKET=0)
 endif()
 if(_uvpp_p2p_udp_available AND UVPP_P2P_KCP AND UVPP_KCP AND UVPP_KCP_CONV_MIGRATION)
-  target_sources(uvpp PRIVATE src/p2p_kcp.cc)
+  target_sources(uvpp PRIVATE src/p2p/p2p_kcp.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_KCP=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_KCP=0)
@@ -729,9 +729,9 @@ endif()
 # HTTP/1.1 and WebSocket: head/body framing and frame codec. Message layers only -
 # they never touch a socket themselves, so nothing here needs a dependency.
 if(UVPP_HTTP)
-  target_sources(uvpp PRIVATE src/http.cc src/websocket.cc src/url.cc src/compress.cc
-                              src/http_server.cc src/http_service.cc src/http_client.cc src/http_pool.cc
-                              src/ws_client.cc)
+  target_sources(uvpp PRIVATE src/web/http.cc src/web/websocket.cc src/platform/url.cc src/web/compress.cc
+                              src/web/http_server.cc src/web/http_service.cc src/web/http_client.cc src/web/http_pool.cc
+                              src/web/ws_client.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_HTTP=1)
 endif()
 
@@ -740,12 +740,12 @@ endif()
 # pool flavour builds everywhere (it is also the fallback and always linked, so
 # a native backend that cannot start still leaves a working Resolver).
 if(UVPP_DNS)
-  target_sources(uvpp PRIVATE src/resolve.cc src/resolve_threadpool.cc)
+  target_sources(uvpp PRIVATE src/platform/resolve.cc src/platform/resolve_threadpool.cc)
   if(UVPP_DNS_NATIVE_ASYNC AND WIN32)
-    target_sources(uvpp PRIVATE src/resolve_windows.cc)
+    target_sources(uvpp PRIVATE src/platform/resolve_windows.cc)
     target_compile_definitions(uvpp PRIVATE UVPP_DNS_WINDOWS=1)
   elseif(UVPP_DNS_NATIVE_ASYNC AND APPLE)
-    target_sources(uvpp PRIVATE src/resolve_apple.cc)
+    target_sources(uvpp PRIVATE src/platform/resolve_apple.cc)
     target_compile_definitions(uvpp PRIVATE UVPP_DNS_APPLE=1)
     find_library(UVPP_CFNETWORK_FRAMEWORK CFNetwork REQUIRED)
     find_library(UVPP_COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
@@ -757,7 +757,7 @@ endif()
 # Asynchronous filesystem access: a single translation unit, no platform
 # specific code, so it builds everywhere libuv builds.
 if(UVPP_FS)
-  target_sources(uvpp PRIVATE src/fs.cc)
+  target_sources(uvpp PRIVATE src/platform/fs.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_FS=1)
 endif()
 
@@ -859,11 +859,11 @@ if(UVPP_TLS)
   if(NOT OPENSSL_FOUND)
     message(FATAL_ERROR "UVPP_TLS=ON needs OpenSSL 3 (static or shared libraries not found)")
   endif()
-  target_sources(uvpp PRIVATE src/tls.cc)
+  target_sources(uvpp PRIVATE src/transport/tls.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TLS=1)
   target_link_libraries(uvpp PRIVATE OpenSSL::SSL OpenSSL::Crypto)
   if(UVPP_DTLS)
-    target_sources(uvpp PRIVATE src/dtls.cc)
+    target_sources(uvpp PRIVATE src/transport/dtls.cc)
     target_compile_definitions(uvpp PUBLIC UVPP_HAS_DTLS=1)
     message(STATUS "uvpp: DTLS enabled (OpenSSL ${OPENSSL_VERSION})")
   endif()
@@ -893,7 +893,7 @@ if(UVPP_QUIC)
     IMPORTED_LOCATION "${UVPP_MSQUIC_LIBRARY}"
     INTERFACE_INCLUDE_DIRECTORIES "${UVPP_MSQUIC_INCLUDE_DIR}"
     INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${UVPP_MSQUIC_INCLUDE_DIR}")
-  target_sources(uvpp PRIVATE src/quic.cc)
+  target_sources(uvpp PRIVATE src/transport/quic.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_QUIC=1)
   target_link_libraries(uvpp PRIVATE msquic::msquic)
   # Consumers of a *static* uvpp inherit $<LINK_ONLY:msquic::msquic>, so the
@@ -955,7 +955,7 @@ endif()
 if(UVPP_LOG_MMAP)
   # Keep the switch local to the plugin translation unit so toggling it does not
   # rewrite compile lines (or trigger rebuilds) across the rest of the library.
-  set_source_files_properties(src/log_mmap.cc PROPERTIES COMPILE_DEFINITIONS UVPP_HAS_LOG_MMAP=1)
+  set_source_files_properties(src/observability/log_mmap.cc PROPERTIES COMPILE_DEFINITIONS UVPP_HAS_LOG_MMAP=1)
 endif()
 
 if(UVPP_LOG_MARS_XLOG)
@@ -1076,64 +1076,64 @@ endif()
 if(UVPP_BUILD_TESTS)
   enable_testing()
   add_executable(uvpp_tests
-    tests/test_main.cc
-    tests/test_support.cc
-    tests/test_loop.cc
-    tests/test_timer.cc
-    tests/test_async.cc
-    tests/test_poll.cc
-    tests/test_signal.cc
-    tests/test_work.cc
-    tests/test_lifetime.cc
-    tests/test_version.cc
-    tests/test_pipe.cc
-    tests/test_tcp.cc
-    tests/test_udp.cc
-    tests/test_resolve.cc
-    tests/test_coro.cc
-    tests/test_go_parity.cc
-    tests/test_go_g2.cc
-    tests/test_go_g3.cc
-    tests/test_buffer.cc
-    tests/test_service.cc
-    tests/test_stream.cc
-    tests/test_dialer.cc
-    tests/test_codec.cc
-    tests/test_filter.cc
-    tests/test_cache.cc
-    tests/test_hash.cc
-    tests/test_heat.cc
-    tests/test_piece.cc
-    tests/test_block.cc
-    tests/test_scheduler.cc
-    tests/test_resource.cc
-    tests/test_cancel_resource.cc
-    tests/test_config.cc
-    tests/test_pcdn_server.cc
-    tests/test_mux.cc
-    tests/test_deploy_task.cc
-    tests/test_circuit.cc
-    tests/test_stun_integrity.cc
-    tests/test_turn.cc
-    tests/test_ice_relay.cc
-    tests/test_throttle.cc
-    tests/test_path_mtu.cc
-    tests/test_trace_watchdog.cc
-    tests/test_chaos.cc
-    tests/test_log.cc
-    tests/test_log_mmap.cc
-    tests/test_metrics.cc
-    tests/test_loop_pool.cc
-    tests/test_socket_options.cc
-    tests/test_interface.cc
-    tests/test_os.cc
-    tests/test_process.cc
-    tests/test_random.cc
-    tests/test_clock.cc
-    tests/test_util.cc
-    tests/test_quality.cc
-    tests/test_probe.cc
-    tests/test_transport_router.cc
+    tests/support/test_main.cc
+    tests/support/test_support.cc
+    tests/unit/core/test_loop.cc
+    tests/unit/core/test_timer.cc
+    tests/unit/core/test_async.cc
+    tests/unit/core/test_poll.cc
+    tests/unit/core/test_signal.cc
+    tests/unit/core/test_work.cc
+    tests/unit/core/test_lifetime.cc
+    tests/unit/core/test_version.cc
+    tests/unit/transport/test_pipe.cc
+    tests/unit/transport/test_tcp.cc
+    tests/unit/transport/test_udp.cc
+    tests/unit/platform/test_resolve.cc
+    tests/unit/core/test_coro.cc
+    tests/unit/core/test_go_parity.cc
+    tests/unit/core/test_go_g2.cc
+    tests/unit/core/test_go_g3.cc
+    tests/unit/core/test_buffer.cc
+    tests/unit/transport/test_service.cc
+    tests/unit/transport/test_stream.cc
+    tests/unit/transport/test_dialer.cc
+    tests/unit/core/test_codec.cc
+    tests/unit/web/test_filter.cc
+    tests/unit/core/test_cache.cc
+    tests/unit/core/test_hash.cc
+    tests/unit/pcdn/test_heat.cc
+    tests/unit/pcdn/test_piece.cc
+    tests/unit/pcdn/test_block.cc
+    tests/unit/pcdn/test_scheduler.cc
+    tests/unit/pcdn/test_resource.cc
+    tests/unit/pcdn/test_cancel_resource.cc
+    tests/unit/core/test_config.cc
+    tests/unit/pcdn/test_pcdn_server.cc
+    tests/unit/p2p/test_mux.cc
+    tests/unit/pcdn/test_deploy_task.cc
+    tests/unit/resilience/test_circuit.cc
+    tests/unit/p2p/test_stun_integrity.cc
+    tests/unit/p2p/test_turn.cc
+    tests/unit/p2p/test_ice_relay.cc
+    tests/unit/resilience/test_throttle.cc
+    tests/unit/transport/test_path_mtu.cc
+    tests/unit/observability/test_trace_watchdog.cc
+    tests/integration/test_chaos.cc
+    tests/unit/observability/test_log.cc
+    tests/unit/observability/test_log_mmap.cc
+    tests/unit/observability/test_metrics.cc
+    tests/unit/core/test_loop_pool.cc
+    tests/unit/platform/test_socket_options.cc
+    tests/unit/platform/test_interface.cc
+    tests/unit/platform/test_os.cc
+    tests/unit/platform/test_process.cc
+    tests/unit/platform/test_random.cc
+    tests/unit/core/test_clock.cc
+    tests/unit/core/test_util.cc
+    tests/unit/resilience/test_quality.cc
+    tests/unit/resilience/test_probe.cc
+    tests/unit/transport/test_transport_router.cc
     tests/unit/transport/context_test.cc
     tests/unit/transport/manager_test.cc
     tests/unit/transport/capabilities_test.cc
@@ -1141,22 +1141,22 @@ if(UVPP_BUILD_TESTS)
     tests/unit/transport/ice_trickle_policy_test.cc
     tests/unit/transport/path_set_test.cc
     tests/unit/transport/policy_test.cc
-    tests/unit/transfer_test.cc
-    tests/test_rate_limit.cc
-    tests/test_api_surface.cc
-    tests/test_stream_server.cc
-    tests/test_stream_client.cc
-    tests/test_transports.cc
-    tests/test_datagram.cc
-    tests/test_stun.cc
-    tests/test_nat.cc
-    tests/test_tlv.cc
-    tests/test_ice.cc
-    tests/test_signaling_catalog.cc
-    tests/test_signaling_ops.cc
-    tests/test_signaling_router.cc
-    tests/test_p2p.cc
-    tests/test_signaling_reachability.cc)
+    tests/unit/pcdn/transfer_test.cc
+    tests/unit/resilience/test_rate_limit.cc
+    tests/unit/core/test_api_surface.cc
+    tests/unit/transport/test_stream_server.cc
+    tests/unit/transport/test_stream_client.cc
+    tests/unit/transport/test_transports.cc
+    tests/unit/transport/test_datagram.cc
+    tests/unit/p2p/test_stun.cc
+    tests/unit/p2p/test_nat.cc
+    tests/unit/core/test_tlv.cc
+    tests/unit/p2p/test_ice.cc
+    tests/unit/signaling/test_signaling_catalog.cc
+    tests/unit/signaling/test_signaling_ops.cc
+    tests/unit/signaling/test_signaling_router.cc
+    tests/unit/p2p/test_p2p.cc
+    tests/unit/signaling/test_signaling_reachability.cc)
   # v3.73 opt-in plugins: only compile the plugin test object when at least one
   # plugin switch is ON; all-OFF builds must not get an empty extra object.
   if(UVPP_DISCOVERY OR UVPP_TAP OR UVPP_SIGNAL_CHANNEL OR UVPP_RPC)
@@ -1169,68 +1169,69 @@ if(UVPP_BUILD_TESTS)
   # 根本不存在（而不是退化成一个假签名器），所以这几组用例在该构型下不编译 ——
   # 少了它们，也不会有"用一个 stub 测出来的通过"。
   if(UVPP_TLS OR UVPP_FILTER_CRYPTO)
-    target_sources(uvpp_tests PRIVATE tests/test_signaling.cc
-                                     tests/test_signaling_query.cc
-                                     tests/test_signaling_negotiate.cc)
+    target_sources(uvpp_tests PRIVATE tests/unit/signaling/test_signaling.cc
+                                     tests/unit/signaling/test_signaling_query.cc
+                                     tests/unit/signaling/test_signaling_negotiate.cc)
   endif()
   if(UVPP_FS)
-    target_sources(uvpp_tests PRIVATE tests/test_fs.cc)
+    target_sources(uvpp_tests PRIVATE tests/unit/platform/test_fs.cc)
   endif()
   if(UVPP_FEC)
-    target_sources(uvpp_tests PRIVATE tests/test_fec.cc)
+    target_sources(uvpp_tests PRIVATE tests/unit/resilience/test_fec.cc)
   endif()
   if(UVPP_KCP)
-    target_sources(uvpp_tests PRIVATE tests/test_kcp.cc tests/test_kcp_stream.cc)
+    target_sources(uvpp_tests PRIVATE tests/unit/transport/test_kcp.cc tests/unit/transport/test_kcp_stream.cc)
     if(UVPP_KCP_CONV_MIGRATION)
-      target_sources(uvpp_tests PRIVATE tests/test_kcp_migration.cc tests/test_kcp_v2.cc
-                                       tests/test_kcp_v2_conn.cc)
+      target_sources(uvpp_tests PRIVATE tests/unit/transport/test_kcp_migration.cc tests/unit/transport/test_kcp_v2.cc
+                                       tests/unit/transport/test_kcp_v2_conn.cc)
     endif()
   endif()
   if(UVPP_P2P_NEGOTIATION)
-    target_sources(uvpp_tests PRIVATE tests/test_p2p_negotiate.cc tests/test_signaling_transport.cc
-                                     tests/test_p2p_transport.cc)
+    target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_p2p_negotiate.cc tests/unit/signaling/test_signaling_transport.cc
+                                     tests/unit/p2p/test_p2p_transport.cc)
     if(UVPP_P2P_PROTOBUF_WIRE)
-      target_sources(uvpp_tests PRIVATE tests/test_p2p_wire.cc tests/test_p2p_signaling_wire.cc
-                                       tests/test_p2p_v410.cc)
+      target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_p2p_wire.cc tests/unit/p2p/test_p2p_signaling_wire.cc
+                                       tests/unit/p2p/test_p2p_v410.cc)
     endif()
     if(UVPP_P2P_UDP)
-      target_sources(uvpp_tests PRIVATE tests/test_p2p_path.cc)
+      target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_p2p_path.cc)
       if(UVPP_P2P_PROTOBUF_WIRE)
-        target_sources(uvpp_tests PRIVATE tests/test_p2p_udp.cc)
+        target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_p2p_udp.cc)
       endif()
       if(UVPP_P2P_MULTI_SOCKET)
-        target_sources(uvpp_tests PRIVATE tests/test_p2p_v411.cc)
+        target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_p2p_v411.cc)
       endif()
     endif()
     if(_uvpp_p2p_crypto_available)
-      target_sources(uvpp_tests PRIVATE tests/test_p2p_crypto.cc)
+      target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_p2p_crypto.cc)
     endif()
     if(_uvpp_p2p_udp_available AND UVPP_P2P_KCP AND UVPP_KCP AND UVPP_KCP_CONV_MIGRATION
        AND _uvpp_p2p_crypto_available)
-      target_sources(uvpp_tests PRIVATE tests/test_p2p_kcp.cc)
+      target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_p2p_kcp.cc)
     endif()
   endif()
   if(UVPP_HTTP)
-    target_sources(uvpp_tests PRIVATE tests/test_http.cc tests/test_websocket.cc tests/test_url.cc
-                                     tests/test_http_server.cc tests/test_compress.cc
-                                     tests/test_ws_deflate.cc tests/test_ws_client.cc)
+    target_sources(uvpp_tests PRIVATE tests/unit/web/test_http.cc tests/unit/web/test_websocket.cc tests/unit/web/test_url.cc
+                                     tests/unit/web/test_http_server.cc tests/unit/web/test_compress.cc
+                                     tests/unit/web/test_ws_deflate.cc tests/unit/web/test_ws_client.cc)
   endif()
   if(UVPP_TLS)
-    target_sources(uvpp_tests PRIVATE tests/test_tls.cc)
+    target_sources(uvpp_tests PRIVATE tests/unit/transport/test_tls.cc)
   endif()
   if(UVPP_TLS AND UVPP_DTLS)
-    target_sources(uvpp_tests PRIVATE tests/test_dtls.cc)
+    target_sources(uvpp_tests PRIVATE tests/unit/transport/test_dtls.cc)
   endif()
   if(UVPP_QUIC)
-    target_sources(uvpp_tests PRIVATE tests/test_quic.cc)
+    target_sources(uvpp_tests PRIVATE tests/unit/transport/test_quic.cc)
   endif()
   if(UVPP_LOG_MARS_XLOG)
     target_compile_definitions(uvpp_tests PRIVATE UVPP_HAS_MARS_XLOG=1)
   endif()
   if(UVPP_LOG_MMAP)
-    set_source_files_properties(tests/test_log_mmap.cc PROPERTIES COMPILE_DEFINITIONS UVPP_HAS_LOG_MMAP=1)
+    set_source_files_properties(tests/unit/observability/test_log_mmap.cc PROPERTIES COMPILE_DEFINITIONS UVPP_HAS_LOG_MMAP=1)
   endif()
   target_link_libraries(uvpp_tests PRIVATE uvpp)
+  target_include_directories(uvpp_tests PRIVATE tests/support)
   if(MSVC)
     target_compile_options(uvpp_tests PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
     target_compile_definitions(uvpp_tests PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -1290,8 +1291,67 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   # 信令是一条独立产品线（signaling 下面还有 catalog/query/negotiate/ops），
   # 示例放在 HTTP 之外单独列：它不依赖 HTTP，只依赖信令本体。
   list(APPEND _uvpp_examples signaling_soak)
+  # Example source paths follow the module layout (no flat examples/*.cc).
+  set(_uvpp_example_path_async_pingpong "examples/core/async_pingpong.cc")
+  set(_uvpp_example_path_basic_timer "examples/core/basic_timer.cc")
+  set(_uvpp_example_path_buffer_chain "examples/core/buffer_chain.cc")
+  set(_uvpp_example_path_codec_framing "examples/core/codec_framing.cc")
+  set(_uvpp_example_path_config_rollout "examples/core/config_rollout.cc")
+  set(_uvpp_example_path_coro_echo "examples/core/coro_echo.cc")
+  set(_uvpp_example_path_coro_signal "examples/core/coro_signal.cc")
+  set(_uvpp_example_path_deploy_scenarios "examples/pcdn/deploy_scenarios.cc")
+  set(_uvpp_example_path_dialer_happy_eyeballs "examples/transport/dialer_happy_eyeballs.cc")
+  set(_uvpp_example_path_dns_resolve "examples/platform/dns_resolve.cc")
+  set(_uvpp_example_path_fec_lossy_link "examples/resilience/fec_lossy_link.cc")
+  set(_uvpp_example_path_file_copy "examples/platform/file_copy.cc")
+  set(_uvpp_example_path_filter_pipeline "examples/web/filter_pipeline.cc")
+  set(_uvpp_example_path_go_channel "examples/core/go_channel.cc")
+  set(_uvpp_example_path_go_context "examples/core/go_context.cc")
+  set(_uvpp_example_path_go_errgroup "examples/core/go_errgroup.cc")
+  set(_uvpp_example_path_go_select "examples/core/go_select.cc")
+  set(_uvpp_example_path_go_ticker "examples/core/go_ticker.cc")
+  set(_uvpp_example_path_http_client "examples/web/http_client.cc")
+  set(_uvpp_example_path_http_pool "examples/web/http_pool.cc")
+  set(_uvpp_example_path_http_server "examples/web/http_server.cc")
+  set(_uvpp_example_path_kcp_echo "examples/transport/kcp_echo.cc")
+  set(_uvpp_example_path_link_quality "examples/resilience/link_quality.cc")
+  set(_uvpp_example_path_logging "examples/observability/logging.cc")
+  set(_uvpp_example_path_metrics_report "examples/observability/metrics_report.cc")
+  set(_uvpp_example_path_mmap_logging "examples/observability/mmap_logging.cc")
+  set(_uvpp_example_path_nat_map "examples/p2p/nat_map.cc")
+  set(_uvpp_example_path_os_info "examples/platform/os_info.cc")
+  set(_uvpp_example_path_p2p_negotiate "examples/p2p/p2p_negotiate.cc")
+  set(_uvpp_example_path_pipe_echo "examples/transport/pipe_echo.cc")
+  set(_uvpp_example_path_poll_readiness "examples/core/poll_readiness.cc")
+  set(_uvpp_example_path_pool_server "examples/transport/pool_server.cc")
+  set(_uvpp_example_path_probe_diag "examples/resilience/probe_diag.cc")
+  set(_uvpp_example_path_process_info "examples/platform/process_info.cc")
+  set(_uvpp_example_path_quic_echo "examples/transport/quic_echo.cc")
+  set(_uvpp_example_path_router_fallback "examples/transport/router_fallback.cc")
+  set(_uvpp_example_path_service_shutdown "examples/transport/service_shutdown.cc")
+  set(_uvpp_example_path_signal_watch "examples/core/signal_watch.cc")
+  set(_uvpp_example_path_signaling_soak "examples/signaling/signaling_soak.cc")
+  set(_uvpp_example_path_stream_backpressure "examples/transport/stream_backpressure.cc")
+  set(_uvpp_example_path_stream_echo "examples/transport/stream_echo.cc")
+  set(_uvpp_example_path_stun_probe "examples/p2p/stun_probe.cc")
+  set(_uvpp_example_path_tcp_echo "examples/transport/tcp_echo.cc")
+  set(_uvpp_example_path_three_layers "examples/transport/three_layers.cc")
+  set(_uvpp_example_path_tls_echo "examples/transport/tls_echo.cc")
+  set(_uvpp_example_path_tls_rotation "examples/transport/tls_rotation.cc")
+  set(_uvpp_example_path_trace_watchdog "examples/observability/trace_watchdog.cc")
+  set(_uvpp_example_path_transfer_sync "examples/pcdn/transfer_sync.cc")
+  set(_uvpp_example_path_transport_namespaces "examples/transport/transport_namespaces.cc")
+  set(_uvpp_example_path_udp_echo "examples/transport/udp_echo.cc")
+  set(_uvpp_example_path_udp_multicast "examples/transport/udp_multicast.cc")
+  set(_uvpp_example_path_websocket_echo "examples/web/websocket_echo.cc")
+  set(_uvpp_example_path_weighted_queue "examples/resilience/weighted_queue.cc")
+  set(_uvpp_example_path_work_pool "examples/core/work_pool.cc")
   foreach(example ${_uvpp_examples})
-    add_executable(uvpp_example_${example} examples/${example}.cc)
+    set(_uvpp_example_key "_uvpp_example_path_${example}")
+    if(NOT DEFINED ${_uvpp_example_key})
+      message(FATAL_ERROR "uvpp: no module path registered for example '${example}'")
+    endif()
+    add_executable(uvpp_example_${example} ${${_uvpp_example_key}})
     target_link_libraries(uvpp_example_${example} PRIVATE uvpp)
     if(MSVC)
       target_compile_options(uvpp_example_${example} PRIVATE /utf-8 /Zc:__cplusplus)

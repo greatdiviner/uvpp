@@ -18,9 +18,9 @@
 /// labelled metrics (`labels = "tag=client"` etc.) so `Reporter` can emit deltas
 /// with labels while hot paths stay lock-free atomic increments.
 
-#include <uvpp/export.h>
-#include <uvpp/metric_sink.h>
-#include <uvpp/result.h>
+#include <uvpp/core/export.h>
+#include <uvpp/observability/metric_sink.h>
+#include <uvpp/core/result.h>
 #include <uvpp/transport/context.h>
 #include <uvpp/transport/kind.h>
 

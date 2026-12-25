@@ -4,7 +4,7 @@
 
 #include <uvpp/transport/migration.h>
 
-#include <uvpp/ice.h>
+#include <uvpp/p2p/ice.h>
 
 #include <utility>
 

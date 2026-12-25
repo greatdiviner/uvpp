@@ -12,10 +12,10 @@
 /// ignored, and a legacy peer without a capability packet degrades to the
 /// conservative TCP baseline via `Negotiate(local, false)` or
 /// `LegacyCapabilities()`.
-#include <uvpp/export.h>
-#include <uvpp/result.h>
-#include <uvpp/stream.h>
-#include <uvpp/task.h>
+#include <uvpp/core/export.h>
+#include <uvpp/core/result.h>
+#include <uvpp/core/stream.h>
+#include <uvpp/core/task.h>
 #include <uvpp/transport/context.h>
 
 #include <cstddef>

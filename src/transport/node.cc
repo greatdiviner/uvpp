@@ -4,9 +4,9 @@
 
 #include <uvpp/transport/node.h>
 
-#include <uvpp/clock.h>
-#include <uvpp/go.h>
-#include <uvpp/loop.h>
+#include <uvpp/core/clock.h>
+#include <uvpp/core/go.h>
+#include <uvpp/core/loop.h>
 
 #include <string>
 #include <utility>

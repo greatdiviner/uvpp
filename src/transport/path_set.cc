@@ -4,9 +4,9 @@
 
 #include <uvpp/transport/path_set.h>
 
-#include <uvpp/export.h>
-#include <uvpp/go.h>
-#include <uvpp/transport_router.h>
+#include <uvpp/core/export.h>
+#include <uvpp/core/go.h>
+#include <uvpp/transport/transport_router.h>
 
 #include <algorithm>
 #include <chrono>
