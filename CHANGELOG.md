@@ -1,3 +1,26 @@
+## 4.19.1
+
+### UVPP_VERSION_STRING 由数字宏自动字符串化（v4.19.1）
+
+- `include/uvpp/version.h` 新增内部两级字符串化辅助宏（`UVPP_DETAIL_STRINGIFY`
+  / `UVPP_DETAIL_STRINGIFY_IMPL`），把 `UVPP_VERSION_STRING` 改为由
+  `UVPP_VERSION_MAJOR/MINOR/PATCH` 拼接生成（`"4" "." "19" "." "1"` 编译期合并为
+  `"4.19.1"`）；版本号升级只需改三个数字宏，不再有第四个字符串字面量需要同步。
+- 顶层 `CMakeLists.txt` 删除对 `UVPP_VERSION_STRING` 字面量的正则解析与一致性比对，
+  仅解析三个数字宏派生 `PROJECT_VERSION`/`PACKAGE_VERSION`；字符串与数字的一致性由
+  宏展开本身保证。既有 `tests/test_version.cc` 中 `UVPP_VERSION_STRING` 与数字宏拼接
+  结果比对继续覆盖该行为。
+- 验证：C11 与 C++23 独立编译程序均断言 `UVPP_VERSION_STRING == "4.19.1"` 且
+  `UVPP_VERSION_NUMBER == 41901` 并运行通过；干净目录配置生成
+  `PACKAGE_VERSION "4.19.1"`；全量 `build/uvpp_tests` **860 tests, 0 failed**；安装与
+  `find_package(uvpp 4.0)` consumer 回归通过（`headers report uvpp 4.19.1, package
+  expected 4.19.1` / `OK (libuv 1.53.0)`）。
+- 跨平台编译验证：Windows x86_64（Zig）、Linux aarch64（Zig）、macOS arm64（Zig）、
+  Android aarch64（NDK）均通过 `src/version.cc` 与 `tests/test_version.cc` 交叉编译；iOS
+  arm64 本机无 Xcode SDK 未实编。
+- 同步更新 `README.md`、`docs/DESIGN.md` §17.92、`docs/PLAN-VERSION-HEADER.md` §8；
+  版本升至 `4.19.1`。API/ABI 与协议线格式不变。
+
 ## 4.19.0
 
 ### version.h 成为唯一版本来源：project() 前解析并派生 PROJECT_VERSION（v4.19）

@@ -1,6 +1,6 @@
 # PLAN-VERSION-HEADER：uvpp 版本号头文件
 
-> 状态：**已落地（v4.18.0；v4.19.0 完成唯一来源收敛，见 §7）**。范围：把当前仅在构建/安装树生成的
+> 状态：**已落地（v4.18.0；v4.19.0 完成唯一来源收敛，见 §7；v4.19.1 版本字符串改为宏推导，见 §8）**。范围：把当前仅在构建/安装树生成的
 > `uvpp/version.h` 收敛为源码树内的公开头文件，并补齐运行时版本查询 API。
 > 不影响 v4.17.0 已发布的 64 位 conv KCP 实现。
 
@@ -164,3 +164,19 @@ v4.18 的落地形态仍是 `CMakeLists.txt` 的 `project(VERSION)` 为准、配
   - [x] 删除 CMake 版本字面量与旧的镜像比对块，保留头内部一致性校验
   - [x] 仅改头文件的版本驱动负例/正例验证
   - [x] 文档、CHANGELOG、README 同步并提交推送
+
+
+## 8. v4.19.1：UVPP_VERSION_STRING 由数字宏推导
+
+- `version.h` 用两级字符串化宏 `UVPP_DETAIL_STRINGIFY` / `UVPP_DETAIL_STRINGIFY_IMPL`
+  把 `UVPP_VERSION_STRING` 定义为
+  `STRINGIFY(MAJOR) "." STRINGIFY(MINOR) "." STRINGIFY(PATCH)`，避免第四处字符串字面量。
+- `CMakeLists.txt` 删除 `UVPP_VERSION_STRING` 正则解析和比对段，仅保留三个数字宏解析；
+  `project(VERSION)` / 包版本仍由数字宏派生。
+- 验证：C11 与 C++23 独立程序检查宏字符串与 `UVPP_VERSION_NUMBER`；干净目录配置生成包
+  版本 `4.19.1`；全量 `uvpp_tests` 与安装 consumer 回归通过（详见 CHANGELOG v4.19.1）。
+- 检查表：
+  - [x] 版本字符串改为两级字符串化推导
+  - [x] CMake 去掉字符串字面量解析
+  - [x] C/C++ 宏验证、配置验证、全量测试与 consumer 验证
+  - [x] 文档/CHANGELOG/README 同步并提交推送

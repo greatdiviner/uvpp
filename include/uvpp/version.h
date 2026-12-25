@@ -12,8 +12,18 @@
 
 #define UVPP_VERSION_MAJOR 4
 #define UVPP_VERSION_MINOR 19
-#define UVPP_VERSION_PATCH 0
-#define UVPP_VERSION_STRING "4.19.0"
+#define UVPP_VERSION_PATCH 1
+
+// Internal helpers: the extra indirection expands the numeric macros before
+// stringifying them, so "4" "." "19" "." "1" concatenates to "4.19.1".
+#define UVPP_DETAIL_STRINGIFY_IMPL(x) #x
+#define UVPP_DETAIL_STRINGIFY(x) UVPP_DETAIL_STRINGIFY_IMPL(x)
+
+/// Version string derived from the three numeric macros; never edited by hand.
+#define UVPP_VERSION_STRING                        \
+  UVPP_DETAIL_STRINGIFY(UVPP_VERSION_MAJOR) "."    \
+  UVPP_DETAIL_STRINGIFY(UVPP_VERSION_MINOR) "."    \
+  UVPP_DETAIL_STRINGIFY(UVPP_VERSION_PATCH)
 
 /// Integer form for compile-time comparisons: (major * 10000 + minor * 100 + patch).
 #define UVPP_VERSION_NUMBER \

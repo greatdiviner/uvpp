@@ -30,19 +30,9 @@ if(NOT _uvpp_version_match)
 endif()
 set(_uvpp_version_patch "${CMAKE_MATCH_1}")
 
-string(REGEX MATCH "#define[ \t]+UVPP_VERSION_STRING[ \t]+\"([0-9]+\.[0-9]+\.[0-9]+)\"" _uvpp_version_match "${_uvpp_version_header}")
-if(NOT _uvpp_version_match)
-  message(FATAL_ERROR "uvpp: include/uvpp/version.h is missing UVPP_VERSION_STRING")
-endif()
-set(_uvpp_version_string "${CMAKE_MATCH_1}")
-
+# UVPP_VERSION_STRING is stringified from the three numeric macros in the
+# header, so there is no separate string literal to cross-check here.
 set(_uvpp_composed_version "${_uvpp_version_major}.${_uvpp_version_minor}.${_uvpp_version_patch}")
-if(NOT "${_uvpp_version_string}" STREQUAL "${_uvpp_composed_version}")
-  message(FATAL_ERROR
-    "uvpp: include/uvpp/version.h is internally inconsistent: "
-    "UVPP_VERSION_MAJOR/MINOR/PATCH report ${_uvpp_composed_version}, "
-    "but UVPP_VERSION_STRING is \"${_uvpp_version_string}\".")
-endif()
 
 project(uvpp
   VERSION "${_uvpp_composed_version}"

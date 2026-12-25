@@ -5256,6 +5256,17 @@ ABI 均保持 v4.18 形态，`tests/package-consumer` 仍以
 `UVPP_EXPECTED_PACKAGE_VERSION="${uvpp_VERSION}"` 校验包版本与头宏一致。版本号升至
 `4.19.0`。
 
+### 17.92 UVPP_VERSION_STRING 由数字宏自动生成（v4.19.1）
+
+v4.19.1 去除 `version.h` 中最后一个冗余字面量：通过两级字符串化辅助宏
+`UVPP_DETAIL_STRINGIFY(x)` / `UVPP_DETAIL_STRINGIFY_IMPL(x)`，先展开
+`UVPP_VERSION_MAJOR/MINOR/PATCH` 为数字 token，再由 `#x` 转为字符串；相邻字符串字面量
+`"4" "." "19" "." "1"` 在翻译阶段拼接为 `"4.19.1"`，`UVPP_VERSION_STRING` 的类型与
+C/C++ 可用性不变。CMake 不再解析或比对 `UVPP_VERSION_STRING`，只解析三个数字宏，字符串
+与数字的一致性由预处理器展开本身保证。现有 `tests/test_version.cc` 对
+`UVPP_VERSION_STRING == to_string(MAJOR)+"."+to_string(MINOR)+"."+to_string(PATCH)` 的
+断言直接覆盖该推导。版本升至 `4.19.1`。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
