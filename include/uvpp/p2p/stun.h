@@ -58,6 +58,7 @@ using TransactionId = std::array<std::uint8_t, kTransactionIdSize>;
 /// The message type field: method (binding) plus class (request/response).
 enum class MessageType : std::uint16_t {
   kBindingRequest = 0x0001,
+  kBindingIndication = 0x0011,
   kBindingSuccess = 0x0101,
   kBindingError = 0x0111,
 };
@@ -67,6 +68,8 @@ enum class MessageType : std::uint16_t {
 enum class Attribute : std::uint16_t {
   kMappedAddress = 0x0001,
   kChangeRequest = 0x0003,
+  kSourceAddress = 0x0004,
+  kChangedAddress = 0x0005,
   kUsername = 0x0006,
   kMessageIntegrity = 0x0008,
   kErrorCode = 0x0009,
@@ -76,6 +79,7 @@ enum class Attribute : std::uint16_t {
   kMessageIntegritySha256 = 0x001C,
   kPriority = 0x0024,
   kUseCandidate = 0x0025,
+  kPadding = 0x0026,
   kXorMappedAddress = 0x0020,
   kXorRelayedAddress = 0x0016,
   kXorPeerAddress = 0x0012,
@@ -92,6 +96,7 @@ enum class Attribute : std::uint16_t {
   kIceControlling = 0x802A,
   kSoftware = 0x8022,
   kFingerprint = 0x8028,
+  kCacheTimeout = 0x8027,
   kResponseOrigin = 0x802B,
   kOtherAddress = 0x802C,
 };
@@ -221,6 +226,9 @@ class UVPP_API Message {
   std::optional<ChangeRequest> change_request() const;
   /// RESPONSE-PORT: answer to this port of the request's source address instead.
   std::optional<std::uint16_t> response_port() const;
+  /// CACHE-TIMEOUT (RFC 5780 §7.1): how long the server's binding answer may be
+  /// cached by the client before re-probing.
+  std::optional<std::uint32_t> cache_timeout() const;
 
   struct ErrorInfo {
     /// 300..699, the class*100+number encoding of the attribute.
@@ -235,6 +243,7 @@ class UVPP_API Message {
   void SetResponseOrigin(const Endpoint& address);
   void SetChangeRequest(bool change_ip, bool change_port);
   void SetResponsePort(std::uint16_t port);
+  void SetCacheTimeout(std::uint32_t seconds);
   void SetSoftware(std::string_view software);
   void SetError(int code, std::string_view reason);
 
@@ -355,9 +364,15 @@ struct Server {
   Endpoint primary;
   Endpoint alternate_ip;
   Endpoint alternate_port;
+  /// A:P2 (same address as primary, second port). Optional; advertised by a
+  /// 4-socket responder and needed to distinguish address-only filtering.
+  Endpoint primary_alternate_port;
 
   bool complete() const noexcept {
     return primary.valid() && alternate_ip.valid() && alternate_port.valid();
+  }
+  bool complete_quad() const noexcept {
+    return complete() && primary_alternate_port.valid();
   }
 };
 
@@ -513,18 +528,38 @@ struct LocalEndpoint {
 /// make behaviour discovery possible (a responder with only a primary still answers
 /// `Bind`, and reports `kUnknown` filtering through `Discover`).
 struct ResponderSpec {
-  LocalEndpoint primary;         // A:P1
-  LocalEndpoint alternate_ip;    // A2:P1 - same port, different address
-  LocalEndpoint alternate_port;  // A2:P2 - different address and port
+  LocalEndpoint primary;                  // A:P1
+  LocalEndpoint alternate_ip;             // A2:P1 - same port, different address
+  LocalEndpoint alternate_port;           // A2:P2 - different address and port
+  /// A:P2 - same address, different port.  Optional so older three-socket
+  /// callers keep working; when set, change-port-alone and the full 2x2 matrix
+  /// become available.
+  LocalEndpoint primary_alternate_port;
 
+  /// Classic three coordinates (kept for compatibility).
   bool complete() const noexcept {
     return primary.valid() && alternate_ip.valid() && alternate_port.valid();
+  }
+
+  /// True when all four coordinates of the RFC 5780 2x2 matrix are present.
+  bool complete_quad() const noexcept {
+    return complete() && primary_alternate_port.valid();
   }
 };
 
 struct ResponderOptions {
   /// Goes into the SOFTWARE attribute. Empty omits it.
   std::string software{"uvpp-stun"};
+  /// CACHE-TIMEOUT value advertised in binding responses, in seconds. 0 omits it.
+  std::uint32_t cache_timeout_seconds = 600;
+  /// Per-source-IP token bucket (packets per second and burst). <= 0 disables.
+  double per_source_pps = 50.0;
+  double per_source_burst = 100.0;
+  /// Global token bucket across all sources. <= 0 disables.
+  double global_pps = 20000.0;
+  /// Re-send the cached response when the same transaction id arrives from the
+  /// same source within the RFC 5780 retransmission window (5 s).
+  bool dedup = true;
 };
 
 /// A STUN responder: answers binding requests, and honours CHANGE-REQUEST by

@@ -63,6 +63,52 @@ struct StunReply {
   stun::Message message;
 };
 
+bool SameIpAddress(const Endpoint& lhs, const Endpoint& rhs) {
+  if (!lhs.valid() || !rhs.valid() || lhs.family() != rhs.family()) {
+    return false;
+  }
+  if (lhs.family() == AF_INET) {
+    const auto* a = reinterpret_cast<const sockaddr_in*>(lhs.raw());
+    const auto* b = reinterpret_cast<const sockaddr_in*>(rhs.raw());
+    return std::memcmp(&a->sin_addr, &b->sin_addr, sizeof(a->sin_addr)) == 0;
+  }
+  if (lhs.family() == AF_INET6) {
+    const auto* a = reinterpret_cast<const sockaddr_in6*>(lhs.raw());
+    const auto* b = reinterpret_cast<const sockaddr_in6*>(rhs.raw());
+    return std::memcmp(&a->sin6_addr, &b->sin6_addr, sizeof(a->sin6_addr)) == 0;
+  }
+  return false;
+}
+
+bool IsUnspecifiedAddress(const Endpoint& endpoint) {
+  if (!endpoint.valid()) {
+    return true;
+  }
+  if (endpoint.family() == AF_INET) {
+    return reinterpret_cast<const sockaddr_in*>(endpoint.raw())->sin_addr.s_addr == 0;
+  }
+  if (endpoint.family() == AF_INET6) {
+    static const std::uint8_t kAny[16] = {};
+    return std::memcmp(&reinterpret_cast<const sockaddr_in6*>(endpoint.raw())->sin6_addr, kAny,
+                       16) == 0;
+  }
+  return false;
+}
+
+/// Compare the socket's bound endpoint with the STUN observed mapping.  A socket
+/// bound to 0.0.0.0/:: reports a wildcard locally, so fall back to checking that
+/// the observed address belongs to a local interface (and the port matches).
+bool EndpointMatchesLocal(const Endpoint& local, const Endpoint& mapped) {
+  if (!local.valid() || !mapped.valid() || local.family() != mapped.family() ||
+      local.port() != mapped.port()) {
+    return false;
+  }
+  if (IsUnspecifiedAddress(local)) {
+    return IsLocalInterfaceAddress(mapped);
+  }
+  return local == mapped;
+}
+
 }  // namespace
 
 struct Socket::Impl {
@@ -105,6 +151,9 @@ struct Socket::Impl {
                                        CancelToken token);
   Task<Result<Endpoint>> StunBindAt(const Endpoint& to, std::chrono::milliseconds timeout,
                                     int attempts, CancelToken token);
+  Task<Result<nat_probe_result>> NatProbe(const Endpoint& to, bool change_ip, bool change_port,
+                                          std::chrono::milliseconds timeout, int attempts,
+                                          CancelToken token);
   Task<Result<Inbox>> NatQuery(std::string_view request, std::uint8_t request_opcode,
                                std::chrono::milliseconds timeout, int attempts,
                                CancelToken token);
@@ -263,6 +312,46 @@ Task<Result<Endpoint>> Socket::Impl::StunBindAt(const Endpoint& to, std::chrono:
     co_return *mapped;
   }
   co_return Error(UV_EPROTO);
+}
+
+Task<Result<nat_probe_result>> Socket::Impl::NatProbe(const Endpoint& to, bool change_ip,
+                                                         bool change_port,
+                                                         std::chrono::milliseconds timeout,
+                                                         int attempts, CancelToken token) {
+  if (!to.valid()) {
+    co_return Error(UV_EINVAL);
+  }
+  stun::Message request(stun::MessageType::kBindingRequest, NewTransaction());
+  request.SetSoftware("uvpp-p2p-nat");
+  if (change_ip || change_port) {
+    request.SetChangeRequest(change_ip, change_port);
+  }
+  const std::uint64_t started = MonotonicNanos();
+  UVPP_TRY(reply, co_await StunExchange(to, request, timeout, attempts, token));
+  const std::uint64_t elapsed = MonotonicNanos() - started;
+  nat_probe_result outcome;
+  outcome.from = (*reply).from;
+  outcome.rtt_ms = static_cast<std::uint32_t>(
+      std::min<std::uint64_t>(elapsed / 1'000'000ULL, 0xFFFFFFFFULL));
+  if ((*reply).message.type() != stun::MessageType::kBindingSuccess) {
+    co_return Error(UV_EPROTO);
+  }
+  // RESPONSE-ORIGIN must agree with the datagram's actual source; a mismatch is a
+  // probe inconsistency, never a usable measurement.
+  if (auto origin = (*reply).message.response_origin(); origin && *origin != (*reply).from) {
+    outcome.answered = false;
+    outcome.response_origin_ok = false;
+    co_return outcome;
+  }
+  if (auto mapped = (*reply).message.xor_mapped_address(); mapped) {
+    outcome.mapped = *mapped;
+  } else if (auto mapped = (*reply).message.mapped_address(); mapped) {
+    outcome.mapped = *mapped;
+  } else {
+    co_return Error(UV_EPROTO);
+  }
+  outcome.answered = true;
+  co_return outcome;
 }
 
 Task<Result<Inbox>> Socket::Impl::NatQuery(std::string_view request, std::uint8_t request_opcode,
@@ -581,6 +670,311 @@ Task<Result<NatReport>> Socket::Probe(const stun::Server& server, bool try_mappi
   co_return report;
 }
 
+
+Task<Result<nat_profile>> Socket::DiscoverNatProfile(const stun::Server& server,
+                                                     NatProbeOptions options, CancelToken token) {
+  if (!server.primary.valid()) {
+    co_return Error(UV_EINVAL);
+  }
+  if (token.cancelled()) {
+    co_return Error(UV_ECANCELED);
+  }
+
+  nat_profile profile;
+  const bool full_coords = server.alternate_ip.valid() && server.alternate_port.valid();
+  profile.mode = full_coords || options.alternative_nodes.empty() ? probe_mode::kRfc5780SingleNode
+                                                                  : probe_mode::kMultiNode;
+  const bool profile_ipv6 = server.primary.family() == AF_INET6;
+  profile.ipv6 = profile_ipv6;
+
+  const std::uint64_t started = MonotonicNanos();
+  const std::int64_t budget_ms = std::max<std::int64_t>(1, options.total_budget.count());
+  const std::int64_t per_probe_ms = std::max<std::int64_t>(1, options.per_probe_timeout.count());
+  const int configured_attempts = std::clamp(options.attempts, 1, 2);
+  auto elapsed_ms = [&]() -> std::int64_t {
+    return static_cast<std::int64_t>((MonotonicNanos() - started) / 1'000'000ULL);
+  };
+  auto budget_left = [&]() -> std::int64_t { return budget_ms - elapsed_ms(); };
+  auto next_timeout = [&]() -> std::int64_t {
+    const std::int64_t left = budget_left();
+    return left <= 0 ? 0 : std::min(per_probe_ms, left);
+  };
+  auto attempts_for = [&](std::int64_t timeout_ms) -> int {
+    if (timeout_ms <= 0) {
+      return 0;
+    }
+    const std::int64_t left = budget_left();
+    if (left < timeout_ms) {
+      return 0;
+    }
+    return static_cast<int>(std::min<std::int64_t>(configured_attempts, left / timeout_ms));
+  };
+  auto finalize = [&]() {
+    profile.total_ms = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed_ms())),
+                                0xFFFFFFFFULL));
+  };
+  auto note_error = [&](int error) {
+    if (profile.failure != failure_attribution::kNone) {
+      return;
+    }
+    if (error == UV_ETIMEDOUT) {
+      profile.failure = failure_attribution::kProbeTimeout;
+    } else if (error == UV_EPROTO) {
+      profile.failure = failure_attribution::kProbeInconsistent;
+    } else {
+      profile.failure = failure_attribution::kStunUnreachable;
+    }
+  };
+
+  // --- P0: primary binding probe (mapping X1), also the UDP reachability gate.
+  {
+    const std::int64_t timeout_ms = next_timeout();
+    const int attempts = attempts_for(timeout_ms);
+    if (timeout_ms <= 0 || attempts <= 0) {
+      profile.udp_blocked = true;
+      profile.label = nat_label::kUdpBlocked;
+      profile.failure = failure_attribution::kProbeTimeout;
+      finalize();
+      co_return profile;
+    }
+    ++profile.probes_sent;
+    auto result = co_await impl_->NatProbe(server.primary, false, false,
+                                           std::chrono::milliseconds(timeout_ms), attempts, token);
+    if (!result) {
+      if (result.error() == UV_ECANCELED) {
+        co_return Error(UV_ECANCELED);
+      }
+      note_error(result.error());
+      profile.udp_blocked = result.error() == UV_ETIMEDOUT;
+      profile.label = profile.udp_blocked ? nat_label::kUdpBlocked : nat_label::kUnknown;
+      finalize();
+      co_return profile;
+    }
+    if (!result->response_origin_ok) {
+      profile.failure = failure_attribution::kProbeInconsistent;
+      finalize();
+      co_return profile;
+    }
+    profile.p0 = *result;
+    if (!result->answered) {
+      profile.failure = failure_attribution::kProbeInconsistent;
+      finalize();
+      co_return profile;
+    }
+    ++profile.probes_answered;
+    profile.valid = true;
+    profile.behavior.reflexive = result->mapped;
+    profile.mapped_equals_local = EndpointMatchesLocal(local_endpoint(), result->mapped);
+  }
+
+  // --- Mapping axis: X1 vs X2 (alternate IP) vs X3 (alternate port).
+  stun::MappingProbe mapping_probe;
+  mapping_probe.to_primary = profile.behavior.reflexive;
+  const bool early_stop = profile.mapped_equals_local && options.early_stop_open;
+  if (early_stop) {
+    // A socket whose mapping equals its local address has no NAT on this path;
+    // X2/X3 are skipped to conserve the probe budget (only filtering remains).
+    profile.early_stopped = true;
+    profile.behavior.mapping = stun::Mapping::kEndpointIndependent;
+  } else if (full_coords) {
+    bool got_alt_ip = false;
+    bool got_alt_port = false;
+    Endpoint mapped_alt_ip;
+    Endpoint mapped_alt_port;
+    {
+      const std::int64_t timeout_ms = next_timeout();
+      const int attempts = attempts_for(timeout_ms);
+      if (timeout_ms > 0 && attempts > 0) {
+        ++profile.probes_sent;
+        auto result = co_await impl_->NatProbe(server.alternate_ip, false, false,
+                                               std::chrono::milliseconds(timeout_ms), attempts, token);
+        if (result) {
+          profile.p1 = *result;
+          if (result->response_origin_ok && result->answered) {
+            got_alt_ip = true;
+            mapped_alt_ip = result->mapped;
+            ++profile.probes_answered;
+          }
+        } else if (result.error() == UV_ECANCELED) {
+          co_return Error(UV_ECANCELED);
+        } else {
+          note_error(result.error());
+        }
+      }
+    }
+    {
+      const std::int64_t timeout_ms = next_timeout();
+      const int attempts = attempts_for(timeout_ms);
+      if (timeout_ms > 0 && attempts > 0) {
+        ++profile.probes_sent;
+        auto result = co_await impl_->NatProbe(server.alternate_port, false, false,
+                                               std::chrono::milliseconds(timeout_ms), attempts, token);
+        if (result) {
+          profile.p2 = *result;
+          if (result->response_origin_ok && result->answered) {
+            got_alt_port = true;
+            mapped_alt_port = result->mapped;
+            ++profile.probes_answered;
+          }
+        } else if (result.error() == UV_ECANCELED) {
+          co_return Error(UV_ECANCELED);
+        } else {
+          note_error(result.error());
+        }
+      }
+    }
+    if (got_alt_ip) {
+      mapping_probe.to_alternate_ip = mapped_alt_ip;
+    }
+    if (got_alt_port) {
+      mapping_probe.to_alternate_port = mapped_alt_port;
+    }
+    profile.behavior.mapping = stun::ClassifyMapping(mapping_probe);
+    if (profile.behavior.mapping == stun::Mapping::kUnknown &&
+        profile.failure == failure_attribution::kNone) {
+      profile.failure = failure_attribution::kProbeTimeout;
+    }
+  } else if (profile.mode == probe_mode::kMultiNode && !options.alternative_nodes.empty()) {
+    // Mode B: independent nodes can only classify endpoint-independent vs
+    // destination-dependent mapping; filtering stays unknown by design.
+    bool got_first = false;
+    bool got_second = false;
+    Endpoint first;
+    Endpoint second;
+    for (std::size_t i = 0; i < options.alternative_nodes.size() && i < 2; ++i) {
+      if (!options.alternative_nodes[i].valid()) {
+        continue;
+      }
+      const std::int64_t timeout_ms = next_timeout();
+      const int attempts = attempts_for(timeout_ms);
+      if (timeout_ms <= 0 || attempts <= 0) {
+        break;
+      }
+      ++profile.probes_sent;
+      auto result = co_await impl_->NatProbe(options.alternative_nodes[i], false, false,
+                                             std::chrono::milliseconds(timeout_ms), attempts, token);
+      if (!result) {
+        if (result.error() == UV_ECANCELED) {
+          co_return Error(UV_ECANCELED);
+        }
+        note_error(result.error());
+        continue;
+      }
+      if (!result->response_origin_ok || !result->answered) {
+        continue;
+      }
+      ++profile.probes_answered;
+      if (i == 0 || !got_first) {
+        first = result->mapped;
+        got_first = true;
+      } else if (!got_second) {
+        second = result->mapped;
+        got_second = true;
+      }
+    }
+    if (got_first && got_second) {
+      mapping_probe.to_alternate_ip = first;
+      mapping_probe.to_alternate_port = second;
+      profile.behavior.mapping = stun::ClassifyMapping(mapping_probe);
+    } else if (got_first) {
+      profile.behavior.mapping = first == profile.behavior.reflexive
+                                     ? stun::Mapping::kEndpointIndependent
+                                     : stun::Mapping::kAddressAndPortDependent;
+    } else {
+      profile.behavior.mapping = stun::Mapping::kUnknown;
+      if (profile.failure == failure_attribution::kNone) {
+        profile.failure = failure_attribution::kProbeTimeout;
+      }
+    }
+  }
+
+  // --- Filtering axis: P3 answers from changed IP+port; fallback P2 from same IP,
+  // changed port (requires the fourth A:P2 socket on an RFC 5780 responder).
+  if (full_coords) {
+    stun::FilteringProbe filtering;
+    bool p3_probed = false;
+    bool p3_answered = false;
+    bool p2_probed = false;
+    bool p2_answered = false;
+    bool origin_inconsistent = false;
+    {
+      const std::int64_t timeout_ms = next_timeout();
+      const int attempts = attempts_for(timeout_ms);
+      if (timeout_ms > 0 && attempts > 0) {
+        p3_probed = true;
+        ++profile.probes_sent;
+        auto result = co_await impl_->NatProbe(server.primary, true, true,
+                                               std::chrono::milliseconds(timeout_ms), attempts, token);
+        if (!result) {
+          if (result.error() == UV_ECANCELED) {
+            co_return Error(UV_ECANCELED);
+          }
+          note_error(result.error());
+        } else {
+          profile.p3 = *result;
+          if (!result->response_origin_ok) {
+            origin_inconsistent = true;
+          } else if (result->answered && result->from != server.primary) {
+            p3_answered = true;
+            ++profile.probes_answered;
+          }
+        }
+      }
+    }
+    if (!p3_answered && !origin_inconsistent) {
+      const std::int64_t timeout_ms = next_timeout();
+      const int attempts = attempts_for(timeout_ms);
+      if (timeout_ms > 0 && attempts > 0) {
+        p2_probed = true;
+        ++profile.probes_sent;
+        auto result = co_await impl_->NatProbe(server.primary, false, true,
+                                               std::chrono::milliseconds(timeout_ms), attempts, token);
+        if (!result) {
+          if (result.error() == UV_ECANCELED) {
+            co_return Error(UV_ECANCELED);
+          }
+          note_error(result.error());
+        } else {
+          profile.filter_change_port = *result;
+          if (!result->response_origin_ok) {
+            origin_inconsistent = true;
+          } else if (result->answered && result->from != server.primary &&
+                     SameIpAddress(result->from, server.primary) &&
+                     result->from.port() != server.primary.port()) {
+            p2_answered = true;
+            ++profile.probes_answered;
+          }
+        }
+      }
+    }
+    if (origin_inconsistent) {
+      profile.failure = failure_attribution::kProbeInconsistent;
+    }
+    filtering.change_ip_probed = p3_probed;
+    filtering.change_ip_answered = p3_answered;
+    filtering.change_port_probed = p2_probed;
+    filtering.change_port_answered = p2_answered;
+    profile.behavior.filtering = stun::ClassifyFiltering(filtering);
+    if (!p3_probed && !p2_probed && profile.failure == failure_attribution::kNone) {
+      profile.failure = failure_attribution::kProbeTimeout;
+    }
+  }
+
+  const bool v6_global =
+      profile_ipv6 && ClassifyIpv6Address(profile.behavior.reflexive) == ipv6_address_class::kGlobalUnicast;
+  profile.label = DeriveNatLabel(profile.behavior.mapping, profile.behavior.filtering,
+                                 profile.mapped_equals_local, profile_ipv6, v6_global, false);
+  if (profile.failure == failure_attribution::kNone) {
+    if (profile.label == nat_label::kNat66) {
+      profile.failure = failure_attribution::kV6Nat66;
+    } else if (profile.label == nat_label::kSymmetric && !profile_ipv6) {
+      profile.failure = failure_attribution::kSymmetricV4;
+    }
+  }
+  finalize();
+  co_return profile;
+}
 
 // ---------------------------------------------------------------------------
 // CookieGuard

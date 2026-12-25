@@ -1,6 +1,7 @@
 # cmake/modules/p2p.cmake — uvpp p2p 模块源码清单（单一来源）。
 
 set(UVPP_P2P_SOURCES
+  src/p2p/ip_capability.cc
   src/p2p/stun.cc
   src/p2p/nat.cc
   src/p2p/ice.cc

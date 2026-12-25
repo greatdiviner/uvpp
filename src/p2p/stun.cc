@@ -5,8 +5,10 @@
 
 #include <uvpp/p2p/stun.h>
 
+#include <uvpp/core/clock.h>
 #include <uvpp/core/error.h>
 #include <uvpp/core/go.h>
+#include <uvpp/resilience/rate_limit.h>
 #include <uvpp/core/loop.h>
 #include <uvpp/platform/random.h>
 #include <uvpp/transport/udp.h>
@@ -15,6 +17,9 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <optional>
+#include <string>
+#include <unordered_map>
 #include <utility>
 
 #if defined(UVPP_HAS_TLS)
@@ -641,6 +646,14 @@ std::optional<std::uint16_t> Message::response_port() const {
   return GetU16(attr->value, 0);
 }
 
+std::optional<std::uint32_t> Message::cache_timeout() const {
+  const Attr* attr = Find(static_cast<std::uint16_t>(Attribute::kCacheTimeout));
+  if (attr == nullptr || attr->value.size() < 4) {
+    return std::nullopt;
+  }
+  return GetU32(attr->value, 0);
+}
+
 std::optional<Message::ErrorInfo> Message::error() const {
   const Attr* attr = Find(static_cast<std::uint16_t>(Attribute::kErrorCode));
   if (attr == nullptr || attr->value.size() < 4) {
@@ -694,6 +707,12 @@ void Message::SetResponsePort(std::uint16_t port) {
   std::string value;
   PutU16(value, port);
   Set(static_cast<std::uint16_t>(Attribute::kResponsePort), std::move(value));
+}
+
+void Message::SetCacheTimeout(std::uint32_t seconds) {
+  std::string value;
+  PutU32(value, seconds);
+  Set(static_cast<std::uint16_t>(Attribute::kCacheTimeout), std::move(value));
 }
 
 void Message::SetSoftware(std::string_view software) {
@@ -1074,6 +1093,30 @@ Task<Result<Behavior>> Client::Discover(const Server& server, CancelToken token)
 
 // --- responder ---------------------------------------------------------------
 
+namespace {
+
+Endpoint EndpointWithPort(const Endpoint& endpoint, std::uint16_t port) {
+  if (!endpoint.valid()) {
+    return Endpoint();
+  }
+  alignas(sockaddr_storage) unsigned char storage[sizeof(sockaddr_storage)] = {};
+  std::memcpy(storage, endpoint.raw(), endpoint.length());
+  if (endpoint.family() == AF_INET) {
+    reinterpret_cast<sockaddr_in*>(storage)->sin_port = htons(port);
+  } else if (endpoint.family() == AF_INET6) {
+    reinterpret_cast<sockaddr_in6*>(storage)->sin6_port = htons(port);
+  } else {
+    return Endpoint();
+  }
+  Endpoint out;
+  if (Endpoint::FromSockaddr(reinterpret_cast<const sockaddr*>(storage), endpoint.length(), &out) != 0) {
+    return Endpoint();
+  }
+  return out;
+}
+
+}  // namespace
+
 struct Responder::Impl : std::enable_shared_from_this<Responder::Impl> {
   struct Slot {
     std::shared_ptr<Udp> socket;
@@ -1081,12 +1124,27 @@ struct Responder::Impl : std::enable_shared_from_this<Responder::Impl> {
     Endpoint advertised;
   };
 
+  struct DedupEntry {
+    Endpoint to;
+    std::string wire;
+    int slot = 0;
+    std::uint64_t expires_ns = 0;
+  };
+
+  struct SourceEntry {
+    TokenBucket bucket;
+    std::uint64_t last_used_ns = 0;
+  };
+
   void OnDatagram(int index, const Endpoint& from, std::string_view data);
 
   Loop* loop = nullptr;
   ResponderSpec spec;
   ResponderOptions options;
-  std::array<Slot, 3> slots;
+  std::array<Slot, 4> slots;  // A:P1, A2:P1, A2:P2, A:P2
+  std::optional<TokenBucket> global_bucket;
+  std::unordered_map<std::string, SourceEntry> source_buckets;
+  std::unordered_map<std::string, DedupEntry> dedup;
   std::atomic<std::size_t> requests{0};
   std::atomic<std::size_t> answered{0};
   std::atomic<std::size_t> malformed{0};
@@ -1097,6 +1155,45 @@ void Responder::Impl::OnDatagram(int index, const Endpoint& from, std::string_vi
   if (closed) {
     return;
   }
+  const std::uint64_t now = MonotonicNanos();
+
+  // Entry-side admission control: a UDP listener is exposed to reflection and
+  // flood traffic. Excess packets are dropped silently (no error amplification),
+  // before any parsing or allocation.
+  if (options.global_pps > 0.0) {
+    if (!global_bucket.has_value()) {
+      global_bucket.emplace(options.global_pps, std::max(1000.0, options.global_pps * 0.05), now);
+    }
+    if (!global_bucket->TryTake(1.0, now)) {
+      return;
+    }
+  }
+  if (options.per_source_pps > 0.0) {
+    const std::string key = from.ToString();
+    auto it = source_buckets.find(key);
+    if (it == source_buckets.end()) {
+      if (source_buckets.size() >= 4096) {
+        for (auto bucket = source_buckets.begin(); bucket != source_buckets.end();) {
+          if (now - bucket->second.last_used_ns > 10'000'000'000ULL) {
+            bucket = source_buckets.erase(bucket);
+          } else {
+            ++bucket;
+          }
+        }
+        if (source_buckets.size() >= 8192) {
+          source_buckets.clear();
+        }
+      }
+      it = source_buckets
+               .emplace(key, SourceEntry{TokenBucket(options.per_source_pps, options.per_source_burst, now), now})
+               .first;
+    }
+    it->second.last_used_ns = now;
+    if (!it->second.bucket.TryTake(1.0, now)) {
+      return;
+    }
+  }
+
   requests.fetch_add(1, std::memory_order_relaxed);
 
   Result<Message> decoded = Message::Decode(data);
@@ -1109,45 +1206,108 @@ void Responder::Impl::OnDatagram(int index, const Endpoint& from, std::string_vi
     return;  // an answer to something else: not ours to answer again
   }
 
+  std::string dedup_key;
+  if (options.dedup && options.cache_timeout_seconds > 0) {
+    dedup_key = from.ToString();
+    dedup_key.push_back('|');
+    dedup_key.append(reinterpret_cast<const char*>(request.transaction().data()),
+                     request.transaction().size());
+    auto existing = dedup.find(dedup_key);
+    if (existing != dedup.end()) {
+      if (now < existing->second.expires_ns) {
+        // Same transaction retransmitted inside the 5 s window: replay the exact
+        // answer instead of re-encoding a new one (and count no extra work).
+        if (existing->second.slot >= 0 && slots[existing->second.slot].socket) {
+          const int rc = slots[existing->second.slot].socket->TrySend(existing->second.to,
+                                                                      existing->second.wire);
+          if (rc >= 0) {
+            answered.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+        return;
+      }
+      dedup.erase(existing);
+    }
+  }
+
   // CHANGE-REQUEST picks the socket the answer must leave from - that is the whole
-  // point of the attribute, and the only way a client can tell filtering apart.
+  // point of the attribute, and the only way a client can tell filtering aside.
+  // Slot index encodes A/A2 and P1/P2 as two bits:
+  //   0 = A:P1, 1 = A2:P1, 2 = A2:P2, 3 = A:P2
   int target = index;
   if (auto change = request.change_request(); change && change->any()) {
-    if (change->change_ip && change->change_port && slots[2].socket) {
-      target = 2;
-    } else if (change->change_ip && slots[1].socket) {
-      target = 1;
+    bool alt_ip = (index == 1 || index == 2);
+    bool alt_port = (index >= 2);
+    if (change->change_ip) {
+      alt_ip = !alt_ip;
     }
-    // change-port alone: the classic 2x2 has no A:P2, so the attribute is ignored
-    // and the answer leaves from the receiving socket (it then fails the client's
-    // "different source" check, i.e. it counts as unanswered - honest).
+    if (change->change_port) {
+      alt_port = !alt_port;
+    }
+    const int wanted = alt_ip ? (alt_port ? 2 : 1) : (alt_port ? 3 : 0);
+    if (wanted >= 0 && wanted < 4 && slots[wanted].socket) {
+      target = wanted;
+    }
   }
 
   Message reply(MessageType::kBindingSuccess, request.transaction());
   reply.SetMappedAddress(from);
   reply.SetXorMappedAddress(from);
   reply.SetResponseOrigin(slots[target].advertised);
-  if (slots[2].socket) {
-    reply.SetOtherAddress(slots[2].advertised);
-  } else if (slots[1].socket) {
-    reply.SetOtherAddress(slots[1].advertised);
+  // OTHER-ADDRESS advertises the opposite corner of the 2x2 relative to where the
+  // request arrived; fall back to the first available alternate for older
+  // three-socket setups.
+  int other = -1;
+  {
+    const bool alt_ip = !(index == 1 || index == 2);
+    const bool alt_port = !(index >= 2);
+    const int wanted = alt_ip ? (alt_port ? 2 : 1) : (alt_port ? 3 : 0);
+    if (slots[wanted].socket) {
+      other = wanted;
+    } else if (slots[2].socket && index != 2) {
+      other = 2;
+    } else if (slots[1].socket && index != 1) {
+      other = 1;
+    }
+  }
+  if (other >= 0) {
+    reply.SetOtherAddress(slots[other].advertised);
   }
   if (!options.software.empty()) {
     reply.SetSoftware(options.software);
+  }
+  if (options.cache_timeout_seconds > 0) {
+    reply.SetCacheTimeout(options.cache_timeout_seconds);
   }
 
   Endpoint to = from;
   if (auto port = request.response_port(); port) {
     to = WithPort(from, *port);
   }
-  int rc = slots[target].socket->TrySend(to, reply.Encode());
+  const std::string wire = reply.Encode();
+  int rc = slots[target].socket->TrySend(to, wire);
   if (rc == UV_EAGAIN) {
     // The socket buffer is momentarily full: queue a copy instead of dropping the
     // answer (a dropped answer looks like packet loss to the client).
-    rc = slots[target].socket->SendTo(to, reply.Encode());
+    rc = slots[target].socket->SendTo(to, wire);
   }
   if (rc >= 0) {
     answered.fetch_add(1, std::memory_order_relaxed);
+    if (!dedup_key.empty()) {
+      if (dedup.size() > 4096) {
+        for (auto entry = dedup.begin(); entry != dedup.end();) {
+          if (now >= entry->second.expires_ns) {
+            entry = dedup.erase(entry);
+          } else {
+            ++entry;
+          }
+        }
+        if (dedup.size() > 8192) {
+          dedup.clear();
+        }
+      }
+      dedup[std::move(dedup_key)] = DedupEntry{to, wire, target, now + 5'000'000'000ULL};
+    }
   }
 }
 
@@ -1165,8 +1325,9 @@ Result<std::shared_ptr<Responder>> Responder::Listen(Loop* loop, const Responder
   impl->loop = loop;
   impl->options = std::move(options);
 
-  const LocalEndpoint* wanted[3] = {&spec.primary, &spec.alternate_ip, &spec.alternate_port};
-  for (int i = 0; i < 3; ++i) {
+  const LocalEndpoint* wanted[4] = {&spec.primary, &spec.alternate_ip, &spec.alternate_port,
+                                    &spec.primary_alternate_port};
+  for (int i = 0; i < 4; ++i) {
     if (!wanted[i]->valid()) {
       continue;
     }
@@ -1185,9 +1346,26 @@ Result<std::shared_ptr<Responder>> Responder::Listen(Loop* loop, const Responder
         wanted[i]->advertise.valid() ? wanted[i]->advertise : impl->slots[i].bound;
   }
 
+  // Auto-complete the 2x2 with A:P2 when the caller supplied the classic three
+  // coordinates (A:P1, A2:P1, A2:P2). Binding failure is non-fatal: the service
+  // stays on the three-socket contract, where change-port-alone is honestly
+  // ignored rather than faked.
+  if (!impl->slots[3].socket && impl->slots[0].socket && impl->slots[2].socket) {
+    const Endpoint derived = EndpointWithPort(impl->slots[0].bound, impl->slots[2].bound.port());
+    if (derived.valid() && derived != impl->slots[0].bound) {
+      int rc = 0;
+      std::shared_ptr<Udp> socket = Udp::Create(loop, &rc);
+      if (socket && socket->Bind(derived) >= 0) {
+        impl->slots[3].socket = std::move(socket);
+        impl->slots[3].bound = impl->slots[3].socket->Local();
+        impl->slots[3].advertised = impl->slots[3].bound;
+      }
+    }
+  }
+
   // Every bind succeeded: now start receiving. Doing it after the loop keeps a
   // failed Listen from leaving a half-open service behind.
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < 4; ++i) {
     if (!impl->slots[i].socket) {
       continue;
     }
@@ -1215,6 +1393,10 @@ Result<std::shared_ptr<Responder>> Responder::Listen(Loop* loop, const Responder
   if (impl->slots[2].socket) {
     impl->spec.alternate_port.bind = impl->slots[2].bound;
     impl->spec.alternate_port.advertise = impl->slots[2].advertised;
+  }
+  if (impl->slots[3].socket) {
+    impl->spec.primary_alternate_port.bind = impl->slots[3].bound;
+    impl->spec.primary_alternate_port.advertise = impl->slots[3].advertised;
   }
 
   return std::shared_ptr<Responder>(new Responder(std::move(impl)));

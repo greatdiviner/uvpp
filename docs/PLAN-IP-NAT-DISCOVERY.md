@@ -1,6 +1,6 @@
 # PLAN-IP-NAT-DISCOVERY：IPv4/IPv6 可用性探测与 NAT 两轴行为判定
 
-> 状态：**待实现（目标 v5.5.0，依赖 PLAN-CLOCK 的 `clock::uptime_ns()`）**。
+> 状态：**部分实现（v5.4.0 已落地本地能力/标签推导、四套接字 Responder 与主 socket `DiscoverNatProfile`；缓存 TTL/网络变更失效、P2P/调度对接、netns 与跨平台真机验证待续；计划原定依赖 `PLAN-CLOCK` 的 `clock::uptime_ns()`，当前暂用 `MonotonicNanos()` 并标记替换点）**。
 > 输入需求：判断本机 IPv4 / IPv6 的可用状态（区分「有地址」「能出网」「能被连」），判定每个地址族的 NAT 映射/过滤两轴行为，提供自建 STUN 探测服务端（RFC 5780 行为发现、双栈、双 IP、双端口），输出结构化结果供 P2P 建联、调度排序与拨测诊断使用。
 > 定位：在现有 `p2p::stun::`（RFC 5389 Binding + RFC 5780 `Discover` + `Responder`）之上，补齐**本机四层能力探测、IPv6 地址分类、两轴行为→标签推导、完整 2×2 探测服务端、双族探测状态机与 P2P/调度对接**；保持无 C++ 异常、纯错误码、零第三方依赖、与现有 `p2p::Socket` 单端口复用模型一致。
 
@@ -437,5 +437,41 @@ idle
 ## 15. 交付与版本
 
 - **v5.5.0**：上述 1–7 步核心能力（编解码补齐、能力探测、服务端四 socket 矩阵、客户端两轴状态机、缓存/归因、P2P/调度对接）与测试、文档。
+  （v5.4.0 已先落地其中 1–4 的核心部分，见 §16；剩余项与 PLAN-CLOCK 依赖继续按原顺序推进。）
 - **v5.5.1（可选增强）**：模式 B 多节点自动发现、`RESPONSE-PORT` 端口预测、更多平台原生网络状态监听与真机指标记录。
 - 依赖：`PLAN-CLOCK` v5.4.0 的 `clock_type::uptime` 与 `clock::uptime_ns()`；在时钟模块落地前实现者不得引入墙钟替代，统一用现有 `MonotonicNanos()` 暂代并在代码/计划中标记替换点。
+
+
+---
+
+## 16. 落地记录（v5.4.0）
+
+已实现（并有 `tests/unit/p2p/test_nat_discovery.cc` 覆盖）：
+
+- **`p2p/ip_capability.h/.cc`**：`ipv6_address_class`、`nat_label`、`failure_attribution`、`probe_mode`、
+  `ClassifyIpv6Address`、`DeriveNatLabel`、`ProbeLocalIpCapability`、`IsLocalInterfaceAddress`、`nat_probe_result`、
+  `nat_profile`。接口枚举复用 `uvpp::InterfaceList`（libuv 跨平台网卡列表）；socket 能力与 UDP 路由可达性
+  用本地 socket/`connect()` 做无发包探测。未接入 NWPathMonitor/Android NetworkCallback 的 `metered`/
+  `constrained` 结论，字段保持 `metered_known=false`。
+- **`p2p/stun.h/.cc`**：属性常量补齐与 `CACHE-TIMEOUT` 读写；`Responder` 4 槽位矩阵
+  （`primary`、`alternate_ip`、`alternate_port`、可选 `primary_alternate_port` 自动补 A:P2，失败时优雅保持三槽位）、
+  `CHANGE-REQUEST` 按槽位位图选择出口、`OTHER-ADDRESS` 按接收槽位取对角、同源同事务 5 秒去重回放、
+  每源 IP/全局令牌桶前置风控、`CACHE-TIMEOUT` 默认 600 秒。
+- **`p2p/p2p.h/.cc`**：`Socket::DiscoverNatProfile` 使用**当前主 UDP socket**（`impl_->StunExchange`）完成：
+  P0 主探针与 UDP blocked 判定、`mapped==local` 早停、RFC 5780 映射 X1/X2/X3 与过滤 P3（change-IP+port）
+  及失败后的 change-port 回落（P2）、`RESPONSE-ORIGIN` 校验、单探针超时/重试/总预算、取消传播、
+  模式 B `alternative_nodes`（只测映射，filtering 保持 unknown）。`NatProbeOptions` 位于
+  `p2p/nat_discovery.h`，已收录进 `p2p.h` 伞头。
+- **构建**：`cmake/modules/p2p.cmake` 加入 `src/p2p/ip_capability.cc`；`CMakeLists.txt` 注册新测试；
+  全量 900 tests / 0 failed；`check_layers.py` 通过。
+
+未完成（后续继续）：
+
+1. `clock::uptime_ns()` 替换（`PLAN-CLOCK` v5.4.0 尚未实现）；目前统一 `MonotonicNanos()`，无墙钟。
+2. 探测结果缓存 TTL 600s、网络变更失效、连续失败触发与上报结构接入 P2P 候选生成/调度层。
+3. 模式 A 中 P1/P2/P3 并发（当前顺序执行，已受总预算约束）、420 comprehension-required 响应与
+   `RESPONSE-PORT` 端口预测（可选增强）、`PADDING` 请求侧生成（当前容忍读取）。
+4. 独立可执行 `examples/p2p/stun_server.cc`（当前库内 `stun::Responder` 已具备四套接字与限流能力）。
+5. Linux netns 集成测试、五平台交叉编译验证（Windows x86_64 / Linux x86_64+aarch64 / Android aarch64 /
+   macOS arm64 / iOS arm64）与真机网络切换/NAT 标签实测验。
+6. 已完成 `docs/LAYOUT-MAP.md` 源清单与 `docs/DESIGN.md` §17.96 落地记录。

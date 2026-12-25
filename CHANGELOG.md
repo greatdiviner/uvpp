@@ -1,3 +1,33 @@
+## 5.4.0
+
+### IPv4/IPv6 能力探测、NAT 两轴画像与四套接字 STUN Responder（v5.4.0）
+
+- **能力与标签（`p2p/ip_capability.h` / `src/p2p/ip_capability.cc`）**：新增 `ipv6_address_class`
+  分类（unspecified/loopback/link_local/ula/nat64/ipv4_mapped/multicast/global/other，文档前缀
+  `2001:db8::/32` 与 6to4/Teredo 不误判为公网单播）、`nat_label`
+  （unknown/open_internet/full_cone/restricted_cone/port_restricted_cone/symmetric/nat66/udp_blocked）、
+  `failure_attribution` 归因码、`DeriveNatLabel` 两轴纯函数、`ProbeLocalIpCapability` 本地四级能力
+  探测（socket 创建 / 接口枚举 / UDP 路由可达性，不发送任何包）与 `IsLocalInterfaceAddress`。
+- **STUN 扩展**：`stun.h` 补齐 `Binding Indication`、`SOURCE-ADDRESS`/`CHANGED-ADDRESS`/`PADDING`/
+  `CACHE-TIMEOUT` 属性常量与 `cache_timeout()`/`SetCacheTimeout()`；`Server`/`ResponderSpec` 增加
+  可选 `primary_alternate_port`（A:P2）与 `complete_quad()`；`Responder` 扩展为 4 槽位矩阵
+  （A:P1/A2:P1/A2:P2/A:P2），支持 `CHANGE-REQUEST` 的 change-IP/change-port 独立与组合、按接收
+  socket 推导 `OTHER-ADDRESS`、`CACHE-TIMEOUT` 下发、同源同事务 5 秒去重回放、每源 IP 令牌桶
+  （默认 50 pps / burst 100）与全局限流（默认 20000 pps）；旧三坐标构造保持兼容。
+- **主 socket NAT 画像**：`p2p::Socket::DiscoverNatProfile(server, options, token)` 复用当前主 UDP
+  端口执行 P0 主探针、mapped==local 早停（只补过滤探针）、RFC 5780 映射 X1/X2/X3、过滤 P3
+  change-IP+port 失败后回落 change-port（四套接字）区分 restricted/port-restricted、单探针 400 ms
+  与总预算 1500 ms 控制、每探针最多 1 次重试、`RESPONSE-ORIGIN` 与实际源一致性校验、取消传播；
+  UDP 完全不通返回 `udp_blocked` 画像值而非错误。选项 `NatProbeOptions` 支持 `early_stop_open`
+  与模式 B `alternative_nodes`（仅测映射，filtering 保持 unknown）。
+- **边界与后续**：当前计时仍使用 `MonotonicNanos()`（`PLAN-CLOCK` 落地后替换为 `clock::uptime_ns()`）；
+  缓存 TTL/网络变更失效、P2P 候选/调度上报对接、独立 STUN 服务端示例、Linux netns 与跨平台真机
+  验证仍在 `docs/PLAN-IP-NAT-DISCOVERY.md` 后续项中。
+- **测试与构建**：新增 `tests/unit/p2p/test_nat_discovery.cc`（7 项，覆盖 IPv6 分类/两轴标签/
+  本地能力、四套接字矩阵与 cache-timeout/去重、主 socket 早停与固定端口、UDP blocked 与预算、
+  模式 B、RESPONSE-ORIGIN 不一致归因、服务端每源限流）；全量 **900 项 0 失败**；
+  `scripts/ci/check_layers.py` 通过；版本升至 `5.4.0`。
+
 ## 5.3.0
 
 ### 可定制日志模板、主流字段与多目的地（v5.3.0）

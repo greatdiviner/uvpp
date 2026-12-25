@@ -20,6 +20,7 @@
 #include <uvpp/transport/kcp_stream.h>
 #include <uvpp/core/loop.h>
 #include <uvpp/p2p/nat.h>
+#include <uvpp/p2p/nat_discovery.h>
 #include <uvpp/core/result.h>
 #include <uvpp/platform/socket_options.h>
 #include <uvpp/p2p/stun.h>
@@ -194,6 +195,12 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
   /// RFC 5780 全套：三个目的地看同一个端口 → 映射行为；两组 change-request → 过滤行为。
   /// |server| 需要 `complete()` 才有完整结论，否则对应半边是 `kUnknown`。
   Task<Result<stun::Behavior>> DiscoverNat(const stun::Server& server, CancelToken token = {});
+  /// 统一 NAT 画像（RFC 5780 单节点 / 多节点降级）：复用**当前主 UDP 端口**，
+  /// 带单探针超时、重试、总预算和 mapped==local 早停，输出映射×过滤两轴、
+  /// 标签与失败归因。UDP 完全不通时返回 `udp_blocked` 画像，而不是抛错误。
+  Task<Result<nat_profile>> DiscoverNatProfile(const stun::Server& server,
+                                               NatProbeOptions options = {},
+                                               CancelToken token = {});
   /// 一次性把"我该怎么告诉服务端"算齐：行为 + srflx + 映射。
   Task<Result<NatReport>> Probe(const stun::Server& server, bool try_mapping = true,
                                CancelToken token = {});

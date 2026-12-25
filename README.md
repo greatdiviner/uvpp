@@ -1396,7 +1396,7 @@ auto status = co_await child->Wait();                  // Result<ExitStatus>
 
 > 跨平台双时钟抽象（`uptime_clock` 系统休眠暂停 / `continuous_clock` 休眠继续走时）、平台降级、`Timer` 时钟源选择与冻结恢复定时器补偿的规划见 [`docs/PLAN-CLOCK.md`](docs/PLAN-CLOCK.md)。
 
-> IPv4/IPv6 可用性与 NAT 两轴行为判定、自建 STUN 探测服务端（RFC 5780 双 IP/双端口/双栈）及与 P2P 建联/调度上报对接的规划见 [`docs/PLAN-IP-NAT-DISCOVERY.md`](docs/PLAN-IP-NAT-DISCOVERY.md)（依赖 `PLAN-CLOCK` 的 `clock::uptime_ns()`）。
+> **v5.4.0 已实现** IPv4/IPv6 本地能力分类、NAT 映射×过滤两轴标签、四套接字 RFC 5780 STUN Responder（限流/去重/CACHE-TIMEOUT）与 `p2p::Socket::DiscoverNatProfile` 主端口探测；缓存 TTL/网络变更、P2P 调度对接与真机验证见 [`docs/PLAN-IP-NAT-DISCOVERY.md`](docs/PLAN-IP-NAT-DISCOVERY.md) 后续项（计时暂用 `MonotonicNanos()`，待 `PLAN-CLOCK` 替换为 `clock::uptime_ns()`）。
 
 > HTTP/1.1 · HTTPS · WebSocket · WSS 的真实支持度验收任务书（196 项检查、P0/P1/P2 分级修复、Autobahn 门禁与明文/密文 diff）见 [`docs/PLAN-HTTP-WS-TLS-AUDIT.md`](docs/PLAN-HTTP-WS-TLS-AUDIT.md)。
 

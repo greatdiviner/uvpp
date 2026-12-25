@@ -5370,6 +5370,36 @@ destination 并保留配置快照；`Setup/SetPattern/AddConsole/AddFile/AddCall
 默认构型全量 893 项 0 失败、`check_layers.py` OK。未纳入本版的后续项：gzip 归档、配置热更新、
 协程调度器自动上下文传播与零分配格式器深度优化（记录在 `docs/PLAN-LOG-TEMPLATE.md`）。
 
+## 17.96 IPv4/IPv6 能力探测、NAT 两轴画像与四套接字 STUN Responder（v5.4.0）
+
+**能力与标签**（`p2p/ip_capability.h` / `src/p2p/ip_capability.cc`）：`ipv6_address_class` 对 IPv6
+前缀分类（unspecified/loopback/link-local/ULA/NAT64/IPv4-mapped/multicast/global/other，
+`2001:db8::/32`、6to4、Teredo 不误报为公网单播）；`nat_label` 由 RFC 5780 的 mapping × filtering
+两轴纯函数 `DeriveNatLabel` 推导，`open_internet` 仅当 mapping 与本机地址一致（IPv4 无 NAT 或
+IPv6 公网前缀）且过滤 endpoint-independent；非公网 IPv6 锥形归 `nat66`；全失败或 P0 无响应归
+`udp_blocked`。`ProbeLocalIpCapability` 只做本地探测（AF_INET/AF_INET6 UDP socket 创建、接口枚举、
+UDP `connect()` 路由可达性），不发送任何数据报；网卡列表复用 `uvpp::InterfaceList`。
+
+**STUN 扩展**（`p2p/stun.h` / `src/p2p/stun.cc`）：属性补充 `SOURCE-ADDRESS`/`CHANGED-ADDRESS`/
+`PADDING`/`CACHE-TIMEOUT` 与 `Binding Indication`。`Responder` 从三槽位扩展为四槽位
+（A:P1/A2:P1/A2:P2/A:P2）：`primary_alternate_port` 未显式给出时在已配置三坐标基础上自动补 A:P2，
+失败则退回三槽位保持旧行为；`CHANGE-REQUEST` 以槽位位图翻转 IP/端口，change-port alone 从 A:P2
+应答；`OTHER-ADDRESS` 按接收槽位对角选择；同源同事务 5 秒内重发缓存应答；每源 IP 与全局令牌桶
+在解析前丢弃超限包；响应带 `CACHE-TIMEOUT`（默认 600 秒）。
+
+**主端口探测**（`p2p/p2p.h` / `src/p2p/p2p.cc` + `p2p/nat_discovery.h`）：`Socket::DiscoverNatProfile`
+只使用当前主 UDP socket，不另开探测 socket。流程：P0 主探针（失败/超时给出 `udp_blocked` 画像值）→
+`mapped==local` 早停跳过 X2/X3（仅补过滤）→ 映射 X1/X2/X3 分类 → 过滤 P3（change-IP+port）失败
+回落 change-port（四槽位服务端可区分 address-dependent 与 address-and-port-dependent）→
+`RESPONSE-ORIGIN` 必须与报文实际源一致，否则归因 `PROBE_INCONSISTENT`。单探针默认 400 ms、
+最多 1 次重试、总预算 1500 ms，超预算不再发新探针；取消返回 `UV_ECANCELED`。支持模式 B
+`alternative_nodes`：主服务端无 alternates 时用若干独立节点只测 mapping，filtering 保持 unknown。
+
+**验证与后续**：新增 `tests/unit/p2p/test_nat_discovery.cc` 7 项；全量 900 项 0 失败、
+`check_layers.py` OK。当前计时使用 `MonotonicNanos()`，待 `PLAN-CLOCK` 落地后替换为
+`clock::uptime_ns()`；缓存 TTL/网络变更失效、P2P/调度上报对接、独立服务端示例与 netns/真机验证
+保留在 `docs/PLAN-IP-NAT-DISCOVERY.md` §16 待办。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
