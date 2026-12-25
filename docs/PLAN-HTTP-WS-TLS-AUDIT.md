@@ -1,0 +1,138 @@
+# PLAN-HTTP-WS-TLS-AUDIT：HTTP/1.1 · HTTPS · WebSocket · WSS 支持度验收与整改
+
+> 状态：**待执行（验收入口；不新增对外能力声明，先诊断后修复）**。
+> 输入需求：飞书文档《uvpp HTTP/1.1 · HTTPS · WebSocket · WSS 支持度验收任务书》
+> （https://feishu.doubao.com/docx/LlaGdyeRto7d7YxJj5ocjgBOnrb ，合并自 `HTTP_WS_AUDIT_TASKS.md` 与 `HTTP_WS_HTTPS_CONFORMANCE_V2.md`）。
+> 定位：对现有 `uvpp::http`、`uvpp::ws`、`uvpp::tls`（含 HTTPS/WSS）做**可复现、带命令级证据**的真实支持度验收，产出支持矩阵、失败证据与整改清单；验收通过前不得对外声称「支持 HTTP/1.1 / WebSocket / HTTPS」。
+
+---
+
+## 1. 结论前置与验收原则
+
+- **只承认三级标准**：L1 协议一致性（P0 全 PASS）、L2 生产可用（L1 + P1 全 PASS + 互操作关键 5 项 + R 组门禁）、L3「完美」不定义且禁止使用「完美支持 / 基本支持 / 大部分已支持」等表述。
+- **先诊断后修复**：第一轮只验证与记录，不边测边改隐藏问题；修复必须另起提交并附对应用例复跑证据。
+- **判定以标准行为为准**：不得修改测试用例迁就实现，不得检测 User-Agent / Autobahn / 特定客户端走特殊分支。
+- **PASS 必须有命令级证据**：不能以「代码里看起来有」判定；无法判定时标 `PARTIAL` 并说明阻塞点，禁止含糊填 PASS。
+- **明文与密文分别验证**：H 组 70 条必须在 `http://` 与 `https://` 各跑一遍并做逐条 diff，差异必须逐条解释；不接受「HTTPS 通所以 HTTP 也通」的推断。
+- **体积类判定按字节**：所有超限用例记录实际字节数与配置上限。
+- **安全红线**：S-02 明文降级绝不可接受；X 组走私与注入在存在代理/CDN 时等同安全漏洞。
+- **范围边界**：本计划是跨模块验收/整改任务，不新增顶层平行框架；HTTP/WS/TLS 核心仍归 `include/uvpp/web/`、`include/uvpp/transport/` 与对应 `src/`；验收工具、语料、报告放独立非生产路径。
+
+---
+
+## 2. 现有仓库落点（不新增生产平行目录）
+
+| 验收对象 | 现有实现位置 | 现有测试位置 | 计划补充 |
+|---|---|---|---|
+| HTTP/1.1 报文/连接/业务语义 | `include/uvpp/web/http.h`、`http_server.h`、`http_client.h`、`detail/`、`src/web/http*.cc` | `tests/unit/web/test_http.cc`、`test_http_server.cc`、`test_url.cc`、`test_compress.cc` | 新增独立审计工具与裸 socket 语料；修复落到 `src/web/` |
+| WebSocket / WSS | `include/uvpp/web/websocket.h`、`ws_client.h`、`src/web/websocket.cc`、`ws_client.cc` | `tests/unit/web/test_websocket.cc`、`test_ws_client.cc`、`test_ws_deflate.cc` | Autobahn 配置/报告索引；补分片、UTF-8、close、背压用例 |
+| TLS 本体 | `include/uvpp/transport/tls.h`、`src/transport/tls*` | `tests/unit/transport/test_tls.cc` | TLS 版本/套件矩阵、会话复用、握手超时、close_notify 证据 |
+| HTTPS 专项 | `tls` + `http_client/server` / `ws_client` 组合 | 现有 TLS/HTTP 测试均覆盖一部分 | `http://` vs `https://` 双跑脚本、diff 表、SNI/mTLS/代理隧道用例 |
+| 时钟/定时器（S-15、idle 超时） | `docs/PLAN-CLOCK.md`（`uptime_clock` 规划） | 时钟计划未实现前只能临时用 `MonotonicNanos()` 并标注替换点 | S-15 标 `BLOCKED` 或临时实现，不接受墙钟 |
+| 日志/可观测性（R-17） | v5.3.0 `observability/` 日志模板已落地 | `tests/unit/observability/test_log_template.cc` | 审计工具记录结构化计数与失败原因 |
+| 独立验收工具/语料 | 新增非生产目录 `scripts/audit/http_ws/`、`tests/audit/http_ws/`、报告 `docs/audits/http-ws/` | — | 裸 socket 畸形报文构造器、互操作 runner、报告生成 |
+
+**不修改标准语义**：不为通过测试而改报文解析判定；如需明确不支持某扩展（例如 permessage-deflate / CONNECT / pipelining），在支持矩阵中显式标 `N/A` 或 `不支持`，不得静默错乱。
+
+---
+
+## 3. 支持清单与分组（共 196 项，源文档为权威逐条定义）
+
+| 组 | 数量 | 范围与重点 |
+|---|---|---|
+| H | 70 | HTTP/1.1 框架与基础语义（H-01～09）、消息长度/传输编码（H-10～18、H-41、H-56、H-65、H-69、H-70）、连接管理（H-19～24、H-51～55、H-62、H-64、H-67、H-68）、业务语义/Range/缓存/Expect/重定向/URL（H-25～50、H-57～61、H-63、H-66） |
+| X | 12 | 请求走私与注入：CL.TE、TE.CL、双 CL、TE 冒号前空格、TE 混淆、chunk size 畸形、头名空格、obs-fold 走私、请求行异常空白、CRLF 注入、错误回显、400 后不复用 |
+| W | 42 | WebSocket 握手校验（W-01～04、W-24～28、W-35～37）、掩码/长度/分片/控制帧/ping-pong/close/UTF-8/保留位/opcode/异常断开/消息上限/心跳/大消息/自动分片/背压/生命周期/WS over TLS 关闭顺序（W-05～23、W-29～34、W-38～42） |
+| T | 20 | TLS 本体：ALPN、SNI、证书校验/CA/链、会话复用/复用率、close_notify、版本矩阵/老旧版本/弱套件、重协商、握手超时、record 大小、0-RTT、错误码、OCSP；T-07 要求 ws/wss 同用例 diff，T-08 要求单一 Stream 抽象 |
+| S | 20 | HTTPS 专项：证书错误报错、**禁止静默明文降级（S-02）**、H 组 https 复跑与 diff、ALPN 未知协议拒绝、close_notify 后 length-until-close、跨 record 边界、背压、keep-alive、SNI 多证书、证书轮换、关闭时序、mTLS、CONNECT、idle 超时（S-15）、大文件流式、100-continue、跨 scheme 跳转、耗时分解、代理隧道 |
+| IOP | 14 | 互操作：nginx 1.24+、Apache、Go net/http、Node 18+、curl 打 uvpp 服务端、Chrome/Edge/Firefox、Python requests/websockets、Autobahn、Chrome DevTools WS、openssl s_client、CDN 回源、企业代理、uvpp 自互通、llhttp 参考判定；**L2 必需 5 项：IOP-01/05/06/08/10** |
+| R | 18 | 资源/背压/稳定性/跨平台/移动端/可观测性/配置边界：慢读/慢写 RSS、1 万空闲连接、1000 并发 Range、10 万次建断 fd、ASan fuzz 1h、Linux/Windows、1 GB 流式 RSS<64 MB、body 缓冲上限、TLS 握手速率、keep-alive QPS、WS 吞吐、10 万空连接内存、24h 长跑、弱网、Android/iOS、4xx/5xx 日志计数、0/极值配置 |
+
+> 逐条检查项、期望行为、验收方法以源文档 §3 表格为准；本计划 §6 给出 P0/P1/P2 修复分级与执行顺序。
+
+---
+
+## 4. 必须交付的六项产物
+
+1. **回填矩阵**：每条「结果」填 `PASS` / `PARTIAL` / `FAIL` / `N/A`；`N/A` 写明标准依据。
+2. **汇总统计表**：按 H / X / W / T / S / IOP / R 七组统计总数、PASS、PARTIAL、FAIL、N/A。
+3. **失败证据**：每个非 PASS 项附可复现命令、请求原始字节（可 hex/转义）、响应原始字节、相关日志片段。
+4. **修复清单**：按 P0/P1/P2 分级，逐项写影响面、改动位置、预估工作量。
+5. **Autobahn 报告索引**：报告路径 + 命中失败用例编号清单；出现任意 `FAILED` 或 `UNCLEAN` 即视为 WS 不支持。
+6. **明文/密文对照表**：H 组在 `http://` 与 `https://` 两份结果的 diff，每条差异逐项说明原因（并覆盖 S-14）。
+
+---
+
+## 5. 执行阶段
+
+### 阶段 0：审计脚手架（先不修业务代码）
+- 在 `scripts/audit/http_ws/` 建立独立 runner：裸 socket 请求/响应构造器（含畸形响应服务端）、`http://` 与 `https://` 双跑、结果 JSON 落盘、原始字节抓取、diff 生成。
+- 在 `tests/audit/http_ws/` 放入语料与自建服务端（约百行裸 socket 实现，不用成熟 HTTP 库代劳，否则测的是库）；走私语料覆盖 X-01～X-07 每条单独复现。
+- 报告目录 `docs/audits/http-ws/<date>/`，固定保存 `matrix.md`、`summary.md`、`evidence/`、`diff-http-https.md`、`autobahn/`。
+- 确认构建选项矩阵：明文/密文、TLS1.2/TLS1.3、Linux（当前 `build/`）与 Windows（CI/交叉验证）。
+
+### 阶段 1：L1 协议一致性诊断（P0 全项）
+1. **HTTP H 组 P0**：H-01～H-09 基础、H-10～H-17 长度/分块/trailer/冲突/截断/204/304/HEAD、H-18 1xx、H-19～H-22 连接复用/读干净/close、H-25～H-28 Range、H-31 ETag/304、H-51～H-54 半关闭/FIN/drain/错误后关闭、H-57 Range+Encoding 冲突。
+2. **X 组走私红线**：X-01～X-07、X-10、X-12 每项裸报文复现；失败即 P0 安全项。
+3. **WebSocket W 组 P0**：W-05～W-07 掩码、W-09 分片、W-13 close、W-16 UTF-8、W-24 握手响应头、W-25 Key 非法、W-30 长度溢出。
+4. **HTTPS/TLS P0**：T-07 ws/wss 一致、T-09 版本矩阵；S-01～S-05（证书错误、**禁止降级**、H 组复跑、ALPN h2 拒绝、close_notify 后 length-until-close）；S-14 双跑 diff。
+5. **R/IOP P0**：R-01 写背压；IOP-01 nginx、IOP-05 curl、IOP-06 浏览器、IOP-08 Autobahn（1.\*～7.\* 全 OK）、IOP-10 openssl。
+
+阶段 1 只提交审计报告与修复清单，不隐藏失败；若 P0 未全 PASS，明确当前为 L0（不能声明支持）并列出失败条目。
+
+### 阶段 2：修复 P0 并复跑门禁
+- 按修复清单逐项修 `src/web/`、`src/transport/tls*`，每修一项补最小回归测试到 `tests/unit/web/` 或 `tests/unit/transport/`。
+- 重点整改顺序：安全（X 组、S-02、ALPN、cl/te 冲突）→ 消息边界（H-10～H-17、H-57）→ 连接生命周期（H-19～H-22、H-51～H-54、S-05）→ WS 帧与关闭（W-05～W-16、W-24～W-30）→ 自动门禁复跑。
+- 通过标准：P0 全部 PASS；Autobahn 1.\*～7.\* 全 OK 且无 FAILED/UNCLEAN；`http://`/`https://` H 组 diff 全部有解释；S-02 验证不存在静默明文回退。
+
+### 阶段 3：P1 生产可用与 L2 门禁
+- 补齐 H-23/24/29/30/32～34/41～50/55/56/58～66/69/70、X-08/09/11、W-10～12/17～23/26～29/31～42、T-01～06/08/10～20、S-06～13/15～20、R-03～18、IOP 其余项。
+- 互操作关键 5 项 IOP-01/05/06/08/10 必须全过；R 组性能/稳定性按机型记录实测值与是否达标，禁止只给「预期达标」。
+- 移动端 R-16 在 Android/iOS 至少跑 H/W/S 主集；23 号及之前未纳入的 24h 长跑、弱网、fuzz 1h 单独排期记录。
+- 可观测性 R-17：4xx/5xx 具备结构化日志与计数；配置边界 R-18：0/极值有明确测试。
+
+### 阶段 4：结论与可核验声明
+报告最后一节必须仅基于本轮结果回答六问：
+1. 当前达 L1 还是 L2？P0 未 PASS 的具体条目。
+2. 能否对外声明「支持 HTTP/1.1」，依据哪些 PASS、缺哪些。
+3. 能否对外声明「支持 WebSocket」，Autobahn 1.\*～7.\* 是否全 `OK`，未通过类别。
+4. 能否对外声明「支持 HTTPS」，S 组未通过项，S-02 是否存在明文降级。
+5. 互操作关键 5 项分别通过/失败。
+6. 性能门禁达标项与未达标项及实测数值。
+
+---
+
+## 6. 修复优先级（继承源文档 §6）
+
+| 级别 | 范围 | 门禁含义 |
+|---|---|---|
+| P0 | H-10～H-17、H-19～H-22、H-25～H-28、H-31、H-51～H-54、H-57；X-01～X-07、X-10、X-12；W-05～W-07、W-09、W-13、W-16、W-24、W-25、W-30；S-01～S-05、S-14；T-07、T-09；R-01；IOP-01、IOP-05、IOP-06、IOP-08、IOP-10 | 缺一项即不能声称支持 HTTP/1.1 / WebSocket / HTTPS；Range、HEAD/204/304 直接影响 PCDN；S-02 为安全红线；X 组为走私底线 |
+| P1 | H-23、H-24、H-29、H-30、H-32～H-34、H-41～H-50、H-55、H-56、H-58～H-66、H-69、H-70；X-08、X-09、X-11；W-10～W-12、W-17～W-23、W-26～W-29、W-31～W-42；S-06～S-13、S-15～S-20；T-01～T-06、T-08、T-10～T-20；R-03～R-18；IOP-02～IOP-04、IOP-07、IOP-09、IOP-11～IOP-14 | 影响生产可用性与互操作 |
+| P2 / 可明确不支持 | H-38～H-40、W-22、W-23、permessage-deflate、pipelining | 可明确声明不支持，但必须在矩阵中写明，不得静默错乱 |
+
+---
+
+## 7. Autobahn 门禁与工具接入
+
+- 服务端模式：`crossbario/autobahn-testsuite` `wstest -m fuzzingclient`，`fuzzingclient.json` 配置 `ws://` 与 `wss://` 两个 agent（证书挂载 `/config/server.crt|key`），报告输出 `/reports/servers`。
+- 客户端模式：`wstest -m fuzzingserver`，`fuzzingserver.json` 指向 `/reports/clients`，uvpp 客户端连接执行。
+- 门禁：1.\* Framing、2.\* Pings/Pongs、3.\* Reserved bits、4.\* Opcodes、5.\* Fragmentation、6.\* UTF-8、7.\* Close handling 全部 `OK`；9.\* 可配置受限规模但不得 `FAILED`；10.\* 允许 `NON-STRICT` 并逐条说明；12.\*/13.\* 若不做 permessage-deflate 则整体标 `N/A` 并在矩阵声明。任意 `FAILED`/`UNCLEAN` 视为 WS 不支持。
+
+---
+
+## 8. 依赖与阻塞标注
+
+- **PLAN-CLOCK（v5.4.0）**：S-15 HTTPS idle 超时必须使用 `uptime` 时钟（休眠不计入）；时钟模块未合入前该项标 `BLOCKED(PENDING PLAN-CLOCK)`，不得用墙钟冒充。
+- **PLAN-IP-NAT-DISCOVERY（v5.5.0）**：独立推进，不阻塞 HTTP/WS 审计；两者共用 `p2p/stun` 修改需注意回归。
+- **环境限制**：Chrome/Edge/Firefox、nginx/Apache/Node/Go、Docker Autobahn、Android/iOS 真机测试在云主机不可用项必须如实标 `BLOCKED`/`PARTIAL` 并写清缺失环境，不得伪造 PASS。
+- **验收与修复分提交**：阶段 1 报告、阶段 2/3 修复各自独立 commit；每次修复说明改动文件、对应条目、复跑命令与结果。
+
+---
+
+## 9. 验收完成定义（DoD）
+
+- `docs/audits/http-ws/<date>/matrix.md` 覆盖 H/X/W/T/S/IOP/R 全部 196 条，无空结果列。
+- 所有 PASS 有命令级证据；所有非 PASS 有失败证据与修复清单；N/A 有标准依据。
+- 汇总统计与六项交付物齐全；明文/密文 diff 解释完整；Autobahn 报告索引可复现。
+- 若宣称 L1：P0 全 PASS 且无 FAIL；若宣称 L2：P0+P1 全 PASS、互操作关键 5 项通过、R 组门禁达标并附实测数值。
+- 修复进入主干后全量测试保持 `0 failed`、`scripts/ci/check_layers.py` 通过、构建 `0 warning`（当前 Linux x86_64/C++23 基线）。

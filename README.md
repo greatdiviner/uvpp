@@ -1398,6 +1398,8 @@ auto status = co_await child->Wait();                  // Result<ExitStatus>
 
 > IPv4/IPv6 可用性与 NAT 两轴行为判定、自建 STUN 探测服务端（RFC 5780 双 IP/双端口/双栈）及与 P2P 建联/调度上报对接的规划见 [`docs/PLAN-IP-NAT-DISCOVERY.md`](docs/PLAN-IP-NAT-DISCOVERY.md)（依赖 `PLAN-CLOCK` 的 `clock::uptime_ns()`）。
 
+> HTTP/1.1 · HTTPS · WebSocket · WSS 的真实支持度验收任务书（196 项检查、P0/P1/P2 分级修复、Autobahn 门禁与明文/密文 diff）见 [`docs/PLAN-HTTP-WS-TLS-AUDIT.md`](docs/PLAN-HTTP-WS-TLS-AUDIT.md)。
+
 libuv 的定时器、`uv_now`、`uv_hrtime` 都是单调时钟，RTT、重传超时、拥塞窗口、限速令牌必须建立在同一个时基上，否则系统时间被 NTP 拨一下就出现"负延迟"。uvpp 把这件事固定成两条：
 
 ```cpp
