@@ -1,3 +1,13 @@
+## 5.5.0
+
+### HTTP/1.1 合规 P0 整改、Range/条件请求与 HTTPS/WSS 复审（v5.5.0）
+
+- **请求走私与头校验**：请求/响应解析拒绝 `Content-Length` 与 `Transfer-Encoding` 共存，`Transfer-Encoding` 仅接受单个 `chunked`；拒绝 `Transfer-Encoding :` 冒号前空白、前导空白 chunk size、非法 trailer；新增 `http::IsValidHeaders()`，响应头序列化前统一校验，杜绝 CR/LF 头注入。
+- **连接语义**：`http::Server` 层校验 Host（HTTP/1.1 恰好一个非空无逗号；HTTP/1.0 至多一个），失败 400 + close；4xx/5xx 与错误响应强制 `Connection: close`；HTTP/1.0 默认短连接与 `Connection: keep-alive` 语义修正；连接收尾 `Drain(0)` 后关闭，错误关闭前排空入站避免 TCP RST 丢弃 HTTPS 响应（修复 HTTPS 431 尾部截断）。
+- **消息语义**：1xx/204/304/HEAD 无 body；`Connection::trailers()` 与 `RequestContext::trailers()` 暴露 chunked trailer；`http::Client` 正确跳过 1xx（103→200）；IPv6 字面量 URL 拨号修复；WebSocket 缺 Upgrade/Connection 时返回 400。
+- **Response Range/缓存（`http::ServeContent()`，`include/uvpp/web/http_content.h`）**：新增 `MakeETag()`、`FormatHttpDate()`、`ParseHttpDate()`；支持 `ETag`/`If-None-Match` 304、`Last-Modified`/`If-Modified-Since` 304、`If-Range`、单段与多段 `Range` 206（`multipart/byteranges`）、越界 416 + `Content-Range: bytes */len`；压缩协商存在时忽略 Range 返回 200；非 GET/HEAD 返回 405。
+- **审计与验证**：`scripts/audit/http_ws/run_audit.py` 增加 H-51 半关闭、W-05 真实 `ws::Client` 掩码抓包、HTTPS/WSS 全量重放（TLS1.3 + 强制 TLS1.2）、S-03/S-14/T-07/T-09 门禁与 H-57 HTTPS 压缩冲突；第二次复审 P0 已执行 **60/60 PASS**、P1 16/16 PASS、TLS INFO 132 行全 PASS（连续三次稳定），S-03/S-14/T-07/T-09 均 PASS；新增 `tests/unit/web/test_http_content.cc`，全量 **903 项 0 失败**；`scripts/ci/check_layers.py` 通过。
+
 ## 5.4.0
 
 ### IPv4/IPv6 能力探测、NAT 两轴画像与四套接字 STUN Responder（v5.4.0）

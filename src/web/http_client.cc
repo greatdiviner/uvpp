@@ -56,9 +56,6 @@ Result<std::shared_ptr<Client>> Client::Create(Loop* loop, ClientOptions options
   return client;
 }
 
-#if defined(UVPP_HAS_TLS)
-/// 只在 TLS 路径里用（SNI 不能带 IPv6 的方括号）：默认构型下这个函数不
-/// 存在，于是 G++ 的 `-Wunused-function` 不会拿它开刀。
 std::string_view StripBrackets(std::string_view host) noexcept {
   if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
     host.remove_prefix(1);
@@ -67,6 +64,7 @@ std::string_view StripBrackets(std::string_view host) noexcept {
   return host;
 }
 
+#if defined(UVPP_HAS_TLS)
 std::shared_ptr<TlsContext> Client::TlsFor(Url& url) {
   if (options_.tls_context) return options_.tls_context;
   OriginState& state = origins_[url.Origin()];
@@ -89,7 +87,10 @@ std::shared_ptr<TlsContext> Client::TlsFor(Url& url) {
 
 Task<Result<std::shared_ptr<Stream>>> Client::Connect(const Url& url, CancelToken token) {
   if (url.host.empty()) co_return Error(UV_EINVAL);
-  Result<DialResult> dialed = co_await dialer_->Dial(url.host, url.EffectivePort(), token);
+  // Url keeps brackets around IPv6 literals for Host/Origin/ToString; getaddrinfo
+  // and Happy Eyeballs want the bare address.
+  const std::string dial_host(StripBrackets(url.host));
+  Result<DialResult> dialed = co_await dialer_->Dial(dial_host, url.EffectivePort(), token);
   if (!dialed) co_return Error(dialed.error());
   std::shared_ptr<Stream> stream = (*dialed).stream;
 

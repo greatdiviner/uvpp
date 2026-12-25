@@ -75,6 +75,10 @@ class UVPP_API Headers {
 std::string_view Trim(std::string_view text);                  // optional whitespace
 bool IEquals(std::string_view a, std::string_view b);          // ASCII case-insensitive
 bool ContainsToken(std::string_view list, std::string_view token);  // comma list
+/// True when every field name is a valid token and every value is a legal field
+/// value (no CR/LF/NUL/other control bytes). Serializers call this before writing
+/// so caller input can never split a response head.
+bool IsValidHeaders(const Headers& headers);
 
 enum class Method {
   kGet,
@@ -185,6 +189,9 @@ class UVPP_API Connection {
   std::string TakeBuffered();
   /// Body framing chosen from the current head.
   bool body_pending() const;
+  /// Trailer fields parsed after the terminating zero chunk of the last body.
+  /// Empty when the body was not chunked or carried no trailers.
+  const Headers& trailers() const;
 
  private:
   Connection();

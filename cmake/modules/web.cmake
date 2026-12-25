@@ -11,6 +11,7 @@ set(UVPP_WEB_HTTP_SOURCES
   src/web/websocket.cc
   src/web/compress.cc
   src/web/http_server.cc
+  src/web/http_content.cc
   src/web/http_service.cc
   src/web/http_client.cc
   src/web/http_pool.cc

@@ -237,6 +237,9 @@ struct Connection::Impl {
   bool keep_alive = true;
   bool body_pending = false;
   bool drain_poisoned = false;
+  bool request_keep_alive = true;
+  int request_minor_version = 1;
+  Headers trailers;
 
   /// Pulls one more piece from the transport. `false` means the peer closed.
   Task<Result<bool>> Fill(CancelToken token) {
@@ -338,9 +341,10 @@ struct Connection::Impl {
     }
   }
 
-  /// RFC 9112 §6.3: chunked wins, a stray Content-Length is ignored, and a
-  /// request without either has no body while a response without either is
-  /// close-delimited.
+  /// RFC 9112 §6.3 with the smuggling defenses the audit task book requires:
+  /// conflicting CL+TE is rejected in both directions, Transfer-Encoding must be
+  /// exactly `chunked`, and a request without either has no body while a response
+  /// without either is close-delimited.
   int SetupBody(const Headers& headers, bool is_request, int minor_version, int status,
                 bool body_expected) {
     body = Body::kNone;
@@ -349,29 +353,19 @@ struct Connection::Impl {
     chunk_remaining = 0;
 
     if (!body_expected) return 0;
-    if (status == 101 || status == 204 || status == 304) return 0;
+    if ((status >= 100 && status < 200) || status == 204 || status == 304) return 0;
 
-    const std::string* transfer = headers.Get("Transfer-Encoding");
-    if (transfer != nullptr) {
-      // The final coding must be chunked; anything else (gzip, deflate) leaves
-      // the length unknown, which is only legal for a close-delimited response.
-      const std::string& list = *transfer;
-      const std::size_t comma = list.rfind(',');
-      const std::string_view last =
-          Trim(std::string_view(list).substr(comma == std::string::npos ? 0 : comma + 1));
-      if (IEquals(last, "chunked")) {
-        body = Body::kChunked;
-        body_pending = true;
-        if (minor_version == 0) return UV_EPROTO;  // chunked needs HTTP/1.1
-        return 0;
-      }
-      if (is_request) return UV_EPROTO;
-      body = Body::kClose;
+    const std::vector<std::string> transfers = headers.GetAll("Transfer-Encoding");
+    const std::vector<std::string> lengths = headers.GetAll("Content-Length");
+    if (!transfers.empty()) {
+      if (!lengths.empty()) return UV_EPROTO;  // CL.TE / TE.CL smuggling
+      if (transfers.size() != 1 || !IEquals(Trim(transfers[0]), "chunked")) return UV_EPROTO;
+      if (minor_version == 0) return UV_EPROTO;  // chunked needs HTTP/1.1
+      body = Body::kChunked;
       body_pending = true;
       return 0;
     }
-
-    const std::vector<std::string> lengths = headers.GetAll("Content-Length");
+    (void)is_request;
     if (!lengths.empty()) {
       std::uint64_t value = 0;
       for (const std::string& text : lengths) {
@@ -487,7 +481,7 @@ struct Connection::Impl {
             if (!read) co_return Error(read.error());
             const std::size_t semicolon = line.find(';');  // chunk extensions are ignored
             const std::string_view size_text =
-                Trim(std::string_view(line).substr(0, semicolon));
+                std::string_view(line).substr(0, semicolon);
             std::uint64_t size = 0;
             if (size_text.empty() || size_text.size() > 16) co_return Error(UV_EPROTO);
             for (char c : size_text) {
@@ -512,6 +506,17 @@ struct Connection::Impl {
                                               token);
                 if (!more) co_return Error(more.error());
                 if (trailer.empty()) break;
+                if (!trailer.empty() && (trailer[0] == ' ' || trailer[0] == '\t')) {
+                  co_return Error(UV_EPROTO);  // obs-fold in trailers
+                }
+                const std::size_t colon = trailer.find(':');
+                if (colon == std::string::npos) co_return Error(UV_EPROTO);
+                const std::string_view name(trailer.data(), colon);
+                if (!IsToken(name)) co_return Error(UV_EPROTO);
+                const std::string_view value = Trim(std::string_view(trailer).substr(colon + 1));
+                if (!IsFieldValue(value)) co_return Error(UV_EPROTO);
+                trailers.Add(std::string(name), std::string(value));
+                if (trailers.size() > limits.max_headers) co_return Error(UV_EMSGSIZE);
               }
               body = Body::kDone;
               body_pending = false;
@@ -616,6 +621,8 @@ bool StatusAllowsBody(int status) {
 
 }  // namespace
 
+bool IsValidHeaders(const Headers& headers) { return ValidateHead(headers) == 0; }
+
 Connection::Connection() : impl_(std::make_unique<Impl>()) {}
 Connection::~Connection() = default;
 
@@ -644,6 +651,7 @@ const Limits& Connection::limits() const { return impl_->limits; }
 
 Task<Result<Request>> Connection::ReadRequest(CancelToken token) {
   UVPP_TRY_VOID(co_await impl_->DrainBody(token));
+  impl_->trailers.Clear();
 
   Request request;
   std::size_t spent = 0;
@@ -674,11 +682,14 @@ Task<Result<Request>> Connection::ReadRequest(CancelToken token) {
   if (body_rc != 0) co_return Error(body_rc);
 
   impl_->ApplyKeepAlive(request.headers, request.minor_version, false);
+  impl_->request_keep_alive = impl_->keep_alive;
+  impl_->request_minor_version = request.minor_version;
   co_return request;
 }
 
 Task<Result<Response>> Connection::ReadResponse(bool body_expected, CancelToken token) {
   UVPP_TRY_VOID(co_await impl_->DrainBody(token));
+  impl_->trailers.Clear();
 
   Response response;
   std::size_t spent = 0;
@@ -696,8 +707,8 @@ Task<Result<Response>> Connection::ReadResponse(bool body_expected, CancelToken 
   auto headers = co_await impl_->ReadHeaderBlock(&response.headers, &spent, token);
   if (!headers) co_return Error(headers.error());
 
-  const bool expects_body = body_expected && response.status != 101 && response.status != 204 &&
-                            response.status != 304;
+  const bool expects_body = body_expected && !(response.status >= 100 && response.status < 200) &&
+                            response.status != 204 && response.status != 304;
   const int body_rc =
       impl_->SetupBody(response.headers, false, response.minor_version, response.status,
                        expects_body);
@@ -770,6 +781,7 @@ Task<Result<void>> Connection::WriteResponseHead(const Response& response, Cance
   }
 
   Response head = response;
+  if (impl_->request_minor_version == 0) head.minor_version = 0;
   const bool allows_body = StatusAllowsBody(response.status);
   const bool has_transfer = head.headers.Has("Transfer-Encoding");
   const bool has_length = head.headers.Has("Content-Length");
@@ -801,6 +813,17 @@ Task<Result<void>> Connection::WriteResponseHead(const Response& response, Cance
     impl_->write_remaining = value;
   } else {
     impl_->write = Impl::Write::kClose;
+  }
+
+  const std::string* response_connection = head.headers.Get("Connection");
+  const bool response_close =
+      response_connection != nullptr && ContainsToken(*response_connection, "close");
+  const bool close_conn = !impl_->request_keep_alive || response_close ||
+                          head.status >= 400 || impl_->write == Impl::Write::kClose;
+  if (close_conn) {
+    head.headers.Set("Connection", "close");
+  } else if (head.minor_version == 0 && !head.headers.Has("Connection")) {
+    head.headers.Set("Connection", "keep-alive");
   }
 
   impl_->ApplyKeepAlive(head.headers, head.minor_version, true);
@@ -909,6 +932,8 @@ std::string Connection::TakeBuffered() {
 bool Connection::body_pending() const { return impl_->body_pending; }
 
 bool Connection::keep_alive() const { return impl_->keep_alive; }
+
+const Headers& Connection::trailers() const { return impl_->trailers; }
 
 }  // namespace http
 

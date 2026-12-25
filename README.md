@@ -76,6 +76,7 @@ auto session = co_await (*client)->Dial("example.com", 9000);   // tcp::Session 
 | HTTP 路由表（可跨 server 共享） | `http::Service` | `http::Server::UseService()` |
 | HTTP 客户端（池/重定向/截止时间/压缩/TLS） | `http::Client` | `Create` 返回 `Result` |
 | HTTP 服务端（路由/keep-alive/WS 升级/优雅停） | `http::Server` | `Listen` 返回 `Result` |
+| HTTP 内容/条件请求/Range（ETag 304、206/416、multipart） | `http::ServeContent()` | `http_content.h`，路由处理器内 `co_await` |
 | WebSocket 会话 | `ws::Connection`（`ws::DialUrl` / `ws::Client::Dial` / `ws::Accept` 产出） | 101 之后两端同型；服务端是 `http::Server` 的一次升级，没有 `ws::Server` |
 | libuv 句柄本身 | `Tcp` / `Udp` / `Pipe` / `Timer` / `Poll` / `Signal` / `Process` / `Fs` | 名字与 `uv_*` 一一对应，同步动词 + 回调 |
 

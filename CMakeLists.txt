@@ -1218,7 +1218,7 @@ if(UVPP_BUILD_TESTS)
   endif()
   if(UVPP_HTTP)
     target_sources(uvpp_tests PRIVATE tests/unit/web/test_http.cc tests/unit/web/test_websocket.cc tests/unit/web/test_url.cc
-                                     tests/unit/web/test_http_server.cc tests/unit/web/test_compress.cc
+                                     tests/unit/web/test_http_server.cc tests/unit/web/test_http_content.cc tests/unit/web/test_compress.cc
                                      tests/unit/web/test_ws_deflate.cc tests/unit/web/test_ws_client.cc)
   endif()
   if(UVPP_TLS)

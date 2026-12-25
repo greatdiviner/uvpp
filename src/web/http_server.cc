@@ -67,6 +67,23 @@ int StatusForHeadError(int code) noexcept {
   }
 }
 
+/// After sending an error response that closes the connection, unread request
+/// bytes may still sit in the kernel receive buffer. Closing with unread data
+/// makes TCP emit RST, which can discard the response before the peer reads it
+/// (especially over TLS). Drain briefly until the peer closes or goes idle.
+Task<void> DrainInboundErrorClose(std::shared_ptr<Stream> stream) {
+  if (!stream || !stream->IsOpen()) co_return;
+  auto idle = std::make_unique<Deadline>(stream->loop(), std::chrono::milliseconds(50));
+  CancelToken token = idle->Token();
+  std::size_t total = 0;
+  while (stream->IsOpen() && total < 256 * 1024) {
+    Result<std::string> chunk = co_await stream->Read(token);
+    if (!chunk) break;
+    if (chunk->empty()) break;
+    total += chunk->size();
+  }
+}
+
 }  // namespace
 
 // --- RequestContext ---------------------------------------------------------
@@ -86,13 +103,21 @@ Task<Result<void>> RequestContext::Respond(int status, std::string_view body,
   co_return responded;
 }
 
+const Headers& RequestContext::trailers() const noexcept {
+  static const Headers empty;
+  return connection_ != nullptr ? connection_->trailers() : empty;
+}
+
 bool RequestContext::MaybeCompress(Response& head, std::string_view body,
                                    std::string* out_body) const {
   if (options_ == nullptr || !options_->compression.enabled) return false;
   if (request_ == nullptr) return false;
   if (body.size() < options_->compression.min_bytes) return false;
-  if (head.status == 204 || head.status == 304) return false;
-  if (head.headers.Has("Content-Encoding") || head.headers.Has("Transfer-Encoding")) return false;
+  if (head.status == 204 || head.status == 206 || head.status == 304) return false;
+  if (head.headers.Has("Content-Encoding") || head.headers.Has("Transfer-Encoding") ||
+      head.headers.Has("Content-Range")) {
+    return false;
+  }
   if (const std::string* type = head.headers.Get("Content-Type");
       type != nullptr && IsCompressedMediaType(*type)) {
     return false;
@@ -132,6 +157,7 @@ Task<Result<void>> RequestContext::Respond(const Response& head, std::string_vie
   if (options_ != nullptr && !options_->server_header.empty() && !out.headers.Has("Server")) {
     out.headers.Set("Server", options_->server_header);
   }
+  if (!IsValidHeaders(out.headers)) co_return Error(UV_EINVAL);
   responded_ = true;
 
   // Encoded bodies are built into a local, never written inline: a std::string
@@ -290,6 +316,7 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
     co_return;
   }
 
+  bool error_close = false;
   while (stream->IsOpen()) {
     if (sessions_.stopping()) {
       Response head;
@@ -298,6 +325,7 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
       head.headers.Set("Connection", "close");
       head.headers.Set("Content-Type", "text/plain; charset=utf-8");
       co_await connection->WriteResponse(head, StatusText(503));
+      error_close = true;
       break;
     }
 
@@ -322,10 +350,27 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
         head.headers.Set("Connection", "close");
         head.headers.Set("Content-Type", "text/plain; charset=utf-8");
         co_await connection->WriteResponse(head, StatusText(head.status));
+        error_close = true;
       }
       break;
     }
     Request request = std::move(*read);
+    const std::vector<std::string> hosts = request.headers.GetAll("Host");
+    const bool bad_host =
+        request.minor_version >= 1
+            ? (hosts.size() != 1 || hosts[0].empty() ||
+               hosts[0].find(',') != std::string::npos)
+            : hosts.size() > 1;
+    if (bad_host) {
+      Response head;
+      head.status = 400;
+      head.reason = StatusText(400);
+      head.headers.Set("Connection", "close");
+      head.headers.Set("Content-Type", "text/plain; charset=utf-8");
+      co_await connection->WriteResponse(head, "Bad Request");
+      error_close = true;
+      break;
+    }
     const TargetParts target = SplitTarget(request.target);
 
     // A client that sends `Expect: 100-continue` waits for the interim response
@@ -346,6 +391,7 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
         head.headers.Set("Connection", "close");
         head.headers.Set("Content-Type", "text/plain; charset=utf-8");
         co_await connection->WriteResponse(head, StatusText(head.status));
+        error_close = true;
         break;
       }
       body = std::move(*buffered);
@@ -357,7 +403,12 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
     const bool wants_upgrade =
         options_.websocket && upgrade_header != nullptr && ContainsToken(*upgrade_header, "websocket") &&
         connection_header != nullptr && ContainsToken(*connection_header, "upgrade");
-    if (wants_upgrade) {
+    const bool websocket_shaped =
+        upgrade_header != nullptr || request.headers.Has("Sec-WebSocket-Key") ||
+        request.headers.Has("Sec-WebSocket-Version") ||
+        request.headers.Has("Sec-WebSocket-Protocol") ||
+        request.headers.Has("Sec-WebSocket-Extensions");
+    if (options_.websocket && (wants_upgrade || websocket_shaped)) {
       const Service::Match upgrade = service_->ResolveUpgrade(target.path);
       if (upgrade.upgrade != nullptr) {
         Result<std::shared_ptr<ws::Connection>> upgraded =
@@ -401,6 +452,7 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
       if (!options_.server_header.empty()) head.headers.Set("Server", options_.server_header);
       const char* text = not_allowed ? "Method Not Allowed" : "Not Found";
       co_await connection->WriteResponse(head, text);
+      if (!connection->keep_alive()) error_close = true;
       if (!connection->keep_alive() || sessions_.stopping()) break;
       continue;
     }
@@ -427,12 +479,23 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
       head.headers.Set("Connection", "close");
       if (!options_.server_header.empty()) head.headers.Set("Server", options_.server_header);
       co_await connection->WriteResponse(head, "handler returned without a response");
+      error_close = true;
       break;
     }
     if (!connection->keep_alive() || sessions_.stopping()) break;
   }
 
-  if (stream->IsOpen()) stream->Close();
+  if (stream->IsOpen()) {
+    // Flush queued bytes before tearing down the transport. Closing immediately
+    // can truncate the final 4xx/5xx response when its ciphertext is still in
+    // the write queue; calling Shutdown() here would also race a peer that has
+    // already closed (and can raise SIGPIPE on the write path), so drain is the
+    // safe upper bound.
+    Result<void> drained = co_await stream->Drain(0);
+    (void)drained;
+    if (error_close) co_await DrainInboundErrorClose(stream);
+    if (stream->IsOpen()) stream->Close();
+  }
 }
 
 }  // namespace http

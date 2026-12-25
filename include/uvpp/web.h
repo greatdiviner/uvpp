@@ -10,6 +10,7 @@
 #include <uvpp/web/filter.h>
 #include <uvpp/web/http.h>
 #include <uvpp/web/http_client.h>
+#include <uvpp/web/http_content.h>
 #include <uvpp/web/http_pool.h>
 #include <uvpp/web/http_server.h>
 #include <uvpp/web/http_service.h>

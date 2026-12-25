@@ -107,6 +107,9 @@ class UVPP_API RequestContext {
   std::string_view query() const noexcept { return query_; }
   /// Whole buffered body (empty when the request had none).
   std::string_view body() const noexcept { return body_; }
+  /// Trailer fields parsed from the chunked request body, available once the
+  /// handler runs. Empty when the request was not chunked or had no trailers.
+  const Headers& trailers() const noexcept;
   /// For streaming out a large response, or reading an upload the framework did
   /// not buffer.
   Connection& connection() noexcept { return *connection_; }

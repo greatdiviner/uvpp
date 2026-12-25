@@ -6,6 +6,7 @@
 // library without relying on the self-contained examples.
 
 #include <uvpp/uvpp.h>
+#include <uvpp/web/http_content.h>
 
 #include <chrono>
 #include <cstdio>
@@ -88,10 +89,12 @@ bool HasArg(const std::vector<std::string>& args, const std::string& name) {
 using uvpp::Endpoint;
 using uvpp::Loop;
 using uvpp::Task;
+using uvpp::http::ContentOptions;
 using uvpp::http::RequestContext;
 using uvpp::http::Response;
 using uvpp::http::Server;
 using uvpp::http::ServerOptions;
+using uvpp::http::ServeContent;
 
 Task<void> Run(std::vector<std::string> args) {
   Loop* loop = Loop::Current();
@@ -147,7 +150,11 @@ Task<void> Run(std::vector<std::string> args) {
   std::shared_ptr<Server> server = *listened;
 
   server->OnGet("/", [](RequestContext& ctx) -> Task<void> {
-    co_await ctx.Respond(200, "uvpp-audit\n");
+    ContentOptions content;
+    content.last_modified = 1700000000;  // 2023-11-14T22:13:20Z, fixed for repeatable audits
+    content.cache_control = "public, max-age=60";
+    auto result = co_await ServeContent(ctx, "uvpp-audit\n", content);
+    (void)result;
   });
   server->OnHead("/head", [](RequestContext& ctx) -> Task<void> {
     Response head;
@@ -162,6 +169,16 @@ Task<void> Run(std::vector<std::string> args) {
   server->OnPut("/echo", [](RequestContext& ctx) -> Task<void> {
     co_await ctx.Respond(200, ctx.body(), "application/octet-stream");
   });
+  server->OnPost("/trailers", [](RequestContext& ctx) -> Task<void> {
+    std::string body;
+    for (const auto& entry : ctx.trailers().entries()) {
+      if (!body.empty()) body += "|";
+      body += entry.name;
+      body += "=";
+      body += entry.value;
+    }
+    co_await ctx.Respond(200, body);
+  });
   server->OnGet("/stream", [](RequestContext& ctx) -> Task<void> {
     auto head = co_await ctx.WriteHead(200, "text/plain");
     if (!head) co_return;
@@ -172,7 +189,12 @@ Task<void> Run(std::vector<std::string> args) {
     co_await ctx.connection().EndBody();
   });
   server->OnGet("/large", [](RequestContext& ctx) -> Task<void> {
-    co_await ctx.Respond(200, std::string(1024 * 1024, 'x'));
+    static const std::string payload(1024 * 1024, 'x');
+    ContentOptions content;
+    content.content_type = "application/octet-stream";
+    content.last_modified = 1700000000;
+    auto result = co_await ServeContent(ctx, payload, content);
+    (void)result;
   });
   server->OnAny("/any", [](RequestContext& ctx) -> Task<void> {
     std::string body = std::string(ctx.request().method_text) + ":" + std::string(ctx.body());

@@ -158,6 +158,8 @@ Task<void> ScenarioRouting(Client* client, unsigned short port, Outcome* out) {
     co_return;
   }
   out->extra += "|" + (*api).body;
+  // Successful exchanges stay on the pooled connection.
+  out->reused = (*echo).reused && (*api).reused;
 
   auto missing = co_await client->Get(Url(port, "/nope"));
   if (!missing) {
@@ -166,6 +168,11 @@ Task<void> ScenarioRouting(Client* client, unsigned short port, Outcome* out) {
     co_return;
   }
   out->extra += "|" + std::to_string((*missing).head.status);
+  // A 4xx reply must close the connection (smuggling/misframing defense).
+  if (const std::string* conn = (*missing).head.headers.Get("Connection");
+      conn == nullptr || *conn != "close") {
+    out->reused = false;
+  }
 
   // Wrong method: 405 with the Allow list, not a 404.
   auto wrong = co_await client->Post(Url(port, "/post-only"), "x", "text/plain");
@@ -177,6 +184,7 @@ Task<void> ScenarioRouting(Client* client, unsigned short port, Outcome* out) {
   const std::string* allow = (*wrong).head.headers.Get("Allow");
   out->extra += "|" + std::to_string((*wrong).head.status) + ":" +
                 (allow != nullptr ? *allow : std::string("-"));
+  if ((*wrong).reused) out->reused = false;
   out->done.store(1);
 }
 
@@ -450,7 +458,7 @@ UVPP_TEST(http_server, routing_keep_alive_and_error_shapes) {
   CHECK_EQ(out.status, 200);
   CHECK_EQ(out.body, std::string("index"));
   CHECK_EQ(out.extra, std::string("hello body|api:/api/v1/thing|404|405:GET"));
-  CHECK_TRUE(out.reused);  // the second request reused the first request's socket
+  CHECK_TRUE(out.reused);  // successful exchanges reused the pooled socket
 
   std::size_t idle = 0;
   thread.RunInLoopSync([&]() {
@@ -458,7 +466,8 @@ UVPP_TEST(http_server, routing_keep_alive_and_error_shapes) {
     client->CloseIdle();
     server->Close();
   });
-  CHECK_GE(idle, std::size_t{1});
+  // The final 405 closed its connection, so no idle connection remains.
+  CHECK_EQ(idle, std::size_t{0});
 
   thread.Stop();
   thread.Join();

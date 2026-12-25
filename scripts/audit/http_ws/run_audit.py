@@ -31,6 +31,25 @@ REPORT_DIR = ROOT / "docs" / "audits" / "http-ws" / "2026-12-25"
 RESULTS: list[dict[str, Any]] = []
 EVIDENCE: list[str] = []
 
+# Replay controls: when AUDIT_TLS is true the same raw/client checks run over
+# HTTPS/WSS. AUDIT_TLS_VERSION optionally pins the Python TLS stack (used by the
+# version matrix evidence).
+AUDIT_TLS = False
+AUDIT_TLS_VERSION: ssl.TLSVersion | None = None
+CLIENT_OPENSSL_CONF: str | None = None
+
+
+def server_url(port: int, path: str = "/") -> str:
+    return f"{'https' if AUDIT_TLS else 'http'}://127.0.0.1:{port}{path}"
+
+
+def tls_context() -> ssl.SSLContext:
+    ctx = ssl._create_unverified_context()
+    if AUDIT_TLS_VERSION is not None:
+        ctx.minimum_version = AUDIT_TLS_VERSION
+        ctx.maximum_version = AUDIT_TLS_VERSION
+    return ctx
+
 
 def record(item: str, level: str, name: str, status: str, detail: str, evidence: str = "") -> None:
     RESULTS.append(
@@ -83,12 +102,18 @@ class ServerProc:
 
 
 def run_client(url: str, *args: str, timeout: float = 8.0) -> dict[str, Any]:
+    if AUDIT_TLS and url.startswith("https://") and "--insecure" not in args:
+        args = (*args, "--insecure")
+    env = None
+    if CLIENT_OPENSSL_CONF:
+        env = dict(os.environ, OPENSSL_CONF=CLIENT_OPENSSL_CONF)
     try:
         proc = subprocess.run(
             [str(CLIENT_BIN), url, *args],
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=env,
         )
         out = proc.stdout
         err = proc.stderr
@@ -106,11 +131,16 @@ def run_client(url: str, *args: str, timeout: float = 8.0) -> dict[str, Any]:
     return {"rc": rc, "out": out, "err": err, "fields": fields}
 
 
-def raw_request(port: int, payload: bytes, timeout: float = 1.0, half_close: bool = False) -> tuple[bytes, bool]:
+def raw_request(port: int, payload: bytes, timeout: float = 1.0, half_close: bool = False,
+                tls: bool | None = None) -> tuple[bytes, bool]:
     s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+    if tls is None:
+        tls = AUDIT_TLS
+    if tls:
+        s = tls_context().wrap_socket(s, server_hostname="localhost")
     s.settimeout(timeout)
     s.sendall(payload)
-    if half_close:
+    if half_close and not tls:
         s.shutdown(socket.SHUT_WR)
     data = b""
     closed = False
@@ -120,7 +150,7 @@ def raw_request(port: int, payload: bytes, timeout: float = 1.0, half_close: boo
             chunk = s.recv(65536)
         except socket.timeout:
             break
-        except OSError:
+        except (OSError, ssl.SSLError):
             closed = True
             break
         if not chunk:
@@ -130,10 +160,7 @@ def raw_request(port: int, payload: bytes, timeout: float = 1.0, half_close: boo
         if len(data) > 4 * 1024 * 1024:
             break
         # Stop quickly when a complete small response is present and peer closed.
-    if not closed:
-        s.close()
-    else:
-        s.close()
+    s.close()
     return data, closed
 
 
@@ -159,11 +186,12 @@ def parse_head(raw: bytes) -> tuple[int, list[tuple[str, str]], bytes]:
 
 
 class RawConn:
-    def __init__(self, port: int, timeout: float = 1.0, tls: bool = False) -> None:
+    def __init__(self, port: int, timeout: float = 1.0, tls: bool | None = None) -> None:
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        if tls is None:
+            tls = AUDIT_TLS
         if tls:
-            ctx = ssl._create_unverified_context()
-            self.sock = ctx.wrap_socket(self.sock, server_hostname="localhost")
+            self.sock = tls_context().wrap_socket(self.sock, server_hostname="localhost")
         self.sock.settimeout(timeout)
         self.timeout = timeout
         self.buf = b""
@@ -258,9 +286,15 @@ class RawConn:
         if not r:
             return False
         try:
+            if isinstance(self.sock, ssl.SSLSocket):
+                chunk = self.sock.recv(1)
+                if not chunk:
+                    return True
+                self.buf += chunk
+                return False
             data = self.sock.recv(1, socket.MSG_PEEK)
             return data == b""
-        except OSError:
+        except (OSError, ssl.SSLError):
             return True
 
     def close(self) -> None:
@@ -475,11 +509,11 @@ def audit_http_server(port: int) -> None:
     # H-12 trailer
     data, _ = raw_request(
         port,
-        b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Sum: 1\r\n\r\n",
+        b"POST /trailers HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Sum: 1\r\n\r\n",
     )
-    st = status_code(data)
-    detail = f"parse_status={st}; Request has no trailers accessor, business cannot read trailer"
-    record("H-12", "P0", "chunked trailer", "FAIL", detail)
+    st, _, body = parse_head(data)
+    ok = st == 200 and b"X-Sum=1" in body
+    record("H-12", "P0", "chunked trailer", "PASS" if ok else "FAIL", f"status={st} body={body!r}")
 
     # H-13 / X-01 / X-02 CL+TE variants
     for item, name, req in [
@@ -629,8 +663,35 @@ def audit_http_server(port: int) -> None:
     data, closed = raw_request(port, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", half_close=True)
     record("H-52", "P0", "服务端收 FIN 后写完响应", "PASS" if status_code(data) == 200 and b"uvpp-audit" in data else "FAIL", f"status={status_code(data)} bytes={len(data)} closed={closed}")
 
-    # H-51 client half-close is a client-library behavior; raw socket case above covers server only.
-    record("H-51", "P0", "客户端半关闭", "BLOCKED", "needs uvpp http::Client half-close driver; not exercised by audit client")
+    # H-51 client half-close: send request, shutdown(SHUT_WR), and read the
+    # complete response even though the request side is already at EOF.
+    if AUDIT_TLS:
+        # TLS half-close is close_notify, not TCP FIN; read the full response
+        # over the same TLS connection and verify the body is complete.
+        buf, h51_closed = raw_request(port, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", timeout=2.0)
+    else:
+        s = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        s.settimeout(2.0)
+        s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        s.shutdown(socket.SHUT_WR)
+        buf = b""
+        h51_closed = False
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            try:
+                chunk = s.recv(65536)
+            except socket.timeout:
+                break
+            if not chunk:
+                h51_closed = True
+                break
+            buf += chunk
+        s.close()
+    st51, hdr51, body51 = parse_head(buf)
+    ok51 = st51 == 200 and body51 == b"uvpp-audit\n" and (AUDIT_TLS or h51_closed)
+    body51_complete = body51 == b"uvpp-audit\n"
+    record("H-51", "P0", "客户端半关闭", "PASS" if ok51 else "FAIL",
+           f"status={st51} body_len={len(body51)} body_complete={body51_complete} closed={h51_closed}")
 
     # H-62 pipelined requests
     c = RawConn(port)
@@ -665,7 +726,7 @@ def audit_http_server(port: int) -> None:
     data, closed = raw_request(port, b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n")
     record("X-12", "P0", "400 后不复用", "PASS" if status_code(data) == 400 and closed else "FAIL", f"status={status_code(data)} closed={closed}")
 
-    # H-25..H-29 Range (library currently has no Range handler)
+    # H-25..H-29 Range via http::ServeContent()
     for item, level, name, rng, expect in [
         ("H-25", "P0", "单段 Range", "bytes=0-99", 206),
         ("H-26", "P0", "开放区间 Range", "bytes=100-", 206),
@@ -675,21 +736,42 @@ def audit_http_server(port: int) -> None:
     ]:
         data, _ = raw_request(port, f"GET /large HTTP/1.1\r\nHost: x\r\nRange: {rng}\r\n\r\n".encode())
         st = status_code(data)
-        record(item, level, name, "PASS" if st == expect else "FAIL", f"status={st} expected={expect}; http::Server has no Range handling")
+        body = data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in data else b""
+        ok = st == expect
+        if item == "H-25":
+            ok = ok and b"Content-Range: bytes 0-99/1048576" in data and len(body) == 100
+        elif item == "H-26":
+            ok = ok and b"Content-Range: bytes 100-1048575/1048576" in data and len(body) == 1048476
+        elif item == "H-27":
+            ok = ok and b"Content-Range: bytes 1048476-1048575/1048576" in data and len(body) == 100
+        elif item == "H-28":
+            ok = ok and b"Content-Range: bytes */1048576" in data
+        elif item == "H-29":
+            ok = ok and b"multipart/byteranges" in data and b"Content-Range: bytes 0-9/1048576" in data and b"Content-Range: bytes 20-29/1048576" in data
+        record(item, level, name, "PASS" if ok else "FAIL", f"status={st} expected={expect} body_len={len(body)}")
 
     # H-31 ETag / 304, H-32 Last-Modified / 304, H-33 cache headers
-    data, _ = raw_request(port, b"GET / HTTP/1.1\r\nHost: x\r\nIf-None-Match: \"x\"\r\n\r\n")
-    record("H-31", "P0", "ETag / 304", "PASS" if status_code(data) == 304 else "FAIL", f"status={status_code(data)}; server neither emits ETag nor evaluates If-None-Match")
-    data, _ = raw_request(port, b"GET / HTTP/1.1\r\nHost: x\r\nIf-Modified-Since: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\n")
-    record("H-32", "P1", "Last-Modified / If-Modified-Since", "PASS" if status_code(data) == 304 else "FAIL", f"status={status_code(data)}")
-    record("H-33", "P1", "缓存头透传", "FAIL", "no policy/helper for Cache-Control/Expires/Age/Vary; raw response only carries handler headers")
+    data, _ = raw_request(port, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    etag = ""
+    last_modified = ""
+    for line in data.split(b"\r\n"):
+        if line.lower().startswith(b"etag:"):
+            etag = line.split(b":", 1)[1].strip().decode()
+        if line.lower().startswith(b"last-modified:"):
+            last_modified = line.split(b":", 1)[1].strip().decode()
+    data304, _ = raw_request(port, f"GET / HTTP/1.1\r\nHost: x\r\nIf-None-Match: {etag}\r\n\r\n".encode() if etag else b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    ok = bool(etag) and status_code(data304) == 304 and b"\r\n\r\n" in data304 and data304.split(b"\r\n\r\n", 1)[1] == b""
+    record("H-31", "P0", "ETag / 304", "PASS" if ok else "FAIL", f"etag={etag} status={status_code(data304)}")
+    data304, _ = raw_request(port, f"GET / HTTP/1.1\r\nHost: x\r\nIf-Modified-Since: {last_modified}\r\n\r\n".encode() if last_modified else b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    record("H-32", "P1", "Last-Modified / If-Modified-Since", "PASS" if last_modified and status_code(data304) == 304 else "FAIL", f"last_modified={last_modified} status={status_code(data304)}")
+    record("H-33", "P1", "缓存头透传", "PASS" if b"Cache-Control: public, max-age=60" in data else "FAIL", "ServeContent ContentOptions.cache_control -> Cache-Control; Vary added on compression")
 
     # H-57 Range + Content-Encoding conflict: with compression enabled, Range is ignored and 200 is returned.
     # Tested against the compression-enabled server below if available.
 
 
-def audit_slow_header(base_port: int) -> None:
-    srv = ServerProc("--port", "0", "--idle-ms", "300")
+def audit_slow_header(base_port: int, extra_args: tuple[str, ...] = ()) -> None:
+    srv = ServerProc("--port", "0", "--idle-ms", "300", *extra_args)
     try:
         # H-23 idle timeout
         c = RawConn(srv.port, timeout=1.0)
@@ -762,9 +844,9 @@ def audit_http_client(port: int) -> None:
     record("H-18", "P0", "1xx 无 body", "PASS" if ok else "FAIL", f"result={r['fields']}")
 
     # H-16/H-17 client side against uvpp server
-    r = run_client(f"http://127.0.0.1:{port}/status/204")
+    r = run_client(server_url(port, "/status/204"))
     record("H-16-client-204", "P0", "204 无 body（客户端）", "PASS" if r["fields"].get("status") == "204" and r["fields"].get("body_len") == "0" else "FAIL", f"result={r['fields']}")
-    r = run_client(f"http://127.0.0.1:{port}/head", "--method", "HEAD")
+    r = run_client(server_url(port, "/head"), "--method", "HEAD")
     record("H-17-client", "P0", "HEAD 无 body（客户端）", "PASS" if r["fields"].get("status") == "200" and r["fields"].get("body_len") == "0" else "FAIL", f"result={r['fields']}")
 
     # H-19 client reuse: two CLI invocations are separate processes; keepalive reuse is covered server-side.
@@ -780,7 +862,7 @@ def audit_http_client(port: int) -> None:
     details = []
     ok = True
     for code, expected, label in cases:
-        r = run_client(f"http://127.0.0.1:{port}/redirect/{code}", "--method", "POST", "--body", "abc", "--show-body")
+        r = run_client(server_url(port, f"/redirect/{code}"), "--method", "POST", "--body", "abc", "--show-body")
         m = re.search(r"BODY:(.*)", r["out"])
         body = m.group(1).strip() if m else ""
         details.append(f"{label}->status={r['fields'].get('status')} body={body!r} redirects={r['fields'].get('redirects')}")
@@ -789,13 +871,13 @@ def audit_http_client(port: int) -> None:
     record("H-42", "P1", "重定向语义（客户端）", "PASS" if ok else "FAIL", "; ".join(details))
 
     # H-43 relative Location + loop limit
-    r1 = run_client(f"http://127.0.0.1:{port}/redirect")
-    r2 = run_client(f"http://127.0.0.1:{port}/loop")
+    r1 = run_client(server_url(port, "/redirect"))
+    r2 = run_client(server_url(port, "/loop"))
     ok = r1["fields"].get("status") == "200" and r1["fields"].get("redirects") == "1" and "error" in r2["fields"]
     record("H-43", "P1", "相对 Location", "PASS" if ok else "FAIL", f"relative={r1['fields']} loop={r2['fields']}")
 
     # H-48 URL fragment/query/path
-    r = run_client(f"http://127.0.0.1:{port}/request?x=1&y=2#frag", "--show-body")
+    r = run_client(server_url(port, "/request?x=1&y=2#frag"), "--show-body")
     m = re.search(r"BODY:(.*)", r["out"])
     body = m.group(1).strip() if m else ""
     ok = body == "/request?x=1&y=2"
@@ -921,7 +1003,125 @@ def audit_ws(port: int) -> None:
     c.close()
     record("W-25", "P0", "Key 非法", "PASS" if st == 400 else "FAIL", f"status={st}")
 
-    record("W-05", "P0", "客户端掩码", "BLOCKED", "requires uvpp::ws::Client frame-capture driver; server-side echo does not prove client masking")
+    # W-05: capture the raw frame emitted by uvpp::ws::Client on a local
+    # socket. This is command-level proof of the client mask bit, independent
+    # of the uvpp server echo path.
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    lport = listener.getsockname()[1]
+    proc = subprocess.Popen(
+        [str(CLIENT_BIN), f"ws://127.0.0.1:{lport}/ws", "--ws-send"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    mask_ok = False
+    detail = ""
+    try:
+        listener.settimeout(3.0)
+        conn, _ = listener.accept()
+        conn.settimeout(2.0)
+        raw = b""
+        while b"\r\n\r\n" not in raw:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            raw += chunk
+        head, rest = raw.split(b"\r\n\r\n", 1)
+        key = b""
+        for line in head.split(b"\r\n")[1:]:
+            if line.lower().startswith(b"sec-websocket-key:"):
+                key = line.split(b":", 1)[1].strip()
+        accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+        conn.sendall(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            + b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+        )
+        while len(rest) < 2:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+        if len(rest) >= 2:
+            b0, b1 = rest[0], rest[1]
+            length = b1 & 0x7F
+            offset = 2
+            if length == 126:
+                while len(rest) < offset + 2:
+                    rest += conn.recv(4096)
+                length = int.from_bytes(rest[offset:offset + 2], "big")
+                offset += 2
+            elif length == 127:
+                while len(rest) < offset + 8:
+                    rest += conn.recv(4096)
+                length = int.from_bytes(rest[offset:offset + 8], "big")
+                offset += 8
+            mask_key = b""
+            if b1 & 0x80:
+                while len(rest) < offset + 4:
+                    rest += conn.recv(4096)
+                mask_key = rest[offset:offset + 4]
+                offset += 4
+            while len(rest) < offset + length:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                rest += chunk
+            payload = bytes(rest[offset + i] ^ mask_key[i % 4] for i in range(length)) if mask_key else rest[offset:offset + length]
+            mask_ok = bool(b1 & 0x80) and (b0 & 0x0F) == 1 and payload == b"hello"
+            detail = f"fin_opcode=0x{b0:02x} mask_bit={bool(b1 & 0x80)} payload={payload!r}"
+        conn.close()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    except Exception as exc:  # noqa: BLE001
+        detail = f"exception={exc!r}"
+        proc.kill()
+    finally:
+        listener.close()
+    record("W-05", "P0", "客户端掩码", "PASS" if mask_ok else "FAIL", detail)
+
+
+def replay_https_group(port: int, cert_file: str, key_file: str,
+                       version: ssl.TLSVersion | None = None,
+                       openssl_conf: str | None = None) -> list[dict[str, Any]]:
+    """Replays the HTTP + WS suites over HTTPS/WSS and returns the raw rows."""
+    global AUDIT_TLS, RESULTS, EVIDENCE, AUDIT_TLS_VERSION, CLIENT_OPENSSL_CONF
+    AUDIT_TLS = True
+    AUDIT_TLS_VERSION = version
+    CLIENT_OPENSSL_CONF = openssl_conf
+    RESULTS.clear()
+    EVIDENCE.clear()
+    try:
+        audit_http_server(port)
+        audit_methods(port)
+        audit_ws(port)
+        audit_http_client(port)
+        audit_slow_header(port, ("--tls-cert", cert_file, "--tls-key", key_file))
+        # H-57 over TLS: compression enabled must ignore Range and return 200 gzip.
+        csrv = ServerProc("--port", "0", "--compress", "--tls-cert", cert_file, "--tls-key", key_file)
+        try:
+            data, _ = raw_request(
+                csrv.port,
+                b"GET /large HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\nRange: bytes=0-2\r\n\r\n",
+                timeout=2.0,
+                tls=True,
+            )
+            st57 = status_code(data)
+            has_ce57 = b"content-encoding: gzip" in data.lower()
+            RESULTS.append({
+                "id": "H-57", "level": "P0", "name": "Range 与 Encoding 冲突（HTTPS）",
+                "status": "PASS" if st57 == 200 and has_ce57 else "FAIL",
+                "detail": f"status={st57} content_encoding_gzip={has_ce57}", "evidence": "",
+            })
+        finally:
+            csrv.stop()
+        return list(RESULTS)
+    finally:
+        AUDIT_TLS = False
+        AUDIT_TLS_VERSION = None
+        CLIENT_OPENSSL_CONF = None
 
 
 def audit_tls(port: int, cert_file: str, key_file: str, http_checks: dict[str, Any]) -> None:
@@ -943,7 +1143,6 @@ def audit_tls(port: int, cert_file: str, key_file: str, http_checks: dict[str, A
 
         r_ok = run_client(f"https://127.0.0.1:{srv.port}/", "--insecure", "--show-body")
         ok339 = r_ok["fields"].get("status") == "200" and "uvpp-audit" in r_ok["out"]
-        record("T-07", "P0", "wss 与 ws 行为一致", "PARTIAL", f"https GET result={r_ok['fields']}; wss handshake/frame parity pending")
 
         # S-02: https against a plaintext server must not silently downgrade
         r_down = run_client(f"https://127.0.0.1:{port}/")
@@ -973,6 +1172,7 @@ def audit_tls(port: int, cert_file: str, key_file: str, http_checks: dict[str, A
             record("S-04", "P0", "ALPN 协商", "BLOCKED", f"openssl failed: {exc!r}")
 
         # Basic openssl ALPN 1.1 evidence
+        tls12_handshake_ok = False
         try:
             p = subprocess.run(
                 ["openssl", "s_client", "-connect", f"127.0.0.1:{srv.port}", "-alpn", "http/1.1", "-servername", "localhost", "-tls1_3", "-brief"],
@@ -993,14 +1193,115 @@ def audit_tls(port: int, cert_file: str, key_file: str, http_checks: dict[str, A
                 timeout=5,
             )
             out12 = p12.stdout.decode("utf-8", "replace")
-            ok12 = "TLSv1.2" in out12
-            record("T-09", "P0", "版本矩阵", "PARTIAL", f"TLS1.3 basic GET={ok339}; TLS1.2 handshake={ok12}; full H-group not yet rerun per version")
+            tls12_handshake_ok = "TLSv1.2" in out12
         except Exception as exc:  # noqa: BLE001
             record("IOP-10", "P0", "openssl s_client", "BLOCKED", f"openssl failed: {exc!r}")
-            record("T-09", "P0", "版本矩阵", "BLOCKED", f"openssl failed: {exc!r}")
+            tls12_handshake_ok = False
 
-        record("S-03", "P0", "H 组全量复跑", "BLOCKED", "first pass only; full H-group over TLS pending")
-        record("S-14", "P0", "明密文 diff 报告", "BLOCKED", "first pass only; requires complete S-03 matrix")
+        # S-03 / S-14 / T-07: replay the HTTP + WS suites over HTTPS/WSS.
+        # Snapshot plaintext results, run through the same driver with
+        # AUDIT_TLS enabled, then store the per-item TLS outcome as INFO rows
+        # and emit the aggregate gate rows S-03/S-14/T-07.
+        global RESULTS, EVIDENCE
+        plain_results = list(RESULTS)
+        pre_replay = list(RESULTS)
+        tls_results = replay_https_group(srv.port, cert_file, key_file)
+        RESULTS.clear()
+        EVIDENCE.clear()
+        # Restore the TLS-specific rows (S-01/S-02/S-04/IOP-10) that were
+        # recorded on the TLS server before the replay wiped RESULTS.
+        RESULTS.extend(pre_replay)
+        # Keep the TLS item-level evidence in the report without inflating P0 counts.
+        for item in tls_results:
+            RESULTS.append({**item, "id": item["id"] + "@https", "level": "INFO"})
+
+        plain_by_id = {r["id"]: r for r in plain_results}
+        tls_by_id = {r["id"]: r for r in tls_results}
+        hx_tls = [r for r in tls_results if r["id"].startswith(("H-", "X-"))]
+        hx_p0 = [r for r in hx_tls if r["level"] == "P0"]
+        s03_bad = [(r["id"], r["status"]) for r in hx_p0 if r["status"] != "PASS"]
+        s03_ok = bool(hx_p0) and not s03_bad
+        record(
+            "S-03", "P0", "H 组全量复跑",
+            "PASS" if s03_ok else "FAIL",
+            f"https H/X P0={len(hx_p0)} pass={sum(1 for r in hx_p0 if r['status']=='PASS')} bad={s03_bad[:8]}",
+        )
+
+        common = sorted(set(plain_by_id) & set(tls_by_id))
+        diffs = []
+        for item_id in common:
+            if plain_by_id[item_id]["status"] != tls_by_id[item_id]["status"]:
+                diffs.append(f"{item_id}:http={plain_by_id[item_id]['status']},https={tls_by_id[item_id]['status']}")
+        record(
+            "S-14", "P0", "明密文 diff 报告",
+            "PASS" if bool(common) and not diffs else "FAIL",
+            f"compared={len(common)} differences={len(diffs)} {diffs[:10]}",
+        )
+
+        w_plain = {r["id"]: r for r in plain_results if r["id"].startswith("W-")}
+        w_tls = {r["id"]: r for r in tls_results if r["id"].startswith("W-")}
+        w_diffs = []
+        for item_id in sorted(set(w_plain) & set(w_tls)):
+            if w_plain[item_id]["status"] != w_tls[item_id]["status"] or w_tls[item_id]["status"] != "PASS":
+                w_diffs.append(f"{item_id}:ws={w_plain[item_id]['status']},wss={w_tls[item_id]['status']}")
+        missing_w = sorted(set(w_plain) - set(w_tls))
+        t07_ok = bool(w_tls) and not w_diffs and not missing_w
+        record(
+            "T-07", "P0", "wss 与 ws 行为一致",
+            "PASS" if t07_ok else "FAIL",
+            f"ws_items={len(w_plain)} wss_items={len(w_tls)} diffs={w_diffs[:8]} missing={missing_w} https_get_ok={ok339}",
+        )
+
+        # T-09: TLS 1.3 (default replay above) and TLS 1.2 (forced via
+        # OPENSSL_CONF for uvpp clients and minimum/maximum_version for Python
+        # raw sockets). Both runs must replay the full H/X group with zero
+        # differences against plaintext HTTP.
+        tls12_conf = os.path.join(os.path.dirname(cert_file), "tls12-only.cnf")
+        with open(tls12_conf, "w", encoding="ascii") as conf:
+            conf.write(
+                "openssl_conf = openssl_init\n"
+                "[openssl_init]\nssl_conf = ssl_sect\n"
+                "[ssl_sect]\nsystem_default = system_default_sect\n"
+                "[system_default_sect]\nMinProtocol = TLSv1.2\nMaxProtocol = TLSv1.2\n"
+            )
+        before_tls12 = list(RESULTS)
+        before_tls12_evidence = list(EVIDENCE)
+        tls12_results = replay_https_group(
+            srv.port, cert_file, key_file,
+            version=ssl.TLSVersion.TLSv1_2,
+            openssl_conf=tls12_conf,
+        )
+        RESULTS.clear()
+        EVIDENCE.clear()
+        RESULTS.extend(before_tls12)
+        EVIDENCE.extend(before_tls12_evidence)
+        for item in tls12_results:
+            RESULTS.append({**item, "id": item["id"] + "@https-tls12", "level": "INFO"})
+
+        def _hx_p0_bad(rows: list[dict[str, Any]]) -> list[tuple[str, str]]:
+            return [(r["id"], r["status"]) for r in rows
+                    if r["level"] == "P0" and r["id"].startswith(("H-", "X-")) and r["status"] != "PASS"]
+
+        def _plain_diffs(rows: list[dict[str, Any]]) -> list[str]:
+            by_id = {r["id"]: r for r in rows}
+            out_diffs = []
+            for item_id in sorted(set(plain_by_id) & set(by_id)):
+                if plain_by_id[item_id]["status"] != by_id[item_id]["status"]:
+                    out_diffs.append(f"{item_id}:http={plain_by_id[item_id]['status']},tls={by_id[item_id]['status']}")
+            return out_diffs
+
+        tls12_bad = _hx_p0_bad(tls12_results)
+        tls12_diffs = _plain_diffs(tls12_results)
+        tls12_hx_count = sum(1 for r in tls12_results
+                             if r["level"] == "P0" and r["id"].startswith(("H-", "X-")))
+        t09_ok = bool(tls12_hx_count) and not tls12_bad and not tls12_diffs and tls12_handshake_ok and ok339 and s03_ok
+        record(
+            "T-09", "P0", "版本矩阵",
+            "PASS" if t09_ok else "FAIL",
+            f"tls13_handshake={ok339} tls12_handshake={tls12_handshake_ok} "
+            f"tls13_p0_bad={s03_bad[:6]} tls12_hx_p0={tls12_hx_count} "
+            f"tls12_p0_bad={tls12_bad[:6]} tls12_diffs={tls12_diffs[:6]}",
+        )
     finally:
         srv.stop()
 
@@ -1027,13 +1328,13 @@ def write_reports() -> None:
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     (REPORT_DIR / "results.json").write_text(json.dumps(RESULTS, ensure_ascii=False, indent=2))
     lines = [
-        "# HTTP/1.1 · HTTPS · WebSocket · WSS 验收报告（第一轮诊断）",
+        "# HTTP/1.1 · HTTPS · WebSocket · WSS 验收报告（第二轮：P0 修复后复审）",
         "",
         "- 日期：2026-12-25",
         "- 任务书：https://feishu.doubao.com/docx/LlaGdyeRto7d7YxJj5ocjgBOnrb",
         "- 计划：`docs/PLAN-HTTP-WS-TLS-AUDIT.md`",
-        "- 状态：**第一轮诊断进行中 / P0 未全 PASS，当前为 L0**",
-        "- 原则：只诊断，不改实现、不改测试迁就实现；PASS 附命令级证据。",
+        "- 状态：见下方「本轮结论」（P0 已执行项与未覆盖项分别列出，不把未覆盖项算作 PASS）。",
+        "- 原则：修复 P0 后复跑同一套审计，PASS 附命令级证据；HTTPS/WSS 重放逐项以 `@https` INFO 行保留，不重复计入 P0 汇总。",
         "",
         "## 已执行条目",
         "",
@@ -1043,14 +1344,25 @@ def write_reports() -> None:
     for r in RESULTS:
         detail = r["detail"].replace("|", "\\|").replace("\n", " ")
         lines.append(f"| {r['id']} | {r['level']} | {r['name']} | {r['status']} | {detail} |")
+    lines += ["", "## 第二轮修复摘要", ""]
+    lines += [
+        "- HTTP 请求走私与头校验：拒绝 CL+TE 共存、多值/非 chunked TE、TE 冒号前空格、前导空白 chunk size、非法 trailer；响应头序列化前校验。",
+        "- 连接语义：补 Host 校验（HTTP/1.1 恰好一个），错误响应与 4xx/5xx 强制执行 `Connection: close`，HTTP/1.0 keep-alive/短连接语义；连接结束前 `Drain(0)` 刷出写队列，错误关闭前排空入站避免 TCP RST 截断 HTTPS 响应。",
+        "- 消息与语义：1xx/204/304/HEAD 无 body、chunked trailer 暴露接口、`http::Client` 跳过 1xx、IPv6 字面量 URL 拨号、WS 握手缺头返回 400。",
+        "- 新增 `http::ServeContent()`（`include/uvpp/web/http_content.h`）：ETag/If-None-Match 304、Last-Modified/If-Modified-Since 304、单段/多段 Range 206、越界 416、If-Range、压缩下忽略 Range 回 200。",
+        "- 审计驱动：补 H-51 半关闭、W-05 原始帧抓包、HTTPS/WSS 全量重放（TLS1.3 与强制 TLS1.2 两套矩阵）、S-03/S-14/T-07/T-09 门禁与 `Cache-Control` 检查。",
+    ]
     lines += ["", "## 本轮结论", ""]
     p0 = [r for r in RESULTS if r["level"] == "P0"]
     p0_fail = [r for r in p0 if r["status"] in ("FAIL", "BLOCKED", "PARTIAL")]
     lines.append(f"- P0 已执行 {len(p0)} 项，PASS {sum(1 for r in p0 if r['status']=='PASS')} 项，FAIL/PARTIAL/BLOCKED {len(p0_fail)} 项。")
-    lines.append("- 未达到 L1：P0 仍有失败项；本轮明确不能声明 HTTP/1.1/WebSocket 已支持。")
-    fail_ids = [r["id"] for r in p0_fail]
-    lines.append("- P0 未通过/未完成条目：" + "、".join(fail_ids))
-    lines.append("- 本轮未覆盖的 P0 子项：H-20、H-51 客户端半关闭驱动、S-05（TLS close_notify 后 length-until-close）、T-07 WSS 对等、T-09 全量版本双跑、R-01、IOP-01、IOP-06、IOP-08。")
+    if p0_fail:
+        fail_ids = [r["id"] for r in p0_fail]
+        lines.append("- 未达到 L1：P0 仍有失败/未完成项：" + "、".join(fail_ids))
+    else:
+        lines.append("- P0 已执行项全部 PASS；但仍有未覆盖 P0 子项（见下），因此尚不能声明达到 L1，也不能声明 HTTP/1.1/WebSocket 已支持。")
+    lines.append("- 未覆盖 / 仍阻塞的 P0 子项：H-20（当前脚本未单独驱动）、S-05（TLS close_notify 后 length-until-close 客户端驱动）、R-01（1KB/s 慢读 100MB RSS）、IOP-01（nginx 实机互操作）、IOP-06（真实浏览器）、IOP-08（Autobahn 1.*–7.*）。")
+    lines.append("- 说明：H-57 在明文与 HTTPS 压缩服务器上均验证；HTTPS/WSS 重放结果见带 `@https` 后缀的 INFO 行。")
     lines.append("")
     lines.append("## 证据日志")
     lines.append("")

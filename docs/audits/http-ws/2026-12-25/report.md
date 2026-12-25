@@ -1,176 +1,246 @@
-# HTTP/1.1 · HTTPS · WebSocket · WSS 验收报告（第一轮诊断）
+# HTTP/1.1 · HTTPS · WebSocket · WSS 验收报告（第二轮：P0 修复后复审）
 
 - 日期：2026-12-25
 - 任务书：https://feishu.doubao.com/docx/LlaGdyeRto7d7YxJj5ocjgBOnrb
 - 计划：`docs/PLAN-HTTP-WS-TLS-AUDIT.md`
-- 状态：**第一轮诊断进行中 / P0 未全 PASS，当前为 L0**
-- 原则：只诊断，不改实现、不改测试迁就实现；PASS 附命令级证据。
+- 状态：见下方「本轮结论」（P0 已执行项与未覆盖项分别列出，不把未覆盖项算作 PASS）。
+- 原则：修复 P0 后复跑同一套审计，PASS 附命令级证据；HTTPS/WSS 重放逐项以 `@https` INFO 行保留，不重复计入 P0 汇总。
 
 ## 已执行条目
 
 | 条目 | 级别 | 检查项 | 结果 | 证据 / 说明 |
 |---|---|---|---|---|
-| H-01 | P0 | Host 头缺失 | FAIL | status=200 closed=False |
-| H-02 | P0 | Host 头重复 | FAIL | status=200 closed=False |
+| H-01 | P0 | Host 头缺失 | PASS | status=400 closed=True |
+| H-02 | P0 | Host 头重复 | PASS | status=400 closed=True |
 | H-03 | P0 | 请求行畸形 | PASS | HTTX=400, FOO=405 |
 | H-04 | P0 | 头部超长 | PASS | status=431 closed=True |
 | H-05 | P0 | 头部个数超限 | PASS | status=431 closed=True |
 | H-07 | P0 | obs-fold | PASS | status=400 |
 | H-08 | P0 | 头部名大小写 | PASS | status=200 raw_body_tail=b'hello' |
 | H-11 | P0 | chunked 解析 | PASS | status=200 body=b'hello' |
-| H-12 | P0 | chunked trailer | FAIL | parse_status=200; Request has no trailers accessor, business cannot read trailer |
-| H-13 | P0 | CL + TE 冲突 | FAIL | status=200 closed=False |
-| X-01 | P0 | CL.TE | FAIL | status=200 closed=False |
-| X-02 | P0 | TE.CL | FAIL | status=200 closed=False |
+| H-12 | P0 | chunked trailer | PASS | status=200 body=b'X-Sum=1' |
+| H-13 | P0 | CL + TE 冲突 | PASS | status=400 closed=True |
+| X-01 | P0 | CL.TE | PASS | status=400 closed=True |
+| X-02 | P0 | TE.CL | PASS | status=400 closed=True |
 | H-46 | P1 | 双 CL 不同值 | PASS | status=400 closed=True |
 | X-03 | P0 | 双 CL 不同值 | PASS | status=400 closed=True |
 | X-04 | P0 | TE 冒号前空格 | PASS | status=400 closed=True |
-| X-05 | P0 | TE 混淆 | FAIL | chunked, identity->400/closed=True; identity, chunked->200/closed=False |
-| X-06 | P0 | chunk size 畸形 | FAIL | statuses=[400, 200, 400] |
+| X-05 | P0 | TE 混淆 | PASS | chunked, identity->400/closed=True; identity, chunked->400/closed=True |
+| X-06 | P0 | chunk size 畸形 | PASS | statuses=[400, 400, 400] |
 | X-07 | P0 | 头名含空格 | PASS | status=400 closed=True |
-| H-65 | P1 | TE 组合 | FAIL | status=200 |
+| H-65 | P1 | TE 组合 | PASS | status=400 |
 | H-16 | P0 | 204/304 无 body | PASS | 204: first=204 body=b'' next=200; 304: first=304 body=b'' next=200 |
 | H-17 | P0 | HEAD 无 body | PASS | HEAD=200 cl=5 body=b'' next=200 |
 | H-19 | P0 | keep-alive 复用 | PASS | first=200 second=200 body2=b'one two three\n' |
-| H-21 | P0 | Connection: close | FAIL | status=200 closed=False |
-| H-22 | P0 | HTTP/1.0 语义 | FAIL | default=200/closed=False; keepalive=200/closed=False/next=200 |
-| H-54 | P0 | 错误后必须关闭 | FAIL | 404: status=404 closed=False; 500: status=500 closed=False |
+| H-21 | P0 | Connection: close | PASS | status=200 closed=True |
+| H-22 | P0 | HTTP/1.0 语义 | PASS | default=200/closed=True; keepalive=200/closed=False/next=200 |
+| H-54 | P0 | 错误后必须关闭 | PASS | 404: status=404 closed=True; 500: status=500 closed=True |
 | H-53 | P0 | 不读 body 时正确 drain | PASS | first=200 second=200 |
-| H-52 | P0 | 服务端收 FIN 后写完响应 | PASS | status=200 bytes=111 closed=True |
-| H-51 | P0 | 客户端半关闭 | BLOCKED | needs uvpp http::Client half-close driver; not exercised by audit client |
+| H-52 | P0 | 服务端收 FIN 后写完响应 | PASS | status=200 bytes=243 closed=True |
+| H-51 | P0 | 客户端半关闭 | PASS | status=200 body_len=11 body_complete=True closed=True |
 | H-62 | P1 | pipeline 请求 | PASS | responses=[(200, 11), (200, 11), (200, 11)] closed=False |
-| H-69 | P1 | 响应头注入防护 | FAIL | status=0 injected=False closed=False (clean 4xx/5xx or close required) |
-| X-10 | P0 | CRLF 注入 | FAIL | status=0 injected=False closed=False (clean 4xx/5xx or close required) |
+| H-69 | P1 | 响应头注入防护 | PASS | status=400 injected=False closed=True (clean 4xx/5xx or close required) |
+| X-10 | P0 | CRLF 注入 | PASS | status=400 injected=False closed=True (clean 4xx/5xx or close required) |
 | X-11 | P1 | 响应体回显 | PASS | status=404 reflected=False |
-| X-12 | P0 | 400 后不复用 | FAIL | status=0 closed=False |
-| H-25 | P0 | 单段 Range | FAIL | status=200 expected=206; http::Server has no Range handling |
-| H-26 | P0 | 开放区间 Range | FAIL | status=200 expected=206; http::Server has no Range handling |
-| H-27 | P0 | 后缀 Range | FAIL | status=200 expected=206; http::Server has no Range handling |
-| H-28 | P0 | 越界 Range | FAIL | status=200 expected=416; http::Server has no Range handling |
-| H-29 | P1 | 多段 Range | FAIL | status=200 expected=206; http::Server has no Range handling |
-| H-31 | P0 | ETag / 304 | FAIL | status=200; server neither emits ETag nor evaluates If-None-Match |
-| H-32 | P1 | Last-Modified / If-Modified-Since | FAIL | status=200 |
-| H-33 | P1 | 缓存头透传 | FAIL | no policy/helper for Cache-Control/Expires/Age/Vary; raw response only carries handler headers |
+| X-12 | P0 | 400 后不复用 | PASS | status=400 closed=True |
+| H-25 | P0 | 单段 Range | PASS | status=206 expected=206 body_len=100 |
+| H-26 | P0 | 开放区间 Range | PASS | status=206 expected=206 body_len=1048476 |
+| H-27 | P0 | 后缀 Range | PASS | status=206 expected=206 body_len=100 |
+| H-28 | P0 | 越界 Range | PASS | status=416 expected=416 body_len=0 |
+| H-29 | P1 | 多段 Range | PASS | status=206 expected=206 body_len=255 |
+| H-31 | P0 | ETag / 304 | PASS | etag="11-c99dd888e3a59360" status=304 |
+| H-32 | P1 | Last-Modified / If-Modified-Since | PASS | last_modified=Tue, 14 Nov 2023 22:13:20 GMT status=304 |
+| H-33 | P1 | 缓存头透传 | PASS | ServeContent ContentOptions.cache_control -> Cache-Control; Vary added on compression |
 | H-41 | P1 | 任意方法透传 | PASS | [('PUT', 200, b'PUT:'), ('PATCH', 200, b'PATCH:'), ('DELETE', 200, b'DELETE:'), ('OPTIONS', 200, b'OPTIONS:'), ('TRACE', 200, b'TRACE:')] |
-| W-24 | P0 | 握手响应头完整性 | PASS | status=101 accept=MhCIBIn+r7DB3MsYxyvyYYV25Ns= expected=MhCIBIn+r7DB3MsYxyvyYYV25Ns= headers={'upgrade': 'websocket', 'connection': 'Upgrade'} |
-| W-02 | P1 | Accept 计算 | PASS | accept=MhCIBIn+r7DB3MsYxyvyYYV25Ns= expected=MhCIBIn+r7DB3MsYxyvyYYV25Ns= |
+| W-24 | P0 | 握手响应头完整性 | PASS | status=101 accept=3xavATdfYiXmkHC3C5DPhmLl0hw= expected=3xavATdfYiXmkHC3C5DPhmLl0hw= headers={'upgrade': 'websocket', 'connection': 'Upgrade'} |
+| W-02 | P1 | Accept 计算 | PASS | accept=3xavATdfYiXmkHC3C5DPhmLl0hw= expected=3xavATdfYiXmkHC3C5DPhmLl0hw= |
 | W-07 | P0 | 服务端发送不得掩码 | PASS | masked=False opcode=1 payload=b'hello' |
 | W-09 | P0 | 分片消息 | PASS | opcode=1 payload=b'hello' fin=True |
 | W-13 | P0 | close 握手 | PASS | close_reply=True socket_closed=True |
 | W-06 | P0 | 服务端收到未掩码帧 | PASS | opcode=8 payload=b'\x03\xea' |
 | W-16 | P0 | text 帧 UTF-8 | PASS | opcode=8 payload=b'\x03\xef' |
 | W-30 | P0 | 长度溢出防护 | PASS | opcode=8 payload=b'\x03\xea' |
-| W-01 | P1 | 握手校验 | FAIL | statuses={'missing-upgrade': 404, 'missing-connection': 404, 'bad-version': 400} |
+| W-01 | P1 | 握手校验 | PASS | statuses={'missing-upgrade': 400, 'missing-connection': 400, 'bad-version': 400} |
 | W-25 | P0 | Key 非法 | PASS | status=400 |
-| W-05 | P0 | 客户端掩码 | BLOCKED | requires uvpp::ws::Client frame-capture driver; server-side echo does not prove client masking |
+| W-05 | P0 | 客户端掩码 | PASS | fin_opcode=0x81 mask_bit=True payload=b'hello' |
 | H-09 | P0 | 状态行解析 | PASS | result={'status': '200', 'body_len': '2', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} err='' |
 | H-10 | P0 | Content-Length 解析 | PASS | extra-bytes result={'status': '200', 'body_len': '5', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} |
 | H-14 | P0 | 无 CL 无 TE 的响应 | PASS | result={'status': '200', 'body_len': '3', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} err='' |
 | H-15 | P0 | 截断响应 | PASS | result={'error': '-71'} rc=2 |
-| H-18 | P0 | 1xx 无 body | FAIL | result={'error': '-71'} |
+| H-18 | P0 | 1xx 无 body | PASS | result={'status': '200', 'body_len': '2', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} |
 | H-16-client-204 | P0 | 204 无 body（客户端） | PASS | result={'status': '204', 'body_len': '0', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} |
 | H-17-client | P0 | HEAD 无 body（客户端） | PASS | result={'status': '200', 'body_len': '0', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain', 'location': ''} |
 | H-42 | P1 | 重定向语义（客户端） | PASS | 303 POST->GET->status=200 body='GET:' redirects=1; 307 preserve->status=200 body='POST:abc' redirects=1; 308 preserve->status=200 body='POST:abc' redirects=1; 301 POST->GET->status=200 body='GET:' redirects=1; 302 POST->GET->status=200 body='GET:' redirects=1 |
 | H-43 | P1 | 相对 Location | PASS | relative={'status': '200', 'body_len': '11', 'redirects': '1', 'reused': '1', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''} loop={'error': '-40'} |
 | H-48 | P1 | URL 解析 | PASS | target_seen='/request?x=1&y=2' expected='/request?x=1&y=2' |
 | IOP-05 | P0 | curl 作客户端打 uvpp 服务端 | PASS | rc=0 first_line=['HTTP/1.1 200 OK'] |
-| H-23 | P1 | idle 超时 | PASS | closed=True elapsed=0.300s |
+| H-23 | P1 | idle 超时 | PASS | closed=True elapsed=0.301s |
 | H-06 | P0 | 慢速头部 | PASS | connection_closed_during_slow_head=True |
 | S-01 | P0 | 证书校验失败必须报错 | PASS | result={'error': '-71'} rc=2 |
-| T-07 | P0 | wss 与 ws 行为一致 | PARTIAL | https GET result={'status': '200', 'body_len': '11', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''}; wss handshake/frame parity pending |
 | S-02 | P0 | 禁止静默降级明文 | PASS | https->plain result={'error': '-71'} rc=2 |
 | S-04 | P0 | ALPN 协商 | PASS | negotiated_h2=False alpn_lines=[] |
 | IOP-10 | P0 | openssl s_client | PASS | tls13_handshake=True |
-| T-09 | P0 | 版本矩阵 | PARTIAL | TLS1.3 basic GET=True; TLS1.2 handshake=True; full H-group not yet rerun per version |
-| S-03 | P0 | H 组全量复跑 | BLOCKED | first pass only; full H-group over TLS pending |
-| S-14 | P0 | 明密文 diff 报告 | BLOCKED | first pass only; requires complete S-03 matrix |
+| H-01@https | INFO | Host 头缺失 | PASS | status=400 closed=True |
+| H-02@https | INFO | Host 头重复 | PASS | status=400 closed=True |
+| H-03@https | INFO | 请求行畸形 | PASS | HTTX=400, FOO=405 |
+| H-04@https | INFO | 头部超长 | PASS | status=431 closed=True |
+| H-05@https | INFO | 头部个数超限 | PASS | status=431 closed=True |
+| H-07@https | INFO | obs-fold | PASS | status=400 |
+| H-08@https | INFO | 头部名大小写 | PASS | status=200 raw_body_tail=b'hello' |
+| H-11@https | INFO | chunked 解析 | PASS | status=200 body=b'hello' |
+| H-12@https | INFO | chunked trailer | PASS | status=200 body=b'X-Sum=1' |
+| H-13@https | INFO | CL + TE 冲突 | PASS | status=400 closed=True |
+| X-01@https | INFO | CL.TE | PASS | status=400 closed=True |
+| X-02@https | INFO | TE.CL | PASS | status=400 closed=True |
+| H-46@https | INFO | 双 CL 不同值 | PASS | status=400 closed=True |
+| X-03@https | INFO | 双 CL 不同值 | PASS | status=400 closed=True |
+| X-04@https | INFO | TE 冒号前空格 | PASS | status=400 closed=True |
+| X-05@https | INFO | TE 混淆 | PASS | chunked, identity->400/closed=True; identity, chunked->400/closed=True |
+| X-06@https | INFO | chunk size 畸形 | PASS | statuses=[400, 400, 400] |
+| X-07@https | INFO | 头名含空格 | PASS | status=400 closed=True |
+| H-65@https | INFO | TE 组合 | PASS | status=400 |
+| H-16@https | INFO | 204/304 无 body | PASS | 204: first=204 body=b'' next=200; 304: first=304 body=b'' next=200 |
+| H-17@https | INFO | HEAD 无 body | PASS | HEAD=200 cl=5 body=b'' next=200 |
+| H-19@https | INFO | keep-alive 复用 | PASS | first=200 second=200 body2=b'one two three\n' |
+| H-21@https | INFO | Connection: close | PASS | status=200 closed=True |
+| H-22@https | INFO | HTTP/1.0 语义 | PASS | default=200/closed=True; keepalive=200/closed=False/next=200 |
+| H-54@https | INFO | 错误后必须关闭 | PASS | 404: status=404 closed=True; 500: status=500 closed=True |
+| H-53@https | INFO | 不读 body 时正确 drain | PASS | first=200 second=200 |
+| H-52@https | INFO | 服务端收 FIN 后写完响应 | PASS | status=200 bytes=243 closed=False |
+| H-51@https | INFO | 客户端半关闭 | PASS | status=200 body_len=11 body_complete=True closed=False |
+| H-62@https | INFO | pipeline 请求 | PASS | responses=[(200, 11), (200, 11), (200, 11)] closed=False |
+| H-69@https | INFO | 响应头注入防护 | PASS | status=400 injected=False closed=True (clean 4xx/5xx or close required) |
+| X-10@https | INFO | CRLF 注入 | PASS | status=400 injected=False closed=True (clean 4xx/5xx or close required) |
+| X-11@https | INFO | 响应体回显 | PASS | status=404 reflected=False |
+| X-12@https | INFO | 400 后不复用 | PASS | status=400 closed=True |
+| H-25@https | INFO | 单段 Range | PASS | status=206 expected=206 body_len=100 |
+| H-26@https | INFO | 开放区间 Range | PASS | status=206 expected=206 body_len=1048476 |
+| H-27@https | INFO | 后缀 Range | PASS | status=206 expected=206 body_len=100 |
+| H-28@https | INFO | 越界 Range | PASS | status=416 expected=416 body_len=0 |
+| H-29@https | INFO | 多段 Range | PASS | status=206 expected=206 body_len=255 |
+| H-31@https | INFO | ETag / 304 | PASS | etag="11-c99dd888e3a59360" status=304 |
+| H-32@https | INFO | Last-Modified / If-Modified-Since | PASS | last_modified=Tue, 14 Nov 2023 22:13:20 GMT status=304 |
+| H-33@https | INFO | 缓存头透传 | PASS | ServeContent ContentOptions.cache_control -> Cache-Control; Vary added on compression |
+| H-41@https | INFO | 任意方法透传 | PASS | [('PUT', 200, b'PUT:'), ('PATCH', 200, b'PATCH:'), ('DELETE', 200, b'DELETE:'), ('OPTIONS', 200, b'OPTIONS:'), ('TRACE', 200, b'TRACE:')] |
+| W-24@https | INFO | 握手响应头完整性 | PASS | status=101 accept=SW8QCYO8n10n/GLscuF8G2RH1Qc= expected=SW8QCYO8n10n/GLscuF8G2RH1Qc= headers={'upgrade': 'websocket', 'connection': 'Upgrade'} |
+| W-02@https | INFO | Accept 计算 | PASS | accept=SW8QCYO8n10n/GLscuF8G2RH1Qc= expected=SW8QCYO8n10n/GLscuF8G2RH1Qc= |
+| W-07@https | INFO | 服务端发送不得掩码 | PASS | masked=False opcode=1 payload=b'hello' |
+| W-09@https | INFO | 分片消息 | PASS | opcode=1 payload=b'hello' fin=True |
+| W-13@https | INFO | close 握手 | PASS | close_reply=True socket_closed=True |
+| W-06@https | INFO | 服务端收到未掩码帧 | PASS | opcode=8 payload=b'\x03\xea' |
+| W-16@https | INFO | text 帧 UTF-8 | PASS | opcode=8 payload=b'\x03\xef' |
+| W-30@https | INFO | 长度溢出防护 | PASS | opcode=8 payload=b'\x03\xea' |
+| W-01@https | INFO | 握手校验 | PASS | statuses={'missing-upgrade': 400, 'missing-connection': 400, 'bad-version': 400} |
+| W-25@https | INFO | Key 非法 | PASS | status=400 |
+| W-05@https | INFO | 客户端掩码 | PASS | fin_opcode=0x81 mask_bit=True payload=b'hello' |
+| H-09@https | INFO | 状态行解析 | PASS | result={'status': '200', 'body_len': '2', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} err='' |
+| H-10@https | INFO | Content-Length 解析 | PASS | extra-bytes result={'status': '200', 'body_len': '5', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} |
+| H-14@https | INFO | 无 CL 无 TE 的响应 | PASS | result={'status': '200', 'body_len': '3', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} err='' |
+| H-15@https | INFO | 截断响应 | PASS | result={'error': '-71'} rc=2 |
+| H-18@https | INFO | 1xx 无 body | PASS | result={'status': '200', 'body_len': '2', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} |
+| H-16-client-204@https | INFO | 204 无 body（客户端） | PASS | result={'status': '204', 'body_len': '0', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} |
+| H-17-client@https | INFO | HEAD 无 body（客户端） | PASS | result={'status': '200', 'body_len': '0', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain', 'location': ''} |
+| H-42@https | INFO | 重定向语义（客户端） | PASS | 303 POST->GET->status=200 body='GET:' redirects=1; 307 preserve->status=200 body='POST:abc' redirects=1; 308 preserve->status=200 body='POST:abc' redirects=1; 301 POST->GET->status=200 body='GET:' redirects=1; 302 POST->GET->status=200 body='GET:' redirects=1 |
+| H-43@https | INFO | 相对 Location | PASS | relative={'status': '200', 'body_len': '11', 'redirects': '1', 'reused': '1', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''} loop={'error': '-40'} |
+| H-48@https | INFO | URL 解析 | PASS | target_seen='/request?x=1&y=2' expected='/request?x=1&y=2' |
+| H-23@https | INFO | idle 超时 | PASS | closed=True elapsed=0.301s |
+| H-06@https | INFO | 慢速头部 | PASS | connection_closed_during_slow_head=True |
+| H-57@https | INFO | Range 与 Encoding 冲突（HTTPS） | PASS | status=200 content_encoding_gzip=True |
+| S-03 | P0 | H 组全量复跑 | PASS | https H/X P0=42 pass=42 bad=[] |
+| S-14 | P0 | 明密文 diff 报告 | PASS | compared=65 differences=0 [] |
+| T-07 | P0 | wss 与 ws 行为一致 | PASS | ws_items=11 wss_items=11 diffs=[] missing=[] https_get_ok=True |
+| H-01@https-tls12 | INFO | Host 头缺失 | PASS | status=400 closed=True |
+| H-02@https-tls12 | INFO | Host 头重复 | PASS | status=400 closed=True |
+| H-03@https-tls12 | INFO | 请求行畸形 | PASS | HTTX=400, FOO=405 |
+| H-04@https-tls12 | INFO | 头部超长 | PASS | status=431 closed=True |
+| H-05@https-tls12 | INFO | 头部个数超限 | PASS | status=431 closed=True |
+| H-07@https-tls12 | INFO | obs-fold | PASS | status=400 |
+| H-08@https-tls12 | INFO | 头部名大小写 | PASS | status=200 raw_body_tail=b'hello' |
+| H-11@https-tls12 | INFO | chunked 解析 | PASS | status=200 body=b'hello' |
+| H-12@https-tls12 | INFO | chunked trailer | PASS | status=200 body=b'X-Sum=1' |
+| H-13@https-tls12 | INFO | CL + TE 冲突 | PASS | status=400 closed=True |
+| X-01@https-tls12 | INFO | CL.TE | PASS | status=400 closed=True |
+| X-02@https-tls12 | INFO | TE.CL | PASS | status=400 closed=True |
+| H-46@https-tls12 | INFO | 双 CL 不同值 | PASS | status=400 closed=True |
+| X-03@https-tls12 | INFO | 双 CL 不同值 | PASS | status=400 closed=True |
+| X-04@https-tls12 | INFO | TE 冒号前空格 | PASS | status=400 closed=True |
+| X-05@https-tls12 | INFO | TE 混淆 | PASS | chunked, identity->400/closed=True; identity, chunked->400/closed=True |
+| X-06@https-tls12 | INFO | chunk size 畸形 | PASS | statuses=[400, 400, 400] |
+| X-07@https-tls12 | INFO | 头名含空格 | PASS | status=400 closed=True |
+| H-65@https-tls12 | INFO | TE 组合 | PASS | status=400 |
+| H-16@https-tls12 | INFO | 204/304 无 body | PASS | 204: first=204 body=b'' next=200; 304: first=304 body=b'' next=200 |
+| H-17@https-tls12 | INFO | HEAD 无 body | PASS | HEAD=200 cl=5 body=b'' next=200 |
+| H-19@https-tls12 | INFO | keep-alive 复用 | PASS | first=200 second=200 body2=b'one two three\n' |
+| H-21@https-tls12 | INFO | Connection: close | PASS | status=200 closed=True |
+| H-22@https-tls12 | INFO | HTTP/1.0 语义 | PASS | default=200/closed=True; keepalive=200/closed=False/next=200 |
+| H-54@https-tls12 | INFO | 错误后必须关闭 | PASS | 404: status=404 closed=True; 500: status=500 closed=True |
+| H-53@https-tls12 | INFO | 不读 body 时正确 drain | PASS | first=200 second=200 |
+| H-52@https-tls12 | INFO | 服务端收 FIN 后写完响应 | PASS | status=200 bytes=243 closed=False |
+| H-51@https-tls12 | INFO | 客户端半关闭 | PASS | status=200 body_len=11 body_complete=True closed=False |
+| H-62@https-tls12 | INFO | pipeline 请求 | PASS | responses=[(200, 11), (200, 11), (200, 11)] closed=False |
+| H-69@https-tls12 | INFO | 响应头注入防护 | PASS | status=400 injected=False closed=True (clean 4xx/5xx or close required) |
+| X-10@https-tls12 | INFO | CRLF 注入 | PASS | status=400 injected=False closed=True (clean 4xx/5xx or close required) |
+| X-11@https-tls12 | INFO | 响应体回显 | PASS | status=404 reflected=False |
+| X-12@https-tls12 | INFO | 400 后不复用 | PASS | status=400 closed=True |
+| H-25@https-tls12 | INFO | 单段 Range | PASS | status=206 expected=206 body_len=100 |
+| H-26@https-tls12 | INFO | 开放区间 Range | PASS | status=206 expected=206 body_len=1048476 |
+| H-27@https-tls12 | INFO | 后缀 Range | PASS | status=206 expected=206 body_len=100 |
+| H-28@https-tls12 | INFO | 越界 Range | PASS | status=416 expected=416 body_len=0 |
+| H-29@https-tls12 | INFO | 多段 Range | PASS | status=206 expected=206 body_len=255 |
+| H-31@https-tls12 | INFO | ETag / 304 | PASS | etag="11-c99dd888e3a59360" status=304 |
+| H-32@https-tls12 | INFO | Last-Modified / If-Modified-Since | PASS | last_modified=Tue, 14 Nov 2023 22:13:20 GMT status=304 |
+| H-33@https-tls12 | INFO | 缓存头透传 | PASS | ServeContent ContentOptions.cache_control -> Cache-Control; Vary added on compression |
+| H-41@https-tls12 | INFO | 任意方法透传 | PASS | [('PUT', 200, b'PUT:'), ('PATCH', 200, b'PATCH:'), ('DELETE', 200, b'DELETE:'), ('OPTIONS', 200, b'OPTIONS:'), ('TRACE', 200, b'TRACE:')] |
+| W-24@https-tls12 | INFO | 握手响应头完整性 | PASS | status=101 accept=p/RqIRfXurLxeXQLRlYmb2SXPTA= expected=p/RqIRfXurLxeXQLRlYmb2SXPTA= headers={'upgrade': 'websocket', 'connection': 'Upgrade'} |
+| W-02@https-tls12 | INFO | Accept 计算 | PASS | accept=p/RqIRfXurLxeXQLRlYmb2SXPTA= expected=p/RqIRfXurLxeXQLRlYmb2SXPTA= |
+| W-07@https-tls12 | INFO | 服务端发送不得掩码 | PASS | masked=False opcode=1 payload=b'hello' |
+| W-09@https-tls12 | INFO | 分片消息 | PASS | opcode=1 payload=b'hello' fin=True |
+| W-13@https-tls12 | INFO | close 握手 | PASS | close_reply=True socket_closed=True |
+| W-06@https-tls12 | INFO | 服务端收到未掩码帧 | PASS | opcode=8 payload=b'\x03\xea' |
+| W-16@https-tls12 | INFO | text 帧 UTF-8 | PASS | opcode=8 payload=b'\x03\xef' |
+| W-30@https-tls12 | INFO | 长度溢出防护 | PASS | opcode=8 payload=b'\x03\xea' |
+| W-01@https-tls12 | INFO | 握手校验 | PASS | statuses={'missing-upgrade': 400, 'missing-connection': 400, 'bad-version': 400} |
+| W-25@https-tls12 | INFO | Key 非法 | PASS | status=400 |
+| W-05@https-tls12 | INFO | 客户端掩码 | PASS | fin_opcode=0x81 mask_bit=True payload=b'hello' |
+| H-09@https-tls12 | INFO | 状态行解析 | PASS | result={'status': '200', 'body_len': '2', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} err='' |
+| H-10@https-tls12 | INFO | Content-Length 解析 | PASS | extra-bytes result={'status': '200', 'body_len': '5', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} |
+| H-14@https-tls12 | INFO | 无 CL 无 TE 的响应 | PASS | result={'status': '200', 'body_len': '3', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} err='' |
+| H-15@https-tls12 | INFO | 截断响应 | PASS | result={'error': '-71'} rc=2 |
+| H-18@https-tls12 | INFO | 1xx 无 body | PASS | result={'status': '200', 'body_len': '2', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} |
+| H-16-client-204@https-tls12 | INFO | 204 无 body（客户端） | PASS | result={'status': '204', 'body_len': '0', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} |
+| H-17-client@https-tls12 | INFO | HEAD 无 body（客户端） | PASS | result={'status': '200', 'body_len': '0', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain', 'location': ''} |
+| H-42@https-tls12 | INFO | 重定向语义（客户端） | PASS | 303 POST->GET->status=200 body='GET:' redirects=1; 307 preserve->status=200 body='POST:abc' redirects=1; 308 preserve->status=200 body='POST:abc' redirects=1; 301 POST->GET->status=200 body='GET:' redirects=1; 302 POST->GET->status=200 body='GET:' redirects=1 |
+| H-43@https-tls12 | INFO | 相对 Location | PASS | relative={'status': '200', 'body_len': '11', 'redirects': '1', 'reused': '1', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''} loop={'error': '-40'} |
+| H-48@https-tls12 | INFO | URL 解析 | PASS | target_seen='/request?x=1&y=2' expected='/request?x=1&y=2' |
+| H-23@https-tls12 | INFO | idle 超时 | PASS | closed=True elapsed=0.300s |
+| H-06@https-tls12 | INFO | 慢速头部 | PASS | connection_closed_during_slow_head=True |
+| H-57@https-tls12 | INFO | Range 与 Encoding 冲突（HTTPS） | PASS | status=200 content_encoding_gzip=True |
+| T-09 | P0 | 版本矩阵 | PASS | tls13_handshake=True tls12_handshake=True tls13_p0_bad=[] tls12_hx_p0=42 tls12_p0_bad=[] tls12_diffs=[] |
 | H-57 | P0 | Range 与 Encoding 冲突 | PASS | status=200 content_encoding_gzip=True |
-| H-50 | P1 | IPv6 字面量 URL | FAIL | result={'error': '-3008'} rc=2 |
+| H-50 | P1 | IPv6 字面量 URL | PASS | result={'status': '200', 'body_len': '11', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''} rc=0 |
+
+## 第二轮修复摘要
+
+- HTTP 请求走私与头校验：拒绝 CL+TE 共存、多值/非 chunked TE、TE 冒号前空格、前导空白 chunk size、非法 trailer；响应头序列化前校验。
+- 连接语义：补 Host 校验（HTTP/1.1 恰好一个），错误响应与 4xx/5xx 强制执行 `Connection: close`，HTTP/1.0 keep-alive/短连接语义；连接结束前 `Drain(0)` 刷出写队列，错误关闭前排空入站避免 TCP RST 截断 HTTPS 响应。
+- 消息与语义：1xx/204/304/HEAD 无 body、chunked trailer 暴露接口、`http::Client` 跳过 1xx、IPv6 字面量 URL 拨号、WS 握手缺头返回 400。
+- 新增 `http::ServeContent()`（`include/uvpp/web/http_content.h`）：ETag/If-None-Match 304、Last-Modified/If-Modified-Since 304、单段/多段 Range 206、越界 416、If-Range、压缩下忽略 Range 回 200。
+- 审计驱动：补 H-51 半关闭、W-05 原始帧抓包、HTTPS/WSS 全量重放（TLS1.3 与强制 TLS1.2 两套矩阵）、S-03/S-14/T-07/T-09 门禁与 `Cache-Control` 检查。
 
 ## 本轮结论
 
-- P0 已执行 60 项，PASS 35 项，FAIL/PARTIAL/BLOCKED 25 项。
-- 未达到 L1：P0 仍有失败项；本轮明确不能声明 HTTP/1.1/WebSocket 已支持。
-- P0 未通过/未完成条目：H-01、H-02、H-12、H-13、X-01、X-02、X-05、X-06、H-21、H-22、H-54、H-51、X-10、X-12、H-25、H-26、H-27、H-28、H-31、W-05、H-18、T-07、T-09、S-03、S-14
-- 本轮未覆盖的 P0 子项：H-20、H-51 客户端半关闭驱动、S-05（TLS close_notify 后 length-until-close）、T-07 WSS 对等、T-09 全量版本双跑、R-01、IOP-01、IOP-06、IOP-08。
+- P0 已执行 60 项，PASS 60 项，FAIL/PARTIAL/BLOCKED 0 项。
+- P0 已执行项全部 PASS；但仍有未覆盖 P0 子项（见下），因此尚不能声明达到 L1，也不能声明 HTTP/1.1/WebSocket 已支持。
+- 未覆盖 / 仍阻塞的 P0 子项：H-20（当前脚本未单独驱动）、S-05（TLS close_notify 后 length-until-close 客户端驱动）、R-01（1KB/s 慢读 100MB RSS）、IOP-01（nginx 实机互操作）、IOP-06（真实浏览器）、IOP-08（Autobahn 1.*–7.*）。
+- 说明：H-57 在明文与 HTTPS 压缩服务器上均验证；HTTPS/WSS 重放结果见带 `@https` 后缀的 INFO 行。
 
 ## 证据日志
 
 ```
-[H-01] FAIL: status=200 closed=False
-[H-02] FAIL: status=200 closed=False
-[H-03] PASS: HTTX=400, FOO=405
-[H-04] PASS: status=431 closed=True
-[H-05] PASS: status=431 closed=True
-[H-07] PASS: status=400
-[H-08] PASS: status=200 raw_body_tail=b'hello'
-[H-11] PASS: status=200 body=b'hello'
-[H-12] FAIL: parse_status=200; Request has no trailers accessor, business cannot read trailer
-[H-13] FAIL: status=200 closed=False
-[X-01] FAIL: status=200 closed=False
-[X-02] FAIL: status=200 closed=False
-[H-46] PASS: status=400 closed=True
-[X-03] PASS: status=400 closed=True
-[X-04] PASS: status=400 closed=True
-[X-05] FAIL: chunked, identity->400/closed=True; identity, chunked->200/closed=False
-[X-06] FAIL: statuses=[400, 200, 400]
-[X-07] PASS: status=400 closed=True
-[H-65] FAIL: status=200
-[H-16] PASS: 204: first=204 body=b'' next=200; 304: first=304 body=b'' next=200
-[H-17] PASS: HEAD=200 cl=5 body=b'' next=200
-[H-19] PASS: first=200 second=200 body2=b'one two three\n'
-[H-21] FAIL: status=200 closed=False
-[H-22] FAIL: default=200/closed=False; keepalive=200/closed=False/next=200
-[H-54] FAIL: 404: status=404 closed=False; 500: status=500 closed=False
-[H-53] PASS: first=200 second=200
-[H-52] PASS: status=200 bytes=111 closed=True
-[H-51] BLOCKED: needs uvpp http::Client half-close driver; not exercised by audit client
-[H-62] PASS: responses=[(200, 11), (200, 11), (200, 11)] closed=False
-[H-69] FAIL: status=0 injected=False closed=False (clean 4xx/5xx or close required)
-[X-10] FAIL: status=0 injected=False closed=False (clean 4xx/5xx or close required)
-[X-11] PASS: status=404 reflected=False
-[X-12] FAIL: status=0 closed=False
-[H-25] FAIL: status=200 expected=206; http::Server has no Range handling
-[H-26] FAIL: status=200 expected=206; http::Server has no Range handling
-[H-27] FAIL: status=200 expected=206; http::Server has no Range handling
-[H-28] FAIL: status=200 expected=416; http::Server has no Range handling
-[H-29] FAIL: status=200 expected=206; http::Server has no Range handling
-[H-31] FAIL: status=200; server neither emits ETag nor evaluates If-None-Match
-[H-32] FAIL: status=200
-[H-33] FAIL: no policy/helper for Cache-Control/Expires/Age/Vary; raw response only carries handler headers
-[H-41] PASS: [('PUT', 200, b'PUT:'), ('PATCH', 200, b'PATCH:'), ('DELETE', 200, b'DELETE:'), ('OPTIONS', 200, b'OPTIONS:'), ('TRACE', 200, b'TRACE:')]
-[W-24] PASS: status=101 accept=MhCIBIn+r7DB3MsYxyvyYYV25Ns= expected=MhCIBIn+r7DB3MsYxyvyYYV25Ns= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}
-[W-02] PASS: accept=MhCIBIn+r7DB3MsYxyvyYYV25Ns= expected=MhCIBIn+r7DB3MsYxyvyYYV25Ns=
-[W-07] PASS: masked=False opcode=1 payload=b'hello'
-[W-09] PASS: opcode=1 payload=b'hello' fin=True
-[W-13] PASS: close_reply=True socket_closed=True
-[W-06] PASS: opcode=8 payload=b'\x03\xea'
-[W-16] PASS: opcode=8 payload=b'\x03\xef'
-[W-30] PASS: opcode=8 payload=b'\x03\xea'
-[W-01] FAIL: statuses={'missing-upgrade': 404, 'missing-connection': 404, 'bad-version': 400}
-[W-25] PASS: status=400
-[W-05] BLOCKED: requires uvpp::ws::Client frame-capture driver; server-side echo does not prove client masking
-[H-09] PASS: result={'status': '200', 'body_len': '2', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} err=''
-[H-10] PASS: extra-bytes result={'status': '200', 'body_len': '5', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''}
-[H-14] PASS: result={'status': '200', 'body_len': '3', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} err=''
-[H-15] PASS: result={'error': '-71'} rc=2
-[H-18] FAIL: result={'error': '-71'}
-[H-16-client-204] PASS: result={'status': '204', 'body_len': '0', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''}
-[H-17-client] PASS: result={'status': '200', 'body_len': '0', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain', 'location': ''}
-[H-42] PASS: 303 POST->GET->status=200 body='GET:' redirects=1; 307 preserve->status=200 body='POST:abc' redirects=1; 308 preserve->status=200 body='POST:abc' redirects=1; 301 POST->GET->status=200 body='GET:' redirects=1; 302 POST->GET->status=200 body='GET:' redirects=1
-[H-43] PASS: relative={'status': '200', 'body_len': '11', 'redirects': '1', 'reused': '1', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''} loop={'error': '-40'}
-[H-48] PASS: target_seen='/request?x=1&y=2' expected='/request?x=1&y=2'
-[IOP-05] PASS: rc=0 first_line=['HTTP/1.1 200 OK']
-[H-23] PASS: closed=True elapsed=0.300s
-[H-06] PASS: connection_closed_during_slow_head=True
-[S-01] PASS: result={'error': '-71'} rc=2
-[T-07] PARTIAL: https GET result={'status': '200', 'body_len': '11', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''}; wss handshake/frame parity pending
-[S-02] PASS: https->plain result={'error': '-71'} rc=2
-[S-04] PASS: negotiated_h2=False alpn_lines=[]
-[IOP-10] PASS: tls13_handshake=True
-[T-09] PARTIAL: TLS1.3 basic GET=True; TLS1.2 handshake=True; full H-group not yet rerun per version
-[S-03] BLOCKED: first pass only; full H-group over TLS pending
-[S-14] BLOCKED: first pass only; requires complete S-03 matrix
+[S-03] PASS: https H/X P0=42 pass=42 bad=[]
+[S-14] PASS: compared=65 differences=0 []
+[T-07] PASS: ws_items=11 wss_items=11 diffs=[] missing=[] https_get_ok=True
+[T-09] PASS: tls13_handshake=True tls12_handshake=True tls13_p0_bad=[] tls12_hx_p0=42 tls12_p0_bad=[] tls12_diffs=[]
 [H-57] PASS: status=200 content_encoding_gzip=True
-[H-50] FAIL: result={'error': '-3008'} rc=2
+[H-50] PASS: result={'status': '200', 'body_len': '11', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''} rc=0
 ```

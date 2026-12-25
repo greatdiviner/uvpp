@@ -3,16 +3,16 @@
     "id": "H-01",
     "level": "P0",
     "name": "Host 头缺失",
-    "status": "FAIL",
-    "detail": "status=200 closed=False",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
     "evidence": ""
   },
   {
     "id": "H-02",
     "level": "P0",
     "name": "Host 头重复",
-    "status": "FAIL",
-    "detail": "status=200 closed=False",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
     "evidence": ""
   },
   {
@@ -67,32 +67,32 @@
     "id": "H-12",
     "level": "P0",
     "name": "chunked trailer",
-    "status": "FAIL",
-    "detail": "parse_status=200; Request has no trailers accessor, business cannot read trailer",
+    "status": "PASS",
+    "detail": "status=200 body=b'X-Sum=1'",
     "evidence": ""
   },
   {
     "id": "H-13",
     "level": "P0",
     "name": "CL + TE 冲突",
-    "status": "FAIL",
-    "detail": "status=200 closed=False",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
     "evidence": ""
   },
   {
     "id": "X-01",
     "level": "P0",
     "name": "CL.TE",
-    "status": "FAIL",
-    "detail": "status=200 closed=False",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
     "evidence": ""
   },
   {
     "id": "X-02",
     "level": "P0",
     "name": "TE.CL",
-    "status": "FAIL",
-    "detail": "status=200 closed=False",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
     "evidence": ""
   },
   {
@@ -123,16 +123,16 @@
     "id": "X-05",
     "level": "P0",
     "name": "TE 混淆",
-    "status": "FAIL",
-    "detail": "chunked, identity->400/closed=True; identity, chunked->200/closed=False",
+    "status": "PASS",
+    "detail": "chunked, identity->400/closed=True; identity, chunked->400/closed=True",
     "evidence": ""
   },
   {
     "id": "X-06",
     "level": "P0",
     "name": "chunk size 畸形",
-    "status": "FAIL",
-    "detail": "statuses=[400, 200, 400]",
+    "status": "PASS",
+    "detail": "statuses=[400, 400, 400]",
     "evidence": ""
   },
   {
@@ -147,8 +147,8 @@
     "id": "H-65",
     "level": "P1",
     "name": "TE 组合",
-    "status": "FAIL",
-    "detail": "status=200",
+    "status": "PASS",
+    "detail": "status=400",
     "evidence": ""
   },
   {
@@ -179,24 +179,24 @@
     "id": "H-21",
     "level": "P0",
     "name": "Connection: close",
-    "status": "FAIL",
-    "detail": "status=200 closed=False",
+    "status": "PASS",
+    "detail": "status=200 closed=True",
     "evidence": ""
   },
   {
     "id": "H-22",
     "level": "P0",
     "name": "HTTP/1.0 语义",
-    "status": "FAIL",
-    "detail": "default=200/closed=False; keepalive=200/closed=False/next=200",
+    "status": "PASS",
+    "detail": "default=200/closed=True; keepalive=200/closed=False/next=200",
     "evidence": ""
   },
   {
     "id": "H-54",
     "level": "P0",
     "name": "错误后必须关闭",
-    "status": "FAIL",
-    "detail": "404: status=404 closed=False; 500: status=500 closed=False",
+    "status": "PASS",
+    "detail": "404: status=404 closed=True; 500: status=500 closed=True",
     "evidence": ""
   },
   {
@@ -212,15 +212,15 @@
     "level": "P0",
     "name": "服务端收 FIN 后写完响应",
     "status": "PASS",
-    "detail": "status=200 bytes=111 closed=True",
+    "detail": "status=200 bytes=243 closed=True",
     "evidence": ""
   },
   {
     "id": "H-51",
     "level": "P0",
     "name": "客户端半关闭",
-    "status": "BLOCKED",
-    "detail": "needs uvpp http::Client half-close driver; not exercised by audit client",
+    "status": "PASS",
+    "detail": "status=200 body_len=11 body_complete=True closed=True",
     "evidence": ""
   },
   {
@@ -235,16 +235,16 @@
     "id": "H-69",
     "level": "P1",
     "name": "响应头注入防护",
-    "status": "FAIL",
-    "detail": "status=0 injected=False closed=False (clean 4xx/5xx or close required)",
+    "status": "PASS",
+    "detail": "status=400 injected=False closed=True (clean 4xx/5xx or close required)",
     "evidence": ""
   },
   {
     "id": "X-10",
     "level": "P0",
     "name": "CRLF 注入",
-    "status": "FAIL",
-    "detail": "status=0 injected=False closed=False (clean 4xx/5xx or close required)",
+    "status": "PASS",
+    "detail": "status=400 injected=False closed=True (clean 4xx/5xx or close required)",
     "evidence": ""
   },
   {
@@ -259,72 +259,72 @@
     "id": "X-12",
     "level": "P0",
     "name": "400 后不复用",
-    "status": "FAIL",
-    "detail": "status=0 closed=False",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
     "evidence": ""
   },
   {
     "id": "H-25",
     "level": "P0",
     "name": "单段 Range",
-    "status": "FAIL",
-    "detail": "status=200 expected=206; http::Server has no Range handling",
+    "status": "PASS",
+    "detail": "status=206 expected=206 body_len=100",
     "evidence": ""
   },
   {
     "id": "H-26",
     "level": "P0",
     "name": "开放区间 Range",
-    "status": "FAIL",
-    "detail": "status=200 expected=206; http::Server has no Range handling",
+    "status": "PASS",
+    "detail": "status=206 expected=206 body_len=1048476",
     "evidence": ""
   },
   {
     "id": "H-27",
     "level": "P0",
     "name": "后缀 Range",
-    "status": "FAIL",
-    "detail": "status=200 expected=206; http::Server has no Range handling",
+    "status": "PASS",
+    "detail": "status=206 expected=206 body_len=100",
     "evidence": ""
   },
   {
     "id": "H-28",
     "level": "P0",
     "name": "越界 Range",
-    "status": "FAIL",
-    "detail": "status=200 expected=416; http::Server has no Range handling",
+    "status": "PASS",
+    "detail": "status=416 expected=416 body_len=0",
     "evidence": ""
   },
   {
     "id": "H-29",
     "level": "P1",
     "name": "多段 Range",
-    "status": "FAIL",
-    "detail": "status=200 expected=206; http::Server has no Range handling",
+    "status": "PASS",
+    "detail": "status=206 expected=206 body_len=255",
     "evidence": ""
   },
   {
     "id": "H-31",
     "level": "P0",
     "name": "ETag / 304",
-    "status": "FAIL",
-    "detail": "status=200; server neither emits ETag nor evaluates If-None-Match",
+    "status": "PASS",
+    "detail": "etag=\"11-c99dd888e3a59360\" status=304",
     "evidence": ""
   },
   {
     "id": "H-32",
     "level": "P1",
     "name": "Last-Modified / If-Modified-Since",
-    "status": "FAIL",
-    "detail": "status=200",
+    "status": "PASS",
+    "detail": "last_modified=Tue, 14 Nov 2023 22:13:20 GMT status=304",
     "evidence": ""
   },
   {
     "id": "H-33",
     "level": "P1",
     "name": "缓存头透传",
-    "status": "FAIL",
-    "detail": "no policy/helper for Cache-Control/Expires/Age/Vary; raw response only carries handler headers",
+    "status": "PASS",
+    "detail": "ServeContent ContentOptions.cache_control -> Cache-Control; Vary added on compression",
     "evidence": ""
   },
   {
@@ -340,7 +340,7 @@
     "level": "P0",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=MhCIBIn+r7DB3MsYxyvyYYV25Ns= expected=MhCIBIn+r7DB3MsYxyvyYYV25Ns= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=3xavATdfYiXmkHC3C5DPhmLl0hw= expected=3xavATdfYiXmkHC3C5DPhmLl0hw= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -348,7 +348,7 @@
     "level": "P1",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=MhCIBIn+r7DB3MsYxyvyYYV25Ns= expected=MhCIBIn+r7DB3MsYxyvyYYV25Ns=",
+    "detail": "accept=3xavATdfYiXmkHC3C5DPhmLl0hw= expected=3xavATdfYiXmkHC3C5DPhmLl0hw=",
     "evidence": ""
   },
   {
@@ -403,8 +403,8 @@
     "id": "W-01",
     "level": "P1",
     "name": "握手校验",
-    "status": "FAIL",
-    "detail": "statuses={'missing-upgrade': 404, 'missing-connection': 404, 'bad-version': 400}",
+    "status": "PASS",
+    "detail": "statuses={'missing-upgrade': 400, 'missing-connection': 400, 'bad-version': 400}",
     "evidence": ""
   },
   {
@@ -419,8 +419,8 @@
     "id": "W-05",
     "level": "P0",
     "name": "客户端掩码",
-    "status": "BLOCKED",
-    "detail": "requires uvpp::ws::Client frame-capture driver; server-side echo does not prove client masking",
+    "status": "PASS",
+    "detail": "fin_opcode=0x81 mask_bit=True payload=b'hello'",
     "evidence": ""
   },
   {
@@ -459,8 +459,8 @@
     "id": "H-18",
     "level": "P0",
     "name": "1xx 无 body",
-    "status": "FAIL",
-    "detail": "result={'error': '-71'}",
+    "status": "PASS",
+    "detail": "result={'status': '200', 'body_len': '2', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''}",
     "evidence": ""
   },
   {
@@ -516,7 +516,7 @@
     "level": "P1",
     "name": "idle 超时",
     "status": "PASS",
-    "detail": "closed=True elapsed=0.300s",
+    "detail": "closed=True elapsed=0.301s",
     "evidence": ""
   },
   {
@@ -533,14 +533,6 @@
     "name": "证书校验失败必须报错",
     "status": "PASS",
     "detail": "result={'error': '-71'} rc=2",
-    "evidence": ""
-  },
-  {
-    "id": "T-07",
-    "level": "P0",
-    "name": "wss 与 ws 行为一致",
-    "status": "PARTIAL",
-    "detail": "https GET result={'status': '200', 'body_len': '11', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''}; wss handshake/frame parity pending",
     "evidence": ""
   },
   {
@@ -568,27 +560,1091 @@
     "evidence": ""
   },
   {
-    "id": "T-09",
-    "level": "P0",
-    "name": "版本矩阵",
-    "status": "PARTIAL",
-    "detail": "TLS1.3 basic GET=True; TLS1.2 handshake=True; full H-group not yet rerun per version",
+    "id": "H-01@https",
+    "level": "INFO",
+    "name": "Host 头缺失",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-02@https",
+    "level": "INFO",
+    "name": "Host 头重复",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-03@https",
+    "level": "INFO",
+    "name": "请求行畸形",
+    "status": "PASS",
+    "detail": "HTTX=400, FOO=405",
+    "evidence": ""
+  },
+  {
+    "id": "H-04@https",
+    "level": "INFO",
+    "name": "头部超长",
+    "status": "PASS",
+    "detail": "status=431 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-05@https",
+    "level": "INFO",
+    "name": "头部个数超限",
+    "status": "PASS",
+    "detail": "status=431 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-07@https",
+    "level": "INFO",
+    "name": "obs-fold",
+    "status": "PASS",
+    "detail": "status=400",
+    "evidence": ""
+  },
+  {
+    "id": "H-08@https",
+    "level": "INFO",
+    "name": "头部名大小写",
+    "status": "PASS",
+    "detail": "status=200 raw_body_tail=b'hello'",
+    "evidence": ""
+  },
+  {
+    "id": "H-11@https",
+    "level": "INFO",
+    "name": "chunked 解析",
+    "status": "PASS",
+    "detail": "status=200 body=b'hello'",
+    "evidence": ""
+  },
+  {
+    "id": "H-12@https",
+    "level": "INFO",
+    "name": "chunked trailer",
+    "status": "PASS",
+    "detail": "status=200 body=b'X-Sum=1'",
+    "evidence": ""
+  },
+  {
+    "id": "H-13@https",
+    "level": "INFO",
+    "name": "CL + TE 冲突",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "X-01@https",
+    "level": "INFO",
+    "name": "CL.TE",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "X-02@https",
+    "level": "INFO",
+    "name": "TE.CL",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-46@https",
+    "level": "INFO",
+    "name": "双 CL 不同值",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "X-03@https",
+    "level": "INFO",
+    "name": "双 CL 不同值",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "X-04@https",
+    "level": "INFO",
+    "name": "TE 冒号前空格",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "X-05@https",
+    "level": "INFO",
+    "name": "TE 混淆",
+    "status": "PASS",
+    "detail": "chunked, identity->400/closed=True; identity, chunked->400/closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "X-06@https",
+    "level": "INFO",
+    "name": "chunk size 畸形",
+    "status": "PASS",
+    "detail": "statuses=[400, 400, 400]",
+    "evidence": ""
+  },
+  {
+    "id": "X-07@https",
+    "level": "INFO",
+    "name": "头名含空格",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-65@https",
+    "level": "INFO",
+    "name": "TE 组合",
+    "status": "PASS",
+    "detail": "status=400",
+    "evidence": ""
+  },
+  {
+    "id": "H-16@https",
+    "level": "INFO",
+    "name": "204/304 无 body",
+    "status": "PASS",
+    "detail": "204: first=204 body=b'' next=200; 304: first=304 body=b'' next=200",
+    "evidence": ""
+  },
+  {
+    "id": "H-17@https",
+    "level": "INFO",
+    "name": "HEAD 无 body",
+    "status": "PASS",
+    "detail": "HEAD=200 cl=5 body=b'' next=200",
+    "evidence": ""
+  },
+  {
+    "id": "H-19@https",
+    "level": "INFO",
+    "name": "keep-alive 复用",
+    "status": "PASS",
+    "detail": "first=200 second=200 body2=b'one two three\\n'",
+    "evidence": ""
+  },
+  {
+    "id": "H-21@https",
+    "level": "INFO",
+    "name": "Connection: close",
+    "status": "PASS",
+    "detail": "status=200 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-22@https",
+    "level": "INFO",
+    "name": "HTTP/1.0 语义",
+    "status": "PASS",
+    "detail": "default=200/closed=True; keepalive=200/closed=False/next=200",
+    "evidence": ""
+  },
+  {
+    "id": "H-54@https",
+    "level": "INFO",
+    "name": "错误后必须关闭",
+    "status": "PASS",
+    "detail": "404: status=404 closed=True; 500: status=500 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-53@https",
+    "level": "INFO",
+    "name": "不读 body 时正确 drain",
+    "status": "PASS",
+    "detail": "first=200 second=200",
+    "evidence": ""
+  },
+  {
+    "id": "H-52@https",
+    "level": "INFO",
+    "name": "服务端收 FIN 后写完响应",
+    "status": "PASS",
+    "detail": "status=200 bytes=243 closed=False",
+    "evidence": ""
+  },
+  {
+    "id": "H-51@https",
+    "level": "INFO",
+    "name": "客户端半关闭",
+    "status": "PASS",
+    "detail": "status=200 body_len=11 body_complete=True closed=False",
+    "evidence": ""
+  },
+  {
+    "id": "H-62@https",
+    "level": "INFO",
+    "name": "pipeline 请求",
+    "status": "PASS",
+    "detail": "responses=[(200, 11), (200, 11), (200, 11)] closed=False",
+    "evidence": ""
+  },
+  {
+    "id": "H-69@https",
+    "level": "INFO",
+    "name": "响应头注入防护",
+    "status": "PASS",
+    "detail": "status=400 injected=False closed=True (clean 4xx/5xx or close required)",
+    "evidence": ""
+  },
+  {
+    "id": "X-10@https",
+    "level": "INFO",
+    "name": "CRLF 注入",
+    "status": "PASS",
+    "detail": "status=400 injected=False closed=True (clean 4xx/5xx or close required)",
+    "evidence": ""
+  },
+  {
+    "id": "X-11@https",
+    "level": "INFO",
+    "name": "响应体回显",
+    "status": "PASS",
+    "detail": "status=404 reflected=False",
+    "evidence": ""
+  },
+  {
+    "id": "X-12@https",
+    "level": "INFO",
+    "name": "400 后不复用",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-25@https",
+    "level": "INFO",
+    "name": "单段 Range",
+    "status": "PASS",
+    "detail": "status=206 expected=206 body_len=100",
+    "evidence": ""
+  },
+  {
+    "id": "H-26@https",
+    "level": "INFO",
+    "name": "开放区间 Range",
+    "status": "PASS",
+    "detail": "status=206 expected=206 body_len=1048476",
+    "evidence": ""
+  },
+  {
+    "id": "H-27@https",
+    "level": "INFO",
+    "name": "后缀 Range",
+    "status": "PASS",
+    "detail": "status=206 expected=206 body_len=100",
+    "evidence": ""
+  },
+  {
+    "id": "H-28@https",
+    "level": "INFO",
+    "name": "越界 Range",
+    "status": "PASS",
+    "detail": "status=416 expected=416 body_len=0",
+    "evidence": ""
+  },
+  {
+    "id": "H-29@https",
+    "level": "INFO",
+    "name": "多段 Range",
+    "status": "PASS",
+    "detail": "status=206 expected=206 body_len=255",
+    "evidence": ""
+  },
+  {
+    "id": "H-31@https",
+    "level": "INFO",
+    "name": "ETag / 304",
+    "status": "PASS",
+    "detail": "etag=\"11-c99dd888e3a59360\" status=304",
+    "evidence": ""
+  },
+  {
+    "id": "H-32@https",
+    "level": "INFO",
+    "name": "Last-Modified / If-Modified-Since",
+    "status": "PASS",
+    "detail": "last_modified=Tue, 14 Nov 2023 22:13:20 GMT status=304",
+    "evidence": ""
+  },
+  {
+    "id": "H-33@https",
+    "level": "INFO",
+    "name": "缓存头透传",
+    "status": "PASS",
+    "detail": "ServeContent ContentOptions.cache_control -> Cache-Control; Vary added on compression",
+    "evidence": ""
+  },
+  {
+    "id": "H-41@https",
+    "level": "INFO",
+    "name": "任意方法透传",
+    "status": "PASS",
+    "detail": "[('PUT', 200, b'PUT:'), ('PATCH', 200, b'PATCH:'), ('DELETE', 200, b'DELETE:'), ('OPTIONS', 200, b'OPTIONS:'), ('TRACE', 200, b'TRACE:')]",
+    "evidence": ""
+  },
+  {
+    "id": "W-24@https",
+    "level": "INFO",
+    "name": "握手响应头完整性",
+    "status": "PASS",
+    "detail": "status=101 accept=SW8QCYO8n10n/GLscuF8G2RH1Qc= expected=SW8QCYO8n10n/GLscuF8G2RH1Qc= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "evidence": ""
+  },
+  {
+    "id": "W-02@https",
+    "level": "INFO",
+    "name": "Accept 计算",
+    "status": "PASS",
+    "detail": "accept=SW8QCYO8n10n/GLscuF8G2RH1Qc= expected=SW8QCYO8n10n/GLscuF8G2RH1Qc=",
+    "evidence": ""
+  },
+  {
+    "id": "W-07@https",
+    "level": "INFO",
+    "name": "服务端发送不得掩码",
+    "status": "PASS",
+    "detail": "masked=False opcode=1 payload=b'hello'",
+    "evidence": ""
+  },
+  {
+    "id": "W-09@https",
+    "level": "INFO",
+    "name": "分片消息",
+    "status": "PASS",
+    "detail": "opcode=1 payload=b'hello' fin=True",
+    "evidence": ""
+  },
+  {
+    "id": "W-13@https",
+    "level": "INFO",
+    "name": "close 握手",
+    "status": "PASS",
+    "detail": "close_reply=True socket_closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "W-06@https",
+    "level": "INFO",
+    "name": "服务端收到未掩码帧",
+    "status": "PASS",
+    "detail": "opcode=8 payload=b'\\x03\\xea'",
+    "evidence": ""
+  },
+  {
+    "id": "W-16@https",
+    "level": "INFO",
+    "name": "text 帧 UTF-8",
+    "status": "PASS",
+    "detail": "opcode=8 payload=b'\\x03\\xef'",
+    "evidence": ""
+  },
+  {
+    "id": "W-30@https",
+    "level": "INFO",
+    "name": "长度溢出防护",
+    "status": "PASS",
+    "detail": "opcode=8 payload=b'\\x03\\xea'",
+    "evidence": ""
+  },
+  {
+    "id": "W-01@https",
+    "level": "INFO",
+    "name": "握手校验",
+    "status": "PASS",
+    "detail": "statuses={'missing-upgrade': 400, 'missing-connection': 400, 'bad-version': 400}",
+    "evidence": ""
+  },
+  {
+    "id": "W-25@https",
+    "level": "INFO",
+    "name": "Key 非法",
+    "status": "PASS",
+    "detail": "status=400",
+    "evidence": ""
+  },
+  {
+    "id": "W-05@https",
+    "level": "INFO",
+    "name": "客户端掩码",
+    "status": "PASS",
+    "detail": "fin_opcode=0x81 mask_bit=True payload=b'hello'",
+    "evidence": ""
+  },
+  {
+    "id": "H-09@https",
+    "level": "INFO",
+    "name": "状态行解析",
+    "status": "PASS",
+    "detail": "result={'status': '200', 'body_len': '2', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} err=''",
+    "evidence": ""
+  },
+  {
+    "id": "H-10@https",
+    "level": "INFO",
+    "name": "Content-Length 解析",
+    "status": "PASS",
+    "detail": "extra-bytes result={'status': '200', 'body_len': '5', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''}",
+    "evidence": ""
+  },
+  {
+    "id": "H-14@https",
+    "level": "INFO",
+    "name": "无 CL 无 TE 的响应",
+    "status": "PASS",
+    "detail": "result={'status': '200', 'body_len': '3', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} err=''",
+    "evidence": ""
+  },
+  {
+    "id": "H-15@https",
+    "level": "INFO",
+    "name": "截断响应",
+    "status": "PASS",
+    "detail": "result={'error': '-71'} rc=2",
+    "evidence": ""
+  },
+  {
+    "id": "H-18@https",
+    "level": "INFO",
+    "name": "1xx 无 body",
+    "status": "PASS",
+    "detail": "result={'status': '200', 'body_len': '2', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''}",
+    "evidence": ""
+  },
+  {
+    "id": "H-16-client-204@https",
+    "level": "INFO",
+    "name": "204 无 body（客户端）",
+    "status": "PASS",
+    "detail": "result={'status': '204', 'body_len': '0', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''}",
+    "evidence": ""
+  },
+  {
+    "id": "H-17-client@https",
+    "level": "INFO",
+    "name": "HEAD 无 body（客户端）",
+    "status": "PASS",
+    "detail": "result={'status': '200', 'body_len': '0', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain', 'location': ''}",
+    "evidence": ""
+  },
+  {
+    "id": "H-42@https",
+    "level": "INFO",
+    "name": "重定向语义（客户端）",
+    "status": "PASS",
+    "detail": "303 POST->GET->status=200 body='GET:' redirects=1; 307 preserve->status=200 body='POST:abc' redirects=1; 308 preserve->status=200 body='POST:abc' redirects=1; 301 POST->GET->status=200 body='GET:' redirects=1; 302 POST->GET->status=200 body='GET:' redirects=1",
+    "evidence": ""
+  },
+  {
+    "id": "H-43@https",
+    "level": "INFO",
+    "name": "相对 Location",
+    "status": "PASS",
+    "detail": "relative={'status': '200', 'body_len': '11', 'redirects': '1', 'reused': '1', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''} loop={'error': '-40'}",
+    "evidence": ""
+  },
+  {
+    "id": "H-48@https",
+    "level": "INFO",
+    "name": "URL 解析",
+    "status": "PASS",
+    "detail": "target_seen='/request?x=1&y=2' expected='/request?x=1&y=2'",
+    "evidence": ""
+  },
+  {
+    "id": "H-23@https",
+    "level": "INFO",
+    "name": "idle 超时",
+    "status": "PASS",
+    "detail": "closed=True elapsed=0.301s",
+    "evidence": ""
+  },
+  {
+    "id": "H-06@https",
+    "level": "INFO",
+    "name": "慢速头部",
+    "status": "PASS",
+    "detail": "connection_closed_during_slow_head=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-57@https",
+    "level": "INFO",
+    "name": "Range 与 Encoding 冲突（HTTPS）",
+    "status": "PASS",
+    "detail": "status=200 content_encoding_gzip=True",
     "evidence": ""
   },
   {
     "id": "S-03",
     "level": "P0",
     "name": "H 组全量复跑",
-    "status": "BLOCKED",
-    "detail": "first pass only; full H-group over TLS pending",
+    "status": "PASS",
+    "detail": "https H/X P0=42 pass=42 bad=[]",
     "evidence": ""
   },
   {
     "id": "S-14",
     "level": "P0",
     "name": "明密文 diff 报告",
-    "status": "BLOCKED",
-    "detail": "first pass only; requires complete S-03 matrix",
+    "status": "PASS",
+    "detail": "compared=65 differences=0 []",
+    "evidence": ""
+  },
+  {
+    "id": "T-07",
+    "level": "P0",
+    "name": "wss 与 ws 行为一致",
+    "status": "PASS",
+    "detail": "ws_items=11 wss_items=11 diffs=[] missing=[] https_get_ok=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-01@https-tls12",
+    "level": "INFO",
+    "name": "Host 头缺失",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-02@https-tls12",
+    "level": "INFO",
+    "name": "Host 头重复",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-03@https-tls12",
+    "level": "INFO",
+    "name": "请求行畸形",
+    "status": "PASS",
+    "detail": "HTTX=400, FOO=405",
+    "evidence": ""
+  },
+  {
+    "id": "H-04@https-tls12",
+    "level": "INFO",
+    "name": "头部超长",
+    "status": "PASS",
+    "detail": "status=431 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-05@https-tls12",
+    "level": "INFO",
+    "name": "头部个数超限",
+    "status": "PASS",
+    "detail": "status=431 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-07@https-tls12",
+    "level": "INFO",
+    "name": "obs-fold",
+    "status": "PASS",
+    "detail": "status=400",
+    "evidence": ""
+  },
+  {
+    "id": "H-08@https-tls12",
+    "level": "INFO",
+    "name": "头部名大小写",
+    "status": "PASS",
+    "detail": "status=200 raw_body_tail=b'hello'",
+    "evidence": ""
+  },
+  {
+    "id": "H-11@https-tls12",
+    "level": "INFO",
+    "name": "chunked 解析",
+    "status": "PASS",
+    "detail": "status=200 body=b'hello'",
+    "evidence": ""
+  },
+  {
+    "id": "H-12@https-tls12",
+    "level": "INFO",
+    "name": "chunked trailer",
+    "status": "PASS",
+    "detail": "status=200 body=b'X-Sum=1'",
+    "evidence": ""
+  },
+  {
+    "id": "H-13@https-tls12",
+    "level": "INFO",
+    "name": "CL + TE 冲突",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "X-01@https-tls12",
+    "level": "INFO",
+    "name": "CL.TE",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "X-02@https-tls12",
+    "level": "INFO",
+    "name": "TE.CL",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-46@https-tls12",
+    "level": "INFO",
+    "name": "双 CL 不同值",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "X-03@https-tls12",
+    "level": "INFO",
+    "name": "双 CL 不同值",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "X-04@https-tls12",
+    "level": "INFO",
+    "name": "TE 冒号前空格",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "X-05@https-tls12",
+    "level": "INFO",
+    "name": "TE 混淆",
+    "status": "PASS",
+    "detail": "chunked, identity->400/closed=True; identity, chunked->400/closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "X-06@https-tls12",
+    "level": "INFO",
+    "name": "chunk size 畸形",
+    "status": "PASS",
+    "detail": "statuses=[400, 400, 400]",
+    "evidence": ""
+  },
+  {
+    "id": "X-07@https-tls12",
+    "level": "INFO",
+    "name": "头名含空格",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-65@https-tls12",
+    "level": "INFO",
+    "name": "TE 组合",
+    "status": "PASS",
+    "detail": "status=400",
+    "evidence": ""
+  },
+  {
+    "id": "H-16@https-tls12",
+    "level": "INFO",
+    "name": "204/304 无 body",
+    "status": "PASS",
+    "detail": "204: first=204 body=b'' next=200; 304: first=304 body=b'' next=200",
+    "evidence": ""
+  },
+  {
+    "id": "H-17@https-tls12",
+    "level": "INFO",
+    "name": "HEAD 无 body",
+    "status": "PASS",
+    "detail": "HEAD=200 cl=5 body=b'' next=200",
+    "evidence": ""
+  },
+  {
+    "id": "H-19@https-tls12",
+    "level": "INFO",
+    "name": "keep-alive 复用",
+    "status": "PASS",
+    "detail": "first=200 second=200 body2=b'one two three\\n'",
+    "evidence": ""
+  },
+  {
+    "id": "H-21@https-tls12",
+    "level": "INFO",
+    "name": "Connection: close",
+    "status": "PASS",
+    "detail": "status=200 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-22@https-tls12",
+    "level": "INFO",
+    "name": "HTTP/1.0 语义",
+    "status": "PASS",
+    "detail": "default=200/closed=True; keepalive=200/closed=False/next=200",
+    "evidence": ""
+  },
+  {
+    "id": "H-54@https-tls12",
+    "level": "INFO",
+    "name": "错误后必须关闭",
+    "status": "PASS",
+    "detail": "404: status=404 closed=True; 500: status=500 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-53@https-tls12",
+    "level": "INFO",
+    "name": "不读 body 时正确 drain",
+    "status": "PASS",
+    "detail": "first=200 second=200",
+    "evidence": ""
+  },
+  {
+    "id": "H-52@https-tls12",
+    "level": "INFO",
+    "name": "服务端收 FIN 后写完响应",
+    "status": "PASS",
+    "detail": "status=200 bytes=243 closed=False",
+    "evidence": ""
+  },
+  {
+    "id": "H-51@https-tls12",
+    "level": "INFO",
+    "name": "客户端半关闭",
+    "status": "PASS",
+    "detail": "status=200 body_len=11 body_complete=True closed=False",
+    "evidence": ""
+  },
+  {
+    "id": "H-62@https-tls12",
+    "level": "INFO",
+    "name": "pipeline 请求",
+    "status": "PASS",
+    "detail": "responses=[(200, 11), (200, 11), (200, 11)] closed=False",
+    "evidence": ""
+  },
+  {
+    "id": "H-69@https-tls12",
+    "level": "INFO",
+    "name": "响应头注入防护",
+    "status": "PASS",
+    "detail": "status=400 injected=False closed=True (clean 4xx/5xx or close required)",
+    "evidence": ""
+  },
+  {
+    "id": "X-10@https-tls12",
+    "level": "INFO",
+    "name": "CRLF 注入",
+    "status": "PASS",
+    "detail": "status=400 injected=False closed=True (clean 4xx/5xx or close required)",
+    "evidence": ""
+  },
+  {
+    "id": "X-11@https-tls12",
+    "level": "INFO",
+    "name": "响应体回显",
+    "status": "PASS",
+    "detail": "status=404 reflected=False",
+    "evidence": ""
+  },
+  {
+    "id": "X-12@https-tls12",
+    "level": "INFO",
+    "name": "400 后不复用",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-25@https-tls12",
+    "level": "INFO",
+    "name": "单段 Range",
+    "status": "PASS",
+    "detail": "status=206 expected=206 body_len=100",
+    "evidence": ""
+  },
+  {
+    "id": "H-26@https-tls12",
+    "level": "INFO",
+    "name": "开放区间 Range",
+    "status": "PASS",
+    "detail": "status=206 expected=206 body_len=1048476",
+    "evidence": ""
+  },
+  {
+    "id": "H-27@https-tls12",
+    "level": "INFO",
+    "name": "后缀 Range",
+    "status": "PASS",
+    "detail": "status=206 expected=206 body_len=100",
+    "evidence": ""
+  },
+  {
+    "id": "H-28@https-tls12",
+    "level": "INFO",
+    "name": "越界 Range",
+    "status": "PASS",
+    "detail": "status=416 expected=416 body_len=0",
+    "evidence": ""
+  },
+  {
+    "id": "H-29@https-tls12",
+    "level": "INFO",
+    "name": "多段 Range",
+    "status": "PASS",
+    "detail": "status=206 expected=206 body_len=255",
+    "evidence": ""
+  },
+  {
+    "id": "H-31@https-tls12",
+    "level": "INFO",
+    "name": "ETag / 304",
+    "status": "PASS",
+    "detail": "etag=\"11-c99dd888e3a59360\" status=304",
+    "evidence": ""
+  },
+  {
+    "id": "H-32@https-tls12",
+    "level": "INFO",
+    "name": "Last-Modified / If-Modified-Since",
+    "status": "PASS",
+    "detail": "last_modified=Tue, 14 Nov 2023 22:13:20 GMT status=304",
+    "evidence": ""
+  },
+  {
+    "id": "H-33@https-tls12",
+    "level": "INFO",
+    "name": "缓存头透传",
+    "status": "PASS",
+    "detail": "ServeContent ContentOptions.cache_control -> Cache-Control; Vary added on compression",
+    "evidence": ""
+  },
+  {
+    "id": "H-41@https-tls12",
+    "level": "INFO",
+    "name": "任意方法透传",
+    "status": "PASS",
+    "detail": "[('PUT', 200, b'PUT:'), ('PATCH', 200, b'PATCH:'), ('DELETE', 200, b'DELETE:'), ('OPTIONS', 200, b'OPTIONS:'), ('TRACE', 200, b'TRACE:')]",
+    "evidence": ""
+  },
+  {
+    "id": "W-24@https-tls12",
+    "level": "INFO",
+    "name": "握手响应头完整性",
+    "status": "PASS",
+    "detail": "status=101 accept=p/RqIRfXurLxeXQLRlYmb2SXPTA= expected=p/RqIRfXurLxeXQLRlYmb2SXPTA= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "evidence": ""
+  },
+  {
+    "id": "W-02@https-tls12",
+    "level": "INFO",
+    "name": "Accept 计算",
+    "status": "PASS",
+    "detail": "accept=p/RqIRfXurLxeXQLRlYmb2SXPTA= expected=p/RqIRfXurLxeXQLRlYmb2SXPTA=",
+    "evidence": ""
+  },
+  {
+    "id": "W-07@https-tls12",
+    "level": "INFO",
+    "name": "服务端发送不得掩码",
+    "status": "PASS",
+    "detail": "masked=False opcode=1 payload=b'hello'",
+    "evidence": ""
+  },
+  {
+    "id": "W-09@https-tls12",
+    "level": "INFO",
+    "name": "分片消息",
+    "status": "PASS",
+    "detail": "opcode=1 payload=b'hello' fin=True",
+    "evidence": ""
+  },
+  {
+    "id": "W-13@https-tls12",
+    "level": "INFO",
+    "name": "close 握手",
+    "status": "PASS",
+    "detail": "close_reply=True socket_closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "W-06@https-tls12",
+    "level": "INFO",
+    "name": "服务端收到未掩码帧",
+    "status": "PASS",
+    "detail": "opcode=8 payload=b'\\x03\\xea'",
+    "evidence": ""
+  },
+  {
+    "id": "W-16@https-tls12",
+    "level": "INFO",
+    "name": "text 帧 UTF-8",
+    "status": "PASS",
+    "detail": "opcode=8 payload=b'\\x03\\xef'",
+    "evidence": ""
+  },
+  {
+    "id": "W-30@https-tls12",
+    "level": "INFO",
+    "name": "长度溢出防护",
+    "status": "PASS",
+    "detail": "opcode=8 payload=b'\\x03\\xea'",
+    "evidence": ""
+  },
+  {
+    "id": "W-01@https-tls12",
+    "level": "INFO",
+    "name": "握手校验",
+    "status": "PASS",
+    "detail": "statuses={'missing-upgrade': 400, 'missing-connection': 400, 'bad-version': 400}",
+    "evidence": ""
+  },
+  {
+    "id": "W-25@https-tls12",
+    "level": "INFO",
+    "name": "Key 非法",
+    "status": "PASS",
+    "detail": "status=400",
+    "evidence": ""
+  },
+  {
+    "id": "W-05@https-tls12",
+    "level": "INFO",
+    "name": "客户端掩码",
+    "status": "PASS",
+    "detail": "fin_opcode=0x81 mask_bit=True payload=b'hello'",
+    "evidence": ""
+  },
+  {
+    "id": "H-09@https-tls12",
+    "level": "INFO",
+    "name": "状态行解析",
+    "status": "PASS",
+    "detail": "result={'status': '200', 'body_len': '2', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} err=''",
+    "evidence": ""
+  },
+  {
+    "id": "H-10@https-tls12",
+    "level": "INFO",
+    "name": "Content-Length 解析",
+    "status": "PASS",
+    "detail": "extra-bytes result={'status': '200', 'body_len': '5', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''}",
+    "evidence": ""
+  },
+  {
+    "id": "H-14@https-tls12",
+    "level": "INFO",
+    "name": "无 CL 无 TE 的响应",
+    "status": "PASS",
+    "detail": "result={'status': '200', 'body_len': '3', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''} err=''",
+    "evidence": ""
+  },
+  {
+    "id": "H-15@https-tls12",
+    "level": "INFO",
+    "name": "截断响应",
+    "status": "PASS",
+    "detail": "result={'error': '-71'} rc=2",
+    "evidence": ""
+  },
+  {
+    "id": "H-18@https-tls12",
+    "level": "INFO",
+    "name": "1xx 无 body",
+    "status": "PASS",
+    "detail": "result={'status': '200', 'body_len': '2', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''}",
+    "evidence": ""
+  },
+  {
+    "id": "H-16-client-204@https-tls12",
+    "level": "INFO",
+    "name": "204 无 body（客户端）",
+    "status": "PASS",
+    "detail": "result={'status': '204', 'body_len': '0', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': '', 'location': ''}",
+    "evidence": ""
+  },
+  {
+    "id": "H-17-client@https-tls12",
+    "level": "INFO",
+    "name": "HEAD 无 body（客户端）",
+    "status": "PASS",
+    "detail": "result={'status': '200', 'body_len': '0', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain', 'location': ''}",
+    "evidence": ""
+  },
+  {
+    "id": "H-42@https-tls12",
+    "level": "INFO",
+    "name": "重定向语义（客户端）",
+    "status": "PASS",
+    "detail": "303 POST->GET->status=200 body='GET:' redirects=1; 307 preserve->status=200 body='POST:abc' redirects=1; 308 preserve->status=200 body='POST:abc' redirects=1; 301 POST->GET->status=200 body='GET:' redirects=1; 302 POST->GET->status=200 body='GET:' redirects=1",
+    "evidence": ""
+  },
+  {
+    "id": "H-43@https-tls12",
+    "level": "INFO",
+    "name": "相对 Location",
+    "status": "PASS",
+    "detail": "relative={'status': '200', 'body_len': '11', 'redirects': '1', 'reused': '1', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''} loop={'error': '-40'}",
+    "evidence": ""
+  },
+  {
+    "id": "H-48@https-tls12",
+    "level": "INFO",
+    "name": "URL 解析",
+    "status": "PASS",
+    "detail": "target_seen='/request?x=1&y=2' expected='/request?x=1&y=2'",
+    "evidence": ""
+  },
+  {
+    "id": "H-23@https-tls12",
+    "level": "INFO",
+    "name": "idle 超时",
+    "status": "PASS",
+    "detail": "closed=True elapsed=0.300s",
+    "evidence": ""
+  },
+  {
+    "id": "H-06@https-tls12",
+    "level": "INFO",
+    "name": "慢速头部",
+    "status": "PASS",
+    "detail": "connection_closed_during_slow_head=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-57@https-tls12",
+    "level": "INFO",
+    "name": "Range 与 Encoding 冲突（HTTPS）",
+    "status": "PASS",
+    "detail": "status=200 content_encoding_gzip=True",
+    "evidence": ""
+  },
+  {
+    "id": "T-09",
+    "level": "P0",
+    "name": "版本矩阵",
+    "status": "PASS",
+    "detail": "tls13_handshake=True tls12_handshake=True tls13_p0_bad=[] tls12_hx_p0=42 tls12_p0_bad=[] tls12_diffs=[]",
     "evidence": ""
   },
   {
@@ -603,8 +1659,8 @@
     "id": "H-50",
     "level": "P1",
     "name": "IPv6 字面量 URL",
-    "status": "FAIL",
-    "detail": "result={'error': '-3008'} rc=2",
+    "status": "PASS",
+    "detail": "result={'status': '200', 'body_len': '11', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''} rc=0",
     "evidence": ""
   }
 ]

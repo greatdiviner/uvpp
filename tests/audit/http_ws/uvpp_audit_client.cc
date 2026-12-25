@@ -72,6 +72,31 @@ uvpp::Task<int> Run(std::vector<std::string> args, bool* ok, std::string* output
     co_return 2;
   }
 
+  if (HasArg(args, "--ws-send")) {
+    auto ws_created = uvpp::ws::Client::Create(loop);
+    if (!ws_created) {
+      *ok = false;
+      *output = "RESULT error=ws-client-" + std::to_string(ws_created.error()) + "\n";
+      co_return 1;
+    }
+    auto ws_client = std::move(*ws_created);
+    auto dialed = co_await ws_client->Dial(url);
+    if (!dialed) {
+      *ok = false;
+      *output = "RESULT error=ws-dial-" + std::to_string(dialed.error()) + "\n";
+      co_return 1;
+    }
+    auto sent = co_await (*dialed)->WriteMessage(uvpp::ws::Opcode::kText, "hello");
+    if (!sent) {
+      *ok = false;
+      *output = "RESULT error=ws-send-" + std::to_string(sent.error()) + "\n";
+      co_return 1;
+    }
+    *ok = true;
+    *output = "RESULT ws_sent=1\n";
+    co_return 0;
+  }
+
   uvpp::http::ClientOptions options;
   options.user_agent = "uvpp-audit-client/1.0";
   const std::string timeout = ArgValue(args, "--timeout-ms");

@@ -518,12 +518,15 @@ UVPP_TEST(http, chunk_extensions_and_trailers_are_tolerated) {
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return body.done.load() == 1; }, 5s));
   CHECK_EQ(body.error, 0);
   CHECK_EQ(body.text, std::string("hello"));
+  const std::string* trailer = connection->trailers().Get("X-Checksum");
+  CHECK_TRUE(trailer != nullptr);
+  CHECK_EQ(trailer != nullptr ? *trailer : std::string(), std::string("1234"));
 
   thread.Stop();
   thread.Join();
 }
 
-UVPP_TEST(http, chunked_wins_over_a_stray_content_length) {
+UVPP_TEST(http, content_length_plus_transfer_encoding_is_rejected) {
   LoopThread thread("uvpp.http.precedence");
   CHECK_EQ(thread.Start(), 0);
 
@@ -536,13 +539,7 @@ UVPP_TEST(http, chunked_wins_over_a_stray_content_length) {
   Outcome head;
   UVPP_GO(thread.loop(), ParseRequest(connection.get(), &head));
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return head.done.load() == 1; }, 5s));
-  CHECK_EQ(head.error, 0);
-
-  Outcome body;
-  UVPP_GO(thread.loop(), ReadWholeBody(connection.get(), &body));
-  CHECK_TRUE(uvpp_test::WaitFor([&]() { return body.done.load() == 1; }, 5s));
-  CHECK_EQ(body.error, 0);
-  CHECK_EQ(body.text, std::string("abc"));
+  CHECK_EQ(head.error, static_cast<int>(UV_EPROTO));
 
   thread.Stop();
   thread.Join();

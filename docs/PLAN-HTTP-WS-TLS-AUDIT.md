@@ -154,3 +154,22 @@
   6. 帧/握手已通过项：W-02/06/07/09/13/16/24/25/30；W-01 缺 Upgrade/Connection 时返回 404 而非 400。
 - 阻塞项：W-05（客户端掩码抓包驱动）、H-51（客户端半关闭驱动）、WSS 对等与 TLS 输出矩阵、S-05、Autobahn、浏览器、nginx/Apache/Go/Node 真机互操作、性能/长稳与 5 平台交叉验证。
 - 下一轮顺序：先修复 X 组与 P0 连接/头部解析硬红线并复跑本脚本；随后补 Response Range/ETag/304 能力与客户端 1xx/1xx 以上/trailer 支持；再补 W-05、H-51 客户端驱动和 WSS/TLS 双跑；最后接入外部互操作和 Autobahn。
+
+---
+
+## 11. 第二轮 P0 修复与复审记录（v5.5.0）
+
+- 修复提交范围（相对 `a318712` 的工作树）：
+  - `src/web/http.cc` / `include/uvpp/web/http.h`：CL+TE 共存一律拒绝；Transfer-Encoding 仅接受单个 `chunked`；1xx 按无 body 处理；chunk size 禁止前导空白；trailer 行 token/field-value 校验并暴露 `Connection::trailers()`；`WriteResponseHead` 按请求版本/Connection/4xx/5xx 强制 close 语义；新增 `IsValidHeaders()` 响应头预校验。
+  - `src/web/http_server.cc` / `include/uvpp/web/http_server.h`：Host 校验下移到服务端层（HTTP/1.1 恰好一个非空无逗号 Host，HTTP/1.0 至多一个），失败 400+close；WS 握手缺 Upgrade/Connection 时走 `ws::Accept` 返回 400；`RequestContext::trailers()`；响应头非法在 `Respond` 前拦截；连接收尾改为 `stream->Shutdown()` flush（修复 HTTPS 431 等尾部响应截断）；压缩路径跳过 206/Content-Range。
+  - `src/web/http_client.cc`：IPv6 字面量 URL 拨号剥离方括号（Host/Origin 保持 URL 形态）。
+  - `include/uvpp/web/http_content.h` / `src/web/http_content.cc`：新增 `http::ServeContent()`、`MakeETag()`、`FormatHttpDate()`、`ParseHttpDate()`；支持 ETag/If-None-Match 304、Last-Modified/If-Modified-Since 304、If-Range、单段/多段 Range 206、越界 416、压缩协商下忽略 Range 回 200、非 GET/HEAD 返回 405。
+  - 审计工具：`tests/audit/http_ws/uvpp_audit_client.cc` 增加 `--ws-send` 真实 `ws::Client` 发包；`tests/audit/http_ws/uvpp_audit_server.cc` 的 `/`、`/large` 改用 `ServeContent()`；`scripts/audit/http_ws/run_audit.py` 增加 H-51 半关闭、W-05 原始帧抓包、HTTPS/WSS 全量重放（TLS1.3 默认 + 强制 TLS1.2，通过 Python `minimum_version/maximum_version` 与客户端 `OPENSSL_CONF`）、S-03/S-14/T-07/T-09 门禁、`Cache-Control` 检查与 H-57 HTTPS 压缩冲突验证。
+  - 单测：更新 `tests/unit/web/test_http.cc`（CL+TE 拒绝、trailer 断言）、`tests/unit/web/test_http_server.cc`（连接复用与错误关闭语义）、新增 `tests/unit/web/test_http_content.cc`。
+- 复审结果（`python3 scripts/audit/http_ws/run_audit.py`，报告 `docs/audits/http-ws/2026-12-25/report.md`）：
+  - P0 已执行 60 项：PASS 60；P1 已执行 16 项：PASS 16；TLS 重放 INFO 行 132 项全部 PASS（连续三次运行稳定）。
+  - S-03 PASS：HTTPS H/X P0 42/42；S-14 PASS：明文/HTTPS 对比 65 项差异 0；T-07 PASS：W 组 ws/wss 11/11 一致；T-09 PASS：TLS1.3 与强制 TLS1.2 两套 H/X 矩阵均 42/42 PASS 且与明文差异 0；H-57 明文与 HTTPS 压缩冲突均 PASS。
+  - 仍未覆盖/阻塞的 P0：H-20（当前脚本未单独驱动）、S-05、R-01、IOP-01/06/08。
+- 后续顺序：S-05 → H-20 → R-01 慢读 RSS → nginx/浏览器/Autobahn 真机互操作 → P1 清单。
+
+- 版本：`include/uvpp/version.h` 升至 5.5.0；全量单测 903 项 0 失败（含新增 `test_http_content.cc` 3 项）。
