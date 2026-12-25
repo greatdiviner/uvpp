@@ -1,15 +1,16 @@
-# 项目目录结构重构规划（按模块划分目录）
+# 项目目录结构重构规划（按模块划分目录，无旧路径兼容）
 
 > 状态：**开发计划（待实施）**。基线：v4.19.1（公共头 142 个：根目录 126 个文件含
 > 根入口 `uvpp.h` / `version.h`、原有 `transport/` 14 个头与 `transfer/` 2 个头；
 > 另有 `detail/` 8 个内部头；`src/` 125 个文件；测试 104 个源文件、当前 **860 个用例**；
 > 示例 54 个）。
 >
-> 目标：在不改变 `uvpp::` 命名空间、公共符号、CMake 包接口与任何消费者源码的前提下，
-> 把当前平铺在 `include/uvpp/`、`src/`、`tests/`、`examples/` 下的文件按功能模块迁入
-> 独立子目录，旧 `include/uvpp/<name>.h` 全部保留为转发头；实现、测试、示例与构建清单
-> 同步归位，并用分层依赖检查、全量测试、安装 consumer、跨平台与裁剪矩阵验证无回归。
-> 建议排期 **v4.20.0–v4.24.0**（每阶段一个独立可回退提交）。
+> 目标：把当前平铺在 `include/uvpp/`、`src/`、`tests/`、`examples/` 下的文件按功能模块
+> 迁入独立子目录。**用户已确认旧 include 路径不需要兼容：不生成任何转发头，旧
+> `include/uvpp/<name>.h` 直接移动/删除，所有内部 include、测试、示例、consumer 同步改为
+> `<uvpp/<module>/<name>.h>`。** `uvpp::` 命名空间、符号语义与 CMake 选项不变；这是一次
+> 源码包含路径的破坏性变更（BREAKING），建议以 **v5.0.0** 发布并在 CHANGELOG 给出
+> 旧路径到新路径的映射说明，按 R0–R4 五个独立提交推进。
 
 ---
 
@@ -40,8 +41,9 @@ docs/                  设计与计划文档（保留不动）
    为基线，写的是 97 个头/709 用例；本次按当前 v4.19.1 文件清单重新盘点（含已存在的
    `include/uvpp/transport/` 与 `include/uvpp/transfer/`），以「功能模块」为一级目录，
    旧四分区计划作废并由本文件替代。
-5. **公共头路径已是事实 API**：`#include <uvpp/xxx.h>` 被示例、测试与下游消费者直接使用，
-   迁移必须保留兼容转发头，只改变物理位置和内部 include 路径。
+5. **不保留兼容转发头**：按用户决定，本次重构不维护旧路径别名；旧 `include/uvpp/*.h`
+   直接移入模块目录，仓库内所有 `#include <uvpp/xxx.h>` 与文档示例一次性改成新路径，
+   下游升级按 `docs/LAYOUT-MAP.md` 机械替换。
 
 ---
 
@@ -49,7 +51,7 @@ docs/                  设计与计划文档（保留不动）
 
 ```
 include/uvpp/
-  uvpp.h  version.h          # 根入口不动（伞头 / 版本头，稳定公开路径）
+  uvpp.h  version.h          # 根入口保留（伞头 / 版本头，稳定公开路径）
   core/                      # 基础运行时、协程、通用值类型（无上层依赖）
   platform/                  # OS / FS / DNS / 进程 / 网卡 / socket 选项 / URL
   transport/                 # Stream/Endpoint/TCP/UDP/Pipe/TLS/DTLS/QUIC/KCP 与统一传输管理
@@ -60,14 +62,14 @@ include/uvpp/
   resilience/                # FEC、探测、质量评估、限速、熔断、流量镜像
   observability/             # 日志、指标导出、追踪埋点
   rpc/                       # RPC 帧与调用封装
-  detail/                    # 现有内部头过渡区（后续按模块下沉，见 R4）
+  detail/                    # 现有内部头过渡区（迁移时按模块下沉，不再保留旧路径）
 src/
   core/ platform/ transport/ web/ p2p/ signaling/ pcdn/ resilience/ observability/ rpc/
 tests/
   support/                   # test_framework.h、chaos.h、test_main.cc 等公共夹具
   unit/<module>/             # 模块单元测试（沿用 tests/unit/transport/ 现有约定）
   integration/<area>/        # 跨模块端到端：http/ws/tls/p2p/pcdn/uvnp 等
-  package-consumer/          # 独立 find_package 消费者，位置不变
+  package-consumer/          # 独立 find_package 消费者，改为新 include 与 v5 请求
 examples/<module>/           # 按模块归位的 54 个示例
 benchmarks/ third_party/ docs/   # 位置不变
 cmake/
@@ -103,8 +105,8 @@ scripts/
   `sha1_internal.h`（core/hash 或 resilience，R0 定稿）、`signaling_internal.h`（signaling）；
 - `src/transport/*.cc` 现有文件归入模块后继续保持 `src/transport/`；`src/transfer/*.cc`
   归入 `src/pcdn/transfer/`；
-- 公共头 `detail/` 的 8 个头按引用方归属下沉为 `include/uvpp/<module>/detail/`，旧路径
-  `<uvpp/detail/...>` 生成兼容转发头。
+- 公共头 `detail/` 的 8 个头按引用方归属下沉为 `include/uvpp/<module>/detail/`，直接删除
+  旧 `<uvpp/detail/...>` 路径，不留转发。
 
 > 归属以 R0 依赖审计结果最终冻结；本表已覆盖 100% 现有非 detail 公共头（140 个模块头 +
 > 2 个根入口 = 142 个），若审计发现跨模块强耦合，只能在不破坏模块边界的前提下拆分头文件，
@@ -132,6 +134,7 @@ pcdn            -> core, platform, transport, p2p, signaling（按需）
 禁止：
 
 - 低层 include 高层（例如 `core` 出现 `<uvpp/transport/...>`）；
+- 任意模块出现旧根路径 `<uvpp/xxx.h>`（根入口 `uvpp.h` / `version.h` 除外）；
 - `web`、`resilience`、`rpc` 反向依赖 `p2p/signaling/pcdn`；
 - 任意模块包含另一模块的 `detail/`（同模块内部例外）；
 - 通过全局 `include_directories()` 掩盖依赖，所有模块 include 必须 `#include <uvpp/<module>/...>`。
@@ -139,83 +142,91 @@ pcdn            -> core, platform, transport, p2p, signaling（按需）
 落实：
 
 1. `scripts/ci/check_layers.py` 读取上述模块表，扫描 `include/`、`src/`、`tests/`、`examples/`
-   的 uvpp include，发现违规即 CI 失败；`--report` 模式供 R0 盘点当前违规清单。
+   的 uvpp include，发现跨层违规或旧根路径引用即 CI 失败；`--report` 模式供 R0 盘点现状。
 2. 公共头自包含检查：每个 `include/uvpp/<module>/*.h` 单独 `-fsyntax-only`，且只依赖其允许层。
-3. 兼容转发头检查：每个旧 `include/uvpp/<name>.h` 必须只包含一行
-   `#include <uvpp/<module>/<name>.h>`，可独立编译；禁止在转发头写实现或额外声明。
+3. 旧路径清零检查：`include/uvpp/` 根目录只允许 `uvpp.h`、`version.h` 与模块子目录；
+   源码树、测试、示例均不得出现 `<uvpp/<旧平铺名>.h>`。
 4. CMake 按 `cmake/modules/<module>.cmake` 维护源清单与模块特性宏；最终仍聚合成单一
-   `uvpp` 库与 `uvpp::uvpp` 导出目标（不在本轮拆成多个公开库，避免 ABI 与链接顺序风险）。
+   `uvpp` 库与 `uvpp::uvpp` 导出目标（不在本轮拆成多个公开库，避免链接顺序风险）；安装
+   规则只安装新模块目录与根入口，不安装任何旧路径占位文件。
 
 ---
 
-## 4. 分阶段实施计划（v4.20.0–v4.24.0）
+## 4. 分阶段实施计划（v5.0.0 破坏性重构，五阶段提交）
 
-### R0 / v4.20.0 — 清单、映射与守护基线（不改文件位置）
+### R0 — 清单、映射与守护基线（不改文件位置）
 
-- 产出 `docs/LAYOUT-MAP.md`：140 个模块头 + 2 个根入口 -> 模块目录、每个 `src/*.cc`
-  归属、测试/示例归属表；记录当前 142 个公共头（另 8 个 `detail/` 内部头）、125 源、
-  104 测试源、54 示例、860 用例基线。
+- 产出 `docs/LAYOUT-MAP.md`：140 个模块头 + 2 个根入口 -> 模块目录（同时作为下游升级的
+  旧->新 include 对照表）、每个 `src/*.cc` 归属、测试/示例归属表；记录当前 142 个公共头
+  （另 8 个 `detail/` 内部头）、125 源、104 测试源、54 示例、860 用例基线。
 - 新增 `scripts/ci/check_layers.py`（先 `--report` 输出当前跨层 include 与循环依赖，不阻断）。
 - 采集基线：共享库导出符号排序快照、安装清单、package-consumer 输出、默认构型测试结果。
 - 验证守护规则可执行：人为在临时副本中加一条 `core -> transport` include，报告能命中。
 
-### R1 / v4.21.0 — 叶子模块迁移：core / platform / observability / rpc
+### R1 — 叶子模块直接迁移：core / platform / observability / rpc
 
-- 先迁依赖最少的四组：`include/uvpp/{core,platform,observability,rpc}/` 与对应
-  `src/` 目录；对应的旧路径公共头逐个生成一行转发头（含 `detail/` 已下沉项）。
-- 更新 `uvpp.h` 伞头为模块新路径；更新库内 include 为 `<uvpp/<module>/...>`；`detail/`
-  中归属明确的头下沉并保留旧路径转发。
-- `cmake/modules/` 建立四模块源列表并接入 `uvpp` 目标；现有开关与 `UVPP_API` 不变。
-- **验收**：全量 `uvpp_tests` 860 通过；旧 include 路径/新 include 路径各写临时编译用例通过；
-  导出符号 diff 与 R0 一致（0 删除）；`check_layers.py` 对已迁移模块零违规。
+- 直接移动 `include/uvpp/*.h` 中属于四模块的头到 `include/uvpp/{core,platform,observability,rpc}/`
+  与对应 `src/` 目录；**不生成转发头**，旧根路径文件在移动后消失。
+- 同步改写 `uvpp.h` 伞头、库内 include、`detail/` 归属头为 `<uvpp/<module>/...>`；`detail/`
+  四个模块相关头下沉到 `<module>/detail/` 并直接改调用方。
+- `cmake/modules/` 建立四模块源列表并接入 `uvpp` 目标；CMake 选项与 `UVPP_API` 不变。
+- **验收**：全量 `uvpp_tests` 860 通过；所有测试/示例/consumer 使用新路径编译通过；
+  `check_layers.py` 对已迁移模块零违规；导出符号 diff 与 R0 一致（0 删除）。
 
-### R2 / v4.22.0 — 传输与协议模块：transport / web / resilience
+### R2 — 传输与协议模块：transport / web / resilience
 
-- 迁 `include/uvpp/{transport,web,resilience}/` 与 `src/` 同名目录；`filter_internal.h`
-  归 `web`，`sha1_internal.h` 归 `core`（R0 定稿）。
-- 迁既有 `src/transport/*.cc` 到新路径/规范命名，保持文件名可对应头；更新 `transport`
-  路由/迁移相关 include。
-- 归位相关测试到 `tests/unit/{transport,web,resilience}/`（不改变任何断言）。
+- 直接迁移 `include/uvpp/{transport,web,resilience}/` 与 `src/` 同名目录；`filter_internal.h`
+  归 `web`，`sha1_internal.h` 归 `core`（R0 定稿）；既有 `include/uvpp/transport/` 路径保留
+  在原模块目录但统一命名规范。
+- 同步改写全部内部 include 与调用方路径；不留任何旧根路径头。
+- 归位相关测试到 `tests/unit/{transport,web,resilience}/`（不改变断言逻辑）。
 - **验收**：默认构型 + TLS/Zlib/QUIC 可选构型（若环境具备）编译测试通过；分层检查强制
-  阻断；安装头路径与转发头完整；`package-consumer` 通过。
+  阻断；安装头只含新路径；`package-consumer` 改新 include 后通过。
 
-### R3 / v4.23.0 — P2P / 信令 / PCDN 模块
+### R3 — P2P / 信令 / PCDN 模块
 
-- 迁 `include/uvpp/{p2p,signaling,pcdn}/` 与 `src/`；`src/transfer/` 归 `src/pcdn/transfer/`；
-  `p2p_metrics.h`/`p2p_scenario_metrics.h` 保留在 `p2p/`（避免 observability 反向依赖业务）。
+- 直接迁移 `include/uvpp/{p2p,signaling,pcdn}/` 与 `src/`；`src/transfer/` 归 `src/pcdn/transfer/`，
+  `include/uvpp/transfer/*.h` 迁至 `pcdn/transfer/` 并删除旧目录；`p2p_metrics.h` /
+  `p2p_scenario_metrics.h` 保留在 `p2p/`（避免 observability 反向依赖业务）。
 - 更新 P2P/信令/PCDN 相关内部 include 与 CMake 源清单；`docs/uvnp_v2.proto` 与
   `PROTOBUF.md` 仅更新注释路径引用，不改线格式。
 - 归位对应测试与示例；`tests/unit/transport/` 中跨模块用例移到 `tests/integration/`。
 - **验收**：KCP/UVNP/P2P/PCDN/信令相关全量测试通过（当前 860 + 既有专项）；四平台交叉
-  编译源文件清单更新后仍通过可编译子集；package-consumer 通过。
+  编译源文件清单更新后仍通过可编译子集；`package-consumer` 通过。
 
-### R4 / v4.24.0 — 测试、示例、脚本与文档收尾 + 全量矩阵
+### R4 — 测试、示例、脚本、文档与破坏性发布收尾
 
 - `tests/test_*.cc` 按模块迁入 `tests/unit/<module>/`，跨模块放 `tests/integration/`；
   公共夹具移到 `tests/support/`；`test_main.cc` 与 CMake 测试注册路径同步。
 - 54 个示例按模块迁入 `examples/<module>/`；更新 `CMakePresets.json`、CI workflow、
   `README.md` 目录树/公共头列表、`docs/DESIGN.md` 与 `THIRD_PARTY_NOTICES.md`。
-- 清理 `include/uvpp/` 根目录除 `uvpp.h`/`version.h` 外的平铺头（仅剩 124 个转发头）；
-  `detail/` 旧路径同样只留转发；`include/uvpp/transfer/` 迁入 `pcdn/transfer/` 后旧路径保留
-  转发头；不再保留空目录。
+- `include/uvpp/` 根目录只保留 `uvpp.h` 与 `version.h`（及其它模块目录），`detail/` 迁移
+  完成后目录删除；不保留空目录或旧路径占位文件。
+- 破坏性发布：`include/uvpp/version.h` 升主版本（建议 `5.0.0`），`tests/package-consumer`
+  改为 `find_package(uvpp 5.0 REQUIRED)` 与新 include 路径，CHANGELOG 标 **BREAKING** 并
+  链接 `docs/LAYOUT-MAP.md` 的旧->新 include 替换表；是否同步 SONAME 到 `.so.5` 在 R0
+  按导出符号/二进制兼容策略确认（源码路径已破坏，默认随主版本同步）。
 - 全量矩阵：Linux GCC 默认/shared/static、ASan/UBSan 可选、Windows MSVC、macOS arm64、
-  Android arm64、iOS 可编译子集、package-consumer、旧/新 include 兼容、分层检查。
+  Android arm64、iOS 可编译子集、package-consumer、旧路径清零检查、分层检查。
 - **验收**：860 用例全绿（或只增不减）；54 示例构建 exit 0；`nm -D` 导出符号无删除；
-  `find_package(uvpp 4.0)` consumer 不改源码通过；文档目录树与真实树一致。
+  `find_package(uvpp 5.0)` consumer 通过；安装树与 `docs/LAYOUT-MAP.md` 一致；文档目录树
+  与真实树一致。
 
 ---
 
-## 5. 兼容与回退策略
+## 5. 破坏性变更声明与回退策略
 
-1. **旧路径转发头永久保留在 4.x**：`include/uvpp/<name>.h` -> `#include <uvpp/<module>/<name>.h>`；
-   安装包同时安装新路径与转发头。是否在 v5 移除转发头须单独立项，不在本计划内。
-2. **公共 API / ABI 不变**：不重命名命名空间、类、枚举、错误码、宏或 CMake 选项；
-   `uvpp::uvpp` 目标、`UVPP_API`、`libuvpp.so.4` SONAME 不变。
+1. **不支持旧 include 路径**：不生成 `include/uvpp/<name>.h` 转发头；旧路径直接迁移为
+   `include/uvpp/<module>/<name>.h`，仓库内所有 include 同步修改。下游升级只需按
+   `docs/LAYOUT-MAP.md` 机械替换 include 路径；`#include <uvpp/uvpp.h>` 保持可用。
+2. **源码破坏 / 行为语义不变**：不重命名 `uvpp::` 命名空间、类、枚举、错误码、宏或 CMake
+   选项；CMake 选项名称/默认值不变。因 include 路径属于公开接口，按 SemVer 升主版本
+   （计划 `v5.0.0`）并在 CHANGELOG 标 BREAKING。
 3. **CMake 选项保持别名**：`UVPP_HTTP`、`UVPP_KCP`、`UVPP_QUIC`、`UVPP_TLS`、`UVPP_FEC`、
    `UVPP_DNS`、`UVPP_FS`、`UVPP_PCDN`、`UVPP_TRANSFER_RANGE`、`UVPP_P2P_*` 等全部保留原
    名称/默认值；`cmake/modules/*.cmake` 只重构其实现来源与文件清单。
-4. **逐阶段独立提交可回退**：R1/R2/R3 文件迁移与转发头在同一提交内配对，回退单提交即恢复
-   上一布局；不把跨阶段改动混在一个提交里。
+4. **逐阶段独立提交可回退**：R1/R2/R3 的移动与全仓 include 改写放在同一提交内，保证每个
+   提交都能独立配置/编译/测试；回退单提交即恢复上一布局（无转发头残留问题）。
 5. **不做的范围**：不拆多个公开动态库、不改 namespace、不移动 `third_party/`、不修改协议
    线格式或磁盘格式、不动 `version.h` 版本唯一来源方案。
 
@@ -225,34 +236,38 @@ pcdn            -> core, platform, transport, p2p, signaling（按需）
 
 | 检查 | 命令/方式 | 通过标准 |
 | --- | --- | --- |
-| 分层依赖 | `python3 scripts/ci/check_layers.py` | 0 违规，R1 起阻断 CI |
+| 分层依赖与旧路径清零 | `python3 scripts/ci/check_layers.py` | 0 违规，0 旧根路径 include |
 | 头文件自包含 | 遍历 `include/uvpp/**/*.h` 单独 `-fsyntax-only` | 全部通过 |
-| 转发头兼容 | 编译仅 `#include <uvpp/<old>.h>` 的临时 TU | 全部可编译，包含同一类型 |
+| 安装树路径 | 检查 `include/uvpp/` 目录列表 | 只有根入口 + 十个模块目录，无旧平铺头 |
 | 全量单测 | `cmake --build build --target uvpp_tests -j2 && ./build/uvpp_tests` | **860 tests, 0 failed** |
-| 安装与 consumer | `cmake --install ...` + `tests/package-consumer` | `find_package(uvpp 4.0)` 通过且版本一致 |
+| 安装与 consumer | `cmake --install ...` + `tests/package-consumer` | `find_package(uvpp 5.0)` 通过且版本一致 |
 | 符号基线 | `nm -D --defined-only libuvpp.so | sort` 对比 R0 | 无意外删除 |
-| 示例 | `cmake --build build --target uvpp_examples`（按实际目标名） | 54 示例编译/入口 exit 0 |
+| 示例 | 构建全部示例目标 | 54 示例编译/入口 exit 0 |
 | 跨平台 | Windows x86_64 / Linux aarch64 / macOS arm64 / Android arm64 / iOS 可编子集 | 编译通过，按平台能力说明结果 |
 
 ---
 
 ## 7. 风险与缓解
 
-- **消费者破坏**：全部旧路径保留转发头，并加独立编译用例；R1 起每阶段跑 package-consumer。
+- **消费者源码破坏**：明确 BREAKING + `docs/LAYOUT-MAP.md` 旧->新 include 对照表；仓库内
+  examples/tests/package-consumer 在每阶段同提交更新；`uvpp/uvpp.h` 伞头保持稳定路径。
 - **循环依赖暴露**：R0 先用 `check_layers.py --report` 看清现状，必要时允许在 `transport`
   内做内部拆分而不是让 `core` 反向依赖；映射表冻结后再迁移。
+- **大规模 include 改写遗漏**：用脚本按 R0 映射表批量替换并在每阶段编译全量目标；CI 的
+  "旧路径清零"检查作为机械防线，禁止人工猜改。
 - **CMake 源列表遗漏/重名**：每阶段用 `cmake --build` 全量链接 + 安装清单检查；`src/` 与
   `include/` 同名对应，内部头放 `detail/` 不进公共清单。
 - **长时间重构与功能开发冲突**：每阶段独立提交且构建全绿后推送；新功能在 R0 冻结后直接
   按新目录落位，不再往根目录加平铺文件。
-- **回退**：任一阶段回归通过 `git revert <阶段提交>` 即可恢复，无需数据迁移。
+- **回退**：任一阶段回归通过 `git revert <阶段提交>` 即可恢复，无数据或文件格式迁移。
 
 ---
 
 ## 8. 给实现 Agent 的一句话计划
 
 > 按 `core/platform/transport/web/p2p/signaling/pcdn/resilience/observability/rpc` 十个模块，
-> 先把 142 个公共头（140 模块头 + 2 根入口）、125 个源文件、测试与示例的映射冻结在 `docs/LAYOUT-MAP.md` 并用
-> `check_layers.py` 守住依赖方向，再分批迁移文件、为所有旧 `include/uvpp/<name>.h` 保留
-> 一行转发头、同步 `cmake/modules/*.cmake`，每阶段用 860 用例、符号基线、安装 consumer 与
-> 跨平台矩阵验证，API/ABI/协议线格式一律不变。
+> 先把 142 个公共头（140 模块头 + 2 根入口）、125 个源文件、测试与示例的映射冻结在
+> `docs/LAYOUT-MAP.md` 并用 `check_layers.py` 守住依赖方向，再分批**直接移动**旧头与实现并
+> 全仓改写 include 到 `<uvpp/<module>/...>`，不生成任何兼容转发头、不保留旧根路径头，
+> 同步 `cmake/modules/*.cmake`，每阶段用 860 用例、符号基线、安装 consumer、旧路径清零
+> 检查与跨平台矩阵验证，作为 `v5.0.0` 破坏性变更记录 BREAKING。
