@@ -4,7 +4,7 @@
 
 - libuv 版本：**v1.53.0**（CMake 默认值，可通过 `UVPP_LIBUV_TAG` 改）；**最低 1.41.0**，低版本在 configure 阶段直接失败，`src/version.cc` 的 `static_assert` 再兜一层
 - 语言 / 编译器下限：**C++23**，GCC ≥ 11、Clang ≥ 16、MSVC ≥ 19.35（VS 2022 17.5）；低于门槛时 configure 直接给出人话报错。无第三方依赖（除 libuv 本身）；库目标默认以 `-fno-exceptions` / `/EHs-c-` 编译
-- 已实测（v4.08）：Linux x86_64 / GCC 11.4 —— 默认构型 **820 单测全绿**、插件全开构型 **835 单测全绿**；`UVPP_P2P_NEGOTIATION=OFF` 裁剪构型 **765 单测全绿**；`UVPP_KCP_FEC=OFF` 构型 **820 单测全绿**；无 TLS/OpenSSL 构型 **739 单测全绿**；v4.08 新增/修改的 `p2p_crypto.cc`/`p2p_signaling_wire.cc`/`p2p_kcp.cc`/`kcp_stream.cc` 与三个新测试共 21 个对象在 Windows x64（Zig）、macOS arm64（Zig）、Android arm64（NDK）目标对象编译通过；不涉及旧版独立完成的 shared+static 安装与 `find_package(uvpp)` consumer 验证
+- 已实测（v4.09）：Linux x86_64 / GCC 11.4 —— 默认构型 **829 单测全绿**（新增 `test_p2p_transport` 9 项）；v4.09 新增/修改对象在 Windows x64（Zig）、macOS arm64（Zig）、Android arm64（NDK）目标对象编译通过；其余裁剪/插件构型沿用 v4.08 基线（默认构型本身为 `UVPP_QUIC=OFF`/`UVPP_P2P_QUIC=OFF`）；不涉及旧版独立完成的 shared+static 安装与 `find_package(uvpp)` consumer 验证
 - 已具备构建支持：macOS arm64、Linux x86_64、Android arm64-v8a、iOS arm64（交叉编译默认关测试，需对应 SDK/NDK 实机验证）
 
 ## 错误处理：只有错误码
@@ -149,6 +149,7 @@ auto session = co_await (*client)->Dial("example.com", 9000);   // tcp::Session 
 | **`P2pNegotiation*` / `SignalingTransportDialer`**（`uvpp/p2p_negotiate.h`、`uvpp/signaling_transport.h`，v4.06） | 传输无关（信令竞速适配 QUIC/TCP+TLS） | **统一 P2P 打洞协商控制面**：UVNP 固定 20B 信封 + TLV（`Offer/Answer/Candidate/Select/Commit/Abort`）、canonical transcript、固定上限与未知 critical 拒绝/可选透传；能力交集（不信任对端自报 modes）、整数权重评分 + tie-break 确定性选型（公网 TCP/TLS 直连 → QUIC → KCP → KCP+FEC，明文 fail closed）；协商状态机（重复/乱序/nonce/超时/abort/cancel）；信令通道固定 QUIC 密文 + TCP/TLS 密文并发 Happy Eyeballs 竞速，先安全握手者留用、败者取消，安全失败不换传输绕过，全失败指数退避+jitter，胜出类型 TTL 缓存为下次粘性首选，`SignalingKeepalive` 计量 QUIC idle/TCP ping-pong | 协程内，loop 线程 |
 | **`UdpMainSocket` / `PathProbe` / `PathSet` / `EncodeUvnpProbe`**（`uvpp/p2p_udp.h`、`uvpp/p2p_path.h`、`uvpp/p2p_wire.h`，v4.07） | UDP 单主套接字 + 回调 sink（QUIC/KCP/STUN/Binder/Probe 共用） | **PCDN-P2P 数据面基础**：单 UDP socket 固定端口/冲突轮换/不 connect、STUN 原生透传与严格收包顺序、全局+每源令牌桶前置限流；20B UVNP 头 v1/v2 分派；固定 Binder/Probe（含 `k_path` MAC 与防放大）、内置 proto3 wire（无 libprotobuf）编码 v2 协商消息；候选 pair 并发打洞探测、PMTU 阶梯、PathSet 排名与失败冷却 | loop 线程 |
 | **`P2pCrypto` / `P2pSignalingWire` / `P2pKcpHub`**（`uvpp/p2p_crypto.h`、`uvpp/p2p_signaling_wire.h`、`uvpp/p2p_kcp.h`，v4.08） | OpenSSL Crypto（X25519/HKDF/AES-GCM）+ 主 UDP socket 回调 | **统一 P2P 安全与 KCP 数据面**：X25519+HKDF-SHA256 密钥调度（transcript/confirm/path/cookie/migrate/双向 KCP 密钥）、AES-256-GCM `KcpAuthProvider`、`k_path` HMAC；Protobuf 信令消息与 ≤4096B 自动分片/有界重组（单消息 ≤1MiB、最多 256 片、64 pending）；`P2pKcpHub` 把 KCP 会话挂到 `UdpMainSocket` 的 `TYPE_KCP_PAYLOAD` sink/发包回调，支持 commit conv/tag/token、registry 激活、AEAD 密文/PlainTag/旧 raw 兼容与认证迁移；可选 KCP 内置 XOR-FEC（`UVPP_KCP_FEC`，运行时可关，分片先 AES-GCM 再 FEC） | loop 线程 |
+| **`P2pDataTransport` / `P2pAdaptiveModeController` / `P2pModeCoordinator`**（`uvpp/p2p_transport.h`，v4.09） | 主 UDP socket 回调（KCP/QUIC 共用） | **三模式数据面与自适应切换**：`P2pDataTransport` 抽象；`P2pKcpDataTransport` 映射 KCP 密文 / KCP 密文+FEC（FEC 为 KCP 内置可选层）；`P2pQuicBackend` 回调式后端 + `P2pQuicDataTransport` 把 QUIC 原始数据报封装为 `TYPE_QUIC_PAYLOAD` 走同一主 UDP socket（仅 TLS1.3 原生或叠加业务 AEAD，CID/SCID/reset token，迁移失败自动回滚）；四档链路质量 + 滞回状态机（5s 最小驻留、KCP 10s 优质回 QUIC、FEC 10s<12% 先降 KCP）；offerer 单方 `mode_switch` 协调（22B 固定载荷走信令 kind 8/9，epoch 防重放、拒绝/确认/回滚）；可选打洞前公网 TCP/TLS 快速路径，失败回落打洞 | loop 线程 |
 | **`quic::Client` / `quic::Server` / `quic::Session`**（`-DUVPP_QUIC=ON`，默认关，需 msquic） | msquic（`libmsquic`，`-DUVPP_MSQUIC_ROOT=<prefix>`） | **QUIC 传输**：`Session` 实现 `Stream`（一条双向流 = 一个会话），形状对齐 `tcp::`；`Shutdown()` 是 FIN，`Close()` 在对端已 FIN 时优雅发 FIN/否则 RESET，客户端关闭会关连接；证书/私钥走文件、ALPN 两端匹配、`verify_peer` 可校验证书；`Options::allow_plaintext` 仅基准用且需两端同时开启；回调经 `LoopGate` 回到 loop 线程，loop 先销毁也不 UAF | 协程内，loop 线程（msquic 回调跨线程 `Post`） |
 | `ConnectTo` / `WriteTo` / `ReadFrom` / `ConnectPipe` / `Lookup` | `uv_connect` / `uv_write` / `uv_read` / `getaddrinfo` | **`co_await` 版 I/O**，失败以 `int` 错误码返回，不用异常 | 协程内，loop 线程 |
 
@@ -970,6 +971,36 @@ if (transport) {
 PlainTag+raw legacy、FEC 端到端与 Open 校验、Hub 认证迁移重定向 ACK、FEC 丢片恢复/篡改在 AEAD
 被拒/重放/跨端点隔离）。
 
+### 数据面抽象、三模式自适应切换与 QUIC 单 socket 适配器（v4.09）
+
+v4.09 把「已协商的模式」接到可运行的数据面：KCP、KCP+FEC 与 QUIC 共享一个主 UDP socket 的
+NAT 映射，并用带滞回的状态机在 QUIC 密文 / KCP 密文 / KCP 密文+FEC 间切换。
+
+- **统一数据面**（`uvpp/p2p_transport.h`）：`P2pDataTransport` 暴露 `mode/security/peer_endpoint/
+  stream/WriteQueueSize/stats/SetLinkMetrics/Migrate/Abort`；`P2pKcpDataTransport::Open/Wrap`
+  映射 `kAead → kKcpCipher`、FEC 开启 → `kKcpCipherFec`；`kPlainTag` 只接受显式
+  `payload_auth=false + kcp_plain_auto_migrate=true`，其余非法组合 fail closed。
+- **QUIC 回调式后端**：`P2pQuicDataTransport::Create(loop, UdpMainSocket, options, backend)`
+  安装 `TYPE_QUIC_PAYLOAD` sink：先 `ParseUvnpHeader` 校验 v2/type/session_id/长度，再剥离 20B
+  头把 body 交给 `backend->FeedDatagram`；`P2pQuicBackendContext::send` 把后端原始数据报经
+  `SendPrivate(kQuicPayload)` 发出。仅允许 `kTransportNative` 与 `kAead`；自动生成 8B CID/SCID 与
+  16B reset token；`Connect()` 校验 `tls13_verified`；`Migrate()` 使用后端 PATH_CHALLENGE 语义，
+  失败时调用 `Rollback()` 保留旧路径。msquic 无外部 socket 注入，因此默认共用主 socket，
+  `UVPP_P2P_QUIC_DEDICATED_SOCKET` 仅作显式 opt-in（默认 OFF，绝不静默开双端口）。
+- **自适应切换**：`P2pAdaptiveModeController` 依据 `P2pLinkMetrics` 分四档（loss<3% 且 jitter<30ms
+  优质；3–8% 或 30–80ms 中等；≥8% 或 ≥80ms 弱网；≥20% 恶劣）；默认 QUIC 起步，弱网切 KCP 密文、
+  恶劣切 KCP+FEC（无 FEC 退 KCP）；KCP 持续 10s 优质才回 QUIC；KCP+FEC 先需 loss 连续 10s <12%
+  降档 KCP，再满足 10s 优质回 QUIC；任何切换最小驻留 5s；目标不在能力交集时跳过。
+- **`mode_switch` 协调**：`P2pModeCoordinator` 仅 offerer 发起，22B 固定二进制 `P2pModeSwitchMessage`
+  通过信令 `kind=8/9` 的 `payload` 承载；answerer 校验能力/epoch/pending，重复请求幂等、过期/忙/
+  不支持拒绝并带错误码；offerer 收到拒绝清空 pending，确认后 `ConfirmActive`，失败 `Rollback` 恢复旧模式。
+- **打洞前 TCP/TLS 快速路径**：`TryP2pDirectTcp` 仅在显式开启偏好、对端 `kDirectPublic`、能力交集
+  含 TCP 位且密文条件下拨号；任何失败返回 `kFailed` 由调用方进入打洞流程，TCP 不作为打洞后的回退。
+
+测试：`test_p2p_transport` 9 项（阈值/滞回/能力交集、22B 载荷 fail closed、协调器 ACK/确认/回滚/
+拒绝、KCP 适配器、QUIC 单 socket 收发/连接/迁移回滚、单 socket 同时分派 QUIC/KCP、TCP 直连回退、
+FEC 切换与回滚）。
+
 ## 线程模型与关闭
 
 一个 `KcpStream`/`KcpListener` 归属一个 loop：`Send` 走 ARQ 队列、`Tick` 是 loop 上的 `Timer`（间隔 = `interval_ms`，最小 10ms）。`Shutdown()` 先 `Drain(0)` 把队列写完，再发 FIN，然后等对端的 FIN 变成 `UV_EOF`。`Close()` 不会丢你已经写进去的字节：队列非空时它进入**有界 linger**（读者拿 `UV_EOF`、写者 `UV_EPIPE`、tick 继续推 ARQ，`Waitsnd() == 0` 之后发 FIN 并重发 3 次才拆 socket），上限由 `SetLingerTimeout()`（默认 5s）封死；队列为空则立即关闭。硬关是 `Abort()`（listener 关停与超时路径用它）。空闲回收用 `SetIdleTimeout()`，默认关。
@@ -1724,7 +1755,7 @@ cmake -S . -B build -DUVPP_BUILD_SHARED=ON
 
 ```
 include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h / dns.h，拨号见 dialer.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h，多 loop 见 loop_pool.h，日志见 log.h / log_mmap.h，指标见 metrics.h，接口枚举见 interface.h，主机事实见 os.h，随机数见 random.h，子进程见 process.h，socket 选项见 socket_options.h，分帧见 codec.h，内存传输见 mock_stream.h，过滤器见 filter.h，前向纠错见 fec.h，HTTP 与 WebSocket 见 http.h / websocket.h，高层见 http_client.h / http_server.h / ws_client.h / url.h，内容编码见 compress.h，信令见 signaling*.h（含 signaling_router.h），限速与优先级见 throttle.h，缓存见 cache.h（`Lru`/`Fifo`/`Lfu`/`Slru` + 可选 `WTinyLfu`/`Arc`），热度统计见 heat.h，分片缓存与预读见 piece.h，块存储见 block.h，取片调度见 pcdn_scheduler.h，资源水位见 resource.h，CDN 出片服务见 pcdn_server.h，P2P 多流复用见 p2p_mux.h，任务编排与进度上报见 deploy_task.h，熔断见 circuit_breaker.h，STUN 完整性与主备重传见 stun.h，TURN 客户端见 turn.h（控制面/数据面统一分派 + `SendNow` 同步数据面；中继数据面、ICE-Lite、`Restart()`、每对失败预算与检查限速见 ice.h），摘要与两级校验见 hash.h，KCP 会话与迁移见 kcp_conv.h / kcp_migration.h，QUIC 见 quic.h（封装 msquic，`-DUVPP_QUIC=ON` 默认关），拨测见 probe.h，路由与状态见 transport_router.h / connection_state.h / metric_sink.h / bandwidth_estimator.h，部署与弱网联调见 docs/DEPLOYMENT.md）
-docs/             DEPLOYMENT.md（部署与 netem 联调手册）、DESIGN.md（设计说明）、PLAN-SIGNALING.md（信令与 P2P 排期）、PLAN-PCDN.md（PCDN 部署分发与拨测评估排期）、PLAN-HARDENING.md（21 条加固清单的逐条判定与 v3.53–v3.60 排期）、PLAN-UNIFIED-TRANSPORT.md（统一异步传输底座：三类场景 P0/P1/P2 能力差距与 v3.66–v3.77 排期）、PLAN-PROJECT-LAYOUT.md（core/transport/platform/plugins 目录重构与 v3.78–v3.82 排期）、PLAN-METADATA-STORE.md（元数据存储抽象 + 可选 Memory/SQLite/SQLCipher 插件与 v3.83–v3.86 排期）、PLAN-DEPENDENCY-ABSTRACTION.md（第三方依赖统一抽象接口与适配器与 v3.87–v3.91 排期）、PLAN-DISK-CACHE-GC.md（基于元数据的磁盘缓存清理与 v3.92–v3.94 排期）、PLAN-RESOURCE-QUERY.md（资源节点查询 + block/piece 下载协议 + 并行节点调度/淘汰补充与 v3.95–v3.100 排期）、PLAN-DOWNLOAD-SCHEDULER.md（并行下载节点会话动态管理与请求分配与 v3.99–v4.02 排期）、PLAN-KCP-CONV-MIGRATION.md（KCP conv 协商、会话 Tag 与密文认证/明文 Tag 双路径连接迁移；v4.03–v4.04 已落地，v4.05 收口中）、PLAN-P2P-UNIFIED-NEGOTIATION.md（统一 P2P 打洞建连协议 UVNP：QUIC/KCP × 明文/密文能力协商、Ping/Pong 候选探测、conv/tag/密钥协商、确定性传输选型与连接迁移；v4.06–v4.08 已落地，v4.09–v4.10 规划中；配套 PROTOBUF.md + uvnp_v2.proto 冻结线格式契约）、QUIC-EVAL.md（msquic/xquic/tquic 三栈实测对比与 3.50 选型结论）
+docs/             DEPLOYMENT.md（部署与 netem 联调手册）、DESIGN.md（设计说明）、PLAN-SIGNALING.md（信令与 P2P 排期）、PLAN-PCDN.md（PCDN 部署分发与拨测评估排期）、PLAN-HARDENING.md（21 条加固清单的逐条判定与 v3.53–v3.60 排期）、PLAN-UNIFIED-TRANSPORT.md（统一异步传输底座：三类场景 P0/P1/P2 能力差距与 v3.66–v3.77 排期）、PLAN-PROJECT-LAYOUT.md（core/transport/platform/plugins 目录重构与 v3.78–v3.82 排期）、PLAN-METADATA-STORE.md（元数据存储抽象 + 可选 Memory/SQLite/SQLCipher 插件与 v3.83–v3.86 排期）、PLAN-DEPENDENCY-ABSTRACTION.md（第三方依赖统一抽象接口与适配器与 v3.87–v3.91 排期）、PLAN-DISK-CACHE-GC.md（基于元数据的磁盘缓存清理与 v3.92–v3.94 排期）、PLAN-RESOURCE-QUERY.md（资源节点查询 + block/piece 下载协议 + 并行节点调度/淘汰补充与 v3.95–v3.100 排期）、PLAN-DOWNLOAD-SCHEDULER.md（并行下载节点会话动态管理与请求分配与 v3.99–v4.02 排期）、PLAN-KCP-CONV-MIGRATION.md（KCP conv 协商、会话 Tag 与密文认证/明文 Tag 双路径连接迁移；v4.03–v4.04 已落地，v4.05 收口中）、PLAN-P2P-UNIFIED-NEGOTIATION.md（统一 P2P 打洞建连协议 UVNP：QUIC/KCP × 明文/密文能力协商、Ping/Pong 候选探测、conv/tag/密钥协商、确定性传输选型与连接迁移；v4.06–v4.09 已落地，v4.10 规划中；配套 PROTOBUF.md + uvnp_v2.proto 冻结线格式契约）、QUIC-EVAL.md（msquic/xquic/tquic 三栈实测对比与 3.50 选型结论）
 src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；task.cc + coro_io.cc 为协程层；service.cc 为会话登记与优雅关停；resolve.cc + 每平台一个后端；dns.cc 为解析缓存；dialer.cc 为 Happy Eyeballs 竞速；fs.cc）
 tests/            自研轻量测试框架 + 103 组用例（798 个；默认非 QUIC 构型）
 examples/         47 个可运行示例（本机构型，另有 QUIC 示例在 `UVPP_QUIC=ON` 时加入；新增 `deploy_scenarios` 覆盖 client/p2p_peer/server_to_server 三场景；`UVPP_LOG_MMAP=ON` 含 `mmap_logging` 共 46 个；定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 组播与接口 / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停 / 拨号竞速 / TLS 回显与证书轮换 / QUIC 回显（`UVPP_QUIC=ON`） / 消息分帧 / 过滤链 / 丢包链上的 FEC / HTTP / WebSocket / HTTP 客户端（含 ws 回显与优雅停） / 多 loop 同端口服务  / 配置热更新与灰度回滚 / BufferChain 与池水位 / WeightedQueue 与 CookieGuard / HTTP 连接池与路径 MTU / 跨节点 trace 与 loop 看门狗 / 主机事实），全部跑通

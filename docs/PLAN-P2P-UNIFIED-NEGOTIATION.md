@@ -3,7 +3,7 @@
 > 状态：**v4.06–v4.08 已落地**（v4.06：UVNP v1 消息层/能力交集/确定性选型/信令竞速；v4.07：
 > 单 UDP 主套接字、UVNP v2 公共头与 proto 子集、Binder/Probe/PMTU、PathSet 排名与冷却；v4.08：
 > X25519+HKDF 密钥调度、Protobuf 信令分片、KCP 数据面与内置可选 FEC；默认构型 820 tests 全绿）；
-> v4.09–v4.10 规划中，已并入最新「PCDN-P2P 单 UDP 主套接字 + Protobuf
+> v4.09 已落地，v4.10 规划中，已并入最新「PCDN-P2P 单 UDP 主套接字 + Protobuf
 > 载荷 + 统一报文格式」完整方案（见 §2.3）。排期 **v4.06–v4.10**，接在 KCP conv/迁移计划
 > （v4.03–v4.05）之后。
 > 目标：在统一打洞建连协议（下称 **UVNP**，uvpp Negotiation Protocol）之上，同时支持
@@ -732,7 +732,7 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
   KCP 5），插件全开 835、`UVPP_P2P_NEGOTIATION=OFF` 765、`UVPP_KCP_FEC=OFF` 820、无 OpenSSL
   739 均 0 failed；21 个新增/修改对象在 Windows x64/macOS arm64/Android arm64 编译通过。
 
-### v4.09 — QUIC/TCP 适配器、单 socket 回调、三模式自适应切换与迁移
+### v4.09（已完成）— QUIC/TCP 适配器、单 socket 回调、三模式自适应切换与迁移
 - `p2p_transport.h` 定义 `P2pDataTransport`；KCP/QUIC 适配器与可选公网直连 TCP/TLS
   快速路径；QUIC 后端实现回调式 `FeedDatagram`/`SendFn` 接入 `UdpMainSocket`
   （`TYPE_QUIC_PAYLOAD` 收发，默认单 socket 共享 NAT 映射）；如需 msquic，先评估其外部

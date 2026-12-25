@@ -1,3 +1,44 @@
+## 4.9.0
+
+### P2P 数据面统一抽象、三模式自适应切换与 QUIC 单 socket 适配器（v4.09）
+
+- 新增 `include/uvpp/p2p_transport.h` + `src/p2p_transport.cc`（`UVPP_P2P_NEGOTIATION`）：
+  `P2pDataTransport` 统一数据面接口（`mode/security/peer_endpoint/stream/WriteQueueSize/stats/SetLinkMetrics/Migrate/Abort`）；
+  `P2pKcpDataTransport` 包装 `P2pKcpHub::Open/Wrap`，严格映射 AEAD→KCP 密文、FEC→KCP 密文+FEC、
+  显式 PlainTag 仅允许 `payload_auth=false` 且开启 `kcp_plain_auto_migrate`；错误安全模式返回
+  `UV_EACCES`、参数矛盾/明文自动迁移未开启返回 `UV_EINVAL`；迁移统计聚合 `migration_stats`/`fec_stats`。
+- QUIC 数据面采用**回调式后端** `P2pQuicBackend`（`Attach/Connect/FeedDatagram/Migrate/Rollback/stats/link_metrics/Close`）：
+  `P2pQuicDataTransport::Create(loop, UdpMainSocket, options, backend)` 在共享主 UDP socket 上安装
+  `TYPE_QUIC_PAYLOAD` sink，收包先校验 20B UVNP 头/版本/类型/session_id 再剥离 body 喂给后端；
+  后端发送回调自动封装为 v2 `TYPE_QUIC_PAYLOAD` 经 `SendPrivate` 发出，默认所有 QUIC/KCP/STUN 共用同一
+  NAT 映射。仅允许 `kTransportNative`（TLS 1.3）与 `kAead`，明文/PlainTag 一律 `UV_EACCES`；
+  自动生成/校验 8B CID、8B SCID、16B stateless reset token；`Connect()` 要求后端 `tls13_verified`
+  否则 `UV_EPROTO` 并 detach；`Migrate()` 失败调用后端 `Rollback()` 并计入 rollbacks，保留旧路径；
+  `UVPP_P2P_QUIC_DEDICATED_SOCKET` 选项默认 OFF（msquic 无外部 socket 注入，专用端口只能显式 opt-in，
+  默认不静默双端口）。
+- 链路质量与自适应状态机：`P2pLinkMetrics` / `ClassifyP2pLinkQuality` 四档（优质 loss<3% 且 jitter<30ms、
+  中等 3%≤loss<8% 或 30≤jitter<80ms、弱网 loss≥8% 或 jitter≥80ms、恶劣 loss≥20%）；默认 QUIC 密文起步
+  （初始 loss≥20% 且交集支持 FEC 可直接起步 KCP+FEC）；QUIC 弱网切 KCP 密文、恶劣切 KCP+FEC（无 FEC
+  则 KCP）；KCP 只在持续 10s 优质后回 QUIC；KCP+FEC 需 loss 连续 10s <12% 先退到 KCP，再重新满足
+  10s 优质才回 QUIC；任意切换最小驻留 5s；目标不在 `common_modes` 交集内绝不静默选择，记录
+  `kCapabilitySkipped`。`P2pAdaptiveModeController` 为纯函数式状态机（调用方提供单调毫秒时间）。
+- `mode_switch` 协调：`P2pModeSwitchMessage` 固定 22B 二进制载荷（magic `UVMS`/version/kind/target/
+  accepted/reason/error_code/epoch，未知版本、非法 kind/target/flags、零 epoch、长度不符全部 fail closed），
+  通过信令通道 `P2pSignalingKind::kModeSwitch(8)` / `kModeSwitchAck(9)` 的 payload 承载（`SignalingMessage`
+  proto 字段号不变，kind 范围扩至 1..9，`docs/PROTOBUF.md` 与 `docs/uvnp_v2.proto` 已同步）。
+  `P2pModeCoordinator` 仅 offerer 可发起，校验能力交集/最小驻留/单 pending，answerer 验证 epoch
+  防重放、幂等接受重复请求、忙/过期/不支持返回带错误码的拒绝 ACK；offerer 收到拒绝 ACK 清空 pending
+  返回错误，`ConfirmActive()` 提交或 `Rollback()` 恢复上一模式并计数。
+- 打洞前可选公网 TCP/TLS 快速路径：`TryP2pDirectTcp` 要求显式 `prefer_direct_public_tcp=true`、
+  候选 `kDirectPublic`、能力交集含 `kP2pModeBitTcpDirect` 且安全模式为 `kTransportNative`/`kAead`；
+  默认 `kDisabled`、不满足条件 `kNotEligible`、拨号/TLS 任何失败返回 `kFailed` + 错误码，调用方
+  进入正常 UVNP 打洞流程（TCP 不是打洞后的回落模式）；提供可注入 `P2pTcpDialFn`、真实
+  `DialP2pTlsTcp(dialer, tls, peer)` 辅助与 `P2pTcpDirectTransport` 包装（`kTcpDirect`，不支持迁移）。
+- CMake 版本升至 `4.9.0`，新增 `UVPP_P2P_QUIC_DEDICATED_SOCKET`（默认 OFF）与
+  `UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET`；新增 `tests/test_p2p_transport.cc` 9 项测试，覆盖阈值/滞回/
+  能力交集、载荷 fail-closed、协调器 ACK/确认/回滚/拒绝、KCP 适配器、QUIC 单 socket 收发与迁移回滚、
+  单 UDP socket 同时分派 QUIC/KCP、TCP 直连回退路径与 FEC 切换回滚。
+
 ## 4.8.0
 
 ### 密钥调度、Protobuf 信令分片与 KCP 数据面统一接入（v4.08）

@@ -180,6 +180,7 @@ class UVPP_API P2pKcpHub final : public std::enable_shared_from_this<P2pKcpHub> 
   Result<std::shared_ptr<P2pKcpTransport>> Open(P2pKcpOptions options);
 
   std::size_t session_count() const noexcept;
+  Loop* loop() const noexcept { return loop_; }
   P2pKcpHubStats stats() const noexcept { return stats_; }
 
  private:

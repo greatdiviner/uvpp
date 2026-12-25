@@ -4862,6 +4862,44 @@ XOR(padded data)`。首版只支持 `parity_shards=1`（其余 `UV_ENOTSUP`）�
 （CookieGuard 测试在 SHA-256 不可用时按前置条件跳过）；新增/修改的 4 个源码与 3 个测试共 21 个
 对象在 Windows x64/macOS arm64/Android arm64 目标对象编译通过（OpenSSL 头来自独立头目录）。
 
+## 17.81 P2P 数据面抽象、自适应切换与 QUIC 单 socket 适配（v4.9.0）
+
+**问题**：v4.08 已有 UVNP 协商与 KCP 数据面，但还缺统一的传输抽象、QUIC 接入共享 UDP
+套接字的路径、以及运行期按链路质量在 QUIC 密文 / KCP 密文 / KCP 密文+FEC 之间带滞回切换的机制。
+
+**数据面抽象（`p2p_transport.h/.cc`）**：`P2pDataTransport` 统一 `mode()/security()/peer_endpoint()/
+stream()/WriteQueueSize()/stats()/SetLinkMetrics()/Migrate()/Abort()`。`P2pKcpDataTransport`
+包装 `P2pKcpHub`：`Open` 校验 `kAead` 必须 `payload_auth=true`、`kPlainTag` 必须
+`payload_auth=false && kcp_plain_auto_migrate=true`，否则 fail closed；`mode()` 直接反映
+`fec_enabled()`；`Migrate()` 返回 `UV_ENOTSUP`（KCP 认证迁移只能由入站包触发）。统计聚合
+`migration_stats` 与 `fec_stats` 的 delta 与认证失败计数。
+
+**QUIC 回调后端与单 socket 复用**：不把具体 QUIC 库写死进库的核心路径，而是定义
+`P2pQuicBackend`（Attach/Connect/FeedDatagram/Migrate/Rollback/stream/stats/link_metrics/Close）。
+`P2pQuicDataTransport::Create(loop, socket, options, backend)` 安装 `kQuicPayload` sink（与 KCP
+sink 按 `UvnpMsgType` 互不覆盖），收包严格校验 UVNP 头版本/类型/body 长度与 `session_id` 才喂后端；
+`P2pQuicBackendContext::send` 经 `UdpMainSocket::SendPrivate(kQuicPayload)` 发送，保证 QUIC/KCP/STUN
+共用同一 NAT 映射。安全模式拒绝 `kPlain`/`kPlainTag`（`UV_EACCES`）；自动生成并校验 CID/SCID/reset
+token；`Connect()` 要求后端确认 TLS 1.3；`Migrate()` 失败立即 `backend->Rollback()` 并计数，不丢旧路径。
+msquic 没有外部 socket 注入接口：默认构型只启用可共享 socket 的回调后端，`UVPP_P2P_QUIC_DEDICATED_SOCKET`
+（默认 OFF）仅作显式专用端口 opt-in，不在默认路径静默拆双端口。
+
+**链路质量与滞回状态机**：`ClassifyP2pLinkQuality` 按 loss/jitter 四档划分；控制器只做纯计算
+（调用方传单调毫秒时间，便于测试与重放）。任何切换至少驻留 5s；KCP 回 QUIC 需要连续 10s 优质；
+KCP+FEC 先要求 loss 连续 10s <12% 降到 KCP（防止在 12–20% 抖动区间乒乓），之后再满足 10s 优质才
+升级 QUIC；目标不在 `common_modes` 交集内时保持当前模式并标 `kCapabilitySkipped`。
+
+**模式切换协调**：`P2pModeSwitchMessage` 固定 22B 二进制（`UVMS` + version/kind/target/accepted/
+reason/error/epoch），编解码未知版本/类型/标志、零 epoch、长度不符全部 fail closed。信令层扩展
+`P2pSignalingKind::kModeSwitch(8)`/`kModeSwitchAck(9)`，`SignalingMessage.payload` 承载 22B，不改
+proto 字段号且旧版本对未知 kind fail closed。`P2pModeCoordinator` 仅 offerer 可 `BeginSwitch`，
+遵守最小驻留与单 pending；answerer 按 epoch 防重放并对重复请求幂等返回 ACK，过期/忙/不支持返回
+携带错误码的拒绝 ACK；offerer `HandleAck` 处理拒绝，`ConfirmActive` 提交，`Rollback` 恢复旧模式并计数。
+
+**打洞前 TCP/TLS 快速路径**：`TryP2pDirectTcp` 是可选 T0 路径：默认关闭；要求 `kDirectPublic` +
+能力交集 TCP 位 + 密文安全模式；失败/超时返回 `kFailed` 由调用方进入打洞流程；TCP 不参与打洞后
+三模式回落。`DialP2pTlsTcp` 将现有 `Dialer` + `TlsContext` 封装成可注入拨号器。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

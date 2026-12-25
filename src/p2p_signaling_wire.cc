@@ -266,7 +266,7 @@ Result<std::string> EncodeEnvelope(std::uint32_t message_id, std::uint32_t fragm
 
 Result<std::string> EncodeP2pSignalingMessage(const P2pSignalingMessage& message) {
   const auto kind = static_cast<std::uint8_t>(message.kind);
-  if (kind < 1 || kind > 7) return Error(UV_EINVAL);
+  if (kind < 1 || kind > 9) return Error(UV_EINVAL);
   if (message.session_id == 0) return Error(UV_EINVAL);
   if (message.peer_id.size() > kMaxField || message.token.size() > kMaxField ||
       message.resource_id.size() > kMaxField || message.payload.size() > kMaxField) {
@@ -351,7 +351,7 @@ Result<P2pSignalingMessage> DecodeP2pSignalingMessage(std::span<const std::uint8
       auto v = reader.ReadVarint();
       if (!v) return Error(v.error());
       if (field == 1) {
-        if (*v < 1 || *v > 7) return Error(UV_EINVAL);
+        if (*v < 1 || *v > 9) return Error(UV_EINVAL);
         message.kind = static_cast<P2pSignalingKind>(*v);
         has_kind = true;
       } else if (field == 2) {

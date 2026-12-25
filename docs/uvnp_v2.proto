@@ -143,7 +143,7 @@ message SignalingEnvelope {
 }
 
 message SignalingMessage {
-  uint32 kind = 1;             // 1=identity,2=token,3=candidate,4=schedule,5=resource_index,6=error,7=keepalive
+  uint32 kind = 1;             // 1=identity,2=token,3=candidate,4=schedule,5=resource_index,6=error,7=keepalive,8=mode_switch,9=mode_switch_ack
   uint64 session_id = 2;       // non-zero
   string peer_id = 3;
   string token = 4;

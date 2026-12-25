@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 4.8.0
+  VERSION 4.9.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -115,6 +115,9 @@ option(UVPP_P2P_NEGOTIATION
   ON)
 option(UVPP_P2P_QUIC
   "Enable the QUIC adapter for unified P2P negotiation (requires UVPP_P2P_NEGOTIATION and UVPP_QUIC)"
+  OFF)
+option(UVPP_P2P_QUIC_DEDICATED_SOCKET
+  "Explicit opt-in for a dedicated UDP port QUIC backend when the QUIC library cannot share the main socket"
   OFF)
 option(UVPP_P2P_TCP
   "Enable the TLS-over-TCP adapter for unified P2P negotiation (requires UVPP_TLS to take effect)"
@@ -584,7 +587,8 @@ endif()
 # requires UVPP_QUIC, TLS-TCP requires UVPP_TLS, and KCP's built-in optional
 # FEC layer is compiled with UVPP_KCP_FEC (runtime opt-in per session).
 if(UVPP_P2P_NEGOTIATION)
-  target_sources(uvpp PRIVATE src/p2p_negotiate.cc src/signaling_transport.cc src/p2p_wire.cc)
+  target_sources(uvpp PRIVATE src/p2p_negotiate.cc src/signaling_transport.cc src/p2p_wire.cc
+                           src/p2p_transport.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_NEGOTIATION=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_NEGOTIATION=0)
@@ -619,8 +623,14 @@ else()
 endif()
 if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_QUIC AND UVPP_QUIC)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC=1)
+  if(UVPP_P2P_QUIC_DEDICATED_SOCKET)
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET=1)
+  else()
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET=0)
+  endif()
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC=0)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET=0)
 endif()
 if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_TCP AND UVPP_TLS)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_TCP=1)
@@ -1088,7 +1098,8 @@ if(UVPP_BUILD_TESTS)
     endif()
   endif()
   if(UVPP_P2P_NEGOTIATION)
-    target_sources(uvpp_tests PRIVATE tests/test_p2p_negotiate.cc tests/test_signaling_transport.cc)
+    target_sources(uvpp_tests PRIVATE tests/test_p2p_negotiate.cc tests/test_signaling_transport.cc
+                                     tests/test_p2p_transport.cc)
     if(UVPP_P2P_PROTOBUF_WIRE)
       target_sources(uvpp_tests PRIVATE tests/test_p2p_wire.cc tests/test_p2p_signaling_wire.cc)
     endif()

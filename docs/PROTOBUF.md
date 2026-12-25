@@ -79,7 +79,7 @@ v4.06 的 `EncodeP2p*`/`DecodeP2pMessage`/`PeekP2pMessageType` 仍只处理 v1 T
 | 消息 | 字段 | 说明 |
 | --- | --- | --- |
 | `SignalingEnvelope` | `1 message_id` / `2 fragment_index` / `3 fragment_count` / `4 chunk` | `message_id != 0`，`fragment_index < fragment_count`，`chunk` 使整包 ≤4096B |
-| `SignalingMessage` | `1 kind` / `2 session_id` / `3 peer_id` / `4 token` / `5 candidate` / `6 extra_tlvs` / `7 payload` / `8 resource_id` | `kind` 1..7：identity/token/candidate/schedule/resource_index/error/keepalive；`session_id != 0`；`kind=candidate` 必须带 `candidate` |
+| `SignalingMessage` | `1 kind` / `2 session_id` / `3 peer_id` / `4 token` / `5 candidate` / `6 extra_tlvs` / `7 payload` / `8 resource_id` | `kind` 1..9：identity/token/candidate/schedule/resource_index/error/keepalive/mode_switch/mode_switch_ack（8/9 的 payload 为 22B 固定二进制 `P2pModeSwitchMessage`，见 `p2p_transport.h`）；`session_id != 0`；`kind=candidate` 必须带 `candidate` |
 
 - 单条消息总长硬上限 `kP2pSignalingMaxMessageBytes=1MiB`，默认分片载荷 3500B，最多
   `kP2pSignalingMaxFragments=256` 片；`peer_id`/`token`/`resource_id`/`payload` 各 ≤2048B，

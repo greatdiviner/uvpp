@@ -35,6 +35,10 @@ enum class P2pSignalingKind : std::uint8_t {
   kResourceIndex = 5,
   kError = 6,
   kKeepalive = 7,
+  /// v4.09 adaptive mode switch request/ack (payload = 22-byte fixed binary
+  /// P2pModeSwitchMessage; see p2p_transport.h).
+  kModeSwitch = 8,
+  kModeSwitchAck = 9,
 };
 
 /// One logical signaling message.  Candidate is used by kCandidate; peer_id by
