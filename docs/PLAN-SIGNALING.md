@@ -11,6 +11,8 @@
 与 DESIGN §17.34–§17.42）；3.35 起的部分仍是计划。
 已实现的前置能力见 §10 的"现成"列。
 
+> 服务端产品的集群架构（Redis 归属表/账本、PeerSupervisor、单跳转发、`/discover` 加权随机、重定向与主动 `Migrate()`、容量复合分、v1–v4 演进触发条件）见 [`ARCH-SIGNALING.md`](ARCH-SIGNALING.md)（v5.4.0 基线，2026-12-26 加入开发计划）；执行顺序与验收清单文档 `DESIGN_SIGNALING_MVP.md` 尚未提供。
+
 ---
 
 ## 1. 定位与边界

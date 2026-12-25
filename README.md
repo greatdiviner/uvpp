@@ -1401,6 +1401,8 @@ auto status = co_await child->Wait();                  // Result<ExitStatus>
 
 > HTTP/1.1 · HTTPS · WebSocket · WSS 的真实支持度验收任务书（196 项检查、P0/P1/P2 分级修复、Autobahn 门禁与明文/密文 diff）见 [`docs/PLAN-HTTP-WS-TLS-AUDIT.md`](docs/PLAN-HTTP-WS-TLS-AUDIT.md)。
 
+> 信令服务架构方案（一切传输皆 Stream、归属表权威单跳投递、Redis 只做字典、容量复合分与四层准入、加权随机 discover、限流 Migrate 再平衡，以及 v1 单机 → v4 规模化路线）见 [`docs/ARCH-SIGNALING.md`](docs/ARCH-SIGNALING.md)。
+
 libuv 的定时器、`uv_now`、`uv_hrtime` 都是单调时钟，RTT、重传超时、拥塞窗口、限速令牌必须建立在同一个时基上，否则系统时间被 NTP 拨一下就出现"负延迟"。uvpp 把这件事固定成两条：
 
 ```cpp
