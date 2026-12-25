@@ -1,42 +1,47 @@
-# 项目目录结构重构规划（core / transport / platform / plugins）
+# 项目目录结构重构规划（按模块划分目录）
 
-> 目标：把当前平铺的 `include/uvpp/`、`src/`、`tests/`、`examples/` 按功能模块收敛到
-> **core / transport / platform / plugins** 四个边界清晰的分区；公共头、实现、测试、示例、
-> 构建脚本分离；插件按需裁剪；对外 API 与安装包保持兼容；重构后用全量 CI 验证。
+> 状态：**开发计划（待实施）**。基线：v4.19.1（公共头 142 个：根目录 126 个文件含
+> 根入口 `uvpp.h` / `version.h`、原有 `transport/` 14 个头与 `transfer/` 2 个头；
+> 另有 `detail/` 8 个内部头；`src/` 125 个文件；测试 104 个源文件、当前 **860 个用例**；
+> 示例 54 个）。
 >
-> 状态：规划中（未实施）。规划基线 v3.65.0，建议排期 **v3.78–v3.82**。
-> 与 `docs/PLAN-UNIFIED-TRANSPORT.md`（v3.66–v3.77）的关系：统一传输底座的新增代码从
-> 一开始就按本规划的目标分层落位（不新增平铺文件），一次性搬移旧文件放在 v3.78 之后，
-> 避免在新功能开发中途大搬迁造成长期冲突。
+> 目标：在不改变 `uvpp::` 命名空间、公共符号、CMake 包接口与任何消费者源码的前提下，
+> 把当前平铺在 `include/uvpp/`、`src/`、`tests/`、`examples/` 下的文件按功能模块迁入
+> 独立子目录，旧 `include/uvpp/<name>.h` 全部保留为转发头；实现、测试、示例与构建清单
+> 同步归位，并用分层依赖检查、全量测试、安装 consumer、跨平台与裁剪矩阵验证无回归。
+> 建议排期 **v4.20.0–v4.24.0**（每阶段一个独立可回退提交）。
 
 ---
 
 ## 1. 现状与问题
 
-当前仓库（v3.65.0）的结构：
+截至 v4.19.1：
 
 ```
-include/uvpp/        约 97 个公共头全部平铺（外加 detail/）
-src/                 约 80 个实现文件全部平铺
-tests/               70+ 个测试文件全部平铺
-examples/            45 个示例全部平铺
-cmake/               Findlibuv.cmake、包配置模板、toolchains/ 混在一起
-scripts/             构建脚本（Windows/PowerShell 等）
-benchmarks/          离线基准
+include/uvpp/          根目录 126 个头平铺 + transport/（14 头）+ transfer/（2 头）+ detail/（8 个内部头）
+src/                   125 个实现文件，仅 src/transport/、src/transfer/ 已有子目录
+tests/                 104 个 test_*.cc 平铺 + tests/unit/transport/ 10 个文件 + package-consumer
+examples/              54 个示例平铺
+cmake/                 Findlibuv.cmake、安装/包配置模板、toolchains 混杂
+scripts/               构建与检查脚本数量少且未按用途分类
+docs/                  设计与计划文档（保留不动）
 ```
 
 问题：
 
-1. **模块边界不可见**：`core`（错误/结果/任务/取消/事件循环）、`transport`（TCP/UDP/QUIC/KCP/WS）、
-   `platform`（OS/FS/DNS/接口/进程）、`plugins`（PCDN/ICE/信令/HTTP/日志等）全靠命名约定，
-   无法用构建系统或静态检查阻止反向依赖。
-2. **插件裁剪粒度粗**：插件开关是顶层 CMake `if` 里散落的 `target_sources`/`find_package`，
-   关闭插件仍要阅读全部源码树才能确定依赖；缺少插件清单（manifest）与自动发现。
-3. **测试/示例与模块不对应**：新增模块很难一眼定位该改哪些测试与示例；全量测试编成单个
-   `uvpp_tests`，无法单独构建某模块测试。
-4. **构建脚本分散**：交叉编译工具链、包配置、平台脚本、CI 逻辑彼此引用，新增目标平台容易漏改。
-5. **公共头路径成为事实 API**：`#include <uvpp/xxx.h>` 已被消费者和示例使用，重构时必须保留
-   兼容转发头，不能直接移动导致下游源码破坏。
+1. **模块归属不可见**：公共头与实现全部平铺，`core / platform / transport / web /
+   p2p / signaling / pcdn / resilience / observability / rpc` 十个模块只能靠文件名猜；
+   新增文件容易随手放根目录，依赖方向无法自动检查。
+2. **构建清单与文件树脱节**：`CMakeLists.txt` 是单文件长列表，模块裁剪开关散落；关闭
+   某个特性时难以确认到底编了哪些源文件。
+3. **测试、示例与模块不对应**：新增模块很难一眼定位对应测试/示例；只有 `tests/unit/transport/`
+   部分归位。
+4. **旧 `core/transport/platform/plugins` 计划已过时**：原 `PLAN-PROJECT-LAYOUT` 以 v3.65
+   为基线，写的是 97 个头/709 用例；本次按当前 v4.19.1 文件清单重新盘点（含已存在的
+   `include/uvpp/transport/` 与 `include/uvpp/transfer/`），以「功能模块」为一级目录，
+   旧四分区计划作废并由本文件替代。
+5. **公共头路径已是事实 API**：`#include <uvpp/xxx.h>` 被示例、测试与下游消费者直接使用，
+   迁移必须保留兼容转发头，只改变物理位置和内部 include 路径。
 
 ---
 
@@ -44,241 +49,210 @@ benchmarks/          离线基准
 
 ```
 include/uvpp/
-  uvpp.h                      # 伞头（保持路径不变）
-  version.h                   # 生成头（保持路径不变）
-  core/                       # 基础原语：无传输/平台依赖
-    error.h result.h task.h go.h cancel.h clock.h
-    handle.h loop.h timer.h async.h poll.h signal.h work.h
-    buffer.h codec.h cache.h hash.h heat.h resource.h config.h
-    log.h metrics.h metric_sink.h trace.h bandwidth_estimator.h quality.h
-    circuit_breaker.h rate_limit.h throttle.h ...
-  transport/                  # 传输与连接语义：依赖 core + platform
-    stream.h interface.h endpoint.h dialer.h service.h stream_client.h stream_server.h
-    tcp.h udp.h pipe.h kcp.h kcp_stream.h quic.h
-    tls.h http.h websocket.h http_client.h http_server.h ws_client.h http_pool.h
-    transports.h transport_router.h connection_state.h
-    ice.h stun.h turn.h nat.h p2p.h p2p_mux.h signaling*.h
-  platform/                   # 平台/系统能力：依赖 core，不依赖 transport/plugins
-    resolve.h dns.h fs.h os.h process.h random.h interface.h socket_options.h loop_pool.h loop_thread.h
-  plugins/                    # 可选上层能力：可单独裁剪
-    pcdn/           pcdn_scheduler.h pcdn_server.h deploy_task.h block.h piece.h
-    media_http/     compress.h filter.h url.h               # 内容编码/过滤链
-    security/       tls_psk.h dtls.h（规划）
-    observability/  log_mmap.h                               # 自研 mmap 日志插件
-    rpc/            rpc.h（规划）
-    transfer/       transfer_range.h（规划）
-  detail/                     # 实现细节（不承诺 API，按模块可继续子目录）
+  uvpp.h  version.h          # 根入口不动（伞头 / 版本头，稳定公开路径）
+  core/                      # 基础运行时、协程、通用值类型（无上层依赖）
+  platform/                  # OS / FS / DNS / 进程 / 网卡 / socket 选项 / URL
+  transport/                 # Stream/Endpoint/TCP/UDP/Pipe/TLS/DTLS/QUIC/KCP 与统一传输管理
+  web/                       # HTTP/1.1、WebSocket、连接池、压缩与过滤器链
+  p2p/                       # STUN/TURN/ICE/NAT/UVNP/P2P 数据面与迁移
+  signaling/                 # 信令帧、会话、路由、策略、发现与集群目录
+  pcdn/                      # piece/block 缓存、取片调度、出片服务、部署任务、分片传输
+  resilience/                # FEC、探测、质量评估、限速、熔断、流量镜像
+  observability/             # 日志、指标导出、追踪埋点
+  rpc/                       # RPC 帧与调用封装
+  detail/                    # 现有内部头过渡区（后续按模块下沉，见 R4）
 src/
-  core/ ...
-  transport/ ...
-  platform/ ...
-  plugins/
-    pcdn/ ...
-    media_http/ ...
-    observability/ ...
-    rpc/ ...
+  core/ platform/ transport/ web/ p2p/ signaling/ pcdn/ resilience/ observability/ rpc/
 tests/
-  unit/core/ transport/ platform/ plugins/...
-  integration/                # 跨模块：HTTP/WS/TLS/ICE/P2P/PCDN 端到端
-  package-consumer/           # 安装包消费者（保留独立工程）
-  support/                    # test_framework.h / mock / 公共夹具
-examples/
-  core/ transport/ platform/ plugins/...
+  support/                   # test_framework.h、chaos.h、test_main.cc 等公共夹具
+  unit/<module>/             # 模块单元测试（沿用 tests/unit/transport/ 现有约定）
+  integration/<area>/        # 跨模块端到端：http/ws/tls/p2p/pcdn/uvnp 等
+  package-consumer/          # 独立 find_package 消费者，位置不变
+examples/<module>/           # 按模块归位的 54 个示例
+benchmarks/ third_party/ docs/   # 位置不变
 cmake/
-  uvpp-config.cmake.in version.h.in
-  modules/                    # 每个模块/插件一个 .cmake
-  toolchains/                 # android/apple/linux/zig 工具链
-  Findlibuv.cmake
+  modules/<module>.cmake     # 每模块头/源/宏/开关清单（单一来源）
+  toolchains/                # 交叉编译工具链
+  Findlibuv.cmake uvpp-config.cmake.in
 scripts/
-  build/                      # 本地/CI 构建入口
-  cross/                      # 交叉编译一键脚本（Windows/Linux/macOS 主机）
-  ci/                         # CI 辅助检查脚本（分层检查、头文件转发检查等）
-plugins/<name>/               # 可选：插件源码/清单目录（见 §4）
-  uvpp-plugin.cmake           # 插件清单：id、开关、源文件、依赖、测试、示例
+  build/ cross/ ci/          # 本地构建、交叉编译、分层/头文件检查脚本
 ```
 
-> 说明：表中的头文件归属是**迁移目标**，以实际依赖审计结果为准；个别类型（例如 `Endpoint`
-> 同时被 core 的地址抽象与 transport 使用）可按「core 定义值类型、transport 提供连接语义」
-> 拆分，迁移前先在 R0 产出精确映射表，不凭文件名拍脑袋。
+详细头文件归属（根目录 124 个模块头 + 既有 `transport/` 14 头 + `transfer/` 2 头 = 140 个模块头；
+根入口 `uvpp.h` / `version.h` 不迁移）：
+
+| 模块 | 数量 | 目标头文件（原文件名不变，实际路径为 `include/uvpp/<module>/<name>.h`） |
+| --- | ---: | --- |
+| `core` | 31 | `async.h` `buffer.h` `cache.h` `cancel.h` `clock.h` `codec.h` `combinators.h` `config.h` `context.h` `coro_io.h` `error.h` `export.h` `go.h` `handle.h` `hash.h` `loop.h` `loop_pool.h` `loop_thread.h` `mock_stream.h` `phases.h` `poll.h` `result.h` `select.h` `signal.h` `stall.h` `stream.h` `task.h` `timer.h` `tlv.h` `util.h` `work.h` |
+| `platform` | 9 | `dns.h` `fs.h` `interface.h` `os.h` `process.h` `random.h` `resolve.h` `socket_options.h` `url.h` |
+| `transport` | 40 | `connection_state.h` `datagram.h` `dialer.h` `dtls.h` `endpoint.h` `kcp.h` `kcp_auth.h` `kcp_migration.h` `kcp_stream.h` `kcp_v2.h` `path_mtu.h` `pipe.h` `quic.h` `service.h` `stream_client.h` `stream_server.h` `tcp.h` `tls.h` `transport.h` `transport_address.h` `transport_context.h` `transport_manager.h` `transport_node.h` `transport_router.h` `transports.h` `udp.h` + 既有 `transport/access_policy.h`、`address.h`、`capabilities.h`、`context.h`、`kind.h`、`manager.h`、`metrics.h`、`migration.h`、`node.h`、`path_set.h`、`qos_policy.h`、`security_profile.h`、`stream_adapter.h`（已在目标模块内，路径保留） |
+| `web` | 9 | `compress.h` `filter.h` `http.h` `http_client.h` `http_pool.h` `http_server.h` `http_service.h` `websocket.h` `ws_client.h` |
+| `p2p` | 17 | `ice.h` `nat.h` `p2p.h` `p2p_crypto.h` `p2p_kcp.h` `p2p_metrics.h` `p2p_mux.h` `p2p_negotiate.h` `p2p_path.h` `p2p_scenario_metrics.h` `p2p_signaling_wire.h` `p2p_socket_group.h` `p2p_transport.h` `p2p_udp.h` `p2p_wire.h` `stun.h` `turn.h` |
+| `signaling` | 10 | `discovery.h` `signal_channel.h` `signaling.h` `signaling_catalog.h` `signaling_negotiate.h` `signaling_ops.h` `signaling_policy.h` `signaling_query.h` `signaling_router.h` `signaling_transport.h` |
+| `pcdn` | 10 | `block.h` `deploy_task.h` `heat.h` `pcdn_scheduler.h` `pcdn_server.h` `piece.h` `resource.h` `transfer.h` + 既有 `transfer/piece_source.h`、`transfer/range.h`（迁至 `pcdn/transfer/`） |
+| `resilience` | 8 | `bandwidth_estimator.h` `circuit_breaker.h` `fec.h` `probe.h` `quality.h` `rate_limit.h` `tap.h` `throttle.h` |
+| `observability` | 5 | `log.h` `log_mmap.h` `metric_sink.h` `metrics.h` `trace.h` |
+| `rpc` | 1 | `rpc.h` |
+
+`src/` 采用与头文件逐模块对应的目录：
+
+- 核心归属按同名头文件：`src/core/loop.cc` 等；
+- 平台后端子文件保持在所属模块：`resolve.cc`、`resolve_apple.cc`、`resolve_threadpool.cc`、
+  `resolve_windows.cc` -> `src/platform/`；
+- 内部实现头随所属模块下沉为 `src/<module>/detail/`：`filter_internal.h`（web）、
+  `sha1_internal.h`（core/hash 或 resilience，R0 定稿）、`signaling_internal.h`（signaling）；
+- `src/transport/*.cc` 现有文件归入模块后继续保持 `src/transport/`；`src/transfer/*.cc`
+  归入 `src/pcdn/transfer/`；
+- 公共头 `detail/` 的 8 个头按引用方归属下沉为 `include/uvpp/<module>/detail/`，旧路径
+  `<uvpp/detail/...>` 生成兼容转发头。
+
+> 归属以 R0 依赖审计结果最终冻结；本表已覆盖 100% 现有非 detail 公共头（140 个模块头 +
+> 2 个根入口 = 142 个），若审计发现跨模块强耦合，只能在不破坏模块边界的前提下拆分头文件，
+> 不得把跨层 include 留进默许清单。
 
 ---
 
-## 3. 分层与依赖规则
+## 3. 模块依赖规则
 
-允许的依赖方向（箭头表示“可以 include”）：
+目标依赖方向（下层不反向 include 上层；允许同层/下层按列出的白名单）：
 
 ```
-core        -> 仅标准库/libuv 基础类型（不 include transport/platform/plugins）
-platform    -> core
-transport   -> core, platform
-plugins     -> core, platform, transport
+core            仅标准库 + libuv + export/version，不 include 其它模块
+platform        -> core
+observability   -> core（允许被所有上层使用；不得依赖 transport/p2p 业务类型）
+transport       -> core, platform
+resilience      -> core, platform, transport（probe 需要 Endpoint/Clock）
+web             -> core, platform, transport（compress/filter 在 web 内）
+rpc             -> core, transport
+p2p             -> core, platform, transport, resilience
+signaling       -> core, platform, transport, p2p（p2p_signaling_wire 归 p2p）
+pcdn            -> core, platform, transport, p2p, signaling（按需）
 ```
 
 禁止：
 
-- `core` include `transport`/`platform`/`plugins`；
-- `platform` include `transport`/`plugins`；
-- `transport` include `plugins`（插件通过注册/回调注入，不得反向依赖）；
-- 任意模块 include 另一个模块的 `detail/`（除同一模块内部）。
+- 低层 include 高层（例如 `core` 出现 `<uvpp/transport/...>`）；
+- `web`、`resilience`、`rpc` 反向依赖 `p2p/signaling/pcdn`；
+- 任意模块包含另一模块的 `detail/`（同模块内部例外）；
+- 通过全局 `include_directories()` 掩盖依赖，所有模块 include 必须 `#include <uvpp/<module>/...>`。
 
-落实手段：
+落实：
 
-1. `scripts/ci/check_layers.py`（或 CMake 脚本）：扫描 `include/` 与 `src/` 的 `#include <uvpp/...>`，
-   按映射表检查方向；发现反向依赖直接 CI 失败。
-2. 头文件自包含检查：每个公共头单独编译（`-fsyntax-only`）且只依赖本层允许的头。
-3. 内部 CMake 目标拆分：`uvpp_core`、`uvpp_platform`、`uvpp_transport`、
-   `uvpp_plugin_<name>`（OBJECT/STATIC 内部目标），最终统一聚合成 `uvpp`（静态或共享）
-   与导出目标 `uvpp::uvpp`；目标间用 `target_link_libraries` 显式声明，
-   禁止用全局 `include_directories()` 掩盖依赖。
-4. ABI/导出面：公共头中仅 `UVPP_API` 类型导出；内部模块边界不改变外部 namespace。
-
----
-
-## 4. 插件可裁剪设计
-
-每个可选能力是一个插件，带独立清单（`cmake/modules/plugins/<name>.cmake` 或
-`plugins/<name>/uvpp-plugin.cmake`）：
-
-```cmake
-uvpp_add_plugin(NAME pcdn
-  OPTION UVPP_PLUGIN_PCDN
-  DEFAULT ON
-  SOURCES src/plugins/pcdn/...
-  HEADERS include/uvpp/plugins/pcdn/...
-  TESTS tests/unit/plugins/pcdn/...
-  EXAMPLES examples/plugins/pcdn/...
-  DEPENDS uvpp_core uvpp_transport uvpp_platform
-  EXTERNAL_DEPS ""            # 例如 quic -> msquic，tls -> OpenSSL 3
-)
-```
-
-规则：
-
-- 插件开关统一命名 `UVPP_PLUGIN_<NAME>`（大小写不敏感的唯一映射）；**保留旧开关为别名**：
-  `UVPP_HTTP`/`UVPP_KCP`/`UVPP_QUIC`/`UVPP_TLS`/`UVPP_PCDN` 等继续生效，内部映射到对应插件，
-  configure 日志打印「旧开关 -> 新插件」映射，至少保留到 3.x 生命周期结束。
-- 关闭插件时：不添加其源文件、不查找其外部依赖、不安装其公共头/插件清单；对应符号不进入库，
-  调用方在链接期或运行期按既有错误码语义得到 `UV_ENOTSUP`/未定义（保持与当前关闭行为一致）。
-- 插件之间不得互相 `#include` 公共/私有头；需要协作时通过 `core`/`transport` 的接口或回调。
-- 插件可独立测试/独立示例：`cmake --build build --target uvpp_plugin_pcdn_test`；
-  全量测试目标仍聚合成 `uvpp_tests` 以保持 CI 兼容。
-- 第三方依赖声明集中在插件清单与 `THIRD_PARTY_NOTICES.md`，关闭插件不触发 `find_package`
-  （QUIC/msquic、TLS/OpenSSL、zlib、Mars xlog 等）。
+1. `scripts/ci/check_layers.py` 读取上述模块表，扫描 `include/`、`src/`、`tests/`、`examples/`
+   的 uvpp include，发现违规即 CI 失败；`--report` 模式供 R0 盘点当前违规清单。
+2. 公共头自包含检查：每个 `include/uvpp/<module>/*.h` 单独 `-fsyntax-only`，且只依赖其允许层。
+3. 兼容转发头检查：每个旧 `include/uvpp/<name>.h` 必须只包含一行
+   `#include <uvpp/<module>/<name>.h>`，可独立编译；禁止在转发头写实现或额外声明。
+4. CMake 按 `cmake/modules/<module>.cmake` 维护源清单与模块特性宏；最终仍聚合成单一
+   `uvpp` 库与 `uvpp::uvpp` 导出目标（不在本轮拆成多个公开库，避免 ABI 与链接顺序风险）。
 
 ---
 
-## 5. 对外 API 兼容策略
+## 4. 分阶段实施计划（v4.20.0–v4.24.0）
 
-重构是**物理布局 + 构建组织**调整，不是公共 API 重命名：
+### R0 / v4.20.0 — 清单、映射与守护基线（不改文件位置）
 
-1. **旧 include 路径永久保留转发头**（至少整个 3.x）：
-   `include/uvpp/stream.h` 变成：
-   ```cpp
-   #pragma once
-   #include <uvpp/transport/stream.h>
-   ```
-   所有原 `#include <uvpp/xxx.h>`、`uvpp::` 命名空间、类/函数签名、错误码语义不变。
-   新代码鼓励使用新路径；安装包同时安装转发头，`uvpp/uvpp.h` 包含全部新路径。
-2. **旧 CMake 选项与变量继续有效**：`UVPP_BUILD_SHARED`、`UVPP_DEPS_SHARED`、`UVPP_BUILD_TESTS`、
-   `UVPP_BUILD_EXAMPLES`、`UVPP_LIBUV_PROVIDER`、`UVPP_TLS`、`UVPP_QUIC`、`UVPP_KCP`、
-   `UVPP_HTTP`、`UVPP_FEC`、`UVPP_DNS`、`UVPP_FS`、`UVPP_FILTER_ZLIB`、`UVPP_FILTER_CRYPTO`、
-   `UVPP_METRICS`、`UVPP_LOG_MMAP`、`UVPP_LOG_MARS_XLOG`、`UVPP_MSQUIC_ROOT` 等名称与默认值不变。
-3. **安装包目标不变**：`find_package(uvpp 3.x)` 仍得到 `uvpp::uvpp`；安装路径
-   `include/uvpp/...`、`lib/cmake/uvpp/...` 不变；`tests/package-consumer/` 必须继续只靠
-   `CMAKE_PREFIX_PATH` 配置/构建/运行通过。
-4. **ABI 基线**：共享库 `SONAME` 维持 `libuvpp.so.3`；R1 前后用导出符号快照
-   （`nm -D --defined-only` 排序 diff）确认只有新增/无意外删除；若确实需要移除符号，
-   在 CHANGELOG 标 BREAKING 并升级主版本（不在 3.x 内做）。
-5. **旧测试/示例不改逻辑**：R1 只改 include 和 CMake 路径，测试断言不改，证明行为未变；
-   新增测试只针对新分层/插件裁剪/转发头。
+- 产出 `docs/LAYOUT-MAP.md`：140 个模块头 + 2 个根入口 -> 模块目录、每个 `src/*.cc`
+  归属、测试/示例归属表；记录当前 142 个公共头（另 8 个 `detail/` 内部头）、125 源、
+  104 测试源、54 示例、860 用例基线。
+- 新增 `scripts/ci/check_layers.py`（先 `--report` 输出当前跨层 include 与循环依赖，不阻断）。
+- 采集基线：共享库导出符号排序快照、安装清单、package-consumer 输出、默认构型测试结果。
+- 验证守护规则可执行：人为在临时副本中加一条 `core -> transport` include，报告能命中。
 
----
+### R1 / v4.21.0 — 叶子模块迁移：core / platform / observability / rpc
 
-## 6. 分阶段实施计划（v3.78–v3.82）
+- 先迁依赖最少的四组：`include/uvpp/{core,platform,observability,rpc}/` 与对应
+  `src/` 目录；对应的旧路径公共头逐个生成一行转发头（含 `detail/` 已下沉项）。
+- 更新 `uvpp.h` 伞头为模块新路径；更新库内 include 为 `<uvpp/<module>/...>`；`detail/`
+  中归属明确的头下沉并保留旧路径转发。
+- `cmake/modules/` 建立四模块源列表并接入 `uvpp` 目标；现有开关与 `UVPP_API` 不变。
+- **验收**：全量 `uvpp_tests` 860 通过；旧 include 路径/新 include 路径各写临时编译用例通过；
+  导出符号 diff 与 R0 一致（0 删除）；`check_layers.py` 对已迁移模块零违规。
 
-### R0 / v3.78 — 盘点与守护基线
+### R2 / v4.22.0 — 传输与协议模块：transport / web / resilience
 
-- 产出 `docs/LAYOUT-MAP.md`：97 个头文件 + 源文件 -> `core/transport/platform/plugins` 精确映射；
-- 新增 `scripts/ci/check_layers.py`（初版只报告，不阻断），列出当前跨层 include；
-- 记录基线：`nm -D` 导出符号、安装清单、公共头列表、测试数（709/730）与 45 示例；
-- 在 CI 增加 `layout-check` 草稿作业（允许失败，仅提示）。
-- **验收**：映射表覆盖 100% 公共头；默认构建/test 不变。
+- 迁 `include/uvpp/{transport,web,resilience}/` 与 `src/` 同名目录；`filter_internal.h`
+  归 `web`，`sha1_internal.h` 归 `core`（R0 定稿）。
+- 迁既有 `src/transport/*.cc` 到新路径/规范命名，保持文件名可对应头；更新 `transport`
+  路由/迁移相关 include。
+- 归位相关测试到 `tests/unit/{transport,web,resilience}/`（不改变任何断言）。
+- **验收**：默认构型 + TLS/Zlib/QUIC 可选构型（若环境具备）编译测试通过；分层检查强制
+  阻断；安装头路径与转发头完整；`package-consumer` 通过。
 
-### R1 / v3.79 — 公共头与实现的物理迁移（兼容转发头）
+### R3 / v4.23.0 — P2P / 信令 / PCDN 模块
 
-- 按 `LAYOUT-MAP` 移动 `include/uvpp/*.h` 到 `core/`、`transport/`、`platform/`、`plugins/` 子目录；
-  原路径全部生成转发头；
-- 移动 `src/*.cc` 到对应 `src/<layer>/[plugin]/`，更新内部 include 为稳定新路径；
-- `detail/` 按归属下沉（如 `core/detail`、`transport/detail`），对外 `uvpp/detail/*` 保留兼容转发；
-- 安装规则递归安装全部公共头与转发头；`uvpp/uvpp.h` 更新为新路径。
-- **验收**：**不改测试与示例**编译后全量通过；旧 include 路径与新 include 路径各写一个编译用例；
-  `check_layers.py` 无违规；导出符号 diff 与基线一致（允许新增转发无关符号为 0 变化）。
+- 迁 `include/uvpp/{p2p,signaling,pcdn}/` 与 `src/`；`src/transfer/` 归 `src/pcdn/transfer/`；
+  `p2p_metrics.h`/`p2p_scenario_metrics.h` 保留在 `p2p/`（避免 observability 反向依赖业务）。
+- 更新 P2P/信令/PCDN 相关内部 include 与 CMake 源清单；`docs/uvnp_v2.proto` 与
+  `PROTOBUF.md` 仅更新注释路径引用，不改线格式。
+- 归位对应测试与示例；`tests/unit/transport/` 中跨模块用例移到 `tests/integration/`。
+- **验收**：KCP/UVNP/P2P/PCDN/信令相关全量测试通过（当前 860 + 既有专项）；四平台交叉
+  编译源文件清单更新后仍通过可编译子集；package-consumer 通过。
 
-### R2 / v3.80 — CMake 模块化与插件清单
+### R4 / v4.24.0 — 测试、示例、脚本与文档收尾 + 全量矩阵
 
-- 拆分 `cmake/modules/`：`core.cmake`、`transport.cmake`、`platform.cmake`、`plugins/<name>.cmake`；
-- 建立内部目标 `uvpp_core` / `uvpp_platform` / `uvpp_transport` / `uvpp_plugin_*`，
-  聚合成 `uvpp` 与 `uvpp::uvpp`；保持静态/共享与 `UVPP_DEPS_SHARED` 四组合行为；
-- 插件开关迁移为 `UVPP_PLUGIN_<NAME>`，旧开关映射别名；自动发现插件清单；
-- 加 `uvpp_plugin_<name>` 独立测试/示例目标。
-- **验收**：四组合（static/shared uvpp × static/shared deps）全部构建通过；旧选项逐个等价；
-  关闭某插件后 configure 日志确认未查找其外部依赖、未编译其源文件；
-  `check_layers.py` 在 CI 强制阻断。
-
-### R3 / v3.81 — 测试、示例、脚本按模块归位
-
-- 测试文件迁移到 `tests/unit/<layer>/[plugin]/`，跨模块用例到 `tests/integration/`，
-  公共夹具 `tests/support/`；测试框架保持 `test_framework.h` 兼容宏；
-- 示例迁移到 `examples/<layer>/[plugin]/`，`examples/CMakeLists.txt` 按模块生成目标；
-- 构建/交叉脚本整理到 `scripts/build/`、`scripts/cross/`、`scripts/ci/`；
-- 更新 CMakePresets/CI 路径引用。
-- **验收**：测试数量与 R0 基线一致（709/730）；45 个示例全部构建并 exit 0；
-  一键交叉编译脚本与 Windows/Linux/Android/macOS 基础验证路径不回归。
-
-### R4 / v3.82 — 插件目录收口与全量 CI
-
-- 可选：把插件实现/测试/示例进一步收进 `plugins/<name>/`（清单自包含），顶层 CMake
-  只保留发现逻辑；评估收益后再决定是否执行，不做无收益的二次搬迁；
-- 清理残余平铺文件；`docs/LAYOUT-MAP.md` 更新为最终布局；README/目录结构说明/THIRD_PARTY 更新；
-- 全量 CI 矩阵：Linux GCC/Clang（默认、shared、四组合）、Ubuntu 22.04 容器、Windows MSVC
-  Debug/Release、macOS arm64、Android arm64、iOS 基础验证、QUIC/TLS/Zlib/Log/Metrics 开关、
-  package-consumer、旧头转发编译、分层检查。
-- **验收**：全矩阵绿；`find_package(uvpp)` 旧消费者不修改源码即可通过；无 BREAKING 记录。
+- `tests/test_*.cc` 按模块迁入 `tests/unit/<module>/`，跨模块放 `tests/integration/`；
+  公共夹具移到 `tests/support/`；`test_main.cc` 与 CMake 测试注册路径同步。
+- 54 个示例按模块迁入 `examples/<module>/`；更新 `CMakePresets.json`、CI workflow、
+  `README.md` 目录树/公共头列表、`docs/DESIGN.md` 与 `THIRD_PARTY_NOTICES.md`。
+- 清理 `include/uvpp/` 根目录除 `uvpp.h`/`version.h` 外的平铺头（仅剩 124 个转发头）；
+  `detail/` 旧路径同样只留转发；`include/uvpp/transfer/` 迁入 `pcdn/transfer/` 后旧路径保留
+  转发头；不再保留空目录。
+- 全量矩阵：Linux GCC 默认/shared/static、ASan/UBSan 可选、Windows MSVC、macOS arm64、
+  Android arm64、iOS 可编译子集、package-consumer、旧/新 include 兼容、分层检查。
+- **验收**：860 用例全绿（或只增不减）；54 示例构建 exit 0；`nm -D` 导出符号无删除；
+  `find_package(uvpp 4.0)` consumer 不改源码通过；文档目录树与真实树一致。
 
 ---
 
-## 7. CI 与验证清单
+## 5. 兼容与回退策略
 
-| 检查 | 内容 | 失败即阻断 |
+1. **旧路径转发头永久保留在 4.x**：`include/uvpp/<name>.h` -> `#include <uvpp/<module>/<name>.h>`；
+   安装包同时安装新路径与转发头。是否在 v5 移除转发头须单独立项，不在本计划内。
+2. **公共 API / ABI 不变**：不重命名命名空间、类、枚举、错误码、宏或 CMake 选项；
+   `uvpp::uvpp` 目标、`UVPP_API`、`libuvpp.so.4` SONAME 不变。
+3. **CMake 选项保持别名**：`UVPP_HTTP`、`UVPP_KCP`、`UVPP_QUIC`、`UVPP_TLS`、`UVPP_FEC`、
+   `UVPP_DNS`、`UVPP_FS`、`UVPP_PCDN`、`UVPP_TRANSFER_RANGE`、`UVPP_P2P_*` 等全部保留原
+   名称/默认值；`cmake/modules/*.cmake` 只重构其实现来源与文件清单。
+4. **逐阶段独立提交可回退**：R1/R2/R3 文件迁移与转发头在同一提交内配对，回退单提交即恢复
+   上一布局；不把跨阶段改动混在一个提交里。
+5. **不做的范围**：不拆多个公开动态库、不改 namespace、不移动 `third_party/`、不修改协议
+   线格式或磁盘格式、不动 `version.h` 版本唯一来源方案。
+
+---
+
+## 6. 验证清单（每阶段必跑）
+
+| 检查 | 命令/方式 | 通过标准 |
 | --- | --- | --- |
-| 分层检查 | `check_layers.py` 扫描 include 方向 | 是 |
-| 头文件自包含 | 每个公共头与新路径头单独 `-fsyntax-only` | 是 |
-| 转发头兼容 | 每个旧路径生成 `#include <新路径>` 并可编译 | 是 |
-| 旧选项等价 | 遍历旧 CMake 选项 -> 新插件开关，检查配置/编译行为 | 是 |
-| 插件裁剪 | 每个插件 OFF 全量构建 + ON 对应测试；OFF 时无依赖查找 | 是 |
-| 安装包消费者 | `tests/package-consumer` 仅靠 `CMAKE_PREFIX_PATH` | 是 |
-| 符号基线 | 共享库导出符号 diff 无意外减少 | 是 |
-| 全量测试/示例 | 默认构型 + QUIC 构型；示例 exit 0 | 是 |
-| 跨平台交叉 | Linux x64/aarch64、Android armv7/arm64、macOS/iOS 基础库 | 是 |
+| 分层依赖 | `python3 scripts/ci/check_layers.py` | 0 违规，R1 起阻断 CI |
+| 头文件自包含 | 遍历 `include/uvpp/**/*.h` 单独 `-fsyntax-only` | 全部通过 |
+| 转发头兼容 | 编译仅 `#include <uvpp/<old>.h>` 的临时 TU | 全部可编译，包含同一类型 |
+| 全量单测 | `cmake --build build --target uvpp_tests -j2 && ./build/uvpp_tests` | **860 tests, 0 failed** |
+| 安装与 consumer | `cmake --install ...` + `tests/package-consumer` | `find_package(uvpp 4.0)` 通过且版本一致 |
+| 符号基线 | `nm -D --defined-only libuvpp.so | sort` 对比 R0 | 无意外删除 |
+| 示例 | `cmake --build build --target uvpp_examples`（按实际目标名） | 54 示例编译/入口 exit 0 |
+| 跨平台 | Windows x86_64 / Linux aarch64 / macOS arm64 / Android arm64 / iOS 可编子集 | 编译通过，按平台能力说明结果 |
 
 ---
 
-## 8. 风险与回退
+## 7. 风险与缓解
 
-- **风险 1：公共头路径迁移破坏消费者** -> 全部旧路径保留转发头，R1 单独提交可回退；
-  测试同时编译旧/新路径。
-- **风险 2：CMake 内部目标拆分改变链接顺序/符号导出** -> 保持最终 `uvpp::uvpp` 聚合目标与
-  `UVPP_API` 导出规则不变；用符号快照与 package-consumer 验证；按插件逐批迁移，每批可独立回退。
-- **风险 3：分层判定争议导致反复搬迁** -> R0 先产出映射表并冻结；后续改动只允许在新目录内调整，
-  不再搬旧文件。
-- **风险 4：插件间隐式依赖** -> `check_layers.py` 禁止插件互相 include；需要协作走
-  core/transport 接口或可注册回调。
+- **消费者破坏**：全部旧路径保留转发头，并加独立编译用例；R1 起每阶段跑 package-consumer。
+- **循环依赖暴露**：R0 先用 `check_layers.py --report` 看清现状，必要时允许在 `transport`
+  内做内部拆分而不是让 `core` 反向依赖；映射表冻结后再迁移。
+- **CMake 源列表遗漏/重名**：每阶段用 `cmake --build` 全量链接 + 安装清单检查；`src/` 与
+  `include/` 同名对应，内部头放 `detail/` 不进公共清单。
+- **长时间重构与功能开发冲突**：每阶段独立提交且构建全绿后推送；新功能在 R0 冻结后直接
+  按新目录落位，不再往根目录加平铺文件。
+- **回退**：任一阶段回归通过 `git revert <阶段提交>` 即可恢复，无需数据迁移。
 
 ---
 
-## 9. 给 Agent 的一句话计划
+## 8. 给实现 Agent 的一句话计划
 
-> 在不破坏任何消费者源码与 `uvpp::uvpp` 包接口的前提下，把平铺的 uvpp 仓库重组为
-> `core / transport / platform / plugins` 四层，公共头用旧路径转发保持兼容、实现/测试/示例/脚本
-> 按层归位、插件清单化可裁剪，并以分层检查、符号基线、四组合构建、全量 CI 与 package-consumer
-> 验证重构无回归。
+> 按 `core/platform/transport/web/p2p/signaling/pcdn/resilience/observability/rpc` 十个模块，
+> 先把 142 个公共头（140 模块头 + 2 根入口）、125 个源文件、测试与示例的映射冻结在 `docs/LAYOUT-MAP.md` 并用
+> `check_layers.py` 守住依赖方向，再分批迁移文件、为所有旧 `include/uvpp/<name>.h` 保留
+> 一行转发头、同步 `cmake/modules/*.cmake`，每阶段用 860 用例、符号基线、安装 consumer 与
+> 跨平台矩阵验证，API/ABI/协议线格式一律不变。
