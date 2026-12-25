@@ -13,7 +13,7 @@
 #include <uvpp/p2p_path.h>
 #endif
 #if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
-#include <uvpp/kcp_migration.h>
+#include <uvpp/kcp_auth.h>
 #endif
 
 #include <array>

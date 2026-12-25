@@ -18,9 +18,6 @@
 #include <uvpp/go.h>
 #include <uvpp/random.h>
 #include <uvpp/task.h>
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
-#include <uvpp/kcp_conv.h>
-#endif
 
 namespace uvpp {
 namespace p2p {
@@ -28,12 +25,13 @@ namespace {
 
 constexpr std::uint16_t kPmpPort = 5351;
 constexpr std::size_t kInboxDepth = 32;
-/// Every ikcp datagram is a 24 byte header at minimum; anything shorter cannot be one.
-constexpr std::size_t kKcpMinDatagram = 24;
+/// Every KCP v2 frame is a 29 byte header at minimum; anything shorter cannot be one.
+constexpr std::size_t kKcpMinDatagram = 29;
 
-std::uint32_t LoadLe32(const std::uint8_t* p) {
-  return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
-         (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+std::uint64_t LoadLe64(const std::uint8_t* p) {
+  std::uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) v |= static_cast<std::uint64_t>(p[i]) << (i * 8);
+  return v;
 }
 
 std::uint32_t LoadBe32(const std::uint8_t* p) {
@@ -78,7 +76,7 @@ struct Socket::Impl {
   /// drops what is not its answer. Dropping is safe because the alternative - putting it
   /// back - would let a flood of foreign packets starve the real answer.
   std::shared_ptr<Channel<Inbox>> inbox;
-  std::map<std::uint32_t, std::weak_ptr<KcpStream>> sessions;
+  std::map<std::uint64_t, std::weak_ptr<KcpStream>> sessions;
   std::shared_ptr<Channel<std::shared_ptr<KcpStream>>> accept;
   bool server_mode = false;
   KcpOptions server_config;
@@ -86,13 +84,6 @@ struct Socket::Impl {
   bool gateway_resolved = false;
   P2pStats stats;
   std::optional<TokenBucket> unknown_bucket;
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
-  std::shared_ptr<KcpConvNegotiator> negotiator;
-  bool migration_enabled = false;
-  KcpMigrationOptions migration_options;
-  std::shared_ptr<KcpAuthProvider> migration_provider;
-  std::map<std::uint16_t, std::shared_ptr<Channel<KcpHandshakeReply>>> pending_dials;
-#endif
 
   bool AllowUnclassified() {
     if (!unknown_bucket.has_value()) {
@@ -107,7 +98,7 @@ struct Socket::Impl {
 
   void Dispatch(const Endpoint& from, std::string_view data);
   Result<Endpoint> ResolveGateway();
-  void Forget(std::uint32_t conv) { sessions.erase(conv); }
+  void Forget(std::uint64_t conv) { sessions.erase(conv); }
 
   Task<Result<StunReply>> StunExchange(const Endpoint& to, const stun::Message& request,
                                        std::chrono::milliseconds timeout, int attempts,
@@ -122,35 +113,6 @@ struct Socket::Impl {
 void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
   ++stats.datagrams;
   const auto* bytes = reinterpret_cast<const std::uint8_t*>(data.data());
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
-  const auto span = std::span<const std::uint8_t>(bytes, data.size());
-  if (negotiator && IsKcpControl(span)) {
-    ++stats.kcp;
-    std::uint16_t pong_a = 0;
-    bool is_pong = false;
-    if (auto decoded = DecodeKcpControl(span);
-        decoded && (*decoded).type == KcpControlMessage::Type::kPong) {
-      is_pong = true;
-      pong_a = (*decoded).a;
-    }
-    auto reply = negotiator->HandleControl(span, MonotonicNanos() / 1000000ull);
-    if (reply.send_control && !reply.control_datagram.empty()) {
-      (void)socket->TrySend(from, reply.control_datagram);
-    }
-    if (is_pong) {
-      auto it = pending_dials.find(pong_a);
-      if (it != pending_dials.end() &&
-          (reply.established || reply.status == UV_ECONNREFUSED ||
-           reply.status == UV_EACCES || reply.status == UV_EPROTO ||
-           reply.status == UV_EEXIST || reply.status == UV_EBUSY ||
-           reply.status == UV_EADDRINUSE)) {
-        (void)it->second->TrySend(reply);
-        pending_dials.erase(it);
-      }
-    }
-    return;
-  }
-#endif
 
   // 1. STUN: the magic cookie sits at a fixed offset and is 32 bits of 0x2112A442.
   //    Checking it first is deliberate - a STUN answer can come from any source
@@ -170,13 +132,13 @@ void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
     (void)inbox->TrySend(std::move(box));
     return;
   }
-  // 3. KCP: conv in the first four bytes, little endian (ikcp wire order).
+  // 3. KCP: 64-bit conv in the first eight bytes, little endian (v2 wire order).
   if (data.size() < 8) {
     ++stats.unknown;
     (void)AllowUnclassified();
     return;
   }
-  const std::uint32_t conv = LoadLe32(bytes);
+  const std::uint64_t conv = LoadLe64(bytes);
   auto found = sessions.find(conv);
   if (found != sessions.end()) {
     if (auto session = found->second.lock()) {
@@ -203,30 +165,6 @@ void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
     ++stats.kcp_rejected;
     return;
   }
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
-  if (negotiator) session->AttachConvRegistry(negotiator->registry());
-  if (migration_enabled) {
-    if (!negotiator) {
-      session->Abort();
-      ++stats.kcp_rejected;
-      return;
-    }
-    auto info = negotiator->registry()->FindActive(conv);
-    if (!info) {
-      session->Abort();
-      ++stats.kcp_rejected;
-      return;
-    }
-    if (auto rc = session->ConfigureMigration(info->peer_id, info->session_token,
-                                              info->session_tag, migration_options,
-                                              migration_provider);
-        !rc) {
-      session->Abort();
-      ++stats.kcp_rejected;
-      return;
-    }
-  }
-#endif
   sessions.emplace(conv, std::weak_ptr<KcpStream>(session));
   ++stats.kcp_sessions;
   ++stats.kcp;
@@ -468,13 +406,13 @@ Task<Result<std::shared_ptr<KcpStream>>> Socket::DialKcp(Endpoint peer, KcpOptio
   // Pick a conv nobody on this port uses. A collision would silently cross the streams,
   // so it is checked against the live table (and against dead-but-present entries, which
   // `Feed` would resurrect).
-  std::uint32_t conv = 0;
+  std::uint64_t conv = 0;
   for (int attempt = 0; attempt < 16; ++attempt) {
     std::uint64_t drawn = 0;
     if (const int rc = RandomUInt64(&drawn); rc < 0) {
       co_return Error(rc);
     }
-    conv = static_cast<std::uint32_t>(drawn & 0x7FFFFFFFu);
+    conv = drawn;
     if (conv == 0) {
       continue;
     }
@@ -514,120 +452,6 @@ void Socket::SetKcpServer(KcpOptions config, std::size_t backlog) {
   }
 }
 
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
-Result<void> Socket::AttachKcpConvNegotiator(std::shared_ptr<KcpConvNegotiator> negotiator) {
-  if (negotiator == nullptr || !negotiator->options().enable_conv_negotiation) {
-    return Error(UV_EINVAL);
-  }
-  impl_->negotiator = std::move(negotiator);
-  return Result<void>{};
-}
-
-Result<void> Socket::ConfigureKcpMigration(KcpMigrationOptions options,
-                                           std::shared_ptr<KcpAuthProvider> provider) {
-  if (impl_->negotiator == nullptr) return Error(UV_EINVAL);
-  if (options.payload_auth && provider == nullptr) return Error(UV_EINVAL);
-  impl_->migration_options = options;
-  impl_->migration_provider = std::move(provider);
-  impl_->migration_enabled = true;
-  return Result<void>{};
-}
-
-Task<Result<std::shared_ptr<KcpStream>>> Socket::DialKcpNegotiated(
-    Endpoint peer, KcpNegotiatedDialOptions options, CancelToken token) {
-  if (impl_->negotiator == nullptr || !impl_->negotiator->options().enable_conv_negotiation ||
-      !peer.valid() || options.peer_id.empty() || options.session_token.empty() ||
-      options.retry_interval.count() <= 0 || options.max_attempts <= 0 ||
-      (options.negotiator != nullptr && options.negotiator != impl_->negotiator)) {
-    co_return Error(UV_EINVAL);
-  }
-  auto migration = options.migration;
-  auto provider = options.provider;
-  if (provider == nullptr && impl_->migration_enabled) {
-    migration = impl_->migration_options;
-    provider = impl_->migration_provider;
-  }
-  if (migration.payload_auth && provider == nullptr) {
-    co_return Error(UV_EINVAL);
-  }
-  if (token.cancelled()) co_return Error(UV_ECANCELED);
-  if (impl_->sessions.size() >= impl_->options.max_sessions) {
-    co_return Error(UV_EMFILE);
-  }
-
-  auto ping = impl_->negotiator->BeginInitiator(
-      options.peer_id, options.session_token, MonotonicNanos() / 1000000ull);
-  if (!ping) co_return Error(ping.error());
-  auto decoded = DecodeKcpControl(std::span<const std::uint8_t>(
-      reinterpret_cast<const std::uint8_t*>(ping->data()), ping->size()));
-  if (!decoded || (*decoded).type != KcpControlMessage::Type::kPing) {
-    co_return Error(UV_EPROTO);
-  }
-  const std::uint16_t a = (*decoded).a;
-  auto result = std::make_shared<Channel<KcpHandshakeReply>>(1);
-  impl_->pending_dials.emplace(a, result);
-  struct PendingGuard {
-    Impl* impl;
-    std::uint16_t a;
-    bool armed = true;
-    ~PendingGuard() {
-      impl->pending_dials.erase(a);
-      if (armed) impl->negotiator->CancelInitiator(a);
-    }
-  } guard{impl_.get(), a};
-
-  auto timeout = impl_->negotiator->options().handshake_timeout;
-  if (timeout.count() <= 0) timeout = std::chrono::milliseconds(1);
-  Deadline total(impl_->loop, timeout, token);
-  for (int attempt = 0; attempt < options.max_attempts; ++attempt) {
-    if (token.cancelled()) co_return Error(UV_ECANCELED);
-    if (total.expired()) {
-      co_return Error(token.cancelled() ? UV_ECANCELED : UV_ETIMEDOUT);
-    }
-    if (const int sent = impl_->socket->TrySend(peer, *ping); sent < 0 && sent != UV_EAGAIN) {
-      co_return Error(sent);
-    }
-    Deadline step(impl_->loop, options.retry_interval, total.Token());
-    for (;;) {
-      auto reply = co_await result->Recv(step.Token());
-      if (reply) {
-        if (!(*reply).established) co_return Error((*reply).status);
-        if (impl_->sessions.size() >= impl_->options.max_sessions) {
-          impl_->negotiator->registry()->ReleaseConv((*reply).conv);
-          co_return Error(UV_EMFILE);
-        }
-        auto active = impl_->negotiator->registry()->FindActive((*reply).conv);
-        if (!active) {
-          impl_->negotiator->registry()->ReleaseConv((*reply).conv);
-          co_return Error(UV_ENOENT);
-        }
-        auto session = KcpStream::Adopt(impl_->socket, peer, options.config, (*reply).conv);
-        if (!session) {
-          impl_->negotiator->registry()->ReleaseConv((*reply).conv);
-          co_return Error(UV_ENOMEM);
-        }
-        session->AttachConvRegistry(impl_->negotiator->registry());
-        if (auto rc = session->ConfigureMigration(active->peer_id, active->session_token,
-                                                   active->session_tag, migration, provider);
-            !rc) {
-          session->Abort();
-          co_return Error(rc.error());
-        }
-        guard.armed = false;
-        impl_->sessions.emplace((*reply).conv, std::weak_ptr<KcpStream>(session));
-        ++impl_->stats.kcp_sessions;
-        co_return session;
-      }
-      if (token.cancelled()) co_return Error(UV_ECANCELED);
-      if (total.expired()) {
-        co_return Error(token.cancelled() ? UV_ECANCELED : UV_ETIMEDOUT);
-      }
-      break;  // retry window elapsed: resend Ping
-    }
-  }
-  co_return Error(token.cancelled() ? UV_ECANCELED : UV_ETIMEDOUT);
-}
-#endif
 
 Task<Result<std::shared_ptr<KcpStream>>> Socket::AcceptKcp(CancelToken token) {
   if (token.cancelled()) {

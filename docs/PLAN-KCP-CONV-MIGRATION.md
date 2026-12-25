@@ -1,5 +1,8 @@
 # KCP 完整握手 + 会话 + 连接迁移规划（v4.03–v4.05）
 
+
+> **v4.17 最终决定（已取代下文 32 位方案）**：KCP 只保留 64 位 conv 实现和接口。原 `kcp_conv.{h,cc}`、`KcpConvNegotiator`、`KcpSessionRegistry`、`DialNegotiated`、`Attach*Conv*` 与 32 位 UVKC Ping/Pong 路径已删除；`KcpMigrationState` 保留的 AEAD/PlainTag 迁移已改为 conv64 外层头。当前状态以 `docs/PLAN-CONV64.md` 与 `docs/DESIGN_KCP_V2.md` 为准，下文仅作 v4.03–v4.05 历史记录。
+
 > 状态：**v4.03、v4.04、v4.05 全部落地（已完成）**。排期 **v4.03–v4.05**，接在下载调度计划（v3.99–v4.02）之后。
 > 目标：为 uvpp 的 KCP 会话补齐 **conv 分量协商**、**Ping/Pong 一次往返握手**、**4 字节
 > session_tag 绑定**，以及 **密文认证 / 明文 Tag 双路径连接迁移**；在不修改 vendored `ikcp`

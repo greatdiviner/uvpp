@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 4.16.0
+  VERSION 4.17.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -148,7 +148,7 @@ option(UVPP_KCP
   "Build the KCP transport core (uvpp::KcpConn / uvpp::KcpStream); vendors MIT-licensed ikcp"
   ON)
 option(UVPP_KCP_CONV_MIGRATION
-  "Build KCP Ping/Pong conv negotiation, session tag and migration core (uvpp::KcpSessionRegistry)"
+  "Build the KCP 64-bit conv protocol core (KcpV2Frame/Demux/Negotiator/PathValidator) and migration envelope; no 32-bit conv path"
   ON)
 option(UVPP_P2P_NEGOTIATION
   "Build the unified P2P negotiation layer (UVNP messages, selection, signaling transport race)"
@@ -619,7 +619,7 @@ if(UVPP_KCP)
   endif()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP=1)
   if(UVPP_KCP_CONV_MIGRATION)
-    target_sources(uvpp PRIVATE src/kcp_conv.cc src/kcp_migration.cc src/kcp_v2.cc)
+    target_sources(uvpp PRIVATE src/kcp_migration.cc src/kcp_v2.cc)
     target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP_CONV_MIGRATION=1)
   else()
     target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP_CONV_MIGRATION=0)
@@ -1158,8 +1158,8 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_KCP)
     target_sources(uvpp_tests PRIVATE tests/test_kcp.cc tests/test_kcp_stream.cc)
     if(UVPP_KCP_CONV_MIGRATION)
-      target_sources(uvpp_tests PRIVATE tests/test_kcp_conv.cc tests/test_kcp_migration.cc
-                                       tests/test_kcp_dial.cc tests/test_kcp_v2.cc)
+      target_sources(uvpp_tests PRIVATE tests/test_kcp_migration.cc tests/test_kcp_v2.cc
+                                       tests/test_kcp_v2_conn.cc)
     endif()
   endif()
   if(UVPP_P2P_NEGOTIATION)
@@ -1249,7 +1249,6 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   if(UVPP_KCP)
     list(APPEND _uvpp_examples kcp_echo)
     if(UVPP_KCP_CONV_MIGRATION)
-      list(APPEND _uvpp_examples kcp_conv_migration)
     endif()
   endif()
   if(UVPP_HTTP)

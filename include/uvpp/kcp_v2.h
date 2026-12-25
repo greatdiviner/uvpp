@@ -6,7 +6,7 @@
 
 #include <uvpp/endpoint.h>
 #include <uvpp/export.h>
-#include <uvpp/kcp_migration.h>
+#include <uvpp/kcp_auth.h>
 #include <uvpp/result.h>
 
 #include <array>
@@ -463,6 +463,12 @@ class UVPP_API KcpV2Demux final {
  public:
   using InputCallback =
       std::function<void(std::uint64_t conv, std::span<const std::uint8_t> payload)>;
+  /// Optional richer input callback: receives the decoded 29-byte header
+  /// alongside the authenticated plaintext payload, so a KCP v2 kernel can
+  /// reconstruct/consume the frame without re-parsing the wire header.
+  using FrameInputCallback = std::function<void(std::uint64_t conv,
+                                                const KcpV2Header& header,
+                                                std::span<const std::uint8_t> payload)>;
   using NegotiationCallback =
       std::function<std::optional<std::string>(std::span<const std::uint8_t> ping,
                                                const Endpoint& src, std::uint64_t now_ms)>;
@@ -477,6 +483,8 @@ class UVPP_API KcpV2Demux final {
   KcpV2Demux& operator=(const KcpV2Demux&) = delete;
 
   void SetInputCallback(InputCallback callback) { input_ = std::move(callback); }
+  /// Takes precedence over SetInputCallback() when non-null.
+  void SetFrameInputCallback(FrameInputCallback callback) { frame_input_ = std::move(callback); }
   void SetNegotiationCallback(NegotiationCallback callback) { negotiation_ = std::move(callback); }
   void SetChallengeSender(ChallengeSender callback) { challenge_sender_ = std::move(callback); }
   void SetReplySender(ReplySender callback) { reply_ = std::move(callback); }
@@ -520,6 +528,7 @@ class UVPP_API KcpV2Demux final {
   std::unordered_map<std::uint64_t, Session> sessions_;
   std::unordered_map<std::string, std::uint64_t> auth_fail_by_source_;
   InputCallback input_;
+  FrameInputCallback frame_input_;
   NegotiationCallback negotiation_;
   ChallengeSender challenge_sender_;
   ReplySender reply_;

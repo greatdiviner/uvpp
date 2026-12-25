@@ -1312,8 +1312,7 @@ Result<P2pCommit> ReadCommitMessage(std::span<const std::uint8_t> bytes, std::ui
           commit.security = static_cast<P2pSecurityMode>(*v);
           break;
         case 8:
-          if (*v > 0xFFFFFFFFu) return Error(UV_EINVAL);
-          commit.conv = static_cast<std::uint32_t>(*v);
+          commit.conv = *v;
           break;
         case 9:
           if (*v > 0xFFFFFFFFu) return Error(UV_EINVAL);

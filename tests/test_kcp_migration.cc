@@ -43,6 +43,14 @@ void StoreLe32(std::uint8_t* p, std::uint32_t v) {
   p[2] = static_cast<std::uint8_t>((v >> 16) & 0xFF);
   p[3] = static_cast<std::uint8_t>((v >> 24) & 0xFF);
 }
+std::uint64_t LoadLe64(const std::uint8_t* p) {
+  std::uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) v |= static_cast<std::uint64_t>(p[i]) << (i * 8);
+  return v;
+}
+void StoreLe64(std::uint8_t* p, std::uint64_t v) {
+  for (int i = 0; i < 8; ++i) p[i] = static_cast<std::uint8_t>((v >> (i * 8)) & 0xFF);
+}
 
 std::uint64_t Mix(std::uint64_t h, std::string_view bytes) {
   for (unsigned char c : bytes) {
@@ -133,18 +141,19 @@ class FakeAuth final : public KcpAuthProvider {
   }
 };
 
-/// Minimal 24-byte+payload ikcp-looking segment for sequence/migration tests.
-std::string MakeKcp(std::uint32_t conv, std::uint32_t sn, std::size_t payload = 4) {
-  std::string out(24 + payload, '\0');
+/// Minimal 29-byte v2 header + payload segment for sequence/migration tests.
+std::string MakeKcp(std::uint64_t conv, std::uint32_t sn, std::size_t payload = 4) {
+  std::string out(29 + payload, '\0');
   auto* b = reinterpret_cast<std::uint8_t*>(out.data());
-  StoreLe32(b, conv);
-  b[4] = 0x51;  // push
-  b[5] = 0;
-  b[6] = 0x80;
-  b[7] = 0;
-  StoreLe32(b + 12, sn);
-  StoreLe32(b + 20, static_cast<std::uint32_t>(payload));
-  for (std::size_t i = 0; i < payload; ++i) b[24 + i] = static_cast<std::uint8_t>('a' + (sn + i) % 26);
+  StoreLe64(b, conv);
+  b[8] = 0;   // ctrl
+  b[9] = 0x51;  // push
+  b[10] = 0;  // frg
+  b[11] = 0x80;
+  b[12] = 0;
+  StoreLe32(b + 17, sn);
+  StoreLe32(b + 25, static_cast<std::uint32_t>(payload));
+  for (std::size_t i = 0; i < payload; ++i) b[29 + i] = static_cast<std::uint8_t>('a' + (sn + i) % 26);
   return out;
 }
 
@@ -171,7 +180,7 @@ uvpp::Task<void> WriteOnly(std::shared_ptr<KcpStream> stream, std::string text) 
   (void)co_await stream->Write(std::move(text));
 }
 
-KcpMigrationContext Context(std::uint32_t conv, std::string peer, std::string token,
+KcpMigrationContext Context(std::uint64_t conv, std::string peer, std::string token,
                             std::uint32_t tag, Endpoint primary) {
   KcpMigrationContext ctx;
   ctx.conv = conv;
@@ -216,7 +225,7 @@ UVPP_TEST(kcp_migration, sequence_window_fresh_duplicate_old_and_far) {
 UVPP_TEST(kcp_migration, ciphertext_envelope_roundtrip_binds_aad_and_provider) {
   auto auth = std::make_shared<FakeAuth>();
   const Endpoint epA = Endpoint::LoopbackIpv4(40001);
-  const std::uint32_t conv = 0x00020003u;
+  const std::uint64_t conv = 0x1234567800020003ull;
   const std::uint32_t tag = 0x11223344u;
   KcpMigrationOptions opts;  // payload_auth=true default
   auto sender = KcpMigrationState::Create(Context(conv, "peer-a", "tok-1", tag, epA), opts, auth);
@@ -227,13 +236,13 @@ UVPP_TEST(kcp_migration, ciphertext_envelope_roundtrip_binds_aad_and_provider) {
   const std::string kcp = MakeKcp(conv, 7, 12);
   auto wire = (*sender)->EncodeOutgoing(Bytes(kcp));
   CHECK_TRUE(static_cast<bool>(wire));
-  CHECK_TRUE(wire->size() >= uvpp::kKcpEncryptedHeaderSize + 24 + 40);
-  CHECK_EQ(LoadLe32(reinterpret_cast<const std::uint8_t*>(wire->data())), conv);
-  CHECK_EQ(std::memcmp(wire->data() + 4, "UVKE", 4), 0);
+  CHECK_TRUE(wire->size() >= uvpp::kKcpEncryptedHeaderSize + 29 + 40);
+  CHECK_EQ(LoadLe64(reinterpret_cast<const std::uint8_t*>(wire->data())), conv);
+  CHECK_EQ(std::memcmp(wire->data() + 8, "UVKE", 4), 0);
   // The ciphertext envelope carries no session_tag (and no plaintext payload).
   CHECK_TRUE(std::memcmp(wire->data(), &kcp[0], kcp.size()) != 0);
   bool tag_present = false;
-  for (std::size_t i = 4; i + 4 <= wire->size(); ++i) {
+  for (std::size_t i = 8; i + 4 <= wire->size(); ++i) {
     if (LoadLe32(reinterpret_cast<const std::uint8_t*>(wire->data() + i)) == tag) {
       tag_present = true;
       break;
@@ -279,7 +288,7 @@ UVPP_TEST(kcp_migration, ciphertext_envelope_roundtrip_binds_aad_and_provider) {
   CHECK_TRUE(!KcpMigrationState::Create(Context(conv, "peer-a", "", tag, epA), opts, auth));
   // Envelope version mismatch is malformed, not accepted.
   std::string bad_ver = *wire;
-  bad_ver[8] = 9;
+  bad_ver[12] = 9;
   CHECK_EQ((*receiver)->HandleIncoming(Bytes(bad_ver), epA, 1002).deliver, false);
 }
 
@@ -289,7 +298,7 @@ UVPP_TEST(kcp_migration, ciphertext_migration_auth_window_replay_and_rate_limit)
   const Endpoint epB = Endpoint::LoopbackIpv4(41002);
   const Endpoint epC = Endpoint::LoopbackIpv4(41003);
   const Endpoint epD = Endpoint::LoopbackIpv4(41004);
-  const std::uint32_t conv = 0x00030004u;
+  const std::uint64_t conv = 0xCAFEBABE00030004ull;
   const std::uint32_t tag = 0xA1B2C3D4u;
   KcpMigrationOptions opts;
   opts.migrate_min_interval = 2000ms;
@@ -363,7 +372,7 @@ UVPP_TEST(kcp_migration, plain_tag_requires_toggle_match_and_zero_tag_is_legal) 
   const Endpoint epA = Endpoint::LoopbackIpv4(42001);
   const Endpoint epB = Endpoint::LoopbackIpv4(42002);
   const Endpoint epC = Endpoint::LoopbackIpv4(42003);
-  const std::uint32_t conv = 0x00040005u;
+  const std::uint64_t conv = 0x0F0F0F0F00040005ull;
   KcpMigrationOptions plain_on;
   plain_on.payload_auth = false;
   plain_on.kcp_plain_auto_migrate = true;
@@ -376,9 +385,9 @@ UVPP_TEST(kcp_migration, plain_tag_requires_toggle_match_and_zero_tag_is_legal) 
   CHECK_TRUE(static_cast<bool>(sender) && static_cast<bool>(receiver));
   auto wire = (*sender)->EncodeOutgoing(Bytes(MakeKcp(conv, 5, 5)));
   CHECK_TRUE(static_cast<bool>(wire));
-  CHECK_EQ(wire->size(), uvpp::kKcpPlainTagHeaderSize + 24 + 5);
-  CHECK_EQ(LoadLe32(reinterpret_cast<const std::uint8_t*>(wire->data())), conv);
-  CHECK_EQ(LoadLe32(reinterpret_cast<const std::uint8_t*>(wire->data() + 4)), 0u);
+  CHECK_EQ(wire->size(), uvpp::kKcpPlainTagHeaderSize + 29 + 5);
+  CHECK_EQ(LoadLe64(reinterpret_cast<const std::uint8_t*>(wire->data())), conv);
+  CHECK_EQ(LoadLe32(reinterpret_cast<const std::uint8_t*>(wire->data() + 8)), 0u);
 
   auto ok = (*receiver)->HandleIncoming(Bytes(*wire), epA, 100);
   CHECK_TRUE(ok.deliver && ok.tagged && !ok.secure);
@@ -386,7 +395,7 @@ UVPP_TEST(kcp_migration, plain_tag_requires_toggle_match_and_zero_tag_is_legal) 
 
   // Tag mismatch: dropped and counted as invalid tag.
   std::string bad_tag = *wire;
-  StoreLe32(reinterpret_cast<std::uint8_t*>(bad_tag.data() + 4), 0xDEADBEEFu);
+  StoreLe32(reinterpret_cast<std::uint8_t*>(bad_tag.data() + 8), 0xDEADBEEFu);
   CHECK_EQ((*receiver)->HandleIncoming(Bytes(bad_tag), epA, 101).deliver, false);
   CHECK_EQ((*receiver)->stats().migrate_invalid_tag, 1ull);
 
@@ -452,32 +461,6 @@ UVPP_TEST(kcp_migration, stream_and_listener_configure_fail_closed_and_populate_
   const Endpoint ep = Endpoint::LoopbackIpv4(43001);
   KcpMigrationOptions opts;
 
-  std::shared_ptr<KcpListener> listener;
-  CHECK_TRUE(thread.RunInLoopSync([&]() {
-    auto listened = KcpListener::Listen(thread.loop(), Endpoint::LoopbackIpv4(0),
-                                        KcpConfig::Preset(KcpMode::kFast3));
-    CHECK_TRUE(static_cast<bool>(listened));
-    if (listened) {
-      listener = *listened;
-    }
-  }));
-  CHECK_TRUE(listener != nullptr);
-  CHECK_TRUE(thread.RunInLoopSync([&]() {
-    // Configure requires an attached negotiator; payload_auth requires provider.
-    CHECK_EQ(listener->ConfigureMigration(opts, auth).error(), UV_EINVAL);
-    auto reg = uvpp::KcpSessionRegistry::Create();
-    CHECK_TRUE(static_cast<bool>(reg));
-    uvpp::KcpConvOptions conv_opts;
-    conv_opts.enable_conv_negotiation = true;
-    auto neg = uvpp::KcpConvNegotiator::Create(*reg, conv_opts);
-    CHECK_TRUE(static_cast<bool>(neg));
-    CHECK_TRUE(static_cast<bool>(listener->AttachConvNegotiator(*neg)));
-    CHECK_EQ(listener->ConfigureMigration(opts, nullptr).error(), UV_EINVAL);
-    CHECK_TRUE(static_cast<bool>(listener->ConfigureMigration(opts, auth)));
-    CHECK_TRUE(listener->conv_registry() == *reg);
-    listener->Close();
-  }));
-
   // Stream-level fail-closed validation and identity accessors.
   std::shared_ptr<KcpStream> stream;
   CHECK_TRUE(thread.RunInLoopSync([&]() {
@@ -512,7 +495,7 @@ static void RunUdpMigrationAckTest(bool payload_auth, bool plain_auto) {
   LoopThread thread("uvpp.kcp_migration.udp");
   CHECK_EQ(thread.Start(), 0);
   auto auth = std::make_shared<FakeAuth>();
-  const std::uint32_t conv = 0x00060007u;
+  const std::uint64_t conv = 0x00060007ull;
   const std::uint32_t tag = payload_auth ? 0x55667788u : 0x00000000u;
 
   std::shared_ptr<Udp> sock_a;
@@ -608,7 +591,7 @@ UVPP_TEST(kcp_migration, udp_plain_off_drops_new_address_and_keeps_primary) {
   std::shared_ptr<Udp> sock_c;
   std::shared_ptr<KcpStream> server;
   std::atomic<int> c_packets{0};
-  const std::uint32_t conv = 0x00070008u;
+  const std::uint64_t conv = 0x00070008ull;
   const std::uint32_t tag = 0x01020304u;
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {

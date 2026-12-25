@@ -1,3 +1,44 @@
+## 4.17.0
+
+### KCP 只保留 64 位 conv：唯一 29B 内核与全链路 uint64（v4.17）
+
+- **破坏性收敛**：按用户决定「kcp 只保留 64 位 conv 实现和接口」，删除 32 位 conv 与 v1
+  24B 头路径，不提供双栈/灰度/回退开关。`KcpOptions::conv`、`KcpConn::conv()`、
+  `KcpStream::conv()`、`KcpListener` 会话键、`p2p::Socket` 会话表、`P2pKcpOptions::conv` 与
+  `P2pCommit::conv`、`TransportRouterOptions::kcp_conv` 全部为 `uint64_t`。
+- **唯一内核**：`third_party/kcp/ikcp.{h,c}` 直接实现 29 字节小端统一头
+  （`conv64|ctrl|cmd|frg|wnd|ts|sn|una|len`，ctrl bit5..4 为 keyphase，保留位非 0 返回 `-4`）
+  与 `IUINT64 conv`；`mtu` 为完整明文帧上限，MSS=`mtu-29`，密文调用预留 16B tag。编解码经
+  `uvpp/detail/endian.h` 显式小端辅助函数，无未对齐访问。删除 `ikcp_v2.*` 副本与
+  `KcpV2Conn` 独立类，`KcpConn` 即唯一 64 位数据面。
+- **`KcpConn` / `KcpStream` / `KcpListener`**：`KcpConn::Create` 校验 conv/参数并做内核错误映射
+  （`-1/-3/-4 -> UV_EPROTO`、`-2 -> UV_EINVAL`）；输出回调把内核 flush 批次按 `29+len` 拆成
+  单帧数据报。`KcpStream::Dial` 用 `RandomUInt64` 生成非零 conv64（CSPRNG 失败 fail closed）；
+  FIN 改为 12B（conv64+`"uvpp"`，小于最小合法帧 29B）；`KcpListener` 读前 8 字节 conv64 分用；
+  修复 `Adopt` 把 conv64 截断为 32 位导致真实 UDP 超时的问题。
+- **迁移与认证**：`KcpAuthProvider` 抽到 `include/uvpp/kcp_auth.h`，供 v2 与 `p2p_crypto`
+  共用；`KcpMigrationState` 保留 AEAD 密文认证迁移与显式 PlainTag，但外层头升级为 conv64：
+  明文 tag 头 12B=`conv64+tag32`，密文信封 16B=`conv64+"UVKE"+ver+flags+rsvd`，AAD 追加
+  LE64 conv，`ParseKcpHeader` 从偏移 17 读 `sn`，最小数据报 29B。
+- **P2P KCP / FEC / 协商**：`P2pKcpHub` 按 8 字节 conv64 分发；`UFEC` 分片头升级为 28B
+  （conv64+`"UFEC"`+ver/flags/rsvd+group/shard/shards/sealed_len），FEC AAD 绑定 LE64 conv；
+  `P2pCommit::conv` / `TransportRouterOptions::kcp_conv` / Protobuf commit conv 均为 64 位，
+  二进制 envelope 使用 `AppendU64/U64`，varint 不再禁止 `>0xFFFFFFFF`；删除
+  `P2pKcpOptions::registry`。`KcpV2Demux` 新增 `FrameInputCallback`（优先于字节回调）。
+- **删除旧接口/文件**：`include/uvpp/kcp_conv.h`、`src/kcp_conv.cc`、
+  `include/uvpp/kcp_v2_conn.h`、`src/kcp_v2_conn.cc`、`third_party/kcp/ikcp_v2.{h,c}`、
+  `tests/test_kcp_conv.cc`、`tests/test_kcp_dial.cc`、`examples/kcp_conv_migration.cc`；
+  移除 `KcpConvNegotiator`、`KcpSessionRegistry`、`KcpConvOptions`、`DialNegotiated`、
+  `AttachConvNegotiator`/`AttachKcpConvNegotiator`/`AttachConvRegistry`、
+  `ConfigureKcpMigration`；协商统一走 `KcpV2Negotiator`/`KcpV2ConvSpace`。
+- **测试**：新增 `tests/test_kcp_v2_conn.cc` 5 项（29B 单帧 + 64 位 conv、真实 UDP 回环保持
+  conv64、丢包重传、AEAD demux 篡改不触内核、认证源迁移保持 conv）；KCP 相关匹配项共
+  **60 tests, 0 failed**；`build/uvpp_tests` 全量 **858 tests, 0 failed（105 组）**。
+- **平台构建**：Linux x86_64（GCC 11.4）全量库 + 全部 examples + `uvpp_tests` 构建与 858 项全绿；Windows x86_64（Zig 0.15.2 `x86_64-windows-gnu`）、Linux aarch64（Zig `aarch64-linux-gnu`）、macOS arm64（Zig `aarch64-macos`）、Android aarch64（NDK `aarch64-linux-android30`）通过 `ikcp.c` 与 `kcp.cc`/`kcp_stream.cc`/`kcp_migration.cc`/`kcp_v2.cc`/`p2p_kcp.cc`/`p2p_negotiate.cc`/`p2p_wire.cc` 交叉编译（最小 KCP 构型 `UVPP_HAS_CRYPTO=0`/`UVPP_HAS_TLS=0`）；iOS arm64 本机无 Xcode SDK 未实编（既有 CI `ios-aarch64` 矩阵覆盖）。CMake 版本升至 `4.17.0`，更新 `UVPP_KCP_CONV_MIGRATION`
+  选项描述；`UVPP_KCP_CONV_MIGRATION=OFF` 可裁剪 v2/迁移及依赖它的 P2P KCP 集成，剩余 KCP
+  传输仍为 conv64，无 32 位回退分支。README、`docs/DESIGN.md` §17.89、
+  `docs/DESIGN_KCP_V2.md` §7–8、`docs/PLAN-CONV64.md` 与旧迁移计划标注同步为唯一 64 位实现。
+
 ## 4.16.0
 
 ### KCP v2（CONV64 v1.0）协议核心：64 位 conv / 29B 统一头 / 协商与认证迁移（v4.16）

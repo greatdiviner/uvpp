@@ -17,15 +17,22 @@ namespace {
 
 constexpr std::uint8_t kEnvelopeMagic[4] = {0x55, 0x56, 0x4B, 0x45};  // "UVKE"
 constexpr std::uint8_t kEnvelopeVersion = 1;
-constexpr std::size_t kKcpMinDatagram = 24;
+constexpr std::size_t kKcpMinDatagram = 29;
 constexpr std::uint32_t kMinReplayWindow = 64;
 constexpr std::uint32_t kMaxReplayWindow = 65536;
 
 std::uint32_t LoadLe32(const std::uint8_t* p) { return uvpp_load_le32(p); }
 void StoreLe32(std::uint8_t* p, std::uint32_t value) { uvpp_store_le32(p, value); }
+std::uint64_t LoadLe64(const std::uint8_t* p) { return uvpp_load_le64(p); }
+void StoreLe64(std::uint8_t* p, std::uint64_t value) { uvpp_store_le64(p, value); }
 void AppendLe32(std::string* out, std::uint32_t value) {
   std::uint8_t bytes[4];
   StoreLe32(bytes, value);
+  out->append(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+}
+void AppendLe64(std::string* out, std::uint64_t value) {
+  std::uint8_t bytes[8];
+  StoreLe64(bytes, value);
   out->append(reinterpret_cast<const char*>(bytes), sizeof(bytes));
 }
 void AppendLe16(std::string* out, std::uint16_t value) {
@@ -169,7 +176,7 @@ std::string KcpMigrationState::BuildAad(std::uint8_t flags) const {
   aad.append(prefix, sizeof(prefix) - 1);
   aad.push_back(static_cast<char>(kEnvelopeVersion));
   aad.push_back(static_cast<char>(flags));
-  AppendLe32(&aad, conv_);
+  AppendLe64(&aad, conv_);
   if (options_.peer_id_as_aad) {
     const std::size_t size = std::min<std::size_t>(peer_id_.size(), 4096);
     AppendLe16(&aad, static_cast<std::uint16_t>(size));
@@ -181,8 +188,10 @@ std::string KcpMigrationState::BuildAad(std::uint8_t flags) const {
 bool KcpMigrationState::ParseKcpHeader(std::span<const std::uint8_t> payload,
                                        std::uint32_t* sn) const noexcept {
   if (payload.size() < kKcpMinDatagram) return false;
-  if (LoadLe32(payload.data()) != conv_) return false;
-  if (sn != nullptr) *sn = LoadLe32(payload.data() + 12);
+  if (LoadLe64(payload.data()) != conv_) return false;
+  // v2 29-byte header: conv64(0..7) ctrl(8) cmd(9) frg(10) wnd(11..12)
+  // ts(13..16) sn(17..20) una(21..24) len(25..28).
+  if (sn != nullptr) *sn = LoadLe32(payload.data() + 17);
   return true;
 }
 
@@ -205,12 +214,12 @@ Result<std::string> KcpMigrationState::EncodeOutgoing(
     }
     std::string out(kKcpEncryptedHeaderSize + sealed->size(), '\0');
     auto* bytes = reinterpret_cast<std::uint8_t*>(out.data());
-    StoreLe32(bytes, conv_);
-    std::memcpy(bytes + 4, kEnvelopeMagic, sizeof(kEnvelopeMagic));
-    bytes[8] = kEnvelopeVersion;
-    bytes[9] = 0;  // flags
-    bytes[10] = 0;
-    bytes[11] = 0;
+    StoreLe64(bytes, conv_);
+    std::memcpy(bytes + 8, kEnvelopeMagic, sizeof(kEnvelopeMagic));
+    bytes[12] = kEnvelopeVersion;
+    bytes[13] = 0;  // flags
+    bytes[14] = 0;
+    bytes[15] = 0;
     if (!sealed->empty()) {
       std::memcpy(bytes + kKcpEncryptedHeaderSize, sealed->data(), sealed->size());
     }
@@ -220,8 +229,8 @@ Result<std::string> KcpMigrationState::EncodeOutgoing(
   if (options_.kcp_plain_auto_migrate) {
     std::string out(kKcpPlainTagHeaderSize + kcp_datagram.size(), '\0');
     auto* bytes = reinterpret_cast<std::uint8_t*>(out.data());
-    StoreLe32(bytes, conv_);
-    StoreLe32(bytes + 4, session_tag_);
+    StoreLe64(bytes, conv_);
+    StoreLe32(bytes + 8, session_tag_);
     std::memcpy(bytes + kKcpPlainTagHeaderSize, kcp_datagram.data(), kcp_datagram.size());
     return out;
   }
@@ -232,12 +241,12 @@ Result<std::string> KcpMigrationState::EncodeOutgoing(
 KcpIncomingPacket KcpMigrationState::HandleIncoming(
     std::span<const std::uint8_t> datagram, const Endpoint& from, std::uint64_t now_ms) {
   KcpIncomingPacket result;
-  if (datagram.size() < 4) {
+  if (datagram.size() < 8) {
     ++stats_.malformed;
     result.status = UV_EPROTO;
     return result;
   }
-  if (LoadLe32(datagram.data()) != conv_) {
+  if (LoadLe64(datagram.data()) != conv_) {
     ++stats_.malformed;
     result.status = UV_EPROTO;
     return result;
@@ -250,7 +259,7 @@ KcpIncomingPacket KcpMigrationState::HandleIncoming(
 
   const bool looks_envelope =
       datagram.size() >= kKcpEncryptedHeaderSize &&
-      std::memcmp(datagram.data() + 4, kEnvelopeMagic, sizeof(kEnvelopeMagic)) == 0;
+      std::memcmp(datagram.data() + 8, kEnvelopeMagic, sizeof(kEnvelopeMagic)) == 0;
 
   if (looks_envelope) {
     if (!options_.payload_auth || provider_ == nullptr || session_key_.empty()) {
@@ -258,10 +267,10 @@ KcpIncomingPacket KcpMigrationState::HandleIncoming(
       result.status = UV_EACCES;
       return result;
     }
-    const std::uint8_t version = datagram[8];
-    const std::uint8_t flags = datagram[9];
-    const std::uint8_t reserved0 = datagram[10];
-    const std::uint8_t reserved1 = datagram[11];
+    const std::uint8_t version = datagram[12];
+    const std::uint8_t flags = datagram[13];
+    const std::uint8_t reserved0 = datagram[14];
+    const std::uint8_t reserved1 = datagram[15];
     if (version != kEnvelopeVersion || flags != 0 || reserved0 != 0 || reserved1 != 0) {
       ++stats_.malformed;
       result.status = UV_EPROTO;
@@ -288,8 +297,8 @@ KcpIncomingPacket KcpMigrationState::HandleIncoming(
   } else if (options_.kcp_plain_auto_migrate) {
     const bool looks_tagged =
         datagram.size() >= kKcpPlainTagHeaderSize + kKcpMinDatagram &&
-        LoadLe32(datagram.data() + 4) == session_tag_ &&
-        LoadLe32(datagram.data() + 8) == conv_;
+        LoadLe32(datagram.data() + 8) == session_tag_ &&
+        LoadLe64(datagram.data() + 12) == conv_;
     if (!looks_tagged) {
       // In plaintext auto-migration mode every business datagram must start
       // with the negotiated 4-byte Tag. Missing/mismatching tag is a drop.

@@ -40,7 +40,7 @@ namespace p2p {
 ///    `UV_EALREADY`。所以"共用 socket"不可能靠各自注册回调实现，必须有一个分发点。
 ///
 /// 因此这个类拥有唯一的 socket 与唯一的接收回调，按载荷形状分派：STUN 靠 magic cookie、
-/// NAT-PMP 靠"来自网关 + 版本 0"、KCP 靠前 4 字节的 conv；都不认识就计数丢弃
+/// NAT-PMP 靠"来自网关 + 版本 0"、KCP 靠前 8 字节的 conv64；都不认识就计数丢弃
 /// （`stats().unknown`，静默丢弃是错的，丢多少要能看见）。
 ///
 ///     auto socket = *p2p::Socket::Create(loop, {.bind = Endpoint::AnyIpv4(0)});
@@ -180,20 +180,6 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
   void SetKcpServer(KcpOptions config = {}, std::size_t backlog = 64);
   /// 等一条被动会话；没有开 server 模式时永远等不到（取消才返回）。
   Task<Result<std::shared_ptr<KcpStream>>> AcceptKcp(CancelToken token = {});
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
-  /// 可选：让本端口的 KCP 房间识别 Ping/Pong 控制报文，状态机由 |negotiator| 驱动。
-  Result<void> AttachKcpConvNegotiator(std::shared_ptr<KcpConvNegotiator> negotiator);
-  /// 给经协商建起的被动 KCP 会话套上数据面认证/迁移配置；需先 AttachKcpConvNegotiator。
-  Result<void> ConfigureKcpMigration(KcpMigrationOptions options = {},
-                                     std::shared_ptr<KcpAuthProvider> provider = nullptr);
-  /// Coroutine entry point: performs UVKC Ping/Pong on this single socket before
-  /// creating the KCP session. Requires `AttachKcpConvNegotiator()`; `options.negotiator`
-  /// may be null (the attached one is used) or must equal it. If this socket has
-  /// `ConfigureKcpMigration()` settings and `options.provider` is null, those
-  /// settings are reused; otherwise the per-call settings/provider must be valid.
-  Task<Result<std::shared_ptr<KcpStream>>> DialKcpNegotiated(
-      Endpoint peer, KcpNegotiatedDialOptions options = {}, CancelToken token = {});
-#endif
 
   // --- NAT：同一个端口 ------------------------------------------------------
   /// "我的公网地址是什么"（NAT-PMP opcode 0）。没有网关/不支持时是 `UV_ENOTSUP`。

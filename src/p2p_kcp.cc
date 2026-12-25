@@ -3,6 +3,8 @@
 
 #include <uvpp/p2p_kcp.h>
 #include <uvpp/clock.h>
+#include <uvpp/detail/endian.h>
+#include <uvpp/random.h>
 #include <uvpp/p2p_wire.h>
 #include <uvpp/timer.h>
 
@@ -27,7 +29,7 @@ namespace p2p {
 namespace {
 
 constexpr std::uint8_t kFecMagic[4] = {'U', 'F', 'E', 'C'};
-constexpr std::size_t kFecHeaderBytes = 24;
+constexpr std::size_t kFecHeaderBytes = 28;
 constexpr std::size_t kFecMaxPendingGroups = 64;
 constexpr std::size_t kFecDeliveredWindow = 128;
 constexpr std::uint32_t kFecMaxGroupAge = 64;
@@ -40,8 +42,8 @@ std::uint32_t LoadLe32(std::span<const std::uint8_t> bytes) noexcept {
          (static_cast<std::uint32_t>(bytes[3]) << 24);
 }
 bool IsFecBody(std::span<const std::uint8_t> body) noexcept {
-  return body.size() >= kFecHeaderBytes && body[4] == 'U' && body[5] == 'F' &&
-         body[6] == 'E' && body[7] == 'C';
+  return body.size() >= kFecHeaderBytes && body[8] == 'U' && body[9] == 'F' &&
+         body[10] == 'E' && body[11] == 'C';
 }
 #if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
 std::uint16_t LoadLe16(const std::uint8_t* p) noexcept {
@@ -74,15 +76,12 @@ void AppendLe32(std::string* out, std::uint32_t v) {
 }
 #endif  // UVPP_HAS_KCP_FEC
 
-Result<std::uint32_t> RandomConv() {
-  std::uint32_t conv = 0;
+Result<std::uint64_t> RandomConv() {
   for (int attempt = 0; attempt < 4; ++attempt) {
-    std::uint32_t raw = 0;
-    if (uv_random(nullptr, nullptr, &raw, sizeof(raw), 0, nullptr) != 0) {
-      return Error(UV_EIO);
-    }
-    conv = raw & 0x7FFFFFFFu;
-    if (conv != 0) return conv;
+    std::uint64_t raw = 0;
+    const int rc = RandomUInt64(&raw);
+    if (rc < 0) return Error(rc);
+    if (raw != 0) return raw;
   }
   return Error(UV_EIO);
 }
@@ -99,13 +98,15 @@ Result<void> ValidateFecOptions(const P2pKcpFecOptions& options) {
 }
 
 #if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
-std::string BuildFecAad(std::uint32_t conv, std::uint32_t group_id,
+std::string BuildFecAad(std::uint64_t conv, std::uint32_t group_id,
                         std::uint16_t shard_index, std::uint16_t data_shards,
                         std::uint16_t parity_shards) {
   std::string aad(kFecAadDomain);
   aad.push_back(static_cast<char>(1));  // version
   aad.push_back(static_cast<char>(0));  // flags
-  AppendLe32(&aad, conv);
+  for (int i = 0; i < 8; ++i) {
+    aad.push_back(static_cast<char>((conv >> (i * 8)) & 0xFF));
+  }
   AppendLe32(&aad, group_id);
   AppendLe16(&aad, shard_index);
   AppendLe16(&aad, data_shards);
@@ -113,7 +114,7 @@ std::string BuildFecAad(std::uint32_t conv, std::uint32_t group_id,
   return aad;
 }
 
-Result<std::string> MakeFecEnvelope(std::uint32_t conv, std::uint32_t group_id,
+Result<std::string> MakeFecEnvelope(std::uint64_t conv, std::uint32_t group_id,
                                     std::uint16_t shard_index, std::uint16_t data_shards,
                                     std::uint16_t parity_shards,
                                     const std::shared_ptr<KcpAuthProvider>& provider,
@@ -125,23 +126,23 @@ Result<std::string> MakeFecEnvelope(std::uint32_t conv, std::uint32_t group_id,
   if (sealed->size() > 0xFFFFu) return Error(UV_E2BIG);
   std::string out(kFecHeaderBytes + sealed->size(), '\0');
   auto* p = reinterpret_cast<std::uint8_t*>(out.data());
-  StoreLe32(p, conv);
-  std::memcpy(p + 4, kFecMagic, sizeof(kFecMagic));
-  p[8] = 1;  // version
-  p[9] = 0;  // flags
-  p[10] = 0;
-  p[11] = 0;
-  StoreLe32(p + 12, group_id);
-  StoreLe16(p + 16, shard_index);
-  StoreLe16(p + 18, data_shards);
-  StoreLe16(p + 20, parity_shards);
-  StoreLe16(p + 22, static_cast<std::uint16_t>(sealed->size()));
+  for (int i = 0; i < 8; ++i) p[i] = static_cast<std::uint8_t>((conv >> (i * 8)) & 0xFF);
+  std::memcpy(p + 8, kFecMagic, sizeof(kFecMagic));
+  p[12] = 1;  // version
+  p[13] = 0;  // flags
+  p[14] = 0;
+  p[15] = 0;
+  StoreLe32(p + 16, group_id);
+  StoreLe16(p + 20, shard_index);
+  StoreLe16(p + 22, data_shards);
+  StoreLe16(p + 24, parity_shards);
+  StoreLe16(p + 26, static_cast<std::uint16_t>(sealed->size()));
   std::memcpy(p + kFecHeaderBytes, sealed->data(), sealed->size());
   return out;
 }
 
 struct ParsedFecHeader {
-  std::uint32_t conv = 0;
+  std::uint64_t conv = 0;
   std::uint32_t group_id = 0;
   std::uint16_t shard_index = 0;
   std::uint16_t data_shards = 0;
@@ -152,17 +153,17 @@ struct ParsedFecHeader {
 Result<ParsedFecHeader> ParseFecHeader(std::span<const std::uint8_t> body) {
   if (!IsFecBody(body)) return Error(UV_EINVAL);
   const auto* p = body.data();
-  const std::uint8_t version = p[8];
-  const std::uint8_t flags = p[9];
-  const std::uint16_t reserved = LoadLe16(p + 10);
+  const std::uint8_t version = p[12];
+  const std::uint8_t flags = p[13];
+  const std::uint16_t reserved = LoadLe16(p + 14);
   if (version != 1 || flags != 0 || reserved != 0) return Error(UV_EPROTO);
   ParsedFecHeader h;
-  h.conv = LoadLe32(p);
-  h.group_id = LoadLe32(p + 12);
-  h.shard_index = LoadLe16(p + 16);
-  h.data_shards = LoadLe16(p + 18);
-  h.parity_shards = LoadLe16(p + 20);
-  h.sealed_len = LoadLe16(p + 22);
+  h.conv = uvpp_load_le64(p);
+  h.group_id = LoadLe32(p + 16);
+  h.shard_index = LoadLe16(p + 20);
+  h.data_shards = LoadLe16(p + 22);
+  h.parity_shards = LoadLe16(p + 24);
+  h.sealed_len = LoadLe16(p + 26);
   if (h.sealed_len != body.size() - kFecHeaderBytes) return Error(UV_EPROTO);
   if (h.parity_shards != 1) return Error(UV_ENOTSUP);
   if (h.data_shards < 2 || h.data_shards > 8) return Error(UV_EPROTO);
@@ -179,7 +180,7 @@ Result<ParsedFecHeader> ParseFecHeader(std::span<const std::uint8_t> body) {
 // FEC encoder (public helper, also used by P2pKcpHub)
 // ---------------------------------------------------------------------------
 Result<std::vector<std::string>> EncodeP2pKcpFecGroup(
-    std::uint32_t conv, std::uint32_t group_id, const P2pKcpFecOptions& options,
+    std::uint64_t conv, std::uint32_t group_id, const P2pKcpFecOptions& options,
     const std::shared_ptr<KcpAuthProvider>& provider, std::string_view session_token,
     std::span<const std::string_view> payloads) {
 #if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
@@ -262,7 +263,7 @@ struct P2pKcpFecDecoder::Group {
 };
 
 struct P2pKcpFecDecoder::Impl {
-  std::uint32_t conv = 0;
+  std::uint64_t conv = 0;
   P2pKcpFecOptions options{};
   std::shared_ptr<KcpAuthProvider> provider;
   std::string session_key;
@@ -311,7 +312,7 @@ P2pKcpFecDecoder::P2pKcpFecDecoder(std::unique_ptr<Impl> impl) : impl_(std::move
 P2pKcpFecDecoder::~P2pKcpFecDecoder() = default;
 
 Result<std::unique_ptr<P2pKcpFecDecoder>> P2pKcpFecDecoder::Create(
-    std::uint32_t conv, const P2pKcpFecOptions& options,
+    std::uint64_t conv, const P2pKcpFecOptions& options,
     std::shared_ptr<KcpAuthProvider> provider, std::string_view session_token) {
 #if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
   auto opt_ok = ValidateFecOptions(options);
@@ -517,7 +518,7 @@ struct P2pKcpHub::TimerOpaque {
 
 P2pKcpTransport::~P2pKcpTransport() = default;
 
-std::uint32_t P2pKcpTransport::conv() const noexcept {
+std::uint64_t P2pKcpTransport::conv() const noexcept {
   return stream_ ? stream_->conv() : 0;
 }
 
@@ -646,7 +647,7 @@ void P2pKcpHub::FlushFec(P2pKcpTransport& transport, const Endpoint& to) {
 
 void P2pKcpHub::FlushAllFec() {
   const std::uint64_t now = MonotonicNanos();
-  std::vector<std::pair<std::uint32_t, Endpoint>> flush;
+  std::vector<std::pair<std::uint64_t, Endpoint>> flush;
   for (auto& [conv, weak] : sessions_) {
     auto transport = weak.lock();
     if (!transport || !transport->fec_enabled_ || transport->fec_pending_.empty()) continue;
@@ -665,7 +666,7 @@ void P2pKcpHub::FlushAllFec() {
   }
 }
 
-int P2pKcpHub::SendKcpDatagram(std::uint32_t conv, const Endpoint& to,
+int P2pKcpHub::SendKcpDatagram(std::uint64_t conv, const Endpoint& to,
                                std::span<const std::uint8_t> datagram) {
   auto it = sessions_.find(conv);
   auto transport = it == sessions_.end() ? nullptr : it->second.lock();
@@ -705,7 +706,7 @@ Result<std::shared_ptr<P2pKcpTransport>> P2pKcpHub::Open(P2pKcpOptions options) 
     return Error(UV_ENOTSUP);
 #endif
   }
-  std::uint32_t conv = options.conv;
+  std::uint64_t conv = options.conv;
   if (conv == 0) {
     auto generated = RandomConv();
     if (!generated) return Error(generated.error());
@@ -715,29 +716,15 @@ Result<std::shared_ptr<P2pKcpTransport>> P2pKcpHub::Open(P2pKcpOptions options) 
     return Error(UV_EADDRINUSE);
   }
 
-  auto registry = options.registry;
-  bool registry_activated = false;
-  if (registry) {
-    auto activated = registry->ActivateNegotiated(conv, options.peer_id, options.session_tag,
-                                                   options.session_token);
-    if (!activated) return Error(activated.error());
-    registry_activated = true;
-  }
   auto provider_copy = options.provider;
   auto fec_options = options.fec;
   std::string token_copy = options.session_token;
   std::unique_ptr<P2pKcpFecDecoder> decoder;
   if (fec_options.enabled) {
     auto created = P2pKcpFecDecoder::Create(conv, fec_options, provider_copy, token_copy);
-    if (!created) {
-      if (registry_activated) registry->ReleaseConv(conv);
-      return Error(created.error());
-    }
+    if (!created) return Error(created.error());
     decoder = std::move(*created);
-    if (auto timer_rc = EnsureFecTimer(); timer_rc < 0) {
-      if (registry_activated) registry->ReleaseConv(conv);
-      return Error(timer_rc);
-    }
+    if (auto timer_rc = EnsureFecTimer(); timer_rc < 0) return Error(timer_rc);
   }
 
   std::weak_ptr<P2pKcpHub> weak_hub = shared_from_this();
@@ -749,19 +736,14 @@ Result<std::shared_ptr<P2pKcpTransport>> P2pKcpHub::Open(P2pKcpOptions options) 
   };
   auto stream = KcpStream::AdoptDatagramTransport(loop_, socket_->local_endpoint(), options.peer,
                                                   options.config, conv, std::move(send));
-  if (!stream) {
-    if (registry_activated) registry->ReleaseConv(conv);
-    return Error(stream.error());
-  }
+  if (!stream) return Error(stream.error());
   auto configured = (*stream)->ConfigureMigration(
       std::move(options.peer_id), std::move(options.session_token), options.session_tag,
       options.migration, std::move(options.provider));
   if (!configured) {
     (*stream)->Abort();
-    if (registry_activated) registry->ReleaseConv(conv);
     return Error(configured.error());
   }
-  if (registry) (*stream)->AttachConvRegistry(std::move(registry));
   auto transport = std::shared_ptr<P2pKcpTransport>(
       new P2pKcpTransport(shared_from_this(), std::move(*stream)));
   transport->udp_session_id_ = options.udp_session_id;
@@ -792,11 +774,11 @@ void P2pKcpHub::Feed(const Endpoint& from, std::span<const std::uint8_t> packet)
     return;
   }
   const auto datagram = packet.subspan(kUvnpHeaderBytes, header->body_len);
-  if (datagram.size() < 4) {
+  if (datagram.size() < 8) {
     ++stats_.malformed;
     return;
   }
-  const std::uint32_t conv = LoadLe32(datagram);
+  const std::uint64_t conv = uvpp_load_le64(datagram.data());
   auto it = sessions_.find(conv);
   if (it == sessions_.end()) {
     ++stats_.unknown_conv;

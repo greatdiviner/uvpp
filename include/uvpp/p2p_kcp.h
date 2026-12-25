@@ -60,17 +60,13 @@ struct UVPP_API P2pKcpOptions {
   std::string peer_id;
   /// Non-empty when migration.payload_auth is true (bound into KCP key).
   std::string session_token;
-  std::uint32_t conv = 0;  ///< 0 = fresh random conv
+  std::uint64_t conv = 0;  ///< 0 = fresh CSPRNG 64-bit conv
   std::uint32_t session_tag = 0;
   /// session_id carried in the outer TYPE_KCP_PAYLOAD UVNP header (0 allowed).
   std::uint64_t udp_session_id = 0;
   KcpOptions config{};
   KcpMigrationOptions migration{};
   std::shared_ptr<KcpAuthProvider> provider;
-  /// Optional existing KcpSessionRegistry; when set, the committed
-  /// conv/peer_id/session_tag/session_token are activated in it and the stream
-  /// releases the conv on teardown.
-  std::shared_ptr<KcpSessionRegistry> registry;
   P2pKcpFecOptions fec{};
 };
 
@@ -82,13 +78,13 @@ struct UVPP_API P2pKcpHubStats {
 };
 
 /// Encodes one group of migration-encoded KCP datagrams into AEAD-protected
-/// FEC shard bodies (each body starts with LE32 conv + "UFEC").  Data shard
+/// FEC shard bodies (each body starts with LE64 conv + "UFEC").  Data shard
 /// plaintext is `u16 data_len || data || zero padding`; parity plaintext is
 /// `u16 shard_size || XOR(padded data shards)`.  Every shard is sealed with the
 /// provider key derived from session_token; the outer header fields are bound
 /// as AAD.  Returns data shards followed by the parity shard.
 UVPP_API Result<std::vector<std::string>> EncodeP2pKcpFecGroup(
-    std::uint32_t conv, std::uint32_t group_id, const P2pKcpFecOptions& options,
+    std::uint64_t conv, std::uint32_t group_id, const P2pKcpFecOptions& options,
     const std::shared_ptr<KcpAuthProvider>& provider, std::string_view session_token,
     std::span<const std::string_view> payloads);
 
@@ -98,7 +94,7 @@ UVPP_API Result<std::vector<std::string>> EncodeP2pKcpFecGroup(
 class UVPP_API P2pKcpFecDecoder {
  public:
   static Result<std::unique_ptr<P2pKcpFecDecoder>> Create(
-      std::uint32_t conv, const P2pKcpFecOptions& options,
+      std::uint64_t conv, const P2pKcpFecOptions& options,
       std::shared_ptr<KcpAuthProvider> provider, std::string_view session_token);
   ~P2pKcpFecDecoder();
 
@@ -128,7 +124,7 @@ class UVPP_API P2pKcpHub;
 /// One KCP session attached to a shared UdpMainSocket.  The stream's outbound
 /// datagrams are wrapped as version-2 TYPE_KCP_PAYLOAD packets and sent through
 /// the same socket; all datagrams received on that type are demultiplexed by
-/// the leading 4-byte conv and fed into KcpStream::Feed().
+/// the leading 8-byte conv64 and fed into KcpStream::Feed().
 class UVPP_API P2pKcpTransport final : public std::enable_shared_from_this<P2pKcpTransport> {
  public:
   ~P2pKcpTransport();
@@ -137,7 +133,7 @@ class UVPP_API P2pKcpTransport final : public std::enable_shared_from_this<P2pKc
   P2pKcpTransport& operator=(const P2pKcpTransport&) = delete;
 
   const std::shared_ptr<KcpStream>& stream() const noexcept { return stream_; }
-  std::uint32_t conv() const noexcept;
+  std::uint64_t conv() const noexcept;
   Endpoint peer_endpoint() const;
   KcpMigrationStats migration_stats() const;
   P2pKcpFecStats fec_stats() const noexcept;
@@ -188,7 +184,7 @@ class UVPP_API P2pKcpHub final : public std::enable_shared_from_this<P2pKcpHub> 
   P2pKcpHub(Loop* loop, std::shared_ptr<UdpMainSocket> socket)
       : loop_(loop), socket_(std::move(socket)) {}
   void Feed(const Endpoint& from, std::span<const std::uint8_t> packet);
-  int SendKcpDatagram(std::uint32_t conv, const Endpoint& to,
+  int SendKcpDatagram(std::uint64_t conv, const Endpoint& to,
                       std::span<const std::uint8_t> datagram);
   void FlushFec(P2pKcpTransport& transport, const Endpoint& to);
   void FlushAllFec();
@@ -198,7 +194,7 @@ class UVPP_API P2pKcpHub final : public std::enable_shared_from_this<P2pKcpHub> 
   std::shared_ptr<UdpMainSocket> socket_;
   struct TimerOpaque;
   std::shared_ptr<TimerOpaque> fec_timer_;
-  std::unordered_map<std::uint32_t, std::weak_ptr<P2pKcpTransport>> sessions_;
+  std::unordered_map<std::uint64_t, std::weak_ptr<P2pKcpTransport>> sessions_;
   P2pKcpHubStats stats_{};
 };
 

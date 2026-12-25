@@ -1,5 +1,14 @@
 //=====================================================================
 //
+// KCP kernel (uvpp PLAN-CONV64 v1.0) - the only KCP wire implementation:
+//   - 64-bit conv (high 32 initiator, low 32 responder)
+//   - 29-byte unified little-endian header:
+//     conv64(8) | ctrl(1) | cmd(1) | frg(1) | wnd(2) | ts(4) | sn(4) | una(4) | len(4)
+//   - ctrl bit5..4 carries keyphase 0..3; reserved bits must be zero
+//   - no 4-byte session tag; ciphertext AEAD is applied by the frame layer
+//
+// Forked from ikcp (skywind3000).
+//
 // KCP - A Better ARQ Protocol Implementation
 // skywind3000 (at) gmail.com, 2010-2011
 //  
@@ -38,7 +47,7 @@ const IUINT32 IKCP_WND_RCV = 128;       // must >= max fragment size
 const IUINT32 IKCP_MTU_DEF = 1400;
 const IUINT32 IKCP_ACK_FAST	= 3;
 const IUINT32 IKCP_INTERVAL	= 100;
-const IUINT32 IKCP_OVERHEAD = 24;
+const IUINT32 IKCP_OVERHEAD = 29;
 const IUINT32 IKCP_DEADLINK = 20;
 const IUINT32 IKCP_THRESH_INIT = 2;
 const IUINT32 IKCP_THRESH_MIN = 2;
@@ -104,6 +113,21 @@ static inline const char *ikcp_decode32u(const char *p, IUINT32 *l)
 {
 	*l = (IUINT32)uvpp_load_le32(p);
 	return p + 4;
+}
+
+/* encode 64 bits unsigned int (lsb) */
+static inline char *ikcp_encode64u(char *p, IUINT64 l)
+{
+	uint64_t v = (uint64_t)l;
+	uvpp_store_le64(p, v);
+	return p + 8;
+}
+
+/* decode 64 bits unsigned int (lsb) */
+static inline const char *ikcp_decode64u(const char *p, IUINT64 *l)
+{
+	*l = (IUINT64)uvpp_load_le64(p);
+	return p + 8;
 }
 
 static inline IUINT32 _imin_(IUINT32 a, IUINT32 b) {
@@ -217,7 +241,7 @@ void ikcp_qprint(const char *name, const struct IQUEUEHEAD *head)
 //---------------------------------------------------------------------
 // create a new kcpcb
 //---------------------------------------------------------------------
-ikcpcb* ikcp_create(IUINT32 conv, void *user)
+ikcpcb* ikcp_create(IUINT64 conv, void *user)
 {
 	ikcpcb *kcp = (ikcpcb*)ikcp_malloc(sizeof(struct IKCPCB));
 	if (kcp == NULL) return NULL;
@@ -780,16 +804,19 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 	if (data == NULL || (int)size < (int)IKCP_OVERHEAD) return -1;
 
 	while (1) {
-		IUINT32 ts, sn, len, una, conv;
+		IUINT64 conv;
+		IUINT32 ts, sn, len, una;
 		IUINT16 wnd;
-		IUINT8 cmd, frg;
+		IUINT8 ctrl, cmd, frg;
 		IKCPSEG *seg;
 
 		if (size < (int)IKCP_OVERHEAD) break;
 
-		data = ikcp_decode32u(data, &conv);
+		data = ikcp_decode64u(data, &conv);
 		if (conv != kcp->conv) return -1;
 
+		data = ikcp_decode8u(data, &ctrl);
+		if ((ctrl & (IUINT8)~0x30u) != 0) return -4;  // reserved ctrl bits must be 0
 		data = ikcp_decode8u(data, &cmd);
 		data = ikcp_decode8u(data, &frg);
 		data = ikcp_decode16u(data, &wnd);
@@ -934,7 +961,8 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 //---------------------------------------------------------------------
 static char *ikcp_encode_seg(char *ptr, const IKCPSEG *seg)
 {
-	ptr = ikcp_encode32u(ptr, seg->conv);
+	ptr = ikcp_encode64u(ptr, seg->conv);
+	ptr = ikcp_encode8u(ptr, 0);  // ctrl: keyphase is stamped by the frame layer
 	ptr = ikcp_encode8u(ptr, (IUINT8)seg->cmd);
 	ptr = ikcp_encode8u(ptr, (IUINT8)seg->frg);
 	ptr = ikcp_encode16u(ptr, (IUINT16)seg->wnd);
@@ -1366,11 +1394,11 @@ int ikcp_waitsnd(const ikcpcb *kcp)
 }
 
 
-// read conv
-IUINT32 ikcp_getconv(const void *ptr)
+// read conv (64-bit v2)
+IUINT64 ikcp_getconv(const void *ptr)
 {
-	IUINT32 conv;
-	ikcp_decode32u((const char*)ptr, &conv);
+	IUINT64 conv;
+	ikcp_decode64u((const char*)ptr, &conv);
 	return conv;
 }
 

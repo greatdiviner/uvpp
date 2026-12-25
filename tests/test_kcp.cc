@@ -126,7 +126,7 @@ class SimulatedLink {
   std::uint64_t delivered_ = 0;
 };
 
-std::unique_ptr<uvpp::KcpConn> MakeConn(std::uint32_t conv = 7,
+std::unique_ptr<uvpp::KcpConn> MakeConn(std::uint64_t conv = 7,
                                         uvpp::KcpMode mode = uvpp::KcpMode::kFast3,
                                         int window = 256) {
   uvpp::KcpConfig config = uvpp::KcpConfig::Preset(mode);
@@ -180,9 +180,9 @@ UVPP_TEST(kcp, wire_codec_is_little_endian_and_unaligned_safe) {
 }
 
 UVPP_TEST(kcp, emitted_header_matches_the_kcp_wire_format) {
-  // The header is the interop contract with stock ikcp and kcptun: 24 bytes,
-  // little-endian, conv/cmd/frg/wnd/ts/sn/una/len in that order.
-  auto a = MakeConn(0x01020304);
+  // The only KCP header in uvpp: 29 bytes, little-endian,
+  // conv64/ctrl/cmd/frg/wnd/ts/sn/una/len in that order.
+  auto a = MakeConn(0x0102030405060708ull);
   CHECK_TRUE(a != nullptr);
 
   std::vector<std::uint8_t> captured;
@@ -201,13 +201,14 @@ UVPP_TEST(kcp, emitted_header_matches_the_kcp_wire_format) {
   CHECK_EQ(sent_bytes, payload.size());
   a->Update(0);
 
-  CHECK_EQ(captured.size(), 24u + payload.size());
-  CHECK_EQ(uvpp_load_le32(captured.data() + 0), 0x01020304u);      // conv
-  CHECK_EQ(captured[4], 81);                                        // IKCP_CMD_PUSH
-  CHECK_EQ(captured[5], 0);                                         // frg
-  CHECK(uvpp_load_le16(captured.data() + 6) > 0);                    // advertised window
-  CHECK_EQ(uvpp_load_le32(captured.data() + 20), payload.size());    // len
-  CHECK_EQ(std::memcmp(captured.data() + 24, payload.data(), payload.size()), 0);
+  CHECK_EQ(captured.size(), 29u + payload.size());
+  CHECK_EQ(uvpp_load_le64(captured.data() + 0), 0x0102030405060708ull);  // conv64
+  CHECK_EQ(captured[8], 0);                                              // ctrl (keyphase 0)
+  CHECK_EQ(captured[9], 81);                                             // IKCP_CMD_PUSH
+  CHECK_EQ(captured[10], 0);                                             // frg
+  CHECK(uvpp_load_le16(captured.data() + 11) > 0);                        // advertised window
+  CHECK_EQ(uvpp_load_le32(captured.data() + 25), payload.size());         // len
+  CHECK_EQ(std::memcmp(captured.data() + 29, payload.data(), payload.size()), 0);
 }
 
 UVPP_TEST(kcp, payload_arrives_byte_identical_through_loss_and_reordering) {

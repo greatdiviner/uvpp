@@ -44,7 +44,7 @@ struct Options {
   std::chrono::milliseconds connect_timeout{5000};
   std::chrono::milliseconds retry_delay{100};
   /// KCP conversation id used for routed KCP sessions.
-  std::uint32_t kcp_conv = 1;
+  std::uint64_t kcp_conv = 1;
   /// QUIC client knobs (used only when UVPP_HAS_QUIC is enabled).
   std::string quic_alpn = "uvpp";
   std::string quic_ca_file;

@@ -25,43 +25,10 @@
 #include <uvpp/udp.h>
 
 #if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
-#include <uvpp/kcp_conv.h>
 #include <uvpp/kcp_migration.h>
 #endif
 
 namespace uvpp {
-
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
-/// Inputs for the coroutine `KcpStream::DialNegotiated()` / `p2p::Socket::DialKcpNegotiated()`
-/// convenience entry points. The default security policy is authenticated
-/// (`payload_auth=true`), so a `KcpAuthProvider` is required unless the caller
-/// explicitly opts into plain text (`payload_auth=false`).
-struct KcpNegotiatedDialOptions {
-  /// Local identity asserted in Ping and bound into the session context.
-  std::string peer_id;
-  /// Short-lived token delivered by signaling; used to derive the session key.
-  std::string session_token;
-  /// Negotiation state machine whose registry allocates the conv. For
-  /// `p2p::Socket::DialKcpNegotiated()` the socket must also have attached the
-  /// same negotiator via `AttachKcpConvNegotiator()`.
-  std::shared_ptr<KcpConvNegotiator> negotiator;
-  /// ARQ parameters for the resulting session.
-  KcpOptions config;
-  /// Data-plane security/migration settings applied before any business bytes.
-  KcpMigrationOptions migration;
-  /// Required when `migration.payload_auth` is true (fail closed otherwise).
-  std::shared_ptr<KcpAuthProvider> provider;
-  /// Options for the client's own UDP socket (`KcpStream::DialNegotiated` only).
-  SocketOptions socket_options;
-  /// Ping retransmit interval while waiting for Pong.
-  std::chrono::milliseconds retry_interval{200};
-  /// Maximum Ping attempts within the negotiator's `handshake_timeout`.
-  int max_attempts = 3;
-};
-#endif
-
-class KcpConvNegotiator;
-class KcpSessionRegistry;
 
 /// Sends one already encoded KCP datagram to |peer| through a shared transport
 /// (for example p2p::UdpMainSocket's TYPE_KCP_PAYLOAD wrapper).  Returns 0 on
@@ -106,35 +73,24 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
   /// `Close()`.
   ///
   /// `KcpOptions::conv` is ignored here: a `KcpListener` keys its sessions by
-  /// conv, so a dialer must use a fresh one per connection (it picks a random
-  /// value). Only `KcpListener`/`Adopt` care about the field.
+  /// 64-bit conv, so a dialer picks a fresh CSPRNG nonzero conv64 per connection.
+  /// Only `KcpListener`/`Adopt` care about the field.
   static Result<std::shared_ptr<KcpStream>> Dial(Loop* loop, const Endpoint& remote,
                                                  const KcpOptions& config = {},
                                                  const SocketOptions& options = {});
 
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
-  /// Coroutine entry point: runs the UVKC Ping/Pong handshake on the same UDP
-  /// socket, uses the negotiated conv, installs `KcpAuthProvider` (or the
-  /// explicitly enabled plaintext Tag policy), and returns a ready `KcpStream`.
-  /// The handshake is bounded by `negotiator->options().handshake_timeout`;
-  /// Ping is retried up to `max_attempts` times at `retry_interval`. No plain
-  /// fallback is attempted on auth failure.
-  static Task<Result<std::shared_ptr<KcpStream>>> DialNegotiated(
-      Loop* loop, const Endpoint& remote, KcpNegotiatedDialOptions options = {},
-      CancelToken token = {});
-#endif
 
   /// Server-side session over a listener's socket. The socket is *lent*: its
   /// lifetime stays with whoever passed it (`KcpListener`), and `Close()` on the
   /// session never closes it.
   static std::shared_ptr<KcpStream> Adopt(std::shared_ptr<Udp> socket, const Endpoint& peer,
-                                          const KcpOptions& config, std::uint32_t conv = 0);
+                                          const KcpOptions& config, std::uint64_t conv = 0);
   /// Adopts an external datagram transport owned by the caller (e.g. a shared
   /// UdpMainSocket).  Owns no UDP handle; inbound datagrams are delivered with
   /// Feed(), outbound ones go through |send|.  Starts the KCP tick timer.
   static Result<std::shared_ptr<KcpStream>> AdoptDatagramTransport(
       Loop* loop, Endpoint local, Endpoint peer, const KcpOptions& config,
-      std::uint32_t conv, KcpDatagramSendFn send);
+      std::uint64_t conv, KcpDatagramSendFn send);
 
   ~KcpStream() override;
 
@@ -177,7 +133,7 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
 
   // --- KCP specific -------------------------------------------------------
   KcpStats Stats() const;
-  std::uint32_t conv() const noexcept;
+  std::uint64_t conv() const noexcept;
   /// The peer address. Value, not reference: it is the same accessor every other
   /// `Stream` has (`Stream::peer_endpoint()`), so protocol code never has to know
   /// it is talking to KCP.
@@ -212,9 +168,6 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
                                   std::uint32_t session_tag,
                                   KcpMigrationOptions options = {},
                                   std::shared_ptr<KcpAuthProvider> provider = nullptr);
-  /// Binds this session's lifetime to its negotiated conv: teardown calls
-  /// `registry->ReleaseConv(conv)` exactly once (idempotent with listener cleanup).
-  void AttachConvRegistry(std::shared_ptr<KcpSessionRegistry> registry);
   /// Current send/retransmit/ACK target (updated when a packet migrates).
   Endpoint primary_remote() const;
   std::string peer_id() const;
@@ -222,19 +175,19 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
   KcpMigrationStats migration_stats() const;
 #endif
 
-  /// A FIN is an 8 byte datagram - conv + "uvpp" - which no valid ikcp datagram
-  /// (>= 24 bytes) can be confused with.
-  static constexpr std::size_t kFinSize = 8;
-  static constexpr std::size_t kHeaderSize = 24;
+  /// A FIN is a 12 byte datagram - conv64 + "uvpp" - which no valid KCP v2 frame
+  /// (>= 29 bytes) can be confused with.
+  static constexpr std::size_t kFinSize = 12;
+  static constexpr std::size_t kHeaderSize = 29;
 
  private:
   KcpStream(std::shared_ptr<Udp> socket, Endpoint peer, const KcpOptions& config,
-            std::uint32_t conv, bool owns_socket);
+            std::uint64_t conv, bool owns_socket);
   KcpStream(Loop* loop, Endpoint local, Endpoint peer, const KcpOptions& config,
-            std::uint32_t conv, KcpDatagramSendFn send);
+            std::uint64_t conv, KcpDatagramSendFn send);
   static Result<std::shared_ptr<KcpStream>> StartDialed(
       Loop* loop, std::shared_ptr<Udp> socket, const Endpoint& remote,
-      const KcpOptions& config, std::uint32_t conv);
+      const KcpOptions& config, std::uint64_t conv);
 
   struct Impl;
   std::unique_ptr<Impl> impl_;
@@ -278,18 +231,6 @@ class UVPP_API KcpListener final : public Listener,
   std::size_t SessionCount() const noexcept { return connection_count(); }
   /// Reaps sessions silent for longer than |timeout|; 0 disables.
   void SetIdleTimeout(std::chrono::milliseconds timeout) noexcept;
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
-  /// Opt-in: route Ping/Pong control datagrams through |negotiator| and admit
-  /// only conv values the registry marked active. Raw KCP stays default when
-  /// no negotiator is attached.
-  Result<void> AttachConvNegotiator(std::shared_ptr<KcpConvNegotiator> negotiator);
-  std::shared_ptr<KcpSessionRegistry> conv_registry() const;
-  /// Applies data-plane auth/migration settings to sessions admitted through an
-  /// attached negotiator. Requires AttachConvNegotiator() first; accepted
-  /// sessions inherit peer_id/session_token/session_tag from KcpSessionRegistry.
-  Result<void> ConfigureMigration(KcpMigrationOptions options = {},
-                                  std::shared_ptr<KcpAuthProvider> provider = nullptr);
-#endif
 
  private:
   KcpListener(std::shared_ptr<Udp> socket, Endpoint local, const KcpOptions& config,

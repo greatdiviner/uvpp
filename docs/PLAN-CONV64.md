@@ -1,6 +1,6 @@
 # PLAN-CONV64：KCP 会话标识扩展到 64 位并移除 tag 字段
 
-> 实施状态（v4.16.0 首波）：v2 协议核心已落地到 `include/uvpp/kcp_v2.h` / `src/kcp_v2.cc`，实现 29B 统一头、明文/密文帧与 AAD、CSPRNG high/low 半位分配器、PING/PONG 幂等协商/限速/半开超时、路径挑战验证与认证优先 demux；测试 `tests/test_kcp_v2.cc` 12 项。按 §1.4 的独立 socket 灰度约束，v1 的 `ikcp` 24B 头与 `KcpStream`/P2P 接入本波不动；vendored ikcp 的 29B/conv64 内核替换与 `KcpStream`/`KcpListener` v2 端口接线留待后续波次。详见 `docs/DESIGN_KCP_V2.md`。
+> 实施状态（v4.17.0，最终形态）：按用户决定「KCP 只保留 64 位 conv 实现和接口」，v1 / 32 位 conv 路径已从代码库彻底删除，不再采用 §1.4 的 v1/v2 双 socket 灰度共存。vendored `third_party/kcp/ikcp.{h,c}` 唯一实现 29B 统一头 + `IUINT64 conv`；`KcpConn`/`KcpOptions`、`KcpStream`/`KcpListener`、`KcpMigrationState` 外层头与 AEAD AAD、`p2p::Socket` 会话表、`P2pKcpHub`/`UFEC`（28B 头）、`P2pCommit::conv`/`TransportRouterOptions::kcp_conv` 全部为 `uint64_t`。删除旧 32 位协商模块 `kcp_conv.{h,cc}` 与 `KcpConvNegotiator`/`KcpSessionRegistry`/`DialNegotiated`/`AttachConvNegotiator`/`AttachConvRegistry`，协商统一走 `KcpV2Negotiator`/`KcpV2ConvSpace`。`KcpAuthProvider` 抽到 `include/uvpp/kcp_auth.h` 供 v2 与 P2P 共用。保留的 §1.4 仅作历史设计记录，以本状态为准；实现细节见 `docs/DESIGN_KCP_V2.md`。
 
 
 实现规范。目标读者：实现 Agent / 编码人员。版本：v1.0 适用：uvpp 传输层 KCP 通道（v2 帧）本文所有"必须/禁止"均为硬约束，不可按实现习惯调整。
@@ -61,7 +61,9 @@
 - 仅允许在可信内网 / 调试 / 灰度使用，配置项必须显式开启，默认关闭。
 
 
-### 1.4 v1 共存
+### 1.4 v1 共存（历史方案，v4.17 已废弃）
+
+> 注意：最终决定只保留 64 位 conv，不做 v1/v2 双栈；本章仅保留为历史权衡记录。
 
 - v1 帧（conv32 + tag32 + ...）与本格式不做线上混跑。
 - 灰度方式：同一进程监听两个 socket（v1 端口、v2 端口），或按对端配置强制协议版本。

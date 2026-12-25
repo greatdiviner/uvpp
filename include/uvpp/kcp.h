@@ -17,6 +17,10 @@
 
 namespace uvpp {
 
+/// The only KCP wire header: 29 bytes little-endian
+/// (conv64 | ctrl | cmd | frg | wnd | ts | sn | una | len).
+inline constexpr std::size_t kKcpHeaderSize = 29;
+
 /// Tuning profiles, named exactly like kcptun's `-mode` because that is the
 /// vocabulary operators already use when they say "we run fast2".
 ///
@@ -49,14 +53,15 @@ UVPP_API std::string_view KcpModeName(KcpMode mode) noexcept;
 /// are clamped (never rejected) at `KcpConn::Create`, because a config that a
 /// user typed by hand should degrade, not fail to start.
 struct KcpOptions {
-  /// Conversation id: 1..0xFFFFFFFF. Both ends must agree; the listener demuxes
-  /// incoming datagrams by it, so it doubles as the session key on a shared
-  /// socket. 0 is rejected (ikcp reserves it and `ikcp_getconv` cannot tell a
-  /// zero conv from a truncated datagram).
-  std::uint32_t conv = 1;
+  /// 64-bit conversation id (PLAN-CONV64 v1.0; nonzero). Both ends must agree;
+  /// the listener demuxes incoming 29-byte v2 frame headers by it, so it doubles
+  /// as the session key on a shared socket. 0 is rejected. There is no 32-bit
+  /// KCP conv path or v1 compatibility mode: every KCP datagram uses the
+  /// 29-byte header (conv64 | ctrl | cmd | frg | wnd | ts | sn | una | len).
+  std::uint64_t conv = 1;
 
   /// Path MTU. 1200 is the safe default: it survives IPv6's 1280 minimum after
-  /// the UDP/IPv6 headers, PPPoE, and most tunnels; ikcp stores `mtu - 24` as MSS.
+  /// the UDP/IPv6 headers, PPPoE, and most tunnels; ikcp stores `mtu - 29` as MSS.
   int mtu = 1200;
 
   /// Segment windows. 1024 is kcptun's default and roughly 1 MB in flight at
@@ -168,7 +173,7 @@ class UVPP_API KcpConn {
   void SetOutput(OutputFn output);
 
   const KcpOptions& config() const noexcept;
-  std::uint32_t conv() const noexcept;
+  std::uint64_t conv() const noexcept;
 
   /// Feeds one datagram from the peer. Returns 0, `UV_EINVAL` (not a KCP
   /// datagram), `UV_EMSGSIZE` (larger than our MTU allows), or `UV_ENOBUFS`

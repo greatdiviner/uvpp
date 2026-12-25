@@ -952,7 +952,7 @@ Result<std::string> EncodeP2pCommit(const P2pCommit& commit) {
   AppendU8(&body, static_cast<std::uint8_t>(commit.transport));
   AppendU8(&body, static_cast<std::uint8_t>(commit.security));
   AppendU32(&body, commit.path_id);
-  AppendU32(&body, commit.conv);
+  AppendU64(&body, commit.conv);
   AppendU32(&body, commit.session_tag);
   auto tlvs = ValidateTlvs(commit.extra_tlvs);
   if (!tlvs) return Error(tlvs.error());
@@ -972,7 +972,7 @@ Result<P2pCommit> DecodeP2pCommit(std::span<const std::uint8_t> bytes) {
   commit.session_id = env->session_id;
   std::uint8_t mode = 0, transport = 0, security = 0;
   if (!reader.U8(&mode) || !reader.U8(&transport) || !reader.U8(&security) ||
-      !reader.U32(&commit.path_id) || !reader.U32(&commit.conv) ||
+      !reader.U32(&commit.path_id) || !reader.U64(&commit.conv) ||
       !reader.U32(&commit.session_tag)) {
     return Error(UV_EINVAL);
   }

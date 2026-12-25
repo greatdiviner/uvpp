@@ -274,7 +274,7 @@ typedef struct IKCPCB ikcpcb;
 struct IKCPSEG
 {
 	struct IQUEUEHEAD node;
-	IUINT32 conv;
+	IUINT64 conv;
 	IUINT32 cmd;
 	IUINT32 frg;
 	IUINT32 wnd;
@@ -320,7 +320,8 @@ struct IKCPOPS
 //---------------------------------------------------------------------
 struct IKCPCB
 {
-	IUINT32 conv, mtu, mss, state;
+	IUINT64 conv;
+	IUINT32 mtu, mss, state;
 	IUINT32 snd_una, snd_nxt, rcv_nxt;
 	IUINT32 ts_recent, ts_lastack, ssthresh;
 	IINT32 rx_rttval, rx_srtt, rx_rto, rx_minrto;
@@ -376,7 +377,7 @@ extern "C" {
 // create a new kcp control object, 'conv' must be equal in both endpoints
 // of the same connection. 'user' will be passed to the output callback.
 // output callback can be set up like this: 'kcp->output = my_udp_output'
-ikcpcb* ikcp_create(IUINT32 conv, void *user);
+ikcpcb* ikcp_create(IUINT64 conv, void *user);
 
 // release kcp control object
 void ikcp_release(ikcpcb *kcp);
@@ -440,7 +441,7 @@ void ikcp_log(ikcpcb *kcp, int mask, const char *fmt, ...);
 void ikcp_allocator(void* (*new_malloc)(size_t), void (*new_free)(void*));
 
 // read conv
-IUINT32 ikcp_getconv(const void *ptr);
+IUINT64 ikcp_getconv(const void *ptr);
 
 
 #ifdef __cplusplus

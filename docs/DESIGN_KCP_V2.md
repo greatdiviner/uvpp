@@ -122,10 +122,45 @@ fail closed/自增/碰撞/reseed 边界（容量注入）/8 线程 120 万活跃
 与队列上限与半开超时、路径挑战限速/超时/伪造/放大/候选淘汰/30s 老化、demux 认证先于状态、
 明文默认拒绝新地址、未知 conv 与未知控制帧分类。
 
-## 7. 当前边界（v4.16 首波）
+## 7. 当前边界（v4.17 最终形态）：唯一 64 位 conv
 
-本次落库的是 v2 协议核心与独立 demux/协商/迁移状态机，按 `PLAN-CONV64.md` §1.4 的
-「v1/v2 独立 socket」共存方案实现；v1 的 `ikcp` 24B 头、`KcpStream` 与 P2P 接入保持不动，
-全量回归不受影响。后续波次再把 vendored `ikcp` 的 24B 头替换为 29B/conv64 并把
-`KcpStream`/`KcpListener`/`p2p::Socket` 接到 `KcpV2Demux`（独立 v2 端口），补齐真实数据面
-端到端与抓包/内存压测证据。
+用户明确决定「KCP 只保留 64 位 conv 实现和接口」后，v4.17 放弃 v1/v2 双栈与 32 位回退，
+全链路只存在一种 KCP 线格式：
+
+- **唯一内核**：`third_party/kcp/ikcp.{h,c}` 实现 29B 小端统一头与 `IUINT64 conv`；
+  `ctrl` 仅允许 bit5..4（keyphase），其余保留位非 0 时 `ikcp_input` 返回 `-4`；
+  `mtu` 定义为完整明文帧上限，MSS = `mtu - 29`；密文调用需在 MSS 外预留 16B AEAD tag。
+- **`KcpConn` / `KcpOptions`**：`conv` 为 `uint64_t`；`KcpConn::Create` 校验 conv/参数；
+  `KcpConn` 输出回调把内核批次按 `29 + len` 切分为单帧数据报（上层拿到即是一条完整
+  KCP 帧），错误映射 `-1/-3/-4 -> UV_EPROTO`、`-2 -> UV_EINVAL`。v4.16 曾尝试的
+  `KcpV2Conn` 独立类与 `ikcp_v2.*` 副本已删除，`KcpConn` 本身即 v2 数据面。
+- **`KcpStream` / `KcpListener`**：`KcpOptions::conv` / `KcpStream::conv()` 为 `uint64_t`；
+  `Dial` 用 `RandomUInt64` 生成非零 conv64（失败 fail closed），`Adopt` 保留调用方 conv；
+  会话头 29B、FIN 12B（`conv64 + "uvpp"`）；`KcpListener` 按前 8 字节 conv64 查表；
+  旧 `DialNegotiated` / `AttachConvNegotiator` / `AttachConvRegistry` 入口删除。
+- **`KcpMigrationState`**：`KcpMigrationContext::conv` 为 `uint64_t`；外层明文 tag 头 12B
+  （`conv64 + tag32`，tag 位于偏移 8，内层 KCP 位于 12），密文信封头 16B
+  （`conv64 + "UVKE" + ver + flags + rsvd`），AAD 追加 LE64 conv，`ParseKcpHeader` 从偏移 17
+  读 `sn`，最小数据报 29B；AEAD 密文认证迁移与显式 PlainTag（默认关、公网禁用）保留。
+- **P2P KCP / FEC / 协商**：`P2pKcpHub` 会话表与 `P2pKcpOptions::conv` 为 `uint64_t`，
+  `UFEC` 分片头 28B（`conv64 + "UFEC" + ver + flags + rsvd + group_id + shard_index +
+  data_shards + parity_shards + sealed_len`，AAD 绑定 LE64 conv）；`P2pCommit::conv` /
+  `TransportRouterOptions::kcp_conv` / Protobuf commit `conv` 均为 64 位（二进制 envelope
+  用 `AppendU64/U64`，varint 不再限制 `0xFFFFFFFF`）。`P2pKcpOptions::registry` 与
+  `KcpSessionRegistry` 已删除。
+- **认证接口复用**：`KcpAuthProvider` 从迁移模块抽到 `include/uvpp/kcp_auth.h`，由 v2
+  帧/迁移与 `p2p_crypto` 共用；`KcpV2Demux::FrameInputCallback` 接收
+  `(uint64_t conv, const KcpV2Header&, span<const uint8_t>)` 并优先于字节级回调。
+- **裁剪**：`UVPP_KCP=OFF` 关闭全部 KCP；`UVPP_KCP_CONV_MIGRATION=OFF` 关闭 v2
+  协商/迁移核心及依赖它的 P2P KCP 集成，剩余 KCP 传输仍为 64 位 conv，不存在回退到
+  32 位或 v1 的构建分支。
+- **验证**：`test_kcp`、`test_kcp_migration`、`test_kcp_v2`、`test_kcp_v2_conn`
+  （新增 5 项：单帧 29B、64 位 conv 回环、丢包重传、AEAD demux 篡改不触内核、认证源迁移
+  保持 conv）及 `p2p_kcp`/`p2p_transport` 等 KCP 匹配项共 60 项全绿；`build/uvpp_tests`
+  全量回归与四平台交叉编译结果见 CHANGELOG v4.17.0。
+
+## 8. 与 v4.16 首波的差异
+
+v4.16 交付的是协议核心 + 独立 demux/协商/迁移状态机，并把 ikcp 24B 内核替换与
+`KcpStream`/P2P 接线留待后续；v4.17 不再保留 v1 端口，直接完成内核替换、流/监听器/
+P2P 全链路 64 位化并删除旧 32 位协商 API。因此 v4.16 的 "v1 保持不动" 描述已被本节取代。

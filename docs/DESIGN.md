@@ -4541,6 +4541,8 @@ p2p 连接 Adopt、server_to_server 独立监听/拨号），把同一个 `Scena
 
 ## 17.75 KCP conv 协商、会话 Tag 与节点分配表（v4.03.0）
 
+> 已被 v4.17 取代：32 位 conv 与 UVKC 协商接口已删除，KCP 只保留 64 位 conv（见 §17.89）。本节为历史设计记录。
+
 **问题**：原 KCP 流直接使用调用方指定的 `conv`，节点上两个并发会话可能选到同一个 conv，或者重启后
 旧对端的包误命中新会话；同时连接迁移需要一个由握手绑定、会话销毁即失效的 4 字节 Tag 作为明文路径的
 辅助校验。v4.03 先把"协商一个不冲突的 conv 并绑定 Tag"做成独立、可测试的状态机，再接入监听侧入口。
@@ -4622,6 +4624,8 @@ v4.04/v4.05 计划推进，不在本版伪造未实现的能力。
 打洞阶段的多传输能力协商、最终协议选型与 QUIC 迁移见 `docs/PLAN-P2P-UNIFIED-NEGOTIATION.md`。
 
 ## 17.77 KCP 自动协商建连入口与生命周期收口（v4.05.0）
+
+> 已被 v4.17 取代：32 位 conv 与 UVKC 协商接口已删除，KCP 只保留 64 位 conv（见 §17.89）。本节为历史设计记录。
 
 **问题**：v4.03/v4.04 提供了 `KcpConvNegotiator`、registry 与迁移状态机，但调用方仍要自己
 创建 UDP socket、编码/重发 Ping、解析 Pong、计算 conv、创建 `KcpStream` 并调用
@@ -5182,6 +5186,38 @@ v1 与 v2 按规范独立 socket/端口灰度共存，本波不修改 vendored `
 （含 8 线程 120 万活跃无重复、reseed 边界、幂等/限速/半开超时、认证先于状态、路径验证与
 防放大、明文策略），ASan/UBSan 通过；Windows x86_64 / Linux aarch64 / Android aarch64 /
 macOS arm64 交叉编译通过。
+
+> v4.17 更新：上述“v1 与 v2 双 socket 灰度共存”已被最终决定取代，KCP 只保留 64 位 conv 实现与接口，详见 §17.89。
+
+### 17.89 KCP 全链路 64 位 conv 唯一化（v4.17）
+
+按用户决定「kcp 只保留 64 位 conv 实现和接口」，v4.17 不再保留 v1 24B 头、32 位 conv 或
+UVKC Ping/Pong 协商路径，KCP 在库内只有一种会话标识与线格式：
+
+- **内核**：`third_party/kcp/ikcp.{h,c}` 直接实现 29B 小端统一头（`conv64|ctrl|cmd|frg|wnd|
+  ts|sn|una|len`）与 `IUINT64 conv`；`ctrl` 仅 bit5..4 可用，其余保留位非 0 返回 `-4`；
+  `mtu` 表示完整明文帧上限，MSS = `mtu - 29`，密文调用额外预留 16B AEAD tag。原来的
+  `ikcp_v2.*` 副本、`KcpV2Conn` 独立类与旧 24B 内核全部删除，`KcpConn` 即唯一 64 位实现。
+- **`KcpConn` / `KcpStream` / `KcpListener`**：`KcpOptions::conv`、`KcpConn::conv()`、
+  `KcpStream::conv()` 及 `p2p::Socket` 会话表键全部改为 `uint64_t`；`KcpConn` 在输出回调
+  把内核 flush 批次按 `29+len` 切成单帧数据报；`KcpStream::Dial` 用 CSPRNG 生成非零
+  conv64（失败 fail closed），`Adopt` 使用调用方 conv64；FIN 改为 12B（conv64+`"uvpp"`），
+  小于最小合法帧 29B；`KcpListener` 读前 8 字节 conv64 分用。删除 `DialNegotiated`、
+  `AttachConvNegotiator`、`AttachConvRegistry`、`KcpSessionRegistry`、`KcpConvNegotiator`
+  与 `kcp_conv.{h,cc}`。
+- **迁移与认证**：`KcpAuthProvider` 移至 `include/uvpp/kcp_auth.h`，供 v2 与 `p2p_crypto`
+  共用；`KcpMigrationState` 保留 AEAD 密文认证迁移与显式 PlainTag，但外层头升级为 conv64：
+  明文 tag 头 12B=`conv64+tag32`，密文信封 16B=`conv64+"UVKE"+ver+flags+rsvd`，AAD 追加
+  LE64 conv；`ParseKcpHeader` 从偏移 17 读 `sn`，最小数据报 29B。
+- **P2P 与 FEC**：`P2pKcpHub`/`P2pKcpOptions::conv` 为 `uint64_t`；`UFEC` 分片头扩展为
+  28B（conv64+`"UFEC"`+ver/flags/rsvd+group/shard/shards/sealed_len），FEC AAD 绑定 LE64
+  conv；`P2pCommit::conv` / `TransportRouterOptions::kcp_conv` / Protobuf commit conv 均
+  64 位，二进制 envelope 使用 `AppendU64/U64`，varint 不再禁止大于 `0xFFFFFFFF` 的值；
+  `P2pKcpOptions::registry` 删除。`KcpV2Demux` 新增 `FrameInputCallback`，优先于字节级回调。
+- **兼容性与验证**：不提供 32 位回退；`UVPP_KCP_CONV_MIGRATION=OFF` 只裁剪 v2/迁移及依赖
+  它的 P2P 集成，KCP 传输仍为 conv64。KCP 相关测试 60 项全绿（含新增 `test_kcp_v2_conn`
+  5 项：29B 单帧、64 位 conv 端到端回环、丢包重传、AEAD demux 篡改隔离、认证源迁移保持
+  conv），全量 `build/uvpp_tests` 与四平台交叉编译见 CHANGELOG v4.17.0。
 
 ## 18. 明确不做的能力，以及为什么
 

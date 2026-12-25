@@ -995,7 +995,12 @@ void KcpV2Demux::OnDatagram(std::span<const std::uint8_t> datagram, const Endpoi
   }
   (void)on_current;
 
-  if (input_) {
+  if (frame_input_) {
+    const auto payload = std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(decoded.plaintext.data()),
+        decoded.plaintext.size());
+    frame_input_(header.conv, header, payload);
+  } else if (input_) {
     const auto payload = std::span<const std::uint8_t>(
         reinterpret_cast<const std::uint8_t*>(decoded.plaintext.data()),
         decoded.plaintext.size());

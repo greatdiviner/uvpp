@@ -99,7 +99,8 @@ Task<Result<void>> Client(Endpoint server, Loop* loop, bool* ok) {
   }
   std::shared_ptr<KcpStream> stream = std::move(*dialed);
   UVPP_DEFER(stream->Close());
-  std::printf("kcp client on %s conv=%u\n", stream->LocalName().c_str(), stream->conv());
+  std::printf("kcp client on %s conv=%llu\n", stream->LocalName().c_str(),
+              static_cast<unsigned long long>(stream->conv()));
 
   const std::string small = "hello over kcp\n";
   const std::string medium(4096, 'm');

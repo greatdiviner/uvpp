@@ -5,6 +5,7 @@
 #pragma once
 
 #include <uvpp/endpoint.h>
+#include <uvpp/kcp_auth.h>
 #include <uvpp/export.h>
 #include <uvpp/result.h>
 
@@ -21,14 +22,14 @@
 
 namespace uvpp {
 
-/// Fixed plaintext business-packet prefix: outer conv (4) + session_tag (4).
-/// The outer conv keeps `KcpListener`/`p2p::Socket` demultiplexing unchanged;
-/// the tag is the negotiated 4-byte value and never changes during migration.
-inline constexpr std::size_t kKcpPlainTagHeaderSize = 8;
+/// Fixed plaintext business-packet prefix: outer conv64 (8) + session_tag (4).
+/// The outer conv64 keeps `KcpListener`/`p2p::Socket` demultiplexing uniform;
+/// the tag is the optional plaintext value and never changes during migration.
+inline constexpr std::size_t kKcpPlainTagHeaderSize = 12;
 
-/// Fixed ciphertext envelope prefix: outer conv (4) + "UVKE" (4) +
+/// Fixed ciphertext envelope prefix: outer conv64 (8) + "UVKE" (4) +
 /// version (1) + flags (1) + reserved (2), followed by provider-sealed bytes.
-inline constexpr std::size_t kKcpEncryptedHeaderSize = 12;
+inline constexpr std::size_t kKcpEncryptedHeaderSize = 16;
 
 /// Configuration for KCP data-plane authentication and optional plaintext
 /// Tag-based auto-migration. Ciphertext is always preferred when `payload_auth`
@@ -46,23 +47,6 @@ struct KcpMigrationOptions {
   bool peer_id_as_aad = true;
   /// Sliding anti-replay / receive-window size in KCP sequence numbers.
   std::uint32_t replay_window = 1024;
-};
-
-/// Authentication/encryption adapter. Implementations normally wrap AEAD
-/// (AES-GCM/ChaCha20-Poly1305) or HMAC-SHA256; uvpp keeps the KCP core free of
-/// TLS/OpenSSL dependencies and fails closed when this provider is missing.
-///
-/// `DeriveKey(session_token)` is called once at session setup. `Seal`/`Open`
-/// must authenticate `aad`; `Open` returns the original KCP datagram bytes on
-/// success and a negative UV error on any tampering/truncation.
-class UVPP_API KcpAuthProvider {
- public:
-  virtual ~KcpAuthProvider() = default;
-  virtual Result<std::string> DeriveKey(std::string_view session_token) const = 0;
-  virtual Result<std::string> Seal(std::span<const std::uint8_t> plaintext,
-                                   std::string_view key, std::string_view aad) const = 0;
-  virtual Result<std::string> Open(std::span<const std::uint8_t> sealed,
-                                   std::string_view key, std::string_view aad) const = 0;
 };
 
 struct KcpMigrationStats {
@@ -85,7 +69,7 @@ struct KcpMigrationStats {
 
 /// Session identity needed by the migration state machine.
 struct KcpMigrationContext {
-  std::uint32_t conv = 0;
+  std::uint64_t conv = 0;
   std::string peer_id;
   std::string session_token;
   std::uint32_t session_tag = 0;
@@ -138,11 +122,11 @@ struct KcpIncomingPacket {
 
 /// Session-local data-plane codec + migration state machine.
 ///
-/// Wire formats (all start with the 4-byte outer conv for existing listener
-/// demux; the inner KCP datagram carries its own conv too):
-///   raw:       <conv> <ikcp datagram>
-///   plaintext: <conv> <session_tag LE32> <ikcp datagram>   (plain_auto_migrate)
-///   ciphertext:<conv> "UVKE" version=1 flags=0 rsvd=0 <provider-sealed bytes>
+/// Wire formats (all start with the 8-byte outer conv64 so listener/socket
+/// demux is uniform; the inner KCP v2 datagram carries its own conv64 too):
+///   raw:       <kcp v2 frame (starts with conv64)>
+///   plaintext: <conv64> <session_tag LE32> <kcp v2 frame>   (plain_auto_migrate)
+///   ciphertext:<conv64> "UVKE" version=1 flags=0 rsvd=0 <provider-sealed bytes>
 ///
 /// Ciphertext never carries `session_tag` inside the authenticated payload;
 /// authentication is the trust root. AAD includes protocol version, conv,
@@ -166,7 +150,7 @@ class UVPP_API KcpMigrationState final
   KcpIncomingPacket HandleIncoming(std::span<const std::uint8_t> datagram,
                                    const Endpoint& from, std::uint64_t now_ms);
 
-  std::uint32_t conv() const noexcept { return conv_; }
+  std::uint64_t conv() const noexcept { return conv_; }
   const std::string& peer_id() const noexcept { return peer_id_; }
   std::uint32_t session_tag() const noexcept { return session_tag_; }
   const Endpoint& primary_remote() const noexcept { return primary_remote_; }
@@ -189,7 +173,7 @@ class UVPP_API KcpMigrationState final
   KcpMigrationOptions options_;
   std::shared_ptr<KcpAuthProvider> provider_;
   std::string session_key_;
-  std::uint32_t conv_ = 0;
+  std::uint64_t conv_ = 0;
   std::string peer_id_;
   std::uint32_t session_tag_ = 0;
   Endpoint primary_remote_;

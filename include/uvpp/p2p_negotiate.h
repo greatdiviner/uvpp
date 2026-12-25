@@ -224,7 +224,7 @@ struct UVPP_API P2pCommit {
   P2pTransport transport = P2pTransport::kKcp;
   P2pSecurityMode security = P2pSecurityMode::kAead;
   std::uint32_t path_id = 0;
-  std::uint32_t conv = 0;
+  std::uint64_t conv = 0;
   std::uint32_t session_tag = 0;
   std::vector<P2pTlv> extra_tlvs;
 };

@@ -4,6 +4,8 @@
 
 #include <uvpp/kcp.h>
 
+#include <uvpp/detail/endian.h>
+
 #include <uvpp/error.h>
 
 #include <uv.h>
@@ -48,15 +50,12 @@ KcpOptions KcpOptions::Preset(KcpMode mode) {
   KcpOptions config;
   config.mode = mode;
   switch (mode) {
-    // kcptun's four profiles, verbatim: `-mode normal|fast|fast2|fast3`.
     case KcpMode::kNormal: config.nodelay = 0; config.interval_ms = 40; config.fast_resend = 2; break;
     case KcpMode::kFast:   config.nodelay = 0; config.interval_ms = 30; config.fast_resend = 2; break;
     case KcpMode::kFast2:  config.nodelay = 1; config.interval_ms = 20; config.fast_resend = 2; break;
     case KcpMode::kFast3:  config.nodelay = 1; config.interval_ms = 10; config.fast_resend = 2; break;
-    case KcpMode::kManual: break;  // caller's numbers stand
+    case KcpMode::kManual: break;
   }
-  // Every kcptun profile runs without congestion control; that is the whole
-  // reason a KCP tunnel beats TCP on a lossy long haul.
   config.no_congestion_control = true;
   return config;
 }
@@ -64,6 +63,7 @@ KcpOptions KcpOptions::Preset(KcpMode mode) {
 struct KcpConn::Impl {
   ikcpcb* kcp = nullptr;
   KcpOptions config;
+  std::uint64_t conv = 0;
   OutputFn output;
 
   // Cumulative retransmissions. ikcp keeps `xmit` per segment but the segment
@@ -86,9 +86,29 @@ struct KcpConn::Impl {
     if (self == nullptr || self->output == nullptr) {
       return 0;  // no sink: the flush is dropped, exactly as if the NIC said no
     }
-    ++self->datagrams_sent;
-    const int rc = self->output(std::span<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t*>(buf), static_cast<std::size_t>(len)));
+    if (buf == nullptr || len <= 0) {
+      return 0;
+    }
+    // The kernel may pack several segments into one flush buffer. A v2 datagram
+    // is one frame, so split on 29 + len boundaries and invoke the caller once
+    // per frame; a malformed tail is dropped rather than forwarded.
+    const auto* p = reinterpret_cast<const std::uint8_t*>(buf);
+    int remaining = len;
+    int rc = 0;
+    while (remaining >= static_cast<int>(kKcpHeaderSize)) {
+      const std::uint32_t payload_len = uvpp_load_le32(p + 25);
+      const std::size_t frame_len = kKcpHeaderSize + static_cast<std::size_t>(payload_len);
+      if (frame_len > static_cast<std::size_t>(remaining)) {
+        break;
+      }
+      ++self->datagrams_sent;
+      const int out_rc = self->output(std::span<const std::uint8_t>(p, frame_len));
+      if (out_rc < 0 && rc == 0) {
+        rc = out_rc;
+      }
+      p += frame_len;
+      remaining -= static_cast<int>(frame_len);
+    }
     return rc < 0 ? rc : 0;
   }
 
@@ -139,7 +159,8 @@ std::unique_ptr<KcpConn> KcpConn::Create(const KcpOptions& config, int* error) {
   if (error != nullptr) {
     *error = 0;
   }
-  if (config.conv == 0) {
+  const std::uint64_t conv = config.conv;
+  if (conv == 0) {
     if (error != nullptr) {
       *error = UV_EINVAL;
     }
@@ -161,7 +182,8 @@ std::unique_ptr<KcpConn> KcpConn::Create(const KcpOptions& config, int* error) {
   clamped.fast_resend = std::clamp(clamped.fast_resend, 0, 255);
 
   auto conn = std::unique_ptr<KcpConn>(new KcpConn(clamped));
-  ikcpcb* kcp = ikcp_create(static_cast<IUINT32>(clamped.conv), conn->impl_.get());
+  conn->impl_->conv = conv;
+  ikcpcb* kcp = ikcp_create(conv, conn->impl_.get());
   if (kcp == nullptr) {
     if (error != nullptr) {
       *error = UV_ENOMEM;
@@ -185,17 +207,18 @@ void KcpConn::SetOutput(OutputFn output) { impl_->output = std::move(output); }
 
 const KcpOptions& KcpConn::config() const noexcept { return impl_->config; }
 
-std::uint32_t KcpConn::conv() const noexcept { return impl_->config.conv; }
+std::uint64_t KcpConn::conv() const noexcept { return impl_->conv; }
 
 int KcpConn::Input(std::span<const std::uint8_t> datagram) {
   ++impl_->datagrams_received;
   const int rc = ikcp_input(impl_->kcp, reinterpret_cast<const char*>(datagram.data()),
-                            static_cast<long>(datagram.size()));
+                             static_cast<long>(datagram.size()));
   switch (rc) {
     case 0: return 0;
-    case -2: return 0;   // duplicate/irrelevant segment: dropped by design, not an error
-    case -3: return UV_ENOBUFS;
-    case -4: return UV_EMSGSIZE;
+    case -1: return UV_EPROTO;  // short / wrong conv
+    case -2: return UV_EINVAL;  // truncated payload
+    case -3: return UV_EPROTO;  // invalid cmd
+    case -4: return UV_EPROTO;  // reserved ctrl bits non-zero
     default: return UV_EINVAL;
   }
 }

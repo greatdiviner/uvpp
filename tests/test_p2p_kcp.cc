@@ -87,7 +87,7 @@ KcpOptions TestConfig() {
   return cfg;
 }
 
-P2pKcpOptions BaseOptions(const Endpoint& peer, std::uint32_t conv,
+P2pKcpOptions BaseOptions(const Endpoint& peer, std::uint64_t conv,
                           std::shared_ptr<KcpAuthProvider> provider) {
   P2pKcpOptions o;
   o.peer = peer;
@@ -114,7 +114,7 @@ void RunEchoMode(bool payload_auth, bool plain_tag, const std::string& label,
                  bool large = false, bool fec = false) {
   LoopThread thread("uvpp.p2p.kcp." + label);
   CHECK_EQ(thread.Start(), 0);
-  const std::uint32_t conv = 0x0ABC1234u;
+  const std::uint64_t conv = 0xA1B2C3D40ABC1234ull;
   auto provider_a = payload_auth ? MakeProvider(0x31) : nullptr;
   auto provider_b = payload_auth ? MakeProvider(0x31) : nullptr;
   std::shared_ptr<P2pKcpTransport> a;
@@ -291,27 +291,13 @@ UVPP_TEST(p2p_kcp, fec_end_to_end_and_open_validation) {
     CHECK_EQ((*hub)->session_count(), std::size_t{1});
     (*ok)->stream()->Abort();
 
-    // Optional registry activation uses the committed conv/tag/token identity.
-    auto reg = uvpp::KcpSessionRegistry::Create();
-    CHECK(reg.has_value());
-    auto reg_opts = base;
-    reg_opts.conv = 0x00005678u;
-    reg_opts.registry = *reg;
-    auto with_reg = (*hub)->Open(reg_opts);
-    CHECK(with_reg.has_value());
-    auto active = (*reg)->FindActive(0x00005678u);
-    CHECK(active.has_value());
-    CHECK_EQ(active->peer_id, std::string("peer-pax"));
-    CHECK_EQ(active->session_tag, std::uint32_t{0xCAFEBABEu});
-    CHECK_EQ(active->session_token, std::string("tok-session-1"));
-    (*with_reg)->stream()->Abort();
   }));
 }
 
 UVPP_TEST(p2p_kcp, hub_authenticated_migration_redirects_ack_to_new_endpoint) {
   LoopThread thread("uvpp.p2p.kcp.migrate");
   CHECK_EQ(thread.Start(), 0);
-  const std::uint32_t conv = 0x0DDC0FFEu;
+  const std::uint64_t conv = 0xFEEDFACE0DDC0FFEull;
   const std::uint32_t tag = 0x55667788u;
   auto provider_a = MakeProvider(0x61);
   auto provider_b = MakeProvider(0x61);
@@ -396,7 +382,7 @@ UVPP_TEST(p2p_kcp, fec_codec_recovers_dropped_shard_and_rejects_tampered_before_
   opts.data_shards = 4;
   opts.parity_shards = 1;
   opts.max_shard_bytes = 256;
-  const std::uint32_t conv = 0x11223344u;
+  const std::uint64_t conv = 0x9988776611223344ull;
   const std::uint32_t gid = 7;
   std::vector<std::string> originals = {"alpha", "bravo-longer", "charlie-1234", "delta"};
   std::vector<std::string_view> views;
@@ -405,11 +391,11 @@ UVPP_TEST(p2p_kcp, fec_codec_recovers_dropped_shard_and_rejects_tampered_before_
   CHECK(bodies.has_value());
   CHECK_EQ(bodies->size(), std::size_t{5});
   for (const auto& body : *bodies) {
-    CHECK(body.size() > 24);
-    CHECK_EQ(static_cast<std::uint8_t>(body[4]), static_cast<std::uint8_t>('U'));
-    CHECK_EQ(static_cast<std::uint8_t>(body[5]), static_cast<std::uint8_t>('F'));
-    CHECK_EQ(static_cast<std::uint8_t>(body[6]), static_cast<std::uint8_t>('E'));
-    CHECK_EQ(static_cast<std::uint8_t>(body[7]), static_cast<std::uint8_t>('C'));
+    CHECK(body.size() > 28);
+    CHECK_EQ(static_cast<std::uint8_t>(body[8]), static_cast<std::uint8_t>('U'));
+    CHECK_EQ(static_cast<std::uint8_t>(body[9]), static_cast<std::uint8_t>('F'));
+    CHECK_EQ(static_cast<std::uint8_t>(body[10]), static_cast<std::uint8_t>('E'));
+    CHECK_EQ(static_cast<std::uint8_t>(body[11]), static_cast<std::uint8_t>('C'));
   }
   const Endpoint from = Endpoint::LoopbackIpv4(4500);
   auto as_body = [](const std::string& s) {

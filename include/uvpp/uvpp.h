@@ -51,7 +51,6 @@
 #include <uvpp/circuit_breaker.h>
 #include <uvpp/kcp.h>
 #include <uvpp/kcp_stream.h>
-#include <uvpp/kcp_conv.h>
 #include <uvpp/kcp_migration.h>
 #include <uvpp/kcp_v2.h>
 #include <uvpp/phases.h>
