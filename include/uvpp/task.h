@@ -135,6 +135,9 @@ struct TaskPromiseBase {
       Promise& promise = handle.promise();
       TaskPromiseBase::DbgFrame("final", handle.address(), promise.refs.load(), promise.self_owned ? 1 : 0);
       promise.done = true;
+      if (promise.self_owned && promise.loop != nullptr) {
+        promise.loop->RecordTaskCompleted();
+      }
       UnregisterFrame(handle);
 
       auto waiter = std::exchange(promise.waiter, {});
@@ -541,7 +544,7 @@ template <class T>
     if (handle.promise().done) {
       return;
     }
-    handle.resume();
+    uvpp::detail::ResumeCoroutine(handle);
   };
 
   if (loop == nullptr) {
@@ -551,10 +554,12 @@ template <class T>
 
   bool started = false;
   if (loop->IsLoopThread()) {
+    loop->RecordTaskSpawned();
     start();
     started = true;
-  } else {
-    started = loop->Post(start);
+  } else if (loop->Post(start)) {
+    loop->RecordTaskSpawned();
+    started = true;
   }
 
   if (!started) {
@@ -784,15 +789,15 @@ class UVPP_API ErrGroupGate {
       return;
     }
     if (loop != nullptr) {
-      if (loop->Post([handle]() { handle.resume(); })) {
+      if (loop->Post([handle]() { uvpp::detail::ResumeCoroutine(handle); })) {
         return;
       }
       if (loop->IsLoopThread()) {
-        handle.resume();
+        uvpp::detail::ResumeCoroutine(handle);
       }
       return;
     }
-    handle.resume();
+    uvpp::detail::ResumeCoroutine(handle);
   }
 
   void Release() noexcept {

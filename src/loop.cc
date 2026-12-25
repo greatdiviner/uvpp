@@ -4,6 +4,7 @@
 
 #include <uvpp/loop.h>
 
+#include <array>
 #include <atomic>
 #include <coroutine>
 #include <chrono>
@@ -43,6 +44,38 @@ enum class LoopState {
   kStopped,
   kClosed,
 };
+
+constexpr std::size_t kWaitBuckets = 64;
+
+/// Powers-of-two bucket: 0 => 0 ns, b >= 1 => [2^(b-1), 2^b) ns (clamped to 63).
+std::size_t WaitBucket(std::uint64_t ns) noexcept {
+  if (ns == 0) {
+    return 0;
+  }
+  std::size_t floor_log = 0;
+  for (std::uint64_t v = ns; v > 1; v >>= 1) {
+    ++floor_log;
+  }
+  const std::size_t bucket = floor_log + 1;
+  return bucket < kWaitBuckets ? bucket : kWaitBuckets - 1;
+}
+
+std::uint64_t WaitBucketUpper(std::size_t bucket) noexcept {
+  if (bucket == 0) {
+    return 0;
+  }
+  if (bucket >= 63) {
+    return ~std::uint64_t{0} >> 1;
+  }
+  return std::uint64_t{1} << bucket;
+}
+
+void AtomicMax(std::atomic<std::uint64_t>& target, std::uint64_t value) noexcept {
+  std::uint64_t current = target.load(std::memory_order_relaxed);
+  while (value > current &&
+         !target.compare_exchange_weak(current, value, std::memory_order_relaxed)) {
+  }
+}
 
 }  // namespace
 
@@ -102,6 +135,58 @@ struct Loop::Impl {
   };
   std::unordered_map<void*, CoroutineEntry> coroutines;
 
+  // Coroutine metrics (v4.15 G3): all updated atomically so Cancel() and
+  // cross-thread Spawn() do not have to hop to the loop thread.
+  std::atomic<std::uint64_t> tasks_spawned{0};
+  std::atomic<std::uint64_t> tasks_completed{0};
+  std::atomic<std::uint64_t> parks{0};
+  std::atomic<std::uint64_t> cancels{0};
+  std::atomic<std::uint64_t> max_wait_ns{0};
+  std::atomic<std::uint64_t> long_task_warnings{0};
+  std::atomic<std::uint64_t> max_task_duration_ns{0};
+  std::array<std::atomic<std::uint64_t>, kWaitBuckets> wait_buckets{};
+
+  void RecordParkWait(std::chrono::nanoseconds waited) noexcept {
+    const auto raw = waited.count();
+    const std::uint64_t ns = raw > 0 ? static_cast<std::uint64_t>(raw) : 0;
+    parks.fetch_add(1, std::memory_order_relaxed);
+    wait_buckets[WaitBucket(ns)].fetch_add(1, std::memory_order_relaxed);
+    AtomicMax(max_wait_ns, ns);
+  }
+
+  void RecordTaskDuration(std::chrono::nanoseconds elapsed) noexcept {
+    const auto raw = elapsed.count();
+    const std::uint64_t ns = raw > 0 ? static_cast<std::uint64_t>(raw) : 0;
+    AtomicMax(max_task_duration_ns, ns);
+    const auto threshold = options.long_task_warn_threshold;
+    if (threshold.count() > 0 &&
+        ns >= static_cast<std::uint64_t>(std::chrono::nanoseconds(threshold).count())) {
+      long_task_warnings.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  std::uint64_t WaitPercentile(int percentile) const noexcept {
+    std::array<std::uint64_t, kWaitBuckets> buckets{};
+    std::uint64_t total = 0;
+    for (std::size_t i = 0; i < kWaitBuckets; ++i) {
+      buckets[i] = wait_buckets[i].load(std::memory_order_relaxed);
+      total += buckets[i];
+    }
+    if (total == 0) {
+      return 0;
+    }
+    const std::uint64_t target =
+        (total * static_cast<std::uint64_t>(percentile) + 99) / 100;
+    std::uint64_t cumulative = 0;
+    for (std::size_t i = 0; i < kWaitBuckets; ++i) {
+      cumulative += buckets[i];
+      if (cumulative >= target) {
+        return WaitBucketUpper(i);
+      }
+    }
+    return WaitBucketUpper(kWaitBuckets - 1);
+  }
+
   std::atomic<LoopState> state{LoopState::kCreated};
   std::thread::id thread;
   bool wakeup_initialized = false;
@@ -144,7 +229,9 @@ struct Loop::Impl {
       }
 
       if (task) {
+        const auto started = std::chrono::steady_clock::now();
         task();
+        RecordTaskDuration(std::chrono::steady_clock::now() - started);
       }
 
       if (++count >= budget) {
@@ -171,7 +258,9 @@ struct Loop::Impl {
         queue.pop_front();
       }
       if (task) {
+        const auto started = std::chrono::steady_clock::now();
         task();
+        RecordTaskDuration(std::chrono::steady_clock::now() - started);
       }
     }
   }
@@ -683,6 +772,26 @@ std::size_t Loop::LiveCoroutines() const noexcept {
   return impl_->coroutines.size();
 }
 
+void Loop::RecordTaskSpawned() noexcept {
+  impl_->tasks_spawned.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Loop::RecordTaskCompleted() noexcept {
+  impl_->tasks_completed.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Loop::RecordTaskDuration(std::chrono::nanoseconds elapsed) noexcept {
+  impl_->RecordTaskDuration(elapsed);
+}
+
+void Loop::RecordParkWait(std::chrono::nanoseconds waited) noexcept {
+  impl_->RecordParkWait(waited);
+}
+
+void Loop::RecordCancel() noexcept {
+  impl_->cancels.fetch_add(1, std::memory_order_relaxed);
+}
+
 bool Loop::RegisterCoroutine(void* frame, unsigned (*refcount)(void*) noexcept,
                              void* (*continuation)(void*) noexcept,
                              void (*release)(void*) noexcept) noexcept {
@@ -737,6 +846,16 @@ int Loop::GetMetrics(Metrics* out) noexcept {
                           ? static_cast<std::uint64_t>(uv_metrics_idle_time(&impl_->loop))
                           : 0;
   out->live_coroutines = LiveCoroutines();
+  out->tasks_spawned = impl_->tasks_spawned.load(std::memory_order_relaxed);
+  out->tasks_completed = impl_->tasks_completed.load(std::memory_order_relaxed);
+  out->parks = impl_->parks.load(std::memory_order_relaxed);
+  out->cancels = impl_->cancels.load(std::memory_order_relaxed);
+  out->wait_p50_ns = impl_->WaitPercentile(50);
+  out->wait_p95_ns = impl_->WaitPercentile(95);
+  out->wait_p99_ns = impl_->WaitPercentile(99);
+  out->max_wait_ns = impl_->max_wait_ns.load(std::memory_order_relaxed);
+  out->long_task_warnings = impl_->long_task_warnings.load(std::memory_order_relaxed);
+  out->max_task_duration_ns = impl_->max_task_duration_ns.load(std::memory_order_relaxed);
   return 0;
 #else
   (void)out;

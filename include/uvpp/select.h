@@ -171,6 +171,7 @@ inline bool SelectAwaiter::await_suspend(std::coroutine_handle<> handle) {
   }
 
   state.loop = loop;
+  state.armed_at = std::chrono::steady_clock::now();
   state.waiter = handle;
   return true;
 }

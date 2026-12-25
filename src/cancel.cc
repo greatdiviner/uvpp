@@ -11,6 +11,26 @@
 namespace uvpp {
 namespace detail {
 
+void Op::Arm(std::coroutine_handle<> awaiting) noexcept {
+  handle = awaiting;
+  loop = Loop::Current();
+  parked_at = std::chrono::steady_clock::now();
+}
+
+void Op::Complete() noexcept {
+  if (completed) {
+    return;
+  }
+  completed = true;
+  auto handle_now = std::exchange(handle, {});
+  if (handle_now) {
+    if (loop != nullptr) {
+      loop->RecordParkWait(std::chrono::steady_clock::now() - parked_at);
+    }
+    ResumeCoroutine(handle_now);
+  }
+}
+
 void CancelState::Cancel(int reason, const char* text) noexcept {
   const int effective = reason != 0 ? reason : UV_ECANCELED;
   int expected = 0;
@@ -20,6 +40,9 @@ void CancelState::Cancel(int reason, const char* text) noexcept {
   cancel_text.store(text, std::memory_order_release);
   cancelled.store(true, std::memory_order_release);
   Loop* target = loop;
+  if (target != nullptr) {
+    target->RecordCancel();
+  }
   if (target == nullptr) {
     // A loop-less source (and its derived children) still propagates to child
     // states synchronously; there is no loop to hop to.

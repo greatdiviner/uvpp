@@ -32,10 +32,10 @@ void WakeJoiner(std::coroutine_handle<> handle) noexcept {
     return;
   }
   Loop* loop = Loop::Current();
-  if (loop != nullptr && loop->Post([handle]() { handle.resume(); })) {
+  if (loop != nullptr && loop->Post([handle]() { detail::ResumeCoroutine(handle); })) {
     return;
   }
-  handle.resume();
+  detail::ResumeCoroutine(handle);
 }
 
 }  // namespace
@@ -123,13 +123,13 @@ bool SleepAwaiter::await_suspend(std::coroutine_handle<> handle) {
   }
 
   auto op = std::make_shared<SleepOp>();
-  op->handle = handle;
+  op->Arm(handle);
   timer_ = loop_->RunAfter(delay_, [op]() {
     op->fired = true;
     op->Complete();
   });
   if (!timer_) {
-    op->handle = {};
+    op->Abandon();
     return false;  // could not arm the timer: resume immediately
   }
   op_ = op;
@@ -161,11 +161,11 @@ bool YieldAwaiter::await_suspend(std::coroutine_handle<> handle) {
     return false;
   }
   auto op = std::make_shared<detail::Op>();
-  op->handle = handle;
+  op->Arm(handle);
   // A failed Post() (loop shutting down, queue full) means "cannot yield right
   // now": returning false resumes the coroutine instead of parking it forever.
   if (!loop_->Post([op]() { op->Complete(); })) {
-    op->handle = {};
+    op->Abandon();
     return false;
   }
   op_ = op;

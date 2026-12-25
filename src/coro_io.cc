@@ -49,7 +49,7 @@ bool TcpConnectAwaiter::await_suspend(std::coroutine_handle<> handle) {
     return false;
   }
   auto slot = std::make_shared<detail::StatusSlot>();
-  slot->handle = handle;
+  slot->Arm(handle);
   const int rc = tcp_->Connect(remote_, [slot](int status) {
     if (slot->aborted) {
       return;  // the coroutine already observed UV_ECANCELED
@@ -96,7 +96,7 @@ bool PipeConnectAwaiter::await_suspend(std::coroutine_handle<> handle) {
     return false;
   }
   auto slot = std::make_shared<detail::StatusSlot>();
-  slot->handle = handle;
+  slot->Arm(handle);
   const int rc = pipe_->Connect(name_, [slot](int status) {
     if (slot->aborted) {
       return;
@@ -145,7 +145,7 @@ bool AcceptAwaiter::await_suspend(std::coroutine_handle<> handle) {
     return false;
   }
   auto slot = std::make_shared<detail::AcceptSlot>();
-  slot->handle = handle;
+  slot->Arm(handle);
   const int rc = server_->Accept(slot);
   if (rc < 0) {
     slot->Abandon();
@@ -200,7 +200,7 @@ bool SignalAwaiter::await_suspend(std::coroutine_handle<> handle) {
     return false;
   }
   auto slot = std::make_shared<detail::SignalSlot>();
-  slot->handle = handle;
+  slot->Arm(handle);
   const int rc = signal_->Park(slot);
   if (rc < 0) {
     slot->Abandon();
@@ -261,7 +261,7 @@ bool ResolveAwaiter::await_suspend(std::coroutine_handle<> handle) {
     return false;
   }
   auto slot = std::make_shared<detail::IoSlot<std::vector<Address>>>();
-  slot->handle = handle;
+  slot->Arm(handle);
 
   int error = 0;
   auto request = resolver_->Resolve(
@@ -321,7 +321,7 @@ bool ReverseAwaiter::await_suspend(std::coroutine_handle<> handle) {
     return false;
   }
   auto slot = std::make_shared<detail::IoSlot<std::string>>();
-  slot->handle = handle;
+  slot->Arm(handle);
   const int rc = resolver_->Reverse(ip_, [slot](int status, std::string host) {
     if (slot->aborted) {
       return;
@@ -373,7 +373,7 @@ bool BlockingAwaiter::await_suspend(std::coroutine_handle<> handle) {
     return false;
   }
   auto slot = std::make_shared<detail::StatusSlot>();
-  slot->handle = handle;
+  slot->Arm(handle);
 
   auto state = std::make_shared<BlockingState>();
   state->work = std::move(work_);
@@ -412,7 +412,7 @@ bool FsOpenAwaiter::await_suspend(std::coroutine_handle<> handle) {
     return false;
   }
   auto slot = std::make_shared<detail::IoSlot<std::shared_ptr<File>>>();
-  slot->handle = handle;
+  slot->Arm(handle);
   const int rc = File::Open(fs_, path_, flags_, mode_, [slot](int status, std::shared_ptr<File> file) {
     if (slot->aborted) {
       return;
@@ -453,7 +453,7 @@ bool FsReadAwaiter::await_suspend(std::coroutine_handle<> handle) {
     return false;
   }
   auto slot = std::make_shared<detail::IoSlot<std::size_t>>();
-  slot->handle = handle;
+  slot->Arm(handle);
   const int rc = file_->Read(buffer_, offset_, [slot](int status, std::size_t transferred) {
     if (slot->aborted) {
       return;
@@ -494,7 +494,7 @@ bool FsWriteAwaiter::await_suspend(std::coroutine_handle<> handle) {
     return false;
   }
   auto slot = std::make_shared<detail::IoSlot<std::size_t>>();
-  slot->handle = handle;
+  slot->Arm(handle);
   const int rc = file_->Write(buffer_, offset_, [slot](int status, std::size_t transferred) {
     if (slot->aborted) {
       return;
@@ -535,7 +535,7 @@ bool FsStatAwaiter::await_suspend(std::coroutine_handle<> handle) {
     return false;
   }
   auto slot = std::make_shared<detail::IoSlot<FileStat>>();
-  slot->handle = handle;
+  slot->Arm(handle);
   auto done = [slot](int status, FileStat stat) {
     if (slot->aborted) {
       return;
@@ -577,7 +577,7 @@ bool FsScandirAwaiter::await_suspend(std::coroutine_handle<> handle) {
     return false;
   }
   auto slot = std::make_shared<detail::IoSlot<std::vector<DirEntry>>>();
-  slot->handle = handle;
+  slot->Arm(handle);
   const int rc = fs_->Scandir(path_, [slot](int status, std::vector<DirEntry> entries) {
     if (slot->aborted) {
       return;
@@ -618,7 +618,7 @@ bool FsStatusAwaiter::await_suspend(std::coroutine_handle<> handle) {
     return false;
   }
   auto slot = std::make_shared<detail::StatusSlot>();
-  slot->handle = handle;
+  slot->Arm(handle);
   auto done = [slot](int status) {
     if (slot->aborted) {
       return;

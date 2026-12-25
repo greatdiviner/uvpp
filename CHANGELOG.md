@@ -1,3 +1,30 @@
+## 4.15.0
+
+### Go 协程基础设施波次 G3：调度公平性约定 / 观测指标 / Cookbook（v4.15）
+
+- 调度公平性：继续采用非抢占协作式调度，`SchedYield()`（`runtime.Gosched` 语义）显式让出后会在
+  已经排队的任务之后恢复（新增 FIFO 公平性用例）；`Loop::Options::long_task_warn_threshold`（默认 0 关闭）
+  开启长任务告警：所有运行时恢复入口统一走 `detail::ResumeCoroutine()` 测量单个 resume/task 切片，
+  `Loop::Drain/DrainAll` 对每个投递任务同样计时；切片超过阈值累加 `Metrics::long_task_warnings`，
+  `Metrics::max_task_duration_ns` 记录历史最长切片。明确与 Go 的差异：uvpp 不引入抢占线程，长 CPU
+  计算必须显式 `co_await SchedYield()` 或投递到阻塞池。
+- 观测：`Loop::Metrics` 新增 `tasks_spawned`/`tasks_completed`（Spawn/Go/GoOn 根任务）、`parks`
+  （Op + Channel/WaitGroup/Event/Mutex/RWMutex/Semaphore/Ticker 等 Go 原语 + Select 的协作等待唤醒次数）、
+  `cancels`（该 loop 上 `CancelState` 取消事件数）、`wait_p50_ns`/`wait_p95_ns`/`wait_p99_ns`
+  （64 桶 2x log2 直方图上界）、`max_wait_ns`、`long_task_warnings` 与 `max_task_duration_ns`。
+  `detail::Op` 新增 `Arm()`/`Complete()` 统一记录挂起时间（覆盖流/Sleep/Yield 等全部 Op 路径）；
+  `CoroWaiter`/`SelectState` 记录 Go 原语等待；`CancelState::Cancel` 成功后向目标 loop 计取消。
+  `LoopPool::TotalMetrics` 汇总累计计数与最大切片/等待；分位仍按 worker 调用 `Metrics()` 读取。
+- 惯用法层：新增 `docs/GO-COOKBOOK.md` 与 5 个可编译可运行单文件示例：
+  `examples/go_context.cc`、`examples/go_channel.cc`、`examples/go_select.cc`、
+  `examples/go_errgroup.cc`、`examples/go_ticker.cc`，并纳入 CMake `_uvpp_examples`。
+- 测试：新增 `tests/test_go_g3.cc` 4 项（SchedYield FIFO 公平；长任务告警、任务/park/取消计数与
+  等待分位；Context timeout + SelectCancel、Ticker Stop EOF、Channel 关闭广播与 ErrGroup 兄弟取消；
+  带挂起 Channel/Select 的 loop 拆除无泄漏）；CMake 版本升至 `4.15.0`。默认构型完整运行
+  `build/uvpp_tests` **853 tests, 0 failed**；`docs/PLAN-GO-COROUTINE-PARITY.md` 波次 G3 标记完成，
+  `docs/DESIGN.md` 新增 §17.87，README 更新观测与 Cookbook 入口。Windows x86_64 / Linux aarch64 /
+  Android aarch64 / macOS arm64 的 v4.15 测试对象交叉编译通过（iOS arm64 需 Xcode SDK/CI）。
+
 ## 4.14.0
 
 ### Go 协程基础设施波次 G2：RWMutex / 定时器 / 组合器 / GoOn / ErrGroup 增强（v4.14）

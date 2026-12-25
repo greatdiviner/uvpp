@@ -5121,6 +5121,39 @@ task.h 避免与 go.h 循环依赖）并设置 `aggregate`。Gate 的 `Acquire` 
 Linux x86_64·aarch64 / Android aarch64 / macOS arm64（iOS 需 Xcode SDK/CI）。`docs/PLAN-GO-COROUTINE-PARITY.md`
 波次 G2 标为完成（限速拷贝 API 未内建），G3（调度公平/观测/cookbook）待实施。
 
+### 17.87 Go 协程波次 G3：调度公平性约定、观测指标与 Cookbook（v4.15）
+
+**调度切片与长任务告警**：uvpp 不引入抢占线程；协程在 `co_await` 处主动挂起，长 CPU 计算需要
+`co_await SchedYield()`（等价 `runtime.Gosched`）让出，让已排队任务先运行。所有运行时恢复入口
+（`Op::Complete`、`CoroWaiter::Unpark`、`SelectState::Wake`、`Spawn` 启动、`Join`/`ErrGroupGate`
+唤醒、`WakeJoiner`）统一调用 `detail::ResumeCoroutine()`：在 `Loop::Current()` 上记录恢复前时间，
+`resume()` 返回后把整个同步切片时长交给 `Loop::RecordTaskDuration()`；`Loop::Impl::Drain/DrainAll`
+对 `Post` 投递的普通回调也计时。`Loop::Options::long_task_warn_threshold` 为 0 时只更新
+`max_task_duration_ns`，大于 0 且切片达到阈值时累加 `long_task_warnings`。这是协作式调度的
+告警指标而非抢占机制：只覆盖“进入协程/任务到下一次挂起或返回”的切片，纯原始 `uv_timer` 回调
+内部不做额外计时；长任务诊断依赖该阈值，避免在每次恢复上做日志分配。
+
+**统一观测**：`Loop::Metrics` 保留既有 libuv/协程字段，新增：
+- `tasks_spawned`/`tasks_completed`：`Spawn()` 成功启动的根任务数（`Go`/`GoOn`/`UVPP_GO` 均经此），
+  以及 `FinalAwaiter` 中 `self_owned` 根任务完成数；嵌套 `co_await` 子协程不计为根任务。
+- `parks`：协作等待被唤醒的次数。`detail::Op::Arm()` 记录 `Loop::Current()` 与时刻，
+  `Op::Complete()` 在恢复前调用 `Loop::RecordParkWait()`，覆盖所有基于 `Op` 的流/TCP/UDP/Sleep/Yield
+  等 I/O；`CoroWaiter::Park/Unpark` 覆盖 Channel/WaitGroup/Event/Mutex/RWMutex/Semaphore/Ticker，
+  `SelectState` 在真正 park 时记录 `armed_at` 并在 `Wake` 中上报。等待直方图为 64 桶 2x log2
+  上界，故 `wait_p50_ns ≤ wait_p95_ns ≤ wait_p99_ns`，值为桶上界而非精确分位；无样本时为 0。
+- `cancels`：`CancelState::Cancel` CAS 成功后向所属 loop 计数（无论本地内联还是 `Post` 到 loop），
+  `CancelSource`、`Context`、`Deadline`、`JoinHandle::Cancel` 共享此计数。
+- `max_wait_ns`、`long_task_warnings`、`max_task_duration_ns`；`LoopPool::TotalMetrics` 汇总累计
+  计数与最大值，分位仍按 worker 通过 `LoopPool::Metrics()` 获取（汇总直方图需合并桶，当前不做）。
+
+**Cookbook 与语义测试**：新增 `docs/GO-COOKBOOK.md` 一页式说明与 5 个可运行示例：
+`go_context`（WithValue/WithTimeout/UV_ETIMEDOUT）、`go_channel`（缓冲生产消费/Close/EOF）、
+`go_select`（SelectRecv 与 SelectSleep 竞速）、`go_errgroup`（limit 首错取消兄弟/聚合错误）、
+`go_ticker`（Tick/Reset/Stop EOF）。`tests/test_go_g3.cc` 4 项验证 SchedYield FIFO 顺序、长任务
+告警与任务/park/取消/等待分位计数、Context timeout + SelectCancel、Ticker Stop EOF、Channel 多接收者
+关闭广播、ErrGroup 兄弟 `UV_ECANCELED`，以及带挂起 Channel/Select 的 loop 拆除无泄漏。
+`docs/PLAN-GO-COROUTINE-PARITY.md` G3 标记完成；默认构型 853/853 全绿。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

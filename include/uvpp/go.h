@@ -40,12 +40,14 @@ namespace detail {
 struct CoroWaiter {
   std::coroutine_handle<> handle{};
   Loop* loop = nullptr;
+  std::chrono::steady_clock::time_point parked_at{};
 
   bool parked() const noexcept { return static_cast<bool>(handle); }
 
   void Park(std::coroutine_handle<> h, Loop* l) noexcept {
     handle = h;
     loop = l;
+    parked_at = std::chrono::steady_clock::now();
   }
 
   void Unpark() noexcept {
@@ -53,16 +55,19 @@ struct CoroWaiter {
     if (!h) {
       return;
     }
+    if (Loop* metrics_loop = loop != nullptr ? loop : Loop::Current()) {
+      metrics_loop->RecordParkWait(std::chrono::steady_clock::now() - parked_at);
+    }
     if (loop != nullptr) {
-      if (loop->Post([h]() { h.resume(); })) {
+      if (loop->Post([h]() { detail::ResumeCoroutine(h); })) {
         return;
       }
       if (loop->IsLoopThread()) {
-        h.resume();
+        detail::ResumeCoroutine(h);
       }
       return;  // loop is shutting down: its teardown owns the frame now
     }
-    h.resume();
+    detail::ResumeCoroutine(h);
   }
 };
 
@@ -76,6 +81,7 @@ struct CoroWaiter {
 struct SelectState {
   Loop* loop = nullptr;
   std::coroutine_handle<> waiter{};
+  std::chrono::steady_clock::time_point armed_at{};
   std::atomic<int> winner{-1};
   std::atomic<bool> woke{false};
 
@@ -89,11 +95,15 @@ struct SelectState {
     auto handle = waiter;
     if (!handle) return;
     if (loop != nullptr) {
-      if (loop->Post([handle]() { handle.resume(); })) return;
-      if (loop->IsLoopThread()) handle.resume();
+      if (armed_at != std::chrono::steady_clock::time_point{}) {
+        loop->RecordParkWait(std::chrono::steady_clock::now() - armed_at);
+        armed_at = {};
+      }
+      if (loop->Post([handle]() { ResumeCoroutine(handle); })) return;
+      if (loop->IsLoopThread()) ResumeCoroutine(handle);
       return;
     }
-    handle.resume();
+    ResumeCoroutine(handle);
   }
 };
 

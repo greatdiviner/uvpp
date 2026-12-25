@@ -9,7 +9,7 @@
 约束不变：C++23、`-fno-exceptions`、纯错误码 `Result<T>`、资源用 `defer`/RAII、不得引入裸指针所有权、
 新增能力可编译裁剪，不破坏已发布的 `v3.x` API（旧入口保留薄适配或标注弃用）。
 
-> **实施状态（v4.14.0）**：
+> **实施状态（v4.15.0）**：
 > - **G1 已完成（v4.13.0）**：`Select`（`include/uvpp/select.h`）、`Context`（`include/uvpp/context.h`）、
 >   `Channel::Range/Len/Cap`（`include/uvpp/go.h`）、启动 `Go/Detach/Join`（`include/uvpp/task.h`），
 >   `tests/test_go_parity.cc` 9 项覆盖，默认构型 843/843 全绿。
@@ -19,7 +19,10 @@
 >   与 `ErrGroup::errors()/SetLimit()`，`tests/test_go_g2.cc` 6 项覆盖；默认构型 849/849 全绿。
 >   `Once`/广播沿用既有 `AsyncOnce`/`Event`；限速拷贝未内建独立 API（可用 `Semaphore`/`CancelToken`
 >   在上层实现），其余 G2 项已落地。
-> - **G3 待实施**：调度公平/观测/cookbook。详见 `docs/DESIGN.md` §17.85–17.86 与 `CHANGELOG.md`。
+> - **G3 已完成（v4.15.0）**：`SchedYield` 显式让出与 FIFO 公平性用例、`Loop::Options::long_task_warn_threshold`
+>   长任务告警、统一 `ResumeCoroutine` 切片计时、`Loop::Metrics` 新增任务/park/取消/等待分位/长任务指标、
+>   `docs/GO-COOKBOOK.md` + 5 个可运行示例（context/channel/select/errgroup/ticker）、`tests/test_go_g3.cc`
+>   4 项语义与拆除用例；默认构型 853/853 全绿。详见 `docs/DESIGN.md` §17.87 与 `CHANGELOG.md`。
 
 ## 现状盘点（要补的短板）
 
@@ -63,14 +66,17 @@
 5. `ErrGroup` 增强：`ErrGroupOptions{limit, aggregate_errors}`、`SetLimit`、`errors()` 已落地；
    首错取消兄弟与 token 透传保持既有语义。
 
-### 波次 G3：行为一致性与体验打磨（P2）— 待实施
+### 波次 G3：行为一致性与体验打磨（P2）— **已完成（v4.15.0）**
 
-1. 调度公平性：单个协程长计算不主动 `co_await` 时不让出 loop —— 提供显式 `Yield` 约定与长任务告警指标，
+1. 调度公平性：单个协程长计算不主动 `co_await` 时不让出 loop —— `SchedYield()` 显式让出约定与
+   `Loop::Options::long_task_warn_threshold` / `Metrics::long_task_warnings` 长任务告警已落地，
    不引入抢占式线程，明确与 Go 运行时差异。
-2. 惯用法层：`context`/`channel`/`select`/`errgroup`/`ticker` 一页式 cookbook 示例（每个原语一个可运行示例）。
-3. 观测：任务数、park 数、取消数、等待时长分位，接入现有 `Metrics`。
-4. 兼容性：所有新原语补齐 `UVPP_TEST` 语义用例（成功、取消、超时、关闭、并发竞态、loop 拆除），
-   跨平台对象编译检查（Linux/Windows/Android/macOS/iOS 基础库）。
+2. 惯用法层：`docs/GO-COOKBOOK.md` + `examples/go_context.cc` / `go_channel.cc` / `go_select.cc` /
+   `go_errgroup.cc` / `go_ticker.cc` 五个可运行一页式示例已落地。
+3. 观测：`Loop::Metrics` 新增 `tasks_spawned/tasks_completed`、`parks`、`cancels`、等待时长
+   `wait_p50/p95/p99_ns`（直方图上界）、`max_wait_ns`、`max_task_duration_ns`、`long_task_warnings`。
+4. 兼容性：`tests/test_go_g3.cc` 4 项覆盖成功/取消/超时/关闭/并发竞态/loop 拆除；Linux/Windows/
+   Android/macOS 测试对象交叉编译检查（iOS 需 Xcode SDK/CI）。
 
 ## 验收标准
 

@@ -7,6 +7,7 @@
 #include <uvpp/export.h>
 
 #include <atomic>
+#include <chrono>
 #include <coroutine>
 #include <functional>
 #include <memory>
@@ -44,18 +45,18 @@ namespace detail {
 struct UVPP_API Op {
   std::coroutine_handle<> handle{};
   bool completed = false;
+  Loop* loop = nullptr;
+  std::chrono::steady_clock::time_point parked_at{};
+
+  /// Arms the op with the awaiting coroutine and starts its wait-duration
+  /// measurement on the current loop (metrics only; no behavioural change).
+  void Arm(std::coroutine_handle<> awaiting) noexcept;
 
   /// Resumes the coroutine exactly once; a no-op if it was abandoned, or if a
   /// second completion arrives (e.g. a cancelled write that still finishes).
-  void Complete() noexcept {
-    if (completed) {
-      return;
-    }
-    completed = true;
-    if (auto handle_now = std::exchange(handle, {})) {
-      handle_now.resume();
-    }
-  }
+  /// Records wait duration/percentile bucket before resuming through the
+  /// measured scheduling-slice helper.
+  void Complete() noexcept;
 
   /// Called from the awaiter's destructor: never touch the frame again.
   void Abandon() noexcept { handle = {}; }

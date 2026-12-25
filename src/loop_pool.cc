@@ -291,6 +291,19 @@ Loop::Metrics LoopPool::TotalMetrics(bool* ok) const {
     total.events += m.events;
     total.events_waiting += m.events_waiting;
     total.idle_time_ns += m.idle_time_ns;
+    total.tasks_spawned += m.tasks_spawned;
+    total.tasks_completed += m.tasks_completed;
+    total.parks += m.parks;
+    total.cancels += m.cancels;
+    total.long_task_warnings += m.long_task_warnings;
+    if (m.max_wait_ns > total.max_wait_ns) total.max_wait_ns = m.max_wait_ns;
+    if (m.max_task_duration_ns > total.max_task_duration_ns) {
+      total.max_task_duration_ns = m.max_task_duration_ns;
+    }
+    // Percentiles are per-loop histogram snapshots; a total across workers is
+    // not meaningful without merging buckets, so TotalMetrics leaves the
+    // p50/p95/p99 fields at zero and callers inspect Metrics() per worker.
+    total.live_coroutines += m.live_coroutines;
   }
   return total;
 }

@@ -248,7 +248,7 @@ class StreamWriteAwaiter {
       return false;
     }
     auto slot = std::make_shared<detail::StatusSlot>();
-    slot->handle = handle;
+    slot->Arm(handle);
     const int rc = stream_->Write(payload_, [slot](int status) {
       if (slot->aborted) {
         return;  // the coroutine already observed UV_ECANCELED
@@ -337,7 +337,7 @@ class StreamReadAwaiter {
       return false;
     }
     auto slot = std::make_shared<detail::IoSlot<std::string>>();
-    slot->handle = handle;
+    slot->Arm(handle);
     // The callback captures the shared slot *and nothing else*. It must not touch
     // `stream_`: closing the handle runs StreamFailReadWaiters() -> this callback,
     // and that can happen after the coroutine frame (and the wrapper it points at)

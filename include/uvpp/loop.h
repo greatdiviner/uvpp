@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <coroutine>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -69,6 +70,13 @@ class UVPP_API Loop {
     /// what makes Metrics::idle_time_ns non-zero, i.e. what tells you how much
     /// of the loop's life was spent waiting for the kernel.
     bool metrics_idle_time = false;
+    /// Cooperative scheduling fairness guard: a coroutine that runs on one
+    /// resume without yielding for at least this long increments
+    /// Metrics::long_task_warnings (and updates max_task_duration_ns).  Zero
+    /// disables warning counting while duration tracking stays active.  uvpp is
+    /// deliberately non-preemptive: long CPU work should call SchedYield() or
+    /// move to a blocking pool.
+    std::chrono::milliseconds long_task_warn_threshold{0};
   };
 
   /// Counters from uv_metrics_info(): the numbers a saturated server has to show.
@@ -87,6 +95,26 @@ class UVPP_API Loop {
     /// Suspended coroutine frames currently registered on this loop
     /// (same value as LiveCoroutines(); snapshot for metrics readers).
     std::size_t live_coroutines = 0;
+    /// Root coroutines started via Spawn/Go/GoOn and those that reached final
+    /// suspension (nested co_await tasks are not counted as separate roots).
+    std::uint64_t tasks_spawned = 0;
+    std::uint64_t tasks_completed = 0;
+    /// Cooperative wait/resume cycles recorded by Op, Channel/WaitGroup/Event/
+    /// Mutex/RWMutex/Semaphore/Ticker waiters and Select.  Wait percentiles are
+    /// computed from a 2x log2 histogram (value is the bucket upper bound; p50
+    /// <= p95 <= p99, and 0 when no wait was recorded).
+    std::uint64_t parks = 0;
+    /// CancelState cancellations delivered on this loop (CancelSource / Context
+    /// / Deadline / JoinHandle::Cancel).
+    std::uint64_t cancels = 0;
+    std::uint64_t wait_p50_ns = 0;
+    std::uint64_t wait_p95_ns = 0;
+    std::uint64_t wait_p99_ns = 0;
+    std::uint64_t max_wait_ns = 0;
+    /// Slices whose measured duration crossed Options::long_task_warn_threshold,
+    /// and the longest coroutine resume/task slice seen so far.
+    std::uint64_t long_task_warnings = 0;
+    std::uint64_t max_task_duration_ns = 0;
   };
 
   ~Loop();
@@ -178,6 +206,15 @@ class UVPP_API Loop {
   /// after a scenario is the coroutine equivalent of a leak check.
   std::size_t LiveCoroutines() const noexcept;
 
+  /// Coroutine instrumentation, called by the runtime rather than application
+  /// code.  Thread-safe (atomics) so cancellation and cross-thread Spawn can
+  /// update the counters without hopping to the loop.
+  void RecordTaskSpawned() noexcept;
+  void RecordTaskCompleted() noexcept;
+  void RecordTaskDuration(std::chrono::nanoseconds elapsed) noexcept;
+  void RecordParkWait(std::chrono::nanoseconds waited) noexcept;
+  void RecordCancel() noexcept;
+
   /// Registers/drops a coroutine frame; called by the coroutine machinery, not by
   /// application code. Returns false when the frame was not registered (loop
   /// gone, or already registered).
@@ -264,5 +301,27 @@ class UVPP_API Loop {
 
   std::unique_ptr<Impl> impl_;
 };
+
+namespace detail {
+
+/// Resumes a coroutine while measuring one cooperative scheduling slice.
+/// Called from every runtime resume point (Op completion, Channel/Select wake,
+/// Spawn start, Join wake): a long synchronous body is charged to the slice
+/// between resume and the next suspension, which is what long-task warnings see.
+inline void ResumeCoroutine(std::coroutine_handle<> handle) noexcept {
+  if (!handle) {
+    return;
+  }
+  Loop* loop = Loop::Current();
+  if (loop == nullptr) {
+    handle.resume();
+    return;
+  }
+  const auto started = std::chrono::steady_clock::now();
+  handle.resume();
+  loop->RecordTaskDuration(std::chrono::steady_clock::now() - started);
+}
+
+}  // namespace detail
 
 }  // namespace uvpp

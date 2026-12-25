@@ -50,7 +50,7 @@ class ShutdownAwaiter {
       return false;
     }
     auto slot = std::make_shared<detail::StatusSlot>();
-    slot->handle = handle;
+    slot->Arm(handle);
     const int rc = handle_->Shutdown([slot](int status) {
       if (slot->aborted) {
         return;  // the coroutine already observed UV_ECANCELED
@@ -124,7 +124,7 @@ class CallAwaiter {
 
   bool await_suspend(std::coroutine_handle<> handle) {
     auto slot = std::make_shared<detail::StatusSlot>();
-    slot->handle = handle;
+    slot->Arm(handle);
     const int rc = submit_([slot](int status) {
       if (slot->aborted) {
         return;  // the coroutine already observed UV_ECANCELED
@@ -202,7 +202,7 @@ class DrainAwaiter {
       return false;
     }
     auto slot = std::make_shared<detail::StatusSlot>();
-    slot->handle = handle;
+    slot->Arm(handle);
     core_ = detail::CoreOf(handle_);
     const int rc = detail::StreamAwaitDrain(core_, low_, slot);
     if (rc < 0) {
