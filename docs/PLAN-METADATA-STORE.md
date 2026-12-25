@@ -4,8 +4,11 @@
 > 持久化能力以**可选插件**提供：默认持久化实现使用 SQLite，敏感场景可选 SQLCipher；
 > 另提供内存实现作为极简备选；所有存储实现均可通过编译开关裁剪。
 >
-> 状态：规划中（未实施）。排期 **v3.83–v3.86**，位于目录重构（v3.78–v3.82）之后，
-> 直接按 `docs/PLAN-PROJECT-LAYOUT.md` 的目标目录与插件清单落地。
+> 状态：**已落地（v5.1.0）**。核心接口 `include/uvpp/core/store.h`（`uvpp::store::MetadataStore`
+> 与 `OpenStore`），实现 `src/core/store.cc`、`src/core/store_memory.cc`、
+> `src/core/store_sqlite.cc`（SQLite/SQLCipher 共享），测试 `tests/unit/core/test_store.cc`，
+> CMake 选项 `UVPP_STORE` / `UVPP_PLUGIN_STORE_MEMORY` / `UVPP_PLUGIN_STORE_SQLITE` /
+> `UVPP_PLUGIN_STORE_SQLCIPHER` / `UVPP_SQLCIPHER_ROOT`。落地细节见文末 §实现记录。
 
 ---
 
@@ -291,3 +294,26 @@ CREATE INDEX IF NOT EXISTS uvpp_kv_expires ON uvpp_kv(ns, expires_at_ms);
 > 原子批量/版本 CAS/TTL），默认提供零依赖内存实现，另提供可编译开关控制的 SQLite 持久化插件
 > 与 SQLCipher 敏感场景插件（二者互斥、密钥不落日志），并让 PCDN/资源/任务模块通过抽象接口
 > 可选接入，所有实现均可裁剪且默认构建不引入任何数据库依赖。
+
+
+---
+
+## 实现记录（v5.1.0）
+
+- **接口与错误码**：`include/uvpp/core/store.h` 保持后端无关，不包含 sqlite3 头；实际错误码为
+  `UV_ENOENT`（未命中/过期）、`UV_EINVAL`（参数/选项非法）、`UV_EMSGSIZE`（值或配额超限）、
+  `UV_EAGAIN`（CAS 冲突/批量回滚）、`UV_EPERM`（只读写）、`UV_EPROTO`（SQLite 损坏/格式不可识别）、
+  `UV_EACCES`（SQLCipher 认证失败）、`UV_ENOTSUP`（后端未编译）。
+- **后端选择**：`Backend::kAuto` 按 SQLCipher > SQLite > Memory 的顺序选择已编译插件；
+  SQLite 与 SQLCipher 插件互斥（同时 ON 在 configure 阶段 `FATAL_ERROR`）。
+  `UVPP_STORE=OFF` 会强制所有插件 OFF，全部 `OpenStore()` 返回 `UV_ENOTSUP`。
+- **Memory 实现**：`std::map` + 互斥锁、TTL 惰性清理、单调版本、Batch 整状态快照回滚、
+  `memory_limit_bytes` 按最近更新淘汰、`read_only` 写返回 `UV_EPERM`。
+- **SQLite/SQLCipher 实现**：共享 `src/core/store_sqlite.cc`，`src/core/detail/store_internal.h`
+  提供校验/时间辅助；打开时设置 WAL、`synchronous`、`busy_timeout`，schema 为
+  `uvpp_meta(schema_version=1)` 与 `uvpp_kv(ns,key,value,version,expires_at)`；批量写入
+  `BEGIN IMMEDIATE` 事务，冲突整批 `ROLLBACK`；前缀查询走范围扫描 + 重试；文件权限 0600。
+  SQLCipher 分支仅增加 `PRAGMA key`（转义并清理临时 SQL 串）与认证错误映射，密钥不落日志。
+- **测试**：`tests/unit/core/test_store.cc` 覆盖 Memory 契约/配额/并发/只读/后端可用性；
+  `UVPP_HAS_STORE_SQLITE` 构型额外覆盖持久化重开、只读、`kAuto`、缺失/损坏文件与空 schema；
+  `UVPP_HAS_STORE_SQLCIPHER` 分支覆盖密钥往返与错误密钥（本机无 SQLCipher 库，未实编）。

@@ -209,3 +209,26 @@
 
 - 旧路径转发头：**无**；`include/uvpp/` 根目录仅保留 `uvpp.h`、`version.h`。
 
+
+## 模块 umbrella 头（v5.1.0）
+
+`include/uvpp/` 根目录新增十个模块伞头，路径与模块同名；它们只聚合本模块公共头，不改变
+旧平铺路径的迁移结论（旧 `<uvpp/<name>.h>` 仍不提供转发头）：
+
+| 模块 umbrella | 等价于包含 |
+| --- | --- |
+| `<uvpp/core.h>` | `include/uvpp/core/*.h`（含新增 `store.h`） |
+| `<uvpp/platform.h>` | `include/uvpp/platform/*.h` |
+| `<uvpp/transport.h>` | `include/uvpp/transport/*.h` |
+| `<uvpp/web.h>` | `include/uvpp/web/*.h` |
+| `<uvpp/p2p.h>` | `include/uvpp/p2p/*.h` |
+| `<uvpp/signaling.h>` | `include/uvpp/signaling/*.h` |
+| `<uvpp/pcdn.h>` | `include/uvpp/pcdn/*.h`（含 `pcdn/transfer/*.h`） |
+| `<uvpp/resilience.h>` | `include/uvpp/resilience/*.h` |
+| `<uvpp/observability.h>` | `include/uvpp/observability/*.h` |
+| `<uvpp/rpc.h>` | `include/uvpp/rpc/*.h` |
+
+注意区分：根目录 `<uvpp/transport.h>` 是 `transport` 模块伞头，而
+`<uvpp/transport/transport.h>` 是具体类型头；`<uvpp/p2p.h>` 与 `<uvpp/p2p/p2p.h>` 同理。
+`<uvpp/uvpp.h>` 现在只包含这十个模块伞头与 `<uvpp/version.h>`。
+`scripts/ci/check_layers.py` 允许根目录存在上述伞头，并继续检查跨模块依赖方向。

@@ -1,0 +1,25 @@
+// uvpp p2p module umbrella header.
+// Include this to get the whole module, or include a specific header under
+// <uvpp/p2p/...> for a smaller dependency footprint.
+//
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <uvpp/p2p/ice.h>
+#include <uvpp/p2p/nat.h>
+#include <uvpp/p2p/p2p.h>
+#include <uvpp/p2p/p2p_crypto.h>
+#include <uvpp/p2p/p2p_kcp.h>
+#include <uvpp/p2p/p2p_metrics.h>
+#include <uvpp/p2p/p2p_mux.h>
+#include <uvpp/p2p/p2p_negotiate.h>
+#include <uvpp/p2p/p2p_path.h>
+#include <uvpp/p2p/p2p_scenario_metrics.h>
+#include <uvpp/p2p/p2p_signaling_wire.h>
+#include <uvpp/p2p/p2p_socket_group.h>
+#include <uvpp/p2p/p2p_transport.h>
+#include <uvpp/p2p/p2p_udp.h>
+#include <uvpp/p2p/p2p_wire.h>
+#include <uvpp/p2p/stun.h>
+#include <uvpp/p2p/turn.h>

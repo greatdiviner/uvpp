@@ -1,3 +1,26 @@
+## 5.1.0
+
+### 模块 umbrella header 与 MetadataStore（v5.1.0）
+
+- **模块 umbrella header**：根目录新增十个模块伞头 `include/uvpp/<module>.h`
+  （`core.h`、`platform.h`、`transport.h`、`web.h`、`p2p.h`、`signaling.h`、`pcdn.h`、
+  `resilience.h`、`observability.h`、`rpc.h`），每个文件聚合该模块全部公共头；业务代码可只
+  include 一个模块伞头（如 `#include <uvpp/core.h>`）或更细的 `<uvpp/<module>/<name>.h>`。
+  `uvpp/uvpp.h` 改为包含十个模块伞头与 `version.h`，覆盖全部公共头。`scripts/ci/check_layers.py`
+  放行根目录模块伞头并继续校验跨模块依赖方向；旧平铺头仍不保留转发。
+- **元数据存储抽象 `store::MetadataStore`**（`include/uvpp/core/store.h`）：核心只定义
+  后端无关的 KV/命名空间接口（`Get/Put/Delete/List/Batch/Flush`、TTL、单调版本与 CAS、
+  只读、值大小上限）和 `OpenStore()` 工厂；不引入数据库头文件，默认构建零数据库依赖。
+  三组编译选项：`UVPP_STORE`（总开关，默认 ON）、`UVPP_PLUGIN_STORE_MEMORY`（默认 ON）、
+  `UVPP_PLUGIN_STORE_SQLITE`（默认 OFF，默认持久化实现）、`UVPP_PLUGIN_STORE_SQLCIPHER`
+  （默认 OFF，与 SQLite 互斥，支持 `UVPP_SQLCIPHER_ROOT`；密钥只经 `StoreOptions` 运行时
+  注入，不写日志/元数据）。Memory 实现零依赖；SQLite/SQLCipher 插件共享同一实现，支持
+  WAL、事务批量原子提交、CAS、只读与损坏/错误密钥错误映射；未编译或请求不存在的后端
+  返回 `UV_ENOTSUP`。新增 `tests/unit/core/test_store.cc` 覆盖 Memory 契约、配额并发、
+  SQLite 持久化/只读/损坏与可选 SQLCipher（本机无 SQLCipher 库未实编该分支）。
+- **构建修复**：恢复 build-tree 导出别名 `uvpp::uvpp`；`cmake/uvpp-config.cmake.in` 增加
+  存储插件依赖占位；版本升至 `5.1.0`。
+
 ## 5.0.0
 
 ### 破坏性变更：公共头与实现按模块目录重构（v5.0.0）

@@ -26,4 +26,13 @@ set(UVPP_CORE_SOURCES
   src/core/timer.cc
   src/core/version.cc
   src/core/work.cc
+  src/core/store.cc
+)
+
+# Optional metadata store plugins (controlled by UVPP_PLUGIN_STORE_*).
+set(UVPP_CORE_STORE_MEMORY_SOURCES
+  src/core/store_memory.cc
+)
+set(UVPP_CORE_STORE_SQLITE_SOURCES
+  src/core/store_sqlite.cc
 )

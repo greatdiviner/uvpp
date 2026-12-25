@@ -9,8 +9,9 @@ import argparse, re, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-MODULES = {'core': ['async', 'buffer', 'cache', 'cancel', 'clock', 'codec', 'combinators', 'config', 'context', 'coro_io', 'error', 'export', 'go', 'handle', 'hash', 'loop', 'loop_pool', 'loop_thread', 'mock_stream', 'phases', 'poll', 'result', 'select', 'signal', 'stall', 'stream', 'task', 'timer', 'tlv', 'util', 'work'], 'platform': ['dns', 'fs', 'interface', 'os', 'process', 'random', 'resolve', 'socket_options', 'url'], 'transport': ['connection_state', 'datagram', 'dialer', 'dtls', 'endpoint', 'kcp', 'kcp_auth', 'kcp_migration', 'kcp_stream', 'kcp_v2', 'path_mtu', 'pipe', 'quic', 'service', 'stream_client', 'stream_server', 'tcp', 'tls', 'transport', 'transport_address', 'transport_context', 'transport_manager', 'transport_node', 'transport_router', 'transports', 'udp'], 'web': ['compress', 'filter', 'http', 'http_client', 'http_pool', 'http_server', 'http_service', 'websocket', 'ws_client'], 'p2p': ['ice', 'nat', 'p2p', 'p2p_crypto', 'p2p_kcp', 'p2p_metrics', 'p2p_mux', 'p2p_negotiate', 'p2p_path', 'p2p_scenario_metrics', 'p2p_signaling_wire', 'p2p_socket_group', 'p2p_transport', 'p2p_udp', 'p2p_wire', 'stun', 'turn'], 'signaling': ['discovery', 'signal_channel', 'signaling', 'signaling_catalog', 'signaling_negotiate', 'signaling_ops', 'signaling_policy', 'signaling_query', 'signaling_router', 'signaling_transport'], 'pcdn': ['block', 'deploy_task', 'heat', 'pcdn_scheduler', 'pcdn_server', 'piece', 'resource', 'transfer'], 'resilience': ['bandwidth_estimator', 'circuit_breaker', 'fec', 'probe', 'quality', 'rate_limit', 'tap', 'throttle'], 'observability': ['log', 'log_mmap', 'metric_sink', 'metrics', 'trace'], 'rpc': ['rpc']}
-ROOT_ALLOWED = {"uvpp.h", "version.h"}
+MODULES = {'core': ['async', 'buffer', 'cache', 'cancel', 'clock', 'codec', 'combinators', 'config', 'context', 'coro_io', 'error', 'export', 'go', 'handle', 'hash', 'loop', 'loop_pool', 'loop_thread', 'mock_stream', 'phases', 'poll', 'result', 'select', 'signal', 'stall', 'store', 'stream', 'task', 'timer', 'tlv', 'util', 'work'], 'platform': ['dns', 'fs', 'interface', 'os', 'process', 'random', 'resolve', 'socket_options', 'url'], 'transport': ['connection_state', 'datagram', 'dialer', 'dtls', 'endpoint', 'kcp', 'kcp_auth', 'kcp_migration', 'kcp_stream', 'kcp_v2', 'path_mtu', 'pipe', 'quic', 'service', 'stream_client', 'stream_server', 'tcp', 'tls', 'transport', 'transport_address', 'transport_context', 'transport_manager', 'transport_node', 'transport_router', 'transports', 'udp'], 'web': ['compress', 'filter', 'http', 'http_client', 'http_pool', 'http_server', 'http_service', 'websocket', 'ws_client'], 'p2p': ['ice', 'nat', 'p2p', 'p2p_crypto', 'p2p_kcp', 'p2p_metrics', 'p2p_mux', 'p2p_negotiate', 'p2p_path', 'p2p_scenario_metrics', 'p2p_signaling_wire', 'p2p_socket_group', 'p2p_transport', 'p2p_udp', 'p2p_wire', 'stun', 'turn'], 'signaling': ['discovery', 'signal_channel', 'signaling', 'signaling_catalog', 'signaling_negotiate', 'signaling_ops', 'signaling_policy', 'signaling_query', 'signaling_router', 'signaling_transport'], 'pcdn': ['block', 'deploy_task', 'heat', 'pcdn_scheduler', 'pcdn_server', 'piece', 'resource', 'transfer'], 'resilience': ['bandwidth_estimator', 'circuit_breaker', 'fec', 'probe', 'quality', 'rate_limit', 'tap', 'throttle'], 'observability': ['log', 'log_mmap', 'metric_sink', 'metrics', 'trace'], 'rpc': ['rpc']}
+ROOT_ALLOWED = {"uvpp.h", "version.h"} | {f"{m}.h" for m in MODULES}
+ROOT_UMBRELLAS = {f"{m}.h": m for m in MODULES}
 DEPENDENCIES = {
     "core": set(),
     "platform": {"core"},
@@ -83,6 +84,14 @@ def main() -> int:
     for p in sorted(inc_root.iterdir()):
         if p.is_file() and p.name not in ROOT_ALLOWED:
             violations.append(f"stale root header: include/uvpp/{p.name}")
+    # module umbrella headers may only aggregate headers from their own module
+    for m in MODULES:
+        umbrella = inc_root / f"{m}.h"
+        if umbrella.is_file():
+            for inc in INCLUDE_RE.findall(umbrella.read_text(errors="ignore")):
+                if not inc.startswith(f"{m}/"):
+                    violations.append(
+                        f"include/uvpp/{m}.h: umbrella includes another module <uvpp/{inc}>")
     # all module headers must belong to declared module mapping
     for m, hs in MODULES.items():
         for h in hs:
@@ -108,6 +117,15 @@ def main() -> int:
                 if len(parts) == 1:
                     if parts[0] not in ROOT_ALLOWED:
                         violations.append(f"{rel}: non-module root include <uvpp/{inc}>")
+                        continue
+                    if parts[0] in ROOT_UMBRELLAS and src_mod in DEPENDENCIES:
+                        dst_mod = ROOT_UMBRELLAS[parts[0]]
+                        if dst_mod != src_mod and dst_mod != "observability" and dst_mod not in DEPENDENCIES[src_mod]:
+                            line = f"{rel}: forbidden dependency {src_mod} -> {dst_mod} (<uvpp/{inc}>)"
+                            if dst_mod in GRANDFATHERED.get(rel, ()):
+                                grandfathered += 1
+                            else:
+                                violations.append(line)
                     continue
                 dst_mod = parts[0]
                 if dst_mod not in MODULES:

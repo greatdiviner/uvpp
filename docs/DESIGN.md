@@ -5283,6 +5283,25 @@ transport / web / p2p / signaling / pcdn / resilience / observability / rpc`。1
 升级为 `find_package(uvpp 5.0 REQUIRED)`；版本升至 `5.0.0`。公共符号、`uvpp::` 命名空间、
 CMake 选项与协议线格式不变，但 include 路径变更是 BREAKING。
 
+### 17.94 模块 umbrella 头与元数据存储抽象（v5.1.0）
+
+v5.1.0 为十个模块各生成一个根目录伞头 `include/uvpp/<module>.h`，按字典序包含该模块
+（不含 `detail/`）的全部公共头；`uvpp/uvpp.h` 退化为只包含十个模块伞头与 `version.h`。
+这样使用者可以在「一个总伞头 / 一个模块伞头 / 一个具体头」三档粒度中按依赖成本选择，
+同时不再需要在每个业务文件里手写几十条模块头 include。`scripts/ci/check_layers.py` 的
+`ROOT_ALLOWED` 扩展为 `uvpp.h`、`version.h` 与十个模块伞头，并把通过伞头引入的跨模块
+依赖按同一条依赖方向规则检查。
+
+元数据存储按 `docs/PLAN-METADATA-STORE.md` 落地为「抽象在 core、实现是可选插件」：
+`include/uvpp/core/store.h` 定义 `store::MetadataStore` 与 `OpenStore()`，不包含任何
+sqlite3 头；`UVPP_PLUGIN_STORE_MEMORY`（默认 ON）提供零依赖内存实现；
+`UVPP_PLUGIN_STORE_SQLITE` 与 `UVPP_PLUGIN_STORE_SQLCIPHER` 互斥，后者需要外部
+SQLCipher 头/库，二者共享 `src/core/store_sqlite.cc` 的参数化绑定、事务与错误映射，
+差异只在 `PRAGMA key` 与认证错误归类。SQLCipher 密钥通过 `StoreOptions::encryption_key`
+运行时传入，不进入日志或元数据表；默认构型零数据库依赖，请求未编译后端返回
+`UV_ENOTSUP`。CAS 冲突与批量回滚统一映射为 `UV_EAGAIN`，损坏的 SQLite 文件映射为
+`UV_EPROTO`，只读写操作映射为 `UV_EPERM`。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

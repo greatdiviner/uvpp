@@ -16,6 +16,8 @@ find_dependency(libuv)
 # QUIC (msquic): recreates the msquic::msquic imported target the static
 # archive's interface refers to. Empty when UVPP_QUIC was off.
 @UVPP_CONFIG_FIND_QUIC@
+# Metadata store plugin dependency (empty unless SQLite plugin was enabled).
+@UVPP_CONFIG_FIND_STORE@
 list(REMOVE_AT CMAKE_MODULE_PATH -1)
 
 include("${CMAKE_CURRENT_LIST_DIR}/uvpp-targets.cmake")

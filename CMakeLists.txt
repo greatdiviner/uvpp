@@ -258,6 +258,16 @@ option(UVPP_SIGNAL_CHANNEL
   "Build Channel signaling abstraction over stream/datagram (v3.73, plugin)" OFF)
 option(UVPP_RPC
   "Build minimal rpc Client/Server over unified Stream (v3.73, plugin)" OFF)
+option(UVPP_STORE
+  "Build the metadata storage abstraction and OpenStore factory (uvpp::store)" ON)
+option(UVPP_PLUGIN_STORE_MEMORY
+  "Build the in-memory metadata store plugin (no dependency, default)" ON)
+option(UVPP_PLUGIN_STORE_SQLITE
+  "Build the SQLite metadata store plugin (needs SQLite3, persistent default)" OFF)
+option(UVPP_PLUGIN_STORE_SQLCIPHER
+  "Build the SQLCipher metadata store plugin (needs SQLCipher; mutually exclusive with SQLite)" OFF)
+set(UVPP_SQLCIPHER_ROOT "" CACHE PATH
+    "SQLCipher install prefix when UVPP_PLUGIN_STORE_SQLCIPHER=ON")
 option(UVPP_TRANSPORT_MANAGER
   "Build the unified transport Node and ConnectionManager (uvpp::transport)" ON)
 option(UVPP_METRICS
@@ -473,6 +483,68 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   ${UVPP_PCDN_SOURCES}
   ${UVPP_RESILIENCE_SOURCES}
   ${UVPP_OBSERVABILITY_SOURCES})
+add_library(uvpp::uvpp ALIAS uvpp)
+
+# ---------------------------------------------------------------------------
+# Metadata storage: core abstraction + optional plugins.  Default build only
+# registers the memory implementation and never looks for a database library.
+# ---------------------------------------------------------------------------
+if(NOT UVPP_STORE)
+  message(STATUS "uvpp: UVPP_STORE=OFF, store plugins disabled")
+  set(UVPP_PLUGIN_STORE_MEMORY OFF)
+  set(UVPP_PLUGIN_STORE_SQLITE OFF)
+  set(UVPP_PLUGIN_STORE_SQLCIPHER OFF)
+endif()
+if(UVPP_PLUGIN_STORE_SQLITE AND UVPP_PLUGIN_STORE_SQLCIPHER)
+  message(FATAL_ERROR
+    "uvpp: UVPP_PLUGIN_STORE_SQLITE and UVPP_PLUGIN_STORE_SQLCIPHER are mutually exclusive; "
+    "both export sqlite3_* symbols. Enable exactly one (or neither).")
+endif()
+
+if(UVPP_STORE)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE=1)
+  if(UVPP_PLUGIN_STORE_MEMORY)
+    target_sources(uvpp PRIVATE ${UVPP_CORE_STORE_MEMORY_SOURCES})
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE_MEMORY=1)
+  else()
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE_MEMORY=0)
+  endif()
+  if(UVPP_PLUGIN_STORE_SQLITE)
+    find_package(SQLite3 REQUIRED)
+    target_sources(uvpp PRIVATE ${UVPP_CORE_STORE_SQLITE_SOURCES})
+    target_link_libraries(uvpp PRIVATE SQLite::SQLite3)
+    target_compile_definitions(uvpp PRIVATE UVPP_STORE_BACKEND_SQLCIPHER=0)
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE_SQLITE=1 UVPP_HAS_STORE_SQLCIPHER=0)
+    set(UVPP_CONFIG_FIND_STORE "find_dependency(SQLite3)")
+    message(STATUS "uvpp: metadata store SQLite plugin enabled (${SQLite3_VERSION})")
+  elseif(UVPP_PLUGIN_STORE_SQLCIPHER)
+    find_path(UVPP_SQLCIPHER_INCLUDE_DIR sqlite3.h
+      HINTS ${UVPP_SQLCIPHER_ROOT} ${UVPP_SQLCIPHER_ROOT}/include ENV SQLCIPHER_ROOT
+      PATH_SUFFIXES sqlcipher include include/sqlcipher)
+    find_library(UVPP_SQLCIPHER_LIBRARY NAMES sqlcipher libsqlcipher
+      HINTS ${UVPP_SQLCIPHER_ROOT} ${UVPP_SQLCIPHER_ROOT}/lib ${UVPP_SQLCIPHER_ROOT}/lib64
+            ENV SQLCIPHER_ROOT)
+    if(NOT UVPP_SQLCIPHER_INCLUDE_DIR OR NOT UVPP_SQLCIPHER_LIBRARY)
+      message(FATAL_ERROR
+        "UVPP_PLUGIN_STORE_SQLCIPHER=ON needs sqlite3.h and libsqlcipher; "
+        "install SQLCipher or set -DUVPP_SQLCIPHER_ROOT=<prefix>.")
+    endif()
+    target_sources(uvpp PRIVATE ${UVPP_CORE_STORE_SQLITE_SOURCES})
+    target_include_directories(uvpp PRIVATE ${UVPP_SQLCIPHER_INCLUDE_DIR})
+    target_link_libraries(uvpp PRIVATE ${UVPP_SQLCIPHER_LIBRARY})
+    target_compile_definitions(uvpp PRIVATE UVPP_STORE_BACKEND_SQLCIPHER=1)
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE_SQLITE=0 UVPP_HAS_STORE_SQLCIPHER=1)
+    message(STATUS "uvpp: metadata store SQLCipher plugin enabled (${UVPP_SQLCIPHER_LIBRARY})")
+  else()
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE_SQLITE=0 UVPP_HAS_STORE_SQLCIPHER=0)
+  endif()
+else()
+  target_compile_definitions(uvpp PUBLIC
+    UVPP_HAS_STORE=0 UVPP_HAS_STORE_MEMORY=0 UVPP_HAS_STORE_SQLITE=0 UVPP_HAS_STORE_SQLCIPHER=0)
+endif()
+if(NOT DEFINED UVPP_CONFIG_FIND_STORE)
+  set(UVPP_CONFIG_FIND_STORE "")
+endif()
 
 
 # Forward error correction: pure arithmetic over GF(256), no dependency, so it is
@@ -1039,6 +1111,7 @@ if(UVPP_BUILD_TESTS)
     tests/unit/pcdn/test_resource.cc
     tests/unit/pcdn/test_cancel_resource.cc
     tests/unit/core/test_config.cc
+    tests/unit/core/test_store.cc
     tests/unit/pcdn/test_pcdn_server.cc
     tests/unit/p2p/test_mux.cc
     tests/unit/pcdn/test_deploy_task.cc

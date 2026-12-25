@@ -11,11 +11,11 @@
 #pragma once
 
 #define UVPP_VERSION_MAJOR 5
-#define UVPP_VERSION_MINOR 0
+#define UVPP_VERSION_MINOR 1
 #define UVPP_VERSION_PATCH 0
 
 // Internal helpers: the extra indirection expands the numeric macros before
-// stringifying them, so "5" "." "0" "." "0" concatenates to "5.0.0".
+// stringifying them, so "5" "." "1" "." "0" concatenates to "5.1.0".
 #define UVPP_DETAIL_STRINGIFY_IMPL(x) #x
 #define UVPP_DETAIL_STRINGIFY(x) UVPP_DETAIL_STRINGIFY_IMPL(x)
 

@@ -1,0 +1,18 @@
+// uvpp signaling module umbrella header.
+// Include this to get the whole module, or include a specific header under
+// <uvpp/signaling/...> for a smaller dependency footprint.
+//
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <uvpp/signaling/discovery.h>
+#include <uvpp/signaling/signal_channel.h>
+#include <uvpp/signaling/signaling.h>
+#include <uvpp/signaling/signaling_catalog.h>
+#include <uvpp/signaling/signaling_negotiate.h>
+#include <uvpp/signaling/signaling_ops.h>
+#include <uvpp/signaling/signaling_policy.h>
+#include <uvpp/signaling/signaling_query.h>
+#include <uvpp/signaling/signaling_router.h>
+#include <uvpp/signaling/signaling_transport.h>
