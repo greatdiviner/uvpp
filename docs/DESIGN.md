@@ -4988,6 +4988,68 @@ OpenSSL 重传并 `wake_.Set()`，截止时间独立按 `handshake_timeout_ms` �
 绑定；`UVPP_HAS_DTLS` 为 PUBLIC 宏，关闭时头文件仅保留前置声明。测试 `tests/test_dtls.cc` 5 项仅在
 `UVPP_TLS AND UVPP_DTLS` 时注册；默认构型 834 项不退化。
 
+## 17.85 Go 协程基础设施波次 G1：Select / Context / Channel Range·Len·Cap 与启动语义（v4.13）
+
+**问题**：v4.12 之前协程层已有 `Task`/`Spawn`/`JoinHandle`/`TaskGroup`/`WhenAll`/`WhenAny`/
+`Channel<T>`/`CancelSource`/`Deadline`，但对标 Go 仍缺三块核心体验：`select` 动态等待、带值
+`context`（`WithValue`）以及 `channel` 的 `range`/`len`/`cap`；启动入口也没有 `Go`/`Detach`/`Join`
+这种一眼对应 Go 的写法。
+
+**Select（`include/uvpp/select.h`）**：`SelectAwaiter` 把异构 case 擦除为
+`detail::SelectCase{attempt, cleanup, invoke, is_default}` 列表。挂起时校验至少一个 case 且
+至多一个 default（否则 `UV_EINVAL`），外层 `CancelToken` 已取消直接返回其原因；非 default case
+用原子计数 + 容器地址做 xorshift seed 的 Fisher-Yates 打乱后依次尝试，第一个就绪者由
+`detail::SelectState::Claim(index)` CAS 抢占成为唯一 winner，因此最多执行一次 channel 操作。
+所有 case 未就绪且无 default 时注册外层 token hook（取消时 `Claim(-2)` 并唤醒），挂在 loop
+上等待。`await_resume` 先撤销 hook/清 waiter，再对失败 case 调幂等 `cleanup`、只调用 winner
+的回调一次、最后统一清理；等待期间被取消则不调用任何 case 回调，返回 token 原因
+（显式 cancel 为 `UV_ECANCELED`，`Deadline`/`Context::WithTimeout` 为 `UV_ETIMEDOUT`）。
+case 工厂：
+- `SelectRecv<T>(Channel<T>&, Fn(Result<T>))` / `SelectSend<T>(Channel<T>&, T, Fn(Result<void>))`：
+  映射到 `Channel<T>::SelectRecvOp`/`SelectSendOp`。`Try()` 非阻塞尝试一次（成功或关闭即
+  ready，`UV_EAGAIN` 则 `Arm()` 把同一 `ParkNode` 挂入 channel）；`Channel` 的 `OfferSend/
+  OfferRecv/Close` 在交付前检查 `TryClaim()`，抢占失败的选择节点直接跳过，**不消费/不发送**
+  数据，保证 select 的原子性与败者 channel 数据保留。
+- `SelectSleep(ms, Fn())`：用 `Loop::RunAfter` 挂一次性 `Timer`；cleanup 停止并释放 timer。
+- `SelectCancel(CancelToken, Fn())`：token 已取消立即 ready；否则注册 hook，取消时 claim/wake。
+- `SelectHandle(JoinHandle, Fn(Result<void>))`：handle 已 done 立即 ready；否则 `SetOnDone`
+  回调 claim/wake，cleanup 清空 `SetOnDone`；取消过的 handle 回调得到 `UV_ECANCELED`。
+- `SelectDefault(Fn())`：仅当所有非 default case 都未就绪时被选中；最多一个。
+`Select(cases...)` 使用协程 promise 自动注入的 loop/token；另有 `Select(token, cases...)`
+显式覆盖外层 token，用于 `co_await Select(ctx.Done(), ...)` 或 `Deadline` 限定整次等待。
+
+**Context（`include/uvpp/context.h`，header-only）**：值类型 `Context` 持有 `CancelToken`、
+共享 `CancelSource`、可选超时 `Timer` 与不可变 `ValueNode` 链。`Background()` 无父取消；
+`WithCancel(loop)` 通过 `CancelSource::Derived(token, loop)` 派生子取消源（父取消单向传播，
+子取消不影响父）；`WithTimeout(loop, ms)` 在 `ms <= 0` 时立即以 `UV_ETIMEDOUT` 取消并返回，
+否则 `Loop::RunAfter` 武装 `Timer`，超时取消原因为 `UV_ETIMEDOUT`；`WithDeadline` 按
+`steady_clock::time_point` 换算；`Done()/Token()` 给 `Channel::Recv`/`Select` 等使用，
+`cancelled()/cause()/reason()/IsTimeout()/IsCanceled()` 查询原因。`WithValue<T>(key, value)`
+返回叠加新节点的 `Context`（最近同名 key 遮蔽旧值）；类型以 `TypeTag<T>()`（函数局部静态
+地址）标识，不依赖 RTTI 或 `std::any`；`Value<T>(key)` 命中返回 `const T*`，key 存在但类型
+不符返回 `nullptr`。所有值、取消状态与 timer 都是共享所有权，不侵入 `CancelState` 热路径。
+
+**Channel 体验（`include/uvpp/go.h`）**：新增 `Len()`/`Cap()`（映射 `size()/capacity()`）；
+`Task<Result<void>> Range(Fn fn, CancelToken token = {})` 循环 `co_await Recv(token)`，读到
+关闭（`UV_EOF`）视为正常结束并返回成功，其他错误原样返回；回调支持返回 `void`、
+`Result<...>`（检查 `.error()`）或 `Task<...>`（`Task<void>` 直接 await，非 void outcome 若
+有 `.error()` 则传播失败）。`Channel` 同时为 `Select` 暴露 `SelectRecvOp`/`SelectSendOp`，
+普通 `Send/Recv/TrySend/TryRecv/Close` 保持 v4.12 行为。
+
+**启动语义（`include/uvpp/task.h`）**：`Spawn(loop, task)` 返回 `JoinHandle`（可 `co_await`
+join、`Cancel()`、`done()`）；`Go(loop, task)` 与 `UVPP_GO` 是 fire-and-forget（丢弃 handle，
+帧由 `self_owned` 引用自持至结束）；`Detach(JoinHandle)` 显式丢弃 join 引用，`Join(JoinHandle)`
+返回 `Task<Result<void>>`（与 `co_await handle` 同义，取消得到 `UV_ECANCELED`）。
+
+**边界**：单 loop 协作式调度，无 M:N、无抢占；`select` 的随机顺序只保证公平倾向，不承诺分布；
+case 回调在 `await_resume` 同步执行，不得再次挂起；`SelectHandle` 等待的是句柄完成而非其
+`Result<T>` 值；`Context` 仅做取消/值传递，不自动把 token 注入新 `Spawn` 的子任务（与 Go 一样
+需显式传 token）；`Range` 的 `token` 参数默认使用协程注入 token（如有），显式参数优先。
+新增 `tests/test_go_parity.cc` 9 项，默认构型 843/843 全绿；`Select`/`Context`/`Range` 改动无
+新增 .cc/无新依赖，跨平台对象编译检查通过（iOS 需 Xcode SDK/CI）。计划见
+`docs/PLAN-GO-COROUTINE-PARITY.md`，波次 G2（RWMutex/Once/Cond/After/AfterFunc/Copy/GoOn/
+ErrGroup 增强）与 G3（调度公平/观测/cookbook）保持待实施。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

@@ -12,13 +12,16 @@
 #include <uvpp/timer.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -63,6 +66,37 @@ struct CoroWaiter {
   }
 };
 
+/// Shared state of one Select() wait: which case won, and who to resume.
+///
+/// A select case parks a normal channel node, but instead of resuming a single
+/// coroutine it races to set `winner` from -1 to its case index.  The first
+/// claim wins, so a channel that finds a stale select node can skip it without
+/// performing its send/receive (Go's select performs exactly one ready case).
+/// `woke` makes Wake() idempotent even when losing cases are cancelled later.
+struct SelectState {
+  Loop* loop = nullptr;
+  std::coroutine_handle<> waiter{};
+  std::atomic<int> winner{-1};
+  std::atomic<bool> woke{false};
+
+  bool Claim(int index) noexcept {
+    int expected = -1;
+    return winner.compare_exchange_strong(expected, index, std::memory_order_acq_rel);
+  }
+
+  void Wake() noexcept {
+    if (woke.exchange(true, std::memory_order_acq_rel)) return;
+    auto handle = waiter;
+    if (!handle) return;
+    if (loop != nullptr) {
+      if (loop->Post([handle]() { handle.resume(); })) return;
+      if (loop->IsLoopThread()) handle.resume();
+      return;
+    }
+    handle.resume();
+  }
+};
+
 /// Heap-allocated wait state of one pending primitive operation.
 ///
 /// It is deliberately *not* a member the callbacks point at: an awaiter may be
@@ -74,16 +108,31 @@ struct ParkNode {
   CoroWaiter waiter;
   int error = 0;
   bool done = false;
+  /// Set only for nodes parked by Select: the shared race state and case index.
+  SelectState* select_state = nullptr;
+  int select_index = -1;
 
-  bool live() const noexcept { return !done && waiter.parked(); }
+  bool live() const noexcept { return !done && (waiter.parked() || select_state != nullptr); }
+
+  /// Claim this select case as the winner (always succeeds for normal nodes).
+  bool TryClaim() noexcept {
+    return select_state == nullptr || select_state->Claim(select_index);
+  }
 
   void Finish(int code) noexcept {
     error = code;
     done = true;
   }
 
-  /// Wakes the coroutine; the awaiter reads |error| (or its value) afterwards.
-  void Wake() noexcept { waiter.Unpark(); }
+  /// Wakes the coroutine (or the selector) that owns this node; the waiter
+  /// reads |error| (or its value) afterwards.
+  void Wake() noexcept {
+    if (select_state != nullptr) {
+      select_state->Wake();
+      return;
+    }
+    waiter.Unpark();
+  }
 };
 
 /// Removes |node| from |nodes|; used by the cancellation hooks.
@@ -326,6 +375,99 @@ class Channel {
     detail::HookRegistration hook_;
   };
 
+  /// Type-erased select case state for one receive: Try() attempts the channel
+  /// once without parking, Arm() parks the same node as a select case, and
+  /// Cancel() withdraws it. Used by SelectRecv() in <uvpp/select.h>.
+  class SelectRecvOp {
+   public:
+    explicit SelectRecvOp(Channel* channel) noexcept : channel_(channel) {}
+    SelectRecvOp(const SelectRecvOp&) = delete;
+    SelectRecvOp& operator=(const SelectRecvOp&) = delete;
+    SelectRecvOp(SelectRecvOp&&) noexcept = default;
+    SelectRecvOp& operator=(SelectRecvOp&&) noexcept = default;
+    ~SelectRecvOp() { Cancel(); }
+
+    /// 0/EOF ready, or UV_EAGAIN meaning "not ready, call Arm()".
+    int Try() {
+      node_ = std::make_shared<RecvNode>();
+      const int status = channel_->OfferRecv(node_);
+      error_ = status;
+      return status;
+    }
+
+    void Arm(detail::SelectState* state, int index) noexcept {
+      if (!node_ || error_ != UV_EAGAIN) return;
+      node_->select_state = state;
+      node_->select_index = index;
+      channel_->receivers_.push_back(node_);
+    }
+
+    void Cancel() noexcept {
+      if (node_ && !node_->done && node_->select_state != nullptr) {
+        channel_->CancelRecv(node_);
+      }
+      node_.reset();
+    }
+
+    Result<T> Take() {
+      const int code = (node_ && node_->done) ? node_->error : error_;
+      if (code < 0) return Error(code);
+      if (!node_ || !node_->value) return Error(UV_EAGAIN);
+      return std::move(*node_->value);
+    }
+
+   private:
+    Channel* channel_ = nullptr;
+    std::shared_ptr<RecvNode> node_;
+    int error_ = UV_EAGAIN;
+  };
+
+  /// Type-erased select case state for one send; same lifecycle as SelectRecvOp.
+  class SelectSendOp {
+   public:
+    SelectSendOp(Channel* channel, T value) : channel_(channel) {
+      node_ = std::make_shared<SendNode>();
+      node_->value.emplace(std::move(value));
+    }
+    SelectSendOp(const SelectSendOp&) = delete;
+    SelectSendOp& operator=(const SelectSendOp&) = delete;
+    SelectSendOp(SelectSendOp&&) noexcept = default;
+    SelectSendOp& operator=(SelectSendOp&&) noexcept = default;
+    ~SelectSendOp() { Cancel(); }
+
+    int Try() {
+      if (tried_) return error_;
+      tried_ = true;
+      error_ = channel_->OfferSend(node_);
+      return error_;
+    }
+
+    void Arm(detail::SelectState* state, int index) noexcept {
+      if (!node_ || error_ != UV_EAGAIN) return;
+      node_->select_state = state;
+      node_->select_index = index;
+      channel_->senders_.push_back(node_);
+    }
+
+    void Cancel() noexcept {
+      if (node_ && !node_->done && node_->select_state != nullptr) {
+        channel_->CancelSend(node_);
+      }
+      node_.reset();
+    }
+
+    Result<void> Take() const noexcept {
+      const int code = (node_ && node_->done) ? node_->error : error_;
+      return code < 0 ? Result<void>(Error(code)) : Result<void>{};
+    }
+
+   private:
+    Channel* channel_ = nullptr;
+    std::shared_ptr<SendNode> node_;
+    int error_ = UV_EAGAIN;
+    bool tried_ = false;
+  };
+
   /// Sending/receiving parks the coroutine; an optional token bounds the wait
   /// (a Deadline is a token). Without one the coroutine's own token is injected
   /// by the promise, so JoinHandle::Cancel() still reaches a parked channel op.
@@ -368,6 +510,7 @@ class Channel {
       if (node->done) {
         continue;
       }
+      if (!node->TryClaim()) continue;  // a losing Select case: skip it
       if (queue_.empty()) {
         node->Finish(UV_EOF);
       } else {
@@ -384,6 +527,7 @@ class Channel {
       if (node->done) {
         continue;
       }
+      if (!node->TryClaim()) continue;  // a losing Select case: skip it
       node->Finish(UV_EPIPE);
       node->Wake();
     }
@@ -392,6 +536,42 @@ class Channel {
   bool closed() const noexcept { return closed_; }
   std::size_t size() const noexcept { return queue_.size(); }
   std::size_t capacity() const noexcept { return capacity_; }
+  /// Go-style aliases: len(ch) / cap(ch).
+  std::size_t Len() const noexcept { return queue_.size(); }
+  std::size_t Cap() const noexcept { return capacity_; }
+
+  /// Go's `for v := range ch`: receives until Close() drains the channel, then
+  /// returns success (UV_EOF is end-of-range, not an error). |fn| is called for
+  /// each value; it may return void, a Result, or a Task<Result<...>> (awaited).
+  /// Cancellation of |token| (or the coroutine) stops the loop with that error.
+  template <class Fn>
+  Task<Result<void>> Range(Fn fn, CancelToken token = {}) {
+    for (;;) {
+      auto item = co_await Recv(token);
+      if (IsError(item, UV_EOF)) co_return Result<void>{};
+      if (!item) co_return Error(item.error());
+      using R = std::invoke_result_t<Fn&, T&&>;
+      if constexpr (std::is_void_v<R>) {
+        fn(std::move(*item));
+      } else if constexpr (requires { typename R::promise_type; }) {
+        auto task = fn(std::move(*item));
+        using V = typename R::value_type;
+        if constexpr (std::is_void_v<V>) {
+          co_await std::move(task);
+        } else {
+          auto outcome = co_await std::move(task);
+          if constexpr (requires { outcome.error(); }) {
+            if (!outcome) co_return Error(outcome.error());
+          }
+        }
+      } else {
+        auto outcome = fn(std::move(*item));
+        if constexpr (requires { outcome.error(); }) {
+          if (!outcome) co_return Error(outcome.error());
+        }
+      }
+    }
+  }
 
   /// Receivers currently parked (diagnostics for tests).
   ///
@@ -436,9 +616,11 @@ class Channel {
       return UV_EPIPE;
     }
     PruneReceivers();
-    if (!receivers_.empty()) {
+    while (!receivers_.empty()) {
       auto receiver = receivers_.front();
       receivers_.erase(receivers_.begin());
+      if (receiver->done) continue;
+      if (!receiver->TryClaim()) continue;  // a losing Select case: skip it
       receiver->value.emplace(std::move(*node->value));
       node->value.reset();
       receiver->Finish(0);
@@ -461,20 +643,25 @@ class Channel {
       node->value.emplace(std::move(queue_.front()));
       queue_.pop_front();
       // Refill the freed slot from a parked sender, so capacity is honoured.
-      if (!senders_.empty()) {
+      while (!senders_.empty()) {
         auto sender = senders_.front();
         senders_.erase(senders_.begin());
+        if (sender->done) continue;
+        if (!sender->TryClaim()) continue;  // a losing Select case: skip it
         queue_.push_back(std::move(*sender->value));
         sender->value.reset();
         sender->Finish(0);
         sender->Wake();
+        break;
       }
       node->Finish(0);
       return 0;
     }
-    for (auto it = senders_.begin(); it != senders_.end(); ++it) {
-      auto sender = *it;
-      senders_.erase(it);
+    while (!senders_.empty()) {
+      auto sender = senders_.front();
+      senders_.erase(senders_.begin());
+      if (sender->done) continue;
+      if (!sender->TryClaim()) continue;  // a losing Select case: skip it
       // Unbuffered handoff: the value goes straight from sender to receiver.
       node->value.emplace(std::move(*sender->value));
       sender->value.reset();

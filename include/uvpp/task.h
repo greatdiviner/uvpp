@@ -566,6 +566,24 @@ template <class T>
   return JoinHandle(detail::FrameRef(handle, detail::FrameOpsFor<promise_type>::Get()));
 }
 
+/// Fire-and-forget startup: Go's `go f()`.  Same as Spawn() but discards the
+/// returned JoinHandle, so the frame keeps itself alive until it finishes.
+template <class T>
+void Go(Loop* loop, Task<T> task) {
+  (void)Spawn(loop, std::move(task));
+}
+
+/// Explicitly detaches a spawned coroutine: the handle's join reference is
+/// dropped while the coroutine keeps running.  Equivalent to letting the
+/// JoinHandle go out of scope, spelled out where intent matters.
+inline void Detach(JoinHandle handle) noexcept { (void)handle; }
+
+/// Explicit join helper for symmetry with Go()/Detach(): `Result<void>` with
+/// UV_ECANCELED if the task was cancelled.  Same as `co_await handle`.
+inline Task<Result<void>> Join(JoinHandle handle) {
+  co_return co_await handle;
+}
+
 /// Runs the body at scope exit - including when the scope is a coroutine frame
 /// that is being destroyed, which is what makes it behave like Go's defer.
 ///

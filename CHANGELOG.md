@@ -1,3 +1,32 @@
+## 4.13.0
+
+### Go 协程基础设施波次 G1：Select / Context / Channel Range·Len·Cap（v4.13）
+
+- 新增 `include/uvpp/select.h`：Go 风格 `Select(cases...)` 多路等待，支持
+  `SelectRecv<T>` / `SelectSend<T>` / `SelectSleep` / `SelectCancel` / `SelectHandle` /
+  `SelectDefault`，返回 `Result<std::size_t>`（命中 case 索引）。所有非 default case 以随机顺序
+  尝试，最多只执行一次 channel 操作；未命中 case 清理注册与计时器，被取消时不留残留接收者，
+  后续值仍留在 channel 缓冲中。另提供显式 token 重载 `Select(token, cases...)`，超时按 token
+  原因返回 `UV_ETIMEDOUT`/`UV_ECANCELED`。
+- 新增 `include/uvpp/context.h`：值类型 `Context`，在 `CancelToken` 派生链上提供
+  `Background()` / `WithCancel(loop)` / `WithTimeout(loop, ms)` / `WithDeadline(...)` /
+  `WithValue(key, value)` / `Value<T>(key)`，以及 `cancelled()` / `Done()` / `cause()` /
+  `reason()` / `IsTimeout()` / `IsCanceled()`。值链不可变，类型以函数局部静态地址标识（不依赖
+  RTTI、`std::any`），`WithTimeout` 用现有 libuv `Timer` 驱动 `UV_ETIMEDOUT`。
+- `Channel<T>`（`include/uvpp/go.h`）新增 `Len()`/`Cap()`、`Range(fn, token)` 以及选择器内部用的
+  `SelectRecvOp`/`SelectSendOp`；`Range` 读到关闭（`UV_EOF`）视为正常结束，回调支持 `void`、
+  `Result<...>`、`Task<...>` 三种形态；默认在 loop 线程调用。
+- 启动辅助（`include/uvpp/task.h`）：新增 `Go(loop, task)`（fire-and-forget，等价
+  `UVPP_GO`）、`Detach(JoinHandle)` 与 `Join(JoinHandle)`（与 `co_await handle` 同义），
+  明确 Go 启动的三种写法；`Spawn` 仍返回可 join/可取消的 `JoinHandle`。
+- 测试：新增 `tests/test_go_parity.cc` 9 项（`Channel` `Range/Len/Cap` 同步与异步、`Select`
+  接收原子性与失败分支保留值、发送/睡眠竞速、default 与关闭 channel、外层 token 取消与显式
+  deadline、`SelectHandle`、随机公平、Context 值链/父子取消/超时/原因与 `Go`/`Detach`/`Join`）；
+  CMake 版本升至 `4.13.0` 并注册新测试。默认 OFF 构型 `build/uvpp_tests` **843 tests, 0 failed**；
+  Windows x86_64 / Linux aarch64 / Android aarch64 / macOS arm64 的 v4.13 测试对象（含伞头）
+  交叉编译通过；iOS arm64 需 Xcode SDK/CI。`docs/PLAN-GO-COROUTINE-PARITY.md` 波次 G1 标记完成，
+  G2/G3 保留后续计划；`docs/DESIGN.md` 新增 §17.85，README 更新 Go 对照表与 select 章节。
+
 ## 4.12.0
 
 ### 可选 DTLS 1.2 数据报安全会话（UVPP_DTLS，v4.12）
