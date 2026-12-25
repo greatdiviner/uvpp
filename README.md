@@ -1394,6 +1394,8 @@ auto status = co_await child->Wait();                  // Result<ExitStatus>
 
 ## 时钟：`uvpp/clock.h`
 
+> 跨平台双时钟抽象（`uptime_clock` 系统休眠暂停 / `continuous_clock` 休眠继续走时）、平台降级、`Timer` 时钟源选择与冻结恢复定时器补偿的规划见 [`docs/PLAN-CLOCK.md`](docs/PLAN-CLOCK.md)。
+
 libuv 的定时器、`uv_now`、`uv_hrtime` 都是单调时钟，RTT、重传超时、拥塞窗口、限速令牌必须建立在同一个时基上，否则系统时间被 NTP 拨一下就出现"负延迟"。uvpp 把这件事固定成两条：
 
 ```cpp
