@@ -97,6 +97,7 @@
 #include <uvpp/p2p_negotiate.h>
 #include <uvpp/p2p_wire.h>
 #include <uvpp/p2p_udp.h>
+#include <uvpp/p2p_socket_group.h>
 #include <uvpp/p2p_path.h>
 #include <uvpp/p2p_crypto.h>
 #include <uvpp/p2p_kcp.h>

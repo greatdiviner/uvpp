@@ -4,7 +4,7 @@
 
 - libuv 版本：**v1.53.0**（CMake 默认值，可通过 `UVPP_LIBUV_TAG` 改）；**最低 1.41.0**，低版本在 configure 阶段直接失败，`src/version.cc` 的 `static_assert` 再兜一层
 - 语言 / 编译器下限：**C++23**，GCC ≥ 11、Clang ≥ 16、MSVC ≥ 19.35（VS 2022 17.5）；低于门槛时 configure 直接给出人话报错。无第三方依赖（除 libuv 本身）；库目标默认以 `-fno-exceptions` / `/EHs-c-` 编译
-- 已实测（v4.10）：Linux x86_64 / GCC 11.4 —— 默认构型 **834 单测全绿**（新增 `test_p2p_v410` 5 项）；Linux aarch64（Zig 交叉）与 Android arm64（NDK，API 30）完整库交叉编译通过，Windows x64 / macOS arm64 / Linux aarch64 / Android arm64 的 v4.10 对象、测试与示例对象编译通过（iOS arm64 由 Xcode 工具链 + CI `ios-aarch64` 任务覆盖，本机无 Xcode SDK 未实编）；裁剪构型（`UVPP_P2P_UDP=OFF` 完整库通过；`UVPP_P2P_PROTOBUF_WIRE=OFF`、无 TLS/无 P2P_CRYPTO、插件全开含 `UVPP_P2P_RELAY=ON`）及 shared/static × 依赖 shared/static 链接组合均配置通过且受影响对象编译通过；默认构型本身为 `UVPP_QUIC=OFF`/`UVPP_P2P_QUIC=OFF`；v4.10 未重做旧版独立完成的 shared+static 全量安装与 `find_package(uvpp)` consumer 验证
+- 已实测（v4.11）：Linux x86_64 / GCC 11.4 —— 默认 OFF 构型 **834 单测全绿**；默认特性全开（TLS / P2P_CRYPTO / P2P_TCP 等）且 `UVPP_P2P_MULTI_SOCKET=ON` 构型全库构建通过，新增 `test_p2p_v411` 4 项在 ON 库上 **4/4 通过**；Windows x64 / macOS arm64 / Linux aarch64 / Android arm64 的 v4.11 新对象、测试对象与伞头编译通过（iOS arm64 由 Xcode 工具链 + CI `ios-aarch64` 任务覆盖，本机无 Xcode SDK 未实编）；裁剪构型与 shared/static 链接矩阵沿用 v4.10 结果（v4.11 未重跑）；默认构型本身为 `UVPP_QUIC=OFF`/`UVPP_P2P_QUIC=OFF`；v4.11 未重做旧版独立完成的 shared+static 全量安装与 `find_package(uvpp)` consumer 验证
 - 平台与 CPU 架构：**Windows x86_64、Linux x86_64 / aarch64、Android aarch64、macOS arm64、iOS arm64**（交叉编译默认关测试，Android/iOS 需对应 NDK/Xcode SDK 实机或 CI 验证；Linux aarch64 使用 `cmake/toolchains/linux-aarch64.cmake` + `--preset linux-aarch64`）
 
 ## 错误处理：只有错误码
@@ -150,6 +150,7 @@ auto session = co_await (*client)->Dial("example.com", 9000);   // tcp::Session 
 | **`UdpMainSocket` / `PathProbe` / `PathSet` / `EncodeUvnpProbe`**（`uvpp/p2p_udp.h`、`uvpp/p2p_path.h`、`uvpp/p2p_wire.h`，v4.07） | UDP 单主套接字 + 回调 sink（QUIC/KCP/STUN/Binder/Probe 共用） | **PCDN-P2P 数据面基础**：单 UDP socket 固定端口/冲突轮换/不 connect、STUN 原生透传与严格收包顺序、全局+每源令牌桶前置限流；20B UVNP 头 v1/v2 分派；固定 Binder/Probe（含 `k_path` MAC 与防放大）、内置 proto3 wire（无 libprotobuf）编码 v2 协商消息；候选 pair 并发打洞探测、PMTU 阶梯、PathSet 排名与失败冷却 | loop 线程 |
 | **`P2pCrypto` / `P2pSignalingWire` / `P2pKcpHub`**（`uvpp/p2p_crypto.h`、`uvpp/p2p_signaling_wire.h`、`uvpp/p2p_kcp.h`，v4.08） | OpenSSL Crypto（X25519/HKDF/AES-GCM）+ 主 UDP socket 回调 | **统一 P2P 安全与 KCP 数据面**：X25519+HKDF-SHA256 密钥调度（transcript/confirm/path/cookie/migrate/双向 KCP 密钥）、AES-256-GCM `KcpAuthProvider`、`k_path` HMAC；Protobuf 信令消息与 ≤4096B 自动分片/有界重组（单消息 ≤1MiB、最多 256 片、64 pending）；`P2pKcpHub` 把 KCP 会话挂到 `UdpMainSocket` 的 `TYPE_KCP_PAYLOAD` sink/发包回调，支持 commit conv/tag/token、registry 激活、AEAD 密文/PlainTag/旧 raw 兼容与认证迁移；可选 KCP 内置 XOR-FEC（`UVPP_KCP_FEC`，运行时可关，分片先 AES-GCM 再 FEC） | loop 线程 |
 | **`P2pSignalingChannel` / `P2pObservedEvent` / `ScenarioMetrics P2P`**（`uvpp/p2p_signaling_wire.h`、`uvpp/p2p_metrics.h`、`uvpp/p2p_scenario_metrics.h`，v4.10） | 信令流（QUIC-TLS/TCP-TLS 竞速胜者）与主 UDP 回调 | **信令收口 + P2P 可观测性**：`P2pSignalingChannel` 整包 ≤4KB 自动分片（逻辑消息 ≤1MiB/256 片）、串行写、自动回 Pong、`kError` `"UVSE"` 12B 回执、`kKeepalive` `"UVKA"` 16B 映射 `SignalingKeepalive`；`P2pEventCallback` 覆盖 STUN/Binder/Punch/Probe/协商/切换/迁移/端口轮换/UDP 丢弃，桥接到 `ScenarioMetrics` 固定 tag 桶（无 IP/peer_id 高基数标签） | 协程内，loop 线程 |
+| **`P2pSocketGroup`**（`uvpp/p2p_socket_group.h`，v4.11，`UVPP_P2P_MULTI_SOCKET` 默认 OFF） | `UdpMainSocket` × N | **高隔离/多网卡多 UDP socket 可选组**：唯一 `kControl`（STUN/TURN、binder/probe/negotiate、信令）+ 多个 `kData`/`kAux`；运行时 `AddSocket`/`RemoveSocket`、按名设置 sink/发送、聚合 stats；重名/非法控制配置/超限/组内端点冲突（`UV_EADDRINUSE`）/移除控制 socket 全部 fail closed；关闭时公共头为空壳、零新增编译开销 | loop 线程 |
 | **`P2pDataTransport` / `P2pAdaptiveModeController` / `P2pModeCoordinator`**（`uvpp/p2p_transport.h`，v4.09） | 主 UDP socket 回调（KCP/QUIC 共用） | **三模式数据面与自适应切换**：`P2pDataTransport` 抽象；`P2pKcpDataTransport` 映射 KCP 密文 / KCP 密文+FEC（FEC 为 KCP 内置可选层）；`P2pQuicBackend` 回调式后端 + `P2pQuicDataTransport` 把 QUIC 原始数据报封装为 `TYPE_QUIC_PAYLOAD` 走同一主 UDP socket（仅 TLS1.3 原生或叠加业务 AEAD，CID/SCID/reset token，迁移失败自动回滚）；四档链路质量 + 滞回状态机（5s 最小驻留、KCP 10s 优质回 QUIC、FEC 10s<12% 先降 KCP）；offerer 单方 `mode_switch` 协调（22B 固定载荷走信令 kind 8/9，epoch 防重放、拒绝/确认/回滚）；可选打洞前公网 TCP/TLS 快速路径，失败回落打洞 | loop 线程 |
 | **`quic::Client` / `quic::Server` / `quic::Session`**（`-DUVPP_QUIC=ON`，默认关，需 msquic） | msquic（`libmsquic`，`-DUVPP_MSQUIC_ROOT=<prefix>`） | **QUIC 传输**：`Session` 实现 `Stream`（一条双向流 = 一个会话），形状对齐 `tcp::`；`Shutdown()` 是 FIN，`Close()` 在对端已 FIN 时优雅发 FIN/否则 RESET，客户端关闭会关连接；证书/私钥走文件、ALPN 两端匹配、`verify_peer` 可校验证书；`Options::allow_plaintext` 仅基准用且需两端同时开启；回调经 `LoopGate` 回到 loop 线程，loop 先销毁也不 UAF | 协程内，loop 线程（msquic 回调跨线程 `Post`） |
 | `ConnectTo` / `WriteTo` / `ReadFrom` / `ConnectPipe` / `Lookup` | `uv_connect` / `uv_write` / `uv_read` / `getaddrinfo` | **`co_await` 版 I/O**，失败以 `int` 错误码返回，不用异常 | 协程内，loop 线程 |
@@ -972,6 +973,33 @@ if (transport) {
 PlainTag+raw legacy、FEC 端到端与 Open 校验、Hub 认证迁移重定向 ACK、FEC 丢片恢复/篡改在 AEAD
 被拒/重放/跨端点隔离）。
 
+### 多 UDP socket 可选扩展（v4.11）
+
+默认 P2P 路径仍是单 `UdpMainSocket` 共享 NAT 映射；v4.11 为高隔离、多网卡队列场景新增可选
+`UVPP_P2P_MULTI_SOCKET`（默认 OFF）。开启后 `P2pSocketGroup` 管理一个 `kControl` 控制 socket 与
+多个 `kData`/`kAux` 独立 socket：
+
+```cpp
+P2pSocketGroupOptions opts;
+opts.sockets.push_back(P2pSocketSpec{.name = "control",
+                                     .role = UdpSocketRole::kControl});
+opts.sockets.push_back(P2pSocketSpec{.name = "data",
+                                     .role = UdpSocketRole::kData});
+auto group = uvpp::p2p::P2pSocketGroup::Create(&loop, std::move(opts));
+auto data_socket = (*group)->SocketFor(uvpp::p2p::UdpSocketRole::kData);
+auto hub = uvpp::p2p::P2pKcpHub::Create(&loop, data_socket);  // 数据面独占端口
+```
+
+- 生命周期：`Create(loop, options)` 空配置自动创建 `control`；显式配置必须恰好一个 `kControl`。
+  `AddSocket` 运行时追加 `data`/`aux`（空名自动生成 `data-1`/`aux-1`），`RemoveSocket` 关闭并移除，
+  控制 socket 不可移除（`UV_EBUSY`）；`Close()` 幂等关闭全部 socket。
+- 路由与统计：`Find`/`SocketFor`/`Control` 取 socket；`SetSink`/`SetStunSink`/`SetSignalingSink`
+  与 `SendRaw`/`SendPrivate`/`SendPacket` 按名字路由；`stats()` 汇总 `UdpMainSocketStats` 并给出
+  逐 socket 快照。
+- 边界：默认 8 个 socket、硬上限 64；组内相同本地地址+端口绑定后拒绝（`UV_EADDRINUSE`），
+  被拒绝的 socket 不会触发端口回调；关闭后 `AddSocket`/`RemoveSocket` 返回 `UV_EBUSY`。
+- 测试：`tests/test_p2p_v411.cc` 4 项，仅在 `UVPP_P2P_MULTI_SOCKET=ON` 时注册。
+
 ### 信令 Protobuf 通道、统一 P2P 可观测性与集成示例（v4.10）
 
 v4.10 补齐 UVNP 的「最后一公里」：`P2pSignalingChannel` 把 `SignalingEnvelope` 分片封装成可用的
@@ -1771,9 +1799,9 @@ cmake -S . -B build -DUVPP_BUILD_SHARED=ON
 
 ```
 include/uvpp/     公共头文件（uvpp.h 为伞头；协程见 task.h / coro_io.h，DNS 见 resolve.h / dns.h，拨号见 dialer.h，文件 IO 见 fs.h，管道见 pipe.h，服务外壳见 service.h，多 loop 见 loop_pool.h，日志见 log.h / log_mmap.h，指标见 metrics.h，接口枚举见 interface.h，主机事实见 os.h，随机数见 random.h，子进程见 process.h，socket 选项见 socket_options.h，分帧见 codec.h，内存传输见 mock_stream.h，过滤器见 filter.h，前向纠错见 fec.h，HTTP 与 WebSocket 见 http.h / websocket.h，高层见 http_client.h / http_server.h / ws_client.h / url.h，内容编码见 compress.h，信令见 signaling*.h（含 signaling_router.h），限速与优先级见 throttle.h，缓存见 cache.h（`Lru`/`Fifo`/`Lfu`/`Slru` + 可选 `WTinyLfu`/`Arc`），热度统计见 heat.h，分片缓存与预读见 piece.h，块存储见 block.h，取片调度见 pcdn_scheduler.h，资源水位见 resource.h，CDN 出片服务见 pcdn_server.h，P2P 多流复用见 p2p_mux.h，任务编排与进度上报见 deploy_task.h，熔断见 circuit_breaker.h，STUN 完整性与主备重传见 stun.h，TURN 客户端见 turn.h（控制面/数据面统一分派 + `SendNow` 同步数据面；中继数据面、ICE-Lite、`Restart()`、每对失败预算与检查限速见 ice.h），摘要与两级校验见 hash.h，KCP 会话与迁移见 kcp_conv.h / kcp_migration.h，QUIC 见 quic.h（封装 msquic，`-DUVPP_QUIC=ON` 默认关），拨测见 probe.h，路由与状态见 transport_router.h / connection_state.h / metric_sink.h / bandwidth_estimator.h，部署与弱网联调见 docs/DEPLOYMENT.md）
-docs/             DEPLOYMENT.md（部署与 netem 联调手册）、DESIGN.md（设计说明）、PLAN-SIGNALING.md（信令与 P2P 排期）、PLAN-PCDN.md（PCDN 部署分发与拨测评估排期）、PLAN-HARDENING.md（21 条加固清单的逐条判定与 v3.53–v3.60 排期）、PLAN-UNIFIED-TRANSPORT.md（统一异步传输底座：三类场景 P0/P1/P2 能力差距与 v3.66–v3.77 排期）、PLAN-PROJECT-LAYOUT.md（core/transport/platform/plugins 目录重构与 v3.78–v3.82 排期）、PLAN-METADATA-STORE.md（元数据存储抽象 + 可选 Memory/SQLite/SQLCipher 插件与 v3.83–v3.86 排期）、PLAN-DEPENDENCY-ABSTRACTION.md（第三方依赖统一抽象接口与适配器与 v3.87–v3.91 排期）、PLAN-DISK-CACHE-GC.md（基于元数据的磁盘缓存清理与 v3.92–v3.94 排期）、PLAN-RESOURCE-QUERY.md（资源节点查询 + block/piece 下载协议 + 并行节点调度/淘汰补充与 v3.95–v3.100 排期）、PLAN-DOWNLOAD-SCHEDULER.md（并行下载节点会话动态管理与请求分配与 v3.99–v4.02 排期）、PLAN-KCP-CONV-MIGRATION.md（KCP conv 协商、会话 Tag 与密文认证/明文 Tag 双路径连接迁移；v4.03–v4.04 已落地，v4.05 收口中）、PLAN-P2P-UNIFIED-NEGOTIATION.md（统一 P2P 打洞建连协议 UVNP：QUIC/KCP × 明文/密文能力协商、Ping/Pong 候选探测、conv/tag/密钥协商、确定性传输选型与连接迁移；v4.06–v4.10 已全部落地；配套 PROTOBUF.md + uvnp_v2.proto 冻结线格式契约）、QUIC-EVAL.md（msquic/xquic/tquic 三栈实测对比与 3.50 选型结论）
+docs/             DEPLOYMENT.md（部署与 netem 联调手册）、DESIGN.md（设计说明）、PLAN-SIGNALING.md（信令与 P2P 排期）、PLAN-PCDN.md（PCDN 部署分发与拨测评估排期）、PLAN-HARDENING.md（21 条加固清单的逐条判定与 v3.53–v3.60 排期）、PLAN-UNIFIED-TRANSPORT.md（统一异步传输底座：三类场景 P0/P1/P2 能力差距与 v3.66–v3.77 排期）、PLAN-PROJECT-LAYOUT.md（core/transport/platform/plugins 目录重构与 v3.78–v3.82 排期）、PLAN-METADATA-STORE.md（元数据存储抽象 + 可选 Memory/SQLite/SQLCipher 插件与 v3.83–v3.86 排期）、PLAN-DEPENDENCY-ABSTRACTION.md（第三方依赖统一抽象接口与适配器与 v3.87–v3.91 排期）、PLAN-DISK-CACHE-GC.md（基于元数据的磁盘缓存清理与 v3.92–v3.94 排期）、PLAN-RESOURCE-QUERY.md（资源节点查询 + block/piece 下载协议 + 并行节点调度/淘汰补充与 v3.95–v3.100 排期）、PLAN-DOWNLOAD-SCHEDULER.md（并行下载节点会话动态管理与请求分配与 v3.99–v4.02 排期）、PLAN-KCP-CONV-MIGRATION.md（KCP conv 协商、会话 Tag 与密文认证/明文 Tag 双路径连接迁移；v4.03–v4.04 已落地，v4.05 收口中）、PLAN-P2P-UNIFIED-NEGOTIATION.md（统一 P2P 打洞建连协议 UVNP：QUIC/KCP × 明文/密文能力协商、Ping/Pong 候选探测、conv/tag/密钥协商、确定性传输选型与连接迁移；v4.06–v4.10 已全部落地，v4.11 增默认 OFF 的多 socket 可选组；配套 PROTOBUF.md + uvnp_v2.proto 冻结线格式契约）、QUIC-EVAL.md（msquic/xquic/tquic 三栈实测对比与 3.50 选型结论）
 src/              实现（stream.cc 为 Tcp/Pipe 共用的读写状态机；task.cc + coro_io.cc 为协程层；service.cc 为会话登记与优雅关停；resolve.cc + 每平台一个后端；dns.cc 为解析缓存；dialer.cc 为 Happy Eyeballs 竞速；fs.cc）
-tests/            自研轻量测试框架 + 103 组用例（798 个；默认非 QUIC 构型）
+tests/            自研轻量测试框架 + 104 组用例（834 个；默认非 QUIC 构型；开启 `UVPP_P2P_MULTI_SOCKET` 时注册 test_p2p_v411 共 838 个）
 examples/         47 个可运行示例（本机构型，另有 QUIC 示例在 `UVPP_QUIC=ON` 时加入；新增 `deploy_scenarios` 覆盖 client/p2p_peer/server_to_server 三场景；`UVPP_LOG_MMAP=ON` 含 `mmap_logging` 共 46 个；定时器 / async 乒乓 / poll 就绪 / 信号 / 线程池 / TCP / UDP / 组播与接口 / 管道 / 协程回显 / 协程信号关停 / DNS / 文件复制 / 写路径背压 / 服务优雅关停 / 拨号竞速 / TLS 回显与证书轮换 / QUIC 回显（`UVPP_QUIC=ON`） / 消息分帧 / 过滤链 / 丢包链上的 FEC / HTTP / WebSocket / HTTP 客户端（含 ws 回显与优雅停） / 多 loop 同端口服务  / 配置热更新与灰度回滚 / BufferChain 与池水位 / WeightedQueue 与 CookieGuard / HTTP 连接池与路径 MTU / 跨节点 trace 与 loop 看门狗 / 主机事实），全部跑通
 cmake/            Findlibuv.cmake、包配置模板、Android/iOS 工具链
 docs/DESIGN.md    设计说明 + 参考实现缺陷对照

@@ -1,3 +1,29 @@
+## 4.11.0
+
+### 多 UDP socket 可选扩展（UVPP_P2P_MULTI_SOCKET，v4.11）
+
+- 新增 `include/uvpp/p2p_socket_group.h` + `src/p2p_socket_group.cc`：`P2pSocketGroup` 在单个 `Loop`
+  上管理一个 `kControl` 主 socket（STUN/TURN、binder/probe/negotiate、信令）与零个或多个
+  `kData` / `kAux` 独立 socket，用于高隔离、多网卡队列场景；默认仍走单 `UdpMainSocket`，新能力
+  由 `UVPP_P2P_MULTI_SOCKET`（默认 OFF）显式开启，关闭时公共头不暴露该类且零新增编译开销。
+- 生命周期与路由：`Create`（空配置自动创建 `control`）、`AddSocket`/`RemoveSocket`（运行时增删
+  data/aux，控制 socket 不可移除）、`Find`/`SocketFor`/`Control`、`SetSink`/`SetStunSink`/
+  `SetSignalingSink`、`SendRaw`/`SendPrivate`/`SendPacket` 按名字路由，`stats()` 聚合全部 socket
+  计数并返回逐 socket 快照；`Close()` 幂等关闭全部 socket。
+- 边界 fail closed：显式配置必须恰好一个 `kControl`；重名 `UV_EEXIST`、追加控制 socket 或非法
+  配置 `UV_EINVAL`、超过 `max_sockets`（默认 8，硬上限 64）`UV_ENOSPC`、组内重复本地端点
+  （同地址+端口）`UV_EADDRINUSE`、移除控制 socket `UV_EBUSY`、未知名字 `UV_ENOENT`、关闭后修改
+  `UV_EBUSY`。端口选择回调只在 socket 通过冲突校验后触发。
+- 数据面复用：可将 `SocketFor(kData)` 直接交给 `P2pKcpHub::Create` 或 QUIC 后端，控制面与数据面
+  拥有独立端口与统计；事件观测沿用每个 socket 自己的 `P2pEventCallback`，group 级
+  `observer` 仅作为未设置时的兜底。
+- 新增 `tests/test_p2p_v411.cc` 4 项（默认/显式配置校验、增删与端点冲突/回调、sink 隔离与统计、
+  编译期标识），仅在 `UVPP_P2P_MULTI_SOCKET=ON` 且 `UVPP_P2P_UDP=ON` 时注册；CMake 选项新增
+  `UVPP_P2P_MULTI_SOCKET` 与 `UVPP_HAS_P2P_MULTI_SOCKET`，版本升至 `4.11.0`。
+- 验证：默认 OFF 构型 834/834 全绿；默认特性全开 + `UVPP_P2P_MULTI_SOCKET=ON` 全库构建通过、
+  `test_p2p_v411` 4/4 通过；v4.11 新对象/测试对象在 Windows x86_64、Linux aarch64、Android aarch64、
+  macOS arm64 交叉编译通过（iOS 需 Xcode SDK）。
+
 ## 4.10.0
 
 ### 信令 Protobuf 通道收口、集成示例、统一可观测性与全矩阵收口（v4.10）

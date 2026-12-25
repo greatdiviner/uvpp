@@ -4928,6 +4928,33 @@ Probe/PathSet、能力交集/确定性选型/状态机 transcript、三模式滞
 固定字段。`deploy_scenarios` 在原有三场景上追加打洞协商事件路径与面板输出。测试 `tests/test_p2p_v410.cc`
 覆盖载荷 fail-closed、通道交互、指标桥接、2000 次畸形报文 fuzz 与 2000 次协商/取消/超时/端口轮换泄漏预算。
 
+### 多 UDP socket 可选扩展（v4.11）
+
+`UVPP_P2P_MULTI_SOCKET`（默认 OFF）新增 `include/uvpp/p2p_socket_group.h` / `src/p2p_socket_group.cc`：
+`P2pSocketGroup` 在单个 loop 上管理一个 `kControl` socket 与多个 `kData` / `kAux` socket，用于高隔离、
+多网卡队列或独立数据端口场景，避免把默认单 socket 方案改成双 socket（会引入两次打洞与对称 NAT 失败率
+上升）。关闭开关时头文件只剩宏守卫、不编译源文件，默认库行为与 v4.10 完全一致。
+
+- **配置与生命周期**：`P2pSocketGroupOptions{sockets, max_sockets, on_port_selected, observer}`；
+  `Create(loop, options)` 空列表等价单 `control`（`AnyIpv4(0)`），显式列表必须恰好一个
+  `kControl`；`AddSocket(spec)` 运行时追加 data/aux（空名按角色生成 `data`/`data-1`/`aux-1`），
+  `RemoveSocket(name)` 关闭并移除（控制 socket 返回 `UV_EBUSY`）；`Close()` 幂等关闭全部。
+  默认最大 8 个 socket，硬上限 64（`UV_ENOSPC`）；所有方法为 loop 线程调用。
+- **端点冲突与回调**：每个 socket 仍复用 `UdpMainSocket::Create` 的固定端口/冲突轮换；绑定成功后
+  检查组内 `local_endpoint()` 是否与其它 socket 相同（同地址+端口），冲突则立即关闭新 socket 并返回
+  `UV_EADDRINUSE`。组回调与 per-socket `on_port_selected` 只在通过冲突校验后触发一次；per-socket
+  `observer` 优先，group `observer` 仅作未设置时的兜底。
+- **按名路由与统计**：`Control()`/`SocketFor(role,index)`/`Find(name)` 获取 socket；`SetStunSink`/
+  `SetSignalingSink`/`SetSink(name,type,sink)` 与 `SendRaw`/`SendPrivate`/`SendPacket` 按名字路由，
+  未知名字返回 `UV_ENOENT`；`stats()` 聚合 `UdpMainSocketStats` 全部计数并附逐 socket 条目。
+  业务可把 `kData` socket 直接交给 `P2pKcpHub::Create` 或 QUIC 后端，实现控制/数据端口隔离；
+  每个 socket 独立维护自己的限流桶、端口轮换计数与 sink。
+- **错误码**：非法参数/配置/追加第二控制 socket `UV_EINVAL`；重名 `UV_EEXIST`；超过 `max_sockets`
+  `UV_ENOSPC`；组内端点冲突 `UV_EADDRINUSE`；移除控制 socket `UV_EBUSY`；未知名字 `UV_ENOENT`；
+  group 关闭后修改 `UV_EBUSY`。没有异常与裸指针，全部通过 `Result<T>` 返回。
+- **测试**：`tests/test_p2p_v411.cc` 4 项覆盖默认/显式配置校验、增删与冲突及回调只触发成功 socket、
+  双 socket sink/收包隔离与 stats 聚合、编译期特性标识；`UVPP_P2P_MULTI_SOCKET=ON` 配置下编译与测试。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

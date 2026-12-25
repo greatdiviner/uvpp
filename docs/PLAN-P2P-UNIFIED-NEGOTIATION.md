@@ -5,7 +5,8 @@
 > X25519+HKDF 密钥调度、Protobuf 信令分片、KCP 数据面与内置可选 FEC；默认构型 820 tests 全绿）；
 > v4.06–v4.10 已全部落地，已并入最新「PCDN-P2P 单 UDP 主套接字 + Protobuf
 > 载荷 + 统一报文格式」完整方案（见 §2.3）。排期 **v4.06–v4.10**，接在 KCP conv/迁移计划
-> （v4.03–v4.05）之后。
+> （v4.03–v4.05）之后。**v4.11 扩展已落地**：`UVPP_P2P_MULTI_SOCKET`（默认 OFF）提供
+> `P2pSocketGroup` 高隔离/多网卡多 socket 可选路径，默认单 socket 行为不变。
 > 目标：在统一打洞建连协议（下称 **UVNP**，uvpp Negotiation Protocol）之上，同时支持
 > **TCP / QUIC / KCP** 三种数据面与 **密文认证 / 传输原生 TLS / 明文 Tag** 安全模式；信令通道
 > 与 P2P 数据面都按明确的加密传输优先级自动建连与回退，支持候选地址 Ping/Pong 探测、能力协商、
@@ -652,7 +653,8 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
   （内置最小 wire 实现，不引入 libprotobuf）；关闭时 encoder 回退 v1 TLV、decoder 仅收 v1；
 - `UVPP_P2P_QUIC_DEDICATED_SOCKET`（v4.09 新增，默认 OFF）：显式允许无法共享主 socket 的
   QUIC 后端使用专用端口；开启才在候选广告端口族，绝不静默启用；
-- `UVPP_P2P_MULTI_SOCKET`（预留，v4.10+，默认 OFF）：高隔离/多网卡场景可选独立数据 socket；
+- `UVPP_P2P_MULTI_SOCKET`（v4.11 新增，默认 OFF，依赖 `UVPP_P2P_UDP`）：高隔离/多网卡场景可选独立数据 socket，
+  `P2pSocketGroup` 管理唯一 `kControl` + 多个 `kData`/`kAux`，组内端点冲突/重名/控制 socket 保护全部 fail closed；
 - `UVPP_P2P_QUIC`（默认 OFF，依赖 `UVPP_QUIC`）：QUIC 密文数据面适配器（初始默认模式）；
 - `UVPP_P2P_TCP`（默认 ON，依赖 `UVPP_TLS`）：可选公网直连 TCP/TLS 快速路径（打洞前）；
 - `UVPP_P2P_CRYPTO`（默认 ON，需 `UVPP_TLS || UVPP_FILTER_CRYPTO`）：X25519+HKDF-SHA256 密钥调度与 AES-256-GCM KCP provider；
@@ -765,6 +767,16 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 
 ---
 
+### v4.11 — 多 UDP socket 可选扩展（✅ 已完成）
+- 新增 `P2pSocketGroup`：默认空配置等价单 `control` socket；显式配置必须恰好一个 `kControl`，
+  可附加多个 `kData`/`kAux`；默认端口 0 由 OS 分配，固定端口冲突仍走 `fallback_port_count` 轮换；
+  组内相同本地地址+端口在绑定后校验并拒绝（`UV_EADDRINUSE`），失败前不触发端口选择回调。
+- `UVPP_P2P_MULTI_SOCKET` 默认 OFF：关闭时 `p2p_socket_group.h` 为空壳、无新增源文件编译；
+  开启时可运行时 `AddSocket`/`RemoveSocket`、按名字设置 sink/发送、聚合 `UdpMainSocketStats`，
+  并把专用 `kData` socket 交给 `P2pKcpHub`/QUIC 后端实现控制/数据端口隔离。
+- 测试 `tests/test_p2p_v411.cc` 4 项覆盖配置校验、动态增删、端点冲突、回调、双 socket 收包隔离
+  与统计聚合；`UVPP_P2P_MULTI_SOCKET=ON` 全库编译与测试对象编译通过。
+
 ## 11. 风险与缓解
 
 | 风险 | 缓解 |
@@ -779,7 +791,7 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 | 内置 Protobuf wire 解析缺陷 | 仅实现受控 proto3 子集，所有长度/嵌套/varint 有硬上限并防溢出；未知字段按规则透传/拒绝；`.proto` 契约 + golden 向量 + diff/fuzz；不引入 libprotobuf 运行时依赖 |
 | 端口冲突轮换导致候选失效 | 绑定成功后上报最终端口并重新生成 host 候选参与信令交换；旧候选按 TTL 淘汰；`socket_port_rotated` 日志/指标与重试退避 |
 | v1 TLV 与 v2 Protobuf 双格式分裂 | version + flags 显式分派，decoder 双版本并存；v1↔v2 golden 互通测试；未知 critical 字段 fail closed；`UVPP_P2P_PROTOBUF_WIRE=OFF` 明确只走 v1 |
-| 单 socket 队头阻塞/QoS 竞争 | 收包后按 `(tag, priority)` 有界队列 + 限流/WFQ 调度，超限按优先级丢弃并计数；高隔离/多网卡场景预留默认 OFF 的独立 socket 扩展 |
+| 单 socket 队头阻塞/QoS 竞争 | 收包后按 `(tag, priority)` 有界队列 + 限流/WFQ 调度，超限按优先级丢弃并计数；高隔离/多网卡场景由 v4.11 默认 OFF 的 `UVPP_P2P_MULTI_SOCKET` / `P2pSocketGroup` 提供独立 socket 扩展 |
 | 明文 Tag 被误解为认证 | 默认 `kAead`/`kTransportNative`；`kPlainTag` 仅显式允许 + 文档标明安全边界 + 指标区分 refused/invalid |
 | 复杂状态机泄漏候选/密钥 | 统一 `CancelToken` + `defer`/RAII + 超时器；每个状态限制候选数、pair 数、TTL；泄漏检查用例 |
 | QUIC 被墙/超时导致信令建连慢 | QUIC/TCP 密文并发 Happy Eyeballs 竞速（先握手成功者留用，另一路立即取消），不串行等待；成功类型缓存为下次粘性首选；都失败指数退避；绝不降级明文/WSS/KCP |

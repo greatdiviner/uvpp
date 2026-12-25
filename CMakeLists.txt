@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 4.10.0
+  VERSION 4.11.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -165,6 +165,9 @@ option(UVPP_P2P_TCP
 option(UVPP_P2P_UDP
   "Build the single UDP main socket and UDP path probing layer (requires UVPP_P2P_NEGOTIATION)"
   ON)
+option(UVPP_P2P_MULTI_SOCKET
+  "Build the optional multi-socket group (control + dedicated data/aux sockets) for high-isolation / multi-NIC deployments"
+  OFF)
 option(UVPP_P2P_PROTOBUF_WIRE
   "Enable UVNP v2 built-in proto3 wire codec and Protobuf negotiation payloads (no libprotobuf)"
   ON)
@@ -655,6 +658,12 @@ if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_UDP)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_UDP=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_UDP=0)
+endif()
+if(_uvpp_p2p_udp_available AND UVPP_P2P_MULTI_SOCKET)
+  target_sources(uvpp PRIVATE src/p2p_socket_group.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_MULTI_SOCKET=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_MULTI_SOCKET=0)
 endif()
 if(_uvpp_p2p_udp_available AND UVPP_P2P_KCP AND UVPP_KCP AND UVPP_KCP_CONV_MIGRATION)
   target_sources(uvpp PRIVATE src/p2p_kcp.cc)
@@ -1150,6 +1159,9 @@ if(UVPP_BUILD_TESTS)
       target_sources(uvpp_tests PRIVATE tests/test_p2p_path.cc)
       if(UVPP_P2P_PROTOBUF_WIRE)
         target_sources(uvpp_tests PRIVATE tests/test_p2p_udp.cc)
+      endif()
+      if(UVPP_P2P_MULTI_SOCKET)
+        target_sources(uvpp_tests PRIVATE tests/test_p2p_v411.cc)
       endif()
     endif()
     if(_uvpp_p2p_crypto_available)
