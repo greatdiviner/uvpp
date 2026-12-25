@@ -37,4 +37,5 @@
 #include <uvpp/core/timer.h>
 #include <uvpp/core/tlv.h>
 #include <uvpp/core/util.h>
+#include <uvpp/core/util/codec.h>
 #include <uvpp/core/work.h>

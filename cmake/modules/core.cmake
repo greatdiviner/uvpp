@@ -21,6 +21,7 @@ set(UVPP_CORE_SOURCES
   src/core/stall.cc
   src/core/config.cc
   src/core/util.cc
+  src/core/util/codec.cc
   src/core/tlv.cc
   src/core/task.cc
   src/core/timer.cc

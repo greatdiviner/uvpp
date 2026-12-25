@@ -1,3 +1,37 @@
+## 5.2.0
+
+### 统一二进制编解码工具 `uvpp::util::codec`（v5.2.0）
+
+- **公共入口**：新增 `include/uvpp/core/util/codec.h`（已收录进 `<uvpp/core.h>` / `<uvpp/uvpp.h>`；
+  公共头不包含 `<uv.h>`，错误码映射在 `src/core/util/codec.cc` 中完成，因此独立包含编译不依赖 libuv 头路径）。
+  内部按 `primitive` / `writer` / `reader` / `container` 四层组织于
+  `include/uvpp/core/detail/codec/{primitive,primitive_c,writer,reader,container}.h`。
+- **原子与字节序**：统一采用“类型/容器名在前，`_be`/`_le` 后缀”命名：多字节标量为
+  `u16_be`/`i32_le`/`f64_be` 等（`u16/i16/u32/i32/u64/i64/f32/f64` 各自提供 `_be`/`_le`），
+  容器为 `vector_be`/`map_le`/`unordered_map_be` 等；单字节 `u8`/`i8`、`bytes`/`raw_bytes`/`string`
+  不区分大小端、不附加 `_be/_le` 后缀；primitive 层对应 `load_u32_be`/`store_u16_le` 等。
+  浮点按 IEEE-754 位模式经 `std::bit_cast` 转换；`primitive_c.h` 提供 C 兼容的 load/store 实现，旧
+  `include/uvpp/core/detail/endian.h` 收敛为薄包装，vendored `third_party/kcp/ikcp.c` 无需改 C 代码即可共享同一实现。
+- **LEB128 varint**：`VarintSize/EncodeVarint/DecodeVarint/AppendVarint`；严格模式默认拒绝
+  非规范超长编码（`0x80 0x00` → `UV_EPROTO`）、截断（`UV_EINVAL`）、溢出（`UV_EPROTO`）；
+  旧 `uvpp::codec::AppendVarint/VarintSize/DecodeVarint` 改为薄转发并保留历史宽松行为与
+  `UV_EINVAL` 错误码。
+- **writer/reader**：`writer(std::span<std::uint8_t>)` / `writer::measuring()` / `measure(fn)`；
+  sticky error（`ok()/error()/status()`）、目标不足 `UV_ENOBUFS`、字符串/整包超限 `UV_EMSGSIZE`、
+  容器数量或嵌套超限 `UV_E2BIG`；失败字段/容器回滚游标并保持粘滞错误。`reader` 每个原语读
+  失败不推进游标，字符串/字节块返回输入上的零拷贝视图；支持 `string/bytes/varint/raw_bytes`
+  与 `Rewind`；总输入/字符串/容器/嵌套深度硬上限由 `CodecLimits` 控制。
+- **容器**：`vector/set/map/unordered_set/unordered_map` 的 `_be`/`_le` 版本统一为
+  `varint 元素数 + 逐元素编码`，`map` 按 key/value 依次编码；有序容器同数据编码稳定，无序容器
+  只保证往返一致。
+- **首批业务迁移**：`src/core/tlv.cc`、`src/core/codec.cc` 的 varint 与 TLV 字节读写委托
+  `util::codec`；`src/transport/kcp.cc`、`kcp_v2.cc`、`kcp_migration.cc`、`kcp_stream.cc`、
+  `src/p2p/p2p_kcp.cc` 的字节序读写统一改为 codec primitive，线格式逐字节不变。
+- **测试与构建**：新增 `tests/unit/core/test_util_codec.cc`（15 项：大小端/非对齐、varint 边界与
+  非法编码、混合字段往返、粘滞/回滚、截断、限制、容器往返/嵌套/稳定性、零拷贝视图、reader 总上限等）；
+  `src/core/util/codec.cc` 加入 `core` 模块源清单；`include/uvpp/core.h` 重新生成；
+  `scripts/ci/check_layers.py` 通过；版本升至 `5.2.0`。
+
 ## 5.1.0
 
 ### 模块 umbrella header 与 MetadataStore（v5.1.0）

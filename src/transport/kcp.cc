@@ -4,7 +4,7 @@
 
 #include <uvpp/transport/kcp.h>
 
-#include <uvpp/core/detail/endian.h>
+#include <uvpp/core/util/codec.h>
 
 #include <uvpp/core/error.h>
 
@@ -96,7 +96,7 @@ struct KcpConn::Impl {
     int remaining = len;
     int rc = 0;
     while (remaining >= static_cast<int>(kKcpHeaderSize)) {
-      const std::uint32_t payload_len = uvpp_load_le32(p + 25);
+      const std::uint32_t payload_len = util::codec::load_u32_le(p + 25);
       const std::size_t frame_len = kKcpHeaderSize + static_cast<std::size_t>(payload_len);
       if (frame_len > static_cast<std::size_t>(remaining)) {
         break;

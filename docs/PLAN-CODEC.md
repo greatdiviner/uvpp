@@ -1,12 +1,30 @@
 # PLAN-CODEC：uvpp 统一二进制编解码工具 `util::codec`
 
-> 状态：**规划中（未实施）**。输入方案：`DESIGN_CODEC.md`（2026-12-25）。
+> 状态：**已落地（v5.2.0，核心组件 + 首批 TLV/KCP 迁移完成；其余批次按 §9.5 继续清理）**。输入方案：`DESIGN_CODEC.md`（2026-12-25）。
 > 目标：把 uvpp 内所有字节级序列化/反序列化场景统一收口到 `uvpp::util::codec`：
 > 私有协议头/协议帧读写、TLV 编解码、KCP 内部字段编解码、P2P 协商与信令附属二进制字段、
 > 网络报文构造、本地持久化元数据读写。
 > 定位：底层轻量二进制编解码工具，**不做反射、不做 schema、不替代 Protobuf**；
 > 复杂业务结构化消息仍走可选 Protobuf 插件。
 > 不影响已发布的 v5.1.0 API；`uvpp/core/codec.h` 的流分帧 Codec 保持原职责不变。
+
+
+## 0. 落地记录（v5.2.0）
+
+- 公共入口：`include/uvpp/core/util/codec.h`（已收录进 `<uvpp/core.h>` 与 `<uvpp/uvpp.h>`）；公共头不包含 `<uv.h>`，
+  `detail::ErrorCode()` 在 `src/core/util/codec.cc` 映射到 `UV_ENOBUFS / UV_EINVAL / UV_EMSGSIZE / UV_E2BIG / UV_EPROTO / UV_ENOTSUP`。
+- 分层实现：`detail/codec/primitive.h`（`load/store_u16_be|u16_le` 等类型名在前、`_be/_le` 后缀的标量读写（覆盖 u16/i16/u32/i32/u64/i64/f32/f64）、`VarintSize/EncodeVarint/DecodeVarint/AppendVarint`、`CodecLimits`）、
+  `primitive_c.h`（C 兼容底层）、`writer.h`（固定 span / `measuring()` / sticky error / 失败回滚）、
+  `reader.h`（原子读取 / 零拷贝 `string()`、`bytes()` / `Rewind`）、`container.h`（`vector/set/map/unordered_set/unordered_map` 的 `_be`/`_le`，
+  支持嵌套；元素数与嵌套深度上限）。
+- 构建：`src/core/util/codec.cc` 加入 `cmake/modules/core.cmake` 的 `UVPP_CORE_SOURCES`，不新增独立 target，零第三方依赖。
+- 首批迁移：`src/core/tlv.cc` 的 canonical varint 与字节读写、`src/core/codec.cc` 旧 varint（薄转发，保留宽松行为与 `UV_EINVAL`）；
+  `src/transport/kcp.cc`、`kcp_v2.cc`、`kcp_migration.cc`、`kcp_stream.cc`、`src/p2p/p2p_kcp.cc` 的字节序读写统一为 `util::codec` primitive；
+  `include/uvpp/core/detail/endian.h` 收敛为 `primitive_c.h` 的薄包装，`third_party/kcp/ikcp.c` 无需改动 C 源码。
+- 测试：新增 `tests/unit/core/test_util_codec.cc`（15 项），覆盖显式大小端/非对齐、varint 边界与非法编码、混合字段往返、
+  sticky writer/回滚、reader 原子性与 `Rewind`、字符串/容器/嵌套/输入总字节限制、容器稳定性与零拷贝视图；
+  既有 TLV/KCP 全量测试与 `scripts/ci/check_layers.py` 通过，wire 字节格式不变。
+- 后续：按 §9.5 继续清理 signaling/rpc/p2p wire/STUN/TURN/FEC/持久化等手写字节解析，并补跨平台交叉编译实测。
 
 ---
 
@@ -69,7 +87,7 @@
 
 ## 3. 二进制编码规则（固定，跨平台一致）
 
-1. **字节序显式**：所有多字节数值必须显式指定大端（`be`，网络序）或小端（`le`）。网络报文/TLV 推荐大端，本地持久化可自选小端。禁止依赖主机字节序；内部基于 C++20 `std::endian` 编译期分支，不运行时探测。
+1. **字节序显式**：所有多字节数值必须显式指定大端（`be`，网络序）或小端（`le`）。网络报文/TLV 推荐大端，本地持久化可自选小端。禁止依赖主机字节序；内部用基于 `memcpy` + 位移的 C 兼容 primitive 实现，不运行时探测、不依赖非对齐访问。
 2. **容器统一范式**：`vector` / `set` / `map` / `unordered_set` / `unordered_map` 一律先写 varint 元素数量，再逐个序列化元素；`map` / `unordered_map` 条目依次写 key、value。解码时严格校验元素数量上限，防止恶意超长分配。
 3. **字符串/字节块**：`varint 长度 + 原始字节`；字符串按 UTF-8 字节原样传输，不做本地编码转换、不补结尾 `\0`。
 4. **禁止结构体直拷**：禁止直接 `memcpy` 结构体、容器内部布局；字段逐个编码。
@@ -86,7 +104,7 @@
 
 - 纯函数：单个值 ↔ 字节的大小端转换；
 - 不持有缓冲区、不维护游标；
-- 提供 `be`/`le` 两套接口：`be_u32`、`le_i64`、`be_f64` 等；
+- 多字节接口统一“类型名在前，`_be`/`_le` 后缀”：`u32_be`、`i64_le`、`f64_be` 等；容器同样为 `vector_be`、`map_le`、`unordered_map_be` 等；单字节 `u8`/`i8`、`bytes`/`raw_bytes`/`string` 不区分大小端、不附加 `_be/_le` 后缀；
 - 浮点用 `std::bit_cast`（或等价 memcpy）在 `float`/`double` 与同宽无符号整数间转换，保持位模式。
 
 ### 4.2 buffer stream（reader / writer，带游标）
@@ -112,9 +130,9 @@
 ```cpp
 uvpp::util::codec::writer w(buf_span);   // 固定输出 buffer，或 measure 模式
 
-w.be_u32(1234);
-w.be_i64(-5678);
-w.be_f32(3.14f);
+w.u32_be(1234);
+w.i64_be(-5678);
+w.f32_be(3.14f);
 w.string("hello");
 
 w.vector_be<int32_t>(vec_data);
@@ -136,9 +154,9 @@ if (!w.ok()) {
 ```cpp
 uvpp::util::codec::reader r(buf_span);
 
-auto v1 = r.be_u32();          // Result<uint32_t>
-auto v2 = r.be_i64();          // Result<int64_t>
-auto v3 = r.be_f32();          // Result<float>
+auto v1 = r.u32_be();          // Result<uint32_t>
+auto v2 = r.i64_be();          // Result<int64_t>
+auto v3 = r.f32_be();          // Result<float>
 auto s  = r.string();          // Result<std::string_view>（视图指向输入 buffer）
 
 auto vec = r.vector_be<int32_t>();
@@ -151,7 +169,7 @@ auto um  = r.unordered_map_be<std::string, uint16_t>();
 
 ```cpp
 std::size_t n = uvpp::util::codec::measure([&](uvpp::util::codec::writer& w) {
-  w.be_u32(1234);
+  w.u32_be(1234);
   w.string("hello");
 });
 ```
@@ -184,7 +202,7 @@ std::size_t n = uvpp::util::codec::measure([&](uvpp::util::codec::writer& w) {
 
 - 固定宽度整数使用 `<cstdint>` 标准别名，不自定义 `int8` 等宏；
 - 浮点约定 IEEE-754，并在公共文档/静态断言标注该前提；
-- 大小端判断基于 `std::endian` 编译期分支，不运行时探测；
+- 大小端转换基于显式 `memcpy` + 移位实现（`primitive_c.h`），不运行时探测、无不经 `memcpy` 的非对齐解引用；
 - 字符编码统一 UTF-8，不依赖平台本地编码；
 - codec 模块不引入 libuv、协程、传输、第三方编解码库；可在所有目标平台独立编译；
 - 遵循 `docs/SUPPORTED_PLATFORMS.md` 基线：Windows x86_64、Linux x86_64/aarch64、Android aarch64、macOS arm64、iOS arm64。
@@ -199,7 +217,7 @@ v5.0.0 起公共头按十个模块组织并禁止新增平铺根头，因此本�
 
 - 命名空间保持输入方案要求的 `uvpp::util::codec`；
 - 公共入口：`include/uvpp/core/util/codec.h`（归 `core` 模块；由模块伞头 `<uvpp/core.h>` 收录）；
-- 分层实现头：`include/uvpp/core/detail/codec/primitive.h`、`writer.h`、`reader.h`、`container.h`
+- 分层实现头：`include/uvpp/core/detail/codec/primitive.h`、`primitive_c.h`（C 兼容底层，供 vendored `ikcp.c` 与旧 `endian.h` 薄包装共享）、`writer.h`、`reader.h`、`container.h`
   （`detail` 目录不作为独立 API 承诺；由 `codec.h` 统一包含/转发，模板定义必须随入口可见）；
 - 不新增顶层 `util` 模块、不改 `scripts/ci/check_layers.py` 的十模块模型；`core` 模块本身无上层依赖，
   符合 codec“不依赖 libuv/协程/传输”的定位；
@@ -211,8 +229,8 @@ v5.0.0 起公共头按十个模块组织并禁止新增平铺根头，因此本�
 - uvpp v5.1 使用单一 `uvpp` 聚合目标与 `cmake/modules/<module>.cmake` 源清单；
   本组件加入 `cmake/modules/core.cmake` 的 `UVPP_CORE_SOURCES`（零第三方依赖、默认随 core 编译），
   不另建 CMake target（避免破坏单目标导出/安装 consumer 模型；如未来拆库再评估独立 target）；
-- 非模板实现放 `src/core/util/codec.cc`、`src/core/util/codec_varint.cc` 等（或合并为单文件），
-  公共非模板函数标 `UVPP_API`，模板放公共头；
+- 非模板实现统一放 `src/core/util/codec.cc`，
+  公共非模板函数（`VarintSize`/`EncodeVarint`/`DecodeVarint`/`AppendVarint` 与 `detail::ErrorCode`）标 `UVPP_API`，模板放公共头；
 - 新增头文件后重新生成 `include/uvpp/core.h` 模块伞头并跑 `scripts/ci/check_layers.py`。
 
 ### 8.3 与现有工具的关系
@@ -266,7 +284,7 @@ v5.0.0 起公共头按十个模块组织并禁止新增平铺根头，因此本�
 
 ---
 
-## 10. 实现顺序（给实现 Agent）
+## 10. 实现顺序（给实现 Agent；C0–C4 已在 v5.2.0 完成，C5 其余批次待继续）
 
 1. **C0 接口定稿**：固化错误码表、`CodecLimits`、`writer/reader` 构造与 `measure` 签名、
    头文件落位（`core/util/codec.h` + `core/detail/codec/*.h`），先写头文件与契约测试。

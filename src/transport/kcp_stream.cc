@@ -23,7 +23,7 @@
 #if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
 #endif
 
-#include <uvpp/core/detail/endian.h>
+#include <uvpp/core/util/codec.h>
 
 namespace uvpp {
 
@@ -32,7 +32,7 @@ namespace {
 constexpr std::uint64_t kNanosPerMs = 1000000ull;
 constexpr std::size_t kBatchBytes = 1u << 20;
 
-std::uint64_t ReadConv(const std::uint8_t* data) { return uvpp_load_le64(data); }
+std::uint64_t ReadConv(const std::uint8_t* data) { return util::codec::load_u64_le(data); }
 
 /// Private FIN marker: conv64 + "uvpp" = 12 bytes. Every real KCP v2 frame is
 /// at least 29 bytes, so no valid KCP packet can ever be mistaken for it.
@@ -41,7 +41,7 @@ constexpr std::uint8_t kFinMagic[4] = {0x75, 0x76, 0x70, 0x70};
 std::string MakeFin(std::uint64_t conv) {
   std::string fin(KcpStream::kFinSize, '\0');
   auto* bytes = reinterpret_cast<std::uint8_t*>(fin.data());
-  uvpp_store_le64(bytes, conv);
+  util::codec::store_u64_le(bytes, conv);
   std::memcpy(bytes + 8, kFinMagic, sizeof(kFinMagic));
   return fin;
 }

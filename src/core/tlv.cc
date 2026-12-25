@@ -4,7 +4,7 @@
 
 #include <uvpp/core/tlv.h>
 
-#include <uvpp/core/codec.h>
+#include <uvpp/core/util/codec.h>
 
 #include <utility>
 
@@ -16,19 +16,16 @@ namespace {
 
 /// One varint, canonical only.
 ///
-/// `codec::DecodeVarint` accepts an overlong encoding (`0x80 0x00` == 0) because for a
-/// length prefix that is harmless. Here it is not: two encodings of one tag defeat
-/// duplicate detection and make "re-encode byte for byte" untestable, so the canonical
-/// form is enforced by inspecting the last byte - in LEB128 a multi-byte encoding is
-/// minimal exactly when its last byte is non-zero.
+/// util::codec::DecodeVarint in strict mode rejects overlong encodings
+/// (`0x80 0x00` == 0) as well as truncated/overflowing input. TLV treats all
+/// malformed varints as UV_EPROTO so duplicate-tag checks and byte-for-byte
+/// re-encoding stay unambiguous.
 Result<std::uint64_t> DecodeCanonical(std::string_view in, std::size_t* consumed) {
   std::size_t used = 0;
-  auto value = codec::DecodeVarint(in, &used);
+  auto value = util::codec::DecodeVarint(
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(in.data()), in.size()),
+      &used, /*strict=*/true);
   if (!value) {
-    // Truncated or longer than 10 bytes: both mean "this is not a varint".
-    return Error(UV_EPROTO);
-  }
-  if (used > 1 && in[used - 1] == 0) {
     return Error(UV_EPROTO);
   }
   if (consumed != nullptr) {
@@ -118,7 +115,7 @@ void Writer::WriteBytes(std::uint32_t tag, std::string_view value) {
   }
 
   const std::size_t need =
-      codec::VarintSize(tag) + codec::VarintSize(value.size()) + value.size();
+      util::codec::VarintSize(tag) + util::codec::VarintSize(value.size()) + value.size();
   if (size_ + need > limits_.max_bytes) {
     Fail(UV_EMSGSIZE);
     return;
@@ -126,8 +123,8 @@ void Writer::WriteBytes(std::uint32_t tag, std::string_view value) {
 
   // Checked above, so the appends below cannot fail half way: the output string always
   // ends on a field boundary.
-  codec::AppendVarint(*out_, tag);
-  codec::AppendVarint(*out_, value.size());
+  util::codec::AppendVarint(out_, tag);
+  util::codec::AppendVarint(out_, value.size());
   out_->append(value.data(), value.size());
   size_ += need;
 }
@@ -137,7 +134,7 @@ void Writer::WriteUint(std::uint32_t tag, std::uint64_t value) {
     return;
   }
   std::string encoded;
-  codec::AppendVarint(encoded, value);
+  util::codec::AppendVarint(&encoded, value);
   WriteBytes(tag, encoded);
 }
 

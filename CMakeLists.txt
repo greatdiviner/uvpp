@@ -1101,6 +1101,7 @@ if(UVPP_BUILD_TESTS)
     tests/unit/transport/test_stream.cc
     tests/unit/transport/test_dialer.cc
     tests/unit/core/test_codec.cc
+    tests/unit/core/test_util_codec.cc
     tests/unit/web/test_filter.cc
     tests/unit/core/test_cache.cc
     tests/unit/core/test_hash.cc

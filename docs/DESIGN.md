@@ -5302,6 +5302,36 @@ SQLCipher 头/库，二者共享 `src/core/store_sqlite.cc` 的参数化绑定�
 `UV_ENOTSUP`。CAS 冲突与批量回滚统一映射为 `UV_EAGAIN`，损坏的 SQLite 文件映射为
 `UV_EPROTO`，只读写操作映射为 `UV_EPERM`。
 
+### 17.95 统一二进制编解码工具 util::codec（v5.2.0）
+
+v5.2.0 按 `docs/PLAN-CODEC.md` 落地 `uvpp::util::codec`（公共入口
+`include/uvpp/core/util/codec.h`，自动进入 `<uvpp/core.h>` 与 `<uvpp/uvpp.h>`）。公共头只包含
+标准库与 `export.h`/`result.h`，**不包含 `<uv.h>`**：重试/越界等错误码在
+`src/core/util/codec.cc` 中映射为 uvpp 既有的 `UV_*` 错误码（`UV_ENOBUFS`、`UV_EINVAL`、
+`UV_EMSGSIZE`、`UV_E2BIG`、`UV_EPROTO`、`UV_ENOTSUP`），因此仅包含 codec 头并链接 uvpp 即可使用，
+头文件独立编译也不需要 libuv include 路径。
+
+内部分四层放在 `include/uvpp/core/detail/codec/`：`primitive.h`（公开 `load/store_be|u16_le/32/64`、
+`load/store_be|f32_le/f64` 与严格/宽松 LEB128 varint）、`primitive_c.h`（C 兼容的 load/store
+底层，供 vendored `third_party/kcp/ikcp.c` 与旧 `detail/endian.h` 薄包装共享，消除重复的
+memcpy/byteswap 实现）、`writer.h`（写入固定 `span<std::uint8_t>` 或 `measuring()` 只计长度；
+字段/容器失败回滚游标并保持 sticky error）、`reader.h`（逐原语失败不推进游标，字符串/字节块返回
+输入上的零拷贝视图，支持 `Rewind`）、`container.h`（五类容器模板与嵌套、元素数量/深度上限）。
+所有多字节字段与容器方法统一为“类型/容器名在前，`_be`/`_le` 后缀”（如 `u32_be`、`i64_le`、`f64_be`、`vector_be`、`map_le`），单字节 `u8`/`i8`、`bytes`/`raw_bytes`/`string` 不区分大小端、不附加后缀；不依赖主机字节序；浮点用 `std::bit_cast` 保留 IEEE-754
+位模式。`CodecLimits` 对 writer/measure 的整包字节、字符串长度、容器元素数、嵌套深度，以及
+reader 的总输入/字符串/容器/深度提供硬上限。有序容器（`set`/`map`）同数据编码稳定；无序容器
+只保证往返一致，不序列化哈希结构。
+
+首批迁移沿用既有 wire 格式不变：TLV（`src/core/tlv.cc`）的 tag/len varint 与写端长度计算改为
+`util::codec`（TLV 仍保持 canonical varint、tag 0 拒绝与未知字段逐字节透传），旧
+`uvpp::codec::AppendVarint/VarintSize/DecodeVarint` 改为薄转发（保留历史宽松 varint 与
+`UV_EINVAL` 行为）；uvpp KCP 封装层（`src/transport/kcp.cc`、`kcp_v2.cc`、`kcp_migration.cc`、
+`kcp_stream.cc`、`src/p2p/p2p_kcp.cc`）的手写大小端工具全部改为 codec primitive，
+`third_party/kcp/ikcp.c` 通过共享的 `primitive_c.h` 保持 C 编译不变。其余手写协议字节解析点
+（signaling/rpc/p2p wire/STUN/TURN/FEC/持久化等）在后续批次按同一规则清理，新增二进制协议字段
+默认使用 `util::codec`。测试见 `tests/unit/core/test_util_codec.cc`；默认构型全量测试与
+`scripts/ci/check_layers.py` 通过。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

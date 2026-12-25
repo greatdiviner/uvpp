@@ -4,7 +4,7 @@
 
 #include <uvpp/transport/kcp_migration.h>
 
-#include <uvpp/core/detail/endian.h>
+#include <uvpp/core/util/codec.h>
 #include <uvpp/core/error.h>
 
 #include <algorithm>
@@ -21,23 +21,19 @@ constexpr std::size_t kKcpMinDatagram = 29;
 constexpr std::uint32_t kMinReplayWindow = 64;
 constexpr std::uint32_t kMaxReplayWindow = 65536;
 
-std::uint32_t LoadLe32(const std::uint8_t* p) { return uvpp_load_le32(p); }
-void StoreLe32(std::uint8_t* p, std::uint32_t value) { uvpp_store_le32(p, value); }
-std::uint64_t LoadLe64(const std::uint8_t* p) { return uvpp_load_le64(p); }
-void StoreLe64(std::uint8_t* p, std::uint64_t value) { uvpp_store_le64(p, value); }
-void AppendLe32(std::string* out, std::uint32_t value) {
-  std::uint8_t bytes[4];
-  StoreLe32(bytes, value);
-  out->append(reinterpret_cast<const char*>(bytes), sizeof(bytes));
-}
+std::uint32_t LoadLe32(const std::uint8_t* p) { return util::codec::load_u32_le(p); }
+void StoreLe32(std::uint8_t* p, std::uint32_t value) { util::codec::store_u32_le(p, value); }
+std::uint64_t LoadLe64(const std::uint8_t* p) { return util::codec::load_u64_le(p); }
+void StoreLe64(std::uint8_t* p, std::uint64_t value) { util::codec::store_u64_le(p, value); }
 void AppendLe64(std::string* out, std::uint64_t value) {
   std::uint8_t bytes[8];
-  StoreLe64(bytes, value);
+  util::codec::store_u64_le(bytes, value);
   out->append(reinterpret_cast<const char*>(bytes), sizeof(bytes));
 }
 void AppendLe16(std::string* out, std::uint16_t value) {
-  out->push_back(static_cast<char>(value & 0xFF));
-  out->push_back(static_cast<char>((value >> 8) & 0xFF));
+  std::uint8_t bytes[2];
+  util::codec::store_u16_le(bytes, value);
+  out->append(reinterpret_cast<const char*>(bytes), sizeof(bytes));
 }
 
 

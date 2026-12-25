@@ -232,3 +232,9 @@
 `<uvpp/transport/transport.h>` 是具体类型头；`<uvpp/p2p.h>` 与 `<uvpp/p2p/p2p.h>` 同理。
 `<uvpp/uvpp.h>` 现在只包含这十个模块伞头与 `<uvpp/version.h>`。
 `scripts/ci/check_layers.py` 允许根目录存在上述伞头，并继续检查跨模块依赖方向。
+
+## v5.2.0 新增公共头
+
+| 头文件 | 说明 |
+| --- | --- |
+| `<uvpp/core/util/codec.h>` | 统一二进制编解码工具 `uvpp::util::codec`（经 `<uvpp/core.h>` 收录；内部细节头在 `include/uvpp/core/detail/codec/`，非独立 API 承诺） |

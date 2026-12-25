@@ -4,7 +4,7 @@
 
 #include <uvpp/transport/kcp_v2.h>
 
-#include <uvpp/core/detail/endian.h>
+#include <uvpp/core/util/codec.h>
 #include <uvpp/core/error.h>
 #include <uvpp/platform/random.h>
 
@@ -22,8 +22,8 @@ constexpr std::uint8_t kFamilyNone = 0;
 constexpr std::uint8_t kFamilyIpv4 = 4;
 constexpr std::uint8_t kFamilyIpv6 = 6;
 
-std::uint64_t LoadLe64(const std::uint8_t* p) { return uvpp_load_le64(p); }
-void StoreLe64(std::uint8_t* p, std::uint64_t v) { uvpp_store_le64(p, v); }
+std::uint64_t LoadLe64(const std::uint8_t* p) { return util::codec::load_u64_le(p); }
+void StoreLe64(std::uint8_t* p, std::uint64_t v) { util::codec::store_u64_le(p, v); }
 
 void AppendEndpoint(std::string* out, const Endpoint& endpoint) {
   const sockaddr* sa = endpoint.raw();
@@ -34,7 +34,7 @@ void AppendEndpoint(std::string* out, const Endpoint& endpoint) {
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(&in->sin_addr);
     out->append(reinterpret_cast<const char*>(bytes), 4);
     std::uint8_t port[2];
-    uvpp_store_le16(port, endpoint.port());
+    util::codec::store_u16_le(port, endpoint.port());
     out->append(reinterpret_cast<const char*>(port), 2);
     return;
   }
@@ -43,7 +43,7 @@ void AppendEndpoint(std::string* out, const Endpoint& endpoint) {
     const auto* in6 = reinterpret_cast<const sockaddr_in6*>(sa);
     out->append(reinterpret_cast<const char*>(in6->sin6_addr.s6_addr), 16);
     std::uint8_t port[2];
-    uvpp_store_le16(port, endpoint.port());
+    util::codec::store_u16_le(port, endpoint.port());
     out->append(reinterpret_cast<const char*>(port), 2);
     return;
   }
@@ -56,12 +56,12 @@ bool EndpointIsValidForAad(const Endpoint& endpoint) {
 
 void AppendLe16(std::string* out, std::uint16_t value) {
   std::uint8_t bytes[2];
-  uvpp_store_le16(bytes, value);
+  util::codec::store_u16_le(bytes, value);
   out->append(reinterpret_cast<const char*>(bytes), 2);
 }
 void AppendLe32(std::string* out, std::uint32_t value) {
   std::uint8_t bytes[4];
-  uvpp_store_le32(bytes, value);
+  util::codec::store_u32_le(bytes, value);
   out->append(reinterpret_cast<const char*>(bytes), 4);
 }
 
@@ -82,11 +82,11 @@ void EncodeKcpV2Header(const KcpV2Header& header, std::uint8_t* out29) noexcept 
   out29[8] = header.ctrl;
   out29[9] = header.cmd;
   out29[10] = header.frg;
-  uvpp_store_le16(out29 + 11, header.wnd);
-  uvpp_store_le32(out29 + 13, header.ts);
-  uvpp_store_le32(out29 + 17, header.sn);
-  uvpp_store_le32(out29 + 21, header.una);
-  uvpp_store_le32(out29 + 25, header.len);
+  util::codec::store_u16_le(out29 + 11, header.wnd);
+  util::codec::store_u32_le(out29 + 13, header.ts);
+  util::codec::store_u32_le(out29 + 17, header.sn);
+  util::codec::store_u32_le(out29 + 21, header.una);
+  util::codec::store_u32_le(out29 + 25, header.len);
 }
 
 bool DecodeKcpV2Header(std::span<const std::uint8_t> in, KcpV2Header* out) noexcept {
@@ -96,11 +96,11 @@ bool DecodeKcpV2Header(std::span<const std::uint8_t> in, KcpV2Header* out) noexc
   out->ctrl = p[8];
   out->cmd = p[9];
   out->frg = p[10];
-  out->wnd = uvpp_load_le16(p + 11);
-  out->ts = uvpp_load_le32(p + 13);
-  out->sn = uvpp_load_le32(p + 17);
-  out->una = uvpp_load_le32(p + 21);
-  out->len = uvpp_load_le32(p + 25);
+  out->wnd = util::codec::load_u16_le(p + 11);
+  out->ts = util::codec::load_u32_le(p + 13);
+  out->sn = util::codec::load_u32_le(p + 17);
+  out->una = util::codec::load_u32_le(p + 21);
+  out->len = util::codec::load_u32_le(p + 25);
   return true;
 }
 
@@ -379,7 +379,7 @@ Result<std::string> EncodeKcpV2Control(const KcpV2ControlMessage& message) {
   std::memcpy(p, kKcpV2ControlMagic, sizeof(kKcpV2ControlMagic));
   p[4] = kKcpV2ControlVersion;
   p[5] = message.cmd;
-  uvpp_store_le16(p + 6, static_cast<std::uint16_t>(payload.size()));
+  util::codec::store_u16_le(p + 6, static_cast<std::uint16_t>(payload.size()));
   if (!payload.empty()) {
     std::memcpy(out.data() + kKcpV2ControlHeaderSize, payload.data(), payload.size());
   }
@@ -392,7 +392,7 @@ Result<KcpV2ControlMessage> DecodeKcpV2Control(std::span<const std::uint8_t> fra
   }
   const std::uint8_t* p = frame.data();
   if (p[4] != kKcpV2ControlVersion) return Error(UV_EPROTO);
-  const std::uint16_t len = uvpp_load_le16(p + 6);
+  const std::uint16_t len = util::codec::load_u16_le(p + 6);
   if (len > kKcpV2ControlMaxPayload || frame.size() != kKcpV2ControlHeaderSize + len) {
     return Error(UV_EPROTO);
   }
@@ -402,9 +402,9 @@ Result<KcpV2ControlMessage> DecodeKcpV2Control(std::span<const std::uint8_t> fra
 
   if (message.cmd == kKcpV2CmdPing || message.cmd == kKcpV2CmdPong) {
     if (payload.size() < 14) return Error(UV_EPROTO);
-    message.half_conv = uvpp_load_le32(payload.data());
+    message.half_conv = util::codec::load_u32_le(payload.data());
     message.nonce = LoadLe64(payload.data() + 4);
-    const std::uint16_t key_len = uvpp_load_le16(payload.data() + 12);
+    const std::uint16_t key_len = util::codec::load_u16_le(payload.data() + 12);
     if (payload.size() != static_cast<std::size_t>(14) + key_len) return Error(UV_EPROTO);
     message.public_key.assign(reinterpret_cast<const char*>(payload.data() + 14), key_len);
     return message;

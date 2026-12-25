@@ -3,7 +3,7 @@
 
 #include <uvpp/p2p/p2p_kcp.h>
 #include <uvpp/core/clock.h>
-#include <uvpp/core/detail/endian.h>
+#include <uvpp/core/util/codec.h>
 #include <uvpp/platform/random.h>
 #include <uvpp/p2p/p2p_wire.h>
 #include <uvpp/core/timer.h>
@@ -35,44 +35,32 @@ constexpr std::size_t kFecDeliveredWindow = 128;
 constexpr std::uint32_t kFecMaxGroupAge = 64;
 constexpr char kFecAadDomain[] = "uvpp-kcp-fec-aad-v1";
 
-std::uint32_t LoadLe32(std::span<const std::uint8_t> bytes) noexcept {
-  return static_cast<std::uint32_t>(bytes[0]) |
-         (static_cast<std::uint32_t>(bytes[1]) << 8) |
-         (static_cast<std::uint32_t>(bytes[2]) << 16) |
-         (static_cast<std::uint32_t>(bytes[3]) << 24);
-}
 bool IsFecBody(std::span<const std::uint8_t> body) noexcept {
   return body.size() >= kFecHeaderBytes && body[8] == 'U' && body[9] == 'F' &&
          body[10] == 'E' && body[11] == 'C';
 }
 #if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
 std::uint16_t LoadLe16(const std::uint8_t* p) noexcept {
-  return static_cast<std::uint16_t>(p[0]) | (static_cast<std::uint16_t>(p[1]) << 8);
+  return util::codec::load_u16_le(p);
 }
 std::uint32_t LoadLe32(const std::uint8_t* p) noexcept {
-  return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
-         (static_cast<std::uint32_t>(p[2]) << 16) |
-         (static_cast<std::uint32_t>(p[3]) << 24);
+  return util::codec::load_u32_le(p);
 }
 void StoreLe16(std::uint8_t* p, std::uint16_t v) noexcept {
-  p[0] = static_cast<std::uint8_t>(v & 0xFF);
-  p[1] = static_cast<std::uint8_t>((v >> 8) & 0xFF);
+  util::codec::store_u16_le(p, v);
 }
 void StoreLe32(std::uint8_t* p, std::uint32_t v) noexcept {
-  p[0] = static_cast<std::uint8_t>(v & 0xFF);
-  p[1] = static_cast<std::uint8_t>((v >> 8) & 0xFF);
-  p[2] = static_cast<std::uint8_t>((v >> 16) & 0xFF);
-  p[3] = static_cast<std::uint8_t>((v >> 24) & 0xFF);
+  util::codec::store_u32_le(p, v);
 }
 void AppendLe16(std::string* out, std::uint16_t v) {
-  out->push_back(static_cast<char>(v & 0xFF));
-  out->push_back(static_cast<char>((v >> 8) & 0xFF));
+  std::uint8_t bytes[2];
+  util::codec::store_u16_le(bytes, v);
+  out->append(reinterpret_cast<const char*>(bytes), sizeof(bytes));
 }
 void AppendLe32(std::string* out, std::uint32_t v) {
-  out->push_back(static_cast<char>(v & 0xFF));
-  out->push_back(static_cast<char>((v >> 8) & 0xFF));
-  out->push_back(static_cast<char>((v >> 16) & 0xFF));
-  out->push_back(static_cast<char>((v >> 24) & 0xFF));
+  std::uint8_t bytes[4];
+  util::codec::store_u32_le(bytes, v);
+  out->append(reinterpret_cast<const char*>(bytes), sizeof(bytes));
 }
 #endif  // UVPP_HAS_KCP_FEC
 
@@ -158,7 +146,7 @@ Result<ParsedFecHeader> ParseFecHeader(std::span<const std::uint8_t> body) {
   const std::uint16_t reserved = LoadLe16(p + 14);
   if (version != 1 || flags != 0 || reserved != 0) return Error(UV_EPROTO);
   ParsedFecHeader h;
-  h.conv = uvpp_load_le64(p);
+  h.conv = util::codec::load_u64_le(p);
   h.group_id = LoadLe32(p + 16);
   h.shard_index = LoadLe16(p + 20);
   h.data_shards = LoadLe16(p + 22);
@@ -778,7 +766,7 @@ void P2pKcpHub::Feed(const Endpoint& from, std::span<const std::uint8_t> packet)
     ++stats_.malformed;
     return;
   }
-  const std::uint64_t conv = uvpp_load_le64(datagram.data());
+  const std::uint64_t conv = util::codec::load_u64_le(datagram.data());
   auto it = sessions_.find(conv);
   if (it == sessions_.end()) {
     ++stats_.unknown_conv;

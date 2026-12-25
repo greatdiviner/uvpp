@@ -4,6 +4,8 @@
 
 #include "uvpp/core/codec.h"
 
+#include <uvpp/core/util/codec.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -17,36 +19,22 @@ namespace uvpp {
 namespace codec {
 
 void AppendVarint(std::string& out, std::uint64_t value) {
-  while (value >= 0x80) {
-    out.push_back(static_cast<char>((value & 0x7f) | 0x80));
-    value >>= 7;
-  }
-  out.push_back(static_cast<char>(value));
+  util::codec::AppendVarint(&out, value);
 }
 
 std::size_t VarintSize(std::uint64_t value) noexcept {
-  std::size_t size = 1;
-  while (value >= 0x80) {
-    value >>= 7;
-    ++size;
-  }
-  return size;
+  return util::codec::VarintSize(value);
 }
 
 Result<std::uint64_t> DecodeVarint(std::string_view in, std::size_t* consumed) {
-  std::uint64_t value = 0;
-  unsigned shift = 0;
-  for (std::size_t i = 0; i < in.size(); ++i) {
-    const auto byte = static_cast<unsigned char>(in[i]);
-    value |= static_cast<std::uint64_t>(byte & 0x7f) << shift;
-    if ((byte & 0x80) == 0) {
-      if (consumed != nullptr) *consumed = i + 1;
-      return value;
-    }
-    shift += 7;
-    if (shift >= 64) break;  // 10th byte with the continuation bit still set
-  }
-  return Error(UV_EINVAL);
+  // Keep the historical framing helper lenient about overlong encodings and
+  // report all malformed/truncated input as UV_EINVAL.  New code should use
+  // uvpp::util::codec::reader / DecodeVarint (strict by default).
+  auto result = util::codec::DecodeVarint(
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(in.data()), in.size()),
+      consumed, /*strict=*/false);
+  if (!result) return Error(UV_EINVAL);
+  return result;
 }
 
 }  // namespace codec
