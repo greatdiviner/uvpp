@@ -1,3 +1,39 @@
+## 4.16.0
+
+### KCP v2（CONV64 v1.0）协议核心：64 位 conv / 29B 统一头 / 协商与认证迁移（v4.16）
+
+- 新增 `include/uvpp/kcp_v2.h`、`src/kcp_v2.cc`（`UVPP_HAS_KCP_CONV_MIGRATION` 开启时编译，
+  默认 ON），按 `docs/PLAN-CONV64.md` v1.0 实现 v2 协议核心，与 v1 通过独立 socket/端口
+  灰度共存（不读包头猜版本，不混跑）：
+  - **29 字节统一数据头**：`conv64(8) | ctrl(1, bit5..4 keyphase) | cmd | frg | wnd | ts |
+    sn | una | len`，小端；明文 = 29B 头 + 载荷；密文 = 29B 头 + AEAD 载荷 + 16B tag，
+    `len` 不含 tag；AAD 固定为 `29B 线头 || 规范 src endpoint || dst endpoint`；保留 ctrl 位
+    非 0 按 malformed 拒绝；删除 4 字节 session tag。
+  - **conv64 分配器**：`KcpV2HalfAllocator` / `KcpV2ConvSpace`，每节点 high/low 两套
+    32 位半位分配器，`seed` 来自 `RandomBytes`（libuv `uv_random`）一次，分配自增并查全局
+    活跃集合，命中碰撞继续自增并计 `dup_on_alloc`，`used >= 2^32` 触发 reseed，CSPRNG 失败
+    fail closed（不降级 time/rand/PID）；支持测试注入种子/容量边界；release 幂等。
+  - **控制帧与协商**：`UVK2` 固定头控制帧，PING 0xC1 / PONG 0xC2 / CONFIRM 0xC3 /
+    PATH_CHALLENGE 0xC4 / PATH_RESPONSE 0xC5；`KcpV2Negotiator` 实现 `(conv_hi,nonce)`
+    10s 幂等映射、单源 PING 5s 限速、全局 4096 有界队列、半开 10s 超时释放 low 半位、
+    失败静默丢弃不回复；`MarkEstablished` 移交已建立会话。
+  - **路径验证与认证优先 demux**：`KcpV2PathValidator` 实现每会话 ≤4 候选、每路径 5s
+    至多一次挑战/1s 超时/3 次重试/30s 老化、未验证路径发送 ≤3×已收字节防放大；
+    `KcpV2Demux` 严格按“长度 → 控制/数据分类 → conv 查表 → 密文 AEAD 验证 → 路径观察 →
+    输入回调”顺序处理，认证失败不触碰路径/序列/RTT/KCP 状态；明文默认拒绝新地址迁移，仅
+    `plain_auto_migrate` 显式开启后接受；支持 PATH_CHALLENGE 回显 PATH_RESPONSE 与按源
+    认证失败计数；聚合共享分配器/协商器指标到 `KcpV2Stats`。
+- 测试：新增 `tests/test_kcp_v2.cc` 12 项（头布局/保留位、明文/密文帧/AAD/tag/密钥相、
+  控制帧畸形、分配器 fail closed/自增/碰撞/reseed 边界/8 线程 120 万活跃无重复、high/low
+  独立集合、PING 幂等与限速/队列上限/半开超时、路径验证限速/超时/伪造/放大/淘汰/老化、
+  demux 认证先于状态/路径切换/新路径挑战、明文迁移策略、未知 conv/控制帧分类）。
+  CMake 版本升至 `4.16.0`。默认构型全量 `build/uvpp_tests` **865 tests, 0 failed**；
+  ASan/UBSan 下的 `kcp_v2` 12 项通过；Windows x86_64 / Linux aarch64 / Android aarch64 /
+  macOS arm64 的 `src/kcp_v2.cc` 与 `tests/test_kcp_v2.cc` 交叉编译通过（iOS 需 Xcode SDK/CI）。
+  新增 `docs/DESIGN_KCP_V2.md`（帧图/时序/状态/计数器/边界），`docs/PLAN-CONV64.md` 与
+  README 标记 v4.16 首波范围：v2 协议核心落库，vendored ikcp 29B 内核替换与 KcpStream/
+  KcpListener/P2P v2 端口接线留待后续波次。
+
 ## 4.15.0
 
 ### Go 协程基础设施波次 G3：调度公平性约定 / 观测指标 / Cookbook（v4.15）

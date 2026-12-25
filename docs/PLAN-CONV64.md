@@ -1,5 +1,8 @@
 # PLAN-CONV64：KCP 会话标识扩展到 64 位并移除 tag 字段
 
+> 实施状态（v4.16.0 首波）：v2 协议核心已落地到 `include/uvpp/kcp_v2.h` / `src/kcp_v2.cc`，实现 29B 统一头、明文/密文帧与 AAD、CSPRNG high/low 半位分配器、PING/PONG 幂等协商/限速/半开超时、路径挑战验证与认证优先 demux；测试 `tests/test_kcp_v2.cc` 12 项。按 §1.4 的独立 socket 灰度约束，v1 的 `ikcp` 24B 头与 `KcpStream`/P2P 接入本波不动；vendored ikcp 的 29B/conv64 内核替换与 `KcpStream`/`KcpListener` v2 端口接线留待后续波次。详见 `docs/DESIGN_KCP_V2.md`。
+
+
 实现规范。目标读者：实现 Agent / 编码人员。版本：v1.0 适用：uvpp 传输层 KCP 通道（v2 帧）本文所有"必须/禁止"均为硬约束，不可按实现习惯调整。
 
 ## 0. 决策摘要（先读这一节）

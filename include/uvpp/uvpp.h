@@ -53,6 +53,7 @@
 #include <uvpp/kcp_stream.h>
 #include <uvpp/kcp_conv.h>
 #include <uvpp/kcp_migration.h>
+#include <uvpp/kcp_v2.h>
 #include <uvpp/phases.h>
 #include <uvpp/pipe.h>
 #include <uvpp/poll.h>

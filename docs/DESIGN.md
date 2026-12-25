@@ -5154,6 +5154,35 @@ Linux x86_64·aarch64 / Android aarch64 / macOS arm64（iOS 需 Xcode SDK/CI）�
 关闭广播、ErrGroup 兄弟 `UV_ECANCELED`，以及带挂起 Channel/Select 的 loop 拆除无泄漏。
 `docs/PLAN-GO-COROUTINE-PARITY.md` G3 标记完成；默认构型 853/853 全绿。
 
+### 17.88 KCP v2（CONV64 v1.0）协议核心与认证优先迁移（v4.16）
+
+v2 的目标是把 KCP 会话标识从 32 位扩展到 64 位并删除 4 字节 session tag：高 32 位由
+PING 发起方分配、低 32 位由 PONG 响应方分配，节点各维护 high/low 两套全局活跃集合。
+`KcpV2HalfAllocator` 启动时用 `uvpp::RandomBytes()`（libuv `uv_random`，OS CSPRNG）取
+32 位 seed，`next=seed/used=0`；每次分配 `next+=1`，活跃集合命中则 `dup_on_alloc` 并继续
+自增，`used>=2^32` 时重新取 seed，CSPRNG 失败返回错误且不产出候选值（fail closed，无
+time/rand/PID 降级）。`KcpV2ConvSpace` 把 high/low 两个分配器组合成节点级 conv 空间，
+release 幂等并允许半位在会话销毁/半开超时后回收。
+
+线格式采用 29 字节小端统一头（`conv64|ctrl|cmd|frg|wnd|ts|sn|una|len`），`ctrl` bit5..4 为
+keyphase，其余保留位发送为 0、接收非 0 判 malformed。明文帧是 `header||payload`；密文帧是
+`header||AEAD(payload, nonce=sn, AAD=header||src||dst)||tag16`，`len` 只记明文长度。这样密文
+认证失败时无需触碰 sn 窗口/RTT/路径状态，`KcpV2Demux` 严格把 AEAD 验证放在任何状态更新和
+输入回调之前，按源记录 `AuthFailureCount(src)`。控制帧独立于 29B 头：`"UVK2"|ver|cmd|len|payload`，
+PING/PONG 携带 half_conv、nonce、公钥；CONFIRM 携带 conv64 与首包数据；PATH_CHALLENGE/
+RESPONSE 携带 conv64 与随机 nonce。`KcpV2Negotiator` 实现 `(conv_hi,nonce)->conv_lo` 10s
+幂等缓存、单源 PING 5s 限速、4096 全局 pending 上限、10s 半开超时释放 low 半位，拒绝路径
+一律静默丢弃。`KcpV2PathValidator` 实现候选 ≤4、每路径 5s 一次挑战、1s 超时/3 次重试、
+30s 老化、挑战发送字节 ≤3×已收字节的防放大门槛，只有匹配随机 nonce 的 PATH_RESPONSE 才
+切换 `current_path`；明文默认拒绝新地址，`plain_auto_migrate` 仅作内网白名单显式开启。
+
+v1 与 v2 按规范独立 socket/端口灰度共存，本波不修改 vendored `ikcp` 的 24B 头与既有
+`KcpStream`/`KcpListener`/P2P 接线，因此全量 865 项回归保持通过；v2 的 ikcp 29B 内核替换与
+真实数据面适配留待后续波次。新增 `docs/DESIGN_KCP_V2.md`、`tests/test_kcp_v2.cc` 12 项
+（含 8 线程 120 万活跃无重复、reseed 边界、幂等/限速/半开超时、认证先于状态、路径验证与
+防放大、明文策略），ASan/UBSan 通过；Windows x86_64 / Linux aarch64 / Android aarch64 /
+macOS arm64 交叉编译通过。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
