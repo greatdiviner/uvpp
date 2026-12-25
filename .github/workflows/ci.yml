@@ -193,6 +193,26 @@ jobs:
       - name: Run the consumer
         run: LD_LIBRARY_PATH="${PWD}/stage/lib" ./build/consumer/uvpp_package_consumer
 
+  linux-aarch64:
+    name: linux-aarch64-cross
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install aarch64 cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+      - name: Configure (aarch64 toolchain)
+        run: >
+          cmake -S . -B build/linux-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/linux-aarch64.cmake
+          -DUVPP_BUILD_TESTS=OFF -DUVPP_BUILD_EXAMPLES=OFF
+      - name: Build
+        run: cmake --build build/linux-arm64 --parallel --target uvpp
+      - name: Show produced libraries
+        run: file build/linux-arm64/libuvpp* || find build/linux-arm64 -name "libuvpp*" -o -name "*.a" | head -n 20
+
   android:
     name: android-aarch64
     runs-on: ubuntu-latest

@@ -227,6 +227,7 @@ class UVPP_API P2pModeCoordinator final {
   P2pDataMode pending_mode() const noexcept { return pending_mode_; }
   bool switch_pending() const noexcept { return pending_mode_ != P2pDataMode::kNone; }
   bool ack_received() const noexcept { return ack_received_; }
+  void SetObserver(P2pEventCallback observer) { observer_ = std::move(observer); }
   std::uint64_t epoch() const noexcept { return epoch_; }
   std::uint64_t rollback_count() const noexcept { return rollback_count_; }
   const P2pAdaptiveModeController& controller() const noexcept { return controller_; }
@@ -244,6 +245,7 @@ class UVPP_API P2pModeCoordinator final {
   std::uint64_t last_epoch_ = 0;
   std::uint64_t last_switch_ms_ = 0;
   std::uint64_t rollback_count_ = 0;
+  P2pEventCallback observer_;
   P2pAdaptiveModeController controller_;
 };
 
@@ -293,6 +295,7 @@ struct UVPP_API P2pKcpDataOptions {
   P2pKcpOptions kcp{};
   P2pSecurityMode security = P2pSecurityMode::kAead;
   P2pLinkMetrics initial_metrics{};
+  P2pEventCallback observer;
 };
 
 class UVPP_API P2pKcpDataTransport final : public P2pDataTransport,
@@ -303,7 +306,7 @@ class UVPP_API P2pKcpDataTransport final : public P2pDataTransport,
   static Result<std::shared_ptr<P2pKcpDataTransport>> Wrap(
       std::shared_ptr<P2pKcpHub> hub, std::shared_ptr<P2pKcpTransport> transport,
       P2pSecurityMode security = P2pSecurityMode::kAead,
-      P2pLinkMetrics initial_metrics = {});
+      P2pLinkMetrics initial_metrics = {}, P2pEventCallback observer = {});
 
   ~P2pKcpDataTransport() override = default;
 
@@ -324,11 +327,13 @@ class UVPP_API P2pKcpDataTransport final : public P2pDataTransport,
 
  private:
   P2pKcpDataTransport(std::shared_ptr<P2pKcpHub> hub, std::shared_ptr<P2pKcpTransport> kcp,
-                      P2pSecurityMode security, P2pLinkMetrics metrics)
+                      P2pSecurityMode security, P2pLinkMetrics metrics,
+                      P2pEventCallback observer)
       : hub_(std::move(hub)),
         kcp_(std::move(kcp)),
         security_(security),
-        metrics_(metrics) {}
+        metrics_(metrics),
+        observer_(std::move(observer)) {}
 
   std::shared_ptr<P2pKcpHub> hub_;
   std::shared_ptr<P2pKcpTransport> kcp_;
@@ -336,6 +341,7 @@ class UVPP_API P2pKcpDataTransport final : public P2pDataTransport,
   P2pLinkMetrics metrics_{};
   mutable std::uint64_t migration_seen_ = 0;
   std::uint64_t rollback_seen_ = 0;
+  P2pEventCallback observer_;
 };
 
 #endif  // P2P_UDP && KCP && KCP_CONV_MIGRATION
@@ -362,6 +368,7 @@ struct UVPP_API P2pQuicTransportOptions {
   std::uint16_t flags = 0;
   std::string alpn = "uvpp";
   P2pQuicIds ids{};  ///< empty fields are filled with CSPRNG bytes at Create
+  P2pEventCallback observer;
 };
 
 using P2pQuicSendFn = std::function<int(const Endpoint&, std::span<const std::uint8_t>)>;
@@ -464,6 +471,7 @@ class UVPP_API P2pQuicDataTransport final : public P2pDataTransport,
   std::uint64_t migrations_ = 0;
   std::uint64_t rollbacks_ = 0;
   std::uint64_t dropped_wrong_session_ = 0;
+  P2pEventCallback observer_;
 };
 
 #endif  // UVPP_HAS_P2P_UDP

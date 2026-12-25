@@ -8,7 +8,7 @@
 #   windows-msvc   Windows x64 (MSVC, Visual Studio 17 2022)
 #   linux-x64      Linux x86_64 (Ninja, gcc/clang)
 #   macos-arm64    macOS arm64 (Ninja, Xcode Command Line Tools)
-#   android-arm64  Android arm64-v8a (NDK, API 29+)
+#   android-arm64  Android arm64-v8a (NDK, API 30+)
 #   ios-arm64      iOS arm64 (Xcode, deployment target 14.0+)
 #
 # 参数：

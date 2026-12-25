@@ -4900,6 +4900,34 @@ proto 字段号且旧版本对未知 kind fail closed。`P2pModeCoordinator` 仅
 能力交集 TCP 位 + 密文安全模式；失败/超时返回 `kFailed` 由调用方进入打洞流程；TCP 不参与打洞后
 三模式回落。`DialP2pTlsTcp` 将现有 `Dialer` + `TlsContext` 封装成可注入拨号器。
 
+## 17.82 信令 Protobuf 通道收口、P2P 可观测性与集成示例（v4.10.0）
+
+**问题**：v4.09 已能协商并切换 QUIC/KCP/KCP+FEC，但信令还只有分片编码器/重组器，没有可用的流式
+收发会话、错误回执与保活映射；打洞/探测/协商/切换/迁移事件也尚未进入统一的 `ScenarioMetrics` 视图。
+
+**信令通道 (`p2p_signaling_wire.h/.cc`)**：`P2pSignalingChannel` 绑定一条已由 QUIC-TLS/TCP-TLS 竞速
+胜出的 `Stream`。发送侧将逻辑 `SignalingMessage` 经 `SignalingEnvelope` 自动分片为整包 ≤4096B 的 UVNP v2
+数据包（20B 头 + Protobuf，body ≤4076B），同一协程 `Mutex` 串行写；接收侧在字节流上按 20B 头定界
+（magic/version/type区间/Protobuf flag/session/长度全部校验，头字段按线上小端），再交给有界
+`P2pSignalingReassembler`（≤1MiB、≤256 片、≤64 pending）重组。遇到 `kKeepalive` Ping 时自动回 Pong 并
+喂 `SignalingKeepalive::Touch`，Pong 喂 `OnPong` 后跳过，不向业务层交付；Ping 周期由 `RunKeepalive` 驱动。
+`SendError` 构造 `kError` 回执：固定 12B `"UVSE"` 头（version/reason/error_code/reserved=0）+ ≤512B detail；
+`kKeepalive` 固定 16B `"UVKA"`（version/kind/seq/nonce），全部未知/越界/截断 fail closed。
+
+**统一可观测性**：`p2p_metrics.h` 定义低基数事件枚举（STUN 结果、Binder 收发、Punch 结果、Probe 发送/接收/
+超时/失败/PMTU 回退、协商阶段与选型模式、模式切换请求/接受/拒绝/回滚、迁移成功/失败/回滚、端口轮换、
+UDP 丢弃原因、信令错误、保活结果）与 `P2pEventCallback`；`MakeP2pScenarioMetricsCallback` 将事件折叠到
+`ScenarioMetrics` 的固定 `ConnectionTag` 桶，不接收 IP/peer_id/tenant 等高基数字段。`ScenarioMetrics`
+新增对应 `ScenarioTagSnapshot` 字段（模式 5 桶、协商阶段 9 桶、UDP 丢弃 9 桶）、`RecordP2p*` API 及
+`OnCounter/OnHistogram` 固定名称映射；`P2pModeCoordinator` 仅在 `ConfirmActive` 记一次 accepted，回滚只计
+rollback，避免同一事件在请求/ACK/确认三处重复计数。
+
+**示例**：`examples/p2p_negotiate.cc` 用注入的本地拨号器复现信令 Happy Eyeballs 竞速（QUIC-TLS 胜出、
+TCP-TLS 败者取消），随后走通通道分片/错误/保活、本地 RFC5780 STUN 绑定、单 UDP 主 socket Binder+签名
+Probe/PathSet、能力交集/确定性选型/状态机 transcript、三模式滞回与协调切换，最后打印 `ScenarioMetrics`
+固定字段。`deploy_scenarios` 在原有三场景上追加打洞协商事件路径与面板输出。测试 `tests/test_p2p_v410.cc`
+覆盖载荷 fail-closed、通道交互、指标桥接、2000 次畸形报文 fuzz 与 2000 次协商/取消/超时/端口轮换泄漏预算。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

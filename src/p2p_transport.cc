@@ -22,6 +22,17 @@
 namespace uvpp {
 namespace p2p {
 namespace {
+void EmitTransportEvent(const P2pEventCallback& callback, P2pObservedEventType type,
+                        bool success, std::uint32_t value = 0, std::uint32_t target = 0) {
+  if (!callback) return;
+  P2pObservedEvent event;
+  event.type = type;
+  event.success = success;
+  event.value = value;
+  event.target = target;
+  EmitP2pEvent(callback, event);
+}
+
 
 std::uint8_t ModeBit(P2pDataMode mode) noexcept { return P2pDataModeBit(mode); }
 
@@ -363,6 +374,8 @@ Result<P2pModeSwitchMessage> P2pModeCoordinator::BeginSwitch(P2pDataMode target_
   msg.target_mode = target_mode;
   msg.reason = reason;
   msg.epoch = pending_epoch_;
+  EmitTransportEvent(observer_, P2pObservedEventType::kModeSwitchRequest, true,
+                     static_cast<std::uint32_t>(target_mode), reason);
   return msg;
 }
 
@@ -377,6 +390,8 @@ P2pModeSwitchMessage P2pModeCoordinator::HandleRequest(const P2pModeSwitchMessag
   auto reject = [&](int code) {
     ack.error_code = code;
     ack.accepted = false;
+    EmitTransportEvent(observer_, P2pObservedEventType::kModeSwitch, false,
+                       static_cast<std::uint32_t>(request.target_mode), 0);
     return ack;
   };
   if (role_ != P2pModeCoordinatorRole::kAnswerer) return reject(UV_EACCES);
@@ -426,6 +441,8 @@ Result<void> P2pModeCoordinator::HandleAck(const P2pModeSwitchMessage& ack,
     pending_mode_ = P2pDataMode::kNone;
     pending_epoch_ = 0;
     ack_received_ = false;
+    EmitTransportEvent(observer_, P2pObservedEventType::kModeSwitch, false,
+                       static_cast<std::uint32_t>(ack.target_mode), 0);
     return Error(code);
   }
   ack_received_ = true;
@@ -443,6 +460,8 @@ Result<void> P2pModeCoordinator::ConfirmActive(std::uint64_t now_ms) noexcept {
   ack_received_ = false;
   last_switch_ms_ = now_ms;
   controller_.ApplyMode(active_mode_, now_ms);
+  EmitTransportEvent(observer_, P2pObservedEventType::kModeSwitch, true,
+                     static_cast<std::uint32_t>(active_mode_), 0);
   return Result<void>{};
 }
 
@@ -461,7 +480,11 @@ void P2pModeCoordinator::Rollback(std::uint64_t now_ms) noexcept {
     controller_.RollbackMode(active_mode_, now_ms);
     did_rollback = true;
   }
-  if (did_rollback) ++rollback_count_;
+  if (did_rollback) {
+    ++rollback_count_;
+    EmitTransportEvent(observer_, P2pObservedEventType::kModeSwitchRollback, false,
+                       static_cast<std::uint32_t>(active_mode_), 0);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -489,19 +512,19 @@ Result<std::shared_ptr<P2pKcpDataTransport>> P2pKcpDataTransport::Open(
   auto opened = hub->Open(std::move(options.kcp));
   if (!opened) return Error(opened.error());
   return Wrap(std::move(hub), std::move(opened.value()), options.security,
-              options.initial_metrics);
+              options.initial_metrics, std::move(options.observer));
 }
 
 Result<std::shared_ptr<P2pKcpDataTransport>> P2pKcpDataTransport::Wrap(
     std::shared_ptr<P2pKcpHub> hub, std::shared_ptr<P2pKcpTransport> transport,
-    P2pSecurityMode security, P2pLinkMetrics initial_metrics) {
+    P2pSecurityMode security, P2pLinkMetrics initial_metrics, P2pEventCallback observer) {
   if (!hub || !transport) return Error(UV_EINVAL);
   if (security != P2pSecurityMode::kAead && security != P2pSecurityMode::kPlainTag) {
     return Error(UV_EACCES);
   }
   return std::shared_ptr<P2pKcpDataTransport>(
       new P2pKcpDataTransport(std::move(hub), std::move(transport), security,
-                              initial_metrics));
+                              initial_metrics, std::move(observer)));
 }
 
 Loop* P2pKcpDataTransport::loop() const noexcept { return kcp_->stream()->loop(); }
@@ -540,6 +563,8 @@ void P2pKcpDataTransport::SetLinkMetrics(const P2pLinkMetrics& metrics) noexcept
 Task<Result<void>> P2pKcpDataTransport::Migrate(const Endpoint& new_peer, CancelToken token) {
   (void)new_peer;
   (void)token;
+  EmitTransportEvent(observer_, P2pObservedEventType::kMigrateResult, false,
+                     static_cast<std::uint32_t>(mode()), 0);
   co_return Error(UV_ENOTSUP);
 }
 
@@ -600,8 +625,10 @@ Result<std::shared_ptr<P2pQuicDataTransport>> P2pQuicDataTransport::Create(
   }
   if (options.alpn.empty() || options.alpn.size() > 255) return Error(UV_EINVAL);
 
+  auto observer = options.observer;
   auto self = std::shared_ptr<P2pQuicDataTransport>(
       new P2pQuicDataTransport(loop, std::move(socket), std::move(options), std::move(backend)));
+  self->observer_ = std::move(observer);
 
   P2pQuicBackendContext ctx;
   ctx.session_id = self->options_.session_id;
@@ -734,11 +761,15 @@ Task<Result<void>> P2pQuicDataTransport::Migrate(const Endpoint& new_peer, Cance
   if (!res) {
     backend_->Rollback();
     ++rollbacks_;
+    EmitTransportEvent(observer_, P2pObservedEventType::kMigrateResult, false,
+                       static_cast<std::uint32_t>(P2pDataMode::kQuicCipher), 1);
     co_return Error(res.error());
   }
   const Endpoint actual = backend_->peer_endpoint();
   options_.peer = actual.valid() ? actual : new_peer;
   ++migrations_;
+  EmitTransportEvent(observer_, P2pObservedEventType::kMigrateResult, true,
+                     static_cast<std::uint32_t>(P2pDataMode::kQuicCipher), 0);
   co_return Result<void>{};
 }
 

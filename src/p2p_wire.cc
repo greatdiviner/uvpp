@@ -87,7 +87,7 @@ std::size_t MaxBodyForType(std::uint8_t type) noexcept {
       return kUvnpMaxDatagramBytes - kUvnpHeaderBytes;
     case UvnpMsgType::kSignalingFirst:
     case UvnpMsgType::kSignalingLast:
-      return kUvnpMaxSignalingBytes;
+      return kUvnpMaxSignalingBytes - kUvnpHeaderBytes;
     default:
       return 0;
   }

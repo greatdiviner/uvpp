@@ -101,6 +101,118 @@ void DecNonNegative(std::atomic<std::int64_t>& value, std::uint64_t count) noexc
   }
 }
 
+void AddDouble(std::atomic<double>& value, double delta) noexcept {
+  if (!std::isfinite(delta) || delta <= 0.0) return;
+  double current = value.load(std::memory_order_relaxed);
+  for (;;) {
+    const double next = current + delta;
+    if (value.compare_exchange_weak(current, next, std::memory_order_relaxed)) return;
+  }
+}
+
+std::uint32_t ParseUIntLabel(std::string_view labels, std::string_view key,
+                             std::uint32_t fallback = 0) noexcept {
+  const std::string_view value = FindLabel(labels, key);
+  if (value.empty()) return fallback;
+  std::uint32_t out = 0;
+  for (char ch : value) {
+    if (ch < '0' || ch > '9') return fallback;
+    out = out * 10u + static_cast<std::uint32_t>(ch - '0');
+    if (out > 100000u) return fallback;
+  }
+  return out;
+}
+
+struct P2pTagCell {
+  std::atomic<std::uint64_t> stun_success{0};
+  std::atomic<std::uint64_t> stun_failure{0};
+  std::atomic<std::uint64_t> stun_count{0};
+  std::atomic<double> stun_sum_ms{0.0};
+  std::atomic<std::uint64_t> binder_tx{0};
+  std::atomic<std::uint64_t> binder_rx{0};
+  std::atomic<std::uint64_t> punch_success{0};
+  std::atomic<std::uint64_t> punch_failure{0};
+  std::atomic<std::uint64_t> punch_count{0};
+  std::atomic<double> punch_sum_ms{0.0};
+  std::atomic<std::uint64_t> path_probe_sent{0};
+  std::atomic<std::uint64_t> path_probe_received{0};
+  std::atomic<std::uint64_t> path_probe_timeout{0};
+  std::atomic<std::uint64_t> path_probe_failed{0};
+  std::atomic<std::uint64_t> path_probe_pmtu_fallback{0};
+  std::atomic<std::uint64_t> path_probe_rtt_count{0};
+  std::atomic<double> path_probe_rtt_sum_ms{0.0};
+  std::array<std::atomic<std::uint64_t>, kP2pSelectedModeCount> selected_modes{};
+  std::atomic<std::uint64_t> mode_switch_requested{0};
+  std::atomic<std::uint64_t> mode_switch_accepted{0};
+  std::atomic<std::uint64_t> mode_switch_rejected{0};
+  std::atomic<std::uint64_t> mode_switch_rollback{0};
+  std::atomic<std::uint64_t> migrate_success{0};
+  std::atomic<std::uint64_t> migrate_failure{0};
+  std::atomic<std::uint64_t> migrate_rollback{0};
+  std::atomic<std::uint64_t> socket_port_rotated{0};
+  std::atomic<std::uint32_t> last_rotated_port{0};
+  std::array<std::atomic<std::uint64_t>, kP2pUdpDropReasonCount> udp_drops{};
+  std::array<std::atomic<std::uint64_t>, kP2pNegotiationPhaseCount> negotiation_phases{};
+
+  void Reset() noexcept {
+    for (auto* counter : {&stun_success, &stun_failure, &stun_count, &binder_tx, &binder_rx,
+                          &punch_success, &punch_failure, &punch_count, &path_probe_sent,
+                          &path_probe_received, &path_probe_timeout, &path_probe_failed,
+                          &path_probe_pmtu_fallback, &path_probe_rtt_count,
+                          &mode_switch_requested, &mode_switch_accepted,
+                          &mode_switch_rejected, &mode_switch_rollback, &migrate_success,
+                          &migrate_failure, &migrate_rollback, &socket_port_rotated}) {
+      counter->store(0, std::memory_order_relaxed);
+    }
+    for (auto& c : selected_modes) c.store(0, std::memory_order_relaxed);
+    for (auto& c : udp_drops) c.store(0, std::memory_order_relaxed);
+    for (auto& c : negotiation_phases) c.store(0, std::memory_order_relaxed);
+    last_rotated_port.store(0, std::memory_order_relaxed);
+    stun_sum_ms.store(0.0, std::memory_order_relaxed);
+    punch_sum_ms.store(0.0, std::memory_order_relaxed);
+    path_probe_rtt_sum_ms.store(0.0, std::memory_order_relaxed);
+  }
+
+  void CopyTo(ScenarioTagSnapshot* out) const noexcept {
+    out->stun_success = stun_success.load(std::memory_order_relaxed);
+    out->stun_failure = stun_failure.load(std::memory_order_relaxed);
+    out->stun_count = stun_count.load(std::memory_order_relaxed);
+    out->stun_sum_ms = stun_sum_ms.load(std::memory_order_relaxed);
+    out->binder_tx = binder_tx.load(std::memory_order_relaxed);
+    out->binder_rx = binder_rx.load(std::memory_order_relaxed);
+    out->punch_success = punch_success.load(std::memory_order_relaxed);
+    out->punch_failure = punch_failure.load(std::memory_order_relaxed);
+    out->punch_count = punch_count.load(std::memory_order_relaxed);
+    out->punch_sum_ms = punch_sum_ms.load(std::memory_order_relaxed);
+    out->path_probe_sent = path_probe_sent.load(std::memory_order_relaxed);
+    out->path_probe_received = path_probe_received.load(std::memory_order_relaxed);
+    out->path_probe_timeout = path_probe_timeout.load(std::memory_order_relaxed);
+    out->path_probe_failed = path_probe_failed.load(std::memory_order_relaxed);
+    out->path_probe_pmtu_fallback = path_probe_pmtu_fallback.load(std::memory_order_relaxed);
+    out->path_probe_rtt_count = path_probe_rtt_count.load(std::memory_order_relaxed);
+    out->path_probe_rtt_sum_ms = path_probe_rtt_sum_ms.load(std::memory_order_relaxed);
+    for (std::size_t i = 0; i < kP2pSelectedModeCount; ++i) {
+      out->negotiate_selected_modes[i] = selected_modes[i].load(std::memory_order_relaxed);
+    }
+    out->mode_switch_requested = mode_switch_requested.load(std::memory_order_relaxed);
+    out->mode_switch_accepted = mode_switch_accepted.load(std::memory_order_relaxed);
+    out->mode_switch_rejected = mode_switch_rejected.load(std::memory_order_relaxed);
+    out->mode_switch_rollback = mode_switch_rollback.load(std::memory_order_relaxed);
+    out->migrate_success = migrate_success.load(std::memory_order_relaxed);
+    out->migrate_failure = migrate_failure.load(std::memory_order_relaxed);
+    out->migrate_rollback = migrate_rollback.load(std::memory_order_relaxed);
+    out->socket_port_rotated = socket_port_rotated.load(std::memory_order_relaxed);
+    out->last_rotated_port =
+        static_cast<std::uint16_t>(last_rotated_port.load(std::memory_order_relaxed));
+    for (std::size_t i = 0; i < kP2pUdpDropReasonCount; ++i) {
+      out->udp_drops[i] = udp_drops[i].load(std::memory_order_relaxed);
+    }
+    for (std::size_t i = 0; i < kP2pNegotiationPhaseCount; ++i) {
+      out->negotiation_phases[i] = negotiation_phases[i].load(std::memory_order_relaxed);
+    }
+  }
+};
+
 struct Cell {
   std::atomic<std::uint64_t> connections_attempted{0};
   std::atomic<std::uint64_t> connections_opened{0};
@@ -234,6 +346,7 @@ struct ScenarioMetrics::Impl {
   Options options;
   std::array<std::array<Cell, kTransportKindCount>, kConnectionTagCount> cells;
   std::array<TagHandles, kConnectionTagCount> handles;
+  std::array<P2pTagCell, kConnectionTagCount> p2p;
   std::atomic<std::uint64_t> mapped{0};
   std::atomic<std::uint64_t> unmapped{0};
 
@@ -314,6 +427,8 @@ struct ScenarioMetrics::Impl {
     return cells[TagIndex(tag)][KindIndex(kind)];
   }
   TagHandles& handle(ConnectionTag tag) noexcept { return handles[TagIndex(tag)]; }
+  P2pTagCell& p2p_cell(ConnectionTag tag) noexcept { return p2p[TagIndex(tag)]; }
+  const P2pTagCell& p2p_cell(ConnectionTag tag) const noexcept { return p2p[TagIndex(tag)]; }
 
   std::int64_t SumPending(std::size_t tag_index) const noexcept {
     std::int64_t sum = 0;
@@ -572,6 +687,119 @@ void ScenarioMetrics::RecordKcpMigrateInvalidTag(ConnectionTag tag, Kind kind,
   if (auto* c = impl_->handle(tag).kcp_migrate_invalid_tag) c->Add(count);
 }
 
+void ScenarioMetrics::RecordP2pStunResult(ConnectionTag tag, bool success,
+                                           double duration_ms) noexcept {
+  auto& c = impl_->p2p_cell(tag);
+  if (success) {
+    c.stun_success.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    c.stun_failure.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (std::isfinite(duration_ms) && duration_ms >= 0.0) {
+    c.stun_count.fetch_add(1, std::memory_order_relaxed);
+    AddDouble(c.stun_sum_ms, duration_ms);
+  }
+}
+
+void ScenarioMetrics::RecordP2pBinderTx(ConnectionTag tag, std::uint64_t count) noexcept {
+  impl_->p2p_cell(tag).binder_tx.fetch_add(count, std::memory_order_relaxed);
+}
+
+void ScenarioMetrics::RecordP2pBinderRx(ConnectionTag tag, std::uint64_t count) noexcept {
+  impl_->p2p_cell(tag).binder_rx.fetch_add(count, std::memory_order_relaxed);
+}
+
+void ScenarioMetrics::RecordP2pPunchResult(ConnectionTag tag, bool success,
+                                           double check_ms) noexcept {
+  auto& c = impl_->p2p_cell(tag);
+  if (success) {
+    c.punch_success.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    c.punch_failure.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (std::isfinite(check_ms) && check_ms >= 0.0) {
+    c.punch_count.fetch_add(1, std::memory_order_relaxed);
+    AddDouble(c.punch_sum_ms, check_ms);
+  }
+}
+
+void ScenarioMetrics::RecordP2pPathProbeSent(ConnectionTag tag, std::uint64_t count) noexcept {
+  impl_->p2p_cell(tag).path_probe_sent.fetch_add(count, std::memory_order_relaxed);
+}
+
+void ScenarioMetrics::RecordP2pPathProbeReceived(ConnectionTag tag, double rtt_ms) noexcept {
+  auto& c = impl_->p2p_cell(tag);
+  c.path_probe_received.fetch_add(1, std::memory_order_relaxed);
+  if (std::isfinite(rtt_ms) && rtt_ms >= 0.0) {
+    c.path_probe_rtt_count.fetch_add(1, std::memory_order_relaxed);
+    AddDouble(c.path_probe_rtt_sum_ms, rtt_ms);
+  }
+}
+
+void ScenarioMetrics::RecordP2pPathProbeTimeout(ConnectionTag tag, std::uint64_t count) noexcept {
+  impl_->p2p_cell(tag).path_probe_timeout.fetch_add(count, std::memory_order_relaxed);
+}
+
+void ScenarioMetrics::RecordP2pPathProbeFailed(ConnectionTag tag, std::uint64_t count) noexcept {
+  impl_->p2p_cell(tag).path_probe_failed.fetch_add(count, std::memory_order_relaxed);
+}
+
+void ScenarioMetrics::RecordP2pPathProbePmtuFallback(ConnectionTag tag,
+                                                     std::uint64_t count) noexcept {
+  impl_->p2p_cell(tag).path_probe_pmtu_fallback.fetch_add(count, std::memory_order_relaxed);
+}
+
+void ScenarioMetrics::RecordP2pNegotiationPhase(ConnectionTag tag, std::uint8_t phase) noexcept {
+  if (phase >= kP2pNegotiationPhaseCount) phase = 0;
+  impl_->p2p_cell(tag).negotiation_phases[phase].fetch_add(1, std::memory_order_relaxed);
+}
+
+void ScenarioMetrics::RecordP2pNegotiationSelectedMode(ConnectionTag tag,
+                                                        std::uint8_t mode) noexcept {
+  if (mode >= kP2pSelectedModeCount) mode = 0;
+  impl_->p2p_cell(tag).selected_modes[mode].fetch_add(1, std::memory_order_relaxed);
+}
+
+void ScenarioMetrics::RecordP2pModeSwitchRequested(ConnectionTag tag,
+                                                    std::uint64_t count) noexcept {
+  impl_->p2p_cell(tag).mode_switch_requested.fetch_add(count, std::memory_order_relaxed);
+}
+
+void ScenarioMetrics::RecordP2pModeSwitchResult(ConnectionTag tag, bool accepted,
+                                                bool rollback) noexcept {
+  auto& c = impl_->p2p_cell(tag);
+  if (rollback) {
+    c.mode_switch_rollback.fetch_add(1, std::memory_order_relaxed);
+  } else if (accepted) {
+    c.mode_switch_accepted.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    c.mode_switch_rejected.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void ScenarioMetrics::RecordP2pMigrateResult(ConnectionTag tag, bool success,
+                                             bool rollback) noexcept {
+  auto& c = impl_->p2p_cell(tag);
+  if (success) {
+    c.migrate_success.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    c.migrate_failure.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (rollback) c.migrate_rollback.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ScenarioMetrics::RecordP2pSocketPortRotated(ConnectionTag tag,
+                                                 std::uint16_t port) noexcept {
+  auto& c = impl_->p2p_cell(tag);
+  c.socket_port_rotated.fetch_add(1, std::memory_order_relaxed);
+  c.last_rotated_port.store(port, std::memory_order_relaxed);
+}
+
+void ScenarioMetrics::RecordP2pUdpDrop(ConnectionTag tag, std::uint8_t reason) noexcept {
+  if (reason >= kP2pUdpDropReasonCount) reason = kP2pUdpDropReasonCount - 1;
+  impl_->p2p_cell(tag).udp_drops[reason].fetch_add(1, std::memory_order_relaxed);
+}
+
 void ScenarioMetrics::AddPendingRequests(ConnectionTag tag, Kind kind,
                                          std::int64_t delta) noexcept {
   AddNonNegative(impl_->cell(tag, kind).pending_requests, delta);
@@ -625,6 +853,7 @@ ScenarioTagSnapshot ScenarioMetrics::TagSnapshot(ConnectionTag tag) const noexce
     out.kcp_migrate_invalid_tag += c.kcp_migrate_invalid_tag;
     out.pending_requests += c.pending_requests;
   }
+  impl_->p2p_cell(tag).CopyTo(&out);
   return out;
 }
 
@@ -647,6 +876,7 @@ void ScenarioMetrics::Reset() noexcept {
   for (std::size_t t = 0; t < kConnectionTagCount; ++t) {
     for (std::size_t k = 0; k < kTransportKindCount; ++k) impl_->cells[t][k].Reset();
     impl_->handles[t].Reset();
+    impl_->p2p[t].Reset();
   }
   impl_->mapped.store(0, std::memory_order_relaxed);
   impl_->unmapped.store(0, std::memory_order_relaxed);
@@ -730,6 +960,56 @@ void ScenarioMetrics::OnCounter(std::string_view name, double value, std::string
     if (auto* c = impl_->handle(tag).hole_punch_relay_fallbacks) c->Add(count);
   } else if (name == "transport.pending_requests") {
     AddPendingRequests(tag, kind, static_cast<std::int64_t>(count));
+  } else if (name == "p2p.stun.success") {
+    for (std::uint64_t i = 0; i < count; ++i) RecordP2pStunResult(tag, true);
+  } else if (name == "p2p.stun.failure") {
+    for (std::uint64_t i = 0; i < count; ++i) RecordP2pStunResult(tag, false);
+  } else if (name == "p2p.binder.tx" || name == "p2p.binder_tx") {
+    RecordP2pBinderTx(tag, count);
+  } else if (name == "p2p.binder.rx" || name == "p2p.binder_rx") {
+    RecordP2pBinderRx(tag, count);
+  } else if (name == "p2p.punch.success") {
+    for (std::uint64_t i = 0; i < count; ++i) RecordP2pPunchResult(tag, true);
+  } else if (name == "p2p.punch.failure") {
+    for (std::uint64_t i = 0; i < count; ++i) RecordP2pPunchResult(tag, false);
+  } else if (name == "p2p.path_probe.sent") {
+    RecordP2pPathProbeSent(tag, count);
+  } else if (name == "p2p.path_probe.received") {
+    for (std::uint64_t i = 0; i < count; ++i) RecordP2pPathProbeReceived(tag);
+  } else if (name == "p2p.path_probe.timeout") {
+    RecordP2pPathProbeTimeout(tag, count);
+  } else if (name == "p2p.path_probe.failed") {
+    RecordP2pPathProbeFailed(tag, count);
+  } else if (name == "p2p.path_probe.pmtu_fallback") {
+    RecordP2pPathProbePmtuFallback(tag, count);
+  } else if (name == "p2p.negotiation.phase") {
+    const auto phase = static_cast<std::uint8_t>(ParseUIntLabel(labels, "phase", 0));
+    for (std::uint64_t i = 0; i < count; ++i) RecordP2pNegotiationPhase(tag, phase);
+  } else if (name == "p2p.negotiation.selected_mode") {
+    const auto mode = static_cast<std::uint8_t>(ParseUIntLabel(labels, "mode", 0));
+    for (std::uint64_t i = 0; i < count; ++i) RecordP2pNegotiationSelectedMode(tag, mode);
+  } else if (name == "p2p.mode_switch.requested") {
+    RecordP2pModeSwitchRequested(tag, count);
+  } else if (name == "p2p.mode_switch.accepted") {
+    for (std::uint64_t i = 0; i < count; ++i) RecordP2pModeSwitchResult(tag, true);
+  } else if (name == "p2p.mode_switch.rejected") {
+    for (std::uint64_t i = 0; i < count; ++i) RecordP2pModeSwitchResult(tag, false);
+  } else if (name == "p2p.mode_switch.rollback") {
+    for (std::uint64_t i = 0; i < count; ++i) RecordP2pModeSwitchResult(tag, true, true);
+  } else if (name == "p2p.migrate.success") {
+    for (std::uint64_t i = 0; i < count; ++i) RecordP2pMigrateResult(tag, true);
+  } else if (name == "p2p.migrate.failure") {
+    for (std::uint64_t i = 0; i < count; ++i) RecordP2pMigrateResult(tag, false);
+  } else if (name == "p2p.migrate.rollback") {
+    for (std::uint64_t i = 0; i < count; ++i) RecordP2pMigrateResult(tag, false, true);
+  } else if (name == "p2p.socket_port_rotated") {
+    for (std::uint64_t i = 0; i < count; ++i) {
+      RecordP2pSocketPortRotated(tag, static_cast<std::uint16_t>(
+                                          ParseUIntLabel(labels, "port", 0)));
+    }
+  } else if (name == "p2p.udp_drop") {
+    const auto reason = static_cast<std::uint8_t>(ParseUIntLabel(labels, "reason", 9));
+    for (std::uint64_t i = 0; i < count; ++i) RecordP2pUdpDrop(tag, reason);
   } else {
     impl_->mapped.fetch_sub(1, std::memory_order_relaxed);
     impl_->unmapped.fetch_add(1, std::memory_order_relaxed);
@@ -761,6 +1041,17 @@ void ScenarioMetrics::OnHistogram(std::string_view name, double value, std::stri
     impl_->mapped.fetch_add(1, std::memory_order_relaxed);
   } else if (name == "holepunch.check_ms" || name == "hole_punch.check_ms") {
     RecordHolePunchCheck(ParseTagLabel(labels), ParseKindLabel(labels, true), value);
+    impl_->mapped.fetch_add(1, std::memory_order_relaxed);
+  } else if (name == "p2p.stun.duration_ms" || name == "p2p.punch.check_ms" ||
+             name == "p2p.path_probe.rtt_ms") {
+    const ConnectionTag tag = ParseTagLabel(labels);
+    if (name == "p2p.stun.duration_ms") {
+      RecordP2pStunResult(tag, true, value);
+    } else if (name == "p2p.punch.check_ms") {
+      RecordP2pPunchResult(tag, true, value);
+    } else {
+      RecordP2pPathProbeReceived(tag, value);
+    }
     impl_->mapped.fetch_add(1, std::memory_order_relaxed);
   } else {
     impl_->unmapped.fetch_add(1, std::memory_order_relaxed);

@@ -1134,6 +1134,23 @@ bool P2pNegotiationMachine::terminal() const noexcept {
 }
 
 P2pTransition P2pNegotiationMachine::Make(P2pTransitionKind kind) const noexcept {
+  if (observer_ && kind == P2pTransitionKind::kAccepted) {
+    P2pObservedEvent phase;
+    phase.type = P2pObservedEventType::kNegotiationPhase;
+    phase.success = state_ != P2pNegotiationState::kFailed &&
+                    state_ != P2pNegotiationState::kClosed;
+    phase.value = static_cast<std::uint32_t>(state_);
+    phase.status = last_error_;
+    EmitP2pEvent(observer_, phase);
+    if (state_ == P2pNegotiationState::kSelected && select_) {
+      P2pObservedEvent selected;
+      selected.type = P2pObservedEventType::kNegotiationSelectedMode;
+      selected.success = true;
+      selected.value = static_cast<std::uint32_t>(select_->mode);
+      selected.target = static_cast<std::uint32_t>(select_->security);
+      EmitP2pEvent(observer_, selected);
+    }
+  }
   return P2pTransition{kind, state_};
 }
 

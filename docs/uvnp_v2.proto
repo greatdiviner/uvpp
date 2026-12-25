@@ -139,9 +139,13 @@ message SignalingEnvelope {
   uint32 message_id = 1;       // non-zero; unique per session while reassembling
   uint32 fragment_index = 2;   // 0-based, < fragment_count
   uint32 fragment_count = 3;   // 1..max_fragments (default 256)
-  bytes chunk = 4;             // opaque slice of the serialized SignalingMessage
+  bytes chunk = 4;             // opaque slice of the serialized SignalingMessage; whole packet <= 4096B
 }
 
+// kError payload (SignalingMessage.payload): 12-byte fixed header
+//   "UVSE"(4) | version=1(1) | reason u16 BE(2) | error_code i32 BE(4) | reserved=0(1) | detail(0..512)
+// kKeepalive payload: 16 bytes "UVKA"(4) | version=1(1) | kind(1=Ping,2=Pong) |
+//   seq u16 BE(2) | nonce u64 BE(8)
 message SignalingMessage {
   uint32 kind = 1;             // 1=identity,2=token,3=candidate,4=schedule,5=resource_index,6=error,7=keepalive,8=mode_switch,9=mode_switch_ack
   uint64 session_id = 2;       // non-zero

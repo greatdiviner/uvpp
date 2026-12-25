@@ -43,6 +43,15 @@ bool RefillBucket(double* tokens, std::uint64_t* last_ns, double rate, double bu
   return true;
 }
 
+void EmitDrop(const UdpMainSocketOptions& options, P2pUdpDropReason reason) {
+  if (!options.observer) return;
+  P2pObservedEvent event;
+  event.type = P2pObservedEventType::kUdpDrop;
+  event.success = false;
+  event.value = static_cast<std::uint32_t>(reason);
+  EmitP2pEvent(options.observer, event);
+}
+
 }  // namespace
 
 UdpMainSocket::UdpMainSocket(Loop* loop, UdpMainSocketOptions options)
@@ -157,6 +166,13 @@ Result<void> UdpMainSocket::BindAndStart() {
     return Error(rc);
   }
   if (options_.on_port_selected) options_.on_port_selected(local_.port());
+  if (stats_.port_rotations > 0 && options_.observer) {
+    P2pObservedEvent event;
+    event.type = P2pObservedEventType::kSocketPortRotated;
+    event.success = true;
+    event.value = local_.port();
+    EmitP2pEvent(options_.observer, event);
+  }
   return Result<void>{};
 }
 
@@ -251,21 +267,25 @@ void UdpMainSocket::OnRecv(int status, const Endpoint& from, std::string_view da
       reinterpret_cast<const std::uint8_t*>(data.data()), data.size());
   if (bytes.size() < 4) {
     ++stats_.too_short;
+    EmitDrop(options_, P2pUdpDropReason::kTooShort);
     return;
   }
   const std::uint64_t now_ns = MonotonicNanos();
   if (!AllowGlobal(now_ns)) {
     ++stats_.rate_limited;
+    EmitDrop(options_, P2pUdpDropReason::kRateLimited);
     return;
   }
   if (!AllowSource(from, now_ns)) {
     ++stats_.per_source_limited;
+    EmitDrop(options_, P2pUdpDropReason::kPerSourceLimited);
     return;
   }
 
   if (UvnpIsStunMagic(bytes)) {
     if (bytes.size() < 20) {
       ++stats_.malformed;
+      EmitDrop(options_, P2pUdpDropReason::kMalformed);
       return;
     }
     ++stats_.stun;
@@ -275,18 +295,22 @@ void UdpMainSocket::OnRecv(int status, const Endpoint& from, std::string_view da
 
   if (bytes.size() < kUvnpHeaderBytes) {
     ++stats_.too_short;
+    EmitDrop(options_, P2pUdpDropReason::kTooShort);
     return;
   }
   if (std::memcmp(bytes.data(), "UVNP", 4) != 0) {
     ++stats_.unknown_magic;
+    EmitDrop(options_, P2pUdpDropReason::kUnknownMagic);
     return;
   }
   auto header = ParseUvnpHeader(bytes);
   if (!header) {
     if (header.error() == UV_ENOTSUP) {
       ++stats_.unsupported;
+      EmitDrop(options_, P2pUdpDropReason::kUnsupported);
     } else {
       ++stats_.malformed;
+      EmitDrop(options_, P2pUdpDropReason::kMalformed);
     }
     return;
   }
@@ -296,6 +320,7 @@ void UdpMainSocket::OnRecv(int status, const Endpoint& from, std::string_view da
       negotiate_sink_(from, bytes);
     } else {
       ++stats_.dropped_no_sink;
+      EmitDrop(options_, P2pUdpDropReason::kNoSink);
     }
     return;
   }
@@ -309,6 +334,7 @@ void UdpMainSocket::DispatchVersion2(const Endpoint& from,
   const auto type = header.type;
   if (!UvnpIsKnownMsgType(type)) {
     ++stats_.unknown_type;
+    EmitDrop(options_, P2pUdpDropReason::kUnknownType);
     return;
   }
   switch (static_cast<UvnpMsgType>(type)) {
@@ -316,6 +342,7 @@ void UdpMainSocket::DispatchVersion2(const Endpoint& from,
       if (packet.size() < kUvnpMinBinderBytes || packet.size() > kUvnpMaxBinderBytes ||
           header.body_len != kUvnpBinderBodyBytes) {
         ++stats_.malformed;
+        EmitDrop(options_, P2pUdpDropReason::kMalformed);
         return;
       }
       ++stats_.binder;
@@ -329,6 +356,7 @@ void UdpMainSocket::DispatchVersion2(const Endpoint& from,
       if (packet.size() > kUvnpMaxProbeBytes ||
           header.body_len < kUvnpProbeFixedBytes) {
         ++stats_.malformed;
+        EmitDrop(options_, P2pUdpDropReason::kMalformed);
         return;
       }
       ++stats_.probe;
@@ -341,10 +369,12 @@ void UdpMainSocket::DispatchVersion2(const Endpoint& from,
     case UvnpMsgType::kP2pNegotiate:
       if (packet.size() > kUvnpMaxNegotiateBytes) {
         ++stats_.malformed;
+        EmitDrop(options_, P2pUdpDropReason::kMalformed);
         return;
       }
       if ((header.flags & kUvnpFlagProtobuf) == 0) {
         ++stats_.unsupported;
+        EmitDrop(options_, P2pUdpDropReason::kUnsupported);
         return;
       }
       ++stats_.negotiate;
@@ -378,11 +408,13 @@ void UdpMainSocket::DispatchVersion2(const Endpoint& from,
   }
   if (!UvnpIsSignalingMsgType(type)) {
     ++stats_.unknown_type;
+    EmitDrop(options_, P2pUdpDropReason::kUnknownType);
     return;
   }
-  if (header.body_len > kUvnpMaxSignalingBytes ||
+  if (header.body_len > kUvnpMaxSignalingBytes - kUvnpHeaderBytes ||
       (header.flags & kUvnpFlagProtobuf) == 0) {
     ++stats_.unsupported;
+    EmitDrop(options_, P2pUdpDropReason::kUnsupported);
     return;
   }
   ++stats_.signaling;
@@ -390,6 +422,7 @@ void UdpMainSocket::DispatchVersion2(const Endpoint& from,
     signaling_sink_(from, packet);
   } else {
     ++stats_.dropped_no_sink;
+    EmitDrop(options_, P2pUdpDropReason::kNoSink);
   }
 }
 

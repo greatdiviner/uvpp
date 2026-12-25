@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 4.9.0
+  VERSION 4.10.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -47,6 +47,46 @@ if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
   endif()
   message(STATUS "uvpp: default deployment target = ${CMAKE_OSX_DEPLOYMENT_TARGET}")
+endif()
+
+# ---------------------------------------------------------------------------
+# Platform baseline (docs/SUPPORTED_PLATFORMS.md)
+# ---------------------------------------------------------------------------
+# Fail loudly (or warn for a host kernel we do not control) when configuring
+# below the supported baseline instead of silently producing a library that
+# cannot run on the platforms uvpp promises.
+if(APPLE)
+  if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    if(CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 14.0)
+      message(FATAL_ERROR
+        "uvpp: iOS deployment target ${CMAKE_OSX_DEPLOYMENT_TARGET} is below the supported baseline 14.0")
+    endif()
+  elseif(CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 11.0)
+    message(FATAL_ERROR
+      "uvpp: macOS deployment target ${CMAKE_OSX_DEPLOYMENT_TARGET} is below the supported baseline 11.0")
+  endif()
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Android")
+  set(_uvpp_android_api "")
+  if(ANDROID_PLATFORM MATCHES "^android-([0-9]+)$")
+    set(_uvpp_android_api "${CMAKE_MATCH_1}")
+  elseif(ANDROID_NATIVE_API_LEVEL MATCHES "^([0-9]+)$")
+    set(_uvpp_android_api "${CMAKE_MATCH_1}")
+  endif()
+  if(_uvpp_android_api AND _uvpp_android_api LESS 30)
+    message(FATAL_ERROR
+      "uvpp: Android API ${_uvpp_android_api} is below the supported baseline API 30 (Android 11). "
+      "Use ANDROID_PLATFORM=android-30 or newer.")
+  endif()
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_VERSION)
+  if(CMAKE_SYSTEM_VERSION VERSION_LESS 5.4)
+    message(WARNING
+      "uvpp: Linux kernel ${CMAKE_SYSTEM_VERSION} is below the supported baseline 5.4; "
+      "build succeeds, but only kernel >= 5.4 is covered by CI.")
+  endif()
+elseif(WIN32 AND CMAKE_SYSTEM_VERSION AND CMAKE_SYSTEM_VERSION VERSION_LESS "10.0.19042")
+  message(WARNING
+    "uvpp: Windows ${CMAKE_SYSTEM_VERSION} is below the supported baseline Windows 10 20H2 (10.0.19042); "
+    "build succeeds, but only Windows 10 20H2+ / Windows 11 is covered.")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -588,7 +628,8 @@ endif()
 # FEC layer is compiled with UVPP_KCP_FEC (runtime opt-in per session).
 if(UVPP_P2P_NEGOTIATION)
   target_sources(uvpp PRIVATE src/p2p_negotiate.cc src/signaling_transport.cc src/p2p_wire.cc
-                           src/p2p_transport.cc)
+                           src/p2p_transport.cc src/p2p_signaling_wire.cc
+                           src/p2p_scenario_metrics.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_NEGOTIATION=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_NEGOTIATION=0)
@@ -962,7 +1003,8 @@ target_link_libraries(uvpp PUBLIC libuv::libuv)
 if(MSVC)
   target_compile_options(uvpp PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
   target_compile_definitions(uvpp PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
-  # Windows 10 is the oldest supported target.
+  # Windows 10 20H2 (build 19042) is the supported baseline; the Win10 SDK
+  # version macros stay at 0x0A00 so the binary still imports on any Win10 20H2+.
   target_compile_definitions(uvpp PRIVATE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
 else()
   target_compile_options(uvpp PRIVATE -Wall -Wextra -Wpedantic)
@@ -1101,7 +1143,8 @@ if(UVPP_BUILD_TESTS)
     target_sources(uvpp_tests PRIVATE tests/test_p2p_negotiate.cc tests/test_signaling_transport.cc
                                      tests/test_p2p_transport.cc)
     if(UVPP_P2P_PROTOBUF_WIRE)
-      target_sources(uvpp_tests PRIVATE tests/test_p2p_wire.cc tests/test_p2p_signaling_wire.cc)
+      target_sources(uvpp_tests PRIVATE tests/test_p2p_wire.cc tests/test_p2p_signaling_wire.cc
+                                       tests/test_p2p_v410.cc)
     endif()
     if(UVPP_P2P_UDP)
       target_sources(uvpp_tests PRIVATE tests/test_p2p_path.cc)
@@ -1187,6 +1230,9 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   endif()
   if(UVPP_TRANSPORT_METRICS)
     list(APPEND _uvpp_examples deploy_scenarios)
+  endif()
+  if(UVPP_P2P_NEGOTIATION)
+    list(APPEND _uvpp_examples p2p_negotiate)
   endif()
   # 信令是一条独立产品线（signaling 下面还有 catalog/query/negotiate/ops），
   # 示例放在 HTTP 之外单独列：它不依赖 HTTP，只依赖信令本体。

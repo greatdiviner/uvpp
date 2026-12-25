@@ -7,6 +7,7 @@
 #include <uvpp/endpoint.h>
 #include <uvpp/export.h>
 #include <uvpp/go.h>
+#include <uvpp/p2p_metrics.h>
 #include <uvpp/p2p_negotiate.h>
 #include <uvpp/p2p_udp.h>
 #include <uvpp/p2p_wire.h>
@@ -78,6 +79,8 @@ struct UVPP_API PathProbeOptions {
   std::size_t probe_payload_bytes = 0;
   bool nomination = false;
   PathProbeAuth auth;
+  /// Optional low-cardinality observability hook (binder/probe/punch events).
+  P2pEventCallback observer;
 };
 
 struct UVPP_API PathProbeResult {

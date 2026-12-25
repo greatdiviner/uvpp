@@ -43,6 +43,9 @@ namespace transport {
 
 inline constexpr std::size_t kConnectionTagCount = 4;
 inline constexpr std::size_t kTransportKindCount = 7;
+inline constexpr std::size_t kP2pSelectedModeCount = 5;      ///< 0 none, 1 QUIC, 2 KCP, 3 KCP+FEC, 4 TCP direct
+inline constexpr std::size_t kP2pNegotiationPhaseCount = 9;  ///< P2pNegotiationState 0..8
+inline constexpr std::size_t kP2pUdpDropReasonCount = 9;     ///< P2pUdpDropReason 1..9 (0 unused)
 
 /// One fixed `(tag, transport)` counter bucket.  Plain values; copied out by value.
 struct ScenarioCellSnapshot {
@@ -112,6 +115,49 @@ struct ScenarioTagSnapshot {
   std::uint64_t kcp_migrate_refused_plain = 0;
   std::uint64_t kcp_migrate_invalid_tag = 0;
   std::int64_t pending_requests = 0;
+
+  // --- v4.10 unified P2P / UVNP observability (fixed low-cardinality buckets) ---
+  std::uint64_t stun_success = 0;
+  std::uint64_t stun_failure = 0;
+  std::uint64_t stun_count = 0;
+  double stun_sum_ms = 0.0;
+  std::uint64_t binder_tx = 0;
+  std::uint64_t binder_rx = 0;
+  std::uint64_t punch_success = 0;
+  std::uint64_t punch_failure = 0;
+  std::uint64_t punch_count = 0;
+  double punch_sum_ms = 0.0;
+  std::uint64_t path_probe_sent = 0;
+  std::uint64_t path_probe_received = 0;
+  std::uint64_t path_probe_timeout = 0;
+  std::uint64_t path_probe_failed = 0;
+  std::uint64_t path_probe_pmtu_fallback = 0;
+  std::uint64_t path_probe_rtt_count = 0;
+  double path_probe_rtt_sum_ms = 0.0;
+  std::array<std::uint64_t, kP2pSelectedModeCount> negotiate_selected_modes{};
+  std::uint64_t mode_switch_requested = 0;
+  std::uint64_t mode_switch_accepted = 0;
+  std::uint64_t mode_switch_rejected = 0;
+  std::uint64_t mode_switch_rollback = 0;
+  std::uint64_t migrate_success = 0;
+  std::uint64_t migrate_failure = 0;
+  std::uint64_t migrate_rollback = 0;
+  std::uint64_t socket_port_rotated = 0;
+  std::uint16_t last_rotated_port = 0;
+  std::array<std::uint64_t, kP2pUdpDropReasonCount> udp_drops{};
+  std::array<std::uint64_t, kP2pNegotiationPhaseCount> negotiation_phases{};
+
+  double AverageStunMs() const noexcept {
+    return stun_count == 0 ? 0.0 : stun_sum_ms / static_cast<double>(stun_count);
+  }
+  double AveragePunchMs() const noexcept {
+    return punch_count == 0 ? 0.0 : punch_sum_ms / static_cast<double>(punch_count);
+  }
+  double AveragePathProbeRttMs() const noexcept {
+    return path_probe_rtt_count == 0
+               ? 0.0
+               : path_probe_rtt_sum_ms / static_cast<double>(path_probe_rtt_count);
+  }
 
   /// RTT 均值（ms）；没有样本时为 0。
   double AverageRttMs() const noexcept {
@@ -197,6 +243,27 @@ class UVPP_API ScenarioMetrics final : public metrics::MetricSink {
   void RecordKcpMigrateTag(ConnectionTag tag, Kind kind, std::uint64_t count = 1) noexcept;
   void RecordKcpMigrateRefusedPlain(ConnectionTag tag, Kind kind, std::uint64_t count = 1) noexcept;
   void RecordKcpMigrateInvalidTag(ConnectionTag tag, Kind kind, std::uint64_t count = 1) noexcept;
+
+  // --- v4.10 P2P/UVNP direct producer API (bucketed by tag, no high-cardinality labels) ---
+  void RecordP2pStunResult(ConnectionTag tag, bool success, double duration_ms = -1.0) noexcept;
+  void RecordP2pBinderTx(ConnectionTag tag, std::uint64_t count = 1) noexcept;
+  void RecordP2pBinderRx(ConnectionTag tag, std::uint64_t count = 1) noexcept;
+  void RecordP2pPunchResult(ConnectionTag tag, bool success, double check_ms = -1.0) noexcept;
+  void RecordP2pPathProbeSent(ConnectionTag tag, std::uint64_t count = 1) noexcept;
+  void RecordP2pPathProbeReceived(ConnectionTag tag, double rtt_ms = -1.0) noexcept;
+  void RecordP2pPathProbeTimeout(ConnectionTag tag, std::uint64_t count = 1) noexcept;
+  void RecordP2pPathProbeFailed(ConnectionTag tag, std::uint64_t count = 1) noexcept;
+  void RecordP2pPathProbePmtuFallback(ConnectionTag tag, std::uint64_t count = 1) noexcept;
+  /// phase: P2pNegotiationState numeric value (0..8).
+  void RecordP2pNegotiationPhase(ConnectionTag tag, std::uint8_t phase) noexcept;
+  /// mode: P2pDataMode numeric value (0..4).
+  void RecordP2pNegotiationSelectedMode(ConnectionTag tag, std::uint8_t mode) noexcept;
+  void RecordP2pModeSwitchRequested(ConnectionTag tag, std::uint64_t count = 1) noexcept;
+  void RecordP2pModeSwitchResult(ConnectionTag tag, bool accepted, bool rollback = false) noexcept;
+  void RecordP2pMigrateResult(ConnectionTag tag, bool success, bool rollback = false) noexcept;
+  void RecordP2pSocketPortRotated(ConnectionTag tag, std::uint16_t port) noexcept;
+  /// reason: P2pUdpDropReason numeric value (1..9).
+  void RecordP2pUdpDrop(ConnectionTag tag, std::uint8_t reason) noexcept;
 
   /// pending 请求计数（客户端在途请求 / 服务端活动请求）。Add 后不会小于 0。
   void AddPendingRequests(ConnectionTag tag, Kind kind, std::int64_t delta) noexcept;

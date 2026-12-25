@@ -3,7 +3,7 @@
 > 状态：**v4.06–v4.08 已落地**（v4.06：UVNP v1 消息层/能力交集/确定性选型/信令竞速；v4.07：
 > 单 UDP 主套接字、UVNP v2 公共头与 proto 子集、Binder/Probe/PMTU、PathSet 排名与冷却；v4.08：
 > X25519+HKDF 密钥调度、Protobuf 信令分片、KCP 数据面与内置可选 FEC；默认构型 820 tests 全绿）；
-> v4.09 已落地，v4.10 规划中，已并入最新「PCDN-P2P 单 UDP 主套接字 + Protobuf
+> v4.06–v4.10 已全部落地，已并入最新「PCDN-P2P 单 UDP 主套接字 + Protobuf
 > 载荷 + 统一报文格式」完整方案（见 §2.3）。排期 **v4.06–v4.10**，接在 KCP conv/迁移计划
 > （v4.03–v4.05）之后。
 > 目标：在统一打洞建连协议（下称 **UVNP**，uvpp Negotiation Protocol）之上，同时支持
@@ -746,20 +746,22 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
   KCP+FEC 模式切换与失败回滚、可选 TCP 直连失败后进入打洞流程、单 socket 收发 QUIC/KCP 分派、
   QUIC 迁移与回滚。
 
-### v4.10 — 信令 Protobuf 收口、集成示例、可观测性与全矩阵收口
-- 完成信令通道 Protobuf `SignalingEnvelope`（公共头 + Protobuf，≤4KB，候选/资源索引大列表
-  走分片或业务通道）、错误回执、保活映射；信令仍只做 QUIC-TLS/TCP-TLS 并发竞速与胜者缓存；
-- 新增 `examples/p2p_negotiate.cc` 全流程示例：信令竞速 → 候选交换 + STUN → 单 UDP 主 socket
-  Binder 打洞 → Probe/PMTU + PathSet → Protobuf 协商选型 → QUIC/KCP/KCP+FEC 业务传输与
-  滞回切换 → 迁移/拒绝统计/日志；`deploy_scenarios` 增加打洞建连路径；
-- 接入 `transport::ConnectionManager`/`ScenarioMetrics`，补齐 `stun_result`、`binder_tx/rx`、
-  `punch_result`、`path_probe_*`、`negotiate_selected_mode`、`mode_switch`、`migrate_*`、
-  `socket_port_rotated`、`udp_drop_reason`、`negotiation_phase` 日志/指标（按 tag 分桶、无高基数 IP）；
-  `p2p::Socket` 单端口分用与旧路径兼容切换；
-- fuzz/畸形报文预算（公共头、msg_type、Protobuf wire、unknown 字段、Binder/Probe）、
-  2000 次并发协商/取消/超时/端口轮换泄漏检查；
-- 默认/插件全开构型全量测试、Windows/Android/macOS 对象编译、四种链接矩阵、无 QUIC/无 OpenSSL/
-  `UVPP_P2P_UDP=OFF`/`UVPP_P2P_PROTOBUF_WIRE=OFF` 构型编译；更新 README/CHANGELOG/DESIGN/本计划并标记落地。
+### v4.10 — 信令 Protobuf 收口、集成示例、可观测性与全矩阵收口（已落地）
+- ✅ 信令通道 Protobuf `SignalingEnvelope`（20B 公共头 + Protobuf，整包 ≤4KB，超长逻辑消息自动分片，
+  ≤1MiB/256 片走 `P2pSignalingReassembler` 重组）、`P2pSignalingChannel` 流式 Send/Receive/自动回 Pong、
+  错误回执 `"UVSE"` 12B 固定头 + ≤512B detail、保活 `"UVKA"` 16B Ping/Pong 映射 `SignalingKeepalive`；
+  信令仍只做 QUIC-TLS/TCP-TLS 并发竞速与胜者缓存；
+- ✅ 新增 `examples/p2p_negotiate.cc` 全流程示例（信令竞速 → 通道分片/错误/保活 → 本地 STUN 绑定 →
+  单 UDP 主 socket Binder 打洞 → 签名 Probe/PathSet → 能力交集/确定性选型/协商状态机 transcript →
+  三模式滞回与协调 `mode_switch`/拒绝 → `ScenarioMetrics` 汇总）；`deploy_scenarios` 增加打洞协商观测路径；
+- ✅ 接入 `ScenarioMetrics`：新增 `p2p_metrics.h` / `p2p_scenario_metrics.h/.cc` 与低基数事件回调，
+  补齐 `stun_*`、`binder_tx/rx`、`punch_*`、`path_probe_*`、`negotiate_selected_modes`、`mode_switch_*`、
+  `migrate_*`、`socket_port_rotated`、`udp_drops`、`negotiation_phases` 快照字段、Record API 与
+  `OnCounter/OnHistogram` 映射（固定 tag 分桶，无 IP/peer_id 标签）；`p2p::Socket` 单端口分用沿用既有路径；
+- ✅ 新增 `tests/test_p2p_v410.cc`：错误/保活载荷 fail-closed、流式通道分片/Ping/Pong/错误回执、
+  `ScenarioMetrics` 桥接字段、2000 次畸形报文 fuzz 预算、2000 次并发协商/取消/超时/端口轮换泄漏预算；
+- ✅ 默认/插件全开构型编译测试、Windows/macOS/Android 目标对象编译与裁剪构型验证见交付记录；
+  README/CHANGELOG/DESIGN/PROTOBUF/uvnp_v2.proto/本计划已同步。
 
 ---
 

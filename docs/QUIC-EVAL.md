@@ -159,7 +159,7 @@
 | 实测成绩（本次） | 中等 RTT 吞吐最好、时延最低、抖动最好；带宽受限与 1% 丢包高于另两家 | 带宽受限场景最好；中等 RTT 吞吐最低；无 Windows | 无 pacing 时与 msquic 同档且丢包最好；默认 pacing 在 VM 上塌缩；明文挂起 |
 | 明文（1-RTT 不加密） | 支持（INSECURE 宏下） | 支持（`-N`） | 支持（两端 `--disable-encryption`） |
 
-**约束回顾**：uvpp 平台矩阵是 Win10+/Win11、Ubuntu 20.04+(GCC 11)、Android 10、macOS 11、iOS 14
+**约束回顾**：uvpp 平台矩阵是 Win10+/Win11、Ubuntu 20.04+(GCC 11)、Android 11 (API 30)、macOS 11、iOS 14
 （`PLAN-PCDN.md` / `DESIGN.md`）。其中 **xquic 明确没有 Windows 支持，直接淘汰**；tquic 需要 Rust 工具链、
 默认 pacing 与明文路径在本次实测里都暴露问题，只能作为备选；**msquic 同时覆盖 Windows 与 Linux 两个主目标**，
 在本次实测的 9 个场景里没有一项掉出可比区间，且在 RTT 20–50ms、抖动与小包时延上领先。

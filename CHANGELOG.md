@@ -1,3 +1,44 @@
+## 4.10.0
+
+### 信令 Protobuf 通道收口、集成示例、统一可观测性与全矩阵收口（v4.10）
+
+- 信令流式通道：`include/uvpp/p2p_signaling_wire.h` / `src/p2p_signaling_wire.cc` 新增
+  `P2pSignalingChannel`（`Create/Send/SendError/SendKeepalive/Receive/RunKeepalive/SetKeepalive/SetObserver/Close`）。
+  每包仍是 20B UVNP v2 公共头 + `SignalingEnvelope` Protobuf，**整包** ≤4096B，超长逻辑消息自动分片、
+  对端按 `(session_id,message_id)` 有界重组；`Mutex` 串行化并发写，`Receive` 严格校验 magic/version/类型/
+  flags/session/body_len（头字段按线上小端读取），遇到 `kKeepalive` Ping 自动回 Pong 并跳过、Pong 喂
+  `SignalingKeepalive::OnPong`；`SendError` 发 `kError` 回执。单逻辑消息上限 1MiB（字段不再卡 2048B），
+  `src/p2p_wire.cc` 的信令包 body 上限收紧为 `4096-20=4076B`，与整包 4KB 契约一致。
+- 错误回执/保活载荷：`P2pSignalingErrorPayload` 固定 12B 头（`"UVSE"` + version + reason u16 BE +
+  error_code i32 BE + reserved=0）+ ≤512B detail；`P2pSignalingKeepalivePayload` 固定 16B（`"UVKA"` +
+  version + kind Ping/Pong + seq u16 BE + nonce u64 BE）。magic/version/保留位/长度/kind 全部 fail closed。
+- 统一 P2P 可观测性：新增 `include/uvpp/p2p_metrics.h`（`P2pObservedEventType` 19 类事件、
+  `P2pUdpDropReason`、`P2pObservedEvent`、`P2pEventCallback`、`EmitP2pEvent`）与
+  `include/uvpp/p2p_scenario_metrics.h` + `src/p2p_scenario_metrics.cc`（`MakeP2pScenarioMetricsCallback`
+  按固定 `ConnectionTag` 折叠，无 IP/peer_id 高基数标签）。`P2pNegotiationMachine`、`P2pModeCoordinator`、
+  `P2pKcpDataTransport`/`P2pQuicDataTransport`、`UdpMainSocket`、`PathProbe`、`P2pSignalingChannel` 均接受
+  可选 `observer`：覆盖 STUN 结果、binder 收发、打洞结果、Probe/PMTU/超时、协商阶段与选型模式、
+  模式切换请求/接受/拒绝/回滚、迁移结果、socket 端口轮换与 UDP 丢弃原因。
+- `transport::ScenarioMetrics` 扩展 `ScenarioTagSnapshot`：`stun_*`、`binder_tx/rx`、`punch_*`、
+  `path_probe_*`、`negotiate_selected_modes[5]`、`mode_switch_*`、`migrate_*`、`socket_port_rotated`、
+  `last_rotated_port`、`udp_drops[9]`、`negotiation_phases[9]` 及 `AverageStunMs/AveragePunchMs/
+  AveragePathProbeRttMs`；新增 `RecordP2p*` 直接记录 API，并在 `OnCounter/OnHistogram` 中映射
+  `p2p.*` 固定名称；模式回滚只计入 rollback（不再同时计入 rejected）。
+- 示例与部署场景：新增 `examples/p2p_negotiate.cc`（信令 QUIC/TCP 竞速胜者缓存 + 通道分片/错误回执/保活 →
+  本地 STUN 绑定 → 单 UDP 主 socket Binder/Probe + PathSet → 能力交集/确定性选型/协商状态机 transcript →
+  三模式滞回与协调切换 → `ScenarioMetrics` 汇总），`deploy_scenarios` 增加打洞/协商观测路径与输出。
+- 测试与构建：新增 `tests/test_p2p_v410.cc` 5 项（错误/保活载荷 fail-closed、通道分片+Ping/Pong+错误回执、
+  `ScenarioMetrics` 桥接字段、2000 次畸形报文 fuzz 预算、2000 次协商/取消/超时/端口轮换泄漏预算）；
+  CMake 版本升至 `4.10.0` 并注册 `src/p2p_scenario_metrics.cc` 与 `p2p_negotiate` 示例；
+  `uvpp.h` 聚合新公开头。修复信令通道头字段大端误读、错误回执预留字节导致 detail 截首字节、以及字段
+  2048B 上限与分片消息预算冲突。
+- 平台支持对齐 [`docs/SUPPORTED_PLATFORMS.md`](docs/SUPPORTED_PLATFORMS.md)：主线支持
+  Windows x86_64（Win10 20H2+/Win11）、Linux x86_64 / aarch64（Kernel ≥ 5.4）、Android aarch64
+  （Android 11 / API 30）、macOS arm64（11+）、iOS arm64（14+）；新增
+  `cmake/toolchains/linux-aarch64.cmake`、`--preset linux-aarch64` 与 CI `linux-aarch64` 交叉任务；
+  Android 工具链默认 `android-30` 并修复 `try_compile` 丢失 `ANDROID_NDK` 的配置问题；CMake 增加
+  平台基线校验（iOS/macOS/Android 低于基线直接报错，Linux 内核/Windows 版本低于基线显式告警）。
+
 ## 4.9.0
 
 ### P2P 数据面统一抽象、三模式自适应切换与 QUIC 单 socket 适配器（v4.09）

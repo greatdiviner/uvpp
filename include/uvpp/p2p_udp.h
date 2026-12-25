@@ -4,6 +4,7 @@
 
 #include <uvpp/endpoint.h>
 #include <uvpp/export.h>
+#include <uvpp/p2p_metrics.h>
 #include <uvpp/p2p_wire.h>
 #include <uvpp/result.h>
 
@@ -48,6 +49,8 @@ struct UVPP_API UdpMainSocketOptions {
   /// Invoked once after a successful bind with the final local port so the
   /// caller can regenerate host candidates for signaling.
   std::function<void(std::uint16_t)> on_port_selected;
+  /// Optional fixed-cardinality observability hook (drops + port rotation).
+  P2pEventCallback observer;
 };
 
 struct UVPP_API UdpMainSocketStats {

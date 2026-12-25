@@ -9,6 +9,7 @@
 
 #include <uvpp/endpoint.h>
 #include <uvpp/export.h>
+#include <uvpp/p2p_metrics.h>
 #include <uvpp/result.h>
 
 #include <array>
@@ -22,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <variant>
+#include <utility>
 #include <vector>
 
 namespace uvpp {
@@ -365,6 +367,8 @@ class UVPP_API P2pNegotiationMachine final
   bool initiator() const noexcept { return initiator_; }
   std::uint64_t deadline_ms() const noexcept { return deadline_ms_; }
   int last_error() const noexcept { return last_error_; }
+  /// Optional fixed-cardinality observability hook (phase + selected mode).
+  void SetObserver(P2pEventCallback observer) { observer_ = std::move(observer); }
 
   Result<P2pTransition> SendOffer(const P2pOffer& offer);
   Result<P2pTransition> ReceiveOffer(const P2pOffer& offer);
@@ -400,6 +404,7 @@ class UVPP_API P2pNegotiationMachine final
   std::optional<P2pAnswer> answer_;
   std::optional<P2pSelect> select_;
   std::optional<P2pCommit> commit_;
+  P2pEventCallback observer_;
 };
 
 #endif  // UVPP_HAS_P2P_NEGOTIATION
