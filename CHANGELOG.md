@@ -15,7 +15,10 @@
   驱动版本）；临时只改 `UVPP_VERSION_STRING` 为 `4.19.9` 时配置按预期 `FATAL_ERROR`
   提示内部不一致（随后恢复）。全量 `build/uvpp_tests` **860 tests, 0 failed**；安装到
   `/tmp/uvpp-v419-install` 后 `include/uvpp/version.h` 与源码逐字节一致，`find_package(uvpp 4.0)`
-  consumer 输出 `headers report uvpp 4.19.0, package expected 4.19.0` / `OK (libuv 1.53.0)`。
+  consumer 输出 `headers report uvpp 4.19.0, package expected 4.19.0` / `OK (libuv 1.53.0)`；
+  跨平台编译验证：Windows x86_64（Zig）、Linux aarch64（Zig）、macOS arm64（Zig）、
+  Android aarch64（NDK）均通过 `src/version.cc` 与 `tests/test_version.cc` 交叉编译，C 侧
+  `gcc -std=c11` 独立包含 `<uvpp/version.h>` 通过；iOS arm64 本机无 Xcode SDK 未实编。
 - 同步更新 `README.md`、`docs/DESIGN.md` §17.91、`docs/PLAN-VERSION-HEADER.md` §7；
   版本升至 `4.19.0`。协议线格式、公开宏/API 与 ABI 不变。
 
