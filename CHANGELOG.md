@@ -14,7 +14,9 @@
   夹具入 `tests/support/`（CMake 给 `uvpp_tests` 增加 `tests/support` include 路径）；
   54 个示例迁入 `examples/<module>/`；`scripts/build-all.ps1` 移至
   `scripts/build/build-all.ps1`。
-- **构建与版本**：`CMakeLists.txt` 的库源、测试源、示例路径全部更新为模块目录；新增
+- **构建与版本**：库源码清单拆分到 `cmake/modules/<module>.cmake`（十个模块分别维护基础
+  源列表与可选特性源列表，`CMakeLists.txt` 聚合为单一 `uvpp` 目标，条件编译分支全部引用
+  模块变量）；`CMakeLists.txt` 的库源、测试源、示例路径全部更新为模块目录；新增
   `scripts/ci/check_layers.py` 校验头文件存在、根路径清零与模块依赖方向（记录 42 条
   既有跨层依赖为基线，新增违规即失败）。`tests/package-consumer` 改为
   `find_package(uvpp 5.0 REQUIRED)`；`include/uvpp/version.h` 升至 `5.0.0`（版本字符串继续

@@ -1865,7 +1865,7 @@ include/uvpp/     公共头按模块目录组织：uvpp.h 伞头、version.h 版
 src/              实现按同名模块目录组织，内部头在 src/<module>/detail/
 tests/            unit/<module>/ 单元测试、integration/ 跨模块测试、support/ 测试夹具、package-consumer/
 examples/         54 个示例按 examples/<module>/ 归位
-cmake/            Findlibuv.cmake、包配置模板、Android/iOS 工具链
+cmake/            modules/<module>.cmake（十模块源码清单）、Findlibuv.cmake、包配置模板、toolchains/
 docs/             DESIGN.md 与各模块设计/计划文档（含 LAYOUT-MAP.md 与 PLAN-PROJECT-LAYOUT.md）
 benchmarks/       离线基准（cache_trace：命中率对比，`-DUVPP_BUILD_BENCHMARKS=ON`）
 scripts/          build/、cross/、ci/（check_layers.py 校验模块路径与依赖方向）

@@ -459,162 +459,96 @@ else()
   set(UVPP_LIBRARY_TYPE STATIC)
 endif()
 
-add_library(uvpp ${UVPP_LIBRARY_TYPE}
-  src/core/async.cc
-  src/core/cancel.cc
-  src/core/clock.cc
-  src/core/coro_io.cc
-  src/transport/endpoint.cc
-  src/core/error.cc
-  src/core/handle.cc
-  src/core/loop.cc
-  src/core/loop_thread.cc
-  src/core/loop_pool.cc
-  src/core/phases.cc
-  src/transport/pipe.cc
-  src/core/poll.cc
-  src/core/signal.cc
-  src/platform/socket_options.cc
-  src/platform/interface.cc
-  src/platform/os.cc
-  src/platform/process.cc
-  src/platform/random.cc
-  src/core/buffer.cc
-  src/core/stream.cc
-  src/transport/service.cc
-  src/transport/datagram.cc
-  src/transport/stream_client.cc
-  src/transport/stream_server.cc
-  src/platform/dns.cc
-  src/transport/dialer.cc
-  src/core/codec.cc
-  src/core/mock_stream.cc
-  src/web/filter.cc
-  src/core/hash.cc
-  src/pcdn/block.cc
-  src/pcdn/resource.cc
-  src/resilience/throttle.cc
-  src/transport/path_mtu.cc
-  src/observability/trace.cc
-  src/core/stall.cc
-  src/observability/log.cc
-  src/observability/log_mmap.cc
-  src/observability/metrics.cc
-  src/resilience/quality.cc
-  src/core/config.cc
-  src/resilience/probe.cc
-  src/resilience/bandwidth_estimator.cc
-  src/transport/connection_state.cc
-  src/transport/transport_router.cc
-  src/resilience/rate_limit.cc
-  src/core/util.cc
-  src/web/filter_deflate.cc
-  src/web/filter_crypto.cc
-  src/transport/stream_adapters.cc
-  src/transport/address.cc
-  src/transport/context.cc
-  src/transport/kind.cc
-  src/p2p/stun.cc
-  src/p2p/nat.cc
-  src/core/tlv.cc
-  src/p2p/ice.cc
-  src/p2p/turn.cc
-  src/signaling/signaling.cc
-  src/signaling/signaling_catalog.cc
-  src/signaling/signaling_query.cc
-  src/signaling/signaling_negotiate.cc
-  src/signaling/signaling_policy.cc
-  src/signaling/signaling_ops.cc
-  src/signaling/signaling_router.cc
-  src/p2p/p2p.cc
-  src/core/task.cc
-  src/transport/tcp.cc
-  src/core/timer.cc
-  src/transport/udp.cc
-  src/core/version.cc
-  src/core/work.cc)
+foreach(_uvpp_module core platform transport web p2p signaling pcdn resilience observability rpc)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/${_uvpp_module}.cmake)
+endforeach()
 
-add_library(uvpp::uvpp ALIAS uvpp)
+add_library(uvpp ${UVPP_LIBRARY_TYPE}
+  ${UVPP_CORE_SOURCES}
+  ${UVPP_PLATFORM_SOURCES}
+  ${UVPP_TRANSPORT_SOURCES}
+  ${UVPP_WEB_SOURCES}
+  ${UVPP_P2P_SOURCES}
+  ${UVPP_SIGNALING_SOURCES}
+  ${UVPP_PCDN_SOURCES}
+  ${UVPP_RESILIENCE_SOURCES}
+  ${UVPP_OBSERVABILITY_SOURCES})
+
 
 # Forward error correction: pure arithmetic over GF(256), no dependency, so it is
 # on by default - but it is still one switch away from leaving the build entirely.
 if(UVPP_TRANSPORT_MANAGER)
-  target_sources(uvpp PRIVATE src/transport/manager.cc src/transport/node.cc)
+  target_sources(uvpp PRIVATE ${UVPP_TRANSPORT_MANAGER_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_MANAGER=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_MANAGER=0)
 endif()
 
 if(UVPP_TRANSPORT_NEGOTIATE)
-  target_sources(uvpp PRIVATE src/transport/capabilities.cc)
+  target_sources(uvpp PRIVATE ${UVPP_TRANSPORT_NEGOTIATE_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_NEGOTIATE=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_NEGOTIATE=0)
 endif()
 
 if(UVPP_TRANSPORT_ADAPTERS)
-  target_sources(uvpp PRIVATE src/transport/stream_adapter.cc)
+  target_sources(uvpp PRIVATE ${UVPP_TRANSPORT_ADAPTERS_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_ADAPTERS=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_ADAPTERS=0)
 endif()
 
 if(UVPP_TRANSPORT_MULTIPATH)
-  target_sources(uvpp PRIVATE src/transport/path_set.cc src/transport/migration.cc)
+  target_sources(uvpp PRIVATE ${UVPP_TRANSPORT_MULTIPATH_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_MULTIPATH=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_MULTIPATH=0)
 endif()
 
 if(UVPP_TRANSPORT_METRICS)
-  target_sources(uvpp PRIVATE src/transport/metrics.cc)
+  target_sources(uvpp PRIVATE ${UVPP_TRANSPORT_METRICS_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_METRICS=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_METRICS=0)
 endif()
 
 if(UVPP_TRANSPORT_POLICY)
-  target_sources(uvpp PRIVATE
-    src/transport/access_policy.cc
-    src/transport/qos_policy.cc
-    src/transport/security_profile.cc)
+  target_sources(uvpp PRIVATE ${UVPP_TRANSPORT_POLICY_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_POLICY=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSPORT_POLICY=0)
 endif()
 
 if(UVPP_TRANSFER_RANGE)
-  target_sources(uvpp PRIVATE
-    src/pcdn/transfer/range.cc
-    src/pcdn/transfer/piece_source.cc)
+  target_sources(uvpp PRIVATE ${UVPP_PCDN_TRANSFER_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSFER_RANGE=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TRANSFER_RANGE=0)
 endif()
 
 if(UVPP_DISCOVERY)
-  target_sources(uvpp PRIVATE src/signaling/discovery.cc)
+  target_sources(uvpp PRIVATE ${UVPP_SIGNALING_DISCOVERY_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_DISCOVERY=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_DISCOVERY=0)
 endif()
 
 if(UVPP_TAP)
-  target_sources(uvpp PRIVATE src/resilience/tap.cc)
+  target_sources(uvpp PRIVATE ${UVPP_RESILIENCE_TAP_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TAP=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TAP=0)
 endif()
 
 if(UVPP_SIGNAL_CHANNEL)
-  target_sources(uvpp PRIVATE src/signaling/signal_channel.cc)
+  target_sources(uvpp PRIVATE ${UVPP_SIGNALING_CHANNEL_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_SIGNAL_CHANNEL=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_SIGNAL_CHANNEL=0)
 endif()
 
 if(UVPP_RPC)
-  target_sources(uvpp PRIVATE src/rpc/rpc.cc)
+  target_sources(uvpp PRIVATE ${UVPP_RPC_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_RPC=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_RPC=0)
@@ -622,7 +556,7 @@ endif()
 
 
 if(UVPP_FEC)
-  target_sources(uvpp PRIVATE src/resilience/fec.cc)
+  target_sources(uvpp PRIVATE ${UVPP_RESILIENCE_FEC_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_FEC=1)
 endif()
 
@@ -633,7 +567,7 @@ endif()
 if(UVPP_KCP)
   # Compiled straight into uvpp (a separate static lib would have to join the
   # export set, and it is not part of the public interface at all).
-  target_sources(uvpp PRIVATE src/transport/kcp.cc src/transport/kcp_stream.cc third_party/kcp/ikcp.c)
+  target_sources(uvpp PRIVATE ${UVPP_TRANSPORT_KCP_SOURCES})
   target_include_directories(uvpp SYSTEM PRIVATE third_party/kcp)
   # Vendored upstream code: build it as-is, but keep its warnings out of our log.
   if(MSVC)
@@ -643,7 +577,7 @@ if(UVPP_KCP)
   endif()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP=1)
   if(UVPP_KCP_CONV_MIGRATION)
-    target_sources(uvpp PRIVATE src/transport/kcp_migration.cc src/transport/kcp_v2.cc)
+    target_sources(uvpp PRIVATE ${UVPP_TRANSPORT_KCP_MIGRATION_SOURCES})
     target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP_CONV_MIGRATION=1)
   else()
     target_compile_definitions(uvpp PUBLIC UVPP_HAS_KCP_CONV_MIGRATION=0)
@@ -657,9 +591,7 @@ endif()
 # requires UVPP_QUIC, TLS-TCP requires UVPP_TLS, and KCP's built-in optional
 # FEC layer is compiled with UVPP_KCP_FEC (runtime opt-in per session).
 if(UVPP_P2P_NEGOTIATION)
-  target_sources(uvpp PRIVATE src/p2p/p2p_negotiate.cc src/signaling/signaling_transport.cc src/p2p/p2p_wire.cc
-                           src/p2p/p2p_transport.cc src/p2p/p2p_signaling_wire.cc
-                           src/p2p/p2p_scenario_metrics.cc)
+  target_sources(uvpp PRIVATE ${UVPP_P2P_NEGOTIATION_SOURCES} ${UVPP_SIGNALING_P2P_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_NEGOTIATION=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_NEGOTIATION=0)
@@ -667,13 +599,13 @@ endif()
 set(_uvpp_p2p_crypto_available FALSE)
 if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_CRYPTO AND (UVPP_TLS OR UVPP_FILTER_CRYPTO))
   set(_uvpp_p2p_crypto_available TRUE)
-  target_sources(uvpp PRIVATE src/p2p/p2p_crypto.cc)
+  target_sources(uvpp PRIVATE ${UVPP_P2P_CRYPTO_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_CRYPTO=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_CRYPTO=0)
 endif()
 if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_PROTOBUF_WIRE)
-  target_sources(uvpp PRIVATE src/p2p/p2p_signaling_wire.cc)
+  target_sources(uvpp PRIVATE ${UVPP_P2P_SIGNALING_WIRE_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_PROTOBUF_WIRE=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_PROTOBUF_WIRE=0)
@@ -681,19 +613,19 @@ endif()
 set(_uvpp_p2p_udp_available FALSE)
 if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_UDP)
   set(_uvpp_p2p_udp_available TRUE)
-  target_sources(uvpp PRIVATE src/p2p/p2p_udp.cc src/p2p/p2p_path.cc)
+  target_sources(uvpp PRIVATE ${UVPP_P2P_UDP_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_UDP=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_UDP=0)
 endif()
 if(_uvpp_p2p_udp_available AND UVPP_P2P_MULTI_SOCKET)
-  target_sources(uvpp PRIVATE src/p2p/p2p_socket_group.cc)
+  target_sources(uvpp PRIVATE ${UVPP_P2P_MULTI_SOCKET_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_MULTI_SOCKET=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_MULTI_SOCKET=0)
 endif()
 if(_uvpp_p2p_udp_available AND UVPP_P2P_KCP AND UVPP_KCP AND UVPP_KCP_CONV_MIGRATION)
-  target_sources(uvpp PRIVATE src/p2p/p2p_kcp.cc)
+  target_sources(uvpp PRIVATE ${UVPP_P2P_KCP_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_KCP=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_KCP=0)
@@ -729,9 +661,7 @@ endif()
 # HTTP/1.1 and WebSocket: head/body framing and frame codec. Message layers only -
 # they never touch a socket themselves, so nothing here needs a dependency.
 if(UVPP_HTTP)
-  target_sources(uvpp PRIVATE src/web/http.cc src/web/websocket.cc src/platform/url.cc src/web/compress.cc
-                              src/web/http_server.cc src/web/http_service.cc src/web/http_client.cc src/web/http_pool.cc
-                              src/web/ws_client.cc)
+  target_sources(uvpp PRIVATE ${UVPP_WEB_HTTP_SOURCES} ${UVPP_PLATFORM_URL_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_HTTP=1)
 endif()
 
@@ -740,12 +670,12 @@ endif()
 # pool flavour builds everywhere (it is also the fallback and always linked, so
 # a native backend that cannot start still leaves a working Resolver).
 if(UVPP_DNS)
-  target_sources(uvpp PRIVATE src/platform/resolve.cc src/platform/resolve_threadpool.cc)
+  target_sources(uvpp PRIVATE ${UVPP_PLATFORM_DNS_SOURCES})
   if(UVPP_DNS_NATIVE_ASYNC AND WIN32)
-    target_sources(uvpp PRIVATE src/platform/resolve_windows.cc)
+    target_sources(uvpp PRIVATE ${UVPP_PLATFORM_DNS_WINDOWS_SOURCES})
     target_compile_definitions(uvpp PRIVATE UVPP_DNS_WINDOWS=1)
   elseif(UVPP_DNS_NATIVE_ASYNC AND APPLE)
-    target_sources(uvpp PRIVATE src/platform/resolve_apple.cc)
+    target_sources(uvpp PRIVATE ${UVPP_PLATFORM_DNS_APPLE_SOURCES})
     target_compile_definitions(uvpp PRIVATE UVPP_DNS_APPLE=1)
     find_library(UVPP_CFNETWORK_FRAMEWORK CFNetwork REQUIRED)
     find_library(UVPP_COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
@@ -757,7 +687,7 @@ endif()
 # Asynchronous filesystem access: a single translation unit, no platform
 # specific code, so it builds everywhere libuv builds.
 if(UVPP_FS)
-  target_sources(uvpp PRIVATE src/platform/fs.cc)
+  target_sources(uvpp PRIVATE ${UVPP_PLATFORM_FS_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_FS=1)
 endif()
 
@@ -859,11 +789,11 @@ if(UVPP_TLS)
   if(NOT OPENSSL_FOUND)
     message(FATAL_ERROR "UVPP_TLS=ON needs OpenSSL 3 (static or shared libraries not found)")
   endif()
-  target_sources(uvpp PRIVATE src/transport/tls.cc)
+  target_sources(uvpp PRIVATE ${UVPP_TRANSPORT_TLS_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TLS=1)
   target_link_libraries(uvpp PRIVATE OpenSSL::SSL OpenSSL::Crypto)
   if(UVPP_DTLS)
-    target_sources(uvpp PRIVATE src/transport/dtls.cc)
+    target_sources(uvpp PRIVATE ${UVPP_TRANSPORT_DTLS_SOURCES})
     target_compile_definitions(uvpp PUBLIC UVPP_HAS_DTLS=1)
     message(STATUS "uvpp: DTLS enabled (OpenSSL ${OPENSSL_VERSION})")
   endif()
@@ -893,7 +823,7 @@ if(UVPP_QUIC)
     IMPORTED_LOCATION "${UVPP_MSQUIC_LIBRARY}"
     INTERFACE_INCLUDE_DIRECTORIES "${UVPP_MSQUIC_INCLUDE_DIR}"
     INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${UVPP_MSQUIC_INCLUDE_DIR}")
-  target_sources(uvpp PRIVATE src/transport/quic.cc)
+  target_sources(uvpp PRIVATE ${UVPP_TRANSPORT_QUIC_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_QUIC=1)
   target_link_libraries(uvpp PRIVATE msquic::msquic)
   # Consumers of a *static* uvpp inherit $<LINK_ONLY:msquic::msquic>, so the

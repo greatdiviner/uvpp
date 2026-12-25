@@ -1,0 +1,23 @@
+# cmake/modules/signaling.cmake — uvpp signaling 模块源码清单（单一来源）。
+
+set(UVPP_SIGNALING_SOURCES
+  src/signaling/signaling.cc
+  src/signaling/signaling_catalog.cc
+  src/signaling/signaling_query.cc
+  src/signaling/signaling_negotiate.cc
+  src/signaling/signaling_policy.cc
+  src/signaling/signaling_ops.cc
+  src/signaling/signaling_router.cc
+)
+
+set(UVPP_SIGNALING_DISCOVERY_SOURCES
+  src/signaling/discovery.cc
+)
+
+set(UVPP_SIGNALING_CHANNEL_SOURCES
+  src/signaling/signal_channel.cc
+)
+
+set(UVPP_SIGNALING_P2P_SOURCES
+  src/signaling/signaling_transport.cc
+)

@@ -1,6 +1,6 @@
 # 项目目录结构重构规划（按模块划分目录，无旧路径兼容）
 
-> 状态：**已落地（v5.0.0 工作树，待全量验收）**。基线：v4.19.1（公共头 142 个：根目录 126 个文件含
+> 状态：**已落地（v5.0.0，已提交并推送）**。基线：v4.19.1（公共头 142 个：根目录 126 个文件含
 > 根入口 `uvpp.h` / `version.h`、原有 `transport/` 14 个头与 `transfer/` 2 个头；
 > 另有 `detail/` 8 个内部头；`src/` 125 个文件；测试 104 个源文件、当前 **860 个用例**；
 > 示例 54 个）。
@@ -291,10 +291,15 @@ pcdn            -> core, platform, transport, p2p, signaling（按需）
   模块依赖方向；迁移前已有的 42 条跨模块边记录为 `GRANDFATHERED` 基线，新增越层边失败。
 - 构建：`CMakeLists.txt` 的库/测试/示例路径全部按新目录重写；`tests/package-consumer`
   改用 `find_package(uvpp 5.0 REQUIRED)`；`include/uvpp/version.h` 升到 `5.0.0`。
-  为降低一次性迁移风险，CMake 仍保持单一 `CMakeLists.txt`（所有路径已模块化），
-  `cmake/modules/*.cmake` 拆分留作后续纯构建重构，不阻塞目录结构迁移。
+  库源码清单已拆分到 `cmake/modules/<module>.cmake`（10 个模块，每个文件声明本模块基础
+  源列表与可选特性源列表），`CMakeLists.txt` 通过循环 include 并聚合为单一 `uvpp` 目标；
+  条件编译分支（KCP/TLS/QUIC/P2P/HTTP/DNS/FS/Transfer/FEC/TAP/RPC 等）均引用对应模块变量。
+  已核对拆分前后 `uvpp` 目标对象集合完全一致（114 个对象）。
 - 文档：`docs/LAYOUT-MAP.md` 记录旧->新 include 对照；`CHANGELOG.md`、`README.md`、
   `docs/DESIGN.md` §17.93、`docs/GO-COOKBOOK.md` 已同步新路径与新版本号。
-- 验收：`cmake --build build -j2` 全量编译、`./build/uvpp_tests` 全量用例、安装树
-  检查与 `tests/package-consumer`（find_package 5.0）运行；结果见提交说明与
-  `build/test_full_v500.log`（构建目录不入库）。
+- 验收：`cmake --build build -j2` 全量编译（库 + 860 用例 + 54 示例 + 基准）、
+  `./build/uvpp_tests` **860 tests, 0 failed**；安装树根目录仅 `uvpp.h`/`version.h` 且旧平铺头
+  为 0，`tests/package-consumer`（find_package 5.0）运行通过（uvpp 5.0.0 / libuv 1.53.0）；
+  Windows x86_64、Linux aarch64、macOS arm64、Android aarch64 的 `version.cc` +
+  `test_version.cc` 交叉编译通过；`scripts/ci/check_layers.py` 通过（0 new violations）。
+  CMake 模块化后重新配置、重链并复跑全量单测通过。

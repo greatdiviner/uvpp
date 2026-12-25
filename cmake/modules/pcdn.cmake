@@ -1,0 +1,11 @@
+# cmake/modules/pcdn.cmake — uvpp pcdn 模块源码清单（单一来源）。
+
+set(UVPP_PCDN_SOURCES
+  src/pcdn/block.cc
+  src/pcdn/resource.cc
+)
+
+set(UVPP_PCDN_TRANSFER_SOURCES
+  src/pcdn/transfer/range.cc
+  src/pcdn/transfer/piece_source.cc
+)

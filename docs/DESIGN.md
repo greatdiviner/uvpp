@@ -5278,7 +5278,8 @@ transport / web / p2p / signaling / pcdn / resilience / observability / rpc`。1
 所有代码与 consumer 直接使用新的 `<uvpp/<module>/...>` 路径，旧到新映射由
 `docs/LAYOUT-MAP.md` 给出，`scripts/ci/check_layers.py` 强制检查头文件归属、根目录仅允许
 `uvpp.h`/`version.h`、include 路径存在以及不新增跨模块依赖（迁移前已存在的 42 条跨层边
-记录为基线）。`CMakeLists.txt` 的源/测试/示例清单同步改为模块路径；`tests/package-consumer`
+记录为基线）。库源码清单拆分到 `cmake/modules/<module>.cmake`（基础源与可选特性源分别列表），
+`CMakeLists.txt` 聚合为单一 `uvpp` 目标；测试/示例清单同步改为模块路径；`tests/package-consumer`
 升级为 `find_package(uvpp 5.0 REQUIRED)`；版本升至 `5.0.0`。公共符号、`uvpp::` 命名空间、
 CMake 选项与协议线格式不变，但 include 路径变更是 BREAKING。
 
