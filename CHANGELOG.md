@@ -1,3 +1,26 @@
+## 4.18.0
+
+### 公共版本号头文件：源码树 include/uvpp/version.h、VersionString 与一致性守卫（v4.18）
+
+- 新增纳入版本控制的公开头 `include/uvpp/version.h`，保留
+  `UVPP_VERSION_MAJOR/MINOR/PATCH/STRING/NUMBER` 宏，新增
+  `UVPP_VERSION_AT_LEAST(major, minor, patch)` 编译期判断；C 侧只使用纯宏，C++ 侧只在
+  `#ifdef __cplusplus` 下包含 `uvpp/export.h` 并声明 `uvpp::VersionString()` /
+  `uvpp::LibuvVersionString()`，不引入 libuv 头或其它依赖。
+- `src/version.cc` 实现 `VersionString()` 返回 `UVPP_VERSION_STRING`；libuv 最低版本
+  `static_assert` 与 `LibuvVersionString()` 保持不变。
+- CMake：删除 `cmake/version.h.in`、`configure_file`、`generated` 构建包含路径与单独
+  安装生成头的规则，`install(DIRECTORY include/uvpp)` 统一安装源码头；新增配置期一致性
+  校验，读取头文件 major/minor/patch/string 并与 `project(VERSION ...)` 逐项比对，不一致
+  直接 `FATAL_ERROR` 并指明两处修改位置。
+- 测试：新增 `tests/test_version.cc` 2 项（仅包含 `<uvpp/version.h>` 验证宏自洽与
+  `UVPP_VERSION_AT_LEAST` 边界；运行时查询与头宏一致、libuv 版本非空）；
+  `tests/package-consumer` 增加 `uvpp::VersionString()` 与头宏一致检查。CMake 版本升至
+  `4.18.0`。
+- 同步修正 `tests/package-consumer/CMakeLists.txt` 的 `find_package(uvpp)` 请求从 `3.29` 到 `4.0`（v4 包使用 `SameMajorVersion` 兼容策略，旧请求会拒绝 4.x）。
+- 验证：`build/uvpp_tests` 全量 **860 tests, 0 failed（106 组）**；安装到临时前缀后 `include/uvpp/version.h` 与源码逐字节一致且不再安装旧生成头，`find_package(uvpp 4.0)` consumer 编译运行通过（报告 uvpp 4.18.0 / libuv 1.53.0）；人工把版本头 patch 改为 9 时 CMake 配置按预期失败并提示两处版本不一致；Windows x86_64（Zig）、Linux aarch64（Zig）、macOS arm64（Zig）、Android aarch64（NDK）均通过 `src/version.cc` 与 `tests/test_version.cc` 交叉编译，C 侧 `gcc -std=c11` 独立包含 `<uvpp/version.h>` 通过；Linux x86_64 本机全量构建与测试通过；iOS arm64 本机无 Xcode SDK 未实编。
+  README、`docs/DESIGN.md` §17.90、`docs/PLAN-VERSION-HEADER.md` 同步为已落地。
+
 ## 4.17.0
 
 ### KCP 只保留 64 位 conv：唯一 29B 内核与全链路 uint64（v4.17）

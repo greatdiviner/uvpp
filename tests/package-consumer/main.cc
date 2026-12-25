@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Smoke test for the installed package: include the umbrella header through
-// #include <uvpp/uvpp.h> (generated version.h included), run one timer, drive one
+// #include <uvpp/uvpp.h> (public version.h included), run one timer, drive one
 // connection through the virtual `Listener` / `Stream` pairs, exit non-zero on
 // any failure. It deliberately uses only the parts of the API that no build
 // option can switch off. The transport half matters for shared builds: a
@@ -73,6 +73,10 @@ int main() {
               UVPP_VERSION_STRING, UVPP_EXPECTED_PACKAGE_VERSION);
   if (std::strcmp(UVPP_VERSION_STRING, UVPP_EXPECTED_PACKAGE_VERSION) != 0) {
     std::fprintf(stderr, "consumer: header and package versions disagree\n");
+    return 1;
+  }
+  if (std::strcmp(uvpp::VersionString(), UVPP_VERSION_STRING) != 0) {
+    std::fprintf(stderr, "consumer: runtime VersionString disagrees with header\n");
     return 1;
   }
 

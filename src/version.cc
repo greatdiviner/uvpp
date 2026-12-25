@@ -9,6 +9,8 @@
 
 #include <uv.h>
 
+#include <uvpp/version.h>
+
 namespace {
 
 // 1.41.0: uv_pipe_bind2 / uv_pipe_connect2 (length aware names, the only way
@@ -29,6 +31,9 @@ const char* kLibuvVersionAnchor = uv_version_string();
 }  // namespace
 
 namespace uvpp {
+
+/// uvpp version string, identical to UVPP_VERSION_STRING.
+const char* VersionString() noexcept { return UVPP_VERSION_STRING; }
 
 /// libuv version uvpp was compiled against, e.g. "1.53.0".
 const char* LibuvVersionString() noexcept { return kLibuvVersionAnchor; }

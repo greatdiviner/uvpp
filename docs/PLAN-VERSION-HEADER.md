@@ -1,6 +1,6 @@
 # PLAN-VERSION-HEADER：uvpp 版本号头文件
 
-> 状态：**待实施（目标 v4.18.0）**。范围：把当前仅在构建/安装树生成的
+> 状态：**已落地（v4.18.0）**。范围：把当前仅在构建/安装树生成的
 > `uvpp/version.h` 收敛为源码树内的公开头文件，并补齐运行时版本查询 API。
 > 不影响 v4.17.0 已发布的 64 位 conv KCP 实现。
 
@@ -117,14 +117,14 @@ UVPP_API const char* LibuvVersionString() noexcept;
 
 ## 5. 实施顺序与检查表
 
-- [ ] 1. 新建 `include/uvpp/version.h`，把 `cmake/version.h.in` 的宏与
+- [x] 1. 新建 `include/uvpp/version.h`，把 `cmake/version.h.in` 的宏与
       `VersionString()` 声明迁入；`src/version.cc` 实现 `VersionString()`。
-- [ ] 2. CMake 删除 `configure_file`/生成 include 路径/单独 install，新增
+- [x] 2. CMake 删除 `configure_file`/生成 include 路径/单独 install，新增
       `project(VERSION)` 与头宏一致性校验；删除 `cmake/version.h.in`。
-- [ ] 3. 新增 `tests/test_version.cc` 并接入 `CMakeLists.txt` 测试源列表。
-- [ ] 4. 跑全量测试、安装与 `find_package` consumer、四平台交叉编译；更新
+- [x] 3. 新增 `tests/test_version.cc` 并接入 `CMakeLists.txt` 测试源列表。
+- [x] 4. 跑全量测试、安装与 `find_package` consumer、四平台交叉编译；更新
       `README.md`/`docs/DESIGN.md`/`CHANGELOG.md`，版本升至 `4.18.0`。
-- [ ] 5. 自查后提交并推送 GitHub `main`。
+- [x] 5. 自查后提交并推送 GitHub `main`。
 
 ## 6. 风险与回滚
 

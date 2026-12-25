@@ -5219,6 +5219,27 @@ UVKC Ping/Pong 协商路径，KCP 在库内只有一种会话标识与线格式�
   5 项：29B 单帧、64 位 conv 端到端回环、丢包重传、AEAD demux 篡改隔离、认证源迁移保持
   conv），全量 `build/uvpp_tests` 与四平台交叉编译见 CHANGELOG v4.17.0。
 
+### 17.90 公共版本号头文件与版本一致性守卫（v4.18）
+
+v4.18 把原先只在构建/安装树生成的 `uvpp/version.h` 收敛为源码树内的公开头文件
+`include/uvpp/version.h`：直接 `#include <uvpp/version.h>` 即可在未执行 CMake configure
+的源码环境中解析，安装时随 `install(DIRECTORY include/uvpp ...)` 一起落盘；删除
+`cmake/version.h.in`、`configure_file`、`generated` 构建包含路径与单独安装生成头的规则，
+消除同名头文件双来源。
+
+头文件保持 C/C++ 双可用：宏区（`UVPP_VERSION_MAJOR/MINOR/PATCH/STRING/NUMBER` 与
+`UVPP_VERSION_AT_LEAST(major, minor, patch)`）不依赖任何头，可供 C 代码和 `#if` 使用；
+`#ifdef __cplusplus` 区只包含 `uvpp/export.h`，声明 `uvpp::VersionString()`（返回
+`UVPP_VERSION_STRING`）与保留的 `uvpp::LibuvVersionString()`。实现位于 `src/version.cc`，
+libuv 最低版本 `static_assert` 不变。
+
+版本号仍以顶层 `CMakeLists.txt` 的 `project(uvpp VERSION X.Y.Z)` 为准；配置阶段读取
+`include/uvpp/version.h` 的 major/minor/patch 与字符串宏，与 `PROJECT_VERSION` 逐项比对，
+不一致直接 `FATAL_ERROR` 并指明两处修改位置，避免 bump 版本时漏改。版本升至 `4.18.0`；
+`tests/test_version.cc` 只包含 `<uvpp/version.h>` 验证宏自洽、`UVPP_VERSION_AT_LEAST`
+边界与运行时查询，`tests/package-consumer` 增加 `VersionString()` 与头宏一致检查。
+协议线格式、ABI 数据结构与 KCP 64 位 conv 实现均不变。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 4.17.0
+  VERSION 4.18.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -111,14 +111,32 @@ elseif(MSVC AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 19.35)
 endif()
 
 # ---------------------------------------------------------------------------
-# Version header
+# Version header consistency check
 # ---------------------------------------------------------------------------
-# project(... VERSION ...) is the one place the version lives; uvpp.h used to
-# carry a second copy of the numbers and they drift apart on the first bump.
-configure_file(
-  "${CMAKE_CURRENT_LIST_DIR}/cmake/version.h.in"
-  "${CMAKE_CURRENT_BINARY_DIR}/generated/uvpp/version.h"
-  @ONLY)
+# include/uvpp/version.h is a checked-in public header. project(VERSION ...)
+# remains the canonical version used by CMake/package metadata; make sure the
+# checked-in header agrees instead of letting the two drift apart on a bump.
+file(READ "${CMAKE_CURRENT_LIST_DIR}/include/uvpp/version.h" _uvpp_version_header)
+string(REGEX MATCH "#define[ \t]+UVPP_VERSION_MAJOR[ \t]+([0-9]+)" _uvpp_version_match "${_uvpp_version_header}")
+set(_uvpp_header_major "${CMAKE_MATCH_1}")
+string(REGEX MATCH "#define[ \t]+UVPP_VERSION_MINOR[ \t]+([0-9]+)" _uvpp_version_match "${_uvpp_version_header}")
+set(_uvpp_header_minor "${CMAKE_MATCH_1}")
+string(REGEX MATCH "#define[ \t]+UVPP_VERSION_PATCH[ \t]+([0-9]+)" _uvpp_version_match "${_uvpp_version_header}")
+set(_uvpp_header_patch "${CMAKE_MATCH_1}")
+string(REGEX MATCH "#define[ \t]+UVPP_VERSION_STRING[ \t]+\"([0-9]+\.[0-9]+\.[0-9]+)\"" _uvpp_version_match "${_uvpp_version_header}")
+set(_uvpp_header_string "${CMAKE_MATCH_1}")
+if(NOT "${_uvpp_header_major}" STREQUAL "${PROJECT_VERSION_MAJOR}" OR
+   NOT "${_uvpp_header_minor}" STREQUAL "${PROJECT_VERSION_MINOR}" OR
+   NOT "${_uvpp_header_patch}" STREQUAL "${PROJECT_VERSION_PATCH}" OR
+   NOT "${_uvpp_header_string}" STREQUAL "${PROJECT_VERSION}")
+  message(FATAL_ERROR
+    "uvpp version mismatch: CMakeLists.txt project() is ${PROJECT_VERSION}, "
+    "but include/uvpp/version.h reports "
+    "${_uvpp_header_major}.${_uvpp_header_minor}.${_uvpp_header_patch} "
+    "('${_uvpp_header_string}'). Update both files together: "
+    "project(uvpp VERSION ...) in CMakeLists.txt and UVPP_VERSION_* in "
+    "include/uvpp/version.h.")
+endif()
 
 # ---------------------------------------------------------------------------
 # Options
@@ -1010,7 +1028,6 @@ set_target_properties(uvpp PROPERTIES
 
 target_include_directories(uvpp PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 
 # Public headers include <uv.h>, and consumers have historically been able to
@@ -1062,6 +1079,7 @@ if(UVPP_BUILD_TESTS)
     tests/test_signal.cc
     tests/test_work.cc
     tests/test_lifetime.cc
+    tests/test_version.cc
     tests/test_pipe.cc
     tests/test_tcp.cc
     tests/test_udp.cc
@@ -1306,8 +1324,6 @@ if(UVPP_INSTALL)
     INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
   install(DIRECTORY include/uvpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/uvpp/version.h"
-          DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/uvpp)
   install(FILES cmake/Findlibuv.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/uvpp)
 
   include(CMakePackageConfigHelpers)
