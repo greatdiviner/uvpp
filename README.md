@@ -1396,6 +1396,8 @@ auto status = co_await child->Wait();                  // Result<ExitStatus>
 
 > 跨平台双时钟抽象（`uptime_clock` 系统休眠暂停 / `continuous_clock` 休眠继续走时）、平台降级、`Timer` 时钟源选择与冻结恢复定时器补偿的规划见 [`docs/PLAN-CLOCK.md`](docs/PLAN-CLOCK.md)。
 
+> IPv4/IPv6 可用性与 NAT 两轴行为判定、自建 STUN 探测服务端（RFC 5780 双 IP/双端口/双栈）及与 P2P 建联/调度上报对接的规划见 [`docs/PLAN-IP-NAT-DISCOVERY.md`](docs/PLAN-IP-NAT-DISCOVERY.md)（依赖 `PLAN-CLOCK` 的 `clock::uptime_ns()`）。
+
 libuv 的定时器、`uv_now`、`uv_hrtime` 都是单调时钟，RTT、重传超时、拥塞窗口、限速令牌必须建立在同一个时基上，否则系统时间被 NTP 拨一下就出现"负延迟"。uvpp 把这件事固定成两条：
 
 ```cpp
