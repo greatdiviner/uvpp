@@ -158,6 +158,66 @@ bool ValidUtf8(std::string_view text) {
   return true;
 }
 
+/// Incremental RFC 3629 decoder used while a text frame is still arriving.
+///
+/// `ValidUtf8` answers "is this complete string valid". A peer that sends an
+/// invalid sequence mid-frame must be failed *now*, not after the rest of the
+/// message arrives (Autobahn 6.4.x, fail fast on UTF-8), so validation cannot
+/// wait for the message boundary: this state machine rejects a byte the moment
+/// the byte already decides the outcome (bad lead byte, bad continuation, or a
+/// second byte that can only encode an overlong/surrogate/out-of-range value),
+/// and tolerates a sequence that is merely cut off at a fragment boundary.
+struct Utf8Stream {
+  int need = 0;          // continuation bytes still owed
+  int extra = 0;         // continuation bytes the lead byte announced
+  unsigned char lead = 0;
+  std::uint32_t code = 0;
+
+  bool Feed(std::string_view bytes) {
+    for (const unsigned char b : bytes) {
+      if (need == 0) {
+        if (b < 0x80) continue;
+        if (b >= 0xC2 && b <= 0xDF) {
+          need = 1; extra = 1; lead = b; code = b & 0x1F;
+        } else if (b >= 0xE0 && b <= 0xEF) {
+          need = 2; extra = 2; lead = b; code = b & 0x0F;
+        } else if (b >= 0xF0 && b <= 0xF4) {
+          need = 3; extra = 3; lead = b; code = b & 0x07;
+        } else {
+          return false;
+        }
+        continue;
+      }
+      if ((b & 0xC0) != 0x80) return false;
+      if (need == extra) {
+        // The second byte alone decides whether a 3-/4-byte sequence can be
+        // in range: E0 A0..BF (no overlong), ED 80..9F (no surrogate),
+        // F0 90..BF (no overlong), F4 80..8F (<= U+10FFFF).
+        if (lead == 0xE0 && b < 0xA0) return false;
+        if (lead == 0xED && b > 0x9F) return false;
+        if (lead == 0xF0 && b < 0x90) return false;
+        if (lead == 0xF4 && b > 0x8F) return false;
+      }
+      code = (code << 6) | (b & 0x3F);
+      --need;
+      if (need == 0) {
+        if (extra == 1 && code < 0x80) return false;
+        if (extra == 2 && code < 0x800) return false;
+        if (extra == 3 && code < 0x10000) return false;
+        if (code >= 0xD800 && code <= 0xDFFF) return false;
+        if (code > 0x10FFFF) return false;
+        extra = 0;
+        lead = 0;
+        code = 0;
+      }
+    }
+    return true;
+  }
+
+  /// True when no multi-byte sequence is left half-finished.
+  bool Complete() const { return need == 0; }
+};
+
 bool ValidCloseCode(std::uint16_t code) {
   if (code >= 3000 && code <= 4999) return true;
   switch (code) {
@@ -541,14 +601,35 @@ struct Connection::Impl {
     co_return header;
   }
 
-  Task<Result<void>> ReadPayload(const FrameHeader& header, std::string* out, CancelToken token) {
-    auto data = co_await ReadExact(static_cast<std::size_t>(header.length), out, token);
-    if (!data) co_return Error(data.error());
-    if (header.masked) {
-      for (std::size_t i = 0; i < out->size(); ++i) {
-        (*out)[i] = static_cast<char>(static_cast<unsigned char>((*out)[i]) ^
-                                      header.mask[i % 4]);
+  /// Reads one frame payload. When `utf8` is non-null every byte is fed to the
+  /// incremental decoder as soon as it arrives from the transport, so an
+  /// invalid sequence in the middle of a still-arriving frame fails the
+  /// connection without waiting for the frame (or message) to finish.
+  Task<Result<void>> ReadPayload(const FrameHeader& header, std::string* out, CancelToken token,
+                                 Utf8Stream* utf8 = nullptr) {
+    const std::size_t size = static_cast<std::size_t>(header.length);
+    out->clear();
+    if (size == 0) co_return Result<void>();
+    out->reserve(size);
+    std::size_t offset = 0;
+    while (offset < size) {
+      if (buffer.empty()) {
+        auto filled = co_await Fill(token);
+        if (!filled) co_return Error(filled.error());
+        if (!*filled) co_return Error(UV_EOF);
       }
+      const std::size_t take = std::min(buffer.size(), size - offset);
+      std::string piece(buffer.data(), take);
+      buffer.erase(0, take);
+      if (header.masked) {
+        for (std::size_t i = 0; i < take; ++i) {
+          piece[i] = static_cast<char>(
+              static_cast<unsigned char>(piece[i]) ^ header.mask[(offset + i) % 4]);
+        }
+      }
+      if (utf8 != nullptr && !utf8->Feed(piece)) co_return Error(UV_EPROTO);
+      out->append(piece);
+      offset += take;
     }
     co_return Result<void>();
   }
@@ -675,6 +756,7 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
   bool started = false;
   bool compressed = false;
   Message message;
+  Utf8Stream utf8;
 
   for (;;) {
     auto hdr_result = co_await impl_->ReadFrameHeader(token);
@@ -761,9 +843,18 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
       co_return co_await impl_->Fail(UV_EMSGSIZE, 1009);
     }
 
+    const bool check_utf8 =
+        impl_->options.validate_utf8 && !compressed && message.opcode == Opcode::kText;
     std::string payload;
-    auto read = co_await impl_->ReadPayload(hdr, &payload, token);
-    if (!read) co_return Error(read.error());
+    auto read = co_await impl_->ReadPayload(hdr, &payload, token, check_utf8 ? &utf8 : nullptr);
+    if (!read) {
+      // UV_EPROTO from ReadPayload is the incremental UTF-8 decoder saying the
+      // bytes already received cannot be valid: fail fast with 1007.
+      if (check_utf8 && read.error() == UV_EPROTO) {
+        co_return co_await impl_->Fail(UV_EPROTO, 1007);
+      }
+      co_return Error(read.error());
+    }
     message.payload += payload;
 
     if (!hdr.fin) continue;
@@ -777,9 +868,10 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
       message.payload = std::move(*plain);
     }
 
-    if (message.opcode == Opcode::kText && impl_->options.validate_utf8 &&
-        !ValidUtf8(message.payload)) {
-      co_return co_await impl_->Fail(UV_EPROTO, 1007);
+    if (message.opcode == Opcode::kText && impl_->options.validate_utf8) {
+      if (compressed ? !ValidUtf8(message.payload) : !utf8.Complete()) {
+        co_return co_await impl_->Fail(UV_EPROTO, 1007);
+      }
     }
     co_return message;
   }

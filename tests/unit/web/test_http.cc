@@ -184,6 +184,33 @@ Task<void> WriteWholeRequest(Connection* connection, Outcome* out) {
   out->done.store(1);
 }
 
+Task<void> ParseResponseHead(Connection* connection, Outcome* out) {
+  auto response = co_await connection->ReadResponse();
+  if (!response) {
+    out->error = response.error();
+    out->done.store(1);
+    co_return;
+  }
+  out->status = response->status;
+  out->flag = connection->body_pending();
+  out->keep_alive = connection->keep_alive();
+  out->done.store(1);
+}
+
+Task<void> ReadTwoResponses(Connection* connection, Outcome* out) {
+  auto first = co_await connection->ReadResponse();
+  if (!first) {
+    out->error = first.error();
+    out->done.store(1);
+    co_return;
+  }
+  out->status = first->status;
+  auto second = co_await connection->ReadResponse();
+  out->error = second ? 0 : second.error();
+  out->keep_alive = connection->keep_alive();
+  out->done.store(1);
+}
+
 Task<void> DrawTwoRequests(Connection* connection, Outcome* out) {
   // The first body is deliberately never read: the layer has to drain it before
   // the second head can be trusted.
@@ -778,6 +805,52 @@ UVPP_TEST(http, header_injection_is_refused) {
 }
 
 // --- reuse ---------------------------------------------------------------------------
+
+UVPP_TEST(http, keep_alive_answers_no_while_a_body_is_pending) {
+  LoopThread thread("uvpp.http.pending_body");
+  CHECK_EQ(thread.Start(), 0);
+
+  auto stream = MockStream::Create(thread.loop());
+  stream->Feed("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd");
+  auto connection = Make(stream);
+
+  Outcome head;
+  UVPP_GO(thread.loop(), ParseResponseHead(connection.get(), &head));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return head.done.load() == 1; }, 5s));
+  CHECK_EQ(head.error, 0);
+  CHECK_TRUE(head.flag);          // the body is still on the wire
+  CHECK_FALSE(head.keep_alive);   // so no second message may start
+
+  Outcome body;
+  UVPP_GO(thread.loop(), ReadWholeBody(connection.get(), &body));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return body.done.load() == 1; }, 5s));
+  CHECK_EQ(body.error, 0);
+  CHECK_EQ(body.text, std::string("abcd"));
+  CHECK_TRUE(body.keep_alive);    // consumed: reusable again
+
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(http, an_unread_body_over_the_drain_bound_refuses_the_next_head) {
+  LoopThread thread("uvpp.http.drain_bound");
+  CHECK_EQ(thread.Start(), 0);
+
+  std::string wire = "HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n";
+  wire.append(100000, 'x');
+  auto stream = MockStream::Create(thread.loop());
+  stream->Feed(wire);
+  auto connection = Make(stream);
+
+  Outcome out;
+  UVPP_GO(thread.loop(), ReadTwoResponses(connection.get(), &out));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return out.done.load() == 1; }, 5s));
+  CHECK_EQ(out.error, static_cast<int>(UV_EPROTO));  // never a head from a desynced stream
+  CHECK_FALSE(out.keep_alive);                        // and the connection is spent
+
+  thread.Stop();
+  thread.Join();
+}
 
 UVPP_TEST(http, an_unread_body_is_drained_before_the_next_head) {
   LoopThread thread("uvpp.http.drain");

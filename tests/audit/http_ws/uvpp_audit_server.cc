@@ -8,7 +8,9 @@
 #include <uvpp/uvpp.h>
 #include <uvpp/web/http_content.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -196,6 +198,31 @@ Task<void> Run(std::vector<std::string> args) {
     auto result = co_await ServeContent(ctx, payload, content);
     (void)result;
   });
+  // Streaming 100 MiB with backpressure (R-01): the handler blocks on the stream
+  // watermark instead of buffering, so a 1 KB/s reader must not grow server RSS.
+  server->OnGet("/huge", [](RequestContext& ctx) -> Task<void> {
+    std::uint64_t total = 100ull * 1024 * 1024;
+    const std::string requested = QueryValue(ctx.query(), "bytes");
+    if (!requested.empty()) {
+      try {
+        total = std::stoull(requested);
+      } catch (...) {
+        total = 100ull * 1024 * 1024;
+      }
+    }
+    auto head = co_await ctx.WriteHead(200, "application/octet-stream");
+    if (!head) co_return;
+    const std::string piece(64 * 1024, 'h');
+    std::uint64_t sent = 0;
+    while (sent < total) {
+      const std::size_t take =
+          static_cast<std::size_t>(std::min<std::uint64_t>(piece.size(), total - sent));
+      auto wrote = co_await ctx.connection().WriteBody(std::string_view(piece.data(), take));
+      if (!wrote) co_return;
+      sent += take;
+    }
+    co_await ctx.connection().EndBody();
+  });
   server->OnAny("/any", [](RequestContext& ctx) -> Task<void> {
     std::string body = std::string(ctx.request().method_text) + ":" + std::string(ctx.body());
     co_await ctx.Respond(200, body);
@@ -259,8 +286,8 @@ Task<void> Run(std::vector<std::string> args) {
     }
     co_await ctx.Respond(head, "status-body");
   });
-  server->OnWebSocket("/ws", [](RequestContext& ctx,
-                                std::shared_ptr<uvpp::ws::Connection> socket) -> Task<void> {
+  auto echo = [](RequestContext& ctx,
+                 std::shared_ptr<uvpp::ws::Connection> socket) -> Task<void> {
     (void)ctx;
     for (;;) {
       auto message = co_await socket->ReadMessage();
@@ -268,7 +295,10 @@ Task<void> Run(std::vector<std::string> args) {
       if ((*message).opcode == uvpp::ws::Opcode::kClose) co_return;
       if (!(co_await socket->WriteMessage((*message).opcode, (*message).payload))) co_return;
     }
-  });
+  };
+  server->OnWebSocket("/ws", echo);
+  // Autobahn's fuzzing client connects to the base URL ("/") for /runCase.
+  server->OnWebSocket("/", echo);
 
   std::printf("READY %d\n", static_cast<int>(server->local_endpoint().port()));
   std::fflush(stdout);

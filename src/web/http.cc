@@ -413,15 +413,27 @@ struct Connection::Impl {
     if (body == Body::kNone || body == Body::kDone) co_return Result<void>();
     std::string sink;
     std::size_t total = 0;
+    // A drain that could not finish leaves the stream at an unknown offset: mark
+    // it unusable *before* returning, so a caller that only looks at
+    // `keep_alive()` cannot put a desynchronised connection back into a pool.
+    auto poison = [this]() {
+      drain_poisoned = true;
+      keep_alive = false;
+    };
     for (;;) {
       auto piece = co_await ReadBodyChunkImpl(&sink, token);
-      if (!piece) co_return Error(piece.error());
+      if (!piece) {
+        poison();
+        co_return Error(piece.error());
+      }
       if (*piece == 0) break;
       total += *piece;
-      if (total > 64 * 1024) co_return Error(UV_EPROTO);
+      if (total > 64 * 1024) {
+        poison();
+        co_return Error(UV_EPROTO);
+      }
     }
-    drain_poisoned = true;
-    keep_alive = false;
+    poison();
     co_return Result<void>();
   }
 
@@ -931,7 +943,10 @@ std::string Connection::TakeBuffered() {
 
 bool Connection::body_pending() const { return impl_->body_pending; }
 
-bool Connection::keep_alive() const { return impl_->keep_alive; }
+// `keep_alive()` answers "may another message be exchanged *now*": a response body
+// that the caller has not finished consumes the wire, so a pending body makes the
+// answer no even when the head itself allowed reuse (RFC 9112, message length).
+bool Connection::keep_alive() const { return impl_->keep_alive && !impl_->body_pending; }
 
 const Headers& Connection::trailers() const { return impl_->trailers; }
 

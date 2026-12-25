@@ -340,7 +340,7 @@
     "level": "P0",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=3xavATdfYiXmkHC3C5DPhmLl0hw= expected=3xavATdfYiXmkHC3C5DPhmLl0hw= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=AhYJb+yjpVvfj3BNiKwpi2aAeUc= expected=AhYJb+yjpVvfj3BNiKwpi2aAeUc= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -348,7 +348,7 @@
     "level": "P1",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=3xavATdfYiXmkHC3C5DPhmLl0hw= expected=3xavATdfYiXmkHC3C5DPhmLl0hw=",
+    "detail": "accept=AhYJb+yjpVvfj3BNiKwpi2aAeUc= expected=AhYJb+yjpVvfj3BNiKwpi2aAeUc=",
     "evidence": ""
   },
   {
@@ -504,6 +504,14 @@
     "evidence": ""
   },
   {
+    "id": "H-20",
+    "level": "P0",
+    "name": "复用前读干净（未读完 body 不复用）",
+    "status": "PASS",
+    "detail": "partial={'status': '200', 'read': '32768', 'body_pending_before': '1', 'second_error': '-71', 'second_status': '0', 'keep_alive': '0'} rc=0",
+    "evidence": ""
+  },
+  {
     "id": "IOP-05",
     "level": "P0",
     "name": "curl 作客户端打 uvpp 服务端",
@@ -516,7 +524,7 @@
     "level": "P1",
     "name": "idle 超时",
     "status": "PASS",
-    "detail": "closed=True elapsed=0.301s",
+    "detail": "closed=True elapsed=0.300s",
     "evidence": ""
   },
   {
@@ -525,6 +533,14 @@
     "name": "慢速头部",
     "status": "PASS",
     "detail": "connection_closed_during_slow_head=True",
+    "evidence": ""
+  },
+  {
+    "id": "R-01",
+    "level": "P0",
+    "name": "写背压（1 KB/s 慢读 100 MB）",
+    "status": "PASS",
+    "detail": "baseline_rss=1408KB peak_rss=1792KB growth=0.4MiB received=9323B elapsed=10.0s unsent=104848277B",
     "evidence": ""
   },
   {
@@ -900,7 +916,7 @@
     "level": "INFO",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=SW8QCYO8n10n/GLscuF8G2RH1Qc= expected=SW8QCYO8n10n/GLscuF8G2RH1Qc= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=MgGIHgHjQpi7xqbR0xm3LuipXYg= expected=MgGIHgHjQpi7xqbR0xm3LuipXYg= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -908,7 +924,7 @@
     "level": "INFO",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=SW8QCYO8n10n/GLscuF8G2RH1Qc= expected=SW8QCYO8n10n/GLscuF8G2RH1Qc=",
+    "detail": "accept=MgGIHgHjQpi7xqbR0xm3LuipXYg= expected=MgGIHgHjQpi7xqbR0xm3LuipXYg=",
     "evidence": ""
   },
   {
@@ -1068,7 +1084,7 @@
     "level": "INFO",
     "name": "idle 超时",
     "status": "PASS",
-    "detail": "closed=True elapsed=0.301s",
+    "detail": "closed=True elapsed=0.302s",
     "evidence": ""
   },
   {
@@ -1452,7 +1468,7 @@
     "level": "INFO",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=p/RqIRfXurLxeXQLRlYmb2SXPTA= expected=p/RqIRfXurLxeXQLRlYmb2SXPTA= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=8uyre+cP4LpBlwqCM1IZ/k7/Low= expected=8uyre+cP4LpBlwqCM1IZ/k7/Low= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -1460,7 +1476,7 @@
     "level": "INFO",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=p/RqIRfXurLxeXQLRlYmb2SXPTA= expected=p/RqIRfXurLxeXQLRlYmb2SXPTA=",
+    "detail": "accept=8uyre+cP4LpBlwqCM1IZ/k7/Low= expected=8uyre+cP4LpBlwqCM1IZ/k7/Low=",
     "evidence": ""
   },
   {
@@ -1648,6 +1664,22 @@
     "evidence": ""
   },
   {
+    "id": "S-05",
+    "level": "P0",
+    "name": "close_notify 后 length-until-close",
+    "status": "PASS",
+    "detail": "rc=0 status=200 body_len=4096 elapsed=0.08s close_notify_bytes=24 client_closed_after_ms=42 server_error=",
+    "evidence": ""
+  },
+  {
+    "id": "S-05ctl",
+    "level": "INFO",
+    "name": "S-05 负向对照（不发 alert 不关 TCP 必须挂起）",
+    "status": "PASS",
+    "detail": "no_alert_no_fin rc=2 fields={'error': '-125'} elapsed=1.54s stalled=True",
+    "evidence": ""
+  },
+  {
     "id": "H-57",
     "level": "P0",
     "name": "Range 与 Encoding 冲突",
@@ -1661,6 +1693,30 @@
     "name": "IPv6 字面量 URL",
     "status": "PASS",
     "detail": "result={'status': '200', 'body_len': '11', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''} rc=0",
+    "evidence": ""
+  },
+  {
+    "id": "IOP-01",
+    "level": "P0",
+    "name": "nginx 1.24+ 互操作",
+    "status": "PASS",
+    "detail": "nginx version: nginx/1.26.2; get=200/1048576 range=206/100 keepalive={'r0': '200/1048576/new', 'r1': '200/1048576/reuse', 'r2': '200/1048576/reuse'} 304=304/0 etag=\"6b2ea286-100000\" proxy_range=206 body=100 cr=bytes 0-99/1048576 proxy_chunked=200 te=chunked expect100=interim100/final200 proxy_304=304 etag=\"11-c99dd888e3a59360\"",
+    "evidence": ""
+  },
+  {
+    "id": "IOP-06",
+    "level": "P0",
+    "name": "真实浏览器 HTTP/HTTPS/WS/WSS",
+    "status": "PASS",
+    "detail": "Chromium 146.0.7680.31 {\"http_get\": \"200:11\", \"http_post\": \"200:hello-browser\", \"http_404\": \"404\", \"https_get\": \"200:11\", \"ws_echo\": \"hello-ws\", \"wss_echo\": \"hello-wss\"} checks={'http_get': True, 'http_post': True, 'http_404': True, 'https_get': True, 'ws_echo': True, 'wss_echo': True}",
+    "evidence": ""
+  },
+  {
+    "id": "IOP-08",
+    "level": "P0",
+    "name": "Autobahn 1.*–7.* 全 OK",
+    "status": "PASS",
+    "detail": "cases=246 behavior={'OK': 243, 'INFORMATIONAL': 3} informational_forced=['7.1.6', '7.13.1', '7.13.2'] non_ok=[] rc=0",
     "evidence": ""
   }
 ]

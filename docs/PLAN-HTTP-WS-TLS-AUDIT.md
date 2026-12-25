@@ -173,3 +173,28 @@
 - 后续顺序：S-05 → H-20 → R-01 慢读 RSS → nginx/浏览器/Autobahn 真机互操作 → P1 清单。
 
 - 版本：`include/uvpp/version.h` 升至 5.5.0；全量单测 903 项 0 失败（含新增 `test_http_content.cc` 3 项）。
+
+---
+
+## 12. 第三轮 P0 全覆盖复审记录（v5.5.1，2026-12-26）
+
+- 代码修复：
+  - `src/web/http.cc` / `include/uvpp/web/http.h`：`DrainBody` 超限或出错即 poison（`keep_alive=false`）；`body_pending` 存在时 `keep_alive()` 一律 false（H-20）。
+  - `src/web/websocket.cc`：新增 `Utf8Stream` 增量 RFC 3629 状态机；`ReadPayload` 按到达字节块增量解码并即时校验，文本帧在读到已判定非法的字节时立即 `Fail(UV_EPROTO, 1007)`，不再等整帧/整消息收完；压缩消息保持解压后整体校验（Autobahn 6.4.x fail-fast）。
+  - `include/uvpp/version.h`：5.5.0 → 5.5.1。
+- 审计驱动：
+  - `scripts/audit/http_ws/run_audit.py` 新增 `audit_h20`、`audit_r01`、`audit_tls_negotiation`（S-05/close_notify 与 S-05ctl 负向对照）、`audit_nginx`（IOP-01，自带 uvpp 上游服务）、`audit_browser`（IOP-06，headless Chromium，自带 HTTP+TLS 服务）、`audit_autobahn`（IOP-08，chroot + `unshare -r` 运行官方 Autobahn testsuite，1.*–7.*）；`audit_nginx/audit_browser/audit_autobahn` 均自持 uvpp 服务生命周期。
+  - 新增 `scripts/audit/http_ws/prepare_autobahn.py`（无 Docker 从 Docker Hub 拉取 `crossbario/autobahn-testsuite` 并解包 rootfs）。
+  - `tests/audit/http_ws/uvpp_audit_client.cc` 新增 `--partial-reuse`、`--repeat N`；`tests/audit/http_ws/uvpp_audit_server.cc` 新增 `/huge?bytes=N` 流式路由，并在 `/` 注册 WS echo 供 Autobahn 连接。
+  - 单测：`tests/unit/web/test_http.cc` 新增 keep_alive/未读完 body 拒绝复用 2 项；`tests/unit/web/test_websocket.cc` 新增分片中途 fail-fast 与跨分片合法序列 2 项。
+- 复审结果（`AUDIT_NGINX=/tmp/ngx/inst/sbin/nginx python3 scripts/audit/http_ws/run_audit.py`，报告 `docs/audits/http-ws/2026-12-25/report.md`）：
+  - 任务书列出的 54 个 P0 条目全部覆盖且 PASS（结果表 66 行 P0 全 PASS，0 FAIL/PARTIAL/BLOCKED）；P1 16/16 PASS；INFO 133 行 PASS。
+  - H-20 PASS：`/large` 未读完 body 时 `body_pending_before=1 second_error=-71 keep_alive=0`。
+  - S-05 PASS（`close_notify_bytes=24 client_closed_after_ms=41`）；S-05ctl PASS（不发 alert 时客户端超时 `-125` 挂起，证明检测不是靠 TCP FIN）。
+  - R-01 PASS：`baseline_rss=1408KB peak_rss=1664KB growth=0.2MiB`（1KB/s 读 100MB，10s 采样）。
+  - IOP-01 PASS：nginx 1.26.2（1MiB GET、Range 206/100B、keep-alive new/reuse/reuse、If-None-Match 304、代理 Range 206、代理 chunked 透传、代理 Expect 100-continue 100→200、代理 304）。
+  - IOP-06 PASS：Chromium 146.0.7680.31（HTTP GET 200 / POST 回显 / 404、HTTPS 200、ws 与 wss echo）。
+  - IOP-08 PASS：246 例，243 OK、3 INFORMATIONAL（7.1.6/7.13.1/7.13.2，套件强制非判定项）、0 NON-STRICT、0 FAILED（6.4.1–6.4.4 已由 fail-fast 修复转 OK）。
+  - 全量单测 907 项 0 失败；`scripts/ci/check_layers.py` OK。
+- 未执行范围（不纳入本轮结论）：任务书 P1 其余条目、W/T/S 组未执行 P1、IOP-02/03/04/07/09/11–14、R 组其余项、五平台交叉矩阵、`matrix.md` 与明文/密文 diff 解释表等 DoD 交付物。
+- 后续顺序：P1 清单 → R 组性能/长稳 → 跨平台编译与运行矩阵 → DoD 补齐。

@@ -475,6 +475,52 @@ UVPP_TEST(ws, invalid_utf8_text_is_rejected_with_1007) {
   thread.Join();
 }
 
+UVPP_TEST(ws, invalid_utf8_in_a_partial_frame_fails_before_the_frame_completes) {
+  LoopThread thread("uvpp.ws.utf8-fast");
+  CHECK_EQ(thread.Start(), 0);
+
+  auto stream = MockStream::Create(thread.loop());
+  // A fragmented text message: the first fragment stops mid-sequence (F4), the
+  // second fragment's very first byte (90) proves the sequence is out of
+  // range. No FIN frame follows, so this only passes if the server rejects the
+  // bytes while the message is still incomplete (Autobahn 6.4.x fail fast).
+  std::string wire = Frame(Opcode::kText, "\xF4", false) + Frame(Opcode::kContinuation, "\x90", false);
+  auto connection = ServerConnection(stream, wire);
+
+  Outcome out;
+  UVPP_GO(thread.loop(), ReadOneMessage(connection.get(), &out));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return out.done.load() == 1; }, 5s));
+  CHECK_EQ(out.error, static_cast<int>(UV_EPROTO));
+  const std::string& written = stream->written();
+  CHECK_EQ(written.size(), std::size_t{4});
+  CHECK_EQ(static_cast<unsigned char>(written[2]), 0x03);  // 1007 big endian
+  CHECK_EQ(static_cast<unsigned char>(written[3]), 0xEF);
+
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(ws, a_valid_sequence_split_across_fragments_is_accepted) {
+  LoopThread thread("uvpp.ws.utf8-split");
+  CHECK_EQ(thread.Start(), 0);
+
+  auto stream = MockStream::Create(thread.loop());
+  // The three bytes of U+4E2D split one per fragment must still be valid.
+  std::string wire = Frame(Opcode::kText, "\xE4", false) +
+                     Frame(Opcode::kContinuation, "\xB8", false) +
+                     Frame(Opcode::kContinuation, "\xAD", true);
+  auto connection = ServerConnection(stream, wire);
+
+  Outcome out;
+  UVPP_GO(thread.loop(), ReadOneMessage(connection.get(), &out));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return out.done.load() == 1; }, 5s));
+  CHECK_EQ(out.error, 0);
+  CHECK_EQ(out.text, std::string("\xE4\xB8\xAD"));
+
+  thread.Stop();
+  thread.Join();
+}
+
 UVPP_TEST(ws, an_oversized_message_closes_with_1009) {
   LoopThread thread("uvpp.ws.too-big");
   CHECK_EQ(thread.Start(), 0);

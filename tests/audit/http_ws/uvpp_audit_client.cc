@@ -3,6 +3,7 @@
 
 #include <uvpp/uvpp.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -129,6 +130,97 @@ uvpp::Task<int> Run(std::vector<std::string> args, bool* ok, std::string* output
     co_return 1;
   }
   auto client = std::move(*created);
+
+  // --- H-20: a response body that was only half read must not be reusable -----
+  //
+  // The pooled `Client` always reads a body to the end, so the gate is the
+  // message layer: ask one `Connection` for a second response head while the
+  // first body is still pending. Expected: an error (never a head from a
+  // desynchronised stream) and `keep_alive() == false`.
+  if (HasArg(args, "--partial-reuse")) {
+    auto parsed = uvpp::Url::Parse(url);
+    if (!parsed) {
+      *ok = false;
+      *output = "RESULT error=url-" + std::to_string(parsed.error()) + "\n";
+      co_return 1;
+    }
+    auto opened = co_await client->Open(*parsed);
+    if (!opened) {
+      *ok = false;
+      *output = "RESULT error=open-" + std::to_string(opened.error()) + "\n";
+      co_return 1;
+    }
+    int conn_error = 0;
+    auto connection = uvpp::http::Connection::Create(*opened, uvpp::http::Limits{}, &conn_error);
+    if (!connection) {
+      *ok = false;
+      *output = "RESULT error=connection-" + std::to_string(conn_error) + "\n";
+      co_return 1;
+    }
+    uvpp::http::Request request;
+    request.method = uvpp::http::Method::kGet;
+    request.method_text = "GET";
+    request.target = parsed->path;
+    if (!parsed->query.empty()) request.target += "?" + parsed->query;
+    request.minor_version = 1;
+    request.headers.Set("Host", parsed->host + (parsed->port == 0 ? "" : ":" + std::to_string(parsed->port)));
+    request.headers.Set("User-Agent", "uvpp-audit-client/1.0");
+    auto wrote = co_await connection->WriteRequest(request, "");
+    if (!wrote) {
+      *ok = false;
+      *output = "RESULT error=write-" + std::to_string(wrote.error()) + "\n";
+      co_return 1;
+    }
+    auto head = co_await connection->ReadResponse(true);
+    if (!head) {
+      *ok = false;
+      *output = "RESULT error=read-" + std::to_string(head.error()) + "\n";
+      co_return 1;
+    }
+    // Read half of the body, then ask for the next message on the same stream.
+    std::string chunk;
+    std::size_t read = 0;
+    while (read < 100) {
+      auto piece = co_await connection->ReadBodyChunk(&chunk);
+      if (!piece || *piece == 0) break;
+      read += *piece;
+    }
+    const bool pending_before = connection->body_pending();
+    auto second = co_await connection->ReadResponse(true);
+    std::string out = "RESULT status=" + std::to_string((*head).status);
+    out += " read=" + std::to_string(read);
+    out += " body_pending_before=" + std::string(pending_before ? "1" : "0");
+    out += " second_error=" + std::to_string(second ? 0 : second.error());
+    out += " second_status=" + std::to_string(second ? (*second).status : 0);
+    out += " keep_alive=" + std::string(connection->keep_alive() ? "1" : "0");
+    out += "\n";
+    *ok = true;
+    *output = std::move(out);
+    co_return 0;
+  }
+
+  // `--repeat N`: N sequential GETs on one `Client`, so the idle pool and
+  // keep-alive reuse are observable from a single process.
+  const std::string repeat_arg = ArgValue(args, "--repeat");
+  if (!repeat_arg.empty()) {
+    const int repeat = std::max(1, std::stoi(repeat_arg));
+    std::string out = "RESULT";
+    for (int i = 0; i < repeat; ++i) {
+      auto one = co_await client->Get(url);
+      if (!one) {
+        out += " error=" + std::to_string(one.error());
+        *ok = false;
+        *output = std::move(out) + "\n";
+        co_return 1;
+      }
+      out += " r" + std::to_string(i) + "=" + std::to_string((*one).head.status) + "/" +
+             std::to_string((*one).body.size()) + "/" + std::string((*one).reused ? "reuse" : "new");
+    }
+    out += "\n";
+    *ok = true;
+    *output = std::move(out);
+    co_return 0;
+  }
 
   std::vector<std::pair<std::string, std::string>> headers;
   for (std::size_t i = 0; i + 1 < args.size(); ++i) {

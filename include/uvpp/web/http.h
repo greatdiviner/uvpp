@@ -181,8 +181,11 @@ class UVPP_API Connection {
 
   // --- state -------------------------------------------------------------------
 
-  /// May another message be exchanged on this connection? Answers from the last
-  /// head read or written (version plus the `Connection` token list).
+  /// May another message be exchanged on this connection *now*? Answers from the
+  /// last head read or written (version plus the `Connection` token list) **and**
+  /// from the body state: while a body is still pending the answer is `false`,
+  /// because those bytes belong to the message in flight. Read the body to the
+  /// end (`body_pending()` back to `false`) before reusing.
   bool keep_alive() const;
   /// Bytes read past the last head; a protocol that takes the connection over
   /// (WebSocket) must consume them before reading its own framing.

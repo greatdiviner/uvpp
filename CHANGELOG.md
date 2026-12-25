@@ -1,3 +1,12 @@
+## 5.5.1
+
+### P0 全覆盖复审：连接复用守卫、WS UTF-8 增量校验与外部互操作实测（v5.5.1）
+
+- **H-20 复用前读干净**：`Connection::keep_alive()` 同时要求 `!body_pending`（响应体未读完时报告不可复用）；`DrainBody` 超限或出错时先 poison（置 `keep_alive=false` 并标记 drain 失败），即使后续读出的字节偶然对齐也不会把失步连接放回池子。
+- **WebSocket 文本帧 UTF-8 增量 fail-fast**：`ReadPayload` 改为按到达的字节块增量解锁并喂入 `Utf8Stream` 状态机（RFC 3629，含 E0/ED/F0/F4 第二字节约束），一旦已判定非法立即以 1007 关闭，不再等整帧或整条消息结束；跨分片被切开的合法多字节序列仍被接受；压缩消息解压后整体校验。Autobahn `6.4.1`–`6.4.4` 由 NON-STRICT 转为 OK。
+- **审计驱动补齐 P0 最后 6 项**：H-20（客户端 `--partial-reuse` 驱动，未读完 `/large` body 时二次读头报错且 `keep_alive=0`）、S-05（Python `MemoryBIO` 服务端发 `close_notify` 后保持 TCP，uvpp 客户端读完 length-until-close 响应；含不发 alert 的负向对照 S-05ctl）、R-01（`SO_RCVBUF=4096`、1KB/s 慢读 100MB，RSS 增长 < 1MiB）、IOP-01（nginx 1.26.2 实机：静态服务端 + `proxy_pass` 反向代理共 8 项检查）、IOP-06（headless Chromium 146 驱动 HTTP GET/POST/404、HTTPS、WS、WSS）、IOP-08（Autobahn|Testsuite fuzzingclient `1.*`–`7.*` 共 246 例：243 OK、3 INFORMATIONAL（7.1.6/7.13.1/7.13.2 为套件强制非判定项）、0 NON-STRICT / 0 FAILED）；新增 `scripts/audit/http_ws/prepare_autobahn.py`，无 Docker 也能从 Docker Hub 拉取官方 testsuite rootfs。
+- **审计结果**：`docs/audits/http-ws/2026-12-25/report.md` 与 `results.json` 第三轮重跑——任务书 54 个 P0 条目全部覆盖且 PASS（结果表 66 行 P0 全 PASS）、P1 16/16 PASS、INFO 133 行 PASS；全量单测 **907 项 0 失败**（新增 HTTP 2 项、WS 2 项）；`check_layers.py` 通过。
+
 ## 5.5.0
 
 ### HTTP/1.1 合规 P0 整改、Range/条件请求与 HTTPS/WSS 复审（v5.5.0）
