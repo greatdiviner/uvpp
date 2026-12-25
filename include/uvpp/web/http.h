@@ -63,6 +63,10 @@ class UVPP_API Headers {
   /// First value for `name`, or nullptr.
   const std::string* Get(std::string_view name) const;
   std::vector<std::string> GetAll(std::string_view name) const;
+  /// All values for `name` joined with `separator` - the RFC 9110 §5.3 list
+  /// merge rule for list-based fields. `Set-Cookie` is *not* a list field: keep
+  /// using `GetAll("Set-Cookie")` so the values stay independent.
+  std::string GetJoined(std::string_view name, std::string_view separator = ", ") const;
   void Remove(std::string_view name);
   const std::vector<Header>& entries() const { return entries_; }
   std::size_t size() const { return entries_.size(); }
@@ -75,6 +79,20 @@ class UVPP_API Headers {
 std::string_view Trim(std::string_view text);                  // optional whitespace
 bool IEquals(std::string_view a, std::string_view b);          // ASCII case-insensitive
 bool ContainsToken(std::string_view list, std::string_view token);  // comma list
+
+/// RFC 9110 §7.6.1 hop-by-hop fields: meaningful for one transport hop only and
+/// never forwarded by a proxy.
+bool IsHopByHopHeader(std::string_view name);
+/// Same question with the RFC 9110 §7.6.1 second rule applied: any field name
+/// listed in the `Connection` header is hop-by-hop for this message too
+/// (`Connection: keep-alive, x-foo` makes `X-Foo` hop-by-hop).
+bool IsHopByHopHeader(const Headers& headers, std::string_view name);
+
+/// Decodes %XX escapes once. Returns UV_EPROTO for a malformed escape (a `%`
+/// without two hex digits) or for `%00` (a NUL can only truncate a path or name
+/// downstream), so callers get one strict, non-double-decoding behaviour:
+/// `%252e` decodes to `%2e`, never to `.`.
+UVPP_API Result<std::string> PercentDecode(std::string_view text);
 /// True when every field name is a valid token and every value is a legal field
 /// value (no CR/LF/NUL/other control bytes). Serializers call this before writing
 /// so caller input can never split a response head.

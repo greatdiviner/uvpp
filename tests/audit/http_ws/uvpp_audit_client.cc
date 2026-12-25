@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <uvpp/uvpp.h>
+#include <uvpp/web/http_content.h>
 
 #include <algorithm>
 #include <chrono>
@@ -73,6 +74,63 @@ uvpp::Task<int> Run(std::vector<std::string> args, bool* ok, std::string* output
     co_return 2;
   }
 
+  // Library-level checks that have no wire form (H-47 three HTTP-date forms,
+  // H-49 strict percent decoding, H-45 header list joining, H-64 hop-by-hop).
+  if (HasArg(args, "--libchecks")) {
+    using uvpp::http::Headers;
+    std::time_t date = 0;
+    const std::time_t expected = 784111777;  // Sun, 06 Nov 1994 08:49:37 GMT
+    const bool imf = uvpp::http::ParseHttpDate("Sun, 06 Nov 1994 08:49:37 GMT", &date) &&
+                     date == expected;
+    const bool rfc850 = uvpp::http::ParseHttpDate("Sunday, 06-Nov-94 08:49:37 GMT", &date) &&
+                        date == expected;
+    const bool asctime = uvpp::http::ParseHttpDate("Sun Nov  6 08:49:37 1994", &date) &&
+                         date == expected;
+    std::time_t bad = 0;
+    const bool rejects =
+        !uvpp::http::ParseHttpDate("Sun, 06 Nov 1994 08:49:37 UTC", &bad) &&
+        !uvpp::http::ParseHttpDate("Sun, 31 Feb 1994 08:49:37 GMT", &bad) &&
+        !uvpp::http::ParseHttpDate("", &bad);
+    const bool formatted =
+        uvpp::http::FormatHttpDate(expected) == "Sun, 06 Nov 1994 08:49:37 GMT";
+
+    auto decoded_dots = uvpp::http::PercentDecode("%2e%2e");
+    auto decoded_double = uvpp::http::PercentDecode("%252e");
+    auto bad_hex = uvpp::http::PercentDecode("%zz");
+    auto nul = uvpp::http::PercentDecode("%00");
+    auto trailing = uvpp::http::PercentDecode("abc%2");
+    const bool percent = decoded_dots && *decoded_dots == ".." && decoded_double &&
+                         *decoded_double == "%2e" && !bad_hex && !nul && !trailing;
+
+    Headers connection;
+    connection.Set("Connection", "keep-alive, x-foo");
+    const bool hop = uvpp::http::IsHopByHopHeader("Transfer-Encoding") &&
+                     uvpp::http::IsHopByHopHeader("connection") &&
+                     !uvpp::http::IsHopByHopHeader("Content-Length") &&
+                     uvpp::http::IsHopByHopHeader(connection, "X-Foo") &&
+                     !uvpp::http::IsHopByHopHeader(connection, "X-Bar");
+
+    Headers list;
+    list.Add("X-List", "one");
+    list.Add("X-List", "two");
+    list.Add("Set-Cookie", "a=1");
+    list.Add("Set-Cookie", "b=2");
+    const bool joined = list.GetJoined("X-List") == "one, two" &&
+                        list.GetAll("Set-Cookie").size() == 2 &&
+                        list.GetJoined("Set-Cookie") == "a=1, b=2";
+
+    *ok = imf && rfc850 && asctime && rejects && formatted && percent && hop && joined;
+    *output = std::string("RESULT date_imf=") + (imf ? "1" : "0") +
+              " date_rfc850=" + (rfc850 ? "1" : "0") +
+              " date_asctime=" + (asctime ? "1" : "0") +
+              " date_reject_bad=" + (rejects ? "1" : "0") +
+              " date_imf_format=" + (formatted ? "1" : "0") +
+              " percent_strict=" + (percent ? "1" : "0") +
+              " hop_by_hop=" + (hop ? "1" : "0") +
+              " header_join=" + (joined ? "1" : "0") + "\n";
+    co_return *ok ? 0 : 1;
+  }
+
   if (HasArg(args, "--ws-send")) {
     auto ws_created = uvpp::ws::Client::Create(loop);
     if (!ws_created) {
@@ -106,6 +164,7 @@ uvpp::Task<int> Run(std::vector<std::string> args, bool* ok, std::string* output
   const std::string max_redirects = ArgValue(args, "--max-redirects");
   if (!max_redirects.empty()) options.max_redirects = std::stoi(max_redirects);
   if (HasArg(args, "--compress")) options.compression.enabled = true;
+  if (HasArg(args, "--allow-insecure-redirects")) options.allow_insecure_redirects = true;
 #if defined(UVPP_HAS_TLS)
   if (HasArg(args, "--insecure")) {
     uvpp::TlsOptions tls_options;

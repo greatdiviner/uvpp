@@ -104,6 +104,19 @@ Task<void> Run(std::vector<std::string> args) {
   options.server_header = "uvpp-audit";
   const std::string& idle = ArgValue(args, "--idle-ms");
   if (!idle.empty()) options.idle_timeout = std::chrono::milliseconds(std::stoll(idle));
+  const std::string& body_timeout = ArgValue(args, "--body-timeout-ms");
+  if (!body_timeout.empty()) options.body_timeout = std::chrono::milliseconds(std::stoll(body_timeout));
+  const std::string& max_connections = ArgValue(args, "--max-connections");
+  if (!max_connections.empty()) options.max_connections = std::stoull(max_connections);
+  const std::string& max_requests = ArgValue(args, "--max-requests");
+  if (!max_requests.empty()) options.max_requests_per_connection = std::stoull(max_requests);
+  if (HasArg(args, "--no-keepalive-header")) options.advertise_keep_alive = false;
+  const std::string& max_body = ArgValue(args, "--max-body");
+  if (!max_body.empty()) options.limits.max_body_bytes = std::stoull(max_body);
+  const std::string& max_chunk = ArgValue(args, "--max-chunk");
+  if (!max_chunk.empty()) options.limits.max_chunk_bytes = std::stoull(max_chunk);
+  const std::string& max_head = ArgValue(args, "--max-head");
+  if (!max_head.empty()) options.limits.max_head_bytes = std::stoull(max_head);
   if (HasArg(args, "--compress")) options.compression.enabled = true;
 
 #if defined(UVPP_HAS_TLS)
@@ -222,6 +235,28 @@ Task<void> Run(std::vector<std::string> args) {
       sent += take;
     }
     co_await ctx.connection().EndBody();
+  });
+  server->OnGet("/dupe", [](RequestContext& ctx) -> Task<void> {
+    Response head;
+    head.status = 200;
+    head.headers.Add("Set-Cookie", "a=1; Path=/");
+    head.headers.Add("Set-Cookie", "b=2; Path=/");
+    head.headers.Add("X-List", "one");
+    head.headers.Add("X-List", "two");
+    head.headers.Set("Content-Type", "text/plain");
+    co_await ctx.Respond(head, "dupe-ok");
+  });
+  server->OnGet("/compressible", [](RequestContext& ctx) -> Task<void> {
+    std::string body;
+    body.reserve(4096);
+    for (int i = 0; i < 256; ++i) body += "uvpp compressible line 0123456789abcdef\n";
+    co_await ctx.Respond(200, body, "text/plain; charset=utf-8");
+  });
+  server->OnGet("/go", [](RequestContext& ctx) -> Task<void> {
+    Response head;
+    head.status = 302;
+    head.headers.Set("Location", QueryValue(ctx.query(), "url"));
+    co_await ctx.Respond(head, "");
   });
   server->OnAny("/any", [](RequestContext& ctx) -> Task<void> {
     std::string body = std::string(ctx.request().method_text) + ":" + std::string(ctx.body());

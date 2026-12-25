@@ -68,8 +68,26 @@ struct ServerOptions {
 
   /// A keep-alive connection that sends nothing for this long is closed. Zero
   /// disables the idle deadline (a client that never speaks then holds a
-  /// descriptor forever - leave it on unless you mean it).
+  /// descriptor forever - leave it on unless you mean it). This bounds the gap
+  /// between requests and the time to deliver a complete request head; the body
+  /// has its own budget, `body_timeout`.
   std::chrono::milliseconds idle_timeout{60'000};
+
+  /// Time allowed to deliver a request body once its head has been read. Zero
+  /// disables it. Kept separate from `idle_timeout` on purpose: a slow upload
+  /// and a silent keep-alive connection need different budgets (H-55).
+  std::chrono::milliseconds body_timeout{30'000};
+
+  /// Requests served on one connection before the server closes it (0 =
+  /// unlimited). When set, the response carries `Keep-Alive: timeout=..,
+  /// max=<total>` and the response that exhausts the budget says
+  /// `Connection: close`.
+  std::size_t max_requests_per_connection = 0;
+
+  /// Send `Keep-Alive: timeout=<seconds>` (and `max=` when configured) on
+  /// responses that leave the connection reusable. Default on; harmless for
+  /// HTTP/1.1 and what HTTP/1.0 keep-alive clients look for.
+  bool advertise_keep_alive = true;
 
   /// Default grace period for `Shutdown()`.
   std::chrono::milliseconds shutdown_grace{5'000};
@@ -148,10 +166,15 @@ class UVPP_API RequestContext {
   std::string peer_;
   /// Fills |out_body| and rewrites |head| when this response should be encoded.
   bool MaybeCompress(Response& head, std::string_view body, std::string* out_body) const;
+  /// Adds `Keep-Alive` / forces `Connection: close` on the last allowed request.
+  void ApplyKeepAlivePolicy(Response* head) const;
 
   bool head_request_ = false;
   bool responded_ = false;
   bool upgraded_ = false;
+  /// Set by `Server` when this request uses the last slot of
+  /// `max_requests_per_connection`.
+  bool final_request_ = false;
 };
 
 /// The server layer: listener + sessions + keep-alive + limits + graceful stop.

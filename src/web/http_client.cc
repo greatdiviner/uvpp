@@ -329,6 +329,8 @@ Task<Result<ClientResponse>> Client::Do(
   Method current_method = method;
   std::string payload(body);
   int redirects = 0;
+  std::vector<std::string> visited;
+  visited.push_back(current.ToString());
 
   for (;;) {
     bool reused = false;
@@ -349,6 +351,17 @@ Task<Result<ClientResponse>> Client::Do(
     Result<Url> next = current.Resolve(*location);
     if (!next) co_return Error(UV_EPROTO);
     if (next->scheme != "http" && next->scheme != "https") co_return Error(UV_EPROTONOSUPPORT);
+    // Never let a redirect silently drop TLS (H-44 / S-18).
+    if (current.scheme == "https" && next->scheme == "http" &&
+        !options_.allow_insecure_redirects) {
+      co_return Error(UV_EPERM);
+    }
+    // A redirect chain that revisits a URL is a loop, not a long chain.
+    const std::string next_key = next->ToString();
+    for (const std::string& seen : visited) {
+      if (seen == next_key) co_return Error(UV_ELOOP);
+    }
+    visited.push_back(next_key);
 
     // 303 always becomes a GET; a POST on 301/302 does too (what browsers do);
     // 307/308 replay the method and the body untouched.

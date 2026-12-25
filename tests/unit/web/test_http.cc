@@ -32,6 +32,9 @@ using uvpp::Tcp;
 using uvpp::TcpListener;
 using uvpp::TcpStream;
 using uvpp::http::Connection;
+using uvpp::http::Headers;
+using uvpp::http::IsHopByHopHeader;
+using uvpp::http::PercentDecode;
 using uvpp::http::Limits;
 using uvpp::http::Method;
 using uvpp::http::Request;
@@ -66,6 +69,18 @@ Task<void> ParseRequest(Connection* connection, Outcome* out) {
   out->status = request->minor_version;
   out->flag = host != nullptr;
   out->keep_alive = connection->keep_alive();
+  out->done.store(1);
+}
+
+Task<void> ReadRequestBody(Connection* connection, Outcome* out) {
+  auto request = co_await connection->ReadRequest();
+  if (!request) {
+    out->error = request.error();
+    out->done.store(1);
+    co_return;
+  }
+  auto body = co_await connection->ReadBody();
+  out->error = body ? 0 : body.error();
   out->done.store(1);
 }
 
@@ -444,6 +459,74 @@ UVPP_TEST(http, header_budget_and_count_are_enforced) {
 
   thread.Stop();
   thread.Join();
+}
+
+UVPP_TEST(http, oversized_start_line_is_uri_too_long_not_header_too_large) {
+  LoopThread thread("uvpp.http.414");
+  CHECK_EQ(thread.Start(), 0);
+
+  Limits tight;
+  tight.max_head_bytes = 96;
+  auto stream = MockStream::Create(thread.loop());
+  stream->Feed("GET /" + std::string(200, 'a') + " HTTP/1.1\r\nHost: x\r\n\r\n");
+  auto connection = Make(stream, tight);
+
+  Outcome out;
+  UVPP_GO(thread.loop(), ParseRequest(connection.get(), &out));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return out.done.load() == 1; }, 5s));
+  CHECK_EQ(out.error, static_cast<int>(UV_ENAMETOOLONG));
+
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(http, a_chunk_larger_than_the_limit_is_emsgsize) {
+  LoopThread thread("uvpp.http.chunk-cap");
+  CHECK_EQ(thread.Start(), 0);
+
+  Limits tight;
+  tight.max_chunk_bytes = 8;
+  auto stream = MockStream::Create(thread.loop());
+  stream->Feed("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n");
+  auto connection = Make(stream, tight);
+
+  Outcome out;
+  UVPP_GO(thread.loop(), ReadRequestBody(connection.get(), &out));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return out.done.load() == 1; }, 5s));
+  CHECK_EQ(out.error, static_cast<int>(UV_EMSGSIZE));
+
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(http, percent_decoding_is_strict_and_single_pass) {
+  auto dots = PercentDecode("%2e%2e");
+  CHECK_TRUE(dots.has_value());
+  CHECK_EQ(*dots, std::string(".."));
+  auto once = PercentDecode("%252e%252e");
+  CHECK_TRUE(once.has_value());
+  CHECK_EQ(*once, std::string("%2e%2e"));  // never decoded twice
+  CHECK_FALSE(PercentDecode("%zz").has_value());
+  CHECK_FALSE(PercentDecode("%00").has_value());
+  CHECK_FALSE(PercentDecode("abc%2").has_value());
+}
+
+UVPP_TEST(http, hop_by_hop_and_list_header_joining) {
+  CHECK_TRUE(IsHopByHopHeader("Transfer-Encoding"));
+  CHECK_TRUE(IsHopByHopHeader("connection"));
+  CHECK_FALSE(IsHopByHopHeader("Content-Length"));
+  Headers connection;
+  connection.Set("Connection", "keep-alive, x-foo");
+  CHECK_TRUE(IsHopByHopHeader(connection, "X-Foo"));
+  CHECK_FALSE(IsHopByHopHeader(connection, "X-Bar"));
+
+  Headers list;
+  list.Add("X-List", "one");
+  list.Add("X-List", "two");
+  list.Add("Set-Cookie", "a=1");
+  list.Add("Set-Cookie", "b=2");
+  CHECK_EQ(list.GetJoined("X-List"), std::string("one, two"));
+  CHECK_EQ(list.GetAll("Set-Cookie").size(), std::size_t{2});
 }
 
 UVPP_TEST(http, malformed_heads_are_rejected) {

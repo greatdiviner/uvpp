@@ -138,6 +138,59 @@ std::vector<std::string> Headers::GetAll(std::string_view name) const {
   return values;
 }
 
+std::string Headers::GetJoined(std::string_view name, std::string_view separator) const {
+  const std::vector<std::string> values = GetAll(name);
+  std::string joined;
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    if (i != 0) joined += separator;
+    joined += values[i];
+  }
+  return joined;
+}
+
+bool IsHopByHopHeader(std::string_view name) {
+  static constexpr std::string_view kHopByHop[] = {
+      "connection",        "keep-alive", "proxy-connection", "proxy-authenticate",
+      "proxy-authorization", "te",       "trailer",          "transfer-encoding",
+      "upgrade",
+  };
+  for (std::string_view candidate : kHopByHop) {
+    if (IEquals(name, candidate)) return true;
+  }
+  return false;
+}
+
+bool IsHopByHopHeader(const Headers& headers, std::string_view name) {
+  if (IsHopByHopHeader(name)) return true;
+  return ContainsToken(headers.GetJoined("Connection"), name);
+}
+
+Result<std::string> PercentDecode(std::string_view text) {
+  auto hex = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    if (text[i] != '%') {
+      out.push_back(text[i]);
+      continue;
+    }
+    if (i + 2 >= text.size()) return Error(UV_EPROTO);
+    const int hi = hex(text[i + 1]);
+    const int lo = hex(text[i + 2]);
+    if (hi < 0 || lo < 0) return Error(UV_EPROTO);
+    const int value = (hi << 4) | lo;
+    if (value == 0) return Error(UV_EPROTO);
+    out.push_back(static_cast<char>(value));
+    i += 2;
+  }
+  return out;
+}
+
 void Headers::Remove(std::string_view name) {
   entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
                                 [name](const Header& entry) { return IEquals(entry.name, name); }),
@@ -509,6 +562,7 @@ struct Connection::Impl {
               }
               size = size * 16 + static_cast<std::uint64_t>(digit);
             }
+            if (size > limits.max_chunk_bytes) co_return Error(UV_EMSGSIZE);  // H-56: 413
             if (size == 0) {
               // Trailer section: header lines until an empty one, then done.
               for (;;) {
@@ -677,7 +731,12 @@ Task<Result<Request>> Connection::ReadRequest(CancelToken token) {
 
   std::string line;
   auto start = co_await impl_->ReadLine(&line, impl_->limits.max_head_bytes, &spent, token);
-  if (!start) co_return Error(start.error());
+  if (!start) {
+    // A start line over the head budget is 414 URI Too Long, not 431: the
+    // client is told which part of the head was too large (H-66).
+    if (start.error() == UV_EMSGSIZE) co_return Error(UV_ENAMETOOLONG);
+    co_return Error(start.error());
+  }
   // Tolerate a few empty lines before the request line (RFC 9112 §2.2).
   while (line.empty()) {
     auto again = co_await impl_->ReadLine(&line, impl_->limits.max_head_bytes, &spent, token);

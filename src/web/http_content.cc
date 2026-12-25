@@ -290,45 +290,93 @@ std::string FormatHttpDate(std::time_t time) {
 
 bool ParseHttpDate(std::string_view text, std::time_t* out) {
   if (out == nullptr) return false;
-  // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT" (29 bytes).
-  if (text.size() != 29) return false;
-  if (text[3] != ',' || text[4] != ' ' || text[7] != ' ' || text[11] != ' ' ||
-      text[16] != ' ' || text[19] != ':' || text[22] != ':' || text[25] != ' ') {
-    return false;
-  }
-  if (text.substr(26) != "GMT") return false;
-  auto digits = [&](std::size_t pos, std::size_t count, unsigned* value) {
+  static constexpr const char* kMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  static constexpr const char* kWeekdays[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+  auto month_of = [&](std::string_view name) -> unsigned {
+    for (unsigned i = 0; i < 12; ++i) {
+      if (name.size() == 3 && EqualAscii(name, kMonths[i])) return i + 1;
+    }
+    return 0;
+  };
+  auto digits = [](std::string_view field, unsigned* value) -> bool {
+    if (field.empty() || field.size() > 4) return false;
     unsigned v = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-      const char c = text[pos + i];
+    for (char c : field) {
       if (c < '0' || c > '9') return false;
       v = v * 10 + static_cast<unsigned>(c - '0');
     }
     *value = v;
     return true;
   };
-  unsigned day = 0, year = 0, hour = 0, minute = 0, second = 0;
-  if (!digits(5, 2, &day) || !digits(12, 4, &year) || !digits(17, 2, &hour) ||
-      !digits(20, 2, &minute) || !digits(23, 2, &second)) {
-    return false;
-  }
-  static constexpr const char* kMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-  unsigned month = 0;
-  for (unsigned i = 0; i < 12; ++i) {
-    if (EqualAscii(text.substr(8, 3), kMonths[i])) {
-      month = i + 1;
-      break;
+  auto time_of = [&](std::string_view field, unsigned* h, unsigned* m, unsigned* sec) -> bool {
+    // RFC 850 allows one-digit hours ("8:49:37"); IMF and asctime use two.
+    if (field.size() != 7 && field.size() != 8) return false;
+    const std::size_t c1 = field.find(':');
+    if (c1 == std::string_view::npos) return false;
+    const std::size_t c2 = field.find(':', c1 + 1);
+    if (c2 == std::string_view::npos) return false;
+    return digits(field.substr(0, c1), h) && digits(field.substr(c1 + 1, c2 - c1 - 1), m) &&
+           digits(field.substr(c2 + 1), sec);
+  };
+
+  unsigned day = 0, month = 0, year = 0, hour = 0, minute = 0, second = 0;
+  int form = 0;  // 1 = IMF-fixdate, 2 = RFC 850, 3 = asctime
+
+  if (text.size() == 29 && text[3] == ',' && text[4] == ' ' && text[7] == ' ' &&
+      text[11] == ' ' && text[16] == ' ' && text.substr(26) == "GMT") {
+    // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+    form = 1;
+    if (!digits(text.substr(5, 2), &day) || !digits(text.substr(12, 4), &year) ||
+        !time_of(text.substr(17, 8), &hour, &minute, &second)) {
+      return false;
     }
-  }
-  if (month == 0 || year < 1970 || day == 0 || day > DaysInMonth(static_cast<int>(year), month) ||
-      hour > 23 || minute > 59 || second > 60) {
+    month = month_of(text.substr(8, 3));
+  } else if (text.size() >= 24 &&
+             text.find(',') != std::string_view::npos &&
+             text.find(',') >= 6 && text.find(',') <= 9 &&
+             text[text.find(',') + 1] == ' ' &&
+             text.find("GMT") == text.size() - 3) {
+    // RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT" (weekday length varies)
+    form = 2;
+    const std::size_t after_comma = text.find(',') + 2;
+    const std::string_view rest = text.substr(after_comma, text.size() - after_comma - 4);
+    // rest = "06-Nov-94 08:49:37"
+    if (rest.size() != 18 && rest.size() != 19) return false;
+    if (rest[2] != '-' || rest[6] != '-' || rest[9] != ' ') return false;
+    if (!digits(rest.substr(0, 2), &day)) return false;
+    month = month_of(rest.substr(3, 3));
+    unsigned two_digit_year = 0;
+    if (month == 0 || !digits(rest.substr(7, 2), &two_digit_year)) return false;
+    // RFC 9110 §5.6.7: two-digit years more than 50 years in the future mean
+    // the most recent past year; 70..99 -> 19xx, 00..69 -> 20xx.
+    year = two_digit_year < 70 ? 2000 + two_digit_year : 1900 + two_digit_year;
+    if (!time_of(rest.substr(10), &hour, &minute, &second)) return false;
+  } else if (text.size() == 24 && text[3] == ' ' && text[7] == ' ' && text[10] == ' ' &&
+             text[19] == ' ') {
+    // asctime: "Sun Nov  6 08:49:37 1994"
+    form = 3;
+    if (month_of(text.substr(4, 3)) == 0) return false;
+    month = month_of(text.substr(4, 3));
+    const std::string_view day_field = text.substr(8, 2);
+    std::size_t p = 0;
+    while (p < day_field.size() && day_field[p] == ' ') ++p;
+    if (!digits(day_field.substr(p), &day)) return false;
+    if (!time_of(text.substr(11, 8), &hour, &minute, &second)) return false;
+    if (!digits(text.substr(20, 4), &year)) return false;
+  } else {
     return false;
   }
-  static constexpr const char* kWeekdays[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+  if (form == 0) return false;
+
+  if (year < 1970 || month == 0 || day == 0 ||
+      day > DaysInMonth(static_cast<int>(year), month) || hour > 23 || minute > 59 ||
+      second > 60) {
+    return false;
+  }
   bool weekday_ok = false;
   for (const char* name : kWeekdays) {
-    if (EqualAscii(text.substr(0, 3), name)) weekday_ok = true;
+    if (text.size() >= 3 && EqualAscii(text.substr(0, 3), name)) weekday_ok = true;
   }
   if (!weekday_ok) return false;
 

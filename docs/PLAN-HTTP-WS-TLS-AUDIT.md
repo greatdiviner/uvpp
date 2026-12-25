@@ -198,3 +198,13 @@
   - 全量单测 907 项 0 失败；`scripts/ci/check_layers.py` OK。
 - 未执行范围（不纳入本轮结论）：任务书 P1 其余条目、W/T/S 组未执行 P1、IOP-02/03/04/07/09/11–14、R 组其余项、五平台交叉矩阵、`matrix.md` 与明文/密文 diff 解释表等 DoD 交付物。
 - 后续顺序：P1 清单 → R 组性能/长稳 → 跨平台编译与运行矩阵 → DoD 补齐。
+
+---
+
+## 13. 阶段 3-A：H / X 组 P1 记录（v5.5.2，2026-12-26）
+
+- 新增审计驱动 `audit_http_p1()`：H-24、H-30、H-34、H-44、H-45、H-47、H-49、H-55、H-56、H-58、H-59、H-60、H-61、H-63、H-64、H-66、H-67、H-68、H-70、X-08、X-09 共 21 项全部 PASS（逐条证据见报告）。
+- 库改动：`http::PercentDecode` / `Headers::GetJoined` / `IsHopByHopHeader`；`ServerOptions::body_timeout` / `max_requests_per_connection` / `advertise_keep_alive`；起始行超长 414、chunk 超限 413、不支持 Expect 417、路径安全校验；`ParseHttpDate` 支持 IMF/RFC850/asctime；客户端 `allow_insecure_redirects` 与重定向环检测。
+- 单测：新增 5 条，共 912 项 0 失败。
+- 至此 H 组与 X 组条目（P0 + P1）全部已执行并有证据；尚未执行的 P1 为 W / T / S / R / IOP 组。
+

@@ -61,9 +61,15 @@ struct ClientOptions {
 
   /// Follow 301/302/303/307/308 up to `max_redirects`. 303 (and a POST on
   /// 301/302, as browsers do) turns into a GET and drops the body; 307/308
-  /// replay the method and the body.
+  /// replay the method and the body. A redirect to a URL already visited on
+  /// this chain fails with UV_ELOOP instead of burning the budget.
   bool follow_redirects = true;
   int max_redirects = 5;
+
+  /// An `https://` request that redirects to `http://` is a downgrade: the
+  /// client refuses it (UV_EPERM) unless this is set explicitly. Same-scheme
+  /// and `http://` -> `https://` redirects are unaffected (H-44 / S-18).
+  bool allow_insecure_redirects = false;
 
   /// Whole request, redirects included. Zero disables the deadline.
   std::chrono::milliseconds request_timeout{30'000};

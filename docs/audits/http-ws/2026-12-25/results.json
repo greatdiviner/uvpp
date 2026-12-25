@@ -212,7 +212,7 @@
     "level": "P0",
     "name": "服务端收 FIN 后写完响应",
     "status": "PASS",
-    "detail": "status=200 bytes=243 closed=True",
+    "detail": "status=200 bytes=267 closed=True",
     "evidence": ""
   },
   {
@@ -340,7 +340,7 @@
     "level": "P0",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=AhYJb+yjpVvfj3BNiKwpi2aAeUc= expected=AhYJb+yjpVvfj3BNiKwpi2aAeUc= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=EA3tiRkBg+FgNbH6NvsxRi/IQ9E= expected=EA3tiRkBg+FgNbH6NvsxRi/IQ9E= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -348,7 +348,7 @@
     "level": "P1",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=AhYJb+yjpVvfj3BNiKwpi2aAeUc= expected=AhYJb+yjpVvfj3BNiKwpi2aAeUc=",
+    "detail": "accept=EA3tiRkBg+FgNbH6NvsxRi/IQ9E= expected=EA3tiRkBg+FgNbH6NvsxRi/IQ9E=",
     "evidence": ""
   },
   {
@@ -540,7 +540,7 @@
     "level": "P0",
     "name": "写背压（1 KB/s 慢读 100 MB）",
     "status": "PASS",
-    "detail": "baseline_rss=1408KB peak_rss=1792KB growth=0.4MiB received=9323B elapsed=10.0s unsent=104848277B",
+    "detail": "baseline_rss=1408KB peak_rss=1792KB growth=0.4MiB received=9347B elapsed=10.0s unsent=104848253B",
     "evidence": ""
   },
   {
@@ -788,7 +788,7 @@
     "level": "INFO",
     "name": "服务端收 FIN 后写完响应",
     "status": "PASS",
-    "detail": "status=200 bytes=243 closed=False",
+    "detail": "status=200 bytes=267 closed=False",
     "evidence": ""
   },
   {
@@ -916,7 +916,7 @@
     "level": "INFO",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=MgGIHgHjQpi7xqbR0xm3LuipXYg= expected=MgGIHgHjQpi7xqbR0xm3LuipXYg= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=fV/AZkxREiCcEZUj+MYzDwTj36Y= expected=fV/AZkxREiCcEZUj+MYzDwTj36Y= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -924,7 +924,7 @@
     "level": "INFO",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=MgGIHgHjQpi7xqbR0xm3LuipXYg= expected=MgGIHgHjQpi7xqbR0xm3LuipXYg=",
+    "detail": "accept=fV/AZkxREiCcEZUj+MYzDwTj36Y= expected=fV/AZkxREiCcEZUj+MYzDwTj36Y=",
     "evidence": ""
   },
   {
@@ -1340,7 +1340,7 @@
     "level": "INFO",
     "name": "服务端收 FIN 后写完响应",
     "status": "PASS",
-    "detail": "status=200 bytes=243 closed=False",
+    "detail": "status=200 bytes=267 closed=False",
     "evidence": ""
   },
   {
@@ -1468,7 +1468,7 @@
     "level": "INFO",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=8uyre+cP4LpBlwqCM1IZ/k7/Low= expected=8uyre+cP4LpBlwqCM1IZ/k7/Low= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=Gi2PV1eONXdMqChPbKAMWmrzcY8= expected=Gi2PV1eONXdMqChPbKAMWmrzcY8= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -1476,7 +1476,7 @@
     "level": "INFO",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=8uyre+cP4LpBlwqCM1IZ/k7/Low= expected=8uyre+cP4LpBlwqCM1IZ/k7/Low=",
+    "detail": "accept=Gi2PV1eONXdMqChPbKAMWmrzcY8= expected=Gi2PV1eONXdMqChPbKAMWmrzcY8=",
     "evidence": ""
   },
   {
@@ -1636,7 +1636,7 @@
     "level": "INFO",
     "name": "idle 超时",
     "status": "PASS",
-    "detail": "closed=True elapsed=0.300s",
+    "detail": "closed=True elapsed=0.301s",
     "evidence": ""
   },
   {
@@ -1668,7 +1668,7 @@
     "level": "P0",
     "name": "close_notify 后 length-until-close",
     "status": "PASS",
-    "detail": "rc=0 status=200 body_len=4096 elapsed=0.08s close_notify_bytes=24 client_closed_after_ms=42 server_error=",
+    "detail": "rc=0 status=200 body_len=4096 elapsed=0.07s close_notify_bytes=24 client_closed_after_ms=42 server_error=",
     "evidence": ""
   },
   {
@@ -1676,7 +1676,7 @@
     "level": "INFO",
     "name": "S-05 负向对照（不发 alert 不关 TCP 必须挂起）",
     "status": "PASS",
-    "detail": "no_alert_no_fin rc=2 fields={'error': '-125'} elapsed=1.54s stalled=True",
+    "detail": "no_alert_no_fin rc=2 fields={'error': '-125'} elapsed=1.52s stalled=True",
     "evidence": ""
   },
   {
@@ -1696,11 +1696,179 @@
     "evidence": ""
   },
   {
+    "id": "H-47",
+    "level": "P1",
+    "name": "HTTP-date 解析（三种格式）与生成（IMF）",
+    "status": "PASS",
+    "detail": "libchecks={'date_imf': '1', 'date_rfc850': '1', 'date_asctime': '1', 'date_reject_bad': '1', 'date_imf_format': '1', 'percent_strict': '1', 'hop_by_hop': '1', 'header_join': '1'} rc=0",
+    "evidence": ""
+  },
+  {
+    "id": "H-49",
+    "level": "P1",
+    "name": "percent-encoding 处理明确",
+    "status": "PASS",
+    "detail": "statuses={'bad_hex': 400, 'nul': 400, 'traversal_literal': 400, 'traversal_encoded': 400, 'double_encoded': 404} query_status=200 query_echo=b'/request?x=%2F&y=%zz' lib_strict=1",
+    "evidence": ""
+  },
+  {
+    "id": "H-45",
+    "level": "P1",
+    "name": "重复头合并规则（list 合并 / Set-Cookie 独立）",
+    "status": "PASS",
+    "detail": "status=200 set_cookie_count=2 x_list_count=2 lib_join=1",
+    "evidence": ""
+  },
+  {
+    "id": "H-64",
+    "level": "P1",
+    "name": "Connection 多 token 与 hop-by-hop 头清单",
+    "status": "PASS",
+    "detail": "first=200 second_on_same_conn=200 lib_hop_by_hop=1",
+    "evidence": ""
+  },
+  {
+    "id": "H-34",
+    "level": "P1",
+    "name": "Expect: 100-continue（服务端）与不支持回 417",
+    "status": "PASS",
+    "detail": "interim=100 final=200 echo=b'hello' unsupported_expect=417 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-30",
+    "level": "P1",
+    "name": "If-Range：ETag 不匹配回完整 200",
+    "status": "PASS",
+    "detail": "etag=\"1048576-5429e61c805d0383\" mismatch={'status': '200', 'body_len': '1048576', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'application/octet-stream', 'location': ''} match={'status': '206', 'body_len': '10', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'application/octet-stream', 'location': ''}",
+    "evidence": ""
+  },
+  {
+    "id": "H-58",
+    "level": "P1",
+    "name": "HEAD 与 GET 的 Content-Length 一致",
+    "status": "PASS",
+    "detail": "head_status=200 head_cl=1048576 get_body_len=1048576",
+    "evidence": ""
+  },
+  {
+    "id": "H-59",
+    "level": "P1",
+    "name": "304 约束：无 body 且带 ETag / Cache-Control",
+    "status": "PASS",
+    "detail": "status=304 body_len=0 headers={'etag': '\"11-c99dd888e3a59360\"', 'last-modified': 'Tue, 14 Nov 2023 22:13:20 GMT', 'cache-control': 'public, max-age=60', 'server': 'uvpp-audit', 'connection': 'close'}",
+    "evidence": ""
+  },
+  {
+    "id": "H-60",
+    "level": "P1",
+    "name": "206 格式严格（Content-Range 与长度）",
+    "status": "PASS",
+    "detail": "status=206 content_range=bytes 0-99/1048576 content_length=100 body_len=100",
+    "evidence": ""
+  },
+  {
+    "id": "H-63",
+    "level": "P1",
+    "name": "obs-text 头值处理明确（透传 200 或拒绝 400）",
+    "status": "PASS",
+    "detail": "status=200 closed=True policy=pass-through",
+    "evidence": ""
+  },
+  {
+    "id": "H-66",
+    "level": "P1",
+    "name": "请求行超长 → 414",
+    "status": "PASS",
+    "detail": "status=414 closed=True target_len=40001",
+    "evidence": ""
+  },
+  {
+    "id": "H-67",
+    "level": "P1",
+    "name": "Keep-Alive 头 timeout / max 语义与服务端下发",
+    "status": "PASS",
+    "detail": "default_ka='timeout=60' task_header='timeout=5, max=2' req2_connection='close' closed_after_max=True",
+    "evidence": ""
+  },
+  {
+    "id": "H-68",
+    "level": "P1",
+    "name": "响应提前 FIN → 客户端明确错误不挂起",
+    "status": "PASS",
+    "detail": "rc=2 elapsed=0.07s out='RESULT error=-71'",
+    "evidence": ""
+  },
+  {
+    "id": "X-08",
+    "level": "P1",
+    "name": "obs-fold 走私载体不得解释为新头或新请求",
+    "status": "PASS",
+    "detail": "status=400 closed=True",
+    "evidence": ""
+  },
+  {
+    "id": "X-09",
+    "level": "P1",
+    "name": "请求行异常空白严格拒绝",
+    "status": "PASS",
+    "detail": "statuses={'double_space': 400, 'tabs': 400, 'trailing_token': 400, 'leading_space': 400}",
+    "evidence": ""
+  },
+  {
+    "id": "H-24",
+    "level": "P1",
+    "name": "并发连接上限有明确行为且不崩溃",
+    "status": "PASS",
+    "detail": "cap=2 tried=12 refused_closed=10 server_alive=True new_request_after=200",
+    "evidence": ""
+  },
+  {
+    "id": "H-55",
+    "level": "P1",
+    "name": "body 读超时独立配置（idle=5s, body=300ms）",
+    "status": "PASS",
+    "detail": "status=408 closed=True elapsed=0.35s",
+    "evidence": ""
+  },
+  {
+    "id": "H-56",
+    "level": "P1",
+    "name": "单 chunk 超过粒度上限 → 413",
+    "status": "PASS",
+    "detail": "status=413 closed=True chunk_size=2048 limit=1024",
+    "evidence": ""
+  },
+  {
+    "id": "H-70",
+    "level": "P1",
+    "name": "拒收超大 body 先回 413 再关闭，不读完",
+    "status": "PASS",
+    "detail": "status=413 closed=True sent_bytes=2000 declared=100000 limit=1024",
+    "evidence": ""
+  },
+  {
+    "id": "H-61",
+    "level": "P1",
+    "name": "Accept-Encoding q 权重协商",
+    "status": "PASS",
+    "detail": "identity_pref={status:200, ce:None} gzip_pref={status:200, ce:gzip} unsupported_star={status:200, ce:None}",
+    "evidence": ""
+  },
+  {
+    "id": "H-44",
+    "level": "P1",
+    "name": "跨 scheme 跳转：https→http 默认拒绝，可显式允许",
+    "status": "PASS",
+    "detail": "default_refuse={rc:2, fields:{'error': '-1'}} explicit_allow={rc:0, fields:{'status': '200', 'body_len': '11', 'redirects': '1', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''}}",
+    "evidence": ""
+  },
+  {
     "id": "IOP-01",
     "level": "P0",
     "name": "nginx 1.24+ 互操作",
     "status": "PASS",
-    "detail": "nginx version: nginx/1.26.2; get=200/1048576 range=206/100 keepalive={'r0': '200/1048576/new', 'r1': '200/1048576/reuse', 'r2': '200/1048576/reuse'} 304=304/0 etag=\"6b2ea286-100000\" proxy_range=206 body=100 cr=bytes 0-99/1048576 proxy_chunked=200 te=chunked expect100=interim100/final200 proxy_304=304 etag=\"11-c99dd888e3a59360\"",
+    "detail": "nginx version: nginx/1.26.2; get=200/1048576 range=206/100 keepalive={'r0': '200/1048576/new', 'r1': '200/1048576/reuse', 'r2': '200/1048576/reuse'} 304=304/0 etag=\"6b2ed4b1-100000\" proxy_range=206 body=100 cr=bytes 0-99/1048576 proxy_chunked=200 te=chunked expect100=interim100/final200 proxy_304=304 etag=\"11-c99dd888e3a59360\"",
     "evidence": ""
   },
   {

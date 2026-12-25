@@ -1,3 +1,13 @@
+## 5.5.2
+
+### HTTP 组 P1 补齐：连接/超时/头处理与重定向安全（v5.5.2）
+
+- **服务端配置**：`ServerOptions::body_timeout`（默认 30s，独立于 `idle_timeout`，超时回 408 并关闭）、`max_requests_per_connection`（达到上限时最后一响应带 `Connection: close`）、`advertise_keep_alive`（可复用响应下发 `Keep-Alive: timeout=<秒>[, max=<总数>]`）；不支持 `Expect` 令牌时回 417；目标路径单次 percent 解码后拒绝 `..` 段与畸形 `%`/`%00`（400）。
+- **消息层**：起始行超过头部预算映射为 `UV_ENAMETOOLONG` → 414（头部超限仍是 431）；chunk size 超过 `Limits::max_chunk_bytes` 返回 `UV_EMSGSIZE` → 413；新增 `http::PercentDecode()`（严格单次解码）、`Headers::GetJoined()`（list 字段逗号合并，Set-Cookie 保持多值）、`http::IsHopByHopHeader()`（RFC 9110 hop-by-hop 清单 + Connection 列名）。
+- **HTTP-date**：`ParseHttpDate()` 支持 IMF-fixdate / RFC 850 / asctime 三种历史格式，生成仍只输出 IMF-fixdate。
+- **客户端重定向**：`ClientOptions::allow_insecure_redirects`（默认 false：https→http 跳转返回 `UV_EPERM`，需显式允许）；重定向链访问已见 URL 立即返回 `UV_ELOOP`。
+- **审计与验证**：`run_audit.py` 新增 `audit_http_p1()` 覆盖 H-24/30/34/44/45/47/49/55/56/58～61/63/64/66/67/68/70 与 X-08/09 共 21 项，全部 PASS；审计服务端支持 `--max-connections/--max-body/--max-chunk/--max-head/--max-requests/--body-timeout-ms/--no-keepalive-header` 与 `/dupe`、`/compressible`、`/go` 路由；审计客户端新增 `--libchecks`、`--allow-insecure-redirects`。单测新增 5 条，共 **912 项 0 失败**。
+
 ## 5.5.1
 
 ### P0 全覆盖复审：连接复用守卫、WS UTF-8 增量校验与外部互操作实测（v5.5.1）

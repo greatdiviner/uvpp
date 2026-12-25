@@ -24,6 +24,28 @@ struct TargetParts {
 
 /// The request target, in the three shapes a server must accept: origin-form
 /// (`/path?q`), absolute-form (`http://host/path`, what a proxy sends) and `*`.
+/// Rejects targets whose path percent-decodes badly (`%zz`, `%00`) or contains
+/// a `..` segment after one decode. Routing only ever sees literal paths, so
+/// this is a second line of defence: `/a/../etc/passwd` and `/%2e%2e/etc/passwd`
+/// are 400 instead of reaching a handler by surprise. Double-encoded input
+/// (`%252e%252e`) decodes once to `%2e%2e` - a literal segment, never `..`.
+bool IsSafeTargetPath(std::string_view path) {
+  Result<std::string> decoded = PercentDecode(path);
+  if (!decoded) return false;
+  const std::string& value = *decoded;
+  std::size_t start = 0;
+  while (start <= value.size()) {
+    const std::size_t slash = value.find('/', start);
+    const std::string_view segment =
+        slash == std::string::npos ? std::string_view(value).substr(start)
+                                   : std::string_view(value).substr(start, slash - start);
+    if (segment == "..") return false;
+    if (slash == std::string::npos) break;
+    start = slash + 1;
+  }
+  return true;
+}
+
 TargetParts SplitTarget(std::string_view target) {
   TargetParts out;
   if (target.empty()) return out;
@@ -55,6 +77,8 @@ bool StatusAllowsBody(int status) noexcept {
 /// lets a client tell "my request was too big" from "the server is broken".
 int StatusForHeadError(int code) noexcept {
   switch (code) {
+    case UV_ENAMETOOLONG:
+      return 414;  // URI Too Long (start line over budget)
     case UV_EMSGSIZE:
       return 431;  // Request Header Fields Too Large
     case UV_EPROTO:
@@ -149,6 +173,32 @@ Task<Result<void>> RequestContext::RespondJson(int status, std::string_view json
   co_return responded;
 }
 
+void RequestContext::ApplyKeepAlivePolicy(Response* head) const {
+  if (options_ == nullptr || head == nullptr) return;
+  if (final_request_) {
+    if (head->status < 400 && !head->headers.Has("Connection")) {
+      head->headers.Set("Connection", "close");
+    }
+    return;
+  }
+  if (!options_->advertise_keep_alive || options_->idle_timeout.count() <= 0) return;
+  if (head->status >= 400 || head->headers.Has("Keep-Alive") ||
+      head->headers.Has("Connection")) {
+    return;
+  }
+  if (request_ != nullptr) {
+    const std::string* connection = request_->headers.Get("Connection");
+    if (connection != nullptr && ContainsToken(*connection, "close")) return;
+  }
+  long long seconds = (options_->idle_timeout.count() + 999) / 1000;
+  if (seconds < 1) seconds = 1;
+  std::string value = "timeout=" + std::to_string(seconds);
+  if (options_->max_requests_per_connection > 0) {
+    value += ", max=" + std::to_string(options_->max_requests_per_connection);
+  }
+  head->headers.Set("Keep-Alive", value);
+}
+
 Task<Result<void>> RequestContext::Respond(const Response& head, std::string_view body,
                                            CancelToken token) {
   if (responded_ || connection_ == nullptr) co_return Error(UV_EALREADY);
@@ -157,6 +207,7 @@ Task<Result<void>> RequestContext::Respond(const Response& head, std::string_vie
   if (options_ != nullptr && !options_->server_header.empty() && !out.headers.Has("Server")) {
     out.headers.Set("Server", options_->server_header);
   }
+  ApplyKeepAlivePolicy(&out);
   if (!IsValidHeaders(out.headers)) co_return Error(UV_EINVAL);
   responded_ = true;
 
@@ -194,6 +245,7 @@ Task<Result<void>> RequestContext::WriteHead(int status, std::string_view conten
   if (options_ != nullptr && !options_->server_header.empty() && !head.headers.Has("Server")) {
     head.headers.Set("Server", options_->server_header);
   }
+  ApplyKeepAlivePolicy(&head);
   responded_ = true;
   Result<void> written = co_await connection_->WriteResponseHead(head, token);
   co_return written;
@@ -317,6 +369,7 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
   }
 
   bool error_close = false;
+  std::size_t served = 0;
   while (stream->IsOpen()) {
     if (sessions_.stopping()) {
       Response head;
@@ -372,10 +425,32 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
       break;
     }
     const TargetParts target = SplitTarget(request.target);
+    if (!IsSafeTargetPath(target.path)) {
+      Response head;
+      head.status = 400;
+      head.reason = StatusText(400);
+      head.headers.Set("Connection", "close");
+      head.headers.Set("Content-Type", "text/plain; charset=utf-8");
+      co_await connection->WriteResponse(head, "Bad Request");
+      error_close = true;
+      break;
+    }
 
     // A client that sends `Expect: 100-continue` waits for the interim response
     // before it sends the body; reading the body first would deadlock both sides.
     const std::string* expect = request.headers.Get("Expect");
+    if (expect != nullptr && !Trim(*expect).empty() && !ContainsToken(*expect, "100-continue")) {
+      // RFC 9110 §10.1.1: an expectation we do not implement is answered 417,
+      // not silently ignored.
+      Response head;
+      head.status = 417;
+      head.reason = StatusText(417);
+      head.headers.Set("Connection", "close");
+      head.headers.Set("Content-Type", "text/plain; charset=utf-8");
+      co_await connection->WriteResponse(head, StatusText(417));
+      error_close = true;
+      break;
+    }
     if (expect != nullptr && ContainsToken(*expect, "100-continue") && connection->body_pending()) {
       Result<void> interim = co_await connection->WriteContinue();
       if (!interim) break;
@@ -383,10 +458,24 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
 
     std::string body;
     if (connection->body_pending()) {
-      Result<std::string> buffered = co_await connection->ReadBody();
+      // Body delivery gets its own budget: a slow uploader must not be able to
+      // hold a connection by trickling the body after a fast head (H-55).
+      std::unique_ptr<Deadline> body_deadline;
+      CancelToken body_token;
+      if (options_.body_timeout.count() > 0) {
+        body_deadline = std::make_unique<Deadline>(stream->loop(), options_.body_timeout);
+        body_token = body_deadline->Token();
+      }
+      Result<std::string> buffered = co_await connection->ReadBody(body_token);
       if (!buffered) {
         Response head;
-        head.status = buffered.error() == UV_EMSGSIZE ? 413 : 400;
+        if (buffered.error() == UV_EMSGSIZE) {
+          head.status = 413;
+        } else if (buffered.error() == UV_ECANCELED) {
+          head.status = 408;  // Request Timeout: body budget exhausted
+        } else {
+          head.status = 400;
+        }
         head.reason = StatusText(head.status);
         head.headers.Set("Connection", "close");
         head.headers.Set("Content-Type", "text/plain; charset=utf-8");
@@ -450,8 +539,22 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
       if (not_allowed && !match.allow.empty()) head.headers.Set("Allow", match.allow);
       head.headers.Set("Content-Type", "text/plain; charset=utf-8");
       if (!options_.server_header.empty()) head.headers.Set("Server", options_.server_header);
+      if (options_.advertise_keep_alive && options_.idle_timeout.count() > 0) {
+        long long seconds = (options_.idle_timeout.count() + 999) / 1000;
+        if (seconds < 1) seconds = 1;
+        std::string value = "timeout=" + std::to_string(seconds);
+        if (options_.max_requests_per_connection > 0) {
+          value += ", max=" + std::to_string(options_.max_requests_per_connection);
+        }
+        head.headers.Set("Keep-Alive", value);
+      }
       const char* text = not_allowed ? "Method Not Allowed" : "Not Found";
       co_await connection->WriteResponse(head, text);
+      ++served;
+      if (options_.max_requests_per_connection > 0 &&
+          served >= options_.max_requests_per_connection) {
+        break;
+      }
       if (!connection->keep_alive()) error_close = true;
       if (!connection->keep_alive() || sessions_.stopping()) break;
       continue;
@@ -466,8 +569,11 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
     ctx.body_ = std::move(body);
     ctx.peer_ = peer;
     ctx.head_request_ = request.method == Method::kHead;
+    ctx.final_request_ = options_.max_requests_per_connection > 0 &&
+                         served + 1 >= options_.max_requests_per_connection;
 
     co_await (*match.handler)(ctx);
+    ++served;
 
     if (!ctx.responded_) {
       // Silence is treated as a bug, not as "no content": a keep-alive connection
@@ -480,6 +586,10 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
       if (!options_.server_header.empty()) head.headers.Set("Server", options_.server_header);
       co_await connection->WriteResponse(head, "handler returned without a response");
       error_close = true;
+      break;
+    }
+    if (options_.max_requests_per_connection > 0 &&
+        served >= options_.max_requests_per_connection) {
       break;
     }
     if (!connection->keep_alive() || sessions_.stopping()) break;
