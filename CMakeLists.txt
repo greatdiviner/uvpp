@@ -1,7 +1,51 @@
 cmake_minimum_required(VERSION 3.20)
 
+# ---------------------------------------------------------------------------
+# Version: include/uvpp/version.h is the single source of truth
+# ---------------------------------------------------------------------------
+# The checked-in public header is the only place a release version is edited.
+# Parse it before project() so PROJECT_VERSION / package metadata / SONAME all
+# derive from the same file; never hand-copy the numbers back into this file.
+set(_uvpp_version_header_file "${CMAKE_CURRENT_LIST_DIR}/include/uvpp/version.h")
+if(NOT EXISTS "${_uvpp_version_header_file}")
+  message(FATAL_ERROR "uvpp: missing public version header ${_uvpp_version_header_file}")
+endif()
+file(READ "${_uvpp_version_header_file}" _uvpp_version_header)
+
+string(REGEX MATCH "#define[ \t]+UVPP_VERSION_MAJOR[ \t]+([0-9]+)" _uvpp_version_match "${_uvpp_version_header}")
+if(NOT _uvpp_version_match)
+  message(FATAL_ERROR "uvpp: include/uvpp/version.h is missing UVPP_VERSION_MAJOR")
+endif()
+set(_uvpp_version_major "${CMAKE_MATCH_1}")
+
+string(REGEX MATCH "#define[ \t]+UVPP_VERSION_MINOR[ \t]+([0-9]+)" _uvpp_version_match "${_uvpp_version_header}")
+if(NOT _uvpp_version_match)
+  message(FATAL_ERROR "uvpp: include/uvpp/version.h is missing UVPP_VERSION_MINOR")
+endif()
+set(_uvpp_version_minor "${CMAKE_MATCH_1}")
+
+string(REGEX MATCH "#define[ \t]+UVPP_VERSION_PATCH[ \t]+([0-9]+)" _uvpp_version_match "${_uvpp_version_header}")
+if(NOT _uvpp_version_match)
+  message(FATAL_ERROR "uvpp: include/uvpp/version.h is missing UVPP_VERSION_PATCH")
+endif()
+set(_uvpp_version_patch "${CMAKE_MATCH_1}")
+
+string(REGEX MATCH "#define[ \t]+UVPP_VERSION_STRING[ \t]+\"([0-9]+\.[0-9]+\.[0-9]+)\"" _uvpp_version_match "${_uvpp_version_header}")
+if(NOT _uvpp_version_match)
+  message(FATAL_ERROR "uvpp: include/uvpp/version.h is missing UVPP_VERSION_STRING")
+endif()
+set(_uvpp_version_string "${CMAKE_MATCH_1}")
+
+set(_uvpp_composed_version "${_uvpp_version_major}.${_uvpp_version_minor}.${_uvpp_version_patch}")
+if(NOT "${_uvpp_version_string}" STREQUAL "${_uvpp_composed_version}")
+  message(FATAL_ERROR
+    "uvpp: include/uvpp/version.h is internally inconsistent: "
+    "UVPP_VERSION_MAJOR/MINOR/PATCH report ${_uvpp_composed_version}, "
+    "but UVPP_VERSION_STRING is \"${_uvpp_version_string}\".")
+endif()
+
 project(uvpp
-  VERSION 4.18.0
+  VERSION "${_uvpp_composed_version}"
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -108,34 +152,6 @@ elseif(MSVC AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 19.35)
   message(FATAL_ERROR
     "uvpp requires MSVC >= 19.35 (Visual Studio 2022 17.5) for C++23 coroutines; "
     "found ${CMAKE_CXX_COMPILER_VERSION}.")
-endif()
-
-# ---------------------------------------------------------------------------
-# Version header consistency check
-# ---------------------------------------------------------------------------
-# include/uvpp/version.h is a checked-in public header. project(VERSION ...)
-# remains the canonical version used by CMake/package metadata; make sure the
-# checked-in header agrees instead of letting the two drift apart on a bump.
-file(READ "${CMAKE_CURRENT_LIST_DIR}/include/uvpp/version.h" _uvpp_version_header)
-string(REGEX MATCH "#define[ \t]+UVPP_VERSION_MAJOR[ \t]+([0-9]+)" _uvpp_version_match "${_uvpp_version_header}")
-set(_uvpp_header_major "${CMAKE_MATCH_1}")
-string(REGEX MATCH "#define[ \t]+UVPP_VERSION_MINOR[ \t]+([0-9]+)" _uvpp_version_match "${_uvpp_version_header}")
-set(_uvpp_header_minor "${CMAKE_MATCH_1}")
-string(REGEX MATCH "#define[ \t]+UVPP_VERSION_PATCH[ \t]+([0-9]+)" _uvpp_version_match "${_uvpp_version_header}")
-set(_uvpp_header_patch "${CMAKE_MATCH_1}")
-string(REGEX MATCH "#define[ \t]+UVPP_VERSION_STRING[ \t]+\"([0-9]+\.[0-9]+\.[0-9]+)\"" _uvpp_version_match "${_uvpp_version_header}")
-set(_uvpp_header_string "${CMAKE_MATCH_1}")
-if(NOT "${_uvpp_header_major}" STREQUAL "${PROJECT_VERSION_MAJOR}" OR
-   NOT "${_uvpp_header_minor}" STREQUAL "${PROJECT_VERSION_MINOR}" OR
-   NOT "${_uvpp_header_patch}" STREQUAL "${PROJECT_VERSION_PATCH}" OR
-   NOT "${_uvpp_header_string}" STREQUAL "${PROJECT_VERSION}")
-  message(FATAL_ERROR
-    "uvpp version mismatch: CMakeLists.txt project() is ${PROJECT_VERSION}, "
-    "but include/uvpp/version.h reports "
-    "${_uvpp_header_major}.${_uvpp_header_minor}.${_uvpp_header_patch} "
-    "('${_uvpp_header_string}'). Update both files together: "
-    "project(uvpp VERSION ...) in CMakeLists.txt and UVPP_VERSION_* in "
-    "include/uvpp/version.h.")
 endif()
 
 # ---------------------------------------------------------------------------

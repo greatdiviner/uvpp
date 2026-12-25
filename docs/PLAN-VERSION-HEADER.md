@@ -1,6 +1,6 @@
 # PLAN-VERSION-HEADER：uvpp 版本号头文件
 
-> 状态：**已落地（v4.18.0）**。范围：把当前仅在构建/安装树生成的
+> 状态：**已落地（v4.18.0；v4.19.0 完成唯一来源收敛，见 §7）**。范围：把当前仅在构建/安装树生成的
 > `uvpp/version.h` 收敛为源码树内的公开头文件，并补齐运行时版本查询 API。
 > 不影响 v4.17.0 已发布的 64 位 conv KCP 实现。
 
@@ -135,3 +135,32 @@ UVPP_API const char* LibuvVersionString() noexcept;
   fail closed，CI 任何一次 configure 都能拦住。
 - **回滚**：本计划只涉及头文件/宏/查询函数和构建脚本；回滚单个提交即可恢复
   v4.17.0 的生成头方案，无网络协议、ABI 数据结构或持久化格式变更。
+
+
+## 7. v4.19 收敛：version.h 成为唯一版本来源
+
+v4.18 的落地形态仍是 `CMakeLists.txt` 的 `project(VERSION)` 为准、配置期拿头文件做一致性
+比对。按用户进一步要求，v4.19 改为：
+
+- `CMakeLists.txt` 在 `project()` **之前**读取 `include/uvpp/version.h`，用正则提取
+  `UVPP_VERSION_MAJOR/MINOR/PATCH`，拼接 `major.minor.patch` 后作为
+  `project(uvpp VERSION ...)` 的参数；`PROJECT_VERSION`、包配置版本（`PACKAGE_VERSION`）、
+  SONAME/安装路径全部派生自该头，CMake 不再书写版本字面量。
+- `project()` 前校验四个宏存在，且 `UVPP_VERSION_STRING` 必须等于
+  `MAJOR.MINOR.PATCH` 拼接结果；缺失或不一致直接 `FATAL_ERROR`。删除 v4.18 的
+  “CMake 为准”比对块与报错文案。
+- `include/uvpp/version.h` 注释同步改为唯一来源说明；公开宏/API/ABI 不变，版本升至
+  `4.19.0`。
+- 验证：
+  - 干净目录配置生成 `uvpp-config-version.cmake` 中 `PACKAGE_VERSION "4.19.0"`。
+  - 仅临时改 `version.h` 的 `PATCH/STRING` 为 `4.19.7`（未动 CMake），配置通过且生成
+    `PACKAGE_VERSION "4.19.7"`，证明头文件单独驱动 CMake 版本。
+  - 仅临时改 `UVPP_VERSION_STRING` 为 `4.19.9`（与数字宏不一致），配置按预期
+    `FATAL_ERROR` 并提示内部不一致，验证后恢复。
+  - 全量 `build/uvpp_tests` 与安装 `find_package` consumer 回归通过（详见 CHANGELOG
+    v4.19.0）。
+- 检查表：
+  - [x] `CMakeLists.txt` 在 `project()` 前解析并派生 `PROJECT_VERSION`
+  - [x] 删除 CMake 版本字面量与旧的镜像比对块，保留头内部一致性校验
+  - [x] 仅改头文件的版本驱动负例/正例验证
+  - [x] 文档、CHANGELOG、README 同步并提交推送

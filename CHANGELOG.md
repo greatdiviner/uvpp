@@ -1,3 +1,24 @@
+## 4.19.0
+
+### version.h 成为唯一版本来源：project() 前解析并派生 PROJECT_VERSION（v4.19）
+
+- **单一来源反转**：顶层 `CMakeLists.txt` 在 `project()` 之前读取并解析
+  `include/uvpp/version.h` 的 `UVPP_VERSION_MAJOR/MINOR/PATCH/STRING`，以解析出的
+  `major.minor.patch` 传入 `project(uvpp VERSION ...)`；`PROJECT_VERSION`、包配置版本
+  （`uvpp-config-version.cmake`）、SONAME/安装路径等全部由该头派生，CMake 中不再出现
+  硬编码版本号，bump 版本只需修改 `include/uvpp/version.h` 一处。
+- **配置期自洽校验**：在 `project()` 前检查四个宏存在且 `UVPP_VERSION_STRING` 与
+  `MAJOR.MINOR.PATCH` 拼接结果完全一致，缺失或冲突直接 `FATAL_ERROR`；移除 v4.18 的
+  “CMake 为准 + 头文件镜像比对”检查块。
+- **测试与验证**：干净目录配置生成 `PACKAGE_VERSION "4.19.0"`；临时只改 `version.h`
+  的 patch/string 为 `4.19.7` 后无需改 CMake 即生成 `PACKAGE_VERSION "4.19.7"`（证明头
+  驱动版本）；临时只改 `UVPP_VERSION_STRING` 为 `4.19.9` 时配置按预期 `FATAL_ERROR`
+  提示内部不一致（随后恢复）。全量 `build/uvpp_tests` **860 tests, 0 failed**；安装到
+  `/tmp/uvpp-v419-install` 后 `include/uvpp/version.h` 与源码逐字节一致，`find_package(uvpp 4.0)`
+  consumer 输出 `headers report uvpp 4.19.0, package expected 4.19.0` / `OK (libuv 1.53.0)`。
+- 同步更新 `README.md`、`docs/DESIGN.md` §17.91、`docs/PLAN-VERSION-HEADER.md` §7；
+  版本升至 `4.19.0`。协议线格式、公开宏/API 与 ABI 不变。
+
 ## 4.18.0
 
 ### 公共版本号头文件：源码树 include/uvpp/version.h、VersionString 与一致性守卫（v4.18）

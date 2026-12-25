@@ -2,18 +2,18 @@
 //
 // SPDX-License-Identifier: MIT
 //
-// The version numbers below are the library's public compile-time version.
-// They are checked against project(uvpp VERSION ...) in the top-level
-// CMakeLists.txt at configure time, so the two cannot drift silently.
+// The version numbers below are the single source of truth for uvpp releases:
+// the top-level CMakeLists.txt parses this file before project() to derive
+// PROJECT_VERSION, package metadata and SONAME. Edit only this file on a bump.
 // This header is self-contained: C code gets the macros only, C++ code also
 // gets the runtime version queries declared below.
 
 #pragma once
 
 #define UVPP_VERSION_MAJOR 4
-#define UVPP_VERSION_MINOR 18
+#define UVPP_VERSION_MINOR 19
 #define UVPP_VERSION_PATCH 0
-#define UVPP_VERSION_STRING "4.18.0"
+#define UVPP_VERSION_STRING "4.19.0"
 
 /// Integer form for compile-time comparisons: (major * 10000 + minor * 100 + patch).
 #define UVPP_VERSION_NUMBER \

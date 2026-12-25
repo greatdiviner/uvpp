@@ -5240,6 +5240,22 @@ libuv 最低版本 `static_assert` 不变。
 边界与运行时查询，`tests/package-consumer` 增加 `VersionString()` 与头宏一致检查。
 协议线格式、ABI 数据结构与 KCP 64 位 conv 实现均不变。
 
+### 17.91 version.h 唯一版本来源与 project() 前解析（v4.19）
+
+v4.19 把版本来源彻底反转到源码树公开头 `include/uvpp/version.h`：顶层
+`CMakeLists.txt` 在 `project()` 之前用 `file(READ)` + 正则解析
+`UVPP_VERSION_MAJOR/MINOR/PATCH` 与 `UVPP_VERSION_STRING`，再以拼接出的
+`major.minor.patch` 作为 `project(uvpp VERSION ...)` 的参数。因此 `PROJECT_VERSION`、
+`uvpp-config-version.cmake` 的 `PACKAGE_VERSION`、库的 SOVERSION 与安装目录全部由头文件
+派生，`CMakeLists.txt` 不再保存任何版本字面量；一次发布只需改 `version.h` 一处。
+
+`project()` 前同时执行配置期自洽校验：任一版本宏缺失，或 `UVPP_VERSION_STRING` 不等于
+`MAJOR.MINOR.PATCH` 拼接结果，立即 `FATAL_ERROR`；v4.18 的“CMake 为准 + 配置期逐项比对
+头文件”守卫随之移除，避免两个来源。公开宏、`version.h` 内容与运行时 `VersionString()`、
+ABI 均保持 v4.18 形态，`tests/package-consumer` 仍以
+`UVPP_EXPECTED_PACKAGE_VERSION="${uvpp_VERSION}"` 校验包版本与头宏一致。版本号升至
+`4.19.0`。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |
