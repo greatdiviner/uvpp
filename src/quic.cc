@@ -1081,7 +1081,7 @@ bool Session::plaintext() const noexcept {
   return impl_->plaintext;
 }
 
-Task<Result<std::string>> Session::Read(CancelToken token) {
+Task<Result<std::string>> Session::ReadChunk(CancelToken token) {
   auto impl = impl_;
   for (;;) {
     if (!impl->rx.empty()) {

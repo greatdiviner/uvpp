@@ -10,6 +10,7 @@
 #include <uvpp/result.h>
 #include <uvpp/timer.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <concepts>
@@ -584,6 +585,25 @@ inline Task<Result<void>> Join(JoinHandle handle) {
   co_return co_await handle;
 }
 
+namespace detail {
+template <class Fn>
+Task<void> CallOnLoop(Fn fn) {
+  fn();
+  co_return;
+}
+}  // namespace detail
+
+/// Explicit cross-thread entry: run |fn| on |loop|'s thread and return a
+/// JoinHandle.  |fn| is a plain synchronous callable returning void; it is
+/// posted to the loop (or run immediately if already on that thread), so it can
+/// touch loop-affine objects without the caller having to know the thread rules.
+/// Use Spawn() when the work is itself a coroutine.
+template <class Fn>
+  requires std::invocable<Fn&> && std::is_void_v<std::invoke_result_t<Fn&>>
+JoinHandle GoOn(Loop* loop, Fn fn) {
+  return Spawn(loop, detail::CallOnLoop(std::move(fn)));
+}
+
 /// Runs the body at scope exit - including when the scope is a coroutine frame
 /// that is being destroyed, which is what makes it behave like Go's defer.
 ///
@@ -740,11 +760,158 @@ class UVPP_API TaskGroup {
 
 namespace detail {
 
+/// Async counting gate used by ErrGroup::SetLimit().  Loop-affine: Acquire()
+/// takes a slot immediately when one is free, otherwise parks in FIFO order;
+/// Release() transfers the slot straight to the next waiter or decrements the
+/// active count.  A cancelled waiter is removed without consuming a slot.
+class UVPP_API ErrGroupGate {
+ public:
+  struct Waiter {
+    std::coroutine_handle<> handle{};
+    Loop* loop = nullptr;
+    int error = 0;
+    bool done = false;
+  };
+
+  explicit ErrGroupGate(std::size_t max_active = 0) noexcept : limit(max_active) {}
+
+  std::size_t limit = 0;
+  std::size_t active = 0;
+  std::vector<std::shared_ptr<Waiter>> waiters;
+
+  static void WakeWaiter(std::coroutine_handle<> handle, Loop* loop) noexcept {
+    if (!handle) {
+      return;
+    }
+    if (loop != nullptr) {
+      if (loop->Post([handle]() { handle.resume(); })) {
+        return;
+      }
+      if (loop->IsLoopThread()) {
+        handle.resume();
+      }
+      return;
+    }
+    handle.resume();
+  }
+
+  void Release() noexcept {
+    while (!waiters.empty()) {
+      auto waiter = waiters.front();
+      waiters.erase(waiters.begin());
+      if (waiter->done) {
+        continue;
+      }
+      waiter->done = true;
+      waiter->error = 0;
+      WakeWaiter(waiter->handle, waiter->loop);
+      return;
+    }
+    if (active > 0) {
+      --active;
+    }
+  }
+
+  class AcquireAwaiter {
+   public:
+    AcquireAwaiter(ErrGroupGate* gate, CancelToken token) noexcept
+        : gate_(gate), token_(std::move(token)) {}
+
+    AcquireAwaiter(AcquireAwaiter&& other) noexcept
+        : gate_(other.gate_),
+          loop_(other.loop_),
+          token_(std::move(other.token_)),
+          code_(other.code_),
+          acquired_(other.acquired_),
+          node_(std::move(other.node_)),
+          hook_(std::move(other.hook_)) {
+      other.gate_ = nullptr;
+    }
+
+    ~AcquireAwaiter() {
+      hook_.Reset();
+      if (node_ && !node_->done && gate_ != nullptr) {
+        node_->done = true;
+        auto it = std::find(gate_->waiters.begin(), gate_->waiters.end(), node_);
+        if (it != gate_->waiters.end()) {
+          gate_->waiters.erase(it);
+        }
+      }
+    }
+
+    void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+    void OnToken(CancelToken token) noexcept {
+      if (!token_.valid()) token_ = std::move(token);
+    }
+
+    bool await_ready() const noexcept { return gate_ == nullptr; }
+
+    bool await_suspend(std::coroutine_handle<> handle) {
+      if (gate_ == nullptr || gate_->limit == 0) {
+        acquired_ = true;
+        return false;
+      }
+      if (token_.cancelled()) {
+        code_ = token_.reason() != 0 ? token_.reason() : UV_ECANCELED;
+        return false;
+      }
+      if (gate_->active < gate_->limit) {
+        ++gate_->active;
+        acquired_ = true;
+        return false;
+      }
+      auto node = std::make_shared<Waiter>();
+      node->handle = handle;
+      node->loop = loop_;
+      node_ = node;
+      gate_->waiters.push_back(node);
+      if (token_.valid()) {
+        ErrGroupGate* gate = gate_;
+        hook_ = HookRegistration(token_.state(), [gate, node]() {
+          auto it = std::find(gate->waiters.begin(), gate->waiters.end(), node);
+          if (it != gate->waiters.end() && !node->done) {
+            gate->waiters.erase(it);
+            node->error = UV_ECANCELED;
+            node->done = true;
+            WakeWaiter(node->handle, node->loop);
+          }
+        });
+      }
+      return true;
+    }
+
+    Result<void> await_resume() noexcept {
+      hook_.Reset();
+      if (acquired_) {
+        return {};
+      }
+      const int code = code_ != 0 ? code_ : (node_ ? node_->error : 0);
+      return code < 0 ? Result<void>(Error(code)) : Result<void>{};
+    }
+
+   private:
+    ErrGroupGate* gate_ = nullptr;
+    Loop* loop_ = nullptr;
+    CancelToken token_;
+    int code_ = 0;
+    bool acquired_ = false;
+    std::shared_ptr<Waiter> node_;
+    HookRegistration hook_;
+  };
+
+  AcquireAwaiter Acquire(CancelToken token = {}) noexcept {
+    return AcquireAwaiter(this, std::move(token));
+  }
+};
+
 /// Shared state of one ErrGroup: the first failure, and the source that cancels
 /// the siblings once it is recorded.
 struct UVPP_API ErrGroupState {
   std::atomic<int> error{0};
   std::shared_ptr<CancelSource> source;
+  std::shared_ptr<ErrGroupGate> gate;
+  bool aggregate = false;
+  std::vector<int> errors;
 
   /// Records |code| as the group's failure and cancels the siblings. Later
   /// failures are ignored, and so is a cancellation the group itself caused.
@@ -775,7 +942,30 @@ Task<void> RunInGroup(Fn fn, std::shared_ptr<ErrGroupState> state) {
   }
 }
 
+/// Wraps one member behind ErrGroup::SetLimit(): waits for a slot (observing
+/// the group's token), runs the member, and always returns the slot even when
+/// the member is cancelled or fails.
+template <class Fn>
+Task<void> RunInGroupLimited(Fn fn, std::shared_ptr<ErrGroupState> state) {
+  auto acquired = co_await state->gate->Acquire(state->source->Token());
+  if (!acquired) {
+    co_return;  // cancelled while queued: not a member failure
+  }
+  DeferScope release([gate = state->gate]() { gate->Release(); });
+  co_await RunInGroup(std::move(fn), state);
+}
+
 }  // namespace detail
+
+/// Optional ErrGroup tuning; both defaults keep the classic Go behaviour.
+struct ErrGroupOptions {
+  /// Maximum members running at once; 0 = unlimited.  Must be set before Go().
+  std::size_t limit = 0;
+  /// When true, every non-cancellation failure is appended to errors() instead
+  /// of only remembering the first error.  The group result is still the first
+  /// failure (Result carries one code).
+  bool aggregate_errors = false;
+};
 
 /// Go's `errgroup.Group`, with the cancellation that Go adds on top of it.
 ///
@@ -797,6 +987,7 @@ Task<void> RunInGroup(Fn fn, std::shared_ptr<ErrGroupState> state) {
 class UVPP_API ErrGroup {
  public:
   explicit ErrGroup(Loop* loop = nullptr);
+  ErrGroup(Loop* loop, ErrGroupOptions options);
 
   ~ErrGroup();
 
@@ -814,9 +1005,26 @@ class UVPP_API ErrGroup {
   template <class Fn>
   requires std::invocable<Fn&> || std::invocable<Fn&, CancelToken>
   void Go(Fn&& fn) {
-    handles_.push_back(
-        uvpp::Spawn(loop_, detail::RunInGroup(std::decay_t<Fn>(std::forward<Fn>(fn)), state_)));
+    auto callable = std::decay_t<Fn>(std::forward<Fn>(fn));
+    if (state_->gate != nullptr && state_->gate->limit > 0) {
+      handles_.push_back(
+          uvpp::Spawn(loop_, detail::RunInGroupLimited(std::move(callable), state_)));
+    } else {
+      handles_.push_back(uvpp::Spawn(loop_, detail::RunInGroup(std::move(callable), state_)));
+    }
   }
+
+  /// Sets the concurrency ceiling; 0 = unlimited.  Call before Go().
+  void SetLimit(std::size_t limit) noexcept {
+    if (state_->gate != nullptr) {
+      state_->gate->limit = limit;
+    }
+  }
+  std::size_t limit() const noexcept {
+    return state_->gate != nullptr ? state_->gate->limit : 0;
+  }
+  /// Every recorded failure when aggregate_errors is on (first error first).
+  std::vector<int> errors() const;
 
   /// Cancels every member. Failure already recorded stays recorded.
   void Cancel() noexcept { state_->source->Cancel(); }

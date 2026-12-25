@@ -9,12 +9,17 @@
 约束不变：C++23、`-fno-exceptions`、纯错误码 `Result<T>`、资源用 `defer`/RAII、不得引入裸指针所有权、
 新增能力可编译裁剪，不破坏已发布的 `v3.x` API（旧入口保留薄适配或标注弃用）。
 
-> **实施状态（v4.13.0）**：波次 **G1 已完成**——`Select`（`include/uvpp/select.h`，含
-> `SelectRecv/SelectSend/SelectSleep/SelectCancel/SelectHandle/SelectDefault` 与显式 token
-> 重载）、`Context`（`include/uvpp/context.h`，`WithCancel/WithTimeout/WithDeadline/WithValue/
-> Value<T>` 与原因/超时 helper）、`Channel::Range/Len/Cap`（`include/uvpp/go.h`）以及启动
-> `Go/Detach/Join`（`include/uvpp/task.h`）已落地并有 `tests/test_go_parity.cc` 9 项覆盖，
-> 默认构型 843/843 全绿。G2/G3 待后续实施（详见 `docs/DESIGN.md` §17.85 与 `CHANGELOG.md`）。
+> **实施状态（v4.14.0）**：
+> - **G1 已完成（v4.13.0）**：`Select`（`include/uvpp/select.h`）、`Context`（`include/uvpp/context.h`）、
+>   `Channel::Range/Len/Cap`（`include/uvpp/go.h`）、启动 `Go/Detach/Join`（`include/uvpp/task.h`），
+>   `tests/test_go_parity.cc` 9 项覆盖，默认构型 843/843 全绿。
+> - **G2 已完成（v4.14.0）**：`RWMutex`（`include/uvpp/go.h`）、`Ticker::Reset/period`、`After`、
+>   `AfterFunc`/`AfterFuncTimer`、`Stream::ReadAtMost`、`include/uvpp/combinators.h`（`Copy/CopyN`、
+>   `Singleflight`、`FanIn/FanOut/Pipeline`）、`GoOn(loop, fn)`、`ErrGroupOptions{limit,aggregate_errors}`
+>   与 `ErrGroup::errors()/SetLimit()`，`tests/test_go_g2.cc` 6 项覆盖；默认构型 849/849 全绿。
+>   `Once`/广播沿用既有 `AsyncOnce`/`Event`；限速拷贝未内建独立 API（可用 `Semaphore`/`CancelToken`
+>   在上层实现），其余 G2 项已落地。
+> - **G3 待实施**：调度公平/观测/cookbook。详见 `docs/DESIGN.md` §17.85–17.86 与 `CHANGELOG.md`。
 
 ## 现状盘点（要补的短板）
 
@@ -46,14 +51,17 @@
 5. **取消一致性**：所有 I/O、Channel、`SleepFor`、`Lock`、DNS、Timer、RPC 操作统一观察注入 token，
    取消码统一：显式取消 `UV_ECANCELED`、超时 `UV_ETIMEDOUT`、上游关闭 `UV_EOF`/`UV_EPIPE`。
 
-### 波次 G2：同步与组合原语（P1）— 待实施
+### 波次 G2：同步与组合原语（P1）— **已完成（v4.14.0）**
 
-1. `RWMutex`（读共享/写独占、FIFO 防饿死）、`Once`/`OnceFunc`、`Cond` 或 `Broadcast` 事件。
-2. 定时器：`After(delay)`（返回 `Task<Result<void>>`）、`AfterFunc(delay, fn)`、`Ticker`（可取消、可 reset），
-   全部基于现有 `Timer` 并遵守 `CancelToken`。
-3. 组合器：`FanIn`/`FanOut`、`Pipeline`、`Copy`/`CopyN`（含限速/统计）、`Singleflight`、并发上限辅助。
-4. 跨线程入口：`GoOn(Loop*, fn)` 明确线程归属与结果投递，补线程安全测试。
-5. `ErrGroup` 增强：并发上限、首错取消、聚合错误可选、子任务上下文透传。
+1. `RWMutex`（读共享/写独占、FIFO、新读者让等待写者防饿死）已落地；`Once` 由既有 `AsyncOnce`
+   覆盖（真实失败粘住、取消可重试），广播由既有 `Event` 覆盖；独立 `Cond` 未新增。
+2. 定时器：`After(delay, token)`、`AfterFunc(loop, delay, fn)`/`AfterFuncTimer`、`Ticker::Reset/period`
+   已落地，均基于现有 `Timer` 并遵守 `CancelToken`（`Ticker/AfterFuncTimer` 操作在 loop 线程）。
+3. 组合器：`FanIn`/`FanOut`/`Pipeline`、`Copy`/`CopyN`（`CopyResult.bytes` 统计、`ReadAtMost` 保留
+   剩余字节）、`Singleflight<T>`、`ErrGroup` 并发上限门（`ErrGroupGate`）已落地；限速拷贝 API 未内建。
+4. 跨线程入口：`GoOn(Loop*, fn)` 已落地并通过线程归属 + Join 测试。
+5. `ErrGroup` 增强：`ErrGroupOptions{limit, aggregate_errors}`、`SetLimit`、`errors()` 已落地；
+   首错取消兄弟与 token 透传保持既有语义。
 
 ### 波次 G3：行为一致性与体验打磨（P2）— 待实施
 

@@ -54,7 +54,7 @@ class ManagedStream final : public Stream {
   Endpoint local_endpoint() const override { return inner_->local_endpoint(); }
   Endpoint peer_endpoint() const override { return inner_->peer_endpoint(); }
 
-  Task<Result<std::string>> Read(CancelToken token = {}) override {
+  Task<Result<std::string>> ReadChunk(CancelToken token = {}) override {
     auto result = co_await inner_->Read(std::move(token));
     if (result) {
       if (auto manager = manager_.lock()) manager->RecordRead(id_, result->size());

@@ -5050,6 +5050,77 @@ case 回调在 `await_resume` 同步执行，不得再次挂起；`SelectHandle`
 `docs/PLAN-GO-COROUTINE-PARITY.md`，波次 G2（RWMutex/Once/Cond/After/AfterFunc/Copy/GoOn/
 ErrGroup 增强）与 G3（调度公平/观测/cookbook）保持待实施。
 
+## 17.86 Go 协程基础设施波次 G2：RWMutex / 定时器 / 组合器 / GoOn / ErrGroup 增强（v4.14）
+
+**同步原语（`include/uvpp/go.h`）**：新增 `RWMutex`，读锁共享（`readers_`）、写锁独占（`writer_`）、
+等待队列 `waiters_` 为 FIFO。新读者只有在 `writer_ == false` 且 `waiters_.empty()` 时才可立即获锁，
+因此一旦有写者在排队，后来的读者会排在写者之后，避免写饥饿。`Unlock()`/最后一个 `RUnlock()`
+调用 `GrantNext()`：队首写者拿到独占锁；连续队首读者可同时获授予（`readers_` 一次性递增），
+其后的写者等待最后一个读者释放。`Lock/RLock` 接受 `CancelToken`，取消 hook 将节点从队列移除并
+`Finish(UV_ECANCELED) + Wake()`，不占锁；已获授予后取消到达不再回收锁（调用方仍负责解锁，与
+Go 的 `Lock` 返回后语义一致）。`TryLock/TryRLock` 不排队、不阻塞；`readers()/writer_locked()/
+waiters()` 供测试与观测。`Once` 由既有 `AsyncOnce` 覆盖（真实失败粘住、取消可重试），广播事件由
+`Event{Set/Wait/co_await}` 覆盖。
+
+**定时器**：
+- `Ticker` 的 `State` 记录 `Loop* loop`，`StartTimer()` 用 `RunEvery` 创建周期 timer，回调通过
+  `weak_ptr<State>` 避免 timer 自持环；容量 1 的 channel 满时 `TrySend` 失败只累加 `dropped`（合并 tick）。
+  `Reset(period)` 先停并释放旧 timer，再以新周期重启；已 `Stop()` 的 ticker 不能重开，非正周期保持停表。
+  `Stop()` 停表并关闭 channel：已入队的 tick 仍先交付，之后 `Tick()` 返回 `UV_EOF`。
+- `After(delay, token)` 直接包装 `SleepFor`，超时/取消码沿用 `CancelToken` 原因；非正延迟立即完成。
+- `AfterFunc(loop, delay, fn)` 返回 `AfterFuncTimer`：timer 回调持有共享 `State`，触发时置
+  `fired=true`、清空 `timer` 并移动出 `fn` 再执行（打破 `State -> timer -> callback -> State` 环）；
+  句柄析构调用 `Stop()`，`Stop()` 仅在尚未触发且未停止时成功并清空回调。`stopped/fired` 用
+  `std::atomic<bool>` 以便任意线程查询 `active()/fired()`，但 `Stop()` 与构造/析构需在 loop 线程
+  （`Timer::Stop()` 直接调 `uv_timer_stop`，与 libuv 的 loop-affine 约定一致）。
+
+**流组合器（`include/uvpp/combinators.h`）**：
+- `Stream::Read()` 改为基类非虚包装：若 `pending_` 非空则一次全部返回，否则 `co_await ReadChunk(token)`；
+  原虚接口更名为受保护纯虚 `ReadChunk()`，各传输/适配器实现同步改名。此前 `ReadExactly`/`ReadAtMost`/
+  `ReadUntil` 把多余字节存进 `pending_` 后，普通 `Read()` 会绕过它直接读传输层，导致 `CopyN` 留下的
+  尾部数据丢失；包装后三者与普通 `Read()` 共享同一 pending 缓冲，`ReadAtMost` 取一部分后剩余的
+  `defgh` 可由下一次 `Read()` 读取。
+- `Stream::ReadAtMost(max_bytes, token)`（`src/stream_adapters.cc`）：`max_bytes==0` 立即返回空串；
+  若 `pending_` 为空先 `co_await Read()` 取一个 chunk；取 `min(max_bytes, pending_.size())`，多余
+  字节留在 `pending_` 供下一次读取，保证 `CopyN` 不吞掉源流后续数据。
+- `Copy` 循环 `Read -> Write`，`Stream::Write` 语义为整块写完（内部处理部分写），`CopyResult.bytes`
+  累加实际写入；正常结束条件为 `UV_EOF`。`CopyN` 用 `ReadAtMost(n - written)` 精确取量，源提前 EOF
+  返回 `UV_EOF`（已拷贝的前缀已写入 `dst`，但错误路径不返回 `CopyResult`）。限速未内建，可用 `Semaphore`/`CancelToken` 在上层
+  控制每次 chunk 节奏，避免在库内引入调度器。
+- `Singleflight<T>` 要求 `T` 可拷贝：首调用者把 `shared_ptr<Call>` 放进 `calls_` 作为 leader，
+  follower `Event` 等待；leader 完成（包括返回错误）后将结果放入 `Call`，先从 map 移除（若仍是
+  自己）再 `Event::Set()` 广播，因此广播后新来的调用必然开启新一轮。等待者没有 token 参数
+  （`Do` 不接 token），取消等待不是当前语义；leader 帧若被取消由 `Cancelled` 的 `Result` 正常走完
+  广播路径，不会永久挂住 follower。
+- `FanIn` 为每个输入 `Spawn` 一个 `ForwardChannel`，全部 join 后关闭 `out`；首个错误记下并在全部
+  转发协程结束后返回；输入 `UV_EOF` 视为该路正常结束。非法空指针提前取消已启动转发器并关闭输出。
+  传入共享 `CancelToken` 可整体取消。`FanOut` 串行把同一值依次 `Send` 到所有输出（要求 `T` 可拷贝），
+  输入 EOF/错误或任一输出失败时关闭全部输出并返回首错。`Pipeline` 同步执行映射函数，支持返回
+  `Out` 或 `Result<Out>`；输入 EOF/错误、映射失败、输出失败都会关闭 `output`。
+
+**跨线程入口**：`task.h` 新增 `detail::CallOnLoop(Fn)` 协程（同步执行 `fn()` 后返回）与
+`GoOn(Loop*, Fn)`：约束 `Fn&` 可调用且返回 `void`，通过 `Spawn(loop, CallOnLoop(fn))` 在目标 loop
+线程执行并返回 `JoinHandle`；在 loop 外调用时由 `Spawn` 投递，loop 内调用直接排队/执行。
+调用方可用 `Join(handle)` 等结果、`Cancel()` 取消未开始任务，适合把 loop-affine 的同步初始化
+或对象构造安全地迁到目标线程，协程体仍用 `Spawn`/`Go`。
+
+**ErrGroup 增强**：`ErrGroupOptions{limit, aggregate_errors}` 构造时创建 `ErrGroupGate`（独立定义在
+task.h 避免与 go.h 循环依赖）并设置 `aggregate`。Gate 的 `Acquire` 在有空槽时同步获槽，否则 FIFO
+排队并挂取消 hook；`Release` 直接唤醒队首 waiter 并把槽转交（`active` 不抖动），无 waiter 才递减。
+`RunInGroupLimited` 先 `Acquire(group token)`，排队期间被组取消直接返回且不记为成员失败；获槽后
+用 `DeferScope` 确保任何退出路径 `Release`，再走 `RunInGroup`。`ErrGroupState::Fail` 保持首错 CAS
+并取消兄弟；`aggregate_errors` 下在 CAS 前把非 `UV_ECANCELED` 或非组自身取消的错误追加到 `errors`，
+因此并发多错可全部观测，而组结果仍只有一个首错。`errors()` 在成员全部结束后（loop 线程）读取，
+不在运行中跨线程读；`SetLimit` 必须在 `Go` 前调用。旧 `ErrGroup(loop)` 转发默认 options，行为不变。
+
+**边界**：`RWMutex`/`ErrGroup`/`Singleflight`/`Channel` 组合器都是 loop-affine（`Singleflight` 的
+`calls_`、ErrGroup 的 `errors` 均无锁）；`Ticker::Reset/Stop`、`AfterFuncTimer::Stop` 在 loop 线程
+调用；`Copy`/`CopyN`/`FanIn`/`FanOut`/`Pipeline` 的 `CancelToken` 显式传参优先，未传时依靠协程
+注入 token（嵌套 Task 内部需要显式传 token 才能观察外层取消，与既有协程约定一致）。新增
+`tests/test_go_g2.cc` 6 项，默认构型 849/849 全绿；跨平台对象编译检查覆盖 Windows x86_64 /
+Linux x86_64·aarch64 / Android aarch64 / macOS arm64（iOS 需 Xcode SDK/CI）。`docs/PLAN-GO-COROUTINE-PARITY.md`
+波次 G2 标为完成（限速拷贝 API 未内建），G3（调度公平/观测/cookbook）待实施。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

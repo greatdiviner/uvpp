@@ -286,7 +286,7 @@ std::string RateLimitedStream::PeerName() const { return inner_->PeerName(); }
 Endpoint RateLimitedStream::local_endpoint() const { return inner_->local_endpoint(); }
 Endpoint RateLimitedStream::peer_endpoint() const { return inner_->peer_endpoint(); }
 
-Task<Result<std::string>> RateLimitedStream::Read(CancelToken token) {
+Task<Result<std::string>> RateLimitedStream::ReadChunk(CancelToken token) {
   co_return co_await inner_->Read(std::move(token));
 }
 

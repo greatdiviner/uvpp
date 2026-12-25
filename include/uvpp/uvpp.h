@@ -18,6 +18,7 @@
 #include <uvpp/go.h>
 #include <uvpp/context.h>
 #include <uvpp/select.h>
+#include <uvpp/combinators.h>
 #include <uvpp/handle.h>
 #include <uvpp/loop.h>
 #include <uvpp/loop_thread.h>

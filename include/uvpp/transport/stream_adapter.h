@@ -46,7 +46,7 @@ class UVPP_API WsStreamAdapter final : public Stream {
   Endpoint local_endpoint() const override;
   Endpoint peer_endpoint() const override;
 
-  Task<Result<std::string>> Read(CancelToken token = {}) override;
+  Task<Result<std::string>> ReadChunk(CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
                                    CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,
@@ -89,7 +89,7 @@ class UVPP_API P2pStreamAdapter final : public Stream,
   std::string LocalName() const override;
   std::string PeerName() const override;
 
-  Task<Result<std::string>> Read(CancelToken token = {}) override;
+  Task<Result<std::string>> ReadChunk(CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
                                    CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,

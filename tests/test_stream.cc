@@ -83,7 +83,7 @@ class MemoryStream final : public Stream {
   std::string LocalName() const override { return "memory"; }
   std::string PeerName() const override { return "memory"; }
 
-  Task<Result<std::string>> Read(CancelToken) override {
+  Task<Result<std::string>> ReadChunk(CancelToken) override {
     if (next_ >= chunks_.size()) {
       co_return uvpp::Error(UV_EOF);
     }

@@ -75,7 +75,7 @@ void Tap::Capture(Direction direction, std::string_view data) {
   sink_(event);
 }
 
-Task<Result<std::string>> Tap::Read(CancelToken token) {
+Task<Result<std::string>> Tap::ReadChunk(CancelToken token) {
   auto result = co_await inner_->Read(std::move(token));
   if (result) {
     Capture(Direction::kInbound, *result);

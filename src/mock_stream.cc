@@ -199,7 +199,7 @@ std::string MockStream::LocalName() const { return "mock"; }
 
 std::string MockStream::PeerName() const { return "mock:peer"; }
 
-Task<Result<std::string>> MockStream::Read(CancelToken token) {
+Task<Result<std::string>> MockStream::ReadChunk(CancelToken token) {
   for (;;) {
     // A scripted failure fires even when bytes are buffered: a real read can fail
     // with data in flight, and that is exactly the case tests need to reproduce.

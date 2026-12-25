@@ -67,7 +67,7 @@ Endpoint WsStreamAdapter::peer_endpoint() const {
                                               : Endpoint{};
 }
 
-Task<Result<std::string>> WsStreamAdapter::Read(CancelToken token) {
+Task<Result<std::string>> WsStreamAdapter::ReadChunk(CancelToken token) {
   if (!connection_) co_return Error(UV_EBADF);
   for (;;) {
     if (closed_ || !IsOpen()) co_return Error(UV_EOF);
@@ -195,7 +195,7 @@ Result<void> P2pStreamAdapter::OnDatagram(std::span<const std::byte> datagram) {
   return Pump();
 }
 
-Task<Result<std::string>> P2pStreamAdapter::Read(CancelToken token) {
+Task<Result<std::string>> P2pStreamAdapter::ReadChunk(CancelToken token) {
   if (!mux_) co_return Error(UV_EBADF);
   std::byte buffer[16 * 1024];
   for (;;) {

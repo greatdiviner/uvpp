@@ -151,7 +151,7 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
   /// One reader at a time: a second concurrent `Read` returns `UV_EBUSY` instead
   /// of parking behind a slot that does not exist. Buffered bytes are handed out
   /// before the EOF is reported, so a FIN never truncates what already arrived.
-  Task<Result<std::string>> Read(CancelToken token = {}) override;
+  Task<Result<std::string>> ReadChunk(CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
                                    CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,

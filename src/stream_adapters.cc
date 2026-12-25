@@ -276,6 +276,16 @@ Task<Result<void>> WaitForClose(Handle* handle, CancelToken token) {
 
 // --- framing helpers ----------------------------------------------------------
 
+Task<Result<std::string>> Stream::Read(CancelToken token) {
+  if (!pending_.empty()) {
+    std::string out = std::move(pending_);
+    pending_.clear();
+    co_return out;
+  }
+  auto chunk = co_await ReadChunk(token);
+  co_return chunk;
+}
+
 Task<Result<std::string>> Stream::ReadExactly(std::size_t bytes, CancelToken token) {
   std::string out;
   out.reserve(bytes);
@@ -287,7 +297,7 @@ Task<Result<std::string>> Stream::ReadExactly(std::size_t bytes, CancelToken tok
   }
 
   while (out.size() < bytes) {
-    auto chunk = co_await Read(token);
+    auto chunk = co_await ReadChunk(token);
     if (!chunk) {
       co_return Error(chunk.error());  // UV_EOF: the peer closed mid-frame
     }
@@ -300,6 +310,27 @@ Task<Result<std::string>> Stream::ReadExactly(std::size_t bytes, CancelToken tok
     }
   }
   co_return out;
+}
+
+Task<Result<std::string>> Stream::ReadAtMost(std::size_t max_bytes, CancelToken token) {
+  if (max_bytes == 0) {
+    co_return std::string{};
+  }
+  if (!pending_.empty()) {
+    const std::size_t take = std::min(max_bytes, pending_.size());
+    std::string out = pending_.substr(0, take);
+    pending_.erase(0, take);
+    co_return out;
+  }
+  auto chunk = co_await ReadChunk(token);
+  if (!chunk) {
+    co_return Error(chunk.error());
+  }
+  if (chunk->size() <= max_bytes) {
+    co_return *chunk;
+  }
+  pending_.assign(*chunk, max_bytes, std::string::npos);
+  co_return chunk->substr(0, max_bytes);
 }
 
 Task<Result<std::string>> Stream::ReadUntil(std::string_view delimiter, std::size_t limit,
@@ -319,7 +350,7 @@ Task<Result<std::string>> Stream::ReadUntil(std::string_view delimiter, std::siz
       co_return Error(UV_EMSGSIZE);  // buffer kept: the caller decides what next
     }
 
-    auto chunk = co_await Read(token);
+    auto chunk = co_await ReadChunk(token);
     if (!chunk) {
       if (IsError(chunk, UV_EOF) && !pending_.empty()) {
         std::string tail = std::move(pending_);
@@ -390,7 +421,7 @@ Endpoint TcpStream::local_endpoint() const { return tcp_ ? tcp_->Local() : Endpo
 
 Endpoint TcpStream::peer_endpoint() const { return tcp_ ? tcp_->Remote() : Endpoint{}; }
 
-Task<Result<std::string>> TcpStream::Read(CancelToken token) {
+Task<Result<std::string>> TcpStream::ReadChunk(CancelToken token) {
   if (!tcp_ || !tcp_->IsOpen()) {
     co_return Error(UV_EOF);
   }
@@ -568,7 +599,7 @@ std::string PipeStream::LocalName() const { return pipe_ ? pipe_->LocalName() : 
 
 std::string PipeStream::PeerName() const { return pipe_ ? pipe_->PeerName() : std::string(); }
 
-Task<Result<std::string>> PipeStream::Read(CancelToken token) {
+Task<Result<std::string>> PipeStream::ReadChunk(CancelToken token) {
   if (!pipe_ || !pipe_->IsOpen()) {
     co_return Error(UV_EOF);
   }

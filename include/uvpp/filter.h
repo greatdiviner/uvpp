@@ -82,7 +82,7 @@ class UVPP_API StreamFilter : public Stream {
   /// Decoded bytes, one chunk at a time. A filter may need several wire chunks
   /// before it can produce output (and may produce several chunks from one), so
   /// this loops internally - the caller still sees "one chunk or an error".
-  Task<Result<std::string>> Read(CancelToken token = {}) override;
+  Task<Result<std::string>> ReadChunk(CancelToken token = {}) override;
 
   /// Encodes and writes the segments as one unit. Returns the number of
   /// **plaintext** bytes accepted (the wire size may differ).

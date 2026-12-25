@@ -586,7 +586,7 @@ Task<Result<void>> TlsStream::Handshake(CancelToken token) {
   co_return Result<void>{};
 }
 
-Task<Result<std::string>> TlsStream::Read(CancelToken token) {
+Task<Result<std::string>> TlsStream::ReadChunk(CancelToken token) {
   if (impl_ == nullptr || impl_->ssl == nullptr) co_return Error(UV_EINVAL);
   if (!handshake_done_) co_return Error(UV_EPROTO);
 

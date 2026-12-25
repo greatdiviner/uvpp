@@ -101,7 +101,7 @@ class UVPP_API Tap final : public Stream {
   Endpoint local_endpoint() const override { return inner_->local_endpoint(); }
   Endpoint peer_endpoint() const override { return inner_->peer_endpoint(); }
 
-  Task<Result<std::string>> Read(CancelToken token = {}) override;
+  Task<Result<std::string>> ReadChunk(CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
                                    CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,

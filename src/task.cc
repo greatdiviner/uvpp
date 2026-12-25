@@ -265,6 +265,9 @@ void ErrGroupState::Fail(int code) noexcept {
   if (code == UV_ECANCELED && source != nullptr && source->cancelled()) {
     return;  // a sibling's failure (or the user) cancelled this member
   }
+  if (aggregate) {
+    errors.push_back(code);
+  }
   int expected = 0;
   if (!error.compare_exchange_strong(expected, code, std::memory_order_acq_rel)) {
     return;  // first failure wins
@@ -281,9 +284,18 @@ struct ErrGroup::WaitState {
   std::coroutine_handle<> waiter{};
 };
 
-ErrGroup::ErrGroup(Loop* loop) : loop_(loop != nullptr ? loop : Loop::Current()) {
+ErrGroup::ErrGroup(Loop* loop) : ErrGroup(loop, ErrGroupOptions{}) {}
+
+ErrGroup::ErrGroup(Loop* loop, ErrGroupOptions options)
+    : loop_(loop != nullptr ? loop : Loop::Current()) {
   state_ = std::make_shared<detail::ErrGroupState>();
   state_->source = std::make_shared<CancelSource>(loop_);
+  state_->gate = std::make_shared<detail::ErrGroupGate>(options.limit);
+  state_->aggregate = options.aggregate_errors;
+}
+
+std::vector<int> ErrGroup::errors() const {
+  return state_->errors;
 }
 
 ErrGroup::~ErrGroup() {

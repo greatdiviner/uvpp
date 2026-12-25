@@ -1023,6 +1023,192 @@ class Mutex {
 };
 
 
+/// Go's `sync.RWMutex`: many readers or one writer, loop-affine and FIFO-fair.
+///
+/// New readers queue behind a waiting writer so a steady stream of readers cannot
+/// starve writers. Cancellation removes a waiter without taking the lock;
+/// `Unlock()`/`RUnlock()` transfer the lock straight to the next waiter so a
+/// woken waiter never races a newcomer.
+///
+///     RWMutex rw;
+///     UVPP_TRY_VOID(co_await rw.RLock());
+///     UVPP_DEFER(rw.RUnlock());
+///     ...
+class RWMutex {
+  struct WaitNode : detail::ParkNode {
+    bool writer = false;
+  };
+
+ public:
+  RWMutex() noexcept = default;
+  RWMutex(const RWMutex&) = delete;
+  RWMutex& operator=(const RWMutex&) = delete;
+
+  bool TryRLock() noexcept {
+    if (writer_ || !waiters_.empty()) {
+      return false;
+    }
+    ++readers_;
+    return true;
+  }
+
+  bool TryLock() noexcept {
+    if (writer_ || readers_ != 0 || !waiters_.empty()) {
+      return false;
+    }
+    writer_ = true;
+    return true;
+  }
+
+  void RUnlock() noexcept {
+    if (readers_ <= 0) {
+      return;
+    }
+    if (--readers_ == 0) {
+      GrantNext();
+    }
+  }
+
+  void Unlock() noexcept {
+    if (!writer_) {
+      return;
+    }
+    writer_ = false;
+    GrantNext();
+  }
+
+  std::size_t readers() const noexcept { return static_cast<std::size_t>(readers_); }
+  bool writer_locked() const noexcept { return writer_; }
+  std::size_t waiters() const noexcept { return waiters_.size(); }
+
+  class LockAwaiter {
+   public:
+    LockAwaiter(RWMutex* mutex, bool writer, CancelToken token) noexcept
+        : mutex_(mutex), writer_(writer), token_(std::move(token)) {}
+
+    LockAwaiter(LockAwaiter&& other) noexcept
+        : mutex_(other.mutex_),
+          writer_(other.writer_),
+          loop_(other.loop_),
+          token_(std::move(other.token_)),
+          code_(other.code_),
+          granted_(other.granted_),
+          node_(std::move(other.node_)),
+          hook_(std::move(other.hook_)) {
+      other.mutex_ = nullptr;
+    }
+
+    ~LockAwaiter() {
+      hook_.Reset();
+      if (node_ && !node_->done) {
+        node_->done = true;
+        node_->error = UV_ECANCELED;
+        node_->waiter.handle = {};
+        if (mutex_ != nullptr) {
+          detail::DropNode(mutex_->waiters_, node_);
+        }
+      }
+    }
+
+    void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+
+    bool await_ready() const noexcept { return mutex_ == nullptr; }
+
+    bool await_suspend(std::coroutine_handle<> handle) {
+      if (mutex_ == nullptr) {
+        return false;
+      }
+      if (token_.cancelled()) {
+        code_ = token_.reason() != 0 ? token_.reason() : UV_ECANCELED;
+        return false;
+      }
+      if (mutex_->waiters_.empty()) {
+        if (writer_) {
+          if (!mutex_->writer_ && mutex_->readers_ == 0) {
+            mutex_->writer_ = true;
+            granted_ = true;
+            return false;
+          }
+        } else if (!mutex_->writer_) {
+          ++mutex_->readers_;
+          granted_ = true;
+          return false;
+        }
+      }
+      auto node = std::make_shared<WaitNode>();
+      node->writer = writer_;
+      node->waiter.Park(handle, loop_);
+      node_ = node;
+      mutex_->waiters_.push_back(node);
+      if (token_.valid()) {
+        RWMutex* mutex = mutex_;
+        hook_ = detail::HookRegistration(token_.state(), [mutex, node]() {
+          if (detail::DropNode(mutex->waiters_, node) && !node->done) {
+            node->Finish(UV_ECANCELED);
+            node->Wake();
+          }
+        });
+      }
+      return true;
+    }
+
+    Result<void> await_resume() const noexcept {
+      if (granted_) {
+        return {};
+      }
+      const int code = node_ ? node_->error : code_;
+      return code < 0 ? Result<void>(Error(code)) : Result<void>{};
+    }
+
+   private:
+    RWMutex* mutex_ = nullptr;
+    bool writer_ = false;
+    Loop* loop_ = nullptr;
+    CancelToken token_;
+    int code_ = 0;
+    bool granted_ = false;
+    std::shared_ptr<WaitNode> node_;
+    detail::HookRegistration hook_;
+  };
+
+  LockAwaiter Lock(CancelToken token = {}) noexcept { return LockAwaiter(this, true, std::move(token)); }
+  LockAwaiter RLock(CancelToken token = {}) noexcept { return LockAwaiter(this, false, std::move(token)); }
+
+ private:
+  void GrantNext() noexcept {
+    while (!waiters_.empty()) {
+      auto waiter = waiters_.front();
+      if (waiter->done) {
+        waiters_.erase(waiters_.begin());
+        continue;
+      }
+      if (waiter->writer) {
+        if (writer_ || readers_ != 0) {
+          return;
+        }
+        waiters_.erase(waiters_.begin());
+        writer_ = true;
+        waiter->Finish(0);
+        waiter->Wake();
+        return;
+      }
+      if (writer_) {
+        return;
+      }
+      waiters_.erase(waiters_.begin());
+      ++readers_;
+      waiter->Finish(0);
+      waiter->Wake();
+      // Keep waking contiguous readers; a writer behind them waits for the
+      // last RUnlock().
+    }
+  }
+
+  int readers_ = 0;
+  bool writer_ = false;
+  std::vector<std::shared_ptr<WaitNode>> waiters_;
+};
+
 /// A counting semaphore, loop-affine and FIFO - Go's `semaphore.Weighted` for the
 /// common "N permits" case, shaped like Mutex so the two read the same.
 ///
@@ -1252,6 +1438,7 @@ class AsyncOnce {
 class Ticker {
  public:
   struct State {
+    Loop* loop = nullptr;
     std::shared_ptr<Channel<std::uint64_t>> values;
     std::shared_ptr<Timer> timer;
     std::uint64_t ticks = 0;
@@ -1262,21 +1449,8 @@ class Ticker {
       : state_(std::make_shared<State>()),
         period_(period) {
     state_->values = std::make_shared<Channel<std::uint64_t>>(1);
-    Loop* target = loop != nullptr ? loop : Loop::Current();
-    if (target == nullptr || period.count() <= 0) {
-      return;
-    }
-    std::weak_ptr<State> weak = state_;  // the timer must not own its own state
-    state_->timer = target->RunEvery(period, [weak]() {
-      auto state = weak.lock();
-      if (!state) {
-        return;
-      }
-      ++state->ticks;
-      if (!state->values->TrySend(state->ticks)) {
-        ++state->dropped;  // subscriber is behind: merge this tick into the next
-      }
-    });
+    state_->loop = loop != nullptr ? loop : Loop::Current();
+    StartTimer();
   }
 
   ~Ticker() { Stop(); }
@@ -1294,8 +1468,24 @@ class Ticker {
   void Stop() noexcept {
     if (state_->timer) {
       state_->timer->Stop();
+      state_->timer.reset();
     }
     state_->values->Close();
+  }
+
+  /// Go's `Ticker.Reset(d)`: stops the old periodic timer and starts a new one
+  /// with |period|.  A stopped (closed) ticker cannot be reopened; a
+  /// non-positive period leaves the ticker stopped.
+  void Reset(std::chrono::milliseconds period) noexcept {
+    if (state_->timer) {
+      state_->timer->Stop();
+      state_->timer.reset();
+    }
+    period_ = period;
+    if (state_->values->closed() || state_->loop == nullptr || period_.count() <= 0) {
+      return;
+    }
+    StartTimer();
   }
 
   std::uint64_t ticks() const noexcept { return state_->ticks; }
@@ -1303,8 +1493,110 @@ class Ticker {
   std::chrono::milliseconds period() const noexcept { return period_; }
 
  private:
+  void StartTimer() {
+    if (state_->loop == nullptr || period_.count() <= 0 || state_->values->closed()) {
+      return;
+    }
+    std::weak_ptr<State> weak = state_;  // the timer must not own its own state
+    state_->timer = state_->loop->RunEvery(period_, [weak]() {
+      auto state = weak.lock();
+      if (!state) {
+        return;
+      }
+      ++state->ticks;
+      if (!state->values->TrySend(state->ticks)) {
+        ++state->dropped;  // subscriber is behind: merge this tick into the next
+      }
+    });
+  }
+
   std::shared_ptr<State> state_;
   std::chrono::milliseconds period_{0};
 };
+
+/// Go's `time.After`: a cancellable one-shot wait, shaped as a Task so it can be
+/// composed with `co_await` / `Select`.  A non-positive delay completes without
+/// suspending; cancellation returns `UV_ECANCELED` (or the token's reason).
+inline Task<Result<void>> After(std::chrono::milliseconds delay, CancelToken token = {}) {
+  co_return co_await SleepFor(delay, std::move(token));
+}
+
+/// Handle returned by `AfterFunc()`: `Stop()` cancels a pending callback and
+/// returns whether it was still pending; a fired or stopped timer cannot be
+/// restarted (create a new one).
+class AfterFuncTimer {
+ public:
+  struct State {
+    std::function<void()> fn;
+    std::shared_ptr<Timer> timer;
+    std::atomic<bool> stopped{false};
+    std::atomic<bool> fired{false};
+  };
+
+  AfterFuncTimer() noexcept = default;
+
+  AfterFuncTimer(Loop* loop, std::chrono::milliseconds delay, std::function<void()> fn) {
+    if (!fn) {
+      return;
+    }
+    Loop* target = loop != nullptr ? loop : Loop::Current();
+    if (target == nullptr) {
+      return;
+    }
+    state_ = std::make_shared<State>();
+    state_->fn = std::move(fn);
+    auto state = state_;
+    const auto wait = delay.count() < 0 ? std::chrono::milliseconds{0} : delay;
+    state_->timer = target->RunAfter(wait, [state]() {
+      if (state->stopped.load()) {
+        return;
+      }
+      state->fired.store(true);
+      auto fn = std::move(state->fn);
+      state->timer.reset();  // break state -> timer -> callback -> state cycle
+      if (fn) {
+        fn();
+      }
+    });
+  }
+
+  ~AfterFuncTimer() { Stop(); }
+
+  AfterFuncTimer(const AfterFuncTimer&) = delete;
+  AfterFuncTimer& operator=(const AfterFuncTimer&) = delete;
+  AfterFuncTimer(AfterFuncTimer&&) noexcept = default;
+  AfterFuncTimer& operator=(AfterFuncTimer&&) noexcept = default;
+
+  /// True while the timer exists and has not fired nor been stopped.
+  bool active() const noexcept { return state_ && !state_->stopped.load() && !state_->fired.load(); }
+  bool fired() const noexcept { return state_ && state_->fired.load(); }
+
+  /// Cancels the callback if it has not run yet.  Like Ticker::Stop(), call on
+  /// the timer's loop thread (active()/fired() may be read from any thread).
+  bool Stop() noexcept {
+    if (!state_ || state_->stopped.load() || state_->fired.load()) {
+      return false;
+    }
+    state_->stopped.store(true);
+    if (state_->timer) {
+      state_->timer->Stop();
+      state_->timer.reset();
+    }
+    state_->fn = nullptr;
+    return true;
+  }
+
+ private:
+  std::shared_ptr<State> state_;
+};
+
+/// Go's `time.AfterFunc`: run |fn| on the loop thread after |delay|.  The timer
+/// keeps itself alive until it fires even if the returned handle is dropped, so
+/// dropping the handle does not silently cancel the callback; call Stop() to
+/// cancel it explicitly.
+template <class Fn>
+AfterFuncTimer AfterFunc(Loop* loop, std::chrono::milliseconds delay, Fn&& fn) {
+  return AfterFuncTimer(loop, delay, std::function<void()>(std::forward<Fn>(fn)));
+}
 
 }  // namespace uvpp

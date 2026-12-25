@@ -1,3 +1,32 @@
+## 4.14.0
+
+### Go 协程基础设施波次 G2：RWMutex / 定时器 / 组合器 / GoOn / ErrGroup 增强（v4.14）
+
+- 同步原语：`include/uvpp/go.h` 新增 `RWMutex`（读共享、写独占、FIFO 等待队列，新读者排在等待写者之后防写饥饿；
+  `TryRLock()/TryLock()/RLock()/RUnlock()/Lock()/Unlock()`，`readers()/writer_locked()/waiters()` 观测；
+  `Lock/RLock` 接受 `CancelToken`，取消从等待队列移除且不占锁）。`Once` 与广播仍由既有 `AsyncOnce`、`Event` 承担。
+- 定时器：`Ticker` 新增 `Reset(period)` 与 `period()`，`Stop()` 停表并关闭 channel（缓冲 tick 先交付，之后 `Tick()`
+  返回 `UV_EOF`）；新增 `After(delay, token)`（协程可取消一次性等待）与 `AfterFunc(loop, delay, fn)` /
+  `AfterFuncTimer`（`Stop()/active()/fired()`，句柄析构取消未触发回调，回调触发时自释放 state 打破环）。
+  `Ticker::Reset/Stop` 与 `AfterFuncTimer::Stop` 在 loop 线程调用，`active()/fired()` 可跨线程读。
+- 流组合器：`Stream::Read()` 改为非虚包装（先消费 `ReadExactly/ReadAtMost/ReadUntil` 留在 `pending_` 的字节，再调用受保护纯虚 `ReadChunk()`；所有传输实现改名为 `ReadChunk`），保证分帧/限长读取后的剩余字节可被普通 `Read()` 继续读取；新增 `Stream::ReadAtMost(max_bytes, token)`（超出的字节留在 `pending_`，`max_bytes==0` 立即返回空串）；
+  新增 `include/uvpp/combinators.h`（由 `uvpp.h` 引入）：`Copy(src, dst, token) -> Result<CopyResult{bytes}>`、
+  `CopyN(src, dst, n, token)`（不足 n 返回 `UV_EOF`，多余字节不消费）、`Singleflight<T>`（同 key 并发共享一次调用，
+  完成前从表中移除再广播）、`FanIn(loop, inputs, out, token)`、`FanOut(input, outputs, token)`、
+  `Pipeline<In,Out>(input, output, fn, token)`（映射函数返回 `Out` 或 `Result<Out>`）。限速拷贝未单独建 API，
+  可用 `Semaphore`/`CancelToken`/上层调度控制节奏。
+- 跨线程入口：`include/uvpp/task.h` 新增 `GoOn(Loop*, fn)`：把同步可调用对象投递到目标 loop 线程执行并返回
+  `JoinHandle`（可 `Join`/`Cancel`），避免调用方手写 `Post` + 结果回传。
+- `ErrGroup` 增强：新增 `ErrGroupOptions{limit, aggregate_errors}`、`ErrGroup(loop, options)`、`SetLimit(limit)`、
+  `limit()`、`errors()`；`ErrGroupGate` 异步计数门按 FIFO 发槽，限流任务排队期间被组取消时不记为失败；
+  首错取消兄弟的语义不变，`aggregate_errors=true` 时记录每个非取消失败（组结果仍是首个错误）。组内失败 /
+  取消观察与旧 `ErrGroup(loop)` 兼容。
+- 测试：新增 `tests/test_go_g2.cc` 6 项（RWMutex FIFO 公平/防写饥饿/取消出队；After 定时与 Deadline 超时、
+  AfterFunc Stop/fired、Ticker Reset/Stop；Copy/CopyN 与 ReadAtMost 剩余字节；Singleflight/FanIn/FanOut/Pipeline；
+  GoOn 线程归属与 Join；ErrGroup limit 并发上限与聚合错误）；CMake 版本升至 `4.14.0` 并注册测试。默认构型
+  `build/uvpp_tests` **849 tests, 0 failed**；`docs/PLAN-GO-COROUTINE-PARITY.md` 波次 G2 标记完成（限速拷贝除外），
+  `docs/DESIGN.md` 新增 §17.86，README 更新 Go 对照表。
+
 ## 4.13.0
 
 ### Go 协程基础设施波次 G1：Select / Context / Channel Range·Len·Cap（v4.13）

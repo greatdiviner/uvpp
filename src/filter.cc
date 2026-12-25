@@ -40,7 +40,7 @@ Endpoint StreamFilter::local_endpoint() const { return inner_->local_endpoint();
 
 Endpoint StreamFilter::peer_endpoint() const { return inner_->peer_endpoint(); }
 
-Task<Result<std::string>> StreamFilter::Read(CancelToken token) {
+Task<Result<std::string>> StreamFilter::ReadChunk(CancelToken token) {
   for (;;) {
     if (!decoded_.empty()) {
       std::string out = std::move(decoded_);

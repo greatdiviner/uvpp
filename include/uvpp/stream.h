@@ -100,8 +100,9 @@ class UVPP_API Stream {
   virtual Endpoint local_endpoint() const { return Endpoint{}; }
   virtual Endpoint peer_endpoint() const { return Endpoint{}; }
 
-  /// One chunk. `UV_EOF` when the peer closed its side.
-  virtual Task<Result<std::string>> Read(CancelToken token = {}) = 0;
+  /// One chunk. Serves bytes buffered by ReadExactly/ReadAtMost/ReadUntil before
+  /// reading the transport. `UV_EOF` when the peer closed its side.
+  Task<Result<std::string>> Read(CancelToken token = {});
 
   /// Writes |parts| in order as one write. Returns the total number of bytes.
   ///
@@ -183,6 +184,11 @@ class UVPP_API Stream {
   /// Bytes read past the boundary are kept for the next call, never dropped.
   Task<Result<std::string>> ReadExactly(std::size_t bytes, CancelToken token = {});
 
+  /// One chunk of at most |max_bytes| bytes; surplus from the transport chunk is
+  /// kept in the internal pending buffer for the next read.  `max_bytes == 0`
+  /// returns an empty string immediately (no I/O).  `UV_EOF` when closed.
+  Task<Result<std::string>> ReadAtMost(std::size_t max_bytes, CancelToken token = {});
+
   /// Up to and including |delimiter|. `UV_EMSGSIZE` once |limit| bytes arrived
   /// without one (the buffer is kept, so the caller may retry with a bigger
   /// limit or treat it as a protocol error).
@@ -197,6 +203,11 @@ class UVPP_API Stream {
 
  protected:
   Stream() = default;
+
+  /// Transport-level single chunk read; derived classes implement this.  Public
+  /// callers use Read(), which first drains `pending_` so framing helpers and
+  /// Read() compose without losing surplus bytes.
+  virtual Task<Result<std::string>> ReadChunk(CancelToken token = {}) = 0;
 
   /// Applies the watermark. Transports call this at the top of `WriteV()` /
   /// `WriteShared()`: it returns immediately unless the queue is over the
@@ -266,7 +277,7 @@ class UVPP_API TcpStream final : public Stream {
   Endpoint local_endpoint() const override;
   Endpoint peer_endpoint() const override;
 
-  Task<Result<std::string>> Read(CancelToken token = {}) override;
+  Task<Result<std::string>> ReadChunk(CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
                                    CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,
@@ -335,7 +346,7 @@ class UVPP_API PipeStream final : public Stream {
   std::string LocalName() const override;
   std::string PeerName() const override;
 
-  Task<Result<std::string>> Read(CancelToken token = {}) override;
+  Task<Result<std::string>> ReadChunk(CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
                                    CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,

@@ -4,7 +4,7 @@
 
 - libuv 版本：**v1.53.0**（CMake 默认值，可通过 `UVPP_LIBUV_TAG` 改）；**最低 1.41.0**，低版本在 configure 阶段直接失败，`src/version.cc` 的 `static_assert` 再兜一层
 - 语言 / 编译器下限：**C++23**，GCC ≥ 11、Clang ≥ 16、MSVC ≥ 19.35（VS 2022 17.5）；低于门槛时 configure 直接给出人话报错。无第三方依赖（除 libuv 本身）；库目标默认以 `-fno-exceptions` / `/EHs-c-` 编译
-- 已实测（v4.13）：Linux x86_64 / GCC 11.4 —— 默认 OFF 构型 **843 单测全绿**（新增 `test_go_parity` 9 项：Go 协程 G1 `Select`/`Context`/`Channel Range·Len·Cap`/`Go`/`Detach`/`Join`）；Windows x86_64 / macOS arm64 / Linux aarch64 / Android arm64 的 v4.13 测试对象与伞头交叉编译通过（iOS arm64 由 Xcode 工具链 + CI `ios-aarch64` 任务覆盖，本机无 Xcode SDK 未实编）；v4.12 的可选 DTLS 构型（`UVPP_TLS=ON` + `UVPP_DTLS=ON`）**5/5 通过**；v4.11 的 `UVPP_P2P_MULTI_SOCKET=ON` 构型 **4/4 通过**；裁剪构型与 shared/static 链接矩阵沿用 v4.10 结果（v4.11–v4.13 未重跑）；默认构型为 `UVPP_DTLS=OFF`/`UVPP_QUIC=OFF`/`UVPP_P2P_QUIC=OFF`；v4.13 未重做 shared+static 全量安装与 `find_package(uvpp)` consumer 验证
+- 已实测（v4.14）：Linux x86_64 / GCC 11.4 —— 默认 OFF 构型 **849 单测全绿**（新增 `test_go_parity` 9 项：Go 协程 G1 `Select`/`Context`/`Channel Range·Len·Cap`/`Go`/`Detach`/`Join`；新增 `test_go_g2` 6 项：G2 `RWMutex`/定时器/`Copy`·`CopyN`/`Singleflight`·`FanIn`·`FanOut`·`Pipeline`/`GoOn`/`ErrGroup` 限流与聚合错误）；Windows x86_64 / macOS arm64 / Linux aarch64 / Android arm64 的 v4.14 测试对象与伞头交叉编译通过（iOS arm64 由 Xcode 工具链 + CI `ios-aarch64` 任务覆盖，本机无 Xcode SDK 未实编）；v4.12 的可选 DTLS 构型（`UVPP_TLS=ON` + `UVPP_DTLS=ON`）**5/5 通过**；v4.11 的 `UVPP_P2P_MULTI_SOCKET=ON` 构型 **4/4 通过**；裁剪构型与 shared/static 链接矩阵沿用 v4.10 结果（v4.11–v4.14 未重跑）；默认构型为 `UVPP_DTLS=OFF`/`UVPP_QUIC=OFF`/`UVPP_P2P_QUIC=OFF`；v4.14 未重做 shared+static 全量安装与 `find_package(uvpp)` consumer 验证
 - 平台与 CPU 架构：**Windows x86_64、Linux x86_64 / aarch64、Android aarch64、macOS arm64、iOS arm64**（交叉编译默认关测试，Android/iOS 需对应 NDK/Xcode SDK 实机或 CI 验证；Linux aarch64 使用 `cmake/toolchains/linux-aarch64.cmake` + `--preset linux-aarch64`）
 
 ## 错误处理：只有错误码
@@ -126,6 +126,7 @@ auto session = co_await (*client)->Dial("example.com", 9000);   // tcp::Session 
 | `AsyncOnce` / `Semaphore` / `Ticker` | `uv_timer` | `sync.Once`（失败粘住、取消可重试）、计数信号量、`time.Ticker`（慢订阅者合并 tick） | 协程内 |
 | `CancelToken` / `CancelSource` / `Deadline` | `uv_timer` | **协作取消**：`context.WithCancel` / `WithTimeout`；被取消的 `co_await` 返回 `UV_ECANCELED`/`UV_ETIMEDOUT` | `Cancel()` 任意线程 |
 | **`Context` / `Select`**（v4.13） | `uv_timer`（`WithTimeout`） | **Go 风格上下文与多路等待**：`Context::Background().WithValue/WithCancel/WithTimeout/WithDeadline`，`Done()/reason()/IsTimeout()`；`Select(cases...)` 支持 `SelectRecv`/`SelectSend`/`SelectSleep`/`SelectCancel`/`SelectHandle`/`SelectDefault`，可传显式 token；分支随机尝试、最多执行一次 channel 操作 | 协程内，loop 线程 |
+| **`RWMutex` / `After`·`AfterFunc` / 组合器**（v4.14） | `uv_timer`、已有 `Stream` | G2：`RWMutex` 读写锁（FIFO、防写饥饿、可取消）；`Ticker::Reset/period`、`After`、`AfterFunc`；`Copy/CopyN`（`ReadAtMost` 保留剩余字节）、`Singleflight`、`FanIn/FanOut/Pipeline`；`GoOn(loop, fn)`；`ErrGroupOptions{limit,aggregate_errors}` | 协程内，loop 线程 |
 | `Result<T>` / `UVPP_TRY` | — | 错误码 + 值的联合体（`std::expected` 的最小子集），没有异常也能 `?` 式传播 | 无约束 |
 | `Channel<T>` | — | Go 的有缓冲/无缓冲 channel：`Send/Recv/TrySend/TryRecv/Close`、`Range(fn)`、`Len/Cap`，可选 `CancelToken` 限时；与 `Select` 配合使用 | 协程内；`Close` 任意线程 |
 | `WaitGroup` / `Event` / `Mutex` | — | `sync.WaitGroup`、`close(done)` 广播、公平协程互斥量 | 协程内 |
@@ -218,13 +219,19 @@ int main() {
 | `var wg sync.WaitGroup` | `WaitGroup wg; wg.Add(); wg.Done(); co_await wg;` | `Count()==0` 时 `co_await` 立即返回 |
 | `close(done)` 广播 | `Event ev; ev.Set(); co_await ev;` | 一次性广播：`Set()` 幂等，唤醒当前与之后的等待者 |
 | `sync.Mutex` | `Mutex m; co_await m.Lock(); m.Unlock();` | FIFO 公平，`TryLock()` 不阻塞 |
+| `sync.RWMutex` | `RWMutex rw; co_await rw.RLock(); rw.RUnlock(); co_await rw.Lock(); rw.Unlock();` | 读共享/写独占、FIFO 等待队列、新读者排在等待写者之后防写饥饿；`TryRLock()/TryLock()`，`Lock/RLock` 可传 `CancelToken` 取消出队 |
 | `signal.Notify(ch, SIGINT)` / `<-ch` | `auto sig = Signal::Create(loop, SIGINT, {}); Result<int> s = co_await NextSignal(sig.get());` | 投递给最老的等待者；没人等时回落到回调；句柄关闭时等待者拿 `UV_EOF` |
-| `errgroup.Group` / `WithContext` | `ErrGroup g(loop); g.Go([](CancelToken t){...}); co_await g;` | 首个失败即取消兄弟并作为组结果；`g.Cancel()` 属于正常退出 |
+| `errgroup.Group` / `WithContext` / `SetLimit` | `ErrGroup g(loop, {.limit = 8, .aggregate_errors = true}); g.Go([](CancelToken t){...}); co_await g;` | 首个失败即取消兄弟并作为组结果；`limit` 为 FIFO 并发上限（排队被取消不算失败）；`aggregate_errors` 时 `errors()` 记录全部非取消错误；`g.Cancel()` 属于正常退出 |
+| `sync/singleflight` | `Singleflight<T> sf; co_await sf.Do("k", []() -> Task<Result<T>> { ... });` | 同 key 并发调用共享一次执行结果；完成后 map 先移除再广播，后续调用重新执行；等待者取消暂不支持（无 token 参数） |
+| `io.Copy` / `io.CopyN` | `co_await Copy(src, dst); co_await CopyN(src, dst, n);` | 逐 chunk 搬运并有写侧背压；`CopyResult{bytes}` 统计；`CopyN` 不足 n 返回 `UV_EOF`，超出字节留在源流 `pending_`（`Stream::ReadAtMost`） |
+| `sync.WaitGroup` / fan-in·fan-out | `FanIn(loop, inputs, out); FanOut(input, outputs); Pipeline(in, out, fn);` | FanIn 每输入一个转发协程、全部结束后关输出；FanOut 广播并保序；Pipeline 同步映射（返回 `Out` 或 `Result<Out>`）并在输入 EOF/错误时关输出 |
+| `time.After` / `AfterFunc` | `auto r = co_await After(50ms); auto t = AfterFunc(loop, 50ms, fn); t.Stop();` | `After` 可取消（返回 `UV_ECANCELED`/token 原因）；`AfterFuncTimer` 句柄析构取消未触发回调，`Stop()/active()/fired()`；定时器操作在 loop 线程调用 |
+| `sync.RWMutex` / 跨线程 `go` | `GoOn(loop, [&]{ /* 在目标 loop 线程执行 */ });` | 同步可调用对象投递到目标 loop 并返回 `JoinHandle`（可 `Join`/`Cancel`）；协程工作仍用 `Spawn`/`Go` |
 | `TaskGroup` / `WhenAll` / `WhenAny` | — | `~TaskGroup` 取消还没跑完的协程；join 完成后的唤醒走 `Post`，不在成员帧里内联恢复 |
 | `context.WithCancel(parent)` | `CancelSource child = CancelSource::Derived(parent.Token());` | 父子单向传播（父取消→子取消），子取消不影响父，可多级 |
 | `sync.Once` | `AsyncOnce once; co_await once.Do(init);` | 并发调用者共享一次初始化的结论；真实失败不重试，取消则允许重试 |
 | `semaphore.Weighted` | `Semaphore slots(8); co_await slots.Acquire(); slots.Release();` | FIFO；`Release()` 不必由持有者调用 |
-| `time.Ticker` | `Ticker t(loop, 1s); co_await t.Tick();` | 容量 1 的 channel：读得慢就合并 tick，`dropped()` 计数 |
+| `time.Ticker` | `Ticker t(loop, 1s); co_await t.Tick(); t.Reset(2s);` | 容量 1 的 channel：读得慢就合并 tick，`dropped()` 与 `ticks()` 计数；`Reset` 重启周期，`Stop` 关闭 channel（缓冲 tick 先交付，随后 `Tick()` 得 `UV_EOF`） |
 | `_, ok := <-ch` | `Result<T> r = co_await ch.Recv();` | `IsError(r, UV_EOF)` 就是 `!ok` |
 
 **`select`（v4.13 起提供）**：`Select(...)` 把任意数量、不同类型的 case 擦除成同一张等待表，挂起前先按随机顺序尝试；第一个就绪 case 通过原子抢占只执行一次 channel 操作，其余 case 在 `await_resume` 里清理注册/计时器，失败/取消不会消费 channel 数据。命中 case 的回调只执行一次；没有 case 就绪时挂起在 loop 上等待，`SelectDefault` 作为兜底，外层取消走注入的 `CancelToken`，也可显式传 token 界定整次等待：

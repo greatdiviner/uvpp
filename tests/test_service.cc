@@ -39,7 +39,7 @@ class StubStream final : public Stream {
   std::string LocalName() const override { return "stub"; }
   std::string PeerName() const override { return "stub"; }
 
-  Task<uvpp::Result<std::string>> Read(CancelToken) override { co_return uvpp::Error(UV_EOF); }
+  Task<uvpp::Result<std::string>> ReadChunk(CancelToken) override { co_return uvpp::Error(UV_EOF); }
   Task<uvpp::Result<std::size_t>> WriteV(std::span<const std::string_view>, CancelToken) override {
     co_return std::size_t{0};
   }

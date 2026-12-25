@@ -832,7 +832,7 @@ int KcpStream::Feed(std::span<const std::uint8_t> datagram, const Endpoint& from
   return rc;
 }
 
-Task<Result<std::string>> KcpStream::Read(CancelToken token) {
+Task<Result<std::string>> KcpStream::ReadChunk(CancelToken token) {
   for (;;) {
     if (!impl_->rx.empty()) {
       std::string out = std::move(impl_->rx);

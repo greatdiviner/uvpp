@@ -486,7 +486,7 @@ Endpoint PathStream::peer_endpoint() const {
   return current ? current->peer_endpoint() : Endpoint{};
 }
 
-Task<Result<std::string>> PathStream::Read(CancelToken token) {
+Task<Result<std::string>> PathStream::ReadChunk(CancelToken token) {
   for (;;) {
     if (impl_->closed) co_return Error(UV_EOF);
     auto current = impl_->active;
