@@ -1,0 +1,275 @@
+// Standalone uvpp HTTP/HTTPS + WebSocket audit server.
+// SPDX-License-Identifier: MIT
+//
+// This binary is audit infrastructure, not a product feature: it exposes only
+// ordinary http::Server routes so the Python audit driver can exercise the
+// library without relying on the self-contained examples.
+
+#include <uvpp/uvpp.h>
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <cctype>
+#include <csignal>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using namespace std::chrono_literals;
+
+namespace uvpp_audit {
+
+std::string PercentDecode(std::string_view in) {
+  std::string out;
+  out.reserve(in.size());
+  auto hex = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  for (std::size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == '%' && i + 2 < in.size()) {
+      int a = hex(in[i + 1]);
+      int b = hex(in[i + 2]);
+      if (a >= 0 && b >= 0) {
+        out.push_back(static_cast<char>((a << 4) | b));
+        i += 2;
+        continue;
+      }
+    }
+    out.push_back(in[i]);
+  }
+  return out;
+}
+
+std::string QueryValue(std::string_view query, std::string_view key) {
+  std::size_t start = 0;
+  while (start <= query.size()) {
+    const std::size_t amp = query.find('&', start);
+    const std::string_view part = query.substr(start, amp == std::string_view::npos ? std::string_view::npos : amp - start);
+    const std::size_t eq = part.find('=');
+    if (eq != std::string_view::npos && part.substr(0, eq) == key) {
+      return PercentDecode(part.substr(eq + 1));
+    }
+    if (amp == std::string_view::npos) break;
+    start = amp + 1;
+  }
+  return {};
+}
+
+std::string ReadFile(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return {};
+  std::ostringstream out;
+  out << in.rdbuf();
+  return out.str();
+}
+
+const std::string& ArgValue(const std::vector<std::string>& args, const std::string& name) {
+  static const std::string empty;
+  for (std::size_t i = 0; i + 1 < args.size(); ++i) {
+    if (args[i] == name) return args[i + 1];
+  }
+  return empty;
+}
+
+bool HasArg(const std::vector<std::string>& args, const std::string& name) {
+  for (const auto& a : args) {
+    if (a == name) return true;
+  }
+  return false;
+}
+
+using uvpp::Endpoint;
+using uvpp::Loop;
+using uvpp::Task;
+using uvpp::http::RequestContext;
+using uvpp::http::Response;
+using uvpp::http::Server;
+using uvpp::http::ServerOptions;
+
+Task<void> Run(std::vector<std::string> args) {
+  Loop* loop = Loop::Current();
+  ServerOptions options;
+  options.server_header = "uvpp-audit";
+  const std::string& idle = ArgValue(args, "--idle-ms");
+  if (!idle.empty()) options.idle_timeout = std::chrono::milliseconds(std::stoll(idle));
+  if (HasArg(args, "--compress")) options.compression.enabled = true;
+
+#if defined(UVPP_HAS_TLS)
+  const std::string& cert_path = ArgValue(args, "--tls-cert");
+  const std::string& key_path = ArgValue(args, "--tls-key");
+  if (!cert_path.empty() || !key_path.empty()) {
+    std::string cert = ReadFile(cert_path);
+    std::string key = ReadFile(key_path);
+    if (cert.empty() || key.empty()) {
+      std::fprintf(stderr, "tls cert/key read failed\n");
+      loop->Stop();
+      co_return;
+    }
+    uvpp::TlsOptions tls_options;
+    tls_options.role = uvpp::TlsRole::kServer;
+    tls_options.verify_peer = false;
+    tls_options.alpn_protocols = {"http/1.1"};
+    int tls_error = 0;
+    auto tls = uvpp::TlsContext::Create(tls_options, &tls_error);
+    if (!tls) {
+      std::fprintf(stderr, "tls context failed: %d\n", tls_error);
+      loop->Stop();
+      co_return;
+    }
+    int rc = tls->UseCertificatePem(cert, key);
+    if (rc != 0) {
+      std::fprintf(stderr, "tls cert load failed: %d\n", rc);
+      loop->Stop();
+      co_return;
+    }
+    options.tls = std::move(tls);
+  }
+#endif
+
+  const std::string& port_arg = ArgValue(args, "--port");
+  const int port = port_arg.empty() ? 0 : std::stoi(port_arg);
+  const Endpoint bind = HasArg(args, "--ipv6")
+                            ? Endpoint::AnyIpv6(static_cast<std::uint16_t>(port))
+                            : Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port));
+  auto listened = Server::Listen(loop, bind, std::move(options));
+  if (!listened) {
+    std::fprintf(stderr, "listen: %s\n", uvpp::StrError(listened.error()).c_str());
+    loop->Stop();
+    co_return;
+  }
+  std::shared_ptr<Server> server = *listened;
+
+  server->OnGet("/", [](RequestContext& ctx) -> Task<void> {
+    co_await ctx.Respond(200, "uvpp-audit\n");
+  });
+  server->OnHead("/head", [](RequestContext& ctx) -> Task<void> {
+    Response head;
+    head.status = 200;
+    head.headers.Set("Content-Length", "5");
+    head.headers.Set("Content-Type", "text/plain");
+    co_await ctx.Respond(head, "");
+  });
+  server->OnPost("/echo", [](RequestContext& ctx) -> Task<void> {
+    co_await ctx.Respond(200, ctx.body(), "application/octet-stream");
+  });
+  server->OnPut("/echo", [](RequestContext& ctx) -> Task<void> {
+    co_await ctx.Respond(200, ctx.body(), "application/octet-stream");
+  });
+  server->OnGet("/stream", [](RequestContext& ctx) -> Task<void> {
+    auto head = co_await ctx.WriteHead(200, "text/plain");
+    if (!head) co_return;
+    for (const std::string_view piece : {"one ", "two ", "three\n"}) {
+      auto wrote = co_await ctx.connection().WriteBody(piece);
+      if (!wrote) co_return;
+    }
+    co_await ctx.connection().EndBody();
+  });
+  server->OnGet("/large", [](RequestContext& ctx) -> Task<void> {
+    co_await ctx.Respond(200, std::string(1024 * 1024, 'x'));
+  });
+  server->OnAny("/any", [](RequestContext& ctx) -> Task<void> {
+    std::string body = std::string(ctx.request().method_text) + ":" + std::string(ctx.body());
+    co_await ctx.Respond(200, body);
+  });
+  server->OnGet("/request", [](RequestContext& ctx) -> Task<void> {
+    co_await ctx.Respond(200, ctx.request().target);
+  });
+  server->OnGet("/header", [](RequestContext& ctx) -> Task<void> {
+    const std::string value = QueryValue(ctx.query(), "value");
+    Response head;
+    head.status = 200;
+    head.headers.Set("X-Echo", value);
+    auto result = co_await ctx.Respond(head, "header-ok");
+    if (!result && !ctx.responded()) {
+      Response err;
+      err.status = 400;
+      co_await ctx.Respond(err, "invalid-header");
+    }
+  });
+  server->OnAny("/redirect", [](RequestContext& ctx) -> Task<void> {
+    Response head;
+    head.status = 302;
+    head.headers.Set("Location", "/");
+    co_await ctx.Respond(head, "");
+  });
+  server->OnAny("/redirect/*", [](RequestContext& ctx) -> Task<void> {
+    const std::string_view path = ctx.path();
+    const std::string_view suffix = path.substr(std::string_view("/redirect/").size());
+    int status = 302;
+    try {
+      status = std::stoi(std::string(suffix));
+    } catch (...) {
+      status = 302;
+    }
+    Response head;
+    head.status = status;
+    head.headers.Set("Location", "/any");
+    co_await ctx.Respond(head, "");
+  });
+  server->OnGet("/loop", [](RequestContext& ctx) -> Task<void> {
+    Response head;
+    head.status = 302;
+    head.headers.Set("Location", "/loop");
+    co_await ctx.Respond(head, "");
+  });
+  server->OnGet("/status/*", [](RequestContext& ctx) -> Task<void> {
+    const std::string_view path = ctx.path();
+    const std::string_view suffix = path.substr(std::string_view("/status/").size());
+    int status = 200;
+    try {
+      status = std::stoi(std::string(suffix));
+    } catch (...) {
+      status = 500;
+    }
+    Response head;
+    head.status = status;
+    if (status == 302) head.headers.Set("Location", "/");
+    if (status == 204 || status == 304 || status == 101 || (status >= 100 && status < 200)) {
+      co_await ctx.Respond(head, "");
+      co_return;
+    }
+    co_await ctx.Respond(head, "status-body");
+  });
+  server->OnWebSocket("/ws", [](RequestContext& ctx,
+                                std::shared_ptr<uvpp::ws::Connection> socket) -> Task<void> {
+    (void)ctx;
+    for (;;) {
+      auto message = co_await socket->ReadMessage();
+      if (!message) co_return;
+      if ((*message).opcode == uvpp::ws::Opcode::kClose) co_return;
+      if (!(co_await socket->WriteMessage((*message).opcode, (*message).payload))) co_return;
+    }
+  });
+
+  std::printf("READY %d\n", static_cast<int>(server->local_endpoint().port()));
+  std::fflush(stdout);
+  co_await server->Serve();
+}
+
+}  // namespace uvpp_audit
+
+int main(int argc, char** argv) {
+#if defined(SIGPIPE)
+  std::signal(SIGPIPE, SIG_IGN);
+#endif
+  std::vector<std::string> args;
+  for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+  auto loop = uvpp::Loop::Create();
+  if (!loop) {
+    std::fprintf(stderr, "cannot create loop\n");
+    return 1;
+  }
+  UVPP_GO(loop.get(), [](uvpp::Loop* l, std::vector<std::string> a) -> uvpp::Task<void> {
+    (void)l;
+    co_await uvpp_audit::Run(std::move(a));
+  }(loop.get(), std::move(args)));
+  loop->Run();
+  return 0;
+}

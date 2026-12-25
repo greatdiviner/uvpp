@@ -136,3 +136,21 @@
 - 汇总统计与六项交付物齐全；明文/密文 diff 解释完整；Autobahn 报告索引可复现。
 - 若宣称 L1：P0 全 PASS 且无 FAIL；若宣称 L2：P0+P1 全 PASS、互操作关键 5 项通过、R 组门禁达标并附实测数值。
 - 修复进入主干后全量测试保持 `0 failed`、`scripts/ci/check_layers.py` 通过、构建 `0 warning`（当前 Linux x86_64/C++23 基线）。
+
+
+---
+
+## 10. 第一轮诊断落地记录（2026-12-25）
+
+- 审计工具：`tests/audit/http_ws/uvpp_audit_server.cc`、`tests/audit/http_ws/uvpp_audit_client.cc`、`scripts/audit/http_ws/run_audit.py`。
+- 第一轮报告：`docs/audits/http-ws/2026-12-25/report.md`（逐条证据）与 `results.json`。
+- 覆盖：共执行 76 行结果，其中 P0 60 行（含子项合并），PASS 35，FAIL/PARTIAL/BLOCKED 25；未开始 Stage 1 修复，当前等级 **L0**。
+- 已确认的 P0 失败类别（按报告逐条证据）：
+  1. HTTP/1.1 基础与连接语义：Host 缺失/重复被接受；`Connection: close`、HTTP/1.0 默认短连接未关闭；4xx/500 后连接不关闭；非法响应头值导致无响应且不关闭。
+  2. 请求走私红线：CL+TE 及顺序变体被接受；`Transfer-Encoding: identity, chunked` 被接受；chunk size 前导空格被接受；`TE: gzip, chunked` 被按 chunked 接受。
+  3. Range/条件请求：单段/开放/后缀/越界/多段 Range 均返回 200；ETag/If-None-Match 与 Last-Modified/If-Modified-Since 未实现。
+  4. chunked trailer 可解析但 `Request` 无 trailer 读取接口。
+  5. 客户端 1xx：103 后返回 200 场景被 `EPROTO` 拒绝；IPv6 字面量 URL 解析/连接失败（curl 同一地址可通）。
+  6. 帧/握手已通过项：W-02/06/07/09/13/16/24/25/30；W-01 缺 Upgrade/Connection 时返回 404 而非 400。
+- 阻塞项：W-05（客户端掩码抓包驱动）、H-51（客户端半关闭驱动）、WSS 对等与 TLS 输出矩阵、S-05、Autobahn、浏览器、nginx/Apache/Go/Node 真机互操作、性能/长稳与 5 平台交叉验证。
+- 下一轮顺序：先修复 X 组与 P0 连接/头部解析硬红线并复跑本脚本；随后补 Response Range/ETag/304 能力与客户端 1xx/1xx 以上/trailer 支持；再补 W-05、H-51 客户端驱动和 WSS/TLS 双跑；最后接入外部互操作和 Autobahn。

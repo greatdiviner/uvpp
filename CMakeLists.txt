@@ -1419,3 +1419,18 @@ endif()
 
 message(STATUS "uvpp: system=${CMAKE_SYSTEM_NAME} arch=${CMAKE_SYSTEM_PROCESSOR} "
                "compiler=${CMAKE_CXX_COMPILER_ID} tests=${UVPP_BUILD_TESTS}")
+
+# HTTP/1.1 / HTTPS / WebSocket / WSS audit drivers (PLAN-HTTP-WS-TLS-AUDIT).
+if(UVPP_BUILD_TESTS AND UVPP_HTTP AND NOT CMAKE_CROSSCOMPILING)
+  add_executable(uvpp_audit_http_server tests/audit/http_ws/uvpp_audit_server.cc)
+  target_link_libraries(uvpp_audit_http_server PRIVATE uvpp)
+  add_executable(uvpp_audit_http_client tests/audit/http_ws/uvpp_audit_client.cc)
+  target_link_libraries(uvpp_audit_http_client PRIVATE uvpp)
+  if(MSVC)
+    target_compile_options(uvpp_audit_http_server PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+    target_compile_options(uvpp_audit_http_client PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+  else()
+    target_compile_options(uvpp_audit_http_server PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(uvpp_audit_http_client PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endif()
