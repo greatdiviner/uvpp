@@ -41,6 +41,60 @@ struct UVPP_API TraceId {
 /// 生成随机 128 位 ID（系统随机源；失败时退化为单调时钟 + 进程内计数混合，仍非全零）。
 UVPP_API TraceId Generate();
 
+/// 64 位 span id（16 位小写十六进制）。0 表示无效。
+struct UVPP_API SpanId {
+  std::uint64_t value = 0;
+
+  bool valid() const noexcept { return value != 0; }
+  std::string ToHex() const;
+  static Result<SpanId> Parse(std::string_view hex);
+  static SpanId Generate();
+
+  friend bool operator==(const SpanId& a, const SpanId& b) noexcept {
+    return a.value == b.value;
+  }
+  friend bool operator!=(const SpanId& a, const SpanId& b) noexcept {
+    return a.value != b.value;
+  }
+};
+
+/// W3C Trace Context 风格的 span 上下文；日志自动读取它填充 trace/span 字段。
+struct UVPP_API SpanContext {
+  TraceId trace{};
+  SpanId span{};
+  SpanId parent{};
+  std::uint8_t flags = 0x01;
+
+  bool valid() const noexcept { return trace.valid() && span.valid(); }
+};
+
+/// 当前线程/协程上下文：有有效 span 时优先于仅设置 trace id 的旧 `Scope`。
+UVPP_API SpanContext CurrentSpanContext() noexcept;
+
+/// RAII 设置当前 span 上下文，同时让 `trace::Current()` 返回它的 trace id；析构恢复。
+class UVPP_API SpanScope {
+ public:
+  explicit SpanScope(SpanContext context) noexcept;
+  SpanScope(TraceId trace, SpanId span, SpanId parent = {}) noexcept;
+  ~SpanScope();
+  SpanScope(const SpanScope&) = delete;
+  SpanScope& operator=(const SpanScope&) = delete;
+
+  const SpanContext& context() const noexcept { return context_; }
+
+ private:
+  SpanContext context_;
+  SpanContext previous_span_;
+  TraceId previous_trace_;
+};
+
+/// 解析 W3C `traceparent`：`00-<32hex trace>-<16hex span>-<2hex flags>`。
+/// 非法版本/全零 trace 或 span/长度不符返回 `UV_EINVAL`。
+UVPP_API Result<SpanContext> ParseTraceparent(std::string_view value);
+
+/// 生成规范 `traceparent` 字符串；无效上下文返回空串。
+UVPP_API std::string FormatTraceparent(const SpanContext& context);
+
 /// 诊断事件：节点名 + 消息 + 产生时的 trace id。
 struct UVPP_API Event {
   TraceId trace;

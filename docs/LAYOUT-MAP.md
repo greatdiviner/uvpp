@@ -198,7 +198,7 @@
 | `signaling` | `src/signaling/detail/signaling_internal.h`, `src/signaling/discovery.cc`, `src/signaling/signal_channel.cc`, `src/signaling/signaling.cc`, `src/signaling/signaling_catalog.cc`, `src/signaling/signaling_negotiate.cc`, `src/signaling/signaling_ops.cc`, `src/signaling/signaling_policy.cc`, `src/signaling/signaling_query.cc`, `src/signaling/signaling_router.cc`, `src/signaling/signaling_transport.cc` |
 | `pcdn` | `src/pcdn/block.cc`, `src/pcdn/resource.cc`, `src/pcdn/transfer/piece_source.cc`, `src/pcdn/transfer/range.cc` |
 | `resilience` | `src/resilience/bandwidth_estimator.cc`, `src/resilience/fec.cc`, `src/resilience/probe.cc`, `src/resilience/quality.cc`, `src/resilience/rate_limit.cc`, `src/resilience/tap.cc`, `src/resilience/throttle.cc` |
-| `observability` | `src/observability/log.cc`, `src/observability/log_mmap.cc`, `src/observability/metrics.cc`, `src/observability/trace.cc` |
+| `observability` | `src/observability/log.cc`, `src/observability/log_format.cc`, `src/observability/log_sinks.cc`, `src/observability/log_mmap.cc`, `src/observability/metrics.cc`, `src/observability/trace.cc` |
 | `rpc` | `src/rpc/rpc.cc` |
 
 ## 测试与示例

@@ -1125,6 +1125,7 @@ if(UVPP_BUILD_TESTS)
     tests/unit/observability/test_trace_watchdog.cc
     tests/integration/test_chaos.cc
     tests/unit/observability/test_log.cc
+    tests/unit/observability/test_log_template.cc
     tests/unit/observability/test_log_mmap.cc
     tests/unit/observability/test_metrics.cc
     tests/unit/core/test_loop_pool.cc

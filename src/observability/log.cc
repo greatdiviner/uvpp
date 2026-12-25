@@ -7,10 +7,9 @@
 #include <uv.h>
 
 #include <chrono>
-#include <condition_variable>
 #include <cstring>
 #include <mutex>
-#include <type_traits>
+#include <utility>
 
 #if defined(UVPP_HAS_MARS_XLOG) && UVPP_HAS_MARS_XLOG
 #include <mars/xlog/xlogger_interface.h>
@@ -46,6 +45,15 @@ std::uint64_t ThreadIdToU64(ThreadId self) noexcept {
 
 std::uint64_t CurrentThreadId() noexcept { return ThreadIdToU64(uv_thread_self()); }
 
+thread_local std::vector<LogContext> g_context_stack;
+
+void PushContext(LogContext context) { g_context_stack.push_back(std::move(context)); }
+void PopContext() {
+  if (!g_context_stack.empty()) g_context_stack.pop_back();
+}
+
+std::string_view ViewOrEmpty(const std::string& s) noexcept { return std::string_view(s); }
+
 }  // namespace
 
 const char* LevelName(Level level) noexcept {
@@ -66,10 +74,144 @@ const char* LevelName(Level level) noexcept {
   return "UNKNOWN";
 }
 
-Logger::Logger(Level min_level, Sink* sink) noexcept
-    : level_(static_cast<int>(min_level)), sink_(sink) {}
+const char* LevelShortName(Level level) noexcept {
+  switch (level) {
+    case Level::kTrace:
+      return "T";
+    case Level::kDebug:
+      return "D";
+    case Level::kInfo:
+      return "I";
+    case Level::kWarn:
+      return "W";
+    case Level::kError:
+      return "E";
+    case Level::kFatal:
+      return "F";
+  }
+  return "?";
+}
 
-void Logger::SetSink(Sink* sink) noexcept { sink_.store(sink, std::memory_order_release); }
+int SeverityNumber(Level level) noexcept {
+  switch (level) {
+    case Level::kTrace:
+      return 1;
+    case Level::kDebug:
+      return 5;
+    case Level::kInfo:
+      return 9;
+    case Level::kWarn:
+      return 13;
+    case Level::kError:
+      return 17;
+    case Level::kFatal:
+      return 21;
+  }
+  return 9;
+}
+
+const LogContext& CurrentContext() noexcept {
+  static const LogContext kEmpty{};
+  if (g_context_stack.empty()) return kEmpty;
+  return g_context_stack.back();
+}
+
+void SetCurrentContext(LogContext context) {
+  if (g_context_stack.empty()) {
+    PushContext(std::move(context));
+  } else {
+    g_context_stack.back() = std::move(context);
+  }
+}
+
+ContextScope::ContextScope(LogContext context) { PushContext(std::move(context)); }
+
+ContextScope::~ContextScope() {
+  if (active_) PopContext();
+}
+
+namespace {
+
+OwnedFieldValue MakeOwnedStringField(std::string_view key, std::string_view value) {
+  OwnedFieldValue f;
+  f.key = std::string(key);
+  f.kind = ValueKind::kString;
+  f.text = std::string(value);
+  return f;
+}
+
+void PushFieldScope(OwnedFieldValue field) {
+  LogContext next = CurrentContext();
+  next.fields.push_back(std::move(field));
+  PushContext(std::move(next));
+}
+
+}  // namespace
+
+ScopedField::ScopedField(std::string_view key, std::string_view value) {
+  PushFieldScope(MakeOwnedStringField(key, value));
+}
+
+ScopedField::ScopedField(std::string_view key, const char* value)
+    : ScopedField(key, value == nullptr ? std::string_view{} : std::string_view(value)) {}
+
+ScopedField::ScopedField(std::string_view key, std::int64_t value) {
+  OwnedFieldValue f;
+  f.key = std::string(key);
+  f.kind = ValueKind::kInt;
+  f.i64 = value;
+  f.text = std::to_string(value);
+  PushFieldScope(std::move(f));
+}
+
+ScopedField::ScopedField(std::string_view key, std::uint64_t value) {
+  OwnedFieldValue f;
+  f.key = std::string(key);
+  f.kind = ValueKind::kUint;
+  f.u64 = value;
+  f.text = std::to_string(value);
+  PushFieldScope(std::move(f));
+}
+
+ScopedField::ScopedField(std::string_view key, double value) {
+  OwnedFieldValue f;
+  f.key = std::string(key);
+  f.kind = ValueKind::kDouble;
+  f.f64 = value;
+  f.text = std::to_string(value);
+  PushFieldScope(std::move(f));
+}
+
+ScopedField::ScopedField(std::string_view key, bool value) {
+  OwnedFieldValue f;
+  f.key = std::string(key);
+  f.kind = ValueKind::kBool;
+  f.b = value;
+  f.text = value ? "true" : "false";
+  PushFieldScope(std::move(f));
+}
+
+ScopedField::~ScopedField() {
+  if (active_) PopContext();
+}
+
+Logger::Logger(Level min_level, Sink* sink) noexcept
+    : level_(static_cast<int>(min_level)), sink_(sink), source_enabled_(true) {}
+
+Logger::~Logger() = default;
+
+void Logger::SetSink(Sink* sink) noexcept {
+  std::lock_guard<std::mutex> lock(sink_mutex_);
+  owned_sink_.reset();
+  sink_.store(sink, std::memory_order_release);
+}
+
+void Logger::SetSink(std::shared_ptr<Sink> sink) noexcept {
+  std::lock_guard<std::mutex> lock(sink_mutex_);
+  owned_sink_ = std::move(sink);
+  sink_.store(owned_sink_.get(), std::memory_order_release);
+}
+
 Sink* Logger::sink() const noexcept { return sink_.load(std::memory_order_acquire); }
 
 void Logger::SetLevel(Level min_level) noexcept {
@@ -77,11 +219,33 @@ void Logger::SetLevel(Level min_level) noexcept {
 }
 Level Logger::level() const noexcept { return static_cast<Level>(level_.load(std::memory_order_acquire)); }
 
+void Logger::SetSourceEnabled(bool enabled) noexcept {
+  source_enabled_.store(enabled, std::memory_order_release);
+}
+bool Logger::source_enabled() const noexcept {
+  return source_enabled_.load(std::memory_order_acquire);
+}
+
 bool Logger::Enabled(Level level) const noexcept {
   return static_cast<int>(level) >= level_.load(std::memory_order_relaxed);
 }
 
 int Logger::Log(Level level, std::string_view tag, std::string_view message) noexcept {
+  return LogAt(level, tag, message, SourceLocation{});
+}
+
+int Logger::LogAt(Level level, std::string_view tag, std::string_view message,
+                  SourceLocation source) noexcept {
+  return LogWithFieldsAt(level, tag, message, {}, source);
+}
+
+int Logger::LogWithFields(Level level, std::string_view tag, std::string_view message,
+                          std::span<const FieldValue> fields) noexcept {
+  return LogWithFieldsAt(level, tag, message, fields, SourceLocation{});
+}
+
+int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::string_view message,
+                            std::span<const FieldValue> fields, SourceLocation source) noexcept {
   if (!Enabled(level)) {
     filtered_.fetch_add(1, std::memory_order_relaxed);
     return 0;
@@ -91,12 +255,62 @@ int Logger::Log(Level level, std::string_view tag, std::string_view message) noe
     no_sink_.fetch_add(1, std::memory_order_relaxed);
     return 0;
   }
+
+  const LogContext& ctx = CurrentContext();
   Record record;
   record.level = level;
   record.timestamp_ns = UnixNanos();
   record.thread_id = CurrentThreadId();
+  record.process_id = static_cast<std::uint32_t>(uv_os_getpid());
+  record.coroutine_id = 0;
   record.tag = tag.data() == nullptr ? "" : tag.data();
   record.message = message;
+  record.logger_name = ctx.logger_name.empty() ? std::string_view("uvpp") : ViewOrEmpty(ctx.logger_name);
+  record.service_name = ViewOrEmpty(ctx.service_name);
+  record.env = ViewOrEmpty(ctx.env);
+  record.host = ViewOrEmpty(ctx.host);
+  record.request_id = ViewOrEmpty(ctx.request_id);
+  record.node_id = ViewOrEmpty(ctx.node_id);
+  record.error_code = 0;
+  if (source_enabled_.load(std::memory_order_relaxed)) record.source = source;
+
+  // trace/span: LogContext 显式值优先；否则取当前 trace::Current()/SpanContext。
+  const trace::TraceId trace_id = ctx.trace_id.valid() ? ctx.trace_id : trace::Current();
+  record.trace_id = trace_id;
+  const trace::SpanContext span_ctx = trace::CurrentSpanContext();
+  std::string span_hex;
+  std::string parent_hex;
+  if (!ctx.span_id.empty()) {
+    record.span_id = ViewOrEmpty(ctx.span_id);
+  } else if (span_ctx.span.valid() && span_ctx.trace == trace_id) {
+    span_hex = span_ctx.span.ToHex();
+    record.span_id = span_hex;
+  }
+  if (!ctx.parent_span_id.empty()) {
+    record.parent_span_id = ViewOrEmpty(ctx.parent_span_id);
+  } else if (span_ctx.parent.valid() && span_ctx.trace == trace_id) {
+    parent_hex = span_ctx.parent.ToHex();
+    record.parent_span_id = parent_hex;
+  }
+
+  std::vector<FieldValue> views;
+  if (!ctx.fields.empty() || !fields.empty()) {
+    views.reserve(ctx.fields.size() + fields.size());
+    for (const OwnedFieldValue& f : ctx.fields) {
+      FieldValue v;
+      v.key = f.key;
+      v.kind = f.kind;
+      v.text = f.text;
+      v.i64 = f.i64;
+      v.u64 = f.u64;
+      v.f64 = f.f64;
+      v.b = f.b;
+      views.push_back(v);
+    }
+    for (const FieldValue& f : fields) views.push_back(f);
+    record.fields = std::span<const FieldValue>(views.data(), views.size());
+  }
+
   const int rc = sink->Write(record);
   if (rc == 0) {
     written_.fetch_add(1, std::memory_order_relaxed);
@@ -127,13 +341,47 @@ Logger& Default() noexcept {
   return logger;
 }
 
-int MemorySink::Write(const Record& record) noexcept {
+StoredRecord CopyRecord(const Record& record) {
   StoredRecord stored;
   stored.level = record.level;
   stored.timestamp_ns = record.timestamp_ns;
   stored.thread_id = record.thread_id;
   stored.tag = record.tag == nullptr ? std::string() : std::string(record.tag);
   stored.message = std::string(record.message);
+  stored.process_id = record.process_id;
+  stored.coroutine_id = record.coroutine_id;
+  if (record.source.file != nullptr) {
+    stored.file = record.source.file;
+    stored.line = record.source.line;
+    if (record.source.function != nullptr) stored.function = record.source.function;
+  }
+  stored.logger_name = std::string(record.logger_name);
+  stored.service_name = std::string(record.service_name);
+  stored.env = std::string(record.env);
+  stored.host = std::string(record.host);
+  stored.trace_id = record.trace_id;
+  stored.span_id = std::string(record.span_id);
+  stored.parent_span_id = std::string(record.parent_span_id);
+  stored.request_id = std::string(record.request_id);
+  stored.node_id = std::string(record.node_id);
+  stored.error_code = record.error_code;
+  stored.fields.reserve(record.fields.size());
+  for (const FieldValue& f : record.fields) {
+    OwnedFieldValue owned;
+    owned.key = std::string(f.key);
+    owned.kind = f.kind;
+    owned.text = std::string(f.text);
+    owned.i64 = f.i64;
+    owned.u64 = f.u64;
+    owned.f64 = f.f64;
+    owned.b = f.b;
+    stored.fields.push_back(std::move(owned));
+  }
+  return stored;
+}
+
+int MemorySink::Write(const Record& record) noexcept {
+  StoredRecord stored = CopyRecord(record);
   std::lock_guard<std::mutex> lock(mutex_);
   records_.push_back(std::move(stored));
   return 0;
@@ -259,18 +507,22 @@ bool MarsXlog::available() noexcept { return true; }
 struct MarsXlog::Impl {};
 
 MarsXlog::MarsXlog(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
-MarsXlog::~MarsXlog() = default;
 
 Result<std::unique_ptr<MarsXlog>> MarsXlog::Create(const Options&) {
   return uvpp::Error(UV_ENOTSUP);
 }
 
+MarsXlog::~MarsXlog() = default;
+
 int MarsXlog::Write(const Record&) noexcept { return UV_ENOTSUP; }
+
 void MarsXlog::Flush() noexcept {}
+
 void MarsXlog::Close() noexcept {}
+
 bool MarsXlog::available() noexcept { return false; }
 
-#endif
+#endif  // UVPP_HAS_MARS_XLOG
 
 }  // namespace log
 }  // namespace uvpp

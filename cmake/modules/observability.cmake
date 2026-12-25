@@ -3,6 +3,8 @@
 set(UVPP_OBSERVABILITY_SOURCES
   src/observability/trace.cc
   src/observability/log.cc
+  src/observability/log_format.cc
+  src/observability/log_sinks.cc
   src/observability/log_mmap.cc
   src/observability/metrics.cc
 )

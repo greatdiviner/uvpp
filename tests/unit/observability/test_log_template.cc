@@ -1,0 +1,666 @@
+// v5.3 日志模板、字段、上下文与多目的地测试。
+//
+// SPDX-License-Identifier: MIT
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <unistd.h>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <uv.h>
+
+#include <uvpp/observability/log.h>
+#include <uvpp/observability/log_format.h>
+#include <uvpp/observability/log_sinks.h>
+#include <uvpp/observability/trace.h>
+
+#include "test_framework.h"
+
+namespace {
+
+std::atomic<int> callback_count{0};
+std::string callback_last;
+
+using namespace uvpp;
+using namespace uvpp::log;
+
+Record SampleRecord() {
+  Record r;
+  r.level = Level::kWarn;
+  r.timestamp_ns = 1700000000123456789ULL;  // 2023-11-14T22:13:20.123456789Z
+  r.thread_id = 42;
+  r.process_id = 777;
+  r.tag = "net.kcp";
+  r.message = "conv migrated";
+  r.logger_name = "uvpp";
+  r.service_name = "uvpp-node";
+  r.env = "prod";
+  r.host = "host-a";
+  r.source = SourceLocation{"src/transport/kcp.cc", 42, "OnRead"};
+  r.trace_id = *trace::TraceId::Parse("0123456789abcdef0123456789abcdef");
+  r.span_id = "0123456789abcdef";
+  r.parent_span_id = "fedcba9876543210";
+  r.request_id = "req-7";
+  r.node_id = "node-9";
+  r.error_code = -110;
+  return r;
+}
+
+std::shared_ptr<TextFormatter> MakeText(std::string pattern, bool redact = true,
+                                        bool escape_newlines = false,
+                                        TimestampPrecision precision = TimestampPrecision::kMilliseconds,
+                                        std::size_t max_bytes = 4096) {
+  TextFormatterOptions opts;
+  opts.pattern = std::move(pattern);
+  opts.timezone = TimeZone::kUtc;
+  opts.precision = precision;
+  opts.color = false;
+  opts.redact_sensitive = redact;
+  opts.escape_newlines = escape_newlines;
+  opts.max_output_bytes = max_bytes;
+  auto created = TextFormatter::Create(std::move(opts));
+  CHECK_TRUE(static_cast<bool>(created));
+  return *created;
+}
+
+std::string FormatText(const std::shared_ptr<TextFormatter>& formatter, const Record& record,
+                       std::size_t buffer_size = 4096, int* rc_out = nullptr) {
+  std::vector<char> buf(buffer_size);
+  std::size_t written = 0;
+  const int rc = formatter->Format(record, std::span<char>(buf.data(), buf.size()), &written);
+  if (rc_out != nullptr) *rc_out = rc;
+  if (rc != 0) return {};
+  return std::string(buf.data(), written);
+}
+
+struct GateSink final : Sink {
+  std::mutex mu;
+  std::condition_variable cv;
+  bool open = false;
+  std::vector<std::string> lines;
+  int Write(const Record& r) noexcept override {
+    std::unique_lock<std::mutex> lock(mu);
+    cv.wait(lock, [this] { return open; });
+    lines.emplace_back(r.message);
+    return 0;
+  }
+  void Release() {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      open = true;
+    }
+    cv.notify_all();
+  }
+};
+
+struct CaptureByteSink final : ByteSink {
+  std::mutex mu;
+  std::string bytes;
+  int Write(std::string_view data) noexcept override {
+    std::lock_guard<std::mutex> lock(mu);
+    bytes.append(data.data(), data.size());
+    return 0;
+  }
+  std::string Get() {
+    std::lock_guard<std::mutex> lock(mu);
+    return bytes;
+  }
+};
+
+struct FailingSink final : Sink {
+  int Write(const Record&) noexcept override { return UV_EIO; }
+};
+
+std::string ReadFile(const std::string& path) {
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (f == nullptr) return {};
+  std::string out;
+  char buf[512];
+  for (;;) {
+    const std::size_t n = std::fread(buf, 1, sizeof(buf), f);
+    out.append(buf, n);
+    if (n < sizeof(buf)) break;
+  }
+  std::fclose(f);
+  return out;
+}
+
+}  // namespace
+
+UVPP_TEST(log_template, compile_validation_and_literal_braces) {
+  auto ok = MakeText("{{literal}} {level} }}");
+  const std::string out = FormatText(ok, SampleRecord());
+  CHECK_EQ(out, std::string("{literal} WARN }"));
+
+  TextFormatterOptions bad;
+  bad.pattern = "{unclosed";
+  CHECK_EQ(TextFormatter::Create(bad).error(), UV_EINVAL);
+  bad.pattern = "{bad name}";
+  CHECK_EQ(TextFormatter::Create(bad).error(), UV_EINVAL);
+  bad.pattern = "{level:??}";
+  CHECK_EQ(TextFormatter::Create(bad).error(), UV_EINVAL);
+  bad.pattern = "{level:<}";
+  CHECK_EQ(TextFormatter::Create(bad).error(), UV_EINVAL);
+  bad.pattern = "{timestamp:rfc3339ms}";
+  CHECK_TRUE(static_cast<bool>(TextFormatter::Create(bad)));
+}
+
+UVPP_TEST(log_template, text_fields_timestamp_and_alignment) {
+  auto fmt = MakeText(
+      "{timestamp:rfc3339ms} {level:<5}|{level_short}|{level:lower}|{severity_number} "
+      "[{tag}] [{caller}] [{file}:{line}:{function}] [{tid}/{pid}] "
+      "[{trace_id}/{trace_id:short}/{span_id}/{parent_span_id}/{request_id}/{node_id}] "
+      "[{service}/{env}/{host}] [{error}] {message}");
+  Record r = SampleRecord();
+  const std::string out = FormatText(fmt, r);
+  const std::string expected =
+      "2023-11-14T22:13:20.123+00:00 WARN |W|warn|13 [net.kcp] [kcp.cc:42] "
+      "[kcp.cc:42:OnRead] [42/777] "
+      "[0123456789abcdef0123456789abcdef/89abcdef/0123456789abcdef/fedcba9876543210/req-7/node-9] "
+      "[uvpp-node/prod/host-a] [-110] conv migrated";
+  CHECK_EQ(out, expected);
+
+  auto time_fmt = MakeText("{timestamp:%Y/%m/%d %H:%M:%S.%6f %z %j} | {timestamp:unix} | "
+                           "{timestamp:unix_ms} | {timestamp:rfc3339us}");
+  const std::string t = FormatText(time_fmt, r);
+  CHECK_EQ(t, std::string("2023/11/14 22:13:20.123456 +0000 318 | 1700000000 | "
+                          "1700000000123 | 2023-11-14T22:13:20.123456+00:00"));
+
+  auto err_fmt = MakeText("{error}|{error:name}");
+  CHECK_EQ(FormatText(err_fmt, r), std::string("-110|ETIMEDOUT"));
+
+  // 对齐/大小写/截断/默认值。
+  auto style = MakeText("[{level:>7}] [{level:upper}] [{tag:.4}] [{span_id}] [{request_id:-}] "
+                        "[{missing:-}] [{trace_id:short}]");
+  r.span_id = {};
+  r.request_id = {};
+  const std::string styled = FormatText(style, r);
+  CHECK_EQ(styled, std::string("[   WARN] [WARN] [net.] [] [-] [-] [89abcdef]"));
+}
+
+UVPP_TEST(log_template, message_newlines_json_and_truncation) {
+  Record r = SampleRecord();
+  r.message = "line1\nline2\t\"x\"";
+  auto plain = MakeText("{message}");
+  CHECK_EQ(FormatText(plain, r), std::string("line1\nline2\t\"x\""));
+  auto escaped = MakeText("{message}", true, true);
+  CHECK_EQ(FormatText(escaped, r), std::string("line1\\nline2\t\"x\""));
+  auto json_msg = MakeText("{message:json}");
+  CHECK_EQ(FormatText(json_msg, r), std::string("line1\\nline2\\t\\\"x\\\""));
+
+  auto small = MakeText("{message}", true, false, TimestampPrecision::kMilliseconds, 8);
+  r.message = "你好世界abcdef";
+  const std::string truncated = FormatText(small, r, 256);
+  CHECK_TRUE(truncated.size() <= 8);
+  // 截断处不能留下半个 UTF-8 字符（"你好" = 6 字节）。
+  CHECK_EQ(truncated, std::string("你好"));
+}
+
+UVPP_TEST(log_template, json_formatter_escaping_fields_and_otel_mode) {
+  Record r = SampleRecord();
+  const std::string json_message = std::string("a\"b\\c\n") + "中文" + std::string(1, '\xFF');
+  r.message = json_message;
+  FieldValue fields[5];
+  fields[0].key = "attempt";
+  fields[0].kind = ValueKind::kInt;
+  fields[0].i64 = 3;
+  fields[0].text = "3";
+  fields[1].key = "ok";
+  fields[1].kind = ValueKind::kBool;
+  fields[1].b = true;
+  fields[2].key = "ratio";
+  fields[2].kind = ValueKind::kDouble;
+  fields[2].f64 = 0.5;
+  fields[3].key = "authorization";
+  fields[3].kind = ValueKind::kString;
+  fields[3].text = "Bearer top-secret";
+  fields[4].key = "tenant";
+  fields[4].kind = ValueKind::kString;
+  fields[4].text = "acme";
+  r.fields = std::span<const FieldValue>(fields, 5);
+  r.request_id = {};
+
+  JsonFormatterOptions jopt;
+  jopt.timezone = TimeZone::kUtc;
+  jopt.precision = TimestampPrecision::kMilliseconds;
+  auto jf = *JsonFormatter::Create(jopt);
+  std::vector<char> buf(4096);
+  std::size_t written = 0;
+  CHECK_EQ(jf->Format(r, std::span<char>(buf.data(), buf.size()), &written), 0);
+  const std::string json(buf.data(), written);
+  CHECK_TRUE(json.find("\"timestamp\":\"2023-11-14T22:13:20.123+00:00\"") != std::string::npos);
+  CHECK_TRUE(json.find("\"level\":\"WARN\"") != std::string::npos);
+  CHECK_TRUE(json.find("\"severity_number\":13") != std::string::npos);
+  CHECK_TRUE(json.find("\"message\":\"a\\\"b\\\\c\\n中文") != std::string::npos);
+  CHECK_TRUE(json.find("\\uFFFD") == std::string::npos);  // 非法字节替换为 UTF-8 U+FFFD 字节，而非 \u 转义
+  CHECK_TRUE(json.find("\xEF\xBF\xBD") != std::string::npos);
+  CHECK_TRUE(json.find("\"trace_id\":\"0123456789abcdef0123456789abcdef\"") != std::string::npos);
+  CHECK_TRUE(json.find("\"span_id\":\"0123456789abcdef\"") != std::string::npos);
+  CHECK_TRUE(json.find("\"request_id\"") == std::string::npos);  // 空字段默认省略
+  CHECK_TRUE(json.find("\"attempt\":3") != std::string::npos);
+  CHECK_TRUE(json.find("\"ok\":true") != std::string::npos);
+  CHECK_TRUE(json.find("\"ratio\":0.5") != std::string::npos);
+  CHECK_TRUE(json.find("\"authorization\":\"***\"") != std::string::npos);
+  CHECK_TRUE(json.find("top-secret") == std::string::npos);
+  CHECK_TRUE(json.find('\n') == std::string::npos);
+
+  JsonFormatterOptions oopt;
+  oopt.timezone = TimeZone::kUtc;
+  oopt.otel_fields = true;
+  auto otel = *JsonFormatter::Create(oopt);
+  CHECK_EQ(otel->Format(r, std::span<char>(buf.data(), buf.size()), &written), 0);
+  const std::string oj(buf.data(), written);
+  CHECK_TRUE(oj.find("\"severity_text\":\"WARN\"") != std::string::npos);
+  CHECK_TRUE(oj.find("\"severity_number\":13") != std::string::npos);
+  CHECK_TRUE(oj.find("\"body\":") != std::string::npos);
+  CHECK_TRUE(oj.find("\"caller\":\"kcp.cc:42\"") != std::string::npos);
+  CHECK_TRUE(oj.find("\"attributes\":{") != std::string::npos);
+
+  // 小缓冲返回 ENOBUFS 而不是输出截断 JSON。
+  std::vector<char> tiny(16);
+  CHECK_EQ(jf->Format(r, std::span<char>(tiny.data(), tiny.size()), &written), UV_ENOBUFS);
+}
+
+UVPP_TEST(log_template, custom_kv_fields_redaction_and_default) {
+  Record r = SampleRecord();
+  FieldValue fields[4];
+  fields[0].key = "order_id";
+  fields[0].text = "o-1";
+  fields[1].key = "token";
+  fields[1].text = "tok-123";
+  fields[2].key = "retries";
+  fields[2].kind = ValueKind::kInt;
+  fields[2].i64 = 2;
+  fields[2].text = "2";
+  fields[3].key = "tenant";
+  fields[3].text = "acme";
+  r.fields = std::span<const FieldValue>(fields, 4);
+
+  auto fmt = MakeText("{order_id}|{kv:token}|{kv:retries}|{kv:tenant}|{kv}|{kv:json}|{missing:-}");
+  const std::string out = FormatText(fmt, r);
+  CHECK_EQ(out,
+           std::string("o-1|***|2|acme|order_id=o-1 token=*** retries=2 tenant=acme|"
+                       "{\"order_id\":\"o-1\",\"token\":\"***\",\"retries\":2,\"tenant\":\"acme\"}|-"));
+
+  auto no_redact = MakeText("{token}|{kv:token}", false);
+  CHECK_EQ(FormatText(no_redact, r), std::string("tok-123|tok-123"));
+}
+
+UVPP_TEST(log_template, context_scope_scoped_field_and_trace_span) {
+  MemorySink memory;
+  Logger logger(Level::kTrace, &memory);
+  const auto trace_id = *trace::TraceId::Parse("00112233445566778899aabbccddeeff");
+  const auto span = *trace::SpanId::Parse("0011223344556677");
+  const auto parent = *trace::SpanId::Parse("8899aabbccddeeff");
+  {
+    trace::Scope old_trace_scope(trace_id);  // 旧 API 仍生效
+    CHECK_TRUE(trace::Current() == trace_id);
+  }
+  {
+    LogContext ctx;
+    ctx.request_id = "req-ctx";
+    ctx.node_id = "node-ctx";
+    ctx.service_name = "svc";
+    ctx.env = "test";
+    ctx.logger_name = "biz";
+    ContextScope scope(ctx);
+    ScopedField f1("tenant", "acme");
+    ScopedField f2("attempt", std::int64_t{3});
+    {
+      trace::SpanScope span_scope(trace_id, span, parent);
+      CHECK_TRUE(trace::Current() == trace_id);
+      CHECK_TRUE(trace::CurrentSpanContext().span == span);
+      CHECK_TRUE(trace::CurrentSpanContext().parent == parent);
+      UVPP_LOG_AT(logger, Level::kInfo, "order.pay", "paid");
+    }
+    // SpanScope 退出后 span 不再带出；request/tenant 仍在。
+    logger.Info("order.pay", "after span");
+  }
+  CHECK_EQ(trace::Current().valid(), false);
+
+  const auto records = memory.records();
+  CHECK_EQ(records.size(), std::size_t{2});
+  if (records.size() == 2) {
+    const StoredRecord& r0 = records[0];
+    CHECK_EQ(r0.trace_id.ToHex(), trace_id.ToHex());
+    CHECK_EQ(r0.span_id, std::string("0011223344556677"));
+    CHECK_EQ(r0.parent_span_id, std::string("8899aabbccddeeff"));
+    CHECK_EQ(r0.request_id, std::string("req-ctx"));
+    CHECK_EQ(r0.node_id, std::string("node-ctx"));
+    CHECK_EQ(r0.service_name, std::string("svc"));
+    CHECK_EQ(r0.env, std::string("test"));
+    CHECK_EQ(r0.logger_name, std::string("biz"));
+    CHECK_EQ(r0.file.find("test_log_template.cc") != std::string::npos, true);
+    CHECK_TRUE(r0.line > 0);
+    CHECK_TRUE(r0.function.find("context_scope_scoped_field_and_trace_span") != std::string::npos);
+    bool found_tenant = false, found_attempt = false;
+    for (const auto& f : r0.fields) {
+      if (f.key == "tenant") {
+        found_tenant = true;
+        CHECK_EQ(f.text, std::string("acme"));
+      }
+      if (f.key == "attempt") {
+        found_attempt = true;
+        CHECK_TRUE(f.kind == ValueKind::kInt);
+        CHECK_EQ(f.text, std::string("3"));
+      }
+    }
+    CHECK_TRUE(found_tenant);
+    CHECK_TRUE(found_attempt);
+
+    CHECK_EQ(records[1].span_id, std::string());
+    CHECK_EQ(records[1].request_id, std::string("req-ctx"));
+  }
+  // 退出全部作用域后上下文清空。
+  CHECK_EQ(CurrentContext().request_id, std::string());
+}
+
+UVPP_TEST(log_template, source_toggle_and_legacy_calls_keep_empty_source) {
+  MemorySink memory;
+  Logger logger(Level::kInfo, &memory);
+  logger.LogAt(Level::kInfo, "t", "m", SourceLocation{"a/b.cc", 9, "fn"});
+  logger.Info("t", "legacy");
+  logger.SetSourceEnabled(false);
+  logger.LogAt(Level::kInfo, "t", "no-source", SourceLocation{"a/b.cc", 9, "fn"});
+  const auto recs = memory.records();
+  CHECK_EQ(recs.size(), std::size_t{3});
+  if (recs.size() == 3) {
+    CHECK_EQ(recs[0].file, std::string("a/b.cc"));
+    CHECK_EQ(recs[0].line, 9u);
+    CHECK_EQ(recs[1].file, std::string());
+    CHECK_EQ(recs[2].file, std::string());
+  }
+}
+
+UVPP_TEST(log_template, trace_span_id_and_traceparent) {
+  auto t = trace::TraceId::Parse("0123456789abcdef0123456789abcdef");
+  CHECK_TRUE(static_cast<bool>(t));
+  auto bad = trace::TraceId::Parse("xyz");
+  CHECK_FALSE(static_cast<bool>(bad));
+  const auto span = *trace::SpanId::Parse("0123456789abcdef");
+  CHECK_EQ(span.ToHex(), std::string("0123456789abcdef"));
+  auto bad_span = trace::SpanId::Parse("0123456789abcdeg");
+  CHECK_FALSE(static_cast<bool>(bad_span));
+
+  const std::string tp = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
+  auto parsed = trace::ParseTraceparent(tp);
+  CHECK_TRUE(static_cast<bool>(parsed));
+  if (parsed) {
+    CHECK_TRUE(parsed->trace == *t);
+    CHECK_TRUE(parsed->span == span);
+    CHECK_EQ(static_cast<int>(parsed->flags), 1);
+    CHECK_EQ(trace::FormatTraceparent(*parsed), tp);
+  }
+  CHECK_EQ(trace::ParseTraceparent("00-00000000000000000000000000000000-0123456789abcdef-01").error(), UV_EINVAL);
+  CHECK_EQ(trace::ParseTraceparent("00-0123456789abcdef0123456789abcdef-0000000000000000-01").error(), UV_EINVAL);
+  CHECK_EQ(trace::ParseTraceparent("00-0123456789abcdef0123456789abcdef-0123456789abcdef-zz").error(), UV_EINVAL);
+  CHECK_EQ(trace::ParseTraceparent("bad").error(), UV_EINVAL);
+  CHECK_EQ(trace::FormatTraceparent(trace::SpanContext{}), std::string());
+}
+
+UVPP_TEST(log_template, console_sink_pattern_json_and_filters) {
+  std::FILE* tmp = std::tmpfile();
+  CHECK_TRUE(tmp != nullptr);
+  ConsoleSink::Options opts;
+  opts.pattern = "{level:<5} [{tag}] [{trace_id}/{span_id}] [{caller}] {message}";
+  opts.stream_override = tmp;
+  opts.color = ColorMode::kNever;
+  opts.tag_prefixes = {"net."};
+  auto sink = *ConsoleSink::Create(opts);
+  sink->Write(SampleRecord());  // 命中
+  Record filtered = SampleRecord();
+  filtered.tag = "web.http";
+  sink->Write(filtered);  // tag 不匹配
+  filtered.tag = "net.tcp";
+  filtered.level = Level::kDebug;
+  filtered.message = "no newline";
+  sink->Write(filtered);
+  sink->Flush();
+  std::fseek(tmp, 0, SEEK_SET);
+  std::string content;
+  char buf[512];
+  for (;;) {
+    const std::size_t n = std::fread(buf, 1, sizeof(buf), tmp);
+    content.append(buf, n);
+    if (n < sizeof(buf)) break;
+  }
+  std::fclose(tmp);
+  CHECK_EQ(content, std::string("WARN  [net.kcp] [0123456789abcdef0123456789abcdef/0123456789abcdef] [kcp.cc:42] conv migrated\n"
+                                "DEBUG [net.tcp] [0123456789abcdef0123456789abcdef/0123456789abcdef] [kcp.cc:42] no newline\n"));
+}
+
+UVPP_TEST(log_template, file_sink_rotation_and_contents) {
+  const std::string base = "/tmp/uvpp_log_rotate_" + std::to_string(static_cast<long>(getpid()));
+  std::remove(base.c_str());
+  std::remove((base + ".1").c_str());
+  std::remove((base + ".2").c_str());
+  std::remove((base + ".3").c_str());
+  FileSink::Options opts;
+  opts.path = base;
+  opts.pattern = "{level} {message}";
+  opts.rotate_bytes = 40;
+  opts.max_files = 2;
+  opts.flush_each = true;
+  auto sink = *FileSink::Create(opts);
+  for (int i = 0; i < 6; ++i) {
+    const std::string message = "line-" + std::to_string(i) + "-xxxxxxxxxxxxxxxx";
+    Record r;
+    r.level = Level::kInfo;
+    r.tag = "file";
+    r.message = message;
+    CHECK_EQ(sink->Write(r), 0);
+  }
+  sink->Close();
+  const std::string cur = ReadFile(base);
+  const std::string one = ReadFile(base + ".1");
+  const std::string two = ReadFile(base + ".2");
+  CHECK_TRUE(cur.find("line-5-") != std::string::npos);
+  CHECK_TRUE(!one.empty());
+  CHECK_TRUE(!two.empty());
+  CHECK_TRUE(ReadFile(base + ".3").empty());
+  CHECK_TRUE(cur.find('\n') != std::string::npos);
+  std::remove(base.c_str());
+  std::remove((base + ".1").c_str());
+  std::remove((base + ".2").c_str());
+  FileSink::Options bad;
+  CHECK_EQ(FileSink::Create(bad).error(), UV_EINVAL);
+}
+
+UVPP_TEST(log_template, async_sink_flush_and_overflow_policies) {
+  auto memory = std::make_shared<MemorySink>();
+  auto async = *AsyncSink::Create(memory);
+  for (int i = 0; i < 100; ++i) {
+    const std::string message = "m" + std::to_string(i);
+    Record r;
+    r.level = Level::kInfo;
+    r.tag = "async";
+    r.message = message;
+    CHECK_EQ(async->Write(r), 0);
+  }
+  async->Flush();
+  const auto stats = async->stats();
+  CHECK_EQ(stats.written, std::uint64_t{100});
+  CHECK_EQ(stats.failed, std::uint64_t{0});
+  CHECK_EQ(stats.queue_depth, std::size_t{0});
+  CHECK_EQ(memory->size(), std::size_t{100});
+  async->Close();
+  async->Close();  // 幂等
+  Record late;
+  late.tag = "async";
+  late.message = "late";
+  CHECK_EQ(async->Write(late), UV_ECANCELED);
+
+  // kBlock：队列满时阻塞到后台释放，不丢日志。
+  auto gate = std::make_shared<GateSink>();
+  AsyncSink::Options bopts;
+  bopts.capacity = 2;
+  bopts.overflow = AsyncSink::Overflow::kBlock;
+  bopts.block_timeout_ms = 500;
+  auto blocked = *AsyncSink::Create(gate, bopts);
+  std::thread producer([&] {
+    for (int i = 0; i < 4; ++i) {
+      const std::string message = "g" + std::to_string(i);
+      Record r;
+      r.tag = "gate";
+      r.message = message;
+      blocked->Write(r);
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  gate->Release();
+  producer.join();
+  blocked->Flush();
+  CHECK_EQ(blocked->stats().dropped, std::uint64_t{0});
+  CHECK_EQ(gate->lines.size(), std::size_t{4});
+  blocked->Close();
+
+  // kDropNewest：队列满时丢弃新记录并计数。
+  auto gate2 = std::make_shared<GateSink>();
+  AsyncSink::Options dopts;
+  dopts.capacity = 1;
+  dopts.overflow = AsyncSink::Overflow::kDropNewest;
+  auto dropping = *AsyncSink::Create(gate2, dopts);
+  for (int i = 0; i < 5; ++i) {
+    const std::string message = "d" + std::to_string(i);
+    Record r;
+    r.tag = "drop";
+    r.message = message;
+    dropping->Write(r);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  const auto dstat = dropping->stats();
+  CHECK_TRUE(dstat.dropped >= 1);
+  gate2->Release();
+  dropping->Close();
+}
+
+UVPP_TEST(log_template, multi_and_callback_sink) {
+  auto memory = std::make_shared<MemorySink>();
+  auto callback_sink = std::make_shared<CallbackSink>(StoredRecordCallback([](const StoredRecord& r) {
+    callback_count.fetch_add(1);
+    callback_last = r.message;
+  }));
+  MultiSink multi({memory, callback_sink});
+  Record r = SampleRecord();
+  CHECK_EQ(multi.Write(r), 0);
+  CHECK_EQ(memory->size(), std::size_t{1});
+  CHECK_EQ(callback_count.load(), 1);
+  CHECK_EQ(callback_last, std::string("conv migrated"));
+
+  // 子 Sink 失败不影响其他子项，且返回首个错误。
+  auto failing = std::make_shared<FailingSink>();
+  auto memory2 = std::make_shared<MemorySink>();
+  MultiSink multi2({failing, memory2});
+  CHECK_EQ(multi2.Write(r), UV_EIO);
+  CHECK_EQ(memory2->size(), std::size_t{1});
+  CHECK_EQ(multi2.size(), std::size_t{2});
+}
+
+UVPP_TEST(log_template, logger_configure_custom_destination_and_factory) {
+  auto dest = std::make_shared<CaptureByteSink>();
+  LoggerConfig cfg;
+  cfg.min_level = Level::kDebug;
+  cfg.pattern = "{level:<5} [{trace_id}/{span_id}] [{kv:order_id}] {message}";
+  cfg.timezone = TimeZone::kUtc;
+  cfg.destination = dest;
+  Logger logger(Level::kInfo);
+  CHECK_TRUE(static_cast<bool>(logger.Configure(cfg)));
+  Record r = SampleRecord();
+  FieldValue f;
+  f.key = "order_id";
+  f.text = "o-42";
+  r.fields = std::span<const FieldValue>(&f, 1);
+  CHECK_EQ(logger.LogWithFields(Level::kInfo, "cfg", "hello", r.fields), 0);
+  CHECK_EQ(static_cast<int>(logger.level()), static_cast<int>(Level::kDebug));
+  CHECK_EQ(logger.config().pattern, cfg.pattern);
+  const std::string out = dest->Get();
+  CHECK_EQ(out, std::string("INFO  [-/] [o-42] hello\n"));
+
+  LoggerConfig bad;
+  bad.pattern = "{unclosed";
+  Logger logger2;
+  CHECK_EQ(logger2.Configure(bad).error(), UV_EINVAL);
+}
+
+UVPP_TEST(log_template, presets_setup_and_add_sinks) {
+  CHECK_EQ(std::string(PatternForPreset(Preset::kGlog)),
+           std::string("{level_short}{timestamp:%m%d %H:%M:%S.%6f} {pid} {file}:{line}] {message}"));
+  CHECK_TRUE(IsJsonPreset(Preset::kJson));
+  CHECK_TRUE(IsJsonPreset(Preset::kOtelJson));
+  CHECK_FALSE(IsJsonPreset(Preset::kConsole));
+  for (Preset p : {Preset::kDefault, Preset::kConsole, Preset::kConsoleDetail, Preset::kGlog,
+                   Preset::kLog4j}) {
+    auto f = MakeText(PatternForPreset(p));
+    CHECK_TRUE(!FormatText(f, SampleRecord()).empty());
+  }
+
+  // 极简 API：Setup → SetPattern → AddConsole(tmpfile) → ResetDefault。
+  ResetDefault();
+  CHECK_TRUE(static_cast<bool>(Setup(Preset::kConsoleDetail, Level::kDebug)));
+  CHECK_EQ(static_cast<int>(Default().level()), static_cast<int>(Level::kDebug));
+  CHECK_EQ(SetPattern("{unclosed").error(), UV_EINVAL);
+  CHECK_TRUE(static_cast<bool>(SetPattern("{level} {message}")));
+
+  std::FILE* tmp = std::tmpfile();
+  CHECK_TRUE(tmp != nullptr);
+  ConsoleSink::Options copts;
+  copts.stream_override = tmp;
+  copts.color = ColorMode::kNever;
+  copts.pattern = "{level} {message}";
+  CHECK_TRUE(static_cast<bool>(AddConsole(copts)));
+  Default().Info("setup", "via setup");
+  std::fflush(tmp);
+  std::fseek(tmp, 0, SEEK_SET);
+  std::string content;
+  char buf[256];
+  for (;;) {
+    const std::size_t n = std::fread(buf, 1, sizeof(buf), tmp);
+    content.append(buf, n);
+    if (n < sizeof(buf)) break;
+  }
+  std::fclose(tmp);
+  // Setup 的 console + 追加的 console 各输出一行。
+  CHECK_TRUE(content.find("INFO via setup") != std::string::npos);
+  CHECK_EQ(AddFile("", {}).error(), UV_EINVAL);
+  CHECK_EQ(AddCallback(RecordCallback{}).error(), UV_EINVAL);
+  CHECK_TRUE(static_cast<bool>(AddCallback([](const Record&) {})));
+  ResetDefault();
+  CHECK_TRUE(Default().sink() == nullptr);
+}
+
+UVPP_TEST(log_template, platform_sinks_and_unavailable_paths) {
+  auto android = *AndroidLogSink::Create("uvpp");
+  SampleRecord();
+  {
+    Record r = SampleRecord();
+#if defined(__ANDROID__)
+    CHECK_EQ(android->Write(r), 0);
+#else
+    CHECK_EQ(android->Write(r), UV_ENOTSUP);
+#endif
+  }
+  auto apple = *AppleLogSink::Create("uvpp");
+  {
+    Record r = SampleRecord();
+#if defined(__APPLE__)
+    (void)apple->Write(r);
+#else
+    CHECK_EQ(apple->Write(r), UV_ENOTSUP);
+#endif
+  }
+  auto debug = *DebugOutputSink::Create();
+  {
+    Record r = SampleRecord();
+#if defined(_WIN32)
+    CHECK_EQ(debug->Write(r), 0);
+#else
+    CHECK_EQ(debug->Write(r), UV_ENOTSUP);
+#endif
+  }
+  CHECK_EQ(AndroidLogSink::Create("").error(), UV_EINVAL);
+}

@@ -1,3 +1,40 @@
+## 5.3.0
+
+### 可定制日志模板、主流字段与多目的地（v5.3.0）
+
+- **字段模型扩展**：`log::Record` 尾部追加 `process_id`/`coroutine_id`、`source`（文件/行号/函数）、
+  `logger/service/env/host`、`trace_id`/`span_id`/`parent_span_id`、`request_id`/`node_id`、
+  `error_code` 与结构化 `fields`；新增 `SourceLocation`/`ValueKind`/`FieldValue`/`OwnedFieldValue`/
+  `SeverityNumber`/`LevelShortName`、`LogContext`/`CurrentContext`/`ContextScope`/`ScopedField`，
+  以及 `UVPP_LOG_*`/`UVPP_LOG_AT`/`UVPP_SOURCE_LOCATION` 宏；`Logger::LogAt/LogWithFields...`
+  自动注入 trace/span/request 等上下文，保留旧 `Log/Info/Warn...` 与 `SetSink` 行为。
+- **trace/span**：`trace::SpanId`（64 位 16 hex、`ToHex/Parse/Generate`）、`SpanContext`、
+  `CurrentSpanContext()`、`SpanScope`（自动恢复且同步 `trace::Current()`）、W3C
+  `ParseTraceparent`/`FormatTraceparent`（拒绝全零与非法版本/字符）。
+- **模板与格式器**：新增 `include/uvpp/observability/log_format.h`：
+  `TextFormatter`（预编译命名占位符模板，支持 `{{`/`}}`、对齐/宽度/大小写/截断/默认值/颜色/KV/json
+  参数、时间 `rfc3339ms/us/ns`/unix/strftime 风格与 `{error:name}` 错误名）、
+  `JsonFormatter`（单行 NDJSON、UTF-8 校验与非法字节替换、敏感字段名脱敏为 `***`、
+  `otel_fields` 输出 `severity_text/severity_number/body/caller/attributes`）、
+  `Preset`（`kDefault/kConsole/kConsoleDetail/kGlog/kLog4j/kJson/kOtelJson`）与
+  `PatternForPreset/IsJsonPreset`、`LoggerConfig`/`Logger::Configure`。
+- **多目的地 Sink**：新增 `include/uvpp/observability/log_sinks.h`：`ByteSink`、`ConsoleSink`
+  （stdout/stderr/TTY 自动颜色/流重定向/级别与 tag 前缀过滤）、`FileSink`（追加、按大小滚动
+  `.1..N`、保留数量、flush）、`AsyncSink`（后台线程 + 有界队列，`kDropOldest/kDropNewest/kBlock`、
+  `Flush/Close/stats` 幂等）、`MultiSink`（扇出与错误隔离）、`CallbackSink`、
+  `AndroidLogSink`/`AppleLogSink`/`DebugOutputSink`/`SyslogSink`（不支持的平台返回 `UV_ENOTSUP`）。
+- **极简配置入口**：`Setup(Preset, Level)`、`SetPattern(...)`、`AddConsole(...)`、
+  `AddFile(...)`、`AddCallback(...)`、`ResetDefault()`，一行即可启用主流模板并叠加密目的地；
+  默认全局 logger 与既有 `MemorySink`/`MmapSink`/`MarsXlog` 行为不变。
+- **安全与边界**：模板/配置非法在构建阶段返回 `UV_EINVAL`；JSON 输出超上限返回 `UV_ENOBUFS`
+  而不输出截断坏结构；文本超长按 UTF-8 边界/上限软截断；日志格式与目的地失败只记账不改业务错误码。
+- **测试与构建**：新增 `tests/unit/observability/test_log_template.cc`（15 项，覆盖模板编译/对齐/
+  截断/JSON 转义/OTel 字段/脱敏/KV/上下文与 trace-span/traceparent/Console/File 滚动/Async
+  Flush 与溢出策略/Multi+Callback/Configure/极简 API/平台 Sink 错误码）；全量测试 893 项 0 失败；
+  `scripts/ci/check_layers.py` OK；版本升至 `5.3.0`。
+- **后续可选项**（未纳入 v5.3.0）：`FileSink` gzip 压缩归档、配置热更新、协程调度器自动传播日志上下文、
+  跨平台性能基准与更细的无分配格式器优化；保留 `docs/PLAN-LOG-TEMPLATE.md` 记录。
+
 ## 5.2.0
 
 ### 统一二进制编解码工具 `uvpp::util::codec`（v5.2.0）

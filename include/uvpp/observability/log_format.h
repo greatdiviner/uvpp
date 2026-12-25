@@ -1,0 +1,121 @@
+// uvpp - 日志模板与格式化器（文本 / JSON）。
+//
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <uvpp/core/export.h>
+#include <uvpp/core/result.h>
+#include <uvpp/observability/log.h>
+
+#include <cstddef>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace uvpp {
+namespace log {
+
+class ByteSink;
+
+/// 内置输出预设；`PatternForPreset` 返回对应文本模板（JSON 预设由 `Preset::kJson`/`kOtelJson` 触发）。
+enum class Preset : std::uint8_t {
+  kDefault = 0,
+  kConsole,
+  kConsoleDetail,
+  kGlog,
+  kLog4j,
+  kJson,
+  kOtelJson,
+};
+
+UVPP_API const char* PatternForPreset(Preset preset) noexcept;
+UVPP_API bool IsJsonPreset(Preset preset) noexcept;
+
+enum class TimeZone : std::uint8_t { kLocal = 0, kUtc };
+enum class TimestampPrecision : std::uint8_t {
+  kSeconds = 0,
+  kMilliseconds = 3,
+  kMicroseconds = 6,
+  kNanoseconds = 9,
+};
+
+/// 自定义格式器接口：返回 0 成功，缓冲区不足返回 `UV_ENOBUFS`；无异常。
+class UVPP_API Formatter {
+ public:
+  virtual ~Formatter() = default;
+  virtual int Format(const Record& record, std::span<char> out,
+                     std::size_t* written) const noexcept = 0;
+};
+
+using FormatterPtr = std::shared_ptr<Formatter>;
+
+struct TextFormatterOptions {
+  std::string pattern;  ///< 空则使用 `Preset::kDefault`
+  TimeZone timezone = TimeZone::kLocal;
+  TimestampPrecision precision = TimestampPrecision::kMilliseconds;
+  bool color = false;             ///< 是否输出 `{level:color}` ANSI 颜色
+  bool redact_sensitive = true;
+  bool escape_newlines = false;
+  std::size_t max_output_bytes = 4096;
+};
+
+/// 预编译文本模板格式器。模板在 Create 时解析一次，Format 只线性渲染。
+class UVPP_API TextFormatter final : public Formatter {
+ public:
+  static Result<std::shared_ptr<TextFormatter>> Create(TextFormatterOptions options);
+  ~TextFormatter() override;
+
+  int Format(const Record& record, std::span<char> out,
+             std::size_t* written) const noexcept override;
+  const std::string& pattern() const;
+
+ private:
+  struct Impl;
+  explicit TextFormatter(std::shared_ptr<Impl> impl) noexcept;
+  std::shared_ptr<Impl> impl_;
+};
+
+struct JsonFormatterOptions {
+  TimeZone timezone = TimeZone::kUtc;
+  TimestampPrecision precision = TimestampPrecision::kMilliseconds;
+  bool include_empty = false;
+  bool redact_sensitive = true;
+  bool otel_fields = false;  ///< 使用 OTel 风格字段名（severity_text/body/attributes）
+  std::size_t max_output_bytes = 8192;
+};
+
+/// 单行 NDJSON 格式器：字段顺序稳定、字符串与非法 UTF-8 正确转义。
+class UVPP_API JsonFormatter final : public Formatter {
+ public:
+  static Result<std::shared_ptr<JsonFormatter>> Create(JsonFormatterOptions options = {});
+  ~JsonFormatter() override;
+
+  int Format(const Record& record, std::span<char> out,
+             std::size_t* written) const noexcept override;
+
+ private:
+  struct Impl;
+  explicit JsonFormatter(std::shared_ptr<Impl> impl) noexcept;
+  std::shared_ptr<Impl> impl_;
+};
+
+/// 一个 Logger 的完整配置（v5.3 新增；旧 `SetLevel/SetSink` 保持兼容）。
+struct LoggerConfig {
+  Level min_level = Level::kInfo;
+  std::string pattern = "{timestamp:%Y-%m-%d %H:%M:%S.%3f} [{level}] [{tag}] {message}";
+  TimeZone timezone = TimeZone::kLocal;
+  TimestampPrecision precision = TimestampPrecision::kMilliseconds;
+  bool source_enabled = true;
+  bool redact_sensitive = true;
+  bool escape_newlines = false;
+  bool include_empty = false;
+  std::size_t max_record_bytes = 4096;
+  FormatterPtr formatter;                  ///< 为空时按 pattern 创建 TextFormatter
+  std::shared_ptr<ByteSink> destination;   ///< 为空时输出到 stdout
+  std::vector<std::string> tag_prefixes;   ///< 仅接收匹配前缀的 tag；空 = 全部
+};
+
+}  // namespace log
+}  // namespace uvpp

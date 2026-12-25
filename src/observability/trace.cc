@@ -19,6 +19,7 @@ namespace trace {
 namespace {
 
 thread_local TraceId g_current{};
+thread_local SpanContext g_span{};
 
 int HexValue(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -43,18 +44,18 @@ std::string TraceId::ToHex() const {
 }
 
 Result<TraceId> TraceId::Parse(std::string_view hex) {
-  if (hex.size() != 32) return Error(UV_EINVAL);
+  if (hex.size() != 32) return uvpp::Error(UV_EINVAL);
   TraceId id;
   for (std::size_t i = 0; i < 8; ++i) {
     const int a = HexValue(hex[i * 2]);
     const int b = HexValue(hex[i * 2 + 1]);
-    if (a < 0 || b < 0) return Error(UV_EINVAL);
+    if (a < 0 || b < 0) return uvpp::Error(UV_EINVAL);
     id.hi = (id.hi << 8) | static_cast<std::uint64_t>((a << 4) | b);
   }
   for (std::size_t i = 0; i < 8; ++i) {
     const int a = HexValue(hex[16 + i * 2]);
     const int b = HexValue(hex[16 + i * 2 + 1]);
-    if (a < 0 || b < 0) return Error(UV_EINVAL);
+    if (a < 0 || b < 0) return uvpp::Error(UV_EINVAL);
     id.lo = (id.lo << 8) | static_cast<std::uint64_t>((a << 4) | b);
   }
   return id;
@@ -81,6 +82,109 @@ TraceId Generate() {
 }
 
 TraceId TraceId::Generate() { return trace::Generate(); }
+
+std::string SpanId::ToHex() const {
+  static constexpr char kDigits[] = "0123456789abcdef";
+  std::string out(16, '0');
+  for (int i = 0; i < 16; ++i) {
+    out[static_cast<std::size_t>(15 - i)] = kDigits[(value >> (i * 4)) & 0xF];
+  }
+  return out;
+}
+
+Result<SpanId> SpanId::Parse(std::string_view hex) {
+  if (hex.size() != 16) return uvpp::Error(UV_EINVAL);
+  SpanId id;
+  for (std::size_t i = 0; i < 8; ++i) {
+    const int a = HexValue(hex[i * 2]);
+    const int b = HexValue(hex[i * 2 + 1]);
+    if (a < 0 || b < 0) return uvpp::Error(UV_EINVAL);
+    id.value = (id.value << 8) | static_cast<std::uint64_t>((a << 4) | b);
+  }
+  return id;
+}
+
+SpanId SpanId::Generate() {
+  SpanId id;
+  std::uint8_t bytes[8] = {};
+  const int rc = RandomBytes(bytes, sizeof(bytes));
+  if (rc >= 0) {
+    for (int i = 0; i < 8; ++i) id.value = (id.value << 8) | bytes[i];
+  }
+  if (!id.valid()) {
+    static std::atomic<std::uint64_t> counter{0};
+    id.value = (counter.fetch_add(1) + 1) * 0x9e3779b97f4a7c15ULL;
+    if (!id.valid()) id.value = 1;
+  }
+  return id;
+}
+
+SpanContext CurrentSpanContext() noexcept {
+  SpanContext ctx = g_span;
+  if (g_current.valid()) {
+    if (!ctx.trace.valid()) {
+      ctx.trace = g_current;
+    } else if (ctx.trace != g_current) {
+      // 旧 trace::Scope 覆盖了 trace id 时，span 仍可保留但 trace 以 Current() 为准。
+      ctx.trace = g_current;
+    }
+  }
+  return ctx;
+}
+
+SpanScope::SpanScope(SpanContext context) noexcept
+    : context_(context), previous_span_(g_span), previous_trace_(g_current) {
+  g_span = context_;
+  if (context_.trace.valid()) g_current = context_.trace;
+}
+
+SpanScope::SpanScope(TraceId trace, SpanId span, SpanId parent) noexcept
+    : SpanScope(SpanContext{trace, span, parent, 0x01}) {}
+
+SpanScope::~SpanScope() {
+  g_span = previous_span_;
+  g_current = previous_trace_;
+}
+
+Result<SpanContext> ParseTraceparent(std::string_view value) {
+  // 支持 version 00 的 55 字符规范格式；更高版本按规范为 55+ 字符，这里只接受标准 55 字符。
+  if (value.size() != 55) return uvpp::Error(UV_EINVAL);
+  if (value[2] != '-' || value[35] != '-' || value[52] != '-') return uvpp::Error(UV_EINVAL);
+  const int v1 = HexValue(value[0]);
+  const int v2 = HexValue(value[1]);
+  if (v1 < 0 || v2 < 0) return uvpp::Error(UV_EINVAL);
+  const unsigned version = static_cast<unsigned>((v1 << 4) | v2);
+  if (version == 0xff) return uvpp::Error(UV_EINVAL);
+  auto trace = TraceId::Parse(value.substr(3, 32));
+  if (!trace) return uvpp::Error(UV_EINVAL);
+  auto span = SpanId::Parse(value.substr(36, 16));
+  if (!span) return uvpp::Error(UV_EINVAL);
+  const int f1 = HexValue(value[53]);
+  const int f2 = HexValue(value[54]);
+  if (f1 < 0 || f2 < 0) return uvpp::Error(UV_EINVAL);
+  if (!trace->valid() || !span->valid()) return uvpp::Error(UV_EINVAL);
+  SpanContext ctx;
+  ctx.trace = *trace;
+  ctx.span = *span;
+  ctx.flags = static_cast<std::uint8_t>((f1 << 4) | f2);
+  return ctx;
+}
+
+std::string FormatTraceparent(const SpanContext& context) {
+  if (!context.valid()) return {};
+  static constexpr char kDigits[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(55);
+  out += "00-";
+  out += context.trace.ToHex();
+  out += '-';
+  out += context.span.ToHex();
+  out += '-';
+  out.push_back(kDigits[(context.flags >> 4) & 0xF]);
+  out.push_back(kDigits[context.flags & 0xF]);
+  return out;
+}
+
 
 TraceId Current() noexcept { return g_current; }
 void SetCurrent(TraceId id) noexcept { g_current = id; }

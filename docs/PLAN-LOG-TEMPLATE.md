@@ -1,6 +1,6 @@
 # PLAN-LOG-TEMPLATE：可定制日志输出模板、字段与多目的地
 
-> 状态：**待实现（目标 v5.3.0）**。
+> 状态：**已实现（v5.3.0 核心落地；后续可选项见 §12）**。
 > 输入需求：uvpp 的 log 模块要能定制 log 输出模板（时间戳、级别等以什么格式、输出到什么地方），并支持常见日志字段（如 trace id、span id、文件行号等）；配置方式要尽量简单。
 > 定位：在现有 `log::Logger` / `log::Sink` / `log::Record` 之上，补齐**预编译模板、主流字段、自动上下文注入、内置目的地 Sink 与极简配置入口**；保持无 C++ 异常、纯错误码、热路径低开销、核心零第三方依赖。
 
@@ -336,7 +336,7 @@ LoggerConfig Logger::config() const;
 ## 8. 文件布局与构建
 
 - 公共头：`include/uvpp/observability/log.h`（原 API + 追加类型/方法）、`log_format.h`（Template/TextFormatter/JsonFormatter/Preset）、`log_sinks.h`（Console/File/Async/Multi/Callback/平台 Sink）；`include/uvpp/observability/trace.h` 追加 `SpanId`/`SpanContext`/`SpanScope`/traceparent。
-- 实现：`src/observability/log_format.cc`、`src/observability/log_sinks.cc`、`src/observability/log_platform.cc`（按平台 `#if`），加入现有 observability 构建源清单；公共头不包含 `<uv.h>`、独立编译通过；不新增第三方依赖。
+- 实现：`src/observability/log_format.cc`（模板/JSON/格式化与脱敏）、`src/observability/log_sinks.cc`（Console/File/Async/Multi/Callback 及各平台 `#if` Sink）、`src/observability/log.cc`（上下文注入与存储记录）与 `src/observability/trace.cc`（SpanId/SpanScope/traceparent），加入现有 observability 构建源清单；公共头不包含 `<uv.h>`、独立编译通过；不新增第三方依赖。
 - 跨平台：Windows x86_64、Linux x86_64/aarch64、Android aarch64、macOS arm64、iOS arm64；ANSI/控制台、文件滚动、本地时间、平台 Sink 分别实现并测试。
 - 兼容：保留现有符号与行为；`Record` 仅尾部追加字段；ABI 变化随 v5.3.0 版本与 CHANGELOG 标注。
 
@@ -362,3 +362,22 @@ LoggerConfig Logger::config() const;
 - **极简 API**：`Setup(Preset)`、`SetPattern`、`AddFile`、`AddConsole`、`AddCallback` 的默认行为与参数校验。
 - **安全**：敏感字段脱敏、换行注入转义、消息/KV 上限；日志失败不影响业务。
 - **既有回归**：`log` 既有测试全过；默认预设行为按版本说明；全量测试 0 failed、`scripts/ci/check_layers.py`、独立头编译、安装 consumer、性能基准满足 §7。
+
+
+---
+
+## 12. v5.3.0 落地记录与后续项
+
+- **已落地**：`Record` 字段扩展、`SourceLocation`/宏、`LogContext`/`ContextScope`/`ScopedField`、
+  `SpanId`/`SpanContext`/`SpanScope`/traceparent、`TextFormatter`/`JsonFormatter`/`Preset`、
+  `ConsoleSink`/`FileSink`/`AsyncSink`/`MultiSink`/`CallbackSink`/平台 Sink、
+  `Logger::Configure` 与 `Setup/SetPattern/AddConsole/AddFile/AddCallback/ResetDefault`；
+  详见 `CHANGELOG.md` 5.3.0 与 `docs/DESIGN.md` §17.87。
+- **测试**：`tests/unit/observability/test_log_template.cc` 15 项；全量 893 项 0 失败；
+  `scripts/ci/check_layers.py` OK。
+- **未纳入 v5.3.0（后续版本可选）**：
+  1. `FileSink` 的 gzip 压缩归档；
+  2. 运行期热更新配置/模板（当前重新调用 `Setup/SetPattern/Configure` 即可替换，未做文件监听热加载）；
+  3. 协程调度器在跨线程恢复时自动传播 `LogContext`（当前 thread_local 上下文在跨线程协程切换时需业务
+     显式 `ContextScope` 或捕获字段）；
+  4. 完整零堆分配格式器优化与基准数据（当前 Writer/常规路径栈缓冲，部分字段渲染用 `std::string`）。

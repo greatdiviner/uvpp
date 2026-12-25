@@ -5332,6 +5332,44 @@ reader 的总输入/字符串/容器/深度提供硬上限。有序容器（`set
 默认使用 `util::codec`。测试见 `tests/unit/core/test_util_codec.cc`；默认构型全量测试与
 `scripts/ci/check_layers.py` 通过。
 
+## 17.87 可定制日志模板、字段模型与多目的地（v5.3.0）
+
+**字段与上下文**（`include/uvpp/observability/log.h`）：`Record` 在保留原有级别/timestamp_ns/
+thread_id/tag/message 的基础上，尾部追加 process_id、coroutine_id、SourceLocation 源码位置、
+logger/service/env/host、trace/span/parent、request/node、error_code 与结构化 fields 视图；
+`StoredRecord` 拥有完整字符串副本供异步队列与 MemorySink 安全存活。`LogContext`/`ContextScope`/
+`ScopedField` 基于 thread_local 栈实现 MDC 式上下文，析构逐层恢复；`Logger::LogAt/LogWithFieldsAt`
+在记录构造时自动注入当前上下文、源码位置与 KV，旧 `Log/Info/Warn...` 保持空 source、不读取上下文之外
+的额外开销。`trace::` 增加 `SpanId`（64 位 16 hex）、`SpanContext`、`SpanScope`（析构恢复并同步
+`trace::Current()`）与 W3C traceparent 解析/格式化（拒绝全零 trace/span 与非法版本/字符）。
+
+**模板与格式器**（`log_format.h` / `src/observability/log_format.cc`）：`TextFormatter` 在配置阶段把
+模板编译为 segment 列表，支持命名占位符、别名、`{{`/`}}` 字面量、对齐/宽度/精度/大小写/short/full/
+json/color/default/kv-key 等格式参数、UTC 与本地时间（`rfc3339/ms/us/ns`、`unix*` 与常用 strftime
+风格含 `%3f/%6f/%9f/%z`）、级别全称/缩写/severity number、error 名（`uv_err_name`）。渲染走固定
+容量 Writer（软截断按 UTF-8 边界，容量不足返回 `UV_ENOBUFS`），格式错误在 `Create` 返回
+`UV_EINVAL`。`JsonFormatter` 输出单行 NDJSON：字段固定顺序、空字段默认省略、合法 UTF-8 校验并将
+非法字节替换为 U+FFFD、敏感键（authorization/cookie/token/password/secret/api_key/session 等）值
+替换为 `***`、结构化 KV 保留数字/布尔类型；`otel_fields` 模式输出 `severity_text/severity_number/
+body/trace_id/span_id/caller/attributes`。内置 `Preset`（Default/Console/ConsoleDetail/Glog/Log4j/
+Json/OtelJson）与 `PatternForPreset/IsJsonPreset`。
+
+**Sink 与极简配置**（`log_sinks.h` / `src/observability/log_sinks.cc`）：`ByteSink` 作为字节目的地
+抽象，`ConsoleSink` 支持 stdout/stderr 或外部 stream、TTY 自动颜色、级别与 tag 前缀过滤；
+`FileSink` 支持追加、按 `rotate_bytes` 滚动 `.1..N`、`max_files` 保留与 `flush_each`；
+`AsyncSink` 以单个后台线程 + 有界 `deque` 解耦写日志，满队列按 `kDropOldest/kDropNewest/kBlock`
+处理，`Flush/Close` 幂等并暴露 enqueued/dropped/written/failed/queue_depth 统计；`MultiSink` 按序扇出
+且子项失败不影响其他子项；`CallbackSink` 支持 Record/StoredRecord 回调；平台 Sink 封装 Android
+`__android_log_write`、Apple `os_log_with_type`、Windows `OutputDebugStringA`、POSIX `syslog`，不支持的
+平台返回 `UV_ENOTSUP`。`Logger::Configure(LoggerConfig)` 构建 Text/Json 或自定义 Formatter 与
+destination 并保留配置快照；`Setup/SetPattern/AddConsole/AddFile/AddCallback/ResetDefault` 提供一行式
+默认 logger 配置。失败只计入统计、返回 Sink 错误码，不改变业务返回值、不递归记录日志失败。
+
+**构建与验证**：`log_format.cc`/`log_sinks.cc` 加入 `cmake/modules/observability.cmake`，
+`log_format.h`/`log_sinks.h` 加入 `observability.h` 伞头；新增 `test_log_template.cc` 15 项用例；
+默认构型全量 893 项 0 失败、`check_layers.py` OK。未纳入本版的后续项：gzip 归档、配置热更新、
+协程调度器自动上下文传播与零分配格式器深度优化（记录在 `docs/PLAN-LOG-TEMPLATE.md`）。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

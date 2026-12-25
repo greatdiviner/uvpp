@@ -7,6 +7,8 @@
 #pragma once
 
 #include <uvpp/observability/log.h>
+#include <uvpp/observability/log_format.h>
+#include <uvpp/observability/log_sinks.h>
 #include <uvpp/observability/log_mmap.h>
 #include <uvpp/observability/metric_sink.h>
 #include <uvpp/observability/metrics.h>
