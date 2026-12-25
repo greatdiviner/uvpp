@@ -4955,6 +4955,39 @@ Probe/PathSet、能力交集/确定性选型/状态机 transcript、三模式滞
 - **测试**：`tests/test_p2p_v411.cc` 4 项覆盖默认/显式配置校验、增删与冲突及回调只触发成功 socket、
   双 socket sink/收包隔离与 stats 聚合、编译期特性标识；`UVPP_P2P_MULTI_SOCKET=ON` 配置下编译与测试。
 
+## 17.84 可选 DTLS 1.2 数据报安全会话（v4.12）
+
+**问题**：P2P 私有 UDP 数据面已有 KCP AEAD 与 QUIC-TLS，但缺少独立的 DTLS 1.2 数据报安全插件；
+计划中 `UVPP_DTLS` 长期标为后续可选实验项。v4.12 复用已有 OpenSSL 3 落地 socket-free 会话，不增加
+默认构型依赖。
+
+**分层**：`DtlsContext` 持有 `SSL_CTX*`，`DtlsSession` 持有 `SSL*`、入站/出站 datagram 队列与重传
+`Timer`；会话不拥有 socket，数据报通过 `FeedDatagram` 进入、`output_fn` 离开，因此可挂在
+`UdpMainSocket`、`P2pSocketGroup` 的 `kData` socket 或业务自有 UDP 入口上，MTU、端口轮换、NAT
+映射复用仍由外层统一管理。BIO 采用自定义 datagram `BIO_METHOD`：`BioRead` 一次弹出一个完整
+datagram，`BioWrite` 入出站队列，`BIO_CTRL_DGRAM_QUERY_MTU/SET_MTU/GET_FALLBACK_MTU/FLUSH` 映射
+预算；未实现的 peer/connected 控制返回 0，避免 OpenSSL 读取未初始化地址。
+
+**握手与重传**：`Handshake(CancelToken)` 协程循环调用 `SSL_do_handshake`，`WANT_READ/WANT_WRITE`
+时用 `DTLSv1_get_timeout` 取下次超时并挂 libuv `Timer`；超时回调 `DTLSv1_handle_timeout` 驱动
+OpenSSL 重传并 `wake_.Set()`，截止时间独立按 `handshake_timeout_ms` 判定，超时返回 `UV_ETIMEDOUT`。
+`FeedDatagram` 入队并唤醒；握手成功前 `ReadDatagram` / `WriteDatagram` 返回 `UV_EPROTO`，不静默缓存
+应用数据。证书校验失败/协议错误映射 `UV_EACCES`/`UV_EPROTO`。
+
+**安全与认证**：PSK 模式（`SSL_CTX_set_psk_*_callback` 通过 `SSL_CTX_get_ex_data` 取 `DtlsContext*`，
+默认 `PSK-AES128-GCM-SHA256:PSK-AES256-GCM-SHA384`）或证书模式（支持 PEM 链、额外链证书、多
+信任根、默认系统信任库）；客户端 `verify_peer` 强制要求 `server_name` 非空，同时设置 SNI 与
+`X509_VERIFY_PARAM_set1_host`（IP 字面量走 `set1_ip`），服务端 `require_client_certificate` 设置
+`SSL_VERIFY_FAIL_IF_NO_PEER_CERT`；ALPN 按服务端偏好选择。记录层 AEAD 与 DTLS 序列号由 OpenSSL 处理，
+重放/篡改不交付应用；`Close()` 幂等，best-effort 发送 close_notify，不因对端消失报错。
+
+**边界**：参数校验覆盖 `max_datagram_bytes` 256..16384、`handshake_timeout_ms` 1..600000、
+`max_inbound_queue` 1..1024、PSK identity/key 同空或同非空且 key ≤256、PSK 与证书冲突；`WriteDatagram`
+预留 64B record overhead，超预算前置 `UV_EMSGSIZE`；`FeedDatagram` 拒绝空包、>16384B 与队列满
+（`UV_EMSGSIZE`/`UV_ENOBUFS`），关闭后 `UV_EOF`。不做 DTLS 1.3、0-RTT、NLA 回调、连接迁移与 socket
+绑定；`UVPP_HAS_DTLS` 为 PUBLIC 宏，关闭时头文件仅保留前置声明。测试 `tests/test_dtls.cc` 5 项仅在
+`UVPP_TLS AND UVPP_DTLS` 时注册；默认构型 834 项不退化。
+
 ## 18. 明确不做的能力，以及为什么
 
 | 能力 | 为什么不做 |

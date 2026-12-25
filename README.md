@@ -4,7 +4,7 @@
 
 - libuv 版本：**v1.53.0**（CMake 默认值，可通过 `UVPP_LIBUV_TAG` 改）；**最低 1.41.0**，低版本在 configure 阶段直接失败，`src/version.cc` 的 `static_assert` 再兜一层
 - 语言 / 编译器下限：**C++23**，GCC ≥ 11、Clang ≥ 16、MSVC ≥ 19.35（VS 2022 17.5）；低于门槛时 configure 直接给出人话报错。无第三方依赖（除 libuv 本身）；库目标默认以 `-fno-exceptions` / `/EHs-c-` 编译
-- 已实测（v4.11）：Linux x86_64 / GCC 11.4 —— 默认 OFF 构型 **834 单测全绿**；默认特性全开（TLS / P2P_CRYPTO / P2P_TCP 等）且 `UVPP_P2P_MULTI_SOCKET=ON` 构型全库构建通过，新增 `test_p2p_v411` 4 项在 ON 库上 **4/4 通过**；Windows x64 / macOS arm64 / Linux aarch64 / Android arm64 的 v4.11 新对象、测试对象与伞头编译通过（iOS arm64 由 Xcode 工具链 + CI `ios-aarch64` 任务覆盖，本机无 Xcode SDK 未实编）；裁剪构型与 shared/static 链接矩阵沿用 v4.10 结果（v4.11 未重跑）；默认构型本身为 `UVPP_QUIC=OFF`/`UVPP_P2P_QUIC=OFF`；v4.11 未重做旧版独立完成的 shared+static 全量安装与 `find_package(uvpp)` consumer 验证
+- 已实测（v4.12）：Linux x86_64 / GCC 11.4 —— 默认 OFF 构型 **834 单测全绿**；`UVPP_TLS=ON` + `UVPP_DTLS=ON` 构型全库构建通过，新增 `test_dtls` **5/5 通过**；v4.11 默认特性全开且 `UVPP_P2P_MULTI_SOCKET=ON` 构型全库构建通过、`test_p2p_v411` **4/4 通过**；Windows x64 / macOS arm64 / Linux aarch64 / Android arm64 的 v4.12 DTLS 新对象与测试对象、v4.11 新对象编译通过（iOS arm64 由 Xcode 工具链 + CI `ios-aarch64` 任务覆盖，本机无 Xcode SDK 未实编）；裁剪构型与 shared/static 链接矩阵沿用 v4.10 结果（v4.11/v4.12 未重跑）；默认构型本身为 `UVPP_DTLS=OFF`/`UVPP_QUIC=OFF`/`UVPP_P2P_QUIC=OFF`；v4.12 未重做 shared+static 全量安装与 `find_package(uvpp)` consumer 验证
 - 平台与 CPU 架构：**Windows x86_64、Linux x86_64 / aarch64、Android aarch64、macOS arm64、iOS arm64**（交叉编译默认关测试，Android/iOS 需对应 NDK/Xcode SDK 实机或 CI 验证；Linux aarch64 使用 `cmake/toolchains/linux-aarch64.cmake` + `--preset linux-aarch64`）
 
 ## 错误处理：只有错误码
@@ -133,6 +133,7 @@ auto session = co_await (*client)->Dial("example.com", 9000);   // tcp::Session 
 | `ByteBuffer` / `ByteBufferPool` | — | **写路径的字节容器**：可增长/可消费的连续字节，按 5 档 size class 池化复用（`Acquire` 返回 `shared_ptr`，池先死则直接 delete）；`WriteV` 与 `WriteShared` 都从池里拿 | 无约束（池内部加锁） |
 | **`SessionSet` / `Serve` / `GracefulStop`** | — | **服务外壳**：`Serve` 是"接、登记、派发"三合一的 accept 循环；`GracefulStop` 是 `http.Server.Shutdown` 的形状——停接新连接 → 半关闭所有会话（对端看到正常 EOF）→ 等 handler 收尾 → 超时强关并给出 `StopReport{sessions, forced}` | 协程内，loop 线程 |
 | **`TlsContext` / `TlsStream`**（`-DUVPP_TLS=ON`） | OpenSSL 3，无 libuv 原语 | **TLS 是 `Stream` 的装饰器**：内层是任意 `Stream`（TCP、管道、甚至另一个 `TlsStream`），握手与 `Read/Write` 都是协程；memory BIO + 显式 WANT_READ/WANT_WRITE 泵，不受 fd 限制、不碰 `uv_poll`；证书/私钥/信任根全部走 PEM 字符串，`server_name` 同时做 SNI 与主机名校验，ALPN 按服务端偏好协商 | 协程内，loop 线程（一个 `TlsStream` 不跨线程） |
+| **`DtlsContext` / `DtlsSession`**（`-DUVPP_TLS=ON -DUVPP_DTLS=ON`，v4.12） | OpenSSL 3（DTLS 1.2），无 libuv 原语 | **数据报安全会话**：socket-free，自定义 datagram BIO 进出队列，`FeedDatagram` 入站 / `WriteDatagram` 出站，`Handshake` 协程驱动 `DTLSv1_get_timeout` + `DTLSv1_handle_timeout` 重传；PSK 或 PEM 证书/mTLS，客户端 `verify_peer` 强制主机名校验，ALPN，MTU 预算与 64B record 预留；篡改/重放 fail closed，握手前读写 `UV_EPROTO`，`Close` best-effort close_notify | 协程内，loop 线程 |
 | **`Codec`**：`LengthPrefixedCodec` / `LineCodec` | 无（纯 `Stream` 之上） | **分帧**：长度前缀（u8/u16/u32/varint/无前缀，可选大小端）与行分隔两种最常见的消息边界；`ReadMessage()` / `WriteMessage()` / `WriteMessageV()` 都是协程，超长报文以 `UV_EMSGSIZE` 拒绝而不是把内存吃光 | 协程内，loop 线程 |
 | **`MockStream`** | 无（内存） | **协议的单测传输**：`CreatePair()` 得到一条双向内存线，`Feed()` 灌入、`written()` 取出；`SetReadChunk()` 强制部分读，`FailNextRead`/`FailNextWrite` 注入错误，`Shutdown()` 即对端 EOF。同一份协议代码在它和真 socket 上跑同样的用例 | 任意线程（`Feed/written` 加锁） |
 | **`filter::StreamFilter`** + `MakeByteCounter` | 无（纯 `Stream` 装饰器） | **字节级过滤器**：变换的是字节，不知道消息边界（记录分帧、混淆、字节计数、流密码）；实现 `Encode`/`Decode`/`Finish` 即可插进任意 `Stream` 链 | 沿用内层 `Stream` 的线程约束 |
@@ -524,6 +525,33 @@ co_await tls->Write("GET / HTTP/1.1\r\n\r\n");
 边界（有意不做）：不做 0-RTT / early data、不做 `SSL_SESSION` 复用 API（OpenSSL 的 ticket 默认就生效）、不在 `TlsStream` 里承载 QUIC（QUIC 见独立模块 `quic.h`，封装 msquic）、不自己实现 TLS 也不引入第三套 TLS 栈。最低协议版本 TLS 1.2。
 
 构建：`-DUVPP_TLS=ON`（默认 OFF，核心保持无第三方依赖），需要 OpenSSL ≥ 3.0；开启后 `uvpp-config.cmake` 里会带上 `find_dependency(OpenSSL)`，静态库把 `OpenSSL::SSL/Crypto` 以 `$<LINK_ONLY:...>` 传给接入方，接入方不需要自己写链接规则。
+
+## 可选 DTLS 1.2：`DtlsSession`
+
+`UVPP_DTLS=ON`（默认 OFF，且必须 `UVPP_TLS=ON`）在已有 OpenSSL 3 之上提供 socket-free 的 DTLS 1.2 数据报安全会话，用于 P2P 私有 UDP 数据面或 `UdpMainSocket` 的可选加密覆盖；不引入新的第三方依赖，默认构型完全不受影响。
+
+```cpp
+uvpp::DtlsOptions server_opts;
+server_opts.role = uvpp::DtlsRole::kServer;
+server_opts.psk = {.identity = "pcdn", .key = "0123456789abcdef0123456789abcdef"};
+auto ctx_r = uvpp::DtlsContext::Create(server_opts);
+auto session_r = uvpp::DtlsSession::Create(loop, *ctx_r,
+    [udp, peer](std::span<const uint8_t> datagram) { udp->SendTo(datagram, peer); });
+auto& session = **session_r;
+UVPP_GO(loop, [&]() -> uvpp::Task<void> {
+  if (auto h = co_await session.Handshake({}); h) {
+    auto in = co_await session.ReadDatagram({});   // Result<std::vector<uint8_t>>
+    if (in) co_await session.WriteDatagram(*in, {});
+  }
+});
+// 主 UDP 入口收到该 peer 的包后：session->FeedDatagram(datagram);
+```
+
+- **不自带 socket**：`DtlsSession` 只吃 `FeedDatagram` 并回调 `output_fn`，MTU/端口复用/分片策略仍归 UDP 主入口；`handshake_timeout_ms` 控制握手超时，超时重传由 OpenSSL `DTLSv1_handle_timeout` 与 libuv `Timer` 驱动。
+- **认证双路径**：PSK（`DtlsPsk`，默认 AES-GCM PSK 套件）或 PEM 证书/私钥/多信任根；客户端 `verify_peer=true` 时必须提供 `server_name`，同时设置 SNI 与 `X509_VERIFY_PARAM_set1_host`；服务端 `require_client_certificate` 强制 mTLS；`alpn_protocols` 按服务端偏好选。
+- **边界 fail closed**：握手完成前 `ReadDatagram`/`WriteDatagram` 返回 `UV_EPROTO`；`WriteDatagram` 预留 64B record overhead，超出 `max_datagram_bytes` 直接 `UV_EMSGSIZE`；`FeedDatagram` 拒绝空包、>16384B、入站队列满（`UV_EMSGSIZE`/`UV_ENOBUFS`），关闭后 `UV_EOF`；篡改与重放不会交付给应用。
+- **统计与关闭**：`stats()` 提供 datagram/app 收发、重传、解密错误、超长/队列满丢弃、定时器事件、close_notify 等计数；`Close()` 幂等并 best-effort 发送 close_notify。
+- **范围**：不做 DTLS 1.3、0-RTT、迁移/NLA 回调；连接迁移仍由 KCP/QUIC 各自路径负责。测试 `tests/test_dtls.cc` 5 项（参数/PSK/证书/篡改重放与边界/超时与握手前 fail closed），仅在 `UVPP_TLS AND UVPP_DTLS` 时注册。
 
 ## 消息层：`Codec` 与 `MockStream`
 
@@ -1712,7 +1740,7 @@ Linux 的下限从 Ubuntu 20.04 提到了 **22.04**：20.04 默认的 GCC 9.4 �
 
 ```bash
 cmake -S . -B build -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
-# 可选外部依赖：TLS 加 -DUVPP_TLS=ON（OpenSSL ≥ 3.0）；QUIC 加 -DUVPP_QUIC=ON -DUVPP_MSQUIC_ROOT=<msquic 前缀>
+# 可选外部依赖：TLS 加 -DUVPP_TLS=ON（OpenSSL ≥ 3.0）；DTLS 加 -DUVPP_TLS=ON -DUVPP_DTLS=ON（复用同一 OpenSSL）；QUIC 加 -DUVPP_QUIC=ON -DUVPP_MSQUIC_ROOT=<msquic 前缀>
 cmake --build build --config Debug          # 单配置生成器去掉 --config
 ./build/Debug/uvpp_tests.exe                # 或 ctest --test-dir build -C Debug
 ./build/Debug/uvpp_tests.exe timer           # 按名字子串过滤

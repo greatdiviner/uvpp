@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvpp
-  VERSION 4.11.0
+  VERSION 4.12.0
   DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
@@ -188,6 +188,9 @@ option(UVPP_HTTP
   ON)
 option(UVPP_TLS
   "Build the TLS transport (uvpp::TlsStream); needs OpenSSL 3, the only external dependency"
+  OFF)
+option(UVPP_DTLS
+  "Build the optional DTLS 1.2 datagram security session (uvpp::DtlsSession); needs UVPP_TLS=ON"
   OFF)
 option(UVPP_QUIC
   "Build the QUIC transport (uvpp::quic::Client/Server/Session) on msquic; needs msquic.h + libmsquic"
@@ -824,6 +827,9 @@ endfunction()
 # dependency-free; when on, the public header still does not include OpenSSL
 # (TLS state is a pimpl), which keeps the include graph and the ABI small - the
 # link requirement is all a consumer inherits.
+if(UVPP_DTLS AND NOT UVPP_TLS)
+  message(FATAL_ERROR "UVPP_DTLS=ON needs UVPP_TLS=ON (OpenSSL 3)")
+endif()
 if(UVPP_TLS)
   uvpp_find_openssl()
   if(NOT OPENSSL_FOUND)
@@ -832,6 +838,11 @@ if(UVPP_TLS)
   target_sources(uvpp PRIVATE src/tls.cc)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_TLS=1)
   target_link_libraries(uvpp PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+  if(UVPP_DTLS)
+    target_sources(uvpp PRIVATE src/dtls.cc)
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_DTLS=1)
+    message(STATUS "uvpp: DTLS enabled (OpenSSL ${OPENSSL_VERSION})")
+  endif()
   set(UVPP_CONFIG_FIND_OPENSSL "find_dependency(OpenSSL 3.0 COMPONENTS SSL Crypto)")
   message(STATUS "uvpp: TLS enabled (OpenSSL ${OPENSSL_VERSION})")
 else()
@@ -1179,6 +1190,9 @@ if(UVPP_BUILD_TESTS)
   endif()
   if(UVPP_TLS)
     target_sources(uvpp_tests PRIVATE tests/test_tls.cc)
+  endif()
+  if(UVPP_TLS AND UVPP_DTLS)
+    target_sources(uvpp_tests PRIVATE tests/test_dtls.cc)
   endif()
   if(UVPP_QUIC)
     target_sources(uvpp_tests PRIVATE tests/test_quic.cc)

@@ -1,3 +1,41 @@
+## 4.12.0
+
+### 可选 DTLS 1.2 数据报安全会话（UVPP_DTLS，v4.12）
+
+- 新增 `include/uvpp/dtls.h` + `src/dtls.cc`：基于已有可选 OpenSSL 3 实现的 socket-free DTLS 1.2
+  会话 `DtlsContext` / `DtlsSession`，不新增第三方依赖。默认 OFF，需同时开启 `UVPP_TLS=ON` 与
+  `UVPP_DTLS=ON`（只开 DTLS 时 configure 直接 `FATAL_ERROR`）；关闭时公共头仅保留前置声明，默认
+  构型无新增编译与链接负担。`UVPP_HAS_DTLS` 为 PUBLIC 编译宏，`kDtlsEnabled` 供业务 `if constexpr`
+  裁剪。会话层只做数据报加解密与握手重传，不持有 socket，可挂在 `UdpMainSocket` / 私有 UDP
+  数据面之上，与 DTLS-SRTP 式外置路由解耦。
+- 自定义 OpenSSL datagram BIO：内存入站/出站队列，`BioRead` 每次交付一个完整 datagram，
+  `BioWrite` 入队并同步 `pending_output()`；`BIO_CTRL_DGRAM_QUERY_MTU` / `SET_MTU` /
+  `GET_FALLBACK_MTU` / `FLUSH` 支持 MTU 预算；未实现的 peer/connected 控制返回 0，不伪报成功。
+- 握手：`Handshake(CancelToken)` 协程驱动 `SSL_do_handshake`，用 `DTLSv1_get_timeout` 挂 libuv
+  `Timer`，到期回调 `DTLSv1_handle_timeout` 触发 OpenSSL 重传并唤醒；`FeedDatagram` 投递入站
+  数据报并唤醒；`handshake_timeout_ms` 封顶，失败映射 `UV_ETIMEDOUT` / `UV_EACCES` / `UV_EPROTO`。
+  未完成握手前 `ReadDatagram` / `WriteDatagram` 一律 `UV_EPROTO`（fail closed）。
+- 认证：PSK（`DtlsPsk{identity,key}`，客户端/服务端回调，默认 `PSK-AES128-GCM-SHA256:
+  PSK-AES256-GCM-SHA384`）与证书模式（PEM 证书链、私钥、多信任根、系统信任库；客户端
+  `verify_peer` 必须提供 `server_name`，同时做 SNI 与 `X509_VERIFY_PARAM_set1_host` 主机名校验；
+  服务端 `require_client_certificate` 强制客户端证书）；支持 ALPN 按服务端偏好选择。
+- 数据面：`ReadDatagram` 返回单个应用数据报，`WriteDatagram` 预留 64B DTLS record overhead，
+  超 MTU 预算前置返回 `UV_EMSGSIZE`；`FeedDatagram` 拒绝空包、>16384B 与入站队列满
+  （`UV_EMSGSIZE` / `UV_ENOBUFS`），关闭后 `UV_EOF`；`Close()` best-effort 发 close_notify 并
+  幂等；篡改/重放由 DTLS 记录层 AEAD + 序列号拒绝，不向应用交付重复数据。
+- 统计：`DtlsStats` 记录 datagrams in/out、app in/out、retransmits、decrypt_errors、
+  dropped_oversize、dropped_queue_full、timer_events、close_notifies、handshake。
+- 边界：参数校验 `max_datagram_bytes` 256..16384、`handshake_timeout_ms` 1..600000、
+  `max_inbound_queue` 1..1024、PSK identity/key 同空或同非空且 key ≤256、PSK 与证书配置冲突拒绝；
+  不做 DTLS 1.3、0-RTT、连接迁移（仍由 KCP/QUIC 路径各自负责）、不做 socket 绑定与 NLA 回调。
+- 测试：`tests/test_dtls.cc` 5 项覆盖参数校验与边界、PSK 握手/双向数据报 echo/ALPN/close_notify、
+  证书校验与主机名失配、篡改/重放/超长/队列上限与超 MTU 写拒绝、握手超时与握手前读写 fail closed；
+  仅在 `UVPP_TLS AND UVPP_DTLS` 时注册。
+- 验证：默认 OFF 构型 834/834 全绿；`UVPP_TLS=ON -DUVPP_DTLS=ON` 全库构建通过、5 项 DTLS
+  测试全绿（手工链接默认库 + 测试目标）；`UVPP_DTLS=ON` 且 `UVPP_TLS=OFF` 配置被明确拒绝；
+  v4.12 新对象与测试对象在 Windows x86_64、Linux aarch64、Android aarch64、macOS arm64 交叉编译
+  通过（iOS 需 Xcode SDK/CI）。
+
 ## 4.11.0
 
 ### 多 UDP socket 可选扩展（UVPP_P2P_MULTI_SOCKET，v4.11）

@@ -56,7 +56,7 @@
 | 2 | 多路径与链路探测 | `transport::Router` 路由 fallback；`quality::` RTT/丢包/goodput；`BandwidthEstimator`；`ice::` 候选对探测 | 没有「一条业务流多候选路径并行评估、按 RTT/丢包/成本选优/切换」的路径集抽象 | 新增 `transport::PathSet`（策略层）：对候选/路由打分、探测、主备切换；不改变 `Stream` 接口 |
 | 3 | 接入限流、来源白名单、访问控制 | `throttle::Limiter`/`WeightedQueue`、`rate_limit.h`、`socket_options`、`signaling::` 的 peer policy | 监听端口级接入限速、IP 分级、连接数配额与 ACL 规则未统一；服务器间/客户端策略需可配 | 新增 `transport::AccessPolicy`（IP/CIDR/标签/角色/连接数/速率），挂在 `Node`/listener 前；按场景挂不同策略 |
 | 4 | 流量分级 QoS 与 WFQ | `throttle::WeightedQueue`、三档共享预算 700/250/50、借用/Refund；`fec`/`pacer` | QoS 尚未绑定 `ConnectionContext::priority/tag`；服务器间同步任务独立权重需要配置入口 | 在 `ConnectionContext` 上接入优先级枚举，复用 `WeightedQueue`；新增 `transport::QosPolicy` 映射 |
-| 5 | 灵活 TLS/mTLS/DTLS 策略 | `TlsContext` 支持 `verify_peer`、`require_client_certificate`、SNI 多证书、ALPN、密码套件白名单、轮换/到期预警 | 缺按场景的 TLS profile（客户端校验、服务器间 mTLS、P2P DTLS/PSK）；DTLS 尚未接入 | 新增 `transport::SecurityProfile`（包装 `TlsOptions`）；mTLS 直接复用现有能力；DTLS 作为可选编译插件（`UVPP_DTLS`，默认 OFF） |
+| 5 | 灵活 TLS/mTLS/DTLS 策略 | `TlsContext` 支持 `verify_peer`、`require_client_certificate`、SNI 多证书、ALPN、密码套件白名单、轮换/到期预警 | 缺按场景的 TLS profile（客户端校验、服务器间 mTLS、P2P DTLS/PSK）；DTLS 尚未统一接入 P2P 数据面策略 | 新增 `transport::SecurityProfile`（包装 `TlsOptions`）；mTLS 直接复用现有能力；DTLS 已作为可选编译插件落地（`UVPP_TLS=ON` + `UVPP_DTLS=ON`，v4.12），待业务数据面接入 |
 | 6 | 批量传输、piece 调度原语 | `piece::Cache`/`Reader`、`block::Store`、`pcdn::Scheduler`、`deploy::TaskManager`、`hash::`/`verify::` | 分片能力目前偏 PCDN 命名；缺面向通用大文件的 `RangeRequest`/并行拉取/完整性钩子抽象 | 从 `piece::` 抽 `transfer::Range`/`transfer::PieceSource` 薄层，PCDN 与服务器同步共用；不移动现有实现 |
 | 7 | 连接迁移 hint | `ice::Agent::Restart`、QUIC 会话管理、`p2p::Mux` 可重连 | 无统一网络切换事件/迁移 hint；msquic 连接迁移能力需能力探测与回退策略 | 新增 `transport::MigrationHint`（建议迁移/重新 ICE/保持）；移动端切换由业务触发，库只执行探测与回退 |
 
@@ -188,7 +188,7 @@
 - `transport::QosPolicy`：把 `ConnectionContext::priority` 映射到 `WeightedQueue` 权重；
   `BudgetPolicy`（P2）可先落最小版本：按 tag 的基础带宽桶。
 - `SecurityProfile`：封装客户端 TLS 校验、服务器间 mTLS（`require_client_certificate`）、
-  证书轮换/到期预警；DTLS 以 `UVPP_DTLS` 可选插件形式另立实验 API，不纳入默认构型。
+  证书轮换/到期预警；DTLS 已以 `UVPP_DTLS` 可选插件落地（`UVPP_TLS=ON` + `UVPP_DTLS=ON`，v4.12，socket-free 会话），不纳入默认构型。
 - **验收**：限流/配额拒绝路径错误码；ACL 命中；mTLS 双向认证失败/成功；QoS 权重下高优先级不被后台流量饿死。
 - **落地（已完成）**：`include/uvpp/transport/{access_policy,qos_policy,security_profile}.h` +
   `src/transport/{access_policy,qos_policy,security_profile}.cc`，编译开关 `UVPP_TRANSPORT_POLICY`（默认 ON，
@@ -202,7 +202,7 @@
   - `transport::SecurityProfile`（TLS client/server 与 mTLS client/server 预设、CA/默认信任库、mTLS 服务端
     `require_client_certificate`、`RotateCertificate` 原子轮换且失败保留旧上下文、`CheckExpiry` 支持注入时间）；
     TLS 关闭时 `Create`/`CheckExpiry` 返回 `UV_ENOTSUP`。
-  - DTLS 保持为后续可选实验插件，不在本版本默认构型内。
+  - DTLS 保持为可选插件（v4.12 已落地 `UVPP_TLS=ON` + `UVPP_DTLS=ON`），不在默认构型内。
   - 验证：`tests/unit/transport/policy_test.cc` 9 用例；全量 **748 tests, 0 failed**；关闭
     `UVPP_TRANSPORT_POLICY`/`MULTIPATH`/`NEGOTIATE`/`ADAPTERS` 的独立构型 726 全绿；Windows x86_64（zig c++，无 TLS 宏）与 Android arm64（NDK r27c）
     新源文件对象编译通过。
@@ -293,7 +293,7 @@
 | `UVPP_ICE_TRICKLE` | ON | Trickle ICE 增量接口 | 现有 `ice`/`stun` |
 | `UVPP_PATH_SET` | OFF | 多路径评估与迁移 hint | 复用现有传输/ICE |
 | `UVPP_ACCESS_POLICY` | OFF | 接入限流/ACL/配额 | 现有 `throttle` |
-| `UVPP_DTLS` | OFF | P2P DTLS/PSK 可选插件 | OpenSSL（可选） |
+| `UVPP_DTLS` | OFF | P2P DTLS 1.2/PSK 可选插件（需 `UVPP_TLS=ON`，v4.12） | OpenSSL（可选） |
 | `UVPP_TRANSFER_RANGE` | ON | 通用分片/范围请求抽象 | 无新增（复用 `piece`） |
 | `UVPP_TRANSPORT_METRICS` | ON | 按 tag 三场景观测 `ScenarioMetrics` | 无新增 |
 | `UVPP_DISCOVERY` / `UVPP_TAP` / `UVPP_SIGNAL_CHANNEL` / `UVPP_RPC` | OFF | P2 插件（节点发现 / 流量镜像 / 信令通道 / 最小 RPC） | 无新增 |
