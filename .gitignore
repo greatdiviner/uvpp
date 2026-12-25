@@ -39,3 +39,5 @@ DerivedData/
 /uvpp-config-version.cmake
 /_deps/
 /generated/
+
+__pycache__/
