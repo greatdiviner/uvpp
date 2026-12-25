@@ -57,11 +57,10 @@ void CancelState::Cancel(int reason, const char* text) noexcept {
     RunHooks();
     return;
   }
-  auto self = this;
-  // The state is kept alive by the CancelSource that owns it, and by every
-  // awaiter that registered a hook, so it cannot die before the queued lambda
-  // runs unless the loop itself is gone - in which case nothing will run and
-  // nobody is waiting any more either.
+  // Hold a strong reference to the state in the queued lambda: the CancelSource
+  // (and the owner that called Cancel() cross-thread, e.g. a Connection dying on
+  // another thread) may be gone before the loop gets around to running this.
+  auto self = shared_from_this();
   target->Post([self]() { self->RunHooks(); });
 }
 

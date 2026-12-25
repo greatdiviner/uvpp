@@ -11,7 +11,9 @@
 #include <uvpp/core/stream.h>
 #include <uvpp/core/task.h>
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -77,6 +79,34 @@ struct Options {
   bool validate_utf8 = true;
   /// `permessage-deflate` negotiation and codec settings.
   DeflateOptions deflate{};
+
+  /// Split outgoing messages into continuation frames of at most this many
+  /// bytes (0 = one frame per message). Control frames are never split.
+  /// Compression, when negotiated, is applied to the whole message first and
+  /// RSV1 is set on the first fragment only (W-23).
+  std::size_t send_fragment_bytes = 0;
+
+  /// Heartbeat (W-21): send a Ping every `heartbeat_interval` and treat the
+  /// link as dead when nothing was received for `heartbeat_timeout`.
+  /// Zero disables the corresponding half. The timeout closes the transport
+  /// (1001 Going Away) and invokes `on_heartbeat_timeout` once, on the loop
+  /// thread. Incoming bytes are observed through the active reader, so run a
+  /// read loop (the normal server/client shape) for heartbeat to see Pongs.
+  std::chrono::milliseconds heartbeat_interval{0};
+  std::chrono::milliseconds heartbeat_timeout{0};
+  std::function<void()> on_heartbeat_timeout;
+
+  /// Allowed `Origin` values for the server handshake (W-35). Empty = accept
+  /// any (or no) Origin. When non-empty, a missing or unlisted Origin is
+  /// refused with 403.
+  std::vector<std::string> allowed_origins;
+
+  /// Connection lifecycle limits (W-41). Zero = unlimited.
+  /// `max_messages`: data messages delivered before closing with 1008.
+  /// `max_lifetime`: wall time from creation after which the next read fails
+  /// with `UV_ETIMEDOUT` and a 1001 close is sent.
+  std::size_t max_messages = 0;
+  std::chrono::milliseconds max_lifetime{0};
 };
 
 enum class Opcode : std::uint8_t {
@@ -174,6 +204,12 @@ struct HandshakeOptions {
   std::string target = "/";            ///< request target
   std::vector<std::pair<std::string, std::string>> headers;  ///< extra request headers
   std::string subprotocol;             ///< `Sec-WebSocket-Protocol` to offer
+  /// Client redirect policy (W-36): a 3xx handshake response is refused unless
+  /// `follow_redirects` is set, in which case `Location` is resolved against
+  /// the dialed URL and retried up to `max_redirects` times (exceeding it is
+  /// `UV_ELOOP`).
+  bool follow_redirects = false;
+  std::size_t max_redirects = 5;
 };
 
 /// Server side: validates the upgrade request, writes the 101, returns the frame

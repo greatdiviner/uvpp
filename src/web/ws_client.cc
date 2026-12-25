@@ -4,6 +4,8 @@
 
 #include <uvpp/web/ws_client.h>
 
+#include "ws_internal.h"
+
 #include <uv.h>
 
 #include <string>
@@ -33,32 +35,50 @@ struct DialUrlOp {
 };
 
 Task<Result<std::shared_ptr<Connection>>> RunDialUrl(std::shared_ptr<DialUrlOp> op) {
-  Result<Url> url = Url::Parse(op->url);
-  if (!url) co_return Error(url.error());
-  if (url->scheme != "ws" && url->scheme != "wss") co_return Error(UV_EINVAL);
+  std::string current = op->url;
+  std::size_t redirects = 0;
+  for (;;) {
+    Result<Url> url = Url::Parse(current);
+    if (!url) co_return Error(url.error());
+    if (url->scheme != "ws" && url->scheme != "wss") co_return Error(UV_EINVAL);
 
-  http::ClientOptions client_options;
-  client_options.tls_context = op->tls_context;
-  Result<std::shared_ptr<http::Client>> created =
-      http::Client::Create(op->loop, std::move(client_options));
-  if (!created) co_return Error(created.error());
-  std::shared_ptr<http::Client> client = std::move(*created);
+    http::ClientOptions client_options;
+    client_options.tls_context = op->tls_context;
+    Result<std::shared_ptr<http::Client>> created =
+        http::Client::Create(op->loop, std::move(client_options));
+    if (!created) co_return Error(created.error());
+    std::shared_ptr<http::Client> client = std::move(*created);
 
-  Result<std::shared_ptr<Stream>> stream = co_await client->Open(*url, op->token);
-  if (!stream) co_return Error(stream.error());
+    Result<std::shared_ptr<Stream>> stream = co_await client->Open(*url, op->token);
+    if (!stream) co_return Error(stream.error());
 
-  HandshakeOptions handshake = op->handshake;
-  if (handshake.host.empty()) handshake.host = url->Authority();
-  if (handshake.target.empty() || handshake.target == "/") handshake.target = url->Target();
+    HandshakeOptions handshake = op->handshake;
+    if (handshake.host.empty()) handshake.host = url->Authority();
+    if (handshake.target.empty() || handshake.target == "/") handshake.target = url->Target();
 
-  // The awaited Task is bound to a local rather than written as
-  // `co_return co_await Dial(...)`: GCC 11 destroys the temporary Task of a
-  // `co_return co_await` full-expression at the wrong point, which tears down the
-  // inner frame while it is still running (this crashed the WSS echo test).
-  Task<Result<std::shared_ptr<Connection>>> dialing =
-      Dial(*stream, handshake, op->options, op->token);
-  Result<std::shared_ptr<Connection>> upgraded = co_await std::move(dialing);
-  co_return upgraded;
+    auto info = std::make_shared<detail::DialInfo>();
+    // The awaited Task is bound to a local rather than written as
+    // `co_return co_await Dial(...)`: GCC 11 destroys the temporary Task of a
+    // `co_return co_await` full-expression at the wrong point, which tears down the
+    // inner frame while it is still running (this crashed the WSS echo test).
+    Task<Result<std::shared_ptr<Connection>>> dialing =
+        detail::DialWithInfo(*stream, handshake, op->options, info, op->token);
+    Result<std::shared_ptr<Connection>> upgraded = co_await std::move(dialing);
+    if (upgraded) co_return upgraded;
+
+    const int status = info->http_status;
+    const bool redirect = status == 301 || status == 302 || status == 303 || status == 307 ||
+                          status == 308;
+    if (!redirect || info->location.empty()) co_return Error(upgraded.error());
+    if (!op->handshake.follow_redirects) co_return Error(UV_EPROTO);
+    if (redirects >= op->handshake.max_redirects) co_return Error(UV_ELOOP);
+    Result<Url> next = url->Resolve(info->location);
+    if (!next) co_return Error(next.error());
+    if (next->scheme != "ws" && next->scheme != "wss") co_return Error(UV_EPROTO);
+    current = next->ToString();
+    ++redirects;
+    (*stream)->Close();
+  }
 }
 
 }  // namespace

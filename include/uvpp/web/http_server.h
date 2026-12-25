@@ -63,8 +63,15 @@ struct ServerOptions {
   Limits limits{};
 
   /// Connections served at once. The accept loop stops accepting while at the
-  /// cap instead of queueing without bound.
+  /// cap instead of queueing without bound. This bounds connections still in
+  /// the handshake (including half-open WebSocket handshakes, W-37) as well as
+  /// established ones.
   std::size_t max_connections = 1024;
+
+  /// New connections accepted per second (0 = unlimited). Connections over the
+  /// budget are closed immediately; together with `max_connections` and
+  /// `idle_timeout` this bounds handshake floods (W-37).
+  std::size_t max_new_connections_per_second = 0;
 
   /// A keep-alive connection that sends nothing for this long is closed. Zero
   /// disables the idle deadline (a client that never speaks then holds a
@@ -259,6 +266,8 @@ class UVPP_API Server : public std::enable_shared_from_this<Server> {
   SessionSet sessions_;
   std::shared_ptr<Service> service_;
   bool serving_ = false;
+  std::chrono::steady_clock::time_point rate_window_{};
+  std::size_t rate_count_ = 0;
 };
 
 }  // namespace http

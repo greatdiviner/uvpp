@@ -135,6 +135,39 @@ Task<void> CloseThenWrite(uvpp::ws::Connection* session, Outcome* out) {
   out->done.store(1);
 }
 
+Task<void> WriteOne(uvpp::ws::Connection* connection, Opcode opcode, std::string payload,
+                    Outcome* out) {
+  auto wrote = co_await connection->WriteMessage(opcode, payload);
+  out->error = wrote ? 0 : wrote.error();
+  out->done.store(1);
+}
+
+Task<void> AcceptWithOptions(Connection* http_connection, uvpp::ws::Options options,
+                             Outcome* out) {
+  auto request = co_await http_connection->ReadRequest();
+  if (!request) {
+    out->error = request.error();
+    out->done.store(1);
+    co_return;
+  }
+  auto upgraded = co_await uvpp::ws::Accept(*http_connection, *request, options);
+  out->error = upgraded ? 0 : upgraded.error();
+  out->done.store(1);
+}
+
+Task<void> ReadThenFail(uvpp::ws::Connection* connection, Outcome* out) {
+  auto first = co_await connection->ReadMessage();
+  if (!first) {
+    out->error = first.error();
+    out->done.store(1);
+    co_return;
+  }
+  out->text = first->payload;
+  auto second = co_await connection->ReadMessage();
+  out->error = second ? 0 : second.error();
+  out->done.store(1);
+}
+
 Task<void> DialOnly(std::shared_ptr<Stream> stream, Outcome* out) {
   uvpp::ws::HandshakeOptions handshake;
   handshake.host = "example.com";
@@ -629,6 +662,127 @@ UVPP_TEST(ws, writing_after_close_is_refused) {
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return out.done.load() == 1; }, 5s));
   CHECK_EQ(out.error, static_cast<int>(UV_EPIPE));
 
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(ws, abnormal_transport_eof_reports_close_code_1006) {
+  LoopThread thread("uvpp.ws.1006");
+  CHECK_EQ(thread.Start(), 0);
+
+  auto stream = MockStream::Create(thread.loop());
+  auto connection = ServerConnection(stream, "");
+  stream->Close();
+
+  Outcome out;
+  UVPP_GO(thread.loop(), ReadOneMessage(connection.get(), &out));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return out.done.load() == 1; }, 5s));
+  CHECK_EQ(out.error, static_cast<int>(UV_EOF));
+  CHECK_EQ(connection->close_code(), static_cast<std::uint16_t>(1006));
+
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(ws, auto_fragmentation_splits_outgoing_messages) {
+  LoopThread thread("uvpp.ws.autofrag");
+  CHECK_EQ(thread.Start(), 0);
+
+  auto stream = MockStream::Create(thread.loop());
+  uvpp::ws::Options options;
+  options.send_fragment_bytes = 4;
+  auto connection = ServerConnection(stream, "", options);
+
+  Outcome out;
+  UVPP_GO(thread.loop(), WriteOne(connection.get(), Opcode::kText, "abcdefghij", &out));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return out.done.load() == 1; }, 5s));
+  CHECK_EQ(out.error, 0);
+  // 0x01 "abcd" | 0x00 "efgh" | 0x80 "ij": first frame carries the opcode,
+  // continuations carry 0x0 with FIN only on the last one.
+  const std::string expected = std::string("\x01\x04" "abcd", 6) + std::string("\x00\x04" "efgh", 6) +
+                               std::string("\x80\x02" "ij", 4);
+  CHECK_TRUE(stream->written() == expected);
+
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(ws, origin_policy_refuses_unlisted_origin_with_403) {
+  LoopThread thread("uvpp.ws.origin");
+  CHECK_EQ(thread.Start(), 0);
+
+  uvpp::ws::Options options;
+  options.allowed_origins.push_back("https://app.example");
+  auto stream = MockStream::Create(thread.loop());
+  stream->Feed(
+      "GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+      "Origin: https://evil.example\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+      "Sec-WebSocket-Version: 13\r\n\r\n");
+  auto http_connection = Connection::Create(std::static_pointer_cast<Stream>(stream));
+
+  Outcome out;
+  UVPP_GO(thread.loop(), AcceptWithOptions(http_connection.get(), options, &out));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return out.done.load() == 1; }, 5s));
+  CHECK_EQ(out.error, static_cast<int>(UV_EPERM));
+  CHECK_TRUE(stream->written().rfind("HTTP/1.1 403 Forbidden\r\n", 0) == 0);
+
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(ws, max_messages_closes_with_policy_violation_1008) {
+  LoopThread thread("uvpp.ws.maxmsg");
+  CHECK_EQ(thread.Start(), 0);
+
+  auto stream = MockStream::Create(thread.loop());
+  uvpp::ws::Options options;
+  options.max_messages = 1;
+  auto connection = ServerConnection(stream, Frame(Opcode::kText, "one") + Frame(Opcode::kText, "two"),
+                                     options);
+
+  Outcome out;
+  UVPP_GO(thread.loop(), ReadThenFail(connection.get(), &out));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return out.done.load() == 1; }, 5s));
+  CHECK_EQ(out.text, std::string("one"));
+  CHECK_EQ(out.error, static_cast<int>(UV_EPERM));
+  const std::string& written = stream->written();
+  CHECK_TRUE(written.size() >= 4);
+  CHECK_EQ(static_cast<unsigned char>(written[written.size() - 4]), 0x88);
+  CHECK_EQ(static_cast<unsigned char>(written[written.size() - 3]), 0x02);
+  CHECK_EQ(static_cast<unsigned char>(written[written.size() - 2]), 0x03);
+  CHECK_EQ(static_cast<unsigned char>(written[written.size() - 1]), 0xF0);  // 1008
+
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(ws, heartbeat_pings_and_times_out_without_pongs) {
+  LoopThread thread("uvpp.ws.heartbeat");
+  CHECK_EQ(thread.Start(), 0);
+
+  auto stream = MockStream::Create(thread.loop());
+  std::atomic<int> fired{0};
+  uvpp::ws::Options options;
+  options.heartbeat_interval = 25ms;
+  options.heartbeat_timeout = 80ms;
+  options.on_heartbeat_timeout = [&fired]() { fired.fetch_add(1); };
+  auto connection = ServerConnection(stream, "", options);
+
+  Outcome out;
+  UVPP_GO(thread.loop(), ReadOneMessage(connection.get(), &out));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return fired.load() == 1; }, 3s));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return out.done.load() == 1; }, 3s));
+  CHECK_EQ(out.error, static_cast<int>(UV_EOF));
+  const std::string& written = stream->written();
+  CHECK_TRUE(!written.empty());
+  CHECK_EQ(static_cast<unsigned char>(written[0]), 0x89);  // FIN + ping, unmasked
+  CHECK_EQ(static_cast<unsigned char>(written[written.size() - 4]), 0x88);
+  CHECK_EQ(static_cast<unsigned char>(written[written.size() - 2]), 0x03);
+  CHECK_EQ(static_cast<unsigned char>(written[written.size() - 1]), 0xE9);  // 1001
+  CHECK_FALSE(stream->IsOpen());
+
+  connection.reset();
+  stream.reset();
   thread.Stop();
   thread.Join();
 }

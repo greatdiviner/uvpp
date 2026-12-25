@@ -118,6 +118,42 @@ Task<void> Run(std::vector<std::string> args) {
   const std::string& max_head = ArgValue(args, "--max-head");
   if (!max_head.empty()) options.limits.max_head_bytes = std::stoull(max_head);
   if (HasArg(args, "--compress")) options.compression.enabled = true;
+  const std::string& max_conn_rate = ArgValue(args, "--max-new-connections");
+  if (!max_conn_rate.empty()) options.max_new_connections_per_second = std::stoull(max_conn_rate);
+  {
+    const std::string& origins = ArgValue(args, "--ws-origins");
+    if (!origins.empty()) {
+      std::size_t start = 0;
+      while (start <= origins.size()) {
+        const std::size_t comma = origins.find(',', start);
+        const std::string item = origins.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        if (!item.empty()) options.websocket_options.allowed_origins.push_back(item);
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+      }
+    }
+    const std::string& ws_max = ArgValue(args, "--ws-max-msg");
+    if (!ws_max.empty()) options.websocket_options.max_message_bytes = std::stoull(ws_max);
+    const std::string& ws_frag = ArgValue(args, "--ws-fragment");
+    if (!ws_frag.empty()) options.websocket_options.send_fragment_bytes = std::stoull(ws_frag);
+    const std::string& ws_msgs = ArgValue(args, "--ws-max-messages");
+    if (!ws_msgs.empty()) options.websocket_options.max_messages = std::stoull(ws_msgs);
+    const std::string& ws_life = ArgValue(args, "--ws-max-lifetime-ms");
+    if (!ws_life.empty()) options.websocket_options.max_lifetime = std::chrono::milliseconds(std::stoll(ws_life));
+    const std::string& hb_int = ArgValue(args, "--ws-heartbeat-interval-ms");
+    if (!hb_int.empty()) options.websocket_options.heartbeat_interval = std::chrono::milliseconds(std::stoll(hb_int));
+    const std::string& hb_to = ArgValue(args, "--ws-heartbeat-timeout-ms");
+    if (!hb_to.empty()) options.websocket_options.heartbeat_timeout = std::chrono::milliseconds(std::stoll(hb_to));
+    if (HasArg(args, "--ws-heartbeat-log")) {
+      options.websocket_options.on_heartbeat_timeout = []() {
+        std::fprintf(stderr, "WS_HEARTBEAT_TIMEOUT\n");
+        std::fflush(stderr);
+      };
+    }
+    if (HasArg(args, "--ws-log-close")) {
+      ::setenv("UVPP_AUDIT_WS_LOG_CLOSE", "1", 1);
+    }
+  }
 
 #if defined(UVPP_HAS_TLS)
   const std::string& cert_path = ArgValue(args, "--tls-cert");
@@ -326,11 +362,41 @@ Task<void> Run(std::vector<std::string> args) {
     (void)ctx;
     for (;;) {
       auto message = co_await socket->ReadMessage();
-      if (!message) co_return;
+      if (!message) {
+        if (std::getenv("UVPP_AUDIT_WS_LOG_CLOSE") != nullptr) {
+          std::fprintf(stderr, "WS_ECHO_END error=%d close_code=%u\n", message.error(),
+                       static_cast<unsigned>(socket->close_code()));
+          std::fflush(stderr);
+        }
+        co_return;
+      }
       if ((*message).opcode == uvpp::ws::Opcode::kClose) co_return;
       if (!(co_await socket->WriteMessage((*message).opcode, (*message).payload))) co_return;
     }
   };
+  // Two concurrent senders on one connection (W-33): every frame the client
+  // receives must be one whole message, never two payloads interleaved.
+  auto sender = [](std::shared_ptr<uvpp::ws::Connection> socket, char fill) -> Task<void> {
+    std::string payload(8192, fill);
+    for (int i = 0; i < 40; ++i) {
+      auto wrote = co_await socket->WriteMessage(uvpp::ws::Opcode::kBinary, payload);
+      if (!wrote) co_return;
+    }
+  };
+  auto multi = [sender](RequestContext& ctx,
+                        std::shared_ptr<uvpp::ws::Connection> socket) -> Task<void> {
+    (void)ctx;
+    uvpp::TaskGroup group(uvpp::Loop::Current());
+    group.Spawn(sender(socket, 'A'));
+    group.Spawn(sender(socket, 'B'));
+    auto waited = co_await group;
+    (void)waited;
+    for (;;) {
+      auto message = co_await socket->ReadMessage();
+      if (!message || (*message).opcode == uvpp::ws::Opcode::kClose) co_return;
+    }
+  };
+  server->OnWebSocket("/ws-multi", multi);
   server->OnWebSocket("/ws", echo);
   // Autobahn's fuzzing client connects to the base URL ("/") for /runCase.
   server->OnWebSocket("/", echo);

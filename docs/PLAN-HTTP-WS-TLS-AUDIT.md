@@ -208,3 +208,10 @@
 - 单测：新增 5 条，共 912 项 0 失败。
 - 至此 H 组与 X 组条目（P0 + P1）全部已执行并有证据；尚未执行的 P1 为 W / T / S / R / IOP 组。
 
+## 14. 阶段 3-B：W 组 P1 记录（v5.5.3，2026-12-26）
+
+- 新增审计驱动 `audit_ws_p1()`：W-10、W-11、W-12、W-17、W-18、W-19、W-20、W-21、W-22、W-23、W-26、W-27、W-28、W-29、W-31、W-32、W-33、W-34、W-35、W-36、W-37、W-38、W-39、W-40、W-41、W-42 共 26 项全部 PASS（逐条证据见报告）。
+- 库改动：`ws::Options` 增加 `send_fragment_bytes`、`heartbeat_interval/timeout/on_heartbeat_timeout`、`allowed_origins`、`max_messages`、`max_lifetime`；`ws::HandshakeOptions` 增加 `follow_redirects`/`max_redirects`；`WriteMessage` 自动分片、`write_mutex` 整条消息串行化、未收 close 帧断连报告 1006；`http::ServerOptions::max_new_connections_per_second` 限速；`src/web/ws_internal.h` 新增 `DialWithInfo` 支撑 3xx 跟随。
+- 核心修复：`CancelState::Cancel` 跨线程投递捕获 `shared_ptr<CancelState>`，消除 `CancelSource` 先于已投递回调释放的 double-free。
+- 单测：新增 5 条（异常 EOF 1006、自动分片、Origin 403、max_messages 1008、心跳超时），共 917 项 0 失败。
+- 至此 H / X / W 组条目（P0 + P1）全部已执行并有证据；尚未执行的 P1 为 T / S / R / IOP 组。

@@ -340,7 +340,7 @@
     "level": "P0",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=EA3tiRkBg+FgNbH6NvsxRi/IQ9E= expected=EA3tiRkBg+FgNbH6NvsxRi/IQ9E= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=0PKFAukTIHaPullD+AHCMbs0KjE= expected=0PKFAukTIHaPullD+AHCMbs0KjE= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -348,7 +348,7 @@
     "level": "P1",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=EA3tiRkBg+FgNbH6NvsxRi/IQ9E= expected=EA3tiRkBg+FgNbH6NvsxRi/IQ9E=",
+    "detail": "accept=0PKFAukTIHaPullD+AHCMbs0KjE= expected=0PKFAukTIHaPullD+AHCMbs0KjE=",
     "evidence": ""
   },
   {
@@ -524,7 +524,7 @@
     "level": "P1",
     "name": "idle 超时",
     "status": "PASS",
-    "detail": "closed=True elapsed=0.300s",
+    "detail": "closed=True elapsed=0.301s",
     "evidence": ""
   },
   {
@@ -540,7 +540,7 @@
     "level": "P0",
     "name": "写背压（1 KB/s 慢读 100 MB）",
     "status": "PASS",
-    "detail": "baseline_rss=1408KB peak_rss=1792KB growth=0.4MiB received=9347B elapsed=10.0s unsent=104848253B",
+    "detail": "baseline_rss=5632KB peak_rss=6016KB growth=0.4MiB received=9347B elapsed=10.0s unsent=104848253B",
     "evidence": ""
   },
   {
@@ -916,7 +916,7 @@
     "level": "INFO",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=fV/AZkxREiCcEZUj+MYzDwTj36Y= expected=fV/AZkxREiCcEZUj+MYzDwTj36Y= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=YmVvyHfXdbgDw5+YbZumjIJwoT8= expected=YmVvyHfXdbgDw5+YbZumjIJwoT8= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -924,7 +924,7 @@
     "level": "INFO",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=fV/AZkxREiCcEZUj+MYzDwTj36Y= expected=fV/AZkxREiCcEZUj+MYzDwTj36Y=",
+    "detail": "accept=YmVvyHfXdbgDw5+YbZumjIJwoT8= expected=YmVvyHfXdbgDw5+YbZumjIJwoT8=",
     "evidence": ""
   },
   {
@@ -1084,7 +1084,7 @@
     "level": "INFO",
     "name": "idle 超时",
     "status": "PASS",
-    "detail": "closed=True elapsed=0.302s",
+    "detail": "closed=True elapsed=0.301s",
     "evidence": ""
   },
   {
@@ -1468,7 +1468,7 @@
     "level": "INFO",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=Gi2PV1eONXdMqChPbKAMWmrzcY8= expected=Gi2PV1eONXdMqChPbKAMWmrzcY8= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=zmwFXISUWEazREXuA51+4dnTdag= expected=zmwFXISUWEazREXuA51+4dnTdag= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -1476,7 +1476,7 @@
     "level": "INFO",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=Gi2PV1eONXdMqChPbKAMWmrzcY8= expected=Gi2PV1eONXdMqChPbKAMWmrzcY8=",
+    "detail": "accept=zmwFXISUWEazREXuA51+4dnTdag= expected=zmwFXISUWEazREXuA51+4dnTdag=",
     "evidence": ""
   },
   {
@@ -1668,7 +1668,7 @@
     "level": "P0",
     "name": "close_notify 后 length-until-close",
     "status": "PASS",
-    "detail": "rc=0 status=200 body_len=4096 elapsed=0.07s close_notify_bytes=24 client_closed_after_ms=42 server_error=",
+    "detail": "rc=0 status=200 body_len=4096 elapsed=0.06s close_notify_bytes=24 client_closed_after_ms=41 server_error=",
     "evidence": ""
   },
   {
@@ -1676,7 +1676,7 @@
     "level": "INFO",
     "name": "S-05 负向对照（不发 alert 不关 TCP 必须挂起）",
     "status": "PASS",
-    "detail": "no_alert_no_fin rc=2 fields={'error': '-125'} elapsed=1.52s stalled=True",
+    "detail": "no_alert_no_fin rc=2 fields={'error': '-125'} elapsed=1.51s stalled=True",
     "evidence": ""
   },
   {
@@ -1796,7 +1796,7 @@
     "level": "P1",
     "name": "响应提前 FIN → 客户端明确错误不挂起",
     "status": "PASS",
-    "detail": "rc=2 elapsed=0.07s out='RESULT error=-71'",
+    "detail": "rc=2 elapsed=0.06s out='RESULT error=-71'",
     "evidence": ""
   },
   {
@@ -1864,11 +1864,219 @@
     "evidence": ""
   },
   {
+    "id": "W-10",
+    "level": "P1",
+    "name": "控制帧插在分片中间",
+    "status": "PASS",
+    "detail": "first_opcode=10 first_payload=b'mid' second_opcode=1 second_payload=b'hello'",
+    "evidence": ""
+  },
+  {
+    "id": "W-11",
+    "level": "P1",
+    "name": "控制帧长度超过 125 → 1002",
+    "status": "PASS",
+    "detail": "frame=(8, b'\\x03\\xea')",
+    "evidence": ""
+  },
+  {
+    "id": "W-12",
+    "level": "P1",
+    "name": "ping/pong 同 payload",
+    "status": "PASS",
+    "detail": "opcode=10 payload=b'abc123'",
+    "evidence": ""
+  },
+  {
+    "id": "W-17",
+    "level": "P1",
+    "name": "保留位非零且无扩展 → 1002",
+    "status": "PASS",
+    "detail": "results={1: (8, b'\\x03\\xea'), 2: (8, b'\\x03\\xea'), 4: (8, b'\\x03\\xea')}",
+    "evidence": ""
+  },
+  {
+    "id": "W-18",
+    "level": "P1",
+    "name": "保留 opcode → 1002",
+    "status": "PASS",
+    "detail": "results={'0x3': (8, b'\\x03\\xea'), '0x7': (8, b'\\x03\\xea'), '0xb': (8, b'\\x03\\xea'), '0xf': (8, b'\\x03\\xea')}",
+    "evidence": ""
+  },
+  {
+    "id": "W-20",
+    "level": "P1",
+    "name": "消息大小超限 → 1009",
+    "status": "PASS",
+    "detail": "frame=(8, b'\\x03\\xf1') limit=1024 sent=2048",
+    "evidence": ""
+  },
+  {
+    "id": "W-26",
+    "level": "P1",
+    "name": "握手带 body：排空丢弃后帧对齐",
+    "status": "PASS",
+    "detail": "status=101 echo=b'ok'",
+    "evidence": ""
+  },
+  {
+    "id": "W-27",
+    "level": "P1",
+    "name": "101 后不再按 HTTP 解析",
+    "status": "PASS",
+    "detail": "frame=(8, b'\\x03\\xea')",
+    "evidence": ""
+  },
+  {
+    "id": "W-28",
+    "level": "P1",
+    "name": "早期数据（握手与首帧同包）",
+    "status": "PASS",
+    "detail": "status=101 echo=b'early'",
+    "evidence": ""
+  },
+  {
+    "id": "W-29",
+    "level": "P1",
+    "name": "空 payload 帧正确处理",
+    "status": "PASS",
+    "detail": "frames=[(1, b''), (2, b''), (10, b'')]",
+    "evidence": ""
+  },
+  {
+    "id": "W-31",
+    "level": "P1",
+    "name": "掩码 key 全零正常处理",
+    "status": "PASS",
+    "detail": "echo=b'zero'",
+    "evidence": ""
+  },
+  {
+    "id": "W-32",
+    "level": "P1",
+    "name": "连续 ping 策略：逐条回 pong 不挂起",
+    "status": "PASS",
+    "detail": "pongs=[(10, b'p0'), (10, b'p1'), (10, b'p2')]",
+    "evidence": ""
+  },
+  {
+    "id": "W-23",
+    "level": "P1",
+    "name": "发送方按阈值自动分片，接收方重组",
+    "status": "PASS",
+    "detail": "frames=[(False, 2, 64, False), (False, 0, 64, False), (False, 0, 64, False), (True, 0, 8, False)] total=200",
+    "evidence": ""
+  },
+  {
+    "id": "W-22",
+    "level": "P1",
+    "name": "大消息 1 MiB / 16 MiB 二进制收发",
+    "status": "PASS",
+    "detail": "sizes={1048576: (1048576, True), 16777216: (16777216, True)}",
+    "evidence": ""
+  },
+  {
+    "id": "W-33",
+    "level": "P1",
+    "name": "并发发送消息不交错",
+    "status": "PASS",
+    "detail": "seen={'A': 40, 'B': 40} corrupted=0",
+    "evidence": ""
+  },
+  {
+    "id": "W-34",
+    "level": "P1",
+    "name": "慢消费背压（有水位，不无界缓存）",
+    "status": "PASS",
+    "detail": "rss_before_kb=5760 rss_after_kb=9004 delta_kb=3244 alive=True watermark_bytes=1048576",
+    "evidence": ""
+  },
+  {
+    "id": "W-38",
+    "level": "P1",
+    "name": "close 载荷边界（有 code 无 reason / 仅 1 字节）",
+    "status": "PASS",
+    "detail": "code_only=True one_byte_1002=True",
+    "evidence": ""
+  },
+  {
+    "id": "W-39",
+    "level": "P1",
+    "name": "close 后收到数据帧不派发",
+    "status": "PASS",
+    "detail": "close_seen=True text_dispatched=False",
+    "evidence": ""
+  },
+  {
+    "id": "W-36",
+    "level": "P1",
+    "name": "握手重定向：默认拒绝（EPROTO），配置后跟随，超限报错（ELOOP）",
+    "status": "PASS",
+    "detail": "default={'error': 'ws-dial--71'} rc=2 follow={'ws_sent': '1'} rc=0 loop={'error': 'ws-dial--40'} rc=2",
+    "evidence": ""
+  },
+  {
+    "id": "W-19",
+    "level": "P1",
+    "name": "无 close 帧断连 → 业务侧 1006",
+    "status": "PASS",
+    "detail": "echoed=True log_tail=['WS_ECHO_END error=-4095 close_code=1006']",
+    "evidence": ""
+  },
+  {
+    "id": "W-21",
+    "level": "P1",
+    "name": "心跳：ping 间隔、pong 超时断链并回调",
+    "status": "PASS",
+    "detail": "ping_seen=True close_code=1001 callback_logged=True",
+    "evidence": ""
+  },
+  {
+    "id": "W-35",
+    "level": "P1",
+    "name": "Origin 校验策略",
+    "status": "PASS",
+    "detail": "missing=403 evil=403 allowed=101",
+    "evidence": ""
+  },
+  {
+    "id": "W-40",
+    "level": "P1",
+    "name": "服务端主动关闭使用合法 close code",
+    "status": "PASS",
+    "detail": "echoed=True proactive_close_code=1008 legal=True",
+    "evidence": ""
+  },
+  {
+    "id": "W-41",
+    "level": "P1",
+    "name": "连接生命周期上限（消息数 / 存活时间可配）",
+    "status": "PASS",
+    "detail": "max_messages=2 third_close_code=1008; max_lifetime_ms=400 early_echo=True close_code=1001",
+    "evidence": ""
+  },
+  {
+    "id": "W-37",
+    "level": "P1",
+    "name": "握手洪水防护：未完成握手连接上限 + 接入速率限制",
+    "status": "PASS",
+    "detail": "cap=2 partial_handshakes_open=2 alive_after_status=200; rate_limit=3/s tried=20 closed_over_budget=17",
+    "evidence": ""
+  },
+  {
+    "id": "W-42",
+    "level": "P1",
+    "name": "WS over TLS 关闭顺序：close 帧 → close_notify → FIN",
+    "status": "PASS",
+    "detail": "status=101 close_frame_1000=True close_notify_clean_eof=True",
+    "evidence": ""
+  },
+  {
     "id": "IOP-01",
     "level": "P0",
     "name": "nginx 1.24+ 互操作",
     "status": "PASS",
-    "detail": "nginx version: nginx/1.26.2; get=200/1048576 range=206/100 keepalive={'r0': '200/1048576/new', 'r1': '200/1048576/reuse', 'r2': '200/1048576/reuse'} 304=304/0 etag=\"6b2ed4b1-100000\" proxy_range=206 body=100 cr=bytes 0-99/1048576 proxy_chunked=200 te=chunked expect100=interim100/final200 proxy_304=304 etag=\"11-c99dd888e3a59360\"",
+    "detail": "nginx version: nginx/1.26.2; get=200/1048576 range=206/100 keepalive={'r0': '200/1048576/new', 'r1': '200/1048576/reuse', 'r2': '200/1048576/reuse'} 304=304/0 etag=\"6b2eeff8-100000\" proxy_range=206 body=100 cr=bytes 0-99/1048576 proxy_chunked=200 te=chunked expect100=interim100/final200 proxy_304=304 etag=\"11-c99dd888e3a59360\"",
     "evidence": ""
   },
   {

@@ -132,7 +132,27 @@ uvpp::Task<int> Run(std::vector<std::string> args, bool* ok, std::string* output
   }
 
   if (HasArg(args, "--ws-send")) {
-    auto ws_created = uvpp::ws::Client::Create(loop);
+    uvpp::ws::ClientOptions ws_options;
+    if (HasArg(args, "--ws-follow-redirects")) ws_options.handshake.follow_redirects = true;
+    const std::string ws_max_redirects = ArgValue(args, "--ws-max-redirects");
+    if (!ws_max_redirects.empty()) ws_options.handshake.max_redirects = std::stoull(ws_max_redirects);
+#if defined(UVPP_HAS_TLS)
+    if (HasArg(args, "--insecure")) {
+      uvpp::TlsOptions tls_options;
+      tls_options.role = uvpp::TlsRole::kClient;
+      tls_options.verify_peer = false;
+      tls_options.alpn_protocols = {"http/1.1"};
+      int tls_error = 0;
+      auto tls = uvpp::TlsContext::Create(tls_options, &tls_error);
+      if (!tls) {
+        *ok = false;
+        *output = "RESULT error=tls-context-" + std::to_string(tls_error) + "\n";
+        co_return 1;
+      }
+      ws_options.tls_context = std::move(tls);
+    }
+#endif
+    auto ws_created = uvpp::ws::Client::Create(loop, std::move(ws_options));
     if (!ws_created) {
       *ok = false;
       *output = "RESULT error=ws-client-" + std::to_string(ws_created.error()) + "\n";

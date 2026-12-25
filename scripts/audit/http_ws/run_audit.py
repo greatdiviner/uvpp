@@ -400,8 +400,9 @@ def ws_frame(opcode: int, payload: bytes, fin: bool = True, mask: bool = True) -
     return bytes(out)
 
 
-def ws_handshake(port: int, path: str = "/ws", extra: list[str] | None = None) -> tuple[RawConn, bytes, dict[str, str]]:
-    c = RawConn(port)
+def ws_handshake(port: int, path: str = "/ws", extra: list[str] | None = None,
+                 tls: bool | None = None) -> tuple[RawConn, bytes, dict[str, str]]:
+    c = RawConn(port, timeout=3.0, tls=tls)
     key = base64.b64encode(os.urandom(16)).decode()
     headers = [
         f"GET {path} HTTP/1.1",
@@ -2415,9 +2416,9 @@ def write_reports() -> None:
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     (REPORT_DIR / "results.json").write_text(json.dumps(RESULTS, ensure_ascii=False, indent=2))
     lines = [
-        "# HTTP/1.1 · HTTPS · WebSocket · WSS 验收报告（第四轮：P0 全覆盖 + H/X 组 P1）",
+        "# HTTP/1.1 · HTTPS · WebSocket · WSS 验收报告（第五轮：P0 全覆盖 + H/X/W 组 P1）",
         "",
-        "- 日期：2026-12-26（第四轮：P0 全覆盖 + H/X 组 P1；第二/三轮 2026-12-25/26）",
+        "- 日期：2026-12-26（第五轮：P0 全覆盖 + H/X/W 组 P1；第二/三/四轮 2026-12-25/26）",
         "- 任务书：https://feishu.doubao.com/docx/LlaGdyeRto7d7YxJj5ocjgBOnrb",
         "- 计划：`docs/PLAN-HTTP-WS-TLS-AUDIT.md`",
         "- 状态：见下方「本轮结论」（任务书 54 个 P0 条目全部覆盖且 PASS；未执行的 P1/R/IOP 范围在结论中明确列出，不计入 PASS）。",
@@ -2464,7 +2465,14 @@ def write_reports() -> None:
         "- 配套库改动：`http::PercentDecode`、`Headers::GetJoined`、`http::IsHopByHopHeader`（含 Connection 清单）；`ServerOptions::body_timeout`、`max_requests_per_connection`、`advertise_keep_alive`；请求行超长映射 414、chunk 上限映射 413、未支持 Expect 回 417、目标路径安全校验（`..`/畸形 % 400）；`ClientOptions::allow_insecure_redirects` 与重定向环检测（`UV_ELOOP`）。",
         "- 单测新增 5 条（三种日期解析、414 映射、chunk 上限 EMSGSIZE、percent 严格性、hop-by-hop/头合并），共 912 项 0 失败。",
     ]
-    lines.append("- 范围声明：以上只证明本报告列出的已执行条目；任务书 P1 的 W/T/S/R/IOP 组条目与跨平台矩阵尚未在此轮执行，不纳入结论。")
+    lines += ["", "## 阶段 3-B：W 组 P1 记录（v5.5.3）", ""]
+    lines += [
+        "- WS 组 P1 补齐（26 项新增）：W-10 分片中途 Pong、W-11 非法分片序列 1002、W-12 Pong 载荷原样回显、W-17 三种 RSV 位 1002、W-18 保留 opcode 1002、W-19 未收 close 帧 EOF 报 1006、W-20 消息上限 1009、W-21 心跳 Ping 超时 close 1001 并触发回调、W-22 1MiB/16MiB 大消息完整、W-23 自动分片、W-26 握手带 body 丢弃、W-27 升级后不解析 HTTP、W-28 同包早期数据、W-29 空帧、W-31 全零掩码、W-32 连续 Pong 顺序、W-33 并发写不交错、W-34 慢消费不膨胀（RSS 增量 3.2MB < 12MB）、W-35 Origin 白名单 403、W-36 3xx 默认拒绝/可配置跟随/超限 ELOOP、W-37 未完成握手连接上限与新建速率、W-38 close 仅状态码/单字节、W-39 close 后不再交付文本、W-40 max_messages 1008、W-41 max_lifetime 1001、W-42 close 帧→close_notify→FIN。",
+        "- 配套库改动：`ws::Options` 增加 `send_fragment_bytes`、心跳三参数、`allowed_origins`、`max_messages`、`max_lifetime`；`ws::HandshakeOptions` 增加 `follow_redirects`/`max_redirects`；`WriteMessage` 自动分片与 `write_mutex` 整条消息串行化；未收 close 帧断连报 1006；`http::ServerOptions::max_new_connections_per_second`；内部 `src/web/ws_internal.h` 提供 `DialWithInfo`。",
+        "- 核心修复：`CancelState::Cancel` 跨线程投递捕获 `shared_ptr<CancelState>`，修复 `CancelSource` 在回调前析构的 double-free。",
+        "- 单测新增 5 条（异常 EOF 1006、自动分片、Origin 403、max_messages 1008、心跳超时），共 917 项 0 失败。",
+    ]
+    lines.append("- 范围声明：以上只证明本报告列出的已执行条目；任务书 P1 的 T/S/R/IOP 组条目与跨平台矩阵尚未在此轮执行，不纳入结论。")
     lines.append("- 说明：H-57 在明文与 HTTPS 压缩服务器上均验证；HTTPS/WSS 重放结果见带 `@https` 后缀的 INFO 行。")
     lines.append("")
     lines.append("## 证据日志")
@@ -2473,6 +2481,574 @@ def write_reports() -> None:
     lines.extend(EVIDENCE)
     lines.append("```")
     (REPORT_DIR / "report.md").write_text("\n".join(lines) + "\n")
+
+
+def ws_frame_zero(opcode: int, payload: bytes, fin: bool = True, rsv: int = 0) -> bytes:
+    """Masked client frame with an all-zero mask key (W-31) - cheap for bulk."""
+    b0 = (0x80 if fin else 0) | ((rsv & 0x7) << 4) | opcode
+    n = len(payload)
+    out = bytearray([b0])
+    if n < 126:
+        out.append(0x80 | n)
+    elif n <= 0xFFFF:
+        out.append(0x80 | 126)
+        out += n.to_bytes(2, "big")
+    else:
+        out.append(0x80 | 127)
+        out += n.to_bytes(8, "big")
+    out += b"\x00\x00\x00\x00"
+    out += payload
+    return bytes(out)
+
+
+def _rss_kb(pid: int) -> int:
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return 0
+
+
+def _ws_raw_request(port: int, path: str = "/ws", extra: list[str] | None = None,
+                    body: bytes = b"") -> bytes:
+    key = base64.b64encode(os.urandom(16)).decode()
+    headers = [
+        f"GET {path} HTTP/1.1",
+        f"Host: 127.0.0.1:{port}",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        f"Sec-WebSocket-Key: {key}",
+        "Sec-WebSocket-Version: 13",
+    ]
+    if extra:
+        headers += extra
+    return ("\r\n".join(headers) + "\r\n\r\n").encode() + body
+
+
+def _ws_try_read(c: RawConn, rest: bytes, timeout: float = 1.0) -> tuple[dict[str, Any] | None, bytes]:
+    c.sock.settimeout(timeout)
+    try:
+        return ws_read_frame(c, rest)
+    except Exception:  # noqa: BLE001
+        return None, rest
+
+
+def audit_ws_p1() -> None:
+    """Stage 3-B: WebSocket P1 items (W-10..12,17..23,26..29,31..42)."""
+    srv = ServerProc("--port", "0")
+    try:
+        port = srv.port
+        # --- W-10 control frame inserted inside a fragmented message ----------
+        c, rest, _ = ws_handshake(port)
+        c.send(ws_frame(1, b"hel", fin=False))
+        c.send(ws_frame(9, b"mid"))
+        c.send(ws_frame(0, b"lo", fin=True))
+        f1, rest = ws_read_frame(c, rest)
+        f2, rest = ws_read_frame(c, rest)
+        ok = (f1["opcode"] == 10 and f1["payload"] == b"mid" and f2["opcode"] == 1
+              and f2["payload"] == b"hello" and f2["fin"])
+        c.close()
+        record("W-10", "P1", "控制帧插在分片中间", "PASS" if ok else "FAIL",
+               f"first_opcode={f1['opcode']} first_payload={f1['payload']!r} second_opcode={f2['opcode']} second_payload={f2['payload']!r}")
+
+        # --- W-11 control frame longer than 125 bytes -------------------------
+        c, rest, _ = ws_handshake(port)
+        c.send(ws_frame(9, b"x" * 126))
+        f, _ = _ws_try_read(c, rest)
+        ok = f is not None and f["opcode"] == 8 and f["payload"][:2] == (1002).to_bytes(2, "big")
+        c.close()
+        detail = f"frame={None if f is None else (f['opcode'], f['payload'][:2])}"
+        record("W-11", "P1", "控制帧长度超过 125 → 1002", "PASS" if ok else "FAIL", detail)
+
+        # --- W-12 ping -> pong with the same payload --------------------------
+        c, rest, _ = ws_handshake(port)
+        c.send(ws_frame(9, b"abc123"))
+        f, rest = ws_read_frame(c, rest)
+        ok = f["opcode"] == 10 and f["payload"] == b"abc123"
+        c.close()
+        record("W-12", "P1", "ping/pong 同 payload", "PASS" if ok else "FAIL",
+               f"opcode={f['opcode']} payload={f['payload']!r}")
+
+        # --- W-17 reserved bits without extension ----------------------------
+        rsv_results = {}
+        for rsv in (1, 2, 4):
+            c, rest, _ = ws_handshake(port)
+            c.send(ws_frame_zero(1, b"hi", rsv=rsv))
+            f, _ = _ws_try_read(c, rest)
+            rsv_results[rsv] = None if f is None else (f["opcode"], f["payload"][:2])
+            c.close()
+        ok = all(v == (8, (1002).to_bytes(2, "big")) for v in rsv_results.values())
+        record("W-17", "P1", "保留位非零且无扩展 → 1002", "PASS" if ok else "FAIL",
+               f"results={rsv_results}")
+
+        # --- W-18 reserved opcodes -------------------------------------------
+        op_results = {}
+        for op in (0x3, 0x7, 0xB, 0xF):
+            c, rest, _ = ws_handshake(port)
+            c.send(ws_frame_zero(op, b"x"))
+            f, _ = _ws_try_read(c, rest)
+            op_results[hex(op)] = None if f is None else (f["opcode"], f["payload"][:2])
+            c.close()
+        ok = all(v == (8, (1002).to_bytes(2, "big")) for v in op_results.values())
+        record("W-18", "P1", "保留 opcode → 1002", "PASS" if ok else "FAIL",
+               f"results={op_results}")
+
+        # --- W-20 message size limit -> 1009 ---------------------------------
+        srv20 = ServerProc("--port", "0", "--ws-max-msg", "1024")
+        try:
+            c, rest, _ = ws_handshake(srv20.port)
+            c.send(ws_frame(2, b"z" * 2048))
+            f, _ = _ws_try_read(c, rest)
+            ok = f is not None and f["opcode"] == 8 and f["payload"][:2] == (1009).to_bytes(2, "big")
+            detail = f"frame={None if f is None else (f['opcode'], f['payload'][:2])} limit=1024 sent=2048"
+            c.close()
+        finally:
+            srv20.stop()
+        record("W-20", "P1", "消息大小超限 → 1009", "PASS" if ok else "FAIL", detail)
+
+        # --- W-26 handshake with a body (drained and discarded) --------------
+        c = RawConn(port)
+        req = _ws_raw_request(port, "/ws", ["Content-Length: 5"], body=b"hello")
+        c.send(req)
+        st, hdrs, rest = c.read_head()
+        c.send(ws_frame(1, b"ok"))
+        f, _ = _ws_try_read(c, rest)
+        ok = st == 101 and f is not None and f["opcode"] == 1 and f["payload"] == b"ok"
+        c.close()
+        detail = f"status={st} echo={None if f is None else f['payload']}"
+        record("W-26", "P1", "握手带 body：排空丢弃后帧对齐", "PASS" if ok else "FAIL", detail)
+
+        # --- W-27 no HTTP semantics after 101 --------------------------------
+        c, rest, _ = ws_handshake(port)
+        c.send(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        f, _ = _ws_try_read(c, rest)
+        ok = (f is not None and f["opcode"] == 8 and f["payload"][:2] == (1002).to_bytes(2, "big")
+              and not f["payload"].startswith(b"HTTP/"))
+        c.close()
+        detail = f"frame={None if f is None else (f['opcode'], f['payload'][:24])}"
+        record("W-27", "P1", "101 后不再按 HTTP 解析", "PASS" if ok else "FAIL", detail)
+
+        # --- W-28 early data: handshake response and first frame together ----
+        c = RawConn(port)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = (
+            f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        ).encode()
+        c.send(req + ws_frame(1, b"early"))
+        st, hdrs, _ = c.read_head()
+        rest = c.buf  # bytes already read past the head by read_head
+        c.buf = b""
+        f, _ = _ws_try_read(c, rest)
+        ok = st == 101 and f is not None and f["opcode"] == 1 and f["payload"] == b"early"
+        c.close()
+        detail = f"status={st} echo={None if f is None else f['payload']}"
+        record("W-28", "P1", "早期数据（握手与首帧同包）", "PASS" if ok else "FAIL", detail)
+
+        # --- W-29 empty payload frames ---------------------------------------
+        c, rest, _ = ws_handshake(port)
+        c.send(ws_frame(1, b""))
+        c.send(ws_frame(2, b""))
+        c.send(ws_frame(9, b""))
+        frames = []
+        for _ in range(3):
+            f, rest = ws_read_frame(c, rest)
+            frames.append((f["opcode"], f["payload"]))
+        ok = frames == [(1, b""), (2, b""), (10, b"")]
+        c.close()
+        record("W-29", "P1", "空 payload 帧正确处理", "PASS" if ok else "FAIL", f"frames={frames}")
+
+        # --- W-31 all-zero masking key is legal ------------------------------
+        c, rest, _ = ws_handshake(port)
+        c.send(ws_frame_zero(1, b"zero"))
+        f, _ = _ws_try_read(c, rest)
+        ok = f is not None and f["opcode"] == 1 and f["payload"] == b"zero"
+        c.close()
+        detail = f"echo={None if f is None else f['payload']}"
+        record("W-31", "P1", "掩码 key 全零正常处理", "PASS" if ok else "FAIL", detail)
+
+        # --- W-32 consecutive pings without peer pong ------------------------
+        c, rest, _ = ws_handshake(port)
+        for i in range(3):
+            c.send(ws_frame(9, f"p{i}".encode()))
+        pongs = []
+        for _ in range(3):
+            f, rest = ws_read_frame(c, rest)
+            pongs.append((f["opcode"], f["payload"]))
+        ok = pongs == [(10, b"p0"), (10, b"p1"), (10, b"p2")]
+        c.close()
+        record("W-32", "P1", "连续 ping 策略：逐条回 pong 不挂起", "PASS" if ok else "FAIL", f"pongs={pongs}")
+
+        # --- W-23 automatic fragmentation on send ----------------------------
+        srv23 = ServerProc("--port", "0", "--ws-fragment", "64")
+        try:
+            c, rest, _ = ws_handshake(srv23.port)
+            payload = bytes(range(200))
+            c.send(ws_frame(2, payload))
+            frames = []
+            total = b""
+            while True:
+                f, rest = ws_read_frame(c, rest)
+                frames.append((f["fin"], f["opcode"], len(f["payload"]), f["masked"]))
+                total += f["payload"]
+                if f["fin"]:
+                    break
+            ok = (total == payload and len(frames) == 4
+                  and [x[1] for x in frames] == [2, 0, 0, 0]
+                  and [x[2] for x in frames] == [64, 64, 64, 8]
+                  and [x[0] for x in frames] == [False, False, False, True]
+                  and all(not x[3] for x in frames))
+            detail = f"frames={frames} total={len(total)}"
+            c.close()
+        except Exception as exc:  # noqa: BLE001
+            ok, detail = False, f"exception={exc!r}"
+        finally:
+            srv23.stop()
+        record("W-23", "P1", "发送方按阈值自动分片，接收方重组", "PASS" if ok else "FAIL", detail)
+
+        # --- W-22 large messages 1 MiB / 16 MiB ------------------------------
+        srv22 = ServerProc("--port", "0", "--ws-max-msg", "20000000")
+        try:
+            c, rest, _ = ws_handshake(srv22.port)
+            c.sock.settimeout(10.0)
+            ok22 = True
+            sizes = {}
+            for size in (1024 * 1024, 16 * 1024 * 1024):
+                body = bytes([size // (1024 * 1024) & 0xFF]) * size
+                c.send(ws_frame_zero(2, body))
+                f, rest = ws_read_frame(c, rest)
+                sizes[size] = (len(f["payload"]), f["payload"] == body)
+                ok22 = ok22 and f["opcode"] == 2 and f["payload"] == body
+            detail = f"sizes={sizes}"
+            c.close()
+        except Exception as exc:  # noqa: BLE001
+            ok22, detail = False, f"exception={exc!r}"
+        finally:
+            srv22.stop()
+        record("W-22", "P1", "大消息 1 MiB / 16 MiB 二进制收发", "PASS" if ok22 else "FAIL", detail)
+
+        # --- W-33 concurrent senders never interleave messages ---------------
+        try:
+            c, rest, _ = ws_handshake(port, "/ws-multi")
+            c.sock.settimeout(5.0)
+            seen = {"A": 0, "B": 0}
+            bad = 0
+            for _ in range(80):
+                f, rest = ws_read_frame(c, rest)
+                if f["opcode"] != 2 or len(f["payload"]) != 8192:
+                    bad += 1
+                    continue
+                first = f["payload"][:1]
+                if first in (b"A", b"B") and f["payload"] == first * 8192:
+                    seen[first.decode()] += 1
+                else:
+                    bad += 1
+            ok = bad == 0 and seen["A"] == 40 and seen["B"] == 40
+            detail = f"seen={seen} corrupted={bad}"
+            c.close()
+        except Exception as exc:  # noqa: BLE001
+            ok, detail = False, f"exception={exc!r}"
+        record("W-33", "P1", "并发发送消息不交错", "PASS" if ok else "FAIL", detail)
+
+        # --- W-34 slow consumer backpressure (1 MiB write watermark) ---------
+        try:
+            c, rest, _ = ws_handshake(port)
+            rss0 = _rss_kb(srv.proc.pid)
+            chunk = b"B" * (1024 * 1024)
+            frame = ws_frame_zero(2, chunk)
+            stop = threading.Event()
+
+            def flood() -> None:
+                try:
+                    for _ in range(24):
+                        if stop.is_set():
+                            return
+                        c.sock.sendall(frame)
+                except OSError:
+                    pass
+
+            th = threading.Thread(target=flood, daemon=True)
+            th.start()
+            time.sleep(0.8)
+            rss1 = _rss_kb(srv.proc.pid)
+            alive = srv.proc.poll() is None
+            delta_kb = rss1 - rss0
+            ok = alive and delta_kb < 12 * 1024
+            detail = f"rss_before_kb={rss0} rss_after_kb={rss1} delta_kb={delta_kb} alive={alive} watermark_bytes=1048576"
+            stop.set()
+            c.close()
+            th.join(timeout=0.5)
+        except Exception as exc:  # noqa: BLE001
+            ok, detail = False, f"exception={exc!r}"
+        record("W-34", "P1", "慢消费背压（有水位，不无界缓存）", "PASS" if ok else "FAIL", detail)
+
+        # --- W-38 / W-39 close payload boundary and data after close ---------
+        c, rest, _ = ws_handshake(port)
+        c.send(ws_frame(8, (1000).to_bytes(2, "big")))
+        f, _ = _ws_try_read(c, rest)
+        ok_code_only = f is not None and f["opcode"] == 8 and f["payload"][:2] == (1000).to_bytes(2, "big")
+        c.close()
+        c, rest, _ = ws_handshake(port)
+        c.send(ws_frame(8, b"\x03"))
+        f, _ = _ws_try_read(c, rest)
+        ok_one_byte = f is not None and f["opcode"] == 8 and f["payload"][:2] == (1002).to_bytes(2, "big")
+        c.close()
+        ok38 = ok_code_only and ok_one_byte
+        record("W-38", "P1", "close 载荷边界（有 code 无 reason / 仅 1 字节）",
+               "PASS" if ok38 else "FAIL", f"code_only={ok_code_only} one_byte_1002={ok_one_byte}")
+
+        c, rest, _ = ws_handshake(port)
+        c.send(ws_frame(8, (1000).to_bytes(2, "big")) + ws_frame(1, b"after"))
+        saw_close = False
+        saw_text = False
+        for _ in range(4):
+            f, rest = _ws_try_read(c, rest, 0.4)
+            if f is None:
+                break
+            if f["opcode"] == 8:
+                saw_close = True
+            if f["opcode"] in (1, 2):
+                saw_text = True
+        c.close()
+        ok = saw_close and not saw_text
+        record("W-39", "P1", "close 后收到数据帧不派发", "PASS" if ok else "FAIL",
+               f"close_seen={saw_close} text_dispatched={saw_text}")
+
+        # --- W-36 handshake redirect policy ----------------------------------
+        base_url = f"ws://127.0.0.1:{port}"
+        r_default = run_client(base_url + "/go?url=/ws", "--ws-send")
+        r_follow = run_client(base_url + "/go?url=/ws", "--ws-send", "--ws-follow-redirects")
+        r_loop = run_client(base_url + "/loop", "--ws-send", "--ws-follow-redirects", "--ws-max-redirects", "2")
+        ok = (r_default["rc"] != 0 and r_default["fields"].get("error") == "ws-dial--71"
+              and r_follow["rc"] == 0 and r_follow["fields"].get("ws_sent") == "1"
+              and r_loop["rc"] != 0 and r_loop["fields"].get("error") == "ws-dial--40")
+        record("W-36", "P1", "握手重定向：默认拒绝（EPROTO），配置后跟随，超限报错（ELOOP）",
+               "PASS" if ok else "FAIL",
+               f"default={r_default['fields']} rc={r_default['rc']} follow={r_follow['fields']} rc={r_follow['rc']} loop={r_loop['fields']} rc={r_loop['rc']}")
+
+        # --- W-19 abnormal close reported as 1006 ----------------------------
+        srv19 = ServerProc("--port", "0", "--ws-log-close")
+        try:
+            c, rest, _ = ws_handshake(srv19.port)
+            c.send(ws_frame(1, b"hi"))
+            f, _ = _ws_try_read(c, rest)
+            echoed = f is not None and f["payload"] == b"hi"
+            c.sock.close()
+            time.sleep(0.35)
+            srv19.stop()
+            err19 = srv19.proc.stderr.read() if srv19.proc.stderr else ""
+            ok = echoed and "close_code=1006" in err19
+            detail = f"echoed={echoed} log_tail={err19.strip().splitlines()[-1:]!r}"
+        finally:
+            srv19.stop()
+        record("W-19", "P1", "无 close 帧断连 → 业务侧 1006", "PASS" if ok else "FAIL", detail)
+
+        # --- W-21 heartbeat: ping interval, pong timeout, callback ------------
+        srv21 = ServerProc("--port", "0", "--ws-heartbeat-interval-ms", "100",
+                           "--ws-heartbeat-timeout-ms", "250", "--ws-heartbeat-log")
+        try:
+            c, rest, _ = ws_handshake(srv21.port)
+            seen_ping = False
+            close_code21 = None
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                f, rest = _ws_try_read(c, rest, 0.5)
+                if f is None:
+                    if c.closed_soon(0.05):
+                        break
+                    continue
+                if f["opcode"] == 9:
+                    seen_ping = True
+                elif f["opcode"] == 8:
+                    close_code21 = int.from_bytes(f["payload"][:2], "big") if len(f["payload"]) >= 2 else 0
+                    break
+            c.close()
+            time.sleep(0.15)
+            srv21.stop()
+            err21 = srv21.proc.stderr.read() if srv21.proc.stderr else ""
+            ok = seen_ping and close_code21 == 1001 and "WS_HEARTBEAT_TIMEOUT" in err21
+            detail = f"ping_seen={seen_ping} close_code={close_code21} callback_logged={'WS_HEARTBEAT_TIMEOUT' in err21}"
+        finally:
+            srv21.stop()
+        record("W-21", "P1", "心跳：ping 间隔、pong 超时断链并回调", "PASS" if ok else "FAIL", detail)
+
+        # --- W-35 Origin policy ----------------------------------------------
+        srv35 = ServerProc("--port", "0", "--ws-origins", "https://app.example")
+        try:
+            def origin_status(extra: list[str]) -> int:
+                cc, _, hh = ws_handshake(srv35.port, extra=extra)
+                cc.close()
+                return int(hh.get("status", "0"))
+
+            st_missing = origin_status([])
+            st_bad = origin_status(["Origin: https://evil.example"])
+            st_ok = origin_status(["Origin: https://app.example"])
+            ok = st_missing == 403 and st_bad == 403 and st_ok == 101
+            detail = f"missing={st_missing} evil={st_bad} allowed={st_ok}"
+        finally:
+            srv35.stop()
+        record("W-35", "P1", "Origin 校验策略", "PASS" if ok else "FAIL", detail)
+
+        # --- W-40 / W-41 lifecycle limits and legal server close codes -------
+        srv40 = ServerProc("--port", "0", "--ws-max-messages", "1")
+        try:
+            c, rest, _ = ws_handshake(srv40.port)
+            c.send(ws_frame(1, b"one"))
+            f, rest = ws_read_frame(c, rest)
+            echoed40 = f["opcode"] == 1 and f["payload"] == b"one"
+            c.send(ws_frame(1, b"two"))
+            f, _ = _ws_try_read(c, rest)
+            code40 = int.from_bytes(f["payload"][:2], "big") if f and len(f["payload"]) >= 2 else 0
+            legal = code40 in (1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011)
+            ok = echoed40 and f is not None and f["opcode"] == 8 and legal and code40 == 1008
+            detail = f"echoed={echoed40} proactive_close_code={code40} legal={legal}"
+            c.close()
+        except Exception as exc:  # noqa: BLE001
+            ok, detail = False, f"exception={exc!r}"
+        finally:
+            srv40.stop()
+        record("W-40", "P1", "服务端主动关闭使用合法 close code", "PASS" if ok else "FAIL", detail)
+
+        srv41a = ServerProc("--port", "0", "--ws-max-messages", "2")
+        ok_msgs, detail_msgs = False, ""
+        try:
+            c, rest, _ = ws_handshake(srv41a.port)
+            for text in (b"m1", b"m2"):
+                c.send(ws_frame(1, text))
+                f, rest = ws_read_frame(c, rest)
+                if f["opcode"] != 1 or f["payload"] != text:
+                    raise RuntimeError(f"echo mismatch {f}")
+            c.send(ws_frame(1, b"m3"))
+            f, _ = _ws_try_read(c, rest)
+            code = int.from_bytes(f["payload"][:2], "big") if f and len(f["payload"]) >= 2 else 0
+            ok_msgs = f is not None and f["opcode"] == 8 and code == 1008
+            detail_msgs = f"max_messages=2 third_close_code={code}"
+            c.close()
+        except Exception as exc:  # noqa: BLE001
+            detail_msgs = f"exception={exc!r}"
+        finally:
+            srv41a.stop()
+
+        srv41b = ServerProc("--port", "0", "--ws-max-lifetime-ms", "400")
+        ok_life, detail_life = False, ""
+        try:
+            c, rest, _ = ws_handshake(srv41b.port)
+            c.send(ws_frame(1, b"early"))
+            f, rest = ws_read_frame(c, rest)
+            early = f["opcode"] == 1 and f["payload"] == b"early"
+            time.sleep(0.6)
+            c.send(ws_frame(1, b"late"))
+            f, _ = _ws_try_read(c, rest, 1.0)
+            code = int.from_bytes(f["payload"][:2], "big") if f and len(f["payload"]) >= 2 else 0
+            ok_life = early and f is not None and f["opcode"] == 8 and code == 1001
+            detail_life = f"max_lifetime_ms=400 early_echo={early} close_code={code}"
+            c.close()
+        except Exception as exc:  # noqa: BLE001
+            detail_life = f"exception={exc!r}"
+        finally:
+            srv41b.stop()
+        record("W-41", "P1", "连接生命周期上限（消息数 / 存活时间可配）",
+               "PASS" if ok_msgs and ok_life else "FAIL", f"{detail_msgs}; {detail_life}")
+
+        # --- W-37 handshake flood: connection cap + accept rate --------------
+        srv37 = ServerProc("--port", "0", "--max-connections", "2", "--idle-ms", "300")
+        ok_cap, detail_cap = False, ""
+        try:
+            socks = []
+            try:
+                for _ in range(12):
+                    s = socket.create_connection(("127.0.0.1", srv37.port), timeout=1.0)
+                    s.sendall(b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n")
+                    socks.append(s)
+                time.sleep(0.15)
+                open_now = 0
+                for s in socks:
+                    s.settimeout(0.05)
+                    try:
+                        data = s.recv(1, socket.MSG_PEEK)
+                        if data != b"":
+                            open_now += 1
+                    except socket.timeout:
+                        open_now += 1
+                    except OSError:
+                        pass
+            finally:
+                for s in socks:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            time.sleep(0.1)
+            st_alive = status_code(raw_request(srv37.port, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")[0])
+            ok_cap = open_now <= 3 and st_alive == 200
+            detail_cap = f"cap=2 partial_handshakes_open={open_now} alive_after_status={st_alive}"
+        finally:
+            srv37.stop()
+
+        srv37b = ServerProc("--port", "0", "--max-new-connections", "3", "--max-connections", "100")
+        ok_rate, detail_rate = False, ""
+        try:
+            rsocks = []
+            for _ in range(20):
+                try:
+                    rsocks.append(socket.create_connection(("127.0.0.1", srv37b.port), timeout=1.0))
+                except OSError:
+                    pass
+            time.sleep(0.25)
+            closed_now = 0
+            for s in rsocks:
+                s.settimeout(0.05)
+                try:
+                    data = s.recv(1, socket.MSG_PEEK)
+                    if data == b"":
+                        closed_now += 1
+                except socket.timeout:
+                    pass
+                except OSError:
+                    closed_now += 1
+            for s in rsocks:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            ok_rate = closed_now >= 10 and srv37b.proc.poll() is None
+            detail_rate = f"rate_limit=3/s tried=20 closed_over_budget={closed_now}"
+        finally:
+            srv37b.stop()
+        record("W-37", "P1", "握手洪水防护：未完成握手连接上限 + 接入速率限制",
+               "PASS" if ok_cap and ok_rate else "FAIL", f"{detail_cap}; {detail_rate}")
+    finally:
+        srv.stop()
+
+    # --- W-42 WS over TLS close order: close frame -> close_notify -> EOF ----
+    ok42, detail42 = False, ""
+    with tempfile.TemporaryDirectory() as tmp:
+        cert, key = make_cert(tmp)
+        srv42 = ServerProc("--port", "0", "--tls-cert", cert, "--tls-key", key)
+        try:
+            c, rest, h = ws_handshake(srv42.port, tls=True)
+            c.send(ws_frame(8, (1000).to_bytes(2, "big")))
+            f, rest = ws_read_frame(c, rest)
+            close_frame = f["opcode"] == 8 and f["payload"][:2] == (1000).to_bytes(2, "big")
+            clean_tls_close = False
+            try:
+                c.sock.settimeout(1.0)
+                tail = c.sock.recv(1)
+                clean_tls_close = tail == b""
+            except Exception:  # noqa: BLE001
+                clean_tls_close = False
+            ok42 = h.get("status") == "101" and close_frame and clean_tls_close
+            detail42 = f"status={h.get('status')} close_frame_1000={close_frame} close_notify_clean_eof={clean_tls_close}"
+            c.close()
+        except Exception as exc:  # noqa: BLE001
+            detail42 = f"exception={exc!r}"
+        finally:
+            srv42.stop()
+    record("W-42", "P1", "WS over TLS 关闭顺序：close 帧 → close_notify → FIN",
+           "PASS" if ok42 else "FAIL", detail42)
 
 
 def make_cert(tmp: str) -> tuple[str, str]:
@@ -2539,6 +3115,7 @@ def main() -> int:
     # Each of these starts its own uvpp server so it never depends on the main
     # fixture still being alive.
     audit_http_p1()
+    audit_ws_p1()
     audit_nginx()
     audit_browser()
     audit_autobahn()

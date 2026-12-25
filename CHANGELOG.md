@@ -1,3 +1,14 @@
+## 5.5.3
+
+### WebSocket 组 P1 补齐：心跳/分片/Origin/连接治理与重定向（v5.5.3）
+
+- **WS Options 扩展**：`send_fragment_bytes`（压缩后按阈值自动分片，RSV1 仅首帧）、`heartbeat_interval` / `heartbeat_timeout` / `on_heartbeat_timeout`（空闲发 Ping、超时回调并 close 1001 后关流）、`allowed_origins`（非空时 Origin 缺失或不在列表 → 握手 403 / `UV_EPERM`）、`max_messages`（超限 close 1008 / `UV_EPERM`）、`max_lifetime`（超时 close 1001 / `UV_ETIMEDOUT`）。
+- **WS 协议与并发**：`WriteMessage` 整条消息经 `write_mutex` 串行化（Ping/Pong/Close 控制帧可插入分片之间，W-33）；传输 EOF/错误且未收到 close 帧时 `close_code()` 报告 1006（W-19）；空帧/零掩码帧正常处理（W-29/W-31）；分片消息重装与自动分片往返（W-23）；Pong 在分片中途到达与载荷回显（W-10/W-12）；保留 RSV/opcode 一律 1002（W-17/W-18）；W-27 升级后不再解析 HTTP。
+- **WS 重定向**：`HandshakeOptions::follow_redirects=false`、`max_redirects=5`；3xx 默认返回 `UV_EPROTO`，开启后按 `Location` 重拨，非 ws/wss scheme 拒绝，超过上限返回 `UV_ELOOP`（W-36）。内部新增 `src/web/ws_internal.h` 提供 `DialWithInfo`。
+- **HTTP 服务端治理**：`ServerOptions::max_new_connections_per_second`（0 关，固定 1s 窗口，超限立即关闭，W-37）；WS 升级分支丢弃握手 body（W-26）。
+- **核心修复**：`CancelState::Cancel` 跨线程投递改为捕获 `shared_ptr<CancelState>`，修复 `CancelSource` 在回调执行前析构导致的 double-free（心跳测试暴露）。
+- **审计与验证**：`audit_ws_p1()` 新增 26 项（W-10/11/12/17/18/19/20/21/22/23/26/27/28/29/31/32/33/34/35/36/37/38/39/40/41/42）全部 PASS；审计服务端/客户端新增对应参数与 `/ws-multi`；单测新增 5 条（1006、自动分片、Origin 403、max_messages 1008、心跳超时），共 **917 项 0 失败**。
+
 ## 5.5.2
 
 ### HTTP 组 P1 补齐：连接/超时/头处理与重定向安全（v5.5.2）

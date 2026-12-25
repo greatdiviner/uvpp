@@ -4,12 +4,17 @@
 
 #include <uvpp/web/websocket.h>
 
+#include <uvpp/core/go.h>
+
 #include "../core/detail/sha1_internal.h"
+#include "ws_internal.h"
 
 #include <uv.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -253,6 +258,52 @@ std::uint64_t ReadBE(const unsigned char* data, std::size_t size) {
   return value;
 }
 
+/// Shared between a Connection and its heartbeat task. The task holds only a
+/// weak_ptr to the connection, so dropping the connection ends the task through
+/// the cancel source instead of keeping the object alive.
+struct HeartbeatState {
+  std::shared_ptr<CancelSource> cancel;
+  std::atomic<std::uint64_t> last_rx_ns{0};
+  std::chrono::milliseconds interval{0};
+  std::chrono::milliseconds timeout{0};
+  std::function<void()> on_timeout;
+  std::atomic<bool> fired{false};
+};
+
+Task<void> HeartbeatPump(std::weak_ptr<Connection> weak, std::shared_ptr<HeartbeatState> hb) {
+  std::chrono::milliseconds tick = hb->interval;
+  if (hb->timeout.count() > 0 && (tick.count() <= 0 || hb->timeout < tick)) tick = hb->timeout;
+  if (tick.count() < 10) tick = std::chrono::milliseconds(10);
+  std::uint64_t last_ping_ns = 0;
+  while (!hb->cancel->cancelled()) {
+    auto slept = co_await SleepFor(tick, hb->cancel->Token());
+    if (!slept || hb->cancel->cancelled()) co_return;
+    auto conn = weak.lock();
+    if (!conn) co_return;
+    const std::uint64_t now = uv_hrtime();
+    const std::uint64_t last_rx = hb->last_rx_ns.load();
+    const std::uint64_t timeout_ns =
+        static_cast<std::uint64_t>(hb->timeout.count()) * 1'000'000ULL;
+    if (hb->timeout.count() > 0 && now > last_rx && now - last_rx > timeout_ns) {
+      if (!hb->fired.exchange(true)) {
+        if (hb->on_timeout) hb->on_timeout();
+        auto ignored_close = co_await conn->WriteClose(1001, {});
+        (void)ignored_close;
+        conn->stream()->Close();
+      }
+      co_return;
+    }
+    const std::uint64_t interval_ns =
+        static_cast<std::uint64_t>(hb->interval.count()) * 1'000'000ULL;
+    if (hb->interval.count() > 0 &&
+        (last_ping_ns == 0 || (now > last_ping_ns && now - last_ping_ns >= interval_ns))) {
+      last_ping_ns = now;
+      auto pinged = co_await conn->Ping({});
+      if (!pinged) co_return;
+    }
+  }
+}
+
 }  // namespace
 
 const char* OpcodeName(Opcode opcode) {
@@ -475,6 +526,9 @@ std::string DeflateExtensionHeader(bool no_context_takeover) {
 }  // namespace
 
 struct Connection::Impl {
+  ~Impl() {
+    if (heartbeat && heartbeat->cancel) heartbeat->cancel->Cancel();
+  }
   struct FrameHeader {
     bool fin = true;
     /// Reserved bits, raw (bit 2 is RSV1). Only permessage-deflate may use one.
@@ -493,6 +547,14 @@ struct Connection::Impl {
   bool close_sent = false;
   std::uint16_t close_code = 0;
   std::string close_reason;
+  /// Serialises complete outgoing messages (W-33): two concurrent
+  /// WriteMessage() calls never interleave their fragments. Control frames
+  /// take the same lock per frame, so a Ping may legally land between two
+  /// fragments of a message but never inside a frame.
+  Mutex write_mutex;
+  std::uint64_t created_ns = 0;
+  std::size_t messages_delivered = 0;
+  std::shared_ptr<HeartbeatState> heartbeat;
 
   // permessage-deflate state. `deflate` is true only when the handshake agreed.
   bool deflate = false;
@@ -532,6 +594,7 @@ struct Connection::Impl {
       co_return Error(chunk.error());
     }
     buffer.append(*chunk);
+    if (heartbeat) heartbeat->last_rx_ns.store(uv_hrtime());
     co_return true;
   }
 
@@ -635,12 +698,12 @@ struct Connection::Impl {
   }
 
   Task<Result<void>> WriteFrame(Opcode opcode, std::string_view payload, CancelToken token,
-                                bool rsv1 = false) {
+                                bool rsv1 = false, bool fin = true) {
     if (close_sent && opcode != Opcode::kClose) co_return Error(UV_EPIPE);
 
     std::string header;
     header.reserve(14);
-    header.push_back(static_cast<char>(0x80 | (rsv1 ? 0x40 : 0x00) |
+    header.push_back(static_cast<char>((fin ? 0x80 : 0x00) | (rsv1 ? 0x40 : 0x00) |
                                        static_cast<std::uint8_t>(opcode)));
     const bool mask = is_client;
     const unsigned char mask_bit = mask ? 0x80 : 0x00;
@@ -681,8 +744,11 @@ struct Connection::Impl {
       AppendBE16(&payload, code);
       payload.append(reason);
     }
+    auto locked = co_await write_mutex.Lock();
+    if (!locked) co_return;
     auto ignored = co_await WriteFrame(Opcode::kClose, payload, {});
     (void)ignored;
+    write_mutex.Unlock();
     co_return;
   }
 
@@ -734,6 +800,19 @@ std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, b
   connection->impl_->deflate_level = level < 1 ? 1 : (level > 9 ? 9 : level);
   connection->impl_->options = std::move(options);
   connection->impl_->buffer = std::move(leftover);
+  connection->impl_->created_ns = uv_hrtime();
+  const Options& opts = connection->impl_->options;
+  if (opts.heartbeat_interval.count() > 0 || opts.heartbeat_timeout.count() > 0) {
+    auto hb = std::make_shared<HeartbeatState>();
+    hb->cancel = std::make_shared<CancelSource>(connection->impl_->stream->loop());
+    hb->last_rx_ns.store(uv_hrtime());
+    hb->interval = opts.heartbeat_interval;
+    hb->timeout = opts.heartbeat_timeout;
+    hb->on_timeout = opts.on_heartbeat_timeout;
+    connection->impl_->heartbeat = hb;
+    std::weak_ptr<Connection> weak = connection;
+    (void)Spawn(connection->impl_->stream->loop(), HeartbeatPump(weak, hb));
+  }
   if (error != nullptr) *error = 0;
   return connection;
 }
@@ -753,16 +832,48 @@ std::string Connection::close_reason() const { return impl_->close_reason; }
 Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
   if (impl_->closed) co_return Error(UV_EOF);
 
+  // Connection lifecycle limits (W-41).
+  if (impl_->options.max_messages > 0 &&
+      impl_->messages_delivered >= impl_->options.max_messages) {
+    co_return co_await impl_->Fail(UV_EPERM, 1008);
+  }
+  std::unique_ptr<Deadline> lifetime;
+  CancelToken read_token = token;
+  if (impl_->options.max_lifetime.count() > 0) {
+    const std::uint64_t limit_ns =
+        static_cast<std::uint64_t>(impl_->options.max_lifetime.count()) * 1'000'000ULL;
+    const std::uint64_t now = uv_hrtime();
+    if (now >= impl_->created_ns && now - impl_->created_ns >= limit_ns) {
+      co_return co_await impl_->Fail(UV_ETIMEDOUT, 1001);
+    }
+    const std::uint64_t remaining_ns = limit_ns - (now - impl_->created_ns);
+    lifetime = std::make_unique<Deadline>(impl_->stream->loop(),
+                                          std::chrono::milliseconds((remaining_ns + 999'999ULL) / 1'000'000ULL),
+                                          token);
+    read_token = lifetime->Token();
+  }
+
   bool started = false;
   bool compressed = false;
   Message message;
   Utf8Stream utf8;
 
   for (;;) {
-    auto hdr_result = co_await impl_->ReadFrameHeader(token);
+    auto hdr_result = co_await impl_->ReadFrameHeader(read_token);
     if (!hdr_result) {
-      if (hdr_result.error() == UV_EOF) co_return Error(UV_EOF);
-      co_return co_await impl_->Fail(UV_EPROTO, 1002);
+      if (hdr_result.error() == UV_EPROTO) {
+        co_return co_await impl_->Fail(UV_EPROTO, 1002);
+      }
+      if (lifetime && lifetime->expired()) {
+        co_return co_await impl_->Fail(UV_ETIMEDOUT, 1001);
+      }
+      if (hdr_result.error() == UV_EOF || hdr_result.error() != UV_ECANCELED) {
+        // Transport died without a close frame: the application-visible
+        // status is 1006 (W-19), never a clean closure.
+        if (!impl_->close_sent && impl_->close_code == 0) impl_->close_code = 1006;
+        impl_->closed = true;
+      }
+      co_return Error(hdr_result.error());
     }
     const Impl::FrameHeader& hdr = *hdr_result;
 
@@ -778,7 +889,7 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
 
     if (IsControl(hdr.opcode)) {
       std::string payload;
-      auto read = co_await impl_->ReadPayload(hdr, &payload, token);
+      auto read = co_await impl_->ReadPayload(hdr, &payload, read_token);
       if (!read) co_return Error(read.error());
 
       if (hdr.opcode == Opcode::kClose) {
@@ -814,7 +925,7 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
 
       if (hdr.opcode == Opcode::kPing) {
         if (impl_->options.auto_pong) {
-          auto ignored = co_await impl_->WriteFrame(Opcode::kPong, payload, token);
+          auto ignored = co_await impl_->WriteFrame(Opcode::kPong, payload, read_token);
           (void)ignored;
         }
         continue;
@@ -846,7 +957,7 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
     const bool check_utf8 =
         impl_->options.validate_utf8 && !compressed && message.opcode == Opcode::kText;
     std::string payload;
-    auto read = co_await impl_->ReadPayload(hdr, &payload, token, check_utf8 ? &utf8 : nullptr);
+    auto read = co_await impl_->ReadPayload(hdr, &payload, read_token, check_utf8 ? &utf8 : nullptr);
     if (!read) {
       // UV_EPROTO from ReadPayload is the incremental UTF-8 decoder saying the
       // bytes already received cannot be valid: fail fast with 1007.
@@ -873,6 +984,7 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
         co_return co_await impl_->Fail(UV_EPROTO, 1007);
       }
     }
+    ++impl_->messages_delivered;
     co_return message;
   }
 }
@@ -888,17 +1000,51 @@ Task<Result<void>> Connection::WriteMessage(Opcode opcode, std::string_view payl
   bool compressed = false;
   Result<std::string> encoded = impl_->EncodeMessage(payload, &compressed);
   if (!encoded) co_return Error(encoded.error());
-  co_return co_await impl_->WriteFrame(opcode, *encoded, token, compressed);
+
+  auto locked = co_await impl_->write_mutex.Lock(token);
+  if (!locked) co_return Error(locked.error());
+  const std::size_t fragment = impl_->options.send_fragment_bytes;
+  if (fragment == 0 || encoded->size() <= fragment) {
+    auto written = co_await impl_->WriteFrame(opcode, *encoded, token, compressed);
+    impl_->write_mutex.Unlock();
+    co_return written;
+  }
+  const std::string_view all(*encoded);
+  std::size_t offset = 0;
+  bool first = true;
+  while (offset < all.size()) {
+    const std::size_t take = std::min(fragment, all.size() - offset);
+    const bool fin = offset + take >= all.size();
+    auto written = co_await impl_->WriteFrame(first ? opcode : Opcode::kContinuation,
+                                              all.substr(offset, take), token,
+                                              first && compressed, fin);
+    if (!written) {
+      impl_->write_mutex.Unlock();
+      co_return written;
+    }
+    offset += take;
+    first = false;
+  }
+  impl_->write_mutex.Unlock();
+  co_return Result<void>();
 }
 
 Task<Result<void>> Connection::Ping(std::string_view payload, CancelToken token) {
   if (payload.size() > 125) co_return Error(UV_EINVAL);
-  co_return co_await impl_->WriteFrame(Opcode::kPing, payload, token);
+  auto locked = co_await impl_->write_mutex.Lock(token);
+  if (!locked) co_return Error(locked.error());
+  auto written = co_await impl_->WriteFrame(Opcode::kPing, payload, token);
+  impl_->write_mutex.Unlock();
+  co_return written;
 }
 
 Task<Result<void>> Connection::Pong(std::string_view payload, CancelToken token) {
   if (payload.size() > 125) co_return Error(UV_EINVAL);
-  co_return co_await impl_->WriteFrame(Opcode::kPong, payload, token);
+  auto locked = co_await impl_->write_mutex.Lock(token);
+  if (!locked) co_return Error(locked.error());
+  auto written = co_await impl_->WriteFrame(Opcode::kPong, payload, token);
+  impl_->write_mutex.Unlock();
+  co_return written;
 }
 
 Task<Result<void>> Connection::WriteClose(std::uint16_t code, std::string_view reason,
@@ -906,6 +1052,8 @@ Task<Result<void>> Connection::WriteClose(std::uint16_t code, std::string_view r
   if (impl_->close_sent) co_return Result<void>();
   if (code != 0 && !ValidCloseCode(code)) co_return Error(UV_EINVAL);
   if (reason.size() > 123) co_return Error(UV_EINVAL);
+  auto locked = co_await impl_->write_mutex.Lock(token);
+  if (!locked) co_return Error(locked.error());
   impl_->close_sent = true;
   impl_->closed = true;
   std::string payload;
@@ -913,7 +1061,9 @@ Task<Result<void>> Connection::WriteClose(std::uint16_t code, std::string_view r
     AppendBE16(&payload, code);
     payload.append(reason);
   }
-  co_return co_await impl_->WriteFrame(Opcode::kClose, payload, token);
+  auto written = co_await impl_->WriteFrame(Opcode::kClose, payload, token);
+  impl_->write_mutex.Unlock();
+  co_return written;
 }
 
 // ---------------------------------------------------------------------------
@@ -951,12 +1101,14 @@ struct AcceptOp {
 };
 
 struct DialOp {
-  DialOp(std::shared_ptr<Stream> s, const HandshakeOptions& h, const Options& o, CancelToken t)
-      : stream(std::move(s)), handshake(h), options(o), token(std::move(t)) {}
+  DialOp(std::shared_ptr<Stream> s, const HandshakeOptions& h, const Options& o,
+         std::shared_ptr<detail::DialInfo> i, CancelToken t)
+      : stream(std::move(s)), handshake(h), options(o), info(std::move(i)), token(std::move(t)) {}
 
   std::shared_ptr<Stream> stream;
   HandshakeOptions handshake;
   Options options;
+  std::shared_ptr<detail::DialInfo> info;
   CancelToken token;
 };
 
@@ -971,6 +1123,7 @@ Task<Result<std::shared_ptr<Connection>>> RunAccept(std::shared_ptr<AcceptOp> op
   const std::string* key = request.headers.Get("Sec-WebSocket-Key");
 
   const char* problem = nullptr;
+  bool forbidden_origin = false;
   if (request.method != http::Method::kGet) {
     problem = "websocket upgrade requires GET";
   } else if (upgrade == nullptr || !http::IEquals(http::Trim(*upgrade), "websocket")) {
@@ -983,16 +1136,35 @@ Task<Result<std::shared_ptr<Connection>>> RunAccept(std::shared_ptr<AcceptOp> op
     problem = "malformed Sec-WebSocket-Key";
   }
 
+  if (problem == nullptr && !op->options.allowed_origins.empty()) {
+    const std::string* origin = request.headers.Get("Origin");
+    bool allowed = false;
+    if (origin != nullptr) {
+      const std::string_view value = http::Trim(*origin);
+      for (const auto& entry : op->options.allowed_origins) {
+        if (value == entry) {
+          allowed = true;
+          break;
+        }
+      }
+    }
+    if (!allowed) {
+      problem = "origin not allowed";
+      forbidden_origin = true;
+    }
+  }
+
   if (problem != nullptr) {
+    const bool forbidden = forbidden_origin;
     http::Response rejection;
-    rejection.status = 400;
+    rejection.status = forbidden ? 403 : 400;
     rejection.headers.Set("Content-Type", "text/plain");
     rejection.headers.Set("Connection", "close");
     std::string body = "bad websocket handshake: ";
     body += problem;
     body += "\n";
     (void)co_await http.WriteResponse(rejection, body, token);
-    co_return Error(UV_EPROTO);
+    co_return Error(forbidden ? UV_EPERM : UV_EPROTO);
   }
 
   http::Response switching;
@@ -1067,7 +1239,15 @@ Task<Result<std::shared_ptr<Connection>>> RunDial(std::shared_ptr<DialOp> op) {
   UVPP_TRY_VOID(co_await http->WriteRequest(request, {}, token));
   UVPP_TRY(response_result, co_await http->ReadResponse(false, token));
   const http::Response& response = *response_result;
-  if (response.status != 101) co_return Error(UV_EPROTO);
+  if (response.status != 101) {
+    if (op->info) {
+      op->info->http_status = response.status;
+      if (const std::string* location = response.headers.Get("Location")) {
+        op->info->location = *location;
+      }
+    }
+    co_return Error(UV_EPROTO);
+  }
 
   const std::string* accept = response.headers.Get("Sec-WebSocket-Accept");
   const std::string* upgrade = response.headers.Get("Upgrade");
@@ -1108,8 +1288,22 @@ Task<Result<std::shared_ptr<Connection>>> Accept(http::Connection& http, const h
 Task<Result<std::shared_ptr<Connection>>> Dial(std::shared_ptr<Stream> stream,
                                                const HandshakeOptions& handshake,
                                                const Options& options, CancelToken token) {
-  return RunDial(std::make_shared<DialOp>(std::move(stream), handshake, options, std::move(token)));
+  return RunDial(std::make_shared<DialOp>(std::move(stream), handshake, options, nullptr,
+                                          std::move(token)));
 }
+
+namespace detail {
+
+Task<Result<std::shared_ptr<Connection>>> DialWithInfo(std::shared_ptr<Stream> stream,
+                                                       const HandshakeOptions& handshake,
+                                                       const Options& options,
+                                                       std::shared_ptr<DialInfo> info,
+                                                       CancelToken token) {
+  return RunDial(std::make_shared<DialOp>(std::move(stream), handshake, options,
+                                          std::move(info), std::move(token)));
+}
+
+}  // namespace detail
 
 }  // namespace ws
 

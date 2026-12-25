@@ -344,6 +344,17 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
     stream->Close();
     co_return;
   }
+  if (options_.max_new_connections_per_second != 0) {
+    const auto now = std::chrono::steady_clock::now();
+    if (rate_window_.time_since_epoch().count() == 0 || now - rate_window_ >= std::chrono::seconds(1)) {
+      rate_window_ = now;
+      rate_count_ = 0;
+    }
+    if (++rate_count_ > options_.max_new_connections_per_second) {
+      stream->Close();
+      co_return;
+    }
+  }
 
 #if defined(UVPP_HAS_TLS)
   if (options_.tls) {
@@ -509,7 +520,11 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
           ctx.connection_ = connection.get();
           ctx.path_ = target.path;
           ctx.query_ = target.query;
-          ctx.body_ = std::move(body);
+          // A WebSocket handshake (W-26) has no use for a request body: it was
+          // drained above so the next bytes on the wire are frames, and it is
+          // deliberately dropped here rather than handed to the frame layer.
+          body.clear();
+          ctx.body_.clear();
           ctx.peer_ = peer;
           ctx.responded_ = true;
           ctx.upgraded_ = true;
