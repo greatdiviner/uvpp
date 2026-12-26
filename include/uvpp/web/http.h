@@ -11,6 +11,8 @@
 #include <uvpp/core/task.h>
 
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -150,8 +152,13 @@ class UVPP_API Connection {
   Connection& operator=(const Connection&) = delete;
   ~Connection();
 
+  /// 每条响应头写出后回调一次（服务端用于访问日志与状态码计数，客户端可留空）。
+  /// 回调在 written head 落盘后同步触发，不得抛异常。
+  using ResponseObserver = std::function<void(int status)>;
+
   static std::shared_ptr<Connection> Create(std::shared_ptr<Stream> stream, Limits limits = {},
-                                           int* error = nullptr);
+                                           int* error = nullptr,
+                                           ResponseObserver observer = {});
 
   std::shared_ptr<Stream> stream() const;
   const Limits& limits() const;
@@ -181,6 +188,10 @@ class UVPP_API Connection {
   /// Adds `Transfer-Encoding: chunked` when the head has no `Content-Length`
   /// (and the status allows a body), so a streamed response needs no extra call.
   Task<Result<void>> WriteResponseHead(const Response& response, CancelToken token = {});
+
+  /// Frames the head into |out| and sets the write mode without touching the
+  /// socket, so a buffered response can leave as a single writev().
+  Result<void> PrepareResponseHead(const Response& response, std::string* out);
 
   /// One piece of the body. Framing follows the head written above.
   Task<Result<std::size_t>> WriteBody(std::string_view data, CancelToken token = {});
@@ -213,6 +224,12 @@ class UVPP_API Connection {
   /// Trailer fields parsed after the terminating zero chunk of the last body.
   /// Empty when the body was not chunked or carried no trailers.
   const Headers& trailers() const;
+  /// Responses whose head this connection has written (server: requests answered).
+  std::uint64_t responses_written() const noexcept;
+  /// Status of the last response head written; 0 before the first one.
+  int last_response_status() const noexcept;
+  /// Response body bytes written on this connection (framing overhead excluded).
+  std::uint64_t body_bytes_written() const noexcept;
 
  private:
   Connection();

@@ -233,6 +233,10 @@ uvpp::Task<int> Run(std::vector<std::string> args, bool* ok, std::string* output
 #endif
   const std::string& proxy = ArgValue(args, "--proxy");
   if (!proxy.empty()) options.proxy = proxy;
+  const std::string& proxy_user = ArgValue(args, "--proxy-user");
+  if (!proxy_user.empty()) options.proxy_username = proxy_user;
+  const std::string& proxy_pass = ArgValue(args, "--proxy-pass");
+  if (!proxy_pass.empty()) options.proxy_password = proxy_pass;
 
   auto created = uvpp::http::Client::Create(loop, options);
   if (!created) {

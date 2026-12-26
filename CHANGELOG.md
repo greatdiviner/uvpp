@@ -1,3 +1,14 @@
+## 5.5.5
+
+### R / IOP 组 P1 补齐：真实缺陷修复 + 性能与内存治理（v5.5.5）
+
+- **Range 与真实客户端**：`ServeContent()` 之前只要请求带非 `identity` 的 `Accept-Encoding` 就丢弃 `Range`，而所有主流客户端（requests/curl/浏览器/CDN）默认都发 `Accept-Encoding: gzip` —— 结果是真实客户端的每个 Range 请求都退化成 200 全量。现在只有服务端**确实可能改变表示**时才丢 Range：新增 `RequestContext::response_compression_enabled()`，未开压缩时 Range 照常 206（`range_survives_accept_encoding_when_compression_is_off` 锁定）。
+- **监听与连接吞吐**：`ListenOptions::backlog` 默认 128 → 1024（`TcpListener::Listen` 的 `int backlog` 同步），修复连接突发时内核 SYN 队列溢出、1 s 重传把接入速率压在 ~200 连接/秒的问题（实测 216/s → 1391/s → 1823/s）；`ListenOptions::tcp_no_delay`（默认 true）+ `Tcp::SetAcceptNoDelay()`，接受的连接一律 `TCP_NODELAY`，消除「响应头/响应体两次写 + Nagle + 对端延迟 ACK」的 40 ms 惩罚。
+- **每连接内存**：`StreamReadStart()` 不再预分配 16 KiB 读缓冲，改为首次有数据时由 `OnAlloc` 按需分配。空闲连接（keep-alive、挂起的 WebSocket、10 万空连接场景）不再持有读缓冲：实测每连接 RSS 24.9 KiB → 8.8 KiB，10 万连接外推 862 MiB（门禁 2 GiB）。
+- **响应写出**：`Connection::WriteResponse()` 在长度已知且 body 非空时改用一次 `WriteV(head, body)`（新增 `PrepareResponseHead()` 只做组帧不写 socket），响应包从 2 个降为 1 个；同机 2 核 1 KiB Range 响应 keep-alive 从 5.3k 请求/秒提升到 14.5k～15.4k 请求/秒。
+- **ETag 成本显式化**：`ContentOptions::etag` 留空时每次请求对整段 body 做一次 FNV（1 MiB 对象 ≈ 1.3 ms/请求）。文档写明热路径应预计算或使用 inode/mtime 形式，审计服务端改为启动时算一次；`ServeContent` 语义未变。
+- **审计与验证**：新增 `scripts/audit/http_ws/audit_r_group.py`（`audit_r_p1()` + `audit_iop_p1()`），覆盖 R-03～R-18 与 IOP-02/03/04/07/09/11/13/14，全部挂进 `run_audit.py::main()`；审计服务端新增 `--access-log`（JSON Lines）、`--log-requests`、`/stats`（`ServerStats`），审计客户端新增 `--proxy-user/--proxy-pass`（CONNECT 407 后 Basic 重试）。单测新增 3 条（访问日志与状态计数全覆盖、代理 Basic 认证重试、Range 与 Accept-Encoding），共 **922 项 0 失败**。
+
 ## 5.5.4
 
 ### TLS/HTTPS 组 P1 补齐：证书轮换、证书链、超时/会话与 HTTPS 治理（v5.5.4）

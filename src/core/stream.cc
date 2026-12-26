@@ -177,11 +177,11 @@ int StreamReadStart(HandleCore* core, uv_stream_t* stream,
   if (state->read_buffer_size < kMinStreamReadBuffer) {
     state->read_buffer_size = kMinStreamReadBuffer;
   }
-  // Allocated once per stream and reused: libuv hands the same buffer to every
-  // read, and the data is consumed synchronously in OnRead().
-  if (state->read_buffer.size() < state->read_buffer_size) {
-    state->read_buffer.resize(state->read_buffer_size);
-  }
+  // Deliberately not preallocated. libuv calls `OnAlloc` only when bytes are
+  // actually available, so an idle connection - a keep-alive socket, a parked
+  // websocket, the 100k空连接 case - holds no read buffer at all. Eagerly
+  // sizing this to 16 KiB cost 25 KiB of RSS per connection, which is what puts
+  // 100k connections over a 2 GB budget.
 
   {
     std::lock_guard<std::mutex> lock(core->mutex);

@@ -4344,6 +4344,12 @@ def main() -> int:
 
     # Each of these starts its own uvpp server so it never depends on the main
     # fixture still being alive.
+    import audit_r_group
+
+    audit_r_group.bind(sys.modules[__name__])
+    audit_r_group.audit_r_p1()
+    audit_r_group.audit_iop_p1()
+
     audit_http_p1()
     audit_ws_p1()
     audit_nginx()

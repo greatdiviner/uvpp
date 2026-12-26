@@ -25,6 +25,7 @@ struct TcpCore : HandleCore {
   // that already arrived, |accepts| the coroutines parked in Accept(). Guarded by
   // HandleCore::mutex, like every other field a foreign thread may look at.
   bool queue_mode = false;
+  bool accept_no_delay = true;
   std::size_t accept_limit = 128;
   std::deque<std::shared_ptr<Tcp>> accepted;
   std::vector<std::shared_ptr<detail::AcceptSlot>> accepts;
@@ -246,9 +247,11 @@ void Tcp::OnConnection(uv_stream_t* server, int status) {
 
   ConnectionCallback callback;
   bool queue_mode = false;
+  bool no_delay = true;
   {
     std::lock_guard<std::mutex> lock(core->mutex);
     queue_mode = core->queue_mode;
+    no_delay = core->accept_no_delay;
     if (!queue_mode) {
       callback = core->connection_callback;
     }
@@ -271,6 +274,7 @@ void Tcp::OnConnection(uv_stream_t* server, int status) {
       QueueOrDeliver(core, nullptr, rc);
       return;
     }
+    if (no_delay) uv_tcp_nodelay(&connection->core_as<TcpCore>()->tcp, 1);
     QueueOrDeliver(core, std::move(connection), 0);
     return;
   }
@@ -301,6 +305,7 @@ void Tcp::OnConnection(uv_stream_t* server, int status) {
     }
     return;
   }
+  if (no_delay) uv_tcp_nodelay(&connection->core_as<TcpCore>()->tcp, 1);
 
   if (callback) {
     callback(0, std::move(connection));
@@ -400,6 +405,16 @@ int Tcp::SetNoDelay(bool enable) {
     return UV_EBADF;
   }
   return uv_tcp_nodelay(&core->tcp, enable ? 1 : 0);
+}
+
+int Tcp::SetAcceptNoDelay(bool enable) {
+  auto* core = core_as<TcpCore>();
+  if (core == nullptr) {
+    return UV_EBADF;
+  }
+  std::lock_guard<std::mutex> lock(core->mutex);
+  core->accept_no_delay = enable;
+  return 0;
 }
 
 int Tcp::SetKeepAlive(bool enable, unsigned delay_seconds) {

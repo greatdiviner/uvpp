@@ -428,8 +428,13 @@ Task<Result<void>> ServeContent(RequestContext& ctx, std::string_view body,
   }
 
   // --- Range ----------------------------------------------------------------
+  //
+  // `Accept-Encoding` only forbids ranges when the server can actually change
+  // the representation: every mainstream client sends `Accept-Encoding: gzip`,
+  // so keying purely off the header silently turned every range request into a
+  // full 200 - which is exactly what a CDN or a resumable download cannot use.
   bool range_allowed = options.enable_ranges && request.method == Method::kGet;
-  if (range_allowed) {
+  if (range_allowed && ctx.response_compression_enabled()) {
     if (const std::string* accept = request.headers.Get("Accept-Encoding"); accept != nullptr) {
       const std::string_view value = TrimOws(*accept);
       if (!value.empty() && !EqualAscii(value, "identity")) range_allowed = false;

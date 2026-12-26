@@ -123,7 +123,13 @@ UVPP_TEST(api, the_knob_structs_are_named_options) {
   static_assert(std::is_same_v<uvpp::StreamClientPolicy, uvpp::StreamClientOptions>);
   static_assert(std::is_same_v<uvpp::DatagramServerPolicy, uvpp::DatagramServerOptions>);
   static_assert(std::is_same_v<uvpp::DatagramClientPolicy, uvpp::DatagramClientOptions>);
-  CHECK_EQ(ListenOptions{}.backlog, 128);
+  // 1024, not 128: at 128 a connect burst overflows the kernel SYN queue and the
+  // 1 s retransmit caps acceptance at a few hundred per second (measured 216/s
+  // against nginx's 3600/s on the same box).
+  CHECK_EQ(ListenOptions{}.backlog, 1024);
+  // Nagle + the peer's delayed ACK is 40 ms per small response written head then
+  // body; accepted connections get TCP_NODELAY unless a caller opts out.
+  CHECK_TRUE(ListenOptions{}.tcp_no_delay);
 
   ListenOptions tuned;
   tuned.backlog = 4;

@@ -4,9 +4,12 @@
 
 #include <uvpp/web/http_client.h>
 
+#include <uvpp/core/util.h>
+
 #include <uv.h>
 
 #include <chrono>
+#include <span>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -128,41 +131,81 @@ Task<Result<std::shared_ptr<Stream>>> Client::Connect(const Url& url, CancelToke
       authority = std::string(url.host);
     }
     authority += ":" + std::to_string(url.EffectivePort());
-    const std::string request = "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority +
-                                "\r\nProxy-Connection: keep-alive\r\n\r\n";
-    auto wrote = co_await stream->Write(request, token);
-    if (!wrote) {
-      stream->Close();
-      co_return Error(wrote.error());
+
+    // 先匿名 CONNECT；代理回 407 且配置了凭据，再带 Basic 认证重试一次。
+    // 重试只做一次：凭据被拒就是被拒，循环重试只会变成对代理的暴力尝试。
+    std::string authorization;
+    if (!options_.proxy_username.empty()) {
+      std::string credentials = options_.proxy_username + ":" + options_.proxy_password;
+      std::string encoded;
+      const int rc = Base64Encode(
+          &encoded, std::span<const std::uint8_t>(
+                        reinterpret_cast<const std::uint8_t*>(credentials.data()),
+                        credentials.size()));
+      if (rc != 0) {
+        stream->Close();
+        co_return Error(rc);
+      }
+      authorization = "Basic " + encoded;
     }
-    std::string head;
-    while (head.find("\r\n\r\n") == std::string::npos) {
-      auto chunk = co_await stream->Read(token);
-      if (!chunk) {
+
+    bool authenticated = false;
+    for (;;) {
+      std::string request = "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority +
+                            "\r\nProxy-Connection: keep-alive\r\n";
+      if (authenticated) request += "Proxy-Authorization: " + authorization + "\r\n";
+      request += "\r\n";
+      auto wrote = co_await stream->Write(request, token);
+      if (!wrote) {
         stream->Close();
-        co_return Error(chunk.error());
+        co_return Error(wrote.error());
       }
-      if (chunk->empty()) {
-        stream->Close();
-        co_return Error(UV_EPROTO);
+      std::string head;
+      while (head.find("\r\n\r\n") == std::string::npos) {
+        auto chunk = co_await stream->Read(token);
+        if (!chunk) {
+          stream->Close();
+          co_return Error(chunk.error());
+        }
+        if (chunk->empty()) {
+          stream->Close();
+          co_return Error(UV_EPROTO);
+        }
+        head.append(*chunk);
+        if (head.size() > 16 * 1024) {
+          stream->Close();
+          co_return Error(UV_EMSGSIZE);
+        }
       }
-      head.append(*chunk);
-      if (head.size() > 16 * 1024) {
-        stream->Close();
-        co_return Error(UV_EMSGSIZE);
+      const std::size_t head_end = head.find("\r\n\r\n");
+      const std::string head_only = head.substr(0, head_end);
+      const std::size_t first_line_end = head_only.find("\r\n");
+      const std::string_view status_line =
+          std::string_view(head_only).substr(0, first_line_end == std::string::npos
+                                                   ? head_only.size()
+                                                   : first_line_end);
+      const bool ok200 = status_line.rfind("HTTP/1.1 200", 0) == 0 ||
+                         status_line.rfind("HTTP/1.0 200", 0) == 0;
+      if (ok200) {
+        if (head_end + 4 != head.size()) {
+          stream->Close();
+          co_return Error(UV_EPROTO);
+        }
+        break;
       }
-    }
-    const std::size_t head_end = head.find("\r\n\r\n");
-    const std::string head_only = head.substr(0, head_end);
-    const std::size_t first_line_end = head_only.find("\r\n");
-    const std::string_view status_line =
-        std::string_view(head_only).substr(0, first_line_end == std::string::npos ? head_only.size()
-                                                                                  : first_line_end);
-    const bool ok200 = status_line.rfind("HTTP/1.1 200", 0) == 0 ||
-                       status_line.rfind("HTTP/1.0 200", 0) == 0;
-    if (!ok200 || head_end + 4 != head.size()) {
+      const bool needs_auth = status_line.find(" 407") != std::string_view::npos;
+      if (needs_auth && !authenticated && !authorization.empty()) {
+        // The proxy's 407 body (if any) is not read: the tunnel attempt is over,
+        // and a fresh CONNECT on the same connection is what RFC 7235 §3.2
+        // expects from a client that can answer the challenge.
+        authenticated = true;
+        continue;
+      }
       stream->Close();
-      co_return Error(UV_EPROTO);
+      // 407 with no credentials, or credentials that were refused: authentication
+      // required, not a broken tunnel. Keeping it distinct lets a caller tell
+      // "corporate proxy needs creds" from "proxy is lying about CONNECT".
+      co_return Error(needs_auth ? UV_EACCES : UV_EPROTO);
     }
   }
 

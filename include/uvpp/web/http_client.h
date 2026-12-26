@@ -101,6 +101,13 @@ struct ClientOptions {
   /// UV_ENOTSUP) so requests never leak in absolute-form by accident.
   std::string proxy;
 
+  /// 代理认证（Basic）。**仅在代理回 `407` 时才会发出去**：先匿名 CONNECT，
+  /// 被要求认证后再带 `Proxy-Authorization` 重试一次，避免把凭据交给一个根本
+  /// 不需要认证的代理（企业网里常见“有的段要认证、有的不要”）。
+  /// 设置 `proxy_username` 即启用；两个字段都只用于 CONNECT 请求。
+  std::string proxy_username;
+  std::string proxy_password;
+
   /// Announce `Accept-Encoding` and decode the response body before handing it
   /// back. Off by default: a compressed body that mixes a secret with
   /// attacker-controlled input is the BREACH pattern, so it stays opt-in.

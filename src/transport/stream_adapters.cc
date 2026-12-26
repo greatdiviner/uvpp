@@ -543,6 +543,10 @@ Result<std::shared_ptr<TcpListener>> TcpListener::Listen(Loop* loop, const Endpo
   if (rc < 0) {
     return Error(rc);
   }
+  rc = server->SetAcceptNoDelay(options.tcp_no_delay);
+  if (rc < 0) {
+    return Error(rc);
+  }
   rc = server->Listen(options.backlog);
   if (rc < 0) {
     return Error(rc);

@@ -226,3 +226,15 @@
 - 语义说明：T-14 中正确链+额外无关中间证书被 OpenSSL 客户端容忍，错误中间/缺中间/顺序错误均明确失败；T-18 0-RTT 未暴露 API（未启用，全部 early data 拒绝）；T-20 OCSP stapling 不支持（N/A）；T-16 验证 TLS 1.2 ticket 复用 3/3、session ticket lifetime hint=2s 可配、session ID cache 超时后需新建。
 - 单测：新增 2 条（活上下文热轮换与会话超时配置、每流 SNI 覆盖），共 919 项 0 失败。
 - 至此 T / S 组条目（P0 + P1）全部已执行并有证据；尚未执行的 P1 为 R / IOP 组。
+
+## 16. 阶段 3-D：R / IOP 组 P1 记录（v5.5.5，2026-12-26）
+
+- 新增审计驱动 `audit_r_group.py`：`audit_r_p1()`（R-03～R-18）与 `audit_iop_p1()`（IOP-02/03/04/07/09/11/13/14）全部挂进 `run_audit.py::main()`，逐条结果写进同一份 `results.json`。
+- 本阶段由审计驱动发现并修复的**真实缺陷**（不是文档问题）：
+  1. **Range 被 `Accept-Encoding` 误杀**：`ServeContent()` 只要看到非 `identity` 的 `Accept-Encoding` 就返回 200 全量，而 requests / curl / 浏览器 / CDN 默认都带 `Accept-Encoding: gzip`。因此真实客户端的 Range 全部失效（IOP-07 直接暴露：`requests + Range: bytes=0-99` 得 200/1048576）。修法：把「是否会改变表示」交给服务端配置判断（`RequestContext::response_compression_enabled()`），未开压缩时 Range 正常 206。
+  2. **监听 backlog 太小 + 无 `TCP_NODELAY`**：连接突发时内核 SYN 队列溢出，1 s 重传把接入速率压到 216 连接/秒（同机 nginx 3600/s）；keep-alive 小响应因「头、体两次写 + Nagle + 延迟 ACK」固定 40 ms，QPS 只有 190（nginx 8493）。修法：`ListenOptions::backlog` 默认 1024、`tcp_no_delay` 默认开、`WriteResponse()` 合成一次 `WriteV`。
+  3. **每连接 16 KiB 读缓冲预分配**：`StreamReadStart()` 在 `uv_read_start` 之前就把读缓冲 resize 到 16 KiB，空闲连接同样付费（25 KiB RSS/连接），10 万空连接必然破 2 GiB。改为首次有数据时分配，实测 8.8 KiB/连接。
+  4. **ETag 每请求全量哈希**：`ContentOptions::etag` 留空时每次请求把 1 MiB body 哈希一遍（1.3 ms/请求），把 1 KiB Range 响应的 QPS 锁死在 ~769。文档写明热路径预计算，审计服务端改为启动算一次。
+- 修复后实测（同机 2 核，客户端与服务端共享 CPU，故绝对门禁只能作下界参考）：keep-alive 1 KiB 响应 15.4k 请求/秒（nginx 9939/s，1.10×）；连接接入 1823 连接/秒；每连接 RSS 8.8 KiB（10 万外推 862 MiB）。
+- 环境受限条目的收口口径（报告逐条写明）：R-07 Windows 无目标机、R-14 24 h 长跑以 300 s 替代、R-15 无 `sch_netem`（`tc qdisc add` 在本机与 user namespace 内均不可用）改用用户态慢速中继注入 100 ms RTT + 1% 丢包、R-16 无 Android/iOS 工具链、R-06 fuzz 由 1 h 缩短到 120 s、IOP-11 用 nginx `proxy_cache` 复现边缘缓存语义（公网 CDN 不可控）、IOP-12 用本地 407 挑战代理验证 Basic 重试。
+- 单测：新增 3 条，共 **922 项 0 失败**；层检查、全量审计均全绿。

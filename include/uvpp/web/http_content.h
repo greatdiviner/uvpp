@@ -25,7 +25,11 @@ struct ContentOptions {
   std::string_view content_type = "text/plain; charset=utf-8";
 
   /// Entity tag including its quotes, e.g. `"v12"`. Empty lets
-  /// `ServeContent()` derive a strong tag from the representation bytes.
+  /// `ServeContent()` derive a strong tag from the representation bytes, which
+  /// costs one pass over the whole body **per request** - fine for small
+  /// payloads, wrong for a hot 1 MiB object. A server that keeps its
+  /// representations around should derive the tag once with `MakeETag()` (or
+  /// use the inode/mtime form a static file server has) and pass it here.
   std::string_view etag;
 
   /// Value for `Last-Modified`; zero omits the header and disables
@@ -60,8 +64,9 @@ UVPP_API bool ParseHttpDate(std::string_view text, std::time_t* out);
 ///   * `If-None-Match` takes precedence over `If-Modified-Since`.
 ///   * Entity-tag comparison is weak for `If-None-Match` and strong for
 ///     `If-Range`, matching RFC 9110.
-///   * Ranges are ignored (full 200) whenever the peer may receive a
-///     compressed representation, when `If-Range` does not match, for
+///   * Ranges are ignored (full 200) whenever the server may send a compressed
+///     representation (`RequestContext::response_compression_enabled()`) and
+///     the peer accepts one, when `If-Range` does not match, for
 ///     malformed `Range` syntax, and for non-`GET` methods. Returning the full
 ///     representation is always a valid response to an unsatisfiable Range.
 ///   * `HEAD` keeps the headers the equivalent `GET` would produce and

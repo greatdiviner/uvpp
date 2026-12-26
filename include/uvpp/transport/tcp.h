@@ -130,6 +130,13 @@ class UVPP_API Tcp : public Handle {
   int Shutdown(WriteCallback done = {});
 
   int SetNoDelay(bool enable);
+
+  /// Accepted connections get `TCP_NODELAY` (default on). Nagle plus the peer's
+  /// delayed ACK costs a full 40 ms on every small response that is written as
+  /// head then body - which is most HTTP responses. Servers that want Nagle
+  /// back for bulk traffic can turn it off here; the listener must be created
+  /// before the first accept.
+  int SetAcceptNoDelay(bool enable);
   /// |delay_seconds| == 0 keeps the OS default.
   int SetKeepAlive(bool enable, unsigned delay_seconds = 0);
 

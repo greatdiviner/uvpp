@@ -275,6 +275,10 @@ void Request::SetMethod(Method value) {
 // ---------------------------------------------------------------------------
 
 struct Connection::Impl {
+  Connection::ResponseObserver observer;
+  std::uint64_t responses_written = 0;
+  std::uint64_t body_bytes_written = 0;
+  int last_status = 0;
   enum class Body { kNone, kLength, kChunked, kClose, kDone };
   enum class Write { kNone, kLength, kChunked, kClose };
 
@@ -693,7 +697,7 @@ Connection::Connection() : impl_(std::make_unique<Impl>()) {}
 Connection::~Connection() = default;
 
 std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, Limits limits,
-                                              int* error) {
+                                              int* error, ResponseObserver observer) {
   if (stream == nullptr) {
     if (error != nullptr) *error = UV_EINVAL;
     return nullptr;
@@ -707,11 +711,18 @@ std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, L
   auto connection = std::shared_ptr<Connection>(new Connection());
   connection->impl_->stream = std::move(stream);
   connection->impl_->limits = limits;
+  connection->impl_->observer = std::move(observer);
   if (error != nullptr) *error = 0;
   return connection;
 }
 
 std::shared_ptr<Stream> Connection::stream() const { return impl_->stream; }
+
+std::uint64_t Connection::responses_written() const noexcept { return impl_->responses_written; }
+std::uint64_t Connection::body_bytes_written() const noexcept {
+  return impl_->body_bytes_written;
+}
+int Connection::last_response_status() const noexcept { return impl_->last_status; }
 
 const Limits& Connection::limits() const { return impl_->limits; }
 
@@ -846,10 +857,10 @@ Task<Result<void>> Connection::WriteRequestHead(const Request& request, CancelTo
   co_return Result<void>();
 }
 
-Task<Result<void>> Connection::WriteResponseHead(const Response& response, CancelToken token) {
+Result<void> Connection::PrepareResponseHead(const Response& response, std::string* out) {
   {
     const int rc = ValidateHead(response.headers);
-    if (rc != 0) co_return Error(rc);
+    if (rc != 0) return Error(rc);
   }
 
   Response head = response;
@@ -880,7 +891,7 @@ Task<Result<void>> Connection::WriteResponseHead(const Response& response, Cance
   } else if (head.headers.Has("Content-Length")) {
     std::uint64_t value = 0;
     const int rc = ParseLength(*head.headers.Get("Content-Length"), &value);
-    if (rc != 0) co_return Error(rc);
+    if (rc != 0) return Error(rc);
     impl_->write = Impl::Write::kLength;
     impl_->write_remaining = value;
   } else {
@@ -900,8 +911,17 @@ Task<Result<void>> Connection::WriteResponseHead(const Response& response, Cance
 
   impl_->ApplyKeepAlive(head.headers, head.minor_version, true);
 
-  const std::string bytes = SerializeResponseHead(head);
+  *out = SerializeResponseHead(head);
+  impl_->last_status = head.status;
+  return Result<void>();
+}
+
+Task<Result<void>> Connection::WriteResponseHead(const Response& response, CancelToken token) {
+  std::string bytes;
+  UVPP_TRY_VOID(PrepareResponseHead(response, &bytes));
   UVPP_TRY_VOID(co_await impl_->stream->Write(bytes, token));
+  ++impl_->responses_written;
+  if (impl_->observer) impl_->observer(impl_->last_status);
   co_return Result<void>();
 }
 
@@ -916,6 +936,7 @@ Task<Result<std::size_t>> Connection::WriteBody(std::string_view data, CancelTok
       auto written = co_await impl_->stream->Write(data, token);
       if (!written) co_return Error(written.error());
       impl_->written += *written;
+      impl_->body_bytes_written += *written;
       co_return *written;
     }
 
@@ -927,6 +948,7 @@ Task<Result<std::size_t>> Connection::WriteBody(std::string_view data, CancelTok
           co_await impl_->stream->WriteV(std::span<const std::string_view>(parts, 3), token);
       if (!written) co_return Error(written.error());
       impl_->written += data.size();
+      impl_->body_bytes_written += data.size();
       co_return data.size();
     }
 
@@ -980,8 +1002,30 @@ Task<Result<void>> Connection::WriteResponse(const Response& response, std::stri
   if (!chunked && !head.headers.Has("Content-Length") && StatusAllowsBody(head.status)) {
     head.headers.Set("Content-Length", std::to_string(body.size()));
   }
+  // Buffered case: head and body are both known, so they leave as one segment.
+  // Writing them separately doubles the packet count and used to add 40 ms of
+  // Nagle + delayed-ACK latency to every small response.
+  if (!body.empty()) {
+    std::string bytes;
+    UVPP_TRY_VOID(PrepareResponseHead(head, &bytes));
+    if (impl_->write == Impl::Write::kLength) {
+      const std::string_view parts[2] = {bytes, body};
+      auto wrote =
+          co_await impl_->stream->WriteV(std::span<const std::string_view>(parts, 2), token);
+      if (!wrote) co_return Error(wrote.error());
+      impl_->written += body.size();
+      impl_->body_bytes_written += body.size();
+      ++impl_->responses_written;
+      if (impl_->observer) impl_->observer(impl_->last_status);
+      co_return co_await EndBody(token);
+    }
+    UVPP_TRY_VOID(co_await impl_->stream->Write(bytes, token));
+    ++impl_->responses_written;
+    if (impl_->observer) impl_->observer(impl_->last_status);
+    UVPP_TRY_VOID(co_await WriteBody(body, token));
+    co_return co_await EndBody(token);
+  }
   UVPP_TRY_VOID(co_await WriteResponseHead(head, token));
-  if (!body.empty()) UVPP_TRY_VOID(co_await WriteBody(body, token));
   UVPP_TRY_VOID(co_await EndBody(token));
   co_return Result<void>();
 }

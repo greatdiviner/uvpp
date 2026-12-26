@@ -229,7 +229,15 @@ class UVPP_API Stream {
 struct ListenOptions {
   /// Also caps the accept queue: beyond it a new connection is closed at once
   /// instead of being queued (a full queue must push back).
-  int backlog = 128;
+  ///
+  /// 1024 rather than 128: at 128 a burst of connects overflows the kernel SYN
+  /// queue and 1 s retransmit turns into a hard ceiling of a few hundred
+  /// connections per second - measured 216/s against 3600/s for the same
+  /// workload on nginx (R-13).
+  int backlog = 1024;
+
+  /// Accepted connections get `TCP_NODELAY`. See `Tcp::SetAcceptNoDelay`.
+  bool tcp_no_delay = true;
 };
 
 /// The accepting half: "give me the next connection, whatever the transport is".
@@ -315,7 +323,7 @@ class UVPP_API TcpListener final : public Listener {
   static Result<std::shared_ptr<TcpListener>> Listen(Loop* loop, const Endpoint& local,
                                                      ListenOptions options = {});
   /// Same, on `Loop::Current()`; `UV_EBADF` when called off a loop thread.
-  static Result<std::shared_ptr<TcpListener>> Listen(const Endpoint& local, int backlog = 128);
+  static Result<std::shared_ptr<TcpListener>> Listen(const Endpoint& local, int backlog = 1024);
   /// Wraps a `Tcp` that is already bound and listening in queue mode.
   static std::shared_ptr<TcpListener> Create(std::shared_ptr<Tcp> server);
 

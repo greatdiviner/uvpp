@@ -26,6 +26,32 @@ using namespace std::chrono_literals;
 
 namespace uvpp_audit {
 
+/// JSON string escaping for the access log. Only the characters that must be
+/// escaped are touched; the values are peer/target/error strings, which come off
+/// the wire and therefore must never be pasted raw into a log line.
+std::string JsonEscape(std::string_view in) {
+  std::string out;
+  out.reserve(in.size());
+  for (const char c : in) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (static_cast<unsigned char>(c) < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+          out += buf;
+        } else {
+          out.push_back(c);
+        }
+    }
+  }
+  return out;
+}
+
 std::string PercentDecode(std::string_view in) {
   std::string out;
   out.reserve(in.size());
@@ -95,7 +121,9 @@ using uvpp::http::ContentOptions;
 using uvpp::http::RequestContext;
 using uvpp::http::Response;
 using uvpp::http::Server;
+using uvpp::http::AccessRecord;
 using uvpp::http::ServerOptions;
+using uvpp::http::ServerStats;
 using uvpp::http::ServeContent;
 
 Task<void> Run(std::vector<std::string> args) {
@@ -222,6 +250,32 @@ Task<void> Run(std::vector<std::string> args) {
   const Endpoint bind = HasArg(args, "--ipv6")
                             ? Endpoint::AnyIpv6(static_cast<std::uint16_t>(port))
                             : Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port));
+  // R-17：结构化访问日志。写成 JSON Lines，一行一条，字段固定，便于审计脚本
+  // 逐条断言；计数器始终存在（`/stats`），日志文件按需开启。
+  const std::string& access_log_path = ArgValue(args, "--access-log");
+  if (!access_log_path.empty()) {
+    auto sink = std::make_shared<std::ofstream>(access_log_path, std::ios::trunc);
+    if (!*sink) {
+      std::fprintf(stderr, "ACCESS_LOG_OPEN_FAILED %s\n", access_log_path.c_str());
+      co_return;
+    }
+    options.access_log = [sink](const AccessRecord& r) {
+      std::string line = "{\"peer\":\"" + JsonEscape(r.peer) + "\",\"method\":\"" +
+                         JsonEscape(r.method) + "\",\"target\":\"" + JsonEscape(r.target) +
+                         "\",\"status\":" + std::to_string(r.status) +
+                         ",\"body_bytes\":" + std::to_string(r.body_bytes) +
+                         ",\"duration_us\":" + std::to_string(r.duration.count()) +
+                         ",\"request_index\":" + std::to_string(r.request_index) +
+                         ",\"keep_alive\":" + (r.keep_alive ? "true" : "false") +
+                         ",\"websocket\":" + (r.websocket ? "true" : "false") +
+                         ",\"error\":\"" + JsonEscape(r.error != nullptr ? r.error : "") +
+                         "\"}\n";
+      (*sink) << line;
+      sink->flush();
+    };
+  }
+  if (HasArg(args, "--log-requests")) options.log_requests = true;
+
   auto listened = Server::Listen(loop, bind, std::move(options));
   if (!listened) {
     std::fprintf(stderr, "listen: %s\n", uvpp::StrError(listened.error()).c_str());
@@ -229,6 +283,29 @@ Task<void> Run(std::vector<std::string> args) {
     co_return;
   }
   std::shared_ptr<Server> server = *listened;
+
+  // 计数器快照（R-17 的“计数”一半）。同一 loop 线程读，值自洽。
+  std::weak_ptr<Server> weak_server = server;
+  server->OnGet("/stats", [weak_server](RequestContext& ctx) -> Task<void> {
+    std::shared_ptr<Server> alive = weak_server.lock();
+    if (!alive) {
+      co_await ctx.Respond(503, "gone");
+      co_return;
+    }
+    const ServerStats st = alive->stats();
+    std::string body = "{\"connections\":" + std::to_string(st.connections) +
+                       ",\"requests\":" + std::to_string(st.requests) +
+                       ",\"responses_1xx\":" + std::to_string(st.responses_1xx) +
+                       ",\"responses_2xx\":" + std::to_string(st.responses_2xx) +
+                       ",\"responses_3xx\":" + std::to_string(st.responses_3xx) +
+                       ",\"responses_4xx\":" + std::to_string(st.responses_4xx) +
+                       ",\"responses_5xx\":" + std::to_string(st.responses_5xx) +
+                       ",\"generated_4xx\":" + std::to_string(st.generated_4xx) +
+                       ",\"generated_5xx\":" + std::to_string(st.generated_5xx) +
+                       ",\"websocket_upgrades\":" + std::to_string(st.websocket_upgrades) +
+                       ",\"body_bytes\":" + std::to_string(st.body_bytes) + "}";
+    co_await ctx.RespondJson(200, body);
+  });
 
   server->OnGet("/", [](RequestContext& ctx) -> Task<void> {
     ContentOptions content;
@@ -271,8 +348,12 @@ Task<void> Run(std::vector<std::string> args) {
   });
   server->OnGet("/large", [](RequestContext& ctx) -> Task<void> {
     static const std::string payload(1024 * 1024, 'x');
+    // Derived once: an empty `etag` makes ServeContent() hash the whole
+    // representation on every request, which is 1 MiB of FNV per Range hit.
+    static const std::string tag = uvpp::http::MakeETag(payload);
     ContentOptions content;
     content.content_type = "application/octet-stream";
+    content.etag = tag;
     content.last_modified = 1700000000;
     auto result = co_await ServeContent(ctx, payload, content);
     (void)result;

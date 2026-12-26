@@ -7,7 +7,11 @@
 
 #include <uv.h>
 
+#include <uvpp/observability/log.h>
+
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <string>
 #include <utility>
@@ -109,9 +113,51 @@ Task<void> DrainInboundErrorClose(std::shared_ptr<Stream> stream) {
   }
 }
 
+/// 请求级别的访问记录作用域：任何出口（`break` / `continue` / `co_return`）
+/// 都会把这一条请求结算一次，所以框架自己生成的 4xx/5xx 不会漏计。
+class AccessScope {
+ public:
+  AccessScope(Server* server, std::shared_ptr<Connection> connection, AccessRecord record,
+              std::chrono::steady_clock::time_point started)
+      : server_(server),
+        connection_(std::move(connection)),
+        record_(std::move(record)),
+        started_(started) {}
+
+  AccessScope(const AccessScope&) = delete;
+  AccessScope& operator=(const AccessScope&) = delete;
+
+  ~AccessScope() { Finish(); }
+
+  void Finish() {
+    if (done_) return;
+    done_ = true;
+    record_.status = connection_ != nullptr ? connection_->last_response_status() : 0;
+    record_.body_bytes =
+        connection_ != nullptr ? connection_->body_bytes_written() : 0;
+    record_.keep_alive = connection_ != nullptr && connection_->keep_alive();
+    record_.duration = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - started_);
+    server_->EmitAccess(record_);
+  }
+
+  AccessRecord& record() noexcept { return record_; }
+
+ private:
+  Server* server_;
+  std::shared_ptr<Connection> connection_;
+  AccessRecord record_;
+  std::chrono::steady_clock::time_point started_;
+  bool done_ = false;
+};
+
 }  // namespace
 
 // --- RequestContext ---------------------------------------------------------
+
+bool RequestContext::response_compression_enabled() const noexcept {
+  return options_ != nullptr && options_->compression.enabled;
+}
 
 Loop* RequestContext::loop() const noexcept {
   if (connection_ == nullptr || !connection_->stream()) return nullptr;
@@ -342,6 +388,73 @@ Task<Result<StopReport>> Server::Shutdown(std::chrono::milliseconds grace, Cance
   co_return report;
 }
 
+ServerStats Server::stats() const noexcept {
+  // Every counter is bumped from the connection coroutines, which all run on
+  // this server's loop thread, so a plain field copy is self-consistent. The
+  // snapshot is meant to be read on that same loop (a `/stats` route, a signal
+  // handler posted to the loop), which is how the audit server uses it.
+  ServerStats out;
+  out.connections = stats_.connections;
+  out.requests = stats_.requests;
+  out.responses_1xx = stats_.responses_1xx;
+  out.responses_2xx = stats_.responses_2xx;
+  out.responses_3xx = stats_.responses_3xx;
+  out.responses_4xx = stats_.responses_4xx;
+  out.responses_5xx = stats_.responses_5xx;
+  out.generated_4xx = stats_.generated_4xx;
+  out.generated_5xx = stats_.generated_5xx;
+  out.websocket_upgrades = stats_.websocket_upgrades;
+  out.body_bytes = stats_.body_bytes;
+  return out;
+}
+
+void Server::EmitAccess(const AccessRecord& record) noexcept {
+  switch (record.status / 100) {
+    case 1: ++stats_.responses_1xx; break;
+    case 2: ++stats_.responses_2xx; break;
+    case 3: ++stats_.responses_3xx; break;
+    case 4: ++stats_.responses_4xx; break;
+    case 5: ++stats_.responses_5xx; break;
+    default: break;
+  }
+  const bool generated = record.error != nullptr && record.error[0] != '\0';
+  if (generated && record.status >= 400 && record.status < 500) ++stats_.generated_4xx;
+  if (generated && record.status >= 500) ++stats_.generated_5xx;
+  if (record.websocket) ++stats_.websocket_upgrades;
+  if (record.body_bytes != 0) stats_.body_bytes += record.body_bytes;
+
+  if (options_.access_log) options_.access_log(record);
+  if (!options_.log_requests) return;
+
+  // One structured line per request: 4xx warn, 5xx error, everything else info.
+  // Fields follow the OpenTelemetry HTTP semantic conventions closely enough
+  // that a collector can index them without a translation layer.
+  log::Level level = log::Level::kInfo;
+  if (record.status >= 500) {
+    level = log::Level::kError;
+  } else if (record.status >= 400) {
+    level = log::Level::kWarn;
+  }
+  std::string status_text = std::to_string(record.status);
+  std::string duration_ms = std::to_string(record.duration.count() / 1000.0);
+  std::string bytes = std::to_string(record.body_bytes);
+  std::string index = std::to_string(record.request_index);
+  const log::FieldValue fields[] = {
+      {"http.request.method", log::ValueKind::kString, record.method, 0, 0, 0.0, false},
+      {"url.path", log::ValueKind::kString, record.target, 0, 0, 0.0, false},
+      {"http.response.status_code", log::ValueKind::kString, status_text, 0, 0, 0.0, false},
+      {"http.response.body.size", log::ValueKind::kString, bytes, 0, 0, 0.0, false},
+      {"http.request.duration_ms", log::ValueKind::kString, duration_ms, 0, 0, 0.0, false},
+      {"network.peer.address", log::ValueKind::kString, record.peer, 0, 0, 0.0, false},
+      {"http.request.index", log::ValueKind::kString, index, 0, 0, 0.0, false},
+      {"http.request.keep_alive", log::ValueKind::kString,
+       record.keep_alive ? std::string_view("true") : std::string_view("false"), 0, 0, 0.0, false},
+      {"http.error", log::ValueKind::kString,
+       std::string_view(record.error != nullptr ? record.error : ""), 0, 0, 0.0, false},
+  };
+  log::Default().LogWithFields(level, "http.access", record.target, fields);
+}
+
 void Server::Close() noexcept {
   if (listener_) listener_->Close();
   sessions_.CloseAll();
@@ -352,6 +465,7 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
   std::shared_ptr<Stream> stream = std::move(raw);
   if (!stream || !stream->IsOpen()) co_return;
   const std::string peer = stream->PeerName();
+  ++stats_.connections;
 
   if (options_.max_connections != 0 && sessions_.size() > options_.max_connections) {
     stream->Close();
@@ -402,6 +516,12 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
       head.headers.Set("Connection", "close");
       head.headers.Set("Content-Type", "text/plain; charset=utf-8");
       co_await connection->WriteResponse(head, StatusText(503));
+      AccessRecord refused;
+      refused.peer = peer;
+      refused.status = 503;
+      refused.request_index = served + 1;
+      refused.error = "shutting_down";
+      EmitAccess(refused);
       error_close = true;
       break;
     }
@@ -427,11 +547,29 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
         head.headers.Set("Connection", "close");
         head.headers.Set("Content-Type", "text/plain; charset=utf-8");
         co_await connection->WriteResponse(head, StatusText(head.status));
+        AccessRecord failed;
+        failed.peer = peer;
+        failed.status = head.status;
+        failed.request_index = served + 1;
+        failed.error = "head_error";
+        EmitAccess(failed);
         error_close = true;
       }
       break;
     }
     Request request = std::move(*read);
+    ++stats_.requests;
+    // One record per answered request. The scope settles it on every exit path,
+    // so a framework-generated 4xx/5xx is logged and counted exactly like a
+    // handler's own response (R-17).
+    AccessRecord access;
+    access.peer = peer;
+    access.method = request.method_text;
+    access.target = request.target;
+    access.minor_version = request.minor_version;
+    access.request_index = served + 1;
+    AccessScope access_scope(this, connection, std::move(access),
+                             std::chrono::steady_clock::now());
     const std::vector<std::string> hosts = request.headers.GetAll("Host");
     const bool bad_host =
         request.minor_version >= 1
@@ -444,6 +582,7 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
       head.reason = StatusText(400);
       head.headers.Set("Connection", "close");
       head.headers.Set("Content-Type", "text/plain; charset=utf-8");
+      access_scope.record().error = "bad_host";
       co_await connection->WriteResponse(head, "Bad Request");
       error_close = true;
       break;
@@ -455,6 +594,7 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
       head.reason = StatusText(400);
       head.headers.Set("Connection", "close");
       head.headers.Set("Content-Type", "text/plain; charset=utf-8");
+      access_scope.record().error = "unsafe_target";
       co_await connection->WriteResponse(head, "Bad Request");
       error_close = true;
       break;
@@ -471,6 +611,7 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
       head.reason = StatusText(417);
       head.headers.Set("Connection", "close");
       head.headers.Set("Content-Type", "text/plain; charset=utf-8");
+      access_scope.record().error = "expectation";
       co_await connection->WriteResponse(head, StatusText(417));
       error_close = true;
       break;
@@ -503,6 +644,8 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
         head.reason = StatusText(head.status);
         head.headers.Set("Connection", "close");
         head.headers.Set("Content-Type", "text/plain; charset=utf-8");
+        access_scope.record().error =
+            head.status == 408 ? "body_timeout" : "body";
         co_await connection->WriteResponse(head, StatusText(head.status));
         error_close = true;
         break;
@@ -541,6 +684,11 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
           ctx.peer_ = peer;
           ctx.responded_ = true;
           ctx.upgraded_ = true;
+          access_scope.record().websocket = true;
+          access_scope.record().error = "";
+          // The upgrade handshake is answered here; the frame session that
+          // follows is not a request, so the record is settled before it starts.
+          access_scope.Finish();
           co_await (*upgrade.upgrade)(ctx, *upgraded);
           std::shared_ptr<ws::Connection> framed = *upgraded;
           if (!framed->closed()) {
@@ -563,6 +711,7 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
       head.headers.Set("Content-Type", "text/plain; charset=utf-8");
       if (!options_.server_header.empty()) head.headers.Set("Server", options_.server_header);
       head.headers.Set("Connection", "close");
+      access_scope.record().error = "connect";
       co_await connection->WriteResponse(head, "Method Not Allowed");
       co_return;
     }
@@ -591,6 +740,7 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
         head.headers.Set("Keep-Alive", value);
       }
       const char* text = not_allowed ? "Method Not Allowed" : "Not Found";
+      access_scope.record().error = not_allowed ? "method" : "not_found";
       co_await connection->WriteResponse(head, text);
       ++served;
       if (options_.max_requests_per_connection > 0 &&
@@ -626,6 +776,7 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
       head.headers.Set("Content-Type", "text/plain; charset=utf-8");
       head.headers.Set("Connection", "close");
       if (!options_.server_header.empty()) head.headers.Set("Server", options_.server_header);
+      access_scope.record().error = "handler_silent";
       co_await connection->WriteResponse(head, "handler returned without a response");
       error_close = true;
       break;
