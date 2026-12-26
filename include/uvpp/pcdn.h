@@ -14,7 +14,9 @@
 #include <uvpp/pcdn/piece.h>
 #include <uvpp/pcdn/resource.h>
 #include <uvpp/pcdn/resource/catalog.h>
+#include <uvpp/pcdn/resource/data_plane.h>
 #include <uvpp/pcdn/resource/deploy.h>
+#include <uvpp/pcdn/resource/downloader.h>
 #include <uvpp/pcdn/resource/file_id.h>
 #include <uvpp/pcdn/resource/layout.h>
 #include <uvpp/pcdn/resource/query.h>

@@ -11,6 +11,8 @@ set(UVPP_PCDN_SOURCES
   src/pcdn/resource/catalog.cc
   src/pcdn/resource/query.cc
   src/pcdn/resource/deploy.cc
+  src/pcdn/resource/data_plane.cc
+  src/pcdn/resource/downloader.cc
 )
 
 set(UVPP_PCDN_TRANSFER_SOURCES

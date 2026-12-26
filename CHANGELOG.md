@@ -1,3 +1,48 @@
+## 5.6.4
+
+### PCDN 资源面 P5（T6+T7）：节点数据面与客户端下载器内核（v5.6.4）
+
+- **新增公有头** `<uvpp/pcdn/resource/data_plane.h>`：§8/§9/§10 全量编解码与判定。
+  `BlockRequest(0x0040)` 6 个 Tag / `BlockResponse(0x0041)` 10 个 Tag；`PieceRequest(0x0050)` 6 个 Tag /
+  `PieceResponse(0x0051)` 7 个 Tag + 嵌套 `PieceData`（`0x0201`–`0x0204`）；`DeleteBlockCommandRequest/Response(0x0060/0x0061)`。
+  `PieceIdList` 与 `BlockIdList` 同为 `u32 count + u32[]` 大端，但上限 128（默认批 64）而不是 1024，各守各的上限。
+  `PieceResponse` 体上限 1 MiB + 64 KiB 余量，超过 `UV_EMSGSIZE`；`PieceLength` 必须等于 `PieceData` 实测长度，
+  否则整条 `UV_EPROTO`。
+- **节点侧判定**（`DecideBlockRequest`）：顺序写死为 ticket → 资源存在 → 资源身份 → `block_id` 合法 → 本地块存在 →
+  块 hash → 块完整。**节点自己算 `SHA256(file_id)`，从不信任客户端给的摘要**——`file_id` 差一个字符就是
+  `kResourceIdentityMismatch`（§8.1 第 10 条：直接拒绝并断开）。`AcceptStatus == 0` 才是接受。
+  `CheckBlockResponse` 把客户端 7 条检查（文件摘要/块号/块 hash/BlockSize/PieceSize/片数/RequestId）全部钉死。
+- **piece 批次校验**（`ValidatePieceRequest`）：`piece_id` 是全局编号，`piece_id / 8192 == block_id`、
+  在文件范围内、在块范围内（末尾短块 `index < block_piece_count`）；**同批重复 piece_id 直接拒绝**
+  （客户端 bug，放过等于替它把同一份 8 KiB 再吐一遍）；批次里只要有一个非法 piece 就整批拒绝，不返部分结果。
+- **删除/隔离命令**（`DecideDelete`）：`auth` → 过期 → 本地有无 → `SourceUrl` 复核 → 本地 hash 比对。
+  本地已等于 `ExpectedBlockHash` → `kAlreadyCorrect`（**绝不删**）；只等于 `TargetBadHash` 才
+  `kQuarantined`（默认隔离）或 `kDeleted`（`force_delete=1`）；两者都不等 → `kHashMismatch` 停下报异常；
+  找不到 → `kNotFound`（幂等：重复执行不会动后来部署的正确数据）。`DeleteSucceeded()` 是 0/1/2/3→true、
+  4/5/6/7→false 的**唯一**映射处，`ValidateDeleteResponse` 据此抓出自相矛盾的响应。
+- **新增公有头** `<uvpp/pcdn/resource/downloader.h>`：`BlockReassembler`（固定 `block_length` 缓冲区 + piece 位图）。
+  按 `piece_id` 直接写到 `index * 8192`，乱序到达零排序；`piece_id / 8192 != block_id` 或 `index >= piece_count`
+  当场 `UV_EINVAL`（越界写入防线）；末尾片长度按余数（完整片 8192，尾片可短），长度不符 `UV_EPROTO`；
+  重复写入同一 piece 幂等并计 `duplicate_count`；`MissingPieces(max)` 升序、可直接喂 `PieceRequest::piece_ids`；
+  `Verify()` 缺片 `UV_EAGAIN`、hash 不符 `UV_EPROTO`（必须 `Reset()` 重下，`Reset` 不清 `duplicate_count`）。
+- **节点健康**（`NodeHealthTracker`）：硬错误（hash 不符/ticket 失败/资源身份不符）一次即熔断，
+  软错误（超时/限流/临时不可用）连续 `soft_failure_threshold`（默认 3）次才熔断；退避
+  `base * 2^(n-1)` 封顶 30 s，带**确定性** ±20% 抖动（由 `node_id` + 尝试次数派生：同节点同次失败同值，可断言，
+  不同节点互相错开）；EMA RTT（默认窗口 4，一次 1 s 抖动不会让排名翻转）；`Score()` 全整数：
+  EMA RTT（无样本用 `unknown_rtt_penalty_us`） + 连续失败 × 50 ms + 熔断额外 1 天。
+- **测试**：`tests/unit/pcdn/test_data_plane.cc` **22 项** + `tests/unit/pcdn/test_block_downloader.cc` **16 项**（共 38 项）。
+  覆盖 §17.6 数据面 16 条中可在无网络层验证的全部条目（错误 file_id/block/hash/过期 ticket 拒绝、不存在与越界 piece 拒绝、
+  全局 piece ID 解析、乱序重组、重复不破坏数据、缺失补请、越界写入被阻止、长度错误拒绝、同内容不同 block 不被错误接受）、
+  §17.5 第 11–13 条（删除只匹配目标错误 hash、本地已正确不得删、两者都不匹配停止操作）与删除命令两条专项，
+  以及端到端「乱序 + 丢包 + 重复三轮收敛后 block hash 与整文件 SHA-256 一致」。全量单测 **1107 项 0 失败**；
+  本模块以 `-fsanitize=address,undefined` 单独编译运行（3000 次四类控制消息往返 + 逐条模糊/截断、300 份 PieceResponse 模糊、
+  2000 次节点判定、1000 次删除判定、40 轮重组器乱序/重复/越界、3000 次健康表操作）无报告；
+  `scripts/ci/check_layers.py` 通过（0 new violations, 42 grandfathered）。
+- **本批未做（随 P6 落地，不声称已验收）**：绑定 loop 与 QUIC/加密 KCP 的数据面服务端与连接池、
+  piece 读取的背压/限速/连接管理（需要真实套接字与限流器接线）、断点 bitmap 持久化与原子落盘（`fsync`/rename）、
+  整文件最终校验的落盘集成、§17.6 第 14–16 条需要真实对端连接的三条（换节点重试、断开连接）、
+  以及 §17.7 的 TSan / 慢网 RSS 实测。本批交付的是它们全部的字节格式与判定内核。
+
 ## 5.6.3
 
 ### PCDN 资源面 P4（T4+T5）：查询判定与部署表决（v5.6.3）

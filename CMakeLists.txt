@@ -1116,6 +1116,8 @@ if(UVPP_BUILD_TESTS)
     tests/unit/pcdn/test_resource_catalog.cc
     tests/unit/pcdn/test_resource_query.cc
     tests/unit/pcdn/test_block_deploy.cc
+    tests/unit/pcdn/test_data_plane.cc
+    tests/unit/pcdn/test_block_downloader.cc
     tests/unit/pcdn/test_cancel_resource.cc
     tests/unit/core/test_config.cc
     tests/unit/core/test_store.cc
