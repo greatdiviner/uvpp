@@ -215,6 +215,45 @@ write=1002  read=1000  epoll_ctl=4  epoll_pwait=450  sendmsg=0  recvmsg=0  futex
 
 **注意倍数随形状剧烈变化**：pipeline=8 时只有 1.19×，pipeline=128 时 6.9×。**1.19× 那个数字衡量的是"两个客户端一样快时的差距"，6.9× 衡量的是"服务端本身差多少"。** 对外引用必须连带形状一起说。
 
+## HTTP 层：与 nginx 同量级（91%），每请求 CPU 更低
+
+裸 echo 测的是 socket 层。真实服务走 HTTP，这一层受协议约束，量级完全不同，必须单独测。
+
+**同一客户端、同一台机器、都绑核、1 KB 响应体、keep-alive + 自动重连，conns=8、requests=2000，3 轮交替：**
+
+| | 三轮 QPS | 中位 | 每请求 CPU |
+|---|---|---|---|
+| nginx 1.18（静态文件） | 73,910 / 75,041 / 73,994 | **73,994** | 10.95 µs（user 6.02 + sys 4.93） |
+| uvpp（`--mode server`） | 67,418 / 69,441 / 67,164 | **67,418** | **10.10 µs**（user 5.65 + sys 4.45） |
+
+**uvpp 吞吐是 nginx 的 91%，每请求 CPU 低 8%。** 服务端每请求 1.000 read + 0.998 writev + 0.002 epoll_ctl，响应头 4 行（nginx 8 行）。
+
+**为什么 HTTP 只有 67k 而裸 echo 有 6.36M**：HTTP/1.1 每请求必须 1 次 write + 1 次 read，无法批量化；裸 echo 在 pipeline=128 时每请求只有 0.016 次 syscall。**93 倍的差距是协议给的，不是实现给的。**
+
+**测 HTTP 必须处理 `Connection: close`。** nginx 默认 `keepalive_requests 100`，连接跑满 100 个请求就关闭。不重连的客户端会在第 101 个请求上失败，如果把失败当结束、又按名义请求数算 QPS，会得到虚高 5 倍的假数字（这个坑本项目踩过）。bench 的 `Drive` 每轮检查 `Connection::keep_alive()`，为 false 就重连。
+
+**复现（nginx 最小配置）：**
+
+```nginx
+worker_processes 1;
+error_log /tmp/nginx_err.log warn;
+events { worker_connections 1024; use epoll; }
+http {
+  access_log off;
+  sendfile on;
+  tcp_nopush on;
+  default_type text/plain;
+  server { listen 21501 backlog=512; location / { root /tmp/www; } }
+}
+```
+
+```bash
+head -c 1024 /dev/zero | tr '\0' 'x' > /tmp/www/index.html
+taskset -c 0 nginx -c /tmp/nginx.conf -p /tmp/
+taskset -c 1 ./build/uvpp_bench_io_path --mode client --port 21501 \
+        --conns 8 --requests 2000 --no-latency
+```
+
 ## 限制（读数字前必须知道）
 
 - 客户端与服务端同机、同 loopback、无 netem、无公网 CDN：**绝对 QPS 不可跨机比较**，只能同机前后对比。历史审计（`docs/HTTP-WS-TLS-AUDIT-FINAL.md`）里 15,503 QPS vs nginx 9,792 是另一套负载（1 KiB 响应、单进程模型），两者不要混着念。
