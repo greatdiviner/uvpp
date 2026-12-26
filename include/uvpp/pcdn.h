@@ -13,6 +13,8 @@
 #include <uvpp/pcdn/pcdn_server.h>
 #include <uvpp/pcdn/piece.h>
 #include <uvpp/pcdn/resource.h>
+#include <uvpp/pcdn/resource/resource_codec.h>
+#include <uvpp/pcdn/resource/resource_protocol.h>
 #include <uvpp/pcdn/transfer.h>
 #include <uvpp/pcdn/transfer/piece_source.h>
 #include <uvpp/pcdn/transfer/range.h>

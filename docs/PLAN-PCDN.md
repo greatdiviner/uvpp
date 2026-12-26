@@ -256,7 +256,7 @@ v3.62 在此基础上补齐**轻量、无依赖的指标聚合框架**：`Metric
 | 块身份 | `pcdn::piece::Key{Group uint64, Index uint32}`，`Group` 注释为「块内容哈希」 | 权威身份 = `file_digest(32B) + block_id(uint32)` | **权威身份上移到 `pcdn::resource::BlockKey`**；`piece::Cache` 保留为内存缓存组件，`Group` 降级为「调用方给的派生键」，由 `block::Store` 在 meta 中保存完整 `BlockKey` 以便冲突检测。派生键不得用于任何跨节点/跨进程判定 |
 | 片编号 | `piece::Index` 为块内序号 | `piece_id` 为**文件范围全局编号**（`piece_id / 8192` = block_id） | 数据面统一用全局 `piece_id`；进入 `piece::Cache` 时按 `Index = piece_id % 8192` 映射，映射函数只在布局模块里写一次 |
 | 常量 | 未集中定义 | `67108864` / `8192` / `8192 pieces` 永久固定 | 新增 `BlockLayout`/`PieceLayout`，常量单点定义，业务代码禁止手写乘除；加编译期断言 |
-| 资源身份 | `pcdn::resource::Registry` 用 `Slot`/`Kind` 等抽象标识 | `file_id = scheme://host/path`（去 query/fragment/默认端口）→ `SHA256` | 新增 `FileIdBuilder` + `file_digest`；`Registry` 的键改为 `file_digest`，`file_id` 原文只存在于 `ResourceCatalog`（PG/内存），绝不进 Redis |
+| 资源身份 | `pcdn::resource::Registry` 用 `Slot`/`Kind` 等抽象标识 | `file_id = host/path`（**不含 scheme**、不含 query/fragment/默认端口）→ `SHA256` | 新增 `FileIdBuilder` + `file_digest`；`Registry` 的键改为 `file_digest`，`file_id` 原文只存在于 `ResourceCatalog`（PG/内存），绝不进 Redis；`file_id` 里没有 scheme，实际下载用哪个 scheme 只能取自 `source_url` |
 | 摘要 | `core/hash.h` 已有 `kSha256`（流式） | `SHA256(file_id)`、`SHA256(block 原始字节)` | 直接复用 `core/hash.h`，不新引密码学库；ws 的 SHA-1 实现不动 |
 | 票据 | `pcdn_server.h` 的 `TicketValidator::Validate(ticket, now)` 只携带 peer/group | ticket 绑定 `file_digest`、block 范围、客户端、节点范围、权限位、nonce、签名 | 扩展 `Ticket` claim 结构（`file_digest` + block range + perms + exp + nonce），`TicketValidator` 接口签名不变，签名仍走 `signaling::TicketSigner`（HMAC-SHA256） |
 | 线格式 | p2p 协商用 `uvnp_v2.proto` 的 proto3 wire（`src/p2p_wire.cc`） | 资源面统一信封 `Magic 0x5550 + Version + Flags + MessageType + RequestId + Status + PayloadLength + TLV` | **两个域并存、不互相复用**：uvnp v2 只管 p2p 协商；资源面（部署/节点列表/数据面/删除）全部走新信封。理由：proto wire 没有消息级 `Status` 与 `RequestId` 语义，混用会出现两套错误模型 |
@@ -266,11 +266,11 @@ v3.62 在此基础上补齐**轻量、无依赖的指标聚合框架**：`Metric
 
 | 批次 | 覆盖任务 | 交付物 | 依赖 | 完成判据 |
 | --- | --- | --- | --- | --- |
-| **P1** | T0 | `resource_protocol.h`（信封/MessageType/Status）、`resource_codec.h`（TLV 编解码 + 深度与长度上限）、单测 | 无 | 全字段往返；截断/超长/非法 Length/重复关键 Tag 均返回明确错误；fuzz 不崩溃 |
+| **P1** ✅ v5.6.0 | T0 | `resource_protocol.h`（信封/MessageType/Status）、`resource_codec.h`（TLV 编解码 + 深度与长度上限）、单测 21 项 | 无 | 全字段往返；截断/超长/非法 Length/重复关键 Tag 均返回明确错误；fuzz 不崩溃（已达成：943 单测 0 失败、ASan/UBSan 无报告） |
 | **P2** | T1 | `file_id.h`、`layout.h`（Block/Piece）、`uint32` 边界检查、单测 | P1 | 覆盖任务书 §17.1/17.2/17.3 共 29 条用例；`block_count`/`piece_count` 越过 `UINT32_MAX` 拒绝 |
 | **P3** | T2、T3 | `redis_index.h`（二进制 key、TLV value、pipeline、TTL、损坏忽略）、`catalog.h`（`ResourceCatalog` 内存实现 + PG 实现） | P2 | Redis 全库扫描不含 `file_id`/URL 明文；digest 含 `0x00`/冒号可读写；Redis 清空后可由 catalog 重建 |
-| **P4** | T4、T5 | 索引服务查询链路（分页、游标、节点选择、ticket 签发）、部署链路（HEAD/GET 探测、Range 检测、`Content-Encoding` 解码、流式 SHA-256、多节点严格多数表决、争议标记） | P3 | 3 节点一致确认；2:1 确认；平票/票数不足不确认；已确认 hash 冲突不覆盖；忽略 Range 判失败 |
-| **P5** | T6、T7 | 节点数据面（`BlockRequest`/`PieceRequest` 批读、背压、限速）、客户端下载器（乱序重组、去重、缺失补请、block 校验、节点切换、原子落盘） | P2、P4 | 端到端下载后逐 block hash 通过、整文件 SHA-256 与源一致；错误 block 不落最终文件 |
+| **P4** | T4、T5 | 索引服务查询链路（分页、游标、节点选择、ticket 签发）、部署链路（`DeployType` 双模式、HEAD/GET 探测、Range 检测、`Content-Encoding` 解码、流式 SHA-256、`Succeeded`/`DeployErrorCode`、多节点严格多数表决、争议标记） | P3 | 3 节点一致确认；2:1 确认；平票/票数不足不确认；已确认 hash 冲突不覆盖；忽略 Range 判失败；`DeployType=0/1` 缺对应字段拒绝、`DeployType` 取 2/255 拒绝且不降级 |
+| **P5** | T6、T7 | 节点数据面（`BlockRequest`/`PieceRequest` 批读、背压、限速、删除命令 `Succeeded`/`Result` 双字段）、客户端下载器（乱序重组、去重、缺失补请、block 校验、节点切换、原子落盘） | P2、P4 | 端到端下载后逐 block hash 通过、整文件 SHA-256 与源一致；错误 block 不落最终文件；删除命令 `Succeeded` 与 `Result` 的 0/1/2/3→1、4/5/6/7→0 映射被单测钉住 |
 | **P6** | T8、T9、T10、T11 | 安全加固（mTLS、nonce 防重放、删除命令幂等）、指标与告警、fuzz/ASan/TSan、灰度与索引重建脚本 | P5 | 任务书 §18 十二条全绿；伪造 ticket/上报/删除命令全部拒绝 |
 
 与主线的次序：**信令 MVP（PLAN-SIGNALING）优先**。P1/P2 只依赖 `codec` 与 `hash`，可与信令并行；P4 之后才需要 Redis/PG 环境，放在信令 MVP 打通之后。
@@ -298,3 +298,39 @@ v3.62 在此基础上补齐**轻量、无依赖的指标聚合框架**：`Metric
 ### 7.6 不做（与任务书 §19 一致）
 
 动态 block/piece 大小、用 xxHash 替代 SHA-256 作权威摘要、把 `file_id`/URL 写入 Redis、发布方签名 Manifest、把 Redis 当唯一权威、在 uvpp core 里实现 PCDN/Redis/PG 业务、超过 `uint32` piece 范围的文件、仅凭 hash 相同跳过 `file_digest + block_id` 位置校验。
+
+---
+
+## 8. 任务书内容更新（2026-12-26，revision 28）
+
+任务书正文有实质变更（头部版本号仍写 v1.0，以本文档 revision 为准）。逐条记录变更、影响与落点，**已完成的 P1 不受影响**（P1 只涉及信封与 TLV，未触及身份与部署字段）。
+
+### 8.1 变更清单
+
+| # | 变更 | 影响的章节 | 落点 |
+| --- | --- | --- | --- |
+| 1 | `file_id = host/path`，**scheme 不再参与**；同一 host+path 的 http/https 视为同一资源、同一 `file_digest`、同一套 block 索引 | §0.1、§2.2、§17.1-7/14 | P2 `FileIdBuilder`；`file_digest` 计算；`ResourceCatalog.source_url` 决定实际 scheme |
+| 2 | `DeployBlockRequest` 新增 `DeployType u8`（Tag `0x000A`）：`0`=HTTP 部署、`1`=P2P 部署；其他取值直接参数错误，不降级 | §1.3、§6.2 | P4 部署链路 |
+| 3 | `DeployBlockRequest` 新增 `SourceNodeList`（Tag `0x000B`，重复 TLV：NodeId/Endpoint/BlockHash）；`DeployType=1` 时必填，`DeployType=0` 时忽略；两者皆空则拒绝 | §1.3、§6.2 | P4 |
+| 4 | `DeployBlockResponse` 新增 `Succeeded u8`（`0x000C`）与 `DeployErrorCode u16`（`0x000D`）；`Succeeded=1` 时错误码必须为 0 | §6.3 | P4 |
+| 5 | `DeleteBlockCommandRequest` 新增 `SourceUrl`（`0x000B`，可选）：填写时节点必须重算 `file_digest` 并与 `FileDigest` 比对，不一致直接拒绝且不得删除 | §10.1 | P5 |
+| 6 | `DeleteBlockCommandResponse` 拆成 `Succeeded u8`（`0x0004`，布尔语义）+ `Result u8`（`0x0005`，细分）；其余字段 Tag 后移（`BeforeHash 0x0006`、`Message 0x0007`、`FinishedAt 0x0008`） | §10.2 | P5 |
+| 7 | 新增「命令字段专项用例」6 条（`DeployType` 缺失/非法、`Succeeded`×`DeployErrorCode` 组合、删除命令 `SourceUrl` 校验、`Succeeded`↔`Result` 映射） | §17.5 | P4/P5 单测 |
+
+### 8.2 影响与新增裁决
+
+1. **scheme 不进身份，是这一版最重要的语义变化**：它让「http 与 https 同一路径」合并为一份索引，省掉重复部署；代价是**正确性前提从协议转移到了接入层**——两种 scheme 必须返回同一份文件字节。裁决：
+   - `FileIdBuilder` 只接受 `http://` / `https://` 做合法性校验与默认端口判断，**输出不含 scheme**；
+   - `file_digest = SHA256(host + path)`，`http`/`https` 必须得到相同 digest（§17.1-14 改为「生成相同 digest」，P2 单测按新语义写）；
+   - 接入层要么保证两 scheme 内容一致，要么只允许其中一种；`source_url`（含 scheme、必要 query）只进 `ResourceCatalog`，不参与身份；
+   - 任何「从 `file_id` 反推 scheme」的实现都是错的：`file_id` 里根本没有这个信息。
+2. **`DeployType=1`（P2P 部署）把数据面变成了部署的输入**：块修复/扩容不再只能回源站。安全约束必须写死在本节点侧：**从源节点拿到的字节必须本地重算 SHA-256**，结果作为 `BlockHash` 参与表决；与 `SourceNodeList` 里声明的 `BlockHash` 不一致 → 立刻换下一个候选节点并记录该源节点异常。**绝不采信源节点上报的 hash**，否则一个坏节点就能污染多数表决。
+3. **`Succeeded` + 细分码的双字段模式要统一口径**：`DeployBlockResponse` 与 `DeleteBlockCommandResponse` 都按「`Succeeded` 判成败、`Result`/`DeployErrorCode` 查原因」使用。调用方只读布尔字段，避免出现"两处判断不一致"的经典 bug（例如 `Result=2`（数据不存在）在布尔语义下是**成功**：命令目标已达成）。
+4. **Tag 后移是线上兼容风险**：`DeleteBlockCommandResponse` 的 `BeforeHash`/`Message`/`FinishedAt` 从 `0x0005/0x0006/0x0007` 移到 `0x0006/0x0007/0x0008`，`0x0005` 被 `Result` 占用。v1 尚未发布，直接按新表实现即可；但要记住**这类改动一旦有线上节点就必须走版本号**，不能靠"两边一起改"。
+
+### 8.3 批次调整
+
+- P1（T0，已完成 v5.6.0）：无影响。
+- P2（T1）：§17.1 用例 14 改为「http/https 同 host+path 生成相同 digest」，并新增「file_id 不含 scheme 前缀」断言。
+- P4（T4/T5）：增加 `DeployType`/`SourceNodeList`/`Succeeded`/`DeployErrorCode` 的编解码与语义校验，以及 §17.5 的 6 条命令字段用例。
+- P5（T6/T7）：增加删除命令的 `SourceUrl` 复核与 `Succeeded`/`Result` 映射单测。

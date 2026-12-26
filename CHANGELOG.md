@@ -1,3 +1,30 @@
+## 5.6.0
+
+### PCDN 资源面 P1（T0）：统一信封 + TLV 定长字段编解码（v5.6.0）
+
+- **新增公有头** `<uvpp/pcdn/resource/resource_protocol.h>`：PCDN v1 资源面信封
+  `Magic u16(0x5550) | Version u8 | Flags u8 | MessageType u16 | RequestId u64 | Status u16 | PayloadLength u32 | Payload`
+  （20 字节定长头）。`MessageType` 覆盖 §3.4 的 12 个取值（含 `0x0030/0x0031` 保留位），`Status` 覆盖 §3.5 的 0～18。
+  `DecodeEnvelope` 零拷贝返回 payload 视图；长度必须与剩余字节严格相等（少一字节 = 截断，多一字节 = 错位，都 `UV_EPROTO`）。
+  未知 `MessageType` **不报错**（前向兼容），由上层回 `kUnsupported`；版本不符 `UV_ENOTSUP`，同时提供
+  `PeekHeader`（对版本宽容、对 magic/flags/长度严格），让服务端能回一条同版本的 `kUnsupported` 而不是静默断连。
+- **新增公有头** `<uvpp/pcdn/resource/resource_codec.h>`：`Tag u16_be | Length u32_be | Value` 定长 TLV。
+  `TlvWriter`（内部缓冲或复用外部缓冲，sticky error）覆盖 `u8/u16/u32/u64/string/bytes/digest(32B)/record(嵌套)`；
+  `TlvReader` 逐字段零分配迭代，`Length` 先验后读（越界 `UV_EPROTO`、单字段超限 `UV_EMSGSIZE`、字段过多 `UV_E2BIG`），
+  `RequireFirst(tag)` 为关键字段提供重复检测（第二次即 `UV_EPROTO`）。
+- **为什么另起一套 TLV**：资源面要求定长 `Tag u16 / Length u32` 大端（抓包与跨语言实现照文档逐字节对照），
+  与 `uvpp::tlv`（tag/len 皆为 varint）和 `uvnp_v2`（proto3 wire，无消息级 `RequestId`/`Status`）都不同；
+  三套格式**分域并存，互不复用**，理由写在头文件顶部。编解码内核没有重造：定长读写全部走 `uvpp::util::codec`。
+- **测试**：新增 `tests/unit/pcdn/test_resource_protocol.cc` **21 项**（信封逐字节布局、全字段往返、短头/坏 magic/flags/声明长度不匹配/超大 payload、
+  版本不符但仍可 `PeekHeader`、未知类型、TLV 全类型往返、未知 Tag 跳过、截断头与截断值、字段超限、字段过多、重复关键 Tag、
+  嵌套 record、digest 长度、空串与空 bytes、**合法消息的每一个截断前缀都失败**、**payload 逐字节翻转不越界**）。
+  全量单测 **943 项 0 失败**；本模块以 `-fsanitize=address,undefined` 单独编译运行（含截断/翻转/超大长度用例）无报告；
+  `scripts/ci/check_layers.py` 通过（0 new violations）。
+- **计划**：`docs/PLAN-PCDN.md` §7.3 标 P1 完成；新增 §8 记录任务书内容更新（revision 28）的 7 项变更与影响裁决 ——
+  其中 `file_id` 去掉 scheme（同 host+path 的 http/https 合并为同一索引，正确性前提转移到接入层）、
+  `DeployBlockRequest` 的 `DeployType`/`SourceNodeList`（P2P 部署，必须本地重算 hash 不采信源节点）、
+  `Succeeded` + 细分码双字段口径、删除响应 Tag 后移。已完成的 P1 不受影响。
+
 ## 5.5.5
 
 ### R / IOP 组 P1 补齐：真实缺陷修复 + 性能与内存治理（v5.5.5）

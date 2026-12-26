@@ -3,6 +3,8 @@
 set(UVPP_PCDN_SOURCES
   src/pcdn/block.cc
   src/pcdn/resource.cc
+  src/pcdn/resource/resource_protocol.cc
+  src/pcdn/resource/resource_codec.cc
 )
 
 set(UVPP_PCDN_TRANSFER_SOURCES
