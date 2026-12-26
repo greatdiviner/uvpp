@@ -1,3 +1,17 @@
+## 5.7.6
+
+### PCDN 节点块缓存 NB4（部分）：纯 LRU 双配额淘汰与 `Erase`
+
+- **淘汰**：`Open` 对账后与每次 `Seal` 完成后按 `max_blocks` / `max_bytes` 双配额执行纯 LRU 淘汰：
+  按 `last_used_ms` 选最久未用块 → `unlink`（`ENOENT` 视为已删）→ 删除内存索引与 `block_meta` 行；
+  `Stats.evictions` / `evicted_bytes` 计数；未写 `DELETE ... ORDER BY ... LIMIT`。
+- **`Erase(BlockKey)`**：删除已发布文件、索引、摘要与 `block_meta` 行，`Stats.erases++`。
+- **测试**：`test_block.cc` 增至 41 条（新增块配额、字节配额、盘已缺文件仍删行、victim 顺序、Erase）。
+- **验证**：ON+SQLite+TLS 1144 项 0 失败；层检查与 include guard 检查通过。
+- **未达成（NB4 剩余）**：`deploy_task.h`、`pcdn_server.h`、`uvpp/pcdn.h` 尚未按新 `Store` API 改写；
+  `test_pcdn_server.cc`、`test_deploy_task.cc` 仍未登记；淘汰的两段式未包进同一 SQLite 事务；
+  并发/fd 排队、TTL 到期、30 秒定时 flush 等遗留项仍未补。
+
 ## 5.7.5
 
 ### PCDN 节点块缓存 NB3（部分）：`.tmp` 发布序列 / 同步元信息 / range 读取与计数接线

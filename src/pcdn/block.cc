@@ -664,6 +664,52 @@ struct Store::Impl {
     return fd;
   }
 
+  std::uint64_t LastUsedOf(const std::string& bid) const {
+    const auto it = rows.find(bid);
+    return it != rows.end() ? it->second.last_used_ms : 0;
+  }
+
+  void RemoveMetaRowNow(const std::string& bid) {
+    rows.erase(bid);
+    pending.erase(bid);
+    if (!degraded && meta.ok()) meta.DeleteRow(bid);
+  }
+
+  void EvictIfNeeded() {
+    while (true) {
+      std::uint64_t total_bytes = 0;
+      for (const auto& [bid, len] : index) {
+        (void)bid;
+        total_bytes += len;
+      }
+      const bool over_blocks = options.max_blocks != 0 && index.size() > options.max_blocks;
+      const bool over_bytes = options.max_bytes != 0 && total_bytes > options.max_bytes;
+      if (!over_blocks && !over_bytes) break;
+      auto victim = index.end();
+      std::uint64_t victim_used = 0;
+      for (auto it = index.begin(); it != index.end(); ++it) {
+        const std::uint64_t used = LastUsedOf(it->first);
+        if (victim == index.end() || used < victim_used) {
+          victim = it;
+          victim_used = used;
+        }
+      }
+      if (victim == index.end()) break;
+      const std::string bid = victim->first;
+      const std::uint64_t len = victim->second;
+      const int rc = UnlinkOne(FinalPath(bid));
+      if (rc != 0 && rc != UV_ENOENT) {
+        ++stats.io_errors;
+        break;
+      }
+      index.erase(victim);
+      shas.erase(bid);
+      RemoveMetaRowNow(bid);
+      ++stats.evictions;
+      stats.evicted_bytes += len;
+    }
+  }
+
   void OpenMetaAndReconcile() {
     degraded = false;
     if (!meta.Open(options.root + "/meta.db", options.sqlite_busy_timeout_ms)) {
@@ -753,6 +799,7 @@ Result<std::unique_ptr<Store>> Store::Open(Options options) {
   }
   impl->DiscardTmpAndScan();
   impl->OpenMetaAndReconcile();
+  impl->EvictIfNeeded();
   return std::unique_ptr<Store>(new Store(std::move(impl)));
 }
 
@@ -1072,7 +1119,24 @@ Result<std::vector<std::byte>> Store::Read(const BlockKey& key, Index index) con
   pending.uploaded_bytes += out.size();
   return out;
 }
-Result<void> Store::Erase(const BlockKey&) { return Error(UV_ENOTSUP); }
+Result<void> Store::Erase(const BlockKey& key) {
+  const std::string bid = key.ToBid();
+  if (bid.empty()) return Error(UV_EINVAL);
+  const auto it = impl_->index.find(bid);
+  if (it == impl_->index.end()) return Error(UV_ENOENT);
+  impl_->ClosePartial(bid);
+  impl_->partial_bytes.erase(bid);
+  const int rc = UnlinkOne(impl_->FinalPath(bid));
+  if (rc != 0 && rc != UV_ENOENT) {
+    ++impl_->stats.io_errors;
+    return Error(rc);
+  }
+  impl_->index.erase(it);
+  impl_->shas.erase(bid);
+  impl_->RemoveMetaRowNow(bid);
+  ++impl_->stats.erases;
+  return Result<void>();
+}
 
 void Store::Touch(const BlockKey& key) noexcept {
   const std::string bid = key.ToBid();

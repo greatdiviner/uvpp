@@ -743,3 +743,100 @@ UVPP_TEST(node_block, no_sidecar_or_piece_hash_column) {
   CHECK_EQ(dl, std::string("0"));
   RemoveAll(root);
 }
+
+// ===========================================================================
+// NB4：淘汰基础（4 条）+ Erase（1 条）
+// ===========================================================================
+
+namespace {
+void MakeSealed(const std::string& root, char bucket, std::uint32_t id) {
+  auto store = block::Store::Open(Options(root));
+  const auto key = KeyFor(Bid(bucket, id));
+  (void)(*store)->PutPiece(key, 0, PieceBytes(static_cast<std::uint8_t>(id)));
+  (void)(*store)->Seal(key);
+}
+}  // namespace
+
+UVPP_TEST(node_block, evict_block_quota_oldest_first) {
+  const std::string root = UniqueRoot("evict_blocks");
+  { auto s = block::Store::Open(Options(root)); }
+  MakeSealed(root, 'a', 0);
+  MakeSealed(root, 'a', 1);
+  MakeSealed(root, 'a', 2);
+  const std::string db = root + "/meta.db";
+  CHECK_TRUE(SqlExec(db, "UPDATE block_meta SET last_used_ms=10 WHERE bid LIKE '%0';"));
+  CHECK_TRUE(SqlExec(db, "UPDATE block_meta SET last_used_ms=20 WHERE bid LIKE '%1';"));
+  CHECK_TRUE(SqlExec(db, "UPDATE block_meta SET last_used_ms=30 WHERE bid LIKE '%2';"));
+  block::Options o = Options(root);
+  o.max_blocks = 2;
+  auto store = block::Store::Open(o);
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_EQ((*store)->size(), static_cast<std::size_t>(2));
+  CHECK_EQ((*store)->stats().evictions, static_cast<std::uint64_t>(1));
+  CHECK_TRUE(!Exists(root + "/blocks/a/" + Bid('a', 0)));
+  CHECK_EQ(SqlColumn(db, "SELECT COUNT(*) FROM block_meta;"), std::string("2"));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, evict_byte_quota) {
+  const std::string root = UniqueRoot("evict_bytes");
+  { auto s = block::Store::Open(Options(root)); }
+  MakeSealed(root, 'b', 0);
+  MakeSealed(root, 'b', 1);
+  block::Options o = Options(root);
+  o.max_bytes = 8192;
+  auto store = block::Store::Open(o);
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_EQ((*store)->size(), static_cast<std::size_t>(1));
+  CHECK_EQ((*store)->bytes(), static_cast<std::uint64_t>(8192));
+  CHECK_EQ((*store)->stats().evicted_bytes, static_cast<std::uint64_t>(8192));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, evict_deletes_row_when_file_already_missing) {
+  const std::string root = UniqueRoot("evict_missing");
+  { auto s = block::Store::Open(Options(root)); }
+  MakeSealed(root, 'c', 0);
+  MakeSealed(root, 'c', 1);
+  CHECK_TRUE(SqlExec(root + "/meta.db", "UPDATE block_meta SET last_used_ms=1 WHERE bid LIKE '%0';"));
+  CHECK_TRUE(SqlExec(root + "/meta.db", "UPDATE block_meta SET last_used_ms=9 WHERE bid LIKE '%1';"));
+  RemoveAll(root + "/blocks/c/" + Bid('c', 1));  // 表有盘无
+  block::Options o = Options(root);
+  o.max_blocks = 1;
+  auto store = block::Store::Open(o);
+  CHECK_TRUE(static_cast<bool>(store));
+  // 对账先删行，剩余 1 块不超配额；stats.evictions 可以为 0，但行必须只剩 1。
+  CHECK_EQ(SqlColumn(root + "/meta.db", "SELECT COUNT(*) FROM block_meta;"), std::string("1"));
+  CHECK_EQ((*store)->size(), static_cast<std::size_t>(1));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, evict_order_follows_last_used) {
+  const std::string root = UniqueRoot("evict_order");
+  { auto s = block::Store::Open(Options(root)); }
+  MakeSealed(root, 'd', 0);
+  MakeSealed(root, 'd', 1);
+  CHECK_TRUE(SqlExec(root + "/meta.db", "UPDATE block_meta SET last_used_ms=5 WHERE bid LIKE '%0';"));
+  CHECK_TRUE(SqlExec(root + "/meta.db", "UPDATE block_meta SET last_used_ms=50 WHERE bid LIKE '%1';"));
+  block::Options o = Options(root);
+  o.max_blocks = 1;
+  auto store = block::Store::Open(o);
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_TRUE(Exists(root + "/blocks/d/" + Bid('d', 1)));
+  CHECK_TRUE(!Exists(root + "/blocks/d/" + Bid('d', 0)));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, erase_removes_file_and_row) {
+  const std::string root = UniqueRoot("erase");
+  { auto s = block::Store::Open(Options(root)); }
+  MakeSealed(root, 'e', 0);
+  auto store = block::Store::Open(Options(root));
+  const auto key = KeyFor(Bid('e', 0));
+  CHECK_TRUE(static_cast<bool>((*store)->Erase(key)));
+  CHECK_EQ((*store)->size(), static_cast<std::size_t>(0));
+  CHECK_TRUE(!Exists(root + "/blocks/e/" + Bid('e', 0)));
+  CHECK_EQ(SqlColumn(root + "/meta.db", "SELECT COUNT(*) FROM block_meta;"), std::string("0"));
+  CHECK_EQ((*store)->stats().erases, static_cast<std::uint64_t>(1));
+  RemoveAll(root);
+}
