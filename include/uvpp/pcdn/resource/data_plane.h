@@ -146,7 +146,8 @@ struct UVPP_API PieceData {
   std::uint32_t piece_id = 0;  ///< `0x0201` 全局 piece ID
   std::vector<std::uint8_t> data;  ///< `0x0202`
   std::uint32_t piece_length = 0;  ///< `0x0203`
-  std::optional<Digest> piece_xxh64;  ///< `0x0204`
+  /// `0x0204`：片原始字节的 XXH64，8 字节大端。不上盘、不进 `block_meta`，传片两端各算一次。
+  std::optional<std::uint64_t> piece_xxh64;
 };
 
 struct UVPP_API PieceResponse {

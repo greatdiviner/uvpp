@@ -48,6 +48,10 @@
 | **NB4 ✅ v5.7.6** | T6、T7 | 两段式淘汰（双配额、stat 累计、`Stats` 计数）；改写调用方 `deploy_task.h`、`pcdn_server.h`、`uvpp/pcdn.h` 与 `test_block.cc`、`test_deploy_task.cc`、`test_pcdn_server.cc`；`Group = XXH64(bid)` 内存别名给 `piece::Cache` | NB3 | 淘汰 6 + 并发 5 条通过；全仓 ON+SQLITE 构型全量测试 0 失败；默认 OFF 构型构建/测试通过（节点缓存测试未登记或跳过） |
 | **NB5 ✅ v5.8.0** | T9 | 58 条用例补齐与崩溃点矩阵 7 行故障注入；`check_layers.py`（`pcdn` 不新增越界依赖）；`CHANGELOG.md` 5.8.0 条目（布局不兼容、清空重建）；CI 增加 `UVPP_PCDN_NODE_CACHE=ON + UVPP_PLUGIN_STORE_SQLITE=ON` 作业 | 全部 | 交付定义逐条满足：ON+SQLITE 构建通过、ctest 全绿；58 条落地且 7 个崩溃点各有注入用例；层检查通过；CHANGELOG 写明 `layout_reset` |
 
+### 片摘要线格式收口（v5.8.4）
+
+任务书 §7 要求 `piece_xxh64` 是 XXH64（8 字节）。此前 `PieceData::piece_xxh64` 用 `hash::Digest`（32 字节）承载，名字对、类型错。v5.8.4 改为 `std::optional<std::uint64_t>`，`0x0204` 的 value 写 8 字节大端 u64；解码按 8 字节读，非 8 字节（含旧 32 字节形态）按 `UV_EPROTO` 拒绝。不落盘、不加 `block_meta` 列的口径不变。
+
 ### NB5 收口记录（v5.8.0）
 
 - 58 条用例齐（`node_block.*`），崩溃点矩阵 7 行各有 1 条故障注入用例：

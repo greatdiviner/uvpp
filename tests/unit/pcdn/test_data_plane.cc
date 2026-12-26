@@ -419,6 +419,49 @@ UVPP_TEST(data_plane, validate_piece_batch_rejects_illegal_batches_whole) {
   CHECK_EQ(uvpp::pcdn::resource::ValidatePieceRequest(request, kHundredMiB).error(), UV_EINVAL);
 }
 
+UVPP_TEST(data_plane, piece_xxh64_is_eight_bytes_on_the_wire) {
+  PieceResponse response;
+  response.file_id_sha256 = SmallFileIdSha256();
+  response.request_id = 9;
+  response.final_flag = 1;
+  auto make_piece = [](std::optional<std::uint64_t> xxh64) {
+    PieceData piece;
+    piece.piece_id = 0;
+    piece.data = std::vector<std::uint8_t>(8192, 0x5A);
+    piece.piece_length = 8192;
+    piece.piece_xxh64 = xxh64;
+    return piece;
+  };
+  response.pieces.push_back(make_piece(std::uint64_t{0x0123456789ABCDEFull}));
+  auto encoded = uvpp::pcdn::resource::EncodePieceResponse(response);
+  CHECK_TRUE(encoded.has_value());
+  auto decoded = uvpp::pcdn::resource::DecodePieceResponse(*encoded);
+  CHECK_TRUE(decoded.has_value());
+  CHECK_TRUE(decoded->pieces[0].piece_xxh64.has_value());
+  CHECK_EQ(*decoded->pieces[0].piece_xxh64, std::uint64_t{0x0123456789ABCDEFull});
+
+  // 线上就是 8 字节：字段头是 u16 tag + u32 len，value 长度必须是 8。
+  bool found = false;
+  for (std::size_t i = 0; i + 6 <= encoded->size(); ++i) {
+    if ((*encoded)[i] == 0x02 && (*encoded)[i + 1] == 0x04 && (*encoded)[i + 2] == 0 &&
+        (*encoded)[i + 3] == 0 && (*encoded)[i + 4] == 0 && (*encoded)[i + 5] == 8) {
+      found = true;
+      CHECK_EQ((*encoded).size() - (i + 6) >= 8, true);
+      break;
+    }
+  }
+  CHECK_TRUE(found);
+
+  // 不填片摘要时不上线。
+  response.pieces.clear();
+  response.pieces.push_back(make_piece(std::nullopt));
+  auto bare = uvpp::pcdn::resource::EncodePieceResponse(response);
+  CHECK_TRUE(bare.has_value());
+  auto bare_decoded = uvpp::pcdn::resource::DecodePieceResponse(*bare);
+  CHECK_TRUE(bare_decoded.has_value());
+  CHECK_TRUE(!bare_decoded->pieces[0].piece_xxh64.has_value());
+}
+
 UVPP_TEST(data_plane, piece_response_roundtrip_and_consistency) {
   PieceResponse response;
   response.file_id_sha256 = SmallFileIdSha256();

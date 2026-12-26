@@ -1,3 +1,11 @@
+## 5.8.5
+
+### PCDN：`piece_xxh64` 回到 8 字节 XXH64（线格式变更，破坏面：`0x0204`）
+
+- `PieceData::piece_xxh64` 由 `std::optional<Digest>`（32 字节）改为 `std::optional<std::uint64_t>`，`0x0204` 的 value 改写成 8 字节大端 u64；解码按 8 字节读，32 字节旧形态按结构错误拒绝（`UV_EPROTO`）。
+- 这与任务书 §7「片级 `piece_xxh64` 是 XXH64、8 字节」一致；此前用 `Digest` 装 XXH64 属于类型与语义不符。
+- 测试：`data_plane` 增 1 条（8 字节往返 + 线格式长度断言 + 未填时不上线），23 条通过；全量 ON 1185 / OFF 1105 全绿。
+
 ## 5.8.4
 
 ### HTTP：`WriteRequest` 不再深拷贝 `Request`
@@ -7,7 +15,6 @@
 - 实测：分配 **14.16 → 12.06**/请求，HTTP keep-alive 吞吐 65.3k → 68.4k QPS（+5%），每请求 CPU 10.24 → 10.04 µs。
 - 剩下的 12 次分配主要在解析侧（每次 `ReadResponse` 重建 header 容器），要根治需要给 header 容器加内联容量；按当前占比（约 3.6% CPU）不值得动核心结构。
 - 测试：1020 项 / 35 失败，与基线逐项一致（失败均在 PCDN 资源面）。
-
 
 ## 5.8.3
 

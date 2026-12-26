@@ -72,7 +72,7 @@ Result<std::vector<std::uint8_t>> EncodePieceData(const PieceData& piece) {
   writer.u32(0x0201, piece.piece_id);
   writer.bytes(0x0202, piece.data);
   writer.u32(0x0203, piece.piece_length);
-  if (piece.piece_xxh64.has_value()) writer.digest(0x0204, *piece.piece_xxh64);
+  if (piece.piece_xxh64.has_value()) writer.u64(0x0204, *piece.piece_xxh64);
   if (!writer.ok()) return Error(writer.error());
   return writer.take();
 }
@@ -112,11 +112,10 @@ Result<PieceData> DecodePieceData(std::span<const std::uint8_t> body) {
         break;
       }
       case 0x0204: {
-        auto value = reader.AsDigest();
+        // 片摘要固定 8 字节（XXH64）。32 字节的旧形态一律按结构错误拒绝。
+        auto value = reader.AsU64();
         if (!value) return Error(value.error());
-        Digest digest{};
-        std::copy(value->begin(), value->end(), digest.begin());
-        piece.piece_xxh64 = digest;
+        piece.piece_xxh64 = *value;
         break;
       }
       default:
