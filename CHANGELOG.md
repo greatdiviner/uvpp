@@ -1,9 +1,45 @@
-## 5.7.20
+## 5.7.22
+
+### 修正：`ResumeCoroutine` 的取时漏了门控，p1 吞吐 +53.8%（破坏面：metrics 关闭时不再记录任务时长）
+
+- **`detail::ResumeCoroutine` 里的两次 `steady_clock::now()` 原本是无条件的**，不受 `Loop::Options::timing_metrics` 控制。这台主机上一次取时 **1240 ns**（无可用 vDSO 快速路径的 `CLOCK_MONOTONIC`），每次 resume 白付 **2.48 µs**，而 64 B echo 的整次往返也只有 9.5 µs。
+- 现在与其它计时点同门控：`timing_metrics` 关闭（`kAuto` 在本机自动关闭）时直接 resume，不读时钟。
+- **效果（同窗口交替 6 轮、客户端固定新版以消除客户端瓶颈、服务端换二进制）：**
+
+  | 版本 | p1 中位 QPS | 相对原始 |
+  |---|---|---|
+  | v5.7.12 原始 | 106,294 | — |
+  | v5.7.19（帧池） | 109,471 | +3.0% |
+  | **v5.7.21** | **163,446** | **+53.8%** |
+
+  方差同样收窄（160.1k–165.3k，±1.6%）。pipeline=8 下 392k → **524k**；pipeline=8 / 4 KiB 包 348k → **524k**。
+- **`CLOCK_MONOTONIC` 实测次数从 2.00 次/请求降到 0.001 次/请求**（64000 请求共 68 次，全部来自启动探测）。
+- **同窗口与手写 epoll 参考实现的直接对比**（32 连接 × 2000 请求 × p8，六轮交替）：
+
+  | | 中位 QPS |
+  |---|---|
+  | `benchmarks/reference/ref_echo2.c`（裸 TCP echo） | 280,549 |
+  | uvpp（走完整 HTTP 请求/响应解析） | **517,745** |
+
+  即 **1.85×**。注意协议不同：参考实现是裸 TCP echo，uvpp 侧要解析 HTTP 头，因此这不是同协议下的纯框架对比，实际差距应在这个方向上更大；严格同协议对比尚未做。
+- **修正 v5.7.12 的错误结论**：该版把每请求 2 次 `clock_gettime` 归因于 libuv `uv_run` 的 `uv__update_time`。实测（`LD_PRELOAD` 按 clockid 分桶 + 回栈）证明**那 2 次在 uvpp 的 `ResumeCoroutine` 里**；libuv 的 `uv__update_time` 走的是 `CLOCK_MONOTONIC_COARSE`（本机粒度 1 ms、**5 ns/次**），每迭代仅 2 次、合计约 10 ns，从来不是瓶颈。
+- 行为变化：`timing_metrics` 关闭时 `RecordTaskDuration` 不再有数据（长任务告警需要显式开启 `kOn`）。这是 metrics 语义应有的样子，但此前因为漏门控而"总是有数据"。
+- 测试：全量 1020 项 / 35 失败，与基线逐项一致（失败均在 PCDN 资源面）。
+
+## 5.7.21
 
 ### CI：分配预算门禁从 12 收紧到 4
 
 - `.github/workflows/ci.yml` 的 `io-path-alloc-budget` 作业跑的是 `--conns 8 --requests 500`（单请求往返），帧池化后实测 **2.01 次/请求**，原阈值 12 已失去防回归作用。收紧到 **4**，保留约一倍余量以吸收不同机器的差异。
 - 动机：v5.7.18/19 把每请求分配从 10.01 降到 2.01，若不收紧门禁，任何把它们退回去的改动都能通过 CI。
+
+## 5.7.20
+
+### PCDN：`piece_xxh64` 真正参与校验（作为诊断层比对）
+
+- `Store::Verify(key, expected_piece_xxh64 = {})`：块级 SHA-256 通过后，按片现算 XXH64 与调用方期望值逐片比对。
+- 片哈希不是权威——不符只写 `logs/verify.log` 的 `piece_xxh64_mismatch:<i>`（期望/实测 hex + 长度）与 `Stats::piece_mismatches`，不删文件、不进黑名单；片数不符返回 `UV_EINVAL`，任一片不符返回 `UV_EIO`。仍不落盘、不加列、不生成侧车。
+- 测试：`test_block.cc` 增 1 条（51 条），覆盖正确/错片/错片数三种路径；ON+SQLite+TLS 全量 **1177 项 0 失败**。
 
 ## 5.7.19
 
@@ -26,14 +62,6 @@
 - **结果**：`alloc/request`（`UVPP_BENCH_PROF=1`，32 连接 × 2000 请求 × 64 B）pipeline=1 **10.01 → 3.01**、pipeline=8 **1.98 → 1.30**。剩余三处：`vector<shared_ptr<CancelHook>>` 首次扩容、`Result<std::string>` 内的 `string::_M_mutate`（公开契约，不动）、`ReadExactly` 的 actor 帧（池 miss）。
 - **QPS 与抖动**（同窗口三版交替、server 换二进制、client 固定旧版、6 轮取中位）：低负载窗口 242.6k → 257.0k（**+5.9%**），且振幅从 ±12% 收窄到 **±3.6%**；整机跑到 410k 的窗口里收益只剩 +1.6%，因为那时瓶颈已经是 syscall 而不是分配。**跨时间不可比：本机 2 vCPU 绝对 QPS 在不同时段能差 1.7 倍，只有同窗口 A/B 可信。**
 - **bench**：`echo-server` 分支注册 SIGINT/SIGTERM 优雅停止，`UVPP_BENCH_PROF=1` 时打印调用点归因与服务端 `allocs=`。
-
-## 5.7.19
-
-### PCDN：`piece_xxh64` 真正参与校验（作为诊断层比对）
-
-- `Store::Verify(key, expected_piece_xxh64 = {})`：块级 SHA-256 通过后，按片现算 XXH64 与调用方期望值逐片比对。
-- 片哈希不是权威——不符只写 `logs/verify.log` 的 `piece_xxh64_mismatch:<i>`（期望/实测 hex + 长度）与 `Stats::piece_mismatches`，不删文件、不进黑名单；片数不符返回 `UV_EINVAL`，任一片不符返回 `UV_EIO`。仍不落盘、不加列、不生成侧车。
-- 测试：`test_block.cc` 增 1 条（51 条），覆盖正确/错片/错片数三种路径；ON+SQLite+TLS 全量 **1177 项 0 失败**。
 
 ## 5.7.17
 

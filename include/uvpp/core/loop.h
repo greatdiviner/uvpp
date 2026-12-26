@@ -335,7 +335,11 @@ inline void ResumeCoroutine(std::coroutine_handle<> handle) noexcept {
     return;
   }
   Loop* loop = Loop::Current();
-  if (loop == nullptr) {
+  // Two clock reads per resume: on a host whose clock costs more than the work
+  // between two suspensions, that is the single largest term in the per-request
+  // cost (measured 2.48 us of a 9.5 us round trip). Same gate as the other
+  // timing sites - metrics off means no measurement, and the clock is not read.
+  if (loop == nullptr || !loop->TimingMetricsEnabled()) {
     handle.resume();
     return;
   }
