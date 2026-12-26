@@ -9,6 +9,8 @@ set(UVPP_PCDN_SOURCES
   src/pcdn/resource/layout.cc
   src/pcdn/resource/redis_index.cc
   src/pcdn/resource/catalog.cc
+  src/pcdn/resource/query.cc
+  src/pcdn/resource/deploy.cc
 )
 
 set(UVPP_PCDN_TRANSFER_SOURCES

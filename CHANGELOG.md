@@ -1,3 +1,55 @@
+## 5.6.3
+
+### PCDN 资源面 P4（T4+T5）：查询判定与部署表决（v5.6.3）
+
+- **新增公有头** `<uvpp/pcdn/resource/query.h>`：§7 的 `ResourceNodeList` 全量编解码
+  （`BlockIdList` 紧凑打包 `u32 count + u32[]` 大端、`NodeList` 9 个 Tag、`BlockLocation` 6 个 Tag、
+  请求 10 个 Tag、响应 14 个 Tag）。未知 Tag 跳过、关键 Tag 重复即 `UV_EPROTO`、
+  `MaxBlocks` 显式给 0 或超 1024 一律拒绝（不静默改成默认值）。
+- **分页游标是 `block_id` 单调游标而不是偏移量**：`EncodeCursor/DecodeCursor` 固定 4 字节大端，
+  `PlanPage` 先排序去重再 `upper_bound(cursor)`。偏移游标在「翻页期间有块插入/删除」时必然重复或遗漏，
+  `block_id` 在文件内唯一且有序，天然稳定；单测用「第一页后新出现 100..109」验证后续页既不重复也不漏。
+- **节点选择**（`SelectBlockNodes`）：只收 `ReplicaState::kReady` 副本、同一 `node_id` 去重、
+  排序全整数比较 `priority↓ → rtt↑ → load↑ → weight↓ → node_id↑`（最后的 `node_id` 是稳定终判，
+  保证两次查询同序）。`rtt` 不在索引里（`BlockEntry` 没有该字段），由调用方通过 `span<const RttHint>` 注入实测样本；
+  没有样本的节点用 `kUnknownRtt = UINT32_MAX` 参与排序，**排在有样本的后面**——把「没测过」当「最快」
+  会让每个新节点上线都先抢一遍流量。只有 `confirmed`（以及可选开启的 `degraded`）可调度，
+  `disputed`/`pending_verification`/`disabled`/`deleted` 返回 `schedulable=false`。
+- **未命中处置**（`DecideMiss`）把 T4 的「Redis 未命中查 PG 或触发部署」写成三段顺序判定：
+  `index_hit → 目录有块(重建索引) → 资源已确认(派部署) → 404`。顺序反了会出现「索引抖一下就给全网派一遍部署任务」。
+- **ticket**（`TicketGrant` + `IssueTicket`/`VerifyTicket`/`TicketCovers`）：声明里**不放 `file_id`**，
+  只有 `file_digest`、block 范围（连续区间与显式白名单互斥）、客户端、节点白名单、权限位、`issued_at`/`expires_at`、nonce、issuer；
+  容器是 `TLV(payload) + TLV(signature)`。签名走注入的 `TicketSignerPort`（适配 `signaling::TicketSigner` 只需两行 lambda），
+  本模块不内置密钥、不绑定 HMAC 具体格式。校验区分 `UV_EACCES`（拒绝这次请求：签名/过期/资源/范围/客户端/节点/权限）
+  与 `UV_EPROTO`（结构坏：排障方向不同）；`expires_at <= now` 即失效，未来签发的票也拒。
+- **新增公有头** `<uvpp/pcdn/resource/deploy.h>`：§6.2/§6.3 编解码 + 判定。
+  `DeployType` 只接受 0/1，2/255 **返回 `UV_EINVAL` 且不降级**；0 必须有 `SourceUrl`、1 必须有 `SourceNodeList`
+  （>64 个源节点 `UV_E2BIG`）；`BlockSize`/`PieceSize` 与 v1 常量不符即拒绝（算出来的 hash 对不上会白烧三台机器的带宽）；
+  `block_id >= BlockLayout::Count()` 拒绝；`ValidateDeployRequest` 回 `DeployPlan{offset,length}`。
+  响应侧 `Succeeded ∈ {0,1}`、成功↔错误码 0、失败↔错误码非 0、`ActualBlockLength` 必须等于计划长度，
+  否则一律 `UV_EPROTO`（把截断的块交给表决等于给它一票）。
+- **多数表决**（`TallyVotes`）严格按 §6.4：同一 `node_id` 只算第一票（重传/刷票无效）、空 `node_id` 与全 0 hash 丢弃、
+  至少 `min_nodes`（默认且最小 3）个独立节点、胜出需 `> 半数`（5 票里 2:2:1 不算多数）。
+  与已确认 hash 冲突时返回 `TallyOutcome::kConflict` 并**不覆盖**——这是「多数节点一起错」的唯一闸门。
+- **流式校验**（`BlockStreamVerifier`）：边收边算 SHA-256，只有 32 字节状态；超长在 `Update` 当场 `UV_EFBIG`
+  （会吐 10 GB 的源站不该先吃掉节点内存），长度不符在 `Finish` 报 `UV_EPROTO`。
+- **HTTP 元信息判定**（`JudgeRangeResponse`）：206 要求 `Content-Range` 的起点等于计划 offset、长度既不短也不长、
+  `total` 不小于目标区间末；200 先卡「体长 < 目标区间下界 = 截断」（这一步必须排在「不支持 Range」之前），
+  再区分 `kFullBody`（忽略 Range，调用方自截）/`kUnsupported`（`Accept-Ranges: none`）；非 2xx 一律失败；
+  重定向超过上限 `UV_ELOOP`。`NeedsContentDecoding` 认 `gzip`/`br`/`deflate`/`zstd`，未知编码 `UV_ENOTSUP`
+  （把压缩数据当明文算 hash 会得到一个永远对不上的块）。
+- **测试**：`tests/unit/pcdn/test_resource_query.cc` **29 项** + `tests/unit/pcdn/test_block_deploy.cc` **22 项**（共 51 项）。
+  覆盖 §17.5 部署/表决 1–9 条、命令字段专项 6 条中的 5 条（`DeployType` 缺失/非法、`Succeeded`×`DeployErrorCode`、
+  成功但长度不符、未知错误码），以及分页稳定、节点排序、ticket 篡改/过期/越权/范围/权限、
+  Range 忽略与截断识别、流式 hash 跨边界一致。全量单测 **1070 项 0 失败**；
+  本模块以 `-fsanitize=address,undefined` 单独编译运行（4000 次请求往返 + 每次 4 字节模糊 + 随机截断、
+  500 份响应、5000 块分页、2000 次节点选择、500 张 ticket 签发/篡改、200 次部署往返、2000 次表决、
+  1 MiB 流式校验）无报告；`scripts/ci/check_layers.py` 通过（0 new violations, 42 grandfathered）。
+- **本批未做（随 P5 落地，不声称已验收）**：绑定 loop 的 HTTP/HTTPS 下载器（`http::Client` 流式读）、
+  部署任务的调度/重试/超时、确认后「先写 PG 再写 Redis」的落库顺序、以及查询服务的异步接线
+  （Redis→PG 回落执行、客户端认证、限流、请求日志）。这些都需要 loop 与真实存储，
+  和节点数据面同一批交付；本批交付的是它们全部的判定内核与线上格式。
+
 ## 5.6.2
 
 ### PCDN 资源面 P3（T2+T3）：Redis 索引仓库 + 权威资源目录（v5.6.2）

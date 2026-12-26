@@ -14,8 +14,10 @@
 #include <uvpp/pcdn/piece.h>
 #include <uvpp/pcdn/resource.h>
 #include <uvpp/pcdn/resource/catalog.h>
+#include <uvpp/pcdn/resource/deploy.h>
 #include <uvpp/pcdn/resource/file_id.h>
 #include <uvpp/pcdn/resource/layout.h>
+#include <uvpp/pcdn/resource/query.h>
 #include <uvpp/pcdn/resource/redis_index.h>
 #include <uvpp/pcdn/resource/resource_codec.h>
 #include <uvpp/pcdn/resource/resource_protocol.h>
