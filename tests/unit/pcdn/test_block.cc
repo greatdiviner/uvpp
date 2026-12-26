@@ -884,3 +884,37 @@ UVPP_TEST(node_block, flush_failure_retries_then_degrades) {
   unsetenv("UVPP_NODE_CACHE_FAIL_FLUSH");
   RemoveAll(root);
 }
+
+// ===========================================================================
+// NB5 增补：发布路径 fsync 次数与按时间阈值自动 flush（2 条）
+// ===========================================================================
+
+UVPP_TEST(node_block, seal_executes_two_fsyncs) {
+  const std::string root = UniqueRoot("fsyncs");
+  auto store = block::Store::Open(Options(root));
+  const std::string bid = Bid('a', 9);
+  const auto key = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(3))));
+  CHECK_TRUE(static_cast<bool>((*store)->Seal(key)));
+  CHECK_EQ((*store)->stats().fsyncs, static_cast<std::uint64_t>(2));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, touch_auto_flushes_after_interval) {
+  const std::string root = UniqueRoot("auto_flush");
+  block::Options o = Options(root);
+  o.flush_interval_ms = 10;
+  auto store = block::Store::Open(o);
+  const std::string bid = Bid('b', 9);
+  const auto key = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(4))));
+  CHECK_TRUE(static_cast<bool>((*store)->Seal(key)));
+  (*store)->Touch(key);  // 第一次只记时间基线
+  uv_sleep(30);
+  (*store)->Touch(key);  // 超过阈值，自动落库
+  CHECK_EQ(SqlColumn(root + "/meta.db",
+                     ("SELECT last_used_ms > 0 FROM block_meta WHERE bid='" + bid + "';").c_str()),
+           std::string("1"));
+  CHECK_EQ((*store)->stats().fsyncs, static_cast<std::uint64_t>(2));
+  RemoveAll(root);
+}

@@ -96,6 +96,7 @@ struct Stats {
   std::uint64_t erases = 0;
   std::uint64_t io_errors = 0;
   bool meta_degraded = false;           ///< meta.db 打开/校验失败，退化为无热度模式
+  std::uint64_t fsyncs = 0;             ///< Seal 发布路径执行的 fsync 次数（文件 + 目录）
 };
 
 /// 块存储（非线程安全，单线程使用）。

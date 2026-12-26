@@ -1,3 +1,15 @@
+## 5.7.9
+
+### PCDN 节点块缓存 NB5 增补：fsync 计数、按时间阈值自动 flush
+
+- `Stats::fsyncs` 记录 `Seal` 发布路径实际成功的 fsync 次数（文件 + 目录），新用例断言为 2。
+- `Touch` / `Read` 在 `flush_interval_ms` 到点后自动触发一次批量 flush（无事件循环场景的轮询式等价）；
+  新用例断言超过阈值后 `last_used_ms` 已落库。
+- 测试：`test_block.cc` 增至 45 条全绿；ON+SQLite+TLS 全量 1149 项 0 失败（含 rebase 后的远端传输改动）；
+  层检查与 include guard 检查通过。OFF 构型本轮未重跑。
+- 仍未完成：`deploy_task.h` / `pcdn_server.h` / `pcdn.h` 调用方改写与对应测试恢复、片级 `piece_xxh64` 现算接入、
+  崩溃点矩阵剩余故障注入用例、CI 新作业。
+
 ## 5.7.8
 
 ### PCDN 节点块缓存 NB5（部分）：黑名单 TTL 到期恢复与 flush 连续失败降级

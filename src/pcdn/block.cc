@@ -464,6 +464,7 @@ struct Store::Impl {
   std::map<std::string, std::uint64_t, std::less<>> partial_bytes;
   std::uint64_t lru_counter = 0;
   int flush_fail_count = 0;
+  std::uint64_t last_flush_ms = 0;
   heat::Counter<std::string> heat;
 
   std::string BlocksDir() const { return options.root + "/blocks"; }
@@ -759,6 +760,15 @@ struct Store::Impl {
     return it != failures.end() && it->second.until_ms > now;
   }
 
+  void MaybeFlushByTime(std::uint64_t now) {
+    if (pending.empty()) { last_flush_ms = now; return; }
+    if (options.flush_interval_ms == 0) return;
+    if (last_flush_ms == 0) { last_flush_ms = now; return; }
+    if (now - last_flush_ms >= options.flush_interval_ms) {
+      if (FlushPending()) last_flush_ms = now;
+    }
+  }
+
   bool FlushPending() {
     if (pending.empty() || degraded || !meta.ok()) {
       if (pending.empty()) return true;
@@ -979,6 +989,7 @@ Result<void> Store::Seal(const BlockKey& key, std::span<const std::byte> expecte
     ++impl_->stats.io_errors;
     return Error(UV_EIO);
   }
+  ++impl_->stats.fsyncs;
   if (pfd != impl_->partial_fds.end()) {
     impl_->ClosePartial(bid);
   } else {
@@ -1000,7 +1011,7 @@ Result<void> Store::Seal(const BlockKey& key, std::span<const std::byte> expecte
 #endif
   const int dfd = OpenFd(impl_->BucketOf(bid), dir_flags);
   if (dfd >= 0) {
-    FsyncFd(dfd);
+    if (FsyncFd(dfd) == 0) ++impl_->stats.fsyncs;
     CloseFd(dfd);
   }
   impl_->partial_bytes.erase(bid);
@@ -1129,6 +1140,7 @@ Result<std::vector<std::byte>> Store::Read(const BlockKey& key, Index index) con
   auto& pending = self->impl_->pending[bid];
   pending.last_used_ms = std::max(pending.last_used_ms, now);
   pending.uploaded_bytes += out.size();
+  self->impl_->MaybeFlushByTime(now);
   return out;
 }
 Result<void> Store::Erase(const BlockKey& key) {
@@ -1153,8 +1165,10 @@ Result<void> Store::Erase(const BlockKey& key) {
 void Store::Touch(const BlockKey& key) noexcept {
   const std::string bid = key.ToBid();
   if (bid.empty() || !Exists(bid)) return;
+  const std::uint64_t now = NowMs();
   auto& p = impl_->pending[bid];
-  p.last_used_ms = std::max(p.last_used_ms, NowMs());
+  p.last_used_ms = std::max(p.last_used_ms, now);
+  impl_->MaybeFlushByTime(now);
 }
 
 Result<void> Store::Flush() {
