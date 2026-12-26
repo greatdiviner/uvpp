@@ -13,6 +13,8 @@
 #include <uvpp/pcdn/pcdn_server.h>
 #include <uvpp/pcdn/piece.h>
 #include <uvpp/pcdn/resource.h>
+#include <uvpp/pcdn/resource/file_id.h>
+#include <uvpp/pcdn/resource/layout.h>
 #include <uvpp/pcdn/resource/resource_codec.h>
 #include <uvpp/pcdn/resource/resource_protocol.h>
 #include <uvpp/pcdn/transfer.h>

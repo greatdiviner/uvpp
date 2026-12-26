@@ -267,7 +267,7 @@ v3.62 在此基础上补齐**轻量、无依赖的指标聚合框架**：`Metric
 | 批次 | 覆盖任务 | 交付物 | 依赖 | 完成判据 |
 | --- | --- | --- | --- | --- |
 | **P1** ✅ v5.6.0 | T0 | `resource_protocol.h`（信封/MessageType/Status）、`resource_codec.h`（TLV 编解码 + 深度与长度上限）、单测 21 项 | 无 | 全字段往返；截断/超长/非法 Length/重复关键 Tag 均返回明确错误；fuzz 不崩溃（已达成：943 单测 0 失败、ASan/UBSan 无报告） |
-| **P2** | T1 | `file_id.h`、`layout.h`（Block/Piece）、`uint32` 边界检查、单测 | P1 | 覆盖任务书 §17.1/17.2/17.3 共 29 条用例；`block_count`/`piece_count` 越过 `UINT32_MAX` 拒绝 |
+| **P2** ✅ v5.6.1 | T1 | `file_id.h`、`layout.h`（Block/Piece）、`uint32` 边界检查、单测 32 项 | P1 | 已达成：§17.1/17.2/17.3 全条覆盖（URL 15 / block 8 / piece 9）；`block_count`/`piece_count` 越过 `UINT32_MAX` 返回 `UV_EOVERFLOW`；975 单测 0 失败 |
 | **P3** | T2、T3 | `redis_index.h`（二进制 key、TLV value、pipeline、TTL、损坏忽略）、`catalog.h`（`ResourceCatalog` 内存实现 + PG 实现） | P2 | Redis 全库扫描不含 `file_id`/URL 明文；digest 含 `0x00`/冒号可读写；Redis 清空后可由 catalog 重建 |
 | **P4** | T4、T5 | 索引服务查询链路（分页、游标、节点选择、ticket 签发）、部署链路（`DeployType` 双模式、HEAD/GET 探测、Range 检测、`Content-Encoding` 解码、流式 SHA-256、`Succeeded`/`DeployErrorCode`、多节点严格多数表决、争议标记） | P3 | 3 节点一致确认；2:1 确认；平票/票数不足不确认；已确认 hash 冲突不覆盖；忽略 Range 判失败；`DeployType=0/1` 缺对应字段拒绝、`DeployType` 取 2/255 拒绝且不降级 |
 | **P5** | T6、T7 | 节点数据面（`BlockRequest`/`PieceRequest` 批读、背压、限速、删除命令 `Succeeded`/`Result` 双字段）、客户端下载器（乱序重组、去重、缺失补请、block 校验、节点切换、原子落盘） | P2、P4 | 端到端下载后逐 block hash 通过、整文件 SHA-256 与源一致；错误 block 不落最终文件；删除命令 `Succeeded` 与 `Result` 的 0/1/2/3→1、4/5/6/7→0 映射被单测钉住 |

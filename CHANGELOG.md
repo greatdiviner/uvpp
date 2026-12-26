@@ -1,3 +1,26 @@
+## 5.6.1
+
+### PCDN 资源面 P2（T1）：`file_id` 归一化 + 块/片布局（v5.6.1）
+
+- **新增公有头** `<uvpp/pcdn/resource/file_id.h>`：`file_id_rule_v1` —— `file_id = host + path`，
+  `file_digest = SHA256(file_id 的 UTF-8 原始字节)`（32 字节原始二进制，复用 `core/hash.h` 的 `kSha256`）。
+  **scheme 不参与身份**（同 host+path 的 http/https 共用同一 digest 与同一套索引，`FileIdentity::scheme`/`host` 只用于下载决策与审计）。
+  归一化按文档 12 步实现：scheme 大小写不敏感且丢弃、host 转小写、path 原样（不 decode/re-encode、不合并斜杠、不动末尾斜杠）、
+  去 query/fragment、默认端口删除、**非默认端口与 userinfo 直接 `UV_EINVAL`**（不静默）、支持 `[IPv6]:port` 形式。
+- **新增公有头** `<uvpp/pcdn/resource/layout.h>`：`kBlockSize = 67108864`、`kPieceSize = 8192`、
+  `kPiecesPerBlock = 8192` 单点定义 + `static_assert` 交叉校验；`BlockLayout::{Count,At,PieceCount}`、
+  `PieceLayout::{Count,At,BlockOf,IndexInBlock}`。所有 offset 先提升到 `uint64` 再乘法；
+  `block_count`/`piece_count` 越过 `UINT32_MAX` 返回 `UV_EOVERFLOW`（**拒绝建索引，不静默截断**）；
+  `total_size == 0`、`block_id`/`piece_id` 越界返回 `UV_EINVAL`。`piece_id` 是**文件范围全局编号**，
+  块内序号只由 `IndexInBlock` 推导，业务代码不写乘除。
+- **测试**：新增 `tests/unit/pcdn/test_resource_layout.cc` **32 项**，按任务书 §17.1/§17.2/§17.3 逐条覆盖：
+  URL 15 条（含 rev28 改写的第 14 条「http 与 https 生成相同 digest」、第 15 条「digest 必须等于对 file_id 单独求哈希」）、
+  block 布局 8 条（含正好 64 MiB 不长出空块、最后一块不满、块 id 连续覆盖全文件、2^32 块拒绝）、
+  piece 布局 9 条（全局 ID 映射、高位 ID 的 64 位偏移、整块 8192 片、末片短长度、块内片首尾相接无空洞、越界与 2^32 片拒绝、批量独立换算）。
+  全量单测 **975 项 0 失败**；本模块以 `-fsanitize=address,undefined` 单独编译运行（2 万条随机 URL + 布局边界扫描）无报告；
+  `scripts/ci/check_layers.py` 通过（0 new violations）。
+- **计划**：`docs/PLAN-PCDN.md` §7.3 标 P2 完成。
+
 ## 5.6.0
 
 ### PCDN 资源面 P1（T0）：统一信封 + TLV 定长字段编解码（v5.6.0）
