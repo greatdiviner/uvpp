@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <uvpp/core/detail/frame_pool.h>
 #include <uvpp/core/export.h>
 
 #include <atomic>
@@ -71,6 +72,13 @@ struct CancelHook {
   bool active = true;
 };
 
+using HookPtr = std::shared_ptr<CancelHook>;
+
+/// Hooks are pushed and drained on every interruptible operation; taking them
+/// from the frame pool keeps the first push (the only one that grows the list in
+/// the common single-operation case) off malloc.
+using HookList = std::vector<HookPtr, FrameAllocator<HookPtr>>;
+
 /// Shared state behind CancelSource / CancelToken.
 ///
 /// States form a tree when a child is derived from a parent (Go's
@@ -86,7 +94,7 @@ struct UVPP_API CancelState : std::enable_shared_from_this<CancelState> {
   Loop* loop = nullptr;
 
   std::mutex mutex;
-  std::vector<std::shared_ptr<CancelHook>> hooks;
+  HookList hooks;
 
   std::shared_ptr<CancelState> parent;
   std::shared_ptr<CancelHook> parent_hook;
@@ -106,9 +114,9 @@ struct UVPP_API CancelState : std::enable_shared_from_this<CancelState> {
   void Cancel(int reason = 0, const char* text = nullptr) noexcept;
   CancelCause cause() const noexcept;
 
-  std::shared_ptr<CancelHook> Add(std::function<void()> fn);
+  HookPtr Add(std::function<void()> fn);
 
-  void Remove(const std::shared_ptr<CancelHook>& hook) noexcept;
+  void Remove(const HookPtr& hook) noexcept;
 
   void RunHooks() noexcept;
 };
@@ -131,7 +139,7 @@ class UVPP_API HookRegistration {
 
  private:
   std::shared_ptr<CancelState> state_;
-  std::shared_ptr<CancelHook> hook_;
+  HookPtr hook_;
 };
 
 }  // namespace detail

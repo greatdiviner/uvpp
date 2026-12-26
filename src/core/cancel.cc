@@ -143,7 +143,7 @@ void CancelState::Remove(const std::shared_ptr<CancelHook>& hook) noexcept {
 }
 
 void CancelState::RunHooks() noexcept {
-  std::vector<std::shared_ptr<CancelHook>> pending;
+  HookList pending;
   {
     std::lock_guard<std::mutex> lock(mutex);
     pending.swap(hooks);
