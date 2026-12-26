@@ -44,9 +44,17 @@
 | --- | --- | --- | --- | --- |
 | **NB1 ✅ v5.7.3** | T0、T1、T8 | `BlockKey` 与 `bid` 编解码（两个正则、`.tmp` 处理）；16 桶目录与 `version`；启动扫描重建内存索引、子目录名与 `bid[0]` 校验、旧布局清空 + `layout_reset`；`Options`/`Stats`/`Info` 新签名的骨架 | 无 | 标识 8 + 目录 6 + 迁移 3 = 17 条用例全绿；`Parse` 大小写/前导零/多点/长度边界拒绝；旧 `blocks/<group16hex>/` 被清空 |
 | **NB2 🟡 v5.7.4（部分）** | T3、T4 | `meta.db` 单表 `block_meta`（五列 + `idx_last_used`）；WAL/`synchronous`/`busy_timeout`；发布同步 INSERT、30 s 批量增量 UPSERT、对账（表有盘无删行 / 盘有表无插行摘要 NULL / 两边都有留 `last_used_ms`）、flush 失败并回与降级；内存黑名单 + `verify.log` | NB1 | 存储 10 + 发布中黑名单/失败计数相关条目通过；增量 UPSERT 交错不丢；`Seal` 返回前该行已可查；表损坏降级 |
-| **NB3** | T2、T5 | `.tmp` 生命周期（乱序 `pwrite` → `fsync` → `rename` → `fsync(dir)`，注入计数验证恰好 2 次 fsync）；`max_partial_blocks` + `partial_fd_lru`；块级 SHA-256 校验、片级 XXH64 现算（不落盘）；`pread` range、尾块长度；`heat.Record(bid, now, weight=bytes)` 接线；命中路径 `open` 成功才算命中 | NB1、NB2 | 发布 9 + 校验 4 + 读写 7 条通过；未命中/黑名单返 `UV_ENOENT`、摘要不符 `UV_EIO` + `Stats.failures++`；目录里没有侧车文件 |
+| **NB3 🟡 v5.7.5（部分）** | T2、T5 | `.tmp` 生命周期（乱序 `pwrite` → `fsync` → `rename` → `fsync(dir)`，注入计数验证恰好 2 次 fsync）；`max_partial_blocks` + `partial_fd_lru`；块级 SHA-256 校验、片级 XXH64 现算（不落盘）；`pread` range、尾块长度；`heat.Record(bid, now, weight=bytes)` 接线；命中路径 `open` 成功才算命中 | NB1、NB2 | 发布 9 + 校验 4 + 读写 7 条通过；未命中/黑名单返 `UV_ENOENT`、摘要不符 `UV_EIO` + `Stats.failures++`；目录里没有侧车文件 |
 | **NB4** | T6、T7 | 两段式淘汰（双配额、stat 累计、`Stats` 计数）；改写调用方 `deploy_task.h`、`pcdn_server.h`、`uvpp/pcdn.h` 与 `test_block.cc`、`test_deploy_task.cc`、`test_pcdn_server.cc`；`Group = XXH64(bid)` 内存别名给 `piece::Cache` | NB3 | 淘汰 6 + 并发 5 条通过；全仓 ON+SQLITE 构型全量测试 0 失败；默认 OFF 构型构建/测试通过（节点缓存测试未登记或跳过） |
 | **NB5** | T9 | 58 条用例补齐与崩溃点矩阵 7 行故障注入；`check_layers.py`（`pcdn` 不新增越界依赖）；`CHANGELOG.md` 5.8.0 条目（布局不兼容、清空重建）；CI 增加 `UVPP_PCDN_NODE_CACHE=ON + UVPP_PLUGIN_STORE_SQLITE=ON` 作业 | 全部 | 交付定义逐条满足：ON+SQLITE 构建通过、ctest 全绿；58 条落地且 7 个崩溃点各有注入用例；层检查通过；CHANGELOG 写明 `layout_reset` |
+
+### NB3 落地记录（v5.7.5，部分）
+
+- 已落地：`PutPiece` `.tmp` pwrite、fd LRU 上限、`Seal` 流式 SHA256 + 两次 fsync 调用 + 同步 INSERT、
+  `Read` open 命中判定 + pread + heat 权重 + uploaded 累计；新增 9 条用例，全套 36 条通过。
+- 未达成：fsync 次数断言（未做 io 计数注入）；`max_partial_blocks` 超限排队（仅 LRU 关闭 fd）；片级
+  `piece_xxh64` 现算未接入读/Verify；尾块非整片长度不支持；NB2 遗留的 30 秒定时 flush、失败降级标志、
+  TTL 到期恢复未补。
 
 ### NB2 落地记录（v5.7.4，部分）
 

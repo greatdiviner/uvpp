@@ -1,3 +1,19 @@
+## 5.7.5
+
+### PCDN 节点块缓存 NB3（部分）：`.tmp` 发布序列 / 同步元信息 / range 读取与计数接线
+
+- **发布**：`PutPiece(BlockKey, index, data)` 用 `.tmp` 文件 `pwrite` 逐片写入，fd 由 `max_partial_blocks`
+  上限的 LRU 管理；`Seal` 流式 SHA-256 → 摘要不符删 `.tmp` 并计失败/黑名单 → `fsync(fd)` → `rename` →
+  `fsync(dir)` → 同步 INSERT 五列（`block_sha256` 计算值、`downloaded_bytes = length`、`last_used_ms=now`）。
+- **读取**：`Read` 仅索引命中且 `open` 成功才算命中；`open` 失败摘索引返 `UV_ENOENT`；`pread` 按片读取；
+  记录 `heat.Counter::Record(bid, now_ns, bytes)`，累加 `uploaded_bytes` 与脏 `last_used_ms`。
+- **测试**：`test_block.cc` 增至 36 条（NB3 新增 9 条：roundtrip、坏摘要删除、期望摘要发布、`.tmp` 两态、
+  同步插行、range/越界、open 失败、uploaded 累计 flush、无侧车/无片哈希列）。
+- **验证**：ON+SQLite+TLS 1139 项 0 失败；层检查与 include guard 检查通过（OFF 构型本批无代码变动，沿用 1101 通过）。
+- **未达成**：fsync 次数 2 未做 io 计数注入断言；`max_partial_blocks` 超限没有排队语义（仅关闭 LRU fd、
+  下次重开）；片级 `piece_xxh64` 现算未接入读/Verify；尾块非 8192 整数倍按规格拒绝，未支持不完整片尾块；
+  30 秒定时 flush、flush 失败降级标志、TTL 到期恢复仍未补。
+
 ## 5.7.4
 
 ### PCDN 节点块缓存 NB2（部分）：SQLite `block_meta` / 启动对账 / 增量 UPSERT / 摘要校验与黑名单

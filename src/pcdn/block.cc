@@ -17,6 +17,7 @@
 #include <utility>
 
 #include <uvpp/core/hash.h>
+#include <uvpp/pcdn/heat.h>
 #include <uvpp/pcdn/resource/layout.h>
 
 namespace uvpp {
@@ -167,6 +168,44 @@ std::string Trim(std::string_view text) {
 
 bool IsHexBucketName(std::string_view name) noexcept {
   return name.size() == 1 && IsLowerHex(name[0]);
+}
+
+int FsyncFd(int fd) {
+  uv_fs_t req{};
+  const int rc = uv_fs_fsync(nullptr, &req, fd, nullptr);
+  uv_fs_req_cleanup(&req);
+  return rc;
+}
+
+int WriteAt(int fd, const std::byte* data, std::size_t size, std::uint64_t offset) {
+  uv_buf_t buf = uv_buf_init(reinterpret_cast<char*>(const_cast<std::byte*>(data)),
+                             static_cast<unsigned int>(size));
+  uv_fs_t req{};
+  const int rc = uv_fs_write(nullptr, &req, fd, &buf, 1, static_cast<std::int64_t>(offset), nullptr);
+  uv_fs_req_cleanup(&req);
+  return rc;
+}
+
+int ReadAt(int fd, std::byte* data, std::size_t size, std::uint64_t offset) {
+  uv_buf_t buf = uv_buf_init(reinterpret_cast<char*>(data), static_cast<unsigned int>(size));
+  uv_fs_t req{};
+  const int rc = uv_fs_read(nullptr, &req, fd, &buf, 1, static_cast<std::int64_t>(offset), nullptr);
+  uv_fs_req_cleanup(&req);
+  return rc;
+}
+
+int OpenFd(const std::string& path, int flags) {
+  uv_fs_t req{};
+  const int rc = uv_fs_open(nullptr, &req, path.c_str(), flags, 0644, nullptr);
+  uv_fs_req_cleanup(&req);
+  return rc;
+}
+
+void CloseFd(int fd) {
+  if (fd < 0) return;
+  uv_fs_t req{};
+  uv_fs_close(nullptr, &req, fd, nullptr);
+  uv_fs_req_cleanup(&req);
 }
 
 std::uint64_t NowMs() {
@@ -420,6 +459,11 @@ struct Store::Impl {
   std::map<std::string, FailInfo, std::less<>> failures;     // 内存黑名单
   MetaDb meta;
   bool degraded = false;
+  struct PartialFd { int fd = -1; std::uint64_t lru = 0; };
+  std::map<std::string, PartialFd, std::less<>> partial_fds;
+  std::map<std::string, std::uint64_t, std::less<>> partial_bytes;
+  std::uint64_t lru_counter = 0;
+  heat::Counter<std::string> heat;
 
   std::string BlocksDir() const { return options.root + "/blocks"; }
   std::string VersionPath() const { return options.root + "/version"; }
@@ -576,6 +620,48 @@ struct Store::Impl {
                    static_cast<unsigned long long>(NowMs()));
       std::fclose(file);
     }
+  }
+
+  std::string BucketOf(std::string_view bid) const {
+    return BlocksDir() + "/" + std::string(1, bid[0]);
+  }
+  std::string FinalPath(std::string_view bid) const { return BucketOf(bid) + "/" + std::string(bid); }
+  std::string TmpPath(std::string_view bid) const { return FinalPath(bid) + ".tmp"; }
+
+  void ClosePartial(const std::string& bid) {
+    auto it = partial_fds.find(bid);
+    if (it != partial_fds.end()) {
+      CloseFd(it->second.fd);
+      partial_fds.erase(it);
+    }
+  }
+
+  void EvictPartialFdIfNeeded() {
+    const std::size_t cap = options.max_partial_blocks == 0 ? 1 : options.max_partial_blocks;
+    while (partial_fds.size() >= cap) {
+      auto victim = partial_fds.end();
+      for (auto it = partial_fds.begin(); it != partial_fds.end(); ++it) {
+        if (victim == partial_fds.end() || it->second.lru < victim->second.lru) victim = it;
+      }
+      if (victim == partial_fds.end()) break;
+      CloseFd(victim->second.fd);
+      partial_fds.erase(victim);
+    }
+  }
+
+  int PartialFdFor(const std::string& bid, bool create) {
+    auto it = partial_fds.find(bid);
+    if (it != partial_fds.end()) {
+      it->second.lru = ++lru_counter;
+      return it->second.fd;
+    }
+    const std::string path = TmpPath(bid);
+    const int flags = create ? (O_RDWR | O_CREAT) : O_RDWR;
+    const int fd = OpenFd(path, flags);
+    if (fd < 0) return fd;
+    EvictPartialFdIfNeeded();
+    partial_fds[bid] = PartialFd{fd, ++lru_counter};
+    return fd;
   }
 
   void OpenMetaAndReconcile() {
@@ -736,11 +822,148 @@ std::vector<Info> Store::List() const {
   return out;
 }
 
-Result<void> Store::PutPiece(const BlockKey&, Index, std::span<const std::byte>) {
-  return Error(UV_ENOTSUP);
+Result<void> Store::PutPiece(const BlockKey& key, Index index, std::span<const std::byte> data) {
+  const std::string bid = key.ToBid();
+  if (bid.empty() || index >= pcdn::resource::kPiecesPerBlock || data.empty() ||
+      data.size() > pcdn::resource::kPieceSize) {
+    return Error(UV_EINVAL);
+  }
+  if (impl_->index.find(bid) != impl_->index.end()) return Error(UV_EEXIST);
+  if (impl_->partial_fds.find(bid) == impl_->partial_fds.end() &&
+      impl_->partial_fds.size() >= (impl_->options.max_partial_blocks == 0 ? 1 : impl_->options.max_partial_blocks)) {
+    // 上限内按 LRU 换出旧 fd（其 .tmp 保留，下次 pwrite 重新打开）；不丢弃在半写块。
+  }
+  const int fd = impl_->PartialFdFor(bid, true);
+  if (fd < 0) {
+    ++impl_->stats.io_errors;
+    return Error(fd);
+  }
+  const std::uint64_t offset = static_cast<std::uint64_t>(index) * pcdn::resource::kPieceSize;
+  const int rc = WriteAt(fd, data.data(), data.size(), offset);
+  if (rc < 0 || static_cast<std::size_t>(rc) != data.size()) {
+    ++impl_->stats.io_errors;
+    return Error(rc < 0 ? rc : UV_EIO);
+  }
+  auto& bytes = impl_->partial_bytes[bid];
+  bytes = std::max(bytes, offset + data.size());
+  return Result<void>();
 }
-Result<void> Store::Seal(const BlockKey&, std::span<const std::byte>) {
-  return Error(UV_ENOTSUP);
+
+Result<void> Store::Seal(const BlockKey& key, std::span<const std::byte> expected_block_sha256) {
+  const std::string bid = key.ToBid();
+  if (bid.empty()) return Error(UV_EINVAL);
+  if (impl_->index.find(bid) != impl_->index.end()) return Error(UV_EEXIST);
+  const std::string tmp = impl_->TmpPath(bid);
+  if (!PathExists(tmp)) return Error(UV_ENOENT);
+  // 流式 SHA-256。
+  auto hasher = hash::Create(hash::Algorithm::kSha256);
+  if (!hasher) return Error(UV_ENOTSUP);
+  std::uint64_t length = 0;
+  {
+    std::FILE* file = std::fopen(tmp.c_str(), "rb");
+    if (file == nullptr) return Error(UV_ENOENT);
+    std::vector<std::byte> buffer(64 * 1024);
+    while (true) {
+      const std::size_t n = std::fread(buffer.data(), 1, buffer.size(), file);
+      if (n == 0) break;
+      length += n;
+      if (!(*hasher)->Update(std::span<const std::byte>(buffer.data(), n))) {
+        std::fclose(file);
+        return Error(UV_EIO);
+      }
+    }
+    std::fclose(file);
+  }
+  auto hex = (*hasher)->FinishHex();
+  if (!hex) return Error(hex.error());
+  const std::string observed = hex.value();
+  if (!expected_block_sha256.empty()) {
+    std::string expected;
+    if (expected_block_sha256.size() == 32) {
+      expected = hash::ToHex(expected_block_sha256);
+    } else {
+      expected.assign(reinterpret_cast<const char*>(expected_block_sha256.data()),
+                      expected_block_sha256.size());
+    }
+    if (expected != observed) {
+      impl_->ClosePartial(bid);
+      impl_->partial_bytes.erase(bid);
+      UnlinkOne(tmp);
+      ++impl_->stats.failures;
+      FailInfo& fi = impl_->failures[bid];
+      ++fi.count;
+      const std::uint64_t now = NowMs();
+      if (impl_->options.fail_threshold != 0 && fi.count >= impl_->options.fail_threshold) {
+        fi.until_ms = now + static_cast<std::uint64_t>(impl_->options.fail_ttl_sec) * 1000ull;
+      }
+      impl_->AppendVerifyLog(bid, "sha256_mismatch", expected, observed, length);
+      return Error(UV_EIO);
+    }
+  }
+  if (length == 0 || length % pcdn::resource::kPieceSize != 0) {
+    impl_->ClosePartial(bid);
+    impl_->partial_bytes.erase(bid);
+    UnlinkOne(tmp);
+    return Error(UV_EINVAL);
+  }
+  // 第一次 fsync：文件内容落盘；没有打开的 fd 时临时打开。
+  int fd = -1;
+  auto pfd = impl_->partial_fds.find(bid);
+  if (pfd != impl_->partial_fds.end()) {
+    fd = pfd->second.fd;
+  } else {
+    fd = OpenFd(tmp, O_RDWR);
+    if (fd < 0) return Error(fd);
+  }
+  if (FsyncFd(fd) != 0) {
+    if (pfd == impl_->partial_fds.end()) CloseFd(fd);
+    ++impl_->stats.io_errors;
+    return Error(UV_EIO);
+  }
+  if (pfd != impl_->partial_fds.end()) {
+    impl_->ClosePartial(bid);
+  } else {
+    CloseFd(fd);
+  }
+  // rename 到最终名。
+  uv_fs_t rename_req{};
+  const int rename_rc = uv_fs_rename(nullptr, &rename_req, tmp.c_str(),
+                                     impl_->FinalPath(bid).c_str(), nullptr);
+  uv_fs_req_cleanup(&rename_req);
+  if (rename_rc != 0) {
+    ++impl_->stats.io_errors;
+    return Error(rename_rc);
+  }
+  // 第二次 fsync：目录项落盘。
+  int dir_flags = 0;
+#ifdef O_DIRECTORY
+  dir_flags |= O_DIRECTORY;
+#endif
+  const int dfd = OpenFd(impl_->BucketOf(bid), dir_flags);
+  if (dfd >= 0) {
+    FsyncFd(dfd);
+    CloseFd(dfd);
+  }
+  impl_->partial_bytes.erase(bid);
+  // 同步 INSERT 五列：摘要用计算值，downloaded_bytes = block_length，last_used_ms = now。
+  const std::uint64_t now = NowMs();
+  Row row;
+  row.bid = bid;
+  row.block_sha256 = observed;
+  row.last_used_ms = now;
+  row.uploaded_bytes = 0;
+  row.downloaded_bytes = length;
+  if (!impl_->degraded && impl_->meta.ok()) {
+    if (!impl_->meta.InsertRow(row)) {
+      ++impl_->stats.io_errors;
+      // 盘上块已可见；启动对账会补 NULL 摘要行。
+    }
+  }
+  impl_->index[bid] = length;
+  impl_->shas[bid] = observed;
+  impl_->rows[bid] = row;
+  impl_->failures.erase(bid);
+  return Result<void>();
 }
 Result<void> Store::Verify(const BlockKey& key) {
   const std::string bid = key.ToBid();
@@ -814,8 +1037,40 @@ Result<void> Store::Verify(const BlockKey& key) {
   impl_->failures.erase(bid);
   return Result<void>();
 }
-Result<std::vector<std::byte>> Store::Read(const BlockKey&, Index) const {
-  return Error(UV_ENOTSUP);
+Result<std::vector<std::byte>> Store::Read(const BlockKey& key, Index index) const {
+  const std::string bid = key.ToBid();
+  if (bid.empty()) return Error(UV_EINVAL);
+  const std::uint64_t now = NowMs();
+  if (impl_->Blacklisted(bid, now)) return Error(UV_ENOENT);
+  const auto it = impl_->index.find(bid);
+  if (it == impl_->index.end()) return Error(UV_ENOENT);
+  if (index >= pcdn::resource::kPiecesPerBlock) return Error(UV_EINVAL);
+  const std::uint64_t offset = static_cast<std::uint64_t>(index) * pcdn::resource::kPieceSize;
+  if (offset >= it->second) return Error(UV_ENOENT);
+  const std::size_t want = static_cast<std::size_t>(
+      std::min<std::uint64_t>(pcdn::resource::kPieceSize, it->second - offset));
+  const std::string path = impl_->FinalPath(bid);
+  const int fd = OpenFd(path, O_RDONLY);
+  auto* self = const_cast<Store*>(this);
+  if (fd < 0) {
+    // open 失败视为未命中，从索引摘掉。
+    self->impl_->index.erase(bid);
+    return Error(UV_ENOENT);
+  }
+  std::vector<std::byte> out(want);
+  const int rc = ReadAt(fd, out.data(), out.size(), offset);
+  CloseFd(fd);
+  if (rc < 0) {
+    self->impl_->stats.io_errors;
+    return Error(rc);
+  }
+  out.resize(static_cast<std::size_t>(rc));
+  impl_->heat.Record(bid, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count()), out.size());
+  auto& pending = self->impl_->pending[bid];
+  pending.last_used_ms = std::max(pending.last_used_ms, now);
+  pending.uploaded_bytes += out.size();
+  return out;
 }
 Result<void> Store::Erase(const BlockKey&) { return Error(UV_ENOTSUP); }
 

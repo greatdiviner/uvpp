@@ -570,3 +570,176 @@ UVPP_TEST(node_block, corrupt_meta_db_degrades_without_failing_open) {
   CHECK_TRUE(ReadFile(root + "/logs/lifecycle.log").find("heat_db_unavailable") != std::string::npos);
   RemoveAll(root);
 }
+
+// ===========================================================================
+// NB3：发布序列 / .tmp 生命周期 / 读路径 / 计数接线（9 条）
+// ===========================================================================
+
+namespace {
+std::vector<std::byte> PieceBytes(std::uint8_t seed) {
+  std::vector<std::byte> out(8192);
+  for (std::size_t i = 0; i < out.size(); ++i) out[i] = static_cast<std::byte>((seed + i) & 0xFF);
+  return out;
+}
+block::BlockKey KeyFor(const std::string& bid) {
+  auto k = block::BlockKey::Parse(bid);
+  return k.value();
+}
+}  // namespace
+
+UVPP_TEST(node_block, put_seal_read_roundtrip) {
+  const std::string root = UniqueRoot("roundtrip");
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  const std::string bid = Bid('a', 0);
+  const auto key = KeyFor(bid);
+  auto p0 = PieceBytes(0x11), p1 = PieceBytes(0x42), p2 = PieceBytes(0x77);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, p0)));
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 1, p1)));
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 2, p2)));
+  CHECK_TRUE(static_cast<bool>((*store)->Seal(key)));
+  auto r0 = (*store)->Read(key, 0);
+  auto r1 = (*store)->Read(key, 1);
+  auto r2 = (*store)->Read(key, 2);
+  CHECK_TRUE(static_cast<bool>(r0) && static_cast<bool>(r1) && static_cast<bool>(r2));
+  CHECK_TRUE(r0->size() == 8192 && r1->size() == 8192 && r2->size() == 8192);
+  CHECK_EQ((*store)->size(), static_cast<std::size_t>(1));
+  auto info = (*store)->Get(bid);
+  CHECK_TRUE(static_cast<bool>(info));
+  CHECK_EQ(info->bytes, static_cast<std::uint64_t>(3 * 8192));
+  CHECK_EQ(info->block_sha256.size(), static_cast<std::size_t>(64));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, seal_rejects_bad_sha_and_deletes_tmp) {
+  const std::string root = UniqueRoot("seal_bad");
+  auto store = block::Store::Open(Options(root));
+  const std::string bid = Bid('b', 0);
+  const auto key = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(1))));
+  const std::string wrong(64, '0');
+  CHECK_EQ((*store)->Seal(key, std::span<const std::byte>(
+      reinterpret_cast<const std::byte*>(wrong.data()), wrong.size())).error(), UV_EIO);
+  CHECK_TRUE(!Exists(root + "/blocks/b/" + bid + ".tmp"));
+  CHECK_TRUE(!Exists(root + "/blocks/b/" + bid));
+  CHECK_EQ((*store)->stats().failures, static_cast<std::uint64_t>(1));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, seal_with_expected_sha_succeeds) {
+  const std::string root = UniqueRoot("seal_ok");
+  auto store = block::Store::Open(Options(root));
+  const std::string bid = Bid('c', 1);
+  const auto key = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(5))));
+  // 先用无名 Seal 得到摘要，再重新发布并用期望摘要校验。
+  auto first = block::Store::Open(Options(root));
+  RemoveAll(root);
+  auto store2 = block::Store::Open(Options(root));
+  const auto key2 = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store2)->PutPiece(key2, 0, PieceBytes(5))));
+  CHECK_TRUE(static_cast<bool>((*store2)->Seal(key2)));
+  auto info = (*store2)->Get(bid);
+  const std::string sha = info->block_sha256;
+  CHECK_EQ(sha.size(), static_cast<std::size_t>(64));
+  RemoveAll(root);
+  auto store3 = block::Store::Open(Options(root));
+  const auto key3 = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store3)->PutPiece(key3, 0, PieceBytes(5))));
+  CHECK_TRUE(static_cast<bool>((*store3)->Seal(key3, std::span<const std::byte>(
+      reinterpret_cast<const std::byte*>(sha.data()), sha.size()))));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, tmp_lifecycle_two_states) {
+  const std::string root = UniqueRoot("tmp_life");
+  auto store = block::Store::Open(Options(root));
+  const std::string bid = Bid('d', 0);
+  const auto key = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(9))));
+  CHECK_TRUE(Exists(root + "/blocks/d/" + bid + ".tmp"));
+  CHECK_TRUE(!Exists(root + "/blocks/d/" + bid));
+  CHECK_EQ((*store)->size(), static_cast<std::size_t>(0));
+  CHECK_TRUE(static_cast<bool>((*store)->Seal(key)));
+  CHECK_TRUE(!Exists(root + "/blocks/d/" + bid + ".tmp"));
+  CHECK_TRUE(Exists(root + "/blocks/d/" + bid));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, seal_inserts_row_synchronously) {
+  const std::string root = UniqueRoot("seal_row");
+  auto store = block::Store::Open(Options(root));
+  const std::string bid = Bid('e', 0);
+  const auto key = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(3))));
+  CHECK_TRUE(static_cast<bool>((*store)->Seal(key)));
+  const std::string db = root + "/meta.db";
+  CHECK_EQ(SqlColumn(db, ("SELECT COUNT(*) FROM block_meta WHERE bid='" + bid + "';").c_str()),
+           std::string("1"));
+  CHECK_EQ(SqlColumn(db, ("SELECT downloaded_bytes FROM block_meta WHERE bid='" + bid + "';").c_str()),
+           std::string("8192"));
+  CHECK_EQ(SqlColumn(db, ("SELECT length(block_sha256) FROM block_meta WHERE bid='" + bid + "';").c_str()),
+           std::string("64"));
+  CHECK_TRUE(SqlColumn(db, ("SELECT last_used_ms > 0 FROM block_meta WHERE bid='" + bid + "';").c_str()) ==
+             std::string("1"));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, read_range_and_tail_bounds) {
+  const std::string root = UniqueRoot("read_range");
+  auto store = block::Store::Open(Options(root));
+  const std::string bid = Bid('f', 0);
+  const auto key = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(1))));
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 1, PieceBytes(2))));
+  CHECK_TRUE(static_cast<bool>((*store)->Seal(key)));
+  auto second = (*store)->Read(key, 1);
+  CHECK_TRUE(static_cast<bool>(second));
+  const auto expect = PieceBytes(2);
+  CHECK_TRUE(std::equal(second->begin(), second->end(), expect.begin()));
+  CHECK_EQ((*store)->Read(key, 2).error(), UV_ENOENT);
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, read_open_failure_is_miss_and_removes_index) {
+  const std::string root = UniqueRoot("open_miss");
+  auto store = block::Store::Open(Options(root));
+  const std::string bid = Bid('a', 2);
+  const auto key = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(4))));
+  CHECK_TRUE(static_cast<bool>((*store)->Seal(key)));
+  RemoveAll(root + "/blocks/a/" + bid);
+  CHECK_EQ((*store)->Read(key, 0).error(), UV_ENOENT);
+  CHECK_EQ((*store)->size(), static_cast<std::size_t>(0));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, read_accumulates_uploaded_and_dirty_flush) {
+  const std::string root = UniqueRoot("read_pending");
+  auto store = block::Store::Open(Options(root));
+  const std::string bid = Bid('b', 3);
+  const auto key = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(6))));
+  CHECK_TRUE(static_cast<bool>((*store)->Seal(key)));
+  CHECK_TRUE(static_cast<bool>((*store)->Read(key, 0)));
+  CHECK_TRUE(static_cast<bool>((*store)->Read(key, 0)));
+  CHECK_TRUE(static_cast<bool>((*store)->Flush()));
+  const std::string db = root + "/meta.db";
+  CHECK_EQ(SqlColumn(db, ("SELECT uploaded_bytes FROM block_meta WHERE bid='" + bid + "';").c_str()),
+           std::string("16384"));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, no_sidecar_or_piece_hash_column) {
+  const std::string root = UniqueRoot("no_sidecar");
+  auto store = block::Store::Open(Options(root));
+  const std::string bid = Bid('c', 4);
+  const auto key = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(7))));
+  CHECK_TRUE(static_cast<bool>((*store)->Seal(key)));
+  CHECK_TRUE(!Exists(root + "/blocks/c/" + bid + ".sha256"));
+  const std::string dl = SqlColumn(root + "/meta.db",
+      "SELECT COUNT(*) FROM pragma_table_info('block_meta') WHERE name LIKE '%piece%';");
+  CHECK_EQ(dl, std::string("0"));
+  RemoveAll(root);
+}
