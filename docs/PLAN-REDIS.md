@@ -50,13 +50,13 @@
 | **R1** ✅ v5.6.5 | T0 | 目录树、`UVPP_REDIS` option、`UVPP_HAS_REDIS`、空实现、测试登记、`cancel.h` 注释修订 | 无 | ON/OFF 双构型构建通过；OFF 时 `nm` 无 `store::redis` 符号；层检查 0 new violation |
 | **R2** ✅ v5.6.5 | T1、T2、T3 | `redis_resp.h`（`Command` 编码 + `Reader` 状态机 + `Limits`）、`redis_error.h`（`Classify`）、单测 §18.1/§18.2/§18.3 | R1 | 逐字节比对；每条合法帧的**每个截断前缀**返回 0；五类上限各有拒绝用例；`MOVED`/`ASK` 解析出 slot 与端点；ASan 干净 |
 | **R3** ✅ v5.6.6 | T4、T6 | `redis_connection.{h,cc}`、`redis_timeout.h`、握手（AUTH/SELECT/CLIENT SETNAME）、TLS 接线、单测 §18.4 | R2 | 独占 `UV_EBUSY`、`SetReadChunk(1)` 分片重组、四类失败一律 Poison + Close；不发 `HELLO`；`UVPP_TLS=OFF` 时建连返回 `UV_ENOTSUP` |
-| **R4** | T5 | `Pipeline`、`CommandOutcome`/`BatchResult`、`SlotCache`、单测 §18.5 | R3（只需接口签名，可与 R3 并行起草） | 按条重放、`ASKING` 与重放命令逐字节相邻、`CROSSSLOT` 不重试、`outcomes` 与输入严格同序；**不存在整批重发路径**（评审项） |
+| **R4** ✅ v5.6.7 | T5 | `Pipeline`、`CommandOutcome`/`BatchResult`、`SlotCache`、单测 §18.5 | R3（只需接口签名，可与 R3 并行起草） | 按条重放、`ASKING` 与重放命令逐字节相邻、`CROSSSLOT` 不重试、`outcomes` 与输入严格同序；**不存在整批重发路径**（评审项） |
 | **R5** | T7、T8 | `redis_pool.{h,cc}`、`redis_subscriber.{h,cc}`、单测 §18.6/§18.7 | R4 + R3 | 上限/等待/超时/取消/丢弃/`Clear` 全覆盖；订阅态拒 `Execute`；`Reattach` 按内部订阅表重订阅 |
-| **R6** | T9 | `redis_client.h` 门面、`RedisExecutor` 适配、`MemoryRedis`、PCDN `KeyBuilder` 对接、`metrics::MetricSink` 指标、集成与压测 §18.8/§18.9，并**补做 P3 的真 Redis `SCAN` 验收项** | R5 | digest 三种边界（全 `0x00`、含 `:`、含 `\r`）key 往返；`SCAN` 10 万二进制 key 全部可解析；层检查通过；真 Redis 项按 §2-8 标注环境条件 |
+| **R6** | T9 | `redis_client.h` 门面、`RedisExecutor` 适配、`MemoryRedis`、PCDN `KeyBuilder` 对接、`metrics::MetricSink` 指标、集成与压测 §18.8/§18.9，并**补做 P3 的真 Redis `SCAN` 验收项** | R5 | 按 rev17 §16.2：`KeyBuilder` 可见 ASCII（`file_index:v1:` + 64 位小写 `file_id_sha256_hex` + `.` + 无前导零 `block_id`；`file_meta:v1:` + `file_id_sha256_hex`）；合法 key 往返，大写 hex、前导零 `block_id`、多一个点号、含空格或换行全部拒绝；`ParseBlockKey` 解码回 32 字节 `file_id_sha256`；`SCAN` 10 万可见 ASCII key 全部可解析；value 与参数二进制安全（含 `0x00` 与 `\r\n`）仍须覆盖；层检查通过；真 Redis 项按 §2-8 标注环境条件 |
 
 与主线的次序：R1/R2 只依赖 core，可与 PCDN 其他批次并行。**PCDN P4/P5 已交付（v5.6.3 / v5.6.4），但索引服务真正接 Redis 连接的那一步仍卡在 R3–R5**：P3 的 `RedisIndex` 只依赖最窄的 `pcdn::resource::RedisCommandPort`（进 pipeline 字节、出应答字节），`RedisCommandPort` 的 RESP2 客户端实现就是 R3–R5；在此之前索引服务只能用进程内假端口（`tests/unit/pcdn/fake_redis_port.h`）验证。信令 v2 的 `RoutingStore` 复用 R5 之后的 `Client`，不另写。
 
-状态（2026-12-26）：**R1、R2 已交付（v5.6.5），R3 已交付（v5.6.6）**，R4–R6 未开始；任务书复查仍为 revision 5，与本文写入时一致。
+状态（2026-12-26）：**R1、R2 已交付（v5.6.5），R3 已交付（v5.6.6），R4 已交付（v5.6.7）**，R5–R6 未开始；任务书复查仍为 revision 5，与本文写入时一致。
 
 R1/R2 落地记录：`include/uvpp/store.h` 空壳伞头 + `cmake/modules/store.cmake` + `check_layers.py` 新增 `store` 模块（`pcdn → store` 入依赖集）+ `UVPP_REDIS` option + `UVPP_HAS_REDIS`；协议层 `redis_resp.h`/`redis_error.h` 为 header-only（R1 不需要任何 `.cc`，`UVPP_STORE_REDIS_SOURCES` 暂空，R3 起填）；R2 交付 `Command`/`Reply`/`Limits`/`Reader`/`Classify`，单测 23 项（§18.1 6 条 + §18.2 10 条 + §18.3 4 条 + 3 条裁决项）。裁决：`Command::Encode` 返回 `int`（`UV_EINVAL`）；`Classify` header-only；`HasPending()` 指「帧结束后未消费的字节」。**未达成（随 R3）**：Connection / Pool / Subscriber / Client 与 §18.4–§18.8 真 Redis 项。
 
@@ -75,6 +75,29 @@ GCC 11.4 聚合体临时量双析构，一律用具名局部量。单测 19 项�
 `dial_tls_without_tls_build_returns_enotsup` 实测 `UV_ENOTSUP`；ASan/UBSan 模块 harness 19 项 0 失败（新 TU 与测试 TU
 插桩，链接非插桩 Release `libuvpp.a`）。**未达成（随 R4–R6）**：`Pipeline`/重定向（R4）、`Pool`/`Lease`（R5）、
 `Subscriber`（R5）、`Client`/`RedisExecutor`/`MemoryRedis`/指标/P3 真 Redis SCAN（R6）、§18.8 真 Redis 项（待环境）。
+
+R4 落地记录（v5.6.7）：按任务书 §4 的 7 头文件清单不拆新头，`CommandOutcome`/`BatchResult`/`PipelineOptions`/
+`SlotCache`/`ParseRedirectEndpoint`/`RedirectDialer`/`DirectDialer` 都放进 `redis_connection.h`；
+`Connection::Options::pipeline` + `Pipeline(commands, token)` / `Pipeline(commands, PipelineOptions, token)` 两个重载；
+`Exchange` 重构为 `ExchangeFrames(request, reply_count, timeout)` + `ReplayOn(target, command, with_asking, timeout)`。
+裁决：① `PipelineOptions` 在任务书两项之外加 `slots`（`shared_ptr<SlotCache>`）与 `dialer`（`RedirectDialer*`；
+空 = 不重放，`-MOVED/-ASK` 作为最终错误回复返回，不猜明文重拨）；② `ParseRedirectEndpoint` 只认 IP 字面量与
+`:port` 简写，hostname 不做 DNS（判为不可重放，回复原样返回、不学 slot）；③ 切批按 `EncodedSize()` 累加，
+`max_batch_bytes == 0` 不切，单条超限仍单独成批；④ 回复绑定按**到达顺序**（RESP2 无关联 id，不排序）；
+⑤ 超出该批回复帧数的多余字节 → `UV_EPROTO` 整批失败 + Poison + Close；⑥ 仅 `-MOVED`/`-ASK` 重放该条：
+`MOVED` 可解析即学 slot（即使不重放/额度耗尽），`ASK` 不写表；`ASKING` 与命令编码进同一次写（逐字节相邻）；
+`-CROSSSLOT`/`-TRYAGAIN`/`-CLUSTERDOWN`/其它 `-ERR` 不重试；⑦ `max_redirects` 耗尽保留最后一次重定向错误
+回复（`error == 0`、`reply.IsError()`）；重放阶段失败（拨号、ASKING 非 `+OK`→`UV_EPROTO`、目标传输错）只该条
+`error != 0` 且 `reply` 清空为 `kNil`，目标连接 Poison+Close、本连接保持健康；整批期限到点/父取消 → 整批错误
++ 本连接 Poison+Close；⑧ `moved`/`ask`/`cross_slot` 统计本批观察到的对应错误回复条数；⑨ 同批同端点只 `Open()`
+一次并顺序复用，`Pipeline` 结束释放本批打开的连接；目标 == 本连接 `endpoint()` 且健康时在本连接直接重放；
+⑩ `DirectDialer` 每次 `Dial + Handshake` 新建（透传 `DialOptions`，TLS 集群由调用方填带 `TlsConfig` 的
+`DialOptions`）。测试 `tests/unit/store/test_redis_pipeline.cc` 22 项（§18.5 七条全覆盖 + 链式 MOVED、同目标复用、
+无 dialer、hostname 端点、拨号失败隔离、ASKING 被拒、切批、单条超限、守卫/空批/忙、默认重载、DirectDialer 真 TCP
+环回、SlotCache、ParseRedirectEndpoint）；ON+TLS 构型全量 1171 项 0 失败；OFF 构型 1130 项 0 失败且 `nm` 无
+`uvpp::store::redis`；ASan/UBSan 模块 harness 22 项 0 失败（新 TU + 测试 TU 插桩，链接非插桩 Release `libuvpp.a`）。
+**未达成（随 R5–R6）**：`Pool`/`Lease`（R5）、`Subscriber`（R5）、`Client`/`RedisExecutor`/`MemoryRedis`/指标/P3 真
+Redis SCAN（R6）、§18.8 真 Redis 项（待环境）、DirectDialer 的 TLS 重定向未另写用例（复用 R3 已验证的 Dial+TLS 路径）。
 
 ---
 
@@ -122,3 +145,4 @@ RESP3（`>` push / `|` attribute / `%` map / `~` set / `,` double / `#` bool / `
 | 卫生 | ASan + UBSan 跑 §18.2/§18.4/§18.5；`scripts/ci/check_layers.py` 0 new violation |
 | 真 Redis | §18.8 全部条目：**有环境才算通过**；本环境只能给「端口注入 + 假实现」的替代验证，报告里必须写清替代方式 |
 | 代码评审项 | 无整批重发路径；PCDN 代码不出现 `MGET`；`ASKING` 紧邻重放命令；`Timeout` RAII |
+

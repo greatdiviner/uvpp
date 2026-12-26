@@ -1,3 +1,61 @@
+## 5.6.7
+
+### Redis 客户端 R4：`Pipeline` / 重定向重放 / `SlotCache`（v5.6.7）
+
+- **新增（都在 `<uvpp/store/redis/redis_connection.h>`，按任务书 §4 的 7 头文件清单不另拆文件）**：
+  `CommandOutcome`、`BatchResult`、`PipelineOptions`、`SlotCache`、`ParseRedirectEndpoint`、
+  `RedirectDialer`（抽象）、`DirectDialer`（默认实现）；`Connection::Options::pipeline` 提供
+  `Pipeline` 的默认旋钮，并新增 `Pipeline(commands, token)` 与 `Pipeline(commands, PipelineOptions, token)`
+  两个重载。
+- **`Connection` 内部**：`Exchange` 重构为 `ExchangeFrames(request, reply_count, timeout)`（一次写、按到达
+  顺序收 N 条完整帧、多出字节 → `UV_EPROTO`），单回复的 `Exchange` 成为其薄包装；新增 `ReplayOn(target,
+  command, with_asking, timeout)`。
+- **Pipeline 语义（任务书 §10）**：
+  - 切批：按 `EncodedSize()` 累加，超过 `max_batch_bytes` 切下一批（`0` = 不切）；**单条命令超限仍单独成批**
+    （命令不拆）。每批一次 `WriteV`；第 N 个到达的回复帧绑定第 N 条命令（RESP2 无关联 id，客户端不排序）。
+  - 仅 `-MOVED` / `-ASK` 触发重放，**只重放那一条**；不存在整批重发路径。
+  - `-MOVED`：端点可解析就 `SlotCache::Set(slot, target)`（即使这次不重放/额度已耗尽），再在额度内重放到
+    目标端点；`-ASK`：不写 slot 表，重放前发 `ASKING`，`ASKING` 与命令编码进**同一次写**（逐字节相邻）。
+  - `-CROSSSLOT` / `-TRYAGAIN` / `-CLUSTERDOWN` / 其它 `-ERR`：不重试，作为该条最终回复；`cross_slot` 计数。
+  - `max_redirects` 耗尽：该条以最后一次重定向错误回复告终（`error == 0`、`reply.IsError()`），其它条不受影响。
+  - 重放阶段失败（拨号失败、ASKING 非 `+OK`、目标连接传输错）：仅该条 `error != 0` 且 `reply` 清空为 `kNil`；
+    ASKING 被拒或重放传输错的目标连接被 `Poison() + Close()`，本连接保持健康。整批期限到点 / 父 token 取消：
+    整批 `Result` 错误并 `Poison() + Close()` 本连接。
+  - 初始写出阶段传输错 / 协议错 / 期限到点 / 取消：整批 `Result` 错误、**不返回半成品 `outcomes`**、本连接
+    `Poison() + Close()`。`BatchResult::moved/ask` 统计本批**观察到的**对应错误回复条数（重放后再次收到也计）。
+  - 同批内多个条目指向同一端点：只调一次 `RedirectDialer::Open()`，在该连接上顺序重放；`Pipeline` 结束释放
+    它在本批打开的连接（引用计数归零即 `Close()`，由 R5 的池 dialer 接管复用）。
+  - 守卫：`poisoned_ || busy_` → `UV_EBUSY`，未握手 → `UV_EPROTO`，任一命令 `argc == 0` → `UV_EINVAL`（以上均
+    不写字节）；空命令列表返回空 `BatchResult`。调用期间本连接 `busy_` 置位，第二个调用者立即 `UV_EBUSY`。
+- **接线口 / 裁决**：
+  - `PipelineOptions` 在任务书两项之外增加 `slots`（`shared_ptr<SlotCache>`，空 = 不学习）与 `dialer`
+    （`RedirectDialer*`，空 = 不重放、`-MOVED/-ASK` 作为最终回复返回，绝不猜明文重拨）。
+  - `ParseRedirectEndpoint`：接受 IPv4 / `[IPv6]` 字面量与 `":port"` 简写（沿用 source 地址换端口）；hostname
+    不做 DNS、无方括号 IPv6、端口 0/越界/前导零一律判失败按「不可重放的重定向」处理。`SlotCache` 槽位域
+    0..16383，容量内先到先得，已存在的槽位永远可更新。
+  - 目标端点 == 本连接 `endpoint()` 且连接健康时，直接在本连接上重放（不再拨号）。
+  - `RedirectDialer::Open()` 契约：返回已连接、已握手、健康、空闲且同 loop 的连接；`DirectDialer` 用
+    `Connection::Dial + Handshake` 每次新建（透传 `DialOptions`，TLS 集群由调用方提供带 `TlsConfig` 的
+    `DialOptions`）。
+- **测试**：新增 `tests/unit/store/test_redis_pipeline.cc`（**22 项**，仅 `UVPP_REDIS=ON` 编译登记）：§18.5 全 7 条
+  （3 条一次写；到达顺序绑定；单条 MOVED 只重放该条 + `redirects == 1` + 学 slot；ASKING 与重放命令逐字节
+  相邻且同一次写、不写 slot 表；`max_redirects` 耗尽只该条失败；`CROSSSLOT` 不重试且 `cross_slot == 1`；
+  `FailNextRead` 中途失败整体返回错误且无半成品 outcomes），另加：链式 MOVED 用满额度、同目标复用连接、
+  无 dialer 保留回复并学 slot、hostname 端点不重放、拨号失败隔离到该条、ASKING 被拒毒化重放连接、
+  `max_batch_bytes` 切批、单条超限仍发送、守卫与空批、Pipeline 独占（在途第二个调用 `UV_EBUSY`）、默认重载
+  走 `Options::pipeline`、`DirectDialer` 经真实 TCP 环回重放、`SlotCache` 往返/容量、`ParseRedirectEndpoint`
+  正反例。测试用 `WriteSpy`（`Stream` 装饰器）记录每次 `WriteV` 的字节数，使「一次写」「切批」「ASKING
+  相邻」可直接断言。
+- **实测**：
+  - ON+TLS 构型（`build-redis/`，REDIS=ON、TLS=ON、CRYPTO/ZLIB=ON）：全量单测 **1171 项 0 失败**（`redis_pipeline.*` 22 项全过）；
+  - ASan+UBSan 模块 harness（新 TU `redis_connection.cc` + 测试 TU 插桩，链接非插桩 Release `libuvpp.a`）：
+    22 项 0 失败、无 sanitizer 报告（模块级 harness，不是全库 ASan 构建）；
+  - OFF 构型（`build/`）重新构建后全量单测 **1130 项 0 失败**，`nm -C build/libuvpp.a` 无 `uvpp::store::redis` 符号；
+  - `scripts/ci/check_layers.py`：OK（0 new violations, 42 grandfathered）。
+  - **未达成（随 R5–R6）**：`Pool`/`Lease`（R5）、`Subscriber`（R5）、`Client` 门面/`RedisExecutor`/`MemoryRedis`/
+    指标/P3 真 Redis SCAN（R6）、§18.8 真 Redis 集成与 QPS 基线（本机无 redis-server，待环境）；DirectDialer 的
+    TLS 重定向未另写用例（R3 已验证同一 `Dial`+`TlsStream` 路径）。
+
 ## 5.6.6
 
 ### Redis 客户端 R3：`Connection` + `Timeout` + `Dial`/TLS 接线（v5.6.6）

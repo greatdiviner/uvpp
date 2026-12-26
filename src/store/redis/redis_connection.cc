@@ -12,7 +12,11 @@
 #include <uvpp/store/redis/redis_timeout.h>
 #include <uvpp/transport/tls.h>
 
+#include <cstdint>
+#include <string>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace uvpp {
 namespace store {
@@ -27,6 +31,24 @@ namespace {
 int MapDeadline(int error, const Timeout& timeout) noexcept {
   if (error == UV_ECANCELED && timeout.expired()) return UV_ETIMEDOUT;
   return error;
+}
+
+/// ASK 重放：ASKING 与命令编码进同一段字节（同一次写，逐字节相邻）。MOVED 重放：
+/// 只有命令本身。任务书 §10.3：ASKING 必须紧邻重放命令，中间不能插别的命令。
+int EncodeReplay(const Command& command, bool with_asking, std::string* request) {
+  request->clear();
+  if (with_asking) {
+    const Command asking = Command::Of({"ASKING"});
+    const int rc = asking.Encode(*request);
+    if (rc < 0) return rc;
+  }
+  return command.Encode(*request);
+}
+
+/// 整批共用 `command_timeout` 与调用方 token：期限到点或被取消都算整批失败，
+/// 不降级成"某一条失败"。
+bool IsBatchDeadline(int error, const Timeout& timeout) noexcept {
+  return timeout.expired() || error == UV_ECANCELED;
 }
 
 }  // namespace
@@ -109,16 +131,23 @@ Task<Result<std::shared_ptr<Connection>>> Connection::Dial(Loop* loop, Endpoint 
   co_return *created;
 }
 
-Task<Result<Reply>> Connection::Exchange(std::string_view request, const Timeout& timeout) {
+Task<Result<std::vector<Reply>>> Connection::ExchangeFrames(std::string_view request, std::size_t reply_count,
+                                                            const Timeout& timeout) {
   const CancelToken wait = timeout.token();
 
   auto written = co_await stream_->Write(request, wait);
   if (!written) co_return Error(MapDeadline(written.error(), timeout));
 
+  std::vector<Reply> replies;
+  replies.reserve(reply_count);
   Reply reply;
-  for (;;) {
+  while (replies.size() < reply_count) {
     const int parsed = reader_.Next(&reply);
-    if (parsed == 1) break;
+    if (parsed == 1) {
+      replies.push_back(std::move(reply));
+      reply = Reply{};
+      continue;
+    }
     if (parsed < 0) co_return Error(parsed);
 
     auto chunk = co_await stream_->Read(wait);
@@ -128,12 +157,18 @@ Task<Result<Reply>> Connection::Exchange(std::string_view request, const Timeout
     if (fed < 0) co_return Error(fed);
   }
 
-  // The server sent more than the one frame it owes us. On a request/reply
-  // connection that is never legitimate (the protocol has no server push in
-  // RESP2 outside pub/sub, which uses its own connection type): the stream is
-  // out of sync, so the caller must poison it.
+  // The server sent more frames than it owes us. On a request/reply connection
+  // that is never legitimate (RESP2 has no server push outside pub/sub, which
+  // uses its own connection type): the stream is out of sync, so the caller
+  // must poison it.
   if (reader_.HasPending()) co_return Error(UV_EPROTO);
-  co_return std::move(reply);
+  co_return replies;
+}
+
+Task<Result<Reply>> Connection::Exchange(std::string_view request, const Timeout& timeout) {
+  auto frames = co_await ExchangeFrames(request, 1, timeout);
+  if (!frames) co_return Error(frames.error());
+  co_return std::move((*frames)[0]);
 }
 
 Task<Result<void>> Connection::Handshake(CancelToken token) {
@@ -246,6 +281,216 @@ Task<Result<Reply>> Connection::Execute(const Command& command, CancelToken toke
     co_return Error(reply.error());
   }
   co_return std::move(*reply);
+}
+
+Task<Result<BatchResult>> Connection::Pipeline(std::span<const Command> commands, CancelToken token) {
+  co_return co_await Pipeline(commands, options_.pipeline, token);
+}
+
+Task<Result<BatchResult>> Connection::Pipeline(std::span<const Command> commands, const PipelineOptions& options,
+                                               CancelToken token) {
+  if (poisoned_ || busy_) co_return Error(UV_EBUSY);
+  if (!handshaken_) co_return Error(UV_EPROTO);
+  for (const Command& command : commands) {
+    if (command.argc() == 0) co_return Error(UV_EINVAL);
+  }
+  BatchResult result;
+  if (commands.empty()) co_return result;
+
+  busy_ = true;
+  UVPP_DEFER(busy_ = false);
+
+  // One deadline for the whole call (initial write + every replay). While the
+  // batch is in flight this connection is exclusively ours: nobody else can slip
+  // an ASKING or a command between two frames that must stay adjacent.
+  auto armed = Timeout::Arm(loop(), token, options_.command_timeout);
+  if (!armed) co_return Error(armed.error());
+  Timeout timeout = std::move(*armed);
+
+  result.outcomes.reserve(commands.size());
+
+  // Phase 1: split on max_batch_bytes (a single oversized command still goes
+  // alone - a command is never split), one Write per batch, replies bound in
+  // arrival order.
+  std::size_t begin = 0;
+  while (begin < commands.size()) {
+    std::string request;
+    std::size_t count = 0;
+    while (begin + count < commands.size()) {
+      const Command& next = commands[begin + count];
+      const std::size_t size = next.EncodedSize();
+      if (count > 0 && options.max_batch_bytes != 0 && request.size() + size > options.max_batch_bytes) break;
+      const int encoded = next.Encode(request);
+      if (encoded < 0) co_return Error(encoded);  // argc == 0 was rejected above; defensive
+      ++count;
+    }
+    auto frames = co_await ExchangeFrames(request, count, timeout);
+    if (!frames) {
+      Poison();
+      Close();
+      co_return Error(frames.error());
+    }
+    for (std::size_t i = 0; i < frames->size(); ++i) {
+      CommandOutcome outcome;
+      outcome.reply = std::move((*frames)[i]);
+      result.outcomes.push_back(std::move(outcome));
+    }
+    begin += count;
+  }
+
+  // Phase 2: only entries that came back as -MOVED / -ASK go on the wire again,
+  // one at a time. There is deliberately no "resend the whole batch" path:
+  // MOVED/ASK are returned before execution, so replaying one command is safe,
+  // while replaying a batch would re-execute the commands that already ran.
+  std::unordered_map<std::string, std::shared_ptr<Connection>> opened;
+  for (std::size_t index = 0; index < result.outcomes.size(); ++index) {
+    CommandOutcome& outcome = result.outcomes[index];
+    for (;;) {
+      if (outcome.error != 0 || !outcome.reply.IsError()) break;
+      const RedisError error = Classify(outcome.reply.View());
+      if (error.kind == ErrorKind::kCrossSlot) {
+        ++result.cross_slot;
+        break;
+      }
+      if (error.kind != ErrorKind::kMoved && error.kind != ErrorKind::kAsk) break;  // TRYAGAIN/CLUSTERDOWN/其它：不重试
+      const bool asking = error.kind == ErrorKind::kAsk;
+      if (asking) {
+        ++result.ask;
+      } else {
+        ++result.moved;
+      }
+
+      Endpoint target;
+      const bool parsed = ParseRedirectEndpoint(error.endpoint, endpoint(), &target);
+      // MOVED 是持久的槽位归属：端点可解析就学进表里（即使这次不重放）。
+      // ASK 是迁移中的临时目标，不写 slot 表。
+      if (parsed && !asking && options.slots) options.slots->Set(error.slot, target);
+      // 不重放：畸形/主机名端点（不做 DNS）、没有拨号器、额度已用完。
+      // 该条以最后一次重定向回复告终（error == 0, reply.IsError()）。
+      if (!parsed || options.dialer == nullptr || outcome.redirects >= options.max_redirects) break;
+
+      Reply next;
+      if (target == endpoint() && healthy()) {
+        // Redirect back to this very connection (e.g. ASK to the same node): we
+        // already own it for this Pipeline call, so replay directly.
+        std::string request;
+        const int encoded = EncodeReplay(commands[index], asking, &request);
+        if (encoded < 0) {
+          outcome.error = encoded;
+          outcome.reply = Reply{};
+          break;
+        }
+        auto frames = co_await ExchangeFrames(request, asking ? 2u : 1u, timeout);
+        if (!frames) {
+          Poison();
+          Close();
+          co_return Error(frames.error());
+        }
+        if (asking) {
+          if (!(*frames)[0].Is("OK")) {
+            Poison();
+            Close();
+            co_return Error(UV_EPROTO);
+          }
+          next = std::move((*frames)[1]);
+        } else {
+          next = std::move((*frames)[0]);
+        }
+      } else {
+        std::shared_ptr<Connection> target_conn;
+        const std::string key = target.ToString();
+        auto found = opened.find(key);
+        if (found != opened.end() && found->second->healthy() && !found->second->busy_) target_conn = found->second;
+        if (!target_conn) {
+          auto dialed = co_await options.dialer->Open(target, timeout.token());
+          if (!dialed) {
+            if (IsBatchDeadline(dialed.error(), timeout)) {
+              Poison();
+              Close();
+              co_return Error(dialed.error());
+            }
+            outcome.error = dialed.error();
+            outcome.reply = Reply{};
+            break;
+          }
+          target_conn = *dialed;
+          if (!target_conn || !target_conn->handshaken_ || !target_conn->healthy() ||
+              target_conn->loop() != loop()) {
+            if (target_conn) target_conn->Close();
+            outcome.error = UV_EINVAL;
+            outcome.reply = Reply{};
+            break;
+          }
+          opened[key] = target_conn;
+        }
+        target_conn->busy_ = true;
+        auto replayed = co_await ReplayOn(target_conn.get(), commands[index], asking, timeout);
+        target_conn->busy_ = false;
+        if (!replayed) {
+          if (IsBatchDeadline(replayed.error(), timeout)) {
+            Poison();
+            Close();
+            co_return Error(replayed.error());
+          }
+          outcome.error = replayed.error();
+          outcome.reply = Reply{};
+          break;
+        }
+        next = std::move(*replayed);
+      }
+      ++outcome.redirects;
+      outcome.redelivered = true;
+      outcome.reply = std::move(next);
+      // Loop: the reply may itself be another -MOVED / -ASK (bounded by max_redirects).
+    }
+  }
+  timeout.Disarm();
+  co_return result;
+}
+
+Task<Result<Reply>> Connection::ReplayOn(Connection* target, const Command& command, bool with_asking,
+                                         const Timeout& timeout) {
+  std::string request;
+  const int encoded = EncodeReplay(command, with_asking, &request);
+  if (encoded < 0) co_return Error(encoded);
+
+  auto frames = co_await target->ExchangeFrames(request, with_asking ? 2u : 1u, timeout);
+  if (!frames) {
+    target->Poison();
+    target->Close();
+    co_return Error(frames.error());
+  }
+  if (with_asking) {
+    // ASKING 必须回 +OK 才轮到重放命令的结果；否则说明目标端没接受 ASKING，
+    // 第二条回复的真实归属不可信 -> 协议错，连接弃用。
+    if (!(*frames)[0].Is("OK")) {
+      target->Poison();
+      target->Close();
+      co_return Error(UV_EPROTO);
+    }
+    co_return std::move((*frames)[1]);
+  }
+  co_return std::move((*frames)[0]);
+}
+
+DirectDialer::DirectDialer(Loop* loop, Connection::Options options, Connection::DialOptions dial)
+    : loop_(loop), options_(std::move(options)), dial_(std::move(dial)) {}
+
+Task<Result<std::shared_ptr<Connection>>> DirectDialer::Open(const Endpoint& endpoint, CancelToken token) {
+  if (loop_ == nullptr) co_return Error(UV_EINVAL);
+  // Named locals: Connection::Dial takes these by value and GCC 11.4 must not see
+  // a temporary here (same defect as in the tests, see CHANGELOG 5.6.6).
+  Connection::Options options = options_;
+  Connection::DialOptions dial = dial_;
+  auto dialed = co_await Connection::Dial(loop_, endpoint, std::move(options), dial, token);
+  if (!dialed) co_return Error(dialed.error());
+  std::shared_ptr<Connection> connection = *dialed;
+  auto handshake = co_await connection->Handshake(token);
+  if (!handshake) {
+    connection->Close();
+    co_return Error(handshake.error());
+  }
+  co_return Result<std::shared_ptr<Connection>>(std::move(connection));
 }
 
 bool Connection::healthy() const noexcept {
