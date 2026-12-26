@@ -12,7 +12,7 @@
 
 #define UVPP_VERSION_MAJOR 5
 #define UVPP_VERSION_MINOR 7
-#define UVPP_VERSION_PATCH 14
+#define UVPP_VERSION_PATCH 15
 
 // Internal helpers: the extra indirection expands the numeric macros before
 // stringifying them, so "5" "." "2" "." "0" concatenates to "5.2.0".

@@ -155,6 +155,16 @@ bool SqlExec(const std::string& db_path, const char* sql) {
 // 标识（8 条）
 // ===========================================================================
 
+UVPP_TEST(node_block, group_alias_is_xxh64_of_bid) {
+  const std::string bid = Bid('a', 7);
+  auto expected = uvpp::hash::Xxh64Sum(std::span<const std::byte>(
+      reinterpret_cast<const std::byte*>(bid.data()), bid.size()));
+  CHECK(static_cast<bool>(expected));
+  CHECK_EQ(block::GroupOf(bid), static_cast<block::Group>(expected.value()));
+  CHECK(block::GroupOf(bid) == block::GroupOf(bid));
+  CHECK(block::GroupOf(bid) != block::GroupOf(Bid('a', 8)));
+}
+
 UVPP_TEST(node_block, bid_roundtrip) {
   std::string hex(64, '0');
   for (std::size_t i = 0; i < 64; ++i) hex[i] = "0123456789abcdef"[i % 16];

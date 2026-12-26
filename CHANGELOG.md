@@ -1,3 +1,10 @@
+## 5.7.15
+
+### PCDN：补 `block::GroupOf(bid)` 内存别名函数，双构型复核
+
+- `block.h` 新增 `GroupOf(std::string_view bid) = XXH64(bid)`，仅用于 `piece::Cache` 等纯内存组件；磁盘 / SQLite / Redis 仍用 bid 字符串。
+- `test_block.cc` 增 1 条（49 条）；ON+SQLite+TLS 全量 1175 项 0 失败；默认 OFF 构型构建与全量测试通过（1104 项 0 失败）。
+
 ## 5.7.14
 
 ### PCDN：`pcdn::Server` 迁移到新 `block::Store`，调用方迁移完成

@@ -24,6 +24,7 @@
 #include <uv.h>
 
 #include <uvpp/core/export.h>
+#include <uvpp/core/hash.h>
 #include <uvpp/core/result.h>
 #include <uvpp/pcdn/piece.h>
 
@@ -33,6 +34,14 @@ namespace block {
 /// 内存别名：`XXH64(bid)`，只给 `piece::Cache` 等纯内存组件使用；磁盘/表/Redis 一律用 bid 字符串。
 using Group = piece::Group;
 using Index = piece::Index;
+
+/// 内存别名函数：`GroupOf(bid) = XXH64(bid)`。只给 `piece::Cache` 等纯内存组件用；
+/// 磁盘 / SQLite / Redis 一律使用 `bid` 字符串。
+inline Group GroupOf(std::string_view bid) noexcept {
+  auto sum = hash::Xxh64Sum(std::span<const std::byte>(
+      reinterpret_cast<const std::byte*>(bid.data()), bid.size()));
+  return sum ? static_cast<Group>(sum.value()) : 0;
+}
 
 inline constexpr std::size_t kBidHexChars = 64;
 inline constexpr std::uint32_t kMaxBlockId = 524287;  // 32 TiB / 64 MiB
