@@ -247,7 +247,7 @@ v3.62 在此基础上补齐**轻量、无依赖的指标聚合框架**：`Metric
 | 消息信封 / TLV / `file_id` / digest / block·piece 布局 / ticket claim | `include/uvpp/pcdn/resource/` | 纯领域模型与编解码，无外部依赖，可被索引服务、节点、客户端三端共享 |
 | 数据面（Block/Piece 请求、重组、校验、断点） | `include/uvpp/pcdn/data/` | 只依赖 uvpp 传输与 `core/hash.h` |
 | 索引服务、资源节点、PostgreSQL 表、Redis 仓库实现 | `services/resource-index/`、`services/pcdn-node/` | 业务服务，**不进 uvpp core**（任务书 §14.5、§19.6 一致） |
-| Redis / PostgreSQL 客户端 | 独立组件（RESP 最小客户端 / libpq 非阻塞） | 同上；不把存储协议混进 `pcdn::`。Redis 客户端的落地另立 `docs/PLAN-REDIS.md`（`include/uvpp/store/redis/`，`UVPP_REDIS=ON` 可选模块）；P3 只依赖 `RedisCommandPort` 这个字节级端口 |
+| Redis / PostgreSQL 客户端 | 独立组件（RESP 最小客户端 / libpq 非阻塞） | 同上；不把存储协议混进 `pcdn::`。Redis 客户端见 `docs/PLAN-REDIS.md`（`include/uvpp/store/redis/`，`UVPP_REDIS=ON`）；PostgreSQL 客户端（libpq 异步封装）见 `docs/PLAN-POSTGRES.md`（`include/uvpp/store/postgres/`，`UVPP_POSTGRES=ON`）；P3 只依赖 `RedisCommandPort`（字节级）与 `PgCommandPort`（单语句文本端口），两者的适配器都放 `pcdn/resource/`，`store` 层不反向依赖 `pcdn` |
 
 ### 7.2 与当前仓库的差异与裁决
 

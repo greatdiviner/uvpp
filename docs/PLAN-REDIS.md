@@ -15,6 +15,8 @@
 | 依赖 | 零新增第三方。TLS 复用既有 `UVPP_TLS`/`TlsStream`，`UVPP_REDIS=OFF` 时产物中不得出现任何 `uvpp::store::redis` 符号（`nm` 断言） |
 | 不放进 | `core`（不是基础类型）、`pcdn::`（不是 PCDN 领域模型）、`core/store.h`（`MetadataStore` 的 Memory/SQLite 是另一件事） |
 
+适配器归属（2026-12-26 与 `PLAN-POSTGRES` 对齐）：`RedisCommandPort` → `store::redis::Connection` 的适配器与 `PgCommandPort` → `store::postgres::Pool` 的适配器都放 `pcdn/resource/`，`store` 层不得反向依赖 `pcdn`（`check_layers.py` 把 `store` 登记为新模块并把 `pcdn → store` 列入依赖集；`include/uvpp/store.h` 为空壳伞头，与 `PLAN-POSTGRES` 共用）。
+
 两份既有 PLAN 的冲突与本次裁决：
 
 | 文档 | 原文 | 处理 |
