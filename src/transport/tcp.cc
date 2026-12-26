@@ -336,6 +336,15 @@ int Tcp::Connect(const Endpoint& remote, ConnectCallback done) {
 
 // --- reading / writing ------------------------------------------------------
 
+detail::ReadSlot* Tcp::ReadSlotPtr() noexcept {
+  auto* core = core_as<TcpCore>();
+  if (core == nullptr) {
+    return nullptr;
+  }
+  auto* state = core->stream_state();
+  return state != nullptr ? &state->read_slot : nullptr;
+}
+
 int Tcp::ReadStart(ReadCallback on_read) {
   auto* core = core_as<TcpCore>();
   if (core == nullptr) {
@@ -379,6 +388,14 @@ int Tcp::WriteShared(std::shared_ptr<const ByteBuffer> owner, std::string_view s
 
 void Tcp::SetWritePool(std::shared_ptr<ByteBufferPool> pool) {
   detail::StreamSetWritePool(core(), std::move(pool));
+}
+
+int Tcp::TryWriteV(std::span<const std::string_view> parts) {
+  auto* core = core_as<TcpCore>();
+  if (core == nullptr) {
+    return UV_EBADF;
+  }
+  return detail::StreamTryWriteV(core, RawStream(&core->tcp), parts.data(), parts.size());
 }
 
 int Tcp::TryWrite(std::string_view data) {

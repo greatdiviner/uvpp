@@ -434,6 +434,34 @@ int StreamTryWrite(HandleCore* core, uv_stream_t* stream, std::string_view data)
   return uv_try_write(stream, &buf, 1);
 }
 
+int StreamTryWriteV(HandleCore* core, uv_stream_t* stream,
+                    const std::string_view* parts, std::size_t count) {
+  if (core == nullptr || stream == nullptr) {
+    return UV_EBADF;
+  }
+  if (parts == nullptr || count == 0) {
+    return 0;
+  }
+  if (core->close_requested.load(std::memory_order_acquire)) {
+    return UV_ECANCELED;
+  }
+  // 16 segments is already more than any header+body pair needs; past that the
+  // stack array stops being worth it and the caller takes the coalescing path.
+  constexpr std::size_t kMaxTrySegments = 16;
+  if (count > kMaxTrySegments) {
+    return UV_EINVAL;
+  }
+  uv_buf_t bufs[kMaxTrySegments];
+  for (std::size_t i = 0; i < count; ++i) {
+    if (parts[i].size() > UINT_MAX) {
+      return UV_EINVAL;
+    }
+    bufs[i] = uv_buf_init(const_cast<char*>(parts[i].data()),
+                          static_cast<unsigned>(parts[i].size()));
+  }
+  return uv_try_write(stream, bufs, static_cast<unsigned>(count));
+}
+
 int StreamShutdown(HandleCore* core, uv_stream_t* stream, std::function<void(int)> done) {
   if (core == nullptr || stream == nullptr) {
     return UV_EBADF;

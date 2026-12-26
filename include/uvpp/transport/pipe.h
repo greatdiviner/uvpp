@@ -5,6 +5,7 @@
 #pragma once
 
 #include <uvpp/core/export.h>
+#include <uvpp/core/detail/stream_state.h>
 
 #include <cstddef>
 #include <functional>
@@ -91,6 +92,12 @@ class UVPP_API Pipe : public Handle {
 
   int ReadStart(ReadCallback on_read);
   void ReadStop();
+
+  /// The stream-owned read slot. `ReadFrom()` uses it so a chunk does not
+  /// allocate a slot and a heap-backed callback; null when the handle is gone.
+  /// Not part of the transport contract: a transport without it simply keeps the
+  /// allocating path.
+  detail::ReadSlot* ReadSlotPtr() noexcept;
 
   /// Copies |data| and queues it; |done| runs after the whole buffer was written.
   int Write(std::string_view data, WriteCallback done = {});

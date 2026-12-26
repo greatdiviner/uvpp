@@ -443,9 +443,53 @@ Task<Result<std::size_t>> TcpStream::WriteV(std::span<const std::string_view> pa
   for (const std::string_view& part : parts) {
     total += part.size();
   }
+  if (total == 0) {
+    co_return std::size_t{0};
+  }
+
+  // --- fast path: hand the iovecs straight to the kernel ---------------------
+  //
+  // A keep-alive response is usually two segments (head + body) that the socket
+  // buffer can take whole, so the common case needs no request object, no pooled
+  // buffer and no copy - which is exactly how nginx does it (writev first, buffer
+  // only when it comes back short). `uv_try_write` never retains the pointers, so
+  // the caller's lifetime is sufficient; on a short write the bytes already
+  // accepted are removed and the rest goes through the buffering path.
+  std::span<const std::string_view> pending = parts;
+  if (parts.size() <= 16) {
+    const int tried = tcp_->TryWriteV(parts);
+    if (tried >= 0) {
+      const std::size_t accepted = static_cast<std::size_t>(tried);
+      if (accepted >= total) {
+        co_return total;
+      }
+      if (accepted > 0) {
+        std::string_view rest[16];
+        std::size_t count = 0;
+        std::size_t skip = accepted;
+        for (const std::string_view& part : parts) {
+          if (skip >= part.size()) {
+            skip -= part.size();
+            continue;
+          }
+          rest[count++] = part.substr(skip);
+          skip = 0;
+        }
+        if (count == 0) {
+          co_return total;
+        }
+        pending = std::span<const std::string_view>(rest, count);
+      }
+    } else if (tried != UV_EAGAIN && tried != UV_ENOSPC) {
+      co_return Error(tried);
+    }
+  }
+
   Tcp* handle = tcp_.get();
   CallAwaiter<std::function<int(std::function<void(int)>)>> awaiter(
-      [handle, parts](std::function<void(int)> done) { return handle->WriteV(parts, std::move(done)); },
+      [handle, pending](std::function<void(int)> done) {
+        return handle->WriteV(pending, std::move(done));
+      },
       std::move(token));
   auto written = co_await awaiter;
   if (!written) {

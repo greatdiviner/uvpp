@@ -14,7 +14,12 @@ namespace detail {
 void Op::Arm(std::coroutine_handle<> awaiting) noexcept {
   handle = awaiting;
   loop = Loop::Current();
-  parked_at = std::chrono::steady_clock::now();
+  // Only when the durations are actually wanted: two clock reads per operation
+  // cost more than the operation itself on hosts with an expensive clock (see
+  // Loop::Options::timing_metrics and docs/BENCH-IO-PATH.md).
+  if (loop != nullptr && loop->TimingMetricsEnabled()) {
+    parked_at = std::chrono::steady_clock::now();
+  }
 }
 
 void Op::Complete() noexcept {
@@ -24,7 +29,7 @@ void Op::Complete() noexcept {
   completed = true;
   auto handle_now = std::exchange(handle, {});
   if (handle_now) {
-    if (loop != nullptr) {
+    if (loop != nullptr && loop->TimingMetricsEnabled()) {
       loop->RecordParkWait(std::chrono::steady_clock::now() - parked_at);
     }
     ResumeCoroutine(handle_now);

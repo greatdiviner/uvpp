@@ -212,6 +212,15 @@ int Pipe::Connect(const std::string& name, ConnectCallback done) {
 
 // --- reading / writing ------------------------------------------------------
 
+detail::ReadSlot* Pipe::ReadSlotPtr() noexcept {
+  auto* core = core_as<PipeCore>();
+  if (core == nullptr) {
+    return nullptr;
+  }
+  auto* state = core->stream_state();
+  return state != nullptr ? &state->read_slot : nullptr;
+}
+
 int Pipe::ReadStart(ReadCallback on_read) {
   auto* core = core_as<PipeCore>();
   if (core == nullptr) {

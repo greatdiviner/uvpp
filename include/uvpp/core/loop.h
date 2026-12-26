@@ -77,6 +77,23 @@ class UVPP_API Loop {
     /// deliberately non-preemptive: long CPU work should call SchedYield() or
     /// move to a blocking pool.
     std::chrono::milliseconds long_task_warn_threshold{0};
+
+    /// Whether wait and task durations are measured (Metrics::wait_p*, 
+    /// max_wait_ns, max_task_duration_ns, long_task_warnings).
+    ///
+    /// Measuring costs two clock reads per awaited operation. On a normal Linux
+    /// host reading CLOCK_MONOTONIC is 20-25 ns, so it is noise; on a virtual
+    /// machine without a passthrough TSC it can be over a microsecond, which is
+    /// more than a 1 KiB request costs end to end - measured at 1.2 us on the
+    /// host these numbers come from, where it was 54% of the client's user time
+    /// (docs/BENCH-IO-PATH.md). |kAuto| probes the clock once per loop and
+    /// switches itself off when a read costs more than 100 ns.
+    enum class TimingMetrics {
+      kAuto,  ///< measure, unless the clock is expensive on this host
+      kOn,    ///< measure, whatever it costs
+      kOff,   ///< never read the clock for metrics
+    };
+    TimingMetrics timing_metrics = TimingMetrics::kAuto;
   };
 
   /// Counters from uv_metrics_info(): the numbers a saturated server has to show.
@@ -192,6 +209,11 @@ class UVPP_API Loop {
   /// Reading it from another thread while the loop runs races with libuv's own
   /// update of the counters, so call it on the loop thread when the loop is live
   /// (`RunInLoopSync`) and anywhere once it stopped.
+  /// True when this loop measures wait/task durations (see
+  /// Options::timing_metrics). Resolved once at creation, so it is a plain bool
+  /// read on the hot path.
+  bool TimingMetricsEnabled() const noexcept;
+
   int GetMetrics(Metrics* out) noexcept;
 
   /// Handles currently attached to this loop, including uvpp's internal wakeup

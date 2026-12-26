@@ -1421,7 +1421,7 @@ endif()
 # Benchmarks（默认关：它们是"选型证据"，不是构建产物的一部分，也不进 ctest）
 # ---------------------------------------------------------------------------
 if(UVPP_BUILD_BENCHMARKS AND NOT CMAKE_CROSSCOMPILING)
-  set(_uvpp_benchmarks cache_trace)
+  set(_uvpp_benchmarks cache_trace io_path)
   if(UVPP_METRICS)
     list(APPEND _uvpp_benchmarks metrics_overhead)
   endif()

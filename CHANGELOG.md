@@ -1,3 +1,44 @@
+## 5.7.7
+
+### 每流一个读槽：读取一个 chunk 不再分配（破坏面：无）
+
+- **一次 `co_await stream->ReadFrom()` 原本留下三次分配**：`make_shared<IoSlot<std::string>>`（槽 + 控制块两次）以及那个把 `shared_ptr` 塞进 `std::function` 的回调——捕获 `shared_ptr` 不是平凡可复制，`std::function` 因此把目标搬到堆上，第三次。
+- **槽改由流自己持有**：`detail::ReadSlot : Op`（`data` / `status` / `aborted`，加 `Rearm` / `Fail(rc)` / `Cancel()`）成为 `StreamState` 的成员，`Tcp::ReadSlotPtr()` / `Pipe::ReadSlotPtr()` 把它交出来。回调只捕获**裸指针**（8 字节、平凡可复制，落在 `std::function` 内联缓冲里），`data.assign()` 复用上一条 chunk 留下的 capacity。
+- **生命周期沿用既有假设**：槽挂在 `StreamState` 上——那正是 `OnRead` 每次回调都要解引用的对象，所以不比现状更弱。awaiter 析构时 `Abandon()`（回调在途就静默丢弃），取消时 `Cancel()` 让协程读到 `UV_ECANCELED`，`ReadStart` 被拒时 `Fail(rc)` 让 awaiter 不挂起直接观察错误码。一次流只有一个在途读（`ReadFrom()` 的既有契约），`uv_read_stop` 返回后 libuv 不再回调，因此槽可以被下一条读复用而不会 ABA。
+- **第三方 transport 不受影响**：`StreamReadAwaiter::await_suspend` 用 `if constexpr (requires(Stream* s) { s->ReadSlotPtr(); })` 判别，没有 `ReadSlotPtr()` 的实现（mock、用户自定义 transport）继续走原来的 `shared_ptr` 路径，`CallbackTransport` 概念一字未改。
+- **数字**（同机分核，32 连接 × 2000 请求，三遍中位数）：每请求分配 echo **14.01 → 10.01**、HTTP **42.01 → 38.01**；echo 带延迟测量 **80k → 82.8k QPS**，不读客户端时钟 **91k → 104k QPS**、user CPU **5.10 → 3.87 µs**。HTTP 仍是 56–58k（本刀不影响它的大头：解析与请求级分配）。
+- **顺带修掉基准工具自己的一处读数**：`--no-latency` 下 `EchoDrive` 仍然每请求读一次 `steady_clock`（`end` 无条件取时），此前所有 `--no-latency` 数字都被这约 1.2 µs 拖低；现在该分支整体跳过。
+
+### 度量不再拖慢热路径：`Loop::Options::timing_metrics`（破坏面：指标值，不改行为）
+
+- **每个被 await 的操作原本读两次 `steady_clock`**（`Op::Arm` 记 `parked_at`、`Op::Complete` 算等待时长）。在没有直通 TSC 的虚拟机上 `clock_gettime(CLOCK_MONOTONIC)` 单价 **1213 ns**，一次 1 KiB echo 请求因此付掉 5–7 µs 用户态时间——比这台机器上一次往返的内核成本还高，`ITIMER_PROF` 剖面里 **53.85% 的样本落在 `clock_gettime`**。
+- **新增 `Loop::Options::timing_metrics`**（`kAuto` / `kOn` / `kOff`，默认 `kAuto`）与 `Loop::TimingMetricsEnabled()`。`kAuto` 在 `Loop::Create` 时探一次时钟单价（65 次读），**超过 100 ns 自动关掉**等待/任务时长度量；普通 Linux 主机上 `clock_gettime` 是 20–25 ns，默认行为不变。
+- **受影响面**：只在开关关闭时——`Metrics::wait_p50_ns`/`wait_p95_ns`/`wait_p99_ns`/`max_wait_ns`/`max_task_duration_ns`/`long_task_warnings` 恒为 0；协程调度、取消、错误码一概不变。要指标就 `timing_metrics = kOn`。
+- **数字**（同机分核，32 连接 × 2000 请求，中位数）：echo 64 B 往返 **66.3k → 80k QPS（+21%）**、p50 **462 → 375 µs**、客户端 CPU/请求 **13.7 → 10.2 µs**；HTTP 1 KiB keep-alive **47.0k → 56.6k QPS（+20%）**、p50 **624 → 513 µs**。天花板对照（同机手写 epoll 参考实现）是 187k QPS / 3.7 µs CPU，见 `docs/BENCH-IO-PATH.md`。
+
+### 协程注册表的登记不再分配（破坏面：无）
+
+- `std::unordered_map<void*, CoroutineEntry>` 换成开地址表（2 的幂 `std::vector`，槽内直接放 `{frame, entry}`，墓碑删除，0.7 装载因子翻倍）。注册/注销**零分配**，只有扩容分配。一次 echo 请求原本在注册表上留 5 个堆节点，HTTP 请求路径 21 个。
+- 语义不变：`insert_or_assign` 的返回值、拆除时"先父后子、跳过外部持有的帧"的顺序、`LiveCoroutines()` 的计数都没动。
+- **数字**：每请求分配 echo **19.01 → 14.01**、HTTP **63.01 → 42.01**；QPS 未变——这一条单独不换性能，只换分配与拆表时间。CI 门禁 `io-path-alloc-budget` 随之从 20 收紧到 **15**。
+
+### 传输写路径：`uv_try_write` 快路径（破坏面：无）
+
+- **新增 `Tcp::TryWriteV(std::span<const std::string_view>)`** 与 `detail::StreamTryWriteV`：一次 `uv_try_write` 把最多 16 个 iovec 直接交给内核，**不建 `uv_write_t` 请求对象、不向池子里租缓冲、不拷贝字节**。`uv_try_write` 不保留指针，所以缓冲只要活到调用返回——这正是协程局部变量能保证的。
+- **`TcpStream::WriteV` 先走这条快路径**：整段被内核接收就直接 `co_return`；只被接收一部分时把已写的前缀切掉（按段与段内偏移计算），剩下的走原来的"合并进池化缓冲 + 一次 `uv_write`"路径，**不会重复发送**；`UV_EAGAIN`/`UV_ENOSPC` 静默落到慢路径，其它负码原样返回。
+- **数字**（本机 2 核 loopback，客户端与服务端 `taskset` 分核，32 连接 × 2000 请求，中位数）：echo 64 B 往返 **47.6k → 65.7k QPS（+38%）**，每请求堆分配 **24.01 → 19.01**；HTTP 1 KiB keep-alive **36.3k → 47.2k QPS（+30%）**，分配 **68.01 → 63.01**。方法与限制见 `docs/BENCH-IO-PATH.md`。
+- **新增 `benchmarks/io_path.cc`**（目标 `uvpp_bench_io_path`，跟随 `UVPP_BUILD_BENCHMARKS`，默认不构建）：`--mode server|client|echo-server|echo-client`，报告 QPS、p50/p99、每请求分配次数与**分配尺寸直方图**；`--assert-alloc-per-request` 是给 CI 的确定性门禁——同一二进制、同一负载下分配次数是常量，不受机器噪声影响，所以它能进 CI 而 QPS 不能。
+
+### 头文件守卫统一为 `#pragma once`（破坏面：无）
+
+- **38 个头**从 `#ifndef X` / `#define X` / `#endif` 宏守卫改为一行 `#pragma once`。其中 29 个在 5.6.1 基线上就存在，另 9 个是 v5.7.0 / v5.7.1 新增的（`pcdn/resource/catalog.h`、`data_plane.h`、`deploy.h`、`downloader.h`、`query.h`、`redis_index.h`、`store/redis/redis_error.h`、`redis_resp.h`、`tests/unit/pcdn/fake_redis_port.h`），随本次 rebase 一并收口：`core/`（cache、util/codec、detail/endian、detail/codec 五个）、`pcdn/`（block、piece、heat、deploy_task、pcdn_scheduler、pcdn_server、resource/*）、`signaling/` 六个、`p2p/p2p_mux.h`、`p2p/turn.h`、`resilience/circuit_breaker.h`、`src/signaling/detail/signaling_internal.h`。
+  `third_party/kcp/ikcp.h` 保持原样：vendored 代码要和上游逐字节可比。
+  分裂的成因是历史批次而非设计——宏守卫集中在 C 兼容族（`primitive_c.h`、`endian.h`、codec detail）和更早成批写下的整目录（`signaling/`、`pcdn/` 老文件）；`pcdn/transfer/` 这批新的本来就写 `#pragma once`。全树无重复守卫宏，无文件同时用两种。
+- **修掉一个真实缺陷**：`<uvpp/transport/quic.h>`（251 行）原先**没有任何守卫**，只靠 `#if defined(UVPP_HAS_QUIC)` 包住，同一 TU 包含两次会重复定义 `quic::Client` / `quic::Server` / `quic::Session`。今天没有 TU 触发（三个只包含一次的头都是单点包含），属潜在故障。
+- **顺带退休十一种手写宏名**：`UVPP_TURN_H`、`UVPP_SIGNALING_CATALOG_H`、`UVPP_SIGNALING_QUERY_H`（缺尾下划线）、`UVPP_BLOCK_H_`、`UVPP_PIECE_H_`、`UVPP_HEAT_H_`、`UVPP_RESOURCE_H_`、`UVPP_DEPLOY_TASK_H_`、`UVPP_CIRCUIT_BREAKER_H_`、`UVPP_DETAIL_ENDIAN_H_`、`UVPP_SRC_SIGNALING_INTERNAL_H_`（丢路径段，靠人工维持唯一）。这些会随文件搬迁失真，而本版本正在按模块搬目录。
+- **新增** `scripts/ci/check_include_guards.py`，接入 CI 作业 `include-guards-pragma-once`：项目头必须恰好一个 `#pragma once`，且位于第一个 `#include` 之前；宏守卫、重复 pragma、`_UPPER` / 含 `__` 的保留拼法、守卫未闭合、同宏重名都失败；`third_party/` 整个目录排除。`check_layers.py` 仍未接进 CI（单独议题）。
+- **验证**：改动后每个头「单次包含」与「两次包含」的预处理输出逐字节相同（38/38，含 v5.7.x 新增的 9 个）；用改动前的 `quic.h` 跑同一测试，两次包含相差 91 行，说明该测试确实能抓到缺守卫。能在本机单独编译的头另有双包含 `-fsyntax-only` 检查通过，其余依赖 `uv.h`（本机未装 libuv 开发包），只做到预处理与结构层面。
+
 ## 5.7.6
 
 ### PCDN 节点块缓存 NB4（部分）：纯 LRU 双配额淘汰与 `Erase`
@@ -88,17 +129,6 @@
 - **验证**：ON+TLS 全量 1201 项 0 失败；OFF 全量 1130 项 0 失败且无 `store::redis` 符号；`check_layers.py` 通过。
   §18.8 真 Redis/QPS 基线与部分未接线指标列为待环境/未达成（详见 `docs/PLAN-REDIS.md`）。
 
-## Unreleased
-
-### 头文件守卫统一为 `#pragma once`（破坏面：无）
-
-- **38 个头**从 `#ifndef X` / `#define X` / `#endif` 宏守卫改为一行 `#pragma once`。其中 29 个在 5.6.1 基线上就存在，另 9 个是 v5.7.0 / v5.7.1 新增的（`pcdn/resource/catalog.h`、`data_plane.h`、`deploy.h`、`downloader.h`、`query.h`、`redis_index.h`、`store/redis/redis_error.h`、`redis_resp.h`、`tests/unit/pcdn/fake_redis_port.h`），随本次 rebase 一并收口：`core/`（cache、util/codec、detail/endian、detail/codec 五个）、`pcdn/`（block、piece、heat、deploy_task、pcdn_scheduler、pcdn_server、resource/*）、`signaling/` 六个、`p2p/p2p_mux.h`、`p2p/turn.h`、`resilience/circuit_breaker.h`、`src/signaling/detail/signaling_internal.h`。
-  `third_party/kcp/ikcp.h` 保持原样：vendored 代码要和上游逐字节可比。
-  分裂的成因是历史批次而非设计——宏守卫集中在 C 兼容族（`primitive_c.h`、`endian.h`、codec detail）和更早成批写下的整目录（`signaling/`、`pcdn/` 老文件）；`pcdn/transfer/` 这批新的本来就写 `#pragma once`。全树无重复守卫宏，无文件同时用两种。
-- **修掉一个真实缺陷**：`<uvpp/transport/quic.h>`（251 行）原先**没有任何守卫**，只靠 `#if defined(UVPP_HAS_QUIC)` 包住，同一 TU 包含两次会重复定义 `quic::Client` / `quic::Server` / `quic::Session`。今天没有 TU 触发（三个只包含一次的头都是单点包含），属潜在故障。
-- **顺带退休十一种手写宏名**：`UVPP_TURN_H`、`UVPP_SIGNALING_CATALOG_H`、`UVPP_SIGNALING_QUERY_H`（缺尾下划线）、`UVPP_BLOCK_H_`、`UVPP_PIECE_H_`、`UVPP_HEAT_H_`、`UVPP_RESOURCE_H_`、`UVPP_DEPLOY_TASK_H_`、`UVPP_CIRCUIT_BREAKER_H_`、`UVPP_DETAIL_ENDIAN_H_`、`UVPP_SRC_SIGNALING_INTERNAL_H_`（丢路径段，靠人工维持唯一）。这些会随文件搬迁失真，而本版本正在按模块搬目录。
-- **新增** `scripts/ci/check_include_guards.py`，接入 CI 作业 `include-guards-pragma-once`：项目头必须恰好一个 `#pragma once`，且位于第一个 `#include` 之前；宏守卫、重复 pragma、`_UPPER` / 含 `__` 的保留拼法、守卫未闭合、同宏重名都失败；`third_party/` 整个目录排除。`check_layers.py` 仍未接进 CI（单独议题）。
-- **验证**：改动后每个头「单次包含」与「两次包含」的预处理输出逐字节相同（38/38，含 v5.7.x 新增的 9 个）；用改动前的 `quic.h` 跑同一测试，两次包含相差 91 行，说明该测试确实能抓到缺守卫。能在本机单独编译的头另有双包含 `-fsyntax-only` 检查通过，其余依赖 `uv.h`（本机未装 libuv 开发包），只做到预处理与结构层面。
 ## 5.7.1
 
 ### Redis 客户端 R5：连接池与订阅（v5.7.1）

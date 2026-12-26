@@ -1,0 +1,196 @@
+# 传输热路径：测量、三刀改动，以及真正的瓶颈在哪
+
+本文回答四个问题：热路径现在花在哪、改掉的三刀分别值多少、这台机器的天花板是多少、在这个模型里还剩多少空间。
+
+## 方法
+
+`benchmarks/io_path.cc`（目标 `uvpp_bench_io_path`，跟随 `UVPP_BUILD_BENCHMARKS`，默认不构建）。服务端与客户端**分进程、分核**（`taskset -c 0` / `-c 1`），否则在 2 核机器上量到的是客户端自己。
+
+四个指标，只有一个进 CI：
+
+| 指标 | 为什么 | 能不能当门禁 |
+| --- | --- | --- |
+| QPS / p50 / p99 | 吞吐与尾延迟 | 不能：这台机器 2 核共享，绝对值每次都在飘 |
+| **每请求堆分配次数** | 一次请求在堆上留下多少垃圾 | **能**：同一二进制、同一负载下它是常量（实测三次完全相同），与机器噪声无关 |
+| 每请求 CPU（`getrusage`，进程内取） | 单 loop 服务器的墙钟是队列，CPU 才说明"是不是到顶了" | 不能当门禁，但它是判断"还能不能更快"的唯一指标 |
+| 分配尺寸直方图 + 调用点 | 告诉你"是什么在分配、从哪一行分配" | 诊断用 |
+
+环境：Linux x86_64，2 核，GCC 11.4.0，`-DCMAKE_BUILD_TYPE=Release`（`-O3 -DNDEBUG`），libuv 1.53.0 从源码静态构建，loopback，客户端与服务端同机分核。负载：32 连接 × 2000 请求（64,000 请求），keep-alive。
+
+## 天花板：同一台机器上手写 epoll 是多少
+
+不先量天花板，任何"我们很快"都没有意义。`benchmarks/` 之外另有一份 120 行的 C 参考实现（epoll + 非阻塞 + 每连接一次读一次写回，协议与 bench 完全一致：1 KiB 请求、1 KiB echo）。同机同核同负载：
+
+| 实现 | QPS | 客户端 CPU/请求 | 其中 user |
+| --- | --- | --- | --- |
+| 手写 epoll（C↔C） | **187k** | 3.7 µs | **0.4 µs** |
+| uvpp（v5.7.1 起点） | 47.6k | 19.6 µs | 12.8 µs |
+| uvpp（现在） | **80k**（关掉 bench 自身取时 91k） | 10.2 µs | 6.2 µs |
+
+所以这台机器的账是这样的：内核 1 KiB loopback 一次往返本身要 ≈3.3 µs（参考实现的 sys 时间），剩下全是我们自己的用户态开销。uvpp 起点是天花板的 4 倍 CPU，其中 12.8 µs 用户态里几乎没有一行是"干活"。
+
+## 数字
+
+四个阶段，每阶段三遍取中位数，同一台机器、同一会话。前三刀在 5.7.7 一起发布；右三列各自与前一列同机对比，不是与 5.7.1 比：
+
+| 场景 | 起点（5.7.1） | +写快路径 | +注册表/不取时 | +读槽（5.7.7） |
+| --- | --- | --- | --- | --- |
+| echo 64 B 往返 · QPS | 47.6k | 66.3k | 80k | **82.8k**（−无 bench 取时 **104k**） |
+| echo 64 B 往返 · p50 | 655 µs | 462 µs | 375 µs | **370 µs** |
+| echo 64 B 往返 · 分配/请求 | 24.01 | 19.01 | 14.01 | **10.01** |
+| echo 64 B 往返 · 客户端 CPU/请求 | 19.6 µs | — | 10.2 µs | **10.1 µs**（−无 bench 取时 7.8 µs，其中 user 3.9 µs） |
+| HTTP 1 KiB keep-alive · QPS | 36.3k | 47.0k | 56.6k | **57.6k** |
+| HTTP 1 KiB keep-alive · p50 | 820 µs | 624 µs | 513 µs | **509 µs** |
+| HTTP 1 KiB keep-alive · 分配/请求 | 68.01 | 63.01 | 42.01 | **38.01** |
+
+分配数在每一阶段都是**三次完全相同**（24.01 / 19.01 / 14.01 / 10.01 / 68.01 / 63.01 / 42.01 / 38.01），所以它可以当门禁：`--assert-alloc-per-request` 超标即失败。
+
+带延迟测量与不带是两条口径，别混：`--no-latency` 关掉的是**客户端**每请求那两次 `steady_clock`（这台 VM 上一次 1.2 µs），关掉后 echo 从 82.8k 走到 104k——那 21k 是基准工具的成本，不是库的成本。同理，"不读时钟"这一刀之前所有 `--no-latency` 数字都被 `EchoDrive` 里那次无条件的 `end = now()` 拖了 1.2 µs，已修。
+
+## 改动一：写不再进池
+
+位置在 `TcpStream::WriteV`：
+
+1. **`Tcp::TryWriteV(span)`** 新增：一次 `uv_try_write`，最多 16 个 iovec，把段直接交给内核。**不建 `uv_write_t` 请求对象、不向 `ByteBufferPool` 租缓冲、不拷贝字节**。`uv_try_write` 不保留指针，所以调用方的生命周期就够——协程局部变量满足这一点。
+2. **`TcpStream::WriteV` 先走它**：整段被接收就 `co_return`；只接收一部分就把已写的前缀按"整段 + 段内偏移"切掉，剩下的走原来的"合并进池化缓冲 + 一次 `uv_write`"路径，**不会重复发送**；`UV_EAGAIN` / `UV_ENOSPC` 静默落回慢路径，其它负码原样返回。
+3. 原来的合并路径一行没删：段数超过 16、或者 socket 满了的时候照旧工作，`stream.writev_sends_segments_as_one_pooled_write` 继续钉住它（该用例现在用 17 段，刻意越过快路径上限），新增的 `stream.writev_fast_path_skips_the_pool_and_the_request_object` 钉住快路径（断言池子的 `acquired == 0`）。
+
+这就是 nginx 的做法：先 `writev`，短写才缓冲。区别是我们没有"每个连接一个输出链"，缓冲仍然是池化的一次性合并。
+
+## 改动二：注册表不分配，热路径不读时钟
+
+这两件事一起做，因为第一件量完发现**它一个人没用**——这恰好是本文最有用的一条经验。
+
+### 2a 协程注册表：每请求 5 次分配 → 0
+
+`Loop` 把每个 `Task` 帧登记进 `std::unordered_map<void*, CoroutineEntry>`，目的是 loop 拆除时能按父子顺序销毁还挂着的帧。一次 echo 请求会创建若干短命协程（调用方的 Task、`ReadChunk`、`WriteV`、`AwaitWritable`……），于是**一次请求在注册表上留下 5 个堆节点**（HTTP 请求路径是 21 个）——用 `UVPP_BENCH_SITES=1` 数出来的，不是猜的。
+
+改成开地址表（一个 2 的幂的 `std::vector<Slot>`，槽内直接放 `{frame, entry}`，墓碑标记删除，装载因子 0.7 时翻倍）：注册与注销**一次分配都不做**，只有扩容分配，摊薄到可忽略。语义不变（`insert_or_assign` 的返回值、拆除时"先父后子、跳过外部持有的帧"的顺序都没动）。
+
+结果：分配 19.01 → 14.01（HTTP 63.01 → 42.01），**QPS 66.3k → 66.3k，一点没动**。
+
+这条要记住：**在这台机器上，每请求少 5 次 malloc 换不来一个 QPS**。malloc/free 一对约 50–100 ns，5 对是 0.5 µs，而一次请求要 19.6 µs——抓小放大。
+
+### 2b 热路径不读时钟：+17%，这才是那一刀
+
+用 `ITIMER_PROF` + `SIGPROF` 在进程内采样（`UVPP_BENCH_PROF=1`，因为 gprof 看不到 libstdc++/libc），第一份剖面是这样的：
+
+```
+ 53.85%  linux-vdso.so.1      clock_gettime
+ 27.22%  libc.so.6            write
+  3.94%  libc.so.6            read
+  2.37%  libc.so.6            syscall
+  1.18%  libc.so.6            epoll_pwait
+```
+
+**一半以上的用户态 CPU 在读时钟。** 这台虚拟机没有直通 TSC，`clock_gettime(CLOCK_MONOTONIC)` 单价 **1213 ns**（同一台机器上 `getpid` 是 324 ns）。而 uvpp 每个被 await 的操作读两次时钟（`Op::Arm` 记 `parked_at`，`Op::Complete` 算等待时长），一次请求还有 bench 自己两次、libuv 每轮一次：每次请求 5–7 µs 就这么没了——比这台机器上一次 1 KiB 往返的内核成本还高。
+
+所以度量本身成了最大的开销。改法：
+
+- `Loop::Options::timing_metrics`（`kAuto` / `kOn` / `kOff`，默认 `kAuto`）。`kAuto` 在 `Loop::Create` 时探一次时钟单价（65 次读），**超过 100 ns 就自动关掉**等待时长与任务时长度量；普通 Linux 主机上 `clock_gettime` 是 20–25 ns，默认行为不变。想强制要指标就 `kOn`。
+- `Op::Arm` / `Op::Complete` 只在开关打开时才取时；`Loop::Impl::Drain` 的任务时长同理。
+- 受影响的只有 `Metrics::wait_p50/p95/p99_ns`、`max_wait_ns`、`max_task_duration_ns`、`long_task_warnings` 在慢时钟主机上变成 0，行为与错误码一概不变。
+
+结果：用户态 12.8 → 6.2 µs（其中 bench 自己的两次取时还占 2.4 µs），echo 66.3k → **80k**，HTTP 47.0k → **56.6k**。
+
+## 改动三：读槽归流所有
+
+`ReadFrom()` 每读一个 chunk 原本要付三次分配：`make_shared<IoSlot<std::string>>`（槽 + 控制块），加上把捕获该 `shared_ptr` 的 lambda 装进 `std::function`——捕获 `shared_ptr` 不是平凡可复制，`std::function` 只能把目标搬到堆上。一条 echo 请求一次读，所以前两次改完剩下 14 次分配里有 4 次是这条路。
+
+改法是让**流自己持有一个槽**：
+
+1. `detail::ReadSlot : Op` 放进 `StreamState`，带 `data` / `status` / `aborted` 与 `Rearm` / `Fail(rc)` / `Cancel()`。`Tcp` / `Pipe` 各加一个 `ReadSlotPtr()` 把它交给 awaiter。
+2. 回调只捕获裸指针。8 字节、平凡可复制，`std::function` 直接内联，**不分配**。
+3. `data.assign()` 复用上一条 chunk 留下的 capacity：1 KiB 稳态下这条字符串只在第一次读时分配。
+
+为什么槽不能挂在 awaiter 上：awaiter 可能在回调在途时被销毁（取消、帧销毁、close 时 `StreamFailReadWaiters`），槽必须活得比它久。挂在 `StreamState` 上并不引入新假设——`OnRead` 每一次回调本来就要解引用同一个对象。
+
+三条状态转换保证了语义没变：awaiter 析构 `Abandon()`（回调在途就静默丢弃）、取消 `Cancel()`（协程读到 `UV_ECANCELED`）、`ReadStart` 被拒 `Fail(rc)`（awaiter 不挂起，直接观察错误码）。一次流只有一个在途读是 `ReadFrom()` 的既有契约，`uv_read_stop` 返回后 libuv 保证不再回调，所以槽可以被下一条读复用而不会 ABA。
+
+第三方 transport 不受影响：`if constexpr (requires(Stream* s) { s->ReadSlotPtr(); })`，没有这个成员的走原路径，`CallbackTransport` 概念没动。
+
+收益是分配 **14.01 → 10.01**、echo 带延迟测量的 QPS 只 +3%（80k → 82.8k）。这和 2a 同一条规律：**分配数不是这个负载的瓶颈**，一次往返的 10 µs CPU 里 4 次 malloc 值 0.2–0.4 µs。真正把 QPS 推上去的是不读时钟那一刀，而真正还差 1.8× 的地方在下面"分配直方图与调用点"里列的那些结构，尤其是 6 个协程帧。
+
+## 系统调用：已经没有可省的了
+
+`LD_PRELOAD` 拦 libc 数出来的每请求调用次数（客户端，1000 请求）：
+
+```
+write=1002  read=1000  epoll_ctl=4  epoll_pwait=450  sendmsg=0  recvmsg=0  futex=0
+```
+
+一次请求正好一次 `read`、一次 `write`；`epoll_ctl` 只有每连接一次（libuv 1.53 把 `epoll_ctl` 批量攒到 `epoll_pwait` 前才刷，读的启停并不真的每次下系统调用）；循环迭代 0.45 次/请求。
+
+这条数据推翻了一个原本写在本文里的计划：**"每读完一块就 `ReadStop`/`ReadStart`，一来一回两次 `epoll_ctl`，改成持续读能省一对系统调用"——不成立**，因为 libuv 早就没在付这对调用。持续读 + 溢出缓冲的方案因此没有收益，只剩"空闲连接多驻留一块内存"的代价，不做。
+
+## 分配直方图与调用点
+
+改动后一次 64 B echo 往返在客户端侧是 14 次分配，按尺寸：
+
+```
+<= 32 : 4    控制块、小 lambda 的堆载荷
+<= 64 : 1    读出的 64 B
+<= 128: 3    IoSlot / 请求对象
+<= 256: 2    写请求或解析中间体
+<= 512: 3    解析缓冲
+<= 1024: 1   读缓冲/字符串的一次增长
+```
+
+按调用点（`UVPP_BENCH_SITES=1` + `addr2line`）现在的 10 次是：
+
+| 次数 | 调用点 | 归属 |
+| --- | --- | --- |
+| 6 | `TcpStream::ReadChunk` / `ReadExactly` / `Write` / `AwaitWritable` / `WriteV` 的协程帧 | 每个 `co_await` 一层子协程，帧就是一次分配 |
+| 2 | `CancelState::Add`：hook 节点（`make_shared`）+ `hooks` 向量首次扩容 | 每次带 token 的 await 挂一次取消 |
+| 1 | `TaskPromiseBase::MakeToken()`：`CancelState` 本体 | 每个 `Task` 一个 |
+| 1 | `std::string::_M_mutate`：读出 1 KiB 的那一次增长 | 公开契约要 `Result<std::string>` |
+
+后两行都不该动：`MakeToken` 是每个 `Task` 一次的既有成本，读出的 `std::string` 是 API 的一部分（`ReadFrom()` 返回 `std::string`，move 出去会丢 capacity，copy 就是同一次分配）。
+
+还剩下的结构性空间，按 ROI 排：
+
+- **协程帧池化**：6 个帧大小固定，promise 的 `operator new` 可以按大小档从 per-loop freelist 取，帧销毁归还。这是最大的一块（6 次分配 + 6 次 free），但要在公共头里改 `promise_type::operator new/delete`，且必须证明"帧归还时协程确实结束"，风险仅次于取消内核。
+- **取消 hook 改侵入式链表**：hook 节点内嵌进 awaiter，`CancelState` 不再 `vector<shared_ptr<CancelHook>>`，砍 2 次分配。要动 `cancel.h` 内核。
+- **写合并（输出链）**：同一 loop 迭代内的多个响应合成一次 `uv_write`，小包密集场景还有 20–40% 空间，但要引入 per-loop 的 pending 队列和 flush 时机。
+- **UDP 批处理**：`recvmmsg`/`sendmmsg` + `UDP_SEGMENT`(GSO)/`UDP_GRO` 走 `NativeSocket()` 自取 fd。libuv 不暴露这两个 API，所以这块只能自己做；KCP/QUIC/PCDN 数据面受益最大。
+- **io_uring**：libuv 1.53 没有后端。真要碰，正确做法是把 `transport/` 的事件注册抽成可插拔 backend，而不是重写传输；收益在 >100k 连接与小包密集场景。
+
+还有一个不上不下但要写下来的观察：一个空 `Task`（`co_await` 一层嵌套）在这台机器上是 **75 ns**（`--mode task-cost`）。协程机制本身不是瓶颈，5 层嵌套也就 0.4 µs——所以"协程慢"这种说法在这里是错的，慢的是围绕它的取时、分配与取消状态。
+
+## 限制（读数字前必须知道）
+
+- 客户端与服务端同机、同 loopback、无 netem、无公网 CDN：**绝对 QPS 不可跨机比较**，只能同机前后对比。历史审计（`docs/HTTP-WS-TLS-AUDIT-FINAL.md`）里 15,503 QPS vs nginx 9,792 是另一套负载（1 KiB 响应、单进程模型），两者不要混着念。
+- 天花板 187k 是同一台机器上手写 epoll 的实测值，不是"理论上限"；换机器这个数字会变，但**它与 uvpp 的比值**（现在 187k / 104k ≈ 1.8×）是可比的。
+- 未测：TLS、100k idle 连接、Windows/macOS、多 loop（`LoopPool`）横向扩展。
+- `--assert-alloc-per-request` 只统计客户端侧（服务端在另一个进程），所以它衡量的是"每请求在客户端堆上留下多少垃圾"，不是全链路总量。
+- 慢时钟主机上默认关掉了等待/任务时长度量：这是**有意的取舍**，不是漏了。要指标就 `Loop::Options::timing_metrics = kOn`，代价写在上面的剖面里。
+
+## 复现
+
+```bash
+git clone https://github.com/greatdiviner/uvpp && cd uvpp
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DUVPP_BUILD_BENCHMARKS=ON -DUVPP_BUILD_TESTS=OFF
+cmake --build build --target uvpp_bench_io_path
+
+# 两个进程，两个核
+taskset -c 0 ./build/uvpp_bench_io_path --mode echo-server --port 18100 &
+taskset -c 1 ./build/uvpp_bench_io_path --mode echo-client --port 18100 --conns 32 --requests 2000
+
+taskset -c 0 ./build/uvpp_bench_io_path --mode server --port 18101 --body 1024 &
+taskset -c 1 ./build/uvpp_bench_io_path --mode client --port 18101 --conns 32 --requests 2000
+
+# 库自身成本（不读客户端时钟）
+taskset -c 1 ./build/uvpp_bench_io_path --mode echo-client --port 18100 --conns 32 --requests 2000 --no-latency
+
+# 诊断：分配从哪一行来 / CPU 花在哪个函数
+UVPP_BENCH_SITES=1 ./build/uvpp_bench_io_path --mode echo-client --port 18100 --conns 8 --requests 500
+UVPP_BENCH_PROF=1  ./build/uvpp_bench_io_path --mode echo-client --port 18100 --conns 8 --requests 4000
+
+# 协程机制本身的成本
+./build/uvpp_bench_io_path --mode task-cost --tasks 200000
+
+# CI 用的确定性门禁
+taskset -c 1 ./build/uvpp_bench_io_path --mode echo-client --port 18100 \
+        --conns 8 --requests 500 --assert-alloc-per-request 15
+```

@@ -89,6 +89,9 @@ struct Loop::Impl {
   uv_async_t wakeup{};
   Options options;
 
+  /// Resolved from Options::timing_metrics at creation (see the probe below).
+  bool timing_metrics_enabled = false;
+
   mutable std::mutex mutex;
   std::deque<Task> queue;
   std::atomic<bool> wakeup_armed{false};
@@ -133,7 +136,109 @@ struct Loop::Impl {
     void* (*continuation)(void*) noexcept = nullptr;
     void (*release)(void*) noexcept = nullptr;
   };
-  std::unordered_map<void*, CoroutineEntry> coroutines;
+
+  /// The registry itself, as an open-addressing table.
+  ///
+  /// A std::unordered_map allocated one node per registration, and one request
+  /// creates several short lived coroutines (the caller's Task, ReadChunk,
+  /// WriteV, ...) - the registry alone was five heap allocations per request,
+  /// measured with benchmarks/io_path.cc. The entries live inline in one
+  /// power-of-two vector instead: registering and erasing allocate nothing, only
+  /// growth does, and growth is amortised. Tombstones are cleared by growth.
+  struct Coroutines {
+    struct Slot {
+      void* frame = nullptr;  // nullptr: never used, dead(): erased
+      CoroutineEntry entry;
+    };
+    static constexpr std::size_t kNpos = static_cast<std::size_t>(-1);
+
+    std::vector<Slot> slots;
+    std::size_t used = 0;    // live entries
+    std::size_t filled = 0;  // live entries + tombstones
+
+    static void* dead() noexcept { return reinterpret_cast<void*>(static_cast<std::uintptr_t>(1)); }
+    static std::size_t hash(void* frame) noexcept {
+      auto x = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(frame));
+      x ^= x >> 33;
+      x *= 0xff51afd7ed558ccdull;
+      x ^= x >> 33;
+      return static_cast<std::size_t>(x);
+    }
+
+    std::size_t size() const noexcept { return used; }
+    bool empty() const noexcept { return used == 0; }
+
+    /// Index of |frame|, or kNpos.
+    std::size_t find(void* frame) const noexcept {
+      if (slots.empty()) return kNpos;
+      const std::size_t mask = slots.size() - 1;
+      for (std::size_t i = hash(frame) & mask;; i = (i + 1) & mask) {
+        if (slots[i].frame == frame) return i;
+        if (slots[i].frame == nullptr) return kNpos;
+      }
+    }
+
+    /// Index of any live entry, or kNpos.
+    std::size_t first() const noexcept {
+      for (std::size_t i = 0; i < slots.size(); ++i) {
+        if (slots[i].frame != nullptr && slots[i].frame != dead()) return i;
+      }
+      return kNpos;
+    }
+
+    /// Places |frame| without growing; the caller keeps a null slot available.
+    void place(void* frame, const CoroutineEntry& entry) noexcept {
+      const std::size_t mask = slots.size() - 1;
+      std::size_t tomb = kNpos;
+      for (std::size_t i = hash(frame) & mask;; i = (i + 1) & mask) {
+        if (slots[i].frame == nullptr) {
+          const std::size_t at = tomb != kNpos ? tomb : i;
+          slots[at].frame = frame;
+          slots[at].entry = entry;
+          ++used;
+          if (tomb == kNpos) ++filled;
+          return;
+        }
+        if (slots[i].frame == dead()) {
+          if (tomb == kNpos) tomb = i;
+        } else if (slots[i].frame == frame) {
+          slots[i].entry = entry;  // insert_or_assign semantics
+          return;
+        }
+      }
+    }
+
+    void grow() {
+      std::vector<Slot> old = std::move(slots);
+      slots.assign(old.empty() ? 64 : old.size() * 2, Slot{});
+      used = 0;
+      filled = 0;
+      for (const Slot& s : old) {
+        if (s.frame != nullptr && s.frame != dead()) place(s.frame, s.entry);
+      }
+    }
+
+    /// True when |frame| was not registered before (std::map::insert_or_assign).
+    bool insert_or_assign(void* frame, const CoroutineEntry& entry) {
+      if (slots.empty() || (filled + 1) * 10 >= slots.size() * 7) grow();
+      const bool added = find(frame) == kNpos;
+      place(frame, entry);
+      return added;
+    }
+
+    void erase_at(std::size_t i) noexcept {
+      slots[i].frame = dead();
+      --used;
+    }
+
+    bool erase(void* frame) noexcept {
+      const std::size_t i = find(frame);
+      if (i == kNpos) return false;
+      erase_at(i);
+      return true;
+    }
+  };
+  Coroutines coroutines;
 
   // Coroutine metrics (v4.15 G3): all updated atomically so Cancel() and
   // cross-thread Spawn() do not have to hop to the loop thread.
@@ -229,9 +334,13 @@ struct Loop::Impl {
       }
 
       if (task) {
-        const auto started = std::chrono::steady_clock::now();
-        task();
-        RecordTaskDuration(std::chrono::steady_clock::now() - started);
+        if (timing_metrics_enabled) {
+          const auto started = std::chrono::steady_clock::now();
+          task();
+          RecordTaskDuration(std::chrono::steady_clock::now() - started);
+        } else {
+          task();
+        }
       }
 
       if (++count >= budget) {
@@ -258,9 +367,13 @@ struct Loop::Impl {
         queue.pop_front();
       }
       if (task) {
-        const auto started = std::chrono::steady_clock::now();
-        task();
-        RecordTaskDuration(std::chrono::steady_clock::now() - started);
+        if (timing_metrics_enabled) {
+          const auto started = std::chrono::steady_clock::now();
+          task();
+          RecordTaskDuration(std::chrono::steady_clock::now() - started);
+        } else {
+          task();
+        }
       }
     }
   }
@@ -298,17 +411,22 @@ struct Loop::Impl {
       void* victim = nullptr;
       {
         std::lock_guard<std::mutex> lock(coro_mutex);
-        for (const auto& entry : coroutines) {
-          void* parent = entry.second.continuation != nullptr ? entry.second.continuation(entry.first) : nullptr;
-          if (parent != nullptr && coroutines.find(parent) != coroutines.end()) {
+        for (std::size_t i = 0; i < coroutines.slots.size(); ++i) {
+          void* frame = coroutines.slots[i].frame;
+          if (frame == nullptr || frame == Coroutines::dead()) {
+            continue;
+          }
+          const CoroutineEntry& entry = coroutines.slots[i].entry;
+          void* parent = entry.continuation != nullptr ? entry.continuation(frame) : nullptr;
+          if (parent != nullptr && coroutines.find(parent) != Coroutines::kNpos) {
             continue;  // still awaited: its owner goes first
           }
-          const unsigned refs = entry.second.refcount != nullptr ? entry.second.refcount(entry.first) : 1u;
+          const unsigned refs = entry.refcount != nullptr ? entry.refcount(frame) : 1u;
           if (refs > 1u) {
             continue;  // a handle outside this registry owns it; revisit it later
           }
-          victim = entry.first;
-          coroutines.erase(entry.first);  // erase before destroy: the frame is going away
+          victim = frame;
+          coroutines.erase_at(i);  // erase before destroy: the frame is going away
           resource::Registry::Global().Release(resource::Kind::kCoroutine);
           break;
         }
@@ -331,13 +449,13 @@ struct Loop::Impl {
       void (*release)(void*) noexcept = nullptr;
       {
         std::lock_guard<std::mutex> lock(coro_mutex);
-        if (coroutines.empty()) {
+        const std::size_t i = coroutines.first();
+        if (i == Coroutines::kNpos) {
           break;
         }
-        auto it = coroutines.begin();
-        leftover = it->first;
-        release = it->second.release;
-        coroutines.erase(it);
+        leftover = coroutines.slots[i].frame;
+        release = coroutines.slots[i].entry.release;
+        coroutines.erase_at(i);
         resource::Registry::Global().Release(resource::Kind::kCoroutine);
       }
       if (release != nullptr) {
@@ -385,6 +503,35 @@ Loop* Loop::Current() noexcept { return t_current_loop; }
 
 Loop::Loop(Options options, int* error) : impl_(new Impl(std::move(options))) {
   Impl& impl = *impl_;
+
+  // Resolve Options::timing_metrics once: on a host where reading the clock
+  // costs more than the operation being timed, measuring is a net loss. Probing
+  // costs 65 clock reads at startup.
+  switch (impl.options.timing_metrics) {
+    case Options::TimingMetrics::kOn:
+      impl.timing_metrics_enabled = true;
+      break;
+    case Options::TimingMetrics::kOff:
+      impl.timing_metrics_enabled = false;
+      break;
+    case Options::TimingMetrics::kAuto:
+    default: {
+      volatile std::int64_t sink = 0;
+      const int kProbe = 64;
+      const auto begin = std::chrono::steady_clock::now();
+      for (int i = 0; i < kProbe; ++i) {
+        sink = sink + static_cast<std::int64_t>(
+                          std::chrono::steady_clock::now().time_since_epoch().count());
+      }
+      const auto end = std::chrono::steady_clock::now();
+      const double ns = static_cast<double>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin)
+                                .count()) /
+                        static_cast<double>(kProbe + 1);
+      impl.timing_metrics_enabled = ns < 100.0;
+      break;
+    }
+  }
 
   int rc = uv_loop_init(&impl.loop);
   if (rc < 0) {
@@ -767,6 +914,8 @@ bool Loop::RunInLoopSync(Task task, std::chrono::milliseconds timeout) {
 
 std::size_t Loop::PendingTasks() const { return impl_->Pending(); }
 
+bool Loop::TimingMetricsEnabled() const noexcept { return impl_->timing_metrics_enabled; }
+
 std::size_t Loop::LiveCoroutines() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->coro_mutex);
   return impl_->coroutines.size();
@@ -802,8 +951,7 @@ bool Loop::RegisterCoroutine(void* frame, unsigned (*refcount)(void*) noexcept,
   {
     std::lock_guard<std::mutex> lock(impl_->coro_mutex);
     inserted = impl_->coroutines.insert_or_assign(
-                   frame, Impl::CoroutineEntry{refcount, continuation, release})
-                   .second;
+        frame, Impl::CoroutineEntry{refcount, continuation, release});
   }
   if (inserted) {
     resource::Registry::Global().Acquire(resource::Kind::kCoroutine);
@@ -818,7 +966,7 @@ void Loop::UnregisterCoroutine(void* frame) noexcept {
   bool erased = false;
   {
     std::lock_guard<std::mutex> lock(impl_->coro_mutex);
-    erased = impl_->coroutines.erase(frame) > 0;
+    erased = impl_->coroutines.erase(frame);
   }
   if (erased) {
     resource::Registry::Global().Release(resource::Kind::kCoroutine);

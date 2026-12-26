@@ -276,6 +276,37 @@ Task<void> PingVectored(std::shared_ptr<Stream> stream, Endpoint target, std::sh
     status->store(connected.error());
     co_return;
   }
+  // 17 segments on purpose: the try_write fast path takes at most 16 iovecs, so
+  // this pins the coalescing path (the fast path has its own test below).
+  const std::string_view parts[17] = {"h", "e", "a", "d", ":", "b", "o", "d", "y",
+                                      "-", "t", "a", "i", "l", "\n", "", ""};
+  auto written = co_await stream->WriteV(parts);
+  if (!written) {
+    status->store(written.error());
+    co_return;
+  }
+  *reported = *written;
+  auto echo = co_await stream->ReadExactly(*written);
+  if (!echo) {
+    status->store(echo.error());
+    co_return;
+  }
+  *received = *echo;
+  status->store(0);
+}
+
+/// The fast path: three segments, small enough for the socket buffer, so
+/// `uv_try_write` takes them straight from the caller's memory - no request
+/// object, no pooled buffer, no copy.
+Task<void> PingVectoredFast(std::shared_ptr<Stream> stream, Endpoint target, std::shared_ptr<Tcp> client,
+                            std::shared_ptr<ByteBufferPool> pool, std::atomic<int>* status,
+                            std::string* received, std::size_t* reported) {
+  stream->SetWritePool(pool);
+  auto connected = co_await uvpp::ConnectTo(client.get(), target);
+  if (!connected) {
+    status->store(connected.error());
+    co_return;
+  }
   const std::string_view parts[3] = {"head:", "body-", "tail\n"};
   auto written = co_await stream->WriteV(parts);
   if (!written) {
@@ -617,6 +648,58 @@ UVPP_TEST(stream, writev_sends_segments_as_one_pooled_write) {
   // The segments were coalesced into a pooled buffer, not one allocation per write.
   CHECK_EQ(pool->Snapshot().acquired, std::size_t{1});
   CHECK_EQ(pool->Snapshot().reused, std::size_t{0});
+
+  CHECK_TRUE(thread.RunInLoopSync([&]() { listener->Close(); }));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return exit_code.load() != 0; }, 5s));
+  listener.reset();
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(stream, writev_fast_path_skips_the_pool_and_the_request_object) {
+  LoopThread thread("uvpp.stream.writev.fast");
+  CHECK_EQ(thread.Start(), 0);
+
+  std::atomic<int> accepted{0};
+  std::atomic<int> lines{0};
+  std::atomic<int> exit_code{0};
+  std::atomic<int> status{-1};
+  std::string received;
+  std::size_t reported = 0;
+  auto pool = ByteBufferPool::Create(8);
+  Endpoint bound;
+  std::shared_ptr<TcpListener> listener;
+
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    auto created = TcpListener::Listen(Endpoint::AnyIpv4(0));
+    if (!created) {
+      return;
+    }
+    listener = *created;
+    bound = listener->handle()->Local();
+    UVPP_GO(thread.loop(), AcceptLines(listener, &accepted, &lines, &exit_code));
+  }));
+  CHECK_TRUE(listener != nullptr);
+
+  std::shared_ptr<Tcp> client;
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    int create_error = 0;
+    client = Tcp::Create(thread.loop(), &create_error);
+    if (!client) {
+      return;
+    }
+    auto stream = TcpStream::Create(client);
+    UVPP_GO(thread.loop(),
+            PingVectoredFast(stream, bound, client, pool, &status, &received, &reported));
+  }));
+
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return status.load() != -1; }, 5s));
+  CHECK_EQ(status.load(), 0);
+  CHECK_EQ(received, std::string("head:body-tail\n"));
+  CHECK_EQ(reported, std::size_t{15});
+  // `uv_try_write` took all three segments straight from the caller's memory:
+  // nothing was queued, so the pool was never asked for a buffer.
+  CHECK_EQ(pool->Snapshot().acquired, std::size_t{0});
 
   CHECK_TRUE(thread.RunInLoopSync([&]() { listener->Close(); }));
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return exit_code.load() != 0; }, 5s));

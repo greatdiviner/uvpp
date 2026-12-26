@@ -7,6 +7,26 @@
 - 已实测（v5.2.0）：Linux x86_64 / GCC 11.4 —— 新增统一二进制编解码工具 `uvpp::util::codec`（`<uvpp/core/util/codec.h>`，显式 `u16_be`/`i64_le` 等后缀式原语（单字节/字符串/原始字节无后缀）、严格 LEB128 varint、sticky writer/measure、原子回滚 reader、五类容器编解码与 `CodecLimits` 硬上限），TLV 与 KCP 封装层首批迁移完成、wire 字节不变；默认构型 878 单测全绿，`scripts/ci/check_layers.py` 通过。v5.1.0 实测：Linux x86_64 / GCC 11.4 —— 新增十模块 umbrella 头 `<uvpp/<module>.h>` 与 `store::MetadataStore` 抽象（Memory 默认插件 + 可选 SQLite/SQLCipher 插件）；默认构型 863 单测全绿，SQLite 插件构型通过存储契约、持久化、只读、损坏文件与 CAS/Batch 用例。v5.0.0 实测：Linux x86_64 / GCC 11.4 —— 公共头/实现/测试/示例已按十个模块目录重构，旧平铺 include 路径不兼容（旧->新对照见 `docs/LAYOUT-MAP.md`）；默认构型 **860 单测全绿**、全部 54 个示例与基准编译通过；安装到临时前缀后根目录仅 `uvpp.h`/`version.h`、`find_package(uvpp 5.0)` consumer 运行通过（报告 uvpp 5.0.0 / libuv 1.53.0）；Windows x86_64、Linux aarch64、macOS arm64、Android aarch64 的 `src/core/version.cc` + `tests/unit/core/test_version.cc` 交叉编译通过。v4.19.1 遗留记录：默认构型 **860 单测全绿**（v4.19 起 `include/uvpp/version.h` 为唯一版本来源：顶层 CMake 在 `project()` 前解析数字宏派生 `PROJECT_VERSION`/包版本，CMake 不再写版本字面量；v4.19.1 起 `UVPP_VERSION_STRING` 由三个数字宏两级字符串化自动生成，版本只需改一组数字宏；v4.18 新增 `test_version` 2 项：仅包含 `<uvpp/version.h>` 验证版本宏/`UVPP_VERSION_AT_LEAST` 边界与 `VersionString()`/`LibuvVersionString()`；安装到临时前缀后 `find_package(uvpp 4.0)` consumer 运行通过（v5.0.0 改为 `find_package(uvpp 5.0)`）；KCP 唯一 64 位 conv 与全链路 uint64 保持全绿；`test_go_parity` 9 项 G1、`test_go_g2` 6 项 G2、`test_go_g3` 4 项 G3 保持全绿）；v4.19.1 跨平台结果：Windows x86_64、Linux aarch64、macOS arm64、Android aarch64 的 `version.cc` + `test_version.cc` 交叉编译通过，C 独立包含检查通过；iOS arm64 本机无 Xcode SDK 未实编；v4.12 的可选 DTLS 构型（`UVPP_TLS=ON` + `UVPP_DTLS=ON`）**5/5 通过**；v4.11 的 `UVPP_P2P_MULTI_SOCKET=ON` 构型 **4/4 通过**；裁剪构型与 shared/static 链接矩阵沿用 v4.10 结果（v4.11–v4.16 未重跑）；默认构型为 `UVPP_DTLS=OFF`/`UVPP_QUIC=OFF`/`UVPP_P2P_QUIC=OFF`
 - 平台与 CPU 架构：**Windows x86_64、Linux x86_64 / aarch64、Android aarch64、macOS arm64、iOS arm64**（交叉编译默认关测试，Android/iOS 需对应 NDK/Xcode SDK 实机或 CI 验证；Linux aarch64 使用 `cmake/toolchains/linux-aarch64.cmake` + `--preset linux-aarch64`）
 
+## 它和别的库差在哪，以及什么时候不该用它
+
+一句话：**libuv 之上的 C++23 协程网络栈**，不是"又一个 RAII 包装"。除了 TCP/UDP/pipe/KCP/HTTP/WS，它还带 ICE/STUN/TURN 穿透、信令通道、PCDN 节点块缓存——这三块在 C++ 生态里没有能直接装上的平替。心智模型接近 Go：`net.Dialer` 对应 `Dialer`，`pion` 对应 `ice::Agent`，`http.Server` 对应 `http::Server`。
+
+| 你现在的选择 | 它擅长什么 | uvpp 的差别 |
+| --- | --- | --- |
+| **uvw** | libuv 的 RAII 包装，header-only，C++17 | uvpp 多出协程（`Task`/`Channel`/`WaitGroup`/`UVPP_GO`）、六种传输统一的 `Client`/`Server`/`Session` 门面、HTTP/WS/KCP、ICE 与信令 |
+| **Boost.Asio（+ Beast）** | 成熟的 reactor、执行器与生态，HTTP/WS 靠 Beast | uvpp 没有模板展开的心智负担；错误模型只有一种（`int` 错误码 + `Result<T>`，全库禁异常并有 CI 强制）；KCP 与 NAT 穿透自带，Asio 侧要自己拼 |
+| **Drogon / Pistache** | 开箱即用的 HTTP 框架（路由、ORM、模板、AOP） | uvpp 只做传输与协议、不做 ORM/模板；反过来它能给你 pipe/KCP/UDP/WS 与 NAT 穿透，Drogon 不给 |
+| **libjuice / libnice + coturn** | ICE、TURN，纯 C | uvpp 内置 ICE（RFC 8445）、RFC 5780 映射/过滤行为探测、NAT-PMP/PCP、TURN 客户端，且与信令、传输共用一套协程与错误码 |
+| **Seastar** | share-nothing 的极限吞吐 | uvpp 走 libuv 单 loop + `LoopPool`（`SO_REUSEPORT` 每 worker 一监听），跨 Windows/macOS/iOS/Android，不需要专用内核调优 |
+
+**别用 uvpp，如果**：
+
+- 你只要一个 HTTP 服务端——Drogon 的功能面更宽，或者直接上 nginx；
+- 你要 HTTP/2 / HTTP/3——这里只有 HTTP/1.1 与 WebSocket（QUIC 有实测评估，见 `docs/QUIC-EVAL.md`，默认关闭）；
+- 你的工具链停在 C++17——没有协程就没有 uvpp 的主要价值，用 uvw；
+- 你追求的是纯吞吐极限——libuv 的单 loop 有天花板，io_uring/Seastar 那条线更合适（`docs/BENCH-IO-PATH.md` 里写了我们在这个模型内拿到的数字与它到顶的位置）；
+- 你需要在 Windows 上跑 10 万连接——支持，但只在 Linux x86_64 上做过压测（`docs/HTTP-WS-TLS-AUDIT-FINAL.md`）。
+
 ## 错误处理：只有错误码
 
 ```cpp

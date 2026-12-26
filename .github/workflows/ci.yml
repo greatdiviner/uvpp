@@ -40,6 +40,36 @@ jobs:
       - name: Fail on macro guards, missing guards, or doubled `#pragma once`
         run: python3 scripts/ci/check_include_guards.py
 
+  io-path-budget:
+    name: io-path-alloc-budget
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libuv and ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libuv1-dev
+      - name: Configure (benchmarks on, tests off)
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DUVPP_BUILD_BENCHMARKS=ON -DUVPP_BUILD_TESTS=OFF -DUVPP_BUILD_EXAMPLES=OFF
+      - name: Build the io_path benchmark
+        run: cmake --build build --target uvpp_bench_io_path
+      # Only the allocation count is gated: it is a constant for a given binary and
+      # load, so it does not flake the way a QPS threshold would. See
+      # docs/BENCH-IO-PATH.md for the numbers this budget is set from.
+      - name: Fail if the read/write path allocates more per request
+        run: |
+          ./build/uvpp_bench_io_path --mode echo-server --port 18190 &
+          server=$!
+          for i in $(seq 1 50); do
+            if (exec 3<>/dev/tcp/127.0.0.1/18190) 2>/dev/null; then exec 3<&-; break; fi
+            sleep 0.2
+          done
+          ./build/uvpp_bench_io_path --mode echo-client --port 18190 \
+              --conns 8 --requests 500 --assert-alloc-per-request 12
+          rc=$?
+          kill $server 2>/dev/null || true
+          exit $rc
+
   desktop:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}

@@ -1,0 +1,715 @@
+// uvpp - a small RAII / smart-pointer C++ wrapper around libuv.
+//
+// SPDX-License-Identifier: MIT
+//
+// io_path: the hot path, measured rather than argued about.
+//
+// Two roles so the client and the server can run on separate cores (a single
+// process on a 2-core box measures the client's work as much as the server's):
+//
+//   taskset -c 0 uvpp_bench_io_path --mode server --port 18080 --body 1024
+//   taskset -c 1 uvpp_bench_io_path --mode client --port 18080 --conns 32 --requests 2000
+//
+// What it reports, and why these three:
+//
+//   * qps         - throughput; comparable only on the same machine, same build.
+//   * p50 / p99   - a faster mean with a worse tail is a regression in disguise.
+//   * alloc/req   - how many heap allocations one keep-alive request costs, both
+//                   sides included. This is the number that does not move when the
+//                   machine is noisy, which is why `--assert-alloc-per-request` is
+//                   the only gate this binary fails on.
+//
+// Every allocation goes through the counters below (global operator new), so the
+// number is exact, not sampled. Reported numbers are the client side; the server
+// runs in its own process so the two do not fight for one core.
+
+#include <uvpp/uvpp.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <sys/resource.h>
+#include <sys/time.h>
+#include <signal.h>
+#include <ucontext.h>
+#include <new>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <dlfcn.h>
+#define UVPP_BENCH_HAS_DLADDR 1
+#endif
+
+namespace {
+
+// --- allocation counters ----------------------------------------------------
+
+std::atomic<bool> g_counting{false};
+std::atomic<std::uint64_t> g_allocs{0};
+std::atomic<std::uint64_t> g_bytes{0};
+
+// Size histogram: a bucket tells you *what* is allocating. A spike at 64 B is a
+// control block, 4 KiB is a page-sized string, 16 KiB is a read buffer...
+constexpr int kBuckets = 14;
+constexpr std::size_t kBucketEdge[kBuckets] = {32,   64,    128,   256,    512,    1024,   2048,
+                                               4096, 8192,  16384, 32768,  65536,  262144, 1048576};
+std::atomic<std::uint64_t> g_hist[kBuckets];
+
+// Call-site attribution: the histogram says how big, this says from where. Only
+// worth its cost while diagnosing, so it is off unless UVPP_BENCH_SITES=1. The
+// returned address is normalised with dladdr() into "module+offset", which is
+// what addr2line wants and what survives PIE/ASLR.
+#if defined(UVPP_BENCH_HAS_DLADDR)
+constexpr std::size_t kSiteSlots = 8192;
+struct SiteSlot {
+  std::atomic<std::uintptr_t> addr{0};
+  std::atomic<std::uint64_t> count{0};
+  std::atomic<std::uint64_t> bytes{0};
+};
+SiteSlot g_sites[kSiteSlots];
+std::atomic<bool> g_sites_on{false};
+
+inline void RecordSite(std::uintptr_t ra, std::size_t n) noexcept {
+  if (ra == 0) return;
+  std::size_t i = (ra >> 4) % kSiteSlots;
+  for (std::size_t probe = 0; probe < 64; ++probe, i = (i + 1) % kSiteSlots) {
+    std::uintptr_t expected = 0;
+    if (g_sites[i].addr.compare_exchange_strong(expected, ra, std::memory_order_relaxed)) {
+      g_sites[i].count.fetch_add(1, std::memory_order_relaxed);
+      g_sites[i].bytes.fetch_add(n, std::memory_order_relaxed);
+      return;
+    }
+    if (expected == ra) {
+      g_sites[i].count.fetch_add(1, std::memory_order_relaxed);
+      g_sites[i].bytes.fetch_add(n, std::memory_order_relaxed);
+      return;
+    }
+  }
+}
+#endif
+
+inline void CountAlloc(std::size_t n, std::uintptr_t ra = 0) noexcept {
+  if (g_counting.load(std::memory_order_relaxed)) {
+    g_allocs.fetch_add(1, std::memory_order_relaxed);
+    g_bytes.fetch_add(n, std::memory_order_relaxed);
+    int b = 0;
+    while (b < kBuckets - 1 && n > kBucketEdge[b]) ++b;
+    g_hist[b].fetch_add(1, std::memory_order_relaxed);
+#if defined(UVPP_BENCH_HAS_DLADDR)
+    if (g_sites_on.load(std::memory_order_relaxed)) RecordSite(ra, n);
+#endif
+  }
+}
+
+}  // namespace
+
+void* operator new(std::size_t n) {
+  CountAlloc(n, reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
+  void* p = std::malloc(n == 0 ? 1 : n);
+  if (p == nullptr) {
+    std::abort();
+  }
+  return p;
+}
+
+void* operator new[](std::size_t n) { return ::operator new(n); }
+
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+  CountAlloc(n, reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)));
+  return std::malloc(n == 0 ? 1 : n);
+}
+
+void* operator new[](std::size_t n, const std::nothrow_t&) noexcept { return ::operator new(n); }
+
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+namespace {
+
+using namespace std::chrono_literals;
+
+using uvpp::Endpoint;
+using uvpp::Loop;
+using uvpp::Result;
+using uvpp::Task;
+using uvpp::Tcp;
+using uvpp::TcpStream;
+using uvpp::http::Connection;
+using uvpp::http::Method;
+using uvpp::http::Request;
+
+struct Options {
+  std::string mode = "client";
+  int port = 18080;
+  int conns = 32;
+  int requests = 2000;
+  std::size_t body = 1024;
+  int assert_alloc_per_request = -1;
+  long tasks = 200000;  // --mode task-cost
+  bool latency = true;  // --no-latency: do not read the clock per request
+};
+
+std::string g_body;  // answered verbatim; sized once, never per request
+
+// --- server -----------------------------------------------------------------
+
+Task<void> Serve(std::shared_ptr<uvpp::http::Server> server) { co_await server->Serve(); }
+
+// --- client -----------------------------------------------------------------
+
+struct ClientStats {
+  Loop* loop = nullptr;
+  std::size_t total = 0;      // requests that must complete
+  std::size_t finished = 0;
+  std::size_t errors = 0;
+  std::vector<std::uint64_t> latency_ns;
+  std::chrono::steady_clock::time_point t0{};
+  std::chrono::steady_clock::time_point t1{};
+  bool stopped = false;
+};
+
+void Finish(ClientStats* stats) {
+  stats->t1 = std::chrono::steady_clock::now();
+  if (!stats->stopped) {
+    stats->stopped = true;
+    stats->loop->Stop();
+  }
+}
+
+Task<void> Drive(ClientStats* stats, Endpoint target, int requests, bool latency) {
+  int error = 0;
+  auto tcp = Tcp::Create(Loop::Current(), &error);
+  auto stream = tcp ? TcpStream::Create(tcp) : nullptr;
+  if (stream == nullptr) {
+    stats->errors += 1;
+    stats->finished += static_cast<std::size_t>(requests);
+    if (stats->finished >= stats->total) Finish(stats);
+    co_return;
+  }
+  auto connected = co_await uvpp::ConnectTo(tcp.get(), target);
+  if (!connected) {
+    stats->errors += 1;
+    stats->finished += static_cast<std::size_t>(requests);
+    if (stats->finished >= stats->total) Finish(stats);
+    co_return;
+  }
+  auto connection = Connection::Create(stream);
+  Request request;
+  request.SetMethod(Method::kGet);
+  request.target = "/";
+  request.headers.Set("Host", "127.0.0.1");
+
+  for (int i = 0; i < requests; ++i) {
+    const auto begin = latency ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
+    auto wrote = co_await connection->WriteRequest(request, "");
+    if (!wrote) {
+      stats->errors += 1;
+      break;
+    }
+    auto response = co_await connection->ReadResponse();
+    if (!response) {
+      stats->errors += 1;
+      break;
+    }
+    auto body = co_await connection->ReadBody();
+    if (!body) {
+      stats->errors += 1;
+      break;
+    }
+    if (latency) {
+      const auto end = std::chrono::steady_clock::now();
+      stats->latency_ns.push_back(static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count()));
+    }
+    stats->finished += 1;
+    if (stats->finished >= stats->total) {
+      Finish(stats);
+      stream->Close();
+      co_return;
+    }
+  }
+  stream->Close();
+  if (stats->finished >= stats->total) Finish(stats);
+}
+
+double Percentile(std::vector<std::uint64_t> values, double p) {
+  if (values.empty()) {
+    return 0.0;
+  }
+  const std::size_t index =
+      static_cast<std::size_t>((p / 100.0) * static_cast<double>(values.size() - 1));
+  std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(index), values.end());
+  return static_cast<double>(values[index]) / 1000.0;  // us
+}
+
+Options ParseOptions(int argc, char** argv) {
+  Options options;
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg = argv[i];
+    auto next = [&]() -> std::string_view {
+      if (i + 1 >= argc) {
+        std::fprintf(stderr, "missing value for %s\n", argv[i]);
+        std::exit(2);
+      }
+      return argv[++i];
+    };
+    if (arg == "--mode") {
+      options.mode = std::string(next());
+    } else if (arg == "--port") {
+      options.port = std::atoi(std::string(next()).c_str());
+    } else if (arg == "--conns") {
+      options.conns = std::atoi(std::string(next()).c_str());
+    } else if (arg == "--requests") {
+      options.requests = std::atoi(std::string(next()).c_str());
+    } else if (arg == "--body") {
+      options.body = static_cast<std::size_t>(std::atoll(std::string(next()).c_str()));
+    } else if (arg == "--no-latency") {
+      options.latency = false;
+    } else if (arg == "--tasks") {
+      options.tasks = std::atol(std::string(next()).c_str());
+    } else if (arg == "--assert-alloc-per-request") {
+      options.assert_alloc_per_request = std::atoi(std::string(next()).c_str());
+    } else {
+      std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
+      std::exit(2);
+    }
+  }
+  return options;
+}
+
+std::shared_ptr<uvpp::http::Server> StartServer(Loop* loop, int port) {
+  // `http::Server::Listen` reaches `TcpListener::Listen`, which asks the loop for
+  // `Loop::Current()` - so this only works from inside the loop thread, which is
+  // exactly where a coroutine body runs.
+  auto listened =
+      uvpp::http::Server::Listen(loop, Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port)));
+  if (!listened) {
+    std::fprintf(stderr, "listen: %s\n", uvpp::StrError(listened.error()).c_str());
+    return nullptr;
+  }
+  auto server = *listened;
+  server->OnGet("/", [](uvpp::http::RequestContext& ctx) -> Task<void> {
+    (void)co_await ctx.Respond(200, std::string_view(g_body));
+    co_return;
+  });
+  return server;
+}
+
+Task<void> ServerMain(Loop* loop, int port) {
+  auto server = StartServer(loop, port);
+  if (server == nullptr) {
+    loop->Stop();
+    co_return;
+  }
+  std::printf("mode=server listening on 127.0.0.1:%d body=%zu\n",
+              static_cast<int>(server->local_endpoint().port()), g_body.size());
+  std::fflush(stdout);
+  co_await server->Serve();
+}
+
+
+// --- echo: the transport alone, no HTTP parsing in the way -------------------
+//
+// Same shape as the http mode, but the payload is a fixed 64 bytes and the
+// server simply hands back what it read. The difference between the two numbers
+// is what the HTTP layer costs per request.
+
+constexpr std::size_t kEchoPayload = 64;
+
+Task<void> EchoSession(std::shared_ptr<uvpp::Stream> stream) {
+  for (;;) {
+    auto chunk = co_await stream->Read();
+    if (!chunk) co_return;
+    auto wrote = co_await stream->Write(*chunk);
+    if (!wrote) co_return;
+  }
+}
+
+Task<void> EchoAcceptLoop(std::shared_ptr<uvpp::Listener> listener) {
+  for (;;) {
+    auto accepted = co_await listener->Accept();
+    if (!accepted) co_return;
+    UVPP_GO(Loop::Current(), EchoSession(*accepted));
+  }
+}
+
+Task<void> EchoServerMain(Loop* loop, int port) {
+  auto listened = uvpp::TcpListener::Listen(Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port)));
+  if (!listened) {
+    std::fprintf(stderr, "listen: %s\n", uvpp::StrError(listened.error()).c_str());
+    loop->Stop();
+    co_return;
+  }
+  std::shared_ptr<uvpp::Listener> listener = *listened;
+  std::printf("mode=echo-server listening on %d payload=%zu\n",
+              static_cast<int>(listener->local_endpoint().port()), kEchoPayload);
+  std::fflush(stdout);
+  co_await EchoAcceptLoop(listener);
+}
+
+Task<void> EchoDrive(ClientStats* stats, Endpoint target, int requests, bool latency) {
+  int error = 0;
+  auto tcp = Tcp::Create(Loop::Current(), &error);
+  auto stream = tcp ? TcpStream::Create(tcp) : nullptr;
+  if (stream == nullptr) {
+    stats->finished += static_cast<std::size_t>(requests);
+    stats->errors += 1;
+    if (stats->finished >= stats->total) Finish(stats);
+    co_return;
+  }
+  auto connected = co_await uvpp::ConnectTo(tcp.get(), target);
+  if (!connected) {
+    stats->finished += static_cast<std::size_t>(requests);
+    stats->errors += 1;
+    if (stats->finished >= stats->total) Finish(stats);
+    co_return;
+  }
+  const std::string payload(kEchoPayload, 'e');
+  for (int i = 0; i < requests; ++i) {
+    const auto begin = latency ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
+    auto wrote = co_await stream->Write(payload);
+    if (!wrote) {
+      stats->errors += 1;
+      break;
+    }
+    auto echoed = co_await stream->ReadExactly(kEchoPayload);
+    if (!echoed) {
+      stats->errors += 1;
+      break;
+    }
+    if (latency) {
+      const auto end = std::chrono::steady_clock::now();
+      stats->latency_ns.push_back(static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count()));
+    }
+    stats->finished += 1;
+    if (stats->finished >= stats->total) {
+      Finish(stats);
+      stream->Close();
+      co_return;
+    }
+  }
+  stream->Close();
+  if (stats->finished >= stats->total) Finish(stats);
+}
+
+#if defined(UVPP_BENCH_HAS_DLADDR)
+/// Prints the top allocation sites as "module+offset", sorted by count.
+/// Resolve with:
+///   addr2line -f -C -e build/uvpp_bench_io_path <offset>
+void DumpAllocSites(std::uint64_t finished) {
+  struct Row {
+    std::uint64_t count = 0;
+    std::uint64_t bytes = 0;
+    std::uintptr_t addr = 0;
+  };
+  std::vector<Row> rows;
+  for (std::size_t i = 0; i < kSiteSlots; ++i) {
+    const std::uint64_t c = g_sites[i].count.load(std::memory_order_relaxed);
+    if (c == 0) continue;
+    rows.push_back(
+        Row{c, g_sites[i].bytes.load(std::memory_order_relaxed), g_sites[i].addr.load()});
+  }
+  std::sort(rows.begin(), rows.end(),
+            [](const Row& a, const Row& b) { return a.count > b.count; });
+  const std::size_t top = rows.size() < 24 ? rows.size() : 24;
+  std::printf("  allocation sites (per request : module+offset  symbol):\n");
+  for (std::size_t i = 0; i < top; ++i) {
+    Dl_info info{};
+    const char* module = "?";
+    std::uintptr_t offset = rows[i].addr;
+    const char* symbol = "";
+    if (dladdr(reinterpret_cast<void*>(rows[i].addr), &info) != 0) {
+      module = info.dli_fname != nullptr ? info.dli_fname : "?";
+      offset = rows[i].addr - reinterpret_cast<std::uintptr_t>(info.dli_fbase);
+      symbol = info.dli_sname != nullptr ? info.dli_sname : "";
+    }
+    std::printf("    %6.2f  %-28s +0x%-7lx %s\n",
+                finished == 0 ? 0.0
+                              : static_cast<double>(rows[i].count) / static_cast<double>(finished),
+                module, static_cast<unsigned long>(offset), symbol);
+  }
+}
+#endif
+
+
+// --- mode task-cost ----------------------------------------------------------
+//
+// What does the coroutine machinery cost when no socket is involved? The echo
+// number is dominated by it, so it deserves its own measurement: |--mode
+// task-cost| runs one empty nested Task per iteration on a loop that never
+// blocks, and reports ns per task. Anything a request does on top of this
+// (allocations, cancellation state) scales from here.
+
+Task<void> EmptyTask() { co_return; }
+
+Task<void> NestedTasks(long count) {
+  for (long i = 0; i < count; ++i) {
+    co_await EmptyTask();
+  }
+}
+
+int RunTaskCost(Loop* loop, const Options& options) {
+  const long count = options.tasks;
+  const auto begin = std::chrono::steady_clock::now();
+  UVPP_GO(loop, [](Loop* l, long n) -> Task<void> {
+    co_await NestedTasks(n);
+    l->Stop();  // Run() returns when the loop is told to
+  }(loop, count));
+  loop->Run();
+  const auto end = std::chrono::steady_clock::now();
+  const double ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count() / double(count);
+  std::printf("mode=task-cost tasks=%ld\n", count);
+  std::printf("  ns/task(incl. one registry insert+erase and its promise)=%.0f\n", ns);
+  return 0;
+}
+
+
+// --- poor man's profiler -----------------------------------------------------
+//
+// gprof needs -pg in every translation unit and libstdc++ is not instrumented,
+// so the interesting half of the profile (malloc, string, mutex) is invisible to
+// it. ITIMER_PROF + SIGPROF samples the CPU regardless of which module is
+// running: the PC is bucketed, then resolved with dladdr.
+//   UVPP_BENCH_PROF=1 ./uvpp_bench_io_path ... | addr2line -f -C -e <binary>
+#if defined(UVPP_BENCH_HAS_DLADDR)
+constexpr std::size_t kProfSlots = 16384;
+struct ProfSlot {
+  std::atomic<std::uintptr_t> pc{0};
+  std::atomic<std::uint64_t> hits{0};
+};
+ProfSlot g_prof[kProfSlots];
+std::atomic<bool> g_prof_on{false};
+
+extern "C" void ProfileTick(int, siginfo_t*, void* ctx) {
+  if (!g_prof_on.load(std::memory_order_relaxed)) return;
+#if defined(__x86_64__)
+  auto* uc = static_cast<ucontext_t*>(ctx);
+  const std::uintptr_t pc = static_cast<std::uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
+#elif defined(__aarch64__)
+  auto* uc = static_cast<ucontext_t*>(ctx);
+  const std::uintptr_t pc = static_cast<std::uintptr_t>(uc->uc_mcontext.pc);
+#else
+  const std::uintptr_t pc = 0;
+#endif
+  if (pc == 0) return;
+  std::size_t i = (pc >> 3) % kProfSlots;
+  for (std::size_t probe = 0; probe < 64; ++probe, i = (i + 1) % kProfSlots) {
+    std::uintptr_t expected = 0;
+    if (g_prof[i].pc.compare_exchange_strong(expected, pc, std::memory_order_relaxed) ||
+        expected == pc) {
+      g_prof[i].hits.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+  }
+}
+
+void StartProfiler() {
+  struct sigaction sa {};
+  sa.sa_sigaction = &ProfileTick;
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGPROF, &sa, nullptr);
+  itimerval timer{};
+  timer.it_interval.tv_usec = 100;  // 10 kHz
+  timer.it_value.tv_usec = 100;
+  setitimer(ITIMER_PROF, &timer, nullptr);
+  g_prof_on.store(true);
+}
+
+void StopProfiler() {
+  g_prof_on.store(false);
+  itimerval timer{};
+  setitimer(ITIMER_PROF, &timer, nullptr);
+}
+
+void DumpProfile(std::uint64_t total) {
+  struct Row { std::uint64_t hits; std::uintptr_t pc; };
+  std::vector<Row> rows;
+  std::uint64_t sum = 0;
+  for (std::size_t i = 0; i < kProfSlots; ++i) {
+    const std::uint64_t h = g_prof[i].hits.load(std::memory_order_relaxed);
+    if (h == 0) continue;
+    rows.push_back(Row{h, g_prof[i].pc.load()});
+    sum += h;
+  }
+  std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.hits > b.hits; });
+  const std::size_t top = rows.size() < 30 ? rows.size() : 30;
+  std::printf("  profile %llu samples (per request %.2f%%):\n",
+              static_cast<unsigned long long>(sum),
+              total == 0 ? 0.0 : 100.0 / static_cast<double>(total));
+  for (std::size_t i = 0; i < top; ++i) {
+    Dl_info info{};
+    const char* module = "?";
+    std::uintptr_t offset = rows[i].pc;
+    const char* symbol = "";
+    if (dladdr(reinterpret_cast<void*>(rows[i].pc), &info) != 0) {
+      module = info.dli_fname != nullptr ? info.dli_fname : "?";
+      offset = rows[i].pc - reinterpret_cast<std::uintptr_t>(info.dli_fbase);
+      symbol = info.dli_sname != nullptr ? info.dli_sname : "";
+    }
+    std::printf("    %6.2f%%  %-24s +0x%-7lx %s\n",
+                100.0 * static_cast<double>(rows[i].hits) / static_cast<double>(sum), module,
+                static_cast<unsigned long>(offset), symbol);
+  }
+}
+#endif
+
+int RunClient(Loop* loop, const Options& options, Endpoint target) {
+  ClientStats stats;
+  stats.loop = loop;
+  stats.total = static_cast<std::size_t>(options.conns) * static_cast<std::size_t>(options.requests);
+  stats.latency_ns.reserve(stats.total);
+
+  const bool echo = options.mode == "echo-client";
+  for (int i = 0; i < options.conns; ++i) {
+    if (echo) {
+      UVPP_GO(loop, EchoDrive(&stats, target, options.requests, options.latency));
+    } else {
+      UVPP_GO(loop, Drive(&stats, target, options.requests, options.latency));
+    }
+  }
+
+  g_allocs.store(0, std::memory_order_relaxed);
+  g_bytes.store(0, std::memory_order_relaxed);
+  for (int b = 0; b < kBuckets; ++b) g_hist[b].store(0, std::memory_order_relaxed);
+  g_counting.store(true, std::memory_order_relaxed);
+#if defined(UVPP_BENCH_HAS_DLADDR)
+  const char* sites_env = std::getenv("UVPP_BENCH_SITES");
+  if (sites_env != nullptr && sites_env[0] == '1') {
+    g_sites_on.store(true, std::memory_order_relaxed);
+  }
+#endif
+  struct rusage before {};
+  struct rusage after {};
+  getrusage(RUSAGE_SELF, &before);
+#if defined(UVPP_BENCH_HAS_DLADDR)
+  const bool profiling = std::getenv("UVPP_BENCH_PROF") != nullptr;
+  if (profiling) StartProfiler();
+#endif
+  stats.t0 = std::chrono::steady_clock::now();
+  loop->Run();
+  getrusage(RUSAGE_SELF, &after);
+#if defined(UVPP_BENCH_HAS_DLADDR)
+  if (profiling) StopProfiler();
+#endif
+  g_counting.store(false, std::memory_order_relaxed);
+#if defined(UVPP_BENCH_HAS_DLADDR)
+  g_sites_on.store(false, std::memory_order_relaxed);
+#endif
+
+  const std::uint64_t allocs = g_allocs.load(std::memory_order_relaxed);
+  const std::uint64_t bytes = g_bytes.load(std::memory_order_relaxed);
+  const double elapsed =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(stats.t1 - stats.t0).count() / 1e9;
+  const double qps = elapsed > 0.0 ? static_cast<double>(stats.finished) / elapsed : 0.0;
+  const double alloc_per_request =
+      stats.finished == 0 ? 0.0 : static_cast<double>(allocs) / static_cast<double>(stats.finished);
+  const double bytes_per_request =
+      stats.finished == 0 ? 0.0 : static_cast<double>(bytes) / static_cast<double>(stats.finished);
+
+  std::printf(
+      "mode=client conns=%d requests=%d body=%zu\n"
+      "  done=%zu errors=%zu elapsed=%.3fs qps=%.0f\n"
+      "  latency p50=%.1fus p99=%.1fus\n"
+      "  alloc/request=%.2f  bytes/request=%.0f\n",
+      options.conns, options.requests, options.body, stats.finished, stats.errors, elapsed, qps,
+      stats.latency_ns.empty() ? 0.0 : Percentile(stats.latency_ns, 50.0),
+      stats.latency_ns.empty() ? 0.0 : Percentile(stats.latency_ns, 99.0), alloc_per_request,
+      bytes_per_request);
+
+  if (stats.finished > 0) {
+    // CPU is the number that decides whether a loop is at its ceiling: on a
+    // single-loop server the wall clock is the queue, but the CPU time per
+    // request is what a faster path has to shrink.
+    const auto us = [&](long a, long b) {
+      return (static_cast<double>(b) - static_cast<double>(a)) / static_cast<double>(stats.finished);
+    };
+    const double user_us =
+        us(before.ru_utime.tv_sec * 1000000L + before.ru_utime.tv_usec,
+           after.ru_utime.tv_sec * 1000000L + after.ru_utime.tv_usec);
+    const double sys_us =
+        us(before.ru_stime.tv_sec * 1000000L + before.ru_stime.tv_usec,
+           after.ru_stime.tv_sec * 1000000L + after.ru_stime.tv_usec);
+    std::printf("  cpu/request user=%.2fus sys=%.2fus total=%.2fus\n", user_us, sys_us,
+                user_us + sys_us);
+    std::printf("  per request: minflt=%.2f nvcsw=%.2f nivcsw=%.2f\n",
+                (static_cast<double>(after.ru_minflt) - static_cast<double>(before.ru_minflt)) /
+                    static_cast<double>(stats.finished),
+                (static_cast<double>(after.ru_nvcsw) - static_cast<double>(before.ru_nvcsw)) /
+                    static_cast<double>(stats.finished),
+                (static_cast<double>(after.ru_nivcsw) - static_cast<double>(before.ru_nivcsw)) /
+                    static_cast<double>(stats.finished));
+    std::printf("  size histogram (bytes <= edge : count/request):\n");
+    for (int b = 0; b < kBuckets; ++b) {
+      const std::uint64_t c = g_hist[b].load(std::memory_order_relaxed);
+      if (c == 0) continue;
+      std::printf("    <= %-7zu : %6.2f\n", kBucketEdge[b],
+                  static_cast<double>(c) / static_cast<double>(stats.finished));
+    }
+  }
+
+#if defined(UVPP_BENCH_HAS_DLADDR)
+  if (profiling) DumpProfile(g_allocs.load());
+  if (g_sites_on.load(std::memory_order_relaxed) || std::getenv("UVPP_BENCH_SITES") != nullptr) {
+    DumpAllocSites(stats.finished);
+  }
+#endif
+
+  if (options.assert_alloc_per_request >= 0 &&
+      alloc_per_request > static_cast<double>(options.assert_alloc_per_request)) {
+    std::fprintf(stderr, "FAIL: alloc/request %.2f exceeds the budget of %d\n", alloc_per_request,
+                 options.assert_alloc_per_request);
+    return 1;
+  }
+  return stats.errors == 0 ? 0 : 1;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const Options options = ParseOptions(argc, argv);
+  g_body.assign(options.body, 'x');
+
+  auto loop = Loop::Create();
+  if (!loop) {
+    std::fprintf(stderr, "cannot create a loop\n");
+    return 1;
+  }
+
+  if (options.mode == "echo-server") {
+    UVPP_GO(loop.get(), EchoServerMain(loop.get(), options.port));
+    loop->Run();
+    return 0;
+  }
+
+  if (options.mode == "server") {
+    UVPP_GO(loop.get(), ServerMain(loop.get(), options.port));
+    loop->Run();
+    return 0;
+  }
+
+  if (options.mode == "task-cost") {
+    return RunTaskCost(loop.get(), options);
+  }
+
+  if (options.mode == "client" || options.mode == "echo-client") {
+    const Endpoint target = Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(options.port));
+    return RunClient(loop.get(), options, target);
+  }
+
+  std::fprintf(stderr, "--mode must be server | client | echo-server | echo-client | task-cost\n");
+  return 2;
+}

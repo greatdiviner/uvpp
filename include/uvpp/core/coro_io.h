@@ -5,6 +5,7 @@
 #pragma once
 
 #include <uvpp/core/cancel.h>
+#include <uvpp/core/detail/stream_state.h>
 #include <uvpp/transport/endpoint.h>
 #include <uvpp/core/export.h>
 #if defined(UVPP_HAS_FS)
@@ -320,6 +321,9 @@ class StreamReadAwaiter {
 
   ~StreamReadAwaiter() {
     hook_.Reset();
+    if (slot_raw_ != nullptr) {
+      slot_raw_->Abandon();
+    }
     if (slot_) {
       slot_->Abandon();
     }
@@ -337,6 +341,84 @@ class StreamReadAwaiter {
     if (token_.cancelled()) {
       return false;
     }
+    // A transport that owns a read slot (Tcp, Pipe) takes the allocation-free
+    // path; anything else - a mock, a user transport, a stream adapter written
+    // against the documented ReadStart() shape - keeps the old one.
+    if constexpr (requires(Stream* s) { s->ReadSlotPtr(); }) {
+      return SuspendOnStreamSlot(handle);
+    } else {
+      return SuspendOnOwnSlot(handle);
+    }
+  }
+
+  Result<std::string> await_resume() noexcept {
+    if (slot_raw_ != nullptr) {
+      if (slot_raw_->aborted) {
+        return Error(UV_ECANCELED);
+      }
+      // One chunk per co_await: stop before handing the bytes out, so the next
+      // ReadFrom() starts a fresh read exactly when the caller asks for one.
+      stream_->ReadStop();
+      const int status = slot_raw_->status;
+      if (status < 0) {
+        return Error(status);
+      }
+      return std::move(slot_raw_->data);
+    }
+    if (!slot_) {
+      return token_.cancelled() ? Result<std::string>(Error(UV_ECANCELED))
+                                : Result<std::string>(Error(UV_EINVAL));
+    }
+    if (slot_->aborted) {
+      return Error(UV_ECANCELED);
+    }
+    // One chunk per co_await: stop reading before handing the bytes out, so the
+    // next ReadFrom() starts a fresh read exactly when the caller asks for one.
+    stream_->ReadStop();
+    if (slot_->error < 0) {
+      return Error(slot_->error);
+    }
+    return std::move(slot_->result);
+  }
+
+ private:
+  /// The chunk lands in the stream's own slot, so the callback captures a plain
+  /// pointer: trivially copyable, inside std::function's inline buffer, no
+  /// allocation - and no shared_ptr, no control block, per chunk.
+  bool SuspendOnStreamSlot(std::coroutine_handle<> handle) {
+    detail::ReadSlot* slot = stream_->ReadSlotPtr();
+    if (slot == nullptr) {
+      return false;  // handle already gone: await_resume reports UV_EINVAL
+    }
+    slot->Rearm(handle);
+    slot_raw_ = slot;
+    const int rc = stream_->ReadStart([slot](int status, std::string_view data) {
+      if (slot->abandoned()) {
+        return;  // nobody is waiting any more (cancelled, or frame destroyed)
+      }
+      slot->status = status;
+      if (status == 0) {
+        slot->data.assign(data.data(), data.size());
+      }
+      slot->Complete();
+    });
+    if (rc < 0) {
+      slot->Fail(rc);
+      return false;
+    }
+    if (token_.valid()) {
+      // Same rule as the read callback: the hook resumes a coroutine, so it must be
+      // gone before that frame can be destroyed - and while it is live the frame
+      // owns the stream, which is why `stream` is safe to use here.
+      hook_ = detail::HookRegistration(token_.state(), [slot, stream = stream_]() {
+        stream->ReadStop();
+        slot->Cancel();
+      });
+    }
+    return true;
+  }
+
+  bool SuspendOnOwnSlot(std::coroutine_handle<> handle) {
     auto slot = std::make_shared<detail::IoSlot<std::string>>();
     slot->Arm(handle);
     // The callback captures the shared slot *and nothing else*. It must not touch
@@ -373,28 +455,12 @@ class StreamReadAwaiter {
     return true;
   }
 
-  Result<std::string> await_resume() noexcept {
-    if (!slot_) {
-      return token_.cancelled() ? Result<std::string>(Error(UV_ECANCELED))
-                                : Result<std::string>(Error(UV_EINVAL));
-    }
-    if (slot_->aborted) {
-      return Error(UV_ECANCELED);
-    }
-    // One chunk per co_await: stop reading before handing the bytes out, so the
-    // next ReadFrom() starts a fresh read exactly when the caller asks for one.
-    stream_->ReadStop();
-    if (slot_->error < 0) {
-      return Error(slot_->error);
-    }
-    return std::move(slot_->result);
-  }
-
- private:
   Stream* stream_ = nullptr;
   Loop* loop_ = nullptr;
   CancelToken token_;
   std::shared_ptr<detail::IoSlot<std::string>> slot_;
+  /// Set on the stream-owned path (SuspendOnStreamSlot), null otherwise.
+  detail::ReadSlot* slot_raw_ = nullptr;
   detail::HookRegistration hook_;
 };
 

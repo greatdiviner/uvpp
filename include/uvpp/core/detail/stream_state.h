@@ -37,8 +37,51 @@ constexpr std::size_t kDefaultStreamReadBuffer = 16 * 1024;
 /// Only creation, bind/listen and the connect syscall differ, and those stay in
 /// the concrete class. The point of the split is that there is exactly one
 /// implementation of the read/write state machine, so a fix lands in both.
+/// The one reader a stream can have, owned by the stream itself.
+///
+/// A chunk used to cost a `shared_ptr<IoSlot<std::string>>` plus a
+/// `std::function` that captured it - and a lambda capturing a `shared_ptr` is not
+/// trivially copyable, so that function allocated too. This slot lives in
+/// StreamState: the same object OnRead already dereferences on every callback, so
+/// the callback can capture a plain pointer (trivially copyable, stays inside
+/// std::function's inline buffer) and the slot costs nothing per chunk. The stream
+/// owns it, which is the same lifetime the read buffer already relies on.
+///
+/// One reader at a time is the documented contract of ReadFrom(); a second
+/// concurrent reader would replace the callback, exactly as before.
+struct ReadSlot : Op {
+  std::string data;  // the chunk bytes; the capacity is reused between reads
+  int status = 0;
+  bool aborted = false;
+
+  /// Arms the slot for the next chunk: the previous read is finished with.
+  void Rearm(std::coroutine_handle<> awaiting) noexcept {
+    completed = false;
+    aborted = false;
+    status = 0;
+    data.clear();  // keeps the capacity
+    Arm(awaiting);
+  }
+
+  /// A read that never started (ReadStart rejected it): complete it so the
+  /// awaiter observes |rc| instead of suspending.
+  void Fail(int rc) noexcept {
+    handle = {};
+    status = rc;
+    completed = true;
+  }
+
+  /// Cancellation: the coroutine has to observe UV_ECANCELED.
+  void Cancel() noexcept {
+    aborted = true;
+    Complete();
+  }
+};
+
 struct UVPP_API StreamState {
   std::function<void(int, std::string_view)> read_callback;
+  /// The parked reader, if the caller took the allocating-free path (see ReadSlot).
+  ReadSlot read_slot;
   std::vector<char> read_buffer;
   std::size_t read_buffer_size = kDefaultStreamReadBuffer;
 
@@ -110,6 +153,14 @@ void StreamFailDrainWaiters(HandleCore* core) noexcept;
 void StreamFailReadWaiters(HandleCore* core) noexcept;
 /// Hands |data| to the kernel if it has room right now, without queueing.
 int StreamTryWrite(HandleCore* core, uv_stream_t* stream, std::string_view data);
+
+/// Same, for |count| segments: one `uv_try_write` with an iovec array, so the
+/// bytes go straight from the caller's memory to the socket. Nothing is queued,
+/// nothing is copied, and no request object is allocated - uv_try_write() never
+/// retains a buffer past the call, which is what makes the caller's lifetime
+/// sufficient. Returns the bytes accepted, or a negative uvpp/libuv code.
+int StreamTryWriteV(HandleCore* core, uv_stream_t* stream,
+                    const std::string_view* parts, std::size_t count);
 int StreamShutdown(HandleCore* core, uv_stream_t* stream, std::function<void(int)> done);
 
 // --- connecting --------------------------------------------------------------

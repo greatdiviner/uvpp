@@ -165,6 +165,10 @@ UVPP_TEST(go_g3, sched_yield_cooperative_fairness) {
 UVPP_TEST(go_g3, metrics_tasks_parks_cancels_wait_quantiles_and_long_task) {
   Loop::Options options;
   options.long_task_warn_threshold = 2ms;
+  // This test asserts the measurements themselves, so it has to ask for them:
+  // kAuto switches them off on hosts where reading the clock costs more than the
+  // operation being timed (see Loop::Options::timing_metrics).
+  options.timing_metrics = Loop::Options::TimingMetrics::kOn;
   LoopThread thread("uvpp.go_g3.metrics", options);
   CHECK_EQ(thread.Start(), 0);
 

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <uvpp/core/export.h>
+#include <uvpp/core/detail/stream_state.h>
 
 #include <cstddef>
 #include <deque>
@@ -112,6 +113,12 @@ class UVPP_API Tcp : public Handle {
   int ReadStart(ReadCallback on_read);
   void ReadStop();
 
+  /// The stream-owned read slot. `ReadFrom()` uses it so a chunk does not
+  /// allocate a slot and a heap-backed callback; null when the handle is gone.
+  /// Not part of the transport contract: a transport without it simply keeps the
+  /// allocating path.
+  detail::ReadSlot* ReadSlotPtr() noexcept;
+
   /// Copies |data| and queues it; |done| runs after the whole buffer was written.
   int Write(std::string_view data, WriteCallback done = {});
   /// Same, but all segments go out as one write (one request, one writev()).
@@ -126,6 +133,12 @@ class UVPP_API Tcp : public Handle {
   /// Writes what the socket accepts right now. Returns the number of bytes
   /// written (> 0), 0, or UV_EAGAIN when the kernel buffer is full.
   int TryWrite(std::string_view data);
+
+  /// Zero-copy, zero-allocation write: one `uv_try_write` over the segments.
+  /// Returns the bytes the kernel took, or a negative code (UV_EAGAIN when the
+  /// socket has no room at all). Nothing is queued, so the buffers only have to
+  /// live for the duration of the call.
+  int TryWriteV(std::span<const std::string_view> parts);
   /// Half-closes the sending side (sends FIN). |done| runs when libuv finished.
   int Shutdown(WriteCallback done = {});
 
