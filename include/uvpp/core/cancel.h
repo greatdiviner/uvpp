@@ -139,8 +139,10 @@ class UVPP_API HookRegistration {
 /// Read-only half of a cancellation: hand it to every operation that should be
 /// interruptible.
 ///
-///     Deadline deadline(loop, 500ms);          // cancel + timer in one object
-///     UVPP_TRY(n, co_await ReadFrom(&conn, deadline.Token()));
+///     // There is no Deadline type in uvpp: pair a CancelSource with a Timer
+///     // yourself (store::redis::Timeout is the reference shape).
+///     CancelSource source(loop);
+///     UVPP_TRY(n, co_await ReadFrom(&conn, source.Token()));
 class CancelToken {
  public:
   CancelToken() noexcept = default;

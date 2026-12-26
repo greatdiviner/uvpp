@@ -213,6 +213,9 @@ option(UVPP_HTTP
 option(UVPP_TLS
   "Build the TLS transport (uvpp::TlsStream); needs OpenSSL 3, the only external dependency"
   OFF)
+option(UVPP_REDIS
+  "Build the optional Redis (RESP2) client plugin (uvpp::store::redis); no external dependencies"
+  OFF)
 option(UVPP_DTLS
   "Build the optional DTLS 1.2 datagram security session (uvpp::DtlsSession); needs UVPP_TLS=ON"
   OFF)
@@ -469,7 +472,7 @@ else()
   set(UVPP_LIBRARY_TYPE STATIC)
 endif()
 
-foreach(_uvpp_module core platform transport web p2p signaling pcdn resilience observability rpc)
+foreach(_uvpp_module core platform transport web p2p signaling pcdn resilience observability rpc store)
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/${_uvpp_module}.cmake)
 endforeach()
 
@@ -624,6 +627,19 @@ if(UVPP_RPC)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_RPC=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_RPC=0)
+endif()
+
+# Optional store clients (PLAN-REDIS / PLAN-POSTGRES). OFF by default: no source
+# is compiled, no third-party include path is added, and no uvpp::store::redis
+# symbol exists in the archive. Their public headers are standalone (the RESP2
+# codec is header-only), so tests keep compiling with the option OFF.
+if(UVPP_REDIS)
+  if(UVPP_STORE_REDIS_SOURCES)
+    target_sources(uvpp PRIVATE ${UVPP_STORE_REDIS_SOURCES})
+  endif()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_REDIS=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_REDIS=0)
 endif()
 
 
@@ -1118,6 +1134,8 @@ if(UVPP_BUILD_TESTS)
     tests/unit/pcdn/test_block_deploy.cc
     tests/unit/pcdn/test_data_plane.cc
     tests/unit/pcdn/test_block_downloader.cc
+    tests/unit/store/test_redis_command.cc
+    tests/unit/store/test_redis_resp.cc
     tests/unit/pcdn/test_cancel_resource.cc
     tests/unit/core/test_config.cc
     tests/unit/core/test_store.cc

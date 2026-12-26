@@ -1,3 +1,41 @@
+## 5.6.5
+
+### Redis 客户端 R1+R2：`store` 模块骨架与 RESP2 协议层（v5.6.5）
+
+- **新增模块 `store`**（可选存储客户端插件的落点，`PLAN-REDIS` / `PLAN-POSTGRES` 共用）：
+  `include/uvpp/store.h` 是**空壳伞头**（不 include 任何插件头，保证 `UVPP_REDIS=OFF` 时无 umbrella 引用）；
+  `cmake/modules/store.cmake` 登记源码清单；`scripts/ci/check_layers.py` 新增 `store` 模块
+  （`core`/`platform`/`transport`/`observability` 允许依赖）并把 `pcdn → store` 列入依赖集（0 new violations）。
+- **构建开关** `option(UVPP_REDIS ... OFF)`：ON 时编 `UVPP_STORE_REDIS_SOURCES` 并 `UVPP_HAS_REDIS=1`，
+  OFF 时 `UVPP_HAS_REDIS=0`、不编译任何文件、产物无 `uvpp::store::redis` 符号。协议层是 header-only
+  （`redis_resp.h` / `redis_error.h`），所以 `UVPP_REDIS=OFF` 的构型里单测也能直接编译链接。
+- **新增公有头** `<uvpp/store/redis/redis_resp.h>`：`Command`（argv → RESP2 请求；`Of` 把命令名自动转大写，
+  其余参数零拷贝；`ArgInt` 的十进制文本存 `std::deque<std::string>` 以保证追加时已有视图不失效）；
+  编码精确长度 `EncodedSize()` 与实际 `Encode()` 逐字节一致；`argc == 0` 返回 `UV_EINVAL` 且不写字节。
+  `Reply`（`kStatus/kError/kInteger/kBulk/kNil/kArray/kNilArray`；`$0` 与 `$-1`、`*0` 与 `*-1` 严格区分）。
+  `Reader`（增量状态机，无 Loop / 无 socket）：`Feed` + `Next` 返回 1/0/负错误码；**先判长度再分配**
+  （`$536870912\r\n` + 1 字节只等待、不预分配）；五类上限（`max_bulk_bytes`/`max_array_items`/
+  `max_line_bytes`/`max_depth`/`max_reply_bytes`）全部先判后拒绝，错误粘性；显式栈避免递归爆栈；
+  消费游标超过 64 KiB 且过半才搬移缓冲；`Reset()` 丢弃半帧与粘性错误。
+- **新增公有头** `<uvpp/store/redis/redis_error.h>`：`RedisError{kind, slot, endpoint, text}` + `Classify()`
+  （header-only，纯前缀匹配）；`MOVED`/`ASK` 解析出 `slot`（0..16383 规范十进制）与 `host:port` 端点，
+  半解析一律退回 `kGeneric` 不连来路不明的端点；覆盖 `WRONGTYPE/NOAUTH/WRONGPASS/NOPERM/NOSCRIPT/BUSY/
+  LOADING/OOM/READONLY/TRYAGAIN/CLUSTERDOWN/CROSSSLOT/ERR unknown command`。
+- **裁决（PLAN-REDIS §2）**：`Command::Encode` 返回 `int`（`argc == 0` 需报 `UV_EINVAL`，任务书签名写 `void`
+  无法表达）；`Classify` 与 `Reader` 一样 header-only；`Reader::HasPending()` 语义是「帧结束后未消费的字节」，
+  半帧被消费进状态机后它为假（单测按此断言）。
+- **顺带修订**：`core/cancel.h` 的过时示例 `Deadline deadline(loop, 500ms)`（该类型不存在）改为
+  `CancelSource` 示例。
+- **测试**：`tests/unit/store/test_redis_command.cc` **8 项** + `tests/unit/store/test_redis_resp.cc` **15 项**
+  （共 23 项），覆盖 §18.1 全 6 条、§18.2 全 10 条（含逐截断前缀、逐字节喂入、位翻转、六类畸形长度、
+  五类上限、两条回复一包、512 MiB 声明不分配）、§18.3 全 4 条（含畸形 `MOVED`/`ASK` 回退 `kGeneric`）。
+  全量单测 **1130 项 0 失败**；`-fsanitize=address,undefined` 模块 harness 输出 `r2 asan ok`；
+  `UVPP_REDIS=OFF/ON` 双构型库构建通过（ON 构型只构建 `uvpp` 库目标，单测在 OFF 构型跑全量；本机无
+  redis-server），两构型产物 `nm` 均无 `uvpp::store::redis` 符号（R1/R2 为 header-only，库内本就不实例化）；
+  OFF 构型全目标带 `UVPP_HAS_REDIS=0`、ON 构型带 `UVPP_HAS_REDIS=1`；
+  `scripts/ci/check_layers.py` 通过（0 new violations, 42 grandfathered）。
+  **未达成（随 R3）**：Connection / Pool / Subscriber / Client 与真 Redis 集成项（§18.4–§18.8 全部）。
+
 ## 5.6.4
 
 ### PCDN 资源面 P5（T6+T7）：节点数据面与客户端下载器内核（v5.6.4）

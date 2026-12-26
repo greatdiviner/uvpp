@@ -16,7 +16,7 @@
 | 零符号 | `UVPP_POSTGRES=OFF` 时产物无 `uvpp::store::postgres` 符号、无 `PQ*` 未定义符号、链接线无 `-lpq`；**公共头不 include `libpq-fe.h`**（只在 `.cc` 里 include） |
 | 骨架共用 | `include/uvpp/store/`、`include/uvpp/store.h`、`tests/unit/store/` 与 Redis 客户端（`PLAN-REDIS`）共用：先落地的批次建目录与空壳伞头，后落地的一方直接复用，不建第二套 |
 | 适配层归属 | P3 的 `pcdn::resource::PgCatalog` 只依赖 `PgCommandPort`（单语句、文本参数、无事务、无 `CancelToken`，见 `catalog.h:240-290`）；把 `PgCommandPort` 接到 `store::postgres::Pool` 的适配器 `PgPoolPort` 放 **`pcdn/resource/`**（`include/uvpp/pcdn/resource/pg_port.h`，`#if defined(UVPP_HAS_POSTGRES)`），不放 `store` 层——`store` 不得反向依赖 `pcdn` |
-| 层登记 | `check_layers.py` 的 `MODULES`/`DEPENDENCIES` 目前没有 `store` → PG1 补 `"store": {"core", "platform", "transport", "observability"}`，`pcdn` 依赖集加 `store`；`include/uvpp/store.h` 为空壳伞头（只含模块说明，不 include 任何子头），不并进 `uvpp/uvpp.h` |
+| 层登记 | `check_layers.py` 的 `store` 模块与 `pcdn → store` 依赖已由 `PLAN-REDIS` R1（v5.6.5）登记；`include/uvpp/store.h` 空壳伞头已存在，PG1 直接复用，不并进 `uvpp/uvpp.h` |
 | 不放进 | `core`（不是基础类型）、`core/store.h` 的 `MetadataStore`（KV 抽象是另一件事，两者并列）、`pcdn::`（libpq 不出现在 PCDN 领域模型里） |
 | 本机前提（已复验） | Ubuntu 22.04 + `pg_config` PostgreSQL **14.25** + `/usr/include/postgresql/libpq-fe.h` + `/usr/lib/x86_64-linux-gnu/libpq.so`（`g++ -I/usr/include/postgresql … -lpq` 链接通过）；**没有 postgres 服务端** → 集成用例（`PGTEST_DSN` 门控）本地自动跳过，CI 需 `postgres:16` 服务容器 |
 
@@ -34,7 +34,7 @@
 | 6 | `Deadline` 不存在 | 与 `PLAN-REDIS` 差异 #1 同一条：`core/cancel.h:142` 的注释示例是过时示例，类型不存在 | 本模块自带 `pg_timeout.h`（`Timeout` 派生 `CancelSource` + RAII 持 `Timer`，形态对齐 `redis_timeout.h`），不新增 core 类型；过时注释由先落地的客户端批次修 |
 | 7 | 归还路径不能「析构即 await」 | 任务书 §14-3/§23-11 要 `Lease` 析构时若 `PQtransactionStatus != PQTRANS_IDLE` 就 `ROLLBACK`，但析构不能 `co_await` | `Lease::~Lease` 只把连接标脏交回池的脏队列；**池在自身 loop 上 `Spawn` 异步复位协程**执行 `ROLLBACK`（或 `PQstatus != CONNECTION_OK` 直接 `PQfinish`）；`Release()` 是 `Task`，直接 await 同一段复位。池必须持有 `Loop*`；`Close()` 后脏连接直接关闭不发 IO |
 | 8 | 依赖的 uvpp 签名 | 已核对：`Poll::FromFd(Loop*, int fd, int* error)` / `Poll::FromSocket(Loop*, uv_os_sock_t, int* error)` / `Start(unsigned, Callback)` / `SetEvents(unsigned)` ✓；`Work::Submit(Loop*, WorkFn, AfterFn = {}, …)` ✓；`observability/metric_sink.h` ✓；`clock.h` 提供的是**顶层** `uvpp::UnixSeconds()` / `UnixMillis()`（没有 `uvpp::clock::*` 命名空间） | 一律按真实签名写（`int* error` 在末位）；任务书 §4.2 的「`uvpp::clock`」按 `UnixSeconds()` 落 |
-| 9 | 层检查未登记 `store` | `scripts/ci/check_layers.py` 的 `MODULES` 只有十个模块 | PG1 补 `"store": {"core", "platform", "transport", "observability"}` 与 `pcdn → store`；`include/uvpp/store.h` 空壳伞头（不 include 子头，满足 OFF 时「无 umbrella 引用」）；`uvpp/uvpp.h` 的「ten modules」注释不动 |
+| 9 | 层检查的 `store` 模块 | `scripts/ci/check_layers.py` 的 `store` 模块与 `pcdn → store` 已由 R1（v5.6.5）补上，`include/uvpp/store.h` 空壳伞头已存在 | 直接复用，不再重复登记；PG1 只加 `UVPP_POSTGRES` option、`cmake/modules/store.cmake` 的 `UVPP_STORE_POSTGRES_SOURCES` 与 `include/uvpp/store/postgres/` |
 | 10 | `find_package` 版本断言 | CMake 3.22 的 `FindPostgreSQL` 会对 `PostgreSQL_VERSION_STRING`（本机为 `14.25 (Ubuntu …)`）做版本比较，带后缀时行为不稳 | 优先 `find_package(PostgreSQL 14 REQUIRED)`；若在某平台被带后缀版本串绊住，则退化为 `find_package(PostgreSQL REQUIRED)` + 手动断言首段 ≥ 14 并 `FATAL_ERROR`；源码里再加 `#if !defined(PG_VERSION_NUM) || PG_VERSION_NUM < 140000 #error "libpq 14+"` |
 | 11 | 平台矩阵 | 本机只能验证 Linux x86_64 + libpq 14.25；Windows x86_64 / macOS arm64 / Android aarch64 等无 libpq 验证环境 | 默认 OFF 保证其余平台构建不受影响；ON 构型在其它平台一律标「待环境」，不得写「已支持」 |
 | 12 | `Query::Make` 的 `$n` 扫描 | 任务书 §11-6 只要求线性扫描并校验最大编号 == 参数数 | 扫描时跳过单引号字符串与 `--`、`/* */` 注释里的 `$`（否则文本常量里的 `$` 会误判）；`$n` 可复用；编号须覆盖 `1..max` 且 `max == params.size()`，否则 `UV_EINVAL`；`$$` 美元引号不支持（写进注释） |

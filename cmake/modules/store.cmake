@@ -1,0 +1,7 @@
+# cmake/modules/store.cmake — uvpp store 模块（可选存储客户端插件）源码清单（单一来源）。
+#
+# 协议层（redis_resp.h / redis_error.h）是 header-only，不在此列；R3 起需要编译的
+# Connection / Pool / Subscriber / Client 落在这里。PostgreSQL 客户端（UVPP_POSTGRES）
+# 落地时追加 UVPP_STORE_POSTGRES_SOURCES，不另起一个模块文件。
+
+set(UVPP_STORE_REDIS_SOURCES)
