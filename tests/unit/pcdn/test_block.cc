@@ -840,3 +840,47 @@ UVPP_TEST(node_block, erase_removes_file_and_row) {
   CHECK_EQ((*store)->stats().erases, static_cast<std::uint64_t>(1));
   RemoveAll(root);
 }
+
+// ===========================================================================
+// NB5 增补：黑名单 TTL 到期恢复与 flush 连续失败降级（2 条）
+// ===========================================================================
+
+UVPP_TEST(node_block, blacklist_ttl_expires) {
+  const std::string root = UniqueRoot("bl_ttl");
+  block::Options o = Options(root);
+  o.fail_threshold = 1;
+  o.fail_ttl_sec = 1;
+  auto store = block::Store::Open(o);
+  const std::string bid = Bid('a', 7);
+  const auto key = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(1))));
+  const std::string wrong(64, '0');
+  CHECK_EQ((*store)->Seal(key, std::span<const std::byte>(
+      reinterpret_cast<const std::byte*>(wrong.data()), wrong.size())).error(), UV_EIO);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(1))));
+  CHECK_EQ((*store)->Seal(key).error(), UV_ENOENT);  // TTL 内黑名单拒绝发布
+  uv_sleep(1100);
+  CHECK_TRUE(static_cast<bool>((*store)->Seal(key)));
+  auto info = (*store)->Get(bid);
+  CHECK_TRUE(static_cast<bool>(info));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, flush_failure_retries_then_degrades) {
+  const std::string root = UniqueRoot("flush_fail");
+  auto store = block::Store::Open(Options(root));
+  const std::string bid = Bid('b', 8);
+  const auto key = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(2))));
+  CHECK_TRUE(static_cast<bool>((*store)->Seal(key)));
+  setenv("UVPP_NODE_CACHE_FAIL_FLUSH", "1", 1);
+  (*store)->Touch(key);
+  CHECK_EQ((*store)->Flush().error(), UV_EIO);
+  CHECK_TRUE(!(*store)->stats().meta_degraded);
+  CHECK_EQ((*store)->Flush().error(), UV_EIO);
+  CHECK_TRUE(!(*store)->stats().meta_degraded);
+  CHECK_EQ((*store)->Flush().error(), UV_EIO);
+  CHECK_TRUE((*store)->stats().meta_degraded);
+  unsetenv("UVPP_NODE_CACHE_FAIL_FLUSH");
+  RemoveAll(root);
+}

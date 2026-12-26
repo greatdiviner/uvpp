@@ -463,6 +463,7 @@ struct Store::Impl {
   std::map<std::string, PartialFd, std::less<>> partial_fds;
   std::map<std::string, std::uint64_t, std::less<>> partial_bytes;
   std::uint64_t lru_counter = 0;
+  int flush_fail_count = 0;
   heat::Counter<std::string> heat;
 
   std::string BlocksDir() const { return options.root + "/blocks"; }
@@ -765,7 +766,11 @@ struct Store::Impl {
     }
     std::map<std::string, PendingRow, std::less<>> batch;
     batch.swap(pending);
-    if (!meta.UpsertBatch(batch)) {
+    bool inject_fail = false;
+    if (const char* flag = std::getenv("UVPP_NODE_CACHE_FAIL_FLUSH")) {
+      inject_fail = flag[0] != '\0' && flag[0] != '0';
+    }
+    if (inject_fail || !meta.UpsertBatch(batch)) {
       // 失败整批并回，不丢计数。
       for (auto& [bid, row] : batch) {
         auto& dst = pending[bid];
@@ -774,8 +779,14 @@ struct Store::Impl {
         dst.uploaded_bytes += row.uploaded_bytes;
         dst.downloaded_bytes += row.downloaded_bytes;
       }
+      ++flush_fail_count;
+      if (flush_fail_count >= 3) {
+        degraded = true;
+        stats.meta_degraded = true;
+      }
       return false;
     }
+    flush_fail_count = 0;
     for (const auto& [bid, row] : batch) {
       auto& dst = rows[bid];
       dst.bid = bid;
@@ -900,6 +911,7 @@ Result<void> Store::Seal(const BlockKey& key, std::span<const std::byte> expecte
   const std::string bid = key.ToBid();
   if (bid.empty()) return Error(UV_EINVAL);
   if (impl_->index.find(bid) != impl_->index.end()) return Error(UV_EEXIST);
+  if (impl_->Blacklisted(bid, NowMs())) return Error(UV_ENOENT);
   const std::string tmp = impl_->TmpPath(bid);
   if (!PathExists(tmp)) return Error(UV_ENOENT);
   // 流式 SHA-256。

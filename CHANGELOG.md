@@ -1,3 +1,15 @@
+## 5.7.8
+
+### PCDN 节点块缓存 NB5（部分）：黑名单 TTL 到期恢复与 flush 连续失败降级
+
+- **黑名单 TTL**：`Seal` 在 TTL 内对黑名单 bid 返回 `UV_ENOENT`（不重新发布）；TTL 到期后可重新发布，
+  `Get` 恢复命中；新增 1 条用例覆盖到期恢复。
+- **flush 失败降级**：批量 UPSERT 失败整批并回 pending；连续失败 3 次置 `Stats::meta_degraded=true` 并停止
+  flush；成功一次清零计数。新增测试注入开关 `UVPP_NODE_CACHE_FAIL_FLUSH`（仅测试用）验证重试与降级。
+- **测试**：`test_block.cc` 增至 43 条，全部通过；ON+SQLite+TLS 1146 项 0 失败；层检查与 include guard 通过。
+- **仍未完成**：`deploy_task.h` / `pcdn_server.h` / `pcdn.h` 调用方改写与对应测试恢复、30 秒事件循环定时 flush、
+  fsync 计数注入断言、片级 `piece_xxh64` 现算接入、崩溃点矩阵剩余注入用例。
+
 ## 5.7.7
 
 ### 每流一个读槽：读取一个 chunk 不再分配（破坏面：无）
