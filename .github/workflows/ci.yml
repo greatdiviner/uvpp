@@ -40,6 +40,23 @@ jobs:
       - name: Fail on macro guards, missing guards, or doubled `#pragma once`
         run: python3 scripts/ci/check_include_guards.py
 
+  node-block-cache:
+    name: pcdn-node-cache-sqlite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja, libuv and SQLite3
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libuv1-dev libsqlite3-dev
+      - name: Configure (node cache ON + SQLite store ON)
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DUVPP_PCDN_NODE_CACHE=ON -DUVPP_PLUGIN_STORE_SQLITE=ON
+          -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=OFF -DUVPP_BUILD_BENCHMARKS=OFF
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Run unit tests
+        run: ctest --test-dir build --output-on-failure
+
   io-path-budget:
     name: io-path-alloc-budget
     runs-on: ubuntu-latest

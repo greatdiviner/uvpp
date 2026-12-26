@@ -1,3 +1,12 @@
+## 5.7.11
+
+### CI：新增 `pcdn-node-cache-sqlite` 作业
+
+- `.github/workflows/ci.yml` 增加 `node-block-cache` 作业：Ubuntu 安装 ninja / libuv1-dev / libsqlite3-dev，
+  以 `-DUVPP_PCDN_NODE_CACHE=ON -DUVPP_PLUGIN_STORE_SQLITE=ON` 配置、构建并运行 `ctest`。
+- 本轮未改动库代码；层检查与 include guard 检查通过。仍未完成：`deploy_task.h` / `pcdn_server.h` / `pcdn.h`
+  调用方改写与对应测试恢复。
+
 ## 5.7.10
 
 ### PCDN 节点块缓存 NB5 增补：片级 XXH64 现算、崩溃点注入用例
