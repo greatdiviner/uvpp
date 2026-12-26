@@ -156,6 +156,11 @@ struct Options {
   int assert_alloc_per_request = -1;
   long tasks = 200000;  // --mode task-cost
   bool latency = true;  // --no-latency: do not read the clock per request
+  // --pipeline N: send N requests before reading any of them. Round-trip tests
+  // measure the latency-bound shape; a real server is usually asked for N at a
+  // time over one connection, and that shape is what tells the library's own
+  // cost apart from the one-per-iteration cost of the event backend.
+  int pipeline = 1;
 };
 
 std::string g_body;  // answered verbatim; sized once, never per request
@@ -275,6 +280,9 @@ Options ParseOptions(int argc, char** argv) {
       options.body = static_cast<std::size_t>(std::atoll(std::string(next()).c_str()));
     } else if (arg == "--no-latency") {
       options.latency = false;
+    } else if (arg == "--pipeline") {
+      options.pipeline = std::atoi(std::string(next()).c_str());
+      if (options.pipeline < 1) options.pipeline = 1;
     } else if (arg == "--tasks") {
       options.tasks = std::atol(std::string(next()).c_str());
     } else if (arg == "--assert-alloc-per-request") {
@@ -357,7 +365,8 @@ Task<void> EchoServerMain(Loop* loop, int port) {
   co_await EchoAcceptLoop(listener);
 }
 
-Task<void> EchoDrive(ClientStats* stats, Endpoint target, int requests, bool latency) {
+Task<void> EchoDrive(ClientStats* stats, Endpoint target, int requests, bool latency,
+                     int pipeline) {
   int error = 0;
   auto tcp = Tcp::Create(Loop::Current(), &error);
   auto stream = tcp ? TcpStream::Create(tcp) : nullptr;
@@ -375,25 +384,39 @@ Task<void> EchoDrive(ClientStats* stats, Endpoint target, int requests, bool lat
     co_return;
   }
   const std::string payload(kEchoPayload, 'e');
-  for (int i = 0; i < requests; ++i) {
+  bool broken = false;
+  for (int i = 0; i < requests && !broken; i += pipeline) {
+    const int batch = std::min(pipeline, requests - i);
     const auto begin = latency ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
-    auto wrote = co_await stream->Write(payload);
-    if (!wrote) {
-      stats->errors += 1;
-      break;
+    for (int k = 0; k < batch; ++k) {
+      auto wrote = co_await stream->Write(payload);
+      if (!wrote) {
+        stats->errors += 1;
+        broken = true;
+        break;
+      }
     }
-    auto echoed = co_await stream->ReadExactly(kEchoPayload);
-    if (!echoed) {
-      stats->errors += 1;
+    for (int k = 0; k < batch && !broken; ++k) {
+      auto echoed = co_await stream->ReadExactly(kEchoPayload);
+      if (!echoed) {
+        stats->errors += 1;
+        broken = true;
+        break;
+      }
+    }
+    if (broken) {
       break;
     }
     if (latency) {
       const auto end = std::chrono::steady_clock::now();
-      stats->latency_ns.push_back(static_cast<std::uint64_t>(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count()));
+      const std::uint64_t span = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count());
+      for (int k = 0; k < batch; ++k) {
+        stats->latency_ns.push_back(span);
+      }
     }
-    stats->finished += 1;
+    stats->finished += static_cast<std::size_t>(batch);
     if (stats->finished >= stats->total) {
       Finish(stats);
       stream->Close();
@@ -576,7 +599,7 @@ int RunClient(Loop* loop, const Options& options, Endpoint target) {
   const bool echo = options.mode == "echo-client";
   for (int i = 0; i < options.conns; ++i) {
     if (echo) {
-      UVPP_GO(loop, EchoDrive(&stats, target, options.requests, options.latency));
+      UVPP_GO(loop, EchoDrive(&stats, target, options.requests, options.latency, options.pipeline));
     } else {
       UVPP_GO(loop, Drive(&stats, target, options.requests, options.latency));
     }

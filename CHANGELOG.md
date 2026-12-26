@@ -1,3 +1,12 @@
+## 5.7.12
+
+### 基准：`--pipeline` 与"天花板"结论的修正（破坏面：无）
+
+- **`benchmarks/io_path.cc` 新增 `--pipeline N`**：一个连接上先发 N 个请求，再读 N 个响应。一次一往返测的是延迟形状，真实服务端更常见的是"一个连接上压着多个请求"的吞吐形状；不给这个开关，测出来的都是前者。
+- **修正上一版"手写 epoll 187k / uvpp 80k / 差 2.3×"的结论**：那个 187k 是 1 KiB 负载、只测一种形状的一次性实现，和 64 B echo 不同框。参考实现重写成 `benchmarks/reference/ref_echo2.c`（约 200 行 C，协议与 bench 一致，客户端同样支持 pipelining）后，同机分核、32 连接 × 2000 请求：pipeline=1 时 uvpp **104k** 对 147k（落后 1.4×）；pipeline=8 / 32 时 uvpp **401k / 529k** 对 280k / 297k（反超 1.4–1.8×）。结论从"库比裸 epoll 慢一倍"改成"差距的大小由负载形状决定"。
+- **找出 pipeline=1 下那 2.6 µs 的来处**：`LD_PRELOAD` 计数显示每请求恰好 **2.02 次** `clock_gettime(CLOCK_MONOTONIC)`（32/128/256 连接都是这个数），来自 libuv `uv_run` 每次迭代里的两处 `uv__update_time`（`src/unix/core.c`，poll 后一次、迭代末尾一次）；这台 VM 无直通 TSC，单价 **1307 ns**，于是每请求 2.6 µs，占总 CPU 34%。用一个只返回递增计数的假时钟做上界实验（不可用于生产），客户端 QPS **76k → 284k**、user CPU 3.61 → 1.85 µs。pipeline=8 时取时被摊薄到 **0.27 次/请求**，这就是吞吐形状下 uvpp 的 user CPU 掉到 0.92 µs 的原因。
+- **uvpp 侧已无可省的取时**：`Op::Arm`/`Op::Complete` 按 `timing_metrics` 门控（默认 `kAuto`，慢时钟主机自动关）。libuv 的那两次在库里，盖不掉；要盖掉只能换事件后端，那不在本库范围内。
+
 ## 5.7.11
 
 ### CI：新增 `pcdn-node-cache-sqlite` 作业

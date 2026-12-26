@@ -15,19 +15,40 @@
 | 每请求 CPU（`getrusage`，进程内取） | 单 loop 服务器的墙钟是队列，CPU 才说明"是不是到顶了" | 不能当门禁，但它是判断"还能不能更快"的唯一指标 |
 | 分配尺寸直方图 + 调用点 | 告诉你"是什么在分配、从哪一行分配" | 诊断用 |
 
-环境：Linux x86_64，2 核，GCC 11.4.0，`-DCMAKE_BUILD_TYPE=Release`（`-O3 -DNDEBUG`），libuv 1.53.0 从源码静态构建，loopback，客户端与服务端同机分核。负载：32 连接 × 2000 请求（64,000 请求），keep-alive。
+环境：Linux x86_64，2 核，GCC 11.4.0，`-DCMAKE_BUILD_TYPE=Release`（`-O3 -DNDEBUG`），libuv 1.53.0 从源码静态构建，loopback，客户端与服务端同机分核。负载：32 连接 × 2000 请求（64,000 请求），keep-alive；默认一次一往返，`--pipeline N` 改成先发 N 个请求再读 N 个响应（见"天花板"一节——形状比实现更能决定数字）。
 
-## 天花板：同一台机器上手写 epoll 是多少
+## 天花板，以及负载形状比"谁快"更重要
 
-不先量天花板，任何"我们很快"都没有意义。`benchmarks/` 之外另有一份 120 行的 C 参考实现（epoll + 非阻塞 + 每连接一次读一次写回，协议与 bench 完全一致：1 KiB 请求、1 KiB echo）。同机同核同负载：
+这一节原来写的是"手写 epoll 187k、uvpp 80k、差 2.3×"。那个 187k 是 1 KiB 负载下的一次性实现，和 64 B echo 不同框；更要紧的是它只测了一种形状，而**形状决定了差距的大小**。
 
-| 实现 | QPS | 客户端 CPU/请求 | 其中 user |
+所以参考实现重写成 `benchmarks/reference/ref_echo2.c`（约 200 行 C，epoll + 非阻塞 + 每连接读满即写回，协议与 bench 一致：64 B echo），客户端也支持 pipelining，两种形状都能跑。同机、分核、32 连接 × 2000 请求：
+
+| 实现 | pipeline=1 | pipeline=8 | pipeline=32 |
 | --- | --- | --- | --- |
-| 手写 epoll（C↔C） | **187k** | 3.7 µs | **0.4 µs** |
-| uvpp（v5.7.1 起点） | 47.6k | 19.6 µs | 12.8 µs |
-| uvpp（现在） | **80k**（关掉 bench 自身取时 91k） | 10.2 µs | 6.2 µs |
+| 手写 epoll（C↔C） | 147k | 280k | 297k |
+| uvpp（5.7.7） | 104k | **401k** | **529k** |
 
-所以这台机器的账是这样的：内核 1 KiB loopback 一次往返本身要 ≈3.3 µs（参考实现的 sys 时间），剩下全是我们自己的用户态开销。uvpp 起点是天花板的 4 倍 CPU，其中 12.8 µs 用户态里几乎没有一行是"干活"。
+客户端 user CPU/请求：
+
+| 实现 | pipeline=1 | pipeline=8 | pipeline=32 |
+| --- | --- | --- | --- |
+| 手写 epoll | 0.90 µs | 0.25 µs | 0.21 µs |
+| uvpp | 3.86 µs | 1.26 µs | 0.92 µs |
+
+pipeline=1（一次一往返）下 uvpp 落后 1.4×；pipeline=8 和 32（真实服务端常见的形状：一个连接上同时压着多个请求）下 uvpp **反超**这份朴素实现 1.4–1.8×。后者不说明 uvpp 强过所有 epoll 程序——`ref_echo2` 的客户端每事件一次 `epoll_ctl(MOD)`、读回调里还 `memmove`，它自己也不快——但它说明一件事：**拿 pipeline=1 的数字去论证"库比裸 epoll 慢一倍"，是把负载形状的账记到了库头上。**
+
+## 每请求 2 次取时：这台机器上最贵的一行不在 uvpp 里
+
+pipeline=1 下 uvpp 的 user CPU 是 3.86 µs，其中 2.6 µs 花在 `clock_gettime` 上。三个测量把这件事钉死了：
+
+1. **次数**：`LD_PRELOAD` 一个只计数的 `clock_gettime` 包装，32 / 128 / 256 连接各跑一遍，`CLOCK_MONOTONIC` 调用数除以请求数分别是 **2.03 / 2.02 / 2.02**——与并发无关，恒定两次。
+2. **来源**：libuv 的 `uv_run` 每次迭代调两次 `uv__update_time`（`uv__io_poll` 之后一次、迭代末尾一次，见 `src/unix/core.c`）。pipeline=1 时客户端每个 loop 迭代正好处理一个请求，于是两次迭代取时就是两次每请求。
+3. **单价与代价**：这台 VM 没有直通 TSC，`clock_gettime(CLOCK_MONOTONIC)` 实测 **1307 ns**（200 万次循环取均值）。2 × 1307 ≈ 2.6 µs，与采样到的比例吻合（`ITIMER_PROF` 里 27.5% 的总 CPU）。
+   把时钟换成一个只返回递增计数的假函数（`LD_PRELOAD`，纯上界实验、不可用于生产），客户端 QPS 从 **76k 跳到 284k**，user CPU 3.61 → 1.85 µs。
+
+pipeline=8 时同一个计数降到 **0.27 次/请求**，pipeline=32 是 0.066——因为一个迭代里处理了多个请求，两次取时被摊薄。这就是为什么 pipeline 一开，uvpp 的 user CPU 会从 3.86 µs 掉到 0.92 µs，而"uvpp 慢"的表象同时消失。
+
+uvpp 这一层能做的只有自己别取时（`Loop::Options::timing_metrics`，默认 `kAuto` 已经在慢时钟主机上关掉了 `Op::Arm`/`Op::Complete` 的读数）。libuv 的那两次是库内部的，盖不掉；要盖掉只能换事件后端（自建 epoll / io_uring），那已经是另一个项目。
 
 ## 数字
 
@@ -160,7 +181,7 @@ write=1002  read=1000  epoll_ctl=4  epoll_pwait=450  sendmsg=0  recvmsg=0  futex
 ## 限制（读数字前必须知道）
 
 - 客户端与服务端同机、同 loopback、无 netem、无公网 CDN：**绝对 QPS 不可跨机比较**，只能同机前后对比。历史审计（`docs/HTTP-WS-TLS-AUDIT-FINAL.md`）里 15,503 QPS vs nginx 9,792 是另一套负载（1 KiB 响应、单进程模型），两者不要混着念。
-- 天花板 187k 是同一台机器上手写 epoll 的实测值，不是"理论上限"；换机器这个数字会变，但**它与 uvpp 的比值**（现在 187k / 108.7k ≈ 1.7×）是可比的。
+- 参考实现（`ref_echo2`）是同一台机器上的实测值，不是"理论上限"；换机器数字会变，但同形状的比值可比。**必须连同 pipeline 一起念**：pipeline=1 时 uvpp 落后 1.4×，pipeline≥8 时反超 1.4–1.8×。
 - 未测：TLS、100k idle 连接、Windows/macOS、多 loop（`LoopPool`）横向扩展。
 - `--assert-alloc-per-request` 只统计客户端侧（服务端在另一个进程），所以它衡量的是"每请求在客户端堆上留下多少垃圾"，不是全链路总量。
 - 慢时钟主机上默认关掉了等待/任务时长度量：这是**有意的取舍**，不是漏了。要指标就 `Loop::Options::timing_metrics = kOn`，代价写在上面的剖面里。
@@ -179,6 +200,15 @@ taskset -c 1 ./build/uvpp_bench_io_path --mode echo-client --port 18100 --conns 
 
 taskset -c 0 ./build/uvpp_bench_io_path --mode server --port 18101 --body 1024 &
 taskset -c 1 ./build/uvpp_bench_io_path --mode client --port 18101 --conns 32 --requests 2000
+
+# 吞吐形状：先发 8 个再读 8 个
+./build/uvpp_bench_io_path --mode echo-client --port 18190 --conns 32 --requests 2000 \
+    --no-latency --pipeline 8
+
+# 同形状的裸 epoll 对照
+gcc -O2 -o ref_echo2 benchmarks/reference/ref_echo2.c
+taskset -c 0 ./ref_echo2 server 18191 &
+taskset -c 1 ./ref_echo2 client 18191 32 2000 8
 
 # 库自身成本（不读客户端时钟）
 taskset -c 1 ./build/uvpp_bench_io_path --mode echo-client --port 18100 --conns 32 --requests 2000 --no-latency
