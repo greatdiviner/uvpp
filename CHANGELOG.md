@@ -30,7 +30,7 @@
 - **槽改由流自己持有**：`detail::ReadSlot : Op`（`data` / `status` / `aborted`，加 `Rearm` / `Fail(rc)` / `Cancel()`）成为 `StreamState` 的成员，`Tcp::ReadSlotPtr()` / `Pipe::ReadSlotPtr()` 把它交出来。回调只捕获**裸指针**（8 字节、平凡可复制，落在 `std::function` 内联缓冲里），`data.assign()` 复用上一条 chunk 留下的 capacity。
 - **生命周期沿用既有假设**：槽挂在 `StreamState` 上——那正是 `OnRead` 每次回调都要解引用的对象，所以不比现状更弱。awaiter 析构时 `Abandon()`（回调在途就静默丢弃），取消时 `Cancel()` 让协程读到 `UV_ECANCELED`，`ReadStart` 被拒时 `Fail(rc)` 让 awaiter 不挂起直接观察错误码。一次流只有一个在途读（`ReadFrom()` 的既有契约），`uv_read_stop` 返回后 libuv 不再回调，因此槽可以被下一条读复用而不会 ABA。
 - **第三方 transport 不受影响**：`StreamReadAwaiter::await_suspend` 用 `if constexpr (requires(Stream* s) { s->ReadSlotPtr(); })` 判别，没有 `ReadSlotPtr()` 的实现（mock、用户自定义 transport）继续走原来的 `shared_ptr` 路径，`CallbackTransport` 概念一字未改。
-- **数字**（同机分核，32 连接 × 2000 请求，三遍中位数）：每请求分配 echo **14.01 → 10.01**、HTTP **42.01 → 38.01**；echo 带延迟测量 **80k → 82.8k QPS**，不读客户端时钟 **91k → 104k QPS**、user CPU **5.10 → 3.87 µs**。HTTP 仍是 56–58k（本刀不影响它的大头：解析与请求级分配）。
+- **数字**（同机分核，32 连接 × 2000 请求，三遍中位数）：每请求分配 echo **14.01 → 10.01**、HTTP **42.01 → 38.01**；echo 带延迟测量 **80k → 84.5k QPS**、p50 **375 → 362 µs**，不读客户端时钟 **91k → 108.7k QPS**、user CPU **5.10 → 3.9 µs**。HTTP **56.6k → 60.0k**（p50 513 → 483 µs）——HTTP 的大头不在读路径上，是本刀碰不到的解析与请求级分配。
 - **顺带修掉基准工具自己的一处读数**：`--no-latency` 下 `EchoDrive` 仍然每请求读一次 `steady_clock`（`end` 无条件取时），此前所有 `--no-latency` 数字都被这约 1.2 µs 拖低；现在该分支整体跳过。
 
 ### 度量不再拖慢热路径：`Loop::Options::timing_metrics`（破坏面：指标值，不改行为）
