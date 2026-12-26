@@ -1,3 +1,22 @@
+## 5.7.4
+
+### PCDN 节点块缓存 NB2（部分）：SQLite `block_meta` / 启动对账 / 增量 UPSERT / 摘要校验与黑名单
+
+- **`meta.db` 单表**：`block_meta(bid PK, block_sha256, last_used_ms, uploaded_bytes, downloaded_bytes)` +
+  `idx_last_used`；`journal_mode=WAL`、`synchronous=NORMAL`、连接级 `busy_timeout`；表损坏/打不开时降级为
+  无热度模式（`Stats::meta_degraded`，`logs/lifecycle.log` 记 `heat_db_unavailable`）。
+- **启动对账**：表有盘无删行；盘有表无插入 NULL 摘要行；两边都有保留 `last_used_ms` 与摘要并装入 `Info`。
+- **批量 flush**：`Touch` 置脏 `last_used_ms`，`Flush()` 与析构同步提交增量 UPSERT（累计列相加、
+  `last_used_ms` 取 MAX、`block_sha256` COALESCE）；失败整批并回 pending。
+- **校验与黑名单**：`Verify(BlockKey)` 流式 SHA-256；不符删文件 + 删行 + `failures++` + 写 `logs/verify.log`
+  （`sha256_mismatch`），连续失败达 `fail_threshold` 进入内存黑名单并在 `fail_ttl_sec` 内返回 `UV_ENOENT`；
+  扫描补行的 NULL 摘要首次 `Verify` 重算回填。
+- **测试**：`test_block.cc` 增至 27 条（NB1 17 + NB2 10）。
+- **验证**：ON+SQLite+TLS 1130 项 0 失败；OFF 1101 项 0 失败；层检查与 include guard 检查通过。
+- **未达成（留给 NB3/NB4）**：`Seal` 发布同步 INSERT 未接线（`PutPiece/Seal/Read/Erase` 仍返回 `UV_ENOTSUP`）；
+  30 秒定时器未接事件循环（当前由显式 `Flush()`/析构触发）；flush 失败重试 3 次降级标志与 TTL 到期恢复未做
+  故障注入用例；`busy_timeout` 是连接级设置，未用外部连接复测。
+
 ## 5.7.3
 
 ### PCDN 节点块缓存 NB1：`BlockKey` / 16 桶目录 / version / 启动扫描与旧布局清理

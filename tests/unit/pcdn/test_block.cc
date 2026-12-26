@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include <sqlite3.h>
+
 #include <uvpp/uvpp.h>
 
 #include "test_framework.h"
@@ -121,6 +123,30 @@ block::Options Options(const std::string& root) {
   block::Options o;
   o.root = root;
   return o;
+}
+
+std::string SqlColumn(const std::string& db_path, const char* sql, int column = 0) {
+  sqlite3* db = nullptr;
+  if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) return {};
+  sqlite3_stmt* stmt = nullptr;
+  std::string out;
+  if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+      const unsigned char* text = sqlite3_column_text(stmt, column);
+      if (text != nullptr) out = reinterpret_cast<const char*>(text);
+    }
+  }
+  if (stmt != nullptr) sqlite3_finalize(stmt);
+  sqlite3_close(db);
+  return out;
+}
+
+bool SqlExec(const std::string& db_path, const char* sql) {
+  sqlite3* db = nullptr;
+  if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) return false;
+  const bool ok = sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+  sqlite3_close(db);
+  return ok;
 }
 
 }  // namespace
@@ -338,5 +364,209 @@ UVPP_TEST(node_block, version_zero_upgrades_by_reset) {
   CHECK_EQ((*store)->size(), static_cast<std::size_t>(0));
   CHECK_EQ(ReadFile(root + "/version"), std::string("1 1\n"));
   CHECK_TRUE(ReadFile(root + "/logs/lifecycle.log").find("layout_reset") != std::string::npos);
+  RemoveAll(root);
+}
+
+
+// ===========================================================================
+// NB2：block_meta / 对账 / 批量 flush / 黑名单 / verify.log（10 条）
+// ===========================================================================
+
+UVPP_TEST(node_block, meta_schema_wal_timeout) {
+  const std::string root = UniqueRoot("meta_schema");
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  const std::string db = root + "/meta.db";
+  CHECK_EQ(SqlColumn(db, "PRAGMA journal_mode;"), std::string("wal"));
+  CHECK_EQ(SqlColumn(db, "SELECT COUNT(*) FROM pragma_table_info('block_meta');"), std::string("5"));
+  const std::string cols =
+      SqlColumn(db, "SELECT group_concat(name, ',') FROM pragma_table_info('block_meta');");
+  CHECK_TRUE(cols.find("bid") != std::string::npos);
+  CHECK_TRUE(cols.find("block_sha256") != std::string::npos);
+  CHECK_TRUE(cols.find("last_used_ms") != std::string::npos);
+  CHECK_TRUE(cols.find("uploaded_bytes") != std::string::npos);
+  CHECK_TRUE(cols.find("downloaded_bytes") != std::string::npos);
+  CHECK_EQ(SqlColumn(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_last_used';"),
+           std::string("1"));
+  CHECK_TRUE(!(*store)->stats().meta_degraded);
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, meta_reconcile_deletes_stale_row) {
+  const std::string root = UniqueRoot("recon_del");
+  {
+    auto store = block::Store::Open(Options(root));
+    CHECK_TRUE(static_cast<bool>(store));
+  }
+  {
+    const std::string sql = "INSERT INTO block_meta VALUES ('" + Bid('a') + "', 'x', 1, 0, 0);";
+    CHECK_TRUE(SqlExec(root + "/meta.db", sql.c_str()));
+  }
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_EQ(SqlColumn(root + "/meta.db", "SELECT COUNT(*) FROM block_meta;"), std::string("0"));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, meta_reconcile_inserts_missing_row_null_sha) {
+  const std::string root = UniqueRoot("recon_ins");
+  {
+    auto store = block::Store::Open(Options(root));
+    CHECK_TRUE(static_cast<bool>(store));
+  }
+  const std::string bid = Bid('a', 3);
+  CHECK_EQ(WriteFile(root + "/blocks/a/" + bid, 8192), 0);
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_EQ(SqlColumn(root + "/meta.db", ("SELECT COUNT(*) FROM block_meta WHERE bid='" + bid + "';").c_str()),
+           std::string("1"));
+  CHECK_EQ(SqlColumn(root + "/meta.db", "SELECT block_sha256 IS NULL FROM block_meta;"), std::string("1"));
+  auto info = (*store)->Get(bid);
+  CHECK_TRUE(static_cast<bool>(info));
+  CHECK_TRUE(info->block_sha256.empty());
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, meta_reconcile_keeps_last_used_and_sha) {
+  const std::string root = UniqueRoot("recon_keep");
+  {
+    auto store = block::Store::Open(Options(root));
+    CHECK_TRUE(static_cast<bool>(store));
+  }
+  const std::string bid = Bid('b', 1);
+  CHECK_EQ(WriteFile(root + "/blocks/b/" + bid, 8192), 0);
+  CHECK_TRUE(SqlExec(root + "/meta.db",
+                     ("INSERT INTO block_meta VALUES ('" + bid +
+                      "', 'abcd', 12345, 7, 9);").c_str()));
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_EQ(SqlColumn(root + "/meta.db", "SELECT last_used_ms FROM block_meta;"), std::string("12345"));
+  CHECK_EQ(SqlColumn(root + "/meta.db", "SELECT uploaded_bytes FROM block_meta;"), std::string("7"));
+  auto info = (*store)->Get(bid);
+  CHECK_TRUE(static_cast<bool>(info));
+  CHECK_EQ(info->block_sha256, std::string("abcd"));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, meta_flush_updates_only_dirty_row) {
+  const std::string root = UniqueRoot("flush_dirty");
+  {
+    auto store = block::Store::Open(Options(root));
+    CHECK_TRUE(static_cast<bool>(store));
+  }
+  const std::string a = Bid('a', 1), b = Bid('b', 2);
+  CHECK_EQ(WriteFile(root + "/blocks/a/" + a, 8192), 0);
+  CHECK_EQ(WriteFile(root + "/blocks/b/" + b, 8192), 0);
+  CHECK_TRUE(SqlExec(root + "/meta.db",
+                     ("INSERT INTO block_meta VALUES ('" + a + "', NULL, 100, 5, 6);").c_str()));
+  CHECK_TRUE(SqlExec(root + "/meta.db",
+                     ("INSERT INTO block_meta VALUES ('" + b + "', NULL, 200, 0, 0);").c_str()));
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  auto key = block::BlockKey::Parse(a);
+  CHECK_TRUE(static_cast<bool>(key));
+  (*store)->Touch(*key);
+  CHECK_TRUE(static_cast<bool>((*store)->Flush()));
+  CHECK_EQ(SqlColumn(root + "/meta.db", ("SELECT last_used_ms > 100 FROM block_meta WHERE bid='" + a + "';").c_str()),
+           std::string("1"));
+  CHECK_EQ(SqlColumn(root + "/meta.db", ("SELECT uploaded_bytes FROM block_meta WHERE bid='" + a + "';").c_str()),
+           std::string("5"));
+  CHECK_EQ(SqlColumn(root + "/meta.db", ("SELECT last_used_ms FROM block_meta WHERE bid='" + b + "';").c_str()),
+           std::string("200"));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, meta_destructor_flushes_pending) {
+  const std::string root = UniqueRoot("flush_dtor");
+  const std::string bid = Bid('c', 0);
+  {
+    auto store = block::Store::Open(Options(root));
+    CHECK_TRUE(static_cast<bool>(store));
+  }
+  CHECK_EQ(WriteFile(root + "/blocks/c/" + bid, 8192), 0);
+  {
+    auto store = block::Store::Open(Options(root));
+    CHECK_TRUE(static_cast<bool>(store));
+    auto key = block::BlockKey::Parse(bid);
+    CHECK_TRUE(static_cast<bool>(key));
+    (*store)->Touch(*key);
+    // 离开作用域触发析构 flush。
+  }
+  CHECK_EQ(SqlColumn(root + "/meta.db",
+                     ("SELECT last_used_ms > 0 FROM block_meta WHERE bid='" + bid + "';").c_str()),
+           std::string("1"));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, verify_mismatch_deletes_logs_and_blacklists) {
+  const std::string root = UniqueRoot("verify_bad");
+  block::Options o = Options(root);
+  o.fail_threshold = 1;
+  o.fail_ttl_sec = 3600;
+  auto store = block::Store::Open(o);
+  CHECK_TRUE(static_cast<bool>(store));
+  const std::string bid = Bid('d', 0);
+  CHECK_EQ(WriteFile(root + "/blocks/d/" + bid, 8192, 'z'), 0);
+  auto reopened = block::Store::Open(o);  // 重新扫描并把文件写入索引
+  CHECK_TRUE(static_cast<bool>(reopened));
+  store = std::move(reopened);
+  CHECK_TRUE(SqlExec(root + "/meta.db",
+                     ("UPDATE block_meta SET block_sha256='" + std::string(64, '0') +
+                      "' WHERE bid='" + bid + "';").c_str()));
+  auto store2 = block::Store::Open(o);
+  CHECK_TRUE(static_cast<bool>(store2));
+  auto key = block::BlockKey::Parse(bid);
+  CHECK_EQ((*store2)->Verify(*key).error(), UV_EIO);
+  CHECK_EQ((*store2)->stats().failures, static_cast<std::uint64_t>(1));
+  CHECK_TRUE(!Exists(root + "/blocks/d/" + bid));
+  CHECK_EQ((*store2)->Get(bid).error(), UV_ENOENT);
+  CHECK_TRUE(ReadFile(root + "/logs/verify.log").find("sha256_mismatch") != std::string::npos);
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, verify_backfills_null_sha_and_flushes) {
+  const std::string root = UniqueRoot("verify_fill");
+  {
+    auto store = block::Store::Open(Options(root));
+    CHECK_TRUE(static_cast<bool>(store));
+  }
+  const std::string bid = Bid('e', 2);
+  CHECK_EQ(WriteFile(root + "/blocks/e/" + bid, 8192, 'q'), 0);
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  auto key = block::BlockKey::Parse(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->Verify(*key)));
+  auto info = (*store)->Get(bid);
+  CHECK_TRUE(static_cast<bool>(info));
+  CHECK_EQ(info->block_sha256.size(), static_cast<std::size_t>(64));
+  CHECK_TRUE(static_cast<bool>((*store)->Flush()));
+  CHECK_EQ(SqlColumn(root + "/meta.db", "SELECT length(block_sha256) FROM block_meta;"), std::string("64"));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, verify_ok_keeps_file_and_clears_failure) {
+  const std::string root = UniqueRoot("verify_ok");
+  {
+    auto store = block::Store::Open(Options(root));
+    CHECK_TRUE(static_cast<bool>(store));
+  }
+  const std::string bid = Bid('f', 0);
+  CHECK_EQ(WriteFile(root + "/blocks/f/" + bid, 8192, 'k'), 0);
+  auto store = block::Store::Open(Options(root));
+  auto key = block::BlockKey::Parse(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->Verify(*key)));
+  CHECK_TRUE(static_cast<bool>((*store)->Verify(*key)));
+  CHECK_EQ((*store)->stats().failures, static_cast<std::uint64_t>(0));
+  CHECK_TRUE(Exists(root + "/blocks/f/" + bid));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, corrupt_meta_db_degrades_without_failing_open) {
+  const std::string root = UniqueRoot("meta_corrupt");
+  CHECK_EQ(MakeDirP(root + "/meta.db"), 0);  // 目录当成 db 文件 → sqlite 打不开
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_TRUE((*store)->stats().meta_degraded);
+  CHECK_TRUE(ReadFile(root + "/logs/lifecycle.log").find("heat_db_unavailable") != std::string::npos);
   RemoveAll(root);
 }

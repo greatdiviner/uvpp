@@ -95,6 +95,7 @@ struct Stats {
   std::uint64_t evicted_bytes = 0;
   std::uint64_t erases = 0;
   std::uint64_t io_errors = 0;
+  bool meta_degraded = false;           ///< meta.db 打开/校验失败，退化为无热度模式
 };
 
 /// 块存储（非线程安全，单线程使用）。
@@ -123,6 +124,10 @@ class UVPP_API Store {
   Result<void> Verify(const BlockKey& key);
   Result<std::vector<std::byte>> Read(const BlockKey& key, Index index) const;
   Result<void> Erase(const BlockKey& key);
+  /// 置脏 `last_used_ms`（命中/重传路径调用；随批量 flush 落库）。
+  void Touch(const BlockKey& key) noexcept;
+  /// 立即提交内存累计的计数批次；失败整批并回并返回错误。
+  Result<void> Flush();
 
  private:
   struct Impl;
