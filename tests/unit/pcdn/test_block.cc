@@ -1035,3 +1035,135 @@ UVPP_TEST(node_block, verify_compares_piece_xxh64_diagnostics) {
   CHECK_EQ((*store)->stats().piece_mismatches, static_cast<std::uint64_t>(1));
   RemoveAll(root);
 }
+
+// ===========================================================================
+// NB5 崩溃点矩阵（任务书 §19）：7 行，每行一条故障注入用例
+// ===========================================================================
+
+// 行 1：`.tmp` 写到一半 —— 启动删 `.tmp`，块重拉。
+UVPP_TEST(node_block, crash_tmp_half_written_is_discarded) {
+  const std::string root = UniqueRoot("crash_tmp_half");
+  { auto s = block::Store::Open(Options(root)); CHECK_TRUE(static_cast<bool>(s)); }
+  const std::string tmp = root + "/blocks/a/" + Bid('a', 5) + ".tmp";
+  CHECK_EQ(WriteFile(tmp, 1024), 0);
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_TRUE(!Exists(tmp));
+  CHECK_TRUE((*store)->stats().partial_discarded >= 1);
+  CHECK_TRUE(!(*store)->Exists(Bid('a', 5)));
+  RemoveAll(root);
+}
+
+// 行 2：`fsync` 前，`.tmp` 完整长度但有洞 —— 启动删 `.tmp`。
+UVPP_TEST(node_block, crash_tmp_with_hole_before_fsync_is_discarded) {
+  const std::string root = UniqueRoot("crash_tmp_hole");
+  { auto s = block::Store::Open(Options(root)); CHECK_TRUE(static_cast<bool>(s)); }
+  const std::string tmp = root + "/blocks/a/" + Bid('a', 6) + ".tmp";
+  uv_fs_t req{};
+  const int fd = uv_fs_open(nullptr, &req, tmp.c_str(), UV_FS_O_CREAT | UV_FS_O_RDWR, 0644, nullptr);
+  uv_fs_req_cleanup(&req);
+  CHECK_TRUE(fd >= 0);
+  uv_fs_t trunc{};
+  const int rc = uv_fs_ftruncate(nullptr, &trunc, fd, 4 * 8192, nullptr);  // 稀疏洞
+  uv_fs_req_cleanup(&trunc);
+  uv_fs_t close{};
+  uv_fs_close(nullptr, &close, fd, nullptr);
+  uv_fs_req_cleanup(&close);
+  CHECK_EQ(rc, 0);
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_TRUE(!Exists(tmp));
+  CHECK_TRUE((*store)->size() == 0);
+  RemoveAll(root);
+}
+
+// 行 3：`fsync` 后、`rename` 前，`.tmp` 完整 —— 启动删 `.tmp`，重拉。
+UVPP_TEST(node_block, crash_complete_tmp_before_rename_is_discarded) {
+  const std::string root = UniqueRoot("crash_tmp_full");
+  const std::string bid = Bid('a', 7);
+  {
+    auto store = block::Store::Open(Options(root));
+    CHECK_TRUE(static_cast<bool>(store));
+    const auto key = KeyFor(bid);
+    CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(1))));
+    CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 1, PieceBytes(2))));
+    // 不 Seal = 只完成 fsync，没进 rename。
+  }
+  CHECK_TRUE(Exists(root + "/blocks/a/" + bid + ".tmp"));
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_TRUE(!Exists(root + "/blocks/a/" + bid + ".tmp"));
+  CHECK_TRUE(!(*store)->Exists(bid));
+  CHECK_TRUE((*store)->stats().partial_discarded >= 1);
+  RemoveAll(root);
+}
+
+// 行 4：`rename` 后、`fsync(dir)` 前（目录项回滚）—— 表有盘无，对账删行。
+UVPP_TEST(node_block, crash_after_rename_without_dir_fsync_drops_row) {
+  const std::string root = UniqueRoot("crash_rename");
+  const std::string bid = Bid('a', 8);
+  MakeSealed(root, 'a', 8);
+  const std::string db = root + "/meta.db";
+  CHECK_EQ(SqlColumn(db, "SELECT COUNT(*) FROM block_meta;"), std::string("1"));
+  // 模拟目录项回滚：文件不在，表里还有行。
+  uv_fs_t req{};
+  CHECK_EQ(uv_fs_unlink(nullptr, &req, (root + "/blocks/a/" + bid).c_str(), nullptr), 0);
+  uv_fs_req_cleanup(&req);
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_TRUE(!(*store)->Exists(bid));
+  CHECK_EQ(SqlColumn(db, "SELECT COUNT(*) FROM block_meta;"), std::string("0"));
+  RemoveAll(root);
+}
+
+// 行 5：`rename` 后、INSERT 前（盘有表无）—— 对账插行，摘要 NULL，首读重算。
+UVPP_TEST(node_block, crash_after_rename_before_insert_backfills_null_sha) {
+  const std::string root = UniqueRoot("crash_insert");
+  const std::string bid = Bid('a', 9);
+  MakeSealed(root, 'a', 9);
+  const std::string db = root + "/meta.db";
+  CHECK_TRUE(SqlExec(db, ("DELETE FROM block_meta WHERE bid='" + bid + "';").c_str()));
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_EQ(SqlColumn(db, "SELECT COUNT(*) FROM block_meta;"), std::string("1"));
+  CHECK_EQ(SqlColumn(db, "SELECT block_sha256 IS NULL FROM block_meta;"), std::string("1"));
+  // 首次校验重算摘要并回填。
+  CHECK_TRUE(static_cast<bool>((*store)->Verify(KeyFor(bid))));
+  CHECK_TRUE(static_cast<bool>((*store)->Flush()));
+  CHECK_EQ(SqlColumn(db, "SELECT block_sha256 IS NULL FROM block_meta;"), std::string("0"));
+  RemoveAll(root);
+}
+
+// 行 6：淘汰 `unlink` 后、删行前 —— 表有盘无，对账删行。
+UVPP_TEST(node_block, crash_after_evict_unlink_before_row_delete_drops_row) {
+  const std::string root = UniqueRoot("crash_evict");
+  MakeSealed(root, 'a', 10);
+  const std::string ghost = Bid('a', 11);
+  const std::string db = root + "/meta.db";
+  CHECK_TRUE(SqlExec(db, ("INSERT INTO block_meta (bid, block_sha256, last_used_ms, "
+                          "uploaded_bytes, downloaded_bytes) VALUES ('" +
+                          ghost + "', NULL, 1, 0, 0);").c_str()));
+  CHECK_EQ(SqlColumn(db, "SELECT COUNT(*) FROM block_meta;"), std::string("2"));
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_EQ(SqlColumn(db, ("SELECT COUNT(*) FROM block_meta WHERE bid='" + ghost + "';").c_str()),
+           std::string("0"));
+  CHECK_EQ((*store)->size(), static_cast<std::size_t>(1));
+  RemoveAll(root);
+}
+
+// 行 7：SQLite 损坏 —— 降级为无热度模式，块仍可读。
+UVPP_TEST(node_block, crash_sqlite_corrupt_degrades_but_serves) {
+  const std::string root = UniqueRoot("crash_corrupt");
+  const std::string bid = Bid('a', 12);
+  MakeSealed(root, 'a', 12);
+  CHECK_EQ(WriteFile(root + "/meta.db", 4096, 'z'), 0);
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_TRUE((*store)->stats().meta_degraded);
+  CHECK_TRUE((*store)->Exists(bid));
+  const auto piece = (*store)->Read(KeyFor(bid), 0);
+  CHECK_TRUE(static_cast<bool>(piece));
+  CHECK_EQ(piece->size(), static_cast<std::size_t>(8192));
+  RemoveAll(root);
+}

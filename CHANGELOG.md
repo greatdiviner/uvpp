@@ -1,3 +1,13 @@
+## 5.8.0
+
+### PCDN 节点块缓存 v1 收口：布局不兼容、清空重建（破坏面：磁盘布局）
+
+- **磁盘布局不兼容，无自动迁移**：目录改为 `<root>/blocks/<bid[0]>/<bid>`（16 桶、`bid = hex(sha256(file_id)) "." block_id`），`version` 文件写 `"1 1"`。启动时若 `version` 缺失或为 `0 *`，清空 `blocks/` 与 `quarantine/` 并在 `logs/lifecycle.log` 写 `layout_reset`——旧 `group` 无法反推 `file_id_sha256`，选择直接重拉而不是维护双布局。
+- **删除旧形态**：`block::State`/`kVerifying`/`quarantine/`/每块 `meta` 文件/`partial` 进度持久化全部移除；元信息只有 `meta.db` 一张 `block_meta` 表（`bid, block_sha256, last_used_ms, uploaded_bytes, downloaded_bytes` + `idx_last_used`）。
+- **崩溃点矩阵 7 行全落地**（任务书 §19 逐行点名）：`.tmp` 半写、`fsync` 前有洞、`fsync` 后未 `rename`、`rename` 后未 `fsync(dir)`、`rename` 后未 `INSERT`、淘汰 `unlink` 后未删行、SQLite 损坏降级——每行一条故障注入用例。
+- **用例数 58 条**（`node_block.*`），覆盖标识/目录/迁移/存储/发布/读写/校验/淘汰/调用方对接/崩溃点；`check_layers.py` 通过（`pcdn` 无新增越界依赖）。
+- 构建：`UVPP_PCDN_NODE_CACHE` 默认 OFF；ON 必须 `UVPP_PLUGIN_STORE_SQLITE=ON`，缺 SQLite3 直接 `FATAL_ERROR`；CI 增 `pcdn-node-cache-sqlite` 作业。
+- 本版仅节点块缓存相关改动，无其它模块破坏面。
 ## 5.7.22
 
 ### 修正：`ResumeCoroutine` 的取时漏了门控，p1 吞吐 +53.8%（破坏面：metrics 关闭时不再记录任务时长）
