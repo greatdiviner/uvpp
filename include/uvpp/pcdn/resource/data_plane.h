@@ -146,7 +146,7 @@ struct UVPP_API PieceData {
   std::uint32_t piece_id = 0;  ///< `0x0201` 全局 piece ID
   std::vector<std::uint8_t> data;  ///< `0x0202`
   std::uint32_t piece_length = 0;  ///< `0x0203`
-  std::optional<Digest> piece_hash;  ///< `0x0204`
+  std::optional<Digest> piece_xxh64;  ///< `0x0204`
 };
 
 struct UVPP_API PieceResponse {

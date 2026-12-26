@@ -740,7 +740,7 @@ UVPP_TEST(node_block, read_accumulates_uploaded_and_dirty_flush) {
   RemoveAll(root);
 }
 
-UVPP_TEST(node_block, no_sidecar_or_piece_hash_column) {
+UVPP_TEST(node_block, no_sidecar_or_piece_xxh64_column) {
   const std::string root = UniqueRoot("no_sidecar");
   auto store = block::Store::Open(Options(root));
   const std::string bid = Bid('c', 4);
@@ -934,7 +934,7 @@ UVPP_TEST(node_block, touch_auto_flushes_after_interval) {
 // ===========================================================================
 
 UVPP_TEST(node_block, piece_xxh64_computed_without_side_files) {
-  const std::string root = UniqueRoot("piece_hash");
+  const std::string root = UniqueRoot("piece_xxh64");
   auto store = block::Store::Open(Options(root));
   const std::string bid = Bid('a', 10);
   const auto key = KeyFor(bid);

@@ -1,3 +1,10 @@
+## 5.8.3
+
+### PCDN：清除旧别名 `piece_hash`，统一为 `piece_xxh64`
+
+- 任务书 §16 命名统一：`PieceData::piece_hash` 改名为 `piece_xxh64`（`0x0204` 的线格式与类型不变），`src/pcdn/resource/data_plane.cc` 编解码与块校验内部变量同步改名；测试中旧名同步替换。
+- `grep -rnE "piece_hash|FileDigest|file_digest|block_hash|BlockHash" include src tests` 归零。
+
 ## 5.8.2
 
 ### 基准：同 client 对比裸 epoll，修正 5.7.22 的 1.85×

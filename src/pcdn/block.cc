@@ -1078,9 +1078,9 @@ Result<void> Store::Verify(const BlockKey& key, std::span<const std::uint64_t> e
     return Error(UV_ENOTSUP);
   }
   std::vector<std::byte> buffer(pcdn::resource::kPieceSize);
-  std::vector<std::uint64_t> piece_hashes;
+  std::vector<std::uint64_t> piece_xxh64s;
   if (!expected_piece_xxh64.empty()) {
-    piece_hashes.reserve((expected_piece_xxh64.size() + 1));
+    piece_xxh64s.reserve((expected_piece_xxh64.size() + 1));
   }
   std::uint64_t length = 0;
   bool read_ok = true;
@@ -1102,7 +1102,7 @@ Result<void> Store::Verify(const BlockKey& key, std::span<const std::uint64_t> e
         read_ok = false;
         break;
       }
-      piece_hashes.push_back(sum.value());
+      piece_xxh64s.push_back(sum.value());
     }
   }
   std::fclose(file);
@@ -1144,18 +1144,18 @@ Result<void> Store::Verify(const BlockKey& key, std::span<const std::uint64_t> e
   // 块级 SHA 一致后再做片级诊断比对：片哈希不是权威（权威是 block_sha256），
   // 所以只记日志 + 计数，不删文件、不进黑名单。
   if (!expected_piece_xxh64.empty()) {
-    if (expected_piece_xxh64.size() != piece_hashes.size()) {
+    if (expected_piece_xxh64.size() != piece_xxh64s.size()) {
       return Error(UV_EINVAL);
     }
-    for (std::size_t i = 0; i < piece_hashes.size(); ++i) {
-      if (piece_hashes[i] == expected_piece_xxh64[i]) continue;
+    for (std::size_t i = 0; i < piece_xxh64s.size(); ++i) {
+      if (piece_xxh64s[i] == expected_piece_xxh64[i]) continue;
       ++impl_->stats.piece_mismatches;
       char expected_hex[17] = {};
       char observed_hex[17] = {};
       std::snprintf(expected_hex, sizeof(expected_hex), "%016llx",
                     static_cast<unsigned long long>(expected_piece_xxh64[i]));
       std::snprintf(observed_hex, sizeof(observed_hex), "%016llx",
-                    static_cast<unsigned long long>(piece_hashes[i]));
+                    static_cast<unsigned long long>(piece_xxh64s[i]));
       const std::string reason = "piece_xxh64_mismatch:" + std::to_string(i);
       impl_->AppendVerifyLog(bid, reason.c_str(), expected_hex, observed_hex, length);
       return Error(UV_EIO);
