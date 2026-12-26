@@ -232,3 +232,69 @@ v3.62 在此基础上补齐**轻量、无依赖的指标聚合框架**：`Metric
    必须单独核算，不能照抄网页缓存经验值。
 6. **磁盘 fsync 与吞吐的取舍**：`Sealed` 之前的落盘策略决定「重启后有多少块要重拉」，
    默认 `kVerifying` 完成才 fsync，metadata 用追加日志而非原地改。
+
+---
+
+## 7. PCDN v1 资源索引缓存与数据面协议任务书加入开发计划（2026-12-26）
+
+来源：《PCDN v1 资源索引缓存与数据面协议及实现任务书》v1.0（<https://feishu.doubao.com/docx/YSQVd0wK2onZrExaKUdcj6MQnNd>）。
+定位：此前 `pcdn` 相关条目（§3.41–3.45）只定义了「块/片缓存、调度、节点服务」的组件边界，**没有定义资源身份、字节布局、索引格式与表决规则**。本任务书补齐这一层，作为 PCDN 资源面的**权威规格**：字段、Tag、类型、字节序、常量以任务书为准，本文件只记录落地批次、与现状的差异裁决和不可协商项。
+
+### 7.1 归属划分
+
+| 内容 | 归属 | 理由 |
+| --- | --- | --- |
+| 消息信封 / TLV / `file_id` / digest / block·piece 布局 / ticket claim | `include/uvpp/pcdn/resource/` | 纯领域模型与编解码，无外部依赖，可被索引服务、节点、客户端三端共享 |
+| 数据面（Block/Piece 请求、重组、校验、断点） | `include/uvpp/pcdn/data/` | 只依赖 uvpp 传输与 `core/hash.h` |
+| 索引服务、资源节点、PostgreSQL 表、Redis 仓库实现 | `services/resource-index/`、`services/pcdn-node/` | 业务服务，**不进 uvpp core**（任务书 §14.5、§19.6 一致） |
+| Redis / PostgreSQL 客户端 | 独立组件（RESP 最小客户端 / libpq 非阻塞） | 同上；不把存储协议混进 `pcdn::` |
+
+### 7.2 与当前仓库的差异与裁决
+
+| 项 | 现状（v5.5.5） | 任务书要求 | 裁决 |
+| --- | --- | --- | --- |
+| 块身份 | `pcdn::piece::Key{Group uint64, Index uint32}`，`Group` 注释为「块内容哈希」 | 权威身份 = `file_digest(32B) + block_id(uint32)` | **权威身份上移到 `pcdn::resource::BlockKey`**；`piece::Cache` 保留为内存缓存组件，`Group` 降级为「调用方给的派生键」，由 `block::Store` 在 meta 中保存完整 `BlockKey` 以便冲突检测。派生键不得用于任何跨节点/跨进程判定 |
+| 片编号 | `piece::Index` 为块内序号 | `piece_id` 为**文件范围全局编号**（`piece_id / 8192` = block_id） | 数据面统一用全局 `piece_id`；进入 `piece::Cache` 时按 `Index = piece_id % 8192` 映射，映射函数只在布局模块里写一次 |
+| 常量 | 未集中定义 | `67108864` / `8192` / `8192 pieces` 永久固定 | 新增 `BlockLayout`/`PieceLayout`，常量单点定义，业务代码禁止手写乘除；加编译期断言 |
+| 资源身份 | `pcdn::resource::Registry` 用 `Slot`/`Kind` 等抽象标识 | `file_id = scheme://host/path`（去 query/fragment/默认端口）→ `SHA256` | 新增 `FileIdBuilder` + `file_digest`；`Registry` 的键改为 `file_digest`，`file_id` 原文只存在于 `ResourceCatalog`（PG/内存），绝不进 Redis |
+| 摘要 | `core/hash.h` 已有 `kSha256`（流式） | `SHA256(file_id)`、`SHA256(block 原始字节)` | 直接复用 `core/hash.h`，不新引密码学库；ws 的 SHA-1 实现不动 |
+| 票据 | `pcdn_server.h` 的 `TicketValidator::Validate(ticket, now)` 只携带 peer/group | ticket 绑定 `file_digest`、block 范围、客户端、节点范围、权限位、nonce、签名 | 扩展 `Ticket` claim 结构（`file_digest` + block range + perms + exp + nonce），`TicketValidator` 接口签名不变，签名仍走 `signaling::TicketSigner`（HMAC-SHA256） |
+| 线格式 | p2p 协商用 `uvnp_v2.proto` 的 proto3 wire（`src/p2p_wire.cc`） | 资源面统一信封 `Magic 0x5550 + Version + Flags + MessageType + RequestId + Status + PayloadLength + TLV` | **两个域并存、不互相复用**：uvnp v2 只管 p2p 协商；资源面（部署/节点列表/数据面/删除）全部走新信封。理由：proto wire 没有消息级 `Status` 与 `RequestId` 语义，混用会出现两套错误模型 |
+| 编解码 | `uvpp::util::codec`（后缀式 `_be`/`_le`，TLV 已有） | 全部复用 `codec`，禁止 `memcpy` 结构体 | 直接复用；`Tag u16 / Length u32` 与现有 `tlv::` 的 `Tag+Len+Value` 一致，只补「未知 Tag 跳过」「重复关键字段 → `UV_EPROTO`」 |
+
+### 7.3 批次划分（T0–T11 → P1–P6）
+
+| 批次 | 覆盖任务 | 交付物 | 依赖 | 完成判据 |
+| --- | --- | --- | --- | --- |
+| **P1** | T0 | `resource_protocol.h`（信封/MessageType/Status）、`resource_codec.h`（TLV 编解码 + 深度与长度上限）、单测 | 无 | 全字段往返；截断/超长/非法 Length/重复关键 Tag 均返回明确错误；fuzz 不崩溃 |
+| **P2** | T1 | `file_id.h`、`layout.h`（Block/Piece）、`uint32` 边界检查、单测 | P1 | 覆盖任务书 §17.1/17.2/17.3 共 29 条用例；`block_count`/`piece_count` 越过 `UINT32_MAX` 拒绝 |
+| **P3** | T2、T3 | `redis_index.h`（二进制 key、TLV value、pipeline、TTL、损坏忽略）、`catalog.h`（`ResourceCatalog` 内存实现 + PG 实现） | P2 | Redis 全库扫描不含 `file_id`/URL 明文；digest 含 `0x00`/冒号可读写；Redis 清空后可由 catalog 重建 |
+| **P4** | T4、T5 | 索引服务查询链路（分页、游标、节点选择、ticket 签发）、部署链路（HEAD/GET 探测、Range 检测、`Content-Encoding` 解码、流式 SHA-256、多节点严格多数表决、争议标记） | P3 | 3 节点一致确认；2:1 确认；平票/票数不足不确认；已确认 hash 冲突不覆盖；忽略 Range 判失败 |
+| **P5** | T6、T7 | 节点数据面（`BlockRequest`/`PieceRequest` 批读、背压、限速）、客户端下载器（乱序重组、去重、缺失补请、block 校验、节点切换、原子落盘） | P2、P4 | 端到端下载后逐 block hash 通过、整文件 SHA-256 与源一致；错误 block 不落最终文件 |
+| **P6** | T8、T9、T10、T11 | 安全加固（mTLS、nonce 防重放、删除命令幂等）、指标与告警、fuzz/ASan/TSan、灰度与索引重建脚本 | P5 | 任务书 §18 十二条全绿；伪造 ticket/上报/删除命令全部拒绝 |
+
+与主线的次序：**信令 MVP（PLAN-SIGNALING）优先**。P1/P2 只依赖 `codec` 与 `hash`，可与信令并行；P4 之后才需要 Redis/PG 环境，放在信令 MVP 打通之后。
+
+### 7.4 不可协商项（写死在实现里）
+
+1. `BLOCK_SIZE = 67108864`、`PIECE_SIZE = 8192`、`PIECES_PER_BLOCK = 8192`，**无协商字段、无配置覆盖**；要改只能开 `v2`。
+2. 所有 offset/length 计算先提升到 `uint64` 再乘，禁止 32 位乘法；`block_id`/`piece_id` 均为 `uint32`，`block_count`/`piece_count` 超界即拒绝建索引（v1 上限约 32 TiB）。
+3. Redis 只出现 `SHA256(file_id)` 的 **32 字节原始二进制**，key 不加 hash tag（同文件多 block 允许分散 slot）；值与 key 中不得出现 `file_id`、完整 URL、query、fragment。
+4. 只有 `confirmed` 且存在 `ready` 副本的 block 可调度；`degraded` 可返回但降权。
+5. 表决胜出需**严格多数**（票数 > 总票数一半），且至少 3 个独立节点；平票/不足 → `disputed`，不调度。
+6. `BlockHash` 必须对**落盘原始字节**计算，不能对 HTTP 压缩数据、chunked 编码或协议封装计算。
+7. 删除命令执行前必须重算本地 hash：等于 `TargetBadHash` 且不等于 `ExpectedBlockHash` 才可隔离/删除；v1 默认隔离不物理删除。
+8. v1 **无发布方签名 Manifest**，多数表决不能证明「所有节点从同一个错误源站拿到同一份错误内容」——该信任边界必须写进运维文档与告警说明。
+9. 主 IO 路径禁止同步阻塞 Redis / PostgreSQL / 磁盘；Redis 客户端最小集（binary bulk、pipeline、AUTH、TLS、MOVED/ASK），不做完整 Cluster 管理协议。
+
+### 7.5 风险
+
+1. **全局 piece_id 与现有块内 `Index` 混用**是最容易埋错的一处：一旦某条链路按块内序号发包、另一条按全局序号写盘，症状是「偶发 hash 失败、重下就好」，最难归因。布局模块必须是唯一换算入口，并有交叉用例。
+2. **`piece::Cache` 的派生键**必须在 `block::Store` 侧保留完整 `BlockKey` 才能检出碰撞；否则两个不同块（不同 `file_digest` 或不同 `block_id`）可能命中同一缓存槽。
+3. **Redis key 用二进制**意味着不能靠 `KEYS *` 肉眼排查，运维工具必须自带 digest 解析，否则排障成本会转嫁到线上。
+4. **多数表决的正确性上限**就是「源站正确」，v1 无法自证；对外表述不能说「内容绝对正确」，只能说「多节点一致且可审计」。
+5. **PostgreSQL 缺席时的内存 catalog** 会丢掉 source URL 与投票历史，只能重新接入；该模式必须显式配置开启，不能是默认值。
+
+### 7.6 不做（与任务书 §19 一致）
+
+动态 block/piece 大小、用 xxHash 替代 SHA-256 作权威摘要、把 `file_id`/URL 写入 Redis、发布方签名 Manifest、把 Redis 当唯一权威、在 uvpp core 里实现 PCDN/Redis/PG 业务、超过 `uint32` piece 范围的文件、仅凭 hash 相同跳过 `file_digest + block_id` 位置校验。
