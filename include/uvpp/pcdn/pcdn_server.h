@@ -10,8 +10,8 @@
 /// 这一层补的是"下载侧之外的另一半"：别人来请求我手上的片时，谁有资格拿、能同时拿几片、
 /// 我愿不愿意给。三条边界：
 ///
-/// 1. **只服务 `kSealed`。** `block::Store::Read` 对半截块返回 `UV_EAGAIN`，这里把它
-///    记成 `not_ready` 而不是 `not_found`——一个是"还没好、等会儿来"，一个是"没有"，重试语义不同。
+/// 1. **只服务已发布块。** `.tmp` 部署中形态对新 `Store` 不可见，按 `not_found` 返回。
+///    旧的半截块 `not_ready` 语义保留计数但当前不会触发——一个是"还没好、等会儿来"，一个是"没有"，重试语义不同。
 /// 2. **票据兑现是一次性的。** 验证器给出 `Ticket{id, peer, group, expires}`；带 `id` 的票据
 ///    兑现一次后进台账，再来就是 `replays`（`UV_EACCES`）。台账有界，超了先扔最老的。
 /// 3. **对端配额在"开始服务"时扣、结束服务时还。** `Begin()` 返回一个 `Lease`（RAII）：析构
@@ -37,6 +37,7 @@
 /// if (!reply) { /* UV_EACCES / UV_EBUSY / UV_EAGAIN / UV_ENOENT / UV_EMFILE */ }
 /// @endcode
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -160,7 +161,7 @@ struct ServerStats {
   std::uint64_t denied_expired = 0;   ///< 票据过期
   std::uint64_t replays = 0;          ///< 一次性票据被重复兑现
   std::uint64_t denied_quota = 0;     ///< 对端配额或全局在途上限
-  std::uint64_t denied_resource = 0;  ///< `resource::Registry` 拒绝
+  std::uint64_t denied_resource = 0;  ///< `::uvpp::resource::Registry` 拒绝
   std::uint64_t not_ready = 0;        ///< 块还在 `kPartial`（`UV_EAGAIN`）
   std::uint64_t not_found = 0;        ///< 块或片不存在（`UV_ENOENT`）
   std::uint64_t too_large = 0;        ///< 单片超过 `max_piece_bytes`
@@ -171,6 +172,8 @@ struct Request {
   std::string peer;
   std::string ticket;
   Group group = 0;
+  /// `hex(sha256(file_id))`，64 位小写 hex；与 `group` 组成 `BlockKey`。
+  std::string file_id_sha256_hex;
   Index index = 0;
   std::uint64_t now_nanos = 0;
   std::int64_t now_unix = 0;
@@ -178,7 +181,7 @@ struct Request {
 
 class Server;
 
-/// 一个在途服务名额。析构即归还：对端配额、全局计数、`resource::Slot`。
+/// 一个在途服务名额。析构即归还：对端配额、全局计数、`::uvpp::resource::Slot`。
 class Lease {
  public:
   Lease() = default;
@@ -199,17 +202,17 @@ class Lease {
   friend class Server;
   Server* server_ = nullptr;
   std::string peer_;
-  Group group_ = 0;
+  block::BlockKey key_{};
   Index index_ = 0;
   std::uint64_t now_nanos_ = 0;
-  resource::Slot slot_;
+  ::uvpp::resource::Slot slot_;
 };
 
 class Server {
  public:
   /// `validator` 在 `require_ticket` 为真时不能为空；`registry` 与 `limits` 可为空（不启用）。
   Server(block::Store& store, TicketValidator* validator = nullptr, ServerOptions options = {},
-         resource::Registry* registry = nullptr, Limits* limits = nullptr);
+         ::uvpp::resource::Registry* registry = nullptr, Limits* limits = nullptr);
 
   const ServerOptions& options() const noexcept { return options_; }
   const ServerStats& stats() const noexcept { return stats_; }
@@ -229,14 +232,14 @@ class Server {
 
  private:
   friend class Lease;
-  void ReleaseLease(const std::string& peer, resource::Slot slot) noexcept;
+  void ReleaseLease(const std::string& peer, ::uvpp::resource::Slot slot) noexcept;
   /// 一次性票据登记；返回 false = 重放。
   bool RecordTicket(const std::string& id, std::int64_t now_unix);
 
   block::Store* store_;
   TicketValidator* validator_;
   ServerOptions options_;
-  resource::Registry* registry_;
+  ::uvpp::resource::Registry* registry_;
   Limits* limits_;
   ServerStats stats_;
 
@@ -301,7 +304,7 @@ inline void Limits::Refund(Route route, std::size_t bytes, std::uint64_t now_nan
 }
 
 inline Server::Server(block::Store& store, TicketValidator* validator, ServerOptions options,
-                      resource::Registry* registry, Limits* limits)
+                      ::uvpp::resource::Registry* registry, Limits* limits)
     : store_(&store),
       validator_(validator),
       options_(options),
@@ -327,6 +330,15 @@ inline bool Server::RecordTicket(const std::string& id, std::int64_t /*now_unix*
 
 inline Result<Lease> Server::Begin(const Request& request) {
   ++stats_.requests;
+
+  block::BlockKey key;
+  if (request.file_id_sha256_hex.size() != block::kBidHexChars) {
+    ++stats_.not_found;
+    return Error(UV_ENOENT);
+  }
+  std::copy(request.file_id_sha256_hex.begin(), request.file_id_sha256_hex.end(),
+            key.file_id_sha256_hex.begin());
+  key.block_id = request.group;
 
   if (options_.require_ticket) {
     if (validator_ == nullptr || request.ticket.empty()) {
@@ -369,10 +381,10 @@ inline Result<Lease> Server::Begin(const Request& request) {
     return Error(UV_EBUSY);
   }
 
-  resource::Slot slot;
+  ::uvpp::resource::Slot slot;
   if (registry_ != nullptr) {
     // 一个在途请求 = 一个正在服务它的协程帧。四类桶是清单定的，不为它单开第五类。
-    Result<resource::Slot> reserved = registry_->Reserve(resource::Kind::kCoroutine, request.peer);
+    Result<::uvpp::resource::Slot> reserved = registry_->Reserve(::uvpp::resource::Kind::kCoroutine, request.peer);
     if (!reserved) {
       ++stats_.denied_resource;
       return Error(reserved.error());
@@ -386,14 +398,14 @@ inline Result<Lease> Server::Begin(const Request& request) {
   Lease lease;
   lease.server_ = this;
   lease.peer_ = request.peer;
-  lease.group_ = request.group;
+  lease.key_ = key;
   lease.index_ = request.index;
   lease.now_nanos_ = request.now_nanos;
   lease.slot_ = std::move(slot);
   return lease;
 }
 
-inline void Server::ReleaseLease(const std::string& peer, resource::Slot /*slot*/) noexcept {
+inline void Server::ReleaseLease(const std::string& peer, ::uvpp::resource::Slot /*slot*/) noexcept {
   // slot 的析构（形参在函数返回时）自己会向 Registry 归还，这里只管计数器。
   const auto it = peer_inflight_.find(peer);
   if (it != peer_inflight_.end()) {
@@ -424,7 +436,7 @@ inline Result<std::vector<std::byte>> Server::Serve(const Request& request) {
 inline Lease::Lease(Lease&& other) noexcept
     : server_(other.server_),
       peer_(std::move(other.peer_)),
-      group_(other.group_),
+      key_(other.key_),
       index_(other.index_),
       now_nanos_(other.now_nanos_),
       slot_(std::move(other.slot_)) {
@@ -436,7 +448,7 @@ inline Lease& Lease::operator=(Lease&& other) noexcept {
     Release();
     server_ = other.server_;
     peer_ = std::move(other.peer_);
-    group_ = other.group_;
+    key_ = other.key_;
     index_ = other.index_;
     now_nanos_ = other.now_nanos_;
     slot_ = std::move(other.slot_);
@@ -453,7 +465,7 @@ inline void Lease::Release() noexcept {
   }
   Server* server = server_;
   server_ = nullptr;
-  resource::Slot slot = std::move(slot_);
+  ::uvpp::resource::Slot slot = std::move(slot_);
   server->ReleaseLease(peer_, std::move(slot));
 }
 
@@ -463,17 +475,13 @@ inline Result<std::vector<std::byte>> Lease::Read() {
   }
   Server& server = *server_;
   // 1) 只服务已封块。判状态用 store 的公开快照，错误分类才准（not_ready vs not_found）。
-  Result<block::Info> info = server.store_->Get(group_);
+  Result<block::Info> info = server.store_->Get(key_.ToBid());
   if (!info) {
     ++server.stats_.not_found;
     return Error(UV_ENOENT);
   }
-  if (info.value().state != block::State::kSealed) {
-    ++server.stats_.not_ready;
-    return Error(UV_EAGAIN);
-  }
   // 2) 读片。非已封/不存在的片在这里也会再被 store 挡一次（双保险）。
-  Result<std::vector<std::byte>> data = server.store_->Read(group_, index_);
+  Result<std::vector<std::byte>> data = server.store_->Read(key_, index_);
   if (!data) {
     if (data.error() == UV_EAGAIN) {
       ++server.stats_.not_ready;

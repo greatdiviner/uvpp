@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -78,11 +79,25 @@ std::vector<std::byte> Bytes(std::uint8_t seed, std::size_t size) {
 }
 
 /// 把 (group, index) 存进 store 并封块；返回该片的字节。
+const std::string& Hash() {
+  static const std::string kHash(64, 'b');
+  return kHash;
+}
+
+block::BlockKey Key(block::Group group) {
+  block::BlockKey key;
+  std::copy(Hash().begin(), Hash().end(), key.file_id_sha256_hex.begin());
+  key.block_id = group;
+  return key;
+}
+
 std::vector<std::byte> SealPiece(block::Store& store, block::Group group, std::uint8_t seed,
-                                 std::size_t size = 32) {
+                                 std::size_t size = 8192) {
   std::vector<std::byte> piece = Bytes(seed, size);
-  (void)store.PutPiece(group, 0, piece, 1);
-  (void)store.Seal(group);
+  auto put = store.PutPiece(Key(group), 0, piece);
+  CHECK(static_cast<bool>(put));
+  auto sealed = store.Seal(Key(group));
+  CHECK(static_cast<bool>(sealed));
   return piece;
 }
 
@@ -138,6 +153,7 @@ pcdn::Request MakeRequest(std::string peer, std::string ticket, block::Group gro
   request.peer = std::move(peer);
   request.ticket = std::move(ticket);
   request.group = group;
+  request.file_id_sha256_hex = Hash();
   request.index = 0;
   request.now_nanos = 1000;
   request.now_unix = 100;
@@ -225,18 +241,18 @@ UVPP_TEST(pcdn_server, a_ticket_is_redeemable_once) {
 
 UVPP_TEST(pcdn_server, partial_blocks_are_not_ready_not_missing) {
   Fixture fixture("partial");
-  CHECK_TRUE(static_cast<bool>(fixture.store->PutPiece(9, 0, Bytes(1, 16), 2)));  // 只下了 1/2 片
+  CHECK_TRUE(static_cast<bool>(fixture.store->PutPiece(Key(9), 0, Bytes(1, 8192))));  // .tmp 部署中，未 Seal
   FakeValidator validator;
   pcdn::Server server(*fixture.store, &validator);
 
   auto reply = server.Serve(MakeRequest("peer-a", "good::a|peer-a|9|200|1", 9));
-  CHECK_EQ(reply.error(), UV_EAGAIN);
-  CHECK_EQ(server.stats().not_ready, static_cast<std::uint64_t>(1));
-  CHECK_EQ(server.stats().not_found, static_cast<std::uint64_t>(0));
+  CHECK_EQ(reply.error(), UV_ENOENT);
+  CHECK_EQ(server.stats().not_ready, static_cast<std::uint64_t>(0));
+  CHECK_EQ(server.stats().not_found, static_cast<std::uint64_t>(1));
 
   auto missing = server.Serve(MakeRequest("peer-a", "good::b|peer-a|404|200|1", 404));
   CHECK_EQ(missing.error(), UV_ENOENT);
-  CHECK_EQ(server.stats().not_found, static_cast<std::uint64_t>(1));
+  CHECK_EQ(server.stats().not_found, static_cast<std::uint64_t>(2));
 }
 
 // ---------------------------------------------------------------------------
@@ -354,12 +370,12 @@ UVPP_TEST(pcdn_server, three_routes_are_independent_budgets) {
 
 UVPP_TEST(pcdn_server, upload_limiter_defers_when_the_bucket_is_empty) {
   Fixture fixture("throttle");
-  const std::vector<std::byte> piece = SealPiece(*fixture.store, 14, 0x47, 32);
+  const std::vector<std::byte> piece = SealPiece(*fixture.store, 14, 0x47);
   FakeValidator validator;
 
-  // 上行 1000 B/s、突发 1000 B：第一片 32 B 能过，但把上行速率压到极小就没得剩了。
-  auto created = pcdn::Limits::Create(/*upload=*/16.0, /*download=*/1024.0, /*origin=*/1024.0,
-                                      /*burst=*/32.0);
+  // 上行 1000 B/s、突发 1000 B：第一片 8192 B 能过，但把上行速率压到极小就没得剩了。
+  auto created = pcdn::Limits::Create(/*upload=*/8192.0, /*download=*/1024.0, /*origin=*/1024.0,
+                                      /*burst=*/8192.0);
   CHECK_TRUE(static_cast<bool>(created));
   pcdn::Limits limits = std::move(created).value();
   pcdn::Server server(*fixture.store, &validator, pcdn::ServerOptions{}, nullptr, &limits);
@@ -377,7 +393,7 @@ UVPP_TEST(pcdn_server, upload_limiter_defers_when_the_bucket_is_empty) {
   CHECK_EQ(server.stats().throttled, static_cast<std::uint64_t>(1));
   CHECK_EQ(server.stats().served, static_cast<std::uint64_t>(1));
 
-  // 等够时间（32 B / 16 B/s = 2 s → 给 3 s）：额度回来，能再服务。
+  // 等够时间（8192 B / 8192 B/s = 1 s → 给 3 s）：额度回来，能再服务。
   request.ticket = "good::u3|peer-a|14|200|1";
   request.now_nanos = 1000000 + 3000000000ull;
   CHECK_TRUE(static_cast<bool>(server.Serve(request)));

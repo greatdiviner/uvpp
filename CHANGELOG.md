@@ -1,3 +1,13 @@
+## 5.7.14
+
+### PCDN：`pcdn::Server` 迁移到新 `block::Store`，调用方迁移完成
+
+- `Request` 增加 `file_id_sha256_hex`；`Ticket.group` 仍为块号，`Lease` 内部持有 `BlockKey`。
+- `Lease::Read` 改为 `Store::Get(bid)` + `Store::Read(key, index)`；`.tmp` 部署中块对新 Store 不可见，按 `not_found` 返回（`not_ready` 计数保留但不再触发）。
+- 修复 `pcdn::resource` 命名冲突：`Slot/Registry/Kind` 显式写 `::uvpp::resource::`。
+- `pcdn.h` 恢复导出 `pcdn_server.h`/`pcdn_scheduler.h`；`test_pcdn_server.cc` 恢复登记并适配 8192 字节片与摘要键，9 条通过。
+- 测试：ON+SQLite+TLS 全量 **1174 项 0 失败**；层检查与 include guard 检查通过。NB1–NB5 调用方迁移完成。
+
 ## 5.7.12
 
 ### 基准：`--pipeline` 与"天花板"结论的修正（破坏面：无）

@@ -1266,7 +1266,8 @@ if(UVPP_BUILD_TESTS)
   endif()
   if(UVPP_PCDN_NODE_CACHE)
     target_sources(uvpp_tests PRIVATE tests/unit/pcdn/test_block.cc
-        tests/unit/pcdn/test_deploy_task.cc)
+        tests/unit/pcdn/test_deploy_task.cc
+        tests/unit/pcdn/test_pcdn_server.cc)
   endif()
   # Connection/Dial 用例链接 store::redis 的非内联符号（协议层 R2 用例是
   # header-only，仍在基础清单里，OFF 构型也跑）。
