@@ -249,6 +249,10 @@ class UVPP_API RequestContext {
   bool MaybeCompress(Response& head, std::string_view body, std::string* out_body) const;
   /// Adds `Keep-Alive` / forces `Connection: close` on the last allowed request.
   void ApplyKeepAlivePolicy(Response* head) const;
+  /// The `Keep-Alive:` value this response should carry, or empty when it should
+  /// carry none. Computed without touching the head, so the buffered response path
+  /// can serialize the caller's head directly.
+  std::string KeepAliveValue(const Response& head) const;
 
   bool head_request_ = false;
   bool responded_ = false;

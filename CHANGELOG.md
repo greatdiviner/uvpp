@@ -1,3 +1,16 @@
+## 5.8.6
+
+### HTTP：响应头序列化零拷贝，每请求 CPU 10.77 → 9.79 µs（对 nginx 从 91% 到 97%）
+
+- `Response` 在写一条响应时被深拷贝三次：`RequestContext::Respond` 的 `Response out = head`、`Connection::WriteResponse` 的 `Response head = response`、`Connection::PrepareResponseHead` 的 `Response head = response`。每次拷贝都重新分配一个 header 容器，并按字段数每个字段再分配两个字符串。1 KB 静态响应的 bench 上，这条链是服务端每请求 **10,772 ns** 用户态 CPU、而同机 nginx 只要 **9,298 ns** 的主要原因。
+- 改成**完全不拷贝**：新增 `ResponseHeadPlan`（承载要追加的行：`Content-Length` / `Transfer-Encoding: chunked` / `Connection` / `Server` / `Keep-Alive`）与 `SerializeResponseHeadInto`（直接从调用方的 head 序列化，写进 per-connection 复用的 `Impl::head_buf`）；`PlanResponseHead` 只读地算出 plan 并设置写模式。三处拷贝全部删除。
+- `RequestContext::Respond` 的 `Server` / `Keep-Alive` 改走新的 `ResponseExtras` 重载 `WriteResponse(response, body, extras, token)`，不再为了插两行而拷一整份头；`ApplyKeepAlivePolicy` 的取值部分抽成 `KeepAliveValue()`（纯计算，不碰头）。HEAD 分支保留原有的可变换路径。
+- `ReadLine` 改用 `assign` 复用行缓冲，不再每行构造一个临时 `std::string`。
+- 实测（同机同 client、conns=32、1 KB 响应、四轮交替取中位）：uvpp **74,963 QPS / 9,792 ns 每请求 / util 73%**，nginx **77,171 QPS / 9,266 ns / util 72%** —— 从改造前的 **91.1%**（67,418 vs 73,994）提到 **97.1%**，每请求 CPU 差距从 +16.3% 收窄到 +5.7%。
+- 单连接（纯延迟）uvpp 已经超过 nginx：**25,193 QPS / p50 36.7 µs / p99 67.1 µs**，nginx **20,058 / 39.1 µs / 107.1 µs**。
+- 剩余约 5.7% 集中在协程抽象本身（每请求 8–10 个协程帧的创建与恢复），不在 syscall（两边都是 1 read + 1 writev），也不在大块内存分配。
+- 测试：1021 项 / 35 失败，失败仍全在 PCDN 资源面；HTTP/Web 单项全绿。
+
 ## 5.8.5
 
 ### PCDN：`piece_xxh64` 回到 8 字节 XXH64（线格式变更，破坏面：`0x0204`）

@@ -146,6 +146,36 @@ struct Response {
   Headers headers;
 };
 
+/// Internal to the layer: what the serializer has to add on top of the caller's
+/// head. `Connection` frames a response by *reading* the caller's `Response` and
+/// appending the lines this plan lists, instead of copying the response into a
+/// mutable scratch first. That copy used to happen three times per request
+/// (`RequestContext::Respond` -> `WriteResponse` -> `PrepareResponseHead`), one
+/// vector plus two strings per field each time, and measured 1.5 us of user CPU
+/// per request more than nginx on an identical client.
+struct ResponseHeadPlan {
+  int minor_version = 1;
+  bool add_content_length = false;
+  std::uint64_t content_length = 0;
+  bool add_chunked = false;
+  bool add_connection_close = false;
+  bool add_connection_keep_alive = false;
+  /// `Server:` and `Keep-Alive:` values the server layer wants appended. They live
+  /// here so `RequestContext::Respond` never has to copy the head to insert them.
+  std::string_view extra_server;
+  std::string_view extra_keep_alive;
+};
+
+/// Lines that come from server options rather than from the response itself.
+struct ResponseExtras {
+  std::string_view server_header;
+  std::string_view keep_alive;
+  /// Set when this is the last request the server will serve on the connection
+  /// (`max_requests_per_connection` reached): the head gains `Connection: close`
+  /// unless it already named a connection token.
+  bool close_connection = false;
+};
+
 /// One endpoint of one HTTP/1.1 connection.
 class UVPP_API Connection {
  public:
@@ -212,6 +242,12 @@ class UVPP_API Connection {
   Task<Result<void>> WriteResponse(const Response& response, std::string_view body,
                                    CancelToken token = {});
 
+  /// Same, plus the `Server` / `Keep-Alive` lines the server layer adds from its
+  /// options. Provided as a separate overload so the common path stays free of
+  /// bookkeeping, and so the server never copies the head just to append a field.
+  Task<Result<void>> WriteResponse(const Response& response, std::string_view body,
+                                   const ResponseExtras& extras, CancelToken token = {});
+
   /// `HTTP/1.1 100 Continue\r\n\r\n`, for a server that inspects the head first.
   Task<Result<void>> WriteContinue(CancelToken token = {});
 
@@ -240,6 +276,13 @@ class UVPP_API Connection {
 
  private:
   Connection();
+
+  /// Frames `response` without copying it: fills `plan`, sets the write mode, and
+  /// leaves the caller's head untouched. `body_size` is the length `WriteResponse`
+  /// is about to write, or `nullopt` when the body is streamed. `extras` carries
+  /// the option-derived lines, or `nullptr` when there are none.
+  Result<void> PlanResponseHead(const Response& response, std::optional<std::size_t> body_size,
+                                const ResponseExtras* extras, ResponseHeadPlan* plan);
 
   struct Impl;
   std::unique_ptr<Impl> impl_;

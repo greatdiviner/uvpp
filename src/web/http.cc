@@ -285,6 +285,9 @@ struct Connection::Impl {
   std::shared_ptr<Stream> stream;
   Limits limits;
   std::string buffer;
+  /// Serialization target for the response head, reused across responses so that
+  /// writing a head costs no allocation once the connection has warmed up.
+  std::string head_buf;
   Body body = Body::kNone;
   std::uint64_t remaining = 0;        // kLength
   std::uint64_t chunk_remaining = 0;  // kChunked
@@ -317,7 +320,10 @@ struct Connection::Impl {
       if (newline != std::string::npos) {
         std::string_view text(buffer.data(), newline);
         if (!text.empty() && text.back() == '\r') text.remove_suffix(1);
-        *line = std::string(text);
+        // `assign` reuses the string's existing buffer instead of building a
+        // temporary and moving it in: no constructor churn per line, and no growth
+        // once the first line has sized it.
+        line->assign(text.data(), text.size());
         *spent += newline + 1;
         if (*spent > budget) co_return Error(UV_EMSGSIZE);
         buffer.erase(0, newline + 1);
@@ -681,6 +687,74 @@ std::string SerializeResponseHead(const Response& response) {
   return out;
 }
 
+/// Decimal into `out` without allocating (`std::to_string` returns a fresh
+/// string, and on the response path that allocation is per request).
+void AppendDecimal(std::string& out, std::uint64_t value) {
+  char buffer[20];
+  int index = 20;
+  do {
+    buffer[--index] = static_cast<char>('0' + (value % 10));
+    value /= 10;
+  } while (value != 0);
+  out.append(buffer + index, static_cast<std::size_t>(20 - index));
+}
+
+/// Serializes `response` with `plan` applied, appending the lines the plan lists
+/// after the caller's own headers. `out` keeps its capacity across calls, so a
+/// steady-state server allocates nothing for the head at all.
+void SerializeResponseHeadInto(const Response& response, const ResponseHeadPlan& plan,
+                               std::string& out) {
+  out.clear();
+  // A four-line head fits comfortably in 128; a caller with a long header block
+  // pays one growth instead of every response reserving too much.
+  if (out.capacity() < 128) out.reserve(128);
+  out += "HTTP/1.";
+  out += plan.minor_version >= 1 ? '1' : '0';
+  out += ' ';
+  AppendDecimal(out, static_cast<std::uint64_t>(response.status));
+  if (response.reason.empty()) {
+    const std::string_view text = StatusText(response.status);
+    if (!text.empty()) {
+      out += ' ';
+      out += text;
+    }
+  } else {
+    out += ' ';
+    out += response.reason;
+  }
+  out += "\r\n";
+  for (const Header& header : response.headers.entries()) {
+    out += header.name;
+    out += ": ";
+    out += header.value;
+    out += "\r\n";
+  }
+  if (plan.add_content_length) {
+    out += "Content-Length: ";
+    AppendDecimal(out, plan.content_length);
+    out += "\r\n";
+  }
+  if (plan.add_chunked) {
+    out += "Transfer-Encoding: chunked\r\n";
+  }
+  if (plan.add_connection_close) {
+    out += "Connection: close\r\n";
+  } else if (plan.add_connection_keep_alive) {
+    out += "Connection: keep-alive\r\n";
+  }
+  if (!plan.extra_server.empty()) {
+    out += "Server: ";
+    out += plan.extra_server;
+    out += "\r\n";
+  }
+  if (!plan.extra_keep_alive.empty()) {
+    out += "Keep-Alive: ";
+    out += plan.extra_keep_alive;
+    out += "\r\n";
+  }
+  out += "\r\n";
+}
+
 int ValidateHead(const Headers& headers) {
   for (const Header& header : headers.entries()) {
     if (!IsToken(header.name)) return UV_EINVAL;
@@ -871,67 +945,100 @@ Task<Result<void>> Connection::WriteRequestHeadWithLength(
   co_return Result<void>();
 }
 
-Result<void> Connection::PrepareResponseHead(const Response& response, std::string* out) {
-  {
-    const int rc = ValidateHead(response.headers);
-    if (rc != 0) return Error(rc);
-  }
+Result<void> Connection::PlanResponseHead(const Response& response,
+                                          std::optional<std::size_t> body_size,
+                                          const ResponseExtras* extras,
+                                          ResponseHeadPlan* plan) {
+  const int rc = ValidateHead(response.headers);
+  if (rc != 0) return Error(rc);
 
-  Response head = response;
-  if (impl_->request_minor_version == 0) head.minor_version = 0;
+  plan->minor_version = impl_->request_minor_version == 0 ? 0 : response.minor_version;
   const bool allows_body = StatusAllowsBody(response.status);
-  const bool has_transfer = head.headers.Has("Transfer-Encoding");
-  const bool has_length = head.headers.Has("Content-Length");
+  const bool has_transfer = response.headers.Has("Transfer-Encoding");
+  const bool has_length = response.headers.Has("Content-Length");
+  const bool chunked_token =
+      has_transfer && ContainsToken(*response.headers.Get("Transfer-Encoding"), "chunked");
 
-  if (allows_body && !has_transfer && !has_length) {
-    if (head.minor_version >= 1) {
-      // Streaming without a known length: chunked is the only framing that keeps
-      // the connection reusable.
-      head.headers.Set("Transfer-Encoding", "chunked");
-    } else {
-      // HTTP/1.0 has no chunked: the body ends when the connection does.
-      head.headers.Set("Connection", "close");
-      head.minor_version = 0;
-    }
+  // `WriteResponse` hands us the body it is about to write, so the length is framed
+  // here instead of being inserted into a copied head.
+  if (allows_body && body_size.has_value() && !has_transfer && !has_length) {
+    plan->add_content_length = true;
+    plan->content_length = *body_size;
   }
+  const bool framed_length = has_length || plan->add_content_length;
 
   impl_->written = 0;
   impl_->write_remaining = 0;
   if (!allows_body) {
     impl_->write = Impl::Write::kNone;
-  } else if (head.headers.Has("Transfer-Encoding") &&
-             ContainsToken(*head.headers.Get("Transfer-Encoding"), "chunked")) {
+  } else if (chunked_token) {
     impl_->write = Impl::Write::kChunked;
-  } else if (head.headers.Has("Content-Length")) {
+  } else if (framed_length) {
     std::uint64_t value = 0;
-    const int rc = ParseLength(*head.headers.Get("Content-Length"), &value);
-    if (rc != 0) return Error(rc);
+    if (has_length) {
+      const int prc = ParseLength(*response.headers.Get("Content-Length"), &value);
+      if (prc != 0) return Error(prc);
+    } else {
+      value = *body_size;
+    }
     impl_->write = Impl::Write::kLength;
     impl_->write_remaining = value;
+  } else if (!has_transfer && plan->minor_version >= 1) {
+    // Streaming without a known length: chunked is the only framing that keeps
+    // the connection reusable.
+    impl_->write = Impl::Write::kChunked;
+    plan->add_chunked = true;
   } else {
+    // HTTP/1.0 has no chunked, or the head names a transfer coding we do not
+    // frame: the body ends when the connection does.
     impl_->write = Impl::Write::kClose;
   }
 
-  const std::string* response_connection = head.headers.Get("Connection");
+  const std::string* response_connection = response.headers.Get("Connection");
   const bool response_close =
       response_connection != nullptr && ContainsToken(*response_connection, "close");
   const bool close_conn = !impl_->request_keep_alive || response_close ||
-                          head.status >= 400 || impl_->write == Impl::Write::kClose;
+                          response.status >= 400 || impl_->write == Impl::Write::kClose;
   if (close_conn) {
-    head.headers.Set("Connection", "close");
-  } else if (head.minor_version == 0 && !head.headers.Has("Connection")) {
-    head.headers.Set("Connection", "keep-alive");
+    if (!response_close) plan->add_connection_close = true;
+  } else if (plan->minor_version == 0 && response_connection == nullptr) {
+    plan->add_connection_keep_alive = true;
   }
 
-  impl_->ApplyKeepAlive(head.headers, head.minor_version, true);
+  // `ApplyKeepAlive` over the head as it will appear on the wire: the plan adds
+  // exactly the tokens that function would have inserted.
+  const bool wire_close = response_close || plan->add_connection_close;
+  const bool wire_keep =
+      (response_connection != nullptr && ContainsToken(*response_connection, "keep-alive")) ||
+      plan->add_connection_keep_alive;
+  bool reusable = plan->minor_version == 0 ? (wire_keep && !wire_close) : !wire_close;
+  if (impl_->write == Impl::Write::kClose) reusable = false;
+  if (impl_->drain_poisoned) reusable = false;
+  impl_->keep_alive = reusable;
 
-  *out = SerializeResponseHead(head);
-  impl_->last_status = head.status;
+  if (extras != nullptr) {
+    if (!extras->server_header.empty() && !response.headers.Has("Server")) {
+      plan->extra_server = extras->server_header;
+    }
+    if (!extras->keep_alive.empty() && !response.headers.Has("Keep-Alive")) {
+      plan->extra_keep_alive = extras->keep_alive;
+    }
+  }
+
+  impl_->last_status = response.status;
+  return Result<void>();
+}
+
+Result<void> Connection::PrepareResponseHead(const Response& response, std::string* out) {
+  ResponseHeadPlan plan;
+  const Result<void> planned = PlanResponseHead(response, std::nullopt, nullptr, &plan);
+  if (!planned) return Error(planned.error());
+  SerializeResponseHeadInto(response, plan, *out);
   return Result<void>();
 }
 
 Task<Result<void>> Connection::WriteResponseHead(const Response& response, CancelToken token) {
-  std::string bytes;
+  std::string& bytes = impl_->head_buf;
   UVPP_TRY_VOID(PrepareResponseHead(response, &bytes));
   UVPP_TRY_VOID(co_await impl_->stream->Write(bytes, token));
   ++impl_->responses_written;
@@ -1013,37 +1120,39 @@ Task<Result<void>> Connection::WriteRequest(const Request& request, std::string_
 
 Task<Result<void>> Connection::WriteResponse(const Response& response, std::string_view body,
                                              CancelToken token) {
-  Response head = response;
-  const bool chunked = head.headers.Has("Transfer-Encoding");
-  if (!chunked && !head.headers.Has("Content-Length") && StatusAllowsBody(head.status)) {
-    head.headers.Set("Content-Length", std::to_string(body.size()));
-  }
-  // Buffered case: head and body are both known, so they leave as one segment.
-  // Writing them separately doubles the packet count and used to add 40 ms of
-  // Nagle + delayed-ACK latency to every small response.
-  if (!body.empty()) {
-    std::string bytes;
-    UVPP_TRY_VOID(PrepareResponseHead(head, &bytes));
-    if (impl_->write == Impl::Write::kLength) {
-      const std::string_view parts[2] = {bytes, body};
-      auto wrote =
-          co_await impl_->stream->WriteV(std::span<const std::string_view>(parts, 2), token);
-      if (!wrote) co_return Error(wrote.error());
-      impl_->written += body.size();
-      impl_->body_bytes_written += body.size();
-      ++impl_->responses_written;
-      if (impl_->observer) impl_->observer(impl_->last_status);
-      co_return co_await EndBody(token);
-    }
-    UVPP_TRY_VOID(co_await impl_->stream->Write(bytes, token));
+  co_return co_await WriteResponse(response, body, ResponseExtras{}, std::move(token));
+}
+
+Task<Result<void>> Connection::WriteResponse(const Response& response, std::string_view body,
+                                             const ResponseExtras& extras, CancelToken token) {
+  ResponseHeadPlan plan;
+  UVPP_TRY_VOID(PlanResponseHead(response, body.size(), &extras, &plan));
+  std::string& bytes = impl_->head_buf;
+  SerializeResponseHeadInto(response, plan, bytes);
+
+  if (impl_->write == Impl::Write::kLength) {
+    // Buffered case: head and body are both known, so they leave as one segment.
+    // Writing them separately doubles the packet count and used to add 40 ms of
+    // Nagle + delayed-ACK latency to every small response.
+    const std::string_view parts[2] = {bytes, body};
+    const std::size_t count = body.empty() ? std::size_t{1} : std::size_t{2};
+    auto wrote =
+        co_await impl_->stream->WriteV(std::span<const std::string_view>(parts, count), token);
+    if (!wrote) co_return Error(wrote.error());
+    impl_->written += body.size();
+    impl_->body_bytes_written += body.size();
     ++impl_->responses_written;
     if (impl_->observer) impl_->observer(impl_->last_status);
-    UVPP_TRY_VOID(co_await WriteBody(body, token));
     co_return co_await EndBody(token);
   }
-  UVPP_TRY_VOID(co_await WriteResponseHead(head, token));
-  UVPP_TRY_VOID(co_await EndBody(token));
-  co_return Result<void>();
+
+  UVPP_TRY_VOID(co_await impl_->stream->Write(bytes, token));
+  ++impl_->responses_written;
+  if (impl_->observer) impl_->observer(impl_->last_status);
+  if (!body.empty()) {
+    UVPP_TRY_VOID(co_await WriteBody(body, token));
+  }
+  co_return co_await EndBody(token);
 }
 
 Task<Result<void>> Connection::WriteContinue(CancelToken token) {

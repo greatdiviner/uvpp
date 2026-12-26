@@ -246,40 +246,77 @@ void RequestContext::ApplyKeepAlivePolicy(Response* head) const {
   head->headers.Set("Keep-Alive", value);
 }
 
+std::string RequestContext::KeepAliveValue(const Response& head) const {
+  if (options_ == nullptr) return {};
+  if (!options_->advertise_keep_alive || options_->idle_timeout.count() <= 0) return {};
+  if (head.status >= 400 || head.headers.Has("Keep-Alive") || head.headers.Has("Connection")) {
+    return {};
+  }
+  if (request_ != nullptr) {
+    const std::string* connection = request_->headers.Get("Connection");
+    if (connection != nullptr && ContainsToken(*connection, "close")) return {};
+  }
+  long long seconds = (options_->idle_timeout.count() + 999) / 1000;
+  if (seconds < 1) seconds = 1;
+  std::string value = "timeout=" + std::to_string(seconds);
+  if (options_->max_requests_per_connection > 0) {
+    value += ", max=" + std::to_string(options_->max_requests_per_connection);
+  }
+  return value;
+}
+
 Task<Result<void>> RequestContext::Respond(const Response& head, std::string_view body,
                                            CancelToken token) {
   if (responded_ || connection_ == nullptr) co_return Error(UV_EALREADY);
-  Response out = head;
-  if (out.reason.empty()) out.reason = StatusText(out.status);
-  if (options_ != nullptr && !options_->server_header.empty() && !out.headers.Has("Server")) {
-    out.headers.Set("Server", options_->server_header);
-  }
-  ApplyKeepAlivePolicy(&out);
-  if (!IsValidHeaders(out.headers)) co_return Error(UV_EINVAL);
+  // Checked here as well as in the framing layer: a caller that streams a body
+  // must not learn about a bad field name only after `responded_` is set.
+  if (!IsValidHeaders(head.headers)) co_return Error(UV_EINVAL);
   responded_ = true;
 
-  // Encoded bodies are built into a local, never written inline: a std::string
-  // bound inside a `co_await` full-expression is exactly the lifetime GCC 11 gets
-  // wrong (docs/DESIGN.md, "GCC 11 coroutine caveats").
+  // Compression is the one thing that still needs a mutable head (it adds
+  // `Content-Encoding` and `Vary`), so it copies - but only when the feature is
+  // switched on. The default path serializes the caller's head unchanged.
+  Response compressed_head;
+  const Response* effective = &head;
   std::string encoded;
-  if (MaybeCompress(out, body, &encoded)) {
-    body = encoded;
+  if (options_ != nullptr && options_->compression.enabled) {
+    compressed_head = head;
+    if (MaybeCompress(compressed_head, body, &encoded)) {
+      body = encoded;
+      effective = &compressed_head;
+    }
   }
 
   if (!head_request_) {
-    Result<void> written = co_await connection_->WriteResponse(out, body, token);
-    co_return written;
+    ResponseExtras extras;
+    if (options_ != nullptr && !options_->server_header.empty() &&
+        !effective->headers.Has("Server")) {
+      extras.server_header = options_->server_header;
+    }
+    std::string keep_alive;
+    if (final_request_) {
+      extras.close_connection =
+          effective->status < 400 && !effective->headers.Has("Connection");
+    } else {
+      keep_alive = KeepAliveValue(*effective);
+      extras.keep_alive = keep_alive;
+    }
+    co_return co_await connection_->WriteResponse(*effective, body, extras, std::move(token));
   }
 
   // HEAD: the head must carry the length the GET would have produced, but no body
   // follows. `WriteResponseHead` is enough - the write state is reset by the next
   // head, so there is nothing to terminate.
+  Response out = *effective;
   if (StatusAllowsBody(out.status) && !out.headers.Has("Content-Length") &&
       !out.headers.Has("Transfer-Encoding")) {
     out.headers.Set("Content-Length", std::to_string(body.size()));
   }
-  Result<void> written = co_await connection_->WriteResponseHead(out, token);
-  co_return written;
+  if (options_ != nullptr && !options_->server_header.empty() && !out.headers.Has("Server")) {
+    out.headers.Set("Server", options_->server_header);
+  }
+  ApplyKeepAlivePolicy(&out);
+  co_return co_await connection_->WriteResponseHead(out, token);
 }
 
 Task<Result<void>> RequestContext::WriteResponseHead(const Response& head, CancelToken token) {
