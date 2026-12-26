@@ -48,6 +48,7 @@
 
 #include <uvpp/pcdn/block.h>
 #include <uvpp/pcdn/resource.h>
+#include <uvpp/pcdn/resource/file_id.h>
 #include <uvpp/core/result.h>
 
 namespace uvpp {
@@ -92,7 +93,9 @@ inline bool IsTerminal(TaskState state) noexcept {
 struct TaskSpec {
   /// 资源 id（URL 规范化后的唯一字符串；也是 `catalog` 的资源键）。
   std::string file_id;
-  /// 第一个块的块号（`block::Group`）；任务覆盖 [first_group, first_group + block_count)。
+  /// `hex(sha256(file_id))`（64 位小写 hex）。留空时 `Submit` 自动由 `file_id` 求摘要。
+  std::string file_id_sha256_hex;
+  /// 第一个块的块号；任务覆盖 [first_group, first_group + block_count)。
   Group first_group = 0;
   /// 这个任务包含多少块。
   std::uint32_t block_count = 0;
@@ -114,7 +117,7 @@ struct TaskStatus {
   std::uint64_t block_size = 0;
   int priority = 0;
   std::uint32_t blocks_done = 0;     ///< 已成功的块数（不含跳过的）
-  std::uint32_t blocks_skipped = 0;  ///< 提交时发现已 `kSealed`、直接跳过的块数
+  std::uint32_t blocks_skipped = 0;  ///< 提交时发现已发布、直接跳过的块数
   std::uint32_t blocks_failed = 0;   ///< 失败过的块数（含后来重试成功的）
   std::uint32_t inflight = 0;        ///< 当前在途块数
   std::uint64_t bytes_done = 0;      ///< (blocks_done + blocks_skipped) × block_size
@@ -383,12 +386,33 @@ inline Result<TaskId> TaskManager::Submit(TaskSpec spec) {
   task->spec = std::move(spec);
   ++stats_.submitted;
 
-  // 断点跳过：已 Sealed 的块直接算完成。
+  // 新 Store 以 `bid = file_id_sha256_hex "." block_id` 为键：摘要缺失时从 file_id 现算。
+  if (task->spec.file_id_sha256_hex.empty()) {
+    Result<pcdn::resource::Digest> digest = pcdn::resource::FileIdSha256(task->spec.file_id);
+    if (!digest) {
+      return Error(UV_EINVAL);
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    task->spec.file_id_sha256_hex.resize(digest.value().size() * 2);
+    for (std::size_t i = 0; i < digest.value().size(); ++i) {
+      task->spec.file_id_sha256_hex[i * 2] = kHex[digest.value()[i] >> 4];
+      task->spec.file_id_sha256_hex[i * 2 + 1] = kHex[digest.value()[i] & 0x0f];
+    }
+  }
+  auto block_key = [&](std::uint32_t block_id) {
+    block::BlockKey key;
+    std::copy(task->spec.file_id_sha256_hex.begin(),
+              task->spec.file_id_sha256_hex.begin() + block::kBidHexChars,
+              key.file_id_sha256_hex.begin());
+    key.block_id = block_id;
+    return key;
+  };
+  // 断点跳过：已发布（存在即已发布）的块直接算完成。
   if (store_ != nullptr) {
     for (std::uint32_t i = 0; i < task->spec.block_count; ++i) {
       const Group group = static_cast<Group>(task->spec.first_group + i);
-      Result<block::Info> info = store_->Get(group);
-      if (info && info.value().state == block::State::kSealed) {
+      Result<block::Info> info = store_->Get(block_key(group).ToBid());
+      if (info) {
         ++task->blocks_skipped;
         ++stats_.blocks_skipped;
       } else {

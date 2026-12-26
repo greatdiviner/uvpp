@@ -7,6 +7,16 @@
 - **找出 pipeline=1 下那 2.6 µs 的来处**：`LD_PRELOAD` 计数显示每请求恰好 **2.02 次** `clock_gettime(CLOCK_MONOTONIC)`（32/128/256 连接都是这个数），来自 libuv `uv_run` 每次迭代里的两处 `uv__update_time`（`src/unix/core.c`，poll 后一次、迭代末尾一次）；这台 VM 无直通 TSC，单价 **1307 ns**，于是每请求 2.6 µs，占总 CPU 34%。用一个只返回递增计数的假时钟做上界实验（不可用于生产），客户端 QPS **76k → 284k**、user CPU 3.61 → 1.85 µs。pipeline=8 时取时被摊薄到 **0.27 次/请求**，这就是吞吐形状下 uvpp 的 user CPU 掉到 0.92 µs 的原因。
 - **uvpp 侧已无可省的取时**：`Op::Arm`/`Op::Complete` 按 `timing_metrics` 门控（默认 `kAuto`，慢时钟主机自动关）。libuv 的那两次在库里，盖不掉；要盖掉只能换事件后端，那不在本库范围内。
 
+## 5.7.13
+
+### PCDN：`deploy::TaskManager` 迁移到新 `block::Store`
+
+- `TaskSpec` 增加 `file_id_sha256_hex`（留空时 `Submit` 由 `file_id` 现算 SHA-256）。
+- 断点跳过改为按 `bid = hex "." block_id` 调用 `Store::Get`，存在即视为已发布。
+- `pcdn.h` 恢复导出 `deploy_task.h`；恢复登记 `tests/unit/pcdn/test_deploy_task.cc`（夹具改为 8192 字节片 + 摘要校验发布）。
+- 测试：ON+SQLite+TLS 全量 1163 项 0 失败。仍未完成：`pcdn_server.h` / `test_pcdn_server.cc` 迁移。
+
+
 ## 5.7.11
 
 ### CI：新增 `pcdn-node-cache-sqlite` 作业

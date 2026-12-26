@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -80,9 +81,15 @@ struct StoreFixture {
   ~StoreFixture() { RemoveAll(root); }
 
   void SealBlock(block::Group group) {
-    std::vector<std::byte> piece(32, std::byte{0x5A});
-    (void)store->PutPiece(group, 0, piece, 1);
-    (void)store->Seal(group);
+    block::BlockKey key;
+    const std::string hash(64, 'a');
+    std::copy(hash.begin(), hash.end(), key.file_id_sha256_hex.begin());
+    key.block_id = group;
+    std::vector<std::byte> piece(8192, std::byte{0x5A});
+    auto put = store->PutPiece(key, 0, piece);
+    CHECK(static_cast<bool>(put));
+    auto sealed = store->Seal(key);
+    CHECK(static_cast<bool>(sealed));
   }
 };
 
@@ -91,6 +98,7 @@ deploy::TaskSpec Spec(std::string id, std::uint32_t blocks, std::uint64_t block_
   deploy::TaskSpec spec;
   spec.file_id = std::move(id);
   spec.first_group = first;
+  spec.file_id_sha256_hex = std::string(64, 'a');
   spec.block_count = blocks;
   spec.block_size = block_size;
   spec.priority = priority;
