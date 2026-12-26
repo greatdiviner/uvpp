@@ -1,3 +1,18 @@
+## 5.8.2
+
+### 基准：同 client 对比裸 epoll，修正 5.7.22 的 1.85×
+
+- **5.7.22 记的 "1.85×" 是虚高的**：那一轮 uvpp 侧用自己的 client、epoll 侧用 `ref64` 的 client，而 uvpp 的 client 更快，优势被算到了服务端头上。同时那句"uvpp 要解析 HTTP"也是错的——`benchmarks/io_path.cc` 的 `EchoSession` 是 `Read()`/`Write()` 直通，本来就是裸 TCP echo。
+- **用同一个 client 二进制重测**（`benchmarks/reference/ref_echo2.c` 的 client 分别打两个 server，协议都是裸 64 B echo，32 连接 × 2000 请求 × pipeline=8，六轮交替）：
+
+  | | 六轮 | 中位 QPS |
+  |---|---|---|
+  | 手写 epoll | 342,981 / 341,932 / 344,988 / 344,700 / 350,510 / 348,012 | **344,844** |
+  | uvpp | 411,807 / 409,821 / 415,302 / 412,384 / 406,814 / 427,439 | **412,096** |
+
+  **1.20×**，两边都很稳（epoll ±1.2%、uvpp ±2.5%）。这才是可引用的数字。
+- 附带发现：这个 client 自身 `cpu/request` 已到 **1.52 µs**（user 0.05 + sys 1.46），是限制两侧上限的共同瓶颈；uvpp 换用自己的 client（同样是裸 echo，`ReadExactly`/`Write`）在同样形状下能到 **524k**，说明客户端实现差异本身就是十几万 QPS 的量级。
+
 ## 5.8.1
 
 ### PCDN：修复 `Store::Read` 读失败时 `io_errors` 未自增
@@ -38,7 +53,7 @@
   | `benchmarks/reference/ref_echo2.c`（裸 TCP echo） | 280,549 |
   | uvpp（走完整 HTTP 请求/响应解析） | **517,745** |
 
-  即 **1.85×**。注意协议不同：参考实现是裸 TCP echo，uvpp 侧要解析 HTTP 头，因此这不是同协议下的纯框架对比，实际差距应在这个方向上更大；严格同协议对比尚未做。
+  即 **1.85×**。**⚠ 此数字已由 5.7.23 修正为 1.20×**：本轮两侧用了不同的 client，uvpp 的 client 更快，优势被记到了服务端头上；且"uvpp 要解析 HTTP"的说法不成立（`EchoSession` 是 `Read`/`Write` 直通，本来就是裸 echo）。以 5.7.23 的结论为准。
 - **修正 v5.7.12 的错误结论**：该版把每请求 2 次 `clock_gettime` 归因于 libuv `uv_run` 的 `uv__update_time`。实测（`LD_PRELOAD` 按 clockid 分桶 + 回栈）证明**那 2 次在 uvpp 的 `ResumeCoroutine` 里**；libuv 的 `uv__update_time` 走的是 `CLOCK_MONOTONIC_COARSE`（本机粒度 1 ms、**5 ns/次**），每迭代仅 2 次、合计约 10 ns，从来不是瓶颈。
 - 行为变化：`timing_metrics` 关闭时 `RecordTaskDuration` 不再有数据（长任务告警需要显式开启 `kOn`）。这是 metrics 语义应有的样子，但此前因为漏门控而"总是有数据"。
 - 测试：全量 1020 项 / 35 失败，与基线逐项一致（失败均在 PCDN 资源面）。
