@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -185,6 +186,12 @@ class UVPP_API Connection {
   // --- writing -----------------------------------------------------------------
 
   Task<Result<void>> WriteRequestHead(const Request& request, CancelToken token = {});
+  // Same as the public WriteRequestHead, plus an implicit Content-Length that is
+  // serialized straight to the wire instead of being inserted into a copied
+  // header container. WriteRequest uses it to avoid deep-copying the Request on
+  // every call (that copy was 12 allocations per request).
+  Task<Result<void>> WriteRequestHeadWithLength(const Request& request, CancelToken token,
+                                                std::optional<std::uint64_t> implicit_length);
   /// Adds `Transfer-Encoding: chunked` when the head has no `Content-Length`
   /// (and the status allows a body), so a streamed response needs no extra call.
   Task<Result<void>> WriteResponseHead(const Response& response, CancelToken token = {});

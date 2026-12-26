@@ -628,9 +628,10 @@ struct Connection::Impl {
 
 namespace {
 
-std::string SerializeRequestHead(const Request& request) {
+std::string SerializeRequestHead(const Request& request,
+                                 std::optional<std::uint64_t> implicit_length = std::nullopt) {
   std::string out;
-  out.reserve(128);
+  out.reserve(implicit_length ? 160 : 128);
   if (!request.method_text.empty()) {
     out += request.method_text;
   } else {
@@ -645,6 +646,11 @@ std::string SerializeRequestHead(const Request& request) {
     out += header.name;
     out += ": ";
     out += header.value;
+    out += "\r\n";
+  }
+  if (implicit_length) {
+    out += "Content-Length: ";
+    out += std::to_string(*implicit_length);
     out += "\r\n";
   }
   out += "\r\n";
@@ -823,6 +829,11 @@ Task<Result<std::string>> Connection::ReadBody(CancelToken token) {
 }
 
 Task<Result<void>> Connection::WriteRequestHead(const Request& request, CancelToken token) {
+  co_return co_await WriteRequestHeadWithLength(request, token, std::nullopt);
+}
+
+Task<Result<void>> Connection::WriteRequestHeadWithLength(
+    const Request& request, CancelToken token, std::optional<std::uint64_t> implicit_length) {
   if (!IsToken(request.method_text.empty() ? std::string_view(MethodText(request.method))
                                           : std::string_view(request.method_text))) {
     co_return Error(UV_EINVAL);
@@ -845,6 +856,9 @@ Task<Result<void>> Connection::WriteRequestHead(const Request& request, CancelTo
     if (rc != 0) co_return Error(rc);
     impl_->write = Impl::Write::kLength;
     impl_->write_remaining = value;
+  } else if (implicit_length) {
+    impl_->write = Impl::Write::kLength;
+    impl_->write_remaining = *implicit_length;
   } else {
     impl_->write = Impl::Write::kNone;
   }
@@ -852,7 +866,7 @@ Task<Result<void>> Connection::WriteRequestHead(const Request& request, CancelTo
   impl_->ApplyKeepAlive(request.headers, request.minor_version, true);
   // The serialized head is bound to a local: a temporary `std::string` converted to
   // a view inside a `co_await` expression is destroyed at the wrong point by GCC 11.
-  const std::string bytes = SerializeRequestHead(request);
+  const std::string bytes = SerializeRequestHead(request, implicit_length);
   UVPP_TRY_VOID(co_await impl_->stream->Write(bytes, token));
   co_return Result<void>();
 }
@@ -984,12 +998,14 @@ Task<Result<void>> Connection::EndBody(CancelToken token) {
 
 Task<Result<void>> Connection::WriteRequest(const Request& request, std::string_view body,
                                             CancelToken token) {
-  Request head = request;
-  const bool chunked = head.headers.Has("Transfer-Encoding");
-  if (!chunked && !head.headers.Has("Content-Length")) {
-    head.headers.Set("Content-Length", std::to_string(body.size()));
-  }
-  UVPP_TRY_VOID(co_await WriteRequestHead(head, token));
+  // No `Request head = request` here: that deep copy reallocated the header
+  // vector and copied every name/value string, then Set("Content-Length")
+  // reallocated again. The length goes straight to the serializer instead.
+  const bool chunked = request.headers.Has("Transfer-Encoding");
+  const bool has_length = request.headers.Has("Content-Length");
+  std::optional<std::uint64_t> implicit_length;
+  if (!chunked && !has_length) implicit_length = static_cast<std::uint64_t>(body.size());
+  UVPP_TRY_VOID(co_await WriteRequestHeadWithLength(request, token, implicit_length));
   if (!body.empty()) UVPP_TRY_VOID(co_await WriteBody(body, token));
   UVPP_TRY_VOID(co_await EndBody(token));
   co_return Result<void>();

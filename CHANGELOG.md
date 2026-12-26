@@ -1,3 +1,14 @@
+## 5.8.4
+
+### HTTP：`WriteRequest` 不再深拷贝 `Request`
+
+- 原来的 `Connection::WriteRequest` 第一行是 `Request head = request`，紧接着 `head.headers.Set("Content-Length", ...)`。每次调用都重新分配一个 header 容器、拷贝每个 name/value 字符串，然后为插入长度再扩容一次。bench 的 `--mode client` 在 keep-alive 上实测 **14.16 次分配/请求**。
+- 改成把长度作为 `std::optional<std::uint64_t>` 直接交给序列化器（`WriteRequestHeadWithLength`），`SerializeRequestHead` 在头部区域末尾追加这一行。公开的 `WriteRequestHead(request, token)` 行为不变，内部转发到新重载。
+- 实测：分配 **14.16 → 12.06**/请求，HTTP keep-alive 吞吐 65.3k → 68.4k QPS（+5%），每请求 CPU 10.24 → 10.04 µs。
+- 剩下的 12 次分配主要在解析侧（每次 `ReadResponse` 重建 header 容器），要根治需要给 header 容器加内联容量；按当前占比（约 3.6% CPU）不值得动核心结构。
+- 测试：1020 项 / 35 失败，与基线逐项一致（失败均在 PCDN 资源面）。
+
+
 ## 5.8.3
 
 ### PCDN：清除旧别名 `piece_hash`，统一为 `piece_xxh64`
