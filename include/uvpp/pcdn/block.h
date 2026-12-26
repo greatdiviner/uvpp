@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_BLOCK_H_
-#define UVPP_BLOCK_H_
+#pragma once
 
 /// @file block.h
 /// @brief 块存储：**半截的块不可见**，封好的块才算数。
@@ -201,5 +200,3 @@ class UVPP_API Store {
 
 }  // namespace block
 }  // namespace uvpp
-
-#endif  // UVPP_BLOCK_H_

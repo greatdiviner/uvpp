@@ -31,8 +31,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_SIGNALING_ROUTER_H_
-#define UVPP_SIGNALING_ROUTER_H_
+#pragma once
 
 #include <uvpp/core/export.h>
 #include <uvpp/signaling/signaling.h>
@@ -308,5 +307,3 @@ class UVPP_API ClusterRouter final : public Router,
 
 }  // namespace signaling
 }  // namespace uvpp
-
-#endif  // UVPP_SIGNALING_ROUTER_H_

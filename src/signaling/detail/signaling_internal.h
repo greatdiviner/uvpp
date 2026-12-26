@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_SRC_SIGNALING_INTERNAL_H_
-#define UVPP_SRC_SIGNALING_INTERNAL_H_
+#pragma once
 
 #include <optional>
 #include <utility>
@@ -33,5 +32,3 @@ inline Result<ServiceReply> AsServiceReply(Result<std::optional<Message>> inner)
 }  // namespace internal
 }  // namespace signaling
 }  // namespace uvpp
-
-#endif  // UVPP_SRC_SIGNALING_INTERNAL_H_

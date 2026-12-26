@@ -10,8 +10,7 @@
 // (third_party/kcp/ikcp.c) and for existing C++ call sites that have not yet
 // moved to util::codec; no byte-order logic is duplicated here.
 
-#ifndef UVPP_DETAIL_ENDIAN_H_
-#define UVPP_DETAIL_ENDIAN_H_
+#pragma once
 
 #include <uvpp/core/detail/codec/primitive_c.h>
 
@@ -61,5 +60,3 @@ static UVPP_INLINE unsigned char* uvpp_store_be32(void* p, uint32_t v) {
   uvpp_codec_store_u32_be(p, v);
   return (unsigned char*)p + 4;
 }
-
-#endif  // UVPP_DETAIL_ENDIAN_H_

@@ -32,6 +32,14 @@ jobs:
           fi
           echo "clean: no throw/try/catch in src/ or include/"
 
+  include-guards:
+    name: include-guards-pragma-once
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail on macro guards, missing guards, or doubled `#pragma once`
+        run: python3 scripts/ci/check_include_guards.py
+
   desktop:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}

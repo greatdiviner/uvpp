@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_STORE_REDIS_REDIS_ERROR_H_
-#define UVPP_STORE_REDIS_REDIS_ERROR_H_
+#pragma once
 
 /// @file redis_error.h
 /// @brief Redis 错误行（`-ERR …` / `-MOVED slot host:port` / …）的分类与解析。
@@ -147,5 +146,3 @@ inline RedisError Classify(std::string_view error_line) {
 }  // namespace redis
 }  // namespace store
 }  // namespace uvpp
-
-#endif  // UVPP_STORE_REDIS_REDIS_ERROR_H_

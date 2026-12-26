@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
+#pragma once
+
 // QUIC transport: `quic::Client` / `quic::Server` / `quic::Session`, a thin
 // msquic wrapper with the same shape as `tcp::`.
 //

@@ -7,8 +7,7 @@
 // This header deliberately does not include <uv.h>; error codes are mapped in
 // src/core/util/codec.cc so the public codec API has no libuv dependency.
 
-#ifndef UVPP_CORE_DETAIL_CODEC_PRIMITIVE_H_
-#define UVPP_CORE_DETAIL_CODEC_PRIMITIVE_H_
+#pragma once
 
 #include <bit>
 #include <cstddef>
@@ -173,5 +172,3 @@ UVPP_API Result<std::uint64_t> DecodeVarint(std::span<const std::uint8_t> in,
 UVPP_API void AppendVarint(std::string* out, std::uint64_t value);
 
 }  // namespace uvpp::util::codec
-
-#endif  // UVPP_CORE_DETAIL_CODEC_PRIMITIVE_H_

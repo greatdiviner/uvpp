@@ -6,8 +6,7 @@
 // vendored C sources (third_party/kcp/ikcp.c).  Only <stdint.h> / <string.h>
 // are required, so C translation units can include this header directly.
 
-#ifndef UVPP_CORE_DETAIL_CODEC_PRIMITIVE_C_H_
-#define UVPP_CORE_DETAIL_CODEC_PRIMITIVE_C_H_
+#pragma once
 
 #include <stdint.h>
 #include <string.h>
@@ -121,5 +120,3 @@ static inline unsigned char* uvpp_codec_store_u64_be(void* p, uint64_t v) {
   }
   return b;
 }
-
-#endif  // UVPP_CORE_DETAIL_CODEC_PRIMITIVE_C_H_

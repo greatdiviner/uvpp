@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_PCDN_RESOURCE_CATALOG_H_
-#define UVPP_PCDN_RESOURCE_CATALOG_H_
+#pragma once
 
 /// @file catalog.h
 /// @brief 权威资源目录（任务书 §5、T3）：`ResourceCatalog` 接口 + 内存实现 + PostgreSQL 实现。
@@ -346,5 +345,3 @@ UVPP_API Task<Result<RebuildReport>> RebuildRedisIndex(ResourceCatalog& catalog,
 }  // namespace resource
 }  // namespace pcdn
 }  // namespace uvpp
-
-#endif  // UVPP_PCDN_RESOURCE_CATALOG_H_

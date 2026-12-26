@@ -12,8 +12,7 @@
 //      `SCARD`/`DBSIZE`），由 `OpsOptions` 的探针注入。缓存一份本地计数在多节点部署里
 //      必然对不上，而"对不上的监控"比没有监控更危险。
 
-#ifndef UVPP_SIGNALING_OPS_H_
-#define UVPP_SIGNALING_OPS_H_
+#pragma once
 
 #include <chrono>
 #include <cstddef>
@@ -156,5 +155,3 @@ class UVPP_API OpsService final : public Service,
 
 }  // namespace signaling
 }  // namespace uvpp
-
-#endif  // UVPP_SIGNALING_OPS_H_

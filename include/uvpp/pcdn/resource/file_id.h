@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_PCDN_RESOURCE_FILE_ID_H_
-#define UVPP_PCDN_RESOURCE_FILE_ID_H_
+#pragma once
 
 /// @file file_id.h
 /// @brief 资源身份 `file_id_rule_v1`：`file_id = host + path`，`file_id_sha256 = SHA256(file_id)`。
@@ -81,5 +80,3 @@ UVPP_API Result<Digest> FileIdSha256(std::string_view file_id);
 }  // namespace resource
 }  // namespace pcdn
 }  // namespace uvpp
-
-#endif  // UVPP_PCDN_RESOURCE_FILE_ID_H_

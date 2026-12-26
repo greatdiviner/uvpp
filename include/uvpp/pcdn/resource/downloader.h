@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_PCDN_RESOURCE_DOWNLOADER_H_
-#define UVPP_PCDN_RESOURCE_DOWNLOADER_H_
+#pragma once
 
 /// @file downloader.h
 /// @brief PCDN 客户端下载器内核（T7）：乱序 piece 重组、缺片补请、block 校验、节点熔断与退避。
@@ -169,5 +168,3 @@ class UVPP_API NodeHealthTracker {
 }  // namespace resource
 }  // namespace pcdn
 }  // namespace uvpp
-
-#endif  // UVPP_PCDN_RESOURCE_DOWNLOADER_H_

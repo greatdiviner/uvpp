@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_RESOURCE_H_
-#define UVPP_RESOURCE_H_
+#pragma once
 
 /// @file resource.h
 /// @brief 资源水位：**到上限就拒绝新建**，而不是等 `EMFILE` 在 `accept()` 里爆炸。
@@ -180,5 +179,3 @@ class UVPP_API Registry {
 
 }  // namespace resource
 }  // namespace uvpp
-
-#endif  // UVPP_RESOURCE_H_

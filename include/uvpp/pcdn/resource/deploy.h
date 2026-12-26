@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_PCDN_RESOURCE_DEPLOY_H_
-#define UVPP_PCDN_RESOURCE_DEPLOY_H_
+#pragma once
 
 /// @file deploy.h
 /// @brief block 部署与多数表决（T5）：`DeployBlock` 协议、请求/响应判定、多节点表决、流式校验。
@@ -241,5 +240,3 @@ UVPP_API Result<bool> NeedsContentDecoding(std::string_view content_encoding);
 }  // namespace resource
 }  // namespace pcdn
 }  // namespace uvpp
-
-#endif  // UVPP_PCDN_RESOURCE_DEPLOY_H_

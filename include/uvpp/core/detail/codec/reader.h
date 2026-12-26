@@ -6,8 +6,7 @@
 // std::span<const std::uint8_t>.  Each primitive read is atomic: on failure
 // the cursor is unchanged.
 
-#ifndef UVPP_CORE_DETAIL_CODEC_READER_H_
-#define UVPP_CORE_DETAIL_CODEC_READER_H_
+#pragma once
 
 #include <bit>
 #include <cstddef>
@@ -210,5 +209,3 @@ class reader {
 };
 
 }  // namespace uvpp::util::codec
-
-#endif  // UVPP_CORE_DETAIL_CODEC_READER_H_

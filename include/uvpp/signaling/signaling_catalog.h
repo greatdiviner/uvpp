@@ -23,8 +23,7 @@
 // 规范化过的 URL 字符串、`block_id` 是块索引，这两件事在 `signaling.h` 里已经定死；
 // 这里只负责把"我有什么"可靠地同步过去。
 
-#ifndef UVPP_SIGNALING_CATALOG_H
-#define UVPP_SIGNALING_CATALOG_H
+#pragma once
 
 #include <cstdint>
 #include <deque>
@@ -398,5 +397,3 @@ class UVPP_API CatalogClient final : public std::enable_shared_from_this<Catalog
 
 }  // namespace signaling
 }  // namespace uvpp
-
-#endif  // UVPP_SIGNALING_CATALOG_H

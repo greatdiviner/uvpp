@@ -3,8 +3,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_TESTS_FAKE_REDIS_PORT_H_
-#define UVPP_TESTS_FAKE_REDIS_PORT_H_
+#pragma once
 
 #include <uvpp/core/task.h>
 #include <uvpp/pcdn/resource/redis_index.h>
@@ -164,5 +163,3 @@ class FakeRedis : public RedisCommandPort {
 
 }  // namespace fake
 }  // namespace uvpp_test
-
-#endif  // UVPP_TESTS_FAKE_REDIS_PORT_H_

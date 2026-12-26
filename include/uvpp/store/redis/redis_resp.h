@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_STORE_REDIS_REDIS_RESP_H_
-#define UVPP_STORE_REDIS_REDIS_RESP_H_
+#pragma once
 
 /// @file redis_resp.h
 /// @brief RESP2 编解码（header-only，不持有 socket，也不依赖 Loop）。
@@ -564,5 +563,3 @@ inline int Reader::Next(Reply* out) {
 }  // namespace redis
 }  // namespace store
 }  // namespace uvpp
-
-#endif  // UVPP_STORE_REDIS_REDIS_RESP_H_

@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_PIECE_H_
-#define UVPP_PIECE_H_
+#pragma once
 
 /// @file piece.h
 /// @brief 分片缓存与预读调度：PCDN 里"这一片在不在、接下来要不要多拿几片"。
@@ -468,5 +467,3 @@ class Reader {
 
 }  // namespace piece
 }  // namespace uvpp
-
-#endif  // UVPP_PIECE_H_
