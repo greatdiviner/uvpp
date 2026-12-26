@@ -1,3 +1,45 @@
+## 5.6.2
+
+### PCDN 资源面 P3（T2+T3）：Redis 索引仓库 + 权威资源目录（v5.6.2）
+
+- **新增公有头** `<uvpp/pcdn/resource/redis_index.h>`：§4 的全部 Redis 侧格式与语义。
+  `kBlockKeyPrefix = "uvpp:file-index:v1:"`（19 字节）+ 32 字节原始 digest + `:` + `block_id` 十进制；
+  `kFileMetaKeyPrefix = "uvpp:file-meta:v1:"` + 32 字节 digest。值统一 `Tag u16_be | Length u32_be` TLV：
+  file meta 10 个 Tag（`0x0001`–`0x000B`）、block 14 个 Tag（`0x0001`–`0x000E`）、replica 12 个 Tag（`0x0101`–`0x010C`），
+  未知 Tag 跳过、关键字段重复或缺失一律 `UV_EPROTO`。
+  **cluster slot 复刻服务端 hash tag 规则**（CRC16-XMODEM + 首个 `{}` 非空片段）：digest 是二进制，
+  可能天然含 `{`/`}`,不实现这条会让极少数文件无限 `MOVED`；参考值 `foo=12182`/`bar=5061`/`hello=866` 钉住实现。
+- **错误二分是本模块的核心约定**：值损坏（版本不符、TLV 截断、key/value 不一致）→ 当 miss + `stats().corrupt++`；
+  Redis 不可达 → 返回错误，**绝不降级成 miss**（一次抖动被读成「全库无 block」会触发全量重部署）。
+  `MOVED`/`ASK` 经出参回传（`RedisIndex::kRedirect = UV_EHOSTUNREACH`），`LOADING`/`BUSY`/`TRYAGAIN`/`CLUSTERDOWN`/`MASTERDOWN` → `UV_EAGAIN`，其余 → `UV_EIO`；
+  `ASK` 重放时把 `ASKING` 拼进同一条 pipeline（Redis 要求同连接且在该命令之前）。
+- **客户端不在 core**（`PLAN-PCDN` §7.4-9）：本模块只定义 `RedisCommandPort`
+  （`Task<Result<std::string>> RoundTrip(std::string_view pipeline)`，进整条 pipeline 字节、出原始应答字节），
+  于是全部编解码可在没有 redis-server 的环境里验证；RESP2 客户端本体按 `docs/PLAN-REDIS.md` 单独排期。
+- **批量读用逐 key `GET` 而非 `MGET`**：PCDN key 不加 hash tag，`MGET` 跨 slot 必然 `CROSSSLOT`；pipeline 已经拿到 RTT 收益。
+  `Run()` 按 slot 稳定分组（`cluster_mode`）、组内按 `max_commands_per_round_trip`（默认 512）分批、按原下标回填应答。
+- **TTL 策略**：`confirmed` 用 `stable_ttl`（默认 7 天），中间态/异常态用 `transient_ttl`（默认 10 分钟），
+  卡住的条目自己过期，不依赖全库扫描任务。
+- **新增公有头** `<uvpp/pcdn/resource/catalog.h>`：§5 五张表的行模型（`CatalogEntry`、`BlockAuthority`、`DeployTaskRow`、
+  `VoteRow`、`ReplicaRow`）、`ResourceCatalog`（17 个纯虚协程方法）、`MemoryCatalog`、`PgCommandPort` + `PgCatalog`、
+  `PgSchemaSql()`、`PgEncodeBytea`/`PgDecodeBytea`/`PgDecodeDigest`、`RebuildRedisIndex`。
+  SQL 侧把并发正确性压在服务端：`ON CONFLICT (file_digest) ... WHERE resource_catalog.total_size = EXCLUDED.total_size`
+  拒绝同 `file_id` 变长度；block authority upsert 带
+  `WHERE block_index_authority.status <> 2 OR block_index_authority.block_hash = EXCLUDED.block_hash`
+  （已确认 hash 在 SQL 层冻死，零行返回 `UV_EEXIST`）；投票 `ON CONFLICT (task_id,node_id) DO NOTHING RETURNING id`（重复投票不覆盖）。
+- **测试**：`tests/unit/pcdn/test_redis_index.cc` **31 项** + `tests/unit/pcdn/test_resource_catalog.cc` **13 项**（共 44 项）。
+  覆盖：键空间与 slot 参考值、TLV 往返与未知 Tag、截断/超长/版本不符、RESP 应答增量解析与二进制安全、
+  TTL 策略、损坏当 miss、按 slot 分组与分批对齐、`MOVED`/`ASK`（含 `ASKING` 前置）、传输失败不当 miss、可重试错误分类、
+  删除语义、catalog 幂等接入与长度变更拒绝、分页顺序、五张表的 upsert 冲突、重建流程（含跳过 `block_length` 与布局不符的权威块）。
+  全量单测 **1019 项 0 失败**；本模块以 `-fsanitize=address,undefined` 单独编译运行（2 万键往返、4 万 TLV 模糊输入、
+  2 千合法往返 + 逐段截断、4 万 RESP 应答、2 万 pipeline 编码、4 万 PG bytea、200 资源重建）无报告；
+  `scripts/ci/check_layers.py` 通过（0 new violations）。
+- **已知编译器缺陷（GCC 11.4，与本库无关）**：`co_await f(T{a,b})` 里聚合体临时量的析构会被执行两遍
+  （十行纯 `<coroutine>` 代码即可复现，GCC 12+/Clang 不复现），ASan 报 double-free。
+  库内协程调用一律传具名局部量或平凡可析构的临时（如 `FetchOptions{}`）；测试里统一经 `RegisterNamed()` 落成具名量，
+  该约束已写进 `tests/unit/pcdn/test_resource_catalog.cc` 的注释。
+- **计划**：`docs/PLAN-PCDN.md` §7.3 标 P3 完成；Redis 客户端（P3 的唯一外部阻塞项）另立 `docs/PLAN-REDIS.md`。
+
 ## 5.6.1
 
 ### PCDN 资源面 P2（T1）：`file_id` 归一化 + 块/片布局（v5.6.1）

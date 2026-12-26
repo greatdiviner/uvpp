@@ -7,6 +7,8 @@ set(UVPP_PCDN_SOURCES
   src/pcdn/resource/resource_codec.cc
   src/pcdn/resource/file_id.cc
   src/pcdn/resource/layout.cc
+  src/pcdn/resource/redis_index.cc
+  src/pcdn/resource/catalog.cc
 )
 
 set(UVPP_PCDN_TRANSFER_SOURCES
