@@ -7,6 +7,7 @@
 #pragma once
 
 #include <uvpp/pcdn/block.h>
+#include <uvpp/pcdn/cache_source.h>
 #include <uvpp/pcdn/deploy_task.h>
 #include <uvpp/pcdn/pcdn_server.h>
 #include <uvpp/pcdn/heat.h>

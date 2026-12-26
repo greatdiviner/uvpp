@@ -497,7 +497,7 @@ if(UVPP_PCDN_NODE_CACHE)
       "uvpp: UVPP_PCDN_NODE_CACHE=ON requires UVPP_PLUGIN_STORE_SQLITE=ON (block_meta lives in SQLite).")
   endif()
   find_package(SQLite3 REQUIRED)
-  target_sources(uvpp PRIVATE src/pcdn/block.cc)
+  target_sources(uvpp PRIVATE src/pcdn/block.cc src/pcdn/cache_source.cc)
   target_link_libraries(uvpp PRIVATE SQLite::SQLite3)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_PCDN_NODE_CACHE=1 UVPP_HAS_PCDN_SQLITE=1)
   message(STATUS "uvpp: PCDN node block cache enabled (SQLite ${SQLite3_VERSION})")
@@ -1266,6 +1266,7 @@ if(UVPP_BUILD_TESTS)
   endif()
   if(UVPP_PCDN_NODE_CACHE)
     target_sources(uvpp_tests PRIVATE tests/unit/pcdn/test_block.cc
+        tests/unit/pcdn/test_cache_source.cc
         tests/unit/pcdn/test_deploy_task.cc
         tests/unit/pcdn/test_pcdn_server.cc)
   endif()

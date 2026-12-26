@@ -1,3 +1,13 @@
+## 5.8.7
+
+### PCDN：节点块缓存接进传输层（`pcdn::MakeBlockSource`）
+
+- 新增 `include/uvpp/pcdn/cache_source.h` + `src/pcdn/cache_source.cc`（随 `UVPP_PCDN_NODE_CACHE=ON` 编译），把 `block::Store` 的一个已发布块暴露成 `transfer::PieceSource`，`PieceFetcher` 现在可以把本地块缓存当成一个源来并行取片。
+- 一个源绑一个块：`piece::Key::group` 是 `XXH64(bid)` 的内存别名、不可逆，所以不猜映射；`group` 不匹配即 `UV_ENOENT`，多块场景按块各建一个源。
+- `FetchPiece` 直读 `Store::Read`，错误码照搬（块尾之后 `UV_ENOENT`、超片号上限 `UV_EINVAL`）；`FetchRange` 只接受 `RangeUnit::kBytes`（其它单位 `UV_ENOTSUP`），末端自动裁到块尾（完全越界 `UV_ERANGE`），跨片按 `kPieceSize` 拼接。
+- 不额外挂校验钩子：块级 SHA-256 在 `Seal` 时已定权威，`Read` 路径现算 `piece_xxh64` 只进热度；片级诊断走 `Store::Verify`。
+- 测试：`tests/unit/pcdn/test_cache_source.cc` 4 条（单读取数、外来 group/越界/未发布块建源失败、跨片字节范围与尾部裁剪、`PieceFetcher` 经本源取 2 片）。
+
 ## 5.8.6
 
 ### HTTP：响应头序列化零拷贝，每请求 CPU 10.77 → 9.79 µs（对 nginx 从 91% 到 97%）
