@@ -4,6 +4,7 @@
 
 #include <uvpp/core/cancel.h>
 
+#include <uvpp/core/detail/frame_pool.h>
 #include <uvpp/core/loop.h>
 
 #include <uv.h>
@@ -105,7 +106,8 @@ void CancelState::AttachParent(const std::shared_ptr<CancelState>& parent_state)
 }
 
 std::shared_ptr<CancelHook> CancelState::Add(std::function<void()> fn) {
-  auto hook = std::make_shared<CancelHook>();
+  // One per interruptible operation: pooled, so the hot path costs no malloc.
+  auto hook = std::allocate_shared<CancelHook>(FrameAllocator<CancelHook>{});
   hook->fn = std::move(fn);
 
   bool fire_now = false;
@@ -185,7 +187,8 @@ void HookRegistration::Reset() noexcept {
 
 }  // namespace detail
 
-CancelSource::CancelSource(Loop* loop) : state_(std::make_shared<detail::CancelState>()) {
+CancelSource::CancelSource(Loop* loop)
+    : state_(std::allocate_shared<detail::CancelState>(detail::FrameAllocator<detail::CancelState>{})) {
   state_->loop = loop != nullptr ? loop : Loop::Current();
 }
 

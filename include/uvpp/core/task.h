@@ -5,6 +5,7 @@
 #pragma once
 
 #include <uvpp/core/cancel.h>
+#include <uvpp/core/detail/frame_pool.h>
 #include <uvpp/core/export.h>
 #include <uvpp/core/loop.h>
 #include <uvpp/core/result.h>
@@ -68,6 +69,15 @@ struct TaskPromiseBase {
   bool cancelled = false;
   bool registered = false;
 
+  // Coroutine frames come from a per-thread free list instead of the general
+  // heap: same layout, same lifetime, one pointer swap instead of malloc/free
+  // per operation. See detail/frame_pool.h.
+  static void* operator new(std::size_t size) noexcept { return FramePool::Allocate(size); }
+  static void operator delete(void* p, std::size_t size) noexcept {
+    FramePool::Deallocate(p, size);
+  }
+  static void operator delete(void* p) noexcept { FramePool::Deallocate(p, 0); }
+
   TaskPromiseBase() { DbgFrame("ctor", this, refs.load()); }
   TaskPromiseBase(const TaskPromiseBase&) = delete;
   TaskPromiseBase& operator=(const TaskPromiseBase&) = delete;
@@ -79,7 +89,7 @@ struct TaskPromiseBase {
   /// argument of every interruptible awaiter use.
   CancelToken MakeToken() noexcept {
     if (cancel_state == nullptr) {
-      cancel_state = std::make_shared<CancelState>();
+      cancel_state = std::allocate_shared<CancelState>(FrameAllocator<CancelState>{});
       cancel_state->loop = loop;
     }
     return CancelToken(cancel_state);

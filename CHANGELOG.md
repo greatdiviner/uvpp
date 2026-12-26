@@ -1,3 +1,15 @@
+
+
+## 5.7.18
+
+### 每请求分配：协程帧池 + 取消状态池化（破坏面：无）
+
+- **新增 `include/uvpp/core/detail/frame_pool.h`**：`detail::FramePool` 是按 size 分档的 per-thread 空闲表（16 B 粒度、64 档、每档上限 128 块，超出回落 `::operator new`，防止一次性峰值把内存钉住）。`TaskPromiseBase` 加 `operator new/delete`，所有协程帧走它；GCC 11 没有 HALO，帧无法被消除，只能池化。
+- **取消状态改走同一张池**：`CancelState::Add` 里 `make_shared<CancelHook>`、`MakeToken` 与 `CancelSource` 里 `make_shared<CancelState>` 全部换成 `allocate_shared` + `FrameAllocator`，对象与控制块一次落地、命中池时零 malloc。
+- **结果**：`alloc/request`（`UVPP_BENCH_PROF=1`，32 连接 × 2000 请求 × 64 B）pipeline=1 **10.01 → 3.01**、pipeline=8 **1.98 → 1.30**。剩余三处：`vector<shared_ptr<CancelHook>>` 首次扩容、`Result<std::string>` 内的 `string::_M_mutate`（公开契约，不动）、`ReadExactly` 的 actor 帧（池 miss）。
+- **QPS 与抖动**（同窗口三版交替、server 换二进制、client 固定旧版、6 轮取中位）：低负载窗口 242.6k → 257.0k（**+5.9%**），且振幅从 ±12% 收窄到 **±3.6%**；整机跑到 410k 的窗口里收益只剩 +1.6%，因为那时瓶颈已经是 syscall 而不是分配。**跨时间不可比：本机 2 vCPU 绝对 QPS 在不同时段能差 1.7 倍，只有同窗口 A/B 可信。**
+- **bench**：`echo-server` 分支注册 SIGINT/SIGTERM 优雅停止，`UVPP_BENCH_PROF=1` 时打印调用点归因与服务端 `allocs=`。
+
 ## 5.7.17
 
 ### PCDN：部署中块数准入（`max_partial_blocks` 背压）

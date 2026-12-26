@@ -507,6 +507,12 @@ int RunTaskCost(Loop* loop, const Options& options) {
 // it. ITIMER_PROF + SIGPROF samples the CPU regardless of which module is
 // running: the PC is bucketed, then resolved with dladdr.
 //   UVPP_BENCH_PROF=1 ./uvpp_bench_io_path ... | addr2line -f -C -e <binary>
+Loop* g_sig_loop = nullptr;
+
+void BenchStopOnSignal(int) {
+  if (g_sig_loop != nullptr) g_sig_loop->Stop();
+}
+
 #if defined(UVPP_BENCH_HAS_DLADDR)
 constexpr std::size_t kProfSlots = 16384;
 struct ProfSlot {
@@ -714,7 +720,28 @@ int main(int argc, char** argv) {
 
   if (options.mode == "echo-server") {
     UVPP_GO(loop.get(), EchoServerMain(loop.get(), options.port));
+    // A server never returns on its own; SIGINT/SIGTERM stops the loop so the
+    // profile and allocation counters have somewhere to land.
+    g_sig_loop = loop.get();
+    struct sigaction sa {};
+    sa.sa_handler = &BenchStopOnSignal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+#if defined(UVPP_BENCH_HAS_DLADDR)
+    const bool server_prof = std::getenv("UVPP_BENCH_PROF") != nullptr;
+    g_counting.store(true, std::memory_order_relaxed);
+    if (server_prof) StartProfiler();
+#endif
     loop->Run();
+#if defined(UVPP_BENCH_HAS_DLADDR)
+    g_counting.store(false, std::memory_order_relaxed);
+    if (server_prof) {
+      StopProfiler();
+      DumpProfile(0);
+    }
+    std::printf("  server allocs=%llu\n", static_cast<unsigned long long>(g_allocs.load()));
+#endif
     return 0;
   }
 
