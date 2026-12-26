@@ -82,7 +82,7 @@ jobs:
             sleep 0.2
           done
           ./build/uvpp_bench_io_path --mode echo-client --port 18190 \
-              --conns 8 --requests 500 --assert-alloc-per-request 12
+              --conns 8 --requests 500 --assert-alloc-per-request 4
           rc=$?
           kill $server 2>/dev/null || true
           exit $rc
