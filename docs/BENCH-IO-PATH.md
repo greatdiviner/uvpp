@@ -178,6 +178,29 @@ write=1002  read=1000  epoll_ctl=4  epoll_pwait=450  sendmsg=0  recvmsg=0  futex
 
 还有一个不上不下但要写下来的观察：一个空 `Task`（`co_await` 一层嵌套）在这台机器上是 **75 ns**（`--mode task-cost`）。协程机制本身不是瓶颈，5 层嵌套也就 0.4 µs——所以"协程慢"这种说法在这里是错的，慢的是围绕它的取时、分配与取消状态。
 
+## 吞吐的上限在哪里：负载批量决定一切
+
+前面所有"每请求 2 次取时""每请求 1.5 次系统调用"的结论，都建立在 pipeline=8 这个形状上。把批量放大，结论会变：**pipeline=8 时测到的是客户端的极限，不是库的极限。**
+
+`--coalesce` 让客户端把整个 pipeline 批一次写出去（而不是每个请求写一次），这样服务端一次 read 才能拿到整批。同一个服务端、同一个客户端，只改这一个开关：
+
+| 连接数 | pipeline | QPS | 客户端 cpu/请求 |
+|---|---|---|---|
+| 32 | 1 | 169,000 | 4.13 µs |
+| 32 | 8 | 1,020,000 | 0.73 µs |
+| 32 | 32 | 2,218,000 | 0.36 µs |
+| 32 | 64 | 2,832,000 | 0.30 µs |
+| 64 | 128 | 3,098,000 | 0.29 µs |
+| 64 | 256 | **3,241,000** | 0.29 µs |
+| 64 | 500 | 2,681,000 | 0.36 µs |
+
+- 同样的代码，pipeline 从 8 到 256，QPS 从 1.0M 涨到 **3.24M**；pipeline 超过 256 反而下降（64 连接 × 32 KB 在途开始压 socket 缓冲）。
+- **服务端的系统调用随批量线性下降并触底**：pipeline=64 时 `read` 0.016 / `write` 0.016（正好 1/64）、`epoll_ctl` 0；参考实现在**同样的客户端**下仍是 `read` 0.250 / `write` 0.250 / `epoll_ctl` 0.251 —— 它的读缓冲小于整批，且每次处理都无条件 MOD。
+- 于是两者的倍数随批量放大：pipeline=8 时 1.19×，pipeline=64 时 **3.01×**（2.84M vs 943k）。
+- **峰值点上服务端只用了 29% 的单核**（3.24M QPS 时 `/proc/<pid>/schedstat` 显示 17 ms CPU / 60 ms 墙钟）。也就是说这些数字仍然是被客户端限速的，库的真实上限在这台 2 核机器上测不出来。
+
+**读这些数字的前提**：裸 64 B echo，无协议解析，服务端与客户端在同一台物理机的两个核上，内存本地。跨机器、带解析、真实请求分布都会更低。
+
 ## 限制（读数字前必须知道）
 
 - 客户端与服务端同机、同 loopback、无 netem、无公网 CDN：**绝对 QPS 不可跨机比较**，只能同机前后对比。历史审计（`docs/HTTP-WS-TLS-AUDIT-FINAL.md`）里 15,503 QPS vs nginx 9,792 是另一套负载（1 KiB 响应、单进程模型），两者不要混着念。
@@ -204,6 +227,10 @@ taskset -c 1 ./build/uvpp_bench_io_path --mode client --port 18101 --conns 32 --
 # 吞吐形状：先发 8 个再读 8 个
 ./build/uvpp_bench_io_path --mode echo-client --port 18190 --conns 32 --requests 2000 \
     --no-latency --pipeline 8
+
+# 整批写：批一次送完整批，服务端一次 read 拿到整批（对比上面的逐请求写）
+taskset -c 1 ./build/uvpp_bench_io_path --mode echo-client --port 18100 --conns 64 \
+        --requests 2000 --pipeline 256 --no-latency --coalesce
 
 # 同形状的裸 epoll 对照
 gcc -O2 -o ref_echo2 benchmarks/reference/ref_echo2.c
