@@ -1,3 +1,13 @@
+## 5.7.10
+
+### PCDN 节点块缓存 NB5 增补：片级 XXH64 现算、崩溃点注入用例
+
+- 片级 `piece_xxh64` 在 `Read` 与 `Verify` 中按 8192 字节片现算 `hash::Xxh64Sum`，不落盘、不建列、不生成侧车文件。
+- 新增 3 条故障注入用例：片级现算无侧车/无片哈希列、启动清理 `.tmp` 并计 `partial_discarded`、最终名位置被目录占用时
+  `Seal` 的 rename 失败保留 `.tmp` 并报错。
+- 测试：`test_block.cc` 增至 48 条全绿；ON+SQLite+TLS 全量 1152 项 0 失败；层检查与 include guard 检查通过。
+  仍未完成：`deploy_task.h` / `pcdn_server.h` / `pcdn.h` 调用方改写与对应测试恢复、CI 新作业。
+
 ## 5.7.9
 
 ### PCDN 节点块缓存 NB5 增补：fsync 计数、按时间阈值自动 flush

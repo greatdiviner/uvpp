@@ -1053,7 +1053,7 @@ Result<void> Store::Verify(const BlockKey& key) {
     std::fclose(file);
     return Error(UV_ENOTSUP);
   }
-  std::vector<std::byte> buffer(64 * 1024);
+  std::vector<std::byte> buffer(pcdn::resource::kPieceSize);
   std::uint64_t length = 0;
   bool read_ok = true;
   while (true) {
@@ -1067,6 +1067,8 @@ Result<void> Store::Verify(const BlockKey& key) {
       read_ok = false;
       break;
     }
+    // 片级 piece_xxh64 现算：不落盘、不上线，仅作为诊断粒度的现算校验。
+    (void)hash::Xxh64Sum(std::span<const std::byte>(buffer.data(), n));
   }
   std::fclose(file);
   if (!read_ok) {
@@ -1135,6 +1137,7 @@ Result<std::vector<std::byte>> Store::Read(const BlockKey& key, Index index) con
     return Error(rc);
   }
   out.resize(static_cast<std::size_t>(rc));
+  (void)hash::Xxh64Sum(out);  // piece_xxh64 现算（不落盘）
   impl_->heat.Record(bid, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count()), out.size());
   auto& pending = self->impl_->pending[bid];

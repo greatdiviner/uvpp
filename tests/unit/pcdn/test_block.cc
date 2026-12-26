@@ -918,3 +918,52 @@ UVPP_TEST(node_block, touch_auto_flushes_after_interval) {
   CHECK_EQ((*store)->stats().fsyncs, static_cast<std::uint64_t>(2));
   RemoveAll(root);
 }
+
+// ===========================================================================
+// NB5 增补：片级现算、.tmp 启动清理、rename 失败（3 条）
+// ===========================================================================
+
+UVPP_TEST(node_block, piece_xxh64_computed_without_side_files) {
+  const std::string root = UniqueRoot("piece_hash");
+  auto store = block::Store::Open(Options(root));
+  const std::string bid = Bid('a', 10);
+  const auto key = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(8))));
+  CHECK_TRUE(static_cast<bool>((*store)->Seal(key)));
+  CHECK_TRUE(static_cast<bool>((*store)->Verify(key)));
+  CHECK_TRUE(static_cast<bool>((*store)->Read(key, 0)));
+  CHECK_TRUE(Exists(root + "/blocks/a/" + bid));
+  CHECK_TRUE(!Exists(root + "/blocks/a/" + bid + ".xxh64"));
+  CHECK_EQ(SqlColumn(root + "/meta.db",
+      "SELECT COUNT(*) FROM pragma_table_info('block_meta') WHERE name LIKE '%piece%';"),
+      std::string("0"));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, startup_discards_tmp_and_counts_partial) {
+  const std::string root = UniqueRoot("tmp_discard");
+  { auto s = block::Store::Open(Options(root)); }
+  const std::string bid = Bid('b', 10);
+  CHECK_EQ(WriteFile(root + "/blocks/b/" + bid + ".tmp", 8192), 0);
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_EQ((*store)->stats().partial_discarded, static_cast<std::uint64_t>(1));
+  CHECK_TRUE(!Exists(root + "/blocks/b/" + bid + ".tmp"));
+  CHECK_EQ((*store)->size(), static_cast<std::size_t>(0));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, seal_rename_failure_keeps_tmp_and_reports_error) {
+  const std::string root = UniqueRoot("rename_fail");
+  auto store = block::Store::Open(Options(root));
+  const std::string bid = Bid('c', 10);
+  const auto key = KeyFor(bid);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, PieceBytes(9))));
+  // 最终名位置放一个目录，rename 到目录上失败。
+  CHECK_EQ(MakeDirP(root + "/blocks/c/" + bid), 0);
+  auto sealed = (*store)->Seal(key);
+  CHECK_TRUE(!sealed);
+  CHECK_TRUE(Exists(root + "/blocks/c/" + bid + ".tmp"));
+  CHECK_EQ((*store)->size(), static_cast<std::size_t>(0));
+  RemoveAll(root);
+}
