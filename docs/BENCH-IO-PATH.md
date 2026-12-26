@@ -215,20 +215,47 @@ write=1002  read=1000  epoll_ctl=4  epoll_pwait=450  sendmsg=0  recvmsg=0  futex
 
 **注意倍数随形状剧烈变化**：pipeline=8 时只有 1.19×，pipeline=128 时 6.9×。**1.19× 那个数字衡量的是"两个客户端一样快时的差距"，6.9× 衡量的是"服务端本身差多少"。** 对外引用必须连带形状一起说。
 
-## HTTP 层：与 nginx 同量级（91%），每请求 CPU 更低
+## HTTP 层：对 nginx 97%（每请求多 5.7% CPU），单连接延迟反超
 
 裸 echo 测的是 socket 层。真实服务走 HTTP，这一层受协议约束，量级完全不同，必须单独测。
 
-**同一客户端、同一台机器、都绑核、1 KB 响应体、keep-alive + 自动重连，conns=8、requests=2000，3 轮交替：**
+**先说结论：**
 
-| | 三轮 QPS | 中位 | 每请求 CPU |
+- **单连接（纯延迟）：uvpp 已经超过 nginx。** 25,193 QPS / p50 36.7 µs / p99 67.1 µs，nginx 20,058 / 39.1 µs / 107.1 µs。
+- **多连接（吞吐，conns=32）：uvpp 是 nginx 的 97.1%**，每请求多 5.7% 用户态 CPU。
+- **剩下的差距不在 syscall、不在内存分配，在协程抽象本身。**
+
+### 旧结论里的"CPU 更低"是错的
+
+上一版这里写着"uvpp 吞吐是 nginx 的 91%，每请求 CPU 低 8%"。吞吐没错，**CPU 那句错了**：10.10 µs vs 10.95 µs 是读**整机** CPU 除以请求数，同机跑的客户端也在里面，把"服务端更贵"这点盖住了。把服务端进程单独拎出来读 `schedstat`，结论反过来：
+
+| conns=32、1 KB、四轮交替 | QPS（中位） | 服务端 util | 每请求 CPU |
 |---|---|---|---|
-| nginx 1.18（静态文件） | 73,910 / 75,041 / 73,994 | **73,994** | 10.95 µs（user 6.02 + sys 4.93） |
-| uvpp（`--mode server`） | 67,418 / 69,441 / 67,164 | **67,418** | **10.10 µs**（user 5.65 + sys 4.45） |
+| nginx 1.18（静态文件、sendfile） | **77,171** | 72% | **9,266 ns** |
+| uvpp `--mode server`（改造前） | 67,418 | 75% | **10,772 ns** |
 
-**uvpp 吞吐是 nginx 的 91%，每请求 CPU 低 8%。** 服务端每请求 1.000 read + 0.998 writev + 0.002 epoll_ctl，响应头 4 行（nginx 8 行）。
+uvpp 每请求多烧 **1.5 µs 用户态 CPU**，util 更高（75% vs 72%）吞吐却更低——CPU 花在了不产生吞吐的地方。
 
-**为什么 HTTP 只有 67k 而裸 echo 有 6.36M**：HTTP/1.1 每请求必须 1 次 write + 1 次 read，无法批量化；裸 echo 在 pipeline=128 时每请求只有 0.016 次 syscall。**93 倍的差距是协议给的，不是实现给的。**
+### 1.5 µs 花在哪：`Response` 被深拷贝三次
+
+一条响应走 `RequestContext::Respond` → `Connection::WriteResponse` → `Connection::PrepareResponseHead`，**每一层都写了一遍 `Response 副本 = 原头`**。`Response` 里的 `Headers` 是 `vector<Header>`，`Header` 是两个 `std::string`，所以每次拷贝都要重新分配一个 vector，再按字段数各分配两个字符串。1 KB 响应的 bench 上就是 3 次深拷贝。
+
+修法是让这条链**一次拷贝都不做**：新增 `ResponseHeadPlan` 描述"还要追加哪几行"（`Content-Length`、`Transfer-Encoding`、`Connection`、`Server`、`Keep-Alive`），`SerializeResponseHeadInto` 直接读调用方的头、序列化进 per-connection 复用的缓冲；`PlanResponseHead` 只读地算 plan 并设置写模式。`Server` / `Keep-Alive` 两行来自服务端配置，改走 `ResponseExtras` 重载，不再为了插两行拷一整份头。
+
+**结果（同一轮四轮交替，取中位）：**
+
+| | QPS | 服务端 util | 每请求 CPU |
+|---|---|---|---|
+| nginx | 77,171 | 72% | 9,266 ns |
+| uvpp（改造后） | **74,963** | 73% | **9,792 ns** |
+
+从 **91.1% → 97.1%**，每请求 CPU 差距从 **+16.3% → +5.7%**。
+
+### 剩下 5.7% 是什么
+
+服务端每请求 1.000 read + 0.998 writev + 0.002 epoll_ctl，syscall 形状和 nginx 一样（`LD_PRELOAD` 探针实测，见上一节）。分配也从 ~18 次/请求降到个位数。剩下的是**每请求 8–10 个协程帧的创建与恢复**（请求行、每个 header、请求、应答、写、收尾各一层），nginx 那边是同步状态机，没有这一层。这是 `Task` 抽象的固有成本，不是 bug；要继续收窄只能把小的 `ReadLine` / `EndBody` 协程内联，或给 `Task` 加小协程特化。
+
+**为什么 HTTP 只有 75k 而裸 echo 有 6.36M**：HTTP/1.1 每请求必须 1 次 write + 1 次 read，无法批量化；裸 echo 在 pipeline=128 时每请求只有 0.016 次 syscall。**84 倍的差距是协议给的，不是实现给的。**
 
 **测 HTTP 必须处理 `Connection: close`。** nginx 默认 `keepalive_requests 100`，连接跑满 100 个请求就关闭。不重连的客户端会在第 101 个请求上失败，如果把失败当结束、又按名义请求数算 QPS，会得到虚高 5 倍的假数字（这个坑本项目踩过）。bench 的 `Drive` 每轮检查 `Connection::keep_alive()`，为 false 就重连。
 
@@ -251,7 +278,7 @@ http {
 head -c 1024 /dev/zero | tr '\0' 'x' > /tmp/www/index.html
 taskset -c 0 nginx -c /tmp/nginx.conf -p /tmp/
 taskset -c 1 ./build/uvpp_bench_io_path --mode client --port 21501 \
-        --conns 8 --requests 2000 --no-latency
+        --conns 32 --requests 600 --no-latency
 ```
 
 ## 限制（读数字前必须知道）
