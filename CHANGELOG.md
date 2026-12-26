@@ -1,3 +1,11 @@
+## 5.7.17
+
+### PCDN：部署中块数准入（`max_partial_blocks` 背压）
+
+- `Store::PutPiece` 对新的部署中块做准入：`partial_bytes` 已满 `max_partial_blocks` 时返回 `UV_EAGAIN`，不再在半写块之间换出 fd；`Stats` 新增 `partial_rejected`。
+- 已在部署中的同一 bid 继续写不受影响；`Seal` 成功即腾出名额。
+- 测试：`test_block.cc` 增 1 条（50 条）；ON+SQLite+TLS 全量 **1176 项 0 失败**。
+
 ## 5.7.16
 
 ### PCDN：淘汰路径 `unlink` 与 SQLite 删行合并为单事务

@@ -916,9 +916,14 @@ Result<void> Store::PutPiece(const BlockKey& key, Index index, std::span<const s
     return Error(UV_EINVAL);
   }
   if (impl_->index.find(bid) != impl_->index.end()) return Error(UV_EEXIST);
-  if (impl_->partial_fds.find(bid) == impl_->partial_fds.end() &&
-      impl_->partial_fds.size() >= (impl_->options.max_partial_blocks == 0 ? 1 : impl_->options.max_partial_blocks)) {
-    // 上限内按 LRU 换出旧 fd（其 .tmp 保留，下次 pwrite 重新打开）；不丢弃在半写块。
+  // 部署中块数准入：超过 `max_partial_blocks` 的新块直接背压（UV_EAGAIN），
+  // 由调用方等已有块 Seal 后再来；不在半写块之间来回换出，避免把 .tmp 写花。
+  const std::size_t partial_cap =
+      impl_->options.max_partial_blocks == 0 ? 1 : impl_->options.max_partial_blocks;
+  if (impl_->partial_bytes.find(bid) == impl_->partial_bytes.end() &&
+      impl_->partial_bytes.size() >= partial_cap) {
+    ++impl_->stats.partial_rejected;
+    return Error(UV_EAGAIN);
   }
   const int fd = impl_->PartialFdFor(bid, true);
   if (fd < 0) {

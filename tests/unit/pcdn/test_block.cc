@@ -977,3 +977,25 @@ UVPP_TEST(node_block, seal_rename_failure_keeps_tmp_and_reports_error) {
   CHECK_EQ((*store)->size(), static_cast<std::size_t>(0));
   RemoveAll(root);
 }
+
+UVPP_TEST(node_block, partial_blocks_backpressure_above_the_cap) {
+  const std::string root = UniqueRoot("backpressure");
+  auto opened = block::Store::Open(block::Options{root, 64, 16ull << 20, /*max_partial_blocks=*/2});
+  CHECK_TRUE(static_cast<bool>(opened));
+  auto store = std::move(opened).value();
+
+  CHECK_TRUE(static_cast<bool>(store->PutPiece(KeyFor(Bid('a', 1)), 0, PieceBytes(1))));
+  CHECK_TRUE(static_cast<bool>(store->PutPiece(KeyFor(Bid('a', 2)), 0, PieceBytes(2))));
+  // 第三个块超出部署中上限：背压，不换出、不新建 .tmp。
+  auto rejected = store->PutPiece(KeyFor(Bid('a', 3)), 0, PieceBytes(3));
+  CHECK_EQ(rejected.error(), UV_EAGAIN);
+  CHECK_EQ(store->stats().partial_rejected, static_cast<std::uint64_t>(1));
+  // 已在部署中的块继续写不受影响（同一 bid 不占新名额）。
+  CHECK_TRUE(static_cast<bool>(store->PutPiece(KeyFor(Bid('a', 1)), 1, PieceBytes(4))));
+
+  // 发布一个块腾出名额后，第三个块能进来。
+  CHECK_TRUE(static_cast<bool>(store->Seal(KeyFor(Bid('a', 2)))));
+  CHECK_TRUE(static_cast<bool>(store->PutPiece(KeyFor(Bid('a', 3)), 0, PieceBytes(3))));
+  CHECK_EQ(store->stats().partial_rejected, static_cast<std::uint64_t>(1));
+  RemoveAll(root);
+}
