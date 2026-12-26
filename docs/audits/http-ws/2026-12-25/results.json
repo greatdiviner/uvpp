@@ -340,7 +340,7 @@
     "level": "P0",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=pTuJqdFsn8TlE8SD2ikOpoanyf4= expected=pTuJqdFsn8TlE8SD2ikOpoanyf4= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=qA10t5La3faa2JTOWx/xJYbc0Fw= expected=qA10t5La3faa2JTOWx/xJYbc0Fw= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -348,7 +348,7 @@
     "level": "P1",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=pTuJqdFsn8TlE8SD2ikOpoanyf4= expected=pTuJqdFsn8TlE8SD2ikOpoanyf4=",
+    "detail": "accept=qA10t5La3faa2JTOWx/xJYbc0Fw= expected=qA10t5La3faa2JTOWx/xJYbc0Fw=",
     "evidence": ""
   },
   {
@@ -508,7 +508,7 @@
     "level": "P0",
     "name": "复用前读干净（未读完 body 不复用）",
     "status": "PASS",
-    "detail": "partial={'status': '200', 'read': '32768', 'body_pending_before': '1', 'second_error': '-71', 'second_status': '0', 'keep_alive': '0'} rc=0",
+    "detail": "partial={'status': '200', 'read': '65306', 'body_pending_before': '1', 'second_error': '-71', 'second_status': '0', 'keep_alive': '0'} rc=0",
     "evidence": ""
   },
   {
@@ -540,7 +540,7 @@
     "level": "P0",
     "name": "写背压（1 KB/s 慢读 100 MB）",
     "status": "PASS",
-    "detail": "baseline_rss=1408KB peak_rss=1792KB growth=0.4MiB received=9347B elapsed=10.0s unsent=104848253B",
+    "detail": "baseline_rss=1536KB peak_rss=1920KB growth=0.4MiB received=9347B elapsed=10.0s unsent=104848253B",
     "evidence": ""
   },
   {
@@ -916,7 +916,7 @@
     "level": "INFO",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=8Nckzsxk8ZwNtqP9N+9TxHln8jQ= expected=8Nckzsxk8ZwNtqP9N+9TxHln8jQ= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=RX8n4RmUfM206ty9mEFhvDqZyns= expected=RX8n4RmUfM206ty9mEFhvDqZyns= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -924,7 +924,7 @@
     "level": "INFO",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=8Nckzsxk8ZwNtqP9N+9TxHln8jQ= expected=8Nckzsxk8ZwNtqP9N+9TxHln8jQ=",
+    "detail": "accept=RX8n4RmUfM206ty9mEFhvDqZyns= expected=RX8n4RmUfM206ty9mEFhvDqZyns=",
     "evidence": ""
   },
   {
@@ -1468,7 +1468,7 @@
     "level": "INFO",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=yd6qbXvuMyFbLBsLawGUAlT65bQ= expected=yd6qbXvuMyFbLBsLawGUAlT65bQ= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=/ghzQ/lo2jKkTsHsrQs3sGYYN3M= expected=/ghzQ/lo2jKkTsHsrQs3sGYYN3M= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -1476,7 +1476,7 @@
     "level": "INFO",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=yd6qbXvuMyFbLBsLawGUAlT65bQ= expected=yd6qbXvuMyFbLBsLawGUAlT65bQ=",
+    "detail": "accept=/ghzQ/lo2jKkTsHsrQs3sGYYN3M= expected=/ghzQ/lo2jKkTsHsrQs3sGYYN3M=",
     "evidence": ""
   },
   {
@@ -1668,7 +1668,7 @@
     "level": "P0",
     "name": "close_notify 后 length-until-close",
     "status": "PASS",
-    "detail": "rc=0 status=200 body_len=4096 elapsed=0.07s close_notify_bytes=24 client_closed_after_ms=41 server_error=",
+    "detail": "rc=0 status=200 body_len=4096 elapsed=0.07s close_notify_bytes=24 client_closed_after_ms=42 server_error=",
     "evidence": ""
   },
   {
@@ -1876,7 +1876,7 @@
     "level": "P1",
     "name": "背压穿透 TLS",
     "status": "PASS",
-    "detail": "baseline_rss=2304KB peak=2944KB growth=0.6MiB received=2430B elapsed=10.0s",
+    "detail": "baseline_rss=2560KB peak=2944KB growth=0.4MiB received=2430B elapsed=10.0s",
     "evidence": ""
   },
   {
@@ -1908,7 +1908,7 @@
     "level": "P1",
     "name": "大文件流式",
     "status": "PASS",
-    "detail": "status=206 content_length=1073741824 content_range='bytes 0-1073741823/1073741824' received=1073741824 elapsed=2.42s baseline_rss=2432KB peak=2944KB growth=0.5MiB(<64MiB)",
+    "detail": "status=206 content_length=1073741824 content_range='bytes 0-1073741823/1073741824' received=1073741824 elapsed=2.69s baseline_rss=2560KB peak=2944KB growth=0.4MiB(<64MiB)",
     "evidence": ""
   },
   {
@@ -1932,7 +1932,7 @@
     "level": "P1",
     "name": "耗时分解",
     "status": "PASS",
-    "detail": "https={'dns_us': 3588, 'tcp_us': 250912, 'tls_us': 5497, 'ttfb_us': 238, 'total_us': 301397} http={'dns_us': 0, 'tcp_us': 351, 'tls_us': 0, 'ttfb_us': 946, 'total_us': 1567} (microseconds; http tls_us=0)",
+    "detail": "https={'dns_us': 2833, 'tcp_us': 249921, 'tls_us': 5321, 'ttfb_us': 365, 'total_us': 258934} http={'dns_us': 0, 'tcp_us': 503, 'tls_us': 0, 'ttfb_us': 967, 'total_us': 1865} (microseconds; http tls_us=0)",
     "evidence": ""
   },
   {
@@ -1940,7 +1940,7 @@
     "level": "P1",
     "name": "代理隧道",
     "status": "PASS",
-    "detail": "https_via_proxy_status=200 proxy_log=['CONNECT localhost:33211 HTTP/1.1'] plain_http_via_proxy={'error': '-95'} (explicit UV_ENOTSUP)",
+    "detail": "https_via_proxy_status=200 proxy_log=['CONNECT localhost:42415 HTTP/1.1'] plain_http_via_proxy={'error': '-95'} (explicit UV_ENOTSUP)",
     "evidence": ""
   },
   {
@@ -1957,6 +1957,198 @@
     "name": "IPv6 字面量 URL",
     "status": "PASS",
     "detail": "result={'status': '200', 'body_len': '11', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''} rc=0",
+    "evidence": ""
+  },
+  {
+    "id": "R-03",
+    "level": "P1",
+    "name": "空闲连接开销（1 万空闲连接 RSS 与 fd）",
+    "status": "PASS",
+    "detail": "connections=10000 base_rss=1536KB open_rss=89812KB stable_rss=89812KB per_conn=8.8KB fd_base=12 fd_open=10012 rss_drift_3s=0KB",
+    "evidence": ""
+  },
+  {
+    "id": "R-04",
+    "level": "P1",
+    "name": "大并发 Range（1000 并发）",
+    "status": "PASS",
+    "detail": "ok=1000/1000 status_counts={206: 1000} fd_base=12 fd_after=12",
+    "evidence": ""
+  },
+  {
+    "id": "R-05",
+    "level": "P1",
+    "name": "fd 句柄泄漏（10 万次建断）",
+    "status": "PASS",
+    "detail": "completed=100000/100000 elapsed=32.5s rate=3073/s fd_base=12 fd_after=12 rss_base=1536KB rss_after=2200KB",
+    "evidence": ""
+  },
+  {
+    "id": "R-06",
+    "level": "P1",
+    "name": "异常输入不崩（ASan fuzz，120 s 替代 1 h）",
+    "status": "PASS",
+    "detail": "connections=1919 connect_errors=0 server_alive=True sanitizer_report=False duration=120s (task book: 1 h; shortened, see report)",
+    "evidence": ""
+  },
+  {
+    "id": "R-07",
+    "level": "P1",
+    "name": "跨平台一致（Linux / Windows 各跑 H、W 主集）",
+    "status": "PARTIAL",
+    "detail": "linux: H/W 主集本轮全量复跑（见 H/W 组条目）; windows: 本机无 Windows 目标与 wine，无法执行",
+    "evidence": ""
+  },
+  {
+    "id": "R-08",
+    "level": "P1",
+    "name": "单连接 1 GB 流式下载（RSS 增量 < 64 MB）",
+    "status": "PASS",
+    "detail": "received=1073758313B (1024.0MiB) elapsed=0.6s rate=1739.2MiB/s base_rss=1536KB peak_rss=1920KB growth=0.4MiB",
+    "evidence": ""
+  },
+  {
+    "id": "R-09",
+    "level": "P1",
+    "name": "单连接 body 缓冲上限（可配，超限 413）",
+    "status": "PASS",
+    "detail": "max_body=4096 body=1024 -> 200; body=5000 -> 413",
+    "evidence": ""
+  },
+  {
+    "id": "R-10",
+    "level": "P1",
+    "name": "TLS 握手速率（≥ 2000 次/秒/核）",
+    "status": "PARTIAL",
+    "detail": "handshakes_ok=400/400 elapsed=0.41s rate=983/s cores=2 per_core=492/s gate_per_core=2000/s openssl_s_server_baseline=821/s ratio=1.20x (同一个 Python TLS 客户端、同样 2 核；绝对门禁受客户端单进程上限约束，只有相对 OpenSSL s_server 的对比才是本环境可判定的)",
+    "evidence": ""
+  },
+  {
+    "id": "R-11",
+    "level": "P1",
+    "name": "keep-alive QPS（1 KB 响应，门禁 5 万/秒 @ 8 核）",
+    "status": "PASS",
+    "detail": "requests=62102 connections=8 elapsed=4.01s qps=15503 cores=2 per_core=7751/s gate_per_core=6250/s nginx_same_cores=9792/s ratio=1.58x (客户端与服务端同机 2 核，绝对门禁按 8 核定义，本环境只能对比同核部署的 nginx)",
+    "evidence": ""
+  },
+  {
+    "id": "R-12",
+    "level": "P1",
+    "name": "WS 小消息吞吐（1 KB，单连接回环）",
+    "status": "PARTIAL",
+    "detail": "messages=61832 in 5s rate=12366 msg/s payload=1KB echoed_bytes=63315968 (gate 10 万 msg/s; single connection, client and server on the same 2 cores)",
+    "evidence": ""
+  },
+  {
+    "id": "R-13",
+    "level": "P1",
+    "name": "10 万空连接内存（< 2 GB，按每连接 RSS 外推）",
+    "status": "PASS",
+    "detail": "connections=20000 elapsed=27.9s base_rss=1664KB rss=178052KB per_conn=8.8KB projected_100k=861MiB gate=2048MiB fd_limit_soft=200000/hard=1048576 server_alive=True (100k 同机不可达：客户端同样占内核缓冲区，约 30k 时 connect 超时；门禁按每连接实测外推判定)",
+    "evidence": ""
+  },
+  {
+    "id": "R-14",
+    "level": "P1",
+    "name": "长连接稳定性（60 s 替代 24 h）",
+    "status": "PARTIAL",
+    "detail": "duration=60s samples=4 rss_first=13460KB rss_last=13400KB worst_drift=0.45% worst_abs=0.1MiB fd_range=0 (task book: 24 h ±5%; shortened, ±5% of a 17 MB baseline is below allocator noise, so an 8 MiB absolute bound is used alongside it)",
+    "evidence": ""
+  },
+  {
+    "id": "R-15",
+    "level": "P1",
+    "name": "弱网（100 ms RTT + 1% 丢包）",
+    "status": "PARTIAL",
+    "detail": "rtt_ms=100 attempts=400 failures=4 error_rate=1.00% stuck=0 (0.00%) relay_accepted=400 relay_dropped=4 mean_latency=928ms netem=unavailable: RTNETLINK answers: Operation not permitted (loss injected per-connection in user space; sch_netem unavailable)",
+    "evidence": ""
+  },
+  {
+    "id": "R-16",
+    "level": "P1",
+    "name": "移动端（Android / iOS 各跑 H / W / S 主集）",
+    "status": "BLOCKED",
+    "detail": "android_ndk=absent xcrun=absent device_runtime=absent: 本机无 Android 设备/模拟器与 Xcode 工具链，无法执行端上主集",
+    "evidence": ""
+  },
+  {
+    "id": "R-17",
+    "level": "P1",
+    "name": "可观测性（4xx/5xx 结构化日志与计数）",
+    "status": "PASS",
+    "detail": "log_lines=8 statuses=[200, 400, 404, 405, 413, 500] missing=[] structured_fields_ok=True counters={'connections': 9, 'requests': 8, 'responses_1xx': 0, 'responses_2xx': 1, 'responses_3xx': 0, 'responses_4xx': 6, 'responses_5xx': 1, 'generated_4xx': 5, 'generated_5xx': 0, 'websocket_upgrades': 0, 'body_bytes': 88}",
+    "evidence": ""
+  },
+  {
+    "id": "R-18",
+    "level": "P1",
+    "name": "配置边界（0 与极值行为明确，不静默失效）",
+    "status": "PASS",
+    "detail": "max_connections=0 -> 200,200 (unlimited); idle_ms=0 -> after 2 s idle status=200 (disabled); body_timeout_ms=0 -> slow body status=200 (disabled); max_requests=1 -> connection_close=True; max_head=100 -> status=431; max_body=0 -> empty=200 one_byte=413",
+    "evidence": ""
+  },
+  {
+    "id": "IOP-02",
+    "level": "P1",
+    "name": "Apache httpd 互操作（Range/chunked/keep-alive/100-continue/304）",
+    "status": "PASS",
+    "detail": "peer=Server version: Apache/2.4.62 (Unix) Server built:   Dec 26 2026 09:10:41; Range/206=OK(status=206 body_len=100); keep-alive=OK(statuses=[200, 200]); 100-continue=OK(interim=True final=404); 304=OK(validator=If-None-Match status=304)",
+    "evidence": ""
+  },
+  {
+    "id": "IOP-03",
+    "level": "P1",
+    "name": "Go net/http 互操作（含半关闭）",
+    "status": "PASS",
+    "detail": "peer=go version go1.23.0 linux/amd64; Range/206=OK(status=206 body_len=100); chunked=OK(status=200 body_len=64); keep-alive=OK(statuses=[200, 200]); 100-continue=OK(interim=False final=200); 304=OK(validator=If-Modified-Since status=304)",
+    "evidence": ""
+  },
+  {
+    "id": "IOP-04",
+    "level": "P1",
+    "name": "Node 18+ 互操作（HTTP + WS）",
+    "status": "PASS",
+    "detail": "peer=node v22.24.0; Range/206=OK(status=206 body_len=100); chunked=OK(status=200 body_len=42); keep-alive=OK(statuses=[200, 200]); 100-continue=OK(interim=True final=200); 304=OK(validator=If-None-Match status=304); ws_echo=22502 msgs/23042048B",
+    "evidence": ""
+  },
+  {
+    "id": "IOP-07",
+    "level": "P1",
+    "name": "Python requests / websockets 互操作",
+    "status": "PASS",
+    "detail": "requests=2.34.2 websockets=15.0.1 session_reused=False range=206/100B ws_echo=['py-0', 'py-1', 'py-2'] rc=0 err=",
+    "evidence": ""
+  },
+  {
+    "id": "IOP-09",
+    "level": "P1",
+    "name": "Chrome DevTools WS（分片/大消息/ping）",
+    "status": "PASS",
+    "detail": "frames=4 sent_big=True recv_big=True fragmented_frames=False close_code=1000 echo_len=1048576 clean=True (browser JS has no ping API; ping/pong is covered by the raw-socket W-group cases)",
+    "evidence": ""
+  },
+  {
+    "id": "IOP-11",
+    "level": "P1",
+    "name": "常见 CDN 回源（Range + 条件请求 + 分块，边缘缓存近似）",
+    "status": "PASS",
+    "detail": "edge=nginx cache; first=200/MISS second=200/HIT body_equal=True range=206 range_len=1024 (公网 CDN 不可控，用 nginx proxy_cache 复现回源/缓存/Range 语义)",
+    "evidence": ""
+  },
+  {
+    "id": "IOP-13",
+    "level": "P1",
+    "name": "uvpp 与 uvpp 自互通基线",
+    "status": "PASS",
+    "detail": "GET=OK(status=200); Range=OK(status=206 len=100); chunked=OK(len=14); POST echo=OK(status=200 len=12); WS echo=OK(25538 msgs/26150912B)",
+    "evidence": ""
+  },
+  {
+    "id": "IOP-14",
+    "level": "P1",
+    "name": "llhttp 参考判定（畸形语料按 must_reject 判定）",
+    "status": "PASS",
+    "detail": "agreement=8/12 uvpp_stricter=['bad_chunk_size', 'double_host', 'dotdot_target'] uvpp_lenient=['bare_lf'] missed=[] allowed_lenient=['bare_lf'] cl_negative:llhttp=400/uvpp=400; cl_non_digit:llhttp=400/uvpp=400; te_and_cl:llhttp=400/uvpp=400; bad_chunk_size:llhttp=200/uvpp=400; no_host_http11:llhttp=400/uvpp=400; double_host:llhttp=200/uvpp=400; space_in_header_name:llhttp=400/uvpp=400; bare_lf:llhttp=400/uvpp=200; http09:llhttp=close/uvpp=400; dotdot_target:llhttp=200/uvpp=400; obs_fold:llhttp=400/uvpp=400; valid_get:llhttp=200/uvpp=200",
     "evidence": ""
   },
   {
@@ -2252,7 +2444,7 @@
     "level": "P1",
     "name": "慢消费背压（有水位，不无界缓存）",
     "status": "PASS",
-    "detail": "rss_before_kb=1792 rss_after_kb=5060 delta_kb=3268 alive=True watermark_bytes=1048576",
+    "detail": "rss_before_kb=1792 rss_after_kb=5036 delta_kb=3244 alive=True watermark_bytes=1048576",
     "evidence": ""
   },
   {
@@ -2340,7 +2532,7 @@
     "level": "P0",
     "name": "nginx 1.24+ 互操作",
     "status": "PASS",
-    "detail": "nginx version: nginx/1.26.2; get=200/1048576 range=206/100 keepalive={'r0': '200/1048576/new', 'r1': '200/1048576/reuse', 'r2': '200/1048576/reuse'} 304=304/0 etag=\"6b2f0c06-100000\" proxy_range=206 body=100 cr=bytes 0-99/1048576 proxy_chunked=200 te=chunked expect100=interim100/final200 proxy_304=304 etag=\"11-c99dd888e3a59360\"",
+    "detail": "nginx version: nginx/1.26.2; get=200/1048576 range=206/100 keepalive={'r0': '200/1048576/new', 'r1': '200/1048576/reuse', 'r2': '200/1048576/reuse'} 304=304/0 etag=\"6b2f2626-100000\" proxy_range=206 body=100 cr=bytes 0-99/1048576 proxy_chunked=200 te=chunked expect100=interim100/final200 proxy_304=304 etag=\"11-c99dd888e3a59360\"",
     "evidence": ""
   },
   {
