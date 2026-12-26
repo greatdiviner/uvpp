@@ -52,7 +52,9 @@
 | **R5** | T7、T8 | `redis_pool.{h,cc}`、`redis_subscriber.{h,cc}`、单测 §18.6/§18.7 | R4 + R3 | 上限/等待/超时/取消/丢弃/`Clear` 全覆盖；订阅态拒 `Execute`；`Reattach` 按内部订阅表重订阅 |
 | **R6** | T9 | `redis_client.h` 门面、`RedisExecutor` 适配、`MemoryRedis`、PCDN `KeyBuilder` 对接、`metrics::MetricSink` 指标、集成与压测 §18.8/§18.9，并**补做 P3 的真 Redis `SCAN` 验收项** | R5 | digest 三种边界（全 `0x00`、含 `:`、含 `\r`）key 往返；`SCAN` 10 万二进制 key 全部可解析；层检查通过；真 Redis 项按 §2-8 标注环境条件 |
 
-与主线的次序：R1/R2 只依赖 core，可与 PCDN 其他批次并行；**P4 之后的索引服务才需要真实 Redis 连接**，因此 R3–R5 排在 PCDN P4 之前完成即可；信令 v2 的 `RoutingStore` 复用 R5 之后的 `Client`，不另写。
+与主线的次序：R1/R2 只依赖 core，可与 PCDN 其他批次并行。**PCDN P4/P5 已交付（v5.6.3 / v5.6.4），但索引服务真正接 Redis 连接的那一步仍卡在 R3–R5**：P3 的 `RedisIndex` 只依赖最窄的 `pcdn::resource::RedisCommandPort`（进 pipeline 字节、出应答字节），`RedisCommandPort` 的 RESP2 客户端实现就是 R3–R5；在此之前索引服务只能用进程内假端口（`tests/unit/pcdn/fake_redis_port.h`）验证。信令 v2 的 `RoutingStore` 复用 R5 之后的 `Client`，不另写。
+
+状态（2026-12-26）：R1–R6 **全部未开始**；任务书复查仍为 revision 5，与本文写入时一致。
 
 ---
 
