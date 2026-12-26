@@ -256,6 +256,7 @@ Task<Result<void>> Connection::Handshake(CancelToken token) {
 }
 
 Task<Result<Reply>> Connection::Execute(const Command& command, CancelToken token) {
+  if (subscriber_mode_) co_return Error(UV_EBUSY);
   if (poisoned_ || busy_) co_return Error(UV_EBUSY);
   if (!handshaken_) co_return Error(UV_EPROTO);
   if (command.argc() == 0) co_return Error(UV_EINVAL);
@@ -289,6 +290,7 @@ Task<Result<BatchResult>> Connection::Pipeline(std::span<const Command> commands
 
 Task<Result<BatchResult>> Connection::Pipeline(std::span<const Command> commands, const PipelineOptions& options,
                                                CancelToken token) {
+  if (subscriber_mode_) co_return Error(UV_EBUSY);
   if (poisoned_ || busy_) co_return Error(UV_EBUSY);
   if (!handshaken_) co_return Error(UV_EPROTO);
   for (const Command& command : commands) {
@@ -491,6 +493,86 @@ Task<Result<std::shared_ptr<Connection>>> DirectDialer::Open(const Endpoint& end
     co_return Error(handshake.error());
   }
   co_return Result<std::shared_ptr<Connection>>(std::move(connection));
+}
+
+Result<void> Connection::EnterSubscriberMode() {
+  if (poisoned_ || busy_) return Error(UV_EBUSY);
+  if (!handshaken_) return Error(UV_EPROTO);
+  subscriber_mode_ = true;
+  return Result<void>{};
+}
+
+Task<Result<void>> Connection::SubscriberWrite(const Command& command, CancelToken token) {
+  if (!subscriber_mode_) co_return Error(UV_EPROTO);
+  if (poisoned_ || busy_) co_return Error(UV_EBUSY);
+  if (command.argc() == 0) co_return Error(UV_EINVAL);
+
+  std::string request;
+  const int encoded = command.Encode(request);
+  if (encoded < 0) co_return Error(encoded);
+
+  busy_ = true;
+  UVPP_DEFER(busy_ = false);
+
+  auto armed = Timeout::Arm(loop(), token, options_.command_timeout);
+  if (!armed) co_return Error(armed.error());
+  Timeout timeout = std::move(*armed);
+
+  auto written = co_await stream_->Write(request, timeout.token());
+  if (!written) {
+    const int error = MapDeadline(written.error(), timeout);
+    timeout.Disarm();
+    Poison();
+    Close();
+    co_return Error(error);
+  }
+  timeout.Disarm();
+  co_return Result<void>{};
+}
+
+Task<Result<Reply>> Connection::SubscriberRead(CancelToken token) {
+  if (!subscriber_mode_) co_return Error(UV_EPROTO);
+  if (poisoned_ || busy_) co_return Error(UV_EBUSY);
+
+  busy_ = true;
+  UVPP_DEFER(busy_ = false);
+
+  auto armed = Timeout::Arm(loop(), token, options_.command_timeout);
+  if (!armed) co_return Error(armed.error());
+  Timeout timeout = std::move(*armed);
+
+  for (;;) {
+    Reply reply;
+    const int parsed = reader_.Next(&reply);
+    if (parsed == 1) {
+      timeout.Disarm();
+      co_return Result<Reply>(std::move(reply));
+    }
+    if (parsed < 0) {
+      timeout.Disarm();
+      Poison();
+      Close();
+      co_return Error(parsed);
+    }
+
+    auto chunk = co_await stream_->Read(timeout.token());
+    if (!chunk) {
+      const int error = MapDeadline(chunk.error(), timeout);
+      timeout.Disarm();
+      if (error == UV_ETIMEDOUT || error == UV_ECANCELED) co_return Error(error);
+      Poison();
+      Close();
+      co_return Error(error);
+    }
+    if (chunk->empty()) continue;
+    const int fed = reader_.Feed(*chunk);
+    if (fed < 0) {
+      timeout.Disarm();
+      Poison();
+      Close();
+      co_return Error(fed);
+    }
+  }
 }
 
 bool Connection::healthy() const noexcept {

@@ -1,3 +1,25 @@
+## 5.7.1
+
+### Redis 客户端 R5：连接池与订阅（v5.7.1）
+
+- **连接池（`<uvpp/store/redis/redis_pool.h>`）**：新增 `PoolOptions`（`max_idle`/`max_total`/`acquire_timeout`/
+  `idle_timeout`/`validate_on_acquire`）、move-only `Lease`（`Release`/`conn`/`operator->`/`operator*`/`operator bool`）、
+  `Pool`（`Create` 4 参及带 `Connection::DialOptions` 的 5 参重载、`Acquire`/`Clear`/`Close`/`idle`/`total`）。`Acquire`
+  以一次 `acquire_timeout` 预算覆盖排队、拨号、握手与 `PING` 校验；优先复用 idle 并按 `idle_timeout` 淘汰过期连接；
+  `validate_on_acquire` 仅认 `+PONG`，失败 Poison+Close 后最多重取一次，仍失败返回该错误。租约归还时对 closed/
+  不健康/`max_idle==0`/idle 已满直接销毁；`Close` 丢弃 idle 并唤醒等待者返 `UV_EBUSY`；等待者可取消返
+  `UV_ECANCELED`、超时返 `UV_ETIMEDOUT`。
+- **订阅（`<uvpp/store/redis/redis_subscriber.h>`）**：新增 `Message{Kind, channel, payload, count}` 与
+  `Subscriber`（`Create`/`Subscribe`/`Unsubscribe`/`Ping`/`Next`/`Reattach`/`is_subscribed`/`channel_count`/
+  `connection`）。订阅复用同一 RESP2 `Reader`，`Next` 解码 `subscribe`/`unsubscribe`/`message`/`pong`，未知首项或
+  形状不对返 `UV_EPROTO`；`Reattach` 先在新连接完成握手与订阅态切换并按内部订阅表逐条重订阅，全部成功后才切换。
+- **`Connection` 订阅态钩子**：新增 `EnterSubscriberMode`/`subscriber_mode`/`SubscriberWrite`/`SubscriberRead`；
+  订阅态下 `Execute`/`Pipeline` 返回 `UV_EBUSY`；`SubscriberRead` 超时/取消不 Poison 且保留半帧，其它传输/协议错
+  Poison+Close。
+- **测试**：新增 `tests/unit/store/test_redis_pool.cc`（9 项）与 `tests/unit/store/test_redis_subscriber.cc`（7 项），
+  仅 `UVPP_REDIS=ON` 编译登记。ON+TLS 全量 1187 项 0 失败；OFF 构型 1130 项 0 失败且无 `store::redis` 符号；
+  `check_layers.py` 通过。
+
 ## 5.7.0
 
 ### PCDN P7：规格回流对齐（命名 + Redis 热索引 key 可见 ASCII）（v5.7.0）

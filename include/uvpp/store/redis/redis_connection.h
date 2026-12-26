@@ -302,6 +302,28 @@ class UVPP_API Connection final : public std::enable_shared_from_this<Connection
   Task<Result<BatchResult>> Pipeline(std::span<const Command> commands, const PipelineOptions& options,
                                      CancelToken token = {});
 
+  // -------------------------------------------------------------------------
+  // 订阅态钩子（任务书 §12；只由 store::redis::Subscriber 使用）
+  // -------------------------------------------------------------------------
+  //
+  // 一条订阅连接同时承载命令确认与服务器推送，不能再走 request/reply 的
+  // Execute/Pipeline。进入订阅态后这两者一律 `UV_EBUSY`；Subscriber 改用下面
+  // 三个受控入口：写一条命令不读回复、读一帧不写、以及状态查询。
+
+  /// 进入订阅态（幂等）。要求已握手、空闲、未 Poison；否则 `UV_EBUSY`/`UV_EPROTO`。
+  Result<void> EnterSubscriberMode();
+
+  /// 是否已进入订阅态。
+  bool subscriber_mode() const noexcept { return subscriber_mode_; }
+
+  /// 订阅态写一条命令（不读回复）。只能在本连接已进入订阅态时调用（否则 `UV_EPROTO`）；
+  /// 空闲性、编码、`command_timeout` 与 token 规则同 Execute；任何失败 Poison + Close。
+  Task<Result<void>> SubscriberWrite(const Command& command, CancelToken token = {});
+
+  /// 订阅态读一帧（不写）。超时/取消不改连接状态（Reader 保留已收半帧，下一次可继续读完），
+  /// 其它传输/协议错误 Poison + Close。仅订阅态可用（否则 `UV_EPROTO`）。
+  Task<Result<Reply>> SubscriberRead(CancelToken token = {});
+
   /// Handshake completed, not poisoned, and the underlying stream still open.
   bool healthy() const noexcept;
 
@@ -347,6 +369,7 @@ class UVPP_API Connection final : public std::enable_shared_from_this<Connection
   bool handshaken_ = false;
   bool busy_ = false;
   bool poisoned_ = false;
+  bool subscriber_mode_ = false;
   std::uint32_t setname_failures_ = 0;
 };
 

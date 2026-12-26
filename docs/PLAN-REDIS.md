@@ -51,12 +51,12 @@
 | **R2** ✅ v5.6.5 | T1、T2、T3 | `redis_resp.h`（`Command` 编码 + `Reader` 状态机 + `Limits`）、`redis_error.h`（`Classify`）、单测 §18.1/§18.2/§18.3 | R1 | 逐字节比对；每条合法帧的**每个截断前缀**返回 0；五类上限各有拒绝用例；`MOVED`/`ASK` 解析出 slot 与端点；ASan 干净 |
 | **R3** ✅ v5.6.6 | T4、T6 | `redis_connection.{h,cc}`、`redis_timeout.h`、握手（AUTH/SELECT/CLIENT SETNAME）、TLS 接线、单测 §18.4 | R2 | 独占 `UV_EBUSY`、`SetReadChunk(1)` 分片重组、四类失败一律 Poison + Close；不发 `HELLO`；`UVPP_TLS=OFF` 时建连返回 `UV_ENOTSUP` |
 | **R4** ✅ v5.6.7 | T5 | `Pipeline`、`CommandOutcome`/`BatchResult`、`SlotCache`、单测 §18.5 | R3（只需接口签名，可与 R3 并行起草） | 按条重放、`ASKING` 与重放命令逐字节相邻、`CROSSSLOT` 不重试、`outcomes` 与输入严格同序；**不存在整批重发路径**（评审项） |
-| **R5** | T7、T8 | `redis_pool.{h,cc}`、`redis_subscriber.{h,cc}`、单测 §18.6/§18.7 | R4 + R3 | 上限/等待/超时/取消/丢弃/`Clear` 全覆盖；订阅态拒 `Execute`；`Reattach` 按内部订阅表重订阅 |
+| **R5** ✅ v5.7.1 | T7、T8 | `redis_pool.{h,cc}`、`redis_subscriber.{h,cc}`、单测 §18.6/§18.7 | R4 + R3 | 上限/等待/超时/取消/丢弃/`Clear` 全覆盖；订阅态拒 `Execute`；`Reattach` 按内部订阅表重订阅 |
 | **R6** | T9 | `redis_client.h` 门面、`RedisExecutor` 适配、`MemoryRedis`、PCDN `KeyBuilder` 对接、`metrics::MetricSink` 指标、集成与压测 §18.8/§18.9，并**补做 P3 的真 Redis `SCAN` 验收项** | R5 | 按 rev17 §16.2：`KeyBuilder` 可见 ASCII（`file_index:v1:` + 64 位小写 `file_id_sha256_hex` + `.` + 无前导零 `block_id`；`file_meta:v1:` + `file_id_sha256_hex`）；合法 key 往返，大写 hex、前导零 `block_id`、多一个点号、含空格或换行全部拒绝；`ParseBlockKey` 解码回 32 字节 `file_id_sha256`；`SCAN` 10 万可见 ASCII key 全部可解析；value 与参数二进制安全（含 `0x00` 与 `\r\n`）仍须覆盖；层检查通过；真 Redis 项按 §2-8 标注环境条件 |
 
 与主线的次序：R1/R2 只依赖 core，可与 PCDN 其他批次并行。**PCDN P4/P5 已交付（v5.6.3 / v5.6.4），但索引服务真正接 Redis 连接的那一步仍卡在 R3–R5**：P3 的 `RedisIndex` 只依赖最窄的 `pcdn::resource::RedisCommandPort`（进 pipeline 字节、出应答字节），`RedisCommandPort` 的 RESP2 客户端实现就是 R3–R5；在此之前索引服务只能用进程内假端口（`tests/unit/pcdn/fake_redis_port.h`）验证。信令 v2 的 `RoutingStore` 复用 R5 之后的 `Client`，不另写。
 
-状态（2026-12-26）：**R1、R2 已交付（v5.6.5），R3 已交付（v5.6.6），R4 已交付（v5.6.7）**，R5–R6 未开始；任务书复查已更新到 **revision 17**（见 §8）。R1–R4 的协议、连接与 Pipeline 实现不依赖 key 文本格式，不受 rev17 影响；受影响的只有 R6 的 `KeyBuilder`/`ParseBlockKey`/`SCAN` 验收口径与风险条目的表述。
+状态（2026-12-26）：**R1、R2 已交付（v5.6.5），R3 已交付（v5.6.6），R4 已交付（v5.6.7），R5 已交付（v5.7.1）**，R6 未开始；任务书复查已更新到 **revision 17**（见 §8）。R1–R5 的协议、连接、Pipeline、连接池与订阅实现不依赖 key 文本格式，不受 rev17 影响；受影响的只有 R6 的 `KeyBuilder`/`ParseBlockKey`/`SCAN` 验收口径与风险条目的表述。
 
 R1/R2 落地记录：`include/uvpp/store.h` 空壳伞头 + `cmake/modules/store.cmake` + `check_layers.py` 新增 `store` 模块（`pcdn → store` 入依赖集）+ `UVPP_REDIS` option + `UVPP_HAS_REDIS`；协议层 `redis_resp.h`/`redis_error.h` 为 header-only（R1 不需要任何 `.cc`，`UVPP_STORE_REDIS_SOURCES` 暂空，R3 起填）；R2 交付 `Command`/`Reply`/`Limits`/`Reader`/`Classify`，单测 23 项（§18.1 6 条 + §18.2 10 条 + §18.3 4 条 + 3 条裁决项）。裁决：`Command::Encode` 返回 `int`（`UV_EINVAL`）；`Classify` header-only；`HasPending()` 指「帧结束后未消费的字节」。**未达成（随 R3）**：Connection / Pool / Subscriber / Client 与 §18.4–§18.8 真 Redis 项。
 
@@ -98,6 +98,24 @@ R4 落地记录（v5.6.7）：按任务书 §4 的 7 头文件清单不拆新头
 `uvpp::store::redis`；ASan/UBSan 模块 harness 22 项 0 失败（新 TU + 测试 TU 插桩，链接非插桩 Release `libuvpp.a`）。
 **未达成（随 R5–R6）**：`Pool`/`Lease`（R5）、`Subscriber`（R5）、`Client`/`RedisExecutor`/`MemoryRedis`/指标/P3 真
 Redis SCAN（R6）、§18.8 真 Redis 项（待环境）、DirectDialer 的 TLS 重定向未另写用例（复用 R3 已验证的 Dial+TLS 路径）。
+
+R5 落地记录（v5.7.1）：`redis_connection.{h,cc}` 增加订阅态钩子（`EnterSubscriberMode`/`subscriber_mode`/
+`SubscriberWrite`/`SubscriberRead`），`Execute`/`Pipeline` 在订阅态首行返回 `UV_EBUSY`；`SubscriberRead` 的
+超时/取消（`UV_ETIMEDOUT`/`UV_ECANCELED`）不 Poison、保留 Reader 半帧，其余传输/协议错 Poison+Close；新增
+`redis_pool.{h,cc}`（`PoolOptions`、move-only `Lease`、`Pool::Create` 4 参及带 `DialOptions` 的 5 参重载、
+`Acquire`/`Return`/`Clear`/`Close`/`idle`/`total`；`Acquire` 一次 `acquire_timeout` 预算覆盖等待+拨号+握手+PING
+校验，`validate_on_acquire` 失败最多重取一次）与 `redis_subscriber.{h,cc}`（`Message`、`Subscribe`/`Unsubscribe`/
+`Ping`/`Next`/`Reattach`；`Reattach` 仅在新连接 Handshake+EnterSubscriberMode 且按内部 `std::set` 订阅表逐条
+`SUBSCRIBE` 全部成功后切换）。裁决：① `Pool::Acquire` 先复用 idle，失效/超 idle 淘汰；`validate_on_acquire` 发
+`PING` 仅认 `+PONG`，失败 Poison+Close+`--total`+WakeOne，异常重取一次仍失败直接返回该错误；② `Return` 对
+closed/不健康/`max_idle==0`/idle 已满直接 Close 并 `--total`；③ `Close` 置 closed、丢 idle、唤醒所有等待者返
+`UV_EBUSY`；④ `SubscriberRead` 超时/取消保留连接与半帧；⑤ `Pool::Create` 校验 loop/endpoint/`max_total>=1`/
+`max_idle<=max_total`/负超时/db/command_timeout → `UV_EINVAL`。测试新增 `tests/unit/store/test_redis_pool.cc`
+（9 项）与 `tests/unit/store/test_redis_subscriber.cc`（7 项），仅 `UVPP_REDIS=ON` 编译登记：上限等待与超时、
+取消、租约回收与毒化销毁、PING 校验重取一次/放弃、idle 超时淘汰、`Clear`/`Close` 拒绝、选项校验；订阅确认与
+消息载荷、订阅态拒 Execute/Pipeline、`Reattach` 重订阅、断线 EOF、退订/PING/编解码边界、超时保留半帧。
+ON+TLS 构型全量 1187 项 0 失败；OFF 构型 1130 项 0 失败且 `nm` 无 `uvpp::store::redis`；`check_layers.py` OK。
+**未达成（随 R6）**：`Client`/`RedisExecutor`/`MemoryRedis`/指标/P3 真 Redis SCAN、§18.8 真 Redis 项（待环境）。
 
 ---
 

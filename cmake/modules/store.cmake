@@ -6,4 +6,6 @@
 
 set(UVPP_STORE_REDIS_SOURCES
   src/store/redis/redis_connection.cc
+  src/store/redis/redis_pool.cc
+  src/store/redis/redis_subscriber.cc
 )
