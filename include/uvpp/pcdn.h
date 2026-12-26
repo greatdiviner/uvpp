@@ -7,10 +7,9 @@
 #pragma once
 
 #include <uvpp/pcdn/block.h>
-#include <uvpp/pcdn/deploy_task.h>
+// deploy_task.h / pcdn_server.h are rewritten against the new Store API in NB4.
 #include <uvpp/pcdn/heat.h>
 #include <uvpp/pcdn/pcdn_scheduler.h>
-#include <uvpp/pcdn/pcdn_server.h>
 #include <uvpp/pcdn/piece.h>
 #include <uvpp/pcdn/resource.h>
 #include <uvpp/pcdn/resource/catalog.h>

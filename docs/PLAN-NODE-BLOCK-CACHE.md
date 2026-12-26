@@ -42,11 +42,27 @@
 
 | 批次 | 覆盖任务 | 交付物 | 依赖 | 完成判据 |
 | --- | --- | --- | --- | --- |
-| **NB1** | T0、T1、T8 | `BlockKey` 与 `bid` 编解码（两个正则、`.tmp` 处理）；16 桶目录与 `version`；启动扫描重建内存索引、子目录名与 `bid[0]` 校验、旧布局清空 + `layout_reset`；`Options`/`Stats`/`Info` 新签名的骨架 | 无 | 标识 8 + 目录 6 + 迁移 3 = 17 条用例全绿；`Parse` 大小写/前导零/多点/长度边界拒绝；旧 `blocks/<group16hex>/` 被清空 |
+| **NB1 ✅ v5.7.3** | T0、T1、T8 | `BlockKey` 与 `bid` 编解码（两个正则、`.tmp` 处理）；16 桶目录与 `version`；启动扫描重建内存索引、子目录名与 `bid[0]` 校验、旧布局清空 + `layout_reset`；`Options`/`Stats`/`Info` 新签名的骨架 | 无 | 标识 8 + 目录 6 + 迁移 3 = 17 条用例全绿；`Parse` 大小写/前导零/多点/长度边界拒绝；旧 `blocks/<group16hex>/` 被清空 |
 | **NB2** | T3、T4 | `meta.db` 单表 `block_meta`（五列 + `idx_last_used`）；WAL/`synchronous`/`busy_timeout`；发布同步 INSERT、30 s 批量增量 UPSERT、对账（表有盘无删行 / 盘有表无插行摘要 NULL / 两边都有留 `last_used_ms`）、flush 失败并回与降级；内存黑名单 + `verify.log` | NB1 | 存储 10 + 发布中黑名单/失败计数相关条目通过；增量 UPSERT 交错不丢；`Seal` 返回前该行已可查；表损坏降级 |
 | **NB3** | T2、T5 | `.tmp` 生命周期（乱序 `pwrite` → `fsync` → `rename` → `fsync(dir)`，注入计数验证恰好 2 次 fsync）；`max_partial_blocks` + `partial_fd_lru`；块级 SHA-256 校验、片级 XXH64 现算（不落盘）；`pread` range、尾块长度；`heat.Record(bid, now, weight=bytes)` 接线；命中路径 `open` 成功才算命中 | NB1、NB2 | 发布 9 + 校验 4 + 读写 7 条通过；未命中/黑名单返 `UV_ENOENT`、摘要不符 `UV_EIO` + `Stats.failures++`；目录里没有侧车文件 |
 | **NB4** | T6、T7 | 两段式淘汰（双配额、stat 累计、`Stats` 计数）；改写调用方 `deploy_task.h`、`pcdn_server.h`、`uvpp/pcdn.h` 与 `test_block.cc`、`test_deploy_task.cc`、`test_pcdn_server.cc`；`Group = XXH64(bid)` 内存别名给 `piece::Cache` | NB3 | 淘汰 6 + 并发 5 条通过；全仓 ON+SQLITE 构型全量测试 0 失败；默认 OFF 构型构建/测试通过（节点缓存测试未登记或跳过） |
 | **NB5** | T9 | 58 条用例补齐与崩溃点矩阵 7 行故障注入；`check_layers.py`（`pcdn` 不新增越界依赖）；`CHANGELOG.md` 5.8.0 条目（布局不兼容、清空重建）；CI 增加 `UVPP_PCDN_NODE_CACHE=ON + UVPP_PLUGIN_STORE_SQLITE=ON` 作业 | 全部 | 交付定义逐条满足：ON+SQLITE 构建通过、ctest 全绿；58 条落地且 7 个崩溃点各有注入用例；层检查通过；CHANGELOG 写明 `layout_reset` |
+
+### NB1 落地记录（v5.7.3）
+
+- 已落地：`BlockKey`/`bid` 编解码、`Options`/`Info`/`Stats` 新签名、`version`（"1 1"）与 16 桶目录、
+  启动扫描（`.tmp` 清理、`misplaced` 删除、非法文件名与 8192 非整数倍删除）、旧布局清空 + `logs/lifecycle.log`
+  的 `layout_reset`；`Open/Get/Exists/List/size/bytes` 可用；17 条用例全绿（标识 8 / 目录 6 / 迁移 3）。
+- 构建：`UVPP_PCDN_NODE_CACHE` 默认 OFF，ON 未带 SQLite 时 `FATAL_ERROR`；ON 链 `SQLite::SQLite3` 并定义
+  `UVPP_HAS_PCDN_SQLITE=1`。
+- 偏差与未达成：
+  1. 任务书 §3 写总长 65–71，实际 64 hex + `.` + ≥1 位十进制最小为 66；实现按 66–71（`kBidMinLen=66`）。
+  2. `deploy_task.h` / `pcdn_server.h` 仍绑定旧 `block::Store`，本批暂从 `uvpp/pcdn.h` 摘除，对应测试
+     `test_pcdn_server.cc`、`test_deploy_task.cc` 与旧 `test_block.cc` 未登记，待 NB4 按新 API 改写后恢复。
+     因此 ON 1120 / OFF 1101，较上批 ON 1201 / OFF 1130 减少的是这三个旧测试。
+  3. `PutPiece/Seal/Verify/Read/Erase` 仍是骨架返回 `UV_ENOTSUP`；SQLite 表与元信息、黑名单、发布序列、
+     校验、淘汰均在 NB2–NB4，未执行即未宣称。
+  4. 子目录名非法（非单个 0–9a-f）时整棵删除，未计入 `misplaced`（`misplaced` 只统计合法 bid 放错桶）。
 
 建议实现顺序（与任务书 §21 一致）：`NB1 → NB2 → NB3 → NB4 → NB5`（先立 `BlockKey`/目录和表，再写发布/读写，最后改调用方与补崩溃注入）。
 

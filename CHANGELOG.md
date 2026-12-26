@@ -1,3 +1,23 @@
+## 5.7.3
+
+### PCDN 节点块缓存 NB1：`BlockKey` / 16 桶目录 / version / 启动扫描与旧布局清理
+
+- **破坏性布局重做第一步**：`<uvpp/pcdn/block.h>` 改为内容寻址接口：`BlockKey{file_id_sha256_hex[64], block_id}`
+  与 `ToBid()` / `Parse()`（已发布与 `.tmp` 两态、小写 hex、无前导零、唯一 `.`、`block_id <= 524287`、长度 66–71）；
+  删除 `State` / `quarantine` / `meta` 旧 API。
+- **可选开关**：新增 `UVPP_PCDN_NODE_CACHE`（默认 OFF）。ON 时要求 `UVPP_PLUGIN_STORE_SQLITE=ON`，否则配置阶段
+  `FATAL_ERROR`；接入 `SQLite::SQLite3` 与 `UVPP_HAS_PCDN_SQLITE=1`。OFF 构型不编译 `block::Store`。
+- **目录与启动**：`version`（`"1 1"`，缺失或 `<1` 清空 `blocks/` 与 `quarantine/` 并写 `logs/lifecycle.log`
+  的 `layout_reset`，版本/fanout 不匹配拒绝启动）；16 个一级桶 `blocks/0..f`；启动扫描删除 `.tmp`
+  （`partial_discarded`）、删除子目录名与 `bid[0]` 不符的文件（`misplaced`）、非法名与尺寸非 8192 倍数的文件；
+  重建内存索引，提供 `Get/Exists/List/size/bytes`。
+- **未完成（NB2–NB4）**：`PutPiece/Seal/Verify/Read/Erase` 当前返回 `UV_ENOTSUP`；SQLite `block_meta` 尚未接线。
+  `deploy_task.h` / `pcdn_server.h` 暂时不进入 `uvpp/pcdn.h`，其三个旧测试（`test_block.cc` 旧版、
+  `test_pcdn_server.cc`、`test_deploy_task.cc`）暂未登记，待 NB4 按新 API 改写后恢复。
+- **测试**：`tests/unit/pcdn/test_block.cc` 重写为 17 条（标识 8 / 目录 6 / 迁移 3）。
+- **验证**：ON+SQLite+TLS 全量 1120 项 0 失败；OFF 全量 1101 项 0 失败且无 `uvpp::block::` 符号；
+  `check_layers.py` 与 `check_include_guards.py` 通过。
+
 ## 5.7.2
 
 ### Redis 客户端 R6：`Client` 门面 / `RedisExecutor` / `MemoryRedis` / 指标接线（v5.7.2）

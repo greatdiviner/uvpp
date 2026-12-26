@@ -1,10 +1,11 @@
-// 块存储测试（uvpp::block::Store）。
+// 节点块缓存 NB1 测试：BlockKey/bid 编解码、16 桶目录与 version、启动扫描、旧布局迁移。
 //
 // SPDX-License-Identifier: MIT
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -16,15 +17,13 @@
 namespace {
 
 namespace block = uvpp::block;
-using uvpp::Result;
 
-/// 临时根目录：`<tmp>/uvpp_block_<tag>_<pid>_<n>`。
 std::string UniqueRoot(const char* tag) {
   static std::atomic<int> counter{0};
   char tmp[512];
   std::size_t length = sizeof(tmp);
   std::string base = uv_os_tmpdir(tmp, &length) == 0 ? std::string(tmp) : std::string(".");
-  base += "/uvpp_block_";
+  base += "/uvpp_nbc_";
   base += tag;
   base += "_";
   base += std::to_string(static_cast<long long>(uv_os_getpid()));
@@ -33,386 +32,311 @@ std::string UniqueRoot(const char* tag) {
   return base;
 }
 
-int MakeDir(const std::string& path) {
-  uv_fs_t request{};
-  const int rc = uv_fs_mkdir(nullptr, &request, path.c_str(), 0755, nullptr);
-  uv_fs_req_cleanup(&request);
+int MakeDirP(const std::string& path) {
+  uv_fs_t req{};
+  int rc = uv_fs_mkdir(nullptr, &req, path.c_str(), 0755, nullptr);
+  uv_fs_req_cleanup(&req);
+  if (rc == 0 || rc == UV_EEXIST) return 0;
+  const std::size_t slash = path.find_last_of('/');
+  if (slash != std::string::npos && slash > 0) {
+    MakeDirP(path.substr(0, slash));
+    uv_fs_t req2{};
+    rc = uv_fs_mkdir(nullptr, &req2, path.c_str(), 0755, nullptr);
+    uv_fs_req_cleanup(&req2);
+    return (rc == 0 || rc == UV_EEXIST) ? 0 : rc;
+  }
   return rc;
 }
 
 int RemoveAll(const std::string& path) {
   std::vector<std::pair<std::string, bool>> children;
   {
-    uv_fs_t request{};
-    const int rc = uv_fs_scandir(nullptr, &request, path.c_str(), 0, nullptr);
+    uv_fs_t req{};
+    const int rc = uv_fs_scandir(nullptr, &req, path.c_str(), 0, nullptr);
     if (rc < 0) {
-      uv_fs_req_cleanup(&request);
-      return rc;
+      uv_fs_req_cleanup(&req);
+      uv_fs_t ur{};
+      uv_fs_unlink(nullptr, &ur, path.c_str(), nullptr);
+      uv_fs_req_cleanup(&ur);
+      return 0;
     }
     uv_dirent_t entry;
-    while (uv_fs_scandir_next(&request, &entry) != UV_EOF) {
+    while (uv_fs_scandir_next(&req, &entry) != UV_EOF) {
       if (entry.name != nullptr) {
         children.emplace_back(entry.name, entry.type == UV_DIRENT_DIR);
       }
     }
-    uv_fs_req_cleanup(&request);
+    uv_fs_req_cleanup(&req);
   }
   for (const auto& child : children) {
     const std::string full = path + "/" + child.first;
     if (child.second) {
       RemoveAll(full);
     } else {
-      uv_fs_t request{};
-      uv_fs_unlink(nullptr, &request, full.c_str(), nullptr);
-      uv_fs_req_cleanup(&request);
+      uv_fs_t req{};
+      uv_fs_unlink(nullptr, &req, full.c_str(), nullptr);
+      uv_fs_req_cleanup(&req);
     }
   }
-  uv_fs_t request{};
-  uv_fs_rmdir(nullptr, &request, path.c_str(), nullptr);
-  uv_fs_req_cleanup(&request);
+  uv_fs_t req{};
+  uv_fs_rmdir(nullptr, &req, path.c_str(), nullptr);
+  uv_fs_req_cleanup(&req);
   return 0;
 }
 
-int WriteRawFile(const std::string& path, std::span<const std::byte> data) {
-  uv_fs_t request{};
-  const int fd = uv_fs_open(nullptr, &request, path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644, nullptr);
-  uv_fs_req_cleanup(&request);
-  if (fd < 0) {
-    return fd;
-  }
-  uv_buf_t buffer = uv_buf_init(reinterpret_cast<char*>(const_cast<std::byte*>(data.data())),
-                                static_cast<unsigned int>(data.size()));
-  uv_fs_t write_request{};
-  const int written = uv_fs_write(nullptr, &write_request, fd, &buffer, 1, -1, nullptr);
-  uv_fs_req_cleanup(&write_request);
-  uv_fs_t close_request{};
-  uv_fs_close(nullptr, &close_request, fd, nullptr);
-  uv_fs_req_cleanup(&close_request);
-  return written < 0 ? written : 0;
-}
-
-int UnlinkFile(const std::string& path) {
-  uv_fs_t request{};
-  const int rc = uv_fs_unlink(nullptr, &request, path.c_str(), nullptr);
-  uv_fs_req_cleanup(&request);
-  return rc;
-}
-
 bool Exists(const std::string& path) {
-  uv_fs_t request{};
-  const int rc = uv_fs_stat(nullptr, &request, path.c_str(), nullptr);
-  uv_fs_req_cleanup(&request);
+  uv_fs_t req{};
+  const int rc = uv_fs_stat(nullptr, &req, path.c_str(), nullptr);
+  uv_fs_req_cleanup(&req);
   return rc == 0;
 }
 
-/// 数一个目录下的条目（不存在按 0 算）。
-std::size_t CountEntries(const std::string& path) {
-  uv_fs_t request{};
-  const int rc = uv_fs_scandir(nullptr, &request, path.c_str(), 0, nullptr);
-  if (rc < 0) {
-    uv_fs_req_cleanup(&request);
-    return 0;
-  }
-  std::size_t count = 0;
-  uv_dirent_t entry;
-  while (uv_fs_scandir_next(&request, &entry) != UV_EOF) {
-    ++count;
-  }
-  uv_fs_req_cleanup(&request);
-  return count;
+int WriteFile(const std::string& path, std::size_t bytes, char fill = 'x') {
+  std::FILE* f = std::fopen(path.c_str(), "wb");
+  if (f == nullptr) return UV_ENOENT;
+  std::vector<char> data(bytes, fill);
+  const std::size_t n = std::fwrite(data.data(), 1, data.size(), f);
+  std::fclose(f);
+  return n == bytes ? 0 : UV_EIO;
 }
 
-std::vector<std::byte> Bytes(std::uint8_t seed, std::size_t size) {
-  std::vector<std::byte> out(size);
-  for (std::size_t i = 0; i < size; ++i) {
-    out[i] = static_cast<std::byte>((seed + i) & 0xFF);
-  }
+std::string ReadFile(const std::string& path) {
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (f == nullptr) return {};
+  std::string out;
+  char buf[512];
+  std::size_t n = 0;
+  while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+  std::fclose(f);
   return out;
 }
 
-std::string PieceName(uvpp::piece::Index index) {
-  char name[16];
-  std::snprintf(name, sizeof(name), "p%08u", static_cast<unsigned int>(index));
-  return name;
-}
-
-std::string BlockDir(const std::string& root, uvpp::piece::Group group) {
-  char name[17];
-  std::snprintf(name, sizeof(name), "%016llx", static_cast<unsigned long long>(group));
-  return root + "/blocks/" + name;
+std::string Bid(char first, std::uint32_t id = 0) {
+  std::string hex(64, 'a');
+  hex[0] = first;
+  return hex + "." + std::to_string(id);
 }
 
 block::Options Options(const std::string& root) {
-  block::Options options;
-  options.root = root;
-  options.algorithm = uvpp::hash::Algorithm::kXxh64;
-  return options;
-}
-
-Result<std::string> DigestOf(const std::vector<std::vector<std::byte>>& pieces) {
-  std::vector<std::byte> joined;
-  for (const auto& piece : pieces) {
-    joined.insert(joined.end(), piece.begin(), piece.end());
-  }
-  return uvpp::hash::Digest(uvpp::hash::Algorithm::kXxh64, joined);
+  block::Options o;
+  o.root = root;
+  return o;
 }
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// 1. 写入 → 封块 → 读回：摘要与内容都对得上
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// 标识（8 条）
+// ===========================================================================
 
-UVPP_TEST(block, put_seal_read_roundtrip) {
-  const std::string root = UniqueRoot("roundtrip");
+UVPP_TEST(node_block, bid_roundtrip) {
+  std::string hex(64, '0');
+  for (std::size_t i = 0; i < 64; ++i) hex[i] = "0123456789abcdef"[i % 16];
+  block::BlockKey key;
+  for (std::size_t i = 0; i < 64; ++i) key.file_id_sha256_hex[i] = hex[i];
+  key.block_id = 42;
+  const std::string bid = key.ToBid();
+  CHECK_EQ(bid, hex + ".42");
+  auto parsed = block::BlockKey::Parse(bid);
+  CHECK_TRUE(static_cast<bool>(parsed));
+  CHECK_EQ(std::string(parsed->file_id_sha256_hex.data(), 64), hex);
+  CHECK_EQ(parsed->block_id, static_cast<std::uint32_t>(42));
+  CHECK_EQ(parsed->ToBid(), bid);
+}
+
+UVPP_TEST(node_block, bid_rejects_leading_zero) {
+  CHECK_EQ(block::BlockKey::Parse(std::string(64, 'a') + ".01").error(), UV_EINVAL);
+  CHECK_EQ(block::BlockKey::Parse(std::string(64, 'a') + ".00").error(), UV_EINVAL);
+  auto zero = block::BlockKey::Parse(std::string(64, 'a') + ".0");
+  CHECK_TRUE(static_cast<bool>(zero));
+  CHECK_EQ(zero->block_id, static_cast<std::uint32_t>(0));
+}
+
+UVPP_TEST(node_block, bid_length_boundaries) {
+  CHECK_EQ(block::BlockKey::Parse(std::string(64, 'a')).error(), UV_EINVAL);
+  CHECK_EQ(block::BlockKey::Parse(std::string(63, 'a') + ".0").error(), UV_EINVAL);
+  CHECK_EQ(block::BlockKey::Parse(std::string(65, 'a') + ".0").error(), UV_EINVAL);
+  CHECK_EQ(block::BlockKey::Parse(std::string(64, 'a') + ".1234567").error(), UV_EINVAL);
+  auto max = block::BlockKey::Parse(std::string(64, 'a') + ".524287");
+  CHECK_TRUE(static_cast<bool>(max));
+  CHECK_EQ(max->block_id, block::kMaxBlockId);
+  CHECK_EQ(block::BlockKey::Parse(std::string(64, 'a') + ".524288").error(), UV_EINVAL);
+}
+
+UVPP_TEST(node_block, bid_rejects_uppercase) {
+  std::string upper(64, 'a');
+  upper[10] = 'A';
+  CHECK_EQ(block::BlockKey::Parse(upper + ".0").error(), UV_EINVAL);
+  CHECK_EQ(block::BlockKey::Parse(std::string(64, 'A') + ".0").error(), UV_EINVAL);
+}
+
+UVPP_TEST(node_block, bid_dot_count_and_position) {
+  CHECK_EQ(block::BlockKey::Parse(std::string(64, 'a')).error(), UV_EINVAL);
+  CHECK_EQ(block::BlockKey::Parse(std::string(64, 'a') + "..0").error(), UV_EINVAL);
+  CHECK_EQ(block::BlockKey::Parse(std::string(63, 'a') + "..0").error(), UV_EINVAL);
+  CHECK_EQ(block::BlockKey::Parse(std::string(64, 'a') + ".0.0").error(), UV_EINVAL);
+  CHECK_EQ(block::BlockKey::Parse(std::string(64, 'a') + ".-1").error(), UV_EINVAL);
+}
+
+UVPP_TEST(node_block, bid_parse_strips_single_tmp_suffix) {
+  const std::string base = std::string(64, 'b') + ".7";
+  auto tmp = block::BlockKey::Parse(base + ".tmp");
+  CHECK_TRUE(static_cast<bool>(tmp));
+  CHECK_EQ(tmp->block_id, static_cast<std::uint32_t>(7));
+  CHECK_EQ(tmp->ToBid(), base);
+  CHECK_TRUE(block::IsTmpName(base + ".tmp"));
+  CHECK_TRUE(!block::IsTmpName(base));
+  CHECK_EQ(block::BlockKey::Parse(base + ".tmp.tmp").error(), UV_EINVAL);
+  CHECK_EQ(block::BlockKey::Parse(base + ".tmpx").error(), UV_EINVAL);
+}
+
+UVPP_TEST(node_block, bid_rejects_bad_hex_and_digits) {
+  std::string bad(64, 'a');
+  bad[3] = 'g';
+  CHECK_EQ(block::BlockKey::Parse(bad + ".0").error(), UV_EINVAL);
+  CHECK_EQ(block::BlockKey::Parse(std::string(64, 'a') + ".12x").error(), UV_EINVAL);
+  CHECK_EQ(block::BlockKey::Parse(std::string(64, 'a') + ".+1").error(), UV_EINVAL);
+  CHECK_EQ(block::BlockKey::Parse("").error(), UV_EINVAL);
+}
+
+UVPP_TEST(node_block, bid_to_bid_validates_hex_and_range) {
+  block::BlockKey key;
+  key.file_id_sha256_hex.fill('a');
+  key.block_id = 524287;
+  CHECK_EQ(key.ToBid().size(), block::kBidMaxLen);
+  key.file_id_sha256_hex[0] = 'A';
+  CHECK_TRUE(key.ToBid().empty());
+  key.file_id_sha256_hex[0] = 'a';
+  key.block_id = 524288;
+  CHECK_TRUE(key.ToBid().empty());
+}
+
+// ===========================================================================
+// 目录（6 条）
+// ===========================================================================
+
+UVPP_TEST(node_block, open_creates_buckets_version_logs) {
+  const std::string root = UniqueRoot("layout");
   auto store = block::Store::Open(Options(root));
   CHECK_TRUE(static_cast<bool>(store));
-  block::Store& s = **store;
-
-  std::vector<std::vector<std::byte>> pieces;
-  for (std::uint8_t i = 0; i < 3; ++i) {
-    pieces.push_back(Bytes(static_cast<std::uint8_t>(i * 40), 32));
-    CHECK_TRUE(static_cast<bool>(s.PutPiece(7, i, pieces.back(), 3)));
-  }
-
-  auto mid = s.Get(7);
-  CHECK_TRUE(static_cast<bool>(mid));
-  CHECK_EQ(mid->pieces, static_cast<std::uint32_t>(3));
-  CHECK_EQ(mid->bytes, static_cast<std::uint64_t>(96));
-
-  auto expected = DigestOf(pieces);
-  CHECK_TRUE(static_cast<bool>(expected));
-  auto sealed = s.Seal(7, std::span<const std::byte>(
-                             reinterpret_cast<const std::byte*>(expected->data()), expected->size()));
-  CHECK_TRUE(static_cast<bool>(sealed));
-  CHECK_EQ(sealed.value(), expected.value());
-  CHECK_TRUE(s.Sealed(7));
-  CHECK_EQ(s.stats().seals, static_cast<std::uint64_t>(1));
-
-  for (uvpp::piece::Index i = 0; i < 3; ++i) {
-    auto data = s.Read(7, i);
-    CHECK_TRUE(static_cast<bool>(data));
-    CHECK_EQ(data->size(), pieces[i].size());
-    CHECK_TRUE(std::memcmp(data->data(), pieces[i].data(), pieces[i].size()) == 0);
-  }
-
-  // 封过的块不再接受写入：封块是单向门。
-  CHECK_EQ(s.PutPiece(7, 0, pieces[0]).error(), UV_EEXIST);
-
+  for (char c = '0'; c <= '9'; ++c) CHECK_TRUE(Exists(root + "/blocks/" + std::string(1, c)));
+  for (char c = 'a'; c <= 'f'; ++c) CHECK_TRUE(Exists(root + "/blocks/" + std::string(1, c)));
+  CHECK_TRUE(Exists(root + "/logs"));
+  CHECK_EQ(ReadFile(root + "/version").substr(0, 3), std::string("1 1"));
   RemoveAll(root);
 }
 
-// ---------------------------------------------------------------------------
-// 2. 半截块不可见：Read = UV_EAGAIN，不在可服务集合里
-// ---------------------------------------------------------------------------
-
-UVPP_TEST(block, partial_block_is_invisible) {
-  const std::string root = UniqueRoot("partial");
-  auto store = block::Store::Open(Options(root));
-  CHECK_TRUE(static_cast<bool>(store));
-  block::Store& s = **store;
-
-  CHECK_TRUE(static_cast<bool>(s.PutPiece(1, 0, Bytes(1, 16), 3)));
-  CHECK_TRUE(static_cast<bool>(s.PutPiece(1, 1, Bytes(2, 16), 3)));
-
-  CHECK_FALSE(s.Sealed(1));
-  CHECK_TRUE(s.List(block::State::kSealed).empty());
-  CHECK_EQ(s.Read(1, 0).error(), UV_EAGAIN);
-  CHECK_EQ(s.Read(1, 2).error(), UV_EAGAIN);
-  // 片不齐时封块失败，但块仍是 kPartial（可以继续补，不是损坏）。
-  CHECK_EQ(s.Seal(1).error(), UV_ENOENT);
-  CHECK_EQ(static_cast<int>(s.Get(1)->state), static_cast<int>(block::State::kPartial));
-
-  CHECK_TRUE(static_cast<bool>(s.PutPiece(1, 2, Bytes(3, 16), 3)));
-  CHECK_TRUE(static_cast<bool>(s.Seal(1)));
-  CHECK_TRUE(s.Sealed(1));
-
-  RemoveAll(root);
-}
-
-// ---------------------------------------------------------------------------
-// 3. 摘要不符：块进隔离区，索引里消失，计数 +1
-// ---------------------------------------------------------------------------
-
-UVPP_TEST(block, wrong_digest_quarantines_the_block) {
-  const std::string root = UniqueRoot("baddigest");
-  auto store = block::Store::Open(Options(root));
-  CHECK_TRUE(static_cast<bool>(store));
-  block::Store& s = **store;
-
-  CHECK_TRUE(static_cast<bool>(s.PutPiece(9, 0, Bytes(5, 24), 1)));
-  const std::vector<std::byte> wrong = Bytes(0xEE, 8);
-  CHECK_EQ(s.Seal(9, wrong).error(), UV_EPROTO);
-  CHECK_EQ(s.stats().corruptions, static_cast<std::uint64_t>(1));
-  CHECK_EQ(s.Get(9).error(), UV_ENOENT);
-  CHECK_EQ(s.size(), static_cast<std::size_t>(0));
-  CHECK_EQ(CountEntries(root + "/quarantine"), static_cast<std::size_t>(1));
-  CHECK_FALSE(Exists(BlockDir(root, 9)));
-
-  RemoveAll(root);
-}
-
-// ---------------------------------------------------------------------------
-// 4. 崩溃自愈：重开后半截块还在、片还在、能继续补完
-// ---------------------------------------------------------------------------
-
-UVPP_TEST(block, reopen_recovers_a_partial_block) {
-  const std::string root = UniqueRoot("recover");
-  std::vector<std::vector<std::byte>> pieces;
-  for (std::uint8_t i = 0; i < 2; ++i) {
-    pieces.push_back(Bytes(static_cast<std::uint8_t>(i * 20), 40));
+UVPP_TEST(node_block, sixteen_bucket_distribution) {
+  const std::string root = UniqueRoot("buckets");
+  CHECK_EQ(MakeDirP(root + "/blocks"), 0);
+  const std::string chars = "0123456789abcdef";
+  for (char c : chars) {
+    CHECK_EQ(MakeDirP(root + "/blocks/" + std::string(1, c)), 0);
+    CHECK_EQ(WriteFile(root + "/blocks/" + std::string(1, c) + "/" + Bid(c), 8192), 0);
   }
+  CHECK_EQ(WriteFile(root + "/version", 4), 0);
   {
-    auto store = block::Store::Open(Options(root));
-    CHECK_TRUE(static_cast<bool>(store));
-    for (std::uint8_t i = 0; i < 2; ++i) {
-      CHECK_TRUE(static_cast<bool>((*store)->PutPiece(3, i, pieces[i], 3)));
-    }
-  }  // 模拟进程退出：没有任何"关库"调用，状态全靠磁盘
-
-  auto reopened = block::Store::Open(Options(root));
-  CHECK_TRUE(static_cast<bool>(reopened));
-  block::Store& s = **reopened;
-  CHECK_EQ(s.stats().resumed, static_cast<std::uint64_t>(1));
-  CHECK_EQ(s.stats().orphans, static_cast<std::uint64_t>(0));
-  auto info = s.Get(3);
-  CHECK_TRUE(static_cast<bool>(info));
-  CHECK_EQ(info->pieces, static_cast<std::uint32_t>(2));
-  CHECK_EQ(info->expected_pieces, static_cast<std::uint32_t>(3));
-
-  pieces.push_back(Bytes(0x77, 40));
-  CHECK_TRUE(static_cast<bool>(s.PutPiece(3, 2, pieces.back(), 3)));
-  auto expected = DigestOf(pieces);
-  auto sealed = s.Seal(3, std::span<const std::byte>(
-                             reinterpret_cast<const std::byte*>(expected->data()), expected->size()));
-  CHECK_TRUE(static_cast<bool>(sealed));
-  CHECK_TRUE(s.Sealed(3));
-
+    std::FILE* f = std::fopen((root + "/version").c_str(), "wb");
+    std::fputs("1 1\n", f);
+    std::fclose(f);
+  }
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_EQ((*store)->size(), static_cast<std::size_t>(16));
+  CHECK_EQ((*store)->bytes(), static_cast<std::uint64_t>(16u * 8192u));
   RemoveAll(root);
 }
 
-// ---------------------------------------------------------------------------
-// 5. 孤儿目录：有片无 meta → 隔离，绝不按"看起来像块"去服务
-// ---------------------------------------------------------------------------
-
-UVPP_TEST(block, orphan_directory_is_quarantined) {
-  const std::string root = UniqueRoot("orphan");
-  const std::string dir = BlockDir(root, 0x1234);
-  CHECK_EQ(MakeDir(root), 0);
-  CHECK_EQ(MakeDir(root + "/blocks"), 0);
-  CHECK_EQ(MakeDir(dir), 0);
-  CHECK_EQ(WriteRawFile(dir + "/" + PieceName(0), Bytes(1, 8)), 0);
-
+UVPP_TEST(node_block, scan_deletes_misplaced_bucket) {
+  const std::string root = UniqueRoot("misplaced");
+  {
+    auto first = block::Store::Open(Options(root));
+    CHECK_TRUE(static_cast<bool>(first));
+  }
+  // 文件放在 b 桶，但 bid[0] = 'a'。
+  CHECK_EQ(WriteFile(root + "/blocks/b/" + Bid('a'), 8192), 0);
   auto store = block::Store::Open(Options(root));
   CHECK_TRUE(static_cast<bool>(store));
-  CHECK_EQ((*store)->stats().orphans, static_cast<std::uint64_t>(1));
   CHECK_EQ((*store)->size(), static_cast<std::size_t>(0));
-  CHECK_EQ(CountEntries(root + "/quarantine"), static_cast<std::size_t>(1));
-  CHECK_FALSE(Exists(dir));
-
+  CHECK_EQ((*store)->stats().misplaced, static_cast<std::uint64_t>(1));
+  CHECK_TRUE(!Exists(root + "/blocks/b/" + Bid('a')));
   RemoveAll(root);
 }
 
-// ---------------------------------------------------------------------------
-// 6. 已封块的片丢了：重开即判损坏（"标记已封"不等于"内容还在"）
-// ---------------------------------------------------------------------------
+UVPP_TEST(node_block, root_too_long_rejected) {
+  block::Options o;
+  o.root = std::string(121, 'r');
+  auto store = block::Store::Open(o);
+  CHECK_EQ(store.error(), UV_EINVAL);
+  block::Options empty;
+  CHECK_EQ(block::Store::Open(empty).error(), UV_EINVAL);
+}
 
-UVPP_TEST(block, sealed_block_missing_a_piece_is_quarantined_on_open) {
-  const std::string root = UniqueRoot("lostpiece");
+UVPP_TEST(node_block, version_missing_created) {
+  const std::string root = UniqueRoot("version_missing");
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  const std::string text = ReadFile(root + "/version");
+  CHECK_EQ(text, std::string("1 1\n"));
+  RemoveAll(root);
+}
+
+UVPP_TEST(node_block, version_mismatch_refuses_start) {
+  const std::string root = UniqueRoot("version_bad");
+  CHECK_EQ(MakeDirP(root), 0);
   {
-    auto store = block::Store::Open(Options(root));
-    CHECK_TRUE(static_cast<bool>(store));
-    for (std::uint8_t i = 0; i < 2; ++i) {
-      CHECK_TRUE(static_cast<bool>((*store)->PutPiece(4, i, Bytes(i, 16), 2)));
-    }
-    CHECK_TRUE(static_cast<bool>((*store)->Seal(4)));
+    std::FILE* f = std::fopen((root + "/version").c_str(), "wb");
+    std::fputs("1 2\n", f);
+    std::fclose(f);
   }
-  CHECK_EQ(UnlinkFile(BlockDir(root, 4) + "/" + PieceName(1)), 0);
-
-  auto reopened = block::Store::Open(Options(root));
-  CHECK_TRUE(static_cast<bool>(reopened));
-  CHECK_EQ((*reopened)->stats().corruptions, static_cast<std::uint64_t>(1));
-  CHECK_EQ((*reopened)->Get(4).error(), UV_ENOENT);
-  CHECK_EQ(CountEntries(root + "/quarantine"), static_cast<std::size_t>(1));
-
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(!store);
+  CHECK_EQ(store.error(), UV_EINVAL);
   RemoveAll(root);
 }
 
-// ---------------------------------------------------------------------------
-// 7. 配额：块数上限 + LRU，淘汰最久没被用的已封块
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// 迁移（3 条）
+// ===========================================================================
 
-UVPP_TEST(block, quota_evicts_the_least_recently_used_sealed_block) {
-  const std::string root = UniqueRoot("quota");
-  block::Options options = Options(root);
-  options.max_blocks = 2;
-  auto store = block::Store::Open(options);
-  CHECK_TRUE(static_cast<bool>(store));
-  block::Store& s = **store;
-
-  for (block::Group group = 1; group <= 3; ++group) {
-    CHECK_TRUE(static_cast<bool>(s.PutPiece(group, 0, Bytes(static_cast<std::uint8_t>(group), 16), 1)));
-    CHECK_TRUE(static_cast<bool>(s.Seal(group)));
-    s.Touch(group);
-    uv_sleep(2);  // 让 last_used 有可见差异（毫秒级足够，LRU 只要严格序）
-  }
-
-  CHECK_EQ(s.size(), static_cast<std::size_t>(2));
-  CHECK_EQ(s.stats().evictions, static_cast<std::uint64_t>(1));
-  CHECK_EQ(s.Get(1).error(), UV_ENOENT);  // 最久没用的先走
-  CHECK_TRUE(s.Sealed(2));
-  CHECK_TRUE(s.Sealed(3));
-  CHECK_FALSE(Exists(BlockDir(root, 1)));
-
-  RemoveAll(root);
-}
-
-// ---------------------------------------------------------------------------
-// 8. 显式删除：目录消失、索引消失、再删一次是 UV_ENOENT
-// ---------------------------------------------------------------------------
-
-UVPP_TEST(block, erase_removes_the_directory_and_the_index_entry) {
-  const std::string root = UniqueRoot("erase");
+UVPP_TEST(node_block, old_hex16_layout_cleared) {
+  const std::string root = UniqueRoot("old_layout");
+  const std::string old_dir = root + "/blocks/0123456789abcdef";
+  CHECK_EQ(MakeDirP(old_dir), 0);
+  CHECK_EQ(WriteFile(old_dir + "/meta", 32), 0);
+  CHECK_EQ(WriteFile(old_dir + "/p00000000", 64), 0);
+  CHECK_EQ(MakeDirP(root + "/quarantine/x"), 0);
   auto store = block::Store::Open(Options(root));
   CHECK_TRUE(static_cast<bool>(store));
-  block::Store& s = **store;
-
-  CHECK_TRUE(static_cast<bool>(s.PutPiece(8, 0, Bytes(3, 8), 1)));
-  CHECK_TRUE(static_cast<bool>(s.Seal(8)));
-  CHECK_TRUE(Exists(BlockDir(root, 8)));
-
-  CHECK_TRUE(static_cast<bool>(s.Erase(8)));
-  CHECK_FALSE(Exists(BlockDir(root, 8)));
-  CHECK_EQ(s.Get(8).error(), UV_ENOENT);
-  CHECK_EQ(s.stats().erases, static_cast<std::uint64_t>(1));
-  CHECK_EQ(s.Erase(8).error(), UV_ENOENT);
-
+  CHECK_TRUE(!Exists(old_dir));
+  CHECK_TRUE(!Exists(root + "/quarantine"));
+  CHECK_EQ((*store)->size(), static_cast<std::size_t>(0));
   RemoveAll(root);
 }
 
-// ---------------------------------------------------------------------------
-// 9. Verify：位翻转之后重算摘要能抓住它（启动时不重算，按需校验）
-// ---------------------------------------------------------------------------
-
-UVPP_TEST(block, verify_catches_a_bit_flip) {
-  const std::string root = UniqueRoot("verify");
+UVPP_TEST(node_block, old_layout_logs_layout_reset) {
+  const std::string root = UniqueRoot("reset_log");
+  CHECK_EQ(MakeDirP(root + "/blocks/0123456789abcdef"), 0);
   auto store = block::Store::Open(Options(root));
   CHECK_TRUE(static_cast<bool>(store));
-  block::Store& s = **store;
+  const std::string log = ReadFile(root + "/logs/lifecycle.log");
+  CHECK_TRUE(log.find("layout_reset") != std::string::npos);
+  RemoveAll(root);
+}
 
-  CHECK_TRUE(static_cast<bool>(s.PutPiece(11, 0, Bytes(0x10, 32), 2)));
-  CHECK_TRUE(static_cast<bool>(s.PutPiece(11, 1, Bytes(0x20, 32), 2)));
-  CHECK_TRUE(static_cast<bool>(s.Seal(11)));
-  CHECK_TRUE(static_cast<bool>(s.Verify(11)));  // 干净数据能过
-
-  // 直接改盘上的片：绕过 Store（模拟磁盘位翻转 / 外部篡改）。
-  const std::string path = BlockDir(root, 11) + "/" + PieceName(1);
-  CHECK_EQ(WriteRawFile(path, Bytes(0x7F, 32)), 0);
-
-  CHECK_EQ(s.Verify(11).error(), UV_EPROTO);
-  CHECK_EQ(s.stats().corruptions, static_cast<std::uint64_t>(1));
-  CHECK_EQ(s.Get(11).error(), UV_ENOENT);
-  CHECK_EQ(CountEntries(root + "/quarantine"), static_cast<std::size_t>(1));
-
+UVPP_TEST(node_block, version_zero_upgrades_by_reset) {
+  const std::string root = UniqueRoot("version_zero");
+  CHECK_EQ(MakeDirP(root + "/blocks/0"), 0);
+  CHECK_EQ(WriteFile(root + "/blocks/0/" + Bid('0'), 8192), 0);
+  {
+    std::FILE* f = std::fopen((root + "/version").c_str(), "wb");
+    std::fputs("0 1\n", f);
+    std::fclose(f);
+  }
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  CHECK_EQ((*store)->size(), static_cast<std::size_t>(0));
+  CHECK_EQ(ReadFile(root + "/version"), std::string("1 1\n"));
+  CHECK_TRUE(ReadFile(root + "/logs/lifecycle.log").find("layout_reset") != std::string::npos);
   RemoveAll(root);
 }

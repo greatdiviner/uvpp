@@ -269,6 +269,8 @@ option(UVPP_PLUGIN_STORE_SQLITE
   "Build the SQLite metadata store plugin (needs SQLite3, persistent default)" OFF)
 option(UVPP_PLUGIN_STORE_SQLCIPHER
   "Build the SQLCipher metadata store plugin (needs SQLCipher; mutually exclusive with SQLite)" OFF)
+option(UVPP_PCDN_NODE_CACHE
+  "Build the PCDN node block cache (content-addressed blocks + SQLite block_meta; requires UVPP_PLUGIN_STORE_SQLITE)" OFF)
 set(UVPP_SQLCIPHER_ROOT "" CACHE PATH
     "SQLCipher install prefix when UVPP_PLUGIN_STORE_SQLCIPHER=ON")
 option(UVPP_TRANSPORT_MANAGER
@@ -487,6 +489,21 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   ${UVPP_RESILIENCE_SOURCES}
   ${UVPP_OBSERVABILITY_SOURCES})
 add_library(uvpp::uvpp ALIAS uvpp)
+
+# PCDN node block cache: opt-in, requires SQLite3 (no silent in-memory downgrade).
+if(UVPP_PCDN_NODE_CACHE)
+  if(NOT UVPP_PLUGIN_STORE_SQLITE)
+    message(FATAL_ERROR
+      "uvpp: UVPP_PCDN_NODE_CACHE=ON requires UVPP_PLUGIN_STORE_SQLITE=ON (block_meta lives in SQLite).")
+  endif()
+  find_package(SQLite3 REQUIRED)
+  target_sources(uvpp PRIVATE src/pcdn/block.cc)
+  target_link_libraries(uvpp PRIVATE SQLite::SQLite3)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_PCDN_NODE_CACHE=1 UVPP_HAS_PCDN_SQLITE=1)
+  message(STATUS "uvpp: PCDN node block cache enabled (SQLite ${SQLite3_VERSION})")
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_PCDN_NODE_CACHE=0 UVPP_HAS_PCDN_SQLITE=0)
+endif()
 
 # ---------------------------------------------------------------------------
 # Metadata storage: core abstraction + optional plugins.  Default build only
@@ -1123,7 +1140,6 @@ if(UVPP_BUILD_TESTS)
     tests/unit/core/test_hash.cc
     tests/unit/pcdn/test_heat.cc
     tests/unit/pcdn/test_piece.cc
-    tests/unit/pcdn/test_block.cc
     tests/unit/pcdn/test_scheduler.cc
     tests/unit/pcdn/test_resource.cc
     tests/unit/pcdn/test_resource_protocol.cc
@@ -1139,9 +1155,7 @@ if(UVPP_BUILD_TESTS)
     tests/unit/pcdn/test_cancel_resource.cc
     tests/unit/core/test_config.cc
     tests/unit/core/test_store.cc
-    tests/unit/pcdn/test_pcdn_server.cc
     tests/unit/p2p/test_mux.cc
-    tests/unit/pcdn/test_deploy_task.cc
     tests/unit/resilience/test_circuit.cc
     tests/unit/p2p/test_stun_integrity.cc
     tests/unit/p2p/test_turn.cc
@@ -1249,6 +1263,9 @@ if(UVPP_BUILD_TESTS)
   endif()
   if(UVPP_TLS)
     target_sources(uvpp_tests PRIVATE tests/unit/transport/test_tls.cc)
+  endif()
+  if(UVPP_PCDN_NODE_CACHE)
+    target_sources(uvpp_tests PRIVATE tests/unit/pcdn/test_block.cc)
   endif()
   # Connection/Dial 用例链接 store::redis 的非内联符号（协议层 R2 用例是
   # header-only，仍在基础清单里，OFF 构型也跑）。
