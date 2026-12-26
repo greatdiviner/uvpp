@@ -223,6 +223,7 @@ Task<void> Drive(ClientStats* stats, Endpoint target, int requests, bool latency
   request.target = "/";
   request.headers.Set("Host", "127.0.0.1");
 
+  int done = 0;
   for (int i = 0; i < requests; ++i) {
     const auto begin = latency ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
@@ -247,6 +248,7 @@ Task<void> Drive(ClientStats* stats, Endpoint target, int requests, bool latency
           std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count()));
     }
     stats->finished += 1;
+    ++done;
     if (stats->finished >= stats->total) {
       Finish(stats);
       stream->Close();
@@ -254,6 +256,11 @@ Task<void> Drive(ClientStats* stats, Endpoint target, int requests, bool latency
     }
   }
   stream->Close();
+  // A connection that breaks out early never reaches `requests`, so the work it
+  // gave up on has to be accounted for here. Without this the remaining
+  // connections finish, `finished` never reaches `total`, the loop never stops,
+  // and the client hangs forever instead of reporting the errors.
+  if (done < requests) stats->finished += static_cast<std::size_t>(requests - done);
   if (stats->finished >= stats->total) Finish(stats);
 }
 
