@@ -328,6 +328,10 @@ class MetaDb {
     return rc == SQLITE_DONE;
   }
 
+  bool BeginTxn() { return Exec("BEGIN IMMEDIATE;"); }
+  bool CommitTxn() { return Exec("COMMIT;"); }
+  void RollbackTxn() { (void)Exec("ROLLBACK;"); }
+
   bool DeleteRow(std::string_view bid) {
     if (db_ == nullptr) return false;
     sqlite3_stmt* stmt = nullptr;
@@ -699,14 +703,29 @@ struct Store::Impl {
       if (victim == index.end()) break;
       const std::string bid = victim->first;
       const std::uint64_t len = victim->second;
+      // 淘汰一步一个事务：删行与 unlink 成组；unlink 非 ENOENT 失败则回滚删行。
+      const bool use_txn = !degraded && meta.ok() && meta.BeginTxn();
+      if (use_txn && !meta.DeleteRow(bid)) {
+        meta.RollbackTxn();
+        ++stats.io_errors;
+        break;
+      }
       const int rc = UnlinkOne(FinalPath(bid));
       if (rc != 0 && rc != UV_ENOENT) {
+        if (use_txn) meta.RollbackTxn();
+        ++stats.io_errors;
+        break;
+      }
+      if (use_txn && !meta.CommitTxn()) {
+        meta.RollbackTxn();
         ++stats.io_errors;
         break;
       }
       index.erase(victim);
       shas.erase(bid);
-      RemoveMetaRowNow(bid);
+      rows.erase(bid);
+      pending.erase(bid);
+      if (!use_txn && !degraded && meta.ok()) meta.DeleteRow(bid);
       ++stats.evictions;
       stats.evicted_bytes += len;
     }

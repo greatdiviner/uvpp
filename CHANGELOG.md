@@ -1,3 +1,10 @@
+## 5.7.16
+
+### PCDN：淘汰路径 `unlink` 与 SQLite 删行合并为单事务
+
+- `MetaDb` 增加 `BeginTxn/CommitTxn/RollbackTxn`；`EvictIfNeeded` 每个淘汰对象先 `BEGIN IMMEDIATE` 删行，再 `unlink`，成功才 `COMMIT`，unlink 非 `UV_ENOENT` 失败则回滚删行并停止。
+- 测试：ON+SQLite+TLS 全量 1175 项 0 失败；默认 OFF 构型全量 1104 项 0 失败。
+
 ## 5.7.15
 
 ### PCDN：补 `block::GroupOf(bid)` 内存别名函数，双构型复核
