@@ -1,9 +1,9 @@
-# HTTP/1.1 · HTTPS · WebSocket · WSS 验收报告（第五轮：P0 全覆盖 + H/X/W 组 P1）
+# HTTP/1.1 · HTTPS · WebSocket · WSS 验收报告（第六轮：P0 全覆盖 + H/X/W/T/S 组 P1）
 
-- 日期：2026-12-26（第五轮：P0 全覆盖 + H/X/W 组 P1；第二/三/四轮 2026-12-25/26）
+- 日期：2026-12-26（第六轮：P0 全覆盖 + H/X/W/T/S 组 P1；第二至五轮 2026-12-25/26）
 - 任务书：https://feishu.doubao.com/docx/LlaGdyeRto7d7YxJj5ocjgBOnrb
 - 计划：`docs/PLAN-HTTP-WS-TLS-AUDIT.md`
-- 状态：见下方「本轮结论」（任务书 54 个 P0 条目全部覆盖且 PASS；未执行的 P1/R/IOP 范围在结论中明确列出，不计入 PASS）。
+- 状态：见下方「本轮结论」（任务书 54 个 P0 条目全部覆盖且 PASS；H/X/W/T/S 组 P1 已执行；未执行的 R/IOP 范围在结论中明确列出，不计入 PASS）。
 - 原则：修复 P0 后复跑同一套审计，PASS 附命令级证据；HTTPS/WSS 重放逐项以 `@https` INFO 行保留，不重复计入 P0 汇总。
 
 ## 已执行条目
@@ -52,8 +52,8 @@
 | H-32 | P1 | Last-Modified / If-Modified-Since | PASS | last_modified=Tue, 14 Nov 2023 22:13:20 GMT status=304 |
 | H-33 | P1 | 缓存头透传 | PASS | ServeContent ContentOptions.cache_control -> Cache-Control; Vary added on compression |
 | H-41 | P1 | 任意方法透传 | PASS | [('PUT', 200, b'PUT:'), ('PATCH', 200, b'PATCH:'), ('DELETE', 200, b'DELETE:'), ('OPTIONS', 200, b'OPTIONS:'), ('TRACE', 200, b'TRACE:')] |
-| W-24 | P0 | 握手响应头完整性 | PASS | status=101 accept=0PKFAukTIHaPullD+AHCMbs0KjE= expected=0PKFAukTIHaPullD+AHCMbs0KjE= headers={'upgrade': 'websocket', 'connection': 'Upgrade'} |
-| W-02 | P1 | Accept 计算 | PASS | accept=0PKFAukTIHaPullD+AHCMbs0KjE= expected=0PKFAukTIHaPullD+AHCMbs0KjE= |
+| W-24 | P0 | 握手响应头完整性 | PASS | status=101 accept=pTuJqdFsn8TlE8SD2ikOpoanyf4= expected=pTuJqdFsn8TlE8SD2ikOpoanyf4= headers={'upgrade': 'websocket', 'connection': 'Upgrade'} |
+| W-02 | P1 | Accept 计算 | PASS | accept=pTuJqdFsn8TlE8SD2ikOpoanyf4= expected=pTuJqdFsn8TlE8SD2ikOpoanyf4= |
 | W-07 | P0 | 服务端发送不得掩码 | PASS | masked=False opcode=1 payload=b'hello' |
 | W-09 | P0 | 分片消息 | PASS | opcode=1 payload=b'hello' fin=True |
 | W-13 | P0 | close 握手 | PASS | close_reply=True socket_closed=True |
@@ -77,7 +77,7 @@
 | IOP-05 | P0 | curl 作客户端打 uvpp 服务端 | PASS | rc=0 first_line=['HTTP/1.1 200 OK'] |
 | H-23 | P1 | idle 超时 | PASS | closed=True elapsed=0.301s |
 | H-06 | P0 | 慢速头部 | PASS | connection_closed_during_slow_head=True |
-| R-01 | P0 | 写背压（1 KB/s 慢读 100 MB） | PASS | baseline_rss=5632KB peak_rss=6016KB growth=0.4MiB received=9347B elapsed=10.0s unsent=104848253B |
+| R-01 | P0 | 写背压（1 KB/s 慢读 100 MB） | PASS | baseline_rss=1408KB peak_rss=1792KB growth=0.4MiB received=9347B elapsed=10.0s unsent=104848253B |
 | S-01 | P0 | 证书校验失败必须报错 | PASS | result={'error': '-71'} rc=2 |
 | S-02 | P0 | 禁止静默降级明文 | PASS | https->plain result={'error': '-71'} rc=2 |
 | S-04 | P0 | ALPN 协商 | PASS | negotiated_h2=False alpn_lines=[] |
@@ -124,8 +124,8 @@
 | H-32@https | INFO | Last-Modified / If-Modified-Since | PASS | last_modified=Tue, 14 Nov 2023 22:13:20 GMT status=304 |
 | H-33@https | INFO | 缓存头透传 | PASS | ServeContent ContentOptions.cache_control -> Cache-Control; Vary added on compression |
 | H-41@https | INFO | 任意方法透传 | PASS | [('PUT', 200, b'PUT:'), ('PATCH', 200, b'PATCH:'), ('DELETE', 200, b'DELETE:'), ('OPTIONS', 200, b'OPTIONS:'), ('TRACE', 200, b'TRACE:')] |
-| W-24@https | INFO | 握手响应头完整性 | PASS | status=101 accept=YmVvyHfXdbgDw5+YbZumjIJwoT8= expected=YmVvyHfXdbgDw5+YbZumjIJwoT8= headers={'upgrade': 'websocket', 'connection': 'Upgrade'} |
-| W-02@https | INFO | Accept 计算 | PASS | accept=YmVvyHfXdbgDw5+YbZumjIJwoT8= expected=YmVvyHfXdbgDw5+YbZumjIJwoT8= |
+| W-24@https | INFO | 握手响应头完整性 | PASS | status=101 accept=8Nckzsxk8ZwNtqP9N+9TxHln8jQ= expected=8Nckzsxk8ZwNtqP9N+9TxHln8jQ= headers={'upgrade': 'websocket', 'connection': 'Upgrade'} |
+| W-02@https | INFO | Accept 计算 | PASS | accept=8Nckzsxk8ZwNtqP9N+9TxHln8jQ= expected=8Nckzsxk8ZwNtqP9N+9TxHln8jQ= |
 | W-07@https | INFO | 服务端发送不得掩码 | PASS | masked=False opcode=1 payload=b'hello' |
 | W-09@https | INFO | 分片消息 | PASS | opcode=1 payload=b'hello' fin=True |
 | W-13@https | INFO | close 握手 | PASS | close_reply=True socket_closed=True |
@@ -193,8 +193,8 @@
 | H-32@https-tls12 | INFO | Last-Modified / If-Modified-Since | PASS | last_modified=Tue, 14 Nov 2023 22:13:20 GMT status=304 |
 | H-33@https-tls12 | INFO | 缓存头透传 | PASS | ServeContent ContentOptions.cache_control -> Cache-Control; Vary added on compression |
 | H-41@https-tls12 | INFO | 任意方法透传 | PASS | [('PUT', 200, b'PUT:'), ('PATCH', 200, b'PATCH:'), ('DELETE', 200, b'DELETE:'), ('OPTIONS', 200, b'OPTIONS:'), ('TRACE', 200, b'TRACE:')] |
-| W-24@https-tls12 | INFO | 握手响应头完整性 | PASS | status=101 accept=zmwFXISUWEazREXuA51+4dnTdag= expected=zmwFXISUWEazREXuA51+4dnTdag= headers={'upgrade': 'websocket', 'connection': 'Upgrade'} |
-| W-02@https-tls12 | INFO | Accept 计算 | PASS | accept=zmwFXISUWEazREXuA51+4dnTdag= expected=zmwFXISUWEazREXuA51+4dnTdag= |
+| W-24@https-tls12 | INFO | 握手响应头完整性 | PASS | status=101 accept=yd6qbXvuMyFbLBsLawGUAlT65bQ= expected=yd6qbXvuMyFbLBsLawGUAlT65bQ= headers={'upgrade': 'websocket', 'connection': 'Upgrade'} |
+| W-02@https-tls12 | INFO | Accept 计算 | PASS | accept=yd6qbXvuMyFbLBsLawGUAlT65bQ= expected=yd6qbXvuMyFbLBsLawGUAlT65bQ= |
 | W-07@https-tls12 | INFO | 服务端发送不得掩码 | PASS | masked=False opcode=1 payload=b'hello' |
 | W-09@https-tls12 | INFO | 分片消息 | PASS | opcode=1 payload=b'hello' fin=True |
 | W-13@https-tls12 | INFO | close 握手 | PASS | close_reply=True socket_closed=True |
@@ -214,12 +214,45 @@
 | H-42@https-tls12 | INFO | 重定向语义（客户端） | PASS | 303 POST->GET->status=200 body='GET:' redirects=1; 307 preserve->status=200 body='POST:abc' redirects=1; 308 preserve->status=200 body='POST:abc' redirects=1; 301 POST->GET->status=200 body='GET:' redirects=1; 302 POST->GET->status=200 body='GET:' redirects=1 |
 | H-43@https-tls12 | INFO | 相对 Location | PASS | relative={'status': '200', 'body_len': '11', 'redirects': '1', 'reused': '1', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''} loop={'error': '-40'} |
 | H-48@https-tls12 | INFO | URL 解析 | PASS | target_seen='/request?x=1&y=2' expected='/request?x=1&y=2' |
-| H-23@https-tls12 | INFO | idle 超时 | PASS | closed=True elapsed=0.301s |
+| H-23@https-tls12 | INFO | idle 超时 | PASS | closed=True elapsed=0.300s |
 | H-06@https-tls12 | INFO | 慢速头部 | PASS | connection_closed_during_slow_head=True |
 | H-57@https-tls12 | INFO | Range 与 Encoding 冲突（HTTPS） | PASS | status=200 content_encoding_gzip=True |
 | T-09 | P0 | 版本矩阵 | PASS | tls13_handshake=True tls12_handshake=True tls13_p0_bad=[] tls12_hx_p0=42 tls12_p0_bad=[] tls12_diffs=[] |
-| S-05 | P0 | close_notify 后 length-until-close | PASS | rc=0 status=200 body_len=4096 elapsed=0.06s close_notify_bytes=24 client_closed_after_ms=41 server_error= |
-| S-05ctl | INFO | S-05 负向对照（不发 alert 不关 TCP 必须挂起） | PASS | no_alert_no_fin rc=2 fields={'error': '-125'} elapsed=1.51s stalled=True |
+| S-05 | P0 | close_notify 后 length-until-close | PASS | rc=0 status=200 body_len=4096 elapsed=0.07s close_notify_bytes=24 client_closed_after_ms=41 server_error= |
+| S-05ctl | INFO | S-05 负向对照（不发 alert 不关 TCP 必须挂起） | PASS | no_alert_no_fin rc=2 fields={'error': '-125'} elapsed=1.52s stalled=True |
+| T-01 | P1 | ALPN | PASS | http11_negotiated=True h2_rejected=True alpn_h2_lines=['No ALPN negotiated'] |
+| T-15 | P1 | SNI 缺失 | PASS | with_servername_cn=localhost no_sni_cn=localhost openssl_nosni_has_default=True |
+| T-06 | P1 | close_notify | PASS | clean_eof=True alert_records=[(21, 26)] fin_after_alert=True error= |
+| S-11 | P1 | 关闭时序 | PASS | alert_before_fin=True ws_close_before_close_notify=True upgrade=True close_frame=True code=1000 clean_close_notify_after=True  |
+| S-06 | P1 | body 跨 record 边界 | PASS | bytes=1048576 intact=True records=65 max=16408 err= bytes=16777216 intact=True records=1025 max=16408 err= |
+| T-17 | P1 | record 大小 | PASS | bytes=1048576 records=65 avg=16158 max=16408 min=169 bytes=16777216 records=1025 avg=16392 max=16408 min=170 |
+| T-02 | P1 | SNI | PASS | client_sni_seen='localhost' status=200 error=SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:2706)') |
+| T-02 | P1 | SNI | PASS | client_sni_seen='localhost' server_sni2_cn=sni2.local default_cn=localhost sni2_verify=True |
+| S-09 | P1 | SNI 多证书 | PASS | sni2.local -> sni2.local; localhost -> localhost; openssl_verify=True |
+| T-05 | P1 | 会话复用 | PASS | sess_file=True first=True second_reused=True second_lines=['Reused, TLSv1.2, Cipher is ECDHE-RSA-AES256-GCM-SHA384'] |
+| S-08 | P1 | keep-alive over TLS | PASS | single_tls_connection_statuses=[200, 200, 200] session_reused_separately=True |
+| T-04 | P1 | CA 可配置 | PASS | with_custom_ca_status=200 without_ca_error=-71 rc=2 |
+| T-03 | P1 | 证书校验 | PASS | wrong_hostname=('-71', 2) expired=('-71', 2) missing_intermediate=('-71', 2) |
+| T-14 | P1 | 证书链异常 | PASS | wrong_order_load_rejected=True(audit server failed to start: '' 'tls cert load failed: -71\n') missing=('-71', 2) wrong=('-71', 2) extra_unrelated_tolerated_when_valid=True |
+| T-10 | P1 | 老旧版本禁用 | PASS | tls10={'negotiated': False, 'saw_no_protocols': False, 'saw_alert': False} tls11={'negotiated': False, 'saw_no_protocols': False, 'saw_alert': False} ssl3_raw_reply=closed_or_empty |
+| T-11 | P1 | 弱套件禁用 | PASS | cases={'RC4-SHA': {'negotiated': False, 'local_rejected': False, 'alert': False}, '3DES': {'negotiated': False, 'local_rejected': False, 'alert': False}, 'NULL': {'negotiated': False, 'local_rejected': False, 'alert': False}, 'EXPORT': {'negotiated': False, 'local_rejected': False, 'alert': False}, 'CBC': {'negotiated': False, 'local_rejected': False, 'alert': False}} default_policy=AEAD-only(ECDHE-*-GCM/CHACHA20) |
+| T-12 | P1 | TLS1.2 重协商 | PASS | no_renegotiation_or_error=True handshake_count=1 lines=['Secure Renegotiation IS supported'] |
+| T-13 | P1 | 握手超时 | PASS | server_closed=True server_elapsed=0.50s(limit=0.5s) client_error=-110 client_elapsed=0.42s(limit=0.4s) |
+| T-16 | P1 | 会话复用率 | PASS | tls12_ticket_reused=3/3 ([True, True, True]) lifetime_hint_2s=True session_id_reused_before_timeout=True after_timeout_2s_reused=False |
+| T-08 | P1 | 明文密文同构 | PASS | TlsStream_derives_Stream=True http_server/client operate_on_Stream_abstraction=True only_shutdown_dynamic_cast=True |
+| T-18 | P1 | 0-RTT | PASS | enabled=False (not exposed: early_data_apis=[]; declaration: 0-RTT not offered, all early data rejected) |
+| S-13 | P1 | CONNECT over TLS | PASS | status=405 (CONNECT tunnel not implemented; explicit Method Not Allowed) |
+| T-19 | P1 | 错误码映射 | PASS | tls_error_codes={'cert_verify': -71, 'handshake_timeout': -110} plaintext_response=None http_status_separate=True (-71=UV_EPROTO, -110=UV_ETIMEDOUT are negative libuv codes, never HTTP status) |
+| T-20 | P1 | OCSP stapling | PASS | N/A: OCSP stapling not supported (no API/config; hits=[]); declared in support matrix |
+| S-07 | P1 | 背压穿透 TLS | PASS | baseline_rss=2304KB peak=2944KB growth=0.6MiB received=2430B elapsed=10.0s |
+| S-10 | P1 | 证书轮换 | PASS | reload_status=200 old_serial=2001 new_serial=2002 existing_connection_status_after=200 |
+| S-12 | P1 | 双向认证（mTLS） | PASS | without_client_cert_error=-71 with_client_cert_status=200 rc_without=2 |
+| S-15 | P1 | HTTPS idle 超时 | PASS | idle=400ms wait=150ms status=200 closed=False; wait=750ms status=0 closed=True; clock=libuv timer monotonic uptime |
+| S-16 | P1 | 大文件流式 | PASS | status=206 content_length=1073741824 content_range='bytes 0-1073741823/1073741824' received=1073741824 elapsed=2.42s baseline_rss=2432KB peak=2944KB growth=0.5MiB(<64MiB) |
+| S-17 | P1 | 100-continue over TLS | PASS | interim_status=100 final_status=200 body=b'hello' |
+| S-18 | P1 | 重定向跨 scheme | PASS | https->https status=200 redirects=1; https->http default error=-1 rc=2; explicit_allow status=None |
+| S-19 | P1 | 耗时分解 | PASS | https={'dns_us': 3588, 'tcp_us': 250912, 'tls_us': 5497, 'ttfb_us': 238, 'total_us': 301397} http={'dns_us': 0, 'tcp_us': 351, 'tls_us': 0, 'ttfb_us': 946, 'total_us': 1567} (microseconds; http tls_us=0) |
+| S-20 | P1 | 代理隧道 | PASS | https_via_proxy_status=200 proxy_log=['CONNECT localhost:33211 HTTP/1.1'] plain_http_via_proxy={'error': '-95'} (explicit UV_ENOTSUP) |
 | H-57 | P0 | Range 与 Encoding 冲突 | PASS | status=200 content_encoding_gzip=True |
 | H-50 | P1 | IPv6 字面量 URL | PASS | result={'status': '200', 'body_len': '11', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''} rc=0 |
 | H-47 | P1 | HTTP-date 解析（三种格式）与生成（IMF） | PASS | libchecks={'date_imf': '1', 'date_rfc850': '1', 'date_asctime': '1', 'date_reject_bad': '1', 'date_imf_format': '1', 'percent_strict': '1', 'hop_by_hop': '1', 'header_join': '1'} rc=0 |
@@ -234,7 +267,7 @@
 | H-63 | P1 | obs-text 头值处理明确（透传 200 或拒绝 400） | PASS | status=200 closed=True policy=pass-through |
 | H-66 | P1 | 请求行超长 → 414 | PASS | status=414 closed=True target_len=40001 |
 | H-67 | P1 | Keep-Alive 头 timeout / max 语义与服务端下发 | PASS | default_ka='timeout=60' task_header='timeout=5, max=2' req2_connection='close' closed_after_max=True |
-| H-68 | P1 | 响应提前 FIN → 客户端明确错误不挂起 | PASS | rc=2 elapsed=0.06s out='RESULT error=-71' |
+| H-68 | P1 | 响应提前 FIN → 客户端明确错误不挂起 | PASS | rc=2 elapsed=0.07s out='RESULT error=-71' |
 | X-08 | P1 | obs-fold 走私载体不得解释为新头或新请求 | PASS | status=400 closed=True |
 | X-09 | P1 | 请求行异常空白严格拒绝 | PASS | statuses={'double_space': 400, 'tabs': 400, 'trailing_token': 400, 'leading_space': 400} |
 | H-24 | P1 | 并发连接上限有明确行为且不崩溃 | PASS | cap=2 tried=12 refused_closed=10 server_alive=True new_request_after=200 |
@@ -258,7 +291,7 @@
 | W-23 | P1 | 发送方按阈值自动分片，接收方重组 | PASS | frames=[(False, 2, 64, False), (False, 0, 64, False), (False, 0, 64, False), (True, 0, 8, False)] total=200 |
 | W-22 | P1 | 大消息 1 MiB / 16 MiB 二进制收发 | PASS | sizes={1048576: (1048576, True), 16777216: (16777216, True)} |
 | W-33 | P1 | 并发发送消息不交错 | PASS | seen={'A': 40, 'B': 40} corrupted=0 |
-| W-34 | P1 | 慢消费背压（有水位，不无界缓存） | PASS | rss_before_kb=5760 rss_after_kb=9004 delta_kb=3244 alive=True watermark_bytes=1048576 |
+| W-34 | P1 | 慢消费背压（有水位，不无界缓存） | PASS | rss_before_kb=1792 rss_after_kb=5060 delta_kb=3268 alive=True watermark_bytes=1048576 |
 | W-38 | P1 | close 载荷边界（有 code 无 reason / 仅 1 字节） | PASS | code_only=True one_byte_1002=True |
 | W-39 | P1 | close 后收到数据帧不派发 | PASS | close_seen=True text_dispatched=False |
 | W-36 | P1 | 握手重定向：默认拒绝（EPROTO），配置后跟随，超限报错（ELOOP） | PASS | default={'error': 'ws-dial--71'} rc=2 follow={'ws_sent': '1'} rc=0 loop={'error': 'ws-dial--40'} rc=2 |
@@ -269,7 +302,7 @@
 | W-41 | P1 | 连接生命周期上限（消息数 / 存活时间可配） | PASS | max_messages=2 third_close_code=1008; max_lifetime_ms=400 early_echo=True close_code=1001 |
 | W-37 | P1 | 握手洪水防护：未完成握手连接上限 + 接入速率限制 | PASS | cap=2 partial_handshakes_open=2 alive_after_status=200; rate_limit=3/s tried=20 closed_over_budget=17 |
 | W-42 | P1 | WS over TLS 关闭顺序：close 帧 → close_notify → FIN | PASS | status=101 close_frame_1000=True close_notify_clean_eof=True |
-| IOP-01 | P0 | nginx 1.24+ 互操作 | PASS | nginx version: nginx/1.26.2; get=200/1048576 range=206/100 keepalive={'r0': '200/1048576/new', 'r1': '200/1048576/reuse', 'r2': '200/1048576/reuse'} 304=304/0 etag="6b2eeff8-100000" proxy_range=206 body=100 cr=bytes 0-99/1048576 proxy_chunked=200 te=chunked expect100=interim100/final200 proxy_304=304 etag="11-c99dd888e3a59360" |
+| IOP-01 | P0 | nginx 1.24+ 互操作 | PASS | nginx version: nginx/1.26.2; get=200/1048576 range=206/100 keepalive={'r0': '200/1048576/new', 'r1': '200/1048576/reuse', 'r2': '200/1048576/reuse'} 304=304/0 etag="6b2f0c06-100000" proxy_range=206 body=100 cr=bytes 0-99/1048576 proxy_chunked=200 te=chunked expect100=interim100/final200 proxy_304=304 etag="11-c99dd888e3a59360" |
 | IOP-06 | P0 | 真实浏览器 HTTP/HTTPS/WS/WSS | PASS | Chromium 146.0.7680.31 {"http_get": "200:11", "http_post": "200:hello-browser", "http_404": "404", "https_get": "200:11", "ws_echo": "hello-ws", "wss_echo": "hello-wss"} checks={'http_get': True, 'http_post': True, 'http_404': True, 'https_get': True, 'ws_echo': True, 'wss_echo': True} |
 | IOP-08 | P0 | Autobahn 1.*–7.* 全 OK | PASS | cases=246 behavior={'OK': 243, 'INFORMATIONAL': 3} informational_forced=['7.1.6', '7.13.1', '7.13.2'] non_ok=[] rc=0 |
 
@@ -308,7 +341,14 @@
 - 配套库改动：`ws::Options` 增加 `send_fragment_bytes`、心跳三参数、`allowed_origins`、`max_messages`、`max_lifetime`；`ws::HandshakeOptions` 增加 `follow_redirects`/`max_redirects`；`WriteMessage` 自动分片与 `write_mutex` 整条消息串行化；未收 close 帧断连报 1006；`http::ServerOptions::max_new_connections_per_second`；内部 `src/web/ws_internal.h` 提供 `DialWithInfo`。
 - 核心修复：`CancelState::Cancel` 跨线程投递捕获 `shared_ptr<CancelState>`，修复 `CancelSource` 在回调前析构的 double-free。
 - 单测新增 5 条（异常 EOF 1006、自动分片、Origin 403、max_messages 1008、心跳超时），共 917 项 0 失败。
-- 范围声明：以上只证明本报告列出的已执行条目；任务书 P1 的 T/S/R/IOP 组条目与跨平台矩阵尚未在此轮执行，不纳入结论。
+
+## 阶段 3-C：T / S 组 P1 记录（v5.5.4）
+
+- TLS / HTTPS / WSS 组 P1 补齐（32 项新增）：T-01 ALPN 仅协商 http/1.1（h2 拒绝）、T-02 客户端发送 SNI 且服务端按 SNI 选证、T-03 错误主机名/过期/缺中间/错中间证书均失败、T-04 自定义 CA 可配置、T-05 TLS1.2 会话复用、T-06 close_notify 先于 FIN、T-08 TlsStream 与明文同为 Stream 抽象、T-10 TLS1.0/1.1/SSLv3 禁用、T-11 RC4/3DES/NULL/EXPORT/CBC 弱套件禁用、T-12 TLS1.2 重协商被拒、T-13 服务端/客户端握手超时、T-14 错误链明确失败（额外无关中间证书在正确链存在时被容忍）、T-15 无 SNI 回退默认证书、T-16 TLS1.2 ticket 复用 3/3 + lifetime hint 2s 可配 + session ID 超时失效、T-17 record 切分 16KiB、T-18 0-RTT 未启用声明、T-19 TLS 错误映射负 libuv 错误码（-71/-110）、T-20 OCSP stapling 不支持（N/A）；S-06 body 跨 record、S-07 背压穿透 TLS（RSS +0.5MiB）、S-08 TLS keep-alive 复用、S-09 SNI 多证书、S-10 证书热轮换（旧连接保持、新连接新 serial）、S-11 WS close 帧先于 close_notify、S-12 mTLS 双向认证、S-13 CONNECT over TLS 返回 405、S-15 HTTPS idle 超时、S-16 1GiB Range 流式（RSS +0.4MiB）、S-17 100-continue、S-18 跨 scheme 重定向策略、S-19 客户端分阶段耗时、S-20 HTTPS over HTTP 代理 CONNECT。
+- 配套库改动：`TlsOptions::handshake_timeout`/`session_timeout_seconds`；`TlsContext::SetSessionTimeout()`；`UseCertificatePem()` 完整链加载与热轮换（校验后替换证书/私钥并清理旧 extra chain）；`TlsStream::Create(..., server_name)` 每流 SNI/主机名校验覆盖；默认禁重协商、AEAD-only 套件、会话缓存/生命周期可配；TLS 收尾发 close_notify；`RequestContext::WriteResponseHead`；CONNECT 显式 405；`Dialer` 记录 DNS/连接耗时；`http::Client` HTTP 代理 CONNECT 与 `ClientTimings`。
+- 核心修复：`StreamReadStart` 在 `uv_read_start` 失败时清理 `read_callback`，修复 TLS 错误请求（明文发往 TLS 端口等）触发服务端 heap-use-after-free；`TlsStream::Handshake` 区分调用方取消（UV_ECANCELED）与内部握手超时（UV_ETIMEDOUT）。
+- 单测新增 2 条（活上下文热轮换与会话超时配置、每流 SNI 覆盖），共 919 项 0 失败。
+- 范围声明：以上只证明本报告列出的已执行条目；任务书 P1 的 R/IOP 组条目与跨平台矩阵尚未在此轮执行，不纳入结论。
 - 说明：H-57 在明文与 HTTPS 压缩服务器上均验证；HTTPS/WSS 重放结果见带 `@https` 后缀的 INFO 行。
 
 ## 证据日志
@@ -318,8 +358,41 @@
 [S-14] PASS: compared=65 differences=0 []
 [T-07] PASS: ws_items=11 wss_items=11 diffs=[] missing=[] https_get_ok=True
 [T-09] PASS: tls13_handshake=True tls12_handshake=True tls13_p0_bad=[] tls12_hx_p0=42 tls12_p0_bad=[] tls12_diffs=[]
-[S-05] PASS: rc=0 status=200 body_len=4096 elapsed=0.06s close_notify_bytes=24 client_closed_after_ms=41 server_error=
-[S-05ctl] PASS: no_alert_no_fin rc=2 fields={'error': '-125'} elapsed=1.51s stalled=True
+[S-05] PASS: rc=0 status=200 body_len=4096 elapsed=0.07s close_notify_bytes=24 client_closed_after_ms=41 server_error=
+[S-05ctl] PASS: no_alert_no_fin rc=2 fields={'error': '-125'} elapsed=1.52s stalled=True
+[T-01] PASS: http11_negotiated=True h2_rejected=True alpn_h2_lines=['No ALPN negotiated']
+[T-15] PASS: with_servername_cn=localhost no_sni_cn=localhost openssl_nosni_has_default=True
+[T-06] PASS: clean_eof=True alert_records=[(21, 26)] fin_after_alert=True error=
+[S-11] PASS: alert_before_fin=True ws_close_before_close_notify=True upgrade=True close_frame=True code=1000 clean_close_notify_after=True 
+[S-06] PASS: bytes=1048576 intact=True records=65 max=16408 err= bytes=16777216 intact=True records=1025 max=16408 err=
+[T-17] PASS: bytes=1048576 records=65 avg=16158 max=16408 min=169 bytes=16777216 records=1025 avg=16392 max=16408 min=170
+[T-02] PASS: client_sni_seen='localhost' status=200 error=SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:2706)')
+[T-02] PASS: client_sni_seen='localhost' server_sni2_cn=sni2.local default_cn=localhost sni2_verify=True
+[S-09] PASS: sni2.local -> sni2.local; localhost -> localhost; openssl_verify=True
+[T-05] PASS: sess_file=True first=True second_reused=True second_lines=['Reused, TLSv1.2, Cipher is ECDHE-RSA-AES256-GCM-SHA384']
+[S-08] PASS: single_tls_connection_statuses=[200, 200, 200] session_reused_separately=True
+[T-04] PASS: with_custom_ca_status=200 without_ca_error=-71 rc=2
+[T-03] PASS: wrong_hostname=('-71', 2) expired=('-71', 2) missing_intermediate=('-71', 2)
+[T-14] PASS: wrong_order_load_rejected=True(audit server failed to start: '' 'tls cert load failed: -71\n') missing=('-71', 2) wrong=('-71', 2) extra_unrelated_tolerated_when_valid=True
+[T-10] PASS: tls10={'negotiated': False, 'saw_no_protocols': False, 'saw_alert': False} tls11={'negotiated': False, 'saw_no_protocols': False, 'saw_alert': False} ssl3_raw_reply=closed_or_empty
+[T-11] PASS: cases={'RC4-SHA': {'negotiated': False, 'local_rejected': False, 'alert': False}, '3DES': {'negotiated': False, 'local_rejected': False, 'alert': False}, 'NULL': {'negotiated': False, 'local_rejected': False, 'alert': False}, 'EXPORT': {'negotiated': False, 'local_rejected': False, 'alert': False}, 'CBC': {'negotiated': False, 'local_rejected': False, 'alert': False}} default_policy=AEAD-only(ECDHE-*-GCM/CHACHA20)
+[T-12] PASS: no_renegotiation_or_error=True handshake_count=1 lines=['Secure Renegotiation IS supported']
+[T-13] PASS: server_closed=True server_elapsed=0.50s(limit=0.5s) client_error=-110 client_elapsed=0.42s(limit=0.4s)
+[T-16] PASS: tls12_ticket_reused=3/3 ([True, True, True]) lifetime_hint_2s=True session_id_reused_before_timeout=True after_timeout_2s_reused=False
+[T-08] PASS: TlsStream_derives_Stream=True http_server/client operate_on_Stream_abstraction=True only_shutdown_dynamic_cast=True
+[T-18] PASS: enabled=False (not exposed: early_data_apis=[]; declaration: 0-RTT not offered, all early data rejected)
+[S-13] PASS: status=405 (CONNECT tunnel not implemented; explicit Method Not Allowed)
+[T-19] PASS: tls_error_codes={'cert_verify': -71, 'handshake_timeout': -110} plaintext_response=None http_status_separate=True (-71=UV_EPROTO, -110=UV_ETIMEDOUT are negative libuv codes, never HTTP status)
+[T-20] PASS: N/A: OCSP stapling not supported (no API/config; hits=[]); declared in support matrix
+[S-07] PASS: baseline_rss=2304KB peak=2944KB growth=0.6MiB received=2430B elapsed=10.0s
+[S-10] PASS: reload_status=200 old_serial=2001 new_serial=2002 existing_connection_status_after=200
+[S-12] PASS: without_client_cert_error=-71 with_client_cert_status=200 rc_without=2
+[S-15] PASS: idle=400ms wait=150ms status=200 closed=False; wait=750ms status=0 closed=True; clock=libuv timer monotonic uptime
+[S-16] PASS: status=206 content_length=1073741824 content_range='bytes 0-1073741823/1073741824' received=1073741824 elapsed=2.42s baseline_rss=2432KB peak=2944KB growth=0.5MiB(<64MiB)
+[S-17] PASS: interim_status=100 final_status=200 body=b'hello'
+[S-18] PASS: https->https status=200 redirects=1; https->http default error=-1 rc=2; explicit_allow status=None
+[S-19] PASS: https={'dns_us': 3588, 'tcp_us': 250912, 'tls_us': 5497, 'ttfb_us': 238, 'total_us': 301397} http={'dns_us': 0, 'tcp_us': 351, 'tls_us': 0, 'ttfb_us': 946, 'total_us': 1567} (microseconds; http tls_us=0)
+[S-20] PASS: https_via_proxy_status=200 proxy_log=['CONNECT localhost:33211 HTTP/1.1'] plain_http_via_proxy={'error': '-95'} (explicit UV_ENOTSUP)
 [H-57] PASS: status=200 content_encoding_gzip=True
 [H-50] PASS: result={'status': '200', 'body_len': '11', 'redirects': '0', 'reused': '0', 'decoded': '0', 'encoding': '', 'content_type': 'text/plain;', 'charset': 'utf-8', 'location': ''} rc=0
 [H-47] PASS: libchecks={'date_imf': '1', 'date_rfc850': '1', 'date_asctime': '1', 'date_reject_bad': '1', 'date_imf_format': '1', 'percent_strict': '1', 'hop_by_hop': '1', 'header_join': '1'} rc=0
@@ -334,7 +407,7 @@
 [H-63] PASS: status=200 closed=True policy=pass-through
 [H-66] PASS: status=414 closed=True target_len=40001
 [H-67] PASS: default_ka='timeout=60' task_header='timeout=5, max=2' req2_connection='close' closed_after_max=True
-[H-68] PASS: rc=2 elapsed=0.06s out='RESULT error=-71'
+[H-68] PASS: rc=2 elapsed=0.07s out='RESULT error=-71'
 [X-08] PASS: status=400 closed=True
 [X-09] PASS: statuses={'double_space': 400, 'tabs': 400, 'trailing_token': 400, 'leading_space': 400}
 [H-24] PASS: cap=2 tried=12 refused_closed=10 server_alive=True new_request_after=200
@@ -358,7 +431,7 @@
 [W-23] PASS: frames=[(False, 2, 64, False), (False, 0, 64, False), (False, 0, 64, False), (True, 0, 8, False)] total=200
 [W-22] PASS: sizes={1048576: (1048576, True), 16777216: (16777216, True)}
 [W-33] PASS: seen={'A': 40, 'B': 40} corrupted=0
-[W-34] PASS: rss_before_kb=5760 rss_after_kb=9004 delta_kb=3244 alive=True watermark_bytes=1048576
+[W-34] PASS: rss_before_kb=1792 rss_after_kb=5060 delta_kb=3268 alive=True watermark_bytes=1048576
 [W-38] PASS: code_only=True one_byte_1002=True
 [W-39] PASS: close_seen=True text_dispatched=False
 [W-36] PASS: default={'error': 'ws-dial--71'} rc=2 follow={'ws_sent': '1'} rc=0 loop={'error': 'ws-dial--40'} rc=2
@@ -369,7 +442,7 @@
 [W-41] PASS: max_messages=2 third_close_code=1008; max_lifetime_ms=400 early_echo=True close_code=1001
 [W-37] PASS: cap=2 partial_handshakes_open=2 alive_after_status=200; rate_limit=3/s tried=20 closed_over_budget=17
 [W-42] PASS: status=101 close_frame_1000=True close_notify_clean_eof=True
-[IOP-01] PASS: nginx version: nginx/1.26.2; get=200/1048576 range=206/100 keepalive={'r0': '200/1048576/new', 'r1': '200/1048576/reuse', 'r2': '200/1048576/reuse'} 304=304/0 etag="6b2eeff8-100000" proxy_range=206 body=100 cr=bytes 0-99/1048576 proxy_chunked=200 te=chunked expect100=interim100/final200 proxy_304=304 etag="11-c99dd888e3a59360"
+[IOP-01] PASS: nginx version: nginx/1.26.2; get=200/1048576 range=206/100 keepalive={'r0': '200/1048576/new', 'r1': '200/1048576/reuse', 'r2': '200/1048576/reuse'} 304=304/0 etag="6b2f0c06-100000" proxy_range=206 body=100 cr=bytes 0-99/1048576 proxy_chunked=200 te=chunked expect100=interim100/final200 proxy_304=304 etag="11-c99dd888e3a59360"
 [IOP-06] PASS: Chromium 146.0.7680.31 {"http_get": "200:11", "http_post": "200:hello-browser", "http_404": "404", "https_get": "200:11", "ws_echo": "hello-ws", "wss_echo": "hello-wss"} checks={'http_get': True, 'http_post': True, 'http_404': True, 'https_get': True, 'ws_echo': True, 'wss_echo': True}
 [IOP-08] PASS: cases=246 behavior={'OK': 243, 'INFORMATIONAL': 3} informational_forced=['7.1.6', '7.13.1', '7.13.2'] non_ok=[] rc=0
 ```

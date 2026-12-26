@@ -130,7 +130,8 @@ class UVPP_API Stream {
   /// the same "loop over partial writes" behaviour without re-implementing it.
   Task<Result<std::size_t>> Write(std::string_view data, CancelToken token = {}) {
     const std::string_view parts[1] = {data};
-    co_return co_await WriteV(std::span<const std::string_view>(parts, 1), std::move(token));
+    auto awaited = co_await WriteV(std::span<const std::string_view>(parts, 1), std::move(token));
+    co_return awaited;
   }
 
   /// Zero-copy write of a chained buffer view: each segment is handed to

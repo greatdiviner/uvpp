@@ -49,6 +49,10 @@ struct UVPP_API DialResult {
   bool from_cache = false;
   /// How many attempts were started (not how many failed).
   std::size_t attempts = 0;
+  /// Resolver phase duration (0 for numeric literals / cached-only dials).
+  std::chrono::microseconds dns_time{0};
+  /// Connect race duration (from first attempt to winner).
+  std::chrono::microseconds connect_time{0};
 };
 
 /// Races connections to |candidates| in order, starting one every

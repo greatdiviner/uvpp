@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <fstream>
+#include <sstream>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -16,6 +18,14 @@
 using namespace std::chrono_literals;
 
 namespace {
+
+std::string ReadFile(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return {};
+  std::ostringstream out;
+  out << in.rdbuf();
+  return out.str();
+}
 
 std::string ArgValue(const std::vector<std::string>& args, const std::string& name) {
   for (std::size_t i = 0; i + 1 < args.size(); ++i) {
@@ -186,11 +196,15 @@ uvpp::Task<int> Run(std::vector<std::string> args, bool* ok, std::string* output
   if (HasArg(args, "--compress")) options.compression.enabled = true;
   if (HasArg(args, "--allow-insecure-redirects")) options.allow_insecure_redirects = true;
 #if defined(UVPP_HAS_TLS)
-  if (HasArg(args, "--insecure")) {
+  const bool need_tls_ctx = HasArg(args, "--insecure") || !ArgValue(args, "--ca-file").empty() ||
+                            !ArgValue(args, "--tls-cert").empty();
+  if (need_tls_ctx) {
     uvpp::TlsOptions tls_options;
     tls_options.role = uvpp::TlsRole::kClient;
-    tls_options.verify_peer = false;
+    tls_options.verify_peer = !HasArg(args, "--insecure");
     tls_options.alpn_protocols = {"http/1.1"};
+    const std::string& hs_timeout = ArgValue(args, "--tls-handshake-timeout-ms");
+    if (!hs_timeout.empty()) tls_options.handshake_timeout = std::chrono::milliseconds(std::stoll(hs_timeout));
     int tls_error = 0;
     auto tls = uvpp::TlsContext::Create(tls_options, &tls_error);
     if (!tls) {
@@ -198,9 +212,27 @@ uvpp::Task<int> Run(std::vector<std::string> args, bool* ok, std::string* output
       *output = "RESULT error=tls-context-" + std::to_string(tls_error) + "\n";
       co_return 1;
     }
+    const std::string& ca_file = ArgValue(args, "--ca-file");
+    if (!ca_file.empty() && tls->AddTrustedCertificatePem(ReadFile(ca_file)) <= 0) {
+      *ok = false;
+      *output = "RESULT error=tls-ca\n";
+      co_return 1;
+    }
+    const std::string& client_cert = ArgValue(args, "--tls-cert");
+    const std::string& client_key = ArgValue(args, "--tls-key");
+    if (!client_cert.empty()) {
+      const int cert_rc = tls->UseCertificatePem(ReadFile(client_cert), ReadFile(client_key));
+      if (cert_rc != 0) {
+        *ok = false;
+        *output = "RESULT error=tls-client-cert-" + std::to_string(cert_rc) + "\n";
+        co_return 1;
+      }
+    }
     options.tls_context = std::move(tls);
   }
 #endif
+  const std::string& proxy = ArgValue(args, "--proxy");
+  if (!proxy.empty()) options.proxy = proxy;
 
   auto created = uvpp::http::Client::Create(loop, options);
   if (!created) {
@@ -376,6 +408,13 @@ uvpp::Task<int> Run(std::vector<std::string> args, bool* ok, std::string* output
   out += " content_type=" + Escape(content_type ? std::string_view(*content_type) : std::string_view());
   const auto* location = response.head.headers.Get("Location");
   out += " location=" + Escape(location ? std::string_view(*location) : std::string_view());
+  if (HasArg(args, "--timings")) {
+    out += " dns_us=" + std::to_string(response.timings.dns.count());
+    out += " tcp_us=" + std::to_string(response.timings.tcp.count());
+    out += " tls_us=" + std::to_string(response.timings.tls.count());
+    out += " ttfb_us=" + std::to_string(response.timings.ttfb.count());
+    out += " total_us=" + std::to_string(response.timings.total.count());
+  }
   out += "\n";
   if (HasArg(args, "--show-body")) {
     out += "BODY:";

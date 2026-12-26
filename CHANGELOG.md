@@ -1,3 +1,13 @@
+## 5.5.4
+
+### TLS/HTTPS 组 P1 补齐：证书轮换、证书链、超时/会话与 HTTPS 治理（v5.5.4）
+
+- **TLS 配置与证书**：`TlsOptions` 新增 `handshake_timeout`（默认 10s，独立于业务读写超时）、`session_timeout_seconds`（默认 7200）；`TlsContext::SetSessionTimeout()`；`UseCertificatePem()` 同时安装证书与私钥并支持完整中间链加载，`AddCertificatePem()` 支持 SNI 精确/通配符多证书；热轮换先校验新证书/私钥，再替换证书、私钥并清理旧 extra chain（修复轮换返回 `-71` 与重复加载失败）。
+- **TLS 协议策略**：默认禁用 TLS 1.0/1.1 与压缩，启用 `SSL_OP_NO_RENEGOTIATION`；默认 TLS 1.2 套件收窄为 AEAD（ECDHE GCM/CHACHA20），显式 `cipher_list`/`ciphersuites` 可覆盖；配置会话缓存与 ticket/session 生命周期；握手取消优先返回 `UV_ECANCELED`，内部握手超时返回 `UV_ETIMEDOUT`。
+- **连接与 HTTP/HTTPS**：`TlsStream::Create(..., server_name)` 支持每流 SNI 与主机名校验覆盖，修复复用自定义 `TlsContext` 时无 SNI/不校验主机名；服务端结束 TLS 连接前发送 close_notify；`RequestContext::WriteResponseHead`；`CONNECT` 显式 405；`http::Client` 支持 HTTP 代理 CONNECT 与 `ClientTimings`（dns/tcp/tls/ttfb/total）。
+- **核心修复**：`StreamReadStart` 在 `uv_read_start` 失败时清理 `read_callback`，修复 TLS 错误请求（如明文发往 TLS 端口）触发服务端 heap-use-after-free；`StreamReadAwaiter` 失败路径放弃等待槽；GCC 11 `co_return co_await` 临时 Task 提前析构规避。
+- **审计与验证**：`run_audit.py` 新增 `audit_ts_p1()` 覆盖 T-01～T-20（T-07/T-09 已在前轮）与 S-06～S-20（S-14 已在前轮）共 32 项全部 PASS；审计服务端新增 `--tls-cert2/--tls-key2/--tls-sni/--tls-client-ca/--tls-handshake-timeout-ms/--tls-session-timeout`、`/stream-range`、`/reload-cert`；审计客户端新增 `--ca-file/--tls-cert/--tls-key/--tls-handshake-timeout-ms/--proxy/--timings`。单测新增 2 条（活上下文热轮换与会话超时配置、每流 SNI 覆盖），共 **919 项 0 失败**。
+
 ## 5.5.3
 
 ### WebSocket 组 P1 补齐：心跳/分片/Origin/连接治理与重定向（v5.5.3）

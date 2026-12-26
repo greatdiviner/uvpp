@@ -373,7 +373,8 @@ Task<Result<void>> Stream::AwaitWritable(CancelToken token) {
   }
   // Resume well below the watermark: waking at the watermark itself would mean one
   // write, one wait, one write, one wait.
-  co_return co_await Drain(write_high_watermark_ / 4, std::move(token));
+  auto awaited = co_await Drain(write_high_watermark_ / 4, std::move(token));
+  co_return awaited;
 }
 
 Task<Result<void>> Stream::Drain(std::size_t low, CancelToken token) {
@@ -425,7 +426,8 @@ Task<Result<std::string>> TcpStream::ReadChunk(CancelToken token) {
   if (!tcp_ || !tcp_->IsOpen()) {
     co_return Error(UV_EOF);
   }
-  co_return co_await ReadFrom(tcp_.get(), std::move(token));
+  auto awaited = co_await ReadFrom(tcp_.get(), std::move(token));
+  co_return awaited;
 }
 
 Task<Result<std::size_t>> TcpStream::WriteV(std::span<const std::string_view> parts,
@@ -486,7 +488,8 @@ Task<Result<void>> TcpStream::Drain(std::size_t low, CancelToken token) {
     co_return Error(UV_EBADF);
   }
   DrainAwaiter<Tcp> awaiter(tcp_.get(), low, std::move(token));
-  co_return co_await awaiter;
+  auto awaited = co_await awaiter;
+  co_return awaited;
 }
 
 void TcpStream::SetWritePool(std::shared_ptr<ByteBufferPool> pool) {
@@ -500,11 +503,13 @@ Task<Result<void>> TcpStream::Shutdown(CancelToken token) {
     co_return Result<void>{};  // already gone: half close is a no-op
   }
   ShutdownAwaiter<Tcp> awaiter(tcp_.get(), std::move(token));
-  co_return co_await awaiter;
+  auto awaited = co_await awaiter;
+  co_return awaited;
 }
 
 Task<Result<void>> TcpStream::WaitClosed(CancelToken token) {
-  co_return co_await WaitForClose(tcp_.get(), std::move(token));
+  auto awaited = co_await WaitForClose(tcp_.get(), std::move(token));
+  co_return awaited;
 }
 
 void TcpStream::Close() noexcept {
@@ -603,7 +608,8 @@ Task<Result<std::string>> PipeStream::ReadChunk(CancelToken token) {
   if (!pipe_ || !pipe_->IsOpen()) {
     co_return Error(UV_EOF);
   }
-  co_return co_await ReadFrom(pipe_.get(), std::move(token));
+  auto awaited = co_await ReadFrom(pipe_.get(), std::move(token));
+  co_return awaited;
 }
 
 Task<Result<std::size_t>> PipeStream::WriteV(std::span<const std::string_view> parts,
@@ -664,7 +670,8 @@ Task<Result<void>> PipeStream::Drain(std::size_t low, CancelToken token) {
     co_return Error(UV_EBADF);
   }
   DrainAwaiter<Pipe> awaiter(pipe_.get(), low, std::move(token));
-  co_return co_await awaiter;
+  auto awaited = co_await awaiter;
+  co_return awaited;
 }
 
 void PipeStream::SetWritePool(std::shared_ptr<ByteBufferPool> pool) {
@@ -678,11 +685,13 @@ Task<Result<void>> PipeStream::Shutdown(CancelToken token) {
     co_return Result<void>{};
   }
   ShutdownAwaiter<Pipe> awaiter(pipe_.get(), std::move(token));
-  co_return co_await awaiter;
+  auto awaited = co_await awaiter;
+  co_return awaited;
 }
 
 Task<Result<void>> PipeStream::WaitClosed(CancelToken token) {
-  co_return co_await WaitForClose(pipe_.get(), std::move(token));
+  auto awaited = co_await WaitForClose(pipe_.get(), std::move(token));
+  co_return awaited;
 }
 
 void PipeStream::Close() noexcept {

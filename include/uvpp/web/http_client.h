@@ -94,10 +94,28 @@ struct ClientOptions {
   /// How to get to the origin (connect budget, Happy Eyeballs).
   DialOptions dial{};
 
+  /// Optional HTTP forward proxy for `https://` origins, e.g.
+  /// `http://127.0.0.1:8888`. The client opens a TCP connection to the proxy,
+  /// sends `CONNECT host:443 HTTP/1.1`, requires 200, and runs TLS inside the
+  /// tunnel. Plain `http://` through a proxy is not supported (returns
+  /// UV_ENOTSUP) so requests never leak in absolute-form by accident.
+  std::string proxy;
+
   /// Announce `Accept-Encoding` and decode the response body before handing it
   /// back. Off by default: a compressed body that mixes a secret with
   /// attacker-controlled input is the BREACH pattern, so it stays opt-in.
   CompressionOptions compression{};
+};
+
+/// Wall-clock phases of one exchange, all measured on the steady clock.
+/// `dns`/`tcp`/`tls` are zero when the request reused a pooled connection;
+/// `ttfb` runs from the request write completing to the response head arriving.
+struct ClientTimings {
+  std::chrono::microseconds dns{0};
+  std::chrono::microseconds tcp{0};
+  std::chrono::microseconds tls{0};
+  std::chrono::microseconds ttfb{0};
+  std::chrono::microseconds total{0};
 };
 
 /// A completed exchange: head, buffered body, and what the client had to do.
@@ -119,6 +137,8 @@ struct ClientResponse {
   int redirects = 0;
   /// True when the request went out on a pooled connection.
   bool reused = false;
+  /// Phase breakdown for dial/connect/TLS/TTFB/total (S-19).
+  ClientTimings timings{};
 };
 
 class UVPP_API Client {
@@ -192,7 +212,8 @@ class UVPP_API Client {
 #endif
   };
 
-  Task<Result<std::shared_ptr<Stream>>> Connect(const Url& url, CancelToken token);
+  Task<Result<std::shared_ptr<Stream>>> Connect(const Url& url, CancelToken token,
+                                                 ClientTimings* timings);
 #if defined(UVPP_HAS_TLS)
   std::shared_ptr<TlsContext> TlsFor(Url& url);
 #endif

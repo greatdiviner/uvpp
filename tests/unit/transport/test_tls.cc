@@ -970,3 +970,82 @@ UVPP_TEST(tls, rotation_keeps_established_session_working) {
   thread.Stop();
   thread.Join();
 }
+
+UVPP_TEST(tls, live_context_reload_and_session_timeout) {
+  auto context = MakeServerContext();
+  CHECK_TRUE(context != nullptr);
+  CHECK_TRUE(context->AddCertificatePem("sni.test", kSniCertificatePem, kSniPrivateKeyPem) >= 0);
+  const auto not_after = context->NotAfterUnix();
+  // Reloading the default certificate on a live context must succeed repeatedly
+  // (including replacing a chain that already has intermediates).
+  CHECK_EQ(context->UseCertificatePem(kSniCertificatePem, kSniPrivateKeyPem), 0);
+  CHECK_EQ(context->UseCertificatePem(kCertificatePem, kPrivateKeyPem), 0);
+  CHECK_EQ(context->NotAfterUnix(), not_after);
+  CHECK_EQ(context->SetSessionTimeout(2), 0);
+  CHECK_EQ(context->options().session_timeout_seconds, 2u);
+  TlsOptions defaults;
+  CHECK_TRUE(defaults.handshake_timeout == std::chrono::milliseconds(10000));
+}
+
+namespace {
+Task<void> OverrideNameClient(unsigned short port, std::shared_ptr<TlsContext> context,
+                              std::string server_name, std::atomic<int>* status,
+                              std::atomic<int>* done) {
+  auto raw = co_await ConnectRaw(Endpoint::LoopbackIpv4(port));
+  if (raw == nullptr) {
+    status->store(-1);
+    done->store(1);
+    co_return;
+  }
+  int error = 0;
+  auto tls = TlsStream::Create(std::move(raw), std::move(context), &error, std::move(server_name));
+  if (tls == nullptr) {
+    status->store(error == 0 ? -1 : error);
+    done->store(1);
+    co_return;
+  }
+  auto handshake = co_await tls->Handshake();
+  status->store(handshake ? 0 : handshake.error());
+  tls->Close();
+  done->store(1);
+}
+}  // namespace
+
+UVPP_TEST(tls, per_stream_server_name_override_sets_sni_and_verification) {
+  LoopThread thread("uvpp.tls.override");
+  CHECK_EQ(thread.Start(), 0);
+  auto server_context = MakeServerContext();
+  CHECK_TRUE(server_context != nullptr);
+  SessionSet sessions;
+  ServerRig rig;
+  CHECK_TRUE(StartServer(thread, sessions,
+                         TlsHandler(server_context,
+                                    [](std::shared_ptr<TlsStream> tls) -> Task<void> {
+                                      (void)co_await tls->Handshake();
+                                      tls->Close();
+                                      co_return;
+                                    }),
+                         &rig));
+
+  TlsOptions client_options;
+  client_options.role = TlsRole::kClient;
+  client_options.verify_peer = true;  // no context-level server_name: override supplies it
+  auto client_context = TlsContext::Create(client_options, nullptr);
+  CHECK_TRUE(client_context != nullptr);
+  CHECK_TRUE(client_context->AddTrustedCertificatePem(kCertificatePem) >= 1);
+
+  std::atomic<int> ok_status{-99};
+  std::atomic<int> ok_done{0};
+  UVPP_GO(thread.loop(), OverrideNameClient(rig.port, client_context, "localhost", &ok_status, &ok_done));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return ok_done.load() == 1; }, 10s));
+  CHECK_EQ(ok_status.load(), 0);
+
+  std::atomic<int> bad_status{0};
+  std::atomic<int> bad_done{0};
+  UVPP_GO(thread.loop(), OverrideNameClient(rig.port, client_context, "wrong.invalid", &bad_status, &bad_done));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return bad_done.load() == 1; }, 10s));
+  CHECK_TRUE(bad_status.load() != 0);
+
+  thread.Stop();
+  thread.Join();
+}

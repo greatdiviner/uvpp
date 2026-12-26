@@ -187,8 +187,16 @@ int StreamReadStart(HandleCore* core, uv_stream_t* stream,
     std::lock_guard<std::mutex> lock(core->mutex);
     state->read_callback = std::move(on_read);
   }
-
-  return uv_read_start(stream, &OnAlloc, &OnRead);
+  const int rc = uv_read_start(stream, &OnAlloc, &OnRead);
+  if (rc < 0) {
+    // A rejected ReadStart (closing handle, invalid state) must not leave the
+    // armed callback behind: OnClosed -> StreamFailReadWaiters would later resume
+    // a coroutine that already continued synchronously on the immediate error,
+    // whose frame is freed by then (heap-use-after-free on TLS error paths).
+    std::lock_guard<std::mutex> lock(core->mutex);
+    state->read_callback = nullptr;
+  }
+  return rc;
 }
 
 void StreamReadStop(HandleCore* core, uv_stream_t* stream) {

@@ -22,6 +22,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
+#include <cstdio>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
@@ -94,6 +95,27 @@ int AlpnSelect(SSL* /*ssl*/, const unsigned char** out, unsigned char* outlen,
 // --- context ------------------------------------------------------------------
 
 namespace {
+
+/// Parses every certificate in a PEM string in order. The first certificate is
+/// the leaf; the rest are intermediate certificates sent with it.
+std::vector<X509*> ParsePemCerts(std::string_view pem) {
+  std::vector<X509*> certs;
+  BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+  if (bio == nullptr) return certs;
+  for (;;) {
+    X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+    if (cert == nullptr) break;
+    certs.push_back(cert);
+  }
+  BIO_free(bio);
+  ERR_clear_error();
+  return certs;
+}
+
+void FreeCerts(std::vector<X509*>& certs) {
+  for (X509* cert : certs) X509_free(cert);
+  certs.clear();
+}
 
 std::int64_t DaysFromCivil(int year, unsigned month, unsigned day) {
   const int y = year - (month <= 2 ? 1 : 0);
@@ -188,14 +210,19 @@ int TlsContext::Impl::SelectCallback(SSL* ssl, void* arg) {
   if (selected == nullptr) {
     return 1;
   }
-  BIO* cert_bio = BIO_new_mem_buf(selected->cert_pem.data(),
-                                  static_cast<int>(selected->cert_pem.size()));
-  if (cert_bio == nullptr) return 0;
-  X509* cert = PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr);
-  BIO_free(cert_bio);
-  if (cert == nullptr) return 0;
-  const bool cert_ok = SSL_use_certificate(ssl, cert) == 1;
-  X509_free(cert);
+  std::vector<X509*> certs = ParsePemCerts(selected->cert_pem);
+  if (certs.empty()) return 0;
+  const bool cert_ok = SSL_use_certificate(ssl, certs.front()) == 1;
+  if (cert_ok) {
+    SSL_clear_chain_certs(ssl);
+    for (std::size_t i = 1; i < certs.size(); ++i) {
+      if (SSL_add1_chain_cert(ssl, certs[i]) != 1) {
+        FreeCerts(certs);
+        return 0;
+      }
+    }
+  }
+  FreeCerts(certs);
   if (!cert_ok) return 0;
   BIO* key_bio = BIO_new_mem_buf(selected->key_pem.data(),
                                  static_cast<int>(selected->key_pem.size()));
@@ -218,7 +245,28 @@ TlsContext::TlsContext(TlsOptions options, int* error) : impl_(new Impl) {
   }
   SSL_CTX_set_min_proto_version(impl_->ctx, TLS1_2_VERSION);
   SSL_CTX_set_options(impl_->ctx, SSL_OP_NO_COMPRESSION);
+#if defined(SSL_OP_NO_RENEGOTIATION)
+  SSL_CTX_set_options(impl_->ctx, SSL_OP_NO_RENEGOTIATION);
+#endif
   SSL_CTX_set_mode(impl_->ctx, SSL_MODE_RELEASE_BUFFERS);
+  // 默认只保留 AEAD 套件（TLS 1.2）：RC4 / 3DES / NULL / EXPORT / CBC 一律不可协商。
+  // 调用方显式提供 cipher_list 时完全覆盖此列表。
+  if (impl_->options.cipher_list.empty()) {
+    static constexpr const char* kDefaultCipherList =
+        "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+        "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+        "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305";
+    if (SSL_CTX_set_cipher_list(impl_->ctx, kDefaultCipherList) != 1) {
+      if (error != nullptr) *error = UV_EPROTO;
+      return;
+    }
+  }
+  SSL_CTX_set_session_cache_mode(
+      impl_->ctx, impl_->options.role == TlsRole::kClient ? SSL_SESS_CACHE_CLIENT
+                                                          : SSL_SESS_CACHE_SERVER);
+  if (impl_->options.session_timeout_seconds > 0) {
+    SSL_CTX_set_timeout(impl_->ctx, static_cast<long>(impl_->options.session_timeout_seconds));
+  }
   if (impl_->options.role == TlsRole::kServer) {
     SSL_CTX_set_cert_cb(impl_->ctx, &TlsContext::Impl::SelectCallback, impl_.get());
   }
@@ -259,27 +307,57 @@ int TlsContext::UseCertificatePem(std::string_view certificate_pem,
   if (impl_ == nullptr || impl_->ctx == nullptr) return UV_EINVAL;
   if (certificate_pem.empty() || private_key_pem.empty()) return UV_EINVAL;
 
-  BIO* cert_bio = BIO_new_mem_buf(certificate_pem.data(),
-                                  static_cast<int>(certificate_pem.size()));
-  if (cert_bio == nullptr) return UV_ENOMEM;
-  X509* cert = PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr);
-  BIO_free(cert_bio);
-  if (cert == nullptr) return UV_EINVAL;
-  const int cert_rc = SSL_CTX_use_certificate(impl_->ctx, cert) == 1 ? 0 : UV_EPROTO;
-  const std::int64_t not_after = NotAfterOf(cert);
-  X509_free(cert);
-  if (cert_rc < 0) return cert_rc;
+  std::vector<X509*> certs = ParsePemCerts(certificate_pem);
+  if (certs.empty()) return UV_EINVAL;
+  X509* leaf = certs.front();
+  const std::int64_t not_after = NotAfterOf(leaf);
 
   BIO* key_bio = BIO_new_mem_buf(private_key_pem.data(),
                                  static_cast<int>(private_key_pem.size()));
-  if (key_bio == nullptr) return UV_ENOMEM;
+  if (key_bio == nullptr) {
+    FreeCerts(certs);
+    return UV_ENOMEM;
+  }
   EVP_PKEY* key = PEM_read_bio_PrivateKey(key_bio, nullptr, nullptr, nullptr);
   BIO_free(key_bio);
-  if (key == nullptr) return UV_EINVAL;
-  const int key_rc = SSL_CTX_use_PrivateKey(impl_->ctx, key) == 1 ? 0 : UV_EPROTO;
+  if (key == nullptr) {
+    FreeCerts(certs);
+    return UV_EINVAL;
+  }
+  // Validate the pair before touching the live context. On a reload the
+  // context still holds the previous certificate, so SSL_CTX_use_PrivateKey
+  // called before SSL_CTX_use_certificate would compare the new key against
+  // the old leaf and fail with "key values mismatch".
+  if (X509_check_private_key(leaf, key) != 1) {
+    EVP_PKEY_free(key);
+    FreeCerts(certs);
+    return UV_EPROTO;
+  }
+  if (SSL_CTX_use_certificate(impl_->ctx, leaf) != 1) {
+    EVP_PKEY_free(key);
+    FreeCerts(certs);
+    return UV_EPROTO;
+  }
+  if (SSL_CTX_use_PrivateKey(impl_->ctx, key) != 1) {
+    EVP_PKEY_free(key);
+    FreeCerts(certs);
+    return UV_EPROTO;
+  }
   EVP_PKEY_free(key);
-  if (key_rc < 0) return key_rc;
-
+  // Reload path: drop the previous chain before installing the new one,
+  // otherwise SSL_CTX_add_extra_chain_cert fails on a context that already
+  // carries intermediates (certificate rotation returned -71).
+  SSL_CTX_clear_extra_chain_certs(impl_->ctx);
+  // Leaf is now referenced by the context; the rest are transferred to it as
+  // the extra chain (SSL_CTX_add_extra_chain_cert takes ownership on success).
+  X509_free(leaf);
+  for (std::size_t i = 1; i < certs.size(); ++i) {
+    if (SSL_CTX_add_extra_chain_cert(impl_->ctx, certs[i]) != 1) {
+      X509_free(certs[i]);
+      for (std::size_t j = i + 1; j < certs.size(); ++j) X509_free(certs[j]);
+      return UV_EPROTO;
+    }
+  }
   if (SSL_CTX_check_private_key(impl_->ctx) != 1) {
     return UV_EPROTO;
   }
@@ -297,27 +375,23 @@ int TlsContext::AddCertificatePem(std::string_view server_name,
   if (name.empty() || certificate_pem.empty() || private_key_pem.empty()) {
     return UV_EINVAL;
   }
-  BIO* cert_bio = BIO_new_mem_buf(certificate_pem.data(),
-                                  static_cast<int>(certificate_pem.size()));
-  if (cert_bio == nullptr) return UV_ENOMEM;
-  X509* cert = PEM_read_bio_X509(cert_bio, nullptr, nullptr, nullptr);
-  BIO_free(cert_bio);
-  if (cert == nullptr) return UV_EINVAL;
+  std::vector<X509*> certs = ParsePemCerts(certificate_pem);
+  if (certs.empty()) return UV_EINVAL;
   BIO* key_bio = BIO_new_mem_buf(private_key_pem.data(),
                                  static_cast<int>(private_key_pem.size()));
   if (key_bio == nullptr) {
-    X509_free(cert);
+    FreeCerts(certs);
     return UV_ENOMEM;
   }
   EVP_PKEY* key = PEM_read_bio_PrivateKey(key_bio, nullptr, nullptr, nullptr);
   BIO_free(key_bio);
   if (key == nullptr) {
-    X509_free(cert);
+    FreeCerts(certs);
     return UV_EINVAL;
   }
-  const bool pair_ok = X509_check_private_key(cert, key) == 1;
+  const bool pair_ok = X509_check_private_key(certs.front(), key) == 1;
   EVP_PKEY_free(key);
-  X509_free(cert);
+  FreeCerts(certs);
   if (!pair_ok) {
     return UV_EPROTO;
   }
@@ -367,6 +441,14 @@ int TlsContext::SetCipherSuites(std::vector<std::string> cipher_list,
     }
     impl_->options.ciphersuites = std::move(ciphersuites);
   }
+  return 0;
+}
+
+int TlsContext::SetSessionTimeout(std::uint32_t seconds) {
+  if (impl_ == nullptr || impl_->ctx == nullptr) return UV_EINVAL;
+  if (seconds == 0) return 0;
+  SSL_CTX_set_timeout(impl_->ctx, static_cast<long>(seconds));
+  impl_->options.session_timeout_seconds = seconds;
   return 0;
 }
 
@@ -438,7 +520,7 @@ struct TlsStream::Impl {
 };
 
 TlsStream::TlsStream(std::shared_ptr<Stream> inner, std::shared_ptr<TlsContext> context,
-                     int* error)
+                     int* error, std::string_view server_name_override)
     : impl_(new Impl), inner_(std::move(inner)), context_(std::move(context)) {
   if (inner_ == nullptr || context_ == nullptr || context_->impl_ == nullptr ||
       context_->impl_->ctx == nullptr) {
@@ -472,21 +554,27 @@ TlsStream::TlsStream(std::shared_ptr<Stream> inner, std::shared_ptr<TlsContext> 
   const TlsOptions& options = context_->options();
   if (options.role == TlsRole::kClient) {
     SSL_set_connect_state(impl_->ssl);
-    if (!options.server_name.empty()) {
+    // A per-stream override (the host actually dialed) wins over the shared
+    // context value: a client reusing one TlsContext across hosts still needs
+    // the right SNI and hostname verification for each connection.
+    const std::string server_name = !server_name_override.empty()
+                                        ? std::string(server_name_override)
+                                        : options.server_name;
+    if (!server_name.empty()) {
       // An IP literal is verified against the certificate's IP SAN and is never
       // sent as SNI (RFC 6066 §3 forbids it); a name is verified as a host name.
       unsigned char address[16];
-      const bool is_ip = uv_inet_pton(AF_INET, options.server_name.c_str(), address) == 0 ||
-                         uv_inet_pton(AF_INET6, options.server_name.c_str(), address) == 0;
+      const bool is_ip = uv_inet_pton(AF_INET, server_name.c_str(), address) == 0 ||
+                         uv_inet_pton(AF_INET6, server_name.c_str(), address) == 0;
       if (is_ip) {
         X509_VERIFY_PARAM* param = SSL_get0_param(impl_->ssl);
         X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        X509_VERIFY_PARAM_set1_ip_asc(param, options.server_name.c_str());
+        X509_VERIFY_PARAM_set1_ip_asc(param, server_name.c_str());
       } else {
-        SSL_set_tlsext_host_name(impl_->ssl, options.server_name.c_str());
+        SSL_set_tlsext_host_name(impl_->ssl, server_name.c_str());
         // Hostname check inside the handshake rather than after it: a mismatch
         // must abort before any application byte is exchanged.
-        SSL_set1_host(impl_->ssl, options.server_name.c_str());
+        SSL_set1_host(impl_->ssl, server_name.c_str());
       }
     }
     SSL_set_verify(impl_->ssl, options.verify_peer ? SSL_VERIFY_PEER : SSL_VERIFY_NONE, nullptr);
@@ -509,9 +597,9 @@ TlsStream::~TlsStream() {
 
 std::shared_ptr<TlsStream> TlsStream::Create(std::shared_ptr<Stream> inner,
                                              std::shared_ptr<TlsContext> context,
-                                             int* error) {
-  std::shared_ptr<TlsStream> stream(
-      new TlsStream(std::move(inner), std::move(context), error));
+                                             int* error, std::string server_name) {
+  std::shared_ptr<TlsStream> stream(new TlsStream(std::move(inner), std::move(context), error,
+                                                  server_name));
   if (error != nullptr && *error != 0) return nullptr;
   return stream;
 }
@@ -543,32 +631,49 @@ Task<Result<void>> TlsStream::Handshake(CancelToken token) {
   if (impl_ == nullptr || impl_->ssl == nullptr) co_return Error(UV_EINVAL);
   if (handshake_done_) co_return Result<void>{};
 
+  std::unique_ptr<Deadline> deadline;
+  CancelToken work = token;
+  const std::chrono::milliseconds timeout = context_->options().handshake_timeout;
+  if (timeout.count() > 0) {
+    deadline = std::make_unique<Deadline>(loop(), timeout, token);
+    work = deadline->Token();
+  }
+  auto map_failure = [&](int error) -> Result<void> {
+    // Caller cancellation wins over the internal handshake timeout: the
+    // derived Deadline is also marked cancelled when its parent token is, so
+    // checking expired() first would misreport a caller deadline as ETIMEDOUT.
+    if (token.cancelled()) return Error(UV_ECANCELED);
+    if (deadline && deadline->expired()) return Error(UV_ETIMEDOUT);
+    if (work.cancelled()) return Error(UV_ECANCELED);
+    return Error(error);
+  };
+
   for (;;) {
     ERR_clear_error();
     const int rc = SSL_do_handshake(impl_->ssl);
     if (rc == 1) break;
     const int ssl_error = SSL_get_error(impl_->ssl, rc);
     if (ssl_error == SSL_ERROR_WANT_WRITE) {
-      auto flushed = co_await FlushPending(token);
-      if (!flushed) co_return Error(flushed.error());
+      auto flushed = co_await FlushPending(work);
+      if (!flushed) co_return map_failure(flushed.error());
       continue;
     }
     if (ssl_error == SSL_ERROR_WANT_READ) {
-      auto flushed = co_await FlushPending(token);
-      if (!flushed) co_return Error(flushed.error());
+      auto flushed = co_await FlushPending(work);
+      if (!flushed) co_return map_failure(flushed.error());
       // Only go back to the socket when OpenSSL has nothing buffered, otherwise
       // the remaining records are already in hand.
       if (BIO_ctrl_pending(impl_->rbio) == 0) {
-        auto pumped = co_await PumpCiphertext(token);
-        if (!pumped) co_return Error(pumped.error());
+        auto pumped = co_await PumpCiphertext(work);
+        if (!pumped) co_return map_failure(pumped.error());
       }
       continue;
     }
     co_return Error(MapSslError(ssl_error));
   }
 
-  auto flushed = co_await FlushPending(token);
-  if (!flushed) co_return Error(flushed.error());
+  auto flushed = co_await FlushPending(work);
+  if (!flushed) co_return map_failure(flushed.error());
 
   if (context_->options().role == TlsRole::kClient && context_->options().verify_peer &&
       SSL_get_verify_result(impl_->ssl) != X509_V_OK) {
@@ -668,7 +773,8 @@ Task<Result<std::size_t>> TlsStream::WriteV(std::span<const std::string_view> pa
   std::string merged;
   merged.reserve(total);
   for (const std::string_view part : parts) merged.append(part.data(), part.size());
-  co_return co_await WriteSome(merged.data(), merged.size(), token);
+  auto awaited = co_await WriteSome(merged.data(), merged.size(), token);
+  co_return awaited;
 }
 
 Task<Result<std::size_t>> TlsStream::WriteShared(std::shared_ptr<const ByteBuffer> owner,
@@ -685,7 +791,8 @@ Task<Result<std::size_t>> TlsStream::WriteShared(std::shared_ptr<const ByteBuffe
       view.size() > whole.size() - (at - base)) {
     co_return Error(UV_EINVAL);
   }
-  co_return co_await WriteSome(view.data(), view.size(), token);
+  auto awaited = co_await WriteSome(view.data(), view.size(), token);
+  co_return awaited;
 }
 
 Loop* TlsStream::loop() const noexcept { return inner_->loop(); }
@@ -705,7 +812,8 @@ Endpoint TlsStream::peer_endpoint() const { return inner_->peer_endpoint(); }
 std::size_t TlsStream::WriteQueueSize() const noexcept { return inner_->WriteQueueSize(); }
 
 Task<Result<void>> TlsStream::Drain(std::size_t low, CancelToken token) {
-  co_return co_await inner_->Drain(low, token);
+  auto awaited = co_await inner_->Drain(low, token);
+  co_return awaited;
 }
 
 Task<Result<void>> TlsStream::Shutdown(CancelToken token) {
@@ -733,11 +841,13 @@ Task<Result<void>> TlsStream::Shutdown(CancelToken token) {
     auto flushed = co_await FlushPending(token);
     if (!flushed) co_return Error(flushed.error());
   }
-  co_return co_await inner_->Shutdown(token);
+  auto inner_result = co_await inner_->Shutdown(token);
+  co_return inner_result;
 }
 
 Task<Result<void>> TlsStream::WaitClosed(CancelToken token) {
-  co_return co_await inner_->WaitClosed(token);
+  auto awaited = co_await inner_->WaitClosed(token);
+  co_return awaited;
 }
 
 void TlsStream::Close() noexcept { inner_->Close(); }

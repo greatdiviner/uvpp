@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <uvpp/web/http_server.h>
+#include <uvpp/transport/tls.h>
 
 #include <uv.h>
 
@@ -233,6 +234,18 @@ Task<Result<void>> RequestContext::Respond(const Response& head, std::string_vie
   }
   Result<void> written = co_await connection_->WriteResponseHead(out, token);
   co_return written;
+}
+
+Task<Result<void>> RequestContext::WriteResponseHead(const Response& head, CancelToken token) {
+  if (responded_ || connection_ == nullptr) co_return Error(UV_EALREADY);
+  Response out = head;
+  if (options_ != nullptr && !options_->server_header.empty() && !out.headers.Has("Server")) {
+    out.headers.Set("Server", options_->server_header);
+  }
+  ApplyKeepAlivePolicy(&out);
+  responded_ = true;
+  auto awaited = co_await connection_->WriteResponseHead(out, token);
+  co_return awaited;
 }
 
 Task<Result<void>> RequestContext::WriteHead(int status, std::string_view content_type,
@@ -540,6 +553,20 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
       // No upgrade route: answer like any other unknown path (404 below).
     }
 
+    // CONNECT establishes an opaque tunnel, which this HTTP/1.1 server does
+    // not implement. Reject it explicitly with 405 instead of parsing the
+    // authority-form target as a path and answering 404.
+    if (request.method == Method::kConnect) {
+      Response head;
+      head.status = 405;
+      head.reason = StatusText(405);
+      head.headers.Set("Content-Type", "text/plain; charset=utf-8");
+      if (!options_.server_header.empty()) head.headers.Set("Server", options_.server_header);
+      head.headers.Set("Connection", "close");
+      co_await connection->WriteResponse(head, "Method Not Allowed");
+      co_return;
+    }
+
     // --- routing (the service layer decides, this layer only writes) ---------
     //
     // `Resolve` already folded the HEAD->GET fallback and the 404/405 decision
@@ -619,7 +646,15 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
     Result<void> drained = co_await stream->Drain(0);
     (void)drained;
     if (error_close) co_await DrainInboundErrorClose(stream);
-    if (stream->IsOpen()) stream->Close();
+    if (stream->IsOpen()) {
+#if defined(UVPP_HAS_TLS)
+      // TLS 优雅关闭：先发 close_notify 并刷出，再 FIN（T-06 / S-11）。
+      if (dynamic_cast<TlsStream*>(stream.get()) != nullptr) {
+        auto notified = co_await stream->Shutdown();
+      }
+#endif
+      if (stream->IsOpen()) stream->Close();
+    }
   }
 }
 

@@ -9,6 +9,7 @@
 #include <uvpp/core/stream.h>
 #include <uvpp/core/task.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -58,6 +59,10 @@ struct UVPP_API TlsOptions {
   std::vector<std::string> cipher_list;
   /// TLS 1.3 ciphersuites 白名单（空 = OpenSSL 默认）。
   std::vector<std::string> ciphersuites;
+  /// 握手整体超时（含 TCP 之上收发 ClientHello/ServerHello 全部阶段）；0 表示不设限。
+  std::chrono::milliseconds handshake_timeout{10'000};
+  /// 会话/NewSessionTicket 生命周期（秒）；0 表示沿用 OpenSSL 默认值。
+  std::uint32_t session_timeout_seconds = 7'200;
 };
 
 /// A TLS context: certificates, trust roots, ALPN, and policy.
@@ -107,6 +112,9 @@ class UVPP_API TlsContext {
   /// Changes the ALPN list after creation (before the first stream).
   int SetAlpnProtocols(std::vector<std::string> protocols);
 
+  /// 设置会话/NewSessionTicket 生命周期（秒）；0 表示保持当前值。
+  int SetSessionTimeout(std::uint32_t seconds);
+
  private:
   friend class TlsStream;
 
@@ -136,7 +144,8 @@ class UVPP_API TlsStream final : public Stream {
  public:
   static std::shared_ptr<TlsStream> Create(std::shared_ptr<Stream> inner,
                                            std::shared_ptr<TlsContext> context,
-                                           int* error = nullptr);
+                                           int* error = nullptr,
+                                           std::string server_name = {});
   ~TlsStream() override;
 
   /// Runs the handshake to completion. Nothing may be read or written before this
@@ -173,7 +182,8 @@ class UVPP_API TlsStream final : public Stream {
   void Close() noexcept override;
 
  private:
-  TlsStream(std::shared_ptr<Stream> inner, std::shared_ptr<TlsContext> context, int* error);
+  TlsStream(std::shared_ptr<Stream> inner, std::shared_ptr<TlsContext> context, int* error,
+            std::string_view server_name_override);
 
   /// Writes every pending TLS record to the inner stream.
   Task<Result<void>> FlushPending(CancelToken token);

@@ -258,6 +258,7 @@ class StreamWriteAwaiter {
     });
     if (rc < 0) {
       slot->error = rc;
+      slot->Abandon();
       return false;
     }
     slot_ = slot;

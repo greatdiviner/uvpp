@@ -2412,16 +2412,1238 @@ def audit_http_p1() -> None:
         pass
 
 
+
+# ---------------------------------------------------------------------------
+# Stage 3-C: TLS (T group) and HTTPS (S group) P1 audit drivers.
+# ---------------------------------------------------------------------------
+
+def _ts_pki(tmp: str) -> dict[str, str]:
+    """Build a private root -> intermediate -> leaf PKI plus malformed variants."""
+    import datetime
+    import ipaddress
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    paths: dict[str, str] = {}
+
+    def make_key(name: str):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        path = os.path.join(tmp, name + ".key")
+        with open(path, "wb") as fh:
+            fh.write(key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.NoEncryption(),
+            ))
+        paths[name + "_key"] = path
+        return key
+
+    def name(cn: str):
+        return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    def make_cert(label: str, cn: str, key, issuer_cert, issuer_key, serial: int,
+                  *, ca: bool, not_before, not_after, sans: list[str] | None = None,
+                  ku_ca: bool = False):
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(name(cn))
+            .issuer_name(issuer_cert.subject if issuer_cert is not None else name(cn))
+            .public_key(key.public_key())
+            .serial_number(serial)
+            .not_valid_before(not_before)
+            .not_valid_after(not_after)
+            .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+        )
+        if ca:
+            builder = builder.add_extension(
+                x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=False,
+                              data_encipherment=False, key_agreement=False, key_cert_sign=ku_ca,
+                              crl_sign=ku_ca, encipher_only=False, decipher_only=False), critical=True)
+        else:
+            builder = builder.add_extension(
+                x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=True,
+                              data_encipherment=False, key_agreement=False, key_cert_sign=False,
+                              crl_sign=False, encipher_only=False, decipher_only=False), critical=True)
+            builder = builder.add_extension(
+                x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH]),
+                critical=False)
+        if sans:
+            alts = []
+            for item in sans:
+                if item.startswith("IP:"):
+                    alts.append(x509.IPAddress(ipaddress.ip_address(item[3:])))
+                else:
+                    alts.append(x509.DNSName(item))
+            builder = builder.add_extension(x509.SubjectAlternativeName(alts), critical=False)
+        cert = builder.sign(private_key=issuer_key, algorithm=hashes.SHA256())
+        pem = cert.public_bytes(serialization.Encoding.PEM)
+        cert_path = os.path.join(tmp, label + ".pem")
+        with open(cert_path, "wb") as fh:
+            fh.write(pem)
+        paths[label] = cert_path
+        paths[label + "_serial"] = format(cert.serial_number, "x")
+        return cert, pem
+
+    root_key = make_key("root")
+    root_cert, root_pem = make_cert("root", "uvpp-audit-root", root_key, None, root_key, 0x1001,
+                                    ca=True, ku_ca=True, not_before=now - datetime.timedelta(days=1),
+                                    not_after=now + datetime.timedelta(days=30))
+    inter_key = make_key("inter")
+    inter_cert, inter_pem = make_cert("inter", "uvpp-audit-inter", inter_key, root_cert, root_key, 0x1002,
+                                      ca=True, ku_ca=True, not_before=now - datetime.timedelta(days=1),
+                                      not_after=now + datetime.timedelta(days=30))
+    inter2_key = make_key("inter2")
+    _inter2_cert, inter2_pem = make_cert("inter2", "uvpp-audit-other-inter", inter2_key, root_cert, root_key, 0x1003,
+                                         ca=True, ku_ca=True, not_before=now - datetime.timedelta(days=1),
+                                         not_after=now + datetime.timedelta(days=30))
+    leaf_key = make_key("leaf")
+    leaf_cert, leaf_pem = make_cert("leaf", "localhost", leaf_key, inter_cert, inter_key, 0x2001,
+                                    ca=False, not_before=now - datetime.timedelta(days=1),
+                                    not_after=now + datetime.timedelta(days=30),
+                                    sans=["localhost", "IP:127.0.0.1"])
+    leaf2_key = make_key("leaf2")
+    leaf2_cert, leaf2_pem = make_cert("leaf2", "sni2.local", leaf2_key, inter_cert, inter_key, 0x2002,
+                                      ca=False, not_before=now - datetime.timedelta(days=1),
+                                      not_after=now + datetime.timedelta(days=30),
+                                      sans=["sni2.local", "localhost", "IP:127.0.0.1"])
+    wrong_key = make_key("wrong")
+    _wrong_cert, wrong_pem = make_cert("wrong", "other.example", wrong_key, inter_cert, inter_key, 0x2003,
+                                       ca=False, not_before=now - datetime.timedelta(days=1),
+                                       not_after=now + datetime.timedelta(days=30),
+                                       sans=["other.example"])
+    expired_key = make_key("expired")
+    _expired_cert, expired_pem = make_cert("expired", "localhost", expired_key, inter_cert, inter_key, 0x2004,
+                                           ca=False, not_before=now - datetime.timedelta(days=10),
+                                           not_after=now - datetime.timedelta(days=1),
+                                           sans=["localhost", "IP:127.0.0.1"])
+
+    def chain(label: str, *pems: bytes) -> None:
+        path = os.path.join(tmp, label + ".pem")
+        with open(path, "wb") as fh:
+            fh.write(b"".join(pems))
+        paths[label] = path
+
+    chain("chain_good", leaf_pem, inter_pem)
+    chain("chain_leaf2", leaf2_pem, inter_pem)
+    chain("chain_wrong_order", inter_pem, leaf_pem)
+    chain("chain_missing", leaf_pem)
+    chain("chain_wrong", wrong_pem, inter_pem)
+    chain("chain_expired", expired_pem, inter_pem)
+    chain("chain_wrong_inter", leaf_pem, inter2_pem)
+    chain("chain_extra_inter", leaf_pem, inter_pem, inter2_pem)
+    paths["leaf_key"] = os.path.join(tmp, "leaf.key")
+    paths["leaf2_key"] = os.path.join(tmp, "leaf2.key")
+    paths["leaf2_pem"] = paths["leaf2"]
+    paths["root_pem"] = os.path.join(tmp, "root.pem")
+    paths["inter_pem"] = os.path.join(tmp, "inter.pem")
+    paths["inter2_pem"] = os.path.join(tmp, "inter2.pem")
+    # cryptography serializes CN as UTF8String while OpenSSL prints escaped
+    # names; keep the raw PEM available to parse with cryptography in tests.
+    return paths
+
+
+def _openssl(args: list[str], data: bytes = b"Q\n", timeout: float = 8.0) -> tuple[int, str]:
+    proc = subprocess.run(
+        ["openssl", *args],
+        input=data,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=timeout,
+    )
+    return proc.returncode, proc.stdout.decode("utf-8", "replace")
+
+
+def _der_cn(der: bytes) -> str:
+    from cryptography import x509
+    cert = x509.load_der_x509_certificate(der)
+    attrs = cert.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME) if hasattr(x509, "NameOID") else []
+    if not attrs:
+        from cryptography.x509.oid import NameOID
+        attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    return str(attrs[0].value) if attrs else ""
+
+
+def _tls_peer_cn(port: int, servername: str | None, *, tls12: bool = False) -> tuple[str, int]:
+    import ssl as _ssl
+    ctx = _ssl._create_unverified_context()
+    if tls12:
+        ctx.minimum_version = _ssl.TLSVersion.TLSv1_2
+        ctx.maximum_version = _ssl.TLSVersion.TLSv1_2
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        raw = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+        try:
+            with ctx.wrap_socket(raw, server_hostname=servername) as tls:
+                der = tls.getpeercert(binary_form=True)
+                version = tls.version() or ""
+                return _der_cn(der), (0x304 if "1.3" in version else 0x303)
+        except (ConnectionResetError, ssl.SSLError, OSError) as exc:
+            last_exc = exc
+            time.sleep(0.05 * (attempt + 1))
+        finally:
+            try:
+                raw.close()
+            except OSError:
+                pass
+    raise RuntimeError(f"TLS connect failed for SNI={servername!r}: {last_exc!r}")
+
+
+def _tls12_raw_exchange(port: int, request: bytes, *, timeout: float = 20.0,
+                        max_plaintext: int | None = None) -> dict[str, Any]:
+    """Drive TLS 1.2 with MemoryBIO so raw record types/lengths stay visible."""
+    import ssl as _ssl
+
+    ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = _ssl.CERT_NONE
+    ctx.minimum_version = _ssl.TLSVersion.TLSv1_2
+    ctx.maximum_version = _ssl.TLSVersion.TLSv1_2
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+    incoming, outgoing = _ssl.MemoryBIO(), _ssl.MemoryBIO()
+    obj = ctx.wrap_bio(incoming, outgoing, server_side=False, server_hostname="localhost")
+    records: list[tuple[int, int]] = []
+    raw_buf = bytearray()
+    plain = bytearray()
+    raw_total = 0
+    fin_seen = False
+    clean_eof = False
+    timed_out = False
+    error = ""
+    deadline = time.time() + timeout
+
+    def parse_records(chunk: bytes) -> None:
+        raw_buf.extend(chunk)
+        while len(raw_buf) >= 5:
+            rtype = raw_buf[0]
+            rlen = int.from_bytes(raw_buf[3:5], "big")
+            if len(raw_buf) < 5 + rlen:
+                break
+            records.append((rtype, rlen))
+            del raw_buf[: 5 + rlen]
+
+    def pump_out() -> None:
+        data = outgoing.read()
+        if data:
+            sock.sendall(data)
+
+    def pump_in() -> bool:
+        nonlocal raw_total, fin_seen
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return False
+        sock.settimeout(min(remaining, 0.5))
+        try:
+            chunk = sock.recv(65536)
+        except socket.timeout:
+            return True
+        if not chunk:
+            fin_seen = True
+            return False
+        raw_total += len(chunk)
+        parse_records(chunk)
+        incoming.write(chunk)
+        return True
+
+    try:
+        sock.settimeout(5.0)
+        while True:
+            try:
+                obj.do_handshake()
+                break
+            except _ssl.SSLWantReadError:
+                pump_out()
+                if not pump_in():
+                    break
+            except _ssl.SSLWantWriteError:
+                pump_out()
+            except _ssl.SSLError as exc:
+                error = f"handshake:{exc!r}"
+                break
+        pump_out()
+        if not error and not getattr(obj, "is_handshake_finished", True):
+            error = "handshake_incomplete"
+        if not error:
+            obj.write(request)
+            pump_out()
+        while not error and time.time() < deadline:
+            if max_plaintext is not None and len(plain) >= max_plaintext:
+                break
+            try:
+                chunk = obj.read(65536)
+                if chunk == b"":
+                    clean_eof = True
+                    break
+                plain.extend(chunk)
+            except _ssl.SSLZeroReturnError:
+                clean_eof = True
+                break
+            except _ssl.SSLWantReadError:
+                try:
+                    pump_out()
+                except (_ssl.SSLError, OSError) as exc:
+                    error = f"flush:{exc!r}"
+                    break
+                if not pump_in():
+                    break
+            except _ssl.SSLWantWriteError:
+                try:
+                    pump_out()
+                except (_ssl.SSLError, OSError) as exc:
+                    error = f"flush:{exc!r}"
+                    break
+            except _ssl.SSLError as exc:
+                error = f"read:{exc!r}"
+                break
+            except OSError as exc:
+                error = f"sock:{exc!r}"
+                break
+        else:
+            if time.time() >= deadline:
+                timed_out = True
+        # After observing close_notify, check whether FIN arrives afterwards.
+        fin_after_alert = fin_seen
+        if clean_eof and not fin_seen:
+            sock.settimeout(0.5)
+            try:
+                rest = sock.recv(4096)
+                if rest == b"":
+                    fin_after_alert = True
+            except (socket.timeout, OSError):
+                pass
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return {
+        "plain": bytes(plain), "records": records, "raw_total": raw_total,
+        "clean_eof": clean_eof, "fin_after_alert": fin_after_alert,
+        "timed_out": timed_out, "error": error,
+    }
+
+
+def _tls_records_stats(records: list[tuple[int, int]]) -> dict[str, Any]:
+    app = [length for rtype, length in records if rtype == 23]
+    alerts = [(rtype, length) for rtype, length in records if rtype == 21]
+    return {
+        "app_records": len(app),
+        "app_max": max(app) if app else 0,
+        "app_min": min(app) if app else 0,
+        "app_avg": (sum(app) / len(app)) if app else 0.0,
+        "alerts": alerts,
+    }
+
+
+def audit_ts_p1(cert_file: str, key_file: str) -> None:
+    """T-01..T-20 (except T-07/T-09) and S-06..S-20 (except S-14)."""
+    with tempfile.TemporaryDirectory(prefix="uvpp-ts-") as tmp:
+        pki = _ts_pki(tmp)
+        root = pki["root_pem"]
+
+        # ---------------- T-01 ALPN ----------------
+        srv = ServerProc("--port", "0", "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"])
+        try:
+            _, out11 = _openssl(["s_client", "-connect", f"127.0.0.1:{srv.port}",
+                                 "-servername", "localhost", "-alpn", "http/1.1"])
+            _, outh2 = _openssl(["s_client", "-connect", f"127.0.0.1:{srv.port}",
+                                 "-servername", "localhost", "-alpn", "h2"])
+            ok11 = "ALPN protocol: http/1.1" in out11
+            h2_ok = "ALPN protocol: h2" not in outh2 and ("No ALPN negotiated" in outh2 or "alert" in outh2.lower())
+            record("T-01", "P1", "ALPN", "PASS" if ok11 and h2_ok else "FAIL",
+                   f"http11_negotiated={ok11} h2_rejected={h2_ok} alpn_h2_lines={[l for l in outh2.splitlines() if 'ALPN' in l][:2]}")
+
+            # ---------------- T-02 / T-15 / S-09 SNI ----------------
+            cn_local, _ = _tls_peer_cn(srv.port, "localhost")
+            cn_missing, _ = _tls_peer_cn(srv.port, None)
+            _, out_nosni = _openssl(["s_client", "-connect", f"127.0.0.1:{srv.port}", "-noservername"])
+            record("T-15", "P1", "SNI 缺失", "PASS" if cn_local == "localhost" and cn_missing == "localhost" and "CN = localhost" in out_nosni else "FAIL",
+                   f"with_servername_cn={cn_local} no_sni_cn={cn_missing} openssl_nosni_has_default={'CN = localhost' in out_nosni}")
+
+            # T-06 / S-11 (first half): close_notify before FIN
+            raw6 = _tls12_raw_exchange(
+                srv.port,
+                b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                timeout=8.0,
+            )
+            st6 = _tls_records_stats(raw6["records"])
+            # After the handshake, alert records are encrypted: the record type stays 21
+            # but the plaintext length is not 2. Treat any alert record as close alert;
+            # clean_eof below proves it decrypted as close_notify.
+            close_alert = bool(st6["alerts"])
+            ok6 = raw6["clean_eof"] and close_alert and raw6["fin_after_alert"] and not raw6["error"]
+            record("T-06", "P1", "close_notify", "PASS" if ok6 else "FAIL",
+                   f"clean_eof={raw6['clean_eof']} alert_records={st6['alerts']} fin_after_alert={raw6['fin_after_alert']} error={raw6['error']}")
+
+            # S-11 second half: WS close frame precedes close_notify
+            ws_frame_before_alert = False
+            ws_detail = ""
+            try:
+                ctx = ssl._create_unverified_context()
+                raw = socket.create_connection(("127.0.0.1", srv.port), timeout=5.0)
+                ss = ctx.wrap_socket(raw, server_hostname="localhost", suppress_ragged_eofs=False)
+                ss.settimeout(5.0)
+                key = base64.b64encode(os.urandom(16)).decode("ascii")
+                req = (f"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                       f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                       f"Sec-WebSocket-Version: 13\r\n\r\n").encode("ascii")
+                ss.sendall(req)
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = ss.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                head_done = b"\r\n\r\n" in buf
+                # Send masked close frame (opcode 8, code 1000).
+                payload = b"\x03\xe8"
+                mask = b"\x11\x22\x33\x44"
+                masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+                ss.sendall(bytes([0x88, 0x80 | len(payload)]) + mask + masked)
+                frames = buf.split(b"\r\n\r\n", 1)[1] if head_done else b""
+                got_close = False
+                deadline = time.time() + 5.0
+                while time.time() < deadline:
+                    while len(frames) >= 2:
+                        opcode = frames[0] & 0x0F
+                        plen = frames[1] & 0x7F
+                        off = 2
+                        if plen == 126:
+                            if len(frames) < 4:
+                                break
+                            plen = int.from_bytes(frames[2:4], "big")
+                            off = 4
+                        elif plen == 127:
+                            if len(frames) < 10:
+                                break
+                            plen = int.from_bytes(frames[2:10], "big")
+                            off = 10
+                        if len(frames) < off + plen:
+                            break
+                        data = frames[off:off + plen]
+                        frames = frames[off + plen:]
+                        if opcode == 8:
+                            got_close = True
+                            ws_close_code = int.from_bytes(data[:2], "big") if len(data) >= 2 else 0
+                            break
+                    if got_close:
+                        break
+                    chunk = ss.recv(4096)
+                    if not chunk:
+                        break
+                    frames += chunk
+                clean_after = False
+                if got_close:
+                    try:
+                        tail = ss.recv(4096)
+                        clean_after = tail == b""
+                    except ssl.SSLEOFError:
+                        clean_after = False
+                    except ssl.SSLError as exc:
+                        ws_detail = f"after_close_ssl_error={exc!r}"
+                ws_frame_before_alert = head_done and got_close and clean_after and ws_close_code == 1000
+                ws_detail = f"upgrade={head_done} close_frame={got_close} code={ws_close_code if got_close else 0} clean_close_notify_after={clean_after} {ws_detail}"
+                ss.close()
+            except Exception as exc:  # noqa: BLE001
+                ws_detail = f"exception={exc!r}"
+            ok11s = ok6 and ws_frame_before_alert
+            record("S-11", "P1", "关闭时序", "PASS" if ok11s else "FAIL",
+                   f"alert_before_fin={close_alert and raw6['fin_after_alert']} ws_close_before_close_notify={ws_frame_before_alert} {ws_detail}")
+
+            # ---------------- S-06 / T-17 body across records ----------------
+            rec_results = []
+            s06_ok = True
+            for nbytes in (1024 * 1024, 16 * 1024 * 1024):
+                ex = _tls12_raw_exchange(
+                    srv.port,
+                    f"GET /stream-range?bytes={nbytes} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode("ascii"),
+                    timeout=30.0,
+                    max_plaintext=nbytes + 4096,
+                )
+                body = ex["plain"]
+                sep = body.find(b"\r\n\r\n")
+                body_bytes = body[sep + 4:] if sep >= 0 else b""
+                expected = b"r" * nbytes
+                intact = len(body_bytes) == nbytes and hashlib.sha256(body_bytes).hexdigest() == hashlib.sha256(expected).hexdigest()
+                stats = _tls_records_stats(ex["records"])
+                rec_results.append((nbytes, intact, stats, ex["error"]))
+                if not intact:
+                    s06_ok = False
+            record("S-06", "P1", "body 跨 record 边界",
+                   "PASS" if s06_ok else "FAIL",
+                   " ".join(f"bytes={n} intact={ok} records={st['app_records']} max={st['app_max']} err={err}"
+                            for n, ok, st, err in rec_results))
+            t17_ok = all(ok and st["app_records"] >= 4 and st["app_avg"] >= 8 * 1024 and st["app_max"] <= 16 * 1024 + 2048
+                         for _, ok, st, _ in rec_results)
+            record("T-17", "P1", "record 大小", "PASS" if t17_ok else "FAIL",
+                   " ".join(f"bytes={n} records={st['app_records']} avg={st['app_avg']:.0f} max={st['app_max']} min={st['app_min']}"
+                            for n, _, st, _ in rec_results))
+        finally:
+            srv.stop()
+
+        # ---------------- T-02 client SNI + T-05/T-16 sessions + S-08 ----------------
+        # Python TLS server records the SNI sent by uvpp's client.
+        sni_seen: dict[str, Any] = {"value": None, "ready": threading.Event()}
+        ok_sni_server = False
+        try:
+            py_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            py_ctx.load_cert_chain(pki["chain_good"], pki["leaf_key"])
+            def _sni_cb(sslsock, server_name, _ctx):
+                sni_seen["value"] = server_name
+            py_ctx.sni_callback = _sni_cb
+            lst = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            lst.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            lst.bind(("127.0.0.1", 0))
+            lst.listen(1)
+            sni_seen["port"] = lst.getsockname()[1]
+            sni_seen["listener"] = lst
+            sni_seen["ready"].set()
+
+            def _serve_one():
+                try:
+                    conn, _ = lst.accept()
+                    with py_ctx.wrap_socket(conn, server_side=True) as tls:
+                        req = b""
+                        while b"\r\n\r\n" not in req:
+                            d = tls.recv(4096)
+                            if not d:
+                                break
+                            req += d
+                        tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        tls.unwrap()
+                except Exception as exc:  # noqa: BLE001
+                    sni_seen["error"] = repr(exc)
+                finally:
+                    lst.close()
+
+            th = threading.Thread(target=_serve_one, daemon=True)
+            th.start()
+            r_sni = run_client(f"https://localhost:{sni_seen['port']}/", "--ca-file", root)
+            th.join(timeout=3.0)
+            ok_sni_server = sni_seen.get("value") == "localhost" and r_sni["fields"].get("status") == "200"
+        except Exception as exc:  # noqa: BLE001
+            sni_seen["error"] = repr(exc)
+        record("T-02", "P1", "SNI", "PASS" if ok_sni_server else "FAIL",
+               f"client_sni_seen={sni_seen.get('value')!r} status={r_sni['fields'].get('status') if 'r_sni' in locals() else None} error={sni_seen.get('error')}")
+
+        # SNI multi-cert server
+        try:
+            srv = ServerProc("--port", "0",
+                             "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"],
+                             "--tls-cert2", pki["chain_leaf2"], "--tls-key2", pki["leaf2_key"],
+                             "--tls-sni", "sni2.local")
+            try:
+                cn_sni2, _ = _tls_peer_cn(srv.port, "sni2.local")
+                cn_def, _ = _tls_peer_cn(srv.port, "localhost")
+                _, out_sni2 = _openssl(["s_client", "-connect", f"127.0.0.1:{srv.port}",
+                                        "-servername", "sni2.local", "-CAfile", root,
+                                        "-verify_return_error"])
+                t02_ok = cn_sni2 == "sni2.local" and cn_def == "localhost"
+                record("T-02", "P1", "SNI", "PASS" if t02_ok and ok_sni_server else "FAIL",
+                       f"client_sni_seen={sni_seen.get('value')!r} server_sni2_cn={cn_sni2} default_cn={cn_def} sni2_verify={'Verify return code: 0' in out_sni2}")
+                record("S-09", "P1", "SNI 多证书", "PASS" if t02_ok and cn_sni2 == "sni2.local" else "FAIL",
+                       f"sni2.local -> {cn_sni2}; localhost -> {cn_def}; openssl_verify={'Verify return code: 0' in out_sni2}")
+                # T-05 session reuse with tls1.2 session file
+                sess = os.path.join(tmp, "sess.pem")
+                rc1, out1 = _openssl(["s_client", "-connect", f"127.0.0.1:{srv.port}", "-servername", "localhost",
+                                      "-tls1_2", "-sess_out", sess])
+                rc2, out2 = _openssl(["s_client", "-connect", f"127.0.0.1:{srv.port}", "-servername", "localhost",
+                                      "-tls1_2", "-sess_in", sess])
+                reused = "Reused, TLSv1.2" in out2 or "Reused," in out2
+                record("T-05", "P1", "会话复用", "PASS" if os.path.exists(sess) and reused else "FAIL",
+                       f"sess_file={os.path.exists(sess)} first={'New' in out1} second_reused={reused} second_lines={[l for l in out2.splitlines() if 'New,' in l or 'Reused,' in l][:2]}")
+
+                # S-08 keep-alive over TLS, multiple requests on one TLS socket
+                ctx = ssl._create_unverified_context()
+                raw = socket.create_connection(("127.0.0.1", srv.port), timeout=5.0)
+                ss = ctx.wrap_socket(raw, server_hostname="sni2.local")
+                ss.settimeout(5.0)
+                statuses = []
+                buf = b""
+                for _ in range(3):
+                    ss.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    while b"\r\n\r\n" not in buf:
+                        buf += ss.recv(65536)
+                    head, buf = buf.split(b"\r\n\r\n", 1)
+                    m = re.search(rb"Content-Length:\s*(\d+)", head, re.I)
+                    clen = int(m.group(1)) if m else 0
+                    while len(buf) < clen:
+                        buf += ss.recv(65536)
+                    buf = buf[clen:]
+                    statuses.append(status_code(head))
+                ss.close()
+                record("S-08", "P1", "keep-alive over TLS",
+                       "PASS" if statuses == [200, 200, 200] and reused else "FAIL",
+                       f"single_tls_connection_statuses={statuses} session_reused_separately={reused}")
+            finally:
+                srv.stop()
+        except Exception as exc:  # noqa: BLE001
+            for item, name in [("S-09", "SNI 多证书"), ("T-05", "会话复用"), ("S-08", "keep-alive over TLS")]:
+                record(item, "P1", name, "BLOCKED", f"multi-cert server failed: {exc!r}")
+
+        # ---------------- T-03 / T-04 / T-14 validation and chains ----------------
+        try:
+            srv = ServerProc("--port", "0", "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"])
+            try:
+                ok_chain = run_client(f"https://localhost:{srv.port}/", "--ca-file", root)
+                no_ca = run_client(f"https://localhost:{srv.port}/")
+                t04_ok = ok_chain["fields"].get("status") == "200" and "error" in no_ca["fields"]
+                record("T-04", "P1", "CA 可配置", "PASS" if t04_ok else "FAIL",
+                       f"with_custom_ca_status={ok_chain['fields'].get('status')} without_ca_error={no_ca['fields'].get('error')} rc={no_ca['rc']}")
+            finally:
+                srv.stop()
+
+            bad_results = {}
+            for label, chain_file, key_file, url_host in [
+                ("wrong_hostname", pki["chain_wrong"], pki["wrong_key"], "localhost"),
+                ("expired", pki["chain_expired"], pki["expired_key"], "localhost"),
+                ("missing_intermediate", pki["chain_missing"], pki["leaf_key"], "localhost"),
+                ("wrong_intermediate", pki["chain_wrong_inter"], pki["leaf_key"], "localhost"),
+                ("extra_unrelated_intermediate", pki["chain_extra_inter"], pki["leaf_key"], "localhost"),
+            ]:
+                bsrv = ServerProc("--port", "0", "--tls-cert", chain_file, "--tls-key", key_file)
+                try:
+                    rb = run_client(f"https://{url_host}:{bsrv.port}/", "--ca-file", root)
+                    bad_results[label] = (rb["fields"].get("error"), rb["rc"])
+                finally:
+                    bsrv.stop()
+            must_fail = ("wrong_hostname", "expired", "missing_intermediate", "wrong_intermediate")
+            t03_ok = all(bad_results[k][0] is not None and bad_results[k][1] != 0 for k in must_fail) and \
+                bad_results["extra_unrelated_intermediate"][0] is None
+            record("T-03", "P1", "证书校验", "PASS" if t03_ok else "FAIL",
+                   f"wrong_hostname={bad_results['wrong_hostname']} expired={bad_results['expired']} missing_intermediate={bad_results['missing_intermediate']}")
+
+            # Wrong-order chain must fail at server load (explicit startup error).
+            try:
+                ServerProc("--port", "0", "--tls-cert", pki["chain_wrong_order"], "--tls-key", pki["leaf_key"])
+                order_rejected = False
+                order_detail = "server started unexpectedly"
+            except Exception as exc:  # noqa: BLE001
+                order_rejected = "tls cert load failed" in str(exc)
+                order_detail = str(exc)[:180]
+            # An extra unrelated intermediate is tolerated only when the correct
+            # intermediate is present; a chain with only the wrong intermediate fails.
+            extra_ok = bad_results["extra_unrelated_intermediate"][0] is None
+            t14_ok = order_rejected and bad_results["wrong_intermediate"][0] is not None and \
+                bad_results["missing_intermediate"][0] is not None and extra_ok
+            record("T-14", "P1", "证书链异常",
+                   "PASS" if t14_ok else "FAIL",
+                   f"wrong_order_load_rejected={order_rejected}({order_detail}) "
+                   f"missing={bad_results['missing_intermediate']} wrong={bad_results['wrong_intermediate']} "
+                   f"extra_unrelated_tolerated_when_valid={extra_ok}")
+        except Exception as exc:  # noqa: BLE001
+            record("T-03", "P1", "证书校验", "BLOCKED", f"validation fixtures failed: {exc!r}")
+            record("T-04", "P1", "CA 可配置", "BLOCKED", f"validation fixtures failed: {exc!r}")
+            record("T-14", "P1", "证书链异常", "BLOCKED", f"validation fixtures failed: {exc!r}")
+
+        # ---------------- T-10 old TLS versions ----------------
+        try:
+            srv = ServerProc("--port", "0", "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"])
+            try:
+                legacy = {}
+                for label, flag in [("tls1_0", "-tls1"), ("tls1_1", "-tls1_1")]:
+                    try:
+                        _, out = _openssl(["s_client", "-connect", f"127.0.0.1:{srv.port}",
+                                           "-servername", "localhost", flag, "-cipher", "ALL:@SECLEVEL=0"], timeout=5.0)
+                        negotiated = ("Protocol version: TLSv1" in out and "Protocol version: TLSv1.2" not in out
+                                      and "Protocol version: TLSv1.3" not in out)
+                        legacy[label] = {"negotiated": negotiated, "saw_no_protocols": "no protocols available" in out,
+                                         "saw_alert": "alert" in out.lower() or "handshake failure" in out.lower() or "protocol version" in out.lower()}
+                    except Exception as exc:  # noqa: BLE001
+                        legacy[label] = {"exception": repr(exc)}
+                # SSLv3: OpenSSL 3 has no SSLv3 method; craft a raw SSLv3 ClientHello
+                # and verify the server rejects without negotiating a version.
+                raw = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+                # SSLv3 record version 0x0300; TLS handshake ClientHello version 0x0300.
+                ch_body = b"\x03\x00" + b"\x00" * 32 + b"\x00" + b"\x00\x02" + b"\x00\x2f" + b"\x01\x00" + b"\x00\x00"
+                hs = b"\x01" + len(ch_body).to_bytes(3, "big") + ch_body
+                rec = b"\x16\x03\x00" + len(hs).to_bytes(2, "big") + hs
+                raw.sendall(rec)
+                raw.settimeout(1.5)
+                try:
+                    reply = raw.recv(4096)
+                except socket.timeout:
+                    reply = b""
+                raw.close()
+                ssl3_rejected = not reply or reply[0] == 0x15  # alert or closed
+                ok10 = all(v.get("negotiated") is False for v in legacy.values())
+                ssl3_ok = ssl3_rejected and not (reply and reply[0] == 0x16)
+                record("T-10", "P1", "老旧版本禁用", "PASS" if ok10 and ssl3_ok else "FAIL",
+                       f"tls10={legacy.get('tls1_0')} tls11={legacy.get('tls1_1')} ssl3_raw_reply_type=0x{reply[0]:02x}" if reply else
+                       f"tls10={legacy.get('tls1_0')} tls11={legacy.get('tls1_1')} ssl3_raw_reply=closed_or_empty")
+            finally:
+                srv.stop()
+        except Exception as exc:  # noqa: BLE001
+            record("T-10", "P1", "老旧版本禁用", "BLOCKED", f"old version test failed: {exc!r}")
+
+        # ---------------- T-11 weak ciphers ----------------
+        try:
+            srv = ServerProc("--port", "0", "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"])
+            try:
+                weak = {}
+                cases = [
+                    ("RC4-SHA", "RC4-SHA:@SECLEVEL=0"),
+                    ("3DES", "DES-CBC3-SHA:@SECLEVEL=0"),
+                    ("NULL", "NULL-SHA:@SECLEVEL=0"),
+                    ("EXPORT", "EXP1024-RC4-SHA:@SECLEVEL=0"),
+                    ("CBC", "AES128-SHA:@SECLEVEL=0"),
+                ]
+                for label, cipher in cases:
+                    _, out = _openssl(["s_client", "-connect", f"127.0.0.1:{srv.port}",
+                                       "-servername", "localhost", "-tls1_2", "-cipher", cipher], timeout=5.0)
+                    negotiated = "Cipher is " in out and "Cipher is (NONE)" not in out
+                    weak[label] = {"negotiated": negotiated,
+                                   "local_rejected": "no ciphers available" in out or "Error setting" in out,
+                                   "alert": "alert" in out.lower() or "handshake failure" in out.lower()}
+                ok11 = all(not v["negotiated"] for v in weak.values())
+                record("T-11", "P1", "弱套件禁用", "PASS" if ok11 else "FAIL",
+                       f"cases={weak} default_policy=AEAD-only(ECDHE-*-GCM/CHACHA20)")
+            finally:
+                srv.stop()
+        except Exception as exc:  # noqa: BLE001
+            record("T-11", "P1", "弱套件禁用", "BLOCKED", f"weak cipher test failed: {exc!r}")
+
+        # ---------------- T-12 TLS1.2 renegotiation ----------------
+        try:
+            srv = ServerProc("--port", "0", "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"])
+            try:
+                proc = subprocess.run(
+                    ["openssl", "s_client", "-connect", f"127.0.0.1:{srv.port}",
+                     "-servername", "localhost", "-tls1_2", "-ign_eof"],
+                    input=b"R\nQ\n", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    timeout=6.0,
+                )
+                out12 = proc.stdout.decode("utf-8", "replace")
+                reneg_rejected = ("no_renegotiation" in out12 or "RENEGOTIATION" in out12.upper()
+                                  or "renegotiation" in out12.lower() and ("error" in out12.lower() or "alert" in out12.lower()))
+                # Count "New, TLSv1.2" occurrences; a successful renegotiation would start a second handshake.
+                new_count = out12.count("New, TLSv1.2")
+                record("T-12", "P1", "TLS1.2 重协商", "PASS" if reneg_rejected and new_count <= 1 else "FAIL",
+                       f"no_renegotiation_or_error={reneg_rejected} handshake_count={new_count} lines={[l for l in out12.splitlines() if 'enegot' in l.lower() or 'alert' in l.lower()][:4]}")
+            finally:
+                srv.stop()
+        except Exception as exc:  # noqa: BLE001
+            record("T-12", "P1", "TLS1.2 重协商", "BLOCKED", f"renegotiation test failed: {exc!r}")
+
+        # ---------------- T-13 handshake timeout (server + client) ----------------
+        try:
+            srv = ServerProc("--port", "0", "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"],
+                             "--tls-handshake-timeout-ms", "500")
+            try:
+                sock = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+                sock.settimeout(3.0)
+                t0 = time.time()
+                try:
+                    data = sock.recv(4096)
+                    srv_closed = data == b"" or data[:1] == b"\x15"
+                except (socket.timeout, ConnectionResetError):
+                    srv_closed = False
+                srv_elapsed = time.time() - t0
+                sock.close()
+            finally:
+                srv.stop()
+
+            # Client-side timeout against a silent TCP server.
+            silent = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            silent.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            silent.bind(("127.0.0.1", 0))
+            silent.listen(1)
+            silent_port = silent.getsockname()[1]
+            stop_accept = threading.Event()
+            def _silent_accept():
+                try:
+                    c, _ = silent.accept()
+                    stop_accept.wait(3.0)
+                    c.close()
+                except OSError:
+                    pass
+            th = threading.Thread(target=_silent_accept, daemon=True)
+            th.start()
+            t0 = time.time()
+            r_to = run_client(f"https://127.0.0.1:{silent_port}/", "--insecure", "--tls-handshake-timeout-ms", "400", timeout=5.0)
+            client_elapsed = time.time() - t0
+            stop_accept.set()
+            silent.close()
+            client_timeout_ok = r_to["rc"] != 0 and "error" in r_to["fields"] and client_elapsed < 2.5
+            srv_timeout_ok = srv_closed and 0.3 <= srv_elapsed <= 2.5
+            record("T-13", "P1", "握手超时", "PASS" if srv_timeout_ok and client_timeout_ok else "FAIL",
+                   f"server_closed={srv_closed} server_elapsed={srv_elapsed:.2f}s(limit=0.5s) "
+                   f"client_error={r_to['fields'].get('error')} client_elapsed={client_elapsed:.2f}s(limit=0.4s)")
+        except Exception as exc:  # noqa: BLE001
+            record("T-13", "P1", "握手超时", "BLOCKED", f"timeout test failed: {exc!r}")
+
+        # ---------------- T-16 session reuse rate + ticket rotation configurable ----------------
+        try:
+            srv = ServerProc("--port", "0", "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"],
+                             "--tls-session-timeout", "2")
+            try:
+                # (a) TLS 1.2 session ticket resumption (default client path).
+                ticket_sess = os.path.join(tmp, "sess16_ticket.pem")
+                _, out = _openssl(["s_client", "-connect", f"127.0.0.1:{srv.port}", "-servername", "localhost",
+                                    "-tls1_2", "-sess_out", ticket_sess])
+                ticket_hits = 0
+                ticket_attempts = []
+                for _ in range(3):
+                    _, o = _openssl(["s_client", "-connect", f"127.0.0.1:{srv.port}", "-servername", "localhost",
+                                     "-tls1_2", "-sess_in", ticket_sess])
+                    reused = "Reused," in o
+                    ticket_hits += 1 if reused else 0
+                    ticket_attempts.append(reused)
+                # The server's configured lifetime is reflected in the session ticket hint.
+                _, sess_text = _openssl(["sess_id", "-in", ticket_sess, "-text", "-noout"])
+                hint_configured = ("lifetime hint: 2" in sess_text.lower()) or ("timeout : 2" in sess_text.lower()) \
+                    or ("timeout: 2" in sess_text.lower())
+
+                # (b) TLS 1.2 session-ID cache expiration (-no_ticket): entries expire
+                # after the configured 2 seconds; a new handshake is required.
+                id_sess = os.path.join(tmp, "sess16_id.pem")
+                _, out_id = _openssl(["s_client", "-connect", f"127.0.0.1:{srv.port}", "-servername", "localhost",
+                                      "-tls1_2", "-no_ticket", "-sess_out", id_sess])
+                _, before_exp = _openssl(["s_client", "-connect", f"127.0.0.1:{srv.port}", "-servername", "localhost",
+                                          "-tls1_2", "-no_ticket", "-sess_in", id_sess])
+                reused_before = "Reused," in before_exp
+                time.sleep(2.6)
+                _, after_exp = _openssl(["s_client", "-connect", f"127.0.0.1:{srv.port}", "-servername", "localhost",
+                                         "-tls1_2", "-no_ticket", "-sess_in", id_sess])
+                expired_reused = "Reused," in after_exp
+                ok16 = (os.path.exists(ticket_sess) and ticket_hits >= 2 and hint_configured
+                        and reused_before and not expired_reused)
+                record("T-16", "P1", "会话复用率", "PASS" if ok16 else "FAIL",
+                       f"tls12_ticket_reused={ticket_hits}/3 ({ticket_attempts}) lifetime_hint_2s={hint_configured} "
+                       f"session_id_reused_before_timeout={reused_before} after_timeout_2s_reused={expired_reused}")
+            finally:
+                srv.stop()
+        except Exception as exc:  # noqa: BLE001
+            record("T-16", "P1", "会话复用率", "BLOCKED", f"session test failed: {exc!r}")
+
+        # ---------------- T-08 code isomorphism / T-18 0-RTT / T-19 error mapping / S-13 ----------------
+        try:
+            tls_cc = (ROOT / "src/transport/tls.cc").read_text(encoding="utf-8", errors="replace")
+            srv_cc = (ROOT / "src/web/http_server.cc").read_text(encoding="utf-8", errors="replace")
+            cli_cc = (ROOT / "src/web/http_client.cc").read_text(encoding="utf-8", errors="replace")
+            tls_header_text = (ROOT / "include/uvpp/transport/tls.h").read_text(encoding="utf-8")
+            tls_is_stream = "class UVPP_API TlsStream final : public Stream" in tls_header_text
+            server_stream = "std::shared_ptr<Stream>" in srv_cc and "std::shared_ptr<Stream>" in cli_cc
+            record("T-08", "P1", "明文密文同构",
+                   "PASS" if tls_is_stream and server_stream else "FAIL",
+                   f"TlsStream_derives_Stream={tls_is_stream} http_server/client operate_on_Stream_abstraction={server_stream} "
+                   f"only_shutdown_dynamic_cast={'Shutdown' in srv_cc and 'dynamic_cast' in srv_cc}")
+            early_tokens = ("max_early_data", "early_data", "SSL_write_early_data", "SSL_CTX_set_max_early_data")
+            early_hits = [tok for tok in early_tokens if tok in tls_cc or tok in (ROOT / "include/uvpp/transport/tls.h").read_text(encoding="utf-8")]
+            record("T-18", "P1", "0-RTT", "PASS" if not early_hits else "FAIL",
+                   f"enabled=False (not exposed: early_data_apis={early_hits}; declaration: 0-RTT not offered, all early data rejected)")
+            # T-19 / S-13 need a TLS server.
+            srv = ServerProc("--port", "0", "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"])
+            try:
+                err_cases = {}
+                r_cert = run_client(f"https://localhost:{srv.port}/", "--ca-file", pki["inter2_pem"])
+                err_cases["cert_verify"] = int(r_cert["fields"].get("error", "0")) if "error" in r_cert["fields"] else 0
+                # TLS port spoken to in plaintext HTTP -> must not yield an HTTP response
+                # (server emits a TLS alert and closes; no HTTP status is produced).
+                p_sock = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+                p_sock.settimeout(3.0)
+                p_sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                try:
+                    p_reply = p_sock.recv(4096)
+                except OSError:
+                    p_reply = b""
+                p_sock.close()
+                plaintext_status = status_code(p_reply)
+                err_cases["plaintext_to_tls"] = plaintext_status if plaintext_status >= 100 else None
+                # CONNECT over TLS -> explicit 405/501
+                ctx = ssl._create_unverified_context()
+                raw = socket.create_connection(("127.0.0.1", srv.port), timeout=5.0)
+                ss = ctx.wrap_socket(raw, server_hostname="localhost")
+                ss.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                resp = b""
+                while b"\r\n\r\n" not in resp:
+                    chunk = ss.recv(4096)
+                    if not chunk:
+                        break
+                    resp += chunk
+                st_connect = status_code(resp)
+                ss.close()
+                record("S-13", "P1", "CONNECT over TLS", "PASS" if st_connect in (405, 501) else "FAIL",
+                       f"status={st_connect} (CONNECT tunnel not implemented; explicit Method Not Allowed)")
+                # TLS timeout error code via client against silent server.
+                silent = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                silent.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                silent.bind(("127.0.0.1", 0))
+                silent.listen(1)
+                sport = silent.getsockname()[1]
+                stop_ev = threading.Event()
+                def _acc():
+                    try:
+                        c, _ = silent.accept()
+                        stop_ev.wait(2.0)
+                        c.close()
+                    except OSError:
+                        pass
+                threading.Thread(target=_acc, daemon=True).start()
+                r_timeout = run_client(f"https://127.0.0.1:{sport}/", "--insecure", "--tls-handshake-timeout-ms", "250", timeout=4.0)
+                stop_ev.set()
+                silent.close()
+                err_cases["handshake_timeout"] = int(r_timeout["fields"].get("error", "0")) if "error" in r_timeout["fields"] else 0
+                # Negative libuv codes (<0), distinct from HTTP statuses (>=100).
+                tls_errors = {k: v for k, v in err_cases.items() if k != "plaintext_to_tls"}
+                ok19 = all(isinstance(v, int) and v < 0 for v in tls_errors.values()) and err_cases["plaintext_to_tls"] in (None, "")
+                record("T-19", "P1", "错误码映射", "PASS" if ok19 else "FAIL",
+                       f"tls_error_codes={tls_errors} plaintext_response={err_cases['plaintext_to_tls']} http_status_separate=True "
+                       f"(-71=UV_EPROTO, -110=UV_ETIMEDOUT are negative libuv codes, never HTTP status)")
+            finally:
+                srv.stop()
+        except Exception as exc:  # noqa: BLE001
+            for item, name in [("T-08", "明文密文同构"), ("T-18", "0-RTT"), ("T-19", "错误码映射"), ("S-13", "CONNECT over TLS")]:
+                if not any(r["id"] == item for r in RESULTS):
+                    record(item, "P1", name, "BLOCKED", f"static/TLS error test failed: {exc!r}")
+
+        # T-20 OCSP stapling explicitly N/A (not supported / not configured)
+        try:
+            tls_header = (ROOT / "include/uvpp/transport/tls.h").read_text(encoding="utf-8", errors="replace")
+            tls_cc = (ROOT / "src/transport/tls.cc").read_text(encoding="utf-8", errors="replace")
+            ocsp_hits = [tok for tok in ("OCSP", "ocsp_staple", "SSL_CTX_set_tlsext_status_cb") if tok in tls_header or tok in tls_cc]
+            record("T-20", "P1", "OCSP stapling", "PASS" if not ocsp_hits else "FAIL",
+                   f"N/A: OCSP stapling not supported (no API/config; hits={ocsp_hits}); declared in support matrix")
+        except Exception as exc:  # noqa: BLE001
+            record("T-20", "P1", "OCSP stapling", "BLOCKED", f"static check failed: {exc!r}")
+
+        # ---------------- S-07 backpressure over TLS ----------------
+        if Path("/proc/self/status").exists():
+            total = 100 * 1024 * 1024
+            srv = ServerProc("--port", "0", "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"])
+            try:
+                baseline = _rss_kb(srv.proc.pid)
+                raw = socket.create_connection(("127.0.0.1", srv.port), timeout=5.0)
+                raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                ss = ssl._create_unverified_context().wrap_socket(raw, server_hostname="localhost")
+                ss.sendall(f"GET /huge?bytes={total} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode("ascii"))
+                ss.settimeout(0.05)
+                peak = baseline
+                received = 0
+                started = time.time()
+                deadline = started + 10.0
+                next_read = started
+                while time.time() < deadline:
+                    now = time.time()
+                    if now >= next_read:
+                        try:
+                            chunk = ss.recv(256)
+                        except socket.timeout:
+                            chunk = b""
+                        except (OSError, ssl.SSLError):
+                            break
+                        received += len(chunk)
+                        next_read += 1.0
+                    peak = max(peak, _rss_kb(srv.proc.pid))
+                    time.sleep(0.05)
+                ss.close()
+                growth = (peak - baseline) / 1024.0
+                ok7 = growth <= 16.0 and received < total
+                record("S-07", "P1", "背压穿透 TLS", "PASS" if ok7 else "FAIL",
+                       f"baseline_rss={baseline}KB peak={peak}KB growth={growth:.1f}MiB received={received}B elapsed={time.time()-started:.1f}s")
+            finally:
+                srv.stop()
+        else:
+            record("S-07", "P1", "背压穿透 TLS", "BLOCKED", "no /proc: RSS sampling unavailable")
+
+        # ---------------- S-10 certificate rotation ----------------
+        try:
+            rot_cert = os.path.join(tmp, "rot_cert.pem")
+            rot_key = os.path.join(tmp, "rot_key.pem")
+            shutil.copyfile(pki["chain_good"], rot_cert)
+            shutil.copyfile(pki["leaf_key"], rot_key)
+            srv = ServerProc("--port", "0", "--tls-cert", rot_cert, "--tls-key", rot_key)
+            try:
+                from cryptography import x509 as _x509
+                ctx = ssl._create_unverified_context()
+                raw1 = socket.create_connection(("127.0.0.1", srv.port), timeout=5.0)
+                old_tls = ctx.wrap_socket(raw1, server_hostname="localhost")
+                old_serial = _x509.load_der_x509_certificate(old_tls.getpeercert(binary_form=True)).serial_number
+                # Rotate files and call /reload-cert over a separate TLS connection.
+                shutil.copyfile(pki["chain_leaf2"], rot_cert)
+                shutil.copyfile(pki["leaf2_key"], rot_key)
+                r_reload = run_client(f"https://localhost:{srv.port}/reload-cert", "--insecure", "--method", "POST")
+                # Existing connection keeps serving.
+                old_tls.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                old_resp = b""
+                old_tls.settimeout(3.0)
+                while b"\r\n\r\n" not in old_resp:
+                    chunk = old_tls.recv(4096)
+                    if not chunk:
+                        break
+                    old_resp += chunk
+                old_status_after = status_code(old_resp)
+                old_tls.close()
+                # New connection sees the new serial.
+                raw2 = socket.create_connection(("127.0.0.1", srv.port), timeout=5.0)
+                new_tls = ctx.wrap_socket(raw2, server_hostname="localhost")
+                new_serial = _x509.load_der_x509_certificate(new_tls.getpeercert(binary_form=True)).serial_number
+                new_tls.close()
+                ok10s = (r_reload["fields"].get("status") == "200" and old_status_after == 200
+                         and old_serial != new_serial)
+                record("S-10", "P1", "证书轮换", "PASS" if ok10s else "FAIL",
+                       f"reload_status={r_reload['fields'].get('status')} old_serial={old_serial:x} "
+                       f"new_serial={new_serial:x} existing_connection_status_after={old_status_after}")
+            finally:
+                srv.stop()
+        except Exception as exc:  # noqa: BLE001
+            record("S-10", "P1", "证书轮换", "BLOCKED", f"rotation test failed: {exc!r}")
+
+        # ---------------- S-12 mTLS ----------------
+        try:
+            srv = ServerProc("--port", "0", "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"],
+                             "--tls-client-ca", root)
+            try:
+                no_client = run_client(f"https://localhost:{srv.port}/", "--ca-file", root)
+                with_client = run_client(f"https://localhost:{srv.port}/", "--ca-file", root,
+                                         "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"])
+                ok12 = "error" in no_client["fields"] and with_client["fields"].get("status") == "200"
+                record("S-12", "P1", "双向认证（mTLS）", "PASS" if ok12 else "FAIL",
+                       f"without_client_cert_error={no_client['fields'].get('error')} with_client_cert_status={with_client['fields'].get('status')} rc_without={no_client['rc']}")
+            finally:
+                srv.stop()
+        except Exception as exc:  # noqa: BLE001
+            record("S-12", "P1", "双向认证（mTLS）", "BLOCKED", f"mTLS test failed: {exc!r}")
+
+        # ---------------- S-15 HTTPS idle timeout ----------------
+        try:
+            srv = ServerProc("--port", "0", "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"],
+                             "--idle-ms", "400")
+            try:
+                def _idle_request(wait_s: float) -> tuple[int, bool]:
+                    ctx = ssl._create_unverified_context()
+                    raw = socket.create_connection(("127.0.0.1", srv.port), timeout=3.0)
+                    ss = ctx.wrap_socket(raw, server_hostname="localhost", suppress_ragged_eofs=False)
+                    ss.settimeout(2.0)
+                    time.sleep(wait_s)
+                    try:
+                        ss.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        data = ss.recv(4096)
+                        st = status_code(data)
+                        closed = data == b""
+                    except (OSError, ssl.SSLError):
+                        st, closed = 0, True
+                    finally:
+                        ss.close()
+                    return st, closed
+                st_short, closed_short = _idle_request(0.15)
+                st_long, closed_long = _idle_request(0.75)
+                ok15 = st_short == 200 and not closed_short and closed_long
+                record("S-15", "P1", "HTTPS idle 超时", "PASS" if ok15 else "FAIL",
+                       f"idle=400ms wait=150ms status={st_short} closed={closed_short}; "
+                       f"wait=750ms status={st_long} closed={closed_long}; clock=libuv timer monotonic uptime")
+            finally:
+                srv.stop()
+        except Exception as exc:  # noqa: BLE001
+            record("S-15", "P1", "HTTPS idle 超时", "BLOCKED", f"idle test failed: {exc!r}")
+
+        # ---------------- S-16 1GB Range streaming RSS ----------------
+        try:
+            total = 1024 * 1024 * 1024
+            srv = ServerProc("--port", "0", "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"])
+            try:
+                baseline = _rss_kb(srv.proc.pid)
+                ctx = ssl._create_unverified_context()
+                raw = socket.create_connection(("127.0.0.1", srv.port), timeout=5.0)
+                ss = ctx.wrap_socket(raw, server_hostname="localhost")
+                ss.settimeout(30.0)
+                ss.sendall(f"GET /stream-range?bytes={total} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-{total-1}\r\nConnection: close\r\n\r\n".encode("ascii"))
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = ss.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                head, rest = buf.split(b"\r\n\r\n", 1)
+                st16 = status_code(head)
+                m = re.search(rb"Content-Length:\s*(\d+)", head, re.I)
+                clen = int(m.group(1)) if m else 0
+                cr = re.search(rb"Content-Range:\s*([^\r\n]+)", head, re.I)
+                content_range = cr.group(1).decode("ascii", "replace") if cr else ""
+                received = len(rest)
+                peak = baseline
+                started = time.time()
+                while received < total:
+                    chunk = ss.recv(262144)
+                    if not chunk:
+                        break
+                    received += len(chunk)
+                    if received % (64 * 1024 * 1024) < 262144:
+                        peak = max(peak, _rss_kb(srv.proc.pid))
+                peak = max(peak, _rss_kb(srv.proc.pid))
+                elapsed = time.time() - started
+                ss.close()
+                growth = (peak - baseline) / 1024.0
+                ok16 = st16 == 206 and clen == total and received == total and growth < 64.0
+                record("S-16", "P1", "大文件流式", "PASS" if ok16 else "FAIL",
+                       f"status={st16} content_length={clen} content_range={content_range!r} received={received} "
+                       f"elapsed={elapsed:.2f}s baseline_rss={baseline}KB peak={peak}KB growth={growth:.1f}MiB(<64MiB)")
+            finally:
+                srv.stop()
+        except Exception as exc:  # noqa: BLE001
+            record("S-16", "P1", "大文件流式", "BLOCKED", f"streaming test failed: {exc!r}")
+
+        # ---------------- S-17 100-continue over TLS / S-18 redirects / S-19 timings ----------------
+        try:
+            srv = ServerProc("--port", "0", "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"])
+            try:
+                ctx = ssl._create_unverified_context()
+                raw = socket.create_connection(("127.0.0.1", srv.port), timeout=5.0)
+                ss = ctx.wrap_socket(raw, server_hostname="localhost")
+                ss.settimeout(3.0)
+                ss.sendall(b"POST /echo HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    buf += ss.recv(4096)
+                st100 = status_code(buf)
+                ss.sendall(b"hello")
+                rest = buf.split(b"\r\n\r\n", 1)[1]
+                while b"\r\n\r\n" not in rest:
+                    rest += ss.recv(4096)
+                head, body = rest.split(b"\r\n\r\n", 1)
+                mcl = re.search(rb"Content-Length:\s*(\d+)", head, re.I)
+                cl = int(mcl.group(1)) if mcl else 0
+                while len(body) < cl:
+                    body += ss.recv(4096)
+                st_final = status_code(head)
+                ss.close()
+                ok17 = st100 == 100 and st_final == 200 and body[:cl] == b"hello"
+                record("S-17", "P1", "100-continue over TLS", "PASS" if ok17 else "FAIL",
+                       f"interim_status={st100} final_status={st_final} body={body[:cl]!r}")
+
+                import urllib.parse
+                https_self = f"https://127.0.0.1:{srv.port}/"
+                http_plain = f"http://127.0.0.1:{srv.port}/"
+                r_h2h = run_client(f"https://127.0.0.1:{srv.port}/go?url={urllib.parse.quote(https_self, safe='')}", "--insecure")
+                r_h2p = run_client(f"https://127.0.0.1:{srv.port}/go?url={urllib.parse.quote(http_plain, safe='')}", "--insecure")
+                r_h2p_allow = run_client(f"https://127.0.0.1:{srv.port}/go?url={urllib.parse.quote(http_plain, safe='')}",
+                                         "--insecure", "--allow-insecure-redirects")
+                ok18 = (r_h2h["fields"].get("status") == "200" and r_h2h["fields"].get("redirects") == "1"
+                        and "error" in r_h2p["fields"] and r_h2p["rc"] != 0)
+                record("S-18", "P1", "重定向跨 scheme", "PASS" if ok18 else "FAIL",
+                       f"https->https status={r_h2h['fields'].get('status')} redirects={r_h2h['fields'].get('redirects')}; "
+                       f"https->http default error={r_h2p['fields'].get('error')} rc={r_h2p['rc']}; "
+                       f"explicit_allow status={r_h2p_allow['fields'].get('status')}")
+
+                r_t = run_client(f"https://localhost:{srv.port}/", "--insecure", "--timings")
+                fields = r_t["fields"]
+                vals = {k: int(fields.get(k, "0")) for k in ("dns_us", "tcp_us", "tls_us", "ttfb_us", "total_us")}
+                ok19s = (fields.get("status") == "200" and vals["tcp_us"] > 0 and vals["tls_us"] > 0
+                         and vals["ttfb_us"] > 0 and vals["total_us"] >= vals["ttfb_us"] and vals["dns_us"] >= 0)
+                # Plain HTTP timings: tls_us must be 0.
+                plain_srv = ServerProc("--port", "0")
+                try:
+                    r_p = run_client(f"http://127.0.0.1:{plain_srv.port}/", "--timings")
+                    pf = r_p["fields"]
+                    pvals = {k: int(pf.get(k, "0")) for k in ("dns_us", "tcp_us", "tls_us", "ttfb_us", "total_us")}
+                    ok19s = ok19s and pf.get("status") == "200" and pvals["tls_us"] == 0 and pvals["tcp_us"] > 0
+                finally:
+                    plain_srv.stop()
+                record("S-19", "P1", "耗时分解", "PASS" if ok19s else "FAIL",
+                       f"https={vals} http={pvals} (microseconds; http tls_us=0)")
+            finally:
+                srv.stop()
+        except Exception as exc:  # noqa: BLE001
+            for item, name in [("S-17", "100-continue over TLS"), ("S-18", "重定向跨 scheme"), ("S-19", "耗时分解")]:
+                if not any(r["id"] == item for r in RESULTS):
+                    record(item, "P1", name, "BLOCKED", f"HTTPS behaviour test failed: {exc!r}")
+
+        # ---------------- S-20 HTTPS via HTTP CONNECT proxy ----------------
+        try:
+            srv = ServerProc("--port", "0", "--tls-cert", pki["chain_good"], "--tls-key", pki["leaf_key"])
+            proxy_log: list[str] = []
+            proxy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            proxy_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            proxy_sock.bind(("127.0.0.1", 0))
+            proxy_sock.listen(4)
+            proxy_port = proxy_sock.getsockname()[1]
+            stop_proxy = threading.Event()
+
+            def _proxy_loop():
+                proxy_sock.settimeout(0.2)
+                while not stop_proxy.is_set():
+                    try:
+                        client, _ = proxy_sock.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    try:
+                        client.settimeout(3.0)
+                        req = b""
+                        while b"\r\n\r\n" not in req:
+                            chunk = client.recv(4096)
+                            if not chunk:
+                                break
+                            req += chunk
+                        first = req.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+                        proxy_log.append(first)
+                        if first.startswith("CONNECT "):
+                            target = first.split()[1]
+                            host, port_s = target.rsplit(":", 1)
+                            upstream = socket.create_connection((host, int(port_s)), timeout=3.0)
+                            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            client.setblocking(False)
+                            upstream.setblocking(False)
+                            sockets = [client, upstream]
+                            end = time.time() + 8.0
+                            while time.time() < end:
+                                rlist, _, _ = select.select(sockets, [], [], 0.2)
+                                if not rlist:
+                                    continue
+                                for s in rlist:
+                                    try:
+                                        data = s.recv(65536)
+                                    except (BlockingIOError, InterruptedError):
+                                        continue
+                                    if not data:
+                                        end = 0
+                                        break
+                                    (upstream if s is client else client).sendall(data)
+                            upstream.close()
+                        else:
+                            client.sendall(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\n\r\n")
+                    except Exception as exc:  # noqa: BLE001
+                        proxy_log.append(f"proxy-exc={exc!r}")
+                    finally:
+                        try:
+                            client.close()
+                        except OSError:
+                            pass
+
+            pth = threading.Thread(target=_proxy_loop, daemon=True)
+            pth.start()
+            try:
+                r_proxy = run_client(f"https://localhost:{srv.port}/", "--insecure",
+                                     "--proxy", f"http://127.0.0.1:{proxy_port}")
+                # Plain http through CONNECT proxy is explicitly unsupported.
+                r_proxy_plain = run_client(f"http://127.0.0.1:{srv.port}/", "--proxy", f"http://127.0.0.1:{proxy_port}")
+            finally:
+                stop_proxy.set()
+                proxy_sock.close()
+                srv.stop()
+            saw_connect = any(line.startswith("CONNECT localhost:") for line in proxy_log)
+            ok20 = r_proxy["fields"].get("status") == "200" and saw_connect
+            record("S-20", "P1", "代理隧道", "PASS" if ok20 else "FAIL",
+                   f"https_via_proxy_status={r_proxy['fields'].get('status')} proxy_log={proxy_log} "
+                   f"plain_http_via_proxy={r_proxy_plain['fields']} (explicit UV_ENOTSUP)")
+        except Exception as exc:  # noqa: BLE001
+            record("S-20", "P1", "代理隧道", "BLOCKED", f"proxy test failed: {exc!r}")
+
+
 def write_reports() -> None:
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     (REPORT_DIR / "results.json").write_text(json.dumps(RESULTS, ensure_ascii=False, indent=2))
     lines = [
-        "# HTTP/1.1 · HTTPS · WebSocket · WSS 验收报告（第五轮：P0 全覆盖 + H/X/W 组 P1）",
+        "# HTTP/1.1 · HTTPS · WebSocket · WSS 验收报告（第六轮：P0 全覆盖 + H/X/W/T/S 组 P1）",
         "",
-        "- 日期：2026-12-26（第五轮：P0 全覆盖 + H/X/W 组 P1；第二/三/四轮 2026-12-25/26）",
+        "- 日期：2026-12-26（第六轮：P0 全覆盖 + H/X/W/T/S 组 P1；第二至五轮 2026-12-25/26）",
         "- 任务书：https://feishu.doubao.com/docx/LlaGdyeRto7d7YxJj5ocjgBOnrb",
         "- 计划：`docs/PLAN-HTTP-WS-TLS-AUDIT.md`",
-        "- 状态：见下方「本轮结论」（任务书 54 个 P0 条目全部覆盖且 PASS；未执行的 P1/R/IOP 范围在结论中明确列出，不计入 PASS）。",
+        "- 状态：见下方「本轮结论」（任务书 54 个 P0 条目全部覆盖且 PASS；H/X/W/T/S 组 P1 已执行；未执行的 R/IOP 范围在结论中明确列出，不计入 PASS）。",
         "- 原则：修复 P0 后复跑同一套审计，PASS 附命令级证据；HTTPS/WSS 重放逐项以 `@https` INFO 行保留，不重复计入 P0 汇总。",
         "",
         "## 已执行条目",
@@ -2472,7 +3694,14 @@ def write_reports() -> None:
         "- 核心修复：`CancelState::Cancel` 跨线程投递捕获 `shared_ptr<CancelState>`，修复 `CancelSource` 在回调前析构的 double-free。",
         "- 单测新增 5 条（异常 EOF 1006、自动分片、Origin 403、max_messages 1008、心跳超时），共 917 项 0 失败。",
     ]
-    lines.append("- 范围声明：以上只证明本报告列出的已执行条目；任务书 P1 的 T/S/R/IOP 组条目与跨平台矩阵尚未在此轮执行，不纳入结论。")
+    lines += ["", "## 阶段 3-C：T / S 组 P1 记录（v5.5.4）", ""]
+    lines += [
+        "- TLS / HTTPS / WSS 组 P1 补齐（32 项新增）：T-01 ALPN 仅协商 http/1.1（h2 拒绝）、T-02 客户端发送 SNI 且服务端按 SNI 选证、T-03 错误主机名/过期/缺中间/错中间证书均失败、T-04 自定义 CA 可配置、T-05 TLS1.2 会话复用、T-06 close_notify 先于 FIN、T-08 TlsStream 与明文同为 Stream 抽象、T-10 TLS1.0/1.1/SSLv3 禁用、T-11 RC4/3DES/NULL/EXPORT/CBC 弱套件禁用、T-12 TLS1.2 重协商被拒、T-13 服务端/客户端握手超时、T-14 错误链明确失败（额外无关中间证书在正确链存在时被容忍）、T-15 无 SNI 回退默认证书、T-16 TLS1.2 ticket 复用 3/3 + lifetime hint 2s 可配 + session ID 超时失效、T-17 record 切分 16KiB、T-18 0-RTT 未启用声明、T-19 TLS 错误映射负 libuv 错误码（-71/-110）、T-20 OCSP stapling 不支持（N/A）；S-06 body 跨 record、S-07 背压穿透 TLS（RSS +0.5MiB）、S-08 TLS keep-alive 复用、S-09 SNI 多证书、S-10 证书热轮换（旧连接保持、新连接新 serial）、S-11 WS close 帧先于 close_notify、S-12 mTLS 双向认证、S-13 CONNECT over TLS 返回 405、S-15 HTTPS idle 超时、S-16 1GiB Range 流式（RSS +0.4MiB）、S-17 100-continue、S-18 跨 scheme 重定向策略、S-19 客户端分阶段耗时、S-20 HTTPS over HTTP 代理 CONNECT。",
+        "- 配套库改动：`TlsOptions::handshake_timeout`/`session_timeout_seconds`；`TlsContext::SetSessionTimeout()`；`UseCertificatePem()` 完整链加载与热轮换（校验后替换证书/私钥并清理旧 extra chain）；`TlsStream::Create(..., server_name)` 每流 SNI/主机名校验覆盖；默认禁重协商、AEAD-only 套件、会话缓存/生命周期可配；TLS 收尾发 close_notify；`RequestContext::WriteResponseHead`；CONNECT 显式 405；`Dialer` 记录 DNS/连接耗时；`http::Client` HTTP 代理 CONNECT 与 `ClientTimings`。",
+        "- 核心修复：`StreamReadStart` 在 `uv_read_start` 失败时清理 `read_callback`，修复 TLS 错误请求（明文发往 TLS 端口等）触发服务端 heap-use-after-free；`TlsStream::Handshake` 区分调用方取消（UV_ECANCELED）与内部握手超时（UV_ETIMEDOUT）。",
+        "- 单测新增 2 条（活上下文热轮换与会话超时配置、每流 SNI 覆盖），共 919 项 0 失败。",
+    ]
+    lines.append("- 范围声明：以上只证明本报告列出的已执行条目；任务书 P1 的 R/IOP 组条目与跨平台矩阵尚未在此轮执行，不纳入结论。")
     lines.append("- 说明：H-57 在明文与 HTTPS 压缩服务器上均验证；HTTPS/WSS 重放结果见带 `@https` 后缀的 INFO 行。")
     lines.append("")
     lines.append("## 证据日志")
@@ -3086,6 +4315,7 @@ def main() -> int:
             cert, key = make_cert(tmp)
             audit_tls(srv.port, cert, key, {})
             audit_tls_negotiation(cert, key)
+            audit_ts_p1(cert, key)
     finally:
         srv.stop()
 

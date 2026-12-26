@@ -158,6 +158,10 @@ class UVPP_API RequestContext {
   Task<Result<void>> WriteHead(int status,
                                std::string_view content_type = "text/plain; charset=utf-8",
                                CancelToken token = {});
+  /// Writes a fully caller-built response head (including status/reason,
+  /// Content-Length/Content-Range and framing headers) without a body; the
+  /// handler then streams with `connection().WriteBody()` / `EndBody()`.
+  Task<Result<void>> WriteResponseHead(const Response& head, CancelToken token = {});
 
  private:
   friend class Server;

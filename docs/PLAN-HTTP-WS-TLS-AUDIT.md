@@ -215,3 +215,14 @@
 - 核心修复：`CancelState::Cancel` 跨线程投递捕获 `shared_ptr<CancelState>`，消除 `CancelSource` 先于已投递回调释放的 double-free。
 - 单测：新增 5 条（异常 EOF 1006、自动分片、Origin 403、max_messages 1008、心跳超时），共 917 项 0 失败。
 - 至此 H / X / W 组条目（P0 + P1）全部已执行并有证据；尚未执行的 P1 为 T / S / R / IOP 组。
+
+---
+
+## 15. 阶段 3-C：T / S 组 P1 记录（v5.5.4，2026-12-26）
+
+- 新增审计驱动 `audit_ts_p1()`：T-01、T-02、T-03、T-04、T-05、T-06、T-08、T-10、T-11、T-12、T-13、T-14、T-15、T-16、T-17、T-18、T-19、T-20 与 S-06、S-07、S-08、S-09、S-10、S-11、S-12、S-13、S-15、S-16、S-17、S-18、S-19、S-20 共 32 项全部 PASS（逐条证据见报告）。
+- 库改动：`TlsOptions` 增加 `handshake_timeout`/`session_timeout_seconds`；`TlsContext::SetSessionTimeout()`；`UseCertificatePem()` 支持完整链加载与热轮换（先校验、替换证书/私钥、清理旧 extra chain）；`TlsStream::Create(..., server_name)` 支持每流 SNI/主机名校验覆盖；默认禁重协商、AEAD-only 套件、会话缓存/生命周期可配；服务端 TLS 收尾发送 close_notify；`RequestContext::WriteResponseHead`；HTTPS 服务端 CONNECT 返回 405；`Dialer` 记录 DNS/连接耗时；`http::Client` 支持 HTTP 代理 CONNECT 与 `ClientTimings`。
+- 核心修复：`StreamReadStart` 在 `uv_read_start` 失败时清理读回调，修复 TLS 错误请求触发的服务端 heap-use-after-free；`TlsStream::Handshake` 区分调用方取消（`UV_ECANCELED`）与内部握手超时（`UV_ETIMEDOUT`）。
+- 语义说明：T-14 中正确链+额外无关中间证书被 OpenSSL 客户端容忍，错误中间/缺中间/顺序错误均明确失败；T-18 0-RTT 未暴露 API（未启用，全部 early data 拒绝）；T-20 OCSP stapling 不支持（N/A）；T-16 验证 TLS 1.2 ticket 复用 3/3、session ticket lifetime hint=2s 可配、session ID cache 超时后需新建。
+- 单测：新增 2 条（活上下文热轮换与会话超时配置、每流 SNI 覆盖），共 919 项 0 失败。
+- 至此 T / S 组条目（P0 + P1）全部已执行并有证据；尚未执行的 P1 为 R / IOP 组。

@@ -5,6 +5,7 @@
 #include "uvpp/transport/dialer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
 #include "uvpp/core/coro_io.h"
@@ -312,11 +313,15 @@ Task<Result<DialResult>> Dialer::DialEndpoint(Endpoint endpoint, CancelToken tok
   if (!endpoint.valid()) {
     co_return Error(UV_EINVAL);
   }
+  const auto connect_start = std::chrono::steady_clock::now();
   std::vector<Endpoint> single{endpoint};
   auto raced = co_await ConnectAny(std::move(single), options_, token);
   if (!raced) {
     co_return Error(raced.error());
   }
+  raced->connect_time = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - connect_start);
+  raced->dns_time = std::chrono::microseconds{0};
   co_return std::move(*raced);
 }
 
@@ -361,11 +366,14 @@ Task<Result<DialResult>> Dialer::Dial(std::string host, unsigned short port, Can
                                ? AF_UNSPEC
                                : (options_.ipv6 ? AF_INET6 : AF_INET);
 
+  const auto dns_start = std::chrono::steady_clock::now();
   auto cache = options_.bypass_cache ? nullptr : cache_;
   auto looked = co_await ResolveWithCache(resolver.get(), cache, host, resolve_options, token);
   if (!looked) {
     co_return Error(looked.error());
   }
+  const auto dns_time = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - dns_start);
   if (looked->negative) {
     co_return Error(UV_EAI_NONAME);
   }
@@ -375,10 +383,14 @@ Task<Result<DialResult>> Dialer::Dial(std::string host, unsigned short port, Can
     co_return Error(UV_EAI_NODATA);
   }
   auto ordered = OrderForHappyEyeballs(std::move(endpoints), options_);
+  const auto connect_start = std::chrono::steady_clock::now();
   auto raced = co_await ConnectAny(std::move(ordered), options_, token);
   if (!raced) {
     co_return Error(raced.error());
   }
+  raced->connect_time = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - connect_start);
+  raced->dns_time = dns_time;
   raced->from_cache = looked->from_cache;
   co_return std::move(*raced);
 }

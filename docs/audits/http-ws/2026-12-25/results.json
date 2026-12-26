@@ -340,7 +340,7 @@
     "level": "P0",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=0PKFAukTIHaPullD+AHCMbs0KjE= expected=0PKFAukTIHaPullD+AHCMbs0KjE= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=pTuJqdFsn8TlE8SD2ikOpoanyf4= expected=pTuJqdFsn8TlE8SD2ikOpoanyf4= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -348,7 +348,7 @@
     "level": "P1",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=0PKFAukTIHaPullD+AHCMbs0KjE= expected=0PKFAukTIHaPullD+AHCMbs0KjE=",
+    "detail": "accept=pTuJqdFsn8TlE8SD2ikOpoanyf4= expected=pTuJqdFsn8TlE8SD2ikOpoanyf4=",
     "evidence": ""
   },
   {
@@ -540,7 +540,7 @@
     "level": "P0",
     "name": "写背压（1 KB/s 慢读 100 MB）",
     "status": "PASS",
-    "detail": "baseline_rss=5632KB peak_rss=6016KB growth=0.4MiB received=9347B elapsed=10.0s unsent=104848253B",
+    "detail": "baseline_rss=1408KB peak_rss=1792KB growth=0.4MiB received=9347B elapsed=10.0s unsent=104848253B",
     "evidence": ""
   },
   {
@@ -916,7 +916,7 @@
     "level": "INFO",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=YmVvyHfXdbgDw5+YbZumjIJwoT8= expected=YmVvyHfXdbgDw5+YbZumjIJwoT8= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=8Nckzsxk8ZwNtqP9N+9TxHln8jQ= expected=8Nckzsxk8ZwNtqP9N+9TxHln8jQ= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -924,7 +924,7 @@
     "level": "INFO",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=YmVvyHfXdbgDw5+YbZumjIJwoT8= expected=YmVvyHfXdbgDw5+YbZumjIJwoT8=",
+    "detail": "accept=8Nckzsxk8ZwNtqP9N+9TxHln8jQ= expected=8Nckzsxk8ZwNtqP9N+9TxHln8jQ=",
     "evidence": ""
   },
   {
@@ -1468,7 +1468,7 @@
     "level": "INFO",
     "name": "握手响应头完整性",
     "status": "PASS",
-    "detail": "status=101 accept=zmwFXISUWEazREXuA51+4dnTdag= expected=zmwFXISUWEazREXuA51+4dnTdag= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
+    "detail": "status=101 accept=yd6qbXvuMyFbLBsLawGUAlT65bQ= expected=yd6qbXvuMyFbLBsLawGUAlT65bQ= headers={'upgrade': 'websocket', 'connection': 'Upgrade'}",
     "evidence": ""
   },
   {
@@ -1476,7 +1476,7 @@
     "level": "INFO",
     "name": "Accept 计算",
     "status": "PASS",
-    "detail": "accept=zmwFXISUWEazREXuA51+4dnTdag= expected=zmwFXISUWEazREXuA51+4dnTdag=",
+    "detail": "accept=yd6qbXvuMyFbLBsLawGUAlT65bQ= expected=yd6qbXvuMyFbLBsLawGUAlT65bQ=",
     "evidence": ""
   },
   {
@@ -1636,7 +1636,7 @@
     "level": "INFO",
     "name": "idle 超时",
     "status": "PASS",
-    "detail": "closed=True elapsed=0.301s",
+    "detail": "closed=True elapsed=0.300s",
     "evidence": ""
   },
   {
@@ -1668,7 +1668,7 @@
     "level": "P0",
     "name": "close_notify 后 length-until-close",
     "status": "PASS",
-    "detail": "rc=0 status=200 body_len=4096 elapsed=0.06s close_notify_bytes=24 client_closed_after_ms=41 server_error=",
+    "detail": "rc=0 status=200 body_len=4096 elapsed=0.07s close_notify_bytes=24 client_closed_after_ms=41 server_error=",
     "evidence": ""
   },
   {
@@ -1676,7 +1676,271 @@
     "level": "INFO",
     "name": "S-05 负向对照（不发 alert 不关 TCP 必须挂起）",
     "status": "PASS",
-    "detail": "no_alert_no_fin rc=2 fields={'error': '-125'} elapsed=1.51s stalled=True",
+    "detail": "no_alert_no_fin rc=2 fields={'error': '-125'} elapsed=1.52s stalled=True",
+    "evidence": ""
+  },
+  {
+    "id": "T-01",
+    "level": "P1",
+    "name": "ALPN",
+    "status": "PASS",
+    "detail": "http11_negotiated=True h2_rejected=True alpn_h2_lines=['No ALPN negotiated']",
+    "evidence": ""
+  },
+  {
+    "id": "T-15",
+    "level": "P1",
+    "name": "SNI 缺失",
+    "status": "PASS",
+    "detail": "with_servername_cn=localhost no_sni_cn=localhost openssl_nosni_has_default=True",
+    "evidence": ""
+  },
+  {
+    "id": "T-06",
+    "level": "P1",
+    "name": "close_notify",
+    "status": "PASS",
+    "detail": "clean_eof=True alert_records=[(21, 26)] fin_after_alert=True error=",
+    "evidence": ""
+  },
+  {
+    "id": "S-11",
+    "level": "P1",
+    "name": "关闭时序",
+    "status": "PASS",
+    "detail": "alert_before_fin=True ws_close_before_close_notify=True upgrade=True close_frame=True code=1000 clean_close_notify_after=True ",
+    "evidence": ""
+  },
+  {
+    "id": "S-06",
+    "level": "P1",
+    "name": "body 跨 record 边界",
+    "status": "PASS",
+    "detail": "bytes=1048576 intact=True records=65 max=16408 err= bytes=16777216 intact=True records=1025 max=16408 err=",
+    "evidence": ""
+  },
+  {
+    "id": "T-17",
+    "level": "P1",
+    "name": "record 大小",
+    "status": "PASS",
+    "detail": "bytes=1048576 records=65 avg=16158 max=16408 min=169 bytes=16777216 records=1025 avg=16392 max=16408 min=170",
+    "evidence": ""
+  },
+  {
+    "id": "T-02",
+    "level": "P1",
+    "name": "SNI",
+    "status": "PASS",
+    "detail": "client_sni_seen='localhost' status=200 error=SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:2706)')",
+    "evidence": ""
+  },
+  {
+    "id": "T-02",
+    "level": "P1",
+    "name": "SNI",
+    "status": "PASS",
+    "detail": "client_sni_seen='localhost' server_sni2_cn=sni2.local default_cn=localhost sni2_verify=True",
+    "evidence": ""
+  },
+  {
+    "id": "S-09",
+    "level": "P1",
+    "name": "SNI 多证书",
+    "status": "PASS",
+    "detail": "sni2.local -> sni2.local; localhost -> localhost; openssl_verify=True",
+    "evidence": ""
+  },
+  {
+    "id": "T-05",
+    "level": "P1",
+    "name": "会话复用",
+    "status": "PASS",
+    "detail": "sess_file=True first=True second_reused=True second_lines=['Reused, TLSv1.2, Cipher is ECDHE-RSA-AES256-GCM-SHA384']",
+    "evidence": ""
+  },
+  {
+    "id": "S-08",
+    "level": "P1",
+    "name": "keep-alive over TLS",
+    "status": "PASS",
+    "detail": "single_tls_connection_statuses=[200, 200, 200] session_reused_separately=True",
+    "evidence": ""
+  },
+  {
+    "id": "T-04",
+    "level": "P1",
+    "name": "CA 可配置",
+    "status": "PASS",
+    "detail": "with_custom_ca_status=200 without_ca_error=-71 rc=2",
+    "evidence": ""
+  },
+  {
+    "id": "T-03",
+    "level": "P1",
+    "name": "证书校验",
+    "status": "PASS",
+    "detail": "wrong_hostname=('-71', 2) expired=('-71', 2) missing_intermediate=('-71', 2)",
+    "evidence": ""
+  },
+  {
+    "id": "T-14",
+    "level": "P1",
+    "name": "证书链异常",
+    "status": "PASS",
+    "detail": "wrong_order_load_rejected=True(audit server failed to start: '' 'tls cert load failed: -71\\n') missing=('-71', 2) wrong=('-71', 2) extra_unrelated_tolerated_when_valid=True",
+    "evidence": ""
+  },
+  {
+    "id": "T-10",
+    "level": "P1",
+    "name": "老旧版本禁用",
+    "status": "PASS",
+    "detail": "tls10={'negotiated': False, 'saw_no_protocols': False, 'saw_alert': False} tls11={'negotiated': False, 'saw_no_protocols': False, 'saw_alert': False} ssl3_raw_reply=closed_or_empty",
+    "evidence": ""
+  },
+  {
+    "id": "T-11",
+    "level": "P1",
+    "name": "弱套件禁用",
+    "status": "PASS",
+    "detail": "cases={'RC4-SHA': {'negotiated': False, 'local_rejected': False, 'alert': False}, '3DES': {'negotiated': False, 'local_rejected': False, 'alert': False}, 'NULL': {'negotiated': False, 'local_rejected': False, 'alert': False}, 'EXPORT': {'negotiated': False, 'local_rejected': False, 'alert': False}, 'CBC': {'negotiated': False, 'local_rejected': False, 'alert': False}} default_policy=AEAD-only(ECDHE-*-GCM/CHACHA20)",
+    "evidence": ""
+  },
+  {
+    "id": "T-12",
+    "level": "P1",
+    "name": "TLS1.2 重协商",
+    "status": "PASS",
+    "detail": "no_renegotiation_or_error=True handshake_count=1 lines=['Secure Renegotiation IS supported']",
+    "evidence": ""
+  },
+  {
+    "id": "T-13",
+    "level": "P1",
+    "name": "握手超时",
+    "status": "PASS",
+    "detail": "server_closed=True server_elapsed=0.50s(limit=0.5s) client_error=-110 client_elapsed=0.42s(limit=0.4s)",
+    "evidence": ""
+  },
+  {
+    "id": "T-16",
+    "level": "P1",
+    "name": "会话复用率",
+    "status": "PASS",
+    "detail": "tls12_ticket_reused=3/3 ([True, True, True]) lifetime_hint_2s=True session_id_reused_before_timeout=True after_timeout_2s_reused=False",
+    "evidence": ""
+  },
+  {
+    "id": "T-08",
+    "level": "P1",
+    "name": "明文密文同构",
+    "status": "PASS",
+    "detail": "TlsStream_derives_Stream=True http_server/client operate_on_Stream_abstraction=True only_shutdown_dynamic_cast=True",
+    "evidence": ""
+  },
+  {
+    "id": "T-18",
+    "level": "P1",
+    "name": "0-RTT",
+    "status": "PASS",
+    "detail": "enabled=False (not exposed: early_data_apis=[]; declaration: 0-RTT not offered, all early data rejected)",
+    "evidence": ""
+  },
+  {
+    "id": "S-13",
+    "level": "P1",
+    "name": "CONNECT over TLS",
+    "status": "PASS",
+    "detail": "status=405 (CONNECT tunnel not implemented; explicit Method Not Allowed)",
+    "evidence": ""
+  },
+  {
+    "id": "T-19",
+    "level": "P1",
+    "name": "错误码映射",
+    "status": "PASS",
+    "detail": "tls_error_codes={'cert_verify': -71, 'handshake_timeout': -110} plaintext_response=None http_status_separate=True (-71=UV_EPROTO, -110=UV_ETIMEDOUT are negative libuv codes, never HTTP status)",
+    "evidence": ""
+  },
+  {
+    "id": "T-20",
+    "level": "P1",
+    "name": "OCSP stapling",
+    "status": "PASS",
+    "detail": "N/A: OCSP stapling not supported (no API/config; hits=[]); declared in support matrix",
+    "evidence": ""
+  },
+  {
+    "id": "S-07",
+    "level": "P1",
+    "name": "背压穿透 TLS",
+    "status": "PASS",
+    "detail": "baseline_rss=2304KB peak=2944KB growth=0.6MiB received=2430B elapsed=10.0s",
+    "evidence": ""
+  },
+  {
+    "id": "S-10",
+    "level": "P1",
+    "name": "证书轮换",
+    "status": "PASS",
+    "detail": "reload_status=200 old_serial=2001 new_serial=2002 existing_connection_status_after=200",
+    "evidence": ""
+  },
+  {
+    "id": "S-12",
+    "level": "P1",
+    "name": "双向认证（mTLS）",
+    "status": "PASS",
+    "detail": "without_client_cert_error=-71 with_client_cert_status=200 rc_without=2",
+    "evidence": ""
+  },
+  {
+    "id": "S-15",
+    "level": "P1",
+    "name": "HTTPS idle 超时",
+    "status": "PASS",
+    "detail": "idle=400ms wait=150ms status=200 closed=False; wait=750ms status=0 closed=True; clock=libuv timer monotonic uptime",
+    "evidence": ""
+  },
+  {
+    "id": "S-16",
+    "level": "P1",
+    "name": "大文件流式",
+    "status": "PASS",
+    "detail": "status=206 content_length=1073741824 content_range='bytes 0-1073741823/1073741824' received=1073741824 elapsed=2.42s baseline_rss=2432KB peak=2944KB growth=0.5MiB(<64MiB)",
+    "evidence": ""
+  },
+  {
+    "id": "S-17",
+    "level": "P1",
+    "name": "100-continue over TLS",
+    "status": "PASS",
+    "detail": "interim_status=100 final_status=200 body=b'hello'",
+    "evidence": ""
+  },
+  {
+    "id": "S-18",
+    "level": "P1",
+    "name": "重定向跨 scheme",
+    "status": "PASS",
+    "detail": "https->https status=200 redirects=1; https->http default error=-1 rc=2; explicit_allow status=None",
+    "evidence": ""
+  },
+  {
+    "id": "S-19",
+    "level": "P1",
+    "name": "耗时分解",
+    "status": "PASS",
+    "detail": "https={'dns_us': 3588, 'tcp_us': 250912, 'tls_us': 5497, 'ttfb_us': 238, 'total_us': 301397} http={'dns_us': 0, 'tcp_us': 351, 'tls_us': 0, 'ttfb_us': 946, 'total_us': 1567} (microseconds; http tls_us=0)",
+    "evidence": ""
+  },
+  {
+    "id": "S-20",
+    "level": "P1",
+    "name": "代理隧道",
+    "status": "PASS",
+    "detail": "https_via_proxy_status=200 proxy_log=['CONNECT localhost:33211 HTTP/1.1'] plain_http_via_proxy={'error': '-95'} (explicit UV_ENOTSUP)",
     "evidence": ""
   },
   {
@@ -1796,7 +2060,7 @@
     "level": "P1",
     "name": "响应提前 FIN → 客户端明确错误不挂起",
     "status": "PASS",
-    "detail": "rc=2 elapsed=0.06s out='RESULT error=-71'",
+    "detail": "rc=2 elapsed=0.07s out='RESULT error=-71'",
     "evidence": ""
   },
   {
@@ -1988,7 +2252,7 @@
     "level": "P1",
     "name": "慢消费背压（有水位，不无界缓存）",
     "status": "PASS",
-    "detail": "rss_before_kb=5760 rss_after_kb=9004 delta_kb=3244 alive=True watermark_bytes=1048576",
+    "detail": "rss_before_kb=1792 rss_after_kb=5060 delta_kb=3268 alive=True watermark_bytes=1048576",
     "evidence": ""
   },
   {
@@ -2076,7 +2340,7 @@
     "level": "P0",
     "name": "nginx 1.24+ 互操作",
     "status": "PASS",
-    "detail": "nginx version: nginx/1.26.2; get=200/1048576 range=206/100 keepalive={'r0': '200/1048576/new', 'r1': '200/1048576/reuse', 'r2': '200/1048576/reuse'} 304=304/0 etag=\"6b2eeff8-100000\" proxy_range=206 body=100 cr=bytes 0-99/1048576 proxy_chunked=200 te=chunked expect100=interim100/final200 proxy_304=304 etag=\"11-c99dd888e3a59360\"",
+    "detail": "nginx version: nginx/1.26.2; get=200/1048576 range=206/100 keepalive={'r0': '200/1048576/new', 'r1': '200/1048576/reuse', 'r2': '200/1048576/reuse'} 304=304/0 etag=\"6b2f0c06-100000\" proxy_range=206 body=100 cr=bytes 0-99/1048576 proxy_chunked=200 te=chunked expect100=interim100/final200 proxy_304=304 etag=\"11-c99dd888e3a59360\"",
     "evidence": ""
   },
   {

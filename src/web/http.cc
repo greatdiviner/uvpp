@@ -792,7 +792,8 @@ Task<Result<Response>> Connection::ReadResponse(bool body_expected, CancelToken 
 Task<Result<std::size_t>> Connection::ReadBodyChunk(std::string* out, CancelToken token) {
   if (out == nullptr) co_return Error(UV_EINVAL);
   out->clear();
-  co_return co_await impl_->ReadBodyChunkImpl(out, std::move(token));
+  auto awaited = co_await impl_->ReadBodyChunkImpl(out, std::move(token));
+  co_return awaited;
 }
 
 Task<Result<std::string>> Connection::ReadBody(CancelToken token) {

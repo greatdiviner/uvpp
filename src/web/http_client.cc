@@ -85,14 +85,86 @@ std::shared_ptr<TlsContext> Client::TlsFor(Url& url) {
 }
 #endif
 
-Task<Result<std::shared_ptr<Stream>>> Client::Connect(const Url& url, CancelToken token) {
+Task<Result<std::shared_ptr<Stream>>> Client::Connect(const Url& url, CancelToken token,
+                                                        ClientTimings* timings) {
   if (url.host.empty()) co_return Error(UV_EINVAL);
-  // Url keeps brackets around IPv6 literals for Host/Origin/ToString; getaddrinfo
-  // and Happy Eyeballs want the bare address.
-  const std::string dial_host(StripBrackets(url.host));
-  Result<DialResult> dialed = co_await dialer_->Dial(dial_host, url.EffectivePort(), token);
+
+  std::string dial_host;
+  unsigned short dial_port = url.EffectivePort();
+  bool proxy_connect = false;
+  if (!options_.proxy.empty()) {
+#if defined(UVPP_HAS_TLS)
+    Result<Url> proxy_url = Url::Parse(options_.proxy);
+    if (!proxy_url) co_return Error(UV_EINVAL);
+    if ((*proxy_url).scheme != "http" || (*proxy_url).host.empty()) {
+      co_return Error(UV_ENOTSUP);
+    }
+    if (!url.secure()) co_return Error(UV_ENOTSUP);
+    dial_host = std::string(StripBrackets((*proxy_url).host));
+    dial_port = (*proxy_url).EffectivePort();
+    proxy_connect = true;
+#else
+    co_return Error(UV_ENOTSUP);
+#endif
+  } else {
+    // Url keeps brackets around IPv6 literals for Host/Origin/ToString; getaddrinfo
+    // and Happy Eyeballs want the bare address.
+    dial_host = std::string(StripBrackets(url.host));
+  }
+
+  Result<DialResult> dialed = co_await dialer_->Dial(dial_host, dial_port, token);
   if (!dialed) co_return Error(dialed.error());
+  if (timings != nullptr) {
+    timings->dns = (*dialed).dns_time;
+    timings->tcp = (*dialed).connect_time;
+  }
   std::shared_ptr<Stream> stream = (*dialed).stream;
+
+  if (proxy_connect) {
+    std::string authority;
+    if (url.host.find(':') != std::string::npos && url.host.front() != '[') {
+      authority = "[" + std::string(url.host) + "]";
+    } else {
+      authority = std::string(url.host);
+    }
+    authority += ":" + std::to_string(url.EffectivePort());
+    const std::string request = "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority +
+                                "\r\nProxy-Connection: keep-alive\r\n\r\n";
+    auto wrote = co_await stream->Write(request, token);
+    if (!wrote) {
+      stream->Close();
+      co_return Error(wrote.error());
+    }
+    std::string head;
+    while (head.find("\r\n\r\n") == std::string::npos) {
+      auto chunk = co_await stream->Read(token);
+      if (!chunk) {
+        stream->Close();
+        co_return Error(chunk.error());
+      }
+      if (chunk->empty()) {
+        stream->Close();
+        co_return Error(UV_EPROTO);
+      }
+      head.append(*chunk);
+      if (head.size() > 16 * 1024) {
+        stream->Close();
+        co_return Error(UV_EMSGSIZE);
+      }
+    }
+    const std::size_t head_end = head.find("\r\n\r\n");
+    const std::string head_only = head.substr(0, head_end);
+    const std::size_t first_line_end = head_only.find("\r\n");
+    const std::string_view status_line =
+        std::string_view(head_only).substr(0, first_line_end == std::string::npos ? head_only.size()
+                                                                                  : first_line_end);
+    const bool ok200 = status_line.rfind("HTTP/1.1 200", 0) == 0 ||
+                       status_line.rfind("HTTP/1.0 200", 0) == 0;
+    if (!ok200 || head_end + 4 != head.size()) {
+      stream->Close();
+      co_return Error(UV_EPROTO);
+    }
+  }
 
 #if defined(UVPP_HAS_TLS)
   if (url.secure()) {
@@ -100,13 +172,20 @@ Task<Result<std::shared_ptr<Stream>>> Client::Connect(const Url& url, CancelToke
     std::shared_ptr<TlsContext> context = TlsFor(copy);
     if (!context) co_return Error(UV_ENOMEM);
     int error = 0;
-    std::shared_ptr<TlsStream> tls = TlsStream::Create(std::move(stream), context, &error);
+    std::shared_ptr<TlsStream> tls = TlsStream::Create(
+        std::move(stream), context, &error, std::string(StripBrackets(url.host)));
     if (!tls) co_return Error(error != 0 ? error : UV_ENOMEM);
+    const auto tls_start = std::chrono::steady_clock::now();
     Result<void> handshake = co_await tls->Handshake(token);
     if (!handshake) {
       tls->Close();
       co_return Error(handshake.error());
     }
+    if (timings != nullptr) {
+      timings->tls = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - tls_start);
+    }
+    ++connections_created_;
     co_return std::shared_ptr<Stream>(std::move(tls));
   }
 #else
@@ -169,6 +248,8 @@ Task<Result<ClientResponse>> Client::Attempt(
     std::string_view body, bool reuse, bool* reused, bool* wrote, CancelToken token) {
   *reused = false;
   *wrote = false;
+  const auto attempt_start = std::chrono::steady_clock::now();
+  ClientTimings timings;
 
   std::shared_ptr<Connection> connection;
   if (reuse) {
@@ -179,7 +260,7 @@ Task<Result<ClientResponse>> Client::Attempt(
     }
   }
   if (!connection) {
-    Result<std::shared_ptr<Stream>> stream = co_await Connect(url, token);
+    Result<std::shared_ptr<Stream>> stream = co_await Connect(url, token, &timings);
     if (!stream) co_return Error(stream.error());
     int error = 0;
     connection = Connection::Create(*stream, options_.limits, &error);
@@ -219,6 +300,7 @@ Task<Result<ClientResponse>> Client::Attempt(
     co_return Error(write.error());
   }
   *wrote = true;
+  const auto head_wait_start = std::chrono::steady_clock::now();
 
   Response head;
   for (;;) {
@@ -231,6 +313,9 @@ Task<Result<ClientResponse>> Client::Attempt(
     if (head.status >= 200 || head.status == 101) break;
     // 1xx (`100 Continue`, `103 Early Hints`): informational, the real head follows.
   }
+  const auto head_received = std::chrono::steady_clock::now();
+  timings.ttfb = std::chrono::duration_cast<std::chrono::microseconds>(
+      head_received - head_wait_start);
 
   std::string payload;
   if (connection->body_pending()) {
@@ -284,6 +369,9 @@ Task<Result<ClientResponse>> Client::Attempt(
   response.decoded = decoded;
   response.body = std::move(payload);
   response.url = url;
+  timings.total = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - attempt_start);
+  response.timings = timings;
   co_return response;
 }
 
@@ -325,6 +413,8 @@ Task<Result<ClientResponse>> Client::Do(
   }
   const CancelToken effective = deadline ? deadline->Token() : token;
 
+  const auto do_start = std::chrono::steady_clock::now();
+  ClientTimings accumulated;
   Url current = url;
   Method current_method = method;
   std::string payload(body);
@@ -341,6 +431,13 @@ Task<Result<ClientResponse>> Client::Do(
     response.url = current;
     response.redirects = redirects;
     response.reused = reused;
+    accumulated.dns += response.timings.dns;
+    accumulated.tcp += response.timings.tcp;
+    accumulated.tls += response.timings.tls;
+    accumulated.ttfb = response.timings.ttfb;
+    accumulated.total = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - do_start);
+    response.timings = accumulated;
 
     if (!options_.follow_redirects || !IsRedirect(response.head.status)) co_return response;
 
@@ -433,7 +530,7 @@ Task<Result<std::size_t>> Client::Prewarm(std::string_view url_text, std::size_t
   const std::string origin = url.Origin();
   std::size_t kept = 0;
   for (std::size_t i = 0; i < count; ++i) {
-    Result<std::shared_ptr<Stream>> stream = co_await Connect(url, token);
+    Result<std::shared_ptr<Stream>> stream = co_await Connect(url, token, nullptr);
     if (!stream) co_return Error(stream.error());
     int error = 0;
     std::shared_ptr<Connection> connection = Connection::Create(*stream, options_.limits, &error);
@@ -448,7 +545,7 @@ Task<Result<std::size_t>> Client::Prewarm(std::string_view url_text, std::size_t
 }
 
 Task<Result<std::shared_ptr<Stream>>> Client::Open(const Url& url, CancelToken token) {
-  Result<std::shared_ptr<Stream>> stream = co_await Connect(url, token);
+  Result<std::shared_ptr<Stream>> stream = co_await Connect(url, token, nullptr);
   co_return stream;
 }
 

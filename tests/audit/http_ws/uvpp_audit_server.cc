@@ -155,12 +155,13 @@ Task<void> Run(std::vector<std::string> args) {
     }
   }
 
+  std::shared_ptr<uvpp::TlsContext> audit_tls_context;
+  std::string audit_cert_path = ArgValue(args, "--tls-cert");
+  std::string audit_key_path = ArgValue(args, "--tls-key");
 #if defined(UVPP_HAS_TLS)
-  const std::string& cert_path = ArgValue(args, "--tls-cert");
-  const std::string& key_path = ArgValue(args, "--tls-key");
-  if (!cert_path.empty() || !key_path.empty()) {
-    std::string cert = ReadFile(cert_path);
-    std::string key = ReadFile(key_path);
+  if (!audit_cert_path.empty() || !audit_key_path.empty()) {
+    std::string cert = ReadFile(audit_cert_path);
+    std::string key = ReadFile(audit_key_path);
     if (cert.empty() || key.empty()) {
       std::fprintf(stderr, "tls cert/key read failed\n");
       loop->Stop();
@@ -170,6 +171,15 @@ Task<void> Run(std::vector<std::string> args) {
     tls_options.role = uvpp::TlsRole::kServer;
     tls_options.verify_peer = false;
     tls_options.alpn_protocols = {"http/1.1"};
+    const std::string& hs_timeout = ArgValue(args, "--tls-handshake-timeout-ms");
+    if (!hs_timeout.empty()) tls_options.handshake_timeout = std::chrono::milliseconds(std::stoll(hs_timeout));
+    const std::string& session_timeout = ArgValue(args, "--tls-session-timeout");
+    if (!session_timeout.empty()) tls_options.session_timeout_seconds = static_cast<std::uint32_t>(std::stoul(session_timeout));
+    const std::string& client_ca = ArgValue(args, "--tls-client-ca");
+    if (!client_ca.empty()) {
+      tls_options.verify_peer = true;
+      tls_options.require_client_certificate = true;
+    }
     int tls_error = 0;
     auto tls = uvpp::TlsContext::Create(tls_options, &tls_error);
     if (!tls) {
@@ -183,6 +193,26 @@ Task<void> Run(std::vector<std::string> args) {
       loop->Stop();
       co_return;
     }
+    if (!client_ca.empty()) {
+      const int added = tls->AddTrustedCertificatePem(ReadFile(client_ca));
+      if (added <= 0) {
+        std::fprintf(stderr, "tls client ca load failed: %d\n", added);
+        loop->Stop();
+        co_return;
+      }
+    }
+    const std::string& cert2_path = ArgValue(args, "--tls-cert2");
+    const std::string& key2_path = ArgValue(args, "--tls-key2");
+    const std::string& sni_name = ArgValue(args, "--tls-sni");
+    if (!cert2_path.empty() && !key2_path.empty() && !sni_name.empty()) {
+      const int add_rc = tls->AddCertificatePem(sni_name, ReadFile(cert2_path), ReadFile(key2_path));
+      if (add_rc != 0) {
+        std::fprintf(stderr, "tls sni cert load failed: %d\n", add_rc);
+        loop->Stop();
+        co_return;
+      }
+    }
+    audit_tls_context = tls;
     options.tls = std::move(tls);
   }
 #endif
@@ -271,6 +301,85 @@ Task<void> Run(std::vector<std::string> args) {
       sent += take;
     }
     co_await ctx.connection().EndBody();
+  });
+  server->OnGet("/stream-range", [](RequestContext& ctx) -> Task<void> {
+    std::uint64_t total = 64ull * 1024 * 1024;
+    const std::string requested = QueryValue(ctx.query(), "bytes");
+    if (!requested.empty()) {
+      try {
+        total = std::stoull(requested);
+      } catch (...) {
+        total = 64ull * 1024 * 1024;
+      }
+    }
+    std::uint64_t start = 0;
+    std::uint64_t end = total == 0 ? 0 : total - 1;
+    int status = 200;
+    const std::string* range = ctx.request().headers.Get("Range");
+    if (range != nullptr && range->rfind("bytes=", 0) == 0) {
+      const std::string_view spec(*range);
+      const std::size_t dash = spec.find('-', 6);
+      if (dash != std::string_view::npos) {
+        try {
+          const std::string s_start(spec.substr(6, dash - 6));
+          const std::string s_end(spec.substr(dash + 1));
+          if (!s_start.empty()) start = std::stoull(s_start);
+          if (!s_end.empty()) end = std::stoull(s_end);
+          else end = total == 0 ? 0 : total - 1;
+          if (total == 0 || start >= total) {
+            Response bad;
+            bad.status = 416;
+            bad.reason = "Range Not Satisfiable";
+            bad.headers.Set("Content-Range", "bytes */" + std::to_string(total));
+            bad.headers.Set("Content-Length", "0");
+            bad.headers.Set("Connection", "close");
+            co_await ctx.WriteResponseHead(bad);
+            co_return;
+          }
+          if (end >= total) end = total - 1;
+          if (end < start) end = start;
+          status = 206;
+        } catch (...) {
+          status = 200;
+          start = 0;
+          end = total == 0 ? 0 : total - 1;
+        }
+      }
+    }
+    const std::uint64_t length = end >= start ? end - start + 1 : 0;
+    Response head;
+    head.status = status;
+    head.reason = uvpp::http::StatusText(status);
+    head.headers.Set("Content-Type", "application/octet-stream");
+    head.headers.Set("Accept-Ranges", "bytes");
+    head.headers.Set("Content-Length", std::to_string(length));
+    if (status == 206) {
+      head.headers.Set("Content-Range", "bytes " + std::to_string(start) + "-" + std::to_string(end) + "/" + std::to_string(total));
+    }
+    auto wrote_head = co_await ctx.WriteResponseHead(head);
+    if (!wrote_head) co_return;
+    const std::string piece(64 * 1024, 'r');
+    std::uint64_t sent = 0;
+    while (sent < length) {
+      const std::size_t take = static_cast<std::size_t>(std::min<std::uint64_t>(piece.size(), length - sent));
+      auto wrote = co_await ctx.connection().WriteBody(std::string_view(piece.data(), take));
+      if (!wrote) co_return;
+      sent += take;
+    }
+    co_await ctx.connection().EndBody();
+  });
+  server->OnPost("/reload-cert", [audit_tls_context, audit_cert_path, audit_key_path](RequestContext& ctx) -> Task<void> {
+    if (!audit_tls_context) {
+      co_await ctx.Respond(503, "no tls");
+      co_return;
+    }
+    const std::string cert = ReadFile(audit_cert_path);
+    const std::string key = ReadFile(audit_key_path);
+    const int rc = audit_tls_context->UseCertificatePem(cert, key);
+    // Keep the body alive across the suspended Respond coroutine; a temporary
+    // std::string bound to string_view would dangle while bytes are flushed.
+    std::string body = rc == 0 ? "reloaded" : ("reload-failed rc=" + std::to_string(rc));
+    co_await ctx.Respond(rc == 0 ? 200 : 500, body);
   });
   server->OnGet("/dupe", [](RequestContext& ctx) -> Task<void> {
     Response head;
