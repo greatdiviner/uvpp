@@ -161,6 +161,8 @@ auto session = co_await (*client)->Dial("example.com", 9000);   // tcp::Session 
 | **`quic::Client` / `quic::Server` / `quic::Session`**（`-DUVPP_QUIC=ON`，默认关，需 msquic） | msquic（`libmsquic`，`-DUVPP_MSQUIC_ROOT=<prefix>`） | **QUIC 传输**：`Session` 实现 `Stream`（一条双向流 = 一个会话），形状对齐 `tcp::`；`Shutdown()` 是 FIN，`Close()` 在对端已 FIN 时优雅发 FIN/否则 RESET，客户端关闭会关连接；证书/私钥走文件、ALPN 两端匹配、`verify_peer` 可校验证书；`Options::allow_plaintext` 仅基准用且需两端同时开启；回调经 `LoopGate` 回到 loop 线程，loop 先销毁也不 UAF | 协程内，loop 线程（msquic 回调跨线程 `Post`） |
 | `ConnectTo` / `WriteTo` / `ReadFrom` / `ConnectPipe` / `Lookup` | `uv_connect` / `uv_write` / `uv_read` / `getaddrinfo` | **`co_await` 版 I/O**，失败以 `int` 错误码返回，不用异常 | 协程内，loop 线程 |
 
+HTTP/1.1 · HTTPS · WebSocket · WSS 的 L1 验收结论见 [docs/HTTP-WS-TLS-AUDIT-FINAL.md](docs/HTTP-WS-TLS-AUDIT-FINAL.md)（v5.5.5：66/66 P0 PASS、114/120 P1 PASS、5 项环境受限、1 项阻塞；**L1 有条件通过，仅对 Linux x86_64 运行时成立**，Windows / Android / iOS / macOS 本轮无运行证据）。逐条证据见 [matrix.md](docs/audits/http-ws/2026-12-25/matrix.md) 与 [results.json](docs/audits/http-ws/2026-12-25/results.json)。
+
 设计取舍与参考实现缺陷逐条分析见 [docs/DESIGN.md](docs/DESIGN.md)。
 
 ## Go 风格的协程层

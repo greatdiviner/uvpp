@@ -7,6 +7,7 @@
 - **每连接内存**：`StreamReadStart()` 不再预分配 16 KiB 读缓冲，改为首次有数据时由 `OnAlloc` 按需分配。空闲连接（keep-alive、挂起的 WebSocket、10 万空连接场景）不再持有读缓冲：实测每连接 RSS 24.9 KiB → 8.8 KiB，10 万连接外推 862 MiB（门禁 2 GiB）。
 - **响应写出**：`Connection::WriteResponse()` 在长度已知且 body 非空时改用一次 `WriteV(head, body)`（新增 `PrepareResponseHead()` 只做组帧不写 socket），响应包从 2 个降为 1 个；同机 2 核 1 KiB Range 响应 keep-alive 从 5.3k 请求/秒提升到 14.5k～15.4k 请求/秒。
 - **ETag 成本显式化**：`ContentOptions::etag` 留空时每次请求对整段 body 做一次 FNV（1 MiB 对象 ≈ 1.3 ms/请求）。文档写明热路径应预计算或使用 inode/mtime 形式，审计服务端改为启动时算一次；`ServeContent` 语义未变。
+- **最终验收交付（阶段 4）**：新增 `docs/HTTP-WS-TLS-AUDIT-FINAL.md`（13 节最终报告：范围/环境/统计/P0 结论/四面可声明范围/明密文差异/Autobahn/互操作/性能/缺陷清单/遗留项/L0-L1 判断/对外口径）与 `docs/audits/http-ws/2026-12-25/matrix.md`（319 行逐条证据）；补齐 `H-38/H-39/H-40` 三项补测（absolute-form 200、`OPTIONS *` 404、CONNECT 405）；结论为 **L1 有条件通过（仅 Linux x86_64）**。
 - **审计与验证**：新增 `scripts/audit/http_ws/audit_r_group.py`（`audit_r_p1()` + `audit_iop_p1()`），覆盖 R-03～R-18 与 IOP-02/03/04/07/09/11/13/14，全部挂进 `run_audit.py::main()`；审计服务端新增 `--access-log`（JSON Lines）、`--log-requests`、`/stats`（`ServerStats`），审计客户端新增 `--proxy-user/--proxy-pass`（CONNECT 407 后 Basic 重试）。单测新增 3 条（访问日志与状态计数全覆盖、代理 Basic 认证重试、Range 与 Accept-Encoding），共 **922 项 0 失败**。
 
 ## 5.5.4

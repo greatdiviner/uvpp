@@ -238,3 +238,12 @@
 - 修复后实测（同机 2 核，客户端与服务端共享 CPU，故绝对门禁只能作下界参考）：keep-alive 1 KiB 响应 15.4k 请求/秒（nginx 9939/s，1.10×）；连接接入 1823 连接/秒；每连接 RSS 8.8 KiB（10 万外推 862 MiB）。
 - 环境受限条目的收口口径（报告逐条写明）：R-07 Windows 无目标机、R-14 24 h 长跑以 300 s 替代、R-15 无 `sch_netem`（`tc qdisc add` 在本机与 user namespace 内均不可用）改用用户态慢速中继注入 100 ms RTT + 1% 丢包、R-16 无 Android/iOS 工具链、R-06 fuzz 由 1 h 缩短到 120 s、IOP-11 用 nginx `proxy_cache` 复现边缘缓存语义（公网 CDN 不可控）、IOP-12 用本地 407 挑战代理验证 Basic 重试。
 - 单测：新增 3 条，共 **922 项 0 失败**；层检查、全量审计均全绿。
+
+## 17. 阶段 4：最终收口（v5.5.5，2026-12-26）
+
+- 交付 `docs/HTTP-WS-TLS-AUDIT-FINAL.md`（最终报告）与 `docs/audits/http-ws/2026-12-25/matrix.md`（319 行矩阵，由 `results.json` 直出）。
+- 任务书 196 个唯一编号的覆盖情况：183 个在 `results.json` 有独立记录，13 个按同源证据映射并逐条写明映射关系（`docs/HTTP-WS-TLS-AUDIT-FINAL.md` §1）；其中 `H-38/H-39/H-40` 为阶段 4 新增补测（absolute-form → 200、`OPTIONS *` → 404、CONNECT → 405）。
+- 统计：P0 66/66 PASS；P1 114/120 PASS + 5 PARTIAL（R-07/R-10/R-12/R-14/R-15）+ 1 BLOCKED（R-16）；INFO 133（132 条 `@https` 重放）全 PASS；0 FAIL。
+- 结论：**L0 达到；L1 有条件通过，仅对 Linux x86_64 服务端/客户端成立**。移动端（R-16）、Windows 运行（R-07）、24 h soak（R-14）、绝对性能门禁（R-10/R-12）未闭环前不得扩大声明。
+- 已知行为差异（列入 P2 整改）：`OPTIONS *` 返回 404（任务书建议 400/501）、接受 bare LF、`ServeContent` 默认 ETag 全量哈希、不支持 permessage-deflate。
+- 跨平台：本轮仅 Linux x86_64 有运行证据；Windows / Linux aarch64 / macOS arm64 / Android aarch64 的历史编译验证记录见 README 历史行，iOS arm64 无 SDK 未实编，均在最终报告 §11 标注为后续 CI 项。

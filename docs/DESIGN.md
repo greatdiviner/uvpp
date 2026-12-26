@@ -2,6 +2,9 @@
 
 本文回答三个问题：为什么不用"每个类里塞一个 heap Context"的写法、uvpp 如何保证关闭期的内存安全、以及哪些地方是被有意限制的。
 
+> HTTP/1.1 · HTTPS · WebSocket · WSS 的生产可用结论、性能数据与遗留项见
+> [HTTP-WS-TLS-AUDIT-FINAL.md](HTTP-WS-TLS-AUDIT-FINAL.md)（v5.5.5，L1 有条件通过，仅 Linux x86_64）。
+
 ## 1. 目标与不变量
 
 设计目标只有三条：**接口是 C++ 的**（RAII + `shared_ptr`，不需要用户记住 `uv_close` 和 `h->data`），**错误是 C 的**（只有 `int` 错误码，库内不用 C++ 异常），**语义是 libuv 的**（不重新发明调度，不掩盖线程规则）。
