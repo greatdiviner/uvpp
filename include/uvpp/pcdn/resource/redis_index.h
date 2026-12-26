@@ -95,6 +95,17 @@ UVPP_API Result<BlockKeyParts> ParseBlockKey(std::string_view key);
 /// 反解 file meta key：前缀 `file_meta:v1:` + 恰好 64 位小写 hex，多一个字符都拒绝。
 UVPP_API Result<Digest> ParseFileMetaKey(std::string_view key);
 
+/// KeyBuilder（任务书 §16.2）：可见 ASCII key 的统一构造入口，转发上面的自由函数。
+/// 摘要只在构造 key 时转一次 hex；TLV value 里仍是 32 字节原始值。
+struct UVPP_API KeyBuilder {
+  static std::string BlockKey(const Digest& file_id_sha256, std::uint32_t block_id) {
+    return ::uvpp::pcdn::resource::BlockKey(file_id_sha256, block_id);
+  }
+  static std::string FileMetaKey(const Digest& file_id_sha256) {
+    return ::uvpp::pcdn::resource::FileMetaKey(file_id_sha256);
+  }
+};
+
 /// 32 字节 → 64 位小写十六进制。Redis key 的唯一 hex 转换点；日志与工具复用同一个格式。
 UVPP_API std::string FormatDigestHex(const Digest& digest);
 

@@ -67,6 +67,10 @@ class UVPP_API Command {
   Command& ArgInt(std::int64_t value);
 
   std::size_t argc() const noexcept { return argv_.size(); }
+  /// 第 |index| 个参数（0 为命令名）；越界返回空视图。
+  std::string_view Arg(std::size_t index) const noexcept {
+    return index < argv_.size() ? argv_[index] : std::string_view{};
+  }
   /// 编码后的总字节数（`argc == 0` 时为 0）。
   std::size_t EncodedSize() const noexcept;
   /// 追加编码到 `out`。`argc == 0` 是调用方 bug：不写任何字节并返回 `UV_EINVAL`。
@@ -108,6 +112,14 @@ class UVPP_API Reply {
   bool Is(std::string_view s) const noexcept { return type_ == Type::kStatus && View() == s; }
   bool IsOk() const noexcept { return Is("OK"); }
   bool IsError() const noexcept { return type_ == Type::kError; }
+
+  /// 测试替身（MemoryRedis 等）构造回复的公开工厂；线上解码仍只走 `Reader`。
+  static Reply Status(std::string_view text) { return MakeText(Type::kStatus, std::string(text)); }
+  static Reply Error(std::string_view text) { return MakeText(Type::kError, std::string(text)); }
+  static Reply Integer(std::int64_t value) { return MakeInt(value); }
+  static Reply Bulk(std::string_view bytes) { return MakeText(Type::kBulk, std::string(bytes)); }
+  static Reply Nil() { return MakeNil(); }
+  static Reply Array(std::vector<Reply> items) { return MakeArray(std::move(items)); }
 
  private:
   friend class Reader;

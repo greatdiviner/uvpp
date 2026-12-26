@@ -6,6 +6,7 @@
 
 #include <uvpp/core/go.h>
 #include <uvpp/core/loop.h>
+#include <uvpp/observability/metric_sink.h>
 #include <uvpp/store/redis/redis_timeout.h>
 
 #include <chrono>
@@ -15,6 +16,14 @@
 namespace uvpp {
 namespace store {
 namespace redis {
+
+namespace {
+
+void EmitCounter(const std::shared_ptr<metrics::MetricSink>& sink, std::string_view name, double value = 1) {
+  if (sink) sink->OnCounter(name, value, {}, {});
+}
+
+}  // namespace
 
 struct Pool::Impl {
   struct Idle {
@@ -123,6 +132,8 @@ void Pool::Return(std::shared_ptr<Connection> conn) noexcept {
                         impl.idle.size() < impl.options.max_idle;
   if (!can_keep) {
     conn->Close();
+    EmitCounter(impl.options.sink, "redis.conn.discarded");
+    EmitCounter(impl.options.sink, "redis.conn.closed");
     if (impl.total > 0) --impl.total;
     WakeOne();
     return;
@@ -162,6 +173,8 @@ Task<Result<Lease>> Pool::Acquire(CancelToken token) {
                          (impl.options.idle_timeout.count() > 0 && now - entry.since >= impl.options.idle_timeout);
       if (stale) {
         entry.conn->Close();
+        EmitCounter(impl.options.sink, "redis.conn.discarded");
+        EmitCounter(impl.options.sink, "redis.conn.closed");
         if (impl.total > 0) --impl.total;
         WakeOne();
         continue;
@@ -178,6 +191,8 @@ Task<Result<Lease>> Pool::Acquire(CancelToken token) {
         if (failure != 0) {
           if (entry.conn->healthy()) entry.conn->Poison();
           entry.conn->Close();
+          EmitCounter(impl.options.sink, "redis.conn.discarded");
+          EmitCounter(impl.options.sink, "redis.conn.closed");
           if (impl.total > 0) --impl.total;
           WakeOne();
           if (validation_retried) {
@@ -204,6 +219,7 @@ Task<Result<Lease>> Pool::Acquire(CancelToken token) {
       auto dialed = co_await Connection::Dial(loop, endpoint, std::move(conn_options), dial_options, timeout.token());
       if (!dialed) {
         const int error = MapDeadline(dialed.error(), timeout.expired());
+        EmitCounter(impl.options.sink, "redis.conn.failed");
         if (impl.total > 0) --impl.total;
         WakeOne();
         timeout.Disarm();
@@ -213,16 +229,20 @@ Task<Result<Lease>> Pool::Acquire(CancelToken token) {
       if (!handshaken) {
         const int error = MapDeadline(handshaken.error(), timeout.expired());
         (*dialed)->Close();
+        EmitCounter(impl.options.sink, "redis.conn.failed");
+        EmitCounter(impl.options.sink, "redis.conn.closed");
         if (impl.total > 0) --impl.total;
         WakeOne();
         timeout.Disarm();
         co_return Error(error);
       }
       timeout.Disarm();
+      EmitCounter(impl.options.sink, "redis.conn.created");
       co_return Result<Lease>(Lease(std::move(self), std::move(*dialed)));
     }
 
     // 3. 达到 max_total：进 FIFO 等待队列。
+    EmitCounter(impl.options.sink, "redis.pool.acquire_waits");
     auto waiter = std::make_shared<Impl::Waiter>();
     impl.waiters.push_back(waiter);
     auto waited = co_await waiter->event.Wait(timeout.token());
@@ -236,6 +256,7 @@ Task<Result<Lease>> Pool::Acquire(CancelToken token) {
         }
       }
       const int error = MapDeadline(waited.error(), timeout.expired());
+      if (timeout.expired()) EmitCounter(impl.options.sink, "redis.pool.acquire_timeouts");
       timeout.Disarm();
       co_return Error(error);
     }
@@ -251,6 +272,7 @@ void Pool::Clear() noexcept {
   auto& impl = *impl_;
   for (auto& entry : impl.idle) entry.conn->Close();
   const std::size_t dropped = impl.idle.size();
+  if (dropped > 0) EmitCounter(impl.options.sink, "redis.conn.closed", static_cast<double>(dropped));
   impl.idle.clear();
   impl.total = impl.total > dropped ? impl.total - dropped : 0;
 }
@@ -261,6 +283,7 @@ void Pool::Close() noexcept {
   impl.closed = true;
   for (auto& entry : impl.idle) entry.conn->Close();
   const std::size_t dropped = impl.idle.size();
+  if (dropped > 0) EmitCounter(impl.options.sink, "redis.conn.closed", static_cast<double>(dropped));
   impl.idle.clear();
   impl.total = impl.total > dropped ? impl.total - dropped : 0;
   while (!impl.waiters.empty()) {

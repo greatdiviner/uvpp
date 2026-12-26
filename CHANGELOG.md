@@ -1,3 +1,24 @@
+## 5.7.2
+
+### Redis 客户端 R6：`Client` 门面 / `RedisExecutor` / `MemoryRedis` / 指标接线（v5.7.2）
+
+- **新增 `Client`（`<uvpp/store/redis/redis_client.h>`）**：`ClientOptions`（连接/拨号/池/pipeline/可选
+  `metrics::MetricSink`）与 `Client::Create`、`Execute`、`Pipeline`/`Run`、`pool`/`slots`/`options`/`endpoint`/
+  `idle`/`total`/`Close`。持有 `Pool` + 共享 `SlotCache` + 内部 `DirectDialer`；默认 pipeline 选项自动挂接
+  slot 表与 dialer，`-MOVED` 经内部 dialer 重放到目标端点并学习 slot。
+- **指标接线**：`PoolOptions::sink` 上报 `redis.conn.created/closed/failed/discarded`、
+  `redis.pool.acquire_waits/acquire_timeouts`；`Client` 上报 `redis.cmd.total`（`op=`）、`redis.cmd.errors`
+  （`kind=`）、`redis.cmd.latency_us`、`redis.pipeline.batches/commands`、`redis.redirect.moved/ask`、
+  `redis.slot.cache_size`、`redis.pool.idle/total`；sink 为空时热路径无额外分配。
+- **新增 `pcdn::resource::RedisExecutor`（`<uvpp/pcdn/resource/redis_executor.h>`）**：`Run(span<const Command>,
+  token)` 端口、`ConnectionExecutor`、`PoolExecutor`（`UVPP_HAS_REDIS` 时可用）、`ExecutorCommandPort`（把
+  P3 `RedisCommandPort` 的字节级 pipeline 适配到 `RedisExecutor`）；`KeyBuilder` 转发 `BlockKey`/`FileMetaKey`。
+- **测试**：`tests/unit/store/test_redis_client.cc`（5 项）、`tests/unit/pcdn/test_redis_executor.cc`（8 项，含 `MemoryRedis`、
+  `RedisIndex` 经 `ExecutorCommandPort` 运行、边界摘要 roundtrip、10 万可见 ASCII key SCAN 全解析）、
+  `test_redis_integration.cc`（1 项，真 Redis 需 `UVPP_TEST_REDIS_PORT`，本环境跳过）。
+- **验证**：ON+TLS 全量 1201 项 0 失败；OFF 全量 1130 项 0 失败且无 `store::redis` 符号；`check_layers.py` 通过。
+  §18.8 真 Redis/QPS 基线与部分未接线指标列为待环境/未达成（详见 `docs/PLAN-REDIS.md`）。
+
 ## Unreleased
 
 ### 头文件守卫统一为 `#pragma once`（破坏面：无）

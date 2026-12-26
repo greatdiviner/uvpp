@@ -18,6 +18,7 @@
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>
 #include <uvpp/core/task.h>
+#include <uvpp/observability/metric_sink.h>
 #include <uvpp/store/redis/redis_connection.h>
 #include <uvpp/transport/endpoint.h>
 
@@ -42,6 +43,8 @@ struct UVPP_API PoolOptions {
   std::chrono::milliseconds idle_timeout{30000};
   /// 为真时，复用空闲连接前先发一次 `PING`，非 `+PONG` 就丢弃并重取（最多重取一次）。
   bool validate_on_acquire = true;
+  /// 可选指标出口（为空时所有上报都是空操作，热路径无额外分配）。
+  std::shared_ptr<metrics::MetricSink> sink;
 };
 
 class Pool;
