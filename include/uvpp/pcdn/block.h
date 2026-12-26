@@ -106,6 +106,7 @@ struct Stats {
   std::uint64_t io_errors = 0;
   bool meta_degraded = false;           ///< meta.db 打开/校验失败，退化为无热度模式
   std::uint64_t fsyncs = 0;             ///< Seal 发布路径执行的 fsync 次数（文件 + 目录）
+  std::uint64_t piece_mismatches = 0;   ///< 片级 `piece_xxh64` 诊断比对不符的次数（块级 SHA 相符时才会出现）
   std::uint64_t partial_rejected = 0;   ///< 部署中块数达 `max_partial_blocks` 而被背压（UV_EAGAIN）的 PutPiece 次数
 };
 
@@ -132,7 +133,11 @@ class UVPP_API Store {
   // 以下入口在 NB2–NB4 落地；当前返回 UV_ENOTSUP。
   Result<void> PutPiece(const BlockKey& key, Index index, std::span<const std::byte> data);
   Result<void> Seal(const BlockKey& key, std::span<const std::byte> expected_block_sha256 = {});
-  Result<void> Verify(const BlockKey& key);
+  /// 校验一个已发布块。块级 SHA-256 是权威：不符会删文件、计数并进黑名单。
+  /// `expected_piece_xxh64` 非空时，块级通过后再按片现算 XXH64 逐片比对（仅诊断：
+  /// 不符只写 `logs/verify.log` 的 `piece_xxh64_mismatch:<i>` 与 `Stats::piece_mismatches`，
+  /// 不删文件、不进黑名单），片数不符返回 `UV_EINVAL`，任一片不符返回 `UV_EIO`。
+  Result<void> Verify(const BlockKey& key, std::span<const std::uint64_t> expected_piece_xxh64 = {});
   Result<std::vector<std::byte>> Read(const BlockKey& key, Index index) const;
   Result<void> Erase(const BlockKey& key);
   /// 置脏 `last_used_ms`（命中/重传路径调用；随批量 flush 落库）。

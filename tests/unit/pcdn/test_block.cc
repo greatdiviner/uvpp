@@ -999,3 +999,39 @@ UVPP_TEST(node_block, partial_blocks_backpressure_above_the_cap) {
   CHECK_EQ(store->stats().partial_rejected, static_cast<std::uint64_t>(1));
   RemoveAll(root);
 }
+
+UVPP_TEST(node_block, verify_compares_piece_xxh64_diagnostics) {
+  const std::string root = UniqueRoot("piecehash");
+  auto store = block::Store::Open(Options(root));
+  CHECK_TRUE(static_cast<bool>(store));
+  const std::string bid = Bid('b', 1);
+  const block::BlockKey key = KeyFor(bid);
+  const auto p0 = PieceBytes(0x31), p1 = PieceBytes(0x32);
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 0, p0)));
+  CHECK_TRUE(static_cast<bool>((*store)->PutPiece(key, 1, p1)));
+  CHECK_TRUE(static_cast<bool>((*store)->Seal(key)));
+
+  auto sum0 = uvpp::hash::Xxh64Sum(std::span<const std::byte>(p0.data(), p0.size()));
+  auto sum1 = uvpp::hash::Xxh64Sum(std::span<const std::byte>(p1.data(), p1.size()));
+  CHECK_TRUE(static_cast<bool>(sum0) && static_cast<bool>(sum1));
+
+  // 片哈希正确：通过，不留日志、不计数。
+  const std::uint64_t good[2] = {sum0.value(), sum1.value()};
+  CHECK_TRUE(static_cast<bool>((*store)->Verify(key, std::span<const std::uint64_t>(good, 2))));
+  CHECK_EQ((*store)->stats().piece_mismatches, static_cast<std::uint64_t>(0));
+
+  // 第 1 片期望值错：UV_EIO + 日志，但文件保留（块级 SHA 仍一致，片哈希不是权威）。
+  const std::uint64_t bad[2] = {sum0.value(), sum1.value() ^ 1ull};
+  auto mismatched = (*store)->Verify(key, std::span<const std::uint64_t>(bad, 2));
+  CHECK_EQ(mismatched.error(), UV_EIO);
+  CHECK_EQ((*store)->stats().piece_mismatches, static_cast<std::uint64_t>(1));
+  CHECK_TRUE((*store)->Exists(bid));
+  const std::string log = ReadFile(root + "/logs/verify.log");
+  CHECK_TRUE(log.find("piece_xxh64_mismatch:1") != std::string::npos);
+
+  // 片数不符：UV_EINVAL，且不计数。
+  auto wrong_count = (*store)->Verify(key, std::span<const std::uint64_t>(good, 1));
+  CHECK_EQ(wrong_count.error(), UV_EINVAL);
+  CHECK_EQ((*store)->stats().piece_mismatches, static_cast<std::uint64_t>(1));
+  RemoveAll(root);
+}

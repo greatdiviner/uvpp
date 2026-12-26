@@ -20,6 +20,14 @@
 - **QPS 与抖动**（同窗口三版交替、server 换二进制、client 固定旧版、6 轮取中位）：低负载窗口 242.6k → 257.0k（**+5.9%**），且振幅从 ±12% 收窄到 **±3.6%**；整机跑到 410k 的窗口里收益只剩 +1.6%，因为那时瓶颈已经是 syscall 而不是分配。**跨时间不可比：本机 2 vCPU 绝对 QPS 在不同时段能差 1.7 倍，只有同窗口 A/B 可信。**
 - **bench**：`echo-server` 分支注册 SIGINT/SIGTERM 优雅停止，`UVPP_BENCH_PROF=1` 时打印调用点归因与服务端 `allocs=`。
 
+## 5.7.19
+
+### PCDN：`piece_xxh64` 真正参与校验（作为诊断层比对）
+
+- `Store::Verify(key, expected_piece_xxh64 = {})`：块级 SHA-256 通过后，按片现算 XXH64 与调用方期望值逐片比对。
+- 片哈希不是权威——不符只写 `logs/verify.log` 的 `piece_xxh64_mismatch:<i>`（期望/实测 hex + 长度）与 `Stats::piece_mismatches`，不删文件、不进黑名单；片数不符返回 `UV_EINVAL`，任一片不符返回 `UV_EIO`。仍不落盘、不加列、不生成侧车。
+- 测试：`test_block.cc` 增 1 条（51 条），覆盖正确/错片/错片数三种路径；ON+SQLite+TLS 全量 **1177 项 0 失败**。
+
 ## 5.7.17
 
 ### PCDN：部署中块数准入（`max_partial_blocks` 背压）

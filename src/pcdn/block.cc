@@ -1059,7 +1059,7 @@ Result<void> Store::Seal(const BlockKey& key, std::span<const std::byte> expecte
   impl_->failures.erase(bid);
   return Result<void>();
 }
-Result<void> Store::Verify(const BlockKey& key) {
+Result<void> Store::Verify(const BlockKey& key, std::span<const std::uint64_t> expected_piece_xxh64) {
   const std::string bid = key.ToBid();
   if (bid.empty()) return Error(UV_EINVAL);
   if (!Exists(bid)) return Error(UV_ENOENT);
@@ -1078,6 +1078,10 @@ Result<void> Store::Verify(const BlockKey& key) {
     return Error(UV_ENOTSUP);
   }
   std::vector<std::byte> buffer(pcdn::resource::kPieceSize);
+  std::vector<std::uint64_t> piece_hashes;
+  if (!expected_piece_xxh64.empty()) {
+    piece_hashes.reserve((expected_piece_xxh64.size() + 1));
+  }
   std::uint64_t length = 0;
   bool read_ok = true;
   while (true) {
@@ -1091,8 +1095,15 @@ Result<void> Store::Verify(const BlockKey& key) {
       read_ok = false;
       break;
     }
-    // 片级 piece_xxh64 现算：不落盘、不上线，仅作为诊断粒度的现算校验。
-    (void)hash::Xxh64Sum(std::span<const std::byte>(buffer.data(), n));
+    // 片级 piece_xxh64 现算：不落盘、不上线。调用方给了期望片哈希时才留存做诊断比对。
+    if (!expected_piece_xxh64.empty()) {
+      auto sum = hash::Xxh64Sum(std::span<const std::byte>(buffer.data(), n));
+      if (!sum) {
+        read_ok = false;
+        break;
+      }
+      piece_hashes.push_back(sum.value());
+    }
   }
   std::fclose(file);
   if (!read_ok) {
@@ -1129,6 +1140,26 @@ Result<void> Store::Verify(const BlockKey& key) {
     }
     impl_->AppendVerifyLog(bid, "sha256_mismatch", expected, observed, length);
     return Error(UV_EIO);
+  }
+  // 块级 SHA 一致后再做片级诊断比对：片哈希不是权威（权威是 block_sha256），
+  // 所以只记日志 + 计数，不删文件、不进黑名单。
+  if (!expected_piece_xxh64.empty()) {
+    if (expected_piece_xxh64.size() != piece_hashes.size()) {
+      return Error(UV_EINVAL);
+    }
+    for (std::size_t i = 0; i < piece_hashes.size(); ++i) {
+      if (piece_hashes[i] == expected_piece_xxh64[i]) continue;
+      ++impl_->stats.piece_mismatches;
+      char expected_hex[17] = {};
+      char observed_hex[17] = {};
+      std::snprintf(expected_hex, sizeof(expected_hex), "%016llx",
+                    static_cast<unsigned long long>(expected_piece_xxh64[i]));
+      std::snprintf(observed_hex, sizeof(observed_hex), "%016llx",
+                    static_cast<unsigned long long>(piece_hashes[i]));
+      const std::string reason = "piece_xxh64_mismatch:" + std::to_string(i);
+      impl_->AppendVerifyLog(bid, reason.c_str(), expected_hex, observed_hex, length);
+      return Error(UV_EIO);
+    }
   }
   impl_->failures.erase(bid);
   return Result<void>();
