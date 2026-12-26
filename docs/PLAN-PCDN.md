@@ -237,7 +237,7 @@ v3.62 在此基础上补齐**轻量、无依赖的指标聚合框架**：`Metric
 
 ## 7. PCDN v1 资源索引缓存与数据面协议任务书加入开发计划（2026-12-26）
 
-来源：《PCDN v1 资源索引缓存与数据面协议及实现任务书》v1.0（<https://feishu.doubao.com/docx/YSQVd0wK2onZrExaKUdcj6MQnNd>）。
+来源：《PCDN v1 资源索引缓存与数据面协议及实现任务书》v1.0（<https://feishu.doubao.com/docx/YSQVd0wK2onZrExaKUdcj6MQnNd>，写作时 revision 28；2026-12-26 复查为 revision 60，变更与新增批次见 §9）。
 定位：此前 `pcdn` 相关条目（§3.41–3.45）只定义了「块/片缓存、调度、节点服务」的组件边界，**没有定义资源身份、字节布局、索引格式与表决规则**。本任务书补齐这一层，作为 PCDN 资源面的**权威规格**：字段、Tag、类型、字节序、常量以任务书为准，本文件只记录落地批次、与现状的差异裁决和不可协商项。
 
 ### 7.1 归属划分
@@ -268,7 +268,7 @@ v3.62 在此基础上补齐**轻量、无依赖的指标聚合框架**：`Metric
 | --- | --- | --- | --- | --- |
 | **P1** ✅ v5.6.0 | T0 | `resource_protocol.h`（信封/MessageType/Status）、`resource_codec.h`（TLV 编解码 + 深度与长度上限）、单测 21 项 | 无 | 全字段往返；截断/超长/非法 Length/重复关键 Tag 均返回明确错误；fuzz 不崩溃（已达成：943 单测 0 失败、ASan/UBSan 无报告） |
 | **P2** ✅ v5.6.1 | T1 | `file_id.h`、`layout.h`（Block/Piece）、`uint32` 边界检查、单测 32 项 | P1 | 已达成：§17.1/17.2/17.3 全条覆盖（URL 15 / block 8 / piece 9）；`block_count`/`piece_count` 越过 `UINT32_MAX` 返回 `UV_EOVERFLOW`；975 单测 0 失败 |
-| **P3** ✅ v5.6.2 | T2、T3 | `redis_index.h`（二进制 key、TLV value、pipeline、TTL、损坏忽略）、`catalog.h`（`ResourceCatalog` 内存实现 + PG 实现）、`RebuildRedisIndex`、单测 44 项 | P2 | 已达成格式与语义层：Redis 键/值只含 32 字节 digest 与 `block_id`，无 `file_id`/URL 明文（单测断言）；digest 含 `0x00`/`:`/`{`/`}` 可读写往返；catalog 清空后可整体重建索引。**未达成的一条**：「真连 redis-server 的 `SCAN` 全库扫描」需要客户端与本机 redis-server，随 `PLAN-REDIS` T9 一并验，不在本批声称已验收 |
+| **P3** ✅ v5.6.2（key 格式与命名已按 rev60 修订，对齐工作见 §9 P7） | T2、T3 | `redis_index.h`（二进制 key、TLV value、pipeline、TTL、损坏忽略）、`catalog.h`（`ResourceCatalog` 内存实现 + PG 实现）、`RebuildRedisIndex`、单测 44 项 | P2 | 已达成格式与语义层：Redis 键/值只含 32 字节 digest 与 `block_id`，无 `file_id`/URL 明文（单测断言）；digest 含 `0x00`/`:`/`{`/`}` 可读写往返；catalog 清空后可整体重建索引。**未达成的一条**：「真连 redis-server 的 `SCAN` 全库扫描」需要客户端与本机 redis-server，随 `PLAN-REDIS` T9 一并验，不在本批声称已验收 |
 | **P4** ✅ v5.6.3 | T4、T5 | `query.h`（§7 全量编解码、`block_id` 单调游标分页、节点选择与 RTT 注入、`DecideMiss`、ticket 签发/校验）、`deploy.h`（§6.2/§6.3 编解码与判定、`DeployType` 双模式、Range/`Content-Encoding` 判定、流式 SHA-256、严格多数表决与冲突）｜单测 51 项 | P3 | 已达成（判定层）：3 节点一致确认、2:1 确认、平票/票数不足不确认、已确认 hash 冲突不覆盖（`kConflict`）、忽略 Range 判 `kFullBody`/`kUnsupported` 且截断判失败、`DeployType` 2/255 拒绝且不降级、`Succeeded`×`DeployErrorCode` 自洽、分页不重不漏、ticket 篡改/过期/越权/范围/权限全部拒绝；§17.5 的 1–9 条与命令字段专项 5 条由单测钉住。**未达成（随 P5）**：绑定 loop 的 HTTP(S) 下载器、部署任务调度/重试/超时、确认后「先 PG 后 Redis」落库顺序、查询服务的异步接线（Redis→PG 回落执行、客户端认证、限流、请求日志）、§17.5 第 10–13 条（节点重新下载恢复、删除命令三条） |
 | **P5** ✅ v5.6.4 | T6、T7 | `data_plane.h`（§8/§9/§10 全量编解码、`DecideBlockRequest`、`ValidatePieceRequest`、`CheckBlockResponse`、删除命令 `DecideDelete`/`DeleteSucceeded`/`ValidateDeleteResponse`）、`downloader.h`（`BlockReassembler` 乱序重组/重复幂等/缺片补请/越界拒绝/SHA-256 校验、`NodeHealthTracker` 硬/软错误熔断、确定性 ±20% 指数退避、EMA RTT、整数评分）｜单测 38 项 | P4 | 已达成（判定层）：§17.6 的 1–10、13、15 条（错误 file_id/block/hash/过期 ticket 拒绝、不存在与越界 piece 拒绝、全局 piece ID 解析、乱序重组、重复不破坏数据、缺失补请、越界写入被阻止、长度错误拒绝、同内容不同 block 不被错误接受）；§17.5 第 11–13 条与删除命令两条专项（`Succeeded`↔`Result` 映射 0/1/2/3→1、4/5/6/7→0）；端到端乱序+丢包+重复三轮收敛后 block hash 与整文件 SHA-256 一致。**未达成（随 P6）**：绑定 loop 与 QUIC/加密 KCP 的数据面服务端与连接池、piece 读取背压/限速/连接管理、断点 bitmap 与原子落盘（`fsync`/rename）、§17.6 第 14/16 条（换节点重试、断开连接，需真实对端）、§17.7 的 TSan 与慢网 RSS 实测 |
 | **P6** | T8、T9、T10、T11 | 安全加固（mTLS、nonce 防重放、删除命令幂等）、指标与告警、fuzz/ASan/TSan、灰度与索引重建脚本 | P5 | 任务书 §18 十二条全绿；伪造 ticket/上报/删除命令全部拒绝 |
@@ -279,7 +279,7 @@ v3.62 在此基础上补齐**轻量、无依赖的指标聚合框架**：`Metric
 
 1. `BLOCK_SIZE = 67108864`、`PIECE_SIZE = 8192`、`PIECES_PER_BLOCK = 8192`，**无协商字段、无配置覆盖**；要改只能开 `v2`。
 2. 所有 offset/length 计算先提升到 `uint64` 再乘，禁止 32 位乘法；`block_id`/`piece_id` 均为 `uint32`，`block_count`/`piece_count` 超界即拒绝建索引（v1 上限约 32 TiB）。
-3. Redis 只出现 `SHA256(file_id)` 的 **32 字节原始二进制**，key 不加 hash tag（同文件多 block 允许分散 slot）；值与 key 中不得出现 `file_id`、完整 URL、query、fragment。
+3. Redis key 一律可见 ASCII（rev60 修订，见 §9）：`file_index:v1:<file_id_sha256_hex>.<block_id>` / `file_meta:v1:<file_id_sha256_hex>`，不加 hash tag（同文件多 block 允许分散 slot）；**value 与 TLV 载荷中仍是 `SHA256(file_id)` 的 32 字节原始二进制**；key 与 value 中均不得出现 `file_id`、完整 URL、query、fragment。
 4. 只有 `confirmed` 且存在 `ready` 副本的 block 可调度；`degraded` 可返回但降权。
 5. 表决胜出需**严格多数**（票数 > 总票数一半），且至少 3 个独立节点；平票/不足 → `disputed`，不调度。
 6. `BlockHash` 必须对**落盘原始字节**计算，不能对 HTTP 压缩数据、chunked 编码或协议封装计算。
@@ -291,7 +291,7 @@ v3.62 在此基础上补齐**轻量、无依赖的指标聚合框架**：`Metric
 
 1. **全局 piece_id 与现有块内 `Index` 混用**是最容易埋错的一处：一旦某条链路按块内序号发包、另一条按全局序号写盘，症状是「偶发 hash 失败、重下就好」，最难归因。布局模块必须是唯一换算入口，并有交叉用例。
 2. **`piece::Cache` 的派生键**必须在 `block::Store` 侧保留完整 `BlockKey` 才能检出碰撞；否则两个不同块（不同 `file_digest` 或不同 `block_id`）可能命中同一缓存槽。
-3. **Redis key 用二进制**意味着不能靠 `KEYS *` 肉眼排查，运维工具必须自带 digest 解析，否则排障成本会转嫁到线上。
+3. **Redis key 已改为可见 ASCII**（rev60，见 §9）：`KEYS *` 直接可读，但 `ParseBlockKey` 仍必须当作不可信输入做正则校验（大写 hex、前导零 `block_id`、多点、空格换行一律拒绝）；**value 仍是任意字节**，二进制安全能力不能随 key 一起删。
 4. **多数表决的正确性上限**就是「源站正确」，v1 无法自证；对外表述不能说「内容绝对正确」，只能说「多节点一致且可审计」。
 5. **PostgreSQL 缺席时的内存 catalog** 会丢掉 source URL 与投票历史，只能重新接入；该模式必须显式配置开启，不能是默认值。
 
@@ -334,3 +334,35 @@ v3.62 在此基础上补齐**轻量、无依赖的指标聚合框架**：`Metric
 - P2（T1）：§17.1 用例 14 改为「http/https 同 host+path 生成相同 digest」，并新增「file_id 不含 scheme 前缀」断言。
 - P4（T4/T5）：增加 `DeployType`/`SourceNodeList`/`Succeeded`/`DeployErrorCode` 的编解码与语义校验，以及 §17.5 的 6 条命令字段用例。
 - P5（T6/T7）：增加删除命令的 `SourceUrl` 复核与 `Succeeded`/`Result` 映射单测。
+
+---
+
+## 9. 任务书内容更新（2026-12-26，revision 28 → 60）与新增批次 P7
+
+线上版本已到 revision 60（源 docx `YSQVd0wK2onZrExaKUdcj6MQnNd`）。从 rev28 到 rev60 之间有两次实质变更（一次 key 格式重定、一次全局命名回流），其余为 markdown 排版丢失造成的噪声。
+
+### 9.1 变更清单
+
+| # | 变更 | 影响章节 | 对已交付代码的影响 |
+| --- | --- | --- | --- |
+| 1 | **Redis key 改为可见 ASCII**：块 key `file_index:v1:<file_id_sha256_hex>.<block_id>`（64 位小写 hex + `.` + 无前导零十进制），文件 meta key `file_meta:v1:<file_id_sha256_hex>`；去掉 `uvpp:` 前缀；撤销「客户端必须支持二进制 key、不得转 hex」的旧规；value 仍是二进制 TLV，`file_id_sha256` 在 TLV 与内存里仍是 32 字节原始值，只在拼 key 时转 hex（转换点唯一） | §2、§4.1、§4.2、§4.6、§16.2 | **P3 需改**：`redis_index.h` 的 `kBlockKeyPrefix = "uvpp:file-index:v1:"` / `kFileMetaKeyPrefix = "uvpp:file-meta:v1:"` 与 `BlockKey()`/`FileMetaKey()` 仍按「32 字节原始摘要 + 冒号」拼 key；`test_redis_index.cc` 仍测二进制 key 与「digest 含 `0x00`/`:`/`{`/`}` 往返」 |
+| 2 | **全局命名回流**：`file_digest` → `file_id_sha256`（32 字节二进制），`file_id_sha256_hex` 为它的 64 位小写 hex；`block_hash` → `block_sha256`；TLV 标签文字 `0x0002 FileDigest` → `FileIdSha256`、`0x0005 BlockHash` → `BlockSha256`（tag 号、长度、value 编码全不变，wire 字节零变化）；指标名 `block_hash_verify_total` → `block_sha256_verify_total`、`block_hash_mismatch_total` → `block_sha256_mismatch_total`；§14.1 取消从未存在的 `file_digest.h`，统一写 `file_id.h`；§5 PostgreSQL 列名改为 `file_id_sha256 BYTEA`、`block_sha256 BYTEA` | §0、§1、§2.2、§4、§5、§6.4、§7、§8.1、§9.3、§10、§13、§14.1、§17.6、T3/T4/T9、§18、§19 | **P2–P5 需改**：`FileDigest()` 自由函数（`file_id.h/.cc`）、`BlockEntry::file_digest` / `block_hash` 等结构体字段、`PgSchemaSql()` 列名与所有单测仍在用旧名（仓库实测：`FileDigest|file_digest` 约 267 处、`BlockHash|block_hash` 约 93 处，分布在 `pcdn/resource/` 6 个实现与 7 个测试文件） |
+
+**不变的部分**：信封 `Magic 0x5550`、`Status 0–18`、`BLOCK_SIZE/PIECE_SIZE/PIECES_PER_BLOCK`、`file_id = host/path`（无 scheme）、`DeployType`/`SourceNodeList`/`Succeeded`/`DeployErrorCode`、删除命令 `SourceUrl` 与 `Succeeded`/`Result` 映射、`uint32` 边界、`MGET` 禁用与不加 hash tag、归档在 §7.4 的其余不可协商项——全部继续有效。
+
+### 9.2 新增批次：P7 规格回流对齐（命名 + Redis key）
+
+放在 P6 之前（P7 改的是已交付层，越早做越好，避免 P6 与 PG6 在旧名上继续堆代码；P6 的未开工项直接按 rev60 的名字与 key 口径写）。
+
+| 批次 | 覆盖 | 交付物 | 依赖 | 完成判据 |
+| --- | --- | --- | --- | --- |
+| **P7** | rev60 变更 #1、#2 | ① `pcdn/resource/` 全量改名：`FileDigest` → `FileIdSha256`；结构体字段 `file_digest` → `file_id_sha256`、`block_hash` → `block_sha256`；`PgSchemaSql()` 与 SQL 列改名（`file_id_sha256 BYTEA` / `block_sha256 BYTEA`，外键与索引同步）；指标名改 `block_sha256_*`；TLV 字段标签注释改 `FileIdSha256`/`BlockSha256`（字节与 tag 不变）② `redis_index.{h,cc}` 换新 key：`kBlockKeyPrefix = "file_index:v1:"`、`kFileMetaKeyPrefix = "file_meta:v1:"`；`BlockKey()` 拼 64 位小写 hex + `.` + `block_id`，`FileMetaKey()` 拼 hex；TLV value 保持 32 字节原始摘要 ③ 测试同步：`test_redis_index.cc` 的 key 断言改可见 ASCII；安全用例改为「合法 key 往返 + 大写 hex / 前导零 `block_id` / 多一个点号 / 含空格或换行拒绝」，另保留「value 含 `0x00` 与 `\r\n` 往返」的二进制安全用例；其余 7 个资源面测试文件随改名逐处对齐 | P1–P5（已完成） | `grep -rnE "FileDigest|file_digest|block_hash|BlockHash" include src tests` 零命中（`CHANGELOG.md` 与历史文档除外）；`grep -rn "uvpp:file-" include src tests` 零命中；ON+TLS 与 OFF 双构型全量单测 0 失败；`check_layers.py` 0 new violation；wire 字节往返测试不变且全绿（证明改名没动协议）；PostgreSQL 侧 `docs/sql/0001_pcdn_catalog.sql`（PG6 交付）使用新列名 |
+
+版本建议：P7 改了公共头里的函数名与结构体字段名（源码不兼容），并换了 Redis key 文本格式（已有缓存需清空重建；v1 未上线，无需迁移脚本），与 `PLAN-NODE-BLOCK-CACHE` 的存储布局破坏性变更合并发布 **v5.7.0**；不要塞进 5.6.x 补丁。
+
+### 9.3 裁决与风险
+
+1. **wire 标签只是文字改名**：`0x0002`/`0x0005` 的 tag 号、长度、value 编码不变，对端已按旧标签名抓包/看日志的，只看字段值不变；代码注释与日志文字同步改新名，不新增兼容别名。
+2. **Redis key 从二进制换 hex 是破坏性的**：上线前已写入的旧 key 不会被新代码读到。v1 未上线，处理方式是与节点块缓存一样「清空索引重建」；如已有共享 Redis，用 `SCAN MATCH uvpp:file-*` 清理，不做双读兼容。
+3. **不要顺手把 value 也改成 ASCII**：`file_id_sha256` 在 TLV 与 `BlockEntry` 里必须仍是 32 字节原始值（§4.6、§2），只在拼 key 的一处转 hex；若把结构体字段也换成 hex 字符串，所有摘要比较与 `RedisIndex` 一致性校验都会失效。
+4. **与 `PLAN-NODE-BLOCK-CACHE` 的三方对齐**：节点块缓存 §9、本任务书 §4、Redis 任务书 §16.2 已经在线上对齐为同一套 key；三份中任何一份再改 key 都必须在同一次提交里改另外两份，否则执行方会照旧文档写出混合格式。

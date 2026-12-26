@@ -1,6 +1,6 @@
 # uvpp PostgreSQL 客户端（libpq 异步封装）落地计划
 
-来源：《uvpp PostgreSQL 客户端（libpq 异步封装）实现方案与任务书》v1.0（<https://feishu.doubao.com/docx/EFVLd9puxopprVxBNiycn3tTnEb>，抓取时 revision 6）。
+来源：《uvpp PostgreSQL 客户端（libpq 异步封装）实现方案与任务书》v1.0（<https://feishu.doubao.com/docx/EFVLd9puxopprVxBNiycn3tTnEb>，抓取时 revision 6；2026-12-26 复查为 revision 8，变更见 §8）。
 定位：PCDN 权威目录（`pcdn::resource::PgCatalog`，P3 已交付）**真正连库**的那一层，也是后续运维/账本类持久化的统一入口；与《Redis 客户端》共享同一套骨架约定（`-DUVPP_*=ON` 可选插件、`Result` 错误码、独占连接 + 池、超时即废弃、`T` 编号任务粒度）。
 本文只记录：归属裁决、与仓库现状的差异、批次排期、不可协商项、风险与验收口径；协议细节、接口签名、用例编号一律以任务书为准，不在此复述。
 
@@ -108,3 +108,19 @@
 | 缺陷逃生 | `numeric`/`money` 走 `kRaw` 且有计数；`int8` 溢出走 `kRaw`；越界 `At()` 返回 Null 且 `pg.result.oob_access` 递增 |
 | 契约 | `PgCatalog` 在假端口与 `PgPoolPort` 上跑同一套契约测试；`docs/sql/0001_pcdn_catalog.sql` 与 `PgSchemaSql()` 逐字节一致 |
 | 评审项 | 无 `strlen(PQgetvalue)`；无 `DISCARD ALL`；无 loop 线程内 `PQcancel`；无重试循环；`Lease` 归还必检 `PQtransactionStatus`；libpq 头只出现在 `src/store/postgres/` 与 `pcdn/resource/pg_port.cc` |
+
+---
+
+## 8. 任务书内容更新（2026-12-26，revision 6 → 8）
+
+线上版本已到 revision 8（源 docx `EFVLd9puxopprVxBNiycn3tTnEb`）。实质变更只有命名回流，无接口、无流程、无验收项改动：
+
+| # | 变更 | 影响章节 |
+| --- | --- | --- |
+| 1 | `file_digest BYTEA` → `file_id_sha256 BYTEA`（§1.3 需求表、§17.2 语句形态、§17.3 明确不用的写法）；§1.2 分工表同步改称 | §1.2、§1.3、§17.2、§17.3 |
+
+影响与落点：
+
+- 客户端协议与实现（PG1–PG6）不受影响：`Connection`/`Pool`/`Value` 只处理文本参数与结果，参数名与列名由调用方 SQL 决定。
+- 数据库列名随之改为 `file_id_sha256` / `block_sha256`（与 PCDN v1 rev60 §5 的 `CREATE TABLE` 一致）；仓库已交付的 `PgSchemaSql()` 与 `pcdn/resource/catalog.h` 仍用 `file_digest` / `block_hash`，由 `PLAN-PCDN` §9 的 **P7（命名与 Redis key 回流对齐）** 统一改掉。PG6 导出 `docs/sql/0001_pcdn_catalog.sql` 必须在 P7 之后或同步进行，不得把旧列名固化进交付文件。
+- 任务书头部基线仍写 v5.6.1、「P3 未开始」，与本仓库实况（v5.6.7，P3–P5 已交付）的差异已在 §2-#1 裁决，按原裁决执行，不因 rev8 改变。

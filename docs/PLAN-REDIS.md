@@ -1,6 +1,6 @@
 # uvpp Redis 客户端（RESP2）落地计划
 
-来源：《uvpp Redis 客户端（RESP2）实现方案与任务书》v1.0（<https://feishu.doubao.com/docx/CkcNdqU8wozA19xrhsacJMcQn9f>，抓取时 revision 5）。
+来源：《uvpp Redis 客户端（RESP2）实现方案与任务书》v1.0（<https://feishu.doubao.com/docx/CkcNdqU8wozA19xrhsacJMcQn9f>，抓取时 revision 5；2026-12-26 复查为 revision 17，变更见 §8）。
 定位：PCDN 资源索引仓库（`PLAN-PCDN` P3）与信令服务层（`PLAN-SIGNALING` v2 的 `RoutingStore` / 账本 / 容量租约）**共同**的存储底座。
 本文只记录：归属裁决、与仓库现状的差异、批次排期、不可协商项、风险与验收口径；协议细节、接口签名、用例编号一律以任务书为准，不在此复述。
 
@@ -56,7 +56,7 @@
 
 与主线的次序：R1/R2 只依赖 core，可与 PCDN 其他批次并行。**PCDN P4/P5 已交付（v5.6.3 / v5.6.4），但索引服务真正接 Redis 连接的那一步仍卡在 R3–R5**：P3 的 `RedisIndex` 只依赖最窄的 `pcdn::resource::RedisCommandPort`（进 pipeline 字节、出应答字节），`RedisCommandPort` 的 RESP2 客户端实现就是 R3–R5；在此之前索引服务只能用进程内假端口（`tests/unit/pcdn/fake_redis_port.h`）验证。信令 v2 的 `RoutingStore` 复用 R5 之后的 `Client`，不另写。
 
-状态（2026-12-26）：**R1、R2 已交付（v5.6.5），R3 已交付（v5.6.6），R4 已交付（v5.6.7）**，R5–R6 未开始；任务书复查仍为 revision 5，与本文写入时一致。
+状态（2026-12-26）：**R1、R2 已交付（v5.6.5），R3 已交付（v5.6.6），R4 已交付（v5.6.7）**，R5–R6 未开始；任务书复查已更新到 **revision 17**（见 §8）。R1–R4 的协议、连接与 Pipeline 实现不依赖 key 文本格式，不受 rev17 影响；受影响的只有 R6 的 `KeyBuilder`/`ParseBlockKey`/`SCAN` 验收口径与风险条目的表述。
 
 R1/R2 落地记录：`include/uvpp/store.h` 空壳伞头 + `cmake/modules/store.cmake` + `check_layers.py` 新增 `store` 模块（`pcdn → store` 入依赖集）+ `UVPP_REDIS` option + `UVPP_HAS_REDIS`；协议层 `redis_resp.h`/`redis_error.h` 为 header-only（R1 不需要任何 `.cc`，`UVPP_STORE_REDIS_SOURCES` 暂空，R3 起填）；R2 交付 `Command`/`Reply`/`Limits`/`Reader`/`Classify`，单测 23 项（§18.1 6 条 + §18.2 10 条 + §18.3 4 条 + 3 条裁决项）。裁决：`Command::Encode` 返回 `int`（`UV_EINVAL`）；`Classify` header-only；`HasPending()` 指「帧结束后未消费的字节」。**未达成（随 R3）**：Connection / Pool / Subscriber / Client 与 §18.4–§18.8 真 Redis 项。
 
@@ -107,7 +107,7 @@ Redis SCAN（R6）、§18.8 真 Redis 项（待环境）、DirectDialer 的 TLS 
 2. **超时、取消、协议错、EOF 一律 `Poison()` + `Close()`**：这四种状态下「缓冲里还有半条 reply」无法排除，绝不复用。唯一允许保留连接的是完整的 `kError` 帧。
 3. **`MOVED`/`ASK` 按条重放**：`ASKING` 必须与重放命令紧邻（中间不得插任何命令），**禁止整批重发**（会把已成功的写命令再执行一次）。
 4. **只实现 RESP2，不发 `HELLO`**：`HELLO 3` 会切到 RESP3 让 v1 解析失败，`HELLO 2` 在 Redis 5 上是未知命令。
-5. **二进制安全**：长度一律按字节（`string_view::size()`），禁 `strlen`/`strchr`/`printf("%s")`；`$0` 与 `$-1` 严格区分；请求里不出现 nil。
+5. **二进制安全**：长度一律按字节（`string_view::size()`），禁 `strlen`/`strchr`/`printf("%s")`；`$0` 与 `$-1` 严格区分；请求里不出现 nil。rev17 起 **key 是可见 ASCII**（所以 key 本身没有 `0x00`/`\r` 截断问题），但 **value、参数与 `SCAN` 游标/返回的 key 字节仍是任意字节**，按长度读取的协议能力一条不能少（见 §8）。
 6. **上限先判后分配**：`max_bulk_bytes`/`max_array_items`/`max_line_bytes`/`max_depth`/`max_reply_bytes` 全部先判断再分配，禁止按声明长度直接 `resize`。
 7. **一个 `Connection` 独占且 loop-affine**：同刻只允许一批命令在途，第二个调用 `UV_EBUSY`；并发由池提供。
 8. **订阅复用同一 `Reader`**：RESP2 订阅帧是普通数组，不写第二套解析器；订阅态连接只允许 `SUBSCRIBE`/`UNSUBSCRIBE`/`PING`/`Next`。
@@ -124,7 +124,7 @@ Redis SCAN（R6）、§18.8 真 Redis 项（待环境）、DirectDialer 的 TLS 
 2. **真 Redis 缺席**：本环境无 `redis-server`/`redis-cli`，任务书 §18.8 的集成与 QPS 基线无法执行。替换口径：`MockStream`（连接层）+ `MemoryRedis`（语义层）+ 直接喂字节（协议层）；真机项一律标「待环境」，不计入已验收。
 3. **`MGET` 在多 slot 必 `CROSSSLOT`**（§2-3）：症状是「换个集群就报错」，单机开发期完全看不到。
 4. **超时后复用连接**：半条 reply 留在缓冲，后续必然错位，症状是「偶发 `UV_EPROTO`，重连就好」，最难归因。
-5. **二进制 key 的三个边界**（digest 全 `0x00`、含 `:`、含 `\r`）：任何一处用了 `std::string(const char*)` 就截断；PCDN 的 `SCAN` 解析工具同受影响。
+5. **把 value 当 ASCII 处理**（rev17 修订）：key 已是可见 ASCII hex，不再有 `0x00`/`\r` 截断风险；但 value（TLV、32 字节 `file_id_sha256`）与参数仍是任意字节，任何 `std::string(const char*)` 或 `printf("%s")` 都会在第一个 `\0` 截断。`ParseBlockKey` 反过来要不信任输入：大写 hex、前导零 `block_id`、多一个点号、含空格或换行一律拒绝。
 6. **slot 表与池的生命周期**：端点失效时要同时 `Invalidate` 槽位与 `Pool::Clear()`，只做一半会长期连错节点。
 7. **Docker/CI 里没有 Redis 也会让「50 条用例」达标却漏掉真实协议差异**（例如 `SCAN` 游标是 bulk 字节、不能转 int）：§18.8 第 4 条必须在有 Redis 的环境补做。
 
@@ -146,3 +146,19 @@ RESP3（`>` push / `|` attribute / `%` map / `~` set / `,` double / `#` bool / `
 | 真 Redis | §18.8 全部条目：**有环境才算通过**；本环境只能给「端口注入 + 假实现」的替代验证，报告里必须写清替代方式 |
 | 代码评审项 | 无整批重发路径；PCDN 代码不出现 `MGET`；`ASKING` 紧邻重放命令；`Timeout` RAII |
 
+---
+
+## 8. 任务书内容更新（2026-12-26，revision 5 → 17）
+
+任务书线上版本已到 revision 17（源 docx `CkcNdqU8wozA19xrhsacJMcQn9f`），本文写作时基于 revision 5。语义 diff 后只有两类实质变更，其余为 markdown 排版/编号噪声：
+
+| # | 变更 | 影响章节 | 落点 |
+| --- | --- | --- | --- |
+| 1 | 命名回流：`file_digest` → `file_id_sha256`（32 字节原始值）；值仍是任意字节 | §3.1 依赖概念、§6 解码器、§22 风险 6、§16.2 | 仅文字与测试注释；R1–R4 代码里的 `Digest`/`file_digest` 形参名不涉及线格式。与 `PLAN-PCDN` §9 的全局改名一起由 P7 处理 |
+| 2 | §16.2 KeyBuilder 从「二进制安全」改为「可见 ASCII」：`file_index:v1:` + `file_id_sha256_hex` + `.` + 无前导零 `block_id` 十进制；`file_meta:v1:` + `file_id_sha256_hex`；去掉 `uvpp:` 前缀 | §16.2、§18.8、§22-6、T9 验收 | **仅 R6**：`KeyBuilder`/`ParseBlockKey` 按新公式实现；`ParseBlockKey(std::string_view, file_id_sha256*, uint32_t*)` 把 hex 解回 32 字节；单测改为合法 key 往返 + 大写 hex/前导零/多点/空格换行拒绝；`SCAN` 验收改为 10 万可见 ASCII key 全部可解析 |
+
+对已交付批次与不可协商项的处置：
+
+- R1–R4 不改代码：RESP 解析、连接握手、Pipeline 重定向都按长度处理字节，不关心 key 内容；现有 1171 项单测（ON+TLS）与 1130 项（OFF）继续有效。
+- 不可协商项 #5 与风险 #5 已按 rev17 改成「key 可见 ASCII、value/参数仍二进制安全」；协议层能力（二进制 bulk、按长度读取、`0x00`/`\r\n`）不因 key 变 ASCII 而删减。
+- R6 的交付判据同步改为上述新口径；P3 的 `RedisIndex` 旧二进制 key 与常量 `uvpp:file-index:v1:` / `uvpp:file-meta:v1:` 在 `PLAN-PCDN` 新增的 P7 批次里改成新 key 与命名，不在本模块内顺手改（`RedisIndex` 属于 `pcdn/resource`）。
