@@ -1,0 +1,102 @@
+# uvpp Redis 客户端（RESP2）落地计划
+
+来源：《uvpp Redis 客户端（RESP2）实现方案与任务书》v1.0（<https://feishu.doubao.com/docx/CkcNdqU8wozA19xrhsacJMcQn9f>，抓取时 revision 5）。
+定位：PCDN 资源索引仓库（`PLAN-PCDN` P3）与信令服务层（`PLAN-SIGNALING` v2 的 `RoutingStore` / 账本 / 容量租约）**共同**的存储底座。
+本文只记录：归属裁决、与仓库现状的差异、批次排期、不可协商项、风险与验收口径；协议细节、接口签名、用例编号一律以任务书为准，不在此复述。
+
+---
+
+## 1. 归属与边界（已裁决）
+
+| 项 | 结论 |
+| --- | --- |
+| 位置 | `include/uvpp/store/redis/`（7 个头）+ `src/store/redis/`（4 个实现）+ `tests/unit/store/`（6 个测试） |
+| 构建 | `option(UVPP_REDIS ... OFF)`，`target_compile_definitions(... UVPP_HAS_REDIS=1)`；**默认不编译** |
+| 依赖 | 零新增第三方。TLS 复用既有 `UVPP_TLS`/`TlsStream`，`UVPP_REDIS=OFF` 时产物中不得出现任何 `uvpp::store::redis` 符号（`nm` 断言） |
+| 不放进 | `core`（不是基础类型）、`pcdn::`（不是 PCDN 领域模型）、`core/store.h`（`MetadataStore` 的 Memory/SQLite 是另一件事） |
+
+两份既有 PLAN 的冲突与本次裁决：
+
+| 文档 | 原文 | 处理 |
+| --- | --- | --- |
+| `PLAN-PCDN` §7.1 | Redis 客户端是独立组件，不进 `pcdn::` | 采用；本次补上落点（`store/redis` + `PLAN-REDIS`） |
+| `PLAN-SIGNALING` §12 | 库内不做 MySQL / Redis 客户端 | **已改**为「库内不做业务存储客户端；通用 Redis 客户端以可选插件形式提供，见 `PLAN-REDIS`」 |
+
+自研而非封装 hiredis / redis-plus-plus / Boost.Redis：这些库自带 socket 与事件循环，封装后立刻失去 `Stream`、`TlsStream`、`CancelToken`、`Timer` 四样 uvpp 已有能力，剩下的恰好是最小的那块——协议解析。
+
+---
+
+## 2. 与当前仓库的差异与裁决
+
+| # | 项 | 现状 | 裁决 |
+| --- | --- | --- | --- |
+| 1 | `Deadline` 类型 | `core/cancel.h:142` 的注释示例写着 `Deadline deadline(loop, 500ms)`，**该类型在仓库里不存在**（只有 `core/cache.h` 内部同名函数） | 本模块自带 `redis_timeout.h`（派生 `CancelSource` + RAII 持有 `Timer`），不新增 core 类型；顺手修掉那条注释（R1 内） |
+| 2 | 线格式 | `uvpp::util::codec` 提供 `u16_be`/`i64_le`/LEB128 varint/长度前缀分帧 | **不复用**。RESP 长度是十进制 ASCII，`$10` 是 10 字节不是 0x10；独立十进制解析（`to_chars`/手写，禁 locale） |
+| 3 | 批量读 | 任务书 §16.3 要求「`MGET` 在多 slot 必 `CROSSSLOT`，批量读降级为 pipeline 的逐条 `GET`」 | 与已交付的 P3 实现一致（`RedisIndex::Run()` 就是按 slot 分组 + 逐 key `GET`）。**这是既有先例，新代码照此写**，评审项：PCDN 侧不出现 `MGET` |
+| 4 | 执行抽象 | P3 已定义 `pcdn::resource::RedisCommandPort`（字节级：进整条 pipeline 字节、出原始应答字节）；任务书 §16.1 提出 `RedisExecutor`（`span<const redis::Command>`） | **两者共存、各管一层**：`RedisCommandPort` 保留为最窄端口（测试替身、运维脚本、P3 业务代码都挂它，避免 encode→decode 往返）；`RedisExecutor` 作为 `Connection`/`Lease` 上的薄适配在 R6 提供。P3 业务代码**不**直接依赖 `Connection` |
+| 5 | 存储模块 | 已有 `store::MetadataStore`（Memory 默认 + 可选 SQLite） | Redis 不并入 `store.h`，独立子命名空间 `store::redis`；两者都是「可选插件」，处理方式一致 |
+| 6 | 单测形态 | `MockStream` 支持 loop 传 null 即全同步 | 协议层单测**不起 loop**（对齐任务书 §19-3）；连接/池/订阅用 `LoopThread` |
+| 7 | 定时器旧坑 | `CHANGELOG` 4.x 记录过 `RunAfter` 丢 handle 导致定时器被静默取消 | `Timeout` 必须 RAII 持有 `Timer` 并在协程返回前 `Stop()`；这条写进实现注释 |
+| 8 | 本机 Redis | `/usr/bin` 下**无** `redis-server` / `redis-cli`（P3 期间已实测） | 协议层、连接层、pipeline、池、订阅全部用 `MockStream` + `MemoryRedis` + 注入端口验证；任务书 §18.8「真 Redis 集成 / QPS 基线」标为**待环境**，不得写成已通过 |
+
+---
+
+## 3. 批次划分（T0–T9 → R1–R6）
+
+| 批次 | 覆盖任务 | 交付物 | 依赖 | 完成判据 |
+| --- | --- | --- | --- | --- |
+| **R1** | T0 | 目录树、`UVPP_REDIS` option、`UVPP_HAS_REDIS`、空实现、测试登记、`cancel.h` 注释修订 | 无 | ON/OFF 双构型构建通过；OFF 时 `nm` 无 `store::redis` 符号；层检查 0 new violation |
+| **R2** | T1、T2、T3 | `redis_resp.h`（`Command` 编码 + `Reader` 状态机 + `Limits`）、`redis_error.h`（`Classify`）、单测 §18.1/§18.2/§18.3 | R1 | 逐字节比对；每条合法帧的**每个截断前缀**返回 0；五类上限各有拒绝用例；`MOVED`/`ASK` 解析出 slot 与端点；ASan 干净 |
+| **R3** | T4、T6 | `redis_connection.{h,cc}`、`redis_timeout.h`、握手（AUTH/SELECT/CLIENT SETNAME）、TLS 接线、单测 §18.4 | R2 | 独占 `UV_EBUSY`、`SetReadChunk(1)` 分片重组、四类失败一律 Poison + Close；不发 `HELLO`；`UVPP_TLS=OFF` 时建连返回 `UV_ENOTSUP` |
+| **R4** | T5 | `Pipeline`、`CommandOutcome`/`BatchResult`、`SlotCache`、单测 §18.5 | R3（只需接口签名，可与 R3 并行起草） | 按条重放、`ASKING` 与重放命令逐字节相邻、`CROSSSLOT` 不重试、`outcomes` 与输入严格同序；**不存在整批重发路径**（评审项） |
+| **R5** | T7、T8 | `redis_pool.{h,cc}`、`redis_subscriber.{h,cc}`、单测 §18.6/§18.7 | R4 + R3 | 上限/等待/超时/取消/丢弃/`Clear` 全覆盖；订阅态拒 `Execute`；`Reattach` 按内部订阅表重订阅 |
+| **R6** | T9 | `redis_client.h` 门面、`RedisExecutor` 适配、`MemoryRedis`、PCDN `KeyBuilder` 对接、`metrics::MetricSink` 指标、集成与压测 §18.8/§18.9，并**补做 P3 的真 Redis `SCAN` 验收项** | R5 | digest 三种边界（全 `0x00`、含 `:`、含 `\r`）key 往返；`SCAN` 10 万二进制 key 全部可解析；层检查通过；真 Redis 项按 §2-8 标注环境条件 |
+
+与主线的次序：R1/R2 只依赖 core，可与 PCDN 其他批次并行；**P4 之后的索引服务才需要真实 Redis 连接**，因此 R3–R5 排在 PCDN P4 之前完成即可；信令 v2 的 `RoutingStore` 复用 R5 之后的 `Client`，不另写。
+
+---
+
+## 4. 不可协商项（写死在实现里）
+
+1. **两层错误不混**：传输/协议失败走 `Result::error() < 0`；Redis 的 `-ERR` 一类是**值**（`Reply::Type::kError`）。调用方先看 `Result` 再看 `reply.IsError()`。
+2. **超时、取消、协议错、EOF 一律 `Poison()` + `Close()`**：这四种状态下「缓冲里还有半条 reply」无法排除，绝不复用。唯一允许保留连接的是完整的 `kError` 帧。
+3. **`MOVED`/`ASK` 按条重放**：`ASKING` 必须与重放命令紧邻（中间不得插任何命令），**禁止整批重发**（会把已成功的写命令再执行一次）。
+4. **只实现 RESP2，不发 `HELLO`**：`HELLO 3` 会切到 RESP3 让 v1 解析失败，`HELLO 2` 在 Redis 5 上是未知命令。
+5. **二进制安全**：长度一律按字节（`string_view::size()`），禁 `strlen`/`strchr`/`printf("%s")`；`$0` 与 `$-1` 严格区分；请求里不出现 nil。
+6. **上限先判后分配**：`max_bulk_bytes`/`max_array_items`/`max_line_bytes`/`max_depth`/`max_reply_bytes` 全部先判断再分配，禁止按声明长度直接 `resize`。
+7. **一个 `Connection` 独占且 loop-affine**：同刻只允许一批命令在途，第二个调用 `UV_EBUSY`；并发由池提供。
+8. **订阅复用同一 `Reader`**：RESP2 订阅帧是普通数组，不写第二套解析器；订阅态连接只允许 `SUBSCRIBE`/`UNSUBSCRIBE`/`PING`/`Next`。
+9. **`UVPP_REDIS=OFF` 零符号零依赖**；`UVPP_TLS=OFF` 而配置 `tls.enabled=true` 时建连即 `UV_ENOTSUP`，**不得静默降级明文**。
+10. **池不跨 loop、`healthy()` 同时校验「握手完成」与「stream 仍 open」**；只判 open 会在 TLS 未握手时放行。
+11. **PCDN 侧不使用 `MGET`**、key 不加 hash tag（与 `PLAN-PCDN` §7.4-3、§7.4-9 同一条约束的两面）。
+12. **`TRYAGAIN`/`CLUSTERDOWN` 不在客户端内重试**：客户端内无界重试会把抖动放大成风暴，重试策略归调用方。
+
+---
+
+## 5. 风险（含本仓库实证）
+
+1. **GCC 11.4 协程缺陷会直接命中本模块的写法**：`co_await f(T{a, b})` 中聚合体临时量的析构被执行两遍（P3 期间用十行纯 `<coroutine>` 代码复现，GCC 12+/Clang 不复现，ASan 报 double-free，见 `CHANGELOG` 5.6.2）。本模块高频出现 `co_await conn->Execute(Command::Of({"GET", key}))` 这类写法，**实现时必须先验证 `Command::Of(...)` 的返回值临时是否安全**；不安全就一律落成具名局部量。这是 R2/R3 的准入检查项，不是可选项。
+2. **真 Redis 缺席**：本环境无 `redis-server`/`redis-cli`，任务书 §18.8 的集成与 QPS 基线无法执行。替换口径：`MockStream`（连接层）+ `MemoryRedis`（语义层）+ 直接喂字节（协议层）；真机项一律标「待环境」，不计入已验收。
+3. **`MGET` 在多 slot 必 `CROSSSLOT`**（§2-3）：症状是「换个集群就报错」，单机开发期完全看不到。
+4. **超时后复用连接**：半条 reply 留在缓冲，后续必然错位，症状是「偶发 `UV_EPROTO`，重连就好」，最难归因。
+5. **二进制 key 的三个边界**（digest 全 `0x00`、含 `:`、含 `\r`）：任何一处用了 `std::string(const char*)` 就截断；PCDN 的 `SCAN` 解析工具同受影响。
+6. **slot 表与池的生命周期**：端点失效时要同时 `Invalidate` 槽位与 `Pool::Clear()`，只做一半会长期连错节点。
+7. **Docker/CI 里没有 Redis 也会让「50 条用例」达标却漏掉真实协议差异**（例如 `SCAN` 游标是 bulk 字节、不能转 int）：§18.8 第 4 条必须在有 Redis 的环境补做。
+
+---
+
+## 6. 不做（与任务书 §2.2 一致）
+
+RESP3（`>` push / `|` attribute / `%` map / `~` set / `,` double / `#` bool / `_` null）、`CLUSTER SLOTS`/`CLUSTER SHARDS` 拓扑管理、`MULTI/EXEC`、`EVAL`、阻塞命令（`BLPOP`/`BRPOP`/`WAIT`）、`CLIENT TRACKING` 客户端缓存、哨兵/主从发现、后台 ping 保活线程、客户端内自动重连循环与无界重试。
+
+---
+
+## 7. 验收口径
+
+| 项 | 口径 |
+| --- | --- |
+| 双构型 | `UVPP_REDIS=OFF/ON` 均从零构建通过；OFF 时 `nm` 无 `uvpp::store::redis` 符号 |
+| 单测 | 新增 ≥ 50 条，覆盖 §18.1–§18.7；协议层单测不创建 `Loop` |
+| 卫生 | ASan + UBSan 跑 §18.2/§18.4/§18.5；`scripts/ci/check_layers.py` 0 new violation |
+| 真 Redis | §18.8 全部条目：**有环境才算通过**；本环境只能给「端口注入 + 假实现」的替代验证，报告里必须写清替代方式 |
+| 代码评审项 | 无整批重发路径；PCDN 代码不出现 `MGET`；`ASKING` 紧邻重放命令；`Timeout` RAII |

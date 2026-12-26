@@ -427,7 +427,7 @@ ICE restart（重建 Agent 即可）、DTLS-SRTP（§18）。
 
 | 能力 | 为什么不做 |
 | --- | --- |
-| MySQL / Redis / Kafka 客户端 | 存储与消息中间件的适配器是部署选择，库内钉死一个驱动等于把版本冲突塞给使用者。四个接口 + 内存实现足够表达契约 |
+| 业务存储客户端（MySQL / PostgreSQL / Kafka） | 存储与消息中间件的适配器是部署选择，库内钉死一个驱动等于把版本冲突塞给使用者。四个接口 + 内存实现足够表达契约。**例外**：通用 Redis（RESP2）客户端以「默认不编译的可选插件」形式提供（`include/uvpp/store/redis/`，`UVPP_REDIS=ON`），因为它要同时服务 PCDN 索引仓库与本文 §6 的 `RoutingStore`，见 `docs/PLAN-REDIS.md` |
 | TURN 服务端 | §18 已列：端口池、配额、permission 绑定是独立服务 |
 | SDP / trickle-ICE 解析 | §18 已列；`negotiate` 里的 `sdp` 是不透明字节 |
 | 媒体编码 / RTP / SFU | 需求 §11 已明确排除 |
