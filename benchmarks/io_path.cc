@@ -750,6 +750,10 @@ int RunClient(Loop* loop, const Options& options, Endpoint target) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  // A benchmark client must survive a peer that closes early: writing to a socket
+  // the server already shut down raises SIGPIPE, and the default handler kills
+  // the process, which silently truncates the run (and hides the error count).
+  ::signal(SIGPIPE, SIG_IGN);
   const Options options = ParseOptions(argc, argv);
   g_body.assign(options.body, 'x');
 
