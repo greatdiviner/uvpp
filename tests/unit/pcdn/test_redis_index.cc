@@ -91,10 +91,10 @@ ReplicaInfo MakeReplica(std::string node, ReplicaState state = ReplicaState::kRe
 
 BlockEntry MakeBlock(const Digest& digest, std::uint32_t block_id, std::uint64_t total_size) {
   BlockEntry entry;
-  entry.file_digest = digest;
+  entry.file_id_sha256 = digest;
   entry.block_id = block_id;
   entry.total_size = total_size;
-  entry.block_hash = MakeDigest(static_cast<std::uint8_t>(block_id + 1));
+  entry.block_sha256 = MakeDigest(static_cast<std::uint8_t>(block_id + 1));
   entry.status = BlockStatus::kConfirmed;
   entry.created_at = 1'700'000'000;
   entry.updated_at = 1'700'000'010;
@@ -158,56 +158,125 @@ UVPP_TEST(redis_index, cluster_slot_honours_hash_tag) {
   CHECK_EQ(ClusterSlot("foo{bar"), static_cast<std::uint16_t>(Crc16Xmodem("foo{bar") % 16384));
 }
 
-UVPP_TEST(redis_index, cluster_slot_handles_braces_inside_binary_digest) {
-  // 二进制 digest 里天然可能出现 '{' 与 '}'：服务端会按 hash tag 截断，
-  // 客户端必须算出同一个 slot，否则极少数文件在 cluster 下会无限 MOVED。
+UVPP_TEST(redis_index, block_key_is_visible_ascii_prefix_hex_dot_decimal) {
   Digest digest{};
-  digest[3] = '{';
-  digest[9] = '}';
-  const std::string key = BlockKey(digest, 5);
-  // digest[3]='{' 与 digest[9]='}' 落在 key 偏移 19+3 与 19+9：中间 5 字节。
-  const std::string_view inner(key.data() + kBlockKeyPrefix.size() + 4, 5);
-  CHECK_EQ(ClusterSlot(key), static_cast<std::uint16_t>(Crc16Xmodem(inner) % 16384));
-}
-
-UVPP_TEST(redis_index, block_key_is_prefix_plus_raw_digest_plus_decimal_id) {
-  const Digest digest = MakeDigest(0x11);
-  const std::string key = BlockKey(digest, 7);
-  CHECK_EQ(key.size(), kBlockKeyPrefix.size() + digest.size() + 1 + 1);
-  CHECK_EQ(key.substr(0, kBlockKeyPrefix.size()), std::string(kBlockKeyPrefix));
-  CHECK_EQ(std::memcmp(key.data() + kBlockKeyPrefix.size(), digest.data(), digest.size()), 0);
-  CHECK_EQ(key.back(), '7');
+  for (std::size_t i = 0; i < digest.size(); ++i) {
+    digest[i] = static_cast<std::uint8_t>(i);  // 0x00 0x01 … 0x1f
+  }
+  const std::string hex = FormatDigestHex(digest);
+  const std::string key = BlockKey(digest, 524287);
+  CHECK_EQ(key.size(), kBlockKeyPrefix.size() + 64 + 1 + 6);
+  CHECK_EQ(key, std::string("file_index:v1:") + hex + ".524287");
+  // 可见 ASCII：无 NUL、无 CR/LF、无花括号。
+  CHECK_TRUE(key.find('\0') == std::string::npos);
+  CHECK_TRUE(key.find('\r') == std::string::npos);
+  CHECK_TRUE(key.find('\n') == std::string::npos);
+  CHECK_TRUE(key.find('{') == std::string::npos && key.find('}') == std::string::npos);
+  for (const char c : key) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    CHECK_TRUE(u >= 0x20 && u <= 0x7e);
+  }
 
   auto parsed = ParseBlockKey(key);
   CHECK_TRUE(parsed.has_value());
-  CHECK_EQ(parsed->block_id, std::uint32_t{7});
-  CHECK_EQ(std::memcmp(parsed->file_digest.data(), digest.data(), digest.size()), 0);
+  if (!parsed) return;
+  CHECK_EQ(parsed->block_id, std::uint32_t{524287});
+  CHECK_EQ(std::memcmp(parsed->file_id_sha256.data(), digest.data(), digest.size()), 0);
+  // 摘要含 0x00 / ':' / '\r' 的二进制值经 hex 后无损往返，但 key 本身仍是纯 ASCII。
+  Digest tricky = MakeDigest(0x00);
+  tricky[5] = ':';
+  tricky[6] = '\r';
+  tricky[7] = '\n';
+  tricky[8] = '{';
+  tricky[9] = '}';
+  auto tricky_parsed = ParseBlockKey(BlockKey(tricky, 0));
+  CHECK_TRUE(tricky_parsed.has_value());
+  if (tricky_parsed) {
+    CHECK_EQ(std::memcmp(tricky_parsed->file_id_sha256.data(), tricky.data(), 32), 0);
+  }
 }
 
 UVPP_TEST(redis_index, block_key_rejects_non_canonical_forms) {
   const Digest digest = MakeDigest(0x22);
+  const std::string hex = FormatDigestHex(digest);
   const std::string base = BlockKey(digest, 0);
+  CHECK_EQ(base, std::string("file_index:v1:") + hex + ".0");
   CHECK_TRUE(ParseBlockKey(base).has_value());
-  // 前导零：生产端不会产生，只可能来自人工写入 → 拒绝，避免同一块出现两种 key。
-  CHECK_EQ(ParseBlockKey(base + "1").error(), UV_EINVAL);
-  CHECK_EQ(ParseBlockKey(std::string(kBlockKeyPrefix) + "short").error(), UV_EINVAL);
-  CHECK_EQ(ParseBlockKey("uvpp:file-index:v2:" + std::string(32, 'a') + ":0").error(), UV_EINVAL);
-  CHECK_EQ(ParseBlockKey(BlockKey(digest, 0) + "x").error(), UV_EINVAL);
-  // uint32 溢出：10 位以内但值超界。
-  CHECK_EQ(ParseBlockKey(BlockKey(digest, 0).substr(0, kBlockKeyPrefix.size() + 32) + ":4294967296")
-               .error(),
-           UV_EINVAL);
+
+  // 前导零 block_id。
+  CHECK_EQ(ParseBlockKey(std::string("file_index:v1:") + hex + ".01").error(), UV_EINVAL);
+  // 大写 hex（整段与单个字符）。
+  std::string upper = hex;
+  for (char& c : upper) {
+    if (c >= 'a' && c <= 'f') c = static_cast<char>(c - 'a' + 'A');
+  }
+  CHECK_EQ(ParseBlockKey(std::string("file_index:v1:") + upper + ".0").error(), UV_EINVAL);
+  std::string one_upper = hex;
+  one_upper[10] = 'A';
+  CHECK_EQ(ParseBlockKey(std::string("file_index:v1:") + one_upper + ".0").error(), UV_EINVAL);
+  // hex 长度不对 / 含非 hex 字符。
+  CHECK_EQ(ParseBlockKey(std::string("file_index:v1:") + hex.substr(0, 63) + ".0").error(), UV_EINVAL);
+  CHECK_EQ(ParseBlockKey(std::string("file_index:v1:") + hex + "0.0").error(), UV_EINVAL);
+  CHECK_EQ(ParseBlockKey(std::string("file_index:v1:") + hex.substr(0, 63) + "g.0").error(), UV_EINVAL);
+  // 多一个点号 / 冒号分隔 / 尾随垃圾。
+  CHECK_EQ(ParseBlockKey(std::string("file_index:v1:") + hex + ".0.1").error(), UV_EINVAL);
+  CHECK_EQ(ParseBlockKey(std::string("file_index:v1:") + hex + ":0").error(), UV_EINVAL);
+  CHECK_EQ(ParseBlockKey(base + "x").error(), UV_EINVAL);
+  // 含空格或换行。
+  CHECK_EQ(ParseBlockKey(" " + base).error(), UV_EINVAL);
+  CHECK_EQ(ParseBlockKey(base + " ").error(), UV_EINVAL);
+  CHECK_EQ(ParseBlockKey(std::string("file_index:v1:") + hex + ".0\n").error(), UV_EINVAL);
+  // 版本不对 / 缺前缀 / 旧格式（32 字节原始摘要 + 冒号）。
+  CHECK_EQ(ParseBlockKey(std::string("file_index:v2:") + hex + ".0").error(), UV_EINVAL);
+  CHECK_EQ(ParseBlockKey(std::string("uvpp:file-index:v1:") + hex + ".0").error(), UV_EINVAL);
+  CHECK_EQ(ParseBlockKey(std::string(kBlockKeyPrefix) + std::string(32, 'a')).error(), UV_EINVAL);
+  // 十进制越界：10 位以内但值超 uint32。
+  CHECK_EQ(ParseBlockKey(std::string("file_index:v1:") + hex + ".4294967296").error(), UV_EINVAL);
+  CHECK_EQ(ParseBlockKey(std::string("file_index:v1:") + hex + ".99999999999").error(), UV_EINVAL);
 }
 
 UVPP_TEST(redis_index, file_meta_key_roundtrip_and_rejects_block_key) {
-  const Digest digest = MakeDigest(0x33);
+  Digest digest = MakeDigest(0x33);
+  digest[0] = 0x00;
+  digest[1] = 0xAB;
+  const std::string hex = FormatDigestHex(digest);
   const std::string key = FileMetaKey(digest);
-  CHECK_EQ(key.size(), kFileMetaKeyPrefix.size() + digest.size());
+  CHECK_EQ(key, std::string("file_meta:v1:") + hex);
+  CHECK_EQ(key.size(), kFileMetaKeyPrefix.size() + 64);
   auto parsed = ParseFileMetaKey(key);
   CHECK_TRUE(parsed.has_value());
   CHECK_EQ(std::memcmp(parsed->data(), digest.data(), digest.size()), 0);
   CHECK_EQ(ParseFileMetaKey(BlockKey(digest, 0)).error(), UV_EINVAL);
   CHECK_EQ(ParseFileMetaKey(std::string(kFileMetaKeyPrefix)).error(), UV_EINVAL);
+  // 大写 hex、多一个点号或尾随字符、旧前缀全部拒绝。
+  std::string upper = hex;
+  upper[0] = 'A';
+  CHECK_EQ(ParseFileMetaKey(std::string("file_meta:v1:") + upper).error(), UV_EINVAL);
+  CHECK_EQ(ParseFileMetaKey(key + ".0").error(), UV_EINVAL);
+  CHECK_EQ(ParseFileMetaKey(key + "\n").error(), UV_EINVAL);
+  CHECK_EQ(ParseFileMetaKey(std::string("uvpp:file-meta:v1:") + hex).error(), UV_EINVAL);
+}
+
+UVPP_TEST(redis_index, value_stays_binary_safe_under_visible_ascii_keys) {
+  // rev17：key 是可见 ASCII，但 value 与 RESP 参数仍是任意字节：
+  // 摘要全 0x00、含 CRLF，编解码后逐字节一致。
+  Digest zero{};
+  BlockEntry entry = MakeBlock(zero, 0, uvpp::pcdn::resource::kBlockSize);
+  entry.block_sha256 = MakeDigest(0x00);
+  entry.block_sha256[10] = '\r';
+  entry.block_sha256[11] = '\n';
+  entry.block_sha256[12] = '$';
+  auto encoded = EncodeBlockEntry(entry);
+  CHECK_TRUE(encoded.has_value());
+  auto decoded = DecodeBlockEntry(*encoded);
+  CHECK_TRUE(decoded.has_value());
+  if (decoded) {
+    CHECK_EQ(std::memcmp(decoded->file_id_sha256.data(), zero.data(), 32), 0);
+    CHECK_EQ(std::memcmp(decoded->block_sha256.data(), entry.block_sha256.data(), 32), 0);
+    CHECK_EQ(decoded->file_id_sha256[0], 0x00);
+    CHECK_EQ(decoded->block_sha256[10], '\r');
+    CHECK_EQ(decoded->block_sha256[11], '\n');
+  }
 }
 
 UVPP_TEST(redis_index, format_digest_hex_is_64_lowercase_chars) {
@@ -288,7 +357,7 @@ UVPP_TEST(redis_index, block_entry_roundtrip) {
   CHECK_EQ(decoded->block_id, std::uint32_t{3});
   CHECK_EQ(decoded->total_size, entry.total_size);
   CHECK_EQ(static_cast<int>(decoded->status), static_cast<int>(BlockStatus::kConfirmed));
-  CHECK_EQ(std::memcmp(decoded->block_hash.data(), entry.block_hash.data(), 32), 0);
+  CHECK_EQ(std::memcmp(decoded->block_sha256.data(), entry.block_sha256.data(), 32), 0);
   CHECK_EQ(decoded->replica_count, std::uint32_t{1});
   CHECK_EQ(decoded->replicas.size(), std::size_t{1});
   CHECK_TRUE(decoded->content_root_hash.has_value());
@@ -328,7 +397,7 @@ UVPP_TEST(redis_index, block_entry_decode_rejects_corruption) {
     writer.digest(0x0002, std::span<const std::uint8_t>(digest.data(), 32));
     writer.u32(0x0003, 1);
     writer.u64(0x0004, good.total_size);
-    writer.digest(0x0005, std::span<const std::uint8_t>(good.block_hash.data(), 32));
+    writer.digest(0x0005, std::span<const std::uint8_t>(good.block_sha256.data(), 32));
     writer.u8(0x0006, 2);
     writer.u32(0x0009, 0);
     CHECK_EQ(DecodeBlockEntry(writer.take()).error(), UV_ENOTSUP);
@@ -340,7 +409,7 @@ UVPP_TEST(redis_index, block_entry_decode_rejects_corruption) {
     writer.digest(0x0002, std::span<const std::uint8_t>(digest.data(), 32));
     writer.u32(0x0003, 1);
     writer.u64(0x0004, good.total_size);
-    writer.digest(0x0005, std::span<const std::uint8_t>(good.block_hash.data(), 32));
+    writer.digest(0x0005, std::span<const std::uint8_t>(good.block_sha256.data(), 32));
     writer.u8(0x0006, 2);
     writer.u32(0x0009, 1);  // 声明 1 个副本，但一个都没写
     CHECK_EQ(DecodeBlockEntry(writer.take()).error(), UV_EPROTO);
@@ -352,7 +421,7 @@ UVPP_TEST(redis_index, block_entry_decode_rejects_corruption) {
     writer.digest(0x0002, std::span<const std::uint8_t>(digest.data(), 32));
     writer.u32(0x0003, 1);
     writer.u64(0x0004, good.total_size);
-    writer.digest(0x0005, std::span<const std::uint8_t>(good.block_hash.data(), 32));
+    writer.digest(0x0005, std::span<const std::uint8_t>(good.block_sha256.data(), 32));
     writer.u8(0x0006, 9);
     writer.u32(0x0009, 0);
     CHECK_EQ(DecodeBlockEntry(writer.take()).error(), UV_EPROTO);
@@ -365,7 +434,7 @@ UVPP_TEST(redis_index, block_entry_decode_rejects_corruption) {
     writer.u32(0x0003, 1);
     writer.u32(0x0003, 2);
     writer.u64(0x0004, good.total_size);
-    writer.digest(0x0005, std::span<const std::uint8_t>(good.block_hash.data(), 32));
+    writer.digest(0x0005, std::span<const std::uint8_t>(good.block_sha256.data(), 32));
     writer.u8(0x0006, 2);
     writer.u32(0x0009, 0);
     CHECK_EQ(DecodeBlockEntry(writer.take()).error(), UV_EPROTO);
@@ -377,7 +446,7 @@ UVPP_TEST(redis_index, block_entry_decode_rejects_corruption) {
     writer.digest(0x0002, std::span<const std::uint8_t>(digest.data(), 32));
     writer.u32(0x0003, 99);
     writer.u64(0x0004, uvpp::pcdn::resource::kBlockSize);
-    writer.digest(0x0005, std::span<const std::uint8_t>(good.block_hash.data(), 32));
+    writer.digest(0x0005, std::span<const std::uint8_t>(good.block_sha256.data(), 32));
     writer.u8(0x0006, 2);
     writer.u32(0x0009, 0);
     CHECK_EQ(DecodeBlockEntry(writer.take()).error(), UV_EPROTO);
@@ -401,7 +470,7 @@ UVPP_TEST(redis_index, block_entry_decode_skips_unknown_tags) {
 UVPP_TEST(redis_index, file_meta_roundtrip_and_constant_checks) {
   const Digest digest = MakeDigest(0xAA);
   FileMeta meta;
-  meta.file_digest = digest;
+  meta.file_id_sha256 = digest;
   meta.total_size = 3 * uvpp::pcdn::resource::kBlockSize + 123;
   meta.block_count = 4;
   meta.status = FileStatus::kReady;
@@ -556,7 +625,7 @@ UVPP_TEST(redis_index, put_get_block_roundtrip_with_ttl_policy) {
     }
     if (*got) {
       ctx.hit = true;
-      ctx.hash = (**got).block_hash;
+      ctx.hash = (**got).block_sha256;
     }
   });
   CHECK_TRUE(ran);
@@ -886,7 +955,7 @@ UVPP_TEST(redis_index, delete_block_file_meta_and_full_file) {
   } ctx{&index, &redis, digest, total, &error, &meta_after};
   CHECK_TRUE(RunOnLoop(thread, [&]() -> Task<void> {
     FileMeta meta;
-    meta.file_digest = ctx.digest;
+    meta.file_id_sha256 = ctx.digest;
     meta.total_size = ctx.total;
     meta.block_count = 3;
     meta.status = FileStatus::kReady;
@@ -937,7 +1006,7 @@ UVPP_TEST(redis_index, file_meta_corruption_is_ignored) {
   const Digest digest = MakeDigest(0x0B);
   // 值里的 digest 与 key 不一致：写串了行，读到比读不到更危险。
   FileMeta other;
-  other.file_digest = MakeDigest(0x0C);
+  other.file_id_sha256 = MakeDigest(0x0C);
   other.total_size = uvpp::pcdn::resource::kBlockSize;
   other.block_count = 1;
   other.status = FileStatus::kReady;

@@ -199,7 +199,7 @@ UVPP_TEST(resource_query, node_entry_roundtrip_and_unknown_tag_skipped) {
 UVPP_TEST(resource_query, block_location_roundtrip_and_status_validation) {
   BlockLocation location;
   location.block_id = 7;
-  location.block_hash = MakeDigest(0x20);
+  location.block_sha256 = MakeDigest(0x20);
   location.status = BlockStatus::kConfirmed;
   location.block_length = 64ull << 20;
   location.block_ticket_ref = "ref-1";
@@ -295,7 +295,7 @@ UVPP_TEST(resource_query, request_rejects_duplicate_key_tag) {
 
 UVPP_TEST(resource_query, response_roundtrip_with_paging_fields) {
   NodeListResponse response;
-  response.file_digest = MakeDigest(0x44);
+  response.file_id_sha256 = MakeDigest(0x44);
   response.total_size = 100ull << 20;
   response.block_size = 64ull << 20;
   response.piece_size = 8192;
@@ -309,7 +309,7 @@ UVPP_TEST(resource_query, response_roundtrip_with_paging_fields) {
   for (std::uint32_t id = 0; id < 2; ++id) {
     BlockLocation location;
     location.block_id = id;
-    location.block_hash = MakeDigest(static_cast<std::uint8_t>(0x60 + id));
+    location.block_sha256 = MakeDigest(static_cast<std::uint8_t>(0x60 + id));
     location.status = BlockStatus::kConfirmed;
     response.blocks.push_back(location);
   }
@@ -323,7 +323,7 @@ UVPP_TEST(resource_query, response_roundtrip_with_paging_fields) {
   CHECK_EQ(decoded->ticket_expire_at, std::uint64_t{1'700'000'600});
   CHECK_EQ(decoded->next_cursor, response.next_cursor);
   CHECK_EQ(static_cast<int>(*decoded->has_more), 1);
-  CHECK_TRUE(decoded->file_digest == response.file_digest);
+  CHECK_TRUE(decoded->file_id_sha256 == response.file_id_sha256);
 
   // has_more = 1 但没有游标：自相矛盾，写侧必须拒绝。
   NodeListResponse broken = response;
@@ -455,10 +455,10 @@ UVPP_TEST(resource_query, miss_action_follows_index_catalog_deploy_404_order) {
 
 BlockEntry MakeBlockEntry(BlockStatus status, std::uint32_t block_id = 3) {
   BlockEntry entry;
-  entry.file_digest = MakeDigest(0x11);
+  entry.file_id_sha256 = MakeDigest(0x11);
   entry.block_id = block_id;
   entry.total_size = 100ull << 20;
-  entry.block_hash = MakeDigest(0x22);
+  entry.block_sha256 = MakeDigest(0x22);
   entry.status = status;
   entry.confirmed_at = 1'700'000'000;
   return entry;
@@ -588,7 +588,7 @@ UVPP_TEST(resource_query, selection_without_ready_replica_is_not_schedulable) {
 
 TicketGrant MakeGrant() {
   TicketGrant grant;
-  grant.file_digest = MakeDigest(0x77);
+  grant.file_id_sha256 = MakeDigest(0x77);
   grant.block_first = 10;
   grant.block_count = 5;
   grant.client_id = "client-1";
@@ -608,7 +608,7 @@ UVPP_TEST(resource_query, ticket_issue_and_verify_roundtrip) {
   CHECK_EQ(issued->expires_at, std::int64_t{1'700'000'600});
 
   TicketCheck check;
-  check.file_digest = grant.file_digest;
+  check.file_id_sha256 = grant.file_id_sha256;
   check.check_block = true;
   check.block_id = 12;
   check.client_id = "client-1";
@@ -631,7 +631,7 @@ UVPP_TEST(resource_query, ticket_rejects_tampered_payload) {
   std::string tampered = issued->ticket;
   tampered[tampered.size() / 3] = static_cast<char>(tampered[tampered.size() / 3] ^ 0x01);
   TicketCheck check;
-  check.file_digest = MakeGrant().file_digest;
+  check.file_id_sha256 = MakeGrant().file_id_sha256;
   CHECK_EQ(VerifyTicket(tampered, signer, 1'700'000'100, check).error(), UV_EACCES);
 
   // 换密钥签的票同样无效。
@@ -644,7 +644,7 @@ UVPP_TEST(resource_query, ticket_rejects_expired_and_future_tickets) {
   auto issued = IssueTicket(MakeGrant(), signer, 1'700'000'001);
   CHECK_TRUE(issued.has_value());
   TicketCheck check;
-  check.file_digest = MakeGrant().file_digest;
+  check.file_id_sha256 = MakeGrant().file_id_sha256;
 
   // 正好到期：`expires_at <= now` 即失效，不留半秒的边界。
   CHECK_EQ(VerifyTicket(issued->ticket, signer, 1'700'000'600, check).error(), UV_EACCES);
@@ -663,17 +663,17 @@ UVPP_TEST(resource_query, ticket_rejects_wrong_resource_and_out_of_range_block) 
   CHECK_TRUE(issued.has_value());
 
   TicketCheck wrong_file;
-  wrong_file.file_digest = MakeDigest(0x99);
+  wrong_file.file_id_sha256 = MakeDigest(0x99);
   CHECK_EQ(VerifyTicket(issued->ticket, signer, 1'700'000'100, wrong_file).error(), UV_EACCES);
 
   TicketCheck boundary_ok;
-  boundary_ok.file_digest = MakeGrant().file_digest;
+  boundary_ok.file_id_sha256 = MakeGrant().file_id_sha256;
   boundary_ok.check_block = true;
   boundary_ok.block_id = 14;  // 10..14 是合法范围
   CHECK_TRUE(VerifyTicket(issued->ticket, signer, 1'700'000'100, boundary_ok).has_value());
 
   TicketCheck over;
-  over.file_digest = MakeGrant().file_digest;
+  over.file_id_sha256 = MakeGrant().file_id_sha256;
   over.check_block = true;
   over.block_id = 15;  // 越界
   CHECK_EQ(VerifyTicket(issued->ticket, signer, 1'700'000'100, over).error(), UV_EACCES);
@@ -691,7 +691,7 @@ UVPP_TEST(resource_query, ticket_rejects_wrong_client_node_and_perms) {
   CHECK_TRUE(issued.has_value());
 
   TicketCheck ok;
-  ok.file_digest = grant.file_digest;
+  ok.file_id_sha256 = grant.file_id_sha256;
   ok.client_id = "client-1";
   ok.node_id = "node-b";
   CHECK_TRUE(VerifyTicket(issued->ticket, signer, 1'700'000'100, ok).has_value());
@@ -706,7 +706,7 @@ UVPP_TEST(resource_query, ticket_rejects_wrong_client_node_and_perms) {
   CHECK_EQ(VerifyTicket(issued->ticket, signer, 1'700'000'100, wrong_node).error(), UV_EACCES);
 
   TicketCheck only_block_perm;
-  only_block_perm.file_digest = grant.file_digest;
+  only_block_perm.file_id_sha256 = grant.file_id_sha256;
   only_block_perm.required_perms = kPermReadPiece;
   CHECK_TRUE(VerifyTicket(issued->ticket, signer, 1'700'000'100, only_block_perm).has_value());
 
@@ -730,7 +730,7 @@ UVPP_TEST(resource_query, ticket_explicit_block_list_and_all_blocks) {
   CHECK_TRUE(issued.has_value());
 
   TicketCheck check;
-  check.file_digest = listed.file_digest;
+  check.file_id_sha256 = listed.file_id_sha256;
   check.check_block = true;
   for (std::uint32_t id : {3u, 9u, 27u}) {
     check.block_id = id;
@@ -788,7 +788,7 @@ UVPP_TEST(resource_query, ticket_rejects_structurally_broken_container) {
 UVPP_TEST(resource_query, ticket_issue_rejects_zero_digest) {
   FakeSigner signer("key-1");
   TicketGrant grant = MakeGrant();
-  grant.file_digest = Digest{};
+  grant.file_id_sha256 = Digest{};
   CHECK_EQ(IssueTicket(grant, signer, 1'700'000'001).error(), UV_EINVAL);
 }
 

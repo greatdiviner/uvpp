@@ -81,12 +81,12 @@ UVPP_API bool IsValidDeployErrorCode(std::uint16_t raw) noexcept;
 struct UVPP_API SourceNode {
   std::string node_id;      ///< `0x0001` bytes
   std::string endpoint;     ///< `0x0002` bytes
-  Digest block_hash{};      ///< `0x0003`，源节点自称的 hash（不可信，仅用于排查）
+  Digest block_sha256{};      ///< `0x0003`，源节点自称的 hash（不可信，仅用于排查）
 };
 
 struct UVPP_API DeployBlockRequest {
   std::string source_url;              ///< `0x0001`，DeployType=0 必填
-  Digest file_digest{};                ///< `0x0002`
+  Digest file_id_sha256{};                ///< `0x0002`
   std::uint32_t block_id = 0;          ///< `0x0003`
   std::uint64_t total_size = 0;        ///< `0x0004`
   std::uint64_t block_size = kBlockSize;   ///< `0x0005`
@@ -115,10 +115,10 @@ UVPP_API Result<DeployPlan> ValidateDeployRequest(const DeployBlockRequest& requ
 inline constexpr std::size_t kMaxSourceNodes = 64;
 
 struct UVPP_API DeployBlockResponse {
-  Digest file_digest{};                ///< `0x0001`
+  Digest file_id_sha256{};                ///< `0x0001`
   std::uint32_t block_id = 0;          ///< `0x0002`
   std::uint64_t total_size = 0;        ///< `0x0003`
-  Digest block_hash{};                 ///< `0x0004`，节点自算的 hash
+  Digest block_sha256{};                 ///< `0x0004`，节点自算的 hash
   std::uint64_t actual_block_length = 0;  ///< `0x0005`
   std::string node_id;                 ///< `0x0006` bytes
   std::string deploy_task_id;          ///< `0x0007` bytes
@@ -147,7 +147,7 @@ UVPP_API Result<DeployBlockResponse> DecodeDeployBlockResponse(std::span<const s
 
 struct UVPP_API Vote {
   std::string node_id;
-  Digest block_hash{};
+  Digest block_sha256{};
 };
 
 enum class TallyOutcome : std::uint8_t {

@@ -38,7 +38,7 @@ constexpr std::uint16_t kBlockVersion = 0x0001;
 constexpr std::uint16_t kBlockDigest = 0x0002;
 constexpr std::uint16_t kBlockId = 0x0003;
 constexpr std::uint16_t kBlockTotalSize = 0x0004;
-constexpr std::uint16_t kBlockHash = 0x0005;
+constexpr std::uint16_t kBlockSha256 = 0x0005;
 constexpr std::uint16_t kBlockStatus = 0x0006;
 constexpr std::uint16_t kBlockCreatedAt = 0x0007;
 constexpr std::uint16_t kBlockUpdatedAt = 0x0008;
@@ -91,43 +91,74 @@ bool LayoutAccepts(std::uint64_t total_size, std::uint32_t block_id) {
 // 键空间
 // ---------------------------------------------------------------------------
 
-std::string BlockKey(const Digest& file_digest, std::uint32_t block_id) {
+namespace {
+
+bool IsLowerHex(char c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+bool DecodeLowerHex(std::string_view hex, Digest& out) {
+  if (hex.size() != kKeyHexDigestSize) {
+    return false;
+  }
+  auto nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;  // 大写 hex 与任何非 [0-9a-f] 一律拒绝
+  };
+  for (std::size_t i = 0; i < kDigestBytes; ++i) {
+    const int hi = nibble(hex[i * 2]);
+    const int lo = nibble(hex[i * 2 + 1]);
+    if (hi < 0 || lo < 0) {
+      return false;
+    }
+    out[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+}  // namespace
+
+std::string BlockKey(const Digest& file_id_sha256, std::uint32_t block_id) {
   std::string key;
-  key.reserve(kBlockKeyPrefix.size() + kDigestBytes + 1 + 10);
+  key.reserve(kBlockKeyPrefix.size() + kKeyHexDigestSize + 1 + 10);
   key.append(kBlockKeyPrefix);
-  key.append(reinterpret_cast<const char*>(file_digest.data()), file_digest.size());
-  key.push_back(':');
+  key.append(FormatDigestHex(file_id_sha256));
+  key.push_back('.');
   key.append(std::to_string(block_id));
   return key;
 }
 
-std::string FileMetaKey(const Digest& file_digest) {
+std::string FileMetaKey(const Digest& file_id_sha256) {
   std::string key;
-  key.reserve(kFileMetaKeyPrefix.size() + kDigestBytes);
+  key.reserve(kFileMetaKeyPrefix.size() + kKeyHexDigestSize);
   key.append(kFileMetaKeyPrefix);
-  key.append(reinterpret_cast<const char*>(file_digest.data()), file_digest.size());
+  key.append(FormatDigestHex(file_id_sha256));
   return key;
 }
 
 Result<BlockKeyParts> ParseBlockKey(std::string_view key) {
-  if (key.size() <= kBlockKeyPrefix.size() + kDigestBytes + 1) {
+  const std::size_t min_size = kBlockKeyPrefix.size() + kKeyHexDigestSize + 1 + 1;
+  if (key.size() < min_size) {
     return Error(UV_EINVAL);
   }
   if (key.substr(0, kBlockKeyPrefix.size()) != kBlockKeyPrefix) {
     return Error(UV_EINVAL);
   }
+  const auto hex_begin = kBlockKeyPrefix.size();
   BlockKeyParts parts;
-  const auto digest_begin = kBlockKeyPrefix.size();
-  std::memcpy(parts.file_digest.data(), key.data() + digest_begin, kDigestBytes);
-  const auto colon = digest_begin + kDigestBytes;
-  if (key[colon] != ':') {
+  if (!DecodeLowerHex(key.substr(hex_begin, kKeyHexDigestSize), parts.file_id_sha256)) {
     return Error(UV_EINVAL);
   }
-  const std::string_view digits = key.substr(colon + 1);
+  const auto dot = hex_begin + kKeyHexDigestSize;
+  if (key[dot] != '.') {
+    return Error(UV_EINVAL);
+  }
+  const std::string_view digits = key.substr(dot + 1);
   if (digits.empty() || digits.size() > 10) {
     return Error(UV_EINVAL);
   }
-  // 拒绝前导零与非十进制：这两种写法生产端不会产生，只可能来自人为写入或串包。
+  // 拒绝前导零与非十进制（多一个点号也在这里被拒）：这些写法生产端不会产生。
   if (digits.size() > 1 && digits.front() == '0') {
     return Error(UV_EINVAL);
   }
@@ -146,14 +177,16 @@ Result<BlockKeyParts> ParseBlockKey(std::string_view key) {
 }
 
 Result<Digest> ParseFileMetaKey(std::string_view key) {
-  if (key.size() != kFileMetaKeyPrefix.size() + kDigestBytes) {
+  if (key.size() != kFileMetaKeyPrefix.size() + kKeyHexDigestSize) {
     return Error(UV_EINVAL);
   }
   if (key.substr(0, kFileMetaKeyPrefix.size()) != kFileMetaKeyPrefix) {
     return Error(UV_EINVAL);
   }
   Digest digest{};
-  std::memcpy(digest.data(), key.data() + kFileMetaKeyPrefix.size(), kDigestBytes);
+  if (!DecodeLowerHex(key.substr(kFileMetaKeyPrefix.size()), digest)) {
+    return Error(UV_EINVAL);
+  }
   return Result<Digest>(digest);
 }
 
@@ -376,10 +409,10 @@ Result<std::vector<std::uint8_t>> EncodeBlockEntry(const BlockEntry& entry) {
   }
   TlvWriter writer;
   writer.u16(tag::kBlockVersion, entry.index_version);
-  writer.digest(tag::kBlockDigest, Bytes(entry.file_digest));
+  writer.digest(tag::kBlockDigest, Bytes(entry.file_id_sha256));
   writer.u32(tag::kBlockId, entry.block_id);
   writer.u64(tag::kBlockTotalSize, entry.total_size);
-  writer.digest(tag::kBlockHash, Bytes(entry.block_hash));
+  writer.digest(tag::kBlockSha256, Bytes(entry.block_sha256));
   writer.u8(tag::kBlockStatus, static_cast<std::uint8_t>(entry.status));
   if (entry.created_at) writer.u64(tag::kBlockCreatedAt, *entry.created_at);
   if (entry.updated_at) writer.u64(tag::kBlockUpdatedAt, *entry.updated_at);
@@ -441,7 +474,7 @@ Result<BlockEntry> DecodeBlockEntry(std::span<const std::uint8_t> body) {
       case tag::kBlockDigest:
       case tag::kBlockId:
       case tag::kBlockTotalSize:
-      case tag::kBlockHash:
+      case tag::kBlockSha256:
       case tag::kBlockStatus:
       case tag::kBlockReplicaCount: {
         auto first = reader.RequireFirst(field);
@@ -467,7 +500,7 @@ Result<BlockEntry> DecodeBlockEntry(std::span<const std::uint8_t> body) {
         auto v = reader.AsDigest();
         if (!v) return Error(v.error());
         if (!ToDigest(*v, &digest)) return Error(UV_EPROTO);
-        entry.file_digest = digest;
+        entry.file_id_sha256 = digest;
         has_digest = true;
         break;
       }
@@ -485,12 +518,12 @@ Result<BlockEntry> DecodeBlockEntry(std::span<const std::uint8_t> body) {
         has_total_size = true;
         break;
       }
-      case tag::kBlockHash: {
+      case tag::kBlockSha256: {
         Digest digest{};
         auto v = reader.AsDigest();
         if (!v) return Error(v.error());
         if (!ToDigest(*v, &digest)) return Error(UV_EPROTO);
-        entry.block_hash = digest;
+        entry.block_sha256 = digest;
         has_hash = true;
         break;
       }
@@ -587,7 +620,7 @@ Result<std::vector<std::uint8_t>> EncodeFileMeta(const FileMeta& meta) {
   }
   TlvWriter writer;
   writer.u16(tag::kMetaVersion, meta.index_version);
-  writer.digest(tag::kMetaDigest, Bytes(meta.file_digest));
+  writer.digest(tag::kMetaDigest, Bytes(meta.file_id_sha256));
   writer.u64(tag::kMetaTotalSize, meta.total_size);
   writer.u64(tag::kMetaBlockSize, meta.block_size);
   writer.u64(tag::kMetaPieceSize, meta.piece_size);
@@ -661,7 +694,7 @@ Result<FileMeta> DecodeFileMeta(std::span<const std::uint8_t> body) {
         auto v = reader.AsDigest();
         if (!v) return Error(v.error());
         if (!ToDigest(*v, &digest)) return Error(UV_EPROTO);
-        meta.file_digest = digest;
+        meta.file_id_sha256 = digest;
         has_digest = true;
         break;
       }
@@ -1105,7 +1138,7 @@ Task<Result<void>> RedisIndex::PutBlocks(std::span<const BlockEntry> entries) {
     if (!value) {
       co_return Error(value.error());
     }
-    const std::string key = BlockKey(entry.file_digest, entry.block_id);
+    const std::string key = BlockKey(entry.file_id_sha256, entry.block_id);
     const std::string ttl = std::to_string(TtlMillis(entry.status));
     const std::string_view payload(reinterpret_cast<const char*>(value->data()), value->size());
     std::string command;
@@ -1124,7 +1157,7 @@ namespace {
 /// 读侧统一处理：nil → miss；解码失败 / key-value 不一致 / 版本不符 → 损坏（当 miss）。
 enum class ReadOutcome { kHit, kMiss, kCorrupt };
 
-ReadOutcome DecodeBlockReply(const RedisReply& reply, const Digest& file_digest,
+ReadOutcome DecodeBlockReply(const RedisReply& reply, const Digest& file_id_sha256,
                              std::uint32_t block_id, BlockEntry* out) {
   if (reply.type == RedisReply::Type::kNil) {
     return ReadOutcome::kMiss;
@@ -1143,7 +1176,7 @@ ReadOutcome DecodeBlockReply(const RedisReply& reply, const Digest& file_digest,
   }
   bool digest_matches = true;
   for (std::size_t i = 0; i < kDigestBytes; ++i) {
-    if (decoded->file_digest[i] != file_digest[i]) {
+    if (decoded->file_id_sha256[i] != file_id_sha256[i]) {
       digest_matches = false;
       break;
     }
@@ -1157,17 +1190,17 @@ ReadOutcome DecodeBlockReply(const RedisReply& reply, const Digest& file_digest,
 
 }  // namespace
 
-Task<Result<std::optional<BlockEntry>>> RedisIndex::GetBlock(const Digest& file_digest,
+Task<Result<std::optional<BlockEntry>>> RedisIndex::GetBlock(const Digest& file_id_sha256,
                                                             std::uint32_t block_id) {
-  co_return co_await GetBlock(file_digest, block_id, FetchOptions{}, nullptr);
+  co_return co_await GetBlock(file_id_sha256, block_id, FetchOptions{}, nullptr);
 }
 
-Task<Result<std::optional<BlockEntry>>> RedisIndex::GetBlock(const Digest& file_digest,
+Task<Result<std::optional<BlockEntry>>> RedisIndex::GetBlock(const Digest& file_id_sha256,
                                                             std::uint32_t block_id,
                                                             FetchOptions fetch,
                                                             RedisRedirect* redirect) {
   const std::uint32_t id = block_id;
-  auto many = co_await GetBlocks(file_digest, std::span<const std::uint32_t>(&id, 1), fetch,
+  auto many = co_await GetBlocks(file_id_sha256, std::span<const std::uint32_t>(&id, 1), fetch,
                                  redirect);
   if (!many) {
     co_return Error(many.error());
@@ -1176,12 +1209,12 @@ Task<Result<std::optional<BlockEntry>>> RedisIndex::GetBlock(const Digest& file_
 }
 
 Task<Result<std::vector<std::optional<BlockEntry>>>> RedisIndex::GetBlocks(
-    const Digest& file_digest, std::span<const std::uint32_t> block_ids) {
-  co_return co_await GetBlocks(file_digest, block_ids, FetchOptions{}, nullptr);
+    const Digest& file_id_sha256, std::span<const std::uint32_t> block_ids) {
+  co_return co_await GetBlocks(file_id_sha256, block_ids, FetchOptions{}, nullptr);
 }
 
 Task<Result<std::vector<std::optional<BlockEntry>>>> RedisIndex::GetBlocks(
-    const Digest& file_digest, std::span<const std::uint32_t> block_ids, FetchOptions fetch,
+    const Digest& file_id_sha256, std::span<const std::uint32_t> block_ids, FetchOptions fetch,
     RedisRedirect* redirect) {
   std::vector<std::optional<BlockEntry>> out(block_ids.size());
   if (block_ids.empty()) {
@@ -1190,7 +1223,7 @@ Task<Result<std::vector<std::optional<BlockEntry>>>> RedisIndex::GetBlocks(
   std::vector<std::pair<std::uint16_t, std::string>> commands;
   commands.reserve(block_ids.size());
   for (const std::uint32_t id : block_ids) {
-    const std::string key = BlockKey(file_digest, id);
+    const std::string key = BlockKey(file_id_sha256, id);
     std::string command;
     if (fetch.asking) {
       // ASK 重定向要求同连接、且在命令**之前**发 ASKING，所以拼进同一条 pipeline。
@@ -1208,7 +1241,7 @@ Task<Result<std::vector<std::optional<BlockEntry>>>> RedisIndex::GetBlocks(
   }
   for (std::size_t i = 0; i < block_ids.size(); ++i) {
     BlockEntry entry;
-    const auto outcome = DecodeBlockReply((*replies)[i], file_digest, block_ids[i], &entry);
+    const auto outcome = DecodeBlockReply((*replies)[i], file_id_sha256, block_ids[i], &entry);
     switch (outcome) {
       case ReadOutcome::kHit:
         ++stats_.hits;
@@ -1230,7 +1263,7 @@ Task<Result<void>> RedisIndex::PutFileMeta(const FileMeta& meta) {
   if (!value) {
     co_return Error(value.error());
   }
-  const std::string key = FileMetaKey(meta.file_digest);
+  const std::string key = FileMetaKey(meta.file_id_sha256);
   const std::string ttl = std::to_string(TtlMillis(BlockStatus::kConfirmed));
   const std::string_view payload(reinterpret_cast<const char*>(value->data()), value->size());
   std::string command;
@@ -1244,13 +1277,13 @@ Task<Result<void>> RedisIndex::PutFileMeta(const FileMeta& meta) {
   co_return Result<void>{};
 }
 
-Task<Result<std::optional<FileMeta>>> RedisIndex::GetFileMeta(const Digest& file_digest) {
-  co_return co_await GetFileMeta(file_digest, nullptr);
+Task<Result<std::optional<FileMeta>>> RedisIndex::GetFileMeta(const Digest& file_id_sha256) {
+  co_return co_await GetFileMeta(file_id_sha256, nullptr);
 }
 
-Task<Result<std::optional<FileMeta>>> RedisIndex::GetFileMeta(const Digest& file_digest,
+Task<Result<std::optional<FileMeta>>> RedisIndex::GetFileMeta(const Digest& file_id_sha256,
                                                              RedisRedirect* redirect) {
-  const std::string key = FileMetaKey(file_digest);
+  const std::string key = FileMetaKey(file_id_sha256);
   std::string command;
   AppendCommand(command, std::vector<std::string_view>{"GET", key});
   std::vector<std::pair<std::uint16_t, std::string>> commands;
@@ -1279,7 +1312,7 @@ Task<Result<std::optional<FileMeta>>> RedisIndex::GetFileMeta(const Digest& file
   }
   bool digest_matches = true;
   for (std::size_t i = 0; i < kDigestBytes; ++i) {
-    if (decoded->file_digest[i] != file_digest[i]) {
+    if (decoded->file_id_sha256[i] != file_id_sha256[i]) {
       digest_matches = false;
       break;
     }
@@ -1292,17 +1325,17 @@ Task<Result<std::optional<FileMeta>>> RedisIndex::GetFileMeta(const Digest& file
   co_return Result<std::optional<FileMeta>>(std::move(*decoded));
 }
 
-Task<Result<void>> RedisIndex::DeleteBlock(const Digest& file_digest, std::uint32_t block_id) {
+Task<Result<void>> RedisIndex::DeleteBlock(const Digest& file_id_sha256, std::uint32_t block_id) {
   const std::uint32_t id = block_id;
-  co_return co_await DeleteBlocks(file_digest, std::span<const std::uint32_t>(&id, 1));
+  co_return co_await DeleteBlocks(file_id_sha256, std::span<const std::uint32_t>(&id, 1));
 }
 
-Task<Result<void>> RedisIndex::DeleteBlocks(const Digest& file_digest,
+Task<Result<void>> RedisIndex::DeleteBlocks(const Digest& file_id_sha256,
                                             std::span<const std::uint32_t> block_ids) {
   std::vector<std::pair<std::uint16_t, std::string>> commands;
   commands.reserve(block_ids.size());
   for (const std::uint32_t id : block_ids) {
-    const std::string key = BlockKey(file_digest, id);
+    const std::string key = BlockKey(file_id_sha256, id);
     std::string command;
     AppendCommand(command, std::vector<std::string_view>{"DEL", key});
     commands.emplace_back(ClusterSlot(key), std::move(command));
@@ -1314,19 +1347,19 @@ Task<Result<void>> RedisIndex::DeleteBlocks(const Digest& file_digest,
   co_return Result<void>{};
 }
 
-Task<Result<void>> RedisIndex::DeleteFile(const Digest& file_digest, std::uint64_t block_count) {
+Task<Result<void>> RedisIndex::DeleteFile(const Digest& file_id_sha256, std::uint64_t block_count) {
   if (block_count > std::numeric_limits<std::uint32_t>::max()) {
     // 索引里不可能有第 2^32 块：v1 在布局层就拒绝了，这里显式拒绝而不是截断。
     co_return Error(UV_EOVERFLOW);
   }
   std::vector<std::pair<std::uint16_t, std::string>> commands;
   commands.reserve(static_cast<std::size_t>(block_count) + 1);
-  const std::string meta_key = FileMetaKey(file_digest);
+  const std::string meta_key = FileMetaKey(file_id_sha256);
   std::string meta_command;
   AppendCommand(meta_command, std::vector<std::string_view>{"DEL", meta_key});
   commands.emplace_back(ClusterSlot(meta_key), std::move(meta_command));
   for (std::uint64_t id = 0; id < block_count; ++id) {
-    const std::string key = BlockKey(file_digest, static_cast<std::uint32_t>(id));
+    const std::string key = BlockKey(file_id_sha256, static_cast<std::uint32_t>(id));
     std::string command;
     AppendCommand(command, std::vector<std::string_view>{"DEL", key});
     commands.emplace_back(ClusterSlot(key), std::move(command));

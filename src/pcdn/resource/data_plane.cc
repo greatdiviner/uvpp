@@ -137,11 +137,11 @@ Result<PieceData> DecodePieceData(std::span<const std::uint8_t> body) {
 
 Result<std::vector<std::uint8_t>> EncodeBlockRequest(const BlockRequest& request) {
   if (request.file_id.empty()) return Error(UV_EINVAL);
-  if (IsZeroDigest(request.block_hash)) return Error(UV_EINVAL);
+  if (IsZeroDigest(request.block_sha256)) return Error(UV_EINVAL);
   TlvWriter writer(nullptr, ControlLimits());
   writer.str(0x0001, request.file_id)
       .u32(0x0002, request.block_id)
-      .digest(0x0003, request.block_hash)
+      .digest(0x0003, request.block_sha256)
       .u64(0x0004, request.request_id)
       .str(0x0005, request.ticket)
       .u8(0x0006, request.priority);
@@ -183,7 +183,7 @@ Result<BlockRequest> DecodeBlockRequest(std::span<const std::uint8_t> payload) {
         if (!dup) return Error(dup.error());
         auto value = reader.AsDigest();
         if (!value) return Error(value.error());
-        std::copy(value->begin(), value->end(), request.block_hash.begin());
+        std::copy(value->begin(), value->end(), request.block_sha256.begin());
         has_hash = true;
         break;
       }
@@ -219,9 +219,9 @@ Result<std::vector<std::uint8_t>> EncodeBlockResponse(const BlockResponse& respo
     return Error(UV_EINVAL);
   }
   TlvWriter writer(nullptr, ControlLimits());
-  writer.digest(0x0001, response.file_digest)
+  writer.digest(0x0001, response.file_id_sha256)
       .u32(0x0002, response.block_id)
-      .digest(0x0003, response.block_hash)
+      .digest(0x0003, response.block_sha256)
       .u64(0x0004, response.total_size)
       .u64(0x0005, response.block_size)
       .u64(0x0006, response.piece_size)
@@ -245,7 +245,7 @@ Result<BlockResponse> DecodeBlockResponse(std::span<const std::uint8_t> payload)
       case 0x0001: {
         auto value = reader.AsDigest();
         if (!value) return Error(value.error());
-        std::copy(value->begin(), value->end(), response.file_digest.begin());
+        std::copy(value->begin(), value->end(), response.file_id_sha256.begin());
         break;
       }
       case 0x0002: {
@@ -257,7 +257,7 @@ Result<BlockResponse> DecodeBlockResponse(std::span<const std::uint8_t> payload)
       case 0x0003: {
         auto value = reader.AsDigest();
         if (!value) return Error(value.error());
-        std::copy(value->begin(), value->end(), response.block_hash.begin());
+        std::copy(value->begin(), value->end(), response.block_sha256.begin());
         break;
       }
       case 0x0004: {
@@ -325,17 +325,17 @@ BlockDecision DecideBlockRequest(const BlockRequest& request, const NodeBlockCon
     return decision;
   }
   // 节点自己算摘要，不信任客户端（§8.1 第 1 步）。
-  auto expected = FileDigest(request.file_id);
+  auto expected = FileIdSha256(request.file_id);
   if (!expected) {
     decision.status = Status::kBadArgument;
     return decision;
   }
-  decision.file_digest = *expected;
+  decision.file_id_sha256 = *expected;
   if (!local.resource_present) {
     decision.status = Status::kResourceNotFound;
     return decision;
   }
-  if (local.local_file_digest != *expected) {
+  if (local.local_file_id_sha256 != *expected) {
     // 本地存的是另一个资源。第 10 条：直接拒绝并断开连接。
     decision.status = Status::kResourceIdentityMismatch;
     return decision;
@@ -358,7 +358,7 @@ BlockDecision DecideBlockRequest(const BlockRequest& request, const NodeBlockCon
     decision.status = Status::kBlockNotFound;
     return decision;
   }
-  if (local.local_block_hash != request.block_hash) {
+  if (local.local_block_sha256 != request.block_sha256) {
     decision.status = Status::kHashMismatch;
     return decision;
   }
@@ -374,11 +374,11 @@ BlockDecision DecideBlockRequest(const BlockRequest& request, const NodeBlockCon
 }
 
 Result<void> CheckBlockResponse(const BlockResponse& response, const BlockRequest& request,
-                               const Digest& expected_file_digest, std::uint64_t total_size) {
+                               const Digest& expected_file_id_sha256, std::uint64_t total_size) {
   if (response.accept_status != kAcceptAccepted) return Error(UV_EPROTO);
-  if (response.file_digest != expected_file_digest) return Error(UV_EPROTO);
+  if (response.file_id_sha256 != expected_file_id_sha256) return Error(UV_EPROTO);
   if (response.block_id != request.block_id) return Error(UV_EPROTO);
-  if (response.block_hash != request.block_hash) return Error(UV_EPROTO);
+  if (response.block_sha256 != request.block_sha256) return Error(UV_EPROTO);
   if (response.block_size != kBlockSize) return Error(UV_EPROTO);
   if (response.piece_size != kPieceSize) return Error(UV_EPROTO);
   if (response.total_size != total_size) return Error(UV_EPROTO);
@@ -486,7 +486,7 @@ Result<PieceRequest> DecodePieceRequest(std::span<const std::uint8_t> payload) {
 Result<std::vector<std::uint8_t>> EncodePieceResponse(const PieceResponse& response) {
   if (response.final_flag > 1) return Error(UV_EINVAL);
   TlvWriter writer(nullptr, PieceLimits());
-  writer.digest(0x0001, response.file_digest).u32(0x0002, response.block_id);
+  writer.digest(0x0001, response.file_id_sha256).u32(0x0002, response.block_id);
   for (const PieceData& piece : response.pieces) {
     auto child = EncodePieceData(piece);
     if (!child) return Error(child.error());
@@ -513,7 +513,7 @@ Result<PieceResponse> DecodePieceResponse(std::span<const std::uint8_t> payload)
       case 0x0001: {
         auto value = reader.AsDigest();
         if (!value) return Error(value.error());
-        std::copy(value->begin(), value->end(), response.file_digest.begin());
+        std::copy(value->begin(), value->end(), response.file_id_sha256.begin());
         break;
       }
       case 0x0002: {
@@ -609,15 +609,15 @@ bool DeleteSucceeded(DeleteResult result) noexcept {
 Result<std::vector<std::uint8_t>> EncodeDeleteBlockCommandRequest(
     const DeleteBlockCommandRequest& request) {
   if (request.command_id.empty()) return Error(UV_EINVAL);
-  if (IsZeroDigest(request.file_digest) || IsZeroDigest(request.expected_block_hash) ||
+  if (IsZeroDigest(request.file_id_sha256) || IsZeroDigest(request.expected_block_sha256) ||
       IsZeroDigest(request.target_bad_hash)) {
     return Error(UV_EINVAL);
   }
   if (request.force_delete > 1) return Error(UV_EINVAL);
   TlvWriter writer(nullptr, ControlLimits());
-  writer.digest(0x0001, request.file_digest)
+  writer.digest(0x0001, request.file_id_sha256)
       .u32(0x0002, request.block_id)
-      .digest(0x0003, request.expected_block_hash)
+      .digest(0x0003, request.expected_block_sha256)
       .digest(0x0004, request.target_bad_hash)
       .str(0x0005, request.command_id);
   if (!request.reason.empty()) writer.str(0x0006, request.reason);
@@ -644,7 +644,7 @@ Result<DeleteBlockCommandRequest> DecodeDeleteBlockCommandRequest(
         if (!dup) return Error(dup.error());
         auto value = reader.AsDigest();
         if (!value) return Error(value.error());
-        std::copy(value->begin(), value->end(), request.file_digest.begin());
+        std::copy(value->begin(), value->end(), request.file_id_sha256.begin());
         break;
       }
       case 0x0002: {
@@ -658,7 +658,7 @@ Result<DeleteBlockCommandRequest> DecodeDeleteBlockCommandRequest(
         if (!dup) return Error(dup.error());
         auto value = reader.AsDigest();
         if (!value) return Error(value.error());
-        std::copy(value->begin(), value->end(), request.expected_block_hash.begin());
+        std::copy(value->begin(), value->end(), request.expected_block_sha256.begin());
         break;
       }
       case 0x0004: {
@@ -720,7 +720,7 @@ Result<DeleteBlockCommandRequest> DecodeDeleteBlockCommandRequest(
     }
   }
   if (!has_command || request.command_id.empty()) return Error(UV_EPROTO);
-  if (IsZeroDigest(request.file_digest) || IsZeroDigest(request.expected_block_hash) ||
+  if (IsZeroDigest(request.file_id_sha256) || IsZeroDigest(request.expected_block_sha256) ||
       IsZeroDigest(request.target_bad_hash)) {
     return Error(UV_EPROTO);
   }
@@ -734,7 +734,7 @@ Result<std::vector<std::uint8_t>> EncodeDeleteBlockCommandResponse(
   }
   TlvWriter writer(nullptr, ControlLimits());
   writer.str(0x0001, response.command_id)
-      .digest(0x0002, response.file_digest)
+      .digest(0x0002, response.file_id_sha256)
       .u32(0x0003, response.block_id)
       .u8(0x0004, response.succeeded)
       .u8(0x0005, response.result);
@@ -765,7 +765,7 @@ Result<DeleteBlockCommandResponse> DecodeDeleteBlockCommandResponse(
       case 0x0002: {
         auto value = reader.AsDigest();
         if (!value) return Error(value.error());
-        std::copy(value->begin(), value->end(), response.file_digest.begin());
+        std::copy(value->begin(), value->end(), response.file_id_sha256.begin());
         break;
       }
       case 0x0003: {
@@ -820,7 +820,7 @@ Result<void> VerifyDeleteSourceUrl(const DeleteBlockCommandRequest& request) {
   if (request.source_url.empty()) return {};
   auto identity = BuildFileId(request.source_url);
   if (!identity) return Error(identity.error());
-  if (identity->digest != request.file_digest) return Error(UV_EINVAL);
+  if (identity->digest != request.file_id_sha256) return Error(UV_EINVAL);
   return {};
 }
 
@@ -834,10 +834,10 @@ DeleteResult DecideDelete(const DeleteBlockCommandRequest& request, const Delete
     // SourceUrl 复核放在"本地有没有"之前：身份都对不上，后面看什么都不该执行。
     auto identity = BuildFileId(request.source_url);
     if (!identity) return DeleteResult::kHashMismatch;
-    if (identity->digest != request.file_digest) return DeleteResult::kHashMismatch;
+    if (identity->digest != request.file_id_sha256) return DeleteResult::kHashMismatch;
   }
   if (!local.block_found) return DeleteResult::kNotFound;
-  if (local.local_hash == request.expected_block_hash) {
+  if (local.local_hash == request.expected_block_sha256) {
     // 本地已经是对的：绝不删，只更新副本状态（由调用方做）。
     return DeleteResult::kAlreadyCorrect;
   }
@@ -855,7 +855,7 @@ DeleteBlockCommandResponse BuildDeleteResponse(const DeleteBlockCommandRequest& 
                                                std::int64_t now_unix) {
   DeleteBlockCommandResponse response;
   response.command_id = request.command_id;
-  response.file_digest = request.file_digest;
+  response.file_id_sha256 = request.file_id_sha256;
   response.block_id = request.block_id;
   response.result = static_cast<std::uint8_t>(result);
   response.succeeded = DeleteSucceeded(result) ? 1 : 0;

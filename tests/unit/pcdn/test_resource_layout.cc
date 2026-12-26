@@ -25,7 +25,7 @@ using uvpp::pcdn::resource::BuildFileId;
 using uvpp::pcdn::resource::kBlockSize;
 using uvpp::pcdn::resource::kPieceSize;
 using uvpp::pcdn::resource::kPiecesPerBlock;
-using uvpp::pcdn::resource::FileDigest;
+using uvpp::pcdn::resource::FileIdSha256;
 using uvpp::pcdn::resource::PieceLayout;
 
 constexpr std::uint64_t kOne = 1;
@@ -146,7 +146,7 @@ UVPP_TEST(resource_file_id, digest_matches_direct_hash_of_file_id) {
   // 必须等于对 file_id 原文单独求摘要的结果，否则说明有两套归一化。
   auto id = BuildFileId("https://Example.com/A/%2f?q=1#f");
   CHECK_TRUE(id.has_value());
-  auto again = FileDigest(id->file_id);
+  auto again = FileIdSha256(id->file_id);
   CHECK_TRUE(again.has_value());
   CHECK_TRUE(*again == id->digest);
   // 摘要不是十六进制文本：32 字节原始二进制。

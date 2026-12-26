@@ -6,7 +6,7 @@
 #define UVPP_PCDN_RESOURCE_REDIS_INDEX_H_
 
 /// @file redis_index.h
-/// @brief Redis 热索引（任务书 §4、T2）：二进制 key + TLV value + pipeline + TTL + 损坏忽略。
+/// @brief Redis 热索引（任务书 §4、T2，rev60）：可见 ASCII key + TLV value + pipeline + TTL + 损坏忽略。
 ///
 /// 这一层的职责边界必须先讲清楚，否则后面一定有人往里塞错误的东西：
 ///
@@ -15,24 +15,24 @@
 ///   - **数据坏了**（版本不符、TLV 截断、key/value 不一致）→ 当 `miss`，计数器 +1，调用方回源 PG。
 ///   - **Redis 不可用**（连接失败、超时、`LOADING`）→ 返回错误，**不能**退化成 miss：
 ///     否则一次 Redis 抖动会被上层读成"所有 block 都不存在"，进而触发全量重新部署。
-/// * key 里只有 `SHA256(file_id)` 的 32 字节原始二进制和 `block_id` 十进制 ASCII。
+/// * key 一律可见 ASCII（§4.1/§4.2 rev60）：`file_index:v1:` + 64 位小写
+///   `file_id_sha256_hex` + `.` + `block_id` 十进制；`file_meta:v1:` + 64 位小写 hex。
+///   摘要只在拼 key 时转 hex，TLV value 里仍是 32 字节原始值。
 ///   `file_id`、URL、query、fragment 一律不得出现（§4.6 有专门的扫描用例）。
-///   直接后果是 `KEYS *` 没法肉眼排障，所以本文件提供 `ParseBlockKey()` /
-///   `FormatDigestHex()` 给运维工具，别让排障成本转嫁给线上。
+///   `KEYS *` 已可读；`ParseBlockKey()` 仍把输入当不可信数据做严格正则校验。
 /// * **不加 hash tag**（§4.1）：同一文件的 block 允许散到不同 slot，避免热门文件打成单 slot 热点。
 ///   代价是批量查询必须按 slot 分组、不能用跨 slot 事务——这个约束在
 ///   `GetBlocks()` 里由"每条 pipeline 只含一个 slot"来兑现。
 ///
 /// 槽位算法有一个容易写错的点：Redis 的 slot 计算**不是**直接对整串 CRC16，
-/// 而是先按 `{...}` hash tag 规则取子串。我们不主动加 hash tag，但 **digest 的 32 字节
-/// 二进制里完全可能含有 `{` 和 `}`**，服务端照样会按 hash tag 规则截断。
-/// 客户端必须逐字节复刻这条规则，否则含花括号的 digest 会算出与 Redis 不同的 slot，
-/// 表现是"极少数文件在 cluster 下永远 MOVED 循环"。
+/// 而是先按 `{...}` hash tag 规则取子串。本模块的 key 只含 `[0-9a-f]`、`.`、`:`，
+/// 实际不会出现花括号；但 `ClusterSlot()` 仍逐字节复刻服务端规则，供外部传入任意
+/// key 时使用（含 `{}` 的自定义 key 也能算对）。
 ///
 /// @code
 /// uvpp::pcdn::resource::BlockEntry entry;
-/// entry.file_digest = digest;  entry.block_id = 7;  entry.total_size = 200u << 20;
-/// entry.block_hash = hash;     entry.status = BlockStatus::kConfirmed;
+/// entry.file_id_sha256 = digest;  entry.block_id = 7;  entry.total_size = 200u << 20;
+/// entry.block_sha256 = block_sha; entry.status = BlockStatus::kConfirmed;
 /// entry.replicas.push_back(replica);  entry.replica_count = 1;
 /// co_await index.PutBlock(entry);                       // SET <key> <tlv> PX <ttl>
 /// auto got = co_await index.GetBlock(digest, 7);        // nullopt = miss 或损坏已忽略
@@ -65,32 +65,38 @@ namespace resource {
 // 键空间（§4.1、§4.2）
 // ---------------------------------------------------------------------------
 
-/// `uvpp:file-index:v1:` —— 后面紧跟 32 字节原始 digest、一个冒号、`block_id` 十进制 ASCII。
-inline constexpr std::string_view kBlockKeyPrefix = "uvpp:file-index:v1:";
-/// `uvpp:file-meta:v1:` —— 后面紧跟 32 字节原始 digest。
-inline constexpr std::string_view kFileMetaKeyPrefix = "uvpp:file-meta:v1:";
+/// `file_index:v1:` —— 后面紧跟 64 位小写十六进制摘要、一个点号、`block_id` 无前导零十进制 ASCII。
+inline constexpr std::string_view kBlockKeyPrefix = "file_index:v1:";
+/// `file_meta:v1:` —— 后面紧跟 64 位小写十六进制摘要。
+inline constexpr std::string_view kFileMetaKeyPrefix = "file_meta:v1:";
+/// key 里摘要的十六进制文本长度（32 字节 → 64 个 `[0-9a-f]`）。
+inline constexpr std::size_t kKeyHexDigestSize = kDigestBytes * 2;
 /// 当前索引格式版本（`0x0001` 字段）。写侧只写这个值，读侧不等于它的条目一律当损坏。
 inline constexpr std::uint16_t kIndexFormatVersion = 1;
 
-/// 构造 block key。`block_id` 用十进制 ASCII，补零会破坏扫描与解析的一致性。
-UVPP_API std::string BlockKey(const Digest& file_digest, std::uint32_t block_id);
-/// 构造 file meta key。
-UVPP_API std::string FileMetaKey(const Digest& file_digest);
+/// 构造 block key：`file_index:v1:<64 位小写 hex>.<block_id>`（rev60 §4.1）。
+///
+/// 摘要只在拼 key 的这一处转 hex；TLV value 里仍是 32 字节原始值。
+/// `block_id` 用无前导零十进制 ASCII，补零会破坏扫描与解析的一致性。
+UVPP_API std::string BlockKey(const Digest& file_id_sha256, std::uint32_t block_id);
+/// 构造 file meta key：`file_meta:v1:<64 位小写 hex>`（rev60 §4.2）。
+UVPP_API std::string FileMetaKey(const Digest& file_id_sha256);
 
 struct UVPP_API BlockKeyParts {
-  Digest file_digest{};
+  Digest file_id_sha256{};
   std::uint32_t block_id = 0;
 };
 
 /// 反解 block key（运维工具、离线扫描、损坏排查用）。
 ///
-/// 严格解析：前缀、32 字节 digest、冒号、纯十进制且无前导零、无尾随垃圾。
-/// 任何一条不满足返回 `UV_EINVAL`——这个函数只用于人肉/工具排查，不能容忍模糊。
+/// 严格解析（不信任输入）：前缀 `file_index:v1:`、恰好 64 位小写 hex（大写拒绝）、
+/// 唯一一个点号、纯十进制且无前导零、无尾随垃圾、值不超 uint32。
+/// 任何一条不满足返回 `UV_EINVAL`——这个函数用于运维工具与 SCAN 结果，不能容忍模糊。
 UVPP_API Result<BlockKeyParts> ParseBlockKey(std::string_view key);
-/// 反解 file meta key。
+/// 反解 file meta key：前缀 `file_meta:v1:` + 恰好 64 位小写 hex，多一个字符都拒绝。
 UVPP_API Result<Digest> ParseFileMetaKey(std::string_view key);
 
-/// 32 字节 → 64 位小写十六进制。**只用于日志和工具输出**，绝不写进 Redis。
+/// 32 字节 → 64 位小写十六进制。Redis key 的唯一 hex 转换点；日志与工具复用同一个格式。
 UVPP_API std::string FormatDigestHex(const Digest& digest);
 
 /// Redis Cluster 槽位数，固定值（不由本库配置）。
@@ -100,7 +106,7 @@ inline constexpr std::uint16_t kRedisSlotCount = 16384;
 ///
 /// 规则（逐字节复刻服务端）：找到第一个 `{`，若其后存在 `}` 且两者之间非空，
 /// 只对花括号内的字节做 CRC16-XMODEM 再对 16384 取模；否则对整串计算。
-/// 我们不主动加 hash tag，但 digest 是二进制，可能天然含 `{}`，见文件头说明。
+/// key 是可见 ASCII（`[0-9a-f]`、`.`、`:`），不含 `{}`，因此不会被误当 hash tag。
 UVPP_API std::uint16_t ClusterSlot(std::string_view key);
 /// CRC16-XMODEM（多项式 0x1021，初值 0）。Redis 集群用它，不是 CRC16-CCITT-FALSE。
 UVPP_API std::uint16_t Crc16Xmodem(std::string_view data);
@@ -174,10 +180,10 @@ struct UVPP_API ReplicaInfo {
 /// 存冗余字段只会制造两份不一致的真相（§4.3 末段）。
 struct UVPP_API BlockEntry {
   std::uint16_t index_version = kIndexFormatVersion;  ///< `0x0001`
-  Digest file_digest{};                               ///< `0x0002`
+  Digest file_id_sha256{};                               ///< `0x0002`
   std::uint32_t block_id = 0;                         ///< `0x0003`
   std::uint64_t total_size = 0;                       ///< `0x0004`
-  Digest block_hash{};                                ///< `0x0005`
+  Digest block_sha256{};                                ///< `0x0005`
   BlockStatus status = BlockStatus::kPendingVerification;  ///< `0x0006`
   std::optional<std::uint64_t> created_at;            ///< `0x0007`
   std::optional<std::uint64_t> updated_at;            ///< `0x0008`
@@ -192,7 +198,7 @@ struct UVPP_API BlockEntry {
 /// 文件级元数据（§4.2 的 file meta value）。
 struct UVPP_API FileMeta {
   std::uint16_t index_version = kIndexFormatVersion;  ///< `0x0001`
-  Digest file_digest{};                               ///< `0x0002`
+  Digest file_id_sha256{};                               ///< `0x0002`
   std::uint64_t total_size = 0;                       ///< `0x0003`
   std::uint64_t block_size = kBlockSize;              ///< `0x0004`，必须是固定常量
   std::uint64_t piece_size = kPieceSize;              ///< `0x0005`，必须是固定常量
@@ -219,7 +225,7 @@ UVPP_API Result<std::vector<std::uint8_t>> EncodeBlockEntry(const BlockEntry& en
 /// 返回 `UV_EPROTO` / `UV_ENOTSUP` 的情形（上层一律当 miss，不当致命错误）：
 /// 截断、长度越界、关键字段重复、版本不支持、`replica_count` 与实际副本数不符、
 /// `block_size`/`piece_size` 不是固定常量、`block_count` 与 `BlockLayout::Count` 不一致、
-/// `block_id` 超出该文件的块数、状态值越界、`block_hash` 不足 32 字节。
+/// `block_id` 超出该文件的块数、状态值越界、`block_sha256` 不足 32 字节。
 UVPP_API Result<BlockEntry> DecodeBlockEntry(std::span<const std::uint8_t> body);
 
 UVPP_API Result<std::vector<std::uint8_t>> EncodeFileMeta(const FileMeta& meta);
@@ -371,31 +377,31 @@ class UVPP_API RedisIndex {
 
   /// 读一个 block。`nullopt` = 未命中**或**数据损坏（已计入 `corrupt`）。
   ///
-  /// value 里的 `file_digest` / `block_id` 必须与 key 一致：不一致说明写的时候串了行
+  /// value 里的 `file_id_sha256` / `block_id` 必须与 key 一致：不一致说明写的时候串了行
   /// （或有人手工塞了数据），读到这种条目比读不到更危险，直接按损坏丢弃。
-  Task<Result<std::optional<BlockEntry>>> GetBlock(const Digest& file_digest,
+  Task<Result<std::optional<BlockEntry>>> GetBlock(const Digest& file_id_sha256,
                                                    std::uint32_t block_id);
-  Task<Result<std::optional<BlockEntry>>> GetBlock(const Digest& file_digest,
+  Task<Result<std::optional<BlockEntry>>> GetBlock(const Digest& file_id_sha256,
                                                    std::uint32_t block_id, FetchOptions fetch,
                                                    RedisRedirect* redirect);
   /// 批量读。返回数组与 `block_ids` 一一对应（miss/损坏为 `nullopt`）。
   Task<Result<std::vector<std::optional<BlockEntry>>>> GetBlocks(
-      const Digest& file_digest, std::span<const std::uint32_t> block_ids);
+      const Digest& file_id_sha256, std::span<const std::uint32_t> block_ids);
   Task<Result<std::vector<std::optional<BlockEntry>>>> GetBlocks(
-      const Digest& file_digest, std::span<const std::uint32_t> block_ids, FetchOptions fetch,
+      const Digest& file_id_sha256, std::span<const std::uint32_t> block_ids, FetchOptions fetch,
       RedisRedirect* redirect);
 
   Task<Result<void>> PutFileMeta(const FileMeta& meta);
-  Task<Result<std::optional<FileMeta>>> GetFileMeta(const Digest& file_digest);
-  Task<Result<std::optional<FileMeta>>> GetFileMeta(const Digest& file_digest,
+  Task<Result<std::optional<FileMeta>>> GetFileMeta(const Digest& file_id_sha256);
+  Task<Result<std::optional<FileMeta>>> GetFileMeta(const Digest& file_id_sha256,
                                                     RedisRedirect* redirect);
 
   /// `DEL`。删除是幂等的：key 不存在也返回成功（`DEL` 返回 0）。
-  Task<Result<void>> DeleteBlock(const Digest& file_digest, std::uint32_t block_id);
-  Task<Result<void>> DeleteBlocks(const Digest& file_digest,
+  Task<Result<void>> DeleteBlock(const Digest& file_id_sha256, std::uint32_t block_id);
+  Task<Result<void>> DeleteBlocks(const Digest& file_id_sha256,
                                   std::span<const std::uint32_t> block_ids);
   /// 删除整个文件的索引：file meta + `[0, block_count)` 的 block key。
-  Task<Result<void>> DeleteFile(const Digest& file_digest, std::uint64_t block_count);
+  Task<Result<void>> DeleteFile(const Digest& file_id_sha256, std::uint64_t block_count);
 
  private:
   /// 把命令按 slot 分批（`cluster_mode`）并逐批往返，按原顺序拼回应答。

@@ -53,7 +53,7 @@ constexpr std::uint64_t kMiB = 1024ull * 1024ull;
 DeployBlockRequest MakeHttpRequest() {
   DeployBlockRequest request;
   request.source_url = "https://origin.example.com/a.bin";
-  request.file_digest = MakeDigest(0x10);
+  request.file_id_sha256 = MakeDigest(0x10);
   request.block_id = 1;
   request.total_size = 100 * kMiB;
   request.block_size = uvpp::pcdn::resource::kBlockSize;
@@ -99,7 +99,7 @@ UVPP_TEST(block_deploy, request_requires_source_by_type) {
   SourceNode node;
   node.node_id = "node-a";
   node.endpoint = "1.2.3.4:9000";
-  node.block_hash = MakeDigest(0x21);
+  node.block_sha256 = MakeDigest(0x21);
   p2p_missing_nodes.source_nodes.push_back(node);
   CHECK_TRUE(ValidateDeployRequest(p2p_missing_nodes).has_value());
 }
@@ -118,7 +118,7 @@ UVPP_TEST(block_deploy, request_rejects_layout_constants_and_bad_blocks) {
   CHECK_EQ(ValidateDeployRequest(request).error(), UV_EINVAL);
 
   request = MakeHttpRequest();
-  request.file_digest = Digest{};
+  request.file_id_sha256 = Digest{};
   CHECK_EQ(ValidateDeployRequest(request).error(), UV_EINVAL);
 
   // 100 MiB = 2 块（0、1），block_id = 2 越界
@@ -161,7 +161,7 @@ UVPP_TEST(block_deploy, request_roundtrip_including_source_list) {
     SourceNode node;
     node.node_id = "node-" + std::to_string(i);
     node.endpoint = "10.0.0." + std::to_string(i) + ":9000";
-    node.block_hash = MakeDigest(static_cast<std::uint8_t>(0x30 + i));
+    node.block_sha256 = MakeDigest(static_cast<std::uint8_t>(0x30 + i));
     request.source_nodes.push_back(node);
   }
 
@@ -175,7 +175,7 @@ UVPP_TEST(block_deploy, request_roundtrip_including_source_list) {
   CHECK_EQ(decoded->source_nodes[2].endpoint, std::string("10.0.0.2:9000"));
   CHECK_EQ(decoded->auth_context, std::string("ctx"));
   CHECK_EQ(*decoded->requested_at, std::uint64_t{1'700'000'000});
-  CHECK_TRUE(*decoded->file_digest.data() == *request.file_digest.data());
+  CHECK_TRUE(*decoded->file_id_sha256.data() == *request.file_id_sha256.data());
 }
 
 UVPP_TEST(block_deploy, request_decode_rejects_missing_type_and_wrong_constants) {
@@ -206,10 +206,10 @@ DeployPlan MakePlan() {
 
 DeployBlockResponse MakeResponse() {
   DeployBlockResponse response;
-  response.file_digest = MakeDigest(0x10);
+  response.file_id_sha256 = MakeDigest(0x10);
   response.block_id = 1;
   response.total_size = 100 * kMiB;
-  response.block_hash = MakeDigest(0x40);
+  response.block_sha256 = MakeDigest(0x40);
   response.actual_block_length = 36 * kMiB;
   response.node_id = "node-a";
   response.deploy_task_id = "task-1";
@@ -235,7 +235,7 @@ UVPP_TEST(block_deploy, response_success_and_failure_are_consistent) {
 
   // 正常的失败响应
   failed.deploy_error_code = static_cast<std::uint16_t>(DeployErrorCode::kSourceUnreachable);
-  failed.block_hash = Digest{};
+  failed.block_sha256 = Digest{};
   CHECK_TRUE(ValidateDeployResponse(failed, MakePlan()).has_value());
 
   // 成功但长度不符：交给表决会把"截断的块"算成一票
@@ -245,7 +245,7 @@ UVPP_TEST(block_deploy, response_success_and_failure_are_consistent) {
 
   // 成功但 hash 全 0：没算完就上报
   auto no_hash = MakeResponse();
-  no_hash.block_hash = Digest{};
+  no_hash.block_sha256 = Digest{};
   CHECK_EQ(ValidateDeployResponse(no_hash, MakePlan()).error(), UV_EPROTO);
 
   // succeeded 只能是 0/1
@@ -290,7 +290,7 @@ UVPP_TEST(block_deploy, response_roundtrip) {
 Vote MakeVote(std::string node, std::uint8_t seed) {
   Vote vote;
   vote.node_id = std::move(node);
-  vote.block_hash = MakeDigest(seed);
+  vote.block_sha256 = MakeDigest(seed);
   return vote;
 }
 

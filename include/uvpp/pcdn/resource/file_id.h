@@ -6,10 +6,10 @@
 #define UVPP_PCDN_RESOURCE_FILE_ID_H_
 
 /// @file file_id.h
-/// @brief 资源身份 `file_id_rule_v1`：`file_id = host + path`，`file_digest = SHA256(file_id)`。
+/// @brief 资源身份 `file_id_rule_v1`：`file_id = host + path`，`file_id_sha256 = SHA256(file_id)`。
 ///
 /// **scheme 不参与身份**（任务书 §2.2）：`http://a.com/x` 与 `https://a.com/x` 是同一个资源，
-/// 共用同一个 `file_digest` 和同一套 block 索引。
+/// 共用同一个 `file_id_sha256` 和同一套 block 索引。
 ///
 /// 这条规则的代价必须讲清楚，否则接入方一定会踩：
 ///
@@ -52,7 +52,7 @@ namespace uvpp {
 namespace pcdn {
 namespace resource {
 
-/// `file_digest` / `block_hash` 的固定宽度：32 字节原始二进制，**不是十六进制文本**。
+/// `file_id_sha256` / `block_sha256` 的固定宽度：32 字节原始二进制，**不是十六进制文本**。
 inline constexpr std::size_t kDigestBytes = 32;
 using Digest = std::array<std::uint8_t, kDigestBytes>;
 
@@ -76,7 +76,7 @@ struct UVPP_API FileIdentity {
 UVPP_API Result<FileIdentity> BuildFileId(std::string_view url);
 
 /// 对已归一化的 `file_id` 求摘要。热路径上不要反复对同一个 `file_id` 求摘要——调用方缓存。
-UVPP_API Result<Digest> FileDigest(std::string_view file_id);
+UVPP_API Result<Digest> FileIdSha256(std::string_view file_id);
 
 }  // namespace resource
 }  // namespace pcdn

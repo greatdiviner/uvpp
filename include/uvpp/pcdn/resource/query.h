@@ -22,7 +22,7 @@
 ///    （`BlockSelection::schedulable == false`），由调用方决定是回 404 还是触发部署。
 /// 2. **游标是 `block_id` 单调游标，不是偏移量**。偏移游标在「查询期间有块插入/删除」时必然
 ///    重复或遗漏；`block_id` 在文件内唯一且有序，按 `block_id > cursor` 取下一页天然稳定。
-/// 3. **ticket 里不放 `file_id`**，只放 `file_digest`；签名由 `TicketSignerPort` 注入，
+/// 3. **ticket 里不放 `file_id`**，只放 `file_id_sha256`；签名由 `TicketSignerPort` 注入，
 ///    本模块不内置密钥，也不依赖 `signaling::HmacTicketSigner` 的具体格式。
 
 #include <uvpp/core/export.h>
@@ -83,7 +83,7 @@ UVPP_API Result<NodeEntry> DecodeNodeEntry(std::span<const std::uint8_t> body);
 
 struct UVPP_API BlockLocation {
   std::uint32_t block_id = 0;                  ///< `0x0201`
-  Digest block_hash{};                         ///< `0x0202`
+  Digest block_sha256{};                         ///< `0x0202`
   std::vector<NodeEntry> nodes;                 ///< `0x0203` 重复
   std::string block_ticket_ref;                 ///< `0x0204` bytes
   BlockStatus status = BlockStatus::kPendingVerification;  ///< `0x0205`
@@ -116,7 +116,7 @@ struct UVPP_API NodeListRequest {
 };
 
 struct UVPP_API NodeListResponse {
-  Digest file_digest{};                       ///< `0x0001`
+  Digest file_id_sha256{};                       ///< `0x0001`
   std::uint64_t total_size = 0;               ///< `0x0002`
   std::uint64_t block_size = 0;               ///< `0x0003`
   std::uint64_t piece_size = 0;               ///< `0x0004`
@@ -236,9 +236,9 @@ UVPP_API MissAction DecideMiss(const MissContext& context);
 inline constexpr std::uint64_t kPermReadBlock = 1ull << 0;
 inline constexpr std::uint64_t kPermReadPiece = 1ull << 1;
 
-/// 票据声明。**不含 `file_id`**（§7.5 末条）：节点只需要 `file_digest`。
+/// 票据声明。**不含 `file_id`**（§7.5 末条）：节点只需要 `file_id_sha256`。
 struct UVPP_API TicketGrant {
-  Digest file_digest{};        ///< 必填，不能全 0
+  Digest file_id_sha256{};        ///< 必填，不能全 0
   /// 连续区间 `[block_first, block_first + block_count)`；`block_count == 0` 且
   /// `block_ids` 为空表示「全部 block」。
   std::uint32_t block_first = 0;
@@ -280,7 +280,7 @@ UVPP_API Result<IssuedTicket> IssueTicket(const TicketGrant& grant, TicketSigner
 
 /// 校验要求。字段为空/0 表示该项不校验。
 struct UVPP_API TicketCheck {
-  Digest file_digest{};        ///< 非全 0 时比对资源
+  Digest file_id_sha256{};        ///< 非全 0 时比对资源
   std::uint32_t block_id = 0;  ///< 与 `check_block` 一起用
   bool check_block = false;    ///< 为真时校验 `block_id` 在票据范围内
   std::string client_id;       ///< 非空时比对客户端

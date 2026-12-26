@@ -14,7 +14,7 @@
 | 构建 | 新增 `option(UVPP_PCDN_NODE_CACHE ... OFF)` 控制节点块缓存组件；`UVPP_PCDN_NODE_CACHE=ON` 时必须同时 `-DUVPP_PLUGIN_STORE_SQLITE=ON`（否则 `block_meta` 退化为内存、重启丢摘要与使用时间）；ON 时 `pcdn` 自行 `find_package(SQLite3)` 并 `target_link_libraries(... PRIVATE SQLite::SQLite3)` + `target_compile_definitions(... UVPP_HAS_PCDN_SQLITE=1)`，找不到 SQLite3 直接 `FATAL_ERROR`，不静默降级 |
 | 依赖 | 零新增第三方：SQLite3 复用既有 `UVPP_PLUGIN_STORE_SQLITE` 已引入的同一套依赖与链接目标（`CMakeLists.txt:516-518` 已有 `find_package(SQLite3 REQUIRED)` + `SQLite::SQLite3`，但挂在 `uvpp` 的 PRIVATE 依赖上，`pcdn` 层目前拿不到 `sqlite3.h`）；SHA-256 / XXH64 复用 `core/hash.h`；热度复用 `pcdn/heat.h`；块/片常量复用 `pcdn/resource/layout.h`；文件身份复用 `pcdn/resource/file_id.h` |
 | 不放进 | `store::MetadataStore`（KV 不支持按 `last_used_ms` 排序、`List` 上限 4096、无法聚合，且 `sqlite3.h` 在 `pcdn` 层不可见）；`store::Sqlite` 插件；SQLCipher（表里只有哈希、时间戳、累计字节，没有可逆信息）；`pcdn::heat::Counter`（sketch 是估计值，不能求累计比值，也答不了「谁最冷」） |
-| 版本 | 存储布局破坏性变更：旧 `blocks/<group16hex>/` + `meta` 不可迁移（`group` 是不透明 uint64，反推不出 `file_id_sha256` 与 `block_id`），启动时清空 `blocks/` 并记 `layout_reset`。建议随 `PLAN-PCDN` §9 的 P7（命名与 Redis key 回流）一起发布 **v5.7.0**，交付时 CHANGELOG 必须写明布局不兼容与清空重建行为 |
+| 版本 | 存储布局破坏性变更：旧 `blocks/<group16hex>/` + `meta` 不可迁移（`group` 是不透明 uint64，反推不出 `file_id_sha256` 与 `block_id`），启动时清空 `blocks/` 并记 `layout_reset`。`PLAN-PCDN` §9 的 P7（命名与 Redis key 回流）已先行发布 **v5.7.0**，本计划顺延到下一个次版本 **v5.8.0**；交付时 CHANGELOG 必须写明布局不兼容与清空重建行为 |
 
 ---
 
@@ -22,7 +22,7 @@
 
 | # | 项 | 现状（实测） | 任务书要求 | 裁决 |
 | --- | --- | --- | --- | --- |
-| 1 | 基线版本 | 仓库 v5.6.7（R4 已交付）；任务书按 v5.6.1 写 | 同 | 以仓库为准；不改任务书的数值规格，只按 v5.6.7 的真实文件与开关名落地 |
+| 1 | 基线版本 | 仓库 v5.7.0（P7 已完成，新命名与新 key 已就位）；任务书按 v5.6.1 写 | 同 | 以仓库为准；不改任务书的数值规格，只按 v5.6.7 的真实文件与开关名落地 |
 | 2 | 构建开关名 | 仓库真实开关是 `UVPP_PLUGIN_STORE_SQLITE`（`CMakeLists.txt:268`）与 `UVPP_PLUGIN_STORE_SQLCIPHER`，互斥断言在 501-506 行；不存在 `UVPP_STORE_BACKEND_SQLITE` | §15 写 `UVPP_STORE_BACKEND_SQLITE`，§17 写 `UVPP_PLUGIN_STORE_SQLITE` | **统一用真实开关 `UVPP_PLUGIN_STORE_SQLITE`**；`UVPP_STORE_BACKEND_SQLITE` 视为笔误，不创建该变量 |
 | 3 | `UVPP_PCDN_NODE_CACHE` 默认 OFF 与调用方 | `block::Store` 目前无条件编译并被 `deploy_task.h`、`pcdn_server.h`、`uvpp/pcdn.h` 及 `test_deploy_task.cc`、`test_pcdn_server.cc` 引用 | 新增开关默认 OFF，「节点缓存组件本身」 | **按任务书**：`UVPP_PCDN_NODE_CACHE=OFF` 时不编译 `block::Store`，对引用它的 `deploy_task`/`pcdn_server`/`pcdn.h` 对应入口用 `#if UVPP_HAS_PCDN_NODE_CACHE` 条件化（或把依赖它的测试同步按开关登记）；默认构型全量测试必须仍能构建通过，节点缓存相关测试只在 ON+SQLITE 构型登记运行。不允许为了省事把开关做成默认 ON |
 | 4 | 旧布局与调用方 | 旧 `block.h` 已有 `enum class State{kPartial,kSealed,kCorrupt}`、`Info{group,state,pieces,expected_pieces,bytes,digest}`、`Get/List/List(State)/Sealed`、`PutPiece(group,…)`、`Seal(group,expected_digest)`、`quarantine/`、`meta` 文件、`kVerifying` 内存态 | 两态文件（`.tmp`/已发布），删 `State`/`meta`/隔离区/`kVerifying`，`Info{bid,bytes,block_sha256}`，`Get(bid)/List()/Exists(bid)/PutPiece(BlockKey,…)/Seal(BlockKey,expected_block_sha256)` | 全部按任务书 §16 改，不保留兼容重载；`using Group = piece::Group` 保留为 `XXH64(bid)` 的内存别名，只给 `piece::Cache` 等纯内存组件用，磁盘/表/Redis 一律用 `bid` 字符串 |
@@ -46,7 +46,7 @@
 | **NB2** | T3、T4 | `meta.db` 单表 `block_meta`（五列 + `idx_last_used`）；WAL/`synchronous`/`busy_timeout`；发布同步 INSERT、30 s 批量增量 UPSERT、对账（表有盘无删行 / 盘有表无插行摘要 NULL / 两边都有留 `last_used_ms`）、flush 失败并回与降级；内存黑名单 + `verify.log` | NB1 | 存储 10 + 发布中黑名单/失败计数相关条目通过；增量 UPSERT 交错不丢；`Seal` 返回前该行已可查；表损坏降级 |
 | **NB3** | T2、T5 | `.tmp` 生命周期（乱序 `pwrite` → `fsync` → `rename` → `fsync(dir)`，注入计数验证恰好 2 次 fsync）；`max_partial_blocks` + `partial_fd_lru`；块级 SHA-256 校验、片级 XXH64 现算（不落盘）；`pread` range、尾块长度；`heat.Record(bid, now, weight=bytes)` 接线；命中路径 `open` 成功才算命中 | NB1、NB2 | 发布 9 + 校验 4 + 读写 7 条通过；未命中/黑名单返 `UV_ENOENT`、摘要不符 `UV_EIO` + `Stats.failures++`；目录里没有侧车文件 |
 | **NB4** | T6、T7 | 两段式淘汰（双配额、stat 累计、`Stats` 计数）；改写调用方 `deploy_task.h`、`pcdn_server.h`、`uvpp/pcdn.h` 与 `test_block.cc`、`test_deploy_task.cc`、`test_pcdn_server.cc`；`Group = XXH64(bid)` 内存别名给 `piece::Cache` | NB3 | 淘汰 6 + 并发 5 条通过；全仓 ON+SQLITE 构型全量测试 0 失败；默认 OFF 构型构建/测试通过（节点缓存测试未登记或跳过） |
-| **NB5** | T9 | 58 条用例补齐与崩溃点矩阵 7 行故障注入；`check_layers.py`（`pcdn` 不新增越界依赖）；`CHANGELOG.md` 5.7.0 条目（布局不兼容、清空重建）；CI 增加 `UVPP_PCDN_NODE_CACHE=ON + UVPP_PLUGIN_STORE_SQLITE=ON` 作业 | 全部 | 交付定义逐条满足：ON+SQLITE 构建通过、ctest 全绿；58 条落地且 7 个崩溃点各有注入用例；层检查通过；CHANGELOG 写明 `layout_reset` |
+| **NB5** | T9 | 58 条用例补齐与崩溃点矩阵 7 行故障注入；`check_layers.py`（`pcdn` 不新增越界依赖）；`CHANGELOG.md` 5.8.0 条目（布局不兼容、清空重建）；CI 增加 `UVPP_PCDN_NODE_CACHE=ON + UVPP_PLUGIN_STORE_SQLITE=ON` 作业 | 全部 | 交付定义逐条满足：ON+SQLITE 构建通过、ctest 全绿；58 条落地且 7 个崩溃点各有注入用例；层检查通过；CHANGELOG 写明 `layout_reset` |
 
 建议实现顺序（与任务书 §21 一致）：`NB1 → NB2 → NB3 → NB4 → NB5`（先立 `BlockKey`/目录和表，再写发布/读写，最后改调用方与补崩溃注入）。
 
@@ -96,5 +96,5 @@
 | 用例 | 58 条全部落地（9 组条数与任务书 §20 一致）；崩溃点矩阵 7 行各有名字对应的故障注入用例 |
 | 故障注入 | 两次 fsync 用 io 计数断言为 2；`.tmp` 三条崩溃点、rename 后两条（含对账插行）、淘汰 unlink 后删行、SQLite 表损坏降级均覆盖 |
 | 层检查 | `scripts/ci/check_layers.py` 0 new violation，`pcdn` 不新增越界依赖 |
-| 文档 | `CHANGELOG.md` 5.7.0 条目写明存储布局不兼容、启动清空重建并记 `layout_reset`；`PLAN-PCDN` §9 的 P7 同步完成 Redis key 与命名对齐 |
+| 文档 | `CHANGELOG.md` 5.8.0 条目写明存储布局不兼容、启动清空重建并记 `layout_reset`；`PLAN-PCDN` §9 的 P7 同步完成 Redis key 与命名对齐 |
 | 评审项 | 目录与表中不出现任何片级哈希（无侧车文件、`piece_xxh64` 列未创建）；`block_meta` 五列齐全、`Seal` 返回前该行可查、手工删两行后 SQL 放大比与手算一致；无 `open` 失败仍返回可服务的路径 |

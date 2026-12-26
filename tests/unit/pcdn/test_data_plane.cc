@@ -52,19 +52,19 @@ const std::string kFileId = "cdn.example.com/media/a.bin";
 // 20000 字节 = 1 个 block = 3 片（8192 + 8192 + 3616）。
 constexpr std::uint64_t kSmallTotal = 20000;
 
-Digest SmallFileDigest() {
-  auto digest = uvpp::pcdn::resource::FileDigest(kFileId);
+Digest SmallFileIdSha256() {
+  auto digest = uvpp::pcdn::resource::FileIdSha256(kFileId);
   return *digest;
 }
 
 NodeBlockContext MakeLocal(std::uint64_t total_size = kSmallTotal) {
   NodeBlockContext local;
   local.resource_present = true;
-  local.local_file_digest = SmallFileDigest();
+  local.local_file_id_sha256 = SmallFileIdSha256();
   local.total_size = total_size;
   local.block_present = true;
   local.block_complete = true;
-  local.local_block_hash = MakeDigest(0x30);
+  local.local_block_sha256 = MakeDigest(0x30);
   return local;
 }
 
@@ -72,7 +72,7 @@ BlockRequest MakeBlockRequest() {
   BlockRequest request;
   request.file_id = kFileId;
   request.block_id = 0;
-  request.block_hash = MakeDigest(0x30);
+  request.block_sha256 = MakeDigest(0x30);
   request.request_id = 9001;
   request.ticket = "tkt";
   return request;
@@ -94,7 +94,7 @@ UVPP_TEST(data_plane, block_request_roundtrip) {
   CHECK_EQ(decoded->request_id, std::uint64_t{9001});
   CHECK_EQ(decoded->ticket, std::string("tkt"));
   CHECK_EQ(static_cast<int>(decoded->priority), 7);
-  CHECK_TRUE(decoded->block_hash == request.block_hash);
+  CHECK_TRUE(decoded->block_sha256 == request.block_sha256);
 }
 
 UVPP_TEST(data_plane, block_request_rejects_incomplete_or_unencodable) {
@@ -103,12 +103,12 @@ UVPP_TEST(data_plane, block_request_rejects_incomplete_or_unencodable) {
   CHECK_EQ(uvpp::pcdn::resource::EncodeBlockRequest(request).error(), UV_EINVAL);
 
   request = MakeBlockRequest();
-  request.block_hash = Digest{};
+  request.block_sha256 = Digest{};
   CHECK_EQ(uvpp::pcdn::resource::EncodeBlockRequest(request).error(), UV_EINVAL);
 
-  // 解码：缺 BlockHash（0x0003）必须拒绝——没有预期 hash 的请求无法做第 8 步比对。
+  // 解码：缺 BlockSha256（0x0003）必须拒绝——没有预期 hash 的请求无法做第 8 步比对。
   BlockRequest minimal = MakeBlockRequest();
-  minimal.block_hash = MakeDigest(0x30);
+  minimal.block_sha256 = MakeDigest(0x30);
   // 构造一个只有 FileId 与 BlockId 的载荷
   auto encoded = uvpp::pcdn::resource::EncodeBlockRequest(minimal);
   CHECK_TRUE(encoded.has_value());
@@ -120,9 +120,9 @@ UVPP_TEST(data_plane, block_request_rejects_incomplete_or_unencodable) {
 
 UVPP_TEST(data_plane, block_response_roundtrip_and_accept_status_zero_means_yes) {
   BlockResponse response;
-  response.file_digest = SmallFileDigest();
+  response.file_id_sha256 = SmallFileIdSha256();
   response.block_id = 0;
-  response.block_hash = MakeDigest(0x30);
+  response.block_sha256 = MakeDigest(0x30);
   response.total_size = kSmallTotal;
   response.block_piece_count = 3;
   response.request_id = 9001;
@@ -161,7 +161,7 @@ UVPP_TEST(data_plane, node_accepts_valid_block_request) {
   CHECK_EQ(static_cast<int>(decision.status), static_cast<int>(Status::kOk));
   CHECK_EQ(decision.block_piece_count, std::uint32_t{3});
   CHECK_EQ(decision.total_size, kSmallTotal);
-  CHECK_TRUE(decision.file_digest == SmallFileDigest());
+  CHECK_TRUE(decision.file_id_sha256 == SmallFileIdSha256());
 }
 
 UVPP_TEST(data_plane, node_rejects_ticket_problems_before_touching_storage) {
@@ -184,7 +184,7 @@ UVPP_TEST(data_plane, node_rejects_missing_resource_and_identity_mismatch) {
 
   // 本地存的是另一个资源（digest 对不上）
   NodeBlockContext other = MakeLocal();
-  other.local_file_digest = MakeDigest(0x99);
+  other.local_file_id_sha256 = MakeDigest(0x99);
   decision = DecideBlockRequest(request, other, Status::kOk);
   CHECK_FALSE(decision.accepted);
   CHECK_EQ(static_cast<int>(decision.status),
@@ -210,7 +210,7 @@ UVPP_TEST(data_plane, node_rejects_bad_block_id_missing_block_and_hash_mismatch)
 
   // 本地 hash 与请求的预期 hash 不符
   request = MakeBlockRequest();
-  request.block_hash = MakeDigest(0x31);
+  request.block_sha256 = MakeDigest(0x31);
   decision = DecideBlockRequest(request, MakeLocal(), Status::kOk);
   CHECK_FALSE(decision.accepted);
   CHECK_EQ(static_cast<int>(decision.status), static_cast<int>(Status::kHashMismatch));
@@ -233,7 +233,7 @@ UVPP_TEST(data_plane, node_hashes_file_id_itself_and_never_trusts_the_client) {
   CHECK_FALSE(decision.accepted);
   CHECK_EQ(static_cast<int>(decision.status),
            static_cast<int>(Status::kResourceIdentityMismatch));
-  CHECK_TRUE(decision.file_digest == *uvpp::pcdn::resource::FileDigest(request.file_id));
+  CHECK_TRUE(decision.file_id_sha256 == *uvpp::pcdn::resource::FileIdSha256(request.file_id));
 }
 
 // ---------------------------------------------------------------------------
@@ -242,9 +242,9 @@ UVPP_TEST(data_plane, node_hashes_file_id_itself_and_never_trusts_the_client) {
 
 BlockResponse MakeBlockResponse() {
   BlockResponse response;
-  response.file_digest = SmallFileDigest();
+  response.file_id_sha256 = SmallFileIdSha256();
   response.block_id = 0;
-  response.block_hash = MakeDigest(0x30);
+  response.block_sha256 = MakeDigest(0x30);
   response.total_size = kSmallTotal;
   response.block_piece_count = 3;
   response.request_id = 9001;
@@ -255,55 +255,55 @@ BlockResponse MakeBlockResponse() {
 UVPP_TEST(data_plane, client_checks_block_response_fields) {
   auto request = MakeBlockRequest();
   CHECK_TRUE(uvpp::pcdn::resource::CheckBlockResponse(MakeBlockResponse(), request,
-                                                       SmallFileDigest(), kSmallTotal)
+                                                       SmallFileIdSha256(), kSmallTotal)
                  .has_value());
 
   auto bad = MakeBlockResponse();
   bad.accept_status = 1;
   bad.error_message = "no";
-  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileDigest(), kSmallTotal)
+  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileIdSha256(), kSmallTotal)
                .error(),
            UV_EPROTO);
 
   bad = MakeBlockResponse();
-  bad.file_digest = MakeDigest(0x01);
-  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileDigest(), kSmallTotal)
+  bad.file_id_sha256 = MakeDigest(0x01);
+  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileIdSha256(), kSmallTotal)
                .error(),
            UV_EPROTO);
 
   bad = MakeBlockResponse();
   bad.block_id = 1;
-  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileDigest(), kSmallTotal)
+  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileIdSha256(), kSmallTotal)
                .error(),
            UV_EPROTO);
 
   bad = MakeBlockResponse();
-  bad.block_hash = MakeDigest(0x77);
-  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileDigest(), kSmallTotal)
+  bad.block_sha256 = MakeDigest(0x77);
+  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileIdSha256(), kSmallTotal)
                .error(),
            UV_EPROTO);
 
   bad = MakeBlockResponse();
   bad.block_size = 32ull << 20;
-  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileDigest(), kSmallTotal)
+  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileIdSha256(), kSmallTotal)
                .error(),
            UV_EPROTO);
 
   bad = MakeBlockResponse();
   bad.piece_size = 4096;
-  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileDigest(), kSmallTotal)
+  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileIdSha256(), kSmallTotal)
                .error(),
            UV_EPROTO);
 
   bad = MakeBlockResponse();
   bad.block_piece_count = 4;
-  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileDigest(), kSmallTotal)
+  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileIdSha256(), kSmallTotal)
                .error(),
            UV_EPROTO);
 
   bad = MakeBlockResponse();
   bad.request_id = 9002;
-  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileDigest(), kSmallTotal)
+  CHECK_EQ(uvpp::pcdn::resource::CheckBlockResponse(bad, request, SmallFileIdSha256(), kSmallTotal)
                .error(),
            UV_EPROTO);
 }
@@ -421,7 +421,7 @@ UVPP_TEST(data_plane, validate_piece_batch_rejects_illegal_batches_whole) {
 
 UVPP_TEST(data_plane, piece_response_roundtrip_and_consistency) {
   PieceResponse response;
-  response.file_digest = SmallFileDigest();
+  response.file_id_sha256 = SmallFileIdSha256();
   response.block_id = 0;
   response.request_id = 77;
   response.response_seq = 0;
@@ -470,9 +470,9 @@ UVPP_TEST(data_plane, piece_response_roundtrip_and_consistency) {
 
 DeleteBlockCommandRequest MakeDeleteRequest() {
   DeleteBlockCommandRequest request;
-  request.file_digest = SmallFileDigest();
+  request.file_id_sha256 = SmallFileIdSha256();
   request.block_id = 0;
-  request.expected_block_hash = MakeDigest(0x30);
+  request.expected_block_sha256 = MakeDigest(0x30);
   request.target_bad_hash = MakeDigest(0x40);
   request.command_id = "cmd-1";
   request.reason = "majority vote";
@@ -505,7 +505,7 @@ UVPP_TEST(data_plane, delete_command_roundtrip_and_defaults) {
   CHECK_TRUE(decoded.has_value());
   CHECK_EQ(decoded->command_id, std::string("cmd-1"));
   CHECK_EQ(decoded->block_id, std::uint32_t{0});
-  CHECK_TRUE(decoded->expected_block_hash == request.expected_block_hash);
+  CHECK_TRUE(decoded->expected_block_sha256 == request.expected_block_sha256);
   CHECK_TRUE(decoded->target_bad_hash == request.target_bad_hash);
   CHECK_EQ(decoded->expire_at, std::uint64_t{1'700'000'600});
   CHECK_EQ(static_cast<int>(decoded->force_delete), 0);
@@ -516,7 +516,7 @@ UVPP_TEST(data_plane, delete_command_roundtrip_and_defaults) {
   bad.command_id.clear();
   CHECK_EQ(uvpp::pcdn::resource::EncodeDeleteBlockCommandRequest(bad).error(), UV_EINVAL);
   bad = request;
-  bad.expected_block_hash = Digest{};
+  bad.expected_block_sha256 = Digest{};
   CHECK_EQ(uvpp::pcdn::resource::EncodeDeleteBlockCommandRequest(bad).error(), UV_EINVAL);
   bad = request;
   bad.force_delete = 2;
@@ -527,7 +527,7 @@ UVPP_TEST(data_plane, delete_decision_never_deletes_correct_data) {
   auto request = MakeDeleteRequest();
   DeleteLocalView local;
   local.block_found = true;
-  local.local_hash = request.expected_block_hash;  // 本地已经是对的
+  local.local_hash = request.expected_block_sha256;  // 本地已经是对的
 
   // 无论 force_delete 与否，都不删：结果 3、Succeeded=1，调用方只更新副本状态。
   for (std::uint8_t force : {std::uint8_t{0}, std::uint8_t{1}}) {

@@ -42,7 +42,7 @@ Result<std::vector<std::uint8_t>> EncodeSourceNode(const SourceNode& node) {
   if (node.node_id.empty()) return Error(UV_EINVAL);
   writer.str(0x0001, node.node_id);
   if (!node.endpoint.empty()) writer.str(0x0002, node.endpoint);
-  writer.digest(0x0003, node.block_hash);
+  writer.digest(0x0003, node.block_sha256);
   if (!writer.ok()) return Error(writer.error());
   return writer.take();
 }
@@ -70,7 +70,7 @@ Result<SourceNode> DecodeSourceNode(std::span<const std::uint8_t> body) {
       case 0x0003: {
         auto value = reader.AsDigest();
         if (!value) return Error(value.error());
-        std::copy(value->begin(), value->end(), node.block_hash.begin());
+        std::copy(value->begin(), value->end(), node.block_sha256.begin());
         break;
       }
       default:
@@ -102,7 +102,7 @@ bool IsValidDeployErrorCode(std::uint16_t raw) noexcept {
 
 Result<DeployPlan> ValidateDeployRequest(const DeployBlockRequest& request) {
   if (!IsValidDeployType(static_cast<std::uint8_t>(request.deploy_type))) return Error(UV_EINVAL);
-  if (IsZeroDigest(request.file_digest)) return Error(UV_EINVAL);
+  if (IsZeroDigest(request.file_id_sha256)) return Error(UV_EINVAL);
   if (request.total_size == 0) return Error(UV_EINVAL);
   // 布局常量在 v1 是永久固定的：请求里带别的值只有一种解释——对端实现版本不对，
   // 必须拒绝而不是"按我们的常量算"。算出来的 hash 对不上会浪费三台机器的带宽。
@@ -138,7 +138,7 @@ Result<std::vector<std::uint8_t>> EncodeDeployBlockRequest(const DeployBlockRequ
   if (!plan) return Error(plan.error());
   TlvWriter writer(nullptr, DeployLimits());
   if (!request.source_url.empty()) writer.str(0x0001, request.source_url);
-  writer.digest(0x0002, request.file_digest)
+  writer.digest(0x0002, request.file_id_sha256)
       .u32(0x0003, request.block_id)
       .u64(0x0004, request.total_size)
       .u64(0x0005, request.block_size)
@@ -178,7 +178,7 @@ Result<DeployBlockRequest> DecodeDeployBlockRequest(std::span<const std::uint8_t
         if (!dup) return Error(dup.error());
         auto value = reader.AsDigest();
         if (!value) return Error(value.error());
-        std::copy(value->begin(), value->end(), request.file_digest.begin());
+        std::copy(value->begin(), value->end(), request.file_id_sha256.begin());
         break;
       }
       case 0x0003: {
@@ -266,7 +266,7 @@ Result<void> ValidateDeployResponse(const DeployBlockResponse& response, const D
   if (!IsValidDeployErrorCode(response.deploy_error_code)) return Error(UV_EPROTO);
   if (response.succeeded == 1) {
     if (response.deploy_error_code != 0) return Error(UV_EPROTO);
-    if (IsZeroDigest(response.block_hash)) return Error(UV_EPROTO);
+    if (IsZeroDigest(response.block_sha256)) return Error(UV_EPROTO);
     if (response.actual_block_length != plan.block_length) return Error(UV_EPROTO);
   } else {
     if (response.deploy_error_code == 0) return Error(UV_EPROTO);
@@ -276,10 +276,10 @@ Result<void> ValidateDeployResponse(const DeployBlockResponse& response, const D
 
 Result<std::vector<std::uint8_t>> EncodeDeployBlockResponse(const DeployBlockResponse& response) {
   TlvWriter writer(nullptr, DeployLimits());
-  writer.digest(0x0001, response.file_digest)
+  writer.digest(0x0001, response.file_id_sha256)
       .u32(0x0002, response.block_id)
       .u64(0x0003, response.total_size)
-      .digest(0x0004, response.block_hash)
+      .digest(0x0004, response.block_sha256)
       .u64(0x0005, response.actual_block_length);
   if (!response.node_id.empty()) writer.str(0x0006, response.node_id);
   if (!response.deploy_task_id.empty()) writer.str(0x0007, response.deploy_task_id);
@@ -304,7 +304,7 @@ Result<DeployBlockResponse> DecodeDeployBlockResponse(std::span<const std::uint8
       case 0x0001: {
         auto value = reader.AsDigest();
         if (!value) return Error(value.error());
-        std::copy(value->begin(), value->end(), response.file_digest.begin());
+        std::copy(value->begin(), value->end(), response.file_id_sha256.begin());
         break;
       }
       case 0x0002: {
@@ -322,7 +322,7 @@ Result<DeployBlockResponse> DecodeDeployBlockResponse(std::span<const std::uint8
       case 0x0004: {
         auto value = reader.AsDigest();
         if (!value) return Error(value.error());
-        std::copy(value->begin(), value->end(), response.block_hash.begin());
+        std::copy(value->begin(), value->end(), response.block_sha256.begin());
         break;
       }
       case 0x0005: {
@@ -408,10 +408,10 @@ TallyResult TallyVotes(std::span<const Vote> votes, const Digest* confirmed, Tal
   seen.reserve(votes.size());
   for (const Vote& vote : votes) {
     if (vote.node_id.empty()) continue;
-    if (IsZeroDigest(vote.block_hash)) continue;
+    if (IsZeroDigest(vote.block_sha256)) continue;
     if (std::find(seen.begin(), seen.end(), vote.node_id) != seen.end()) continue;
     seen.emplace_back(vote.node_id);
-    ++counts[vote.block_hash];
+    ++counts[vote.block_sha256];
   }
   result.distinct_nodes = static_cast<std::uint32_t>(seen.size());
   result.total_votes = static_cast<std::uint32_t>(seen.size());

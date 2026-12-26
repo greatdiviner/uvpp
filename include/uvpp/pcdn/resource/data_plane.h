@@ -20,7 +20,7 @@
 /// 2. **任何一项校验失败都不得发数据**：状态码要说清是哪一项（§3.5 的 0..18）。
 /// 3. **`piece_id` 是全局编号**，`piece_id / 8192` 必须等于请求的 `block_id`；
 ///    批次里只要有一个非法 piece，整批拒绝（v1 不返回部分结果）。
-/// 4. **删除命令先看本地 hash**：本地已经对了（== `ExpectedBlockHash`）就跳过不删；
+/// 4. **删除命令先看本地 hash**：本地已经对了（== `ExpectedBlockSha256`）就跳过不删；
 ///    只等于 `TargetBadHash` 才隔离/删除；都不等就停下报异常。
 ///    `Succeeded` 由 `Result` 决定：0/1/2/3 → 1，4/5/6/7 → 0。
 
@@ -50,7 +50,7 @@ namespace resource {
 struct UVPP_API BlockRequest {
   std::string file_id;          ///< `0x0001`
   std::uint32_t block_id = 0;   ///< `0x0002`
-  Digest block_hash{};          ///< `0x0003`
+  Digest block_sha256{};          ///< `0x0003`
   std::uint64_t request_id = 0; ///< `0x0004`
   std::string ticket;           ///< `0x0005`
   std::uint8_t priority = 0;    ///< `0x0006`
@@ -60,9 +60,9 @@ struct UVPP_API BlockRequest {
 inline constexpr std::uint8_t kAcceptAccepted = 0;
 
 struct UVPP_API BlockResponse {
-  Digest file_digest{};               ///< `0x0001`
+  Digest file_id_sha256{};               ///< `0x0001`
   std::uint32_t block_id = 0;         ///< `0x0002`
-  Digest block_hash{};                ///< `0x0003`
+  Digest block_sha256{};                ///< `0x0003`
   std::uint64_t total_size = 0;       ///< `0x0004`
   std::uint64_t block_size = kBlockSize;  ///< `0x0005`
   std::uint64_t piece_size = kPieceSize;  ///< `0x0006`
@@ -83,20 +83,20 @@ struct UVPP_API NodeBlockContext {
   bool resource_present = false;
   /// 本地该资源的摘要。`resource_present` 为真时必须等于 `SHA256(request.file_id)`，
   /// 否则就是"两个不同资源算出同一个 digest"或存储损坏——拒绝并记录。
-  Digest local_file_digest{};
+  Digest local_file_id_sha256{};
   std::uint64_t total_size = 0;
   bool block_present = false;
   /// 块内全部 piece 已落盘（`block_present` 为真但 piece 不全 → 数据不完整，不是不存在）。
   bool block_complete = false;
   /// 本地该块已确认的 hash（`block_present` 为真时有效）。
-  Digest local_block_hash{};
+  Digest local_block_sha256{};
 };
 
 /// 节点侧判定结果。`accepted == false` 时 `status` 给出 §3.5 的拒绝码。
 struct UVPP_API BlockDecision {
   bool accepted = false;
   Status status = Status::kOk;
-  Digest file_digest{};
+  Digest file_id_sha256{};
   std::uint32_t block_piece_count = 0;
   std::uint64_t total_size = 0;
 };
@@ -114,7 +114,7 @@ UVPP_API BlockDecision DecideBlockRequest(const BlockRequest& request,
 /// 失败返回 `UV_EPROTO`：这是对端回了一份自相矛盾的元数据，调用方应直接换节点。
 UVPP_API Result<void> CheckBlockResponse(const BlockResponse& response,
                                          const BlockRequest& request,
-                                         const Digest& expected_file_digest,
+                                         const Digest& expected_file_id_sha256,
                                          std::uint64_t total_size);
 
 // ---------------------------------------------------------------------------
@@ -151,7 +151,7 @@ struct UVPP_API PieceData {
 };
 
 struct UVPP_API PieceResponse {
-  Digest file_digest{};                ///< `0x0001`
+  Digest file_id_sha256{};                ///< `0x0001`
   std::uint32_t block_id = 0;          ///< `0x0002`
   std::vector<PieceData> pieces;       ///< `0x0003` 重复
   std::uint64_t request_id = 0;        ///< `0x0004`
@@ -209,9 +209,9 @@ enum class DeleteResult : std::uint8_t {
 UVPP_API bool DeleteSucceeded(DeleteResult result) noexcept;
 
 struct UVPP_API DeleteBlockCommandRequest {
-  Digest file_digest{};            ///< `0x0001`
+  Digest file_id_sha256{};            ///< `0x0001`
   std::uint32_t block_id = 0;      ///< `0x0002`
-  Digest expected_block_hash{};    ///< `0x0003` 正确 hash
+  Digest expected_block_sha256{};    ///< `0x0003` 正确 hash
   Digest target_bad_hash{};        ///< `0x0004` 节点上报的错误 hash
   std::string command_id;          ///< `0x0005`
   std::string reason;              ///< `0x0006`
@@ -224,7 +224,7 @@ struct UVPP_API DeleteBlockCommandRequest {
 
 struct UVPP_API DeleteBlockCommandResponse {
   std::string command_id;          ///< `0x0001`
-  Digest file_digest{};            ///< `0x0002`
+  Digest file_id_sha256{};            ///< `0x0002`
   std::uint32_t block_id = 0;      ///< `0x0003`
   std::uint8_t succeeded = 0;      ///< `0x0004`
   std::uint8_t result = 0;         ///< `0x0005`
@@ -272,7 +272,7 @@ UVPP_API DeleteBlockCommandResponse BuildDeleteResponse(const DeleteBlockCommand
 /// 响应自洽性检查：`result ∈ 0..7`，且 `succeeded == DeleteSucceeded(result)`，否则 `UV_EPROTO`。
 UVPP_API Result<void> ValidateDeleteResponse(const DeleteBlockCommandResponse& response);
 
-/// 源站复核：请求带了 `SourceUrl` 时重算 `SHA256(file_id)` 并比对 `FileDigest`。
+/// 源站复核：请求带了 `SourceUrl` 时重算 `SHA256(file_id)` 并比对 `FileIdSha256`。
 /// 空 `source_url` → 跳过（返回 OK）。无法解析的 URL 按 `UV_EINVAL` 拒绝。
 UVPP_API Result<void> VerifyDeleteSourceUrl(const DeleteBlockCommandRequest& request);
 

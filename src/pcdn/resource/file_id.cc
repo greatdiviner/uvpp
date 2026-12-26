@@ -124,13 +124,13 @@ Result<FileIdentity> BuildFileId(std::string_view url) {
   identity.file_id = identity.host;
   identity.file_id.append(path);
 
-  auto digest = FileDigest(identity.file_id);
+  auto digest = FileIdSha256(identity.file_id);
   if (!digest) return Error(digest.error());
   identity.digest = *digest;
   return identity;
 }
 
-Result<Digest> FileDigest(std::string_view file_id) {
+Result<Digest> FileIdSha256(std::string_view file_id) {
   const auto bytes = std::span<const std::byte>(
       reinterpret_cast<const std::byte*>(file_id.data()), file_id.size());
   auto raw = hash::Digest(hash::Algorithm::kSha256, bytes);

@@ -168,7 +168,7 @@ UVPP_TEST(resource_catalog, register_is_idempotent_and_rejects_size_change) {
     ctx.created_first = first.has_value() && first->created;
     if (first) {
       ctx.file_id = first->entry.file_id;
-      ctx.digest = first->entry.file_digest;
+      ctx.digest = first->entry.file_id_sha256;
       ctx.source_url = first->entry.source_url;
       ctx.created_second = false;
     }
@@ -224,8 +224,8 @@ UVPP_TEST(resource_catalog, list_pages_by_digest_order) {
   CHECK_EQ(ctx.page0.size(), std::size_t{2});
   CHECK_EQ(ctx.page1.size(), std::size_t{1});
   // 分页必须按 digest 升序且不重复：page0 的最大值 < page1 的最小值。
-  CHECK_TRUE(ctx.page0[0].file_digest <= ctx.page0[1].file_digest);
-  CHECK_TRUE(ctx.page0[1].file_digest <= ctx.page1[0].file_digest);
+  CHECK_TRUE(ctx.page0[0].file_id_sha256 <= ctx.page0[1].file_id_sha256);
+  CHECK_TRUE(ctx.page0[1].file_id_sha256 <= ctx.page1[0].file_id_sha256);
   CHECK_EQ(ctx.block_count, std::uint64_t{1});
 
   thread.RunInLoopSync([&] {});
@@ -251,9 +251,9 @@ UVPP_TEST(resource_catalog, block_authority_freezes_confirmed_hash) {
 
   CHECK_TRUE(RunOnLoop(thread, [&]() -> Task<void> {
     BlockAuthority authority;
-    authority.file_digest = ctx.digest;
+    authority.file_id_sha256 = ctx.digest;
     authority.block_id = 0;
-    authority.block_hash = MakeDigest(0x22);
+    authority.block_sha256 = MakeDigest(0x22);
     authority.total_size = 2 * kBlockSize;
     authority.block_length = kBlockSize;
     authority.status = BlockStatus::kConfirmed;
@@ -267,14 +267,14 @@ UVPP_TEST(resource_catalog, block_authority_freezes_confirmed_hash) {
       ctx.same_hash_ok = true;
     }
     BlockAuthority conflicting = authority;
-    conflicting.block_hash = MakeDigest(0x23);
+    conflicting.block_sha256 = MakeDigest(0x23);
     if (auto put = co_await ctx.catalog->PutBlockAuthority(conflicting); !put) {
       ctx.conflicting_error = put.error();
     }
     BlockAuthority second;
-    second.file_digest = ctx.digest;
+    second.file_id_sha256 = ctx.digest;
     second.block_id = 1;
-    second.block_hash = MakeDigest(0x24);
+    second.block_sha256 = MakeDigest(0x24);
     second.total_size = 2 * kBlockSize;
     second.block_length = kBlockSize;
     second.status = BlockStatus::kDegraded;
@@ -291,7 +291,7 @@ UVPP_TEST(resource_catalog, block_authority_freezes_confirmed_hash) {
   CHECK_EQ(ctx.conflicting_error, UV_EEXIST);
   CHECK_TRUE(ctx.stored.has_value());
   if (ctx.stored) {
-    CHECK_EQ(std::memcmp(ctx.stored->block_hash.data(), MakeDigest(0x22).data(), 32), 0);
+    CHECK_EQ(std::memcmp(ctx.stored->block_sha256.data(), MakeDigest(0x22).data(), 32), 0);
   }
   CHECK_EQ(ctx.page.size(), std::size_t{2});
   CHECK_EQ(ctx.page[1].block_id, std::uint32_t{1});
@@ -324,7 +324,7 @@ UVPP_TEST(resource_catalog, deploy_task_votes_and_replicas_are_auditable) {
   CHECK_TRUE(RunOnLoop(thread, [&]() -> Task<void> {
     uvpp::pcdn::resource::DeployTaskRow task;
     task.task_id = ctx.task_id;
-    task.file_digest = ctx.digest;
+    task.file_id_sha256 = ctx.digest;
     task.block_id = 0;
     task.source_url = "https://example.com/x?token=abc";
     task.status = FileStatus::kDeploying;
@@ -332,7 +332,7 @@ UVPP_TEST(resource_catalog, deploy_task_votes_and_replicas_are_auditable) {
 
     VoteRow vote;
     vote.task_id = ctx.task_id;
-    vote.file_digest = ctx.digest;
+    vote.file_id_sha256 = ctx.digest;
     vote.block_id = 0;
     vote.node_id = "node-a";
     vote.reported_hash = MakeDigest(0x32);
@@ -351,7 +351,7 @@ UVPP_TEST(resource_catalog, deploy_task_votes_and_replicas_are_auditable) {
     if (!missing) ctx.update_missing = missing.error();
 
     ReplicaRow replica;
-    replica.file_digest = ctx.digest;
+    replica.file_id_sha256 = ctx.digest;
     replica.block_id = 0;
     replica.node_id = "node-a";
     replica.endpoint_ref = "1.2.3.4:9000";
@@ -425,8 +425,8 @@ UVPP_TEST(resource_catalog, rebuild_repopulates_redis_and_hides_plaintext) {
     auto a = co_await RegisterNamed(*ctx.catalog, ctx.url_a, ctx.total_a, 1);
     auto b = co_await RegisterNamed(*ctx.catalog, ctx.url_b, ctx.total_b, 1);
     if (!a || !b) co_return;
-    ctx.digest_a = a->entry.file_digest;
-    ctx.digest_b = b->entry.file_digest;
+    ctx.digest_a = a->entry.file_id_sha256;
+    ctx.digest_b = b->entry.file_id_sha256;
     (void)co_await ctx.catalog->UpdateResourceStatus(ctx.digest_a, FileStatus::kReady, 2);
     (void)co_await ctx.catalog->UpdateResourceStatus(ctx.digest_b, FileStatus::kReady, 2);
 
@@ -435,9 +435,9 @@ UVPP_TEST(resource_catalog, rebuild_repopulates_redis_and_hides_plaintext) {
       auto layout = uvpp::pcdn::resource::BlockLayout::At(ctx.total_a, id);
       if (!layout) co_return;
       BlockAuthority authority;
-      authority.file_digest = ctx.digest_a;
+      authority.file_id_sha256 = ctx.digest_a;
       authority.block_id = id;
-      authority.block_hash = MakeDigest(static_cast<std::uint8_t>(0x40 + id));
+      authority.block_sha256 = MakeDigest(static_cast<std::uint8_t>(0x40 + id));
       authority.total_size = ctx.total_a;
       authority.block_length = layout->length;
       authority.status = BlockStatus::kConfirmed;
@@ -447,21 +447,21 @@ UVPP_TEST(resource_catalog, rebuild_repopulates_redis_and_hides_plaintext) {
         co_return;
       }
       ReplicaRow replica;
-      replica.file_digest = ctx.digest_a;
+      replica.file_id_sha256 = ctx.digest_a;
       replica.block_id = id;
       replica.node_id = "node-" + std::to_string(id);
       replica.endpoint_ref = "10.0.0." + std::to_string(id + 1) + ":9000";
       replica.state = ReplicaState::kReady;
-      replica.reported_hash = authority.block_hash;
+      replica.reported_hash = authority.block_sha256;
       replica.load = 7;
       (void)co_await ctx.catalog->PutReplica(replica);
     }
     auto b_layout = uvpp::pcdn::resource::BlockLayout::At(ctx.total_b, 0);
     if (!b_layout) co_return;
     BlockAuthority authority_b;
-    authority_b.file_digest = ctx.digest_b;
+    authority_b.file_id_sha256 = ctx.digest_b;
     authority_b.block_id = 0;
-    authority_b.block_hash = MakeDigest(0x5A);
+    authority_b.block_sha256 = MakeDigest(0x5A);
     authority_b.total_size = ctx.total_b;
     authority_b.block_length = b_layout->length;
     authority_b.status = BlockStatus::kConfirmed;
@@ -542,13 +542,13 @@ UVPP_TEST(resource_catalog, rebuild_skips_inconsistent_authority_blocks) {
   CHECK_TRUE(RunOnLoop(thread, [&]() -> Task<void> {
     auto registered = co_await RegisterNamed(*ctx.catalog, "https://example.com/skip", kBlockSize, 1);
     if (!registered) co_return;
-    const Digest digest = registered->entry.file_digest;
+    const Digest digest = registered->entry.file_id_sha256;
     (void)co_await ctx.catalog->UpdateResourceStatus(digest, FileStatus::kReady, 2);
 
     BlockAuthority good;
-    good.file_digest = digest;
+    good.file_id_sha256 = digest;
     good.block_id = 0;
-    good.block_hash = MakeDigest(0x61);
+    good.block_sha256 = MakeDigest(0x61);
     good.total_size = kBlockSize;
     good.block_length = kBlockSize;
     good.status = BlockStatus::kConfirmed;
@@ -559,12 +559,12 @@ UVPP_TEST(resource_catalog, rebuild_skips_inconsistent_authority_blocks) {
     // 用同一份 digest 造"坏块"会把上面那条好块覆盖掉。
     auto other = co_await RegisterNamed(*ctx.catalog, "https://example.com/skip2", 2 * kBlockSize, 1);
     if (!other) co_return;
-    const Digest other_digest = other->entry.file_digest;
+    const Digest other_digest = other->entry.file_id_sha256;
     (void)co_await ctx.catalog->UpdateResourceStatus(other_digest, FileStatus::kReady, 2);
     BlockAuthority bad;
-    bad.file_digest = other_digest;
+    bad.file_id_sha256 = other_digest;
     bad.block_id = 0;
-    bad.block_hash = MakeDigest(0x62);
+    bad.block_sha256 = MakeDigest(0x62);
     bad.total_size = 2 * kBlockSize;
     bad.block_length = 1;  // 真实布局是 kBlockSize
     bad.status = BlockStatus::kConfirmed;
@@ -666,9 +666,9 @@ UVPP_TEST(resource_catalog, pg_block_authority_conflict_surfaces_as_eexist) {
 
   CHECK_TRUE(RunOnLoop(thread, [&]() -> Task<void> {
     BlockAuthority authority;
-    authority.file_digest = MakeDigest(0x72);
+    authority.file_id_sha256 = MakeDigest(0x72);
     authority.block_id = 1;
-    authority.block_hash = MakeDigest(0x73);
+    authority.block_sha256 = MakeDigest(0x73);
     authority.total_size = 2 * kBlockSize;
     authority.block_length = kBlockSize;
     authority.status = BlockStatus::kConfirmed;
@@ -680,7 +680,7 @@ UVPP_TEST(resource_catalog, pg_block_authority_conflict_surfaces_as_eexist) {
     }
     // 第二条：SQL 的 WHERE 拦下（已确认 hash 不同）→ 零行 → UV_EEXIST。
     ctx.pg->script.push_back(PgResult{});
-    authority.block_hash = MakeDigest(0x74);
+    authority.block_sha256 = MakeDigest(0x74);
     if (auto put = co_await ctx.catalog->PutBlockAuthority(authority); !put) {
       ctx.conflict = put.error();
     }
@@ -738,8 +738,8 @@ UVPP_TEST(resource_catalog, pg_find_and_list_map_rows) {
   CHECK_TRUE(ctx.found);
   CHECK_EQ(ctx.block_count, std::uint64_t{1});
   CHECK_EQ(ctx.listed, std::size_t{1});
-  CHECK_TRUE(pg.calls[0].sql.find("WHERE file_digest = $1::bytea") != std::string::npos);
-  CHECK_TRUE(pg.calls[1].sql.find("ORDER BY file_digest LIMIT $1::bigint OFFSET $2::bigint") !=
+  CHECK_TRUE(pg.calls[0].sql.find("WHERE file_id_sha256 = $1::bytea") != std::string::npos);
+  CHECK_TRUE(pg.calls[1].sql.find("ORDER BY file_id_sha256 LIMIT $1::bigint OFFSET $2::bigint") !=
              std::string::npos);
 
   thread.RunInLoopSync([&] {});

@@ -165,7 +165,7 @@ Result<NodeEntry> DecodeNodeEntry(std::span<const std::uint8_t> body) {
 
 Result<std::vector<std::uint8_t>> EncodeBlockLocation(const BlockLocation& location) {
   TlvWriter writer(nullptr, ResponseLimits());
-  writer.u32(0x0201, location.block_id).digest(0x0202, location.block_hash);
+  writer.u32(0x0201, location.block_id).digest(0x0202, location.block_sha256);
   for (const NodeEntry& node : location.nodes) {
     auto child = EncodeNodeEntry(node);
     if (!child) return Error(child.error());
@@ -195,7 +195,7 @@ Result<BlockLocation> DecodeBlockLocation(std::span<const std::uint8_t> body) {
       case 0x0202: {
         auto value = reader.AsDigest();
         if (!value) return Error(value.error());
-        std::copy(value->begin(), value->end(), location.block_hash.begin());
+        std::copy(value->begin(), value->end(), location.block_sha256.begin());
         break;
       }
       case 0x0203: {
@@ -358,7 +358,7 @@ Result<std::vector<std::uint8_t>> EncodeNodeListResponse(const NodeListResponse&
     return Error(UV_EINVAL);
   }
   TlvWriter writer(nullptr, ResponseLimits());
-  writer.digest(0x0001, response.file_digest)
+  writer.digest(0x0001, response.file_id_sha256)
       .u64(0x0002, response.total_size)
       .u64(0x0003, response.block_size)
       .u64(0x0004, response.piece_size)
@@ -391,7 +391,7 @@ Result<NodeListResponse> DecodeNodeListResponse(std::span<const std::uint8_t> pa
       case 0x0001: {
         auto value = reader.AsDigest();
         if (!value) return Error(value.error());
-        std::copy(value->begin(), value->end(), response.file_digest.begin());
+        std::copy(value->begin(), value->end(), response.file_id_sha256.begin());
         break;
       }
       case 0x0002: {
@@ -630,7 +630,7 @@ constexpr std::uint16_t kTicketContainerSignature = 0x0002;
 
 Result<std::vector<std::uint8_t>> EncodeTicketPayload(const TicketGrant& grant) {
   TlvWriter writer;
-  writer.digest(0x0001, grant.file_digest)
+  writer.digest(0x0001, grant.file_id_sha256)
       .u32(0x0002, grant.block_first)
       .u32(0x0003, grant.block_count);
   if (!grant.block_ids.empty()) {
@@ -668,7 +668,7 @@ Result<TicketGrant> DecodeTicketPayload(std::span<const std::uint8_t> body) {
         if (!dup) return Error(dup.error());
         auto value = reader.AsDigest();
         if (!value) return Error(value.error());
-        std::copy(value->begin(), value->end(), grant.file_digest.begin());
+        std::copy(value->begin(), value->end(), grant.file_id_sha256.begin());
         has_digest = true;
         break;
       }
@@ -739,7 +739,7 @@ Result<TicketGrant> DecodeTicketPayload(std::span<const std::uint8_t> body) {
     }
   }
   if (!has_digest || !has_issued || !has_expires) return Error(UV_EPROTO);
-  if (IsZeroDigest(grant.file_digest)) return Error(UV_EPROTO);
+  if (IsZeroDigest(grant.file_id_sha256)) return Error(UV_EPROTO);
   if (!grant.block_ids.empty() && grant.block_count != 0) return Error(UV_EPROTO);
   return grant;
 }
@@ -749,7 +749,7 @@ Result<TicketGrant> DecodeTicketPayload(std::span<const std::uint8_t> body) {
 Result<IssuedTicket> IssueTicket(const TicketGrant& grant, TicketSignerPort& signer,
                                  std::int64_t now_unix) {
   if (grant.expires_at <= now_unix) return Error(UV_EINVAL);
-  if (IsZeroDigest(grant.file_digest)) return Error(UV_EINVAL);
+  if (IsZeroDigest(grant.file_id_sha256)) return Error(UV_EINVAL);
   if (!grant.block_ids.empty() && grant.block_count != 0) return Error(UV_EINVAL);
   auto payload = EncodeTicketPayload(grant);
   if (!payload) return Error(payload.error());
@@ -816,7 +816,7 @@ Result<TicketGrant> VerifyTicket(std::string_view ticket, TicketSignerPort& sign
   if (grant->expires_at <= now_unix) return Error(UV_EACCES);
   if (grant->issued_at > now_unix) return Error(UV_EACCES);  // 未来票据：时钟或伪造
 
-  if (!IsZeroDigest(check.file_digest) && grant->file_digest != check.file_digest) {
+  if (!IsZeroDigest(check.file_id_sha256) && grant->file_id_sha256 != check.file_id_sha256) {
     return Error(UV_EACCES);
   }
   if (check.check_block && !TicketCovers(*grant, check.block_id)) return Error(UV_EACCES);

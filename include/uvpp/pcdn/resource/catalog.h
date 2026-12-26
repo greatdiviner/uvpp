@@ -53,7 +53,7 @@ namespace resource {
 
 /// `resource_catalog` 一行。
 struct UVPP_API CatalogEntry {
-  Digest file_digest{};        ///< 主键
+  Digest file_id_sha256{};        ///< 主键
   std::string file_id;         ///< 审计与接入查询用，**不写 Redis**
   std::string source_url;      ///< 完整回源 URL，含必要 query
   std::uint64_t total_size = 0;
@@ -74,14 +74,14 @@ struct UVPP_API ResourceRegistration {
 /// 一次接入的结果：新接入还是命中已有条目。
 struct UVPP_API RegistrationResult {
   CatalogEntry entry;
-  bool created = false;  ///< false = 同 `file_digest` 已存在，本次只更新大小/URL
+  bool created = false;  ///< false = 同 `file_id_sha256` 已存在，本次只更新大小/URL
 };
 
 /// `block_index_authority` 一行。
 struct UVPP_API BlockAuthority {
-  Digest file_digest{};
+  Digest file_id_sha256{};
   std::uint32_t block_id = 0;
-  Digest block_hash{};       ///< 落盘原始字节的 SHA-256（§7.4-6）
+  Digest block_sha256{};       ///< 落盘原始字节的 SHA-256（§7.4-6）
   std::uint64_t total_size = 0;
   std::uint64_t block_length = 0;  ///< PG 里显式存；Redis 侧由布局算，不存
   BlockStatus status = BlockStatus::kPendingVerification;
@@ -93,7 +93,7 @@ struct UVPP_API BlockAuthority {
 /// `deployment_task` 一行。`task_id` 是 32 字节随机标识，按原始字节存。
 struct UVPP_API DeployTaskRow {
   std::string task_id;
-  Digest file_digest{};
+  Digest file_id_sha256{};
   std::uint32_t block_id = 0;
   std::string source_url;
   FileStatus status = FileStatus::kDeploying;
@@ -104,7 +104,7 @@ struct UVPP_API DeployTaskRow {
 /// `block_vote` 一行。
 struct UVPP_API VoteRow {
   std::string task_id;
-  Digest file_digest{};
+  Digest file_id_sha256{};
   std::uint32_t block_id = 0;
   std::string node_id;
   Digest reported_hash{};
@@ -114,7 +114,7 @@ struct UVPP_API VoteRow {
 
 /// `block_replica` 一行。
 struct UVPP_API ReplicaRow {
-  Digest file_digest{};
+  Digest file_id_sha256{};
   std::uint32_t block_id = 0;
   std::string node_id;
   std::string endpoint_ref;
@@ -144,25 +144,25 @@ class UVPP_API ResourceCatalog {
   ResourceCatalog(const ResourceCatalog&) = delete;
   ResourceCatalog& operator=(const ResourceCatalog&) = delete;
 
-  /// 资源接入：输入完整 source URL 与探测到的大小，返回 `file_digest`。
+  /// 资源接入：输入完整 source URL 与探测到的大小，返回 `file_id_sha256`。
   ///
-  /// 同一 `file_digest` 再次接入不报错也不产生第二行：只刷新 `total_size` / `source_url`
+  /// 同一 `file_id_sha256` 再次接入不报错也不产生第二行：只刷新 `total_size` / `source_url`
   /// 与 `updated_at`（签名 URL 会变，这正是要把 URL 留在 PG 的原因）。
   /// `total_size` 变小是不可接受的（同一个 `file_id` 指向了不同长度的内容）→ `UV_EINVAL`。
   virtual Task<Result<RegistrationResult>> RegisterResource(ResourceRegistration registration,
                                                             std::uint64_t now) = 0;
-  virtual Task<Result<std::optional<CatalogEntry>>> FindResource(const Digest& file_digest) = 0;
-  /// 按 `file_digest` 字节序分页。用于重建索引与运维全量扫描。
+  virtual Task<Result<std::optional<CatalogEntry>>> FindResource(const Digest& file_id_sha256) = 0;
+  /// 按 `file_id_sha256` 字节序分页。用于重建索引与运维全量扫描。
   virtual Task<Result<std::vector<CatalogEntry>>> ListResources(std::uint64_t offset,
                                                                std::uint64_t limit) = 0;
-  virtual Task<Result<void>> UpdateResourceStatus(const Digest& file_digest, FileStatus status,
+  virtual Task<Result<void>> UpdateResourceStatus(const Digest& file_id_sha256, FileStatus status,
                                                   std::uint64_t now) = 0;
 
   virtual Task<Result<void>> PutBlockAuthority(BlockAuthority authority) = 0;
-  virtual Task<Result<std::optional<BlockAuthority>>> GetBlockAuthority(const Digest& file_digest,
+  virtual Task<Result<std::optional<BlockAuthority>>> GetBlockAuthority(const Digest& file_id_sha256,
                                                                        std::uint32_t block_id) = 0;
   /// 按 `block_id` 升序分页。
-  virtual Task<Result<std::vector<BlockAuthority>>> ListBlockAuthority(const Digest& file_digest,
+  virtual Task<Result<std::vector<BlockAuthority>>> ListBlockAuthority(const Digest& file_id_sha256,
                                                                       std::uint64_t offset,
                                                                       std::uint64_t limit) = 0;
 
@@ -176,9 +176,9 @@ class UVPP_API ResourceCatalog {
   virtual Task<Result<std::vector<VoteRow>>> ListVotes(std::string_view task_id) = 0;
 
   virtual Task<Result<void>> PutReplica(ReplicaRow replica) = 0;
-  virtual Task<Result<std::vector<ReplicaRow>>> ListReplicas(const Digest& file_digest,
+  virtual Task<Result<std::vector<ReplicaRow>>> ListReplicas(const Digest& file_id_sha256,
                                                             std::uint32_t block_id) = 0;
-  virtual Task<Result<void>> DeleteReplica(const Digest& file_digest, std::uint32_t block_id,
+  virtual Task<Result<void>> DeleteReplica(const Digest& file_id_sha256, std::uint32_t block_id,
                                            std::string_view node_id) = 0;
 
  protected:
@@ -197,16 +197,16 @@ class UVPP_API MemoryCatalog : public ResourceCatalog {
 
   Task<Result<RegistrationResult>> RegisterResource(ResourceRegistration registration,
                                                     std::uint64_t now) override;
-  Task<Result<std::optional<CatalogEntry>>> FindResource(const Digest& file_digest) override;
+  Task<Result<std::optional<CatalogEntry>>> FindResource(const Digest& file_id_sha256) override;
   Task<Result<std::vector<CatalogEntry>>> ListResources(std::uint64_t offset,
                                                         std::uint64_t limit) override;
-  Task<Result<void>> UpdateResourceStatus(const Digest& file_digest, FileStatus status,
+  Task<Result<void>> UpdateResourceStatus(const Digest& file_id_sha256, FileStatus status,
                                           std::uint64_t now) override;
 
   Task<Result<void>> PutBlockAuthority(BlockAuthority authority) override;
-  Task<Result<std::optional<BlockAuthority>>> GetBlockAuthority(const Digest& file_digest,
+  Task<Result<std::optional<BlockAuthority>>> GetBlockAuthority(const Digest& file_id_sha256,
                                                                 std::uint32_t block_id) override;
-  Task<Result<std::vector<BlockAuthority>>> ListBlockAuthority(const Digest& file_digest,
+  Task<Result<std::vector<BlockAuthority>>> ListBlockAuthority(const Digest& file_id_sha256,
                                                                std::uint64_t offset,
                                                                std::uint64_t limit) override;
 
@@ -219,9 +219,9 @@ class UVPP_API MemoryCatalog : public ResourceCatalog {
   Task<Result<std::vector<VoteRow>>> ListVotes(std::string_view task_id) override;
 
   Task<Result<void>> PutReplica(ReplicaRow replica) override;
-  Task<Result<std::vector<ReplicaRow>>> ListReplicas(const Digest& file_digest,
+  Task<Result<std::vector<ReplicaRow>>> ListReplicas(const Digest& file_id_sha256,
                                                      std::uint32_t block_id) override;
-  Task<Result<void>> DeleteReplica(const Digest& file_digest, std::uint32_t block_id,
+  Task<Result<void>> DeleteReplica(const Digest& file_id_sha256, std::uint32_t block_id,
                                    std::string_view node_id) override;
 
   std::size_t resource_count() const noexcept { return resources_.size(); }
@@ -281,16 +281,16 @@ class UVPP_API PgCatalog : public ResourceCatalog {
 
   Task<Result<RegistrationResult>> RegisterResource(ResourceRegistration registration,
                                                     std::uint64_t now) override;
-  Task<Result<std::optional<CatalogEntry>>> FindResource(const Digest& file_digest) override;
+  Task<Result<std::optional<CatalogEntry>>> FindResource(const Digest& file_id_sha256) override;
   Task<Result<std::vector<CatalogEntry>>> ListResources(std::uint64_t offset,
                                                         std::uint64_t limit) override;
-  Task<Result<void>> UpdateResourceStatus(const Digest& file_digest, FileStatus status,
+  Task<Result<void>> UpdateResourceStatus(const Digest& file_id_sha256, FileStatus status,
                                           std::uint64_t now) override;
 
   Task<Result<void>> PutBlockAuthority(BlockAuthority authority) override;
-  Task<Result<std::optional<BlockAuthority>>> GetBlockAuthority(const Digest& file_digest,
+  Task<Result<std::optional<BlockAuthority>>> GetBlockAuthority(const Digest& file_id_sha256,
                                                                 std::uint32_t block_id) override;
-  Task<Result<std::vector<BlockAuthority>>> ListBlockAuthority(const Digest& file_digest,
+  Task<Result<std::vector<BlockAuthority>>> ListBlockAuthority(const Digest& file_id_sha256,
                                                                std::uint64_t offset,
                                                                std::uint64_t limit) override;
 
@@ -303,9 +303,9 @@ class UVPP_API PgCatalog : public ResourceCatalog {
   Task<Result<std::vector<VoteRow>>> ListVotes(std::string_view task_id) override;
 
   Task<Result<void>> PutReplica(ReplicaRow replica) override;
-  Task<Result<std::vector<ReplicaRow>>> ListReplicas(const Digest& file_digest,
+  Task<Result<std::vector<ReplicaRow>>> ListReplicas(const Digest& file_id_sha256,
                                                      std::uint32_t block_id) override;
-  Task<Result<void>> DeleteReplica(const Digest& file_digest, std::uint32_t block_id,
+  Task<Result<void>> DeleteReplica(const Digest& file_id_sha256, std::uint32_t block_id,
                                    std::string_view node_id) override;
 
  private:
@@ -337,7 +337,7 @@ struct UVPP_API RebuildReport {
 /// + `block_replica` → block value。
 ///
 /// 不做的事（刻意的）：
-/// * 不猜 `block_hash`：权威表里没有就跳过并计数，绝不用"全零哈希"顶替。
+/// * 不猜 `block_sha256`：权威表里没有就跳过并计数，绝不用"全零哈希"顶替。
 /// * 不给 `deploying` 之前的条目写长 TTL：状态不是 ready/partial 的按短 TTL 写。
 /// * 不在重建时改权威表：这是单向的 PG → Redis，失败只影响缓存。
 UVPP_API Task<Result<RebuildReport>> RebuildRedisIndex(ResourceCatalog& catalog, RedisIndex& index,

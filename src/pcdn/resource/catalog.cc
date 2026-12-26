@@ -149,7 +149,7 @@ Result<Digest> PgDecodeDigest(std::string_view text) {
 std::string_view PgSchemaSql() {
   return R"sql(
 CREATE TABLE IF NOT EXISTS resource_catalog (
-    file_digest BYTEA PRIMARY KEY,
+    file_id_sha256 BYTEA PRIMARY KEY,
     file_id TEXT NOT NULL,
     source_url TEXT NOT NULL,
     total_size BIGINT NOT NULL,
@@ -162,21 +162,21 @@ CREATE TABLE IF NOT EXISTS resource_catalog (
 );
 
 CREATE TABLE IF NOT EXISTS block_index_authority (
-    file_digest BYTEA NOT NULL REFERENCES resource_catalog(file_digest),
+    file_id_sha256 BYTEA NOT NULL REFERENCES resource_catalog(file_id_sha256),
     block_id INTEGER NOT NULL,
-    block_hash BYTEA NOT NULL,
+    block_sha256 BYTEA NOT NULL,
     total_size BIGINT NOT NULL,
     block_length BIGINT NOT NULL,
     status SMALLINT NOT NULL,
     confirmed_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (file_digest, block_id)
+    PRIMARY KEY (file_id_sha256, block_id)
 );
 
 CREATE TABLE IF NOT EXISTS deployment_task (
     task_id BYTEA PRIMARY KEY,
-    file_digest BYTEA NOT NULL REFERENCES resource_catalog(file_digest),
+    file_id_sha256 BYTEA NOT NULL REFERENCES resource_catalog(file_id_sha256),
     block_id INTEGER NOT NULL,
     source_url TEXT NOT NULL,
     status SMALLINT NOT NULL,
@@ -187,7 +187,7 @@ CREATE TABLE IF NOT EXISTS deployment_task (
 CREATE TABLE IF NOT EXISTS block_vote (
     id BIGSERIAL PRIMARY KEY,
     task_id BYTEA NOT NULL REFERENCES deployment_task(task_id),
-    file_digest BYTEA NOT NULL,
+    file_id_sha256 BYTEA NOT NULL,
     block_id INTEGER NOT NULL,
     node_id BYTEA NOT NULL,
     reported_hash BYTEA NOT NULL,
@@ -197,7 +197,7 @@ CREATE TABLE IF NOT EXISTS block_vote (
 );
 
 CREATE TABLE IF NOT EXISTS block_replica (
-    file_digest BYTEA NOT NULL,
+    file_id_sha256 BYTEA NOT NULL,
     block_id INTEGER NOT NULL,
     node_id BYTEA NOT NULL,
     endpoint_ref BYTEA NOT NULL,
@@ -206,14 +206,14 @@ CREATE TABLE IF NOT EXISTS block_replica (
     last_report_at TIMESTAMPTZ,
     load_score INTEGER,
     weight INTEGER,
-    PRIMARY KEY (file_digest, block_id, node_id)
+    PRIMARY KEY (file_id_sha256, block_id, node_id)
 );
 
--- 重建索引时按 file_digest 顺序分页；block_id 升序分页。
+-- 重建索引时按 file_id_sha256 顺序分页；block_id 升序分页。
 CREATE INDEX IF NOT EXISTS block_index_authority_page
-    ON block_index_authority (file_digest, block_id);
+    ON block_index_authority (file_id_sha256, block_id);
 CREATE INDEX IF NOT EXISTS block_vote_task ON block_vote (task_id);
-CREATE INDEX IF NOT EXISTS block_replica_page ON block_replica (file_digest, block_id);
+CREATE INDEX IF NOT EXISTS block_replica_page ON block_replica (file_id_sha256, block_id);
 )sql";
 }
 
@@ -238,7 +238,7 @@ Task<Result<RegistrationResult>> MemoryCatalog::RegisterResource(ResourceRegistr
     co_return Error(blocks.error());
   }
   CatalogEntry entry;
-  entry.file_digest = identity->digest;
+  entry.file_id_sha256 = identity->digest;
   entry.file_id = identity->file_id;
   entry.source_url = std::move(registration.source_url);
   entry.total_size = registration.total_size;
@@ -247,7 +247,7 @@ Task<Result<RegistrationResult>> MemoryCatalog::RegisterResource(ResourceRegistr
   entry.created_at = now;
   entry.updated_at = now;
 
-  const auto key = DigestKey(entry.file_digest);
+  const auto key = DigestKey(entry.file_id_sha256);
   auto it = resources_.find(key);
   if (it == resources_.end()) {
     resources_.emplace(key, entry);
@@ -255,7 +255,7 @@ Task<Result<RegistrationResult>> MemoryCatalog::RegisterResource(ResourceRegistr
   }
   if (it->second.total_size != entry.total_size) {
     // 同一 file_id 指向不同长度：要么源站换了内容，要么接入参数错了。
-    // 两种都不能自动接受——索引里的 block_hash 全部作废。
+    // 两种都不能自动接受——索引里的 block_sha256 全部作废。
     co_return Error(UV_EINVAL);
   }
   it->second.source_url = entry.source_url;
@@ -263,8 +263,8 @@ Task<Result<RegistrationResult>> MemoryCatalog::RegisterResource(ResourceRegistr
   co_return Result<RegistrationResult>(RegistrationResult{it->second, false});
 }
 
-Task<Result<std::optional<CatalogEntry>>> MemoryCatalog::FindResource(const Digest& file_digest) {
-  auto it = resources_.find(DigestKey(file_digest));
+Task<Result<std::optional<CatalogEntry>>> MemoryCatalog::FindResource(const Digest& file_id_sha256) {
+  auto it = resources_.find(DigestKey(file_id_sha256));
   if (it == resources_.end()) {
     co_return Result<std::optional<CatalogEntry>>(std::nullopt);
   }
@@ -288,9 +288,9 @@ Task<Result<std::vector<CatalogEntry>>> MemoryCatalog::ListResources(std::uint64
   co_return Result<std::vector<CatalogEntry>>(std::move(out));
 }
 
-Task<Result<void>> MemoryCatalog::UpdateResourceStatus(const Digest& file_digest, FileStatus status,
+Task<Result<void>> MemoryCatalog::UpdateResourceStatus(const Digest& file_id_sha256, FileStatus status,
                                                        std::uint64_t now) {
-  auto it = resources_.find(DigestKey(file_digest));
+  auto it = resources_.find(DigestKey(file_id_sha256));
   if (it == resources_.end()) {
     co_return Error(UV_ENOENT);
   }
@@ -300,11 +300,11 @@ Task<Result<void>> MemoryCatalog::UpdateResourceStatus(const Digest& file_digest
 }
 
 Task<Result<void>> MemoryCatalog::PutBlockAuthority(BlockAuthority authority) {
-  const auto key = std::make_pair(DigestKey(authority.file_digest), authority.block_id);
+  const auto key = std::make_pair(DigestKey(authority.file_id_sha256), authority.block_id);
   auto it = blocks_.find(key);
   if (it != blocks_.end()) {
     const bool confirmed = it->second.status == BlockStatus::kConfirmed;
-    const bool same_hash = it->second.block_hash == authority.block_hash;
+    const bool same_hash = it->second.block_sha256 == authority.block_sha256;
     if (confirmed && !same_hash) {
       // 已确认的 hash 不允许被覆盖：否则"多节点一致确认"形同虚设（§7.4-5 的上游约束）。
       co_return Error(UV_EEXIST);
@@ -318,8 +318,8 @@ Task<Result<void>> MemoryCatalog::PutBlockAuthority(BlockAuthority authority) {
 }
 
 Task<Result<std::optional<BlockAuthority>>> MemoryCatalog::GetBlockAuthority(
-    const Digest& file_digest, std::uint32_t block_id) {
-  auto it = blocks_.find(std::make_pair(DigestKey(file_digest), block_id));
+    const Digest& file_id_sha256, std::uint32_t block_id) {
+  auto it = blocks_.find(std::make_pair(DigestKey(file_id_sha256), block_id));
   if (it == blocks_.end()) {
     co_return Result<std::optional<BlockAuthority>>(std::nullopt);
   }
@@ -327,8 +327,8 @@ Task<Result<std::optional<BlockAuthority>>> MemoryCatalog::GetBlockAuthority(
 }
 
 Task<Result<std::vector<BlockAuthority>>> MemoryCatalog::ListBlockAuthority(
-    const Digest& file_digest, std::uint64_t offset, std::uint64_t limit) {
-  const auto prefix = DigestKey(file_digest);
+    const Digest& file_id_sha256, std::uint64_t offset, std::uint64_t limit) {
+  const auto prefix = DigestKey(file_id_sha256);
   std::vector<BlockAuthority> out;
   std::uint64_t skipped = 0;
   for (const auto& item : blocks_) {  // std::map 已按 (digest, block_id) 升序
@@ -398,14 +398,14 @@ Task<Result<std::vector<VoteRow>>> MemoryCatalog::ListVotes(std::string_view tas
 }
 
 Task<Result<void>> MemoryCatalog::PutReplica(ReplicaRow replica) {
-  const auto key = std::make_pair(DigestKey(replica.file_digest), replica.block_id);
+  const auto key = std::make_pair(DigestKey(replica.file_id_sha256), replica.block_id);
   replicas_[key].insert_or_assign(replica.node_id, std::move(replica));
   co_return Result<void>{};
 }
 
-Task<Result<std::vector<ReplicaRow>>> MemoryCatalog::ListReplicas(const Digest& file_digest,
+Task<Result<std::vector<ReplicaRow>>> MemoryCatalog::ListReplicas(const Digest& file_id_sha256,
                                                                  std::uint32_t block_id) {
-  auto it = replicas_.find(std::make_pair(DigestKey(file_digest), block_id));
+  auto it = replicas_.find(std::make_pair(DigestKey(file_id_sha256), block_id));
   std::vector<ReplicaRow> out;
   if (it != replicas_.end()) {
     out.reserve(it->second.size());
@@ -416,9 +416,9 @@ Task<Result<std::vector<ReplicaRow>>> MemoryCatalog::ListReplicas(const Digest& 
   co_return Result<std::vector<ReplicaRow>>(std::move(out));
 }
 
-Task<Result<void>> MemoryCatalog::DeleteReplica(const Digest& file_digest, std::uint32_t block_id,
+Task<Result<void>> MemoryCatalog::DeleteReplica(const Digest& file_id_sha256, std::uint32_t block_id,
                                                 std::string_view node_id) {
-  auto it = replicas_.find(std::make_pair(DigestKey(file_digest), block_id));
+  auto it = replicas_.find(std::make_pair(DigestKey(file_id_sha256), block_id));
   if (it == replicas_.end() || it->second.erase(std::string(node_id)) == 0) {
     co_return Error(UV_ENOENT);
   }
@@ -432,48 +432,48 @@ Task<Result<void>> MemoryCatalog::DeleteReplica(const Digest& file_digest, std::
 namespace {
 
 constexpr std::string_view kSelectResource =
-    "SELECT coalesce(encode(file_digest,'hex'),''), file_id, source_url, total_size, block_size, "
+    "SELECT coalesce(encode(file_id_sha256,'hex'),''), file_id, source_url, total_size, block_size, "
     "piece_size, block_count, status, "
     "(EXTRACT(EPOCH FROM created_at))::bigint, (EXTRACT(EPOCH FROM updated_at))::bigint "
     "FROM resource_catalog ";
 
 constexpr std::string_view kUpsertResource =
     "INSERT INTO resource_catalog "
-    "(file_digest, file_id, source_url, total_size, block_size, piece_size, block_count, status) "
+    "(file_id_sha256, file_id, source_url, total_size, block_size, piece_size, block_count, status) "
     "VALUES ($1::bytea, $2, $3, $4::bigint, $5::integer, $6::integer, $7::bigint, $8::smallint) "
-    "ON CONFLICT (file_digest) DO UPDATE SET source_url = EXCLUDED.source_url, "
+    "ON CONFLICT (file_id_sha256) DO UPDATE SET source_url = EXCLUDED.source_url, "
     "updated_at = now() WHERE resource_catalog.total_size = EXCLUDED.total_size "
     "RETURNING (xmax = 0) AS inserted";
 
 constexpr std::string_view kUpdateResourceStatus =
     "UPDATE resource_catalog SET status = $2::smallint, updated_at = now() "
-    "WHERE file_digest = $1::bytea";
+    "WHERE file_id_sha256 = $1::bytea";
 
 constexpr std::string_view kSelectBlock =
-    "SELECT coalesce(encode(file_digest,'hex'),''), block_id, coalesce(encode(block_hash,'hex'),''), "
+    "SELECT coalesce(encode(file_id_sha256,'hex'),''), block_id, coalesce(encode(block_sha256,'hex'),''), "
     "total_size, block_length, status, (EXTRACT(EPOCH FROM confirmed_at))::bigint, "
     "(EXTRACT(EPOCH FROM created_at))::bigint, (EXTRACT(EPOCH FROM updated_at))::bigint "
     "FROM block_index_authority ";
 
 constexpr std::string_view kUpsertBlock =
     "INSERT INTO block_index_authority "
-    "(file_digest, block_id, block_hash, total_size, block_length, status, confirmed_at) "
+    "(file_id_sha256, block_id, block_sha256, total_size, block_length, status, confirmed_at) "
     "VALUES ($1::bytea, $2::integer, $3::bytea, $4::bigint, $5::bigint, $6::smallint, "
     "to_timestamp($7::bigint)) "
-    "ON CONFLICT (file_digest, block_id) DO UPDATE SET block_hash = EXCLUDED.block_hash, "
+    "ON CONFLICT (file_id_sha256, block_id) DO UPDATE SET block_sha256 = EXCLUDED.block_sha256, "
     "total_size = EXCLUDED.total_size, block_length = EXCLUDED.block_length, "
     "status = EXCLUDED.status, confirmed_at = EXCLUDED.confirmed_at, updated_at = now() "
     // 已确认的 hash 冻死：只有同一 hash 的重复确认可以过，改 hash 一律不覆盖。
-    "WHERE block_index_authority.status <> 2 OR block_index_authority.block_hash = EXCLUDED.block_hash "
+    "WHERE block_index_authority.status <> 2 OR block_index_authority.block_sha256 = EXCLUDED.block_sha256 "
     "RETURNING block_id";
 
 constexpr std::string_view kUpsertDeployTask =
-    "INSERT INTO deployment_task (task_id, file_digest, block_id, source_url, status) "
+    "INSERT INTO deployment_task (task_id, file_id_sha256, block_id, source_url, status) "
     "VALUES ($1::bytea, $2::bytea, $3::integer, $4, $5::smallint) "
     "ON CONFLICT (task_id) DO UPDATE SET status = EXCLUDED.status, updated_at = now()";
 
 constexpr std::string_view kSelectDeployTask =
-    "SELECT encode(task_id,'hex'), coalesce(encode(file_digest,'hex'),''), block_id, source_url, "
+    "SELECT encode(task_id,'hex'), coalesce(encode(file_id_sha256,'hex'),''), block_id, source_url, "
     "status, (EXTRACT(EPOCH FROM created_at))::bigint, "
     "(EXTRACT(EPOCH FROM updated_at))::bigint FROM deployment_task WHERE task_id = $1::bytea";
 
@@ -482,34 +482,34 @@ constexpr std::string_view kUpdateDeployTaskStatus =
     "WHERE task_id = $1::bytea";
 
 constexpr std::string_view kInsertVote =
-    "INSERT INTO block_vote (task_id, file_digest, block_id, node_id, reported_hash, actual_length) "
+    "INSERT INTO block_vote (task_id, file_id_sha256, block_id, node_id, reported_hash, actual_length) "
     "VALUES ($1::bytea, $2::bytea, $3::integer, $4::bytea, $5::bytea, $6::bigint) "
     "ON CONFLICT (task_id, node_id) DO NOTHING RETURNING id";
 
 constexpr std::string_view kSelectVotes =
-    "SELECT encode(task_id,'hex'), coalesce(encode(file_digest,'hex'),''), block_id, "
+    "SELECT encode(task_id,'hex'), coalesce(encode(file_id_sha256,'hex'),''), block_id, "
     "coalesce(encode(node_id,'hex'),''), coalesce(encode(reported_hash,'hex'),''), actual_length, "
     "(EXTRACT(EPOCH FROM created_at))::bigint FROM block_vote WHERE task_id = $1::bytea "
     "ORDER BY id";
 
 constexpr std::string_view kUpsertReplica =
-    "INSERT INTO block_replica (file_digest, block_id, node_id, endpoint_ref, state, reported_hash, "
+    "INSERT INTO block_replica (file_id_sha256, block_id, node_id, endpoint_ref, state, reported_hash, "
     "last_report_at, load_score, weight) "
     "VALUES ($1::bytea, $2::integer, $3::bytea, $4::bytea, $5::smallint, $6::bytea, "
     "to_timestamp($7::bigint), $8::integer, $9::integer) "
-    "ON CONFLICT (file_digest, block_id, node_id) DO UPDATE SET endpoint_ref = EXCLUDED.endpoint_ref, "
+    "ON CONFLICT (file_id_sha256, block_id, node_id) DO UPDATE SET endpoint_ref = EXCLUDED.endpoint_ref, "
     "state = EXCLUDED.state, reported_hash = EXCLUDED.reported_hash, "
     "last_report_at = EXCLUDED.last_report_at, load_score = EXCLUDED.load_score, "
     "weight = EXCLUDED.weight";
 
 constexpr std::string_view kSelectReplicas =
-    "SELECT coalesce(encode(file_digest,'hex'),''), block_id, coalesce(encode(node_id,'hex'),''), "
+    "SELECT coalesce(encode(file_id_sha256,'hex'),''), block_id, coalesce(encode(node_id,'hex'),''), "
     "coalesce(encode(endpoint_ref,'hex'),''), state, encode(reported_hash,'hex'), "
     "(EXTRACT(EPOCH FROM last_report_at))::bigint, load_score, weight FROM block_replica "
-    "WHERE file_digest = $1::bytea AND block_id = $2::integer ORDER BY node_id";
+    "WHERE file_id_sha256 = $1::bytea AND block_id = $2::integer ORDER BY node_id";
 
 constexpr std::string_view kDeleteReplica =
-    "DELETE FROM block_replica WHERE file_digest = $1::bytea AND block_id = $2::integer "
+    "DELETE FROM block_replica WHERE file_id_sha256 = $1::bytea AND block_id = $2::integer "
     "AND node_id = $3::bytea";
 
 /// PG 的 `encode(bytea,'hex')` 是纯十六进制，不带 `\x`；这里补回统一格式。
@@ -564,7 +564,7 @@ Result<CatalogEntry> ReadResourceRow(const std::vector<std::optional<std::string
   if (!digest) return Error(digest.error());
   auto parsed_digest = DigestFromHex(*digest);
   if (!parsed_digest) return Error(parsed_digest.error());
-  entry.file_digest = *parsed_digest;
+  entry.file_id_sha256 = *parsed_digest;
   auto file_id = Column(row, 1);
   if (!file_id) return Error(file_id.error());
   entry.file_id.assign(file_id->data(), file_id->size());
@@ -605,7 +605,7 @@ Result<BlockAuthority> ReadBlockRow(const std::vector<std::optional<std::string>
   if (!digest) return Error(digest.error());
   auto parsed_digest = DigestFromHex(*digest);
   if (!parsed_digest) return Error(parsed_digest.error());
-  authority.file_digest = *parsed_digest;
+  authority.file_id_sha256 = *parsed_digest;
   auto block_id = ColumnU64(row, 1);
   if (!block_id || *block_id > std::numeric_limits<std::uint32_t>::max()) {
     return Error(UV_EPROTO);
@@ -615,7 +615,7 @@ Result<BlockAuthority> ReadBlockRow(const std::vector<std::optional<std::string>
   if (!hash) return Error(hash.error());
   auto parsed_hash = DigestFromHex(*hash);
   if (!parsed_hash) return Error(parsed_hash.error());
-  authority.block_hash = *parsed_hash;
+  authority.block_sha256 = *parsed_hash;
   auto total = ColumnU64(row, 3);
   if (!total) return Error(total.error());
   authority.total_size = *total;
@@ -648,7 +648,7 @@ Result<DeployTaskRow> ReadTaskRow(const std::vector<std::optional<std::string>>&
   if (!digest) return Error(digest.error());
   auto parsed_digest = DigestFromHex(*digest);
   if (!parsed_digest) return Error(parsed_digest.error());
-  task.file_digest = *parsed_digest;
+  task.file_id_sha256 = *parsed_digest;
   auto block_id = ColumnU64(row, 2);
   if (!block_id || *block_id > std::numeric_limits<std::uint32_t>::max()) {
     return Error(UV_EPROTO);
@@ -680,7 +680,7 @@ Result<VoteRow> ReadVoteRow(const std::vector<std::optional<std::string>>& row) 
   if (!digest) return Error(digest.error());
   auto parsed_digest = DigestFromHex(*digest);
   if (!parsed_digest) return Error(parsed_digest.error());
-  vote.file_digest = *parsed_digest;
+  vote.file_id_sha256 = *parsed_digest;
   auto block_id = ColumnU64(row, 2);
   if (!block_id || *block_id > std::numeric_limits<std::uint32_t>::max()) {
     return Error(UV_EPROTO);
@@ -711,7 +711,7 @@ Result<ReplicaRow> ReadReplicaRow(const std::vector<std::optional<std::string>>&
   if (!digest) return Error(digest.error());
   auto parsed_digest = DigestFromHex(*digest);
   if (!parsed_digest) return Error(parsed_digest.error());
-  replica.file_digest = *parsed_digest;
+  replica.file_id_sha256 = *parsed_digest;
   auto block_id = ColumnU64(row, 1);
   if (!block_id || *block_id > std::numeric_limits<std::uint32_t>::max()) {
     return Error(UV_EPROTO);
@@ -794,7 +794,7 @@ Task<Result<RegistrationResult>> PgCatalog::RegisterResource(ResourceRegistratio
   }
   if (created) {
     CatalogEntry entry;
-    entry.file_digest = identity->digest;
+    entry.file_id_sha256 = identity->digest;
     entry.file_id = identity->file_id;
     entry.source_url = registration.source_url;
     entry.total_size = registration.total_size;
@@ -803,7 +803,7 @@ Task<Result<RegistrationResult>> PgCatalog::RegisterResource(ResourceRegistratio
     co_return Result<RegistrationResult>(RegistrationResult{std::move(entry), true});
   }
   // 没有 RETURNING 行只有一种可能：`ON CONFLICT ... WHERE total_size = EXCLUDED.total_size`
-  // 没通过，即该 file_digest 已存在但大小不同。回读一次把差异和"行不见了"分开。
+  // 没通过，即该 file_id_sha256 已存在但大小不同。回读一次把差异和"行不见了"分开。
   auto existing = co_await FindResource(identity->digest);
   if (!existing) {
     co_return Error(existing.error());
@@ -817,13 +817,13 @@ Task<Result<RegistrationResult>> PgCatalog::RegisterResource(ResourceRegistratio
   co_return Result<RegistrationResult>(RegistrationResult{**existing, false});
 }
 
-Task<Result<std::optional<CatalogEntry>>> PgCatalog::FindResource(const Digest& file_digest) {
-  auto digest = PgEncodeBytea(file_digest);
+Task<Result<std::optional<CatalogEntry>>> PgCatalog::FindResource(const Digest& file_id_sha256) {
+  auto digest = PgEncodeBytea(file_id_sha256);
   if (!digest) {
     co_return Error(digest.error());
   }
   std::string sql(kSelectResource);
-  sql.append("WHERE file_digest = $1::bytea LIMIT 1");
+  sql.append("WHERE file_id_sha256 = $1::bytea LIMIT 1");
   const std::string_view params[] = {*digest};
   auto result = co_await port_.Query(sql, params);
   if (!result) {
@@ -842,7 +842,7 @@ Task<Result<std::optional<CatalogEntry>>> PgCatalog::FindResource(const Digest& 
 Task<Result<std::vector<CatalogEntry>>> PgCatalog::ListResources(std::uint64_t offset,
                                                                 std::uint64_t limit) {
   std::string sql(kSelectResource);
-  sql.append("ORDER BY file_digest LIMIT $1::bigint OFFSET $2::bigint");
+  sql.append("ORDER BY file_id_sha256 LIMIT $1::bigint OFFSET $2::bigint");
   const std::string limit_text = ToText(limit);
   const std::string offset_text = ToText(offset);
   const std::string_view params[] = {limit_text, offset_text};
@@ -862,9 +862,9 @@ Task<Result<std::vector<CatalogEntry>>> PgCatalog::ListResources(std::uint64_t o
   co_return Result<std::vector<CatalogEntry>>(std::move(out));
 }
 
-Task<Result<void>> PgCatalog::UpdateResourceStatus(const Digest& file_digest, FileStatus status,
+Task<Result<void>> PgCatalog::UpdateResourceStatus(const Digest& file_id_sha256, FileStatus status,
                                                    std::uint64_t /*now*/) {
-  auto digest = PgEncodeBytea(file_digest);
+  auto digest = PgEncodeBytea(file_id_sha256);
   if (!digest) {
     co_return Error(digest.error());
   }
@@ -881,11 +881,11 @@ Task<Result<void>> PgCatalog::UpdateResourceStatus(const Digest& file_digest, Fi
 }
 
 Task<Result<void>> PgCatalog::PutBlockAuthority(BlockAuthority authority) {
-  auto digest = PgEncodeBytea(authority.file_digest);
+  auto digest = PgEncodeBytea(authority.file_id_sha256);
   if (!digest) {
     co_return Error(digest.error());
   }
-  auto hash = PgEncodeBytea(authority.block_hash);
+  auto hash = PgEncodeBytea(authority.block_sha256);
   if (!hash) {
     co_return Error(hash.error());
   }
@@ -907,13 +907,13 @@ Task<Result<void>> PgCatalog::PutBlockAuthority(BlockAuthority authority) {
 }
 
 Task<Result<std::optional<BlockAuthority>>> PgCatalog::GetBlockAuthority(
-    const Digest& file_digest, std::uint32_t block_id) {
-  auto digest = PgEncodeBytea(file_digest);
+    const Digest& file_id_sha256, std::uint32_t block_id) {
+  auto digest = PgEncodeBytea(file_id_sha256);
   if (!digest) {
     co_return Error(digest.error());
   }
   std::string sql(kSelectBlock);
-  sql.append("WHERE file_digest = $1::bytea AND block_id = $2::integer");
+  sql.append("WHERE file_id_sha256 = $1::bytea AND block_id = $2::integer");
   const std::string id_text = ToText(block_id);
   const std::string_view params[] = {*digest, id_text};
   auto result = co_await port_.Query(sql, params);
@@ -931,14 +931,14 @@ Task<Result<std::optional<BlockAuthority>>> PgCatalog::GetBlockAuthority(
 }
 
 Task<Result<std::vector<BlockAuthority>>> PgCatalog::ListBlockAuthority(
-    const Digest& file_digest, std::uint64_t offset, std::uint64_t limit) {
-  auto digest = PgEncodeBytea(file_digest);
+    const Digest& file_id_sha256, std::uint64_t offset, std::uint64_t limit) {
+  auto digest = PgEncodeBytea(file_id_sha256);
   if (!digest) {
     co_return Error(digest.error());
   }
   std::string sql(kSelectBlock);
   sql.append(
-      "WHERE file_digest = $1::bytea ORDER BY block_id LIMIT $2::bigint OFFSET $3::bigint");
+      "WHERE file_id_sha256 = $1::bytea ORDER BY block_id LIMIT $2::bigint OFFSET $3::bigint");
   const std::string limit_text = ToText(limit);
   const std::string offset_text = ToText(offset);
   const std::string_view params[] = {*digest, limit_text, offset_text};
@@ -964,7 +964,7 @@ Task<Result<void>> PgCatalog::PutDeployTask(DeployTaskRow task) {
   }
   auto task_id = PgEncodeBytea(std::span<const std::uint8_t>(
       reinterpret_cast<const std::uint8_t*>(task.task_id.data()), task.task_id.size()));
-  auto digest = PgEncodeBytea(task.file_digest);
+  auto digest = PgEncodeBytea(task.file_id_sha256);
   if (!digest) {
     co_return Error(digest.error());
   }
@@ -1018,7 +1018,7 @@ Task<Result<VoteInsert>> PgCatalog::RecordVote(VoteRow vote) {
         reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
   };
   auto task_id = as_bytea(vote.task_id);
-  auto digest = PgEncodeBytea(vote.file_digest);
+  auto digest = PgEncodeBytea(vote.file_id_sha256);
   if (!digest) {
     co_return Error(digest.error());
   }
@@ -1062,7 +1062,7 @@ Task<Result<void>> PgCatalog::PutReplica(ReplicaRow replica) {
     return PgEncodeBytea(std::span<const std::uint8_t>(
         reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
   };
-  auto digest = PgEncodeBytea(replica.file_digest);
+  auto digest = PgEncodeBytea(replica.file_id_sha256);
   if (!digest) {
     co_return Error(digest.error());
   }
@@ -1101,9 +1101,9 @@ Task<Result<void>> PgCatalog::PutReplica(ReplicaRow replica) {
   co_return Result<void>{};
 }
 
-Task<Result<std::vector<ReplicaRow>>> PgCatalog::ListReplicas(const Digest& file_digest,
+Task<Result<std::vector<ReplicaRow>>> PgCatalog::ListReplicas(const Digest& file_id_sha256,
                                                              std::uint32_t block_id) {
-  auto digest = PgEncodeBytea(file_digest);
+  auto digest = PgEncodeBytea(file_id_sha256);
   if (!digest) {
     co_return Error(digest.error());
   }
@@ -1125,9 +1125,9 @@ Task<Result<std::vector<ReplicaRow>>> PgCatalog::ListReplicas(const Digest& file
   co_return Result<std::vector<ReplicaRow>>(std::move(out));
 }
 
-Task<Result<void>> PgCatalog::DeleteReplica(const Digest& file_digest, std::uint32_t block_id,
+Task<Result<void>> PgCatalog::DeleteReplica(const Digest& file_id_sha256, std::uint32_t block_id,
                                             std::string_view node_id) {
-  auto digest = PgEncodeBytea(file_digest);
+  auto digest = PgEncodeBytea(file_id_sha256);
   if (!digest) {
     co_return Error(digest.error());
   }
@@ -1172,13 +1172,13 @@ Task<Result<RebuildReport>> RebuildRedisIndex(ResourceCatalog& catalog, RedisInd
       }
       ++report.resources;
       if (options.purge_first) {
-        auto purged = co_await index.DeleteFile(entry.file_digest, entry.block_count);
+        auto purged = co_await index.DeleteFile(entry.file_id_sha256, entry.block_count);
         if (!purged) {
           co_return Error(purged.error());
         }
       }
       FileMeta meta;
-      meta.file_digest = entry.file_digest;
+      meta.file_id_sha256 = entry.file_id_sha256;
       meta.total_size = entry.total_size;
       meta.block_size = entry.block_size;
       meta.piece_size = entry.piece_size;
@@ -1192,7 +1192,7 @@ Task<Result<RebuildReport>> RebuildRedisIndex(ResourceCatalog& catalog, RedisInd
       }
 
       for (std::uint64_t block_offset = 0;; block_offset += block_page) {
-        auto blocks = co_await catalog.ListBlockAuthority(entry.file_digest, block_offset, block_page);
+        auto blocks = co_await catalog.ListBlockAuthority(entry.file_id_sha256, block_offset, block_page);
         if (!blocks) {
           co_return Error(blocks.error());
         }
@@ -1201,7 +1201,7 @@ Task<Result<RebuildReport>> RebuildRedisIndex(ResourceCatalog& catalog, RedisInd
         }
         for (const auto& authority : *blocks) {
           BlockEntry block;
-          block.file_digest = authority.file_digest;
+          block.file_id_sha256 = authority.file_id_sha256;
           block.block_id = authority.block_id;
           block.total_size = authority.total_size == 0 ? entry.total_size : authority.total_size;
           auto layout = BlockLayout::At(block.total_size, authority.block_id);
@@ -1214,13 +1214,13 @@ Task<Result<RebuildReport>> RebuildRedisIndex(ResourceCatalog& catalog, RedisInd
             ++report.blocks_skipped_no_hash;
             continue;
           }
-          block.block_hash = authority.block_hash;
+          block.block_sha256 = authority.block_sha256;
           block.status = authority.status;
           block.confirmed_at = authority.confirmed_at;
           block.created_at = authority.created_at;
           block.updated_at = authority.updated_at;
 
-          auto replicas = co_await catalog.ListReplicas(authority.file_digest, authority.block_id);
+          auto replicas = co_await catalog.ListReplicas(authority.file_id_sha256, authority.block_id);
           if (!replicas) {
             co_return Error(replicas.error());
           }

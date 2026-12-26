@@ -1,3 +1,14 @@
+## 5.7.0
+
+### PCDN P7：规格回流对齐（命名 + Redis 热索引 key 可见 ASCII）（v5.7.0）
+
+**破坏性变更（源码 + Redis key 文本）**：v1 尚未上线，没有旧的持久化数据或线上节点需要兼容；已写入的旧索引 key 不再被读取，请清空后重建。
+
+- **命名回流（rev60，wire 字节零变化）**：全部代码、注释、SQL 与单测按新名对齐——`FileDigest()` → `FileIdSha256()`（`<uvpp/pcdn/resource/file_id.h>`）；结构体字段 `file_digest` → `file_id_sha256`、`block_hash` → `block_sha256`（`catalog.h`、`deploy.h`、`data_plane.h`、`query.h`、`redis_index.h` 及对应 `.cc`）；`PgSchemaSql()` 的列与外键改为 `file_id_sha256 BYTEA` / `block_sha256 BYTEA`；TLV `0x0002`/`0x0005` 的 tag 号、长度与 value 编码不变，仅字段标签文字改为 `FileIdSha256`/`BlockSha256`；`SmallFileDigest`/`kBlockHash`/`ExpectedBlockHash` 等内部与测试标识同步改名。`file_id_sha256` / `block_sha256` 仍是 32 字节原始二进制。
+- **Redis 热索引 key 改为可见 ASCII（rev17/rev60 §4.1/§4.2）**：`kBlockKeyPrefix = "file_index:v1:"`、`kFileMetaKeyPrefix = "file_meta:v1:"`（去掉 `uvpp:` 前缀与二进制摘要）；`BlockKey()` 拼 `file_index:v1:<64 位小写 hex>.<无前导零十进制 block_id>`，`FileMetaKey()` 拼 `file_meta:v1:<64 位小写 hex>`；摘要只在拼 key 时经 `FormatDigestHex()` 转 hex，TLV value 里仍是 32 字节原始值。
+- **`ParseBlockKey()` / `ParseFileMetaKey()` 重写为严格可见 ASCII 解析**：只接受 `[0-9a-f]` 64 位小写 hex、唯一 `.`、无前导零十进制且不超 `uint32`；大写 hex、hex 长度不对、非 hex 字符、多点号、冒号分隔、空格/换行、尾随字符、旧前缀一律 `UV_EINVAL`；解析结果不变：块解析结果仍为 `BlockKeyParts{file_id_sha256, block_id}`。
+- **测试**：`tests/unit/pcdn/test_redis_index.cc` 的 key 用例重写为可见 ASCII 口径（合法 key 字面量往返、含 `0x00`/`:`/`\r`/`{`/`}` 的摘要转 hex 后无损往返、各类非法 key 拒绝）；新增 `value_stays_binary_safe_under_visible_ascii_keys` 守住「key 可见 ASCII、value 仍二进制安全」；`cluster_slot_honours_hash_tag` 保留（`ClusterSlot()` 仍逐字节复刻服务端规则），原「二进制摘要含花括号」用例随 key 格式取消。全部 401 处标识符替换后的现有资源面测试未改断言语义，继续全绿。
+
 ## 5.6.7
 
 ### Redis 客户端 R4：`Pipeline` / 重定向重放 / `SlotCache`（v5.6.7）
