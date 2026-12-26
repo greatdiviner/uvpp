@@ -1188,7 +1188,7 @@ Result<std::vector<std::byte>> Store::Read(const BlockKey& key, Index index) con
   const int rc = ReadAt(fd, out.data(), out.size(), offset);
   CloseFd(fd);
   if (rc < 0) {
-    self->impl_->stats.io_errors;
+    ++self->impl_->stats.io_errors;
     return Error(rc);
   }
   out.resize(static_cast<std::size_t>(rc));

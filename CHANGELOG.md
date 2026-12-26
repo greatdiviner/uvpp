@@ -1,3 +1,10 @@
+## 5.8.1
+
+### PCDN：修复 `Store::Read` 读失败时 `io_errors` 未自增
+
+- `Read` 的 `pread` 负返回值分支写成了 `self->impl_->stats.io_errors;`（无效果语句），改为 `++`，读失败会正确计入 `Stats::io_errors`。
+- 文档：`PLAN-NODE-BLOCK-CACHE.md` 的 NB2/NB3/NB4 状态从 🟡 更正为 ✅（对应能力已在 v5.7.4–v5.7.6 落地并复验）。
+
 ## 5.8.0
 
 ### PCDN 节点块缓存 v1 收口：布局不兼容、清空重建（破坏面：磁盘布局）
