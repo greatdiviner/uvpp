@@ -167,6 +167,10 @@ struct Options {
   // the batch reaches the peer as several TCP segments, so one server read
   // averages ~3 requests no matter how good the server is.
   bool coalesce = false;
+  // --bulk-read: in echo-client, drain the whole batch with one ReadExactly
+  // instead of one per 64 B. Pairs with --coalesce; without it the client's own
+  // per-request coroutine resume becomes the ceiling and hides the server.
+  bool bulk_read = false;
 };
 
 std::string g_body;  // answered verbatim; sized once, never per request
@@ -288,6 +292,8 @@ Options ParseOptions(int argc, char** argv) {
       options.latency = false;
     } else if (arg == "--coalesce") {
       options.coalesce = true;
+    } else if (arg == "--bulk-read") {
+      options.bulk_read = true;
     } else if (arg == "--pipeline") {
       options.pipeline = std::atoi(std::string(next()).c_str());
       if (options.pipeline < 1) options.pipeline = 1;
@@ -374,7 +380,7 @@ Task<void> EchoServerMain(Loop* loop, int port) {
 }
 
 Task<void> EchoDrive(ClientStats* stats, Endpoint target, int requests, bool latency,
-                     int pipeline, bool coalesce) {
+                     int pipeline, bool coalesce, bool bulk_read) {
   int error = 0;
   auto tcp = Tcp::Create(Loop::Current(), &error);
   auto stream = tcp ? TcpStream::Create(tcp) : nullptr;
@@ -416,12 +422,21 @@ Task<void> EchoDrive(ClientStats* stats, Endpoint target, int requests, bool lat
         }
       }
     }
-    for (int k = 0; k < batch && !broken; ++k) {
-      auto echoed = co_await stream->ReadExactly(kEchoPayload);
+    if (bulk_read) {
+      auto echoed = co_await stream->ReadExactly(
+          static_cast<std::size_t>(batch) * kEchoPayload);
       if (!echoed) {
         stats->errors += 1;
         broken = true;
-        break;
+      }
+    } else {
+      for (int k = 0; k < batch && !broken; ++k) {
+        auto echoed = co_await stream->ReadExactly(kEchoPayload);
+        if (!echoed) {
+          stats->errors += 1;
+          broken = true;
+          break;
+        }
       }
     }
     if (broken) {
@@ -624,7 +639,7 @@ int RunClient(Loop* loop, const Options& options, Endpoint target) {
   const bool echo = options.mode == "echo-client";
   for (int i = 0; i < options.conns; ++i) {
     if (echo) {
-      UVPP_GO(loop, EchoDrive(&stats, target, options.requests, options.latency, options.pipeline, options.coalesce));
+      UVPP_GO(loop, EchoDrive(&stats, target, options.requests, options.latency, options.pipeline, options.coalesce, options.bulk_read));
     } else {
       UVPP_GO(loop, Drive(&stats, target, options.requests, options.latency));
     }
