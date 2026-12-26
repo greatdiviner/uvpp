@@ -493,6 +493,84 @@ Task<void> CloseSoon(std::shared_ptr<Stream> stream, std::size_t delay_ms) {
   stream->Close();
 }
 
+/// 对端：accept 之后先等 |delay_ms|，再连发 |count| 段 |payload|。写完不关连接，
+/// 让读侧可以继续挂起（否则第二次读会直接读到 EOF，测不出想测的东西）。
+Task<void> AcceptThenWrite(std::shared_ptr<Listener> listener, std::size_t delay_ms,
+                           std::size_t count, std::string payload, std::atomic<int>* accepted,
+                           std::atomic<int>* written) {
+  auto connection = co_await listener->Accept();
+  if (!connection) {
+    co_return;
+  }
+  accepted->fetch_add(1, std::memory_order_relaxed);
+  auto stream = *connection;
+  UVPP_DEFER(stream->Close());
+  if (delay_ms != 0) {
+    co_await uvpp::SleepFor(std::chrono::milliseconds(delay_ms));
+  }
+  for (std::size_t i = 0; i < count; ++i) {
+    auto wrote = co_await stream->Write(payload);
+    if (!wrote) {
+      co_return;
+    }
+    written->fetch_add(1, std::memory_order_relaxed);
+  }
+  co_await uvpp::SleepFor(2s);  // 保持连接，别让对端在第二次读之前读到 EOF
+}
+
+/// 连上后读三段 |bytes| 字节，并在每次读之前记下 `Tcp::ReadSlotPtr()` 的地址：
+/// 流自有读槽的全部意义就是这三次是同一个地址，而不是三个堆对象。
+Task<void> ReadThreeChunksThroughTheSlot(std::shared_ptr<Tcp> client,
+                                        std::shared_ptr<Stream> stream, Endpoint target,
+                                        std::vector<std::string>* chunks,
+                                        std::vector<const void*>* slots,
+                                        std::atomic<int>* status) {
+  auto connected = co_await uvpp::ConnectTo(client.get(), target);
+  if (!connected) {
+    status->store(connected.error());
+    co_return;
+  }
+  for (int i = 0; i < 3; ++i) {
+    slots->push_back(client->ReadSlotPtr());
+    auto chunk = co_await stream->ReadExactly(64);
+    if (!chunk) {
+      status->store(chunk.error());
+      co_return;
+    }
+    chunks->push_back(*chunk);
+  }
+  status->store(0);
+}
+
+/// 停在 Read(token) 里等对端，随后 token 被取消：第一次读必须报 UV_ECANCELED，
+/// 第二次读（无 token）必须还能拿到稍后到达的那段数据——槽被上一条读取消过，
+/// 不能带着 aborted 状态留给下一条。
+Task<void> CancelTheReadThenReadAgain(Endpoint target, std::atomic<int>* first_status,
+                                      std::atomic<int>* second_status, std::string* payload) {
+  int create_error = 0;
+  auto client = Tcp::Create(uvpp::Loop::Current(), &create_error);
+  if (!client) {
+    first_status->store(create_error != 0 ? create_error : UV_EINVAL);
+    co_return;
+  }
+  auto stream = TcpStream::Create(client);
+  UVPP_DEFER(stream->Close());
+  auto connected = co_await uvpp::ConnectTo(client.get(), target);
+  if (!connected) {
+    first_status->store(connected.error());
+    co_return;
+  }
+  auto source = std::make_shared<uvpp::CancelSource>(uvpp::Loop::Current());
+  UVPP_GO(uvpp::Loop::Current(), CancelSoon(source, 20));
+  auto cancelled = co_await stream->Read(source->Token());
+  first_status->store(cancelled ? 0 : cancelled.error());
+  auto later = co_await stream->Read();
+  second_status->store(later ? 0 : later.error());
+  if (later) {
+    *payload = *later;
+  }
+}
+
 }  // namespace
 
 UVPP_TEST(stream, read_exactly_keeps_the_surplus_for_the_next_call) {
@@ -1080,4 +1158,100 @@ UVPP_TEST(stream, write_chain_matches_segment_writes_byte_for_byte) {
   CHECK_EQ(views_total, chain_total);
   CHECK_EQ(chain_out, std::string("header:payload-tail"));
   CHECK_EQ(views_out, chain_out);
+}
+
+UVPP_TEST(stream, read_slot_is_reused_across_reads) {
+  LoopThread thread("uvpp.stream.slot.reuse");
+  CHECK_EQ(thread.Start(), 0);
+
+  std::atomic<int> accepted{0};
+  std::atomic<int> written{0};
+  std::atomic<int> status{-1};
+  std::vector<std::string> chunks;
+  std::vector<const void*> slots;
+  Endpoint bound;
+  std::shared_ptr<TcpListener> listener;
+
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    auto created = TcpListener::Listen(Endpoint::AnyIpv4(0), 4);
+    if (!created) {
+      return;
+    }
+    listener = *created;
+    bound = listener->handle()->Local();
+    UVPP_GO(thread.loop(), AcceptThenWrite(listener, 0, 3, std::string(64, 'r'), &accepted,
+                                           &written));
+  }));
+  CHECK_TRUE(listener != nullptr);
+
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    int create_error = 0;
+    auto client = Tcp::Create(thread.loop(), &create_error);
+    if (!client) {
+      return;
+    }
+    auto stream = TcpStream::Create(client);
+    UVPP_GO(thread.loop(),
+            ReadThreeChunksThroughTheSlot(client, stream, bound, &chunks, &slots, &status));
+  }));
+
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return status.load() != -1; }, 10s));
+  CHECK_EQ(status.load(), 0);
+  CHECK_EQ(chunks.size(), static_cast<std::size_t>(3));
+  for (const std::string& chunk : chunks) {
+    CHECK_EQ(chunk.size(), static_cast<std::size_t>(64));
+    CHECK_EQ(chunk, std::string(64, 'r'));
+  }
+
+  // 三次读看到的是同一个槽：地址不变，说明没有为每个 chunk 再造一个 IoSlot。
+  CHECK_EQ(slots.size(), static_cast<std::size_t>(3));
+  CHECK_TRUE(slots[0] != nullptr);
+  CHECK_EQ(slots[0], slots[1]);
+  CHECK_EQ(slots[1], slots[2]);
+
+  CHECK_TRUE(thread.RunInLoopSync([&]() { listener->Close(); }));
+  listener.reset();
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(stream, cancelled_read_reports_ecanceled_and_the_slot_rearms) {
+  LoopThread thread("uvpp.stream.slot.cancel");
+  CHECK_EQ(thread.Start(), 0);
+
+  std::atomic<int> accepted{0};
+  std::atomic<int> written{0};
+  std::atomic<int> first{-1};
+  std::atomic<int> second{-1};
+  std::string payload;
+  Endpoint bound;
+  std::shared_ptr<TcpListener> listener;
+
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    auto created = TcpListener::Listen(Endpoint::AnyIpv4(0), 4);
+    if (!created) {
+      return;
+    }
+    listener = *created;
+    bound = listener->handle()->Local();
+    // 150 ms 之后才发：第一次读一定先停在槽上，取消才有东西可取消。
+    UVPP_GO(thread.loop(),
+            AcceptThenWrite(listener, 150, 1, std::string("late!"), &accepted, &written));
+  }));
+  CHECK_TRUE(listener != nullptr);
+
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    UVPP_GO(thread.loop(), CancelTheReadThenReadAgain(bound, &first, &second, &payload));
+  }));
+
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return second.load() != -1; }, 10s));
+  CHECK_EQ(first.load(), static_cast<int>(UV_ECANCELED));
+  // 槽受同一条流复用：上一条读被取消后必须能被下一条重新挂起并收数据。
+  CHECK_EQ(second.load(), 0);
+  CHECK_EQ(payload, std::string("late!"));
+
+  CHECK_TRUE(thread.RunInLoopSync([&]() { listener->Close(); }));
+  listener.reset();
+  thread.Stop();
+  thread.Join();
 }
