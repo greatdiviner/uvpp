@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_PCDN_RESOURCE_LAYOUT_H_
-#define UVPP_PCDN_RESOURCE_LAYOUT_H_
+#pragma once
 
 /// @file layout.h
 /// @brief 块/片布局的唯一换算入口（任务书 §2.1、§2.3、§2.4）。
@@ -104,5 +103,3 @@ class UVPP_API PieceLayout {
 }  // namespace resource
 }  // namespace pcdn
 }  // namespace uvpp
-
-#endif  // UVPP_PCDN_RESOURCE_LAYOUT_H_

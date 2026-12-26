@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_TURN_H
-#define UVPP_TURN_H
+#pragma once
 
 #include <uvpp/p2p/ice.h>
 #include <uvpp/p2p/stun.h>
@@ -221,5 +220,3 @@ class UVPP_API Allocator : public ice::RelayAllocator {
 
 }  // namespace turn
 }  // namespace uvpp
-
-#endif  // UVPP_TURN_H

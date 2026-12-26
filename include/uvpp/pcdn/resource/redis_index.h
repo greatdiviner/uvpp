@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_PCDN_RESOURCE_REDIS_INDEX_H_
-#define UVPP_PCDN_RESOURCE_REDIS_INDEX_H_
+#pragma once
 
 /// @file redis_index.h
 /// @brief Redis 热索引（任务书 §4、T2，rev60）：可见 ASCII key + TLV value + pipeline + TTL + 损坏忽略。
@@ -420,5 +419,3 @@ class UVPP_API RedisIndex {
 }  // namespace resource
 }  // namespace pcdn
 }  // namespace uvpp
-
-#endif  // UVPP_PCDN_RESOURCE_REDIS_INDEX_H_

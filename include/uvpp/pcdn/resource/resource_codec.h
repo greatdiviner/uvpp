@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_PCDN_RESOURCE_RESOURCE_CODEC_H_
-#define UVPP_PCDN_RESOURCE_RESOURCE_CODEC_H_
+#pragma once
 
 /// @file resource_codec.h
 /// @brief 资源面 TLV 字段编解码：`Tag u16_be | Length u32_be | Value`（§3.2）。
@@ -149,5 +148,3 @@ class UVPP_API TlvReader {
 }  // namespace resource
 }  // namespace pcdn
 }  // namespace uvpp
-
-#endif  // UVPP_PCDN_RESOURCE_RESOURCE_CODEC_H_

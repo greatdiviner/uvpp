@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_P2P_MUX_H_
-#define UVPP_P2P_MUX_H_
+#pragma once
 
 /// @file p2p_mux.h
 /// @brief 一条数据报通路上的多流复用：`stream_id` 前缀 + 每流窗口 + 可单独关流。
@@ -686,5 +685,3 @@ inline std::vector<std::uint32_t> Mux::TakeResets() {
 
 }  // namespace p2p
 }  // namespace uvpp
-
-#endif  // UVPP_P2P_MUX_H_

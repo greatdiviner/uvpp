@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_PCDN_SCHEDULER_H_
-#define UVPP_PCDN_SCHEDULER_H_
+#pragma once
 
 /// @file pcdn_scheduler.h
 /// @brief 取片调度：**每片同时只有一个 owner**，慢源不拖住整体，P2P 全失败自动回源。
@@ -596,5 +595,3 @@ inline std::size_t Scheduler::Tick(std::uint64_t now) {
 
 }  // namespace pcdn
 }  // namespace uvpp
-
-#endif  // UVPP_PCDN_SCHEDULER_H_

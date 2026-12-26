@@ -6,8 +6,7 @@
 // explicit element byte order.  The LEB128 element count comes first, then
 // each element encoded with the same codec rules.
 
-#ifndef UVPP_CORE_DETAIL_CODEC_CONTAINER_H_
-#define UVPP_CORE_DETAIL_CODEC_CONTAINER_H_
+#pragma once
 
 #include <algorithm>
 #include <cstdint>
@@ -687,5 +686,3 @@ inline Result<std::unordered_map<K, V>> reader::unordered_map_le() {
 }
 
 }  // namespace uvpp::util::codec
-
-#endif  // UVPP_CORE_DETAIL_CODEC_CONTAINER_H_

@@ -16,8 +16,7 @@
 // 协商层**不解释载荷**：`Negotiate::body` 是 `ice::` 的候选、SDP 片段还是私有握手，
 // 库不管。这条边界让 ICE 的线格式可以独立演进，也让这个服务能被非 ICE 的传输复用。
 
-#ifndef UVPP_SIGNALING_NEGOTIATE_H_
-#define UVPP_SIGNALING_NEGOTIATE_H_
+#pragma once
 
 #include <chrono>
 #include <cstdint>
@@ -221,5 +220,3 @@ class UVPP_API NegotiationClient final : public std::enable_shared_from_this<Neg
 
 }  // namespace signaling
 }  // namespace uvpp
-
-#endif  // UVPP_SIGNALING_NEGOTIATE_H_

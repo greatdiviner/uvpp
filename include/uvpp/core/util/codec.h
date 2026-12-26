@@ -29,8 +29,7 @@
 //     order.  Ordered containers produce deterministic bytes; unordered
 //     containers follow the container's iteration order.
 
-#ifndef UVPP_CORE_UTIL_CODEC_H_
-#define UVPP_CORE_UTIL_CODEC_H_
+#pragma once
 
 #include <cstddef>
 #include <utility>
@@ -53,5 +52,3 @@ std::size_t measure(Fn&& fn, CodecLimits limits = {}) {
 }
 
 }  // namespace uvpp::util::codec
-
-#endif  // UVPP_CORE_UTIL_CODEC_H_

@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_PCDN_SERVER_H_
-#define UVPP_PCDN_SERVER_H_
+#pragma once
 
 /// @file pcdn_server.h
 /// @brief 被请求侧：**只从已封块取数**，按票据兑现，按对端在途配额限流；三路限速各自独立。
@@ -504,5 +503,3 @@ inline Result<std::vector<std::byte>> Lease::Read() {
 
 }  // namespace pcdn
 }  // namespace uvpp
-
-#endif  // UVPP_PCDN_SERVER_H_

@@ -29,8 +29,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_DEPLOY_TASK_H_
-#define UVPP_DEPLOY_TASK_H_
+#pragma once
 
 #include <uv.h>
 
@@ -640,5 +639,3 @@ inline Result<void> TaskManager::OnReport(std::uint64_t seq, bool ok, std::uint6
 
 }  // namespace deploy
 }  // namespace uvpp
-
-#endif  // UVPP_DEPLOY_TASK_H_

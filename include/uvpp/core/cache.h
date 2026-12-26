@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_CACHE_H_
-#define UVPP_CACHE_H_
+#pragma once
 
 /// @file cache.h
 /// @brief 有界缓存：LRU / FIFO / LFU / SLRU 四个策略，外加统一的 TTL 与统计。
@@ -1641,5 +1640,3 @@ class Arc {
 
 }  // namespace cache
 }  // namespace uvpp
-
-#endif  // UVPP_CACHE_H_

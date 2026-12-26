@@ -11,8 +11,7 @@
 //   3. **阻断是双边的**。服务端拒绝协商（`NegotiationService` 查 `IsBlocked`）之外，还要
 //      把名单下发给客户端（`Push`），否则客户端会一直重试一个注定被拒的对端。
 
-#ifndef UVPP_SIGNALING_POLICY_H_
-#define UVPP_SIGNALING_POLICY_H_
+#pragma once
 
 #include <cstdint>
 #include <map>
@@ -165,5 +164,3 @@ class UVPP_API PolicyService final : public Service,
 
 }  // namespace signaling
 }  // namespace uvpp
-
-#endif  // UVPP_SIGNALING_POLICY_H_

@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_PCDN_RESOURCE_DATA_PLANE_H_
-#define UVPP_PCDN_RESOURCE_DATA_PLANE_H_
+#pragma once
 
 /// @file data_plane.h
 /// @brief 资源节点数据面（T6）：`BlockRequest/Response`、`PieceRequest/Response`、
@@ -279,5 +278,3 @@ UVPP_API Result<void> VerifyDeleteSourceUrl(const DeleteBlockCommandRequest& req
 }  // namespace resource
 }  // namespace pcdn
 }  // namespace uvpp
-
-#endif  // UVPP_PCDN_RESOURCE_DATA_PLANE_H_

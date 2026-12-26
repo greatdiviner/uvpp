@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_PCDN_RESOURCE_RESOURCE_PROTOCOL_H_
-#define UVPP_PCDN_RESOURCE_RESOURCE_PROTOCOL_H_
+#pragma once
 
 /// @file resource_protocol.h
 /// @brief PCDN v1 资源面统一信封（《PCDN v1 资源索引缓存与数据面协议》§3.3）。
@@ -142,5 +141,3 @@ UVPP_API Result<std::vector<std::uint8_t>> EncodeEnvelope(const Envelope& envelo
 }  // namespace resource
 }  // namespace pcdn
 }  // namespace uvpp
-
-#endif  // UVPP_PCDN_RESOURCE_RESOURCE_PROTOCOL_H_

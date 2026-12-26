@@ -24,8 +24,7 @@
 // 分工：**库决定协议与状态机，部署决定策略**。打分的权重、票据的 TTL、订阅的上限、
 // 限流的速率都是选项；"偏好位怎么解释"与"票据怎么签"是接口（`Ranker` / `TicketSigner`）。
 
-#ifndef UVPP_SIGNALING_QUERY_H
-#define UVPP_SIGNALING_QUERY_H
+#pragma once
 
 #include <chrono>
 #include <cstdint>
@@ -344,5 +343,3 @@ class UVPP_API NotifyFilter {
 
 }  // namespace signaling
 }  // namespace uvpp
-
-#endif  // UVPP_SIGNALING_QUERY_H

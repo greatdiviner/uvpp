@@ -1,3 +1,14 @@
+## Unreleased
+
+### 头文件守卫统一为 `#pragma once`（破坏面：无）
+
+- **38 个头**从 `#ifndef X` / `#define X` / `#endif` 宏守卫改为一行 `#pragma once`。其中 29 个在 5.6.1 基线上就存在，另 9 个是 v5.7.0 / v5.7.1 新增的（`pcdn/resource/catalog.h`、`data_plane.h`、`deploy.h`、`downloader.h`、`query.h`、`redis_index.h`、`store/redis/redis_error.h`、`redis_resp.h`、`tests/unit/pcdn/fake_redis_port.h`），随本次 rebase 一并收口：`core/`（cache、util/codec、detail/endian、detail/codec 五个）、`pcdn/`（block、piece、heat、deploy_task、pcdn_scheduler、pcdn_server、resource/*）、`signaling/` 六个、`p2p/p2p_mux.h`、`p2p/turn.h`、`resilience/circuit_breaker.h`、`src/signaling/detail/signaling_internal.h`。
+  `third_party/kcp/ikcp.h` 保持原样：vendored 代码要和上游逐字节可比。
+  分裂的成因是历史批次而非设计——宏守卫集中在 C 兼容族（`primitive_c.h`、`endian.h`、codec detail）和更早成批写下的整目录（`signaling/`、`pcdn/` 老文件）；`pcdn/transfer/` 这批新的本来就写 `#pragma once`。全树无重复守卫宏，无文件同时用两种。
+- **修掉一个真实缺陷**：`<uvpp/transport/quic.h>`（251 行）原先**没有任何守卫**，只靠 `#if defined(UVPP_HAS_QUIC)` 包住，同一 TU 包含两次会重复定义 `quic::Client` / `quic::Server` / `quic::Session`。今天没有 TU 触发（三个只包含一次的头都是单点包含），属潜在故障。
+- **顺带退休十一种手写宏名**：`UVPP_TURN_H`、`UVPP_SIGNALING_CATALOG_H`、`UVPP_SIGNALING_QUERY_H`（缺尾下划线）、`UVPP_BLOCK_H_`、`UVPP_PIECE_H_`、`UVPP_HEAT_H_`、`UVPP_RESOURCE_H_`、`UVPP_DEPLOY_TASK_H_`、`UVPP_CIRCUIT_BREAKER_H_`、`UVPP_DETAIL_ENDIAN_H_`、`UVPP_SRC_SIGNALING_INTERNAL_H_`（丢路径段，靠人工维持唯一）。这些会随文件搬迁失真，而本版本正在按模块搬目录。
+- **新增** `scripts/ci/check_include_guards.py`，接入 CI 作业 `include-guards-pragma-once`：项目头必须恰好一个 `#pragma once`，且位于第一个 `#include` 之前；宏守卫、重复 pragma、`_UPPER` / 含 `__` 的保留拼法、守卫未闭合、同宏重名都失败；`third_party/` 整个目录排除。`check_layers.py` 仍未接进 CI（单独议题）。
+- **验证**：改动后每个头「单次包含」与「两次包含」的预处理输出逐字节相同（38/38，含 v5.7.x 新增的 9 个）；用改动前的 `quic.h` 跑同一测试，两次包含相差 91 行，说明该测试确实能抓到缺守卫。能在本机单独编译的头另有双包含 `-fsyntax-only` 检查通过，其余依赖 `uv.h`（本机未装 libuv 开发包），只做到预处理与结构层面。
 ## 5.7.1
 
 ### Redis 客户端 R5：连接池与订阅（v5.7.1）

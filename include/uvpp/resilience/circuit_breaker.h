@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_CIRCUIT_BREAKER_H_
-#define UVPP_CIRCUIT_BREAKER_H_
+#pragma once
 
 /// @file circuit_breaker.h
 /// @brief 熔断：**按 `(peer, transport)` 记住失败，到阈值就立刻拒绝，冷却后只放一次探测**。
@@ -585,5 +584,3 @@ inline std::vector<Key> Breaker::OpenKeys() const {
 
 }  // namespace circuit
 }  // namespace uvpp
-
-#endif  // UVPP_CIRCUIT_BREAKER_H_

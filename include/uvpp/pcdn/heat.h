@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_HEAT_H_
-#define UVPP_HEAT_H_
+#pragma once
 
 /// @file heat.h
 /// @brief 热度统计：谁在被要、要多热、现在还算不算热。
@@ -499,5 +498,3 @@ class Counter {
 
 }  // namespace heat
 }  // namespace uvpp
-
-#endif  // UVPP_HEAT_H_

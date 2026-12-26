@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#ifndef UVPP_PCDN_RESOURCE_QUERY_H_
-#define UVPP_PCDN_RESOURCE_QUERY_H_
+#pragma once
 
 /// @file query.h
 /// @brief 资源索引服务查询链路（T4）：`ResourceNodeList` 请求/响应、分页游标、节点选择、ticket。
@@ -300,5 +299,3 @@ UVPP_API bool TicketCovers(const TicketGrant& grant, std::uint32_t block_id);
 }  // namespace resource
 }  // namespace pcdn
 }  // namespace uvpp
-
-#endif  // UVPP_PCDN_RESOURCE_QUERY_H_

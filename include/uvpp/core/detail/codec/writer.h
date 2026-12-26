@@ -5,8 +5,7 @@
 // Writer layer of util::codec: bounds-checked serialization into a fixed
 // std::span<std::uint8_t>, or a sizing pass without writing bytes.
 
-#ifndef UVPP_CORE_DETAIL_CODEC_WRITER_H_
-#define UVPP_CORE_DETAIL_CODEC_WRITER_H_
+#pragma once
 
 #include <cstddef>
 #include <cstdint>
@@ -254,5 +253,3 @@ class writer {
 };
 
 }  // namespace uvpp::util::codec
-
-#endif  // UVPP_CORE_DETAIL_CODEC_WRITER_H_
