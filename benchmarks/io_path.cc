@@ -201,30 +201,41 @@ void Finish(ClientStats* stats) {
 }
 
 Task<void> Drive(ClientStats* stats, Endpoint target, int requests, bool latency) {
-  int error = 0;
-  auto tcp = Tcp::Create(Loop::Current(), &error);
-  auto stream = tcp ? TcpStream::Create(tcp) : nullptr;
-  if (stream == nullptr) {
-    stats->errors += 1;
-    stats->finished += static_cast<std::size_t>(requests);
-    if (stats->finished >= stats->total) Finish(stats);
-    co_return;
-  }
-  auto connected = co_await uvpp::ConnectTo(tcp.get(), target);
-  if (!connected) {
-    stats->errors += 1;
-    stats->finished += static_cast<std::size_t>(requests);
-    if (stats->finished >= stats->total) Finish(stats);
-    co_return;
-  }
-  auto connection = Connection::Create(stream);
   Request request;
   request.SetMethod(Method::kGet);
   request.target = "/";
   request.headers.Set("Host", "127.0.0.1");
 
   int done = 0;
-  for (int i = 0; i < requests; ++i) {
+  int errors = 0;
+  std::shared_ptr<Tcp> tcp;
+  std::shared_ptr<TcpStream> stream;
+  std::shared_ptr<Connection> connection;
+
+  while (done < requests) {
+    if (!connection) {
+      // (Re)connect. A server is free to close a keep-alive connection at any
+      // point -- nginx does it every `keepalive_requests` (100 by default) -- and
+      // a client that treats that as an error measures the close, not the server.
+      int error = 0;
+      tcp = Tcp::Create(Loop::Current(), &error);
+      stream = tcp ? TcpStream::Create(tcp) : nullptr;
+      if (stream == nullptr) {
+        ++errors;
+        break;
+      }
+      auto connected = co_await uvpp::ConnectTo(tcp.get(), target);
+      if (!connected) {
+        ++errors;
+        break;
+      }
+      connection = Connection::Create(stream);
+      if (!connection) {
+        ++errors;
+        break;
+      }
+    }
+
     const auto begin = latency ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
     auto wrote = co_await connection->WriteRequest(request, "");
@@ -249,17 +260,21 @@ Task<void> Drive(ClientStats* stats, Endpoint target, int requests, bool latency
     }
     stats->finished += 1;
     ++done;
+    if (!connection->keep_alive()) {
+      stream->Close();
+      connection.reset();
+      stream.reset();
+      tcp.reset();
+    }
     if (stats->finished >= stats->total) {
       Finish(stats);
-      stream->Close();
+      if (stream) stream->Close();
       co_return;
     }
   }
-  stream->Close();
-  // A connection that breaks out early never reaches `requests`, so the work it
-  // gave up on has to be accounted for here. Without this the remaining
-  // connections finish, `finished` never reaches `total`, the loop never stops,
-  // and the client hangs forever instead of reporting the errors.
+
+  if (stream) stream->Close();
+  stats->errors += static_cast<std::size_t>(errors);
   if (done < requests) stats->finished += static_cast<std::size_t>(requests - done);
   if (stats->finished >= stats->total) Finish(stats);
 }
