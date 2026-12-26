@@ -1250,6 +1250,11 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_TLS)
     target_sources(uvpp_tests PRIVATE tests/unit/transport/test_tls.cc)
   endif()
+  # Connection/Dial 用例链接 store::redis 的非内联符号（协议层 R2 用例是
+  # header-only，仍在基础清单里，OFF 构型也跑）。
+  if(UVPP_REDIS)
+    target_sources(uvpp_tests PRIVATE tests/unit/store/test_redis_connection.cc)
+  endif()
   if(UVPP_TLS AND UVPP_DTLS)
     target_sources(uvpp_tests PRIVATE tests/unit/transport/test_dtls.cc)
   endif()

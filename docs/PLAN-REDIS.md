@@ -49,16 +49,32 @@
 | --- | --- | --- | --- | --- |
 | **R1** ✅ v5.6.5 | T0 | 目录树、`UVPP_REDIS` option、`UVPP_HAS_REDIS`、空实现、测试登记、`cancel.h` 注释修订 | 无 | ON/OFF 双构型构建通过；OFF 时 `nm` 无 `store::redis` 符号；层检查 0 new violation |
 | **R2** ✅ v5.6.5 | T1、T2、T3 | `redis_resp.h`（`Command` 编码 + `Reader` 状态机 + `Limits`）、`redis_error.h`（`Classify`）、单测 §18.1/§18.2/§18.3 | R1 | 逐字节比对；每条合法帧的**每个截断前缀**返回 0；五类上限各有拒绝用例；`MOVED`/`ASK` 解析出 slot 与端点；ASan 干净 |
-| **R3** | T4、T6 | `redis_connection.{h,cc}`、`redis_timeout.h`、握手（AUTH/SELECT/CLIENT SETNAME）、TLS 接线、单测 §18.4 | R2 | 独占 `UV_EBUSY`、`SetReadChunk(1)` 分片重组、四类失败一律 Poison + Close；不发 `HELLO`；`UVPP_TLS=OFF` 时建连返回 `UV_ENOTSUP` |
+| **R3** ✅ v5.6.6 | T4、T6 | `redis_connection.{h,cc}`、`redis_timeout.h`、握手（AUTH/SELECT/CLIENT SETNAME）、TLS 接线、单测 §18.4 | R2 | 独占 `UV_EBUSY`、`SetReadChunk(1)` 分片重组、四类失败一律 Poison + Close；不发 `HELLO`；`UVPP_TLS=OFF` 时建连返回 `UV_ENOTSUP` |
 | **R4** | T5 | `Pipeline`、`CommandOutcome`/`BatchResult`、`SlotCache`、单测 §18.5 | R3（只需接口签名，可与 R3 并行起草） | 按条重放、`ASKING` 与重放命令逐字节相邻、`CROSSSLOT` 不重试、`outcomes` 与输入严格同序；**不存在整批重发路径**（评审项） |
 | **R5** | T7、T8 | `redis_pool.{h,cc}`、`redis_subscriber.{h,cc}`、单测 §18.6/§18.7 | R4 + R3 | 上限/等待/超时/取消/丢弃/`Clear` 全覆盖；订阅态拒 `Execute`；`Reattach` 按内部订阅表重订阅 |
 | **R6** | T9 | `redis_client.h` 门面、`RedisExecutor` 适配、`MemoryRedis`、PCDN `KeyBuilder` 对接、`metrics::MetricSink` 指标、集成与压测 §18.8/§18.9，并**补做 P3 的真 Redis `SCAN` 验收项** | R5 | digest 三种边界（全 `0x00`、含 `:`、含 `\r`）key 往返；`SCAN` 10 万二进制 key 全部可解析；层检查通过；真 Redis 项按 §2-8 标注环境条件 |
 
 与主线的次序：R1/R2 只依赖 core，可与 PCDN 其他批次并行。**PCDN P4/P5 已交付（v5.6.3 / v5.6.4），但索引服务真正接 Redis 连接的那一步仍卡在 R3–R5**：P3 的 `RedisIndex` 只依赖最窄的 `pcdn::resource::RedisCommandPort`（进 pipeline 字节、出应答字节），`RedisCommandPort` 的 RESP2 客户端实现就是 R3–R5；在此之前索引服务只能用进程内假端口（`tests/unit/pcdn/fake_redis_port.h`）验证。信令 v2 的 `RoutingStore` 复用 R5 之后的 `Client`，不另写。
 
-状态（2026-12-26）：**R1、R2 已交付（v5.6.5）**，R3–R6 未开始；任务书复查仍为 revision 5，与本文写入时一致。
+状态（2026-12-26）：**R1、R2 已交付（v5.6.5），R3 已交付（v5.6.6）**，R4–R6 未开始；任务书复查仍为 revision 5，与本文写入时一致。
 
 R1/R2 落地记录：`include/uvpp/store.h` 空壳伞头 + `cmake/modules/store.cmake` + `check_layers.py` 新增 `store` 模块（`pcdn → store` 入依赖集）+ `UVPP_REDIS` option + `UVPP_HAS_REDIS`；协议层 `redis_resp.h`/`redis_error.h` 为 header-only（R1 不需要任何 `.cc`，`UVPP_STORE_REDIS_SOURCES` 暂空，R3 起填）；R2 交付 `Command`/`Reply`/`Limits`/`Reader`/`Classify`，单测 23 项（§18.1 6 条 + §18.2 10 条 + §18.3 4 条 + 3 条裁决项）。裁决：`Command::Encode` 返回 `int`（`UV_EINVAL`）；`Classify` header-only；`HasPending()` 指「帧结束后未消费的字节」。**未达成（随 R3）**：Connection / Pool / Subscriber / Client 与 §18.4–§18.8 真 Redis 项。
+
+R3 落地记录（v5.6.6）：`redis_timeout.h`（RAII `Timeout`：派生 CancelSource + 一次性 Timer；`expired()` 仅认自家
+Timer 的 `UV_ETIMEDOUT`）+ `redis_connection.{h,cc}`（`Create`/`Handshake`/`Execute`/`healthy`/`Poison`/`Close`/
+`endpoint`/`loop`/`setname_failures` + `Dial` + `TlsConfig`/`DialOptions`）；`UVPP_STORE_REDIS_SOURCES` 首次填入
+`redis_connection.cc`。裁决：① `Execute` 检查顺序 `poisoned_||busy_`→`UV_EBUSY`、未握手→`UV_EPROTO`、空命令→`UV_EINVAL`；
+② 回复后 `HasPending()` 为真按协议错 `UV_EPROTO` + Poison + Close（防流错位）；③ `Handshake` 不设内部 Timer（归
+调用方 connect 预算），AUTH 被拒 `kAuth`→`UV_EACCES` / 其它→`UV_EPROTO`、SELECT 被拒→`UV_EINVAL`、SETNAME 被拒
+只计数；④ `Dial` 以 `Tcp::Create`+`ConnectTo` 拨号（不经 Router），可选包 `TlsStream` 并握手，不跑 Redis 握手；
+`UVPP_TLS=OFF` + `tls.enabled` 在任何 socket 前 `UV_ENOTSUP`；`TlsConfig::context` 复用调用方的 `TlsContext`；
+⑤ `Create` 拒绝无 loop 的 stream（`Timeout` 依赖 loop）；⑥ `Command` 删拷贝保移动（R2 补丁，防 `owned_` 悬垂视图）；
+⑦ `DialOptions` 无默认实参（GCC 11 对嵌套聚合 NSDMI 默认实参报错）；⑧ 语料里 `co_await Dial(..., Options{}, ...)` 触发
+GCC 11.4 聚合体临时量双析构，一律用具名局部量。单测 19 项（`redis_connection` 17 + `redis_timeout` 2），仅
+`UVPP_REDIS=ON` 编译登记；ON+TLS 构型全量 1149 项 0 失败，OFF 构型 1130 项 0 失败，ON+`UVPP_TLS=OFF` 构型
+`dial_tls_without_tls_build_returns_enotsup` 实测 `UV_ENOTSUP`；ASan/UBSan 模块 harness 19 项 0 失败（新 TU 与测试 TU
+插桩，链接非插桩 Release `libuvpp.a`）。**未达成（随 R4–R6）**：`Pipeline`/重定向（R4）、`Pool`/`Lease`（R5）、
+`Subscriber`（R5）、`Client`/`RedisExecutor`/`MemoryRedis`/指标/P3 真 Redis SCAN（R6）、§18.8 真 Redis 项（待环境）。
 
 ---
 

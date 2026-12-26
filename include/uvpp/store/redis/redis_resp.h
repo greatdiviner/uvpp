@@ -54,6 +54,14 @@ class UVPP_API Command {
   /// slowlog 聚合都受益于统一形态）。其余参数原样引用。
   static Command Of(std::initializer_list<std::string_view> argv);
 
+  // 不可拷贝：`argv_` 里指向 `owned_` 元素（`ArgInt` 文本、大写后的命令名）的视图
+  // 只有在本对象 / 被移动到的对象里才有效；拷贝会留下指向源对象内部的悬垂视图。
+  // 移动不搬元素（std::deque 的移动保持元素地址），所以移动后视图仍指向本对象。
+  Command(const Command&) = delete;
+  Command& operator=(const Command&) = delete;
+  Command(Command&&) noexcept = default;
+  Command& operator=(Command&&) noexcept = default;
+
   /// 追加一个二进制安全参数（不查 `0x00`，长度用 `string_view::size()`）。
   Command& Arg(std::string_view bytes);
   /// 追加一个十进制整数参数（文本存在对象内部，随对象一起存活）。

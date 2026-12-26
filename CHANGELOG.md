@@ -1,3 +1,59 @@
+## 5.6.6
+
+### Redis 客户端 R3：`Connection` + `Timeout` + `Dial`/TLS 接线（v5.6.6）
+
+- **新增 `<uvpp/store/redis/redis_timeout.h>`（header-only）**：`Timeout` —— RAII 截止时间。
+  `Arm(loop, parent, budget)` 派生 `CancelSource`（父取消照常传播）并在 `budget > 0` 时起一次性 `Timer`
+  以 `UV_ETIMEDOUT` 取消；`budget <= 0` 只传播父取消。`Timer` 由对象持有，析构 / `Disarm()` 即 `Stop()`
+  （4.x `RunAfter` 丢句柄的坑不再重演）；`expired()` 只在本对象的 Timer 赢下 `CancelState` 的 first-cause
+  CAS 时为真，父 token 取消不会被误报成超时。`loop == nullptr` → `UV_EINVAL`。
+- **新增 `<uvpp/store/redis/redis_connection.h>` + `src/store/redis/redis_connection.cc`**（编入 `uvpp`，
+  只有 `UVPP_REDIS=ON` 时进入 `UVPP_STORE_REDIS_SOURCES`）：
+  - `Connection::Create(stream, Options)`：要求 stream 已连接且带 Loop（超时机制依赖 loop，MockStream 的
+    null-loop 同步模式被 `UV_EINVAL` 拒绝）；`db < 0`、`command_timeout < 0` 同样 `UV_EINVAL`。
+  - `Handshake(token)`：`AUTH [user] password` → `SELECT db` → `CLIENT SETNAME name`，逐条等待回复；
+    **不发 `HELLO`**；无内部 Timer（握手耗时归调用方的 connect 预算，token 是唯一边界）；重复调用幂等成功；
+    在途时 `UV_EBUSY`。`AUTH` 被拒：`kAuth`（WRONGPASS/NOAUTH/NOPERM）→ `UV_EACCES`，其它 error reply → `UV_EPROTO`；
+    `SELECT` 被拒 → `UV_EINVAL`（配置错，不静默忽略）；`CLIENT SETNAME` 被拒 → 只累加
+    `setname_failures()` 并继续。任何失败都 `Poison() + Close()`。
+  - `Execute(cmd, token)`：检查顺序 `poisoned_ || busy_` → `UV_EBUSY`，未握手 → `UV_EPROTO`，`argc == 0` →
+    `UV_EINVAL`；一次写出，循环 `Reader::Next`/`stream->Read` 直到恰一条回复帧；`-ERR` 作为值返回（连接保持健康）；
+    超时 / 取消 / 协议错 / `UV_EOF` / `ECONNRESET` 一律 `Poison() + Close()`；`UV_ECANCELED` 仅当 `Timeout::expired()`
+    时映射为 `UV_ETIMEDOUT`。回复帧之后 `Reader::HasPending()` 为真（服务端多发字节，流已错位）→ `UV_EPROTO` +
+    `Poison() + Close()`，绝不忽略尾字节。
+  - `Dial(loop, endpoint, Options, DialOptions, token)`：`Tcp::Create` + `ConnectTo` + `TcpStream::Create`，
+    可选 `TlsStream::Create` + `Handshake` 后再 `Create()`；**不跑 Redis 握手**（由调用方紧接 `Handshake()`）。
+    `TlsConfig{enabled, server_name, context}`：`context` 由调用方（Client/Pool）建一次复用，为空时用默认
+    client 选项（`verify_peer = true`）建一次；`server_name` 不猜，由调用方按主机名填。`UVPP_TLS=OFF` 且
+    `enabled == true` → 在任何 socket 建立之前返回 `UV_ENOTSUP`，**不降级明文**。`connect_timeout` 覆盖 TCP 连接
+    + TLS 握手。`DialOptions` 无默认实参（GCC 11 拒绝类完整前用带 NSDMI 的嵌套聚合做默认实参）。
+  - `healthy()` = 握手完成 ∧ 未 Poison ∧ stream 仍 open；`endpoint()`/`loop()`/`Poison()`/`Close()` 按任务书 §9.2。
+- **R2 补丁**：`Command` 删除拷贝构造/拷贝赋值（隐式拷贝会让 `argv_` 留下指向源对象 `owned_` 的悬垂视图），
+  保留默认移动（`std::deque` 移动保持元素地址）；补 `static_assert` 锁定。
+- **测试**：新增 `tests/unit/store/test_redis_connection.cc`（**19 项**：`redis_connection` 17 + `redis_timeout` 2），
+  仅 `UVPP_REDIS=ON` 时登记（R2 协议层用例仍 header-only、OFF 构型照跑）。覆盖 §18.4 全 7 条（`+OK` → `kStatus`；
+  `SetReadChunk(1)` 分片重组；`FailNextRead(UV_ECONNRESET)` → healthy false + 后续 `UV_EBUSY`；无密码无 AUTH /
+  `AUTH pass` / `AUTH user pass` / `SELECT 3` / `CLIENT SETNAME` 逐字节比对且无 `HELLO`；`-WRONGPASS` →
+  `UV_EACCES` + 关闭 + 后续 `UV_EBUSY`；并发第二个 `Execute` → `UV_EBUSY` 且第一个仍正常完成；`command_timeout=10ms`
+  → `UV_ETIMEDOUT` + 关闭），以及 SELECT 被拒 `UV_EINVAL`、SETNAME 非致命、未握手 `UV_EPROTO`、父取消
+  `UV_ECANCELED`（不误报超时）、尾随字节 `UV_EPROTO`、`Timeout` 到期 / Disarm、`Create` 入参校验、环回 TCP
+  `Dial` 全链路、环回 TLS `Dial` 全链路（`UVPP_TLS=ON`）/ `UV_ENOTSUP`（`UVPP_TLS=OFF`）。
+- **实测**：
+  - OFF 构型（`build/`，REDIS=OFF、TLS=ON）：全量单测 **1130 项 0 失败**；
+  - ON+TLS 构型（`build-redis/`，REDIS=ON、TLS=ON、CRYPTO/ZLIB=ON）：全量单测 **1149 项 0 失败**（`redis_` 过滤 74 项全过，
+    含环回 TLS 握手 + `Execute`）；
+  - ON+`UVPP_TLS=OFF` 构型（同 `build-redis/` 首次配置）：`redis_connection`/`redis_timeout` 19 项通过，
+    其中 `dial_tls_without_tls_build_returns_enotsup` 实测 `UV_ENOTSUP`（同构型 1 项 pcdn `resource_catalog` 用例因该构型
+    未开 `UVPP_FILTER_CRYPTO` 失败，与 R3 无关）；
+  - ASan+UBSan：新 TU（`redis_connection.cc`）与测试 TU 用 `-fsanitize=address,undefined` 编译，链接 Release 非插桩
+    `libuvpp.a`，19 项 **0 失败、无 sanitizer 报告**（库其余部分未插桩，这是模块级 harness，不是全库 ASan 构建）；
+  - `scripts/ci/check_layers.py`：OK（0 new violations, 42 grandfathered）。
+  - **踩坑（已规避）**：GCC 11.4 对「聚合体临时量按值传给协程」双析构——`co_await Connection::Dial(loop, ep, Options{}, ...)`
+    在环回用例里直接 `free(): invalid pointer`；改为具名局部量后通过（同 5.6.2 记录的缺陷）。
+  - **未达成（随 R4–R6）**：`Pipeline`/`CommandOutcome`/`BatchResult`/`SlotCache`/MOVED·ASK 重放（R4）；
+    `Pool`/`Lease`（R5）；`Subscriber`（R5）；`Client` 门面/`RedisExecutor`/`MemoryRedis`/指标/P3 真 Redis SCAN（R6）；
+    真 Redis 集成与 QPS 基线（§18.8，本机无 redis-server，待环境）。
+
 ## 5.6.5
 
 ### Redis 客户端 R1+R2：`store` 模块骨架与 RESP2 协议层（v5.6.5）
