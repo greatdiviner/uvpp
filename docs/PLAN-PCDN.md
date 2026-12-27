@@ -271,7 +271,7 @@ v3.62 在此基础上补齐**轻量、无依赖的指标聚合框架**：`Metric
 | **P3** ✅ v5.6.2（key 格式与命名已由 P7 对齐 rev60，见 §9） | T2、T3 | `redis_index.h`（二进制 key、TLV value、pipeline、TTL、损坏忽略）、`catalog.h`（`ResourceCatalog` 内存实现 + PG 实现）、`RebuildRedisIndex`、单测 44 项 | P2 | 已达成格式与语义层：Redis 键/值只含 32 字节 digest 与 `block_id`，无 `file_id`/URL 明文（单测断言）；digest 含 `0x00`/`:`/`{`/`}` 可读写往返；catalog 清空后可整体重建索引。**未达成的一条**：「真连 redis-server 的 `SCAN` 全库扫描」需要客户端与本机 redis-server，随 `PLAN-REDIS` T9 一并验，不在本批声称已验收 |
 | **P4** ✅ v5.6.3 | T4、T5 | `query.h`（§7 全量编解码、`block_id` 单调游标分页、节点选择与 RTT 注入、`DecideMiss`、ticket 签发/校验）、`deploy.h`（§6.2/§6.3 编解码与判定、`DeployType` 双模式、Range/`Content-Encoding` 判定、流式 SHA-256、严格多数表决与冲突）｜单测 51 项 | P3 | 已达成（判定层）：3 节点一致确认、2:1 确认、平票/票数不足不确认、已确认 hash 冲突不覆盖（`kConflict`）、忽略 Range 判 `kFullBody`/`kUnsupported` 且截断判失败、`DeployType` 2/255 拒绝且不降级、`Succeeded`×`DeployErrorCode` 自洽、分页不重不漏、ticket 篡改/过期/越权/范围/权限全部拒绝；§17.5 的 1–9 条与命令字段专项 5 条由单测钉住。**未达成（随 P5）**：绑定 loop 的 HTTP(S) 下载器、部署任务调度/重试/超时、确认后「先 PG 后 Redis」落库顺序、查询服务的异步接线（Redis→PG 回落执行、客户端认证、限流、请求日志）、§17.5 第 10–13 条（节点重新下载恢复、删除命令三条） |
 | **P5** ✅ v5.6.4 | T6、T7 | `data_plane.h`（§8/§9/§10 全量编解码、`DecideBlockRequest`、`ValidatePieceRequest`、`CheckBlockResponse`、删除命令 `DecideDelete`/`DeleteSucceeded`/`ValidateDeleteResponse`）、`downloader.h`（`BlockReassembler` 乱序重组/重复幂等/缺片补请/越界拒绝/SHA-256 校验、`NodeHealthTracker` 硬/软错误熔断、确定性 ±20% 指数退避、EMA RTT、整数评分）｜单测 38 项 | P4 | 已达成（判定层）：§17.6 的 1–10、13、15 条（错误 file_id/block/hash/过期 ticket 拒绝、不存在与越界 piece 拒绝、全局 piece ID 解析、乱序重组、重复不破坏数据、缺失补请、越界写入被阻止、长度错误拒绝、同内容不同 block 不被错误接受）；§17.5 第 11–13 条与删除命令两条专项（`Succeeded`↔`Result` 映射 0/1/2/3→1、4/5/6/7→0）；端到端乱序+丢包+重复三轮收敛后 block hash 与整文件 SHA-256 一致。**未达成（随 P6）**：绑定 loop 与 QUIC/加密 KCP 的数据面服务端与连接池、piece 读取背压/限速/连接管理、断点 bitmap 与原子落盘（`fsync`/rename）、§17.6 第 14/16 条（换节点重试、断开连接，需真实对端）、§17.7 的 TSan 与慢网 RSS 实测 |
-| **P6** | T8、T9、T10、T11 | 安全加固（mTLS、nonce 防重放、删除命令幂等）、指标与告警、fuzz/ASan/TSan、灰度与索引重建脚本 | P5 | 任务书 §18 十二条全绿；伪造 ticket/上报/删除命令全部拒绝 |
+| **P6** ✅ v5.15.0 | T8、T9、T10、T11 | `security.h`（ticket nonce 防重放 + 令牌桶限流 + `AdmitTicket`；删除命令签名 / `DeleteCommandLedger` 幂等执行）、`observability.h`（§13 指标 45 个经 `MetricSink` + `RequestLogFields`/`FormatRequestLog`/`RedactSecret` 脱敏日志）、`rollout.h`（灰度分桶 + 故障熔断开关）、`docs/RUNBOOK-PCDN.md`（告警分类 / 索引重建 / block 修复 / 节点下线 / 管理接口审计 / 灰度回滚 / 信任边界）、单测 13 项 | P5 | 已达成（库内判定层）：伪造 ticket（验签失败）与重放 ticket（nonce）拒绝、伪造/篡改删除命令拒绝、重放删除命令不重复副作用且同 ID 异内容 `UV_EEXIST`、§13 全部指标名与脱敏日志单测钉住、Redis key/value 自动扫描无原始 file_id/URL、确定性变异 fuzz 在 ASan/UBSan 下无崩溃。**未达成（待环境/服务层）**：`services/` 真服务进程与 mTLS 证书联调、真 Redis/PG 故障注入与索引重建实跑、多节点端到端、独立 libFuzzer 二进制与 TSan / 慢网 RSS 实测、Prometheus 抓取与告警规则落地（runbook 已写，见 §10） |
 
 与主线的次序：**信令 MVP（PLAN-SIGNALING）优先**。P1/P2 只依赖 `codec` 与 `hash`，可与信令并行；P4 之后才需要 Redis/PG 环境，放在信令 MVP 打通之后。
 
@@ -372,3 +372,52 @@ v3.62 在此基础上补齐**轻量、无依赖的指标聚合框架**：`Metric
 2. **Redis key 从二进制换 hex 是破坏性的**：上线前已写入的旧 key 不会被新代码读到。v1 未上线，处理方式是与节点块缓存一样「清空索引重建」；如已有共享 Redis，用 `SCAN MATCH uvpp:file-*` 清理，不做双读兼容。
 3. **不要顺手把 value 也改成 ASCII**：`file_id_sha256` 在 TLV 与 `BlockEntry` 里必须仍是 32 字节原始值（§4.6、§2），只在拼 key 的一处转 hex；若把结构体字段也换成 hex 字符串，所有摘要比较与 `RedisIndex` 一致性校验都会失效。
 4. **与 `PLAN-NODE-BLOCK-CACHE` 的三方对齐**：节点块缓存 §9、本任务书 §4、Redis 任务书 §16.2 已经在线上对齐为同一套 key；三份中任何一份再改 key 都必须在同一次提交里改另外两份，否则执行方会照旧文档写出混合格式。
+
+## 10. P6 落地记录（v5.15.0）
+
+### 10.1 交付物
+
+| 项 | 落地 |
+| --- | --- |
+| T8 ticket 防重放 | `security.h`：`NonceCache`（`NonceCacheOptions{max_entries=4096, max_nonce_bytes=128}`，`Check(nonce, now_unix, expires_at)` → `kFresh/kReplay/kExpired/kInvalid`，容量满淘汰 `expires_at` 最早条目，`Forget/Prune/Size/Clear`） |
+| T8 限流 | `RateLimiter`（`RateLimitOptions{burst=100, per_second=50, max_keys=4096}`，每 key 令牌桶 + LRU 淘汰 key，非法配置 fail-closed，`cost<=0` 放行） |
+| T8 ticket 准入 | `AdmitTicket(ticket, signer, now_unix, check, nonces, limiter, rate_key)` → `TicketAdmission{allowed, status, reject, grant}`；顺序 限流（`kRateLimited`=17）→ `VerifyTicket`（验签/过期/权限）→ nonce 去重（`kReplayed`→11）；新增 `DecodeTicket(ticket)`（`query.h/.cc`）只解析容器用于拒绝原因分类，伪造票据不污染 nonce 台账 |
+| T8 删除命令签名 | `SignDeleteCommand(request, signer)`（清空 `auth_context` 后的 `EncodeDeleteBlockCommandRequest` 规范字节）、`VerifyDeleteCommand(request, signer)` 返回 `Result<bool>`（空 `auth_context` = false）、`DeleteResultName` |
+| T8 删除命令幂等 | `DeleteCommandLedger{Find, Record, Size, Capacity, Clear}` + `ExecuteDeleteCommand(request, local, auth_ok, now_unix, ledger, side_effect)`：同 ID 同指纹回放响应且不调用 `side_effect`；同 ID 异指纹 `UV_EEXIST`；仅 `kQuarantined/kDeleted` 调副作用、副作用失败报 `kInternalError` 不写台账可重试；`DeleteSucceeded` 为真的结果写台账；`kAuthError/kHashMismatch/kExpired` 不写 |
+| T9 指标 | `observability.h/.cc`：`metric_names::*` 45 个常量与任务书 §13 逐字一致；`PcdnMetrics` 经 `metrics::MetricSink` 上报，含 `resource_query_total{result,version,redis}`、`ticket_verify_fail_total{reason}`、`delete_command_total{result}` + `quarantine_total`/`delete_total` 联动、`node_list_response_blocks`/`node_list_p95_latency_us`，字节/延迟带单位 |
+| T8/T9 日志脱敏 | `RequestLogFields`（白名单：request_id / file_id_sha256_hex / block_id / piece_id / node_id / detail）+ `FormatRequestLog`（单行 key=value，压平换行空格防注入）+ `RedactSecret`（非空统一 `<redacted>`） |
+| T11 灰度/回滚 | `rollout.h/.cc`：`GrayOptions{canary_per_10000, node_canary_per_10000}`、FNV-1a 确定性分桶 `HashBucket10000`/`DigestBucket10000`、`SelectResourceTrack`/`SelectNodeTrack`（0=全稳定回滚，10000=全灰度）、`GrayCircuitBreaker`（`window_ms` 滑窗、样本≥`min_samples` 且错误率>`max_error_rate` 锁存熔断） |
+| T9/T11 runbook | `docs/RUNBOOK-PCDN.md`：信任边界（v1 无发布方签名 Manifest、全密文、mTLS 部署要求、Redis/PG 内网隔离）、告警分类（Redis 故障/源站错误/节点损坏/投票争议/ticket 滥用）、索引重建预热、单 block 修复、节点下线、管理接口与审计字段、灰度放量/回滚步骤、自检清单 |
+| 测试 | `tests/unit/pcdn/test_security.cc` 5 条、`test_observability.cc` 3 条、`test_rollout.cc` 3 条、`test_resource_fuzz.cc` 2 条（共 13 条），接入 `CMakeLists.txt` `uvpp_tests` |
+
+### 10.2 测试清单
+
+- `test_security.cc`：`pcdn_security.nonce_cache_accepts_first_and_rejects_replay`、`rate_limiter_token_bucket_and_lru_eviction`、`admit_ticket_uses_fresh_nonce_and_maps_rejects`、`delete_command_signature_rejects_field_tampering`、`execute_delete_command_is_idempotent_and_rejects_id_reuse`。
+- `test_observability.cc`：`pcdn_observability.metrics_emit_all_section13_names_and_labels`、`request_log_never_contains_raw_file_id_url_or_ticket`、`redis_key_and_value_scan_has_no_raw_file_id_or_url`。
+- `test_rollout.cc`：`pcdn_rollout.gray_buckets_are_deterministic_and_monotonic`、`node_track_canary_and_rollback`、`circuit_breaker_window_threshold_and_latch`。
+- `test_resource_fuzz.cc`：`pcdn_fuzz.envelope_decoder_survives_mutation`、`domain_decoders_survive_mutation_and_random_bytes`。
+
+### 10.3 实测（本机 Linux x86_64 / g++ 11.4 / C++23 / 2 核）
+
+- ON 构型（带 postgres/libpq）：**1282 项 0 失败**（1269 + 13 新增，2 条 `PGTEST_DSN` SKIP）。
+- 默认 OFF 构型：**1118 项 0 失败**（1105 + 13）。
+- ASan + UBSan 独立小二进制（4 个新测试源 + `security.cc`/`observability.cc`/`rollout.cc`/`query.cc`/`data_plane.cc`/`resource_codec.cc`/`resource_protocol.cc`/`file_id.cc`/`layout.cc`/`redis_index.cc`/`deploy.cc`）：**13 项 0 失败，无 ASan/UBSan 报告**（`ASAN_OPTIONS=detect_leaks=0`）。
+- `check_layers.py`：OK（0 new violations, 42 grandfathered）；`check_include_guards.py`：**216 头全 `#pragma once`**；OFF `nm build/libuvpp.a` 无 `uvpp::store::postgres`/`PQconnect`，`build.ninja` 无 `-lpq`；`strings build-pg/libuvpp.a` 含 `5.15.0`。
+- 未完成 / 待环境（显式列出）：任务书 §14.3 的 `services/resource-index/`、`services/pcdn-node/` 真服务进程仍不在本仓库（本批沿用 P4/P5 落点，只交付库内判定层与指标/日志/灰度原语）；mTLS 证书签发与真实双向认证联调、真 Redis / PG 故障注入与索引重建脚本实跑、多节点端到端、独立 libFuzzer 二进制、TSan、慢网 RSS、Prometheus 抓取与告警规则落地均 **未实跑**；P4/P5 遗留的绑定 loop 与 QUIC/加密 KCP 数据面服务端、断点 bitmap 与原子落盘同样仍待服务层实现。
+
+### 10.4 任务书 §18 十二条验收对照
+
+| # | 验收项 | 状态 |
+| --- | --- | --- |
+| 1 | 协议字段/Tag/类型/字节序/消息类型一致 | ✅ P1/P4/P5 单测覆盖；本批未改 wire，全量回归通过 |
+| 2 | file_id / file_id_sha256 / block / piece 布局统一模块生成 | ✅ P2 `file_id.h` / `layout.h` |
+| 3 | Redis key/value 无原始 file_id/URL 且有自动化扫描测试 | ✅ P3 + 本批 `redis_key_and_value_scan_has_no_raw_file_id_or_url` |
+| 4 | block 部署/多数表决/争议/删除隔离可演示 | 🟡 判定层单测覆盖；真实服务联调待 `services/` |
+| 5 | 节点列表每个可调度 block 都有 confirmed hash 和 ready 副本 | ✅ P4 `SelectBlockNodes` 判定单测 |
+| 6 | 客户端 block/piece 请求、乱序重组、长度校验、SHA-256 校验 | ✅ P5 `downloader.h` / `data_plane.h` 单测 |
+| 7 | 错误资源/block/hash/伪造 ticket/重放命令均被拒绝 | ✅ P4/P5 + 本批 `AdmitTicket`（重放 ticket）与 `VerifyDeleteCommand`/`ExecuteDeleteCommand`（伪造/重放删除命令） |
+| 8 | Redis 丢失后可从 PG 或重新部署恢复 | 🟡 P3 `RebuildRedisIndex` 内存/假端口单测通过；真 Redis/PG 故障注入实跑待环境 |
+| 9 | 所有 P0 单测/集成/端到端通过 | 🟡 单测 1282/1118 全绿；端到端需真服务/真 Redis/PG |
+| 10 | ASan/TSan/fuzz 与关键故障注入通过 | 🟡 ASan/UBSan 子集 13 项通过 + 确定性变异 fuzz 通过；TSan / 独立 libFuzzer / 真故障注入待环境 |
+| 11 | 指标/日志/告警可支持线上排查 | 🟡 指标埋点 + 脱敏日志 + runbook 告警分类已交付；Prometheus 抓取与告警规则落地待服务层 |
+| 12 | 文档明确标注 v1 无发布方签名 Manifest 信任边界 | ✅ `docs/RUNBOOK-PCDN.md` §1 + 本计划 §7.4 |

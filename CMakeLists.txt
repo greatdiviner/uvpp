@@ -1202,6 +1202,10 @@ if(UVPP_BUILD_TESTS)
     tests/unit/pcdn/test_block_deploy.cc
     tests/unit/pcdn/test_data_plane.cc
     tests/unit/pcdn/test_block_downloader.cc
+    tests/unit/pcdn/test_security.cc
+    tests/unit/pcdn/test_observability.cc
+    tests/unit/pcdn/test_rollout.cc
+    tests/unit/pcdn/test_resource_fuzz.cc
     tests/unit/store/test_redis_command.cc
     tests/unit/store/test_redis_resp.cc
     tests/unit/pcdn/test_cancel_resource.cc

@@ -12,6 +12,9 @@ set(UVPP_PCDN_SOURCES
   src/pcdn/resource/deploy.cc
   src/pcdn/resource/data_plane.cc
   src/pcdn/resource/downloader.cc
+  src/pcdn/resource/security.cc
+  src/pcdn/resource/observability.cc
+  src/pcdn/resource/rollout.cc
 )
 
 # PCDN 目录的 PostgreSQL 适配层：只有 UVPP_POSTGRES=ON 时才加入 uvpp（见 CMakeLists.txt）。

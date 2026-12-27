@@ -1,3 +1,25 @@
+## 5.15.0
+
+### pcdn::resource：P6 安全加固 / 指标与脱敏日志 / 灰度回滚 / 鲁棒性 fuzz（`docs/PLAN-PCDN.md` P6）
+
+- `include/uvpp/pcdn/resource/security.h` + `src/pcdn/resource/security.cc`（T8）：
+  - `NonceCache`（`NonceCacheOptions{max_entries, max_nonce_bytes}`）：ticket nonce 防重放台账，`Check(nonce, now_unix, expires_at)` 返回 `kFresh / kReplay / kExpired / kInvalid`；容量满时淘汰 `expires_at` 最早条目，`Forget / Prune / Size / Clear`。
+  - `RateLimiter`（`RateLimitOptions{burst, per_second, max_keys}`）：每 key 令牌桶，LRU 淘汰 key，非法配置 fail-closed（恒拒绝），`cost <= 0` 恒放行。
+  - `AdmitTicket(ticket, signer, now_unix, check, nonces, limiter, rate_key)`：顺序 限流 → `VerifyTicket`（验签/过期/权限）→ nonce 去重；返回 `TicketAdmission{allowed, status, reject, grant}`，`reject` 区分 `kRateLimited / kInvalid / kExpired / kReplayed / kPermissionDenied`，映射到 §3.5 状态码（17 / 9 / 10 / 11）；伪造票据在验签阶段失败不污染 nonce 台账。新增 `DecodeTicket(ticket)`（`query.h/.cc`）只解析容器不验签，仅用于拒绝原因分类。
+  - 删除命令签名：`SignDeleteCommand(request, signer)` 对清空 `auth_context` 后的 `EncodeDeleteBlockCommandRequest` 规范字节签名；`VerifyDeleteCommand(request, signer)` 返回 `Result<bool>`（空 `auth_context` 返回 false）；任一字段被篡改/换密钥即失败。`DeleteResultName(DeleteResult)` 稳定文本名。
+  - 幂等执行：`DeleteCommandLedger{Find, Record, Size, Capacity, Clear}` 按 `command_id` 记指纹（规范请求字节 SHA-256 hex）+ 上次响应；`ExecuteDeleteCommand(request, local, auth_ok, now_unix, ledger, side_effect)`：同 ID 同内容回放响应且**不再调用** `side_effect`；同 ID 不同内容 → `UV_EEXIST`；仅 `kQuarantined / kDeleted` 调用 `side_effect`，副作用失败报 `kInternalError` 且不写台账（同 ID 可重试）；`DeleteSucceeded` 为真的结果（含 `kNotFound / kAlreadyCorrect`）写台账；`kAuthError / kHashMismatch / kExpired` 不写台账；空 `command_id` → `UV_EINVAL`。
+- `include/uvpp/pcdn/resource/observability.h` + `src/pcdn/resource/observability.cc`（T9 / T8）：
+  - `metric_names::*` 常量与任务书 §13 指标名逐字一致（索引服务 / 节点 / 客户端三组共 45 个）；`PcdnMetrics` 门面经 `metrics::MetricSink` 上报（`ResourceQuery(result, version, cache)` 打 `result=/version=/redis=` 标签、`TicketVerifyFailed(reason)`、`DeleteCommand(result)` 同时累计 `quarantine_total` / `delete_total`、`NodeListResponse(blocks, p95_us)`、各字节/延迟单位标注 bytes / us / bytes/s）。
+  - 脱敏日志：`RequestLogFields{request_id, file_id_sha256_hex, block_id, piece_id, node_id, detail}` 白名单类型（不含原始 file_id / URL / ticket）；`FormatRequestLog` 单行 `key=value` 且压平换行/空格防注入；`RedactSecret` 非空统一 `<redacted>`。
+- `include/uvpp/pcdn/resource/rollout.h` + `src/pcdn/resource/rollout.cc`（T11）：`GrayOptions{canary_per_10000, node_canary_per_10000}`、`HashBucket10000` / `DigestBucket10000`（FNV-1a 确定性分桶）、`SelectResourceTrack` / `SelectNodeTrack`（0 = 全稳定即回滚、10000 = 全灰度、中间按桶号 < 阈值）、`GrayCircuitBreaker`（`window_ms` 滑窗、样本 ≥ `min_samples` 且错误率 > `max_error_rate` 锁存熔断，`Reset()` 复位）。
+- `docs/RUNBOOK-PCDN.md`：信任边界（v1 无发布方签名 Manifest / 全密文 / mTLS 部署要求 / Redis・PG 内网隔离）、告警分类口径（Redis 故障 / 源站错误 / 节点损坏 / 投票争议 / ticket 滥用）、索引重建与预热、单 block 修复、节点下线、管理接口与审计字段、灰度放量与回滚步骤、安全容错自检清单。
+- 测试（`tests/unit/pcdn/`，追加到 `CMakeLists.txt` `uvpp_tests`）：
+  - `test_security.cc` 5 条：`nonce_cache_accepts_first_and_rejects_replay`、`rate_limiter_token_bucket_and_lru_eviction`、`admit_ticket_uses_fresh_nonce_and_maps_rejects`（放行 → 重放拒绝 → 篡改签名不污染台账 → 过期 → 权限不符 → 限流）、`delete_command_signature_rejects_field_tampering`（逐字段篡改 / 换密钥 / 重签）、`execute_delete_command_is_idempotent_and_rejects_id_reuse`（隔离/删除、重放不重复副作用、同 ID 异内容 `UV_EEXIST`、空 ID、副作用失败可重试、鉴权失败/hash 不符不写台账、`kAlreadyCorrect`）。
+  - `test_observability.cc` 3 条：`metrics_emit_all_section13_names_and_labels`（全部 45 个指标名、标签、单位、空 sink 安全）、`request_log_never_contains_raw_file_id_url_or_ticket`（脱敏与换行注入压平）、`redis_key_and_value_scan_has_no_raw_file_id_or_url`（Redis key/value 扫描无原始 file_id / URL / `.bin` / scheme，key 全可见 ASCII）。
+  - `test_rollout.cc` 3 条：确定性分桶与单调比例、节点分批与 0% 回滚、熔断窗口/阈值/锁存。
+  - `test_resource_fuzz.cc` 2 条：envelope 变异 fuzz 1500 轮、各域编解码 / ticket / Redis value 变异 + 纯随机字节 fuzz（600 轮），不崩溃只返回错误。
+- 实测：见 `docs/PLAN-PCDN.md` §10（双构型全量单测 + ASan/UBSan 子集 + `check_layers.py` / `check_include_guards.py`）。
+- 未完成 / 待环境：真服务进程（`services/resource-index/`、`services/pcdn-node/` 按任务书 §14.3 在 core 外）、mTLS 证书签发与真实双向认证联调、真 Redis / PG 故障注入与索引重建实跑、多节点端到端、libFuzzer 独立二进制与 TSan / 慢网 RSS 实测、Prometheus 抓取与告警规则落地（本批只交付库内判定原语、指标埋点、runbook 与文档）。
 ## 5.14.5 — 2026-12-27
 
 ### TLS：一批消息一条 record

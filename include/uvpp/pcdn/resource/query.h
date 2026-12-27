@@ -293,6 +293,11 @@ struct UVPP_API TicketCheck {
 UVPP_API Result<TicketGrant> VerifyTicket(std::string_view ticket, TicketSignerPort& signer,
                                           std::int64_t now_unix, const TicketCheck& check);
 
+/// 只解析 ticket 容器（不验签、不查过期、不校验权限）。**禁止用于授权判断**，
+/// 仅供拒绝后的原因分类（过期 / 权限不符 / 结构坏）与排障日志使用。
+/// 结构坏（TLV 截断、缺少 payload）返回 `UV_EPROTO`。
+UVPP_API Result<TicketGrant> DecodeTicket(std::string_view ticket);
+
 /// 票据体内某个 block 是否被授予（供节点侧按需做二次判断）。
 UVPP_API bool TicketCovers(const TicketGrant& grant, std::uint32_t block_id);
 

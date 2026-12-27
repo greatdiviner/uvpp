@@ -769,6 +769,30 @@ Result<IssuedTicket> IssueTicket(const TicketGrant& grant, TicketSignerPort& sig
   return issued;
 }
 
+Result<TicketGrant> DecodeTicket(std::string_view ticket) {
+  if (ticket.empty()) return Error(UV_EPROTO);
+  TlvReader reader(std::span<const std::uint8_t>(
+      reinterpret_cast<const std::uint8_t*>(ticket.data()), ticket.size()));
+  std::optional<std::span<const std::uint8_t>> payload;
+  while (true) {
+    auto more = reader.Next();
+    if (!more) return Error(more.error());
+    if (!*more) break;
+    if (reader.tag() == kTicketContainerPayload) {
+      auto dup = reader.RequireFirst(kTicketContainerPayload);
+      if (!dup) return Error(dup.error());
+      payload = reader.value();
+    } else if (reader.tag() == kTicketContainerSignature) {
+      auto dup = reader.RequireFirst(kTicketContainerSignature);
+      if (!dup) return Error(dup.error());
+      auto text = reader.AsString();
+      if (!text) return Error(text.error());
+    }
+  }
+  if (!payload.has_value()) return Error(UV_EPROTO);
+  return DecodeTicketPayload(*payload);
+}
+
 bool TicketCovers(const TicketGrant& grant, std::uint32_t block_id) {
   if (grant.block_ids.empty()) {
     if (grant.block_count == 0) return true;  // 全量授权
