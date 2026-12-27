@@ -129,12 +129,11 @@ Result<std::string> Deflate(std::string_view input, int level, int window_bits, 
     slot.inited = true;
     slot.level = want_level;
     slot.window_bits = window_bits;
-  } else if (deflateResetKeep(&stream) != Z_OK) {
-    // `deflateResetKeep`, not `deflateReset`: on zlib-ng the latter frees and
-    // reallocates the window, which measured 2.99 us for a 64-byte body against
-    // 1.17 us here (stock zlib: 1.19 us). Keeping the buffers is safe for a
-    // complete stream - `strstart` is rewound, so no distance can point before
-    // the body - and it is what removed the per-response allocation.
+  } else if (deflateReset(&stream) != Z_OK) {
+    // Full `deflateReset`, not `deflateResetKeep`: ResetKeep keeps the previous
+    // response's window/hash history, so the next independent gzip stream can
+    // emit distances into data the peer never saw (decompression fails) and its
+    // length varies with whatever was compressed before (v5.18.1 regression).
     if (error != nullptr) *error = UV_EIO;
     return Error(UV_EIO);
   }

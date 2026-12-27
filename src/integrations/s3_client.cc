@@ -114,6 +114,7 @@ Result<std::vector<std::pair<std::string, std::string>>> S3Client::SignRequest(
 
   auto signed_headers = sigv4::Sign(method, url, headers, body, options_.cred, sign);
   if (!signed_headers) return Error(signed_headers.error());
+  detail::ClientMetrics(options_.sink.get(), "s3").Signed();
   return detail::ToHeaderList(signed_headers->headers);
 }
 
@@ -131,8 +132,12 @@ Task<Result<VoidReply>> S3Client::PutObject(std::string_view key, std::string_vi
   if (!signed_list) co_return Error(signed_list.error());
   std::vector<std::pair<std::string, std::string>> request_headers = std::move(*signed_list);
 
+  detail::ClientMetrics http_metrics(options_.sink.get(), "s3");
+  const auto started_at = http_metrics.Begin();
   auto response = co_await http_->Do(http::Method::kPut, url, request_headers, body, token);
+  http_metrics.End(started_at, response.has_value(), response ? response->head.status : 0);
   if (!response) co_return Error(response.error());
+  http_metrics.Counter("integrations.s3.bytes_out", static_cast<double>(body.size()));
 
   VoidReply reply;
   if (!IsOk(response->head.status)) {
@@ -163,7 +168,10 @@ Task<Result<Reply<S3Client::GetResult>>> S3Client::GetObject(
   if (!signed_list) co_return Error(signed_list.error());
   std::vector<std::pair<std::string, std::string>> request_headers = std::move(*signed_list);
 
+  detail::ClientMetrics http_metrics(options_.sink.get(), "s3");
+  const auto started_at = http_metrics.Begin();
   auto response = co_await http_->Do(http::Method::kGet, url, request_headers, {}, token);
+  http_metrics.End(started_at, response.has_value(), response ? response->head.status : 0);
   if (!response) co_return Error(response.error());
 
   const int status = response->head.status;
@@ -196,6 +204,8 @@ Task<Result<Reply<S3Client::GetResult>>> S3Client::GetObject(
     }
   }
 
+  http_metrics.Counter("integrations.s3.bytes_in",
+                       static_cast<double>(response->body.size()));
   Reply<GetResult> reply;
   reply.value.partial = status == 206;
   reply.value.body = std::move(response->body);
@@ -212,7 +222,10 @@ Task<Result<S3Client::ObjectInfo>> S3Client::HeadObject(std::string_view key, Ca
   if (!signed_list) co_return Error(signed_list.error());
   std::vector<std::pair<std::string, std::string>> request_headers = std::move(*signed_list);
 
+  detail::ClientMetrics http_metrics(options_.sink.get(), "s3");
+  const auto started_at = http_metrics.Begin();
   auto response = co_await http_->Do(http::Method::kHead, url, request_headers, {}, token);
+  http_metrics.End(started_at, response.has_value(), response ? response->head.status : 0);
   if (!response) co_return Error(response.error());
 
   const int status = response->head.status;
@@ -248,7 +261,10 @@ Task<Result<VoidReply>> S3Client::DeleteObject(std::string_view key, CancelToken
   if (!signed_list) co_return Error(signed_list.error());
   std::vector<std::pair<std::string, std::string>> request_headers = std::move(*signed_list);
 
+  detail::ClientMetrics http_metrics(options_.sink.get(), "s3");
+  const auto started_at = http_metrics.Begin();
   auto response = co_await http_->Do(http::Method::kDelete, url, request_headers, {}, token);
+  http_metrics.End(started_at, response.has_value(), response ? response->head.status : 0);
   if (!response) co_return Error(response.error());
 
   VoidReply reply;

@@ -87,6 +87,41 @@ jobs:
           kill $server 2>/dev/null || true
           exit $rc
 
+  integrations:
+    name: integrations-on-minio
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (integrations ON, TLS OFF, crypto/zlib for SigV4 + snappy)
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DUVPP_INTEGRATIONS=ON -DUVPP_TLS=OFF
+          -DUVPP_FILTER_CRYPTO=ON -DUVPP_FILTER_ZLIB=ON
+          -DUVPP_BUILD_TESTS=ON
+          -DUVPP_BUILD_EXAMPLES=OFF -DUVPP_BUILD_BENCHMARKS=OFF
+      - name: Build
+        run: cmake --build build --parallel
+      # With UVPP_TLS=OFF the build also compiles test_integrations_tls_off.cc,
+      # so this run covers the "https:// endpoint -> UV_ENOTSUP at Create" case.
+      - name: Run unit tests (loopback fakes + TLS-off contract)
+        run: ctest --test-dir build --output-on-failure
+      - name: Start MinIO and create the gated test bucket
+        run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
+            minio/minio server /data
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null; then break; fi
+            sleep 1
+          done
+          docker run --rm --network host --entrypoint sh minio/mc -c \
+            "mc alias set local http://127.0.0.1:9000 minioadmin minioadmin && mc mb --ignore-existing local/uvpp-test"
+      - name: Run the gated MinIO S3 round trip
+        env:
+          S3TEST_ENDPOINT: http://127.0.0.1:9000
+          S3TEST_BUCKET: uvpp-test
+        run: ./build/uvpp_tests integrations_s3
+
   desktop:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}

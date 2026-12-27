@@ -110,6 +110,18 @@ Task<Result<VoidReply>> PromWriter::Write(std::span<const Series> series, Cancel
   const std::string wire = EncodeWriteRequest(series);
   if (wire.size() > options_.max_batch_bytes) co_return Error(UV_EMSGSIZE);
   const std::string compressed = snappy::Encode(wire);
+  detail::ClientMetrics prom_metrics(options_.sink.get(), "prom");
+  prom_metrics.Counter("integrations.pb.bytes", static_cast<double>(wire.size()));
+  if (!wire.empty()) {
+    prom_metrics.Histogram("integrations.snappy.ratio",
+                           static_cast<double>(compressed.size()) /
+                               static_cast<double>(wire.size()));
+  }
+  std::size_t series_count = series.size();
+  std::size_t sample_count = 0;
+  for (const Series& one : series) sample_count += one.samples.size();
+  prom_metrics.Counter("integrations.prom.series_sent", static_cast<double>(series_count));
+  prom_metrics.Counter("integrations.prom.samples_sent", static_cast<double>(sample_count));
 
   http::Headers headers;
   headers.Set("content-encoding", "snappy");
@@ -129,8 +141,10 @@ Task<Result<VoidReply>> PromWriter::Write(std::span<const Series> series, Cancel
   std::vector<std::pair<std::string, std::string>> request_headers = detail::ToHeaderList(headers);
 
   Url url = url_;
+  const auto started_at = prom_metrics.Begin();
   auto response =
       co_await http_->Do(http::Method::kPost, url, request_headers, compressed, token);
+  prom_metrics.End(started_at, response.has_value(), response ? response->head.status : 0);
   if (!response) co_return Error(response.error());
 
   VoidReply reply;

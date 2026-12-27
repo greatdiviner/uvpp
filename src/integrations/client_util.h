@@ -6,7 +6,10 @@
 
 #include <uvpp/core/result.h>
 #include <uvpp/integrations/http_error.h>
+#include <uvpp/observability/metric_sink.h>
 #include <uvpp/web/http.h>
+
+#include <chrono>
 
 #include <cstddef>
 #include <string>
@@ -82,6 +85,68 @@ inline std::uint64_t ParseU64(std::string_view text, std::uint64_t fallback = 0)
   }
   return value;
 }
+
+/// Per-client metrics emitter. Every method is a no-op when `sink_` is null:
+/// in particular no label string is built and no clock is read on the
+/// unconfigured path, which is what keeps the "zero extra allocation without
+/// MetricSink" acceptance item true.
+class ClientMetrics {
+ public:
+  ClientMetrics(metrics::MetricSink* sink, const char* service)
+      : sink_(sink), service_(service) {}
+
+  bool enabled() const noexcept { return sink_ != nullptr; }
+
+  /// Starts timing one HTTP exchange and counts it against
+  /// `integrations.http.requests`. The returned stamp is meaningless (and
+  /// unused) when disabled.
+  std::chrono::steady_clock::time_point Begin() const {
+    if (sink_ == nullptr) return {};
+    metrics::EmitCounter(sink_, "integrations.http.requests", 1, ServiceLabels(), "1");
+    return std::chrono::steady_clock::now();
+  }
+
+  /// Records `integrations.http.latency_us` (end-to-end) and, when the server
+  /// answered non-2xx, `integrations.http.errors{service,status}`.
+  void End(std::chrono::steady_clock::time_point started, bool has_response, int status) const {
+    if (sink_ == nullptr) return;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - started);
+    metrics::EmitHistogram(sink_, "integrations.http.latency_us",
+                           static_cast<double>(elapsed.count()), ServiceLabels(), "us");
+    if (has_response && (status < 200 || status >= 300)) {
+      std::string labels = ServiceLabels();
+      labels += ",status=";
+      labels += std::to_string(status);
+      metrics::EmitCounter(sink_, "integrations.http.errors", 1, labels, "1");
+    }
+  }
+
+  void Signed() const {
+    if (sink_ == nullptr) return;
+    metrics::EmitCounter(sink_, "integrations.sigv4.signed", 1, ServiceLabels(), "1");
+  }
+
+  void Counter(const char* name, double value) const {
+    if (sink_ == nullptr) return;
+    metrics::EmitCounter(sink_, name, value, ServiceLabels(), "1");
+  }
+
+  void Histogram(const char* name, double value) const {
+    if (sink_ == nullptr) return;
+    metrics::EmitHistogram(sink_, name, value, ServiceLabels(), "1");
+  }
+
+ private:
+  std::string ServiceLabels() const {
+    std::string labels = "service=";
+    labels += service_;
+    return labels;
+  }
+
+  metrics::MetricSink* sink_;
+  const char* service_;
+};
 
 }  // namespace detail
 }  // namespace integrations

@@ -9,6 +9,7 @@
 #include <uvpp/core/task.h>
 #include <uvpp/core/cancel.h>
 #include <uvpp/integrations/http_error.h>
+#include <uvpp/observability/metric_sink.h>
 #include <uvpp/integrations/sigv4.h>
 #include <uvpp/platform/url.h>
 
@@ -45,6 +46,11 @@ struct S3Options {
   /// Bodies above this fail `PutObject` with UV_EMSGSIZE. S3's own single-PUT
   /// ceiling is 5 GiB; this is a memory bound, not a protocol one.
   std::size_t max_body_bytes = 32u * 1024 * 1024;
+
+  /// Optional metrics sink: when null (the default) the hot path emits nothing
+  /// and allocates nothing. When set, emits integrations.http.* plus the
+  /// service-specific counters described in PLAN-INTEGRATIONS §7.
+  std::shared_ptr<metrics::MetricSink> sink;
 };
 
 #if defined(UVPP_HAS_DNS)

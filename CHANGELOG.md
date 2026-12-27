@@ -1,3 +1,26 @@
+## 5.19.0 — 2026-12-27
+
+### integrations：X6 收口（`MetricSink` 指标、TLS=OFF 用例、CI 作业、§18 验收证据）
+
+- **四个客户端接入 `MetricSink`**：`S3Options` / `EsOptions` / `ConsulOptions` / `PromWriteOptions` 各增 `std::shared_ptr<metrics::MetricSink> sink`（默认空 = 不发射）；`src/integrations/client_util.h` 新增内部 `detail::ClientMetrics`，所有 `MetricSink` 调用都在 `sink_ == nullptr` 分支之后才构造标签字符串 / 取时钟，**未配置时热路径零额外分配**。
+  - `integrations.http.requests`（counter，`service=s3|es|consul|prom`）、`integrations.http.latency_us`（histogram，unit `us`，端到端）、`integrations.http.errors`（counter，`service=<svc>,status=<n>`，仅非 2xx；Consul 缺失 key 的 404 也按 HTTP 层计入 errors，业务层仍是 `exists=false`）。
+  - `integrations.sigv4.signed`（S3 每次 `SignRequest` 成功后计数）；`integrations.s3.bytes_out`（PutObject 请求体字节）/ `integrations.s3.bytes_in`（GetObject 响应体字节）。
+  - `integrations.pb.bytes`（WriteRequest 未压缩编码字节）、`integrations.snappy.ratio`（压缩后/原始，histogram）、`integrations.prom.series_sent` / `integrations.prom.samples_sent`。
+  - 按任务书/裁决未做：`integrations.sigv4.clock_skew_s`（PLAN §2 #10）、`integrations.json_scan.misses`（§16 注明「低基数才加」，`json_scan` 的 path 多来自调用方常量以外的动态键，v1 不建高基数 label）。
+- **TLS=OFF 用例**：新增 `tests/unit/integrations/test_integrations_tls_off.cc`，仅在 `NOT UVPP_TLS` 时编入 `uvpp_tests`；断言 S3/ES/Consul/Prom 四客户端对 `https://` 端点 `Create()` 返回 `UV_ENOTSUP`，`http://` 端点正常创建（不静默降级明文）。
+- **指标单测**：`tests/unit/integrations/test_integrations_metrics.cc`（3 条，环回 `web::Server` + 记录型 `MetricSink`）：S3 3 次交换 → `requests=3`/`sigv4.signed=3`、`latency_us{service=s3}`、404 → `errors{service=s3,status=404}`、`bytes_out=10`/`bytes_in=10`；Prom 一次写入 → `pb.bytes>0`、`snappy.ratio>1`、`series_sent=1`、`samples_sent=2`、`requests{service=prom}`；ES Search + Consul 缺失 key → `requests=2`（两份 service 标签）、`errors{service=consul,status=404}=1`。
+- **真服务门控用例**：`test_s3_client.cc` 新增 `minio_roundtrip_gated`（`S3TEST_ENDPOINT` / `S3TEST_BUCKET` 门控，未设即打印 SKIP；覆盖含中文/空格/`+`/`~` 的 key 的 Put→Head→Get→Delete→Head 往返）。
+- **CI**：`.github/workflows/ci.yml` 新增 `integrations` job（`integrations-on-minio`）：`-DUVPP_INTEGRATIONS=ON -DUVPP_TLS=OFF -DUVPP_FILTER_CRYPTO=ON -DUVPP_FILTER_ZLIB=ON`（TLS OFF 以编入 `test_integrations_tls_off`；crypto/zlib 供 SigV4 与 snappy）、`ctest`，随后 `docker run minio/minio server /data` + `minio/mc` 建桶，以 `S3TEST_ENDPOINT=http://127.0.0.1:9000` 跑门控 S3 用例。本机未执行 GitHub Actions，**待远端 CI 实跑**；本机无 MinIO，门控用例打印 SKIP，**待环境**。
+- **修复 v5.18.1 的 `deflateResetKeep` 回归**（rebase 到 `1d8d81c` 后全量单测暴露 `compress.head_describes_the_encoded_body_it_does_not_send` 49 != 80）：`deflateResetKeep` 保留上一条消息的窗口/哈希历史，独立 gzip 响应与 `no_context_takeover` 的 WebSocket 消息都可能引用对端未见的字节导致解压失败，且压缩长度随上一条消息漂移。`src/web/compress.cc` 与 `src/web/websocket.cc` 的 `Reset()` 改回完整 `deflateReset`（zlib 实测：同一输入连续压缩，ResetKeep 第二条 inflate 失败；WS 第 3 条 inflate 失败）。`UVPP_TLS=OFF` 构型所需的 `DeflateCodec` 空实现 `Reset()/Prepare()` 由 v5.18.1 提供。
+- **实测（本机 Linux x86_64 / g++ 11.4 / 2 核，版本串 `5.19.0`）**：
+  - `./build-pg/uvpp_tests integrations_`：**57 tests, 0 failed**（原 53 + metrics 3 + 门控 1 条 SKIP 计过）。
+  - ON 全量（`build-pg/`）：**1339 tests, 0 failed**（原 1335 + 4）。
+  - OFF 全量（`build/`）：**1118 tests, 0 failed**；`nm build/libuvpp.a | grep -c 'uvpp::integrations'` = 0；`build/build.ninja` 中 `src/integrations` = 0。
+  - ASan+UBSan（metrics + s3 + prom 测试源 + 8 集成源 + `libuvpp.a`）：**19 tests, 0 failed**，无报告。
+  - TLS=OFF 构型（`build-notls/`：`-DUVPP_INTEGRATIONS=ON -DUVPP_TLS=OFF -DUVPP_FILTER_CRYPTO=ON -DUVPP_FILTER_ZLIB=ON`，`UVPP_HAS_TLS` 宏 0 处）：独立链接 `libuvpp.a` 运行 `test_integrations_tls_off`：**1 tests, 0 failed**。
+  - `check_layers.py`：OK（0 new / 42 grandfathered）；`check_include_guards.py`：228 头全部 `#pragma once`；零第三方/无第二条 socket 路径 grep 均为 0；ON `nm -C build-pg/libuvpp.a | grep -c 'uvpp::integrations::'` = 274；`strings … | grep -c '^5.19.0$'` = 2。
+  - rebase 到远端 v5.18.1（`1d8d81c`，deflateResetKeep/WS buffer 复用）并修复其 `deflateResetKeep` 回归后重跑：ON **1339 tests, 0 failed**、OFF **1118 tests, 0 failed**、ASan+UBSan **19 tests, 0 failed**、TLS=OFF **1 tests, 0 failed**。
+  - 真 MinIO / ES / Consul / Prometheus：本机无服务端，**待环境**。
 ## 5.18.1 — 2026-12-27
 
 ### perf(codec)：`deflateReset` 每消息 2.99 us 换成 `deflateResetKeep` 的 1.17 us

@@ -10,7 +10,7 @@
 
 | 项 | 结论 |
 | --- | --- |
-| 位置 | `include/uvpp/integrations/`（8 个头：`sigv4.h`、`pb.h`、`snappy.h`、`json_scan.h`、`s3_client.h`、`es_client.h`、`consul_client.h`、`prom_remote_write.h`）+ `src/integrations/`（8 个 `.cc`）+ `tests/unit/integrations/`（8 个测试）+ 模块伞头 `include/uvpp/integrations.h` |
+| 位置 | `include/uvpp/integrations/`（8 个头：`sigv4.h`、`pb.h`、`snappy.h`、`json_scan.h`、`s3_client.h`、`es_client.h`、`consul_client.h`、`prom_remote_write.h`）+ `src/integrations/`（8 个 `.cc`）+ `tests/unit/integrations/`（8 个测试 + 2 个横切测试 `test_integrations_metrics.cc` / `test_integrations_tls_off.cc`）+ 模块伞头 `include/uvpp/integrations.h` |
 | 构建 | `option(UVPP_INTEGRATIONS ... OFF)`；ON 时追加 8 个源文件 + `target_compile_definitions(uvpp PUBLIC UVPP_HAS_INTEGRATIONS=1)`；**默认不编译** |
 | 依赖 | 零新增第三方；只依赖本仓模块：`web`（`Client`/`Server`、`http.h` 的 `Method`/`Headers`）、`core`（`hash`/`util`/`cancel`/`timer`/`clock`/`result`/`task`）、`platform`（`url.h`）、`observability`（`MetricSink`）。`UVPP_HTTP=OFF` 时 `UVPP_INTEGRATIONS=ON` 直接 `FATAL_ERROR`（客户端建在 `web::Client` 上） |
 | 层登记 | `scripts/ci/check_layers.py` 的 `MODULES` 目前只有十个模块 → 补 `"integrations": {"core", "platform", "transport", "web", "observability"}`；`include/uvpp/integrations.h` 只聚合本模块；**不并进 `uvpp/uvpp.h`**（其注释里的「ten modules」不动，可选层显式 include） |
@@ -49,7 +49,7 @@
 | **X3 ✅** | T4 | `sigv4.{h,cc}`（`HmacSha256`、civil-from-days 时间格式化、`CanonicalRequest`/`StringToSign`/`SigningKey`/`Sign`/`Presign`），单测 §17.4 | X1（**不依赖 X2**） | AWS 官方向量 ≥4 条逐字节一致；S3 路径不归一化 / 归一化两模式；`UNSIGNED-PAYLOAD` 仅 https（`http` 下 `kAuto` 自动切真实哈希，`http` + `kUnsigned` 拒绝）；key 含空格/`+`/中文/`~`；session token 参与签名；闰年/世纪/负数时间戳各一条 |
 | **X4 ✅** | T5、T6、T7 | `s3_client.{h,cc}`（Put/Get(Range)/Head/Delete + 错误 XML 提取 + 按段编码）、`es_client.{h,cc}`、`consul_client.{h,cc}`；单测 §17.5 / §17.6 | X3（S3）、X2（ES/Consul） | 环回 `web::Server` 假服务器用例全绿：签名头格式、404→`exists=false`（Head）、Range 头、`decoded==false` 才做截断判定、`<Code>` 提取、按段编码、`path_style`；ES `hits.total` 双形态；Consul `?raw` 不截断、空地址跳过计数。真 MinIO 门控用例标「待环境」 |
 | **X5 ✅** | T8 | `prom_remote_write.{h,cc}`（`WriteRequest` 编码 + snappy + 推送 + 标签校验前置）；单测 §17.6 Prom | X2 | 头三件套（`Content-Encoding: snappy`、`Content-Type: application/x-protobuf`、`X-Prometheus-Remote-Write-Version: 0.1.0`）；假服务器解 snappy 再解 protobuf 还原 series；缺 `__name__`/重复 label/空 value 各自 `UV_EINVAL` 且**不发请求** |
-| **X6** | T9 | 四客户端 `MetricSink` 指标、CI 作业（`-DUVPP_INTEGRATIONS=ON` + MinIO 容器门控）、ASan/UBSan、`check_layers.py`、`UVPP_TLS=OFF` 下 `https://` 端点 `Create()` 返回 `UV_ENOTSUP` 用例、CHANGELOG 与本文档落 ⏳→✅ | X4、X5 | §18 的 12 条逐条给证据（代码位置或用例名）；真服务门控项标「待环境」；层检查 0 new violation |
+| **X6 ✅** | T9 | 四客户端 `MetricSink` 指标、CI 作业（`-DUVPP_INTEGRATIONS=ON` + MinIO 容器门控）、ASan/UBSan、`check_layers.py`、`UVPP_TLS=OFF` 下 `https://` 端点 `Create()` 返回 `UV_ENOTSUP` 用例、CHANGELOG 与本文档落 ⏳→✅ | X4、X5 | §18 的 12 条逐条给证据（代码位置或用例名）；真服务门控项标「待环境」；层检查 0 new violation |
 
 合成工作量按任务书约 **17 人日**（仅作排期参考，不承诺工期）。
 
@@ -108,6 +108,48 @@ JSON DOM / 序列化框架、protobuf 解码与 `.proto` 代码生成、snappy �
 ---
 
 ## 8. 落地记录
+
+### 5.19.0 — X6（T9：指标 / TLS=OFF 用例 / CI / §18 验收证据，2026-12-27）
+
+- **交付物**：4 个客户端 `Options` 增 `std::shared_ptr<metrics::MetricSink> sink`（`include/uvpp/integrations/{s3_client,es_client,consul_client,prom_remote_write}.h`）；`src/integrations/client_util.h` 新增 `detail::ClientMetrics`（`Begin/End/Signed/Counter/Histogram`）；`src/integrations/{s3_client,es_client,consul_client,prom_remote_write}.cc` 在每次 `http_->Do` 前后与业务计数点接入；新增 `tests/unit/integrations/test_integrations_metrics.cc`（3 条）与 `tests/unit/integrations/test_integrations_tls_off.cc`（1 条，仅 `NOT UVPP_TLS` 编入）；`test_s3_client.cc` 增 `minio_roundtrip_gated`（`S3TEST_ENDPOINT` 门控）；`.github/workflows/ci.yml` 增 `integrations-on-minio` job。
+- **指标口径**（§16；未配置 sink 时 `ClientMetrics` 全部在空指针分支直接返回，标签字符串与 `steady_clock::now()` 均不发生）：
+  - `integrations.http.requests{service=s3|es|consul|prom}` counter，`Begin()` 发；
+  - `integrations.http.latency_us{service}` histogram（`us`），`End()` 发；
+  - `integrations.http.errors{service,status}` counter，仅当拿到响应且状态非 2xx；
+  - `integrations.sigv4.signed` counter（S3 `SignRequest` 成功处）；
+  - `integrations.s3.bytes_out` = PutObject 请求体字节、`integrations.s3.bytes_in` = GetObject 响应体字节；
+  - `integrations.pb.bytes`、`integrations.snappy.ratio`（histogram）、`integrations.prom.series_sent` / `samples_sent`（Prom `Write` 发送前计数，校验/超限失败不计）。
+  - 不做：`integrations.sigv4.clock_skew_s`（§2 #10）、`integrations.json_scan.misses`（任务书标注「低基数才加」，未加，列 §6 之外仅此处说明）。
+- **§18 验收 12 条逐条证据**：
+
+| # | 验收项 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| 1 | OFF/ON 从零构建；OFF 零新增符号、零新增依赖 | ✅ | X1（5.16.0）从零 configure/build 双构型；X6 因 `version.h` 全量重编两棵树（ON 116 TU / OFF 103 TU）均通过；ON 全量 **1339 tests, 0 failed**，OFF **1118 tests, 0 failed**；`nm build/libuvpp.a | grep -c 'uvpp::integrations'` = **0**，`grep -c 'src/integrations' build/build.ninja` = **0**；OFF 链接线无新增库 |
+| 2 | 零新增第三方库（aws-sdk / curl / protobuf / snappy / nlohmann 无 include / link） | ✅ | `grep -rnE 'aws-sdk|aws_sdk|curl/curl.h|libcurl|google/protobuf|nlohmann|#include <snappy' include/uvpp/integrations* src/integrations cmake/modules/integrations.cmake` = **0**；`cmake/modules/integrations.cmake` 仅列 8 个本仓 `.cc` |
+| 3 | SigV4 AWS 官方测试向量 ≥4 条逐字节一致 | ✅ | `test_sigv4.cc`：`aws_official_get_vanilla_vector`、`aws_official_query_order_vector`、`aws_official_post_vanilla_vector`、`aws_official_header_value_trim_vector`（另有 RFC 4231 HMAC 向量 1 条） |
+| 4 | https→`UNSIGNED-PAYLOAD`、http→真实 SHA256 自动切换；http + `kUnsigned` 拒绝 | ✅ | `test_sigv4.cc::unsigned_payload_is_https_only_and_auto_hashes_on_http` |
+| 5 | S3 key 按段编码（`/`、空格、中文、`+`、`~` 正确） | ✅ | `test_sigv4.cc::key_encoding_handles_space_plus_cjk_tilde`；`test_s3_client.cc::put_signs_and_encodes_per_segment`、`url_layout_differs_between_path_and_virtual_host_style`；MinIO 门控 `minio_roundtrip_gated` 的 key 为 `目录/带 空格+plus~.txt`（本机未设 `S3TEST_ENDPOINT` 打印 SKIP，**待环境**） |
+| 6 | `json_scan` 字符串内括号/冒号不破坏结构；深度上限生效 | ✅ | `test_json_scan.cc::ignores_keys_inside_string_values_and_escapes`、`depth_limit_is_64` |
+| 7 | snappy 输出可被标准 snappy 解码（测试解码器 + 可选 Python）；截断输入不崩 | ✅ | `test_snappy.cc::round_trips_sizes_around_chunk_boundaries_and_large_random`（测试内独立 Decode 读回）、`decoder_rejects_truncated_and_length_mismatch`、`short_literal_layout_matches_spec`、`empty_input_is_single_zero_byte`；本机无 Python `snappy` 模块，可选交叉验证**待环境** |
+| 8 | Prom `Write` body 可 snappy 解 + protobuf 解还原原始 series | ✅ | `test_prom_remote_write.cc::write_sends_remote_write_headers_and_roundtrips_series`（测试内手写长度 varint + `snappy::Decode` + 独立 protobuf reader） |
+| 9 | protobuf 空 repeated 不写标签，与 protoc golden 一致 | ✅ | `test_pb.cc::packed_repeated_matches_raw_concatenation_and_empty_is_omitted`、`write_request_golden_bytes_match_protoc` |
+| 10 | 四客户端只用 `web::Client`，无第二条 socket 路径 | ✅ | `grep -rnE 'uv_tcp_t|PQsocket|socket\(' src/integrations include/uvpp/integrations` = **0**；请求均经 `http_->Do/Open`（`web::Client`） |
+| 11 | 错误三层：非 2xx 是值（`HttpError`），`Result` 只承载「没拿到 HTTP 响应」 | ✅ | `test_s3_client.cc::get_missing_key_is_an_http_error_value`、`delete_ok_and_forbidden_maps_to_http_error`；`test_es_client.cc::error_body_maps_type_and_reason`；`test_prom_remote_write.cc::status_429_and_400_are_reply_errors_with_body_message`；`test_consul_client.cc::kv_get_missing_key_is_not_an_error` |
+| 12 | 指标在未配置 `MetricSink` 时热路径零额外分配 | ✅（结构保证） | `src/integrations/client_util.h` 的 `ClientMetrics::Begin/End/Signed/Counter/Histogram` 首行均 `if (sink_ == nullptr) return {};`/`return;`，标签 `std::string` 与 `steady_clock::now()` 只在该分支之后；四客户端不预拼标签字符串。未配置 sink 的全部既有环回用例（57 条过滤 / 1339 ON / 1118 OFF）行为不变。未做堆分配计数探针（会混入 HTTP 自身分配），证据为代码评审项 |
+
+- **TLS=OFF 用例实测**：
+  - `build-notls/` 配置：`cmake -S . -B build-notls -G Ninja -DCMAKE_BUILD_TYPE=Debug -DUVPP_INTEGRATIONS=ON -DUVPP_TLS=OFF -DUVPP_FILTER_CRYPTO=ON -DUVPP_FILTER_ZLIB=ON -DUVPP_POSTGRES=OFF -DUVPP_BUILD_TESTS=OFF -DUVPP_BUILD_EXAMPLES=OFF -DUVPP_BUILD_BENCHMARKS=OFF -DUVPP_LIBUV_PROVIDER=fetch -DFETCHCONTENT_SOURCE_DIR_LIBUV=<build-pg/_deps/libuv-src>`；`grep -c UVPP_HAS_TLS build-notls/build.ninja` = **0**，`UVPP_HAS_DNS=1`/`UVPP_HAS_HTTP=1`/`UVPP_HAS_INTEGRATIONS=1`。启用 `UVPP_FILTER_CRYPTO=ON`/`UVPP_FILTER_ZLIB=ON` 是为了让 SigV4 的 SHA-256 与 snappy 在无 TLS 下仍可用（S3 `Create` 在 SHA-256 不可用时按裁决 #4 返回 `UV_ENOTSUP`，与 TLS 无关）。
+  - 独立链接 `build-notls/libuvpp.a` 编译 `test_integrations_tls_off.cc`（不定义 `UVPP_HAS_TLS`）运行：**1 tests, 0 failed**——S3/ES/Consul/Prom 对 `https://` 端点 `Create()` 全部 `UV_ENOTSUP`，`http://` 端点全部创建成功。
+  - 与远端 v5.18.1 的关系：`UVPP_TLS=OFF` 构型所需的 `DeflateCodec` 空实现 `Reset()/Prepare()` 由 v5.18.1 补齐；但 v5.18.1 把 `compress.cc` 与 `websocket.cc` 的 `Reset()` 改成 `deflateResetKeep` 引入回归（保留上一消息窗口/哈希，独立 gzip 响应与 no_context_takeover WS 消息会引用对端未见数据、解压失败；rebase 后全量单测 `compress.head_describes_the_encoded_body_it_does_not_send` 报 49 != 80）。本批改回完整 `deflateReset`（zlib 独立复现：ResetKeep 下第二条 gzip / 第三条 WS 消息 inflate 失败），修复后全量单测全绿。
+- **指针级证据（本轮实测）**：
+  - `./build-pg/uvpp_tests integrations_`：**57 tests, 0 failed**（53 + metrics 3 + gated 1 条 SKIP 按通过计）。
+  - ON 全量：**1339 tests, 0 failed**；OFF 全量：**1118 tests, 0 failed**。
+  - ASan+UBSan（`test_integrations_metrics.cc` + `test_s3_client.cc` + `test_prom_remote_write.cc` + 8 集成源 + `libuvpp.a`）：**19 tests, 0 failed**，无报告。
+  - `check_layers.py`：OK（0 new / 42 grandfathered）；`check_include_guards.py`：228 头全部 `#pragma once`；`src/integrations` 无 `try/catch/throw`。
+  - ON 产物：`nm -C build-pg/libuvpp.a | grep -c 'uvpp::integrations::'` = 274；`strings build-pg/libuvpp.a | grep -c '^5.19.0$'` = 2。
+- **rebase 到远端 v5.18.1（`1d8d81c`）后复测**（含本批改回 `deflateReset` 修复）：ON 全量 **1339 tests, 0 failed**、OFF 全量 **1118 tests, 0 failed**、ASan+UBSan **19 tests, 0 failed**、TLS=OFF 独立用例 **1 tests, 0 failed**；`compress.head_describes_the_encoded_body_it_does_not_send` 由失败恢复通过。
+- **待环境/待远端**：GitHub Actions `integrations-on-minio` 未在本机实跑（**待远端 CI**）；MinIO / ES / Consul / Prometheus 真服务本机缺席（**待环境**）；Python `snappy` 可选交叉验证本机无模块（**待环境**）。
+- **收口**：`docs/PLAN-INTEGRATIONS.md` 批次表 X6 标 ✅；本模块任务书 T0–T9 全部落地。下一步可接 `pcdn` 回源 / 对象存在性检查改用 `S3Client`。
 
 ### 5.18.0 — X5（Prometheus remote-write，2026-12-27）
 

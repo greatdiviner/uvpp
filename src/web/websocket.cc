@@ -462,19 +462,13 @@ class DeflateCodec {
 
   /// Rewinds the codec for a fresh message without tearing the z_stream down.
   ///
-  /// The encoder side uses `deflateResetKeep`, not `deflateReset`: measured on
-  /// zlib-ng, `deflateReset` frees the window and reallocates it, which is 2.99 us
-  /// per 64-byte message against 1.17 us for the keep variant - and stock zlib
-  /// manages 1.19 us, so the plain reset was costing 2.5x the whole codec.
-  ///
-  /// Keeping the buffers does not weaken `no_context_takeover`: `ResetKeep`
-  /// rewinds `strstart` to zero, and every match the encoder emits is found via
-  /// `head[]` entries *behind* `strstart` within `MAX_DIST`, so no distance can
-  /// point before this message. The peer that resets its own window per message
-  /// therefore decodes exactly the same bytes as before.
+  /// Must be a full `deflateReset`, not `deflateResetKeep`: ResetKeep keeps the
+  /// previous message's window/hash history, so a fresh no-context-takeover
+  /// message can reference bytes the peer's reset inflater never saw and fail
+  /// to decode (reproduced on the third message; v5.18.1 regression).
   bool Reset() noexcept {
     if (!ready_) return false;
-    return (compress_ ? deflateResetKeep(&stream_) : inflateReset(&stream_)) == Z_OK;
+    return (compress_ ? deflateReset(&stream_) : inflateReset(&stream_)) == Z_OK;
   }
 
   /// Makes the codec ready for these parameters. A parameter change is a re-init

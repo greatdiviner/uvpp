@@ -108,7 +108,10 @@ Task<Result<Reply<ConsulClient::KvValue>>> ConsulClient::KvGet(std::string_view 
   ApplyAuth(&headers);
   std::vector<std::pair<std::string, std::string>> request_headers = detail::ToHeaderList(headers);
 
+  detail::ClientMetrics http_metrics(options_.sink.get(), "consul");
+  const auto started_at = http_metrics.Begin();
   auto response = co_await http_->Do(http::Method::kGet, url, request_headers, {}, token);
+  http_metrics.End(started_at, response.has_value(), response ? response->head.status : 0);
   if (!response) co_return Error(response.error());
 
   Reply<KvValue> reply;
@@ -141,7 +144,10 @@ Task<Result<Reply<bool>>> ConsulClient::KvPut(std::string_view key, std::string_
   headers.Set("content-type", "application/octet-stream");
   std::vector<std::pair<std::string, std::string>> request_headers = detail::ToHeaderList(headers);
 
+  detail::ClientMetrics http_metrics(options_.sink.get(), "consul");
+  const auto started_at = http_metrics.Begin();
   auto response = co_await http_->Do(http::Method::kPut, url, request_headers, value, token);
+  http_metrics.End(started_at, response.has_value(), response ? response->head.status : 0);
   if (!response) co_return Error(response.error());
 
   Reply<bool> reply;
@@ -167,7 +173,10 @@ Task<Result<Reply<bool>>> ConsulClient::KvDelete(std::string_view key, CancelTok
   ApplyAuth(&headers);
   std::vector<std::pair<std::string, std::string>> request_headers = detail::ToHeaderList(headers);
 
+  detail::ClientMetrics http_metrics(options_.sink.get(), "consul");
+  const auto started_at = http_metrics.Begin();
   auto response = co_await http_->Do(http::Method::kDelete, url, request_headers, {}, token);
+  http_metrics.End(started_at, response.has_value(), response ? response->head.status : 0);
   if (!response) co_return Error(response.error());
 
   Reply<bool> reply;
@@ -198,7 +207,10 @@ Task<Result<Reply<ConsulClient::HealthResult>>> ConsulClient::HealthService(
   ApplyAuth(&headers);
   std::vector<std::pair<std::string, std::string>> request_headers = detail::ToHeaderList(headers);
 
+  detail::ClientMetrics http_metrics(options_.sink.get(), "consul");
+  const auto started_at = http_metrics.Begin();
   auto response = co_await http_->Do(http::Method::kGet, url, request_headers, {}, token);
+  http_metrics.End(started_at, response.has_value(), response ? response->head.status : 0);
   if (!response) co_return Error(response.error());
 
   Reply<HealthResult> reply;

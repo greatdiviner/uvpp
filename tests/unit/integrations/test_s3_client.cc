@@ -4,6 +4,8 @@
 // SPDX-License-Identifier: MIT
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <string>
@@ -406,6 +408,82 @@ UVPP_TEST(integrations_s3, create_rejects_incomplete_options) {
   no_endpoint.bucket = "bucket";
   no_endpoint.cred = TestCredentials();
   CHECK_EQ(S3Client::Create(http, no_endpoint).error(), static_cast<int>(UV_EINVAL));
+}
+
+// Gated against a real S3-compatible endpoint (MinIO in CI): S3TEST_ENDPOINT +
+// S3TEST_BUCKET (default "uvpp-test"), credentials from S3TEST_ACCESS_KEY /
+// S3TEST_SECRET_KEY (default minioadmin). Skipped when the endpoint is unset.
+UVPP_TEST(integrations_s3, minio_roundtrip_gated) {
+  const char* endpoint = std::getenv("S3TEST_ENDPOINT");
+  if (endpoint == nullptr || endpoint[0] == '\0') {
+    std::printf("[  SKIP  ] integrations_s3.minio_roundtrip_gated: S3TEST_ENDPOINT not set\n");
+    return;
+  }
+  const char* bucket_env = std::getenv("S3TEST_BUCKET");
+  const char* access_env = std::getenv("S3TEST_ACCESS_KEY");
+  const char* secret_env = std::getenv("S3TEST_SECRET_KEY");
+
+  uvpp_itest::LoopThreadHolder holder;
+  auto http = uvpp_itest::MakeHttpClient(holder.thread);
+  CHECK_TRUE(http != nullptr);
+  S3Options options;
+  options.endpoint = endpoint;
+  options.bucket = (bucket_env != nullptr && bucket_env[0] != '\0') ? bucket_env : "uvpp-test";
+  options.cred.access_key = (access_env != nullptr && access_env[0] != '\0') ? access_env : "minioadmin";
+  options.cred.secret_key = (secret_env != nullptr && secret_env[0] != '\0') ? secret_env : "minioadmin";
+  options.path_style = true;
+  auto client = MakeClient(holder.thread, http, options);
+  CHECK_TRUE(client != nullptr);
+
+  const std::string key = "目录/带 空格+plus~.txt";
+  const std::string payload = "hello minio \xe4\xb8\xad\xe6\x96\x87 payload";
+
+  uvpp_test::Cell<int> done{-1};
+  uvpp_test::Text fetched;
+  uvpp_test::Cell<int> size{0};
+  uvpp_test::Cell<int> exists_after{1};
+  uvpp_test::Cell<int> exists_before{0};
+  holder.thread.RunInLoopSync([&]() {
+    UVPP_GO(holder.thread.loop(),
+            [&](S3Client* s3) -> uvpp::Task<void> {
+              auto put = co_await s3->PutObject(key, payload, "text/plain");
+              if (!put || !put->ok()) {
+                done = -2;
+                co_return;
+              }
+              auto head = co_await s3->HeadObject(key);
+              if (!head) {
+                done = -3;
+                co_return;
+              }
+              exists_before = head->exists ? 1 : 0;
+              size = static_cast<int>(head->size);
+              auto get = co_await s3->GetObject(key);
+              if (!get || !get->ok()) {
+                done = -4;
+                co_return;
+              }
+              fetched.assign(get->value.body.data(), get->value.body.size());
+              auto del = co_await s3->DeleteObject(key);
+              if (!del || !del->ok()) {
+                done = -5;
+                co_return;
+              }
+              auto gone = co_await s3->HeadObject(key);
+              if (!gone) {
+                done = -6;
+                co_return;
+              }
+              exists_after = gone->exists ? 1 : 0;
+              done = 0;
+            }(client.get()));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return done.get() != -1; }, std::chrono::seconds(20)));
+  CHECK_EQ(done.get(), 0);
+  CHECK_EQ(exists_before.get(), 1);
+  CHECK_EQ(size.get(), static_cast<int>(payload.size()));
+  CHECK_EQ(fetched.str(), payload);
+  CHECK_EQ(exists_after.get(), 0);
 }
 
 #endif  // UVPP_HAS_DNS

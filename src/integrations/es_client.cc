@@ -104,7 +104,10 @@ Task<Result<Reply<std::string>>> EsClient::Index(std::string_view index, std::st
   std::vector<std::pair<std::string, std::string>> request_headers = detail::ToHeaderList(headers);
 
   const http::Method method = generated ? http::Method::kPost : http::Method::kPut;
+  detail::ClientMetrics http_metrics(options_.sink.get(), "es");
+  const auto started_at = http_metrics.Begin();
   auto response = co_await http_->Do(method, url, request_headers, json_body, token);
+  http_metrics.End(started_at, response.has_value(), response ? response->head.status : 0);
   if (!response) co_return Error(response.error());
 
   Reply<std::string> reply;
@@ -137,7 +140,10 @@ Task<Result<Reply<EsClient::BulkResult>>> EsClient::Bulk(std::string_view ndjson
   ApplyAuth(&headers);
   std::vector<std::pair<std::string, std::string>> request_headers = detail::ToHeaderList(headers);
 
+  detail::ClientMetrics http_metrics(options_.sink.get(), "es");
+  const auto started_at = http_metrics.Begin();
   auto response = co_await http_->Do(http::Method::kPost, url, request_headers, body, token);
+  http_metrics.End(started_at, response.has_value(), response ? response->head.status : 0);
   if (!response) co_return Error(response.error());
 
   Reply<BulkResult> reply;
@@ -191,7 +197,10 @@ Task<Result<Reply<EsClient::SearchResult>>> EsClient::Search(std::string_view in
   ApplyAuth(&headers);
   std::vector<std::pair<std::string, std::string>> request_headers = detail::ToHeaderList(headers);
 
+  detail::ClientMetrics http_metrics(options_.sink.get(), "es");
+  const auto started_at = http_metrics.Begin();
   auto response = co_await http_->Do(http::Method::kPost, url, request_headers, json_body, token);
+  http_metrics.End(started_at, response.has_value(), response ? response->head.status : 0);
   if (!response) co_return Error(response.error());
 
   Reply<SearchResult> reply;

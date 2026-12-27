@@ -9,6 +9,7 @@
 #include <uvpp/core/task.h>
 #include <uvpp/core/cancel.h>
 #include <uvpp/integrations/http_error.h>
+#include <uvpp/observability/metric_sink.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -38,6 +39,11 @@ struct PromWriteOptions {
   /// the caller's signal to split: `Write` returns UV_EMSGSIZE and sends
   /// nothing.
   std::size_t max_batch_bytes = 32u * 1024 * 1024;
+
+  /// Optional metrics sink: when null (the default) the hot path emits nothing
+  /// and allocates nothing. When set, emits integrations.http.* plus the
+  /// service-specific counters described in PLAN-INTEGRATIONS §7.
+  std::shared_ptr<metrics::MetricSink> sink;
 };
 
 #if defined(UVPP_HAS_DNS)

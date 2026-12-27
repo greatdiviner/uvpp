@@ -9,6 +9,7 @@
 #include <uvpp/core/task.h>
 #include <uvpp/core/cancel.h>
 #include <uvpp/integrations/http_error.h>
+#include <uvpp/observability/metric_sink.h>
 
 #include <cstdint>
 #include <memory>
@@ -28,6 +29,11 @@ struct ConsulOptions {
   std::string base_url;  ///< `http://127.0.0.1:8500`
   std::string token;     ///< ACL token; sent as `X-Consul-Token` when non-empty
   std::string datacenter;
+
+  /// Optional metrics sink: when null (the default) the hot path emits nothing
+  /// and allocates nothing. When set, emits integrations.http.* plus the
+  /// service-specific counters described in PLAN-INTEGRATIONS §7.
+  std::shared_ptr<metrics::MetricSink> sink;
 };
 
 #if defined(UVPP_HAS_DNS)

@@ -9,6 +9,7 @@
 #include <uvpp/core/task.h>
 #include <uvpp/core/cancel.h>
 #include <uvpp/integrations/http_error.h>
+#include <uvpp/observability/metric_sink.h>
 
 #include <cstdint>
 #include <memory>
@@ -35,6 +36,11 @@ struct EsOptions {
   std::string username;
   std::string password;
   std::string api_key;  ///< sends `Authorization: ApiKey <key>`
+
+  /// Optional metrics sink: when null (the default) the hot path emits nothing
+  /// and allocates nothing. When set, emits integrations.http.* plus the
+  /// service-specific counters described in PLAN-INTEGRATIONS §7.
+  std::shared_ptr<metrics::MetricSink> sink;
 };
 
 #if defined(UVPP_HAS_DNS)
