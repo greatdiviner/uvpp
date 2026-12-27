@@ -1298,10 +1298,11 @@ if(UVPP_BUILD_TESTS)
                                      tests/unit/store/test_redis_integration.cc)
   endif()
   # store::postgres 的用例只覆盖"不需要服务端"的部分（SQLSTATE 名字、Value 值语义、
-  # 参数编码、$n 校验）；真库用例由 PGTEST_DSN 门控，随 PG2/PG3 落地。
+  # 参数编码、$n 校验、建连参数数组、会话 SET 文本、非阻塞建连时序）；真库用例由
+  # PGTEST_DSN 门控，随 PG4 落地。
   if(UVPP_POSTGRES)
     target_sources(uvpp_tests PRIVATE tests/unit/store/test_pg_error.cc tests/unit/store/test_pg_result.cc
-                                     tests/unit/store/test_pg_param.cc)
+                                     tests/unit/store/test_pg_param.cc tests/unit/store/test_pg_connection.cc)
   endif()
   if(UVPP_TLS AND UVPP_DTLS)
     target_sources(uvpp_tests PRIVATE tests/unit/transport/test_dtls.cc)

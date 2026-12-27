@@ -30,6 +30,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <uvpp/core/cancel.h>
 #include <uvpp/core/export.h>
@@ -63,6 +65,27 @@ struct ConnectionOptions {
   std::chrono::milliseconds command_timeout{10000};
 };
 
+/// `PQconnectStartParams` 的 keyword / value 参数数组（顺序固定，逐项可单测）。
+struct ConnectParamList {
+  std::vector<std::string> keys;
+  std::vector<std::string> values;
+};
+
+/// 由 `ConnectionOptions` 组装参数数组。**不调用任何 `PQ*`**，纯逻辑。
+///
+/// 顺序固定为：`host, hostaddr, port, dbname, user, password, sslmode,
+/// connect_timeout, application_name, options`。空串字段不传（libpq 把空串当作
+/// "显式给了空值"，与"没给"语义不同）；`port == 0` 也不传（走 libpq 默认 5432）。
+/// `connect_timeout` 以秒向上取整（libpq 的该参数是秒；毫秒精度由 `Timeout` 保证）。
+UVPP_API ConnectParamList BuildConnectParams(const ConnectionOptions& options);
+
+/// 建连后一次性下发的五条会话 `SET`（`PLAN-POSTGRES` §4-2 / 任务书 §8.2）。
+///
+/// 这五条是解码器的前提：`bytea_output='hex'`、`standard_conforming_strings=on`、
+/// `client_encoding='UTF8'`、`DateStyle='ISO, MDY'`、`TimeZone='UTC'`。业务 SQL 不得
+/// 再改这些 GUC，归还连接时也不得 `DISCARD ALL`。
+UVPP_API std::string_view SessionInitSql() noexcept;
+
 /// 连接状态：只有 `kReady` 允许 `Execute`。
 enum class ConnState {
   kIdle,      ///< 未建连 / 已关闭
@@ -77,8 +100,17 @@ UVPP_API const char* ConnStateName(ConnState state) noexcept;
 /// 一条连接（非线程安全，只在自己的 loop 线程上使用）。
 class UVPP_API Connection final : public std::enable_shared_from_this<Connection> {
  public:
+  /// 建连（非阻塞）：`PQconnectStartParams` → `PQconnectPoll` 循环（`Poll` 等 fd）→
+  /// `PQsetnonblocking` → 五条会话 `SET`。
+  ///
+  /// 失败时**不返回 `Connection`**（对象连同 `PGconn` 一起销毁），所以错误原文走
+  /// `error_text` 这个可选 out 参数：非空时写上 `PQerrorMessage` 原文（含 `SqlError`
+  /// 的会话初始化失败写 `PQresultErrorMessage`）；超时 / 取消是本地判定、没有 libpq
+  /// 原文，写按错误码生成的兜底文案（如 `postgres: connect timed out`），保证失败时
+  /// 非空。`error_text` 由调用方保证在 `co_await` 期间存活；不需要原文时传 `nullptr`。
   static Task<Result<std::shared_ptr<Connection>>> Create(Loop* loop, ConnectionOptions options,
-                                                         CancelToken token = {});
+                                                         CancelToken token = {},
+                                                         std::string* error_text = nullptr);
 
   Connection(const Connection&) = delete;
   Connection& operator=(const Connection&) = delete;
@@ -97,6 +129,9 @@ class UVPP_API Connection final : public std::enable_shared_from_this<Connection
   /// 标记为不可复用：归还路径据此丢弃而不是放回空闲队列。
   void Poison() noexcept;
 
+  /// 最近一次 `PQerrorMessage` 原文（建连失败 / 会话初始化失败时）；成功时为空。
+  const std::string& last_error() const noexcept;
+
   /// `PQtransactionStatus` 的原始值（`PQTRANS_IDLE` / `PQTRANS_INTRANS` / `PQTRANS_INERROR`）。
   int transaction_status() const noexcept;
 
@@ -106,6 +141,9 @@ class UVPP_API Connection final : public std::enable_shared_from_this<Connection
  private:
   struct Impl;
   explicit Connection(std::unique_ptr<Impl> impl) noexcept;
+
+  /// 建连状态机本体（`Create` 里调用，协程帧挂在 `Create` 的 timeout 上）。
+  Task<Result<void>> Connect(CancelToken token);
 
   std::unique_ptr<Impl> impl_;
 };

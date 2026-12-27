@@ -69,6 +69,11 @@ struct SqlError {
 /// 从 SQLSTATE 分类；未知码归 `kSql`，不抛、不崩。
 UVPP_API ErrorKind ClassifySqlState(std::string_view sqlstate) noexcept;
 
+/// 从 `PQerrorMessage` 文本归类**建连阶段**的失败（此时没有 `PGresult`，也就没有
+/// SQLSTATE）。只认几条稳定子串，认不出统一 `UV_ECONNREFUSED`——"连不上"这个
+/// 事实本身，不猜更细；原文留在 `Connection::last_error()` 里给日志。
+UVPP_API int ConnectErrorFromMessage(std::string_view message) noexcept;
+
 /// 从一条出错的 `PGresult` 提取 `SqlError`（`res` 为空时返回空 SQLSTATE 的 `kSql`）。
 UVPP_API SqlError Classify(PgResult* res);
 

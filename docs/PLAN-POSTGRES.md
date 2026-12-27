@@ -48,13 +48,13 @@
 | 批次 | 覆盖任务 | 交付物 | 依赖 | 完成判据 |
 | --- | --- | --- | --- | --- |
 | ✅ **PG1** | T0 | 目录树、`UVPP_POSTGRES` option、`find_package` + 版本断言、`UVPP_HAS_POSTGRES`、空实现、`uvpp/store.h` 空壳伞头、`check_layers.py` 登记（`store` 模块 + `pcdn → store`）、测试登记、`cancel.h:142` 注释修订 | 无 | ON/OFF 双构型构建通过（本机 libpq 14.25 头/库可真实编过 ON 构型，**不连库**）；OFF 时 `nm` 无 `uvpp::store::postgres` 且无 `PQ` 未定义符号、链接线无 `-lpq`；层检查 0 new violation |
-| **PG2** | T1 | `pg_connection.{h,cc}` 建连状态机（参数数组 + `PQconnectStartParams`/`PQconnectPoll` + `Poll` 挂载 + 五条 `SET` + `hostaddr` 规避 DNS 阻塞）、`pg_timeout.h` | PG1 | 建连不阻塞 loop（并发 `SleepFor` 时序用例）；`sslmode` 六值参数正确进参数数组；五条 `SET` 文本单测；真库断言（`current_setting`）随 PG4 集成、本地标待环境 |
+| ✅ **PG2** | T1 | `pg_connection.{h,cc}` 建连状态机（参数数组 + `PQconnectStartParams`/`PQconnectPoll` + `Poll` 挂载 + 五条 `SET` + `hostaddr` 规避 DNS 阻塞）、`pg_timeout.h` | PG1 | 建连不阻塞 loop（并发 `SleepFor` 时序用例）；`sslmode` 六值参数正确进参数数组；五条 `SET` 文本单测；真库断言（`current_setting`）随 PG4 集成、本地标待环境 |
 | **PG3** | T2、T3、T4 | `Execute` 五步（send / `PQflush` 三态 / `PQconsumeInput` 读尽 / `PQisBusy` / `PQgetResult` 循环到 NULL）+ `DrainUntilReady` + 多结果集 `QueryResult`；`pg_result.{h,cc}`（OID 表、`RawText()`、越界计数、`FromText`）、`pg_param.h`（`Param`/`Query::Make`）、`pg_error.{h,cc}`（`SqlError`/`ErrorKind`/`Classify`）；单测 §19.1 / §19.2 / §19.3 全部（**不连库**） | PG2 | 19.1 的 12 组 + 19.2 的 8 组 + 19.3 的 3 组全绿；§9.1 十条逐条有注释/用例对照；ASan 干净 |
 | **PG4** | T5、T7 | `Transaction`/`RetryTransaction`、`Lease` 脏队列异步复位、`Timeout` + `PQcancel` 走 `Work`、阶段预算 | PG3 | 事务三态计数；`PQTRANS_INERROR` 入口拦 `UV_EPIPE`；析构不执行 IO（评审锚点）；`PQcancel` 只在 Work 线程（评审锚点）；集成用例 19.4 的 1–12 由 `PGTEST_DSN` 门控，本地标待环境 |
 | **PG5** | T6 | `pg_pool.{h,cc}`（FIFO 等待、`acquire_timeout`、`CancelToken`、`SELECT 1` 校验一次重取、`53300` 1 s 冷却、`Lease`/`Release`、per-loop） | PG4 | 池状态机（等待/超时/取消/冷却/校验）用可注入假连接或门控真库覆盖（19.4 的 13–14 真库部分待环境）；归还路径必检 `PQtransactionStatus`；`Lease` 帧销毁归还用例 |
 | **PG6** | T8 | `pg_client.{h,cc}` 门面、`pcdn/resource/pg_port.h` `PgPoolPort` 适配、`docs/sql/0001_pcdn_catalog.sql` 导出 + 一致性测试、`metrics::MetricSink` 指标、`PgCatalog` 契约测试、压测门控 | PG3–PG5 | `PgCatalog` 在假 `PgCommandPort` 与 `PgPoolPort`（真库门控）上跑同一套契约测试；假端口部分本地可跑；19.5 压测标待环境；层检查通过 |
 
-**进度**：PG1 ✅（v5.9.4）；PG2–PG6 未开工。
+**进度**：PG1 ✅（v5.9.4）；PG2 ✅（v5.10.0）；PG3–PG6 未开工。
 
 合成工作量按任务书约 **16.5 人日**（仅作排期参考，不承诺工期）。
 
@@ -123,6 +123,34 @@
 - `ClassifySqlState` 骨架期只保守返回 `kSql`：分类表（`23505`→`kConflict`、`40001`/`40P01`/`55P03`→`kRetryable` 等）在 PG3 落地。方向是"宁可少判可重试，不可把不可重试判成可重试"。
 - `ResultSet::At` 的解码表在 PG3 落地；骨架期只给 `NULL` 与 `text`/`varchar`/`name` 直取，其余一律 `kRaw`（带 OID 的原始字节），绝不静默返回 0。
 - `Value` 自带 `std::string`，是值而非 `PGresult` 视图；`Query::values()` 每次调用重建指针缓存（`Query` 可拷贝，SSO 移动后旧指针会悬垂）。
+
+---
+
+## 6.2 PG2 落地记录（v5.10.0）
+
+| 项 | 落地情况 |
+| --- | --- |
+| `pg_connection.h` | 新增 `ConnectParamList{keys, values}`、`BuildConnectParams(const ConnectionOptions&)`、`SessionInitSql()`（五条 SET，末尾分号）、`Connection::last_error()`、`Connection::Create(..., CancelToken token = {}, std::string* error_text = nullptr)`；私有 `Task<Result<void>> Connect(CancelToken)`。公共头仍不 include `libpq-fe.h` |
+| 参数数组 | `BuildConnectParams` 顺序固定 `host, hostaddr, port, dbname, user, password, sslmode, connect_timeout, application_name, options`；空串省略（libpq 里空串是"显式空值"）；`port == 0` 省略；`connect_timeout` 毫秒向上去整成秒（毫秒精度由 `Timeout` 负责） |
+| `hostaddr` 规避 DNS | 参数数组里 `host` 与 `hostaddr` 并列透传：填了 `hostaddr`，libpq 的 `PQconnectStartParams` 就不做解析（`host` 仍留给 SNI / 证书校验）。**应用层 DNS 预解析 helper（`uv_getaddrinfo` → 填 `hostaddr`）不在 PG2**，调用方（PG5 池 / PG6 适配）负责填；只填 `host` 不填 `hostaddr` 仍会阻塞，属已知边界 |
+| 建连状态机 | `Create`：`Timeout::Arm(loop, token, options.connect_timeout)` 一条预算盖住「TCP + TLS + 认证 + 五条 SET」→ `PQconnectStartParams(keys, values, 0)`（NULL → `UV_ENOMEM`；`PQstatus == CONNECTION_BAD` → 取 `PQerrorMessage` 归类后失败）→ `PQconnectPoll` 循环：`READING` / `WRITING` 挂 `Poll`、`ACTIVE` 直接再 poll、`OK` 进下一段、`FAILED` 取原文归类。`PQconnectStartParams` 第三个参数固定 0（不展开 `dbname` 为 conninfo） |
+| `Poll` 复用 | 按 `PQsocket` 在整个建连期**只 `FromFd` 一次**，`FdAwaitable` 每次 `Start` / `Stop` 同一个句柄。原因：libpq 建连全程（含 TLS 握手）复用一个 fd，而 `uv_poll_init` 在旧句柄已 `uv_poll_stop` 尚未 close 时对新句柄会报 `UV_EEXIST`；且每次 `co_await` 后立刻 `Stop` + 卸载取消钩子，回调与钩子只捕获 `shared_ptr<PollSlot>`、不捕获 `this`，帧先销毁也不 UAF |
+| 取消 / 超时语义 | 取消钩子把 `PollSlot` 置 `UV_ECANCELED` 并恢复协程，`await_resume` 用 `token.reason()` 还原成 `UV_ETIMEDOUT`（超时）或调用方的 reason；`await_resume` 里 `hook_.Reset()` + `poll_->Stop()`，下一轮 `Start` 时句柄是干净的 |
+| 五条 SET | `PQsetnonblocking(raw, 1)` 后一次 `PQsendQuery(SessionInitSql())`，按 §9 的循环跑到 `PQgetResult == NULL`：`PQflush` 三态（1 等可写 / 0 继续 / -1 失败）→ `PQconsumeInput` 直到 `PQisBusy == 0` → `PQgetResult`，每条结果必须 `PGRES_COMMAND_OK`，否则记 `PQresultErrorMessage` 并失败。失败即弃（不 drain 剩余结果）：`Create` 不会交出 `Connection`，析构里 `PQfinish` |
+| 错误归类 | `pg_error.h` 新增 `ConnectErrorFromMessage(string_view)`：建连阶段没有 `PGresult`、没有 SQLSTATE，只认 libpq 英文报文里的稳定子串——`Connection refused` → `UV_ECONNREFUSED`、`timeout` → `UV_ETIMEDOUT`、password / authentication / pg_hba / `role "` → `UV_EACCES`、DNS 类 → `UV_EAI_NONAME`、SSL 类 → `UV_EPROTO`，认不出统一 `UV_ECONNREFUSED`（原文留在 `last_error()`） |
+| `error_text` | 失败时 `Create` 在 `Connection` 销毁前把 `last_error()` 拷给 out 参数；超时 / 取消是本地判定、libpq 还没写原文，按错误码给兜底文案（`postgres: connect timed out` / `postgres: connect canceled` / `postgres: connect failed: <uv_strerror>`），保证失败时非空 |
+| 其它成员 | `Close()` → `PQfinish`（幂等）；`transaction_status()` → `PQtransactionStatus`；`Poison()` 保留；`Execute` 仍 `UV_ENOTSUP`（PG3 落地） |
+| 测试 | `tests/unit/store/test_pg_connection.cc` 7 条（登记在 `if(UVPP_POSTGRES)` 块，不需要服务端）：`BuildConnectParams` 全字段 + 顺序、六种 `sslmode` 逐一进参数数组、空值省略（零参数）、五条 `SET` 文本 + 恰好 5 个分号、`ConnectErrorFromMessage` 五类映射、连刚释放的端口 → `UV_ECONNREFUSED` 且 `error_text` 非空、**建连不阻塞 loop**（环回假服务端只 accept 不回包，`connect_timeout=400ms` 的 `Create` 与 `SleepFor(80ms)` 并发：`SleepFor` 先完成、最终 `UV_ETIMEDOUT` 且 `error_text` 非空） |
+| 测试写法 | 异步用例用**命名协程函数**（`ConnectOnce` / `SleepThenMark`）而不是 `[&]` 捕获的临时 lambda：临时闭包的 `this` 在协程帧里是悬空的（见 `DESIGN.md` 「协程帧陷阱」），初版即因此段错误。假服务端要把 accept 到的连接一直攥住——回调里 `shared_ptr` 一析构就是 RST，`uv_poll` 会报 `POLLERR`（`UV_EBADF`），建连就不是"卡在等握手"了 |
+
+**实测（本机 Linux x86_64 / g++ 11.4 / libpq 14.25，无 postgres 服务端）**：ON 构型（node-cache + SQLite + TLS + HTTP + filter + libpq）**1208 项 0 失败**；默认 OFF 构型 **1105 项 0 失败**；`check_layers.py` 0 new violation（42 grandfathered）；`check_include_guards.py` 210 头；OFF 产物 `nm build/libuvpp.a` 无 `uvpp::store::postgres` / `PQconnect*`，`build.ninja` 无 `-lpq`。
+
+**🟡 未做 / 待环境（显式列出）**：
+
+- 真库路径（建连成功 → 五条 SET 的 `current_setting` 断言）本地无服务端，**待环境**（`PGTEST_DSN` / CI `postgres:16`），随 PG4 集成用例一起跑；PG2 只验证了失败/超时路径与纯逻辑。
+- 应用层 DNS 预解析 helper（`uv_getaddrinfo`）未做；`hostaddr` 由调用方填。
+- `Execute`、`DrainUntilReady`、`ResultSet` 解码表、`ClassifySqlState` 分类表仍是 PG3 的范围，`Execute` 仍 `UV_ENOTSUP`。
+- 非 Linux 平台无 libpq，ON 构型只实测 Linux x86_64；OFF 构型不受影响。
 
 ---
 
