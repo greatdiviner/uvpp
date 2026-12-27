@@ -1344,16 +1344,28 @@ int TlsStream::TryAppendParts(std::span<const std::string_view> parts) {
 bool TlsStream::FlushPlainBuffered() {
   std::string& plan = impl_->out_plain;
   if (plan.empty()) return true;
-  int n = 0;
-  {
-    const bool p = kTlsProf;
-    TlsProfTimer t(p ? &Prof().ssl_write : nullptr);
-    n = SSL_write(impl_->ssl, plan.data(), static_cast<int>(plan.size()));
-    if (p) ++Prof().n_flush;
-  }
-  if (n <= 0) {
-    ERR_clear_error();
-    return false;
+  std::size_t done = 0;
+  while (done < plan.size()) {
+    int n = 0;
+    {
+      const bool p = kTlsProf;
+      TlsProfTimer t(p ? &Prof().ssl_write : nullptr);
+      n = SSL_write(impl_->ssl, plan.data() + done, static_cast<int>(plan.size() - done));
+      if (p) ++Prof().n_flush;
+    }
+    if (n <= 0) {
+      ERR_clear_error();
+      // Keep whatever is left corked; the caller retries on the flush timer.
+      plan.erase(0, done);
+      return false;
+    }
+    // A TLS record carries at most 2^14 bytes of plaintext, and with
+    // SSL_MODE_ENABLE_PARTIAL_WRITE set `SSL_write` returns that cap instead of
+    // writing everything. Ignoring the return value (and clearing the buffer)
+    // silently dropped the tail of the corked batch: one record's worth left the
+    // process, the rest of the message never did, and the peer saw a truncated
+    // frame. Everything at or above 16 KiB in flight hit it.
+    done += static_cast<std::size_t>(n);
   }
   plan.clear();
   return true;

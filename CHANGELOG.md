@@ -1,3 +1,27 @@
+## 5.17.2 — 2026-12-27
+
+### fix(tls)：`SSL_write` 部分写被丢弃，把 ≥16 KiB 在途的 WSS 直接打断
+
+5.17.1 记录的「WSS 在途 ≥16 KiB 挂死」已定位并修好，**根因在 `FlushPlainBuffered`：它忽略了 `SSL_write` 的返回值，然后 `plan.clear()`。**
+
+- TLS record 的明文字段上限是 **2^14 = 16 384 字节**；我们又开着 `SSL_MODE_ENABLE_PARTIAL_WRITE`，所以对一块超过 16 384 字节的 cork 缓冲调用 `SSL_write` 时它只加密前 16 384 字节并**返回已写长度**。旧代码 `if (n <= 0)` 之外不看 `n`，直接 `plan.clear()` —— 那条批次里超出 16 384 字节的尾部**从未加密也从未发出**，对端收到的是一个被截断的帧，于是：小负载一切正常，一旦在途字节到 16 KiB 就或挂死或报错。
+- 这与 `kPlaintextChunk` 完全无关（之前把它当可疑点是被 16 KiB 这个数字带偏了）；真正的分界是 **cork 缓冲是否越过了单条 record 的容量**，所以它随 pipeline 深度、连接数、消息大小组合而漂移：`pipe=1` 挂点在 16 384，`pipe=8` 挂点在 2 048×8。含压缩时 4 KB 明文压缩后只剩几十字节，在途远低于阈值，所以压缩路径「看起来是对的」。
+- 修复：`FlushPlainBuffered` 现在按返回值推进游标，循环到整块明文都进了 record，写不完的部分留在缓冲里交给刷写定时器；`SSL_write` 返回 ≤0 时保留剩余、返回 false，不再丢数据。
+  ```cpp
+  std::size_t done = 0;
+  while (done < plan.size()) {
+    const int n = SSL_write(impl_->ssl, plan.data() + done, (int)(plan.size() - done));
+    if (n <= 0) { ERR_clear_error(); plan.erase(0, done); return false; }
+    done += (std::size_t)n;
+  }
+  plan.clear();
+  ```
+- 同一类错误在 `WriteSome` 里**不存在**（它本来就 `offset += n` 并循环），已核对，无第二处。
+
+修复后 WSS 回显矩阵全过（同窗口，`errors=0`）：1 连接 4 KB / `pipe=8`；4 连接 2 KB、4 KB、8 KB、16 KB、32 KB / `pipe=8`；压缩 + TLS 4 KB 与 16 KB；16 连接 64 B `done=640000`。单测 `1046 tests, 38 failed`（全部 PCDN，与基线一致）。
+
+**更正**：5.17.1 条目里「未修（既有缺陷）」那段针对挂死的描述，根因与结论以本条为准；`uv_check` 不唤醒 poll、以及读路径在写里挂起这两处改动本身是成立的健壮性修复（真实缺陷），但它们不是这个挂死的原因。
+
 ## 5.17.1 — 2026-12-27
 
 ### transport：TLS 不再为每条 record 清错误队列；读协程不再在写里挂起
