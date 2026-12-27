@@ -421,6 +421,20 @@ HTTP 层比裸 socket 多一次 head 写入，所以 `sendfile` 起步更晚。
 **两个此前也测错的数字，一并纠正：**
 
 - 256 KB 上 `sendfile` 一度掉到内存路径的 21%，看着像实现问题。复测是 **page cache 冷**：`--mode server` 的 body 常驻内存，`--mode server-file` 每次要从文件读，两个模式先后跑时页面刚被挤出。预热后 256 KB 是 737 对 753、1 MB 是 147 对 146，持平。
+### 每请求三处白付的成本（v5.9.3）
+
+对 nginx 从 110.6% 到 **150%**（同窗口交替五轮取中位）。三处都不做任何有用的事：
+
+1. **两次取时，没人读结果。** `AccessScope` 构造取一次 `steady_clock::now()`、`Finish()` 再取一次算 `AccessRecord::duration`。这个字段只有两个消费者：`log_requests` 的日志行和 `access_log` 回调——`CountAccess` 只看状态码分类、错误标记、body 字节数。两个开关默认关，于是每个不打日志的部署都在为没人读的字段付两次 `clock_gettime`。本机 `CLOCK_MONOTONIC` 单次 1,240 ns（无 vDSO 快路径），两次 = 2.5 µs，占 8.8 µs 预算的 28%。`Server::TimingWanted()` 现在关掉它；装日志的部署照旧拿时长。
+2. **每请求重建 `Deadline`。** 一次 `CancelSource` 分配 + `uv_timer_init` + `uv_timer_start` + `uv_close`，下一个请求前全丢，而那个超时几乎从不触发。改成连接级建一次、`Deadline::Reset()` 复用（配套 `CancelState::Reset()`，`cancelled` 最后以 release 清，读到未取消的人看不到上一轮的残留原因）。**前提是上一轮操作已完全结束**——keep-alive 顺序处理满足，注释里写明了这个契约。
+3. **请求行每请求一个 `std::string`。** "GET /path HTTP/1.1" 超过 15 字节 SSO 上限，于是每请求一次 malloc + free，只为放一百来字节，而解析完立刻变成两个 `string_view`。改用连接级缓冲，和 header 块一致。
+
+逐项：110.6% → 144.9%（取时）→ 154.9%（Deadline）→ 150.3%（行缓冲，噪声内）。
+
+**idle 定时器复用后已不是成本**：`--idle-timeout-ms 0` 把整个 deadline 关掉只换来 0.7%。
+
+**剩下最大的一块是结构性的，还没动：** 读槽每次 `co_await` 结束都 `ReadStop`，下一次 `ReadFrom` 再 `ReadStart`——**每请求两次 `epoll_ctl`**（DEL + ADD），各约 400–600 ns。nginx 用 edge-triggered 一直 armed，每请求零次。要追上得重写读槽的空闲态语义（`abandoned` 现在兼作「无人等且未完成」，持续 armed 后这个判定会把正常到达的数据当成无人认领而丢弃；还要一并处理 EOF、取消与背压），风险高于前三条，需要单独验证。
+
 - 但 700 级 QPS 说明**bench 的 HTTP client 在大响应上自己就是瓶颈**（`cpu/request` 775 µs、每请求 113 次缺页），所以 HTTP 层 256 KB 以上的对比**仍然不可用**——测到的是客户端。`curl` 验证过 1 MB 响应字节精确、keep-alive 正常，服务端侧没问题；要拿大响应的 HTTP 数字得换 `wrk` 之类的工具。
 
 ### `MSG_ZEROCOPY`：CPU 省下来了，吞吐没有
