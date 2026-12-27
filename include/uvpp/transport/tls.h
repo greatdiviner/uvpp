@@ -63,6 +63,16 @@ struct UVPP_API TlsOptions {
   std::chrono::milliseconds handshake_timeout{10'000};
   /// 会话/NewSessionTicket 生命周期（秒）；0 表示沿用 OpenSSL 默认值。
   std::uint32_t session_timeout_seconds = 7'200;
+  /// POSIX only, opt-in: let OpenSSL read ciphertext straight from the socket
+  /// (BIO_new_socket) instead of copying it through the memory BIO, and wait for
+  /// readiness with `uv_poll`. Removes two 4 KiB copies per record on the read
+  /// side; writes stay on the memory BIO so the deferred-flush batching is kept.
+  ///
+  /// Requires the transport underneath to expose a real descriptor through
+  /// `Stream::NativeFd()` and to not already be reading it (libuv refuses a
+  /// `uv_poll_t` on a descriptor that an active `uv_read_start` owns). When that
+  /// does not hold the stream silently falls back to the memory BIO.
+  bool direct_fd_io = false;
 };
 
 /// A TLS context: certificates, trust roots, ALPN, and policy.
@@ -203,6 +213,8 @@ class UVPP_API TlsStream final : public Stream {
   static constexpr std::size_t kEagerFlushBytes = 64 * 1024;
   /// Reads ciphertext from the inner stream into the read BIO.
   Task<Result<void>> PumpCiphertext(CancelToken token);
+  /// Waits for `events` (UV_READABLE / UV_WRITABLE) on the socket in fd mode.
+  Task<Result<unsigned>> AwaitFd(unsigned events);
   /// The shared write loop: partial writes, WANT_READ (renegotiation), WANT_WRITE.
   Task<Result<std::size_t>> WriteSome(const char* data, std::size_t size, CancelToken token);
 

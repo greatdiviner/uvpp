@@ -10,6 +10,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cerrno>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -28,8 +29,13 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
 #include "uvpp/core/buffer.h"
 #include "uvpp/core/phases.h"
+#include "uvpp/core/poll.h"
 
 namespace uvpp {
 
@@ -516,6 +522,47 @@ int TlsContext::SetAlpnProtocols(std::vector<std::string> protocols) {
 
 // --- stream -------------------------------------------------------------------
 
+#if !defined(_WIN32)
+namespace {
+
+/// One-shot readiness wait on the poll handle, resumable from a coroutine.
+class FdWaitAwaiter {
+ public:
+  FdWaitAwaiter(std::shared_ptr<Poll> poll, unsigned events)
+      : poll_(std::move(poll)), events_(events) {}
+
+  bool await_ready() const noexcept { return false; }
+
+  void await_suspend(std::coroutine_handle<> handle) noexcept {
+    handle_ = handle;
+    const int rc = poll_->Start(events_, [this](int status, unsigned events) {
+      status_ = status;
+      fired_ = events;
+      if (handle_ != nullptr) handle_.resume();
+    });
+    if (rc < 0) {
+      status_ = rc;
+      handle_.resume();
+    }
+  }
+
+  Result<unsigned> await_resume() noexcept {
+    if (poll_ != nullptr) poll_->Stop();
+    if (status_ < 0) return Error(status_);
+    return fired_;
+  }
+
+ private:
+  std::shared_ptr<Poll> poll_;
+  unsigned events_;
+  std::coroutine_handle<> handle_{};
+  int status_ = 0;
+  unsigned fired_ = 0;
+};
+
+}  // namespace
+#endif
+
 struct TlsStream::Impl {
   SSL* ssl = nullptr;
   BIO* rbio = nullptr;  // owned by `ssl` once SSL_set_bio ran
@@ -541,6 +588,11 @@ struct TlsStream::Impl {
   /// on the socket, at the end of the event-loop iteration, and on Close.
   std::shared_ptr<Check> flush_check;
   bool flush_armed = false;
+  /// Direct-descriptor mode: the read BIO is a socket BIO on |fd| and readiness
+  /// comes from |poll_handle|. Writes keep the memory BIO so batching survives.
+  std::shared_ptr<Poll> poll_handle;
+  int fd = -1;
+  bool fd_mode = false;
 };
 
 TlsStream::TlsStream(std::shared_ptr<Stream> inner, std::shared_ptr<TlsContext> context,
@@ -612,7 +664,44 @@ TlsStream::TlsStream(std::shared_ptr<Stream> inner, std::shared_ptr<TlsContext> 
     }
     SSL_set_verify(impl_->ssl, mode, nullptr);
   }
+
+#if !defined(_WIN32)
+  // Opt-in direct-descriptor read path. Only taken when the transport really
+  // exposes a descriptor and no active read owns it yet: libuv returns UV_EEXIST
+  // from uv_poll_init in that case, and we then keep the memory BIO. The write
+  // side always stays on the memory BIO, so batching is unaffected.
+  if (context_->options().direct_fd_io) {
+    const int fd = inner_->NativeFd();
+    if (fd >= 0) {
+      int poll_error = 0;
+      std::shared_ptr<Poll> poll_handle = Poll::FromFd(loop(), fd, &poll_error);
+      if (poll_handle != nullptr) {
+        BIO* socket_bio = BIO_new_socket(fd, BIO_NOCLOSE);
+        if (socket_bio != nullptr) {
+          // SSL_set_bio drops the old read BIO; the write BIO has to be kept.
+          BIO_up_ref(impl_->wbio);
+          SSL_set_bio(impl_->ssl, socket_bio, impl_->wbio);
+          impl_->rbio = socket_bio;
+          impl_->poll_handle = std::move(poll_handle);
+          impl_->fd = fd;
+          impl_->fd_mode = true;
+        }
+      }
+    }
+  }
+#endif
   if (error != nullptr) *error = 0;
+}
+
+Task<Result<unsigned>> TlsStream::AwaitFd(unsigned events) {
+#if !defined(_WIN32)
+  if (impl_ == nullptr || impl_->poll_handle == nullptr) co_return Error(UV_EBADF);
+  auto ready = co_await FdWaitAwaiter(impl_->poll_handle, events);
+  co_return ready;
+#else
+  (void)events;
+  co_return Error(UV_ENOSYS);
+#endif
 }
 
 TlsStream::~TlsStream() {
@@ -635,6 +724,39 @@ std::shared_ptr<TlsStream> TlsStream::Create(std::shared_ptr<Stream> inner,
 }
 
 Task<Result<void>> TlsStream::FlushPending(CancelToken token) {
+#if !defined(_WIN32)
+  if (impl_->fd_mode) {
+    // Direct descriptor: the record goes to the socket with write(2). libuv is
+    // deliberately not involved here - `uv_try_write` on the inner handle would
+    // arm EPOLLOUT on the very descriptor uv_poll owns.
+    for (;;) {
+      char* raw = nullptr;
+      const long available = BIO_get_mem_data(impl_->wbio, &raw);
+      if (available <= 0) co_return Result<void>{};
+      const ssize_t sent = ::write(impl_->fd, raw, static_cast<std::size_t>(available));
+      if (sent > 0) {
+        BUF_MEM* mem = nullptr;
+        if (BIO_get_mem_ptr(impl_->wbio, &mem) != 1 || mem == nullptr) co_return Result<void>{};
+        const std::size_t n = static_cast<std::size_t>(sent);
+        if (n >= mem->length) {
+          (void)BIO_reset(impl_->wbio);
+          continue;
+        }
+        const std::size_t left = mem->length - n;
+        std::memmove(mem->data, mem->data + n, left);
+        mem->length = left;
+        continue;
+      }
+      if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        auto ready = co_await AwaitFd(UV_WRITABLE);
+        if (!ready) co_return Error(ready.error());
+        continue;
+      }
+      if (sent == 0) co_return Result<void>{};
+      co_return Error(UV_EIO);
+    }
+  }
+#endif
   for (;;) {
     const std::size_t pending = static_cast<std::size_t>(BIO_ctrl_pending(impl_->wbio));
     if (pending == 0) co_return Result<void>{};
@@ -698,6 +820,30 @@ Task<Result<void>> TlsStream::PumpCiphertext(CancelToken token) {
 
 bool TlsStream::FlushPendingNow() {
   if (impl_ == nullptr || impl_->wbio == nullptr) return true;
+#if !defined(_WIN32)
+  if (impl_->fd_mode) {
+    for (;;) {
+      char* raw = nullptr;
+      const long available = BIO_get_mem_data(impl_->wbio, &raw);
+      if (available <= 0) return true;
+      const ssize_t sent = ::write(impl_->fd, raw, static_cast<std::size_t>(available));
+      if (sent > 0) {
+        BUF_MEM* mem = nullptr;
+        if (BIO_get_mem_ptr(impl_->wbio, &mem) != 1 || mem == nullptr) return false;
+        const std::size_t n = static_cast<std::size_t>(sent);
+        if (n >= mem->length) {
+          (void)BIO_reset(impl_->wbio);
+          continue;
+        }
+        const std::size_t left = mem->length - n;
+        std::memmove(mem->data, mem->data + n, left);
+        mem->length = left;
+        continue;
+      }
+      return false;
+    }
+  }
+#endif
   for (;;) {
     const long available = BIO_get_mem_data(impl_->wbio, nullptr);
     if (available <= 0) return true;
@@ -778,6 +924,11 @@ Task<Result<void>> TlsStream::Handshake(CancelToken token) {
     if (ssl_error == SSL_ERROR_WANT_READ) {
       auto flushed = co_await FlushPending(work);
       if (!flushed) co_return map_failure(flushed.error());
+      if (impl_->fd_mode) {
+        auto ready = co_await AwaitFd(UV_READABLE);
+        if (!ready) co_return map_failure(ready.error());
+        continue;
+      }
       // Only go back to the socket when OpenSSL has nothing buffered, otherwise
       // the remaining records are already in hand.
       if (BIO_ctrl_pending(impl_->rbio) == 0) {
@@ -837,8 +988,13 @@ Task<Result<std::string>> TlsStream::ReadChunk(CancelToken token) {
     if (ssl_error == SSL_ERROR_WANT_READ) {
       auto flushed = co_await FlushPending(token);
       if (!flushed) co_return Error(flushed.error());
-      auto pumped = co_await PumpCiphertext(token);
-      if (!pumped) co_return Error(pumped.error());
+      if (impl_->fd_mode) {
+        auto ready = co_await AwaitFd(UV_READABLE);
+        if (!ready) co_return Error(ready.error());
+      } else {
+        auto pumped = co_await PumpCiphertext(token);
+        if (!pumped) co_return Error(pumped.error());
+      }
       continue;
     }
     co_return Error(MapSslError(ssl_error));
@@ -881,8 +1037,13 @@ Task<Result<std::size_t>> TlsStream::ReadInto(std::string& dst, CancelToken toke
     if (ssl_error == SSL_ERROR_WANT_READ) {
       auto flushed = co_await FlushPending(token);
       if (!flushed) co_return Error(flushed.error());
-      auto pumped = co_await PumpCiphertext(token);
-      if (!pumped) co_return Error(pumped.error());
+      if (impl_->fd_mode) {
+        auto ready = co_await AwaitFd(UV_READABLE);
+        if (!ready) co_return Error(ready.error());
+      } else {
+        auto pumped = co_await PumpCiphertext(token);
+        if (!pumped) co_return Error(pumped.error());
+      }
       continue;
     }
     co_return Error(MapSslError(ssl_error));
@@ -925,8 +1086,13 @@ Task<Result<std::size_t>> TlsStream::WriteSome(const char* data, std::size_t siz
       // Renegotiation / key update in the middle of a write.
       auto flushed = co_await FlushPending(token);
       if (!flushed) co_return Error(flushed.error());
-      auto pumped = co_await PumpCiphertext(token);
-      if (!pumped) co_return Error(pumped.error());
+      if (impl_->fd_mode) {
+        auto ready = co_await AwaitFd(UV_READABLE);
+        if (!ready) co_return Error(ready.error());
+      } else {
+        auto pumped = co_await PumpCiphertext(token);
+        if (!pumped) co_return Error(pumped.error());
+      }
       continue;
     }
     co_return Error(MapSslError(ssl_error));

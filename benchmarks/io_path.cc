@@ -205,6 +205,7 @@ bool g_gzip = false;
 // --mode ws-echo this is WSS without a separate mode.
 std::string g_tls_cert;
 std::string g_tls_key;
+bool g_tls_fd = false;
 // --ws-deflate: negotiate permessage-deflate on /ws (WSS or plain WS).
 bool g_ws_deflate = false;
 // --ws-takeover: keep the deflate window across messages (uWebSockets' mode).
@@ -398,6 +399,8 @@ Options ParseOptions(int argc, char** argv) {
     } else if (arg == "--tls") {
       g_tls_cert = next();
       g_tls_key = next();
+    } else if (arg == "--tls-fd") {
+      g_tls_fd = true;
     } else if (arg == "--no-latency") {
       options.latency = false;
     } else if (arg == "--coalesce") {
@@ -444,6 +447,7 @@ bool AttachTls(uvpp::http::ServerOptions* options) {
   }
   uvpp::TlsOptions tls_options;
   tls_options.role = uvpp::TlsRole::kServer;
+  tls_options.direct_fd_io = g_tls_fd;
   int error = 0;
   auto context = uvpp::TlsContext::Create(tls_options, &error);
   if (context == nullptr) {

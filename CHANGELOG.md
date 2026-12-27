@@ -1,3 +1,47 @@
+## 5.14.1
+
+### 可选的描述符直读路径（`TlsOptions::direct_fd_io`）：WSS 明文 81% → 83%
+
+上一版把 WSS 明文拉到 81% 后，判断「剩余差距是 mem BIO 的两次 4 KiB 拷贝，只能靠 fd 直连消除」。这次先验证了可行性，再实现，**结论和预期不一样**。
+
+**可行性实测**（之前只是凭经验断言 libuv 不允许）：
+
+```
+uv_tcp 存在但从未 read  → uv_poll_init 成功 (0)
+uv_read_start 之后      → -17 (UV_EEXIST)
+uv_read_stop 之后       → 成功 (0)
+```
+
+只要 TLS 从不触发 inner 的读，描述符就没被 `uv_read_start` 占住，`uv_poll` 可以接管。于是加了一条 opt-in 路径：
+
+- 读侧换成 `BIO_new_socket(fd, BIO_NOCLOSE)`，`SSL_read` 直接 `recv()` 到 OpenSSL 记录缓冲，省掉 libuv 缓冲 → `cipher_buf` → mem BIO 的两次拷贝。
+- 写侧**仍是 mem BIO**，cork 的攒批完全保留；flush 用 `write(2)` 直写描述符，因为 `uv_try_write` 会在同一个描述符上 arm `EPOLLOUT`，与 `uv_poll` 冲突。
+- 等待用 `uv_poll` + 一个可协程恢复的 `FdWaitAwaiter`。`Close` 的同步尽力 flush 也有 fd 分支。
+- POSIX only，默认关；`Poll::FromFd` 失败（描述符已被占用）时静默回落到 mem BIO，功能不受影响。
+
+**收益比预期小得多。** 服务端成本 10.85 → **10.32 µs/消息**（user 6.07→6.85，sys 4.78→**3.48**），吞吐 87.3k → **94.6k**，比值 81% → **83%**。省下的 0.53 µs 基本就是那两次拷贝，比我估的 1 µs 少一半。
+
+### 顺带修正了一个错了三轮的判断
+
+之前每轮都用「uWebSockets 大概 8.7 µs/消息」作为目标（从 112k 吞吐反推）。这次直接测它的服务端 CPU：
+
+| 场景 | uWebSockets 服务端 | uvpp 服务端 |
+| --- | --- | --- |
+| WS 明文 | **3.50 µs/消息**（0.39 核 @149k） | 5.45 µs（0.90 核 @164k） |
+| WSS | **6.33 µs/消息**（0.71 核 @112k） | 10.32 µs（0.91 核 @94.6k） |
+
+三个被推翻的前提：
+
+1. **uWS 的 WSS 并没有打满单核**，只用了 0.71 核——它是被客户端或自身循环限制在 112k，不是 CPU 到顶。所以「8.7 µs」这个目标值本身是错的，真实值是 6.33。
+2. **我们的明文 CPU 比 uWS 高 1.95 µs**（5.45 对 3.50），但吞吐反而更高（164k 对 149k）。说明 uWS 明文另有瓶颈（大概率是它每轮循环的处理粒度），CPU 效率高不等于吞吐高。
+3. **TLS 增量才是差距所在**：uWS 2.83 µs（6.33−3.50），我们 4.87 µs（10.32−5.45）。差 2.04 µs 不在 IO 拷贝上——fd 直连已经把拷贝拿掉了，只换回 0.53 µs。
+
+所以 WSS 明文这 17% 的差距，主要在 TLS 记录的固定处理开销与协程层，而不是「少一层 memcpy」。要追平得把服务端做到 8.8 µs 以下，目前 10.32。
+
+### 验证
+
+`direct_fd_io` 路径下：HTTPS keepalive 连续 30 次全 200；1 MiB 响应 ×3 次 md5 一致；WSS 明文 94.6k 无错误。默认路径（`direct_fd_io = false`）行为完全不变。
+
 ## 5.14.0
 
 ### store::postgres：Client 门面 / MetricSink 指标 / PgPoolPort / SQL 导出 / 契约测试（PG6，`docs/PLAN-POSTGRES.md`）
