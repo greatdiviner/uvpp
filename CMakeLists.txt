@@ -219,6 +219,9 @@ option(UVPP_REDIS
 option(UVPP_POSTGRES
   "Build the optional PostgreSQL client (uvpp::store::postgres); needs libpq 14+"
   OFF)
+option(UVPP_INTEGRATIONS
+  "Build the optional external-service adapters (SigV4/pb/snappy/json_scan; S3/ES/Consul/Prometheus); needs UVPP_HTTP=ON"
+  OFF)
 option(UVPP_DTLS
   "Build the optional DTLS 1.2 datagram security session (uvpp::DtlsSession); needs UVPP_TLS=ON"
   OFF)
@@ -477,7 +480,7 @@ else()
   set(UVPP_LIBRARY_TYPE STATIC)
 endif()
 
-foreach(_uvpp_module core platform transport web p2p signaling pcdn resilience observability rpc store)
+foreach(_uvpp_module core platform transport web p2p signaling pcdn resilience observability rpc store integrations)
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/${_uvpp_module}.cmake)
 endforeach()
 
@@ -790,6 +793,19 @@ endif()
 if(UVPP_HTTP)
   target_sources(uvpp PRIVATE ${UVPP_WEB_HTTP_SOURCES} ${UVPP_PLATFORM_URL_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_HTTP=1)
+endif()
+
+# Optional external-service adapters (PLAN-INTEGRATIONS). OFF by default: no
+# source compiled and no uvpp::integrations symbol in the archive.
+if(UVPP_INTEGRATIONS AND NOT UVPP_HTTP)
+  message(FATAL_ERROR
+    "uvpp: UVPP_INTEGRATIONS=ON requires UVPP_HTTP=ON (the service clients are built on web::Client).")
+endif()
+if(UVPP_INTEGRATIONS)
+  target_sources(uvpp PRIVATE ${UVPP_INTEGRATIONS_SOURCES})
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_INTEGRATIONS=1)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_INTEGRATIONS=0)
 endif()
 
 # Asynchronous DNS: one platform translation unit per build. The Apple one is a
@@ -1337,6 +1353,12 @@ if(UVPP_BUILD_TESTS)
   # store::postgres 的用例只覆盖"不需要服务端"的部分（SQLSTATE 名字、Value 值语义、
   # 参数编码、$n 校验、建连参数数组、会话 SET 文本、非阻塞建连时序、连接池/Client 门面、
   # PgPoolPort 与 PgCatalog 契约的假服务端路径）；真库用例由 PGTEST_DSN 门控。
+  if(UVPP_INTEGRATIONS)
+    target_sources(uvpp_tests PRIVATE tests/unit/integrations/test_pb.cc
+                                     tests/unit/integrations/test_snappy.cc
+                                     tests/unit/integrations/test_json_scan.cc
+                                     tests/unit/integrations/test_sigv4.cc)
+  endif()
   if(UVPP_POSTGRES)
     target_sources(uvpp_tests PRIVATE tests/unit/store/test_pg_error.cc tests/unit/store/test_pg_result.cc
                                      tests/unit/store/test_pg_param.cc tests/unit/store/test_pg_connection.cc

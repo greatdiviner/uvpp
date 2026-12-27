@@ -1,3 +1,36 @@
+## 5.16.0 — 2026-12-27
+
+### integrations：X1 脚手架 + X2 pb / snappy / json_scan + X3 SigV4（`docs/PLAN-INTEGRATIONS.md`）
+
+- 构建与归属（X1 / T0）：
+  - 新增 `option(UVPP_INTEGRATIONS ... OFF)`，默认不编译；`UVPP_INTEGRATIONS=ON` 追加 `cmake/modules/integrations.cmake` 的 `UVPP_INTEGRATIONS_SOURCES` 并 `target_compile_definitions(uvpp PUBLIC UVPP_HAS_INTEGRATIONS=1)`（OFF 显式 `=0`）；`UVPP_INTEGRATIONS=ON` 且 `UVPP_HTTP=OFF` 在 configure 阶段 `FATAL_ERROR`。
+  - 新建 `include/uvpp/integrations/`、`src/integrations/`、`tests/unit/integrations/` 与模块伞头 `include/uvpp/integrations.h`（只聚合本模块，**不**并入 `uvpp/uvpp.h`）；`scripts/ci/check_layers.py` 登记第 11 个模块 `integrations`（允许依赖 `core/platform/transport/web/observability`），0 new violation。
+  - 本批落地 4 个算法源（`pb/snappy/json_scan/sigv4`）；S3/ES/Consul/Prometheus 客户端及其测试在 X4/X5 追加到同一 `integrations.cmake` 清单，不建空壳文件。
+- `include/uvpp/integrations/pb.h` + `src/integrations/pb.cc`（T1）：
+  - `pb::Writer`：`Varint / Int32 / Sint32 / Sint64 / Bool / Double / Float / Fixed64 / String / Bytes / Message(Writer) / Message(callback) / PackedVarint / PackedDouble / bytes / Clear`；负数 `Int32` 符号扩展为 10 字节 varint，zigzag 只用于 `Sint*`；`double/float/fixed64` 显式小端；字段号越界或落在 19000–19999 时忽略写入；空 packed repeated 不写标签。
+  - 自由函数 `AppendVarint / VarintSize`；`Message(callback)` 用临时 `Writer` 两遍求长度，不回填 `std::string`。
+- `include/uvpp/integrations/snappy.h` + `src/integrations/snappy.cc`（T2）：
+  - literal-only 块编码：`varint(原长)` + 每片 ≤60 字节的 1 字节 tag `(len-1)<<2`；空输入 `\x00`。按 PLAN §2 #9 裁决 `Encode(std::string_view) -> std::string`（不失败，覆盖任务书的 `Result` 签名）。
+  - 仅测试用 `Decode(compressed, expected_size)`：支持 literal 与三种 copy tag，逐字节前进支持重叠 copy；截断/越界偏移/前导长度不符/尾随垃圾一律 `UV_EINVAL`。
+- `include/uvpp/integrations/json_scan.h` + `src/integrations/json_scan.cc`（T3）：
+  - `Find(json, path)`：点分路径 + 数组下标、重复键取第一个匹配、字符串返回引号内原始字节；先整篇校验 JSON 合法性再定位，非法 JSON 返回 `nullopt`。
+  - `CountArray(json, path)`：数组元素计数（含空数组）。
+  - 零分配返回 `string_view`；完整区分字符串内外，`\` 跳过下一字符，字符串内 `{}[]:,` 不破坏结构；深度上限 64（65 层返回 `nullopt`）。
+  - `Unescape(quoted)`：`\" \\ \/ \b \f \n \r \t \uXXXX`；仅 BMP 转 UTF-8，代理对（高/低代理）原样保留为 `\uXXXX` 转义不合并；非法转义 `UV_EINVAL`。
+- `include/uvpp/integrations/sigv4.h` + `src/integrations/sigv4.cc`（T4，不依赖 X2）：
+  - `Credentials / SignOptions / SignedRequest`；`Sign / Presign / CanonicalRequest / StringToSign / SigningKey / HmacSha256 / FormatAmzDate / FormatDate`。
+  - HMAC-SHA256 用既有 `hash::Digest(kSha256)` 组合，中间量全程二进制；`hash::Available(kSha256)==false` 时 `Sign/Presign/CanonicalRequest/StringToSign/SigningKey/HmacSha256` 返回 `UV_ENOTSUP`。
+  - CanonicalURI 按段 `PercentEncode` 再用 `/` 拼回（`+`→`%2B`、`~` 保留）；`normalize_path=false` 保留 `//`、`.`、`..`，`true` 时消解并合并空段；CanonicalQuery 先解 `%XX`（不把 `+` 当空格）再编码一次、按编码后 key/value 排序；CanonicalHeaders 签 `host` + 全部现存 `x-amz-*` + `content-type/content-md5` + `SignOptions::extra_signed_headers` 显式指定项（小写、去首尾空白、折叠内部空白、多值逗号连接）。
+  - `Sign` 写入 `Authorization / x-amz-date`，有 `session_token` 时写 `x-amz-security-token` 并参与签名；`service=="s3"` 时注入并签名 `x-amz-content-sha256`（非 S3 服务不注入，便于复用 AWS 通用测试向量）。`kAuto` 在 https 用 `UNSIGNED-PAYLOAD`、http 用真实 SHA256；http + `kUnsigned` 返回 `UV_EINVAL`；`kPrecomputed` 校验 64 位 hex。
+  - `Presign` 把 `X-Amz-Algorithm/Credential/Date/Expires/SignedHeaders`（及可选 `Security-Token`）按 SigV4 排序编码后放查询串，payload 固定 `UNSIGNED-PAYLOAD`，`expires` 限定 1..604800 秒，返回不含 fragment 的完整 URL。
+  - 时间格式化用整型 civil-from-days（不用 `strftime`），支持闰年/世纪/1970 纪元/负时间戳。
+- 测试（`tests/unit/integrations/`，`UVPP_INTEGRATIONS=ON` 时登记到 `uvpp_tests`）：
+  - `test_pb.cc` 6 条：varint 边界、负 `Int32` 10 字节 / `Sint*` zigzag、String/Bytes/Message 长度自洽、packed 与裸拼接一致且空 repeated 不写标签、double/float 小端、`WriteRequest` golden 十六进制逐字节（注释给出 `protoc --encode` 复现命令与 proto 片段）。
+  - `test_snappy.cc` 5 条：空输入 `\x00`、60/61 字节切片布局、1/60/61/100KB 随机 round-trip、截断/长度不符/尾随垃圾 `UV_EINVAL`、重叠 copy 与越界 offset 拒绝。
+  - `test_json_scan.cc` 6 条：对象/数字形态 `hits.total`、`0.Address`/`2.Port`/数组计数、字符串内伪键与转义不误命中、深度 64 可定位 / 65 返回 `nullopt`、非法 JSON 不崩、`\u4e2d` → UTF-8 三字节 / 控制字符 / 代理对原样保留。
+  - `test_sigv4.cc` 11 条：RFC 4231 HMAC 向量、AWS 官方 4 条向量（`get-vanilla / get-vanilla-query-order-key-case / post-vanilla / get-header-value-trim`）CanonicalRequest 与 Authorization 逐字节一致、S3 路径两模式、`+`/空格/中文/`~` 编码、UNSIGNED-PAYLOAD 仅 https 与 `kPrecomputed` 校验、session token 参与签名、Presign 签名可被 `CanonicalRequest` 复算且与 header 签名不同、闰年/世纪/纪元/负数时间格式化。
+- 实测：见 `docs/PLAN-INTEGRATIONS.md` §8（ON/OFF 双构型全量单测、ASan+UBSan 28 条、层检查、OFF 零符号与零额外链接、`UVPP_HTTP=OFF && UVPP_INTEGRATIONS=ON` configure 拦截）。
+- 未开始 / 待环境：X4（S3/ES/Consul 客户端，环回假服务器 + 真服务门控）、X5（Prometheus remote-write）、X6（客户端指标 / CI 作业 / 真 MinIO 等环境门控）；本批未接任何真实外部服务。
 ## 5.15.5 — 2026-12-27
 
 ### 去掉 `SSL_MODE_RELEASE_BUFFERS`
@@ -130,7 +163,6 @@ WSS 250k vs uWS 262k+（95 %）。4 KiB 与 permessage-deflate 场景 `errors=0`
 
 分片消息的语义不变：多帧仍累积进同一个 `message.payload`，只是不再经过中转串。
 
->>>>>>> f156b02 (perf(ws): read payloads straight into the message, header on the stack (v5.14.6))
 ## 5.15.0
 
 ### pcdn::resource：P6 安全加固 / 指标与脱敏日志 / 灰度回滚 / 鲁棒性 fuzz（`docs/PLAN-PCDN.md` P6）
