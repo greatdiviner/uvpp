@@ -1,3 +1,18 @@
+## 5.15.1 — 2026-12-27
+
+### 每消息第二次分配消失；帧头改成栈数组
+
+`ReadPayload` 改为追加语义，直接读进 `message.payload`。原来的形状是先读进一个局部
+`std::string`、再 `message.payload += payload`——单帧消息因此多付一次 malloc 和一次
+整串拷贝。bench 自带分配归因的口径：**每消息分配从 2.000 次降到 1.005 次**，剩下的
+一次就是 `message.payload` 自己的 64 字节分配（超过 SSO 的 15 字节）。
+
+`WriteFrame` 的帧头从 `std::string`（`reserve(14)` 加三次 `push_back`）改为栈上
+`char header[14]`，热路径上每消息省一个构造函数和一个析构函数。
+
+分片消息的语义不变：多帧仍累积进同一个 `message.payload`，只是不再经过中转串。
+
+>>>>>>> f156b02 (perf(ws): read payloads straight into the message, header on the stack (v5.14.6))
 ## 5.15.0
 
 ### pcdn::resource：P6 安全加固 / 指标与脱敏日志 / 灰度回滚 / 鲁棒性 fuzz（`docs/PLAN-PCDN.md` P6）

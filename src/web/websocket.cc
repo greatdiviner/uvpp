@@ -857,15 +857,17 @@ struct Connection::Impl {
   /// incremental decoder as soon as it arrives from the transport, so an
   /// invalid sequence in the middle of a still-arriving frame fails the
   /// connection without waiting for the frame (or message) to finish.
+  /// Appends one frame's payload to `out`. Fragmented messages therefore
+  /// accumulate in the message itself, so a single-frame message costs exactly
+  /// one allocation and one copy: the previous shape read into a local string
+  /// and then did `message.payload += local`, a second malloc and a second copy
+  /// per message for nothing (bench allocated 2.0x per message because of it).
   Task<Result<void>> ReadPayload(const FrameHeader& header, std::string* out, CancelToken token,
                                  Utf8Stream* utf8 = nullptr) {
     const std::size_t size = static_cast<std::size_t>(header.length);
-    out->clear();
     if (size == 0) co_return Result<void>();
-    // One reserve, then one copy per arriving chunk straight into the message:
-    // the old path allocated a `piece` per chunk and appended it, which meant a
-    // malloc and two copies per chunk on top of the unmask loop.
-    out->reserve(size);
+    const std::size_t base = out->size();
+    out->reserve(base + size);
     std::size_t offset = 0;
     while (offset < size) {
       if (buffer.size() == read_pos) {
@@ -876,7 +878,7 @@ struct Connection::Impl {
       const std::size_t take = std::min(buffer.size() - read_pos, size - offset);
       out->append(buffer.data() + read_pos, take);
       read_pos += take;
-      char* const dst = out->data() + offset;
+      char* const dst = out->data() + base + offset;
       if (header.masked) UnmaskInPlace(dst, take, header.mask, offset);
       if (utf8 != nullptr && !utf8->Feed(std::string_view(dst, take))) co_return Error(UV_EPROTO);
       offset += take;
@@ -892,32 +894,40 @@ struct Connection::Impl {
                                 bool rsv1 = false, bool fin = true) {
     if (close_sent && opcode != Opcode::kClose) co_return Error(UV_EPIPE);
 
-    std::string header;
-    header.reserve(14);
-    header.push_back(static_cast<char>((fin ? 0x80 : 0x00) | (rsv1 ? 0x40 : 0x00) |
-                                       static_cast<std::uint8_t>(opcode)));
+    // 14 bytes on the stack instead of a std::string: the header never leaves
+    // this frame, and a string here meant a constructor and a destructor per
+    // message on the hottest path in the library.
+    char header[14];
+    std::size_t header_len = 0;
+    header[header_len++] = static_cast<char>((fin ? 0x80 : 0x00) | (rsv1 ? 0x40 : 0x00) |
+                                             static_cast<std::uint8_t>(opcode));
     const bool mask = is_client;
     const unsigned char mask_bit = mask ? 0x80 : 0x00;
     if (payload.size() < 126) {
-      header.push_back(static_cast<char>(mask_bit | static_cast<unsigned char>(payload.size())));
+      header[header_len++] = static_cast<char>(mask_bit | static_cast<unsigned char>(payload.size()));
     } else if (payload.size() <= 0xffff) {
-      header.push_back(static_cast<char>(mask_bit | 126));
-      AppendBE16(&header, payload.size());
+      header[header_len++] = static_cast<char>(mask_bit | 126);
+      header[header_len++] = static_cast<char>((payload.size() >> 8) & 0xff);
+      header[header_len++] = static_cast<char>(payload.size() & 0xff);
     } else {
-      header.push_back(static_cast<char>(mask_bit | 127));
-      AppendBE64(&header, payload.size());
+      header[header_len++] = static_cast<char>(mask_bit | 127);
+      for (int shift = 56; shift >= 0; shift -= 8) {
+        header[header_len++] = static_cast<char>((payload.size() >> shift) & 0xff);
+      }
     }
 
     std::string masked;
     if (mask) {
       unsigned char key[4];
       FillRandom(key, 4);
-      header.append(reinterpret_cast<const char*>(key), 4);
+      std::memcpy(header + header_len, key, 4);
+      header_len += 4;
       masked.assign(payload);
       UnmaskInPlace(masked.data(), masked.size(), key, 0);
     }
 
-    const std::string_view parts[2] = {header, mask ? std::string_view(masked) : payload};
+    const std::string_view parts[2] = {std::string_view(header, header_len),
+                                       mask ? std::string_view(masked) : payload};
     // One synchronous append when the transport has a batch buffer: the whole
     // frame then costs zero coroutine frames. Falls through to the suspending
     // path for a large payload, a full batch, or a transport without one.
@@ -1156,8 +1166,8 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
 
     const bool check_utf8 =
         impl_->options.validate_utf8 && !compressed && message.opcode == Opcode::kText;
-    std::string payload;
-    auto read = co_await impl_->ReadPayload(hdr, &payload, read_token, check_utf8 ? &utf8 : nullptr);
+    auto read = co_await impl_->ReadPayload(hdr, &message.payload, read_token,
+                                           check_utf8 ? &utf8 : nullptr);
     if (!read) {
       // UV_EPROTO from ReadPayload is the incremental UTF-8 decoder saying the
       // bytes already received cannot be valid: fail fast with 1007.
@@ -1166,7 +1176,6 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
       }
       co_return Error(read.error());
     }
-    message.payload += payload;
 
     if (!hdr.fin) continue;
 
