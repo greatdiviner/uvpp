@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -160,6 +161,46 @@ std::string AcceptKey(std::string_view client_key);
 /// True when `key` is a base64 encoding of exactly 16 bytes.
 bool ValidateClientKey(std::string_view key);
 
+class UVPP_API Connection;
+
+/// What `Connection::ReadMessageView()` hands back: an **awaitable**, not a
+/// coroutine. When the next message already sits complete in the read buffer,
+/// `await_ready()` answers true, so the caller's coroutine neither allocates a
+/// frame nor suspends -- the whole read is a few dozen instructions in the
+/// caller's own frame. Only a read that actually has to wait spawns the
+/// coroutine.
+///
+/// This is the split the library needs to stay coroutine-shaped outside while
+/// paying nothing inside: same `co_await conn->ReadMessageView()` at the call
+/// site, no per-message frame.
+struct ReadViewOp {
+  Connection* self = nullptr;
+  CancelToken token{};
+  std::optional<Result<BorrowedMessage>> ready_result{};
+  Task<Result<BorrowedMessage>> slow{};
+  bool fast = false;
+
+  bool await_ready();
+  std::coroutine_handle<> await_suspend(std::coroutine_handle<> awaiting);
+  Result<BorrowedMessage> await_resume();
+};
+
+/// Same idea for writing: `await_ready()` succeeds when the frame fits the
+/// transport's batch buffer, so an echo costs no coroutine frame at all.
+struct WriteOp {
+  Connection* self = nullptr;
+  Opcode opcode = Opcode::kText;
+  std::string_view payload{};
+  CancelToken token{};
+  std::optional<Result<void>> ready_result{};
+  Task<Result<void>> slow{};
+  bool fast = false;
+
+  bool await_ready();
+  std::coroutine_handle<> await_suspend(std::coroutine_handle<> awaiting);
+  Result<void> await_resume();
+};
+
 class UVPP_API Connection {
  public:
   Connection(const Connection&) = delete;
@@ -197,18 +238,20 @@ class UVPP_API Connection {
   /// a clean close arrives as a message with `Opcode::kClose`.
   Task<Result<Message>> ReadMessage(CancelToken token = {});
 
-  /// Same as `ReadMessage` but borrows the payload instead of copying it.
-  ///
-  /// A single unfragmented, uncompressed frame that already lies whole in the
-  /// read buffer is unmasked in place and handed out as a `string_view`, so the
-  /// echo path allocates nothing. Everything else (compressed, fragmented, or
-  /// split across reads) falls back to the owned path and the view points at the
-  /// connection's own scratch string.
-  Task<Result<BorrowedMessage>> ReadMessageView(CancelToken token = {});
+  /// Same as `ReadMessage` but borrows the payload instead of copying it, and
+  /// returns an awaitable rather than a coroutine: when the frame is already in
+  /// the buffer the call costs no coroutine frame at all (see `ReadViewOp`).
+  /// Everything else (compressed, fragmented, or split across reads) falls back
+  /// to the owned path and the view points at the connection's scratch string.
+  ReadViewOp ReadMessageView(CancelToken token = {});
 
   /// Sends one text or binary message as a single unfragmented frame.
   Task<Result<void>> WriteMessage(Opcode opcode, std::string_view payload,
                                   CancelToken token = {});
+
+  /// `WriteMessage` as an awaitable: one frame that fits the batch buffer is
+  /// appended synchronously and the caller never suspends (see `WriteOp`).
+  WriteOp WriteMessageFast(Opcode opcode, std::string_view payload, CancelToken token = {});
   Task<Result<void>> Ping(std::string_view payload = {}, CancelToken token = {});
   Task<Result<void>> Pong(std::string_view payload = {}, CancelToken token = {});
 
@@ -217,6 +260,9 @@ class UVPP_API Connection {
                                 CancelToken token = {});
 
  private:
+  friend struct ReadViewOp;
+  friend struct WriteOp;
+  Task<Result<BorrowedMessage>> ReadMessageViewSlow(CancelToken token);
   Connection();
   struct Impl;
 

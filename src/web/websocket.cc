@@ -717,6 +717,69 @@ struct Connection::Impl {
     co_return Result<void>();
   }
 
+  /// Synchronous fast path for `ReadMessageView`: one whole frame taken out of
+  /// the buffer as a view, no allocation, no coroutine. False leaves the buffer
+  /// untouched for the slow path to handle.
+  bool TryTakeBorrowed(Result<BorrowedMessage>* out) {
+    if (closed) return false;
+    if (options.max_messages > 0 && messages_delivered >= options.max_messages) return false;
+    Opcode opcode = Opcode::kText;
+    std::size_t offset = 0;
+    std::size_t size = 0;
+    if (!PeekFastFrame(&opcode, &offset, &size)) return false;
+    char* const dst = buffer.data() + offset;
+    unsigned char key[4] = {0, 0, 0, 0};
+    if (!is_client) {
+      std::memcpy(key, buffer.data() + offset - 4, 4);
+      UnmaskInPlace(dst, size, key, 0);
+    }
+    if (options.validate_utf8 && opcode == Opcode::kText &&
+        !ValidUtf8(std::string_view(dst, size))) {
+      // XOR is its own inverse, so unmasking twice restores the wire bytes and
+      // the slow path can fail it properly (a close frame needs a suspension).
+      if (!is_client) UnmaskInPlace(dst, size, key, 0);
+      return false;
+    }
+    read_pos = offset + size;
+    ++messages_delivered;
+    *out = BorrowedMessage{opcode, std::string_view(dst, size), true};
+    return true;
+  }
+
+  /// Synchronous fast path for `WriteMessageFast`: one unfragmented frame that
+  /// fits the transport's batch buffer. Split into two segments in the batch
+  /// buffer exactly like the coroutine path, just without the frame.
+  bool TryWriteFast(Opcode opcode, std::string_view payload, Result<void>* out) {
+    if (IsControl(opcode)) return false;
+    if (close_sent) return false;
+    if (payload.size() > options.max_message_bytes) return false;
+    if (deflate && payload.size() >= deflate_min_bytes) return false;  // needs the encoder
+    if (opcode == Opcode::kText && options.validate_utf8 && !ValidUtf8(payload)) {
+      *out = Error(UV_EINVAL);
+      return true;
+    }
+    if (is_client) return false;  // client frames are masked: keep that on the slow path
+    char header[14];
+    std::size_t header_len = 0;
+    header[header_len++] = static_cast<char>(0x80 | static_cast<std::uint8_t>(opcode));
+    if (payload.size() < 126) {
+      header[header_len++] = static_cast<char>(static_cast<unsigned char>(payload.size()));
+    } else if (payload.size() <= 0xffff) {
+      header[header_len++] = static_cast<char>(126);
+      header[header_len++] = static_cast<char>((payload.size() >> 8) & 0xff);
+      header[header_len++] = static_cast<char>(payload.size() & 0xff);
+    } else {
+      header[header_len++] = static_cast<char>(127);
+      for (int shift = 56; shift >= 0; shift -= 8) {
+        header[header_len++] = static_cast<char>((payload.size() >> shift) & 0xff);
+      }
+    }
+    const std::string_view parts[2] = {std::string_view(header, header_len), payload};
+    if (stream->TryAppendParts(std::span<const std::string_view>(parts, 2)) < 0) return false;
+    *out = Result<void>{};
+    return true;
+  }
+
   /// True when the very next frame is already complete inside `buffer` and can
   /// be handed out without copying: unfragmented, uncompressed, a data frame,
   /// and its whole payload present. Reports where the payload starts and how
@@ -1248,7 +1311,49 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
   }
 }
 
-Task<Result<BorrowedMessage>> Connection::ReadMessageView(CancelToken token) {
+bool ReadViewOp::await_ready() {
+  Result<BorrowedMessage> taken{Error(UV_EAGAIN)};
+  fast = self->impl_->TryTakeBorrowed(&taken);
+  if (fast) ready_result = std::move(taken);
+  return fast;
+}
+
+std::coroutine_handle<> ReadViewOp::await_suspend(std::coroutine_handle<> awaiting) {
+  slow = self->ReadMessageViewSlow(token);
+  return slow.await_suspend(awaiting);  // symmetric transfer into the slow path
+}
+
+Result<BorrowedMessage> ReadViewOp::await_resume() {
+  if (fast) return std::move(*ready_result);
+  return slow.await_resume();
+}
+
+bool WriteOp::await_ready() {
+  Result<void> taken{Error(UV_EAGAIN)};
+  fast = self->impl_->TryWriteFast(opcode, payload, &taken);
+  if (fast) ready_result = std::move(taken);
+  return fast;
+}
+
+std::coroutine_handle<> WriteOp::await_suspend(std::coroutine_handle<> awaiting) {
+  slow = self->WriteMessage(opcode, payload, token);
+  return slow.await_suspend(awaiting);
+}
+
+Result<void> WriteOp::await_resume() {
+  if (fast) return std::move(*ready_result);
+  return slow.await_resume();
+}
+
+ReadViewOp Connection::ReadMessageView(CancelToken token) {
+  return ReadViewOp{this, std::move(token), {}, {}, false};
+}
+
+WriteOp Connection::WriteMessageFast(Opcode opcode, std::string_view payload, CancelToken token) {
+  return WriteOp{this, opcode, payload, std::move(token), {}, {}, false};
+}
+
+Task<Result<BorrowedMessage>> Connection::ReadMessageViewSlow(CancelToken token) {
   if (impl_->closed) co_return Error(UV_EOF);
   if (impl_->options.max_messages > 0 &&
       impl_->messages_delivered >= impl_->options.max_messages) {

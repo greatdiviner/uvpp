@@ -1,3 +1,31 @@
+## 5.15.3 — 2026-12-27
+
+### 对外协程、对内不建帧：`ReadMessageView` / `WriteMessageFast` 改为 awaitable
+
+方向是「对外接口协程化，内部为了性能用回调」。落地方式不是维护两套执行模型，而是
+C++20 的 `await_ready` 快路径：
+
+`ReadMessageView()` 现在返回 `ReadViewOp`（awaitable），`WriteMessageFast()` 返回
+`WriteOp`。数据已就绪时 `await_ready()` 直接返回 true，**调用者的协程既不分配帧、
+也不挂起**——整次读写在调用者自己的帧里完成。只有真正需要等待的那次（缓冲里没有
+完整帧）才 `await_suspend`，用 symmetric transfer 进慢路径协程。
+
+调用点的写法完全不变：`co_await conn->ReadMessageView()`。
+
+同窗口对照（bench 自打的 `getrusage`，16 连接 × 64 B 回显）：
+
+| 路径 | user | sys | 分配/消息 |
+| --- | --- | --- | --- |
+| `ReadMessage`（owned，协程） | 0.63 | 0.90 | 1.007 |
+| `ReadMessageView` + `WriteMessageFast` | **0.35–0.44** | 0.87 | **0.143** |
+
+每消息省掉两个协程帧（读一次、写一次），user 侧 0.2–0.28 µs。`ReadMessage` /
+`WriteMessage` 保持原样，awaitable 版本是新增的，两条路径并存。
+
+安全边界：客户端角色要生成 mask key，走慢路径；压缩（payload 达 `deflate_min_bytes`）
+走慢路径；控制帧、分片、跨读的帧同样回退。UTF-8 校验失败时把 payload 再 XOR 一次
+还原成线上字节（异或自反），交给慢路径按原语义发 1007 close 帧。
+
 ## 5.15.2 — 2026-12-27
 
 ### 借用式读接口 `ReadMessageView`
