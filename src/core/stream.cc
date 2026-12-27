@@ -5,13 +5,16 @@
 #include <uvpp/core/detail/stream_state.h>
 
 #include <climits>
+#include <cerrno>
 #include <cstdint>
+#include <unistd.h>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
 
 #include <uvpp/core/detail/handle_core.h>
+#include <uvpp/core/stream.h>
 
 namespace uvpp {
 namespace detail {
@@ -537,4 +540,26 @@ int StreamSetKernelBuffer(uv_handle_t* node, bool send, std::size_t bytes) {
 }
 
 }  // namespace detail
+
+Task<Result<std::size_t>> Stream::SendFile(int in_fd, std::int64_t offset,
+                                           std::size_t length, CancelToken token) {
+  if (in_fd < 0) co_return Error(UV_EBADF);
+  std::size_t total = 0;
+  char buffer[64 * 1024];
+  while (total < length) {
+    const std::size_t want = std::min(sizeof(buffer), length - total);
+    const ssize_t got = ::pread(in_fd, buffer, want,
+                                static_cast<off_t>(offset + static_cast<std::int64_t>(total)));
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      co_return Error(UV_EIO);
+    }
+    if (got == 0) break;  // the file ended before `length` bytes
+    auto wrote = co_await Write(std::string_view(buffer, static_cast<std::size_t>(got)), token);
+    if (!wrote) co_return Error(wrote.error());
+    total += static_cast<std::size_t>(got);
+  }
+  co_return total;
+}
+
 }  // namespace uvpp

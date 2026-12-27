@@ -256,6 +256,14 @@ class UVPP_API Connection {
   Task<Result<void>> WriteResponse(const Response& response, std::string_view body,
                                    const ResponseExtras& extras, CancelToken token = {});
 
+  /// Head plus a body that comes straight out of a file descriptor. Uses the
+  /// transport's zero-copy path where it has one (`sendfile(2)` on a TcpStream)
+  /// and falls back to read+write elsewhere (TLS, pipes). `length` must match the
+  /// `Content-Length` the head advertises - the head is not rewritten here.
+  Task<Result<void>> WriteResponseFile(const Response& response, int in_fd,
+                                       std::int64_t offset, std::size_t length,
+                                       const ResponseExtras& extras, CancelToken token = {});
+
   /// `HTTP/1.1 100 Continue\r\n\r\n`, for a server that inspects the head first.
   Task<Result<void>> WriteContinue(CancelToken token = {});
 

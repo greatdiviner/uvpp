@@ -1,3 +1,15 @@
+## 5.9.1
+
+### 静态资源：`RespondFile` 按响应大小选路，sendfile 只在大 body 上启用
+
+- 新增 `Stream::SendFile`（虚函数）：基类用 `pread` + `Write` 兜底（TLS、管道、没有零拷贝路径的平台），`TcpStream` 覆写成内核 `sendfile(2)`。同时新增 `Stream::NativeFd()`，让调用方拿得到底层 fd——`TCP_CORK`、`SO_ZEROCOPY` 这类选项只能从 fd 上设。
+- 新增 `Connection::WriteResponseFile` 与 `RequestContext::RespondFile`：头走 `Respond` 同一套 `PlanResponseHead` / `SerializeResponseHeadInto`，body 走 `Stream::SendFile`。`length` 必须与头里声明的 `Content-Length` 一致，不一致直接 `UV_EINVAL`，不改写调用方的头。
+- **16 KB 以下读进内存合并发。** 实测交叉点在 16 KB 与 32 KB 之间：HTTP 1 KB 响应 sendfile 只有内存路径的 80%（head 与 body 成了两次 syscall），8 KB 82%、16 KB 87%，32 KB 才反超到 103%、64 KB 107%。所以阈值 `kSendFileMinBytes = 16 KB`，以下 `pread` 进缓冲后走一次 `writev`。
+- bench 新增 `--mode server-file`（HTTP 返回文件）与 `--send-mode vectored|sendmsg|zerocopy`。
+- **`MSG_ZEROCOPY` 实测无收益，未集成。** 同形状 64 KB / 256 KB / 1 MB：vectored 11.1 / 22.7 / 17.0 GB/s，sendmsg 11.6 / 21.9 / 20.0，zerocopy 9.7 / 19.7 / 11.5。ZC 的服务端 util 确实从 56–61% 降到 24–37%（拷贝不再由内核做），但吞吐反降 10–20%——完成通知（error queue drain）加页 pinning 超过了省下的那次拷贝。`sendmsg` 与 `vectored` 在噪声内持平，说明 libuv 的 `uv_try_write` 包装可以忽略。
+- **HTTP 层 256 KB 以上的对比目前不可信**：bench 的 HTTP client 在大响应上自己成了瓶颈（`cpu/request` 775 µs、每请求 113 次缺页），此时测的是客户端。`curl` 验证过 1 MB 响应字节精确、keep-alive 复用正常，服务端侧无问题。
+- 测试 1021 项 / 35 失败（仍全在 PCDN 资源面）。
+
 ## 5.9.0
 
 ### HTTP 每请求成本再降 10.7%，吞吐到 nginx 的 110.6%

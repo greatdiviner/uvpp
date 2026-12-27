@@ -1214,6 +1214,35 @@ Task<Result<void>> Connection::WriteResponse(const Response& response, std::stri
   co_return co_await EndBody(token);
 }
 
+Task<Result<void>> Connection::WriteResponseFile(const Response& response, int in_fd,
+                                                std::int64_t offset, std::size_t length,
+                                                const ResponseExtras& extras,
+                                                CancelToken token) {
+  ResponseHeadPlan plan;
+  UVPP_TRY_VOID(PlanResponseHead(response, length, &extras, &plan));
+  std::string& bytes = impl_->head_buf;
+  SerializeResponseHeadInto(response, plan, bytes);
+
+  UVPP_TRY_VOID(co_await impl_->stream->Write(bytes, token));
+  ++impl_->responses_written;
+  if (impl_->observer) impl_->observer(impl_->last_status);
+
+  if (length != 0) {
+    auto sent = co_await impl_->stream->SendFile(in_fd, offset, length, token);
+    if (!sent) co_return Error(sent.error());
+    impl_->written += *sent;
+    impl_->body_bytes_written += *sent;
+  }
+
+  // The kLength terminator, inlined: the plan promised `length` bytes and the
+  // transport either moved them or reported why it could not.
+  if (impl_->write != Impl::Write::kLength || impl_->written != impl_->write_remaining) {
+    co_return Error(UV_EPROTO);
+  }
+  impl_->write = Impl::Write::kNone;
+  co_return Result<void>();
+}
+
 Task<Result<void>> Connection::WriteContinue(CancelToken token) {
   auto written = co_await impl_->stream->Write(
       std::string_view("HTTP/1.1 100 Continue\r\n\r\n", 25), std::move(token));

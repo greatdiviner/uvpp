@@ -79,6 +79,19 @@ class UVPP_API Stream {
   Stream& operator=(const Stream&) = delete;
 
   virtual Loop* loop() const noexcept = 0;
+  /// The underlying file descriptor, or -1 when the transport has none yet (a
+  /// handle that is not open, or one that is not a socket/pipe). Exposed so a
+  /// caller can use a socket option or a syscall the generic `Write`/`WriteV`
+  /// surface does not cover -- `MSG_ZEROCOPY`, `TCP_CORK`, `SO_ZEROCOPY`.
+  virtual int NativeFd() const noexcept { return -1; }
+
+  /// Sends |length| bytes of |in_fd| starting at |offset|. The base
+  /// implementation reads and writes (correct for TLS, pipes, and any platform
+  /// without a zero-copy path); `TcpStream` overrides it with `sendfile(2)`.
+  /// Either way the caller sees the same thing: bytes out of the socket, or an
+  /// error.
+  virtual Task<Result<std::size_t>> SendFile(int in_fd, std::int64_t offset,
+                                             std::size_t length, CancelToken token = {});
   /// True while the underlying handle is open (false once a close completed).
   virtual bool IsOpen() const noexcept = 0;
   /// Human-readable addresses for logs: "127.0.0.1:52731", a pipe name, ...
@@ -281,6 +294,7 @@ class UVPP_API TcpStream final : public Stream {
 
   Loop* loop() const noexcept override;
   bool IsOpen() const noexcept override;
+  int NativeFd() const noexcept override;
   std::string LocalName() const override;
   std::string PeerName() const override;
   Endpoint local_endpoint() const override;
@@ -302,7 +316,7 @@ class UVPP_API TcpStream final : public Stream {
   /// copy it saves at every size we measured (1 KB: 82k vs 136k QPS; 64 KB:
   /// 5.2 vs 19.4 GB/s). Returns UV_ENOSYS where the platform has no equivalent.
   Task<Result<std::size_t>> SendFile(int in_fd, std::int64_t offset, std::size_t length,
-                                     CancelToken token = {});
+                                     CancelToken token = {}) override;
   std::size_t WriteQueueSize() const noexcept override;
   Task<Result<void>> Drain(std::size_t low = 0, CancelToken token = {}) override;
   void SetWritePool(std::shared_ptr<ByteBufferPool> pool) override;

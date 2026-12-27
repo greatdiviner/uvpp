@@ -35,6 +35,11 @@
 #include <fcntl.h>
 #include <memory>
 #include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <sys/stat.h>
+#include <netinet/in.h>
+#include <errno.h>
 #include <sys/time.h>
 #include <signal.h>
 #include <ucontext.h>
@@ -160,6 +165,7 @@ struct Options {
   // of a file server, and sending the reply size as the request is what deadlocked
   // the first sendfile measurement (both sides blocking on the other's buffer).
   std::size_t request_size = 0;
+  std::string send_mode;  // --send-mode vectored|sendmsg|zerocopy (echo-buffer only)
   int assert_alloc_per_request = -1;
   long tasks = 200000;  // --mode task-cost
   bool latency = true;  // --no-latency: do not read the clock per request
@@ -317,6 +323,8 @@ Options ParseOptions(int argc, char** argv) {
       options.requests = std::atoi(std::string(next()).c_str());
     } else if (arg == "--request-size") {
       options.request_size = static_cast<std::size_t>(std::atoll(std::string(next()).c_str()));
+    } else if (arg == "--send-mode") {
+      options.send_mode = std::string(next());
     } else if (arg == "--file") {
       options.file = next();
     } else if (arg == "--body") {
@@ -358,6 +366,48 @@ std::shared_ptr<uvpp::http::Server> StartServer(Loop* loop, int port) {
     co_return;
   });
   return server;
+}
+
+std::shared_ptr<uvpp::http::Server> StartFileServer(Loop* loop, int port, int fd,
+                                                  std::size_t length) {
+  auto listened =
+      uvpp::http::Server::Listen(loop, Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port)));
+  if (!listened) {
+    std::fprintf(stderr, "listen: %s\n", uvpp::StrError(listened.error()).c_str());
+    return nullptr;
+  }
+  auto server = *listened;
+  server->OnGet("/", [fd, length](uvpp::http::RequestContext& ctx) -> Task<void> {
+    (void)co_await ctx.RespondFile(200, fd, 0, length, "text/plain");
+  });
+  return server;
+}
+
+Task<void> ServerFileMain(Loop* loop, int port, std::string path) {
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    std::fprintf(stderr, "open %s: %s\n", path.c_str(), std::strerror(errno));
+    loop->Stop();
+    co_return;
+  }
+  struct stat info {};
+  if (fstat(fd, &info) != 0 || info.st_size <= 0) {
+    std::fprintf(stderr, "fstat %s failed\n", path.c_str());
+    ::close(fd);
+    loop->Stop();
+    co_return;
+  }
+  const auto length = static_cast<std::size_t>(info.st_size);
+  auto server = StartFileServer(loop, port, fd, length);
+  if (server == nullptr) {
+    ::close(fd);
+    loop->Stop();
+    co_return;
+  }
+  std::printf("mode=server-file listening on 127.0.0.1:%d file=%s len=%zu\n",
+              static_cast<int>(server->local_endpoint().port()), path.c_str(), length);
+  std::fflush(stdout);
+  co_await server->Serve();
 }
 
 Task<void> ServerMain(Loop* loop, int port) {
@@ -410,26 +460,85 @@ Task<void> EchoAcceptLoop(std::shared_ptr<uvpp::Listener> listener) {
 // The `writev` baseline for the same wire shape: reply with a fixed-size buffer
 // held in this process, so the socket has to copy it out of user memory. Same
 // request/reply sizes as echo-file, only the source of the bytes differs.
-Task<void> EchoBufferSession(std::shared_ptr<uvpp::Stream> stream, std::size_t payload_size) {
+/// How the reply leaves the process. `Vectored` is the library path
+/// (`uv_try_write`, one iovec, no copy). `Sendmsg` is the same syscall issued
+/// directly, to price libuv's wrapper. `ZeroCopy` adds MSG_ZEROCOPY, which only
+/// pays off when the buffer is big enough that the copy it skips dominates the
+/// page pinning it costs.
+enum class SendMode { Vectored, Sendmsg, ZeroCopy };
+
+Task<void> EchoBufferSession(std::shared_ptr<uvpp::Stream> stream, std::size_t payload_size,
+                            SendMode mode) {
   const std::string reply(payload_size, 'r');
+  int fd = -1;
+  if (mode != SendMode::Vectored) {
+    fd = stream->NativeFd();
+    if (fd < 0) {
+      std::fprintf(stderr, "sendmode: no native fd\n");
+      co_return;
+    }
+    if (mode == SendMode::ZeroCopy) {
+      int one = 1;
+      if (setsockopt(fd, SOL_SOCKET, SO_ZEROCOPY, &one, sizeof(one)) != 0) {
+        std::fprintf(stderr, "sendmode: SO_ZEROCOPY: %s\n", std::strerror(errno));
+        co_return;
+      }
+    }
+  }
   for (;;) {
     auto chunk = co_await stream->Read();
     if (!chunk) co_return;
-    auto wrote = co_await uvpp::WriteTo(stream.get(), reply);
-    if (!wrote) co_return;
+    if (mode == SendMode::Vectored) {
+      auto wrote = co_await uvpp::WriteTo(stream.get(), reply);
+      if (!wrote) co_return;
+      continue;
+    }
+    std::size_t offset = 0;
+    while (offset < reply.size()) {
+      iovec iov{const_cast<char*>(reply.data() + offset), reply.size() - offset};
+      msghdr msg{};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      const int flags = MSG_DONTWAIT | MSG_NOSIGNAL |
+                        (mode == SendMode::ZeroCopy ? MSG_ZEROCOPY : 0);
+      const ssize_t sent = ::sendmsg(fd, &msg, flags);
+      if (sent > 0) {
+        offset += static_cast<std::size_t>(sent);
+        if (mode == SendMode::ZeroCopy) {
+          // Drain the completion queue: an undrained queue stops accepting new
+          // zero-copy requests, which would silently turn this into a test of
+          // ENOBUFS handling instead of the send path.
+          char control[512];
+          while (::recv(fd, control, sizeof(control), MSG_ERRQUEUE | MSG_DONTWAIT) > 0) {
+          }
+        }
+        continue;
+      }
+      if (errno == EAGAIN || errno == EWOULDBLOCK || sent == 0) {
+        // Socket buffer full: hand the remainder to the library, which parks the
+        // coroutine on writability. Rare enough on loopback not to pollute the
+        // measurement, and it keeps the two sides from deadlocking.
+        auto wrote = co_await uvpp::WriteTo(
+            stream.get(), std::string_view(reply.data() + offset, reply.size() - offset));
+        if (!wrote) co_return;
+        break;
+      }
+      std::fprintf(stderr, "sendmsg: %s\n", std::strerror(errno));
+      co_return;
+    }
   }
 }
 
 Task<void> EchoBufferAcceptLoop(std::shared_ptr<uvpp::Listener> listener,
-                                std::size_t payload_size) {
+                                std::size_t payload_size, SendMode mode) {
   for (;;) {
     auto accepted = co_await listener->Accept();
     if (!accepted) co_return;
-    UVPP_GO(Loop::Current(), EchoBufferSession(*accepted, payload_size));
+    UVPP_GO(Loop::Current(), EchoBufferSession(*accepted, payload_size, mode));
   }
 }
 
-Task<void> EchoBufferServerMain(Loop* loop, int port, std::size_t payload_size) {
+Task<void> EchoBufferServerMain(Loop* loop, int port, std::size_t payload_size, SendMode mode) {
   auto listened =
       uvpp::TcpListener::Listen(Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port)));
   if (!listened) {
@@ -438,10 +547,12 @@ Task<void> EchoBufferServerMain(Loop* loop, int port, std::size_t payload_size) 
     co_return;
   }
   std::shared_ptr<uvpp::Listener> listener = *listened;
-  std::printf("mode=echo-buffer listening on %d payload=%zu\n",
-              static_cast<int>(listener->local_endpoint().port()), payload_size);
+  std::printf("mode=echo-buffer listening on %d payload=%zu send=%s\n",
+              static_cast<int>(listener->local_endpoint().port()), payload_size,
+              mode == SendMode::Vectored ? "vectored"
+                                          : (mode == SendMode::Sendmsg ? "sendmsg" : "zerocopy"));
   std::fflush(stdout);
-  co_await EchoBufferAcceptLoop(listener, payload_size);
+  co_await EchoBufferAcceptLoop(listener, payload_size, mode);
 }
 
 Task<void> EchoFileSession(std::shared_ptr<uvpp::Stream> stream, int in_fd, std::size_t length) {
@@ -925,8 +1036,17 @@ int main(int argc, char** argv) {
     return RunTaskCost(loop.get(), options);
   }
 
+  if (options.mode == "server-file") {
+    UVPP_GO(loop.get(), ServerFileMain(loop.get(), options.port, options.file));
+    loop->Run();
+    return 0;
+  }
+
   if (options.mode == "echo-buffer") {
-    UVPP_GO(loop.get(), EchoBufferServerMain(loop.get(), options.port, options.body));
+    SendMode mode = SendMode::Vectored;
+    if (options.send_mode == "sendmsg") mode = SendMode::Sendmsg;
+    else if (options.send_mode == "zerocopy") mode = SendMode::ZeroCopy;
+    UVPP_GO(loop.get(), EchoBufferServerMain(loop.get(), options.port, options.body, mode));
     loop->Run();
     return 0;
   }
@@ -943,6 +1063,6 @@ int main(int argc, char** argv) {
     return RunClient(loop.get(), options, target);
   }
 
-  std::fprintf(stderr, "--mode must be server | client | echo-server | echo-client | echo-file | echo-buffer | task-cost\n");
+  std::fprintf(stderr, "--mode must be server | server-file | client | echo-server | echo-client | echo-file | echo-buffer | task-cost\n");
   return 2;
 }

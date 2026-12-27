@@ -490,6 +490,12 @@ Task<Result<std::size_t>> TcpStream::SendFile(int in_fd, std::int64_t offset,
 
 bool TcpStream::IsOpen() const noexcept { return tcp_ && tcp_->IsOpen(); }
 
+int TcpStream::NativeFd() const noexcept {
+  int sock = -1;
+  if (tcp_ == nullptr || tcp_->NativeSocket(&sock) != 0) return -1;
+  return sock;
+}
+
 std::string TcpStream::LocalName() const { return tcp_ ? tcp_->Local().ToString() : std::string(); }
 
 std::string TcpStream::PeerName() const { return tcp_ ? tcp_->Remote().ToString() : std::string(); }

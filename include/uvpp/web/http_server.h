@@ -223,6 +223,16 @@ class UVPP_API RequestContext {
   Task<Result<void>> RespondJson(int status, std::string_view json, CancelToken token = {});
   /// Full control over the head; the body is written with `Content-Length`.
   Task<Result<void>> Respond(const Response& head, std::string_view body, CancelToken token = {});
+  /// `Respond` with the body read from `in_fd`: `[offset, offset + length)`. The
+  /// head is serialized exactly like `Respond`, then the bytes leave through
+  /// `Stream::SendFile` - `sendfile(2)` on a plain TCP stream, so page-cache
+  /// bytes reach the socket with no user-space copy. The head must not carry a
+  /// `Content-Length` other than `length`.
+  Task<Result<void>> RespondFile(const Response& head, int in_fd, std::int64_t offset,
+                                 std::size_t length, CancelToken token = {});
+  /// Convenience: a response with `content_type` and `length` as `Content-Length`.
+  Task<Result<void>> RespondFile(int status, int in_fd, std::int64_t offset, std::size_t length,
+                                 std::string_view content_type, CancelToken token = {});
   /// Writes only the head (chunked unless `Content-Length` is set); the handler
   /// then uses `connection().WriteBody()` / `EndBody()`.
   Task<Result<void>> WriteHead(int status,
