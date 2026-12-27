@@ -1,3 +1,17 @@
+## 5.9.0
+
+### HTTP 每请求成本再降 10.7%，吞吐到 nginx 的 110.6%
+
+三处改动，动的都是"每请求固定要做、但默认配置下没人读"的活。
+
+- **访问记录不再无条件拷字符串。** `AccessScope` 过去给每条请求构造 `AccessRecord` 并复制 `peer` / `method` / `target`，随后 `EmitAccess` 在默认配置（`log_requests = false`、未装 `access_log` 回调）下把这三份拷贝直接丢掉。改成持 `string_view`，只有真的装了日志 sink 才拷。`EmitAccess` 拆成 `CountAccess`（纯计数器，永远跑）与 `LogAccess`（需要字符串），新增 `AccessLogWanted()` 判定。
+- **Host 校验不再建 vector。** `GetAll("Host")` 每条请求分配一个 `vector<std::string>` 并复制值，只为回答"是不是恰好一个、格式对不对"。新增 `Headers::Count(name)`（只比较、不分配），调用点改成 `Count` + `Get`。
+- **请求目标不再切出字符串。** `SplitTarget` 的 `TargetParts` 从 `std::string` 改成 `std::string_view`（指向调用方已持有的 `request.target`），`RequestContext::path_` / `query_` 同步改成 view。`EndBody` 的 kLength 分支（长度校验 + 状态复位，没有挂起点）内联进 `WriteResponse`，省一帧。
+
+实测（同机同 client、conns=32、1 KB 响应、三轮交替取中位）：uvpp **82,977 QPS / 8,792 ns** 每请求，nginx **75,008 / 9,417 ns**。吞吐 **110.6%**，每请求 CPU **低 6.6%**。相对 v5.8.6 的 9,792 ns 累计 **−10.2%**。
+
+测试 1021 项 / 35 失败（仍全在 PCDN 资源面）。另用 `nc` 验证：两个 `Host` → 400、HTTP/1.1 无 `Host` → 400、HTTP/1.0 无 `Host` 正常放行、`/../../etc/passwd` → 400。
+
 ## 5.8.9
 
 ### HTTP 读路径：请求行与头行内联，每请求 CPU 9.79 → 9.20 µs，吞吐反超 nginx

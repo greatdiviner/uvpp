@@ -23,8 +23,10 @@ namespace http {
 namespace {
 
 struct TargetParts {
-  std::string path = "/";
-  std::string query;
+  // Views into the request target that the caller is already holding: splitting
+  // used to allocate a string (sometimes two) per request on the hot path.
+  std::string_view path = "/";
+  std::string_view query;
 };
 
 /// The request target, in the three shapes a server must accept: origin-form
@@ -65,10 +67,10 @@ TargetParts SplitTarget(std::string_view target) {
   }
   const std::size_t question = target.find('?');
   if (question != std::string_view::npos) {
-    out.path = std::string(target.substr(0, question));
-    out.query = std::string(target.substr(question + 1));
+    out.path = target.substr(0, question);
+    out.query = target.substr(question + 1);
   } else {
-    out.path = std::string(target);
+    out.path = target;
   }
   if (out.path.empty()) out.path = "/";
   return out;
@@ -117,12 +119,22 @@ Task<void> DrainInboundErrorClose(std::shared_ptr<Stream> stream) {
 /// 都会把这一条请求结算一次，所以框架自己生成的 4xx/5xx 不会漏计。
 class AccessScope {
  public:
-  AccessScope(Server* server, std::shared_ptr<Connection> connection, AccessRecord record,
+  // The three strings an AccessRecord carries (`peer`, `method`, `target`) are
+  // kept as views here and only copied when a log sink is actually installed.
+  // With `log_requests == false` and no `access_log` callback -- the defaults --
+  // the old code still copied all three for every request and then dropped them.
+  AccessScope(Server* server, std::shared_ptr<Connection> connection, std::string_view peer,
+              const Request& request, std::size_t request_index,
               std::chrono::steady_clock::time_point started)
       : server_(server),
         connection_(std::move(connection)),
-        record_(std::move(record)),
-        started_(started) {}
+        peer_(peer),
+        method_(request.method_text),
+        target_(request.target),
+        started_(started) {
+    record_.minor_version = request.minor_version;
+    record_.request_index = request_index;
+  }
 
   AccessScope(const AccessScope&) = delete;
   AccessScope& operator=(const AccessScope&) = delete;
@@ -138,7 +150,13 @@ class AccessScope {
     record_.keep_alive = connection_ != nullptr && connection_->keep_alive();
     record_.duration = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - started_);
-    server_->EmitAccess(record_);
+    // Counters never look at the strings, so they run unconditionally.
+    server_->CountAccess(record_);
+    if (!server_->AccessLogWanted()) return;
+    record_.peer = std::string(peer_);
+    record_.method = std::string(method_);
+    record_.target = std::string(target_);
+    server_->LogAccess(record_);
   }
 
   AccessRecord& record() noexcept { return record_; }
@@ -146,8 +164,11 @@ class AccessScope {
  private:
   Server* server_;
   std::shared_ptr<Connection> connection_;
-  AccessRecord record_;
+  std::string_view peer_;
+  std::string_view method_;
+  std::string_view target_;
   std::chrono::steady_clock::time_point started_;
+  AccessRecord record_;  // strings stay empty unless a sink wants them
   bool done_ = false;
 };
 
@@ -446,6 +467,15 @@ ServerStats Server::stats() const noexcept {
 }
 
 void Server::EmitAccess(const AccessRecord& record) noexcept {
+  CountAccess(record);
+  LogAccess(record);
+}
+
+bool Server::AccessLogWanted() const noexcept {
+  return static_cast<bool>(options_.access_log) || options_.log_requests;
+}
+
+void Server::CountAccess(const AccessRecord& record) noexcept {
   switch (record.status / 100) {
     case 1: ++stats_.responses_1xx; break;
     case 2: ++stats_.responses_2xx; break;
@@ -459,7 +489,9 @@ void Server::EmitAccess(const AccessRecord& record) noexcept {
   if (generated && record.status >= 500) ++stats_.generated_5xx;
   if (record.websocket) ++stats_.websocket_upgrades;
   if (record.body_bytes != 0) stats_.body_bytes += record.body_bytes;
+}
 
+void Server::LogAccess(const AccessRecord& record) noexcept {
   if (options_.access_log) options_.access_log(record);
   if (!options_.log_requests) return;
 
@@ -599,20 +631,18 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
     // One record per answered request. The scope settles it on every exit path,
     // so a framework-generated 4xx/5xx is logged and counted exactly like a
     // handler's own response (R-17).
-    AccessRecord access;
-    access.peer = peer;
-    access.method = request.method_text;
-    access.target = request.target;
-    access.minor_version = request.minor_version;
-    access.request_index = served + 1;
-    AccessScope access_scope(this, connection, std::move(access),
+    AccessScope access_scope(this, connection, peer, request, served + 1,
                              std::chrono::steady_clock::now());
-    const std::vector<std::string> hosts = request.headers.GetAll("Host");
+    // `Count` + `Get` instead of `GetAll`: the check only needs "exactly one, and
+    // it is well formed", and `GetAll` built a vector and copied the value on
+    // every request just to look at it.
+    const std::size_t host_count = request.headers.Count("Host");
+    const std::string* host = host_count != 0 ? request.headers.Get("Host") : nullptr;
     const bool bad_host =
         request.minor_version >= 1
-            ? (hosts.size() != 1 || hosts[0].empty() ||
-               hosts[0].find(',') != std::string::npos)
-            : hosts.size() > 1;
+            ? (host_count != 1 || host == nullptr || host->empty() ||
+               host->find(',') != std::string::npos)
+            : host_count > 1;
     if (bad_host) {
       Response head;
       head.status = 400;

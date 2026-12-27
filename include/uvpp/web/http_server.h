@@ -241,8 +241,10 @@ class UVPP_API RequestContext {
   const ServerOptions* options_ = nullptr;
   const Request* request_ = nullptr;
   Connection* connection_ = nullptr;
-  std::string path_;
-  std::string query_;
+  // Views into the parsed request target. `RequestContext` never outlives the
+  // request it was built for, and `path()` already returned a view.
+  std::string_view path_ = "/";
+  std::string_view query_;
   std::string body_;
   std::string peer_;
   /// Fills |out_body| and rewrites |head| when this response should be encoded.
@@ -339,6 +341,14 @@ class UVPP_API Server : public std::enable_shared_from_this<Server> {
   /// a custom front end that bypasses `HandleConnection` still reports the same
   /// way.
   void EmitAccess(const AccessRecord& record) noexcept;
+
+  /// The two halves of `EmitAccess`, exposed separately so a caller that defers
+  /// filling the record's strings can still account for the request: the
+  /// counters never read `peer` / `method` / `target`, only a log sink does.
+  void CountAccess(const AccessRecord& record) noexcept;
+  void LogAccess(const AccessRecord& record) noexcept;
+  /// True when some sink would actually look at the record's strings.
+  bool AccessLogWanted() const noexcept;
 
  private:
   Server(Loop* loop, Endpoint local, ServerOptions options,

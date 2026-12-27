@@ -123,6 +123,14 @@ void Headers::Set(std::string_view name, std::string_view value) {
 
 bool Headers::Has(std::string_view name) const { return Get(name) != nullptr; }
 
+std::size_t Headers::Count(std::string_view name) const {
+  std::size_t count = 0;
+  for (const Header& entry : entries_) {
+    if (IEquals(entry.name, name)) ++count;
+  }
+  return count;
+}
+
 const std::string* Headers::Get(std::string_view name) const {
   for (const Header& entry : entries_) {
     if (IEquals(entry.name, name)) return &entry.value;
@@ -1189,7 +1197,12 @@ Task<Result<void>> Connection::WriteResponse(const Response& response, std::stri
     impl_->body_bytes_written += body.size();
     ++impl_->responses_written;
     if (impl_->observer) impl_->observer(impl_->last_status);
-    co_return co_await EndBody(token);
+    // `EndBody`'s kLength arm inlined: it is a length check plus a state reset,
+    // and the coroutine frame it used to cost is pure overhead on the path every
+    // buffered response takes.
+    if (impl_->written != impl_->write_remaining) co_return Error(UV_EPROTO);
+    impl_->write = Impl::Write::kNone;
+    co_return Result<void>();
   }
 
   UVPP_TRY_VOID(co_await impl_->stream->Write(bytes, token));

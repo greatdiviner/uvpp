@@ -63,6 +63,10 @@ class UVPP_API Headers {
   void Add(std::string name, std::string value);
   void Set(std::string_view name, std::string_view value);  // replaces all
   bool Has(std::string_view name) const;
+  /// How many values `name` has. Compares only - unlike `GetAll`, it allocates
+  /// nothing, which matters on the per-request path (the Host check runs for
+  /// every message and only needs "exactly one?").
+  std::size_t Count(std::string_view name) const;
   /// First value for `name`, or nullptr.
   const std::string* Get(std::string_view name) const;
   std::vector<std::string> GetAll(std::string_view name) const;
