@@ -221,9 +221,9 @@ write=1002  read=1000  epoll_ctl=4  epoll_pwait=450  sendmsg=0  recvmsg=0  futex
 
 **先说结论：**
 
-- **多连接（吞吐，conns=32、1 KB）：uvpp 是 nginx 的 106.2%，每请求 CPU 低 2.2%。** 79,845 QPS / 9,199 ns 对 75,180 / 9,410 ns。
+- **多连接（吞吐，conns=32、1 KB）：uvpp 是 nginx 的 110.6%，每请求 CPU 低 6.6%。** 82,977 QPS / 8,792 ns 对 75,008 / 9,417 ns。
 - **单连接（纯延迟）：uvpp 超过 nginx。** 25,193 QPS / p50 36.7 µs / p99 67.1 µs，nginx 20,058 / 39.1 µs / 107.1 µs。
-- 这个反超是两轮改动叠出来的：先去掉 `Response` 的三次深拷贝（97.1%），再把请求行与头行的协程内联（106.2%）。
+- 这个反超是三轮改动叠出来的：先去掉 `Response` 的三次深拷贝（97.1%），再把请求行与头行的协程内联（106.2%），最后停掉默认配置下没人读的每请求拷贝（110.6%）。
 - **没有再剩"已知但没修"的差距**；继续往下走要靠小协程特化这类结构性改造，收益不再是两位数百分比。
 
 ### 旧结论里的"CPU 更低"是错的
@@ -277,11 +277,28 @@ uvpp 每请求多烧 **1.5 µs 用户态 CPU**，util 更高（75% vs 72%）吞�
 
 吞吐 **106.2%**，每请求 CPU **低 2.2%**。从 5.8.6 的 9,792 ns 降到 9,199 ns，**−6.1%**。
 
+### 再降一档：三处"没人读的拷贝"
+
+协程帧内联之后最值钱的已经不是抽象本身，而是**每条请求都做、但默认配置下结果被丢掉**的活。三处：
+
+1. **访问记录**。`AccessScope` 给每条请求构造 `AccessRecord`，复制 `peer` / `method` / `target` 三个字符串；`EmitAccess` 随后在 `log_requests == false` 且没装 `access_log` 回调时，把这三份拷贝直接丢掉。改成持 `string_view`，只在真有 sink 时装。计数（`responses_2xx` 等）不看字符串，所以拆成 `CountAccess`（永远跑）与 `LogAccess`（要字符串）。
+2. **Host 校验**。`GetAll("Host")` 每条请求分配一个 `vector<std::string>` 并复制值，只为回答"是不是恰好一个、格式对不对"。加 `Headers::Count`（只比较、不分配），调用点换成 `Count` + `Get`。
+3. **请求目标**。`SplitTarget` 把 `request.target` 切成两个新 `std::string`；`RequestContext::path_` / `query_` 也是 `std::string`。两者都改成 `string_view`——指向调用方本来就持有的 target，而 `path()` 本来就返回 view。顺带把 `EndBody` 的 kLength 分支（长度校验 + 状态复位，没有挂起点）内联进 `WriteResponse`。
+
+| | QPS | 服务端 util | 每请求 CPU |
+|---|---|---|---|
+| nginx | 75,008 | 70–72% | 9,417 ns |
+| uvpp（5.9.0） | **82,977** | 73–74% | **8,792 ns** |
+
+吞吐 **110.6%**，每请求 CPU **低 6.6%**。从 5.8.6 的 9,792 ns 累计 **−10.2%**，QPS 从 74,963 到 82,977（**+10.7%**）。
+
 **读这张表要注意两件事。** 一是 nginx 这一轮是 9,410 ns，5.8.6 那节写的是 9,266 ns——**跨时间数字不可比**，只有同一窗口内的交替 A/B 才有意义，所以两个结论要各自和它当轮的 nginx 比。二是 nginx 的响应头比 uvpp 长（带 `Date`、`Last-Modified`、`ETag`），它每请求要多格式化一次时间；这是两者的真实差异，不是测量偏差，但要引用就得一起说。
 
 ### 还没做的：小协程特化
 
-剩下的是 `ReadRequest` / `ReadHeaderBlock` / `ReadRequest` 外层 / `Respond` / `WriteResponse` / `WriteResponseHead` / `WriteBody` / `EndBody` 这些仍然各自成帧的调用。要再压只有给 `Task` 做无堆分配的小协程特化（帧内联到调用方），或者继续按同样的思路把 `EndBody` 的 `kLength` 快速路径内联进 `WriteResponse`。这属于结构性改造，收益预期是个位数百分比，不再有两位数。
+剩下仍各自成帧的是 `ReadRequest`、`ReadHeaderBlock`、`Fill`、`Respond`、`WriteResponse`、`WriteResponseHead`，每帧约 25 ns，全部收掉也就是 3–4% 的量级。要再往下只有给 `Task` 做无堆分配的小协程特化（帧内联进调用方），属于结构性改造。
+
+**到 110.6% 之后，继续压每请求 CPU 的边际收益已经明显变小**：三轮改动的收益是 +5.7%、+6.2%、+4.4% 的带宽口径，且后两轮都依赖"先把每请求固定成本数清楚"。再往下如果还要有两位数，得换方向——比如把 `writev` 的 head+body 合并成一次 `sendmsg` 配 `MSG_ZEROCOPY`，或者对静态资源走 `sendfile`（见下一节，大 body 上已经有 2 倍级优势）。
 
 **为什么 HTTP 只有 75k 而裸 echo 有 6.36M**：HTTP/1.1 每请求必须 1 次 write + 1 次 read，无法批量化；裸 echo 在 pipeline=128 时每请求只有 0.016 次 syscall。**84 倍的差距是协议给的，不是实现给的。**
 
