@@ -50,17 +50,67 @@ constexpr std::size_t kDefaultStreamReadBuffer = 16 * 1024;
 /// One reader at a time is the documented contract of ReadFrom(); a second
 /// concurrent reader would replace the callback, exactly as before.
 struct ReadSlot : Op {
-  std::string data;  // the chunk bytes; the capacity is reused between reads
+  /// Chunks already read out of the kernel, in arrival order. Every chunk libuv
+  /// hands over must be kept: the bytes live in the read buffer, which libuv
+  /// reuses on the next allocation, so a chunk that is "declined" is gone for
+  /// good. A single-slot design that refused an arriving chunk whenever one was
+  /// already pending lost every other chunk on a slow reader - and the reader
+  /// then waited forever for bytes that had already been thrown away.
+  std::vector<std::string> chunks;
+  /// `chunks[0, head)` has been taken; kept so taking the front costs no erase.
+  std::size_t head = 0;
+
+  /// Queue depth at which the read is stopped. This is the whole backpressure
+  /// mechanism: the slot stops pulling from the kernel, the kernel's receive
+  /// buffer fills, and TCP advertises a smaller window. It is also what lets the
+  /// read stay registered between `ReadFrom` calls - with a reader that keeps
+  /// up, the queue goes 0 -> 1 -> 0 and the read is never stopped, so a
+  /// keep-alive loop pays no `epoll_ctl` per request.
+  static constexpr std::size_t kDefaultDepth = 4;
+  std::size_t depth = kDefaultDepth;
+
   int status = 0;
   bool aborted = false;
 
+  /// The read callback is registered with libuv right now. See `depth`.
+  bool listening = false;
+
+  /// Raw libuv handle, so the read callback can stop reading without touching
+  /// the `Stream` wrapper: closing a handle runs
+  /// `StreamFailReadWaiters() -> callback`, which can happen after the coroutine
+  /// frame (and the wrapper it owns) is gone.
+  uv_stream_t* uv_stream = nullptr;
+
+  std::size_t queued() const noexcept { return chunks.size() - head; }
+  bool has_cached_chunk() const noexcept { return queued() != 0 || status != 0; }
+
   /// Arms the slot for the next chunk: the previous read is finished with.
+  /// Queued chunks are deliberately kept - they belong to the caller, not to
+  /// this arm.
   void Rearm(std::coroutine_handle<> awaiting) noexcept {
     completed = false;
     aborted = false;
     status = 0;
-    data.clear();  // keeps the capacity
     Arm(awaiting);
+  }
+
+  std::string TakeFront() noexcept {
+    std::string out = std::move(chunks[head]);
+    chunks[head].clear();
+    ++head;
+    if (head == chunks.size()) {
+      chunks.clear();
+      head = 0;
+    } else if (head >= 32 && head * 2 >= chunks.size()) {
+      chunks.erase(chunks.begin(), chunks.begin() + static_cast<std::ptrdiff_t>(head));
+      head = 0;
+    }
+    return out;
+  }
+
+  void ClearQueued() noexcept {
+    chunks.clear();
+    head = 0;
   }
 
   /// A read that never started (ReadStart rejected it): complete it so the

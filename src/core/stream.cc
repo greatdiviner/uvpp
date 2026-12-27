@@ -190,6 +190,9 @@ int StreamReadStart(HandleCore* core, uv_stream_t* stream,
     std::lock_guard<std::mutex> lock(core->mutex);
     state->read_callback = std::move(on_read);
   }
+  // Remembered for the callback, which may need to stop reading without being
+  // allowed to touch the Stream wrapper (see ReadSlot::uv_stream).
+  state->read_slot.uv_stream = stream;
   const int rc = uv_read_start(stream, &OnAlloc, &OnRead);
   if (rc < 0) {
     // A rejected ReadStart (closing handle, invalid state) must not leave the
@@ -211,6 +214,10 @@ void StreamReadStop(HandleCore* core, uv_stream_t* stream) {
   if (state == nullptr) {
     return;
   }
+  // The next `ReadFrom` has to register again, and the raw handle must not
+  // outlive the close that is usually the reason this runs.
+  state->read_slot.listening = false;
+  state->read_slot.uv_stream = nullptr;
   std::function<void(int, std::string_view)> dropped;
   {
     std::lock_guard<std::mutex> lock(core->mutex);
@@ -416,6 +423,8 @@ void StreamFailReadWaiters(HandleCore* core) noexcept {
     callback = std::move(state->read_callback);
     state->read_callback = nullptr;
   }
+  state->read_slot.listening = false;
+  state->read_slot.uv_stream = nullptr;
   // EOF is the honest answer: the stream is gone, and no more bytes will come.
   // The callback runs on the loop thread, exactly like a real read completion.
   if (callback) {

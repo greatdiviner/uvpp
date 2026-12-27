@@ -1,3 +1,27 @@
+## 5.10.1
+
+### 读槽改成有界队列：每请求不再有两次 `epoll_ctl`
+
+读槽原来每完成一次 `co_await` 就 `ReadStop`，下一次 `ReadFrom` 再 `ReadStart` —— **每请求两次 `epoll_ctl`**（DEL + ADD），各约 400–600 ns。nginx 用 edge-triggered 一直 armed，每请求零次。
+
+改成读在两次 `ReadFrom` 之间保持注册，`ReadSlot` 从「一块」变成**有界多块队列**（深度 4）。对着 nginx 的中位比值从约 150% 到约 160%（两组五/七轮：161%、197%，uvpp 侧方差仍大，只认中位）。
+
+**上一版为什么失败，以及这版怎么不同。** 第一版是单块槽 + 「已有一块未取就停读」，`high_watermark` 与 `drain` 两个写队列测试死锁。根因不是「规则冲突」这么抽象，是**丢块**：
+
+`data` 指向 libuv 的读缓冲区，下一次分配会复用它。所以回调一旦「拒收」，那块字节就永久消失——而 `OnRead` 已经从内核读走了，TCP 不会再送一遍。慢读者每两块丢一块，于是 `got` 永远够不到总数。
+
+这版的原则是**绝不拒收**：回调永远把块压进队列，**压完之后**才判断背压（`queued() >= depth` → `uv_read_stop`）。停读是「暂不继续拉」，不是「把已经拉到的扔掉」。内核接收缓冲区随之填满，TCP 收缩通告窗口——这才是背压。
+
+配套三处必须同步，否则是悬垂或重放：
+
+- **`abandoned()` 不能当闸门。** 它在持续 armed 下把「无人等且无数据」这个**正常空闲**判成「无人认领」。改判 `aborted` 与队列状态。
+- **取消路径清干净。** `Cancel()` 会顺手置 `completed`，所以所有出口都清 `aborted`/`status`/队列，否则同一条连接的下一次读会消费残留块并重报 ECANCELED（`cancelled_read_..._slot_rearms` 正是这个）。
+- **回调只能停裸 `uv_stream_t*`。** 关闭时 `StreamFailReadWaiters -> callback` 可能在 frame 死后触发，碰 `Stream` 包装是 UAF；`uv_stream` 在 `StreamReadStop` 和 `StreamFailReadWaiters` 里都要清空。
+
+**RSS 不受影响**：`chunks` 存的是实际到达的字节（一块一个 `std::string`），libuv 的 `OnAlloc` 仍然只在有数据时才分配，空闲连接依旧零读缓冲。
+
+测试 1021 项 / 35 失败，与基线一致（`stream.*` 全绿）。
+
 ## 5.10.0
 
 ### store::postgres：非阻塞建连状态机（PG2，`docs/PLAN-POSTGRES.md`）

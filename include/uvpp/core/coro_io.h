@@ -332,7 +332,21 @@ class StreamReadAwaiter {
   void OnLoop(Loop* loop) noexcept { loop_ = loop; }
   void OnToken(CancelToken token) noexcept { if (!token_.valid()) token_ = std::move(token); }
 
-  bool await_ready() const noexcept { return stream_ == nullptr; }
+  bool await_ready() noexcept {
+    if (stream_ == nullptr) return true;
+    // A chunk that arrived while nobody was parked - or a terminal status - is
+    // handed straight out, without suspending. This is what lets the read stay
+    // registered across calls: a keep-alive loop would otherwise pay an
+    // `epoll_ctl` DEL and ADD on every single request.
+    if constexpr (requires(Stream* s) { s->ReadSlotPtr(); }) {
+      detail::ReadSlot* slot = stream_->ReadSlotPtr();
+      if (slot != nullptr && slot->has_cached_chunk()) {
+        slot_raw_ = slot;
+        return true;
+      }
+    }
+    return false;
+  }
 
   bool await_suspend(std::coroutine_handle<> handle) {
     if (stream_ == nullptr) {
@@ -353,17 +367,31 @@ class StreamReadAwaiter {
 
   Result<std::string> await_resume() noexcept {
     if (slot_raw_ != nullptr) {
-      if (slot_raw_->aborted) {
+      detail::ReadSlot* slot = slot_raw_;
+      slot_raw_ = nullptr;
+      // Every exit path clears the slot. `Cancel()` completes the op, so
+      // `completed` is set by the time we get here; leaving it (or `aborted`)
+      // behind would make the next read on the same connection consume a stale
+      // chunk and report the previous cancellation again.
+      const bool aborted = slot->aborted;
+      slot->aborted = false;
+      slot->completed = false;
+      if (aborted) {
+        slot->ClearQueued();
+        slot->status = 0;
         return Error(UV_ECANCELED);
       }
-      // One chunk per co_await: stop before handing the bytes out, so the next
-      // ReadFrom() starts a fresh read exactly when the caller asks for one.
-      stream_->ReadStop();
-      const int status = slot_raw_->status;
-      if (status < 0) {
-        return Error(status);
+      // The read stays registered: one chunk per co_await is still the
+      // contract, but the registration is not torn down and rebuilt around it.
+      // Chunks that landed early are queued and handed out here, so nothing is
+      // ever declined (and therefore lost) while the callback waits.
+      if (slot->queued() != 0) {
+        return Result<std::string>(slot->TakeFront());
       }
-      return std::move(slot_raw_->data);
+      if (slot->status < 0) {
+        return Error(slot->status);
+      }
+      return Result<std::string>(slot->TakeFront());
     }
     if (!slot_) {
       return token_.cancelled() ? Result<std::string>(Error(UV_ECANCELED))
@@ -392,19 +420,37 @@ class StreamReadAwaiter {
     }
     slot->Rearm(handle);
     slot_raw_ = slot;
-    const int rc = stream_->ReadStart([slot](int status, std::string_view data) {
-      if (slot->abandoned()) {
-        return;  // nobody is waiting any more (cancelled, or frame destroyed)
+    if (!slot->listening) {
+      const int rc = stream_->ReadStart([slot](int status, std::string_view data) {
+        if (slot->aborted) {
+          return;  // cancelled: the hook stopped the read already
+        }
+        // Never decline a chunk: `data` points into libuv's read buffer, which
+        // the next allocation reuses, so ignoring it would destroy bytes that
+        // were already taken out of the kernel. Queue it, then apply
+        // backpressure by stopping the read once the queue is deep enough.
+        slot->status = status;
+        if (status == 0) {
+          slot->chunks.emplace_back(data.data(), data.size());
+        } else {
+          // libuv stops reading on EOF/error by itself.
+          slot->listening = false;
+        }
+        slot->Complete();
+        if (status == 0 && slot->queued() >= slot->depth) {
+          // Stopping after the chunk is queued (not before) is the difference
+          // between backpressure and data loss. When the awaiter resumes it
+          // takes the front right here, so the queue is normally back under
+          // the limit before this line runs.
+          if (slot->uv_stream != nullptr) uv_read_stop(slot->uv_stream);
+          slot->listening = false;
+        }
+      });
+      if (rc < 0) {
+        slot->Fail(rc);
+        return false;
       }
-      slot->status = status;
-      if (status == 0) {
-        slot->data.assign(data.data(), data.size());
-      }
-      slot->Complete();
-    });
-    if (rc < 0) {
-      slot->Fail(rc);
-      return false;
+      slot->listening = true;
     }
     if (token_.valid()) {
       // Same rule as the read callback: the hook resumes a coroutine, so it must be
