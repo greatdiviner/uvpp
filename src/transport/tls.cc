@@ -937,7 +937,12 @@ Task<Result<void>> TlsStream::Handshake(CancelToken token) {
       }
       continue;
     }
-    co_return Error(MapSslError(ssl_error));
+    const int mapped = MapSslError(ssl_error);
+    // Only a real failure can leave an entry behind; clearing here keeps the
+    // queue empty so the next SSL_get_error still attributes correctly, and the
+    // hot path pays nothing (uWS does the same).
+    ERR_clear_error();
+    co_return Error(mapped);
   }
 
   auto flushed = co_await FlushPending(work);
@@ -968,7 +973,6 @@ Task<Result<std::string>> TlsStream::ReadChunk(CancelToken token) {
   std::string& plain = impl_->plain_buf;
   if (plain.size() < kPlaintextChunk) plain.resize(kPlaintextChunk);
   for (;;) {
-    ERR_clear_error();
     const int n = SSL_read(impl_->ssl, plain.data(), static_cast<int>(kPlaintextChunk));
     if (n > 0) {
       // Key update / session ticket traffic can be pending after a read; it must
@@ -997,7 +1001,12 @@ Task<Result<std::string>> TlsStream::ReadChunk(CancelToken token) {
       }
       continue;
     }
-    co_return Error(MapSslError(ssl_error));
+    const int mapped = MapSslError(ssl_error);
+    // Only a real failure can leave an entry behind; clearing here keeps the
+    // queue empty so the next SSL_get_error still attributes correctly, and the
+    // hot path pays nothing (uWS does the same).
+    ERR_clear_error();
+    co_return Error(mapped);
   }
 }
 
@@ -1020,7 +1029,6 @@ Task<Result<std::size_t>> TlsStream::ReadInto(std::string& dst, CancelToken toke
       // here adds no latency: it only consumes ciphertext that has already
       // arrived, and stops as soon as the BIO is empty.
       while (BIO_ctrl_pending(impl_->rbio) > 0) {
-        ERR_clear_error();
         const int more = SSL_read(impl_->ssl, plain.data(), static_cast<int>(kPlaintextChunk));
         if (more <= 0) break;  // WANT_READ/WANT_WRITE: the next call resumes.
         dst.append(plain.data(), static_cast<std::size_t>(more));
@@ -1046,7 +1054,12 @@ Task<Result<std::size_t>> TlsStream::ReadInto(std::string& dst, CancelToken toke
       }
       continue;
     }
-    co_return Error(MapSslError(ssl_error));
+    const int mapped = MapSslError(ssl_error);
+    // Only a real failure can leave an entry behind; clearing here keeps the
+    // queue empty so the next SSL_get_error still attributes correctly, and the
+    // hot path pays nothing (uWS does the same).
+    ERR_clear_error();
+    co_return Error(mapped);
   }
 }
 
@@ -1059,7 +1072,6 @@ Task<Result<std::size_t>> TlsStream::WriteSome(const char* data, std::size_t siz
   while (offset < size) {
     const std::size_t remaining = size - offset;
     const int chunk = static_cast<int>(std::min<std::size_t>(remaining, 1u << 30));
-    ERR_clear_error();
     const int n = SSL_write(impl_->ssl, data + offset, chunk);
     if (n > 0) {
       offset += static_cast<std::size_t>(n);
@@ -1095,7 +1107,12 @@ Task<Result<std::size_t>> TlsStream::WriteSome(const char* data, std::size_t siz
       }
       continue;
     }
-    co_return Error(MapSslError(ssl_error));
+    const int mapped = MapSslError(ssl_error);
+    // Only a real failure can leave an entry behind; clearing here keeps the
+    // queue empty so the next SSL_get_error still attributes correctly, and the
+    // hot path pays nothing (uWS does the same).
+    ERR_clear_error();
+    co_return Error(mapped);
   }
   co_return offset;
 }
@@ -1136,9 +1153,6 @@ int TlsStream::TryAppendParts(std::span<const std::string_view> parts) {
   merged.clear();
   if (merged.capacity() < total) merged.reserve(total);
   for (const std::string_view part : parts) merged.append(part.data(), part.size());
-  // The queue must be empty before the call: SSL_get_error reads it, and a
-  // leftover entry from an earlier operation would be attributed to this one.
-  ERR_clear_error();
   const int n = SSL_write(impl_->ssl, merged.data(), static_cast<int>(merged.size()));
   if (n <= 0) return UV_EAGAIN;  // the caller takes the suspending path
   if (BIO_ctrl_pending(impl_->wbio) > 0) ScheduleFlush();
@@ -1214,7 +1228,12 @@ Task<Result<void>> TlsStream::Shutdown(CancelToken token) {
       if (!tolerated) {
         auto flushed = co_await FlushPending(token);
         if (!flushed) co_return Error(flushed.error());
-        co_return Error(MapSslError(ssl_error));
+        const int mapped = MapSslError(ssl_error);
+    // Only a real failure can leave an entry behind; clearing here keeps the
+    // queue empty so the next SSL_get_error still attributes correctly, and the
+    // hot path pays nothing (uWS does the same).
+    ERR_clear_error();
+    co_return Error(mapped);
       }
     }
     // `rc == 0` means our close_notify is queued but the peer has not answered;

@@ -714,6 +714,90 @@ struct Connection::Impl {
     co_return Result<void>();
   }
 
+  /// Zero-coroutine parse when the buffer already holds the whole frame header.
+  /// One transport read normally delivers a whole batch of frames, so this is
+  /// the common case; false with *err == 0 means "feed more bytes first".
+  bool TryReadFrameHeader(FrameHeader* out, int* err) {
+    const std::size_t avail = buffer.size() - read_pos;
+    if (avail < 2) return false;
+    const auto* p = reinterpret_cast<const unsigned char*>(buffer.data() + read_pos);
+    const auto b0 = p[0];
+    const auto b1 = p[1];
+    FrameHeader header;
+    header.fin = (b0 & 0x80) != 0;
+    header.rsv = static_cast<unsigned char>((b0 & 0x70) >> 4);  // validated by ReadMessage
+    header.opcode = static_cast<Opcode>(b0 & 0x0f);
+    switch (header.opcode) {
+      case Opcode::kContinuation:
+      case Opcode::kText:
+      case Opcode::kBinary:
+      case Opcode::kClose:
+      case Opcode::kPing:
+      case Opcode::kPong:
+        break;
+      default:
+        *err = UV_EPROTO;
+        return false;
+    }
+    header.masked = (b1 & 0x80) != 0;
+    if (header.masked == is_client) {  // wrong direction
+      *err = UV_EPROTO;
+      return false;
+    }
+
+    const std::uint64_t short_length = b1 & 0x7f;
+    std::size_t offset = 2;
+    if (short_length == 126) {
+      offset = 4;
+    } else if (short_length == 127) {
+      offset = 10;
+    }
+    if (header.masked) offset += 4;
+    if (avail < offset) return false;  // header spans more than one read
+
+    std::size_t used = 2;
+    if (short_length == 126) {
+      header.length = ReadBE(p + 2, 2);
+      if (header.length < 126) {  // not minimal
+        *err = UV_EPROTO;
+        return false;
+      }
+      used = 4;
+    } else if (short_length == 127) {
+      if ((p[2] & 0x80) != 0) {  // top bit must be 0
+        *err = UV_EPROTO;
+        return false;
+      }
+      header.length = ReadBE(p + 2, 8);
+      if (header.length <= 0xffff) {
+        *err = UV_EPROTO;
+        return false;
+      }
+      used = 10;
+    } else {
+      header.length = short_length;
+    }
+
+    if (IsControl(header.opcode)) {
+      if (!header.fin || header.length > 125) {
+        *err = UV_EPROTO;
+        return false;
+      }
+    }
+
+    if (header.masked) {
+      std::memcpy(header.mask, p + used, 4);
+      used += 4;
+    }
+    read_pos += used;
+    if (read_pos == buffer.size()) {
+      buffer.clear();
+      read_pos = 0;
+    }
+    *out = header;
+    return true;
+  }
+
   Task<Result<FrameHeader>> ReadFrameHeader(CancelToken token) {
     std::string raw;
     auto two = co_await ReadExact(2, &raw, token);
@@ -970,23 +1054,28 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
   Utf8Stream utf8;
 
   for (;;) {
-    auto hdr_result = co_await impl_->ReadFrameHeader(read_token);
-    if (!hdr_result) {
-      if (hdr_result.error() == UV_EPROTO) {
-        co_return co_await impl_->Fail(UV_EPROTO, 1002);
+    Impl::FrameHeader hdr;
+    int hdr_err = 0;
+    if (!impl_->TryReadFrameHeader(&hdr, &hdr_err)) {
+      if (hdr_err != 0) co_return co_await impl_->Fail(hdr_err, 1002);
+      auto hdr_result = co_await impl_->ReadFrameHeader(read_token);
+      if (!hdr_result) {
+        if (hdr_result.error() == UV_EPROTO) {
+          co_return co_await impl_->Fail(UV_EPROTO, 1002);
+        }
+        if (lifetime && lifetime->expired()) {
+          co_return co_await impl_->Fail(UV_ETIMEDOUT, 1001);
+        }
+        if (hdr_result.error() == UV_EOF || hdr_result.error() != UV_ECANCELED) {
+          // Transport died without a close frame: the application-visible
+          // status is 1006 (W-19), never a clean closure.
+          if (!impl_->close_sent && impl_->close_code == 0) impl_->close_code = 1006;
+          impl_->closed = true;
+        }
+        co_return Error(hdr_result.error());
       }
-      if (lifetime && lifetime->expired()) {
-        co_return co_await impl_->Fail(UV_ETIMEDOUT, 1001);
-      }
-      if (hdr_result.error() == UV_EOF || hdr_result.error() != UV_ECANCELED) {
-        // Transport died without a close frame: the application-visible
-        // status is 1006 (W-19), never a clean closure.
-        if (!impl_->close_sent && impl_->close_code == 0) impl_->close_code = 1006;
-        impl_->closed = true;
-      }
-      co_return Error(hdr_result.error());
+      hdr = *hdr_result;
     }
-    const Impl::FrameHeader& hdr = *hdr_result;
 
     if (hdr.rsv != 0) {
       // RSV1 means "this message is deflated" and may only appear on the first
