@@ -1,3 +1,25 @@
+## 5.18.0 — 2026-12-27
+
+### integrations：X5 Prometheus remote-write（`docs/PLAN-INTEGRATIONS.md` §14 / §17.6）
+
+- `include/uvpp/integrations/prom_remote_write.h` + `src/integrations/prom_remote_write.cc`（T8）：
+  - `PromWriteOptions{url, username, password, bearer_token, max_batch_bytes=32MiB}`。在任务书 `username/password` 之上增 `bearer_token`（§14.3「认证 Basic 或 Bearer（配置决定）」），二者同时配置 → `UV_EINVAL`，不静默择一。
+  - `PromSample{value, timestamp_ms}`、`PromSeries{labels, samples}`（任务书未给 struct 名，按 `PromWriter::Sample/Series` 别名同时可用）；`ValidatePromSeries(span) -> int` 与 `EncodeWriteRequest(span) -> std::string` 公开，测试与调用方可复用同一编码器（编码无失败路径，返回 `std::string`）。
+  - 手写唯一需要的 proto：`WriteRequest.timeseries=1` / `TimeSeries.labels=1,samples=2` / `Label.name=1,value=2` / `Sample.value=1(double),timestamp=2(int64)`；全走 X2 的 `pb::Writer`，负 timestamp 按 uint64 符号扩展为 10 字节 varint。
+  - `PromWriter::Create`：空 url、url 路径仅为 `/`、Basic/Bearer 同时给 → `UV_EINVAL`；`UVPP_TLS=OFF` 构建下 `https://` → `UV_ENOTSUP`。
+  - `Write(span<const Series>, CancelToken) -> Task<Result<VoidReply>>`：先 `ValidatePromSeries`（缺 `__name__`、label 名重复/为空、label 值为空、sample `timestamp_ms==0` 各自 `UV_EINVAL`），再编码；**未压缩 WriteRequest 字节数 > `max_batch_bytes` → `UV_EMSGSIZE`**，两者都在发请求前返回。压缩走 `snappy::Encode`；请求头固定 `Content-Encoding: snappy`、`Content-Type: application/x-protobuf`、`X-Prometheus-Remote-Write-Version: 0.1.0`；Basic 用 `Base64Encode`，Bearer 直写。2xx → `reply.ok()`；非 2xx（含 429 限流、400 label/payload 错）→ `Reply::error{status, message=body 前 512 字节}`，不自动重试（退避策略归调用方）。
+  - `http::Client::Do` 直发，不经 `Post()` 辅助（后者会覆盖 Content-Type 为带参数的默认值）。
+- 测试 `tests/unit/integrations/test_prom_remote_write.cc`（7 条，环回 `web::Server` 假服务器）：
+  - `write_sends_remote_write_headers_and_roundtrips_series`：断言三个头精确值 + POST `/api/v1/write`；测试内独立 snappy 长度 varint 读取 + `snappy::Decode` + 独立 protobuf 读取器（**不复用 `pb::Writer` 解码**）还原 2 条 series：labels 顺序与值、2 个 double 样本（12.5 / 1500.25）与毫秒时间戳、负时间戳 `-1` 的十字节形态。
+  - `validation_rejects_before_the_wire`：4 类非法输入 `ValidatePromSeries` 均 `UV_EINVAL`，且 `Write` 后假服务器请求计数为 0。
+  - `oversized_batch_is_rejected_without_a_request`：`max_batch_bytes=8` → `UV_EMSGSIZE` 且零请求。
+  - `auth_is_basic_or_bearer_and_never_both`：`Bearer tok-123` 精确头 + Basic/Bearer 同给 `Create` 拒绝。
+  - `basic_auth_header_is_exact`：`prom:secret` → `Basic cHJvbTpzZWNyZXQ=`。
+  - `status_429_and_400_are_reply_errors_with_body_message`：429 → `Reply::error.status=429, message="out of order samples"`；400 → 400 / `"invalid label name"`。
+  - `create_validates_url_and_auth_combo`：空 url / 根路径 / 双认证 / 合法 url。
+- 构建：`cmake/modules/integrations.cmake` 追加 `src/integrations/prom_remote_write.cc`（第 8 源）；`CMakeLists.txt` 在 `UVPP_INTEGRATIONS` 下追加测试源；伞头 `include/uvpp/integrations.h` 在 `UVPP_HAS_DNS` 下聚合 `prom_remote_write.h`。
+- 实测证据：见 `docs/PLAN-INTEGRATIONS.md` §8（组内 53 条、ON 全量 1335 条、OFF 1118 条、ASan+UBSan 7 条、层检查）。
+- 未开始 / 待环境：X6（四客户端 `MetricSink` 指标、CI 作业、`UVPP_TLS=OFF` 下 https 端点用例、§18 验收 12 条逐条证据）；真 Prometheus 门控用例本机无服务端，**待环境**。
 ## 5.17.2 — 2026-12-27
 
 ### fix(tls)：`SSL_write` 部分写被丢弃，把 ≥16 KiB 在途的 WSS 直接打断

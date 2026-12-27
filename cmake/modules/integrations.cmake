@@ -11,4 +11,5 @@ set(UVPP_INTEGRATIONS_SOURCES
   src/integrations/s3_client.cc
   src/integrations/es_client.cc
   src/integrations/consul_client.cc
+  src/integrations/prom_remote_write.cc
 )

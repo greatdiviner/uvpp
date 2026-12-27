@@ -13,6 +13,7 @@
 //   <uvpp/integrations/s3_client.h>         S3 objects (SigV4), needs UVPP_HAS_DNS
 //   <uvpp/integrations/es_client.h>         Elasticsearch index/bulk/search
 //   <uvpp/integrations/consul_client.h>     Consul KV (?raw) + health
+//   <uvpp/integrations/prom_remote_write.h>  Prometheus remote-write (protobuf + snappy)
 //
 // The service clients need `web::Client`, so they only exist when the build has
 // DNS (`UVPP_HAS_DNS`); the umbrella header includes them under that guard.
@@ -30,5 +31,6 @@
 #if defined(UVPP_HAS_DNS)
 #include <uvpp/integrations/consul_client.h>
 #include <uvpp/integrations/es_client.h>
+#include <uvpp/integrations/prom_remote_write.h>
 #include <uvpp/integrations/s3_client.h>
 #endif

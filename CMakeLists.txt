@@ -1360,7 +1360,8 @@ if(UVPP_BUILD_TESTS)
                                      tests/unit/integrations/test_sigv4.cc
                                      tests/unit/integrations/test_s3_client.cc
                                      tests/unit/integrations/test_es_client.cc
-                                     tests/unit/integrations/test_consul_client.cc)
+                                     tests/unit/integrations/test_consul_client.cc
+                                     tests/unit/integrations/test_prom_remote_write.cc)
   endif()
   if(UVPP_POSTGRES)
     target_sources(uvpp_tests PRIVATE tests/unit/store/test_pg_error.cc tests/unit/store/test_pg_result.cc

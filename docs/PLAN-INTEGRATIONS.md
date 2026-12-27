@@ -48,7 +48,7 @@
 | **X2 ✅** | T1、T2、T3 | `pb.{h,cc}`（Writer：varint/zigzag/length-delimited/fixed32/fixed64/nested/packed repeated）、`snappy.{h,cc}`（literal-only + 测试用 Decode）、`json_scan.{h,cc}`（`Find`/`CountArray`/`Unescape`）；单测 §17.1 / §17.2 / §17.3 | X1 | `WriteRequest` golden 逐字节一致；空 repeated 不写标签；`int32(-1)` 10 字节；snappy 空输入 `\x00` + round-trip + 截断 `UV_EINVAL`；`json_scan` 字符串内括号/转义不误命中、深度 65 → `nullopt`、`\u4e2d` → 3 字节；ASan 干净 |
 | **X3 ✅** | T4 | `sigv4.{h,cc}`（`HmacSha256`、civil-from-days 时间格式化、`CanonicalRequest`/`StringToSign`/`SigningKey`/`Sign`/`Presign`），单测 §17.4 | X1（**不依赖 X2**） | AWS 官方向量 ≥4 条逐字节一致；S3 路径不归一化 / 归一化两模式；`UNSIGNED-PAYLOAD` 仅 https（`http` 下 `kAuto` 自动切真实哈希，`http` + `kUnsigned` 拒绝）；key 含空格/`+`/中文/`~`；session token 参与签名；闰年/世纪/负数时间戳各一条 |
 | **X4 ✅** | T5、T6、T7 | `s3_client.{h,cc}`（Put/Get(Range)/Head/Delete + 错误 XML 提取 + 按段编码）、`es_client.{h,cc}`、`consul_client.{h,cc}`；单测 §17.5 / §17.6 | X3（S3）、X2（ES/Consul） | 环回 `web::Server` 假服务器用例全绿：签名头格式、404→`exists=false`（Head）、Range 头、`decoded==false` 才做截断判定、`<Code>` 提取、按段编码、`path_style`；ES `hits.total` 双形态；Consul `?raw` 不截断、空地址跳过计数。真 MinIO 门控用例标「待环境」 |
-| **X5** | T8 | `prom_remote_write.{h,cc}`（`WriteRequest` 编码 + snappy + 推送 + 标签校验前置）；单测 §17.6 Prom | X2 | 头三件套（`Content-Encoding: snappy`、`Content-Type: application/x-protobuf`、`X-Prometheus-Remote-Write-Version: 0.1.0`）；假服务器解 snappy 再解 protobuf 还原 series；缺 `__name__`/重复 label/空 value 各自 `UV_EINVAL` 且**不发请求** |
+| **X5 ✅** | T8 | `prom_remote_write.{h,cc}`（`WriteRequest` 编码 + snappy + 推送 + 标签校验前置）；单测 §17.6 Prom | X2 | 头三件套（`Content-Encoding: snappy`、`Content-Type: application/x-protobuf`、`X-Prometheus-Remote-Write-Version: 0.1.0`）；假服务器解 snappy 再解 protobuf 还原 series；缺 `__name__`/重复 label/空 value 各自 `UV_EINVAL` 且**不发请求** |
 | **X6** | T9 | 四客户端 `MetricSink` 指标、CI 作业（`-DUVPP_INTEGRATIONS=ON` + MinIO 容器门控）、ASan/UBSan、`check_layers.py`、`UVPP_TLS=OFF` 下 `https://` 端点 `Create()` 返回 `UV_ENOTSUP` 用例、CHANGELOG 与本文档落 ⏳→✅ | X4、X5 | §18 的 12 条逐条给证据（代码位置或用例名）；真服务门控项标「待环境」；层检查 0 new violation |
 
 合成工作量按任务书约 **17 人日**（仅作排期参考，不承诺工期）。
@@ -108,6 +108,24 @@ JSON DOM / 序列化框架、protobuf 解码与 `.proto` 代码生成、snappy �
 ---
 
 ## 8. 落地记录
+
+### 5.18.0 — X5（Prometheus remote-write，2026-12-27）
+
+- **交付物**：`include/uvpp/integrations/prom_remote_write.h` + `src/integrations/prom_remote_write.cc` + `tests/unit/integrations/test_prom_remote_write.cc`；`integrations.cmake` 追加第 8 个源；`CMakeLists.txt` 登记测试；伞头按 `UVPP_HAS_DNS` 聚合。
+- **接口**：`PromWriteOptions{url, username, password, bearer_token, max_batch_bytes=32MiB}`、`PromSample`/`PromSeries`（`PromWriter::Sample/Series` 别名）、`ValidatePromSeries`、`EncodeWriteRequest`、`PromWriter::Create/Write`。`Write` 返回 `Result<VoidReply>`：校验/超限是 `Result` 错误，非 2xx 是 `Reply::error`（与 X4 同一口径；任务书的 `Result<void>` 被 `VoidReply` 取代）。
+- **校验前置**：缺 `__name__` / label 名为空 / label 名重复 / label 值为空 / sample `timestamp_ms==0` → `UV_EINVAL`；未压缩 WriteRequest > `max_batch_bytes` → `UV_EMSGSIZE`；两者都零请求。`Create` 拒绝空 url、根路径 url、Basic+Bearer 同配。
+- **线上形状**：POST `{url}`，`Content-Encoding: snappy`、`Content-Type: application/x-protobuf`、`X-Prometheus-Remote-Write-Version: 0.1.0`；Basic（`Base64Encode`）或 Bearer；`snappy::Encode(pb::Writer WriteRequest)`；429/400 作为 `Reply::error{status, body 前 512 字节}` 不自动重试。用 `Do()` 而非 `Post()`，避免 Content-Type 被辅助函数覆盖。
+- **测试证据**（环回 `web::Server`）：7 条。写入往返用**独立**解码路径验证（手读 snappy 长度 varint → `snappy::Decode` → 测试内自写 protobuf reader），还原 2 条 series 的 label 顺序/值、double 样本与毫秒时间戳、负时间戳十字节 varint；三头精确值；4 类校验错误与超限均零请求；Bearer/Basic 头精确；429/400 状态与正文；`Create` 四种非法组合。
+- **实测**（本机 Linux x86_64 / g++ 11.4 / 2 核，版本串 `5.18.0`）：
+  - `./build-pg/uvpp_tests integrations_`：**53 tests, 0 failed**（X2/X3 28 + X4 18 + X5 7）。
+  - ON 全量（`build-pg/`）：**1335 tests, 0 failed**（原 1328 + 7）。
+  - OFF 全量（`build/`）：**1118 tests, 0 failed**；`nm build/libuvpp.a` 中 `uvpp::integrations` 0 个。
+  - ASan+UBSan（prom 测试 + 全部 8 个集成源 + `libuvpp.a`）：**7 tests, 0 failed**，无报告。
+  - `check_layers.py`：OK（0 new / 42 grandfathered）；`check_include_guards.py`：228 头全部 `#pragma once`。
+  - ON 产物：`nm -C build-pg/libuvpp.a | grep -c 'uvpp::integrations::'` = 263；`strings … | grep -c '^5.18.0$'` = 2；OFF `nm` / `build.ninja` 中 `integrations` 均为 0。
+  - 真 Prometheus 门控：本机无服务端，**待环境**。
+  - rebase 到远端并发提交 `d21d8c9`(v5.17.1)/`ea047d0`(v5.17.2 TLS 修复) 后重跑：ON 全量 **1335 tests, 0 failed**、OFF 全量 **1118 tests, 0 failed**。
+- **下一步**：X6（T9）：四客户端 `MetricSink` 指标、CI 作业（`-DUVPP_INTEGRATIONS=ON` + MinIO 容器门控）、`UVPP_TLS=OFF` 下 `https://` 端点 `Create()` → `UV_ENOTSUP` 用例、§18 验收 12 条逐条证据、文档收口。
 
 ### 5.17.0 — X4（S3 / ES / Consul 客户端，2026-12-27）
 
