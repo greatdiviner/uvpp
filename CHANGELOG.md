@@ -1,3 +1,26 @@
+## 5.11.1
+
+### WebSocket：大消息路径去掉三次拷贝和一次 O(n²)
+
+大帧一直是 uvpp 的弱项，之前没量过。用同一个手写压测客户端（`ws-bench/wsc.c`，每连接一个阻塞 socket、预建掩码帧重发）对同一台机器交替压，4 KiB 文本帧只有 uWebSockets 的 **33%**，64 KiB 更低。裸 TCP echo 在同样 4 KiB 下能到 uWebSockets 的水平，所以瓶颈全部在这一层，不在事件循环。
+
+三处，按收益排序：
+
+1. **`buffer.erase(0, n)` 换成读偏移。** 帧头只有 2 字节，每读一次头就把缓冲区里剩下的全部前移——一条 64 KiB 消息要搬 ~n² 字节。现在 `read_pos` 前进，只在「已消费且超过 64 KiB」时回收一次前缀。
+2. **payload 一次落地。** 原来每片都 `std::string piece(buffer.data(), take)` 再 `out->append(piece)`：一次 malloc、两次拷贝。现在 `reserve(size)` 后直接 `append` 进目标串，掩码在那个位置上原地解。
+3. **掩码按 8 字节一次。** 原来逐字节 `^ key[i % 4]`，现在相位对齐后用 64 位掩码 SWAR，尾部才走字节。
+
+### UTF-8 校验的 ASCII 快路径
+
+`Utf8Stream::Feed`（边收边验）与 `ValidUtf8`（发送前验）都是每字节一个分支，4 KiB 全 ASCII 文本就是 4096 次。两条都加 8 字节快速路径：一次 `& 0x8080808080808080` 判完八个字节，命中高位才回落到状态机。
+
+### 发送路径不再为「不压缩」付一次分配
+
+`WriteMessage` 无条件调 `EncodeMessage`，而它在没有 permessage-deflate（或 payload 小于阈值）时返回 `std::string(payload)` —— 每帧一次 malloc 加整串拷贝，只为交给传输层再拷一遍。现在只有真正压缩时才构造串，否则直接发调用方的 `string_view`。
+
+**测法**：新旧二进制同窗口交替，每场景三轮以上取中位（这台机器上 nginx/caddy 常驻占核，跨时间数字不可比）。4 KiB：46.5k → 108k QPS；64 KiB：4.9k → 30k QPS。同一窗口里 uWebSockets 为 126–161k / 24–46k，uvpp 从 33% 追到约 70–77%，64 KiB 基本追平。单测 1021 项 / 35 失败，与基线一致（失败全在 PCDN 资源面）。
+
+
 ## 5.11.0
 
 ### store::postgres：执行循环 + 解码表 + 参数修订 + SQLSTATE 分类表（PG3，`docs/PLAN-POSTGRES.md`）

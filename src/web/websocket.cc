@@ -127,10 +127,21 @@ void FillRandom(unsigned char* out, std::size_t size) {
 /// Strict UTF-8 (RFC 3629): no overlongs, no surrogates, nothing past U+10FFFF.
 bool ValidUtf8(std::string_view text) {
   std::size_t i = 0;
-  while (i < text.size()) {
-    const auto byte = static_cast<unsigned char>(text[i]);
+  const auto* p = reinterpret_cast<const unsigned char*>(text.data());
+  const std::size_t n = text.size();
+  while (i < n) {
+    const auto byte = p[i];
     if (byte < 0x80) {
+      // Same eight-byte ASCII run as Utf8Stream::Feed: an all-ASCII text frame
+      // is the common case and does not need one branch per byte.
       ++i;
+      while (i + 8 <= n) {
+        std::uint64_t word;
+        std::memcpy(&word, p + i, 8);
+        if ((word & 0x8080808080808080ULL) != 0) break;
+        i += 8;
+      }
+      while (i < n && p[i] < 0x80) ++i;
       continue;
     }
     std::size_t extra = 0;
@@ -179,9 +190,27 @@ struct Utf8Stream {
   std::uint32_t code = 0;
 
   bool Feed(std::string_view bytes) {
-    for (const unsigned char b : bytes) {
+    std::size_t i = 0;
+    const auto* p = reinterpret_cast<const unsigned char*>(bytes.data());
+    const std::size_t n = bytes.size();
+    while (i < n) {
+      const unsigned char b = p[i];
       if (need == 0) {
-        if (b < 0x80) continue;
+        if (b < 0x80) {
+          // ASCII run: eight bytes at a time, one test for the high bit of any
+          // of them. A 4 KiB text frame is almost always all-ASCII, and the
+          // bytewise machine below used to run its lead-byte branch 4096 times
+          // for it - which was most of the WebSocket layer's cost at that size.
+          ++i;
+          while (i + 8 <= n) {
+            std::uint64_t word;
+            std::memcpy(&word, p + i, 8);
+            if ((word & 0x8080808080808080ULL) != 0) break;
+            i += 8;
+          }
+          while (i < n && p[i] < 0x80) ++i;
+          continue;
+        }
         if (b >= 0xC2 && b <= 0xDF) {
           need = 1; extra = 1; lead = b; code = b & 0x1F;
         } else if (b >= 0xE0 && b <= 0xEF) {
@@ -191,6 +220,7 @@ struct Utf8Stream {
         } else {
           return false;
         }
+        ++i;
         continue;
       }
       if ((b & 0xC0) != 0x80) return false;
@@ -215,6 +245,7 @@ struct Utf8Stream {
         lead = 0;
         code = 0;
       }
+      ++i;
     }
     return true;
   }
@@ -249,6 +280,34 @@ void AppendBE16(std::string* out, std::uint64_t value) {
 void AppendBE64(std::string* out, std::uint64_t value) {
   for (int shift = 56; shift >= 0; shift -= 8) {
     out->push_back(static_cast<char>((value >> shift) & 0xff));
+  }
+}
+
+/// XORs |size| bytes in place with the repeating 4-byte mask, starting at
+/// |key_offset| within the mask. Eight bytes per step once the mask phase is
+/// 4-aligned; the tail is handled bytewise. On the read path this is the only
+/// per-payload arithmetic there is, and bytewise it used to cost ~1 ns per byte.
+void UnmaskInPlace(char* data, std::size_t size, const unsigned char key[4],
+                   std::size_t key_offset) {
+  std::size_t i = 0;
+  // Advance to a 4-byte mask boundary so the wide loop can use one 64-bit word.
+  while (i < size && ((key_offset + i) & 3) != 0) {
+    data[i] = static_cast<char>(static_cast<unsigned char>(data[i]) ^ key[(key_offset + i) & 3]);
+    ++i;
+  }
+  std::uint32_t k32;
+  std::memcpy(&k32, key, 4);
+  const std::uint64_t k64 = (static_cast<std::uint64_t>(k32) << 32) | k32;
+  const std::size_t wide = (size - i) / 8;
+  for (std::size_t j = 0; j < wide; ++j) {
+    std::uint64_t word;
+    std::memcpy(&word, data + i + j * 8, 8);
+    word ^= k64;
+    std::memcpy(data + i + j * 8, &word, 8);
+  }
+  i += wide * 8;
+  for (; i < size; ++i) {
+    data[i] = static_cast<char>(static_cast<unsigned char>(data[i]) ^ key[(key_offset + i) & 3]);
   }
 }
 
@@ -542,7 +601,12 @@ struct Connection::Impl {
   std::shared_ptr<Stream> stream;
   bool is_client = false;
   Options options;
+  /// Bytes arrive here and are consumed by advancing |read_pos|: erasing the
+  /// consumed prefix on every frame moved the tail on every read (the header is
+  /// 2 bytes, so a 64 KiB message paid ~n^2 memmove). The prefix is reclaimed
+  /// when it is both large and the majority of the buffer.
   std::string buffer;
+  std::size_t read_pos = 0;
   bool closed = false;
   bool close_sent = false;
   std::uint16_t close_code = 0;
@@ -593,19 +657,27 @@ struct Connection::Impl {
       if (chunk.error() == UV_EOF) co_return false;
       co_return Error(chunk.error());
     }
+    if (read_pos != 0 && read_pos >= 64 * 1024) {
+      buffer.erase(0, read_pos);
+      read_pos = 0;
+    }
     buffer.append(*chunk);
     if (heartbeat) heartbeat->last_rx_ns.store(uv_hrtime());
     co_return true;
   }
 
   Task<Result<void>> ReadExact(std::size_t size, std::string* out, CancelToken token) {
-    while (buffer.size() < size) {
+    while (buffer.size() - read_pos < size) {
       auto filled = co_await Fill(token);
       if (!filled) co_return Error(filled.error());
       if (!*filled) co_return Error(UV_EOF);
     }
-    out->assign(buffer.data(), size);
-    buffer.erase(0, size);
+    out->assign(buffer.data() + read_pos, size);
+    read_pos += size;
+    if (read_pos == buffer.size()) {
+      buffer.clear();
+      read_pos = 0;
+    }
     co_return Result<void>();
   }
 
@@ -673,26 +745,28 @@ struct Connection::Impl {
     const std::size_t size = static_cast<std::size_t>(header.length);
     out->clear();
     if (size == 0) co_return Result<void>();
+    // One reserve, then one copy per arriving chunk straight into the message:
+    // the old path allocated a `piece` per chunk and appended it, which meant a
+    // malloc and two copies per chunk on top of the unmask loop.
     out->reserve(size);
     std::size_t offset = 0;
     while (offset < size) {
-      if (buffer.empty()) {
+      if (buffer.size() == read_pos) {
         auto filled = co_await Fill(token);
         if (!filled) co_return Error(filled.error());
         if (!*filled) co_return Error(UV_EOF);
       }
-      const std::size_t take = std::min(buffer.size(), size - offset);
-      std::string piece(buffer.data(), take);
-      buffer.erase(0, take);
-      if (header.masked) {
-        for (std::size_t i = 0; i < take; ++i) {
-          piece[i] = static_cast<char>(
-              static_cast<unsigned char>(piece[i]) ^ header.mask[(offset + i) % 4]);
-        }
-      }
-      if (utf8 != nullptr && !utf8->Feed(piece)) co_return Error(UV_EPROTO);
-      out->append(piece);
+      const std::size_t take = std::min(buffer.size() - read_pos, size - offset);
+      out->append(buffer.data() + read_pos, take);
+      read_pos += take;
+      char* const dst = out->data() + offset;
+      if (header.masked) UnmaskInPlace(dst, take, header.mask, offset);
+      if (utf8 != nullptr && !utf8->Feed(std::string_view(dst, take))) co_return Error(UV_EPROTO);
       offset += take;
+    }
+    if (read_pos == buffer.size()) {
+      buffer.clear();
+      read_pos = 0;
     }
     co_return Result<void>();
   }
@@ -723,9 +797,7 @@ struct Connection::Impl {
       FillRandom(key, 4);
       header.append(reinterpret_cast<const char*>(key), 4);
       masked.assign(payload);
-      for (std::size_t i = 0; i < masked.size(); ++i) {
-        masked[i] = static_cast<char>(static_cast<unsigned char>(masked[i]) ^ key[i % 4]);
-      }
+      UnmaskInPlace(masked.data(), masked.size(), key, 0);
     }
 
     const std::string_view parts[2] = {header, mask ? std::string_view(masked) : payload};
@@ -800,6 +872,7 @@ std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, b
   connection->impl_->deflate_level = level < 1 ? 1 : (level > 9 ? 9 : level);
   connection->impl_->options = std::move(options);
   connection->impl_->buffer = std::move(leftover);
+  connection->impl_->read_pos = 0;
   connection->impl_->created_ns = uv_hrtime();
   const Options& opts = connection->impl_->options;
   if (opts.heartbeat_interval.count() > 0 || opts.heartbeat_timeout.count() > 0) {
@@ -997,19 +1070,31 @@ Task<Result<void>> Connection::WriteMessage(Opcode opcode, std::string_view payl
   if (opcode == Opcode::kText && impl_->options.validate_utf8 && !ValidUtf8(payload)) {
     co_return Error(UV_EINVAL);
   }
+  // With no permessage-deflate - or a payload below the threshold - the frame is
+  // the caller's bytes unchanged, so send the view. EncodeMessage used to answer
+  // `std::string(payload)` in that case, which cost a malloc and a full copy per
+  // message for a frame the transport was going to copy anyway.
   bool compressed = false;
-  Result<std::string> encoded = impl_->EncodeMessage(payload, &compressed);
-  if (!encoded) co_return Error(encoded.error());
+  std::string compressed_out;
+  std::string_view outgoing = payload;
+  if (impl_->deflate && payload.size() >= impl_->deflate_min_bytes) {
+    Result<std::string> encoded = impl_->EncodeMessage(payload, &compressed);
+    if (!encoded) co_return Error(encoded.error());
+    if (compressed) {
+      compressed_out = std::move(*encoded);
+      outgoing = compressed_out;
+    }
+  }
 
   auto locked = co_await impl_->write_mutex.Lock(token);
   if (!locked) co_return Error(locked.error());
   const std::size_t fragment = impl_->options.send_fragment_bytes;
-  if (fragment == 0 || encoded->size() <= fragment) {
-    auto written = co_await impl_->WriteFrame(opcode, *encoded, token, compressed);
+  if (fragment == 0 || outgoing.size() <= fragment) {
+    auto written = co_await impl_->WriteFrame(opcode, outgoing, token, compressed);
     impl_->write_mutex.Unlock();
     co_return written;
   }
-  const std::string_view all(*encoded);
+  const std::string_view all = outgoing;
   std::size_t offset = 0;
   bool first = true;
   while (offset < all.size()) {

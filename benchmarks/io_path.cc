@@ -427,6 +427,54 @@ Task<void> ServerFileMain(Loop* loop, int port, std::string path, std::size_t mi
   co_await server->Serve();
 }
 
+// --- ws-echo: the WebSocket frame layer over the same HTTP server ------------
+//
+// The HTTP route answers a plain GET (so the listener can be checked with curl);
+// `/ws` echoes every data message back verbatim. Same 64-byte payload as echo,
+// so the gap between echo and ws-echo is the frame layer's cost.
+
+std::shared_ptr<uvpp::http::Server> StartWsServer(Loop* loop, int port) {
+  uvpp::http::ServerOptions server_options;
+  server_options.idle_timeout = std::chrono::milliseconds(0);
+  auto listened = uvpp::http::Server::Listen(
+      loop, Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port)), server_options);
+  if (!listened) {
+    std::fprintf(stderr, "listen: %s\n", uvpp::StrError(listened.error()).c_str());
+    return nullptr;
+  }
+  auto server = *listened;
+  server->OnGet("/", [](uvpp::http::RequestContext& ctx) -> Task<void> {
+    (void)co_await ctx.Respond(200, std::string_view(g_body));
+    co_return;
+  });
+  server->OnWebSocket("/ws", [](uvpp::http::RequestContext& ctx,
+                                std::shared_ptr<uvpp::ws::Connection> socket) -> Task<void> {
+    (void)ctx;
+    for (;;) {
+      auto message = co_await socket->ReadMessage();
+      if (!message) co_return;
+      const auto opcode = (*message).opcode;
+      if (opcode == uvpp::ws::Opcode::kClose) co_return;
+      if (uvpp::ws::IsControl(opcode)) continue;  // ping/pong already answered
+      auto wrote = co_await socket->WriteMessage(opcode, (*message).payload);
+      if (!wrote) co_return;
+    }
+  });
+  return server;
+}
+
+Task<void> WsServerMain(Loop* loop, int port) {
+  auto server = StartWsServer(loop, port);
+  if (server == nullptr) {
+    loop->Stop();
+    co_return;
+  }
+  std::printf("mode=ws-echo listening on 127.0.0.1:%d path=/ws\n",
+              static_cast<int>(server->local_endpoint().port()));
+  std::fflush(stdout);
+  co_await server->Serve();
+}
+
 Task<void> ServerMain(Loop* loop, int port) {
   auto server = StartServer(loop, port, std::chrono::milliseconds(g_idle_timeout_ms));
   if (server == nullptr) {
@@ -1043,6 +1091,31 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  if (options.mode == "ws-echo") {
+    UVPP_GO(loop.get(), WsServerMain(loop.get(), options.port));
+    g_sig_loop = loop.get();
+    struct sigaction sa {};
+    sa.sa_handler = &BenchStopOnSignal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+#if defined(UVPP_BENCH_HAS_DLADDR)
+    const bool ws_prof = std::getenv("UVPP_BENCH_PROF") != nullptr;
+    g_counting.store(true, std::memory_order_relaxed);
+    if (ws_prof) StartProfiler();
+#endif
+    loop->Run();
+#if defined(UVPP_BENCH_HAS_DLADDR)
+    g_counting.store(false, std::memory_order_relaxed);
+    if (ws_prof) {
+      StopProfiler();
+      DumpProfile(0);
+    }
+    std::printf("  server allocs=%llu\n", static_cast<unsigned long long>(g_allocs.load()));
+#endif
+    return 0;
+  }
+
   if (options.mode == "server") {
     UVPP_GO(loop.get(), ServerMain(loop.get(), options.port));
     loop->Run();
@@ -1081,6 +1154,6 @@ int main(int argc, char** argv) {
     return RunClient(loop.get(), options, target);
   }
 
-  std::fprintf(stderr, "--mode must be server | server-file | client | echo-server | echo-client | echo-file | echo-buffer | task-cost\n");
+  std::fprintf(stderr, "--mode must be server | server-file | client | echo-server | echo-client | echo-file | echo-buffer | ws-echo | task-cost\n");
   return 2;
 }
