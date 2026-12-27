@@ -637,7 +637,7 @@ std::shared_ptr<uvpp::http::Server> StartWsServer(Loop* loop, int port) {
           co_return;
         }
       }
-      auto wrote = co_await socket->WriteMessageFast(opcode, (*message).payload);
+      auto wrote = co_await socket->WriteMessageFast(*message);
       if (!wrote) co_return;
     }
   });

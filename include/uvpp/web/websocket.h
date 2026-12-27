@@ -140,6 +140,9 @@ struct BorrowedMessage {
   Opcode opcode = Opcode::kText;
   std::string_view payload{};
   bool fin = true;
+  /// True when this layer has already checked the bytes against UTF-8 (text
+  /// frames only). Echoing a message back re-checks nothing.
+  bool utf8_validated = false;
   bool IsControl() const { return ws::IsControl(opcode); }
 };
 
@@ -191,6 +194,7 @@ struct WriteOp {
   Connection* self = nullptr;
   Opcode opcode = Opcode::kText;
   std::string_view payload{};
+  bool trust_utf8 = false;
   CancelToken token{};
   std::optional<Result<void>> ready_result{};
   Task<Result<void>> slow{};
@@ -252,6 +256,11 @@ class UVPP_API Connection {
   /// `WriteMessage` as an awaitable: one frame that fits the batch buffer is
   /// appended synchronously and the caller never suspends (see `WriteOp`).
   WriteOp WriteMessageFast(Opcode opcode, std::string_view payload, CancelToken token = {});
+
+  /// Echo: `WriteMessageFast` for a message that came out of `ReadMessageView`.
+  /// The payload was already validated when it was read, so a text frame is not
+  /// checked a second time - that second pass is pure cost on an echo server.
+  WriteOp WriteMessageFast(const BorrowedMessage& message, CancelToken token = {});
   Task<Result<void>> Ping(std::string_view payload = {}, CancelToken token = {});
   Task<Result<void>> Pong(std::string_view payload = {}, CancelToken token = {});
 
@@ -263,6 +272,8 @@ class UVPP_API Connection {
   friend struct ReadViewOp;
   friend struct WriteOp;
   Task<Result<BorrowedMessage>> ReadMessageViewSlow(CancelToken token);
+  Task<Result<void>> WriteMessageImpl(Opcode opcode, std::string_view payload,
+                                      CancelToken token, bool utf8_known_valid);
   Connection();
   struct Impl;
 

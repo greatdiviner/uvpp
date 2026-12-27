@@ -435,71 +435,103 @@ class DeflateCodec {
     ready_ = false;
   }
 
-  bool Start(bool compress, int level, int window_bits) {
+  bool Start(bool compress, int level, int window_bits, int mem_level) {
     Close();
     std::memset(&stream_, 0, sizeof(stream_));
     compress_ = compress;
-    const int window = window_bits < 8 ? 8 : (window_bits > 15 ? 15 : window_bits);
+    level_ = level;
+    // zlib reads 0 as `8` and clamps to 15; keep the clamp here so the stored
+    // parameter is the one the stream actually runs with.
+    window_bits_ = window_bits < 8 ? 8 : (window_bits > 15 ? 15 : window_bits);
+    mem_level_ = mem_level < 1 ? 1 : (mem_level > 9 ? 9 : mem_level);
     const int rc = compress
-                       // memLevel 5, not zlib's default 8: it sizes the hash
-                       // table (1 << (memLevel + 7) entries), and `deflateReset`
-                       // memsets that whole table on every message. At 8 it is
-                       // 128 KiB per message, which for a 4 KiB payload buys
-                       // nothing - the match finder never sees enough data to
-                       // use it. 5 keeps 16 KiB and measures ~3x faster resets
-                       // with no measurable ratio loss on frame-sized messages.
-                       ? deflateInit2(&stream_, level, Z_DEFLATED, -window, 5, Z_DEFAULT_STRATEGY)
-                       : inflateInit2(&stream_, -window);
+                       // memLevel sizes the hash table (1 << (memLevel + 7)
+                       // entries) and `deflateReset` memsets it on every
+                       // message. The default 8 is 128 KiB per message; a frame
+                       // -sized payload never fills that table, so 5 costs no
+                       // ratio and measures ~3x faster resets. Below a 2 KiB
+                       // window even 5 is more table than there are positions,
+                       // which is why `Prepare` scales it with the window.
+                       ? deflateInit2(&stream_, level, Z_DEFLATED, -window_bits_, mem_level_,
+                                      Z_DEFAULT_STRATEGY)
+                       : inflateInit2(&stream_, -window_bits_);
     if (rc != Z_OK) return false;
     ready_ = true;
     return true;
   }
 
-  /// Rewinds the codec for a fresh message without tearing the z_stream down:
-  /// `deflateReset` is a memset of the window state, while `deflateEnd` +
-  /// `deflateInit2` re-allocates and zeroes 256 KiB (measured 10.8 us vs 169 us
-  /// per 4 KiB message).
+  /// Rewinds the codec for a fresh message without tearing the z_stream down.
+  ///
+  /// The encoder side uses `deflateResetKeep`, not `deflateReset`: measured on
+  /// zlib-ng, `deflateReset` frees the window and reallocates it, which is 2.99 us
+  /// per 64-byte message against 1.17 us for the keep variant - and stock zlib
+  /// manages 1.19 us, so the plain reset was costing 2.5x the whole codec.
+  ///
+  /// Keeping the buffers does not weaken `no_context_takeover`: `ResetKeep`
+  /// rewinds `strstart` to zero, and every match the encoder emits is found via
+  /// `head[]` entries *behind* `strstart` within `MAX_DIST`, so no distance can
+  /// point before this message. The peer that resets its own window per message
+  /// therefore decodes exactly the same bytes as before.
   bool Reset() noexcept {
     if (!ready_) return false;
-    return (compress_ ? deflateReset(&stream_) : inflateReset(&stream_)) == Z_OK;
+    return (compress_ ? deflateResetKeep(&stream_) : inflateReset(&stream_)) == Z_OK;
+  }
+
+  /// Makes the codec ready for these parameters. A parameter change is a re-init
+  /// (cheap: the buffers scale with the window), the same parameters with
+  /// |fresh| are a reset, and the same parameters without |fresh| keep the
+  /// carried window.
+  bool Prepare(bool compress, int level, int window_bits, bool fresh) {
+    const int mem = window_bits <= 11 ? 4 : 5;
+    const int clamped = window_bits < 8 ? 8 : (window_bits > 15 ? 15 : window_bits);
+    if (ready_ && compress_ == compress && level_ == level && window_bits_ == clamped &&
+        mem_level_ == mem) {
+      return fresh ? Reset() : true;
+    }
+    return Start(compress, level, clamped, mem);
   }
 
   /// Compresses one message and drops the `00 00 FF FF` sync tail, which
-  /// permessage-deflate carries out of band.
-  Result<std::string> Compress(std::string_view input) {
+  /// permessage-deflate carries out of band. The answer is a view into this
+  /// codec's own buffer, reused across messages: the write path copies it into
+  /// the transport's batch buffer immediately, so a per-message string here was
+  /// one malloc and one copy for nothing.
+  Result<std::string_view> Compress(std::string_view input) {
     if (!ready_ || !compress_) return Error(UV_EINVAL);
     stream_.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
     stream_.avail_in = static_cast<uInt>(input.size());
-    std::string out;
     // Small first try: a compressed frame is usually a few dozen bytes, so
     // reserving half the input up front was a memset per message for nothing.
-    out.resize(input.size() < 512 ? std::max<std::size_t>(64, input.size() / 2 + 64) : 256);
+    const std::size_t first =
+        input.size() < 512 ? std::max<std::size_t>(64, input.size() / 2 + 64) : 256;
+    if (out_.size() < first) out_.resize(first);
     std::size_t produced = 0;
     for (;;) {
-      stream_.next_out = reinterpret_cast<Bytef*>(out.data()) + produced;
-      stream_.avail_out = static_cast<uInt>(out.size() - produced);
+      stream_.next_out = reinterpret_cast<Bytef*>(out_.data()) + produced;
+      stream_.avail_out = static_cast<uInt>(out_.size() - produced);
       const int rc = deflate(&stream_, Z_SYNC_FLUSH);
-      produced = out.size() - stream_.avail_out;
+      produced = out_.size() - stream_.avail_out;
       if (rc != Z_OK && rc != Z_BUF_ERROR) return Error(UV_EIO);
       if (stream_.avail_out != 0) break;  // the flush fit: done
-      out.resize(out.size() * 2);
+      out_.resize(out_.size() * 2);
     }
-    out.resize(produced);
-    if (out.size() >= 4 &&
-        std::memcmp(out.data() + out.size() - 4, "\x00\x00\xff\xff", 4) == 0) {
-      out.resize(out.size() - 4);
+    if (produced >= 4 && std::memcmp(out_.data() + produced - 4, "\x00\x00\xff\xff", 4) == 0) {
+      produced -= 4;
     }
-    return out;
+    return std::string_view(out_.data(), produced);
   }
 
   /// Inflates one message, bounded by |max_output| (the decompression-bomb guard
   /// has to be here: the wire size says nothing about the decoded size).
   Result<std::string> Decompress(std::string_view input, std::size_t max_output) {
     if (!ready_ || compress_) return Error(UV_EINVAL);
-    std::string fed(input);
-    fed.append("\x00\x00\xff\xff", 4);  // restore the tail the wire format strips
-    stream_.next_in = reinterpret_cast<Bytef*>(fed.data());
-    stream_.avail_in = static_cast<uInt>(fed.size());
+    // The 4-byte sync tail is fed as a second slice rather than appended to a
+    // fresh string: this buffer keeps its capacity, so the per-message malloc
+    // and copy of the whole input are gone.
+    in_.assign(input.data(), input.size());
+    in_.append("\x00\x00\xff\xff", 4);  // restore the tail the wire format strips
+    stream_.next_in = reinterpret_cast<Bytef*>(in_.data());
+    stream_.avail_in = static_cast<uInt>(in_.size());
     const std::size_t ceiling = max_output > (1u << 30) ? max_output : max_output + 1;
     std::string out;
     // A 21-byte frame decoding to 4 KiB used to start at 256 bytes and grow
@@ -532,6 +564,11 @@ class DeflateCodec {
   z_stream stream_{};
   bool ready_ = false;
   bool compress_ = false;
+  int level_ = 0;
+  int window_bits_ = 0;
+  int mem_level_ = 0;
+  std::string out_;  // compressed frames, reused across messages
+  std::string in_;   // wire bytes plus the restored sync tail, reused
   std::size_t decompress_hint_ = 1024;  // largest message decoded so far
 };
 
@@ -543,8 +580,10 @@ class DeflateCodec {
  public:
   bool Ready() const noexcept { return false; }
   void Close() noexcept {}
-  bool Start(bool, int, int) { return false; }
-  Result<std::string> Compress(std::string_view) { return Error(UV_ENOTSUP); }
+  bool Start(bool, int, int, int) { return false; }
+  bool Reset() noexcept { return false; }
+  bool Prepare(bool, int, int, bool) { return false; }
+  Result<std::string_view> Compress(std::string_view) { return Error(UV_ENOTSUP); }
   Result<std::string> Decompress(std::string_view, std::size_t) { return Error(UV_ENOTSUP); }
 };
 
@@ -657,31 +696,24 @@ struct Connection::Impl {
 
   /// Compresses one outgoing message; on |out_compressed| == false the caller
   /// sends the payload as-is, without RSV1.
-  Result<std::string> EncodeMessage(std::string_view payload, bool* out_compressed) {
+  Result<std::string_view> EncodeMessage(std::string_view payload, bool* out_compressed) {
     *out_compressed = false;
-    if (!deflate || payload.size() < deflate_min_bytes) return std::string(payload);
-    if (!send_takeover) {
-      if (!send_codec.Reset() && !send_codec.Start(true, deflate_level, 15)) {
-        return Error(UV_ENOTSUP);
-      }
-    } else if (!send_codec.Ready()) {
-      if (!send_codec.Start(true, deflate_level, 15)) return Error(UV_ENOTSUP);
+    if (!deflate || payload.size() < deflate_min_bytes) return payload;
+    if (!send_codec.Prepare(true, deflate_level, 15, !send_takeover)) {
+      return Error(UV_ENOTSUP);
     }
-    Result<std::string> encoded = send_codec.Compress(payload);
+    Result<std::string_view> encoded = send_codec.Compress(payload);
     if (!encoded) return Error(encoded.error());
-    if (encoded->size() >= payload.size()) return std::string(payload);  // deflate lost
+    if (encoded->size() >= payload.size()) return payload;  // deflate lost
     *out_compressed = true;
     return encoded;
   }
 
   Result<std::string> DecodeMessage(std::string_view payload, std::size_t max_output) {
-    if (!recv_takeover) {
-      if (!recv_codec.Reset() && !recv_codec.Start(false, 0, 15)) {
-        return Error(UV_ENOTSUP);
-      }
-    } else if (!recv_codec.Ready()) {
-      if (!recv_codec.Start(false, 0, 15)) return Error(UV_ENOTSUP);
-    }
+    // The decoder's window is the negotiated ceiling (15 by default): a stream
+    // the peer compressed with a smaller window still decodes here, so this side
+    // has nothing to adapt.
+    if (!recv_codec.Prepare(false, 0, 15, !recv_takeover)) return Error(UV_ENOTSUP);
     return recv_codec.Decompress(payload, max_output);
   }
 
@@ -742,19 +774,21 @@ struct Connection::Impl {
     }
     read_pos = offset + size;
     ++messages_delivered;
-    *out = BorrowedMessage{opcode, std::string_view(dst, size), true};
+    *out = BorrowedMessage{opcode, std::string_view(dst, size), true, true};
     return true;
   }
 
   /// Synchronous fast path for `WriteMessageFast`: one unfragmented frame that
   /// fits the transport's batch buffer. Split into two segments in the batch
   /// buffer exactly like the coroutine path, just without the frame.
-  bool TryWriteFast(Opcode opcode, std::string_view payload, Result<void>* out) {
+  bool TryWriteFast(Opcode opcode, std::string_view payload, bool utf8_known_valid,
+                    Result<void>* out) {
     if (IsControl(opcode)) return false;
     if (close_sent) return false;
     if (payload.size() > options.max_message_bytes) return false;
     if (deflate && payload.size() >= deflate_min_bytes) return false;  // needs the encoder
-    if (opcode == Opcode::kText && options.validate_utf8 && !ValidUtf8(payload)) {
+    if (opcode == Opcode::kText && !utf8_known_valid && options.validate_utf8 &&
+        !ValidUtf8(payload)) {
       *out = Error(UV_EINVAL);
       return true;
     }
@@ -1330,13 +1364,13 @@ Result<BorrowedMessage> ReadViewOp::await_resume() {
 
 bool WriteOp::await_ready() {
   Result<void> taken{Error(UV_EAGAIN)};
-  fast = self->impl_->TryWriteFast(opcode, payload, &taken);
+  fast = self->impl_->TryWriteFast(opcode, payload, trust_utf8, &taken);
   if (fast) ready_result = std::move(taken);
   return fast;
 }
 
 std::coroutine_handle<> WriteOp::await_suspend(std::coroutine_handle<> awaiting) {
-  slow = self->WriteMessage(opcode, payload, token);
+  slow = self->WriteMessageImpl(opcode, payload, token, trust_utf8);
   return slow.await_suspend(awaiting);
 }
 
@@ -1350,7 +1384,12 @@ ReadViewOp Connection::ReadMessageView(CancelToken token) {
 }
 
 WriteOp Connection::WriteMessageFast(Opcode opcode, std::string_view payload, CancelToken token) {
-  return WriteOp{this, opcode, payload, std::move(token), {}, {}, false};
+  return WriteOp{this, opcode, payload, false, std::move(token), {}, {}, false};
+}
+
+WriteOp Connection::WriteMessageFast(const BorrowedMessage& message, CancelToken token) {
+  return WriteOp{this, message.opcode, message.payload, message.utf8_validated, std::move(token),
+                 {}, {}, false};
 }
 
 Task<Result<BorrowedMessage>> Connection::ReadMessageViewSlow(CancelToken token) {
@@ -1381,7 +1420,7 @@ Task<Result<BorrowedMessage>> Connection::ReadMessageViewSlow(CancelToken token)
     }
     impl_->read_pos = offset + size;
     ++impl_->messages_delivered;
-    co_return BorrowedMessage{opcode, std::string_view(dst, size), true};
+    co_return BorrowedMessage{opcode, std::string_view(dst, size), true, true};
   }
 
   // Everything else keeps the owned path: compressed, fragmented, or a payload
@@ -1389,36 +1428,45 @@ Task<Result<BorrowedMessage>> Connection::ReadMessageViewSlow(CancelToken token)
   auto owned = co_await ReadMessage(std::move(token));
   if (!owned) co_return Error(owned.error());
   impl_->borrow_backing = std::move(owned->payload);
-  co_return BorrowedMessage{owned->opcode, std::string_view(impl_->borrow_backing), true};
+  // The compressed path validated the decoded bytes above.
+  co_return BorrowedMessage{owned->opcode, std::string_view(impl_->borrow_backing), true, true};
 }
 
 Task<Result<void>> Connection::WriteMessage(Opcode opcode, std::string_view payload,
                                             CancelToken token) {
+  co_return co_await WriteMessageImpl(opcode, payload, std::move(token), false);
+}
+
+Task<Result<void>> Connection::WriteMessageImpl(Opcode opcode, std::string_view payload,
+                                                CancelToken token, bool utf8_known_valid) {
   if (IsControl(opcode)) co_return Error(UV_EINVAL);
   if (impl_->close_sent) co_return Error(UV_EPIPE);
   if (payload.size() > impl_->options.max_message_bytes) co_return Error(UV_EMSGSIZE);
-  if (opcode == Opcode::kText && impl_->options.validate_utf8 && !ValidUtf8(payload)) {
+  if (opcode == Opcode::kText && !utf8_known_valid && impl_->options.validate_utf8 &&
+      !ValidUtf8(payload)) {
     co_return Error(UV_EINVAL);
   }
   // With no permessage-deflate - or a payload below the threshold - the frame is
   // the caller's bytes unchanged, so send the view. EncodeMessage used to answer
   // `std::string(payload)` in that case, which cost a malloc and a full copy per
   // message for a frame the transport was going to copy anyway.
-  bool compressed = false;
-  std::string compressed_out;
-  std::string_view outgoing = payload;
-  if (impl_->deflate && payload.size() >= impl_->deflate_min_bytes) {
-    Result<std::string> encoded = impl_->EncodeMessage(payload, &compressed);
-    if (!encoded) co_return Error(encoded.error());
-    if (compressed) {
-      compressed_out = std::move(*encoded);
-      outgoing = compressed_out;
-    }
-  }
-
   if (!impl_->write_mutex.TryLock()) {
     auto locked = co_await impl_->write_mutex.Lock(token);
     if (!locked) co_return Error(locked.error());
+  }
+  // Encoding happens under the write lock: the compressed bytes live in the
+  // codec's own reused buffer, and a second writer must not encode into it while
+  // this one is suspended in WriteFrame. Same ordering as the frame itself, so
+  // the lock is held for the encode it already had to hold for the write.
+  bool compressed = false;
+  std::string_view outgoing = payload;
+  if (impl_->deflate && payload.size() >= impl_->deflate_min_bytes) {
+    Result<std::string_view> encoded = impl_->EncodeMessage(payload, &compressed);
+    if (!encoded) {
+      impl_->write_mutex.Unlock();
+      co_return Error(encoded.error());
+    }
+    if (compressed) outgoing = *encoded;
   }
   const std::size_t fragment = impl_->options.send_fragment_bytes;
   if (fragment == 0 || outgoing.size() <= fragment) {

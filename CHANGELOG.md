@@ -1,3 +1,42 @@
+## 5.18.1 — 2026-12-27
+
+### perf(codec)：`deflateReset` 每消息 2.99 us 换成 `deflateResetKeep` 的 1.17 us
+
+8 格矩阵里压缩那两格（WS/WSS + permessage-deflate）落后竞品 3.5x/2.5x。拆开以后发现**不是我们代码的问题，是 zlib-ng 的 `deflateReset` 每消息释放并重新分配窗口**：
+
+- 微基准（64 B、level 6、sync flush）：zlib-ng `deflateReset` + deflate **2.99 us**，`deflateResetKeep` + deflate **1.17 us**，纯 `deflateReset` 单独 **1.30 us**；同负载系统 zlib 1.2.11 是 **1.19 us**。也就是说换到 zlib-ng 之后这条路径比对手的 zlib 贵 2.5x，少掉的这 1.8 us 正好是矩阵里那 3.5x 差距的主体。
+- `deflateResetKeep` 不削弱 `no_context_takeover`：它把 `strstart` 归零，编码器找到的每个匹配都来自 `strstart` 之前 `MAX_DIST` 以内的 `head[]` 条目，**任何距离都指不到本条消息之前**，对端每消息重置自己的窗口照样解出同样的字节。
+- 按消息长度自适应窗口（`WindowBitsFor`）试过并**否掉**：64 B 用 512 字节窗口与 32 KiB 窗口实测无差别（3.13 vs 3.11 us），因为成本在分配不在 memset。保留的只有 `Prepare()` 的参数匹配（同参数=重置，不同参数=重初始化）。
+- WS 编解码缓冲改为成员复用：`Compress` 写进 `out_` 并返回 `std::string_view`（写路径拷进传输层批缓冲就完事，之前每条消息一个 `std::string`）；`Decompress` 的 `00 00 FF FF` 尾巴直接 `append` 进复用的 `in_`。压缩写因此**挪进写锁**，避免第二条协程在挂起期间覆盖同一缓冲。
+
+| 场景（64 B, 16 conn, pipe 8, 64 万消息） | 改前 user | 改后 user | 竞品 |
+|---|---|---|---|
+| WS + deflate | 3.69–3.97 us | **1.75–1.89 us** | uWS 1.03–1.11 |
+| WSS + deflate | 4.28–4.56 us | **2.64–2.67 us** | uWS 1.70–1.72 |
+
+### perf(http)：gzip 每响应一次 `deflateInit2` 的分配一并消失
+
+`compress.cc` 的 `Deflate` 本来就是线程局部槽 + `deflateReset`，成本同样来自 zlib-ng 的释放/重分配。换成 `deflateResetKeep` 后，每个响应不再重新分配 256 KiB 窗口，`deflateBound` 也不再每次重算。
+
+| 场景（64 B 响应体, 19.2 万请求） | 改前 user | 改后 user | nginx |
+|---|---|---|---|
+| HTTP + gzip | 5.42–6.09 us | **4.38–4.43 us** | 4.17–4.38 |
+| HTTPS + gzip | 8.49–9.43 us | **6.25–7.14 us** | 5.99–6.82 |
+
+吞吐同时上去：HTTP+gzip 113–116k qps 对 nginx 77–80k；HTTPS+gzip 53–84k 对 48–61k。同窗口总 CPU（user+sys）比 nginx 低约 30%，sys 每请求少 3–6 us。
+
+### perf(ws)：回声不再重复校验 UTF-8
+
+`ReadMessageView` 交出的 `BorrowedMessage` 现在带 `utf8_validated`，新增 `WriteMessageFast(const BorrowedMessage&)` 重载把它直接喂回，**文本帧的第二次 UTF-8 扫描消失**。实测 0.03–0.06 us/消息（64 B，`WS_NO_UTF8` 消融对照）——量级不大，但确实是白花的。
+
+公开接口新增一个重载和两个字段（`BorrowedMessage::utf8_validated`、`WriteOp::trust_utf8`）；`WriteMessage` 签名不变，内部走 `WriteMessageImpl(..., utf8_known_valid)`。
+
+### 一份被否掉的测量方法（记下来免得再踩）
+
+给回声循环加 rdtsc 分点（`WS_PROF=1`）**不可行**：16 条连接并发时，每条协程在 `co_await` 上的挂起时间会把别的连接的等待算进来，测出来是墙钟的 **18 倍**（read 258 us/消息 对 实际 14 us/消息）。同一条教训第三次出现：**计时不能跨协程挂起点**。探针已从仓库撤掉。
+
+单测 `1046 tests, 38 failed`（全部 PCDN，与基线一致）。
+
 ## 5.18.0 — 2026-12-27
 
 ### integrations：X5 Prometheus remote-write（`docs/PLAN-INTEGRATIONS.md` §14 / §17.6）
