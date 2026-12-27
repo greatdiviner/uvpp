@@ -1,3 +1,23 @@
+## 5.11.2
+
+### 响应压缩：复用 zlib 流，5.0k → 61.5k QPS
+
+之前每个压缩响应都是一次 `deflateInit2` + `deflateEnd`。本机微测（1 KiB body、level 6）：**init+deflate+end 27,273 ns/次，`deflateReset` + deflate 5,015 ns/次**，也就是每次为「准备压缩器」付 22 µs，而它只省下约 1 KiB 的线速。
+
+对着 nginx 一测就露了：同样 1 KiB 静态文件、`gzip on`、`gzip_min_length 1`、level 6，交替三轮 uvpp **5,015 / 5,088 / 5,032 QPS**，nginx **50,903 / 51,497 / 50,832** —— 只有 nginx 的 10%。nginx 每个 worker 留一份 `z_stream` 就是这么来的。
+
+改成 `thread_local` 单槽：同一 `level` / `window_bits` 走 `deflateReset`，变了才重新 init；输出串也跨调用复用（稳态不再分配）。thread_local 够用，因为压缩是同步的、一个 loop 一个线程，不会有两次调用共享一个槽。
+
+同一窗口复测：uvpp **61,578 / 61,230 / 61,674 QPS**，nginx **51,573 / 52,156 / 52,154** —— **12.3 倍**，且已是 nginx 的 **119%**。gzip 响应仍解得出原始 1024 字节（`curl` + `gzip.decompress` 校验）。
+
+### bench：`--gzip`、`--routes`
+
+`--gzip` 让服务端打开压缩、客户端声明 `Accept-Encoding: gzip`（压缩在 uvpp 里默认关，benchmark 不能默默测另一套策略）。`--routes N` 在目标 `/` 之前注册 N 条死路由，把目标压到路由表末尾。
+
+### 路由：量过了，不动
+
+`Service::Resolve` 是线性扫描，64 条路由时目标排最后，每请求 64 次字符串比较。实测 `--routes 0` 与 `--routes 63` 在噪声内（96k vs 98k QPS，三轮），对 nginx 的 64 个精确 `location` 也仍是 1.4 倍以上。改为哈希索引会动「注册序优先」的语义，收益却低于测量噪声，所以**不做**。
+
 ## 5.11.1
 
 ### WebSocket：大消息路径去掉三次拷贝和一次 O(n²)

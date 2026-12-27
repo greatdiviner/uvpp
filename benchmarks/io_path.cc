@@ -193,6 +193,14 @@ struct Options {
 std::int64_t g_idle_timeout_ms = 60'000;
 
 std::string g_body;  // answered verbatim; sized once, never per request
+// Extra dead routes registered *before* `/`, so the target is the last entry in
+// the routing table. Line 1 of the table is O(1) for any implementation; the
+// last is where a linear scan and a hash index diverge.
+std::int64_t g_routes = 0;
+// --gzip: server enables response compression, client advertises it. Off by
+// default because uvpp's default is off (BREACH), and a benchmark that silently
+// measured the other policy would be comparing the wrong things.
+bool g_gzip = false;
 
 // --- server -----------------------------------------------------------------
 
@@ -224,6 +232,7 @@ Task<void> Drive(ClientStats* stats, Endpoint target, int requests, bool latency
   request.SetMethod(Method::kGet);
   request.target = "/";
   request.headers.Set("Host", "127.0.0.1");
+  if (g_gzip) request.headers.Set("Accept-Encoding", "gzip");
 
   int done = 0;
   int errors = 0;
@@ -339,6 +348,10 @@ Options ParseOptions(int argc, char** argv) {
       options.body = static_cast<std::size_t>(std::atoll(std::string(next()).c_str()));
     } else if (arg == "--idle-timeout-ms") {
       g_idle_timeout_ms = std::atoll(std::string(next()).c_str());
+    } else if (arg == "--routes") {
+      g_routes = std::atoll(std::string(next()).c_str());
+    } else if (arg == "--gzip") {
+      g_gzip = true;
     } else if (arg == "--no-latency") {
       options.latency = false;
     } else if (arg == "--coalesce") {
@@ -367,6 +380,10 @@ std::shared_ptr<uvpp::http::Server> StartServer(Loop* loop, int port,
   // exactly where a coroutine body runs.
   uvpp::http::ServerOptions server_options;
   server_options.idle_timeout = idle_timeout;
+  if (g_gzip) {
+    server_options.compression.enabled = true;
+    server_options.compression.min_bytes = 1;  // measure the codec, not the gate
+  }
   auto listened = uvpp::http::Server::Listen(
       loop, Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port)), server_options);
   if (!listened) {
@@ -374,6 +391,13 @@ std::shared_ptr<uvpp::http::Server> StartServer(Loop* loop, int port,
     return nullptr;
   }
   auto server = *listened;
+  for (std::int64_t i = 0; i < g_routes; ++i) {
+    server->OnGet("/route" + std::to_string(i),
+                  [](uvpp::http::RequestContext& ctx) -> Task<void> {
+                    (void)co_await ctx.Respond(204, std::string_view());
+                    co_return;
+                  });
+  }
   server->OnGet("/", [](uvpp::http::RequestContext& ctx) -> Task<void> {
     (void)co_await ctx.Respond(200, std::string_view(g_body));
     co_return;
