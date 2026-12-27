@@ -257,7 +257,8 @@ TlsContext::TlsContext(TlsOptions options, int* error) : impl_(new Impl) {
 #if defined(SSL_OP_NO_RENEGOTIATION)
   SSL_CTX_set_options(impl_->ctx, SSL_OP_NO_RENEGOTIATION);
 #endif
-  SSL_CTX_set_mode(impl_->ctx, SSL_MODE_RELEASE_BUFFERS);
+  // No SSL_MODE_RELEASE_BUFFERS on the context either: it frees the read buffer
+  // after every drained record, so each record pays a fresh allocation.
   // 默认只保留 AEAD 套件（TLS 1.2）：RC4 / 3DES / NULL / EXPORT / CBC 一律不可协商。
   // 调用方显式提供 cipher_list 时完全覆盖此列表。
   if (impl_->options.cipher_list.empty()) {
@@ -630,8 +631,10 @@ TlsStream::TlsStream(std::shared_ptr<Stream> inner, std::shared_ptr<TlsContext> 
   // inner stream says, never the buffer we have not filled yet.
   BIO_set_mem_eof_return(impl_->rbio, -1);
   SSL_set_bio(impl_->ssl, impl_->rbio, impl_->wbio);
-  SSL_set_mode(impl_->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
-                               SSL_MODE_RELEASE_BUFFERS);
+  // Deliberately not SSL_MODE_RELEASE_BUFFERS: that frees the read buffer once a
+  // record is drained, so the next record pays a fresh ~17 KiB malloc. uWS does
+  // not set it either.
+  SSL_set_mode(impl_->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
   const TlsOptions& options = context_->options();
   if (options.role == TlsRole::kClient) {
