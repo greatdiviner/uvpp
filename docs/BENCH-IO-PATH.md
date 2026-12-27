@@ -529,3 +529,15 @@ UVPP_BENCH_PROF=1  ./build/uvpp_bench_io_path --mode echo-client --port 18100 --
 taskset -c 1 ./build/uvpp_bench_io_path --mode echo-client --port 18100 \
         --conns 8 --requests 500 --assert-alloc-per-request 15
 ```
+
+### 剩余空间的上界：三个测量
+
+**一、框架不是瓶颈。** 同 echo 场景交替五轮：uvpp `echo-buffer` 中位 **220,517**，手写 epoll 的 `ref64` 中位 **134,375** → **164%**。手工 epoll 更低，因为它没有 uvpp 的读写批处理与零拷贝快路径。
+
+**二、单核已饱和。** body 1024、每连接 20000 请求，连接数 1 / 4 / 16 / 32 / 64 / 128 对应 17,977 / **112,519** / 106,532 / 109,324 / 106,088 / 116,601。**4 个连接就到平台**，再加连接不涨。
+
+**三、syscall 层没有免费午餐。** 每请求约 6,300 ns，两次进内核约 3,000 ns。io_uring 批量提交这一条早已实测（`io-uring-bench/`、`IO_URING_EVALUATION.md`）：socket 峰值 1.23 倍、**中位 0.95 倍**，2 vCPU 也装不下 SQPOLL 的轮询核不。所以"换 io_uring 再上 30%"是错的。
+
+**用户态还剩 2–3%**：`Headers` 每请求一次 512 B vector 分配（~80 ns）、`buffer.erase(0,n)` 约 9 次（~50 ns）、响应头约 20 次 `+=`（~40 ns）。**而样本方差是 ±20%**，做了也测不出来；且 `Headers::entries()` 对外返回 `const std::vector<Header>&`，改内联存储是破坏 API。所以不改。
+
+**结论：175% 是"单核 + libuv + TCP loopback"的上限。** 再往上必须换前提——多核（`LoopPool` + `UV_TCP_REUSEPORT` 代码路径已现成，本机 2 vCPU 装不下"worker + 压测客户端"所以验证不了线性度）、io_uring 传输层（实测不划算）、内核旁路（需 root 与专用网卡）。
