@@ -5,9 +5,15 @@
 #include <uvpp/store/postgres/pg_pool.h>
 
 #include <atomic>
+#include <chrono>
+#include <deque>
 #include <string>
+#include <utility>
 
 #include <uvpp/core/error.h>
+#include <uvpp/core/go.h>
+#include <uvpp/core/timer.h>
+#include <uvpp/store/postgres/pg_timeout.h>
 
 namespace uvpp {
 namespace store {
@@ -232,44 +238,237 @@ bool Transaction::active() const noexcept { return active_; }
 
 // ---------------------------------------------------------------------- Pool
 
+namespace {
+
+/// 任务书 §15-6：`53300`（连接数满）后的冷却时长。
+constexpr std::chrono::milliseconds kTooManyConnectionsCooldown{1000};
+
+/// 校验复用连接用的探针（无参数、无 `$n`）。
+const Query& SelectOneQuery() {
+  static const Query query = Query::Make("SELECT 1", std::span<const Param>()).value();
+  return query;
+}
+
+/// 建连失败的原文是否说明服务端连接数已满（`53300` / too many clients / 预留槽位）。
+/// libpq 的 `PQerrorMessage` 把 SQLSTATE 和消息原文都带上，这里按常见措辞匹配。
+bool IsTooManyConnections(const std::string& error_text) noexcept {
+  return error_text.find("53300") != std::string::npos ||
+         error_text.find("too many clients") != std::string::npos ||
+         error_text.find("remaining connection slots are reserved") != std::string::npos;
+}
+
+/// 把预算内读到的错误还原成调用方看得懂的原因码：`Timeout` 自己的表到点 → `UV_ETIMEDOUT`；
+/// 父 token 取消 → 父原因（缺省 `UV_ECANCELED`）。
+int MapDeadlineError(const Timeout& timeout, int error) noexcept {
+  if (error != UV_ECANCELED) return error;
+  if (timeout.expired()) return UV_ETIMEDOUT;
+  const int reason = timeout.token().reason();
+  return reason != 0 ? reason : UV_ECANCELED;
+}
+
+}  // namespace
+
 struct Pool::Impl {
+  struct Idle {
+    std::shared_ptr<Connection> conn;
+    std::chrono::steady_clock::time_point since;
+  };
+
+  /// 一个挂起的 `Acquire`。归还 / 丢弃 / Close 只负责 `Set()` 事件；等待者醒来后从
+  /// 「复用空闲 → 新建 → 继续等」重跑整个循环，连接不跨手传递。
+  struct Waiter {
+    Event event;
+    bool cancelled = false;
+  };
+
   Loop* loop = nullptr;
   ConnectionOptions conn;
   PoolOptions options;
+  std::deque<Idle> idle;
+  std::deque<std::shared_ptr<Waiter>> waiters;
+  std::size_t total = 0;  ///< 空闲 + 借出 + 建连中
   bool closed = false;
+  /// `53300` 冷却截止时间（`steady_clock`）；此前 `Acquire` 直接 `UV_EAGAIN`。
+  std::chrono::steady_clock::time_point cooldown_until{};
 };
 
 Pool::Pool(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
-Pool::~Pool() = default;
+Pool::~Pool() { Close(); }
 
-// PG5 落地池本体（空闲队列 / FIFO 等待 / acquire_timeout / `SELECT 1` 校验 / `53300` 冷却）。
-// PG4 的池还不可创建（`Pool::Create` 返回 `UV_ENOTSUP`），所以 `Lease` 的 `pool_` 恒为空，
-// `Return` 只会在 PG5 被真正走到；这里先关闭连接，保证不会泄漏句柄。
 Result<std::shared_ptr<Pool>> Pool::Create(Loop* loop, ConnectionOptions conn, PoolOptions options) {
-  (void)loop;
-  (void)conn;
-  (void)options;
-  return Error(UV_ENOTSUP);
+  if (loop == nullptr) return Error(UV_EINVAL);
+  if (options.max_total == 0) return Error(UV_EINVAL);
+  if (options.max_idle > options.max_total) return Error(UV_EINVAL);
+  if (options.acquire_timeout.count() < 0 || options.idle_timeout.count() < 0) return Error(UV_EINVAL);
+  auto impl = std::make_unique<Impl>();
+  impl->loop = loop;
+  impl->conn = std::move(conn);
+  impl->options = options;
+  std::shared_ptr<Pool> pool(new Pool(std::move(impl)));
+  return Result<std::shared_ptr<Pool>>(std::move(pool));
+}
+
+void Pool::WakeOne() noexcept {
+  auto& waiters = impl_->waiters;
+  while (!waiters.empty()) {
+    std::shared_ptr<Impl::Waiter> waiter = waiters.front();
+    waiters.pop_front();
+    if (waiter->cancelled) continue;
+    waiter->event.Set();
+    return;
+  }
 }
 
 void Pool::Return(std::shared_ptr<Connection> conn) noexcept {
-  if (conn) conn->Close();
+  if (!impl_ || !conn) return;
+  auto& impl = *impl_;
+  const bool can_keep = !impl.closed && conn->healthy() && impl.options.max_idle > 0 &&
+                        impl.idle.size() < impl.options.max_idle;
+  if (!can_keep) {
+    conn->Close();
+    if (impl.total > 0) --impl.total;
+    WakeOne();
+    return;
+  }
+  impl.idle.push_back(Impl::Idle{std::move(conn), std::chrono::steady_clock::now()});
+  WakeOne();
 }
 
 Task<Result<Lease>> Pool::Acquire(CancelToken token) {
-  (void)token;
-  co_return Error(UV_ENOTSUP);
+  // 池对象在等待期间必须活着：Acquire 的协程帧持有一份 shared_ptr。
+  std::shared_ptr<Pool> self = shared_from_this();
+  auto& impl = *impl_;
+  if (impl.closed) co_return Error(UV_EBUSY);
+  if (std::chrono::steady_clock::now() < impl.cooldown_until) co_return Error(UV_EAGAIN);
+
+  auto armed = Timeout::Arm(impl.loop, token, impl.options.acquire_timeout);
+  if (!armed) co_return Error(armed.error());
+  Timeout timeout = std::move(*armed);
+
+  bool validation_retried = false;
+  for (;;) {
+    if (impl.closed) {
+      timeout.Disarm();
+      co_return Error(UV_EBUSY);
+    }
+    if (timeout.token().cancelled()) {
+      const int error = MapDeadlineError(timeout, UV_ECANCELED);
+      timeout.Disarm();
+      co_return Error(error);
+    }
+
+    // 1) 复用空闲连接：先淘汰不健康 / 空闲超时的，再按需 SELECT 1 校验。
+    bool retake = false;
+    while (!impl.idle.empty()) {
+      Impl::Idle entry = std::move(impl.idle.front());
+      impl.idle.pop_front();
+      const auto now = std::chrono::steady_clock::now();
+      const bool stale = !entry.conn->healthy() ||
+                         (impl.options.idle_timeout.count() > 0 &&
+                          now - entry.since >= impl.options.idle_timeout);
+      if (stale) {
+        entry.conn->Close();
+        if (impl.total > 0) --impl.total;
+        WakeOne();
+        continue;
+      }
+      if (impl.options.validate_on_acquire) {
+        auto probe = co_await entry.conn->Execute(SelectOneQuery(), timeout.token());
+        if (!probe) {
+          const int failure = MapDeadlineError(timeout, probe.error());
+          if (entry.conn->healthy()) entry.conn->Poison();
+          entry.conn->Close();
+          if (impl.total > 0) --impl.total;
+          WakeOne();
+          // 预算用完（或调用方取消）就不再重取，直接返回原因码。
+          if (timeout.token().cancelled() || failure == UV_ETIMEDOUT) {
+            timeout.Disarm();
+            co_return Error(failure);
+          }
+          if (validation_retried) {
+            timeout.Disarm();
+            co_return Error(failure);
+          }
+          validation_retried = true;
+          retake = true;
+          break;
+        }
+      }
+      timeout.Disarm();
+      co_return Result<Lease>(Lease(std::move(entry.conn), std::move(self)));
+    }
+    if (retake) continue;
+
+    // 2) 新建连接：整个 Acquire 预算覆盖建连 + 会话初始化。
+    if (impl.total < impl.options.max_total) {
+      ++impl.total;
+      ConnectionOptions conn_options = impl.conn;
+      std::string error_text;
+      auto connected =
+          co_await Connection::Create(impl.loop, std::move(conn_options), timeout.token(), &error_text);
+      if (!connected) {
+        if (impl.total > 0) --impl.total;
+        WakeOne();
+        const int error = MapDeadlineError(timeout, connected.error());
+        // 53300：连接数满，置 1 s 冷却，冷却期内的 Acquire 直接 UV_EAGAIN。
+        if (IsTooManyConnections(error_text)) {
+          impl.cooldown_until = std::chrono::steady_clock::now() + kTooManyConnectionsCooldown;
+        }
+        timeout.Disarm();
+        co_return Error(error);
+      }
+      timeout.Disarm();
+      co_return Result<Lease>(Lease(std::move(connected.value()), std::move(self)));
+    }
+
+    // 3) 达到 max_total：进 FIFO 等待队列。
+    auto waiter = std::make_shared<Impl::Waiter>();
+    impl.waiters.push_back(waiter);
+    auto waited = co_await waiter->event.Wait(timeout.token());
+    if (!waited) {
+      waiter->cancelled = true;
+      auto& waiters = impl.waiters;
+      for (auto it = waiters.begin(); it != waiters.end(); ++it) {
+        if (it->get() == waiter.get()) {
+          waiters.erase(it);
+          break;
+        }
+      }
+      const int error = MapDeadlineError(timeout, waited.error());
+      timeout.Disarm();
+      co_return Error(error);
+    }
+  }
 }
 
-std::size_t Pool::idle() const noexcept { return 0; }
+std::size_t Pool::idle() const noexcept { return impl_ ? impl_->idle.size() : 0; }
 
-std::size_t Pool::total() const noexcept { return 0; }
+std::size_t Pool::total() const noexcept { return impl_ ? impl_->total : 0; }
 
-void Pool::Clear() noexcept {}
+void Pool::Clear() noexcept {
+  if (!impl_) return;
+  auto& impl = *impl_;
+  const std::size_t dropped = impl.idle.size();
+  for (auto& entry : impl.idle) entry.conn->Close();
+  impl.idle.clear();
+  impl.total = impl.total > dropped ? impl.total - dropped : 0;
+}
 
 void Pool::Close() noexcept {
-  if (impl_) impl_->closed = true;
+  if (!impl_) return;
+  auto& impl = *impl_;
+  impl.closed = true;
+  const std::size_t dropped = impl.idle.size();
+  for (auto& entry : impl.idle) entry.conn->Close();
+  impl.idle.clear();
+  impl.total = impl.total > dropped ? impl.total - dropped : 0;
+  while (!impl.waiters.empty()) {
+    std::shared_ptr<Impl::Waiter> waiter = impl.waiters.front();
+    impl.waiters.pop_front();
+    waiter->cancelled = true;  // 只是唤醒去看 closed 标志，不再交接连接
+    waiter->event.Set();
+  }
 }
 
 }  // namespace postgres

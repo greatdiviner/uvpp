@@ -151,6 +151,17 @@ class FakePgServer {
     handler_ = std::move(handler);
   }
 
+  /// 让 Startup 以 FATAL 错误拒绝（如 `53300` "sorry, too many clients already"）；
+  /// 传空 state 取消拒绝。只影响之后的新连接。
+  void SetStartupError(std::string sqlstate, std::string message) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    startup_error_state_ = std::move(sqlstate);
+    startup_error_message_ = std::move(message);
+  }
+
+  /// 已完成 Startup 握手的连接数（每次成功建连 +1；不随断开减少）。
+  int connections() const { return connections_.load(std::memory_order_acquire); }
+
   /// 断开当前所有客户端连接（"杀连接"用）；下一个 accept 循环继续服务新连接。
   void DropClients() {
     std::lock_guard<std::mutex> lock(clients_mutex_);
@@ -541,7 +552,39 @@ class FakePgServer {
     }
     if (code != 196608u) return;  // 只支持 protocol 3.0
 
-    // Startup 应答：AuthenticationOk + ParameterStatus ×9 + BackendKeyData + ReadyForQuery。
+    // Startup 拒绝（FATAL）：如 53300 "sorry, too many clients already"。
+    {
+      std::string reject_state;
+      std::string reject_message;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        reject_state = startup_error_state_;
+        reject_message = startup_error_message_;
+      }
+      if (!reject_state.empty()) {
+        std::string out;
+        std::string body;
+        body.push_back('S');
+        body.append("FATAL");
+        body.push_back('\0');
+        body.push_back('V');
+        body.append("FATAL");
+        body.push_back('\0');
+        body.push_back('C');
+        body.append(reject_state);
+        body.push_back('\0');
+        body.push_back('M');
+        body.append(reject_message);
+        body.push_back('\0');
+        body.push_back('\0');
+        AppendMessage(out, 'E', body);
+        (void)SendAll(sock, out);
+        return;
+      }
+    }
+    connections_.fetch_add(1, std::memory_order_release);
+
+    // Startup 应答：AuthenticationOk + ParameterStatus ×10 + BackendKeyData + ReadyForQuery。
     {
       std::string out;
       std::string auth;
@@ -707,6 +750,9 @@ class FakePgServer {
 
   mutable std::mutex mutex_;
   Handler handler_;
+  std::string startup_error_state_;
+  std::string startup_error_message_;
+  std::atomic<int> connections_{0};
   std::vector<std::string> queries_;
   int cancel_requests_ = 0;
   std::int32_t last_cancel_pid_ = 0;

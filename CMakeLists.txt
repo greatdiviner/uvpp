@@ -1303,7 +1303,7 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_POSTGRES)
     target_sources(uvpp_tests PRIVATE tests/unit/store/test_pg_error.cc tests/unit/store/test_pg_result.cc
                                      tests/unit/store/test_pg_param.cc tests/unit/store/test_pg_connection.cc
-                                     tests/unit/store/test_pg_tx.cc)
+                                     tests/unit/store/test_pg_tx.cc tests/unit/store/test_pg_pool.cc)
   endif()
   if(UVPP_TLS AND UVPP_DTLS)
     target_sources(uvpp_tests PRIVATE tests/unit/transport/test_dtls.cc)

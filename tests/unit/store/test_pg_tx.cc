@@ -822,27 +822,33 @@ UVPP_TEST(pg_tx, begin_rejects_empty_and_unhealthy_lease) {
   thread.Join();
 }
 
-// ------------------------------------------------------------- Pool / Retry（PG5 才活）
+// ------------------------------------------------------------- Pool / Retry（PG5 起走真池）
 
 Task<uvpp::Result<void>> RetryBodyProbe(Transaction&) { co_return uvpp::Result<void>(); }
 
-/// 编译期实例化 `RetryTransaction` 的模板体：PG4 只会走到 `Pool::Acquire` 返回
-/// `UV_ENOTSUP` 的分支，整段重试语义等 PG5 的真池落地后在有池用例里验收。
+/// 编译期实例化 `RetryTransaction` 的模板体；整段重试语义在 `test_pg_pool.cc`
+/// （`pg_pool.retry_transaction_retries_serialization_failure`）上跑真池验收。
 void InstantiateRetryTransaction(Pool& pool) {
   (void)uvpp::store::postgres::RetryTransaction(pool, IsolationLevel::kReadCommitted, 2,
                                                 &RetryBodyProbe);
 }
 
-UVPP_TEST(pg_tx, pool_create_is_still_not_supported_in_pg4) {
+UVPP_TEST(pg_tx, pool_create_is_available_after_pg5) {
   (void)&InstantiateRetryTransaction;
   FakePgServer server;
   LoopThread thread("uvpp.pg.tx.pool");
   CHECK_EQ(thread.Start(), 0);
   Loop* loop = thread.loop();
 
+  // PG5 落地后 `Pool::Create` 对合法参数返回可用的池（占位 `UV_ENOTSUP` 已移除），
+  // 状态机细节见 `test_pg_pool.cc`。
   auto pool = Pool::Create(loop, FakeOptions(server.port()), PoolOptions{});
-  CHECK_TRUE(!pool.has_value());
-  if (!pool) CHECK_EQ(pool.error(), UV_ENOTSUP);
+  CHECK_TRUE(pool.has_value());
+  if (pool) {
+    CHECK_EQ(pool.value()->idle(), 0u);
+    CHECK_EQ(pool.value()->total(), 0u);
+    loop->RunInLoopSync([&]() { pool.value()->Close(); });
+  }
 
   thread.Stop();
   thread.Join();

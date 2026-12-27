@@ -150,6 +150,23 @@ class UVPP_API Transaction {
   bool needs_rollback_ = false;
 };
 
+/// 连接池（**per-loop**：一个 loop 一个池，所有方法只在池的 loop 线程上调用；
+/// `PGconn` 不可跨线程并发使用）。
+///
+/// * `Create`：参数校验失败返回 `UV_EINVAL`（`loop` 为空、`max_total == 0`、
+///   `max_idle > max_total`、`acquire_timeout` / `idle_timeout` 为负）。
+/// * `Acquire` 顺序：① 复用空闲连接（先淘汰 `!healthy()` 或空闲超过 `idle_timeout` 的；
+///   `validate_on_acquire` 时发 `SELECT 1`，失败销毁后**最多重取一次**）→
+///   ② `total < max_total` 时在本次 `acquire_timeout` 预算内新建（`Connection::Create`）→
+///   ③ 否则进 FIFO 等待队列，由归还 / 连接销毁唤醒后从 ① 重跑。
+/// * `acquire_timeout` 是整个 `Acquire` 的总预算（等待 + 建连 + 校验）；到点 `UV_ETIMEDOUT`，
+///   调用方 `token` 取消返回其原因码（缺省 `UV_ECANCELED`）。
+/// * `53300`（连接数满）：建连失败的 `error_text` 命中 `53300` / `too many clients` /
+///   `remaining connection slots are reserved` 时置 1 s 冷却，冷却期内 `Acquire` 直接
+///   `UV_EAGAIN`（不发起建连）；首次失败仍返回原始建连错误码。
+/// * `idle_timeout` 是**惰性**淘汰：空闲表项在下一次 `Acquire` 弹出时判断过期并关闭
+///   （与 `store::redis::Pool` 同形），不额外挂表；`idle()` 因此在过期后、下次 `Acquire`
+///   前仍计入已过期的连接。
 class UVPP_API Pool final : public std::enable_shared_from_this<Pool> {
  public:
   static Result<std::shared_ptr<Pool>> Create(Loop* loop, ConnectionOptions conn,
@@ -161,9 +178,10 @@ class UVPP_API Pool final : public std::enable_shared_from_this<Pool> {
 
   /// 优先复用空闲连接，其次在 `total < max_total` 时新建，否则进 FIFO 等待。
   /// 等待超 `acquire_timeout` 返回 `UV_ETIMEDOUT`；token 取消返回 `UV_ECANCELED`；
-  /// `53300` 冷却期内直接 `UV_EAGAIN`。
+  /// `53300` 冷却期内直接 `UV_EAGAIN`；池已关闭返回 `UV_EBUSY`。
   Task<Result<Lease>> Acquire(CancelToken token = {});
 
+  /// 当前空闲连接数 / 存活连接数（空闲 + 借出 + 建连中）。
   std::size_t idle() const noexcept;
   std::size_t total() const noexcept;
 
@@ -176,8 +194,11 @@ class UVPP_API Pool final : public std::enable_shared_from_this<Pool> {
   friend class Lease;
   struct Impl;
   explicit Pool(std::unique_ptr<Impl> impl) noexcept;
-  /// 归还一条已经复位好的健康连接（`Lease::ResetAndReturn` 调用）。
+  /// 归还一条已经复位好的连接（`Lease::ResetAndReturn` 调用）：健康且池未关、空闲表
+  /// 未满（`max_idle > 0`）→ 入空闲队列；否则关闭并 `--total`。之后唤醒一个 FIFO 等待者。
   void Return(std::shared_ptr<Connection> conn) noexcept;
+  /// 唤醒队首未取消的等待者（`Event::Set` 只是重新调度；等待者醒来后从 ① 重跑）。
+  void WakeOne() noexcept;
 
   std::unique_ptr<Impl> impl_;
 };
