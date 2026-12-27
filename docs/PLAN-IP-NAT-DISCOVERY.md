@@ -1,6 +1,6 @@
 # PLAN-IP-NAT-DISCOVERY：IPv4/IPv6 可用性探测与 NAT 两轴行为判定
 
-> 状态：**部分实现（v5.4.0 已落地本地能力/标签推导、四套接字 Responder 与主 socket `DiscoverNatProfile`；缓存 TTL/网络变更失效、P2P/调度对接、netns 与跨平台真机验证待续；计划原定依赖 `PLAN-CLOCK` 的 `clock::uptime_ns()`，当前暂用 `MonotonicNanos()` 并标记替换点）**。
+> 状态：**部分实现（v5.4.0 已落地本地能力/标签推导、四套接字 Responder 与主 socket `DiscoverNatProfile`；缓存 TTL/网络变更失效、P2P/调度对接、netns 与跨平台真机验证待续；计划原定依赖 `PLAN-CLOCK` 的 `clock::uptime_ns()`，v5.20.0 已改为 `clock::uptime_ns()`）**。
 > 输入需求：判断本机 IPv4 / IPv6 的可用状态（区分「有地址」「能出网」「能被连」），判定每个地址族的 NAT 映射/过滤两轴行为，提供自建 STUN 探测服务端（RFC 5780 行为发现、双栈、双 IP、双端口），输出结构化结果供 P2P 建联、调度排序与拨测诊断使用。
 > 定位：在现有 `p2p::stun::`（RFC 5389 Binding + RFC 5780 `Discover` + `Responder`）之上，补齐**本机四层能力探测、IPv6 地址分类、两轴行为→标签推导、完整 2×2 探测服务端、双族探测状态机与 P2P/调度对接**；保持无 C++ 异常、纯错误码、零第三方依赖、与现有 `p2p::Socket` 单端口复用模型一致。
 

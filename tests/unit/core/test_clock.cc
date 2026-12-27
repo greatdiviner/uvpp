@@ -9,13 +9,29 @@
 
 #include <uv.h>
 
+#include <atomic>
 #include <chrono>
+#include <cstring>
 #include <string>
 #include <thread>
 
 namespace {
 
 using namespace std::chrono_literals;
+
+std::atomic<std::uint64_t> g_fake_now{0};
+
+uvpp::Result<uvpp::clock::Nanos> FakeClockSource() {
+  return g_fake_now.load(std::memory_order_acquire);
+}
+
+uvpp::Result<uvpp::clock::Nanos> FailingClockSource() { return uvpp::Error(UV_EIO); }
+
+struct ClockOverrideGuard {
+  explicit ClockOverrideGuard(uvpp::clock_type type) : type_(type) {}
+  ~ClockOverrideGuard() { uvpp::clock::SetSourceForTest(type_, nullptr); }
+  uvpp::clock_type type_;
+};
 
 }  // namespace
 
@@ -110,4 +126,80 @@ UVPP_TEST(clock, duration_helpers) {
   CHECK_EQ(uvpp::NanosFromSeconds(0.25), 250000000u);
   CHECK_EQ(uvpp::NanosFromSeconds(0.0), 0u);
   CHECK_EQ(uvpp::NanosFromSeconds(-3.0), 0u);
+}
+
+UVPP_TEST(clock, uptime_and_continuous_move_forward) {
+  const auto up1 = uvpp::clock::uptime_ns();
+  const auto up2 = uvpp::clock::continuous_ns();
+  CHECK_TRUE(up1.has_value());
+  CHECK_TRUE(up2.has_value());
+  std::this_thread::sleep_for(5ms);
+  const auto up3 = uvpp::clock::uptime_ns();
+  const auto cont2 = uvpp::clock::continuous_ns();
+  CHECK_TRUE(up3.has_value());
+  CHECK_TRUE(cont2.has_value());
+  CHECK(*up3 > *up1);
+  CHECK(*cont2 > *up2);
+  CHECK_GE(*up3 - *up1, uvpp::NanosFromMillis(3));
+  CHECK_GE(*cont2 - *up2, uvpp::NanosFromMillis(3));
+
+  const auto via = uvpp::clock::now_ns(uvpp::clock_type::uptime);
+  const auto viac = uvpp::clock::now_ns(uvpp::clock_type::continuous);
+  CHECK_TRUE(via.has_value());
+  CHECK_TRUE(viac.has_value());
+  CHECK(*via >= *up1);
+  CHECK(*viac >= *up2);
+}
+
+UVPP_TEST(clock, capabilities_are_idempotent_and_name_the_linux_backends) {
+  const auto& a = uvpp::clock::Capabilities();
+  const auto& b = uvpp::clock::Capabilities();
+  CHECK_TRUE(&a == &b);
+  CHECK_TRUE(a.uptime_available);
+  CHECK_TRUE(a.continuous_available);
+  CHECK_TRUE(a.uptime_backend != nullptr && a.uptime_backend[0] != '\0');
+  CHECK_TRUE(a.continuous_backend != nullptr && a.continuous_backend[0] != '\0');
+#if defined(__linux__)
+  CHECK_EQ(std::strcmp(a.uptime_backend, "CLOCK_MONOTONIC"), 0);
+  CHECK_EQ(a.continuous_degraded, std::strcmp(a.continuous_backend, "CLOCK_BOOTTIME") != 0);
+#endif
+}
+
+UVPP_TEST(clock, injected_failure_returns_negative_error_never_zero) {
+  {
+    ClockOverrideGuard guard(uvpp::clock_type::continuous);
+    uvpp::clock::SetSourceForTest(uvpp::clock_type::continuous, &FailingClockSource);
+    const auto failed = uvpp::clock::continuous_ns();
+    CHECK_FALSE(failed.has_value());
+    CHECK_EQ(failed.error(), static_cast<int>(UV_EIO));
+    const auto via_now = uvpp::clock::now_ns(uvpp::clock_type::continuous);
+    CHECK_FALSE(via_now.has_value());
+    CHECK_EQ(via_now.error(), static_cast<int>(UV_EIO));
+    // The other clock is untouched.
+    CHECK_TRUE(uvpp::clock::uptime_ns().has_value());
+  }
+  CHECK_TRUE(uvpp::clock::continuous_ns().has_value());
+
+  {
+    ClockOverrideGuard guard(uvpp::clock_type::uptime);
+    uvpp::clock::SetSourceForTest(uvpp::clock_type::uptime, &FailingClockSource);
+    const auto failed = uvpp::clock::uptime_ns();
+    CHECK_FALSE(failed.has_value());
+    CHECK_EQ(failed.error(), static_cast<int>(UV_EIO));
+    CHECK_EQ(uvpp::MonotonicNanos(), 0u);
+  }
+  CHECK_TRUE(uvpp::clock::uptime_ns().has_value());
+}
+
+UVPP_TEST(clock, injected_source_drives_now_ns) {
+  g_fake_now.store(123456789ULL, std::memory_order_release);
+  ClockOverrideGuard guard(uvpp::clock_type::continuous);
+  uvpp::clock::SetSourceForTest(uvpp::clock_type::continuous, &FakeClockSource);
+  const auto first = uvpp::clock::continuous_ns();
+  CHECK_TRUE(first.has_value());
+  CHECK_EQ(*first, 123456789ULL);
+  g_fake_now.store(987654321ULL, std::memory_order_release);
+  const auto second = uvpp::clock::now_ns(uvpp::clock_type::continuous);
+  CHECK_TRUE(second.has_value());
+  CHECK_EQ(*second, 987654321ULL);
 }

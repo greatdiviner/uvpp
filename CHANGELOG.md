@@ -1,3 +1,21 @@
+## 5.20.0 — 2026-12-28
+
+### core：跨平台双时钟抽象与 `continuous` 定时器冻结补偿（PLAN-CLOCK）
+
+- **双时钟 API**（`include/uvpp/core/clock.h`）：新增 `enum class clock_type { uptime, continuous }` 与 `uvpp::clock::{Nanos, Capabilities, uptime_ns, continuous_ns, now_ns, Capabilities, SetSourceForTest}`。`uptime` 在系统休眠时暂停（协议栈默认：KCP/QUIC 重传、心跳、RTT、ICE/P2P 探测、限速、优雅关闭）；`continuous` 在休眠期间继续递增（会话有效期、离线/部署任务、缓存 TTL）。两者都不是墙钟；日志/自然时间对齐继续用 `UnixMillis()`/`FormatRfc3339()`。`MonotonicNanos()` 保留并委托 `clock::uptime_ns()`（读取失败返回 0）。
+- **平台适配**（`src/core/clock.cc`，公共头不引入平台头、`core` 层零新增依赖）：
+  - Linux / Android：`CLOCK_MONOTONIC` / `CLOCK_BOOTTIME`；无 `CLOCK_BOOTTIME` 或读取失败时降级到 `CLOCK_MONOTONIC` 并置 `continuous_degraded`，`clock_gettime` 失败转负 libuv 错误码（不返回 0/垃圾值）。
+  - Darwin：`mach_absolute_time` / `mach_continuous_time` + `mach_timebase_info`（`__int128` 或分步换算；低 deployment target 编译期降级 `mach_absolute_time` 并标 degraded）。
+  - Windows：`QueryPerformanceCounter` / 运行时探测 `QueryUnbiasedInterruptTimePrecise`（不可用降级 `GetTickCount64`，标 degraded）。
+  - `Capabilities()` 进程内幂等、线程安全；降级/不可用时向 stderr 打印一次告警（`core` 不依赖 observability 日志，调用方也可按 `Capabilities()` 结构化记录）；`SetSourceForTest` 仅用于注入读源与失败。
+- **Timer / Loop 时钟源**：
+  - `Timer::Options { clock_type clock = uptime; bool self_closing = false; }`、`Timer::Create(loop, options, error)`、`Start(delay, cb, clock_type)` / `Start(delay, repeat, cb, clock_type)`、`clock()`；旧签名/默认 `uptime` 行为不变。
+  - `Loop::RunAfter/RunEvery(delay, cb, clock_type, int* error = nullptr)` 重载、`MakeTimer(clock_type, int*)`（原第三参是 `int* error`，带时钟源版本采用重载不破坏现有调用）。
+  - `uptime` 路径继续直接复用 `uv_timer_t`；`continuous` 路径为每个 loop 维护按 `(deadline_ns, sequence)` 排序的注册表，Timer 自身 `uv_timer_t` 仅作唤醒器。loop 内建一个 **unref 内部 `uv_prepare_t`**（不计入 `OpenHandleCount`、不阻止空闲 loop 退出），在每次 libuv 迭代开始调用 `detail::PollContinuousTimers(loop)`：按一次连续时钟快照批量触发到期回调，一次性定时器按 deadline 顺序逐个触发，重复定时器合并错过周期推进到下一个未来周期（不风暴）；回调内 Stop 的定时器同批不再触发，新建/重启的定时器以每 loop 迭代序号推迟到下一轮；`Stop/Close/loop 析构` 从注册表移除。不承诺后台唤醒/冻结期间执行，恢复后的补偿发生在下一次 loop 迭代开始。
+  - 协议/业务口径：`src/p2p/ip_capability.cc` 探测时间戳改用 `clock::uptime_ns()`；`MonotonicNanos()` 保留为兼容包装。
+- **测试**：`tests/unit/core/test_clock.cc` +4（双时钟单调/差值、Linux 后端名与 `Capabilities()` 幂等、失败注入返回 `UV_EIO` 且 `MonotonicNanos()==0`、注入源驱动）；`tests/unit/core/test_timer.cc` +5（真实时钟 continuous、Options/Start/Again/Stop/due_in/repeat/clock、30 分钟冻结批量补偿顺序/coalesce/Stop/回调内新建下一轮、失败注入与工厂重载、RunAfter/RunEvery）。
+- **文档**：`docs/PLAN-CLOCK.md` 标已实现（v5.20.0，原目标 v5.4.0）并补 §12 落地记录；README / README.zh-CN / `docs/DESIGN.md` / `docs/LAYOUT-MAP.md` / `docs/API-REFERENCE.md` / `docs/SUPPORTED_PLATFORMS.md` 增双时钟选择表、最小示例与平台降级矩阵；`docs/PLAN-IP-NAT-DISCOVERY.md` 更新计时替换说明。
+- **实测（本机 Linux x86_64 / g++ 11.4 / 2 核，版本串 `5.20.0`）**：`clock` 12 tests, 0 failed；`timer` 13 tests, 0 failed；ON 全量（`build-pg/`）**1348 tests, 0 failed**；OFF 全量（`build/`）**1127 tests, 0 failed**；ASan+UBSan（clock/timer 测试 + `src/core/{clock,timer,loop}.cc`）**21 tests, 0 failed**，无报告；`check_layers.py` OK（0 new / 42 grandfathered）；`check_include_guards.py` 228 头全部 `#pragma once`；`nm -C build-pg/libuvpp.a | grep -c 'uvpp::clock::'` = 9，版本串 `5.20.0`。rebase 到并发提交 `e9eb73a`（v5.19.2）后按最终代码树复测：ON 1348 / OFF 1127 / ASan+UBSan 21 全部 0 failed，层检查与 include guard 检查通过。Windows x86_64 / macOS arm64 / iOS arm64 / Android aarch64 本机不可实机编译运行，平台分支按代码路径与编译期保护实现，**待对应平台 CI/真机验证**。
 ## 5.19.2 — 2026-12-28
 
 ### perf(ws)：帧被读批次截断时不再掉进通用慢路径，并补上常驻的 WS 分段计数器

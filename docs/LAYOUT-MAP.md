@@ -239,3 +239,11 @@
 | 头文件 | 说明 |
 | --- | --- |
 | `<uvpp/core/util/codec.h>` | 统一二进制编解码工具 `uvpp::util::codec`（经 `<uvpp/core.h>` 收录；内部细节头在 `include/uvpp/core/detail/codec/`，非独立 API 承诺） |
+
+
+## v5.20.0 双时钟（PLAN-CLOCK）
+
+- `include/uvpp/core/clock.h`：`clock_type`、`uvpp::clock::{uptime_ns, continuous_ns, now_ns, Capabilities, SetSourceForTest}`；`MonotonicNanos()` 委托 uptime。
+- `src/core/clock.cc`：POSIX / Darwin / Windows 平台时钟适配与降级诊断（公共头不引入平台头，core 零新增依赖）。
+- `include/uvpp/core/timer.h` + `src/core/timer.cc`：`Timer::Options` / `Start(..., clock_type)` / `clock()`，continuous 截止时间注册表与 `PollContinuousTimers` 补偿。
+- `include/uvpp/core/loop.h` + `src/core/loop.cc`：`RunAfter/RunEvery(..., clock_type)` 重载、`MakeTimer(clock_type)` 与内部 unref `uv_prepare_t`（每次 libuv 迭代开始的连续定时器检查，不计入 `OpenHandleCount`）。

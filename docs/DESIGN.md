@@ -5410,9 +5410,26 @@ UDP `connect()` 路由可达性），不发送任何数据报；网卡列表复�
 `alternative_nodes`：主服务端无 alternates 时用若干独立节点只测 mapping，filtering 保持 unknown。
 
 **验证与后续**：新增 `tests/unit/p2p/test_nat_discovery.cc` 7 项；全量 900 项 0 失败、
-`check_layers.py` OK。当前计时使用 `MonotonicNanos()`，待 `PLAN-CLOCK` 落地后替换为
-`clock::uptime_ns()`；缓存 TTL/网络变更失效、P2P/调度上报对接、独立服务端示例与 netns/真机验证
-保留在 `docs/PLAN-IP-NAT-DISCOVERY.md` §16 待办。
+`check_layers.py` OK。v5.20.0 起计时使用 `clock::uptime_ns()`（`MonotonicNanos()` 保留为其兼容包装）；
+缓存 TTL/网络变更失效、P2P/调度上报对接、独立服务端示例与 netns/真机验证保留在
+`docs/PLAN-IP-NAT-DISCOVERY.md` §16 待办。
+
+### 17.x 双时钟与连续时钟定时器（v5.20.0）
+
+`uvpp::clock` 提供两条单调时钟：`clock_type::uptime`（系统休眠暂停；Linux/Android `CLOCK_MONOTONIC`、
+Darwin `mach_absolute_time`、Windows `QueryPerformanceCounter`）与 `clock_type::continuous`（休眠继续
+计入；Linux/Android `CLOCK_BOOTTIME`、Darwin `mach_continuous_time`、Windows
+`QueryUnbiasedInterruptTimePrecise`，不可用时降级并在 `clock::Capabilities()` 标记 `continuous_degraded`）。
+读取失败返回 `Result<Nanos>` 负错误码，不返回伪造的 0；`MonotonicNanos()` 委托 `clock::uptime_ns()`。
+
+`Timer` 默认仍走 `uptime`（行为与 libuv 完全一致）。选择 `continuous` 时，`src/core/timer.cc` 为每个
+loop 维护独立截止时间表（`(deadline_ns, sequence)` 排序），Timer 自身的 `uv_timer_t` 只作为唤醒器；
+`Loop` 内建一个 unref 的内部 `uv_prepare_t`，每次 libuv 迭代开始调用
+`detail::PollContinuousTimers(loop)`，基于一次连续时钟快照批量触发到期回调：一次性按 deadline 顺序
+逐个触发，重复定时器合并错过周期并推进到下一个未来周期（不风暴），回调内新建/修改的定时器下一轮
+生效，已 Stop 的不触发。适配实现集中在 `src/core/clock.cc` 与 `src/core/timer.cc`，公共头保持
+`include/uvpp/core/clock.h` / `timer.h`，`core` 层不依赖平台公共头或 observability。不承诺后台唤醒：
+进程冻结期间不执行回调，恢复后的补偿发生在下一次 loop 迭代开始。
 
 ## 18. 明确不做的能力，以及为什么
 

@@ -7,10 +7,24 @@
 
 #include <uvpp/core/error.h>
 
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach_time.h>
+#endif
 
 #include <uv.h>
 
@@ -73,9 +87,296 @@ bool ReadInt(std::string_view text, std::size_t offset, std::size_t length, int*
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Platform monotonic clocks (PLAN-CLOCK). Kept in core/clock.cc so the public
+// header stays free of platform headers and the core layer gains no dependency.
+// ---------------------------------------------------------------------------
+
+using ClockSource = Result<clock::Nanos> (*)();
+
+std::atomic<ClockSource> g_uptime_source{nullptr};
+std::atomic<ClockSource> g_continuous_source{nullptr};
+
+#if defined(_WIN32)
+
+struct QpcState {
+  LONGLONG frequency = 0;
+  bool ok = false;
+};
+
+const QpcState& GetQpc() {
+  static const QpcState state = []() {
+    QpcState s;
+    LARGE_INTEGER f;
+    if (::QueryPerformanceFrequency(&f) != 0 && f.QuadPart > 0) {
+      s.frequency = f.QuadPart;
+      s.ok = true;
+    }
+    return s;
+  }();
+  return state;
+}
+
+int TicksToNanos(ULONGLONG ticks, LONGLONG frequency, clock::Nanos* out) {
+  if (!GetQpc().ok || frequency <= 0) {
+    return UV_EIO;
+  }
+  const auto freq = static_cast<ULONGLONG>(frequency);
+  // Split to avoid 128-bit math (MSVC does not have __int128): ticks/freq
+  // yields whole seconds, the remainder is scaled before division.
+  const ULONGLONG whole = ticks / freq;
+  const ULONGLONG rem = ticks % freq;
+  if (whole > 0xFFFFFFFFFFFFFFFFULL / 1000000000ULL) {
+    return UV_EOVERFLOW;
+  }
+  const ULONGLONG rem_ns = (rem * 1000000000ULL) / freq;
+  *out = whole * 1000000000ULL + rem_ns;
+  return 0;
+}
+
+int ReadUptimeRaw(clock::Nanos* out) {
+  LARGE_INTEGER counter;
+  if (::QueryPerformanceCounter(&counter) == 0) {
+    return UV_EIO;
+  }
+  return TicksToNanos(static_cast<ULONGLONG>(counter.QuadPart), GetQpc().frequency, out);
+}
+
+int ReadContinuousRaw(clock::Nanos* out, bool* degraded) {
+  using UnbiasedFn = BOOL(WINAPI*)(PULONGLONG);
+  static const UnbiasedFn fn = []() -> UnbiasedFn {
+    HMODULE kernel = ::GetModuleHandleW(L"kernel32.dll");
+    if (kernel == nullptr) {
+      return nullptr;
+    }
+    return reinterpret_cast<UnbiasedFn>(
+        ::GetProcAddress(kernel, "QueryUnbiasedInterruptTimePrecise"));
+  }();
+  if (fn != nullptr) {
+    ULONGLONG ticks = 0;
+    if (fn(&ticks) != 0) {
+      // QueryUnbiasedInterruptTimePrecise returns 100ns units.
+      *out = ticks * 100ULL;
+      *degraded = false;
+      return 0;
+    }
+  }
+  // Windows 7 / Server 2008 R2 fallback: millisecond granularity and it does
+  // not include sleep time - report degraded instead of hiding the difference.
+  *out = static_cast<clock::Nanos>(::GetTickCount64()) * 1000000ULL;
+  *degraded = true;
+  return 0;
+}
+
+constexpr const char* kUptimeBackend = "QueryPerformanceCounter";
+constexpr const char* kContinuousBackend = "QueryUnbiasedInterruptTimePrecise";
+
+#elif defined(__APPLE__)
+
+bool MachTimebase(uint32_t* numer, uint32_t* denom) {
+  static const bool ok = []() {
+    mach_timebase_info_data_t info{};
+    if (mach_timebase_info(&info) != KERN_SUCCESS || info.denom == 0) {
+      return false;
+    }
+    return true;
+  }();
+  if (!ok) {
+    return false;
+  }
+  static const mach_timebase_info_data_t info = []() {
+    mach_timebase_info_data_t i{};
+    mach_timebase_info(&i);
+    return i;
+  }();
+  *numer = info.numer;
+  *denom = info.denom;
+  return true;
+}
+
+int MachToNanos(std::uint64_t ticks, clock::Nanos* out) {
+  uint32_t numer = 0, denom = 0;
+  if (!MachTimebase(&numer, &denom)) {
+    return UV_EIO;
+  }
+  if (numer == denom) {
+    *out = ticks;
+    return 0;
+  }
+#if defined(__SIZEOF_INT128__)
+  const unsigned __int128 product = static_cast<unsigned __int128>(ticks) * numer;
+  *out = static_cast<clock::Nanos>(product / denom);
+  return 0;
+#else
+  // Split into whole seconds and remainder so 64-bit math cannot overflow.
+  const std::uint64_t seconds = ticks / 1000000000ULL;
+  const std::uint64_t rest = ticks % 1000000000ULL;
+  *out = seconds * numer * 1000000000ULL / denom + rest * numer / denom;
+  return 0;
+#endif
+}
+
+int ReadUptimeRaw(clock::Nanos* out) { return MachToNanos(mach_absolute_time(), out); }
+
+int ReadContinuousRaw(clock::Nanos* out, bool* degraded) {
+#if (defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 101200) || \
+    (defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED >= 100000) || \
+    (defined(__TV_OS_VERSION_MIN_REQUIRED) && __TV_OS_VERSION_MIN_REQUIRED >= 100000) || \
+    (defined(__WATCH_OS_VERSION_MIN_REQUIRED) && __WATCH_OS_VERSION_MIN_REQUIRED >= 30000)
+  *degraded = false;
+  return MachToNanos(mach_continuous_time(), out);
+#else
+  *degraded = true;
+  return MachToNanos(mach_absolute_time(), out);
+#endif
+}
+
+constexpr const char* kUptimeBackend = "mach_absolute_time";
+constexpr const char* kContinuousBackend = "mach_continuous_time";
+
+#else  // POSIX (Linux, Android, BSD)
+
+timespec NowSpec(clockid_t id, int* error) {
+  timespec ts{};
+  if (clock_gettime(id, &ts) != 0) {
+    *error = uv_translate_sys_error(errno);
+    if (*error >= 0) {
+      *error = UV_EIO;
+    }
+    return ts;
+  }
+  *error = 0;
+  return ts;
+}
+
+clock::Nanos SpecToNanos(const timespec& ts) {
+  return static_cast<clock::Nanos>(ts.tv_sec) * 1000000000ULL + static_cast<clock::Nanos>(ts.tv_nsec);
+}
+
+int ReadUptimeRaw(clock::Nanos* out) {
+  int error = 0;
+  const timespec ts = NowSpec(CLOCK_MONOTONIC, &error);
+  if (error != 0) {
+    return error;
+  }
+  *out = SpecToNanos(ts);
+  return 0;
+}
+
+int ReadContinuousRaw(clock::Nanos* out, bool* degraded) {
+#if defined(CLOCK_BOOTTIME)
+  int error = 0;
+  const timespec ts = NowSpec(CLOCK_BOOTTIME, &error);
+  if (error == 0) {
+    *out = SpecToNanos(ts);
+    *degraded = false;
+    return 0;
+  }
+#endif
+  // Kernel without CLOCK_BOOTTIME: degrade to the uptime clock (pauses during
+  // suspend) and report it through Capabilities().continuous_degraded.
+  const int rc = ReadUptimeRaw(out);
+  if (rc == 0) {
+    *degraded = true;
+  }
+  return rc;
+}
+
+#if defined(CLOCK_BOOTTIME)
+constexpr const char* kUptimeBackend = "CLOCK_MONOTONIC";
+constexpr const char* kContinuousBackend = "CLOCK_BOOTTIME";
+#else
+constexpr const char* kUptimeBackend = "CLOCK_MONOTONIC";
+constexpr const char* kContinuousBackend = "CLOCK_MONOTONIC (fallback)";
+#endif
+
+#endif
+
+const char* ContinuousBackendName(bool degraded) {
+#if defined(_WIN32)
+  return degraded ? "GetTickCount64 (fallback)" : kContinuousBackend;
+#elif defined(__APPLE__)
+  return degraded ? "mach_absolute_time (fallback)" : kContinuousBackend;
+#else
+  return degraded ? "CLOCK_MONOTONIC (fallback)" : kContinuousBackend;
+#endif
+}
+
+struct clock::Capabilities ProbeCapabilities() {
+  struct clock::Capabilities caps;
+  clock::Nanos value = 0;
+  caps.uptime_available = ReadUptimeRaw(&value) == 0;
+  caps.uptime_backend = kUptimeBackend;
+  bool degraded = false;
+  caps.continuous_available = ReadContinuousRaw(&value, &degraded) == 0;
+  caps.continuous_degraded = degraded;
+  caps.continuous_backend = ContinuousBackendName(degraded);
+  // Emit the one-time degradation notice here (called once from the static
+  // Capabilities() initializer). The core layer cannot depend on observability
+  // logging; callers can still read the same facts from Capabilities().
+  if (!caps.uptime_available) {
+    std::fprintf(stderr, "[uvpp] clock: uptime clock unavailable (%s); monotonic reads fail\n",
+                 caps.uptime_backend != nullptr ? caps.uptime_backend : "unknown");
+  } else if (caps.continuous_degraded) {
+    std::fprintf(stderr,
+                 "[uvpp] clock: continuous clock degraded to %s (device sleep may not be counted)\n",
+                 caps.continuous_backend != nullptr ? caps.continuous_backend : "fallback");
+  }
+  return caps;
+}
+
 }  // namespace
 
-std::uint64_t MonotonicNanos() { return static_cast<std::uint64_t>(uv_hrtime()); }
+namespace clock {
+
+Result<Nanos> uptime_ns() {
+  if (ClockSource source = g_uptime_source.load(std::memory_order_acquire)) {
+    return source();
+  }
+  Nanos value = 0;
+  const int rc = ReadUptimeRaw(&value);
+  if (rc < 0) {
+    return Error(rc);
+  }
+  return value;
+}
+
+Result<Nanos> continuous_ns() {
+  if (ClockSource source = g_continuous_source.load(std::memory_order_acquire)) {
+    return source();
+  }
+  Nanos value = 0;
+  bool degraded = false;
+  const int rc = ReadContinuousRaw(&value, &degraded);
+  if (rc < 0) {
+    return Error(rc);
+  }
+  return value;
+}
+
+Result<Nanos> now_ns(clock_type type) {
+  return type == clock_type::continuous ? continuous_ns() : uptime_ns();
+}
+
+const struct Capabilities& Capabilities() {
+  static const struct Capabilities caps = ProbeCapabilities();
+  return caps;
+}
+
+void SetSourceForTest(clock_type type, Result<Nanos> (*source)()) {
+  if (type == clock_type::continuous) {
+    g_continuous_source.store(source, std::memory_order_release);
+  } else {
+    g_uptime_source.store(source, std::memory_order_release);
+  }
+}
+
+}  // namespace clock
+
+std::uint64_t MonotonicNanos() {
+  const Result<clock::Nanos> now = clock::uptime_ns();
+  return now.has_value() ? *now : 0;
+}
 
 double MonotonicSeconds() { return static_cast<double>(MonotonicNanos()) / 1e9; }
 

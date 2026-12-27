@@ -77,6 +77,24 @@ ctest --test-dir build/linux-x64
 
 CMake integration (FetchContent / `find_package` / `add_subdirectory`), the smallest examples, and the per-module API with threading rules are in [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md); runnable examples live in `examples/`.
 
+## Clocks and timers
+
+uvpp exposes two monotonic clocks through `uvpp::clock` (`include/uvpp/core/clock.h`):
+
+| Need | Clock | Example |
+| --- | --- | --- |
+| Protocol timeouts: KCP/QUIC retransmit, heartbeats, RTT, ICE/P2P probes, rate limits, graceful shutdown | `clock_type::uptime` (default; pauses during device sleep) | `Timer::Start(delay, cb)` / `Loop::RunAfter(delay, cb)` / `clock::uptime_ns()` |
+| Business deadlines counted across sleep: session TTL, offline/deploy tasks, cache TTL | `clock_type::continuous` (keeps running during device sleep) | `Timer::Start(delay, cb, clock_type::continuous)` / `Loop::RunAfter(delay, cb, clock_type::continuous)` / `clock::continuous_ns()` |
+| Logs and natural-time alignment | Wall clock | `UnixMillis()` / `FormatRfc3339()` |
+
+```cpp
+auto timer = uvpp::Timer::Create(loop.get(), {uvpp::clock_type::continuous, false});
+timer->Start(std::chrono::minutes(30), []() { /* session expired */ });
+auto caps = uvpp::clock::Capabilities();   // backend names + continuous_degraded
+```
+
+Clock reads return `Result<Nanos>` with a negative libuv error code on failure (never a fake zero). `continuous` timers are compensated at the start of the next loop iteration after a wake-up: one-shot timers fire once in deadline order, repeating timers coalesce missed periods to the next future period. No background wake-up is promised.
+
 ## Documentation map
 
 | Document | Contents |

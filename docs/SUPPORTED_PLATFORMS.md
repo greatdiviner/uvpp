@@ -54,3 +54,15 @@
 - 平台检测：编译期校验是否低于基线，输出明确警告或错误。
 - 平台抽象层（platform/）内的系统调用、socket 选项、文件 API 按基线能力编写，不堆砌大量 #ifdef 兼容老系统。
 - 可选插件（protobuf_codec、xlog、quic、kcp 等）同样遵循这套基线，在不支持的平台自动 disable，而不是编译报错。
+
+
+## 单调时钟矩阵（v5.20.0 / `uvpp::clock`）
+
+| 平台 | `uptime_clock` | `continuous_clock` | 降级 |
+|---|---|---|---|
+| Windows x86_64 | `QueryPerformanceCounter` | `QueryUnbiasedInterruptTimePrecise`（运行时探测） | 不可用时 `GetTickCount64`（ms 粒度），`continuous_degraded=true` |
+| Linux x86_64/aarch64 | `CLOCK_MONOTONIC` | `CLOCK_BOOTTIME` | 老内核无 `CLOCK_BOOTTIME` 时回落 `CLOCK_MONOTONIC`，`continuous_degraded=true` |
+| Android aarch64 | `CLOCK_MONOTONIC` | `CLOCK_BOOTTIME` | 不可用时回落 `CLOCK_MONOTONIC`，`continuous_degraded=true` |
+| macOS arm64 / iOS arm64 | `mach_absolute_time` | `mach_continuous_time` | 低 deployment target 编译期回落 `mach_absolute_time`，`continuous_degraded=true` |
+
+读取失败返回负 libuv 错误码（不返回 0）；`clock::Capabilities()` 暴露后端名称与降级状态。`continuous` 定时器不承诺后台唤醒，冻结恢复后在下一次 loop 迭代补偿。

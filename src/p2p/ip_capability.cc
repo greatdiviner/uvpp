@@ -409,7 +409,7 @@ local_ip_capability ProbeLocalIpCapability() {
   }
   report.v6_only_network =
       report.v6_route_ok && !report.v4_route_ok && report.has_v6_non_loopback;
-  report.sampled_at_ns = MonotonicNanos();
+  report.sampled_at_ns = clock::uptime_ns().value_or(0);
   return report;
 }
 

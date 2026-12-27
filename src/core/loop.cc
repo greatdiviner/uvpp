@@ -87,6 +87,10 @@ struct Loop::Impl {
 
   uv_loop_t loop{};
   uv_async_t wakeup{};
+  /// Unreferenced prepare handle: runs continuous-clock timer compensation at
+  /// the start of every loop iteration without keeping an idle loop alive.
+  uv_prepare_t timer_prepare{};
+  bool timer_prepare_initialized = false;
   Options options;
 
   /// Resolved from Options::timing_metrics at creation (see the probe below).
@@ -559,6 +563,15 @@ Loop::Loop(Options options, int* error) : impl_(new Impl(std::move(options))) {
   }
   impl.wakeup.data = &impl;
   impl.wakeup_initialized = true;
+
+  rc = uv_prepare_init(&impl.loop, &impl.timer_prepare);
+  if (rc == 0) {
+    impl.timer_prepare.data = this;
+    impl.timer_prepare_initialized = true;
+    uv_prepare_start(&impl.timer_prepare, &Loop::OnTimerPrepare);
+    // Housekeeping only: never keep an otherwise idle loop alive.
+    uv_unref(reinterpret_cast<uv_handle_t*>(&impl.timer_prepare));
+  }
   // Deliberately *not* the creating thread: the loop thread is whoever calls
   // Run(). Until then nobody is "on the loop thread", which is what keeps
   // RunInLoopSync() from executing inline on the wrong thread.
@@ -619,6 +632,10 @@ Loop::~Loop() {
     impl.wakeup_initialized = false;
     uv_close(reinterpret_cast<uv_handle_t*>(&impl.wakeup), nullptr);
   }
+  if (impl.timer_prepare_initialized) {
+    impl.timer_prepare_initialized = false;
+    uv_close(reinterpret_cast<uv_handle_t*>(&impl.timer_prepare), nullptr);
+  }
 
   for (uv_handle_t* node : nodes) {
     if (node == reinterpret_cast<uv_handle_t*>(&impl.wakeup)) {
@@ -648,7 +665,11 @@ Loop::~Loop() {
     ++spins;
   }
 
-  // 5. A leftover handle means somebody leaked a uv_xxx_t that uvpp does not
+  // 5. Drop any continuous-clock timer bookkeeping that outlived a handle
+  //    close callback; no pointer may survive the loop object.
+  detail::ForgetContinuousTimers(this);
+
+  // 6. A leftover handle means somebody leaked a uv_xxx_t that uvpp does not
   //    own (or a handle that ignored the close). uv_loop_close() fails then and
   //    the loop memory is released with the Impl anyway.
   if (uv_loop_close(&impl.loop) != 0) {
@@ -664,16 +685,23 @@ std::size_t Loop::OpenHandleCount() const noexcept {
   if (!impl_->loop_initialized) {
     return 0;
   }
-  std::size_t count = 0;
+  struct WalkCount {
+    std::size_t count = 0;
+    const uv_handle_t* skip = nullptr;
+  } state;
+  if (impl_->timer_prepare_initialized) {
+    state.skip = reinterpret_cast<const uv_handle_t*>(&impl_->timer_prepare);
+  }
   uv_walk(
       const_cast<uv_loop_t*>(&impl_->loop),
       [](uv_handle_t* handle, void* arg) {
-        if (handle != nullptr) {
-          *static_cast<std::size_t*>(arg) += 1;
+        auto* walk = static_cast<WalkCount*>(arg);
+        if (handle != nullptr && handle != walk->skip) {
+          walk->count += 1;
         }
       },
-      &count);
-  return count;
+      &state);
+  return state.count;
 }
 
 namespace detail {
@@ -1013,6 +1041,14 @@ int Loop::GetMetrics(Metrics* out) noexcept {
 
 void Loop::UpdateTime() { uv_update_time(&impl_->loop); }
 
+void Loop::OnTimerPrepare(uv_prepare_t* handle) {
+  auto* loop = static_cast<Loop*>(handle->data);
+  if (loop == nullptr || loop->impl_ == nullptr || loop->impl_->tearing_down.load(std::memory_order_acquire)) {
+    return;
+  }
+  detail::PollContinuousTimers(loop);
+}
+
 void Loop::OnWakeup(uv_async_t* handle) {
   auto* impl = static_cast<Impl*>(handle->data);
   impl->wakeup_armed.store(false, std::memory_order_release);
@@ -1030,6 +1066,12 @@ std::shared_ptr<Async> Loop::MakeAsync(std::function<void()> callback, int* erro
 }
 
 std::shared_ptr<Timer> Loop::MakeTimer(int* error) { return Timer::Create(this, error); }
+
+std::shared_ptr<Timer> Loop::MakeTimer(clock_type clock, int* error) {
+  Timer::Options options;
+  options.clock = clock;
+  return Timer::Create(this, options, error);
+}
 
 std::shared_ptr<Timer> Loop::RunAfter(std::chrono::milliseconds delay, std::function<void()> callback,
                                       int* error) {
@@ -1059,6 +1101,31 @@ std::shared_ptr<Timer> Loop::RunAfter(std::chrono::milliseconds delay, std::func
   return timer;
 }
 
+std::shared_ptr<Timer> Loop::RunAfter(std::chrono::milliseconds delay, std::function<void()> callback,
+                                      clock_type clock, int* error) {
+  int rc = 0;
+  Timer::Options options;
+  options.clock = clock;
+  auto timer = Timer::Create(this, options, &rc);
+  if (!timer) {
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+  timer->SetSelfClosing(true);
+  rc = timer->Start(delay, [self = std::shared_ptr<Handle>(timer),
+                            cb = std::move(callback)]() mutable {
+    (void)self;
+    cb();
+  }, clock);
+  if (rc < 0) {
+    timer->Close();
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+  detail::StoreError(error, 0);
+  return timer;
+}
+
 std::shared_ptr<Timer> Loop::RunEvery(std::chrono::milliseconds interval, std::function<void()> callback,
                                       int* error) {
   int rc = 0;
@@ -1075,6 +1142,30 @@ std::shared_ptr<Timer> Loop::RunEvery(std::chrono::milliseconds interval, std::f
     (void)self;
     cb();
   });
+  if (rc < 0) {
+    timer->Close();
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+  detail::StoreError(error, 0);
+  return timer;
+}
+
+std::shared_ptr<Timer> Loop::RunEvery(std::chrono::milliseconds interval, std::function<void()> callback,
+                                      clock_type clock, int* error) {
+  int rc = 0;
+  Timer::Options options;
+  options.clock = clock;
+  auto timer = Timer::Create(this, options, &rc);
+  if (!timer) {
+    detail::StoreError(error, rc);
+    return nullptr;
+  }
+  rc = timer->Start(interval, interval, [self = std::shared_ptr<Handle>(timer),
+                                         cb = std::move(callback)]() mutable {
+    (void)self;
+    cb();
+  }, clock);
   if (rc < 0) {
     timer->Close();
     detail::StoreError(error, rc);

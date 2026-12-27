@@ -17,6 +17,9 @@
 #include <memory>
 #include <thread>
 
+#include <uvpp/core/clock.h>
+#include <uvpp/core/timer.h>
+
 namespace uvpp {
 
 class Async;
@@ -38,6 +41,9 @@ bool AttachLoopChild(Loop* loop, LoopChild* child) noexcept;
 void DetachLoopChild(Loop* loop, LoopChild* child) noexcept;
 void RegisterHandleNode(Loop* loop, uv_handle_t* node) noexcept;
 void UnregisterHandleNode(Loop* loop, uv_handle_t* node) noexcept;
+/// Continuous-clock timer housekeeping (defined in timer.cc).
+void PollContinuousTimers(Loop* loop);
+void ForgetContinuousTimers(Loop* loop) noexcept;
 }  // namespace detail
 
 /// A libuv event loop plus a thread-safe task queue.
@@ -274,13 +280,20 @@ class UVPP_API Loop {
   std::shared_ptr<Async> MakeAsync(std::function<void()> callback, int* error = nullptr);
 
   std::shared_ptr<Timer> MakeTimer(int* error = nullptr);
+  std::shared_ptr<Timer> MakeTimer(clock_type clock, int* error = nullptr);
 
   /// One-shot timer; closes itself after firing.
   std::shared_ptr<Timer> RunAfter(std::chrono::milliseconds delay, std::function<void()> callback,
                                   int* error = nullptr);
+  /// One-shot timer on an explicit clock source (see Timer::Options::clock).
+  std::shared_ptr<Timer> RunAfter(std::chrono::milliseconds delay, std::function<void()> callback,
+                                  clock_type clock, int* error = nullptr);
   /// Repeating timer; stays alive until the returned pointer is released.
   std::shared_ptr<Timer> RunEvery(std::chrono::milliseconds interval, std::function<void()> callback,
                                   int* error = nullptr);
+  /// Repeating timer on an explicit clock source.
+  std::shared_ptr<Timer> RunEvery(std::chrono::milliseconds interval, std::function<void()> callback,
+                                  clock_type clock, int* error = nullptr);
 
   std::shared_ptr<Poll> MakePoll(int fd, unsigned events, std::function<void(int, unsigned)> callback,
                                  int* error = nullptr);
@@ -320,6 +333,7 @@ class UVPP_API Loop {
   friend void detail::UnregisterHandleNode(Loop* loop, uv_handle_t* node) noexcept;
 
   static void OnWakeup(uv_async_t* handle);
+  static void OnTimerPrepare(uv_prepare_t* handle);
 
   std::unique_ptr<Impl> impl_;
 };

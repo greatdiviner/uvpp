@@ -77,6 +77,24 @@ ctest --test-dir build/linux-x64
 
 CMake 接入（FetchContent / `find_package` / `add_subdirectory`）、最小示例、逐模块 API 与线程约束见 [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md)；全部示例在 `examples/`。
 
+## 时钟与定时器
+
+`uvpp::clock`（`include/uvpp/core/clock.h`）提供两类单调时钟：
+
+| 场景 | 时钟 | 用法 |
+| --- | --- | --- |
+| 协议超时：KCP/QUIC 重传、心跳、RTT、ICE/P2P 探测、限速、优雅关闭 | `clock_type::uptime`（默认，休眠暂停） | `Timer::Start(delay, cb)` / `Loop::RunAfter(delay, cb)` / `clock::uptime_ns()` |
+| 跨休眠业务截止：会话有效期、离线/部署任务、缓存 TTL | `clock_type::continuous`（休眠继续计时） | `Timer::Start(delay, cb, clock_type::continuous)` / `Loop::RunAfter(delay, cb, clock_type::continuous)` / `clock::continuous_ns()` |
+| 日志与自然时间对齐 | 墙钟 | `UnixMillis()` / `FormatRfc3339()` |
+
+```cpp
+auto timer = uvpp::Timer::Create(loop.get(), {uvpp::clock_type::continuous, false});
+timer->Start(std::chrono::minutes(30), []() { /* 会话过期 */ });
+auto caps = uvpp::clock::Capabilities();   // 后端名称与 continuous_degraded
+```
+
+读取失败返回带负 libuv 错误码的 `Result<Nanos>`（绝不返回伪造的 0）；`continuous` 定时器在冻结恢复后的下一次 loop 迭代开始补偿：一次性定时器按 deadline 顺序各触发一次，重复定时器合并错过周期推进到下一个未来周期；不承诺后台唤醒。
+
 ## 文档地图
 
 | 文档 | 内容 |

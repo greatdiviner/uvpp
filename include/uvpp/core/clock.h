@@ -6,6 +6,7 @@
 #pragma once
 
 #include <uvpp/core/export.h>
+#include <uvpp/core/result.h>
 
 #include <cstdint>
 #include <string>
@@ -28,8 +29,58 @@ namespace uvpp {
 /// `MonotonicNanos()` is `uv_hrtime()`: the same clock libuv schedules its own
 /// timers with, so a value compared against `Timer` deadlines is consistent.
 
-/// Nanoseconds on the monotonic clock. The epoch is arbitrary (boot on most
-/// systems); only differences are meaningful.
+/// Which monotonic clock a timeout belongs to.
+///
+/// `uptime` stops while the device sleeps (protocol timeouts, RTT, heartbeats,
+/// retries). `continuous` keeps advancing during device sleep (session TTLs,
+/// offline tasks, cache expiry). Neither is the wall clock: logs and absolute
+/// timestamps continue to use UnixMillis()/UnixSeconds().
+enum class clock_type {
+  uptime,
+  continuous,
+};
+
+namespace clock {
+
+using Nanos = std::uint64_t;
+
+/// Platform capability report for the two clocks (computed once).
+struct Capabilities {
+  bool uptime_available = true;
+  bool continuous_available = true;
+  /// True when `continuous` fell back to a clock that pauses during device
+  /// sleep (or a lower precision clock on Windows).
+  bool continuous_degraded = false;
+  /// Diagnostic names, e.g. "CLOCK_MONOTONIC" / "CLOCK_BOOTTIME".
+  const char* uptime_backend = "";
+  const char* continuous_backend = "";
+};
+
+/// Reads the clock that pauses during device sleep. Returns a negative libuv
+/// error code (e.g. UV_EIO) when the platform read fails; never a fake zero.
+UVPP_API Result<Nanos> uptime_ns();
+
+/// Reads the clock that keeps advancing during device sleep. Degrades to the
+/// uptime clock on platforms without a suspend-inclusive source and reports it
+/// through Capabilities().continuous_degraded.
+UVPP_API Result<Nanos> continuous_ns();
+
+/// Reads the clock selected by |type|.
+UVPP_API Result<Nanos> now_ns(clock_type type);
+
+/// Platform capabilities and degradation report; idempotent and thread-safe.
+UVPP_API const Capabilities& Capabilities();
+
+/// Test hook: installs |source| as the reader for |type|; nullptr restores the
+/// real platform clock. Tests use this to inject read failures and simulated
+/// suspend jumps (a frozen clock value advancing by 30 minutes).
+UVPP_API void SetSourceForTest(clock_type type, Result<Nanos> (*source)());
+
+}  // namespace clock
+
+/// Nanoseconds on the monotonic clock (uptime semantics). The epoch is
+/// arbitrary (boot on most systems); only differences are meaningful.
+/// Delegates to clock::uptime_ns(); returns 0 if the platform read fails.
 UVPP_API std::uint64_t MonotonicNanos();
 
 /// `MonotonicNanos()` as a double in seconds - for rates and averages.

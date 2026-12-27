@@ -1392,9 +1392,26 @@ auto status = co_await child->Wait();                  // Result<ExitStatus>
 
 ## 时钟：`uvpp/clock.h`
 
-> 跨平台双时钟抽象（`uptime_clock` 系统休眠暂停 / `continuous_clock` 休眠继续走时）、平台降级、`Timer` 时钟源选择与冻结恢复定时器补偿的规划见 [`docs/PLAN-CLOCK.md`](PLAN-CLOCK.md)。
+> **v5.20.0 已实现**跨平台双时钟（`clock_type::uptime` 系统休眠暂停 / `clock_type::continuous` 休眠继续走时）、`clock::Capabilities()` 降级诊断、`Timer` 时钟源选择与 `Loop` 冻结恢复补偿（见 [`docs/PLAN-CLOCK.md`](PLAN-CLOCK.md) §12）。
+>
+> | 场景 | 选择 | API |
+> |---|---|---|
+> | 协议栈：KCP/QUIC 超时与重传、心跳、RTT/滑动窗口、ICE/P2P 探测、限速、优雅关闭 | `uptime`（默认） | `clock::uptime_ns()` / `Timer::Start(delay, cb)` / `Loop::RunAfter(...)` |
+> | 业务：会话有效期、离线任务/部署/下载超时、缓存 TTL、退避绝对截止时间 | `continuous` | `clock::continuous_ns()` / `Timer::Start(delay, cb, clock_type::continuous)` / `Loop::RunAfter(delay, cb, clock_type::continuous)` |
+> | 日志/审计/指标自然时间对齐 | 墙钟 | `UnixMillis()` / `UnixSeconds()` / `FormatRfc3339()` |
+>
+> ```cpp
+> uvpp::Result<uvpp::clock::Nanos> now = uvpp::clock::continuous_ns();
+> if (!now) { /* 负错误码，不是 0 */ }
+>
+> auto timer = uvpp::Timer::Create(loop.get(), {uvpp::clock_type::continuous, false});
+> timer->Start(std::chrono::minutes(30), []() { /* 会话过期 */ });
+> const auto caps = uvpp::clock::Capabilities();  // continuous_degraded / backend 诊断
+> ```
+>
+> `continuous` 定时器在每次 loop 迭代开始批量检查：冻结恢复后一次性定时器按 deadline 顺序逐个触发，重复定时器合并错过周期推进到下一个未来周期；不承诺后台唤醒。平台降级（如旧 Windows 无高精度间歇时间、无 `CLOCK_BOOTTIME`）通过 `Capabilities().continuous_degraded` 暴露。
 
-> **v5.4.0 已实现** IPv4/IPv6 本地能力分类、NAT 映射×过滤两轴标签、四套接字 RFC 5780 STUN Responder（限流/去重/CACHE-TIMEOUT）与 `p2p::Socket::DiscoverNatProfile` 主端口探测；缓存 TTL/网络变更、P2P 调度对接与真机验证见 [`docs/PLAN-IP-NAT-DISCOVERY.md`](PLAN-IP-NAT-DISCOVERY.md) 后续项（计时暂用 `MonotonicNanos()`，待 `PLAN-CLOCK` 替换为 `clock::uptime_ns()`）。
+> **v5.4.0 已实现** IPv4/IPv6 本地能力分类、NAT 映射×过滤两轴标签、四套接字 RFC 5780 STUN Responder（限流/去重/CACHE-TIMEOUT）与 `p2p::Socket::DiscoverNatProfile` 主端口探测；缓存 TTL/网络变更、P2P 调度对接与真机验证见 [`docs/PLAN-IP-NAT-DISCOVERY.md`](PLAN-IP-NAT-DISCOVERY.md) 后续项（v5.20.0 起探测时间戳已改用 `clock::uptime_ns()`）。
 
 > HTTP/1.1 · HTTPS · WebSocket · WSS 的真实支持度验收任务书（196 项检查、P0/P1/P2 分级修复、Autobahn 门禁与明文/密文 diff）见 [`docs/PLAN-HTTP-WS-TLS-AUDIT.md`](PLAN-HTTP-WS-TLS-AUDIT.md)。
 
