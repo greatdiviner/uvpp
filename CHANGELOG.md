@@ -1,3 +1,28 @@
+## 5.19.1 — 2026-12-28
+
+### perf(ws)：压缩回声不再走三条协程、不再为每条消息 malloc 一次解压缓冲
+
+WS/WSS 压缩格在 64 B 上落后 uWS 0.7–0.9 us/消息，但同一尺寸下 zlib 工作量两边几乎相等，说明差在我们自己的路径上：压缩消息只要不是明文整帧，就落到 `ReadMessage → ReadFrameHeader → 拼装分片 → DecodeMessage` 的通用慢路径，每一跳一个协程帧、一次 `std::string` 分配；写侧 `TryWriteFast` 见到 `deflate` 直接放弃，改走 `WriteMessageImpl` 再抢写锁、编码、`WriteFrame`。
+
+- **解压视图**：`DeflateCodec` 新增 `DecompressView()`，把解压结果写进 codec 自己的 `plain_` 复用缓冲并返回视图（`Decompress()` 改为对视图的一次拷贝，公共读路径语义不变）。`Impl::DecodeMessageView()` 供内部使用。
+- **整帧窥视带 RSV**：`PeekWholeFrame()` 报告 RSV 位而不直接拒绝（RSV2/RSV3 与分片仍拒），`PeekFastFrame()` 变成 `rsv == 0` 的包装。
+- **读侧同步快路径**：`TryTakeBorrowed()` 现在也处理"压缩且整帧在缓冲内"的消息——就地解掩码、解压进 codec 缓冲、校验 UTF-8、交出一个视图。失败或解不出时把掩码 XOR 回去（XOR 自逆），原样交给慢路径报错，语义与之前一致。
+- **写侧同步快路径**：`TryWriteFast()` 不再因为 `deflate` 就直接放弃，而是在**同一个同步跨度内**编码并追加：`write_mutex.TryLock()` 成功就编码进批缓冲（RSV1 位按实际是否压缩置位），`TryAppendParts()` 失败或锁被占则解锁回退到协程路径。编码只发生在无挂起的同步段内，不触碰"计时/状态跨挂起点"那类问题。
+- **实测（本机 2 核 / x86_64 / 64 B 与 4 KB，`--ws-deflate --ws-takeover` 对 uWS `DEDICATED_COMPRESSOR`，同窗口交替，user us/消息）**：
+
+| 场景 | v5.18.1 | v5.19.1 | uWS |
+|---|---|---|---|
+| WS deflate 64 B | 1.72–1.80 | **1.47–1.58** | 0.97–1.08 |
+| WSS deflate 64 B | 2.48–2.55 | **2.20–2.22** | 1.59–1.75 |
+| WS deflate 1 KB | 2.75 | **2.50–2.62** | 4.66–4.75 |
+| WSS deflate 1 KB | 3.50–3.72 | **3.16–3.28** | 5.25–5.28 |
+| WS deflate 4 KB | 4.75–4.94 | **4.31–4.56** | 19.7–20.0 |
+| WSS deflate 4 KB | 5.56–5.75 | **4.94–5.06** | 20.0–20.6 |
+
+  吞吐：4 KB deflate 127–149k qps 对 uWS 41.6–42.7k；1 KB deflate 151–183k 对 119–127k。全部 `errors=0`，4 KB 用独立探针核对 `wire=32B roundtrip_ok=True`。
+- **与 v5.19.0 的 `deflateReset` 回退无冲突**：上面所有数字都在 `--ws-takeover`（跨消息保留窗口、`Prepare(fresh=false)`）下取得，逐消息 `Reset()` 根本不在热路径上；本次改动不碰 `Reset()`，`deflateReset` 保持 v5.19.0 的正确版本。
+- 单测（`build-notls`，TLS=OFF 默认构型）：**1046 tests, 38 failed**，与改动前基线逐条一致（全部为 PCDN 用例）。
+
 ## 5.19.0 — 2026-12-27
 
 ### integrations：X6 收口（`MetricSink` 指标、TLS=OFF 用例、CI 作业、§18 验收证据）

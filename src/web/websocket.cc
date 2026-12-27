@@ -515,43 +515,56 @@ class DeflateCodec {
     return std::string_view(out_.data(), produced);
   }
 
-  /// Inflates one message, bounded by |max_output| (the decompression-bomb guard
-  /// has to be here: the wire size says nothing about the decoded size).
-  Result<std::string> Decompress(std::string_view input, std::size_t max_output) {
+  /// Inflates one message into this codec's own reused buffer and answers a view
+  /// of it. The next decode on this codec overwrites that buffer, so the caller
+  /// must be done with the view first - the echo read path copies it into the
+  /// transport batch before it ever reads again. This is what removes the
+  /// per-message malloc the owning `Decompress()` still pays.
+  ///
+  /// Bounded by |max_output|: the wire size says nothing about the decoded size,
+  /// so the bomb guard has to live here.
+  Result<std::string_view> DecompressView(std::string_view input, std::size_t max_output) {
     if (!ready_ || compress_) return Error(UV_EINVAL);
-    // The 4-byte sync tail is fed as a second slice rather than appended to a
-    // fresh string: this buffer keeps its capacity, so the per-message malloc
-    // and copy of the whole input are gone.
+    // The 4-byte sync tail is fed from a reused buffer rather than appended to a
+    // fresh string: this keeps its capacity, so the per-message malloc and copy
+    // of the whole input are gone.
     in_.assign(input.data(), input.size());
     in_.append("\x00\x00\xff\xff", 4);  // restore the tail the wire format strips
     stream_.next_in = reinterpret_cast<Bytef*>(in_.data());
     stream_.avail_in = static_cast<uInt>(in_.size());
     const std::size_t ceiling = max_output > (1u << 30) ? max_output : max_output + 1;
-    std::string out;
     // A 21-byte frame decoding to 4 KiB used to start at 256 bytes and grow
     // four times; start from the largest message this connection has seen.
-    out.resize(std::min<std::size_t>(
-        ceiling, std::max<std::size_t>(decompress_hint_, std::min<std::size_t>(ceiling, 1024))));
+    const std::size_t first =
+        std::min<std::size_t>(ceiling, std::max<std::size_t>(decompress_hint_, 1024));
+    if (plain_.size() < first) plain_.resize(first);
     std::size_t produced = 0;
     for (;;) {
-      stream_.next_out = reinterpret_cast<Bytef*>(out.data()) + produced;
-      stream_.avail_out = static_cast<uInt>(out.size() - produced);
+      stream_.next_out = reinterpret_cast<Bytef*>(plain_.data()) + produced;
+      stream_.avail_out = static_cast<uInt>(plain_.size() - produced);
       const int rc = inflate(&stream_, Z_NO_FLUSH);
-      produced = out.size() - stream_.avail_out;
+      produced = plain_.size() - stream_.avail_out;
       if (produced > max_output) return Error(UV_EMSGSIZE);
       if (rc == Z_STREAM_END) break;
       if (rc != Z_OK && rc != Z_BUF_ERROR) return Error(UV_EIO);
       if (stream_.avail_out != 0 && stream_.avail_in == 0) break;  // drained
-      if (produced >= out.size()) {
-        if (out.size() >= ceiling) return Error(UV_EMSGSIZE);
-        out.resize(std::min(ceiling, out.size() * 2));
+      if (produced >= plain_.size()) {
+        if (plain_.size() >= ceiling) return Error(UV_EMSGSIZE);
+        plain_.resize(std::min(ceiling, plain_.size() * 2));
       } else if (rc == Z_BUF_ERROR) {
         return Error(UV_EIO);  // no input, no output, nowhere to go
       }
     }
-    out.resize(produced);
+    plain_.resize(produced);
     if (produced > decompress_hint_ && produced <= (64u << 20)) decompress_hint_ = produced;
-    return out;
+    return std::string_view(plain_.data(), produced);
+  }
+
+  /// Owning answer for the public read path: one copy of the view above.
+  Result<std::string> Decompress(std::string_view input, std::size_t max_output) {
+    auto view = DecompressView(input, max_output);
+    if (!view) return Error(view.error());
+    return std::string(*view);
   }
 
  private:
@@ -563,6 +576,7 @@ class DeflateCodec {
   int mem_level_ = 0;
   std::string out_;  // compressed frames, reused across messages
   std::string in_;   // wire bytes plus the restored sync tail, reused
+  std::string plain_;  // decoded messages, reused; the view API points here
   std::size_t decompress_hint_ = 1024;  // largest message decoded so far
 };
 
@@ -578,6 +592,7 @@ class DeflateCodec {
   bool Reset() noexcept { return false; }
   bool Prepare(bool, int, int, bool) { return false; }
   Result<std::string_view> Compress(std::string_view) { return Error(UV_ENOTSUP); }
+  Result<std::string_view> DecompressView(std::string_view, std::size_t) { return Error(UV_ENOTSUP); }
   Result<std::string> Decompress(std::string_view, std::size_t) { return Error(UV_ENOTSUP); }
 };
 
@@ -711,6 +726,14 @@ struct Connection::Impl {
     return recv_codec.Decompress(payload, max_output);
   }
 
+  /// Same decode, answered as a view into the codec's reused buffer. Valid until
+  /// the next decode on this connection, which the sequential echo loop never
+  /// does before it has written this message out.
+  Result<std::string_view> DecodeMessageView(std::string_view payload, std::size_t max_output) {
+    if (!recv_codec.Prepare(false, 0, 15, !recv_takeover)) return Error(UV_ENOTSUP);
+    return recv_codec.DecompressView(payload, max_output);
+  }
+
   Task<Result<bool>> Fill(CancelToken token) {
     // Reclaim the consumed prefix first, then read straight into the tail: no
     // intermediate `std::string` per chunk.
@@ -752,18 +775,40 @@ struct Connection::Impl {
     Opcode opcode = Opcode::kText;
     std::size_t offset = 0;
     std::size_t size = 0;
-    if (!PeekFastFrame(&opcode, &offset, &size)) return false;
+    unsigned char rsv = 0;
+    if (!PeekWholeFrame(&opcode, &offset, &size, &rsv)) return false;
     char* const dst = buffer.data() + offset;
     unsigned char key[4] = {0, 0, 0, 0};
     if (!is_client) {
       std::memcpy(key, buffer.data() + offset - 4, 4);
       UnmaskInPlace(dst, size, key, 0);
     }
+    const auto restore_mask = [&] {
+      // XOR is its own inverse: restoring the wire bytes leaves the buffer in a
+      // state the slow path can read (and fail) exactly as before.
+      if (!is_client) UnmaskInPlace(dst, size, key, 0);
+    };
+    if (rsv != 0) {
+      // Compressed frame, whole in the buffer: inflate into the codec's reused
+      // buffer and hand out a view of that. The slow path would run three
+      // coroutines and malloc the decoded message per frame instead.
+      if (!deflate || !recv_codec.Ready()) {
+        restore_mask();
+        return false;
+      }
+      Result<std::string_view> plain =
+          DecodeMessageView(std::string_view(dst, size), options.max_message_bytes);
+      restore_mask();
+      if (!plain) return false;  // the slow path reports the failure properly
+      if (options.validate_utf8 && opcode == Opcode::kText && !ValidUtf8(*plain)) return false;
+      read_pos = offset + size;
+      ++messages_delivered;
+      *out = BorrowedMessage{opcode, *plain, true, true};
+      return true;
+    }
     if (options.validate_utf8 && opcode == Opcode::kText &&
         !ValidUtf8(std::string_view(dst, size))) {
-      // XOR is its own inverse, so unmasking twice restores the wire bytes and
-      // the slow path can fail it properly (a close frame needs a suspension).
-      if (!is_client) UnmaskInPlace(dst, size, key, 0);
+      restore_mask();
       return false;
     }
     read_pos = offset + size;
@@ -780,30 +825,54 @@ struct Connection::Impl {
     if (IsControl(opcode)) return false;
     if (close_sent) return false;
     if (payload.size() > options.max_message_bytes) return false;
-    if (deflate && payload.size() >= deflate_min_bytes) return false;  // needs the encoder
     if (opcode == Opcode::kText && !utf8_known_valid && options.validate_utf8 &&
         !ValidUtf8(payload)) {
       *out = Error(UV_EINVAL);
       return true;
     }
     if (is_client) return false;  // client frames are masked: keep that on the slow path
+    // Coordinate with the coroutine writers before touching the shared codec or
+    // the batch buffer: a contended lock simply falls back to the slow path,
+    // which waits properly. Encoder in, nothing out: the codec buffer is
+    // impl-owned, and this is a synchronous span with no suspension in it.
+    bool locked = false;
+    if (deflate && payload.size() >= deflate_min_bytes) {
+      if (!write_mutex.TryLock()) return false;
+      locked = true;
+    }
+    const auto unlock = [&] {
+      if (locked) write_mutex.Unlock();
+    };
+    bool compressed = false;
+    std::string_view body = payload;
+    if (locked) {
+      Result<std::string_view> encoded = EncodeMessage(payload, &compressed);
+      if (!encoded) {
+        unlock();
+        return false;
+      }
+      if (compressed) body = *encoded;
+    }
     char header[14];
     std::size_t header_len = 0;
-    header[header_len++] = static_cast<char>(0x80 | static_cast<std::uint8_t>(opcode));
-    if (payload.size() < 126) {
-      header[header_len++] = static_cast<char>(static_cast<unsigned char>(payload.size()));
-    } else if (payload.size() <= 0xffff) {
+    header[header_len++] =
+        static_cast<char>(0x80 | (compressed ? 0x40 : 0x00) | static_cast<std::uint8_t>(opcode));
+    if (body.size() < 126) {
+      header[header_len++] = static_cast<char>(static_cast<unsigned char>(body.size()));
+    } else if (body.size() <= 0xffff) {
       header[header_len++] = static_cast<char>(126);
-      header[header_len++] = static_cast<char>((payload.size() >> 8) & 0xff);
-      header[header_len++] = static_cast<char>(payload.size() & 0xff);
+      header[header_len++] = static_cast<char>((body.size() >> 8) & 0xff);
+      header[header_len++] = static_cast<char>(body.size() & 0xff);
     } else {
       header[header_len++] = static_cast<char>(127);
       for (int shift = 56; shift >= 0; shift -= 8) {
-        header[header_len++] = static_cast<char>((payload.size() >> shift) & 0xff);
+        header[header_len++] = static_cast<char>((body.size() >> shift) & 0xff);
       }
     }
-    const std::string_view parts[2] = {std::string_view(header, header_len), payload};
-    if (stream->TryAppendParts(std::span<const std::string_view>(parts, 2)) < 0) return false;
+    const std::string_view parts[2] = {std::string_view(header, header_len), body};
+    const int appended = stream->TryAppendParts(std::span<const std::string_view>(parts, 2));
+    unlock();
+    if (appended < 0) return false;
     *out = Result<void>{};
     return true;
   }
@@ -813,13 +882,25 @@ struct Connection::Impl {
   /// and its whole payload present. Reports where the payload starts and how
   /// long it is, without consuming anything.
   bool PeekFastFrame(Opcode* opcode, std::size_t* offset, std::size_t* size) const {
+    unsigned char rsv = 0;
+    if (!PeekWholeFrame(opcode, offset, size, &rsv)) return false;
+    return rsv == 0;
+  }
+
+  /// The same peek, but reports the RSV bits instead of rejecting them so the
+  /// compressed echo path can decode straight out of the read buffer. RSV1 on a
+  /// data frame is the only legal use (permessage-deflate); anything else is left
+  /// to the slow path, which fails it properly.
+  bool PeekWholeFrame(Opcode* opcode, std::size_t* offset, std::size_t* size,
+                      unsigned char* rsv) const {
     const std::size_t avail = buffer.size() - read_pos;
     if (avail < 2) return false;
     const auto* p = reinterpret_cast<const unsigned char*>(buffer.data() + read_pos);
     const auto b0 = p[0];
     const auto b1 = p[1];
     if ((b0 & 0x80) == 0) return false;   // fragmented
-    if ((b0 & 0x70) != 0) return false;   // RSV set: compressed or reserved
+    const unsigned char bits = static_cast<unsigned char>((b0 & 0x70) >> 4);
+    if (bits != 0 && bits != 1) return false;  // RSV2/RSV3 (or both) are illegal
     const auto op = static_cast<Opcode>(b0 & 0x0f);
     if (op != Opcode::kText && op != Opcode::kBinary) return false;
     const bool masked = (b1 & 0x80) != 0;
@@ -847,6 +928,7 @@ struct Connection::Impl {
     *opcode = op;
     *offset = read_pos + header;
     *size = static_cast<std::size_t>(length);
+    *rsv = bits;
     return true;
   }
 
