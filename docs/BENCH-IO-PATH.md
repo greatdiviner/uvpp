@@ -437,15 +437,29 @@ HTTP 层比裸 socket 多一次 head 写入，所以 `sendfile` 起步更晚。
 
 读槽每次 `co_await` 结束都 `ReadStop`，下一次 `ReadFrom` 再 `ReadStart`——**每请求两次 `epoll_ctl`**（DEL + ADD），各约 400–600 ns。nginx 用 edge-triggered 一直 armed，每请求零次。这是 6–9%。
 
-**试过了，回退了。** 做法是让读在两次 `ReadFrom` 之间保持注册，靠 `Op::Complete` 即使无人停放也会置 `completed` 这一点，把提前到达的块缓存起来、下次 `await_ready` 直接交出。过程中解决了三个真问题：
+**做成了（v5.10.1）。** 读在两次 `ReadFrom` 之间保持注册，`ReadSlot` 从「一块」变成**有界多块队列**（深度 4）。对 nginx 的中位比值约 **175%**（三组七/五轮：161%、197%、175%，uvpp 侧方差仍大，只认中位）。
 
-- `abandoned()`（`!completed && !handle`）在持续 armed 下会把**正常空闲**误判成「无人认领」，回调直接 return 丢数据。回调不能再拿它当闸门，改成只在 `completed`（已有未取块）时停读。
-- `Cancel()` 会顺手置 `completed`，所以取消路径必须在**所有出口**清掉 `aborted`/`status`/`completed`，否则同一条连接的下一次读会消费残留块、再报一次 ECANCELED。
-- 回调里停读不能碰 `Stream` 包装（关闭时 `StreamFailReadWaiters -> callback` 可能在 frame 死后触发），只能用裸 `uv_stream_t*`，并且必须在 `StreamReadStop` 和 `StreamFailReadWaiters` 里把它清空，否则是悬垂指针。
+**第一次尝试为什么失败，以及这一版差在哪。**
 
-前三个都修对了（取消语义那条测试从失败转绿），但 `high_watermark` 与 `drain` 两个写队列测试仍然死锁：**「缓存一块」与「满了就停读」这两条规则在读者慢于写入者时会互相卡住**——停读之后那一块没有被任何人取走，而取走它的读者正等着下一块。修它要把槽从「单块」改成有界的多块队列，并重新定义背压边界，那是重写并发状态机，不再是删无用功。
+第一版是单块槽 + 「已有未取块就停读、直接丢弃新块」。`high_watermark` 与 `drain` 两个写队列测试死锁。根因不是抽象的「规则冲突」，是**丢块**：`data` 指向 libuv 的读缓冲区，下一次分配会复用，所以回调一旦「拒收」，那块字节就永久消失——而 `OnRead` 已经从内核读走了，TCP 不会再送一遍。慢读者每两块丢一块，`got` 永远够不到总数。
 
-**所以这一刀没有留在 main 上**：收益 6–9%，代价是重做读槽的排队与背压模型，必须单独一轮带压力测试验证。三条已落地的改动（取时、`Deadline`、行缓冲）都是纯粹的删减，语义不变。
+这版的原则是**绝不拒收**：
+
+```
+回调：先 queued.push(块)；然后 才 判断 queued() >= depth → uv_read_stop
+```
+
+停读是「暂不继续拉」，不是「把已经拉到的扔掉」。内核接收缓冲区随之填满，TCP 收缩通告窗口——这才是背压。
+
+配套三处必须同步，否则是悬垂或重放：
+
+- **`abandoned()` 不能当闸门。** 它在持续 armed 下把「无人等且无数据」这个**正常空闲**判成「无人认领」。改判 `aborted` 与队列状态。
+- **取消路径清干净。** `Cancel()` 会顺手置 `completed`，所以所有出口都清 `aborted`/`status`/队列，否则同一条连接的下一次读会消费残留块并重报 ECANCELED。
+- **回调只能停裸 `uv_stream_t*`。** 关闭时 `StreamFailReadWaiters -> callback` 可能在 frame 死后触发，碰 `Stream` 包装是 UAF；`uv_stream` 在 `StreamReadStop` 和 `StreamFailReadWaiters` 里都要清空。
+
+**RSS 不受影响**：队列存的是实际到达的字节（一块一个 `std::string`），`OnAlloc` 仍只在有数据时才分配，空闲连接依旧零读缓冲。
+
+三条更早的改动（取时、`Deadline`、行缓冲）都是纯粹的删减，语义不变——它们能当天落地，这一条不行。
 
 - 但 700 级 QPS 说明**bench 的 HTTP client 在大响应上自己就是瓶颈**（`cpu/request` 775 µs、每请求 113 次缺页），所以 HTTP 层 256 KB 以上的对比**仍然不可用**——测到的是客户端。`curl` 验证过 1 MB 响应字节精确、keep-alive 正常，服务端侧没问题；要拿大响应的 HTTP 数字得换 `wrk` 之类的工具。
 
