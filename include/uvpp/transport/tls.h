@@ -205,6 +205,9 @@ class UVPP_API TlsStream final : public Stream {
   /// Best-effort synchronous flush: hands whatever the write BIO holds to
   /// `TryWrite` and returns true only when the BIO is empty afterwards. Used from
   /// places that cannot suspend (the deferred-flush hook and `Close`).
+  /// Encrypts whatever plaintext `TryAppendParts` has buffered into a single
+  /// record. A failure leaves the buffer intact.
+  bool FlushPlainBuffered();
   bool FlushPendingNow();
   /// Arms the end-of-iteration flush hook. Idempotent within one loop turn.
   void ScheduleFlush();

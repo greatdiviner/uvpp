@@ -1,3 +1,29 @@
+## 5.14.5 — 2026-12-27
+
+### TLS：一批消息一条 record
+
+`TryAppendParts` 不再每帧调一次 `SSL_write`，而是把明文攒进 `out_plain`，由
+flush 一次性加密。每次 `SSL_write` 都要开一条新 record（+29 字节记录头与标签）
+并完整走一遍 AEAD setup；按帧加密等于把这份固定开销付了 8 次。
+
+用 `LD_PRELOAD` 拦 `SSL_write` 量出来的事实：uWebSockets 在 640 000 条消息里只调了
+**89 437 次** `SSL_write`（每条 record 装 7.16 条消息），而按帧加密是 640 000 次。
+这就是剩下那一微秒的来源。
+
+顺序由 `WriteSome` 入口的 flush 保证：`TryAppendParts` 缓冲的明文永远先于
+`WriteV` 的 merge 缓冲出去。`Shutdown` / `Close` / `Drain` / `WriteQueueSize` 均已计入
+未加密的明文。
+
+同窗口实测：
+
+| 场景 | 5.14.4 | 5.14.5 | 变化 |
+|---|---|---|---|
+| WSS qps | 204–219k | **242–249k** | +13–20 % |
+| WSS µs/消息 | 2.85（user 1.88 / sys 0.95） | **2.23**（user 1.20 / sys 1.03） | −22 % |
+| WSS 每次 write 字节 | 668 | **518**（少 7 个 record 头） | −22 % |
+
+WSS 的 user 侧从 5.14.2 的 3.11 降到 1.20 µs（−61 %）。
+
 ## 5.14.4 — 2026-12-27
 
 ### 读路径：帧头零协程解析；清错改为按需

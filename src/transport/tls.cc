@@ -573,6 +573,12 @@ struct TlsStream::Impl {
   std::string flush_buf;
   /// Reused merge buffer for `WriteV` (head + body become one record).
   std::string merge_buf;
+  /// Plaintext awaiting encryption. Each `SSL_write` opens its own record and
+  /// pays the full AEAD setup, so encrypting per WebSocket frame cost about a
+  /// thousand cycles per message more than merging the batch first (uWS writes
+  /// 7.2 messages per record; we wrote one). The batch is encrypted once, at
+  /// flush time.
+  std::string out_plain;
   /// Reused plaintext buffer for `ReadChunk`. A 4 KiB message used to allocate
   /// and zero 16 KiB here on every read, which is a large share of why encrypted
   /// throughput lagged plaintext by 40%: the buffer keeps its capacity, so a read
@@ -724,6 +730,7 @@ std::shared_ptr<TlsStream> TlsStream::Create(std::shared_ptr<Stream> inner,
 }
 
 Task<Result<void>> TlsStream::FlushPending(CancelToken token) {
+  if (!FlushPlainBuffered()) co_return Error(UV_EIO);
 #if !defined(_WIN32)
   if (impl_->fd_mode) {
     // Direct descriptor: the record goes to the socket with write(2). libuv is
@@ -819,6 +826,7 @@ Task<Result<void>> TlsStream::PumpCiphertext(CancelToken token) {
 }
 
 bool TlsStream::FlushPendingNow() {
+  if (!FlushPlainBuffered()) return false;
   if (impl_ == nullptr || impl_->wbio == nullptr) return true;
 #if !defined(_WIN32)
   if (impl_->fd_mode) {
@@ -1033,7 +1041,7 @@ Task<Result<std::size_t>> TlsStream::ReadInto(std::string& dst, CancelToken toke
         if (more <= 0) break;  // WANT_READ/WANT_WRITE: the next call resumes.
         dst.append(plain.data(), static_cast<std::size_t>(more));
       }
-      if (BIO_ctrl_pending(impl_->wbio) > 0) ScheduleFlush();
+      if (BIO_ctrl_pending(impl_->wbio) > 0 || !impl_->out_plain.empty()) ScheduleFlush();
       co_return dst.size() - before;
     }
     const int ssl_error = SSL_get_error(impl_->ssl, n);
@@ -1067,6 +1075,11 @@ Task<Result<std::size_t>> TlsStream::WriteSome(const char* data, std::size_t siz
                                                CancelToken token) {
   if (impl_ == nullptr || impl_->ssl == nullptr) co_return Error(UV_EINVAL);
   if (!handshake_done_) co_return Error(UV_EPROTO);
+
+  if (!impl_->out_plain.empty()) {
+    auto flushed = co_await FlushPending(token);
+    if (!flushed) co_return Error(flushed.error());
+  }
 
   std::size_t offset = 0;
   while (offset < size) {
@@ -1149,14 +1162,26 @@ int TlsStream::TryAppendParts(std::span<const std::string_view> parts) {
   // Two segments must still become one TLS record: two SSL_write calls would add
   // a record header and tag each (+29 bytes) and cost a second encrypt. The merge
   // buffer is the same one WriteV uses, so capacity is already there.
-  std::string& merged = impl_->merge_buf;
-  merged.clear();
-  if (merged.capacity() < total) merged.reserve(total);
-  for (const std::string_view part : parts) merged.append(part.data(), part.size());
-  const int n = SSL_write(impl_->ssl, merged.data(), static_cast<int>(merged.size()));
-  if (n <= 0) return UV_EAGAIN;  // the caller takes the suspending path
-  if (BIO_ctrl_pending(impl_->wbio) > 0) ScheduleFlush();
+  // Only buffer here: the flush encrypts the whole batch as one record, which
+  // is what uWebSockets does with its cork buffer. Encrypting per frame opened
+  // a record per message (+29 bytes) and repeated the AEAD setup 8 times.
+  std::string& plan = impl_->out_plain;
+  if (plan.size() + total >= kEagerFlushBytes) return UV_EAGAIN;
+  for (const std::string_view part : parts) plan.append(part.data(), part.size());
+  ScheduleFlush();
   return static_cast<int>(total);
+}
+
+bool TlsStream::FlushPlainBuffered() {
+  std::string& plan = impl_->out_plain;
+  if (plan.empty()) return true;
+  const int n = SSL_write(impl_->ssl, plan.data(), static_cast<int>(plan.size()));
+  if (n <= 0) {
+    ERR_clear_error();
+    return false;
+  }
+  plan.clear();
+  return true;
 }
 
 Task<Result<std::size_t>> TlsStream::WriteShared(std::shared_ptr<const ByteBuffer> owner,
@@ -1199,6 +1224,7 @@ std::size_t TlsStream::WriteQueueSize() const noexcept {
     const long pending = BIO_ctrl_pending(impl_->wbio);
     if (pending > 0) held = static_cast<std::size_t>(pending);
   }
+  if (impl_ != nullptr) held += impl_->out_plain.size();
   return inner_->WriteQueueSize() + held;
 }
 
@@ -1213,6 +1239,7 @@ Task<Result<void>> TlsStream::Drain(std::size_t low, CancelToken token) {
 
 Task<Result<void>> TlsStream::Shutdown(CancelToken token) {
   if (impl_ == nullptr || impl_->ssl == nullptr) co_return Error(UV_EINVAL);
+  if (!FlushPlainBuffered()) co_return Error(UV_EIO);
   if (handshake_done_) {
     ERR_clear_error();
     const int rc = SSL_shutdown(impl_->ssl);
