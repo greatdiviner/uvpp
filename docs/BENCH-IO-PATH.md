@@ -2,6 +2,14 @@
 
 本文回答四个问题：热路径现在花在哪、改掉的三刀分别值多少、这台机器的天花板是多少、在这个模型里还剩多少空间。
 
+## 先读这一条：对照组的服务端文件放在哪，比实现差异大一个数量级
+
+本机（overlay 根文件系统）上 nginx 1.18 服务 1024 B 静态文件只有 **1,390 QPS / 每请求约 760 µs**。原因是 nginx 默认不开 `open_file_cache`，每个请求都要 `stat`+`open`+`read`+`close`；这四步在 overlay 上的开销把引擎本身完全淹没。把同一个站点挪到 `/dev/shm/www` 后，同一份配置、同一个 nginx 是 **119,290 QPS**——差 86 倍。
+
+所以：**任何 HTTP 对照都必须确认对照组的文档根在 tmpfs 上**。本文早期与 README 早期引用的「nginx 66,167 QPS、uvpp 175%」是被文件系统污染的结论，真实比值是 **123%**（uvpp 133,425 / nginx 108,224，同窗口交替三轮中位）。
+
+同一条坑对 WS 对照的变体：对照组的业务代码要先抓帧确认它真的在做你以为它在做的事。uWebSockets 的 echo 示例 `ws->send(message, opCode, false)` 的第三个参数是 `compress`，写 `false` 只解压、明文回——这会让压缩组的对照值虚高一倍以上；改成 `true` 后它从 140k 掉到 54k。同理它并不遵守客户端在握手时要求的 `server_no_context_takeover`，抓握手响应即可确认（它只回 `client_no_context_takeover`）。客户端必须支持连续窗口解压才能同时测这两种服务端。
+
 ## 方法
 
 `benchmarks/io_path.cc`（目标 `uvpp_bench_io_path`，跟随 `UVPP_BUILD_BENCHMARKS`，默认不构建）。服务端与客户端**分进程、分核**（`taskset -c 0` / `-c 1`），否则在 2 核机器上量到的是客户端自己。

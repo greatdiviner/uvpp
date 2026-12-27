@@ -12,19 +12,24 @@ Single core, loopback, one 2-vCPU VM, server and client pinned to separate cores
 
 | Workload | uvpp | Baseline | Ratio |
 | --- | --- | --- | --- |
-| HTTP/1.1 keep-alive, 1 KiB response | **115,833 QPS** | nginx 1.18 (static file, `sendfile on`) 66,167 QPS | **175%** |
+| HTTP/1.1 keep-alive, 1 KiB response | **133,425 QPS** | nginx 1.18 (static file on tmpfs, `sendfile on`) 108,224 QPS | **123%** |
 | Raw echo, 64 B round trip | **220,517 QPS** | hand-written epoll reference (~200 lines of C) 134,375 QPS | **164%** |
-| HTTP/1.1 gzip, 1 KiB body | **61,500 QPS** | nginx 1.18 (`gzip on`, level 6) 51,500 QPS | **119%** |
-| WebSocket echo, 4 KiB text frame | **108,000 msg/s** | uWebSockets (compression off) 126,000–161,000 | **70–85%** |
+| HTTP/1.1 gzip, 1 KiB body | **78,207 QPS** | nginx 1.18 (`gzip on`, level 6) 69,331 QPS | **113%** |
+| HTTPS keep-alive, 1 KiB response | **71,163 QPS** | nginx 1.18 (`listen 443 ssl`) 64,842 QPS | **110%** |
+| HTTPS gzip, 1 KiB body | **57,097 QPS** | nginx 1.18 (`gzip on`, level 6) 53,060 QPS | **108%** |
+| WebSocket echo, 4 KiB text frame | **141,519 msg/s** | uWebSockets (compression off) 160,962 | **88%** |
+| WebSocket + permessage-deflate, 4 KiB | **38,522 msg/s** | uWebSockets 54,877 | **70%** |
+| WSS echo, 4 KiB text frame | **72,343 msg/s** | uWebSockets (`WITH_OPENSSL`) 119,674 | **60%** |
+| WSS + permessage-deflate, 4 KiB | **33,907 msg/s** | uWebSockets (`WITH_OPENSSL`) 52,007 | **65%** |
 
 How to read those numbers:
 
-- The HTTP figure is the median of **three independent runs**: 161% / 197% / 175%. The uvpp arm ranged 103k–159k (±20%), so only medians are quoted — never the best single run.
-- nginx drifts between rounds too (66k–71k). **Numbers from different times are not comparable**; only same-window alternating runs are.
+- Every row is the median of **three alternating runs inside one window** (server on cpu0, client on cpu1). The uvpp arm swings ±20% run to run, so only medians are quoted — never the best single run. **Numbers from different windows are not comparable.**
+- The nginx column is only fair with its document root on **tmpfs**. nginx 1.18 does not enable `open_file_cache` by default, and on an overlay filesystem each request pays `stat`+`open`+`read`+`close` (~760 µs), which buries the engine and reports 1,390 QPS. The same nginx on tmpfs reports 119,290. Earlier revisions of this table quoted 66,167 QPS and "175%" from the overlay setup — that was the filesystem, not uvpp.
 - On this 2-vCPU host **4 connections already reach the plateau** (112,519 QPS); going to 128 connections leaves it at 106k–117k. One core is saturated — not a concurrency or scheduling limit.
 - io_uring was measured and rejected (1.23x peak, 0.95x median on sockets), so the transport was not replaced; the remaining 2–3% in user space is below the ±20% noise and was left alone.
-- WebSocket is the one row where a competitor is ahead: 4 KiB frames reach 70–85% of uWebSockets, because `ReadMessage` hands the caller an owned string (two copies) while uWebSockets parses in place. 64 KiB frames are level. Numbers depend on pipeline depth — 1 measures round-trip latency, 8–16 measures throughput, and they differ by 2x.
-- So **175% is the ceiling for "single core + libuv + TCP loopback"**. Going higher means changing the premise: more cores (`LoopPool` + `UV_TCP_REUSEPORT`, code path already there) or a different transport. Method and raw data: [`docs/BENCH-IO-PATH.md`](docs/BENCH-IO-PATH.md).
+- WebSocket is where a competitor is ahead. Plain 4 KiB reaches 88% of uWebSockets because `ReadMessage` hands the caller an owned string (two copies) while uWebSockets parses in place. Compressed frames reach 70%: with `no_context_takeover` (what browsers ask for, and our default) every message needs a clean zlib window, and the request must be honoured. uWebSockets does not honour it — it always keeps the sliding window, which is cheaper and not wire-compatible with what the client asked for. TLS is the widest gap (60%): our TLS layer adds ~6.7 µs per 4 KiB message against uWebSockets' ~2.1 µs, while AES-GCM on 4 KiB round trips costs 1–2 µs.
+- So **123% of nginx is what "single core + libuv + TCP loopback" buys on HTTP**. Going higher means changing the premise: more cores (`LoopPool` + `UV_TCP_REUSEPORT`, code path already there) or a different transport. Method and raw data: [`docs/BENCH-IO-PATH.md`](docs/BENCH-IO-PATH.md).
 
 ## How it differs from other libraries
 
@@ -37,7 +42,7 @@ In one line: **a C++23 coroutine network stack on top of libuv**, not "yet anoth
 | **Drogon / Pistache** | Batteries-included HTTP frameworks (routing, ORM, templates, AOP) | uvpp is transport and protocol only, no ORM or templates; in exchange it gives you pipe/KCP/UDP/WS and NAT traversal, which Drogon does not |
 | **libjuice / libnice + coturn** | ICE, TURN, plain C | uvpp includes ICE (RFC 8445), RFC 5780 mapping/filtering behavior discovery, NAT-PMP/PCP and a TURN client, sharing one coroutine layer and one error model with signaling and transports |
 | **Seastar** | Share-nothing maximum throughput | uvpp uses a libuv loop + `LoopPool` (one `SO_REUSEPORT` listener per worker), runs on Windows/macOS/iOS/Android, and needs no kernel tuning |
-| **nginx / raw epoll** | Mature, stable, dependency-free HTTP server and event loop | uvpp is **175%** of nginx and **164%** of a hand-written epoll reference in single-core HTTP throughput (previous section) — and the same codebase can add WebSocket, a custom binary protocol and NAT traversal |
+| **nginx / raw epoll** | Mature, stable, dependency-free HTTP server and event loop | uvpp is **123%** of nginx on single-core HTTP and **164%** of a hand-written epoll reference on raw echo (previous section) — and the same codebase can add WebSocket, a custom binary protocol and NAT traversal |
 
 **Do not use uvpp if**:
 

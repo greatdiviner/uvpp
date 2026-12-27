@@ -1,3 +1,12 @@
+## 5.13.2
+
+### 修正 README 与基准文档里被文件系统污染的 nginx 对照值
+
+上一版 README 写的是「uvpp 115,833 QPS、nginx 66,167、175%」。那个 nginx 数字来自 overlay 根文件系统（默认不开 `open_file_cache`，每请求 `stat`+`open`+`read`+`close` 约 760 µs），把引擎本身淹没了。同窗口重测：uvpp 133,425 / nginx 108,224（站点放 tmpfs）= **123%**。
+
+- README（中英两版逐句对应）表格由 4 行扩到 9 行，补齐 HTTPS、HTTPS+gzip、WS+deflate、WSS、WSS+deflate；正文把「175% 是上限」改为「123%」，并新增一段说明 nginx 文档根必须放 tmpfs 这个前提。
+- `docs/BENCH-IO-PATH.md` 顶部新增「对照组的服务端文件放在哪，比实现差异大一个数量级」一节，同时记下 uWebSockets echo 示例的 `compress=false` 陷阱与 `server_no_context_takeover` 不遵守的事实。
+
 ## 5.13.1
 
 ### WS 压缩：每条消息 169 µs → 10.8 µs；TLS 写路径与四协议压缩基准
