@@ -1,3 +1,29 @@
+## 5.19.2 — 2026-12-28
+
+### perf(ws)：帧被读批次截断时不再掉进通用慢路径，并补上常驻的 WS 分段计数器
+
+v5.19.1 把压缩回声的快路径打通后，`64 B 明文` 这一格仍然稳在 0.41–0.55 us/消息（uWS 0.11–0.20）。为了把"快路径到底覆盖了多少条消息"变成可看数，加了源码内建的 WS profiler（`src/web/ws_prof.h`，运行时由 `UVPP_WS_PROF` 门控，默认零开销），第一次 profile 就暴露了一个结构性事实：
+
+- **一次读只装约 2.4 个 64 B 帧，每个读批次的最后一帧几乎总被截断**。截断帧走的是 `ReadMessage → ReadFrameHeader → 拼装分片 → DecodeMessage` 通用路径（三条协程链 + 每条消息一次 `std::string`），于是**只有约 61% 的消息吃到快路径**：`prof messages 90482 / 实收 150016`、`fills/msg 0.66`、`bytes/fill 176`、`allocs 61024`。
+
+改法：把"补齐再试"做成慢路径的第一选择，而不是直接掉到拥有式读取。
+
+- **`PeekFrameHead()`**：只解析帧头（FIN/opcode/RSV/长度），回答"这一帧能不能走快路径"，`PeekWholeFrame()` 改为它的复用者。
+- **`AwaitingMorePayload()`**：判断缓冲是否还差字节；**缓冲不足 2 字节（连帧头都不完整）也返回 true**——第一版漏掉这一条，覆盖率仍停在 61%，补上才到满覆盖。
+- **`ReadMessageViewSlow()` 改成 `for (;;)`**：`TryTakeBorrowed()` 成功即返回视图；`AwaitingMorePayload()` 为假就退出循环交给原有慢路径；否则 `Fill()` 再试。分片、控制帧、非法 RSV、坏 UTF-8、超限消息仍走 `ReadMessage` 拥有路径，语义不变。
+- **profiler 只测不跨挂起点的同步段**（peek/unmask、deflate、inflate、帧头构造+批缓冲追加、读事件次数与字节数），`ProfDump()` 打印每消息 us 与 allocs。跨挂起点计时在本机已经踩过两次坑（`ReadInto` 桶把等待时间算成 98.4%、回声循环分点测出墙钟 18 倍），所以不做。
+- **实测（本机 2 核 x86_64，16 连接，PIPE=8，64 B 明文，`WS_ECHO_MSGS` 自停）**：
+
+| 指标 | 改动前 | 改动后 |
+|---|---|---|
+| profile 覆盖的消息数 | 90482 / 150016（61%） | 150376（≈100%） |
+| allocs / 15 万条消息 | 60359–61024 | **1140** |
+| qps（同负载自停模式） | 72.5k | **91.9k** |
+| prof 分项 peek + write | 0.087 us/消息 | 0.087–0.106 us/消息 |
+
+- **诚实结论**：分配数降了 50 倍、快路径覆盖率打到 ~100%，但**正式压测里 `64 B 明文` 的 user 仍是 0.41–0.55 us/消息，没有实质改善**。prof 覆盖的两段只占 0.087，剩下 ~0.3 us 落在读事件、libuv 回调、协程挂起恢复与回声循环本体上。两条消融支持这个判断：`PIPE=1` 时 uvpp 0.62–0.69 / uWS 0.14–0.17，`PIPE=32` 时 uvpp 0.50–0.53 / uWS 0.16–0.17——**加大读批量并不缩小差距**，所以不是"每读事件固定成本除以消息数"；分配数从 6 万降到 1 千也不动 user，所以也不是堆分配。
+- 正确性：`wsprobe2.py` 手写握手复核 deflate 64 B / 1 KB / 4 KB 均 `negotiated=True reply_rsv1=True roundtrip_ok=True`（wire 13/19/32 B），明文 64 B / 4 KB `roundtrip_ok=True`；单测 `build-notls`：**1046 tests, 38 failed**，与基线逐条一致（全 PCDN）。
+
 ## 5.19.1 — 2026-12-28
 
 ### perf(ws)：压缩回声不再走三条协程、不再为每条消息 malloc 一次解压缓冲

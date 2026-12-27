@@ -8,11 +8,14 @@
 
 #include "../core/detail/sha1_internal.h"
 #include "ws_internal.h"
+#include "ws_prof.h"
 
 #include <uv.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -25,6 +28,67 @@
 namespace uvpp {
 
 namespace ws {
+
+namespace detail {
+
+namespace {
+
+bool ReadProfFlag() {
+  const char* value = std::getenv("UVPP_WS_PROF");
+  return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+double ReadTscGhz() {
+  const char* value = std::getenv("UVPP_TSC_GHZ");
+  if (value != nullptr) {
+    const double parsed = std::strtod(value, nullptr);
+    if (parsed > 0.1 && parsed < 20.0) return parsed;
+  }
+  return 2.21;  // the bench box; override with UVPP_TSC_GHZ
+}
+
+}  // namespace
+
+bool ProfOn() {
+  static const bool on = ReadProfFlag();
+  return on;
+}
+
+ProfStats& ProfStatsRef() {
+  static ProfStats stats;
+  return stats;
+}
+
+std::uint64_t ProfCycles() {
+#if defined(__x86_64__) || defined(__i386__)
+  return __builtin_ia32_rdtsc();
+#else
+  return uv_hrtime();
+#endif
+}
+
+double ProfTscGhz() {
+  static const double ghz = ReadTscGhz();
+  return ghz;
+}
+
+void ProfDump() {
+  if (!ProfOn()) return;
+  const ProfStats& s = ProfStatsRef();
+  if (s.messages == 0) return;
+  const double per = 1.0 / static_cast<double>(s.messages);
+  const double ghz = ProfTscGhz();
+  auto us = [&](std::uint64_t cycles) { return static_cast<double>(cycles) * per / (ghz * 1000.0); };
+  std::printf(
+      "  prof messages=%llu peek=%.3f decode=%.3f write=%.3f encode=%.3f sum=%.3f us/msg "
+      "fills/msg=%.2f bytes/fill=%.0f\n",
+      static_cast<unsigned long long>(s.messages), us(s.peek), us(s.decode), us(s.write),
+      us(s.encode), us(s.peek) + us(s.decode) + us(s.write) + us(s.encode),
+      static_cast<double>(s.fills) * per,
+      s.fills == 0 ? 0.0 : static_cast<double>(s.read_bytes) / static_cast<double>(s.fills));
+}
+
+}  // namespace detail
 
 namespace {
 
@@ -743,6 +807,11 @@ struct Connection::Impl {
     }
     const std::size_t before = buffer.size();
     auto appended = co_await stream->ReadInto(buffer, std::move(token));
+    if (appended && *appended) {
+      detail::ProfStats& prof = detail::ProfStatsRef();
+      ++prof.fills;
+      prof.read_bytes += buffer.size() - before;
+    }
     if (!appended) {
       if (appended.error() == UV_EOF) co_return false;
       co_return Error(appended.error());
@@ -772,6 +841,8 @@ struct Connection::Impl {
   bool TryTakeBorrowed(Result<BorrowedMessage>* out) {
     if (closed) return false;
     if (options.max_messages > 0 && messages_delivered >= options.max_messages) return false;
+    detail::ProfStats& prof = detail::ProfStatsRef();
+    detail::ProfSpan peek_span(&prof.peek);
     Opcode opcode = Opcode::kText;
     std::size_t offset = 0;
     std::size_t size = 0;
@@ -796,13 +867,17 @@ struct Connection::Impl {
         restore_mask();
         return false;
       }
+      peek_span.Stop();
+      detail::ProfSpan decode_span(&prof.decode);
       Result<std::string_view> plain =
           DecodeMessageView(std::string_view(dst, size), options.max_message_bytes);
       restore_mask();
+      decode_span.Stop();
       if (!plain) return false;  // the slow path reports the failure properly
       if (options.validate_utf8 && opcode == Opcode::kText && !ValidUtf8(*plain)) return false;
       read_pos = offset + size;
       ++messages_delivered;
+      ++prof.messages;
       *out = BorrowedMessage{opcode, *plain, true, true};
       return true;
     }
@@ -813,6 +888,7 @@ struct Connection::Impl {
     }
     read_pos = offset + size;
     ++messages_delivered;
+    ++prof.messages;
     *out = BorrowedMessage{opcode, std::string_view(dst, size), true, true};
     return true;
   }
@@ -846,6 +922,7 @@ struct Connection::Impl {
     bool compressed = false;
     std::string_view body = payload;
     if (locked) {
+      detail::ProfSpan encode_span(&detail::ProfStatsRef().encode);
       Result<std::string_view> encoded = EncodeMessage(payload, &compressed);
       if (!encoded) {
         unlock();
@@ -853,6 +930,7 @@ struct Connection::Impl {
       }
       if (compressed) body = *encoded;
     }
+    detail::ProfSpan frame_span(&detail::ProfStatsRef().write);
     char header[14];
     std::size_t header_len = 0;
     header[header_len++] =
@@ -893,6 +971,20 @@ struct Connection::Impl {
   /// to the slow path, which fails it properly.
   bool PeekWholeFrame(Opcode* opcode, std::size_t* offset, std::size_t* size,
                       unsigned char* rsv) const {
+    std::uint64_t length = 0;
+    std::size_t header = 0;
+    if (!PeekFrameHead(opcode, &header, &length, rsv)) return false;
+    if (buffer.size() - read_pos < header + length) return false;
+    *offset = read_pos + header;
+    *size = static_cast<std::size_t>(length);
+    return true;
+  }
+
+  /// The next frame's header, if this frame is one the fast path could ever take
+  /// (unfragmented, legal RSV, a data frame, our direction, within the size cap).
+  /// Reports where the payload starts and how long the header is, nothing more.
+  bool PeekFrameHead(Opcode* opcode, std::size_t* header_out, std::uint64_t* length_out,
+                     unsigned char* rsv) const {
     const std::size_t avail = buffer.size() - read_pos;
     if (avail < 2) return false;
     const auto* p = reinterpret_cast<const unsigned char*>(buffer.data() + read_pos);
@@ -924,12 +1016,28 @@ struct Connection::Impl {
       if (length <= 0xffff) return false;
     }
     if (length > options.max_message_bytes) return false;
-    if (avail < header + length) return false;
     *opcode = op;
-    *offset = read_pos + header;
-    *size = static_cast<std::size_t>(length);
+    *header_out = header;
+    *length_out = length;
     *rsv = bits;
     return true;
+  }
+
+  /// True when the next frame is one the fast path could take once more bytes
+  /// arrive: header parsed, payload still short. That is the case worth waiting
+  /// for; fragmented, oversized or illegal frames must go to the generic path.
+  bool AwaitingMorePayload() const {
+    // Nothing buffered at all is also "wait for more": after draining the batch
+    // the next frame starts at byte zero of the next read, and going through
+    // ReadMessage() for it would pay a header string, a coroutine chain and a
+    // payload allocation for a frame that is about to be handed out as a view.
+    if (buffer.size() - read_pos < 2) return true;
+    Opcode opcode = Opcode::kText;
+    std::size_t header = 0;
+    std::uint64_t length = 0;
+    unsigned char rsv = 0;
+    if (!PeekFrameHead(&opcode, &header, &length, &rsv)) return false;
+    return buffer.size() - read_pos < header + length;
   }
 
   /// Zero-coroutine parse when the buffer already holds the whole frame header.
@@ -1470,37 +1578,30 @@ WriteOp Connection::WriteMessageFast(const BorrowedMessage& message, CancelToken
 
 Task<Result<BorrowedMessage>> Connection::ReadMessageViewSlow(CancelToken token) {
   if (impl_->closed) co_return Error(UV_EOF);
+  const CancelToken wait_token = token;
   if (impl_->options.max_messages > 0 &&
       impl_->messages_delivered >= impl_->options.max_messages) {
     auto failed = co_await impl_->FailVoid(UV_EPERM, 1008);
     co_return Error(failed.error());
   }
 
-  // Zero copy: the next frame is whole in the read buffer, so unmask it where it
-  // lies and hand out a view. This is the echo case, and the reason this API
-  // exists -- uWebSockets hands its callbacks exactly this shape.
-  Opcode opcode = Opcode::kText;
-  std::size_t offset = 0;
-  std::size_t size = 0;
-  if (impl_->PeekFastFrame(&opcode, &offset, &size)) {
-    char* const dst = impl_->buffer.data() + offset;
-    if (!impl_->is_client) {
-      unsigned char key[4];
-      std::memcpy(key, impl_->buffer.data() + offset - 4, 4);
-      UnmaskInPlace(dst, size, key, 0);
-    }
-    if (impl_->options.validate_utf8 && opcode == Opcode::kText &&
-        !ValidUtf8(std::string_view(dst, size))) {
-      auto failed = co_await impl_->FailVoid(UV_EPROTO, 1007);
-      co_return Error(failed.error());
-    }
-    impl_->read_pos = offset + size;
-    ++impl_->messages_delivered;
-    co_return BorrowedMessage{opcode, std::string_view(dst, size), true, true};
+  // Fast path, retried after every read. A frame split across two transport
+  // reads is the common case at 64 B (one read carries ~2.5 frames, so the last
+  // frame is usually short), and sending it through ReadMessage() cost a chain
+  // of coroutines plus a malloc for the assembled payload. Waiting for the tail
+  // of the same frame and peeking again keeps it on the zero-allocation path:
+  // the read buffer already holds the prefix, and the view is taken in place.
+  for (;;) {
+    Result<BorrowedMessage> taken{Error(UV_EAGAIN)};
+    if (impl_->TryTakeBorrowed(&taken)) co_return std::move(taken);
+    if (!impl_->AwaitingMorePayload()) break;
+    auto filled = co_await impl_->Fill(wait_token);
+    if (!filled) co_return Error(filled.error());
+    if (!*filled) co_return Error(UV_EOF);
   }
 
-  // Everything else keeps the owned path: compressed, fragmented, or a payload
-  // split across reads. The move is free, so this costs one allocation at most.
+  // Everything else keeps the owned path: fragmented frames, control frames, or
+  // a frame the fast path rejected (bad UTF-8, illegal RSV, oversized).
   auto owned = co_await ReadMessage(std::move(token));
   if (!owned) co_return Error(owned.error());
   impl_->borrow_backing = std::move(owned->payload);

@@ -24,6 +24,7 @@
 // runs in its own process so the two do not fight for one core.
 
 #include <uvpp/uvpp.h>
+#include "../src/web/ws_prof.h"
 
 #include <algorithm>
 #include <atomic>
@@ -632,6 +633,7 @@ std::shared_ptr<uvpp::http::Server> StartWsServer(Loop* loop, int port) {
           std::printf("  server messages=%llu elapsed=%.3fs qps=%.0f\n",
                       static_cast<unsigned long long>(seen), secs,
                       secs > 0 ? static_cast<double>(seen) / secs : 0.0);
+          uvpp::ws::detail::ProfDump();
           std::fflush(stdout);
           socket->stream()->loop()->Stop();
           co_return;
