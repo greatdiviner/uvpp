@@ -5,6 +5,13 @@
 //   <uvpp/store/redis/redis_resp.h>      RESP2 codec (header-only, no I/O)
 //   <uvpp/store/redis/redis_error.h>     RedisError / ErrorKind / Classify
 //
+//   <uvpp/store/postgres/pg_client.h>    Client / ClientOptions / ConnectionOptions
+//   <uvpp/store/postgres/pg_pool.h>      Pool / Lease / Transaction / PoolOptions
+//   <uvpp/store/postgres/pg_result.h>    Value / ResultSet / QueryResult
+//   <uvpp/store/postgres/pg_param.h>     Param / Query
+//   <uvpp/store/postgres/pg_error.h>     SqlError / ErrorKind / Classify
+//   <uvpp/store/postgres/pg_timeout.h>   Timeout (header-only, CancelSource + Timer)
+//
 // Not to be confused with the metadata key/value store in <uvpp/core/store.h>
 // (store::MetadataStore / OpenStore / Memory / SQLite): that one is a core
 // abstraction, whereas this module hosts optional database *client* plugins.

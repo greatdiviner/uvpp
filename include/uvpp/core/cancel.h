@@ -154,7 +154,8 @@ class UVPP_API HookRegistration {
 /// interruptible.
 ///
 ///     // There is no Deadline type in uvpp: pair a CancelSource with a Timer
-///     // yourself (store::redis::Timeout is the reference shape).
+///     // yourself (store::redis::Timeout and store::postgres::Timeout are
+///     // the two reference shapes).
 ///     CancelSource source(loop);
 ///     UVPP_TRY(n, co_await ReadFrom(&conn, source.Token()));
 class CancelToken {

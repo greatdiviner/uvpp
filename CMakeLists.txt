@@ -216,6 +216,9 @@ option(UVPP_TLS
 option(UVPP_REDIS
   "Build the optional Redis (RESP2) client plugin (uvpp::store::redis); no external dependencies"
   OFF)
+option(UVPP_POSTGRES
+  "Build the optional PostgreSQL client (uvpp::store::postgres); needs libpq 14+"
+  OFF)
 option(UVPP_DTLS
   "Build the optional DTLS 1.2 datagram security session (uvpp::DtlsSession); needs UVPP_TLS=ON"
   OFF)
@@ -657,6 +660,22 @@ if(UVPP_REDIS)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_REDIS=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_REDIS=0)
+endif()
+
+
+if(UVPP_POSTGRES)
+  # libpq is the one new third-party dependency; the public headers never include
+  # libpq-fe.h (they forward-declare struct pg_conn / struct pg_result), so a
+  # consumer with UVPP_POSTGRES=OFF is not dragged into it.
+  find_package(PostgreSQL 14 REQUIRED)
+  if(UVPP_STORE_POSTGRES_SOURCES)
+    target_sources(uvpp PRIVATE ${UVPP_STORE_POSTGRES_SOURCES})
+  endif()
+  target_link_libraries(uvpp PRIVATE PostgreSQL::PostgreSQL)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_POSTGRES=1)
+  message(STATUS "uvpp: PostgreSQL client enabled (libpq ${PostgreSQL_VERSION_STRING})")
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_POSTGRES=0)
 endif()
 
 
@@ -1277,6 +1296,12 @@ if(UVPP_BUILD_TESTS)
                                      tests/unit/store/test_redis_pool.cc tests/unit/store/test_redis_subscriber.cc
                                      tests/unit/store/test_redis_client.cc tests/unit/pcdn/test_redis_executor.cc
                                      tests/unit/store/test_redis_integration.cc)
+  endif()
+  # store::postgres 的用例只覆盖"不需要服务端"的部分（SQLSTATE 名字、Value 值语义、
+  # 参数编码、$n 校验）；真库用例由 PGTEST_DSN 门控，随 PG2/PG3 落地。
+  if(UVPP_POSTGRES)
+    target_sources(uvpp_tests PRIVATE tests/unit/store/test_pg_error.cc tests/unit/store/test_pg_result.cc
+                                     tests/unit/store/test_pg_param.cc)
   endif()
   if(UVPP_TLS AND UVPP_DTLS)
     target_sources(uvpp_tests PRIVATE tests/unit/transport/test_dtls.cc)

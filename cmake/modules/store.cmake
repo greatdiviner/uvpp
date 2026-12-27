@@ -10,3 +10,12 @@ set(UVPP_STORE_REDIS_SOURCES
   src/store/redis/redis_subscriber.cc
   src/store/redis/redis_client.cc
 )
+
+set(UVPP_STORE_POSTGRES_SOURCES
+  src/store/postgres/pg_error.cc
+  src/store/postgres/pg_param.cc
+  src/store/postgres/pg_result.cc
+  src/store/postgres/pg_connection.cc
+  src/store/postgres/pg_pool.cc
+  src/store/postgres/pg_client.cc
+)

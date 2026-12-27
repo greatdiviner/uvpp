@@ -47,12 +47,14 @@
 
 | 批次 | 覆盖任务 | 交付物 | 依赖 | 完成判据 |
 | --- | --- | --- | --- | --- |
-| **PG1** | T0 | 目录树、`UVPP_POSTGRES` option、`find_package` + 版本断言、`UVPP_HAS_POSTGRES`、空实现、`uvpp/store.h` 空壳伞头、`check_layers.py` 登记（`store` 模块 + `pcdn → store`）、测试登记、`cancel.h:142` 注释修订 | 无 | ON/OFF 双构型构建通过（本机 libpq 14.25 头/库可真实编过 ON 构型，**不连库**）；OFF 时 `nm` 无 `uvpp::store::postgres` 且无 `PQ` 未定义符号、链接线无 `-lpq`；层检查 0 new violation |
+| ✅ **PG1** | T0 | 目录树、`UVPP_POSTGRES` option、`find_package` + 版本断言、`UVPP_HAS_POSTGRES`、空实现、`uvpp/store.h` 空壳伞头、`check_layers.py` 登记（`store` 模块 + `pcdn → store`）、测试登记、`cancel.h:142` 注释修订 | 无 | ON/OFF 双构型构建通过（本机 libpq 14.25 头/库可真实编过 ON 构型，**不连库**）；OFF 时 `nm` 无 `uvpp::store::postgres` 且无 `PQ` 未定义符号、链接线无 `-lpq`；层检查 0 new violation |
 | **PG2** | T1 | `pg_connection.{h,cc}` 建连状态机（参数数组 + `PQconnectStartParams`/`PQconnectPoll` + `Poll` 挂载 + 五条 `SET` + `hostaddr` 规避 DNS 阻塞）、`pg_timeout.h` | PG1 | 建连不阻塞 loop（并发 `SleepFor` 时序用例）；`sslmode` 六值参数正确进参数数组；五条 `SET` 文本单测；真库断言（`current_setting`）随 PG4 集成、本地标待环境 |
 | **PG3** | T2、T3、T4 | `Execute` 五步（send / `PQflush` 三态 / `PQconsumeInput` 读尽 / `PQisBusy` / `PQgetResult` 循环到 NULL）+ `DrainUntilReady` + 多结果集 `QueryResult`；`pg_result.{h,cc}`（OID 表、`RawText()`、越界计数、`FromText`）、`pg_param.h`（`Param`/`Query::Make`）、`pg_error.{h,cc}`（`SqlError`/`ErrorKind`/`Classify`）；单测 §19.1 / §19.2 / §19.3 全部（**不连库**） | PG2 | 19.1 的 12 组 + 19.2 的 8 组 + 19.3 的 3 组全绿；§9.1 十条逐条有注释/用例对照；ASan 干净 |
 | **PG4** | T5、T7 | `Transaction`/`RetryTransaction`、`Lease` 脏队列异步复位、`Timeout` + `PQcancel` 走 `Work`、阶段预算 | PG3 | 事务三态计数；`PQTRANS_INERROR` 入口拦 `UV_EPIPE`；析构不执行 IO（评审锚点）；`PQcancel` 只在 Work 线程（评审锚点）；集成用例 19.4 的 1–12 由 `PGTEST_DSN` 门控，本地标待环境 |
 | **PG5** | T6 | `pg_pool.{h,cc}`（FIFO 等待、`acquire_timeout`、`CancelToken`、`SELECT 1` 校验一次重取、`53300` 1 s 冷却、`Lease`/`Release`、per-loop） | PG4 | 池状态机（等待/超时/取消/冷却/校验）用可注入假连接或门控真库覆盖（19.4 的 13–14 真库部分待环境）；归还路径必检 `PQtransactionStatus`；`Lease` 帧销毁归还用例 |
 | **PG6** | T8 | `pg_client.{h,cc}` 门面、`pcdn/resource/pg_port.h` `PgPoolPort` 适配、`docs/sql/0001_pcdn_catalog.sql` 导出 + 一致性测试、`metrics::MetricSink` 指标、`PgCatalog` 契约测试、压测门控 | PG3–PG5 | `PgCatalog` 在假 `PgCommandPort` 与 `PgPoolPort`（真库门控）上跑同一套契约测试；假端口部分本地可跑；19.5 压测标待环境；层检查通过 |
+
+**进度**：PG1 ✅（v5.9.4）；PG2–PG6 未开工。
 
 合成工作量按任务书约 **16.5 人日**（仅作排期参考，不承诺工期）。
 
@@ -93,6 +95,34 @@
 ## 6. 不做（与任务书 §2.2 一致，另加一条裁决）
 
 `libpqxx`、`COPY`、游标、`LISTEN/NOTIFY`、数组参数（`= ANY($1::bytea[])`，改动态占位符）、`SAVEPOINT`/嵌套事务、读写分离/多端点路由、客户端自动重试、`DISCARD ALL`、`PQcancelCreate` 非阻塞取消、二进制结果格式、`numeric` 解码（走 `kRaw` 逃生通道）、DDL 迁移器；**事务型 `PgCatalog`**（跨语句事务由调用方用 `store::postgres::Transaction` 自行组合，不改 P3 端口）。
+
+---
+
+## 6.1 PG1 落地记录（v5.9.4）
+
+| 项 | 落地情况 |
+| --- | --- |
+| 目录树 | `include/uvpp/store/postgres/` 七个头 + `src/store/postgres/` 六个实现（`pg_error` / `pg_param` / `pg_result` / `pg_connection` / `pg_pool` / `pg_client`） |
+| option | `UVPP_POSTGRES`（默认 OFF）；ON 时 `find_package(PostgreSQL 14 REQUIRED)`、`PostgreSQL::PostgreSQL`、`UVPP_HAS_POSTGRES=1`；OFF 时 `UVPP_HAS_POSTGRES=0` |
+| 版本断言 | `pg_error.cc` 内 `pg_config.h` 的 `PG_VERSION_NUM < 140000` → `#error`；拿不到 `PG_VERSION_NUM` 同样 `#error`（Ubuntu 的 `libpq-fe.h` 不转手该宏，靠 `__has_include(<pg_config.h>)` 显式带进来） |
+| libpq 头边界 | `libpq-fe.h` 只出现在 `src/store/postgres/*.cc`；公共头用 `struct pg_conn;` / `struct pg_result;` 前置声明 + `using PgConn = ::pg_conn;`，与 libpq 的 `typedef` 同类型 |
+| 源码清单 | `cmake/modules/store.cmake` 追加 `UVPP_STORE_POSTGRES_SOURCES`（6 个 .cc），与 `UVPP_STORE_REDIS_SOURCES` 共用一个模块文件 |
+| 伞头 | `include/uvpp/store.h` 仍是"什么都不 include"的空壳，只在注释里登记 postgres 六个头的入口 |
+| `cancel.h` | `:142` 的参考注释改成「`store::redis::Timeout` 与 `store::postgres::Timeout` 两种参考形状」 |
+| 测试登记 | `if(UVPP_POSTGRES)` 内挂 `test_pg_error.cc` / `test_pg_result.cc` / `test_pg_param.cc`（12 条，全部不需要服务端） |
+| 实测 | ON（node-cache + SQLite + TLS + HTTP + filter + libpq 14.25）**1201 项 0 失败**；OFF **1105 项 0 失败**；`nm build/libuvpp.a` 无 `uvpp::store::postgres`、无 `PQ*`，`build.ninja` 无 `-lpq`；`check_layers.py` 0 new violation；`check_include_guards.py` 210 头 |
+
+**与任务书 §6 清单的两处偏差（已裁决）**：
+
+1. 任务书把 `Param` / `Query` 归给 T3（PG3）。PG1 需要"骨架能编过、且不是假成功"，所以 `pg_param.cc` 在 PG1 就把**编码与 `$n` 校验**做实了（纯逻辑、不依赖 libpq、可单测）。PG3 只需接 `PQsendQueryParams` 的绑定路径，不重复写编码。
+2. 任务书 §6 列了 `test_pg_connection.cc` / `test_pg_tx.cc` / `test_pg_pool.cc`。这三个文件的每条用例都要真连接或可注入的假连接，PG1 造出来只能是空壳，所以**随 PG2 / PG4 / PG5 各自批次建**，不在 PG1 空转。
+
+**骨架期的显式约定**（写进代码注释，避免下批误改）：
+
+- `Connection::Create` / `Connection::Execute` / `Pool::Create` / `Pool::Acquire` / `Transaction::Begin` / `Transaction::Execute` / `Commit` / `Rollback` / `Client::Create` / `Client::Execute` / `Client::Acquire` 一律 `UV_ENOTSUP`。
+- `ClassifySqlState` 骨架期只保守返回 `kSql`：分类表（`23505`→`kConflict`、`40001`/`40P01`/`55P03`→`kRetryable` 等）在 PG3 落地。方向是"宁可少判可重试，不可把不可重试判成可重试"。
+- `ResultSet::At` 的解码表在 PG3 落地；骨架期只给 `NULL` 与 `text`/`varchar`/`name` 直取，其余一律 `kRaw`（带 OID 的原始字节），绝不静默返回 0。
+- `Value` 自带 `std::string`，是值而非 `PGresult` 视图；`Query::values()` 每次调用重建指针缓存（`Query` 可拷贝，SSO 移动后旧指针会悬垂）。
 
 ---
 

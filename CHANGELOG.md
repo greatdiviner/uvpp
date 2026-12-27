@@ -1,3 +1,19 @@
+## 5.9.4
+
+### store::postgres：PostgreSQL 客户端骨架（PG1，`docs/PLAN-POSTGRES.md`）
+
+- 新增公开头 `include/uvpp/store/postgres/`：`pg_error.h`（`ErrorKind` 十项 + `ErrorKindName` + `SqlError` + `Classify`）、`pg_result.h`（`Value` / `ResultSet` / `QueryResult` + 常用 OID 常量）、`pg_param.h`（`Param` / `Query`）、`pg_connection.h`（`ConnectionOptions` / `ConnState` / `Connection`）、`pg_pool.h`（`PoolOptions` / `Lease` / `Transaction` / `Pool`）、`pg_client.h`（`ClientOptions` / `Client`）、`pg_timeout.h`（`Timeout`，header-only）。
+- **公共头不 include `libpq-fe.h`**：用 `struct pg_conn;` / `struct pg_result;` 前置声明加 `using PgConn = ::pg_conn;` 别名，与 libpq 的 `typedef` 是同一个类型，所以 `UVPP_POSTGRES=OFF` 的消费者不会被拖进 libpq 头。
+- 新增编译期 `UVPP_POSTGRES` option（默认 OFF）：ON 时 `find_package(PostgreSQL 14 REQUIRED)` + `target_link_libraries(uvpp PRIVATE PostgreSQL::PostgreSQL)` + `UVPP_HAS_POSTGRES=1`；`src/store/postgres/pg_error.cc` 里以 `pg_config.h` 的 `PG_VERSION_NUM < 140000` 直接 `#error`（Ubuntu 的 `libpq-fe.h` 自己不带这个宏，拿不到版本号同样编译失败，不猜）。
+- `cmake/modules/store.cmake` 追加 `UVPP_STORE_POSTGRES_SOURCES`（6 个 .cc），与 Redis 共用同一个模块清单；`include/uvpp/store.h` 伞头补登记 postgres 六个头的入口。
+- 已落地的是**真实可用**的部分，不是"空壳全部返回成功"：`ErrorKindName`、`SqlError::SqlState`、`Classify`（字段读取）、`Param` 的 `Text`/`Int`/`Bool`/`Bytes`（`\x` hex）/`Timestamp`（UTC 微秒）/`Json` 编码、`Query::Make` 的 `$n` 校验（跳过单双引号与 `--` 注释）、`Value` 值语义、`ResultSet` 在 nullptr 形态下的安全访问与 `pg.result.oob_access` 计数。建连状态机、执行循环、解码表、池、事务留到 PG2–PG5，**骨架入口一律返回 `UV_ENOTSUP`**，不会给出"看起来成功"的空结果。
+- `Query::values()` / `lengths()` 每次调用重建指针缓存：`Query` 是可拷贝值类型，构造期算好的指针在移动后（SSO 字符串）会指向旧对象。
+- `Value` 自带 `std::string` 存储而非指向 `PGresult` 的视图：`ResultSet` 析构即 `PQclear`，"取出来放进 vector 再说"这种写法用视图语义会直接悬垂。
+- `core/cancel.h` 的 `Timeout` 参考注释改为「`store::redis::Timeout` 与 `store::postgres::Timeout` 两种参考形状」。
+- 测试：`tests/unit/store/test_pg_error.cc`、`test_pg_result.cc`、`test_pg_param.cc` 共 12 条（都不需要服务端）；`connection`/`tx`/`pool` 三个测试文件随 PG2/PG4/PG5 建，属对任务书 §6 清单的偏差，已在 PLAN 里标注。
+- 实测：ON 构型（`UVPP_POSTGRES=ON` + node-cache + SQLite + TLS + HTTP + filter，libpq 14.25）**1201 项 0 失败**；默认 OFF 构型 **1105 项 0 失败**（rebase 到远端 5.9.2 后重编重跑；远端随后又用 5.9.3 覆盖本批版本号，本批顺延为 5.9.4，仅做冲突消解与版本顺延，未再重跑），`nm` 无 `uvpp::store::postgres`、无未定义 `PQ*`、`build.ninja` 无 `-lpq`；`check_layers.py` 0 new violation，`check_include_guards.py` 210 头通过。
+- 未完成（显式列出）：PG2–PG6 全部未开工；`docs/sql/0001_pcdn_catalog.sql` 未建；本机**无 postgres 服务端**，真库用例（任务书 §19.4/§19.5）只能标「待环境」，需要 `PGTEST_DSN` 或 CI 的 `postgres:16` 容器；非 Linux 平台没有 libpq，ON 构型只实测了 Linux x86_64。
+
 ## 5.9.3
 
 ### 请求路径上三处白付的成本

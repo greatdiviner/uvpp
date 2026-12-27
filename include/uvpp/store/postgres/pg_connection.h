@@ -1,0 +1,115 @@
+// uvpp - a small RAII / smart-pointer C++ wrapper around libuv.
+//
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+/// @file postgres/pg_connection.h
+/// @brief 一条 libpq 连接：建连状态机（非阻塞）+ 查询执行循环（A 型五步）。
+///
+/// 建连（`PLAN-POSTGRES` §8）：
+///
+/// ```text
+/// 参数数组（host / hostaddr / port / dbname / user / password / sslmode /
+///           connect_timeout / application_name / options）
+///   → PQconnectStartParams → PQconnectPoll 挂 uv_poll 循环
+///   → PQsetnonblocking(1) → 五条 SET（一次性发完，逐结果集判 COMMAND_OK）→ Ready
+/// ```
+///
+/// `hostaddr` 必须由应用层先解析好：libpq 在 `PQconnectStart` 内部做 DNS 时会**阻塞**，
+/// 这一步不受非阻塞开关控制。`host` 仍然要填，用于 TLS SNI 与证书校验。
+///
+/// 执行（§9）：`PQsendQueryParams` → `PQflush` 三态 → `PQconsumeInput` 读到不 busy →
+/// `PQgetResult` 循环到 NULL；错误路径也要把剩余结果取干净，否则下一条查询会读到上一条
+/// 的残留（静默错位）。
+///
+/// 本头文件不 include `libpq-fe.h`：`PGconn` 前置声明为 `struct pg_conn`，与 libpq 的
+/// `typedef struct pg_conn PGconn;` 是同一个类型。
+
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include <uvpp/core/cancel.h>
+#include <uvpp/core/export.h>
+#include <uvpp/core/loop.h>
+#include <uvpp/core/result.h>
+#include <uvpp/core/task.h>
+#include <uvpp/store/postgres/pg_param.h>
+#include <uvpp/store/postgres/pg_result.h>
+
+struct pg_conn;
+
+namespace uvpp {
+namespace store {
+namespace postgres {
+
+/// libpq 的 `PGconn`。
+using PgConn = ::pg_conn;
+
+/// 连接配置（`PLAN-POSTGRES` §16）。
+struct ConnectionOptions {
+  std::string host;                 ///< 域名：TLS SNI 与证书校验用
+  std::string hostaddr;             ///< 已解析 IP：规避 libpq 内部 DNS 阻塞
+  std::uint16_t port = 5432;
+  std::string dbname;
+  std::string user;
+  std::string password;             ///< 建议留空，改用 .pgpass / 环境变量
+  std::string sslmode = "prefer";   ///< disable|allow|prefer|require|verify-ca|verify-full
+  std::string application_name = "uvpp";
+  std::string options;              ///< 透传服务端，如 "-c statement_timeout=10s"
+  std::chrono::milliseconds connect_timeout{5000};
+  std::chrono::milliseconds command_timeout{10000};
+};
+
+/// 连接状态：只有 `kReady` 允许 `Execute`。
+enum class ConnState {
+  kIdle,      ///< 未建连 / 已关闭
+  kConnecting,///< PQconnectPoll 循环中
+  kSession,   ///< 建连完成，正在下发五条 SET
+  kReady,     ///< 可执行语句
+  kPoisoned,  ///< 已判死：只允许 Close
+};
+
+UVPP_API const char* ConnStateName(ConnState state) noexcept;
+
+/// 一条连接（非线程安全，只在自己的 loop 线程上使用）。
+class UVPP_API Connection final : public std::enable_shared_from_this<Connection> {
+ public:
+  static Task<Result<std::shared_ptr<Connection>>> Create(Loop* loop, ConnectionOptions options,
+                                                         CancelToken token = {});
+
+  Connection(const Connection&) = delete;
+  Connection& operator=(const Connection&) = delete;
+  ~Connection();
+
+  Loop* loop() const noexcept;
+  const ConnectionOptions& options() const noexcept;
+  ConnState state() const noexcept;
+  bool healthy() const noexcept;
+
+  /// 执行一条参数化语句。`PQTRANS_INERROR` 下直接 `UV_EPIPE`（必须先 `ROLLBACK`）。
+  Task<Result<QueryResult>> Execute(const Query& query, CancelToken token = {});
+
+  /// 关闭并按需释放；幂等。
+  void Close() noexcept;
+  /// 标记为不可复用：归还路径据此丢弃而不是放回空闲队列。
+  void Poison() noexcept;
+
+  /// `PQtransactionStatus` 的原始值（`PQTRANS_IDLE` / `PQTRANS_INTRANS` / `PQTRANS_INERROR`）。
+  int transaction_status() const noexcept;
+
+  /// 底层句柄（`store` 内部与适配层用；对外不要持有）。
+  PgConn* handle() const noexcept;
+
+ private:
+  struct Impl;
+  explicit Connection(std::unique_ptr<Impl> impl) noexcept;
+
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace postgres
+}  // namespace store
+}  // namespace uvpp
