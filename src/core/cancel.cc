@@ -70,6 +70,14 @@ void CancelState::Cancel(int reason, const char* text) noexcept {
   target->Post([self]() { self->RunHooks(); });
 }
 
+void CancelState::Reset() noexcept {
+  cancel_text.store(nullptr, std::memory_order_relaxed);
+  cancel_reason.store(0, std::memory_order_relaxed);
+  // Published last: a reader that sees `cancelled == false` must not find a
+  // stale reason or text left over from the previous operation.
+  cancelled.store(false, std::memory_order_release);
+}
+
 CancelCause CancelState::cause() const noexcept {
   return {cancel_reason.load(std::memory_order_acquire),
           cancel_text.load(std::memory_order_acquire)};

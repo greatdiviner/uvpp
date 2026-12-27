@@ -728,6 +728,14 @@ class UVPP_API Deadline {
   CancelToken Token() const noexcept { return source_->Token(); }
   bool expired() const noexcept { return source_->cancelled(); }
 
+  /// Re-arms the deadline for another operation, reusing the source and the
+  /// timer. Constructing a `Deadline` per request costs a `CancelSource`
+  /// allocation plus `uv_timer_init`/`uv_close`; an HTTP keep-alive loop, which
+  /// needs a fresh deadline per request on one connection, pays that on every
+  /// request unless it resets one instead. Only safe once the previous
+  /// operation is fully done and no awaiter still holds the old token.
+  void Reset(std::chrono::milliseconds timeout);
+
  private:
   std::shared_ptr<CancelSource> source_;
   std::shared_ptr<Timer> timer_;

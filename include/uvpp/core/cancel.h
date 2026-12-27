@@ -114,6 +114,12 @@ struct UVPP_API CancelState : std::enable_shared_from_this<CancelState> {
   void Cancel(int reason = 0, const char* text = nullptr) noexcept;
   CancelCause cause() const noexcept;
 
+  /// Clears the cancelled flag and the cause so the state can represent a new
+  /// operation. Only safe when no awaiter from the previous operation can still
+  /// be parked on a token handed out before this call -- an HTTP keep-alive
+  /// loop, where one request is in flight at a time, is the intended user.
+  void Reset() noexcept;
+
   HookPtr Add(std::function<void()> fn);
 
   void Remove(const HookPtr& hook) noexcept;
@@ -195,6 +201,9 @@ class UVPP_API CancelSource {
   void Cancel(int reason = 0, const char* text = nullptr) noexcept { state_->Cancel(reason, text); }
   bool cancelled() const noexcept { return state_->cancelled.load(std::memory_order_acquire); }
   CancelCause cause() const noexcept { return state_->cause(); }
+
+  /// Re-arms this source for another operation; see `CancelState::Reset`.
+  void Reset() noexcept { state_->Reset(); }
 
   /// A child source that is cancelled when |parent| is cancelled - Go's
   /// `context.WithCancel(parent)`. Cancelling the child does not affect the

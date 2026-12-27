@@ -372,6 +372,14 @@ class UVPP_API Server : public std::enable_shared_from_this<Server> {
   /// True when some sink would actually look at the record's strings.
   bool AccessLogWanted() const noexcept;
 
+  /// Whether anything will actually read `AccessRecord::duration`. It is
+  /// written by the structured log line and by the `access_log` callback, and
+  /// by nothing else -- `CountAccess` only looks at the status class, the
+  /// error tag and the body byte count. When this is false the request path
+  /// skips both `steady_clock::now()` calls instead of computing a duration
+  /// that nothing reads.
+  bool TimingWanted() const noexcept;
+
  private:
   Server(Loop* loop, Endpoint local, ServerOptions options,
          std::shared_ptr<TcpListener> listener);

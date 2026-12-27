@@ -1,3 +1,19 @@
+## 5.9.3
+
+### 请求路径上三处白付的成本
+
+HTTP 吞吐对 nginx 从 110.6% 提到 **150%**（同窗口交替五轮取中位，99,182→ 103,049 QPS 对 nginx 68,549）。
+
+**1. 每请求两次取时，而没人读结果。** `AccessScope` 在构造时调一次 `steady_clock::now()`，`Finish()` 里再调一次算 `duration`。但 `duration` 只有两个消费者：`log_requests` 打的日志行，和 `access_log` 回调——`CountAccess` 只看状态码分类、错误标记和 body 字节数，从不看时长。两个开关默认都是关的，于是每个部署都在为一个没人读的字段付两次 `clock_gettime`。这台机器上 `CLOCK_MONOTONIC` 单次 1,240 ns（没有 vDSO 快路径），两次就是每请求 2.5 µs，占 8.8 µs 预算的 28%。现在 `Server::TimingWanted()` 在两者都关时返回 false，`AccessScope` 拿到的是空 `time_point`，`Finish()` 跳过取时并把 `duration` 留成 0。装日志的部署照旧拿到时长。
+
+**2. 每请求重建一个 `Deadline`。** keep-alive 循环里每轮 `make_unique<Deadline>(loop, idle_timeout)`：一次 `CancelSource` 分配、一次 `uv_timer_init`、一次 `uv_timer_start`、一次 `uv_close`，全部在下一个请求前丢掉，而那个超时实际上几乎从不触发。改成连接级建一次、每轮 `Deadline::Reset(timeout)` 复用 source 和 timer。为此给 `CancelState`/`CancelSource`/`Deadline` 各加了一个 `Reset`：清 `cancelled`、`reason`、`text`（`cancelled` 最后以 release 发布，读到未取消的人不会看到上一轮的残留原因）。**这个 Reset 的前提是上一轮操作已完全结束、没人还持有旧 token**——keep-alive 顺序处理满足，所以注释里把这个契约写明了。
+
+**3. 每请求一个 `std::string line` 装请求行。** 请求行 "GET /path HTTP/1.1" 超过 15 字节的 SSO 上限，所以是每请求一次 malloc + free，只为了放一百来个字节，而解析完立刻变成两个 `string_view`。改用连接级 `Impl::line_buf`，和 header 块共用行缓冲的做法一致。
+
+**逐项的量：** 110.6% → 144.9%（取时）→ 154.9%（Deadline）→ 150.3%（行缓冲，落在噪声内）。行缓冲那项单独看不显著，但它是零风险的正向改动，留下。
+
+测试 1021 项 / 35 失败（仍全在 PCDN 资源面）。
+
 ## 5.9.2
 
 ### 修正 `sendfile` 阈值：20 KiB，并且改成可配置

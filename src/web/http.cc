@@ -296,6 +296,12 @@ struct Connection::Impl {
   /// Serialization target for the response head, reused across responses so that
   /// writing a head costs no allocation once the connection has warmed up.
   std::string head_buf;
+  /// Reused for the request line. `std::string line;` inside `ReadRequest`
+  /// allocated once per request: a request line is longer than the 15-byte SSO
+  /// buffer, so "GET /path HTTP/1.1" meant a malloc and a free on every
+  /// request, forever, to hold a hundred bytes that the parse immediately
+  /// turned into views.
+  std::string line_buf;
   Body body = Body::kNone;
   std::uint64_t remaining = 0;        // kLength
   std::uint64_t chunk_remaining = 0;  // kChunked
@@ -864,7 +870,7 @@ Task<Result<Request>> Connection::ReadRequest(CancelToken token) {
 
   // Same inlining as the header block: the request line used to cost a Fill
   // coroutine, a ReadLine coroutine, and a fresh string, on every request.
-  std::string line;
+  std::string& line = impl_->line_buf;
   for (;;) {
     int rc = 0;
     for (;;) {

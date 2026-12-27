@@ -194,6 +194,13 @@ Deadline::Deadline(Loop* loop, std::chrono::milliseconds timeout, CancelToken pa
   timer_ = target->RunAfter(timeout, [source]() { source->Cancel(UV_ETIMEDOUT, "deadline"); });
 }
 
+void Deadline::Reset(std::chrono::milliseconds timeout) {
+  if (!source_ || !timer_) return;
+  source_->Reset();
+  auto source = source_;
+  timer_->Start(timeout, [source]() { source->Cancel(UV_ETIMEDOUT, "deadline"); });
+}
+
 Deadline::~Deadline() {
   // Cancelling the timer is enough: it must not fire after we are gone. The
   // source itself is shared with every awaiter that uses its token.

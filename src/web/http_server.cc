@@ -148,8 +148,11 @@ class AccessScope {
     record_.body_bytes =
         connection_ != nullptr ? connection_->body_bytes_written() : 0;
     record_.keep_alive = connection_ != nullptr && connection_->keep_alive();
-    record_.duration = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now() - started_);
+    record_.duration =
+        started_ == std::chrono::steady_clock::time_point{}
+            ? std::chrono::microseconds{0}
+            : std::chrono::duration_cast<std::chrono::microseconds>(
+                  std::chrono::steady_clock::now() - started_);
     // Counters never look at the strings, so they run unconditionally.
     server_->CountAccess(record_);
     if (!server_->AccessLogWanted()) return;
@@ -536,6 +539,10 @@ void Server::EmitAccess(const AccessRecord& record) noexcept {
   LogAccess(record);
 }
 
+bool Server::TimingWanted() const noexcept {
+  return options_.log_requests || options_.access_log != nullptr;
+}
+
 bool Server::AccessLogWanted() const noexcept {
   return static_cast<bool>(options_.access_log) || options_.log_requests;
 }
@@ -642,6 +649,17 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
 
   bool error_close = false;
   std::size_t served = 0;
+  // One deadline per connection, re-armed per request. Building a fresh
+  // `Deadline` per request allocated a `CancelSource`, ran `uv_timer_init` and
+  // `uv_close`, then started the timer -- all of it thrown away one request
+  // later, on every keep-alive request, for a timeout that in practice almost
+  // never fires. A keep-alive loop answers one request at a time, so the
+  // previous operation is always complete before the next `Reset`, which is
+  // exactly the contract `Deadline::Reset` documents.
+  std::unique_ptr<Deadline> idle;
+  if (options_.idle_timeout.count() > 0) {
+    idle = std::make_unique<Deadline>(stream->loop(), options_.idle_timeout);
+  }
   while (stream->IsOpen()) {
     if (sessions_.stopping()) {
       Response head;
@@ -665,10 +683,9 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
     // into code that can run on the wrong path after a resume, so the token is
     // always built into a local first. Same family as the `co_return co_await`
     // note in src/ws_client.cc.
-    std::unique_ptr<Deadline> idle;
     CancelToken idle_token;
-    if (options_.idle_timeout.count() > 0) {
-      idle = std::make_unique<Deadline>(stream->loop(), options_.idle_timeout);
+    if (idle) {
+      idle->Reset(options_.idle_timeout);
       idle_token = idle->Token();
     }
     Result<Request> read = co_await connection->ReadRequest(idle_token);
@@ -696,8 +713,15 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
     // One record per answered request. The scope settles it on every exit path,
     // so a framework-generated 4xx/5xx is logged and counted exactly like a
     // handler's own response (R-17).
+    // Two clock_gettime calls per request were being spent on a duration that
+    // only the log line and the access_log callback ever read. On a host where
+    // CLOCK_MONOTONIC costs ~1.2 us (no vDSO fast path) that was 2.5 us of the
+    // 8.8 us per-request budget, paid by every deployment that logs nothing.
+    const auto request_started =
+        TimingWanted() ? std::chrono::steady_clock::now()
+                       : std::chrono::steady_clock::time_point{};
     AccessScope access_scope(this, connection, peer, request, served + 1,
-                             std::chrono::steady_clock::now());
+                             request_started);
     // `Count` + `Get` instead of `GetAll`: the check only needs "exactly one, and
     // it is well formed", and `GetAll` built a vector and copied the value on
     // every request just to look at it.
