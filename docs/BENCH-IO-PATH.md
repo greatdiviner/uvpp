@@ -281,6 +281,63 @@ taskset -c 1 ./build/uvpp_bench_io_path --mode client --port 21501 \
         --conns 32 --requests 600 --no-latency
 ```
 
+## 文件发送：`sendfile` 在 64 KB 以上稳定胜出
+
+静态文件响应的自然写法是把文件读进用户缓冲再 `writev` 出去，那是两次拷贝。
+Linux 的 `sendfile(2)` 让内核把文件页直接挂到 socket 缓冲上，用户态一次拷贝都
+不做。uvpp 的 `TcpStream::SendFile` 就是这条路，不是 `Fs::SendFile`。
+
+**先说被否掉的那条路。** `uv_fs_sendfile` 走 libuv 的线程池：一次调用要在事件
+循环线程和池线程之间往返两趟（提交 + 完成回调），这台机器上是 4–5 µs。64 KB
+响应本身只要 1.2 µs，所以线程池的往返把零拷贝省下的那点拷贝开销全吃掉还有
+剩余——实测所有尺寸都输给 `writev`（1 KB 82,143 对 136,441 QPS，64 KB 5.2 对
+19.4 GB/s）。`Fs::SendFile` 只能用于文件到文件，不要拿它做 socket 输出。
+
+**原生 `sendfile(2)` 的形状。** 非阻塞 socket 上 `sendfile` 会返回 `EAGAIN`，
+这时把当前任务挂在 socket 的可写事件上，可写了再重试；`EINTR` 重试；
+`moved == 0` 表示文件在读满请求长度前就结束了。整个路径没有第二个线程，也没有
+一次用户态拷贝。
+
+**同形状对比。** 两个模式发同样的请求、回同样多的字节，区别只在字节从哪来：
+`echo-buffer` 从进程内的一块用户内存 `writev` 出去，`echo-file` 从文件
+`sendfile` 出去。客户端用 `--request-size 64` 只发 64 字节、读满整个响应，也就是
+静态文件服务器的真实形状。
+
+| 响应大小 | `writev`（echo-buffer） | `sendfile`（echo-file） | 差异 |
+| --- | --- | --- | --- |
+| 1 KB | 145,847 QPS / 41 MB/s / util 71% | 144,965 QPS / 41 MB/s / util 70% | 持平 |
+| 64 KB | 55,103 QPS / 20.6 GB/s / util 55% | 64,374 QPS / **27.2 GB/s** / util 48% | QPS +17%，带宽 +32% |
+| 256 KB | 19,599 QPS / 39.1 GB/s / util 51% | 25,679 QPS / **63.6 GB/s** / util 38% | QPS +31%，带宽 +63% |
+| 1 MB | 4,156 QPS / 28.8 GB/s / util 53% | 5,190 QPS / **43.0 GB/s** / util 29% | QPS +25%，带宽 +49% |
+
+**怎么读这张表。** 1 KB 持平是应该的：这个尺寸下拷 1 KB 和发一次
+`sendfile` 的系统调用成本相当，零拷贝没有可省的。从 64 KB 起拷贝成本开始压过
+调用成本，`sendfile` 稳步拉开，并且服务端 CPU 占用明显更低（1 MB 时 29% 对
+53%）——省下来的就是那次用户态拷贝和随之而来的缓存污染。倍数随尺寸单调上升
+到 256 KB 后回落到 1 MB，因为 1 MB 已经撞到 socket 缓冲深度，瓶颈从 CPU 转到
+了链路。**引用时必须带尺寸**。
+
+**一个坑：双向死锁。** 最初用等尺寸的请求和响应（客户端发 256 KB 再等 256 KB
+回来）测 256 KB 和 1 MB，两端都报 `EPIPE`。原因不在 `sendfile`，而在形状：
+两边同时往一个方向写满对方没读的缓冲，握手就卡死了。服务端在 `sendfile` 之前
+还没把请求读干净。换成 `--request-size 64` 之后一切正常，这也正是真实文件服务
+器的形状——请求很小，响应很大。
+
+复现：
+
+```bash
+# 内存基线
+taskset -c 0 ./build/uvpp_bench_io_path --mode echo-buffer --port 18300 --body 262144 &
+taskset -c 1 ./build/uvpp_bench_io_path --mode echo-client --port 18300 \
+        --conns 4 --requests 512 --body 262144 --request-size 64 --no-latency
+
+# sendfile
+taskset -c 0 ./build/uvpp_bench_io_path --mode echo-file --port 18301 \
+        --file /tmp/www/big.bin --body 262144 &
+taskset -c 1 ./build/uvpp_bench_io_path --mode echo-client --port 18301 \
+        --conns 4 --requests 512 --body 262144 --request-size 64 --no-latency
+```
+
 ## 限制（读数字前必须知道）
 
 - 客户端与服务端同机、同 loopback、无 netem、无公网 CDN：**绝对 QPS 不可跨机比较**，只能同机前后对比。历史审计（`docs/HTTP-WS-TLS-AUDIT-FINAL.md`）里 15,503 QPS vs nginx 9,792 是另一套负载（1 KiB 响应、单进程模型），两者不要混着念。
