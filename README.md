@@ -14,6 +14,8 @@ Single core, loopback, one 2-vCPU VM, server and client pinned to separate cores
 | --- | --- | --- | --- |
 | HTTP/1.1 keep-alive, 1 KiB response | **115,833 QPS** | nginx 1.18 (static file, `sendfile on`) 66,167 QPS | **175%** |
 | Raw echo, 64 B round trip | **220,517 QPS** | hand-written epoll reference (~200 lines of C) 134,375 QPS | **164%** |
+| HTTP/1.1 gzip, 1 KiB body | **61,500 QPS** | nginx 1.18 (`gzip on`, level 6) 51,500 QPS | **119%** |
+| WebSocket echo, 4 KiB text frame | **108,000 msg/s** | uWebSockets (compression off) 126,000–161,000 | **70–85%** |
 
 How to read those numbers:
 
@@ -21,6 +23,7 @@ How to read those numbers:
 - nginx drifts between rounds too (66k–71k). **Numbers from different times are not comparable**; only same-window alternating runs are.
 - On this 2-vCPU host **4 connections already reach the plateau** (112,519 QPS); going to 128 connections leaves it at 106k–117k. One core is saturated — not a concurrency or scheduling limit.
 - io_uring was measured and rejected (1.23x peak, 0.95x median on sockets), so the transport was not replaced; the remaining 2–3% in user space is below the ±20% noise and was left alone.
+- WebSocket is the one row where a competitor is ahead: 4 KiB frames reach 70–85% of uWebSockets, because `ReadMessage` hands the caller an owned string (two copies) while uWebSockets parses in place. 64 KiB frames are level. Numbers depend on pipeline depth — 1 measures round-trip latency, 8–16 measures throughput, and they differ by 2x.
 - So **175% is the ceiling for "single core + libuv + TCP loopback"**. Going higher means changing the premise: more cores (`LoopPool` + `UV_TCP_REUSEPORT`, code path already there) or a different transport. Method and raw data: [`docs/BENCH-IO-PATH.md`](docs/BENCH-IO-PATH.md).
 
 ## How it differs from other libraries

@@ -541,3 +541,47 @@ taskset -c 1 ./build/uvpp_bench_io_path --mode echo-client --port 18100 \
 **用户态还剩 2–3%**：`Headers` 每请求一次 512 B vector 分配（~80 ns）、`buffer.erase(0,n)` 约 9 次（~50 ns）、响应头约 20 次 `+=`（~40 ns）。**而样本方差是 ±20%**，做了也测不出来；且 `Headers::entries()` 对外返回 `const std::vector<Header>&`，改内联存储是破坏 API。所以不改。
 
 **结论：175% 是"单核 + libuv + TCP loopback"的上限。** 再往上必须换前提——多核（`LoopPool` + `UV_TCP_REUSEPORT` 代码路径已现成，本机 2 vCPU 装不下"worker + 压测客户端"所以验证不了线性度）、io_uring 传输层（实测不划算）、内核旁路（需 root 与专用网卡）。
+
+## 响应压缩：这一项曾经只有 nginx 的 10%（v5.11.2）
+
+1 KiB 静态文件、`gzip on`、`gzip_min_length 1`、level 6，同窗口交替三轮：
+
+| | 优化前 | 优化后 | nginx 1.18 |
+| --- | --- | --- | --- |
+| QPS | 5,015 / 5,088 / 5,032 | 61,578 / 61,230 / 61,674 | 50,903 / 51,497 / 50,832 |
+
+根因不在算法而在准备动作：每请求一次 `deflateInit2` + `deflateEnd`。微测（1 KiB、level 6）：
+
+```
+init+deflate+end: 27273 ns/op
+reset+deflate:     5015 ns/op   (省 22,259 ns)
+```
+
+也就是说每次响应为「造一个压缩器」付 22 µs，而它只省下约 1 KiB 的线速。nginx 每个 worker 留一份 `z_stream` 正是这个原因。改成 `thread_local` 单槽 + `deflateReset` 后 **12.3 倍**，gzip 实体仍解得出原始 1024 字节。
+
+**这一项此前没量过，是因为压缩在 uvpp 里默认关**（`CompressionOptions::enabled = false`，理由见头文件：混合秘密与攻击者输入的压缩体就是 BREACH）。默认关不等于可以不快——一旦业务打开它，10% 就是事故。
+
+## WebSocket：大帧曾经只有 uWebSockets 的 33%（v5.10.2 / 5.11.1）
+
+小帧（64 B）与 uWebSockets 打平，4 KiB 只有 33%。裸 TCP echo 在同样 4 KiB 下能到 uWebSockets 的量级，所以瓶颈全在帧层。压测客户端是 `benchmarks/ws/wsc.c`：每连接一个阻塞 socket、预建掩码帧原样重发，两个服务端用**同一个二进制**压，换客户端就等于换尺。
+
+| 载荷 | 优化前 | 优化后 | uWebSockets |
+| --- | --- | --- | --- |
+| 4 KiB | 46.5k | 108k | 126k–161k |
+| 64 KiB | 4.9k | 30k | 24k–46k |
+
+三处，按收益排序：
+
+1. `buffer.erase(0, n)` 每次读帧头（2 字节）就把剩余全部前移，一条 64 KiB 消息搬 ~n² 字节。改成读偏移 + 阈值回收。
+2. 每片 `std::string piece(...)` 再 `append`：一次 malloc、两次拷贝。改成 `reserve` 一次、直接 append 到目标串、就地解掩码。
+3. 掩码逐字节 `^ key[i % 4]`，改相位对齐后的 64 位 SWAR。
+
+顺带：UTF-8 校验（收、发各一遍）每字节一个分支，全 ASCII 的 4 KiB 文本就是 4096 次，两条都加 8 字节快速路径；`WriteMessage` 无条件调 `EncodeMessage`，而它在不压缩时返回 `std::string(payload)` —— 每帧一次 malloc 加整串拷贝，只为交给传输层再拷一遍。
+
+**为什么还差 15–30%**：`ReadMessage` 交给调用方的是**自有** `std::string`，而 uWebSockets 在读缓冲上就地解析。要在不改变 API 语义的前提下追平，得另开一条 `ReadMessageView()` 之类的零拷贝读取路径——属于设计变更，不在这一轮。
+
+**口径**：pipeline 1 测往返延迟（4 KiB 时约 76k），8–16 测吞吐；两者差一倍以上，写数字必须说明用的是哪个。64 KiB 那一列的 uWebSockets 方差很大（24k–46k），只认中位。
+
+## 路由：量过了，不改
+
+`Service::Resolve` 是线性扫描，注册序优先。用 `--routes N` 把目标 `/` 压到路由表末尾，64 条路由 vs 1 条，三轮：96k / 98k 与 99k / 95k —— 差异在噪声内。同一窗口 nginx 的 64 个精确 `location` 是 69k，仍低于 uvpp 的单条路由表。改成哈希索引会破坏「先注册者优先」的语义，换来的收益低于测量噪声，所以**不做**。
