@@ -433,7 +433,19 @@ HTTP 层比裸 socket 多一次 head 写入，所以 `sendfile` 起步更晚。
 
 **idle 定时器复用后已不是成本**：`--idle-timeout-ms 0` 把整个 deadline 关掉只换来 0.7%。
 
-**剩下最大的一块是结构性的，还没动：** 读槽每次 `co_await` 结束都 `ReadStop`，下一次 `ReadFrom` 再 `ReadStart`——**每请求两次 `epoll_ctl`**（DEL + ADD），各约 400–600 ns。nginx 用 edge-triggered 一直 armed，每请求零次。要追上得重写读槽的空闲态语义（`abandoned` 现在兼作「无人等且未完成」，持续 armed 后这个判定会把正常到达的数据当成无人认领而丢弃；还要一并处理 EOF、取消与背压），风险高于前三条，需要单独验证。
+**剩下最大的一块是结构性的：读槽每请求两次 `epoll_ctl`。**
+
+读槽每次 `co_await` 结束都 `ReadStop`，下一次 `ReadFrom` 再 `ReadStart`——**每请求两次 `epoll_ctl`**（DEL + ADD），各约 400–600 ns。nginx 用 edge-triggered 一直 armed，每请求零次。这是 6–9%。
+
+**试过了，回退了。** 做法是让读在两次 `ReadFrom` 之间保持注册，靠 `Op::Complete` 即使无人停放也会置 `completed` 这一点，把提前到达的块缓存起来、下次 `await_ready` 直接交出。过程中解决了三个真问题：
+
+- `abandoned()`（`!completed && !handle`）在持续 armed 下会把**正常空闲**误判成「无人认领」，回调直接 return 丢数据。回调不能再拿它当闸门，改成只在 `completed`（已有未取块）时停读。
+- `Cancel()` 会顺手置 `completed`，所以取消路径必须在**所有出口**清掉 `aborted`/`status`/`completed`，否则同一条连接的下一次读会消费残留块、再报一次 ECANCELED。
+- 回调里停读不能碰 `Stream` 包装（关闭时 `StreamFailReadWaiters -> callback` 可能在 frame 死后触发），只能用裸 `uv_stream_t*`，并且必须在 `StreamReadStop` 和 `StreamFailReadWaiters` 里把它清空，否则是悬垂指针。
+
+前三个都修对了（取消语义那条测试从失败转绿），但 `high_watermark` 与 `drain` 两个写队列测试仍然死锁：**「缓存一块」与「满了就停读」这两条规则在读者慢于写入者时会互相卡住**——停读之后那一块没有被任何人取走，而取走它的读者正等着下一块。修它要把槽从「单块」改成有界的多块队列，并重新定义背压边界，那是重写并发状态机，不再是删无用功。
+
+**所以这一刀没有留在 main 上**：收益 6–9%，代价是重做读槽的排队与背压模型，必须单独一轮带压力测试验证。三条已落地的改动（取时、`Deadline`、行缓冲）都是纯粹的删减，语义不变。
 
 - 但 700 级 QPS 说明**bench 的 HTTP client 在大响应上自己就是瓶颈**（`cpu/request` 775 µs、每请求 113 次缺页），所以 HTTP 层 256 KB 以上的对比**仍然不可用**——测到的是客户端。`curl` 验证过 1 MB 响应字节精确、keep-alive 正常，服务端侧没问题；要拿大响应的 HTTP 数字得换 `wrk` 之类的工具。
 
