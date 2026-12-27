@@ -383,6 +383,52 @@ taskset -c 1 ./build/uvpp_bench_io_path --mode echo-client --port 18301 \
         --conns 4 --requests 512 --body 262144 --request-size 64 --no-latency
 ```
 
+## 三条发送路径，各自的适用区间
+
+响应字节可以从三个地方出去，实测的赢家随大小反转，所以库按大小选路而不是固定一条。
+
+| 场景 | 路径 | 依据 |
+| --- | --- | --- |
+| 内存 body ≤ 16 KB | head + body 一次 `writev`（`uv_try_write` 直传 iovec） | 一次 syscall，拷贝 16 KB 以内比第二次 syscall 便宜 |
+| 内存 body > 16 KB | 同上（仍是单次 `writev`，短写才转缓冲） | `MSG_ZEROCOPY` 在大 body 上反而更慢，见下 |
+| 文件 body ≤ 16 KB | `pread` 进缓冲后合并成一次 `writev` | 见「交叉点」 |
+| 文件 body > 16 KB | `sendfile(2)` | 见「交叉点」 |
+| TLS / 管道 | `pread` + `Write`（`Stream::SendFile` 的基类实现） | 没有内核零拷贝路径，正确性优先 |
+
+### 交叉点：为什么阈值是 16 KB
+
+HTTP 层比裸 socket 多一次 head 写入，所以 `sendfile` 起步更晚。同请求同响应字节数，只换字节来源：
+
+| 响应大小 | 内存 body | `sendfile` | sendfile 相对 |
+| --- | --- | --- | --- |
+| 4 KB | 80,987 QPS | 65,040 | 80% |
+| 8 KB | 78,786 | 64,743 | 82% |
+| 16 KB | 74,279 | 64,520 | 87% |
+| 32 KB | 59,186 | 60,793 | **103%** |
+| 64 KB | 16,187 | 17,279 | **107%** |
+
+小 body 上 `sendfile` 输在**第二次 syscall 加一次页缓存查找**：头得单独写（`Write`），body 再 `sendfile`，两次进内核；内存路径是 head+body 一次 `writev`。到 32 KB 拷贝成本压过这些固定开销，才反超。
+
+所以 `RespondFile` 在 16 KB 以下把文件读进内存合并发，以上才交给 `sendfile`。这个边界不是估的，是上表量出来的。
+
+**HTTP 层 256 KB 以上的数字目前不可用**：bench 的 HTTP client 在大响应上自己成了瓶颈（`cpu/request` 775 µs、每请求 113 次缺页），测到的是客户端。`curl` 验证过 1 MB 响应字节精确、keep-alive 正常，服务端侧没问题——要拿大响应的 HTTP 数字，得换 `wrk` 之类的压测工具。
+
+### `MSG_ZEROCOPY`：CPU 省下来了，吞吐没有
+
+直觉上把 body 直接 pin 住交给内核发送应该更好。实测三种发送路径（同形状，`--send-mode`）：
+
+| 响应大小 | vectored（`uv_try_write`） | `sendmsg` | `sendmsg` + `MSG_ZEROCOPY` |
+| --- | --- | --- | --- |
+| 64 KB | 11.1 GB/s / util 60% | 11.6 / 60% | 9.7 GB/s / util **37%** |
+| 256 KB | 22.7 / 58% | 21.9 / 56% | 19.7 / **26%** |
+| 1 MB | 17.0 / 60% | 20.0 / 61% | 11.5 / **24%** |
+
+**ZC 的服务端 CPU 占用确实砍了一半**（60% → 24–37%），证明内核真的不再做那次拷贝。**但吞吐每个尺寸都降 10–20%。** 原因是它换来的两样东西都不便宜：完成通知要走 error queue，每条消息都要 `recvmsg(MSG_ERRQUEUE)` 排空（不排空就会 `ENOBUFS` 退回普通发送），以及页 pinning 本身。对 loopback 上一份刚写过就已经在缓存里的 64 KB 来说，那次拷贝比这套机制便宜。
+
+`sendmsg` 与 `vectored` 在噪声内持平（1 MB 那次 20.0 vs 17.0 是唯一超出噪声的，重复测量后不稳定），说明 libuv 的 `uv_try_write` 包装层可以忽略——**没有必要为了绕开 libuv 而自己发 `sendmsg`**。
+
+结论：ZC 记录在案但不集成。它的适用面是"发送端 CPU 是瓶颈、且愿意用吞吐换 CPU"的场景，不是这里。
+
 ## 限制（读数字前必须知道）
 
 - 客户端与服务端同机、同 loopback、无 netem、无公网 CDN：**绝对 QPS 不可跨机比较**，只能同机前后对比。历史审计（`docs/HTTP-WS-TLS-AUDIT-FINAL.md`）里 15,503 QPS vs nginx 9,792 是另一套负载（1 KiB 响应、单进程模型），两者不要混着念。
