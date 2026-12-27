@@ -38,6 +38,7 @@
 #include <uvpp/core/loop.h>
 #include <uvpp/core/result.h>
 #include <uvpp/core/task.h>
+#include <uvpp/store/postgres/pg_error.h>
 #include <uvpp/store/postgres/pg_param.h>
 #include <uvpp/store/postgres/pg_result.h>
 
@@ -121,7 +122,29 @@ class UVPP_API Connection final : public std::enable_shared_from_this<Connection
   ConnState state() const noexcept;
   bool healthy() const noexcept;
 
-  /// 执行一条参数化语句。`PQTRANS_INERROR` 下直接 `UV_EPIPE`（必须先 `ROLLBACK`）。
+  /// 执行一条参数化语句（任务书 §9 的五步：`PQsendQueryParams` → `PQflush` 三态 →
+  /// `PQconsumeInput` 读到不 busy（即 `DrainUntilReady`）→ `PQgetResult` 循环到 NULL）。
+  ///
+  /// 前置：`state() == kReady`；`PQTRANS_INERROR` 直接 `UV_EPIPE`（必须先 `ROLLBACK`，
+  /// 否则后续语句全被服务端以 `25P02` 拒绝）。
+  ///
+  /// 失败时 `Result::error()` 的含义：
+  ///
+  /// * `UV_EPIPE`：连接级失败——`PQstatus != CONNECTION_OK`、`PQconsumeInput` 返回 0、
+  ///   或入口的 `PQTRANS_INERROR`。传输类失败时连接已 `Poison()` + `Close()`，不可再用；
+  ///   `INERROR` 时连接还活着，但必须先 `ROLLBACK`；
+  /// * `UV_ETIMEDOUT` / `UV_ECANCELED`：超出 `options.command_timeout` 或被调用方取消。
+  ///   连接在途的语句无法安全接续，同样 `Poison()` + `Close()`（`PQcancel` 走 `Work`
+  ///   在 PG4 接上，届时先 cancel 再关）；
+  /// * `SqlErrorCode(kind)`：服务端拒绝了这条 SQL。结构化快照在 `last_sql_error()`；
+  ///   连接仍可用（除 SQLSTATE 属连接类，此时 `PQstatus` 已不是 OK，连接同样作废）；
+  /// * `UV_EBUSY` / `UV_EPROTO` / `UV_ENOTSUP`：本地状态错（已有命令在途 / 未就绪 /
+  ///   COPY 状态——`COPY` 不在 v1 范围）。
+  /// * `UV_EINVAL`：`Timeout::Arm` 失败（loop 为空）等本地参数错。
+  ///
+  /// 成功时 `last_sql_error()` 清零。`token` 由调用方持有取消源；`command_timeout` 只
+  /// 负责挂表，两者任一触发都返回对应原因码。错误路径上的 `PQgetResult` 一律取到 NULL
+  /// （结果取干净），否则下一条查询会读到上一条的残留（§9.1-3/4）。
   Task<Result<QueryResult>> Execute(const Query& query, CancelToken token = {});
 
   /// 关闭并按需释放；幂等。
@@ -129,8 +152,13 @@ class UVPP_API Connection final : public std::enable_shared_from_this<Connection
   /// 标记为不可复用：归还路径据此丢弃而不是放回空闲队列。
   void Poison() noexcept;
 
-  /// 最近一次 `PQerrorMessage` 原文（建连失败 / 会话初始化失败时）；成功时为空。
+  /// 最近一次 `PQerrorMessage` 原文（建连失败 / 会话初始化失败 / 传输级失败时）；成功时为空。
   const std::string& last_error() const noexcept;
+
+  /// 最近一次 SQL 执行失败的结构化快照：`Execute` 因 SQLSTATE 错误失败时填充
+  /// （`sqlstate` 五字符 + `kind` / `message` / `detail` / `hint`）；成功或传输级失败时
+  /// 清零（`SqlState()` 为空）。
+  const SqlError& last_sql_error() const noexcept;
 
   /// `PQtransactionStatus` 的原始值（`PQTRANS_IDLE` / `PQTRANS_INTRANS` / `PQTRANS_INERROR`）。
   int transaction_status() const noexcept;

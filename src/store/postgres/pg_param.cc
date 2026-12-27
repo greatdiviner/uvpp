@@ -65,8 +65,14 @@ Param Param::Bytes(std::string_view raw) {
 Param Param::Timestamp(std::int64_t epoch_micros) {
   Param param;
   param.is_null_ = false;
-  const std::int64_t seconds = epoch_micros / 1000000;
-  const std::int64_t micros = epoch_micros % 1000000;
+  // 向下取整拆秒：C++ 的 `/` 与 `%` 对负数向零截断，直接拆会把 -1 µs 拆成
+  // `1970-01-01 00:00:00.-00001`（负的微秒字段）。
+  std::int64_t seconds = epoch_micros / 1000000;
+  std::int64_t micros = epoch_micros % 1000000;
+  if (micros < 0) {
+    micros += 1000000;
+    --seconds;
+  }
   const std::time_t t = static_cast<std::time_t>(seconds);
   std::tm tm{};
 #if defined(_WIN32)
@@ -91,6 +97,7 @@ Result<Query> Query::Make(std::string_view sql, std::span<const Param> params) {
   if (sql.empty()) return Error(UV_EINVAL);
 
   int max_index = 0;
+  std::vector<bool> seen(1, false);  // seen[n] = 占位符 $n 出现过
   bool in_single = false;
   bool in_double = false;
   for (std::size_t i = 0; i < sql.size(); ++i) {
@@ -121,6 +128,26 @@ Result<Query> Query::Make(std::string_view sql, std::span<const Param> params) {
       while (i < sql.size() && sql[i] != '\n') ++i;
       continue;
     }
+    if (c == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+      // 块注释（PostgreSQL 允许嵌套 `/* /* */ */`）。
+      int depth = 1;
+      i += 2;
+      while (i < sql.size()) {
+        if (sql[i] == '/' && i + 1 < sql.size() && sql[i + 1] == '*') {
+          ++depth;
+          i += 2;
+        } else if (sql[i] == '*' && i + 1 < sql.size() && sql[i + 1] == '/') {
+          --depth;
+          i += 2;
+          if (depth == 0) break;
+        } else {
+          ++i;
+        }
+      }
+      if (i > sql.size()) i = sql.size();
+      if (depth == 0) --i;  // 外层循环的 ++i 会落到闭合 `/` 之后
+      continue;
+    }
     if (c != '$') continue;
     std::size_t j = i + 1;
     int index = 0;
@@ -131,10 +158,18 @@ Result<Query> Query::Make(std::string_view sql, std::span<const Param> params) {
     if (j == i + 1) continue;  // 不是 $n（可能是 $$ 或标识符里的 $）
     if (index <= 0) return Error(UV_EINVAL);  // $0 不是合法参数编号
     if (index > max_index) max_index = index;
+    if (static_cast<std::size_t>(index) >= seen.size()) {
+      seen.resize(static_cast<std::size_t>(index) + 1, false);
+    }
+    seen[static_cast<std::size_t>(index)] = true;
     i = j - 1;
   }
 
   if (static_cast<std::size_t>(max_index) != params.size()) return Error(UV_EINVAL);
+  // 编号必须覆盖 1..max（`$2` 在而 `$1` 缺席时服务端会报 08P01 / 42P02，提前拦下）。
+  for (int n = 1; n <= max_index; ++n) {
+    if (!seen[static_cast<std::size_t>(n)]) return Error(UV_EINVAL);
+  }
 
   Query query;
   query.sql_.assign(sql);

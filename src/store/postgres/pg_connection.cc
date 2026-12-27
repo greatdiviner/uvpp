@@ -176,7 +176,11 @@ struct Connection::Impl {
   ConnectionOptions options;
   ConnState state = ConnState::kIdle;
   PgConn* handle = nullptr;
+  /// libpq 的 socket 整个连接生命期只建一个 `Poll`：`uv_poll_init` 对同一个 fd 在旧句柄
+  /// 还没真正 close 前会报 `UV_EEXIST`，所以建连与每次 `Execute` 都复用这一个句柄。
+  std::shared_ptr<Poll> poll;
   std::string last_error;
+  SqlError last_sql_error;
 };
 
 Connection::Connection(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -251,9 +255,9 @@ Task<Result<void>> Connection::Connect(CancelToken token) {
 
   // 3) PQconnectPoll 循环：READING / WRITING 挂同一个 Poll；ACTIVE 立刻再 poll。
   //
-  // Poll 对 libpq 的 socket 只建一次：libpq 在整个建连期间（含 TLS 握手）复用同一个 fd，
-  // 而且 uv_poll_init 对尚未真正 close 的旧句柄会报 UV_EEXIST，不能每次 await 重建。
-  std::shared_ptr<Poll> poll;
+  // Poll 对 libpq 的 socket 只建一次（存在 impl.poll 里，Execute 也复用它）：libpq 在
+  // 建连全程（含 TLS 握手）复用同一个 fd，而且 uv_poll_init 对尚未真正 close 的旧句柄
+  // 会报 UV_EEXIST，不能每次 await 重建。
   for (;;) {
     const PostgresPollingStatusType polling = PQconnectPoll(raw);
     if (polling == PGRES_POLLING_OK) break;
@@ -275,33 +279,35 @@ Task<Result<void>> Connection::Connect(CancelToken token) {
 
     const int fd = PQsocket(raw);
     if (fd < 0) co_return fail(UV_EPIPE);
-    if (poll == nullptr) {
+    if (impl.poll == nullptr) {
       int create_error = 0;
-      poll = Poll::FromFd(impl.loop, fd, &create_error);
-      if (poll == nullptr) co_return fail(create_error < 0 ? create_error : UV_EIO);
+      impl.poll = Poll::FromFd(impl.loop, fd, &create_error);
+      if (impl.poll == nullptr) co_return fail(create_error < 0 ? create_error : UV_EIO);
     }
     if (token.cancelled()) co_return Error(CancelReasonOrCanceled(token));
-    const int status = co_await FdAwaitable(poll.get(), events, token);
+    const int status = co_await FdAwaitable(impl.poll.get(), events, token);
     if (status < 0) co_return Error(status);
   }
 
   // 4) 切非阻塞，后续的会话初始化与所有 Execute 都跑在非阻塞模式上。
+  //    §9.1-5：不设非阻塞，PQsendQueryParams / PQflush 内部会阻塞 flush，loop 被大查询卡住。
+  //    §9.1-9：必须等 PQconnectPoll == PGRES_POLLING_OK 之后再设（建连前设是未定义行为）。
   if (PQsetnonblocking(raw, 1) != 0) co_return fail(UV_EPIPE);
 
   // 建连过程一次都没等过 fd（理论上只有本地 socket 会这样）时，Poll 还没建；
   // 后面的会话初始化要复用同一个句柄，这里补建一次。
-  if (poll == nullptr) {
+  if (impl.poll == nullptr) {
     const int fd = PQsocket(raw);
     if (fd < 0) co_return fail(UV_EPIPE);
     int create_error = 0;
-    poll = Poll::FromFd(impl.loop, fd, &create_error);
-    if (poll == nullptr) co_return fail(create_error < 0 ? create_error : UV_EIO);
+    impl.poll = Poll::FromFd(impl.loop, fd, &create_error);
+    if (impl.poll == nullptr) co_return fail(create_error < 0 ? create_error : UV_EIO);
   }
 
   // 5) 五条会话 SET：一次多语句发送，随后按 §9 的循环读到 NULL，每条必须是 COMMAND_OK。
   //
-  // 这里故意不复用 Execute：Execute 走 $n 参数化路径，而 SET 是固定文本；且 PG2 的边界
-  // 只到「建连 + 会话初始化」，Execute 的执行循环要到 PG3 才落地。
+  // 这里不复用 Execute：Execute 走 $n 参数化路径（$n 扫描会把 SET 文本里的 $ 当占位符），
+  // 而 SET 是固定文本、且发生在 state 还是 kSession 的时候。
   impl.state = ConnState::kSession;
   const std::string init_sql(SessionInitSql());
   if (PQsendQuery(raw, init_sql.c_str()) == 0) co_return fail(UV_EPIPE);
@@ -313,7 +319,7 @@ Task<Result<void>> Connection::Connect(CancelToken token) {
       if (flushed == 0) break;
       if (flushed < 0) co_return fail(UV_EPIPE);
       if (token.cancelled()) co_return Error(CancelReasonOrCanceled(token));
-      const int status = co_await FdAwaitable(poll.get(), Poll::kWritable, token);
+      const int status = co_await FdAwaitable(impl.poll.get(), Poll::kWritable, token);
       if (status < 0) co_return Error(status);
     }
 
@@ -322,7 +328,7 @@ Task<Result<void>> Connection::Connect(CancelToken token) {
       if (PQconsumeInput(raw) == 0) co_return fail(UV_EPIPE);
       if (PQisBusy(raw) == 0) break;
       if (token.cancelled()) co_return Error(CancelReasonOrCanceled(token));
-      const int status = co_await FdAwaitable(poll.get(), Poll::kReadable, token);
+      const int status = co_await FdAwaitable(impl.poll.get(), Poll::kReadable, token);
       if (status < 0) co_return Error(status);
     }
 
@@ -364,15 +370,125 @@ const std::string& Connection::last_error() const noexcept {
   return impl_ ? impl_->last_error : kEmpty;
 }
 
+const SqlError& Connection::last_sql_error() const noexcept {
+  static const SqlError kEmpty;
+  return impl_ ? impl_->last_sql_error : kEmpty;
+}
+
 Task<Result<QueryResult>> Connection::Execute(const Query& query, CancelToken token) {
-  (void)query;
-  (void)token;
-  // PG3：执行循环（PQsendQueryParams → PQflush → PQconsumeInput → PQgetResult）。
-  co_return Error(UV_ENOTSUP);
+  Impl& impl = *impl_;
+  PgConn* raw = impl.handle;
+  // 本地小 lambda，只同步调用（不进任何协程帧）：传输级失败一律先毒化再关连接。
+  auto close_and_fail = [this](int code) {
+    Poison();
+    Close();
+    return code;
+  };
+  if (raw == nullptr || impl.state != ConnState::kReady) {
+    co_return Error(impl.state == ConnState::kPoisoned ? UV_EPIPE : UV_EPROTO);
+  }
+  // 事务已废（PQTRANS_INERROR）：libpq 的权威判据，后面的语句都会被服务端以 25P02 拒，
+  // 必须由调用方先 ROLLBACK。这里连接还活着，不 Poison。
+  if (PQtransactionStatus(raw) == PQTRANS_INERROR) co_return Error(UV_EPIPE);
+  if (PQstatus(raw) != CONNECTION_OK) co_return Error(close_and_fail(UV_EPIPE));
+
+  auto deadline = Timeout::Arm(impl.loop, token, impl.options.command_timeout);
+  if (!deadline) co_return Error(deadline.error());
+  const CancelToken budget = deadline->token();
+
+  // Poll 与建连共用同一个句柄（见 Impl::poll 的注释）；建连阶段一次都没等过 fd 时补建。
+  if (impl.poll == nullptr) {
+    const int fd = PQsocket(raw);
+    if (fd < 0) co_return Error(close_and_fail(UV_EPIPE));
+    int create_error = 0;
+    impl.poll = Poll::FromFd(impl.loop, fd, &create_error);
+    if (impl.poll == nullptr) {
+      co_return Error(close_and_fail(create_error < 0 ? create_error : UV_EIO));
+    }
+  }
+
+  // 1) 发送：SQL 与参数同源生成。`query.sql().data()` 以 NUL 结尾（`Query::Make` 存的是
+  //    std::string、`sql()` 返回整串）；`paramTypes=nullptr` 让服务端按上下文推断类型，
+  //    推断不出的（`SELECT $1`）必须由调用方显式 cast（§11-4）。
+  //    §9.1-10：一条 PQsendQueryParams 只能带一条 SQL（参数化模式不支持多语句，服务端以
+  //    42601 拒 → kSql）；`Query::Make` 也不拦分号后拼第二条，属调用方契约。
+  if (PQsendQueryParams(raw, query.sql().data(), query.argc(), nullptr, query.values(), nullptr,
+                        nullptr, 0) == 0) {
+    const char* message = PQerrorMessage(raw);
+    impl.last_error = message != nullptr ? message : "";
+    // 连不上 / 已断：连接作废；否则是"另一条命令还在途"这类本地状态错（不失为致命）。
+    if (PQstatus(raw) != CONNECTION_OK) co_return Error(close_and_fail(UV_EPIPE));
+    co_return Error(UV_EBUSY);
+  }
+
+  // 2) 冲刷：1 = 还有数据没写完（等可写再 flush）/ 0 = 已清 / -1 = 错。
+  //    §9.1-1：只调一次不判返回值，大 SQL 只发出去一半，PQisBusy 永远为真，卡死到超时。
+  for (;;) {
+    const int flushed = PQflush(raw);
+    if (flushed == 0) break;
+    if (flushed < 0) co_return Error(close_and_fail(UV_EPIPE));
+    const int status = co_await FdAwaitable(impl.poll.get(), Poll::kWritable, budget);
+    if (status < 0) co_return Error(close_and_fail(status));
+  }
+
+  // 3) + 4) DrainUntilReady：consumeInput 必须一直读到 PQisBusy 为假——
+  //    §9.1-2：只 consume 一次就判 busy，libpq 内部还有缓冲没消费，会白多挂一次 poll。
+  for (;;) {
+    if (PQconsumeInput(raw) == 0) co_return Error(close_and_fail(UV_EPIPE));
+    if (PQisBusy(raw) == 0) break;
+    const int status = co_await FdAwaitable(impl.poll.get(), Poll::kReadable, budget);
+    if (status < 0) co_return Error(close_and_fail(status));
+  }
+
+  // 5) 取结果：循环到 NULL（§9.1-3/4：只取一次或出错不取干净，下条查询读到残留、静默错位）。
+  std::vector<ResultSet> sets;
+  SqlError sql_error;
+  bool has_sql_error = false;
+  for (;;) {
+    PGresult* result = PQgetResult(raw);
+    if (result == nullptr) break;
+    const ExecStatusType status = PQresultStatus(result);
+    if (status == PGRES_COPY_IN || status == PGRES_COPY_OUT || status == PGRES_COPY_BOTH) {
+      // COPY 不在 v1 范围（PLAN §6 不做清单）：连接会停在 copy 状态，只能作废。
+      PQclear(result);
+      while (PGresult* rest = PQgetResult(raw)) PQclear(rest);
+      co_return Error(close_and_fail(UV_ENOTSUP));
+    }
+    if (status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK) {
+      // PGRES_COMMAND_OK（INSERT/UPDATE/SET…）是成功，不是失败（§9.1-6）。
+      sql_error = Classify(result);
+      has_sql_error = true;
+      PQclear(result);
+      // 错误路径也必须把剩余结果取干净（多语句 / 多结果的全量 drain），否则连接错位。
+      while (PGresult* rest = PQgetResult(raw)) PQclear(rest);
+      break;
+    }
+    sets.push_back(ResultSet::Adopt(result));
+  }
+
+  if (has_sql_error) {
+    impl.last_sql_error = std::move(sql_error);
+    const char* message = PQerrorMessage(raw);
+    impl.last_error = message != nullptr ? message : "";
+    const int code = SqlErrorCode(impl.last_sql_error.kind);
+    // 连接类 SQLSTATE（08xxx 等）之后 PQstatus 已经不是 OK：连接作废，不归还池（§12.3）。
+    if (PQstatus(raw) != CONNECTION_OK) {
+      Poison();
+      Close();
+    }
+    co_return Error(code);
+  }
+
+  impl.last_sql_error = SqlError{};
+  co_return QueryResult(std::move(sets));
 }
 
 void Connection::Close() noexcept {
   if (!impl_) return;
+  if (impl_->poll != nullptr) {
+    impl_->poll->Stop();
+    impl_->poll.reset();
+  }
   if (impl_->handle != nullptr) {
     PQfinish(impl_->handle);
     impl_->handle = nullptr;

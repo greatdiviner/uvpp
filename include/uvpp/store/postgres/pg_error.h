@@ -67,14 +67,33 @@ struct SqlError {
 };
 
 /// 从 SQLSTATE 分类；未知码归 `kSql`，不抛、不崩。
+///
+/// 空串（没有 SQLSTATE，即连接级失败）归 `kTransport`。分类按 §12.2 的表做前缀/精确匹配
+/// （`235xx` → `kConstraint`，`08xxx` → `kTransport`，`28xxx` → `kAuth`），认不出的归 `kSql`。
 UVPP_API ErrorKind ClassifySqlState(std::string_view sqlstate) noexcept;
+
+/// `Execute` 因 SQL 执行失败（`SqlError`）返回时 `Result::error()` 的取值：按 `ErrorKind`
+/// 映射到最近的 libuv 错误码。它**不是** SQLSTATE 的载体——细节一律读
+/// `Connection::last_sql_error()`（或 `Execute` 的 `SqlError*` out 参数）。
+///
+/// | kind | 码 | | kind | 码 |
+/// |---|---|---|---|---|
+/// | kSql / kConstraint | `UV_EINVAL` | | kCanceled | `UV_ECANCELED` |
+/// | kSchema | `UV_ENOENT` | | kAuth | `UV_EACCES` |
+/// | kConflict | `UV_EEXIST` | | kConfig | `UV_ECONNREFUSED` |
+/// | kRetryable | `UV_EAGAIN` | | kTransport | `UV_EPIPE` |
+/// | kUnavailable | `UV_EROFS` | | | |
+UVPP_API int SqlErrorCode(ErrorKind kind) noexcept;
 
 /// 从 `PQerrorMessage` 文本归类**建连阶段**的失败（此时没有 `PGresult`，也就没有
 /// SQLSTATE）。只认几条稳定子串，认不出统一 `UV_ECONNREFUSED`——"连不上"这个
 /// 事实本身，不猜更细；原文留在 `Connection::last_error()` 里给日志。
 UVPP_API int ConnectErrorFromMessage(std::string_view message) noexcept;
 
-/// 从一条出错的 `PGresult` 提取 `SqlError`（`res` 为空时返回空 SQLSTATE 的 `kSql`）。
+/// 从一条出错的 `PGresult` 提取 `SqlError`。
+///
+/// `res == nullptr` 返回空 SQLSTATE 的 `kSql`；`res` 非空但 `PQresultErrorField(SQLSTATE)`
+/// 为 NULL / 空串（连接级失败）归 `kTransport`（§19.3-3）。
 UVPP_API SqlError Classify(PgResult* res);
 
 }  // namespace postgres
