@@ -8,4 +8,7 @@ set(UVPP_INTEGRATIONS_SOURCES
   src/integrations/snappy.cc
   src/integrations/json_scan.cc
   src/integrations/sigv4.cc
+  src/integrations/s3_client.cc
+  src/integrations/es_client.cc
+  src/integrations/consul_client.cc
 )

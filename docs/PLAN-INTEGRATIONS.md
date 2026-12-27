@@ -47,7 +47,7 @@
 | **X1 ✅** | T0 | 目录树、`UVPP_INTEGRATIONS` option（`UVPP_HTTP=OFF` 时 ON 即 `FATAL_ERROR`）、`UVPP_HAS_INTEGRATIONS`、空实现、`include/uvpp/integrations.h` 伞头、`check_layers.py` 登记 `integrations` 模块、测试登记 | 无 | ON/OFF 双构型构建通过；OFF 时 `nm` 无 `uvpp::integrations` 符号、无 umbrella 引用；层检查 0 new violation |
 | **X2 ✅** | T1、T2、T3 | `pb.{h,cc}`（Writer：varint/zigzag/length-delimited/fixed32/fixed64/nested/packed repeated）、`snappy.{h,cc}`（literal-only + 测试用 Decode）、`json_scan.{h,cc}`（`Find`/`CountArray`/`Unescape`）；单测 §17.1 / §17.2 / §17.3 | X1 | `WriteRequest` golden 逐字节一致；空 repeated 不写标签；`int32(-1)` 10 字节；snappy 空输入 `\x00` + round-trip + 截断 `UV_EINVAL`；`json_scan` 字符串内括号/转义不误命中、深度 65 → `nullopt`、`\u4e2d` → 3 字节；ASan 干净 |
 | **X3 ✅** | T4 | `sigv4.{h,cc}`（`HmacSha256`、civil-from-days 时间格式化、`CanonicalRequest`/`StringToSign`/`SigningKey`/`Sign`/`Presign`），单测 §17.4 | X1（**不依赖 X2**） | AWS 官方向量 ≥4 条逐字节一致；S3 路径不归一化 / 归一化两模式；`UNSIGNED-PAYLOAD` 仅 https（`http` 下 `kAuto` 自动切真实哈希，`http` + `kUnsigned` 拒绝）；key 含空格/`+`/中文/`~`；session token 参与签名；闰年/世纪/负数时间戳各一条 |
-| **X4** | T5、T6、T7 | `s3_client.{h,cc}`（Put/Get(Range)/Head/Delete + 错误 XML 提取 + 按段编码）、`es_client.{h,cc}`、`consul_client.{h,cc}`；单测 §17.5 / §17.6 | X3（S3）、X2（ES/Consul） | 环回 `web::Server` 假服务器用例全绿：签名头格式、404→`exists=false`（Head）、Range 头、`decoded==false` 才做截断判定、`<Code>` 提取、按段编码、`path_style`；ES `hits.total` 双形态；Consul `?raw` 不截断、空地址跳过计数。真 MinIO 门控用例标「待环境」 |
+| **X4 ✅** | T5、T6、T7 | `s3_client.{h,cc}`（Put/Get(Range)/Head/Delete + 错误 XML 提取 + 按段编码）、`es_client.{h,cc}`、`consul_client.{h,cc}`；单测 §17.5 / §17.6 | X3（S3）、X2（ES/Consul） | 环回 `web::Server` 假服务器用例全绿：签名头格式、404→`exists=false`（Head）、Range 头、`decoded==false` 才做截断判定、`<Code>` 提取、按段编码、`path_style`；ES `hits.total` 双形态；Consul `?raw` 不截断、空地址跳过计数。真 MinIO 门控用例标「待环境」 |
 | **X5** | T8 | `prom_remote_write.{h,cc}`（`WriteRequest` 编码 + snappy + 推送 + 标签校验前置）；单测 §17.6 Prom | X2 | 头三件套（`Content-Encoding: snappy`、`Content-Type: application/x-protobuf`、`X-Prometheus-Remote-Write-Version: 0.1.0`）；假服务器解 snappy 再解 protobuf 还原 series；缺 `__name__`/重复 label/空 value 各自 `UV_EINVAL` 且**不发请求** |
 | **X6** | T9 | 四客户端 `MetricSink` 指标、CI 作业（`-DUVPP_INTEGRATIONS=ON` + MinIO 容器门控）、ASan/UBSan、`check_layers.py`、`UVPP_TLS=OFF` 下 `https://` 端点 `Create()` 返回 `UV_ENOTSUP` 用例、CHANGELOG 与本文档落 ⏳→✅ | X4、X5 | §18 的 12 条逐条给证据（代码位置或用例名）；真服务门控项标「待环境」；层检查 0 new violation |
 
@@ -109,6 +109,26 @@ JSON DOM / 序列化框架、protobuf 解码与 `.proto` 代码生成、snappy �
 
 ## 8. 落地记录
 
+### 5.17.0 — X4（S3 / ES / Consul 客户端，2026-12-27）
+
+- **交付物**：`include/uvpp/integrations/{http_error,s3_client,es_client,consul_client}.h` + `src/integrations/{s3_client,es_client,consul_client}.cc` + 内部共享头 `src/integrations/client_util.h`（`ToHeaderList`/`Clip`/`XmlTag`/`ParseU64`）；`cmake/modules/integrations.cmake` 追加 3 源；`CMakeLists.txt` 追加 3 测试源；伞头增 `http_error.h` 并在 `UVPP_HAS_DNS` 下聚合三客户端。
+- **签名裁决（覆盖任务书）**：任务书写作 `Task<Result<T>>`，但 `Result` 只承载 `int`，无法同时表达「2xx 的值」与「4xx 的状态」。按 §4 #3「非 2xx 是值」一律包一层 `Reply<T>{value, HttpError error}`：`Reply::ok()` 为唯一成功判据，`status==0` 表示 2xx；`Result` 只保留连接失败/超时/取消/截断。`HeadObject` 仍直接返回 `Result<ObjectInfo>`（404 是答案不是错误，`exists=false`）。
+- **S3**：`path_style` 决定 `endpoint/bucket/key` 还是 `bucket.endpoint/key`；key 按段 `PercentEncode`（`/` 保留，空格→`%20`）；`ObjectUrl()` 公开出来供 presign/CDN 规则与测试检查布局；`prefix` 去尾 `/`、key 去头 `/`。签名走 `sigv4::Sign(service="s3", normalize_path=false)`，`host`/`content-length` 从签名头列表剔除（`web::Client` 自己写）。超 `max_body_bytes` → `UV_EMSGSIZE` 且零请求；`GetObject` 404 → `Reply.error{404,NoSuchKey}`，`DeleteObject` 404 视为成功；ETag 去引号保留 `-N`；截断判定只在 `!decoded` 时比对 `Content-Length`（不一致 `UV_EPROTO`）。
+- **ES**：Basic（`Base64Encode`）与 ApiKey 二选一，同时给 → `UV_EINVAL`；不做 SigV4 变体（`service="es"` 路径已在 `sigv4` 可用，v1 不建半成品分支）。`Index` 有 id 走 PUT、无 id 走 POST 并读回 `_id`；`Bulk` 只补末尾 `
+` + `application/x-ndjson`，按 `index/create/update/delete` 四 action 找 `error.reason` 统计 `failed`/`first_error`；`Search` 先试 `hits.total.value`（ES 7+）再试裸数字（ES 6），两条分支各一条用例。
+- **Consul**：KV 读 `?raw` 拿原始字节（不 base64、不解析 JSON 数组），404 → `exists=false` 且 `ok()`；写读裸文本 `true`/`false`（不当 JSON）；DELETE 404 视为成功；`HealthService` 地址取 `Service.Address` 否则回退 `Node.Address`，两者都空则跳过计数，顶层数组按下标 `json_scan` 取（上限 4096 条）。
+- **测试**：新增 `tests/unit/integrations/client_fixture.h`（`LoopThreadHolder`——**必须 `Start()`**，否则 `LoopThread::loop()` 为 null；`StartHttp/StopHttp`；`SeenRequest` 记录 method/target/body/query/全部 header 小写快照/首次请求体/计数）。三个客户端全部打真实环回 `web::Server` 假服务器，不 mock `web::Client`。
+  - `test_s3_client.cc` 8 条、`test_es_client.cc` 6 条、`test_consul_client.cc` 4 条，共 **18 条**。
+  - 覆盖：签名头（`Credential=…/s3/aws4_request`、`SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date`、`x-amz-date` 16、`x-amz-content-sha256` 64）、按段编码（`/bucket/a/b%20c.txt`）、超限零请求、`Range: bytes=10-19` + `206→partial`、GET 404 的 `Code/Message`、HEAD 42 字节/ETag 去引号/404 不算错、DELETE + 403 `AccessDenied`、path vs virtual-host 布局与 `prefix`、`Create` 缺项；ES PUT/POST 动词与 `_id`、`Basic ZWxhc3RpYzpjaGFuZ2VtZQ==`、bulk 补换行 + `taken=1/failed=2/first_error`、`hits.total` 双形态（9 / 7）、400 `error.type`/`error.reason`、双认证拒绝；Consul `?raw` + `raw&dc=dc1` + `X-Consul-Token`、404 不算错、`true` 解析与 DELETE 404、health 的 `Node.Address` 回退与空地址跳过（`instances=2, skipped=1`）。
+- **实测证据**（本机 Linux x86_64 / g++ 11.4 / 2 核，版本串 `5.17.0`）：
+  - 组内过滤 `./build-pg/uvpp_tests integrations_`：**46 tests, 0 failed**（X2/X3 的 28 + 本批 18）。
+  - ON 全量（`build-pg/`，`UVPP_POSTGRES=ON`、`UVPP_TLS=ON`、`UVPP_INTEGRATIONS=ON`）：**1328 tests, 0 failed**（原 1310 + 18）。
+  - OFF 全量（`build/`，`UVPP_INTEGRATIONS=OFF`）：**1118 tests, 0 failed**；`nm build/libuvpp.a | grep -c 'uvpp::integrations'` = 0；`grep -c 'src/integrations' build/build.ninja` = 0；`-lpq` 0。
+  - ON 产物：`nm -C build-pg/libuvpp.a | grep -c 'uvpp::integrations::'` = 235；`strings … | grep -c '^5.17.0$'` = 2。
+  - ASan+UBSan（本批 3 测试源 + 7 集成源 + `libuvpp.a`）：**18 tests, 0 failed**，无报告。
+  - `check_layers.py`：OK（0 new / 42 grandfathered）；`check_include_guards.py`：227 头全部 `#pragma once`。
+  - 真服务门控（MinIO / ES / Consul）：本机无服务端，**待环境**，未跑。
+- **下一步**：X5（T8 `prom_remote_write`，依赖 X2 的 `pb` + `snappy`），随后 X6（`MetricSink` 指标、CI 作业、`UVPP_TLS=OFF` 下 https `Create()` → `UV_ENOTSUP` 用例、§18 验收逐条证据）。
 ### 5.16.0 — X1 + X2 + X3（2026-12-27）
 
 - **X1 脚手架（T0）**：`include/uvpp/integrations/`、`src/integrations/`、`tests/unit/integrations/` 目录建立；`option(UVPP_INTEGRATIONS ... OFF)` + `UVPP_HAS_INTEGRATIONS=1/0`；`cmake/modules/integrations.cmake` 作为源清单单一来源（本批 4 源；S3/ES/Consul/Prom 客户端在 X4/X5 追加，未建空壳文件）；伞头 `include/uvpp/integrations.h` 只包含本模块头，未改动 `include/uvpp/uvpp.h`；`scripts/ci/check_layers.py` 增 `integrations` 模块与 `core/platform/transport/web/observability` 依赖集合；`UVPP_HTTP=OFF && UVPP_INTEGRATIONS=ON` 在 configure 阶段 `FATAL_ERROR`。

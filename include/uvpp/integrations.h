@@ -9,14 +9,26 @@
 //   <uvpp/integrations/json_scan.h>         read-only JSON value locator
 //   <uvpp/integrations/sigv4.h>             AWS SigV4 signing + presign
 //
-// S3 / Elasticsearch / Consul / Prometheus clients live under this directory
-// as well and are added when their batches land.
+//   <uvpp/integrations/http_error.h>        HttpError / Reply<T> (non-2xx as a value)
+//   <uvpp/integrations/s3_client.h>         S3 objects (SigV4), needs UVPP_HAS_DNS
+//   <uvpp/integrations/es_client.h>         Elasticsearch index/bulk/search
+//   <uvpp/integrations/consul_client.h>     Consul KV (?raw) + health
+//
+// The service clients need `web::Client`, so they only exist when the build has
+// DNS (`UVPP_HAS_DNS`); the umbrella header includes them under that guard.
 //
 // SPDX-License-Identifier: MIT
 
 #pragma once
 
+#include <uvpp/integrations/http_error.h>
 #include <uvpp/integrations/json_scan.h>
 #include <uvpp/integrations/pb.h>
 #include <uvpp/integrations/sigv4.h>
 #include <uvpp/integrations/snappy.h>
+
+#if defined(UVPP_HAS_DNS)
+#include <uvpp/integrations/consul_client.h>
+#include <uvpp/integrations/es_client.h>
+#include <uvpp/integrations/s3_client.h>
+#endif

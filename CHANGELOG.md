@@ -1,3 +1,39 @@
+## 5.17.0 — 2026-12-27
+
+### integrations：X4 三个服务客户端（S3 / Elasticsearch / Consul）
+
+- `include/uvpp/integrations/http_error.h`（新）：
+  - `HttpError{status, code, message}` + `Reply<T>{value, error}`。**错误三层落地**：`Result` 只表示「没拿到 HTTP 响应」（连接失败/超时/取消/截断），非 2xx 是**值**；`status==0` 表示 2xx。`Reply<T>::ok()` 是唯一判据，`T` 在失败时默认构造。`Void`/`VoidReply` 供无返回值的 PUT/DELETE 用。
+  - 相对任务书的签名调整：任务书写作 `Task<Result<std::string>>` 等，但 `Result` 只承载 `int`，无法同时表达「2xx 的值」与「4xx 的状态」，故一律包一层 `Reply<T>`。已在 `docs/PLAN-INTEGRATIONS.md` §8 记录。
+- `include/uvpp/integrations/s3_client.h` + `src/integrations/s3_client.cc`（T5）：
+  - `S3Options{endpoint, region, bucket, prefix, cred, path_style, max_body_bytes}`、`Create`、`PutObject / GetObject(range) / HeadObject / DeleteObject`、`ObjectUrl(key)`（公开，供 presign/CDN 规则与测试检查 URL 布局）。
+  - URL 构造：`path_style` 拼 `endpoint/bucket/<key>`，否则 `bucket.endpoint/<key>`；key **按段** `PercentEncode` 再用 `/` 拼回（`a/b c.txt` → `/bucket/a/b%20c.txt`，不整体编码成 `%2F`）。`prefix` 去尾 `/`、key 去头 `/` 后拼接。
+  - 签名：每次请求走 `sigv4::Sign(service="s3", normalize_path=false)`，`x-amz-content-sha256` 由签名器注入；`ToHeaderList` 丢掉 `host`/`content-length`（由 `web::Client` 自己写），避免重复 `Host`。
+  - 语义裁决：`PutObject` 超 `max_body_bytes` → `UV_EMSGSIZE` 且**不发请求**（不静默转分片）；`HeadObject` 404 → `ObjectInfo{exists=false}` 成功返回；`GetObject` 404 → `Reply.error{404, NoSuchKey}`；`DeleteObject` 404 视为成功（后置条件成立）；ETag 去两侧引号但保留 `-N` 后缀。
+  - 截断判定：仅 `!decoded` 时比较 `Content-Length` 与 `body.size()`，不一致 → `UV_EPROTO`（中间设备截断属传输失败，不是 HTTP 答案）；`GetObject` 响应体超 `max_body_bytes` → `UV_EMSGSIZE`。
+  - 错误体：`<Code>`/`<Message>` 由 20 行标签提取器取（`src/integrations/client_util.h::XmlTag`，带属性也能取），取不到时把前 512 字节放进 `message`；不引入 XML 依赖。
+  - `Create` 校验：空 endpoint/bucket/凭据、endpoint 带路径前缀 → `UV_EINVAL`；`hash::Available(kSha256)==false` 或 `https://` 端点在 `UVPP_TLS=OFF` 构建下 → `UV_ENOTSUP`。
+- `include/uvpp/integrations/es_client.h` + `src/integrations/es_client.cc`（T6）：
+  - `EsOptions{base_url, default_index, username, password, api_key}`；认证二选一（同时给 → `UV_EINVAL`）：Basic 由 `Base64Encode` 拼，ApiKey 走 `Authorization: ApiKey <key>`。**不做 SigV4 变体**（AWS OpenSearch 的代码路径复用 `sigv4::Sign(service="es")`，v1 不建半成品分支）。
+  - `Index(index, id, body)`：id 非空 `PUT /{index}/_doc/{id}`，空 `POST /{index}/_doc`（ES 生成）；返回响应里的 `_id`（取不到时回退调用方给的 id）。
+  - `Bulk(ndjson)`：只补末尾 `
+` 与 `Content-Type: application/x-ndjson`，动作行由调用方拼；`items` 用 `json_scan::CountArray` 计数，逐项按 `index/create/update/delete` 四个 action 找 `error.reason`，`failed` 计数、`first_error` 取第一条原因，`taken = items - failed`。
+  - `Search(index, body)`：请求体原样透传；`hits.total` 先试 `.hits.total.value`（ES 7+ 对象）再试裸数字（ES 6），两条分支都有用例；返回 `raw` 原始响应体。
+- `include/uvpp/integrations/consul_client.h` + `src/integrations/consul_client.cc`（T7）：
+  - `ConsulOptions{base_url, token, datacenter}`；token 走 `X-Consul-Token`，datacenter 并入 query（与 `raw`/`passing` 用 `&` 连接）。
+  - KV 读用 `?raw`：拿到的是值的原始字节，**不做 base64 解码、不解析 JSON 数组**；404 → `KvValue{exists=false}` 且 `ok()`，其他非 2xx → `HttpError`。
+  - `KvPut`/`KvDelete` 按字节比较裸文本 `true`/`false`（Consul 不用 JSON）；`KvDelete` 404 视为成功。
+  - `HealthService(name, passing_only)`：`/v1/health/service/{name}[?passing]`；地址取 `Service.Address`，空则回退 `Node.Address`，两者都空则跳过并计入 `skipped`；顶层数组按下标用 `json_scan` 逐个取（上限 4096 条，防畸形响应死循环）。
+- 构建：`cmake/modules/integrations.cmake` 追加 3 个源（X1 建立的单一清单）；`CMakeLists.txt` 的 `uvpp_tests` 在 `UVPP_INTEGRATIONS` 下追加 3 个测试源；伞头 `include/uvpp/integrations.h` 增 `http_error.h`，并在 `#if defined(UVPP_HAS_DNS)` 下聚合三个客户端（客户端依赖 `web::Client`）。
+- 测试（`tests/unit/integrations/`，18 条）：
+  - 新建 `client_fixture.h`：`LoopThread` 封装（**必须 `Start()`**，否则 `loop()` 为 null）、`StartHttp/StopHttp`、`SeenRequest`（method/target/body/query/全部 header 的小写快照 + 请求计数）。三个客户端全部用真实环回 `web::Server` 假服务器打，不 mock `web::Client`。
+  - `test_s3_client.cc` 8 条：签名头（`Credential=AKIDEXAMPLE/…/s3/aws4_request`、`SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date`、`x-amz-date` 16 字节、`x-amz-content-sha256` 64 字节）、按段编码（target 为 `/bucket/a/b%20c.txt`）、超 `max_body_bytes` 零请求、Range 线上区间 `bytes=10-19` 与 `206→partial`、GET 404 的 `Code/Message`、HEAD 42 字节 + ETag 去引号 + 404 不算错误、DELETE 成功 + 403 `AccessDenied`、path/virtual-host 两种 URL 布局 + `prefix` 拼接、`Create` 缺项校验。
+  - `test_es_client.cc` 6 条：有 id 走 PUT 且返回 `_id`、Basic 头精确为 `Basic ZWxhc3RpYzpjaGFuZ2VtZQ==`、无 id 走 POST 并读回生成的 `auto-1`、bulk 补末尾换行（服务端收到的 body 末字节为 `
+`）+ `taken=1/failed=2/first_error`、`hits.total` 双形态（9 与 7）、400 的 `error.type`/`error.reason`、同时给 Basic 与 ApiKey → `UV_EINVAL`。
+  - `test_consul_client.cc` 4 条：`?raw` 原字节 + `query == "raw&dc=dc1"` + `X-Consul-Token`、404 → `exists=false` 且 `ok()`、PUT/DELETE 的 `true` 解析与 DELETE 404 视为成功、health 三实例中一个走 `Node.Address` 回退、一个空地址被跳过（`instances=2, skipped=1`）且 `query=="passing"`。
+- 实测：见 `docs/PLAN-INTEGRATIONS.md` §8（双构型全量单测、Off 零符号、层检查 227 头 `#pragma once`）。
+- 未开始 / 待环境：X5（Prometheus remote-write）、X6（客户端 `MetricSink` 指标、CI 作业、`UVPP_TLS=OFF` 下 https 端点 `Create()` 返回 `UV_ENOTSUP` 的用例、§18 验收逐条证据）；真 MinIO / ES / Consul 门控用例仍待环境（本机无服务端）。
+
 ## 5.16.0 — 2026-12-27
 
 ### integrations：X1 脚手架 + X2 pb / snappy / json_scan + X3 SigV4（`docs/PLAN-INTEGRATIONS.md`）

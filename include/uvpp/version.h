@@ -11,7 +11,7 @@
 #pragma once
 
 #define UVPP_VERSION_MAJOR 5
-#define UVPP_VERSION_MINOR 16
+#define UVPP_VERSION_MINOR 17
 #define UVPP_VERSION_PATCH 0
 
 // Internal helpers: the extra indirection expands the numeric macros before
