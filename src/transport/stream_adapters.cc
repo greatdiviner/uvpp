@@ -6,9 +6,15 @@
 
 #include <uvpp/core/detail/stream_state.h>
 #include <uvpp/core/handle.h>
+#include <uvpp/core/poll.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <utility>
+
+#if defined(__linux__)
+#include <sys/sendfile.h>
+#endif
 
 namespace uvpp {
 
@@ -411,6 +417,76 @@ std::shared_ptr<TcpStream> TcpStream::Create(std::shared_ptr<Tcp> tcp) {
 }
 
 Loop* TcpStream::loop() const noexcept { return tcp_ ? tcp_->loop() : nullptr; }
+#if defined(__linux__)
+namespace {
+
+/// Parks the coroutine until the socket is writable again. `sendfile(2)` on a
+/// non-blocking socket stops with EAGAIN once the kernel send buffer is full, and
+/// all it needs then is a wakeup - a poll handle is exactly that, without the
+/// thread-pool round trip `uv_fs_sendfile` would cost.
+struct WritableAwaiter {
+  Poll* poll = nullptr;
+  bool ready = false;
+  int status = 0;
+
+  bool await_ready() const noexcept { return ready; }
+
+  bool await_suspend(std::coroutine_handle<> handle) {
+    status = 0;
+    const int rc = poll->Start(Poll::kWritable, [this, handle](int result, unsigned) {
+      status = result;
+      poll->Stop();
+      detail::ResumeCoroutine(handle);
+    });
+    return rc == 0;
+  }
+
+  Result<void> await_resume() const {
+    return status < 0 ? Result<void>(Error(status)) : Result<void>{};
+  }
+};
+
+}  // namespace
+#endif
+
+Task<Result<std::size_t>> TcpStream::SendFile(int in_fd, std::int64_t offset,
+                                              std::size_t length, CancelToken token) {
+#if defined(__linux__)
+  if (in_fd < 0) co_return Error(UV_EBADF);
+  uv_os_sock_t sock = 0;
+  if (tcp_ == nullptr || tcp_->NativeSocket(&sock) != 0) co_return Error(UV_EBADF);
+
+  off_t cursor = static_cast<off_t>(offset);
+  std::size_t sent = 0;
+  std::shared_ptr<Poll> poll;
+  while (sent < length) {
+    if (token.cancelled()) co_return Error(UV_ECANCELED);
+    const ssize_t moved = ::sendfile(static_cast<int>(sock), in_fd, &cursor, length - sent);
+    if (moved > 0) {
+      sent += static_cast<std::size_t>(moved);
+      continue;
+    }
+    if (moved == 0) break;  // the file ended before `length` bytes
+    const int err = errno;
+    if (err == EINTR) continue;
+    if (err != EAGAIN && err != EWOULDBLOCK) co_return Error(-err);
+    if (poll == nullptr) {
+      int error = 0;
+      poll = Poll::FromSocket(loop(), sock, &error);
+      if (poll == nullptr) co_return Error(error);
+    }
+    auto writable = co_await WritableAwaiter{poll.get()};
+    if (!writable) co_return Error(writable.error());
+  }
+  co_return sent;
+#else
+  (void)in_fd;
+  (void)offset;
+  (void)length;
+  (void)token;
+  co_return Error(UV_ENOSYS);
+#endif
+}
 
 bool TcpStream::IsOpen() const noexcept { return tcp_ && tcp_->IsOpen(); }
 

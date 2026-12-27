@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <memory>
 #include <sys/resource.h>
 #include <sys/time.h>
@@ -153,6 +154,12 @@ struct Options {
   int conns = 32;
   int requests = 2000;
   std::size_t body = 1024;
+  std::string file;  // --file: source for --mode echo-file
+  // --request-size N: in echo-client, bytes to send per request when it differs
+  // from the bytes expected back. A small request with a large reply is the shape
+  // of a file server, and sending the reply size as the request is what deadlocked
+  // the first sendfile measurement (both sides blocking on the other's buffer).
+  std::size_t request_size = 0;
   int assert_alloc_per_request = -1;
   long tasks = 200000;  // --mode task-cost
   bool latency = true;  // --no-latency: do not read the clock per request
@@ -308,6 +315,10 @@ Options ParseOptions(int argc, char** argv) {
       options.conns = std::atoi(std::string(next()).c_str());
     } else if (arg == "--requests") {
       options.requests = std::atoi(std::string(next()).c_str());
+    } else if (arg == "--request-size") {
+      options.request_size = static_cast<std::size_t>(std::atoll(std::string(next()).c_str()));
+    } else if (arg == "--file") {
+      options.file = next();
     } else if (arg == "--body") {
       options.body = static_cast<std::size_t>(std::atoll(std::string(next()).c_str()));
     } else if (arg == "--no-latency") {
@@ -387,6 +398,102 @@ Task<void> EchoAcceptLoop(std::shared_ptr<uvpp::Listener> listener) {
   }
 }
 
+// --- echo-file: the reply is a file moved by the kernel's zero-copy path ------
+//
+// Same wire shape as echo, but the payload comes from a file descriptor instead
+// of a user-memory buffer, so the socket takes page-cache bytes straight from the
+// kernel (`uv_fs_sendfile`). This exists to answer one question with numbers: at
+// which response size does zero-copy beat `writev` from user memory? It does not
+// on small bodies - `uv_fs_sendfile` runs on libuv's thread pool, so it pays a
+// cross-thread hop that a 1 KB writev never does.
+
+// The `writev` baseline for the same wire shape: reply with a fixed-size buffer
+// held in this process, so the socket has to copy it out of user memory. Same
+// request/reply sizes as echo-file, only the source of the bytes differs.
+Task<void> EchoBufferSession(std::shared_ptr<uvpp::Stream> stream, std::size_t payload_size) {
+  const std::string reply(payload_size, 'r');
+  for (;;) {
+    auto chunk = co_await stream->Read();
+    if (!chunk) co_return;
+    auto wrote = co_await uvpp::WriteTo(stream.get(), reply);
+    if (!wrote) co_return;
+  }
+}
+
+Task<void> EchoBufferAcceptLoop(std::shared_ptr<uvpp::Listener> listener,
+                                std::size_t payload_size) {
+  for (;;) {
+    auto accepted = co_await listener->Accept();
+    if (!accepted) co_return;
+    UVPP_GO(Loop::Current(), EchoBufferSession(*accepted, payload_size));
+  }
+}
+
+Task<void> EchoBufferServerMain(Loop* loop, int port, std::size_t payload_size) {
+  auto listened =
+      uvpp::TcpListener::Listen(Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port)));
+  if (!listened) {
+    std::fprintf(stderr, "listen: %s\n", uvpp::StrError(listened.error()).c_str());
+    loop->Stop();
+    co_return;
+  }
+  std::shared_ptr<uvpp::Listener> listener = *listened;
+  std::printf("mode=echo-buffer listening on %d payload=%zu\n",
+              static_cast<int>(listener->local_endpoint().port()), payload_size);
+  std::fflush(stdout);
+  co_await EchoBufferAcceptLoop(listener, payload_size);
+}
+
+Task<void> EchoFileSession(std::shared_ptr<uvpp::Stream> stream, int in_fd, std::size_t length) {
+  auto* tcp = static_cast<uvpp::TcpStream*>(stream.get());
+  if (tcp == nullptr) co_return;
+  for (;;) {
+    auto chunk = co_await stream->Read();
+    if (!chunk) co_return;
+    auto sent = co_await tcp->SendFile(in_fd, 0, length);
+    if (!sent) {
+      std::fprintf(stderr, "sendfile error: %s\n", uvpp::StrError(sent.error()).c_str());
+      co_return;
+    }
+    if (*sent != length) {
+      std::fprintf(stderr, "sendfile short: %zu/%zu\n", *sent, length);
+      co_return;
+    }
+  }
+}
+
+Task<void> EchoFileAcceptLoop(std::shared_ptr<uvpp::Listener> listener, int in_fd,
+                              std::size_t length) {
+  for (;;) {
+    auto accepted = co_await listener->Accept();
+    if (!accepted) co_return;
+    UVPP_GO(Loop::Current(), EchoFileSession(*accepted, in_fd, length));
+  }
+}
+
+Task<void> EchoFileServerMain(Loop* loop, int port, std::string path, std::size_t length) {
+  uv_fs_t open_req;
+  const int in_fd = uv_fs_open(loop->raw(), &open_req, path.c_str(), O_RDONLY, 0, nullptr);
+  uv_fs_req_cleanup(&open_req);
+  if (in_fd < 0) {
+    std::fprintf(stderr, "open %s: %s\n", path.c_str(), std::strerror(-in_fd));
+    loop->Stop();
+    co_return;
+  }
+  auto listened =
+      uvpp::TcpListener::Listen(Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port)));
+  if (!listened) {
+    std::fprintf(stderr, "listen: %s\n", uvpp::StrError(listened.error()).c_str());
+    loop->Stop();
+    co_return;
+  }
+  std::shared_ptr<uvpp::Listener> listener = *listened;
+  std::printf("mode=echo-file listening on %d file=%s payload=%zu\n",
+              static_cast<int>(listener->local_endpoint().port()), path.c_str(), length);
+  std::fflush(stdout);
+  co_await EchoFileAcceptLoop(listener, in_fd, length);
+}
+
 Task<void> EchoServerMain(Loop* loop, int port) {
   auto listened = uvpp::TcpListener::Listen(Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port)));
   if (!listened) {
@@ -402,7 +509,8 @@ Task<void> EchoServerMain(Loop* loop, int port) {
 }
 
 Task<void> EchoDrive(ClientStats* stats, Endpoint target, int requests, bool latency,
-                     int pipeline, bool coalesce, bool bulk_read) {
+                     int pipeline, bool coalesce, bool bulk_read,
+                     std::size_t payload_size, std::size_t request_size) {
   int error = 0;
   auto tcp = Tcp::Create(Loop::Current(), &error);
   auto stream = tcp ? TcpStream::Create(tcp) : nullptr;
@@ -419,7 +527,8 @@ Task<void> EchoDrive(ClientStats* stats, Endpoint target, int requests, bool lat
     if (stats->finished >= stats->total) Finish(stats);
     co_return;
   }
-  const std::string payload(kEchoPayload, 'e');
+  const std::size_t send_size = request_size != 0 ? request_size : payload_size;
+  const std::string payload(send_size, 'e');
   bool broken = false;
   for (int i = 0; i < requests && !broken; i += pipeline) {
     const int batch = std::min(pipeline, requests - i);
@@ -428,7 +537,7 @@ Task<void> EchoDrive(ClientStats* stats, Endpoint target, int requests, bool lat
     if (coalesce) {
       // One Write for the whole batch: the peer then sees batch*64 B in a single
       // segment burst and one read can drain several requests.
-      const std::string burst(static_cast<std::size_t>(batch) * kEchoPayload, 'e');
+      const std::string burst(static_cast<std::size_t>(batch) * send_size, 'e');
       auto wrote = co_await stream->Write(burst);
       if (!wrote) {
         stats->errors += 1;
@@ -445,15 +554,14 @@ Task<void> EchoDrive(ClientStats* stats, Endpoint target, int requests, bool lat
       }
     }
     if (bulk_read) {
-      auto echoed = co_await stream->ReadExactly(
-          static_cast<std::size_t>(batch) * kEchoPayload);
+      auto echoed = co_await stream->ReadExactly(static_cast<std::size_t>(batch) * payload_size);
       if (!echoed) {
         stats->errors += 1;
         broken = true;
       }
     } else {
       for (int k = 0; k < batch && !broken; ++k) {
-        auto echoed = co_await stream->ReadExactly(kEchoPayload);
+        auto echoed = co_await stream->ReadExactly(payload_size);
         if (!echoed) {
           stats->errors += 1;
           broken = true;
@@ -661,7 +769,9 @@ int RunClient(Loop* loop, const Options& options, Endpoint target) {
   const bool echo = options.mode == "echo-client";
   for (int i = 0; i < options.conns; ++i) {
     if (echo) {
-      UVPP_GO(loop, EchoDrive(&stats, target, options.requests, options.latency, options.pipeline, options.coalesce, options.bulk_read));
+      UVPP_GO(loop, EchoDrive(&stats, target, options.requests, options.latency,
+                              options.pipeline, options.coalesce, options.bulk_read,
+                              options.body, options.request_size));
     } else {
       UVPP_GO(loop, Drive(&stats, target, options.requests, options.latency));
     }
@@ -815,11 +925,24 @@ int main(int argc, char** argv) {
     return RunTaskCost(loop.get(), options);
   }
 
+  if (options.mode == "echo-buffer") {
+    UVPP_GO(loop.get(), EchoBufferServerMain(loop.get(), options.port, options.body));
+    loop->Run();
+    return 0;
+  }
+
+  if (options.mode == "echo-file") {
+    UVPP_GO(loop.get(), EchoFileServerMain(loop.get(), options.port, options.file,
+                                           options.body));
+    loop->Run();
+    return 0;
+  }
+
   if (options.mode == "client" || options.mode == "echo-client") {
     const Endpoint target = Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(options.port));
     return RunClient(loop.get(), options, target);
   }
 
-  std::fprintf(stderr, "--mode must be server | client | echo-server | echo-client | task-cost\n");
+  std::fprintf(stderr, "--mode must be server | client | echo-server | echo-client | echo-file | echo-buffer | task-cost\n");
   return 2;
 }

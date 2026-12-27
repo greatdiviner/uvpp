@@ -1,3 +1,19 @@
+## 5.8.8
+
+### 传输：`TcpStream::SendFile` 走原生 `sendfile(2)` 做 socket 零拷贝
+
+- 新增 `TcpStream::SendFile(in_fd, offset, length, token)`：Linux 上直接走
+  `sendfile(2)` 把文件内容送进 socket，跳过用户态缓冲。EAGAIN 时用可写等待
+  重试，EINTR 重试，`moved == 0` 视为文件提前结束；非 Linux 返回
+  `UV_ENOSYS`。明确说明「不要用 `Fs::SendFile` 做 socket 输出」——它走
+  libuv 线程池，跨线程往返会吃掉全部零拷贝收益。
+- bench 新增 `--mode echo-file`（sendfile 回文件）、`--mode echo-buffer`
+  （writev 回固定用户缓冲，作为同形状基线）与 `--request-size`（把请求和
+  响应的尺寸分开，模拟"小请求、大响应"的静态文件形状）。
+- 实测同形状对比：1 KB 两者持平；64 KB sendfile 快 17% QPS / 高 32% 带宽；
+  256 KB 快 31% QPS / 高 63% 带宽；1 MB 快 25% QPS / 高 49% 带宽，且服务端
+  CPU 占用从 51–55% 降到 29–48%。
+
 ## 5.8.7
 
 ### PCDN：节点块缓存接进传输层（`pcdn::MakeBlockSource`）
@@ -7,7 +23,17 @@
 - `FetchPiece` 直读 `Store::Read`，错误码照搬（块尾之后 `UV_ENOENT`、超片号上限 `UV_EINVAL`）；`FetchRange` 只接受 `RangeUnit::kBytes`（其它单位 `UV_ENOTSUP`），末端自动裁到块尾（完全越界 `UV_ERANGE`），跨片按 `kPieceSize` 拼接。
 - 不额外挂校验钩子：块级 SHA-256 在 `Seal` 时已定权威，`Read` 路径现算 `piece_xxh64` 只进热度；片级诊断走 `Store::Verify`。
 - 测试：`tests/unit/pcdn/test_cache_source.cc` 4 条（单读取数、外来 group/越界/未发布块建源失败、跨片字节范围与尾部裁剪、`PieceFetcher` 经本源取 2 片）。
-
+- 新增 `TcpStream::SendFile(in_fd, offset, length, token)`：Linux 上直接走
+  `sendfile(2)` 把文件内容送进 socket，跳过用户态缓冲。EAGAIN 时用可写等待
+  重试，EINTR 重试，`moved == 0` 视为文件提前结束；非 Linux 返回
+  `UV_ENOSYS`。明确说明「不要用 `Fs::SendFile` 做 socket 输出」——它走
+  libuv 线程池，跨线程往返会吃掉全部零拷贝收益。
+- bench 新增 `--mode echo-file`（sendfile 回文件）、`--mode echo-buffer`
+  （writev 回固定用户缓冲，作为同形状基线）与 `--request-size`（把请求和
+  响应的尺寸分开，模拟"小请求、大响应"的静态文件形状）。
+- 实测同形状对比：1 KB 两者持平；64 KB sendfile 快 17% QPS / 高 32% 带宽；
+  256 KB 快 31% QPS / 高 63% 带宽；1 MB 快 25% QPS / 高 49% 带宽，且服务端
+  CPU 占用从 51–55% 降到 29–48%。
 ## 5.8.6
 
 ### HTTP：响应头序列化零拷贝，每请求 CPU 10.77 → 9.79 µs（对 nginx 从 91% 到 97%）
