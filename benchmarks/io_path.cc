@@ -187,6 +187,11 @@ struct Options {
   bool bulk_read = false;
 };
 
+/// Default HTTP idle timeout for the bench server; `--idle-timeout-ms 0` turns
+/// the per-request deadline off entirely, which is how its remaining cost is
+/// measured.
+std::int64_t g_idle_timeout_ms = 60'000;
+
 std::string g_body;  // answered verbatim; sized once, never per request
 
 // --- server -----------------------------------------------------------------
@@ -332,6 +337,8 @@ Options ParseOptions(int argc, char** argv) {
       options.file = next();
     } else if (arg == "--body") {
       options.body = static_cast<std::size_t>(std::atoll(std::string(next()).c_str()));
+    } else if (arg == "--idle-timeout-ms") {
+      g_idle_timeout_ms = std::atoll(std::string(next()).c_str());
     } else if (arg == "--no-latency") {
       options.latency = false;
     } else if (arg == "--coalesce") {
@@ -353,12 +360,15 @@ Options ParseOptions(int argc, char** argv) {
   return options;
 }
 
-std::shared_ptr<uvpp::http::Server> StartServer(Loop* loop, int port) {
+std::shared_ptr<uvpp::http::Server> StartServer(Loop* loop, int port,
+                                               std::chrono::milliseconds idle_timeout) {
   // `http::Server::Listen` reaches `TcpListener::Listen`, which asks the loop for
   // `Loop::Current()` - so this only works from inside the loop thread, which is
   // exactly where a coroutine body runs.
-  auto listened =
-      uvpp::http::Server::Listen(loop, Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port)));
+  uvpp::http::ServerOptions server_options;
+  server_options.idle_timeout = idle_timeout;
+  auto listened = uvpp::http::Server::Listen(
+      loop, Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port)), server_options);
   if (!listened) {
     std::fprintf(stderr, "listen: %s\n", uvpp::StrError(listened.error()).c_str());
     return nullptr;
@@ -418,7 +428,7 @@ Task<void> ServerFileMain(Loop* loop, int port, std::string path, std::size_t mi
 }
 
 Task<void> ServerMain(Loop* loop, int port) {
-  auto server = StartServer(loop, port);
+  auto server = StartServer(loop, port, std::chrono::milliseconds(g_idle_timeout_ms));
   if (server == nullptr) {
     loop->Stop();
     co_return;
