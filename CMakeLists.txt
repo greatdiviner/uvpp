@@ -671,6 +671,9 @@ if(UVPP_POSTGRES)
   if(UVPP_STORE_POSTGRES_SOURCES)
     target_sources(uvpp PRIVATE ${UVPP_STORE_POSTGRES_SOURCES})
   endif()
+  if(UVPP_PCDN_POSTGRES_PORT_SOURCES)
+    target_sources(uvpp PRIVATE ${UVPP_PCDN_POSTGRES_PORT_SOURCES})
+  endif()
   target_link_libraries(uvpp PRIVATE PostgreSQL::PostgreSQL)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_POSTGRES=1)
   message(STATUS "uvpp: PostgreSQL client enabled (libpq ${PostgreSQL_VERSION_STRING})")
@@ -1328,12 +1331,14 @@ if(UVPP_BUILD_TESTS)
                                      tests/unit/store/test_redis_integration.cc)
   endif()
   # store::postgres 的用例只覆盖"不需要服务端"的部分（SQLSTATE 名字、Value 值语义、
-  # 参数编码、$n 校验、建连参数数组、会话 SET 文本、非阻塞建连时序）；真库用例由
-  # PGTEST_DSN 门控，随 PG4 落地。
+  # 参数编码、$n 校验、建连参数数组、会话 SET 文本、非阻塞建连时序、连接池/Client 门面、
+  # PgPoolPort 与 PgCatalog 契约的假服务端路径）；真库用例由 PGTEST_DSN 门控。
   if(UVPP_POSTGRES)
     target_sources(uvpp_tests PRIVATE tests/unit/store/test_pg_error.cc tests/unit/store/test_pg_result.cc
                                      tests/unit/store/test_pg_param.cc tests/unit/store/test_pg_connection.cc
-                                     tests/unit/store/test_pg_tx.cc tests/unit/store/test_pg_pool.cc)
+                                     tests/unit/store/test_pg_tx.cc tests/unit/store/test_pg_pool.cc
+                                     tests/unit/store/test_pg_client.cc
+                                     tests/unit/pcdn/test_pg_port.cc tests/unit/pcdn/test_pg_catalog_contract.cc)
   endif()
   if(UVPP_TLS AND UVPP_DTLS)
     target_sources(uvpp_tests PRIVATE tests/unit/transport/test_dtls.cc)
@@ -1349,6 +1354,8 @@ if(UVPP_BUILD_TESTS)
   endif()
   target_link_libraries(uvpp_tests PRIVATE uvpp)
   target_include_directories(uvpp_tests PRIVATE tests/support)
+  # 测试需要定位仓库内文件（如 docs/sql/0001_pcdn_catalog.sql 与 PgSchemaSql() 逐字节比对）。
+  target_compile_definitions(uvpp_tests PRIVATE UVPP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   if(MSVC)
     target_compile_options(uvpp_tests PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
     target_compile_definitions(uvpp_tests PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)

@@ -221,7 +221,8 @@ Connection::~Connection() { Close(); }
 
 Task<Result<std::shared_ptr<Connection>>> Connection::Create(Loop* loop, ConnectionOptions options,
                                                             CancelToken token,
-                                                            std::string* error_text) {
+                                                            std::string* error_text,
+                                                            bool* session_init_failed) {
   if (loop == nullptr) co_return Error(UV_EINVAL);
   if (token.cancelled()) co_return Error(CancelReasonOrCanceled(token));
 
@@ -236,6 +237,11 @@ Task<Result<std::shared_ptr<Connection>>> Connection::Create(Loop* loop, Connect
   if (!compiled) {
     // Connection 在这里销毁；原文必须在这之前拷出去，否则调用方什么都看不到。
     // 超时 / 取消是本地判定，libpq 还没写错误信息，给一句按错误码生成的兜底文案。
+    // 会话初始化阶段（五条 SET）失败单独标出：调用方据此报 `pg.session.init_failed`
+    // （多半是权限或老集群，而不是网络问题）。
+    if (session_init_failed != nullptr) {
+      *session_init_failed = connection->state() == ConnState::kSession;
+    }
     if (error_text != nullptr) {
       const std::string& detail = connection->last_error();
       if (!detail.empty()) {

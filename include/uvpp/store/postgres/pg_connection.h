@@ -135,9 +135,14 @@ class UVPP_API Connection final : public std::enable_shared_from_this<Connection
   /// 的会话初始化失败写 `PQresultErrorMessage`）；超时 / 取消是本地判定、没有 libpq
   /// 原文，写按错误码生成的兜底文案（如 `postgres: connect timed out`），保证失败时
   /// 非空。`error_text` 由调用方保证在 `co_await` 期间存活；不需要原文时传 `nullptr`。
+  ///
+  /// `session_init_failed`（可选）在失败时写入：失败发生在五条会话 `SET` 阶段
+  /// （`pg.session.init_failed`）为 `true`，发生在建连（TCP + TLS + 认证）阶段为 `false`；
+  /// 成功时不改写。
   static Task<Result<std::shared_ptr<Connection>>> Create(Loop* loop, ConnectionOptions options,
                                                          CancelToken token = {},
-                                                         std::string* error_text = nullptr);
+                                                         std::string* error_text = nullptr,
+                                                         bool* session_init_failed = nullptr);
 
   Connection(const Connection&) = delete;
   Connection& operator=(const Connection&) = delete;

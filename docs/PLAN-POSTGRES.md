@@ -52,9 +52,9 @@
 | ✅ **PG3** | T2、T3、T4 | `Execute` 五步（send / `PQflush` 三态 / `PQconsumeInput` 读尽 / `PQisBusy` / `PQgetResult` 循环到 NULL）+ `DrainUntilReady` + 多结果集 `QueryResult`；`pg_result.{h,cc}`（OID 表、`RawText()`、越界计数、`FromText`）、`pg_param.h`（`Param`/`Query::Make`）、`pg_error.{h,cc}`（`SqlError`/`ErrorKind`/`Classify`）；单测 §19.1 / §19.2 / §19.3 全部（**不连库**） | PG2 | 19.1 的 12 组 + 19.2 的 8 组 + 19.3 的 3 组全绿；§9.1 十条逐条有注释/用例对照；ASan 干净 |
 | ✅ **PG4** | T5、T7 | `Transaction`/`RetryTransaction`、`Lease` 归还路径与析构异步复位、`Timeout` + `PQcancel` 走 `Work` 线程池、阶段预算（connect / session / command / cancel）、事务与取消计数；假 PostgreSQL 后端 `fake_pg_server.h`（不连库也能把 `Execute` 真路径/超时/取消/事务跑起来） | PG3 | 事务三态计数；`PQTRANS_INERROR` 入口拦 `UV_EPIPE`；析构不执行 IO（评审锚点）；`PQcancel` 只在 Work 线程（评审锚点）；真库集成 19.4 的 1–12 由 `PGTEST_DSN` 门控，本地标待环境（见 §6.4） |
 | ✅ **PG5** | T6 | `pg_pool.{h,cc}`（FIFO 等待、`acquire_timeout`、`CancelToken`、`SELECT 1` 校验一次重取、`53300` 1 s 冷却、`Lease`/`Release`、per-loop） | PG4 | 池状态机（等待/超时/取消/冷却/校验）用可注入假连接或门控真库覆盖（19.4 的 13–14 真库部分待环境）；归还路径必检 `PQtransactionStatus`；`Lease` 帧销毁归还用例 |
-| **PG6** | T8 | `pg_client.{h,cc}` 门面、`pcdn/resource/pg_port.h` `PgPoolPort` 适配、`docs/sql/0001_pcdn_catalog.sql` 导出 + 一致性测试、`metrics::MetricSink` 指标、`PgCatalog` 契约测试、压测门控 | PG3–PG5 | `PgCatalog` 在假 `PgCommandPort` 与 `PgPoolPort`（真库门控）上跑同一套契约测试；假端口部分本地可跑；19.5 压测标待环境；层检查通过 |
+| ✅ **PG6** | T8 | `pg_client.{h,cc}` 门面、`pcdn/resource/pg_port.h` `PgPoolPort` 适配、`docs/sql/0001_pcdn_catalog.sql` 导出 + 一致性测试、`metrics::MetricSink` 指标、`PgCatalog` 契约测试、压测门控 | PG3–PG5 | `PgCatalog` 在假 `PgCommandPort` 与 `PgPoolPort`（真库门控）上跑同一套契约测试；假端口部分本地可跑；19.5 压测标待环境；层检查通过 |
 
-**进度**：PG1 ✅（v5.9.4）；PG2 ✅（v5.10.0）；PG3 ✅（v5.11.0）；PG4 ✅（v5.12.0）；PG5 ✅（v5.13.0）；PG6 未开工。
+**进度**：PG1 ✅（v5.9.4）；PG2 ✅（v5.10.0）；PG3 ✅（v5.11.0）；PG4 ✅（v5.12.0）；PG5 ✅（v5.13.0）；PG6 ✅（v5.14.0）。
 
 合成工作量按任务书约 **16.5 人日**（仅作排期参考，不承诺工期）。
 
@@ -269,6 +269,51 @@
 - §19.5 性能（10k `SELECT 1`、10k 批量插入）：待环境，归 PG6。
 - `pg.cancel.timeout` 计数分支仍无慢速取消目标（同 PG4）。
 - `pg_client.cc` 门面、`PgPoolPort`、`PgSchemaSql` 导出、`MetricSink` 接线：**PG6**。
+
+---
+
+## 6.6 PG6 落地记录（v5.14.0）
+
+| 项 | 落地 |
+| --- | --- |
+| `Client` 门面（`pg_client.{h,cc}`） | `Client::Create(loop, options)`：`loop == nullptr` → `UV_EINVAL`；`use_server_side_timeout` 在 `conn.options` 末尾追加 `-c statement_timeout=<command_timeout ms>`（已有 `statement_timeout` 不追加）；`pool.sink` 为空时继承 `ClientOptions::sink`；`Pool::Create` 失败原样返回；建好时把进程级计数基线记进 `Impl::reported`。`Execute(query, token)`：`pool->Acquire(token)` → `lease.conn().Execute(query, token)` → **Release 之前**快照 `last_sql_error().SqlState()` 与首结果集（`rows` / `affected_rows` / `is_command()`）→ `co_await lease.Release()`（主成功而 release 失败取 release 错误）→ 上报指标。另有 `Acquire(token)`（按值把 `pool` 的 `shared_ptr` 送进协程帧）、`pool()` / `loop()` / `options()` / `idle()` / `total()` / `Close()`（析构调 `Close()`） |
+| 查询指标（`ClientOptions::sink`） | 每次 `Execute`：`pg.query.total`、`pg.query.latency_us`（histogram，unit `us`）；失败 `pg.query.errors`（标签 `sqlstate_class=<SQLSTATE 前两位>`，acquire / 传输 / 超时 / 取消等非 SQL 错误为 `local`）；成功时行结果集记 `pg.query.rows`（行数）、命令结果集记 `pg.query.affected`（受影响行数）；随后 `pg.pool.idle` / `pg.pool.total` gauge 与进程级计数增量（`pg.tx.begin/commit/rollback/retries`、`pg.cancel.sent/timeout`、`pg.result.oob_access`、`pg.decode.raw_fallback`，无标签）。进程级计数按 client 维度记「自上次上报以来」的增量并推进基线：通过 `Client::Acquire()` / `pool()` 跑的事务、越界读也会在下一次 `Execute` 报出；这些计数是进程全局的，同进程多 client 共用一个 sink 会重复计入（单 client 单 sink 精确），`pg.decode.raw_fallback` 暂无 `oid` 标签 |
+| 池指标（`PoolOptions::sink`） | `pg.conn.created` / `pg.conn.closed`（含 stale 淘汰、校验失败丢弃、归还丢弃、`Clear/Close` 丢弃数）/ `pg.conn.failed`、`pg.conn.connect_us`（hist，us，包住建连全阶段）、`pg.session.init_failed`（`Connection::Create` 新增 `bool* session_init_failed` 出参：会话五条 SET 阶段失败 / 超时 → true）、`pg.pool.acquire_waits`（进入等待步骤）、`pg.pool.acquire_timeouts`（`Acquire` 以 `UV_ETIMEDOUT` 失败时一次）、`pg.pool.cooldown`（gauge 0/1：`53300` 置 1，冷却到期后下次 `Acquire` 或 `Close` 清 0） |
+| `PgPoolPort`（`include/uvpp/pcdn/resource/pg_port.h` + `src/pcdn/resource/pg_port.cc`） | 整体在 `#if defined(UVPP_HAS_POSTGRES) && UVPP_HAS_POSTGRES` 内，`final : PgCommandPort`，`explicit PgPoolPort(store::postgres::Pool&)`；`Query(sql, params)`：文本参数透传、空参数 `std::string_view{}`（`data()==nullptr`）→ `Param::Null()`、`Query::Make` 失败在借连接之前 `UV_EINVAL`、`pool_.Acquire()` → `lease.conn().Execute(query)` → `MapResult` → `co_await lease.Release()`（主错误优先，主成功而 release 失败取 release 错误）。`MapResult`：`size() > 1 → UV_EPROTO`；空结果 → 空 `PgResult`；命令结果 `rows` 为空、`affected_rows = ResultSet::affected_rows()`；行结果逐格 `Value::RawText()`（NULL → `nullopt`）、`affected_rows` 固定 0；`command_tag` 留空。错误码原样透传（SQLSTATE → `SqlErrorCode`，连接类错误连接已被连接层 Poison → 归还路径丢弃）。`cmake/modules/pcdn.cmake` 新增 `UVPP_PCDN_POSTGRES_PORT_SOURCES`，`CMakeLists.txt` 的 `if(UVPP_POSTGRES)` 块接入（`pcdn → store` 允许；`store` 不依赖 `pcdn`） |
+| 修复（PG5 遗留） | `Lease::ResetAndReturn` 对 `!healthy()` 的连接原本只 `Poison()+Close()`、**不通知池**，`Pool::total()` 名额永久泄漏（超时作废一条连接后池以为已满，后续 `Acquire` 只会等待/建不出新连接）；改为有池一律 `pool->Return(std::move(conn))`，由 `Pool::Return` 统一判定健康 / 已关闭 / `max_idle` 并 `Close() + --total + WakeOne()`。由 `pg_pool_port.transport_timeout_discards_connection_and_next_query_rebuilds` 暴露并锁定 |
+| SQL 导出 | `docs/sql/0001_pcdn_catalog.sql`：从 `PgSchemaSql()` 的 `R"sql(...)sql"` 之间原样抽出（2311 字节，`\n` 开头、`lock_replica (file_id_sha256, block_id);\n` 结尾），P7 已对齐列名 `file_id_sha256` / `block_sha256`；`pg_schema.sql_file_matches_pg_schema_sql_bytes` 逐字节比对（`uvpp_tests` 新增 `UVPP_SOURCE_DIR` 编译宏） |
+
+**测试**（13 条新增 + 1 条从 `test_pg_tx.cc` 抽出的公共 DSN 解析器；全部跑在 `tests/unit/store/fake_pg_server.h` 上、不连库；`PgPoolPort` / 契约测试放 `tests/unit/pcdn/` 以符合层规则 `pcdn → store`）：
+
+| 用例 | 覆盖 |
+| --- | --- |
+| `pg_client.create_validates_and_executes_with_metrics` | `loop==nullptr` / 池参数非法（`max_total=0`）`UV_EINVAL`；sink 继承进 `options().pool.sink`；`SELECT 1` 得 `1`；计数 `pg.conn.created=1`、`pg.conn.failed=0`、hist `pg.conn.connect_us` / `pg.query.latency_us`、`pg.query.total=1`、`pg.query.rows=1`、`pg.query.affected=0`、gauge `pg.pool.idle=1/total=1`；第二次复用同一条连接（`connections()==1`、validate 发 `SELECT 1`）；`Close()` 后 `idle/total==0`、`pg.conn.closed=1` |
+| `pg_client.server_side_timeout_option_is_appended_once` | `conn.options="-c work_mem=4MB"` + `command_timeout=2500ms` → `"-c work_mem=4MB -c statement_timeout=2500"`；已有 `statement_timeout=5000` 保持不动；默认关闭不追加 |
+| `pg_client.sql_error_emits_sqlstate_class_and_keeps_connection` | `42P01` → `UV_ENOENT`；`pg.query.errors` 标签 `sqlstate_class=42` 为 1、`pg.query.rows` 只计成功那次；连接回池复用（`connections()==1`） |
+| `pg_client.cooldown_gauge_and_failed_acquire_metrics` | `SetStartupError("53300", ...)`：首次失败 `pg.conn.failed=1`、`hist connect_us=1`、gauge `pg.pool.cooldown=1`、`pg.query.errors` 标签 `sqlstate_class=local`；冷却期 `UV_EAGAIN` 且不发起建连（`connections()==0`）、`pg.query.total/errors` 照常计；清错误 + 1.1 s 后成功 `pg.conn.created=1`、cooldown 回到 0 |
+| `pg_client.process_counter_deltas_are_reported` | 在 `Client::Acquire()` 上跑事务 `Begin+Commit` → 下一次 `Execute` 上报 `pg.tx.begin=1` / `pg.tx.commit=1` / `pg.tx.rollback=0`；该次结果上故意越界读一次 → 再下一次 `Execute` 上报 `pg.result.oob_access=1`，事务计数不再重复 |
+| `pg_pool_port.maps_rows_nulls_and_command_results` | `SELECT 1,'abc',NULL` → `rows=[["1","abc",nullopt]]`、`affected_rows=0`；`INSERT` → `rows` 空、`affected_rows=1`；`DELETE 0` → `affected_rows=0`；参数 `string_view{}` → SQL NULL（回读 `nullopt`）；全程 `connections()==1`、`idle==1/total==1` |
+| `pg_pool_port.sql_error_maps_and_connection_returns_to_pool` | `42P01 → UV_ENOENT`、连接健康回池（`idle==1/total==1`）、下一条语句复用同一条连接 |
+| `pg_pool_port.query_make_rejects_bad_placeholders_before_acquire` | `SELECT $2::int` 无参 → `UV_EINVAL`，`connections()==0`、`idle==0/total==0` |
+| `pg_pool_port.transport_timeout_discards_connection_and_next_query_rebuilds` | `Silent()` + `command_timeout=150ms` → `UV_ETIMEDOUT`；连接被丢弃（`idle==0` **且 `total==0`**，锁定 PG5 名额泄漏修复）；下一条 `SELECT 1` 重建成功（`connections()==2`、`idle==1`） |
+| `pg_catalog_contract.fake_pg_command_port_runs_full_contract` | 有状态 `InMemoryPgPort`（按 catalog 的固定 SQL 子集模拟 15 类语句）+ `PgCatalog` 跑 `RunCatalogContract`：资源接入（created `t`/`f`、URL 刷新、改长度 `UV_EINVAL`）、`FindResource` 命中/未知 `nullopt`、`UpdateResourceStatus` 生效/未知 `UV_ENOENT`、`ListResources` 按 digest 升序分页、block 权威（未确认 `confirmed_at` 为缺省或 0、确认时间戳回读 `1700000123`、已确认改 hash `UV_EEXIST`、同 hash 幂等、`ListBlockAuthority` 按 block_id 分页、未知 `nullopt`）、部署任务 upsert / 回读 / 状态更新 / 未知 `UV_ENOENT` / 未知 `nullopt`、投票 `(task_id,node_id)` 唯一（重复 `inserted=false` 且不覆盖原 hash、`ListVotes` 按序）、副本 upsert（全字段 → 清空可选字段并保留 `load=0`）、按 node_id 升序、`DeleteReplica` 生效 / 未知 `UV_ENOENT`、未知 block 空列表 |
+| `pg_catalog_contract.real_database_pg_pool_port_runs_same_contract` | `PGTEST_DSN` 门控：`ParseDsnForTest` + `Client`（`max_total=2`、`validate_on_acquire=false`）+ `PgPoolPort` + `PgCatalog` 跑**同一套** `RunCatalogContract`；建表用 `ApplySchema` 把 `PgSchemaSql()` 按 `;` 拆成单条逐条执行（扩展协议不支持多语句）；每次运行用唯一 tag（URL / task_id 带 tag）隔离。本机未设 DSN → 打印 SKIP |
+| `pg_schema.sql_file_matches_pg_schema_sql_bytes` | `docs/sql/0001_pcdn_catalog.sql` 与 `PgSchemaSql()` 大小相等且逐字节相等 |
+| `pg_bench.real_database_single_connection_select_and_inserts` | `PGTEST_DSN` 门控的 19.5 压测入口：`CREATE TEMP TABLE uvpp_bench` → 单连接 1000 次 `SELECT 1` 计时 → 事务内 500 次参数化 `INSERT`（`$1::int`）计时后 `ROLLBACK`，打印耗时（不做与 pgbench 的比值断言；本机 SKIP） |
+
+`tests/unit/store/pg_test_dsn.h`：把 `ParseDsnForTest` 从 `test_pg_tx.cc` 抽出（`namespace uvpp_test`，支持 libpq URL 与 key=value），`test_pg_tx.cc` 改为 include + `using`。
+
+**实测**（本机 Linux x86_64 / g++ 11.4 / libpq 14.25，无 postgres 服务端）：ON 构型 **1269 项 0 失败**（1256 + 13 新增，其中 2 条 `PGTEST_DSN` SKIP）；默认 OFF 构型 **1105 项 0 失败**；`pg_` 过滤 **86 条 0 失败**（2 SKIP）；ASan + UBSan 独立小二进制（`test_pg_{error,result,param,connection,tx,pool,client}.cc` + `test_pg_port.cc` + `test_pg_catalog_contract.cc`，链接加 `-lcrypto -lssl -lz`）**80 项 0 失败、无 ASan/UBSan 报告**（`ASAN_OPTIONS=detect_leaks=0`；`detect_leaks=1` 下 LSan 仍只报既有 `FramePool` 线程本地帧缓存块，非本批新增；ASan 抓到过契约测试里临时 `[&]` lambda 协程的 stack-use-after-scope，已改为具名协程函数）；`check_layers.py` OK（0 new violations / 42 grandfathered）；`check_include_guards.py` **213 头全 `#pragma once`**；OFF 产物 `nm build/libuvpp.a` 无 `uvpp::store::postgres` / `PQconnect*`，`build.ninja` 无 `-lpq`。
+
+**未完成 / 待环境（显式列出）**：
+
+- `PGTEST_DSN` 门控的真库契约与 19.5 bench 已写成用例但本机无 postgres 服务端 → **未实跑**；§19.4 真库集成 1–6、11、13、14 仍**待环境**（与 PG4/PG5 同列）。
+- 19.5 性能达标判定（10k `SELECT 1` 同 pgbench 30% 内、批量插入 vs 多值 `INSERT`）：本机无服务端，**未测**，仅提供门控入口。
+- `pg.cancel.timeout` 计数分支仍无慢速取消目标（同 PG4/PG5），**未实测递增**。
+- `pg.decode.raw_fallback` 只报无标签总数，`oid` 维度未做（进程级计数无该维度）。
+- `PgPoolPort` 多结果集 `UV_EPROTO` 分支：假服务端的扩展协议每条 Parse 只回一个结果集，本地造不出，仅代码路径审阅。
+- `MetricSink` 的进程级计数增量是进程全局的：同进程多 client 共用一个 sink 会重复计入（单 client 单 sink 精确）。
+- P-CDN 侧沿用 `PgCatalog` 的事务型语义仍不在范围（§6 不做清单）。
 
 ---
 

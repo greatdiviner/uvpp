@@ -12,6 +12,7 @@
 
 #include <uvpp/core/error.h>
 #include <uvpp/core/go.h>
+#include <uvpp/observability/metric_sink.h>
 #include <uvpp/core/timer.h>
 #include <uvpp/store/postgres/pg_timeout.h>
 
@@ -30,6 +31,21 @@ std::atomic<std::uint64_t> g_tx_retries{0};
 void NoteTxBegin() noexcept { g_tx_begin.fetch_add(1, std::memory_order_relaxed); }
 void NoteTxCommit() noexcept { g_tx_commit.fetch_add(1, std::memory_order_relaxed); }
 void NoteTxRollback() noexcept { g_tx_rollback.fetch_add(1, std::memory_order_relaxed); }
+
+void EmitCounter(const std::shared_ptr<metrics::MetricSink>& sink, std::string_view name,
+                 double value = 1.0) {
+  if (sink) sink->OnCounter(name, value, {}, {});
+}
+
+void EmitGauge(const std::shared_ptr<metrics::MetricSink>& sink, std::string_view name,
+               double value) {
+  if (sink) sink->OnGauge(name, value, {}, {});
+}
+
+void EmitHistogram(const std::shared_ptr<metrics::MetricSink>& sink, std::string_view name,
+                   double value, std::string_view unit) {
+  if (sink) sink->OnHistogram(name, value, {}, unit);
+}
 
 }  // namespace
 
@@ -133,13 +149,13 @@ Task<int> Lease::ResetAndReturn(std::shared_ptr<Connection> conn, std::shared_pt
       code = rolled.error();
     }
   }
-  // 第 2/3 步：健康的连接交还池，否则 Poison + Close 销毁（不归池）。
-  if (conn->healthy()) {
-    if (pool) {
-      pool->Return(std::move(conn));
-    } else {
-      conn->Close();
-    }
+  // 第 2/3 步：有池就一律交还 `Pool::Return`——它按健康 / 关闭态 / `max_idle` 决定
+  // 入空闲队列还是 Close + `--total` + 唤醒等待者。不健康的连接也必须走这里，
+  // 否则池的 `total` 名额永久泄漏（超时作废过一条连接后，池会以为满了而不再建连）。
+  if (pool) {
+    pool->Return(std::move(conn));
+  } else if (conn->healthy()) {
+    conn->Close();
   } else {
     conn->Poison();
     conn->Close();
@@ -290,6 +306,8 @@ struct Pool::Impl {
   bool closed = false;
   /// `53300` 冷却截止时间（`steady_clock`）；此前 `Acquire` 直接 `UV_EAGAIN`。
   std::chrono::steady_clock::time_point cooldown_until{};
+  /// `pg.pool.cooldown` gauge 的当前上报状态（只在 0↔1 跳变时上报）。
+  bool cooldown_active = false;
 };
 
 Pool::Pool(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -327,6 +345,7 @@ void Pool::Return(std::shared_ptr<Connection> conn) noexcept {
                         impl.idle.size() < impl.options.max_idle;
   if (!can_keep) {
     conn->Close();
+    EmitCounter(impl.options.sink, "pg.conn.closed");
     if (impl.total > 0) --impl.total;
     WakeOne();
     return;
@@ -339,23 +358,34 @@ Task<Result<Lease>> Pool::Acquire(CancelToken token) {
   // 池对象在等待期间必须活着：Acquire 的协程帧持有一份 shared_ptr。
   std::shared_ptr<Pool> self = shared_from_this();
   auto& impl = *impl_;
-  if (impl.closed) co_return Error(UV_EBUSY);
-  if (std::chrono::steady_clock::now() < impl.cooldown_until) co_return Error(UV_EAGAIN);
+  const std::shared_ptr<metrics::MetricSink> sink = impl.options.sink;
+  // `pg.pool.acquire_timeouts` 只在 Acquire 以 `UV_ETIMEDOUT` 失败时计一次。
+  auto fail = [&sink](int error) -> Result<Lease> {
+    if (error == UV_ETIMEDOUT) EmitCounter(sink, "pg.pool.acquire_timeouts");
+    return Error(error);
+  };
+  if (impl.closed) co_return fail(UV_EBUSY);
+  const auto now_entry = std::chrono::steady_clock::now();
+  if (impl.cooldown_active && now_entry >= impl.cooldown_until) {
+    impl.cooldown_active = false;
+    EmitGauge(sink, "pg.pool.cooldown", 0);
+  }
+  if (now_entry < impl.cooldown_until) co_return fail(UV_EAGAIN);
 
   auto armed = Timeout::Arm(impl.loop, token, impl.options.acquire_timeout);
-  if (!armed) co_return Error(armed.error());
+  if (!armed) co_return fail(armed.error());
   Timeout timeout = std::move(*armed);
 
   bool validation_retried = false;
   for (;;) {
     if (impl.closed) {
       timeout.Disarm();
-      co_return Error(UV_EBUSY);
+      co_return fail(UV_EBUSY);
     }
     if (timeout.token().cancelled()) {
       const int error = MapDeadlineError(timeout, UV_ECANCELED);
       timeout.Disarm();
-      co_return Error(error);
+      co_return fail(error);
     }
 
     // 1) 复用空闲连接：先淘汰不健康 / 空闲超时的，再按需 SELECT 1 校验。
@@ -369,6 +399,7 @@ Task<Result<Lease>> Pool::Acquire(CancelToken token) {
                           now - entry.since >= impl.options.idle_timeout);
       if (stale) {
         entry.conn->Close();
+        EmitCounter(sink, "pg.conn.closed");
         if (impl.total > 0) --impl.total;
         WakeOne();
         continue;
@@ -379,16 +410,17 @@ Task<Result<Lease>> Pool::Acquire(CancelToken token) {
           const int failure = MapDeadlineError(timeout, probe.error());
           if (entry.conn->healthy()) entry.conn->Poison();
           entry.conn->Close();
+          EmitCounter(sink, "pg.conn.closed");
           if (impl.total > 0) --impl.total;
           WakeOne();
           // 预算用完（或调用方取消）就不再重取，直接返回原因码。
           if (timeout.token().cancelled() || failure == UV_ETIMEDOUT) {
             timeout.Disarm();
-            co_return Error(failure);
+            co_return fail(failure);
           }
           if (validation_retried) {
             timeout.Disarm();
-            co_return Error(failure);
+            co_return fail(failure);
           }
           validation_retried = true;
           retake = true;
@@ -405,24 +437,44 @@ Task<Result<Lease>> Pool::Acquire(CancelToken token) {
       ++impl.total;
       ConnectionOptions conn_options = impl.conn;
       std::string error_text;
-      auto connected =
-          co_await Connection::Create(impl.loop, std::move(conn_options), timeout.token(), &error_text);
+      bool session_init_failed = false;
+      const auto connect_started = std::chrono::steady_clock::now();
+      auto connected = co_await Connection::Create(impl.loop, std::move(conn_options),
+                                                   timeout.token(), &error_text,
+                                                   &session_init_failed);
+      const double connect_us =
+          std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() -
+                                                    connect_started)
+              .count();
+      EmitHistogram(sink, "pg.conn.connect_us", connect_us, "us");
       if (!connected) {
         if (impl.total > 0) --impl.total;
         WakeOne();
+        EmitCounter(sink, "pg.conn.failed");
+        if (session_init_failed) EmitCounter(sink, "pg.session.init_failed");
         const int error = MapDeadlineError(timeout, connected.error());
         // 53300：连接数满，置 1 s 冷却，冷却期内的 Acquire 直接 UV_EAGAIN。
         if (IsTooManyConnections(error_text)) {
           impl.cooldown_until = std::chrono::steady_clock::now() + kTooManyConnectionsCooldown;
+          if (!impl.cooldown_active) {
+            impl.cooldown_active = true;
+            EmitGauge(sink, "pg.pool.cooldown", 1);
+          }
         }
         timeout.Disarm();
-        co_return Error(error);
+        co_return fail(error);
+      }
+      EmitCounter(sink, "pg.conn.created");
+      if (impl.cooldown_active) {
+        impl.cooldown_active = false;
+        EmitGauge(sink, "pg.pool.cooldown", 0);
       }
       timeout.Disarm();
       co_return Result<Lease>(Lease(std::move(connected.value()), std::move(self)));
     }
 
     // 3) 达到 max_total：进 FIFO 等待队列。
+    EmitCounter(sink, "pg.pool.acquire_waits");
     auto waiter = std::make_shared<Impl::Waiter>();
     impl.waiters.push_back(waiter);
     auto waited = co_await waiter->event.Wait(timeout.token());
@@ -437,7 +489,7 @@ Task<Result<Lease>> Pool::Acquire(CancelToken token) {
       }
       const int error = MapDeadlineError(timeout, waited.error());
       timeout.Disarm();
-      co_return Error(error);
+      co_return fail(error);
     }
   }
 }
@@ -453,6 +505,7 @@ void Pool::Clear() noexcept {
   for (auto& entry : impl.idle) entry.conn->Close();
   impl.idle.clear();
   impl.total = impl.total > dropped ? impl.total - dropped : 0;
+  if (dropped > 0) EmitCounter(impl.options.sink, "pg.conn.closed", static_cast<double>(dropped));
 }
 
 void Pool::Close() noexcept {
@@ -463,6 +516,11 @@ void Pool::Close() noexcept {
   for (auto& entry : impl.idle) entry.conn->Close();
   impl.idle.clear();
   impl.total = impl.total > dropped ? impl.total - dropped : 0;
+  if (dropped > 0) EmitCounter(impl.options.sink, "pg.conn.closed", static_cast<double>(dropped));
+  if (impl.cooldown_active) {
+    impl.cooldown_active = false;
+    EmitGauge(impl.options.sink, "pg.pool.cooldown", 0);
+  }
   while (!impl.waiters.empty()) {
     std::shared_ptr<Impl::Waiter> waiter = impl.waiters.front();
     impl.waiters.pop_front();

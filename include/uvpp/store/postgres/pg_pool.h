@@ -31,6 +31,7 @@
 #include <uvpp/core/loop.h>
 #include <uvpp/core/result.h>
 #include <uvpp/core/task.h>
+#include <uvpp/observability/metric_sink.h>
 #include <uvpp/store/postgres/pg_connection.h>
 #include <uvpp/store/postgres/pg_param.h>
 #include <uvpp/store/postgres/pg_result.h>
@@ -45,6 +46,11 @@ struct PoolOptions {
   std::chrono::milliseconds acquire_timeout{3000};
   std::chrono::milliseconds idle_timeout{60000};
   bool validate_on_acquire = true;  ///< 取到空闲连接先 `SELECT 1`
+  /// 非空时由池上报 `pg.conn.created` / `pg.conn.closed` / `pg.conn.failed`、
+  /// `pg.conn.connect_us`、`pg.session.init_failed`、`pg.pool.acquire_waits` /
+  /// `pg.pool.acquire_timeouts`、`pg.pool.cooldown`（gauge 0/1）；为空时热路径无额外开销。
+  /// `pg.pool.idle` / `pg.pool.total`、`pg.query.*`、`pg.tx.*` 等由 `Client` 上报。
+  std::shared_ptr<metrics::MetricSink> sink;
 };
 
 enum class IsolationLevel { kReadCommitted, kRepeatableRead, kSerializable };
@@ -167,6 +173,9 @@ class UVPP_API Transaction {
 /// * `idle_timeout` 是**惰性**淘汰：空闲表项在下一次 `Acquire` 弹出时判断过期并关闭
 ///   （与 `store::redis::Pool` 同形），不额外挂表；`idle()` 因此在过期后、下次 `Acquire`
 ///   前仍计入已过期的连接。
+/// * 指标（`PoolOptions::sink` 非空时）：`pg.conn.created` / `pg.conn.closed` /
+///   `pg.conn.failed`、`pg.conn.connect_us`（histogram，us）、`pg.session.init_failed`、
+///   `pg.pool.acquire_waits`、`pg.pool.acquire_timeouts`、`pg.pool.cooldown`（gauge 1/0）。
 class UVPP_API Pool final : public std::enable_shared_from_this<Pool> {
  public:
   static Result<std::shared_ptr<Pool>> Create(Loop* loop, ConnectionOptions conn,
