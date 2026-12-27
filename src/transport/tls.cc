@@ -10,6 +10,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <string>
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include <openssl/bio.h>
+#include <openssl/buffer.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -27,6 +29,7 @@
 #include <openssl/x509v3.h>
 
 #include "uvpp/core/buffer.h"
+#include "uvpp/core/phases.h"
 
 namespace uvpp {
 
@@ -531,6 +534,13 @@ struct TlsStream::Impl {
   /// Reused ciphertext buffer for `PumpCiphertext`: the inner stream appends
   /// straight into it (see `Stream::ReadInto`), then one `BIO_write` takes it.
   std::string cipher_buf;
+  /// Deferred flush ("cork"). A pipelined peer sends 8 messages in one segment;
+  /// encrypting and writing each reply straight away costs 8 `write()` calls for
+  /// 8 records that could leave in one. The flush is therefore postponed to the
+  /// first point where it is actually needed: just before the read path blocks
+  /// on the socket, at the end of the event-loop iteration, and on Close.
+  std::shared_ptr<Check> flush_check;
+  bool flush_armed = false;
 };
 
 TlsStream::TlsStream(std::shared_ptr<Stream> inner, std::shared_ptr<TlsContext> context,
@@ -606,6 +616,12 @@ TlsStream::TlsStream(std::shared_ptr<Stream> inner, std::shared_ptr<TlsContext> 
 }
 
 TlsStream::~TlsStream() {
+  // The deferred-flush hook captures `this`; it must be inert before the members
+  // below go away.
+  if (impl_ != nullptr && impl_->flush_check != nullptr) {
+    impl_->flush_check->Stop();
+    impl_->flush_check.reset();
+  }
   if (impl_ != nullptr && impl_->ssl != nullptr) SSL_free(impl_->ssl);  // frees both BIOs
 }
 
@@ -678,6 +694,54 @@ Task<Result<void>> TlsStream::PumpCiphertext(CancelToken token) {
     co_return Error(UV_ENOMEM);
   }
   co_return Result<void>{};
+}
+
+bool TlsStream::FlushPendingNow() {
+  if (impl_ == nullptr || impl_->wbio == nullptr) return true;
+  for (;;) {
+    const long available = BIO_get_mem_data(impl_->wbio, nullptr);
+    if (available <= 0) return true;
+    char* raw = nullptr;
+    if (BIO_get_mem_data(impl_->wbio, &raw) <= 0 || raw == nullptr) return true;
+    const int tried = inner_->TryWrite(std::string_view(raw, static_cast<std::size_t>(available)));
+    if (tried == available) {
+      (void)BIO_reset(impl_->wbio);
+      continue;
+    }
+    if (tried < 0 && tried != UV_EAGAIN && tried != UV_ENOSYS) return false;
+    if (tried <= 0) return false;  // socket full: retry on the next loop turn
+    // Consume exactly what left, in place: no copy of the unsent tail.
+    BUF_MEM* mem = nullptr;
+    if (BIO_get_mem_ptr(impl_->wbio, &mem) != 1 || mem == nullptr) return false;
+    const std::size_t sent = static_cast<std::size_t>(tried);
+    if (sent >= mem->length) {
+      (void)BIO_reset(impl_->wbio);
+      continue;
+    }
+    const std::size_t left = mem->length - sent;
+    std::memmove(mem->data, mem->data + sent, left);
+    mem->length = left;
+  }
+}
+
+void TlsStream::ScheduleFlush() {
+  if (impl_ == nullptr || impl_->flush_armed) return;
+  auto arm = [this] { OnFlushCheck(); };
+  if (impl_->flush_check == nullptr) {
+    int error = 0;
+    impl_->flush_check = Check::Create(loop(), arm, &error);
+    if (impl_->flush_check == nullptr) return;
+  }
+  impl_->flush_armed = true;
+  (void)impl_->flush_check->Start(arm);
+}
+
+void TlsStream::OnFlushCheck() {
+  if (impl_ == nullptr) return;
+  impl_->flush_armed = false;
+  if (impl_->flush_check != nullptr) impl_->flush_check->Stop();
+  // If the socket was full the hook re-arms itself; the next loop turn retries.
+  if (!FlushPendingNow()) ScheduleFlush();
 }
 
 Task<Result<void>> TlsStream::Handshake(CancelToken token) {
@@ -758,8 +822,10 @@ Task<Result<std::string>> TlsStream::ReadChunk(CancelToken token) {
     if (n > 0) {
       // Key update / session ticket traffic can be pending after a read; it must
       // not sit in the BIO until the next write.
-      auto flushed = co_await FlushPending(token);
-      if (!flushed) co_return Error(flushed.error());
+      // Post-read traffic (key update, session tickets) must not sit in the BIO
+      // until the next write, but it does not need a synchronous write either:
+      // arming the hook lets it leave with the next batch.
+      if (BIO_ctrl_pending(impl_->wbio) > 0) ScheduleFlush();
       co_return std::string(plain.data(), static_cast<std::size_t>(n));
     }
     const int ssl_error = SSL_get_error(impl_->ssl, n);
@@ -803,8 +869,7 @@ Task<Result<std::size_t>> TlsStream::ReadInto(std::string& dst, CancelToken toke
         if (more <= 0) break;  // WANT_READ/WANT_WRITE: the next call resumes.
         dst.append(plain.data(), static_cast<std::size_t>(more));
       }
-      auto flushed = co_await FlushPending(token);
-      if (!flushed) co_return Error(flushed.error());
+      if (BIO_ctrl_pending(impl_->wbio) > 0) ScheduleFlush();
       co_return dst.size() - before;
     }
     const int ssl_error = SSL_get_error(impl_->ssl, n);
@@ -837,8 +902,17 @@ Task<Result<std::size_t>> TlsStream::WriteSome(const char* data, std::size_t siz
     const int n = SSL_write(impl_->ssl, data + offset, chunk);
     if (n > 0) {
       offset += static_cast<std::size_t>(n);
-      auto flushed = co_await FlushPending(token);
-      if (!flushed) co_return Error(flushed.error());
+      // Cork: with pipelining the peer sends N messages in one segment and each
+      // reply is encrypted into its own record. Flushing per record costs one
+      // write() and possibly one loop turn per message; holding them until the
+      // read path blocks, the loop turn ends, or the buffer crosses the eager
+      // threshold turns N writes into one.
+      if (BIO_ctrl_pending(impl_->wbio) >= static_cast<long>(kEagerFlushBytes)) {
+        auto flushed = co_await FlushPending(token);
+        if (!flushed) co_return Error(flushed.error());
+      } else {
+        ScheduleFlush();
+      }
       continue;
     }
     const int ssl_error = SSL_get_error(impl_->ssl, n);
@@ -912,9 +986,22 @@ Endpoint TlsStream::local_endpoint() const { return inner_->local_endpoint(); }
 
 Endpoint TlsStream::peer_endpoint() const { return inner_->peer_endpoint(); }
 
-std::size_t TlsStream::WriteQueueSize() const noexcept { return inner_->WriteQueueSize(); }
+std::size_t TlsStream::WriteQueueSize() const noexcept {
+  // Corked records count as queued: a watermark check that ignored them would
+  // report an empty queue while up to kEagerFlushBytes are still held back.
+  std::size_t held = 0;
+  if (impl_ != nullptr && impl_->wbio != nullptr) {
+    const long pending = BIO_ctrl_pending(impl_->wbio);
+    if (pending > 0) held = static_cast<std::size_t>(pending);
+  }
+  return inner_->WriteQueueSize() + held;
+}
 
 Task<Result<void>> TlsStream::Drain(std::size_t low, CancelToken token) {
+  // Records held back by the deferred flush are not in the inner queue yet, so
+  // draining the inner stream alone would return while replies are still corked.
+  auto flushed = co_await FlushPending(token);
+  if (!flushed) co_return Error(flushed.error());
   auto awaited = co_await inner_->Drain(low, token);
   co_return awaited;
 }
@@ -953,7 +1040,12 @@ Task<Result<void>> TlsStream::WaitClosed(CancelToken token) {
   co_return awaited;
 }
 
-void TlsStream::Close() noexcept { inner_->Close(); }
+void TlsStream::Close() noexcept {
+  // Anything still corked has to leave now: Close cannot suspend, so this is a
+  // best-effort TryWrite of whatever the write BIO holds.
+  (void)FlushPendingNow();
+  inner_->Close();
+}
 
 }  // namespace uvpp
 

@@ -1,3 +1,37 @@
+## 5.13.4
+
+### TLS 延迟 flush（cork）：WSS 明文 62–73% → 77–81%，WSS+deflate 165% → 229%
+
+pipeline 场景下客户端一个 TCP 段发 8 条消息，服务端加密后每条记录立刻 `TryWrite`，等于 **8 条消息 8 次 `write()` 系统调用**。而明文路径本来就能让内核合并。这一版的 flush 不再是"写完立刻发"，而是推迟到真正需要的三个点：
+
+1. **读路径要在 socket 上阻塞之前**——`ReadInto`/`ReadChunk` 的 `WANT_READ` 分支原本就有 `FlushPending`，现在它是攒批的出口：8 条 echo 的密文在这里一次发出。
+2. **本轮事件循环结束**——新增 `Check` 钩子（`uv_check_t`）。写完之后如果应用不再读（比如写后 `co_await` 一个定时器），数据不会卡在 BIO 里等下一次写。
+3. **`Close()` / `Shutdown()` / `Drain()`**——`Close` 走同步尽力版 `FlushPendingNow()`（不能挂起），`Shutdown` 和 `Drain` 走完整的异步 flush。
+
+`kEagerFlushBytes = 64 KiB`：pending 超过这个值立即 flush，延迟攒批不会变成无界缓冲。`WriteQueueSize()` 现在把 cork 在 BIO 里的字节算进去，否则水位检查会报告空队列。
+
+**修了一个语义缺口**：`Drain(low)` 原本只排空 inner 队列，cork 的记录还没进去，会在仍有数据未发时返回。现在先 `FlushPending` 再 drain。
+
+同窗口交替先手实测（16 连接、4 KiB、pipeline 8）：
+
+| 场景 | 改动前 | 改动后 | 竞品 | 比值 |
+| --- | --- | --- | --- | --- |
+| WSS 明文 | 62–73%（68–86k） | **77% / 81%**（86.7k / 87.3k 中位） | 115.3k / 107.6k | 从 62–73% 提升 |
+| WSS + deflate | 165% | **229% / 219%** | 41.1k | 从 165% 提升 |
+
+服务端成本（`getrusage`，16 连接 4 KiB）：
+
+| | user | sys | 合计/消息 |
+| --- | --- | --- | --- |
+| 改动前 | 5.87 µs | 7.87 µs | 13.74 µs |
+| 改动后 | 6.07 µs | **4.78 µs** | **10.85 µs** |
+
+`/proc/<pid>/io` 印证了来源：**write 从 1.000 次/消息降到 0.150 次/消息**（8 条合 1 次），read 保持 0.150。sys 降的 3.09 µs 就是省掉的 write 与事件循环往返。
+
+**正确性验证**：HTTPS keepalive 连续 40 次请求全部 200 且 body md5 一致；1 MiB 响应 ×5 与 4 MiB 响应无截断；HTTPS 对 nginx 无回归（max 126% / 中位 113%）。
+
+**剩余差距**：WSS 明文 81% 对 100%，服务端 10.85 µs 对 uWebSockets 约 8.7 µs。差的约 2 µs 是架构层——libuv 读缓冲 → `cipher_buf` → mem BIO → OpenSSL 记录缓冲，比 `SSL_set_fd` 直连多两次 4 KiB 拷贝。libuv 不允许同一 fd 同时挂在 `uv_tcp_t` 与 `uv_poll_t` 上，要绕过就得 `dup` fd 并重写 `TcpStream` 的关闭/EOF 语义，属于下一轮。
+
 ## 5.13.3
 
 ### 零拷贝读接口 `Stream::ReadInto`；TLS 读写缓冲复用与 BIO 直写；zlib-ng 可选构建；测量方法学修正

@@ -191,6 +191,16 @@ class UVPP_API TlsStream final : public Stream {
 
   /// Writes every pending TLS record to the inner stream.
   Task<Result<void>> FlushPending(CancelToken token);
+  /// Best-effort synchronous flush: hands whatever the write BIO holds to
+  /// `TryWrite` and returns true only when the BIO is empty afterwards. Used from
+  /// places that cannot suspend (the deferred-flush hook and `Close`).
+  bool FlushPendingNow();
+  /// Arms the end-of-iteration flush hook. Idempotent within one loop turn.
+  void ScheduleFlush();
+  void OnFlushCheck();
+  /// Flush eagerly once the pending ciphertext grows past this, so deferring can
+  /// never turn into unbounded buffering.
+  static constexpr std::size_t kEagerFlushBytes = 64 * 1024;
   /// Reads ciphertext from the inner stream into the read BIO.
   Task<Result<void>> PumpCiphertext(CancelToken token);
   /// The shared write loop: partial writes, WANT_READ (renegotiation), WANT_WRITE.
