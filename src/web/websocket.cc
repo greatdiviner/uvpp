@@ -834,6 +834,11 @@ struct Connection::Impl {
     }
 
     const std::string_view parts[2] = {header, mask ? std::string_view(masked) : payload};
+    // One synchronous append when the transport has a batch buffer: the whole
+    // frame then costs zero coroutine frames. Falls through to the suspending
+    // path for a large payload, a full batch, or a transport without one.
+    const int appended = stream->TryAppendParts(std::span<const std::string_view>(parts, 2));
+    if (appended >= 0) co_return Result<void>();
     auto written = co_await stream->WriteV(std::span<const std::string_view>(parts, 2), token);
     if (!written) co_return Error(written.error());
     co_return Result<void>();
@@ -1119,8 +1124,10 @@ Task<Result<void>> Connection::WriteMessage(Opcode opcode, std::string_view payl
     }
   }
 
-  auto locked = co_await impl_->write_mutex.Lock(token);
-  if (!locked) co_return Error(locked.error());
+  if (!impl_->write_mutex.TryLock()) {
+    auto locked = co_await impl_->write_mutex.Lock(token);
+    if (!locked) co_return Error(locked.error());
+  }
   const std::size_t fragment = impl_->options.send_fragment_bytes;
   if (fragment == 0 || outgoing.size() <= fragment) {
     auto written = co_await impl_->WriteFrame(opcode, outgoing, token, compressed);
@@ -1149,8 +1156,10 @@ Task<Result<void>> Connection::WriteMessage(Opcode opcode, std::string_view payl
 
 Task<Result<void>> Connection::Ping(std::string_view payload, CancelToken token) {
   if (payload.size() > 125) co_return Error(UV_EINVAL);
-  auto locked = co_await impl_->write_mutex.Lock(token);
-  if (!locked) co_return Error(locked.error());
+  if (!impl_->write_mutex.TryLock()) {
+    auto locked = co_await impl_->write_mutex.Lock(token);
+    if (!locked) co_return Error(locked.error());
+  }
   auto written = co_await impl_->WriteFrame(Opcode::kPing, payload, token);
   impl_->write_mutex.Unlock();
   co_return written;
@@ -1158,8 +1167,10 @@ Task<Result<void>> Connection::Ping(std::string_view payload, CancelToken token)
 
 Task<Result<void>> Connection::Pong(std::string_view payload, CancelToken token) {
   if (payload.size() > 125) co_return Error(UV_EINVAL);
-  auto locked = co_await impl_->write_mutex.Lock(token);
-  if (!locked) co_return Error(locked.error());
+  if (!impl_->write_mutex.TryLock()) {
+    auto locked = co_await impl_->write_mutex.Lock(token);
+    if (!locked) co_return Error(locked.error());
+  }
   auto written = co_await impl_->WriteFrame(Opcode::kPong, payload, token);
   impl_->write_mutex.Unlock();
   co_return written;
@@ -1170,8 +1181,10 @@ Task<Result<void>> Connection::WriteClose(std::uint16_t code, std::string_view r
   if (impl_->close_sent) co_return Result<void>();
   if (code != 0 && !ValidCloseCode(code)) co_return Error(UV_EINVAL);
   if (reason.size() > 123) co_return Error(UV_EINVAL);
-  auto locked = co_await impl_->write_mutex.Lock(token);
-  if (!locked) co_return Error(locked.error());
+  if (!impl_->write_mutex.TryLock()) {
+    auto locked = co_await impl_->write_mutex.Lock(token);
+    if (!locked) co_return Error(locked.error());
+  }
   impl_->close_sent = true;
   impl_->closed = true;
   std::string payload;

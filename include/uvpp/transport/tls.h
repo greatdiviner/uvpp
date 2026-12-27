@@ -184,6 +184,7 @@ class UVPP_API TlsStream final : public Stream {
   Task<Result<std::size_t>> ReadInto(std::string& dst, CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
                                    CancelToken token = {}) override;
+  int TryAppendParts(std::span<const std::string_view> parts) override;
   Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,
                                         std::string_view slice = {},
                                         CancelToken token = {}) override;

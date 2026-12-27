@@ -159,6 +159,19 @@ class UVPP_API Stream {
     return UV_ENOSYS;
   }
 
+  /// Synchronous best-effort append of small framing parts into the transport's
+  /// batch buffer: no request object, no pooled buffer, and no coroutine frame.
+  /// Returns the bytes accepted, or a negative libuv code.
+  ///
+  /// `UV_ENOSYS` means this transport has no batch; `UV_EAGAIN` means the batch
+  /// is (or would grow past) its ceiling and the caller must use `WriteV()`,
+  /// which does suspend and handles backpressure. A WebSocket frame is two tiny
+  /// parts, so the whole frame path avoids three coroutine frames this way.
+  virtual int TryAppendParts(std::span<const std::string_view> parts) {
+    (void)parts;
+    return UV_ENOSYS;
+  }
+
   virtual Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,
                                                 std::string_view slice = {},
                                                 CancelToken token = {}) = 0;
@@ -337,6 +350,7 @@ class UVPP_API TcpStream final : public Stream {
 
   /// Straight to `uv_try_write`: no request object, no copy, no event-loop trip.
   int TryWrite(std::string_view data) override;
+  int TryAppendParts(std::span<const std::string_view> parts) override;
 
   Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,
                                         std::string_view slice = {},

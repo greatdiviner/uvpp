@@ -1120,6 +1120,31 @@ Task<Result<std::size_t>> TlsStream::WriteV(std::span<const std::string_view> pa
   co_return awaited;
 }
 
+int TlsStream::TryAppendParts(std::span<const std::string_view> parts) {
+  if (impl_ == nullptr || impl_->ssl == nullptr) return UV_EINVAL;
+  if (!handshake_done_) return UV_EPROTO;
+  std::size_t total = 0;
+  for (const std::string_view part : parts) total += part.size();
+  if (total == 0) return 0;
+  const auto held = static_cast<std::size_t>(BIO_ctrl_pending(impl_->wbio));
+  if (held + total >= kEagerFlushBytes) return UV_EAGAIN;
+
+  // Two segments must still become one TLS record: two SSL_write calls would add
+  // a record header and tag each (+29 bytes) and cost a second encrypt. The merge
+  // buffer is the same one WriteV uses, so capacity is already there.
+  std::string& merged = impl_->merge_buf;
+  merged.clear();
+  if (merged.capacity() < total) merged.reserve(total);
+  for (const std::string_view part : parts) merged.append(part.data(), part.size());
+  // The queue must be empty before the call: SSL_get_error reads it, and a
+  // leftover entry from an earlier operation would be attributed to this one.
+  ERR_clear_error();
+  const int n = SSL_write(impl_->ssl, merged.data(), static_cast<int>(merged.size()));
+  if (n <= 0) return UV_EAGAIN;  // the caller takes the suspending path
+  if (BIO_ctrl_pending(impl_->wbio) > 0) ScheduleFlush();
+  return static_cast<int>(total);
+}
+
 Task<Result<std::size_t>> TlsStream::WriteShared(std::shared_ptr<const ByteBuffer> owner,
                                                  std::string_view slice, CancelToken token) {
   if (owner == nullptr) co_return Error(UV_EINVAL);

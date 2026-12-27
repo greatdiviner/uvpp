@@ -707,6 +707,21 @@ Task<Result<std::size_t>> TcpStream::WriteVUncorked(std::span<const std::string_
   co_return total;
 }
 
+int TcpStream::TryAppendParts(std::span<const std::string_view> parts) {
+  if (!tcp_ || !tcp_->IsOpen()) return UV_EPIPE;
+  std::size_t total = 0;
+  for (const std::string_view& part : parts) total += part.size();
+  if (total == 0) return 0;
+  // Past the ceiling the caller must take the suspending path: this one can only
+  // grow the buffer, never flush it.
+  if (out_buf_.size() + total >= kEagerFlushBytes) return UV_EAGAIN;
+  for (const std::string_view& part : parts) {
+    out_buf_.append(part.data(), part.size());
+  }
+  ScheduleFlush();
+  return static_cast<int>(total);
+}
+
 int TcpStream::TryWrite(std::string_view data) {
   if (!tcp_ || !tcp_->IsOpen()) return UV_EPIPE;
   // Held bytes would be passed by whatever this call writes; answer EAGAIN so

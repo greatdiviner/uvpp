@@ -1,3 +1,35 @@
+## 5.14.3 — 2026-12-27
+
+### 写路径：同步批量追加（TryAppendParts）
+
+WebSocket 每帧写出原先要走 `WriteV` 协程：构造 `LockAwaiter`、拷贝 `CancelToken`、
+拼 `parts` 跨度、两次 `out_buf_.append` —— 每个 echo 帧 2–3 个协程帧，外加一个
+`std::string header` 对象。
+
+`Stream` 新增 `int TryAppendParts(std::span<const std::string_view>)`：非阻塞地把
+若干小段同步追加进传输层批缓冲，返回接受字节数；`UV_EAGAIN` / `UV_ENOSYS` 表示
+调用方必须回退到 `WriteV`。
+
+- `TcpStream`：`out_buf_` 未达 `kEagerFlushBytes` 就直接 append 并 `ScheduleFlush()`。
+- `TlsStream`：先把两段合成一个 TLS record（两次 `SSL_write` 会各加 29 字节记录头
+  与标签，并多一次加密），`SSL_write` 之前清错误队列（`SSL_get_error` 依赖队列干净）。
+- `WriteFrame` 先走同步路径，成功即 `co_return`，整帧零协程帧。
+- 四处 `write_mutex.Lock(token)` 改为 `TryLock()` 快路径，只在竞争时构造 `LockAwaiter`。
+
+同窗口实测（16 连接 × 40 000 消息；`/proc/<pid>/io` + `task/*/stat`）：
+
+| 场景 | 5.14.2 | 5.14.3 | 变化 |
+|---|---|---|---|
+| WS 明文 qps | 270–281k | **319k** | +14–18 % |
+| WS 明文 µs/消息 | 1.94（user 1.02 / sys 0.90） | **1.56**（user 0.58 / sys 0.98） | −20 % |
+| WSS qps | 158k | **227k** | **+44 %** |
+| WSS µs/消息 | 4.27（user 3.11 / sys 1.16） | **3.23**（user 2.34 / sys 0.89） | −24 % |
+| write/消息 | 0.130 | 0.128 | — |
+
+同窗口 uWebSockets：明文 354k / 0.81 µs，WSS 270k / 1.62 µs。即明文 **90 %**、
+WSS **84 %**（5.14.2 为 79 % / 58 %）。缺口仍集中在 user 侧（明文 0.58 vs 0.11、
+WSS 2.34 vs 0.73），对应读路径每消息 5–7 个协程帧与 `Message::payload` 的每次分配。
+
 ## 5.14.2
 
 `perf(stream): hold small writes and batch them into one writev, plaintext too (v5.14.2)`
