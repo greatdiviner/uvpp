@@ -7,6 +7,7 @@
 #if defined(UVPP_HAS_TLS)
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +27,8 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
@@ -35,6 +38,7 @@
 
 #include "uvpp/core/buffer.h"
 #include "uvpp/core/phases.h"
+#include "uvpp/core/timer.h"
 #include "uvpp/core/poll.h"
 
 namespace uvpp {
@@ -44,6 +48,93 @@ namespace {
 /// Plaintext pulled out of `SSL_read` at a time. One TLS record is ~16 KiB, so
 /// this is one record per syscall in the common case.
 constexpr std::size_t kPlaintextChunk = 16 * 1024;
+
+/// Cycle-level accounting for the TLS glue, enabled only when `UVPP_TLS_PROF` is
+/// set. TSC deltas are cheap enough (a few cycles) not to move the hot path on
+/// their own, and every bucket prints as a share of one echo message, so a WSS
+/// gap can be attributed without `perf` or hardware counters.
+struct TlsProf {
+  bool on = false;
+  double ticks_per_us = 1.0;
+  unsigned long long recv = 0;      // inner ReadInto (recv(2) + std::string append)
+  unsigned long long bio_write = 0; // BIO_write ciphertext into rbio
+  unsigned long long ssl_read = 0;  // SSL_read (decrypt)
+  unsigned long long dst_append = 0;// plaintext handed to the caller
+  unsigned long long pend = 0;      // BIO_ctrl_pending(rbio) probes
+  unsigned long long err_clear = 0; // ERR_clear_error
+  unsigned long long out_append = 0;// plaintext corked into out_plain
+  unsigned long long ssl_write = 0; // SSL_write (encrypt)
+  unsigned long long try_write = 0; // TryWrite of the finished record
+  unsigned long long reset = 0;     // BIO_reset / memmove bookkeeping
+  unsigned long long msgs = 0;      // echo messages observed (approx)
+  unsigned long long n_read = 0;
+  unsigned long long n_flush = 0;
+  unsigned long long n_pump = 0;
+};
+
+TlsProf& Prof() {
+  static TlsProf prof = [] {
+    TlsProf p;
+    if (::getenv("UVPP_TLS_PROF") == nullptr) return p;
+    p.on = true;
+    // Calibrate the TSC against wall clock once.
+    struct timespec a{};
+    struct timespec b{};
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    const unsigned long long t0 = __builtin_ia32_rdtsc();
+    ::usleep(20000);
+    const unsigned long long t1 = __builtin_ia32_rdtsc();
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    const double us = static_cast<double>(b.tv_sec - a.tv_sec) * 1e6 +
+                      static_cast<double>(b.tv_nsec - a.tv_nsec) / 1e3;
+    p.ticks_per_us = (us > 0.0) ? static_cast<double>(t1 - t0) / us : 3000.0;
+    std::atexit([] {
+      TlsProf& q = Prof();
+      const double tp = q.ticks_per_us;
+      std::fprintf(stderr, "[tlsprof] ssl_read_calls=%llu flush=%llu pump=%llu\n", q.n_read,
+                   q.n_flush, q.n_pump);
+      const double tot = static_cast<double>(q.recv + q.bio_write + q.ssl_read + q.dst_append +
+                                            q.pend + q.err_clear + q.out_append + q.ssl_write +
+                                            q.try_write + q.reset) / tp;
+      auto line = [&](const char* name, unsigned long long c) {
+        const double us = static_cast<double>(c) / tp;
+        std::fprintf(stderr, "  %-11s %9.3f us total  %6.1f%%\n", name, us,
+                     tot > 0.0 ? 100.0 * us / tot : 0.0);
+      };
+      line("recv", q.recv);
+      line("BIO_write", q.bio_write);
+      line("SSL_read", q.ssl_read);
+      line("dst.append", q.dst_append);
+      line("pending", q.pend);
+      line("ERR_clear", q.err_clear);
+      line("out.append", q.out_append);
+      line("SSL_write", q.ssl_write);
+      line("TryWrite", q.try_write);
+      line("reset", q.reset);
+      std::fprintf(stderr, "  %-11s %9.3f us total  accounted\n", "SUM", tot);
+    });
+    return p;
+  }();
+  return prof;
+}
+
+/// Gate for every timing probe: one predictable branch on the hot path when
+/// profiling is off, instead of a function-local static guard per call site.
+const bool kTlsProf = (::getenv("UVPP_TLS_PROF") != nullptr);
+
+/// RAII TSC accumulator: `TlsProfTimer t(&Prof().ssl_read);` costs two rdtsc.
+struct TlsProfTimer {
+  unsigned long long* slot;
+  unsigned long long start;
+  explicit TlsProfTimer(unsigned long long* s) : slot(s), start(s != nullptr ? __builtin_ia32_rdtsc() : 0) {}
+  ~TlsProfTimer() {
+    if (slot != nullptr) *slot += __builtin_ia32_rdtsc() - start;
+  }
+};
+
+#define UVPP_TLS_PROF_SCOPE(slot_name)                                        \
+  const bool uvpp_prof_on_ = Prof().on;                                       \
+  TlsProfTimer uvpp_prof_t_(uvpp_prof_on_ ? &Prof().slot_name : nullptr)
 
 /// `SSL_get_error` -> libuv code. `WANT_READ`/`WANT_WRITE` never get here: the
 /// callers retry those, so `UV_EAGAIN` is only a defensive fallback.
@@ -593,7 +684,7 @@ struct TlsStream::Impl {
   /// 8 records that could leave in one. The flush is therefore postponed to the
   /// first point where it is actually needed: just before the read path blocks
   /// on the socket, at the end of the event-loop iteration, and on Close.
-  std::shared_ptr<Check> flush_check;
+  std::shared_ptr<Timer> flush_timer;
   bool flush_armed = false;
   /// Direct-descriptor mode: the read BIO is a socket BIO on |fd| and readiness
   /// comes from |poll_handle|. Writes keep the memory BIO so batching survives.
@@ -716,9 +807,9 @@ Task<Result<unsigned>> TlsStream::AwaitFd(unsigned events) {
 TlsStream::~TlsStream() {
   // The deferred-flush hook captures `this`; it must be inert before the members
   // below go away.
-  if (impl_ != nullptr && impl_->flush_check != nullptr) {
-    impl_->flush_check->Stop();
-    impl_->flush_check.reset();
+  if (impl_ != nullptr && impl_->flush_timer != nullptr) {
+    impl_->flush_timer->Stop();
+    impl_->flush_timer.reset();
   }
   if (impl_ != nullptr && impl_->ssl != nullptr) SSL_free(impl_->ssl);  // frees both BIOs
 }
@@ -819,10 +910,22 @@ Task<Result<void>> TlsStream::PumpCiphertext(CancelToken token) {
   // BIO in one memcpy: no per-chunk `std::string` and no growth churn.
   std::string& in = impl_->cipher_buf;
   in.clear();
+  const bool prof_on = Prof().on;
+  if (prof_on) ++Prof().n_pump;
+  const unsigned long long t_recv = prof_on ? __builtin_ia32_rdtsc() : 0;
   auto appended = co_await inner_->ReadInto(in, token);
+  if (prof_on) Prof().recv += __builtin_ia32_rdtsc() - t_recv;
   if (!appended) co_return Error(appended.error());
   if (*appended == 0) co_return Result<void>{};
-  if (BIO_write(impl_->rbio, in.data(), static_cast<int>(in.size())) <= 0) {
+  int wrote = 0;
+  if (prof_on) {
+    const unsigned long long t = __builtin_ia32_rdtsc();
+    wrote = BIO_write(impl_->rbio, in.data(), static_cast<int>(in.size()));
+    Prof().bio_write += __builtin_ia32_rdtsc() - t;
+  } else {
+    wrote = BIO_write(impl_->rbio, in.data(), static_cast<int>(in.size()));
+  }
+  if (wrote <= 0) {
     co_return Error(UV_ENOMEM);
   }
   co_return Result<void>{};
@@ -860,8 +963,15 @@ bool TlsStream::FlushPendingNow() {
     if (available <= 0) return true;
     char* raw = nullptr;
     if (BIO_get_mem_data(impl_->wbio, &raw) <= 0 || raw == nullptr) return true;
-    const int tried = inner_->TryWrite(std::string_view(raw, static_cast<std::size_t>(available)));
+    int tried = 0;
+    {
+      const bool p = kTlsProf;
+      TlsProfTimer t(p ? &Prof().try_write : nullptr);
+      tried = inner_->TryWrite(std::string_view(raw, static_cast<std::size_t>(available)));
+    }
     if (tried == available) {
+      const bool p = kTlsProf;
+      TlsProfTimer t(p ? &Prof().reset : nullptr);
       (void)BIO_reset(impl_->wbio);
       continue;
     }
@@ -881,23 +991,40 @@ bool TlsStream::FlushPendingNow() {
   }
 }
 
-void TlsStream::ScheduleFlush() {
+void TlsStream::ArmFlush(std::chrono::milliseconds delay) {
   if (impl_ == nullptr || impl_->flush_armed) return;
   auto arm = [this] { OnFlushCheck(); };
-  if (impl_->flush_check == nullptr) {
+  if (impl_->flush_timer == nullptr) {
     int error = 0;
-    impl_->flush_check = Check::Create(loop(), arm, &error);
-    if (impl_->flush_check == nullptr) return;
+    impl_->flush_timer = Timer::Create(loop(), &error);
+    if (impl_->flush_timer == nullptr) return;
   }
   impl_->flush_armed = true;
-  (void)impl_->flush_check->Start(arm);
+  (void)impl_->flush_timer->Start(delay, arm);
 }
+
+void TlsStream::ScheduleFlush() { ArmFlush(std::chrono::milliseconds(0)); }
 
 void TlsStream::OnFlushCheck() {
   if (impl_ == nullptr) return;
   impl_->flush_armed = false;
-  if (impl_->flush_check != nullptr) impl_->flush_check->Stop();
-  // If the socket was full the hook re-arms itself; the next loop turn retries.
+  if (impl_->flush_timer != nullptr) impl_->flush_timer->Stop();
+  // A zero-delay timer wakes the poll, a `uv_check` does not: a corked record
+  // armed on an idle loop used to sit in `out_plain` forever, which deadlocked a
+  // pipelined WSS echo (both ends asleep, empty kernel queues) at payloads large
+  // enough that the peer stops sending before the reply leaves.
+  // If the socket was full, retry on a short timer instead of a 0 ms one so a
+  // saturated socket cannot turn this into a spin.
+  if (!FlushPendingNow()) ArmFlush(std::chrono::milliseconds(1));
+}
+
+/// Nothing may be left corked while this coroutine goes to the socket to wait:
+/// the peer that is waiting for the reply will not send more first.
+void TlsStream::FlushBeforeWait() {
+  if (impl_ == nullptr) return;
+  if (impl_->out_plain.empty() && (impl_->wbio == nullptr || BIO_ctrl_pending(impl_->wbio) <= 0)) {
+    return;
+  }
   if (!FlushPendingNow()) ScheduleFlush();
 }
 
@@ -1004,9 +1131,11 @@ Task<Result<std::string>> TlsStream::ReadChunk(CancelToken token) {
       auto flushed = co_await FlushPending(token);
       if (!flushed) co_return Error(flushed.error());
       if (impl_->fd_mode) {
+        FlushBeforeWait();
         auto ready = co_await AwaitFd(UV_READABLE);
         if (!ready) co_return Error(ready.error());
       } else {
+        FlushBeforeWait();
         auto pumped = co_await PumpCiphertext(token);
         if (!pumped) co_return Error(pumped.error());
       }
@@ -1029,20 +1158,49 @@ Task<Result<std::size_t>> TlsStream::ReadInto(std::string& dst, CancelToken toke
   if (plain.size() < kPlaintextChunk) plain.resize(kPlaintextChunk);
   const std::size_t before = dst.size();
   for (;;) {
-    ERR_clear_error();
-    const int n = SSL_read(impl_->ssl, plain.data(), static_cast<int>(kPlaintextChunk));
+    // No ERR_clear_error() here: every failure path below clears the queue, so
+    // it is already empty on entry. Clearing it once per record cost 0.036 us
+    // per echo message - 3.6% of the WSS user time - for nothing.
+    int n = 0;
+    {
+      const bool p = kTlsProf;
+      TlsProfTimer t(p ? &Prof().ssl_read : nullptr);
+      n = SSL_read(impl_->ssl, plain.data(), static_cast<int>(kPlaintextChunk));
+      if (p) ++Prof().n_read;
+    }
     if (n > 0) {
-      dst.append(plain.data(), static_cast<std::size_t>(n));
+      {
+        const bool p = kTlsProf;
+        TlsProfTimer t(p ? &Prof().dst_append : nullptr);
+        dst.append(plain.data(), static_cast<std::size_t>(n));
+      }
       // Drain every record already sitting in the read BIO. `SSL_read` returns
       // one record at a time, so a pipelined peer that sent 8 messages in one
       // TCP segment would otherwise cost 8 full await round-trips to the caller
       // while plain TCP hands all 32 KiB over in a single `ReadInto`. Draining
       // here adds no latency: it only consumes ciphertext that has already
       // arrived, and stops as soon as the BIO is empty.
-      while (BIO_ctrl_pending(impl_->rbio) > 0) {
-        const int more = SSL_read(impl_->ssl, plain.data(), static_cast<int>(kPlaintextChunk));
+      for (;;) {
+        long avail = 0;
+        {
+          const bool p = kTlsProf;
+          TlsProfTimer t(p ? &Prof().pend : nullptr);
+          avail = BIO_ctrl_pending(impl_->rbio);
+        }
+        if (avail <= 0) break;
+        int more = 0;
+        {
+          const bool p = kTlsProf;
+          TlsProfTimer t(p ? &Prof().ssl_read : nullptr);
+          more = SSL_read(impl_->ssl, plain.data(), static_cast<int>(kPlaintextChunk));
+          if (p) ++Prof().n_read;
+        }
         if (more <= 0) break;  // WANT_READ/WANT_WRITE: the next call resumes.
-        dst.append(plain.data(), static_cast<std::size_t>(more));
+        {
+          const bool p = kTlsProf;
+          TlsProfTimer t(p ? &Prof().dst_append : nullptr);
+          dst.append(plain.data(), static_cast<std::size_t>(more));
+        }
       }
       if (BIO_ctrl_pending(impl_->wbio) > 0 || !impl_->out_plain.empty()) ScheduleFlush();
       co_return dst.size() - before;
@@ -1054,8 +1212,12 @@ Task<Result<std::size_t>> TlsStream::ReadInto(std::string& dst, CancelToken toke
       continue;
     }
     if (ssl_error == SSL_ERROR_WANT_READ) {
-      auto flushed = co_await FlushPending(token);
-      if (!flushed) co_return Error(flushed.error());
+      // Never park the reader inside a write: the pending bytes here are only
+      // incidental outbound traffic (key update, tickets) and the reply to what
+      // was just read. `FlushPending` suspends on a partial `TryWrite`, and a
+      // pipelined peer that is blocked writing its next message is not reading -
+      // the two then wait for each other forever. Best effort now, timer later.
+      FlushBeforeWait();
       if (impl_->fd_mode) {
         auto ready = co_await AwaitFd(UV_READABLE);
         if (!ready) co_return Error(ready.error());
@@ -1170,7 +1332,11 @@ int TlsStream::TryAppendParts(std::span<const std::string_view> parts) {
   // a record per message (+29 bytes) and repeated the AEAD setup 8 times.
   std::string& plan = impl_->out_plain;
   if (plan.size() + total >= kEagerFlushBytes) return UV_EAGAIN;
-  for (const std::string_view part : parts) plan.append(part.data(), part.size());
+  {
+    const bool p = kTlsProf;
+    TlsProfTimer t(p ? &Prof().out_append : nullptr);
+    for (const std::string_view part : parts) plan.append(part.data(), part.size());
+  }
   ScheduleFlush();
   return static_cast<int>(total);
 }
@@ -1178,7 +1344,13 @@ int TlsStream::TryAppendParts(std::span<const std::string_view> parts) {
 bool TlsStream::FlushPlainBuffered() {
   std::string& plan = impl_->out_plain;
   if (plan.empty()) return true;
-  const int n = SSL_write(impl_->ssl, plan.data(), static_cast<int>(plan.size()));
+  int n = 0;
+  {
+    const bool p = kTlsProf;
+    TlsProfTimer t(p ? &Prof().ssl_write : nullptr);
+    n = SSL_write(impl_->ssl, plan.data(), static_cast<int>(plan.size()));
+    if (p) ++Prof().n_flush;
+  }
   if (n <= 0) {
     ERR_clear_error();
     return false;

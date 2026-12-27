@@ -211,6 +211,8 @@ class UVPP_API TlsStream final : public Stream {
   bool FlushPendingNow();
   /// Arms the end-of-iteration flush hook. Idempotent within one loop turn.
   void ScheduleFlush();
+  void ArmFlush(std::chrono::milliseconds delay);
+  void FlushBeforeWait();
   void OnFlushCheck();
   /// Flush eagerly once the pending ciphertext grows past this, so deferring can
   /// never turn into unbounded buffering.

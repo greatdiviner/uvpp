@@ -1,3 +1,26 @@
+## 5.17.1 — 2026-12-27
+
+### transport：TLS 不再为每条 record 清错误队列；读协程不再在写里挂起
+
+`UVPP_TLS_PROF=1`（默认关，热路径只剩一个可预测分支）给 TLS 胶水加了周期级分点计时，回声路径实测（64 B 负载，100 032 条消息）：
+
+| 时间桶 | 每消息 | 占 SSL 相关时间 |
+|---|---|---|
+| `SSL_read` | 0.486 µs | 46% |
+| `SSL_write` | 0.124 µs | 12% |
+| `ERR_clear_error` | 0.036 µs | 3.6% |
+| `dst.append` | 0.020 µs | 2% |
+| `BIO_write` + `pending` + `out_plain.append` | 0.031 µs | 3% |
+
+对照：热循环里同一条 88 B record 解密只要 0.068 µs，加密 528 B record 只要 0.093 µs（内存 BIO、零 syscall）。也就是说 **WSS 的 user 时间约 85% 不在 OpenSSL 里**，而是冷状态与胶水；能删的是胶水。
+
+- `src/transport/tls.cc`：`ReadInto` 每次 `SSL_read` 前的 `ERR_clear_error()` 删除。每条失败路径本来就会清队列，所以进入下一次调用时它必然为空——这 0.036 µs/消息是纯支出。同窗口三对 A/B：带它 1.83 / 1.77 / 1.94 µs，去掉 1.77 / 1.69 / 1.70 µs，三对方向一致。
+- 延迟刷从 `uv_check` 换成 **0 ms 一次性 `uv_timer`**。`uv_check` **不会唤醒 poll**：一条 record 在空转的循环里被 cork 进 `out_plain` 后，可能一直等到别的流量碰巧让循环转一圈才出去；而流水线客户端在收到回显前不再发送，两端就此互等。定时器会唤醒 poll；若 socket 满（`FlushPendingNow` 返回 false）则以 1 ms 重试，避免满 socket 变成自旋。
+- 新增 `FlushBeforeWait()`：协程去 socket 上等待之前，先把 cork 住的字节尽力刷出去——等回显的对端不会先发数据。
+- `ReadChunk` / `ReadInto` 的 `WANT_READ` 分支不再 `co_await FlushPending`。`TryWrite` 只写出一部分时 `FlushPending` 会 `co_await inner_->Write(...)` 等可写，**读者不该因为有待发数据就停止读**；改为先尽力刷（`FlushBeforeWait`），剩下的交给定时器重试。
+
+**未修（既有缺陷，非本次引入，已记录）**：WSS 回显在「流水线客户端的在途字节 ≥ 16 KiB」时仍会挂死——明文 WS 同尺寸正常，uWS 同尺寸正常；16 KiB 这个边界正是 `kPlaintextChunk`，可疑。矩阵：`pipe=1` 时 2 048 / 8 192 通过、16 384 挂死；`pipe=8` 时 2 048 / 4 096 挂死、8 192 / 16 384 客户端报 4 个错误。含压缩时 4 KB 通过（压缩后体积只剩几十字节，在途远低于阈值）。**此前「WSS 4 KiB errors=0」的结论是在非流水线下得到的，pipeline=8 不成立。**
+
 ## 5.17.0 — 2026-12-27
 
 ### integrations：X4 三个服务客户端（S3 / Elasticsearch / Consul）
