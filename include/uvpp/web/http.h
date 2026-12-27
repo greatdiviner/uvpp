@@ -74,6 +74,10 @@ class UVPP_API Headers {
   const std::vector<Header>& entries() const { return entries_; }
   std::size_t size() const { return entries_.size(); }
   void Clear() { entries_.clear(); }
+  /// Grows the entry vector once instead of on every `Add`. Callers that know an
+  /// upper bound (the HTTP parser knows `max_headers`) avoid the 1-2-4-8 realloc
+  /// ladder that otherwise runs for every message.
+  void Reserve(std::size_t count) { entries_.reserve(count); }
 
  private:
   std::vector<Header> entries_;

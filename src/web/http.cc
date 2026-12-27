@@ -312,6 +312,29 @@ struct Connection::Impl {
     co_return true;
   }
 
+  /// Non-suspending line extraction: takes one complete line out of `buffer` if
+  /// one is there and returns true. `false` means the caller has to `Fill` first.
+  /// `rc` receives 0, or UV_EMSGSIZE when the line pushed the head past budget.
+  ///
+  /// This exists because `ReadLine` below is a coroutine, and a coroutine frame
+  /// per header line was measurable (8-10 frames per request, most of them
+  /// these). The header block wants the same behaviour without the frame.
+  bool TryTakeLine(std::string* line, std::size_t budget, std::size_t* spent, int* rc) {
+    const std::size_t newline = buffer.find('\n');
+    if (newline == std::string::npos) return false;
+    std::string_view text(buffer.data(), newline);
+    if (!text.empty() && text.back() == '\r') text.remove_suffix(1);
+    line->assign(text.data(), text.size());
+    *spent += newline + 1;
+    if (*spent > budget) {
+      *rc = UV_EMSGSIZE;
+      return true;
+    }
+    buffer.erase(0, newline + 1);
+    *rc = 0;
+    return true;
+  }
+
   /// One CRLF (or LF) terminated line out of the buffer, spending `budget`.
   Task<Result<void>> ReadLine(std::string* line, std::size_t budget, std::size_t* spent,
                               CancelToken token) {
@@ -384,10 +407,21 @@ struct Connection::Impl {
   }
 
   Task<Result<void>> ReadHeaderBlock(Headers* headers, std::size_t* spent, CancelToken token) {
+    // One line buffer for the whole block (it used to be a fresh string per
+    // header, which allocated on the first `assign`), and one reservation for
+    // the entry vector. A typical 1 KB request carries 4-6 fields, so this turns
+    // ~10 allocations into 2.
+    std::string line;
+    headers->Reserve(limits.max_headers < 8 ? limits.max_headers : 8);
     for (;;) {
-      std::string line;
-      auto read = co_await ReadLine(&line, limits.max_head_bytes, spent, token);
-      if (!read) co_return Error(read.error());
+      int rc = 0;
+      while (!TryTakeLine(&line, limits.max_head_bytes, spent, &rc)) {
+        if (buffer.size() + *spent > limits.max_head_bytes) co_return Error(UV_EMSGSIZE);
+        auto filled = co_await Fill(token);
+        if (!filled) co_return Error(filled.error());
+        if (!*filled) co_return Error(UV_EPROTO);  // head truncated
+      }
+      if (rc != 0) co_return Error(rc);
       if (line.empty()) co_return Result<void>();
 
       if (line[0] == ' ' || line[0] == '\t') co_return Error(UV_EPROTO);  // obs-fold
@@ -820,18 +854,30 @@ Task<Result<Request>> Connection::ReadRequest(CancelToken token) {
     if (!*filled) co_return Error(UV_EOF);
   }
 
+  // Same inlining as the header block: the request line used to cost a Fill
+  // coroutine, a ReadLine coroutine, and a fresh string, on every request.
   std::string line;
-  auto start = co_await impl_->ReadLine(&line, impl_->limits.max_head_bytes, &spent, token);
-  if (!start) {
-    // A start line over the head budget is 414 URI Too Long, not 431: the
-    // client is told which part of the head was too large (H-66).
-    if (start.error() == UV_EMSGSIZE) co_return Error(UV_ENAMETOOLONG);
-    co_return Error(start.error());
-  }
-  // Tolerate a few empty lines before the request line (RFC 9112 §2.2).
-  while (line.empty()) {
-    auto again = co_await impl_->ReadLine(&line, impl_->limits.max_head_bytes, &spent, token);
-    if (!again) co_return Error(again.error());
+  for (;;) {
+    int rc = 0;
+    for (;;) {
+      if (impl_->TryTakeLine(&line, impl_->limits.max_head_bytes, &spent, &rc)) break;
+      if (impl_->buffer.size() + spent > impl_->limits.max_head_bytes)
+        co_return Error(UV_ENAMETOOLONG);
+      // A close on a socket that has not even started a line is the normal end
+      // of keep-alive; a close with half a line in hand is a truncated head.
+      const bool was_empty = impl_->buffer.empty();
+      auto filled = co_await impl_->Fill(token);
+      if (!filled) co_return Error(filled.error());
+      if (!*filled) co_return Error(was_empty ? UV_EOF : UV_EPROTO);
+    }
+    if (rc != 0) {
+      // A start line over the head budget is 414 URI Too Long, not 431: the
+      // client is told which part of the head was too large (H-66).
+      if (rc == UV_EMSGSIZE) co_return Error(UV_ENAMETOOLONG);
+      co_return Error(rc);
+    }
+    // Tolerate a few empty lines before the request line (RFC 9112 §2.2).
+    if (!line.empty()) break;
   }
 
   const int line_rc = impl_->ParseRequestLine(line, &request);

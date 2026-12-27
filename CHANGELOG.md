@@ -1,3 +1,13 @@
+## 5.8.9
+
+### HTTP 读路径：请求行与头行内联，每请求 CPU 9.79 → 9.20 µs，吞吐反超 nginx
+
+- `ReadHeaderBlock` 过去对每个 header 都新建一个 `std::string line`，并且每行都要经过一次 `ReadLine` 协程。一个 1 KB 请求带 4–6 个字段，就是 6–7 个协程帧加同样多的字符串分配。改成整个头块共用一块行缓冲，并新增非挂起的 `TryTakeLine`——缓冲里有完整行就直接切，没有才 `co_await Fill`。
+- 请求行同样内联。同时把"连接在还没开始一行时关闭是正常 keep-alive 结束（`UV_EOF`），在半个行里有数据时关闭是头截断（`UV_EPROTO`）"显式写进循环，语义与原实现一致。
+- `Headers::Reserve`：`entries_` 按 `max_headers`（上限 8）一次预留，替掉原来 1-2-4-8 的重分配阶梯。
+- 实测（同机同 client、conns=32、1 KB 响应、四轮交替取中位）：uvpp **79,845 QPS / 9,199 ns** 每请求，nginx **75,180 / 9,410 ns**。吞吐是 nginx 的 **106.2%**，每请求 CPU 低 **2.2%**——两项都反超。nginx 的 9,410 不与 5.8.6 一节里的 9,266 直接比较，跨时间数字不可比。
+- 测试：1021 项 / 35 失败（失败仍全在 PCDN 资源面）；另用 `nc` 验证 keep-alive 复用两连发、请求行前空行容忍、半截请求不返回响应。
+
 ## 5.8.8
 
 ### 传输：`TcpStream::SendFile` 走原生 `sendfile(2)` 做 socket 零拷贝
