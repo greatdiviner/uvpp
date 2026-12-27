@@ -201,6 +201,16 @@ std::int64_t g_routes = 0;
 // default because uvpp's default is off (BREACH), and a benchmark that silently
 // measured the other policy would be comparing the wrong things.
 bool g_gzip = false;
+// --tls <cert.pem> <key.pem>: wrap every connection in TLS. Combined with
+// --mode ws-echo this is WSS without a separate mode.
+std::string g_tls_cert;
+std::string g_tls_key;
+// --ws-deflate: negotiate permessage-deflate on /ws (WSS or plain WS).
+bool g_ws_deflate = false;
+// --ws-takeover: keep the deflate window across messages (uWebSockets' mode).
+bool g_ws_takeover = false;
+// --https: the HTTP client dials with TLS (verify off, self-signed cert).
+bool g_https = false;
 
 // --- server -----------------------------------------------------------------
 
@@ -225,6 +235,18 @@ void Finish(ClientStats* stats) {
     stats->stopped = true;
     stats->loop->Stop();
   }
+}
+
+std::shared_ptr<uvpp::TlsContext> ClientTlsContext() {
+  static std::shared_ptr<uvpp::TlsContext> cached;
+  if (cached == nullptr) {
+    uvpp::TlsOptions options;
+    options.role = uvpp::TlsRole::kClient;
+    options.verify_peer = false;  // self-signed, loopback: verification is not what we measure
+    int error = 0;
+    cached = uvpp::TlsContext::Create(options, &error);
+  }
+  return cached;
 }
 
 Task<void> Drive(ClientStats* stats, Endpoint target, int requests, bool latency) {
@@ -257,7 +279,22 @@ Task<void> Drive(ClientStats* stats, Endpoint target, int requests, bool latency
         ++errors;
         break;
       }
-      connection = Connection::Create(stream);
+      std::shared_ptr<uvpp::Stream> wire = stream;
+      if (g_https) {
+        int tls_error = 0;
+        auto tls = uvpp::TlsStream::Create(stream, ClientTlsContext(), &tls_error, "localhost");
+        if (tls == nullptr) {
+          ++errors;
+          break;
+        }
+        auto handshake = co_await tls->Handshake();
+        if (!handshake) {
+          ++errors;
+          break;
+        }
+        wire = tls;
+      }
+      connection = Connection::Create(wire);
       if (!connection) {
         ++errors;
         break;
@@ -352,6 +389,15 @@ Options ParseOptions(int argc, char** argv) {
       g_routes = std::atoll(std::string(next()).c_str());
     } else if (arg == "--gzip") {
       g_gzip = true;
+    } else if (arg == "--https") {
+      g_https = true;
+    } else if (arg == "--ws-deflate") {
+      g_ws_deflate = true;
+    } else if (arg == "--ws-takeover") {
+      g_ws_takeover = true;
+    } else if (arg == "--tls") {
+      g_tls_cert = next();
+      g_tls_key = next();
     } else if (arg == "--no-latency") {
       options.latency = false;
     } else if (arg == "--coalesce") {
@@ -373,6 +419,46 @@ Options ParseOptions(int argc, char** argv) {
   return options;
 }
 
+std::string ReadWholeFile(const std::string& path) {
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (f == nullptr) return {};
+  std::string out;
+  char buffer[8192];
+  for (;;) {
+    const std::size_t got = std::fread(buffer, 1, sizeof buffer, f);
+    if (got == 0) break;
+    out.append(buffer, got);
+  }
+  std::fclose(f);
+  return out;
+}
+
+/// Fills `options.tls` when --tls was given. Returns false on a setup failure.
+bool AttachTls(uvpp::http::ServerOptions* options) {
+  if (g_tls_cert.empty()) return true;
+  const std::string cert = ReadWholeFile(g_tls_cert);
+  const std::string key = ReadWholeFile(g_tls_key);
+  if (cert.empty() || key.empty()) {
+    std::fprintf(stderr, "cannot read certificate or key\n");
+    return false;
+  }
+  uvpp::TlsOptions tls_options;
+  tls_options.role = uvpp::TlsRole::kServer;
+  int error = 0;
+  auto context = uvpp::TlsContext::Create(tls_options, &error);
+  if (context == nullptr) {
+    std::fprintf(stderr, "tls context: %s\n", uvpp::StrError(error).c_str());
+    return false;
+  }
+  const int rc = context->UseCertificatePem(cert, key);
+  if (rc < 0) {
+    std::fprintf(stderr, "use certificate: %s\n", uvpp::StrError(rc).c_str());
+    return false;
+  }
+  options->tls = std::move(context);
+  return true;
+}
+
 std::shared_ptr<uvpp::http::Server> StartServer(Loop* loop, int port,
                                                std::chrono::milliseconds idle_timeout) {
   // `http::Server::Listen` reaches `TcpListener::Listen`, which asks the loop for
@@ -384,6 +470,7 @@ std::shared_ptr<uvpp::http::Server> StartServer(Loop* loop, int port,
     server_options.compression.enabled = true;
     server_options.compression.min_bytes = 1;  // measure the codec, not the gate
   }
+  if (!AttachTls(&server_options)) return nullptr;
   auto listened = uvpp::http::Server::Listen(
       loop, Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port)), server_options);
   if (!listened) {
@@ -460,6 +547,12 @@ Task<void> ServerFileMain(Loop* loop, int port, std::string path, std::size_t mi
 std::shared_ptr<uvpp::http::Server> StartWsServer(Loop* loop, int port) {
   uvpp::http::ServerOptions server_options;
   server_options.idle_timeout = std::chrono::milliseconds(0);
+  if (g_ws_deflate) {
+    server_options.websocket_options.deflate.enabled = true;
+    server_options.websocket_options.deflate.min_bytes = 1;  // measure the codec
+    server_options.websocket_options.deflate.no_context_takeover = !g_ws_takeover;
+  }
+  if (!AttachTls(&server_options)) return nullptr;
   auto listened = uvpp::http::Server::Listen(
       loop, Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port)), server_options);
   if (!listened) {

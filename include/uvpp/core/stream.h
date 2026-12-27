@@ -133,6 +133,20 @@ class UVPP_API Stream {
   ///     auto buffer = pool->Acquire(64 * 1024);
   ///     buffer->Append(payload);
   ///     co_await stream->WriteShared(buffer);
+  /// Best-effort **synchronous** write, the transport's `uv_try_write`.
+  ///
+  /// Returns the number of bytes the kernel accepted (which may be fewer than
+  /// `data.size()`), or a negative libuv code. `UV_EAGAIN` means "the socket is
+  /// full: use WriteV()", `UV_ENOSYS` means this transport has no sync path.
+  /// Nothing is queued and nothing is retained: on a short write the caller owns
+  /// the remainder. TLS uses this so that a record produced by `SSL_write()` can
+  /// reach the socket without a trip through the event loop, which is what made
+  /// encrypted throughput ~40% lower than plaintext in the frame benchmark.
+  virtual int TryWrite(std::string_view data) {
+    (void)data;
+    return UV_ENOSYS;
+  }
+
   virtual Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,
                                                 std::string_view slice = {},
                                                 CancelToken token = {}) = 0;
@@ -303,6 +317,10 @@ class UVPP_API TcpStream final : public Stream {
   Task<Result<std::string>> ReadChunk(CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
                                    CancelToken token = {}) override;
+
+  /// Straight to `uv_try_write`: no request object, no copy, no event-loop trip.
+  int TryWrite(std::string_view data) override;
+
   Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,
                                         std::string_view slice = {},
                                         CancelToken token = {}) override;

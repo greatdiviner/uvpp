@@ -1,3 +1,41 @@
+## 5.13.1
+
+### WS 压缩：每条消息 169 µs → 10.8 µs；TLS 写路径与四协议压缩基准
+
+`permessage-deflate` 在 `no_context_takeover`（浏览器行为，默认）下要求每条消息用干净的压缩窗口。原实现走 `deflateEnd` + `deflateInit2`，等于每条消息重新分配并清零 256 KiB 窗口状态。本机微测（4 KiB 消息、`Z_SYNC_FLUSH`、10 万次）：
+
+| 形状 | 每条 |
+| --- | --- |
+| `deflateInit2` + `deflate` + `deflateEnd` | 169,242 ns |
+| `deflateReset` + `deflate` | **10,820 ns** |
+| 连续窗口 | 12,880 ns |
+| `inflate`（21 B → 4 KiB） | 2,593 ns |
+
+新增 `DeflateCodec::Reset()`：已初始化的 `z_stream` 用 `deflateReset`/`inflateReset` 归位，只有首次使用才 `Start()`。同窗口实测：WS 明文 + deflate 33.6k → **39.3k QPS**，WSS + deflate 30.8k → **33.9k**。
+
+解压输出缓冲改为以「本连接见过的最大消息」为起点分配，省掉 256→512→1024→2048→4096 的四次 realloc。试过「连接级复用缓冲 + 末尾返回拷贝」，实测更慢（32.0k），已回退——返回时那次 4 KiB 拷贝吃掉了省下的 realloc。
+
+TLS 写路径：合并缓冲与 flush 缓冲改为 `Impl` 成员复用；新增 `Stream::TryWrite`（`uv_try_write` 直通）与 `TcpStream::TryWrite`，`FlushPending` 先试同步写。这三项收益在噪声内（WSS raw 72.3k → 73.4k），如实记录。核实了 `TlsStream::WriteV` 并不是两段各一次 `SSL_write`，而是合并成一条记录（抓帧：4 KiB 消息回帧 21 字节、RSV1 置位）。
+
+四个协议 × 是否压缩，同窗口交替三轮中位：
+
+| 场景 | uvpp | 竞品 | 比值 |
+| --- | --- | --- | --- |
+| HTTP/1.1 raw 1 KiB | 133,425 | nginx 108,224 | 123% |
+| HTTPS raw | 71,163 | nginx 64,842 | 110% |
+| HTTP/1.1 + gzip | 78,207 | nginx 69,331 | 113% |
+| HTTPS + gzip | 57,097 | nginx 53,060 | 108% |
+| WS 明文 raw 4 KiB | 141,519 | uWS 160,962 | 88% |
+| WS + permessage-deflate | 38,522 | uWS 54,877 | 70% |
+| WSS raw | 72,343 | uWS 119,674 | 60% |
+| WSS + permessage-deflate | 33,907 | uWS 52,007 | 65% |
+
+顺带纠正一个错结论：此前「nginx 1 KiB 只有 66k、uvpp 是它的 175%」不成立。nginx 默认不开 `open_file_cache`，站点放在项目卷（overlay）上每请求 `stat`+`open`+`read`+`close` 要 ~760 µs，把引擎本身完全淹没；站点挪到 tmpfs 后同一 nginx 是 119k。现在 uvpp 相对 nginx 是 123%，不是 175%。
+
+工具：`benchmarks/ws/wsc.c` 支持 permessage-deflate（含连续窗口解压）与 `-DWSC_TLS`；新增 `benchmarks/http/hc.c`（最小阻塞 HTTP/1.1 keep-alive 客户端）；`benchmarks/io_path.cc` 支持 `--tls`、`--https`、`--ws-deflate`、`--ws-takeover`。
+
+单测：`1033 tests, 35 failed`，与改动前一致（失败全在 PCDN 资源面）。
+
 ## 5.13.0
 
 ### store::postgres：连接池本体（PG5，`docs/PLAN-POSTGRES.md`）

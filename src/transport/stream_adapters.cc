@@ -580,6 +580,11 @@ Task<Result<std::size_t>> TcpStream::WriteV(std::span<const std::string_view> pa
   co_return total;
 }
 
+int TcpStream::TryWrite(std::string_view data) {
+  if (!tcp_ || !tcp_->IsOpen()) return UV_EPIPE;
+  return tcp_->TryWrite(data);
+}
+
 Task<Result<std::size_t>> TcpStream::WriteShared(std::shared_ptr<const ByteBuffer> owner,
                                                  std::string_view slice, CancelToken token) {
   if (!tcp_ || !tcp_->IsOpen()) {
