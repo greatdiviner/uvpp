@@ -561,6 +561,11 @@ std::uint64_t g_ws_t0_ns = 0;
 std::shared_ptr<uvpp::http::Server> StartWsServer(Loop* loop, int port) {
   uvpp::http::ServerOptions server_options;
   server_options.idle_timeout = std::chrono::milliseconds(0);
+  // WS_NO_UTF8 ablates the text-frame validation so its share of the per-message
+  // cost can be measured instead of guessed.
+  if (std::getenv("WS_NO_UTF8") != nullptr) {
+    server_options.websocket_options.validate_utf8 = false;
+  }
   if (g_ws_deflate) {
     server_options.websocket_options.deflate.enabled = true;
     server_options.websocket_options.deflate.min_bytes = 1;  // measure the codec
@@ -581,6 +586,9 @@ std::shared_ptr<uvpp::http::Server> StartWsServer(Loop* loop, int port) {
   server->OnWebSocket("/ws", [](uvpp::http::RequestContext& ctx,
                                 std::shared_ptr<uvpp::ws::Connection> socket) -> Task<void> {
     (void)ctx;
+    // Counted locally: a global atomic per message would put a locked
+    // instruction on the hot path and inflate the CPU this bench reports.
+    std::uint64_t local_seen = 0;
     // `WS_ECHO_OWNED=1` keeps the allocating read path so the two can be
     // compared in the same binary; the default borrows the payload, which is
     // the zero-allocation shape this benchmark exists to measure.
@@ -591,15 +599,19 @@ std::shared_ptr<uvpp::http::Server> StartWsServer(Loop* loop, int port) {
         const auto opcode = (*message).opcode;
         if (opcode == uvpp::ws::Opcode::kClose) co_return;
         if (uvpp::ws::IsControl(opcode)) continue;  // ping/pong already answered
-        const std::uint64_t seen = g_ws_messages.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (g_ws_target != 0 && seen >= g_ws_target) {
-          const double secs = (static_cast<double>(uv_hrtime() - g_ws_t0_ns)) / 1e9;
-          std::printf("  server messages=%llu elapsed=%.3fs qps=%.0f\n",
-                      static_cast<unsigned long long>(seen), secs,
-                      secs > 0 ? static_cast<double>(seen) / secs : 0.0);
-          std::fflush(stdout);
-          socket->stream()->loop()->Stop();
-          co_return;
+        ++local_seen;
+        if (g_ws_target != 0 && (local_seen & 63) == 0) {
+          const std::uint64_t seen =
+              g_ws_messages.fetch_add(64, std::memory_order_relaxed) + 64;
+          if (seen >= g_ws_target) {
+            const double secs = (static_cast<double>(uv_hrtime() - g_ws_t0_ns)) / 1e9;
+            std::printf("  server messages=%llu elapsed=%.3fs qps=%.0f\n",
+                        static_cast<unsigned long long>(seen), secs,
+                        secs > 0 ? static_cast<double>(seen) / secs : 0.0);
+            std::fflush(stdout);
+            socket->stream()->loop()->Stop();
+            co_return;
+          }
         }
         auto wrote = co_await socket->WriteMessageFast(opcode, (*message).payload);
         if (!wrote) co_return;
@@ -611,15 +623,19 @@ std::shared_ptr<uvpp::http::Server> StartWsServer(Loop* loop, int port) {
       const auto opcode = (*message).opcode;
       if (opcode == uvpp::ws::Opcode::kClose) co_return;
       if (uvpp::ws::IsControl(opcode)) continue;  // ping/pong already answered
-      const std::uint64_t seen = g_ws_messages.fetch_add(1, std::memory_order_relaxed) + 1;
-      if (g_ws_target != 0 && seen >= g_ws_target) {
-        const double secs = (static_cast<double>(uv_hrtime() - g_ws_t0_ns)) / 1e9;
-        std::printf("  server messages=%llu elapsed=%.3fs qps=%.0f\n",
-                    static_cast<unsigned long long>(seen), secs,
-                    secs > 0 ? static_cast<double>(seen) / secs : 0.0);
-        std::fflush(stdout);
-        socket->stream()->loop()->Stop();
-        co_return;
+      ++local_seen;
+      if (g_ws_target != 0 && (local_seen & 63) == 0) {
+        const std::uint64_t seen =
+            g_ws_messages.fetch_add(64, std::memory_order_relaxed) + 64;
+        if (seen >= g_ws_target) {
+          const double secs = (static_cast<double>(uv_hrtime() - g_ws_t0_ns)) / 1e9;
+          std::printf("  server messages=%llu elapsed=%.3fs qps=%.0f\n",
+                      static_cast<unsigned long long>(seen), secs,
+                      secs > 0 ? static_cast<double>(seen) / secs : 0.0);
+          std::fflush(stdout);
+          socket->stream()->loop()->Stop();
+          co_return;
+        }
       }
       auto wrote = co_await socket->WriteMessageFast(opcode, (*message).payload);
       if (!wrote) co_return;
