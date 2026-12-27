@@ -166,6 +166,7 @@ struct Options {
   // the first sendfile measurement (both sides blocking on the other's buffer).
   std::size_t request_size = 0;
   std::string send_mode;  // --send-mode vectored|sendmsg|zerocopy (echo-buffer only)
+  std::size_t min_sendfile = 20 * 1024;  // --min-sendfile: RespondFile crossover
   int assert_alloc_per_request = -1;
   long tasks = 200000;  // --mode task-cost
   bool latency = true;  // --no-latency: do not read the clock per request
@@ -325,6 +326,8 @@ Options ParseOptions(int argc, char** argv) {
       options.request_size = static_cast<std::size_t>(std::atoll(std::string(next()).c_str()));
     } else if (arg == "--send-mode") {
       options.send_mode = std::string(next());
+    } else if (arg == "--min-sendfile") {
+      options.min_sendfile = static_cast<std::size_t>(std::atoll(std::string(next()).c_str()));
     } else if (arg == "--file") {
       options.file = next();
     } else if (arg == "--body") {
@@ -369,9 +372,12 @@ std::shared_ptr<uvpp::http::Server> StartServer(Loop* loop, int port) {
 }
 
 std::shared_ptr<uvpp::http::Server> StartFileServer(Loop* loop, int port, int fd,
-                                                  std::size_t length) {
-  auto listened =
-      uvpp::http::Server::Listen(loop, Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port)));
+                                                  std::size_t length,
+                                                  std::size_t min_sendfile) {
+  uvpp::http::ServerOptions server_options;
+  server_options.sendfile_min_bytes = min_sendfile;
+  auto listened = uvpp::http::Server::Listen(
+      loop, Endpoint::LoopbackIpv4(static_cast<std::uint16_t>(port)), server_options);
   if (!listened) {
     std::fprintf(stderr, "listen: %s\n", uvpp::StrError(listened.error()).c_str());
     return nullptr;
@@ -383,7 +389,7 @@ std::shared_ptr<uvpp::http::Server> StartFileServer(Loop* loop, int port, int fd
   return server;
 }
 
-Task<void> ServerFileMain(Loop* loop, int port, std::string path) {
+Task<void> ServerFileMain(Loop* loop, int port, std::string path, std::size_t min_sendfile) {
   const int fd = ::open(path.c_str(), O_RDONLY);
   if (fd < 0) {
     std::fprintf(stderr, "open %s: %s\n", path.c_str(), std::strerror(errno));
@@ -398,14 +404,15 @@ Task<void> ServerFileMain(Loop* loop, int port, std::string path) {
     co_return;
   }
   const auto length = static_cast<std::size_t>(info.st_size);
-  auto server = StartFileServer(loop, port, fd, length);
+  auto server = StartFileServer(loop, port, fd, length, min_sendfile);
   if (server == nullptr) {
     ::close(fd);
     loop->Stop();
     co_return;
   }
-  std::printf("mode=server-file listening on 127.0.0.1:%d file=%s len=%zu\n",
-              static_cast<int>(server->local_endpoint().port()), path.c_str(), length);
+  std::printf("mode=server-file listening on 127.0.0.1:%d file=%s len=%zu min_sendfile=%zu\n",
+              static_cast<int>(server->local_endpoint().port()), path.c_str(), length,
+              min_sendfile);
   std::fflush(stdout);
   co_await server->Serve();
 }
@@ -1037,7 +1044,8 @@ int main(int argc, char** argv) {
   }
 
   if (options.mode == "server-file") {
-    UVPP_GO(loop.get(), ServerFileMain(loop.get(), options.port, options.file));
+    UVPP_GO(loop.get(), ServerFileMain(loop.get(), options.port, options.file,
+                                       options.min_sendfile));
     loop->Run();
     return 0;
   }

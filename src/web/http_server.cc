@@ -340,12 +340,6 @@ Task<Result<void>> RequestContext::Respond(const Response& head, std::string_vie
   co_return co_await connection_->WriteResponseHead(out, token);
 }
 
-// Below this the file is pulled into memory and the response leaves as one
-// writev: measured crossover is between 16 KB (in-memory 87% vs sendfile) and
-// 32 KB (sendfile 103%), so the boundary sits where sendfile is no longer slower
-// and not one byte earlier.
-constexpr std::size_t kSendFileMinBytes = 16 * 1024;
-
 Task<Result<void>> RequestContext::RespondFile(const Response& head, int in_fd,
                                                std::int64_t offset, std::size_t length,
                                                CancelToken token) {
@@ -354,9 +348,14 @@ Task<Result<void>> RequestContext::RespondFile(const Response& head, int in_fd,
   if (!IsValidHeaders(head.headers)) co_return Error(UV_EINVAL);
 
   // Small bodies: the file never reaches the kernel's send path. `sendfile` costs
-  // a second syscall and a page-cache lookup, and below the crossover that is
-  // more than the copy it saves.
-  if (length <= kSendFileMinBytes) {
+  // a second syscall plus a page-cache lookup, and below the crossover that is
+  // more than the copy it saves. The threshold is configurable because the
+  // crossover depends on the filesystem rather than on the machine alone.
+  const std::size_t min_sendfile =
+      options_ != nullptr ? options_->sendfile_min_bytes : 20 * 1024;
+  // Strictly below: the threshold itself was measured to favour sendfile, so the
+  // boundary point takes the zero-copy path.
+  if (length < min_sendfile) {
     std::string body(length, '\0');
     std::size_t got_total = 0;
     while (got_total < length) {

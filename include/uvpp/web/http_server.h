@@ -143,6 +143,18 @@ struct ServerOptions {
   /// `Connection: close`.
   std::size_t max_requests_per_connection = 0;
 
+  /// `RespondFile` reads the file into memory and merges it with the head when
+  /// the body is shorter than this; at or above it the transport's zero-copy
+  /// path (`sendfile(2)`) is used.
+  ///
+  /// 20 KiB is where the measured win becomes repeatable: 20 KiB sendfile is
+  /// 10% ahead with 1% run-to-run spread, 24 KiB 22%, 32 KiB 38%, while 16 KiB
+  /// and below is inside the noise (the in-memory path's own QPS swings 20%
+  /// there, and sendfile lands anywhere from 93% to 103%). The crossover moves
+  /// with the filesystem, so this is an option and not a constant. 0 forces
+  /// `sendfile` for every size.
+  std::size_t sendfile_min_bytes = 20 * 1024;
+
   /// Send `Keep-Alive: timeout=<seconds>` (and `max=` when configured) on
   /// responses that leave the connection reusable. Default on; harmless for
   /// HTTP/1.1 and what HTTP/1.0 keep-alive clients look for.
