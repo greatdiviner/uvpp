@@ -1,6 +1,6 @@
 # uvpp API 参考
 
-这是 [README](../README.md) 的完整版：逐模块的类型、线程约束与示例。入口与选型请先看 README。
+这是 [中文 README](../README.zh-CN.md) 的完整版：逐模块的类型、线程约束与示例。入口与选型请先看 [README](../README.md)（英文）或 [中文 README](../README.zh-CN.md)。本文为中文。
 
 ## 错误处理：只有错误码
 
