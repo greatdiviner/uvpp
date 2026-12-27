@@ -1,3 +1,42 @@
+## 5.14.2
+
+`perf(stream): hold small writes and batch them into one writev, plaintext too (v5.14.2)`
+
+Plaintext TCP had no batching at all: every echoed WebSocket message was one
+`write(2)` of 66 bytes, and `/proc/<pid>/io` confirmed exactly 1.000 write calls
+per message. `TlsStream` has held its records back since 5.13.4; `TcpStream` now
+does the same through `out_buf_`, flushed by a `uv_check_t` hook at the end of the
+loop iteration, by `Drain`/`Shutdown`/`Close`, and at 64 KiB, with
+`WriteShared`/`SendFile`/`TryWrite` flushing first so ordering never changes.
+
+Measured on the ping-pong WebSocket echo (16 connections, 64-byte payload,
+pipeline 8, same window, `/proc/<pid>/stat` for server CPU):
+
+| | before | after | uWebSockets |
+| --- | --- | --- | --- |
+| qps | 165k | **270-281k** | 354k |
+| user | 1.42 | 1.02 | 0.11 |
+| sys | 2.52 | **0.90** | 0.70 |
+| total | 3.94 us | **1.94 us** | 0.81 us |
+| write(2)/message | 1.000 | **0.130** | - |
+
+So the plaintext gap went from 47% to 79%, and the system time is now within
+0.2 us of uWebSockets. Flushing from a `Prepare` hook instead of `Check`, and
+flushing eagerly before a read, both measured worse (273k and 218k): the loop
+turn is the cheapest place to pay.
+
+`direct_fd_io` measured worse than the memory BIO under this batching and is not
+recommended: 135k vs 158k qps on WSS. OpenSSL reads a TLS record in two calls
+(5-byte header, then body), so a descriptor-direct socket BIO costs 2.1 recv
+calls per message and 43 bytes each, while the memory BIO gets the whole
+pipelined batch in a single 722-byte read. The option stays, the docs now say
+why it loses.
+
+Unit tests: 1033 tests, 35 failed - the same 35 PCDN failures as before. One
+existing assertion (`stream.writev_sends_segments_as_one_pooled_write`) assumed
+the segments reached a pooled buffer; they now reach the batch buffer, so it
+checks "not one allocation per write" instead of "exactly one".
+
 ## 5.14.1
 
 ### 可选的描述符直读路径（`TlsOptions::direct_fd_io`）：WSS 明文 81% → 83%

@@ -7,6 +7,7 @@
 #include <uvpp/core/detail/stream_state.h>
 #include <uvpp/core/handle.h>
 #include <uvpp/core/poll.h>
+#include <uvpp/core/phases.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -471,6 +472,12 @@ Task<Result<std::size_t>> TcpStream::SendFile(int in_fd, std::int64_t offset,
   if (in_fd < 0) co_return Error(UV_EBADF);
   uv_os_sock_t sock = 0;
   if (tcp_ == nullptr || tcp_->NativeSocket(&sock) != 0) co_return Error(UV_EBADF);
+  // sendfile(2) writes to the descriptor itself, so anything still held back
+  // has to go out first or it would land after the file body.
+  if (!out_buf_.empty()) {
+    auto flushed = co_await FlushBufferedAsync(token);
+    if (!flushed) co_return Error(flushed.error());
+  }
 
   off_t cursor = static_cast<off_t>(offset);
   std::size_t sent = 0;
@@ -502,6 +509,13 @@ Task<Result<std::size_t>> TcpStream::SendFile(int in_fd, std::int64_t offset,
   (void)token;
   co_return Error(UV_ENOSYS);
 #endif
+}
+
+TcpStream::~TcpStream() {
+  if (flush_check_ != nullptr) {
+    flush_check_->Stop();
+    flush_check_.reset();
+  }
 }
 
 bool TcpStream::IsOpen() const noexcept { return tcp_ && tcp_->IsOpen(); }
@@ -539,8 +553,94 @@ Task<Result<std::size_t>> TcpStream::ReadInto(std::string& dst, CancelToken toke
   co_return awaited;
 }
 
+void TcpStream::ScheduleFlush() {
+  if (flush_armed_) return;
+  auto arm = [this] { OnFlushCheck(); };
+  if (flush_check_ == nullptr) {
+    int error = 0;
+    auto created = Check::Create(loop(), arm, &error);
+    if (created == nullptr) return;
+    flush_check_ = std::move(created);
+  }
+  flush_armed_ = true;
+  (void)flush_check_->Start(arm);
+}
+
+void TcpStream::OnFlushCheck() {
+  flush_armed_ = false;
+  if (flush_check_ != nullptr) flush_check_->Stop();
+  // A full socket re-arms: the next loop turn tries again.
+  if (!FlushBuffered()) ScheduleFlush();
+}
+
+bool TcpStream::FlushBuffered() {
+  while (!out_buf_.empty()) {
+    if (!tcp_ || !tcp_->IsOpen()) {
+      out_buf_.clear();
+      return true;
+    }
+    const int rc = tcp_->TryWrite(std::string_view(out_buf_));
+    if (rc > 0) {
+      const auto taken = static_cast<std::size_t>(rc);
+      if (taken >= out_buf_.size()) {
+        out_buf_.clear();
+        return true;
+      }
+      out_buf_.erase(0, taken);
+      continue;
+    }
+    if (rc == 0) return false;
+    if (rc == UV_EAGAIN || rc == UV_ENOSPC) return false;
+    out_buf_.clear();  // dead socket: the close path reports it
+    return true;
+  }
+  return true;
+}
+
+Task<Result<void>> TcpStream::FlushBufferedAsync(CancelToken token) {
+  if (out_buf_.empty()) co_return Result<void>{};
+  std::string data = std::move(out_buf_);
+  out_buf_.clear();
+  const std::string_view one(data);
+  const std::span<const std::string_view> parts(&one, 1);
+  auto written = co_await WriteVUncorked(parts, std::move(token));
+  if (!written) co_return Error(written.error());
+  co_return Result<void>{};
+}
+
 Task<Result<std::size_t>> TcpStream::WriteV(std::span<const std::string_view> parts,
                                             CancelToken token) {
+  if (!tcp_ || !tcp_->IsOpen()) {
+    co_return Error(UV_EPIPE);
+  }
+  std::size_t total = 0;
+  for (const std::string_view& part : parts) {
+    total += part.size();
+  }
+  if (total == 0) {
+    co_return std::size_t{0};
+  }
+  // Nothing held back and nothing to batch with: a large write goes straight to
+  // the kernel instead of being copied into a buffer that would flush at once.
+  if (out_buf_.empty() && total >= kEagerFlushBytes) {
+    co_return co_await WriteVUncorked(parts, std::move(token));
+  }
+  for (const std::string_view& part : parts) {
+    out_buf_.append(part.data(), part.size());
+  }
+  if (out_buf_.size() >= kEagerFlushBytes) {
+    auto flushed = co_await FlushBufferedAsync(std::move(token));
+    if (!flushed) co_return Error(flushed.error());
+  } else {
+    // Leave it in the buffer: the next read that would block, the loop turn,
+    // an explicit `Drain`, `Shutdown` or `Close` takes it out.
+    ScheduleFlush();
+  }
+  co_return total;
+}
+
+Task<Result<std::size_t>> TcpStream::WriteVUncorked(std::span<const std::string_view> parts,
+                                                    CancelToken token) {
   if (!tcp_ || !tcp_->IsOpen()) {
     co_return Error(UV_EPIPE);
   }
@@ -609,6 +709,9 @@ Task<Result<std::size_t>> TcpStream::WriteV(std::span<const std::string_view> pa
 
 int TcpStream::TryWrite(std::string_view data) {
   if (!tcp_ || !tcp_->IsOpen()) return UV_EPIPE;
+  // Held bytes would be passed by whatever this call writes; answer EAGAIN so
+  // the caller takes the ordered `WriteV` path instead.
+  if (!out_buf_.empty()) return UV_EAGAIN;
   return tcp_->TryWrite(data);
 }
 
@@ -619,6 +722,12 @@ Task<Result<std::size_t>> TcpStream::WriteShared(std::shared_ptr<const ByteBuffe
   }
   if (!owner) {
     co_return Error(UV_EINVAL);
+  }
+  // Bytes already accepted by `WriteV` must reach the socket before these ones,
+  // or a corked batch would jump the queue.
+  if (!out_buf_.empty()) {
+    auto flushed = co_await FlushBufferedAsync(token);
+    if (!flushed) co_return Error(flushed.error());
   }
   auto ready = co_await AwaitWritable(token);
   if (!ready) {
@@ -639,11 +748,17 @@ Task<Result<std::size_t>> TcpStream::WriteShared(std::shared_ptr<const ByteBuffe
   co_return size;
 }
 
-std::size_t TcpStream::WriteQueueSize() const noexcept { return tcp_ ? tcp_->WriteQueueSize() : 0; }
+std::size_t TcpStream::WriteQueueSize() const noexcept {
+  return (tcp_ ? tcp_->WriteQueueSize() : 0) + out_buf_.size();
+}
 
 Task<Result<void>> TcpStream::Drain(std::size_t low, CancelToken token) {
   if (!tcp_) {
     co_return Error(UV_EBADF);
+  }
+  if (!out_buf_.empty()) {
+    auto flushed = co_await FlushBufferedAsync(token);
+    if (!flushed) co_return Error(flushed.error());
   }
   DrainAwaiter<Tcp> awaiter(tcp_.get(), low, std::move(token));
   auto awaited = co_await awaiter;
@@ -660,6 +775,10 @@ Task<Result<void>> TcpStream::Shutdown(CancelToken token) {
   if (!tcp_ || !tcp_->IsOpen()) {
     co_return Result<void>{};  // already gone: half close is a no-op
   }
+  if (!out_buf_.empty()) {
+    auto flushed = co_await FlushBufferedAsync(token);
+    if (!flushed) co_return Error(flushed.error());
+  }
   ShutdownAwaiter<Tcp> awaiter(tcp_.get(), std::move(token));
   auto awaited = co_await awaiter;
   co_return awaited;
@@ -671,6 +790,7 @@ Task<Result<void>> TcpStream::WaitClosed(CancelToken token) {
 }
 
 void TcpStream::Close() noexcept {
+  if (!out_buf_.empty()) FlushBuffered();  // cannot suspend here: best effort
   if (tcp_) {
     tcp_->Close();
   }

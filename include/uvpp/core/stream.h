@@ -311,6 +311,8 @@ class UVPP_API Listener {
 // --- TCP ----------------------------------------------------------------------
 
 /// `Tcp` seen as a `Stream`.
+class Check;
+
 class UVPP_API TcpStream final : public Stream {
  public:
   static std::shared_ptr<TcpStream> Create(std::shared_ptr<Tcp> tcp);
@@ -356,11 +358,39 @@ class UVPP_API TcpStream final : public Stream {
   Task<Result<void>> Shutdown(CancelToken token = {}) override;
   Task<Result<void>> WaitClosed(CancelToken token = {}) override;
   void Close() noexcept override;
+  ~TcpStream() override;
 
  private:
   explicit TcpStream(std::shared_ptr<Tcp> tcp) noexcept;
 
+  /// The plain `writev`-first path, with no holding back. `WriteV` is the corked
+  /// facade, and it calls this one when the buffer crosses the eager threshold,
+  /// when the caller wrote something too large to copy, and from every flush.
+  Task<Result<std::size_t>> WriteVUncorked(std::span<const std::string_view> parts,
+                                           CancelToken token);
+
+  /// Hands as much of `out_buf_` to the kernel as `uv_try_write` will take.
+  /// Returns true once the buffer is empty; false means "socket full, retry
+  /// later". Best effort: it never suspends, so it is safe from `Close`.
+  bool FlushBuffered();
+  /// Drains `out_buf_` through the real write path, which does suspend.
+  Task<Result<void>> FlushBufferedAsync(CancelToken token);
+  void ScheduleFlush();
+  void OnFlushCheck();
+
+  /// Above this size the buffer goes out at once instead of waiting for the
+  /// next read: a large response must not sit in a holding buffer that nobody
+  /// is going to drain.
+  static constexpr std::size_t kEagerFlushBytes = 64 * 1024;
+
   std::shared_ptr<Tcp> tcp_;
+  /// Bytes accepted by `WriteV` and not yet handed to the kernel. Batching the
+  /// replies of one pipelined read burst into a single `writev` is worth ~2 us
+  /// of system time per message on a WebSocket echo (1.00 -> ~0.15 write(2)
+  /// calls per message), the same win `TlsStream` gets from its record cork.
+  std::string out_buf_;
+  std::shared_ptr<Check> flush_check_;
+  bool flush_armed_ = false;
 };
 
 /// A listening socket seen as a `Listener`.

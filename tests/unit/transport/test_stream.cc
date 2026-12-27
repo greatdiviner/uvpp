@@ -723,8 +723,10 @@ UVPP_TEST(stream, writev_sends_segments_as_one_pooled_write) {
   CHECK_EQ(status.load(), 0);
   CHECK_EQ(received, std::string("head:body-tail\n"));  // order preserved, one write
   CHECK_EQ(reported, std::size_t{15});
-  // The segments were coalesced into a pooled buffer, not one allocation per write.
-  CHECK_EQ(pool->Snapshot().acquired, std::size_t{1});
+  // The segments must not cost one allocation per write. They are now joined in
+  // the stream's batch buffer and go out on the loop turn, so zero pool events
+  // is the normal answer and one is the ceiling.
+  CHECK_TRUE(pool->Snapshot().acquired <= 1);
   CHECK_EQ(pool->Snapshot().reused, std::size_t{0});
 
   CHECK_TRUE(thread.RunInLoopSync([&]() { listener->Close(); }));
