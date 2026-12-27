@@ -6,6 +6,8 @@
 
 #include <libpq-fe.h>
 
+#include <atomic>
+#include <chrono>
 #include <coroutine>
 #include <memory>
 #include <string>
@@ -15,6 +17,8 @@
 #include <uvpp/core/error.h>
 #include <uvpp/core/loop.h>
 #include <uvpp/core/poll.h>
+#include <uvpp/core/timer.h>
+#include <uvpp/core/work.h>
 #include <uvpp/store/postgres/pg_error.h>
 #include <uvpp/store/postgres/pg_timeout.h>
 
@@ -41,6 +45,10 @@ std::string FallbackConnectMessage(int code) {
       return "postgres: connect failed: " + StrError(code);
   }
 }
+
+/// `pg.cancel.sent` / `pg.cancel.timeout` 的进程级计数（PG6 接 MetricSink）。
+std::atomic<std::uint64_t> g_cancel_sent{0};
+std::atomic<std::uint64_t> g_cancel_timeout{0};
 
 // ---------------------------------------------------------------- FdAwaitable
 
@@ -137,6 +145,30 @@ const char* ConnStateName(ConnState state) noexcept {
   return "idle";
 }
 
+const char* TxStatusName(TxStatus status) noexcept {
+  switch (status) {
+    case TxStatus::kIdle:
+      return "idle";
+    case TxStatus::kActive:
+      return "active";
+    case TxStatus::kInTx:
+      return "in_tx";
+    case TxStatus::kInError:
+      return "in_error";
+    case TxStatus::kUnknown:
+      return "unknown";
+  }
+  return "unknown";
+}
+
+std::uint64_t CancelSentCount() noexcept {
+  return g_cancel_sent.load(std::memory_order_relaxed);
+}
+
+std::uint64_t CancelTimeoutCount() noexcept {
+  return g_cancel_timeout.load(std::memory_order_relaxed);
+}
+
 ConnectParamList BuildConnectParams(const ConnectionOptions& options) {
   ConnectParamList list;
   auto add = [&list](const char* key, const std::string& value) {
@@ -193,22 +225,26 @@ Task<Result<std::shared_ptr<Connection>>> Connection::Create(Loop* loop, Connect
   if (loop == nullptr) co_return Error(UV_EINVAL);
   if (token.cancelled()) co_return Error(CancelReasonOrCanceled(token));
 
-  // 一条预算覆盖「TCP + TLS + 认证 + 会话初始化」全程：中途任何一步被取消都按同一原因返回。
-  auto deadline = Timeout::Arm(loop, token, options.connect_timeout);
-  if (!deadline) co_return Error(deadline.error());
-
   auto impl = std::make_unique<Impl>();
   impl->loop = loop;
   impl->options = std::move(options);
   auto connection = std::shared_ptr<Connection>(new Connection(std::move(impl)));
 
-  auto compiled = co_await connection->Connect(deadline->token());
+  // 阶段预算在 `Connect` 里按段起表：建连（TCP + TLS + 认证）用 `connect_timeout`，
+  // 五条会话 `SET` 用 `session_timeout`（任务书 §13.2）。
+  auto compiled = co_await connection->Connect(token);
   if (!compiled) {
     // Connection 在这里销毁；原文必须在这之前拷出去，否则调用方什么都看不到。
     // 超时 / 取消是本地判定，libpq 还没写错误信息，给一句按错误码生成的兜底文案。
     if (error_text != nullptr) {
       const std::string& detail = connection->last_error();
-      *error_text = detail.empty() ? FallbackConnectMessage(compiled.error()) : detail;
+      if (!detail.empty()) {
+        *error_text = detail;
+      } else if (connection->state() == ConnState::kSession && compiled.error() == UV_ETIMEDOUT) {
+        *error_text = "postgres: session init timed out";
+      } else {
+        *error_text = FallbackConnectMessage(compiled.error());
+      }
     }
     co_return Error(compiled.error());
   }
@@ -218,6 +254,12 @@ Task<Result<std::shared_ptr<Connection>>> Connection::Create(Loop* loop, Connect
 Task<Result<void>> Connection::Connect(CancelToken token) {
   Impl& impl = *impl_;
   PgConn* raw = nullptr;
+
+  // 阶段预算之一：建连（TCP + TLS + 认证）。这一段结束（`PQsetnonblocking` 之后）就
+  // `Disarm` 停表，下面会话初始化单独起 `session_timeout`（任务书 §13.2）。
+  auto connect_budget = Timeout::Arm(impl.loop, token, impl.options.connect_timeout);
+  if (!connect_budget) co_return Error(connect_budget.error());
+  const CancelToken connect_token = connect_budget->token();
 
   // 1) 参数数组（不用 conninfo 字符串，免得转义问题）。
   ConnectParamList params = BuildConnectParams(impl.options);
@@ -284,8 +326,8 @@ Task<Result<void>> Connection::Connect(CancelToken token) {
       impl.poll = Poll::FromFd(impl.loop, fd, &create_error);
       if (impl.poll == nullptr) co_return fail(create_error < 0 ? create_error : UV_EIO);
     }
-    if (token.cancelled()) co_return Error(CancelReasonOrCanceled(token));
-    const int status = co_await FdAwaitable(impl.poll.get(), events, token);
+    if (connect_token.cancelled()) co_return Error(CancelReasonOrCanceled(connect_token));
+    const int status = co_await FdAwaitable(impl.poll.get(), events, connect_token);
     if (status < 0) co_return Error(status);
   }
 
@@ -304,6 +346,13 @@ Task<Result<void>> Connection::Connect(CancelToken token) {
     if (impl.poll == nullptr) co_return fail(create_error < 0 ? create_error : UV_EIO);
   }
 
+  // 阶段预算之二：五条会话 `SET`（`session_timeout`，默认 3000 ms）。到点直接失败返回，
+  // 不发 cancel：此时还没有业务语句在途，`Create` 失败后连接整体销毁。
+  connect_budget->Disarm();
+  auto session_budget = Timeout::Arm(impl.loop, token, impl.options.session_timeout);
+  if (!session_budget) co_return Error(session_budget.error());
+  const CancelToken session_token = session_budget->token();
+
   // 5) 五条会话 SET：一次多语句发送，随后按 §9 的循环读到 NULL，每条必须是 COMMAND_OK。
   //
   // 这里不复用 Execute：Execute 走 $n 参数化路径（$n 扫描会把 SET 文本里的 $ 当占位符），
@@ -318,8 +367,8 @@ Task<Result<void>> Connection::Connect(CancelToken token) {
       const int flushed = PQflush(raw);
       if (flushed == 0) break;
       if (flushed < 0) co_return fail(UV_EPIPE);
-      if (token.cancelled()) co_return Error(CancelReasonOrCanceled(token));
-      const int status = co_await FdAwaitable(impl.poll.get(), Poll::kWritable, token);
+      if (session_token.cancelled()) co_return Error(CancelReasonOrCanceled(session_token));
+      const int status = co_await FdAwaitable(impl.poll.get(), Poll::kWritable, session_token);
       if (status < 0) co_return Error(status);
     }
 
@@ -327,8 +376,8 @@ Task<Result<void>> Connection::Connect(CancelToken token) {
     for (;;) {
       if (PQconsumeInput(raw) == 0) co_return fail(UV_EPIPE);
       if (PQisBusy(raw) == 0) break;
-      if (token.cancelled()) co_return Error(CancelReasonOrCanceled(token));
-      const int status = co_await FdAwaitable(impl.poll.get(), Poll::kReadable, token);
+      if (session_token.cancelled()) co_return Error(CancelReasonOrCanceled(session_token));
+      const int status = co_await FdAwaitable(impl.poll.get(), Poll::kReadable, session_token);
       if (status < 0) co_return Error(status);
     }
 
@@ -375,7 +424,74 @@ const SqlError& Connection::last_sql_error() const noexcept {
   return impl_ ? impl_->last_sql_error : kEmpty;
 }
 
+void Connection::RequestCancel() noexcept {
+  if (!impl_ || impl_->handle == nullptr || impl_->loop == nullptr) return;
+  // `PQgetCancel` 把 host/port/pid/secret 复制进 PGcancel：必须在 `PQfinish` 之前取出来，
+  // 取完之后工作线程只碰 PGcancel、不碰 PGconn（`PGcancel` 本身是线程安全的，§13.1）。
+  PGcancel* cancel = PQgetCancel(impl_->handle);
+  if (cancel == nullptr) return;
+
+  // 只由 loop 线程读写：Work 的 after 回调与 Timer 回调都跑在 loop 上。
+  struct Progress {
+    bool done = false;
+    bool timed_out = false;
+  };
+  auto progress = std::make_shared<Progress>();
+  Loop* loop = impl_->loop;
+  const std::chrono::milliseconds limit = impl_->options.cancel_timeout;
+
+  // `PQcancel` 是阻塞调用（自己建 TCP 连到服务端发 CancelRequest），时限只能"计时不打断"：
+  // 到点记一次 pg.cancel.timeout，工作线程里的 PQcancel 仍会跑完并自行释放 PGcancel。
+  std::shared_ptr<Timer> timer;
+  if (limit.count() > 0) {
+    int create_error = 0;
+    timer = Timer::Create(loop, &create_error);
+    if (timer != nullptr) {
+      std::shared_ptr<Progress> guard = progress;
+      const int started = timer->Start(limit, [guard]() {
+        if (guard->done || guard->timed_out) return;
+        guard->timed_out = true;
+        g_cancel_timeout.fetch_add(1, std::memory_order_relaxed);
+      });
+      if (started < 0) timer.reset();
+    }
+  }
+
+  std::shared_ptr<Work> work = Work::Submit(
+      loop,
+      [cancel]() {
+        // Work 线程：发送 CancelRequest（不等结果），无论成败都在这里释放 PGcancel。
+        char errbuf[256];
+        (void)PQcancel(cancel, errbuf, sizeof(errbuf));
+        PQfreeCancel(cancel);
+      },
+      [progress, timer](int /*status*/) {
+        progress->done = true;
+        if (timer != nullptr) timer->Stop();
+      });
+  if (work == nullptr) {
+    // 队列没收下：工作函数不会跑，PGcancel 还在我们手里。
+    PQfreeCancel(cancel);
+    if (timer != nullptr) timer->Stop();
+    return;
+  }
+  g_cancel_sent.fetch_add(1, std::memory_order_relaxed);
+}
+
 Task<Result<QueryResult>> Connection::Execute(const Query& query, CancelToken token) {
+  return ExecuteImpl(query, token, false);
+}
+
+Task<Result<void>> Connection::ExecuteControl(std::string_view sql, CancelToken token) {
+  auto query = Query::Make(sql, std::span<const Param>());
+  if (!query) co_return Error(query.error());
+  auto executed = co_await ExecuteImpl(query.value(), token, true);
+  if (!executed) co_return Error(executed.error());
+  co_return Result<void>();
+}
+
+Task<Result<QueryResult>> Connection::ExecuteImpl(const Query& query, CancelToken token,
+                                                  bool allow_in_error) {
   Impl& impl = *impl_;
   PgConn* raw = impl.handle;
   // 本地小 lambda，只同步调用（不进任何协程帧）：传输级失败一律先毒化再关连接。
@@ -388,13 +504,23 @@ Task<Result<QueryResult>> Connection::Execute(const Query& query, CancelToken to
     co_return Error(impl.state == ConnState::kPoisoned ? UV_EPIPE : UV_EPROTO);
   }
   // 事务已废（PQTRANS_INERROR）：libpq 的权威判据，后面的语句都会被服务端以 25P02 拒，
-  // 必须由调用方先 ROLLBACK。这里连接还活着，不 Poison。
-  if (PQtransactionStatus(raw) == PQTRANS_INERROR) co_return Error(UV_EPIPE);
+  // 必须由调用方先 ROLLBACK。这里连接还活着，不 Poison。控制语句（ROLLBACK）走
+  // `allow_in_error` 通道放行。
+  if (!allow_in_error && PQtransactionStatus(raw) == PQTRANS_INERROR) co_return Error(UV_EPIPE);
   if (PQstatus(raw) != CONNECTION_OK) co_return Error(close_and_fail(UV_EPIPE));
 
   auto deadline = Timeout::Arm(impl.loop, token, impl.options.command_timeout);
   if (!deadline) co_return Error(deadline.error());
   const CancelToken budget = deadline->token();
+
+  // 超时 / 调用方取消：语句还在服务端跑，先发 CancelRequest（Work 线程池，不阻塞 loop），
+  // 再作废连接（取消之后连接状态不再可信）；其它 poll 错误（如 POLLERR）直接作废。
+  auto abort_statement = [this, &budget](int status) {
+    if (budget.cancelled()) RequestCancel();
+    Poison();
+    Close();
+    return status;
+  };
 
   // Poll 与建连共用同一个句柄（见 Impl::poll 的注释）；建连阶段一次都没等过 fd 时补建。
   if (impl.poll == nullptr) {
@@ -428,7 +554,7 @@ Task<Result<QueryResult>> Connection::Execute(const Query& query, CancelToken to
     if (flushed == 0) break;
     if (flushed < 0) co_return Error(close_and_fail(UV_EPIPE));
     const int status = co_await FdAwaitable(impl.poll.get(), Poll::kWritable, budget);
-    if (status < 0) co_return Error(close_and_fail(status));
+    if (status < 0) co_return Error(abort_statement(status));
   }
 
   // 3) + 4) DrainUntilReady：consumeInput 必须一直读到 PQisBusy 为假——
@@ -437,7 +563,7 @@ Task<Result<QueryResult>> Connection::Execute(const Query& query, CancelToken to
     if (PQconsumeInput(raw) == 0) co_return Error(close_and_fail(UV_EPIPE));
     if (PQisBusy(raw) == 0) break;
     const int status = co_await FdAwaitable(impl.poll.get(), Poll::kReadable, budget);
-    if (status < 0) co_return Error(close_and_fail(status));
+    if (status < 0) co_return Error(abort_statement(status));
   }
 
   // 5) 取结果：循环到 NULL（§9.1-3/4：只取一次或出错不取干净，下条查询读到残留、静默错位）。
@@ -503,6 +629,22 @@ void Connection::Poison() noexcept {
 int Connection::transaction_status() const noexcept {
   if (!impl_ || impl_->handle == nullptr) return PQTRANS_UNKNOWN;
   return static_cast<int>(PQtransactionStatus(impl_->handle));
+}
+
+TxStatus Connection::transaction_state() const noexcept {
+  if (!impl_ || impl_->handle == nullptr) return TxStatus::kUnknown;
+  switch (PQtransactionStatus(impl_->handle)) {
+    case PQTRANS_IDLE:
+      return TxStatus::kIdle;
+    case PQTRANS_ACTIVE:
+      return TxStatus::kActive;
+    case PQTRANS_INTRANS:
+      return TxStatus::kInTx;
+    case PQTRANS_INERROR:
+      return TxStatus::kInError;
+    default:
+      return TxStatus::kUnknown;
+  }
 }
 
 PgConn* Connection::handle() const noexcept { return impl_ ? impl_->handle : nullptr; }

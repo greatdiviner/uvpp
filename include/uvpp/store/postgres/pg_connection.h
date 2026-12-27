@@ -63,7 +63,14 @@ struct ConnectionOptions {
   std::string application_name = "uvpp";
   std::string options;              ///< 透传服务端，如 "-c statement_timeout=10s"
   std::chrono::milliseconds connect_timeout{5000};
+  /// 五条会话 `SET` 的独立预算（任务书 §13.2）：与 `connect_timeout` 分开起表，卡在握手
+  /// 不会吃掉初始化预算，反之亦然。
+  std::chrono::milliseconds session_timeout{3000};
   std::chrono::milliseconds command_timeout{10000};
+  /// `PQcancel` 自身时限（任务书 §13.2）：`Work` 线程里的 `PQcancel` 是阻塞调用，环上只
+  /// 计时不打断——到点记一次 `CancelTimeoutCount()`（`pg.cancel.timeout`），工作线程仍会
+  /// 自己跑完并释放 `PGcancel`。
+  std::chrono::milliseconds cancel_timeout{1000};
 };
 
 /// `PQconnectStartParams` 的 keyword / value 参数数组（顺序固定，逐项可单测）。
@@ -87,6 +94,22 @@ UVPP_API ConnectParamList BuildConnectParams(const ConnectionOptions& options);
 /// 再改这些 GUC，归还连接时也不得 `DISCARD ALL`。
 UVPP_API std::string_view SessionInitSql() noexcept;
 
+/// `PQtransactionStatus` 的语义化镜像（`PLAN-POSTGRES` §14-4）。
+enum class TxStatus {
+  kIdle,     ///< `PQTRANS_IDLE`：不在事务里
+  kActive,   ///< `PQTRANS_ACTIVE`：命令在途（只在执行过程中短暂出现）
+  kInTx,     ///< `PQTRANS_INTRANS`：事务中，可继续执行
+  kInError,  ///< `PQTRANS_INERROR`：事务已废，业务 `Execute` 一律 `UV_EPIPE`，只能 ROLLBACK
+  kUnknown,  ///< `PQTRANS_UNKNOWN`：连接已坏 / 无连接
+};
+
+UVPP_API const char* TxStatusName(TxStatus status) noexcept;
+
+/// `pg.cancel.sent` 的进程级计数：已提交到 `Work` 线程池的 `PQcancel` 次数（PG6 接 MetricSink）。
+UVPP_API std::uint64_t CancelSentCount() noexcept;
+/// `pg.cancel.timeout` 的进程级计数：`PQcancel` 超过 `cancel_timeout` 仍未返回的次数。
+UVPP_API std::uint64_t CancelTimeoutCount() noexcept;
+
 /// 连接状态：只有 `kReady` 允许 `Execute`。
 enum class ConnState {
   kIdle,      ///< 未建连 / 已关闭
@@ -97,6 +120,9 @@ enum class ConnState {
 };
 
 UVPP_API const char* ConnStateName(ConnState state) noexcept;
+
+class Lease;
+class Transaction;
 
 /// 一条连接（非线程安全，只在自己的 loop 线程上使用）。
 class UVPP_API Connection final : public std::enable_shared_from_this<Connection> {
@@ -163,6 +189,9 @@ class UVPP_API Connection final : public std::enable_shared_from_this<Connection
   /// `PQtransactionStatus` 的原始值（`PQTRANS_IDLE` / `PQTRANS_INTRANS` / `PQTRANS_INERROR`）。
   int transaction_status() const noexcept;
 
+  /// `PQtransactionStatus` 的语义枚举（`TxStatus::kInError` 即事务已废）。
+  TxStatus transaction_state() const noexcept;
+
   /// 底层句柄（`store` 内部与适配层用；对外不要持有）。
   PgConn* handle() const noexcept;
 
@@ -170,8 +199,23 @@ class UVPP_API Connection final : public std::enable_shared_from_this<Connection
   struct Impl;
   explicit Connection(std::unique_ptr<Impl> impl) noexcept;
 
-  /// 建连状态机本体（`Create` 里调用，协程帧挂在 `Create` 的 timeout 上）。
+  /// 建连状态机本体（`Create` 里调用）：建连段用 `connect_timeout`、会话初始化段用
+  /// `session_timeout` 两段独立预算（§13.2）。
   Task<Result<void>> Connect(CancelToken token);
+
+  /// `Execute` 的本体：`allow_in_error` 为真时放行 `PQTRANS_INERROR`（只给 `ROLLBACK` 用）。
+  Task<Result<QueryResult>> ExecuteImpl(const Query& query, CancelToken token, bool allow_in_error);
+
+  /// 控制语句通道（`BEGIN` / `COMMIT` / `ROLLBACK`）：不发参数、允许穿过 `PQTRANS_INERROR`
+  /// 拦截。只开放给 `Transaction` 与 `Lease` 归还路径，业务 SQL 走 `Execute`。
+  Task<Result<void>> ExecuteControl(std::string_view sql, CancelToken token = {});
+
+  /// 把 `PQcancel` 提交到 `Work` 线程池（不阻塞 loop、不等结果，回调里 `PQfreeCancel`）。
+  /// `Execute` 超时 / 取消时调用；先取 `PGcancel` 副本再关连接，工作线程不碰 `PGconn`。
+  void RequestCancel() noexcept;
+
+  friend class Lease;
+  friend class Transaction;
 
   std::unique_ptr<Impl> impl_;
 };

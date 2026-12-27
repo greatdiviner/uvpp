@@ -1302,7 +1302,8 @@ if(UVPP_BUILD_TESTS)
   # PGTEST_DSN 门控，随 PG4 落地。
   if(UVPP_POSTGRES)
     target_sources(uvpp_tests PRIVATE tests/unit/store/test_pg_error.cc tests/unit/store/test_pg_result.cc
-                                     tests/unit/store/test_pg_param.cc tests/unit/store/test_pg_connection.cc)
+                                     tests/unit/store/test_pg_param.cc tests/unit/store/test_pg_connection.cc
+                                     tests/unit/store/test_pg_tx.cc)
   endif()
   if(UVPP_TLS AND UVPP_DTLS)
     target_sources(uvpp_tests PRIVATE tests/unit/transport/test_dtls.cc)

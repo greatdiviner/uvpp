@@ -50,11 +50,11 @@
 | ✅ **PG1** | T0 | 目录树、`UVPP_POSTGRES` option、`find_package` + 版本断言、`UVPP_HAS_POSTGRES`、空实现、`uvpp/store.h` 空壳伞头、`check_layers.py` 登记（`store` 模块 + `pcdn → store`）、测试登记、`cancel.h:142` 注释修订 | 无 | ON/OFF 双构型构建通过（本机 libpq 14.25 头/库可真实编过 ON 构型，**不连库**）；OFF 时 `nm` 无 `uvpp::store::postgres` 且无 `PQ` 未定义符号、链接线无 `-lpq`；层检查 0 new violation |
 | ✅ **PG2** | T1 | `pg_connection.{h,cc}` 建连状态机（参数数组 + `PQconnectStartParams`/`PQconnectPoll` + `Poll` 挂载 + 五条 `SET` + `hostaddr` 规避 DNS 阻塞）、`pg_timeout.h` | PG1 | 建连不阻塞 loop（并发 `SleepFor` 时序用例）；`sslmode` 六值参数正确进参数数组；五条 `SET` 文本单测；真库断言（`current_setting`）随 PG4 集成、本地标待环境 |
 | ✅ **PG3** | T2、T3、T4 | `Execute` 五步（send / `PQflush` 三态 / `PQconsumeInput` 读尽 / `PQisBusy` / `PQgetResult` 循环到 NULL）+ `DrainUntilReady` + 多结果集 `QueryResult`；`pg_result.{h,cc}`（OID 表、`RawText()`、越界计数、`FromText`）、`pg_param.h`（`Param`/`Query::Make`）、`pg_error.{h,cc}`（`SqlError`/`ErrorKind`/`Classify`）；单测 §19.1 / §19.2 / §19.3 全部（**不连库**） | PG2 | 19.1 的 12 组 + 19.2 的 8 组 + 19.3 的 3 组全绿；§9.1 十条逐条有注释/用例对照；ASan 干净 |
-| **PG4** | T5、T7 | `Transaction`/`RetryTransaction`、`Lease` 脏队列异步复位、`Timeout` + `PQcancel` 走 `Work`、阶段预算 | PG3 | 事务三态计数；`PQTRANS_INERROR` 入口拦 `UV_EPIPE`；析构不执行 IO（评审锚点）；`PQcancel` 只在 Work 线程（评审锚点）；集成用例 19.4 的 1–12 由 `PGTEST_DSN` 门控，本地标待环境 |
+| ✅ **PG4** | T5、T7 | `Transaction`/`RetryTransaction`、`Lease` 归还路径与析构异步复位、`Timeout` + `PQcancel` 走 `Work` 线程池、阶段预算（connect / session / command / cancel）、事务与取消计数；假 PostgreSQL 后端 `fake_pg_server.h`（不连库也能把 `Execute` 真路径/超时/取消/事务跑起来） | PG3 | 事务三态计数；`PQTRANS_INERROR` 入口拦 `UV_EPIPE`；析构不执行 IO（评审锚点）；`PQcancel` 只在 Work 线程（评审锚点）；真库集成 19.4 的 1–12 由 `PGTEST_DSN` 门控，本地标待环境（见 §6.4） |
 | **PG5** | T6 | `pg_pool.{h,cc}`（FIFO 等待、`acquire_timeout`、`CancelToken`、`SELECT 1` 校验一次重取、`53300` 1 s 冷却、`Lease`/`Release`、per-loop） | PG4 | 池状态机（等待/超时/取消/冷却/校验）用可注入假连接或门控真库覆盖（19.4 的 13–14 真库部分待环境）；归还路径必检 `PQtransactionStatus`；`Lease` 帧销毁归还用例 |
 | **PG6** | T8 | `pg_client.{h,cc}` 门面、`pcdn/resource/pg_port.h` `PgPoolPort` 适配、`docs/sql/0001_pcdn_catalog.sql` 导出 + 一致性测试、`metrics::MetricSink` 指标、`PgCatalog` 契约测试、压测门控 | PG3–PG5 | `PgCatalog` 在假 `PgCommandPort` 与 `PgPoolPort`（真库门控）上跑同一套契约测试；假端口部分本地可跑；19.5 压测标待环境；层检查通过 |
 
-**进度**：PG1 ✅（v5.9.4）；PG2 ✅（v5.10.0）；PG3 ✅（v5.11.0）；PG4–PG6 未开工。
+**进度**：PG1 ✅（v5.9.4）；PG2 ✅（v5.10.0）；PG3 ✅（v5.11.0）；PG4 ✅（v5.12.0）；PG5–PG6 未开工。
 
 合成工作量按任务书约 **16.5 人日**（仅作排期参考，不承诺工期）。
 
@@ -195,6 +195,38 @@
 - `Execute` 的超时 / 取消目前直接作废连接：`PQcancel` 走 `Work` 先 cancel 再关在 PG4（T7）。
 - PG4–PG6 未开工（事务 / `RetryTransaction` / `PQcancel` + 阶段预算 / 连接池 / 客户端门面 + `PgPoolPort` + `PgSchemaSql` 导出）。
 - 非 Linux 平台无 libpq，ON 构型只实测 Linux x86_64；OFF 构型不受影响。
+
+---
+
+## 6.4 PG4 落地记录（v5.12.0）
+
+| 项 | 落地情况 |
+| --- | --- |
+| 阶段预算（`pg_connection.cc` `Connect`） | `ConnectionOptions` 新增 `session_timeout{3000}`、`cancel_timeout{1000}`。`Connect` 先 `Timeout::Arm(loop, token, connect_timeout)` 走 TCP + TLS + 认证 → `PQsetnonblocking` 后 `Disarm` → 再起 `session_timeout` 盖五条会话 `SET`。`Create` 的 `error_text` 依次取 `last_error()`、`state==kSession && UV_ETIMEDOUT → "postgres: session init timed out"`、`FallbackConnectMessage`（建连超时仍 `"postgres: connect timed out"`） |
+| `TxStatus` / 计数 | `TxStatus{kIdle,kActive,kInTx,kInError,kUnknown}` + `TxStatusName` + `Connection::transaction_state()`（映射 `PQTRANS_*`，`transaction_status()` 原始值保留）；`CancelSentCount()` / `CancelTimeoutCount()` 进程级原子计数（`pg.cancel.sent` / `pg.cancel.timeout`，PG6 接 MetricSink） |
+| `RequestCancel()`（§13.1） | `PQgetCancel` → `Progress{done,timed_out}`（`shared_ptr`，只由 loop 线程读写）→ `cancel_timeout > 0` 时 `Timer::Start`（到点置 `timed_out` 并 `CancelTimeoutCount()+1`，只计时不打断）→ `Work::Submit(loop, [cancel]{ char errbuf[256]; PQcancel(cancel, errbuf, sizeof); PQfreeCancel(cancel); }, after)` 在 Work 线程发 CancelRequest、不等结果、不碰 `PGconn` 与 loop 对象；`after` 回调在 loop 线程 `Stop` 表。`Submit` 返回空（队列未收下）时 loop 线程 `PQfreeCancel` + 停表，不计数。成功提交 `CancelSentCount()+1` |
+| `ExecuteImpl` / `ExecuteControl`（§13.2、§14-4） | `Execute` → `ExecuteImpl(query, token, false)`；私有 `ExecuteControl(sql, token)` 用 `Query::Make(sql, 空参数)` 再 `ExecuteImpl(..., true)`（控制语句无 `$n`）。入口 `!allow_in_error && PQtransStatus==INERROR → UV_EPIPE`（不 Poison）。传输入口 kWritable（flush 等）/ kReadable（consume 等）`status < 0` 统一走 `abort_statement`：预算已取消 → 先 `RequestCancel()` 再 `Poison()+Close()`，返回原因码；其它错误直接 `Poison()+Close()` |
+| `Lease`（`pg_pool.{h,cc}`） | `Lease::Adopt(conn)` 无池租约（复位后直接 `Close()`）。`Lease::~Lease`：仍持连接 → loop 为空或 `IsClosed()` 则同步 `Poison()+Close()`，否则 `Spawn(loop, ResetAndReturn(conn, pool))` 游离协程异步归还（`shared_ptr` 按值进帧）；move 赋值覆盖旧租约也走同一路径。`co_await Release()` 显式等待并返回 `ROLLBACK` 错误码。`ResetAndReturn` 归还顺序（§15-3）：`state==kReady && transaction_state()!=kIdle` → `ExecuteControl("ROLLBACK")`（成功才计 `pg.tx.rollback`；不执行 `DISCARD ALL`）→ `healthy()` 且有池交 `Pool::Return`，否则 `Poison()+Close()`。PG4 的 `Pool::Return` 只 `Close()`（池不可创建，`pool_` 恒空），PG5 换成入空闲队列 |
+| `Transaction`（`pg_pool.{h,cc}`） | `Begin(Lease, level)`：空租约 `UV_EINVAL`、`!healthy()` `UV_EPIPE`（都不发 SQL）、否则 `ExecuteControl("BEGIN ISOLATION LEVEL " + IsolationLevelName(level))`，成功后 `active_`/`needs_rollback_`/`lease_.in_transaction_` 置位并 `NoteTxBegin()`。`Execute` 非活动 `UV_EPROTO`，否则直通 `conn.Execute`（`INERROR` 由连接层拦成 `UV_EPIPE`）。`Commit`/`Rollback` 非活动 `UV_EPROTO`；无论成败清三个标志（`COMMIT` 之后归还路径不再发 `ROLLBACK`）；成功分别计 `pg.tx.commit` / `pg.tx.rollback`。`~Transaction` 只置 `needs_rollback_`、不做 IO（评审锚点：析构不 await、不发 SQL） |
+| 计数（`pg_pool.cc`） | `TxBeginCount()` / `TxCommitCount()` / `TxRollbackCount()` / `TxRetryCount()` + `NoteTxRetry()`（原子，relaxed）；`pg.tx.rollback` 只计**执行成功**的 `ROLLBACK`（显式与归还路径的隐式各一次，同一事务不重复计） |
+| `RetryTransaction`（`pg_pool.h` 内联） | `Fn fn` **按值**收进协程帧（惰性 `Task` 按引用收临时 lambda 会悬空）。`max_attempts < 1 → UV_EINVAL`；`Acquire` / `Begin` 失败不重试直接返回；`fn` 成功 → `Commit`（失败取 `Commit` 的错误，含 `COMMIT` 时的 `40001`）；`fn` 失败 → 先 `Rollback` 再取 `fn` 的错误；`last_error != SqlErrorCode(kRetryable)` 立即返回；`attempt < max_attempts` 时 `NoteTxRetry()`；`max_attempts` 是总尝试次数 |
+| 测试：`fake_pg_server.h` | `tests/unit/store/fake_pg_server.h`，阻塞 socket + 自有线程（accept 线程 + 每连接线程；POSIX / Winsock 双 shim），只实现 libpq 客户端子集：SSLRequest 回 `N`、Startup 应答（AuthenticationOk + 10 条 ParameterStatus + `BackendKeyData(4242, 987654321)` + `ReadyForQuery('I')`）、CancelRequest（16 字节 / code `80877102`）记账 + `WaitCancelRequest`、Simple Query 按 `;` 拆条（会话初始化五条 `SET`）、Extended Query `P/B/D/E/S/C/H`、事务状态 `I/T/E` 跟踪（事务内 SQL 错 → `E`，`ROLLBACK` → `I`，错误后忽略到 `Sync`）、`Result::Silent()` 一个字节都不回但保持连接（超时/取消用）；可替换 `Handler(sql)`，记录全部 SQL（`CountQueries`）与 `DropClients()` |
+| 测试：`test_pg_tx.cc`（13 条，登记到 `CMakeLists.txt` 的 `if(UVPP_POSTGRES)` 块） | ① `execute_returns_decoded_rows`：`Execute` 真五步走假服务端取两行两列（int4 7 / text alice、NULL、bob，列名/OID，`kReady`）② `sql_error_keeps_connection_usable`：`23505` → `SqlErrorCode(kConflict)=UV_EEXIST` + 快照 `sqlstate/message` + 连接仍 `kReady` 且下一条 `SELECT 1` 成功 ③ `command_timeout_sends_cancel_request_and_poisons`：150 ms 超时 → `UV_ETIMEDOUT` + `Poison` + 假服务端收到 CancelRequest `pid=4242 secret=987654321` + `CancelSentCount()+1` + `CancelTimeoutCount` 不变 ④ `session_timeout_is_a_separate_budget_from_connect`：`connect_timeout=5000ms`、`session_timeout=150ms`、SET 不回 → `UV_ETIMEDOUT` + `error_text=="postgres: session init timed out"` + 耗时 < 3 s ⑤–⑦ `Timeout::Arm` 三条：到点 `UV_ETIMEDOUT` + `expired()`；父取消 `UV_ECANCELED` 保留父原因且 `expired()==false`；零预算只镜像父 token ⑧ `transaction_begin_execute_commit_and_counters`：`BEGIN ISOLATION LEVEL serializable` 进 SQL、事务内 `SELECT 1`、`Commit` 后 `kIdle`/非活动/不再多发 `ROLLBACK`、三计数各 +1/+1/0、Adopt 归还后连接关闭 ⑨ `inerror_blocks_execute_until_rollback`：事务内 `23505` → 服务端 `'E'` → `transaction_state()==kInError` 且 `healthy()` 仍真；再 `Execute → UV_EPIPE`；`Rollback` → `kIdle`；随后 `SELECT 1` 恢复；服务端只见 1 次 `ROLLBACK` ⑩ `transaction_destructor_rolls_back_asynchronously`：`repeatable read` 事务不提交直接出作用域 → 归还路径游离协程补 `ROLLBACK` 一次、`TxRollbackCount()+1`、连接关闭 ⑪ `begin_rejects_empty_and_unhealthy_lease`：空租约 `UV_EINVAL`、Poison 后 `UV_EPIPE`、服务端 0 条 `BEGIN` ⑫ `pool_create_is_still_not_supported_in_pg4`：`Pool::Create → UV_ENOTSUP`（并编译期实例化 `RetryTransaction` 模板体）⑬ `real_database_commit_rollback_inerror_cancel`：`PGTEST_DSN` 门控（支持 libpq URL 与 key=value），覆盖 §19.4 的 7–10；未设 DSN 打印 `[  SKIP  ]` 并返回 |
+
+**评审锚点对照**：
+
+- 「析构不执行 IO」：`~Transaction` 仅置 `needs_rollback_`；`~Lease` 不 `co_await`（真异步归还交给 `Spawn` 游离协程，loop 已停则同步 `Poison()+Close()`）。用例 ⑩ 锁定「析构后 ROLLBACK 才到达服务端」。
+- 「`PQcancel` 只在 Work 线程」：`RequestCancel` 里 `PQcancel`/`PQfreeCancel` 只出现在 `Work::Submit` 的 `work` 函数（线程池）中；loop 线程只做 `PQgetCancel`、计时与 `Stop` 表。
+
+**实测（本机 Linux x86_64 / g++ 11.4 / libpq 14.25，无 postgres 服务端）**：ON 构型 **1243 项 0 失败**；默认 OFF 构型 **1105 项 0 失败**；`./build-pg/uvpp_tests pg_` 60 条 0 失败（47 基线 + 13 新增，其中真库 1 条 SKIP）；ASan + UBSan 独立小二进制（`test_main.cc` + `test_support.cc` + `test_pg_{error,result,param,connection,tx}.cc`，`-fsanitize=address,undefined`，LSan 开）**54 项 0 失败、无 ASan/UBSan 报告（`ASAN_OPTIONS=detect_leaks=0`：`FramePool` 的线程本地帧缓存是进程退出不归还的既有设计，`detect_leaks=1` 会把缓存块报成泄漏，PG2 既有 `ConnectOnce` 用例同样报，非本批新增）**；`check_layers.py` 0 new violation（42 grandfathered）；`check_include_guards.py` 211 头；OFF 产物 `nm build/libuvpp.a` 无 `uvpp::store::postgres` / `PQconnect*`，`build.ninja` 无 `-lpq`。
+
+**🟡 未做 / 待环境（显式列出）**：
+
+- §19.4 真库集成 1–12：1–6（PG2/PG3 范围）与 11（`pg_terminate_backend`）仍**待环境**；7–10 已落成 `PGTEST_DSN` 门控用例（普通表 `pg4_probe` 跨连接可见/回滚不可见/INERROR/`pg_sleep(10)` + 200 ms 超时），本机无 postgres 服务端 → **未经实跑**，不写成运行通过。
+- `RetryTransaction` 的整段重试语义依赖 `Pool::Acquire`：PG4 的 `Pool::Create` 仍 `UV_ENOTSUP`，只做模板体编译期实例化（`&RetryBodyProbe`），运行路径随 PG5 的真池用例验收（含 `40001` 重试，§19.4-12）。
+- `pg.cancel.timeout` 计数接线已就位（`cancel_timeout` 到点 `CancelTimeoutCount()+1`），但没有能让 `PQcancel` 真卡住的取消目标（假服务端立即收下 CancelRequest），该分支**未实测递增**。
+- `Pool` 本体（FIFO 等待 / `acquire_timeout` / `SELECT 1` 校验重取 / `53300` 冷却 / `Return` 入空闲队列）、`pg_client.cc` 门面、`PgPoolPort`、`PgSchemaSql`、MetricSink 接线：**PG5–PG6**。
+- 非 Linux 平台无 libpq，ON 构型只实测 Linux x86_64；OFF 构型不受影响。`fake_pg_server.h` 的 Winsock 分支只做了编译期 shim（与 `test_support.cc` 同一写法），未在 Windows 实跑。
 
 ---
 
