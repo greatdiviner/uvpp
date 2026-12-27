@@ -630,6 +630,9 @@ struct Connection::Impl {
   /// when it is both large and the majority of the buffer.
   std::string buffer;
   std::size_t read_pos = 0;
+  /// Backing store for `ReadMessageView` when the payload cannot be borrowed
+  /// from `buffer` (compressed, fragmented, or split across reads).
+  std::string borrow_backing;
   bool closed = false;
   bool close_sent = false;
   std::uint16_t close_code = 0;
@@ -712,6 +715,48 @@ struct Connection::Impl {
       read_pos = 0;
     }
     co_return Result<void>();
+  }
+
+  /// True when the very next frame is already complete inside `buffer` and can
+  /// be handed out without copying: unfragmented, uncompressed, a data frame,
+  /// and its whole payload present. Reports where the payload starts and how
+  /// long it is, without consuming anything.
+  bool PeekFastFrame(Opcode* opcode, std::size_t* offset, std::size_t* size) const {
+    const std::size_t avail = buffer.size() - read_pos;
+    if (avail < 2) return false;
+    const auto* p = reinterpret_cast<const unsigned char*>(buffer.data() + read_pos);
+    const auto b0 = p[0];
+    const auto b1 = p[1];
+    if ((b0 & 0x80) == 0) return false;   // fragmented
+    if ((b0 & 0x70) != 0) return false;   // RSV set: compressed or reserved
+    const auto op = static_cast<Opcode>(b0 & 0x0f);
+    if (op != Opcode::kText && op != Opcode::kBinary) return false;
+    const bool masked = (b1 & 0x80) != 0;
+    if (masked == is_client) return false;  // wrong direction
+    const std::uint64_t short_length = b1 & 0x7f;
+    std::size_t header = 2;
+    if (short_length == 126) {
+      header += 2;
+    } else if (short_length == 127) {
+      header += 8;
+    }
+    if (masked) header += 4;
+    if (avail < header) return false;
+    std::uint64_t length = short_length;
+    if (short_length == 126) {
+      length = ReadBE(p + 2, 2);
+      if (length < 126) return false;
+    } else if (short_length == 127) {
+      if ((p[2] & 0x80) != 0) return false;
+      length = ReadBE(p + 2, 8);
+      if (length <= 0xffff) return false;
+    }
+    if (length > options.max_message_bytes) return false;
+    if (avail < header + length) return false;
+    *opcode = op;
+    *offset = read_pos + header;
+    *size = static_cast<std::size_t>(length);
+    return true;
   }
 
   /// Zero-coroutine parse when the buffer already holds the whole frame header.
@@ -963,6 +1008,11 @@ struct Connection::Impl {
     co_await WriteCloseQuiet(close_code, {});
     co_return Error(code);
   }
+  /// Same as `Fail` for callers that do not return a `Message`.
+  Task<Result<void>> FailVoid(int code, std::uint16_t close_code) {
+    co_await WriteCloseQuiet(close_code, {});
+    co_return Error(code);
+  }
 };
 
 Connection::Connection() : impl_(std::make_unique<Impl>()) {}
@@ -1196,6 +1246,45 @@ Task<Result<Message>> Connection::ReadMessage(CancelToken token) {
     ++impl_->messages_delivered;
     co_return message;
   }
+}
+
+Task<Result<BorrowedMessage>> Connection::ReadMessageView(CancelToken token) {
+  if (impl_->closed) co_return Error(UV_EOF);
+  if (impl_->options.max_messages > 0 &&
+      impl_->messages_delivered >= impl_->options.max_messages) {
+    auto failed = co_await impl_->FailVoid(UV_EPERM, 1008);
+    co_return Error(failed.error());
+  }
+
+  // Zero copy: the next frame is whole in the read buffer, so unmask it where it
+  // lies and hand out a view. This is the echo case, and the reason this API
+  // exists -- uWebSockets hands its callbacks exactly this shape.
+  Opcode opcode = Opcode::kText;
+  std::size_t offset = 0;
+  std::size_t size = 0;
+  if (impl_->PeekFastFrame(&opcode, &offset, &size)) {
+    char* const dst = impl_->buffer.data() + offset;
+    if (!impl_->is_client) {
+      unsigned char key[4];
+      std::memcpy(key, impl_->buffer.data() + offset - 4, 4);
+      UnmaskInPlace(dst, size, key, 0);
+    }
+    if (impl_->options.validate_utf8 && opcode == Opcode::kText &&
+        !ValidUtf8(std::string_view(dst, size))) {
+      auto failed = co_await impl_->FailVoid(UV_EPROTO, 1007);
+      co_return Error(failed.error());
+    }
+    impl_->read_pos = offset + size;
+    ++impl_->messages_delivered;
+    co_return BorrowedMessage{opcode, std::string_view(dst, size), true};
+  }
+
+  // Everything else keeps the owned path: compressed, fragmented, or a payload
+  // split across reads. The move is free, so this costs one allocation at most.
+  auto owned = co_await ReadMessage(std::move(token));
+  if (!owned) co_return Error(owned.error());
+  impl_->borrow_backing = std::move(owned->payload);
+  co_return BorrowedMessage{owned->opcode, std::string_view(impl_->borrow_backing), true};
 }
 
 Task<Result<void>> Connection::WriteMessage(Opcode opcode, std::string_view payload,

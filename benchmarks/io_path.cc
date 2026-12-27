@@ -581,8 +581,32 @@ std::shared_ptr<uvpp::http::Server> StartWsServer(Loop* loop, int port) {
   server->OnWebSocket("/ws", [](uvpp::http::RequestContext& ctx,
                                 std::shared_ptr<uvpp::ws::Connection> socket) -> Task<void> {
     (void)ctx;
+    // `WS_ECHO_OWNED=1` keeps the allocating read path so the two can be
+    // compared in the same binary; the default borrows the payload, which is
+    // the zero-allocation shape this benchmark exists to measure.
+    if (std::getenv("WS_ECHO_OWNED") != nullptr) {
+      for (;;) {
+        auto message = co_await socket->ReadMessage();
+        if (!message) co_return;
+        const auto opcode = (*message).opcode;
+        if (opcode == uvpp::ws::Opcode::kClose) co_return;
+        if (uvpp::ws::IsControl(opcode)) continue;  // ping/pong already answered
+        const std::uint64_t seen = g_ws_messages.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (g_ws_target != 0 && seen >= g_ws_target) {
+          const double secs = (static_cast<double>(uv_hrtime() - g_ws_t0_ns)) / 1e9;
+          std::printf("  server messages=%llu elapsed=%.3fs qps=%.0f\n",
+                      static_cast<unsigned long long>(seen), secs,
+                      secs > 0 ? static_cast<double>(seen) / secs : 0.0);
+          std::fflush(stdout);
+          socket->stream()->loop()->Stop();
+          co_return;
+        }
+        auto wrote = co_await socket->WriteMessage(opcode, (*message).payload);
+        if (!wrote) co_return;
+      }
+    }
     for (;;) {
-      auto message = co_await socket->ReadMessage();
+      auto message = co_await socket->ReadMessageView();
       if (!message) co_return;
       const auto opcode = (*message).opcode;
       if (opcode == uvpp::ws::Opcode::kClose) co_return;

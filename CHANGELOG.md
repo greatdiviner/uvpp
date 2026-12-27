@@ -1,3 +1,23 @@
+## 5.15.2 — 2026-12-27
+
+### 借用式读接口 `ReadMessageView`
+
+新增 `Connection::ReadMessageView()`，返回 `BorrowedMessage`（`string_view` 指向连接
+的读缓冲）。单帧、未压缩、且整帧已在缓冲里的情况就地 unmask 并直接交出视图，
+**echo 路径的每消息分配从 1.005 次降到 0.15 次**。压缩、分片、跨读三次情况自动回退到
+owned 路径（视图指向连接自己的暂存串），语义与 `ReadMessage` 一致。
+
+这是 uWebSockets 交给回调的那种形状：它的 `consume` 就是在共享缓冲上切消息，零分配
+零拷贝。`ReadMessage` 保持原样不动，两个接口并存——需要简单就继续用 owned 版。
+
+生命周期是明确的：`payload` 只在下一次读（`ReadMessage` / `ReadMessageView` 或任何
+消费输入的动作）之前有效。要让它活得更久，调用方自己 copy。
+
+bench 默认走新接口（`WS_ECHO_OWNED=1` 可切回 owned 版，同一个二进制内对比）。
+
+实测（窗口污染严重，只报同窗口比值）：明文 315–324k vs uWS 377k（84–86 %），
+WSS 250k vs uWS 262k+（95 %）。4 KiB 与 permessage-deflate 场景 `errors=0`。
+
 ## 5.15.1 — 2026-12-27
 
 ### 每消息第二次分配消失；帧头改成栈数组

@@ -127,6 +127,21 @@ struct Message {
   bool IsControl() const { return ws::IsControl(opcode); }
 };
 
+/// A message borrowed from the connection's read buffer: no allocation, no copy.
+/// `payload` stays valid only until the next read on this connection
+/// (`ReadMessage`, `ReadMessageView`, or anything else that consumes input) and
+/// is invalidated by closing it. Copy it if it has to outlive that.
+///
+/// This is the shape a callback-based server hands out, and it is what makes the
+/// difference against one that returns an owned string per message. Use
+/// `ReadMessage` when simplicity matters more than the allocation.
+struct BorrowedMessage {
+  Opcode opcode = Opcode::kText;
+  std::string_view payload{};
+  bool fin = true;
+  bool IsControl() const { return ws::IsControl(opcode); }
+};
+
 namespace detail {
 
 /// What the handshake decided about `permessage-deflate`. Separate from `Options`
@@ -181,6 +196,15 @@ class UVPP_API Connection {
   /// Next data message. `UV_EOF` means the transport died without a close frame;
   /// a clean close arrives as a message with `Opcode::kClose`.
   Task<Result<Message>> ReadMessage(CancelToken token = {});
+
+  /// Same as `ReadMessage` but borrows the payload instead of copying it.
+  ///
+  /// A single unfragmented, uncompressed frame that already lies whole in the
+  /// read buffer is unmasked in place and handed out as a `string_view`, so the
+  /// echo path allocates nothing. Everything else (compressed, fragmented, or
+  /// split across reads) falls back to the owned path and the view points at the
+  /// connection's own scratch string.
+  Task<Result<BorrowedMessage>> ReadMessageView(CancelToken token = {});
 
   /// Sends one text or binary message as a single unfragmented frame.
   Task<Result<void>> WriteMessage(Opcode opcode, std::string_view payload,
