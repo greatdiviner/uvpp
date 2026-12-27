@@ -544,6 +544,16 @@ Task<void> ServerFileMain(Loop* loop, int port, std::string path, std::size_t mi
 // `/ws` echoes every data message back verbatim. Same 64-byte payload as echo,
 // so the gap between echo and ws-echo is the frame layer's cost.
 
+/// Messages echoed, so the server can report CPU per message on exit: on a
+/// single-loop server the wall clock is the client's queue, and only CPU tells
+/// you whether the server itself is the ceiling.
+std::atomic<std::uint64_t> g_ws_messages{0};
+/// Optional self-stop: `WS_ECHO_MSGS=N` makes the echo server stop after N
+/// messages and print CPU per message. Wall-clock throughput on a shared box is
+/// dominated by whatever else runs on it; CPU per message is not.
+std::uint64_t g_ws_target = 0;
+std::uint64_t g_ws_t0_ns = 0;
+
 std::shared_ptr<uvpp::http::Server> StartWsServer(Loop* loop, int port) {
   uvpp::http::ServerOptions server_options;
   server_options.idle_timeout = std::chrono::milliseconds(0);
@@ -573,6 +583,16 @@ std::shared_ptr<uvpp::http::Server> StartWsServer(Loop* loop, int port) {
       const auto opcode = (*message).opcode;
       if (opcode == uvpp::ws::Opcode::kClose) co_return;
       if (uvpp::ws::IsControl(opcode)) continue;  // ping/pong already answered
+      const std::uint64_t seen = g_ws_messages.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (g_ws_target != 0 && seen >= g_ws_target) {
+        const double secs = (static_cast<double>(uv_hrtime() - g_ws_t0_ns)) / 1e9;
+        std::printf("  server messages=%llu elapsed=%.3fs qps=%.0f\n",
+                    static_cast<unsigned long long>(seen), secs,
+                    secs > 0 ? static_cast<double>(seen) / secs : 0.0);
+        std::fflush(stdout);
+        socket->stream()->loop()->Stop();
+        co_return;
+      }
       auto wrote = co_await socket->WriteMessage(opcode, (*message).payload);
       if (!wrote) co_return;
     }
@@ -581,6 +601,10 @@ std::shared_ptr<uvpp::http::Server> StartWsServer(Loop* loop, int port) {
 }
 
 Task<void> WsServerMain(Loop* loop, int port) {
+  if (const char* target = std::getenv("WS_ECHO_MSGS"); target != nullptr && target[0] != '\0') {
+    g_ws_target = std::strtoull(target, nullptr, 10);
+    g_ws_t0_ns = uv_hrtime();
+  }
   auto server = StartWsServer(loop, port);
   if (server == nullptr) {
     loop->Stop();
@@ -1221,7 +1245,24 @@ int main(int argc, char** argv) {
     g_counting.store(true, std::memory_order_relaxed);
     if (ws_prof) StartProfiler();
 #endif
+    struct rusage ws_before {};
+    struct rusage ws_after {};
+    getrusage(RUSAGE_SELF, &ws_before);
     loop->Run();
+    getrusage(RUSAGE_SELF, &ws_after);
+    {
+      const std::uint64_t msgs = g_ws_messages.load(std::memory_order_relaxed);
+      const auto delta = [](long a, long b) { return static_cast<double>(b) - static_cast<double>(a); };
+      const double user_us = delta(ws_before.ru_utime.tv_sec * 1000000L + ws_before.ru_utime.tv_usec,
+                                   ws_after.ru_utime.tv_sec * 1000000L + ws_after.ru_utime.tv_usec);
+      const double sys_us = delta(ws_before.ru_stime.tv_sec * 1000000L + ws_before.ru_stime.tv_usec,
+                                  ws_after.ru_stime.tv_sec * 1000000L + ws_after.ru_stime.tv_usec);
+      const double n = msgs == 0 ? 1.0 : static_cast<double>(msgs);
+      std::printf("  server messages=%llu cpu/message user=%.2fus sys=%.2fus total=%.2fus\n",
+                  static_cast<unsigned long long>(msgs), user_us / n, sys_us / n,
+                  (user_us + sys_us) / n);
+      std::fflush(stdout);
+    }
 #if defined(UVPP_BENCH_HAS_DLADDR)
     g_counting.store(false, std::memory_order_relaxed);
     if (ws_prof) {

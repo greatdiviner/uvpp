@@ -431,7 +431,12 @@ class StreamReadAwaiter {
         // backpressure by stopping the read once the queue is deep enough.
         slot->status = status;
         if (status == 0) {
-          slot->chunks.emplace_back(data.data(), data.size());
+          if (slot->sink != nullptr && slot->queued() == 0) {
+            // ReadInto(): the bytes go straight into the caller's buffer.
+            slot->sink->append(data.data(), data.size());
+          } else {
+            slot->chunks.emplace_back(data.data(), data.size());
+          }
         } else {
           // libuv stops reading on EOF/error by itself.
           slot->listening = false;
@@ -513,6 +518,199 @@ class StreamReadAwaiter {
 template <CallbackTransport Stream>
 inline StreamReadAwaiter<Stream> ReadFrom(Stream* stream) noexcept {
   return StreamReadAwaiter<Stream>(stream);
+}
+
+/// `co_await ReadIntoFrom(tcp, buffer)` - one chunk appended to |dst|.
+///
+/// Same contract as `ReadFrom()`, except the bytes never become a `std::string`
+/// of their own: the read callback appends them straight into |dst|, so a chunk
+/// costs one copy instead of a malloc plus two copies. `dst` must stay alive and
+/// untouched until the co_await finishes, and must not be a buffer the stream
+/// itself owns.
+///
+/// Returns the number of bytes appended (0 only when the peer sent nothing at
+/// all, which does not happen on a successful read).
+///
+/// Cancellation is the one case where |dst| may already hold part of a chunk:
+/// the bytes were handed over by libuv before the cancel landed, so they cannot
+/// be un-taken. A cancelled reader is expected to drop the connection.
+template <CallbackTransport Stream>
+class StreamReadIntoAwaiter {
+ public:
+  StreamReadIntoAwaiter(Stream* stream, std::string* dst, CancelToken token) noexcept
+      : stream_(stream), dst_(dst), before_(dst != nullptr ? dst->size() : 0), token_(std::move(token)) {}
+
+  ~StreamReadIntoAwaiter() {
+    hook_.Reset();
+    if (slot_raw_ != nullptr) {
+      slot_raw_->sink = nullptr;
+      slot_raw_->Abandon();
+    }
+    if (slot_) {
+      slot_->Abandon();
+    }
+  }
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+  void OnToken(CancelToken token) noexcept { if (!token_.valid()) token_ = std::move(token); }
+
+  bool await_ready() noexcept {
+    if (stream_ == nullptr || dst_ == nullptr) return true;
+    if constexpr (requires(Stream* s) { s->ReadSlotPtr(); }) {
+      detail::ReadSlot* slot = stream_->ReadSlotPtr();
+      if (slot != nullptr && slot->has_cached_chunk()) {
+        slot_raw_ = slot;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool await_suspend(std::coroutine_handle<> handle) {
+    if (stream_ == nullptr || dst_ == nullptr) {
+      return false;
+    }
+    if (token_.cancelled()) {
+      return false;
+    }
+    if constexpr (requires(Stream* s) { s->ReadSlotPtr(); }) {
+      return SuspendOnStreamSlot(handle);
+    } else {
+      // A transport without a read slot has no place to put a sink, so this
+      // falls back to the owning-slot path (one extra copy, same semantics).
+      return SuspendOnOwnSlot(handle);
+    }
+  }
+
+  Result<std::size_t> await_resume() noexcept {
+    // `before_` was taken when the co_await expression was built: a sink write
+    // appends straight into |dst|, so the size can only be compared against a
+    // value captured before the wait started.
+    const std::size_t before = before_;
+    if (slot_raw_ != nullptr) {
+      detail::ReadSlot* slot = slot_raw_;
+      slot_raw_ = nullptr;
+      slot->sink = nullptr;
+      const bool aborted = slot->aborted;
+      slot->aborted = false;
+      slot->completed = false;
+      if (aborted) {
+        slot->ClearQueued();
+        slot->status = 0;
+        return Error(UV_ECANCELED);
+      }
+      while (slot->queued() != 0) {
+        dst_->append(slot->TakeFront());
+      }
+      if (slot->status < 0) {
+        return Error(slot->status);
+      }
+      return dst_->size() - before;
+    }
+    if (!slot_) {
+      return token_.cancelled() ? Result<std::size_t>(Error(UV_ECANCELED))
+                                : Result<std::size_t>(Error(UV_EINVAL));
+    }
+    if (slot_->aborted) {
+      return Error(UV_ECANCELED);
+    }
+    stream_->ReadStop();
+    if (slot_->error < 0) {
+      return Error(slot_->error);
+    }
+    dst_->append(slot_->result);
+    return dst_->size() - before;
+  }
+
+ private:
+  bool SuspendOnStreamSlot(std::coroutine_handle<> handle) {
+    detail::ReadSlot* slot = stream_->ReadSlotPtr();
+    if (slot == nullptr) {
+      return false;
+    }
+    slot->Rearm(handle);
+    slot->sink = dst_;
+    slot_raw_ = slot;
+    if (!slot->listening) {
+      const int rc = stream_->ReadStart([slot](int status, std::string_view data) {
+        if (slot->aborted) {
+          return;
+        }
+        slot->status = status;
+        if (status == 0) {
+          if (slot->sink != nullptr && slot->queued() == 0) {
+            slot->sink->append(data.data(), data.size());
+          } else {
+            slot->chunks.emplace_back(data.data(), data.size());
+          }
+        } else {
+          slot->listening = false;
+        }
+        slot->Complete();
+        if (status == 0 && slot->queued() >= slot->depth) {
+          if (slot->uv_stream != nullptr) uv_read_stop(slot->uv_stream);
+          slot->listening = false;
+        }
+      });
+      if (rc < 0) {
+        slot->sink = nullptr;
+        slot->Fail(rc);
+        return false;
+      }
+      slot->listening = true;
+    }
+    if (token_.valid()) {
+      hook_ = detail::HookRegistration(token_.state(), [slot, stream = stream_]() {
+        stream->ReadStop();
+        slot->sink = nullptr;
+        slot->Cancel();
+      });
+    }
+    return true;
+  }
+
+  bool SuspendOnOwnSlot(std::coroutine_handle<> handle) {
+    auto slot = std::make_shared<detail::IoSlot<std::string>>();
+    slot->Arm(handle);
+    const int rc = stream_->ReadStart([slot](int status, std::string_view data) {
+      if (slot->aborted || slot->abandoned()) {
+        return;
+      }
+      slot->error = status;
+      if (status == 0) {
+        slot->result.assign(data.data(), data.size());
+      }
+      slot->Complete();
+    });
+    if (rc < 0) {
+      slot->error = rc;
+      return false;
+    }
+    slot_ = slot;
+    if (token_.valid()) {
+      hook_ = detail::HookRegistration(token_.state(), [slot, stream = stream_]() {
+        stream->ReadStop();
+        slot->Cancel();
+      });
+    }
+    return true;
+  }
+
+  Stream* stream_ = nullptr;
+  std::string* dst_ = nullptr;
+  /// |dst|'s size when the co_await expression was built.
+  std::size_t before_ = 0;
+  Loop* loop_ = nullptr;
+  CancelToken token_;
+  std::shared_ptr<detail::IoSlot<std::string>> slot_;
+  detail::ReadSlot* slot_raw_ = nullptr;
+  detail::HookRegistration hook_;
+};
+
+template <CallbackTransport Stream>
+inline StreamReadIntoAwaiter<Stream> ReadIntoFrom(Stream* stream, std::string& dst,
+                                                  CancelToken token = {}) noexcept {
+  return StreamReadIntoAwaiter<Stream>(stream, &dst, std::move(token));
 }
 
 /// `co_await ReadFrom(tcp, token)` - same, with an explicit token.

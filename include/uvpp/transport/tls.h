@@ -168,6 +168,10 @@ class UVPP_API TlsStream final : public Stream {
   Endpoint peer_endpoint() const override;
 
   Task<Result<std::string>> ReadChunk(CancelToken token = {}) override;
+  /// Decrypts straight into |dst|: the reusable 16 KiB plaintext buffer stays
+  /// internal, so an encrypted read costs one decrypt plus one append and no
+  /// per-message allocation.
+  Task<Result<std::size_t>> ReadInto(std::string& dst, CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
                                    CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,

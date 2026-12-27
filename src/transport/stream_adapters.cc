@@ -292,6 +292,22 @@ Task<Result<std::string>> Stream::Read(CancelToken token) {
   co_return chunk;
 }
 
+Task<Result<std::size_t>> Stream::ReadInto(std::string& dst, CancelToken token) {
+  if (!pending_.empty()) {
+    dst.append(pending_);
+    const std::size_t n = pending_.size();
+    pending_.clear();
+    co_return n;
+  }
+  const std::size_t before = dst.size();
+  auto chunk = co_await ReadChunk(token);
+  if (!chunk) {
+    co_return Error(chunk.error());
+  }
+  dst.append(*chunk);
+  co_return dst.size() - before;
+}
+
 Task<Result<std::string>> Stream::ReadExactly(std::size_t bytes, CancelToken token) {
   std::string out;
   out.reserve(bytes);
@@ -509,6 +525,17 @@ Task<Result<std::string>> TcpStream::ReadChunk(CancelToken token) {
     co_return Error(UV_EOF);
   }
   auto awaited = co_await ReadFrom(tcp_.get(), std::move(token));
+  co_return awaited;
+}
+
+Task<Result<std::size_t>> TcpStream::ReadInto(std::string& dst, CancelToken token) {
+  if (!tcp_ || !tcp_->IsOpen()) {
+    co_return Error(UV_EOF);
+  }
+  if (!pending_.empty()) {
+    co_return co_await Stream::ReadInto(dst, std::move(token));
+  }
+  auto awaited = co_await ReadIntoFrom(tcp_.get(), dst, std::move(token));
   co_return awaited;
 }
 

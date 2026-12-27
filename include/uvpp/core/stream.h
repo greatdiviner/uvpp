@@ -117,6 +117,18 @@ class UVPP_API Stream {
   /// reading the transport. `UV_EOF` when the peer closed its side.
   Task<Result<std::string>> Read(CancelToken token = {});
 
+  /// One chunk appended to |dst|; returns how many bytes were appended.
+  ///
+  /// The same contract as `Read()`, but the bytes land in the caller's buffer
+  /// instead of an owned string: on a transport with a read slot (TCP, pipe) the
+  /// read callback appends libuv's buffer straight into |dst|, so a chunk costs
+  /// one copy instead of a malloc plus two. That is worth ~0.6 us per 4 KiB
+  /// message, which is a fifth of the gap to uWebSockets on a WebSocket echo.
+  ///
+  /// `dst` must outlive the call and must not be a buffer the stream itself
+  /// owns. `UV_EOF` when the peer closed; |dst| is untouched in that case.
+  virtual Task<Result<std::size_t>> ReadInto(std::string& dst, CancelToken token = {});
+
   /// Writes |parts| in order as one write. Returns the total number of bytes.
   ///
   /// Segments are coalesced into a pooled buffer (one copy, one `uv_write`, one
@@ -315,6 +327,9 @@ class UVPP_API TcpStream final : public Stream {
   Endpoint peer_endpoint() const override;
 
   Task<Result<std::string>> ReadChunk(CancelToken token = {}) override;
+  /// Reads straight into |dst| through the read slot's sink: libuv's buffer is
+  /// appended to the caller's, with no intermediate `std::string`.
+  Task<Result<std::size_t>> ReadInto(std::string& dst, CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
                                    CancelToken token = {}) override;
 

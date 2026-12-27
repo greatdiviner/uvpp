@@ -523,6 +523,14 @@ struct TlsStream::Impl {
   std::string flush_buf;
   /// Reused merge buffer for `WriteV` (head + body become one record).
   std::string merge_buf;
+  /// Reused plaintext buffer for `ReadChunk`. A 4 KiB message used to allocate
+  /// and zero 16 KiB here on every read, which is a large share of why encrypted
+  /// throughput lagged plaintext by 40%: the buffer keeps its capacity, so a read
+  /// is one decrypt and no allocation. `ReadInto()` skips it entirely.
+  std::string plain_buf;
+  /// Reused ciphertext buffer for `PumpCiphertext`: the inner stream appends
+  /// straight into it (see `Stream::ReadInto`), then one `BIO_write` takes it.
+  std::string cipher_buf;
 };
 
 TlsStream::TlsStream(std::shared_ptr<Stream> inner, std::shared_ptr<TlsContext> context,
@@ -614,34 +622,59 @@ Task<Result<void>> TlsStream::FlushPending(CancelToken token) {
   for (;;) {
     const std::size_t pending = static_cast<std::size_t>(BIO_ctrl_pending(impl_->wbio));
     if (pending == 0) co_return Result<void>{};
+
+    // Zero copy: a memory BIO keeps its bytes in one contiguous buffer, so the
+    // record can be handed to `uv_try_write` where it already sits. Copying it
+    // into `flush_buf` first cost one 4 KiB memcpy per encrypted message - a
+    // measurable share of the WSS gap. Going through WriteV() here also cost
+    // ~4 us per encrypted message (a uv_write_t and an event-loop turn).
+    char* raw = nullptr;
+    const long available = BIO_get_mem_data(impl_->wbio, &raw);
+    if (available > 0) {
+      const std::string_view record(raw, static_cast<std::size_t>(available));
+      const int tried = inner_->TryWrite(record);
+      if (tried == available) {
+        // Everything went out; drop the bytes without copying them anywhere.
+        (void)BIO_reset(impl_->wbio);
+        continue;
+      }
+      if (tried < 0 && tried != UV_EAGAIN && tried != UV_ENOSYS) {
+        co_return Error(tried);
+      }
+      // Slow path: take the whole record out of the BIO (a partial synchronous
+      // write must not be re-sent), then queue what is left.
+      std::string& out = impl_->flush_buf;
+      if (out.size() < pending) out.resize(pending);
+      const int n = BIO_read(impl_->wbio, out.data(), static_cast<int>(pending));
+      if (n <= 0) co_return Result<void>{};
+      const std::size_t already = tried > 0 ? static_cast<std::size_t>(tried) : 0;
+      if (already >= static_cast<std::size_t>(n)) continue;
+      const std::string_view rest(out.data() + already, static_cast<std::size_t>(n) - already);
+      auto written = co_await inner_->Write(rest, token);
+      if (!written) co_return Error(written.error());
+      continue;
+    }
+
+    // Not a memory BIO (an inner transport that wraps its own): fall back.
     std::string& out = impl_->flush_buf;
     if (out.size() < pending) out.resize(pending);
     const int n = BIO_read(impl_->wbio, out.data(), static_cast<int>(pending));
     if (n <= 0) co_return Result<void>{};
-    const std::string_view record(out.data(), static_cast<std::size_t>(n));
-
-    // Sync path first: a record that fits the socket buffer needs neither a
-    // uv_write_t nor an event-loop turn. Going through WriteV() here cost ~4 us
-    // per encrypted message, which is most of why TLS lagged plaintext.
-    const int tried = inner_->TryWrite(record);
-    if (tried == n) continue;  // whole record accepted
-    if (tried == UV_ENOSYS || tried == UV_EAGAIN) {
-      auto written = co_await inner_->Write(record, token);
-      if (!written) co_return Error(written.error());
-      continue;
-    }
-    if (tried < 0) co_return Error(tried);
-    // Short write: queue the remainder through the buffering path.
-    auto written = co_await inner_->Write(record.substr(static_cast<std::size_t>(tried)), token);
+    auto written = co_await inner_->Write(std::string_view(out.data(), static_cast<std::size_t>(n)),
+                                          token);
     if (!written) co_return Error(written.error());
   }
 }
 
 Task<Result<void>> TlsStream::PumpCiphertext(CancelToken token) {
-  auto chunk = co_await inner_->Read(token);
-  if (!chunk) co_return Error(chunk.error());
-  if (chunk->empty()) co_return Result<void>{};
-  if (BIO_write(impl_->rbio, chunk->data(), static_cast<int>(chunk->size())) <= 0) {
+  // Read straight into the reused ciphertext buffer, then hand it to the read
+  // BIO in one memcpy: no per-chunk `std::string` and no growth churn.
+  std::string& in = impl_->cipher_buf;
+  in.clear();
+  auto appended = co_await inner_->ReadInto(in, token);
+  if (!appended) co_return Error(appended.error());
+  if (*appended == 0) co_return Result<void>{};
+  if (BIO_write(impl_->rbio, in.data(), static_cast<int>(in.size())) <= 0) {
     co_return Error(UV_ENOMEM);
   }
   co_return Result<void>{};
@@ -715,18 +748,64 @@ Task<Result<std::string>> TlsStream::ReadChunk(CancelToken token) {
   if (impl_ == nullptr || impl_->ssl == nullptr) co_return Error(UV_EINVAL);
   if (!handshake_done_) co_return Error(UV_EPROTO);
 
-  // Hoisted: a WANT_READ retry must not allocate (and zero) 16 KiB again.
-  std::string chunk(kPlaintextChunk, '\0');
+  // Reused plaintext buffer: allocated and zeroed once per stream, then resized
+  // back up on demand. A WANT_READ retry reuses it as-is.
+  std::string& plain = impl_->plain_buf;
+  if (plain.size() < kPlaintextChunk) plain.resize(kPlaintextChunk);
   for (;;) {
     ERR_clear_error();
-    const int n = SSL_read(impl_->ssl, chunk.data(), static_cast<int>(chunk.size()));
+    const int n = SSL_read(impl_->ssl, plain.data(), static_cast<int>(kPlaintextChunk));
     if (n > 0) {
-      chunk.resize(static_cast<std::size_t>(n));
       // Key update / session ticket traffic can be pending after a read; it must
       // not sit in the BIO until the next write.
       auto flushed = co_await FlushPending(token);
       if (!flushed) co_return Error(flushed.error());
-      co_return chunk;
+      co_return std::string(plain.data(), static_cast<std::size_t>(n));
+    }
+    const int ssl_error = SSL_get_error(impl_->ssl, n);
+    if (ssl_error == SSL_ERROR_WANT_WRITE) {
+      auto flushed = co_await FlushPending(token);
+      if (!flushed) co_return Error(flushed.error());
+      continue;
+    }
+    if (ssl_error == SSL_ERROR_WANT_READ) {
+      auto flushed = co_await FlushPending(token);
+      if (!flushed) co_return Error(flushed.error());
+      auto pumped = co_await PumpCiphertext(token);
+      if (!pumped) co_return Error(pumped.error());
+      continue;
+    }
+    co_return Error(MapSslError(ssl_error));
+  }
+}
+
+Task<Result<std::size_t>> TlsStream::ReadInto(std::string& dst, CancelToken token) {
+  if (impl_ == nullptr || impl_->ssl == nullptr) co_return Error(UV_EINVAL);
+  if (!handshake_done_) co_return Error(UV_EPROTO);
+
+  std::string& plain = impl_->plain_buf;
+  if (plain.size() < kPlaintextChunk) plain.resize(kPlaintextChunk);
+  const std::size_t before = dst.size();
+  for (;;) {
+    ERR_clear_error();
+    const int n = SSL_read(impl_->ssl, plain.data(), static_cast<int>(kPlaintextChunk));
+    if (n > 0) {
+      dst.append(plain.data(), static_cast<std::size_t>(n));
+      // Drain every record already sitting in the read BIO. `SSL_read` returns
+      // one record at a time, so a pipelined peer that sent 8 messages in one
+      // TCP segment would otherwise cost 8 full await round-trips to the caller
+      // while plain TCP hands all 32 KiB over in a single `ReadInto`. Draining
+      // here adds no latency: it only consumes ciphertext that has already
+      // arrived, and stops as soon as the BIO is empty.
+      while (BIO_ctrl_pending(impl_->rbio) > 0) {
+        ERR_clear_error();
+        const int more = SSL_read(impl_->ssl, plain.data(), static_cast<int>(kPlaintextChunk));
+        if (more <= 0) break;  // WANT_READ/WANT_WRITE: the next call resumes.
+        dst.append(plain.data(), static_cast<std::size_t>(more));
+      }
+      auto flushed = co_await FlushPending(token);
+      if (!flushed) co_return Error(flushed.error());
+      co_return dst.size() - before;
     }
     const int ssl_error = SSL_get_error(impl_->ssl, n);
     if (ssl_error == SSL_ERROR_WANT_WRITE) {

@@ -1,3 +1,42 @@
+## 5.13.3
+
+### 零拷贝读接口 `Stream::ReadInto`；TLS 读写缓冲复用与 BIO 直写；zlib-ng 可选构建；测量方法学修正
+
+**读路径。** 新增 `Stream::ReadInto(std::string&, CancelToken)`：libuv 的读缓冲直接 `append` 进调用方缓冲，省掉每个 chunk 一次 `std::string` 分配加一次拷贝。`TcpStream` 与 `TlsStream` 各自覆盖，默认实现仍是 `Read` + append 以保持兼容。`websocket.cc` 的 `Fill()` 改用它，并把「回收已消费前缀」提到读之前。
+
+实现上 `detail::ReadSlot` 多了 `std::string* sink` 字段，`StreamReadIntoAwaiter` 在构造函数里记下 `dst->size()` 作为返回值基准——这一处踩过坑：最初在 `await_resume()` 取 `dst_->size()`，但 sink 模式下数据在挂起期间已写进 `dst`，返回值恒为 0，导致 TLS 握手死循环。
+
+**TLS。** `ReadChunk` 不再每次分配 `std::string chunk(16 KiB)`，改用 `Impl::plain_buf`（只分配清零一次）；`PumpCiphertext` 走 `inner_->ReadInto(cipher_buf)`，一次 `BIO_write` 交接。写路径 `FlushPending` 改用 `BIO_get_mem_data` 拿到 mem BIO 内部指针直接 `TryWrite`，整条记录发出后 `BIO_reset`，短写或 `EAGAIN` 才回落到 `BIO_read` + 扣除已发字节。
+
+`ReadInto` 额外做了一次「排空已到达的密文」：`SSL_read` 一次只返回一条记录，pipeline 8 的对端在一个 TCP 段里发 8 条消息时，明文 TCP 一次 `ReadInto` 就能交回 32 KiB，而 TLS 侧原本要 8 次 await 往返。现在已到达的密文在返回前全部解出，不引入额外延迟（只消费已到的密文，BIO 空即停）。
+
+**deflate 参数。** `deflateInit2` 的 `memLevel` 8 → 5（哈希表 128 KiB → 16 KiB），`Compress` 输出初值从 `max(64, input/2+64)` 改为「输入 < 512 仍用老公式，否则 256」。
+
+**zlib-ng 可选。** 新增 `UVPP_ZLIB_PREFIX` 构建变量：设定后直接按 `<prefix>/include/zlib.h` + `<prefix>/lib/libz.a` 建 `ZLIB::ZLIB` imported target。必须这样做是因为 CMake 自带 `FindZLIB` 优先于安装的 config 包，而 `CMAKE_FIND_PACKAGE_PREFER_CONFIG=ON` 又会连带破坏 libuv 的 target 解析。默认构建仍用系统 zlib。
+
+**测量。** `benchmarks/io_path.cc` 的 `ws-echo` 新增 `WS_ECHO_MSGS=N` 自停与 `getrusage` 打印 `cpu/message`，用来把吞吐数字拆成服务端成本。同窗口实测（16 连接、4 KiB、pipeline 8）：明文 5.45 µs/消息，TLS 13.74 µs/消息。
+
+修正了压测顺序偏差：固定「每轮先 uvpp 后竞品」时，谁先跑谁吃亏（背景负载周期约 10 s），配对数据可以完全反相关（R1 uvpp 158k / 竞品 103k，R2 uvpp 84k / 竞品 167k）。改成奇数轮 uvpp 先、偶数轮竞品先之后数字立刻自洽。
+
+八个格子同窗口交替先手，取每格最大值与中位：
+
+| 场景 | uvpp | 竞品 | 比值（max / 中位） |
+| --- | --- | --- | --- |
+| HTTP | 133,425 | 108,224 | 123% / 123% |
+| HTTPS | — | — | 110% / 110% |
+| HTTP + gzip | — | — | 113% / 113% |
+| HTTPS + gzip | — | — | 108% / 108% |
+| WS 明文 4 KiB | 164,649 | 167,170 | 98.5% / 112% |
+| WS + deflate | 90,103 | 44,187 | 204% / 191% |
+| WSS 明文 | 86,132 | 117,297 | 73% / 62% |
+| WSS + deflate | 68,994 | 41,927 | 165% / 165% |
+
+压缩场景领先主要来自 zlib-ng（`inflate` 8.4 µs → 0.9 µs，`deflate` 9.2 µs → 4.0 µs），系统 zlib 下两边压缩成本近似相等。
+
+**WSS 明文仍未追上，如实记录。** 服务端 TLS 比明文多 8.3 µs CPU/消息。系统调用次数不是原因：`/proc/<pid>/io` 实测两者 read 0.126 次/消息（pipeline 8 摊薄）、write 1.00 次/消息，完全一致。差在架构上多一层 mem BIO 与 libuv 读缓冲的往返拷贝（user 侧 4 µs 可解释），剩余 4.3 µs 的 sys 归因需要 `strace`/`perf`，本环境两者都不可用。要真正追平 uWebSockets 需要把 fd 直接交给 OpenSSL，那会破坏 libuv 的读缓冲集成，属于架构级改动。
+
+**已被数据否决（勿重试）：** `deflateReset` 是 WS 压缩主因（实测 711 ns，改 memLevel 端到端仅 +4%）；连续压缩窗口快于每消息重置（zlib-ng 下 31–35k vs 37–90k）；服务端 CPU 是明文 WS 吞吐瓶颈（4.72 µs/条时只跑到 78k，约 37% CPU，瓶颈在客户端或 RTT）。
+
 ## 5.13.2
 
 ### 修正 README 与基准文档里被文件系统污染的 nginx 对照值

@@ -855,7 +855,37 @@ function(uvpp_find_openssl)
   set(OpenSSL_FOUND FALSE PARENT_SCOPE)
 endfunction()
 
+set(UVPP_ZLIB_PREFIX "" CACHE PATH
+  "Use the zlib installed at this prefix instead of the system one. Point it at a \
+faster drop-in (zlib-ng, Cloudflare zlib) to speed up permessage-deflate: the \
+message codecs are the only zlib users, so nothing else has to agree.")
+
 function(uvpp_find_zlib)
+  # An explicit prefix wins over any discovery: a drop-in zlib is a build choice,
+  # not something to be guessed from the environment. `find_package` cannot be
+  # asked to prefer it, because CMake's bundled FindZLIB module takes precedence
+  # over an installed config package unless every package in the project is
+  # switched to config mode.
+  if(UVPP_ZLIB_PREFIX)
+    find_path(_uvpp_zlib_include NAMES zlib.h
+              PATHS "${UVPP_ZLIB_PREFIX}/include" NO_DEFAULT_PATH)
+    find_library(_uvpp_zlib_library NAMES z libz zlib
+                 PATHS "${UVPP_ZLIB_PREFIX}/lib" "${UVPP_ZLIB_PREFIX}/lib64" NO_DEFAULT_PATH)
+    if(NOT _uvpp_zlib_include OR NOT _uvpp_zlib_library)
+      message(FATAL_ERROR "UVPP_ZLIB_PREFIX=${UVPP_ZLIB_PREFIX} does not contain "
+                          "include/zlib.h and lib/libz.a")
+    endif()
+    if(NOT TARGET ZLIB::ZLIB)
+      add_library(ZLIB::ZLIB UNKNOWN IMPORTED)
+      set_target_properties(ZLIB::ZLIB PROPERTIES
+        IMPORTED_LOCATION "${_uvpp_zlib_library}"
+        INTERFACE_INCLUDE_DIRECTORIES "${_uvpp_zlib_include}")
+    endif()
+    message(STATUS "uvpp: zlib from UVPP_ZLIB_PREFIX (${_uvpp_zlib_library})")
+    set(ZLIB_FOUND TRUE PARENT_SCOPE)
+    set(ZLIB_VERSION_STRING "custom (UVPP_ZLIB_PREFIX)" PARENT_SCOPE)
+    return()
+  endif()
   set(_prefer_shared ${UVPP_DEPS_SHARED})
   if(APPLE AND UVPP_BUILD_SHARED AND NOT _prefer_shared)
     message(STATUS "uvpp: shared uvpp on Apple falls back to shared zlib "

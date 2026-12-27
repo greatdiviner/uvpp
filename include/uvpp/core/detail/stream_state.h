@@ -81,6 +81,14 @@ struct ReadSlot : Op {
   /// frame (and the wrapper it owns) is gone.
   uv_stream_t* uv_stream = nullptr;
 
+  /// When set, an arriving chunk is appended here instead of becoming a
+  /// `std::string` of its own. This is what `ReadInto()` uses: the bytes go from
+  /// libuv's buffer straight into the caller's buffer, so a read costs one copy
+  /// instead of a malloc plus two copies. Only honoured while nothing is queued,
+  /// so arrival order is never reordered; the awaited coroutine clears it before
+  /// anyone else can see it.
+  std::string* sink = nullptr;
+
   std::size_t queued() const noexcept { return chunks.size() - head; }
   bool has_cached_chunk() const noexcept { return queued() != 0 || status != 0; }
 
