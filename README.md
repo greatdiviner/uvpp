@@ -166,6 +166,8 @@ Clock reads return `Result<Nanos>` with a negative libuv error code on failure (
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Deployment and operation |
 | [`docs/QUIC-EVAL.md`](docs/QUIC-EVAL.md) | QUIC stack evaluation |
 | [`docs/SUPPORTED_PLATFORMS.md`](docs/SUPPORTED_PLATFORMS.md) | Platform support and baselines |
+| [`docs/PLAN-PCDN-SERVICES.md`](docs/PLAN-PCDN-SERVICES.md) | PCDN control plane: seven services, batches S1–S8, Redis pools, landing records |
+| [`docs/PLAN-CHAT-SERVICE.md`](docs/PLAN-CHAT-SERVICE.md) | Chat service on top of uvpp: one-shot identity, room lifecycle, batches P0–P4 |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release notes |
 
 All documents below the README are currently written in Chinese.

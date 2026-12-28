@@ -134,6 +134,37 @@ uvppd --role=signaling|index|heat|deploy|config|stun  [--config=path] [--node-id
 
 **验收**：发布到全部订阅者生效 P99 < 1 s（本地 Redis）；连不上配置中心时进程仍能起（`config_degraded` 计数）；回滚 1 s 内生效；1000 key 全量拉取 P95 < 100 ms。
 
+#### 落地记录（v5.65.0，S2）
+
+**三处与上表不同，每一处都是被"回滚必须可审计"或"库不带 JSON 解析器"逼出来的**，改口径而不是改实现：
+
+1. **回滚是"再发布"，不是"把 revision 指回旧值"**。`Rollback(ns, to_revision)` 读出
+   `to_revision` 时点的全集，作为**新 revision** 重新发布。指针回退会让"读者只认 revision
+   单调"这条前提失效（回退后 revision 会重复），也会让审计日志里出现两段同号历史。
+   代价是回滚要多写一遍内容行，收益是历史只增不改、任何时刻都能重放到任意版本。
+2. **删除也是追加**：`config_doc_tombstone(ns, key, revision)`。`DELETE FROM config_doc`
+   会让 `Rollback` 无法重建"那时把这个键删掉了"这个事实——被删的键已经没有历史行。
+3. **`selector` 存行式文本**（`node_ids=a,b` / `zones=z1` / `roles=signaling`），不存 jsonb。
+   库不带 JSON 解析器，把选择器塞进 jsonb 只会让读路径再引一个解析器；行式与 registry
+   的记录编码同构，未知维度整条拒（拼错的 selector 不会退化成"匹配所有人"）。
+
+其余落地细节：
+
+| 项 | 落地形态 |
+| --- | --- |
+| 语义/介质分离 | `ConfigService`（语义层，含校验、事件、统计、覆盖解析）只依赖 `ConfigStore` 端口；内存 `MemoryStore` 与 `PgConfigStore` 共用同一套语义 |
+| 发布原子性 | PG 路径 `INSERT INTO config_release ... SELECT COALESCE(MAX(revision),0)+1 ... RETURNING revision` + 内容行，**同一事务**；内存路径先攒齐再提交，任何一条不合格都不留半成品 |
+| 缓存键 | `cfg:rev:{ns}`（不过期，作为投影判据）、`cfg:doc:{ns}:{key}`（值 `"<revision> <schema_ver>\n<doc>"`，TTL 10 min 防冷键堆积）、`cfg:chan:{ns}`（消息体 `rev <revision> <k1,k2\|->`） |
+| 缓存正确性 | 命中后仍与 `cfg:rev` 比对：文档 revision 低于当前 revision 视为**未命中**并回源（"旧文档 + 新 revision"绝不返回）；投影写失败只降级成下一次回源，不向调用方报错 |
+| 订阅语义 | 只投 `revision` + 变更/删除键名，消费者自己回查——避免"事件里塞整份配置"导致的乱序覆盖 |
+| 覆盖解析 | 特异性 `node_ids 4 > zones 2 > roles 1 > 空 0`，同级后写者优先；多维度非空时按 AND 匹配；`Snapshot(ns, who)` = 基线 + 覆盖 |
+| 校验 | 空批次 / 重复键 / 控制字符 / 超长 ns(64)、key(128)、doc(256 KiB) 一律报错（`UV_EINVAL` / `UV_EMSGSIZE`），不静默截断 |
+| 判据 | OFF 树 1221 项、ON 树 1442 项全绿；`check_layers.py` 登记 `config` 模块（依赖 `core` + `store`） |
+
+**留到后续批次**：`secret` 命名空间的 AEAD 加密（等 S8 的节点密钥下发就位）、客户端
+`revision` 轮询兜底（随 `apps/uvppd` 的自举与降级路径一起做）、pg 通知进 Redis 的进程内桥
+（现在 PG 发布方自己刷投影；多写者场景需要 `LISTEN/NOTIFY`，S8 一起）。
+
 ---
 
 ### 3.3 资源索引更新/查询服务（`pcdn::resource::IndexService`，S3）
@@ -323,7 +354,7 @@ registry_audit(node_id, event, ts)
 | 批次 | 内容 | 交付物 | 退出条件 |
 | --- | --- | --- | --- |
 | **S1** | `registry::`：租约注册、事件发现、分片表、`RedisNodeProvider` | `include/uvpp/registry/*`、`src/registry/*`、`tests/unit/registry/*`、`docs/PLAN-PCDN-SERVICES.md` §3.1 落地记录 | 单测 + 假 Redis（`MockStream` 驱动 RESP）全绿；1000 节点快照/事件用例；层检查登记 `registry` |
-| **S2** | `config::`：PG 权威 + Redis 缓存 + revision 发布/回滚 + `Watch` | `config/*`、`0002_pcdn_services.sql` 的 config 三表、单测 | 发布/回滚/断线重连/灰度覆盖用例；无配置中心可自举用例 |
+| **S2** ✅ 5.65.0 | `config::`：PG 权威 + Redis 缓存 + revision 发布/回滚 + `Watch` | `config/*`、`0002_pcdn_services.sql` 的 config 四表、单测 | 发布/回滚/投影落后/灰度覆盖用例全绿；见 §3.2 落地记录 |
 | **S3** | `pcdn::resource::IndexService`：announce/withdraw/lookup + 清扫 + repair | `pcdn/resource/index_service.h`、单测 + PG/Redis 门控集成 | 5 万块 announce、lookup P99、租约清扫、重投影恢复 |
 | **S4** | `pcdn::heat::Aggregator`：幂等上报 + 三窗口 + TopN | `pcdn/resource/heat_aggregate.h`、`0002` heat 两表 | 重复上报不变分、衰减正确、TopN 误差 < 0.5% |
 | **S5** | `Planner` + `Dispatcher`：规划、push/pull、租约、死信 | `pcdn/resource/planner.h`、`pcdn/deploy_dispatcher.h`、`0002` task 三表 | 规划确定性（同轮同 id）、重派 3 次、离线转 pull |

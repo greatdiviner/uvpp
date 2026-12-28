@@ -5654,3 +5654,37 @@ v5.53.0 把针孔候选补齐了，但"该拿哪个 IPv6 去开针孔"仍然留�
   `RedisCommandExecutor` 端口用假实现跑通（`-DUVPP_REDIS=ON` 的独立构建树）。
 - **`RegistryNodeProvider` 在适配层过滤角色**，并维护本地 id → 注册中心 id 映射：否则两个消费者
   拿到同一个订阅 id，一个 `Unwatch` 会把另一个的订阅删掉。
+
+### S2 落地：`config::`（v5.65.0）
+
+配置中心与注册发现是同一层里的两种"权威-投影"关系，但配置中心多了一条注册中心没有的
+要求：**读者必须能确认"我这份配置是哪一版"**。这条要求决定了下面全部取舍。
+
+- **revision 是唯一版本号，内容行只追加**。一次发布 = 一个 revision；`config_doc` 的主键是
+  `(ns, key, revision)`，同键多版本并存。于是"回到任意版本"是读操作（`At()`），
+  不是写操作；"谁在什么时候改了哪个键"是 `SELECT` 出来的，不是拼日志拼出来的。
+- **回滚是再发布，指针不回退**。把 revision 指回旧值是很多配置中心的做法，但它会打破
+  "revision 单调"这条读者前提：订阅者拿 `revision > local` 拉增量，指针回退后新内容
+  的 revision 反而更小，增量拉取永远拉不到。所以 `Rollback(ns, r)` 读 `r` 的全集、
+  作为新 revision 重发，`Stats().rollbacks` 单独计数以便和普通发布区分。
+- **删除也是追加**。`config_doc_tombstone` 记一行"这个键在这个 revision 被删了"。
+  否则 `DELETE FROM config_doc` 之后，`Rollback` 到删除前会得到一份"少了那个键"的
+  历史——而那时候那个键是存在的。追加式删除让"历史可重放"这条承诺不打折。
+- **doc 是不透明文本，不是 jsonb 语义**。PG 列类型确实是 `jsonb`（便于运维用 SQL 查），
+  但库内不解析它：`ConfigEntry::doc` 是 `std::string`。要强类型就自己 `from_json`，
+  库不做反射式魔法。`selector` 干脆存行式文本——一个只用来判等的结构不值得引入解析器。
+- **投影落后不能撒谎**。Redis 里 `cfg:doc:{ns}:{key}` 的头部带 revision；命中后还要与
+  `cfg:rev:{ns}` 比对，低于当前 revision 就当未命中回源。少了这一步，"写权威成功、
+  写投影失败"会留下一条永远新鲜的旧文档——这是投影层最典型的错误。
+- **投影失败不改返回值**。`Publish` 已经成功，投影只是加速层；`SET`/`PUBLISH` 失败计入
+  指标、下次读回源就行。反过来（投影成功、权威失败）不可能发生：写路径顺序是权威在前。
+- **订阅只投 revision + 键名**。事件里塞整份配置看着省一次读，实际会引入乱序覆盖：
+  两条事件先后到达，后到的那条带着更旧的 doc 就会把新值盖回去。只给键名，消费者自己
+  `Get()`，读到的永远是当前权威值。
+- **分发在锁外**。回调里回查 `Get()`/`Fetch()` 是标准用法，持锁分发必然自锁——这一点
+  与 registry 的事件分发同源，也是测试里专门钉住的（`subscribe_delivers_revision_and_keys_outside_lock`
+  在回调内部发起一次 `Drive(Get)`）。
+- **覆盖解析是纯函数**。`ResolveOverrides(base, overrides, who)` 不碰 IO，特异性
+  `node_ids 4 > zones 2 > roles 1 > 空 0`，同级后写者优先（依赖 `ListOverrides` 返回
+  写入顺序），多维度非空时 AND。这让"灰度规则对不对"能在无 PG/Redis 的环境里断言，
+  也让 `Snapshot()` 只是"拉基线 + 拉覆盖 + 调纯函数"三行。

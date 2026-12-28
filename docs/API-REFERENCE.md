@@ -1877,6 +1877,82 @@ for (const auto& m : pool->Metrics()) {
 - `~Loop` 只关闭并解绑 **uvpp 自己拥有的**句柄（内部维护注册表，不用 `uv_walk`：loop 被第三方共享时，别人的 `uv_handle_t::data` 是任意值，强转成 uvpp 的内部结构会崩），不执行队列里残余的任务（它们捕获的栈变量可能已经失效），然后在有界预算内 drain 掉 close 回调。
 - 拆除时**仍然挂起的协程帧会被 `destroy()`**（不是 `resume()`：此时句柄正在关闭，跑用户代码比丢弃更危险），它们的 `defer` 块照常执行；`Loop::LiveCoroutines()` 可以在关停前查还有多少个。
 
+## 配置中心：`uvpp/config.h`（v5.65.0，S2）
+
+**PG 权威、Redis 投影、revision 定版本**。语义层 `ConfigService` 只依赖 `ConfigStore`
+端口，内存实现与 PG 实现共用同一套语义；Redis 只是加速层，投影失败不影响正确性。
+
+```cpp
+#include <uvpp/config.h>
+
+auto cfg = uvpp::config::CreateInMemoryConfig().value();   // 单进程 / 测试
+
+uvpp::config::ConfigEntry entry;
+entry.ns  = "signaling";
+entry.key = "router.max_sessions";
+entry.doc = R"({"v":4096})";                               // 不透明文本，通常 JSON
+entry.schema_ver = 1;
+
+auto rev = co_await cfg->Publish("signaling", std::span(&entry, 1), {});  // → revision
+auto one = co_await cfg->Get("signaling", "router.max_sessions");         // optional<ConfigEntry>
+auto all = co_await cfg->Fetch("signaling", /*since=*/0, /*limit=*/1000); // vector<ConfigEntry>
+
+// 订阅：只拿到 revision 与键名，值自己回查（避免乱序覆盖）
+auto id = cfg->Subscribe("signaling", [&](const uvpp::config::ConfigEvent& event) {
+  for (const auto& key : event.changed_keys) {
+    auto fresh = co_await cfg->Get(event.ns, key);
+  }
+});
+
+// 灰度：按 node / zone / role 覆盖（特异性 4 > 2 > 1）
+uvpp::config::ConfigOverride override;
+override.entry.ns = "signaling";
+override.entry.key = "router.max_sessions";
+override.entry.doc = R"({"v":512})";
+override.selector.zones = {"z1"};
+co_await cfg->PutOverride(override);
+
+uvpp::config::NodeIdentity me{"node-7", "z1", "signaling"};
+auto effective = co_await cfg->Snapshot("signaling", me);   // 基线 + 覆盖解析后的全集
+
+// 回滚：把 r1 的内容作为**新 revision** 重发（指针不回退）
+auto rolled_back = co_await cfg->Rollback("signaling", /*to_revision=*/1, "bad rollout");
+```
+
+生产形态（需要 `UVPP_POSTGRES=ON`，投影需要 `UVPP_REDIS=ON`）：
+
+```cpp
+auto cfg = uvpp::config::CreatePostgresConfig(pool).value();
+cfg = uvpp::config::AttachRedisCache(
+          cfg, uvpp::config::MakeRedisCacheExecutor(redis_client),
+          uvpp::config::ConfigOptions{.key_prefix = "uvpp:config"}).value();
+```
+
+| 方法 | 返回 | 行为口径 |
+| --- | --- | --- |
+| `Publish(ns, entries, opts)` | `uint64_t` revision | 空批次 / 重复键 / 超长一律报错；一次发布 = 一个 revision，原子 |
+| `Delete(ns, keys, opts)` | `uint64_t` revision | 删除也占一个 revision，写 tombstone（历史可重放） |
+| `Rollback(ns, to, note)` | `uint64_t` revision | 读旧版本全集 → 作为新 revision 重发；未知 revision → `UV_ENOENT` |
+| `CurrentRevision(ns)` | `uint64_t` | 从未发布过的 ns 返回 0，不是错误 |
+| `Fetch(ns, since, limit)` | `vector<ConfigEntry>` | 只回 `revision > since` 的键，同键取最新；`limit == 0` → `UV_EINVAL` |
+| `Get(ns, key)` | `optional<ConfigEntry>` | 不存在是 `nullopt`；键被删除后也是 `nullopt` |
+| `Snapshot(ns, who)` | `vector<ConfigEntry>` | 基线 + 覆盖，按 `NodeIdentity` 解析 |
+| `PutOverride / RemoveOverride` | `Result<void>` | 删除不存在的覆盖 → `UV_ENOENT` |
+| `Subscribe / Unsubscribe` | `SubscriptionId` / `Result<void>` | 事件锁外分发；未知 id → `UV_ENOENT`；超过 `max_subscribers` → `UV_ENOSPC` |
+| `Stats()` | `ConfigStats` | `publishes / rollbacks / fetches / subscribers / rejected` |
+
+Redis 键（前缀默认 `uvpp:config`）：
+
+| 键 | 类型 | 值 |
+| --- | --- | --- |
+| `cfg:rev:{ns}` | STRING | 当前 revision（不过期，作为投影判据） |
+| `cfg:doc:{ns}:{key}` | STRING | `"<revision> <schema_ver>\n<doc>"`，TTL 10 min |
+| `cfg:chan:{ns}` | PUB/SUB | `rev <revision> <k1,k2\|->` |
+
+**投影落后于 `cfg:rev` 的文档视为未命中**并回源；投影读写失败只降级（下次回源），
+不改变 `Publish` 的返回值。PG 侧表结构见
+[`docs/sql/0002_pcdn_services.sql`](sql/0002_pcdn_services.sql)。
+
 ## 平台支持
 
 支持清单与基线策略见 [`docs/SUPPORTED_PLATFORMS.md`](SUPPORTED_PLATFORMS.md)：主线常态化 CI 验证，可选兼容仅保证可编译；系统版本对齐 2020 年前后发布版本。

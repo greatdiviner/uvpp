@@ -1,3 +1,55 @@
+## 5.65.0 — 2026-12-29
+
+### 新增
+
+- **`uvpp::config`（S2 控制面第二件）**：配置中心。语义层 `ConfigService` 与介质层
+  `ConfigStore` 分离，内存实现与 PG 实现共用同一套校验、订阅、覆盖解析与回滚逻辑。
+  - `ConfigService`：`Publish()`、`Delete()`、`Rollback()`、`CurrentRevision()`、
+    `Fetch(since, limit)`、`Get()`、`Snapshot(ns, who)`、`PutOverride()/RemoveOverride()`、
+    `Subscribe()/Unsubscribe()`、`Stats()`。
+  - 四条硬语义：**PG 权威、Redis 投影**（读者只认 revision）；**一次发布原子**
+    （多内容行 + 一条 release 行同事务，读者看不到半个版本）；**回滚是再发布**
+    （把旧版本内容作为新 revision 重发，指针不回退，历史只增不改）；**删除也是追加**
+    （`config_doc_tombstone`，否则回滚无法重建"那时删掉了这个键"）。
+  - `ConfigEntry{ns,key,doc,revision,schema_ver}`，`doc` 是不透明文本（通常 JSON，
+    配置中心不解析）；`ConfigSelector{node_ids,zones,roles}` 特异性 `4/2/1/0`，
+    覆盖按特异性解析、同级后写者优先、多维度非空时 AND 匹配。
+  - 订阅只投 `revision` + 变更/删除键名，**锁外分发**（回调里回查 `Get()` 是标准用法）；
+    消费者自己回查，避免"事件里塞整份配置"造成的乱序覆盖。
+  - 工厂：`CreateInMemoryConfig()`、`CreateConfigWithStore(store)`、
+    `CreatePostgresConfig(pool)`（需 `UVPP_POSTGRES=ON`）。
+- **Redis 投影层**：`RedisConfigCache` 装饰器 + `RedisCacheExecutor` 端口（GET / SET PX /
+  DEL / PUBLISH），`MakeRedisCacheExecutor(client)` 接真 `store::redis::Client`（需
+  `UVPP_REDIS=ON`），`AttachRedisCache(inner, executor)` 是叠加入口（无 executor 时原样返回，
+  不套空壳）。
+  - 键：`cfg:rev:{ns}`（不过期，作为投影判据）、`cfg:doc:{ns}:{key}`
+    （值 `"<revision> <schema_ver>\n<doc>"`，TTL 10 min）、`cfg:chan:{ns}`
+    （消息体 `rev <revision> <k1,k2|->`）。
+  - **投影可以落后，不能撒谎**：命中后与 `cfg:rev` 比对，文档 revision 低于当前 revision
+    视为未命中并回源；投影写失败只降级成"下一次回源"，发布本身仍然成功。
+- **`PgConfigStore`（需 `UVPP_POSTGRES=ON`）**：`INSERT ... SELECT MAX(revision)+1 RETURNING`
+  在 `(ns, revision)` 主键上形成行锁，并发发布不撞号；`Since/At` 用
+  `DISTINCT ON (key) ... ORDER BY key, revision DESC` 在 doc/tombstone 并集上取最新版本；
+  `At()` 先查 `config_release` 是否存在，未知 revision 返回 `UV_ENOENT`。
+- **参数校验不静默截断**：空批次、重复键、控制字符、`*`(键名保留给模式匹配)、超长
+  ns(64) / key(128) / doc(256 KiB) 分别报 `UV_EINVAL` / `UV_EMSGSIZE`；被拒原因计入
+  `ConfigStats::rejected`。
+- **`docs/sql/0002_pcdn_services.sql`**：`config_release`、`config_doc`、
+  `config_doc_tombstone`、`config_override` 四表（S3–S5 的表后续追加到同一文件）。
+
+### 测试
+
+- `tests/unit/config/test_config.cc` 12 项：键计划与值编解码（含多行 JSON 往返、四种坏值）、
+  选择器行式往返与未知维度整条拒、覆盖特异性解析（node > zone > role、AND 匹配、
+  陌生人退回基线）、`ConfigOptions::Validate`、发布原子与 revision 单调、坏输入不产生半成品、
+  删除占 revision + 回滚复活键且是新 revision、`Fetch(since, limit)`、订阅投递与退订
+  （`UV_ENOENT` 可观测）、`Snapshot` 应用覆盖、Redis 投影命中/落后回源/删除立刻失效/
+  回滚只刷 revision、投影全挂时发布与读仍可用、无 executor 时原样透传。
+- 三棵树：`UVPP_POSTGRES=OFF`（OFF）、`UVPP_POSTGRES=ON`（PG + PG 权威单测）、
+  `UVPP_REDIS=ON`（投影真实现的编译面）。
+
+---
+
 ## 5.64.0 — 2026-12-29
 
 ### feat(p2p)：ngtcp2 成为第二个接上统一 UDP socket 的 QUIC 后端

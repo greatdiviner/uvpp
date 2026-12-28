@@ -215,6 +215,8 @@ option(UVPP_TLS
   OFF)
 option(UVPP_REGISTRY
   "Build the control-plane registry (uvpp::registry)" ON)
+option(UVPP_CONFIG
+  "Build the control-plane config center (uvpp::config)" ON)
 option(UVPP_REDIS
   "Build the optional Redis (RESP2) client plugin (uvpp::store::redis); no external dependencies"
   OFF)
@@ -499,7 +501,7 @@ else()
   set(UVPP_LIBRARY_TYPE STATIC)
 endif()
 
-foreach(_uvpp_module core platform transport web p2p signaling pcdn registry resilience observability rpc store integrations)
+foreach(_uvpp_module core platform transport web p2p signaling pcdn registry config resilience observability rpc store integrations)
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/${_uvpp_module}.cmake)
 endforeach()
 
@@ -512,6 +514,7 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   ${UVPP_SIGNALING_SOURCES}
   ${UVPP_PCDN_SOURCES}
   ${UVPP_REGISTRY_SOURCES}
+  ${UVPP_CONFIG_SOURCES}
   ${UVPP_RESILIENCE_SOURCES}
   ${UVPP_OBSERVABILITY_SOURCES})
 add_library(uvpp::uvpp ALIAS uvpp)
@@ -551,6 +554,16 @@ if(UVPP_REGISTRY)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_REGISTRY=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_REGISTRY=0)
+endif()
+
+if(UVPP_CONFIG)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_CONFIG=1)
+  # config 的运行时代码无条件编进库（内存实现），这里只对"用到了 config:: 的测试源"
+  # 加开关，避免 OFF 构型里出现空的额外对象文件。
+  set(UVPP_CONFIG_TEST_SOURCES tests/unit/config/test_config.cc)
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_CONFIG=0)
+  set(UVPP_CONFIG_TEST_SOURCES "")
 endif()
 
 if(UVPP_STORE)
@@ -1446,6 +1459,7 @@ if(UVPP_BUILD_TESTS)
   tests/unit/p2p/test_port_mapping_v553.cc
   tests/unit/p2p/test_port_mapping_v556.cc
   tests/unit/registry/test_registry.cc
+  ${UVPP_CONFIG_TEST_SOURCES}
     tests/unit/p2p/test_nat.cc
     tests/unit/core/test_tlv.cc
     tests/unit/p2p/test_ice.cc
