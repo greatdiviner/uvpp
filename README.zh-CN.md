@@ -58,6 +58,23 @@
 
 HTTP 那半现在能判定了：`pairbench.sh` 原先只认 WS 客户端，所以四个 HTTP 格改用 HTTP 配对脚本重测（同形状：服务端 cpu0、客户端 cpu1，同一窗口内 uvpp/nginx 交替，CPU 取每线程 `schedstat`，5 对 × 16 连接 × 20 000 请求）。四格全部可判定，配对间 MAD 为 574–1,733 QPS，而两边的差值在 9,900–46,800 之间：**HTTP 158%**、**HTTP+gzip 131%**、**HTTPS 129%**、**HTTPS+gzip 121%**。这套脚本有一轮数据是作废的，也正是它现在每一对之前都先自检一次的原因：`/dev/shm` 被清空过，nginx 对每个请求都回 404，客户端照样把 404 计成完成的请求，于是 gzip 两格变成“我们的压缩响应”对“nginx 的未压缩错误页”。把文档根目录恢复（同样 1 KiB 的 `x`）之后，nginx 明文是 80.4k，与最初基线的 78.9k 一致；仍然只引用同窗口内的比值。
 
+### 同日晚间第二窗口（2026-12-28）
+
+尺子改完之后，用入库的回归脚本（`sh scripts/bench-regression.sh all`）把这八格重跑了一遍：
+**HTTP 152.5%**（CPU 0.62x）、**HTTP+gzip 129.9%**（0.81x）、**HTTPS 128.4%**（0.77x）、
+**HTTPS+gzip 115.1%**（0.85x）、**WS 101.4%**（1.10x）、**WS+deflate 191%**（0.52x）、
+**WSS 102.7%**（1.12x）、**WSS+deflate 180%**（0.55x）。结论没变——全格领先，两个明文格持平
+——但压缩那四行比上表低，这个差异要写出来而不是藏起来：
+
+- 压缩格上我们的 deflate 成本从每消息 6.2 µs `user` 变成 8.4 µs（WS）、7.1 → 9.4 µs（WSS），
+  同期 uWebSockets 稳定在 16–17 µs。把这个仓库退回到 `34afcb7`（本轮任何 web 改动之前）
+  重新编译，测出来是**和今天一样的数字**，所以这不是代码回归，而是这台机器不暴露的宿主状态
+  （没有 perf，且这里 `rdtsc` 单次约 1 µs，仓内 profiler 因此不可用——见 `docs/PERF-NEXT.md`）。
+  压缩那四行请按 **1.8–2.4x** 的区间读，而不是当成一个固定数字。
+- 这份优势里有一部分来自压缩库，应该讲清楚：同一条 WS+deflate 格，服务端每消息
+  **zlib-ng 是 8.97 µs，发行版 zlib 1.2.11 是 14.7 µs**，而 uWebSockets 链的是后者。uvpp
+  不带 `UVPP_ZLIB_PREFIX` 构建就会回到那个慢数字，所以这不是纯算法对比。
+
 两个 worker 在这台 2 vCPU 机器上的表现（`examples/web/pooled_ws_server.cc`，`LoopPool` + `SO_REUSEPORT`，WS 回声 4 KiB，32 连接 × 32 深 pipeline）：1 个 worker 446k QPS，2 个 worker 509k QPS（+14%），每消息 CPU 持平在 1.80 对 1.98 µs，两个 worker 的 CPU 分配为 53/47。uWebSockets 对应从 419k 升到 469k。斜率小是因为客户端共用这同一对核：每消息 1.98（服务端）+ 1.13（客户端）µs，两个核的上限就在 645k QPS 附近，509k 是它的 79%。要真正判定扩展性仍需 4 核以上的机器（`docs/BENCH-E2E.md`）。
 
 ## 与其他库的区别

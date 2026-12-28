@@ -388,3 +388,24 @@ cc -O2 -pthread -I/home/user/deps/zlib-ng/include -o wsc  wsc.c /home/user/deps/
 cc -O2 -pthread -DWSC_TLS -I/home/user/deps/zlib-ng/include -o wscs wsc.c /home/user/deps/zlib-ng/lib/libz.a -lssl -lcrypto
 PIPE=16 sh /home/user/pairbench.sh ws 0 1 5
 ```
+
+## Window drift on the compressed cells (2026-12-28, second window)
+
+The compressed rows measure differently in the evening than in the afternoon
+window that produced the tables above: WS+deflate 109,486 qps / 8.81 us per
+message (afternoon: 136,176 / 6.75), WSS+deflate 97,644 / 9.81 (afternoon:
+118,219 / 8.00), while uWebSockets stays at 57,342 / 17.00 and 54,240 / 17.88.
+The user-time split moves with it (our deflate: 6.19 -> 8.4 us `user` on WS,
+7.12 -> 9.4 on WSS), and `sys` does not.
+
+It is not a code regression: a worktree at `34afcb7` (before every web change of
+this round) rebuilt with the same flags measures 8.81 / 8.96 / 8.83 us on the WS
+deflate cell against the current binary's 9.24 / 8.90 / 8.93, alternating in one
+window. Whatever moved is below the granularity this box can see; quote the
+compressed rows as a range (1.8-2.4x) until a host with perf can attribute it.
+
+What did move on purpose, measured in the same window: the compression library.
+Same WS+deflate cell, current binary against zlib-ng **8.97 us** per message,
+same tree built without `UVPP_ZLIB_PREFIX` (distro zlib 1.2.11) **14.7 us** -
+uWebSockets links the latter, which is a real part of the compressed-cell margin
+and is now stated in the README rather than left implicit.

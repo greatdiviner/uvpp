@@ -58,6 +58,31 @@ The re-check first found that the **benchmark client was the ceiling**. `benchma
 
 The HTTP half is judged now: `pairbench.sh` only knew the WS client, so the four HTTP cells were re-measured with an HTTP pair harness (same shape: server on cpu0, client on cpu1, alternating uvpp/nginx inside one window, per-thread `schedstat` for CPU, five pairs of 16 connections x 20 000 requests). All four came back judgeable, with a pair-to-pair MAD of 583-1,486 QPS against differences of 9,500-50,000: **HTTP 158%**, **HTTP+gzip 131%**, **HTTPS 129%**, **HTTPS+gzip 121%**. One earlier pass of that harness was void and is why the script now checks a request before every pair: `/dev/shm` had been cleared, so nginx answered 404 to every request - the client still counted them, and the gzip cells compared our compressed response against nginx's uncompressed error page. With the document root restored (same 1 KiB body of `x`) nginx sits at 80.4k on plain HTTP, in line with the 78.9k of the original baseline; only in-window ratios are quoted.
 
+### Second window, same day (2026-12-28, evening)
+
+The eight cells were re-run later with the checked-in regression script
+(`sh scripts/bench-regression.sh all`) after the ruler work: **HTTP 152.5%**
+(CPU 0.62x), **HTTP+gzip 129.9%** (0.81x), **HTTPS 128.4%** (0.77x),
+**HTTPS+gzip 115.1%** (0.85x), **WS 101.4%** (1.10x), **WS+deflate 191%**
+(0.52x), **WSS 102.7%** (1.12x), **WSS+deflate 180%** (0.55x). The verdict does
+not change - ahead everywhere, level on the two plaintext cells - but the
+compressed rows are lower than in the table above, and that difference is worth
+recording rather than hiding:
+
+- Our deflate cost on the compressed rows moved from 6.2 to 8.4 us of `user` per
+  message (WS) and 7.1 to 9.4 us (WSS), while uWebSockets stayed at 16-17 us.
+  Rebuilding this repository at `34afcb7` - before any of this round's web
+  changes - reproduces **today's** numbers exactly, so it is not a code
+  regression; it is host state this box does not expose (no perf, and `rdtsc`
+  costs ~1 us here, which makes the in-tree profilers unusable - see
+  `docs/PERF-NEXT.md`). Read the compressed rows as **1.8-2.4x** rather than as a
+  single figure.
+- Part of that advantage is the compression library, and it is worth stating:
+  the same WS+deflate cell costs **8.97 us per message against zlib-ng and
+  14.7 us against the distribution's zlib 1.2.11**, while uWebSockets links the
+  latter. Building uvpp without `UVPP_ZLIB_PREFIX` gives back the slower number,
+  so the comparison is not all algorithm.
+
 Two workers on this 2-vCPU box (`examples/web/pooled_ws_server.cc`, `LoopPool` + `SO_REUSEPORT`, WS echo 4 KiB, 32 connections x 32-deep pipeline): 1 worker 446k QPS, 2 workers 509k QPS (+14%), CPU per message flat at 1.80 vs 1.98 µs, worker CPU split 53/47. uWebSockets' equivalent went 419k -> 469k. The slope is small because the client shares the same two cores: at 1.98 (server) + 1.13 (client) µs per message two cores cap out near 645k QPS, and 509k is 79% of that. A 4-core box is still what a scaling verdict needs (`docs/BENCH-E2E.md`).
 
 ## How it differs from other libraries
