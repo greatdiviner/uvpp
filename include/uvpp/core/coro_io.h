@@ -431,8 +431,12 @@ class StreamReadAwaiter {
         // backpressure by stopping the read once the queue is deep enough.
         slot->status = status;
         if (status == 0) {
-          if (slot->sink != nullptr && slot->queued() == 0) {
-            // ReadInto(): the bytes go straight into the caller's buffer.
+          if (slot->borrow && slot->queued() == 0) {
+            // A borrow waiter is parked here: hand the bytes over as a view,
+            // without touching the sink. Mode lives on the slot because the
+            // callback is registered once and reused by every waiter.
+            slot->borrowed = data;
+          } else if (slot->sink != nullptr && slot->queued() == 0) {
             slot->sink->append(data.data(), data.size());
           } else {
             slot->chunks.emplace_back(data.data(), data.size());
@@ -485,7 +489,7 @@ class StreamReadAwaiter {
       }
       slot->error = status;
       if (status == 0) {
-        slot->result.assign(data.data(), data.size());
+                 slot->result.assign(data.data(), data.size());
       }
       slot->Complete();
     });
@@ -639,7 +643,12 @@ class StreamReadIntoAwaiter {
         slot->status = status;
         if (status == 0) {
           if (slot->sink != nullptr && slot->queued() == 0) {
-            slot->sink->append(data.data(), data.size());
+            if (slot->borrow && slot->queued() == 0) {
+              // A borrow waiter is parked here: hand the bytes over as a view.
+              slot->borrowed = data;
+            } else {
+                        slot->sink->append(data.data(), data.size());
+            }
           } else {
             slot->chunks.emplace_back(data.data(), data.size());
           }
@@ -678,7 +687,7 @@ class StreamReadIntoAwaiter {
       }
       slot->error = status;
       if (status == 0) {
-        slot->result.assign(data.data(), data.size());
+                 slot->result.assign(data.data(), data.size());
       }
       slot->Complete();
     });

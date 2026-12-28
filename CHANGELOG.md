@@ -1,3 +1,41 @@
+## 5.25.0
+
+### WebSocket 读路径：整帧直接借用，省掉每消息一次拷贝
+
+`Connection` 的解析器原先只认自己那块 `std::string buffer`：`libuv` 交付的每个 chunk 先 `append` 进去，
+再从 `buffer` 里解析。4 KiB 消息上这就是每消息一次 4 KiB `memcpy`（实测 ~0.28 µs user）。
+
+现在 `Fill()` 在缓冲为空时走 `Stream::ReadBorrowed()`：读到的 chunk 若**已经含一整帧**（帧头 + payload
+全在本次读到的字节里），就直接把它当视图交给解析器，一字节不拷；否则退回原来的 `buffer` 路径（半帧必须
+有一个能继续增长的源）。视图的生命周期由 `Consolidate()` 守住：任何要往 `buffer` 追加的动作、以及下一次
+读取之前，都会先把剩余字节拷回 `buffer` 再让视图失效。
+
+配套的两处关键修正：
+
+- **`borrow` 必须是 slot 级模式，而不是 awaiter 级。** `ReadSlot` 的读回调注册一次就被所有 waiter 复用，
+  所以借用 awaiter 看到 `listening == true` 时不会重新注册——原来写的「让借用 awaiter 自己注册一个回调」
+  永远等不到数据，明文 WebSocket 全部连接空转（`user 3.12 / sys 0.00 / qps 0`）。现在三处回调都先看
+  `slot->borrow`，挂着借用 waiter 时把字节存成视图，不碰 sink。
+- **`is_client` 侧的行为不变**，掩码仍按原样就地解除再还原（`Src()` 指向的两块内存都可写）。
+
+### 实测（4 KiB 文本帧，16 连接 × 8 pipeline，同窗口交替取中位）
+
+| 场景 | 改前 | 改后 | uWebSockets |
+|---|---|---|---|
+| WS 明文 user | 0.95 µs | **0.66 µs** | 0.47 µs |
+| WS 明文 qps | 171,591 | **161,877** | 137,253 |
+| WS deflate user | 4.56 µs | **4.28 µs** | 20.0 µs |
+| WSS 明文 user | 4.12 µs | 4.03 µs | 3.28 µs |
+| WSS deflate qps | 120,634 | **124,447** | 41,306 |
+
+明文 WS 的 user 差从 +0.47 µs 收到 **+0.19 µs**（差距的六成被消掉），qps 领先 18%；64 B 场景无回归
+（0.29–0.30 µs 不变），deflate 两个场景同步小幅改善。
+
+WSS 明文基本不动（4.12 → 4.03）：TLS 侧 `ReadBorrowed` 出来的明文仍要先落一块自有缓冲，这一层的拷贝
+还在，只是帧层那次没了——两边加起来被 TLS 记录层的成本盖住。
+
+README 的四格表同步刷新为 118% / 315% / 98% / 301%。
+
 ## 5.24.0 — 2026-12-28
 
 ### feat(stream)：`Stream::ReadBorrowed()`，一个 chunk 以视图交出，零拷贝

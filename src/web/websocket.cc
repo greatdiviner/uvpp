@@ -742,6 +742,41 @@ struct Connection::Impl {
   /// when it is both large and the majority of the buffer.
   std::string buffer;
   std::size_t read_pos = 0;
+  /// The chunk just read, borrowed instead of appended when it holds a whole
+  /// frame and nothing is buffered. Saves one copy per message: the parser reads
+  /// the bytes where libuv put them.
+  std::string_view chunk_;
+  std::size_t chunk_pos_ = 0;
+  bool in_chunk_ = false;
+
+  const char* Src() const { return in_chunk_ ? chunk_.data() : buffer.data(); }
+  std::size_t SrcSize() const { return in_chunk_ ? chunk_.size() : buffer.size(); }
+  std::size_t SrcPos() const { return in_chunk_ ? chunk_pos_ : read_pos; }
+  void SetSrcPos(std::size_t at) { if (in_chunk_) { chunk_pos_ = at; } else { read_pos = at; } }
+  std::size_t SrcAvail() const { return SrcSize() - SrcPos(); }
+
+  /// Drops the borrowed chunk, copying what is left into `buffer`. Must run
+  /// before anything appendable is needed, and before the next read: the view
+  /// dies the moment libuv refills its buffer.
+  void Consolidate() {
+    if (!in_chunk_) return;
+    if (chunk_pos_ < chunk_.size()) buffer.append(chunk_.data() + chunk_pos_, chunk_.size() - chunk_pos_);
+    chunk_ = {};
+    chunk_pos_ = 0;
+    in_chunk_ = false;
+  }
+
+  void ConsumeAll() {
+    if (in_chunk_ && chunk_pos_ >= chunk_.size()) {
+      chunk_ = {};
+      chunk_pos_ = 0;
+      in_chunk_ = false;
+    }
+    if (read_pos >= buffer.size()) {
+      buffer.clear();
+      read_pos = 0;
+    }
+  }
   /// Backing store for `ReadMessageView` when the payload cannot be borrowed
   /// from `buffer` (compressed, fragmented, or split across reads).
   std::string borrow_backing;
@@ -799,6 +834,8 @@ struct Connection::Impl {
   }
 
   Task<Result<bool>> Fill(CancelToken token) {
+    // A live view cannot survive a read: libuv refills the buffer it points at.
+    Consolidate();
     // Reclaim the consumed prefix first, then read straight into the tail: no
     // intermediate `std::string` per chunk.
     if (read_pos != 0 && read_pos >= 64 * 1024) {
@@ -811,6 +848,28 @@ struct Connection::Impl {
     // zero-delay timer (TLS) costs a handle start/stop plus a loop phase per read
     // event, and on this box a timer also refreshes the loop clock.
     (void)stream->FlushBatchNow();
+    if (buffer.empty() && read_pos == 0) {
+      auto viewed = co_await stream->ReadBorrowed(token);
+      if (!viewed) {
+        if (viewed.error() == UV_EOF) co_return false;
+        co_return Error(viewed.error());
+      }
+      if (!viewed->empty()) {
+        if (WholeFrameInSource(viewed->data(), viewed->size())) {
+          chunk_ = *viewed;
+          chunk_pos_ = 0;
+          in_chunk_ = true;
+        } else {
+          // A split frame needs a source it can grow: fall back to the buffer.
+          buffer.assign(viewed->data(), viewed->size());
+        }
+        detail::ProfStats& prof = detail::ProfStatsRef();
+        ++prof.fills;
+        prof.read_bytes += viewed->size();
+        co_return true;
+      }
+      co_return false;
+    }
     const std::size_t before = buffer.size();
     auto appended = co_await stream->ReadInto(buffer, std::move(token));
     if (appended && *appended) {
@@ -836,17 +895,16 @@ struct Connection::Impl {
   }
 
   Task<Result<void>> ReadExact(std::size_t size, std::string* out, CancelToken token) {
+    Consolidate();
     while (buffer.size() - read_pos < size) {
       auto filled = co_await Fill(token);
       if (!filled) co_return Error(filled.error());
       if (!*filled) co_return Error(UV_EOF);
+      Consolidate();
     }
     out->assign(buffer.data() + read_pos, size);
     read_pos += size;
-    if (read_pos == buffer.size()) {
-      buffer.clear();
-      read_pos = 0;
-    }
+    ConsumeAll();
     co_return Result<void>();
   }
 
@@ -863,10 +921,12 @@ struct Connection::Impl {
     std::size_t size = 0;
     unsigned char rsv = 0;
     if (!PeekWholeFrame(&opcode, &offset, &size, &rsv)) return false;
-    char* const dst = buffer.data() + offset;
+    // Our own buffer or libuv's read buffer: both writable, and the mask is
+    // restored below, so unmasking in place is safe either way.
+    char* const dst = const_cast<char*>(Src() + offset);
     unsigned char key[4] = {0, 0, 0, 0};
     if (!is_client) {
-      std::memcpy(key, buffer.data() + offset - 4, 4);
+      std::memcpy(key, Src() + offset - 4, 4);
       UnmaskInPlace(dst, size, key, 0);
     }
     const auto restore_mask = [&] {
@@ -890,7 +950,8 @@ struct Connection::Impl {
       decode_span.Stop();
       if (!plain) return false;  // the slow path reports the failure properly
       if (options.validate_utf8 && opcode == Opcode::kText && !ValidUtf8(*plain)) return false;
-      read_pos = offset + size;
+      SetSrcPos(offset + size);
+      ConsumeAll();
       ++messages_delivered;
       ++prof.messages;
       *out = BorrowedMessage{opcode, *plain, true, true};
@@ -901,7 +962,8 @@ struct Connection::Impl {
       restore_mask();
       return false;
     }
-    read_pos = offset + size;
+    SetSrcPos(offset + size);
+    ConsumeAll();
     ++messages_delivered;
     ++prof.messages;
     *out = BorrowedMessage{opcode, std::string_view(dst, size), true, true};
@@ -970,6 +1032,38 @@ struct Connection::Impl {
     return true;
   }
 
+  /// Whether one whole frame (header + payload) sits inside a byte range, judged
+  /// exactly like `PeekFrameHead`, but reading from that range rather than from
+  /// the buffer. Decides whether a freshly read chunk can be parsed in place.
+  bool WholeFrameInSource(const char* data, std::size_t size) const {
+    if (size < 2) return false;
+    const auto* p = reinterpret_cast<const unsigned char*>(data);
+    const auto b0 = p[0];
+    const auto b1 = p[1];
+    if ((b0 & 0x80) == 0) return false;  // fragmented
+    const unsigned char bits = static_cast<unsigned char>((b0 & 0x70) >> 4);
+    if (bits != 0 && bits != 1) return false;
+    const auto op = static_cast<Opcode>(b0 & 0x0f);
+    if (op != Opcode::kText && op != Opcode::kBinary) return false;
+    const bool masked = (b1 & 0x80) != 0;
+    if (masked == is_client) return false;
+    std::uint64_t length = b1 & 0x7f;
+    std::size_t header = 2;
+    if (length == 126) {
+      if (size < 4) return false;
+      length = (static_cast<std::uint64_t>(p[2]) << 8) | p[3];
+      header = 4;
+    } else if (length == 127) {
+      if (size < 10) return false;
+      length = 0;
+      for (int i = 0; i < 8; ++i) length = (length << 8) | p[2 + i];
+      header = 10;
+    }
+    if (masked) header += 4;
+    if (length > options.max_message_bytes) return false;
+    return size >= header + length;
+  }
+
   /// True when the very next frame is already complete inside `buffer` and can
   /// be handed out without copying: unfragmented, uncompressed, a data frame,
   /// and its whole payload present. Reports where the payload starts and how
@@ -989,8 +1083,8 @@ struct Connection::Impl {
     std::uint64_t length = 0;
     std::size_t header = 0;
     if (!PeekFrameHead(opcode, &header, &length, rsv)) return false;
-    if (buffer.size() - read_pos < header + length) return false;
-    *offset = read_pos + header;
+    if (SrcAvail() < header + length) return false;
+    *offset = SrcPos() + header;
     *size = static_cast<std::size_t>(length);
     return true;
   }
@@ -1000,9 +1094,9 @@ struct Connection::Impl {
   /// Reports where the payload starts and how long the header is, nothing more.
   bool PeekFrameHead(Opcode* opcode, std::size_t* header_out, std::uint64_t* length_out,
                      unsigned char* rsv) const {
-    const std::size_t avail = buffer.size() - read_pos;
+    const std::size_t avail = SrcAvail();
     if (avail < 2) return false;
-    const auto* p = reinterpret_cast<const unsigned char*>(buffer.data() + read_pos);
+    const auto* p = reinterpret_cast<const unsigned char*>(Src() + SrcPos());
     const auto b0 = p[0];
     const auto b1 = p[1];
     if ((b0 & 0x80) == 0) return false;   // fragmented
@@ -1046,22 +1140,22 @@ struct Connection::Impl {
     // the next frame starts at byte zero of the next read, and going through
     // ReadMessage() for it would pay a header string, a coroutine chain and a
     // payload allocation for a frame that is about to be handed out as a view.
-    if (buffer.size() - read_pos < 2) return true;
+    if (SrcAvail() < 2) return true;
     Opcode opcode = Opcode::kText;
     std::size_t header = 0;
     std::uint64_t length = 0;
     unsigned char rsv = 0;
     if (!PeekFrameHead(&opcode, &header, &length, &rsv)) return false;
-    return buffer.size() - read_pos < header + length;
+    return SrcAvail() < header + length;
   }
 
   /// Zero-coroutine parse when the buffer already holds the whole frame header.
   /// One transport read normally delivers a whole batch of frames, so this is
   /// the common case; false with *err == 0 means "feed more bytes first".
   bool TryReadFrameHeader(FrameHeader* out, int* err) {
-    const std::size_t avail = buffer.size() - read_pos;
+    const std::size_t avail = SrcAvail();
     if (avail < 2) return false;
-    const auto* p = reinterpret_cast<const unsigned char*>(buffer.data() + read_pos);
+    const auto* p = reinterpret_cast<const unsigned char*>(Src() + SrcPos());
     const auto b0 = p[0];
     const auto b1 = p[1];
     FrameHeader header;
@@ -1130,11 +1224,8 @@ struct Connection::Impl {
       std::memcpy(header.mask, p + used, 4);
       used += 4;
     }
-    read_pos += used;
-    if (read_pos == buffer.size()) {
-      buffer.clear();
-      read_pos = 0;
-    }
+    SetSrcPos(SrcPos() + used);
+    ConsumeAll();
     *out = header;
     return true;
   }
@@ -1211,10 +1302,12 @@ struct Connection::Impl {
     out->reserve(base + size);
     std::size_t offset = 0;
     while (offset < size) {
+      Consolidate();
       if (buffer.size() == read_pos) {
         auto filled = co_await Fill(token);
         if (!filled) co_return Error(filled.error());
         if (!*filled) co_return Error(UV_EOF);
+        Consolidate();
       }
       const std::size_t take = std::min(buffer.size() - read_pos, size - offset);
       out->append(buffer.data() + read_pos, take);
@@ -1224,10 +1317,7 @@ struct Connection::Impl {
       if (utf8 != nullptr && !utf8->Feed(std::string_view(dst, take))) co_return Error(UV_EPROTO);
       offset += take;
     }
-    if (read_pos == buffer.size()) {
-      buffer.clear();
-      read_pos = 0;
-    }
+    ConsumeAll();
     co_return Result<void>();
   }
 
@@ -1351,6 +1441,9 @@ std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, b
   connection->impl_->options = std::move(options);
   connection->impl_->buffer = std::move(leftover);
   connection->impl_->read_pos = 0;
+  connection->impl_->chunk_ = {};
+  connection->impl_->chunk_pos_ = 0;
+  connection->impl_->in_chunk_ = false;
   connection->impl_->created_ns = uv_hrtime();
   const Options& opts = connection->impl_->options;
   if (opts.heartbeat_interval.count() > 0 || opts.heartbeat_timeout.count() > 0) {
