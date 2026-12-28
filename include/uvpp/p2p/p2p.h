@@ -201,6 +201,26 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
                                                CancelToken token = {});
   /// 删除 MapPortAuto 建立的当前映射（网关删除失败尽力而为，返回错误码）。
   Task<Result<void>> ReleasePortMapping(CancelToken token = {});
+
+  /// 本机可用的 IPv6 源地址（端口 0）。**只做一件事**：告诉调用方"该拿哪个 IPv6 去开针孔"。
+  ///
+  /// 取值顺序：
+  /// 1. `P2pOptions::bind` 是具体的 IPv6（不是 `::`）→ 直接返回该地址（调用方显式绑定的就是它，
+  ///    即使是回环也照原样返回，不做"可公网"判断）；
+  /// 2. 否则让内核挑源地址：建一个临时 UDP socket，`connect()` 到 IPv6 探测目标
+  ///    （默认 `2001:4860:4860::8888:53`，`port_mapper_options::ipv6_probe_target` 可换），
+  ///    读回 `getsockname()`。**不发包**，只借路由表。
+  /// 3. 拿到的地址必须是 `kGlobalUnicast` 或 `kUniqueLocal`；链路本地 / 回环 / IPv4-mapped /
+  ///    文档前缀等一律 `UV_EADDRNOTAVAIL`（针孔候选不接受这类地址，见 `BuildPinholeCandidate`）。
+  ///
+  /// 没有任何 IPv6 出口时返回 libuv 负错误码（`UV_EADDRNOTAVAIL` / `UV_ENETUNREACH` 等）。
+  Task<Result<Endpoint>> LocalIpv6(CancelToken token = {});
+
+  /// 一键 IPv6 针孔：`request.ipv6_pinhole = true` + 本端口，本机 IPv6 由 `LocalIpv6()` 自动取
+  /// （`options.upnp_ipv6_internal_client` 已填则不覆盖），然后走 `MapPortAuto()`。
+  /// 也就是"不需要自己找 IPv6 地址、不需要自己拼 request"的针孔入口。
+  Task<Result<nat::mapping_lease>> MapPinholeAuto(nat::port_mapper_options options = {},
+                                                 CancelToken token = {});
   /// 把当前活动 PCP 租约的 FILTER 整组换掉（见 `nat::PortMapper::ReplacePcpFilters`）。
   /// 还没通过 MapPortAuto 建过映射 → `UV_ENOENT`；活动协议不是 PCP → `UV_ENOTSUP`。
   Task<Result<nat::mapping_lease>> ReplacePcpFilters(

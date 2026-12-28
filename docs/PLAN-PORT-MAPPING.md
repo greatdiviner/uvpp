@@ -1,6 +1,8 @@
 # PLAN-PORT-MAPPING：端口映射设备发现与多协议端口映射能力
 
-> 状态：**v5.53.0 打通“针孔 → P2P 候选”：IGDv2 `AddPinhole` 只放行本机 IPv6+内部端口、网关不返回外部端点，所以 `mapping_lease::external_endpoint` 为空、`BuildMappingCandidate()` 必然 `UV_EINVAL`——本版补上 `BuildPinholeCandidate()` / `UpsertPinholeCandidate()`（候选端点 = {本机 IPv6, internal_port}，只认 `kGlobalUnicast`/`kUniqueLocal`，回环/链路本地/文档前缀/IPv4-mapped 一律 `UV_EADDRNOTAVAIL`），并把 `p2p::Socket::MapPortAuto` 的针孔路径收口（无本机 IPv6 客户端在发现前 `UV_EINVAL`、不再为针孔白跑一次 IPv4 内网查询、成功/续期都按 `lease.pinhole` 走 `BuildPinholeCandidate`）；v5.47.0 给 PCP `FILTER` 补上“整组换过滤”（`BuildPcpFilterReplacement` + `PortMapper/Socket::ReplacePcpFilters`：清空项+新过滤、沿用外部端口与租期、先校验后发包，失败不动旧租约）；v5.45.0 把 PCP `FILTER` 接到 `PortMapper`（`port_mapping_request::pcp_filters` + `allow_pcp_filter` 闸门，带过滤只走 PCP、绝不回退 NAT-PMP/UPnP，Renew 沿用、Release 不带）；v5.42.0 补上 PCP `FILTER` 选项（RFC 6887 §13.3）的线格式与受控入口：`PcpFilter` + `PcpEncodeMapFiltered`/`PcpDecodeMapFilters` + `Pcp::MapFiltered`（`pcp_peer_policy::allow_filter` 默认拒绝）；此前 v5.39.0 已把 IGDv2 IPv6 防火墙针孔接进 `PortMapper`（`ipv6_pinhole` 两态、`UniqueID` 进入租约、`Renew` 走 `UpdatePinhole`、`Release` 走 `DeletePinhole`）。真实网关/移动端平台矩阵与 ASan 在本云主机 BLOCKED（见 §18/§20/§22/§24/§26/§28/§30）**。排期 **v5.22.0–v5.53.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
+> 状态：**v5.56.0 补上“本机 IPv6 该用哪个”（`Socket::LocalIpv6()`：显式绑定优先，否则借路由表
+`connect()` 取源地址、不发包；只认 `kGlobalUnicast`/`kUniqueLocal`）与一键针孔入口
+`Socket::MapPinholeAuto()`，把 v5.53.0 要求调用方自己给 IPv6 的前提收进库内；v5.53.0 打通“针孔 → P2P 候选”：IGDv2 `AddPinhole` 只放行本机 IPv6+内部端口、网关不返回外部端点，所以 `mapping_lease::external_endpoint` 为空、`BuildMappingCandidate()` 必然 `UV_EINVAL`——本版补上 `BuildPinholeCandidate()` / `UpsertPinholeCandidate()`（候选端点 = {本机 IPv6, internal_port}，只认 `kGlobalUnicast`/`kUniqueLocal`，回环/链路本地/文档前缀/IPv4-mapped 一律 `UV_EADDRNOTAVAIL`），并把 `p2p::Socket::MapPortAuto` 的针孔路径收口（无本机 IPv6 客户端在发现前 `UV_EINVAL`、不再为针孔白跑一次 IPv4 内网查询、成功/续期都按 `lease.pinhole` 走 `BuildPinholeCandidate`）；v5.47.0 给 PCP `FILTER` 补上“整组换过滤”（`BuildPcpFilterReplacement` + `PortMapper/Socket::ReplacePcpFilters`：清空项+新过滤、沿用外部端口与租期、先校验后发包，失败不动旧租约）；v5.45.0 把 PCP `FILTER` 接到 `PortMapper`（`port_mapping_request::pcp_filters` + `allow_pcp_filter` 闸门，带过滤只走 PCP、绝不回退 NAT-PMP/UPnP，Renew 沿用、Release 不带）；v5.42.0 补上 PCP `FILTER` 选项（RFC 6887 §13.3）的线格式与受控入口：`PcpFilter` + `PcpEncodeMapFiltered`/`PcpDecodeMapFilters` + `Pcp::MapFiltered`（`pcp_peer_policy::allow_filter` 默认拒绝）；此前 v5.39.0 已把 IGDv2 IPv6 防火墙针孔接进 `PortMapper`（`ipv6_pinhole` 两态、`UniqueID` 进入租约、`Renew` 走 `UpdatePinhole`、`Release` 走 `DeletePinhole`）。真实网关/移动端平台矩阵与 ASan 在本云主机 BLOCKED（见 §18/§20/§22/§24/§26/§28/§30）**。排期 **v5.22.0–v5.56.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
 > 输入需求：补充端口映射设备发现能力，补充缺失的各种端口映射能力，增强设备 P2P 打洞成功率。
 
 ---
@@ -210,6 +212,11 @@ struct mapping_lease {
 | **v5.45.0** | `PortMapper` 接通 PCP `FILTER`：`port_mapping_filter` 文本形态 + `port_mapping_request::pcp_filters` + `port_mapper_options::allow_pcp_filter`（默认关，未开 `UV_EACCES`）；带过滤只走 PCP、`enable_pcp=false` → `UV_ENOTSUP` 不回退；`PcpEncodeMap` 用 `request.filters`；Renew 沿用、Release 不带；`p2p::Socket::PcpMapPort` 透传 | `port_mapping_v545` 4 项（编解码载具、闸门/校验 0 次发现 0 次调用、假 backend 转发/续期/释放、`Pcp::Map(request{filters})` 同闸门 + 回环假网关 84 字节）；真实网关 FILTER 仍 BLOCKED |
 | **v5.47.0** | PCP FILTER 整组换过滤：`BuildPcpFilterReplacement()`（`{清空项, 新过滤...}`，空列表=清空全部）、`PortMapper::ReplacePcpFilters(filters, token)`（活动 PCP 租约上同端口同租期重发 MAP；ENOENT/ENOTSUP/EACCES/EINVAL 都先拒绝不发包；成功后续期沿用新过滤）、`p2p::Socket::ReplacePcpFilters` 透传 | `port_mapping_v547` 4 项（builder、闸门与校验 0 次新调用、假 backend 6 次调用覆盖 Map/Replace/Renew/清空/Release、Socket 未映射 ENOENT）；真实网关 FILTER 替换语义仍 BLOCKED |
 | **v5.53.0** | IPv6 针孔 → 直连候选：`BuildPinholeCandidate(lease, local_ipv6, id, priority)`（端点 `{local_ipv6, internal_port}`，`kDirectPublic`；只收 `kGlobalUnicast`/`kUniqueLocal`）、`UpsertPinholeCandidate()`（去重规则与普通映射共用）、`Socket::MapPortAuto` 针孔路径收口（客户端缺失/IPv4 → 发现前 `UV_EINVAL`，不白跑 IPv4 内网查询，成功与续期都按 `lease.pinhole` 建候选） | `port_mapping_v553` 5 项（global/ULA/TCP 位、地址闸门 5 类、租约闸门 4 项、Upsert 去重与覆盖、Socket 早退 EINVAL 且不留在途候选）；真实 IPv6 网关针孔仍 BLOCKED |
+| **v5.56.0** | 本机 IPv6 自动挑选 + 一键针孔：`Socket::LocalIpv6()`（显式绑定原样返回；否则临时 UDP socket
+`connect()` 读源地址、不发包；只认 global/ULA，链路本地/回环/文档前缀 → `UV_EADDRNOTAVAIL`）、
+`Socket::MapPinholeAuto(options, token)`（`ipv6_pinhole` + 本端口 + 自动 IPv6 → `MapPortAuto`）、
+`port_mapper_options::ipv6_probe_target`（默认 `2001:4860:4860::8888:53`，非 IPv6 → `UV_EAFNOSUPPORT`）
+ | `port_mapping_v556` 4 项（显式绑定、探测可用或说得清的负错误码、取消令牌、探测目标族闸门）；真实 IPv6 出口与网关仍 BLOCKED |
 
 依赖：v5.21.0 的 NAT 发现缓存/报告/候选策略（`NatProfileCache`、`EvaluateNatLinkStrategy`、`ApplyNatPolicyToCandidates`）与本计划直接衔接；`PLAN-HTTP-WS-TLS-AUDIT` 不受影响（UPnP SOAP 不新增 `p2p → web` 依赖）。
 
@@ -798,3 +805,57 @@ IGDv2 `WANIPv6FirewallControl::AddPinhole` 的语义是"在网关防火墙上为
   （`UVPP_VERSION_MINOR 49`）再 rebase 到 `1b3c5f9`，CHANGELOG 顺序 5.53.0 → 5.51.0 → 5.49.0 → 5.48.0 → 5.47.0，
   测试文件随之改名 `test_port_mapping_v553.cc`、套件 `port_mapping_v553`。
 - 平台矩阵：与 §18/§20/§22/§24/§26/§28/§30 相同仍为 BLOCKED；本版证据仅纯函数 + 回环 Socket 早退路径。
+
+## 33. 落地记录（v5.56.0，2026-12-28）
+
+### 33.1 缺口：调用方不知道该拿哪个 IPv6
+
+v5.53.0 之后针孔链路是通的：`MapPortAuto(ipv6_pinhole=true)` → `AddPinhole` → 租约 →
+`BuildPinholeCandidate()` → P2P 候选。但前置条件是调用方自己把本机 IPv6 填进
+`request.internal_client` / `options.upnp_ipv6_internal_client`。真实客户端没有这个知识：
+枚举网卡会拿到一堆 `fe80::`（要 scope id，发到对端没用）、可能的 ULA，以及"到底哪张网卡
+是默认出口"这个只有路由表知道的问题。于是"打通了但用不上"变成了"用得上但填不出地址"。
+
+### 33.2 公开 API
+
+- `Task<Result<Endpoint>> Socket::LocalIpv6(CancelToken token = {})`：
+
+  | 情况 | 结果 |
+  |---|---|
+  | `P2pOptions::bind` 是具体 IPv6（非 `::`） | 原样返回该地址（端口按绑定值，通常是 0） |
+  | 未绑定具体 IPv6 | 建临时 UDP socket，`connect()` 探测目标后读 `getsockname()`，**不发包** |
+  | 探测结果分类不是 `kGlobalUnicast` / `kUniqueLocal` | `UV_EADDRNOTAVAIL` |
+  | 本机没有 IPv6 出口 | `UV_ENETUNREACH` / `UV_EADDRNOTAVAIL` / `UV_EAFNOSUPPORT` 等 |
+  | `token` 已取消 | `UV_ECANCELED` |
+
+  显式绑定那条"连回环也返回"是有意的：调用方写了 `bind=[::1]:0` 就是它自己要测回环，库不该
+  替它否决；"必须 global/ULA"这条只约束**自动挑**的那条路径。
+- `Task<Result<nat::mapping_lease>> Socket::MapPinholeAuto(nat::port_mapper_options options = {},
+  CancelToken token = {})`：`request.ipv6_pinhole = true`、`internal_port = port()`、
+  `internal_client = AddressOnly(LocalIpv6())`（`options.upnp_ipv6_internal_client` 已填则不覆盖），
+  最终仍走 `MapPortAuto()`——所以 v5.53.0 的候选分流、v5.39.0 的续期/释放语义全部继承。
+- `port_mapper_options::ipv6_probe_target`（`Endpoint`）：探测目标可换；`MapPinholeAuto` 见到它就
+  直接对它探测（便于"按内网/运营商出口判断"），非 IPv6 端点 → `UV_EAFNOSUPPORT`。
+
+### 33.3 本版边界（未做）
+
+- 本机（Linux x86_64 云主机）只有 `fe80::/64`，**没有全局 IPv6**：探测路径实测走的是
+  `UV_ENETUNREACH`，所以"成功挑到 global/ULA"这一支只由单测的断言形态兜住
+  （要么可用地址、要么说得清的负错误码），没有真实成功样本。
+- 仍不做 §23.4 的"按 `NatProfileCache` 的 IPv6 结论自动决定要不要发针孔"；也不读
+  `/proc/net/ipv6_route`（走的是跨平台的 `connect()` 借路由表，Android/iOS 同样适用，但未上真机）。
+- 真实 IGDv2 网关针孔"外部真能直连"仍 BLOCKED（同 §31.4）。
+
+## 34. v5.56.0 实测记录（2026-12-28，Linux x86_64 云主机）
+
+- 版本号 **5.56.0**（`UVPP_VERSION_MINOR 54`）；CHANGELOG 顶部 5.56.0 → 5.53.0 → 5.52.0。
+- 新增/修改：`include/uvpp/p2p/p2p.h`（`LocalIpv6` / `MapPinholeAuto`）、
+  `include/uvpp/p2p/port_mapper.h`（`ipv6_probe_target`）、`src/p2p/p2p.cc`
+  （`Impl::ProbeLocalIpv6` + `AddressOnly` + 两个公开入口）、
+  `tests/unit/p2p/test_port_mapping_v556.cc`、`CMakeLists.txt`、`include/uvpp/version.h`、
+  `CHANGELOG.md`、`docs/{PLAN-PORT-MAPPING,DESIGN,API-REFERENCE}.md`。
+- 定向：`port_mapping_v556` 4 tests, 0 failed；`port_mapping*` 回归（v553/v547/v545/v524 …）全通过。
+- 全量：OFF（`build`）**1187 tests, 0 failed**；ON（`build-pg`）**1408 tests, 0 failed**（上一版 1183/1404 + 4）。
+- `check_layers.py` 0 new / 42 grandfathered；`check_include_guards.py` 235 header 全部 `#pragma once`。
+- 环境事实：`ip -6 route` 只有 `fe80::/64`；`ip -6 route get 2001:4860:4860::8888` →
+  `Network is unreachable`，对应探测路径的 `UV_ENETUNREACH`。

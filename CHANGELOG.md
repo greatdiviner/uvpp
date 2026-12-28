@@ -1,3 +1,28 @@
+## 5.56.0 — 2026-12-28
+
+### 新增
+
+- **`p2p::Socket::LocalIpv6()`**（`uvpp/p2p/p2p.h`）：本机可用的 IPv6 源地址（端口 0）。
+  v5.53.0 让针孔租约能产出直连候选，但要求调用方自己给出本机 IPv6——真实客户端并不知道
+  "这台机器该用哪个地址"，自己遍历网卡是错的（要的是**路由表选中的出口地址**）。取值顺序：
+  1. `P2pOptions::bind` 是具体 IPv6（不是 `::`）→ 原样返回（显式绑定的就是它，回环也照旧，
+     库不替调用方否决）；
+  2. 否则借路由表：建临时 UDP socket 对 IPv6 目标 `connect()` 后读 `getsockname()`，
+     **一个包都不发**；
+  3. 结果必须是 `kGlobalUnicast` 或 `kUniqueLocal`，链路本地 / 回环 / IPv4-mapped / 文档前缀
+     一律 `UV_EADDRNOTAVAIL`（这些地址开针孔没有意义，候选也会被 `BuildPinholeCandidate` 拒掉）。
+     没有 IPv6 出口时返回 libuv 负错误码（`UV_ENETUNREACH` / `UV_EADDRNOTAVAIL` …）。
+- **`p2p::Socket::MapPinholeAuto(options, token)`**：一键 IPv6 针孔——`ipv6_pinhole = true` +
+  本 socket 端口，本机 IPv6 由 `LocalIpv6()` 自动取（`options.upnp_ipv6_internal_client` 已填则
+  不覆盖），然后走 `MapPortAuto()`。调用方不再需要自己找地址、自己拼 `port_mapping_request`。
+- **`port_mapper_options::ipv6_probe_target`**：探测目标可换（默认 `2001:4860:4860::8888:53`），
+  给成非 IPv6 端点 → `UV_EAFNOSUPPORT`；给空则用 `LocalIpv6()` 的默认目标。
+
+### 测试
+
+- `port_mapping_v556` 4 项：显式绑定 `[::1]:0` 原样返回；未绑定时探测"要么给可用地址、要么给
+  说得清的负错误码"（本机只有 `fe80::/64`，实测走 `UV_ENETUNREACH`）；`MapPinholeAuto` 先查
+  取消令牌（`UV_ECANCELED`）；探测目标给成 IPv4 → `UV_EAFNOSUPPORT` 且不留候选。
 ## 5.55.0 — 2026-12-28
 
 ### fix(kcp)：`reuse_port` 真正映射到 `UV_UDP_REUSEPORT`

@@ -185,6 +185,11 @@ struct port_mapper_options {
   std::string upnp_ipv6_internal_client;
   int upnp_timeout_ms = 2000;
 
+  /// `Socket::LocalIpv6()` 的探测目标（只用来借路由表挑源地址，**不发包**）：
+  /// 默认 `2001:4860:4860::8888` + 53（Google DNS 的 IPv6 地址）。需要走内网/运营商自己的
+  /// 出口判断时换成可达的 IPv6 目标；给空串则跳过 1 号探测点。
+  Endpoint ipv6_probe_target;
+
   /// 725 OnlyPermanentLeasesSupported 时是否降级 lease=0 重试。
   bool allow_permanent_lease = true;
 

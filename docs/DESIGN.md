@@ -5571,3 +5571,28 @@ IGDv2 `WANIPv6FirewallControl::AddPinhole` 的语义与 IPv4 端口映射不同�
 仍 BLOCKED：真实 IGDv2 网关（FRITZ!Box / OpenWrt `miniupnpd`）上针孔放行后"外部真的能直连"
 未实测；本机 IPv6 仍需调用方给（`/proc/net/ipv6_route` 自动挑选属后续）；也未把
 `NatProfileCache` 的 IPv6 结论接到"要不要发针孔"的决策上。
+
+## v5.56.0：本机 IPv6 自动挑选与一键针孔
+
+v5.53.0 把针孔候选补齐了，但"该拿哪个 IPv6 去开针孔"仍然留给调用方。这件事客户端不该自己
+解决：枚举网卡得到的是 `fe80::`（要 scope id，发到对端不可用）和"哪张网卡是默认出口"这种只有
+路由表知道的信息。所以本版把这一环收进 `p2p::Socket`：
+
+- `LocalIpv6()` 按两条路取值。显式绑定具体 IPv6（`bind=[fd00::1]:0`）时原样返回——调用方自己
+  指定了地址就尊重它，连回环也照原样返回；没绑定时建一个临时 UDP socket、`connect()` 一个 IPv6
+  探测目标（默认 `2001:4860:4860::8888:53`，`port_mapper_options::ipv6_probe_target` 可换），
+  读 `getsockname()` 得到内核对"去这个目标会走哪张网卡、用哪个地址"的选择。**一个包都不发**：
+  UDP `connect()` 只做路由决策，不产生流量。
+- 自动路径只接受 `kGlobalUnicast` 与 `kUniqueLocal`。链路本地要有 scope id 才能用、回环对端
+  不可达、`2001:db8::/32` 是文档前缀，这三类发出去只会浪费打洞探测预算，所以直接
+  `UV_EADDRNOTAVAIL`；没有 IPv6 出口就如实返回 `UV_ENETUNREACH` / `UV_EADDRNOTAVAIL`。
+- `MapPinholeAuto()` 把"拼请求"也收掉：`ipv6_pinhole = true`、`internal_port = port()`、
+  `internal_client` 由 `LocalIpv6()` 填（`options.upnp_ipv6_internal_client` 已填则不覆盖），
+  之后仍走 `MapPortAuto()`——v5.53.0 的候选分流、v5.39.0 的 `Renew → UpdatePinhole` /
+  `Release → DeletePinhole` 全部原样继承，没有第二套针孔状态机。
+- `internal_client` 字段只吃裸地址（`ParseIpv6`），所以 `ToString()` 的 `[v6]:port` 要剥掉方括号
+  ——`AddressOnly()` 干这一件事，和 `MapPortAuto` 里给 IPv4 内网地址"截端口"的写法对齐。
+
+本机（云主机）只有 `fe80::/64`，`ip -6 route get 2001:4860:4860::8888` 直接
+`Network is unreachable`，所以"自动挑到 global/ULA"这一支在这里只能验到"返回说得清的负错误码"；
+真实双栈主机的成功样本与 IGDv2 网关联调仍 BLOCKED。

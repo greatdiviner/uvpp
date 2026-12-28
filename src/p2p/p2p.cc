@@ -162,6 +162,9 @@ struct Socket::Impl {
   /// Local source address the main socket would use toward |destination|, for either
   /// family. Port is 0: PCP echoes an address, not a port.
   Task<Result<Endpoint>> LocalAddressToward(const Endpoint& destination);
+  /// 借路由表挑本机 IPv6 源地址（`connect()` 一个 IPv6 目标后读 `getsockname()`，不发包），
+  /// 只接受 `kGlobalUnicast` / `kUniqueLocal`。
+  Task<Result<Endpoint>> ProbeLocalIpv6(const Endpoint& target, CancelToken token);
   /// PCP MAP from the main socket. |filters| (PCP FILTER options) is copied into the
   /// request and dropped when |lifetime_seconds| == 0 (a delete MAP must not carry FILTER).
   Task<Result<nat::Mapping>> PcpMapPort(nat::Protocol transport,
@@ -495,6 +498,36 @@ Task<Result<Endpoint>> Socket::Impl::LocalAddressToward(const Endpoint& destinat
   co_return bound;
 }
 
+Task<Result<Endpoint>> Socket::Impl::ProbeLocalIpv6(const Endpoint& target, CancelToken token) {
+  if (token.cancelled()) {
+    co_return Error(UV_ECANCELED);
+  }
+  Endpoint probe_target = target;
+  if (!probe_target.valid()) {
+    // 默认探测点：Google DNS 的 IPv6 地址。只借路由表，一个包都不发。
+    probe_target = Endpoint::FromString("2001:4860:4860::8888", 53);
+  }
+  if (!probe_target.valid() || probe_target.family() != AF_INET6) {
+    co_return Error(UV_EAFNOSUPPORT);
+  }
+  auto local = co_await LocalAddressToward(probe_target);
+  if (!local) {
+    co_return Error(local.error());
+  }
+  if (local->family() != AF_INET6) {
+    co_return Error(UV_EADDRNOTAVAIL);
+  }
+  const ipv6_address_class cls = ClassifyIpv6Address(*local);
+  if (cls != ipv6_address_class::kGlobalUnicast && cls != ipv6_address_class::kUniqueLocal) {
+    // 链路本地（要 scope id，发到对端没用）/ 回环 / 文档前缀等，都不算"可开针孔的地址"。
+    co_return Error(UV_EADDRNOTAVAIL);
+  }
+  if (token.cancelled()) {
+    co_return Error(UV_ECANCELED);
+  }
+  co_return *local;
+}
+
 Task<Result<nat::Mapping>> Socket::Impl::PcpMapPort(nat::Protocol transport,
                                                      std::uint16_t suggested_external_port,
                                                      std::uint32_t lifetime_seconds,
@@ -779,6 +812,61 @@ Task<Result<nat::Mapping>> Socket::MapPort(nat::Protocol transport, std::uint16_
 
 Task<Result<nat::Mapping>> Socket::UnmapPort(nat::Protocol transport, CancelToken token) {
   co_return co_await MapPort(transport, 0, 0, token);
+}
+
+namespace {
+
+/// 端点里的地址部分（IPv6 去掉方括号与端口），给只吃裸地址的字段用（UPnP `NewInternalClient`）。
+std::string AddressOnly(const Endpoint& endpoint) {
+  std::string text = endpoint.ToString();
+  if (!text.empty() && text[0] == '[') {
+    const std::size_t close = text.find(']');
+    if (close != std::string::npos) {
+      return text.substr(1, close - 1);
+    }
+  }
+  const std::size_t colon = text.rfind(':');
+  if (colon == std::string::npos) {
+    return text;
+  }
+  return text.substr(0, colon);
+}
+
+}  // namespace
+
+Task<Result<Endpoint>> Socket::LocalIpv6(CancelToken token) {
+  if (token.cancelled()) {
+    co_return Error(UV_ECANCELED);
+  }
+  // 1) 显式绑定了某个具体 IPv6（不是 `::`）→ 就用它，连回环也照原样返回（调用方自己选的路）。
+  if (impl_->options.bind.valid() && impl_->options.bind.family() == AF_INET6 &&
+      ClassifyIpv6Address(impl_->options.bind) != ipv6_address_class::kUnspecified) {
+    co_return impl_->options.bind;
+  }
+  // 2) 否则借路由表挑。
+  co_return co_await impl_->ProbeLocalIpv6(Endpoint{}, token);
+}
+
+Task<Result<nat::mapping_lease>> Socket::MapPinholeAuto(nat::port_mapper_options options,
+                                                        CancelToken token) {
+  if (options.upnp_ipv6_internal_client.empty()) {
+    Result<Endpoint> local = Error(UV_EADDRNOTAVAIL);
+    if (options.ipv6_probe_target.valid()) {
+      local = co_await impl_->ProbeLocalIpv6(options.ipv6_probe_target, token);
+    } else {
+      local = co_await LocalIpv6(token);
+    }
+    if (!local) {
+      co_return Error(local.error());
+    }
+    options.upnp_ipv6_internal_client = AddressOnly(*local);
+  }
+  nat::port_mapping_request request;
+  request.protocol = nat::Protocol::kUdp;
+  request.internal_port = port();
+  request.ipv6_pinhole = true;
+  request.internal_client = options.upnp_ipv6_internal_client;
+  co_return co_await MapPortAuto(std::move(request), std::move(options), token);
 }
 
 Task<Result<nat::mapping_lease>> Socket::MapPortAuto(nat::port_mapping_request request,
