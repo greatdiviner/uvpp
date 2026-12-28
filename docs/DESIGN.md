@@ -4777,15 +4777,30 @@ Select/Commit/Abort；各消息字段号见 `docs/PROTOBUF.md` 与 `docs/uvnp_v2
 preferred+1，范围 1024..65535 回绕）起最多尝试 `fallback_port_count=8` 个备选，成功后
 `stats.port_rotations = 尝试序数` 并回调 `on_port_selected(final_port)`；port=0 时直接由系统
 分配。发送侧 `SendRaw` 原样发 STUN/TURN，`SendPrivate`/`SendPacket` 封装 v2 头，`SendPacket`
-接受已编码完整包。接收路径严格有序：状态失败计数 → `<4B` 丢弃 → 全局令牌桶（默认 50000/s、
+接受已编码完整包。接收路径严格有序：状态失败计数 → `<2B` 丢弃 → 全局令牌桶（默认 50000/s、
 burst 10000）→ 每源令牌桶（默认 5000/s、burst 1000，FNV 哈希端点，最多跟踪 4096 源，表满淘汰
 最旧）→ 前 4 字节等于 STUN magic `0x2112A442` 时 `<20B` 记 malformed、否则原样交 `StunSink`
-→ `<20B` too_short → magic 非 `"UVNP"` 记 unknown_magic → 头解析（`UV_ENOTSUP` 计 unsupported，
+→ 首字节为数据前缀 `0xA5` 时按第 2 字节查 `kKcpPayload/kQuicPayload` 直接交对应 sink（未知
+类型记 unknown_type，只有前缀无 body 记 malformed）→ `<20B` too_short → magic 非 `"UVNP"`
+记 unknown_magic → 头解析（`UV_ENOTSUP` 计 unsupported，
 其余 malformed）→ v1 协商交 `SignalingSink`；v2 按类型校验 Binder 总长 24..64 且 body=24、
 Probe 总长 ≤1200 且 body≥40、Negotiate ≤1200 且带 Protobuf、信令 body≤4096 且带 Protobuf，
 然后调用对应 sink；sink 缺失计 `dropped_no_sink`；全部计数在 `UdpMainSocketStats`。KCP/QUIC
 通过 `SetSink(kKcpPayload/kQuicPayload)` 回调喂入、发包复用 `SendRaw/SendPacket`，共用同一个
 socket 与 NAT 映射，默认不拆控制/数据双 socket。
+
+**数据面两字节前缀（`kUvnpDataPrefix = 0xA5` / `kUvnpDataHeaderBytes = 2`）**：KCP 与 QUIC 的
+每一个报文，外层只有 `0xA5 | type | payload`，没有版本、`session_id`、`body_len`。理由是三份
+冗余：UDP 数据报边界本身就是长度（`recvfrom` 返回值），多路复用键由内层协议负责（KCP 的 64 位
+conv、QUIC 的 CID），长度字段内层各自也有。省下的 18 字节在 1200B 的 QUIC datagram 上是 1.5%，
+分发也从"memcmp 4 字节 + 解 20 字节头 + 逐类型长度校验"变成"比 1 字节 + 查表"。判别符必须落在
+`0x80..0xBF`：STUN 的首字节上界是 `0x3F`（消息类型高两位固定 `00`），QUIC 短头是 `0x40..0x7F`
+（`0x40` 置、`0x80` 清），QUIC 长头是 `0xC0..0xFF`（两位都置），而 RFC 9000 判 `0x80` 置、
+`0x40` 清的包为非法，这段空带正好专供私有协议用。与之配套的两条纪律：`EncodeUvnpDataPacket`
+拒绝空 body 与非数据面类型；后端拿到的是**已剥壳的干净 datagram**，外层不再做任何会话校验——
+归属由内层 conv/CID 与 TLS 1.3 密钥决定，因此陌生源的第一包不许触发建状态或回包（反射放大面）。
+控制面（Binder/Probe/Negotiate/信令）继续用 20 字节公共头，它们确实需要 flags（提名/trickle/
+响应/`k_path` MAC）与 `session_id`；短头只给数据面，是"按需加字段"而不是"一套头走天下"。
 
 **路径探测与 PathSet（`p2p_path.h/.cc`）**：`PathProbe::Create` 要求 `PathProbeAuth` 的
 `sign` 与 `verify` 同时有效，否则 fail closed `UV_EINVAL`；也要求 loop 与已绑定的
@@ -4847,8 +4862,8 @@ fragment_index, fragment_count, chunk}` 切片（默认 3500B chunk、最多 256
 重复片拒绝、fragment_count 变化或端点/flags 不一致 fail closed，完整消息解析成功后才交付。
 
 **KCP 统一数据面（`p2p_kcp.h/.cc` 与 `KcpStream::AdoptDatagramTransport`）**：`P2pKcpHub::Create`
-在 `UdpMainSocket` 上安装 `kKcpPayload` sink；回调拿到的是完整 UVNP 包，Hub 先 `ParseUvnpHeader`
-校验版本/类型/body 长度，再取 body 按 LE32 conv 查活跃会话并喂入 KCP。`Open` 校验 peer/认证
+在 `UdpMainSocket` 上安装 `kKcpPayload` sink；回调拿到的是带 2 字节前缀的完整数据报，Hub 校验
+前缀与类型后取 body（`subspan(kUvnpDataHeaderBytes)`）按 LE32 conv 查活跃会话并喂入 KCP。`Open` 校验 peer/认证
 参数/FEC 选项/conv 冲突，使用 UVNP commit 的 conv/peer_id/session_tag/token 和可插拔
 `KcpAuthProvider`；若传入 `P2pKcpOptions::registry`，先 `ActivateNegotiated` 校验完整 conv 与
 high/low 16 位组件不与任何 active/pending 会话冲突（同 conv+peer 幂等），再在流销毁时自动
@@ -4895,9 +4910,12 @@ stream()/WriteQueueSize()/stats()/SetLinkMetrics()/Migrate()/Abort()`。`P2pKcpD
 **QUIC 回调后端与单 socket 复用**：不把具体 QUIC 库写死进库的核心路径，而是定义
 `P2pQuicBackend`（Attach/Connect/FeedDatagram/Migrate/Rollback/stream/stats/link_metrics/Close）。
 `P2pQuicDataTransport::Create(loop, socket, options, backend)` 安装 `kQuicPayload` sink（与 KCP
-sink 按 `UvnpMsgType` 互不覆盖），收包严格校验 UVNP 头版本/类型/body 长度与 `session_id` 才喂后端；
-`P2pQuicBackendContext::send` 经 `UdpMainSocket::SendPrivate(kQuicPayload)` 发送，保证 QUIC/KCP/STUN
-共用同一 NAT 映射。安全模式拒绝 `kPlain`/`kPlainTag`（`UV_EACCES`）；自动生成并校验 CID/SCID/reset
+sink 按类型字节互不覆盖），收包校验 2 字节前缀与类型后剥壳喂 `FeedDatagram`；`P2pQuicBackendContext::send`
+经 `UdpMainSocket::SendPrivate(kQuicPayload)` 加壳发送，保证 QUIC/KCP/STUN 共用同一 NAT 映射。
+外层不再有 `session_id`，适配器也就没有"会话不匹配"可计：一条来自别的连接的数据报会在 QUIC 栈内
+被 CID/密钥丢弃，按源地址过滤反而会打断迁移（`PATH_CHALLENGE` 的报文本来就来自新端点）。
+`P2pQuicBackendContext::max_datagram_bytes` 下发 `1200 - 2 = 1198`，否则内层按 1200 发出的 Initial
+加壳成 1202，在 MTU=1200 的路径上直接被丢，握手死在第一步。安全模式拒绝 `kPlain`/`kPlainTag`（`UV_EACCES`）；自动生成并校验 CID/SCID/reset
 token；`Connect()` 要求后端确认 TLS 1.3；`Migrate()` 失败立即 `backend->Rollback()` 并计数，不丢旧路径。
 msquic 没有外部 socket 注入接口：默认构型只启用可共享 socket 的回调后端，`UVPP_P2P_QUIC_DEDICATED_SOCKET`
 （默认 OFF）仅作显式专用端口 opt-in，不在默认路径静默拆双端口。

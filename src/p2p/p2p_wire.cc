@@ -129,6 +129,28 @@ bool UvnpIsSignalingMsgType(std::uint8_t type) noexcept {
          type <= static_cast<std::uint8_t>(UvnpMsgType::kSignalingLast);
 }
 
+bool UvnpIsDataPayloadType(std::uint8_t type) noexcept {
+  return type == static_cast<std::uint8_t>(UvnpMsgType::kKcpPayload) ||
+         type == static_cast<std::uint8_t>(UvnpMsgType::kQuicPayload);
+}
+
+bool UvnpIsDataPrefix(std::span<const std::uint8_t> bytes) noexcept {
+  return !bytes.empty() && bytes.front() == kUvnpDataPrefix;
+}
+
+Result<std::string> EncodeUvnpDataPacket(UvnpMsgType type, std::span<const std::uint8_t> body) {
+  const auto raw_type = static_cast<std::uint8_t>(type);
+  if (!UvnpIsDataPayloadType(raw_type)) return Error(UV_EINVAL);
+  if (body.empty()) return Error(UV_EINVAL);
+  if (kUvnpDataHeaderBytes + body.size() > kUvnpMaxDatagramBytes) return Error(UV_E2BIG);
+  std::string out;
+  out.reserve(kUvnpDataHeaderBytes + body.size());
+  out.push_back(static_cast<char>(kUvnpDataPrefix));
+  out.push_back(static_cast<char>(raw_type));
+  out.append(reinterpret_cast<const char*>(body.data()), body.size());
+  return out;
+}
+
 Result<UvnpHeader> ParseUvnpHeader(std::span<const std::uint8_t> bytes) {
   if (bytes.size() < kUvnpHeaderBytes) return Error(UV_EINVAL);
   if (std::memcmp(bytes.data(), kUvnpMagic, sizeof(kUvnpMagic)) != 0) {

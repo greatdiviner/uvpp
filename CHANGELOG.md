@@ -1,3 +1,37 @@
+## 5.60.0 — 2026-12-29
+
+### feat(p2p)：数据面外层头从 20 字节压到 2 字节，KCP/QUIC 不再逐包解析公共头
+
+单 socket 上 KCP 与 QUIC 的每个数据报，外层现在只有 `0xA5 | type | payload`。删掉的三样都是
+冗余：`body_len`（UDP 数据报边界就是长度）、`session_id`（与 KCP 的 64 位 conv、QUIC 的 CID
+重复）、`version`（数据面不需要在线上表达）。1200B 的 QUIC datagram 省 18 字节 = 1.5%，分发
+从"memcmp 4 字节 + 解 20 字节头 + 逐类型长度校验"降成"比 1 字节 + 查表"，后端拿到的是已剥壳的
+干净 datagram。
+
+判别符取 `0xA5` 不是随手挑的：STUN 首字节上界 `0x3F`（消息类型高两位固定 `00`），QUIC 短头
+`0x40..0x7F`（`0x40` 置、`0x80` 清），QUIC 长头 `0xC0..0xFF`（两位都置），而 RFC 9000 判
+"`0x80` 置、`0x40` 清"为非法包——`0x80..0xBF` 这段空带是唯一能同时躲开三者（连同 `"UVNP"`
+控制面 magic）的取值区间。单测里用三条 `static_assert` 把这个性质钉住了，改判别符会直接编译失败。
+
+配套语义变化：
+
+- `UdpMainSocket::SendPrivate` 遇到数据面类型走 `EncodeUvnpDataPacket`，`session_id`/`flags`
+  在网络层不存在；`OnRecv` 先判 STUN cookie、再判数据前缀、最后才认 20 字节控制头。
+- 最小可分类长度从 4B 降到 2B：三字节的 `0xA5 0x04 0x00` 就是合法的数据报，20B 门槛只属于
+  控制头。
+- KCP Hub 与 QUIC 适配器改按内层键归属：适配器不再按 `session_id` 过滤（外层已无此字段），
+  一条来自别的连接的数据报由 QUIC 栈按 CID/TLS 密钥丢弃；按源地址过滤会打断迁移，因为
+  `PATH_CHALLENGE` 的报文本来就来自新端点。
+- `P2pQuicBackendContext::max_datagram_bytes = 1200 - 2 = 1198`：内层若按 1200 发 Initial，
+  加壳成 1202 会在 MTU=1200 的路径上被丢，握手死在第一步。
+- 控制面（Binder/Probe/Negotiate/信令）保持 20 字节公共头，它们真的需要 flags（提名/trickle/
+  响应/`k_path` MAC）与 `session_id`——短头只给数据面，是按需加字段而非一套头走天下。
+
+单测新增 `p2p_wire.data_prefix_is_two_bytes_and_fails_closed`（逐字节往返、全 256 个类型值
+的 fail-closed、判别符空带三条静态断言、空 body、单报上限）与
+`p2p_udp.data_prefix_dispatch_is_exact_and_three_bytes_is_the_minimum`（三字节最小报文 + 1000
+条随机报文按独立 oracle 核对分发，控制面 sink 全程零命中）。单测 1178 / 0 failed。
+
 ## 5.59.0 — 2026-12-29
 
 ### fix(web)：`HandleConnection` 登记会话，attached server 的排空/计数/上限才成立

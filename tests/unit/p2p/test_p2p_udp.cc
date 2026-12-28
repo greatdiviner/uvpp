@@ -9,7 +9,9 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <uvpp/uvpp.h>
@@ -258,8 +260,14 @@ UVPP_TEST(p2p_udp, dispatch_order_stun_passthrough_and_private_types) {
     CHECK_EQ(s.binder_bytes.size(), std::size_t{44});
     CHECK_EQ(s.negotiate, std::uint64_t{2});
     CHECK(s.negotiate_bytes.size() > 20);
-    CHECK_EQ(s.kcp_bytes.size(), std::size_t{28});  // 20 header + 8 body
-    CHECK_EQ(s.quic_bytes.size(), std::size_t{29});
+    // Data plane: the whole outer header is the 2-byte prefix.
+    CHECK_EQ(s.kcp_bytes.size(), std::size_t{2 + 8});
+    CHECK_EQ(static_cast<unsigned char>(s.kcp_bytes[0]), 0xA5);
+    CHECK_EQ(static_cast<unsigned char>(s.kcp_bytes[1]), 0x04);
+    CHECK_EQ(s.quic_bytes.size(), std::size_t{2 + 9});
+    CHECK_EQ(static_cast<unsigned char>(s.quic_bytes[0]), 0xA5);
+    CHECK_EQ(static_cast<unsigned char>(s.quic_bytes[1]), 0x05);
+    CHECK_EQ(s.quic_bytes.substr(2), std::string("quic-body"));
     CHECK_EQ(s.signaling_bytes.size(), std::size_t{23});
   });
 
@@ -451,4 +459,116 @@ UVPP_TEST(p2p_udp, port_conflict_rotates_and_reports_final_port) {
   CHECK(held_port != final_port);
   CHECK(rotations > 0u);
   CHECK_EQ(reported.get(), static_cast<int>(final_port));
+}
+// The data plane's dispatch rule is exact: a datagram is routed to the KCP or
+// QUIC sink only when it starts with `0xA5` and the matching type byte, STUN only
+// when it starts with the standard cookie, and nothing else is ever attributed to
+// either.  The oracle below re-derives the expected class from the same bytes.
+UVPP_TEST(p2p_udp, data_prefix_dispatch_is_exact_and_three_bytes_is_the_minimum) {
+  LoopFixture fixture;
+  CHECK_EQ(fixture.Start(), 0);
+  std::shared_ptr<UdpMainSocket> a;
+  std::shared_ptr<UdpMainSocket> b;
+  uvpp_test::Guarded<Snap> snap;
+
+  fixture.RunInLoopSync([&]() {
+    UdpMainSocketOptions options;
+    options.bind_address = Endpoint::LoopbackIpv4(0);
+    auto a_created = UdpMainSocket::Create(fixture.loop(), options);
+    auto b_created = UdpMainSocket::Create(fixture.loop(), options);
+    CHECK(a_created.has_value());
+    CHECK(b_created.has_value());
+    if (!a_created || !b_created) return;
+    a = *a_created;
+    b = *b_created;
+    b->SetStunSink([&](const Endpoint&, std::span<const std::uint8_t>) {
+      snap.with([](Snap& s) { ++s.stun; });
+    });
+    b->SetSink(UvnpMsgType::kKcpPayload,
+               [&](const Endpoint&, std::span<const std::uint8_t>) {
+                 snap.with([](Snap& s) { ++s.kcp; });
+               });
+    b->SetSink(UvnpMsgType::kQuicPayload,
+               [&](const Endpoint&, std::span<const std::uint8_t>) {
+                 snap.with([](Snap& s) { ++s.quic; });
+               });
+    b->SetSink(UvnpMsgType::kBinder, [&](const Endpoint&, std::span<const std::uint8_t>) {
+      snap.with([](Snap& s) { ++s.binder; });
+    });
+    b->SetSink(UvnpMsgType::kProbePing, [&](const Endpoint&, std::span<const std::uint8_t>) {
+      snap.with([](Snap& s) { ++s.probe; });
+    });
+    b->SetSignalingSink([&](const Endpoint&, std::span<const std::uint8_t>) {
+      snap.with([](Snap& s) { ++s.signaling; });
+    });
+  });
+
+  // Three bytes - prefix, type, one payload byte - is the smallest legal data
+  // datagram; the 20-byte minimum belongs to the control header only.
+  fixture.RunInLoopSync([&]() {
+    const std::string shortest("\xA5\x04\x00", 3);
+    CHECK_EQ(a->SendRaw(b->local_endpoint(), shortest), 0);
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() {
+    return snap.with([](const Snap& s) { return s.kcp; }) == 1;
+  }, 5s));
+
+  std::mt19937 rng(0xC0FFEEu);
+  constexpr int kTotal = 1000;
+  constexpr int kChunk = 100;
+  std::uint64_t expect_stun = 0;
+  std::uint64_t expect_kcp = 0;
+  std::uint64_t expect_quic = 0;
+  for (int sent = 0; sent < kTotal; sent += kChunk) {
+    fixture.RunInLoopSync([&]() {
+      for (int i = 0; i < kChunk; ++i) {
+        std::uniform_int_distribution<int> len_dist(20, 64);
+        std::string pkt(static_cast<std::size_t>(len_dist(rng)), '\0');
+        for (auto& ch : pkt) ch = static_cast<char>(rng() & 0xFFu);
+        // Never emit a genuine control header: that is a different shape with its
+        // own parser and is outside what this test pins down.
+        if (pkt.size() >= 4 && pkt.compare(0, 4, "UVNP") == 0) pkt[0] = '\0';
+        const auto first = static_cast<unsigned char>(pkt[0]);
+        const auto second = static_cast<unsigned char>(pkt[1]);
+        const auto third = static_cast<unsigned char>(pkt[2]);
+        const auto fourth = static_cast<unsigned char>(pkt[3]);
+        if (first == 0x21 && second == 0x12 && third == 0xA4 && fourth == 0x42) {
+          ++expect_stun;
+        } else if (first == uvpp::kUvnpDataPrefix && second == 0x04) {
+          ++expect_kcp;
+        } else if (first == uvpp::kUvnpDataPrefix && second == 0x05) {
+          ++expect_quic;
+        }
+        CHECK_EQ(a->SendRaw(b->local_endpoint(), pkt), 0);
+      }
+    });
+    // Let the receiver loop drain one chunk before the next, so nothing is lost
+    // to the socket buffer and the counts stay exact.
+    std::this_thread::sleep_for(2ms);
+  }
+
+  CHECK_TRUE(uvpp_test::WaitFor([&]() {
+    return snap.with([&](const Snap& s) {
+      return s.stun == expect_stun && s.kcp == expect_kcp + 1 && s.quic == expect_quic;
+    });
+  }, 10s));
+
+  fixture.RunInLoopSync([&]() {
+    const auto s = snap.with([](const Snap& c) { return c; });
+    CHECK_EQ(s.stun + s.kcp + s.quic, expect_stun + expect_kcp + expect_quic + 1);
+    // The random body never produced a control packet, so the control sinks must
+    // have stayed silent: nothing outside the two markers reached them.
+    CHECK_EQ(s.binder + s.probe + s.signaling, std::uint64_t{0});
+    const auto stats = b->stats();
+    CHECK_EQ(stats.kcp, expect_kcp + 1);
+    CHECK_EQ(stats.quic, expect_quic);
+    CHECK_EQ(stats.stun, expect_stun);
+  });
+
+  fixture.RunInLoopSync([&]() {
+    a->Close();
+    b->Close();
+    a.reset();
+    b.reset();
+  });
 }

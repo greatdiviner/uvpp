@@ -598,10 +598,10 @@ void P2pKcpHub::FlushFec(P2pKcpTransport& transport, const Endpoint& to) {
   auto send_body = [&](const std::string& body) {
     auto sock = weak_socket.lock();
     if (!sock) return;
-    auto packet = EncodeUvnpPacket(UvnpMsgType::kKcpPayload, transport.udp_session_id_, 0,
-                                   std::span<const std::uint8_t>(
-                                       reinterpret_cast<const std::uint8_t*>(body.data()),
-                                       body.size()));
+    auto packet = EncodeUvnpDataPacket(
+        UvnpMsgType::kKcpPayload,
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(body.data()),
+                                      body.size()));
     if (packet) (void)sock->SendPacket(to, *packet);
   };
   if (transport.fec_pending_.size() == 1) {
@@ -670,8 +670,7 @@ int P2pKcpHub::SendKcpDatagram(std::uint64_t conv, const Endpoint& to,
     }
     return 0;
   }
-  auto packet = EncodeUvnpPacket(UvnpMsgType::kKcpPayload, transport->udp_session_id_, 0,
-                                 datagram);
+  auto packet = EncodeUvnpDataPacket(UvnpMsgType::kKcpPayload, datagram);
   if (!packet) return packet.error();
   return socket_->SendPacket(to, *packet);
 }
@@ -755,13 +754,14 @@ std::size_t P2pKcpHub::session_count() const noexcept {
 
 void P2pKcpHub::Feed(const Endpoint& from, std::span<const std::uint8_t> packet) {
   ++stats_.datagrams;
-  auto header = ParseUvnpHeader(packet);
-  if (!header || header->version != kUvnpVersion2 ||
-      header->type != static_cast<std::uint8_t>(UvnpMsgType::kKcpPayload)) {
+  // The whole outer header is the 2-byte data prefix; the KCP datagram owns
+  // everything behind it, including the 64-bit conv this hub routes on.
+  if (packet.size() <= kUvnpDataHeaderBytes || !UvnpIsDataPrefix(packet) ||
+      packet[1] != static_cast<std::uint8_t>(UvnpMsgType::kKcpPayload)) {
     ++stats_.malformed;
     return;
   }
-  const auto datagram = packet.subspan(kUvnpHeaderBytes, header->body_len);
+  const auto datagram = packet.subspan(kUvnpDataHeaderBytes);
   if (datagram.size() < 8) {
     ++stats_.malformed;
     return;

@@ -40,6 +40,24 @@ inline constexpr std::size_t kUvnpMaxSignalingBytes = 4096;
 inline constexpr std::size_t kUvnpMaxDatagramBytes = 65507;
 inline constexpr std::uint32_t kUvnpMaxPayloadField = 16u * 1024u * 1024u;
 
+// Data plane prefix (KCP / QUIC payloads only): `0xA5 | type | payload`.
+//
+// The value 0xA5 is not arbitrary.  Standard STUN never starts a datagram above
+// 0x3F (the message type's top two bits are 00), a QUIC short header always has
+// 0x40 set with 0x80 clear (0x40..0x7F), and a QUIC long header has both set
+// (0xC0..0xFF).  That leaves 0x80..0xBF - a band RFC 9000 declares invalid - as
+// the only byte that can never collide with STUN, with raw QUIC, or with the 4
+// byte "UVNP" control magic.  0xA5 falls inside it.
+//
+// The prefix deliberately carries nothing else: no version, no session id, no
+// body length.  A UDP datagram's boundary is its length, and the inner protocol
+// already owns the multiplexing key (KCP's 64-bit conv, QUIC's connection id)
+// and its own length fields.  Keeping the prefix at two bytes is what buys the
+// 18 bytes per datagram that the old 20-byte common header spent, and it makes
+// the dispatcher a single byte compare instead of a header parse.
+inline constexpr std::uint8_t kUvnpDataPrefix = 0xA5;
+inline constexpr std::size_t kUvnpDataHeaderBytes = 2;
+
 /// UDP private protocol message types (version=2).  Version=1 reinterpreted the
 /// same byte as P2pMessageType (1..6), so dispatch is version-aware.
 enum class UvnpMsgType : std::uint8_t {
@@ -91,6 +109,22 @@ UVPP_API Result<UvnpHeader> ParseUvnpHeader(std::span<const std::uint8_t> bytes)
 UVPP_API Result<std::string> EncodeUvnpPacket(UvnpMsgType type, std::uint64_t session_id,
                                               std::uint16_t flags,
                                               std::span<const std::uint8_t> body);
+
+// --- Data plane (2-byte prefix) --------------------------------------------
+
+/// True for the message types that travel behind the 2-byte data prefix:
+/// `kKcpPayload` and `kQuicPayload`.
+UVPP_API bool UvnpIsDataPayloadType(std::uint8_t type) noexcept;
+
+/// True when |bytes| starts with |kUvnpDataPrefix|.  Does not check the type
+/// byte or a minimum body: callers that dispatch on it must do both.
+UVPP_API bool UvnpIsDataPrefix(std::span<const std::uint8_t> bytes) noexcept;
+
+/// Encodes `0xA5 | type | body` - the whole outer header of the data plane.
+/// Rejects non-data types (use `EncodeUvnpPacket` for those), an empty body, and
+/// anything that would exceed one datagram.
+UVPP_API Result<std::string> EncodeUvnpDataPacket(UvnpMsgType type,
+                                                  std::span<const std::uint8_t> body);
 
 /// Fixed-binary hole-punching "binder" packet (24..64 bytes total, not Protobuf).
 struct UVPP_API UvnpBinderMessage {

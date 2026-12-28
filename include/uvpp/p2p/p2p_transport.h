@@ -352,6 +352,12 @@ class UVPP_API P2pKcpDataTransport final : public P2pDataTransport,
 
 inline constexpr std::size_t kP2pQuicCidBytes = 8;
 inline constexpr std::size_t kP2pQuicResetTokenBytes = 16;
+/// Largest UDP payload a QUIC implementation may emit for itself (RFC 9000's
+/// 1200-byte floor).  The shared socket adds the 2-byte data prefix on top, so
+/// the inner stack must be told to stop at `kP2pQuicMaxDatagramBytes -
+/// kUvnpDataHeaderBytes` (1198): a 1200-byte inner datagram would leave as a
+/// 1202-byte UDP payload and be dropped on a 1200-byte path.
+inline constexpr std::size_t kP2pQuicMaxDatagramBytes = 1200;
 
 struct UVPP_API P2pQuicIds {
   std::string cid;          ///< destination connection id (8 bytes if generated)
@@ -379,8 +385,11 @@ struct UVPP_API P2pQuicBackendContext {
   P2pSecurityMode security = P2pSecurityMode::kTransportNative;
   std::string alpn;
   P2pQuicIds ids{};
-  /// Sends one raw QUIC datagram; the adapter wraps it in UVNP v2
-  /// TYPE_QUIC_PAYLOAD and transmits through the shared UdpMainSocket.
+  /// Largest datagram the backend may hand to `send`, already net of the outer
+  /// 2-byte data prefix.  Set to `kP2pQuicMaxDatagramBytes - kUvnpDataHeaderBytes`.
+  std::size_t max_datagram_bytes = kP2pQuicMaxDatagramBytes - kUvnpDataHeaderBytes;
+  /// Sends one raw QUIC datagram; the adapter prepends the 2-byte data prefix
+  /// (`0xA5 | kQuicPayload`) and transmits through the shared UdpMainSocket.
   P2pQuicSendFn send;
 };
 
@@ -395,7 +404,9 @@ struct UVPP_API P2pQuicBackendStats {
 /// Pluggable QUIC protocol backend.  A backend owns QUIC framing/TLS 1.3/path
 /// validation (PATH_CHALLENGE/PATH_RESPONSE) and talks raw UDP payload bytes
 /// through Attach().send and FeedDatagram(); it never opens a socket itself
-/// when attached to P2pQuicDataTransport.  When msquic is compiled in it has no
+/// when attached to P2pQuicDataTransport.  Both directions see the QUIC
+/// datagram only: the adapter adds the 2-byte data prefix on send and strips it
+/// on receive, so the backend must not assume it can read the shared socket.  When msquic is compiled in it has no
 /// external socket injection, so the default build keeps this adapter on the
 /// shared socket and treats a dedicated-port backend as explicit opt-in only.
 class UVPP_API P2pQuicBackend {
@@ -470,7 +481,6 @@ class UVPP_API P2pQuicDataTransport final : public P2pDataTransport,
   std::uint64_t bytes_received_ = 0;
   std::uint64_t migrations_ = 0;
   std::uint64_t rollbacks_ = 0;
-  std::uint64_t dropped_wrong_session_ = 0;
   P2pEventCallback observer_;
 };
 

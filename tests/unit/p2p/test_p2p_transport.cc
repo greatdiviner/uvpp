@@ -754,16 +754,26 @@ UVPP_TEST(p2p_transport, quic_adapter_shared_socket_dispatch_connect_migrate_rol
     CHECK_EQ(ba->last_datagram, "quic-to-a");
     CHECK(ba->last_from == ep_b);
     CHECK(ta->stats().bytes_received == 9);
-    // Wrong session id on TYPE_QUIC_PAYLOAD is dropped before the backend.
-    std::array<std::uint8_t, 8> body{'w', 'r', 'o', 'n', 'g', '-', 'i', 'd'};
-    CHECK_EQ(sock_b->SendPrivate(ep_a, UvnpMsgType::kQuicPayload, 0xDEADBEEFull, 0, body), 0);
+    // The 2-byte data prefix carries no session id, so a QUIC payload is no
+    // longer filtered by session before the backend: the connection id and the
+    // TLS 1.3 keys inside the datagram are the only authority, and a datagram
+    // for another connection is rejected there.  What the dispatcher still
+    // guarantees is protocol isolation - a datagram typed as KCP must never
+    // reach this backend.
+    std::array<std::uint8_t, 8> kcp_body{'k', 'c', 'p', '-', 'b', 'o', 'd', 'y'};
+    CHECK_EQ(sock_b->SendPrivate(ep_a, UvnpMsgType::kKcpPayload, 0, 0, kcp_body), 0);
+    // Fence: a valid QUIC datagram behind it proves the KCP-typed one was
+    // dropped rather than merely not delivered yet.
+    CHECK_EQ(bb->Send(ep_a, "fence"), 0);
   }));
   CHECK_TRUE(uvpp_test::WaitFor([&]() {
-    return thread.RunInLoopSync([&]() { return ta->stats().auth_failures >= 1; });
+    return ba->received.load() == 2;
   }, 5s));
   CHECK_TRUE(thread.RunInLoopSync([&]() {
-    CHECK_EQ(ba->received.load(), static_cast<std::uint64_t>(1));
-    CHECK_EQ(ta->stats().datagrams_received, static_cast<std::uint64_t>(1));
+    CHECK_EQ(ba->last_datagram, "fence");
+    CHECK_EQ(ta->stats().datagrams_received, static_cast<std::uint64_t>(2));
+    CHECK_EQ(ta->stats().bytes_received, static_cast<std::uint64_t>(9 + 5));
+    CHECK_EQ(ta->stats().auth_failures, static_cast<std::uint64_t>(0));
   }));
 
   uvpp_test::Cell<int> mig_done{-1};

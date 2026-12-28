@@ -636,6 +636,7 @@ Result<std::shared_ptr<P2pQuicDataTransport>> P2pQuicDataTransport::Create(
   ctx.security = self->options_.security;
   ctx.alpn = self->options_.alpn;
   ctx.ids = self->options_.ids;
+  ctx.max_datagram_bytes = kP2pQuicMaxDatagramBytes - kUvnpDataHeaderBytes;
   ctx.send = [raw = self.get()](const Endpoint& to,
                                 std::span<const std::uint8_t> datagram) {
     return raw->SendRaw(to, datagram);
@@ -677,19 +678,17 @@ int P2pQuicDataTransport::SendRaw(const Endpoint& to, std::span<const std::uint8
 void P2pQuicDataTransport::OnDatagram(const Endpoint& from,
                                       std::span<const std::uint8_t> packet) {
   if (closed_ || !backend_) return;
-  if (packet.size() <= kUvnpHeaderBytes) return;
-  auto header = ParseUvnpHeader(packet);
-  if (!header) return;
-  if (header->version != kUvnpVersion2 ||
-      header->type != static_cast<std::uint8_t>(UvnpMsgType::kQuicPayload)) {
+  if (packet.size() <= kUvnpDataHeaderBytes || !UvnpIsDataPrefix(packet) ||
+      packet[1] != static_cast<std::uint8_t>(UvnpMsgType::kQuicPayload)) {
     return;
   }
-  if (header->session_id != options_.session_id) {
-    ++dropped_wrong_session_;
-    return;
-  }
-  if (packet.size() != kUvnpHeaderBytes + header->body_len) return;
-  const auto body = packet.subspan(kUvnpHeaderBytes, header->body_len);
+  // No outer session id and no outer length: the datagram boundary is the
+  // length, and the only authority on ownership is the QUIC connection id and
+  // the TLS 1.3 keys - a datagram from the wrong peer, or one for another
+  // connection, is rejected inside the backend.  Filtering here on the source
+  // address would also break path migration, whose validation packets arrive
+  // from the new endpoint before the migration completes.
+  const auto body = packet.subspan(kUvnpDataHeaderBytes);
   ++datagrams_received_;
   bytes_received_ += body.size();
   (void)backend_->FeedDatagram(from, body);
@@ -743,7 +742,10 @@ P2pDataTransportStats P2pQuicDataTransport::stats() const {
     const auto bs = backend_->stats();
     s.migrations = std::max(s.migrations, bs.migrations);
     s.rollbacks = std::max(s.rollbacks, bs.rollbacks);
-    s.auth_failures = dropped_wrong_session_;
+    // The 2-byte data prefix carries no session identity, so the adapter has no
+    // session mismatch to report; QUIC's own connection id and TLS keys decide,
+    // and a rejected datagram never reaches this layer as anything but dropped.
+    s.auth_failures = 0;
   }
   return s;
 }

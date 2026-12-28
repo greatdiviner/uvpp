@@ -648,3 +648,61 @@ UVPP_TEST(p2p_wire, negotiate_v2_size_limits_and_invalid_fields) {
                                      uvpp::kUvnpFlagProtobuf, MakeOffer().session_id, both);
   CHECK(IsError(uvpp::DecodeUvnpNegotiationPacket(Bytes(both_packet)), UV_EINVAL));
 }
+// The data plane's whole outer header is two bytes: `0xA5 | type`.  No version,
+// no session id, no body length - the datagram boundary is the length and the
+// inner protocol owns the multiplexing key.
+UVPP_TEST(p2p_wire, data_prefix_is_two_bytes_and_fails_closed) {
+  // The discriminator has to sit in the one band that STUN, QUIC short headers
+  // and QUIC long headers all leave free (0x80..0xBF).
+  static_assert(uvpp::kUvnpDataPrefix > 0x3F, "0x00..0x3F is the STUN type-byte band");
+  static_assert((uvpp::kUvnpDataPrefix & 0x40) == 0, "0x40 is QUIC's fixed bit");
+  static_assert((uvpp::kUvnpDataPrefix & 0x80) != 0, "a QUIC long header has 0x80 set");
+  static_assert((uvpp::kUvnpDataPrefix & 0xC0) == 0x80, "must not be a valid QUIC first byte");
+
+  const std::string body = "kcp-segment";
+  auto kcp = uvpp::EncodeUvnpDataPacket(UvnpMsgType::kKcpPayload, Bytes(body));
+  CHECK(kcp.has_value());
+  CHECK_EQ(kcp->size(), std::size_t{2} + body.size());
+  CHECK_EQ(static_cast<unsigned char>((*kcp)[0]), uvpp::kUvnpDataPrefix);
+  CHECK_EQ(static_cast<unsigned char>((*kcp)[1]), 0x04);
+  CHECK_EQ(kcp->substr(2), body);
+
+  auto quic = uvpp::EncodeUvnpDataPacket(UvnpMsgType::kQuicPayload, Bytes(body));
+  CHECK(quic.has_value());
+  CHECK_EQ(static_cast<unsigned char>((*quic)[1]), 0x05);
+  CHECK_EQ(quic->size(), std::size_t{2} + body.size());
+
+  // Only the two payload types may take the short form; every other byte value
+  // is a control type and must keep the 20-byte common header.
+  for (int t = 0; t < 256; ++t) {
+    const auto raw = static_cast<std::uint8_t>(t);
+    const auto type = static_cast<UvnpMsgType>(raw);
+    const bool is_data = uvpp::UvnpIsDataPayloadType(raw);
+    CHECK_EQ(is_data, raw == 0x04 || raw == 0x05);
+    auto encoded = uvpp::EncodeUvnpDataPacket(type, Bytes(body));
+    if (is_data) {
+      CHECK(encoded.has_value());
+      CHECK_EQ(static_cast<unsigned char>((*encoded)[1]), raw);
+    } else {
+      CHECK(IsError(encoded, UV_EINVAL));
+    }
+  }
+
+  // The prefix alone is not a datagram, and 0xA5 is the only accepted first
+  // byte - that single compare is the whole dispatch cost on the hot path.
+  CHECK(IsError(uvpp::EncodeUvnpDataPacket(UvnpMsgType::kKcpPayload,
+                                           std::span<const std::uint8_t>()),
+                UV_EINVAL));
+  for (int b = 0; b < 256; ++b) {
+    std::array<std::uint8_t, 2> probe{static_cast<std::uint8_t>(b), 0x04};
+    CHECK_EQ(uvpp::UvnpIsDataPrefix(probe), b == uvpp::kUvnpDataPrefix);
+  }
+  CHECK(!uvpp::UvnpIsDataPrefix(std::span<const std::uint8_t>()));
+
+  // The prefix counts against one datagram, it does not sit on top of it.
+  const std::string huge(uvpp::kUvnpMaxDatagramBytes, 'x');
+  CHECK(IsError(uvpp::EncodeUvnpDataPacket(UvnpMsgType::kQuicPayload, Bytes(huge)),
+                UV_E2BIG));
+  const std::string just_fits(uvpp::kUvnpMaxDatagramBytes - 2, 'x');
+  CHECK(uvpp::EncodeUvnpDataPacket(UvnpMsgType::kQuicPayload, Bytes(just_fits)).has_value());
+}

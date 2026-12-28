@@ -223,6 +223,16 @@ int UdpMainSocket::SendPacket(const Endpoint& to, std::string_view packet) {
 
 int UdpMainSocket::SendPrivate(const Endpoint& to, UvnpMsgType type, std::uint64_t session_id,
                                std::uint16_t flags, std::span<const std::uint8_t> body) {
+  const auto raw_type = static_cast<std::uint8_t>(type);
+  if (UvnpIsDataPayloadType(raw_type)) {
+    // Data plane: `0xA5 | type | body`, nothing else.  |session_id| and |flags|
+    // are not on the wire for these types - ownership and framing belong to the
+    // inner protocol (KCP conv / QUIC CID plus its own length fields), so the
+    // parameters are deliberately unused here.
+    auto encoded = EncodeUvnpDataPacket(type, body);
+    if (!encoded) return encoded.error();
+    return SendRaw(to, *encoded);
+  }
   auto encoded = EncodeUvnpPacket(type, session_id, flags, body);
   if (!encoded) return encoded.error();
   return SendRaw(to, *encoded);
@@ -265,7 +275,10 @@ void UdpMainSocket::OnRecv(int status, const Endpoint& from, std::string_view da
   ++stats_.datagrams;
   const auto bytes = std::span<const std::uint8_t>(
       reinterpret_cast<const std::uint8_t*>(data.data()), data.size());
-  if (bytes.size() < 4) {
+  // Two bytes is the smallest thing that can be classified at all: the data
+  // prefix plus its type.  STUN needs four, the control header twenty, and each
+  // branch below applies its own floor.
+  if (bytes.size() < kUvnpDataHeaderBytes) {
     ++stats_.too_short;
     EmitDrop(options_, P2pUdpDropReason::kTooShort);
     return;
@@ -293,9 +306,45 @@ void UdpMainSocket::OnRecv(int status, const Endpoint& from, std::string_view da
     return;
   }
 
-  if (bytes.size() < kUvnpHeaderBytes) {
+  // The 20-byte control header is the only shape that needs 20 bytes up front;
+  // a data datagram is valid from 3 bytes (prefix + type + one payload byte).
+  if (!UvnpIsDataPrefix(bytes) && bytes.size() < kUvnpHeaderBytes) {
     ++stats_.too_short;
     EmitDrop(options_, P2pUdpDropReason::kTooShort);
+    return;
+  }
+  if (UvnpIsDataPrefix(bytes)) {
+    // Data plane: the whole outer header is `0xA5 | type`.  A datagram that
+    // carries nothing behind it is malformed; there is no body length to read,
+    // the datagram boundary is the length, and no session id to check - the
+    // inner protocol's key (conv / CID) is the only multiplexing authority.
+    if (!UvnpIsDataPayloadType(bytes[1])) {
+      ++stats_.unknown_type;
+      EmitDrop(options_, P2pUdpDropReason::kUnknownType);
+      return;
+    }
+    if (bytes.size() == kUvnpDataHeaderBytes) {
+      ++stats_.malformed;
+      EmitDrop(options_, P2pUdpDropReason::kMalformed);
+      return;
+    }
+    if (bytes[1] == static_cast<std::uint8_t>(UvnpMsgType::kKcpPayload)) {
+      ++stats_.kcp;
+      if (kcp_sink_) {
+        kcp_sink_(from, bytes);
+      } else {
+        ++stats_.dropped_no_sink;
+        EmitDrop(options_, P2pUdpDropReason::kNoSink);
+      }
+      return;
+    }
+    ++stats_.quic;
+    if (quic_sink_) {
+      quic_sink_(from, bytes);
+    } else {
+      ++stats_.dropped_no_sink;
+      EmitDrop(options_, P2pUdpDropReason::kNoSink);
+    }
     return;
   }
   if (std::memcmp(bytes.data(), "UVNP", 4) != 0) {
