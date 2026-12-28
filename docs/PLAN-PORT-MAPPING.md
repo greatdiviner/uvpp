@@ -1,6 +1,6 @@
 # PLAN-PORT-MAPPING：端口映射设备发现与多协议端口映射能力
 
-> 状态：**v5.45.0 把 PCP `FILTER` 接到 `PortMapper`（`port_mapping_request::pcp_filters` + `allow_pcp_filter` 闸门，带过滤只走 PCP、绝不回退 NAT-PMP/UPnP，Renew 沿用、Release 不带）；v5.42.0 补上 PCP `FILTER` 选项（RFC 6887 §13.3）的线格式与受控入口：`PcpFilter` + `PcpEncodeMapFiltered`/`PcpDecodeMapFilters` + `Pcp::MapFiltered`（`pcp_peer_policy::allow_filter` 默认拒绝）；此前 v5.39.0 已把 IGDv2 IPv6 防火墙针孔接进 `PortMapper`（`ipv6_pinhole` 两态、`UniqueID` 进入租约、`Renew` 走 `UpdatePinhole`、`Release` 走 `DeletePinhole`）。真实网关/移动端平台矩阵与 ASan 在本云主机 BLOCKED（见 §18/§20/§22/§24/§26/§28）**。排期 **v5.22.0–v5.45.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
+> 状态：**v5.47.0 给 PCP `FILTER` 补上“整组换过滤”（`BuildPcpFilterReplacement` + `PortMapper/Socket::ReplacePcpFilters`：清空项+新过滤、沿用外部端口与租期、先校验后发包，失败不动旧租约）；v5.45.0 把 PCP `FILTER` 接到 `PortMapper`（`port_mapping_request::pcp_filters` + `allow_pcp_filter` 闸门，带过滤只走 PCP、绝不回退 NAT-PMP/UPnP，Renew 沿用、Release 不带）；v5.42.0 补上 PCP `FILTER` 选项（RFC 6887 §13.3）的线格式与受控入口：`PcpFilter` + `PcpEncodeMapFiltered`/`PcpDecodeMapFilters` + `Pcp::MapFiltered`（`pcp_peer_policy::allow_filter` 默认拒绝）；此前 v5.39.0 已把 IGDv2 IPv6 防火墙针孔接进 `PortMapper`（`ipv6_pinhole` 两态、`UniqueID` 进入租约、`Renew` 走 `UpdatePinhole`、`Release` 走 `DeletePinhole`）。真实网关/移动端平台矩阵与 ASan 在本云主机 BLOCKED（见 §18/§20/§22/§24/§26/§28/§30）**。排期 **v5.22.0–v5.47.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
 > 输入需求：补充端口映射设备发现能力，补充缺失的各种端口映射能力，增强设备 P2P 打洞成功率。
 
 ---
@@ -208,6 +208,7 @@ struct mapping_lease {
 | **v5.39.0** | `PortMapper` 接通 IPv6 防火墙针孔：`port_mapping_request::ipv6_pinhole`（`remote_host`/`remote_port`/`internal_client`，选项 `upnp_ipv6_internal_client`）、`FindPinholeDevice` 选防火墙命名空间、`Map → GetFirewallStatus → AddPinhole`、`Renew → UpdatePinhole`（704 不熔断，回退重新 AddPinhole）、`Release → DeletePinhole`；`Mapping::pinhole_unique_id` 与 `mapping_lease::pinhole/pinhole_unique_id` | 假 SOAP 网关 5 项全绿（请求序列/命名空间、入参状态门、生命周期、704 回退、设备选择）；ON/OFF 全量通过；真实 IPv6 网关待平台验证（§24） |
 | **v5.42.0** | PCP `FILTER` 选项线格式（`PcpFilter` 24 字节 TLV、IPv4 必须用 96..128 的映射前缀长度、`prefix 0` = 清空）、`PcpEncodeMapFiltered` / `PcpDecodeMapFilters`、`Pcp::MapFiltered`（`allow_filter` 默认 `UV_EACCES`，空列表 / 非法项 / lifetime 0 都 `UV_EINVAL`） | `nat_pcp_filter` 3 项（编解码与校验、解析健壮性、策略门 + 回环假网关 84 字节请求 + 结果码 13 → `UV_ENOSPC`）；真实网关对 FILTER 的支持仍 BLOCKED |
 | **v5.45.0** | `PortMapper` 接通 PCP `FILTER`：`port_mapping_filter` 文本形态 + `port_mapping_request::pcp_filters` + `port_mapper_options::allow_pcp_filter`（默认关，未开 `UV_EACCES`）；带过滤只走 PCP、`enable_pcp=false` → `UV_ENOTSUP` 不回退；`PcpEncodeMap` 用 `request.filters`；Renew 沿用、Release 不带；`p2p::Socket::PcpMapPort` 透传 | `port_mapping_v545` 4 项（编解码载具、闸门/校验 0 次发现 0 次调用、假 backend 转发/续期/释放、`Pcp::Map(request{filters})` 同闸门 + 回环假网关 84 字节）；真实网关 FILTER 仍 BLOCKED |
+| **v5.47.0** | PCP FILTER 整组换过滤：`BuildPcpFilterReplacement()`（`{清空项, 新过滤...}`，空列表=清空全部）、`PortMapper::ReplacePcpFilters(filters, token)`（活动 PCP 租约上同端口同租期重发 MAP；ENOENT/ENOTSUP/EACCES/EINVAL 都先拒绝不发包；成功后续期沿用新过滤）、`p2p::Socket::ReplacePcpFilters` 透传 | `port_mapping_v547` 4 项（builder、闸门与校验 0 次新调用、假 backend 6 次调用覆盖 Map/Replace/Renew/清空/Release、Socket 未映射 ENOENT）；真实网关 FILTER 替换语义仍 BLOCKED |
 
 依赖：v5.21.0 的 NAT 发现缓存/报告/候选策略（`NatProfileCache`、`EvaluateNatLinkStrategy`、`ApplyNatPolicyToCandidates`）与本计划直接衔接；`PLAN-HTTP-WS-TLS-AUDIT` 不受影响（UPnP SOAP 不新增 `p2p → web` 依赖）。
 
@@ -665,3 +666,66 @@ IPv4 直觉填 24，`PcpFilterValid()` 返回 false，`PcpEncodeFilter()` / `Pcp
   （235 header 全部 `#pragma once`）。
 - 平台矩阵：与 §18/§20/§22/§24/§26 相同仍为 BLOCKED（无物理路由器/CPE、无 Android·iOS 真机、
   无 netns 权限、无 Windows/macOS 实跑）。本版 FILTER 证据仅限回环假网关与假 backend。
+
+## 29. 落地记录（v5.47.0，2026-12-28）
+
+### 29.1 为什么需要"清空项"
+
+RFC 6887 §13.3 的 FILTER 选项在同一个 MAP 里按线上顺序叠加成并集，`Prefix Length == 0` 的一条
+是"清空已有过滤器"。5.45.0 把 FILTER 接进 `PortMapper` 后，调用方能传 `pcp_filters`，但"换成
+另一组"必须自己拼 `{prefix 0, 新...}`——漏了清空项就变成只加不删，网关侧悄悄留着一堆旧白名单。
+
+### 29.2 公开 API
+
+- `std::vector<port_mapping_filter> BuildPcpFilterReplacement(const std::vector<port_mapping_filter>& filters)`
+  （`port_mapper.h`）：`{清空项(prefix_length=0, remote_port=0, 空 host), filters...}`；
+  `filters` 为空 → 只有清空项 = 清掉全部过滤、回到不过滤的映射。
+- `PortMapper::ReplacePcpFilters(std::vector<port_mapping_filter> filters, CancelToken token = {})`：
+  仅对**活动 PCP 租约**生效，拒绝都发生在发现/发包之前：
+
+  | 条件 | 返回 |
+  |---|---|
+  | 没有活动租约（`lease_.state != kActive` / 协议未知） | `UV_ENOENT` |
+  | 活动租约不是 PCP（NAT-PMP / UPnP / 针孔） | `UV_ENOTSUP` |
+  | `options_.allow_pcp_filter == false` | `UV_EACCES` |
+  | 过滤文本/前缀非法（同 `Map()` 的 `ConvertPcpFilters` 规则） | `UV_EINVAL` |
+  | `token` 已取消 | `UV_ECANCELED` |
+
+  通过后复制 `active_request_`：`preferred = kPcp`、`ipv6_pinhole = false`、
+  `pcp_filters = BuildPcpFilterReplacement(filters)`、`suggested_external_port = 当前外部端口`、
+  `lifetime_seconds = 请求租期`（有记录时），再走 `Map()`——同 internal_port + 同 external_port 的
+  PCP MAP 在网关侧是"更新现有映射"，事件/熔断/自动续期全部复用；带过滤时 `ProtocolOrder()` 只有
+  `{kPcp}`，不会回退 NAT-PMP/UPnP。成功后 `active_request_` 换成新请求，`Renew()` 自动带新过滤。
+- `p2p::Socket::ReplacePcpFilters(filters, token)`：透传；还没 `MapPortAuto` 过（没有 PortMapper）
+  → `UV_ENOENT`。
+
+### 29.3 本版边界（未做）
+
+- 仍是假 backend 验的；真实网关对"同端口 MAP + 新 FILTER 列表"是替换还是合并、多 FILTER 并集上限
+  仍 BLOCKED（同 §18/§20/§22/§24/§26/§28）。
+- 没有"只加一条 / 只删一条"的差量 API，只有整组替换。
+- 替换失败（网关拒绝等）时旧租约在 `Map()` 失败路径里会被标 `Failed`，网关侧旧过滤可能仍生效——
+  与 `Map()` 其它失败同语义，不做回滚。
+
+## 30. v5.47.0 实测记录（2026-12-28，Linux x86_64 云主机）
+
+- 版本号 **5.47.0**：本地基线 5.45.0 上 rebase 了上游 `ae9344e`（perf web · 5.46.0），本批按
+  一版一号抬到 5.47.0；CHANGELOG 顶部 5.47.0 → 5.46.0 → 5.45.0。
+- 新增/修改：`include/uvpp/p2p/port_mapper.h`、`src/p2p/port_mapper.cc`、
+  `include/uvpp/p2p/p2p.h`、`src/p2p/p2p.cc`、
+  `tests/unit/p2p/test_port_mapping_v547.cc`、`tests/unit/p2p/test_port_mapper_v524.cc`（测试去抖，
+  见下）、`CMakeLists.txt`、`include/uvpp/version.h`（5.47.0）、`CHANGELOG.md`、
+  `docs/{PLAN-PORT-MAPPING,DESIGN,API-REFERENCE}.md`。
+- 定向：`port_mapping_v547` 4 tests, 0 failed；`port_mapping_v545` 4、`nat_pcp_filter` 3、
+  `port_mapper` 14，均 0 failed。
+- 顺手修掉一个既有偶发失败：`port_mapper_v524.auto_renew_preserves_port_and_emits_lost`
+  （`test_port_mapper_v524.cc`）在 `lost_count > 0` 时立刻断言 `state() == kFailed`，但 `EmitLost`
+  在回退 `Map()` 之前调用，回退还在路上时状态是 `kDiscovering`——整机高负载下窗口拉长就偶发
+  失败（5.43 批次首轮、本批 OFF 首轮各撞到一次；单跑与轻载整树均通过）。改成
+  `WaitFor(lost_count > 0 && state() == kFailed)`；产品代码未动。
+- 全量：ON（`build-pg`）**1399 tests, 0 failed**；OFF（`build`）**1178 tests, 0 failed**
+  （上一版 1395/1174 + 本版 4 项）。`check_layers.py`（0 new / 42 grandfathered）、
+  `check_include_guards.py`（235 header 全部 `#pragma once`）。
+- 提交前 rebase 到上游 `a9d5203`（build(bench)：只改 `scripts/bench-regression.sh`、
+  `benchmarks/ws/README.md` 与 CHANGELOG，无库代码），未再重编重跑。
+- 平台矩阵：与 §18/§20/§22/§24/§26/§28 相同仍为 BLOCKED；本版证据仅假 backend。

@@ -125,6 +125,19 @@ Result<std::shared_ptr<UpnpIgd>> MakePinholeClient(Loop* loop, const gateway_dev
 
 }  // namespace
 
+std::vector<port_mapping_filter> BuildPcpFilterReplacement(
+    const std::vector<port_mapping_filter>& filters) {
+  std::vector<port_mapping_filter> out;
+  out.reserve(filters.size() + 1);
+  port_mapping_filter clear;
+  clear.prefix_length = 0;
+  clear.remote_port = 0;
+  out.push_back(std::move(clear));
+  out.insert(out.end(), filters.begin(), filters.end());
+  return out;
+}
+
+
 const char* MappingEventName(mapping_event_kind kind) noexcept {
   switch (kind) {
     case mapping_event_kind::kGatewayDiscovered:
@@ -1047,6 +1060,40 @@ Task<Result<void>> PortMapper::Release(CancelToken token) {
   removed.external_port = lease_.mapping.external_port;
   EmitEvent(removed);
   co_return Result<void>{};
+}
+
+Task<Result<mapping_lease>> PortMapper::ReplacePcpFilters(
+    std::vector<port_mapping_filter> filters, CancelToken token) {
+  if (token.cancelled()) {
+    co_return Error(UV_ECANCELED);
+  }
+  if (lease_.state != mapping_state::kActive || lease_.protocol == mapping_protocol::kUnknown) {
+    co_return Error(UV_ENOENT);
+  }
+  if (lease_.protocol != mapping_protocol::kPcp || lease_.pinhole) {
+    co_return Error(UV_ENOTSUP);
+  }
+  if (!options_.allow_pcp_filter) {
+    co_return Error(UV_EACCES);
+  }
+  // 先校验新过滤（含前缀/地址），任何非法都 UV_EINVAL 且一个包都不发。
+  auto converted = ConvertPcpFilters(filters);
+  if (!converted) {
+    co_return Error(converted.error());
+  }
+  port_mapping_request next = active_request_;
+  next.preferred = mapping_protocol::kPcp;
+  next.ipv6_pinhole = false;
+  next.pcp_filters = BuildPcpFilterReplacement(filters);
+  if (lease_.mapping.external_port != 0) {
+    next.suggested_external_port = lease_.mapping.external_port;
+  }
+  if (lease_.requested_lifetime_seconds != 0) {
+    next.lifetime_seconds = lease_.requested_lifetime_seconds;
+  }
+  // 同 internal_port + 同 external_port 的 PCP MAP 是"更新现有映射"，网关按新 FILTER
+  // 列表替换过滤；走 Map() 复用熔断/事件/自动续期表，且带过滤时协议顺序只剩 PCP。
+  co_return co_await Map(std::move(next), token);
 }
 
 Task<Result<void>> PortMapper::ReleaseCurrent(CancelToken token) {

@@ -1,3 +1,38 @@
+## 5.47.0 — 2026-12-28
+
+### p2p：PCP FILTER “整组换过滤”——`BuildPcpFilterReplacement` + `PortMapper::ReplacePcpFilters`（PLAN-PORT-MAPPING §29）
+
+5.45.0 把 FILTER 接进 `PortMapper` 后，“把活动映射的过滤换成另一组”还得调用方自己发一条
+新 MAP，并且必须自己记得先放一条 `prefix_length == 0` 的清空项——RFC 6887 §13.3 的 FILTER
+是**并集叠加**，只发新过滤只会往上加，不会删旧的。本版把这一步收成公开 API。
+
+- `BuildPcpFilterReplacement(filters)`（`include/uvpp/p2p/port_mapper.h`）：返回
+  `{清空项(prefix_length=0, remote_port=0, 空 host)} + filters 原样`；`filters` 为空 = 只有
+  清空项，语义是“清掉全部过滤、回到不过滤的映射”。
+- `PortMapper::ReplacePcpFilters(std::vector<port_mapping_filter> filters, token)`：
+  在**当前活动 PCP 租约**上整组替换过滤，返回新租约。发出的是一条同内部端口、同外部端口、
+  同租期请求值的 PCP MAP（`pcp_filters = BuildPcpFilterReplacement(filters)`），所以网关侧
+  的映射是“更新”而不是新建；走 `Map()` 复用事件/熔断/自动续期，且带过滤后协议顺序只剩
+  PCP、不会回退。拒绝都发生在任何发现/发包之前：无活动租约 → `UV_ENOENT`；活动租约不是
+  PCP（NAT-PMP/UPnP/针孔）→ `UV_ENOTSUP`；`allow_pcp_filter == false` → `UV_EACCES`；
+  过滤文本/前缀非法 → `UV_EINVAL`。成功后 `Renew()` 沿用新过滤。
+- `p2p::Socket::ReplacePcpFilters(filters, token)`：透传到上面；还没 `MapPortAuto` 过 →
+  `UV_ENOENT`。
+- **测试**（新增 `tests/unit/p2p/test_port_mapping_v547.cc`，4 项）：
+  `replacement_builder_prepends_clear`（空列表只剩清空项、两条过滤 → 3 条且首条为清空项）、
+  `replace_gate_and_validation`（空闲 ENOENT、闸门关闭 EACCES、坏前缀/坏地址 EINVAL、
+  NAT-PMP 租约 ENOTSUP，全部 0 次新 map 调用、失败后旧租约仍 Active）、
+  `replace_rewrites_filters_and_renew_release`（假 backend 记录 6 次调用：初始 Map 单条过滤；
+  Replace 清空+新两条且沿用外部端口 40000 与租期；Renew 沿用新过滤；`Replace({})` 只剩清空项；
+  再 Renew 仍是清空项；Release 的删除 MAP 无过滤）、
+  `socket_replace_before_map_is_enoent`（`p2p::Socket` 未建过映射时 `UV_ENOENT`）。
+- **本版边界**：仍是假 backend 上的验证；真实网关对 FILTER 替换语义（是“替换”还是“合并”、
+  多 FILTER 的并集上限）仍 BLOCKED；“只加一条 / 只删一条”的差量 API 没做——本版只有整组替换。
+- **测试去抖**：`tests/unit/p2p/test_port_mapper_v524.cc` 的 `auto_renew_preserves_port_and_emits_lost`
+  在 `lost_count > 0` 时立刻断言 `state() == kFailed`，但 `EmitLost` 在回退 `Map()` 之前调用，
+  回退未完成时状态是 `kDiscovering`，整机高负载下偶发失败；改为 `WaitFor(lost_count > 0 &&
+  state() == kFailed)`，产品代码未动。
+
 ## 5.46.0 — 2026-12-28
 
 ### perf(web)+fix(bench)：压缩响应不再深拷贝 `Response`；HTTP 四格换用带自检的配对脚本

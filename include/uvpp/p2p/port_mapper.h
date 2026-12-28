@@ -35,6 +35,13 @@ struct port_mapping_filter {
   std::uint16_t remote_port = 0;
 };
 
+/// 构造"原子替换过滤"的 `pcp_filters`：前面加一条清空项（`prefix_length == 0`），
+/// 后面跟 `filters` 原样。RFC 6887 §13.3 的 FILTER 语义是按序叠加成并集，所以只发新
+/// 过滤不会删掉旧过滤；要"换成这组"必须 `{清空, 新...}`。`filters` 为空时结果只有
+/// 一条清空项 —— 语义就是"清掉全部过滤、回到不过滤的映射"。
+UVPP_API std::vector<port_mapping_filter> BuildPcpFilterReplacement(
+    const std::vector<port_mapping_filter>& filters);
+
 struct port_mapping_request {
   mapping_protocol preferred = mapping_protocol::kUnknown;  ///< kUnknown = 自动
   Protocol protocol = Protocol::kUdp;
@@ -250,6 +257,15 @@ class UVPP_API PortMapper final : public std::enable_shared_from_this<PortMapper
 
   /// 续期当前租期（按原协议/原外部端口）。失败时标记旧协议失败并回退到 Map()。
   Task<Result<mapping_lease>> Renew(CancelToken token = {});
+
+  /// 把当前活动租约的 PCP FILTER 整组换掉（RFC 6887 §13.3）：发一条同内部端口、同
+  /// 外部端口的 PCP MAP，`pcp_filters = BuildPcpFilterReplacement(filters)`（先清空再
+  /// 叠加新过滤），租期沿用当前请求值。`filters` 为空 = 清掉全部过滤。
+  ///   * 没有活动租约 → `UV_ENOENT`；活动租约不是 PCP（NAT-PMP/UPnP/针孔）→ `UV_ENOTSUP`；
+  ///   * `allow_pcp_filter == false` → `UV_EACCES`；过滤文本/前缀非法 → `UV_EINVAL`；
+  ///   * 上述拒绝都发生在任何发现/发包之前；成功返回新租约并更新过滤，`Renew()` 沿用新过滤。
+  Task<Result<mapping_lease>> ReplacePcpFilters(std::vector<port_mapping_filter> filters,
+                                                CancelToken token = {});
 
   /// 删除当前映射（失败尽力而为，lease_ 进入 Closed）。
   Task<Result<void>> Release(CancelToken token = {});

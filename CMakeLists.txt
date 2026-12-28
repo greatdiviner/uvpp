@@ -1277,6 +1277,7 @@ if(UVPP_BUILD_TESTS)
     tests/unit/p2p/test_port_mapping_v536.cc
     tests/unit/p2p/test_nat_pcp_filter.cc
     tests/unit/p2p/test_port_mapping_v545.cc
+    tests/unit/p2p/test_port_mapping_v547.cc
     tests/unit/p2p/test_nat.cc
     tests/unit/core/test_tlv.cc
     tests/unit/p2p/test_ice.cc

@@ -390,7 +390,10 @@ UVPP_TEST(port_mapper_v524, auto_renew_preserves_port_and_emits_lost) {
   CHECK_TRUE(renewal_at.with([](const uint32_t& v) { return v; }) <= 100000000u);
   CHECK_EQ(updated_count.get(), 1);
 
-  CHECK_TRUE(uvpp_test::WaitFor([&] { return lost_count.get() > 0; }, 5s));
+  // EmitLost 在回退 Map() 之前：lost 回调到时回退的 Map 还在路上（状态 kDiscovering），
+  // 要等它走完才落到 kFailed——整机高负载下这两步之间的窗口会拉长，直接断言会偶发失败。
+  CHECK_TRUE(uvpp_test::WaitFor(
+      [&] { return lost_count.get() > 0 && mapper->state() == mapping_state::kFailed; }, 5s));
   CHECK_EQ(lost_count.get(), 1);
   CHECK_EQ(lost_reason.get(), static_cast<int>(UV_ETIMEDOUT));
   CHECK_EQ(lost_protocol.with([](const int& v) { return v; }),

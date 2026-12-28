@@ -5529,3 +5529,17 @@ remote_port }` 的列表，文本形态，前缀长度沿用线上语义：IPv4 
 `active_request_` 自动沿用同组过滤，`ReleaseCurrent()` 的删除 wire 默认空 filters。
 `p2p::Socket::Impl::PcpMapPort()` 同步增按值的 `filters` 参数，只在 `lifetime != 0` 时填入。
 真实网关对 FILTER 的支持仍 BLOCKED。
+
+**v5.47.0 PCP FILTER 整组换过滤**：5.45.0 把 FILTER 接进 `PortMapper` 后，换过滤仍要调用方
+自己发 MAP，还得记得先放一条 `prefix_length == 0` 的清空项——RFC 6887 §13.3 的 FILTER 是
+并集叠加，只发新过滤只会越加越多。`BuildPcpFilterReplacement(filters)` 直接构造
+`{清空项, filters...}`（`filters` 为空 = 只清空）；`PortMapper::ReplacePcpFilters(filters,
+token)` 只在**活动 PCP 租约**上工作：没有活动租约 `UV_ENOENT`、活动协议不是 PCP（NAT-PMP/
+UPnP/针孔）`UV_ENOTSUP`、`allow_pcp_filter` 没开 `UV_EACCES`、过滤器非法 `UV_EINVAL`——都发生
+在任何发现/发包之前。通过后把 `active_request_` 复制一份，`preferred = kPcp`、
+`pcp_filters = 清空 + 新过滤`、`suggested_external_port = 当前外部端口`、租期沿用当前请求值，
+再走 `Map()`（同内部端口 + 同外部端口的 MAP 是网关侧“更新”，事件/熔断/自动续期都复用；
+带过滤时协议顺序只剩 PCP）。成功后 `active_request_` 换成新请求，所以 `Renew()` 发出去的
+MAP 自动带同一组新过滤。`p2p::Socket::ReplacePcpFilters` 是薄透传，未 `MapPortAuto` 过 →
+`UV_ENOENT`。本版只做整组替换，不做“只加一条 / 只删一条”的差量 API；真实网关的替换语义仍
+BLOCKED。

@@ -884,6 +884,14 @@ Task<Result<nat::mapping_lease>> Socket::MapPortAuto(nat::port_mapping_request r
   co_return mapped;
 }
 
+Task<Result<nat::mapping_lease>> Socket::ReplacePcpFilters(
+    std::vector<nat::port_mapping_filter> filters, CancelToken token) {
+  if (!impl_->port_mapper) {
+    co_return Error(UV_ENOENT);
+  }
+  co_return co_await impl_->port_mapper->ReplacePcpFilters(std::move(filters), token);
+}
+
 Task<Result<void>> Socket::ReleasePortMapping(CancelToken token) {
   if (!impl_->port_mapper) {
     co_return Result<void>{};

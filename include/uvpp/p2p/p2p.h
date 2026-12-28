@@ -201,6 +201,10 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
                                                CancelToken token = {});
   /// 删除 MapPortAuto 建立的当前映射（网关删除失败尽力而为，返回错误码）。
   Task<Result<void>> ReleasePortMapping(CancelToken token = {});
+  /// 把当前活动 PCP 租约的 FILTER 整组换掉（见 `nat::PortMapper::ReplacePcpFilters`）。
+  /// 还没通过 MapPortAuto 建过映射 → `UV_ENOENT`；活动协议不是 PCP → `UV_ENOTSUP`。
+  Task<Result<nat::mapping_lease>> ReplacePcpFilters(
+      std::vector<nat::port_mapping_filter> filters, CancelToken token = {});
 #if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
   /// 当前活动映射对应的 kDirectPublic 候选（未映射/租约丢失后为 nullopt）。
   std::optional<P2pCandidate> port_mapping_candidate() const;
