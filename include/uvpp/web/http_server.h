@@ -114,6 +114,13 @@ struct ServerStats {
 struct ServerOptions {
   Limits limits{};
 
+  /// Listen with `SO_REUSEPORT`: one server per worker loop on the same
+  /// endpoint, kernel-distributed, which is how `http::Server` scales past one
+  /// core. Bind every worker's server **before** the first `co_await` that could
+  /// accept, and expect sibling workers to see the same port. POSIX only -
+  /// Windows returns `UV_ENOTSUP` from `Listen`.
+  bool reuse_port = false;
+
   /// Connections served at once. The accept loop stops accepting while at the
   /// cap instead of queueing without bound. This bounds connections still in
   /// the handshake (including half-open WebSocket handshakes, W-37) as well as

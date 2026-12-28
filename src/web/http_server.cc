@@ -451,7 +451,9 @@ Server::~Server() = default;
 Result<std::shared_ptr<Server>> Server::Listen(Loop* loop, const Endpoint& local,
                                                ServerOptions options) {
   if (loop == nullptr) return Error(UV_EINVAL);
-  Result<std::shared_ptr<TcpListener>> listener = TcpListener::Listen(local);
+  ListenOptions listen_options;
+  listen_options.reuse_port = options.reuse_port;
+  Result<std::shared_ptr<TcpListener>> listener = TcpListener::Listen(loop, local, listen_options);
   if (!listener) return Error(listener.error());
   Endpoint bound = (*listener)->handle()->Local();
   std::shared_ptr<Server> server(new Server(loop, bound, std::move(options), *listener));

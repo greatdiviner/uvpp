@@ -320,6 +320,17 @@ struct ListenOptions {
 
   /// Accepted connections get `TCP_NODELAY`. See `Tcp::SetAcceptNoDelay`.
   bool tcp_no_delay = true;
+
+  /// Bind with `UV_TCP_REUSEPORT` so several loops (or processes) may listen on
+  /// the same address:port and let the **kernel** distribute connections - the
+  /// shape `LoopPool` is meant to be used with: one listener per worker, no
+  /// user-space dispatcher, nothing ever crossing a loop boundary.
+  ///
+  /// POSIX only (libuv 1.49+). On Windows the bind is rejected; a caller that
+  /// must run there should fall back to a single accepting loop. See
+  /// `Tcp::Bind(local, flags)` for the Linux detail: a socket *without* the flag
+  /// can still bind, and only `listen()` refuses to join the group.
+  bool reuse_port = false;
 };
 
 /// The accepting half: "give me the next connection, whatever the transport is".

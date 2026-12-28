@@ -867,7 +867,11 @@ Result<std::shared_ptr<TcpListener>> TcpListener::Listen(Loop* loop, const Endpo
   if (!server) {
     return Error(rc != 0 ? rc : UV_ENOMEM);
   }
-  rc = server->Bind(local);
+  if (options.reuse_port) {
+    rc = server->Bind(local, UV_TCP_REUSEPORT);
+  } else {
+    rc = server->Bind(local);
+  }
   if (rc < 0) {
     return Error(rc);
   }

@@ -1,3 +1,20 @@
+## 5.29.0 — 2026-12-28
+
+### web：`ServerOptions::reuse_port`，让 `http::Server` 能按 worker 水平扩展
+
+- **改动**（`include/uvpp/core/stream.h` / `src/transport/stream_adapters.cc` / `include/uvpp/web/http_server.h` / `src/web/http_server.cc`）：
+  `ListenOptions` 新增 `reuse_port`，`TcpListener::Listen` 据此以 `Bind(local, UV_TCP_REUSEPORT)` 绑定；
+  `ServerOptions` 透出同名开关，`Server::Listen` 把它传进监听器。
+  **此前 `http::Server` / `ws` 无法在多个 loop 上共享同一端口**——`ServerOptions` 没有入口，
+  内部又是无标志的 `TcpListener::Listen(local)`，第二个 worker 绑定直接 `EADDRINUSE`。
+  于是多核只能靠“多端口 + 前面挂 L4”，与 `LoopPool` 已经提供的 share-nothing 形态对不上。
+- **用法**：`LoopPool::Create({.workers = N})`，每个 worker 上各建一个 `Server`，`options.reuse_port = true`，
+  绑同一 `Endpoint`；内核按 4-tuple 哈希分发，没有用户态调度器，连接不跨 loop。
+- **平台**：POSIX（libuv 1.49+）。Windows 无 `SO_REUSEPORT`，`Listen` 返回 `UV_ENOTSUP`，需回退单 loop。
+  Linux 上注意 `Bind` 与 `Listen` 两处都要检查：不带标志的 socket 仍可 bind，只有 `listen()` 会拒绝加入组。
+- **本版边界**：只通了开关，没有新增多 worker 示例、也没有量扩展斜率；`accept` 分布依赖内核哈希，
+  连接数少时可能偏斜，需按 worker 看 `Loop::Metrics()`。
+
 ## 5.28.0 — 2026-12-28
 
 ### 基准：八场景端到端回归脚本与测量方法文档
