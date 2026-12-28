@@ -1,28 +1,4 @@
-## 5.38.0 — 2026-12-28
-
-### test(sha256)：补 NIST 向量回归，记录 ARM 加速路径的验证状态
-
-新增 `tests/unit/core/test_sha256.cc`（4 项，全量 1147 tests）：
-
-1. `known_vectors_match`：空串、`"abc"`、100 万个 `a` 三个 NIST/FIPS 向量；
-2. `padding_and_block_boundaries_match`：55/56/57、63/64/65、119/120 等补齐与分块边界，
-   流式不规则切片必须与一次性逐字节一致；
-3. `streaming_reuse_after_finish_matches_fresh`：`Finish()` 之后可复用；
-4. `accel_self_test_passes_where_platform_claims_support`：宣称支持 SHA-NI / ARM SHA2 的机器
-   必须让加速路径通过自检并接管压缩函数。**这条在 ARM CI 上就是加速路径的验收**。
-
-**ARM 路径的验证状态（诚实记录）**：本机用 zig 0.17.1（PyPI wheel）交叉编译
-`CompressArmSha2` 成功（`-target aarch64-linux-musl`，产出合法 aarch64 静态 ELF）；
-去掉 `target("+crypto")` 后编译立即失败，可确认代码确实生成 SHA2 指令而不是回落标量。
-但**运行期仍未验证**：本机无 aarch64 工具链可运行、apt/镜像源不可达（无 qemu），
-唯一可用的 PyPI 仿真器 unicorn 的 AArch64 SHA2 仿真不符合规范——同一套仿真装置里
-ARM 标量 4 轮与参考实现逐字节一致，而 `vsha256hq/h2q` 的 4 轮结果对不上任何合法语义解释
-（2.0.1 与 2.1.4 结果相同，1.0.3 直接缺该指令）。因此 ARM 路径依赖运行期自检兜底：
-自检不过即回落标量，"没提速"而不是"摘要错"。验收需在 ARM 真机或 qemu-user 上跑单测。
-
->>>>>>> b01653c (test(sha256): NIST vector regressions; record ARM accel verification status)
-
-## 5.37.0 — 2026-12-28
+## 5.39.0 — 2026-12-28
 
 ### p2p：`PortMapper` 接通 IPv6 防火墙针孔（`port_mapping_request::ipv6_pinhole`），`UniqueID` 纳入续期/释放（PLAN-PORT-MAPPING §23）
 
@@ -58,11 +34,33 @@ ARM 标量 4 轮与参考实现逐字节一致，而 `vsha256hq/h2q` 的 4 轮�
   拿新 ID 且不再续期/释放成功；设备选择（无防火墙服务的设备 → 针孔 `UV_ENOTSUP` 且不向 IPv4 控制面
   发包；`ipv6_pinhole=false` 永不碰 `/ctl/Firewall`；`enable_upnp=false` → `UV_ENOTSUP`）。
 - **文档/版本**：`docs/PLAN-PORT-MAPPING.md`（§23 落地、§24 实测、排期表 v5.36.0 行）、`docs/DESIGN.md`、
-  `docs/API-REFERENCE.md`、`include/uvpp/version.h`（5.36.0）。
+  `docs/API-REFERENCE.md`、`include/uvpp/version.h`（5.39.0）。
 - **顺带修复**（`include/uvpp/core/detail/sha256_scalar.h` / `sha256_accel.h`）：两个 crypto-off 哈希头用 `#ifndef` 宏守卫，
   而 `scripts/ci/check_include_guards.py` 要求项目头一律 `#pragma once`，CI 因此报违规；改为 `#pragma once`（纯守卫替换，无行为变化）。
 - **本版边界**：针孔只在回环假 SOAP 网关上验证；真实运营商 IPv6 网关（DHCPv6-PD 后的 pinhole 行为、
   按来源地址/端口限制的 708、针孔表容量 701）仍待平台验证。PCP `FILTER` 线格式仍未做。
+
+## 5.38.0 — 2026-12-28
+
+### test(sha256)：补 NIST 向量回归，记录 ARM 加速路径的验证状态
+
+新增 `tests/unit/core/test_sha256.cc`（4 项，全量 1147 tests）：
+
+1. `known_vectors_match`：空串、`"abc"`、100 万个 `a` 三个 NIST/FIPS 向量；
+2. `padding_and_block_boundaries_match`：55/56/57、63/64/65、119/120 等补齐与分块边界，
+   流式不规则切片必须与一次性逐字节一致；
+3. `streaming_reuse_after_finish_matches_fresh`：`Finish()` 之后可复用；
+4. `accel_self_test_passes_where_platform_claims_support`：宣称支持 SHA-NI / ARM SHA2 的机器
+   必须让加速路径通过自检并接管压缩函数。**这条在 ARM CI 上就是加速路径的验收**。
+
+**ARM 路径的验证状态（诚实记录）**：本机用 zig 0.17.1（PyPI wheel）交叉编译
+`CompressArmSha2` 成功（`-target aarch64-linux-musl`，产出合法 aarch64 静态 ELF）；
+去掉 `target("+crypto")` 后编译立即失败，可确认代码确实生成 SHA2 指令而不是回落标量。
+但**运行期仍未验证**：本机无 aarch64 工具链可运行、apt/镜像源不可达（无 qemu），
+唯一可用的 PyPI 仿真器 unicorn 的 AArch64 SHA2 仿真不符合规范——同一套仿真装置里
+ARM 标量 4 轮与参考实现逐字节一致，而 `vsha256hq/h2q` 的 4 轮结果对不上任何合法语义解释
+（2.0.1 与 2.1.4 结果相同，1.0.3 直接缺该指令）。因此 ARM 路径依赖运行期自检兜底：
+自检不过即回落标量，"没提速"而不是"摘要错"。验收需在 ARM 真机或 qemu-user 上跑单测。
 
 ## 5.36.0 — 2026-12-28
 

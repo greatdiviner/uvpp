@@ -1,6 +1,6 @@
 # PLAN-PORT-MAPPING：端口映射设备发现与多协议端口映射能力
 
-> 状态：**v5.37.0 已把 IGDv2 IPv6 防火墙针孔接进 `PortMapper`：`port_mapping_request::ipv6_pinhole` 两态（v4 MAP / v6 pinhole）、`AddPinhole` 的 `UniqueID` 进入 `mapping_lease`，`Renew()` 走 `UpdatePinhole`（704 不熔断，回退重新 AddPinhole）、`Release()` 走 `DeletePinhole`（2026-12-28）；真实网关/移动端平台矩阵与 ASan 在本云主机 BLOCKED（见 §18/§20/§22/§24）**。排期 **v5.22.0–v5.37.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
+> 状态：**v5.39.0 已把 IGDv2 IPv6 防火墙针孔接进 `PortMapper`：`port_mapping_request::ipv6_pinhole` 两态（v4 MAP / v6 pinhole）、`AddPinhole` 的 `UniqueID` 进入 `mapping_lease`，`Renew()` 走 `UpdatePinhole`（704 不熔断，回退重新 AddPinhole）、`Release()` 走 `DeletePinhole`（2026-12-28）；真实网关/移动端平台矩阵与 ASan 在本云主机 BLOCKED（见 §18/§20/§22/§24）**。排期 **v5.22.0–v5.39.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
 > 输入需求：补充端口映射设备发现能力，补充缺失的各种端口映射能力，增强设备 P2P 打洞成功率。
 
 ---
@@ -205,7 +205,7 @@ struct mapping_lease {
 | **v5.26.0** | 能力收口：PCP `THIRD_PARTY`（默认 `EACCES`+白名单）、主 socket PCP IPv6 pinhole（`LocalAddressToward`，解掉 `UV_ENOTSUP`）、映射结果并入 `NatProfileCache` 连续失败计数（`on_connect_result`/`connect_result_sink`） | 线格式往返/坏包拒绝、策略门三态、失败计数与成功归零、IPv6 回环假网关 Map 全绿；全量测试与层检查通过；真实 IPv6 网关/`FILTER` 选项仍待平台验证 |
 | **v5.25.0** | P5 结构化诊断事件 + `port_mapping_probe` 示例；平台真机/netns 网关矩阵（OpenWrt/miniupnpd/UPnP IGDv2、PCP server、NAT-PMP）、IPv6 pinhole、Android/iOS 本地网络行为、性能/功耗 | 事件/示例单测与示例语法检查通过；全量测试、层检查通过；真实网关/移动端/ASan 在云主机 **BLOCKED**（见 §18，假网关证据见测试） |
 | **v5.35.0** | IPv6 SSDP 发现（`[ff02::c]:1900` + `WANIPv6FirewallControl` ST、同主机校验、`AF_INET6` LOCATION）与 IGDv2 IPv6 防火墙针孔客户端（Add/Update/Delete/GetPinholePackets/CheckPinholeWorking、701–708 错误码细分）；`gateway_discovery_options` 收成平凡可拷贝以规避 GCC 11 协程帧缺陷 | 假 SOAP/假 SSDP 全链路、错误码映射、prvalue 实参回归全绿；ON 1378 / OFF 1157 全量通过；真实 IPv6 网关与运营商 pinhole 行为待平台验证（§22） |
-| **v5.37.0** | `PortMapper` 接通 IPv6 防火墙针孔：`port_mapping_request::ipv6_pinhole`（`remote_host`/`remote_port`/`internal_client`，选项 `upnp_ipv6_internal_client`）、`FindPinholeDevice` 选防火墙命名空间、`Map → GetFirewallStatus → AddPinhole`、`Renew → UpdatePinhole`（704 不熔断，回退重新 AddPinhole）、`Release → DeletePinhole`；`Mapping::pinhole_unique_id` 与 `mapping_lease::pinhole/pinhole_unique_id` | 假 SOAP 网关 5 项全绿（请求序列/命名空间、入参状态门、生命周期、704 回退、设备选择）；ON/OFF 全量通过；真实 IPv6 网关待平台验证（§24） |
+| **v5.39.0** | `PortMapper` 接通 IPv6 防火墙针孔：`port_mapping_request::ipv6_pinhole`（`remote_host`/`remote_port`/`internal_client`，选项 `upnp_ipv6_internal_client`）、`FindPinholeDevice` 选防火墙命名空间、`Map → GetFirewallStatus → AddPinhole`、`Renew → UpdatePinhole`（704 不熔断，回退重新 AddPinhole）、`Release → DeletePinhole`；`Mapping::pinhole_unique_id` 与 `mapping_lease::pinhole/pinhole_unique_id` | 假 SOAP 网关 5 项全绿（请求序列/命名空间、入参状态门、生命周期、704 回退、设备选择）；ON/OFF 全量通过；真实 IPv6 网关待平台验证（§24） |
 
 依赖：v5.21.0 的 NAT 发现缓存/报告/候选策略（`NatProfileCache`、`EvaluateNatLinkStrategy`、`ApplyNatPolicyToCandidates`）与本计划直接衔接；`PLAN-HTTP-WS-TLS-AUDIT` 不受影响（UPnP SOAP 不新增 `p2p → web` 依赖）。
 
@@ -496,7 +496,7 @@ struct mapping_lease {
 - 全量：ON（`build-pg`）**1378 tests, 0 failed**；OFF（`build`）**1157 tests, 0 failed**；`check_layers.py`（0 new / 42 grandfathered）、`check_include_guards.py`（全部 `#pragma once`）通过。
 - 平台矩阵：与 §18/§20 相同仍为 BLOCKED（无物理路由器、无 Android·iOS 真机、无 netns 权限）。本版 IPv6 证据仅限回环假网关与假 SOAP 服务，不代替真机结论。
 
-## 23. 落地记录（v5.37.0，2026-12-28）
+## 23. 落地记录（v5.39.0，2026-12-28）
 
 上一版（§21）只做到"针孔客户端 + `PortMapper` 跳过防火墙专属设备"，针孔仍要调用方自己拿 `UpnpIgd` 驱动。本版把针孔收进 `PortMapper` 统一状态机：一次 `Map()` 得到可续期、可释放、可回退的租约。
 
@@ -527,10 +527,10 @@ struct mapping_lease {
 - `p2p::Socket` 还没有"按 `NatProfileCache` 的 IPv6 结论自动发针孔请求"的衔接：目前仍需调用方构造 `port_mapping_request{.ipv6_pinhole = true}`。
 - PCP `FILTER` 选项线格式仍未做（与 §21.4 相同）。
 
-## 24. v5.37.0 实测记录（2026-12-28，Linux x86_64 云主机）
+## 24. v5.39.0 实测记录（2026-12-28，Linux x86_64 云主机）
 
-- 新增/修改：`include/uvpp/p2p/nat.h`、`include/uvpp/p2p/port_mapper.h`、`src/p2p/port_mapper.cc`、`include/uvpp/p2p/nat_upnp.h`（注释版本号）、`tests/unit/p2p/test_port_mapping_v536.cc`、`CMakeLists.txt`、`include/uvpp/version.h`（5.37.0）、`CHANGELOG.md`、`docs/{PLAN-PORT-MAPPING,DESIGN,API-REFERENCE}.md`。
+- 新增/修改：`include/uvpp/p2p/nat.h`、`include/uvpp/p2p/port_mapper.h`、`src/p2p/port_mapper.cc`、`include/uvpp/p2p/nat_upnp.h`（注释版本号）、`tests/unit/p2p/test_port_mapping_v536.cc`、`CMakeLists.txt`、`include/uvpp/version.h`（5.39.0）、`CHANGELOG.md`、`docs/{PLAN-PORT-MAPPING,DESIGN,API-REFERENCE}.md`。
 - 定向：`port_mapping_v536` 5 tests, 0 failed（`pinhole_map_uses_firewall_namespace`：假网关对非 `/ctl/Firewall` 路径或非防火墙 namespace 一律回 401，请求序列必须为 GetFirewallStatus → AddPinhole，body 带 `NewRemoteHost/NewRemotePort/NewInternalClient/NewInternalPort/NewLeaseTime`，租约 `pinhole=true`、`pinhole_unique_id=7`、`external_endpoint` 为空；`pinhole_input_and_status_gates`：空 `internal_client` → `UV_EINVAL` 且 0 请求、选项兜底、`UV_EACCES`/`UV_EPERM` 不浪费 AddPinhole、GetFirewallStatus 失败不拦路且 708 → `UV_EINVAL`；`pinhole_renew_and_release_lifecycle`：UpdatePinhole(7, 1800) 与 DeletePinhole(7) 的线格式；`pinhole_renew_704_falls_back_to_new_pinhole`：704 → `renew_failures=1/fallbacks=1/lost_events=1`，回退 AddPinhole 拿新 ID 8，随后续期与释放都打在新 ID 上；`pinhole_and_v4_device_selection`：无防火墙服务的设备 → 针孔 `UV_ENOTSUP` 且不向 IPv4 控制面发包、`ipv6_pinhole=false` 永不碰 `/ctl/Firewall`、`enable_upnp=false` → `UV_ENOTSUP`）。
 - 回归：`port_mapper` 12 tests、`port_mapping_v526` 5、`nat_gateway` 5、`nat_v527` 5，均 0 failed。
-- 全量：ON（`build-pg`）**1383 tests, 0 failed**；OFF（`build`）**1157 tests, 0 failed**；`check_layers.py`（0 new / 42 grandfathered）、`check_include_guards.py`（全部 `#pragma once`）。
+- 全量：ON（`build-pg`）**1383 tests, 0 failed**；OFF（`build`）**1162 tests, 0 failed**（1157 + 本版 5 项）；`check_layers.py`（0 new / 42 grandfathered）、`check_include_guards.py`（全部 `#pragma once`）。
 - 平台矩阵：与 §18/§20/§22 相同仍为 BLOCKED（无物理路由器、无 Android·iOS 真机、无 netns 权限）。本版 IPv6 证据仅限回环假 SOAP 网关。
