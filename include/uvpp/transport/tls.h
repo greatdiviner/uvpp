@@ -209,6 +209,7 @@ class UVPP_API TlsStream final : public Stream {
   /// record. A failure leaves the buffer intact.
   bool FlushPlainBuffered();
   bool FlushPendingNow();
+  bool FlushBatchNow() override;
   /// Arms the end-of-iteration flush hook. Idempotent within one loop turn.
   void ScheduleFlush();
   void ArmFlush(std::chrono::milliseconds delay);

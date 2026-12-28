@@ -991,6 +991,23 @@ bool TlsStream::FlushPendingNow() {
   }
 }
 
+/// The `Stream::FlushBatchNow` contract: put the buffered plaintext on the wire
+/// without suspending. Succeeding also disarms the zero-delay timer, because the
+/// timer is exactly the cost this exists to dodge - `uv_timer_start` refreshes
+/// the loop clock and adds a loop phase per read event.
+bool TlsStream::FlushBatchNow() {
+  if (impl_ == nullptr) return true;
+  const bool nothing_pending =
+      impl_->out_plain.empty() && (impl_->wbio == nullptr || BIO_ctrl_pending(impl_->wbio) <= 0);
+  if (nothing_pending) return true;
+  if (!FlushPendingNow()) return false;
+  if (impl_->flush_armed) {
+    impl_->flush_armed = false;
+    if (impl_->flush_timer != nullptr) impl_->flush_timer->Stop();
+  }
+  return true;
+}
+
 void TlsStream::ArmFlush(std::chrono::milliseconds delay) {
   if (impl_ == nullptr || impl_->flush_armed) return;
   auto arm = [this] { OnFlushCheck(); };

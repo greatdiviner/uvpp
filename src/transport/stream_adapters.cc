@@ -722,6 +722,19 @@ int TcpStream::TryAppendParts(std::span<const std::string_view> parts) {
   return static_cast<int>(total);
 }
 
+bool TcpStream::FlushBatchNow() {
+  if (out_buf_.empty()) return true;
+  if (FlushBuffered()) {
+    // Bytes are out: the deferred check has nothing left to do.
+    if (flush_check_ != nullptr && flush_armed_) {
+      flush_check_->Stop();
+      flush_armed_ = false;
+    }
+    return true;
+  }
+  return false;
+}
+
 int TcpStream::TryWrite(std::string_view data) {
   if (!tcp_ || !tcp_->IsOpen()) return UV_EPIPE;
   // Held bytes would be passed by whatever this call writes; answer EAGAIN so

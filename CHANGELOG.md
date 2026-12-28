@@ -1,3 +1,26 @@
+## 5.21.1 — 2026-12-28
+
+### perf(ws)：挂起前先把批缓冲写出去；心跳时间戳不再读真时钟（附带三条被推翻的假设）
+
+这一版的主体是**否证**而不是提速：为了追 64 B 明文那 0.13–0.30 us/消息，做了三组同窗口交替 A/B，三个假设全部被推翻。留下的两个改动本身不靠压测取胜，而是去掉一处"等着的时候还攥着字节"的隐患和一处会踩环境的时间读取。
+
+- **`Stream::FlushBatchNow()`（新接口）**：把 `TryAppendParts()` 攒下的字节**当场**交给内核，成功则顺手拆掉延迟 flush（TCP 是 `uv_check`，TLS 是零延迟定时器）。`Impl::Fill()` 在 `co_await ReadInto` 之前调用它——这就是 uWS 在 `on_data` 里 `cork()/uncork()` 的等价物，语义上也更对：**谁在等回声，就不会先发下一条**，字节不该在等的时候还留在用户态。TLS 侧还额外省掉一次 `uv_timer_start`（本机每次读时钟 4.2 us，见下）。
+- **心跳时间戳改用 `uv_now()`**：`Impl::Fill()` 里 `heartbeat->last_rx_ns.store(uv_hrtime())` 原来是**每个读事件**一次真时钟读取。idle timeout 只要毫秒精度，`uv_now()` 是读 loop 里的缓存值（本机实测 4 ns vs `uv_hrtime()` 4.27 us）。
+- **`UVPP_EVENT_PROF`（新，默认关）**：测"从读回调 resume 协程到它再次挂起"这段同步运行成本——它天然不跨挂起点，是本轮唯一在方法学上站得住的尺子。**前提是 vDSO 可用**；本机 `clock_gettime` 每次都走 syscall（实测 4163 ns），所以这台机器上量不出东西，代码留着给正常机器用。
+
+### 三条被推翻的假设（同窗口交替，`user` us/消息，16 连接，PIPE=8，64 B）
+
+1. **"写合并落点不同"**（把 flush 从 `uv_check` 挪到挂起前）：明文 before 0.50/0.73/0.53 对 after 0.56/0.67/0.53；TLS before 1.63/1.75/1.77 对 after 1.75/1.63/1.67。**零收益**，uWS 同窗口 0.41/0.30/0.28。所以 `uv_check` 那一轮 phase 不是差距所在——改动仍然留下，因为语义和 TLS 定时器收益独立成立。
+2. **"每消息 awaitable 税"**：临时加了一对同步 API（`TryReadMessage`/`TryWriteMessage` + `WaitReadable`）让回声循环只在没数据时挂起一次，pragma 上比原来少构造两个 awaitable、少两次协程入口。实测 normal 0.53/0.59/0.60 对 pump 0.74/0.66/0.53，**没有收益甚至 sys 更高**（2.4–2.6 对 2.0）。实验代码已回退，不为未证明的东西留 API 面。
+3. **"帧层慢在分配/UTF-8"**：v5.19.2 已把 15 万条消息的分配从 60359 降到 1140 而 user 不动；UTF-8 消融只值 0.03–0.06。
+
+### 留下的坐标：帧层是唯一还有余量的地方
+
+同一窗口里，**裸 TCP 回声**（同一 libuv 循环、同一协程 `Read`/`Write`、没有帧层）在同样的 8 条/读事件下是 **user 0.109–0.141 us/消息**、qps 1.00–1.02M。把每事件固定成本（≈0.71 us）按 6.5 条/事件折算，我们的"传输+循环"只值 ~0.16 us/消息——**比 uWS 整栈（同窗口 0.28）还便宜**。也就是说差距全部落在 uvpp 的 WebSocket 帧层：约 0.35 us/消息，而上面三条都不解释它。
+
+正确性：`wsprobe2` 复核 deflate 4 KB `wire=32B roundtrip_ok=True`、明文 1 KB `roundtrip_ok=True`；明文/TLS 压测 `errors=0`（ws 196k qps、tls 168k qps）；单测 `build-notls` **1046 tests, 38 failed**（与基线逐条一致，全 PCDN）。
+
+>>>>>>> fd13704 (perf(ws): uncork before parking, stop reading the real clock for heartbeats (v5.19.3))
 ## 5.21.0 — 2026-12-28
 
 ### p2p：NAT 探测结果缓存/网络失效/连续失败重测、结构化上报与候选策略对接（PLAN-IP-NAT-DISCOVERY 续）

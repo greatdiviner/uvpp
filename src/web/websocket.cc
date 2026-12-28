@@ -805,6 +805,12 @@ struct Connection::Impl {
       buffer.erase(0, read_pos);
       read_pos = 0;
     }
+    // Uncork before parking: everything the echo already appended for this read
+    // event goes out now, in the same libuv callback. uWS does exactly this with
+    // cork()/uncork() around its on_data; deferring to a uv_check (plaintext) or a
+    // zero-delay timer (TLS) costs a handle start/stop plus a loop phase per read
+    // event, and on this box a timer also refreshes the loop clock.
+    (void)stream->FlushBatchNow();
     const std::size_t before = buffer.size();
     auto appended = co_await stream->ReadInto(buffer, std::move(token));
     if (appended && *appended) {
@@ -816,7 +822,16 @@ struct Connection::Impl {
       if (appended.error() == UV_EOF) co_return false;
       co_return Error(appended.error());
     }
-    if (heartbeat) heartbeat->last_rx_ns.store(uv_hrtime());
+    // Cached loop time, not `uv_hrtime()`: this runs once per read event, and an
+    // idle timeout only needs millisecond resolution. `uv_hrtime()` is a real
+    // clock read (~25 ns through the vDSO on a normal Linux, but it is a syscall
+    // in sandboxes where the vDSO fast path is refused - 4.2 us on the box these
+    // numbers came from), while `uv_now()` is a load.
+    if (heartbeat) {
+      const uv_loop_t* loop = stream != nullptr ? stream->loop()->raw() : nullptr;
+      heartbeat->last_rx_ns.store(loop != nullptr ? static_cast<std::uint64_t>(uv_now(loop)) * 1000000ULL
+                                                  : uv_hrtime());
+    }
     co_return buffer.size() != before;
   }
 

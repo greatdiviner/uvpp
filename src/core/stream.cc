@@ -6,6 +6,9 @@
 
 #include <climits>
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <cstdint>
 #include <unistd.h>
 #include <memory>
@@ -22,6 +25,48 @@ namespace {
 
 /// uv_buf_t::len cannot express more than 4 GiB - 1, on any platform.
 constexpr std::size_t kMaxUvBufLength = 0xFFFFFFFFu;
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <x86intrin.h>
+/// Optional "resume span" profiler (`UVPP_EVENT_PROF=1`).
+///
+/// Why this span and not a per-message one: libuv calls the read callback, the
+/// callback resumes the coroutine, and that coroutine runs until it suspends
+/// again - so the time inside `callback(...)` is a *synchronous* run between two
+/// suspensions. It never crosses a wait, which is exactly the mistake that
+/// produced the 258 us/message reading in the earlier probe.
+///
+/// Why CLOCK_MONOTONIC and not rdtsc: on this VM `rdtsc` traps (4082 ns per
+/// call), so a rdtsc-paired span measures the trap, not the work.
+struct ResumeProf {
+  bool on = false;
+  std::uint64_t events = 0;
+  std::uint64_t ns = 0;
+
+  ResumeProf() {
+    const char* env = std::getenv("UVPP_EVENT_PROF");
+    on = env != nullptr && env[0] != '\0' && env[0] != '0';
+  }
+  ~ResumeProf() {
+    if (!on || events == 0) return;
+    const double us = static_cast<double>(ns) / 1000.0;
+    std::fprintf(stderr, "[resume] events=%llu busy=%.0fus per_event=%.3fus\n",
+                 static_cast<unsigned long long>(events), us, us / events);
+  }
+};
+
+ResumeProf& ResumeProfRef() {
+  static ResumeProf prof;
+  return prof;
+}
+#endif
+
+inline std::uint64_t ResumeNowNs() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<std::uint64_t>(ts.tv_sec) * 1000000000ull +
+         static_cast<std::uint64_t>(ts.tv_nsec);
+}
 
 /// One in-flight uv_write() request. Lives until libuv reports completion, which
 /// includes the "handle got closed" case (libuv then calls back with
@@ -150,6 +195,16 @@ void OnRead(uv_stream_t* stream, ssize_t nread, const uv_buf_t* buf) {
 
   if (nread > 0) {
     if (callback) {
+#if defined(__x86_64__) || defined(__i386__)
+      ResumeProf& prof = ResumeProfRef();
+      if (prof.on) {
+        const std::uint64_t t0 = ResumeNowNs();
+        callback(0, std::string_view(buf->base, static_cast<std::size_t>(nread)));
+        prof.ns += ResumeNowNs() - t0;
+        ++prof.events;
+        return;
+      }
+#endif
       callback(0, std::string_view(buf->base, static_cast<std::size_t>(nread)));
     }
     return;

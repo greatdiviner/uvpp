@@ -172,6 +172,20 @@ class UVPP_API Stream {
     return UV_ENOSYS;
   }
 
+  /// Synchronous "put whatever `TryAppendParts` buffered on the wire now".
+  ///
+  /// Why this exists: a WebSocket echo appends every reply of one read event into
+  /// the batch buffer and then parks on the socket again. Whatever the transport
+  /// defers - a `uv_check` turn for plaintext, a zero-delay timer for TLS - costs
+  /// a handle start/stop and a loop phase per read event, and uWS pays neither
+  /// because it corks around the whole `on_data` callback. Flushing right before
+  /// the await is the equivalent of that uncork, without a loop phase.
+  ///
+  /// Returns false when bytes are still buffered (socket full); the deferred
+  /// flush stays armed, so this is purely an optimisation, never a correctness
+  /// requirement.
+  virtual bool FlushBatchNow() { return true; }
+
   virtual Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,
                                                 std::string_view slice = {},
                                                 CancelToken token = {}) = 0;
@@ -351,6 +365,7 @@ class UVPP_API TcpStream final : public Stream {
   /// Straight to `uv_try_write`: no request object, no copy, no event-loop trip.
   int TryWrite(std::string_view data) override;
   int TryAppendParts(std::span<const std::string_view> parts) override;
+  bool FlushBatchNow() override;
 
   Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,
                                         std::string_view slice = {},
