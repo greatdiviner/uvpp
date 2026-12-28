@@ -277,7 +277,11 @@ class UVPP_API RequestContext {
   std::string body_;
   std::string peer_;
   /// Fills |out_body| and rewrites |head| when this response should be encoded.
-  bool MaybeCompress(Response& head, std::string_view body, std::string* out_body) const;
+  /// Codec applied to |body| (and |out_body| replaced), or nullopt. It does not
+  /// touch |head|: `Content-Encoding` / `Vary` travel in `ResponseExtras` so the
+  /// hot path never deep-copies the response to add two header lines.
+  std::optional<ContentCodec> MaybeCompress(const Response& head, std::string_view body,
+                                            std::string* out_body) const;
   /// Adds `Keep-Alive` / forces `Connection: close` on the last allowed request.
   void ApplyKeepAlivePolicy(Response* head) const;
   /// The `Keep-Alive:` value this response should carry, or empty when it should

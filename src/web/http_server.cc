@@ -203,39 +203,31 @@ const Headers& RequestContext::trailers() const noexcept {
   return connection_ != nullptr ? connection_->trailers() : empty;
 }
 
-bool RequestContext::MaybeCompress(Response& head, std::string_view body,
-                                   std::string* out_body) const {
-  if (options_ == nullptr || !options_->compression.enabled) return false;
-  if (request_ == nullptr) return false;
-  if (body.size() < options_->compression.min_bytes) return false;
-  if (head.status == 204 || head.status == 206 || head.status == 304) return false;
+std::optional<ContentCodec> RequestContext::MaybeCompress(const Response& head,
+                                                          std::string_view body,
+                                                          std::string* out_body) const {
+  if (options_ == nullptr || !options_->compression.enabled) return std::nullopt;
+  if (request_ == nullptr) return std::nullopt;
+  if (body.size() < options_->compression.min_bytes) return std::nullopt;
+  if (head.status == 204 || head.status == 206 || head.status == 304) return std::nullopt;
   if (head.headers.Has("Content-Encoding") || head.headers.Has("Transfer-Encoding") ||
       head.headers.Has("Content-Range")) {
-    return false;
+    return std::nullopt;
   }
   if (const std::string* type = head.headers.Get("Content-Type");
       type != nullptr && IsCompressedMediaType(*type)) {
-    return false;
+    return std::nullopt;
   }
   const std::string* accept = request_->headers.Get("Accept-Encoding");
-  if (accept == nullptr) return false;
+  if (accept == nullptr) return std::nullopt;
   const std::vector<ContentCodec> candidates = NegotiateEncoding(*accept);
   for (ContentCodec codec : candidates) {
     Result<std::string> encoded = Compress(codec, body, options_->compression.level);
     if (!encoded) continue;
     *out_body = std::move(*encoded);
-    head.headers.Set("Content-Encoding", std::string(ContentCodecName(codec)));
-    if (const std::string* vary = head.headers.Get("Vary")) {
-      // `Vary` is a comma list of field names, and `Vary: *` already covers us.
-      if (!ContainsToken(*vary, "accept-encoding") && Trim(*vary) != "*") {
-        head.headers.Set("Vary", *vary + ", Accept-Encoding");
-      }
-    } else {
-      head.headers.Set("Vary", "Accept-Encoding");
-    }
-    return true;
+    return codec;
   }
-  return false;
+  return std::nullopt;
 }
 
 Task<Result<void>> RequestContext::RespondJson(int status, std::string_view json,
@@ -297,41 +289,54 @@ Task<Result<void>> RequestContext::Respond(const Response& head, std::string_vie
   if (!IsValidHeaders(head.headers)) co_return Error(UV_EINVAL);
   responded_ = true;
 
-  // Compression is the one thing that still needs a mutable head (it adds
-  // `Content-Encoding` and `Vary`), so it copies - but only when the feature is
-  // switched on. The default path serializes the caller's head unchanged.
-  Response compressed_head;
-  const Response* effective = &head;
+  // Compression adds two header lines, and the head used to be deep-copied just to
+  // put them in it. They ride in `ResponseExtras` instead, which the serializer
+  // already knows how to emit - same as `Server:` and `Keep-Alive:`.
   std::string encoded;
+  std::string vary_joined;  // only built when the caller already set `Vary`
+  ResponseExtras compression;
   if (options_ != nullptr && options_->compression.enabled) {
-    compressed_head = head;
-    if (MaybeCompress(compressed_head, body, &encoded)) {
+    if (const std::optional<ContentCodec> codec = MaybeCompress(head, body, &encoded)) {
       body = encoded;
-      effective = &compressed_head;
+      compression.content_encoding = ContentCodecName(*codec);
+      if (const std::string* vary = head.headers.Get("Vary")) {
+        // `Vary` is a comma list of field names, and `Vary: *` already covers us.
+        if (!ContainsToken(*vary, "accept-encoding") && Trim(*vary) != "*") {
+          vary_joined = *vary;
+          vary_joined += ", Accept-Encoding";
+          compression.vary = vary_joined;
+        }
+      } else {
+        compression.vary = "Accept-Encoding";
+      }
     }
   }
 
   if (!head_request_) {
-    ResponseExtras extras;
-    if (options_ != nullptr && !options_->server_header.empty() &&
-        !effective->headers.Has("Server")) {
+    ResponseExtras extras = compression;
+    if (options_ != nullptr && !options_->server_header.empty() && !head.headers.Has("Server")) {
       extras.server_header = options_->server_header;
     }
     std::string keep_alive;
     if (final_request_) {
-      extras.close_connection =
-          effective->status < 400 && !effective->headers.Has("Connection");
+      extras.close_connection = head.status < 400 && !head.headers.Has("Connection");
     } else {
-      keep_alive = KeepAliveValue(*effective);
+      keep_alive = KeepAliveValue(head);
       extras.keep_alive = keep_alive;
     }
-    co_return co_await connection_->WriteResponse(*effective, body, extras, std::move(token));
+    co_return co_await connection_->WriteResponse(head, body, extras, std::move(token));
   }
 
   // HEAD: the head must carry the length the GET would have produced, but no body
   // follows. `WriteResponseHead` is enough - the write state is reset by the next
   // head, so there is nothing to terminate.
-  Response out = *effective;
+  Response out = head;
+  if (!compression.content_encoding.empty()) {
+    // HEAD is one response per probe: the copy is fine here, the fields just have
+    // to land in the head so the probe describes the GET honestly.
+    out.headers.Set("Content-Encoding", std::string(compression.content_encoding));
+    if (!compression.vary.empty()) out.headers.Set("Vary", std::string(compression.vary));
+  }
   if (StatusAllowsBody(out.status) && !out.headers.Has("Content-Length") &&
       !out.headers.Has("Transfer-Encoding")) {
     out.headers.Set("Content-Length", std::to_string(body.size()));

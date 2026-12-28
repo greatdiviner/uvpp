@@ -10,9 +10,9 @@ One API for TCP, UDP, Unix pipes, KCP, HTTP/1.1, WebSocket, TLS, DTLS 1.2, ICE /
 
 - **What it is**: not "another RAII wrapper for libuv", but a coroutine-first network stack — one `Stream` / `Client` / `Server` / `Session` shape across six transports, one error model (`int` codes + `Result<T>`, zero exceptions, enforced in CI), and protocol layers (HTTP/1.1, WebSocket, KCP, TLS, RPC) on top of the same loop.
 - **Twelve modules, one dependency**: `core` (coroutines, buffers, codecs, `LoopPool`), `transport` (TCP/UDP/pipe/KCP/TLS/DTLS), `web` (HTTP/WS client+server), `p2p` (ICE/STUN/TURN, NAT, IPv6), `rpc`, `signaling`, `pcdn`, `store`, `resilience` (rate limit, breaker, FEC, quality), `observability` (metrics, tracing, logs), `integrations` (S3/Consul/ES/Prometheus), `platform`. libuv is the only third-party runtime dependency.
-- **Where it wins**: against the strongest competitor *in each scenario*, on eight measured workloads it is ahead in six (**122%–243% QPS**) and level in two (105% and 109%). In **every** scenario it spends less CPU per request than the competitor, or the same: **0.39x–1.10x**.
-- **Biggest margins**: WebSocket/WSS with `permessage-deflate` is **2.3–2.4x** uWebSockets at **0.39–0.43x** its CPU; plain HTTP/1.1 keep-alive is **149%** of nginx at **0.64x** its CPU.
-- **Why**: the wins are made of syscalls, not micro-tricks. uvpp coalesces writes (one `write` covers many responses) and reads straight out of libuv's buffer, so `sys` time is **3.4–4.5 µs/request against nginx's 6.6–7.6 µs**; on compression it honours the `no_context_takeover` the client actually asked for, which uWebSockets does not.
+- **Where it wins**: against the strongest competitor *in each scenario*, on eight measured workloads it is ahead in six (**121%–243% QPS**) and level in two (105% and 109%). In **every** scenario it spends less CPU per request than the competitor, or the same: **0.39x–1.10x**.
+- **Biggest margins**: WebSocket/WSS with `permessage-deflate` is **2.3–2.4x** uWebSockets at **0.39–0.43x** its CPU; plain HTTP/1.1 keep-alive is **158%** of nginx at **0.60x** its CPU.
+- **Why**: the wins are made of syscalls, not micro-tricks. uvpp coalesces writes (one `write` covers many responses) and reads straight out of libuv's buffer, so `sys` time is **3.3–4.3 µs/request against nginx's 6.4–7.7 µs**; on compression it honours the `no_context_takeover` the client actually asked for, which uWebSockets does not.
 
 ## Measured performance
 
@@ -20,10 +20,10 @@ One 2-vCPU VM, single core each, loopback, server on cpu0 and client on cpu1 (`t
 
 | Scenario | uvpp QPS | Competitor QPS | QPS | uvpp CPU/req | Competitor CPU/req | CPU |
 | --- | --- | --- | --- | --- | --- | --- |
-| HTTP/1.1 keep-alive, 1 KiB | **117,836** | nginx 1.18 78,942 | **149%** | **6.33 µs** | 9.92 µs | **0.64x** |
-| HTTP/1.1 + gzip, 1 KiB | **70,290** | nginx 1.18 52,593 | **134%** | **12.34 µs** | 15.31 µs | **0.81x** |
-| HTTPS keep-alive, 1 KiB | **81,425** | nginx 1.18 65,754 | **124%** | **9.84 µs** | 12.58 µs | **0.78x** |
-| HTTPS + gzip, 1 KiB | **52,481** | nginx 1.18 42,889 | **122%** | **15.70 µs** | 19.38 µs | **0.81x** |
+| HTTP/1.1 keep-alive, 1 KiB | **127,245** | nginx 1.18 80,406 | **158%** | **5.99 µs** | 9.93 µs | **0.60x** |
+| HTTP/1.1 + gzip, 1 KiB | **72,514** | nginx 1.18 55,537 | **131%** | **11.77 µs** | 14.84 µs | **0.79x** |
+| HTTPS keep-alive, 1 KiB | **85,370** | nginx 1.18 66,138 | **129%** | **9.45 µs** | 12.59 µs | **0.75x** |
+| HTTPS + gzip, 1 KiB | **56,402** | nginx 1.18 46,494 | **121%** | **14.90 µs** | 18.36 µs | **0.81x** |
 | WebSocket echo, 4 KiB frame | **448,401** | uWebSockets 436,646 | **105%** | 1.74 µs | **1.66 µs** | 1.05x |
 | WebSocket + permessage-deflate, 4 KiB | **136,176** | uWebSockets 55,545 | **243%** | **6.75 µs** | 17.50 µs | **0.39x** |
 | WSS echo, 4 KiB frame | **119,298** | uWebSockets 115,264 | **109%** | 6.84 µs | **6.22 µs** | 1.10x |
@@ -33,10 +33,10 @@ One 2-vCPU VM, single core each, loopback, server on cpu0 and client on cpu1 (`t
 
 | Scenario | uvpp user | uvpp sys | Competitor user | Competitor sys |
 | --- | --- | --- | --- | --- |
-| HTTP/1.1 keep-alive | 2.89 | 3.44 | 3.12 | 6.80 |
-| HTTP/1.1 + gzip | 8.28 | 4.06 | 8.67 | 6.64 |
-| HTTPS keep-alive | 5.78 | 4.06 | 5.86 | 6.72 |
-| HTTPS + gzip | 11.25 | 4.45 | 11.80 | 7.58 |
+| HTTP/1.1 keep-alive | 2.62 | 3.34 | 3.16 | 6.78 |
+| HTTP/1.1 + gzip | 8.00 | 3.78 | 8.28 | 6.59 |
+| HTTPS keep-alive | 5.59 | 3.94 | 5.88 | 6.69 |
+| HTTPS + gzip | 10.66 | 4.28 | 11.25 | 7.09 |
 | WebSocket echo | 0.62 | 1.12 | 0.47 | 1.19 |
 | WebSocket + deflate | 6.19 | 0.56 | 16.88 | 0.62 |
 | WSS echo | 4.56 | 2.28 | 3.25 | 2.97 |
@@ -44,10 +44,10 @@ One 2-vCPU VM, single core each, loopback, server on cpu0 and client on cpu1 (`t
 
 How to read those numbers:
 
-- Every row is the **median of alternating pairs inside one window** — uvpp and the competitor interleaved, so both arms see the same host conditions; the four WebSocket/WSS rows are the 2026-12-28 window measured with the batched client (see "Latest re-check" below), the HTTP rows the recorded baseline window. **Numbers from different windows are not comparable**: this VM's per-request cost drifted by more than 2x within a single day (same binary, same competitor), so only ratios measured side by side mean anything.
-- The nginx column is only fair with its document root on **tmpfs**. nginx 1.18 does not enable `open_file_cache` by default, and on an overlay filesystem each request pays `stat`+`open`+`read`+`close`, which buries the engine and reports 1,390 QPS; the same nginx on tmpfs reports 78,942.
+- Every row is the **median of alternating pairs inside one window** — uvpp and the competitor interleaved, so both arms see the same host conditions; all eight rows are the 2026-12-28 window - the four WebSocket/WSS rows measured with the batched client, the four HTTP/HTTPS rows with the HTTP pair harness (see "Latest re-check" below). **Numbers from different windows are not comparable**: this VM's per-request cost drifted by more than 2x within a single day (same binary, same competitor), so only ratios measured side by side mean anything.
+- The nginx column is only fair with its document root on **tmpfs**. nginx 1.18 does not enable `open_file_cache` by default, and on an overlay filesystem each request pays `stat`+`open`+`read`+`close`, which buries the engine and reports 1,390 QPS; the same nginx on tmpfs reports 80,406.
 - **The two plaintext WebSocket rows are the only ones level rather than ahead** (105% and 109% QPS), and both are decided in user space, not in syscalls: uvpp's `sys` is lower than uWebSockets' (1.12 vs 1.19 on WS, 2.28 vs 2.97 on WSS), while the frame layer and the echo loop cost +0.15 µs (WS) and +1.31 µs (WSS) of `user` per message. Compressed WebSocket, where the deflate loop dominates, is 2.3–2.4x ahead.
-- HTTP wins are almost entirely `sys`: **3.4–4.5 µs/request versus nginx's 6.6–7.6 µs**, from coalescing writes so one `write` covers many responses. Under HTTPS the `user` time is level with nginx (5.78 vs 5.86) and the whole advantage is still the syscall side.
+- HTTP wins are led by `sys`: **3.3–4.3 µs/request versus nginx's 6.6–7.1 µs**, from coalescing writes so one `write` covers many responses; `user` is also lower in all four cells (2.62 vs 3.16 plain, 8.00 vs 8.28 gzip, 5.59 vs 5.88 HTTPS, 10.66 vs 11.25 HTTPS+gzip).
 - Compression wins are semantic rather than accidental: with `no_context_takeover` (what browsers request, and uvpp's default) every message needs a clean zlib window; uvpp honours that, uWebSockets keeps the sliding window instead, which is cheaper and not what the client asked for. Even so uvpp is faster on both `user` and `sys`.
 - io_uring was measured and rejected (1.23x peak, 0.95x median on sockets), so the transport was not replaced. Going past these numbers means changing the premise: more cores (`LoopPool` + `UV_TCP_REUSEPORT`, code path already there) rather than more micro-optimisation.
 - Beyond the eight scenarios, measured in an earlier window: raw TCP echo 64 B round trip **220,517 QPS** against a hand-written epoll reference (~200 lines of C) 134,375 QPS, **164%**. Method and raw per-round data: [`docs/BENCH-IO-PATH.md`](docs/BENCH-IO-PATH.md).
@@ -56,7 +56,7 @@ How to read those numbers:
 
 The re-check first found that the **benchmark client was the ceiling**. `benchmarks/ws/wsc.c` issued one `write()` per frame and one read pass per reply (~4.5 µs client CPU per message), so throughput stopped at 250–270k QPS no matter how fast the server was — which is why earlier re-checks of the same four cells disagreed with each other (103% / 292% / 147% / 303%). The client now batches the whole pipeline into one `writev()` (the same pre-built frame repeated in the iovec, so nothing is copied) and parses replies from a buffered reader; client CPU falls to 1.1–2.2 µs per message, and the four WebSocket rows above are what the cells look like when the server, not the client, sets the pace. Five alternating pairs per cell, 16 connections x 16-deep pipeline, 4 KiB payload.
 
-The HTTP half **could not be judged** that day — `pairbench.sh` returned `noise too large` on all four HTTP cells (this VM was sharing cores), so the HTTP rows in the table are still the recorded baseline window.
+The HTTP half is judged now: `pairbench.sh` only knew the WS client, so the four HTTP cells were re-measured with an HTTP pair harness (same shape: server on cpu0, client on cpu1, alternating uvpp/nginx inside one window, per-thread `schedstat` for CPU, five pairs of 16 connections x 20 000 requests). All four came back judgeable, with a pair-to-pair MAD of 583-1,486 QPS against differences of 9,500-50,000: **HTTP 158%**, **HTTP+gzip 131%**, **HTTPS 129%**, **HTTPS+gzip 121%**. One earlier pass of that harness was void and is why the script now checks a request before every pair: `/dev/shm` had been cleared, so nginx answered 404 to every request - the client still counted them, and the gzip cells compared our compressed response against nginx's uncompressed error page. With the document root restored (same 1 KiB body of `x`) nginx sits at 80.4k on plain HTTP, in line with the 78.9k of the original baseline; only in-window ratios are quoted.
 
 Two workers on this 2-vCPU box (`examples/web/pooled_ws_server.cc`, `LoopPool` + `SO_REUSEPORT`, WS echo 4 KiB, 32 connections x 32-deep pipeline): 1 worker 446k QPS, 2 workers 509k QPS (+14%), CPU per message flat at 1.80 vs 1.98 µs, worker CPU split 53/47. uWebSockets' equivalent went 419k -> 469k. The slope is small because the client shares the same two cores: at 1.98 (server) + 1.13 (client) µs per message two cores cap out near 645k QPS, and 509k is 79% of that. A 4-core box is still what a scaling verdict needs (`docs/BENCH-E2E.md`).
 

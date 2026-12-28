@@ -168,16 +168,27 @@ struct ResponseHeadPlan {
   bool add_chunked = false;
   bool add_connection_close = false;
   bool add_connection_keep_alive = false;
-  /// `Server:` and `Keep-Alive:` values the server layer wants appended. They live
-  /// here so `RequestContext::Respond` never has to copy the head to insert them.
+  /// `Server:`, `Keep-Alive:`, `Content-Encoding:` and `Vary:` values the server
+  /// layer wants appended. They live here so `RequestContext::Respond` never has
+  /// to copy the head to insert them - the compressed path used to deep-copy the
+  /// whole `Response` (a header vector plus two strings per field) for exactly
+  /// these two lines.
   std::string_view extra_server;
   std::string_view extra_keep_alive;
+  std::string_view extra_content_encoding;
+  std::string_view extra_vary;
 };
 
 /// Lines that come from server options rather than from the response itself.
 struct ResponseExtras {
   std::string_view server_header;
   std::string_view keep_alive;
+  /// Codec actually applied to the body (`gzip` / `deflate`), emitted as
+  /// `Content-Encoding`. Empty means the body went out as it was.
+  std::string_view content_encoding;
+  /// `Vary` value the server has to add because the body now depends on
+  /// `Accept-Encoding`.
+  std::string_view vary;
   /// Set when this is the last request the server will serve on the connection
   /// (`max_requests_per_connection` reached): the head gains `Connection: close`
   /// unless it already named a connection token.

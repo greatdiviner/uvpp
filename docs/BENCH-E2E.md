@@ -69,18 +69,22 @@ not survive a day on that host.
 
 | Scenario | QPS ratio | CPU ratio (uvpp / competitor) |
 |---|---|---|
-| HTTP | 149% | 0.64x |
-| HTTP gzip | 134% | 0.81x |
-| HTTPS | 124% | 0.78x |
-| HTTPS gzip | 122% | 0.81x |
+| HTTP | 158% | 0.60x |
+| HTTP gzip | 131% | 0.79x |
+| HTTPS | 129% | 0.75x |
+| HTTPS gzip | 121% | 0.81x |
 | WS | 105% | 1.05x |
 | WS deflate | 243% | 0.39x |
 | WSS | 109% | 1.10x |
 | WSS deflate | 226% | 0.43x |
 
-The WS/WSS rows are the 2026-12-28 window re-measured with the batched WS
-client (see "The WS client was the ceiling" below); the HTTP rows are the
-recorded baseline window. Only ratios within a window mean anything.
+All eight rows are the 2026-12-28 window: the WS/WSS rows with the batched WS
+client (see "The WS client was the ceiling" below), the HTTP rows with the HTTP
+pair harness (see "Judging the HTTP four cells" below). Only ratios inside one
+window mean anything; the previous HTTP baseline (149% / 134% / 124% / 122%)
+came from a window that could not be reproduced side by side, and one pass of
+the HTTP harness measured nginx against a missing document root (see that
+section) - the numbers above are the first window with the guard in place.
 
 `sys` is lower than the competitor in all eight cells; what remains is user-space.
 The WS/WSS plaintext cells are the two not ahead on CPU: level on QPS (105% and
@@ -150,10 +154,56 @@ ways around it were measured and rejected:
 
 Conclusion: for the gzip cells the remaining user time is the compressor itself
 (~3.3 us of deflate for 1 KiB) plus that reset; there is no lever left that keeps
-the stream correct and the ratio unchanged. The cell still wins on QPS (~141%)
-and on total CPU, because its sys time is far lower than nginx's.
+the stream correct and the ratio unchanged. The cell still wins on QPS (~131%)
+and on total CPU, because both its user time and - by a wide margin - its sys
+time are lower than nginx's; the earlier claim that our deflate was the more
+expensive of the two came from a window in which nginx was answering 404 (see
+"Judging the HTTP four cells").
 
-### The WS client was the ceiling (2026-12-28)
+### Judging the HTTP four cells (2026-12-28)
+
+`pairbench.sh` only speaks WebSocket, which is why the HTTP cells kept their old
+baseline: the first attempt to pair them returned "noise too large" on all four.
+The harness is now written for HTTP too, with the same rules - server pinned to
+cpu0, client to cpu1, uvpp and nginx alternating **inside one window**, server CPU
+from per-thread `schedstat` (`user`/`sys` split from `/proc/<pid>/stat`), 16
+connections x 20 000 keep-alive requests x 1 KiB body, five pairs per cell. The
+script is `scripts/pair-http.py` (`UVPP_BIN`, `UVPP_NGINX`, `UVPP_CERT`,
+`UVPP_KEY`, `UVPP_DOCROOT` come from the environment); it rebuilds the document
+root from the bench body, since `/dev/shm` is tmpfs. All four cells came back
+judgeable:
+
+| Cell | uvpp QPS | nginx QPS | QPS ratio | uvpp CPU/req | nginx CPU/req | CPU ratio | pair MAD |
+|---|---|---|---|---|---|---|---|
+| HTTP | 127,245 | 80,406 | 158% | 5.99 µs (2.62 u / 3.34 s) | 9.93 µs (3.16 u / 6.78 s) | 0.60x | 1,733 |
+| HTTP gzip | 72,514 | 55,537 | 131% | 11.77 µs (8.00 u / 3.78 s) | 14.84 µs (8.28 u / 6.59 s) | 0.79x | 574 |
+| HTTPS | 85,370 | 66,138 | 129% | 9.45 µs (5.59 u / 3.94 s) | 12.59 µs (5.88 u / 6.69 s) | 0.75x | 1,124 |
+| HTTPS gzip | 56,402 | 46,494 | 121% | 14.90 µs (10.66 u / 4.28 s) | 18.36 µs (11.25 u / 7.09 s) | 0.81x | 663 |
+
+Pair MAD is the median absolute deviation of the per-pair QPS difference; every
+cell's difference is one to two orders of magnitude above it.
+
+What the split says, and what it does not:
+
+- **The win is led by `sys`.** uvpp spends 3.3-4.3 µs of system time per request
+  against nginx's 6.6-7.1, from coalescing writes so one `write` covers many
+  responses.
+- **`user` is also lower in all four cells**: 2.62 vs 3.16 plain, 8.00 vs 8.28
+  gzip, 5.59 vs 5.88 HTTPS, 10.66 vs 11.25 HTTPS+gzip. The gzip rows only became
+  judgeable once the document root was restored - with it missing, nginx gzipped
+  nothing and its `user` looked ~1.1 µs cheaper than ours.
+- **A missing document root silently voids a window.** `/dev/shm` had been
+  cleared, nginx answered 404 to every request, and the client counted each 404
+  as a completed request: QPS stayed plausible while the gzip cells compared our
+  compressed response against nginx's uncompressed error page. The harness now
+  requests `/` before every pair and refuses the cell unless it decodes to
+  exactly the bench body; with fidelity — a 404 window put one earlier baseline
+  at 122,834 vs 87,459 (140%) and the guarded window at 127,245 vs 80,406 (158%),
+  the guarded nginx landing where the original 78,942 baseline had it.
+- **The arms drift, so only in-window ratios are quoted.** uvpp itself moved
+  117.8k -> 122.8k -> 127.2k across windows on unchanged code paths.
+
+## The WS client was the ceiling (2026-12-28)
 
 Re-running the four WS cells surfaced a measurement bug, not a server change:
 `benchmarks/ws/wsc.c` issued one `write()` per frame and a fresh read pass per

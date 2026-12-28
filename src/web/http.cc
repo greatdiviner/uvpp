@@ -800,6 +800,16 @@ void SerializeResponseHeadInto(const Response& response, const ResponseHeadPlan&
     out += plan.extra_keep_alive;
     out += "\r\n";
   }
+  if (!plan.extra_content_encoding.empty()) {
+    out += "Content-Encoding: ";
+    out += plan.extra_content_encoding;
+    out += "\r\n";
+  }
+  if (!plan.extra_vary.empty()) {
+    out += "Vary: ";
+    out += plan.extra_vary;
+    out += "\r\n";
+  }
   out += "\r\n";
 }
 
@@ -1082,6 +1092,12 @@ Result<void> Connection::PlanResponseHead(const Response& response,
     }
     if (!extras->keep_alive.empty() && !response.headers.Has("Keep-Alive")) {
       plan->extra_keep_alive = extras->keep_alive;
+    }
+    if (!extras->content_encoding.empty() && !response.headers.Has("Content-Encoding")) {
+      plan->extra_content_encoding = extras->content_encoding;
+    }
+    if (!extras->vary.empty() && !response.headers.Has("Vary")) {
+      plan->extra_vary = extras->vary;
     }
   }
 

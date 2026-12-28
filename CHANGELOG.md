@@ -1,3 +1,30 @@
+## 5.46.0 — 2026-12-28
+
+### perf(web)+fix(bench)：压缩响应不再深拷贝 `Response`；HTTP 四格换用带自检的配对脚本
+
+压缩一条响应时，`Respond` 会把整个 `Response`（headers 向量 + 每个字段两条字符串）复制一份，
+只为往里塞 `Content-Encoding` 与 `Vary`——同文件里 `WriteRequest` 早就不这么做了，`ResponseExtras`
+/ `ResponseHeadPlan` 的存在本身就是为了让 `Server:` / `Keep-Alive:` 不必改 head。
+
+- `ResponseExtras` / `ResponseHeadPlan` 增 `content_encoding` / `vary`，序列化器在 `Keep-Alive`
+  之后追加这两行；`MaybeCompress` 改为返回 `std::optional<ContentCodec>`（不再改 head）；
+  `Respond` 去掉 `Response compressed_head`，只带一个 `ResponseExtras`。HEAD 分支仍拷贝（罕见），
+  但补写这两行，否则「HEAD 的头必须描述实际会发出去的编码体」这条测试会失败。
+- A/B（同一二进制族、交替 4 对，HTTP gzip 1 KiB、16 连接 × 20 000 请求）：每请求 CPU
+  12.12 → 11.78 µs（−0.35 µs / −2.9%，`user` 8.39 → 7.95），QPS 71.1k → 73.0k，4 对方向一致。
+- `scripts/pair-http.py` 入库：HTTP 单格配对脚本（服务端 cpu0、客户端 cpu1、同窗口交替、
+  每线程 `schedstat` + `/proc/<pid>/stat` 拆 user/sys），路径全部走环境变量，并自带文档根目录
+  初始化。
+- **修一个会让整轮数据作废的坑**：`/dev/shm` 被清空后 nginx 对每个请求回 404，而客户端照样把
+  404 计成完成的请求——QPS 看起来很合理，gzip 两格却变成「我们的压缩响应」对「nginx 的未压缩
+  错误页」（正是那轮得出「我们的 deflate 更贵 1.12 µs」的原因）。脚本现在每一对之前先请求一次
+  `/`，解码后长度不等于 bench body 就拒绝整格；文档根目录也由脚本按 body 重建。
+- HTTP 四格重测（5 对/格，MAD 574–1,733 QPS）：**HTTP 158%**（5.99 对 9.93 µs，0.60x）、
+  **HTTP+gzip 131%**（11.77 对 14.84，0.79x）、**HTTPS 129%**（9.45 对 12.59，0.75x）、
+  **HTTPS+gzip 121%**（14.90 对 18.36，0.81x）；`user` 四格全部低于 nginx（2.62/3.16、
+  8.00/8.28、5.59/5.88、10.66/11.25），领先主要来自 `sys`（3.3–4.3 对 6.6–7.1）。
+- README 双语、`docs/BENCH-E2E.md` 同步这四格与「怎么读」两段。
+
 ## 5.45.0 — 2026-12-28
 
 ### p2p：`PortMapper` 接通 PCP `FILTER`（`port_mapping_request::pcp_filters`，PLAN-PORT-MAPPING §27）
