@@ -1,3 +1,40 @@
+## 5.63.0 — 2026-12-29
+
+### 新增
+
+- **`uvpp::registry`（S1 控制面第一件）**：节点注册发现。语义层 `Core` 与介质层
+  `RegistryStore` 分离，内存实现与 Redis 实现共用同一套语义，避免两份逻辑漂移。
+  - `Registry`：`Register()`（返 `lease_epoch`）、`Heartbeat()`、`UpdateStatus()`、
+    `Deregister()`、`Get()/List()/ListByRole()`、`Subscribe()/Unsubscribe()`、
+    `RunMaintenance()`、`Stats()`。
+  - 三条硬语义：**注册即租约**（无永久注册）、**epoch 单调**（旧 epoch 任何写都
+    `UV_EPERM`，用来钉死"被 kill 的旧进程复活覆盖新状态"）、**过期是读时行为**
+    （`Get/List` 自己过滤，清扫只补事件与回收残留）。
+  - `LeaseManager`：一键形态——`Create()` + `Run(token)` 循环心跳，单次失败不退出
+    （否则一次 Redis 抖动会让整个集群自杀）；`BeginDraining()` 置 `kDraining`；
+    `UV_EPERM` **不自动重注册**（同 `node_id` 双进程会互踢成活锁），只计数。
+  - `RegistryNodeProvider`：`signaling::NodeProvider` 的注册中心实现，按角色过滤
+    事件，并用本地 id→注册中心 id 映射，两个消费者互删订阅的问题由此消失。
+  - `CreateInMemoryRegistry()`（单进程/测试）、`CreateRedisRegistry(client)`、
+    `CreateRedisRegistryWithExecutor(executor)`（无 Redis 也能测 Redis 路径）。
+- **行式记录编码**：`k=v` 逐行，未知字段整条拒。`ValidateNodeInfo` 在入口禁掉控制
+  字符与 `=`/换行，编码简单的前提就是这条校验——不为十几个字段引入 JSON 依赖。
+- **命令计划是纯函数**：`PlanPut()/PlanErase()` 产出 argv（HSET 全量 + EXPIRE
+  （向上取整 + 1 s 余量）+ SADD nodes + 每角色 SADD `role:<name>`；注销 DEL +
+  各 SREM），因此"命令形状"在无 Redis 环境也能断言。
+- `RegistryOptions`：`key_prefix`、`events_channel`、`lease_ttl`（15 s）、
+  `heartbeat_interval`（5 s）、`maintenance_interval`（3 s）、`max_list_nodes`、
+  `max_subscribers`。
+
+### 测试
+
+- `tests/unit/registry/test_registry.cc` 20 项：编码/校验/命令计划、注册与按角色查询、
+  重注册抬 epoch 并清旧角色、心跳 epoch 校验、注销清索引、读时过期、维护只发一次
+  `kExpired`、**回调里自取消不死锁**（持锁分发会自锁→用例超时）、事件序列
+  `registered→draining→deregistered`、`NodeProvider` 角色过滤、`LeaseManager`
+  注册/排空/注销与心跳循环、假 Redis 的命令与回放往返。
+- 三棵树验证：`UVPP_REDIS=OFF` 全量 1209 项、`UVPP_POSTGRES=ON` 全量 1430 项、
+  `UVPP_REDIS=ON` 独立树（含 Redis 路径）全绿。
 ## 5.62.0 — 2026-12-29
 
 ### feat(p2p)：picoquic 成为第一个接上统一 UDP socket 的 QUIC 后端

@@ -17,7 +17,7 @@
 | 存储分工 | **PostgreSQL 权威、Redis 加速与派发**。写：先 PG 事务后 Redis 投影；Redis 失败不回滚，靠 TTL + repair 扫描收敛。读：Redis 命中即回，miss 回源回填，负缓存防穿透 |
 | 一致性 | **最终一致**，对外承诺窗口：索引 ≤ 2 s、热度 ≤ 10 s、任务 ≤ 2 s、配置 ≤ 1 s、注册 ≤ 1 s（租约 15 s） |
 | 自研 TURN | **不**。coturn 兜底 + 已有 `p2p::turn` 客户端；自研 `turn::Server` 只有在中继占比 > 8% 且成本可算时才立项 |
-| 排期 | S1–S8，从 `v5.57.0` 起顺延。版本号受共享 main 抢号影响，**以落地时实际 MINOR 为准**，本文只用 S1–S8 |
+| 排期 | S1–S8，从 `v5.63.0` 起顺延。版本号受共享 main 抢号影响，**以落地时实际 MINOR 为准**，本文只用 S1–S8 |
 
 ---
 
@@ -104,6 +104,16 @@ uvppd --role=signaling|index|heat|deploy|config|stun  [--config=path] [--node-id
 | 失败模式 | 时钟漂移（用 Redis `TIME` 而非本地钟算租约）；脑裂（分片单写者靠锁，锁过期必须重新读全量再写） |
 
 **验收**：注册/下线 1 s 内事件可见；杀掉一个节点 15±3 s 摘除；1000 节点快照拉取 P95 < 30 ms；Redis 断开重连后快照收敛 ≤ 3 s。
+
+**落地记录（v5.63.0）**：本节上方表格是规划形态，实际实现按下面这几处口径收敛，后续批次以"落地记录"为准。
+
+- 键形态：`reg:node:{node_id}` 用 **HASH**（行式 `k=v` 字段 `v/id/roles/pub/int/region/zone/ver/inst/cc/mc/status/started/updated/epoch/exp`，`EXPIRE 16s`），不是 JSON STRING；`reg:nodes`（SET）与 `reg:role:{role}`（SET）都是**成员集合**，不再兼存心跳时间（存活判定只看 `reg:node` 的 TTL 与记录里的 `exp`）；事件通道 `reg:events`。
+- epoch 替代时间戳比较：`Register()` 每次加一（重复注册、旧记录已过期都加），旧 epoch 的 `Heartbeat/UpdateStatus/Deregister` 一律 `UV_EPERM`。这是"被 kill 的旧进程复活"的唯一防线。
+- 过期是读时行为：`Get/List/ListByRole` 自己过滤 `lease_expire_unix_ms`；`RunMaintenance()` 只补 `kExpired` 事件与回收 `reg:nodes`/`role:*` 残留，扫描周期 3 s。理由与 `signaling::CatalogService` 一致：清扫一停，死节点就重新变活。
+- 事件在锁外分发：回调可重入 `Get()`/`Unsubscribe()`，持锁分发必然自锁（有专门用例钉住）。
+- `RegistryNodeProvider` 是**适配层**：按角色过滤事件，并维护本地订阅 id → 注册中心 id 映射（否则两个消费者会互相取消订阅）。
+- Redis 路径通过 `RedisCommandExecutor` 端口 + 假实现验证（`-DUVPP_REDIS=ON` 独立构建树），`PlanPut/PlanErase` 是纯函数，命令形状在无 Redis 环境也可断言。
+- 分片表（`reg:shard:{role}`）、单写者维护锁（`lock:reg:gc`）、快照文件降级三项**尚未落地**，留给 S6（信令集群路由）与 S8（`uvppd` 外壳）——S1 只交付"成员表 + 变更通知 + 只读视图"。
 
 ---
 
@@ -268,6 +278,29 @@ registry_audit(node_id, event, ts)
 ```
 
 索引：`task(state, deadline)`、`heat_rollup(kind, bucket_ts desc)`、`config_doc(ns, revision)`、`node(role, state)`。
+
+### 4.3 Redis 怎么分实例：三池，不是"一套"也不是"七套"
+
+两个都不选：**全后端一套**会让索引的大集合与热度的 ZSET 重写挤掉心跳与配置的小命令（Redis 单线程，没有实例内资源隔离，一个慢命令拖死全部前缀）；**每个服务各一套**则要运维七套主从 + 七套 AOF，而签名、配置、任务这些"小键、低频、失败可重试"的数据根本不需要独立故障域。按数据特征分三池：
+
+| 池 | 承载键 | 为什么放一起 |
+| --- | --- | --- |
+| **A 控制面** | `reg:*`、`cfg:*`、`sig:*`、`task:*`、`nat:*`、`lock:*` | 都是小键、高频、可重试；共享一套不影响故障域，省一半连接与运维 |
+| **B 索引投影** | `idx:*` | 大集合、返回集大、`SSCAN`/`SET` 基数高，必须与控制面隔开 |
+| **C 热度** | `heat:*` | 写放大最高（窗口整 ZSET 重写、TopN 收缩），最容易拖慢别的命令 |
+
+纪律：**同一服务的多个实例必须共享同一池**（否则 `sig:route` 与 `reg:node` 在实例间不可见）；不同池之间不共享键、不做跨池事务。
+
+**什么时候拆**（命中任一即把该池独立出去）：
+
+1. 实例稳态 CPU > 60%，或 p99 命令延迟 > 2 ms；
+2. AOF rewrite / 主从切换期间 `reg:*` 心跳失败率 > 0.5%；
+3. 内存使用率 > 50%（`maxmemory` 之上要给 COW 与 AOF buffer 留余量）；
+4. 单前缀占全实例 QPS > 40%（说明它已经在独占）。
+
+拆分顺序 **C → B → A**：热度最先爆、影响面最小；索引次之（可回源 PG 兜底）；控制面最后动（一动全集群心跳与配置都抖）。起始形态是 1 套，别提前拆。
+
+两条配套：**不要用 `SELECT db` 当隔离**（CPU、内存、输出缓冲仍共享，只是命名空间变了）；**Cluster 下 Pub/Sub 是全节点广播**，规模上来后改 Redis 7 sharded pub/sub（`SPUBLISH`/`SSUBSCRIBE`），channel 名已带服务前缀（`reg:events`、`cfg:chan:{ns}`、`sig:bus:{node}`），迁移时不用改业务代码。
 
 ---
 

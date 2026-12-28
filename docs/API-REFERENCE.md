@@ -1749,6 +1749,63 @@ Binder/Probe/size 上限 + 信令 ≤4KB + FEC 仅 KCP 内置」完整方案与 
 [`docs/PLAN-P2P-UNIFIED-NEGOTIATION.md`](PLAN-P2P-UNIFIED-NEGOTIATION.md)（§2.3、§10）；
 v4.06 的 TLV 线格式保留为 v1 兼容，新 Protobuf 载荷以 `version=2` + `flags` 分派。
 
+## 服务注册发现：`uvpp/registry.h`（v5.63.0，S1）
+
+节点注册发现的最小可用形态：**注册即租约 + epoch 单调 + 过期是读时行为**。语义层
+（`Core`）与介质层（`RegistryStore`）分离，内存实现与 Redis 实现共用同一套语义。
+
+```cpp
+#include <uvpp/registry.h>
+
+using namespace std::chrono_literals;
+
+// 单进程 / 测试
+auto reg = uvpp::registry::CreateInMemoryRegistry().value();
+
+// 生产：Redis 实现（需 -DUVPP_REDIS=ON）。租期 15s、心跳 5s 是默认值
+auto reg = uvpp::registry::CreateRedisRegistry(redis_client).value();
+
+uvpp::registry::NodeInfo info;
+info.node_id = "sig-1";                       // ≤ 64，禁控制字符与 '='
+info.roles = uvpp::registry::NodeRole::kSignaling | uvpp::registry::NodeRole::kStun;
+info.public_endpoint = uvpp::Endpoint::FromString("203.0.113.7:8443", 0);
+info.internal_endpoint = uvpp::Endpoint::FromString("10.0.0.7:8443", 0);
+info.zone = "z1";
+info.load.max_connections = 5000;
+
+co_await reg->Register(info);                  // → lease_epoch（重复注册 = 换代次）
+co_await reg->Heartbeat("sig-1", epoch, info.load);   // 旧 epoch → UV_EPERM
+co_await reg->ListByRole(uvpp::registry::NodeRole::kSignaling);
+
+// 订阅：回调在释放内部锁之后调用，因此回调里可以安全地 Get()/Unsubscribe()
+auto sub = reg->Subscribe([](const uvpp::registry::RegistryEvent& ev) { /* ... */ });
+```
+
+`LeaseManager` 把"注册 → 周期心跳 → 排空 → 注销"打包成一个可取消的循环：
+
+```cpp
+uvpp::CancelSource cancel(&loop);
+auto lease = uvpp::registry::LeaseManager::Create(reg, info).value();
+UVPP_GO(&loop, lease->Run(cancel.Token()));      // 循环心跳，直到 cancel.Cancel()
+
+// 让 signaling::Discovery 用上注册中心：按角色过滤，且与别的消费者互不干扰
+auto provider = uvpp::registry::RegistryNodeProvider::Create(reg);
+```
+
+| 行为 | 口径 |
+| --- | --- |
+| 注册 | `Register()` 返回本次 `lease_epoch`；同 `node_id` 再注册 epoch 加一，旧 epoch 立刻失效 |
+| 续租 | `Heartbeat()` 必须带当前 epoch；不符 `UV_EPERM`，记录缺失/过期 `UV_ENOENT` |
+| 过期 | 读时判定（`Get/List` 自己过滤）；`RunMaintenance()` 只补 `kExpired` 事件与回收残留 |
+| 注销 | `Deregister()` 成功清 nodes 集合与各角色集合；epoch 不符 `UV_EPERM` |
+| 事件 | `kRegistered/kUpdated/kDraining/kStopping/kDeregistered/kExpired`，带单调 `event_seq` |
+| 编码 | 行式 `k=v`；未知字段整条拒（`DecodeRecord` → `UV_EINVAL`） |
+| 上限 | 订阅满 `UV_ENOSPC`；列表超 `max_list_nodes` 截断并打点 |
+
+Redis 键（默认前缀 `uvpp:registry`）：`reg...` 形态见 `docs/PLAN-PCDN-SERVICES.md` §4.1；
+`PlanPut()/PlanErase()` 是纯函数，可在无 Redis 环境断言 argv 形状，`RedisCommandExecutor`
+端口让 Redis 路径也能用假实现测。
+
 ## 线程模型
 
 libuv 的硬约束：**一个 loop 只能被一个线程驱动；`uv_close`、`uv_timer_start`、`uv_stop` 都不是线程安全的**。uvpp 把这条规则显式化：

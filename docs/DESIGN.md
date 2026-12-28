@@ -5630,3 +5630,27 @@ v5.53.0 把针孔候选补齐了，但"该拿哪个 IPv6 去开针孔"仍然留�
 `pcdn::resource::IndexService`、`pcdn::heat::Aggregator`、`pcdn::resource::Planner`/`deploy::Dispatcher`、
 `signaling::ClusterRouter`、`p2p::stun::Server`）。两条硬约束写在那里：**PG 权威、Redis 投影，
 写路径先 PG 后 Redis，读路径永远校验租约**；**业务拓扑不进库，调度权重与准入策略留在 `apps/uvppd`**。
+
+### S1 落地：`registry::`（v5.63.0）
+
+注册发现是七件套里唯一"每个服务都要用、但谁都不该自己写一遍"的模块，所以它先落地。
+
+- **语义层与介质层分离**。`Core` 只依赖 `RegistryStore` 端口（`Put/Get/Erase/AddMember/
+  RemoveMember/Members/Publish`），内存 `MemoryStore`（带模拟 TTL）与 `RedisStore` 共用同一套
+  语义。这样"注册即租约、epoch 单调、读时过期、锁外分发"这四条只在 `Core` 里写一次，不会出现
+  "内存版对、Redis 版漏清理"的经典漂移。
+- **epoch 是唯一的一致性抓手**。`Register()` 每次加一（包括重复注册、包括旧记录已过期），
+  旧 epoch 的任何写返回 `UV_EPERM`。它替代了"时间戳比较"与"上次写入者"两种更脆的做法：
+  kill -9 后旧进程复活，心跳必然 `UV_EPERM`，不会被误认为活着。
+- **`LeaseManager` 不做自动重注册**。`UV_EPERM` 只计数并继续用当前 epoch 试——真被顶替了，
+  那是"同 node_id 起了第二个进程"，属于部署事故，应该持续报错被人看见。若替它把对方踢掉，
+  就得到两个进程互相踢的活锁，这比注册中心里留一条错误记录危险得多。
+- **编码不用 JSON**。记录是行式 `k=v`，`ValidateNodeInfo` 在入口禁掉控制字符与 `=`/换行——
+  为十来个字段引入 `integrations` 里的 JSON 依赖不划算，而行式的可读性在 `redis-cli HGETALL`
+  里反而更好。未知字段整条拒，避免"新版本写入、旧版本静默丢字段"。
+- **命令形状是纯函数**。`PlanPut()/PlanErase()` 产出 argv（HSET 全量 + EXPIRE（向上取整 + 1 s
+  余量）+ SADD nodes + 每角色 SADD `role:<name>`；注销 DEL + 各 SREM），Redis 层只做
+  argv → `Command` → 解析。于是"命令对不对"不需要真 Redis 就能断言，Redis 路径则通过
+  `RedisCommandExecutor` 端口用假实现跑通（`-DUVPP_REDIS=ON` 的独立构建树）。
+- **`RegistryNodeProvider` 在适配层过滤角色**，并维护本地 id → 注册中心 id 映射：否则两个消费者
+  拿到同一个订阅 id，一个 `Unwatch` 会把另一个的订阅删掉。

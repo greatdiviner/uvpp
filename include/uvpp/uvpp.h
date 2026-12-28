@@ -4,7 +4,7 @@
 
 #pragma once
 
-/// Global umbrella header: includes all ten module umbrellas plus version.h.
+/// Global umbrella header: includes all module umbrellas plus version.h.
 /// Prefer <uvpp/<module>.h> (e.g. <uvpp/core.h>, <uvpp/transport.h>) when only
 /// one module is needed, or a specific <uvpp/<module>/<name>.h> for the
 /// smallest include footprint.
@@ -16,6 +16,9 @@
 #include <uvpp/p2p.h>
 #include <uvpp/signaling.h>
 #include <uvpp/pcdn.h>
+#if defined(UVPP_HAS_REGISTRY) && UVPP_HAS_REGISTRY
+#include <uvpp/registry.h>
+#endif
 #include <uvpp/resilience.h>
 #include <uvpp/observability.h>
 #include <uvpp/rpc.h>
