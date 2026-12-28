@@ -1,3 +1,30 @@
+## 5.23.0 — 2026-12-28
+
+### p2p：UPnP IGD SOAP 客户端与 `nat::PortMapper` 状态机/续期/回退/熔断、主 socket MAP（PLAN-PORT-MAPPING v5.23.0）
+
+- **内部 HTTP 助手**（新增 `src/p2p/nat_http.h` / `src/p2p/nat_http.cc`）：基于 `Tcp`/`TcpStream` 的极简 HTTP/1.1 请求（支持 `Content-Length` 或读到关闭；拒绝 chunked 返回 `UV_ENOTSUP`、超限 body 返回 `UV_EMSGSIZE`；非 2xx 以 `http_reply` 返回）；`nat_gateway.cc` 改为复用，仍不依赖 `web` 分层。
+- **UPnP IGD SOAP 客户端**（扩展 `include/uvpp/p2p/nat_upnp.h` / `src/p2p/nat_upnp.cc`）：
+  - `UpnpSoapActionValue`、`UpnpBuildSoapEnvelope`、`UpnpBuildAddPortMappingArgs`、`UpnpBuildDeletePortMappingArgs`、`UpnpBuildGetSpecificPortMappingArgs`、`UpnpBuildGetGenericPortMappingArgs`（XML 转义）。
+  - `ParseUpnpSoapFault`、`ParseUpnpExternalIpResponse`、`ParseUpnpMappingEntryResponse`（容忍任意 namespace 前缀，取 local name；缺少 `NewInternalPort` 返回 `UV_EPROTO`）。
+  - `UpnpIgd::Create(loop, options)` + `GetExternalIPAddress` / `AddPortMapping` / `DeletePortMapping` / `GetSpecificPortMappingEntry` / `GetGenericPortMappingEntry`；POST 设置 `Content-Type: text/xml; charset="utf-8"` 与 `SOAPACTION: "<service>#<action>"`；`Create` 用 `Url::Parse/Resolve` 校验 controlURL 同主机同端口；响应拒绝 `DOCTYPE`/`ENTITY`；非 200 且无 SOAP fault 返回 `UV_EPROTO`；deadline 超时映射为 `UV_ETIMEDOUT`，父 token 取消仍为 `UV_ECANCELED`。
+  - UPnP 错误码映射 `MapUpnpError`：718/728/729/733 → `UV_EADDRINUSE`；725 → `UV_ENOTSUP`；714 → `UV_ENOENT`；401 → `UV_ENOSYS`；402/726/732 → `UV_EINVAL`；501/未知 → `UV_EIO`。
+- **`nat::PortMapper`**（新增 `include/uvpp/p2p/port_mapper.h` / `src/p2p/port_mapper.cc`）：`port_mapping_request`、`mapping_state`、`mapping_lease`（含 `permanent_lease`）、`port_mapper_stats`、`port_mapper_options`、`port_mapper_backend`；`Create/Map/Renew/Release/InvalidateOnNetworkChange`。
+  - 协议顺序 `preferred > PCP > NAT-PMP > UPnP`，仅使用可用能力；发现走注入 backend 或 `DiscoverGatewaysCached`；UPnP 使用 `UpnpIgd`；NAT-PMP/PCP 通过注入 backend 走主 socket。
+  - 冲突处理：UPnP 718 自动换下一外部端口（49152–65535，`max_port_conflicts` 默认 8）；UPnP 725 同端口降级 `NewLeaseDuration=0` 并标记永久租期（`expires_at_ns=renewal_at_ns=0`）；NAT-PMP/PCP 遇 `UV_EADDRINUSE/UV_ENOSPC/UV_EADDRNOTAVAIL` 同样换端口重试。
+  - 每协议熔断 `{until_ns, error}`：`UV_ENOTSUP/UV_ENOSYS/UV_EACCES` 30 min、`UV_ETIMEDOUT` 30 s、其余 60 s；熔断时跳过该协议并保留其错误码；`InvalidateOnNetworkChange()` 清缓存/熔断/活动租约状态。
+  - 续期：`Renew()` 按原协议/端口/租期重发，失败则熔断旧协议并 `Map()` 重新选择；`renewal_at_ns = granted_at + clamp(granted/2, 30 s, 1800 s)`（极短租期不超过租期本身）。
+  - `Release()`：PCP/NAT-PMP 发 lifetime=0 MAP、UPnP 发 `DeletePortMapping`；删除失败计入 `delete_failures` 并返回错误。
+- **PCP 线格式公开**（`include/uvpp/p2p/nat.h` / `src/p2p/nat.cc`）：公开 `PcpMapReply`、`PcpEncodeMap`、`PcpDecodeMap`、`PcpResultError`；原内部实现更名，`nat::Pcp` 行为不变。
+- **主 socket 接入**（`include/uvpp/p2p/p2p.h` / `src/p2p/p2p.cc`）：
+  - 分发层识别来自网关、version=2、`R=1`、opcode=MAP 的 PCP 应答并计入 `stats.nat` 入 inbox。
+  - `Impl::PcpMapPort` 在主 UDP socket 上完成 PCP MAP（nonce 12 B 随机、请求 60 B、退避重传上限 2 s、校验网关/nonce/客户端 IP/内部端口）；客户端 IPv4 由临时 UDP `Connect(gateway)` 读路由源地址或显式绑定获得。
+  - `Socket::MapPortAuto(request, options, token)`：内部创建 `PortMapper` 并绑定主 socket 上的 NAT-PMP（`MapPort`/`ExternalAddress`）与 PCP 后端，自动填 `internal_port=port()`、`gateway_override=P2pOptions.gateway`、`upnp_internal_client`；请求端口与主端口不一致返回 `UV_EINVAL`。`Socket::ReleasePortMapping(token)` 委托 `PortMapper::Release()`。
+- **构建/umbrella/版本**：`cmake/modules/p2p.cmake` 加入 `nat_http.cc`、`port_mapper.cc`；`CMakeLists.txt` 加入 `test_port_mapper.cc`；`include/uvpp/p2p.h` 暴露 `port_mapper.h`；`include/uvpp/version.h` 升至 `5.23.0`。
+- **测试**：新增 `tests/unit/p2p/test_port_mapper.cc` 6 项全绿：SOAP 编解码与 fault 错误码映射；`UpnpIgd` 5 个 action 与 718/401/畸形/静默超时；回退/熔断跳过/续期/续期失败回退/网络失效清熔断/Release lifetime=0；UPnP 718 换端口、725 永久租期与 Delete；UPnP 501 熔断与超时；`Socket::MapPortAuto` 的 PCP/NAT-PMP 主 socket 源端口一致与删除计数。
+- **文档**：`docs/PLAN-PORT-MAPPING.md`（状态/勾选/§13/§14）、`docs/DESIGN.md`、`docs/API-REFERENCE.md`、`docs/LAYOUT-MAP.md`。
+- **实测（Linux x86_64，版本串 `5.23.0`）**：`port_mapper` 6 tests, 0 failed；`nat`/`nat_gateway` 回归通过；ON 全量（`build-pg`）**1362 tests, 0 failed**；OFF 全量（`build`）**1141 tests, 0 failed**；`check_layers.py` OK（0 new/42 grandfathered）；`check_include_guards.py` 233 headers 全部 `#pragma once`。Windows x86_64 / Linux aarch64 / Android aarch64 / macOS arm64 / iOS arm64 本机不可实跑，**待对应平台 CI/真机验证**。
+- **本版边界**：未做后台定时自动续期与 `on_mapping_lost` 回调（`Renew()` 由调用方按 `renewal_at_ns` 驱动）；未做映射外部端点→P2P 候选注入/端口保持策略/`NatProfileCache` 联动；未实现 PCP IPv6 pinhole、独立 `ANNOUNCE` API、`PEER`/`THIRD_PARTY`/`FILTER` 与结果码结构化字段；主 socket 未实现 PCP `ANNOUNCE` 分发；真实网关矩阵（OpenWrt/miniupnpd、FRITZ!Box、Android/iOS 权限）待后续验证。
+
 ## 5.22.2 — 2026-12-28
 
 ### docs(readme)：对比表换成同窗口三轮中位数（4 KiB 四格）

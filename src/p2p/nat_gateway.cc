@@ -7,17 +7,16 @@
 #include <uvpp/core/clock.h>
 #include <uvpp/core/error.h>
 #include <uvpp/core/go.h>
-#include <uvpp/core/stream.h>
 #include <uvpp/p2p/nat.h>
 #include <uvpp/p2p/nat_upnp.h>
 #include <uvpp/platform/random.h>
 #include <uvpp/platform/url.h>
-#include <uvpp/transport/tcp.h>
 #include <uvpp/transport/udp.h>
+
+#include "nat_http.h"
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cctype>
 #include <cstring>
 
@@ -60,166 +59,6 @@ std::string HostFromEndpoint(const Endpoint& endpoint) {
 Endpoint EndpointFromUrl(const Url& url) {
   const std::string authority = url.host + ":" + std::to_string(url.EffectivePort());
   return Endpoint::FromString(authority.c_str(), 0);
-}
-
-/// Strip CR/LF and surrounding spaces from a header line value.
-std::string TrimHeader(std::string_view text) {
-  std::size_t begin = 0;
-  while (begin < text.size() &&
-         (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\r' || text[begin] == '\n')) {
-    ++begin;
-  }
-  std::size_t end = text.size();
-  while (end > begin &&
-         (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r' ||
-          text[end - 1] == '\n')) {
-    --end;
-  }
-  return std::string(text.substr(begin, end - begin));
-}
-
-Result<std::size_t> ParseContentLength(std::string_view value) {
-  std::size_t out = 0;
-  const auto* first = value.data();
-  const auto* last = value.data() + value.size();
-  const auto parsed = std::from_chars(first, last, out);
-  if (parsed.ec != std::errc() || parsed.ptr != last) {
-    return Error(UV_EPROTO);
-  }
-  return out;
-}
-
-Task<Result<std::string>> HttpGetSmall(Loop* loop, const Url& url, std::size_t max_bytes,
-                                       CancelToken token) {
-  if (url.scheme != "http") {
-    co_return Error(UV_ENOTSUP);
-  }
-  int rc = 0;
-  auto tcp = Tcp::Create(loop, &rc);
-  if (!tcp) {
-    co_return Error(rc);
-  }
-  const Endpoint remote = EndpointFromUrl(url);
-  if (!remote.valid()) {
-    co_return Error(UV_EINVAL);
-  }
-  auto done = std::make_shared<Channel<int>>(1);
-  std::weak_ptr<Channel<int>> weak_done = done;
-  rc = tcp->Connect(remote, [weak_done](int status) {
-    if (auto channel = weak_done.lock()) {
-      (void)channel->TrySend(status);
-    }
-  });
-  if (rc < 0) {
-    co_return Error(rc);
-  }
-  Result<int> status = co_await done->Recv(token);
-  if (!status) {
-    co_return Error(status.error());
-  }
-  if (*status != 0) {
-    co_return Error(*status != 0 ? *status : UV_ECONNREFUSED);
-  }
-  auto stream = TcpStream::Create(tcp);
-  std::string request;
-  request.reserve(256);
-  request += "GET ";
-  request += url.Target();
-  request += " HTTP/1.1\r\nHost: ";
-  request += url.Authority();
-  request += "\r\nConnection: close\r\nUser-Agent: uvpp-nat/1.0\r\n\r\n";
-  auto written = co_await stream->Write(request, token);
-  if (!written) {
-    co_return Error(written.error());
-  }
-  auto header = co_await stream->ReadUntil("\r\n\r\n", 16 * 1024, token);
-  if (!header) {
-    co_return Error(header.error());
-  }
-  const std::size_t line_end = (*header).find('\n');
-  if (line_end == std::string::npos) {
-    co_return Error(UV_EPROTO);
-  }
-  const std::string status_line = TrimHeader(std::string_view(*header).substr(0, line_end));
-  const std::size_t first_space = status_line.find(' ');
-  if (first_space == std::string::npos || status_line.compare(0, 5, "HTTP/") != 0) {
-    co_return Error(UV_EPROTO);
-  }
-  int status_code = 0;
-  {
-    const std::string_view rest = std::string_view(status_line).substr(first_space + 1);
-    if (rest.size() < 3 || std::isdigit(static_cast<unsigned char>(rest[0])) == 0 ||
-        std::isdigit(static_cast<unsigned char>(rest[1])) == 0 ||
-        std::isdigit(static_cast<unsigned char>(rest[2])) == 0) {
-      co_return Error(UV_EPROTO);
-    }
-    status_code = (rest[0] - '0') * 100 + (rest[1] - '0') * 10 + (rest[2] - '0');
-  }
-  if (status_code != 200) {
-    co_return Error(UV_EPROTO);
-  }
-  std::size_t content_length = 0;
-  bool have_length = false;
-  bool chunked = false;
-  std::size_t pos = line_end + 1;
-  while (pos < (*header).size()) {
-    const std::size_t next = (*header).find('\n', pos);
-    if (next == std::string::npos) {
-      break;
-    }
-    const std::string line = TrimHeader(std::string_view(*header).substr(pos, next - pos));
-    pos = next + 1;
-    if (line.empty()) {
-      break;
-    }
-    const std::size_t colon = line.find(':');
-    if (colon == std::string::npos) {
-      continue;
-    }
-    const std::string key = Lower(TrimHeader(std::string_view(line).substr(0, colon)));
-    const std::string value = TrimHeader(std::string_view(line).substr(colon + 1));
-    if (key == "content-length") {
-      auto parsed = ParseContentLength(value);
-      if (!parsed) {
-        co_return Error(parsed.error());
-      }
-      content_length = *parsed;
-      have_length = true;
-    } else if (key == "transfer-encoding" && Lower(value).find("chunked") != std::string::npos) {
-      chunked = true;
-    }
-  }
-  if (chunked) {
-    co_return Error(UV_ENOTSUP);
-  }
-  if (have_length) {
-    if (content_length > max_bytes) {
-      co_return Error(UV_EMSGSIZE);
-    }
-    if (content_length == 0) {
-      co_return std::string();
-    }
-    auto body = co_await stream->ReadExactly(content_length, token);
-    if (!body) {
-      co_return Error(body.error());
-    }
-    co_return std::move(*body);
-  }
-  std::string body;
-  for (;;) {
-    auto chunk = co_await stream->ReadAtMost(8192, token);
-    if (!chunk) {
-      if (chunk.error() == UV_EOF) {
-        break;
-      }
-      co_return Error(chunk.error());
-    }
-    if (body.size() + chunk->size() > max_bytes) {
-      co_return Error(UV_EMSGSIZE);
-    }
-    body.append(*chunk);
-  }
-  co_return body;
 }
 
 Task<gateway_device> ProbeNatPmp(Loop* loop, const Endpoint& gateway, CancelToken token) {
@@ -443,11 +282,12 @@ Task<std::vector<gateway_device>> ProbeUpnp(Loop* loop, const gateway_discovery_
       out.push_back(std::move(device));
       co_return out;
     }
-    auto body = co_await HttpGetSmall(loop, *location, kMaxDescriptionBytes, deadline.Token());
-    if (!body) {
+    auto reply = co_await detail::HttpRequest(loop, *location, "GET", {}, {}, kMaxDescriptionBytes,
+                                              deadline.Token());
+    if (!reply || (*reply).status_code != 200) {
       continue;
     }
-    auto description = ParseUpnpDescription(*body);
+    auto description = ParseUpnpDescription((*reply).body);
     if (!description) {
       continue;
     }

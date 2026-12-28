@@ -157,6 +157,13 @@ struct Socket::Impl {
   Task<Result<Inbox>> NatQuery(std::string_view request, std::uint8_t request_opcode,
                                std::chrono::milliseconds timeout, int attempts,
                                CancelToken token);
+  Task<Result<Endpoint>> LocalIpv4Toward(const Endpoint& destination);
+  Task<Result<nat::Mapping>> PcpMapPort(nat::Protocol transport,
+                                        std::uint16_t suggested_external_port,
+                                        std::uint32_t lifetime_seconds,
+                                        std::chrono::milliseconds timeout, int attempts,
+                                        CancelToken token);
+  std::shared_ptr<nat::PortMapper> port_mapper;
 };
 
 void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
@@ -176,6 +183,15 @@ void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
   // 2. NAT-PMP: version 0, from our gateway. A NAT-PMP request is 2 or 12 bytes and a
   //    reply 8/12/16, all under the KCP minimum, so there is no room for confusion.
   if (gateway_resolved && from == gateway && data.size() >= 8 && bytes[0] == 0) {
+    ++stats.nat;
+    Inbox box{from, std::string(data)};
+    (void)inbox->TrySend(std::move(box));
+    return;
+  }
+  // 2b. PCP: version 2 response (R=1) with MAP opcode, from our gateway.  PCP and
+  //     NAT-PMP share UDP 5351, distinguished by the first byte (2 vs 0).
+  if (gateway_resolved && from == gateway && data.size() >= 24 && bytes[0] == 2 &&
+      (bytes[1] & 0x80) != 0 && (bytes[1] & 0x7F) == 1) {
     ++stats.nat;
     Inbox box{from, std::string(data)};
     (void)inbox->TrySend(std::move(box));
@@ -392,6 +408,134 @@ Task<Result<Inbox>> Socket::Impl::NatQuery(std::string_view request, std::uint8_
   co_return last;
 }
 
+Task<Result<Endpoint>> Socket::Impl::LocalIpv4Toward(const Endpoint& destination) {
+  if (options.bind.valid() && options.bind.family() == AF_INET) {
+    std::string host = options.bind.ToString();
+    const std::size_t colon = host.rfind(':');
+    if (colon != std::string::npos) {
+      host.resize(colon);
+    }
+    if (host != "0.0.0.0") {
+      Endpoint out;
+      if (Endpoint::ParseIpv4(host.c_str(), 0, &out) == 0) {
+        co_return out;
+      }
+    }
+  }
+  Endpoint target = destination;
+  if (!target.valid()) {
+    UVPP_TRY(resolved, ResolveGateway());
+    target = *resolved;
+  }
+  if (!target.valid() || target.family() != AF_INET) {
+    co_return Error(UV_EADDRNOTAVAIL);
+  }
+  int create_error = 0;
+  auto probe = Udp::Create(loop, &create_error);
+  if (!probe) {
+    co_return Error(create_error);
+  }
+  if (const int rc = probe->Connect(target); rc < 0) {
+    co_return Error(rc);
+  }
+  const Endpoint local = probe->Local();
+  if (!local.valid() || local.family() != AF_INET) {
+    co_return Error(UV_EADDRNOTAVAIL);
+  }
+  std::string host = local.ToString();
+  const std::size_t colon = host.rfind(':');
+  if (colon != std::string::npos) {
+    host.resize(colon);
+  }
+  Endpoint out;
+  if (Endpoint::ParseIpv4(host.c_str(), 0, &out) != 0) {
+    co_return Error(UV_EADDRNOTAVAIL);
+  }
+  co_return out;
+}
+
+Task<Result<nat::Mapping>> Socket::Impl::PcpMapPort(nat::Protocol transport,
+                                                     std::uint16_t suggested_external_port,
+                                                     std::uint32_t lifetime_seconds,
+                                                     std::chrono::milliseconds timeout,
+                                                     int attempts, CancelToken token) {
+  if (local.port() == 0) {
+    co_return Error(UV_EINVAL);
+  }
+  UVPP_TRY(gateway_endpoint, ResolveGateway());
+  const Endpoint target = *gateway_endpoint;
+  if (target.family() != AF_INET) {
+    co_return Error(UV_ENOTSUP);
+  }
+  UVPP_TRY(local_v4, co_await LocalIpv4Toward(target));
+  std::string nonce(12, '\0');
+  std::uint64_t first = 0;
+  std::uint64_t second = 0;
+  if (RandomUInt64(&first) != 0 || RandomUInt64(&second) != 0) {
+    co_return Error(UV_EIO);
+  }
+  for (std::size_t i = 0; i < 8; ++i) {
+    nonce[i] = static_cast<char>((first >> (8 * i)) & 0xFF);
+  }
+  for (std::size_t i = 0; i < 4; ++i) {
+    nonce[8 + i] = static_cast<char>((second >> (8 * i)) & 0xFF);
+  }
+  nat::MappingRequest request;
+  request.protocol = transport;
+  request.internal_port = local.port();
+  request.suggested_external_port = suggested_external_port;
+  request.lifetime_seconds = lifetime_seconds;
+  const std::string wire = nat::PcpEncodeMap(request, nonce, *local_v4);
+  if (wire.empty()) {
+    co_return Error(UV_EINVAL);
+  }
+  const std::string_view nonce_view = nonce;
+  Result<nat::PcpMapReply> last = Error(UV_ETIMEDOUT);
+  auto window = timeout;
+  for (int attempt = 0; attempt < attempts; ++attempt) {
+    if (token.cancelled()) {
+      co_return Error(UV_ECANCELED);
+    }
+    if (const int sent = socket->TrySend(target, wire); sent < 0) {
+      co_return Error(sent);
+    }
+    Deadline deadline(loop, window, token);
+    for (;;) {
+      Result<Inbox> datagram = co_await inbox->Recv(deadline.Token());
+      if (!datagram) {
+        last = Error(token.cancelled() ? UV_ECANCELED : UV_ETIMEDOUT);
+        break;
+      }
+      if ((*datagram).from != target) {
+        continue;
+      }
+      auto decoded = nat::PcpDecodeMap(nonce_view, *local_v4, (*datagram).payload);
+      if (!decoded.has_value()) {
+        continue;
+      }
+      const int error = nat::PcpResultError((*decoded).result);
+      if (error != 0) {
+        co_return Error(error);
+      }
+      if ((*decoded).internal_port != local.port()) {
+        continue;
+      }
+      nat::Mapping mapping;
+      mapping.protocol = transport;
+      mapping.external_address = (*decoded).external_address;
+      mapping.internal_port = local.port();
+      mapping.external_port = (*decoded).external_port;
+      mapping.lifetime_seconds = (*decoded).lifetime;
+      co_return mapping;
+    }
+    if (last.error() == UV_ECANCELED) {
+      co_return Error(last.error());
+    }
+    window = std::min<std::chrono::milliseconds>(window * 2, std::chrono::seconds(2));
+  }
+  co_return Error(last.error());
+}
+
 Socket::Socket(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
 Socket::~Socket() {
@@ -590,6 +734,76 @@ Task<Result<nat::Mapping>> Socket::MapPort(nat::Protocol transport, std::uint16_
 
 Task<Result<nat::Mapping>> Socket::UnmapPort(nat::Protocol transport, CancelToken token) {
   co_return co_await MapPort(transport, 0, 0, token);
+}
+
+Task<Result<nat::mapping_lease>> Socket::MapPortAuto(nat::port_mapping_request request,
+                                                     nat::port_mapper_options options,
+                                                     CancelToken token) {
+  if (request.internal_port == 0) {
+    request.internal_port = port();
+  }
+  if (request.internal_port != port()) {
+    co_return Error(UV_EINVAL);
+  }
+  if (options.discovery.gateway_override.valid() == false && impl_->options.gateway.valid()) {
+    options.discovery.gateway_override = impl_->options.gateway;
+  }
+  if (options.upnp_internal_client.empty()) {
+    Endpoint toward;
+    if (options.discovery.gateway_override.valid()) {
+      toward = options.discovery.gateway_override;
+    }
+    if (auto local = co_await impl_->LocalIpv4Toward(toward); local) {
+      options.upnp_internal_client = (*local).ToString();
+      const std::size_t colon = options.upnp_internal_client.rfind(':');
+      if (colon != std::string::npos) {
+        options.upnp_internal_client.resize(colon);
+      }
+    }
+  }
+  std::weak_ptr<Socket> weak = shared_from_this();
+  nat::port_mapper_backend backend;
+  backend.map = [weak](nat::mapping_protocol protocol, const nat::MappingRequest& wire,
+                       CancelToken token) -> Task<Result<nat::Mapping>> {
+    auto self = weak.lock();
+    if (!self) {
+      co_return Error(UV_ECANCELED);
+    }
+    if (protocol == nat::mapping_protocol::kPcp) {
+      co_return co_await self->impl_->PcpMapPort(wire.protocol, wire.suggested_external_port,
+                                                 wire.lifetime_seconds, std::chrono::milliseconds(250),
+                                                 9, token);
+    }
+    if (protocol == nat::mapping_protocol::kNatPmp) {
+      co_return co_await self->MapPort(wire.protocol, wire.suggested_external_port,
+                                       wire.lifetime_seconds, token);
+    }
+    co_return Error(UV_ENOTSUP);
+  };
+  backend.external_address = [weak](nat::mapping_protocol protocol,
+                                    CancelToken token) -> Task<Result<Endpoint>> {
+    auto self = weak.lock();
+    if (!self) {
+      co_return Error(UV_ECANCELED);
+    }
+    if (protocol == nat::mapping_protocol::kNatPmp) {
+      co_return co_await self->ExternalAddress(std::chrono::milliseconds(250), token);
+    }
+    co_return Error(UV_ENOTSUP);
+  };
+  auto mapper_result = nat::PortMapper::Create(impl_->loop, std::move(options), std::move(backend));
+  if (!mapper_result) {
+    co_return Error(mapper_result.error());
+  }
+  impl_->port_mapper = *mapper_result;
+  co_return co_await impl_->port_mapper->Map(std::move(request), token);
+}
+
+Task<Result<void>> Socket::ReleasePortMapping(CancelToken token) {
+  if (!impl_->port_mapper) {
+    co_return Result<void>{};
+  }
+  co_return co_await impl_->port_mapper->Release(token);
 }
 
 Task<Result<stun::Behavior>> Socket::DiscoverNat(const stun::Server& server, CancelToken token) {

@@ -6,9 +6,15 @@
 
 #include <uvpp/core/error.h>
 #include <uvpp/core/loop.h>
+#include <uvpp/core/task.h>
+
+#include "nat_http.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
+#include <optional>
+#include <string>
 
 namespace uvpp::nat {
 namespace {
@@ -368,6 +374,571 @@ Result<Url> ResolveUpnpControlUrl(std::string_view location, std::string_view co
     return Error(UV_EACCES);
   }
   return *resolved;
+}
+
+// --- SOAP codec + IGD client -------------------------------------------------
+
+namespace {
+
+std::string Upper(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (char ch : text) {
+    out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+  }
+  return out;
+}
+
+bool ContainsIgnoreCaseLocal(std::string_view text, std::string_view needle) {
+  return Lower(text).find(Lower(needle)) != std::string::npos;
+}
+
+std::string XmlEscape(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (char ch : text) {
+    switch (ch) {
+      case '&':
+        out += "&amp;";
+        break;
+      case '<':
+        out += "&lt;";
+        break;
+      case '>':
+        out += "&gt;";
+        break;
+      case '"':
+        out += "&quot;";
+        break;
+      case '\'':
+        out += "&apos;";
+        break;
+      default:
+        out.push_back(ch);
+        break;
+    }
+  }
+  return out;
+}
+
+std::string XmlUnescapeText(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < text.size();) {
+    if (text[i] != '&') {
+      out.push_back(text[i++]);
+      continue;
+    }
+    const std::size_t semi = text.find(';', i + 1);
+    if (semi == std::string_view::npos) {
+      out.push_back(text[i++]);
+      continue;
+    }
+    const std::string_view entity = text.substr(i + 1, semi - i - 1);
+    if (entity == "amp") {
+      out.push_back('&');
+    } else if (entity == "lt") {
+      out.push_back('<');
+    } else if (entity == "gt") {
+      out.push_back('>');
+    } else if (entity == "quot") {
+      out.push_back('"');
+    } else if (entity == "apos") {
+      out.push_back('\'');
+    } else {
+      out.append(text.substr(i, semi - i + 1));
+    }
+    i = semi + 1;
+  }
+  return out;
+}
+
+std::string LocalTagName(std::string_view raw) {
+  const std::size_t colon = raw.rfind(':');
+  return std::string(colon == std::string_view::npos ? raw : raw.substr(colon + 1));
+}
+
+/// Extract the first element whose local name is |local_name| (namespace prefix
+/// ignored).  Returns nullopt when absent; an empty string for a self-closing tag.
+std::optional<std::string> ExtractElement(std::string_view xml, std::string_view local_name) {
+  std::size_t pos = 0;
+  while (pos < xml.size()) {
+    const std::size_t lt = xml.find('<', pos);
+    if (lt == std::string_view::npos) {
+      return std::nullopt;
+    }
+    std::size_t p = lt + 1;
+    if (p >= xml.size()) {
+      return std::nullopt;
+    }
+    if (xml[p] == '?') {
+      const std::size_t end = xml.find("?>", p);
+      if (end == std::string_view::npos) {
+        return std::nullopt;
+      }
+      pos = end + 2;
+      continue;
+    }
+    if (xml[p] == '!') {
+      if (xml.compare(p, 3, "!--") == 0) {
+        const std::size_t end = xml.find("-->", p + 3);
+        if (end == std::string_view::npos) {
+          return std::nullopt;
+        }
+        pos = end + 3;
+        continue;
+      }
+      return std::nullopt;
+    }
+    bool closing = false;
+    if (xml[p] == '/') {
+      closing = true;
+      ++p;
+    }
+    const std::size_t name_start = p;
+    while (p < xml.size() &&
+           std::isspace(static_cast<unsigned char>(xml[p])) == 0 && xml[p] != '/' &&
+           xml[p] != '>') {
+      ++p;
+    }
+    if (p == name_start) {
+      return std::nullopt;
+    }
+    const std::string tag = LocalTagName(xml.substr(name_start, p - name_start));
+    const std::size_t gt = xml.find('>', p);
+    if (gt == std::string_view::npos) {
+      return std::nullopt;
+    }
+    if (tag != local_name) {
+      pos = gt + 1;
+      continue;
+    }
+    if (closing) {
+      pos = gt + 1;
+      continue;
+    }
+    if (gt > p && xml[gt - 1] == '/') {
+      return std::string();
+    }
+    std::size_t scan = gt + 1;
+    while (scan < xml.size()) {
+      const std::size_t close = xml.find("</", scan);
+      if (close == std::string_view::npos) {
+        return std::nullopt;
+      }
+      std::size_t cp = close + 2;
+      const std::size_t cs = cp;
+      while (cp < xml.size() &&
+             std::isspace(static_cast<unsigned char>(xml[cp])) == 0 && xml[cp] != '>') {
+        ++cp;
+      }
+      const std::string close_name = LocalTagName(xml.substr(cs, cp - cs));
+      const std::size_t close_gt = xml.find('>', cp);
+      if (close_gt == std::string_view::npos) {
+        return std::nullopt;
+      }
+      if (close_name == local_name) {
+        return XmlUnescapeText(Trim(xml.substr(gt + 1, close - (gt + 1))));
+      }
+      scan = close_gt + 1;
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+template <typename Int>
+bool ParseUnsigned(std::string_view text, Int* out) {
+  if (text.empty()) {
+    return false;
+  }
+  Int value = 0;
+  const auto* first = text.data();
+  const auto* last = text.data() + text.size();
+  const auto parsed = std::from_chars(first, last, value);
+  if (parsed.ec != std::errc() || parsed.ptr != last) {
+    return false;
+  }
+  *out = value;
+  return true;
+}
+
+bool ParseProtocolText(std::string_view text, Protocol* out) {
+  const std::string upper = Upper(text);
+  if (upper == "TCP") {
+    *out = Protocol::kTcp;
+    return true;
+  }
+  if (upper == "UDP") {
+    *out = Protocol::kUdp;
+    return true;
+  }
+  return false;
+}
+
+const char* ProtocolText(Protocol protocol) noexcept {
+  return protocol == Protocol::kTcp ? "TCP" : "UDP";
+}
+
+}  // namespace
+
+const char* UpnpErrorName(std::uint16_t code) noexcept {
+  switch (code) {
+    case 401:
+      return "InvalidAction";
+    case 402:
+      return "InvalidArgs";
+    case 501:
+      return "ActionFailed";
+    case 714:
+      return "NoSuchEntryInArray";
+    case 718:
+      return "ConflictInMappingEntry";
+    case 725:
+      return "OnlyPermanentLeasesSupported";
+    case 726:
+      return "RemoteHostOnlySupportsWildcard";
+    case 728:
+      return "NoPortMapsAvailable";
+    case 729:
+      return "ConflictWithOtherMechanisms";
+    case 732:
+      return "WildCardNotPermittedInSrcIP";
+    case 733:
+      return "ConflictInMappingEntry";
+    default:
+      return "Unknown";
+  }
+}
+
+int MapUpnpError(std::uint16_t code) noexcept {
+  switch (code) {
+    case 0:
+      return 0;
+    case 401:
+      return UV_ENOSYS;
+    case 402:
+    case 726:
+    case 732:
+      return UV_EINVAL;
+    case 714:
+      return UV_ENOENT;
+    case 718:
+    case 728:
+    case 729:
+    case 733:
+      return UV_EADDRINUSE;
+    case 725:
+      return UV_ENOTSUP;
+    case 501:
+    default:
+      return UV_EIO;
+  }
+}
+
+std::string UpnpSoapActionValue(std::string_view service_type, std::string_view action) {
+  std::string out;
+  out.reserve(service_type.size() + 1 + action.size());
+  out += service_type;
+  out += "#";
+  out += action;
+  return out;
+}
+
+std::string UpnpBuildSoapEnvelope(std::string_view service_type, std::string_view action,
+                                  std::string_view args_xml) {
+  std::string out;
+  out.reserve(256 + args_xml.size());
+  out += "<?xml version=\"1.0\"?>\r\n";
+  out += "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+         "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">";
+  out += "<s:Body><u:";
+  out += action;
+  out += " xmlns:u=\"";
+  out += service_type;
+  out += "\">";
+  out += args_xml;
+  out += "</u:";
+  out += action;
+  out += "></s:Body></s:Envelope>";
+  return out;
+}
+
+std::string UpnpBuildAddPortMappingArgs(const upnp_port_mapping_request& request) {
+  std::string out;
+  out += "<NewRemoteHost>";
+  out += XmlEscape(request.remote_host);
+  out += "</NewRemoteHost><NewExternalPort>";
+  out += std::to_string(request.external_port);
+  out += "</NewExternalPort><NewProtocol>";
+  out += ProtocolText(request.protocol);
+  out += "</NewProtocol><NewInternalPort>";
+  out += std::to_string(request.internal_port);
+  out += "</NewInternalPort><NewInternalClient>";
+  out += XmlEscape(request.internal_client);
+  out += "</NewInternalClient><NewEnabled>";
+  out += request.enabled ? "1" : "0";
+  out += "</NewEnabled><NewPortMappingDescription>";
+  out += XmlEscape(request.description);
+  out += "</NewPortMappingDescription><NewLeaseDuration>";
+  out += std::to_string(request.lease_seconds);
+  out += "</NewLeaseDuration>";
+  return out;
+}
+
+std::string UpnpBuildDeletePortMappingArgs(Protocol protocol, std::uint16_t external_port,
+                                           std::string_view remote_host) {
+  std::string out;
+  out += "<NewRemoteHost>";
+  out += XmlEscape(remote_host);
+  out += "</NewRemoteHost><NewExternalPort>";
+  out += std::to_string(external_port);
+  out += "</NewExternalPort><NewProtocol>";
+  out += ProtocolText(protocol);
+  out += "</NewProtocol>";
+  return out;
+}
+
+std::string UpnpBuildGetSpecificPortMappingArgs(Protocol protocol, std::uint16_t external_port,
+                                                std::string_view remote_host) {
+  return UpnpBuildDeletePortMappingArgs(protocol, external_port, remote_host);
+}
+
+std::string UpnpBuildGetGenericPortMappingArgs(std::uint32_t index) {
+  std::string out = "<NewPortMappingIndex>";
+  out += std::to_string(index);
+  out += "</NewPortMappingIndex>";
+  return out;
+}
+
+upnp_soap_fault ParseUpnpSoapFault(std::string_view response_xml) {
+  upnp_soap_fault fault;
+  const auto code_text = ExtractElement(response_xml, "errorCode");
+  if (!code_text.has_value()) {
+    return fault;
+  }
+  std::uint16_t code = 0;
+  if (!ParseUnsigned(*code_text, &code)) {
+    fault.error = UV_EPROTO;
+    return fault;
+  }
+  fault.upnp_code = code;
+  if (auto desc = ExtractElement(response_xml, "errorDescription"); desc.has_value()) {
+    fault.description = *desc;
+  }
+  fault.error = MapUpnpError(code);
+  if (fault.error == 0) {
+    fault.error = UV_EPROTO;
+  }
+  return fault;
+}
+
+Result<Endpoint> ParseUpnpExternalIpResponse(std::string_view response_xml) {
+  const auto text = ExtractElement(response_xml, "NewExternalIPAddress");
+  if (!text.has_value() || text->empty()) {
+    return Error(UV_EPROTO);
+  }
+  Endpoint endpoint;
+  if (Endpoint::ParseIpv4(text->c_str(), 0, &endpoint) == 0) {
+    return endpoint;
+  }
+  if (Endpoint::ParseIpv6(text->c_str(), 0, &endpoint) == 0) {
+    return endpoint;
+  }
+  return Error(UV_EPROTO);
+}
+
+Result<upnp_mapping_entry> ParseUpnpMappingEntryResponse(std::string_view response_xml) {
+  upnp_mapping_entry entry;
+  if (auto remote = ExtractElement(response_xml, "NewRemoteHost"); remote.has_value()) {
+    entry.remote_host = *remote;
+  }
+  std::uint16_t port = 0;
+  if (auto text = ExtractElement(response_xml, "NewProtocol"); text.has_value() && !text->empty()) {
+    if (!ParseProtocolText(*text, &entry.protocol)) {
+      return Error(UV_EPROTO);
+    }
+  }
+  if (auto text = ExtractElement(response_xml, "NewExternalPort"); text.has_value() && !text->empty()) {
+    if (!ParseUnsigned(*text, &port)) {
+      return Error(UV_EPROTO);
+    }
+    entry.external_port = port;
+  }
+  bool have_internal = false;
+  if (auto text = ExtractElement(response_xml, "NewInternalPort"); text.has_value() && !text->empty()) {
+    if (!ParseUnsigned(*text, &port)) {
+      return Error(UV_EPROTO);
+    }
+    entry.internal_port = port;
+    have_internal = true;
+  }
+  if (!have_internal) {
+    return Error(UV_EPROTO);
+  }
+  if (auto text = ExtractElement(response_xml, "NewInternalClient"); text.has_value()) {
+    entry.internal_client = *text;
+  }
+  if (auto text = ExtractElement(response_xml, "NewEnabled"); text.has_value() && !text->empty()) {
+    entry.enabled = *text == "1" || Lower(*text) == "true";
+  }
+  if (auto text = ExtractElement(response_xml, "NewPortMappingDescription"); text.has_value()) {
+    entry.description = *text;
+  }
+  if (auto text = ExtractElement(response_xml, "NewLeaseDuration"); text.has_value() && !text->empty()) {
+    std::uint32_t lease = 0;
+    if (!ParseUnsigned(*text, &lease)) {
+      return Error(UV_EPROTO);
+    }
+    entry.lease_seconds = lease;
+  }
+  return entry;
+}
+
+UpnpIgd::UpnpIgd(Loop* loop, upnp_igd_options options, Url url)
+    : loop_(loop), options_(std::move(options)), url_(std::move(url)) {}
+
+UpnpIgd::~UpnpIgd() = default;
+
+Result<std::shared_ptr<UpnpIgd>> UpnpIgd::Create(Loop* loop, upnp_igd_options options) {
+  if (loop == nullptr || !options.control_endpoint.valid() || options.control_url.empty() ||
+      options.service_type.empty()) {
+    return Error(UV_EINVAL);
+  }
+  if (options.timeout_ms <= 0) {
+    options.timeout_ms = 2000;
+  }
+  const std::string base_text =
+      "http://" + options.control_endpoint.ToString() + "/";
+  auto base = Url::Parse(base_text);
+  if (!base) {
+    return Error(base.error());
+  }
+  auto resolved = (*base).Resolve(options.control_url);
+  if (!resolved) {
+    return Error(resolved.error());
+  }
+  if ((*resolved).scheme != "http" || Lower((*resolved).host) != Lower((*base).host) ||
+      (*resolved).EffectivePort() != (*base).EffectivePort()) {
+    return Error(UV_EACCES);
+  }
+  return std::shared_ptr<UpnpIgd>(new UpnpIgd(loop, std::move(options), *resolved));
+}
+
+Task<Result<std::string>> UpnpIgd::PostSoap(std::string_view action, std::string_view args_xml,
+                                            CancelToken token) {
+  if (token.cancelled()) {
+    co_return Error(UV_ECANCELED);
+  }
+  const std::string envelope =
+      UpnpBuildSoapEnvelope(options_.service_type, action, args_xml);
+  std::string headers;
+  headers.reserve(160 + options_.service_type.size());
+  headers += "Content-Type: text/xml; charset=\"utf-8\"\r\nSOAPACTION: \"";
+  headers += UpnpSoapActionValue(options_.service_type, action);
+  headers += "\"\r\n";
+  Deadline deadline(loop_, std::chrono::milliseconds(options_.timeout_ms), token);
+  auto reply = co_await detail::HttpRequest(loop_, url_, "POST", headers, envelope,
+                                            options_.max_response_bytes, deadline.Token());
+  if (!reply) {
+    int error = reply.error();
+    if (error == UV_ECANCELED) {
+      error = token.cancelled() ? UV_ECANCELED
+                               : (deadline.expired() ? UV_ETIMEDOUT : UV_ECANCELED);
+    }
+    co_return Error(error);
+  }
+  if (ContainsIgnoreCaseLocal((*reply).body, "<!doctype") ||
+      ContainsIgnoreCaseLocal((*reply).body, "<!entity")) {
+    co_return Error(UV_EPROTO);
+  }
+  const upnp_soap_fault fault = ParseUpnpSoapFault((*reply).body);
+  if (fault.error != 0) {
+    co_return Error(fault.error);
+  }
+  if ((*reply).status_code != 200) {
+    co_return Error(UV_EPROTO);
+  }
+  co_return (*reply).body;
+}
+
+Task<Result<Endpoint>> UpnpIgd::GetExternalIPAddress(CancelToken token) {
+  co_return co_await GetExternalIPAddressInternal(token);
+}
+
+Task<Result<void>> UpnpIgd::AddPortMapping(const upnp_port_mapping_request& request,
+                                           CancelToken token) {
+  co_return co_await AddPortMappingInternal(request, token);
+}
+
+Task<Result<void>> UpnpIgd::DeletePortMapping(Protocol protocol, std::uint16_t external_port,
+                                              std::string remote_host, CancelToken token) {
+  if (external_port == 0) {
+    co_return Error(UV_EINVAL);
+  }
+  auto body = co_await PostSoap("DeletePortMapping",
+                                UpnpBuildDeletePortMappingArgs(protocol, external_port,
+                                                               remote_host),
+                                token);
+  if (!body) {
+    co_return Error(body.error());
+  }
+  co_return Result<void>{};
+}
+
+Task<Result<upnp_mapping_entry>> UpnpIgd::GetSpecificPortMappingEntry(
+    Protocol protocol, std::uint16_t external_port, std::string remote_host, CancelToken token) {
+  if (external_port == 0) {
+    co_return Error(UV_EINVAL);
+  }
+  auto body = co_await PostSoap("GetSpecificPortMappingEntry",
+                                UpnpBuildGetSpecificPortMappingArgs(protocol, external_port,
+                                                                     remote_host),
+                                token);
+  if (!body) {
+    co_return Error(body.error());
+  }
+  auto entry = ParseUpnpMappingEntryResponse(*body);
+  if (!entry) {
+    co_return Error(entry.error());
+  }
+  // GetSpecificPortMappingEntry's response does not echo the request keys.
+  (*entry).protocol = protocol;
+  (*entry).external_port = external_port;
+  if ((*entry).remote_host.empty()) {
+    (*entry).remote_host = remote_host;
+  }
+  co_return *entry;
+}
+
+Task<Result<upnp_mapping_entry>> UpnpIgd::GetGenericPortMappingEntry(std::uint32_t index,
+                                                                    CancelToken token) {
+  auto body = co_await PostSoap("GetGenericPortMappingEntry",
+                                UpnpBuildGetGenericPortMappingArgs(index), token);
+  if (!body) {
+    co_return Error(body.error());
+  }
+  co_return ParseUpnpMappingEntryResponse(*body);
+}
+
+Task<Result<Endpoint>> UpnpIgd::GetExternalIPAddressInternal(CancelToken token) {
+  auto body = co_await PostSoap("GetExternalIPAddress", {}, token);
+  if (!body) {
+    co_return Error(body.error());
+  }
+  co_return ParseUpnpExternalIpResponse(*body);
+}
+
+Task<Result<void>> UpnpIgd::AddPortMappingInternal(const upnp_port_mapping_request& request,
+                                                   CancelToken token) {
+  if (request.external_port == 0 || request.internal_port == 0) {
+    co_return Error(UV_EINVAL);
+  }
+  auto body = co_await PostSoap("AddPortMapping", UpnpBuildAddPortMappingArgs(request), token);
+  if (!body) {
+    co_return Error(body.error());
+  }
+  co_return Result<void>{};
 }
 
 }  // namespace uvpp::nat

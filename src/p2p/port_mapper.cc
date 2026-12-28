@@ -1,0 +1,535 @@
+// uvpp - unified port-mapping manager.
+//
+// SPDX-License-Identifier: MIT
+
+#include <uvpp/p2p/port_mapper.h>
+
+#include <uvpp/core/clock.h>
+#include <uvpp/core/error.h>
+#include <uvpp/core/go.h>
+#include <uvpp/core/loop.h>
+#include <uvpp/p2p/nat_upnp.h>
+
+#include <algorithm>
+#include <chrono>
+
+namespace uvpp::nat {
+namespace {
+
+constexpr std::uint32_t kMaxRenewSeconds = 1800;
+constexpr std::uint32_t kMinRenewSeconds = 30;
+
+std::uint64_t SecToNs(std::uint64_t seconds) { return seconds * 1000000000ULL; }
+
+std::uint64_t RenewalAt(std::uint64_t now_ns, std::uint32_t granted_seconds) {
+  if (granted_seconds == 0) {
+    return 0;  // permanent lease: no renewal needed
+  }
+  std::uint64_t half = granted_seconds / 2;
+  std::uint64_t delay = std::min<std::uint64_t>(half, kMaxRenewSeconds);
+  if (delay < kMinRenewSeconds) {
+    delay = std::min<std::uint64_t>(kMinRenewSeconds, std::max<std::uint64_t>(half, 1));
+  }
+  return now_ns + SecToNs(delay);
+}
+
+Endpoint ExternalEndpoint(const Endpoint& address, std::uint16_t port) {
+  if (!address.valid()) {
+    return {};
+  }
+  std::string host = address.ToString();
+  const std::size_t colon = host.rfind(':');
+  if (colon != std::string::npos) {
+    host.resize(colon);
+  }
+  if (host.find(':') != std::string::npos && (host.empty() || host.front() != '[')) {
+    host = "[" + host + "]";
+  }
+  return Endpoint::FromString((host + ":" + std::to_string(port)).c_str(), 0);
+}
+
+}  // namespace
+
+PortMapper::PortMapper(Loop* loop, port_mapper_options options, port_mapper_backend backend)
+    : loop_(loop),
+      options_(std::move(options)),
+      backend_(std::move(backend)),
+      discovery_cache_() {}
+
+PortMapper::~PortMapper() = default;
+
+Result<std::shared_ptr<PortMapper>> PortMapper::Create(Loop* loop, port_mapper_options options,
+                                                       port_mapper_backend backend) {
+  if (loop == nullptr) {
+    return Error(UV_EINVAL);
+  }
+  if (options.external_port_min == 0) {
+    options.external_port_min = 49152;
+  }
+  if (options.external_port_max < options.external_port_min) {
+    options.external_port_max = options.external_port_min;
+  }
+  if (options.max_port_conflicts < 0) {
+    options.max_port_conflicts = 0;
+  }
+  if (options.upnp_timeout_ms <= 0) {
+    options.upnp_timeout_ms = 2000;
+  }
+  return std::shared_ptr<PortMapper>(new PortMapper(loop, std::move(options), std::move(backend)));
+}
+
+bool PortMapper::Enabled(mapping_protocol protocol) const noexcept {
+  switch (protocol) {
+    case mapping_protocol::kPcp:
+      return options_.enable_pcp;
+    case mapping_protocol::kNatPmp:
+      return options_.enable_natpmp;
+    case mapping_protocol::kUpnpIgd:
+      return options_.enable_upnp;
+    default:
+      return false;
+  }
+}
+
+bool PortMapper::CircuitOpen(mapping_protocol protocol, std::uint64_t now_ns) const noexcept {
+  const auto it = circuit_.find(protocol);
+  return it != circuit_.end() && now_ns < it->second.until_ns;
+}
+
+void PortMapper::OpenCircuit(mapping_protocol protocol, int error, std::uint64_t now_ns) noexcept {
+  std::uint64_t ttl = options_.circuit_other_ns;
+  if (error == UV_ENOTSUP || error == UV_ENOSYS || error == UV_EACCES) {
+    ttl = options_.circuit_unsupported_ns;
+  } else if (error == UV_ETIMEDOUT) {
+    ttl = options_.circuit_timeout_ns;
+  }
+  circuit_[protocol] = CircuitEntry{now_ns + ttl, error};
+  ++stats_.circuit_opens;
+}
+
+std::vector<mapping_protocol> PortMapper::ProtocolOrder(
+    const port_mapping_request& request) const {
+  std::vector<mapping_protocol> order;
+  if (request.preferred != mapping_protocol::kUnknown && Enabled(request.preferred)) {
+    order.push_back(request.preferred);
+  }
+  for (mapping_protocol candidate :
+       {mapping_protocol::kPcp, mapping_protocol::kNatPmp, mapping_protocol::kUpnpIgd}) {
+    if (!Enabled(candidate)) {
+      continue;
+    }
+    if (std::find(order.begin(), order.end(), candidate) == order.end()) {
+      order.push_back(candidate);
+    }
+  }
+  return order;
+}
+
+const gateway_device* PortMapper::FindDevice(const std::vector<gateway_device>& devices,
+                                             mapping_protocol protocol) const noexcept {
+  for (const auto& device : devices) {
+    if (!device.usable || device.protocol != protocol) {
+      continue;
+    }
+    if (protocol == mapping_protocol::kUpnpIgd &&
+        (!device.control_endpoint.valid() || device.control_url.empty())) {
+      continue;
+    }
+    return &device;
+  }
+  return nullptr;
+}
+
+Task<Result<std::vector<gateway_device>>> PortMapper::Discover(CancelToken token) {
+  ++stats_.discoveries;
+  if (backend_.discover) {
+    co_return co_await backend_.discover(options_.discovery, token);
+  }
+  co_return co_await DiscoverGatewaysCached(loop_, options_.discovery, discovery_cache_, token);
+}
+
+Task<Result<Mapping>> PortMapper::MapWire(mapping_protocol protocol,
+                                          const MappingRequest& request, CancelToken token) {
+  if (!backend_.map) {
+    co_return Error(UV_ENOTSUP);
+  }
+  auto mapped = co_await backend_.map(protocol, request, token);
+  if (!mapped) {
+    co_return Error(mapped.error());
+  }
+  Mapping mapping = *mapped;
+  mapping.protocol = request.protocol;
+  if (mapping.internal_port == 0) {
+    mapping.internal_port = request.internal_port;
+  }
+  if (mapping.active() && !mapping.external_address.valid() &&
+      backend_.external_address && protocol == mapping_protocol::kNatPmp) {
+    auto address = co_await backend_.external_address(protocol, token);
+    if (address) {
+      mapping.external_address = *address;
+    } else if (address.error() == UV_ECANCELED) {
+      co_return Error(UV_ECANCELED);
+    }
+  }
+  co_return mapping;
+}
+
+Task<Result<Mapping>> PortMapper::MapUpnp(const gateway_device& device,
+                                          const port_mapping_request& request,
+                                          CancelToken token) {
+  const std::string& client = options_.upnp_internal_client;
+  if (client.empty()) {
+    co_return Error(UV_EINVAL);
+  }
+  upnp_igd_options igd_options;
+  igd_options.control_endpoint = device.control_endpoint;
+  igd_options.control_url = device.control_url.empty() ? "/" : device.control_url;
+  igd_options.service_type =
+      device.service_type.empty()
+          ? "urn:schemas-upnp-org:service:WANIPConnection:2"
+          : device.service_type;
+  igd_options.timeout_ms = options_.upnp_timeout_ms;
+  auto igd_result = UpnpIgd::Create(loop_, igd_options);
+  if (!igd_result) {
+    co_return Error(igd_result.error());
+  }
+  std::shared_ptr<UpnpIgd> igd = *igd_result;
+
+  upnp_port_mapping_request upnp;
+  upnp.protocol = request.protocol;
+  upnp.internal_port = request.internal_port;
+  upnp.internal_client = client;
+  upnp.description = request.description.empty() ? "uvpp" : request.description;
+  upnp.lease_seconds = request.lifetime_seconds;
+  upnp.enabled = true;
+
+  std::uint16_t external_port = request.suggested_external_port;
+  if (external_port == 0) {
+    external_port = request.internal_port;
+  }
+  if (external_port < options_.external_port_min || external_port > options_.external_port_max) {
+    external_port = options_.external_port_min;
+  }
+  bool permanent = false;
+  bool permanent_tried = false;
+  int conflicts = 0;
+  int last_error = UV_EIO;
+  for (;;) {
+    if (token.cancelled()) {
+      co_return Error(UV_ECANCELED);
+    }
+    if (external_port == 0) {
+      co_return Error(UV_ENOSPC);
+    }
+    upnp.external_port = external_port;
+    auto added = co_await igd->AddPortMapping(upnp, token);
+    if (added) {
+      Mapping mapping;
+      mapping.protocol = request.protocol;
+      mapping.internal_port = request.internal_port;
+      mapping.external_port = external_port;
+      mapping.lifetime_seconds = permanent ? 0 : upnp.lease_seconds;
+      auto external = co_await igd->GetExternalIPAddress(token);
+      if (external) {
+        mapping.external_address = *external;
+      } else if (external.error() == UV_ECANCELED) {
+        co_return Error(UV_ECANCELED);
+      }
+      co_return mapping;
+    }
+    last_error = added.error();
+    if (last_error == UV_ENOTSUP && !permanent_tried && options_.allow_permanent_lease &&
+        upnp.lease_seconds != 0) {
+      // 725 OnlyPermanentLeasesSupported: retry same port with lease 0.
+      permanent_tried = true;
+      permanent = true;
+      upnp.lease_seconds = 0;
+      continue;
+    }
+    if (last_error == UV_EADDRINUSE && conflicts < options_.max_port_conflicts) {
+      ++conflicts;
+      ++stats_.conflict_retries;
+      if (external_port >= options_.external_port_max || external_port == 65535) {
+        co_return Error(UV_ENOSPC);
+      }
+      ++external_port;
+      continue;
+    }
+    co_return Error(last_error);
+  }
+}
+
+Task<Result<Mapping>> PortMapper::MapWithProtocol(mapping_protocol protocol,
+                                                  const gateway_device& device,
+                                                  const port_mapping_request& request,
+                                                  CancelToken token) {
+  if (protocol == mapping_protocol::kUpnpIgd) {
+    co_return co_await MapUpnp(device, request, token);
+  }
+  MappingRequest wire;
+  wire.protocol = request.protocol;
+  wire.internal_port = request.internal_port;
+  wire.suggested_external_port = request.suggested_external_port;
+  wire.lifetime_seconds = request.lifetime_seconds;
+  wire.description = request.description.empty() ? "uvpp" : request.description;
+
+  // NAT-PMP/PCP conflict retry: try subsequent external ports on port-unavailable codes.
+  int conflicts = 0;
+  for (;;) {
+    auto mapped = co_await MapWire(protocol, wire, token);
+    if (mapped) {
+      co_return *mapped;
+    }
+    const int error = mapped.error();
+    if ((error == UV_EADDRINUSE || error == UV_ENOSPC || error == UV_EADDRNOTAVAIL) &&
+        conflicts < options_.max_port_conflicts) {
+      ++conflicts;
+      ++stats_.conflict_retries;
+      std::uint16_t candidate = wire.suggested_external_port;
+      if (candidate == 0) {
+        candidate = request.internal_port != 0 ? request.internal_port : options_.external_port_min;
+      }
+      if (candidate < options_.external_port_min || candidate > options_.external_port_max) {
+        candidate = options_.external_port_min;
+      }
+      if (candidate >= options_.external_port_max || candidate == 65535) {
+        co_return Error(error);
+      }
+      wire.suggested_external_port = static_cast<std::uint16_t>(candidate + 1);
+      continue;
+    }
+    co_return Error(error);
+  }
+}
+
+Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, CancelToken token) {
+  if (token.cancelled()) {
+    co_return Error(UV_ECANCELED);
+  }
+  if (request.lifetime_seconds == 0) {
+    request.lifetime_seconds = 7200;
+  }
+  if (request.internal_port == 0) {
+    co_return Error(UV_EINVAL);
+  }
+  state_ = mapping_state::kDiscovering;
+  auto discovered = co_await Discover(token);
+  if (!discovered) {
+    state_ = mapping_state::kFailed;
+    lease_.state = mapping_state::kFailed;
+    lease_.last_error = discovered.error();
+    stats_.last_error = discovered.error();
+    co_return Error(discovered.error());
+  }
+  devices_ = std::move(*discovered);
+  if (backend_.discover) {
+    // Injected discovery still goes through the cache's generation/TTL semantics
+    // only for real discovery; remember the list for this call.
+  }
+  std::vector<mapping_protocol> order = ProtocolOrder(request);
+  int last_error = UV_ENOTSUP;
+  const std::uint64_t now0 = clock::uptime_ns().value_or(0);
+  for (mapping_protocol protocol : order) {
+    if (CircuitOpen(protocol, now0)) {
+      const auto it = circuit_.find(protocol);
+      last_error = it != circuit_.end() ? it->second.error : UV_ENOTSUP;
+      continue;
+    }
+    const gateway_device* device = FindDevice(devices_, protocol);
+    if (device == nullptr) {
+      continue;  // protocol not discovered; keep the last meaningful error
+    }
+    state_ = mapping_state::kMapping;
+    ++stats_.attempts;
+    auto mapped = co_await MapWithProtocol(protocol, *device, request, token);
+    if (!mapped) {
+      last_error = mapped.error();
+      stats_.last_error = last_error;
+      if (last_error != UV_ECANCELED) {
+        ++stats_.map_failures;
+        OpenCircuit(protocol, last_error, clock::uptime_ns().value_or(0));
+      }
+      if (last_error == UV_ECANCELED) {
+        state_ = mapping_state::kFailed;
+        lease_.state = mapping_state::kFailed;
+        lease_.last_error = last_error;
+        co_return Error(last_error);
+      }
+      continue;
+    }
+    const std::uint64_t granted_ns = clock::uptime_ns().value_or(0);
+    mapping_lease lease;
+    lease.protocol = protocol;
+    lease.state = mapping_state::kActive;
+    lease.mapping = *mapped;
+    lease.requested_lifetime_seconds = request.lifetime_seconds;
+    lease.permanent_lease = (*mapped).lifetime_seconds == 0;
+    lease.granted_at_ns = granted_ns;
+    if (lease.permanent_lease) {
+      lease.expires_at_ns = 0;
+      lease.renewal_at_ns = 0;
+    } else {
+      lease.expires_at_ns = granted_ns + SecToNs((*mapped).lifetime_seconds);
+      lease.renewal_at_ns = RenewalAt(granted_ns, (*mapped).lifetime_seconds);
+    }
+    lease.attempt_count = static_cast<std::uint32_t>(stats_.attempts);
+    if ((*mapped).external_address.valid() && (*mapped).external_port != 0) {
+      lease.external_endpoint = ExternalEndpoint((*mapped).external_address, (*mapped).external_port);
+    } else if ((*mapped).external_address.valid()) {
+      lease.external_endpoint = (*mapped).external_address;
+    }
+    lease_ = lease;
+    active_request_ = request;
+    if ((*mapped).external_port != 0) {
+      active_request_.suggested_external_port = (*mapped).external_port;
+    }
+    active_device_ = *device;
+    state_ = mapping_state::kActive;
+    ++stats_.map_success;
+    stats_.last_error = 0;
+    if (!backend_.discover) {
+      discovery_cache_.RecordSuccess(protocol);
+    }
+    co_return lease_;
+  }
+  state_ = mapping_state::kFailed;
+  lease_.state = mapping_state::kFailed;
+  lease_.last_error = last_error;
+  stats_.last_error = last_error;
+  co_return Error(last_error);
+}
+
+Task<Result<mapping_lease>> PortMapper::Renew(CancelToken token) {
+  if (lease_.state != mapping_state::kActive || lease_.protocol == mapping_protocol::kUnknown) {
+    co_return Error(UV_EINVAL);
+  }
+  if (lease_.permanent_lease) {
+    co_return lease_;
+  }
+  if (token.cancelled()) {
+    co_return Error(UV_ECANCELED);
+  }
+  ++stats_.renewals;
+  state_ = mapping_state::kRenewing;
+  lease_.state = mapping_state::kRenewing;
+  port_mapping_request request = active_request_;
+  request.lifetime_seconds =
+      lease_.requested_lifetime_seconds != 0 ? lease_.requested_lifetime_seconds : request.lifetime_seconds;
+  request.suggested_external_port = lease_.mapping.external_port;
+  auto renewed = co_await MapWithProtocol(lease_.protocol, active_device_, request, token);
+  if (renewed) {
+    const std::uint64_t now_ns = clock::uptime_ns().value_or(0);
+    lease_.mapping = *renewed;
+    lease_.requested_lifetime_seconds = request.lifetime_seconds;
+    lease_.permanent_lease = (*renewed).lifetime_seconds == 0;
+    lease_.granted_at_ns = now_ns;
+    if (lease_.permanent_lease) {
+      lease_.expires_at_ns = 0;
+      lease_.renewal_at_ns = 0;
+    } else {
+      lease_.expires_at_ns = now_ns + SecToNs((*renewed).lifetime_seconds);
+      lease_.renewal_at_ns = RenewalAt(now_ns, (*renewed).lifetime_seconds);
+    }
+    if ((*renewed).external_address.valid() && (*renewed).external_port != 0) {
+      lease_.external_endpoint = ExternalEndpoint((*renewed).external_address, (*renewed).external_port);
+    } else if ((*renewed).external_address.valid()) {
+      lease_.external_endpoint = (*renewed).external_address;
+    }
+    lease_.state = mapping_state::kActive;
+    lease_.last_error = 0;
+    lease_.attempt_count += 1;
+    state_ = mapping_state::kActive;
+    ++stats_.renew_success;
+    stats_.last_error = 0;
+    if (!backend_.discover) {
+      discovery_cache_.RecordSuccess(lease_.protocol);
+    }
+    co_return lease_;
+  }
+  const int error = renewed.error();
+  ++stats_.renew_failures;
+  stats_.last_error = error;
+  lease_.last_error = error;
+  if (error == UV_ECANCELED) {
+    lease_.state = mapping_state::kFailed;
+    state_ = mapping_state::kFailed;
+    co_return Error(error);
+  }
+  const mapping_protocol failed = lease_.protocol;
+  OpenCircuit(failed, error, clock::uptime_ns().value_or(0));
+  ++stats_.fallbacks;
+  // Fallback: re-run Map with the original request (preferred reset so other
+  // protocols still on the wire can be chosen if this one is now broken).
+  port_mapping_request retry = active_request_;
+  retry.preferred = mapping_protocol::kUnknown;
+  co_return co_await Map(std::move(retry), token);
+}
+
+Task<Result<void>> PortMapper::Release(CancelToken token) {
+  if (lease_.state == mapping_state::kIdle || lease_.state == mapping_state::kClosed) {
+    co_return Result<void>{};
+  }
+  if (token.cancelled()) {
+    co_return Error(UV_ECANCELED);
+  }
+  auto result = co_await ReleaseCurrent(token);
+  lease_.state = mapping_state::kClosed;
+  state_ = mapping_state::kClosed;
+  if (!result) {
+    lease_.last_error = result.error();
+    ++stats_.delete_failures;
+    stats_.last_error = result.error();
+    co_return Error(result.error());
+  }
+  ++stats_.deletes;
+  co_return Result<void>{};
+}
+
+Task<Result<void>> PortMapper::ReleaseCurrent(CancelToken token) {
+  const mapping_protocol protocol = lease_.protocol;
+  const uint16_t external_port = lease_.mapping.external_port;
+  if (protocol == mapping_protocol::kUpnpIgd) {
+    upnp_igd_options igd_options;
+    igd_options.control_endpoint = active_device_.control_endpoint;
+    igd_options.control_url = active_device_.control_url.empty() ? "/" : active_device_.control_url;
+    igd_options.service_type =
+        active_device_.service_type.empty()
+            ? "urn:schemas-upnp-org:service:WANIPConnection:2"
+            : active_device_.service_type;
+    igd_options.timeout_ms = options_.upnp_timeout_ms;
+    auto igd = UpnpIgd::Create(loop_, igd_options);
+    if (!igd) {
+      co_return Error(igd.error());
+    }
+    co_return co_await (*igd)->DeletePortMapping(active_request_.protocol, external_port, {}, token);
+  }
+  MappingRequest wire;
+  wire.protocol = active_request_.protocol;
+  wire.internal_port = active_request_.internal_port;
+  wire.suggested_external_port = external_port;
+  wire.lifetime_seconds = 0;
+  wire.description = active_request_.description;
+  if (!backend_.map) {
+    co_return Error(UV_ENOTSUP);
+  }
+  auto deleted = co_await backend_.map(protocol, wire, token);
+  if (!deleted) {
+    co_return Error(deleted.error());
+  }
+  co_return Result<void>{};
+}
+
+void PortMapper::InvalidateOnNetworkChange(std::uint64_t now_ns) {
+  if (now_ns == 0) {
+    now_ns = clock::uptime_ns().value_or(0);
+  }
+  discovery_cache_.InvalidateOnNetworkChange(now_ns);
+  circuit_.clear();
+  devices_.clear();
+  if (lease_.state == mapping_state::kActive || lease_.state == mapping_state::kRenewing) {
+    lease_.state = mapping_state::kIdle;
+  }
+  state_ = mapping_state::kIdle;
+}
+
+}  // namespace uvpp::nat

@@ -295,8 +295,8 @@ std::string PcpClientAddress(const Endpoint& local) {
   return out;
 }
 
-std::string PcpEncodeMap(const nat::MappingRequest& request, std::string_view nonce,
-                         const Endpoint& local) {
+std::string PcpEncodeMapWire(const nat::MappingRequest& request, std::string_view nonce,
+                             const Endpoint& local) {
   std::string out;
   out.push_back(static_cast<char>(kPcpVersion));
   out.push_back(static_cast<char>(kPcpOpcodeMap));  // R = 0
@@ -314,7 +314,7 @@ std::string PcpEncodeMap(const nat::MappingRequest& request, std::string_view no
   return out;
 }
 
-struct PcpReply {
+struct PcpReplyInternal {
   std::uint8_t result = 0;
   std::uint32_t lifetime = 0;
   std::uint16_t internal_port = 0;
@@ -326,8 +326,8 @@ struct PcpReply {
 /// (wrong version or opcode, a nonce we did not send, or a client-address echo of
 /// somebody else's address); a populated reply with a non-zero `result` is a *valid*
 /// answer saying "no".
-std::optional<PcpReply> PcpDecodeMap(std::string_view nonce, const Endpoint& local,
-                                     std::string_view payload) {
+std::optional<PcpReplyInternal> PcpDecodeMapWire(std::string_view nonce, const Endpoint& local,
+                                                  std::string_view payload) {
   if (payload.size() < kPcpMapSize) {
     return std::nullopt;
   }
@@ -348,7 +348,7 @@ std::optional<PcpReply> PcpDecodeMap(std::string_view nonce, const Endpoint& loc
     return std::nullopt;
   }
 
-  PcpReply reply;
+  PcpReplyInternal reply;
   reply.result = static_cast<std::uint8_t>(payload[3]);
   reply.lifetime = GetU32(payload, 4);
   reply.internal_port = GetU16(payload, 40);
@@ -385,19 +385,19 @@ Task<Result<nat::Mapping>> PcpMap(Session& session, const nat::MappingRequest& r
 
   const Endpoint gateway = session.gateway;
   const Endpoint local = session.local;
-  const std::string wire = PcpEncodeMap(request, nonce, local);
+  const std::string wire = PcpEncodeMapWire(request, nonce, local);
   // Captures are trivially copyable (the nonce as a view), and the lambda is a named
   // local: a temporary argument whose type owns memory is not safe to hand to a
   // coroutine under GCC 11 (DESIGN.md §17.27).
   const std::string_view nonce_view(nonce);
   auto accept = [gateway, local, nonce_view](const Endpoint& from, std::string_view payload) {
-    return from == gateway && PcpDecodeMap(nonce_view, local, payload).has_value();
+    return from == gateway && PcpDecodeMapWire(nonce_view, local, payload).has_value();
   };
 
   Result<std::string> answer = co_await session.RoundTrip(wire, token, accept);
   UVPP_TRY(reply, std::move(answer));
 
-  const std::optional<PcpReply> decoded = PcpDecodeMap(nonce, local, *reply);
+  const std::optional<PcpReplyInternal> decoded = PcpDecodeMapWire(nonce, local, *reply);
   if (!decoded.has_value()) {
     co_return Error(UV_EPROTO);
   }
@@ -915,6 +915,34 @@ Task<Result<Mapping>> Pcp::Unmap(Protocol protocol, std::uint16_t internal_port,
   request.suggested_external_port = 0;
   request.lifetime_seconds = 0;
   co_return co_await PcpMap(impl_->session, request, token);
+}
+
+int PcpResultError(std::uint8_t result) noexcept { return PcpError(result); }
+
+std::string PcpEncodeMap(const MappingRequest& request, std::string_view nonce,
+                         const Endpoint& client) {
+  if (nonce.size() != 12 || !client.valid() || client.family() != AF_INET) {
+    return {};
+  }
+  return PcpEncodeMapWire(request, nonce, client);
+}
+
+std::optional<PcpMapReply> PcpDecodeMap(std::string_view nonce, const Endpoint& client,
+                                        std::string_view payload) {
+  if (nonce.size() != 12 || !client.valid() || client.family() != AF_INET) {
+    return std::nullopt;
+  }
+  const std::optional<PcpReplyInternal> internal = PcpDecodeMapWire(nonce, client, payload);
+  if (!internal.has_value()) {
+    return std::nullopt;
+  }
+  PcpMapReply reply;
+  reply.result = (*internal).result;
+  reply.lifetime = (*internal).lifetime;
+  reply.internal_port = (*internal).internal_port;
+  reply.external_port = (*internal).external_port;
+  reply.external_address = (*internal).external_address;
+  return reply;
 }
 
 }  // namespace nat

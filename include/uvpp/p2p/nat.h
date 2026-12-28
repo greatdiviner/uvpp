@@ -39,6 +39,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace uvpp {
@@ -125,6 +126,30 @@ UVPP_API Result<Mapping> DecodePmpMapReply(std::string_view payload, Protocol pr
                                            std::uint16_t internal_port);
 /// 解"我的公网地址"应答（12 字节，带 4 字节外部地址）。
 UVPP_API Result<Endpoint> DecodePmpAddressReply(std::string_view payload);
+
+// --- PCP 线格式，给"映射必须从数据端口发出"的调用方 --------------------------
+//
+// 与上面 NAT-PMP 那组对称：PCP 应答绑定 96-bit nonce 和客户端地址，调用方持
+// nonce/本地 IPv4 生成请求，再用同一组值校验并解析应答。
+
+struct PcpMapReply {
+  std::uint8_t result = 0;      ///< RFC 6887 §7.4 result code (0 = success)
+  std::uint32_t lifetime = 0;   ///< granted lifetime in seconds
+  std::uint16_t internal_port = 0;
+  std::uint16_t external_port = 0;
+  Endpoint external_address;    ///< valid only when result == 0
+};
+
+/// 生成 PCP MAP 请求（60 字节）。`nonce` 必须恰好 12 字节；`client` 用于填
+/// "client IP" 16 字节字段（IPv4 映射为 ::ffff:a.b.c.d）。格式错误返回空串。
+UVPP_API std::string PcpEncodeMap(const MappingRequest& request, std::string_view nonce,
+                                  const Endpoint& client);
+/// 校验并解析 MAP 应答；返回 nullopt 表示不是发给本次请求的应答（版本/opcode/
+/// nonce/client IP 不匹配或尺寸不对）。`result != 0` 仍是合法应答。
+UVPP_API std::optional<PcpMapReply> PcpDecodeMap(std::string_view nonce, const Endpoint& client,
+                                                 std::string_view payload);
+/// PCP result code → libuv 负错误码。
+UVPP_API int PcpResultError(std::uint8_t result) noexcept;
 
 /// Transport knobs shared by both protocols.
 struct TransportOptions {

@@ -21,6 +21,7 @@
 #include <uvpp/core/loop.h>
 #include <uvpp/p2p/nat.h>
 #include <uvpp/p2p/nat_discovery.h>
+#include <uvpp/p2p/port_mapper.h>
 #include <uvpp/core/result.h>
 #include <uvpp/platform/socket_options.h>
 #include <uvpp/p2p/stun.h>
@@ -192,6 +193,13 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
                                      std::uint32_t lifetime_seconds = 7200, CancelToken token = {});
   /// 删掉映射（lifetime 0）。
   Task<Result<nat::Mapping>> UnmapPort(nat::Protocol transport, CancelToken token = {});
+  /// 自动协议选择映射（PCP > NAT-PMP > UPnP IGD；NAT-PMP/PCP 走本 socket 主端口，
+  /// UPnP 控制面独立 TCP 但映射到本 socket 端口）。返回活动租约与外部端点。
+  Task<Result<nat::mapping_lease>> MapPortAuto(nat::port_mapping_request request = {},
+                                               nat::port_mapper_options options = {},
+                                               CancelToken token = {});
+  /// 删除 MapPortAuto 建立的当前映射（网关删除失败尽力而为，返回错误码）。
+  Task<Result<void>> ReleasePortMapping(CancelToken token = {});
   /// RFC 5780 全套：三个目的地看同一个端口 → 映射行为；两组 change-request → 过滤行为。
   /// |server| 需要 `complete()` 才有完整结论，否则对应半边是 `kUnknown`。
   Task<Result<stun::Behavior>> DiscoverNat(const stun::Server& server, CancelToken token = {});
