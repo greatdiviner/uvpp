@@ -1,3 +1,21 @@
+## 5.50.0 — 2026-12-28
+
+### perf(web)：WS 逐消息零拷贝写实测 5 倍负收益，回退并记入“已排除”
+
+4 KiB echo 每条消息都要把 header + payload `memcpy` 进批量缓冲（约 0.13 µs），看起来是
+uWebSockets 领先 0.15 µs/消息的那笔账。于是加了 `Stream::TryWriteParts`（`uv_try_write`
+一次两段，短写把尾巴拷进批量缓冲、仍报成功），WS 快路径先试零拷贝、拿不到再回落批量。
+
+实测否掉了它：同一回归脚本、相邻窗口，WS 明文 **445.7k qps / 1.78 µs** → **103.4k / 3.31 µs**；
+同窗口 uWebSockets 439.6k → 257.1k（宿主漂移 1.7x），归一后逐消息发送仍差约 **2.5 倍**。
+原因是这台机器上一次 syscall 比拷贝 4 KiB 贵，批量合并（0.15 次 `write`/消息）才是关键，
+逐消息发送把 16 深流水线的合并全丢了。
+
+所有改动已回退（`TryWriteParts` 不留），结论写进 `docs/BENCH-E2E.md` 的“What has already
+been ruled out”表，避免下次再试。同日各格复测（同窗口比值才有效）：HTTP 152.5%、HTTP+gzip
+129.9%、HTTPS 128.4%、HTTPS+gzip 115.1%、WS 101.4%、WS+deflate 191%、WSS 102.7%、
+WSS+deflate 180%，短连接格 0.96x CPU。
+
 ## 5.49.0 — 2026-12-28
 
 ### bench：短连接格（一连接一请求）进回归脚本，客户端可切参考实现

@@ -102,6 +102,7 @@ Each of these was measured, not argued:
 | One malloc per message | no | 20 000 echoes -> 1 067 mallocs total (0.053/msg) |
 | Extra syscalls | no | 0.54 vs 0.52 per message; `epoll_ctl` MOD is 0 for uvpp; both batch ~5 messages per read/write |
 | Oversized awaiters | no | `ReadViewOp` 96 B + `WriteOp` 80 B = a few dozen cycles, not 416 |
+| Batched append instead of a per-message `uv_try_write` (2026-12-28) | **no: the per-message send is 5x worse** | WS plain, same regression script, adjacent windows: batched 445.7k qps / 1.78 us per message, per-message `uv_try_write` of the two segments 103.4k / 3.31 us. uWebSockets moved 439.6k -> 257.1k across the same two windows (host drift 1.7x), so normalised the per-message send still loses ~2.5x on this box. A syscall here costs more than copying 4 KiB, which is why the batch buffer (0.15 `write` calls per message) stays |
 
 The residual is pure user-space instruction and memory traffic. Splitting it
 further needs a sampling profiler (`perf`) on a frequency-locked host; the
