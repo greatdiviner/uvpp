@@ -237,6 +237,18 @@ option(UVPP_PICOQUIC
   OFF)
 set(UVPP_PICOQUIC_ROOT "" CACHE PATH
     "picoquic install prefix (include/ + lib/libpicoquic-core.a + libpicotls-*.a) when UVPP_PICOQUIC=ON")
+option(UVPP_NGTCP2
+  "Build the ngtcp2 P2P QUIC backend (uvpp::p2p::P2pNgtcp2Backend); needs ngtcp2.h + libpicotls"
+  OFF)
+set(UVPP_NGTCP2_ROOT "" CACHE PATH
+    "ngtcp2 prefix/tree (include/ + lib/libngtcp2.a + libngtcp2_crypto_picotls.a) when UVPP_NGTCP2=ON")
+set(UVPP_NGTCP2_INCLUDE_DIR "" CACHE PATH "directory containing ngtcp2/ngtcp2.h when UVPP_NGTCP2=ON")
+set(UVPP_NGTCP2_CRYPTO_INCLUDE_DIR "" CACHE PATH
+    "directory containing ngtcp2/ngtcp2_crypto.h when UVPP_NGTCP2=ON")
+set(UVPP_NGTCP2_EXTRA_INCLUDE_DIRS "" CACHE STRING
+    "extra -I dirs for UVPP_NGTCP2 (a build tree keeps the generated ngtcp2/version.h here)")
+set(UVPP_NGTCP2_LIBRARY "" CACHE FILEPATH "libngtcp2.a when UVPP_NGTCP2=ON")
+set(UVPP_NGTCP2_CRYPTO_LIBRARY "" CACHE FILEPATH "libngtcp2_crypto_picotls.a when UVPP_NGTCP2=ON")
 option(UVPP_FILTER_ZLIB
   "Build the zlib based message compressors (uvpp::filter MakeCompressor); needs zlib"
   OFF)
@@ -1080,6 +1092,87 @@ else()
   set(_uvpp_picoquic_libs "")
 endif()
 
+# QUIC: ngtcp2, the second P2P data-plane backend.  Same contract as picoquic - it
+# is a pure state machine fed datagrams - but its TLS comes from
+# libngtcp2_crypto_picotls, i.e. the picotls build picoquic already uses.  One TLS,
+# one set of libcrypto primitives, no BoringSSL/OpenSSL symbol clash.
+if(UVPP_NGTCP2)
+  if(NOT TARGET OpenSSL::Crypto)
+    find_package(OpenSSL 1.1.1 REQUIRED)
+  endif()
+  find_path(UVPP_NGTCP2_INCLUDE_DIR ngtcp2/ngtcp2.h
+    HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/include ${UVPP_NGTCP2_ROOT}/lib
+    PATH_SUFFIXES include lib/includes includes)
+  find_path(UVPP_NGTCP2_CRYPTO_INCLUDE_DIR ngtcp2/ngtcp2_crypto.h
+    HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/include ${UVPP_NGTCP2_ROOT}/crypto
+    PATH_SUFFIXES include crypto/includes includes)
+  find_library(UVPP_NGTCP2_LIBRARY NAMES ngtcp2 libngtcp2
+    HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/lib ${UVPP_NGTCP2_ROOT}/lib64
+    PATH_SUFFIXES lib lib64)
+  find_library(UVPP_NGTCP2_CRYPTO_LIBRARY NAMES ngtcp2_crypto_picotls libngtcp2_crypto_picotls
+    HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/lib ${UVPP_NGTCP2_ROOT}/lib64
+          ${UVPP_NGTCP2_ROOT}/crypto/picotls
+    PATH_SUFFIXES lib lib64 crypto/picotls)
+  if(NOT UVPP_PICOTLS_INCLUDE_DIR)
+    find_path(UVPP_PICOTLS_INCLUDE_DIR picotls.h
+      HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/include ENV PTLS_ROOT
+      PATH_SUFFIXES include picotls/include)
+  endif()
+  if(NOT UVPP_PICOTLS_CORE_LIBRARY)
+    find_library(UVPP_PICOTLS_CORE_LIBRARY NAMES picotls-core libpicotls-core
+      HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/lib ENV PTLS_ROOT)
+  endif()
+  if(NOT UVPP_PICOTLS_OPENSSL_LIBRARY)
+    find_library(UVPP_PICOTLS_OPENSSL_LIBRARY NAMES picotls-openssl libpicotls-openssl
+      HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/lib ENV PTLS_ROOT)
+  endif()
+  if(NOT UVPP_PICOTLS_MINICRYPTO_LIBRARY)
+    find_library(UVPP_PICOTLS_MINICRYPTO_LIBRARY NAMES picotls-minicrypto libpicotls-minicrypto
+      HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/lib ENV PTLS_ROOT)
+  endif()
+  if(NOT UVPP_NGTCP2_INCLUDE_DIR OR NOT UVPP_NGTCP2_CRYPTO_INCLUDE_DIR OR
+     NOT UVPP_NGTCP2_LIBRARY OR NOT UVPP_NGTCP2_CRYPTO_LIBRARY OR
+     NOT UVPP_PICOTLS_INCLUDE_DIR OR NOT UVPP_PICOTLS_CORE_LIBRARY OR
+     NOT UVPP_PICOTLS_OPENSSL_LIBRARY)
+    message(FATAL_ERROR
+      "UVPP_NGTCP2=ON needs ngtcp2.h, ngtcp2_crypto.h, libngtcp2, "
+      "libngtcp2_crypto_picotls and libpicotls-*; set -DUVPP_NGTCP2_INCLUDE_DIR=, "
+      "-DUVPP_NGTCP2_CRYPTO_INCLUDE_DIR=, -DUVPP_NGTCP2_LIBRARY=, "
+      "-DUVPP_NGTCP2_CRYPTO_LIBRARY= and the UVPP_PICOTLS_* paths.")
+  endif()
+  target_sources(uvpp PRIVATE src/p2p/ngtcp2_backend.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_NGTCP2=1)
+  # A build-tree ngtcp2 splits the generated ngtcp2/version.h out of the source
+  # include dir, hence the extra list; an installed one puts everything together.
+  target_include_directories(uvpp PRIVATE
+    ${UVPP_NGTCP2_INCLUDE_DIR} ${UVPP_NGTCP2_CRYPTO_INCLUDE_DIR} ${UVPP_NGTCP2_EXTRA_INCLUDE_DIRS}
+    ${UVPP_PICOTLS_INCLUDE_DIR} ${OPENSSL_INCLUDE_DIR})
+  # Left-to-right static resolution: the crypto glue calls into libngtcp2, and
+  # picotls-openssl calls into picotls-core, so core must come last.  libcrypto is
+  # appended by raw path afterwards for the same reason as the picoquic block.
+  set(_uvpp_ngtcp2_libs ${UVPP_NGTCP2_CRYPTO_LIBRARY} ${UVPP_NGTCP2_LIBRARY})
+  list(APPEND _uvpp_ngtcp2_libs ${UVPP_PICOTLS_OPENSSL_LIBRARY})
+  if(UVPP_PICOTLS_MINICRYPTO_LIBRARY)
+    list(APPEND _uvpp_ngtcp2_libs ${UVPP_PICOTLS_MINICRYPTO_LIBRARY})
+  endif()
+  list(APPEND _uvpp_ngtcp2_libs ${UVPP_PICOTLS_CORE_LIBRARY})
+  target_link_libraries(uvpp PRIVATE ${_uvpp_ngtcp2_libs} OpenSSL::Crypto)
+  if(TARGET OpenSSL::Crypto)
+    get_target_property(_uvpp_openssl_crypto2 OpenSSL::Crypto IMPORTED_LOCATION)
+  endif()
+  if(NOT _uvpp_openssl_crypto2)
+    find_library(_uvpp_openssl_crypto2 NAMES crypto libcrypto)
+  endif()
+  if(_uvpp_openssl_crypto2)
+    target_link_libraries(uvpp PRIVATE "${_uvpp_openssl_crypto2}")
+  else()
+    message(FATAL_ERROR "UVPP_NGTCP2=ON needs libcrypto (its picotls backend uses OpenSSL)")
+  endif()
+  message(STATUS "uvpp: ngtcp2 backend enabled (${UVPP_NGTCP2_LIBRARY})")
+else()
+  set(_uvpp_ngtcp2_libs "")
+endif()
+
 # Message compressors: zlib is the reference implementation, not a hard dependency.
 # The filter header and the whole chain work without it - only the resulting
 # factory returns UV_ENOTSUP, which is what "not compiled in" looks like.
@@ -1415,6 +1508,9 @@ if(UVPP_BUILD_TESTS)
     endif()
     if(UVPP_PICOQUIC)
       target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_picoquic_backend.cc)
+    endif()
+    if(UVPP_NGTCP2)
+      target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_ngtcp2_backend.cc)
     endif()
   endif()
   if(UVPP_HTTP)

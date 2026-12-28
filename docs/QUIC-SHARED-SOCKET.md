@@ -84,3 +84,64 @@ auto qt = P2pQuicDataTransport::Create(loop, udp_main, opts, *be);
 跑通 TLS 1.3 握手、双向流往返、cap fail closed、`Migrate()`/`Rollback()` 的 PATH_CHALLENGE。
 
 构建：`-DUVPP_PICOQUIC=ON -DUVPP_PICOQUIC_ROOT=<prefix>`（或逐个指定 include/lib），默认 OFF。
+
+## 六、第二个后端：`P2pNgtcp2Backend`（5.63.0）
+
+picoquic 之后接的是 ngtcp2。选它的理由不是"更快"，而是**形状同样对**：
+`ngtcp2_conn_read_pkt()` 吃一段收到的字节、`ngtcp2_conn_write_pkt()` / `writev_stream()`
+产出要发的字节，全程不碰 socket，于是和 picoquic 后端共享同一套 `P2pQuicBackend`
+接口与同一套"入向 `FeedDatagram`、出向 `Attach().send`"的接线：
+
+```cpp
+auto be = P2pNgtcp2Backend::Create(loop, P2pNgtcp2Options{
+    .cert_file = "cert.pem", .key_file = "key.pem",   // 服务端；客户端留空
+    .alpn = "uvpp", .cc_algo = "cubic",
+});
+```
+
+crypto 走 **picotls**（与 picoquic 同一份构建），因为系统 OpenSSL 3.0.2 没有 QUIC 用的 TLS
+接口，ngtcp2 的 ossl 后端在目标机器上不可用。
+
+### 与 picoquic 后端不同、必须知道的地方
+
+- **入向不需要拷贝**：`ngtcp2_conn_read_pkt()` 的 `pkt` 是 `const`，不像
+  `picoquic_incoming_packet()` 会原地解头部保护，`FeedDatagram()` 直接把调用的 span 递进去。
+- **发送要自己攒缓冲**：ngtcp2 没有 picoquic `add_to_stream` 那种"库内排队"的接口，
+  `writev_stream()` 只是把"当前能发的"写出去。后端因此自己维护 `out`/`out_off`/`out_fin`，
+  上限 4 MiB（超了 `UV_EAGAIN`），`out_off` 过 64 KiB 压缩一次；遇到
+  `NGTCP2_ERR_STREAM_DATA_BLOCKED` 置 `stream_blocked` 并改为不带流数据地写一轮，把控制帧
+  （ACK、MAX_DATA…）先送出去，收到 `acked_stream_data_offset` 再清标志重泵。
+- **流要显式开**：客户端在握手确认后才调 `ngtcp2_conn_open_bidi_stream()`（更早会拿
+  `NGTCP2_ERR_STREAM_ID_BLOCKED`，因为还不知道对端允许几条），服务端的流由对端开、走
+  `stream_open` 回调绑定，`stream_opened` 在这一侧直接置真。
+- **迁移按本地地址判定**：ngtcp2 的 precheck 认为"本地地址没变就不是真迁移"（真实 socket 上
+  NAT 重绑定会同时换掉两端）。本后端不持有 socket，本地地址只是记账，所以在本地地址会撞上当前
+  路径时合成一个不冲突的端口作为路径标识——**不会真去 bind 任何东西**，PATH_CHALLENGE 仍然从
+  调用方的 socket 出去。
+- **时间戳单位不同**：ngtcp2 用纳秒（`NGTCP2_SECONDS` 基于 ns），picoquic 用微秒；对外统一
+  暴露微秒的 `NextWakeTimeUs()`。
+
+### 初始化顺序上踩过的坑（都有单测兜住）
+
+1. `handshake_properties.additional_extensions` 必须是**两个槽位**、第二槽 `type = UINT16_MAX`
+   终止，ngtcp2 的 picotls 胶水会把 QUIC transport parameters 写进第 0 槽。
+2. `ngtcp2_crypto_picotls_configure_client_context()` 不能省（否则 ClientHello 生成阶段就会
+   失败）；`ngtcp2_crypto_picotls_configure_client_session()` 要在 `ptls_client_new()` 之后、
+   首写之前调。
+3. `ngtcp2_conn_client_new()` 断言客户端不得带 `original_dcid`，而
+   `ngtcp2_conn_server_new()` 断言服务端必须带——服务端要填 `hd.dcid` 并置
+   `original_dcid_present = 1`，客户端留 0。
+4. `conn_new` 还断言 `get_path_challenge_data(2)` 存在，直接挂
+   `ngtcp2_crypto_get_path_challenge_data_cb`。
+5. **ALPN 由应用决定**：picotls 不会自己挑协议，`on_client_hello` 里必须在匹配成功后调
+   `ptls_set_negotiated_protocol()`，否则 EncryptedExtensions 里不会带 ALPN，客户端拿到的是空。
+   hook 结构体的 `super` 必须放在首位，才能从 `self` 反推回自己的 `Impl*`。
+
+构建：`-DUVPP_NGTCP2=ON -DUVPP_NGTCP2_INCLUDE_DIR=<ngtcp2>/lib/includes
+-DUVPP_NGTCP2_CRYPTO_INCLUDE_DIR=<ngtcp2>/crypto/includes
+-DUVPP_NGTCP2_EXTRA_INCLUDE_DIRS=<build>/lib/includes`（`version.h` 是构建时生成的，源码树里
+没有），再加 `UVPP_NGTCP2_LIBRARY` / `UVPP_NGTCP2_CRYPTO_LIBRARY`。默认 OFF。
+
+单测 `tests/unit/p2p/test_ngtcp2_backend.cc` 与 picoquic 那组同形：无 socket、两个后端互喂数据
+报，跑握手 + ALPN + 双向流往返、cap < 1200 fail closed、`Migrate()`/`Rollback()` 后连接仍可用。
+全量单测 1184 / 0 failed。

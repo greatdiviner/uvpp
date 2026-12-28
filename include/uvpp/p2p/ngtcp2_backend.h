@@ -1,0 +1,180 @@
+// uvpp - ngtcp2 backend for the single-socket P2P data plane.
+//
+// Why a second QUIC backend at all: picoquic is a "batteries included" stack
+// (its own socket loop, PMTUD, TLS glue), ngtcp2 is the opposite - a pure state
+// machine that never touches a socket and never touches TLS by itself.  The
+// second shape is the one the shared UdpMainSocket actually wants, and it is
+// also where the biggest ecosystem of congestion controllers lives (Reno,
+// CUBIC, BBR, BBRv2 and custom ones).  Both are kept behind the same
+// P2pQuicBackend interface so the choice is a build flag, not an API change.
+//
+// TLS: ngtcp2 ships crypto/picotls, i.e. this backend reuses the exact picotls
+// build picoquic already links (one TLS, one set of libcrypto primitives), which
+// is also why it cannot collide with xquic's BoringSSL the way two OpenSSL
+// builds would.
+//
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <uvpp/p2p/p2p_transport.h>
+
+#if defined(UVPP_HAS_NGTCP2) && UVPP_HAS_NGTCP2
+
+#include <uvpp/core/loop.h>
+#include <uvpp/core/stream.h>
+#include <uvpp/transport/endpoint.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace uvpp {
+namespace p2p {
+
+struct UVPP_API P2pNgtcp2Options {
+  /// Server certificate and key, PEM.  Empty (the default) creates a client-only
+  /// context: it can start connections but cannot accept them.
+  std::string cert_file;
+  std::string key_file;
+  /// ALPN offered and accepted.  Both ends must agree or the TLS handshake fails.
+  std::string alpn = "uvpp";
+  /// SNI the client sends.  Empty means "uvpp.local".
+  std::string sni;
+  /// Verify the peer chain against `cert_root_file`.  Off by default for the
+  /// same reason as the picoquic backend: P2P peers are self-signed and the
+  /// identity that matters is the punched path plus the TLS 1.3 handshake.
+  bool verify_peer = false;
+  std::string cert_root_file;
+  /// Congestion controller: empty takes ngtcp2's default (CUBIC).  Recognised
+  /// values are "reno", "cubic", "bbr", "bbr2"; anything else is rejected at
+  /// Create() time rather than silently falling back.
+  std::string cc_algo;
+  /// Where the shared UdpMainSocket is bound.  ngtcp2 records a local address in
+  /// every read/write call; we do not own a socket to ask, so the owner tells
+  /// us.  Empty means "same family as the peer, port 0".
+  Endpoint local{};
+};
+
+class P2pNgtcp2Backend;
+class P2pNgtcp2Stream;
+
+/// A QUIC stream (one stream id) exposed as a uvpp `Stream`, so HTTP/3, framing
+/// or any protocol code above the P2P data plane keeps working unchanged.
+class UVPP_API P2pNgtcp2Stream final : public Stream {
+ public:
+  ~P2pNgtcp2Stream() override;
+
+  Loop* loop() const noexcept override;
+  bool IsOpen() const noexcept override;
+  std::string LocalName() const override;
+  std::string PeerName() const override;
+
+  Task<Result<std::string>> ReadChunk(CancelToken token = {}) override;
+  Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
+                                   CancelToken token = {}) override;
+  Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,
+                                        std::string_view slice = {},
+                                        CancelToken token = {}) override;
+  Task<Result<void>> Shutdown(CancelToken token = {}) override;
+  Task<Result<void>> WaitClosed(CancelToken token = {}) override;
+  void Close() noexcept override;
+
+  /// Bytes handed up by ngtcp2's stream callback and not read yet.
+  std::size_t ReadableSize() const noexcept;
+
+  struct Impl;
+
+ private:
+  friend class P2pNgtcp2Backend;
+  P2pNgtcp2Stream(P2pNgtcp2Backend* owner, Loop* loop, std::uint64_t stream_id) noexcept;
+
+  P2pNgtcp2Backend* owner_ = nullptr;  ///< reset to null when the backend dies
+  std::unique_ptr<Impl> impl_;
+};
+
+/// The ngtcp2-backed `P2pQuicBackend`.
+///
+///     auto be = P2pNgtcp2Backend::Create(loop, {.cert_file = "cert.pem",
+///                                               .key_file  = "key.pem",
+///                                               .cc_algo   = "bbr"});
+///     auto qt = P2pQuicDataTransport::Create(loop, udp_main, opts, *be);
+///     co_await qt->Connect();
+///
+/// Ownership: the backend never opens a socket.  With a loop it arms one timer
+/// for ngtcp2's retransmission deadlines; with a null loop it is purely driven
+/// by its owner (`Pump()`), which is what the unit tests do.
+class UVPP_API P2pNgtcp2Backend final : public P2pQuicBackend {
+ public:
+  static Result<std::shared_ptr<P2pNgtcp2Backend>> Create(Loop* loop, P2pNgtcp2Options options);
+  ~P2pNgtcp2Backend() override;
+
+  Result<void> Attach(P2pQuicBackendContext context) override;
+  Task<Result<void>> Connect(const Endpoint& peer, CancelToken token = {}) override;
+  int FeedDatagram(const Endpoint& from, std::span<const std::uint8_t> datagram) override;
+  Task<Result<void>> Migrate(const Endpoint& new_peer, CancelToken token = {}) override;
+  void Rollback() noexcept override;
+  std::shared_ptr<Stream> stream() const override;
+  Endpoint peer_endpoint() const override;
+  P2pQuicBackendStats stats() const override;
+  P2pLinkMetrics link_metrics() const override;
+  void Close() override;
+
+  /// Drains everything ngtcp2 wants to send and hands it to `Attach().send`.
+  /// Called by every entry point (Connect, FeedDatagram, stream write, timer);
+  /// reentrant calls - a `send` callback that feeds the peer, which pumps back
+  /// into us - are coalesced into one extra pass.
+  int Pump();
+
+  /// Absolute time in microseconds (same unit as the picoquic backend's hook)
+  /// at which ngtcp2 next wants to run.  0 means "nothing pending".
+  std::uint64_t NextWakeTimeUs() const;
+
+  /// 0 until the TLS 1.3 handshake completes.
+  bool ready() const noexcept;
+
+  /// The negotiated ALPN, or an empty string before the handshake.
+  std::string negotiated_alpn() const;
+
+  P2pNgtcp2Options& options() noexcept;
+
+  /// Queues |data| on the bound QUIC stream.  ngtcp2 keeps no per-stream send
+  /// buffer of its own (that is the app's job), so this appends to the backend's
+  /// queue and pumps.  Returns 0, or UV_EAGAIN when the queue is full / the
+  /// connection is not usable yet.
+  int QueueStreamData(std::uint64_t stream_id, std::string_view data, bool fin);
+  void BindStream(std::uint64_t stream_id);
+  void DeliverStreamData(std::uint64_t stream_id, const std::uint8_t* bytes, std::size_t length,
+                         bool fin);
+  void MarkClosed(int code) noexcept;
+
+  std::uint64_t bound_stream_id() const noexcept;
+  std::uint64_t datagrams_out() const noexcept;
+  std::size_t largest_datagram_out() const noexcept;
+
+  struct Impl;
+
+ private:
+  explicit P2pNgtcp2Backend(std::unique_ptr<Impl> impl) noexcept;
+  void ArmTimer();
+  void OnTimer();
+  int PumpAndFeed(const Endpoint& from, std::span<const std::uint8_t> datagram);
+  int ProcessInbound(const Endpoint& from, const std::uint8_t* bytes, std::size_t length);
+  void DrainInbound();
+  /// Creates the server-side connection from an incoming Initial packet.
+  int AcceptServerConn(const Endpoint& from, const std::uint8_t* bytes, std::size_t length);
+  /// Produces at most one datagram: 1 sent, 0 nothing pending, <0 error.
+  int WriteOne();
+  Task<Result<void>> DoConnect(Endpoint peer, CancelToken token);
+  Task<Result<void>> DoMigrate(Endpoint new_peer, CancelToken token);
+
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace p2p
+}  // namespace uvpp
+
+#endif  // UVPP_HAS_NGTCP2

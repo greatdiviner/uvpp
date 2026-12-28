@@ -1,3 +1,39 @@
+## 5.64.0 — 2026-12-29
+
+### feat(p2p)：ngtcp2 成为第二个接上统一 UDP socket 的 QUIC 后端
+
+`P2pNgtcp2Backend`（`include/uvpp/p2p/ngtcp2_backend.h`、`src/p2p/ngtcp2_backend.cc`）与
+`P2pPicoquicBackend` 同形：**后端不持有 socket**，入向 `FeedDatagram()`、出向
+`Attach().send`，两种实现在同一套 `P2pQuicBackend` 抽象后面可以直接换。crypto 走 picotls
+（与 picoquic 同一份构建），因为系统 OpenSSL 3.0.2 没有 QUIC 用的 TLS 接口。
+
+实现层面必须做的取舍（细节见 `docs/QUIC-SHARED-SOCKET.md` 第六节）：
+
+- **发送侧自带队列**：ngtcp2 没有 picoquic `add_to_stream` 那样的库内排队，后端自己维护
+  `out`/`out_off`/`out_fin`（上限 4 MiB，`out_off` 过 64 KiB 压缩），遇
+  `NGTCP2_ERR_STREAM_DATA_BLOCKED` 时先写一轮不带流数据的报文把控制帧送出去，
+  `acked_stream_data_offset` 回来再清标志重泵。
+- **流显式开**：客户端在握手确认后 `ngtcp2_conn_open_bidi_stream()`（更早会
+  `STREAM_ID_BLOCKED`），服务端的流由对端开、经 `stream_open` 回调绑定。
+- **入向零拷贝**：`ngtcp2_conn_read_pkt()` 的包是 `const`，不像 picoquic 会原地解头部保护，
+  `FeedDatagram()` 直接把调用方的 span 递进去。
+- **迁移的本地地址**：ngtcp2 的 precheck 要求本地地址变化才算迁移；本后端不持有 socket，
+  本地地址只是记账，因此在会撞上当前路径时合成一个不冲突的端口做路径标识（不 bind 任何东西，
+  PATH_CHALLENGE 仍从调用方 socket 出去）。
+- **时间戳单位**：ngtcp2 用纳秒，对外仍统一暴露微秒的 `NextWakeTimeUs()`。
+
+初始化顺序上的坑（每条都有单测钉住）：`handshake_properties.additional_extensions` 必须给两个
+槽位且第二槽 `UINT16_MAX` 终止；`configure_client_context` 不能省；`client_new` 断言客户端不得
+带 `original_dcid`、`server_new` 断言必须带；`get_path_challenge_data` 必须挂上；ALPN 必须由
+`on_client_hello` 里调 `ptls_set_negotiated_protocol()` 决定，picotls 不会自己挑。
+
+构建：`-DUVPP_NGTCP2=ON` + `UVPP_NGTCP2_INCLUDE_DIR` / `UVPP_NGTCP2_CRYPTO_INCLUDE_DIR` /
+`UVPP_NGTCP2_EXTRA_INCLUDE_DIRS`（构建树里生成的 `version.h`）/ `UVPP_NGTCP2_LIBRARY` /
+`UVPP_NGTCP2_CRYPTO_LIBRARY`。默认 OFF，picoquic 与 ngtcp2 可同时开。
+
+单测 `tests/unit/p2p/test_ngtcp2_backend.cc` 三个用例全程无 socket，与 picoquic 那组同形。
+全量单测 1201 / 0 failed（含 registry 与 picoquic、ngtcp2 两条 QUIC 后端）。
+
 ## 5.63.0 — 2026-12-29
 
 ### 新增
