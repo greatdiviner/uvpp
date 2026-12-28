@@ -1,4 +1,53 @@
+## 5.40.0 — 2026-12-28
+
+### docs(readme)：按现有模块集合重写介绍；补 2026-12-28 的 WS/WSS 复核数据
+
+- **一句话描述**：`CMakeLists.txt` 的 `DESCRIPTION` 从 "RAII / smart-pointer C++ wrapper around libuv"
+  改成 "Coroutine-first C++23 network stack on libuv: transports, HTTP/WebSocket, P2P/ICE, RPC, PCDN,
+  observability"——旧描述与 README 的定位自相矛盾。
+- **模块集合**：README 与 `README.zh-CN.md` 逐句对应地补上十二个模块与唯一依赖边界
+  （`core` / `transport` / `web` / `p2p` / `rpc` / `signaling` / `pcdn` / `store` / `resilience` /
+  `observability` / `integrations` / `platform`），并把 `rpc`、`resilience`、`observability`、
+  `integrations` 首次写进对外介绍。
+- **能力**：覆盖 IPv6 SSDP 发现与 IGDv2 防火墙针孔（`AddPinhole` / 续期 / 释放）、
+  `LoopPool` + `UV_TCP_REUSEPORT` 的多核路径与 `pooled_ws_server` 示例、服务层零件（限流/熔断/FEC/质量探测）
+  与同 loop 的指标/追踪/S3/Consul/ES/remote-write。
+- **竞品对比**：新增「2026-12-28 复核」小节，只放当窗口能判定的 WebSocket 四格——WS 明文 103%
+  （CPU 1.06x）、WS deflate **292%**（0.32x）、WSS 明文 **147%**（0.78x）、WSS deflate **303%**（0.33x）；
+  并明确记录 HTTP 四格当天因宿主噪声无法判定（`pairbench.sh` 全部返回「噪声过大」，qps MAD 折合最高 66 µs），
+  未采用。基准表保留原窗口并单独标注，避免跨窗口比较。
+
+## 5.38.0 — 2026-12-28
+
+### test(sha256)：补 NIST 向量回归，记录 ARM 加速路径的验证状态
+
+新增 `tests/unit/core/test_sha256.cc`（4 项，全量 1147 tests）：
+
+1. `known_vectors_match`：空串、`"abc"`、100 万个 `a` 三个 NIST/FIPS 向量；
+2. `padding_and_block_boundaries_match`：55/56/57、63/64/65、119/120 等补齐与分块边界，
+   流式不规则切片必须与一次性逐字节一致；
+3. `streaming_reuse_after_finish_matches_fresh`：`Finish()` 之后可复用；
+4. `accel_self_test_passes_where_platform_claims_support`：宣称支持 SHA-NI / ARM SHA2 的机器
+   必须让加速路径通过自检并接管压缩函数。**这条在 ARM CI 上就是加速路径的验收**。
+
+**ARM 路径的验证状态（诚实记录）**：本机用 zig 0.17.1（PyPI wheel）交叉编译
+`CompressArmSha2` 成功（`-target aarch64-linux-musl`，产出合法 aarch64 静态 ELF）；
+去掉 `target("+crypto")` 后编译立即失败，可确认代码确实生成 SHA2 指令而不是回落标量。
+但**运行期仍未验证**：本机无 aarch64 工具链可运行、apt/镜像源不可达（无 qemu），
+唯一可用的 PyPI 仿真器 unicorn 的 AArch64 SHA2 仿真不符合规范——同一套仿真装置里
+ARM 标量 4 轮与参考实现逐字节一致，而 `vsha256hq/h2q` 的 4 轮结果对不上任何合法语义解释
+（2.0.1 与 2.1.4 结果相同，1.0.3 直接缺该指令）。因此 ARM 路径依赖运行期自检兜底：
+自检不过即回落标量，"没提速"而不是"摘要错"。验收需在 ARM 真机或 qemu-user 上跑单测。
+
+>>>>>>> b01653c (test(sha256): NIST vector regressions; record ARM accel verification status)
+
+## 5.37.0 — 2026-12-28
+>>>>>>> 7d3834a (docs(readme): rewrite the pitch for the twelve modules; add the 2026-12-28 WS re-check)
+
 ## 5.39.0 — 2026-12-28
+
+
+
 
 ### p2p：`PortMapper` 接通 IPv6 防火墙针孔（`port_mapping_request::ipv6_pinhole`），`UniqueID` 纳入续期/释放（PLAN-PORT-MAPPING §23）
 

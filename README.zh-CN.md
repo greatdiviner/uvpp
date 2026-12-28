@@ -2,13 +2,14 @@
 
 **libuv 之上的 C++23 协程网络栈。** 句柄由 `std::shared_ptr` 拥有、析构即关；协程层（`Task` / `Channel` / `WaitGroup` / `UVPP_GO` / `UVPP_DEFER` / `Select`）写起来像 Go；**全库不用 C++ 异常**——错误只有 libuv 的负错误码与 `uvpp::Result<T>`，没有别的。
 
-一套 API 覆盖 TCP、UDP、Unix 管道、KCP、HTTP/1.1、WebSocket、TLS、DTLS 1.2、ICE / STUN / TURN、NAT-PMP / PCP、信令通道与 PCDN 资源目录。
+一套 API 覆盖 TCP、UDP、Unix 管道、KCP、HTTP/1.1、WebSocket、TLS、DTLS 1.2、ICE / STUN / TURN（IPv4 **与** IPv6，含 IGDv2 防火墙针孔）、NAT-PMP / PCP、一个小的请求/响应 + 通知 RPC、信令通道与 PCDN 块缓存——以及围绕它们的服务层零件：限流、熔断、FEC、质量探测、指标 / 追踪 / 结构化日志，还有 S3、Consul、Elasticsearch、Prometheus remote-write 客户端。
 
 [English](README.md) · [完整 API 参考](docs/API-REFERENCE.md) · [设计](docs/DESIGN.md) · [性能实测](docs/BENCH-IO-PATH.md) · [八场景复现方法](docs/BENCH-E2E.md) · [变更记录](CHANGELOG.md)
 
 ## 先看结论
 
-- **它是什么**：不是「又一个 libuv 的 RAII 封装」，而是协程优先的网络栈——六种传输共用一套 `Stream` / `Client` / `Server` / `Session` 形状，一套错误模型（`int` 错误码 + `Result<T>`，零异常，CI 强制），协议层（HTTP/1.1、WebSocket、KCP、TLS）叠在同一个 loop 上。
+- **它是什么**：不是「又一个 libuv 的 RAII 封装」，而是协程优先的网络栈——六种传输共用一套 `Stream` / `Client` / `Server` / `Session` 形状，一套错误模型（`int` 错误码 + `Result<T>`，零异常，CI 强制），协议层（HTTP/1.1、WebSocket、KCP、TLS、RPC）叠在同一个 loop 上。
+- **十二个模块，一个依赖**：`core`（协程、缓冲、编解码、`LoopPool`）、`transport`（TCP/UDP/管道/KCP/TLS/DTLS）、`web`（HTTP/WS 客户端与服务端）、`p2p`（ICE/STUN/TURN、NAT、IPv6）、`rpc`、`signaling`、`pcdn`、`store`、`resilience`（限流、熔断、FEC、质量）、`observability`（指标、追踪、日志）、`integrations`（S3/Consul/ES/Prometheus）、`platform`。libuv 是唯一的第三方运行时依赖。
 - **赢在哪里**：每个场景都对着该场景最强的竞品测，八个工作负载里六个领先（**122%–212% QPS**）、两个持平（99% 与 106%）；**每一个**场景的单请求 CPU 都低于竞品或与之相当：**0.45x–1.09x**。
 - **差得最多的几格**：WebSocket/WSS 开 `permessage-deflate` 是 uWebSockets 的 **2.0–2.1 倍**，CPU 只要它的 **0.45–0.47x**；普通 HTTP/1.1 长连接是 nginx 的 **149%**，CPU 只要 **0.64x**。
 - **为什么**：优势来自系统调用，不是微技巧。uvpp 合并写（一次 `write` 覆盖多条响应）、直接从 libuv 的缓冲里解析，所以 `sys` 是 **3.4–4.5 µs/请求，而 nginx 是 6.6–7.6 µs**；压缩上它遵守客户端真正要求的 `no_context_takeover`，uWebSockets 不遵守。
@@ -51,6 +52,19 @@
 - io_uring 测过并否决（socket 上峰值 1.23x、中位 0.95x），所以传输层没有替换。要越过这些数字等于换前提：加核（`LoopPool` + `UV_TCP_REUSEPORT`，代码路径已经在了），而不是继续抠微优化。
 - 八个场景之外，早前窗口测过：裸 TCP 64 B 回声 **220,517 QPS**，手写 epoll 参考实现（约 200 行 C）134,375 QPS，**164%**。方法与逐轮原始数据见 [`docs/BENCH-IO-PATH.md`](docs/BENCH-IO-PATH.md)。
 
+### 最新复核（2026-12-28）
+
+上面的表是记录下来的基准窗口。2026-12-28 用同一个脚本在一个新窗口里复测了 WebSocket 四格；HTTP 那半**当天无法判定**——`pairbench.sh` 在四个 HTTP 格上都返回「噪声过大」（qps 的 MAD 折合最高 66 µs，这台虚机当天在与其他负载抢核），所以那些数字没有被采用。
+
+| 场景（2026-12-28 窗口） | uvpp QPS | 竞品 QPS | QPS | uvpp CPU/请求 | 竞品 CPU/请求 | CPU |
+| --- | --- | --- | --- | --- | --- | --- |
+| WebSocket 回声，4 KiB 帧 | 267,485 | uWebSockets 258,937 | 103% | 2.66 µs | **2.50 µs** | 1.06x |
+| WebSocket + permessage-deflate，4 KiB | **129,976** | uWebSockets 44,448 | **292%** | **6.94 µs** | 21.62 µs | **0.32x** |
+| WSS 回声，4 KiB 帧 | **163,540** | uWebSockets 110,886 | **147%** | **5.56 µs** | 7.16 µs | **0.78x** |
+| WSS + permessage-deflate，4 KiB | **128,980** | uWebSockets 42,626 | **303%** | **7.34 µs** | 22.50 µs | **0.33x** |
+
+方向与基准一致：明文两格余量更小、压缩两格余量更大。**这些 QPS 与上表不可比**——不同窗口；只有这张表内部的比值有意义。
+
 ## 与其他库的区别
 
 一句话：**libuv 之上的 C++23 协程网络栈**，不是「又一个 RAII 封装」。除 TCP/UDP/管道/KCP/HTTP/WS 之外，它还带 ICE/STUN/TURN 穿透、信令通道和 PCDN 块缓存——这三块在 C++ 生态里没有可直接替换的实现。心智模型是 Go 的：`net.Dialer` 对应 `Dialer`，`pion` 对应 `ice::Agent`，`http.Server` 对应 `http::Server`。
@@ -60,7 +74,9 @@
 | **uvw** | libuv 的 RAII 封装，header-only，C++17 | uvpp 加了协程（`Task`/`Channel`/`WaitGroup`/`UVPP_GO`）、跨六种传输统一的 `Client`/`Server`/`Session` 门面、HTTP/WS/KCP、ICE 与信令 |
 | **Boost.Asio（+ Beast）** | 成熟反应器、执行器与生态；HTTP/WS 用 Beast | 没有模板膨胀税；只有一套错误模型（`int` 错误码 + `Result<T>`，全库无异常，CI 强制）；KCP 与 NAT 穿透内置，Asio 需要自己拼 |
 | **Drogon / Pistache** | 全家桶式 HTTP 框架（路由、ORM、模板、AOP） | uvpp 只做传输与协议，不带 ORM 与模板；换来的是管道/KCP/UDP/WS 与 NAT 穿透，这些 Drogon 没有 |
-| **libjuice / libnice + coturn** | ICE、TURN，纯 C | uvpp 内置 ICE（RFC 8445）、RFC 5780 映射/过滤行为探测、NAT-PMP/PCP 与 TURN 客户端，与信令、各传输共用同一套协程层和错误模型 |
+| **libjuice / libnice + coturn** | ICE、TURN，纯 C | uvpp 内置 ICE（RFC 8445）、RFC 5780 映射/过滤行为探测、IPv6 SSDP 发现与 IGDv2 针孔、NAT-PMP/PCP 与 TURN 客户端，与信令、各传输共用同一套协程层和错误模型 |
+| **brpc / gRPC** | 带 IDL、流式与代码生成的完整 RPC 框架 | uvpp 只有一个小巧的请求/响应 + 通知 RPC，跑在任意 `Stream`（TCP、KCP、TLS、管道）上，不需要 protobuf 或 HTTP/2 那套机械——够做内部控制通道，且与数据面同一个 loop |
+| **用一堆库拼** | Prometheus client、S3 SDK、Consul client、日志库，各自带自己的 loop 和线程池 | uvpp 的 `observability` 与 `integrations` 就是同一套协程栈：带抓取端点的指标、追踪、结构化/MMAP 日志、S3（SigV4）、Consul、Elasticsearch 与 Prometheus remote-write，都跑在你已经在跑的 loop 上 |
 | **Seastar** | share-nothing 极限吞吐 | uvpp 用 libuv loop + `LoopPool`（每个 worker 一个 `SO_REUSEPORT` 监听），跑在 Windows/macOS/iOS/Android 上，且不需要内核调参 |
 | **nginx / 手写 epoll** | 成熟、稳定、无依赖的 HTTP 服务器与事件循环 | 单核 HTTP 上 uvpp 是 nginx 的 **149%**、CPU 只要 **0.64x**；裸回声上是手写 epoll 参考实现的 **164%**（见上一节）——而同一套代码还能加 WebSocket、自定义二进制协议和 NAT 穿透 |
 
@@ -75,7 +91,8 @@
 ## 适用场景
 
 - **长连接网关 / 前端**：HTTP/1.1、WebSocket 与自己的二进制协议跑在一个 loop 上，配 `Session`/`GracefulStop` 收尾。
-- **P2P 与 NAT 穿透**：ICE（RFC 8445）、STUN 行为探测（RFC 5780）、TURN 客户端、NAT-PMP / PCP——不用拼 libjuice + coturn。
+- **P2P 与 NAT 穿透**：ICE（RFC 8445）、STUN 行为探测（RFC 5780）、TURN 客户端、NAT-PMP / PCP、IPv4 **与** IPv6 SSDP 发现（`ff02::c` 上的防火墙 ST、IGDv2 `AddPinhole` / 续期 / 释放）——不用拼 libjuice + coturn。
+- **不止一个核**：`LoopPool` + `UV_TCP_REUSEPORT` 让每个 worker 在同一端口上各有一个监听器；`examples/web/pooled_ws_server.cc` 就是压测用的回声服务加这两行（`--workers N`）。
 - **自有协议的服务端**：`tlv` 标签编解码、`Codec` 分帧、过滤器链、KCP 可靠 UDP——都在与 TCP 相同的 `Stream` 抽象之后。
 - **跨平台一致**：Windows x86_64、Linux x86_64/aarch64、Android arm64-v8a、macOS arm64、iOS arm64——一套 CMake。
 - **Go 风格的 C++**：`Task` / `Channel` / `Select` / `Context` / `ErrGroup` / `WaitGroup`，协程帧随作用域销毁。

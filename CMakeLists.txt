@@ -36,7 +36,7 @@ set(_uvpp_composed_version "${_uvpp_version_major}.${_uvpp_version_minor}.${_uvp
 
 project(uvpp
   VERSION "${_uvpp_composed_version}"
-  DESCRIPTION "RAII / smart-pointer C++ wrapper around libuv"
+  DESCRIPTION "Coroutine-first C++23 network stack on libuv: transports, HTTP/WebSocket, P2P/ICE, RPC, PCDN, observability"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
   LANGUAGES C CXX)
 

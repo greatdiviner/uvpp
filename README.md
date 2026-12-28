@@ -2,13 +2,14 @@
 
 **A C++23 coroutine network stack built on libuv.** Handles are `std::shared_ptr`-owned and close on destruction; the coroutine layer (`Task` / `Channel` / `WaitGroup` / `UVPP_GO` / `UVPP_DEFER` / `Select`) reads like Go; **the library never uses C++ exceptions** — errors are libuv's negative error codes and `uvpp::Result<T>`, nothing else.
 
-One API for TCP, UDP, Unix pipes, KCP, HTTP/1.1, WebSocket, TLS, DTLS 1.2, ICE / STUN / TURN, NAT-PMP / PCP, a signaling channel and a PCDN resource catalog.
+One API for TCP, UDP, Unix pipes, KCP, HTTP/1.1, WebSocket, TLS, DTLS 1.2, ICE / STUN / TURN (IPv4 *and* IPv6, including IGDv2 firewall pinholes), NAT-PMP / PCP, a small request/response + notification RPC, a signaling channel and a PCDN block cache — plus the service-layer pieces around them: rate limiting, circuit breakers, FEC, quality probes, metrics / tracing / structured logs, and S3, Consul, Elasticsearch and Prometheus remote-write clients.
 
 [中文](README.zh-CN.md) · [Full API reference](docs/API-REFERENCE.md) · [Design](docs/DESIGN.md) · [Benchmarks](docs/BENCH-IO-PATH.md) · [Eight-scenario method](docs/BENCH-E2E.md) · [Changelog](CHANGELOG.md)
 
 ## At a glance
 
-- **What it is**: not "another RAII wrapper for libuv", but a coroutine-first network stack — one `Stream` / `Client` / `Server` / `Session` shape across six transports, one error model (`int` codes + `Result<T>`, zero exceptions, enforced in CI), and protocol layers (HTTP/1.1, WebSocket, KCP, TLS) on top of the same loop.
+- **What it is**: not "another RAII wrapper for libuv", but a coroutine-first network stack — one `Stream` / `Client` / `Server` / `Session` shape across six transports, one error model (`int` codes + `Result<T>`, zero exceptions, enforced in CI), and protocol layers (HTTP/1.1, WebSocket, KCP, TLS, RPC) on top of the same loop.
+- **Twelve modules, one dependency**: `core` (coroutines, buffers, codecs, `LoopPool`), `transport` (TCP/UDP/pipe/KCP/TLS/DTLS), `web` (HTTP/WS client+server), `p2p` (ICE/STUN/TURN, NAT, IPv6), `rpc`, `signaling`, `pcdn`, `store`, `resilience` (rate limit, breaker, FEC, quality), `observability` (metrics, tracing, logs), `integrations` (S3/Consul/ES/Prometheus), `platform`. libuv is the only third-party runtime dependency.
 - **Where it wins**: against the strongest competitor *in each scenario*, on eight measured workloads it is ahead in six (**122%–212% QPS**) and level in two (99% and 106%). In **every** scenario it spends less CPU per request than the competitor, or the same: **0.45x–1.09x**.
 - **Biggest margins**: WebSocket/WSS with `permessage-deflate` is **2.0–2.1x** uWebSockets at **0.45–0.47x** its CPU; plain HTTP/1.1 keep-alive is **149%** of nginx at **0.64x** its CPU.
 - **Why**: the wins are made of syscalls, not micro-tricks. uvpp coalesces writes (one `write` covers many responses) and reads straight out of libuv's buffer, so `sys` time is **3.4–4.5 µs/request against nginx's 6.6–7.6 µs**; on compression it honours the `no_context_takeover` the client actually asked for, which uWebSockets does not.
@@ -51,6 +52,19 @@ How to read those numbers:
 - io_uring was measured and rejected (1.23x peak, 0.95x median on sockets), so the transport was not replaced. Going past these numbers means changing the premise: more cores (`LoopPool` + `UV_TCP_REUSEPORT`, code path already there) rather than more micro-optimisation.
 - Beyond the eight scenarios, measured in an earlier window: raw TCP echo 64 B round trip **220,517 QPS** against a hand-written epoll reference (~200 lines of C) 134,375 QPS, **164%**. Method and raw per-round data: [`docs/BENCH-IO-PATH.md`](docs/BENCH-IO-PATH.md).
 
+### Latest re-check (2026-12-28)
+
+The table above is the recorded baseline window. On 2026-12-28 the WebSocket half was re-measured in a fresh window with the same script; the HTTP half **could not be judged** that day — `pairbench.sh` returned `noise too large` on all four HTTP cells (qps MAD up to 66 µs-equivalent, this VM was sharing cores), so those numbers were not used.
+
+| Scenario (2026-12-28 window) | uvpp QPS | uWebSockets QPS | QPS | uvpp CPU/req | uWS CPU/req | CPU |
+| --- | --- | --- | --- | --- | --- | --- |
+| WebSocket echo, 4 KiB frame | 267,485 | 258,937 | 103% | 2.66 µs | **2.50 µs** | 1.06x |
+| WebSocket + permessage-deflate, 4 KiB | **129,976** | uWebSockets 44,448 | **292%** | **6.94 µs** | 21.62 µs | **0.32x** |
+| WSS echo, 4 KiB frame | **163,540** | uWebSockets 110,886 | **147%** | **5.56 µs** | 7.16 µs | **0.78x** |
+| WSS + permessage-deflate, 4 KiB | **128,980** | uWebSockets 42,626 | **303%** | **7.34 µs** | 22.50 µs | **0.33x** |
+
+Same direction as the baseline, with less headroom on the plaintext cells and more on compression. **These QPS are not comparable with the table above** — different window; only the ratios inside this second table mean anything.
+
 ## How it differs from other libraries
 
 In one line: **a C++23 coroutine network stack on top of libuv**, not "yet another RAII wrapper". Beyond TCP/UDP/pipe/KCP/HTTP/WS it ships ICE/STUN/TURN traversal, a signaling channel and a PCDN block cache — three things the C++ ecosystem has no drop-in replacement for. The mental model is Go's: `net.Dialer` maps to `Dialer`, `pion` to `ice::Agent`, `http.Server` to `http::Server`.
@@ -60,7 +74,9 @@ In one line: **a C++23 coroutine network stack on top of libuv**, not "yet anoth
 | **uvw** | RAII wrappers for libuv, header-only, C++17 | uvpp adds coroutines (`Task`/`Channel`/`WaitGroup`/`UVPP_GO`), a uniform `Client`/`Server`/`Session` facade across six transports, HTTP/WS/KCP, ICE and signaling |
 | **Boost.Asio (+ Beast)** | Mature reactor, executors and ecosystem; HTTP/WS via Beast | No template-expansion tax; one error model only (`int` error codes + `Result<T>`, no exceptions anywhere, enforced in CI); KCP and NAT traversal built in, which Asio makes you assemble yourself |
 | **Drogon / Pistache** | Batteries-included HTTP frameworks (routing, ORM, templates, AOP) | uvpp is transport and protocol only, no ORM or templates; in exchange it gives you pipe/KCP/UDP/WS and NAT traversal, which Drogon does not |
-| **libjuice / libnice + coturn** | ICE, TURN, plain C | uvpp includes ICE (RFC 8445), RFC 5780 mapping/filtering behavior discovery, NAT-PMP/PCP and a TURN client, sharing one coroutine layer and one error model with signaling and transports |
+| **libjuice / libnice + coturn** | ICE, TURN, plain C | uvpp includes ICE (RFC 8445), RFC 5780 mapping/filtering behavior discovery, IPv6 SSDP discovery with IGDv2 pinholes, NAT-PMP/PCP and a TURN client, sharing one coroutine layer and one error model with signaling and transports |
+| **brpc / gRPC** | Rich RPC frameworks with IDL, streaming and code generation | uvpp ships a small request/response + notification RPC that runs over any `Stream` (TCP, KCP, TLS, pipe) with no protobuf or HTTP/2 machinery — enough for internal control channels, and it shares the loop with the data path |
+| **Assembled from libraries** | Prometheus client, S3 SDK, Consul client, log library, each with its own loop and thread pool | uvpp's `observability` and `integrations` modules are the same coroutine stack: metrics with a scrape endpoint, tracing, structured/MMAP logs, S3 (SigV4), Consul, Elasticsearch and Prometheus remote-write, all on the loop you already run |
 | **Seastar** | Share-nothing maximum throughput | uvpp uses a libuv loop + `LoopPool` (one `SO_REUSEPORT` listener per worker), runs on Windows/macOS/iOS/Android, and needs no kernel tuning |
 | **nginx / raw epoll** | Mature, stable, dependency-free HTTP server and event loop | uvpp is **149%** of nginx on single-core HTTP at **0.64x** the CPU, and **164%** of a hand-written epoll reference on raw echo (previous section) — and the same codebase can add WebSocket, a custom binary protocol and NAT traversal |
 
@@ -75,7 +91,9 @@ In one line: **a C++23 coroutine network stack on top of libuv**, not "yet anoth
 ## Where it fits
 
 - **Long-connection gateways / front ends**: HTTP/1.1, WebSocket and your own binary protocol on one loop, with a `Session`/`GracefulStop` shell to wind down.
-- **P2P and NAT traversal**: ICE (RFC 8445), STUN behavior discovery (RFC 5780), a TURN client, NAT-PMP / PCP — no libjuice + coturn assembly required.
+- **P2P and NAT traversal**: ICE (RFC 8445), STUN behavior discovery (RFC 5780), a TURN client, NAT-PMP / PCP, IPv4 **and** IPv6 SSDP discovery (the firewall ST over `ff02::c`, IGDv2 `AddPinhole` / renewal / release) — no libjuice + coturn assembly required.
+- **More than one core**: `LoopPool` + `UV_TCP_REUSEPORT` puts one listener per worker on the same port; `examples/web/pooled_ws_server.cc` is the echo server from the benchmarks with those two lines added (`--workers N`).
+- **Service plumbing**: circuit breakers, token-bucket rate limits, bandwidth estimation, FEC, quality probes and traffic shaping live in `resilience`; metrics, tracing and structured logs in `observability`; they all run on the same loop and none of them needs a thread pool.
 - **Servers with your own protocol**: `tlv` tagged-field codec, `Codec` framing, filter chains, KCP reliable UDP transport — all behind the same `Stream` abstraction as TCP.
 - **Consistent cross-platform**: Windows x86_64, Linux x86_64/aarch64, Android arm64-v8a, macOS arm64, iOS arm64 — one CMake setup.
 - **Go-style C++**: `Task` / `Channel` / `Select` / `Context` / `ErrGroup` / `WaitGroup`, coroutine frames destroyed with their scope.
