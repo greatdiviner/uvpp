@@ -344,6 +344,11 @@ TlsContext::TlsContext(TlsOptions options, int* error) : impl_(new Impl) {
     return;
   }
   SSL_CTX_set_min_proto_version(impl_->ctx, TLS1_2_VERSION);
+  // Deliberately *not* SSL_CTX_set_read_ahead: it only pays off when the read
+  // BIO always holds a whole record (uSockets feeds it from a 512 KiB loop
+  // buffer). Feeding it what one `recv` returned means a partial record costs a
+  // second pass through the record layer, and it measured 1.28 -> 2.0 us of user
+  // time per 64 B echo message.
   SSL_CTX_set_options(impl_->ctx, SSL_OP_NO_COMPRESSION);
 #if defined(SSL_OP_NO_RENEGOTIATION)
   SSL_CTX_set_options(impl_->ctx, SSL_OP_NO_RENEGOTIATION);
@@ -655,10 +660,118 @@ class FdWaitAwaiter {
 }  // namespace
 #endif
 
+namespace {
+
+/// Per-connection ciphertext transport for OpenSSL, the same shape uSockets
+/// uses: the BIO is the socket, not a buffer in front of it.
+///
+/// Only the read half is a transport BIO: it hands OpenSSL a view of the
+/// ciphertext libuv just delivered, so a record is decrypted without first being
+/// copied into a second buffer (`BIO_write` into a memory BIO was that copy).
+///
+/// The write half deliberately stays a memory BIO. uSockets writes each record
+/// straight to the socket from its BIO write callback, but that gives up the one
+/// thing that matters most here: the memory BIO merges the records of a
+/// pipelined batch into a single `write`. Measured on this machine, sending per
+/// record costs 1 `write` per message instead of 0.26 - about 6.5 us of syscall
+/// each - and 19% of throughput. Zero copy on the write side is not worth a
+/// syscall.
+struct TlsBio {
+  Stream* inner = nullptr;
+  /// Ciphertext handed to OpenSSL but not read yet.
+  const char* in = nullptr;
+  std::size_t in_len = 0;
+  std::size_t in_off = 0;
+  std::size_t PendingIn() const { return in_len - in_off; }
+};
+
+int BioCreate(BIO* bio) {
+  BIO_set_init(bio, 1);
+  BIO_set_data(bio, nullptr);
+  return 1;
+}
+
+int BioDestroy(BIO* bio) {
+  // The state lives in the stream, not in the BIO: nothing to release here.
+  BIO_set_data(bio, nullptr);
+  BIO_set_init(bio, 0);
+  return 1;
+}
+
+int BioRead(BIO* bio, char* dst, int length) {
+  auto* state = static_cast<TlsBio*>(BIO_get_data(bio));
+  if (state == nullptr || length <= 0) return 0;
+  const std::size_t available = state->PendingIn();
+  if (available == 0) {
+    // "Would block", not EOF: EOF is what the inner stream says.
+    BIO_set_flags(bio, BIO_FLAGS_SHOULD_RETRY | BIO_FLAGS_READ);
+    return -1;
+  }
+  std::size_t take = static_cast<std::size_t>(length);
+  if (take > available) take = available;
+  std::memcpy(dst, state->in + state->in_off, take);
+  state->in_off += take;
+  return static_cast<int>(take);
+}
+
+long BioCtrl(BIO* bio, int cmd, long num, void* ptr) {
+  (void)bio;
+  (void)num;
+  (void)ptr;
+  switch (cmd) {
+    case BIO_CTRL_FLUSH:
+      return 1;
+    case BIO_CTRL_DUP:
+      return 1;
+    default:
+      // PENDING/WPENDING/EOF are never asked of us: the stream queries TlsBio
+      // directly, and there is no buffer inside the BIO whose size it could
+      // report.
+      return 0;
+  }
+}
+
+BIO_METHOD* CustomBioMethod() {
+  static BIO_METHOD* method = [] {
+    BIO_METHOD* made =
+        BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "uvpp ciphertext transport");
+    BIO_meth_set_read(made, BioRead);
+    BIO_meth_set_ctrl(made, BioCtrl);
+    BIO_meth_set_create(made, BioCreate);
+    BIO_meth_set_destroy(made, BioDestroy);
+    return made;
+  }();
+  return method;
+}
+
+}  // namespace
+
 struct TlsStream::Impl {
   SSL* ssl = nullptr;
   BIO* rbio = nullptr;  // owned by `ssl` once SSL_set_bio ran
   BIO* wbio = nullptr;
+  /// Ciphertext state for the custom BIO pair. Unused when `mem_rbio` is set.
+  TlsBio bio;
+  /// The read side of `direct_fd_io` keeps a memory BIO (that mode hands the
+  /// read side to a socket BIO). It is opt-in and measured slower, so the fast
+  /// path is not complicated for it.
+  bool mem_rbio = false;
+
+  /// Ciphertext bytes handed to OpenSSL but not yet read.
+  std::size_t PendingIn() {
+    if (mem_rbio) return rbio != nullptr ? static_cast<std::size_t>(BIO_ctrl_pending(rbio)) : 0;
+    return bio.PendingIn();
+  }
+  /// Ciphertext produced by OpenSSL but not yet on the wire.
+  ///
+  /// The write side stays a memory BIO on purpose: it is what merges the
+  /// records of a pipelined batch into a single `write`, and on this machine one
+  /// syscall (about 6.5 us) is worth far more than the 4 KiB copy it costs.
+  /// Sending each record inside `SSL_write` measured 1 `write` per message
+  /// instead of 0.26, and -19% throughput.
+  std::size_t PendingOut() {
+    return wbio != nullptr ? static_cast<std::size_t>(BIO_ctrl_pending(wbio)) : 0;
+  }
   /// Reused between records. A TLS record for a 4 KiB write used to allocate a
   /// fresh string per flush, which at 70k messages/s is 70k mallocs/s for no
   /// reason; the buffer keeps its capacity across records.
@@ -706,21 +819,39 @@ TlsStream::TlsStream(std::shared_ptr<Stream> inner, std::shared_ptr<TlsContext> 
     if (error != nullptr) *error = UV_ENOMEM;
     return;
   }
-  impl_->rbio = BIO_new(BIO_s_mem());
-  impl_->wbio = BIO_new(BIO_s_mem());
-  if (impl_->rbio == nullptr || impl_->wbio == nullptr) {
-    if (impl_->rbio != nullptr) BIO_free(impl_->rbio);
-    if (impl_->wbio != nullptr) BIO_free(impl_->wbio);
-    impl_->rbio = nullptr;
-    impl_->wbio = nullptr;
-    SSL_free(impl_->ssl);
-    impl_->ssl = nullptr;
-    if (error != nullptr) *error = UV_ENOMEM;
-    return;
+  impl_->mem_rbio = context_->options().direct_fd_io;
+  if (impl_->mem_rbio) {
+    impl_->rbio = BIO_new(BIO_s_mem());
+    impl_->wbio = BIO_new(BIO_s_mem());
+    if (impl_->rbio == nullptr || impl_->wbio == nullptr) {
+      if (impl_->rbio != nullptr) BIO_free(impl_->rbio);
+      if (impl_->wbio != nullptr) BIO_free(impl_->wbio);
+      impl_->rbio = nullptr;
+      impl_->wbio = nullptr;
+      SSL_free(impl_->ssl);
+      impl_->ssl = nullptr;
+      if (error != nullptr) *error = UV_ENOMEM;
+      return;
+    }
+    // An empty read BIO must read as "would block", not as EOF: EOF is what the
+    // inner stream says, never the buffer we have not filled yet.
+    BIO_set_mem_eof_return(impl_->rbio, -1);
+  } else {
+    impl_->bio.inner = inner_.get();
+    impl_->rbio = BIO_new(CustomBioMethod());
+    impl_->wbio = BIO_new(BIO_s_mem());
+    if (impl_->rbio == nullptr || impl_->wbio == nullptr) {
+      if (impl_->rbio != nullptr) BIO_free(impl_->rbio);
+      if (impl_->wbio != nullptr) BIO_free(impl_->wbio);
+      impl_->rbio = nullptr;
+      impl_->wbio = nullptr;
+      SSL_free(impl_->ssl);
+      impl_->ssl = nullptr;
+      if (error != nullptr) *error = UV_ENOMEM;
+      return;
+    }
+    BIO_set_data(impl_->rbio, &impl_->bio);
   }
-  // An empty read BIO must read as "would block", not as EOF: EOF is what the
-  // inner stream says, never the buffer we have not filled yet.
-  BIO_set_mem_eof_return(impl_->rbio, -1);
   SSL_set_bio(impl_->ssl, impl_->rbio, impl_->wbio);
   // Deliberately not SSL_MODE_RELEASE_BUFFERS: that frees the read buffer once a
   // record is drained, so the next record pays a fresh ~17 KiB malloc. uWS does
@@ -917,14 +1048,15 @@ Task<Result<void>> TlsStream::PumpCiphertext(CancelToken token) {
   if (prof_on) Prof().recv += __builtin_ia32_rdtsc() - t_recv;
   if (!appended) co_return Error(appended.error());
   if (*appended == 0) co_return Result<void>{};
-  int wrote = 0;
-  if (prof_on) {
-    const unsigned long long t = __builtin_ia32_rdtsc();
-    wrote = BIO_write(impl_->rbio, in.data(), static_cast<int>(in.size()));
-    Prof().bio_write += __builtin_ia32_rdtsc() - t;
-  } else {
-    wrote = BIO_write(impl_->rbio, in.data(), static_cast<int>(in.size()));
+  if (!impl_->mem_rbio) {
+    // No copy: the read BIO reads straight out of this buffer, and it stays
+    // alive until the next pump (nothing is retained past `PendingIn() == 0`).
+    impl_->bio.in = in.data();
+    impl_->bio.in_len = in.size();
+    impl_->bio.in_off = 0;
+    co_return Result<void>{};
   }
+  const int wrote = BIO_write(impl_->rbio, in.data(), static_cast<int>(in.size()));
   if (wrote <= 0) {
     co_return Error(UV_ENOMEM);
   }
@@ -998,7 +1130,7 @@ bool TlsStream::FlushPendingNow() {
 bool TlsStream::FlushBatchNow() {
   if (impl_ == nullptr) return true;
   const bool nothing_pending =
-      impl_->out_plain.empty() && (impl_->wbio == nullptr || BIO_ctrl_pending(impl_->wbio) <= 0);
+      impl_->out_plain.empty() && impl_->PendingOut() == 0;
   if (nothing_pending) return true;
   if (!FlushPendingNow()) return false;
   if (impl_->flush_armed) {
@@ -1086,7 +1218,7 @@ Task<Result<void>> TlsStream::Handshake(CancelToken token) {
       }
       // Only go back to the socket when OpenSSL has nothing buffered, otherwise
       // the remaining records are already in hand.
-      if (BIO_ctrl_pending(impl_->rbio) == 0) {
+      if (impl_->PendingIn() == 0) {
         auto pumped = co_await PumpCiphertext(work);
         if (!pumped) co_return map_failure(pumped.error());
       }
@@ -1135,7 +1267,7 @@ Task<Result<std::string>> TlsStream::ReadChunk(CancelToken token) {
       // Post-read traffic (key update, session tickets) must not sit in the BIO
       // until the next write, but it does not need a synchronous write either:
       // arming the hook lets it leave with the next batch.
-      if (BIO_ctrl_pending(impl_->wbio) > 0) ScheduleFlush();
+      if (impl_->PendingOut() > 0) ScheduleFlush();
       co_return std::string(plain.data(), static_cast<std::size_t>(n));
     }
     const int ssl_error = SSL_get_error(impl_->ssl, n);
@@ -1202,7 +1334,7 @@ Task<Result<std::size_t>> TlsStream::ReadInto(std::string& dst, CancelToken toke
         {
           const bool p = kTlsProf;
           TlsProfTimer t(p ? &Prof().pend : nullptr);
-          avail = BIO_ctrl_pending(impl_->rbio);
+          avail = static_cast<long>(impl_->PendingIn());
         }
         if (avail <= 0) break;
         int more = 0;
@@ -1219,7 +1351,7 @@ Task<Result<std::size_t>> TlsStream::ReadInto(std::string& dst, CancelToken toke
           dst.append(plain.data(), static_cast<std::size_t>(more));
         }
       }
-      if (BIO_ctrl_pending(impl_->wbio) > 0 || !impl_->out_plain.empty()) ScheduleFlush();
+      if (impl_->PendingOut() > 0 || !impl_->out_plain.empty()) ScheduleFlush();
       co_return dst.size() - before;
     }
     const int ssl_error = SSL_get_error(impl_->ssl, n);
@@ -1275,7 +1407,7 @@ Task<Result<std::size_t>> TlsStream::WriteSome(const char* data, std::size_t siz
       // write() and possibly one loop turn per message; holding them until the
       // read path blocks, the loop turn ends, or the buffer crosses the eager
       // threshold turns N writes into one.
-      if (BIO_ctrl_pending(impl_->wbio) >= static_cast<long>(kEagerFlushBytes)) {
+      if (impl_->PendingOut() >= kEagerFlushBytes) {
         auto flushed = co_await FlushPending(token);
         if (!flushed) co_return Error(flushed.error());
       } else {
@@ -1338,7 +1470,7 @@ int TlsStream::TryAppendParts(std::span<const std::string_view> parts) {
   std::size_t total = 0;
   for (const std::string_view part : parts) total += part.size();
   if (total == 0) return 0;
-  const auto held = static_cast<std::size_t>(BIO_ctrl_pending(impl_->wbio));
+  const std::size_t held = impl_->PendingOut();
   if (held + total >= kEagerFlushBytes) return UV_EAGAIN;
 
   // Two segments must still become one TLS record: two SSL_write calls would add
