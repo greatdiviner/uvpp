@@ -147,6 +147,12 @@ struct nat_profile {
   nat_probe_result p2;
   nat_probe_result p3;
   nat_probe_result filter_change_port;
+  /// Address family of the probed socket (AF_INET / AF_INET6; 0 if unknown).
+  int family = 0;
+  /// RTT of the base P0 binding probe; 0 when unanswered.
+  std::uint32_t rtt_ms = 0;
+  /// clock::uptime_ns() timestamp when the probe finished (0 if unavailable).
+  std::uint64_t probed_at_ns = 0;
 };
 
 }  // namespace uvpp::p2p

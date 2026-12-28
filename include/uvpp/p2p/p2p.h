@@ -201,6 +201,15 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
   Task<Result<nat_profile>> DiscoverNatProfile(const stun::Server& server,
                                                NatProbeOptions options = {},
                                                CancelToken token = {});
+  /// Cached wrapper around DiscoverNatProfile(): returns a fresh cached profile
+  /// for the server's family when one exists (TTL 600 s, `clock::uptime_ns()`),
+  /// otherwise probes once, stores the result and returns it.  Call
+  /// NatProfileCache::InvalidateOnNetworkChange() on route/network changes and
+  /// consult ReprobeReason()/RecordConnectResult() for failure-triggered probes.
+  Task<Result<nat_profile>> DiscoverNatProfileCached(const stun::Server& server,
+                                                     NatProbeOptions options,
+                                                     NatProfileCache& cache,
+                                                     CancelToken token = {});
   /// 一次性把"我该怎么告诉服务端"算齐：行为 + srflx + 映射。
   Task<Result<NatReport>> Probe(const stun::Server& server, bool try_mapping = true,
                                CancelToken token = {});

@@ -1,0 +1,264 @@
+# PLAN-PORT-MAPPING：端口映射设备发现与多协议端口映射能力
+
+> 状态：**规划中（未实施；2026-12-28 加入开发计划）**。排期 **v5.22.0–v5.25.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
+> 输入需求：补充端口映射设备发现能力，补充缺失的各种端口映射能力，增强设备 P2P 打洞成功率。
+
+---
+
+## 1. 结论前置与现状盘点
+
+现有 `include/uvpp/p2p/nat.h` / `src/p2p/nat.cc` 已实现：
+
+- **NAT-PMP（RFC 6886）**：`nat::Pmp` 的 `ExternalAddress` / `Map` / `Unmap`，公开线格式 `PmpEncode*` / `DecodePmp*`；`p2p::Socket::ExternalAddress` / `MapPort` 复用主 UDP socket 发 NAT-PMP（保证映射落在真正收发数据的端口）。
+- **PCP（RFC 6887）`MAP` 仅 IPv4**：`nat::Pcp` 独立 socket 的 `Map`/`Unmap`；`Pcp::Create` 遇 IPv6 网关返回 `UV_ENOTSUP`。
+- **默认网关**：`FindDefaultGatewayIpv4()` 读取 IPv4 默认路由（Linux/Android `/proc/net/route`、macOS/iOS `PF_ROUTE`、Windows `GetBestRoute`）。
+- **测试**：`tests/unit/p2p/test_nat.cc` 用本地假网关覆盖 NAT-PMP/PCP 正常、拒绝、重传、取消、nonce/错误、IPv6 不支持。
+
+明确缺失（本计划补齐）：
+
+| 缺口 | 影响 |
+|---|---|
+| 没有统一**端口映射设备发现**：不会主动判断局域网网关到底支持 NAT-PMP / PCP / UPnP IGD（v1/v2）中的哪一种，协议探测与回退靠调用方硬编码 | 家庭路由器大多只开 UPnP IGD 或只开 PCP；盲选一种协议导致映射经常失败，只能退回中继 |
+| **UPnP IGD 完全未实现**（无 SSDP `M-SEARCH`、description XML 解析、SOAP `AddPortMapping`/`DeletePortMapping`/`GetExternalIPAddress`/`GetGenericPortMappingEntry`、IGDv2 `WANIPConnection:2`） | 失去覆盖面最广的家宽端口映射通路 |
+| **PCP 能力不全**：仅 `MAP` v4；缺 IPv6 pinhole、`ANNOUNCE`、`PEER`（端口集/对端显式映射）、`THIRD_PARTY`/`FILTER` 受控选项、结果码细分与重试抖动 | IPv6-only / 双栈网络无法通过 PCP 开 pinhole；对称 NAT 下无法用 PEER 提高可预测性 |
+| **NAT-PMP/PCP 未接入统一管理**：`Socket::MapPort` 只发 NAT-PMP，不会自动升级 PCP；没有租约续期、端口冲突重试、协议回退、失败熔断 | 映射过期后对端候选失效；网关不支持 NAT-PMP 时即使支持 PCP 也不可用 |
+| **映射结果未接入候选生成/打洞**：映射出的外网端点没有作为可直连候选注入 P2P；没有按映射协议做端口保持/预测/重试；映射丢失无重测触发 | 已有映射没有转化为打洞成功率；NAT 变化/租约失效后仍用旧候选 |
+| **可观测性不足**：无发现耗时、各协议尝试/拒绝/超时、租约到期/续期、外部端口冲突、映射生命周期指标 | 线上无法判断是网关不支持、被拒绝、租约过期还是防火墙拦截 |
+| **平台差异**未收口：Android 多网络/蜂窝切换、iOS 本地网络权限、Windows 多默认网关、IPv6 网关发现 | 移动端/双网卡主机上发现到错误网关或无法发现 |
+
+---
+
+## 2. 目标与非目标
+
+**目标：**
+
+1. **发现**：给定 Loop 和可选配置，在一次预算内发现本机可达的端口映射设备（NAT-PMP、PCP、UPnP IGDv1/v2，按平台可配置开关），输出结构化设备列表与能力（协议、地址族、TCP/UDP、最大租期、控制 URL、可信度/优先级）。
+2. **映射**：统一 `PortMapper` 选择可用协议完成映射；**NAT-PMP/PCP 必须从 `p2p::Socket` 主 UDP socket 发出**（映射绑定源端口，测试与生产一致）；UPnP 通过网关控制面 SOAP 映射到主 socket 的本地端口，不要求从主 socket 发 SOAP。
+3. **续期与回退**：租约按授予时长的一半在 `clock::uptime_ns()` 上续期；网关拒绝/超时/协议不支持时按确定顺序回退且对失败协议做短期熔断；网络变更立即失效重发现；映射丢失回调通知 P2P 重测/降级。
+4. **打洞增强**：映射成功后的外网端点进入 P2P 直连候选并标注来源（NAT-PMP/PCP/UPnP/STUN）；在对称 NAT + PCP/UPnP 支持的场景优先使用固定外部端口（端口保持），减少随机端口不可预测性；映射失败不阻塞原有打洞/中继路径。
+5. **可测与可诊断**：全部协议编解码/状态机纯逻辑无网络可测；假网关/假 SSDP/假 SOAP 服务端覆盖；结构化指标与日志事件；不新增 C++ 异常、不引入第三方依赖。
+
+**非目标：**
+
+- 不做通用 UPnP 设备控制/媒体服务，不做 SSDP 全网设备发现以外的服务发现；
+- 不绕过网关鉴权、不实现端口映射的远程管理；
+- 默认不启用 `THIRD_PARTY`、不开放任意 `FILTER` 规则、不做公网端口扫描；
+- 不替代 TURN 中继；映射失败时中继仍为兜底；
+- 不修改公网标准 STUN/TURN 服务。
+
+---
+
+## 3. 架构与模块落点（不新增顶层平行目录）
+
+| 能力 | 公共头 / 源文件 | 说明 |
+|---|---|---|
+| 现有 NAT-PMP / PCP | `include/uvpp/p2p/nat.h`、`src/p2p/nat.cc` | 保留现有 API/线格式；扩展 `nat::` 能力 |
+| 端口映射设备发现 | 新增 `include/uvpp/p2p/nat_gateway.h`、`src/p2p/nat_gateway.cc` | `nat::GatewayDiscovery`：并发探测 NAT-PMP/PCP/SSDP；统一结果与缓存 |
+| UPnP IGD 编解码/客户端 | 新增 `include/uvpp/p2p/nat_upnp.h`、`src/p2p/nat_upnp.cc` | SSDP M-SEARCH/响应、XML description 解析、SOAP Action 编解码、极简 HTTP/1.1 control 请求（走 `transport`，不依赖 `web`，满足层检查 `p2p` 允许集合） |
+| 统一映射管理 | 新增 `include/uvpp/p2p/port_mapper.h`、`src/p2p/port_mapper.cc` | 协议选择、租约续期、回退/熔断、状态机、事件与统计 |
+| P2P 主 socket 接入 | `include/uvpp/p2p/p2p.h`、`src/p2p/p2p.cc` | 复用 `Socket` 已有主 UDP 分发：NAT-PMP/PCP 线格式在主 socket 收发；暴露 `MapPortAuto` / `ReleasePortMapping` / 映射状态与回调 |
+| 候选/打洞集成 | `include/uvpp/p2p/nat_discovery.h` / `.cc`、P2P 候选生成调用方 | 复用 `nat_link_strategy`；注入 mapped 外网端点候选、端口保持/预测策略；与 `PLAN-IP-NAT-DISCOVERY` 的 cache 失效联动 |
+| 独立诊断示例 | `examples/p2p/port_mapping_probe.cc`（后续） | 发现→映射→续期→卸载全流程打印 |
+
+依赖方向保持：`p2p` 仅依赖 `core/platform/transport/resilience`，**不引入 `web`**；UPnP 的 SOAP HTTP 请求使用 `transport::TcpStream`/`TcpClient`（局域网明文 HTTP，仅访问网关 `LOCATION` 同主机的 control URL），不调用 `http::Client`。SSDP 使用独立临时 UDP socket（多播 M-SEARCH 不污染主 P2P 映射），发现到网关后 NAT-PMP/PCP 映射仍走主 socket。
+
+---
+
+## 4. 数据模型（草案）
+
+```cpp
+namespace uvpp::nat {
+
+enum class mapping_protocol : std::uint8_t {
+  kUnknown = 0,
+  kNatPmp,      // RFC 6886
+  kPcp,         // RFC 6887
+  kUpnpIgd,     // UPnP IGD WANIPConnection/WANPPPConnection
+};
+
+struct gateway_device {
+  mapping_protocol protocol = mapping_protocol::kUnknown;
+  Endpoint gateway;                 // 网关地址（NAT-PMP/PCP 为默认网关:5351；UPnP 为 control 主机）
+  Endpoint control_endpoint;        // UPnP: LOCATION 解析出的 host:port；其他为空
+  std::string control_url;          // UPnP: controlURL 路径
+  std::string service_type;         // WANIPConnection:2 / WANIPConnection:1 / WANPPPConnection:1
+  std::string model_name;           // 仅诊断，不参与决策
+  bool supports_ipv4 = false;
+  bool supports_ipv6 = false;
+  bool supports_udp = true;
+  bool supports_tcp = true;
+  bool supports_peer = false;       // PCP PEER
+  std::uint32_t min_lifetime_seconds = 0;
+  std::uint32_t max_lifetime_seconds = 0;
+  std::uint16_t priority = 0;       // 越大越优先，由发现层按协议/能力给出
+  std::uint32_t rtt_ms = 0;
+  std::int32_t last_error = 0;      // 最近一次探测失败原因（0=成功）
+  bool usable = false;
+};
+
+struct gateway_discovery_options {
+  bool enable_natpmp = true;
+  bool enable_pcp = true;
+  bool enable_upnp = true;
+  std::chrono::milliseconds total_budget{1500};
+  std::chrono::milliseconds per_probe_timeout{400};
+  Endpoint explicit_gateway;        // 空=读取系统默认网关；多网卡测试可显式指定
+  bool allow_link_local_upnp = false; // 默认只接受与网关同主机的 LOCATION
+  std::uint32_t max_description_bytes = 64 * 1024;
+};
+
+struct port_mapping_request {
+  mapping_protocol preferred = mapping_protocol::kUnknown; // kUnknown = 自动选择
+  Protocol protocol = Protocol::kUdp;                     // UDP/TCP/（预留 PCP pinhole）
+  std::uint16_t internal_port = 0;                         // 0=使用主 socket 端口
+  std::uint16_t suggested_external_port = 0;               // 0=网关分配；P2P 端口保持时可指定
+  std::uint32_t lifetime_seconds = 7200;
+  std::string description;
+  bool allow_pcp_peer = false;                             // 默认关闭
+  bool allow_third_party = false;                          // 默认关闭且需显式白名单
+};
+
+enum class mapping_state : std::uint8_t {
+  kIdle = 0, kDiscovering, kMapping, kActive, kRenewing, kFailed, kClosed,
+};
+
+struct mapping_lease {
+  mapping_protocol protocol = mapping_protocol::kUnknown;
+  mapping_state state = mapping_state::kIdle;
+  Mapping mapping;                    // 复用现有 nat::Mapping
+  Endpoint external_endpoint;         // 可注入候选的外部地址:端口
+  std::uint64_t granted_at_ns = 0;    // clock::uptime_ns()
+  std::uint64_t expires_at_ns = 0;
+  std::uint64_t renewal_at_ns = 0;    // 默认一半租期，提前上限/下限夹取
+  std::uint32_t requested_lifetime_seconds = 0;
+  std::int32_t last_error = 0;
+  std::uint32_t attempt_count = 0;
+  bool from_cache = false;
+};
+
+}  // namespace uvpp::nat
+```
+
+说明：`mapping_protocol`/`gateway_device`/`port_mapping_request` 为发现与映射公共输入；`mapping_lease` 由 `PortMapper` 维护，P2P 只读快照。所有超时/租约时间使用 `clock::uptime_ns()`（不使用墙钟/`continuous`；休眠期间网关链路不存在，唤醒后按网络变化/到期触发重测）。
+
+---
+
+## 5. 分工作包
+
+### P1. 端口映射设备发现（`nat::GatewayDiscovery`）
+
+- **NAT-PMP 探测**：对默认网关 `:5351` 发 `Address Query`（已公开线格式），收到合法应答 → `kNatPmp`、记录公网地址、映射能力；网关回 `unsupported version` 立即标记不支持，不再重试；超时按 `per_probe_timeout` 只试 1 个周期，不占用 2 分钟默认重试（发现探测有总预算）。
+- **PCP 探测**：对网关 `:5351` 发最小 `MAP`（internal_port=当前主端口，lifetime 短/0 或 `ANNOUNCE` 仅用于探测，按 RFC 6887 探测可发 `ANNOUNCE` 不产生映射；若实现初期只做 `MAP` 探测，必须用可立即删除的短租约或 `lifetime=0` 的 `MAP` 请求，避免遗留映射）→ 校验 PCP 应答版本/nonce/结果码，记录 `kPcp`、IPv4/IPv6 能力、是否支持 `PEER`；`PCP` 与 `NAT-PMP` 共用 5351，按应答版本首字节区分，探测可并发但每个端点独立事务/取消。
+- **UPnP IGD 探测**：独立 UDP socket 发 SSDP `M-SEARCH`（IPv4 `239.255.255.250:1900`，可选 IPv6 `[FF02::C]:1900`），`ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1`（兼容 `:2`/`WANIPConnection`）；收集 `LOCATION`（限制同一私网/回环主机、最多 N 个、去重、大小/超时上限），用极简 HTTP GET 拉取 description XML（大小上限 64 KiB、解析深度/节点数上限、无 `DOCTYPE`/外部实体解析），查找 `WANIPConnection:2`、`WANIPConnection:1`、`WANPPPConnection:1` 的 `controlURL` + `serviceType` + `SCPDURL`；必要时 GET SCPD 确认可用 action 并读取允许的最小/最大租期；`LOCATION` 主机与网关同链路/同主机的校验防止 SSRF；**不向任意主机发 SOAP**。
+- **统一结果**：`Discover()` 在总预算内返回 `gateway_devices`（按可用性/能力/优先级排序）；发现结果按短 TTL（默认 30 min 或网络变更失效）缓存，失败协议写入负缓存（带退避）避免每次建联都做 SSDP。
+- **平台**：Linux/macOS/Windows 先走 IPv4 默认网关；Android/iOS 仅使用系统允许的本地网络接口（iOS 本地网络权限被拒返回 `UV_EACCES`，不重试风暴）；IPv6 网关发现作为后续子项（PCP over IPv6 / UPnP IPv6 control），不可用时显式记录原因。
+
+### P2. 补齐缺失的端口映射协议能力
+
+- **UPnP IGD（`nat::UpnpIgd` / `nat_upnp`）**：
+  - SOAP Action：`GetExternalIPAddress`、`AddPortMapping`、`DeletePortMapping`、`GetSpecificPortMappingEntry`、`GetGenericPortMappingEntry`；`WANIPConnection:2` 优先，失败回退 `WANIPConnection:1`/`WANPPPConnection:1`；
+  - `AddPortMapping`：`NewProtocol`（UDP/TCP）、`NewExternalPort`（0 由实现挑/遍历本地高位端口）、`NewInternalPort`（主 socket 端口）、`NewInternalClient`、`NewEnabled=1`、`NewPortMappingDescription`、`NewLeaseDuration`；解析 UPnP 错误码（718 ConflictInMappingEntry、725 OnlyPermanentLeasesSupported、726 RemoteHostOnlySupportsWildcard、401/501 等）并映射为 libuv 负错误码 + 诊断字段；
+  - 端口冲突：按配置范围（默认 49152–65535 或调用方指定）最多尝试 N 次；`726` 时改用 remote host 通配/调整字段重试；`725` 时按网关最大租期降级并标注；
+  - IPv6 pinhole（`WANIPConnection:2` 支持时）列为可选增强，默认关闭。
+- **PCP 扩展**：
+  - 解除 `Pcp::Create` 对 IPv6 网关的 `UV_ENOTSUP`：支持 IPv6 地址族与 `MAP` 的 IPv6 pinhole；
+  - `ANNOUNCE`（能力/生命周期公告）、`PEER`（显式对端地址/端口映射，受配置白名单与调用方显式开启；写入默认关闭）、`THIRD_PARTY` 默认拒绝（`UV_EACCES`），`FILTER` 仅白名单受控开放；
+  - `PCP` 结果码细分（`UNSUPP_VERSION`/`NOT_AUTHORIZED`/`NO_RESOURCES`/`UNSUPP_OPCODE`/`UNSUPP_OPTION`/`MALFORMED_REQUEST` 等）保留在结构化错误字段，便于上层回退而不是一律 `EPROTO`；
+  - 重传按 RFC 6887 退避加随机抖动（使用 `Random`/`RandomBytes`），避免多客户端同步风暴；`PcpOptions` 增加 `gateway_port`（已有）与 IPv6 支持说明。
+- **NAT-PMP**：补 `PMP` 外部地址缓存与错误细分透传（`UV_EACCES`/`UV_ENOTSUP`/`UV_ETIMEDOUT` 已有，保留并补结果码原文）；`Socket::ExternalAddress/MapPort` 继续走主 socket，线格式不变。
+
+### P3. 统一端口映射管理（`nat::PortMapper` + `p2p::Socket`）
+
+- **状态机**：`Idle → Discovering → Mapping → Active → Renewing → Active`；失败进入 `Failed` 并按指数退避；`Close/Unmap` → `Closed`。
+- **协议选择**：优先顺序可配置（默认：显式 preferred > PCP（若网关支持且 v4/v6 匹配）> NAT-PMP > UPnP IGD）；每个协议失败结果写熔断表（例如 `UV_ENOTSUP` 缓存至网络变更/长 TTL，超时短 TTL），避免每次重试都打网关。
+- **主 socket 约束**：NAT-PMP/PCP 映射请求必须由 `p2p::Socket` 主 UDP socket 发出（`impl_->NatQuery` 或等价公共 wire 接口），禁止为了映射另开 socket；UPnP 只需 `internal_port`/`internal_client` 与主 socket 一致，SOAP 控制面独立 TCP；`Socket::MapPortAuto(request, options)` 返回 `mapping_lease`，并为真实映射填入 `external_endpoint`。
+- **续期/清理**：在 `renewal_at_ns = granted_at + max(min(granted/2, 1800s), 30s)` 到期前续期；重复续期失败进入重发现/回退；析构或显式 `ReleasePortMapping()` 默认发送删除（可配置 `leave_on_exit`）；租约到期自动从候选撤回并回调 `on_mapping_lost`。
+- **网络变更/缓存联动**：复用/对接 `NatProfileCache::InvalidateOnNetworkChange()`（或同一 network generation）——网络变化立即清空发现缓存、熔断表和活动租约状态并重发现；主 socket 端口变化时重新映射（旧映射删除失败尽力而为）。
+- **事件/统计**：`GatewayDiscoveryStats`（各协议探测次数/成功/超时/拒绝、发现耗时、SSDP 响应数、XML 解析失败数）与 `PortMapperStats`（映射尝试/成功/续期/删除/冲突重试/回退次数、当前协议、租约剩余）；错误字段保留协议原始结果码。
+
+### P4. P2P 打洞增强（接入候选生成与路径探测）
+
+- **直连候选注入**：映射成功（`mapping_lease.state == kActive` 且 `external_endpoint` 有效）时，把 `external_endpoint` 以 `P2pReachability::kDirectPublic`（UPnP/NAT-PMP/PCP 得到的公网端口映射）加入本地候选，优先级高于仅 STUN 反射候选；候选带来源 TLV/字段（协议、租约到期、是否固定外部端口），去重规则：同 `(family, port)` 保留最高优先级。
+- **与 `PLAN-IP-NAT-DISCOVERY` 策略协同**：`EvaluateNatLinkStrategy()` 结果决定是否优先 IPv6/直连/中继；`ApplyNatPolicyToCandidates()` 在映射候选存在时不再把该地址族判为仅打洞；映射失败保持原打洞/中继路径，不阻塞建联。
+- **端口保持与对称 NAT**：
+  - 对 `symmetric` 或 `port_restricted` 且网关支持 NAT-PMP/PCP/UPnP（能得到固定外部端口）的场景，优先请求保持本地端口（`suggested_external_port = internal_port`，冲突时按范围递增并记录实际端口），作为可预测候选；
+  - PCP `PEER` 仅显式开启后用于对端显式映射/端口集探测，默认关闭避免成为端口扫描工具；
+  - 映射的外部端口在 ICE/UVNP 候选交换中与 srflx/host 候选同时发布，按 `nat_link_strategy` 排序；若对端只支持 host 候选，仍可用映射端口直连。
+- **失效处理**：租约到期/续期失败/网络变更回调 `on_mapping_lost(protocol, reason)`，P2P 更新候选、取消旧路径探测、触发一次低优先级重发现；与连续失败 ≥3 次/60s 的重测触发共享 `NatProfileCache` 失败计数。
+- **与现有单端口复用兼容**：映射只改变网关侧 NAT 表项，不新增数据面 socket；主 socket 仍是一个 `RecvStart` 分发 STUN/NAT-PMP/PCP/KCP；PCP 数据面仍走既有 P2P 传输协商（QUIC/KCP）。
+
+### P5. 可观测性与诊断入口
+
+- 结构化日志事件（可选接入 `observability/log`，p2p 不强制依赖）：`nat.gateway.discovered`、`nat.gateway.probe_failed`、`nat.mapping.added/renewed/lost/removed`、`nat.mapping.conflict`；字段含协议、网关、内/外部端口、租约、结果码、耗时（`uptime_ms`）、network generation。
+- 指标计数（可接 `metrics::Registry` 或 `stats()` 快照）：发现各协议成功/失败、映射成功/失败/回退、续期次数、外部端口冲突、SSDP/XML/SOAP 错误。
+- 独立示例/诊断命令（后续）：`examples/p2p/port_mapping_probe.cc --discover --map udp` 打印发现结果、映射 lease、续期与删除结果，便于家庭路由器/真机联调。
+
+---
+
+## 6. 顺序与版本排期
+
+| 版本 | 内容 | 验收出口 |
+|---|---|---|
+| **v5.22.0** | 发现框架 + NAT-PMP/PCP 探测 + SSDP/UPnP description 解析 + `gateway_device`/缓存；不改 `Socket` 数据面 | 假网关/假 SSDP/假 XML 测试全绿；`Discover()` 在预算内返回正确协议与能力；负缓存/网络失效生效 |
+| **v5.23.0** | `nat_upnp` SOAP 客户端（GetExternalIPAddress/Add/Delete/GetSpecific/GetGeneric）+ `PortMapper` 状态机 + `p2p::Socket::MapPortAuto/ReleasePortMapping`（NAT-PMP/PCP 走主 socket）+ 续期/回退/熔断 | 假 UPnP/假 PCP/PMP 网关测试覆盖成功/冲突(718)/仅永久租期(725)/拒绝/超时/续期/删除；主 socket 源端口断言一致 |
+| **v5.24.0** | PCP IPv6 pinhole/ANNOUNCE/PEER（受控）、候选注入与端口保持策略、失效回调、指标/统计 | `nat_discovery` 策略单测 + 映射候选注入单测；对称 NAT 端口保持用例；租约丢失重测用例 |
+| **v5.25.0** | 平台真机/netns 网关矩阵（OpenWrt/miniupnpd/UPnP IGDv2、PCP server、NAT-PMP）、IPv6 pinhole、Android/iOS 本地网络行为、性能/功耗 | 各网关实测记录写入 CHANGELOG/计划落地记录；全量测试、ASan、层检查通过 |
+
+依赖：v5.21.0 的 NAT 发现缓存/报告/候选策略（`NatProfileCache`、`EvaluateNatLinkStrategy`、`ApplyNatPolicyToCandidates`）与本计划直接衔接；`PLAN-HTTP-WS-TLS-AUDIT` 不受影响（UPnP SOAP 不新增 `p2p → web` 依赖）。
+
+---
+
+## 7. 测试与验收
+
+### 7.1 单元测试（无真实网关）
+
+- **发现**：NAT-PMP 正常/unsupported version/超时；PCP `ANNOUNCE`/`MAP` 应答版本区分、nonce 不匹配丢弃、超时；SSDP 多响应/重复 LOCATION/私有主机校验失败/超大 XML/含 DOCTYPE 拒绝/缺 WANIPConnection 服务；总预算到期立即返回已发现结果；缓存 TTL 与网络变更失效。
+- **UPnP SOAP**：每种 Action 请求 XML/HTTP 头逐字节或结构断言；响应解析（GetExternalIPAddress、AddPortMapping、错误 718/725/714/401）；冲突端口重试与上限；controlURL/serviceType 选择优先级（`WANIPConnection:2` > `:1` > `WANPPPConnection:1`）。
+- **PCP/NAT-PMP**：IPv6 MAP/pinhole 编解码、PEER 请求格式（默认拒绝）、结果码映射、重传退避/取消；现有 `test_nat.cc` 全回归。
+- **PortMapper/主 socket**：协议选择顺序与熔断；租约一半续期与提前/最晚夹取；网关拒绝后回退；`MapPortAuto` 从主 socket 发出的源端口等于 `Socket::port()`；网络变化注销旧租约并重发现；析构清理（删除失败不崩溃/不泄露）。
+- **候选/打洞**：映射成功注入 `kDirectPublic` 候选且去重/优先级正确；IPv6 链路本地/ULA/udp_blocked 过滤；租约丢失撤回候选并触发重测；无映射时行为与当前一致。
+
+### 7.2 集成测试
+
+- Linux netns 或本机回环：假 NAT-PMP/PCP 网关（UDP 5351）与假 UPnP HTTP/SSDP 服务端（可绑定 127.0.0.2 多地址），端到端验证发现→映射→续期→删除与主 socket 端口一致。
+- 与 `stun::Responder` 共用主 socket 回归：STUN/NAT-PMP/PCP/KCP 分发互不干扰，未知报文仍计数。
+- 双族：IPv4 NAT-PMP + IPv6 PCP pinhole 同时可用时按候选优先级与 `dual_stack` 策略发布。
+
+### 7.3 真机/路由器矩阵（v5.25.0，云主机不可用项如实标注）
+
+- OpenWrt + miniupnpd（IGDv1/v2）、家用路由器（UPnP 默认开启）、FRITZ!Box/PCP 网关（支持 PCP MAP/ANNOUNCE）、纯 NAT-PMP 网关；每项记录发现协议、映射结果、外部端口、续期、P2P 直连成功率相对无映射基线提升；无法获得设备项标 `BLOCKED` 并给出可用模拟证据。
+- Android/iOS：本地网络权限拒绝（`UV_EACCES`）、Wi-Fi/蜂窝切换触发 network generation 变化、移动端功耗（发现预算/SSDP 次数上限）。
+
+---
+
+## 8. 安全与资源约束
+
+- **SSDP/UPnP**：只允许向局域网多播地址发 M-SEARCH；只接受 `LOCATION` 主机与所选网关同主机/同链路（显式 `allow_link_local_upnp` 才放宽）；XML 解析限制大小/深度/节点数、禁用 DOCTYPE/实体扩展；SOAP 仅 POST 到解析出的同主机 `controlURL`，不跟随跨主机重定向，不发送任何凭据/环境信息；每个发现周期 SSDP 次数和响应数量有上限。
+- **PCP**：`THIRD_PARTY` 默认拒绝；`PEER` 默认关闭，开启后目标地址/端口受配置白名单限制；`FILTER` 仅显式白名单；不把网关返回地址当作可信外部地址直接广播，需经 STUN/候选校验流程。
+- **NAT-PMP/PCP 源端口**：映射必须由主数据 socket 发出；不存在旁路临时端口发起映射（发现探测除外且不创建真实映射；探测 `MAP` 必须 `lifetime=0` 或不改变现有映射）。
+- **资源**：无阻塞，全部协程化、可取消；发现/映射/续期不持有无限队列；失败退避与负缓存避免网关洪泛；不新增长时间后台轮询（租约为事件/定时器驱动，网络变化按需触发）；全部定时器/租约使用 `clock::uptime_ns()`。
+
+---
+
+## 9. 交付与自检清单
+
+- [ ] `nat::GatewayDiscovery` 能发现 NAT-PMP / PCP / UPnP IGD（v1/v2），预算内返回，缓存/负缓存/网络失效生效。
+- [ ] UPnP IGD `GetExternalIPAddress`/`AddPortMapping`/`DeletePortMapping`/`GetSpecificPortMappingEntry`/`GetGenericPortMappingEntry` 可用，错误码（718/725/714/401/501）有明确处理与重试。
+- [ ] PCP 支持 IPv4/IPv6 `MAP`（pinhole）、`ANNOUNCE`，`PEER`/`THIRD_PARTY`/`FILTER` 默认关闭且受控；NAT-PMP 既有行为不回归。
+- [ ] `p2p::Socket` 主 socket 可自动协议选择完成映射、续期、删除；映射源端口与主 socket 端口一致；网络变化/端口变化/租约过期正确失效。
+- [ ] 映射外部端点进入 P2P 候选并可被优先探测；映射丢失/失败不阻塞原打洞/中继路径；无映射行为与当前一致。
+- [ ] 结构化统计/日志/示例可定位「网关不支持 / 被拒绝 / 冲突 / 超时 / 租约过期」。
+- [ ] 全量测试 0 failed、ASan/UBSan 干净、`check_layers.py` 与 include guard 检查通过、五平台编译配置不破坏（Windows x86_64、Linux x86_64/aarch64、Android aarch64、macOS arm64、iOS arm64，未实跑项显式标待平台验证）。
+- [ ] 已更新 `CHANGELOG.md`、`docs/DESIGN.md`、`docs/LAYOUT-MAP.md`、`docs/API-REFERENCE.md`、`docs/PLAN-IP-NAT-DISCOVERY.md` 联动记录。
+
+---
+
+## 10. 实施顺序（给实现 Agent）
+
+1. `nat_upnp` 纯编解码（SSDP 报文、description XML 解析、SOAP request/response/error）；单测先行。
+2. `nat_gateway.cc`：GatewayDiscovery 并发探测 NAT-PMP/PCP/SSDP，结果排序/负缓存/预算；单测（假网关、假 HTTP）。
+3. `nat_upnp` 极简 HTTP GET/POST（基于 `transport`，非 `web`）+ 假 UPnP 服务端集成测试。
+4. `nat.cc` PCP IPv6/ANNOUNCE/PEER（受控）/结果码扩展；回归 `test_nat.cc`。
+5. `PortMapper` 状态机 + 续期/回退/熔断/统计；`p2p::Socket::MapPortAuto/ReleasePortMapping` 主 socket 接入（NAT-PMP/PCP 用现有主 socket 事务；UPnP 用 control 客户端），单测/集成测试。
+6. 候选注入/端口保持：`nat_discovery` 策略扩展 + 候选生成调用方 + 失效回调；与 `NatProfileCache` 网络失效/失败触发联动。
+7. 跨平台网关/路由/移动端权限适配与真机矩阵；最后补文档、示例、CHANGELOG 与全量验证。

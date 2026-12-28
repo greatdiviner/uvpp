@@ -687,12 +687,23 @@ Task<Result<nat_profile>> Socket::DiscoverNatProfile(const stun::Server& server,
   const bool profile_ipv6 = server.primary.family() == AF_INET6;
   profile.ipv6 = profile_ipv6;
 
-  const std::uint64_t started = MonotonicNanos();
+  auto started_result = clock::uptime_ns();
+  if (!started_result) {
+    co_return Error(started_result.error());
+  }
+  const std::uint64_t started = *started_result;
   const std::int64_t budget_ms = std::max<std::int64_t>(1, options.total_budget.count());
   const std::int64_t per_probe_ms = std::max<std::int64_t>(1, options.per_probe_timeout.count());
   const int configured_attempts = std::clamp(options.attempts, 1, 2);
   auto elapsed_ms = [&]() -> std::int64_t {
-    return static_cast<std::int64_t>((MonotonicNanos() - started) / 1'000'000ULL);
+    auto now_result = clock::uptime_ns();
+    if (!now_result) {
+      return budget_ms;
+    }
+    if (*now_result < started) {
+      return 0;
+    }
+    return static_cast<std::int64_t>((*now_result - started) / 1'000'000ULL);
   };
   auto budget_left = [&]() -> std::int64_t { return budget_ms - elapsed_ms(); };
   auto next_timeout = [&]() -> std::int64_t {
@@ -713,6 +724,10 @@ Task<Result<nat_profile>> Socket::DiscoverNatProfile(const stun::Server& server,
     profile.total_ms = static_cast<std::uint32_t>(
         std::min<std::uint64_t>(static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed_ms())),
                                 0xFFFFFFFFULL));
+    auto finished = clock::uptime_ns();
+    profile.probed_at_ns = finished ? *finished : started;
+    profile.family = profile_ipv6 ? AF_INET6 : AF_INET;
+    profile.rtt_ms = profile.p0.rtt_ms;
   };
   auto note_error = [&](int error) {
     if (profile.failure != failure_attribution::kNone) {
@@ -974,6 +989,33 @@ Task<Result<nat_profile>> Socket::DiscoverNatProfile(const stun::Server& server,
   }
   finalize();
   co_return profile;
+}
+
+Task<Result<nat_profile>> Socket::DiscoverNatProfileCached(const stun::Server& server,
+                                                           NatProbeOptions options,
+                                                           NatProfileCache& cache,
+                                                           CancelToken token) {
+  if (!server.primary.valid()) {
+    co_return Error(UV_EINVAL);
+  }
+  if (token.cancelled()) {
+    co_return Error(UV_ECANCELED);
+  }
+  auto now_result = clock::uptime_ns();
+  if (!now_result) {
+    co_return Error(now_result.error());
+  }
+  const bool ipv6 = server.primary.family() == AF_INET6;
+  if (auto cached = cache.Lookup(ipv6, *now_result)) {
+    co_return *cached;
+  }
+  auto probed = co_await DiscoverNatProfile(server, options, token);
+  if (!probed) {
+    co_return Error(probed.error());
+  }
+  auto stored_now = clock::uptime_ns();
+  cache.Store(*probed, stored_now ? *stored_now : *now_result);
+  co_return *probed;
 }
 
 // ---------------------------------------------------------------------------

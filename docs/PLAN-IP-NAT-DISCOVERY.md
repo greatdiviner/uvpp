@@ -1,6 +1,6 @@
 # PLAN-IP-NAT-DISCOVERY：IPv4/IPv6 可用性探测与 NAT 两轴行为判定
 
-> 状态：**部分实现（v5.4.0 已落地本地能力/标签推导、四套接字 Responder 与主 socket `DiscoverNatProfile`；缓存 TTL/网络变更失效、P2P/调度对接、netns 与跨平台真机验证待续；计划原定依赖 `PLAN-CLOCK` 的 `clock::uptime_ns()`，v5.20.0 已改为 `clock::uptime_ns()`）**。
+> 状态：**部分实现（v5.4.0 已落地本地能力/标签推导、四套接字 Responder 与主 socket `DiscoverNatProfile`；v5.21.0 已落地结果缓存 TTL/网络变更失效/连续失败重测触发、结构化上报与候选策略对接；netns 与跨平台真机验证待续；计划原定依赖 `PLAN-CLOCK` 的 `clock::uptime_ns()`，v5.20.0 已改为 `clock::uptime_ns()`）。端口映射设备发现/多协议映射本体另见 [`PLAN-PORT-MAPPING.md`](PLAN-PORT-MAPPING.md)（规划中）。**
 > 输入需求：判断本机 IPv4 / IPv6 的可用状态（区分「有地址」「能出网」「能被连」），判定每个地址族的 NAT 映射/过滤两轴行为，提供自建 STUN 探测服务端（RFC 5780 行为发现、双栈、双 IP、双端口），输出结构化结果供 P2P 建联、调度排序与拨测诊断使用。
 > 定位：在现有 `p2p::stun::`（RFC 5389 Binding + RFC 5780 `Discover` + `Responder`）之上，补齐**本机四层能力探测、IPv6 地址分类、两轴行为→标签推导、完整 2×2 探测服务端、双族探测状态机与 P2P/调度对接**；保持无 C++ 异常、纯错误码、零第三方依赖、与现有 `p2p::Socket` 单端口复用模型一致。
 
@@ -467,11 +467,42 @@ idle
 
 未完成（后续继续）：
 
-1. `clock::uptime_ns()` 替换（`PLAN-CLOCK` v5.4.0 尚未实现）；目前统一 `MonotonicNanos()`，无墙钟。
-2. 探测结果缓存 TTL 600s、网络变更失效、连续失败触发与上报结构接入 P2P 候选生成/调度层。
+1. ~~`clock::uptime_ns()` 替换~~：**v5.21.0 已完成**，`DiscoverNatProfile` 计时与 `probed_at_ns` 及
+   `ip_capability` 均走 `clock::uptime_ns()`，读取失败返回负错误码。
+2. ~~探测结果缓存 TTL 600s、网络变更失效、连续失败触发与上报结构接入 P2P 候选生成/调度层~~：**v5.21.0 已完成**
+   （`NatProfileCache`、`Socket::DiscoverNatProfileCached`、`BuildNatReport`、`EvaluateNatLinkStrategy`、
+   `ApplyNatPolicyToCandidates`，见 §17）。
 3. 模式 A 中 P1/P2/P3 并发（当前顺序执行，已受总预算约束）、420 comprehension-required 响应与
    `RESPONSE-PORT` 端口预测（可选增强）、`PADDING` 请求侧生成（当前容忍读取）。
 4. 独立可执行 `examples/p2p/stun_server.cc`（当前库内 `stun::Responder` 已具备四套接字与限流能力）。
 5. Linux netns 集成测试、五平台交叉编译验证（Windows x86_64 / Linux x86_64+aarch64 / Android aarch64 /
    macOS arm64 / iOS arm64）与真机网络切换/NAT 标签实测验。
 6. 已完成 `docs/LAYOUT-MAP.md` 源清单与 `docs/DESIGN.md` §17.96 落地记录。
+
+---
+
+## 17. 落地记录（v5.21.0：缓存/触发/上报/候选策略）
+
+- **探测时钟与字段**（`src/p2p/p2p.cc`、`include/uvpp/p2p/ip_capability.h`）：`DiscoverNatProfile` 的预算计时、
+  `elapsed_ms()` 与结束时间戳全部使用 `clock::uptime_ns()`；起始读取失败返回对应负错误码；`nat_profile`
+  增加 `family`/`rtt_ms`/`probed_at_ns`（默认 0，不破坏既有聚合初始化）。
+- **缓存与触发**（`include/uvpp/p2p/nat_discovery.h`、新增 `src/p2p/nat_discovery.cc`）：
+  - `NatProfileCache`：线程安全，双族槽位；`kNatProfileCacheTtlNs = 600s`、`kNatReprobeFailureWindowNs = 60s`、
+    `kNatReprobeFailureThreshold = 3`；`Store/Lookup/NeedsReprobe/ReprobeReason/InvalidateOnNetworkChange/
+    RecordConnectResult/consecutive_failures/network_generation/last_invalidation_ns`。
+  - `ReprobeReason` 优先级：连续失败触发 > 网络变更失效 > 无缓存 > TTL 过期；完成一次探测（`Store`）
+    会清空失败计数与窗口，避免触发循环；`Lookup` 只返回未失效且 `now - stored < ttl` 的结果。
+  - `Socket::DiscoverNatProfileCached`：服务器地址族由 `server.primary.family()` 决定；先 `Lookup`，命中直接
+    返回；未命中调用 `DiscoverNatProfile` 并写回；取消/错误不写缓存。
+- **上报**（`BuildNatReport`）：输出 `family/dual_stack/label/mapping/filtering/behavior/failure/mode/
+  mapped_equals_local/udp_blocked/invalid/rtt_ms/v6_class/nat64_env/v6_only_network/metered/metered_known/
+  generated_at_ns`。
+- **策略与候选**（`EvaluateNatLinkStrategy` / `ApplyNatPolicyToCandidates`）：优先级 `open_internet=400 >
+  full_cone=320 > restricted=300 > port_restricted=280 > nat66=200 > 未探测=120 > symmetric=80 > unknown=60`；
+  IPv6 仅当本机 `strongest_v6 == kGlobalUnicast` 且 socket/route 可用；偏好 IPv6 时 IPv6 优先级 +500；
+  `relay_fallback` 在 IPv4 对称/不可用且 IPv6 对称/不可用时为真；`ApplyNatPolicyToCandidates` 过滤不可用
+  地址族候选并用 `family_priority * 1000 + min(existing, 999)` 折叠优先级（保留族内相对顺序）。
+- **验证**：`tests/unit/p2p/test_nat_discovery.cc` 10 项 0 失败（新增 3 项）；ON 全量 1351、OFF 全量 1130
+  均 0 失败；`check_layers.py`、`check_include_guards.py` 通过。
+- **未纳入本批**：P1/P2/P3 并发、420/`PADDING` 请求侧、`RESPONSE-PORT`、独立 `stun_server` 示例、netns 与
+  五平台真机；端口映射设备发现/UPnP IGD/PCP 扩展另立 [`PLAN-PORT-MAPPING.md`](PLAN-PORT-MAPPING.md)。

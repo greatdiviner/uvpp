@@ -5410,9 +5410,18 @@ UDP `connect()` 路由可达性），不发送任何数据报；网卡列表复�
 `alternative_nodes`：主服务端无 alternates 时用若干独立节点只测 mapping，filtering 保持 unknown。
 
 **验证与后续**：新增 `tests/unit/p2p/test_nat_discovery.cc` 7 项；全量 900 项 0 失败、
-`check_layers.py` OK。v5.20.0 起计时使用 `clock::uptime_ns()`（`MonotonicNanos()` 保留为其兼容包装）；
-缓存 TTL/网络变更失效、P2P/调度上报对接、独立服务端示例与 netns/真机验证保留在
-`docs/PLAN-IP-NAT-DISCOVERY.md` §16 待办。
+`check_layers.py` OK。v5.20.0 起计时使用 `clock::uptime_ns()`（`MonotonicNanos()` 保留为其兼容包装）。
+
+**v5.21.0 缓存/上报/候选策略**（`p2p/nat_discovery.h` / `src/p2p/nat_discovery.cc`）：`NatProfileCache`
+按地址族缓存 `nat_profile`（默认 600 s，基于 `clock::uptime_ns()`），支持 `InvalidateOnNetworkChange()`
+网络变更失效（递增 network generation）与 `RecordConnectResult()` 60 s 窗口连续 3 次失败触发重测；
+`Socket::DiscoverNatProfileCached()` 命中缓存不重发 STUN，未命中探测后写回。`BuildNatReport()` 输出
+调度/拨测用结构化字段；`EvaluateNatLinkStrategy()` 按 §10.1 矩阵给出 IPv4/IPv6 可用性/直连/打洞/
+偏好 IPv6/中继兜底；`ApplyNatPolicyToCandidates()` 过滤不可用地址族候选并把策略折叠进
+`P2pCandidate::priority`。`DiscoverNatProfile` 本身计时全部切换为 `clock::uptime_ns()`；`nat_profile`
+增加 `family/rtt_ms/probed_at_ns`。独立服务端示例、P1/P2/P3 并发与 netns/真机验证仍在
+`docs/PLAN-IP-NAT-DISCOVERY.md` 待办；端口映射设备发现与多协议映射另见
+[`docs/PLAN-PORT-MAPPING.md`](PLAN-PORT-MAPPING.md)。
 
 ### 17.x 双时钟与连续时钟定时器（v5.20.0）
 

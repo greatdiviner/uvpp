@@ -1,3 +1,18 @@
+## 5.21.0 — 2026-12-28
+
+### p2p：NAT 探测结果缓存/网络失效/连续失败重测、结构化上报与候选策略对接（PLAN-IP-NAT-DISCOVERY 续）
+
+- **补齐时钟口径**：`Socket::DiscoverNatProfile` 的预算计时与 `probed_at_ns` 改用 `clock::uptime_ns()`（读取失败返回负错误码，不再落到 `MonotonicNanos()` 兼容包装）；`nat_profile` 增加 `family`（`AF_INET`/`AF_INET6`）、`rtt_ms`、`probed_at_ns` 字段，`p2p.cc` 探测结束统一填写。
+- **结果缓存与触发**（`include/uvpp/p2p/nat_discovery.h` / 新增 `src/p2p/nat_discovery.cc`）：
+  - `NatProfileCache` 线程安全按地址族缓存 `nat_profile`，默认 TTL 600 s（与 STUN `CACHE-TIMEOUT` 对齐），所有时间使用 `clock::uptime_ns()`；提供 `Store/Lookup/NeedsReprobe/ReprobeReason`，原因含 `NO_CACHE`/`EXPIRED`/`NETWORK_CHANGED`/`CONSECUTIVE_FAILURES`。
+  - `InvalidateOnNetworkChange(now_ns)` 立即清空两族缓存并递增 `network_generation()`；`RecordConnectResult(success, now_ns)` 维护 60 s 窗口内连续失败计数，成功或完成一次探测即清零，达到 3 次触发重测；窗口过期自动失效。
+  - `Socket::DiscoverNatProfileCached(server, options, cache, token)`：同族缓存新鲜时直接返回，否则探测后写入；取消/错误不写缓存。
+- **结构化上报**：`BuildNatReport(profile, local, dual_stack)` 输出 §10.2 调度字段（family/label/mapping/filtering/mapped_equals_local/rtt_ms/v6_class/dual_stack/nat64_env/probe_mode/failure/generated_at_ns/metered 等）。
+- **候选策略对接**：`EvaluateNatLinkStrategy(v4, v6, local)` 按 §10.1 矩阵给出 IPv4/IPv6 可用性、直连/打洞、偏好 IPv6、中继兜底与优先级（`nat66` 降权、link-local/ULA/UDP blocked 不用、对称 NAT 优先 IPv6/失败回退中继）；`ApplyNatPolicyToCandidates(strategy, candidates)`（P2P 协商开启时）过滤不可用地址族候选并把策略折叠进 `P2pCandidate::priority`，保留族内相对顺序。
+- **新开发计划**：新增 [`docs/PLAN-PORT-MAPPING.md`](PLAN-PORT-MAPPING.md)（规划中，v5.22.0–v5.25.0）——端口映射设备发现（NAT-PMP/PCP/UPnP IGD v1/v2）、补齐 UPnP IGD SOAP 与 PCP IPv6/ANNOUNCE/PEER 等映射能力、主 socket 统一映射/续期/回退、映射候选注入与端口保持增强 P2P 打洞成功率。
+- **测试**：`tests/unit/p2p/test_nat_discovery.cc` +3：`cache_ttl_network_invalidation_and_failure_trigger`、`report_fields_and_link_strategy_matrix`、`cached_socket_probe_reuses_profile_and_invalidates`（真实四槽位 Responder 断言主 socket 探测次数 2 → 缓存 0 → 网络失效后再 2）。
+- **验证（Linux x86_64，版本串 `5.21.0`）**：`nat_discovery` 10 tests, 0 failed；ON 全量（`build-pg`）**1351 tests, 0 failed**；OFF 全量（`build`）**1130 tests, 0 failed**；层检查、include guard 检查通过。Windows/macOS/iOS/Android 仍属待平台 CI/真机验证范围。
+
 ## 5.20.0 — 2026-12-28
 
 ### core：跨平台双时钟抽象与 `continuous` 定时器冻结补偿（PLAN-CLOCK）

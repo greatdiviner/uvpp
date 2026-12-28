@@ -1411,7 +1411,7 @@ auto status = co_await child->Wait();                  // Result<ExitStatus>
 >
 > `continuous` 定时器在每次 loop 迭代开始批量检查：冻结恢复后一次性定时器按 deadline 顺序逐个触发，重复定时器合并错过周期推进到下一个未来周期；不承诺后台唤醒。平台降级（如旧 Windows 无高精度间歇时间、无 `CLOCK_BOOTTIME`）通过 `Capabilities().continuous_degraded` 暴露。
 
-> **v5.4.0 已实现** IPv4/IPv6 本地能力分类、NAT 映射×过滤两轴标签、四套接字 RFC 5780 STUN Responder（限流/去重/CACHE-TIMEOUT）与 `p2p::Socket::DiscoverNatProfile` 主端口探测；缓存 TTL/网络变更、P2P 调度对接与真机验证见 [`docs/PLAN-IP-NAT-DISCOVERY.md`](PLAN-IP-NAT-DISCOVERY.md) 后续项（v5.20.0 起探测时间戳已改用 `clock::uptime_ns()`）。
+> **v5.4.0 已实现** IPv4/IPv6 本地能力分类、NAT 映射×过滤两轴标签、四套接字 RFC 5780 STUN Responder（限流/去重/CACHE-TIMEOUT）与 `p2p::Socket::DiscoverNatProfile` 主端口探测。**v5.21.0 补齐** `NatProfileCache`（TTL 600 s / `InvalidateOnNetworkChange()` / `RecordConnectResult()` 60 s 内 3 次失败触发重测）、`Socket::DiscoverNatProfileCached()`、`BuildNatReport()`、`EvaluateNatLinkStrategy()`、`ApplyNatPolicyToCandidates()`；探测计时使用 `clock::uptime_ns()`。示例/真机验证见 [`docs/PLAN-IP-NAT-DISCOVERY.md`](PLAN-IP-NAT-DISCOVERY.md) 后续项；端口映射设备发现（NAT-PMP/PCP/UPnP IGD）与多协议映射计划见 [`docs/PLAN-PORT-MAPPING.md`](PLAN-PORT-MAPPING.md)。
 
 > HTTP/1.1 · HTTPS · WebSocket · WSS 的真实支持度验收任务书（196 项检查、P0/P1/P2 分级修复、Autobahn 门禁与明文/密文 diff）见 [`docs/PLAN-HTTP-WS-TLS-AUDIT.md`](PLAN-HTTP-WS-TLS-AUDIT.md)。
 
