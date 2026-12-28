@@ -8,6 +8,32 @@
 - **实测（4 KiB WSS 明文，五轮交替中位）**：qps 102.3k → **106.9k**，sys 3.28 → 2.12–2.97，user 4.00 → 4.12（差异在噪声内）。**结论：这一跳省下的约 0.2 µs 与 slot 记账开销基本抵消**，收益主要体现在 sys 和 qps 中位。
 - 回归：40 KB 负载（跨 16 KiB 记录）、WSS deflate、WS 明文全部 `errors=0`；单测 1021 项 / 35 失败，与基线逐条一致。
 
+### p2p：PCP IPv6 pinhole / ANNOUNCE / 受控 PEER / 结果码 / 抖动，PortMapper 自动续期与丢失回调，映射候选注入与端口保持（PLAN-PORT-MAPPING v5.24.0）
+
+- **PCP 扩展**（`include/uvpp/p2p/nat.h` / `src/p2p/nat.cc`）：
+  - `Pcp::Create` 接受 IPv6 网关；`MAP` 请求/响应支持 IPv4-mapped 与原生 IPv6 客户端地址（IPv6 pinhole 外部地址解析，零地址返回非法）；IPv4 客户端仍拒绝 IPv6 建议地址。
+  - `Pcp::Announce(lifetime, token)` / `PcpEncodeAnnounce` / `PcpDecodeAnnounce`：24 B ANNOUNCE，不创建映射，校验 R/opcode/回显客户端地址。
+  - `PcpPeerRequest`、`Pcp::Peer(request, token)`、`PcpEncodePeer/PcpDecodePeer`：80 B PEER；受 `pcp_peer_policy{allow_peer, peer_allowlist, allow_filter}` 约束：默认 `allow_peer=false`，仅当远端地址（含端口，端口 0 按请求端口匹配）精确命中白名单才发包，否则返回 `UV_EACCES`；`THIRD_PARTY` 未暴露请求接口（默认拒绝），`FILTER` 仅保留策略开关。
+  - 结构化结果码：`pcp_result_code` 枚举、`PcpResultCode(size_t)`、`PcpResultName(pcp_result_code)`；`PcpMapReply/PcpAnnounceReply/PcpPeerReply` 增加 `code` 字段；原 `PcpResultError` 映射保留。
+  - PCP 重传每次等待加入 `0..window/8` 随机抖动；NAT-PMP 保持严格退避。
+  - 主 socket 应答分发识别 opcode 0/1/2 的 PCP R=1 应答（来自网关、version=2、≥24 B）。
+- **`nat::PortMapper` 自动续期与事件**（`include/uvpp/p2p/port_mapper.h` / `src/p2p/port_mapper.cc`）：
+  - `port_mapper_options` 新增 `auto_renew`（默认 true）、`min_renewal_ns=30s`、`max_renewal_ns=1800s`（`Create` 规范化顺序与 1 s 下限）、`preserve_internal_port`（默认 true）、`on_mapping_updated(lease)`、`on_mapping_lost(mapping_lost_event)`；`mapping_lost_event{protocol, reason, expired, lease}`；`port_mapper_stats` 新增 `auto_renew_ticks/lost_events`。
+  - 续期计算按 `options.min/max` 夹取（短租期回退为不超过租期）；`Map/Renew` 成功后一次性 `Timer` 按 `renewal_at_ns` 排定时器并回调 `on_mapping_updated`；到期自动 `Renew()`；租约已过期时发 `UV_ETIMEDOUT/expired=true` 丢失事件并置失败；续期失败先发丢失事件（非 `UV_ECANCELED`），再熔断旧协议并回退 `Map()`。
+  - `Release()`、`InvalidateOnNetworkChange()`、析构均停止并释放定时器；网络变化对活动/续期租约发 `UV_ENETUNREACH` 丢失事件后回到 idle/清熔断。
+  - `preserve_internal_port=true` 且请求 `suggested_external_port==0` 时优先请求 `internal_port`（PCP/NAT-PMP/UPnP 一致），冲突继续按既有 718/递增端口重试。
+- **映射候选注入与端口保持**（`include/uvpp/p2p/nat_discovery.h` / `src/p2p/nat_discovery.cc`）：
+  - 新增 `mapping_candidate_meta{mapping_protocol protocol; uint64_t expires_at_ns; bool fixed_external_port;}`、`kDirectMappingCandidatePriority=50`。
+  - `BuildMappingCandidate(lease, id, priority=50)`：仅 `mapping_state::kActive`、外部地址有效且端口非 0、候选 id 非 0 时生成 `P2pReachability::kDirectPublic`/`direct_public=true` 候选（UDP 映射同时支持 KCP/QUIC，TCP 映射额外带 TCP）；`UpsertMappingCandidate` 按同 id 或同 `(family, port)` 去重并保留优先级更高（数值更小）的候选，同步 meta；`RemoveMappingCandidate` 按 id 移除。
+- **`p2p::Socket` 接入**（`include/uvpp/p2p/p2p.h` / `src/p2p/p2p.cc`）：
+  - 新增 `Socket::port_mapping_candidate()`（`#if UVPP_HAS_P2P_NEGOTIATION` 返回 `std::optional<P2pCandidate>`）与 `SetPortMappingLostCallback()`。
+  - `MapPortAuto` 包装调用方回调：成功后自动保存 `BuildMappingCandidate(lease, 1)`；续期/重新映射成功更新；`on_mapping_lost` 先撤回候选再调用内部回调与用户回调（保留用户原 `on_mapping_updated/on_mapping_lost`）；`ReleasePortMapping` 成功后清除候选；映射失败不清空旧候选。
+  - `port_mapper` 测试期望按 `preserve_internal_port` 更新（网关建议端口 0 时使用内部端口 51820）。
+- **测试**（新增 `tests/unit/p2p/test_port_mapper_v524.cc`，4 项）：IPv6 MAP 编解码与结果码名称；ANNOUNCE/PEER 编解码 + 假 UDP 网关实际交换 + PEER 默认/白名单拒绝；PortMapper 自动续期保持内部端口并触发 `on_mapping_lost`；候选生成/优先级去重/撤回。`test_nat.cc` 的 IPv6 网关拒绝用例改为期待 `Pcp::Create` 成功；`test_port_mapper.cc` 增加候选断言与端口保持期望。
+- **构建/版本/文档**：`CMakeLists.txt` 加入 `test_port_mapper_v524.cc`；`include/uvpp/version.h` 升至 `5.24.0`；更新 `docs/PLAN-PORT-MAPPING.md`（§15/§16）、`docs/DESIGN.md`、`docs/API-REFERENCE.md`。
+- **实测（Linux x86_64，版本串 `5.24.0`）**：`port_mapper_v524` 4 tests, 0 failed；`port_mapper` 10 tests, 0 failed；ON 全量（`build-pg`）**1366 tests, 0 failed**；OFF 全量（`build`）**1145 tests, 0 failed**；`check_layers.py` OK（0 new/42 grandfathered）；`check_include_guards.py` 233 headers 全部 `#pragma once`。Windows x86_64 / Linux aarch64 / Android aarch64 / macOS arm64 / iOS arm64 本机不可实跑，**待对应平台 CI/真机验证**；ASan/UBSan **待平台验证**。
+- **本版边界**：`THIRD_PARTY` 未提供线格式请求（默认拒绝），`FILTER` 仅策略开关；`PEER` 白名单精确匹配地址+端口；`Socket` 主 socket 的 PCP 映射仍仅 IPv4 网关（PCP IPv6 pinhole 在 `nat::Pcp` 客户端层提供）；主端口变化不会自动重新映射；未做结构化日志事件、`examples/p2p/port_mapping_probe.cc`、`NatProfileCache::RecordConnectResult()` 自动联动；真实网关矩阵与多平台/ASan 待后续验证。
+
 ## 5.23.1 — 2026-12-28
 
 ### perf(tls)：读侧自定义 BIO，密文以视图交给 OpenSSL

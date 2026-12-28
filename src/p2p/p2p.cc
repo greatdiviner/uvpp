@@ -164,6 +164,10 @@ struct Socket::Impl {
                                         std::chrono::milliseconds timeout, int attempts,
                                         CancelToken token);
   std::shared_ptr<nat::PortMapper> port_mapper;
+#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+  std::optional<P2pCandidate> mapping_candidate;
+#endif
+  std::function<void(const nat::mapping_lost_event&)> mapping_lost_callback;
 };
 
 void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
@@ -188,10 +192,11 @@ void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
     (void)inbox->TrySend(std::move(box));
     return;
   }
-  // 2b. PCP: version 2 response (R=1) with MAP opcode, from our gateway.  PCP and
-  //     NAT-PMP share UDP 5351, distinguished by the first byte (2 vs 0).
+  // 2b. PCP: version 2 response (R=1) with ANNOUNCE/MAP/PEER opcode, from our
+  //     gateway.  PCP and NAT-PMP share UDP 5351, distinguished by the first
+  //     byte (2 vs 0).
   if (gateway_resolved && from == gateway && data.size() >= 24 && bytes[0] == 2 &&
-      (bytes[1] & 0x80) != 0 && (bytes[1] & 0x7F) == 1) {
+      (bytes[1] & 0x80) != 0 && (bytes[1] & 0x7F) <= 2) {
     ++stats.nat;
     Inbox box{from, std::string(data)};
     (void)inbox->TrySend(std::move(box));
@@ -791,19 +796,74 @@ Task<Result<nat::mapping_lease>> Socket::MapPortAuto(nat::port_mapping_request r
     }
     co_return Error(UV_ENOTSUP);
   };
+  auto user_updated = options.on_mapping_updated;
+  auto user_lost = options.on_mapping_lost;
+  std::weak_ptr<Socket> weak_sock = shared_from_this();
+  options.on_mapping_updated = [weak_sock, user_updated](const nat::mapping_lease& lease) {
+    if (auto self = weak_sock.lock()) {
+#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+      auto candidate = BuildMappingCandidate(lease, 1);
+      if (candidate) {
+        self->impl_->mapping_candidate = *candidate;
+      } else {
+        self->impl_->mapping_candidate.reset();
+      }
+#endif
+    }
+    if (user_updated) {
+      user_updated(lease);
+    }
+  };
+  options.on_mapping_lost = [weak_sock, user_lost](const nat::mapping_lost_event& event) {
+    if (auto self = weak_sock.lock()) {
+#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+      self->impl_->mapping_candidate.reset();
+#endif
+      if (self->impl_->mapping_lost_callback) {
+        self->impl_->mapping_lost_callback(event);
+      }
+    }
+    if (user_lost) {
+      user_lost(event);
+    }
+  };
   auto mapper_result = nat::PortMapper::Create(impl_->loop, std::move(options), std::move(backend));
   if (!mapper_result) {
     co_return Error(mapper_result.error());
   }
   impl_->port_mapper = *mapper_result;
-  co_return co_await impl_->port_mapper->Map(std::move(request), token);
+  auto mapped = co_await impl_->port_mapper->Map(std::move(request), token);
+#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+  if (mapped) {
+    auto candidate = BuildMappingCandidate(*mapped, 1);
+    if (candidate) {
+      impl_->mapping_candidate = *candidate;
+    }
+  }
+#endif
+  co_return mapped;
 }
 
 Task<Result<void>> Socket::ReleasePortMapping(CancelToken token) {
   if (!impl_->port_mapper) {
     co_return Result<void>{};
   }
-  co_return co_await impl_->port_mapper->Release(token);
+  auto released = co_await impl_->port_mapper->Release(token);
+#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+  impl_->mapping_candidate.reset();
+#endif
+  co_return released;
+}
+
+#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+std::optional<P2pCandidate> Socket::port_mapping_candidate() const {
+  return impl_->mapping_candidate;
+}
+#endif
+
+void Socket::SetPortMappingLostCallback(
+    std::function<void(const nat::mapping_lost_event&)> callback) {
+  impl_->mapping_lost_callback = std::move(callback);
 }
 
 Task<Result<stun::Behavior>> Socket::DiscoverNat(const stun::Server& server, CancelToken token) {

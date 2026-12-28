@@ -279,6 +279,70 @@ nat_candidate_apply_result ApplyNatPolicyToCandidates(const nat_link_strategy& s
   result.kept = write;
   return result;
 }
+Result<P2pCandidate> BuildMappingCandidate(const nat::mapping_lease& lease, std::uint16_t id,
+                                            std::uint32_t priority) {
+  if (id == 0 || lease.state != nat::mapping_state::kActive || !lease.external_endpoint.valid() ||
+      lease.external_endpoint.port() == 0) {
+    return Error(UV_EINVAL);
+  }
+  P2pCandidate candidate;
+  candidate.id = id;
+  candidate.endpoint = lease.external_endpoint;
+  candidate.reachability = P2pReachability::kDirectPublic;
+  candidate.direct_public = true;
+  candidate.priority = priority;
+  std::uint8_t mask = static_cast<std::uint8_t>((1u << static_cast<unsigned>(P2pTransport::kKcp)) |
+                                                  (1u << static_cast<unsigned>(P2pTransport::kQuic)));
+  if (lease.mapping.protocol == nat::Protocol::kTcp) {
+    mask = static_cast<std::uint8_t>(mask | (1u << static_cast<unsigned>(P2pTransport::kTcp)));
+  }
+  candidate.transport_mask = mask;
+  return candidate;
+}
+
+bool UpsertMappingCandidate(std::vector<P2pCandidate>& candidates, const nat::mapping_lease& lease,
+                            std::uint16_t id, mapping_candidate_meta* meta) {
+  auto built = BuildMappingCandidate(lease, id);
+  if (!built) {
+    return false;
+  }
+  const P2pCandidate& incoming = *built;
+  for (const P2pCandidate& existing : candidates) {
+    if (existing.endpoint.family() == incoming.endpoint.family() &&
+        existing.endpoint.port() == incoming.endpoint.port() &&
+        existing.id != incoming.id && existing.priority <= incoming.priority) {
+      return false;  // 同 (family, port) 已有不差于新候选的条目
+    }
+  }
+  std::size_t write = 0;
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    const P2pCandidate& existing = candidates[i];
+    const bool same_id = existing.id == incoming.id;
+    const bool same_family_port = existing.endpoint.family() == incoming.endpoint.family() &&
+                                  existing.endpoint.port() == incoming.endpoint.port();
+    if (same_id || same_family_port) {
+      continue;
+    }
+    candidates[write++] = existing;
+  }
+  candidates.resize(write);
+  candidates.push_back(incoming);
+  if (meta != nullptr) {
+    meta->protocol = lease.protocol;
+    meta->expires_at_ns = lease.expires_at_ns;
+    meta->fixed_external_port = lease.mapping.external_port == lease.mapping.internal_port;
+  }
+  return true;
+}
+
+bool RemoveMappingCandidate(std::vector<P2pCandidate>& candidates, std::uint16_t id) {
+  const std::size_t before = candidates.size();
+  candidates.erase(
+      std::remove_if(candidates.begin(), candidates.end(),
+                     [id](const P2pCandidate& c) { return c.id == id; }),
+      candidates.end());
+  return candidates.size() != before;
+}
 #endif
 
 }  // namespace uvpp::p2p

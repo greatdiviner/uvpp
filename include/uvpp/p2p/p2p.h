@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -200,6 +201,13 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
                                                CancelToken token = {});
   /// 删除 MapPortAuto 建立的当前映射（网关删除失败尽力而为，返回错误码）。
   Task<Result<void>> ReleasePortMapping(CancelToken token = {});
+#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+  /// 当前活动映射对应的 kDirectPublic 候选（未映射/租约丢失后为 nullopt）。
+  std::optional<P2pCandidate> port_mapping_candidate() const;
+#endif
+  /// 租约丢失回调（续期失败/到期/网络变化）；在 loop 线程调用。
+  void SetPortMappingLostCallback(
+      std::function<void(const nat::mapping_lost_event&)> callback);
   /// RFC 5780 全套：三个目的地看同一个端口 → 映射行为；两组 change-request → 过滤行为。
   /// |server| 需要 `complete()` 才有完整结论，否则对应半边是 `kUnknown`。
   Task<Result<stun::Behavior>> DiscoverNat(const stun::Server& server, CancelToken token = {});

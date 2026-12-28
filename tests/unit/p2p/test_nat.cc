@@ -714,7 +714,7 @@ UVPP_TEST(nat, pcp_result_codes_become_errno) {
   thread.Join();
 }
 
-UVPP_TEST(nat, pcp_rejects_an_ipv6_gateway_clearly) {
+UVPP_TEST(nat, pcp_accepts_an_ipv6_gateway_for_pinholes) {
   LoopThread thread("uvpp.nat.pcp.v6");
   CHECK_EQ(thread.Start(), 0);
   int rc = 0;
@@ -724,8 +724,7 @@ UVPP_TEST(nat, pcp_rejects_an_ipv6_gateway_clearly) {
     auto created = uvpp::nat::Pcp::Create(thread.loop(), options);
     rc = created ? 0 : created.error();
   });
-  // A pinhole needs an IPv6 address to put in it; saying so beats half working.
-  CHECK_EQ(rc, UV_ENOTSUP);
+  CHECK_EQ(rc, 0);
   thread.Stop();
   thread.Join();
 }

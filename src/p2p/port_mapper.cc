@@ -21,16 +21,25 @@ constexpr std::uint32_t kMinRenewSeconds = 30;
 
 std::uint64_t SecToNs(std::uint64_t seconds) { return seconds * 1000000000ULL; }
 
-std::uint64_t RenewalAt(std::uint64_t now_ns, std::uint32_t granted_seconds) {
+std::uint64_t RenewalAt(std::uint64_t now_ns, std::uint32_t granted_seconds,
+                        const port_mapper_options& options) {
   if (granted_seconds == 0) {
     return 0;  // permanent lease: no renewal needed
   }
-  std::uint64_t half = granted_seconds / 2;
-  std::uint64_t delay = std::min<std::uint64_t>(half, kMaxRenewSeconds);
-  if (delay < kMinRenewSeconds) {
-    delay = std::min<std::uint64_t>(kMinRenewSeconds, std::max<std::uint64_t>(half, 1));
+  const std::uint64_t granted_ns = SecToNs(granted_seconds);
+  const std::uint64_t half_ns = granted_ns / 2;
+  const std::uint64_t max_ns =
+      options.max_renewal_ns != 0 ? options.max_renewal_ns : SecToNs(kMaxRenewSeconds);
+  const std::uint64_t min_ns =
+      options.min_renewal_ns != 0 ? options.min_renewal_ns : SecToNs(kMinRenewSeconds);
+  std::uint64_t delay = std::min(half_ns, max_ns);
+  if (delay < min_ns) {
+    delay = std::min<std::uint64_t>(min_ns, std::max<std::uint64_t>(half_ns, static_cast<std::uint64_t>(1000000000ULL)));
   }
-  return now_ns + SecToNs(delay);
+  if (delay == 0) {
+    delay = 1000000000ULL;
+  }
+  return now_ns + delay;
 }
 
 Endpoint ExternalEndpoint(const Endpoint& address, std::uint16_t port) {
@@ -56,7 +65,85 @@ PortMapper::PortMapper(Loop* loop, port_mapper_options options, port_mapper_back
       backend_(std::move(backend)),
       discovery_cache_() {}
 
-PortMapper::~PortMapper() = default;
+PortMapper::~PortMapper() {
+  if (renew_timer_) {
+    renew_timer_->Stop();
+    renew_timer_.reset();
+  }
+}
+
+void PortMapper::CancelAutoRenew() {
+  if (renew_timer_) {
+    renew_timer_->Stop();
+  }
+}
+
+void PortMapper::EmitLost(int reason, bool expired) {
+  ++stats_.lost_events;
+  if (!options_.on_mapping_lost) {
+    return;
+  }
+  mapping_lost_event event;
+  event.protocol = lease_.protocol;
+  event.reason = reason;
+  event.expired = expired;
+  event.lease = lease_;
+  options_.on_mapping_lost(event);
+}
+
+void PortMapper::ScheduleAutoRenew() {
+  if (!options_.auto_renew) {
+    return;
+  }
+  if (state_ != mapping_state::kActive || lease_.permanent_lease || lease_.renewal_at_ns == 0) {
+    return;
+  }
+  if (!renew_timer_) {
+    int error = 0;
+    renew_timer_ = Timer::Create(loop_, &error);
+    if (!renew_timer_) {
+      return;
+    }
+  }
+  const std::uint64_t now_ns = clock::uptime_ns().value_or(0);
+  const std::uint64_t due_ns =
+      lease_.renewal_at_ns > now_ns ? lease_.renewal_at_ns - now_ns : 0;
+  std::int64_t delay_ms = static_cast<std::int64_t>((due_ns + 999999ULL) / 1000000ULL);
+  if (delay_ms < 1) {
+    delay_ms = 1;
+  }
+  std::weak_ptr<PortMapper> weak = shared_from_this();
+  renew_timer_->Start(std::chrono::milliseconds(delay_ms), [weak]() {
+    auto self = weak.lock();
+    if (!self) {
+      return;
+    }
+    UVPP_GO(self->loop_, PortMapper::AutoRenewTask(self));
+  });
+}
+
+Task<void> PortMapper::AutoRenewTask(std::shared_ptr<PortMapper> self) {
+  if (!self || self->state_ != mapping_state::kActive) {
+    co_return;
+  }
+  const std::uint64_t now_ns = clock::uptime_ns().value_or(0);
+  if (self->lease_.expires_at_ns != 0 && now_ns >= self->lease_.expires_at_ns) {
+    self->stats_.auto_renew_ticks++;
+    const int reason = UV_ETIMEDOUT;
+    self->EmitLost(reason, true);
+    self->lease_.state = mapping_state::kFailed;
+    self->lease_.last_error = reason;
+    self->state_ = mapping_state::kFailed;
+    co_return;
+  }
+  if (self->lease_.renewal_at_ns != 0 && now_ns + 1'000'000ULL < self->lease_.renewal_at_ns) {
+    self->ScheduleAutoRenew();
+    co_return;
+  }
+  self->stats_.auto_renew_ticks++;
+  (void)co_await self->Renew();
+  co_return;
+}
 
 Result<std::shared_ptr<PortMapper>> PortMapper::Create(Loop* loop, port_mapper_options options,
                                                        port_mapper_backend backend) {
@@ -74,6 +161,12 @@ Result<std::shared_ptr<PortMapper>> PortMapper::Create(Loop* loop, port_mapper_o
   }
   if (options.upnp_timeout_ms <= 0) {
     options.upnp_timeout_ms = 2000;
+  }
+  if (options.min_renewal_ns == 0) {
+    options.min_renewal_ns = 30ULL * 1000000000ULL;
+  }
+  if (options.max_renewal_ns < options.min_renewal_ns) {
+    options.max_renewal_ns = options.min_renewal_ns;
   }
   return std::shared_ptr<PortMapper>(new PortMapper(loop, std::move(options), std::move(backend)));
 }
@@ -312,6 +405,9 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
   if (request.internal_port == 0) {
     co_return Error(UV_EINVAL);
   }
+  if (request.suggested_external_port == 0 && options_.preserve_internal_port) {
+    request.suggested_external_port = request.internal_port;
+  }
   state_ = mapping_state::kDiscovering;
   auto discovered = co_await Discover(token);
   if (!discovered) {
@@ -370,7 +466,7 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
       lease.renewal_at_ns = 0;
     } else {
       lease.expires_at_ns = granted_ns + SecToNs((*mapped).lifetime_seconds);
-      lease.renewal_at_ns = RenewalAt(granted_ns, (*mapped).lifetime_seconds);
+      lease.renewal_at_ns = RenewalAt(granted_ns, (*mapped).lifetime_seconds, options_);
     }
     lease.attempt_count = static_cast<std::uint32_t>(stats_.attempts);
     if ((*mapped).external_address.valid() && (*mapped).external_port != 0) {
@@ -389,6 +485,10 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
     stats_.last_error = 0;
     if (!backend_.discover) {
       discovery_cache_.RecordSuccess(protocol);
+    }
+    ScheduleAutoRenew();
+    if (options_.on_mapping_updated) {
+      options_.on_mapping_updated(lease_);
     }
     co_return lease_;
   }
@@ -428,7 +528,7 @@ Task<Result<mapping_lease>> PortMapper::Renew(CancelToken token) {
       lease_.renewal_at_ns = 0;
     } else {
       lease_.expires_at_ns = now_ns + SecToNs((*renewed).lifetime_seconds);
-      lease_.renewal_at_ns = RenewalAt(now_ns, (*renewed).lifetime_seconds);
+      lease_.renewal_at_ns = RenewalAt(now_ns, (*renewed).lifetime_seconds, options_);
     }
     if ((*renewed).external_address.valid() && (*renewed).external_port != 0) {
       lease_.external_endpoint = ExternalEndpoint((*renewed).external_address, (*renewed).external_port);
@@ -444,6 +544,10 @@ Task<Result<mapping_lease>> PortMapper::Renew(CancelToken token) {
     if (!backend_.discover) {
       discovery_cache_.RecordSuccess(lease_.protocol);
     }
+    ScheduleAutoRenew();
+    if (options_.on_mapping_updated) {
+      options_.on_mapping_updated(lease_);
+    }
     co_return lease_;
   }
   const int error = renewed.error();
@@ -455,6 +559,7 @@ Task<Result<mapping_lease>> PortMapper::Renew(CancelToken token) {
     state_ = mapping_state::kFailed;
     co_return Error(error);
   }
+  EmitLost(error, false);
   const mapping_protocol failed = lease_.protocol;
   OpenCircuit(failed, error, clock::uptime_ns().value_or(0));
   ++stats_.fallbacks;
@@ -466,6 +571,7 @@ Task<Result<mapping_lease>> PortMapper::Renew(CancelToken token) {
 }
 
 Task<Result<void>> PortMapper::Release(CancelToken token) {
+  CancelAutoRenew();
   if (lease_.state == mapping_state::kIdle || lease_.state == mapping_state::kClosed) {
     co_return Result<void>{};
   }
@@ -523,10 +629,12 @@ void PortMapper::InvalidateOnNetworkChange(std::uint64_t now_ns) {
   if (now_ns == 0) {
     now_ns = clock::uptime_ns().value_or(0);
   }
+  CancelAutoRenew();
   discovery_cache_.InvalidateOnNetworkChange(now_ns);
   circuit_.clear();
   devices_.clear();
   if (lease_.state == mapping_state::kActive || lease_.state == mapping_state::kRenewing) {
+    EmitLost(UV_ENETUNREACH, false);
     lease_.state = mapping_state::kIdle;
   }
   state_ = mapping_state::kIdle;

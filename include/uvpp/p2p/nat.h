@@ -14,9 +14,9 @@
 //
 // Scope, deliberately narrow:
 //
-//   * NAT-PMP (RFC 6886) and PCP (RFC 6887) `MAP` only. No UPnP/IGD (SSDP + SOAP is
-//     a different stack and a later version), no PCP `PEER`/`ANNOUNCE`, no IPv6
-//     pinholes, no `THIRD_PARTY`/`FILTER` options.
+//   * NAT-PMP (RFC 6886) and PCP (RFC 6887, opcodes MAP/ANNOUNCE/PEER, IPv4 and
+//     IPv6 pinholes). UPnP/IGD lives in nat_upnp.h/nat_gateway.h. PCP `THIRD_PARTY`
+//     and `FILTER` are deliberately not exposed (THIRD_PARTY is refused by policy).
 //   * The gateway address is either given or read from the OS routing table
 //     (`FindDefaultGatewayIpv4`). Nothing is sent until a call is made; nothing
 //     blocks; nothing throws.
@@ -41,6 +41,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace uvpp {
 
@@ -132,12 +133,37 @@ UVPP_API Result<Endpoint> DecodePmpAddressReply(std::string_view payload);
 // 与上面 NAT-PMP 那组对称：PCP 应答绑定 96-bit nonce 和客户端地址，调用方持
 // nonce/本地 IPv4 生成请求，再用同一组值校验并解析应答。
 
+/// Structured PCP result codes (RFC 6887 §7.4). `PcpResultError()` still maps
+/// these to portable libuv errors; this enum keeps the protocol-level meaning
+/// available so callers can choose fallbacks without parsing strings.
+enum class pcp_result_code : std::uint8_t {
+  kSuccess = 0,
+  kUnsupportedVersion = 1,
+  kNotAuthorized = 2,
+  kMalformedRequest = 3,
+  kUnsupportedOpcode = 4,
+  kUnsupportedOption = 5,
+  kMalformedOption = 6,
+  kNetworkFailure = 7,
+  kNoResources = 8,
+  kUnsupportedProtocol = 9,
+  kUserExQuota = 10,
+  kCannotProvideExternal = 11,
+  kAddressMismatch = 12,
+  kExcessiveRemotePeers = 13,
+  kUnknown = 255,
+};
+
+UVPP_API pcp_result_code PcpResultCode(std::uint8_t raw) noexcept;
+UVPP_API const char* PcpResultName(pcp_result_code code) noexcept;
+
 struct PcpMapReply {
   std::uint8_t result = 0;      ///< RFC 6887 §7.4 result code (0 = success)
+  pcp_result_code code = pcp_result_code::kSuccess;
   std::uint32_t lifetime = 0;   ///< granted lifetime in seconds
   std::uint16_t internal_port = 0;
   std::uint16_t external_port = 0;
-  Endpoint external_address;    ///< valid only when result == 0
+  Endpoint external_address;    ///< valid only when result == 0 (IPv4 or IPv6 pinhole)
 };
 
 /// 生成 PCP MAP 请求（60 字节）。`nonce` 必须恰好 12 字节；`client` 用于填
@@ -150,6 +176,58 @@ UVPP_API std::optional<PcpMapReply> PcpDecodeMap(std::string_view nonce, const E
                                                  std::string_view payload);
 /// PCP result code → libuv 负错误码。
 UVPP_API int PcpResultError(std::uint8_t result) noexcept;
+
+/// PCP ANNOUNCE（opcode 0）：只公布/刷新映射生命周期，不创建新映射。请求 24 字节；
+/// `lifetime_seconds == 0` 表示"正在关闭"。应答携带网关回显的外部地址。
+struct PcpAnnounceReply {
+  std::uint8_t result = 0;
+  pcp_result_code code = pcp_result_code::kSuccess;
+  std::uint32_t lifetime = 0;
+  Endpoint external_address;
+};
+
+/// 生成 ANNOUNCE 请求（24 字节）；`nonce`/`client` 参数保持与 MAP 同一事务校验风格。
+UVPP_API std::string PcpEncodeAnnounce(std::string_view nonce, const Endpoint& client,
+                                       std::uint32_t lifetime_seconds = 0);
+/// 校验并解析 ANNOUNCE 应答；不匹配返回 nullopt。
+UVPP_API std::optional<PcpAnnounceReply> PcpDecodeAnnounce(std::string_view nonce,
+                                                          const Endpoint& client,
+                                                          std::string_view payload);
+
+/// PCP PEER（opcode 2）：显式请求到某个对端地址:端口的映射。受策略白名单约束，
+/// 默认关闭（`Pcp::Peer()` 返回 `UV_EACCES`）。
+struct PcpPeerRequest {
+  Protocol protocol = Protocol::kUdp;
+  std::uint16_t internal_port = 0;
+  std::uint16_t suggested_external_port = 0;
+  std::uint32_t lifetime_seconds = 3600;
+  Endpoint remote;                 ///< 对端公网地址（IPv4 或 IPv6）
+  std::uint16_t remote_port = 0;   ///< 对端端口
+};
+
+struct PcpPeerReply {
+  std::uint8_t result = 0;
+  pcp_result_code code = pcp_result_code::kSuccess;
+  std::uint32_t lifetime = 0;
+  std::uint16_t internal_port = 0;
+  std::uint16_t external_port = 0;
+  Endpoint external_address;
+  Endpoint remote_address;
+  std::uint16_t remote_port = 0;
+};
+
+UVPP_API std::string PcpEncodePeer(const PcpPeerRequest& request, std::string_view nonce,
+                                   const Endpoint& client);
+UVPP_API std::optional<PcpPeerReply> PcpDecodePeer(std::string_view nonce,
+                                                   const Endpoint& client,
+                                                   std::string_view payload);
+
+/// PEER 的显式策略：默认全部关闭；开启 `allow_peer` 后仍要求对端精确命中的白名单。
+struct pcp_peer_policy {
+  bool allow_peer = false;
+  std::vector<Endpoint> peer_allowlist;
+  bool allow_filter = false;  ///< 预留；FILTER 按白名单受控开放
+};
 
 /// Transport knobs shared by both protocols.
 struct TransportOptions {
@@ -225,7 +303,7 @@ class UVPP_API Pmp final : public std::enable_shared_from_this<Pmp> {
   std::unique_ptr<Impl> impl_;
 };
 
-/// PCP client (RFC 6887), `MAP` opcode only.
+/// PCP client (RFC 6887): `MAP` (IPv4/IPv6 pinholes), `ANNOUNCE`, controlled `PEER`.
 ///
 ///     auto mapper = uvpp::nat::Pcp::Create(loop);
 ///     auto mapping = co_await (*mapper)->Map({.internal_port = 51820});
@@ -239,9 +317,9 @@ class UVPP_API Pmp final : public std::enable_shared_from_this<Pmp> {
 ///     method.
 ///   * The reply is tied to a 96-bit nonce chosen by the client and to the client's
 ///     own source address, so a stray UDP datagram cannot be mistaken for an answer.
-///   * IPv4 only for now. PCP is the protocol that would make an IPv6 pinhole
-///     possible, but a pinhole without an IPv6 address to put in it is not something
-///     this library can guess; `Create` returns `UV_ENOTSUP` on an IPv6 gateway.
+///   * `Create` accepts IPv4 and IPv6 gateways; the gateway family selects the
+///     address family of the client-IP field (IPv4 is IPv4-mapped) and of the
+///     returned external address / IPv6 pinhole.
 class UVPP_API Pcp final : public std::enable_shared_from_this<Pcp> {
  public:
   static Result<std::shared_ptr<Pcp>> Create(Loop* loop, PcpOptions options = {});
@@ -256,6 +334,17 @@ class UVPP_API Pcp final : public std::enable_shared_from_this<Pcp> {
   /// `Map()` with `lifetime_seconds = 0`.
   Task<Result<Mapping>> Unmap(Protocol protocol, std::uint16_t internal_port,
                               CancelToken token = {});
+
+  /// ANNOUNCE（opcode 0）：能力/生命周期公告，不创建映射。
+  Task<Result<PcpAnnounceReply>> Announce(std::uint32_t lifetime_seconds = 0,
+                                          CancelToken token = {});
+
+  /// 受控 PEER（opcode 2）：仅在 `peer_policy().allow_peer` 且 `request.remote`
+  /// 精确命中白名单时发出；否则返回 `UV_EACCES`。
+  Task<Result<PcpPeerReply>> Peer(const PcpPeerRequest& request, CancelToken token = {});
+
+  void SetPeerPolicy(pcp_peer_policy policy) noexcept;
+  const pcp_peer_policy& peer_policy() const noexcept;
 
   Endpoint gateway() const;
   Loop* loop() const noexcept;

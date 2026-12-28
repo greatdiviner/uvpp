@@ -572,7 +572,7 @@ UVPP_TEST(port_mapper, fallback_circuit_breaker_renewal_and_release) {
   CHECK_TRUE(outcome.lease.protocol == mapping_protocol::kNatPmp);  // PCP fell back
   CHECK_TRUE(outcome.lease.state == mapping_state::kActive);
   CHECK_TRUE(outcome.lease.external_endpoint.valid());
-  CHECK_EQ(outcome.lease.external_endpoint.port(), 41000);
+  CHECK_EQ(outcome.lease.external_endpoint.port(), 51820);
   CHECK_TRUE(outcome.lease.mapping.external_address.ToString() == "203.0.113.9:0");
   CHECK_EQ(outcome.lease.requested_lifetime_seconds, 3600u);
   CHECK_TRUE(outcome.lease.expires_at_ns > outcome.lease.granted_at_ns);
@@ -588,7 +588,7 @@ UVPP_TEST(port_mapper, fallback_circuit_breaker_renewal_and_release) {
   auto renewed = RunRenew(thread, mapper.get());
   CHECK_EQ(renewed.error, 0);
   CHECK_TRUE(renewed.lease.protocol == mapping_protocol::kNatPmp);
-  CHECK_EQ(renewed.lease.mapping.external_port, 41000);
+  CHECK_EQ(renewed.lease.mapping.external_port, 51820);
   CHECK_EQ(mapper->stats().renewals, 1ULL);
   CHECK_EQ(mapper->stats().renew_success, 1ULL);
   CHECK_EQ(state->pmp_calls, 2);
@@ -615,7 +615,7 @@ UVPP_TEST(port_mapper, fallback_circuit_breaker_renewal_and_release) {
   outcome = RunMap(thread, mapper.get(), request);
   CHECK_EQ(outcome.error, 0);
   CHECK_TRUE(outcome.lease.protocol == mapping_protocol::kPcp);
-  CHECK_TRUE(outcome.lease.external_endpoint.ToString() == "203.0.113.5:41000");
+  CHECK_TRUE(outcome.lease.external_endpoint.ToString() == "203.0.113.5:51820");
 
   // Release sends lifetime=0 on the active protocol.
   const int released = RunRelease(thread, mapper.get());
@@ -1013,9 +1013,22 @@ UVPP_TEST(port_mapper, socket_map_port_auto_pcp_and_natpmp_use_main_socket) {
         co_return;
       }
       out->with([&](mapping_lease& slot) { slot = *mapped; });
+      const auto candidate = sock->port_mapping_candidate();
+      if (!candidate.has_value() || candidate->reachability != uvpp::P2pReachability::kDirectPublic ||
+          !candidate->direct_public || candidate->endpoint.ToString() != "203.0.113.7:40000" ||
+          candidate->id != 1) {
+        *release_out = -7777;
+        *st = 0;
+        co_return;
+      }
       auto released = co_await sock->ReleasePortMapping();
       if (!released) {
         *release_out = released.error();
+        *st = 0;
+        co_return;
+      }
+      if (sock->port_mapping_candidate().has_value()) {
+        *release_out = -7778;
         *st = 0;
         co_return;
       }
@@ -1053,6 +1066,7 @@ UVPP_TEST(port_mapper, socket_map_port_auto_pcp_and_natpmp_use_main_socket) {
       options.enable_pcp = false;
       options.enable_natpmp = true;
       options.enable_upnp = false;
+      options.auto_renew = false;
       auto mapped = co_await sock->MapPortAuto(request, options);
       if (!mapped) {
         *st = mapped.error();

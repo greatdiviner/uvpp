@@ -5440,6 +5440,9 @@ SOAP `AddPortMapping`/`DeletePortMapping`/`GetExternalIPAddress`、`PortMapper` 
 
 **v5.23.0 UPnP SOAP 客户端、PortMapper 与主 socket PCP 映射**：`nat_upnp` 在 SSDP/XML 之上新增 SOAP envelope/action 参数构造（`UpnpBuild*`）、fault/响应解析（`ParseUpnpSoapFault`、`ParseUpnpExternalIpResponse`、`ParseUpnpMappingEntryResponse`）、UPnP 错误码→libuv 负码映射（718→`UV_EADDRINUSE`、725→`UV_ENOTSUP` 等）与 `UpnpIgd` 客户端（5 个 action，经 p2p 内部 HTTP 助手 `nat_http.h` 走 `Tcp/TcpStream`，仅 http、同主机、64 KiB 上限、超时映射 `UV_ETIMEDOUT`，不依赖 `web`）。`PortMapper` 负责发现→按 PCP > NAT-PMP > UPnP 顺序尝试→失败熔断→UPnP 718 换端口/725 降级永久租期→续期（`renewal_at_ns` 为半租期夹取 [30s,1800s]）→按原协议回退→删除；NAT-PMP/PCP 的请求由 `port_mapper_backend` 注入到 `p2p::Socket` 主 UDP socket（`Socket::MapPortAuto` 绑定 `MapPort/PcpMapPort`，`Dispatch` 识别网关 PCP 应答并计入 `stats.nat`，PCP 客户端 IPv4 由临时 UDP `Connect(gateway)` 读路由源地址，不发包）。`nat.h` 公开 `PcpEncodeMap/PcpDecodeMap/PcpResultError`，与 NAT-PMP 线格式对称；`Socket::ReleasePortMapping` 调用 `PortMapper::Release`。后台定时续期/候选注入/网络失效回调留 v5.24.0。测试 `test_port_mapper.cc` 覆盖 SOAP 编解码与假 SOAP 服务端、718/725/拒绝/超时/熔断、状态机回退/续期/删除/网络失效、以及假 UDP 网关断言 MapPortAuto 的源端口始终等于主 socket 端口。
 
+**v5.24.0 PCP IPv6/ANNOUNCE/受控 PEER、自动续期/丢失回调与映射候选注入**：`nat::Pcp` 支持 IPv4/IPv6 网关与 pinhole MAP，客户端地址/外部地址按 IPv4-mapped 或原生 IPv6 编解码；新增 ANNOUNCE（24 B，不建映射）、受 `pcp_peer_policy` 白名单约束的 PEER（80 B，默认 `UV_EACCES`，不暴露 THIRD_PARTY）；结果码提供 `pcp_result_code/PcpResultCode/PcpResultName` 结构化视图；重传加 0..window/8 随机抖动。`PortMapper` 用一次性 `Timer` 按 `renewal_at_ns` 自动 `Renew()`，失败先发 `on_mapping_lost` 再熔断回退；网络变化清理并通知 `UV_ENETUNREACH`；`preserve_internal_port` 默认优先请求内部端口用于对称 NAT 可预测候选。`nat_discovery` 新增 `BuildMappingCandidate/UpsertMappingCandidate/RemoveMappingCandidate` 把活动租约注入 `kDirectPublic` 候选（同 `(family,port)` 保留高优先级），`Socket::MapPortAuto` 保存候选、丢失/Release 撤回，`SetPortMappingLostCallback` 对接上层重探。
+
+
 ### 17.x 双时钟与连续时钟定时器（v5.20.0）
 
 `uvpp::clock` 提供两条单调时钟：`clock_type::uptime`（系统休眠暂停；Linux/Android `CLOCK_MONOTONIC`、

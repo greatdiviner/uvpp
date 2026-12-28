@@ -8,6 +8,7 @@
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>
 #include <uvpp/core/task.h>
+#include <uvpp/core/timer.h>
 #include <uvpp/p2p/nat.h>
 #include <uvpp/p2p/nat_gateway.h>
 
@@ -55,6 +56,14 @@ struct mapping_lease {
   bool permanent_lease = false;       ///< UPnP 725 降级为永久租期
 };
 
+/// 租约丢失事件：续期失败、租约到期或网络变化导致当前映射失效。
+struct mapping_lost_event {
+  mapping_protocol protocol = mapping_protocol::kUnknown;
+  int reason = 0;                 ///< libuv 负错误码（如 UV_ETIMEDOUT/UV_ENETUNREACH）
+  bool expired = false;           ///< true 表示本地到期而非网关续期拒绝
+  mapping_lease lease;            ///< 丢失前的租约快照
+};
+
 struct port_mapper_stats {
   std::uint64_t discoveries = 0;
   std::uint64_t attempts = 0;
@@ -68,6 +77,8 @@ struct port_mapper_stats {
   std::uint64_t delete_failures = 0;
   std::uint64_t conflict_retries = 0;
   std::uint64_t circuit_opens = 0;
+  std::uint64_t auto_renew_ticks = 0;
+  std::uint64_t lost_events = 0;
   std::int32_t last_error = 0;
 };
 
@@ -88,6 +99,21 @@ struct port_mapper_options {
 
   /// 725 OnlyPermanentLeasesSupported 时是否降级 lease=0 重试。
   bool allow_permanent_lease = true;
+
+  /// 端口保持：请求未指定外部端口时优先请求 internal_port（对称 NAT 可预测候选）。
+  bool preserve_internal_port = true;
+
+  /// 后台自动续期（默认开启）：按 lease.renewal_at_ns 起一次性定时器；续期成功后
+  /// 重新排程，失败触发 on_mapping_lost 并走回退。关闭后由调用方手动 Renew()。
+  bool auto_renew = true;
+  /// 续期时刻夹取参数（ns）；默认 30 s .. 1800 s，测试可缩短。
+  std::uint64_t min_renewal_ns = 30ULL * 1000000000ULL;
+  std::uint64_t max_renewal_ns = 1800ULL * 1000000000ULL;
+
+  /// 映射成功/续期成功后的更新通知（供上层刷新候选）；仅捕捉无状态 lambda/函数。
+  std::function<void(const mapping_lease&)> on_mapping_updated;
+  /// 租约丢失通知（续期失败/到期/网络变化）。
+  std::function<void(const mapping_lost_event&)> on_mapping_lost;
 
   /// 熔断时长：不支持/拒绝走长熔断，超时走短熔断，其余中等。
   std::uint64_t circuit_unsupported_ns = 30ULL * 60ULL * 1000000000ULL;
@@ -161,6 +187,10 @@ class UVPP_API PortMapper final : public std::enable_shared_from_this<PortMapper
   Task<Result<Mapping>> MapWithProtocol(mapping_protocol protocol, const gateway_device& device,
                                         const port_mapping_request& request, CancelToken token);
   Task<Result<void>> ReleaseCurrent(CancelToken token);
+  void ScheduleAutoRenew();
+  void CancelAutoRenew();
+  void EmitLost(int reason, bool expired);
+  static Task<void> AutoRenewTask(std::shared_ptr<PortMapper> self);
 
   Loop* loop_ = nullptr;
   port_mapper_options options_;
@@ -173,6 +203,7 @@ class UVPP_API PortMapper final : public std::enable_shared_from_this<PortMapper
   port_mapping_request active_request_;
   gateway_device active_device_;
   port_mapper_stats stats_;
+  std::shared_ptr<Timer> renew_timer_;
 };
 
 }  // namespace uvpp::nat

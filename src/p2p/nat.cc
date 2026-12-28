@@ -68,6 +68,30 @@ Endpoint Ipv4FromBytes(const std::uint8_t* bytes, std::uint16_t port) {
   return out;
 }
 
+/// An IPv6 endpoint from sixteen network-order bytes (scope id is not carried on
+/// the wire; link-local gateways need the OS-provided scope before the wire call).
+Endpoint Ipv6FromBytes(const std::uint8_t* bytes, std::uint16_t port) {
+  sockaddr_in6 in6{};
+  in6.sin6_family = AF_INET6;
+  in6.sin6_port = htons(port);
+  std::memcpy(&in6.sin6_addr, bytes, 16);
+  Endpoint out;
+  if (Endpoint::FromSockaddr(reinterpret_cast<const sockaddr*>(&in6), sizeof(in6), &out) < 0) {
+    return Endpoint();
+  }
+  return out;
+}
+
+/// True when |bytes| is the IPv4-mapped prefix ::ffff:0:0/96.
+bool IsIpv4Mapped(const std::uint8_t* bytes) {
+  for (int i = 0; i < 10; ++i) {
+    if (bytes[i] != 0) {
+      return false;
+    }
+  }
+  return bytes[10] == 0xFF && bytes[11] == 0xFF;
+}
+
 /// The four address bytes of an IPv4 endpoint, or all zero for anything else.
 std::array<std::uint8_t, 4> Ipv4Bytes(const Endpoint& endpoint) {
   std::array<std::uint8_t, 4> out{};
@@ -120,6 +144,9 @@ struct Session {
   Endpoint gateway;
   std::chrono::milliseconds initial_timeout{250};
   int attempts = 9;
+  /// PCP adds up to 1/8 of the current window as random jitter to avoid a
+  /// synchronised retransmission storm; NAT-PMP keeps its strict schedule.
+  bool jitter_retransmit = false;
 
   std::shared_ptr<Udp> socket;
   std::shared_ptr<Channel<Inbox>> inbox;
@@ -181,7 +208,15 @@ struct Session {
         co_return Error(sent);
       }
 
-      Deadline deadline(loop, window, token);
+      auto wait = window;
+      if (jitter_retransmit && window.count() > 0) {
+        std::uint64_t random = 0;
+        if (RandomUInt64(&random) == 0) {
+          const auto span = static_cast<std::uint64_t>(window.count() / 8);
+          wait += std::chrono::milliseconds(static_cast<std::int64_t>(random % (span + 1)));
+        }
+      }
+      Deadline deadline(loop, wait, token);
       for (;;) {
         Result<Inbox> datagram = co_await inbox->Recv(deadline.Token());
         if (!datagram) {
@@ -286,11 +321,53 @@ constexpr std::size_t kPcpMapSize = 60;
 /// The client address in PCP's "client IP" field: 16 bytes, IPv4-mapped for IPv4.
 std::string PcpClientAddress(const Endpoint& local) {
   std::string out(16, '\0');
-  if (local.valid() && local.family() == AF_INET) {
+  if (!local.valid()) {
+    return out;
+  }
+  if (local.family() == AF_INET) {
     out[10] = static_cast<char>(0xFF);
     out[11] = static_cast<char>(0xFF);
     const auto bytes = Ipv4Bytes(local);
     std::memcpy(out.data() + 12, bytes.data(), 4);
+  } else if (local.family() == AF_INET6) {
+    const auto* in6 = reinterpret_cast<const sockaddr_in6*>(local.raw());
+    std::memcpy(out.data(), &in6->sin6_addr, 16);
+  }
+  return out;
+}
+
+/// Build an Endpoint from a 16-byte PCP address field. IPv4-mapped values become
+/// IPv4 endpoints; otherwise the result is IPv6. All-zero yields an invalid endpoint.
+Endpoint PcpAddressFromBytes(const std::uint8_t* bytes, std::uint16_t port) {
+  bool all_zero = true;
+  for (int i = 0; i < 16; ++i) {
+    if (bytes[i] != 0) {
+      all_zero = false;
+      break;
+    }
+  }
+  if (all_zero) {
+    return Endpoint();
+  }
+  if (IsIpv4Mapped(bytes)) {
+    return Ipv4FromBytes(bytes + 12, port);
+  }
+  return Ipv6FromBytes(bytes, port);
+}
+
+std::array<std::uint8_t, 16> PcpAddressBytes(const Endpoint& endpoint) {
+  std::array<std::uint8_t, 16> out{};
+  if (!endpoint.valid()) {
+    return out;
+  }
+  if (endpoint.family() == AF_INET) {
+    out[10] = 0xFF;
+    out[11] = 0xFF;
+    const auto bytes = Ipv4Bytes(endpoint);
+    std::memcpy(out.data() + 12, bytes.data(), 4);
+  } else if (endpoint.family() == AF_INET6) {
+    const auto* in6 = reinterpret_cast<const sockaddr_in6*>(endpoint.raw());
+    std::memcpy(out.data(), &in6->sin6_addr, 16);
   }
   return out;
 }
@@ -355,13 +432,225 @@ std::optional<PcpReplyInternal> PcpDecodeMapWire(std::string_view nonce, const E
   reply.external_port = GetU16(payload, 42);
   if (reply.result == 0) {
     const auto* external = reinterpret_cast<const std::uint8_t*>(payload.data()) + 44;
-    const bool mapped = external[10] == 0xFF && external[11] == 0xFF;
-    if (!mapped) {
-      return std::nullopt;  // an IPv6 assignment: this client only asked for IPv4
+    if (local.valid() && local.family() == AF_INET) {
+      if (!IsIpv4Mapped(external)) {
+        return std::nullopt;  // IPv4 client got an IPv6 assignment: protocol mismatch
+      }
+      reply.external_address = Ipv4FromBytes(external + 12, reply.external_port);
+    } else {
+      reply.external_address = PcpAddressFromBytes(external, reply.external_port);
+      if (!reply.external_address.valid()) {
+        return std::nullopt;
+      }
     }
-    reply.external_address = Ipv4FromBytes(external + 12, reply.external_port);
   }
   return reply;
+}
+
+// --- PCP ANNOUNCE / PEER wire format (same simplified 24-byte common header) ---
+
+constexpr std::uint8_t kPcpOpcodeAnnounce = 0;
+constexpr std::uint8_t kPcpOpcodePeer = 2;
+constexpr std::size_t kPcpPeerSize = 80;
+
+std::string PcpEncodeAnnounceWire(std::string_view nonce, const Endpoint& local,
+                                  std::uint32_t lifetime) {
+  if (nonce.size() != kPcpNonceSize || !local.valid()) {
+    return {};
+  }
+  std::string out;
+  out.push_back(static_cast<char>(kPcpVersion));
+  out.push_back(0);  // R=0, opcode=ANNOUNCE
+  out.push_back(0);
+  out.push_back(0);
+  PutU32(out, lifetime);
+  out.append(PcpClientAddress(local));
+  return out;
+}
+
+std::optional<nat::PcpAnnounceReply> PcpDecodeAnnounceWire(const Endpoint& local,
+                                                       std::string_view payload) {
+  if (payload.size() < kPcpHeaderSize) {
+    return std::nullopt;
+  }
+  if (static_cast<std::uint8_t>(payload[0]) != kPcpVersion) {
+    return std::nullopt;
+  }
+  const auto flags = static_cast<std::uint8_t>(payload[1]);
+  if ((flags & 0x80) == 0 || (flags & 0x7F) != kPcpOpcodeAnnounce) {
+    return std::nullopt;
+  }
+  bool echoed = false;
+  for (std::size_t i = 8; i < 24; ++i) {
+    if (payload[i] != 0) {
+      echoed = true;
+      break;
+    }
+  }
+  if (!echoed) {
+    return std::nullopt;
+  }
+  nat::PcpAnnounceReply reply;
+  reply.result = static_cast<std::uint8_t>(payload[3]);
+  reply.code = nat::PcpResultCode(reply.result);
+  reply.lifetime = GetU32(payload, 4);
+  if (local.valid() && local.family() == AF_INET) {
+    const auto* external = reinterpret_cast<const std::uint8_t*>(payload.data()) + 8;
+    if (!IsIpv4Mapped(external)) {
+      return std::nullopt;
+    }
+    reply.external_address = Ipv4FromBytes(external + 12, local.port());
+  } else {
+    const auto* external = reinterpret_cast<const std::uint8_t*>(payload.data()) + 8;
+    reply.external_address = PcpAddressFromBytes(external, local.port());
+  }
+  return reply;
+}
+
+std::string PcpEncodePeerWire(const nat::PcpPeerRequest& request, std::string_view nonce,
+                              const Endpoint& local) {
+  if (nonce.size() != kPcpNonceSize || !local.valid() || !request.remote.valid() ||
+      request.internal_port == 0) {
+    return {};
+  }
+  std::string out;
+  out.push_back(static_cast<char>(kPcpVersion));
+  out.push_back(static_cast<char>(kPcpOpcodePeer));  // R=0
+  out.push_back(0);
+  out.push_back(0);
+  PutU32(out, request.lifetime_seconds);
+  out.append(PcpClientAddress(local));
+  out.append(nonce);
+  out.push_back(static_cast<char>(request.protocol == nat::Protocol::kTcp ? 6 : 17));
+  out.append(3, '\0');
+  PutU16(out, request.internal_port);
+  PutU16(out, request.suggested_external_port);
+  out.append(16, '\0');  // suggested external IP: gateway picks
+  const auto remote = PcpAddressBytes(request.remote);
+  out.append(reinterpret_cast<const char*>(remote.data()), remote.size());
+  PutU16(out, request.remote_port == 0 ? request.remote.port() : request.remote_port);
+  out.append(2, '\0');
+  return out;
+}
+
+std::optional<nat::PcpPeerReply> PcpDecodePeerWire(std::string_view nonce, const Endpoint& local,
+                                               std::string_view payload) {
+  if (nonce.size() != kPcpNonceSize || payload.size() < kPcpPeerSize) {
+    return std::nullopt;
+  }
+  if (static_cast<std::uint8_t>(payload[0]) != kPcpVersion) {
+    return std::nullopt;
+  }
+  const auto flags = static_cast<std::uint8_t>(payload[1]);
+  if ((flags & 0x80) == 0 || (flags & 0x7F) != kPcpOpcodePeer) {
+    return std::nullopt;
+  }
+  const std::string expected_client = PcpClientAddress(local);
+  if (std::memcmp(payload.data() + 8, expected_client.data(), expected_client.size()) != 0) {
+    return std::nullopt;
+  }
+  if (std::memcmp(payload.data() + kPcpHeaderSize, nonce.data(), nonce.size()) != 0) {
+    return std::nullopt;
+  }
+  nat::PcpPeerReply reply;
+  reply.result = static_cast<std::uint8_t>(payload[3]);
+  reply.code = nat::PcpResultCode(reply.result);
+  reply.lifetime = GetU32(payload, 4);
+  reply.internal_port = GetU16(payload, 40);
+  reply.external_port = GetU16(payload, 42);
+  reply.remote_port = GetU16(payload, 76);
+  if (reply.result == 0) {
+    const auto* external = reinterpret_cast<const std::uint8_t*>(payload.data()) + 44;
+    const auto* remote = reinterpret_cast<const std::uint8_t*>(payload.data()) + 60;
+    if (local.valid() && local.family() == AF_INET) {
+      if (!IsIpv4Mapped(external) || !IsIpv4Mapped(remote)) {
+        return std::nullopt;
+      }
+      reply.external_address = Ipv4FromBytes(external + 12, reply.external_port);
+      reply.remote_address = Ipv4FromBytes(remote + 12, reply.remote_port);
+    } else {
+      reply.external_address = PcpAddressFromBytes(external, reply.external_port);
+      reply.remote_address = PcpAddressFromBytes(remote, reply.remote_port);
+      if (!reply.external_address.valid() || !reply.remote_address.valid()) {
+        return std::nullopt;
+      }
+    }
+  }
+  return reply;
+}
+
+std::string MakePcpNonce() {
+  std::uint64_t first = 0;
+  std::uint64_t second = 0;
+  if (RandomUInt64(&first) != 0 || RandomUInt64(&second) != 0) {
+    return {};
+  }
+  std::string nonce(kPcpNonceSize, '\0');
+  for (std::size_t i = 0; i < 8; ++i) {
+    nonce[i] = static_cast<char>((first >> (8 * i)) & 0xFF);
+  }
+  for (std::size_t i = 0; i < 4; ++i) {
+    nonce[8 + i] = static_cast<char>((second >> (8 * i)) & 0xFF);
+  }
+  return nonce;
+}
+
+Task<Result<nat::PcpAnnounceReply>> PcpAnnounce(Session& session, std::uint32_t lifetime,
+                                                CancelToken token) {
+  const std::string nonce = MakePcpNonce();
+  if (nonce.empty()) {
+    co_return Error(UV_EIO);
+  }
+  const Endpoint gateway = session.gateway;
+  const Endpoint local = session.local;
+  const std::string wire = PcpEncodeAnnounceWire(nonce, local, lifetime);
+  std::string_view nonce_view(nonce);
+  auto accept = [gateway, local](const Endpoint& from, std::string_view payload) {
+    return from == gateway && PcpDecodeAnnounceWire(local, payload).has_value();
+  };
+  Result<std::string> answer = co_await session.RoundTrip(wire, token, accept);
+  UVPP_TRY(reply, std::move(answer));
+  std::optional<nat::PcpAnnounceReply> decoded = PcpDecodeAnnounceWire(local, *reply);
+  if (!decoded.has_value()) {
+    co_return Error(UV_EPROTO);
+  }
+  const int error = nat::PcpResultError((*decoded).result);
+  if (error != 0) {
+    co_return Error(error);
+  }
+  co_return *decoded;
+}
+
+Task<Result<nat::PcpPeerReply>> PcpPeer(Session& session, const nat::PcpPeerRequest& request,
+                                        CancelToken token) {
+  const std::string nonce = MakePcpNonce();
+  if (nonce.empty()) {
+    co_return Error(UV_EIO);
+  }
+  const Endpoint gateway = session.gateway;
+  const Endpoint local = session.local;
+  const std::string wire = PcpEncodePeerWire(request, nonce, local);
+  if (wire.empty()) {
+    co_return Error(UV_EINVAL);
+  }
+  std::string_view nonce_view(nonce);
+  auto accept = [gateway, local, nonce_view](const Endpoint& from, std::string_view payload) {
+    return from == gateway && PcpDecodePeerWire(nonce_view, local, payload).has_value();
+  };
+  Result<std::string> answer = co_await session.RoundTrip(wire, token, accept);
+  UVPP_TRY(reply, std::move(answer));
+  std::optional<nat::PcpPeerReply> decoded = PcpDecodePeerWire(nonce, local, *reply);
+  if (!decoded.has_value()) {
+    co_return Error(UV_EPROTO);
+  }
+  const int error = nat::PcpResultError((*decoded).result);
+  if (error != 0) {
+    co_return Error(error);
+  }
+  if ((*decoded).internal_port != request.internal_port) {
+    co_return Error(UV_EPROTO);
+  }
+  co_return *decoded;
 }
 
 /// One MAP request/response exchange, shared by `Map` and `Unmap`.
@@ -844,6 +1133,7 @@ Task<Result<Mapping>> Pmp::Unmap(Protocol protocol, std::uint16_t internal_port,
 struct Pcp::Impl {
   PcpOptions options;
   Session session;
+  pcp_peer_policy policy;
 };
 
 Pcp::Pcp(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -860,9 +1150,7 @@ Result<std::shared_ptr<Pcp>> Pcp::Create(Loop* loop, PcpOptions options) {
     return Error(gateway.error());
   }
   options.gateway = *gateway;
-  if (options.gateway.family() != AF_INET) {
-    // An IPv6 pinhole needs an IPv6 address to put in it, and a scope id this API has
-    // no way to accept yet. A clear "not supported" beats a half-working guess.
+  if (options.gateway.family() != AF_INET && options.gateway.family() != AF_INET6) {
     return Error(UV_ENOTSUP);
   }
 
@@ -872,6 +1160,7 @@ Result<std::shared_ptr<Pcp>> Pcp::Create(Loop* loop, PcpOptions options) {
   impl->session.gateway = options.gateway;
   impl->session.initial_timeout = options.initial_timeout;
   impl->session.attempts = options.attempts;
+  impl->session.jitter_retransmit = true;
 
   auto mapper = std::shared_ptr<Pcp>(new Pcp(std::move(impl)));
   const Result<void> opened = mapper->impl_->session.Open();
@@ -917,11 +1206,135 @@ Task<Result<Mapping>> Pcp::Unmap(Protocol protocol, std::uint16_t internal_port,
   co_return co_await PcpMap(impl_->session, request, token);
 }
 
+Task<Result<PcpAnnounceReply>> Pcp::Announce(std::uint32_t lifetime_seconds,
+                                             CancelToken token) {
+  co_return co_await PcpAnnounce(impl_->session, lifetime_seconds, token);
+}
+
+void Pcp::SetPeerPolicy(pcp_peer_policy policy) noexcept { impl_->policy = std::move(policy); }
+
+const pcp_peer_policy& Pcp::peer_policy() const noexcept { return impl_->policy; }
+
+Task<Result<PcpPeerReply>> Pcp::Peer(const PcpPeerRequest& request, CancelToken token) {
+  if (!impl_->policy.allow_peer) {
+    co_return Error(UV_EACCES);
+  }
+  if (!request.remote.valid() || request.remote_port == 0 || request.internal_port == 0) {
+    co_return Error(UV_EINVAL);
+  }
+  Endpoint target = request.remote;
+  if (target.port() == 0) {
+    // Endpoint carries only an IP; build the endpoint with the requested port.
+    const std::string host = target.ToString();
+    const std::size_t colon = host.rfind(':');
+    const std::string bare = colon == std::string::npos ? host : host.substr(0, colon);
+    target = Endpoint::FromString((bare + ":" + std::to_string(request.remote_port)).c_str(), 0);
+    if (!target.valid()) {
+      co_return Error(UV_EINVAL);
+    }
+  }
+  bool allowed = false;
+  for (const Endpoint& candidate : impl_->policy.peer_allowlist) {
+    if (!candidate.valid()) {
+      continue;
+    }
+    if (candidate.family() != target.family()) {
+      continue;
+    }
+    if (candidate.port() != 0 && candidate.port() != request.remote_port) {
+      continue;
+    }
+    // Compare addresses by formatting with a common port.
+    const std::string candidate_host = candidate.ToString();
+    const std::size_t ccol = candidate_host.rfind(':');
+    const std::string cand_bare = ccol == std::string::npos ? candidate_host : candidate_host.substr(0, ccol);
+    const std::string target_host = target.ToString();
+    const std::size_t tcol = target_host.rfind(':');
+    const std::string target_bare = tcol == std::string::npos ? target_host : target_host.substr(0, tcol);
+    if (cand_bare == target_bare) {
+      allowed = true;
+      break;
+    }
+  }
+  if (!allowed) {
+    co_return Error(UV_EACCES);
+  }
+  co_return co_await PcpPeer(impl_->session, request, token);
+}
+
+pcp_result_code PcpResultCode(std::uint8_t raw) noexcept {
+  switch (raw) {
+    case 0: return pcp_result_code::kSuccess;
+    case 1: return pcp_result_code::kUnsupportedVersion;
+    case 2: return pcp_result_code::kNotAuthorized;
+    case 3: return pcp_result_code::kMalformedRequest;
+    case 4: return pcp_result_code::kUnsupportedOpcode;
+    case 5: return pcp_result_code::kUnsupportedOption;
+    case 6: return pcp_result_code::kMalformedOption;
+    case 7: return pcp_result_code::kNetworkFailure;
+    case 8: return pcp_result_code::kNoResources;
+    case 9: return pcp_result_code::kUnsupportedProtocol;
+    case 10: return pcp_result_code::kUserExQuota;
+    case 11: return pcp_result_code::kCannotProvideExternal;
+    case 12: return pcp_result_code::kAddressMismatch;
+    case 13: return pcp_result_code::kExcessiveRemotePeers;
+    default: return pcp_result_code::kUnknown;
+  }
+}
+
+const char* PcpResultName(pcp_result_code code) noexcept {
+  switch (code) {
+    case pcp_result_code::kSuccess: return "SUCCESS";
+    case pcp_result_code::kUnsupportedVersion: return "UNSUPP_VERSION";
+    case pcp_result_code::kNotAuthorized: return "NOT_AUTHORIZED";
+    case pcp_result_code::kMalformedRequest: return "MALFORMED_REQUEST";
+    case pcp_result_code::kUnsupportedOpcode: return "UNSUPP_OPCODE";
+    case pcp_result_code::kUnsupportedOption: return "UNSUPP_OPTION";
+    case pcp_result_code::kMalformedOption: return "MALFORMED_OPTION";
+    case pcp_result_code::kNetworkFailure: return "NETWORK_FAILURE";
+    case pcp_result_code::kNoResources: return "NO_RESOURCES";
+    case pcp_result_code::kUnsupportedProtocol: return "UNSUPP_PROTOCOL";
+    case pcp_result_code::kUserExQuota: return "USER_EX_QUOTA";
+    case pcp_result_code::kCannotProvideExternal: return "CANNOT_PROVIDE_EXTERNAL";
+    case pcp_result_code::kAddressMismatch: return "ADDRESS_MISMATCH";
+    case pcp_result_code::kExcessiveRemotePeers: return "EXCESSIVE_REMOTE_PEERS";
+    default: return "UNKNOWN";
+  }
+}
+
 int PcpResultError(std::uint8_t result) noexcept { return PcpError(result); }
+
+std::string PcpEncodeAnnounce(std::string_view nonce, const Endpoint& client,
+                              std::uint32_t lifetime_seconds) {
+  return PcpEncodeAnnounceWire(nonce, client, lifetime_seconds);
+}
+
+std::optional<PcpAnnounceReply> PcpDecodeAnnounce(std::string_view nonce,
+                                                  const Endpoint& client,
+                                                  std::string_view payload) {
+  if (nonce.size() != kPcpNonceSize || !client.valid()) {
+    return std::nullopt;
+  }
+  return PcpDecodeAnnounceWire(client, payload);
+}
+
+std::string PcpEncodePeer(const PcpPeerRequest& request, std::string_view nonce,
+                          const Endpoint& client) {
+  return PcpEncodePeerWire(request, nonce, client);
+}
+
+std::optional<PcpPeerReply> PcpDecodePeer(std::string_view nonce, const Endpoint& client,
+                                          std::string_view payload) {
+  if (!client.valid()) {
+    return std::nullopt;
+  }
+  return PcpDecodePeerWire(nonce, client, payload);
+}
 
 std::string PcpEncodeMap(const MappingRequest& request, std::string_view nonce,
                          const Endpoint& client) {
-  if (nonce.size() != 12 || !client.valid() || client.family() != AF_INET) {
+  if (nonce.size() != 12 || !client.valid() ||
+      (client.family() != AF_INET && client.family() != AF_INET6)) {
     return {};
   }
   return PcpEncodeMapWire(request, nonce, client);
@@ -929,7 +1342,8 @@ std::string PcpEncodeMap(const MappingRequest& request, std::string_view nonce,
 
 std::optional<PcpMapReply> PcpDecodeMap(std::string_view nonce, const Endpoint& client,
                                         std::string_view payload) {
-  if (nonce.size() != 12 || !client.valid() || client.family() != AF_INET) {
+  if (nonce.size() != 12 || !client.valid() ||
+      (client.family() != AF_INET && client.family() != AF_INET6)) {
     return std::nullopt;
   }
   const std::optional<PcpReplyInternal> internal = PcpDecodeMapWire(nonce, client, payload);
@@ -938,6 +1352,7 @@ std::optional<PcpMapReply> PcpDecodeMap(std::string_view nonce, const Endpoint& 
   }
   PcpMapReply reply;
   reply.result = (*internal).result;
+  reply.code = nat::PcpResultCode(reply.result);
   reply.lifetime = (*internal).lifetime;
   reply.internal_port = (*internal).internal_port;
   reply.external_port = (*internal).external_port;

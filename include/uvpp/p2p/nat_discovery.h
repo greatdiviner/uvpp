@@ -4,10 +4,12 @@
 #pragma once
 
 #include <uvpp/core/export.h>
+#include <uvpp/core/result.h>
 #include <uvpp/p2p/ip_capability.h>
 
 #if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
 #include <uvpp/p2p/p2p_negotiate.h>
+#include <uvpp/p2p/port_mapper.h>
 #endif
 
 #include <chrono>
@@ -183,6 +185,30 @@ struct nat_candidate_apply_result {
 /// Existing per-candidate relative priority is preserved inside a family.
 UVPP_API nat_candidate_apply_result ApplyNatPolicyToCandidates(
     const nat_link_strategy& strategy, std::vector<P2pCandidate>& candidates);
+
+/// 端口映射候选的附加元信息（不改变现有 P2pCandidate 线格式）。
+struct mapping_candidate_meta {
+  nat::mapping_protocol protocol = nat::mapping_protocol::kUnknown;
+  std::uint64_t expires_at_ns = 0;
+  bool fixed_external_port = false;
+};
+
+/// 映射成功注入候选的默认优先级（数值越小越优先；高于 STUN 反射候选）。
+inline constexpr std::uint32_t kDirectMappingCandidatePriority = 50;
+
+/// 将活动 mapping_lease 转成 kDirectPublic 候选；无效/非 Active 返回 UV_EINVAL。
+UVPP_API Result<P2pCandidate> BuildMappingCandidate(
+    const nat::mapping_lease& lease, std::uint16_t id,
+    std::uint32_t priority = kDirectMappingCandidatePriority);
+
+/// 注入/更新映射候选：同一 id 覆盖；同 (family, port) 只保留优先级更高（数值更小）
+/// 的候选，已有更优候选时返回 false 且不改动列表。
+UVPP_API bool UpsertMappingCandidate(std::vector<P2pCandidate>& candidates,
+                                     const nat::mapping_lease& lease, std::uint16_t id,
+                                     mapping_candidate_meta* meta = nullptr);
+
+/// 按 id 撤回映射候选。
+UVPP_API bool RemoveMappingCandidate(std::vector<P2pCandidate>& candidates, std::uint16_t id);
 
 #endif  // UVPP_HAS_P2P_NEGOTIATION
 
