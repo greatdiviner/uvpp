@@ -24,6 +24,13 @@
   **HTTPS+gzip 121%**（14.90 对 18.36，0.81x）；`user` 四格全部低于 nginx（2.62/3.16、
   8.00/8.28、5.59/5.88、10.66/11.25），领先主要来自 `sys`（3.3–4.3 对 6.6–7.1）。
 - README 双语、`docs/BENCH-E2E.md` 同步这四格与「怎么读」两段。
+- 顺手清掉压缩路径上剩下的三处固定开销：`NegotiateEncoding` 增了一个写入调用方缓冲的重载（
+  `std::span<ContentCodec>`，8 条 `Entry` 放栈上，插入排序代替 `stable_sort`），`MaybeCompress`
+  改用三元素栈数组，不再为每个响应分配两个 `vector`；`Deflate` 的输出缓冲从 `std::string` 换成
+  `DeflateSlot` 里的复用裸缓冲，`std::string::resize(bound)` 原本会在 zlib 覆盖前先把约 1 KiB
+  的 bound 全部填零。1 KiB 体上这部分合计 −0.08 µs/请求（4 对均值，方向 2/4，已低于本机分辨
+  率）；8 KiB 体上 −0.16 µs（3/4 对方向一致，QPS +0.9%）。留着它的理由是它只减少工作、不新增
+  路径，单测 1160 项全过（含 gzip 往返），1 B/1 KiB/64 KiB/300 KiB 逐个 curl 解压验证一致。
 
 ## 5.45.0 — 2026-12-28
 

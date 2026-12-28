@@ -220,8 +220,12 @@ std::optional<ContentCodec> RequestContext::MaybeCompress(const Response& head,
   }
   const std::string* accept = request_->headers.Get("Accept-Encoding");
   if (accept == nullptr) return std::nullopt;
-  const std::vector<ContentCodec> candidates = NegotiateEncoding(*accept);
-  for (ContentCodec codec : candidates) {
+  // On the stack: this is the per-response path, and the vector overload would
+  // allocate twice (entries, then the result) for a list that never exceeds two.
+  ContentCodec candidates[3];
+  const std::size_t candidate_count = NegotiateEncoding(*accept, candidates);
+  for (std::size_t i = 0; i < candidate_count; ++i) {
+    const ContentCodec codec = candidates[i];
     Result<std::string> encoded = Compress(codec, body, options_->compression.level);
     if (!encoded) continue;
     *out_body = std::move(*encoded);

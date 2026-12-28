@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -66,6 +67,14 @@ UVPP_API bool IsCompressedMediaType(std::string_view content_type) noexcept;
 /// codec, `identity` is always accepted implicitly, and an unknown token is
 /// ignored rather than fatal.
 UVPP_API std::vector<ContentCodec> NegotiateEncoding(std::string_view accept_encoding);
+
+/// Same answer, written into a caller-provided buffer: `out` receives at most
+/// `out.size()` codecs, best first, and the return value is how many were
+/// written. The per-request path uses a three-element array on the stack, because
+/// the result never holds more than the number of codecs this build supports
+/// (gzip, deflate) and the vector version allocated twice for every response.
+UVPP_API std::size_t NegotiateEncoding(std::string_view accept_encoding,
+                                       std::span<ContentCodec> out);
 
 /// One-shot gzip/deflate. `Result` carries `UV_ENOTSUP` when the codec is not
 /// built in, `UV_EINVAL` on a bad argument and `UV_EIO` when zlib rejects the

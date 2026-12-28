@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
+#include <memory>
 #include <utility>
 
 #if defined(UVPP_HAS_ZLIB)
@@ -98,7 +100,20 @@ struct DeflateSlot {
   bool inited = false;
   int level = 0;
   int window_bits = 0;
-  std::string out;  // kept across calls: the response path allocates nothing
+  // A raw buffer, not a std::string: the destination is overwritten whole by
+  // zlib, and growing a string would zero-fill every byte first (a ~1 KiB memset
+  // per response, measured at ~0.1 us). Kept across calls so the response path
+  // allocates nothing.
+  std::unique_ptr<char[]> buf;
+  std::size_t cap = 0;
+
+  char* Ensure(std::size_t want) {
+    if (cap < want) {
+      buf = std::make_unique_for_overwrite<char[]>(want);
+      cap = want;
+    }
+    return buf.get();
+  }
 
   ~DeflateSlot() {
     if (inited) deflateEnd(&stream);
@@ -137,20 +152,30 @@ Result<std::string> Deflate(std::string_view input, int level, int window_bits, 
     if (error != nullptr) *error = UV_EIO;
     return Error(UV_EIO);
   }
-  std::string& out = slot.out;
   // zlib's own bound: enough for the whole input plus framing overhead.
   const std::size_t bound =
       static_cast<std::size_t>(deflateBound(&stream, static_cast<uLong>(input.size()))) + 16;
-  out.resize(bound);
+  char* out = slot.Ensure(bound);
+  std::size_t out_size = bound;
   stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
   stream.avail_in = static_cast<uInt>(input.size());
   std::size_t produced = 0;
   for (;;) {
-    if (produced == out.size()) out.resize(out.size() * 2 + kChunk);
-    stream.next_out = reinterpret_cast<Bytef*>(out.data() + produced);
-    stream.avail_out = static_cast<uInt>(out.size() - produced);
+    if (produced == out_size) {
+      // Only reachable if zlib overshoots `deflateBound` (it should not); copy
+      // before the old buffer is released, never after.
+      const std::size_t grown = out_size * 2 + kChunk;
+      auto bigger = std::make_unique_for_overwrite<char[]>(grown);
+      if (produced != 0) std::memcpy(bigger.get(), out, produced);
+      slot.buf = std::move(bigger);
+      slot.cap = grown;
+      out = slot.buf.get();
+      out_size = grown;
+    }
+    stream.next_out = reinterpret_cast<Bytef*>(out + produced);
+    stream.avail_out = static_cast<uInt>(out_size - produced);
     const int rc = deflate(&stream, Z_FINISH);
-    produced = out.size() - stream.avail_out;
+    produced = out_size - stream.avail_out;
     if (rc == Z_STREAM_END) break;
     if (rc != Z_OK && rc != Z_BUF_ERROR) {
       if (error != nullptr) *error = UV_EIO;
@@ -162,7 +187,7 @@ Result<std::string> Deflate(std::string_view input, int level, int window_bits, 
     }
   }
   // The caller gets its own string: the slot is reused by the next call.
-  return std::string(out.data(), produced);
+  return std::string(out, produced);
 }
 
 /// window_bits < 0 means raw deflate; otherwise zlib (or gzip with +16) framing.
@@ -299,19 +324,25 @@ bool IsCompressedMediaType(std::string_view content_type) noexcept {
   return false;
 }
 
-std::vector<ContentCodec> NegotiateEncoding(std::string_view accept_encoding) {
+std::size_t NegotiateEncoding(std::string_view accept_encoding,
+                              std::span<ContentCodec> out) {
   // Client preference is a quality value; ties break on the server's own order
   // (gzip before raw deflate: same bytes-ish, far more interoperable), and only
   // then on the order the client wrote. `identity` is a floor: it is acceptable
   // by default, and an explicit `identity;q=1, gzip;q=0.5` really does mean "send
   // it plain".
+  //
+  // Nothing here allocates: the entry list is at most one per codec this build
+  // can emit plus `*`, and a stack array covers that with room to spare.
   constexpr int kUnspecified = -1;
+  constexpr std::size_t kMaxEntries = 8;
   struct Entry {
     ContentCodec codec;
     int quality;
     std::size_t order;
   };
-  std::vector<Entry> entries;
+  Entry entries[kMaxEntries];
+  std::size_t entry_count = 0;
   int identity_quality = kUnspecified;
   int star_quality = kUnspecified;
   std::size_t order = 0;
@@ -333,17 +364,23 @@ std::vector<ContentCodec> NegotiateEncoding(std::string_view accept_encoding) {
       if (identity_quality == kUnspecified) identity_quality = quality;
       continue;
     }
-    entries.push_back({codec, quality, order++});
+    if (entry_count < kMaxEntries) entries[entry_count++] = {codec, quality, order++};
   }
 
   if (star_quality != kUnspecified) {
     for (ContentCodec codec : {ContentCodec::kGzip, ContentCodec::kDeflate}) {
-      const bool named = std::any_of(entries.begin(), entries.end(),
-                                     [&](const Entry& e) { return e.codec == codec; });
-      if (!named) entries.push_back({codec, star_quality, order++});
+      bool named = false;
+      for (std::size_t i = 0; i < entry_count; ++i) {
+        if (entries[i].codec == codec) { named = true; break; }
+      }
+      if (!named && entry_count < kMaxEntries) {
+        entries[entry_count++] = {codec, star_quality, order++};
+      }
     }
   }
 
+  // Insertion sort: at most eight entries, and stable by construction (`order`
+  // only grows), so equal keys never swap.
   const auto rank = [](ContentCodec codec) {
     switch (codec) {
       case ContentCodec::kGzip:
@@ -355,20 +392,41 @@ std::vector<ContentCodec> NegotiateEncoding(std::string_view accept_encoding) {
     }
     return 2;
   };
-  std::stable_sort(entries.begin(), entries.end(), [&](const Entry& a, const Entry& b) {
+  const auto before = [&](const Entry& a, const Entry& b) {
     if (a.quality != b.quality) return a.quality > b.quality;
     if (rank(a.codec) != rank(b.codec)) return rank(a.codec) < rank(b.codec);
     return a.order < b.order;
-  });
+  };
+  for (std::size_t i = 1; i < entry_count; ++i) {
+    const Entry key = entries[i];
+    std::size_t j = i;
+    while (j > 0 && before(key, entries[j - 1])) {
+      entries[j] = entries[j - 1];
+      --j;
+    }
+    entries[j] = key;
+  }
 
-  std::vector<ContentCodec> out;
-  for (const Entry& entry : entries) {
+  std::size_t written = 0;
+  for (std::size_t i = 0; i < entry_count && written < out.size(); ++i) {
+    const Entry& entry = entries[i];
     if (entry.quality <= 0) continue;                  // refused, explicitly or via "*;q=0"
     if (entry.quality <= identity_quality) continue;    // client prefers identity over this
     if (!ContentCodecAvailable(entry.codec)) continue;
-    if (std::find(out.begin(), out.end(), entry.codec) != out.end()) continue;
-    out.push_back(entry.codec);
+    bool duplicate = false;
+    for (std::size_t j = 0; j < written; ++j) {
+      if (out[j] == entry.codec) { duplicate = true; break; }
+    }
+    if (duplicate) continue;
+    out[written++] = entry.codec;
   }
+  return written;
+}
+
+std::vector<ContentCodec> NegotiateEncoding(std::string_view accept_encoding) {
+  std::vector<ContentCodec> out;
+  out.resize(4);
+  out.resize(NegotiateEncoding(accept_encoding, out));
   return out;
 }
 
