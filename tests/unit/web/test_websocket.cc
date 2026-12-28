@@ -401,6 +401,38 @@ UVPP_TEST(ws, a_masked_text_frame_is_delivered_unmasked) {
   thread.Join();
 }
 
+UVPP_TEST(ws, masked_payloads_of_every_size_class_are_unmasked_exactly) {
+  // The unmasker switches implementations by length - a byte tail, an 8-byte
+  // loop, a 16-byte and a 32-byte vector body, then a tail again - so every
+  // boundary has to be covered: off-by-one in any of them shows up as a wrong
+  // byte at that offset. 63/64/65 straddle the wide-path threshold, 127/128/129
+  // the length encoding, and the large sizes exercise the 8/16/32 remainders.
+  const std::size_t sizes[] = {1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 126, 127, 128,
+                               129, 1000, 4095, 4096, 4097, 65535};
+  for (const std::size_t size : sizes) {
+    LoopThread thread("uvpp.ws.unmask.sizes");
+    CHECK_EQ(thread.Start(), 0);
+
+    std::string payload(size, '\0');
+    for (std::size_t i = 0; i < size; ++i) {
+      payload[i] = static_cast<char>((i * 37u + 11u) & 0xff);
+    }
+    auto stream = MockStream::Create(thread.loop());
+    // Binary frames: the payload below is deliberately not valid UTF-8, and text
+    // frames are rejected on that basis - which would hide an unmask bug.
+    auto connection = ServerConnection(stream, Frame(Opcode::kBinary, payload));
+
+    Outcome out;
+    UVPP_GO(thread.loop(), ReadOneMessage(connection.get(), &out));
+    CHECK_TRUE(uvpp_test::WaitFor([&]() { return out.done.load() == 1; }, 5s));
+    CHECK_EQ(out.error, 0);
+    CHECK_TRUE(out.text == payload);
+
+    thread.Stop();
+    thread.Join();
+  }
+}
+
 UVPP_TEST(ws, fragmented_text_is_reassembled) {
   LoopThread thread("uvpp.ws.fragment");
   CHECK_EQ(thread.Start(), 0);

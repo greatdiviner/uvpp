@@ -25,6 +25,10 @@
 #include <zlib.h>
 #endif
 
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
+
 namespace uvpp {
 
 namespace ws {
@@ -352,7 +356,91 @@ void AppendBE64(std::string* out, std::uint64_t value) {
 /// 4-aligned; the tail is handled bytewise. On the read path this is the only
 /// per-payload arithmetic there is, and bytewise it used to cost ~1 ns per byte.
 void UnmaskInPlace(char* data, std::size_t size, const unsigned char key[4],
+                   std::size_t key_offset);
+
+#if defined(__x86_64__) || defined(__i386__)
+#define UVPP_WS_X86_UNMASK 1
+
+/// AVX2: 32 bytes per step, mask splatted to 256 bits.
+__attribute__((target("avx2"))) void UnmaskAvx2(char* data, std::size_t size,
+                                                std::uint32_t k32) {
+  const __m256i mask = _mm256_set1_epi32(static_cast<int>(k32));
+  std::size_t i = 0;
+  for (; i + 32 <= size; i += 32) {
+    __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(data + i), _mm256_xor_si256(v, mask));
+  }
+  if (i + 16 <= size) {
+    __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(data + i),
+                     _mm_xor_si128(v, _mm256_castsi256_si128(mask)));
+    i += 16;
+  }
+  const std::uint64_t k64 = (static_cast<std::uint64_t>(k32) << 32) | k32;
+  for (; i + 8 <= size; i += 8) {
+    std::uint64_t word;
+    std::memcpy(&word, data + i, 8);
+    word ^= k64;
+    std::memcpy(data + i, &word, 8);
+  }
+  const auto* bytes = reinterpret_cast<const unsigned char*>(&k32);
+  for (; i < size; ++i) {
+    data[i] = static_cast<char>(static_cast<unsigned char>(data[i]) ^ bytes[i & 3]);
+  }
+}
+
+/// SSE2 baseline: 16 bytes per step, for x86-64 parts without AVX2.
+__attribute__((target("sse2"))) void UnmaskSse2(char* data, std::size_t size,
+                                                std::uint32_t k32) {
+  const __m128i mask = _mm_set1_epi32(static_cast<int>(k32));
+  std::size_t i = 0;
+  for (; i + 16 <= size; i += 16) {
+    __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(data + i), _mm_xor_si128(v, mask));
+  }
+  const std::uint64_t k64 = (static_cast<std::uint64_t>(k32) << 32) | k32;
+  for (; i + 8 <= size; i += 8) {
+    std::uint64_t word;
+    std::memcpy(&word, data + i, 8);
+    word ^= k64;
+    std::memcpy(data + i, &word, 8);
+  }
+  const auto* bytes = reinterpret_cast<const unsigned char*>(&k32);
+  for (; i < size; ++i) {
+    data[i] = static_cast<char>(static_cast<unsigned char>(data[i]) ^ bytes[i & 3]);
+  }
+}
+
+/// Which wide unmasker this CPU gets, resolved once. 0 = none (scalar path).
+int WideUnmaskKind() {
+  static const int kind = [] {
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx2")) return 2;
+    return 1;  // SSE2 is part of the x86-64 baseline
+  }();
+  return kind;
+}
+
+/// Payloads shorter than this keep the 8-byte scalar loop: the dispatch branch
+/// and the function call cost more than the wider loop saves underneath it.
+constexpr std::size_t kWideUnmaskMinBytes = 64;
+
+#endif  // x86
+
+void UnmaskInPlace(char* data, std::size_t size, const unsigned char key[4],
                    std::size_t key_offset) {
+#if defined(UVPP_WS_X86_UNMASK)
+  if (key_offset == 0 && size >= kWideUnmaskMinBytes) {
+    std::uint32_t k32;
+    std::memcpy(&k32, key, 4);
+    if (WideUnmaskKind() == 2) {
+      UnmaskAvx2(data, size, k32);
+    } else {
+      UnmaskSse2(data, size, k32);
+    }
+    return;
+  }
+#endif
   std::size_t i = 0;
   // Advance to a 4-byte mask boundary so the wide loop can use one 64-bit word.
   while (i < size && ((key_offset + i) & 3) != 0) {
