@@ -1,3 +1,19 @@
+## 5.31.0 — 2026-12-28
+
+### hash：SHA-256 改用 OpenSSL 低层 API，1 MiB 吞吐 2.1 倍
+
+- **改动**（`src/core/hash.cc`）：`Sha256Hasher` 从 `EVP_MD_CTX` 换成低层 `SHA256_CTX` +
+  `SHA256_Init/Update/Final`。上下文变成内联结构体，**不再每次构造都 `EVP_MD_CTX_new()`**（少一次分配），
+  更重要的是绕开了 OpenSSL 3.0 的 provider 每调用分发。
+- **实测（本机，OpenSSL 3.0.2，单核）**：
+  - 1 MiB：`hash::Digest(kSha256)` **1590–1635 MiB/s**，改前 EVP 路径 748 MiB/s → **2.1–2.2 倍**；
+  - 对照参考：同一台机器上 EVP 每调用约 398 ns（16 B），低层 one-shot `SHA256()` 在 1 MiB 上 1462 MiB/s，
+    说明差距来自 provider 分发而非算法。
+- **影响**：`block_sha256` 的块校验（块长 1 MiB）直接受益；`file_id_sha256` 的派生不受损。
+- **本版边界**：改动位于 `#if defined(UVPP_HAS_CRYPTO)` 内，`UVPP_FILTER_CRYPTO=OFF` 时
+  `kSha256` 仍返回 `UV_ENOTSUP`；短输入（16–64 B）每次仍未降到 100 ns 以下，
+  要解决需内置一份标量/SHA-NI 实现（下一版评估）。
+
 ## 5.30.0 — 2026-12-28
 
 ### 示例：`pooled_ws_server`——每 worker 一个 loop、一个监听器、一个端口
