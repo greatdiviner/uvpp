@@ -15,18 +15,48 @@
 # absolute microseconds.
 set -e
 
+# set in the environment? then it is the caller's binary and we leave it alone
+WS_CLIENT_PROVIDED=${WS_CLIENT+1}
 BENCH_DIR=${BENCH_DIR:-/home/user}
+REPO=$(cd "$(dirname "$0")/.." && pwd)
 UVPP_BIN=${UVPP_BIN:-/home/user/build-uvpp/uvpp_bench_io_path}
 UWS_BIN=${UWS_BIN:-/home/user/uws/uws_echo}
-WS_CLIENT=${WS_CLIENT:-/home/user/wsc_nz}
-WS_CLIENT_TLS=${WS_CLIENT_TLS:-/home/user/wscs_nz}
 CERT_DIR=${CERT_DIR:-/home/user/certs}
+NGINX=${NGINX:-/usr/sbin/nginx}
+ZLIB_NG_INC=${ZLIB_NG_INC:-/home/user/deps/zlib-ng/include}
+ZLIB_NG_LIB=${ZLIB_NG_LIB:-/home/user/deps/zlib-ng/lib/libz.a}
+CC=${CC:-cc}
+# The client is the ruler, so it is built from this repo rather than borrowed from
+# wherever someone happened to compile it last - a stale per-frame client caps
+# every cell at 250-270k QPS and silently reverses the verdict.
+WS_BUILD=${WS_BUILD:-/tmp/uvpp-bench-ws}
+WS_CLIENT=${WS_CLIENT:-$WS_BUILD/wsc}
+WS_CLIENT_TLS=${WS_CLIENT_TLS:-$WS_BUILD/wscs}
 REQ=${REQ:-20000}
 BODY=${BODY:-1024}
 CONNS=${CONNS:-16}
-PIPE=${PIPE:-8}
+# 16, not 1: `1` measures round-trip latency, `16` measures throughput, and the
+# two disagree by more than 2x on the same server.
+PIPE=${PIPE:-16}
 MSGS=${MSGS:-20000}
+PAIRS=${PAIRS:-5}
 WHAT=${1:-all}
+
+build_ws_clients() {
+  [ -n "$WS_CLIENT_PROVIDED" ] && return 0
+  src=$REPO/benchmarks/ws/wsc.c
+  [ -e "$src" ] || { echo "missing: $src" >&2; exit 2; }
+  mkdir -p "$WS_BUILD"
+  if [ ! -x "$WS_CLIENT" ] || [ "$src" -nt "$WS_CLIENT" ]; then
+    $CC -O2 -pthread -I"$ZLIB_NG_INC" -o "$WS_CLIENT" "$src" "$ZLIB_NG_LIB" \
+      || { echo "failed to build $WS_CLIENT" >&2; exit 2; }
+  fi
+  if [ ! -x "$WS_CLIENT_TLS" ] || [ "$src" -nt "$WS_CLIENT_TLS" ]; then
+    $CC -O2 -pthread -DWSC_TLS -I"$ZLIB_NG_INC" -o "$WS_CLIENT_TLS" "$src" \
+      "$ZLIB_NG_LIB" -lssl -lcrypto \
+      || { echo "failed to build $WS_CLIENT_TLS" >&2; exit 2; }
+  fi
+}
 
 hr() { printf '%s\n' "------------------------------------------------------------"; }
 
@@ -34,17 +64,17 @@ need() {
   [ -e "$1" ] || { echo "missing: $1" >&2; exit 2; }
 }
 
-need "$UVPP_BIN"; need "$WS_CLIENT"
+need "$UVPP_BIN"
 [ "$WHAT" = "ws" ] || need "$UWS_BIN"
+case "$WHAT" in
+  ws|all) build_ws_clients; need "$WS_CLIENT"; [ -e "$WS_CLIENT_TLS" ] || need "$WS_CLIENT_TLS" ;;
+esac
 
 # The nginx used for comparison must serve from tmpfs: a `root` on overlayfs
 # makes open/sendfile cost ~1 ms per request and turns 79k qps into 1.4k.
 if [ "$WHAT" != "ws" ]; then
-  for conf in "$BENCH_DIR"/logs/nginx_gz_off.conf "$BENCH_DIR"/logs/nginx_gz_on.conf; do
-    need "$conf"
-    grep -q "/dev/shm/" "$conf" || {
-      echo "$conf: root must live on /dev/shm (see docs/BENCH-E2E.md)" >&2; exit 2; }
-  done
+  need "$NGINX"
+  command -v python3 >/dev/null || { echo "missing: python3" >&2; exit 2; }
 fi
 
 cpu_of() {  # cpu_of <pid>: user+sys seconds from /proc
@@ -97,19 +127,28 @@ run_ws_cells() {
     done
   done
   echo
-  echo "Judge the pairs above with the same-window ratio only. For a verdict with"
-  echo "error bars run:  sh $BENCH_DIR/pairbench.sh ws <tls> <deflate> 5"
+  echo "Judge the pairs above with the same-window ratio only; the HTTP cells are"
+  echo "already paired and print their own MAD in the JSON line above."
 }
 
 run_http_cells() {
-  hr; echo "HTTP / HTTPS (1 KiB body, keep-alive, $CONNS conns x $REQ requests)"
+  hr; echo "HTTP / HTTPS (${BODY} B body, keep-alive, $CONNS conns x $REQ requests, $PAIRS pairs)"
   hr
-  if [ -x "$BENCH_DIR/fm.sh" ]; then
-    REQ=$REQ CONNS=$CONNS BODY=$BODY sh "$BENCH_DIR/fm.sh" 0:0 0:1 1:0 1:1
-  else
-    echo "needs $BENCH_DIR/fm.sh (drives uvpp + nginx per cell)" >&2
-    return 1
-  fi
+  # pair-http.py owns the whole cell: it rebuilds the tmpfs document root from the
+  # bench body, refuses the cell unless `/` decodes to that body, and reports the
+  # in-window ratio with the pair-to-pair MAD.
+  UVPP_BIN=$UVPP_BIN UVPP_NGINX=$NGINX \
+  UVPP_CERT=$CERT_DIR/cert.pem UVPP_KEY=$CERT_DIR/key.pem \
+  python3 "$REPO/scripts/pair-http.py" uvpp 0 0 "$PAIRS" "$CONNS" "$REQ" "$BODY" | tail -1
+  UVPP_BIN=$UVPP_BIN UVPP_NGINX=$NGINX \
+  UVPP_CERT=$CERT_DIR/cert.pem UVPP_KEY=$CERT_DIR/key.pem \
+  python3 "$REPO/scripts/pair-http.py" uvpp 1 0 "$PAIRS" "$CONNS" "$REQ" "$BODY" | tail -1
+  UVPP_BIN=$UVPP_BIN UVPP_NGINX=$NGINX \
+  UVPP_CERT=$CERT_DIR/cert.pem UVPP_KEY=$CERT_DIR/key.pem \
+  python3 "$REPO/scripts/pair-http.py" uvpp 0 1 "$PAIRS" "$CONNS" "$REQ" "$BODY" | tail -1
+  UVPP_BIN=$UVPP_BIN UVPP_NGINX=$NGINX \
+  UVPP_CERT=$CERT_DIR/cert.pem UVPP_KEY=$CERT_DIR/key.pem \
+  python3 "$REPO/scripts/pair-http.py" uvpp 1 1 "$PAIRS" "$CONNS" "$REQ" "$BODY" | tail -1
 }
 
 case "$WHAT" in

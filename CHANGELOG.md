@@ -31,6 +31,10 @@
   的 bound 全部填零。1 KiB 体上这部分合计 −0.08 µs/请求（4 对均值，方向 2/4，已低于本机分辨
   率）；8 KiB 体上 −0.16 µs（3/4 对方向一致，QPS +0.9%）。留着它的理由是它只减少工作、不新增
   路径，单测 1160 项全过（含 gzip 往返），1 B/1 KiB/64 KiB/300 KiB 逐个 curl 解压验证一致。
+- `scripts/bench-regression.sh` 不再依赖某台机器上恰好存在的手工编译产物：WS 客户端按
+  `benchmarks/ws/wsc.c` 现编到 `/tmp/uvpp-bench-ws/`（源文件更新即重建，export `WS_CLIENT`
+  则不碰），`PIPE` 默认从 1 改成 16（1 测往返延迟、16 测吞吐，同一服务端差 2 倍以上），HTTP
+  四格改走 `scripts/pair-http.py`，直接打印带 MAD 的同窗口比值。
 
 ## 5.45.0 — 2026-12-28
 
