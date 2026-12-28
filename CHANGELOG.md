@@ -1,3 +1,12 @@
+## 5.61.0 — 2026-12-29
+
+### docs(p2p)：msquic 能否走统一 UDP socket 的结论与证据
+
+新增 `docs/QUIC-SHARED-SOCKET.md`：结论是不能，除非 fork msquic 的 platform datapath。证据四条
+（公开 ABI 里 0 个 datapath 符号、`CXPLAT_UDP_CONFIG` 没有 fd 字段、`datapath_epoll.c` 自己
+`socket()/bind()`、非 partitioned 时按 CPU 数建 socket），加上改造点清单与推荐路线（ngtcp2 /
+picoquic / quiche 这类不持有 socket 的栈接 `P2pQuicBackend`，msquic 留在专用端口那条线）。
+
 ## 5.60.0 — 2026-12-29
 
 ### feat(p2p)：数据面外层头从 20 字节压到 2 字节，KCP/QUIC 不再逐包解析公共头
