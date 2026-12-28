@@ -4914,8 +4914,11 @@ sink 按类型字节互不覆盖），收包校验 2 字节前缀与类型后剥
 经 `UdpMainSocket::SendPrivate(kQuicPayload)` 加壳发送，保证 QUIC/KCP/STUN 共用同一 NAT 映射。
 外层不再有 `session_id`，适配器也就没有"会话不匹配"可计：一条来自别的连接的数据报会在 QUIC 栈内
 被 CID/密钥丢弃，按源地址过滤反而会打断迁移（`PATH_CHALLENGE` 的报文本来就来自新端点）。
-`P2pQuicBackendContext::max_datagram_bytes` 下发 `1200 - 2 = 1198`，否则内层按 1200 发出的 Initial
-加壳成 1202，在 MTU=1200 的路径上直接被丢，握手死在第一步。安全模式拒绝 `kPlain`/`kPlainTag`（`UV_EACCES`）；自动生成并校验 CID/SCID/reset
+`P2pQuicBackendContext::max_datagram_bytes` 描述的是**内层** QUIC 数据报上限，取 `1200`：
+RFC 9000 §14.1 要求客户端 Initial 至少补齐到 1200，任何合规栈都正好发 1200，所以这是后端能接受的
+下限而不是可以往下压的预算；外层 UDP 载荷对应 `kP2pQuicMaxOuterDatagramBytes = 1202`，仍能放进
+IPv6 最小路径（1280 - 48 = 1232）。cap < 1200 时 `Attach()` 直接 `UV_EINVAL` fail closed，不静默
+clamp。安全模式拒绝 `kPlain`/`kPlainTag`（`UV_EACCES`）；自动生成并校验 CID/SCID/reset
 token；`Connect()` 要求后端确认 TLS 1.3；`Migrate()` 失败立即 `backend->Rollback()` 并计数，不丢旧路径。
 msquic 没有外部 socket 注入接口：默认构型只启用可共享 socket 的回调后端，`UVPP_P2P_QUIC_DEDICATED_SOCKET`
 （默认 OFF）仅作显式专用端口 opt-in，不在默认路径静默拆双端口。

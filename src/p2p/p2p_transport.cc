@@ -636,7 +636,7 @@ Result<std::shared_ptr<P2pQuicDataTransport>> P2pQuicDataTransport::Create(
   ctx.security = self->options_.security;
   ctx.alpn = self->options_.alpn;
   ctx.ids = self->options_.ids;
-  ctx.max_datagram_bytes = kP2pQuicMaxDatagramBytes - kUvnpDataHeaderBytes;
+  ctx.max_datagram_bytes = kP2pQuicMaxDatagramBytes;
   ctx.send = [raw = self.get()](const Endpoint& to,
                                 std::span<const std::uint8_t> datagram) {
     return raw->SendRaw(to, datagram);

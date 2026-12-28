@@ -1,3 +1,38 @@
+## 5.62.0 — 2026-12-29
+
+### feat(p2p)：picoquic 成为第一个接上统一 UDP socket 的 QUIC 后端
+
+`P2pPicoquicBackend`（`include/uvpp/p2p/picoquic_backend.h`、`src/p2p/picoquic_backend.cc`）
+把 picoquic 挂在既有的 `P2pQuicBackend` 抽象后面：**后端自己不持有 socket**，入向走
+`FeedDatagram()`、出向走 `Attach().send`，正好是共享 UDP socket 需要的形状。选 picoquic 而不是
+msquic 的原因写在 `docs/QUIC-SHARED-SOCKET.md`：picoquic 的 `picoquic_incoming_packet` /
+`picoquic_prepare_next_packet` 天生就是"数据报进、数据报出"，不需要 fork datapath。
+
+构建：`-DUVPP_PICOQUIC=ON` + `-DUVPP_PICOQUIC_ROOT=<prefix>`（或逐个给
+`UVPP_PICOQUIC_INCLUDE_DIR`/`UVPP_PICOTLS_*`/`UVPP_PICOQUIC_LIBRARY`）。默认 OFF，不引入新依赖。
+picotls 侧的 libcrypto 在链接链上晚于 libpicoquic-core.a 出现一次（静态库左到右解析），CMake
+段里已经处理。
+
+同一轮里修掉的三个实现级坑（都有单测钉住）：
+
+- **MTU 口径**：`max_datagram_bytes` 是内层 1200，不是 1198；`Attach()` 对 `< 1200` 的 cap
+  直接 `UV_EINVAL` fail closed，不再静默 clamp（`kP2pQuicMaxOuterDatagramBytes = 1202`）。
+- **入向递归**：`FeedDatagram` 在 `send` 回调里被对端回调回来时不再递归泵送，而是把数据报放进
+  有界队列（1024 条），由 `Pump()` 的批次循环先 `DrainInbound()` 再一次性刨发送——帧深恒定，
+  顺带把"N 个收到的包"变成"一次发送突发"。
+- **协程参数悬垂**：`Connect`/`Migrate` 的虚函数签名是 `const Endpoint&`，协程帧会把这个引用
+  存进帧里，而调用方的临时对象在语句结束就死了。现在这两个入口是普通函数，立刻按值拷一份再交给
+  内部协程 `DoConnect`/`DoMigrate`（帧里只有值）。
+- 服务端采纳连接句柄：accept 侧没有 `picoquic_create_client_cnx`，`Impl::cnx` 由事件回调第一次
+  拿到 `picoquic_cnx_t*` 时填上，否则 `QueueStreamData()` 在服务端恒返回 `UV_ENOTCONN`。
+  `peer_endpoint()` 改为优先返回"我们被告知要去的端点"，`Migrate()` 之后立刻反映新地址，而不是
+  等 picoquic 校验完 path 再动。
+
+单测 `tests/unit/p2p/test_picoquic_backend.cc` 三个用例全程**无 socket**：两个后端用回调互喂
+数据报，跑完 TLS 1.3 握手（ALPN、`tls13_verified`、最大内层报文 ≤ 1200）、双向流数据
+（`ping`/`pong!` 往返）、cap < 1200 的 fail closed、以及 `Migrate()`/`Rollback()` 的
+`PATH_CHALLENGE` 探针。全量单测 1181 / 0 failed。
+
 ## 5.61.0 — 2026-12-29
 
 ### docs(p2p)：msquic 能否走统一 UDP socket 的结论与证据
@@ -31,8 +66,12 @@ picoquic / quiche 这类不持有 socket 的栈接 `P2pQuicBackend`，msquic 留
 - KCP Hub 与 QUIC 适配器改按内层键归属：适配器不再按 `session_id` 过滤（外层已无此字段），
   一条来自别的连接的数据报由 QUIC 栈按 CID/TLS 密钥丢弃；按源地址过滤会打断迁移，因为
   `PATH_CHALLENGE` 的报文本来就来自新端点。
-- `P2pQuicBackendContext::max_datagram_bytes = 1200 - 2 = 1198`：内层若按 1200 发 Initial，
-  加壳成 1202 会在 MTU=1200 的路径上被丢，握手死在第一步。
+- `P2pQuicBackendContext::max_datagram_bytes = 1200`：这个值说的是**内层 QUIC 数据报上限**，
+  不是路径 MTU。RFC 9000 §14.1 要求客户端第一个 Initial 至少补齐到 1200，任何合规栈都会正好发
+  1200，所以后端允许的下限就是 1200；外层 UDP 载荷是 1202（`kP2pQuicMaxOuterDatagramBytes`），
+  放进 IPv6 最小路径（1280 - 48 = 1232）仍有余量。早前写的 `1200 - 2 = 1198` 把"数据报上限"
+  当成了"路径 MTU"再减一次前缀，结果对任何合规栈都不可满足（真按 1200 路径算，UDP 载荷只有
+  1172，连裸 1200 的 Initial 都放不下），后端只能 fail closed。
 - 控制面（Binder/Probe/Negotiate/信令）保持 20 字节公共头，它们真的需要 flags（提名/trickle/
   响应/`k_path` MAC）与 `session_id`——短头只给数据面，是按需加字段而非一套头走天下。
 

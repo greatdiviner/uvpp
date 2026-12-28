@@ -21,6 +21,9 @@
 #include <uvpp/p2p/p2p_transport.h>
 #include <uvpp/p2p/p2p_udp.h>
 #include <uvpp/p2p/p2p_wire.h>
+#if defined(UVPP_HAS_PICOQUIC) && UVPP_HAS_PICOQUIC
+#include <uvpp/p2p/picoquic_backend.h>
+#endif
 #include <uvpp/p2p/ip_capability.h>
 #include <uvpp/p2p/nat_discovery.h>
 #include <uvpp/p2p/nat_gateway.h>

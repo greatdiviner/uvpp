@@ -5,8 +5,15 @@
 > 同一载荷**下实测传输性能与弱网表现，并分别覆盖**加密**与**明文**两种模式，据此定选型。
 >
 > 结论先行：**v3.50 按原计划只封装 msquic**（MIT，Windows/Linux 一等公民，时延与中等 RTT 吞吐最好）；
-> xquic 因不支持 Windows 排除；tquic 作为纯 Rust 备选记录在案，但默认 pacing 在虚拟化环境吞吐塌缩、
+> xquic 当时因不支持 Windows 排除；tquic 作为纯 Rust 备选记录在案，但默认 pacing 在虚拟化环境吞吐塌缩、
 > 明文模式在带 RTT 路径上会挂起，不作为主后端。
+>
+> **更正（2026-12-29，5.62.0）**：xquic 自 v1.2.0 起官方支持 Windows，本文"xquic 没有 Windows
+> 支持"的结论只对当时的 v3.50 代码线成立。真正的取舍在别处：xquic 的 UDP 收发本来就是外置的
+> （`xqc_engine_packet_process` 进 / `send_packets` 回调出），适配共享 socket 比 msquic 容易得多；
+> 硬成本是 TLS 栈不对称（必须 BoringSSL 或 BabaSSL/Tongsuo，与 uvpp 已链的 OpenSSL 3 撞 `SSL_*`
+> 符号，需要符号隔离）。因此 5.62.0 先落地的是 picoquic（picotls 只借 libcrypto 原语，不引入第二个
+> SSL 实现），xquic 作为第二个实现排队。
 
 ---
 
@@ -152,15 +159,16 @@
 | --- | --- | --- | --- |
 | 许可证 | MIT | Apache-2.0 | Apache-2.0 |
 | 语言/依赖 | C（核心零依赖），Linux 用 OpenSSL 3，Windows 用 schannel | C（BoringSSL/BabaSSL + libevent 仅测试） | Rust（BoringSSL 子模块，cargo 构建） |
-| Windows 支持 | **原生一等**（微软主战场，MSVC/CMake，官方预编译 + 源码） | **不支持**（POSIX-only，Windows 需 MSYS2 变通，官方不提供） | 支持（纯 Rust 跨平台） |
+| Windows 支持 | **原生一等**（微软主战场，MSVC/CMake，官方预编译 + 源码） | 支持（**v1.2.0 起官方支持**；本次实测用 v3.50 时代版本，当时无 Windows） | 支持（纯 Rust 跨平台） |
 | Linux / macOS / Android / iOS | Linux 一等；macOS/iOS 非官方 | Linux/Android/macOS/iOS 均支持 | 全平台（Rust） |
 | 与 uvpp 构建体系契合 | 好：CMake `find_package(msquic)`/FetchContent；C API 事件回调模型需要桥接到 libuv 循环（单独线程/回调排队） | 一般：引入 BoringSSL/BabaSSL + libevent 依赖链；事件回调同样需桥接 | 一般：uvpp 要引入 Rust 工具链产物（cargo build 或预构建 .a/.lib）+ FFI 头 |
 | 维护方/成熟度 | 微软，Azure/Windows 内置生产使用，文档最全 | 阿里，含 BBR 等自家算法，更新活跃 | 腾讯云，较新，社区小 |
-| 实测成绩（本次） | 中等 RTT 吞吐最好、时延最低、抖动最好；带宽受限与 1% 丢包高于另两家 | 带宽受限场景最好；中等 RTT 吞吐最低；无 Windows | 无 pacing 时与 msquic 同档且丢包最好；默认 pacing 在 VM 上塌缩；明文挂起 |
+| 实测成绩（本次） | 中等 RTT 吞吐最好、时延最低、抖动最好；带宽受限与 1% 丢包高于另两家 | 带宽受限场景最好；中等 RTT 吞吐最低；本次版本无 Windows | 无 pacing 时与 msquic 同档且丢包最好；默认 pacing 在 VM 上塌缩；明文挂起 |
 | 明文（1-RTT 不加密） | 支持（INSECURE 宏下） | 支持（`-N`） | 支持（两端 `--disable-encryption`） |
 
 **约束回顾**：uvpp 平台矩阵是 Win10+/Win11、Ubuntu 20.04+(GCC 11)、Android 11 (API 30)、macOS 11、iOS 14
-（`PLAN-PCDN.md` / `DESIGN.md`）。其中 **xquic 明确没有 Windows 支持，直接淘汰**；tquic 需要 Rust 工具链、
+（`PLAN-PCDN.md` / `DESIGN.md`）。其中 **xquic 在本次实测的版本上没有 Windows 支持（v1.2.0 起已支持，
+见上方更正）**；tquic 需要 Rust 工具链、
 默认 pacing 与明文路径在本次实测里都暴露问题，只能作为备选；**msquic 同时覆盖 Windows 与 Linux 两个主目标**，
 在本次实测的 9 个场景里没有一项掉出可比区间，且在 RTT 20–50ms、抖动与小包时延上领先。
 

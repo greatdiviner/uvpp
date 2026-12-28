@@ -352,12 +352,21 @@ class UVPP_API P2pKcpDataTransport final : public P2pDataTransport,
 
 inline constexpr std::size_t kP2pQuicCidBytes = 8;
 inline constexpr std::size_t kP2pQuicResetTokenBytes = 16;
-/// Largest UDP payload a QUIC implementation may emit for itself (RFC 9000's
-/// 1200-byte floor).  The shared socket adds the 2-byte data prefix on top, so
-/// the inner stack must be told to stop at `kP2pQuicMaxDatagramBytes -
-/// kUvnpDataHeaderBytes` (1198): a 1200-byte inner datagram would leave as a
-/// 1202-byte UDP payload and be dropped on a 1200-byte path.
+/// Largest **inner** QUIC datagram: RFC 9000 §14.1 pads a client Initial to at
+/// least 1200 bytes and every compliant stack emits exactly that, so this is a
+/// floor the stack itself imposes and cannot be lowered.  With the 2-byte data
+/// prefix the outer UDP payload is 1202, which still fits the smallest real path
+/// (IPv6's 1280-byte MTU leaves 1232 bytes of UDP payload).
+///
+/// The earlier 1198 value treated this number as a *path MTU* and subtracted the
+/// prefix; that arithmetic was wrong twice over - a 1200-byte path MTU would cap
+/// the UDP payload at 1172, so even an unprefixed 1200-byte Initial would not
+/// fit - and it made a compliant backend fail closed instead of sending.
 inline constexpr std::size_t kP2pQuicMaxDatagramBytes = 1200;
+/// Inner datagram plus the outer `0xA5 | type` prefix: what actually leaves the
+/// shared socket for one QUIC packet.
+inline constexpr std::size_t kP2pQuicMaxOuterDatagramBytes =
+    kP2pQuicMaxDatagramBytes + kUvnpDataHeaderBytes;
 
 struct UVPP_API P2pQuicIds {
   std::string cid;          ///< destination connection id (8 bytes if generated)
@@ -385,9 +394,11 @@ struct UVPP_API P2pQuicBackendContext {
   P2pSecurityMode security = P2pSecurityMode::kTransportNative;
   std::string alpn;
   P2pQuicIds ids{};
-  /// Largest datagram the backend may hand to `send`, already net of the outer
-  /// 2-byte data prefix.  Set to `kP2pQuicMaxDatagramBytes - kUvnpDataHeaderBytes`.
-  std::size_t max_datagram_bytes = kP2pQuicMaxDatagramBytes - kUvnpDataHeaderBytes;
+  /// Largest **inner** QUIC datagram the backend may hand to `send` (the outer
+  /// 2-byte prefix is added by the adapter, after this check).  A backend must
+  /// refuse a smaller value: 1200 is the RFC 9000 Initial-padding floor, and
+  /// clamping below it stops the handshake instead of shrinking the packet.
+  std::size_t max_datagram_bytes = kP2pQuicMaxDatagramBytes;
   /// Sends one raw QUIC datagram; the adapter prepends the 2-byte data prefix
   /// (`0xA5 | kQuicPayload`) and transmits through the shared UdpMainSocket.
   P2pQuicSendFn send;
