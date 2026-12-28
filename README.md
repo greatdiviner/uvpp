@@ -4,7 +4,7 @@
 
 One API for TCP, UDP, Unix pipes, KCP, HTTP/1.1, WebSocket, TLS, DTLS 1.2, ICE / STUN / TURN, NAT-PMP / PCP, a signaling channel and a PCDN resource catalog.
 
-[中文](README.zh-CN.md) · [Full API reference](docs/API-REFERENCE.md) · [Design](docs/DESIGN.md) · [Benchmarks](docs/BENCH-IO-PATH.md) · [Changelog](CHANGELOG.md)
+[中文](README.zh-CN.md) · [Full API reference](docs/API-REFERENCE.md) · [Design](docs/DESIGN.md) · [Benchmarks](docs/BENCH-IO-PATH.md) · [Eight-scenario method](docs/BENCH-E2E.md) · [Changelog](CHANGELOG.md)
 
 ## At a glance
 
@@ -121,6 +121,7 @@ Clock reads return `Result<Nanos>` with a negative libuv error code on failure (
 | --- | --- |
 | [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md) | Full API reference: error model, type suffixes and selection, capability table, per-module details and examples |
 | [`docs/BENCH-IO-PATH.md`](docs/BENCH-IO-PATH.md) | Benchmarks: method, per-round numbers, syscall cost, ceiling and remaining headroom |
+| [`docs/BENCH-E2E.md`](docs/BENCH-E2E.md) | The eight-scenario end-to-end matrix: workloads, `scripts/bench-regression.sh`, ratio-only baseline, and the three traps that invalidate a run |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | Design contracts and trade-offs |
 | [`docs/GO-COOKBOOK.md`](docs/GO-COOKBOOK.md) | Using the Go-style coroutine layer |
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Deployment and operation |

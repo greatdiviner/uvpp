@@ -4,7 +4,7 @@
 
 一套 API 覆盖 TCP、UDP、Unix 管道、KCP、HTTP/1.1、WebSocket、TLS、DTLS 1.2、ICE / STUN / TURN、NAT-PMP / PCP、信令通道与 PCDN 资源目录。
 
-[English](README.md) · [完整 API 参考](docs/API-REFERENCE.md) · [设计](docs/DESIGN.md) · [性能实测](docs/BENCH-IO-PATH.md) · [变更记录](CHANGELOG.md)
+[English](README.md) · [完整 API 参考](docs/API-REFERENCE.md) · [设计](docs/DESIGN.md) · [性能实测](docs/BENCH-IO-PATH.md) · [八场景复现方法](docs/BENCH-E2E.md) · [变更记录](CHANGELOG.md)
 
 ## 先看结论
 
@@ -121,6 +121,7 @@ auto caps = uvpp::clock::Capabilities();   // backend names + continuous_degrade
 | --- | --- |
 | [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md) | 完整 API 参考：错误模型、类型后缀与选型、能力表、各模块细节与示例 |
 | [`docs/BENCH-IO-PATH.md`](docs/BENCH-IO-PATH.md) | 性能实测：方法、逐轮数据、系统调用成本、上限与剩余空间 |
+| [`docs/BENCH-E2E.md`](docs/BENCH-E2E.md) | 八场景端到端矩阵：工作量、`scripts/bench-regression.sh`、只给比值的基线表，以及三条会让一次测量作废的陷阱 |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | 设计契约与取舍 |
 | [`docs/GO-COOKBOOK.md`](docs/GO-COOKBOOK.md) | Go 风格协程层的用法 |
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | 部署与运维 |
