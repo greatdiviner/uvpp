@@ -1,3 +1,25 @@
+## 5.53.0 — 2026-12-28
+
+### 新增
+
+- **`p2p::BuildPinholeCandidate()` / `UpsertPinholeCandidate()`**（`uvpp/p2p/nat_discovery.h`）：
+  IPv6 防火墙针孔（IGDv2 `AddPinhole`）租约的直连候选。针孔只放行"本机 IPv6 + 内部端口"，
+  网关不返回外部端点，`mapping_lease::external_endpoint` 为空，过去 `BuildMappingCandidate()`
+  对它必然 `UV_EINVAL`——打通了针孔却一个候选都注不出去。候选端点 =
+  `{local_ipv6, lease.mapping.internal_port}`，`reachability = kDirectPublic`、
+  `transport_mask = KCP|QUIC`（`kTcp` 映射再加 TCP）。地址只认 `kGlobalUnicast` 与
+  `kUniqueLocal`：回环、`fe80::/10`、组播、IPv4-mapped、`2001:db8::/32`（分类是 `kOther`）、
+  Teredo/6to4/NAT64、IPv4、空端点一律 `UV_EADDRNOTAVAIL`，不产出"看起来公网其实不可达"的候选。
+  租约非 `kActive` / 非针孔 / `internal_port == 0` / `id == 0` → `UV_EINVAL`。
+  `UpsertPinholeCandidate()` 与 `UpsertMappingCandidate()` 共用同一套去重/覆盖规则。
+
+### 变更
+
+- **`p2p::Socket::MapPortAuto()` 针孔路径收口**：`request.ipv6_pinhole == true` 时，
+  `request.internal_client` 与 `options.upnp_ipv6_internal_client` 都为空（或给成 IPv4 字面量）
+  会在网关发现/发包之前直接 `UV_EINVAL`；针孔请求不再为填 `upnp_internal_client` 白跑一次
+  `LocalIpv4Toward()`；`Map()` 成功与 `on_mapping_updated`（续期）都按 `lease.pinhole` 分流到
+  `BuildPinholeCandidate()`，针孔租约现在也会填上 `Socket::port_mapping_candidate()`。
 ## 5.52.0 — 2026-12-28
 
 ### docs(bench)：压缩格按区间记录，并把“压缩库”这半个原因写清楚

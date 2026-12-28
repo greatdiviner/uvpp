@@ -793,7 +793,25 @@ Task<Result<nat::mapping_lease>> Socket::MapPortAuto(nat::port_mapping_request r
   if (options.discovery.gateway_override.valid() == false && impl_->options.gateway.valid()) {
     options.discovery.gateway_override = impl_->options.gateway;
   }
-  if (options.upnp_internal_client.empty()) {
+  // IPv6 防火墙针孔：网关放行的是**本机自己的** IPv6 + 内部端口，没有外部端点，所以
+  // 这里要的是本机 IPv6 地址（`internal_client` / `upnp_ipv6_internal_client`），而不是
+  // IPv4 内网地址。两者都为空时在发现/发包之前就 `UV_EINVAL`，不做无意义的网关探测。
+  Endpoint pinhole_local;
+  if (request.ipv6_pinhole) {
+    const std::string_view client = request.internal_client.empty()
+                                        ? std::string_view(options.upnp_ipv6_internal_client)
+                                        : std::string_view(request.internal_client);
+    if (client.empty()) {
+      co_return Error(UV_EINVAL);
+    }
+    pinhole_local = Endpoint::FromString(std::string(client).c_str(), 0);
+    if (!pinhole_local.valid() || pinhole_local.family() != AF_INET6) {
+      co_return Error(UV_EINVAL);
+    }
+    if (request.internal_client.empty()) {
+      request.internal_client = std::string(client);
+    }
+  } else if (options.upnp_internal_client.empty()) {
     Endpoint toward;
     if (options.discovery.gateway_override.valid()) {
       toward = options.discovery.gateway_override;
@@ -839,10 +857,12 @@ Task<Result<nat::mapping_lease>> Socket::MapPortAuto(nat::port_mapping_request r
   auto user_updated = options.on_mapping_updated;
   auto user_lost = options.on_mapping_lost;
   std::weak_ptr<Socket> weak_sock = shared_from_this();
-  options.on_mapping_updated = [weak_sock, user_updated](const nat::mapping_lease& lease) {
+  options.on_mapping_updated = [weak_sock, user_updated,
+                                pinhole_local](const nat::mapping_lease& lease) {
     if (auto self = weak_sock.lock()) {
 #if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
-      auto candidate = BuildMappingCandidate(lease, 1);
+      auto candidate = lease.pinhole ? BuildPinholeCandidate(lease, pinhole_local, 1)
+                                     : BuildMappingCandidate(lease, 1);
       if (candidate) {
         self->impl_->mapping_candidate = *candidate;
       } else {
@@ -875,7 +895,8 @@ Task<Result<nat::mapping_lease>> Socket::MapPortAuto(nat::port_mapping_request r
   auto mapped = co_await impl_->port_mapper->Map(std::move(request), token);
 #if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
   if (mapped) {
-    auto candidate = BuildMappingCandidate(*mapped, 1);
+    auto candidate = mapped->pinhole ? BuildPinholeCandidate(*mapped, pinhole_local, 1)
+                                     : BuildMappingCandidate(*mapped, 1);
     if (candidate) {
       impl_->mapping_candidate = *candidate;
     }

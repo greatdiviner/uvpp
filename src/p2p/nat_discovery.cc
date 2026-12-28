@@ -6,9 +6,12 @@
 
 #include <algorithm>
 
+#include <cstring>
+
 #if defined(_WIN32)
 #include <winsock2.h>
 #else
+#include <netinet/in.h>
 #include <sys/socket.h>
 #endif
 
@@ -306,17 +309,16 @@ Result<P2pCandidate> BuildMappingCandidate(const nat::mapping_lease& lease, std:
   return candidate;
 }
 
-bool UpsertMappingCandidate(std::vector<P2pCandidate>& candidates, const nat::mapping_lease& lease,
-                            std::uint16_t id, mapping_candidate_meta* meta) {
-  auto built = BuildMappingCandidate(lease, id);
-  if (!built) {
-    return false;
-  }
-  const P2pCandidate& incoming = *built;
+namespace {
+
+/// 去重/覆盖规则（Build 之后的部分），针孔与普通映射共用：同 id 覆盖；同 (family, port)
+/// 只保留优先级更高（数值更小）的候选。
+bool UpsertBuiltCandidate(std::vector<P2pCandidate>& candidates, const P2pCandidate& incoming,
+                          const nat::mapping_lease& lease, mapping_candidate_meta* meta) {
   for (const P2pCandidate& existing : candidates) {
     if (existing.endpoint.family() == incoming.endpoint.family() &&
-        existing.endpoint.port() == incoming.endpoint.port() &&
-        existing.id != incoming.id && existing.priority <= incoming.priority) {
+        existing.endpoint.port() == incoming.endpoint.port() && existing.id != incoming.id &&
+        existing.priority <= incoming.priority) {
       return false;  // 同 (family, port) 已有不差于新候选的条目
     }
   }
@@ -339,6 +341,77 @@ bool UpsertMappingCandidate(std::vector<P2pCandidate>& candidates, const nat::ma
     meta->fixed_external_port = lease.mapping.external_port == lease.mapping.internal_port;
   }
   return true;
+}
+
+/// 同一地址换端口（sockaddr 级拷贝，避免走字符串往返）。
+Endpoint EndpointWithPort(const Endpoint& base, std::uint16_t port) {
+  Endpoint out;
+  if (base.family() == AF_INET) {
+    sockaddr_in in{};
+    std::memcpy(&in, base.raw(), sizeof(in));
+    in.sin_port = htons(port);
+    Endpoint::FromSockaddr(reinterpret_cast<const sockaddr*>(&in), sizeof(in), &out);
+  } else if (base.family() == AF_INET6) {
+    sockaddr_in6 in6{};
+    std::memcpy(&in6, base.raw(), sizeof(in6));
+    in6.sin6_port = htons(port);
+    Endpoint::FromSockaddr(reinterpret_cast<const sockaddr*>(&in6), sizeof(in6), &out);
+  }
+  return out;
+}
+
+std::uint8_t MappingTransportMask(const nat::mapping_lease& lease) {
+  std::uint8_t mask = static_cast<std::uint8_t>((1u << static_cast<unsigned>(P2pTransport::kKcp)) |
+                                                (1u << static_cast<unsigned>(P2pTransport::kQuic)));
+  if (lease.mapping.protocol == nat::Protocol::kTcp) {
+    mask = static_cast<std::uint8_t>(mask | (1u << static_cast<unsigned>(P2pTransport::kTcp)));
+  }
+  return mask;
+}
+
+}  // namespace
+
+bool UpsertMappingCandidate(std::vector<P2pCandidate>& candidates, const nat::mapping_lease& lease,
+                            std::uint16_t id, mapping_candidate_meta* meta) {
+  auto built = BuildMappingCandidate(lease, id);
+  if (!built) {
+    return false;
+  }
+  return UpsertBuiltCandidate(candidates, *built, lease, meta);
+}
+
+Result<P2pCandidate> BuildPinholeCandidate(const nat::mapping_lease& lease,
+                                           const Endpoint& local_ipv6, std::uint16_t id,
+                                           std::uint32_t priority) {
+  if (id == 0 || lease.state != nat::mapping_state::kActive || !lease.pinhole ||
+      lease.mapping.internal_port == 0) {
+    return Error(UV_EINVAL);
+  }
+  if (!local_ipv6.valid() || local_ipv6.family() != AF_INET6) {
+    return Error(UV_EADDRNOTAVAIL);
+  }
+  const ipv6_address_class cls = ClassifyIpv6Address(local_ipv6);
+  if (cls != ipv6_address_class::kGlobalUnicast && cls != ipv6_address_class::kUniqueLocal) {
+    return Error(UV_EADDRNOTAVAIL);
+  }
+  P2pCandidate candidate;
+  candidate.id = id;
+  candidate.endpoint = EndpointWithPort(local_ipv6, lease.mapping.internal_port);
+  candidate.reachability = P2pReachability::kDirectPublic;
+  candidate.direct_public = true;
+  candidate.priority = priority;
+  candidate.transport_mask = MappingTransportMask(lease);
+  return candidate;
+}
+
+bool UpsertPinholeCandidate(std::vector<P2pCandidate>& candidates, const nat::mapping_lease& lease,
+                            const Endpoint& local_ipv6, std::uint16_t id,
+                            mapping_candidate_meta* meta) {
+  auto built = BuildPinholeCandidate(lease, local_ipv6, id);
+  if (!built) {
+    return false;
+  }
+  return UpsertBuiltCandidate(candidates, *built, lease, meta);
 }
 
 bool RemoveMappingCandidate(std::vector<P2pCandidate>& candidates, std::uint16_t id) {

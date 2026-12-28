@@ -5543,3 +5543,31 @@ UPnP/针孔）`UV_ENOTSUP`、`allow_pcp_filter` 没开 `UV_EACCES`、过滤器�
 MAP 自动带同一组新过滤。`p2p::Socket::ReplacePcpFilters` 是薄透传，未 `MapPortAuto` 过 →
 `UV_ENOENT`。本版只做整组替换，不做“只加一条 / 只删一条”的差量 API；真实网关的替换语义仍
 BLOCKED。
+
+## v5.53.0：IPv6 针孔租约 → 直连候选
+
+IGDv2 `WANIPv6FirewallControl::AddPinhole` 的语义与 IPv4 端口映射不同：它不建立"外部端点 →
+内部端点"的转发，只是在网关防火墙上为本机某个 IPv6 地址 + 端口开一个洞。网关回包里只有
+`UniqueID`，没有外部地址，也没有外部端口——放行的就是本机自己的地址。所以 `PortMapper` 里
+针孔租约的 `external_endpoint` 一直为空，`BuildMappingCandidate()`（要求外部端点有效且端口非 0）
+对它必然 `UV_EINVAL`：5.39.0 之后针孔"能建、能续、能删"，但 P2P 侧一个候选都注不进去。
+
+本版把候选这一环补齐，并把"哪个地址才算可用"的口径写进 API：
+
+- `BuildPinholeCandidate(lease, local_ipv6, id, priority)`：候选端点 =
+  `{local_ipv6, lease.mapping.internal_port}`，`kDirectPublic`。`local_ipv6` 必须是本机自己的
+  IPv6，且分类为 `kGlobalUnicast` 或 `kUniqueLocal`；回环、`fe80::/10` 链路本地、组播、
+  IPv4-mapped、文档前缀 `2001:db8::/32`（`ClassifyIpv6Address` 判 `kOther`）、Teredo、6to4、
+  NAT64、IPv4、空端点都返回 `UV_EADDRNOTAVAIL`。理由：这些地址发到对端后永远敲不通，只会烧掉
+  打洞探测预算；ULA 保留是因为同内网/同运营商场景确实可直连，优先级交给调用方压。
+- `UpsertPinholeCandidate()` 与 `UpsertMappingCandidate()` 共用 `UpsertBuiltCandidate()`：同 id 覆盖、
+  同 `(family, port)` 只留更优优先级，保证"针孔候选"与"IPv4 映射候选"进同一个候选表时行为一致。
+- `Socket::MapPortAuto()` 的针孔路径：本地 IPv6 地址必填（`request.internal_client` 或
+  `options.upnp_ipv6_internal_client`），缺失或给成 IPv4 在网关发现之前就 `UV_EINVAL`；
+  针孔请求不再走 `LocalIpv4Toward()` 去填 `upnp_internal_client`（那是 IPv4 MAP/UPnP 用的字段，
+  对针孔毫无意义且要多建一次 socket）；`Map()` 成功与续期回调都按 `lease.pinhole` 分流，
+  所以针孔租约现在也会出现在 `Socket::port_mapping_candidate()` 里。
+
+仍 BLOCKED：真实 IGDv2 网关（FRITZ!Box / OpenWrt `miniupnpd`）上针孔放行后"外部真的能直连"
+未实测；本机 IPv6 仍需调用方给（`/proc/net/ipv6_route` 自动挑选属后续）；也未把
+`NatProfileCache` 的 IPv6 结论接到"要不要发针孔"的决策上。

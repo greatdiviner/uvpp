@@ -212,6 +212,25 @@ UVPP_API bool UpsertMappingCandidate(std::vector<P2pCandidate>& candidates,
                                      const nat::mapping_lease& lease, std::uint16_t id,
                                      mapping_candidate_meta* meta = nullptr);
 
+/// IPv6 防火墙针孔（IGDv2 `AddPinhole`）租约的直连候选：针孔**没有外部端点**
+/// （`mapping_lease::external_endpoint` 为空——网关不返回外部地址，放行的就是本机自己的
+/// 全球 IPv6 + 内部端口），所以 `BuildMappingCandidate()` 对它必然 `UV_EINVAL`。
+/// 这里改由调用方给出本机 IPv6 地址（`local_ipv6`，通常是 `request.internal_client`），
+/// 候选端点 = `{local_ipv6, lease.mapping.internal_port}`。
+///
+/// 地址口径：只接受 `kGlobalUnicast` 与 `kUniqueLocal`（ULA 可打洞、优先级由调用方压）；
+/// 回环 / `fe80::/10` 链路本地 / IPv4-mapped / 文档前缀（`2001:db8::/32` 是 `kOther`）/
+/// IPv4 / 空 → `UV_EADDRNOTAVAIL`，不产出"看起来很公网其实不可达"的候选。
+/// `lease` 非 Active、非针孔、`internal_port == 0` 或 `id == 0` → `UV_EINVAL`。
+UVPP_API Result<P2pCandidate> BuildPinholeCandidate(
+    const nat::mapping_lease& lease, const Endpoint& local_ipv6, std::uint16_t id,
+    std::uint32_t priority = kDirectMappingCandidatePriority);
+
+/// 同 `UpsertMappingCandidate()`，但用于针孔租约（去重/覆盖规则一致）。
+UVPP_API bool UpsertPinholeCandidate(std::vector<P2pCandidate>& candidates,
+                                     const nat::mapping_lease& lease, const Endpoint& local_ipv6,
+                                     std::uint16_t id, mapping_candidate_meta* meta = nullptr);
+
 /// 按 id 撤回映射候选。
 UVPP_API bool RemoveMappingCandidate(std::vector<P2pCandidate>& candidates, std::uint16_t id);
 
