@@ -1,3 +1,13 @@
+## 5.24.0 — 2026-12-28
+
+### feat(stream)：`Stream::ReadBorrowed()`，一个 chunk 以视图交出，零拷贝
+
+- **新增公共接口** `Task<Result<std::string_view>> Stream::ReadBorrowed(CancelToken)`：返回一个 chunk 的**视图**，有效期到该流下一次读取为止（下一次调用或下一块数据到达）。旧的 `ReadInto()` / `ReadChunk()` 契约完全不变，`ReadBorrowed()` 的默认实现走 scratch 缓冲 + `ReadInto`，因此任何传输（含用户自写的 `ReadStart` 适配器）都支持，调用方不需要判断能力。
+- **`TcpStream` 覆写为真正零拷贝**：直接借 libuv 的读缓冲（`detail::ReadSlot::borrowed`），不 append、不分配。新增 `StreamBorrowAwaiter` / `ReadViewFrom`，读取注册在两次调用之间保持（不 stop/start），所以每块只多一次协程恢复，不多一次 `epoll_ctl`。
+- **`TlsStream::PumpCiphertext` 改用借用读**：密文由记录层直接在 libuv 缓冲里消费，省掉原先「append 进 `cipher_buf`」的那一次拷贝。新增 `PinCiphertext()`，在每次 `SSL_read` / `SSL_do_handshake` 之后把记录层尚未消费的残余拷回自有缓冲再重新挂接，因此视图失效永远发生在挂起之前。
+- **实测（4 KiB WSS 明文，五轮交替中位）**：qps 102.3k → **106.9k**，sys 3.28 → 2.12–2.97，user 4.00 → 4.12（差异在噪声内）。**结论：这一跳省下的约 0.2 µs 与 slot 记账开销基本抵消**，收益主要体现在 sys 和 qps 中位。
+- 回归：40 KB 负载（跨 16 KiB 记录）、WSS deflate、WS 明文全部 `errors=0`；单测 1021 项 / 35 失败，与基线逐条一致。
+
 ## 5.23.1 — 2026-12-28
 
 ### perf(tls)：读侧自定义 BIO，密文以视图交给 OpenSSL

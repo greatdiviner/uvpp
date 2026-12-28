@@ -129,6 +129,19 @@ class UVPP_API Stream {
   /// owns. `UV_EOF` when the peer closed; |dst| is untouched in that case.
   virtual Task<Result<std::size_t>> ReadInto(std::string& dst, CancelToken token = {});
 
+  /// One chunk handed over as a view, with no copy at all.
+  ///
+  /// The view is valid until this stream reads again - the next read call, or
+  /// an arriving chunk - so it must be consumed before the caller suspends.
+  /// That makes a transport-to-transport hand-over free: the TLS record layer
+  /// takes the ciphertext straight out of libuv's buffer, a frame parser reads
+  /// the plaintext in place.
+  ///
+  /// The returned span is empty only when the peer sent nothing at all. A
+  /// transport that cannot lend its buffer answers with a copy into a per-stream
+  /// scratch buffer, so callers never need to check for support.
+  virtual Task<Result<std::string_view>> ReadBorrowed(CancelToken token = {});
+
   /// Writes |parts| in order as one write. Returns the total number of bytes.
   ///
   /// Segments are coalesced into a pooled buffer (one copy, one `uv_write`, one
@@ -283,6 +296,9 @@ class UVPP_API Stream {
 
   /// Bytes already read from the transport but not yet handed to the caller.
   std::string pending_;
+  /// Copy target for `ReadBorrowed()` on a transport that cannot lend its read
+  /// buffer. Kept per stream so a borrowed read never allocates.
+  std::string borrow_scratch_;
   std::size_t write_high_watermark_ = kDefaultWriteHighWatermark;
 };
 
@@ -359,6 +375,8 @@ class UVPP_API TcpStream final : public Stream {
   /// Reads straight into |dst| through the read slot's sink: libuv's buffer is
   /// appended to the caller's, with no intermediate `std::string`.
   Task<Result<std::size_t>> ReadInto(std::string& dst, CancelToken token = {}) override;
+  /// Borrows libuv's read buffer directly: no copy, valid until the next read.
+  Task<Result<std::string_view>> ReadBorrowed(CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
                                    CancelToken token = {}) override;
 

@@ -293,6 +293,16 @@ Task<Result<std::string>> Stream::Read(CancelToken token) {
   co_return chunk;
 }
 
+Task<Result<std::string_view>> Stream::ReadBorrowed(CancelToken token) {
+  // Default: this transport has no view to lend, so take the chunk into the
+  // per-stream scratch buffer and lend that. Still one copy, never an
+  // allocation, and callers do not have to know which case they got.
+  borrow_scratch_.clear();
+  auto appended = co_await ReadInto(borrow_scratch_, std::move(token));
+  if (!appended) co_return Error(appended.error());
+  co_return std::string_view(borrow_scratch_.data(), *appended);
+}
+
 Task<Result<std::size_t>> Stream::ReadInto(std::string& dst, CancelToken token) {
   if (!pending_.empty()) {
     dst.append(pending_);
@@ -551,6 +561,18 @@ Task<Result<std::size_t>> TcpStream::ReadInto(std::string& dst, CancelToken toke
   }
   auto awaited = co_await ReadIntoFrom(tcp_.get(), dst, std::move(token));
   co_return awaited;
+}
+
+Task<Result<std::string_view>> TcpStream::ReadBorrowed(CancelToken token) {
+  if (!tcp_ || !tcp_->IsOpen()) {
+    co_return Error(UV_EOF);
+  }
+  if (!pending_.empty()) {
+    // Framing helpers buffered bytes first: lend them from the scratch buffer.
+    co_return co_await Stream::ReadBorrowed(std::move(token));
+  }
+  auto viewed = co_await ReadViewFrom(tcp_.get(), std::move(token));
+  co_return viewed;
 }
 
 void TcpStream::ScheduleFlush() {

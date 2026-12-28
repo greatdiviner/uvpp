@@ -220,6 +220,11 @@ class UVPP_API TlsStream final : public Stream {
   static constexpr std::size_t kEagerFlushBytes = 64 * 1024;
   /// Reads ciphertext from the inner stream into the read BIO.
   Task<Result<void>> PumpCiphertext(CancelToken token);
+  /// Copies any ciphertext still pending in a borrowed view into `cipher_buf`
+  /// and re-points the read BIO at it. Called after every `SSL_read` /
+  /// `SSL_do_handshake`, before the coroutine can suspend: the view lives in
+  /// libuv's read buffer, which the next read overwrites.
+  void PinCiphertext();
   /// Waits for `events` (UV_READABLE / UV_WRITABLE) on the socket in fd mode.
   Task<Result<unsigned>> AwaitFd(unsigned events);
   /// The shared write loop: partial writes, WANT_READ (renegotiation), WANT_WRITE.

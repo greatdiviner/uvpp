@@ -713,10 +713,140 @@ inline StreamReadIntoAwaiter<Stream> ReadIntoFrom(Stream* stream, std::string& d
   return StreamReadIntoAwaiter<Stream>(stream, &dst, std::move(token));
 }
 
+/// `co_await ReadViewFrom(tcp, token)` - one chunk handed over as a view.
+///
+/// The bytes are never copied: the view points into the read buffer libuv just
+/// filled. It is valid until the transport reads again, which happens on the
+/// next read call or when more data arrives - so the caller must consume it
+/// before suspending. That is what makes a transport-to-transport hand-over
+/// (TLS ciphertext into the record layer, plaintext into a frame parser) cost
+/// nothing, where appending into a buffer cost one 4 KiB copy per message.
+///
+/// The read stays registered between calls on purpose: stopping and restarting
+/// it would cost an `epoll_ctl` DEL and ADD per chunk.
+template <CallbackTransport Stream>
+class StreamBorrowAwaiter {
+ public:
+  StreamBorrowAwaiter(Stream* stream, CancelToken token) noexcept
+      : stream_(stream), token_(std::move(token)) {}
+
+  ~StreamBorrowAwaiter() {
+    hook_.Reset();
+    if (slot_raw_ != nullptr) {
+      slot_raw_->borrow = false;
+      slot_raw_->Abandon();
+    }
+  }
+
+  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
+  void OnToken(CancelToken token) noexcept { if (!token_.valid()) token_ = std::move(token); }
+
+  bool await_ready() noexcept {
+    if (stream_ == nullptr) return true;
+    if constexpr (requires(Stream* s) { s->ReadSlotPtr(); }) {
+      detail::ReadSlot* slot = stream_->ReadSlotPtr();
+      // A terminal status (EOF, error) needs no suspension; a queued chunk
+      // cannot be borrowed (its storage is a `std::string` this call does not
+      // own), so it falls through to the copying path in await_resume.
+      if (slot != nullptr && slot->status != 0 && slot->queued() == 0) {
+        slot_raw_ = slot;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool await_suspend(std::coroutine_handle<> handle) {
+    if (stream_ == nullptr) return false;
+    if (token_.cancelled()) return false;
+    if constexpr (requires(Stream* s) { s->ReadSlotPtr(); }) {
+      detail::ReadSlot* slot = stream_->ReadSlotPtr();
+      if (slot == nullptr) return false;
+      slot->Rearm(handle);
+      slot->borrow = true;
+      slot->borrowed = {};
+      slot_raw_ = slot;
+      if (!slot->listening) {
+        const int rc = stream_->ReadStart([slot](int status, std::string_view data) {
+          if (slot->aborted) return;
+          slot->status = status;
+          if (status == 0) {
+            // No copy: the queue stays empty, so nothing is reordered and no
+            // chunk is lost - the view is simply handed to whoever waits.
+            if (slot->queued() == 0 && slot->borrow) {
+              slot->borrowed = data;
+            } else {
+              slot->chunks.emplace_back(data.data(), data.size());
+            }
+          } else {
+            slot->listening = false;
+          }
+          slot->Complete();
+        });
+        if (rc < 0) {
+          slot->borrow = false;
+          slot_raw_ = nullptr;
+          slot->Fail(rc);
+          return false;
+        }
+        slot->listening = true;
+      }
+      if (token_.valid()) {
+        hook_ = detail::HookRegistration(token_.state(), [slot, s = stream_]() {
+          s->ReadStop();
+          slot->borrow = false;
+          slot->Cancel();
+        });
+      }
+      return true;
+    }
+    return false;
+  }
+
+  Result<std::string_view> await_resume() noexcept {
+    if (slot_raw_ != nullptr) {
+      detail::ReadSlot* slot = slot_raw_;
+      slot_raw_ = nullptr;
+      slot->borrow = false;
+      const bool aborted = slot->aborted;
+      slot->aborted = false;
+      slot->completed = false;
+      if (aborted) {
+        slot->ClearQueued();
+        slot->borrowed = {};
+        slot->status = 0;
+        return Error(UV_ECANCELED);
+      }
+      if (slot->status < 0) {
+        slot->borrowed = {};
+        return Error(slot->status);
+      }
+      std::string_view view = slot->borrowed;
+      slot->borrowed = {};
+      return view;
+    }
+    return token_.cancelled() ? Result<std::string_view>(Error(UV_ECANCELED))
+                              : Result<std::string_view>(Error(UV_EINVAL));
+  }
+
+ private:
+  Stream* stream_ = nullptr;
+  Loop* loop_ = nullptr;
+  CancelToken token_;
+  detail::ReadSlot* slot_raw_ = nullptr;
+  detail::HookRegistration hook_;
+};
+
 /// `co_await ReadFrom(tcp, token)` - same, with an explicit token.
 template <CallbackTransport Stream>
 inline StreamReadAwaiter<Stream> ReadFrom(Stream* stream, CancelToken token) noexcept {
   return StreamReadAwaiter<Stream>(stream, std::move(token));
+}
+
+/// `co_await ReadViewFrom(tcp, token)` - one chunk as a view, no copy.
+template <CallbackTransport Stream>
+inline StreamBorrowAwaiter<Stream> ReadViewFrom(Stream* stream, CancelToken token = {}) noexcept {
+  return StreamBorrowAwaiter<Stream>(stream, std::move(token));
 }
 
 #if defined(UVPP_HAS_DNS)

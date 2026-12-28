@@ -89,6 +89,13 @@ struct ReadSlot : Op {
   /// anyone else can see it.
   std::string* sink = nullptr;
 
+  /// `Stream::ReadBorrowed`: the chunk is recorded as a view into libuv's read
+  /// buffer instead of being copied. Only honoured when nothing is queued, and
+  /// the view is valid until the handle reads again - the caller has to consume
+  /// it before it next suspends.
+  std::string_view borrowed;
+  bool borrow = false;
+
   std::size_t queued() const noexcept { return chunks.size() - head; }
   bool has_cached_chunk() const noexcept { return queued() != 0 || status != 0; }
 

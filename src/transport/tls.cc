@@ -1036,26 +1036,45 @@ Task<Result<void>> TlsStream::FlushPending(CancelToken token) {
   }
 }
 
+void TlsStream::PinCiphertext() {
+  if (impl_ == nullptr || impl_->mem_rbio) return;
+  TlsBio& bio = impl_->bio;
+  if (bio.in == nullptr || bio.PendingIn() == 0) {
+    bio.in = nullptr;
+    bio.in_len = 0;
+    bio.in_off = 0;
+    return;
+  }
+  // The view is about to be invalidated by the next read on the inner stream;
+  // whatever the record layer has not taken yet has to move into our own buffer.
+  impl_->cipher_buf.assign(bio.in + bio.in_off, bio.PendingIn());
+  bio.in = impl_->cipher_buf.data();
+  bio.in_len = impl_->cipher_buf.size();
+  bio.in_off = 0;
+}
+
 Task<Result<void>> TlsStream::PumpCiphertext(CancelToken token) {
   // Read straight into the reused ciphertext buffer, then hand it to the read
   // BIO in one memcpy: no per-chunk `std::string` and no growth churn.
   std::string& in = impl_->cipher_buf;
-  in.clear();
   const bool prof_on = Prof().on;
   if (prof_on) ++Prof().n_pump;
   const unsigned long long t_recv = prof_on ? __builtin_ia32_rdtsc() : 0;
-  auto appended = co_await inner_->ReadInto(in, token);
+  // Borrowed, not appended: the record layer reads the ciphertext where libuv
+  // put it, so a 4 KiB record no longer pays an extra copy before decryption.
+  auto viewed = co_await inner_->ReadBorrowed(token);
   if (prof_on) Prof().recv += __builtin_ia32_rdtsc() - t_recv;
-  if (!appended) co_return Error(appended.error());
-  if (*appended == 0) co_return Result<void>{};
+  if (!viewed) co_return Error(viewed.error());
+  if (viewed->empty()) co_return Result<void>{};
   if (!impl_->mem_rbio) {
     // No copy: the read BIO reads straight out of this buffer, and it stays
     // alive until the next pump (nothing is retained past `PendingIn() == 0`).
-    impl_->bio.in = in.data();
-    impl_->bio.in_len = in.size();
+    impl_->bio.in = viewed->data();
+    impl_->bio.in_len = viewed->size();
     impl_->bio.in_off = 0;
     co_return Result<void>{};
   }
+  in.assign(viewed->data(), viewed->size());
   const int wrote = BIO_write(impl_->rbio, in.data(), static_cast<int>(in.size()));
   if (wrote <= 0) {
     co_return Error(UV_ENOMEM);
@@ -1201,6 +1220,7 @@ Task<Result<void>> TlsStream::Handshake(CancelToken token) {
   for (;;) {
     ERR_clear_error();
     const int rc = SSL_do_handshake(impl_->ssl);
+    PinCiphertext();
     if (rc == 1) break;
     const int ssl_error = SSL_get_error(impl_->ssl, rc);
     if (ssl_error == SSL_ERROR_WANT_WRITE) {
@@ -1261,6 +1281,7 @@ Task<Result<std::string>> TlsStream::ReadChunk(CancelToken token) {
   if (plain.size() < kPlaintextChunk) plain.resize(kPlaintextChunk);
   for (;;) {
     const int n = SSL_read(impl_->ssl, plain.data(), static_cast<int>(kPlaintextChunk));
+    PinCiphertext();
     if (n > 0) {
       // Key update / session ticket traffic can be pending after a read; it must
       // not sit in the BIO until the next write.
@@ -1317,6 +1338,7 @@ Task<Result<std::size_t>> TlsStream::ReadInto(std::string& dst, CancelToken toke
       n = SSL_read(impl_->ssl, plain.data(), static_cast<int>(kPlaintextChunk));
       if (p) ++Prof().n_read;
     }
+    PinCiphertext();
     if (n > 0) {
       {
         const bool p = kTlsProf;
@@ -1344,6 +1366,7 @@ Task<Result<std::size_t>> TlsStream::ReadInto(std::string& dst, CancelToken toke
           more = SSL_read(impl_->ssl, plain.data(), static_cast<int>(kPlaintextChunk));
           if (p) ++Prof().n_read;
         }
+        PinCiphertext();
         if (more <= 0) break;  // WANT_READ/WANT_WRITE: the next call resumes.
         {
           const bool p = kTlsProf;
