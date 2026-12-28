@@ -98,6 +98,36 @@ The residual is pure user-space instruction and memory traffic. Splitting it
 further needs a sampling profiler (`perf`) on a frequency-locked host; the
 reference host has neither, which is why micro-optimisation stopped there.
 
+## Multi-worker scaling (SO_REUSEPORT)
+
+`http::Server` / `ws` scale the same way nginx's `reuseport` and uWebSockets'
+exclusive port do: N loops, N servers, one endpoint, the kernel hashing
+connections across them.
+
+```cpp
+auto pool = LoopPool::Create({.workers = N}, &rc);   // one loop per thread
+pool->Start();
+for (std::size_t i = 0; i < N; ++i) {                // one server per worker
+  http::ServerOptions options;
+  options.reuse_port = true;                         // SO_REUSEPORT bind
+  co_await http::Server::Listen(pool->At(i), endpoint, options);
+}
+```
+
+Nothing crosses a loop boundary: each worker owns its sockets, connections and
+metrics, which is the only shape a `uv_loop_t` can be scaled in.
+
+What this host cannot show: with `nproc = 2` a 2-worker server leaves one core for
+the client, so the measured slope is flat by construction, not by defect. A
+4-core-or-more box is required to judge scaling efficiency; the acceptance test
+is QPS ~= N x single-worker with CPU per request unchanged and the two workers'
+accept counts within a few percent of 50/50.
+
+Verified here: both workers bind one endpoint with `reuse_port = 1`, 20 000
+4 KiB echoes go through with `errors = 0`, and one worker serves the same
+~134-153k qps as the single-loop benchmark binary - the pool adds nothing to the
+per-connection path.
+
 ## Repeating the WS comparison from scratch
 
 ```sh
