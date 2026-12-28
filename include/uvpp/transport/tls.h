@@ -182,6 +182,12 @@ class UVPP_API TlsStream final : public Stream {
   /// internal, so an encrypted read costs one decrypt plus one append and no
   /// per-message allocation.
   Task<Result<std::size_t>> ReadInto(std::string& dst, CancelToken token = {}) override;
+  /// Lends the decrypted bytes instead of appending them. The plaintext buffer
+  /// is the one `ReadInto()` already decrypts into, so this saves the per-record
+  /// 16 KiB append that a WS frame read would otherwise pay for bytes it is
+  /// about to parse and discard. The view lives in that buffer and stays valid
+  /// until the next read on this stream - the same contract as plain TCP.
+  Task<Result<std::string_view>> ReadBorrowed(CancelToken token = {}) override;
   Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
                                    CancelToken token = {}) override;
   int TryAppendParts(std::span<const std::string_view> parts) override;

@@ -48,6 +48,11 @@ namespace {
 /// Plaintext pulled out of `SSL_read` at a time. One TLS record is ~16 KiB, so
 /// this is one record per syscall in the common case.
 constexpr std::size_t kPlaintextChunk = 16 * 1024;
+/// Upper bound for what one borrowed read may drain into the plaintext buffer.
+/// One `SSL_read` yields one record, so a pipelined peer needs several of them
+/// in one contiguous view; 64 KiB covers 16 x 4 KiB frames without letting a
+/// single connection's buffer grow without bound.
+constexpr std::size_t kMaxPlainDrain = 64 * 1024;
 
 /// Cycle-level accounting for the TLS glue, enabled only when `UVPP_TLS_PROF` is
 /// set. TSC deltas are cheap enough (a few cycles) not to move the hot path on
@@ -1403,6 +1408,70 @@ Task<Result<std::size_t>> TlsStream::ReadInto(std::string& dst, CancelToken toke
     // Only a real failure can leave an entry behind; clearing here keeps the
     // queue empty so the next SSL_get_error still attributes correctly, and the
     // hot path pays nothing (uWS does the same).
+    ERR_clear_error();
+    co_return Error(mapped);
+  }
+}
+
+Task<Result<std::string_view>> TlsStream::ReadBorrowed(CancelToken token) {
+  if (impl_ == nullptr || impl_->ssl == nullptr) co_return Error(UV_EINVAL);
+  if (!handshake_done_) co_return Error(UV_EPROTO);
+
+  std::string& plain = impl_->plain_buf;
+  if (plain.size() < kPlaintextChunk) plain.resize(kPlaintextChunk);
+  // A view into |plain| is only safe while nothing reallocates it, and the
+  // caller may hold it across a write (never across a read). Growth is done
+  // here, before anything is handed out, so a returned view stays put for the
+  // whole life of this call's frame.
+  for (;;) {
+    int n = 0;
+    {
+      const bool p = kTlsProf;
+      TlsProfTimer t(p ? &Prof().ssl_read : nullptr);
+      n = SSL_read(impl_->ssl, plain.data(), static_cast<int>(plain.size()));
+      if (p) ++Prof().n_read;
+    }
+    PinCiphertext();
+    if (n > 0) {
+      std::size_t total = static_cast<std::size_t>(n);
+      // Drain whatever else is already decrypted-able in the read BIO, so a
+      // pipelined peer's 8 frames arrive as one view instead of 8 round trips.
+      // Stops the moment the BIO is empty, so it adds no latency.
+      for (;;) {
+        if (impl_->PendingIn() <= 0) break;
+        if (total + kPlaintextChunk > plain.size()) {
+          const std::size_t next = std::min(kMaxPlainDrain, plain.size() * 2);
+          if (next <= plain.size() || total >= next) break;  // drain cap reached
+          plain.resize(next);
+        }
+        const int more = SSL_read(impl_->ssl, plain.data() + total,
+                                  static_cast<int>(plain.size() - total));
+        PinCiphertext();
+        if (more <= 0) break;  // WANT_READ/WANT_WRITE: the next call resumes.
+        total += static_cast<std::size_t>(more);
+      }
+      if (impl_->PendingOut() > 0 || !impl_->out_plain.empty()) ScheduleFlush();
+      co_return std::string_view(plain.data(), total);
+    }
+    const int ssl_error = SSL_get_error(impl_->ssl, n);
+    if (ssl_error == SSL_ERROR_WANT_WRITE) {
+      auto flushed = co_await FlushPending(token);
+      if (!flushed) co_return Error(flushed.error());
+      continue;
+    }
+    if (ssl_error == SSL_ERROR_WANT_READ) {
+      // Same rule as `ReadInto()`: never park the reader inside a write.
+      FlushBeforeWait();
+      if (impl_->fd_mode) {
+        auto ready = co_await AwaitFd(UV_READABLE);
+        if (!ready) co_return Error(ready.error());
+      } else {
+        auto pumped = co_await PumpCiphertext(token);
+        if (!pumped) co_return Error(pumped.error());
+      }
+      continue;
+    }
+    const int mapped = MapSslError(ssl_error);
     ERR_clear_error();
     co_return Error(mapped);
   }

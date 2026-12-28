@@ -1,3 +1,13 @@
+## 5.27.0 — 2026-12-28
+
+### transport：`TlsStream::ReadBorrowed()` 借用解密缓冲，去掉每条记录一次明文追加
+
+- **改动**（`include/uvpp/transport/tls.h` / `src/transport/tls.cc`）：`TlsStream` 覆写 `Stream::ReadBorrowed()`，直接把 `plain_buf` 里刚解密的字节以 `std::string_view` 借出。此前走基类默认实现：`SSL_read` 先解密进 `plain_buf`，再 `append` 到 `borrow_scratch_` —— 4 KiB 帧就是每条消息一次多余拷贝，而 WS 层拿到这段字节只会解析完即丢弃。
+- **排空并入同一视图**：一次 `SSL_read` 只出一条记录，pipelined 对端 8 条消息在一个 TCP 段里时会退化成 8 次 await 往返。新实现在返回前把读 BIO 里已到的密文继续解密进 `plain_buf` 的连续尾段，最终给出一段覆盖全部记录的视图；缓冲按 16 KiB 起步、倍增、上限 `kMaxPlainDrain = 64 KiB`，BIO 空即停，不引入任何等待。
+- **契约**：视图位于 `plain_buf`，有效期到该流的下一次读为止，与明文 TCP 的 `ReadBorrowed()` 一致；`Consolidate()` 仍会在下一次读之前把残余拷回 WS 层自己的 buffer。
+- **正确性**：`ws-echo --tls` 640,000 条 4 KiB 回声 `errors=0`；`uvpp_tests` 1138 tests / 40 failed（失败集与改动前完全相同，全部在 PCDN 一族），TLS 一组全通过。
+- **实测（本机，WSS 明文 4 KiB，5 对交替，`pairbench.sh ws 1 0 5`）**：`qps 116,896 vs uWS 102,717（108.5%）`、`user Δ +1.050 µs（MAD 0.050）`、`CPU 合计 Δ +0.110 µs（MAD 0.250）`，裁决「噪声过大」。user/user 差值与本改动前那一窗口的 `+0.97 µs` 相比没有可判定的位移：省掉的那次 4 KiB 拷贝按内存带宽折算应约 0.1–0.2 µs，正落在本机当日漂移量级之内，因此**本条记为「结构上少一次拷贝、实测无可判定增益」**，不作为性能理由保留，需在频率可锁的机器上复核后再决定去留。
+
 ## 5.26.0 — 2026-12-28
 
 ### p2p：PCP THIRD_PARTY、主 socket 的 PCP IPv6 pinhole，以及映射结果并入 NAT 重测计数（PLAN-PORT-MAPPING §19）
