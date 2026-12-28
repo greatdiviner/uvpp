@@ -1,4 +1,4 @@
-## 5.25.0
+## 5.25.0 — 2026-12-28
 
 ### WebSocket 读路径：整帧直接借用，省掉每消息一次拷贝
 
@@ -35,6 +35,20 @@ WSS 明文基本不动（4.12 → 4.03）：TLS 侧 `ReadBorrowed` 出来的明�
 还在，只是帧层那次没了——两边加起来被 TLS 记录层的成本盖住。
 
 README 的四格表同步刷新为 118% / 315% / 98% / 301%。
+
+### p2p：PortMapper 结构化诊断事件 `on_mapping_event` 与 `port_mapping_probe` 诊断示例（PLAN-PORT-MAPPING v5.25.0）
+
+- **结构化诊断事件**（`include/uvpp/p2p/port_mapper.h` / `src/p2p/port_mapper.cc`）：
+  - 新增 `mapping_event_kind`：`kGatewayDiscovered`、`kGatewayProbeFailed`、`kMappingAttempt`、`kMappingAdded`、`kMappingFailed`、`kMappingConflict`、`kMappingRenewed`、`kMappingRenewFailed`、`kMappingLost`、`kMappingRemoved`、`kMappingRemovedFailed`、`kFallback`、`kCircuitOpen`；新增 `MappingEventName()` 返回稳定事件名 `nat.gateway.discovered`、`nat.gateway.probe_failed`、`nat.mapping.attempt/added/conflict/renewed/renew_failed/lost/removed/removed_failed/fallback/circuit_open` 等。
+  - 新增 `mapping_event`：`kind`、`mapper`、`transport`、`gateway`、`internal_port`、`external_port`、`lifetime_seconds`、`lease` 快照、`error`、`uptime_ms`、`duration_ms`、`network_generation`。
+  - `port_mapper_options::on_mapping_event` 可选回调（loop 线程同步），p2p 层不依赖 log 模块，调用方可桥接日志/指标；`InvalidateOnNetworkChange()` 递增 `network_generation` 并写入后续事件（含网络变化触发的 `MappingLost`）。
+  - 覆盖：发现成功逐可用网关、启用协议缺失 `UV_ENOENT`/发现失败错误码的探测失败；映射尝试/失败/添加/冲突（下一候选端口）；续期成功/失败、丢失、熔断打开、回退；删除成功/失败。
+- **独立诊断示例**（新增 `examples/p2p/port_mapping_probe.cc`，注册 `uvpp_example_port_mapping_probe`）：`--discover`（默认）、`--map udp[:port]|tcp[:port]`、`--gateway host[:port]`、`--upnp-client ipv4`、`--lifetime N`、`--timeout ms`；打印发现设备、结构化事件、丢失事件与统计，执行 Map → Renew → Release。独立示例使用临时协议 socket 仅用于诊断，生产 P2P 仍使用 `p2p::Socket::MapPortAuto` 主数据 socket。
+- **测试**（新增 `tests/unit/p2p/test_port_mapper_v525.cc`，2 项）：事件生命周期/字段/网络代数；冲突重试、续期失败回退、删除失败、缺失协议探测失败与总发现失败事件。
+- **文档/版本**：`docs/PLAN-PORT-MAPPING.md`（§17/§18 与平台矩阵 BLOCKED 记录）、`docs/DESIGN.md`、`docs/API-REFERENCE.md`；`include/uvpp/version.h` 升至 `5.25.0`。
+- **实测（Linux x86_64，版本串 `5.25.0`）**：`port_mapper_v525` 2 tests, 0 failed；`port_mapper` 12 tests, 0 failed；ON 全量（`build-pg`）**1368 tests, 0 failed**；OFF 全量（`build`）**1147 tests, 0 failed**；层检查/header guard 通过；示例通过同编译参数 `-fsyntax-only`。Windows x86_64 / Linux aarch64 / Android aarch64 / macOS arm64 / iOS arm64 与 ASan/UBSan **待平台验证**。
+- **平台矩阵**：OpenWrt+miniupnpd、家用路由器/FRITZ!Box PCP、纯 NAT-PMP 网关、Android/iOS 本地网络权限、Wi-Fi/蜂窝切换、移动端性能/功耗在本云主机 **BLOCKED**（无物理路由器/移动真机）；替代证据为回环假 PCP/NAT-PMP/UPnP 网关与故障注入单测，详见 `docs/PLAN-PORT-MAPPING.md` §18。
+- **本版边界**：`NatProfileCache::RecordConnectResult()` 未自动联动；IPv6 SSDP 发现与主 socket PCP IPv6 映射未实现；`THIRD_PARTY`/`FILTER` 仍默认拒绝/仅策略开关。
 
 ## 5.24.0 — 2026-12-28
 

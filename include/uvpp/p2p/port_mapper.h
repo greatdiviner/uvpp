@@ -64,6 +64,43 @@ struct mapping_lost_event {
   mapping_lease lease;            ///< 丢失前的租约快照
 };
 
+/// 结构化诊断事件类型；事件仅通过 `on_mapping_event` 回调交付，p2p 层不依赖 log 模块。
+enum class mapping_event_kind : std::uint8_t {
+  kUnknown = 0,
+  kGatewayDiscovered,
+  kGatewayProbeFailed,
+  kMappingAttempt,
+  kMappingAdded,
+  kMappingFailed,
+  kMappingConflict,
+  kMappingRenewed,
+  kMappingRenewFailed,
+  kMappingLost,
+  kMappingRemoved,
+  kMappingRemovedFailed,
+  kFallback,
+  kCircuitOpen,
+};
+
+/// 稳定事件名（对应日志事件 `nat.gateway.*` / `nat.mapping.*`）。
+UVPP_API const char* MappingEventName(mapping_event_kind kind) noexcept;
+
+/// 单条结构化端口映射诊断事件；字段按阶段填充，未涉及的保持 0/空。
+struct mapping_event {
+  mapping_event_kind kind = mapping_event_kind::kUnknown;
+  mapping_protocol mapper = mapping_protocol::kUnknown;  ///< 实际协议（PCP/NAT-PMP/UPnP）
+  Protocol transport = Protocol::kUdp;                   ///< 请求的传输类型 UDP/TCP
+  Endpoint gateway;                                      ///< 对应网关地址
+  std::uint16_t internal_port = 0;
+  std::uint16_t external_port = 0;
+  std::uint32_t lifetime_seconds = 0;
+  mapping_lease lease;                                   ///< added/renewed/lost 时的租约快照
+  int error = 0;                                         ///< libuv 负错误码
+  std::uint64_t uptime_ms = 0;                           ///< clock::uptime_ns()/1e6
+  std::uint64_t duration_ms = 0;                         ///< 所属 Map/Renew/Release 已耗时
+  std::uint64_t network_generation = 0;                  ///< 网络变化代数（InvalidateOnNetworkChange 递增）
+};
+
 struct port_mapper_stats {
   std::uint64_t discoveries = 0;
   std::uint64_t attempts = 0;
@@ -114,6 +151,8 @@ struct port_mapper_options {
   std::function<void(const mapping_lease&)> on_mapping_updated;
   /// 租约丢失通知（续期失败/到期/网络变化）。
   std::function<void(const mapping_lost_event&)> on_mapping_lost;
+  /// 结构化诊断事件回调（可选；用于对接日志/指标/探针示例）。在 loop 线程同步调用。
+  std::function<void(const mapping_event&)> on_mapping_event;
 
   /// 熔断时长：不支持/拒绝走长熔断，超时走短熔断，其余中等。
   std::uint64_t circuit_unsupported_ns = 30ULL * 60ULL * 1000000000ULL;
@@ -183,13 +222,16 @@ class UVPP_API PortMapper final : public std::enable_shared_from_this<PortMapper
   Task<Result<Mapping>> MapWire(mapping_protocol protocol, const MappingRequest& request,
                                  CancelToken token);
   Task<Result<Mapping>> MapUpnp(const gateway_device& device,
-                                const port_mapping_request& request, CancelToken token);
+                                const port_mapping_request& request, CancelToken token,
+                                std::uint64_t started_ns);
   Task<Result<Mapping>> MapWithProtocol(mapping_protocol protocol, const gateway_device& device,
-                                        const port_mapping_request& request, CancelToken token);
+                                        const port_mapping_request& request, CancelToken token,
+                                        std::uint64_t started_ns);
   Task<Result<void>> ReleaseCurrent(CancelToken token);
   void ScheduleAutoRenew();
   void CancelAutoRenew();
   void EmitLost(int reason, bool expired);
+  void EmitEvent(mapping_event event) const;
   static Task<void> AutoRenewTask(std::shared_ptr<PortMapper> self);
 
   Loop* loop_ = nullptr;
@@ -203,6 +245,7 @@ class UVPP_API PortMapper final : public std::enable_shared_from_this<PortMapper
   port_mapping_request active_request_;
   gateway_device active_device_;
   port_mapper_stats stats_;
+  std::uint64_t network_generation_ = 0;
   std::shared_ptr<Timer> renew_timer_;
 };
 

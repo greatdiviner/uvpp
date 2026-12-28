@@ -1270,6 +1270,7 @@ if(UVPP_BUILD_TESTS)
     tests/unit/p2p/test_nat_gateway.cc
     tests/unit/p2p/test_port_mapper.cc
     tests/unit/p2p/test_port_mapper_v524.cc
+    tests/unit/p2p/test_port_mapper_v525.cc
     tests/unit/p2p/test_nat.cc
     tests/unit/core/test_tlv.cc
     tests/unit/p2p/test_ice.cc
@@ -1409,7 +1410,7 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
                       tcp_echo udp_echo pipe_echo coro_echo coro_signal stream_echo
                       stream_backpressure service_shutdown dialer_happy_eyeballs
                       codec_framing filter_pipeline pool_server udp_multicast os_info process_info
-                      link_quality probe_diag router_fallback three_layers transport_namespaces config_rollout buffer_chain weighted_queue http_pool stun_probe nat_map trace_watchdog logging
+                      link_quality probe_diag router_fallback three_layers transport_namespaces config_rollout buffer_chain weighted_queue http_pool stun_probe nat_map port_mapping_probe trace_watchdog logging
                       go_context go_channel go_select go_errgroup go_ticker)
   if(UVPP_DNS)
     list(APPEND _uvpp_examples dns_resolve)
@@ -1480,6 +1481,7 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   set(_uvpp_example_path_metrics_report "examples/observability/metrics_report.cc")
   set(_uvpp_example_path_mmap_logging "examples/observability/mmap_logging.cc")
   set(_uvpp_example_path_nat_map "examples/p2p/nat_map.cc")
+  set(_uvpp_example_path_port_mapping_probe "examples/p2p/port_mapping_probe.cc")
   set(_uvpp_example_path_os_info "examples/platform/os_info.cc")
   set(_uvpp_example_path_p2p_negotiate "examples/p2p/p2p_negotiate.cc")
   set(_uvpp_example_path_pipe_echo "examples/transport/pipe_echo.cc")

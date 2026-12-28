@@ -5484,3 +5484,6 @@ loop 维护独立截止时间表（`(deadline_ns, sequence)` 排序），Timer �
 | KCP 作长肥管道的主力 | ARQ + 激进重传的正确场景是"小包 + 弱网 + 低延迟"，不是"大流量 + 跨洋"。KCP 不分片感知拥塞、不区分丢包与拥塞，大流量下只会把链路压垮；那类流量交给 `Tcp`/TLS 或 QUIC |
 
 最后一类原本包含 `uv_metrics`、`uv_interface_addresses`、`uv_os_*`、`uv_spawn`、`uv_random`：它们都属于"不改变协程层形状、可以按需增量加"，现已分别在 3.10 / 3.12 / 3.13 / 3.14 / 3.15 落地（§17.16.4、§17.18、§17.19、§17.20、§17.21）。libuv 的公开能力里，uvpp **不再有意留白**的部分只剩上表列出的那些。
+
+
+**v5.25.0 端口映射结构化诊断事件与 probe 示例**：`PortMapper` 新增可选 `on_mapping_event` 回调与 `mapping_event`/`mapping_event_kind`/`MappingEventName()`，覆盖网关发现/探测失败、映射尝试/添加/失败/冲突、续期/续期失败、丢失、删除/删除失败、回退与熔断打开；事件携带协议、传输类型、网关、内外部端口、租期、租约快照、错误码、`uptime_ms`、`duration_ms` 与随 `InvalidateOnNetworkChange()` 递增的 `network_generation`。p2p 层不依赖日志模块，调用方可把稳定事件名桥接到 `observability/log` 或指标。新增 `examples/p2p/port_mapping_probe.cc` 作为独立诊断命令。真实路由器/移动端矩阵在无设备的云主机标记 BLOCKED，回环假网关测试作为替代证据。

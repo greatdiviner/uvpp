@@ -57,7 +57,65 @@ Endpoint ExternalEndpoint(const Endpoint& address, std::uint16_t port) {
   return Endpoint::FromString((host + ":" + std::to_string(port)).c_str(), 0);
 }
 
+std::uint64_t ElapsedMs(std::uint64_t started_ns) {
+  const std::uint64_t now_ns = clock::uptime_ns().value_or(0);
+  return now_ns > started_ns ? (now_ns - started_ns) / 1000000ULL : 0;
+}
+
+mapping_event MakeEvent(mapping_event_kind kind, mapping_protocol mapper,
+                        const gateway_device* device, const port_mapping_request& request,
+                        int error = 0, std::uint64_t started_ns = 0) {
+  mapping_event event;
+  event.kind = kind;
+  event.mapper = mapper;
+  event.transport = request.protocol;
+  if (device != nullptr) {
+    event.gateway = device->gateway;
+  }
+  event.internal_port = request.internal_port;
+  event.external_port = request.suggested_external_port;
+  event.lifetime_seconds = request.lifetime_seconds;
+  event.error = error;
+  if (started_ns != 0) {
+    event.duration_ms = ElapsedMs(started_ns);
+  }
+  return event;
+}
+
 }  // namespace
+
+const char* MappingEventName(mapping_event_kind kind) noexcept {
+  switch (kind) {
+    case mapping_event_kind::kGatewayDiscovered:
+      return "nat.gateway.discovered";
+    case mapping_event_kind::kGatewayProbeFailed:
+      return "nat.gateway.probe_failed";
+    case mapping_event_kind::kMappingAttempt:
+      return "nat.mapping.attempt";
+    case mapping_event_kind::kMappingAdded:
+      return "nat.mapping.added";
+    case mapping_event_kind::kMappingFailed:
+      return "nat.mapping.failed";
+    case mapping_event_kind::kMappingConflict:
+      return "nat.mapping.conflict";
+    case mapping_event_kind::kMappingRenewed:
+      return "nat.mapping.renewed";
+    case mapping_event_kind::kMappingRenewFailed:
+      return "nat.mapping.renew_failed";
+    case mapping_event_kind::kMappingLost:
+      return "nat.mapping.lost";
+    case mapping_event_kind::kMappingRemoved:
+      return "nat.mapping.removed";
+    case mapping_event_kind::kMappingRemovedFailed:
+      return "nat.mapping.removed_failed";
+    case mapping_event_kind::kFallback:
+      return "nat.mapping.fallback";
+    case mapping_event_kind::kCircuitOpen:
+      return "nat.mapping.circuit_open";
+    default:
+      return "nat.unknown";
+  }
+}
 
 PortMapper::PortMapper(Loop* loop, port_mapper_options options, port_mapper_backend backend)
     : loop_(loop),
@@ -78,17 +136,36 @@ void PortMapper::CancelAutoRenew() {
   }
 }
 
-void PortMapper::EmitLost(int reason, bool expired) {
-  ++stats_.lost_events;
-  if (!options_.on_mapping_lost) {
+void PortMapper::EmitEvent(mapping_event event) const {
+  if (!options_.on_mapping_event) {
     return;
   }
+  event.uptime_ms = clock::uptime_ns().value_or(0) / 1000000ULL;
+  event.network_generation = network_generation_;
+  options_.on_mapping_event(event);
+}
+
+void PortMapper::EmitLost(int reason, bool expired) {
+  ++stats_.lost_events;
   mapping_lost_event event;
   event.protocol = lease_.protocol;
   event.reason = reason;
   event.expired = expired;
   event.lease = lease_;
-  options_.on_mapping_lost(event);
+  mapping_event mapped;
+  mapped.kind = mapping_event_kind::kMappingLost;
+  mapped.mapper = lease_.protocol;
+  mapped.transport = active_request_.protocol;
+  mapped.gateway = active_device_.gateway;
+  mapped.internal_port = active_request_.internal_port;
+  mapped.external_port = lease_.mapping.external_port;
+  mapped.lifetime_seconds = lease_.mapping.lifetime_seconds;
+  mapped.lease = lease_;
+  mapped.error = reason;
+  EmitEvent(mapped);
+  if (options_.on_mapping_lost) {
+    options_.on_mapping_lost(event);
+  }
 }
 
 void PortMapper::ScheduleAutoRenew() {
@@ -198,6 +275,11 @@ void PortMapper::OpenCircuit(mapping_protocol protocol, int error, std::uint64_t
   }
   circuit_[protocol] = CircuitEntry{now_ns + ttl, error};
   ++stats_.circuit_opens;
+  mapping_event event;
+  event.kind = mapping_event_kind::kCircuitOpen;
+  event.mapper = protocol;
+  event.error = error;
+  EmitEvent(event);
 }
 
 std::vector<mapping_protocol> PortMapper::ProtocolOrder(
@@ -269,7 +351,7 @@ Task<Result<Mapping>> PortMapper::MapWire(mapping_protocol protocol,
 
 Task<Result<Mapping>> PortMapper::MapUpnp(const gateway_device& device,
                                           const port_mapping_request& request,
-                                          CancelToken token) {
+                                          CancelToken token, std::uint64_t started_ns) {
   const std::string& client = options_.upnp_internal_client;
   if (client.empty()) {
     co_return Error(UV_EINVAL);
@@ -346,6 +428,11 @@ Task<Result<Mapping>> PortMapper::MapUpnp(const gateway_device& device,
         co_return Error(UV_ENOSPC);
       }
       ++external_port;
+      mapping_event conflict = MakeEvent(mapping_event_kind::kMappingConflict,
+                                         mapping_protocol::kUpnpIgd, &device, request,
+                                         last_error, started_ns);
+      conflict.external_port = external_port;
+      EmitEvent(conflict);
       continue;
     }
     co_return Error(last_error);
@@ -355,9 +442,10 @@ Task<Result<Mapping>> PortMapper::MapUpnp(const gateway_device& device,
 Task<Result<Mapping>> PortMapper::MapWithProtocol(mapping_protocol protocol,
                                                   const gateway_device& device,
                                                   const port_mapping_request& request,
-                                                  CancelToken token) {
+                                                  CancelToken token,
+                                                  std::uint64_t started_ns) {
   if (protocol == mapping_protocol::kUpnpIgd) {
-    co_return co_await MapUpnp(device, request, token);
+    co_return co_await MapUpnp(device, request, token, started_ns);
   }
   MappingRequest wire;
   wire.protocol = request.protocol;
@@ -389,6 +477,10 @@ Task<Result<Mapping>> PortMapper::MapWithProtocol(mapping_protocol protocol,
         co_return Error(error);
       }
       wire.suggested_external_port = static_cast<std::uint16_t>(candidate + 1);
+      mapping_event conflict = MakeEvent(mapping_event_kind::kMappingConflict, protocol,
+                                         &device, request, error, started_ns);
+      conflict.external_port = wire.suggested_external_port;
+      EmitEvent(conflict);
       continue;
     }
     co_return Error(error);
@@ -408,9 +500,25 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
   if (request.suggested_external_port == 0 && options_.preserve_internal_port) {
     request.suggested_external_port = request.internal_port;
   }
+  const std::uint64_t started_ns = clock::uptime_ns().value_or(0);
   state_ = mapping_state::kDiscovering;
   auto discovered = co_await Discover(token);
   if (!discovered) {
+    for (mapping_protocol each :
+         {mapping_protocol::kPcp, mapping_protocol::kNatPmp, mapping_protocol::kUpnpIgd}) {
+      if (!Enabled(each)) {
+        continue;
+      }
+      mapping_event failed;
+      failed.kind = mapping_event_kind::kGatewayProbeFailed;
+      failed.mapper = each;
+      failed.transport = request.protocol;
+      failed.gateway = options_.discovery.gateway_override;
+      failed.internal_port = request.internal_port;
+      failed.error = discovered.error();
+      failed.duration_ms = ElapsedMs(started_ns);
+      EmitEvent(failed);
+    }
     state_ = mapping_state::kFailed;
     lease_.state = mapping_state::kFailed;
     lease_.last_error = discovered.error();
@@ -421,6 +529,30 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
   if (backend_.discover) {
     // Injected discovery still goes through the cache's generation/TTL semantics
     // only for real discovery; remember the list for this call.
+  }
+  for (const gateway_device& device : devices_) {
+    if (!device.usable) {
+      continue;
+    }
+    mapping_event found = MakeEvent(mapping_event_kind::kGatewayDiscovered, device.protocol,
+                                    &device, request, 0, started_ns);
+    found.gateway = device.gateway;
+    EmitEvent(found);
+  }
+  for (mapping_protocol each :
+       {mapping_protocol::kPcp, mapping_protocol::kNatPmp, mapping_protocol::kUpnpIgd}) {
+    if (!Enabled(each) || FindDevice(devices_, each) != nullptr) {
+      continue;
+    }
+    mapping_event failed;
+    failed.kind = mapping_event_kind::kGatewayProbeFailed;
+    failed.mapper = each;
+    failed.transport = request.protocol;
+    failed.gateway = options_.discovery.gateway_override;
+    failed.internal_port = request.internal_port;
+    failed.error = UV_ENOENT;
+    failed.duration_ms = ElapsedMs(started_ns);
+    EmitEvent(failed);
   }
   std::vector<mapping_protocol> order = ProtocolOrder(request);
   int last_error = UV_ENOTSUP;
@@ -437,10 +569,18 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
     }
     state_ = mapping_state::kMapping;
     ++stats_.attempts;
-    auto mapped = co_await MapWithProtocol(protocol, *device, request, token);
+    mapping_event attempt = MakeEvent(mapping_event_kind::kMappingAttempt, protocol, device,
+                                      request, 0, started_ns);
+    attempt.gateway = device->gateway;
+    EmitEvent(attempt);
+    auto mapped = co_await MapWithProtocol(protocol, *device, request, token, started_ns);
     if (!mapped) {
       last_error = mapped.error();
       stats_.last_error = last_error;
+      mapping_event failed = MakeEvent(mapping_event_kind::kMappingFailed, protocol, device,
+                                       request, last_error, started_ns);
+      failed.gateway = device->gateway;
+      EmitEvent(failed);
       if (last_error != UV_ECANCELED) {
         ++stats_.map_failures;
         OpenCircuit(protocol, last_error, clock::uptime_ns().value_or(0));
@@ -486,6 +626,15 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
     if (!backend_.discover) {
       discovery_cache_.RecordSuccess(protocol);
     }
+    mapping_event added = MakeEvent(mapping_event_kind::kMappingAdded, protocol, device,
+                                    request, 0, started_ns);
+    added.gateway = device->gateway;
+    added.internal_port = lease_.mapping.internal_port != 0 ? lease_.mapping.internal_port
+                                                             : request.internal_port;
+    added.external_port = lease_.mapping.external_port;
+    added.lifetime_seconds = lease_.mapping.lifetime_seconds;
+    added.lease = lease_;
+    EmitEvent(added);
     ScheduleAutoRenew();
     if (options_.on_mapping_updated) {
       options_.on_mapping_updated(lease_);
@@ -496,6 +645,10 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
   lease_.state = mapping_state::kFailed;
   lease_.last_error = last_error;
   stats_.last_error = last_error;
+  mapping_event failed = MakeEvent(mapping_event_kind::kMappingFailed,
+                                   mapping_protocol::kUnknown, nullptr, request, last_error,
+                                   started_ns);
+  EmitEvent(failed);
   co_return Error(last_error);
 }
 
@@ -509,6 +662,7 @@ Task<Result<mapping_lease>> PortMapper::Renew(CancelToken token) {
   if (token.cancelled()) {
     co_return Error(UV_ECANCELED);
   }
+  const std::uint64_t started_ns = clock::uptime_ns().value_or(0);
   ++stats_.renewals;
   state_ = mapping_state::kRenewing;
   lease_.state = mapping_state::kRenewing;
@@ -516,7 +670,8 @@ Task<Result<mapping_lease>> PortMapper::Renew(CancelToken token) {
   request.lifetime_seconds =
       lease_.requested_lifetime_seconds != 0 ? lease_.requested_lifetime_seconds : request.lifetime_seconds;
   request.suggested_external_port = lease_.mapping.external_port;
-  auto renewed = co_await MapWithProtocol(lease_.protocol, active_device_, request, token);
+  auto renewed = co_await MapWithProtocol(lease_.protocol, active_device_, request, token,
+                                          started_ns);
   if (renewed) {
     const std::uint64_t now_ns = clock::uptime_ns().value_or(0);
     lease_.mapping = *renewed;
@@ -544,6 +699,15 @@ Task<Result<mapping_lease>> PortMapper::Renew(CancelToken token) {
     if (!backend_.discover) {
       discovery_cache_.RecordSuccess(lease_.protocol);
     }
+    mapping_event renewed_event = MakeEvent(mapping_event_kind::kMappingRenewed,
+                                            lease_.protocol, &active_device_, request, 0,
+                                            started_ns);
+    renewed_event.gateway = active_device_.gateway;
+    renewed_event.internal_port = lease_.mapping.internal_port;
+    renewed_event.external_port = lease_.mapping.external_port;
+    renewed_event.lifetime_seconds = lease_.mapping.lifetime_seconds;
+    renewed_event.lease = lease_;
+    EmitEvent(renewed_event);
     ScheduleAutoRenew();
     if (options_.on_mapping_updated) {
       options_.on_mapping_updated(lease_);
@@ -554,6 +718,13 @@ Task<Result<mapping_lease>> PortMapper::Renew(CancelToken token) {
   ++stats_.renew_failures;
   stats_.last_error = error;
   lease_.last_error = error;
+  mapping_event renew_failed = MakeEvent(mapping_event_kind::kMappingRenewFailed,
+                                         lease_.protocol, &active_device_, request, error,
+                                         started_ns);
+  renew_failed.gateway = active_device_.gateway;
+  renew_failed.external_port = lease_.mapping.external_port;
+  renew_failed.lifetime_seconds = lease_.mapping.lifetime_seconds;
+  EmitEvent(renew_failed);
   if (error == UV_ECANCELED) {
     lease_.state = mapping_state::kFailed;
     state_ = mapping_state::kFailed;
@@ -563,6 +734,9 @@ Task<Result<mapping_lease>> PortMapper::Renew(CancelToken token) {
   const mapping_protocol failed = lease_.protocol;
   OpenCircuit(failed, error, clock::uptime_ns().value_or(0));
   ++stats_.fallbacks;
+  mapping_event fallback = MakeEvent(mapping_event_kind::kFallback, failed, &active_device_,
+                                     request, error, started_ns);
+  EmitEvent(fallback);
   // Fallback: re-run Map with the original request (preferred reset so other
   // protocols still on the wire can be chosen if this one is now broken).
   port_mapping_request retry = active_request_;
@@ -571,6 +745,7 @@ Task<Result<mapping_lease>> PortMapper::Renew(CancelToken token) {
 }
 
 Task<Result<void>> PortMapper::Release(CancelToken token) {
+  const std::uint64_t started_ns = clock::uptime_ns().value_or(0);
   CancelAutoRenew();
   if (lease_.state == mapping_state::kIdle || lease_.state == mapping_state::kClosed) {
     co_return Result<void>{};
@@ -585,9 +760,20 @@ Task<Result<void>> PortMapper::Release(CancelToken token) {
     lease_.last_error = result.error();
     ++stats_.delete_failures;
     stats_.last_error = result.error();
+    mapping_event failed = MakeEvent(mapping_event_kind::kMappingRemovedFailed,
+                                     lease_.protocol, &active_device_, active_request_,
+                                     result.error(), started_ns);
+    failed.gateway = active_device_.gateway;
+    failed.external_port = lease_.mapping.external_port;
+    EmitEvent(failed);
     co_return Error(result.error());
   }
   ++stats_.deletes;
+  mapping_event removed = MakeEvent(mapping_event_kind::kMappingRemoved, lease_.protocol,
+                                    &active_device_, active_request_, 0, started_ns);
+  removed.gateway = active_device_.gateway;
+  removed.external_port = lease_.mapping.external_port;
+  EmitEvent(removed);
   co_return Result<void>{};
 }
 
@@ -630,6 +816,7 @@ void PortMapper::InvalidateOnNetworkChange(std::uint64_t now_ns) {
     now_ns = clock::uptime_ns().value_or(0);
   }
   CancelAutoRenew();
+  ++network_generation_;
   discovery_cache_.InvalidateOnNetworkChange(now_ns);
   circuit_.clear();
   devices_.clear();

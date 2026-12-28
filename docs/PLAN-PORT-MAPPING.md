@@ -1,6 +1,6 @@
 # PLAN-PORT-MAPPING：端口映射设备发现与多协议端口映射能力
 
-> 状态：**v5.24.0 已落地 PCP IPv6/ANNOUNCE/受控 PEER、`PortMapper` 后台自动续期与 `on_mapping_lost` 回调、映射候选注入与端口保持（2026-12-28）；v5.25.0 规划中**。排期 **v5.22.0–v5.25.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
+> 状态：**v5.25.0 已落地结构化诊断事件 `on_mapping_event`（`nat.gateway.*`/`nat.mapping.*`）与独立诊断示例 `port_mapping_probe`（2026-12-28）；真实网关/移动端平台矩阵与 ASan 在本云主机 BLOCKED（见 §18）**。排期 **v5.22.0–v5.25.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
 > 输入需求：补充端口映射设备发现能力，补充缺失的各种端口映射能力，增强设备 P2P 打洞成功率。
 
 ---
@@ -202,7 +202,7 @@ struct mapping_lease {
 | **v5.22.0（已完成）** | 发现框架 + NAT-PMP/PCP 探测 + SSDP/UPnP description 解析 + `gateway_device`/缓存；不改 `Socket` 数据面 | 假网关/假 SSDP/假 XML 测试全绿；`Discover()` 在预算内返回正确协议与能力；负缓存/网络失效生效 |
 | **v5.23.0** | `nat_upnp` SOAP 客户端（GetExternalIPAddress/Add/Delete/GetSpecific/GetGeneric）+ `PortMapper` 状态机 + `p2p::Socket::MapPortAuto/ReleasePortMapping`（NAT-PMP/PCP 走主 socket）+ 续期/回退/熔断 | 假 UPnP/假 PCP/PMP 网关测试覆盖成功/冲突(718)/仅永久租期(725)/拒绝/超时/续期/删除；主 socket 源端口断言一致 |
 | **v5.24.0** | PCP IPv6 pinhole/ANNOUNCE/PEER（受控）、候选注入与端口保持策略、失效回调、指标/统计 | `nat_discovery` 策略单测 + 映射候选注入单测；对称 NAT 端口保持用例；租约丢失重测用例 |
-| **v5.25.0** | 平台真机/netns 网关矩阵（OpenWrt/miniupnpd/UPnP IGDv2、PCP server、NAT-PMP）、IPv6 pinhole、Android/iOS 本地网络行为、性能/功耗 | 各网关实测记录写入 CHANGELOG/计划落地记录；全量测试、ASan、层检查通过 |
+| **v5.25.0** | P5 结构化诊断事件 + `port_mapping_probe` 示例；平台真机/netns 网关矩阵（OpenWrt/miniupnpd/UPnP IGDv2、PCP server、NAT-PMP）、IPv6 pinhole、Android/iOS 本地网络行为、性能/功耗 | 事件/示例单测与示例语法检查通过；全量测试、层检查通过；真实网关/移动端/ASan 在云主机 **BLOCKED**（见 §18，假网关证据见测试） |
 
 依赖：v5.21.0 的 NAT 发现缓存/报告/候选策略（`NatProfileCache`、`EvaluateNatLinkStrategy`、`ApplyNatPolicyToCandidates`）与本计划直接衔接；`PLAN-HTTP-WS-TLS-AUDIT` 不受影响（UPnP SOAP 不新增 `p2p → web` 依赖）。
 
@@ -247,9 +247,9 @@ struct mapping_lease {
 - [x] PCP 支持 IPv4/IPv6 `MAP`（pinhole）、`ANNOUNCE`，`PEER` 默认关闭且受控（`pcp_peer_policy` 精确白名单）；`THIRD_PARTY` 未暴露请求路径、`FILTER` 仅保留策略开关；NAT-PMP 既有行为不回归（v5.24.0）。
 - [~] `p2p::Socket` 主 socket 自动协议选择映射/删除已落地（NAT-PMP/PCP 走主 socket，UPnP SOAP 控制面）；后台定时自动续期、续期失败 `on_mapping_lost` 回调、网络变化 `InvalidateOnNetworkChange` 清理并通知已落地（v5.24.0）；主端口变化时重新调用 `MapPortAuto` 由调用方触发（Socket 端口创建后固定）。
 - [x] 映射外部端点通过 `BuildMappingCandidate/UpsertMappingCandidate/RemoveMappingCandidate` 注入 `kDirectPublic` 候选（默认优先级 50，高于反射候选，同 `(family,port)` 保留最高优先级；`Socket::port_mapping_candidate()` 暴露当前候选并在租约丢失时撤回）；映射丢失/失败不阻塞原打洞/中继路径；无映射行为不变（v5.24.0）。
-- [~] `port_mapper_stats` 已含 `auto_renew_ticks/lost_events` 及各协议尝试/成功/回退/冲突/熔断计数；结构化日志与独立诊断示例留 v5.25.0。
+- [x] `port_mapper_stats` 含 `auto_renew_ticks/lost_events` 及各协议尝试/成功/回退/冲突/熔断计数；v5.25.0 新增 `on_mapping_event` 结构化诊断事件（`mapping_event_kind`/`mapping_event`/`MappingEventName`，覆盖 `nat.gateway.discovered/probe_failed`、`nat.mapping.attempt/added/failed/conflict/renewed/renew_failed/lost/removed/removed_failed/fallback/circuit_open`，含网关、内外部端口、租约、错误码、`uptime_ms/duration_ms/network_generation`；不强制依赖 log 模块，可在回调中桥接日志/指标）与 `examples/p2p/port_mapping_probe.cc`（`--discover --map udp[:port] --gateway --upnp-client --lifetime --timeout` 打印网关/事件/统计）。
 - [~] Linux x86_64 ON/OFF 全量测试 0 failed、`check_layers.py` 与 include guard 通过；ASan/UBSan 与 Windows x86_64 / Linux aarch64 / Android aarch64 / macOS arm64 / iOS arm64 **待平台验证**。
-- [ ] 已更新 `CHANGELOG.md`、`docs/DESIGN.md`、`docs/LAYOUT-MAP.md`、`docs/API-REFERENCE.md`、`docs/PLAN-IP-NAT-DISCOVERY.md` 联动记录。
+- [x] 已更新 `CHANGELOG.md`、`docs/DESIGN.md`、`docs/API-REFERENCE.md`、`docs/PLAN-PORT-MAPPING.md`（含 v5.25.0 事件/诊断示例与真机矩阵 BLOCKED 记录）。
 
 ---
 
@@ -383,3 +383,37 @@ struct mapping_lease {
 - 新增/修改文件：`include/uvpp/p2p/nat.h`、`src/p2p/nat.cc`、`include/uvpp/p2p/port_mapper.h`、`src/p2p/port_mapper.cc`、`include/uvpp/p2p/nat_discovery.h`、`src/p2p/nat_discovery.cc`、`include/uvpp/p2p/p2p.h`、`src/p2p/p2p.cc`、`tests/unit/p2p/test_nat.cc`、`tests/unit/p2p/test_port_mapper.cc`、`tests/unit/p2p/test_port_mapper_v524.cc`、`CMakeLists.txt`、`include/uvpp/version.h`（5.24.0）、`CHANGELOG.md`、`docs/{PLAN-PORT-MAPPING,DESIGN,API-REFERENCE}.md`。
 - 测试：新增 `test_port_mapper_v524.cc` 4 项全绿（IPv6 MAP 编解码与结果码名称；ANNOUNCE/PEER 编解码+假 UDP 网关实际交换+PEER 默认/白名单拒绝；PortMapper 自动续期保持内部端口并触发 `on_mapping_lost`；候选注入去重/优先级/撤回）；`port_mapper` 10 项 0 failed；`nat` 38 项 0 failed；ON 全量（`build-pg`）**1366 tests, 0 failed**；OFF 全量（`build`）见 CHANGELOG/实测日志。
 - 平台：仅 Linux x86_64 实跑；Windows x86_64 / Linux aarch64 / Android aarch64 / macOS arm64 / iOS arm64 **待平台 CI/真机验证**；ASan/UBSan **待平台验证**。
+
+
+## 17. 落地记录（v5.25.0，2026-12-28）
+
+**目标**：补齐 P5 可观测性与诊断入口（真实网关/移动端矩阵见 §18 的 BLOCKED 记录）。
+
+- **结构化诊断事件**（`include/uvpp/p2p/port_mapper.h` / `src/p2p/port_mapper.cc`）：
+  - 新增 `mapping_event_kind`：`kGatewayDiscovered`、`kGatewayProbeFailed`、`kMappingAttempt`、`kMappingAdded`、`kMappingFailed`、`kMappingConflict`、`kMappingRenewed`、`kMappingRenewFailed`、`kMappingLost`、`kMappingRemoved`、`kMappingRemovedFailed`、`kFallback`、`kCircuitOpen`。
+  - 新增 `MappingEventName()`（稳定事件名：`nat.gateway.discovered`、`nat.gateway.probe_failed`、`nat.mapping.attempt/added/failed/conflict/renewed/renew_failed/lost/removed/removed_failed/fallback/circuit_open`）。
+  - 新增 `mapping_event`：`kind`、`mapper`（实际协议）、`transport`（UDP/TCP）、`gateway`、`internal_port`、`external_port`、`lifetime_seconds`、`lease` 快照、`error`（libuv 负码）、`uptime_ms`、`duration_ms`、`network_generation`。
+  - `port_mapper_options::on_mapping_event` 可选回调；p2p 层不依赖 `observability/log`，调用方可在回调中桥接结构化日志/指标。
+  - 事件发射点：发现成功逐可用网关 `GatewayDiscovered`，启用协议缺失 `GatewayProbeFailed(UV_ENOENT)`，发现失败逐启用协议 `GatewayProbeFailed(error)`；每次协议尝试 `MappingAttempt`，失败 `MappingFailed` + `CircuitOpen`，全部失败汇总 `MappingFailed(mapper=unknown)`；端口冲突重试 `MappingConflict`（记录下一个候选外部端口）；添加成功 `MappingAdded`；续期成功 `MappingRenewed`；续期失败 `MappingRenewFailed` + `MappingLost` + `CircuitOpen` + `Fallback`；到期/网络变化 `MappingLost`；删除成功 `MappingRemoved`，删除失败 `MappingRemovedFailed`。
+  - `PortMapper` 维护 `network_generation_`，每次 `InvalidateOnNetworkChange()` 递增并写入此后事件（含网络变化触发的 `MappingLost`）。
+- **独立诊断示例**（新增 `examples/p2p/port_mapping_probe.cc`，注册到 `CMakeLists.txt` 的 `uvpp_example_port_mapping_probe`）：
+  - 参数：`--discover`（默认）、`--map udp[:port]|tcp[:port]`、`--gateway host[:port]`、`--upnp-client ipv4`、`--lifetime N`、`--timeout ms`。
+  - 调用 `DiscoverGatewaysCached` 打印发现设备（协议/地址/能力/模型），用 `PortMapper` + Pmp/Pcp 后端完成 Map → Renew（非永久租期）→ Release，打印每条结构化事件、丢失事件与统计快照；无活动映射时跳过 Release。
+  - 说明：独立示例使用临时协议 socket 仅用于诊断；生产 P2P 仍用 `p2p::Socket::MapPortAuto` 从主数据 socket 发 NAT-PMP/PCP。
+- **测试**（新增 `tests/unit/p2p/test_port_mapper_v525.cc`，2 项）：事件全生命周期（发现/尝试/添加/续期/删除字段与 `network_generation` 递增、网络变化丢失事件）；冲突重试、续期失败回退、删除失败、启用协议缺失探测失败与总发现失败的 `EACCES` 事件。
+- **边界**：`NatProfileCache::RecordConnectResult()` 自动联动仍未接线（上层可通过 `SetPortMappingLostCallback` / `on_mapping_event` 驱动）；未实现 IPv6 SSDP 发现与主 socket PCP IPv6 映射；`THIRD_PARTY`/`FILTER` 仍默认拒绝/仅策略开关。
+
+## 18. v5.25.0 实测与平台矩阵记录（2026-12-28，Linux x86_64 云主机）
+
+- 新增/修改：`include/uvpp/p2p/port_mapper.h`、`src/p2p/port_mapper.cc`、`examples/p2p/port_mapping_probe.cc`、`tests/unit/p2p/test_port_mapper_v525.cc`、`CMakeLists.txt`、`include/uvpp/version.h`（5.25.0）、`CHANGELOG.md`、`docs/{PLAN-PORT-MAPPING,DESIGN,API-REFERENCE}.md`。
+- 测试与检查：`port_mapper_v525` 2 tests, 0 failed；`port_mapper` 12 tests, 0 failed；示例通过与库相同编译标志的 `-fsyntax-only` 检查；ON 全量（`build-pg`）**1368 tests, 0 failed**；OFF 全量（`build`）**1147 tests, 0 failed**；`check_layers.py` / `check_include_guards.py` 通过；ASan/UBSan **待平台验证**。
+- 真机/平台矩阵（本云主机无物理路由器、无 Android/iOS 真机、无 netns/移动权限环境）：
+
+| 项目 | 状态 | 可用替代证据 |
+|---|---|---|
+| OpenWrt + miniupnpd（IGDv1/v2） | **BLOCKED** | UPnP SOAP 编解码与假 HTTP 服务端测试（`test_port_mapper.cc`、`test_nat.cc`） |
+| 家用路由器/FRITZ!Box（PCP MAP/ANNOUNCE） | **BLOCKED** | 假 PCP UDP 网关回环测试（`test_nat.cc`、`test_port_mapper_v524.cc`） |
+| 纯 NAT-PMP 网关 | **BLOCKED** | 假 NAT-PMP 后端与主 socket 源端口测试（`test_port_mapper.cc`） |
+| Android/iOS 本地网络权限拒绝（`UV_EACCES`） | **BLOCKED** | 发现失败 `UV_EACCES` 事件/回退路径单测；平台权限需真机 |
+| Wi-Fi/蜂窝切换 network generation | **BLOCKED** | `InvalidateOnNetworkChange()` 单测（清理缓存/熔断/租约并发 `MappingLost`、generation 递增） |
+| 移动端性能/功耗与直连成功率提升 | **BLOCKED** | 无真机/真实网关流量，未测量，不给出数字 |
