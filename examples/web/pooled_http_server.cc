@@ -17,6 +17,12 @@
 //  * **Say nothing on the hot path.** Each worker keeps its own counters; a
 //    process-wide atomic per request would put a locked instruction in the
 //    request path and slow down the thing being measured.
+//  * **Drain every worker, not just the pool.** `LoopPool::Stop()` tears the
+//    loops down under the connections that are still open, so this file asks
+//    each worker's `Server::Shutdown(grace)` first (stop accepting, half-close,
+//    wait for the last handler) and only stops that worker's loop once it
+//    returns. `--grace-ms` sets the deadline; whatever is still live then is
+//    forced closed and counted.
 //
 // `--workers 1` behaves exactly like `http_server.cc`. Numbers measured on a
 // 2-core box are useless for judging scaling (the client needs a core too) - use
@@ -33,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -56,8 +63,34 @@ void OnSignal(int) { g_stop.store(true, std::memory_order_relaxed); }
 constexpr std::string_view kBody =
     "uvpp pooled http: one loop, one listener and one route table per worker.\n";
 
+/// Per-worker server handles, published once at startup so the main thread can
+/// ask each worker to drain. Written under `mutex` and read only at bind time and
+/// at shutdown; the request path never looks at it.
+struct Registry {
+  std::mutex mutex;
+  std::vector<std::shared_ptr<uvpp::http::Server>> servers;
+  std::atomic<std::size_t> ready{0};
+};
+
+/// Stop accepting on this worker, give its live connections the grace period,
+/// then end its loop. Runs on the worker's own loop.
+Task<void> Drain(Loop* loop, std::shared_ptr<uvpp::http::Server> server,
+                 std::chrono::milliseconds grace, std::atomic<std::size_t>* drained) {
+  auto report = co_await server->Shutdown(grace);
+  if (report) {
+    std::printf("[drain] %zu live, %zu forced\n", report->sessions, report->forced);
+  } else {
+    std::printf("[drain] shutdown failed: %d\n", report.error());
+  }
+  std::fflush(stdout);
+  drained->fetch_add(1, std::memory_order_relaxed);
+  loop->Stop();
+  co_return;
+}
+
 /// One worker's server: bind on the shared endpoint, register the routes, serve.
-Task<void> Worker(Loop* loop, Endpoint endpoint, std::size_t index, std::atomic<int>* bind_status) {
+Task<void> Worker(Loop* loop, Endpoint endpoint, std::size_t index, Registry* registry,
+                  std::atomic<int>* bind_status) {
   uvpp::http::ServerOptions options;
   options.reuse_port = true;  // SO_REUSEPORT: the kernel picks the worker
   options.idle_timeout = 0ms;  // a bench-style server keeps idle keep-alives
@@ -77,6 +110,11 @@ Task<void> Worker(Loop* loop, Endpoint endpoint, std::size_t index, std::atomic<
     (void)co_await ctx.Respond(200, std::string_view("ok"));
     co_return;
   });
+  {
+    std::lock_guard<std::mutex> lock(registry->mutex);
+    registry->servers[index] = server;
+  }
+  registry->ready.fetch_add(1, std::memory_order_release);
   std::printf("[worker %zu] serving on %s\n", index,
               server->local_endpoint().ToString().c_str());
   std::fflush(stdout);
@@ -88,14 +126,17 @@ Task<void> Worker(Loop* loop, Endpoint endpoint, std::size_t index, std::atomic<
 int main(int argc, char** argv) {
   unsigned short port = 8080;
   std::size_t workers = 2;
+  std::chrono::milliseconds grace = 5'000ms;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
     if (arg == "--port" && i + 1 < argc) {
       port = static_cast<unsigned short>(std::atoi(argv[++i]));
     } else if (arg == "--workers" && i + 1 < argc) {
       workers = static_cast<std::size_t>(std::atoi(argv[++i]));
+    } else if (arg == "--grace-ms" && i + 1 < argc) {
+      grace = std::chrono::milliseconds(std::atoll(argv[++i]));
     } else if (arg == "--help") {
-      std::printf("usage: %s [--port N] [--workers N]\n", argv[0]);
+      std::printf("usage: %s [--port N] [--workers N] [--grace-ms N]\n", argv[0]);
       return 0;
     }
   }
@@ -116,15 +157,21 @@ int main(int argc, char** argv) {
   }
 
   const Endpoint endpoint = Endpoint::AnyIpv4(port);
+  Registry registry;
+  registry.servers.resize(pool->size());
   std::atomic<int> bind_status{0};
   for (std::size_t i = 0; i < pool->size(); ++i) {
     Loop* loop = pool->At(i);
-    uvpp::Spawn(loop, Worker(loop, endpoint, i, &bind_status));
+    uvpp::Spawn(loop, Worker(loop, endpoint, i, &registry, &bind_status));
   }
 
   // Every worker binds before the first accept can matter; fail loudly instead of
-  // serving with fewer cores than asked for.
-  std::this_thread::sleep_for(200ms);
+  // serving with fewer cores than asked for. Wait on the ready count rather than
+  // sleeping, so a slow container does not look like a bind failure.
+  for (int waited = 0; waited < 500 && registry.ready.load(std::memory_order_acquire) < pool->size();
+       ++waited) {
+    std::this_thread::sleep_for(10ms);
+  }
   if (bind_status.load() < 0) {
     std::printf("a worker could not bind %s (rc=%d) - reuse_port needs POSIX and "
                 "libuv 1.49+\n",
@@ -147,7 +194,33 @@ int main(int argc, char** argv) {
   while (!g_stop.load(std::memory_order_relaxed)) {
     std::this_thread::sleep_for(100ms);
   }
+
+  // Graceful: ask every worker to drain, wait for them, then tear down whatever
+  // did not finish (a stuck handler must not turn Ctrl-C into a hang).
+  std::vector<std::shared_ptr<uvpp::http::Server>> servers;
+  {
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    servers = registry.servers;
+  }
+  std::atomic<std::size_t> drained{0};
+  for (std::size_t i = 0; i < pool->size(); ++i) {
+    if (servers[i] == nullptr) {
+      pool->At(i)->Stop();
+      continue;
+    }
+    Loop* loop = pool->At(i);
+    auto server = servers[i];
+    pool->RunInLoop(i, [loop, server, grace, &drained]() {
+      (void)uvpp::Spawn(loop, Drain(loop, server, grace, &drained));
+    });
+  }
+  const auto deadline = std::chrono::steady_clock::now() + grace + 2s;
+  while (drained.load(std::memory_order_relaxed) < pool->size() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(20ms);
+  }
   pool->Stop();
   pool->Join();
+  std::printf("pooled http: stopped\n");
   return 0;
 }

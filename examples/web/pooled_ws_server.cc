@@ -12,13 +12,20 @@
 // only shows up as `--workers` grows. Numbers measured on a 2-core box are
 // useless for judging scaling (the client needs a core too) - use four or more.
 //
+// Ctrl-C / SIGTERM drains instead of dropping sockets: every worker stops
+// accepting, sends close 1001 (`going away`) on its live sessions, gives them
+// `--grace-ms` to answer, then drops what is left and leaves its loop.
+//
 // SPDX-License-Identifier: MIT
+
+#include <signal.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -38,7 +45,15 @@ using uvpp::ws::Opcode;
 
 /// One connection: upgrade, then echo until the peer goes away. Runs on the
 /// loop that accepted it, so it may touch that loop's state without locks.
-Task<void> Echo(std::shared_ptr<Stream> stream) {
+/// What one worker owns: its listener, and the sessions it may still have to
+/// close. Only the worker's own loop touches `sessions`, so there is no lock on
+/// the hot path; the main thread only reads `listener` through `Registry`.
+struct WorkerState {
+  std::shared_ptr<TcpListener> listener;
+  std::vector<std::weak_ptr<uvpp::ws::Connection>> sessions;
+};
+
+Task<void> Echo(std::shared_ptr<WorkerState> state, std::shared_ptr<Stream> stream) {
   auto http = uvpp::http::Connection::Create(std::move(stream));
   if (http == nullptr) co_return;
 
@@ -48,6 +63,7 @@ Task<void> Echo(std::shared_ptr<Stream> stream) {
   auto upgraded = co_await uvpp::ws::Accept(*http, *request, {});
   if (!upgraded) co_return;
   auto session = *upgraded;
+  state->sessions.push_back(session);  // worker loop only, see WorkerState
 
   for (;;) {
     // Borrowed read + fast write: the echo path costs no allocation and no
@@ -61,9 +77,38 @@ Task<void> Echo(std::shared_ptr<Stream> stream) {
   session->stream()->Close();
 }
 
+/// Stop accepting, say `going away` on every live session, give the peers the
+/// grace period to answer, then close whatever is still there. Runs on the
+/// worker's own loop, so walking `sessions` needs no lock.
+Task<void> Drain(Loop* loop, std::shared_ptr<WorkerState> state, std::chrono::milliseconds grace,
+                 std::atomic<std::size_t>* drained) {
+  if (state->listener != nullptr) state->listener->Close();  // Accept() returns UV_EOF
+  std::size_t live = 0;
+  for (auto& weak : state->sessions) {
+    auto session = weak.lock();
+    if (session == nullptr || session->closed()) continue;
+    ++live;
+    (void)co_await session->WriteClose(1001, "going away");
+  }
+  co_await uvpp::SleepFor(grace);
+  std::size_t forced = 0;
+  for (auto& weak : state->sessions) {
+    auto session = weak.lock();
+    if (session == nullptr) continue;
+    session->stream()->Close();
+    ++forced;
+  }
+  std::printf("[drain] %zu going away, %zu forced\n", live, forced);
+  std::fflush(stdout);
+  drained->fetch_add(1, std::memory_order_relaxed);
+  loop->Stop();
+  co_return;
+}
+
 /// One worker: bind its own listening socket on the shared endpoint, then accept
 /// for as long as it lives.
-Task<void> Worker(Loop* loop, Endpoint endpoint, std::atomic<int>* bind_status) {
+Task<void> Worker(Loop* loop, Endpoint endpoint, std::shared_ptr<WorkerState> state,
+                  std::atomic<std::size_t>* ready, std::atomic<int>* bind_status) {
   uvpp::ListenOptions options;
   options.reuse_port = true;  // UV_TCP_REUSEPORT: the kernel picks the worker
   auto listener = TcpListener::Listen(loop, endpoint, options);
@@ -73,30 +118,47 @@ Task<void> Worker(Loop* loop, Endpoint endpoint, std::atomic<int>* bind_status) 
     std::fflush(stdout);
     co_return;
   }
-  std::printf("[worker] accepting on %s\n", (*listener)->local_endpoint().ToString().c_str());
+  state->listener = *listener;
+  ready->fetch_add(1, std::memory_order_release);
+  std::printf("[worker] accepting on %s\n", state->listener->local_endpoint().ToString().c_str());
   std::fflush(stdout);
 
   for (;;) {
-    auto accepted = co_await (*listener)->Accept();
+    auto accepted = co_await state->listener->Accept();
     if (!accepted) break;
     std::shared_ptr<Stream> stream = *accepted;
-    uvpp::Spawn(loop, Echo(std::move(stream)));
+    (void)uvpp::Spawn(loop, Echo(state, std::move(stream)));
   }
 }
+
+/// Published once at startup so the main thread can reach every worker's state.
+/// Filled by `main` before the workers start, read by `main` at shutdown: no lock
+/// is needed because nothing changes after startup.
+struct Registry {
+  std::vector<std::shared_ptr<WorkerState>> workers;
+  std::atomic<std::size_t> ready{0};
+};
+
+std::atomic<bool> g_stop{false};
+
+void OnSignal(int) { g_stop.store(true, std::memory_order_relaxed); }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   unsigned short port = 25000;
   std::size_t workers = 2;
+  std::chrono::milliseconds grace = 1'000ms;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
     if (arg == "--port" && i + 1 < argc) {
       port = static_cast<unsigned short>(std::atoi(argv[++i]));
     } else if (arg == "--workers" && i + 1 < argc) {
       workers = static_cast<std::size_t>(std::atoi(argv[++i]));
+    } else if (arg == "--grace-ms" && i + 1 < argc) {
+      grace = std::chrono::milliseconds(std::atoll(argv[++i]));
     } else if (arg == "--help") {
-      std::printf("usage: %s [--port N] [--workers N]\n", argv[0]);
+      std::printf("usage: %s [--port N] [--workers N] [--grace-ms N]\n", argv[0]);
       return 0;
     }
   }
@@ -114,14 +176,22 @@ int main(int argc, char** argv) {
   }
 
   const Endpoint endpoint = Endpoint::AnyIpv4(port);
+  Registry registry;
+  registry.workers.resize(pool->size());
   std::atomic<int> bind_status{0};
-  for (std::size_t i = 0; i < workers; ++i) {
-    uvpp::Spawn(pool->At(i), Worker(pool->At(i), endpoint, &bind_status));
+  for (std::size_t i = 0; i < pool->size(); ++i) {
+    auto state = std::make_shared<WorkerState>();
+    registry.workers[i] = state;
+    (void)uvpp::Spawn(pool->At(i),
+                      Worker(pool->At(i), endpoint, std::move(state), &registry.ready, &bind_status));
   }
 
-  // Every worker binds before the first accept can matter; give them a moment
-  // and fail loudly if any of them lost the race for the port.
-  std::this_thread::sleep_for(200ms);
+  // Every worker binds before the first accept can matter; wait on the ready
+  // count and fail loudly if any of them lost the race for the port.
+  for (int waited = 0; waited < 500 && registry.ready.load(std::memory_order_acquire) < pool->size();
+       ++waited) {
+    std::this_thread::sleep_for(10ms);
+  }
   if (bind_status.load() < 0) {
     std::printf("a worker could not bind %s (rc=%d) - reuse_port needs POSIX "
                 "and libuv 1.49+\n",
@@ -132,7 +202,34 @@ int main(int argc, char** argv) {
               static_cast<unsigned long>(workers), endpoint.ToString().c_str());
   std::fflush(stdout);
 
-  for (;;) {
-    std::this_thread::sleep_for(1s);
+  struct sigaction sa {};
+  sa.sa_handler = &OnSignal;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGINT, &sa, nullptr);
+  sigaction(SIGTERM, &sa, nullptr);
+  while (!g_stop.load(std::memory_order_relaxed)) {
+    std::this_thread::sleep_for(100ms);
   }
+
+  // Graceful: one drain per worker, then tear down whatever did not finish.
+  std::atomic<std::size_t> drained{0};
+  for (std::size_t i = 0; i < pool->size(); ++i) {
+    Loop* loop = pool->At(i);
+    auto state = registry.workers[i];
+    const bool posted = pool->RunInLoop(i, [loop, state, grace, &drained]() {
+      (void)uvpp::Spawn(loop, Drain(loop, state, grace, &drained));
+    });
+    if (!posted) {
+      loop->Stop();
+    }
+  }
+  const auto deadline = std::chrono::steady_clock::now() + grace + 2s;
+  while (drained.load(std::memory_order_relaxed) < pool->size() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(20ms);
+  }
+  pool->Stop();
+  pool->Join();
+  std::printf("pooled ws: stopped\n");
+  return 0;
 }

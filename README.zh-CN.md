@@ -75,7 +75,7 @@ HTTP 那半现在能判定了：`pairbench.sh` 原先只认 WS 客户端，所�
   **zlib-ng 是 8.97 µs，发行版 zlib 1.2.11 是 14.7 µs**，而 uWebSockets 链的是后者。uvpp
   不带 `UVPP_ZLIB_PREFIX` 构建就会回到那个慢数字，所以这不是纯算法对比。
 
-两个 worker 在这台 2 vCPU 机器上的表现（`examples/web/pooled_ws_server.cc`，`LoopPool` + `SO_REUSEPORT`，WS 回声 4 KiB，32 连接 × 32 深 pipeline）：1 个 worker 446k QPS，2 个 worker 509k QPS（+14%），每消息 CPU 持平在 1.80 对 1.98 µs，两个 worker 的 CPU 分配为 53/47。uWebSockets 对应从 419k 升到 469k。斜率小是因为客户端共用这同一对核：每消息 1.98（服务端）+ 1.13（客户端）µs，两个核的上限就在 645k QPS 附近，509k 是它的 79%。要真正判定扩展性仍需 4 核以上的机器（`docs/BENCH-E2E.md`）。
+两个 worker 在这台 2 vCPU 机器上的表现（`examples/web/pooled_ws_server.cc`，`LoopPool` + `SO_REUSEPORT`，WS 回声 4 KiB，32 连接 × 32 深 pipeline）：1 个 worker 446k QPS，2 个 worker 509k QPS（+14%），每消息 CPU 持平在 1.80 对 1.98 µs，两个 worker 的 CPU 分配为 53/47。uWebSockets 对应从 419k 升到 469k。斜率小是因为客户端共用这同一对核：每消息 1.98（服务端）+ 1.13（客户端）µs，两个核的上限就在 645k QPS 附近，509k 是它的 79%。要真正判定扩展性仍需 4 核以上的机器（`docs/BENCH-E2E.md`）。两个池化示例现在都在 `SIGTERM` 上优雅排空——停 accept、发 close `1001` 或半关、等满 `--grace-ms`、再停该 worker——`scripts/scale-matrix.sh` 则对同一端口跑 1×1 / 1×N / N×1 / N×N 四种形态（`docs/SCALING.md`）。
 
 ## 与其他库的区别
 
@@ -151,6 +151,7 @@ auto caps = uvpp::clock::Capabilities();   // backend names + continuous_degrade
 | [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md) | 完整 API 参考：错误模型、类型后缀与选型、能力表、各模块细节与示例 |
 | [`docs/BENCH-IO-PATH.md`](docs/BENCH-IO-PATH.md) | 性能实测：方法、逐轮数据、系统调用成本、上限与剩余空间 |
 | [`docs/BENCH-E2E.md`](docs/BENCH-E2E.md) | 八场景端到端矩阵：工作量、`scripts/bench-regression.sh`、只给比值的基线表，以及三条会让一次测量作废的陷阱 |
+| [`docs/SCALING.md`](docs/SCALING.md) | 一个端口铺到多核与多进程：三种支持的形态、哪些是"每 worker"而非"每服务"、优雅排空、Windows 的限制，以及还缺什么 |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | 设计契约与取舍 |
 | [`docs/GO-COOKBOOK.md`](docs/GO-COOKBOOK.md) | Go 风格协程层的用法 |
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | 部署与运维 |

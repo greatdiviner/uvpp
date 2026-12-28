@@ -1,3 +1,24 @@
+## 5.54.0 — 2026-12-28
+
+### feat(examples)：池化示例优雅排空 + `docs/SCALING.md` + 四形态矩阵脚本
+
+回答"http(s)/ws(s) 的三种水平扩展形态支持吗、还有优化空间吗"，顺便把能立刻修的修了：
+
+- **两个池化示例都能优雅停机了**。`pooled_http_server.cc` 在 `SIGINT`/`SIGTERM` 上给每个 worker
+  投递 `Server::Shutdown(grace)`、等它返回后再 `loop->Stop()`（`--grace-ms`，默认 5 秒），实测
+  16 条 keep-alive 连接 62 ms 退 0、一条不吭声的连接 443 ms（grace 400 + 43）退 0 并报
+  `1 live, 1 forced`。`pooled_ws_server.cc` 原来只有 `sleep(1s)` 死循环、只能被 kill，现在停
+  accept、给每个活会话发 close `1001`（`going away`）、等满 grace、再关剩下的，实测 16 个会话
+  `7 + 9 going away, 0 forced`，331 ms 退 0。
+- **`scripts/scale-matrix.sh`**：同一端口依次起 1×1 / 1×N / N×1 / N×N（N=2），四格各 32,000 请求
+  全部 `errors=0`——多进程形态确认可用（`SO_REUSEPORT` 跨进程由内核哈希），但 2 核机上 QPS 列
+  不可读，脚本自己会说明。
+- **`docs/SCALING.md`**：形态表、"哪些是每 worker 而非每服务"（`max_connections` 是每 worker 语义、
+  指标用 `LoopPool::TotalMetrics()`、`ServerOptions::tls` 该传同一个上下文以让票据与缓存跨 worker
+  生效）、Windows 无 `SO_REUSEPORT` 的两条替代路，以及按值得做排序的五个缺口（服务级连接预算、
+  Windows 主从、`SO_ATTACH_REUSEPORT_EBPF` 治偏斜、跨进程汇总、热重载），并说明为什么不打算做
+  工作窃取。
+
 ## 5.53.0 — 2026-12-28
 
 ### 新增

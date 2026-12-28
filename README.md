@@ -83,7 +83,7 @@ recording rather than hiding:
   latter. Building uvpp without `UVPP_ZLIB_PREFIX` gives back the slower number,
   so the comparison is not all algorithm.
 
-Two workers on this 2-vCPU box (`examples/web/pooled_ws_server.cc`, `LoopPool` + `SO_REUSEPORT`, WS echo 4 KiB, 32 connections x 32-deep pipeline): 1 worker 446k QPS, 2 workers 509k QPS (+14%), CPU per message flat at 1.80 vs 1.98 µs, worker CPU split 53/47. uWebSockets' equivalent went 419k -> 469k. The slope is small because the client shares the same two cores: at 1.98 (server) + 1.13 (client) µs per message two cores cap out near 645k QPS, and 509k is 79% of that. A 4-core box is still what a scaling verdict needs (`docs/BENCH-E2E.md`).
+Two workers on this 2-vCPU box (`examples/web/pooled_ws_server.cc`, `LoopPool` + `SO_REUSEPORT`, WS echo 4 KiB, 32 connections x 32-deep pipeline): 1 worker 446k QPS, 2 workers 509k QPS (+14%), CPU per message flat at 1.80 vs 1.98 µs, worker CPU split 53/47. uWebSockets' equivalent went 419k -> 469k. The slope is small because the client shares the same two cores: at 1.98 (server) + 1.13 (client) µs per message two cores cap out near 645k QPS, and 509k is 79% of that. A 4-core box is still what a scaling verdict needs (`docs/BENCH-E2E.md`). Both pooled examples now drain on `SIGTERM` - stop accepting, send close `1001` or half-close, wait out `--grace-ms`, then stop the worker - and `scripts/scale-matrix.sh` runs the 1x1 / 1xN / Nx1 / NxN shapes against one port (`docs/SCALING.md`).
 
 ## How it differs from other libraries
 
@@ -160,6 +160,7 @@ Clock reads return `Result<Nanos>` with a negative libuv error code on failure (
 | [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md) | Full API reference: error model, type suffixes and selection, capability table, per-module details and examples |
 | [`docs/BENCH-IO-PATH.md`](docs/BENCH-IO-PATH.md) | Benchmarks: method, per-round numbers, syscall cost, ceiling and remaining headroom |
 | [`docs/BENCH-E2E.md`](docs/BENCH-E2E.md) | The eight-scenario end-to-end matrix: workloads, `scripts/bench-regression.sh`, ratio-only baseline, and the three traps that invalidate a run |
+| [`docs/SCALING.md`](docs/SCALING.md) | One port across cores and processes: the three supported shapes, what is per worker rather than per service, graceful drain, Windows limits, and the gaps left |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | Design contracts and trade-offs |
 | [`docs/GO-COOKBOOK.md`](docs/GO-COOKBOOK.md) | Using the Go-style coroutine layer |
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Deployment and operation |
