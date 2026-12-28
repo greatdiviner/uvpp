@@ -87,7 +87,7 @@ HTTP 那半**当天无法判定**——`pairbench.sh` 在四个 HTTP 格上都�
 
 - **长连接网关 / 前端**：HTTP/1.1、WebSocket 与自己的二进制协议跑在一个 loop 上，配 `Session`/`GracefulStop` 收尾。
 - **P2P 与 NAT 穿透**：ICE（RFC 8445）、STUN 行为探测（RFC 5780）、TURN 客户端、NAT-PMP / PCP、IPv4 **与** IPv6 SSDP 发现（`ff02::c` 上的防火墙 ST、IGDv2 `AddPinhole` / 续期 / 释放）——不用拼 libjuice + coturn。
-- **不止一个核**：`LoopPool` + `UV_TCP_REUSEPORT` 让每个 worker 在同一端口上各有一个监听器；`examples/web/pooled_ws_server.cc` 就是压测用的回声服务加这两行（`--workers N`）。
+- **不止一个核**：`LoopPool` + `UV_TCP_REUSEPORT` 让每个 worker 在同一端口上各有一个监听器；`examples/web/pooled_ws_server.cc` 就是压测用的回声服务加这两行（`--workers N`）。`examples/web/pooled_http_server.cc` 是 HTTP 版，`uvpp_bench_io_path --mode server|ws-echo --workers N` 把同样的形状带到压测里：这台 2 vCPU 机器上两个 HTTP worker 的每请求 CPU 是 nginx 的 0.62 倍（7.49 对 12.09 µs），QPS 是它的 127%。
 - **自有协议的服务端**：`tlv` 标签编解码、`Codec` 分帧、过滤器链、KCP 可靠 UDP——都在与 TCP 相同的 `Stream` 抽象之后。
 - **跨平台一致**：Windows x86_64、Linux x86_64/aarch64、Android arm64-v8a、macOS arm64、iOS arm64——一套 CMake。
 - **Go 风格的 C++**：`Task` / `Channel` / `Select` / `Context` / `ErrGroup` / `WaitGroup`，协程帧随作用域销毁。

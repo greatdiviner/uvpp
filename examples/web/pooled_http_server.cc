@@ -1,0 +1,153 @@
+// HTTP scaled across cores: one loop per worker, one `http::Server` per worker,
+// one port. `reuse_port` makes the kernel spread the connections; no handle ever
+// crosses a loop boundary, so nothing needs a lock and nothing migrates.
+//
+// This is the HTTP twin of `pooled_ws_server.cc`, and the shape to copy when one
+// `uv_loop_t` runs out of core:
+//
+//     LoopPool{workers = N}
+//       -> per worker: http::Server::Listen(endpoint, {.reuse_port = true})
+//       -> per worker: its own connections, its own counters
+//
+// Two things to get right, both of which this file does the boring way:
+//
+//  * **Bind every worker before serving.** A sibling that loses the race for the
+//    port is not a startup error to swallow: with `SO_REUSEPORT` the bind has to
+//    happen on every worker, and a worker that failed to bind serves nothing.
+//  * **Say nothing on the hot path.** Each worker keeps its own counters; a
+//    process-wide atomic per request would put a locked instruction in the
+//    request path and slow down the thing being measured.
+//
+// `--workers 1` behaves exactly like `http_server.cc`. Numbers measured on a
+// 2-core box are useless for judging scaling (the client needs a core too) - use
+// four or more.
+//
+//     pooled_http_server --port 8080 --workers 4
+//
+// SPDX-License-Identifier: MIT
+
+#include <signal.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include <uvpp/uvpp.h>
+
+using namespace std::chrono_literals;
+
+namespace {
+
+using uvpp::Endpoint;
+using uvpp::Loop;
+using uvpp::LoopPool;
+using uvpp::Task;
+
+std::atomic<bool> g_stop{false};
+
+void OnSignal(int) { g_stop.store(true, std::memory_order_relaxed); }
+
+constexpr std::string_view kBody =
+    "uvpp pooled http: one loop, one listener and one route table per worker.\n";
+
+/// One worker's server: bind on the shared endpoint, register the routes, serve.
+Task<void> Worker(Loop* loop, Endpoint endpoint, std::size_t index, std::atomic<int>* bind_status) {
+  uvpp::http::ServerOptions options;
+  options.reuse_port = true;  // SO_REUSEPORT: the kernel picks the worker
+  options.idle_timeout = 0ms;  // a bench-style server keeps idle keep-alives
+  auto listened = uvpp::http::Server::Listen(loop, endpoint, options);
+  if (!listened) {
+    bind_status->store(listened.error());
+    std::printf("[worker %zu] bind failed: %d\n", index, listened.error());
+    std::fflush(stdout);
+    co_return;
+  }
+  auto server = *listened;
+  server->OnGet("/", [](uvpp::http::RequestContext& ctx) -> Task<void> {
+    (void)co_await ctx.Respond(200, kBody);
+    co_return;
+  });
+  server->OnGet("/health", [](uvpp::http::RequestContext& ctx) -> Task<void> {
+    (void)co_await ctx.Respond(200, std::string_view("ok"));
+    co_return;
+  });
+  std::printf("[worker %zu] serving on %s\n", index,
+              server->local_endpoint().ToString().c_str());
+  std::fflush(stdout);
+  co_await server->Serve();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  unsigned short port = 8080;
+  std::size_t workers = 2;
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg = argv[i];
+    if (arg == "--port" && i + 1 < argc) {
+      port = static_cast<unsigned short>(std::atoi(argv[++i]));
+    } else if (arg == "--workers" && i + 1 < argc) {
+      workers = static_cast<std::size_t>(std::atoi(argv[++i]));
+    } else if (arg == "--help") {
+      std::printf("usage: %s [--port N] [--workers N]\n", argv[0]);
+      return 0;
+    }
+  }
+  if (workers == 0) workers = 1;
+
+  int rc = 0;
+  LoopPool::Options pool_options;
+  pool_options.workers = workers;
+  pool_options.name_prefix = "uvpp-http";
+  auto pool = LoopPool::Create(pool_options, &rc);
+  if (pool == nullptr) {
+    std::printf("LoopPool::Create failed: %d\n", rc);
+    return 1;
+  }
+  if ((rc = pool->Start()) != 0) {
+    std::printf("LoopPool::Start failed: %d\n", rc);
+    return 1;
+  }
+
+  const Endpoint endpoint = Endpoint::AnyIpv4(port);
+  std::atomic<int> bind_status{0};
+  for (std::size_t i = 0; i < pool->size(); ++i) {
+    Loop* loop = pool->At(i);
+    uvpp::Spawn(loop, Worker(loop, endpoint, i, &bind_status));
+  }
+
+  // Every worker binds before the first accept can matter; fail loudly instead of
+  // serving with fewer cores than asked for.
+  std::this_thread::sleep_for(200ms);
+  if (bind_status.load() < 0) {
+    std::printf("a worker could not bind %s (rc=%d) - reuse_port needs POSIX and "
+                "libuv 1.49+\n",
+                endpoint.ToString().c_str(), bind_status.load());
+    pool->Stop();
+    pool->Join();
+    return 1;
+  }
+
+  std::printf("pooled http: %zu workers on port %u\n", pool->size(), port);
+  std::fflush(stdout);
+
+  // Wait for Ctrl-C, then stop every loop and join. A signal handler may only
+  // set a flag, so the wait is a poll loop on the main thread.
+  struct sigaction sa {};
+  sa.sa_handler = &OnSignal;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGINT, &sa, nullptr);
+  sigaction(SIGTERM, &sa, nullptr);
+  while (!g_stop.load(std::memory_order_relaxed)) {
+    std::this_thread::sleep_for(100ms);
+  }
+  pool->Stop();
+  pool->Join();
+  return 0;
+}

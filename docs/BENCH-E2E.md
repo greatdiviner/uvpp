@@ -217,6 +217,32 @@ scaling verdict needs; the acceptance test is QPS ~= N x single-worker with CPU
 per request unchanged and the two workers' accept counts within a few percent
 of 50/50.
 
+### HTTP on the same shape (2026-12-28)
+
+The HTTP server takes the same flag - `uvpp_bench_io_path --mode server --workers N`
+- and `examples/web/pooled_http_server.cc` is the user-facing twin of the WS
+example. nginx is configured with `worker_processes N` and `listen ... reuseport`,
+which is its version of the same idea. 16 connections, 1 KiB body, nothing pinned,
+alternating pairs inside one window, medians of three rounds of 96k requests:
+
+| Workers | uvpp QPS | uvpp CPU/req | nginx QPS | nginx CPU/req | uvpp vs nginx |
+|---|---|---|---|---|---|
+| 1 | 60.8k | 6.91 µs | 47.1k | 10.03 µs | 129% QPS, 0.69x CPU |
+| 2 | 62.6k | 7.49 µs | 49.3k | 12.09 µs | 127% QPS, 0.62x CPU |
+
+Two things the table does say: the per-request CPU advantage does not depend on
+the worker count (0.69x -> 0.62x, and under two workers uvpp computes a request
+in 7.5 µs against nginx's 12.1), and the second worker costs uvpp 8% more CPU per
+request against nginx's 21%. What it does not say is anything about scaling
+slope: with the client on one of the two cores, a second worker mostly takes
+time from the client (nginx's 2-worker QPS gain here is 5%, well inside the
++-15% window-to-window noise of this host). Same verdict as the WS table: a
+4-core box or better is needed before the slope is worth quoting.
+
+Both tables are the same acceptance test - QPS ~= N x single-worker, CPU per
+request unchanged, worker accept counts within a few percent of 50/50 - and both
+stop one machine short of being able to run it.
+
 ## Repeating the WS comparison from scratch
 
 ```sh

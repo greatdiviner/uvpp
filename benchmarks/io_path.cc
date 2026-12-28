@@ -47,6 +47,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -170,6 +171,7 @@ struct Options {
   std::size_t min_sendfile = 20 * 1024;  // --min-sendfile: RespondFile crossover
   int assert_alloc_per_request = -1;
   long tasks = 200000;  // --mode task-cost
+  int workers = 1;       // --workers: loops (and listeners) sharing one port
   bool latency = true;  // --no-latency: do not read the clock per request
   // --pipeline N: send N requests before reading any of them. Round-trip tests
   // measure the latency-bound shape; a real server is usually asked for N at a
@@ -367,7 +369,10 @@ Options ParseOptions(int argc, char** argv) {
       }
       return argv[++i];
     };
-    if (arg == "--mode") {
+    if (arg == "--workers") {
+      options.workers = static_cast<int>(std::strtol(next().data(), nullptr, 10));
+      if (options.workers < 1) options.workers = 1;
+    } else if (arg == "--mode") {
       options.mode = std::string(next());
     } else if (arg == "--port") {
       options.port = std::atoi(std::string(next()).c_str());
@@ -465,12 +470,14 @@ bool AttachTls(uvpp::http::ServerOptions* options) {
 }
 
 std::shared_ptr<uvpp::http::Server> StartServer(Loop* loop, int port,
-                                               std::chrono::milliseconds idle_timeout) {
+                                               std::chrono::milliseconds idle_timeout,
+                                               bool reuse_port = false) {
   // `http::Server::Listen` reaches `TcpListener::Listen`, which asks the loop for
   // `Loop::Current()` - so this only works from inside the loop thread, which is
   // exactly where a coroutine body runs.
   uvpp::http::ServerOptions server_options;
   server_options.idle_timeout = idle_timeout;
+  server_options.reuse_port = reuse_port;
   if (g_gzip) {
     server_options.compression.enabled = true;
     server_options.compression.min_bytes = 1;  // measure the codec, not the gate
@@ -553,15 +560,20 @@ Task<void> ServerFileMain(Loop* loop, int port, std::string path, std::size_t mi
 /// single-loop server the wall clock is the client's queue, and only CPU tells
 /// you whether the server itself is the ceiling.
 std::atomic<std::uint64_t> g_ws_messages{0};
+/// Set by SIGINT/SIGTERM; the pooled entry point waits on it instead of joining
+/// the workers (a signal cannot break a blocking Join()).
+std::atomic<bool> g_pool_stop{false};
 /// Optional self-stop: `WS_ECHO_MSGS=N` makes the echo server stop after N
 /// messages and print CPU per message. Wall-clock throughput on a shared box is
 /// dominated by whatever else runs on it; CPU per message is not.
 std::uint64_t g_ws_target = 0;
 std::uint64_t g_ws_t0_ns = 0;
 
-std::shared_ptr<uvpp::http::Server> StartWsServer(Loop* loop, int port) {
+std::shared_ptr<uvpp::http::Server> StartWsServer(Loop* loop, int port,
+                                                 bool reuse_port = false) {
   uvpp::http::ServerOptions server_options;
   server_options.idle_timeout = std::chrono::milliseconds(0);
+  server_options.reuse_port = reuse_port;
   // WS_NO_UTF8 ablates the text-frame validation so its share of the per-message
   // cost can be measured instead of guessed.
   if (std::getenv("WS_NO_UTF8") != nullptr) {
@@ -646,12 +658,12 @@ std::shared_ptr<uvpp::http::Server> StartWsServer(Loop* loop, int port) {
   return server;
 }
 
-Task<void> WsServerMain(Loop* loop, int port) {
+Task<void> WsServerMain(Loop* loop, int port, bool reuse_port = false) {
   if (const char* target = std::getenv("WS_ECHO_MSGS"); target != nullptr && target[0] != '\0') {
     g_ws_target = std::strtoull(target, nullptr, 10);
     g_ws_t0_ns = uv_hrtime();
   }
-  auto server = StartWsServer(loop, port);
+  auto server = StartWsServer(loop, port, reuse_port);
   if (server == nullptr) {
     loop->Stop();
     co_return;
@@ -662,8 +674,9 @@ Task<void> WsServerMain(Loop* loop, int port) {
   co_await server->Serve();
 }
 
-Task<void> ServerMain(Loop* loop, int port) {
-  auto server = StartServer(loop, port, std::chrono::milliseconds(g_idle_timeout_ms));
+Task<void> ServerMain(Loop* loop, int port, bool reuse_port = false) {
+  auto server =
+      StartServer(loop, port, std::chrono::milliseconds(g_idle_timeout_ms), reuse_port);
   if (server == nullptr) {
     loop->Stop();
     co_return;
@@ -674,6 +687,58 @@ Task<void> ServerMain(Loop* loop, int port) {
   co_await server->Serve();
 }
 
+
+// --- multi-worker: N loops, N listeners, one port (SO_REUSEPORT) ------------
+//
+// One `uv_loop_t` is single threaded, so the only way past one core is one loop
+// per core. With `SO_REUSEPORT` each worker binds its own socket to the same
+// endpoint and the kernel spreads the connections; no handle ever crosses a loop
+// boundary, so nothing needs a lock and nothing migrates. This is the shape
+// nginx (`worker_processes N` + `reuseport`) and uWebSockets (one process per
+// core) both use, and it is what the multi-worker numbers in `docs/BENCH-E2E.md`
+// are measured with.
+//
+//     uvpp_bench_io_path --mode server --port 18080 --workers 2
+//     uvpp_bench_io_path --mode ws-echo --port 18080 --workers 2
+int RunPooled(int workers, const std::string& mode, int port) {
+  uvpp::LoopPool::Options pool_options;
+  pool_options.workers = static_cast<std::size_t>(workers);
+  pool_options.name_prefix = "uvpp-bench";
+  int rc = 0;
+  auto pool = uvpp::LoopPool::Create(pool_options, &rc);
+  if (pool == nullptr) {
+    std::fprintf(stderr, "pool create: %s\n", uvpp::StrError(rc).c_str());
+    return 1;
+  }
+  if ((rc = pool->Start()) != 0) {
+    std::fprintf(stderr, "pool start: %s\n", uvpp::StrError(rc).c_str());
+    return 1;
+  }
+  for (std::size_t i = 0; i < pool->size(); ++i) {
+    Loop* worker = pool->At(i);
+    const bool ok = pool->RunInLoopSync(i, [worker, mode, port]() {
+      if (mode == "ws-echo") {
+        UVPP_GO(worker, WsServerMain(worker, port, true));
+      } else {
+        UVPP_GO(worker, ServerMain(worker, port, true));
+      }
+    });
+    if (!ok) {
+      std::fprintf(stderr, "worker %zu: could not start\n", i);
+      pool->Stop();
+      pool->Join();
+      return 1;
+    }
+  }
+  // Sleep rather than Join(): a signal must be able to break the wait, and Join()
+  // on the main thread would block until every worker leaves Run() anyway.
+  while (!g_pool_stop.load(std::memory_order_relaxed)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  pool->Stop();
+  pool->Join();
+  return 0;
+}
 
 // --- echo: the transport alone, no HTTP parsing in the way -------------------
 //
@@ -1276,6 +1341,18 @@ int main(int argc, char** argv) {
     std::printf("  server allocs=%llu\n", static_cast<unsigned long long>(g_allocs.load()));
 #endif
     return 0;
+  }
+
+  if ((options.mode == "ws-echo" || options.mode == "server") && options.workers > 1) {
+    // Multi-worker servers do not use the single `loop` above: each worker owns
+    // one loop and one listener.
+    auto on_signal = [](int) { g_pool_stop.store(true, std::memory_order_relaxed); };
+    struct sigaction sa_pool {};
+    sa_pool.sa_handler = on_signal;
+    sigemptyset(&sa_pool.sa_mask);
+    sigaction(SIGINT, &sa_pool, nullptr);
+    sigaction(SIGTERM, &sa_pool, nullptr);
+    return RunPooled(options.workers, options.mode, options.port);
   }
 
   if (options.mode == "ws-echo") {

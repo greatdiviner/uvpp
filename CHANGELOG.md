@@ -1,3 +1,22 @@
+## 5.44.0 — 2026-12-28
+
+### feat(bench,web)：HTTP 侧也能多 worker 了——`--workers N` + `pooled_http_server`
+
+WS 侧早就有一条 `LoopPool` + `SO_REUSEPORT` 的池化路径（`pooled_ws_server.cc`、多 worker 数据
+在 `docs/BENCH-E2E.md`），HTTP 侧没有：压测服务只有单 loop，nginx 的多 worker 因此无从对照。
+
+- `benchmarks/io_path.cc` 新增 `--workers N`（默认 1）。`--mode server` 与 `--mode ws-echo` 在
+  `N > 1` 时不再走单 loop，而是每个 worker 一个 loop、一个监听器绑在同一端点上，全部 worker
+  bind 成功后才开始 serve；`StartServer` / `StartWsServer` 因此多了一个 `reuse_port` 参数。
+- 新增 `examples/web/pooled_http_server.cc`：`pooled_ws_server.cc` 的 HTTP 孪生，一个 worker
+  一个 `http::Server`、一个路由表、一份计数，`--workers N` 与 `--port` 参数同形状。
+- 实测（2 vCPU，16 连接，1 KiB body，不绑核，同窗口交替，3 轮 × 96k 请求的中位）：HTTP 1 worker
+  uvpp 60.8k QPS / 每请求 6.91 µs 对 nginx 47.1k / 10.03 µs（129% QPS，0.69x CPU）；2 worker
+  uvpp 62.6k / 7.49 µs 对 nginx 49.3k / 12.09 µs（127% QPS，0.62x CPU）。第二个 worker 让 uvpp
+  每请求 CPU 涨 8%、nginx 涨 21%；斜率仍不可在本机判定（客户端占掉两个核中的一个）。
+- `docs/BENCH-E2E.md` 增补「HTTP on the same shape」小节与验收口径；README 双语在「不止一个核」
+  一条里同步示例与 2 worker 数字。
+
 ## 5.43.0 — 2026-12-28
 
 ### perf(bench)：WS 压测客户端批量化——先修尺子，再重测四格与多 worker
