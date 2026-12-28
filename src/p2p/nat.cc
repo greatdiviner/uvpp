@@ -1357,6 +1357,11 @@ Task<Result<Mapping>> Pcp::Map(const MappingRequest& request, CancelToken token)
   if (request.internal_port == 0) {
     co_return Error(UV_EINVAL);
   }
+  if (!request.filters.empty()) {
+    // The filters field is a wire carrier; sending it is still gated by the same
+    // allow_filter policy as MapFiltered (a request with filters is never "plain").
+    co_return co_await MapFiltered(request, request.filters, token);
+  }
   co_return co_await PcpMap(impl_->session, request, {}, token);
 }
 
@@ -1602,7 +1607,17 @@ std::string PcpEncodeMap(const MappingRequest& request, std::string_view nonce,
       (client.family() != AF_INET && client.family() != AF_INET6)) {
     return {};
   }
-  return PcpEncodeMapWire(request, nonce, client, {});
+  if (!request.filters.empty()) {
+    if (request.lifetime_seconds == 0) {
+      return {};  // a delete MAP must not carry FILTER (RFC 6887 §13.3)
+    }
+    for (const PcpFilter& filter : request.filters) {
+      if (!PcpFilterValidWire(filter)) {
+        return {};
+      }
+    }
+  }
+  return PcpEncodeMapWire(request, nonce, client, request.filters);
 }
 
 bool PcpFilterValid(const PcpFilter& filter) noexcept { return PcpFilterValidWire(filter); }

@@ -22,6 +22,19 @@
 namespace uvpp::nat {
 
 /// 上层给 PortMapper 的映射请求（PLAN-PORT-MAPPING §4）。
+/// PCP FILTER 的文本形态（`port_mapper_request::pcp_filters` 的元素）。
+/// 只对 PCP 有效：远端对端前缀 + 端口白名单，语义与 `PcpFilter` 一一对应
+/// （RFC 6887 §13.3）。`remote_host` 为空且 `prefix_length == 0` 表示"清空已有过滤器"。
+struct port_mapping_filter {
+  /// 远端公网地址文本（IPv4 `203.0.113.7` 或 IPv6 `2001:db8::1`）。`prefix_length == 0`
+  /// 时忽略（留空即可）。
+  std::string remote_host;
+  /// 线上前缀长度：IPv6 0..128；IPv4 要写 `96 + 前缀位数`（96..128）。`0` = 清空。
+  std::uint8_t prefix_length = 128;
+  /// 远端源端口；0 = 任意端口。
+  std::uint16_t remote_port = 0;
+};
+
 struct port_mapping_request {
   mapping_protocol preferred = mapping_protocol::kUnknown;  ///< kUnknown = 自动
   Protocol protocol = Protocol::kUdp;
@@ -45,6 +58,14 @@ struct port_mapping_request {
   std::uint16_t remote_port = 0;  ///< 0 = 通配
   /// 内网客户端 IPv6（必填）；空时取 `port_mapper_options::upnp_ipv6_internal_client`。
   std::string internal_client;
+
+  // --- PCP FILTER（RFC 6887 §13.3，v5.45.0） ---------------------------------
+  //
+  // 只放行来自这些远端前缀/端口的入站包。它只能由 PCP 表达：请求带了 `pcp_filters`
+  // 后，协议顺序里只剩 PCP（不会悄悄回退到 NAT-PMP/UPnP 把过滤丢掉）；PCP 不可用
+  // 或 `allow_pcp_filter` 没开就 `UV_ENOTSUP`/`UV_EACCES`，一个包都不发。
+  // 续期沿用同一组过滤；`Release()` 的删除 MAP 不带 FILTER（RFC 禁止）。
+  std::vector<port_mapping_filter> pcp_filters;
 };
 
 enum class mapping_state : std::uint8_t {
@@ -162,6 +183,10 @@ struct port_mapper_options {
 
   /// 端口保持：请求未指定外部端口时优先请求 internal_port（对称 NAT 可预测候选）。
   bool preserve_internal_port = true;
+
+  /// PCP FILTER 闸门（默认关闭）：`port_mapping_request::pcp_filters` 非空时必须为
+  /// true，否则 `Map()` 直接 `UV_EACCES`，不发现、不发包。
+  bool allow_pcp_filter = false;
 
   /// 后台自动续期（默认开启）：按 lease.renewal_at_ns 起一次性定时器；续期成功后
   /// 重新排程，失败触发 on_mapping_lost 并走回退。关闭后由调用方手动 Renew()。

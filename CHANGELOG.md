@@ -1,3 +1,44 @@
+## 5.45.0 — 2026-12-28
+
+### p2p：`PortMapper` 接通 PCP `FILTER`（`port_mapping_request::pcp_filters`，PLAN-PORT-MAPPING §27）
+
+上一版（5.42.0）只做到 `nat` 层的线格式与 `Pcp::MapFiltered`；这一版把 FILTER 接到
+`PortMapper` 和 `p2p::Socket::MapPortAuto` 的主路径上，调用方不用再自己拿 `Pcp` 发请求。
+
+- **文本形态的过滤条件**（`include/uvpp/p2p/port_mapper.h`）：
+  `struct port_mapping_filter { std::string remote_host; std::uint8_t prefix_length = 128;
+  std::uint16_t remote_port = 0; }`；`port_mapping_request` 增
+  `std::vector<port_mapping_filter> pcp_filters`（只 PCP 能表达，NAT-PMP/UPnP 忽略——
+  实际是"带了就不走它们"，见下）；`port_mapper_options` 增 `bool allow_pcp_filter = false`。
+  前缀长度仍是线上语义（IPv4 写 `96 + 位数`），`remote_host` 支持 IPv4、裸 IPv6、带方括号
+  IPv6；通配地址（`0.0.0.0` / `::`）与空 host 都拒绝，只有 `prefix_length == 0` 的清空项可以留空。
+- **闸门在手、且在发现之前**：`pcp_filters` 非空时 `allow_pcp_filter == false` → `UV_EACCES`；
+  文本/前缀非法、清空项带端口、`ipv6_pinhole == true` → `UV_EINVAL`；`enable_pcp == false`
+  → `UV_ENOTSUP`。四种情况都**不发现、不发包、不调 backend.map**。
+- **协议顺序**：带 `pcp_filters` 的请求 `ProtocolOrder()` 只返回 `{kPcp}`，绝不回退
+  NAT-PMP / UPnP——"过滤没生效的映射"比"没有映射"更危险。不带 filters 的请求行为不变。
+- **转发与生命周期**：`MapWithProtocol()` 把 `pcp_filters` 转成 `PcpFilter` 放进
+  `MappingRequest::filters`（`Pcp::Map()` 见到非空 filters 走 `MapFiltered` 的同一道
+  `allow_filter` 闸门）；`Renew()` 用 `active_request_` 自动沿用同一组过滤；`Release()` 的
+  删除 MAP（lifetime 0）不带 FILTER（RFC 禁止）。
+- **编码载具**：`PcpEncodeMap(request, nonce, client)` 改用 `request.filters`（非空时校验
+  每条合法且 `lifetime_seconds != 0`，否则返回空串；空 filters 仍是 60 字节普通 MAP）；
+  `PcpEncodeMapFiltered()` 仍用显式参数、不看 `request.filters`。`p2p::Socket::Impl::PcpMapPort`
+  增按值 `std::vector<nat::PcpFilter> filters` 参数（在 `lifetime != 0` 时才赋给请求）。
+- **测试**（新增 `tests/unit/p2p/test_port_mapping_v545.cc`，4 项）：
+  `pcp_encode_map_carries_request_filters`（84 字节带两条 FILTER、回读、lifetime 0 空串、
+  IPv4 写 24 空串、清空项带端口空串）、
+  `port_mapper_filter_gate_and_validation`（默认 EACCES；坏前缀/坏地址/空 host/通配/清空项带端口/
+  pinhole 全 EINVAL；PCP 关闭 + NAT-PMP 开启 → ENOTSUP 且 0 次发现 0 次 map；对照：不带
+  filters 照常回退 NAT-PMP）、
+  `port_mapper_forwards_filters_renew_release`（假 backend 记录三次调用的 `MappingRequest`：
+  Map 三条过滤已转成 `PcpFilter`、Renew 沿用同三条、Release 的删除 MAP 无 filters）、
+  `pcp_map_with_request_filters_uses_same_gate`（`Pcp::Map(request{filters})` 默认 EACCES，
+  开 `allow_filter` 后回环假网关收到 84 字节带 FILTER 的 MAP）。
+- **本版边界**：仍是回环假网关 + 假 backend 上的验证；真实网关 / CPE 对 FILTER 的支持与
+  EXCESSIVE_REMOTE_PEERS 行为 BLOCKED；"换过滤 = 先 `prefix 0` 再新 filter" 仍需调用方自己拼
+  两条（`pcp_filters = {清空项, 新项}` 即可，不另设便捷封装）。
+
 ## 5.44.0 — 2026-12-28
 
 ### feat(bench,web)：HTTP 侧也能多 worker 了——`--workers N` + `pooled_http_server`

@@ -13,6 +13,7 @@
 #include <map>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include <uvpp/core/clock.h>
 #include <uvpp/core/go.h>
@@ -161,9 +162,12 @@ struct Socket::Impl {
   /// Local source address the main socket would use toward |destination|, for either
   /// family. Port is 0: PCP echoes an address, not a port.
   Task<Result<Endpoint>> LocalAddressToward(const Endpoint& destination);
+  /// PCP MAP from the main socket. |filters| (PCP FILTER options) is copied into the
+  /// request and dropped when |lifetime_seconds| == 0 (a delete MAP must not carry FILTER).
   Task<Result<nat::Mapping>> PcpMapPort(nat::Protocol transport,
                                         std::uint16_t suggested_external_port,
                                         std::uint32_t lifetime_seconds,
+                                        std::vector<nat::PcpFilter> filters,
                                         std::chrono::milliseconds timeout, int attempts,
                                         CancelToken token);
   std::shared_ptr<nat::PortMapper> port_mapper;
@@ -494,6 +498,7 @@ Task<Result<Endpoint>> Socket::Impl::LocalAddressToward(const Endpoint& destinat
 Task<Result<nat::Mapping>> Socket::Impl::PcpMapPort(nat::Protocol transport,
                                                      std::uint16_t suggested_external_port,
                                                      std::uint32_t lifetime_seconds,
+                                                     std::vector<nat::PcpFilter> filters,
                                                      std::chrono::milliseconds timeout,
                                                      int attempts, CancelToken token) {
   if (local.port() == 0) {
@@ -522,6 +527,9 @@ Task<Result<nat::Mapping>> Socket::Impl::PcpMapPort(nat::Protocol transport,
   request.internal_port = local.port();
   request.suggested_external_port = suggested_external_port;
   request.lifetime_seconds = lifetime_seconds;
+  if (lifetime_seconds != 0) {
+    request.filters = std::move(filters);  // a delete MAP must not carry FILTER
+  }
   const std::string wire = nat::PcpEncodeMap(request, nonce, *local_client);
   if (wire.empty()) {
     co_return Error(UV_EINVAL);
@@ -808,8 +816,8 @@ Task<Result<nat::mapping_lease>> Socket::MapPortAuto(nat::port_mapping_request r
     }
     if (protocol == nat::mapping_protocol::kPcp) {
       co_return co_await self->impl_->PcpMapPort(wire.protocol, wire.suggested_external_port,
-                                                 wire.lifetime_seconds, std::chrono::milliseconds(250),
-                                                 9, token);
+                                                 wire.lifetime_seconds, wire.filters,
+                                                 std::chrono::milliseconds(250), 9, token);
     }
     if (protocol == nat::mapping_protocol::kNatPmp) {
       co_return co_await self->MapPort(wire.protocol, wire.suggested_external_port,

@@ -57,6 +57,32 @@ Endpoint ExternalEndpoint(const Endpoint& address, std::uint16_t port) {
   return Endpoint::FromString((host + ":" + std::to_string(port)).c_str(), 0);
 }
 
+/// `port_mapping_filter`（文本）→ `PcpFilter`（地址），逐条按 RFC 6887 §13.3 校验。
+/// 文本解析或前缀长度不合法都 `UV_EINVAL`，不静默改写（IPv4 的 24 不会被当成 120）。
+Result<std::vector<PcpFilter>> ConvertPcpFilters(const std::vector<port_mapping_filter>& in) {
+  std::vector<PcpFilter> out;
+  out.reserve(in.size());
+  for (const port_mapping_filter& item : in) {
+    PcpFilter filter;
+    filter.prefix_length = item.prefix_length;
+    filter.remote_port = item.remote_port;
+    if (item.prefix_length != 0) {
+      if (item.remote_host.empty() || item.remote_host == "0.0.0.0" || item.remote_host == "::") {
+        return Error(UV_EINVAL);
+      }
+      filter.remote = Endpoint::FromString(item.remote_host.c_str(), 0);
+      if (!filter.remote.valid()) {
+        return Error(UV_EINVAL);
+      }
+    }
+    if (!PcpFilterValid(filter)) {
+      return Error(UV_EINVAL);
+    }
+    out.push_back(filter);
+  }
+  return out;
+}
+
 std::uint64_t ElapsedMs(std::uint64_t started_ns) {
   const std::uint64_t now_ns = clock::uptime_ns().value_or(0);
   return now_ns > started_ns ? (now_ns - started_ns) / 1000000ULL : 0;
@@ -316,6 +342,14 @@ std::vector<mapping_protocol> PortMapper::ProtocolOrder(
     }
     return order;
   }
+  if (!request.pcp_filters.empty()) {
+    // FILTER 只有 PCP 能表达：带了过滤就只试 PCP，绝不回退到会把过滤悄悄丢掉的
+    // NAT-PMP/UPnP（"过滤没生效的映射"比"没有映射"更危险）。
+    if (Enabled(mapping_protocol::kPcp)) {
+      order.push_back(mapping_protocol::kPcp);
+    }
+    return order;
+  }
   if (request.preferred != mapping_protocol::kUnknown && Enabled(request.preferred)) {
     order.push_back(request.preferred);
   }
@@ -566,6 +600,13 @@ Task<Result<Mapping>> PortMapper::MapWithProtocol(mapping_protocol protocol,
   wire.suggested_external_port = request.suggested_external_port;
   wire.lifetime_seconds = request.lifetime_seconds;
   wire.description = request.description.empty() ? "uvpp" : request.description;
+  if (protocol == mapping_protocol::kPcp && !request.pcp_filters.empty()) {
+    auto filters = ConvertPcpFilters(request.pcp_filters);
+    if (!filters) {
+      co_return Error(filters.error());
+    }
+    wire.filters = std::move(*filters);
+  }
 
   // NAT-PMP/PCP conflict retry: try subsequent external ports on port-unavailable codes.
   int conflicts = 0;
@@ -609,6 +650,25 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
   }
   if (request.internal_port == 0) {
     co_return Error(UV_EINVAL);
+  }
+  if (!request.pcp_filters.empty()) {
+    // PCP FILTER 闸门：没开 allow_pcp_filter 就一个包都不发；针孔请求只走 UPnP，
+    // 表达不了 PCP 过滤，同样拒绝。
+    if (!options_.allow_pcp_filter) {
+      co_return Error(UV_EACCES);
+    }
+    if (request.ipv6_pinhole) {
+      co_return Error(UV_EINVAL);
+    }
+    auto filters = ConvertPcpFilters(request.pcp_filters);
+    if (!filters) {
+      co_return Error(filters.error());
+    }
+    if (!Enabled(mapping_protocol::kPcp)) {
+      // PCP 被配置关闭：过滤没有别的协议能表达，直接 ENOTSUP——不发现、不发包、
+      // 也不回退到 NAT-PMP/UPnP（那等于把过滤悄悄丢掉）。
+      co_return Error(UV_ENOTSUP);
+    }
   }
   if (!request.ipv6_pinhole && request.suggested_external_port == 0 &&
       options_.preserve_internal_port) {

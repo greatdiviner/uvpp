@@ -5515,3 +5515,17 @@ loop 维护独立截止时间表（`(deadline_ns, sequence)` 排序），Timer �
 本版只到 `nat` 层：`PortMapper` / `p2p::Socket` 的 PCP 路径还没有接 FILTER，真机/网关上的
 FILTER 支持情况仍 BLOCKED。
 
+**v5.45.0 `PortMapper` 接通 PCP `FILTER`**：把 5.42.0 的线格式接到统一映射器上。上层给
+`port_mapping_request::pcp_filters`（`port_mapping_filter { remote_host, prefix_length,
+remote_port }` 的列表，文本形态，前缀长度沿用线上语义：IPv4 写 96+位数，写 24 直接
+`UV_EINVAL` 不静默改写），另设 `port_mapper_options::allow_pcp_filter`（默认 `false`）。
+`Map()` 在 `Discover()` 之前处理过滤：没开闸门 `UV_EACCES`、针孔 + filters `UV_EINVAL`、
+转换失败 `UV_EINVAL`、PCP 被配置关掉 `UV_ENOTSUP`——四种都 0 次发现、0 次 map 回调、0 个包。
+`ProtocolOrder()` 在 filters 非空时只给 `{kPcp}`："映射建好但过滤没生效"意味着任意公网
+地址都能打进来，比没有映射更糟，所以绝不回退 NAT-PMP/UPnP。`MapWithProtocol()` 把过滤转成
+`PcpFilter` 放进 `MappingRequest::filters`；`PcpEncodeMap()` 改用 `request.filters`（非空时
+要求 `lifetime_seconds != 0`，删除 MAP 按 RFC 不能带 FILTER，返回空串）；`Pcp::Map()` 见到
+非空 `request.filters` 走 `MapFiltered` 的同一道 `allow_filter` 闸门。`Renew()` 用
+`active_request_` 自动沿用同组过滤，`ReleaseCurrent()` 的删除 wire 默认空 filters。
+`p2p::Socket::Impl::PcpMapPort()` 同步增按值的 `filters` 参数，只在 `lifetime != 0` 时填入。
+真实网关对 FILTER 的支持仍 BLOCKED。

@@ -80,6 +80,18 @@ enum class Protocol : std::uint8_t {
 };
 
 /// What to ask the gateway for.
+/// 一条 FILTER。RFC 6887 §13.3 的线上编码是 24 字节：
+/// `code=3 | reserved | option_length=20` + `reserved | prefix_len | port(2)` + 16 字节地址。
+struct PcpFilter {
+  /// 远端公网地址（IPv4 在线上以 `::ffff:0:0/96` 映射格式编码）。`prefix_length == 0` 时忽略。
+  Endpoint remote;
+  /// 有效位长度，按 RFC 的**线上语义**：IPv6 为 0..128；IPv4 要写成 `96 + 前缀位数`
+  /// （96..128，例如单主机 128、/24 子网 120）。`0` = 清空已有过滤器。
+  std::uint8_t prefix_length = 128;
+  /// 远端源端口；`0` = 该前缀的任意端口。
+  std::uint16_t remote_port = 0;
+};
+
 struct MappingRequest {
   Protocol protocol = Protocol::kUdp;
   /// The port on *this* host that should become reachable.
@@ -93,6 +105,12 @@ struct MappingRequest {
   std::uint32_t lifetime_seconds = 3600;
   /// Ignored by NAT-PMP and PCP (neither carries a description); UPnP uses it.
   std::string description;
+  /// PCP FILTER 选项（RFC 6887 §13.3）。只对 PCP 的 MAP 有意义，NAT-PMP / UPnP 忽略；
+  /// 空 = 普通 MAP。它由 `PcpEncodeMap()` 直接编进线上，所以它本身是**策略无关的
+  /// 载具**：`Pcp::Map()` 见到非空 `filters` 会按 `MapFiltered()` 的规矩走
+  /// `pcp_peer_policy::allow_filter` 闸门（默认 `UV_EACCES`），`p2p::Socket` 的 PCP
+  /// 通道则由 `port_mapper_options::allow_pcp_filter` 把关。
+  std::vector<PcpFilter> filters;
 };
 
 /// What the gateway granted.
@@ -172,7 +190,9 @@ struct PcpMapReply {
 };
 
 /// 生成 PCP MAP 请求（60 字节）。`nonce` 必须恰好 12 字节；`client` 用于填
-/// "client IP" 16 字节字段（IPv4 映射为 ::ffff:a.b.c.d）。格式错误返回空串。
+/// "client IP" 16 字节字段（IPv4 映射为 ::ffff:a.b.c.d）。`request.filters` 非空时
+/// 逐条追加 FILTER 选项（60 + 24*N 字节）；任一条非法或 `lifetime_seconds == 0`
+/// （RFC：带 FILTER 的删除请求回 MALFORMED_OPTION）返回空串。
 UVPP_API std::string PcpEncodeMap(const MappingRequest& request, std::string_view nonce,
                                   const Endpoint& client);
 /// 校验并解析 MAP 应答；返回 nullopt 表示不是发给本次请求的应答（版本/opcode/
@@ -190,25 +210,14 @@ UVPP_API std::optional<PcpMapReply> PcpDecodeMap(std::string_view nonce, const E
 // 和其它 PCP 扩展一样默认关闭：`pcp_peer_policy::allow_filter` 不打开时
 // `Pcp::MapFiltered()` 直接 `UV_EACCES`，一个包都不发。
 
-/// 一条 FILTER。RFC 6887 §13.3 的线上编码是 24 字节：
-/// `code=3 | reserved | option_length=20` + `reserved | prefix_len | port(2)` + 16 字节地址。
-struct PcpFilter {
-  /// 远端公网地址（IPv4 在线上以 `::ffff:0:0/96` 映射格式编码）。`prefix_length == 0` 时忽略。
-  Endpoint remote;
-  /// 有效位长度，按 RFC 的**线上语义**：IPv6 为 0..128；IPv4 要写成 `96 + 前缀位数`
-  /// （96..128，例如单主机 128、/24 子网 120）。`0` = 清空已有过滤器。
-  std::uint8_t prefix_length = 128;
-  /// 远端源端口；`0` = 该前缀的任意端口。
-  std::uint16_t remote_port = 0;
-};
-
 /// 一条 FILTER 是否可上线：`prefix_length == 0` 时要求 `remote_port == 0`（地址忽略）；
 /// 否则要求 `remote` 有效，IPv6 前缀 0..128、IPv4 前缀 96..128。
 UVPP_API bool PcpFilterValid(const PcpFilter& filter) noexcept;
 /// 生成单条 FILTER 选项（24 字节）。无效返回空串。
 UVPP_API std::string PcpEncodeFilter(const PcpFilter& filter);
-/// 生成带 0..N 条 FILTER 的 MAP 请求（60 + 24*N 字节）。任一条无效、`lifetime_seconds == 0`
-/// （RFC：带 FILTER 的删除请求回 MALFORMED_OPTION）、nonce 非 12 字节或 client 无效 → 空串。
+/// 生成带 0..N 条 FILTER 的 MAP 请求（60 + 24*N 字节）——用显式 `filters` 参数，
+/// 不看 `request.filters`。任一条无效、`lifetime_seconds == 0`（RFC：带 FILTER 的
+/// 删除请求回 MALFORMED_OPTION）、nonce 非 12 字节或 client 无效 → 空串。
 UVPP_API std::string PcpEncodeMapFiltered(const MappingRequest& request, std::string_view nonce,
                                           const Endpoint& client,
                                           const std::vector<PcpFilter>& filters);
@@ -401,6 +410,8 @@ class UVPP_API Pcp final : public std::enable_shared_from_this<Pcp> {
   ~Pcp();
 
   /// `request.lifetime_seconds == 0` deletes the mapping (RFC 6887 §11).
+  /// `request.filters` 非空时等价于 `MapFiltered(request, request.filters, token)`
+  /// （同样受 `allow_filter` 闸门约束）。
   Task<Result<Mapping>> Map(const MappingRequest& request, CancelToken token = {});
 
   /// `Map()` with `lifetime_seconds = 0`.
