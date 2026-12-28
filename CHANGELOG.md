@@ -1,3 +1,21 @@
+## 5.28.0 — 2026-12-28
+
+### 基准：八场景端到端回归脚本与测量方法文档
+
+- **新增 `scripts/bench-regression.sh`**：一条命令跑完 HTTP/HTTPS/WS/WSS × 压缩/不压缩 八格，
+  HTTP 走 nginx 对照（复用 `fm.sh`），WS/WSS 直接对 uWebSockets 交替各测一次，
+  输出 `qps` 与**服务端每请求 `user+sys`**（`/proc/<pid>/stat` 除以请求数，`CLK_TCK` 归一）。
+  任一格 `errors != 0` 直接判该格无效。支持 `http` / `ws` / `all` 三个子命令，路径全部可用环境变量覆盖。
+- **新增 `docs/BENCH-E2E.md`**：场景矩阵、工作量、复现命令、基线比值表（QPS 比与 CPU 比），
+  以及三条会让结果失效的陷阱——本机 `rdtsc`/`clock_gettime`/`uv_hrtime` 每次约 4 µs 的计时陷阱、
+  nginx `root` 落在 overlayfs 会让 `open`/`sendfile` 每请求多 1 ms（79k qps 塌到 1.4k）、
+  同一二进制在同一台机器上一天内绝对成本漂移超过 2 倍（因此只能判同窗口交替测出的比值）。
+- **文档同时记录了对 WS/WSS 明文剩余 0.16–0.19 µs 的四条证伪结论**（发送侧拷贝、每消息 malloc、
+  多余 syscall、awaiter 体积），以及"继续拆需要采样 profiler + 可锁频主机"的边界，
+  避免后来者重复这四次尝试。
+- **本版边界**：脚本只判"同一窗口内的比值"，跨窗口的绝对值不可比；HTTP 四格依赖宿主上已有的
+  `fm.sh` 与 tmpfs docroot，脚本会先校验 `root` 是否在 `/dev/shm` 下，不满足直接退出。
+
 ## 5.27.0 — 2026-12-28
 
 ### transport：`TlsStream::ReadBorrowed()` 借用解密缓冲，去掉每条记录一次明文追加
