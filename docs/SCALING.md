@@ -95,6 +95,36 @@ pooled http: stopped      # 443 ms 退出码 0——就是 grace 到点，不是
 WebSocket 示例没有 `ws::Server` 可以排空，所以它自己走会话表：停 accept、给每个活会话发 close
 `1001`（`going away`）、等满 grace、再把剩下的关掉。输出同形：`[drain] 7 going away, 0 forced`。
 
+
+## 少连接时的偏斜（实测）
+
+哈希是均匀的，但均匀不等于平衡：连接数少的时候，"均匀"意味着**随机**。两个池化示例现在都在
+`SIGUSR1` 上打印每个 worker 的活跃连接数（HTTP 用 `connection_count()`，WS 数自己的会话表），
+4 worker 上的实测：
+
+| 连接数 | 每 worker 活跃连接 | 结论 |
+|---|---|---|
+| 4 | HTTP 1/1/1/1，WS 8 条时 2/2/2/2 | 连接数与 worker 数同量级、且又多又短时够用 |
+| 8 | HTTP 5/1/2/0 | 已有一核闲置，最忙的一核扛 63% |
+| 2 | HTTP 0/0/2/0，WS 0/2/0/0 | 4 核里 3 个核完全闲，吞吐上限就是一个核 |
+
+这就是"长命 keep-alive 连接少"的真实处境：连接建立时 4 元组哈希定了终身，HTTP/1.1 的
+keep-alive 又把一条连接复用到几十万次请求，于是最忙的 worker 先撞到核上限，其他核在看。
+nginx 的默认形态（accept mutex + 轮转分发）不会这样，它按连接轮转，不依赖哈希。
+
+两条修法，代价不同：
+
+1. **`SO_ATTACH_REUSEPORT_EBPF`**：给 reuseport 组挂一个 BPF 程序，按 accept 计数选 listener，
+   连接仍由内核直接交给目标 socket，没有交接成本。要 `CAP_BPF`/root，只能 Linux。
+2. **一个 loop accept + 轮转交接**：接收方 `dup()` 描述符，`Loop::Post` 到目标 worker，
+   那边 `uv_tcp_open()` 接管（uvpp 还缺一个 `TcpStream::Adopt(Loop*, int fd)` 与"不监听只服务"
+   的 `http::Server` 构造）。每条连接多一次 `dup`+`close`+`open`（几 µs），在 keep-alive 上被
+   几十万次请求摊薄；不需要任何权限，Windows 与 AF_UNIX 也能用——它们本来就没有 reuseport。
+
+对多数长连接业务（WS、gRPC、消息推送）第 2 条是唯一可移植的答案；本项目还没做，它是缺口清单
+里的下一项。短期内的运维手段是：**连接数远大于 worker 数**（多路复用、或在 LB 上多开几条到同一
+实例的连接），以及用 `SIGUSR1` 的分布输出确认自己没有踩在这上面。
+
 ## Windows
 
 没有 `SO_REUSEPORT`，`libuv` 在 bind 时直接返回 `UV_ENOTSUP`，所以"一个端口多 worker"是 POSIX

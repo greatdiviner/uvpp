@@ -57,8 +57,15 @@ using uvpp::LoopPool;
 using uvpp::Task;
 
 std::atomic<bool> g_stop{false};
+std::atomic<bool> g_report{false};
 
 void OnSignal(int) { g_stop.store(true, std::memory_order_relaxed); }
+
+/// SIGUSR1: print each worker's live connection count. With `reuse_port` the
+/// kernel decides who gets a connection, and with a handful of long-lived
+/// keep-alives that split is what limits throughput - this is the cheapest way to
+/// look at it without a profiler.
+void OnReport(int) { g_report.store(true, std::memory_order_relaxed); }
 
 constexpr std::string_view kBody =
     "uvpp pooled http: one loop, one listener and one route table per worker.\n";
@@ -106,8 +113,11 @@ Task<void> Worker(Loop* loop, Endpoint endpoint, std::size_t index, Registry* re
     (void)co_await ctx.Respond(200, kBody);
     co_return;
   });
-  server->OnGet("/health", [](uvpp::http::RequestContext& ctx) -> Task<void> {
-    (void)co_await ctx.Respond(200, std::string_view("ok"));
+  // The worker index in the body is the cheapest way to see what the kernel's
+  // hash did: poll /health N times and count the answers. A lopsided split is
+  // visible here long before it shows up as a throughput mystery.
+  server->OnGet("/health", [index](uvpp::http::RequestContext& ctx) -> Task<void> {
+    (void)co_await ctx.Respond(200, "ok worker=" + std::to_string(index));
     co_return;
   });
   {
@@ -191,7 +201,33 @@ int main(int argc, char** argv) {
   sigemptyset(&sa.sa_mask);
   sigaction(SIGINT, &sa, nullptr);
   sigaction(SIGTERM, &sa, nullptr);
+  struct sigaction report {};
+  report.sa_handler = &OnReport;
+  sigemptyset(&report.sa_mask);
+  sigaction(SIGUSR1, &report, nullptr);
   while (!g_stop.load(std::memory_order_relaxed)) {
+    if (g_report.exchange(false, std::memory_order_relaxed)) {
+      // Ask every worker on its own loop: `connection_count()` touches the
+      // worker's session table, which only that loop may read.
+      std::vector<std::shared_ptr<uvpp::http::Server>> current;
+      {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        current = registry.servers;
+      }
+      std::atomic<std::size_t> total{0};
+      for (std::size_t i = 0; i < pool->size(); ++i) {
+        auto server = current[i];
+        pool->RunInLoop(i, [server, i, &total]() {
+          const std::size_t live = server != nullptr ? server->connection_count() : 0;
+          total.fetch_add(live, std::memory_order_relaxed);
+          std::printf("[conns] worker %zu: %zu\n", i, live);
+          std::fflush(stdout);
+        });
+      }
+      std::this_thread::sleep_for(50ms);  // let the posts land
+      std::printf("[conns] total: %zu\n", total.load());
+      std::fflush(stdout);
+    }
     std::this_thread::sleep_for(100ms);
   }
 

@@ -1,3 +1,23 @@
+## 5.57.0 — 2026-12-29
+
+### feat(examples)：`SIGUSR1` 打印每 worker 活跃连接 + 偏斜实测写进 `docs/SCALING.md`
+
+把"少连接时哈希会把活全压到一个 worker"从猜测变成数字。两个池化示例都在 `SIGUSR1` 上按 worker
+打印活跃连接数（HTTP 走 `connection_count()`，WS 数自己的会话表，两端都只在该 worker 自己的
+loop 上读），4 worker 实测：
+
+- 4 条 keep-alive：HTTP 1/1/1/1；WS 8 条时 2/2/2/2 —— 够用；
+- 8 条 keep-alive：HTTP 5/1/2/0 —— 已有一核闲置，最忙一核扛 63%；
+- 2 条：HTTP 0/0/2/0、WS 0/2/0/0 —— 4 核里 3 个全闲，吞吐上限就是一个核。
+
+原因是结构性的：4 元组哈希在连接建立时定终身，HTTP/1.1 keep-alive 又把一条连接复用到几十万次
+请求。`docs/SCALING.md` 记了实测表与两条修法（`SO_ATTACH_REUSEPORT_EBPF` 需 `CAP_BPF`，只覆盖
+Linux；"一个 loop accept + `dup`/`uv_tcp_open` 轮转交接"无需权限、Windows 与 AF_UNIX 也能用，
+但需要尚不存在的 `TcpStream::Adopt(Loop*, int)` 与"只服务不监听"的 `http::Server`），并说明短期
+运维手段是让连接数远大于 worker 数。
+
+`/health` 现在回 `ok worker=<index>`，`curl` 连几次就能看出内核把连接分给了谁。
+
 ## 5.56.0 — 2026-12-28
 
 ### 新增

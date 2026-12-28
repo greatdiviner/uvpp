@@ -140,8 +140,14 @@ struct Registry {
 };
 
 std::atomic<bool> g_stop{false};
+std::atomic<bool> g_report{false};
 
 void OnSignal(int) { g_stop.store(true, std::memory_order_relaxed); }
+
+/// SIGUSR1: print how many live sessions each worker holds. With `reuse_port`
+/// the kernel picks the worker, and a handful of long-lived sockets can land
+/// lopsided - this is the cheap way to see it.
+void OnReport(int) { g_report.store(true, std::memory_order_relaxed); }
 
 }  // namespace
 
@@ -207,7 +213,31 @@ int main(int argc, char** argv) {
   sigemptyset(&sa.sa_mask);
   sigaction(SIGINT, &sa, nullptr);
   sigaction(SIGTERM, &sa, nullptr);
+  struct sigaction report {};
+  report.sa_handler = &OnReport;
+  sigemptyset(&report.sa_mask);
+  sigaction(SIGUSR1, &report, nullptr);
   while (!g_stop.load(std::memory_order_relaxed)) {
+    if (g_report.exchange(false, std::memory_order_relaxed)) {
+      // Only a worker's own loop may walk its session list.
+      std::atomic<std::size_t> total{0};
+      for (std::size_t i = 0; i < pool->size(); ++i) {
+        auto state = registry.workers[i];
+        pool->RunInLoop(i, [state, i, &total]() {
+          std::size_t live = 0;
+          for (auto& weak : state->sessions) {
+            auto session = weak.lock();
+            if (session != nullptr && !session->closed()) ++live;
+          }
+          total.fetch_add(live, std::memory_order_relaxed);
+          std::printf("[conns] worker %zu: %zu\n", i, live);
+          std::fflush(stdout);
+        });
+      }
+      std::this_thread::sleep_for(50ms);
+      std::printf("[conns] total: %zu\n", total.load());
+      std::fflush(stdout);
+    }
     std::this_thread::sleep_for(100ms);
   }
 
