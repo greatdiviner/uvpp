@@ -1,3 +1,39 @@
+## 5.34.0 — 2026-12-28
+
+### feat(hash)：crypto-off 构建内置标量 SHA-256——40 个红用例清零
+
+以前 `UVPP_FILTER_CRYPTO=OFF` 时 `kSha256` 直接 `UV_ENOTSUP`，于是 `BuildFileId()` 无法生成
+`file_id`，`resource_file_id` 全挂，连带 `resource_catalog`/`block_deploy`/`block_downloader`/
+`data_plane`/`pcdn_security`/`pcdn_observability`/`signaling` 共 **40 个用例失败**。而这些字段是
+**内容标识符，不是加密**，缺哈希等于内容寻址整体失效。
+
+- 新增 `include/uvpp/core/detail/sha256_scalar.h`：FIPS 180-4 标量实现（`Sha256Scalar` 流式 +
+  `Sha256ScalarOneshot`），约 200 行、零依赖、零分配。
+- `hash.cc`：`#else` 分支（无 libcrypto）用标量实现 `Sha256Hasher`；`Digest(kSha256, …)` 在该分支
+  一律走标量一次性路径。`uvpp/core/detail/sha256_scalar.h` 与 `<openssl/*>` 全部放进条件编译，
+  crypto-off 构建不再需要 OpenSSL 头文件。
+- `CryptoAvailable()`/`Create(kSha256)` 在 crypto-off 下返回"可用"，不再是 `UV_ENOTSUP`。
+- 两个真正依赖加密的用例（`signaling.encrypted_frames_and_rekey_round_trip`、
+  `signaling.cipher_key_mismatch_rejects_connection`）在该构建下 `return` 跳过，而不是失败。
+
+**实测（crypto-off 构建，未链接 libssl/libcrypto，`ldd` 无 ssl 依赖）**：
+
+| 场景 | 改前 | 改后 |
+|---|---|---|
+| `sha(file_id)` 100 B | `UV_ENOTSUP` | 486.3 ns |
+| `sha(file_id)` 200 B | `UV_ENOTSUP` | 954.3 ns |
+| `sha(blockdata)` 64 MiB | `UV_ENOTSUP` | 232.1 ms / 276 MiB/s |
+
+crypto-on 构建数字不变（`file_id` 100 B 114 ns、200 B 208 ns、64 MiB 1534 MiB/s）。
+
+**单测**：`./uvpp_tests` → **1138 tests, 0 failed**（此前 1138 / 40 failed）。
+
+正确性：内置实现对 OpenSSL 逐字节比对，含 0、55/56/57、63/64/65、119/120、4096、65535/65536、199999
+等长度；流式随机切片与一次性一致；`Final` 后可复用。全部 0 失配。
+
+注意：标量实现只保证*可用*，大块吞吐约为 OpenSSL 的 1/5.5。到 10 Gbps 级块校验仍需 crypto-on；
+若要 crypto-off 也跑满带宽，需要按平台加 SHA 扩展（见后续计划）。
+
 ## 5.33.0 — 2026-12-28
 
 ### perf(hash)：一次性 SHA-256 按长度择实现——`file_id` 快 2–3×，64 MiB 块不回退

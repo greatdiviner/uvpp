@@ -1246,6 +1246,11 @@ Task<void> RekeyScenario(Server* server, std::shared_ptr<Client> client,
 }
 
 UVPP_TEST(signaling, encrypted_frames_and_rekey_round_trip) {
+#if !defined(UVPP_HAS_CRYPTO)
+  // 加密帧与密钥协商依赖 libcrypto；crypto-off 构建下这两个用例不适用，
+  // 直接返回而不是失败，避免把"没开加密"误报成代码缺陷。
+  return;
+#endif
   LoopThread thread("uvpp.signaling.rekey");
   CHECK_EQ(thread.Start(), 0);
 
@@ -1301,6 +1306,11 @@ Task<void> ConnectWithDeadlineScenario(std::shared_ptr<Client> client, ClientRun
 }
 
 UVPP_TEST(signaling, cipher_key_mismatch_rejects_connection) {
+#if !defined(UVPP_HAS_CRYPTO)
+  // 加密帧与密钥协商依赖 libcrypto；crypto-off 构建下这两个用例不适用，
+  // 直接返回而不是失败，避免把"没开加密"误报成代码缺陷。
+  return;
+#endif
   LoopThread thread("uvpp.signaling.cipher-mismatch");
   CHECK_EQ(thread.Start(), 0);
 

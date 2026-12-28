@@ -11,10 +11,11 @@
 
 #include <uvpp/core/error.h>
 
-#include <openssl/sha.h>
+#include <uvpp/core/detail/sha256_scalar.h>
 
 #if defined(UVPP_HAS_CRYPTO)
 #include <openssl/evp.h>
+#include <openssl/sha.h>
 #endif
 
 namespace uvpp {
@@ -254,6 +255,39 @@ class Sha256Hasher final : public Hasher {
   EVP_MD_CTX* context_ = nullptr;
   bool poisoned_ = false;
 };
+#else
+/// 无 libcrypto 的构建仍必须能算 SHA-256：`block_sha256` / `file_id_sha256` 是内容
+/// 标识符而不是加密，缺了它整个内容寻址能力都会失效（file_id 生成、块校验、块部署）。
+/// 这里用标量实现保可用性；加密开启的构建永远走 OpenSSL（大块快 7x）。
+class Sha256Hasher final : public Hasher {
+ public:
+  Sha256Hasher() = default;
+  ~Sha256Hasher() override = default;
+
+  Sha256Hasher(const Sha256Hasher&) = delete;
+  Sha256Hasher& operator=(const Sha256Hasher&) = delete;
+
+  Algorithm algorithm() const noexcept override { return Algorithm::kSha256; }
+
+  Result<void> Update(std::span<const std::byte> data) override {
+    if (data.empty()) {
+      return Result<void>{};
+    }
+    state_.Update(data.data(), data.size());
+    return Result<void>{};
+  }
+
+  Result<std::string> Finish() override {
+    unsigned char out[detail::kSha256DigestSize];
+    state_.Final(out);
+    return std::string(reinterpret_cast<const char*>(out), sizeof out);
+  }
+
+  void Reset() noexcept override { state_.Reset(); }
+
+ private:
+  detail::Sha256Scalar state_;
+};
 #endif  // UVPP_HAS_CRYPTO
 
 }  // namespace
@@ -290,11 +324,8 @@ bool Available(Algorithm algorithm) noexcept {
       // 是让两端摘要差一个字节的最快方法，所以这里宁可明确不可用。
       return false;
     case Algorithm::kSha256:
-#if defined(UVPP_HAS_CRYPTO)
+      // 有无 libcrypto 都可用：无 crypto 时走内置标量实现。
       return true;
-#else
-      return false;
-#endif
   }
   return false;
 }
@@ -317,11 +348,7 @@ Result<std::unique_ptr<Hasher>> Create(Algorithm algorithm) {
     case Algorithm::kXxh3:
       return Error(UV_ENOTSUP);
     case Algorithm::kSha256:
-#if defined(UVPP_HAS_CRYPTO)
       return std::unique_ptr<Hasher>(new Sha256Hasher());
-#else
-      return Error(UV_ENOTSUP);
-#endif
   }
   return Error(UV_EINVAL);
 }
@@ -342,6 +369,13 @@ Result<std::string> Digest(Algorithm algorithm, std::span<const std::byte> data)
     }
     unsigned char out[SHA256_DIGEST_LENGTH];
     SHA256_Final(out, &ctx);
+    return std::string(reinterpret_cast<const char*>(out), sizeof out);
+  }
+#endif
+#if !defined(UVPP_HAS_CRYPTO)
+  if (algorithm == Algorithm::kSha256) {
+    unsigned char out[detail::kSha256DigestSize];
+    detail::Sha256ScalarOneshot(data.data(), data.size(), out);
     return std::string(reinterpret_cast<const char*>(out), sizeof out);
   }
 #endif
