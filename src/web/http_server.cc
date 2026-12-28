@@ -528,7 +528,9 @@ Task<Result<void>> Server::Serve(CancelToken token) {
     co_return Result<void>();
   }
   auto handler = [self](std::shared_ptr<Stream> stream) -> Task<void> {
-    co_await self->HandleConnection(std::move(stream));
+    // uvpp::Serve already registered this stream in `sessions_`; registering
+    // again in HandleConnection would double-count it.
+    co_await self->ServeConnection(std::move(stream));
   };
   co_await uvpp::Serve(std::static_pointer_cast<Listener>(listener_), sessions_, handler, token);
   serving_ = false;
@@ -630,6 +632,22 @@ void Server::Close() noexcept {
 }
 
 Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
+  // Public entry (attached server, custom accept front end): register the stream
+  // so `connection_count()`, `max_connections` and `Shutdown()` see it exactly as
+  // they see a connection the listener accepted, then serve and unregister.
+  std::shared_ptr<Stream> keep = raw;
+  if (!keep || !keep->IsOpen()) co_return;
+  Stream* key = keep.get();
+  if (!sessions_.Add(keep)) {  // stopping: refuse instead of starting a conversation
+    keep->Close();
+    co_return;
+  }
+  co_await ServeConnection(std::move(raw));
+  sessions_.Remove(key);
+  keep->Close();
+}
+
+Task<void> Server::ServeConnection(std::shared_ptr<Stream> raw) {
   std::shared_ptr<Server> self = shared_from_this();
   std::shared_ptr<Stream> stream = std::move(raw);
   if (!stream || !stream->IsOpen()) co_return;

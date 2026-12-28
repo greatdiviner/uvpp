@@ -148,6 +148,12 @@ HTTP/1.1 keep-alive 上一条连接扛几千个请求，摊薄到不可见；每
 - 同负载与 reuseport 形态交替对比（16 连接 × 6000 请求，3 轮）：**102.4k / 102.6k / 100.9k 对
   99.8k / 101.9k / 97.0k qps** —— 稳态吞吐没有差别，交接成本只落在连接建立时。
 
+`HandleConnection` 会自己登记/注销会话，所以 attached server 的 `connection_count()`、
+`max_connections` 与 `Shutdown()` 和监听形态完全一致（`Serve()` 那条路已经由 `uvpp::Serve`
+登记过，因此内部改走不登记的 `ServeConnection`，不会重复计数）。实测 8 条 keep-alive 连接进来，
+4 个 serving loop 各 2 条；`SIGTERM` 后 46 ms 全部排空、退出码 0，四个 worker 各打印
+`[drain] 2 live, 0 forced`。
+
 要选哪个形态，一句话：**连接多而短（HTTP 短连接、压测）用 `reuse_port`；连接少而长（WS、gRPC、
 消息推送、TLS 长连接）用 accept + 轮转交接。**
 

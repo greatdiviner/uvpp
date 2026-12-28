@@ -1,3 +1,17 @@
+## 5.59.0 — 2026-12-29
+
+### fix(web)：`HandleConnection` 登记会话，attached server 的排空/计数/上限才成立
+
+5.58.0 的交接形态漏了一件事：会话表由 `uvpp::Serve` 登记，而 attached server 没有监听器、直接
+走 `HandleConnection`，于是 `sessions_` 永远是空的——`connection_count()` 报 0、`max_connections`
+不生效、`Shutdown()` 排空 0 条就把 loop 停了（实测 8 条活连接时 `[drain] 0 live`）。
+
+现在 `HandleConnection` 自己 `Add`/`Remove` 并在退出时关闭（`stopping` 时拒绝新连接），`Serve()`
+那条路改走内部的 `ServeConnection`（不登记），不会重复计入。同一次实测变成 4 个 worker 各
+`[drain] 2 live, 0 forced`、46 ms 退 0——顺带把轮转分发在会话层面钉住了（8 条连接恰好 2/2/2/2）。
+
+单测 1176 / 0 failed。
+
 ## 5.58.0 — 2026-12-29
 
 ### feat(web)：accept + 轮转交接——治 `SO_REUSEPORT` 治不了的少连接偏斜

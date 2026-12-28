@@ -412,6 +412,10 @@ class UVPP_API Server : public std::enable_shared_from_this<Server> {
   Server(Loop* loop, Endpoint local, ServerOptions options,
          std::shared_ptr<TcpListener> listener);
 
+  /// The exchange loop for one stream, with no session bookkeeping: `Serve()`
+  /// already did that, and `HandleConnection()` does it around this call.
+  Task<void> ServeConnection(std::shared_ptr<Stream> raw);
+
 
   Loop* loop_;
   Endpoint local_;
