@@ -162,6 +162,12 @@ bool NatProfileCache::FailureTriggerActiveLocked(std::uint64_t now_ns) const {
   return now_ns - failure_window_start_ns_ <= options_.failure_window_ns;
 }
 
+std::function<void(bool, std::uint64_t)> NatProfileCache::connect_result_sink() {
+  return [this](bool success, std::uint64_t now_ns) {
+    RecordConnectResult(success, now_ns);
+  };
+}
+
 std::uint32_t NatProfileCache::consecutive_failures(std::uint64_t now_ns) const {
   std::lock_guard<std::mutex> lock(mutex_);
   if (consecutive_failures_ == 0 || now_ns < failure_window_start_ns_ ||

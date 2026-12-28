@@ -1,6 +1,6 @@
 # PLAN-PORT-MAPPING：端口映射设备发现与多协议端口映射能力
 
-> 状态：**v5.25.0 已落地结构化诊断事件 `on_mapping_event`（`nat.gateway.*`/`nat.mapping.*`）与独立诊断示例 `port_mapping_probe`（2026-12-28）；真实网关/移动端平台矩阵与 ASan 在本云主机 BLOCKED（见 §18）**。排期 **v5.22.0–v5.25.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
+> 状态：**v5.26.0 已落地 PCP `THIRD_PARTY`（受控开关+白名单）、主 socket 的 PCP IPv6 pinhole（`LocalAddressToward`）、以及映射结果并入 `NatProfileCache` 连续失败计数（2026-12-28）；真实网关/移动端平台矩阵与 ASan 在本云主机 BLOCKED（见 §18/§20）**。排期 **v5.22.0–v5.26.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
 > 输入需求：补充端口映射设备发现能力，补充缺失的各种端口映射能力，增强设备 P2P 打洞成功率。
 
 ---
@@ -202,6 +202,7 @@ struct mapping_lease {
 | **v5.22.0（已完成）** | 发现框架 + NAT-PMP/PCP 探测 + SSDP/UPnP description 解析 + `gateway_device`/缓存；不改 `Socket` 数据面 | 假网关/假 SSDP/假 XML 测试全绿；`Discover()` 在预算内返回正确协议与能力；负缓存/网络失效生效 |
 | **v5.23.0** | `nat_upnp` SOAP 客户端（GetExternalIPAddress/Add/Delete/GetSpecific/GetGeneric）+ `PortMapper` 状态机 + `p2p::Socket::MapPortAuto/ReleasePortMapping`（NAT-PMP/PCP 走主 socket）+ 续期/回退/熔断 | 假 UPnP/假 PCP/PMP 网关测试覆盖成功/冲突(718)/仅永久租期(725)/拒绝/超时/续期/删除；主 socket 源端口断言一致 |
 | **v5.24.0** | PCP IPv6 pinhole/ANNOUNCE/PEER（受控）、候选注入与端口保持策略、失效回调、指标/统计 | `nat_discovery` 策略单测 + 映射候选注入单测；对称 NAT 端口保持用例；租约丢失重测用例 |
+| **v5.26.0** | 能力收口：PCP `THIRD_PARTY`（默认 `EACCES`+白名单）、主 socket PCP IPv6 pinhole（`LocalAddressToward`，解掉 `UV_ENOTSUP`）、映射结果并入 `NatProfileCache` 连续失败计数（`on_connect_result`/`connect_result_sink`） | 线格式往返/坏包拒绝、策略门三态、失败计数与成功归零、IPv6 回环假网关 Map 全绿；全量测试与层检查通过；真实 IPv6 网关/`FILTER` 选项仍待平台验证 |
 | **v5.25.0** | P5 结构化诊断事件 + `port_mapping_probe` 示例；平台真机/netns 网关矩阵（OpenWrt/miniupnpd/UPnP IGDv2、PCP server、NAT-PMP）、IPv6 pinhole、Android/iOS 本地网络行为、性能/功耗 | 事件/示例单测与示例语法检查通过；全量测试、层检查通过；真实网关/移动端/ASan 在云主机 **BLOCKED**（见 §18，假网关证据见测试） |
 
 依赖：v5.21.0 的 NAT 发现缓存/报告/候选策略（`NatProfileCache`、`EvaluateNatLinkStrategy`、`ApplyNatPolicyToCandidates`）与本计划直接衔接；`PLAN-HTTP-WS-TLS-AUDIT` 不受影响（UPnP SOAP 不新增 `p2p → web` 依赖）。
@@ -417,3 +418,36 @@ struct mapping_lease {
 | Android/iOS 本地网络权限拒绝（`UV_EACCES`） | **BLOCKED** | 发现失败 `UV_EACCES` 事件/回退路径单测；平台权限需真机 |
 | Wi-Fi/蜂窝切换 network generation | **BLOCKED** | `InvalidateOnNetworkChange()` 单测（清理缓存/熔断/租约并发 `MappingLost`、generation 递增） |
 | 移动端性能/功耗与直连成功率提升 | **BLOCKED** | 无真机/真实网关流量，未测量，不给出数字 |
+
+## 19. 落地记录（v5.26.0，2026-12-28）
+
+### 19.1 PCP `THIRD_PARTY`（opcode 3，受控）
+
+- 类型与线格式（`include/uvpp/p2p/nat.h` / `src/p2p/nat.cc`）：`PcpThirdPartyRequest`（protocol/internal_port/suggested_external_port/lifetime/third_party/third_party_port）、`PcpThirdPartyReply`（result/code/lifetime/internal_port/external_port/external_address/third_party/third_party_port）；`PcpEncodeThirdParty` / `PcpDecodeThirdParty` 固定 80 字节，沿用 PEER 的 24 字节公共头（version/opcode/lifetime/client/nonce/protocol/ports），末尾地址段语义换成第三方内部地址。
+- 策略：`pcp_peer_policy{allow_third_party=false, third_party_allowlist}`；`Pcp::ThirdParty()` 三道门——未开启、地址/端口未命中白名单（IP 相同端口不同也不算命中）、参数非法——分别 `UV_EACCES`/`UV_EACCES`/`UV_EINVAL`，只有全过才发包。这样即使误开开关，也不会把本机变成任意第三方的打洞跳板。
+- 主 socket 分流：`p2p::Socket::Impl::Dispatch` 的网关 PCP 应答判定从 `opcode<=2` 扩到 `<=3`，THIRD_PARTY 应答不会误落 KCP/未知分支。
+
+### 19.2 主 socket 的 PCP IPv6 pinhole
+
+- `Socket::Impl::PcpMapPort` 去掉 `target.family() != AF_INET → UV_ENOTSUP`；新增 `LocalAddressToward()`：IPv4 直接走 `LocalIpv4Toward()`，IPv6 用一个临时 connected UDP socket 让内核给出源地址（`Endpoint` 没有 `ParseIpv6`，这条路不猜地址）。
+- PCP 请求与应答的 client 地址按实际族编码/校验（`PcpClientAddress` 原生 16 字节），`net::Mapping::external_address` 可为 IPv6；回环假网关用例实测外部地址 `2001:db8::7`、外部端口 42000。
+
+### 19.3 映射结果并入 `NatProfileCache`
+
+- `port_mapper_options::on_connect_result(bool success, std::uint64_t now_ns)`：映射添加成功后 `true`，续期成功后 `true`，`Map()` 全协议失败后 `false`，`EmitLost()`（续期失败/到期/网络变化/net-loss 路径）后 `false`。
+- `NatProfileCache::connect_result_sink()` 把 `RecordConnectResult` 绑成该回调：`options.on_connect_result = cache.connect_result_sink();`。端口映射失败与 P2P 连接失败共用同一连续失败窗口，`NeedsReprobe()` 的 `kConsecutiveFailures` 口径不再有两份账。
+- 头文件方向：`nat_discovery.h` 已经包含 `port_mapper.h`，所以后者只声明 `std::function`，不引入前者，避免成环。
+
+### 19.4 本版边界（未做，写明留给后续）
+
+- PCP `FILTER` 仍只是策略开关，未上线 `FILTER` 选项的线格式。
+- IPv6 SSDP（`[FF02::C]`）发现未实现，IPv6 网关目前只能显式给出或由路由表 `/proc/net/ipv6_route` 后续补齐。
+- IPv6 PCP 只在本机回环假网关上实测，运营商 IPv6 网关（DHCPv6-PD 后 pinhole 行为）仍待平台验证。
+- `on_connect_result` 只记失败，不决定何时重测；重测节奏仍由宿主按 `NatProfileCache::NeedsReprobe()` 调度。
+
+## 20. v5.26.0 实测记录（2026-12-28，Linux x86_64 云主机）
+
+- 新增/修改：`include/uvpp/p2p/nat.h`、`src/p2p/nat.cc`、`include/uvpp/p2p/port_mapper.h`、`src/p2p/port_mapper.cc`、`include/uvpp/p2p/nat_discovery.h`、`src/p2p/nat_discovery.cc`、`src/p2p/p2p.cc`、`tests/unit/p2p/test_port_mapping_v526.cc`、`CMakeLists.txt`、`include/uvpp/version.h`（5.26.0）、`CHANGELOG.md`、`docs/{PLAN-PORT-MAPPING,DESIGN,API-REFERENCE}.md`。
+- 定向：`port_mapping_v526` 5 tests, 0 failed（线格式往返、策略门、失败计数、成功回调、IPv6 假网关 Map）；`port_mapper` 回归 12 tests, 0 failed；`nat` 回归通过。
+- 全量：ON（`build-pg`）**1373 tests, 0 failed**；OFF（`build`）**1152 tests, 0 failed**；`check_layers.py`（0 new / 42 grandfathered）、`check_include_guards.py`（全部 `#pragma once`）通过。
+- 平台矩阵：与 §18 相同仍为 BLOCKED（无物理路由器/无 Android·iOS 真机/无 netns 权限）；本版新增的 IPv6 证据仅限回环假网关，不代替真机结论。

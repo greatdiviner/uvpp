@@ -1,3 +1,18 @@
+## 5.26.0 — 2026-12-28
+
+### p2p：PCP THIRD_PARTY、主 socket 的 PCP IPv6 pinhole，以及映射结果并入 NAT 重测计数（PLAN-PORT-MAPPING §19）
+
+- **PCP THIRD_PARTY（opcode 3，受控）**（`include/uvpp/p2p/nat.h` / `src/p2p/nat.cc`）：
+  - 新增 `PcpThirdPartyRequest` / `PcpThirdPartyReply` 与公开线格式 `PcpEncodeThirdParty` / `PcpDecodeThirdParty`（80 字节，复用 PEER 的 24 字节公共头布局，末段地址改为第三方内部地址）。
+  - `pcp_peer_policy` 新增 `allow_third_party`（默认 `false`）与 `third_party_allowlist`；`Pcp::ThirdParty()` 在未启用或地址/端口未精确命中白名单时直接返回 `UV_EACCES`，不发包。
+  - `p2p::Socket` 主 socket 的收包分流把网关 PCP 应答的 opcode 识别范围扩到 `0..3`，THIRD_PARTY 应答不会落到 KCP/未知分支。
+- **主 socket PCP IPv6（pinhole）**（`src/p2p/p2p.cc`）：`PcpMapPort` 不再对 `AF_INET6` 网关返回 `UV_ENOTSUP`；新增 `LocalAddressToward()`（用一次性 connected UDP socket 让内核选源地址，IPv4 走原 `LocalIpv4Toward`），PCP 请求/应答的 client 地址按实际族编码与校验，`net::Mapping::external_address` 可为 IPv6。
+- **映射结果并入 `NatProfileCache` 失败计数**（`port_mapper.h` / `port_mapper.cc` / `nat_discovery.h`）：`port_mapper_options::on_connect_result` 在映射添加/续期成功时回调 `(true, now_ns)`，映射最终失败与租约丢失（`EmitLost`）时回调 `(false, now_ns)`；`NatProfileCache::connect_result_sink()` 直接把 `RecordConnectResult` 绑成该回调，端口映射失败与 P2P 连接失败共用同一套连续失败窗口，不再各记一份账。为避免 `nat_discovery.h`（已包含 `port_mapper.h`）成环，`port_mapper.h` 只暴露 `std::function`，不引入该头。
+- **测试**（新增 `tests/unit/p2p/test_port_mapping_v526.cc`，5 项）：THIRD_PARTY 线格式往返与坏 nonce/坏 opcode/截断/请求误认拒绝；THIRD_PARTY 策略门（默认 `EACCES`、空白名单 `EACCES`、白名单命中后确实发包、仅端口不同仍 `EACCES`）；映射失败/丢失把失败计入 `NatProfileCache`（`consecutive_failures` 上升、成功后归零）；成功路径回调 `true`；IPv6 回环假 PCP 网关上的 `Map` 往返（外部地址为 `2001:db8::7`、端口 42000）。
+- **文档/版本**：`docs/PLAN-PORT-MAPPING.md`（§19 落地记录、§20 实测、排期表新增 v5.26.0 行）、`docs/DESIGN.md`、`docs/API-REFERENCE.md`、`include/uvpp/version.h`（5.26.0）。
+- **实测（Linux x86_64，版本串 `5.26.0`）**：`port_mapping_v526` 5 tests, 0 failed；`port_mapper` 12 tests, 0 failed；ON 全量 1373 tests, 0 failed；OFF 全量 1152 tests, 0 failed。
+- **本版边界**：THIRD_PARTY 的 `FILTER` 选项仍未上线格式（仅策略开关）；IPv6 SSDP 发现未做；IPv6 PCP 只在 `nat::Pcp` 与主 socket 的 MAP 路径实跑过回环假网关，真实运营商 IPv6 网关仍待平台验证；`NatProfileCache` 的失败只计数，何时重测仍由宿主调用 `NeedsReprobe()` 决定。
+
 ## 5.25.0 — 2026-12-28
 
 ### WebSocket 读路径：整帧直接借用，省掉每消息一次拷贝

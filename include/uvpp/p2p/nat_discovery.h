@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -87,6 +88,10 @@ class UVPP_API NatProfileCache {
   void RecordConnectResult(bool success, std::uint64_t now_ns);
   /// Active consecutive failure count at |now_ns| (0 after success/window expiry).
   std::uint32_t consecutive_failures(std::uint64_t now_ns) const;
+  /// 把 `RecordConnectResult` 绑成回调，供 `port_mapper_options::on_connect_result`
+  /// 使用，让端口映射失败/丢失直接计入本缓存的连续失败计数（不新增第二套账）。
+  /// 返回值持有 `this`，缓存必须先于回调的使用者存活。
+  std::function<void(bool, std::uint64_t)> connect_result_sink();
   /// Reason a caller should re-probe this family; kNone means cache is fresh.
   nat_reprobe_reason ReprobeReason(bool ipv6, std::uint64_t now_ns) const;
   bool NeedsReprobe(bool ipv6, std::uint64_t now_ns) const;

@@ -145,8 +145,16 @@ void PortMapper::EmitEvent(mapping_event event) const {
   options_.on_mapping_event(event);
 }
 
+void PortMapper::ReportConnectResult(bool success) const {
+  if (!options_.on_connect_result) {
+    return;
+  }
+  options_.on_connect_result(success, clock::uptime_ns().value_or(0));
+}
+
 void PortMapper::EmitLost(int reason, bool expired) {
   ++stats_.lost_events;
+  ReportConnectResult(false);
   mapping_lost_event event;
   event.protocol = lease_.protocol;
   event.reason = reason;
@@ -635,6 +643,7 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
     added.lifetime_seconds = lease_.mapping.lifetime_seconds;
     added.lease = lease_;
     EmitEvent(added);
+    ReportConnectResult(true);
     ScheduleAutoRenew();
     if (options_.on_mapping_updated) {
       options_.on_mapping_updated(lease_);
@@ -649,6 +658,7 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
                                    mapping_protocol::kUnknown, nullptr, request, last_error,
                                    started_ns);
   EmitEvent(failed);
+  ReportConnectResult(false);
   co_return Error(last_error);
 }
 
@@ -708,6 +718,7 @@ Task<Result<mapping_lease>> PortMapper::Renew(CancelToken token) {
     renewed_event.lifetime_seconds = lease_.mapping.lifetime_seconds;
     renewed_event.lease = lease_;
     EmitEvent(renewed_event);
+    ReportConnectResult(true);
     ScheduleAutoRenew();
     if (options_.on_mapping_updated) {
       options_.on_mapping_updated(lease_);

@@ -579,6 +579,88 @@ std::optional<nat::PcpPeerReply> PcpDecodePeerWire(std::string_view nonce, const
   return reply;
 }
 
+// --- PCP THIRD_PARTY (opcode 3): PEER's layout, but the last address is the
+// *third party's* internal address. Only emitted under an explicit policy (see
+// `Pcp::ThirdParty`); the wire helper itself stays policy-free so tests can drive
+// a fake gateway.
+
+constexpr std::uint8_t kPcpOpcodeThirdParty = 3;
+constexpr std::size_t kPcpThirdPartySize = 80;
+
+std::string PcpEncodeThirdPartyWire(const nat::PcpThirdPartyRequest& request,
+                                    std::string_view nonce, const Endpoint& local) {
+  if (nonce.size() != kPcpNonceSize || !local.valid() || !request.third_party.valid() ||
+      request.internal_port == 0) {
+    return {};
+  }
+  std::string out;
+  out.push_back(static_cast<char>(kPcpVersion));
+  out.push_back(static_cast<char>(kPcpOpcodeThirdParty));  // R=0
+  out.push_back(0);
+  out.push_back(0);
+  PutU32(out, request.lifetime_seconds);
+  out.append(PcpClientAddress(local));
+  out.append(nonce);
+  out.push_back(static_cast<char>(request.protocol == nat::Protocol::kTcp ? 6 : 17));
+  out.append(3, '\0');
+  PutU16(out, request.internal_port);
+  PutU16(out, request.suggested_external_port);
+  out.append(16, '\0');  // suggested external IP: gateway picks
+  const auto third = PcpAddressBytes(request.third_party);
+  out.append(reinterpret_cast<const char*>(third.data()), third.size());
+  PutU16(out, request.third_party_port == 0 ? request.third_party.port()
+                                            : request.third_party_port);
+  out.append(2, '\0');
+  return out;
+}
+
+std::optional<nat::PcpThirdPartyReply> PcpDecodeThirdPartyWire(std::string_view nonce,
+                                                              const Endpoint& local,
+                                                              std::string_view payload) {
+  if (nonce.size() != kPcpNonceSize || payload.size() < kPcpThirdPartySize) {
+    return std::nullopt;
+  }
+  if (static_cast<std::uint8_t>(payload[0]) != kPcpVersion) {
+    return std::nullopt;
+  }
+  const auto flags = static_cast<std::uint8_t>(payload[1]);
+  if ((flags & 0x80) == 0 || (flags & 0x7F) != kPcpOpcodeThirdParty) {
+    return std::nullopt;
+  }
+  const std::string expected_client = PcpClientAddress(local);
+  if (std::memcmp(payload.data() + 8, expected_client.data(), expected_client.size()) != 0) {
+    return std::nullopt;
+  }
+  if (std::memcmp(payload.data() + kPcpHeaderSize, nonce.data(), nonce.size()) != 0) {
+    return std::nullopt;
+  }
+  nat::PcpThirdPartyReply reply;
+  reply.result = static_cast<std::uint8_t>(payload[3]);
+  reply.code = nat::PcpResultCode(reply.result);
+  reply.lifetime = GetU32(payload, 4);
+  reply.internal_port = GetU16(payload, 40);
+  reply.external_port = GetU16(payload, 42);
+  reply.third_party_port = GetU16(payload, 76);
+  if (reply.result == 0) {
+    const auto* external = reinterpret_cast<const std::uint8_t*>(payload.data()) + 44;
+    const auto* third = reinterpret_cast<const std::uint8_t*>(payload.data()) + 60;
+    if (local.valid() && local.family() == AF_INET) {
+      if (!IsIpv4Mapped(external) || !IsIpv4Mapped(third)) {
+        return std::nullopt;
+      }
+      reply.external_address = Ipv4FromBytes(external + 12, reply.external_port);
+      reply.third_party = Ipv4FromBytes(third + 12, reply.third_party_port);
+    } else {
+      reply.external_address = PcpAddressFromBytes(external, reply.external_port);
+      reply.third_party = PcpAddressFromBytes(third, reply.third_party_port);
+      if (!reply.external_address.valid() || !reply.third_party.valid()) {
+        return std::nullopt;
+      }
+    }
+  }
+  return reply;
+}
+
 std::string MakePcpNonce() {
   std::uint64_t first = 0;
   std::uint64_t second = 0;
@@ -640,6 +722,40 @@ Task<Result<nat::PcpPeerReply>> PcpPeer(Session& session, const nat::PcpPeerRequ
   Result<std::string> answer = co_await session.RoundTrip(wire, token, accept);
   UVPP_TRY(reply, std::move(answer));
   std::optional<nat::PcpPeerReply> decoded = PcpDecodePeerWire(nonce, local, *reply);
+  if (!decoded.has_value()) {
+    co_return Error(UV_EPROTO);
+  }
+  const int error = nat::PcpResultError((*decoded).result);
+  if (error != 0) {
+    co_return Error(error);
+  }
+  if ((*decoded).internal_port != request.internal_port) {
+    co_return Error(UV_EPROTO);
+  }
+  co_return *decoded;
+}
+
+Task<Result<nat::PcpThirdPartyReply>> PcpThirdParty(Session& session,
+                                                      const nat::PcpThirdPartyRequest& request,
+                                                      CancelToken token) {
+  const std::string nonce = MakePcpNonce();
+  if (nonce.empty()) {
+    co_return Error(UV_EIO);
+  }
+  const Endpoint gateway = session.gateway;
+  const Endpoint local = session.local;
+  const std::string wire = PcpEncodeThirdPartyWire(request, nonce, local);
+  if (wire.empty()) {
+    co_return Error(UV_EINVAL);
+  }
+  std::string_view nonce_view(nonce);
+  auto accept = [gateway, local, nonce_view](const Endpoint& from, std::string_view payload) {
+    return from == gateway && PcpDecodeThirdPartyWire(nonce_view, local, payload).has_value();
+  };
+  Result<std::string> answer = co_await session.RoundTrip(wire, token, accept);
+  UVPP_TRY(reply, std::move(answer));
+  std::optional<nat::PcpThirdPartyReply> decoded =
+      PcpDecodeThirdPartyWire(nonce, local, *reply);
   if (!decoded.has_value()) {
     co_return Error(UV_EPROTO);
   }
@@ -1215,6 +1331,55 @@ void Pcp::SetPeerPolicy(pcp_peer_policy policy) noexcept { impl_->policy = std::
 
 const pcp_peer_policy& Pcp::peer_policy() const noexcept { return impl_->policy; }
 
+namespace {
+
+/// Rebuild an endpoint named by an IP-only `Endpoint` plus a port.  `Endpoint`
+/// carries the port in its own field, but a "bare address" from config may come
+/// with port 0; the caller's explicit port then wins.
+Endpoint WithPort(const Endpoint& address, std::uint16_t port) {
+  if (address.port() != 0) {
+    return address;
+  }
+  std::string host = address.ToString();
+  const std::size_t colon = host.rfind(':');
+  if (colon != std::string::npos) {
+    host.resize(colon);
+  }
+  if (host.find(':') != std::string::npos) {
+    host = "[" + host + "]";
+  }
+  return Endpoint::FromString((host + ":" + std::to_string(port)).c_str(), 0);
+}
+
+/// Exact IP + port membership.  A whitelist entry with port 0 means "any port".
+bool Allowlisted(const std::vector<Endpoint>& allowlist, const Endpoint& target) {
+  if (!target.valid()) {
+    return false;
+  }
+  const std::string target_text = target.ToString();
+  const std::size_t tcol = target_text.rfind(':');
+  const std::string target_bare =
+      tcol == std::string::npos ? target_text : target_text.substr(0, tcol);
+  for (const Endpoint& candidate : allowlist) {
+    if (!candidate.valid() || candidate.family() != target.family()) {
+      continue;
+    }
+    if (candidate.port() != 0 && candidate.port() != target.port()) {
+      continue;
+    }
+    const std::string candidate_text = candidate.ToString();
+    const std::size_t ccol = candidate_text.rfind(':');
+    const std::string candidate_bare =
+        ccol == std::string::npos ? candidate_text : candidate_text.substr(0, ccol);
+    if (candidate_bare == target_bare) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 Task<Result<PcpPeerReply>> Pcp::Peer(const PcpPeerRequest& request, CancelToken token) {
   if (!impl_->policy.allow_peer) {
     co_return Error(UV_EACCES);
@@ -1260,6 +1425,29 @@ Task<Result<PcpPeerReply>> Pcp::Peer(const PcpPeerRequest& request, CancelToken 
     co_return Error(UV_EACCES);
   }
   co_return co_await PcpPeer(impl_->session, request, token);
+}
+
+Task<Result<PcpThirdPartyReply>> Pcp::ThirdParty(const PcpThirdPartyRequest& request,
+                                                    CancelToken token) {
+  // Off by default: a gateway mapping on behalf of a third party is exactly the
+  // primitive a NAT-traversal amplifier needs, so it takes an explicit opt-in plus
+  // an exact address/port whitelist hit.
+  if (!impl_->policy.allow_third_party) {
+    co_return Error(UV_EACCES);
+  }
+  if (!request.third_party.valid() || request.internal_port == 0) {
+    co_return Error(UV_EINVAL);
+  }
+  const std::uint16_t port =
+      request.third_party_port == 0 ? request.third_party.port() : request.third_party_port;
+  if (port == 0) {
+    co_return Error(UV_EINVAL);
+  }
+  const Endpoint target = WithPort(request.third_party, port);
+  if (!target.valid() || !Allowlisted(impl_->policy.third_party_allowlist, target)) {
+    co_return Error(UV_EACCES);
+  }
+  co_return co_await PcpThirdParty(impl_->session, request, token);
 }
 
 pcp_result_code PcpResultCode(std::uint8_t raw) noexcept {
@@ -1329,6 +1517,17 @@ std::optional<PcpPeerReply> PcpDecodePeer(std::string_view nonce, const Endpoint
     return std::nullopt;
   }
   return PcpDecodePeerWire(nonce, client, payload);
+}
+
+std::string PcpEncodeThirdParty(const PcpThirdPartyRequest& request, std::string_view nonce,
+                                const Endpoint& client) {
+  return PcpEncodeThirdPartyWire(request, nonce, client);
+}
+
+std::optional<PcpThirdPartyReply> PcpDecodeThirdParty(std::string_view nonce,
+                                                      const Endpoint& client,
+                                                      std::string_view payload) {
+  return PcpDecodeThirdPartyWire(nonce, client, payload);
 }
 
 std::string PcpEncodeMap(const MappingRequest& request, std::string_view nonce,

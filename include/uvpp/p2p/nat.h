@@ -222,11 +222,42 @@ UVPP_API std::optional<PcpPeerReply> PcpDecodePeer(std::string_view nonce,
                                                    const Endpoint& client,
                                                    std::string_view payload);
 
-/// PEER 的显式策略：默认全部关闭；开启 `allow_peer` 后仍要求对端精确命中的白名单。
+/// THIRD_PARTY：为**第三方**内部地址建映射（RFC 6887 §14.3）。默认拒绝；开启后
+/// 仍要求第三方地址精确命中的白名单，避免本机被当作他人的打洞跳板。
+struct PcpThirdPartyRequest {
+  Protocol protocol = Protocol::kUdp;
+  std::uint16_t internal_port = 0;
+  std::uint16_t suggested_external_port = 0;
+  std::uint32_t lifetime_seconds = 3600;
+  Endpoint third_party;                ///< 第三方内部地址（IPv4 或 IPv6）
+  std::uint16_t third_party_port = 0;  ///< 0 = 用 third_party.port()
+};
+
+struct PcpThirdPartyReply {
+  std::uint8_t result = 0;
+  pcp_result_code code = pcp_result_code::kSuccess;
+  std::uint32_t lifetime = 0;
+  std::uint16_t internal_port = 0;
+  std::uint16_t external_port = 0;
+  Endpoint external_address;
+  Endpoint third_party;
+  std::uint16_t third_party_port = 0;
+};
+
+UVPP_API std::string PcpEncodeThirdParty(const PcpThirdPartyRequest& request,
+                                         std::string_view nonce, const Endpoint& client);
+UVPP_API std::optional<PcpThirdPartyReply> PcpDecodeThirdParty(std::string_view nonce,
+                                                              const Endpoint& client,
+                                                              std::string_view payload);
+
+/// PEER/THIRD_PARTY 的显式策略：默认全部关闭；开启后仍要求目标精确命中的白名单。
 struct pcp_peer_policy {
   bool allow_peer = false;
   std::vector<Endpoint> peer_allowlist;
   bool allow_filter = false;  ///< 预留；FILTER 按白名单受控开放
+  /// THIRD_PARTY：默认关闭（`ThirdParty()` 直接 `UV_EACCES`），开启后仍查白名单。
+  bool allow_third_party = false;
+  std::vector<Endpoint> third_party_allowlist;
 };
 
 /// Transport knobs shared by both protocols.
@@ -342,6 +373,11 @@ class UVPP_API Pcp final : public std::enable_shared_from_this<Pcp> {
   /// 受控 PEER（opcode 2）：仅在 `peer_policy().allow_peer` 且 `request.remote`
   /// 精确命中白名单时发出；否则返回 `UV_EACCES`。
   Task<Result<PcpPeerReply>> Peer(const PcpPeerRequest& request, CancelToken token = {});
+
+  /// THIRD_PARTY（受控）：默认 `UV_EACCES`；仅 `allow_third_party` 且第三方地址/端口
+  /// 命中 `third_party_allowlist` 时发包。
+  Task<Result<PcpThirdPartyReply>> ThirdParty(const PcpThirdPartyRequest& request,
+                                              CancelToken token = {});
 
   void SetPeerPolicy(pcp_peer_policy policy) noexcept;
   const pcp_peer_policy& peer_policy() const noexcept;

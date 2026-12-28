@@ -154,6 +154,12 @@ struct port_mapper_options {
   /// 结构化诊断事件回调（可选；用于对接日志/指标/探针示例）。在 loop 线程同步调用。
   std::function<void(const mapping_event&)> on_mapping_event;
 
+  /// 与 NAT 重测计数联动（可选）：映射成功/续期成功回调 `(true, now_ns)`，映射最终
+  /// 失败与租约丢失回调 `(false, now_ns)`。p2p 层不引入 `nat_discovery.h`（它已经
+  /// 包含本头，反向包含会成环），调用方用 `NatProfileCache::connect_result_sink()`
+  /// 直接桥接即可：`options.on_connect_result = cache.connect_result_sink();`
+  std::function<void(bool success, std::uint64_t now_ns)> on_connect_result;
+
   /// 熔断时长：不支持/拒绝走长熔断，超时走短熔断，其余中等。
   std::uint64_t circuit_unsupported_ns = 30ULL * 60ULL * 1000000000ULL;
   std::uint64_t circuit_timeout_ns = 30ULL * 1000000000ULL;
@@ -231,6 +237,7 @@ class UVPP_API PortMapper final : public std::enable_shared_from_this<PortMapper
   void ScheduleAutoRenew();
   void CancelAutoRenew();
   void EmitLost(int reason, bool expired);
+  void ReportConnectResult(bool success) const;
   void EmitEvent(mapping_event event) const;
   static Task<void> AutoRenewTask(std::shared_ptr<PortMapper> self);
 

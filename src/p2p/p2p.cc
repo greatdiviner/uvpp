@@ -158,6 +158,9 @@ struct Socket::Impl {
                                std::chrono::milliseconds timeout, int attempts,
                                CancelToken token);
   Task<Result<Endpoint>> LocalIpv4Toward(const Endpoint& destination);
+  /// Local source address the main socket would use toward |destination|, for either
+  /// family. Port is 0: PCP echoes an address, not a port.
+  Task<Result<Endpoint>> LocalAddressToward(const Endpoint& destination);
   Task<Result<nat::Mapping>> PcpMapPort(nat::Protocol transport,
                                         std::uint16_t suggested_external_port,
                                         std::uint32_t lifetime_seconds,
@@ -196,7 +199,7 @@ void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
   //     gateway.  PCP and NAT-PMP share UDP 5351, distinguished by the first
   //     byte (2 vs 0).
   if (gateway_resolved && from == gateway && data.size() >= 24 && bytes[0] == 2 &&
-      (bytes[1] & 0x80) != 0 && (bytes[1] & 0x7F) <= 2) {
+      (bytes[1] & 0x80) != 0 && (bytes[1] & 0x7F) <= 3) {
     ++stats.nat;
     Inbox box{from, std::string(data)};
     (void)inbox->TrySend(std::move(box));
@@ -459,6 +462,35 @@ Task<Result<Endpoint>> Socket::Impl::LocalIpv4Toward(const Endpoint& destination
   co_return out;
 }
 
+Task<Result<Endpoint>> Socket::Impl::LocalAddressToward(const Endpoint& destination) {
+  if (destination.valid() && destination.family() == AF_INET) {
+    co_return co_await LocalIpv4Toward(destination);
+  }
+  // IPv6: no `ParseIpv6` helper exists, so let the kernel pick the source by asking a
+  // throwaway connected socket - same trick `LocalIpv4Toward` uses for IPv4.
+  Endpoint target = destination;
+  if (!target.valid()) {
+    UVPP_TRY(resolved, ResolveGateway());
+    target = *resolved;
+  }
+  if (!target.valid()) {
+    co_return Error(UV_EADDRNOTAVAIL);
+  }
+  int create_error = 0;
+  auto probe = Udp::Create(loop, &create_error);
+  if (!probe) {
+    co_return Error(create_error);
+  }
+  if (const int rc = probe->Connect(target); rc < 0) {
+    co_return Error(rc);
+  }
+  const Endpoint bound = probe->Local();
+  if (!bound.valid() || bound.family() != target.family()) {
+    co_return Error(UV_EADDRNOTAVAIL);
+  }
+  co_return bound;
+}
+
 Task<Result<nat::Mapping>> Socket::Impl::PcpMapPort(nat::Protocol transport,
                                                      std::uint16_t suggested_external_port,
                                                      std::uint32_t lifetime_seconds,
@@ -469,10 +501,10 @@ Task<Result<nat::Mapping>> Socket::Impl::PcpMapPort(nat::Protocol transport,
   }
   UVPP_TRY(gateway_endpoint, ResolveGateway());
   const Endpoint target = *gateway_endpoint;
-  if (target.family() != AF_INET) {
+  if (!target.valid() || (target.family() != AF_INET && target.family() != AF_INET6)) {
     co_return Error(UV_ENOTSUP);
   }
-  UVPP_TRY(local_v4, co_await LocalIpv4Toward(target));
+  UVPP_TRY(local_client, co_await LocalAddressToward(target));
   std::string nonce(12, '\0');
   std::uint64_t first = 0;
   std::uint64_t second = 0;
@@ -490,7 +522,7 @@ Task<Result<nat::Mapping>> Socket::Impl::PcpMapPort(nat::Protocol transport,
   request.internal_port = local.port();
   request.suggested_external_port = suggested_external_port;
   request.lifetime_seconds = lifetime_seconds;
-  const std::string wire = nat::PcpEncodeMap(request, nonce, *local_v4);
+  const std::string wire = nat::PcpEncodeMap(request, nonce, *local_client);
   if (wire.empty()) {
     co_return Error(UV_EINVAL);
   }
@@ -514,7 +546,7 @@ Task<Result<nat::Mapping>> Socket::Impl::PcpMapPort(nat::Protocol transport,
       if ((*datagram).from != target) {
         continue;
       }
-      auto decoded = nat::PcpDecodeMap(nonce_view, *local_v4, (*datagram).payload);
+      auto decoded = nat::PcpDecodeMap(nonce_view, *local_client, (*datagram).payload);
       if (!decoded.has_value()) {
         continue;
       }
