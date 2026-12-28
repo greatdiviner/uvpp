@@ -1,3 +1,19 @@
+## 5.30.0 — 2026-12-28
+
+### 示例：`pooled_ws_server`——每 worker 一个 loop、一个监听器、一个端口
+
+- **新增 `examples/web/pooled_ws_server.cc`**（`uvpp_example_pooled_ws_server`，随 `UVPP_HTTP` 构建）：
+  `LoopPool::Options{.workers = N}` 起 N 个 loop，每个 loop 上 `TcpListener::Listen(loop, endpoint,
+  {.reuse_port = true})` 绑**同一端口**，`Accept()` 循环把连接交给本 loop 的回声协程；
+  回声走借用读 + 快速写（`ReadMessageView` / `WriteMessageFast`），无分配、无协程帧。
+  参数 `--port` / `--workers`（默认 2），任一 worker 绑定失败即整体退出并打印原因。
+- **本版实测（Linux x86_64，`nproc=2`，客户端绑 cpu1）**：`--workers 1` 79,541 qps，
+  `--workers 2` 134,636 qps，均 `errors=0`；两个 worker 各自的 `accepting on` 都打印到，
+  说明同一端口上两个监听器共存、内核在分发。
+  **2 核不足以判扩展效率**（2 worker 时服务端与客户端抢核），需要 4 核以上；判据见 `docs/BENCH-E2E.md`。
+- **与本库其它示例的关系**：`websocket_echo` 是单 loop 的教学版；本示例是它的多核版，
+  除 `LoopPool` + `reuse_port` 外没有第三处差异，便于对照。
+
 ## 5.29.0 — 2026-12-28
 
 ### web：`ServerOptions::reuse_port`，让 `http::Server` 能按 worker 水平扩展
