@@ -11,6 +11,7 @@
 
 #include <uvpp/core/error.h>
 
+#include <uvpp/core/detail/sha256_accel.h>
 #include <uvpp/core/detail/sha256_scalar.h>
 
 #if defined(UVPP_HAS_CRYPTO)
@@ -261,7 +262,7 @@ class Sha256Hasher final : public Hasher {
 /// 这里用标量实现保可用性；加密开启的构建永远走 OpenSSL（大块快 7x）。
 class Sha256Hasher final : public Hasher {
  public:
-  Sha256Hasher() = default;
+  Sha256Hasher() { detail::sha256_accel::InstallAccel(); }
   ~Sha256Hasher() override = default;
 
   Sha256Hasher(const Sha256Hasher&) = delete;
@@ -374,6 +375,7 @@ Result<std::string> Digest(Algorithm algorithm, std::span<const std::byte> data)
 #endif
 #if !defined(UVPP_HAS_CRYPTO)
   if (algorithm == Algorithm::kSha256) {
+    detail::sha256_accel::InstallAccel();
     unsigned char out[detail::kSha256DigestSize];
     detail::Sha256ScalarOneshot(data.data(), data.size(), out);
     return std::string(reinterpret_cast<const char*>(out), sizeof out);

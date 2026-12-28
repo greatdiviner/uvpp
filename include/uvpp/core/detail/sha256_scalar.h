@@ -38,6 +38,17 @@ inline constexpr std::uint32_t kInitialState[8] = {0x6a09e667u, 0xbb67ae85u, 0x3
                                                    0xa54ff53au, 0x510e527fu, 0x9b05688cu,
                                                    0x1f83d9abu, 0x5be0cd19u};
 
+inline void Compress(std::uint32_t state[8], const unsigned char block[kSha256BlockSize]) noexcept;
+
+using CompressFn = void (*)(std::uint32_t state[8], const unsigned char block[64]);
+
+/// 当前生效的压缩函数。默认标量；`sha256_accel.h` 在自检通过后把它换成
+/// SHA-NI / ARM SHA2 版本。用函数内静态变量，避免跨 TU 的初始化顺序问题。
+inline CompressFn& ActiveCompress() noexcept {
+  static CompressFn active = &Compress;
+  return active;
+}
+
 [[nodiscard]] inline std::uint32_t Rotr(std::uint32_t value, unsigned bits) noexcept {
   return (value >> bits) | (value << (32u - bits));
 }
@@ -126,12 +137,12 @@ class Sha256Scalar {
       p += take;
       length -= take;
       if (buffered_ == kSha256BlockSize) {
-        sha256_internal::Compress(state_, buffer_);
+        sha256_internal::ActiveCompress()(state_, buffer_);
         buffered_ = 0;
       }
     }
     while (length >= kSha256BlockSize) {
-      sha256_internal::Compress(state_, p);
+      sha256_internal::ActiveCompress()(state_, p);
       p += kSha256BlockSize;
       length -= kSha256BlockSize;
     }

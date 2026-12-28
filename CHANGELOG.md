@@ -1,3 +1,36 @@
+## 5.36.0 — 2026-12-28
+
+### perf(hash)：crypto-off 下按平台加速 SHA-256（x86 SHA-NI 已实测，ARM SHA2 待验证）
+
+新增 `include/uvpp/core/detail/sha256_accel.h`：标量 / x86 SHA-NI / ARMv8 SHA2 三层，
+运行时探测 + **运行自检**后才接管压缩函数。
+
+- **x86 SHA-NI**（`sha256rnds2` + `sha256msg1/msg2`，已在本机 AMD EPYC 9Y24 实测）：
+  `__builtin_cpu_supports("sha") && ("sse4.1")` 探测，`#pragma GCC target` 隔离编译。
+  1 MiB **220 → 1476 MiB/s**，64 MiB **224 → 1467 MiB/s**（OpenSSL 同机为 1574 / 1655，
+  即达到其 89–94%）。
+- **ARMv8 SHA2**（`vsha256hq/h2q/su0q/su1q`，`target("+crypto")`）：代码已就位，
+  但**本机无 aarch64 工具链与 qemu，未做过编译与运行验证**，故此路径的正确性依赖运行时自检：
+  首次使用前用三条已知向量与标量比对，任何不一致就永久回落到标量。
+- **自检**：`SelfTest()` 覆盖 1/2/4 个压缩块，逐字节比对；`InstallAccel()` 一次性安装。
+
+crypto-off 构建的 PCDN 场景（未链接 libssl/libcrypto）：
+
+| 场景 | 5.34（标量） | 5.35（SHA-NI） | 提升 |
+|---|---|---|---|
+| `sha(file_id)` 100 B | 486.3 ns | **122.1 ns** | 4.0× |
+| `sha(file_id)` 200 B | 954.3 ns | **209.9 ns** | 4.5× |
+| `sha(blockdata)` 64 MiB | 232.1 ms / 276 MiB/s | **46.3 ms / 1382 MiB/s** | 5.0× |
+
+此时 crypto-off 与 crypto-on 的差距只剩约 8%（1382 vs 1534 MiB/s），而加密开启的构建
+依然走 OpenSSL，未受影响（crypto-on 复测：`file_id` 100 B 114 ns、64 MiB 1534 MiB/s）。
+
+正确性：x86 加速路径对 OpenSSL 逐字节比对 21 个长度（含 0、55/56/57、63/64/65、119/120、
+4096、65536、262144、300000），一次性与随机切片流式各一遍，**0 失配**。
+单测：**1138 tests, 0 failed**。
+
+>>>>>>> 5922b35 (perf(hash): per-platform SHA-256 compress for crypto-off builds)
+
 ## 5.35.0 — 2026-12-28
 
 ### p2p：IPv6 SSDP 发现 + IGDv2 IPv6 防火墙针孔，`gateway_discovery_options` 收成平凡可拷贝（PLAN-PORT-MAPPING §21）
@@ -18,6 +51,7 @@
   误删，导致 **只有 `UVPP_FILTER_CRYPTO=ON` 的构建**编译失败（`'HmacTicketSigner' has not been declared`）。
   补回该 `using`，OFF 构建不受影响。
 - **本版边界**：`PortMapper` 仍未按 IPv6 请求自动走 pinhole（pinhole 目前只能由调用方直接用 `UpnpIgd` 驱动）；PCP `FILTER` 选项线格式仍未做；IPv6 SSDP/针孔只在回环假 SSDP + 假 SOAP 上验证，真实运营商 IPv6 网关与 OpenWrt/FRITZ!Box 差异待平台验证。
+
 ## 5.34.0 — 2026-12-28
 
 ### feat(hash)：crypto-off 构建内置标量 SHA-256——40 个红用例清零
