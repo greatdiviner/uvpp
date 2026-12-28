@@ -12,7 +12,7 @@
 #include <uvpp/core/error.h>
 
 #if defined(UVPP_HAS_CRYPTO)
-#include <openssl/sha.h>
+#include <openssl/evp.h>
 #endif
 
 namespace uvpp {
@@ -193,12 +193,12 @@ class Xxh64Hasher final : public Hasher {
 #if defined(UVPP_HAS_CRYPTO)
 class Sha256Hasher final : public Hasher {
  public:
-  // The low-level API, not EVP: on this compiler/OpenSSL pair EVP's provider
-  // dispatch costs ~1 us per call and caps 1 MiB hashing at ~748 MiB/s, while
-  // SHA256_Init/Update/Final reaches ~1460 MiB/s on the same buffer. `SHA256_CTX`
-  // is a plain struct, so the hasher owns it inline and allocates nothing.
-  Sha256Hasher() { Reset(); }
-  ~Sha256Hasher() override = default;
+  Sha256Hasher() : context_(EVP_MD_CTX_new()) { Reset(); }
+  ~Sha256Hasher() override {
+    if (context_ != nullptr) {
+      EVP_MD_CTX_free(context_);
+    }
+  }
 
   Sha256Hasher(const Sha256Hasher&) = delete;
   Sha256Hasher& operator=(const Sha256Hasher&) = delete;
@@ -206,13 +206,13 @@ class Sha256Hasher final : public Hasher {
   Algorithm algorithm() const noexcept override { return Algorithm::kSha256; }
 
   Result<void> Update(std::span<const std::byte> data) override {
-    if (poisoned_) {
-      return Error(UV_EIO);
+    if (context_ == nullptr || poisoned_) {
+      return Error(UV_ENOMEM);
     }
     if (data.empty()) {
       return Result<void>{};
     }
-    if (SHA256_Update(&context_, data.data(), data.size()) != 1) {
+    if (EVP_DigestUpdate(context_, data.data(), data.size()) != 1) {
       poisoned_ = true;
       return Error(UV_EIO);
     }
@@ -220,21 +220,25 @@ class Sha256Hasher final : public Hasher {
   }
 
   Result<std::string> Finish() override {
-    if (poisoned_) {
-      return Error(UV_EIO);
+    if (context_ == nullptr || poisoned_) {
+      return Error(poisoned_ ? UV_EIO : UV_ENOMEM);
     }
-    unsigned char out[SHA256_DIGEST_LENGTH];
-    if (SHA256_Final(out, &context_) != 1) {
+    unsigned char out[EVP_MAX_MD_SIZE];
+    unsigned int length = 0;
+    if (EVP_DigestFinal_ex(context_, out, &length) != 1) {
       poisoned_ = true;
       return Error(UV_EIO);
     }
-    std::string digest(reinterpret_cast<const char*>(out), SHA256_DIGEST_LENGTH);
+    std::string digest(reinterpret_cast<const char*>(out), length);
     Reset();  // 允许复用：8 KB 粒度的校验不该每片重建 EVP 上下文
     return digest;
   }
 
   void Reset() noexcept override {
-    if (SHA256_Init(&context_) != 1) {
+    if (context_ == nullptr) {
+      return;
+    }
+    if (EVP_DigestInit_ex(context_, EVP_sha256(), nullptr) != 1) {
       poisoned_ = true;
       return;
     }
@@ -242,7 +246,7 @@ class Sha256Hasher final : public Hasher {
   }
 
  private:
-  SHA256_CTX context_{};
+  EVP_MD_CTX* context_ = nullptr;
   bool poisoned_ = false;
 };
 #endif  // UVPP_HAS_CRYPTO
