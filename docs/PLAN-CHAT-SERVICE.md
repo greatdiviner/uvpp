@@ -1,6 +1,7 @@
 # 一次性身份文字聊天室：开发计划（chat-service，P0–P4）
 
-> 规格来源：[UVPP 一次性身份文字聊天室 v1.2 实现方案与分批实施计划](https://my.feishu.cn/docx/Aj5odqqL2ogTuIxhu61cmhTmnOb)（2026-12-29，v1.2）
+> 规格来源：[UVPP 一次性身份文字聊天室 v1.4 实现方案与分批实施计划](https://my.feishu.cn/docx/Aj5odqqL2ogTuIxhu61cmhTmnOb)（2026-12-29，v1.4）
+> 对齐记录：v1.2 → v1.4 的两处口径变更已回写到下面 —— ① 消息长度**只按 UTF-8 字节上限 1200** 校验（取消字符权重 / code point / 换行数等限制）；② 「最近 20 条 / 5 分钟 List 缓冲」改为**最近消息预览窗口**（ZSet，100 条且 30 分钟双裁剪，入房默认下发 30 条，重连按 `last_seq` 尽力补缺口，**不是离线消息**）。
 > 本文效力：**批次与验收以本文为准**（可勾选、可排期）；协议字段、Redis 键细节、算法口径以源文档为准，两者冲突时源文档优先，本文的偏差必须回写源文档。
 > 归属：`chat-service` 是 uvpp **之上**的独立服务，不进入 uvpp 核心库；uvpp 侧只补它需要的原语（见 §2）。
 
@@ -13,13 +14,14 @@
   1. **一次性设备身份**：`peer_id`（公开）+ `peer_secret`（私密，只存 SHA-256 哈希）。清本地数据即永久注销，`peer_id` 回收后**永不复用**；昵称不是身份。
   2. **断线不等于退出**：成员关系绑 `peer_id`，不绑连接、不绑 `node_id`；断线只把状态改 `offline`，重连自动回房且不重复占名额。
   3. **三条回收机制互斥且有优先级**：空房宽限（5 min）→ idle（24 h 无有效互动）→ 僵尸成员（30 天无上线/无互动）；心跳与名片查询**不算**有效互动。
+  4. **最近消息预览窗口不是离线消息**：只保留最近 100 条且最多 30 分钟（先到先裁），入房/重连下发快照，窗口外不补、不报错、无未读计数；房间销毁即删。
 - 与 PCDN 七件套共用基础设施：`registry::`（节点发现）、`config::`（阈值/开关）、`rpc::`（跨节点转发）、`observability::`（日志/指标）。这些在 uvpp 侧已经或正在就位，chat-service 不重复造。
 
 ---
 
 ## 1. 范围（对齐源文档 §2）
 
-**做**：注册/登录（凭证对）、昵称、创建/搜索/邀请码加入、同名房间隔离、人数上限（默认 50，可选 20/50/100，硬上限 200）、文字消息与本地+跨节点 fan-out、断线保留成员、三条回收、最近 20 条短期缓冲、房间名片与列表、公开/私密、限流/长度限制/背压/举报封禁、心跳/重连/指标/健康检查/回收重试。
+**做**：注册/登录（凭证对）、昵称、创建/搜索/邀请码加入、同名房间隔离、人数上限（默认 50，可选 20/50/100，硬上限 200）、文字消息与本地+跨节点 fan-out、断线保留成员、三条回收、最近消息预览窗口（默认 100 条 / 30 分钟，入房下发 30 条）、房间名片与列表、公开/私密、限流/背压/举报封禁、单条文本 UTF-8 字节上限 1200、心跳/重连/指标/健康检查/回收重试。
 
 **不做**：账号体系与跨设备找回、语音（P3）、图片/文件/视频（P4）、永久聊天记录、多标签订阅、端到端加密、移动推送。
 
@@ -58,11 +60,11 @@
 | P0-8 | Redis 落地：身份/凭证索引、房间 info、成员 Hash、在线/节点计数、序号、邀请码、限流、去重 | `store::ChatStore`（接口 + Redis 实现） |
 | P0-9 | 空房 5 分钟宽限 → `destroying` → `room_closed` 通知 → 最终清理；邀请码随之失效 | `recycle::EmptyRoom` |
 | P0-10 | 24 小时 idle 回收：服务端时间校验、回收前二次读取、CAS 状态变更 | `recycle::Idle` |
-| P0-11 | 最近 20 条 / 5 分钟短期消息缓冲（内存 + Redis） | `fanout::RingBuffer` |
-| P0-12 | 敏感词、长度限制、注册/登录/发消息三级限流 | `moderation`、`ratelimit` |
+| P0-11 | 最近消息预览窗口：`chat:room:{R}:ring` ZSet（member=消息 JSON，score=ts_ms），**100 条 + 30 分钟双裁剪**（`ZREMRANGEBYRANK` + `ZREMRANGEBYSCORE`，`EXPIRE 1800` 每次写入续期）；入房下发最近 30 条（`join_snapshot_limit`）；重连按 `last_seq` 窗口内补缺口、窗口外不补不报错；非成员不能读快照 | `fanout::RingWindow` + 裁剪/快照/补缺口用例 |
+| P0-12 | 敏感词；**单条文本只按 UTF-8 字节数校验**（`max_text_utf8_bytes=1200`，超限 `MESSAGE_TOO_LONG` 且不截断；非空、合法 UTF-8、除换行外普通控制字符拒绝；前端 `TextEncoder` 预校验只是体验，服务端必复验）；注册/登录/发消息限流 | `moderation`、`ratelimit` + 字节边界用例（1200 整、超 1 字节、中文/emoji 多字节、纯空白/控制字符） |
 | P0-13 | 多客户端联调脚本/简易网页 | `tools/chat-smoke` |
 
-**P0 退出条件**（逐条可测，取自源文档 §14.P0 验收）：同名房间互不干扰；并发加入不超上限；断线→offline→宽限内重连恢复且不重复占名额；超宽限销毁、超 24h idle 即使有人在线也关闭并收到 `room_closed`；心跳/名片查询不延长 idle；重复 `client_msg_id` 不产生重复消息；慢消费者不阻塞 loop；错误凭证 → `PEER_AUTH_FAILED` 后重注册获得新身份且旧 `peer_id` 不复用；销毁后邀请码失效、同名新房新 `room_id`。
+**P0 退出条件**（逐条可测，取自源文档 §14.P0 验收）：同名房间互不干扰；并发加入不超上限；断线→offline→宽限内重连恢复且不重复占名额；超宽限销毁、超 24h idle 即使有人在线也关闭并收到 `room_closed`；心跳/名片查询不延长 idle；重复 `client_msg_id` 不产生重复消息；慢消费者不阻塞 loop；**1200 字节以内可发（中文约 400 字 / 纯 ASCII 约 1200 字符），超出返回 `MESSAGE_TOO_LONG` 且不截断，绕过前端直连同样被拒**；**窗口超 100 条淘汰最旧、超 30 分钟被时间裁剪；新成员只收快照，重连缺口窗口内可补、窗口外不补不报错**；错误凭证 → `PEER_AUTH_FAILED` 后重注册获得新身份且旧 `peer_id` 不复用；销毁后邀请码失效、同名新房新 `room_id`。
 
 ### P1 多节点、名片、身份回收、僵尸清理
 
@@ -106,16 +108,19 @@ P3：复用聊天长连接传呼叫信令，首版接成熟 WebRTC；媒体走�
 | `chat:peer:retired:secret:{secret_hash}` | Hash | 回收墓碑（有界） | 90 天 |
 | `chat:peer:{peer_id}:route` | Hash | 在线路由（`node_id`/`connection_id`），纯临时 | 心跳续期 |
 | `chat:room:{R}:info` | Hash | 房间字段（含 `empty_since_ts`/`idle_warning_sent`/`owner_node_id`/三个阈值） | 随房间 |
-| `chat:room:{R}:members` | Hash | `peer_id → 状态/加入时间/最后互动` | 随房间 |
-| `chat:room:{R}:card` | Hash | 名片（`member_count`/`online_count`/`active_5m`/`msg_5m`/Top3） | 可重建缓存 |
+| `chat:room:{R}:members` | Hash | `peer_id → 成员 JSON`（nickname/tag/joined_ts/last_seen_ts/last_business_ts/status/last_node_id/last_connection_id） | 随房间 |
+| `chat:room:{R}:online_count` | String | 在线成员数（`INCR`/`DECR`） | 随房间 |
+| `chat:room:{R}:nodes` | Hash | `node_id → 该节点在线成员数`，每 field 15 s（Redis 7.4+ `HEXPIRE`；低版本用 `chat:room:{R}:node:{node_id}` String + `nodes:index` ZSet 清理） | 15 s 续约 |
+| `chat:room:{R}:card` | Hash | 名片（`member_count`/`online_count`/`active_5m`/`msg_5m`/`last_msg_ts`/`creator_nickname`/`top_active_json`/`card_updated_ts`） | 60 s，可重建 |
+| `chat:room:{R}:lease` | String | owner_node_id | 15 s（5 s 续约） |
 | `chat:room:{R}:seq` | String | 消息序号（`INCR`） | 随房间 |
-| `chat:room:{R}:buf` | List | 最近 20 条 / 5 分钟 | 短期 |
-| `chat:room:{R}:nodes` | Set | 有在线成员的节点（跨节点转发只发这些） | 随在线 |
-| `chat:rooms:by-name:{name_hash}` | ZSet | 名称搜索（score = 综合排序分） | 房间销毁时删 |
-| `chat:invite:{code}` | String → room_id | 邀请码（销毁即失效） | 随房间 |
-| `chat:rate:*`、`chat:dedup:*` | — | 三级限流、`client_msg_id` 去重 | 秒/分钟级 |
+| `chat:room:{R}:ring` | ZSet | 最近消息预览窗口：member=消息 JSON，score=ts_ms；**≤100 条且 ≤30 分钟**双裁剪，写入即续期 | `EXPIRE 1800` |
+| `chat:rooms:by-name:{name_hash}` | ZSet | 名称搜索（member=room_id，score=活跃排序分） | 房间销毁时删 |
+| `chat:invite:{invite_code}` | String → room_id | 邀请码（销毁即失效且不复用） | 随房间 |
+| `chat:rl:msg:{peer_id}` / `chat:rl:join:{peer_id}` / `chat:rl:create:{peer_id}` / `chat:rl:login:{ip}` / `chat:rl:ip:{ip}:msg` | — | 用户/行为/IP 限流 | 秒/分钟级 |
+| `chat:processed:{client_msg_id}` | String | `message_send` 幂等 | 24 h |
 
-**写路径顺序**：状态机变更（CAS）→ 成员/计数 → 名片（可丢）→ 通知。身份记录与 secret 索引必须同 Lua/同事务，避免半残状态。
+**写路径顺序**：状态机变更（CAS）→ 成员/计数 → 名片（可丢）→ 通知。身份记录与 secret 索引必须同 Lua/同事务，避免半残状态。同一房间的 key 统一用 hash tag `{R}`（Cluster 下才能用同一 Lua 原子完成「加入房间」与「最终清理」）；`HEXPIRE` 低版本兼容方案见源文档 §8.3。
 
 ---
 
@@ -130,7 +135,7 @@ P3：复用聊天长连接传呼叫信令，首版接成熟 WebRTC；媒体走�
 ## 6. 验收与风险
 
 - 验收用例落在 `chat-service/tests/`：每条 P0/P1 退出条件对应至少一个用例，回收相关用例必须能构造"时间跳跃"（注入时钟），不允许靠真实等待 24 小时。
-- 主要风险（源文档 §16 同口径）：**扇出放大**（100 人 × 1 msg/s × 100 B ≈ 1 MB/s，1000 人 ≈ 800 Mbps，故人数上限+房间级限流+慢消费者三者必须同时存在）；**回收竞态**（owner 双写：靠 CAS + owner lease + 回收前二次读取）；**凭证爆破**（注册/登录分离限流 + 错凭证统一错误码，不泄露 peer 是否存在）；**ID 复用**（`peer_id`/`room_id` 均永不复用，靠墓碑索引与随机空间保证）。
+- 主要风险（源文档 §16 同口径）：**扇出放大**（100 人 × 1 msg/s × 100 B ≈ 1 MB/s，1000 人 ≈ 800 Mbps，故人数上限+房间级限流+慢消费者三者必须同时存在）；**回收竞态**（owner 双写：靠 CAS + owner lease + 回收前二次读取）；**凭证爆破**（注册/登录分离限流 + 错凭证统一错误码，不泄露 peer 是否存在）；**ID 复用**（`peer_id`/`room_id` 均永不复用，靠墓碑索引与随机空间保证）；**窗口内存**（100 条/房间按 1.5～2 KB 估约 150～200 KB，10 万活跃房约 15～20 GB，靠双裁剪 + TTL + 销毁即删 + `chat_room_ring_bytes` 监控压住）；**合规口径**（预览窗口不是聊天记录留存，依法留存由独立审计存储承担）。
 
 ## 7. 明确不做（与本计划无关的请求）
 
