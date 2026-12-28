@@ -98,6 +98,56 @@ The residual is pure user-space instruction and memory traffic. Splitting it
 further needs a sampling profiler (`perf`) on a frequency-locked host; the
 reference host has neither, which is why micro-optimisation stopped there.
 
+### Where it actually was (2026-12-28)
+
+The `UVPP_WS_PROF` rdtsc buckets - which only time spans with no `co_await`
+inside them, so a span never measures another connection's waiting - put the
+0.47 us somewhere specific. 4 KiB echo, 320 000 messages, cycles divided by the
+TSC frequency:
+
+| bucket | before | after wide-vector unmask |
+|---|---|---|
+| `peek` (frame head + unmask) | 0.474 us | **0.329 us** |
+| `write` (header build + batch append) | 0.173 us | 0.153 us |
+| `sum` (= measured user CPU 0.61 us) | 0.646 us | **0.477 us** |
+
+So the gap was the unmask loop, not the send side that four hypotheses above
+were chasing. Standalone ceiling on the same box, 4 KiB XOR in place: 8-byte
+loop 167.9 ns, SSE2 74.2 ns, AVX2 70.9 ns. Hence `UnmaskAvx2` (32 B/step) and
+`UnmaskSse2` (16 B/step) with runtime dispatch, 8-byte loop kept for
+`key_offset != 0` and payloads under 64 B. Pairwise: 102.9% (user delta +0.470)
+-> 105.6% (+0.310).
+
+### gzip: what the remaining user time is made of, and three things that do not fix it
+
+HTTP gzip is the cell with the largest absolute user time. Measuring
+`uvpp::Compress(kGzip, 1024 B, level)` in isolation showed level barely matters
+(5.63 us at level 1, 5.83 at level 6) - so a fixed cost dominates. It is
+`deflateReset`:
+
+| call | cost |
+|---|---|
+| `deflateReset` on the reused zlib-ng stream | **2.90 us**, independent of `windowBits` (9..15) and `memLevel` (1..8) |
+| `deflateReset` on system zlib 1.2.11, `memLevel` 8 | 1.53 us |
+| `deflateReset` on system zlib 1.2.11, `memLevel` 1 | 0.14 us |
+| `memset` of 100 KiB, for reference | 2.15 us |
+
+zlib-ng allocates and clears its full table set at every reset regardless of
+`memLevel`, so the reset is ~135 KiB of zeroing on a bandwidth-bound core. Three
+ways around it were measured and rejected:
+
+- `deflateResetKeep` + an empty `Z_FULL_FLUSH`: 5.703 vs 5.688 us, no gain
+  (`Z_FULL_FLUSH` runs `CLEAR_HASH` itself), and the resulting stream does not
+  inflate on its own, so it is also wrong.
+- Lower `memLevel` or `windowBits` for small bodies: no effect on the reset.
+- Linking system zlib instead: its reset is up to 20x cheaper, but its level-6
+  compress is slower at production sizes, which is why zlib-ng is linked at all.
+
+Conclusion: for the gzip cells the remaining user time is the compressor itself
+(~3.3 us of deflate for 1 KiB) plus that reset; there is no lever left that keeps
+the stream correct and the ratio unchanged. The cell still wins on QPS (~141%)
+and on total CPU, because its sys time is far lower than nginx's.
+
 ## Multi-worker scaling (SO_REUSEPORT)
 
 `http::Server` / `ws` scale the same way nginx's `reuseport` and uWebSockets'
