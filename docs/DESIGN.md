@@ -5596,3 +5596,16 @@ v5.53.0 把针孔候选补齐了，但"该拿哪个 IPv6 去开针孔"仍然留�
 本机（云主机）只有 `fe80::/64`，`ip -6 route get 2001:4860:4860::8888` 直接
 `Network is unreachable`，所以"自动挑到 global/ULA"这一支在这里只能验到"返回说得清的负错误码"；
 真实双栈主机的成功样本与 IGDv2 网关联调仍 BLOCKED。
+
+## PCDN 服务端七件套：规划入口
+
+库这边已经把数据面和单节点能力交付完了（`pcdn::Server`、`pcdn::Scheduler`、`resource::ResourceCatalog`
+与 `PgCatalog`/`RedisIndex`、`heat::Counter`、`deploy::TaskManager`、`signaling` 的会话与协议、
+`stun::Responder`、`store::redis`/`store::postgres`、`rpc::`）。缺的一直是**集群侧的那一层**：
+注册发现、配置中心、索引服务化、热度汇聚、任务规划下发、信令集群化、STUN 服务化。
+
+这一层的归属、形态与排期写在 [`docs/PLAN-PCDN-SERVICES.md`](PLAN-PCDN-SERVICES.md)：七个服务不是七个
+仓库、也不是七个进程模板，而是一个 `uvppd` 二进制的六种角色 + 五个库内模块（`registry::`、`config::`、
+`pcdn::resource::IndexService`、`pcdn::heat::Aggregator`、`pcdn::resource::Planner`/`deploy::Dispatcher`、
+`signaling::ClusterRouter`、`p2p::stun::Server`）。两条硬约束写在那里：**PG 权威、Redis 投影，
+写路径先 PG 后 Redis，读路径永远校验租约**；**业务拓扑不进库，调度权重与准入策略留在 `apps/uvppd`**。

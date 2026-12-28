@@ -1,0 +1,343 @@
+# PCDN 全套服务端：设计裁决与开发计划
+
+覆盖七个服务：**信令服务**、**资源索引更新/查询服务**、**热度汇聚计算服务**、**部署任务生成与下发服务**、**配置中心服务**、**打洞配套服务（STUN 等）**、**服务注册发现（Redis）**。
+
+本文只写：现状盘点、归属与形态裁决、每个服务的规格（接口 / 存储 / 失败模式）、横切约束、批次排期与验收口径、不做清单。协议字节级细节、字段编号一律以代码与既有 PLAN 为准，不在此复述。
+
+纪律不变：库内**只提供服务组件，不做业务拓扑**；每批必须能单独编译、能测、能交付，退出条件写在批次上。
+
+---
+
+## 0. 结论先行
+
+| 问题 | 裁决 |
+| --- | --- |
+| 七个服务是一个进程还是七个 | **一个二进制 `uvppd`，七种角色**（`--role`）。共享配置/注册/指标/日志/优雅退出骨架；进程隔离靠进程数，不靠代码复制 |
+| 库还是独立仓库 | **库内提供组件（`config::`/`registry::`/`pcdn::heat::Aggregator`/`pcdn::resource::Index/Planner`/`signaling::ClusterRouter`/`p2p::stun::Server`），可部署入口放 `apps/uvppd/`**；业务策略（节点准入、计费、调度权重）留在 apps |
+| 存储分工 | **PostgreSQL 权威、Redis 加速与派发**。写：先 PG 事务后 Redis 投影；Redis 失败不回滚，靠 TTL + repair 扫描收敛。读：Redis 命中即回，miss 回源回填，负缓存防穿透 |
+| 一致性 | **最终一致**，对外承诺窗口：索引 ≤ 2 s、热度 ≤ 10 s、任务 ≤ 2 s、配置 ≤ 1 s、注册 ≤ 1 s（租约 15 s） |
+| 自研 TURN | **不**。coturn 兜底 + 已有 `p2p::turn` 客户端；自研 `turn::Server` 只有在中继占比 > 8% 且成本可算时才立项 |
+| 排期 | S1–S8，从 `v5.57.0` 起顺延。版本号受共享 main 抢号影响，**以落地时实际 MINOR 为准**，本文只用 S1–S8 |
+
+---
+
+## 1. 现状盘点（决定“补什么”）
+
+### 1.1 已有可复用件
+
+| 能力 | 现有 | 位置 |
+| --- | --- | --- |
+| 信令协议 / 会话 / 序号 ACK / 去重 / 离线补发 | 已交付 | `signaling/`（`signal_channel.h`、`signaling.h`、`signaling_policy.h`、`signaling_ops.h`） |
+| 信令节点列表与刷新 | `Discovery` + `NodeProvider`（Static/DNS/Callback） | `signaling/discovery.h` |
+| token / 票据签发校验 | `signaling::TicketSigner`、`pcdn::resource::TicketSignerPort` | `signaling/`、`pcdn/resource/query.h` |
+| 权威资源目录（内存 / PG 两实现） | `ResourceCatalog` / `MemoryCatalog` / `PgCatalog` / `PgPoolPort` | `pcdn/resource/catalog.h`、`pg_port.h`、`docs/sql/0001_pcdn_catalog.sql` |
+| 索引 Redis 投影 | `RedisIndex` + `RedisExecutor` + `RedisCommandPort` | `pcdn/resource/redis_index.h`、`redis_executor.h` |
+| 候选选择 / 票据 / 缺块上下文 | `query.h`（`SelectionOptions`、`BlockSelection`、`TicketGrant`） | `pcdn/resource/query.h` |
+| 数据面（被请求侧）/ 部署执行器 / 灰度熔断 | `data_plane.h`、`deploy.h`、`TaskManager`、`rollout.h` | `pcdn/resource/`、`pcdn/deploy_task.h` |
+| 热度计数（节点本地） | `pcdn::heat::Counter` + `Cell` + 键编解码 | `pcdn/heat.h` |
+| Redis 客户端（连接/池/订阅/超时） | 已交付 | `store/redis/` |
+| PostgreSQL 客户端（连接/池/结果/参数/超时） | 已交付 | `store/postgres/` |
+| 服务间 RPC（Stream 上 24B 头） | `rpc::Client/Server` | `rpc/rpc.h` |
+| HTTP 服务 / 指标导出 / trace / 日志模板 | `web::http_server`、`observability/` | `web/`、`observability/` |
+| STUN 服务端（RFC 5780 双 IP 探测） | `stun::Responder` | `p2p/stun.h` |
+| 服务注册（Consul 客户端） | `integrations::consul_client` | `integrations/` |
+| 限流 / 熔断 / 探测 | `resilience/` | `resilience/` |
+
+### 1.2 缺口（七个服务真正要补的东西）
+
+| # | 缺口 | 属于 |
+| --- | --- | --- |
+| G1 | 注册中心：Redis 租约注册 + 变更事件 + 分片表 + 与 `NodeProvider` 对接 | `registry::`（新模块） |
+| G2 | 配置中心：版本化文档 + 原子 revision 发布 + 订阅推送 + 客户端缓存 | `config::`（新模块） |
+| G3 | 索引对外服务化：announce/withdraw/lookup 的事务边界、lease 清扫、负缓存、repair | `pcdn::resource::IndexService` |
+| G4 | 热度汇聚：幂等上报、窗口滚动、单写者归并、TopN 投影 | `pcdn::heat::Aggregator` |
+| G5 | 部署任务：生成（热度+容量+地域）、下发（push/pull）、租约与重试 | `pcdn::resource::Planner` + `pcdn::deploy::Dispatcher` |
+| G6 | 信令集群化：会话路由表、跨节点投递、优雅排空 | `signaling::ClusterRouter` + `RouteStore` |
+| G7 | STUN 服务化：多 worker、多 IP 绑定、限流、探测回执指标 | `p2p::stun::Server` |
+| G8 | 可部署形态：`uvppd` 多角色、健康检查、优雅退出、compose/清单 | `apps/uvppd/` |
+
+**不做**：把 `pcdn::Server`（节点侧被请求者）搬进服务端；那已经是库里交付的东西。
+
+---
+
+## 2. 形态与分层
+
+### 2.1 单二进制多角色
+
+```
+uvppd --role=signaling|index|heat|deploy|config|stun  [--config=path] [--node-id=...]
+```
+
+- 六个角色共用一个 `ServiceHost`：配置加载（`config::Client` 冷启动用本地文件 + 环境变量兜底）→ 注册（`registry::Member`）→ 起服务 → `/healthz`、`/metrics` → SIGTERM 排空（先摘注册，再拒新会话，等 in-flight 归零，最长 10 s）。
+- 角色之间**只通过 Redis / PG / RPC 交互**，不共享内存，因此同机多进程与多机部署是同一条代码路径。
+- `registry` 没有独立角色：它是所有角色的内嵌客户端 + 一个可选的 `--role=registry`（用于跑 GC/rebalance 单写者任务）。
+
+### 2.2 模块与层
+
+| 模块 | 依赖方向 | 备注 |
+| --- | --- | --- |
+| `registry` | `registry → store(redis)`, `registry → core` | 不依赖 `pcdn`/`signaling` |
+| `config` | `config → store(postgres, redis)` | 不依赖业务模块 |
+| `signaling` | `signaling → registry`, `signaling → store(redis)` | 只在集群化批次新增 |
+| `pcdn` | `pcdn → registry/config`, `pcdn → store` | 已有 `pcdn → store` 登记 |
+| `apps/uvppd` | 全依赖 | 层检查里登记为 `apps`，**只能被 apps 自己依赖** |
+
+三件必做：`check_layers.py` 登记新模块与边；`check_include_guards.py`（`#pragma once`）；伞头（`registry.h`、`config.h`）合计入 `uvpp/uvpp.h` 的**可选分支**（`UVPP_HAS_REDIS`/`UVPP_HAS_POSTGRES` 关闭时伞头为空壳）。
+
+---
+
+## 3. 服务规格
+
+### 3.1 服务注册发现（`registry::`，S1）
+
+**语义**：租约注册（不是永久注册）、事件驱动发现、分片表、单写者维护任务。
+
+| 项 | 规格 |
+| --- | --- |
+| 注册 | `SET reg:n:{node_id} <json> EX 15`（5 s 心跳刷新）；`ZADD reg:role:{role} {ts} {node_id}`；`PUBLISH reg:ev '{"t":"up|update|down","role":...,"node":...}'` |
+| 发现 | 启动 `ZRANGEBYSCORE` 拉全量 → 订阅 `reg:ev` 增量 → 本地快照（`epoch` 单调）→ 去抖 50 ms 后回调 |
+| 租约失效 | 单写者扫描 `ZRANGEBYSCORE reg:role:{role} -inf now-15s` → `DEL` + `PUBLISH down`。扫描周期 3 s，锁 `lock:reg:gc`（PX 10 s） |
+| 分片 | 一致性哈希 256 vnode/节点；`reg:shard:{role}` HASH `shard → node`；rebalance 两阶段（先双写新映射 10 s，再删旧） |
+| 客户端 API | `Member{node_id, role, zone, endpoint, capacity, meta, ver}`、`Registry::Register(Member)`、`Registry::Watch(role, cb)`、`Registry::Snapshot(role)`、`Registry::ShardOf(role, key)` |
+| 与现有对接 | 新增 `registry::RedisNodeProvider : signaling::NodeProvider`，`signaling::Discovery` 不改一行即可接 Redis |
+| 降级 | Redis 不可用 → 用上次快照 + 本地文件缓存（`--registry-cache=path`），注册失败则只读模式起服务并打点 `registry_degraded` |
+| 失败模式 | 时钟漂移（用 Redis `TIME` 而非本地钟算租约）；脑裂（分片单写者靠锁，锁过期必须重新读全量再写） |
+
+**验收**：注册/下线 1 s 内事件可见；杀掉一个节点 15±3 s 摘除；1000 节点快照拉取 P95 < 30 ms；Redis 断开重连后快照收敛 ≤ 3 s。
+
+---
+
+### 3.2 配置中心（`config::`，S2）
+
+| 项 | 规格 |
+| --- | --- |
+| 权威 | PG：`config_doc(ns, key, revision, doc jsonb, schema_ver, updated_by, updated_at)` + `config_release(ns, revision, note, created_at)`；`revision` 单调 |
+| 缓存 | Redis：`cfg:doc:{ns}:{key}` = `{revision, doc}`（无 TTL，靠事件失效）；`cfg:rev:{ns}` = 当前 revision；`cfg:chan:{ns}` pub/sub |
+| 发布 | **原子**：单事务写多条 `config_doc` + 一条 `config_release` → 提交后 `SET cfg:rev` + `PUBLISH`。读者只认 `revision`，不认“逐条可见” |
+| 订阅 | `Client::Watch(ns, cb)`：先 `GET cfg:rev` 比对本地 → 不同则全量拉差异 key（`revision > local` 的行）→ 订阅增量。断线重连走同一路径 |
+| 客户端缓存 | 进程内 map + `revision`；内存 KV 用 `std::shared_ptr<const Doc>`（读不加锁，发布时整体换指针） |
+| 灰度/覆盖 | `config_override(ns, key, selector, doc, revision)`，`selector` 支持 `node_id` 列表 / `zone` / `role`；解析顺序：override > 基线 |
+| 类型 | 文档 = JSON（复用 `integrations::json_scan`）；强类型读取 `Get<T>(ns,key)` 用显式 `from_json`，**不做反射式魔法** |
+| 密钥 | 单独 namespace `secret`，值用 `p2p::Seal`（AEAD）加密存 PG，Redis 只缓存密文，客户端用节点密钥解 |
+| 失败模式 | 发布了坏配置：`Rollback(ns, revision)` 把 revision 指回旧值（PG 保留历史行，不删）；客户端未收到事件 → `revision` 轮询兜底（每 30 s） |
+| 自举 | `uvppd` 启动读本地文件 + `UVPPD_*` 环境变量，起来后再用配置中心覆盖（避免“配置中心连不上就起不来”） |
+
+**验收**：发布到全部订阅者生效 P99 < 1 s（本地 Redis）；连不上配置中心时进程仍能起（`config_degraded` 计数）；回滚 1 s 内生效；1000 key 全量拉取 P95 < 100 ms。
+
+---
+
+### 3.3 资源索引更新/查询服务（`pcdn::resource::IndexService`，S3）
+
+写多读更多、租约制、必须能扛 announce 风暴。
+
+**写入路径（announce）**
+
+1. 校验：节点已在 `registry` 且租约有效；`file_id` 规范（`file_id.h`）；块清单 ≤ 512 条/请求，超出分片提交；块哈希算法白名单（`sha256` / `blake3`，`PLAN-PCDN` §2.6）。
+2. PG 事务：`INSERT ... ON CONFLICT DO UPDATE` 写 `block_replica(file_id, block_idx, node_id, lease_expire)`，同事务 upsert `file` / `block`（`docs/sql/0001_pcdn_catalog.sql` 已建表，本批加 `0002_pcdn_services.sql` 增 `file_stat`、`node_load`）。
+3. Redis 投影（提交后、可失败）：`SADD idx:b:{group} node_id`、`HSET idx:bf:{file} block_idx group`、`ZADD idx:lease:{node} {expire_ms} "file:block"`。
+4. 返回 `RegistrationResult{accepted, rejected[], lease_expire}`；被拒原因逐条回。
+
+**读取路径（lookup）**
+
+```
+Lookup(file_id, block_range, need) →
+  1) 负缓存 idx:miss:{file} （TTL 1 s）
+  2) idx:bf:{file} → groups ；每 group SSCAN idx:b:{group} 取候选（≤ need*3）
+  3) 候选打分：RTT hint（query.h 的 RttHint）× 节点负载（node_load）× 地域亲和 × 热度权重
+  4) 返回 BlockSelection + 由 TicketSignerPort 签票据
+```
+Redis 未命中 → 回源 PG（`block_replica` + `lease_expire > now`）→ 回填 Redis（TTL = 剩余租约，最长 5 min）。
+
+**清扫与修复**
+
+- 租约过期：单写者按 `idx:lease:{node}` 的 ZSET 范围 `ZRANGEBYSCORE -inf now` 逐个 `SREM`（pipeline，按 200/批）；PG 侧由 `deploy` 角色的每日任务 `DELETE ... WHERE lease_expire < now`。
+- repair 扫描：对比 Redis 与 PG 的抽样（每 10 min，随机 1000 个 file），差异数 > 0.1% 打点 `index_repair_divergence` 并整 key 重投影。
+
+**不可协商项**：单条 announce ≤ 512 块；查询返回候选 ≤ `need*3`；**Redis 只做投影，任何读都不能只信 Redis 就跳过租约判断**（Redis 里的 lease 分数可能比 PG 新，也可能旧）。
+
+**验收**：单节点 5 万块 announce 全量 30 s 内完成且 PG 无死锁；lookup P99 < 8 ms（本地 Redis/PG）；租约到期 30 s 内不再出现在候选；Redis 清空后重投影 60 s 内恢复到 PG 口径。
+
+---
+
+### 3.4 热度汇聚（`pcdn::heat::Aggregator`，S4）
+
+| 项 | 规格 |
+| --- | --- |
+| 上报 | 节点每 5 s 发增量：`{node_id, epoch, seq, deltas[{key, hits, bytes}]}`；`seq` 单调 |
+| 幂等 | 键 `(node_id, epoch, seq)`：`SADD heat:dedup:{node}:{epoch} seq`（TTL 300 s），重复直接 200 |
+| 暂存 | `HINCRBY heat:in:{key} hits/bytes`（按 key 聚合，不按节点） |
+| 归并 | 单写者（锁 `lock:heat:{shard}` PX 10 s）每 10 s 把 `heat:in:*` 扫成 `heat:z:60s`；每 60 s 滚入 `heat:z:300s`；每 300 s 滚入 `heat:z:3600s`；滚动公式统一：`score = Σ w_i * 2^(-age/half_life)`，`half_life` 60 s/300 s/3600 s |
+| 落库 | 每 5 min 把 `heat:z:300s` TopN（每分片 2000）+ 全量聚合值写 PG `heat_rollup(bucket_ts, key, kind, score)`（按天分区） |
+| 投影 | TopN 写 `heat:top:{shard}`（ZSET，容量 2000）供索引打分与部署规划读 |
+| 归属 | 键口径与服务端必须唯一：`heat::Key = pcdn::piece::Key`（`Group`+`Index`）与 `file_id` 两种 kind，**不新增第三种** |
+| 失败模式 | 节点重启 `epoch` 变 → 旧 epoch 的 dedup 键自然过期；写者挂了 → 锁过期后新写者重扫（窗口可重复扣减但衰减公式保证收敛，且 `heat_rollup` 只存聚合值不存增量） |
+
+**验收**：10 万 key × 200 节点/分钟的增量，单写者 CPU < 30%；重复上报 3 次不改变分数；窗口滚动 1 h 后冷 key 分数衰减到 1/2；TopN 与 PG 5 min 聚合值抽样误差 < 0.5%。
+
+---
+
+### 3.5 部署任务生成与下发（`Planner` + `Dispatcher`，S5）
+
+**规划**（`pcdn::resource::Planner`，纯函数，无 IO）：
+
+```
+输入：TopN 热度块 + 现有副本（PG）+ 节点容量/地域/在网质量（registry + node_load）+ 目标冗余度 R
+输出：DeployTask{ task_id, target_node, group, source_nodes[], priority, deadline }
+约束：同 zone 优先源；跨 zone ≤ 30%；单节点并发任务 ≤ 4；单块副本数不超 R+1
+```
+- `task_id = H(group, target_node, 规划轮次)`，**确定性**：重复规划同一轮得到同一 id，天然幂等。
+
+**下发**（`pcdn::deploy::Dispatcher`）：
+- 双通道：**push** 走已建立的信令会话（`signaling::ClusterRouter` 定向投递）；不在线则落 `task:pull:{node}`（Redis LIST，TTL 10 min），节点下次 `deploy::Pull` 取走。
+- 租约：`task:lease:{task_id}`（SET NX PX 60 s），节点需 `Ack` 续租；3 次续租失败 → 回收重派（≤ 3 次）→ 记节点信誉。
+- 状态机：`pending → dispatched → running → done|failed|expired`，全部落 PG `task` / `task_event`。
+- 与节点侧衔接：节点上的执行器就是已有 `pcdn::deploy::TaskManager`（`Submit/NextBlock/OnBlock/Query`），服务端只发 `TaskSpec`，不改节点侧 API。
+
+**验收**：规划 1 万块 < 200 ms（单核）；push 到节点执行 P95 < 2 s；节点离线 10 min 后任务自动转 pull；重复下发同一 task_id 节点侧只执行一次；失败重派 3 次后进 `task_dead_letter`。
+
+---
+
+### 3.6 信令服务集群化（`signaling::ClusterRouter`，S6）
+
+| 项 | 规格 |
+| --- | --- |
+| 会话路由 | `sig:route:{client_id}` = `node_id`（TTL 60 s，会话活跃每 20 s 刷新）；客户端 token 内带 `node_hint`，重连优先打回原节点 |
+| 跨节点投递 | `PUBLISH sig:bus:{node_id}`（payload = 既有 `Envelope` 原样字节）；订阅端收到即注入 `Session`；pub/sub 不可靠 → 关键消息（token 下发、任务）走 RPC 兜底 + 客户端重试 |
+| 离线 | `sig:offline:{client_id}` LIST，上限 200 条，TTL 15 min，登录后按 seq 有界重放（复用现有 dedupe） |
+| 容量准入 | 沿用既有“超限重定向未超限节点”策略（`registry` 提供各节点连接数与容量），**不新增直接拒绝路径** |
+| 优雅排空 | SIGTERM：摘注册 → 停止接新连接 → 给客户端发 `Redirect(node)` → 等 in-flight 归零（≤ 10 s）→ 退出 |
+| 一致性 | 路由表是**提示不是权威**：投递失败（节点无此会话）则回 `SessionMoved`，客户端按 `registry` 重连 |
+
+**验收**：两节点 2000 连接，跨节点投递 P99 < 15 ms；kill -9 一个节点，客户端 5 s 内重连到另一节点且离线消息不丢（≤ 200 条内）；排空期间新连接 0 个被拒（全部重定向成功）。
+
+---
+
+### 3.7 打洞配套服务（`p2p::stun::Server`，S7）
+
+- **STUN 服务**：在已有 `stun::Responder` 之上补齐服务化外壳：多 worker（每核一个 `Loop`，`SO_REUSEPORT`）、多地址监听（公网 IP + 内网 IP 双绑定，RFC 5780 行为探测需要）、每 IP 每秒限流（`resilience::rate_limit`，默认 2000 pps，超出静默丢弃并计数）、`MESSAGE-INTEGRITY` 可选（用于受控探测）、`/metrics` 暴露 `stun_binding_total{mapped_family,behavior}`。
+- **打洞配套**：
+  - NAT 行为探测服务：复用 `p2p::nat` + `Responder` 的 2×2 地址面，输出 `NatProfile`，写 Redis `nat:prof:{node}`（TTL 1 h）供调度择优。
+  - 端口映射辅助：`port_mapper` 已是库内能力，服务端只提供**网关能力清单**（哪些网关支持 PCP/UPnP/IGDv2）的汇聚视图，不做集中映射。
+  - 中继：不实现 TURN 服务端，配置项直接指向 coturn；`ice::RelayAllocator` 已有客户端。
+- **部署要求**：STUN 必须独立公网 IP（双 IP 更好），不得与 PCDN 数据面共享端口；UDP 3478 打出 `--stun-port` 可配。
+
+**验收**：单核 5 万 pps Binding 无丢包（`stun_binding_total` 与发包数一致）；NAT 行为判定与 `nat::` 单测口径一致；限流触发时不产生放大回包。
+
+---
+
+## 4. 数据模型（新增部分）
+
+### 4.1 Redis 键（前缀 `uvpp:{env}:`）
+
+| 键 | 类型 | TTL | 用途 |
+| --- | --- | --- | --- |
+| `reg:n:{node_id}` | STRING(json) | 15 s | 注册租约 |
+| `reg:role:{role}` | ZSET | — | 角色成员 + 心跳时间 |
+| `reg:shard:{role}` | HASH | — | 分片 → 节点 |
+| `reg:ev` | pub/sub | — | 成员变更事件 |
+| `cfg:doc:{ns}:{key}` | STRING(json) | — | 配置缓存 |
+| `cfg:rev:{ns}` / `cfg:chan:{ns}` | STRING / pub/sub | — | revision 与失效通知 |
+| `idx:b:{group}` | SET | — | 块的副本节点集 |
+| `idx:bf:{file_id}` | HASH | — | 文件块 → group |
+| `idx:lease:{node_id}` | ZSET | — | 节点租约清扫索引 |
+| `idx:miss:{file_id}` | STRING | 1 s | 负缓存 |
+| `heat:in:{key}` / `heat:z:{w}` / `heat:top:{shard}` | HASH / ZSET / ZSET | 300 s / — / — | 热度暂存、窗口、TopN |
+| `heat:dedup:{node}:{epoch}` | SET | 300 s | 上报幂等 |
+| `task:pull:{node_id}` / `task:lease:{task_id}` | LIST / STRING | 10 min / 60 s | 拉取队列与租约 |
+| `sig:route:{client}` / `sig:offline:{client}` | STRING / LIST | 60 s / 15 min | 会话路由与离线 |
+| `nat:prof:{node}` | STRING | 1 h | NAT 行为画像 |
+| `lock:*` | STRING(PX) | 10 s | 单写者锁 |
+
+**跨 slot 纪律**：同文件的键用 hash tag `{file_id}` 保证同 slot（`idx:b:{fid}:{group}` 里把 file 放 tag、group 放后缀）；**不用 `MGET`/`SUNION` 跨 slot**，批量一律 pipeline 逐 key（沿用 `PLAN-REDIS` §2-3 先例）。
+
+### 4.2 PostgreSQL（`docs/sql/0002_pcdn_services.sql`）
+
+```sql
+node(node_id pk, role, zone, endpoint, ver, capacity, first_seen, last_seen, state)
+file_stat(file_id pk, size, block_count, created_at, state)
+config_doc(ns, key, revision, doc jsonb, schema_ver, updated_by, updated_at, pk(ns,key,revision))
+config_release(ns, revision, note, created_at, pk(ns,revision))
+config_override(ns, key, selector jsonb, doc jsonb, revision, pk(ns,key,revision))
+heat_rollup(bucket_ts, kind, key, score, pk(bucket_ts,kind,key))       -- 按天分区
+heat_delta(node_id, epoch, seq, ts, payload jsonb, pk(node_id,epoch,seq))
+task(task_id pk, target_node, group_hash, spec jsonb, state, priority,
+     created_at, deadline, attempts)
+task_event(task_id, ts, kind, detail jsonb, pk(task_id, ts, kind))
+task_dead_letter(task_id pk, reason, moved_at)
+registry_audit(node_id, event, ts)
+```
+
+索引：`task(state, deadline)`、`heat_rollup(kind, bucket_ts desc)`、`config_doc(ns, revision)`、`node(role, state)`。
+
+---
+
+## 5. 横切约束
+
+| 主题 | 规定 |
+| --- | --- |
+| 鉴权 | 节点侧 HMAC token（`signaling::TicketSigner` 同源），控制面 RPC 走 mTLS 或 token；`config` 的 `secret` namespace 单独密钥 |
+| 可观测 | 每角色 `/metrics`（`observability::metrics`）+ `prom_remote_write`；trace 贯穿 `client_id / node_id / task_id / revision` 四个 id；日志用 `PLAN-LOG-TEMPLATE` 的模板（`trace_id`/`span_id`/`file:line`） |
+| 限流 | 所有对外入口前置 `resilience::rate_limit`（按 IP + 按 node_id 双桶）；announce/heartbeat 风暴优先限流不丢状态 |
+| 超时 | 所有存储调用带超时（`store::redis::Timeout` / `pg_timeout.h`），超时即废弃连接（既有约定） |
+| 优雅退出 | SIGTERM → 摘注册 → 拒新 → 排空 ≤ 10 s → 退；注册清理必须成功（失败重试 3 次后强制退出并打点） |
+| 多环境 | 一套二进制、`--env` 决定 Redis/PG 前缀与 k8s namespace；**不同 env 不得共享 Redis 实例前缀** |
+| 构建 | `UVPP_REDIS`/`UVPP_POSTGRES` 仍默认 OFF；`apps/uvppd` 只在两者 ON 时构建（CMake 里 `if(UVPP_REDIS AND UVPP_POSTGRES)`） |
+
+---
+
+## 6. 批次排期（S1–S8）
+
+| 批次 | 内容 | 交付物 | 退出条件 |
+| --- | --- | --- | --- |
+| **S1** | `registry::`：租约注册、事件发现、分片表、`RedisNodeProvider` | `include/uvpp/registry/*`、`src/registry/*`、`tests/unit/registry/*`、`docs/PLAN-PCDN-SERVICES.md` §3.1 落地记录 | 单测 + 假 Redis（`MockStream` 驱动 RESP）全绿；1000 节点快照/事件用例；层检查登记 `registry` |
+| **S2** | `config::`：PG 权威 + Redis 缓存 + revision 发布/回滚 + `Watch` | `config/*`、`0002_pcdn_services.sql` 的 config 三表、单测 | 发布/回滚/断线重连/灰度覆盖用例；无配置中心可自举用例 |
+| **S3** | `pcdn::resource::IndexService`：announce/withdraw/lookup + 清扫 + repair | `pcdn/resource/index_service.h`、单测 + PG/Redis 门控集成 | 5 万块 announce、lookup P99、租约清扫、重投影恢复 |
+| **S4** | `pcdn::heat::Aggregator`：幂等上报 + 三窗口 + TopN | `pcdn/resource/heat_aggregate.h`、`0002` heat 两表 | 重复上报不变分、衰减正确、TopN 误差 < 0.5% |
+| **S5** | `Planner` + `Dispatcher`：规划、push/pull、租约、死信 | `pcdn/resource/planner.h`、`pcdn/deploy_dispatcher.h`、`0002` task 三表 | 规划确定性（同轮同 id）、重派 3 次、离线转 pull |
+| **S6** | `signaling::ClusterRouter` + `RouteStore`：路由、跨节点投递、排空 | `signaling/signaling_cluster.h`、单测 + 双节点集成 | 跨节点 P99、kill -9 重连、排空零拒绝 |
+| **S7** | `p2p::stun::Server`：多 worker、多 IP、限流、NAT 画像 | `p2p/stun_server.h`、压测脚本 | 5 万 pps 无丢包、限流不放大 |
+| **S8** | `apps/uvppd`：多角色入口、健康检查、compose 端到端 | `apps/uvppd/`、`deploy/compose/`、`docs/DEPLOYMENT.md` 增补、`RUNBOOK-PCDN.md` 增补 | compose 起 6 角色 + Redis + PG，跑通「节点注册 → 索引 announce → 热度上报 → 规划下发 → 节点执行 → 查询命中」全链路 |
+
+每批固定动作（不变）：ON/OFF 双构建 + 全量测试 + `check_layers.py` + `check_include_guards.py` + 文档（CHANGELOG、API-REFERENCE、DESIGN、本文件落地记录）+ 版本号抬 MINOR + `fetch → rebase → 全量重跑 → push`。
+
+---
+
+## 7. 验收与压测口径
+
+| 场景 | 口径 |
+| --- | --- |
+| 注册收敛 | 1000 节点，全量 + 增量，事件可见 P95 < 1 s |
+| 索引查询 | 单实例 5000 QPS（本地 Redis/PG），P99 < 8 ms，候选正确率 100%（与 PG 口径抽样比对） |
+| 索引写入 | 200 节点 × 每 30 s 全量 announce（各 5 万块），PG 无锁等待 > 50 ms 的语句 |
+| 热度 | 200 万 key/小时增量，单写者 CPU < 30%，TopN 与 PG 抽样误差 < 0.5% |
+| 任务 | 1 万任务下发，端到端（生成 → 节点执行完成）P95 < 30 s（同城） |
+| 信令 | 两节点 2000 连接 + 200 msg/s，跨节点投递 P99 < 15 ms |
+| STUN | 5 万 pps Binding，回包率 100%，CPU 单核 ≤ 60% |
+| 故障演练 | Redis 主从切换、PG 重启、节点 kill -9、配置误发布回滚，各一次，全部在承诺窗口内收敛 |
+
+---
+
+## 8. 风险
+
+| # | 风险 | 缓解 |
+| --- | --- | --- |
+| 1 | PG 与 Redis 双写不一致 | 写路径固定“PG 先、Redis 后”；Redis 失败只打点；TTL 上限 + repair 抽样扫描；**读路径永远校验租约** |
+| 2 | Redis 单点/抖动 | 主从 + 客户端本地快照降级；`registry` 只读模式；索引查询 miss 直接回源 PG（慢但不挂） |
+| 3 | 热度窗口风暴 | 上报限流 + 幂等 + 单写者；窗口滚动与衰减解耦（滚动只重算分数，不重扫全量） |
+| 4 | 信令会话迁移丢消息 | 离线 LIST 有界 + 按 seq 重放 + 客户端 dedupe（已有）；`SessionMoved` 让客户端主动重连 |
+| 5 | 配置误发布 | revision 原子 + 灰度 override + 一键回滚 + 客户端轮询兜底 |
+| 6 | 版本号被抢（共享 main 常态） | 每批 `fetch` → rebase → 抬 MINOR → 全量重跑，不沿用旧号测试 |
+| 7 | 服务端代码渗进库 | `check_layers.py` 登记 `apps` 只能被 apps 依赖；`pcdn`/`signaling` 不得 include `apps/*` |
+| 8 | 自研 TURN 的诱惑 | 明确不做；只有中继占比 > 8% 且成本可算时单独立项（届时另开 PLAN） |
+
+---
+
+## 9. 明确不做
+
+- 自研 TURN 服务端（用 coturn）。
+- Redis Cluster 客户端（单实例/主从/哨兵足够；集群模式另立项）。
+- 分布式事务 / 两阶段提交（一律最终一致 + 幂等）。
+- 多地域全局调度（先单 region + zone 权重；跨 region 另立项）。
+- Kubernetes Operator / 自定义 CRD（只交 compose 与清单骨架）。
+- 计费、鉴权平台、运营后台（业务侧，不进库）。
+- 把 `pcdn::Server`（节点侧）搬进服务端。
