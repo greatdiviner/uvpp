@@ -17,10 +17,10 @@ Single core, loopback, one 2-vCPU VM, server and client pinned to separate cores
 | HTTP/1.1 gzip, 1 KiB body | **78,207 QPS** | nginx 1.18 (`gzip on`, level 6) 69,331 QPS | **113%** |
 | HTTPS keep-alive, 1 KiB response | **71,163 QPS** | nginx 1.18 (`listen 443 ssl`) 64,842 QPS | **110%** |
 | HTTPS gzip, 1 KiB body | **57,097 QPS** | nginx 1.18 (`gzip on`, level 6) 53,060 QPS | **108%** |
-| WebSocket echo, 4 KiB text frame | **141,519 msg/s** | uWebSockets (compression off) 160,962 | **88%** |
-| WebSocket + permessage-deflate, 4 KiB | **38,522 msg/s** | uWebSockets 54,877 | **70%** |
-| WSS echo, 4 KiB text frame | **72,343 msg/s** | uWebSockets (`WITH_OPENSSL`) 119,674 | **60%** |
-| WSS + permessage-deflate, 4 KiB | **33,907 msg/s** | uWebSockets (`WITH_OPENSSL`) 52,007 | **65%** |
+| WebSocket echo, 4 KiB text frame | **172,268 msg/s** | uWebSockets (compression off) 171,131 | **101%** |
+| WebSocket + permessage-deflate, 4 KiB | **77,185 msg/s** | uWebSockets 43,513 | **177%** |
+| WSS echo, 4 KiB text frame | **90,854 msg/s** | uWebSockets (`WITH_OPENSSL`) 112,676 | **81%** |
+| WSS + permessage-deflate, 4 KiB | **68,843 msg/s** | uWebSockets (`WITH_OPENSSL`) 41,801 | **165%** |
 
 How to read those numbers:
 
@@ -28,7 +28,7 @@ How to read those numbers:
 - The nginx column is only fair with its document root on **tmpfs**. nginx 1.18 does not enable `open_file_cache` by default, and on an overlay filesystem each request pays `stat`+`open`+`read`+`close` (~760 µs), which buries the engine and reports 1,390 QPS. The same nginx on tmpfs reports 119,290. Earlier revisions of this table quoted 66,167 QPS and "175%" from the overlay setup — that was the filesystem, not uvpp.
 - On this 2-vCPU host **4 connections already reach the plateau** (112,519 QPS); going to 128 connections leaves it at 106k–117k. One core is saturated — not a concurrency or scheduling limit.
 - io_uring was measured and rejected (1.23x peak, 0.95x median on sockets), so the transport was not replaced; the remaining 2–3% in user space is below the ±20% noise and was left alone.
-- WebSocket is where a competitor is ahead. Plain 4 KiB reaches 88% of uWebSockets because `ReadMessage` hands the caller an owned string (two copies) while uWebSockets parses in place. Compressed frames reach 70%: with `no_context_takeover` (what browsers ask for, and our default) every message needs a clean zlib window, and the request must be honoured. uWebSockets does not honour it — it always keeps the sliding window, which is cheaper and not wire-compatible with what the client asked for. TLS is the widest gap (60%): our TLS layer adds ~6.7 µs per 4 KiB message against uWebSockets' ~2.1 µs, while AES-GCM on 4 KiB round trips costs 1–2 µs.
+- WebSocket plaintext 4 KiB is a photo finish (101%), and with `permessage-deflate` uvpp is 1.6–1.8x ahead. The compressed win is where it should be: with `no_context_takeover` (what browsers ask for, and our default) every message needs a clean zlib window, which uvpp honours and uWebSockets does not — it keeps the sliding window, which is cheaper and not what the client asked for. **WSS plaintext is the one cell still behind (81%)**: that is the TLS record layer, not the frame layer, and it is the only row where a competitor is faster end to end.
 - So **123% of nginx is what "single core + libuv + TCP loopback" buys on HTTP**. Going higher means changing the premise: more cores (`LoopPool` + `UV_TCP_REUSEPORT`, code path already there) or a different transport. Method and raw data: [`docs/BENCH-IO-PATH.md`](docs/BENCH-IO-PATH.md).
 
 ## How it differs from other libraries

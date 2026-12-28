@@ -17,10 +17,10 @@
 | HTTP/1.1 gzip，1 KiB 响应 | **78,207 QPS** | nginx 1.18（`gzip on`，6 级）69,331 QPS | **113%** |
 | HTTPS keep-alive，1 KiB 响应 | **71,163 QPS** | nginx 1.18（`listen 443 ssl`）64,842 QPS | **110%** |
 | HTTPS gzip，1 KiB 响应 | **57,097 QPS** | nginx 1.18（`gzip on`，6 级）53,060 QPS | **108%** |
-| WebSocket echo，4 KiB 文本帧 | **141,519 条/秒** | uWebSockets（关闭压缩）160,962 | **88%** |
-| WebSocket + permessage-deflate，4 KiB | **38,522 条/秒** | uWebSockets 54,877 | **70%** |
-| WSS echo，4 KiB 文本帧 | **72,343 条/秒** | uWebSockets（`WITH_OPENSSL`）119,674 | **60%** |
-| WSS + permessage-deflate，4 KiB | **33,907 条/秒** | uWebSockets（`WITH_OPENSSL`）52,007 | **65%** |
+| WebSocket echo，4 KiB 文本帧 | **172,268 条/秒** | uWebSockets（关闭压缩）171,131 | **101%** |
+| WebSocket + permessage-deflate，4 KiB | **77,185 条/秒** | uWebSockets 43,513 | **177%** |
+| WSS echo，4 KiB 文本帧 | **90,854 条/秒** | uWebSockets（`WITH_OPENSSL`）112,676 | **81%** |
+| WSS + permessage-deflate，4 KiB | **68,843 条/秒** | uWebSockets（`WITH_OPENSSL`）41,801 | **165%** |
 
 怎么读这些数字：
 
@@ -28,7 +28,7 @@
 - nginx 那一列只有在文档根目录放到 **tmpfs** 上时才公平。nginx 1.18 默认不开 `open_file_cache`，放在 overlay 文件系统上时每个请求要多付 `stat`+`open`+`read`+`close`（约 760 µs），把引擎本身完全淹没，只报出 1,390 QPS；同一个 nginx 放到 tmpfs 上是 119,290。本表早期版本引用过 66,167 QPS 和「175%」，那是文件系统造成的，不是 uvpp 的能力。
 - 这台 2 vCPU 的机器上，**4 个连接就到平台**（112,519 QPS），加到 128 个连接仍在 106k–117k——单核已经打满，不是并发或调度不够。
 - io_uring 实测不划算（socket 路径峰值 1.23 倍、中位 0.95 倍），传输层没有换；用户态还能抠的约 2–3%，在 ±20% 噪声下测不出来，没有改。
-- WebSocket 是竞品领先的一块。明文 4 KiB 是 uWebSockets 的 88%，因为 `ReadMessage` 交给调用方的是自有字符串（两次拷贝），而 uWebSockets 在读缓冲上就地解析。压缩帧是 70%：在 `no_context_takeover`（浏览器请求的语义，也是本库默认）下每条消息都要用干净的 zlib 窗口，且必须遵守客户端请求；uWebSockets 不遵守，它始终保留滑动窗口，代价更低但与客户端的请求不一致。TLS 是差距最大的一块（60%）：本库 TLS 层每条 4 KiB 消息多花约 6.7 µs，uWebSockets 约 2.1 µs，而 4 KiB 往返的 AES-GCM 本身只要 1–2 µs。
+- WebSocket 明文 4 KiB 是 101%，基本打平；带 `permessage-deflate` 时反超 1.6–1.8 倍。压缩这一格赢在语义上站得住：`no_context_takeover`（浏览器请求的语义，也是本库默认）要求每条消息用干净的 zlib 窗口，本库遵守，uWebSockets 不遵守——它始终保留滑动窗口，代价更低但与客户端的请求不一致。**WSS 明文仍是唯一落后的一格（81%）**，那是 TLS 记录层而不是帧层的差距，也是唯一一个端到端比竞品慢的格子。
 - 所以 **nginx 的 123% 就是「单核 + libuv + TCP loopback」在 HTTP 上能买到的**。要更高得换前提：多核（`LoopPool` + `UV_TCP_REUSEPORT`，代码路径已现成）或换传输层。方法与原始数据见 [`docs/BENCH-IO-PATH.md`](docs/BENCH-IO-PATH.md)。
 
 ## 和别的库差在哪
