@@ -5,6 +5,12 @@
 // the client's. Same binary drives uvpp, uWebSockets and anything else that
 // speaks RFC 6455, which is the only way the comparison means anything.
 //
+// The pipelined plain path batches a whole pipeline with one writev (the same
+// iovec repeated, so nothing is copied) and reads replies through a buffered
+// frame parser, because a write() plus two reads per frame made the *client*
+// the bottleneck at ~4.5 us per message and capped every comparison at the
+// client's own ceiling.
+//
 // build (plain):  cc -O2 -pthread -o wsc  wsc.c -lz
 // build (TLS):    cc -O2 -pthread -DWSC_TLS -o wscs wsc.c -lz -lssl -lcrypto
 // usage: wsc <port> <conns> <payload_bytes> <requests_per_conn> [pipeline] [path]
@@ -20,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef WSC_TLS
@@ -59,18 +66,32 @@ static double now_s(void) {
   return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-static int read_full(int fd, void* buf, size_t n) {
-  size_t got = 0;
-  while (got < n) {
-    const int r = io_read(fd, (char*)buf + got, n - got);
-    if (r <= 0) return -1;
-    got += (size_t)r;
+typedef struct FrameReader {
+  unsigned char* buf;
+  size_t cap, pos, len;
+} FrameReader;
+
+// Refill the buffer; compacts when the tail is full. Returns 0 or -1.
+static int reader_fill(FrameReader* r, int fd) {
+  if (r->pos > 0) {
+    if (r->pos == r->len) {
+      r->pos = r->len = 0;
+    } else if (r->len == r->cap) {
+      memmove(r->buf, r->buf + r->pos, r->len - r->pos);
+      r->len -= r->pos;
+      r->pos = 0;
+    }
   }
+  if (r->len == r->cap) return -1;  /* a frame bigger than the buffer */
+  const int n = io_read(fd, r->buf + r->len, r->cap - r->len);
+  if (n <= 0) return -1;
+  r->len += (size_t)n;
   return 0;
 }
 
-// Reads exactly one server frame (server frames are never masked) and checks the
-// payload length, which is enough to catch a truncated or desynchronised stream.
+// Consumes exactly one server frame (server frames are never masked) and checks
+// the payload length, which is enough to catch a truncated or desynchronised
+// stream. The payload is validated in place, without copying it out.
 static __thread z_stream g_inf;
 static __thread int g_inf_ready = 0;
 
@@ -99,35 +120,80 @@ static int inflate_into(const unsigned char* in, size_t in_len, unsigned char* o
   return 0;
 }
 
-static int read_frame(int fd, unsigned char* scratch, size_t cap) {
-  unsigned char head[2];
-  if (read_full(fd, head, 2) != 0) return -1;
-  uint64_t len = head[1] & 0x7f;
-  if (len == 126) {
-    unsigned char ext[2];
-    if (read_full(fd, ext, 2) != 0) return -1;
-    len = ((uint64_t)ext[0] << 8) | ext[1];
-  } else if (len == 127) {
-    unsigned char ext[8];
-    if (read_full(fd, ext, 8) != 0) return -1;
-    len = 0;
-    for (int i = 0; i < 8; ++i) len = (len << 8) | ext[i];
+static int reader_frame(FrameReader* r, int fd, unsigned char* scratch, size_t cap) {
+  for (;;) {
+    const size_t avail = r->len - r->pos;
+    if (avail < 2) {
+      if (reader_fill(r, fd) != 0) return -1;
+      continue;
+    }
+    const unsigned char* p = r->buf + r->pos;
+    if ((p[1] & 0x80) != 0) return -1;  /* server must not mask */
+    uint64_t len = p[1] & 0x7f;
+    size_t hdr = 2;
+    if (len == 126) {
+      hdr = 4;
+      if (avail < 4) {
+        if (reader_fill(r, fd) != 0) return -1;
+        continue;
+      }
+      len = ((uint64_t)p[2] << 8) | p[3];
+    } else if (len == 127) {
+      hdr = 10;
+      if (avail < 10) {
+        if (reader_fill(r, fd) != 0) return -1;
+        continue;
+      }
+      len = 0;
+      for (int i = 0; i < 8; ++i) len = (len << 8) | p[2 + i];
+    }
+    if (avail < hdr + len) {
+      if (reader_fill(r, fd) != 0) return -1;
+      continue;
+    }
+    const unsigned char* payload = p + hdr;
+    if ((p[0] & 0x40) != 0) {  /* RSV1: permessage-deflate payload */
+      size_t plain_len = 0;
+      if (inflate_into(payload, (size_t)len, scratch, cap, &plain_len) != 0) return -1;
+      if (plain_len != g_payload) return -1;
+    } else if (len != (uint64_t)g_payload) {
+      return -1;
+    }
+    r->pos += hdr + (size_t)len;
+    return 0;
   }
-  if ((head[1] & 0x80) != 0) return -1;  // server must not mask
-  if (len > cap) return -1;
-  if (len != 0 && read_full(fd, scratch, (size_t)len) != 0) return -1;
-  if ((head[0] & 0x40) != 0) {  // RSV1: permessage-deflate payload
-    unsigned char* plain = (unsigned char*)malloc(g_payload + 64);
-    if (plain == NULL) return -1;
-    size_t plain_len = 0;
-    const int rc = inflate_into(scratch, (size_t)len, plain, g_payload + 64, &plain_len);
-    free(plain);
-    if (rc != 0 || plain_len != (size_t)g_payload) return -1;
-  } else if (len != (uint64_t)g_payload) {
-    return -1;
+}
+
+#ifndef WSC_TLS
+// One writev for the whole pipeline: every iovec points at the same pre-built
+// frame, so the bytes are not copied and the kernel sees one syscall.
+static int write_pipeline(int fd, const unsigned char* frame, size_t frame_len, size_t batch) {
+  const size_t total = frame_len * batch;
+  size_t written = 0;
+  struct iovec iov[64];
+  while (written < total) {
+    size_t done = written / frame_len;
+    size_t off = written % frame_len;
+    size_t n = 0;
+    size_t i = done;
+    if (off != 0) {
+      iov[n].iov_base = (void*)(frame + off);
+      iov[n].iov_len = frame_len - off;
+      ++n;
+      ++i;
+    }
+    for (; i < batch && n < 64; ++i) {
+      iov[n].iov_base = (void*)frame;
+      iov[n].iov_len = frame_len;
+      ++n;
+    }
+    const ssize_t s = writev(fd, iov, (int)n);
+    if (s <= 0) return -1;
+    written += (size_t)s;
   }
   return 0;
 }
+#endif
 
 struct Worker {
   int id;
@@ -248,27 +314,41 @@ static void* run_worker(void* arg) {
   unsigned char* scratch = (unsigned char*)malloc(g_payload + 1024);
   if (scratch == NULL) { free(frame); close(fd); w->err = -1; return NULL; }
 
+  FrameReader rd;
+  rd.cap = g_payload * 2 + 128 * 1024;
+  rd.buf = (unsigned char*)malloc(rd.cap);
+  rd.pos = rd.len = 0;
+  if (rd.buf == NULL) { free(frame); free(scratch); close(fd); w->err = -1; return NULL; }
+
   long done = 0;
   while ((size_t)done < g_requests) {
     size_t batch = g_pipeline;
     if ((size_t)done + batch > g_requests) batch = g_requests - (size_t)done;
+#ifdef WSC_TLS
+    // SSL_write takes one buffer at a time: a pipelined frame stays its own call.
     for (size_t i = 0; i < batch; ++i) {
       size_t off = 0;
       while (off < frame_len) {
         const int s = io_write(fd, frame + off, frame_len - off);
-        if (s <= 0) { w->err = -1; free(frame); free(scratch); close(fd); return NULL; }
+        if (s <= 0) { w->err = -1; free(frame); free(scratch); free(rd.buf); close(fd); return NULL; }
         off += (size_t)s;
       }
     }
+#else
+    if (write_pipeline(fd, frame, frame_len, batch) != 0) {
+      w->err = -1; free(frame); free(scratch); free(rd.buf); close(fd); return NULL;
+    }
+#endif
     for (size_t i = 0; i < batch; ++i) {
-      if (read_frame(fd, scratch, g_payload + 1024) != 0) {
+      if (reader_frame(&rd, fd, scratch, g_payload + 1024) != 0) {
         w->err = -1;
-        free(frame); free(scratch); close(fd);
+        free(frame); free(scratch); free(rd.buf); close(fd);
         return NULL;
       }
     }
     done += (long)batch;
   }
+  free(rd.buf);
   free(frame);
   free(scratch);
   close(fd);

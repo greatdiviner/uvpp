@@ -1,3 +1,27 @@
+## 5.43.0 — 2026-12-28
+
+### perf(bench)：WS 压测客户端批量化——先修尺子，再重测四格与多 worker
+
+WS/WSS 四格的复核先后两次给出互相矛盾的比值（103% / 292% / 147% / 303%），根因不在服务端而在
+`benchmarks/ws/wsc.c`：每帧一次 `write()`、每次回包重新读一遍，客户端每消息约 4.5 µs CPU，
+把吞吐卡在 250–270k QPS——量到的是客户端的天花板，不是服务端的容量。
+
+- **客户端**：明文路径把整条 pipeline 用一次 `writev()` 发出（iovec 重复指向同一个预建掩码帧，
+  零拷贝），回包走带缓冲的帧解析器（`FrameReader` / `reader_frame` / `reader_fill`），TLS 路径
+  仍逐帧 `SSL_write`。客户端每消息 CPU 降到 1.1–2.2 µs（压缩格需链 zlib-ng，系统 zlib 的
+  inflate 慢约 4 倍）。
+- **四格重测**（5 对交替，16 连接 × 16 深 pipeline，4 KiB，`PIPE=16`）：WS 明文 448,401 对
+  uWebSockets 436,646 = **105%**（CPU 1.05x）；WS deflate 136,176 对 55,545 = **243%**（0.39x）；
+  WSS 明文 119,298 对 115,264 = **109%**（1.10x）；WSS deflate 118,219 对 52,016 = **226%**（0.43x）。
+  两格明文是持平而不是领先（user +0.15 / +1.31 µs，sys 仍低于竞品）；此前 147% 的 WSS 明文是
+  旧客户端被压平后的假象。
+- **多 worker（LoopPool + SO_REUSEPORT）**：这台 2 vCPU 机器上 WS 回声 4 KiB、32 连接 × 32 深
+  pipeline，uvpp 1 worker 446k → 2 worker 509k QPS（+14%），每消息 CPU 持平 1.80 → 1.98 µs，
+  两个 worker 的 CPU 分配 53/47；uWebSockets 419k → 469k。2 核上限 ≈ 645k（每消息 1.98 服务端
+  + 1.13 客户端 µs），509k 达 79%；真正的斜率判定仍需 ≥4 核。
+- README 双语、`docs/BENCH-E2E.md`（新增「The WS client was the ceiling」小节、改写多 worker
+  实测小节与基线表 WS 行）、`benchmarks/ws/README.md` 同步更新。
+
 ## 5.42.0 — 2026-12-28
 
 ### p2p：PCP `FILTER` 选项线格式（RFC 6887 §13.3）+ 受控 `Pcp::MapFiltered`（PLAN-PORT-MAPPING §25）

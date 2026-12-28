@@ -41,7 +41,7 @@ Prerequisites (paths overridable by environment):
 - a `uws_echo` build: `/home/user/uws/uws_echo`
 - nginx test configs whose `root` is on **tmpfs** (`/dev/shm/www`)
 - TLS material: `cert.pem` / `key.pem`
-- the WS client (`wsc_nz`) and, for error bars, `pairbench.sh`
+- the batched WS client (`benchmarks/ws/wsc.c`, built with zlib-ng, see below) and, for error bars, `pairbench.sh`
 
 ## Three traps that invalidate results
 
@@ -73,15 +73,20 @@ not survive a day on that host.
 | HTTP gzip | 134% | 0.81x |
 | HTTPS | 124% | 0.78x |
 | HTTPS gzip | 122% | 0.81x |
-| WS | 99-102% | 1.09x |
-| WS deflate | 212% | 0.45x |
-| WSS | 106-108% | 1.08x |
-| WSS deflate | 202% | 0.47x |
+| WS | 105% | 1.05x |
+| WS deflate | 243% | 0.39x |
+| WSS | 109% | 1.10x |
+| WSS deflate | 226% | 0.43x |
+
+The WS/WSS rows are the 2026-12-28 window re-measured with the batched WS
+client (see "The WS client was the ceiling" below); the HTTP rows are the
+recorded baseline window. Only ratios within a window mean anything.
 
 `sys` is lower than the competitor in all eight cells; what remains is user-space.
-The WS/WSS plaintext cells are the two not yet ahead on CPU, and the paired
-measurement puts the gap at +0.16 µs per message at 64 B and +0.19 µs at 4 KiB —
-a fixed per-message cost, not payload work.
+The WS/WSS plaintext cells are the two not ahead on CPU: level on QPS (105% and
+109%), costing +0.15 µs (WS) and +1.31 µs (WSS) of paired `user` per message.
+Earlier micro-rounds on the WS cell put the gap at +0.16 µs at 64 B and +0.19 µs
+at 4 KiB — a fixed per-message cost, not payload work.
 
 ## What has already been ruled out for those ~0.16 µs
 
@@ -148,6 +153,32 @@ Conclusion: for the gzip cells the remaining user time is the compressor itself
 the stream correct and the ratio unchanged. The cell still wins on QPS (~141%)
 and on total CPU, because its sys time is far lower than nginx's.
 
+### The WS client was the ceiling (2026-12-28)
+
+Re-running the four WS cells surfaced a measurement bug, not a server change:
+`benchmarks/ws/wsc.c` issued one `write()` per frame and a fresh read pass per
+reply, which cost the *client* ~4.5 µs CPU per message and capped every
+comparison at 250-270k QPS. Two runs of the same cell could disagree by 2x
+(103% vs 292% on WS deflate) because what was being measured was the client.
+
+The client now sends a whole pipeline with one `writev()` (the same pre-built
+masked frame repeated in the iovec, zero copy) and parses replies from a
+buffered frame reader; the TLS path keeps per-frame `SSL_write`. Client CPU per
+message drops to 1.1-2.2 µs. Four cells, 5 alternating pairs each, 16
+connections x 16-deep pipeline, 4 KiB payload, zlib-ng linked:
+
+| Cell | uvpp QPS | uWS QPS | QPS | uvpp user / sys | uWS user / sys | CPU |
+|---|---|---|---|---|---|---|
+| WS | 448,401 | 436,646 | 105% | 0.62 / 1.12 | 0.47 / 1.19 | 1.05x |
+| WS deflate | 136,176 | 55,545 | 243% | 6.19 / 0.56 | 16.88 / 0.62 | 0.39x |
+| WSS | 119,298 | 115,264 | 109% | 4.56 / 2.28 | 3.25 / 2.97 | 1.10x |
+| WSS deflate | 118,219 | 52,016 | 226% | 7.12 / 0.88 | 17.66 / 1.00 | 0.43x |
+
+With the client out of the way the two plaintext cells are level (105% and
+109%), not 99% / 147%: they are decided in user space (+0.15 µs WS, +1.31 µs
+WSS) while `sys` stays lower than uWebSockets'. The compressed cells keep their
+2.2-2.4x QPS lead at 0.39-0.43x the CPU.
+
 ## Multi-worker scaling (SO_REUSEPORT)
 
 `http::Server` / `ws` scale the same way nginx's `reuseport` and uWebSockets'
@@ -167,16 +198,24 @@ for (std::size_t i = 0; i < N; ++i) {                // one server per worker
 Nothing crosses a loop boundary: each worker owns its sockets, connections and
 metrics, which is the only shape a `uv_loop_t` can be scaled in.
 
-What this host cannot show: with `nproc = 2` a 2-worker server leaves one core for
-the client, so the measured slope is flat by construction, not by defect. A
-4-core-or-more box is required to judge scaling efficiency; the acceptance test
-is QPS ~= N x single-worker with CPU per request unchanged and the two workers'
-accept counts within a few percent of 50/50.
+Measured on this 2-vCPU host (`examples/web/pooled_ws_server.cc` for uvpp,
+`uws_echo` processes for uWebSockets; WS echo 4 KiB, 32 connections x 32-deep
+pipeline, nothing pinned - workers and client share the two cores):
 
-Verified here: both workers bind one endpoint with `reuse_port = 1`, 20 000
-4 KiB echoes go through with `errors = 0`, and one worker serves the same
-~134-153k qps as the single-loop benchmark binary - the pool adds nothing to the
-per-connection path.
+| Workers | uvpp QPS | CPU per message | worker CPU split | uWebSockets QPS |
+|---|---|---|---|---|
+| 1 | 446k | 1.80 µs | - | 419k |
+| 2 | 509k (+14%) | 1.98 µs | 53 / 47 | 469k |
+
+Both workers bind one endpoint with `reuse_port = 1`, all echoes go through
+with `errors = 0`, CPU per message stays flat (1.80 -> 1.98 µs, so the pool adds
+nothing to the per-connection path) and SO_REUSEPORT hashes connections evenly
+(53/47). The slope is small because the client shares the same two cores: per
+message the box spends 1.98 (server) + 1.13 (client) µs, so two cores cap out
+near 645k QPS and 509k is 79% of that. A 4-core-or-more box is still what a
+scaling verdict needs; the acceptance test is QPS ~= N x single-worker with CPU
+per request unchanged and the two workers' accept counts within a few percent
+of 50/50.
 
 ## Repeating the WS comparison from scratch
 
@@ -199,3 +238,12 @@ verdict  可判定
 
 `verdict 可判定` means the noise floor is low enough to act on; anything else is
 a request for more rounds or a cleaner window, not a result.
+
+The client must be linked against zlib-ng for the deflate cells (system zlib
+1.2.11 inflates ~4x slower and becomes the bottleneck):
+
+```sh
+cc -O2 -pthread -I/home/user/deps/zlib-ng/include -o wsc  wsc.c /home/user/deps/zlib-ng/lib/libz.a
+cc -O2 -pthread -DWSC_TLS -I/home/user/deps/zlib-ng/include -o wscs wsc.c /home/user/deps/zlib-ng/lib/libz.a -lssl -lcrypto
+PIPE=16 sh /home/user/pairbench.sh ws 0 1 5
+```

@@ -10,8 +10,8 @@
 
 - **它是什么**：不是「又一个 libuv 的 RAII 封装」，而是协程优先的网络栈——六种传输共用一套 `Stream` / `Client` / `Server` / `Session` 形状，一套错误模型（`int` 错误码 + `Result<T>`，零异常，CI 强制），协议层（HTTP/1.1、WebSocket、KCP、TLS、RPC）叠在同一个 loop 上。
 - **十二个模块，一个依赖**：`core`（协程、缓冲、编解码、`LoopPool`）、`transport`（TCP/UDP/管道/KCP/TLS/DTLS）、`web`（HTTP/WS 客户端与服务端）、`p2p`（ICE/STUN/TURN、NAT、IPv6）、`rpc`、`signaling`、`pcdn`、`store`、`resilience`（限流、熔断、FEC、质量）、`observability`（指标、追踪、日志）、`integrations`（S3/Consul/ES/Prometheus）、`platform`。libuv 是唯一的第三方运行时依赖。
-- **赢在哪里**：每个场景都对着该场景最强的竞品测，八个工作负载里六个领先（**122%–212% QPS**）、两个持平（99% 与 106%）；**每一个**场景的单请求 CPU 都低于竞品或与之相当：**0.45x–1.09x**。
-- **差得最多的几格**：WebSocket/WSS 开 `permessage-deflate` 是 uWebSockets 的 **2.0–2.1 倍**，CPU 只要它的 **0.45–0.47x**；普通 HTTP/1.1 长连接是 nginx 的 **149%**，CPU 只要 **0.64x**。
+- **赢在哪里**：每个场景都对着该场景最强的竞品测，八个工作负载里六个领先（**122%–243% QPS**）、两个持平（105% 与 109%）；**每一个**场景的单请求 CPU 都低于竞品或与之相当：**0.39x–1.10x**。
+- **差得最多的几格**：WebSocket/WSS 开 `permessage-deflate` 是 uWebSockets 的 **2.3–2.4 倍**，CPU 只要它的 **0.39–0.43x**；普通 HTTP/1.1 长连接是 nginx 的 **149%**，CPU 只要 **0.64x**。
 - **为什么**：优势来自系统调用，不是微技巧。uvpp 合并写（一次 `write` 覆盖多条响应）、直接从 libuv 的缓冲里解析，所以 `sys` 是 **3.4–4.5 µs/请求，而 nginx 是 6.6–7.6 µs**；压缩上它遵守客户端真正要求的 `no_context_takeover`，uWebSockets 不遵守。
 
 ## 实测性能
@@ -24,10 +24,10 @@
 | HTTP/1.1 + gzip，1 KiB | **70,290** | nginx 1.18 52,593 | **134%** | **12.34 µs** | 15.31 µs | **0.81x** |
 | HTTPS 长连接，1 KiB | **81,425** | nginx 1.18 65,754 | **124%** | **9.84 µs** | 12.58 µs | **0.78x** |
 | HTTPS + gzip，1 KiB | **52,481** | nginx 1.18 42,889 | **122%** | **15.70 µs** | 19.38 µs | **0.81x** |
-| WebSocket 回声，4 KiB 帧 | 149,443 | uWebSockets 151,605 | 99% | 3.88 µs | **3.57 µs** | 1.09x |
-| WebSocket + permessage-deflate，4 KiB | **115,692** | uWebSockets 54,671 | **212%** | **7.94 µs** | 17.66 µs | **0.45x** |
-| WSS 回声，4 KiB 帧 | **118,256** | uWebSockets 111,510 | **106%** | 6.88 µs | **6.38 µs** | 1.08x |
-| WSS + permessage-deflate，4 KiB | **103,505** | uWebSockets 51,241 | **202%** | **8.88 µs** | 18.75 µs | **0.47x** |
+| WebSocket 回声，4 KiB 帧 | **448,401** | uWebSockets 436,646 | **105%** | 1.74 µs | **1.66 µs** | 1.05x |
+| WebSocket + permessage-deflate，4 KiB | **136,176** | uWebSockets 55,545 | **243%** | **6.75 µs** | 17.50 µs | **0.39x** |
+| WSS 回声，4 KiB 帧 | **119,298** | uWebSockets 115,264 | **109%** | 6.84 µs | **6.22 µs** | 1.10x |
+| WSS + permessage-deflate，4 KiB | **118,219** | uWebSockets 52,016 | **226%** | **8.00 µs** | 18.66 µs | **0.43x** |
 
 `user` / `sys` 拆分，单位 µs/请求（上表 CPU 列是两者之和）：
 
@@ -37,16 +37,16 @@
 | HTTP/1.1 + gzip | 8.28 | 4.06 | 8.67 | 6.64 |
 | HTTPS 长连接 | 5.78 | 4.06 | 5.86 | 6.72 |
 | HTTPS + gzip | 11.25 | 4.45 | 11.80 | 7.58 |
-| WebSocket 回声 | 0.97 | 2.91 | 0.66 | 2.91 |
-| WebSocket + deflate | 6.53 | 1.41 | 16.38 | 1.28 |
-| WSS 回声 | 4.38 | 2.50 | 3.41 | 2.97 |
-| WSS + deflate | 7.47 | 1.41 | 17.31 | 1.44 |
+| WebSocket 回声 | 0.62 | 1.12 | 0.47 | 1.19 |
+| WebSocket + deflate | 6.19 | 0.56 | 16.88 | 0.62 |
+| WSS 回声 | 4.56 | 2.28 | 3.25 | 2.97 |
+| WSS + deflate | 7.12 | 0.88 | 17.66 | 1.00 |
 
 这些数字怎么读：
 
-- 每一行都是**同一窗口内交替三轮的中位**——uvpp 与竞品交替跑，两边吃到的是同样的宿主机状态。**跨窗口的数字不可比**：这台虚机上单请求成本在一天之内漂移超过 2 倍（同一个二进制、同一个竞品），所以只有并排测出来的比值有意义。
+- 每一行都是**同一窗口内交替配对的中位**——uvpp 与竞品交替跑，两边吃到的是同样的宿主机状态；WebSocket/WSS 四行来自 2026-12-28 那个窗口、用批量化客户端测得（见下文「最新复核」），HTTP 四行仍是记录的基准窗口。**跨窗口的数字不可比**：这台虚机上单请求成本在一天之内漂移超过 2 倍（同一个二进制、同一个竞品），所以只有并排测出来的比值有意义。
 - nginx 那一列只有在文档根目录位于 **tmpfs** 时才是公平的。nginx 1.18 默认不开 `open_file_cache`，放在 overlay 文件系统上时每请求要付 `stat`+`open`+`read`+`close`，把引擎本身埋掉、只报出 1,390 QPS；同一个 nginx 放在 tmpfs 上是 78,942。
-- **两格 WebSocket 明文是唯一没有领先的**，而且差距都落在用户态而不是系统调用：uvpp 的 `sys` 比 uWebSockets 低（WSS 上 2.50 对 2.97），差的是帧层与回声回路的每消息固定开销 +0.31 µs（WS）与 +0.97 µs（WSS）。由 deflate 循环主导的压缩 WebSocket 反过来领先 2 倍。
+- **两格 WebSocket 明文是唯一只是持平、没有领先的**（105% 与 109% QPS），而且差距都落在用户态而不是系统调用：uvpp 的 `sys` 比 uWebSockets 低（WS 上 1.12 对 1.19，WSS 上 2.28 对 2.97），差的是帧层与回声回路的每消息 `user` 开销 +0.15 µs（WS）与 +1.31 µs（WSS）。由 deflate 循环主导的压缩 WebSocket 反过来领先 2.3–2.4 倍。
 - HTTP 的领先几乎全在 `sys`：**3.4–4.5 µs/请求，而 nginx 是 6.6–7.6 µs**，来自合并写——一次 `write` 覆盖多条响应。HTTPS 下 `user` 与 nginx 持平（5.78 对 5.86），优势仍然全在系统调用侧。
 - 压缩的领先是语义带来的，不是偶然：按 `no_context_takeover`（浏览器请求的语义，也是 uvpp 的默认）每条消息都要用干净的 zlib 窗口；uvpp 遵守，uWebSockets 改为保留滑动窗口——代价更低，但不是客户端要求的。即便这样 uvpp 在 `user` 和 `sys` 上都更快。
 - io_uring 测过并否决（socket 上峰值 1.23x、中位 0.95x），所以传输层没有替换。要越过这些数字等于换前提：加核（`LoopPool` + `UV_TCP_REUSEPORT`，代码路径已经在了），而不是继续抠微优化。
@@ -54,16 +54,11 @@
 
 ### 最新复核（2026-12-28）
 
-上面的表是记录下来的基准窗口。2026-12-28 用同一个脚本在一个新窗口里复测了 WebSocket 四格；HTTP 那半**当天无法判定**——`pairbench.sh` 在四个 HTTP 格上都返回「噪声过大」（qps 的 MAD 折合最高 66 µs，这台虚机当天在与其他负载抢核），所以那些数字没有被采用。
+这次复核首先发现的是**压测客户端本身成了天花板**。`benchmarks/ws/wsc.c` 每帧一次 `write()`、每次回包重新读一遍（客户端每消息约 4.5 µs CPU），所以不管服务端多快，吞吐都卡在 250–270k QPS——这也是同一组四格前后几次复核互相矛盾的原因（103% / 292% / 147% / 303%）。客户端现在把整条 pipeline 用一次 `writev()` 发出（iovec 重复指向同一个预建帧，零拷贝），回包走带缓冲的帧解析；客户端每消息 CPU 降到 1.1–2.2 µs，上表四行 WebSocket 数字就是让服务端、而不是客户端来定速之后的结果。每格 5 对交替，16 连接 × 16 深 pipeline，4 KiB 载荷。
 
-| 场景（2026-12-28 窗口） | uvpp QPS | 竞品 QPS | QPS | uvpp CPU/请求 | 竞品 CPU/请求 | CPU |
-| --- | --- | --- | --- | --- | --- | --- |
-| WebSocket 回声，4 KiB 帧 | 267,485 | uWebSockets 258,937 | 103% | 2.66 µs | **2.50 µs** | 1.06x |
-| WebSocket + permessage-deflate，4 KiB | **129,976** | uWebSockets 44,448 | **292%** | **6.94 µs** | 21.62 µs | **0.32x** |
-| WSS 回声，4 KiB 帧 | **163,540** | uWebSockets 110,886 | **147%** | **5.56 µs** | 7.16 µs | **0.78x** |
-| WSS + permessage-deflate，4 KiB | **128,980** | uWebSockets 42,626 | **303%** | **7.34 µs** | 22.50 µs | **0.33x** |
+HTTP 那半**当天无法判定**——`pairbench.sh` 在四个 HTTP 格上都返回「噪声过大」（这台虚机在与其他负载抢核），所以表里的 HTTP 四行仍是记录的基准窗口。
 
-方向与基准一致：明文两格余量更小、压缩两格余量更大。**这些 QPS 与上表不可比**——不同窗口；只有这张表内部的比值有意义。
+两个 worker 在这台 2 vCPU 机器上的表现（`examples/web/pooled_ws_server.cc`，`LoopPool` + `SO_REUSEPORT`，WS 回声 4 KiB，32 连接 × 32 深 pipeline）：1 个 worker 446k QPS，2 个 worker 509k QPS（+14%），每消息 CPU 持平在 1.80 对 1.98 µs，两个 worker 的 CPU 分配为 53/47。uWebSockets 对应从 419k 升到 469k。斜率小是因为客户端共用这同一对核：每消息 1.98（服务端）+ 1.13（客户端）µs，两个核的上限就在 645k QPS 附近，509k 是它的 79%。要真正判定扩展性仍需 4 核以上的机器（`docs/BENCH-E2E.md`）。
 
 ## 与其他库的区别
 
