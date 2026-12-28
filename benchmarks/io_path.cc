@@ -204,6 +204,10 @@ std::int64_t g_routes = 0;
 // default because uvpp's default is off (BREACH), and a benchmark that silently
 // measured the other policy would be comparing the wrong things.
 bool g_gzip = false;
+// --close: one request per connection. The request carries `Connection: close`,
+// the server answers with `Connection: close`, and the client loop reconnects -
+// so this cell measures accept + teardown, which keep-alive cells never touch.
+bool g_close = false;
 // --tls <cert.pem> <key.pem>: wrap every connection in TLS. Combined with
 // --mode ws-echo this is WSS without a separate mode.
 std::string g_tls_cert;
@@ -259,6 +263,7 @@ Task<void> Drive(ClientStats* stats, Endpoint target, int requests, bool latency
   request.target = "/";
   request.headers.Set("Host", "127.0.0.1");
   if (g_gzip) request.headers.Set("Accept-Encoding", "gzip");
+  if (g_close) request.headers.Set("Connection", "close");
 
   int done = 0;
   int errors = 0;
@@ -396,6 +401,8 @@ Options ParseOptions(int argc, char** argv) {
       g_routes = std::atoll(std::string(next()).c_str());
     } else if (arg == "--gzip") {
       g_gzip = true;
+    } else if (arg == "--close") {
+      g_close = true;
     } else if (arg == "--https") {
       g_https = true;
     } else if (arg == "--ws-deflate") {

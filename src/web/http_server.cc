@@ -616,7 +616,12 @@ Task<void> Server::HandleConnection(std::shared_ptr<Stream> raw) {
   std::shared_ptr<Server> self = shared_from_this();
   std::shared_ptr<Stream> stream = std::move(raw);
   if (!stream || !stream->IsOpen()) co_return;
-  const std::string peer = stream->PeerName();
+  // `PeerName` is a `getpeername` plus formatting into a fresh string - it exists
+  // for the access log, and only the access log can see it. With no sink and no
+  // request logging, measuring it here costs every connection (one syscall, one
+  // allocation) for a string nobody reads. The 4xx paths below build their own
+  // record only when the sink or the log is on.
+  const std::string peer = AccessLogWanted() ? stream->PeerName() : std::string();
   ++stats_.connections;
 
   if (options_.max_connections != 0 && sessions_.size() > options_.max_connections) {

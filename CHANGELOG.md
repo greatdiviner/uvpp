@@ -66,6 +66,18 @@
   的 bound 全部填零。1 KiB 体上这部分合计 −0.08 µs/请求（4 对均值，方向 2/4，已低于本机分辨
   率）；8 KiB 体上 −0.16 µs（3/4 对方向一致，QPS +0.9%）。留着它的理由是它只减少工作、不新增
   路径，单测 1160 项全过（含 gzip 往返），1 B/1 KiB/64 KiB/300 KiB 逐个 curl 解压验证一致。
+- 新增一格此前没量过的场景：**一条连接只跑一个请求**（curl 无会话、健康检查、serverless
+  都是这个形状，而八格全是 keep-alive，从不碰 accept 与拆除）。用 `benchmarks/http/connclose.c`
+  （入库的 40 行参考客户端：connect/write/读到 EOF/close）交替压：uvpp **21.51 µs/连接** 对
+  nginx 22.31（**CPU 0.96x**，QPS 97%——这格在本机是客户端定速，两边都卡在 20k，QPS 不作判定）。
+- 该格暴露的第一处开销：`Server::HandleConnection` 每连接都做一次 `getpeername` + 格式化 +
+  一次字符串分配，只为 `AccessRecord.peer`，而没有任何 sink 时没人读它。改成只有开了
+  access log / 请求日志才解析：中位 22.32 → 21.27 µs/连接，5 对里 4 对方向一致，`user`
+  8.75 → 7.50 µs。
+- 顺带记一笔方法论：同样这一格用仓库自带的 uvpp 客户端（`--close`）测，会把**服务端** CPU
+  报成 40.6 µs/连接（对 nginx 19.7，看起来是 2x 差距），换成参考客户端后同一个服务端只有
+  21.5 —— 多出来的 19 µs 是客户端的关闭模式，不是服务端。所以本格以参考客户端为准，uvpp
+  客户端的 `--close` 路径在弄清之前不用于服务端 CPU 对比。
 - `scripts/bench-regression.sh` 不再依赖某台机器上恰好存在的手工编译产物：WS 客户端按
   `benchmarks/ws/wsc.c` 现编到 `/tmp/uvpp-bench-ws/`（源文件更新即重建，export `WS_CLIENT`
   则不碰），`PIPE` 默认从 1 改成 16（1 测往返延迟、16 测吞吐，同一服务端差 2 倍以上），HTTP

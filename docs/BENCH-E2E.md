@@ -203,6 +203,42 @@ What the split says, and what it does not:
 - **The arms drift, so only in-window ratios are quoted.** uvpp itself moved
   117.8k -> 122.8k -> 127.2k across windows on unchanged code paths.
 
+## One request per connection (2026-12-28)
+
+Every cell above is keep-alive, so none of them touches accept or teardown. A
+real client often does: curl without a session, a health check, a serverless
+invocation. That cell is now measured too - client pinned to cpu1, server to
+cpu0, alternating uvpp and nginx inside one window, server CPU from per-thread
+`schedstat`, 16 connections x 500 requests x 1 KiB body, three rounds.
+
+| Round | uvpp | nginx |
+|---|---|---|
+| 1 | 22.01 us/conn, 19,349 qps | 22.31 us/conn, 20,550 qps |
+| 2 | 21.51 us/conn, 19,906 qps | 22.37 us/conn, 20,460 qps |
+| 3 | 21.30 us/conn, 19,973 qps | 22.23 us/conn, 20,330 qps |
+| median | **21.51 us/conn** | 22.31 us/conn |
+
+CPU 0.96x, QPS 97%. The QPS number is not a verdict on either server: the client
+spends 17 us of CPU per connection of its own on this box, so the window is
+client-bound and both arms sit at ~20k. What the cell does say is that the
+connect/parse/respond/close path is not a weak spot - uvpp spends slightly less
+CPU per connection than nginx.
+
+The fix this cell produced: `Server::HandleConnection` resolved the peer address
+(`getpeername` + formatting, one string allocation) for every connection, but the
+string is only ever read by the access log. It is now resolved only when a sink or
+request logging is on: median 22.32 -> 21.27 us/conn, 4 of 5 alternating pairs,
+`user` 8.75 -> 7.50 us/conn (jiffy-quantised) while `sys` was unchanged.
+
+**The ruler mattered more than the result.** Measuring the same cell with the
+in-tree uvpp bench client (`--close`) reported 40.6 us/conn of *server* CPU
+against nginx's 19.7 - a 2x deficit that turned out to be the client's close
+pattern, not the server: the same server, measured by `benchmarks/http/connclose.c`
+(a 40-line connect/write/read-to-EOF/close client), costs 21.5. So the cell is
+measured with that reference client, which is checked in for exactly this reason,
+and the uvpp client's `--close` path is documented as unsuitable for server CPU
+comparisons until its extra work is understood.
+
 ## The WS client was the ceiling (2026-12-28)
 
 Re-running the four WS cells surfaced a measurement bug, not a server change:

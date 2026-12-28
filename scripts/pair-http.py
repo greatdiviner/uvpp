@@ -175,6 +175,9 @@ def run_once(impl, gz, tls, conns, reqs, body, port):
         cargs.append("--gzip")
     if tls:
         cargs.append("--https")
+    if os.environ.get("UVPP_CLOSE"):
+        # one request per connection: the cell measures accept + teardown
+        cargs.append("--close")
     cli = subprocess.run(cargs, capture_output=True, text=True, env=cenv)
     c1 = os.times()
     s1 = threads_cpu(pids)
