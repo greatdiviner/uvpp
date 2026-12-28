@@ -55,6 +55,7 @@
 | G6 | 信令集群化：会话路由表、跨节点投递、优雅排空 | `signaling::ClusterRouter` + `RouteStore` |
 | G7 | STUN 服务化：多 worker、多 IP 绑定、限流、探测回执指标 | `p2p::stun::Server` |
 | G8 | 可部署形态：`uvppd` 多角色、健康检查、优雅退出、compose/清单 | `apps/uvppd/` |
+| G9 | 信令传输只有 QUIC / TLS-TCP 两种，缺 **WSS（443/TCP 穿透）** | `signaling::SignalingTransport`（`kTlsWs`，S6b） |
 
 **不做**：把 `pcdn::Server`（节点侧被请求者）搬进服务端；那已经是库里交付的东西。
 
@@ -266,6 +267,32 @@ Redis 未命中 → 回源 PG（`block_replica` + `lease_expire > now`）→ 回
 
 ---
 
+### 3.8 信令传输扩展：WSS 建连（`signaling::SignalingTransport`，S6b）
+
+**现状**：`signaling_transport.h` 的 `SignalingTransportKind` 只有 `kQuic(1)` 与 `kTlsTcp(2)`，
+`SignalingEndpoint{server_id, quic_endpoint, tls_endpoint, ...}` 也只有这两个端点。
+在只放行 443/TCP 的企业代理 / CDN / 园区网里两种都打不通（QUIC 被丢，裸 TLS-TCP 非 443 被拦），
+信令建连全灭。补第三种传输：**TLS 上的 WebSocket（WSS，`wss://host:443/ws`，RFC 6455）**。
+
+| 项 | 规格 |
+| --- | --- |
+| 枚举与端点 | `SignalingTransportKind` 增 `kTlsWs = 3`；`SignalingEndpoint` 增 `Endpoint ws_endpoint`、`std::string ws_path = "/ws"`、`std::string ws_subprotocol = "uvpp-signal"`；三个端点都可留空（空 = 该候选跳过）；赢家缓存键的元组同步包含 ws 字段 |
+| 客户端接入 | `ws::DialUrl` / `ws::Client` 连 `wss://host:port/ws` 拿 `ws::Connection`；把它当字节流包进既有 `channel::StreamChannel`（或信号帧现有的 length-prefix 编解码直接复用）：**帧格式、`Envelope` 编解码、keepalive、去重全都不变，只换传输**，不另写一套协议 |
+| 服务端接入 | `http::Server` + `http::Service::OnWebSocket` 在 `ws_path` 上做 Upgrade（`Sec-WebSocket-Protocol: uvpp-signal`），升级后同样包成 `channel::StreamChannel` 注入既有 Session 表；`http::Server` 与 `signaling` 共用一个 `Loop`，不新增监听线程 |
+| 竞争策略 | 仍是"先握手成功者赢、其余立即取消"：`kTlsWs` 作为独立候选参与 Happy Eyeballs（`happy_eyeballs_delay` 起步），缓存按端点 tuple 记 winner；默认序 **quic → tls-tcp → wss**（"wss 只是兜底"不做特殊逻辑，顺序/延迟全由 `SignalingRacePolicy` 决定） |
+| 凭证与安全 | 只收 `wss://`（TLS，SNI = `server_name`，验链）；拒绝 `ws://` 明文；`Origin` 校验 + 子协议协商必须命中原样 `uvpp-signal`，协商失败按握手失败处理并换候选；凭证不放 URL query（与 chat-service 的 `hello` 约定一致，放首条消息） |
+| Keepalive | WSS 走应用层 ping/pong（与 TLS-TCP 一致），WS 控制帧 ping 只作二线；`SignalingKeepalive` 不改 |
+| 降级 | `UVPP_HTTP=OFF` / `UVPP_TLS=OFF` 构型下 `kTlsWs` 不参与候选（编译期没有 `ws::Connection`）；`ws_endpoint` 为空直接跳过 |
+| 可观测 | `signaling_dial_attempt_total{kind="quic|tls_tcp|wss"}`、`signaling_dial_winner_total{kind}`、`wss_upgrade_failed_total{reason}` |
+
+**验收**：仅放行 443/TCP 的环境下 wss 建连成功并跑通完整信令往返（`Envelope` 收发 + ACK + 去重）；
+同一 `Envelope` 在三种传输上编码字节一致（一份 encode 用例跑三遍）；证书不符 / 子协议不符 / 明文 `ws://` 一律握手失败并回落下一候选；
+既有 quic / tls-tcp 用例一条不改全绿。
+
+**不做**：不扩 HTTP/2、不做 `permessage-deflate`（信令帧很小）；不把 WSS 变成唯一传输；不改信令协议本身。
+
+---
+
 ## 4. 数据模型（新增部分）
 
 ### 4.1 Redis 键（前缀 `uvpp:{env}:`）
@@ -349,7 +376,7 @@ registry_audit(node_id, event, ts)
 
 ---
 
-## 6. 批次排期（S1–S8）
+## 6. 批次排期（S1–S8，含插入批次 S6b）
 
 | 批次 | 内容 | 交付物 | 退出条件 |
 | --- | --- | --- | --- |
@@ -359,6 +386,7 @@ registry_audit(node_id, event, ts)
 | **S4** | `pcdn::heat::Aggregator`：幂等上报 + 三窗口 + TopN | `pcdn/resource/heat_aggregate.h`、`0002` heat 两表 | 重复上报不变分、衰减正确、TopN 误差 < 0.5% |
 | **S5** | `Planner` + `Dispatcher`：规划、push/pull、租约、死信 | `pcdn/resource/planner.h`、`pcdn/deploy_dispatcher.h`、`0002` task 三表 | 规划确定性（同轮同 id）、重派 3 次、离线转 pull |
 | **S6** | `signaling::ClusterRouter` + `RouteStore`：路由、跨节点投递、排空 | `signaling/signaling_cluster.h`、单测 + 双节点集成 | 跨节点 P99、kill -9 重连、排空零拒绝 |
+| **S6b** | 信令传输扩展：`kTlsWs` —— `wss://` 建连、`/ws` Upgrade、三候选竞争、指标（§3.8） | `signaling/signaling_transport.h`、`signaling/` 侧 WSS 客户端/服务端适配、`tests/unit/signaling/*` | 443-only 环境 wss 可建连且 Envelope 往返一致；三种传输同帧字节一致；原有 quic/tls-tcp 用例不改全绿 |
 | **S7** | `p2p::stun::Server`：多 worker、多 IP、限流、NAT 画像 | `p2p/stun_server.h`、压测脚本 | 5 万 pps 无丢包、限流不放大 |
 | **S8** | `apps/uvppd`：多角色入口、健康检查、compose 端到端 | `apps/uvppd/`、`deploy/compose/`、`docs/DEPLOYMENT.md` 增补、`RUNBOOK-PCDN.md` 增补 | compose 起 6 角色 + Redis + PG，跑通「节点注册 → 索引 announce → 热度上报 → 规划下发 → 节点执行 → 查询命中」全链路 |
 
