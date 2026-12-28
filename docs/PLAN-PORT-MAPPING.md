@@ -1,6 +1,6 @@
 # PLAN-PORT-MAPPING：端口映射设备发现与多协议端口映射能力
 
-> 状态：**v5.39.0 已把 IGDv2 IPv6 防火墙针孔接进 `PortMapper`：`port_mapping_request::ipv6_pinhole` 两态（v4 MAP / v6 pinhole）、`AddPinhole` 的 `UniqueID` 进入 `mapping_lease`，`Renew()` 走 `UpdatePinhole`（704 不熔断，回退重新 AddPinhole）、`Release()` 走 `DeletePinhole`（2026-12-28）；真实网关/移动端平台矩阵与 ASan 在本云主机 BLOCKED（见 §18/§20/§22/§24）**。排期 **v5.22.0–v5.39.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
+> 状态：**v5.42.0 补上 PCP `FILTER` 选项（RFC 6887 §13.3）的线格式与受控入口：`PcpFilter` + `PcpEncodeMapFiltered`/`PcpDecodeMapFilters` + `Pcp::MapFiltered`（`pcp_peer_policy::allow_filter` 默认拒绝）；此前 v5.39.0 已把 IGDv2 IPv6 防火墙针孔接进 `PortMapper`（`ipv6_pinhole` 两态、`UniqueID` 进入租约、`Renew` 走 `UpdatePinhole`、`Release` 走 `DeletePinhole`）。真实网关/移动端平台矩阵与 ASan 在本云主机 BLOCKED（见 §18/§20/§22/§24/§26）**。排期 **v5.22.0–v5.42.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
 > 输入需求：补充端口映射设备发现能力，补充缺失的各种端口映射能力，增强设备 P2P 打洞成功率。
 
 ---
@@ -206,6 +206,7 @@ struct mapping_lease {
 | **v5.25.0** | P5 结构化诊断事件 + `port_mapping_probe` 示例；平台真机/netns 网关矩阵（OpenWrt/miniupnpd/UPnP IGDv2、PCP server、NAT-PMP）、IPv6 pinhole、Android/iOS 本地网络行为、性能/功耗 | 事件/示例单测与示例语法检查通过；全量测试、层检查通过；真实网关/移动端/ASan 在云主机 **BLOCKED**（见 §18，假网关证据见测试） |
 | **v5.35.0** | IPv6 SSDP 发现（`[ff02::c]:1900` + `WANIPv6FirewallControl` ST、同主机校验、`AF_INET6` LOCATION）与 IGDv2 IPv6 防火墙针孔客户端（Add/Update/Delete/GetPinholePackets/CheckPinholeWorking、701–708 错误码细分）；`gateway_discovery_options` 收成平凡可拷贝以规避 GCC 11 协程帧缺陷 | 假 SOAP/假 SSDP 全链路、错误码映射、prvalue 实参回归全绿；ON 1378 / OFF 1157 全量通过；真实 IPv6 网关与运营商 pinhole 行为待平台验证（§22） |
 | **v5.39.0** | `PortMapper` 接通 IPv6 防火墙针孔：`port_mapping_request::ipv6_pinhole`（`remote_host`/`remote_port`/`internal_client`，选项 `upnp_ipv6_internal_client`）、`FindPinholeDevice` 选防火墙命名空间、`Map → GetFirewallStatus → AddPinhole`、`Renew → UpdatePinhole`（704 不熔断，回退重新 AddPinhole）、`Release → DeletePinhole`；`Mapping::pinhole_unique_id` 与 `mapping_lease::pinhole/pinhole_unique_id` | 假 SOAP 网关 5 项全绿（请求序列/命名空间、入参状态门、生命周期、704 回退、设备选择）；ON/OFF 全量通过；真实 IPv6 网关待平台验证（§24） |
+| **v5.42.0** | PCP `FILTER` 选项线格式（`PcpFilter` 24 字节 TLV、IPv4 必须用 96..128 的映射前缀长度、`prefix 0` = 清空）、`PcpEncodeMapFiltered` / `PcpDecodeMapFilters`、`Pcp::MapFiltered`（`allow_filter` 默认 `UV_EACCES`，空列表 / 非法项 / lifetime 0 都 `UV_EINVAL`） | `nat_pcp_filter` 3 项（编解码与校验、解析健壮性、策略门 + 回环假网关 84 字节请求 + 结果码 13 → `UV_ENOSPC`）；真实网关对 FILTER 的支持仍 BLOCKED |
 
 依赖：v5.21.0 的 NAT 发现缓存/报告/候选策略（`NatProfileCache`、`EvaluateNatLinkStrategy`、`ApplyNatPolicyToCandidates`）与本计划直接衔接；`PLAN-HTTP-WS-TLS-AUDIT` 不受影响（UPnP SOAP 不新增 `p2p → web` 依赖）。
 
@@ -534,3 +535,61 @@ struct mapping_lease {
 - 回归：`port_mapper` 12 tests、`port_mapping_v526` 5、`nat_gateway` 5、`nat_v527` 5，均 0 failed。
 - 全量（合入上游 `e910f57` 后以版本串 `5.39.0` 重编重跑）：ON（`build-pg`）**1387 tests, 0 failed**；OFF（`build`）**1166 tests, 0 failed**（1378/1157 + 本版 5 项 + 上游 sha256 4 项）；`check_layers.py`（0 new / 42 grandfathered）、`check_include_guards.py`（全部 `#pragma once`）。
 - 平台矩阵：与 §18/§20/§22 相同仍为 BLOCKED（无物理路由器、无 Android·iOS 真机、无 netns 权限）。本版 IPv6 证据仅限回环假 SOAP 网关。
+
+## 25. 落地记录（v5.42.0，2026-12-28）
+
+### 25.1 一条 FILTER 的线上形状
+
+RFC 6887 §13.3 的 FILTER 选项 24 字节：`Option Code=3 | Reserved | Option Length=20`，
+随后 `Reserved | Prefix Length | Remote Peer Port(2)`，再接 16 字节远端地址（IPv4 用
+`::ffff:0:0/96` 映射格式，与 MAP 头里其它地址字段同一套编码）。MAP 请求可带多条，按线上
+顺序叠加成并集；`Prefix Length == 0` 表示"清空已有过滤器"，所以"换一条过滤" = 先发
+`prefix 0` 再发新的，两条一起带。`PcpEncodeMapFiltered()` 只在 `lifetime_seconds != 0` 时
+出包——带 FILTER 的删除请求按 RFC 会被网关回 MALFORMED_OPTION，本地直接拒绝更省一轮。
+
+### 25.2 前缀长度按线上语义，不按"直觉"
+
+`PcpFilter::prefix_length` 就是线上的那个字节：IPv6 `0..128`；IPv4 因为要叠加
+`::ffff:0:0/96` 的 96 位，合法区间是 `96..128`（单主机 128、/24 子网 120）。调用方若按
+IPv4 直觉填 24，`PcpFilterValid()` 返回 false，`PcpEncodeFilter()` / `PcpEncodeMapFiltered()`
+返回空串、`Pcp::MapFiltered()` 返回 `UV_EINVAL`——不静默改写成 120，避免"以为过滤了 /24
+其实过滤了别的"。
+
+### 25.3 公开 API 与受控入口
+
+- `struct PcpFilter { Endpoint remote; std::uint8_t prefix_length = 128; std::uint16_t remote_port = 0; }`
+- `bool PcpFilterValid(const PcpFilter&)`；`std::string PcpEncodeFilter(const PcpFilter&)`
+- `std::string PcpEncodeMapFiltered(request, nonce, client, filters)`（60 + 24*N 字节）
+- `std::optional<std::vector<PcpFilter>> PcpDecodeMapFilters(payload)`（跳过未知选项；
+  截断 TLV / 长度非 4 的倍数 / `code=3` 但 `length != 20` / 非 MAP opcode → nullopt）
+- `Pcp::MapFiltered(request, std::vector<PcpFilter> filters, token)`：`pcp_peer_policy::allow_filter`
+  不开时 `UV_EACCES`（一个包不发）；空列表、`lifetime_seconds == 0`、`internal_port == 0`、
+  任一条非法都 `UV_EINVAL`。`filters` 按值收进协程帧（`Pcp::Map` / `Unmap` 走
+  `PcpMap(..., {})`），和 `THIRD_PARTY` 的受控风格一致。
+
+### 25.4 本版边界（未做）
+
+- FILTER 只在回环假网关上验证；真实网关 / CPE 对 FILTER 的支持率与
+  EXCESSIVE_REMOTE_PEERS 的实际行为仍 BLOCKED（同 §18/§20/§22/§24）。
+- `PortMapper` 与 `p2p::Socket` 的 PCP 映射路径还没有接 FILTER：要过滤入站对端，调用方
+  目前得自己拿 `Pcp::MapFiltered()`（`PortMapper` 仍只发不带选项的 MAP）。
+- "换过滤 = 先 `prefix 0` 再新 filter" 需要调用方自己拼两条，本版没提供便捷封装。
+
+## 26. v5.42.0 实测记录（2026-12-28，Linux x86_64 云主机）
+
+- 新增/修改：`include/uvpp/p2p/nat.h`、`src/p2p/nat.cc`、`tests/unit/p2p/test_nat_pcp_filter.cc`、
+  `CMakeLists.txt`、`include/uvpp/version.h`（5.42.0）、`CHANGELOG.md`、
+  `docs/{PLAN-PORT-MAPPING,DESIGN,API-REFERENCE}.md`。
+- 定向：`nat_pcp_filter` 3 tests, 0 failed（`filter_codec_layout_and_rules`：24 字节布局逐字节核对、
+  IPv6 /64 与 IPv4-mapped /32 两种地址、`{prefix 0, 新 filter}` 两条、`PcpDecodeMapFilters` 回读、
+  IPv4 前缀 24 / IPv6 129 / 无地址 / prefix 0 带端口 全部拒绝、lifetime 0 与短 nonce 空串；
+  `filter_option_parsing_robustness`：未知选项跳过、截断 / 错长 / 越界 / FILTER 长度 16 / 非 MAP
+  全 nullopt、回显 FILTER 的 84 字节 MAP 应答仍被 `PcpDecodeMap` 接受；
+  `pcp_map_filtered_policy_and_gateway`：默认 `UV_EACCES` 0 包、4 种 `UV_EINVAL` 0 包、合法请求
+  假网关收到的就是 84 字节带 FILTER、结果码 13 → `UV_ENOSPC`）。
+- 回归：`nat_v527`、`nat_gateway`、`port_mapper`、`port_mapping_v526`、`port_mapping_v536` 均 0 failed。
+- 全量：ON（`build-pg`）**1390 tests, 0 failed**；OFF（`build`）**1169 tests, 0 failed**
+  （上一版 1387/1166 + 本版 3 项；测得于 `3daaa18` + 本版树，之后 rebase 到上游 `f3a9d72`
+  ——ws 解掩码宽向量，只改 `src/web/websocket.cc` 并新增 1 项 ws 用例，不触及本版路径——合入后未再重跑全量）；`check_layers.py`（0 new / 42 grandfathered）、
+  `check_include_guards.py`（全部 `#pragma once`）。
+- 平台矩阵：与 §18/§20/§22/§24 相同仍为 BLOCKED（无物理路由器、无 Android·iOS 真机、无 netns 权限）。

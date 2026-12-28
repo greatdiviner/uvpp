@@ -372,8 +372,51 @@ std::array<std::uint8_t, 16> PcpAddressBytes(const Endpoint& endpoint) {
   return out;
 }
 
+// --- PCP FILTER option (RFC 6887 §13.3) ------------------------------------
+
+constexpr std::uint8_t kPcpOptionFilter = 3;
+constexpr std::size_t kPcpFilterOptionSize = 24;  // 4-byte TLV header + 20-byte body
+
+/// True when one FILTER can go on the wire. The prefix length is the *wire* value:
+/// IPv6 0..128; IPv4-mapped addresses only 96..128 (the `::ffff:0:0/96` base plus
+/// the IPv4 prefix length). Prefix length 0 means "clear existing filters", and
+/// then the address is ignored and the port must be 0.
+bool PcpFilterValidWire(const nat::PcpFilter& filter) {
+  if (filter.prefix_length == 0) {
+    return filter.remote_port == 0;
+  }
+  if (!filter.remote.valid()) {
+    return false;
+  }
+  if (filter.remote.family() == AF_INET) {
+    return filter.prefix_length >= 96 && filter.prefix_length <= 128;
+  }
+  if (filter.remote.family() == AF_INET6) {
+    return filter.prefix_length <= 128;
+  }
+  return false;
+}
+
+/// One FILTER option, 24 bytes: `code=3 | reserved | length=20` then
+/// `reserved | prefix_len | port(2)` then the 128-bit remote peer address
+/// (IPv4 in its IPv4-mapped form).
+std::string EncodePcpFilterOption(const nat::PcpFilter& filter) {
+  std::string out;
+  out.reserve(kPcpFilterOptionSize);
+  out.push_back(static_cast<char>(kPcpOptionFilter));
+  out.push_back(0);  // reserved
+  PutU16(out, 20);   // option length: 4 bytes of fields + 16 bytes of address
+  out.push_back(0);  // reserved
+  out.push_back(static_cast<char>(filter.prefix_length));
+  PutU16(out, filter.remote_port);
+  const auto address = PcpAddressBytes(filter.remote);  // all-zero when remote is invalid
+  out.append(reinterpret_cast<const char*>(address.data()), address.size());
+  return out;
+}
+
 std::string PcpEncodeMapWire(const nat::MappingRequest& request, std::string_view nonce,
-                             const Endpoint& local) {
+                             const Endpoint& local,
+                             const std::vector<nat::PcpFilter>& filters) {
   std::string out;
   out.push_back(static_cast<char>(kPcpVersion));
   out.push_back(static_cast<char>(kPcpOpcodeMap));  // R = 0
@@ -388,6 +431,9 @@ std::string PcpEncodeMapWire(const nat::MappingRequest& request, std::string_vie
   PutU16(out, request.internal_port);
   PutU16(out, request.suggested_external_port);
   out.append(16, '\0');  // suggested external IP: "you pick"
+  for (const nat::PcpFilter& filter : filters) {
+    out.append(EncodePcpFilterOption(filter));
+  }
   return out;
 }
 
@@ -769,9 +815,11 @@ Task<Result<nat::PcpThirdPartyReply>> PcpThirdParty(Session& session,
   co_return *decoded;
 }
 
-/// One MAP request/response exchange, shared by `Map` and `Unmap`.
+/// One MAP request/response exchange, shared by `Map`, `MapFiltered` and `Unmap`.
+/// `filters` is by value on purpose: the coroutine frame owns it, so a caller's
+/// temporary vector cannot dangle across a suspension.
 Task<Result<nat::Mapping>> PcpMap(Session& session, const nat::MappingRequest& request,
-                                  CancelToken token) {
+                                  std::vector<nat::PcpFilter> filters, CancelToken token) {
   std::uint64_t first = 0;
   std::uint64_t second = 0;
   std::string nonce(kPcpNonceSize, '\0');
@@ -790,7 +838,7 @@ Task<Result<nat::Mapping>> PcpMap(Session& session, const nat::MappingRequest& r
 
   const Endpoint gateway = session.gateway;
   const Endpoint local = session.local;
-  const std::string wire = PcpEncodeMapWire(request, nonce, local);
+  const std::string wire = PcpEncodeMapWire(request, nonce, local, filters);
   // Captures are trivially copyable (the nonce as a view), and the lambda is a named
   // local: a temporary argument whose type owns memory is not safe to hand to a
   // coroutine under GCC 11 (DESIGN.md §17.27).
@@ -1309,7 +1357,25 @@ Task<Result<Mapping>> Pcp::Map(const MappingRequest& request, CancelToken token)
   if (request.internal_port == 0) {
     co_return Error(UV_EINVAL);
   }
-  co_return co_await PcpMap(impl_->session, request, token);
+  co_return co_await PcpMap(impl_->session, request, {}, token);
+}
+
+Task<Result<Mapping>> Pcp::MapFiltered(const MappingRequest& request,
+                                       std::vector<PcpFilter> filters, CancelToken token) {
+  // Off by default, same reason as THIRD_PARTY: the FILTER option changes what the
+  // gateway lets through, which is a policy decision the caller has to own.
+  if (!impl_->policy.allow_filter) {
+    co_return Error(UV_EACCES);
+  }
+  if (request.internal_port == 0 || request.lifetime_seconds == 0 || filters.empty()) {
+    co_return Error(UV_EINVAL);
+  }
+  for (const PcpFilter& filter : filters) {
+    if (!PcpFilterValidWire(filter)) {
+      co_return Error(UV_EINVAL);
+    }
+  }
+  co_return co_await PcpMap(impl_->session, request, std::move(filters), token);
 }
 
 Task<Result<Mapping>> Pcp::Unmap(Protocol protocol, std::uint16_t internal_port,
@@ -1319,7 +1385,7 @@ Task<Result<Mapping>> Pcp::Unmap(Protocol protocol, std::uint16_t internal_port,
   request.internal_port = internal_port;
   request.suggested_external_port = 0;
   request.lifetime_seconds = 0;
-  co_return co_await PcpMap(impl_->session, request, token);
+  co_return co_await PcpMap(impl_->session, request, {}, token);
 }
 
 Task<Result<PcpAnnounceReply>> Pcp::Announce(std::uint32_t lifetime_seconds,
@@ -1536,7 +1602,68 @@ std::string PcpEncodeMap(const MappingRequest& request, std::string_view nonce,
       (client.family() != AF_INET && client.family() != AF_INET6)) {
     return {};
   }
-  return PcpEncodeMapWire(request, nonce, client);
+  return PcpEncodeMapWire(request, nonce, client, {});
+}
+
+bool PcpFilterValid(const PcpFilter& filter) noexcept { return PcpFilterValidWire(filter); }
+
+std::string PcpEncodeFilter(const PcpFilter& filter) {
+  if (!PcpFilterValidWire(filter)) {
+    return {};
+  }
+  return EncodePcpFilterOption(filter);
+}
+
+std::string PcpEncodeMapFiltered(const MappingRequest& request, std::string_view nonce,
+                                 const Endpoint& client, const std::vector<PcpFilter>& filters) {
+  if (nonce.size() != 12 || !client.valid() ||
+      (client.family() != AF_INET && client.family() != AF_INET6)) {
+    return {};
+  }
+  // RFC 6887 §13.3: a lifetime-0 MAP carrying FILTER is a MALFORMED_OPTION on the
+  // server side, so refuse to build one instead of sending a request that can only
+  // be rejected.
+  if (request.lifetime_seconds == 0) {
+    return {};
+  }
+  for (const PcpFilter& filter : filters) {
+    if (!PcpFilterValidWire(filter)) {
+      return {};
+    }
+  }
+  return PcpEncodeMapWire(request, nonce, client, filters);
+}
+
+std::optional<std::vector<PcpFilter>> PcpDecodeMapFilters(std::string_view payload) {
+  if (payload.size() < kPcpMapSize || static_cast<std::uint8_t>(payload[0]) != kPcpVersion ||
+      (static_cast<std::uint8_t>(payload[1]) & 0x7F) != kPcpOpcodeMap) {
+    return std::nullopt;
+  }
+  std::vector<PcpFilter> filters;
+  std::size_t offset = kPcpMapSize;
+  while (offset < payload.size()) {
+    if (payload.size() - offset < 4) {
+      return std::nullopt;  // truncated TLV header
+    }
+    const std::uint8_t code = static_cast<std::uint8_t>(payload[offset]);
+    const std::uint16_t length = GetU16(payload, offset + 2);
+    if (length % 4 != 0 || payload.size() - offset - 4 < length) {
+      return std::nullopt;
+    }
+    if (code == kPcpOptionFilter) {
+      if (length != 20) {
+        return std::nullopt;
+      }
+      PcpFilter filter;
+      filter.prefix_length = static_cast<std::uint8_t>(payload[offset + 5]);
+      filter.remote_port = GetU16(payload, offset + 6);
+      const auto* address = reinterpret_cast<const std::uint8_t*>(payload.data()) + offset + 8;
+      filter.remote = PcpAddressFromBytes(address, filter.remote_port);
+      filters.push_back(filter);
+    }
+    offset += 4 + static_cast<std::size_t>(length);
+  }
+  return filters;
 }
 
 std::optional<PcpMapReply> PcpDecodeMap(std::string_view nonce, const Endpoint& client,

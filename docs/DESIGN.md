@@ -5498,3 +5498,20 @@ loop 维护独立截止时间表（`(deadline_ns, sequence)` 排序），Timer �
 
 **v5.39.0 `PortMapper` 的 IPv6 防火墙针孔路径**：`port_mapping_request::ipv6_pinhole` 把一份请求分成两态——`false` 是原来的 IPv4/IPv6 端口映射（PCP/NAT-PMP/UPnP `AddPortMapping`），`true` 是 IGDv2 防火墙针孔（`WANIPv6FirewallControl` 的 `AddPinhole/UpdatePinhole/DeletePinhole`）。针孔不是"外部端口转给内网某台机器"，而是**放行到本机某端口的入站**：没有外部端口可协商（`suggested_external_port` 忽略，`external_port == internal_port`），网关也不返回外部地址（`mapping_lease::external_endpoint` 为空，对端拨的是本机自己的全球 IPv6 + `internal_port`）。`PortMapper` 对针孔只走 UPnP 一条路（PCP 的 IPv6 pinhole 在主 socket），设备由 `FindPinholeDevice()` 挑"`supports_ipv6_pinhole` + `ipv6_firewall_control_url` 非空"的那台，客户端用 `ipv6_firewall_service_type`/`ipv6_firewall_control_url` 这对命名空间（与 IPv4 MAP 的 `service_type`/`control_url` 不是一回事）。租约用 `pinhole` + `pinhole_unique_id` 记住网关分配的 `UniqueID`：`Renew()` 走 `UpdatePinhole`，`Release()` 走 `DeletePinhole`。一条刻意的不对称：**704 `NoSuchEntry` 的续期失败不熔断**——针孔被网关清掉不代表映射器坏了，而 UPnP 是针孔唯一的协议，熔断会让回退的 `Map()` 连 `AddPinhole` 都走不到；其余错误照常熔断。`GetFirewallStatus` 只作诊断（`FirewallEnabled=0 → UV_EACCES`、`InboundPinholeAllowed=0 → UV_EPERM`），固件没实现它不拦路，交给 `AddPinhole` 自己的 702/703 走 `MapUpnpError`。
 
+**v5.42.0 PCP `FILTER` 选项与受控 `MapFiltered`**：FILTER（RFC 6887 §13.3）是 MAP 请求的
+一个选项：24 字节 TLV，`code=3 | reserved | length=20`，随后 `reserved | prefix_len | port(2)`
+和 16 字节远端地址。语义是"网关只放行来自该远端前缀/端口的入站包"——对电池供电的 P2P 节点
+是省电件，不必为了丢扫描包把机器唤醒。同一个 MAP 可带多条，按序取并集；`prefix_len == 0`
+的一条表示"清空已有过滤器"，所以换过滤是 `{prefix 0, 新 filter}` 两条。
+
+两个容易写错的口径直接写死在代码里：一是 `prefix_length` 按**线上语义**填——IPv4 因为叠了
+`::ffff:0:0/96` 的 96 位，合法值是 96..128（单主机 128、/24 子网 120），填 24 会被
+`PcpFilterValid()` 拒掉而不是悄悄改写；二是带 FILTER 的 `lifetime == 0` 删除请求按 RFC 会被
+网关回 MALFORMED_OPTION，本地编码器直接返回空串、`MapFiltered` 返回 `UV_EINVAL`。
+
+入口和 THIRD_PARTY 一样默认拒绝：`pcp_peer_policy::allow_filter` 不开时 `Pcp::MapFiltered()`
+直接 `UV_EACCES`，一个包都不发。`PcpMap()` 的 `filters` 参数按值收——它是协程参数，引用会在
+调用方临时 `std::vector` 析构后悬空（和 §17.27 记的 GCC 11 协程参数拷贝规则同一类坑）。
+本版只到 `nat` 层：`PortMapper` / `p2p::Socket` 的 PCP 路径还没有接 FILTER，真机/网关上的
+FILTER 支持情况仍 BLOCKED。
+

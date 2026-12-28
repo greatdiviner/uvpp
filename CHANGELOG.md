@@ -1,3 +1,38 @@
+## 5.42.0 — 2026-12-28
+
+### p2p：PCP `FILTER` 选项线格式（RFC 6887 §13.3）+ 受控 `Pcp::MapFiltered`（PLAN-PORT-MAPPING §25）
+
+`pcp_peer_policy::allow_filter` 从"预留字段"变成真的闸门：打开后才允许 MAP 请求携带
+FILTER 选项，默认仍是一个包都不发。
+
+- **线上的样子**：一条 FILTER 24 字节——`code=3 | reserved | length=20`，随后
+  `reserved | prefix_len | port(2)` 与 128 位远端地址（IPv4 按 RFC 用 `::ffff:0:0/96`
+  映射格式编码）。MAP 请求可带多条，按序叠加（并集）；`prefix_length == 0` 的一条表示
+  "清空已有过滤器"，所以换过滤 = `{prefix 0, 新 filter}` 两条。
+- **前缀长度的口径**：按线上语义写——IPv6 0..128；IPv4 要写 `96 + 前缀位数`（96..128，
+  单主机 128、/24 子网 120），写成 24 会被 `PcpFilterValid()` 拒掉。
+- **公开 API**（`include/uvpp/p2p/nat.h`）：`PcpFilter{remote, prefix_length, remote_port}`、
+  `PcpFilterValid()`、`PcpEncodeFilter()`（24 字节，无效返回空串）、
+  `PcpEncodeMapFiltered(request, nonce, client, filters)`（60 + 24*N 字节）、
+  `PcpDecodeMapFilters(payload)`（从 MAP 请求/应答按序抽 FILTER、跳过其它选项；截断 /
+  长度非 4 的倍数 / FILTER 长度不是 20 → nullopt）。
+- **受控入口**：`Pcp::MapFiltered(request, filters, token)`——`allow_filter == false` 时
+  `UV_EACCES` 且不发包；`filters` 为空、任一条非法、`lifetime_seconds == 0`（RFC：带 FILTER
+  的删除请求回 MALFORMED_OPTION）或 `internal_port == 0` 都 `UV_EINVAL`。`filters` 按值收，
+  协程帧自己持有，调用方临时量不会悬空。
+- **测试**（新增 `tests/unit/p2p/test_nat_pcp_filter.cc`，3 项）：`filter_codec_layout_and_rules`
+  （24 字节布局、IPv6 与 IPv4-mapped 两种地址、"清空 + 新过滤"两条、各项校验与拒绝）、
+  `filter_option_parsing_robustness`（跳过未知选项、截断/错长/越界/非 MAP 全 nullopt、
+  回显 FILTER 的 84 字节 MAP 应答仍被 `PcpDecodeMap` 接受）、
+  `pcp_map_filtered_policy_and_gateway`（回环假网关：默认拒绝 0 包、4 种 EINVAL 0 包、
+  合法请求线上就是 84 字节带 FILTER、结果码 13 EXCESSIVE_REMOTE_PEERS → `UV_ENOSPC`）。
+- **本版边界**：FILTER 只在回环假网关上验证（真实网关/CPE 对 FILTER 的支持与
+  EXCESSIVE_REMOTE_PEERS 行为 BLOCKED）；`PortMapper` / `p2p::Socket` 仍没有把 FILTER
+  接到端口映射请求里（调用方要自己拿 `Pcp::MapFiltered`）。
+- **顺带修复**（`CHANGELOG.md`）：上游 `786e5b7` 合入时留下的冲突残渣——两行冲突结束标记、
+  一个空壳 `## 5.37.0` 标题、重复的 `## 5.38.0` 段——清掉，顺序恢复为
+  5.42.0 → 5.41.0 → 5.40.0 → 5.39.0 → 5.38.0 → 5.36.0 …。
+
 ## 5.41.0 — 2026-12-28
 
 ### perf(ws)：解掩码改为 AVX2/SSE2 宽向量（带运行时派发与长度阈值）
@@ -41,33 +76,6 @@ WS 明文是八格里最后一块"QPS 只是略胜、服务器 user 更高"的�
   （CPU 1.06x）、WS deflate **292%**（0.32x）、WSS 明文 **147%**（0.78x）、WSS deflate **303%**（0.33x）；
   并明确记录 HTTP 四格当天因宿主噪声无法判定（`pairbench.sh` 全部返回「噪声过大」，qps MAD 折合最高 66 µs），
   未采用。基准表保留原窗口并单独标注，避免跨窗口比较。
-
-## 5.38.0 — 2026-12-28
-
-### test(sha256)：补 NIST 向量回归，记录 ARM 加速路径的验证状态
-
-新增 `tests/unit/core/test_sha256.cc`（4 项，全量 1147 tests）：
-
-1. `known_vectors_match`：空串、`"abc"`、100 万个 `a` 三个 NIST/FIPS 向量；
-2. `padding_and_block_boundaries_match`：55/56/57、63/64/65、119/120 等补齐与分块边界，
-   流式不规则切片必须与一次性逐字节一致；
-3. `streaming_reuse_after_finish_matches_fresh`：`Finish()` 之后可复用；
-4. `accel_self_test_passes_where_platform_claims_support`：宣称支持 SHA-NI / ARM SHA2 的机器
-   必须让加速路径通过自检并接管压缩函数。**这条在 ARM CI 上就是加速路径的验收**。
-
-**ARM 路径的验证状态（诚实记录）**：本机用 zig 0.17.1（PyPI wheel）交叉编译
-`CompressArmSha2` 成功（`-target aarch64-linux-musl`，产出合法 aarch64 静态 ELF）；
-去掉 `target("+crypto")` 后编译立即失败，可确认代码确实生成 SHA2 指令而不是回落标量。
-但**运行期仍未验证**：本机无 aarch64 工具链可运行、apt/镜像源不可达（无 qemu），
-唯一可用的 PyPI 仿真器 unicorn 的 AArch64 SHA2 仿真不符合规范——同一套仿真装置里
-ARM 标量 4 轮与参考实现逐字节一致，而 `vsha256hq/h2q` 的 4 轮结果对不上任何合法语义解释
-（2.0.1 与 2.1.4 结果相同，1.0.3 直接缺该指令）。因此 ARM 路径依赖运行期自检兜底：
-自检不过即回落标量，"没提速"而不是"摘要错"。验收需在 ARM 真机或 qemu-user 上跑单测。
-
->>>>>>> b01653c (test(sha256): NIST vector regressions; record ARM accel verification status)
-
-## 5.37.0 — 2026-12-28
->>>>>>> 7d3834a (docs(readme): rewrite the pitch for the twelve modules; add the 2026-12-28 WS re-check)
 
 ## 5.39.0 — 2026-12-28
 

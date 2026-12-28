@@ -16,7 +16,9 @@
 //
 //   * NAT-PMP (RFC 6886) and PCP (RFC 6887, opcodes MAP/ANNOUNCE/PEER, IPv4 and
 //     IPv6 pinholes). UPnP/IGD lives in nat_upnp.h/nat_gateway.h. PCP `THIRD_PARTY`
-//     and `FILTER` are deliberately not exposed (THIRD_PARTY is refused by policy).
+//     and `FILTER` are opt-in only: both are refused by policy until the caller
+//     turns them on (`pcp_peer_policy`), and THIRD_PARTY additionally needs an
+//     exact address/port allowlist hit.
 //   * The gateway address is either given or read from the OS routing table
 //     (`FindDefaultGatewayIpv4`). Nothing is sent until a call is made; nothing
 //     blocks; nothing throws.
@@ -177,6 +179,42 @@ UVPP_API std::string PcpEncodeMap(const MappingRequest& request, std::string_vie
 /// nonce/client IP 不匹配或尺寸不对）。`result != 0` 仍是合法应答。
 UVPP_API std::optional<PcpMapReply> PcpDecodeMap(std::string_view nonce, const Endpoint& client,
                                                  std::string_view payload);
+
+// --- PCP FILTER 选项（RFC 6887 §13.3），只对 MAP 请求有效 ----------------------
+//
+// FILTER 的意思是"只放行来自这个远端前缀/端口的入站包，其余丢在网关门口"：
+// 对电池供电的 P2P 节点这是省电件——不用为了丢掉扫描包而把整机唤醒。同一个 MAP
+// 请求里可以带多条 FILTER，按线上顺序叠加（并集）；`prefix_length == 0` 的一条
+// 表示"先清空已有过滤器"，所以"换一条过滤"= `{prefix 0, 新 filter}` 两条。
+//
+// 和其它 PCP 扩展一样默认关闭：`pcp_peer_policy::allow_filter` 不打开时
+// `Pcp::MapFiltered()` 直接 `UV_EACCES`，一个包都不发。
+
+/// 一条 FILTER。RFC 6887 §13.3 的线上编码是 24 字节：
+/// `code=3 | reserved | option_length=20` + `reserved | prefix_len | port(2)` + 16 字节地址。
+struct PcpFilter {
+  /// 远端公网地址（IPv4 在线上以 `::ffff:0:0/96` 映射格式编码）。`prefix_length == 0` 时忽略。
+  Endpoint remote;
+  /// 有效位长度，按 RFC 的**线上语义**：IPv6 为 0..128；IPv4 要写成 `96 + 前缀位数`
+  /// （96..128，例如单主机 128、/24 子网 120）。`0` = 清空已有过滤器。
+  std::uint8_t prefix_length = 128;
+  /// 远端源端口；`0` = 该前缀的任意端口。
+  std::uint16_t remote_port = 0;
+};
+
+/// 一条 FILTER 是否可上线：`prefix_length == 0` 时要求 `remote_port == 0`（地址忽略）；
+/// 否则要求 `remote` 有效，IPv6 前缀 0..128、IPv4 前缀 96..128。
+UVPP_API bool PcpFilterValid(const PcpFilter& filter) noexcept;
+/// 生成单条 FILTER 选项（24 字节）。无效返回空串。
+UVPP_API std::string PcpEncodeFilter(const PcpFilter& filter);
+/// 生成带 0..N 条 FILTER 的 MAP 请求（60 + 24*N 字节）。任一条无效、`lifetime_seconds == 0`
+/// （RFC：带 FILTER 的删除请求回 MALFORMED_OPTION）、nonce 非 12 字节或 client 无效 → 空串。
+UVPP_API std::string PcpEncodeMapFiltered(const MappingRequest& request, std::string_view nonce,
+                                          const Endpoint& client,
+                                          const std::vector<PcpFilter>& filters);
+/// 从一条 MAP 请求/应答里按线上顺序抽出全部 FILTER 选项（其它选项跳过）。不是 MAP 报文、
+/// 或选项 TLV 越界/长度不是 4 的倍数/`code=3` 但 `option_length != 20` → nullopt。
+UVPP_API std::optional<std::vector<PcpFilter>> PcpDecodeMapFilters(std::string_view payload);
 /// PCP result code → libuv 负错误码。
 UVPP_API int PcpResultError(std::uint8_t result) noexcept;
 
@@ -257,7 +295,7 @@ UVPP_API std::optional<PcpThirdPartyReply> PcpDecodeThirdParty(std::string_view 
 struct pcp_peer_policy {
   bool allow_peer = false;
   std::vector<Endpoint> peer_allowlist;
-  bool allow_filter = false;  ///< 预留；FILTER 按白名单受控开放
+  bool allow_filter = false;  ///< 打开后 `Pcp::MapFiltered()` 才发 FILTER 选项（默认拒绝）
   /// THIRD_PARTY：默认关闭（`ThirdParty()` 直接 `UV_EACCES`），开启后仍查白名单。
   bool allow_third_party = false;
   std::vector<Endpoint> third_party_allowlist;
@@ -368,6 +406,13 @@ class UVPP_API Pcp final : public std::enable_shared_from_this<Pcp> {
   /// `Map()` with `lifetime_seconds = 0`.
   Task<Result<Mapping>> Unmap(Protocol protocol, std::uint16_t internal_port,
                               CancelToken token = {});
+
+  /// 带 FILTER 选项的 MAP（RFC 6887 §13.3，受控）：只有在 `peer_policy().allow_filter`
+  /// 打开时才发；`filters` 为空、任一条 `PcpFilterValid()` 为假、`lifetime_seconds == 0`
+  /// 或 `internal_port == 0` 都 `UV_EINVAL`。`filters` 按值收：它是协程参数，引用会在
+  /// 调用方临时量析构后悬空。
+  Task<Result<Mapping>> MapFiltered(const MappingRequest& request,
+                                    std::vector<PcpFilter> filters, CancelToken token = {});
 
   /// ANNOUNCE（opcode 0）：能力/生命周期公告，不创建映射。
   Task<Result<PcpAnnounceReply>> Announce(std::uint32_t lifetime_seconds = 0,
