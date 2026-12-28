@@ -1189,6 +1189,7 @@ if(UVPP_BUILD_TESTS)
     tests/unit/core/test_work.cc
     tests/unit/core/test_lifetime.cc
     tests/unit/core/test_version.cc
+    tests/unit/core/test_sha256.cc
     tests/unit/transport/test_pipe.cc
     tests/unit/transport/test_tcp.cc
     tests/unit/transport/test_udp.cc
