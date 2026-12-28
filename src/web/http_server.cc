@@ -469,6 +469,13 @@ Result<std::shared_ptr<Server>> Server::Listen(Loop* loop, const Endpoint& local
   return server;
 }
 
+Result<std::shared_ptr<Server>> Server::Attach(Loop* loop, ServerOptions options) {
+  if (loop == nullptr) return Error(UV_EINVAL);
+  // No endpoint: `local_endpoint()` stays invalid on an attached server.
+  std::shared_ptr<Server> server(new Server(loop, Endpoint{}, std::move(options), nullptr));
+  return server;
+}
+
 void Server::UseService(std::shared_ptr<Service> service) {
   if (service) {
     service_ = std::move(service);
@@ -510,6 +517,16 @@ void Server::OnWebSocket(std::string path, UpgradeHandler handler) {
 Task<Result<void>> Server::Serve(CancelToken token) {
   std::shared_ptr<Server> self = shared_from_this();
   serving_ = true;
+  if (listener_ == nullptr) {
+    // Attached server: nothing to accept here, the connections arrive through
+    // HandleConnection(). Park (polling the lifecycle flags) so a caller that
+    // spawns Serve() out of habit gets the same blocking shape.
+    while (!token.cancelled() && !sessions_.stopping()) {
+      co_await uvpp::SleepFor(std::chrono::milliseconds(50));
+    }
+    serving_ = false;
+    co_return Result<void>();
+  }
   auto handler = [self](std::shared_ptr<Stream> stream) -> Task<void> {
     co_await self->HandleConnection(std::move(stream));
   };

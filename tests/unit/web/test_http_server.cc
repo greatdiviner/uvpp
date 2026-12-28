@@ -1151,3 +1151,139 @@ UVPP_TEST(http_server, range_survives_accept_encoding_when_compression_is_off) {
   thread.Stop();
   thread.Join();
 }
+
+namespace {
+
+/// The worker side of a hand-off: adopt the descriptor on this loop and serve it
+/// through an attached server.
+Task<void> ServeAdopted(Loop* loop, int fd, std::shared_ptr<Server> server,
+                        std::atomic<int>* adopt_error) {
+  int error = 0;
+  auto stream = uvpp::TcpStream::Adopt(loop, fd, &error);
+  if (stream == nullptr) {
+    adopt_error->store(error);
+    ::close(fd);
+    co_return;
+  }
+  co_await server->HandleConnection(std::move(stream));
+}
+
+}  // namespace
+
+// One loop accepts and another loop serves: the descriptor is `dup()`ed, the
+// original handle is closed, and the duplicate is adopted on the worker loop.
+// This is the shape that fixes the "few long-lived connections" skew, and it is
+// the only one that also works on Windows and for AF_UNIX.
+UVPP_TEST(http_server, attach_and_adopt_serve_a_handed_off_connection) {
+  LoopThread worker("uvpp.http.handoff.worker");
+  LoopThread acceptor("uvpp.http.handoff.acceptor");
+  CHECK_EQ(worker.Start(), 0);
+  CHECK_EQ(acceptor.Start(), 0);
+
+  // Worker side: an attached server (no listener) with one route.
+  std::shared_ptr<Server> server;
+  bool attached = false;
+  worker.RunInLoopSync([&]() {
+    auto created = Server::Attach(worker.loop(), ServerOptions{});
+    if (!created) return;
+    server = *created;
+    server->OnGet("/health", [](RequestContext& ctx) -> Task<void> {
+      co_await ctx.Respond(200, "ok adopted");
+    });
+    attached = true;
+  });
+  CHECK_TRUE(attached);
+  CHECK_TRUE(server != nullptr);
+
+  // Acceptor side: one plain listener (no reuse_port), one accept, one hand-off.
+  std::atomic<int> adopt_error{0};
+  std::atomic<int> handed{0};
+  unsigned short port = 0;
+  bool listening = false;
+  acceptor.RunInLoopSync([&]() {
+    auto listened = uvpp::TcpListener::Listen(acceptor.loop(), Endpoint::LoopbackIpv4(0));
+    if (!listened) return;
+    port = (*listened)->local_endpoint().port();
+    auto listener = *listened;
+    UVPP_GO(acceptor.loop(), [](Loop* loop, std::shared_ptr<uvpp::TcpListener> listener,
+                                std::shared_ptr<Server> server, Loop* worker_loop,
+                                std::atomic<int>* adopt_error,
+                                std::atomic<int>* handed) -> Task<void> {
+      auto accepted = co_await listener->Accept();
+      if (!accepted) co_return;
+      std::shared_ptr<uvpp::Stream> stream = *accepted;
+      const int fd = stream->NativeFd();
+      const int dup_fd = fd >= 0 ? ::dup(fd) : -1;
+      stream->Close();
+      if (dup_fd < 0) co_return;
+      const bool posted = worker_loop->Post([worker_loop, dup_fd, server, adopt_error, handed]() {
+        handed->fetch_add(1);
+        UVPP_GO(worker_loop, ServeAdopted(worker_loop, dup_fd, server, adopt_error));
+      });
+      if (!posted) ::close(dup_fd);
+      co_return;
+    }(acceptor.loop(), listener, server, worker.loop(), &adopt_error, &handed));
+    listening = true;
+  });
+  CHECK_TRUE(listening);
+  CHECK_TRUE(port != 0);
+
+  // Client on the acceptor loop: the reply must come from the worker's server.
+  ClientOptions options;
+  options.request_timeout = 5s;
+  auto created = Client::Create(acceptor.loop(), options);
+  CHECK_TRUE(created);
+  std::shared_ptr<Client> client = created ? *created : nullptr;
+  CHECK_TRUE(client != nullptr);
+
+  Outcome out;
+  UVPP_GO(acceptor.loop(), [](Client* client, unsigned short port, Outcome* out) -> Task<void> {
+    auto got = co_await client->Get(Url(port, "/health"));
+    if (!got) {
+      out->error = got.error();
+      out->done.store(1);
+      co_return;
+    }
+    out->status = (*got).head.status;
+    out->body = (*got).body;
+    out->done.store(1);
+  }(client.get(), port, &out));
+
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return out.done.load() == 1; }, 10s));
+  CHECK_EQ(out.error, 0);
+  CHECK_EQ(out.status, 200);
+  CHECK_EQ(out.body, std::string("ok adopted"));
+  CHECK_EQ(handed.load(), 1);
+  CHECK_EQ(adopt_error.load(), 0);
+
+  worker.RunInLoopSync([&]() { server->Close(); });
+  acceptor.RunInLoopSync([&]() { client->CloseIdle(); });
+  acceptor.Stop();
+  worker.Stop();
+  acceptor.Join();
+  worker.Join();
+}
+
+// `Adopt` on a descriptor that is not a socket must fail instead of producing a
+// stream that misbehaves later, and must leave the descriptor to the caller.
+UVPP_TEST(http_server, adopt_rejects_a_descriptor_that_is_not_a_socket) {
+  LoopThread thread("uvpp.http.adopt.bad");
+  CHECK_EQ(thread.Start(), 0);
+  int error = 0;
+  bool rejected = false;
+  thread.RunInLoopSync([&]() {
+    const int fd = ::open("/dev/null", O_RDONLY);
+    if (fd < 0) return;
+    auto stream = uvpp::TcpStream::Adopt(thread.loop(), fd, &error);
+    if (stream == nullptr) {
+      ::close(fd);  // the contract: a failed Adopt leaves the fd unowned
+      rejected = true;
+    } else {
+      stream->Close();
+    }
+  });
+  CHECK_TRUE(rejected);
+  CHECK_TRUE(error < 0);
+  thread.Stop();
+  thread.Join();
+}

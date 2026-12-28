@@ -414,6 +414,53 @@ int Tcp::Shutdown(WriteCallback done) {
   return detail::StreamShutdown(core, RawStream(&core->tcp), std::move(done));
 }
 
+int Tcp::Adopt(int fd) {
+  auto* core = core_as<TcpCore>();
+  if (core == nullptr) {
+    return UV_EBADF;
+  }
+  if (fd < 0) return UV_EBADF;
+  // `uv_tcp_open()` takes almost anything (it does not ask the kernel what the
+  // descriptor is), so check first: a regular file or an AF_UNIX socket adopted
+  // here would look fine now and misbehave as soon as libuv polls it.
+  {
+    int so_type = 0;
+    uv_os_sock_t sock = fd;
+#if defined(_WIN32)
+    int len = static_cast<int>(sizeof(so_type));
+    if (getsockopt(sock, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&so_type), &len) != 0) {
+      return UV_ENOTSOCK;
+    }
+#else
+    socklen_t len = static_cast<socklen_t>(sizeof(so_type));
+    if (getsockopt(sock, SOL_SOCKET, SO_TYPE, &so_type, &len) != 0) {
+      return UV_ENOTSOCK;
+    }
+#endif
+    if (so_type != SOCK_STREAM) return UV_EPROTOTYPE;
+    struct sockaddr_storage addr {};
+#if defined(_WIN32)
+    int addr_len = static_cast<int>(sizeof(addr));
+    if (getsockname(sock, reinterpret_cast<struct sockaddr*>(&addr), &addr_len) != 0) {
+      return UV_ENOTSOCK;
+    }
+#else
+    socklen_t addr_len = static_cast<socklen_t>(sizeof(addr));
+    if (getsockname(sock, reinterpret_cast<struct sockaddr*>(&addr), &addr_len) != 0) {
+      return UV_ENOTSOCK;
+    }
+#endif
+    if (addr.ss_family != AF_INET && addr.ss_family != AF_INET6) return UV_EAFNOSUPPORT;
+  }
+  const int rc = uv_tcp_open(&core->tcp, fd);
+  if (rc < 0) return rc;
+  // Accepted sockets do not inherit TCP_NODELAY on Linux, so the accept path
+  // sets it per connection; a connection that arrives through Adopt has to get
+  // the same treatment or it would silently differ from its siblings.
+  (void)uv_tcp_nodelay(&core->tcp, 1);
+  return 0;
+}
+
 // --- options ----------------------------------------------------------------
 
 int Tcp::SetNoDelay(bool enable) {

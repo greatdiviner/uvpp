@@ -443,6 +443,29 @@ std::shared_ptr<TcpStream> TcpStream::Create(std::shared_ptr<Tcp> tcp) {
   return std::shared_ptr<TcpStream>(new TcpStream(std::move(tcp)));
 }
 
+std::shared_ptr<TcpStream> TcpStream::Adopt(Loop* loop, int fd, int* error) {
+  if (loop == nullptr || fd < 0) {
+    if (error != nullptr) *error = UV_EINVAL;
+    return nullptr;
+  }
+  int create_error = 0;
+  std::shared_ptr<Tcp> tcp = Tcp::Create(loop, &create_error);
+  if (!tcp) {
+    if (error != nullptr) *error = create_error;
+    return nullptr;
+  }
+  const int rc = tcp->Adopt(fd);
+  if (rc < 0) {
+    if (error != nullptr) *error = rc;
+    // `uv_tcp_open()` failed, so nothing owns |fd| yet and closing the handle
+    // must not touch it: close the handle without a close callback doing IO.
+    tcp->Close();
+    return nullptr;
+  }
+  if (error != nullptr) *error = 0;
+  return TcpStream::Create(std::move(tcp));
+}
+
 Loop* TcpStream::loop() const noexcept { return tcp_ ? tcp_->loop() : nullptr; }
 #if defined(__linux__)
 namespace {

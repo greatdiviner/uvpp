@@ -121,9 +121,35 @@ nginx 的默认形态（accept mutex + 轮转分发）不会这样，它按连�
    的 `http::Server` 构造）。每条连接多一次 `dup`+`close`+`open`（几 µs），在 keep-alive 上被
    几十万次请求摊薄；不需要任何权限，Windows 与 AF_UNIX 也能用——它们本来就没有 reuseport。
 
-对多数长连接业务（WS、gRPC、消息推送）第 2 条是唯一可移植的答案；本项目还没做，它是缺口清单
-里的下一项。短期内的运维手段是：**连接数远大于 worker 数**（多路复用、或在 LB 上多开几条到同一
-实例的连接），以及用 `SIGUSR1` 的分布输出确认自己没有踩在这上面。
+对多数长连接业务（WS、gRPC、消息推送）第 2 条是唯一可移植的答案，**它现在已经实现**（下一节）；
+第 1 条仍是 Linux 独有的加分项，没做。
+
+## 已实现：一个 loop accept + 轮转交接
+
+`examples/web/distributed_http_server.cc` 就是第 2 条修法：**一个监听 socket、一个 accept
+loop、N 个只服务的 loop**，连接按 `next++ % N` 轮转交接，与 4 元组无关。
+
+三个新部件（都在库里，不在示例里）：
+
+| 部件 | 作用 |
+|---|---|
+| `TcpStream::Adopt(Loop*, int fd)` | 在一个 loop 上接管已连接的描述符（`uv_tcp_open` + `TCP_NODELAY`）。失败时描述符**不归任何人**，调用方负责关。它会先 `getsockopt` 确认是 `SOCK_STREAM` 且地址族是 INET/INET6——`uv_tcp_open` 自己什么都收，普通文件或 AF_UNIX 会被它接下去，然后在 poll 时才出问题 |
+| `http::Server::Attach(Loop*, ServerOptions)` | 造一个**没有监听器**的 server：路由、TLS 包装、会话表、`Shutdown` 都在，只是不由它 accept。`Serve()` 在它上面只等取消令牌 |
+| `Server::HandleConnection(shared_ptr<Stream>)` | 原来私有的单连接服务循环，现在公开：把一个已经 accept 的流交给这个 server。自定义前端（本文这个形态、或 AF_UNIX/poll 自己收的连接）都走它 |
+
+交接一次的成本：`dup` + `close` + `uv_tcp_open` + 一次跨 loop post，几微秒，**每条连接一次**。
+HTTP/1.1 keep-alive 上一条连接扛几千个请求，摊薄到不可见；每消息一条连接的协议上就不划算，
+所以 `SO_REUSEPORT`（零交接）仍是默认形态。
+
+实测（4 个 serving loop）：
+
+- 4 条 keep-alive 连接 → 每个 worker 1 条（`/health` 回 `ok worker=0..3` 各一次）；
+- 8 条 → 2/2/2/2；
+- 同负载与 reuseport 形态交替对比（16 连接 × 6000 请求，3 轮）：**102.4k / 102.6k / 100.9k 对
+  99.8k / 101.9k / 97.0k qps** —— 稳态吞吐没有差别，交接成本只落在连接建立时。
+
+要选哪个形态，一句话：**连接多而短（HTTP 短连接、压测）用 `reuse_port`；连接少而长（WS、gRPC、
+消息推送、TLS 长连接）用 accept + 轮转交接。**
 
 ## Windows
 
@@ -137,9 +163,9 @@ loop 交接），或者开多个端口挂外部负载均衡。
 1. **把 `max_connections` 做成整服务预算**。"除以 worker 数"是每个部署都会踩一次的算术陷阱。
    在 `LoopPool` 上加一个把总量拆到各 worker 的辅助，再在文档里注明每 worker 语义，成本很低，
    能消掉一类事故。
-2. **给 Windows 补 pre-fork / 主从形态**（主进程 accept、传句柄、worker 服务）。POSIX 上
-   reuseport 形态更好且已经有了，这条只为做不了那种形态的平台——顺带也解决 AF_UNIX 的多 worker
-   （两边要的都是"把 accept 到的句柄交给别的 loop"）。
+2. **跨进程的 pre-fork / 主从**（主进程 accept、把句柄传给子进程的 worker）。进程内的那条路
+   已经由 `TcpStream::Adopt` + 轮转交接覆盖（Windows 与 AF_UNIX 因此可用）；跨进程还缺 `fork`
+   后的 fd 继承、子进程重启与指标回收。
 3. **偏斜，而非斜率**。几百条长命 keep-alive 连接时 4 元组哈希并不均匀，最忙的 worker 先撞到核
    上限。内核给了 `SO_ATTACH_REUSEPORT_EBPF` 正好治这个，按 accept 计数做 BPF 哈希约 40 行 C；
    它要 `CAP_BPF`，所以应该是选项而不是默认。

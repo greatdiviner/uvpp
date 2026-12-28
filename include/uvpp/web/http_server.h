@@ -313,6 +313,17 @@ class UVPP_API Server : public std::enable_shared_from_this<Server> {
   static Result<std::shared_ptr<Server>> Listen(Loop* loop, const Endpoint& local,
                                                 ServerOptions options = {});
 
+  /// A server with **no listener**: the caller owns accepting and feeds
+  /// connections in with `HandleConnection()`. This is the worker side of the
+  /// accept-on-one-loop shape (`SO_REUSEPORT` cannot balance a handful of
+  /// long-lived connections, see `docs/SCALING.md`), and the only shape that
+  /// works on Windows and for AF_UNIX, where there is no `SO_REUSEPORT` at all.
+  ///
+  /// `Serve()` on an attached server has nothing to accept: it parks until the
+  /// token is cancelled, so the `tcp::Server` lifecycle still holds. `Shutdown()`
+  /// stops no listener but drains the connections it was given.
+  static Result<std::shared_ptr<Server>> Attach(Loop* loop, ServerOptions options = {});
+
   Server(const Server&) = delete;
   Server& operator=(const Server&) = delete;
   ~Server();
@@ -346,6 +357,12 @@ class UVPP_API Server : public std::enable_shared_from_this<Server> {
   /// The accept loop. One connection at a time is dispatched to its own
   /// coroutine; returns when the listener stops (any accept error ends the loop).
   Task<Result<void>> Serve(CancelToken token = {});
+
+  /// Serves one already-accepted connection: the HTTP exchange loop for exactly
+  /// this stream, including the TLS wrap when `options().tls` is set. Call it on
+  /// the loop that owns the descriptor - an attached server (`Attach()`) and any
+  /// custom accept front end use this instead of `Serve()`.
+  Task<void> HandleConnection(std::shared_ptr<Stream> raw);
 
   /// `http.Server.Shutdown` shape: stop accepting, half-close every connection,
   /// wait for the last handler, then force what is left.
@@ -395,7 +412,6 @@ class UVPP_API Server : public std::enable_shared_from_this<Server> {
   Server(Loop* loop, Endpoint local, ServerOptions options,
          std::shared_ptr<TcpListener> listener);
 
-  Task<void> HandleConnection(std::shared_ptr<Stream> raw);
 
   Loop* loop_;
   Endpoint local_;

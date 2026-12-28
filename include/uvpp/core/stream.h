@@ -371,6 +371,12 @@ class UVPP_API TcpStream final : public Stream {
  public:
   static std::shared_ptr<TcpStream> Create(std::shared_ptr<Tcp> tcp);
 
+  /// Wraps a connected descriptor into a stream on |loop|. This is the second
+  /// half of moving a connection between loops: the accepting loop `dup()`s the
+  /// descriptor, posts the duplicate here, and this adopts it (`uv_tcp_open`,
+  /// `TCP_NODELAY` on). On failure the descriptor stays unowned - close it.
+  static std::shared_ptr<TcpStream> Adopt(Loop* loop, int fd, int* error = nullptr);
+
   /// The wrapped handle, for socket options and the raw-descriptor escape hatch.
   Tcp* handle() const noexcept { return tcp_.get(); }
 

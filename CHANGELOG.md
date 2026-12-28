@@ -1,3 +1,28 @@
+## 5.58.0 — 2026-12-29
+
+### feat(web)：accept + 轮转交接——治 `SO_REUSEPORT` 治不了的少连接偏斜
+
+4 元组哈希在连接建立时定终身，所以"少而长"的连接会把活压在少数 worker 上（实测 4 worker 上
+2 条 keep-alive 是 0/0/2/0，三核全闲）。本轮把可移植的那条修法做进库与示例：
+
+- **`TcpStream::Adopt(Loop*, int fd)`**：在另一个 loop 上接管已连接描述符（`uv_tcp_open` 后
+  强制 `TCP_NODELAY`，与 accept 路径一致）。接管前先 `getsockopt` 校验 `SOCK_STREAM` 且地址族
+  为 INET/INET6——`uv_tcp_open` 什么都收，普通文件或 AF_UNIX 会被接下去、到 poll 才出问题；
+  失败时描述符不归任何人，调用方关闭。
+- **`http::Server::Attach(Loop*, ServerOptions)`**：没有监听器的 server（路由、TLS 包装、会话表、
+  `Shutdown` 都在），`Serve()` 在它上面只等取消令牌。
+- **`Server::HandleConnection`** 从私有改为公开：把一个已 accept 的流交给该 server。
+- **`examples/web/distributed_http_server.cc`**：一个监听 socket + 一个 accept loop + N 个只服务
+  的 loop，`dup` → `close` → `Post` → `Adopt` 轮转交接；握手先关监听再逐 worker 排空。
+
+实测 4 serving loop：4 条 keep-alive → 1/1/1/1，8 条 → 2/2/2/2；与 reuseport 形态同窗口交替
+（16 连接 × 6000 请求 × 3 轮）102.4k / 102.6k / 100.9k 对 99.8k / 101.9k / 97.0k qps，稳态无差别
+——交接成本是每连接几微秒。`docs/SCALING.md` 补了"已实现"一节与选型结论：连接多而短用
+`reuse_port`，连接少而长用 accept + 轮转交接。
+
+单测 1176 / 0 failed（新增 2 项：跨 loop 交接后由 attach 的 server 正确应答 200；非 socket 描述符
+被 `Adopt` 拒绝且不被接管）。
+
 ## 5.57.0 — 2026-12-29
 
 ### feat(examples)：`SIGUSR1` 打印每 worker 活跃连接 + 偏斜实测写进 `docs/SCALING.md`

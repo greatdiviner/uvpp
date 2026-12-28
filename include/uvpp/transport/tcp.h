@@ -108,6 +108,17 @@ class UVPP_API Tcp : public Handle {
   /// Starts a non-blocking connect; |done| runs on the loop thread.
   int Connect(const Endpoint& remote, ConnectCallback done);
 
+  /// Adopts an already-connected descriptor (or a listening one): this handle
+  /// owns it from the moment `uv_tcp_open()` succeeds, and the loop that will
+  /// run it must be the one calling this. `TCP_NODELAY` is turned on, which is
+  /// what the accept path does for every incoming connection.
+  ///
+  /// This is the primitive behind moving a connection between loops (the
+  /// accept-on-one-loop + round-robin shape): `dup()` in the accepting loop,
+  /// close the original, then adopt the duplicate on the target loop. On failure
+  /// the descriptor is **not** owned by anybody - the caller closes it.
+  int Adopt(int fd);
+
   // --- both -----------------------------------------------------------------
 
   int ReadStart(ReadCallback on_read);
