@@ -11,13 +11,8 @@
 #pragma once
 
 #define UVPP_VERSION_MAJOR 5
-<<<<<<< HEAD
-#define UVPP_VERSION_MINOR 21
-#define UVPP_VERSION_PATCH 1
-=======
-#define UVPP_VERSION_MINOR 21
-#define UVPP_VERSION_PATCH 1
->>>>>>> fd13704 (perf(ws): uncork before parking, stop reading the real clock for heartbeats (v5.19.3))
+#define UVPP_VERSION_MINOR 22
+#define UVPP_VERSION_PATCH 0
 
 // Internal helpers: the extra indirection expands the numeric macros before
 // stringifying them, so "5" "." "2" "." "0" concatenates to "5.2.0".

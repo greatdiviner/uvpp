@@ -1,3 +1,27 @@
+## 5.22.0 — 2026-12-28
+
+### p2p：端口映射设备发现框架（NAT-PMP/PCP/SSDP-UPnP）、UPnP description 解析与发现缓存（PLAN-PORT-MAPPING v5.22.0）
+
+- **UPnP 发现编解码**（新增 `include/uvpp/p2p/nat_upnp.h` / `src/p2p/nat_upnp.cc`）：
+  - `SsdpBuildMSearch(search_target, mx_seconds)`：标准 `M-SEARCH * HTTP/1.1`、`HOST: 239.255.255.250:1900`、`MAN: "ssdp:discover"`、`MX: 1..5`，默认 `ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1`。
+  - `ParseSsdpResponse(payload)`：大小写不敏感解析状态行/头，返回 `ssdp_response{status_code,location,st,usn,cache_control,valid}`；`valid` 要求 200 且 `LOCATION` 非空；畸形输入返回 `UV_EPROTO`。
+  - `ParseUpnpDescription(xml, limits)`：手写无依赖 XML 解析（支持 XML 声明、注释、自闭合标签、`&amp;/&lt;/&gt;/&quot;/&apos;` 反转义），**拒绝 `DOCTYPE`/`ENTITY`/其它 `<!` 声明**；默认限制 64 KiB、256 元素、32 层嵌套、单文本 4 KiB；不平衡标签返回 `UV_EPROTO`。
+  - `SelectWanConnectionService()` 按 `WANIPConnection:2 > WANIPConnection:1 > WANPPPConnection:1` 选服务；`ResolveUpnpControlUrl()` 只接受 `http` 且解析后 host 必须与 `LOCATION` 同主机（跨主机/HTTPS 拒绝）。
+- **网关设备发现**（新增 `include/uvpp/p2p/nat_gateway.h` / `src/p2p/nat_gateway.cc`）：
+  - 公共类型 `mapping_protocol{kUnknown,kNatPmp,kPcp,kUpnpIgd}`、`MappingProtocolName()`、`gateway_device`（priority 越小越优先、网关、控制端点/URL、模型名、协议能力、`usable`、`discovered_at_ns`）、`gateway_discovery_options`（`timeout_ms`/`gateway_override`/`ssdp_target`/`ssdp_bind`/`fetch_upnp_description`/`max_gateways` 等）。
+  - `DiscoverGateways(loop, options, token)`：`TaskGroup` 并发执行 NAT-PMP `Address Query`（独立临时 UDP socket，不占用主 socket、不发 MAP 不产生映射；priority 10）、PCP `ANNOUNCE`（24 B 请求，校验 version/R/opcode/result/非零 client IP 回显；priority 20）、SSDP `M-SEARCH`（独立临时 UDP socket；校验 `LOCATION` host 与响应源 host 一致；用 `Tcp`/`TcpStream` 极简 HTTP/1.1 GET 拉 description，不引入 `web`；支持 `Content-Length` 或关闭连接，拒绝 `Transfer-Encoding: chunked` 与 >64 KiB body；priority 100）。总预算下每探测另设 400 ms 预算；结果按可用性/priority 排序。
+  - `GatewayDiscoveryCache`：30 min 正向缓存、每协议 5 min 负缓存、`InvalidateOnNetworkChange()` 清正/负缓存并递增 `network_generation()`；`DiscoverGatewaysCached()` 命中缓存不探测、跳过负缓存协议、探测后回写正/负结果（错误/取消不写缓存）。
+- **构建/umbrella**：`cmake/modules/p2p.cmake` 加入两个新源文件；`include/uvpp/p2p.h` 暴露 `nat_gateway.h`/`nat_upnp.h`；`version.h` 升至 `5.22.0`。
+- **测试**：新增 `tests/unit/p2p/test_nat_gateway.cc` 5 项：
+  - `upnp_codecs_xml_limits_and_service_selection`（M-SEARCH、SSDP 正常/非 200/缺 LOCATION/畸形、XML 实体与服务优先级、HTTP/HTTPS/跨主机 controlURL 拒绝、DOCTYPE/交叉标签/深度/节点数/大小限制）；
+  - `discover_nat_pmp_and_pcp_concurrently`（假网关同时回 NAT-PMP/PCP，断言顺序/priority/能力/发现时间与各 1 次请求）；
+  - `discover_ssdp_upnp_fetches_description_and_validates_location`（假 SSDP + 假 HTTP description 服务器，断言模型/服务/controlURL/控制端口、GET 请求与跨主机 LOCATION 在 HTTP 前被拒绝）；
+  - `discovery_validates_arguments_and_handles_no_probes`；
+  - `cache_ttl_negative_and_network_invalidation`（TTL/负缓存/网络失效 generation、真实假网关缓存命中不重发 → 失效后再探测）。
+- **文档**：`docs/PLAN-PORT-MAPPING.md` 更新状态/排期勾选并新增 §11 落地记录与限制；`docs/DESIGN.md`、`docs/API-REFERENCE.md`、`docs/LAYOUT-MAP.md` 更新。
+- **实测（Linux x86_64，版本串 `5.22.0`）**：`nat_gateway` 5 tests, 0 failed；ON 全量（`build-pg`）**1356 tests, 0 failed**；OFF 全量（`build`）**1135 tests, 0 failed**；`check_layers.py` OK（0 new/42 grandfathered）；`check_include_guards.py` 231 headers 全部 `#pragma once`；`strings build-pg/libuvpp.a | grep -c '^5\.22\.0$'` = 2；`nm -C` 命中 `GatewayDiscoveryCache/DiscoverGateways/ParseUpnpDescription/SsdpBuildMSearch/SelectWanConnectionService/ResolveUpnpControlUrl` 35 个符号。Windows x86_64 / macOS arm64 / iOS arm64 / Android aarch64 本机不可实机编译运行，**待对应平台 CI/真机验证**。
+- **本版边界**：未实现 SCPD 查询/租期上下限、UPnP SOAP 映射、`PortMapper` 续期/回退/熔断、PCP IPv6/PEER、候选注入（按计划 v5.23–v5.25）；SSDP 暂只做 IPv4；`LOCATION` 用主机名且与响应源 host 字符串不一致时会被拒绝；HTTP 不支持 chunked。
+
 ## 5.21.1 — 2026-12-28
 
 ### perf(ws)：挂起前先把批缓冲写出去；心跳时间戳不再读真时钟（附带三条被推翻的假设）
@@ -20,7 +44,6 @@
 
 正确性：`wsprobe2` 复核 deflate 4 KB `wire=32B roundtrip_ok=True`、明文 1 KB `roundtrip_ok=True`；明文/TLS 压测 `errors=0`（ws 196k qps、tls 168k qps）；单测 `build-notls` **1046 tests, 38 failed**（与基线逐条一致，全 PCDN）。
 
->>>>>>> fd13704 (perf(ws): uncork before parking, stop reading the real clock for heartbeats (v5.19.3))
 ## 5.21.0 — 2026-12-28
 
 ### p2p：NAT 探测结果缓存/网络失效/连续失败重测、结构化上报与候选策略对接（PLAN-IP-NAT-DISCOVERY 续）

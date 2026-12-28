@@ -23,5 +23,7 @@
 #include <uvpp/p2p/p2p_wire.h>
 #include <uvpp/p2p/ip_capability.h>
 #include <uvpp/p2p/nat_discovery.h>
+#include <uvpp/p2p/nat_gateway.h>
+#include <uvpp/p2p/nat_upnp.h>
 #include <uvpp/p2p/stun.h>
 #include <uvpp/p2p/turn.h>

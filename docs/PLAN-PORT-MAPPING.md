@@ -1,6 +1,6 @@
 # PLAN-PORT-MAPPING：端口映射设备发现与多协议端口映射能力
 
-> 状态：**规划中（未实施；2026-12-28 加入开发计划）**。排期 **v5.22.0–v5.25.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
+> 状态：**v5.22.0 已落地发现框架/编解码/缓存（2026-12-28）；v5.23.0–v5.25.0 规划中**。排期 **v5.22.0–v5.25.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
 > 输入需求：补充端口映射设备发现能力，补充缺失的各种端口映射能力，增强设备 P2P 打洞成功率。
 
 ---
@@ -199,7 +199,7 @@ struct mapping_lease {
 
 | 版本 | 内容 | 验收出口 |
 |---|---|---|
-| **v5.22.0** | 发现框架 + NAT-PMP/PCP 探测 + SSDP/UPnP description 解析 + `gateway_device`/缓存；不改 `Socket` 数据面 | 假网关/假 SSDP/假 XML 测试全绿；`Discover()` 在预算内返回正确协议与能力；负缓存/网络失效生效 |
+| **v5.22.0（已完成）** | 发现框架 + NAT-PMP/PCP 探测 + SSDP/UPnP description 解析 + `gateway_device`/缓存；不改 `Socket` 数据面 | 假网关/假 SSDP/假 XML 测试全绿；`Discover()` 在预算内返回正确协议与能力；负缓存/网络失效生效 |
 | **v5.23.0** | `nat_upnp` SOAP 客户端（GetExternalIPAddress/Add/Delete/GetSpecific/GetGeneric）+ `PortMapper` 状态机 + `p2p::Socket::MapPortAuto/ReleasePortMapping`（NAT-PMP/PCP 走主 socket）+ 续期/回退/熔断 | 假 UPnP/假 PCP/PMP 网关测试覆盖成功/冲突(718)/仅永久租期(725)/拒绝/超时/续期/删除；主 socket 源端口断言一致 |
 | **v5.24.0** | PCP IPv6 pinhole/ANNOUNCE/PEER（受控）、候选注入与端口保持策略、失效回调、指标/统计 | `nat_discovery` 策略单测 + 映射候选注入单测；对称 NAT 端口保持用例；租约丢失重测用例 |
 | **v5.25.0** | 平台真机/netns 网关矩阵（OpenWrt/miniupnpd/UPnP IGDv2、PCP server、NAT-PMP）、IPv6 pinhole、Android/iOS 本地网络行为、性能/功耗 | 各网关实测记录写入 CHANGELOG/计划落地记录；全量测试、ASan、层检查通过 |
@@ -242,7 +242,7 @@ struct mapping_lease {
 
 ## 9. 交付与自检清单
 
-- [ ] `nat::GatewayDiscovery` 能发现 NAT-PMP / PCP / UPnP IGD（v1/v2），预算内返回，缓存/负缓存/网络失效生效。
+- [x] `nat::GatewayDiscovery` 能发现 NAT-PMP / PCP / UPnP IGD（v1/v2），预算内返回，缓存/负缓存/网络失效生效（v5.22.0；SCPD/租期读取与 IPv6 SSDP 留后续）。
 - [ ] UPnP IGD `GetExternalIPAddress`/`AddPortMapping`/`DeletePortMapping`/`GetSpecificPortMappingEntry`/`GetGenericPortMappingEntry` 可用，错误码（718/725/714/401/501）有明确处理与重试。
 - [ ] PCP 支持 IPv4/IPv6 `MAP`（pinhole）、`ANNOUNCE`，`PEER`/`THIRD_PARTY`/`FILTER` 默认关闭且受控；NAT-PMP 既有行为不回归。
 - [ ] `p2p::Socket` 主 socket 可自动协议选择完成映射、续期、删除；映射源端口与主 socket 端口一致；网络变化/端口变化/租约过期正确失效。
@@ -262,3 +262,43 @@ struct mapping_lease {
 5. `PortMapper` 状态机 + 续期/回退/熔断/统计；`p2p::Socket::MapPortAuto/ReleasePortMapping` 主 socket 接入（NAT-PMP/PCP 用现有主 socket 事务；UPnP 用 control 客户端），单测/集成测试。
 6. 候选注入/端口保持：`nat_discovery` 策略扩展 + 候选生成调用方 + 失效回调；与 `NatProfileCache` 网络失效/失败触发联动。
 7. 跨平台网关/路由/移动端权限适配与真机矩阵；最后补文档、示例、CHANGELOG 与全量验证。
+
+---
+
+## 11. 落地记录（v5.22.0，2026-12-28）
+
+**已实现：**
+
+- `include/uvpp/p2p/nat_upnp.h` / `src/p2p/nat_upnp.cc`
+  - `SsdpBuildMSearch()`：标准 `M-SEARCH * HTTP/1.1`、`HOST: 239.255.255.250:1900`、`MAN: "ssdp:discover"`、`MX: 1..5`、`ST` 默认 `urn:schemas-upnp-org:device:InternetGatewayDevice:1`。
+  - `ParseSsdpResponse()`：解析状态行与头（大小写不敏感），`valid = status==200 && LOCATION 非空`；畸形状态行/头返回 `UV_EPROTO`（注意 `UV_EPROTO` 通过 `core/error.h`+`core/loop.h` 引入）。
+  - `ParseUpnpDescription()`：手写流式 XML 扫描，不引入第三方库；支持 `<?xml?>`、注释、自闭合标签与 `&amp;/&lt;/&gt;/&quot;/&apos;`；**拒绝 `<!DOCTYPE`、`<!ENTITY` 及任何其它 `<!` 声明**；限制默认 64 KiB、256 元素、32 层嵌套、单文本 4 KiB；标签不匹配/未闭合返回 `UV_EPROTO`，空/超大输入返回 `UV_EINVAL`。
+  - `SelectWanConnectionService()`：`WANIPConnection:2`（rank 3）> `WANIPConnection:1`（2）> `WANPPPConnection:1`（1），优先选带 `controlURL` 的服务；`IsWanConnectionServiceType()` 判断类型。
+  - `ResolveUpnpControlUrl()`：`Url::Parse/Resolve` 解析相对 `controlURL`，仅允许 `http`（`https` 返回 `UV_ENOTSUP`），解析后 host 必须与 `LOCATION` host 相同（否则 `UV_EACCES`）。
+- `include/uvpp/p2p/nat_gateway.h` / `src/p2p/nat_gateway.cc`
+  - 公共模型：`mapping_protocol{kUnknown,kNatPmp,kPcp,kUpnpIgd}`、`MappingProtocolName()`、`gateway_device`（`priority/gateway/model_name/service_type/control_endpoint/control_url/supports_udp/supports_tcp/supports_ipv4/supports_ipv6/protocol/usable/discovered_at_ns`）。
+  - **字段与 §4 草案的差异**：v5.22.0 的 `priority` 为**越小越优先**（NAT-PMP 10 < PCP 20 < UPnP 100），草案中的“越大越优先”未采用；`min_lifetime_seconds/max_lifetime_seconds/supports_peer/rtt_ms/last_error` 未在 v5.22.0 填入（`last_error` 由 v5.23 `PortMapper`/SOAP 阶段补充，`rtt` 与租期上下限随 SCPD 查询补充）。`gateway_discovery_options` 字段名使用 `enable_nat_pmp`（无下划线 `natpmp`）、`timeout_ms`、`gateway_override`、`ssdp_target`、`ssdp_bind`、`fetch_upnp_description`、`max_gateways`。
+  - `DiscoverGateways(Loop*, options, token)`：`clock::uptime_ns()` 上层不直接计时；`Deadline total(timeout_ms, token)`，`TaskGroup` 并发三个探测；每个探测各自 `Deadline` 400 ms 并挂在 total 之下；默认网关取 `FindDefaultGatewayIpv4()`，`gateway_override` 用于测试/多网卡指定；SSDP 目标默认 `239.255.255.250:1900`，可覆盖为单播测试端点；`fetch_upnp_description=false` 时仅证明 SSDP 可达。
+  - **NAT-PMP 探测**：独立临时 UDP socket（绑定 `0.0.0.0:0`，不占用 `p2p::Socket` 主 socket，不发 MAP、不产生映射），发 `PmpEncodeAddressQuery()`，仅接受来自网关的 `IsPmpReply(payload,0)`，`DecodePmpAddressReply()` 成功即生成 `kNatPmp` 设备（priority 10，`supports_udp/tcp=true`）。
+  - **PCP 探测**：独立临时 UDP socket，发 24 B `ANNOUNCE`（version=2, R=0, opcode=0, reserved=0, lifetime=0, client IP 16×0），仅接受来自同一网关的响应：version=2、`R=1`、opcode=0、result=0、bytes[8..24] 回显非全零 client IP；成功生成 `kPcp` 设备（priority 20）。`UNSUPP_VERSION` 等错误结果直接视为不支持，不重试。
+  - **SSDP/UPnP 探测**：独立临时 UDP socket 绑定 `ssdp_bind` 或 `0.0.0.0:0` 并向 `ssdp_target` 发 M-SEARCH；收到合法 200+LOCATION 后，校验 `LOCATION` scheme 为 `http` 且 host 与响应源 host 相同（不解析 DNS，`LOCATION` 必须是数字 IP 或与源主机字符串一致）；用 `Tcp::Create/Connect` + `TcpStream::Create` 发极简 HTTP/1.1 GET（`Host`、`Connection: close`、`User-Agent: uvpp-nat/1.0`），响应仅接受 200，支持 `Content-Length`（读取精确长度）或连接关闭读到 EOF，拒绝 `Transfer-Encoding: chunked`（`UV_ENOTSUP`）与超过 64 KiB body（`UV_EMSGSIZE`）；解析 description 并选服务，`control_endpoint` 取解析后的 control URL host/port，`control_url` 存 `Target()`（路径+查询）。**每个 SSDP 探测收到第一个有效 UPnP 设备即返回**（避免健康局域网等满预算）。
+  - `GatewayDiscoveryCache`：`positive_ttl_ns` 默认 30 min、`negative_ttl_ns` 默认 5 min；时间全部由调用方传入/源自 `clock::uptime_ns()`；`Lookup/HasRecentFailure/Store/RecordSuccess/RecordFailure/InvalidateOnNetworkChange/Clear`；`InvalidateOnNetworkChange` 清空正/负缓存并递增 `network_generation()`；`DiscoverGatewaysCached()` 先查正向缓存，跳过负缓存协议，探测后写入正/负结果（错误/取消不写缓存）。
+  - 结果排序：`usable` 优先、`priority` 升序、`gateway.ToString()` 次级；`max_gateways` 截断。
+- 构建/头文件：`cmake/modules/p2p.cmake` 增加 `src/p2p/nat_gateway.cc`、`src/p2p/nat_upnp.cc`；`include/uvpp/p2p.h` umbrella 增加 `nat_gateway.h`/`nat_upnp.h`。
+- 测试：新增 `tests/unit/p2p/test_nat_gateway.cc` 5 项（见 §12 实测）。
+
+**本批未做/限制（按计划留给后续版本）：**
+
+- 未查询 `SCPDURL` 确认 action、未读取允许租期上下限；未实现 UPnP SOAP（`GetExternalIPAddress`/`AddPortMapping`/`DeletePortMapping`/`GetSpecificPortMappingEntry`/`GetGenericPortMappingEntry`）与 `PortMapper` 状态机/续期/回退/熔断（v5.23.0）。
+- 未实现 PCP IPv6 pinhole/`PEER`/`THIRD_PARTY`/`FILTER` 与 PCP 结果码细分字段（v5.24.0）；`ProbePcp` 仅用 `ANNOUNCE` 探测能力。
+- 未接入 `p2p::Socket::MapPortAuto/ReleasePortMapping`、候选注入/端口保持/失效回调/统计指标/诊断示例（v5.23–v5.25）。
+- SSDP 只做 IPv4 多播/单播目标，未发送 IPv6 SSDP `[FF02::C]:1900`；`LOCATION` 若用主机名且与响应源主机字符串不一致会被拒绝（§8 的同主机校验；测试/生产网关通常返回数字 IP）。
+- 真机路由器、Android/iOS 本地网络权限、Windows/macOS 实机未验证（v5.25.0）。
+- `HttpGetSmall` 仅支持 `http` 与 `Content-Length`/关闭连接，不支持 chunked；README/API 示例后续随 v5.23 补充。
+
+## 12. v5.22.0 实测与交付（2026-12-28，Linux x86_64）
+
+- 新增/修改文件：`include/uvpp/p2p/nat_upnp.h`、`src/p2p/nat_upnp.cc`、`include/uvpp/p2p/nat_gateway.h`、`src/p2p/nat_gateway.cc`、`tests/unit/p2p/test_nat_gateway.cc`、`include/uvpp/p2p.h`、`cmake/modules/p2p.cmake`、`CMakeLists.txt`、`include/uvpp/version.h`（5.22.0）、`CHANGELOG.md`、`docs/{PLAN-PORT-MAPPING,DESIGN,API-REFERENCE,LAYOUT-MAP}.md`。
+- 测试：`./build-pg/uvpp_tests nat_gateway` → **5 tests, 0 failed**；ON 全量 `build-pg/uvpp_tests` → **1356 tests, 0 failed**；OFF 全量 `build/uvpp_tests` → **1135 tests, 0 failed**；`check_layers.py` OK（0 new / 42 grandfathered）；`check_include_guards.py` 231 headers 全部 `#pragma once`；`strings build-pg/libuvpp.a | grep -c '^5\.22\.0$'` = 2；`nm -C` 命中相关符号 35 个。
+- 平台：仅 Linux x86_64 实跑；Windows x86_64 / Linux aarch64 / Android aarch64 / macOS arm64 / iOS arm64 未实跑，代码只使用 `Tcp`/`Udp`/`TcpStream`/`Url`/`Task`/`Deadline` 等跨平台抽象，**待平台 CI/真机验证**。
+- 已知限制/后续：见 §11；下一步 v5.23.0 实现 `nat_upnp` SOAP 客户端 + `PortMapper` 状态机 + `p2p::Socket::MapPortAuto/ReleasePortMapping` 与租约续期/回退/熔断。

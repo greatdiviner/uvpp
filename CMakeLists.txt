@@ -1267,6 +1267,7 @@ if(UVPP_BUILD_TESTS)
     tests/unit/transport/test_datagram.cc
     tests/unit/p2p/test_stun.cc
     tests/unit/p2p/test_nat_discovery.cc
+    tests/unit/p2p/test_nat_gateway.cc
     tests/unit/p2p/test_nat.cc
     tests/unit/core/test_tlv.cc
     tests/unit/p2p/test_ice.cc

@@ -5423,6 +5423,21 @@ UDP `connect()` 路由可达性），不发送任何数据报；网卡列表复�
 `docs/PLAN-IP-NAT-DISCOVERY.md` 待办；端口映射设备发现与多协议映射另见
 [`docs/PLAN-PORT-MAPPING.md`](PLAN-PORT-MAPPING.md)。
 
+**v5.22.0 端口映射设备发现（`p2p/nat_upnp.h` / `p2p/nat_gateway.h`）**：纯编解码 `nat_upnp`
+提供 SSDP `M-SEARCH` 构造/响应解析与 UPnP description XML 解析（禁 DOCTYPE/ENTITY，限制 64 KiB、256 节点、32 层，
+拒绝不平衡标签），按 `WANIPConnection:2 > WANIPConnection:1 > WANPPPConnection:1` 选服务，`controlURL`
+仅允许相对/同主机 `http`。`DiscoverGateways()` 在总预算内用 `TaskGroup` 并发跑 NAT-PMP `Address Query`
+（网关 UDP 5351，主 socket 之外的独立发现 socket，不创建映射）、PCP `ANNOUNCE`（24 B 请求、校验 R/opcode/结果/回显
+client IP）与 SSDP M-SEARCH（独立临时 UDP socket；校验 `LOCATION` 主机与响应源主机一致，拉取 description
+用 `p2p` 允许的 `Tcp`/`TcpStream` 极简 HTTP/1.1 GET，不引入 `web`；仅支持 `Content-Length` 或关闭连接，
+拒绝 `Transfer-Encoding: chunked` 与超大 body）。结果按可用性 + 协议优先级（NAT-PMP 10 / PCP 20 / UPnP 100）
+排序，`gateway_device` 记录协议/网关/控制端点/controlURL/模型名/能力与 `clock::uptime_ns()` 发现时间。
+`GatewayDiscoveryCache` 提供 30 min 正向缓存、每协议 5 min 负缓存、`InvalidateOnNetworkChange()` 递增
+generation；`DiscoverGatewaysCached()` 命中直接返回、跳过负缓存协议、探测后写回正/负结果。缓存/负缓存/网络失效
+已在 `test_nat_gateway.cc` 用假网关/假 SSDP/假 HTTP 验证。v5.22.0 未包含：SCPD 查询与租期上下限读取、
+SOAP `AddPortMapping`/`DeletePortMapping`/`GetExternalIPAddress`、`PortMapper` 续期/回退/熔断、PCP IPv6/PEER、
+映射候选注入，按 `docs/PLAN-PORT-MAPPING.md` 排期在 v5.23–v5.25 实施。
+
 ### 17.x 双时钟与连续时钟定时器（v5.20.0）
 
 `uvpp::clock` 提供两条单调时钟：`clock_type::uptime`（系统休眠暂停；Linux/Android `CLOCK_MONOTONIC`、

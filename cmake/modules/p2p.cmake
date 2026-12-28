@@ -3,6 +3,8 @@
 set(UVPP_P2P_SOURCES
   src/p2p/ip_capability.cc
   src/p2p/nat_discovery.cc
+  src/p2p/nat_gateway.cc
+  src/p2p/nat_upnp.cc
   src/p2p/stun.cc
   src/p2p/nat.cc
   src/p2p/ice.cc
