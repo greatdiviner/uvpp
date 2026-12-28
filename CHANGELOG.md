@@ -18,9 +18,6 @@
   误删，导致 **只有 `UVPP_FILTER_CRYPTO=ON` 的构建**编译失败（`'HmacTicketSigner' has not been declared`）。
   补回该 `using`，OFF 构建不受影响。
 - **本版边界**：`PortMapper` 仍未按 IPv6 请求自动走 pinhole（pinhole 目前只能由调用方直接用 `UpnpIgd` 驱动）；PCP `FILTER` 选项线格式仍未做；IPv6 SSDP/针孔只在回环假 SSDP + 假 SOAP 上验证，真实运营商 IPv6 网关与 OpenWrt/FRITZ!Box 差异待平台验证。
-## 5.33.0 — 2026-12-28
-## 5.34.0 — 2026-12-28
-
 ## 5.34.0 — 2026-12-28
 
 ### feat(hash)：crypto-off 构建内置标量 SHA-256——40 个红用例清零
