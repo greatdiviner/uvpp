@@ -231,13 +231,30 @@ request logging is on: median 22.32 -> 21.27 us/conn, 4 of 5 alternating pairs,
 `user` 8.75 -> 7.50 us/conn (jiffy-quantised) while `sys` was unchanged.
 
 **The ruler mattered more than the result.** Measuring the same cell with the
-in-tree uvpp bench client (`--close`) reported 40.6 us/conn of *server* CPU
-against nginx's 19.7 - a 2x deficit that turned out to be the client's close
-pattern, not the server: the same server, measured by `benchmarks/http/connclose.c`
-(a 40-line connect/write/read-to-EOF/close client), costs 21.5. So the cell is
-measured with that reference client, which is checked in for exactly this reason,
-and the uvpp client's `--close` path is documented as unsuitable for server CPU
-comparisons until its extra work is understood.
+in-tree uvpp bench client (`--close`) reported 46.3 us/conn of *server* CPU
+against nginx's 21.0 - a 2x deficit that is the client's behaviour, not the
+server: the same server, measured by `benchmarks/http/connclose.c` (a 40-line
+connect/write/read-to-EOF/close client), costs 21.4. So the cell is measured with
+that reference client, which is checked in for exactly this reason. What the
+2x consists of, and what it rules out:
+
+| Probe | uvpp client | reference client | Reading |
+|---|---|---|---|
+| server CPU, same server | 46.31 us/conn | 21.35 us/conn | the deficit is client-shaped |
+| server CPU, nginx | 20.96 us/conn | 22.33 us/conn | not a kernel-wide effect; nginx does not pay it |
+| finish: read-to-EOF / head-only / RST (`SO_LINGER 0`) / `shutdown(SHUT_WR)` | - | 21.78 / 22.11 / 21.61 / 22.83 | the *closing mode* is not the trigger |
+| syscalls per request (LD_PRELOAD) | accept4 1.00, read 1.00, write 1.00, setsockopt 1.00, epoll_ctl 1.00 | identical | not more syscalls |
+| bytes per request (server side) | 73 in / 1138.84 out | 54 in / 1138.84 out | not more bytes; the client's own `bytes/request=73773` is its allocation accounting (it reports 74,098 against nginx too) |
+| reference client at 8 / 16 / 32 / 64 connections | - | 21.9 / 21.5 / 21.1 / 22.0 us/conn | per-connection cost is flat in concurrency |
+| uvpp client at 1 / 4 / 16 connections | 25.5 / 36.1 / 46.3 us/conn | - | the extra cost *scales with concurrency* |
+| server fds at peak, 16 connections | 23 | 13 | the uvpp client leaves its sockets open after the reply, so the server retires ~10 extra sockets as later, separate events |
+
+So the shape is: identical work per connection, an extra cost that only appears
+when many client sockets are left open past their reply. The server's own
+connect/serve/close path is flat (first table above), and this box has no `perf`
+to attribute the residual to a line, so the cell stays on the reference client and
+the bench client's `--close` path (close before reconnecting, instead of after) is
+the next thing to fix rather than the server.
 
 ## The WS client was the ceiling (2026-12-28)
 
