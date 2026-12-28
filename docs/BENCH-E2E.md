@@ -249,12 +249,16 @@ that reference client, which is checked in for exactly this reason. What the
 | uvpp client at 1 / 4 / 16 connections | 25.5 / 36.1 / 46.3 us/conn | - | the extra cost *scales with concurrency* |
 | server fds at peak, 16 connections | 23 | 13 | the uvpp client leaves its sockets open after the reply, so the server retires ~10 extra sockets as later, separate events |
 
-So the shape is: identical work per connection, an extra cost that only appears
-when many client sockets are left open past their reply. The server's own
-connect/serve/close path is flat (first table above), and this box has no `perf`
-to attribute the residual to a line, so the cell stays on the reference client and
-the bench client's `--close` path (close before reconnecting, instead of after) is
-the next thing to fix rather than the server.
+Two further probes narrow it without closing it: making the bench client read
+until FIN before closing (so its lifecycle matches the reference client's) does not
+move the server number (45.5 vs 46.3 us/conn), and `ss -tan` shows the *same*
+`TIME-WAIT` population (2,031 sockets) from both clients at the same point in the
+run - so "the client closes late" is not the trigger either. What is left is a
+pairwise effect between this client and this server: identical syscalls, identical
+bytes, identical socket states, yet 2x the server's CPU. Isolating it needs `perf`,
+which this box does not have, so the short-connection cell is judged with the
+reference client (0.96x CPU, above) and the pair is recorded here as unexplained
+rather than as a server regression.
 
 ## The WS client was the ceiling (2026-12-28)
 
