@@ -1,3 +1,20 @@
+## 5.49.0 — 2026-12-28
+
+### bench：短连接格（一连接一请求）进回归脚本，客户端可切参考实现
+
+`scripts/pair-http.py` 多认一个 `UVPP_CLIENT_REF=1`：换成
+`benchmarks/http/connclose.c`（connect / write / 读到 EOF / close，40 行）当客户端，
+按需 `cc -O2` 现编到 `/tmp/uvpp-bench-short/connclose`，并在 `gz`/`tls` 打开时直接拒绝
+（它只会明文 HTTP）。`scripts/bench-regression.sh http|all` 因此在四格 keep-alive 之后多打
+一行「one request per connection」，沿用同一套文档根与 200/长度自检。
+
+- 为什么必须能切：仓库自带客户端的 `--close` 会让同一服务端看起来慢 2 倍（46.3 对 21.4
+  µs/连接），而它给出的 syscall、字节、套接字状态与参考客户端一致——详见 `docs/BENCH-E2E.md`
+  的 `One request per connection` 与新加的成对效应说明。这一格只按 `cpu_ratio` 判定。
+- 最新一次全跑（`sh scripts/bench-regression.sh http`，5 对/格 + 3 对短连接格）：
+  HTTP 152.5%（CPU 0.62x）、HTTP+gzip 129.9%（0.81x）、HTTPS 128.4%（0.77x）、
+  HTTPS+gzip 115.1%（0.85x）、短连接 **20.00 对 20.89 µs/连接（0.96x，qps 100.7%）**。
+
 ## 5.48.0 — 2026-12-28
 
 ### docs(bench)：短连接格“多出来的 25 µs”查清了是尺子，不是服务端

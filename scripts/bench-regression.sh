@@ -33,6 +33,12 @@ WS_BUILD=${WS_BUILD:-/tmp/uvpp-bench-ws}
 WS_CLIENT=${WS_CLIENT:-$WS_BUILD/wsc}
 WS_CLIENT_TLS=${WS_CLIENT_TLS:-$WS_BUILD/wscs}
 REQ=${REQ:-20000}
+# The one-request-per-connection cell is client-bound on a 2-vCPU box (~20k qps
+# either side), so it runs fewer units per pair and is judged on server CPU per
+# connection, not on qps.
+SHORT_CONNS=${SHORT_CONNS:-16}
+SHORT_REQ=${SHORT_REQ:-500}
+SHORT_PAIRS=${SHORT_PAIRS:-3}
 BODY=${BODY:-1024}
 CONNS=${CONNS:-16}
 # 16, not 1: `1` measures round-trip latency, `16` measures throughput, and the
@@ -151,10 +157,21 @@ run_http_cells() {
   python3 "$REPO/scripts/pair-http.py" uvpp 1 1 "$PAIRS" "$CONNS" "$REQ" "$BODY" | tail -1
 }
 
+run_short_cell() {
+  hr; echo "one request per connection (reference client, $SHORT_CONNS conns x $SHORT_REQ, $SHORT_PAIRS pairs)"
+  hr
+  # Judged on server CPU per connection. The in-tree client's `--close` path
+  # inflates that number 2x (docs/BENCH-E2E.md), so this cell pins the reference
+  # client, which the script builds from benchmarks/http/connclose.c.
+  UVPP_BIN=$UVPP_BIN UVPP_NGINX=$NGINX UVPP_CLIENT_REF=1 \
+  UVPP_CERT=$CERT_DIR/cert.pem UVPP_KEY=$CERT_DIR/key.pem \
+  python3 "$REPO/scripts/pair-http.py" uvpp 0 0 "$SHORT_PAIRS" "$SHORT_CONNS" "$SHORT_REQ" "$BODY" | tail -1
+}
+
 case "$WHAT" in
-  http) run_http_cells ;;
+  http) run_http_cells; echo; run_short_cell ;;
   ws)   run_ws_cells ;;
-  all)  run_http_cells; echo; run_ws_cells ;;
+  all)  run_http_cells; echo; run_short_cell; echo; run_ws_cells ;;
   *) echo "usage: $0 [all|http|ws]" >&2; exit 2 ;;
 esac
 
@@ -163,6 +180,8 @@ cat <<'EOF'
 Reading the result
   - Compare each uvpp/competitor pair from the SAME window; absolute values move.
   - target: ratio > 100% and cpu_us <= competitor, in all eight cells.
+  - the extra one-request-per-connection line is judged on cpu_ratio only; its
+    qps is client-bound on a 2-vCPU host and says nothing about either server.
   - a pair more than 3% off the baseline table in docs/BENCH-E2E.md is a
     regression; first re-run, then check for host drift (loadavg, CPU freq).
 EOF

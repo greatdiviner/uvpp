@@ -28,6 +28,27 @@ CERT = os.environ.get("UVPP_CERT", "certs/cert.pem")
 KEY = os.environ.get("UVPP_KEY", "certs/key.pem")
 LOGS = os.environ.get("UVPP_LOGS", "/tmp")
 DOCROOT = os.environ.get("UVPP_DOCROOT", "/dev/shm/www")
+# The ruler matters as much as the server: the in-tree client's `--close` path
+# makes the *server* look 2x (see docs/BENCH-E2E.md, "One request per
+# connection"). Setting UVPP_CLIENT_REF swaps in benchmarks/http/connclose.c -
+# a 40-line connect/write/read-to-EOF/close client - for the one-request-per-
+# connection cell, and refuses to run the TLS/gzip cells it cannot speak.
+CLIENT_REF = os.environ.get("UVPP_CLIENT_REF", "")
+SHORT_CLIENT = os.environ.get("UVPP_SHORT_CLIENT", "/tmp/uvpp-bench-short/connclose")
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def build_short_client():
+    """Compiles the reference one-request-per-connection client on demand."""
+    src = os.path.join(REPO, "benchmarks", "http", "connclose.c")
+    if not os.path.exists(src):
+        raise RuntimeError(f"missing reference client source: {src}")
+    if os.path.exists(SHORT_CLIENT) and os.path.getmtime(SHORT_CLIENT) >= os.path.getmtime(src):
+        return SHORT_CLIENT
+    os.makedirs(os.path.dirname(SHORT_CLIENT), exist_ok=True)
+    cc = os.environ.get("CC", "cc")
+    subprocess.run([cc, "-O2", "-o", SHORT_CLIENT, src], check=True)
+    return SHORT_CLIENT
 
 
 def threads_cpu(pid_list):
@@ -169,15 +190,22 @@ def run_once(impl, gz, tls, conns, reqs, body, port):
     u0, y0 = user_sys_jiffies(pids)
     c0 = os.times()
     cenv = dict(os.environ)
-    cargs = ["taskset", "-c", "1", BIN, "--mode", "client", "--port", str(port),
-             "--conns", str(conns), "--requests", str(reqs), "--body", "64", "--no-latency"]
-    if gz:
-        cargs.append("--gzip")
-    if tls:
-        cargs.append("--https")
-    if os.environ.get("UVPP_CLOSE"):
-        # one request per connection: the cell measures accept + teardown
-        cargs.append("--close")
+    if CLIENT_REF:
+        if gz or tls:
+            raise RuntimeError("the reference client speaks plain HTTP only: drop gz/tls")
+        cargs = ["taskset", "-c", "1", build_short_client(), str(port),
+                 str(conns), str(reqs)]
+    else:
+        cargs = ["taskset", "-c", "1", BIN, "--mode", "client", "--port", str(port),
+                 "--conns", str(conns), "--requests", str(reqs), "--body", "64",
+                 "--no-latency"]
+        if gz:
+            cargs.append("--gzip")
+        if tls:
+            cargs.append("--https")
+        if os.environ.get("UVPP_CLOSE"):
+            # one request per connection: the cell measures accept + teardown
+            cargs.append("--close")
     cli = subprocess.run(cargs, capture_output=True, text=True, env=cenv)
     c1 = os.times()
     s1 = threads_cpu(pids)

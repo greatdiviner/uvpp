@@ -249,6 +249,13 @@ that reference client, which is checked in for exactly this reason. What the
 | uvpp client at 1 / 4 / 16 connections | 25.5 / 36.1 / 46.3 us/conn | - | the extra cost *scales with concurrency* |
 | server fds at peak, 16 connections | 23 | 13 | the uvpp client leaves its sockets open after the reply, so the server retires ~10 extra sockets as later, separate events |
 
+The cell is part of `scripts/bench-regression.sh` now: `UVPP_CLIENT_REF=1` makes
+`scripts/pair-http.py` build and use `benchmarks/http/connclose.c` as the client,
+so `sh scripts/bench-regression.sh http` prints the four keep-alive cells followed
+by this one, with the same document-root and 200/length guards. Latest run:
+**20.00 us/conn vs nginx 20.89 (CPU 0.96x), qps 100.7%** - the qps line is
+client-bound on a 2-vCPU box and is printed for the record, not as a verdict.
+
 Two further probes narrow it without closing it: making the bench client read
 until FIN before closing (so its lifecycle matches the reference client's) does not
 move the server number (45.5 vs 46.3 us/conn), and `ss -tan` shows the *same*
