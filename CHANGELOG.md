@@ -1,3 +1,13 @@
+## 5.23.1 — 2026-12-28
+
+### perf(tls)：读侧自定义 BIO，密文以视图交给 OpenSSL
+
+- **读 BIO 由 `BIO_s_mem` 换成自定义 BIO**（`src/transport/tls.cc`）：`PumpCiphertext` 把 `cipher_buf` 直接登记为视图，OpenSSL 的读回调从该缓冲取数，省掉原先「`cipher_buf` append 后再 `BIO_write` 拷进内存 BIO」的那一次 4 KiB 拷贝。120,000 条消息实测：`read` 31556 → 30992，`sys` 2.67 → 1.79 µs/消息，`user` 基本不变（1.42 → 1.48，在噪声内）。
+- **写侧仍保留内存 BIO**，这是实测后刻意不模仿 uSockets 的地方：内存 BIO 会把一批记录合并成一次 `write()`（0.264 次/消息）；若按 uSockets 的做法在 BIO 写回调里直接 `send`，则变成每条消息一次 `write()`（1.0 次/消息），64 B 场景吞吐 -19%（138k → 113k）。本机一次 syscall 约 6.5 µs，跨记录合并远比零拷贝值钱。
+- **不加 `SSL_CTX_set_read_ahead(ctx, 1)`**：uSockets 能用是因为它的 BIO 背后是 512 KiB 的 loop 级接收缓冲，一条记录总是完整的；我们的 BIO 只喂「本次 `recv` 拿到的字节」，部分记录会多走一遍记录层，64 B 回声 `user` 从 1.28 涨到 2.0 µs/消息。已回退，注释留在 `TlsContext` 构造处。
+- `direct_fd_io`（opt-in、已知负收益）仍走内存读 BIO，行为不变。
+- 回归：40 KB 负载（跨 16 KiB 记录）、WSS deflate、WS 明文全部 `errors=0`；单测 1021 项 / 35 失败，失败项全在 PCDN（`resource_file_id` 13、`block_downloader` 8、`data_plane` 6、`resource_catalog` 5、`block_deploy` 3），与基线一致。
+
 ## 5.23.0 — 2026-12-28
 
 ### p2p：UPnP IGD SOAP 客户端与 `nat::PortMapper` 状态机/续期/回退/熔断、主 socket MAP（PLAN-PORT-MAPPING v5.23.0）
