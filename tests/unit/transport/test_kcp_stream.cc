@@ -31,9 +31,12 @@ using uvpp::KcpConfig;
 using uvpp::KcpListener;
 using uvpp::KcpMode;
 using uvpp::JoinHandle;
+using uvpp::KcpOptions;
 using uvpp::KcpStream;
+using uvpp::ListenOptions;
 using uvpp::Loop;
 using uvpp::LoopThread;
+using uvpp::SocketOptions;
 using uvpp::Stream;
 using uvpp::Task;
 
@@ -475,6 +478,97 @@ UVPP_TEST(kcp_stream, abort_is_immediate_and_drops_the_queue) {
 
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return client.done.load() == 1; }, 10s));
   CHECK_EQ(client.status.load(), 0);  // nothing is left open or lingering
+
+  thread.Stop();
+  thread.Join();
+}
+
+namespace {
+
+/// Accept until the listener is closed, counting the sessions it got and draining
+/// each one. Nothing is echoed: the test is about which worker the kernel hands a
+/// datagram to, not about the payload.
+Task<void> DrainOne(std::shared_ptr<Stream> conn) {
+  for (;;) {
+    auto chunk = co_await conn->Read();
+    if (!chunk) break;
+  }
+  conn->Close();
+}
+
+Task<void> CountSessions(std::shared_ptr<KcpListener> listener, std::atomic<int>* accepted) {
+  for (;;) {
+    auto conn = co_await listener->Accept();
+    if (!conn) co_return;  // listener closed
+    accepted->fetch_add(1);
+    UVPP_GO(listener->loop(), DrainOne(*conn));
+  }
+}
+
+}  // namespace
+
+// Two listeners on one port: the second bind must not only *succeed* (which
+// `reuse_address` alone already allows on Linux) but actually receive its share.
+// Before `UV_UDP_REUSEPORT` was passed through, bind #2 was accepted by the kernel
+// and then swallowed every datagram, so one worker served nothing while looking
+// healthy.
+UVPP_TEST(kcp_stream, two_listeners_share_one_port_and_both_get_sessions) {
+  LoopThread thread("uvpp.kcp_stream.reuse_port");
+  CHECK_EQ(thread.Start(), 0);
+
+  std::shared_ptr<KcpListener> first;
+  std::shared_ptr<KcpListener> second;
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    // `KcpListener` takes the bind flags through `SocketOptions` (the same knob
+    // `signaling` uses for multi-process KCP), not through `ListenOptions`.
+    SocketOptions sock;
+    sock.reuse_port = true;
+    auto a = KcpListener::Listen(thread.loop(), Endpoint::LoopbackIpv4(0), KcpOptions{}, sock);
+    CHECK_TRUE(static_cast<bool>(a));
+    if (!a) return;
+    first = *a;
+    auto b = KcpListener::Listen(thread.loop(), first->local_endpoint(), KcpOptions{}, sock);
+    CHECK_TRUE(static_cast<bool>(b));
+    if (b) second = *b;
+  }));
+  CHECK_TRUE(first != nullptr);
+  CHECK_TRUE(second != nullptr);
+  if (first == nullptr || second == nullptr) {
+    thread.Stop();
+    thread.Join();
+    return;
+  }
+
+  std::atomic<int> on_first{0};
+  std::atomic<int> on_second{0};
+  UVPP_GO(thread.loop(), CountSessions(first, &on_first));
+  UVPP_GO(thread.loop(), CountSessions(second, &on_second));
+
+  constexpr int kClients = 16;  // 2^-15 that every 4-tuple hashes to one listener
+  std::vector<std::unique_ptr<Outcome>> clients;
+  clients.reserve(kClients);
+  for (int i = 0; i < kClients; ++i) {
+    clients.push_back(std::make_unique<Outcome>());
+    UVPP_GO(thread.loop(), ClientTask(thread.loop(), first->local_endpoint(), "x",
+                                      clients.back().get()));
+  }
+
+  CHECK_TRUE(uvpp_test::WaitFor([&]() {
+    for (const auto& client : clients) {
+      if (client->done.load() != 1) return false;
+    }
+    return true;
+  }, 30s));
+  for (const auto& client : clients) {
+    CHECK_EQ(client->done.load(), 1);
+    CHECK_TRUE(client->status.load() == 0 || client->status.load() == UV_EOF);
+  }
+
+  // Every session landed somewhere, and both listeners were used: the port is
+  // shared rather than owned by whichever socket bound last.
+  CHECK_EQ(on_first.load() + on_second.load(), kClients);
+  CHECK_TRUE(on_first.load() > 0);
+  CHECK_TRUE(on_second.load() > 0);
 
   thread.Stop();
   thread.Join();

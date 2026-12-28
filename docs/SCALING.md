@@ -19,6 +19,32 @@
 都能 accept、客户端经同一个端口能打到所有形态、内核哈希没有把连接全给某一个进程。真正判定扩展
 斜率要 4 核以上（`docs/BENCH-E2E.md` 里两张表就停在"差一台机器"）。
 
+
+## 哪些 server 有这个形态
+
+同一个机制不是每种传输都能用，差别在"端口共享"这件事对协议意味着什么：
+
+| server | 开关 | 现状 |
+|---|---|---|
+| `tcp::Server` / `StreamServer`，以及在其上的 `http::Server`（HTTP/HTTPS/WS/WSS） | `ListenOptions::reuse_port` → `UV_TCP_REUSEPORT` | 支持，四形态实测通过 |
+| `Udp` | `Udp::Bind(endpoint, UV_UDP_REUSEPORT)`（调用方传标志） | 支持。分流粒度是 4 元组，所以每个"流"落到一个 socket；无连接的报文按源端口散开 |
+| `KcpListener` | `SocketOptions::reuse_port` → `UV_UDP_REUSEPORT` | **本轮修正**：此前只映射成 `REUSEADDR`，第二个 bind 会成功却吞掉全部报文（见下），现在两个 listener 各得一部分会话 |
+| `quic::Server` | 无 `reuse_port` | 不是这个机制：msquic 自己持有 UDP 监听和 worker 线程，一个进程一个 listener，扩展靠 msquic 的 worker 数 |
+| `PipeListener`（AF_UNIX） | — | 不能。AF_UNIX 没有 `SO_REUSEPORT`，同一路径第二个 bind 直接 `EADDRINUSE` |
+
+KCP 那条值得单独说，因为它是**静默**错的那种：Linux 上 `SO_REUSEADDR` 就允许第二个 UDP socket
+绑同一个端口，于是两个 worker 都"绑定成功"、健康检查也过，但内核把该端口的所有报文只交给其中
+一个 socket，另一个 worker 一条都收不到。`kcp_stream.two_listeners_share_one_port_and_both_get_sessions`
+就是钉这个行为的：不修 `UV_UDP_REUSEPORT`，第二个 listener 的会话数是 0；修了之后 16 个客户端
+按 4 元组分成两拨。（同一段注释也写进了 `kcp_stream.h`。）
+
+`signaling` 的 KCP 通道早就有 `SocketOptions::reuse_port` 入口（`signaling.h` 里注明"多进程收
+包时有意义"），所以这次修好的是那条路真正生效，而不是新增能力。
+
+AF_UNIX 想多 worker 只剩两条路：一个 loop 收连接、把 accept 到的句柄用 `uv_pipe_open` 交给别的
+loop（未实现，每连接一次跨 loop 交接），或者每 worker 一条路径（`/run/x.0`、`/run/x.1`，客户端
+自己选，通常也够用）。
+
 ## 哪些东西是"每 worker"而不是"每服务"
 
 这一段是生产上会踩的，写清楚些。每个 worker 持有一个 `http::Server`（或一个 listener），落在该
@@ -82,7 +108,8 @@ loop 交接），或者开多个端口挂外部负载均衡。
    在 `LoopPool` 上加一个把总量拆到各 worker 的辅助，再在文档里注明每 worker 语义，成本很低，
    能消掉一类事故。
 2. **给 Windows 补 pre-fork / 主从形态**（主进程 accept、传句柄、worker 服务）。POSIX 上
-   reuseport 形态更好且已经有了，这条只为做不了那种形态的平台。
+   reuseport 形态更好且已经有了，这条只为做不了那种形态的平台——顺带也解决 AF_UNIX 的多 worker
+   （两边要的都是"把 accept 到的句柄交给别的 loop"）。
 3. **偏斜，而非斜率**。几百条长命 keep-alive 连接时 4 元组哈希并不均匀，最忙的 worker 先撞到核
    上限。内核给了 `SO_ATTACH_REUSEPORT_EBPF` 正好治这个，按 accept 计数做 BPF 哈希约 40 行 C；
    它要 `CAP_BPF`，所以应该是选项而不是默认。

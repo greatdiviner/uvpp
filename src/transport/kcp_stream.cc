@@ -952,9 +952,16 @@ Result<std::shared_ptr<KcpListener>> KcpListener::Listen(Loop* loop, const Endpo
   // lazily), so setsockopt() on it fails with EBADF. The reuse flags are the
   // exception - libuv wants them as bind flags, not as a later call.
   unsigned flags = 0;
-  if (options.reuse_address.value_or(false) || options.reuse_port.value_or(false)) {
+  const bool reuse_port = options.reuse_port.value_or(false);
+  if (options.reuse_address.value_or(false) || reuse_port) {
     flags |= UV_UDP_REUSEADDR;
   }
+  // `reuse_address` alone lets a second bind on the same port *succeed* on Linux
+  // and then silently take every datagram - the worker that lost the race serves
+  // nothing. Sharing a port across workers needs the real flag, so the kernel
+  // hashes each 4-tuple onto one socket (and a KCP session keeps its tuple, so
+  // it keeps its worker).
+  if (reuse_port) flags |= UV_UDP_REUSEPORT;
   if (auto rc = socket->Bind(local, flags); rc < 0) return Error(rc);
   if (auto rc = socket->SetOptions(options); rc < 0) return Error(rc);
 

@@ -207,6 +207,13 @@ class UVPP_API KcpListener final : public Listener,
  public:
   /// Same tail as every other listener: `(loop, local, own-options,
   /// socket-options, ListenOptions)`.
+  ///
+  /// `options.reuse_port` binds with `SO_REUSEPORT` (mapped to
+  /// `UV_UDP_REUSEPORT`), which is how a KCP server spreads across workers: the
+  /// kernel hashes the peer's 4-tuple onto one socket, and since a KCP session
+  /// keeps its tuple for its lifetime it keeps its worker. `reuse_address` alone
+  /// is *not* enough - on Linux the second bind then succeeds and silently takes
+  /// every datagram pointed at the port.
   static Result<std::shared_ptr<KcpListener>> Listen(Loop* loop, const Endpoint& local,
                                                      const KcpOptions& config = {},
                                                      const SocketOptions& options = {},

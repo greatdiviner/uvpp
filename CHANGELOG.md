@@ -1,3 +1,24 @@
+## 5.55.0 — 2026-12-28
+
+### fix(kcp)：`reuse_port` 真正映射到 `UV_UDP_REUSEPORT`
+
+`KcpListener::Listen` 过去把 `SocketOptions::reuse_port` 折成 `UV_UDP_REUSEADDR`，全仓
+`UV_UDP_REUSEPORT` 只出现在一行注释里。后果是静默的：Linux 上 `SO_REUSEADDR` 就允许第二个 UDP
+socket 绑同一端口，于是多 worker 时"绑定成功、健康检查通过"，但内核把该端口的所有报文只交给一个
+socket，其余 worker 一条都收不到。现在 `reuse_port` 会同时给出 `UV_UDP_REUSEPORT`，内核按 4 元组
+把连接哈希到 worker，KCP 会话在其生命周期内保持同一 4 元组，因而保持同一 worker。
+
+新测试 `kcp_stream.two_listeners_share_one_port_and_both_get_sessions` 钉住这件事：16 个客户端、
+两个同端口 listener，断言两边都拿到会话且总数等于 16。把修复 stash 掉重跑，该用例在
+`on_first > 0` 上失败——第二个 listener 会话数为 0，正是修复前的线上表现。
+
+`docs/SCALING.md` 新增"哪些 server 有这个形态"：TCP/HTTP/WS 走 `ListenOptions::reuse_port`；
+UDP 由调用方传 `UV_UDP_REUSEPORT`；KCP 现在经 `SocketOptions::reuse_port` 生效（`signaling` 的
+KCP 通道因此真正可用）；QUIC 不是这个机制（msquic 自持监听与 worker 线程，一进程一个 listener）；
+AF_UNIX 的 `PipeListener` 没有 `SO_REUSEPORT`，只能靠句柄交接或每 worker 一条路径。
+
+单测 1170 / 0 failed。
+
 ## 5.54.0 — 2026-12-28
 
 ### feat(examples)：池化示例优雅排空 + `docs/SCALING.md` + 四形态矩阵脚本
