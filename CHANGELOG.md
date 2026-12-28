@@ -1,3 +1,44 @@
+## 5.37.0 — 2026-12-28
+
+### p2p：`PortMapper` 接通 IPv6 防火墙针孔（`port_mapping_request::ipv6_pinhole`），`UniqueID` 纳入续期/释放（PLAN-PORT-MAPPING §23）
+
+上一版 `PortMapper` 只会"跳过"防火墙专属设备，针孔要调用方自己拿 `UpnpIgd` 驱动。本版把针孔收进统一状态机：
+一次 `Map()` 得到一份可续期、可释放、可熔断回退的租约。
+
+- **请求两态**（`include/uvpp/p2p/port_mapper.h`）：`port_mapping_request` 增 `ipv6_pinhole`（true = 针孔）、
+  `remote_host`、`remote_port`（0 = 通配）、`internal_client`（内网 IPv6，空时取
+  `port_mapper_options::upnp_ipv6_internal_client`）。针孔**没有外部端口可协商**，`suggested_external_port`
+  被忽略，网关也不返回外部地址，`mapping_lease::external_endpoint` 保持为空——对端要拨的是本机自己的
+  全球 IPv6 地址 + `internal_port`。
+- **租约带针孔身份**：`Mapping::pinhole_unique_id`（`AddPinhole` 的 `NewUniqueID`）、`mapping_lease::pinhole`
+  与 `pinhole_unique_id`，随租约快照进入 `mapping_event` / `mapping_lost_event`。
+- **协议顺序**：`ipv6_pinhole` 时 `PortMapper` 只走 UPnP（`WANIPv6FirewallControl`）；PCP 的 IPv6
+  针孔/`FILTER` 仍由主 socket（`p2p::Socket`）负责，不经过 PortMapper。设备选择改用
+  `FindPinholeDevice()`：要求 `supports_ipv6_pinhole` + `ipv6_firewall_control_url` 非空，命名空间取
+  `ipv6_firewall_service_type`（不是 IPv4 MAP 的 `control_url`/`service_type`）。
+- **Map 流程**：先 `GetFirewallStatus`——`FirewallEnabled=0` → `UV_EACCES`、`InboundPinholeAllowed=0` →
+  `UV_EPERM`（与 `AddPinhole` 的 702/703 同义，省掉一次必败的 AddPinhole）；固件没实现
+  `GetFirewallStatus`（非取消错误）不当拦路虎，继续 `AddPinhole`，让网关自己的 701–708 走既有
+  `MapUpnpError` 映射。成功则 `internal_port = external_port = 请求端口`，租期按请求值记（应答只带
+  `NewUniqueID`）。
+- **续期**：`Renew()` 对针孔租约走 `UpdatePinhole(unique_id, lease)`。**704 `NoSuchEntry`（`UV_ENOENT`）不熔断**
+  ——那是"这一条针孔被网关清掉了"，不是映射器坏了；UPnP 是针孔唯一的协议，一熔断回退的 `Map()` 永远
+  走不到 `AddPinhole`。所以走 `EmitLost → kFallback → Map()` 重新 `AddPinhole` 拿新 `UniqueID`；其他错误
+  （超时/拒绝）仍照常熔断。
+- **释放**：`Release()` → `DeletePinhole(unique_id)`。
+- **测试**（新增 `tests/unit/p2p/test_port_mapping_v536.cc`，5 项）：针孔 Map 的请求序列与命名空间断言
+  （假网关对非 `/ctl/Firewall` 路径或非防火墙 namespace 一律回 401，走错命名空间会被直接打出来）；
+  入参/状态门（空 `internal_client` 不发包、选项兜底、`UV_EACCES`/`UV_EPERM` 不浪费 AddPinhole、
+  `GetFirewallStatus` 不可用不拦路、AddPinhole 708 → `UV_EINVAL`）；`Map → Renew(UpdatePinhole) →
+  Release(DeletePinhole)` 全生命周期与 `NewUniqueID/NewLeaseTime` 线格式；续期 704 回退重新 AddPinhole
+  拿新 ID 且不再续期/释放成功；设备选择（无防火墙服务的设备 → 针孔 `UV_ENOTSUP` 且不向 IPv4 控制面
+  发包；`ipv6_pinhole=false` 永不碰 `/ctl/Firewall`；`enable_upnp=false` → `UV_ENOTSUP`）。
+- **文档/版本**：`docs/PLAN-PORT-MAPPING.md`（§23 落地、§24 实测、排期表 v5.36.0 行）、`docs/DESIGN.md`、
+  `docs/API-REFERENCE.md`、`include/uvpp/version.h`（5.36.0）。
+- **顺带修复**（`include/uvpp/core/detail/sha256_scalar.h` / `sha256_accel.h`）：两个 crypto-off 哈希头用 `#ifndef` 宏守卫，
+  而 `scripts/ci/check_include_guards.py` 要求项目头一律 `#pragma once`，CI 因此报违规；改为 `#pragma once`（纯守卫替换，无行为变化）。
+- **本版边界**：针孔只在回环假 SOAP 网关上验证；真实运营商 IPv6 网关（DHCPv6-PD 后的 pinhole 行为、
+  按来源地址/端口限制的 708、针孔表容量 701）仍待平台验证。PCP `FILTER` 线格式仍未做。
 ## 5.36.0 — 2026-12-28
 
 ### perf(hash)：crypto-off 下按平台加速 SHA-256（x86 SHA-NI 已实测，ARM SHA2 待验证）
@@ -29,7 +70,6 @@ crypto-off 构建的 PCDN 场景（未链接 libssl/libcrypto）：
 4096、65536、262144、300000），一次性与随机切片流式各一遍，**0 失配**。
 单测：**1138 tests, 0 failed**。
 
->>>>>>> 5922b35 (perf(hash): per-platform SHA-256 compress for crypto-off builds)
 
 ## 5.35.0 — 2026-12-28
 

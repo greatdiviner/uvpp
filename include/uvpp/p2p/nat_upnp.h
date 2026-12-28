@@ -188,7 +188,7 @@ UVPP_API Result<Endpoint> ParseUpnpExternalIpResponse(std::string_view response_
 /// 解析 GetSpecificPortMappingEntry / GetGenericPortMappingEntry 应答。
 UVPP_API Result<upnp_mapping_entry> ParseUpnpMappingEntryResponse(std::string_view response_xml);
 
-// --- IGDv2 IPv6 防火墙控制（WANIPv6FirewallControl，v5.27.0） ---------------
+// --- IGDv2 IPv6 防火墙控制（WANIPv6FirewallControl，v5.35.0） ---------------
 
 /// 一次 AddPinhole 请求：在路由器的 IPv6 防火墙上开一个入站针孔。
 /// 注意语义与 IPv4 端口映射不同——针孔是**按来源地址+端口**放行，不是把端口

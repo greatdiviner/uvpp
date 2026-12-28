@@ -82,6 +82,21 @@ mapping_event MakeEvent(mapping_event_kind kind, mapping_protocol mapper,
   return event;
 }
 
+// 针孔客户端：走设备的 IPv6 防火墙命名空间（service_type + ipv6_firewall_control_url），
+// 不是给 IPv4 AddPortMapping 用的 control_url。缺 service_type 时退回标准 IGDv2 服务名。
+Result<std::shared_ptr<UpnpIgd>> MakePinholeClient(Loop* loop, const gateway_device& device,
+                                                   const port_mapper_options& options) {
+  upnp_igd_options igd_options;
+  igd_options.control_endpoint = device.control_endpoint;
+  igd_options.control_url =
+      device.ipv6_firewall_control_url.empty() ? "/" : device.ipv6_firewall_control_url;
+  igd_options.service_type = device.ipv6_firewall_service_type.empty()
+                                 ? std::string(kUpnpIpv6FirewallSearchTarget)
+                                 : device.ipv6_firewall_service_type;
+  igd_options.timeout_ms = options.upnp_timeout_ms;
+  return UpnpIgd::Create(loop, igd_options);
+}
+
 }  // namespace
 
 const char* MappingEventName(mapping_event_kind kind) noexcept {
@@ -293,6 +308,14 @@ void PortMapper::OpenCircuit(mapping_protocol protocol, int error, std::uint64_t
 std::vector<mapping_protocol> PortMapper::ProtocolOrder(
     const port_mapping_request& request) const {
   std::vector<mapping_protocol> order;
+  if (request.ipv6_pinhole) {
+    // IPv6 针孔在 PortMapper 里只有 UPnP 一条路（IGDv2 WANIPv6FirewallControl）；
+    // PCP 的 IPv6 FILTER/pinhole 走主 socket（p2p::Socket），不在这里。
+    if (Enabled(mapping_protocol::kUpnpIgd)) {
+      order.push_back(mapping_protocol::kUpnpIgd);
+    }
+    return order;
+  }
   if (request.preferred != mapping_protocol::kUnknown && Enabled(request.preferred)) {
     order.push_back(request.preferred);
   }
@@ -324,6 +347,23 @@ const gateway_device* PortMapper::FindDevice(const std::vector<gateway_device>& 
     if (protocol == mapping_protocol::kUpnpIgd && device.supports_ipv6_pinhole &&
         device.ipv6_firewall_service_type == device.service_type) {
       continue;
+    }
+    return &device;
+  }
+  return nullptr;
+}
+
+const gateway_device* PortMapper::FindPinholeDevice(
+    const std::vector<gateway_device>& devices) const noexcept {
+  for (const auto& device : devices) {
+    if (!device.usable || device.protocol != mapping_protocol::kUpnpIgd) {
+      continue;
+    }
+    if (!device.supports_ipv6_pinhole || !device.control_endpoint.valid()) {
+      continue;
+    }
+    if (device.ipv6_firewall_control_url.empty()) {
+      continue;  // 没有 controlURL 就没法发 SOAP（SelectWanIpv6FirewallService 已跳过）
     }
     return &device;
   }
@@ -454,11 +494,69 @@ Task<Result<Mapping>> PortMapper::MapUpnp(const gateway_device& device,
   }
 }
 
+Task<Result<Mapping>> PortMapper::MapUpnpPinhole(const gateway_device& device,
+                                                 const port_mapping_request& request,
+                                                 CancelToken token, std::uint64_t started_ns) {
+  (void)started_ns;
+  const std::string& client = request.internal_client.empty()
+                                  ? options_.upnp_ipv6_internal_client
+                                  : request.internal_client;
+  if (client.empty()) {
+    co_return Error(UV_EINVAL);
+  }
+  auto igd_result = MakePinholeClient(loop_, device, options_);
+  if (!igd_result) {
+    co_return Error(igd_result.error());
+  }
+  std::shared_ptr<UpnpIgd> igd = *igd_result;
+
+  // 先问防火墙状态。这一步只是"把话说清楚"：关着 / 禁止入站针孔时直接给
+  // UV_EACCES / UV_EPERM（与 AddPinhole 的 702/703 同义），省掉一次必败的
+  // AddPinhole；固件没实现 GetFirewallStatus（非取消错误）则不当拦路虎，
+  // 继续 AddPinhole，让网关自己的 702/703 走 MapUpnpError 映射。
+  auto status = co_await igd->GetFirewallStatus(token);
+  if (status) {
+    if (!status->firewall_enabled) {
+      co_return Error(UV_EACCES);
+    }
+    if (!status->inbound_pinhole_allowed) {
+      co_return Error(UV_EPERM);
+    }
+  } else if (status.error() == UV_ECANCELED) {
+    co_return Error(UV_ECANCELED);
+  }
+
+  upnp_pinhole_request pinhole;
+  pinhole.remote_host = request.remote_host;
+  pinhole.remote_port = request.remote_port;
+  pinhole.internal_client = client;
+  pinhole.internal_port = request.internal_port;
+  pinhole.protocol = request.protocol;
+  pinhole.lease_seconds = request.lifetime_seconds;
+
+  auto added = co_await igd->AddPinhole(pinhole, token);
+  if (!added) {
+    co_return Error(added.error());
+  }
+  Mapping mapping;
+  mapping.protocol = request.protocol;
+  mapping.internal_port = request.internal_port;
+  // 针孔没有端口重写：放行的是"到本机 internal_port 的入站"，外部端口就是它。
+  mapping.external_port = request.internal_port;
+  // AddPinhole 应答只带 NewUniqueID，不带租期；租期按请求值记（到期由 UpdatePinhole 续）。
+  mapping.lifetime_seconds = request.lifetime_seconds;
+  mapping.pinhole_unique_id = *added;
+  co_return mapping;
+}
+
 Task<Result<Mapping>> PortMapper::MapWithProtocol(mapping_protocol protocol,
                                                   const gateway_device& device,
                                                   const port_mapping_request& request,
                                                   CancelToken token,
                                                   std::uint64_t started_ns) {
+  if (request.ipv6_pinhole) {
+    co_return co_await MapUpnpPinhole(device, request, token, started_ns);
+  }
   if (protocol == mapping_protocol::kUpnpIgd) {
     co_return co_await MapUpnp(device, request, token, started_ns);
   }
@@ -512,7 +610,8 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
   if (request.internal_port == 0) {
     co_return Error(UV_EINVAL);
   }
-  if (request.suggested_external_port == 0 && options_.preserve_internal_port) {
+  if (!request.ipv6_pinhole && request.suggested_external_port == 0 &&
+      options_.preserve_internal_port) {
     request.suggested_external_port = request.internal_port;
   }
   const std::uint64_t started_ns = clock::uptime_ns().value_or(0);
@@ -556,7 +655,15 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
   }
   for (mapping_protocol each :
        {mapping_protocol::kPcp, mapping_protocol::kNatPmp, mapping_protocol::kUpnpIgd}) {
-    if (!Enabled(each) || FindDevice(devices_, each) != nullptr) {
+    if (!Enabled(each)) {
+      continue;
+    }
+    // 针孔请求只看"设备有没有 IPv6 防火墙服务"，不是看有没有 IPv4 WAN 连接服务。
+    const bool present = request.ipv6_pinhole
+                             ? (each == mapping_protocol::kUpnpIgd &&
+                                FindPinholeDevice(devices_) != nullptr)
+                             : FindDevice(devices_, each) != nullptr;
+    if (present) {
       continue;
     }
     mapping_event failed;
@@ -578,7 +685,8 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
       last_error = it != circuit_.end() ? it->second.error : UV_ENOTSUP;
       continue;
     }
-    const gateway_device* device = FindDevice(devices_, protocol);
+    const gateway_device* device =
+        request.ipv6_pinhole ? FindPinholeDevice(devices_) : FindDevice(devices_, protocol);
     if (device == nullptr) {
       continue;  // protocol not discovered; keep the last meaningful error
     }
@@ -624,6 +732,8 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
       lease.renewal_at_ns = RenewalAt(granted_ns, (*mapped).lifetime_seconds, options_);
     }
     lease.attempt_count = static_cast<std::uint32_t>(stats_.attempts);
+    lease.pinhole = request.ipv6_pinhole;
+    lease.pinhole_unique_id = (*mapped).pinhole_unique_id;
     if ((*mapped).external_address.valid() && (*mapped).external_port != 0) {
       lease.external_endpoint = ExternalEndpoint((*mapped).external_address, (*mapped).external_port);
     } else if ((*mapped).external_address.valid()) {
@@ -631,7 +741,7 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
     }
     lease_ = lease;
     active_request_ = request;
-    if ((*mapped).external_port != 0) {
+    if (!request.ipv6_pinhole && (*mapped).external_port != 0) {
       active_request_.suggested_external_port = (*mapped).external_port;
     }
     active_device_ = *device;
@@ -669,6 +779,87 @@ Task<Result<mapping_lease>> PortMapper::Map(port_mapping_request request, Cancel
   co_return Error(last_error);
 }
 
+Task<Result<mapping_lease>> PortMapper::RenewPinhole(const port_mapping_request& request,
+                                                     CancelToken token,
+                                                     std::uint64_t started_ns) {
+  int error = 0;
+  auto igd_result = MakePinholeClient(loop_, active_device_, options_);
+  if (!igd_result) {
+    error = igd_result.error();
+  } else {
+    const std::uint32_t lease_seconds = request.lifetime_seconds;
+    auto updated =
+        co_await (*igd_result)->UpdatePinhole(lease_.pinhole_unique_id, lease_seconds, token);
+    if (updated) {
+      const std::uint64_t now_ns = clock::uptime_ns().value_or(0);
+      lease_.mapping.lifetime_seconds = lease_seconds;
+      lease_.requested_lifetime_seconds = lease_seconds;
+      lease_.permanent_lease = lease_seconds == 0;
+      lease_.granted_at_ns = now_ns;
+      if (lease_.permanent_lease) {
+        lease_.expires_at_ns = 0;
+        lease_.renewal_at_ns = 0;
+      } else {
+        lease_.expires_at_ns = now_ns + SecToNs(lease_seconds);
+        lease_.renewal_at_ns = RenewalAt(now_ns, lease_seconds, options_);
+      }
+      lease_.state = mapping_state::kActive;
+      lease_.last_error = 0;
+      lease_.attempt_count += 1;
+      state_ = mapping_state::kActive;
+      ++stats_.renew_success;
+      stats_.last_error = 0;
+      mapping_event renewed_event = MakeEvent(mapping_event_kind::kMappingRenewed,
+                                              lease_.protocol, &active_device_, request, 0,
+                                              started_ns);
+      renewed_event.gateway = active_device_.gateway;
+      renewed_event.internal_port = lease_.mapping.internal_port;
+      renewed_event.external_port = lease_.mapping.external_port;
+      renewed_event.lifetime_seconds = lease_.mapping.lifetime_seconds;
+      renewed_event.lease = lease_;
+      EmitEvent(renewed_event);
+      ReportConnectResult(true);
+      ScheduleAutoRenew();
+      if (options_.on_mapping_updated) {
+        options_.on_mapping_updated(lease_);
+      }
+      co_return lease_;
+    }
+    error = updated.error();
+  }
+  ++stats_.renew_failures;
+  stats_.last_error = error;
+  lease_.last_error = error;
+  mapping_event renew_failed = MakeEvent(mapping_event_kind::kMappingRenewFailed,
+                                         lease_.protocol, &active_device_, request, error,
+                                         started_ns);
+  renew_failed.gateway = active_device_.gateway;
+  renew_failed.external_port = lease_.mapping.external_port;
+  renew_failed.lifetime_seconds = lease_.mapping.lifetime_seconds;
+  EmitEvent(renew_failed);
+  if (error == UV_ECANCELED) {
+    lease_.state = mapping_state::kFailed;
+    state_ = mapping_state::kFailed;
+    co_return Error(error);
+  }
+  // 704 NoSuchEntry（UV_ENOENT）：针孔已被网关回收/重启清空。与普通续期失败同路——
+  // 通知丢失 → 熔断 → 回退 Map() 重新 AddPinhole（新 UniqueID）。
+  EmitLost(error, false);
+  const mapping_protocol failed = lease_.protocol;
+  // 704（UV_ENOENT）是"这一条针孔没了"，不是映射器坏了：不熔断。否则 UPnP 是针孔
+  // 唯一的协议，一熔断下面回退的 Map() 根本走不到 AddPinhole，等于永远救不回来。
+  if (error != UV_ENOENT) {
+    OpenCircuit(failed, error, clock::uptime_ns().value_or(0));
+  }
+  ++stats_.fallbacks;
+  mapping_event fallback = MakeEvent(mapping_event_kind::kFallback, failed, &active_device_,
+                                     request, error, started_ns);
+  EmitEvent(fallback);
+  port_mapping_request retry = active_request_;
+  retry.preferred = mapping_protocol::kUnknown;
+  co_return co_await Map(std::move(retry), token);
+}
+
 Task<Result<mapping_lease>> PortMapper::Renew(CancelToken token) {
   if (lease_.state != mapping_state::kActive || lease_.protocol == mapping_protocol::kUnknown) {
     co_return Error(UV_EINVAL);
@@ -687,6 +878,9 @@ Task<Result<mapping_lease>> PortMapper::Renew(CancelToken token) {
   request.lifetime_seconds =
       lease_.requested_lifetime_seconds != 0 ? lease_.requested_lifetime_seconds : request.lifetime_seconds;
   request.suggested_external_port = lease_.mapping.external_port;
+  if (lease_.pinhole) {
+    co_return co_await RenewPinhole(request, token, started_ns);
+  }
   auto renewed = co_await MapWithProtocol(lease_.protocol, active_device_, request, token,
                                           started_ns);
   if (renewed) {
@@ -798,6 +992,13 @@ Task<Result<void>> PortMapper::Release(CancelToken token) {
 Task<Result<void>> PortMapper::ReleaseCurrent(CancelToken token) {
   const mapping_protocol protocol = lease_.protocol;
   const uint16_t external_port = lease_.mapping.external_port;
+  if (lease_.pinhole) {
+    auto igd = MakePinholeClient(loop_, active_device_, options_);
+    if (!igd) {
+      co_return Error(igd.error());
+    }
+    co_return co_await (*igd)->DeletePinhole(lease_.pinhole_unique_id, token);
+  }
   if (protocol == mapping_protocol::kUpnpIgd) {
     upnp_igd_options igd_options;
     igd_options.control_endpoint = active_device_.control_endpoint;

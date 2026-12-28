@@ -29,6 +29,22 @@ struct port_mapping_request {
   std::uint16_t suggested_external_port = 0;  ///< 0 = 网关分配/内部端口保持
   std::uint32_t lifetime_seconds = 7200;
   std::string description;
+
+  // --- IPv6 防火墙针孔（IGDv2 WANIPv6FirewallControl，v5.36.0） --------------
+  //
+  // 针孔是端口映射在 IPv6 上的对等物，但语义不同：它不是"外部端口转给内网某台
+  // 机器"，而是**放行入站**——本机本来就有全球单播地址，防火墙只是把某个
+  // (来源地址, 来源端口 → 本机端口) 的入站流量放进来。因此：
+  //   * 没有"外部端口"可协商，`suggested_external_port` 被忽略（外部端口 == 内部端口）；
+  //   * 网关不返回外部地址，`mapping_lease::external_endpoint` 保持为空——
+  //     对端要拨的是本机自己的全球 IPv6 地址 + `internal_port`；
+  //   * 只走 UPnP（`gateway_device::ipv6_firewall_control_url`），PCP 的 IPv6
+  //     pinhole 走主 socket（`p2p::Socket`），不经过 PortMapper。
+  bool ipv6_pinhole = false;
+  std::string remote_host;        ///< 对端 IPv6 地址；空 = 通配（多数固件以 708 拒绝）
+  std::uint16_t remote_port = 0;  ///< 0 = 通配
+  /// 内网客户端 IPv6（必填）；空时取 `port_mapper_options::upnp_ipv6_internal_client`。
+  std::string internal_client;
 };
 
 enum class mapping_state : std::uint8_t {
@@ -54,6 +70,10 @@ struct mapping_lease {
   std::uint32_t attempt_count = 0;
   bool from_cache = false;
   bool permanent_lease = false;       ///< UPnP 725 降级为永久租期
+  /// true = 这份租约是 IPv6 防火墙针孔（`mapping.protocol` 仍是 `kUpnpIgd`）。
+  bool pinhole = false;
+  /// 网关分配的针孔 UniqueID（续期走 `UpdatePinhole`、释放走 `DeletePinhole`）。
+  std::uint16_t pinhole_unique_id = 0;
 };
 
 /// 租约丢失事件：续期失败、租约到期或网络变化导致当前映射失效。
@@ -132,6 +152,9 @@ struct port_mapper_options {
 
   /// UPnP AddPortMapping 的 NewInternalClient（局域网 IPv4）；为空时 UPnP 会失败。
   std::string upnp_internal_client;
+  /// IPv6 针孔的默认 NewInternalClient（内网 IPv6）；`port_mapping_request::internal_client`
+  /// 为空时用它。为空且请求也没给 → 针孔请求直接 `UV_EINVAL`，不发包。
+  std::string upnp_ipv6_internal_client;
   int upnp_timeout_ms = 2000;
 
   /// 725 OnlyPermanentLeasesSupported 时是否降级 lease=0 重试。
@@ -223,6 +246,10 @@ class UVPP_API PortMapper final : public std::enable_shared_from_this<PortMapper
   std::vector<mapping_protocol> ProtocolOrder(const port_mapping_request& request) const;
   const gateway_device* FindDevice(const std::vector<gateway_device>& devices,
                                    mapping_protocol protocol) const noexcept;
+  /// 选一台支持 IGDv2 IPv6 防火墙控制的设备（`supports_ipv6_pinhole` +
+  /// `ipv6_firewall_control_url` 非空）；没有则 `nullptr`。
+  const gateway_device* FindPinholeDevice(
+      const std::vector<gateway_device>& devices) const noexcept;
 
   Task<Result<std::vector<gateway_device>>> Discover(CancelToken token);
   Task<Result<Mapping>> MapWire(mapping_protocol protocol, const MappingRequest& request,
@@ -230,6 +257,15 @@ class UVPP_API PortMapper final : public std::enable_shared_from_this<PortMapper
   Task<Result<Mapping>> MapUpnp(const gateway_device& device,
                                 const port_mapping_request& request, CancelToken token,
                                 std::uint64_t started_ns);
+  /// IPv6 防火墙针孔：GetFirewallStatus（仅作诊断，失败不拦）→ AddPinhole →
+  /// `Mapping::pinhole_unique_id` = NewUniqueID。
+  Task<Result<Mapping>> MapUpnpPinhole(const gateway_device& device,
+                                       const port_mapping_request& request, CancelToken token,
+                                       std::uint64_t started_ns);
+  /// 针孔续期：UpdatePinhole(unique_id, lease)；704 → 针孔已被网关清掉 → 与
+  /// 普通续期失败同一条路径（EmitLost → 熔断 → 回退 `Map()` 重新 AddPinhole）。
+  Task<Result<mapping_lease>> RenewPinhole(const port_mapping_request& request, CancelToken token,
+                                           std::uint64_t started_ns);
   Task<Result<Mapping>> MapWithProtocol(mapping_protocol protocol, const gateway_device& device,
                                         const port_mapping_request& request, CancelToken token,
                                         std::uint64_t started_ns);

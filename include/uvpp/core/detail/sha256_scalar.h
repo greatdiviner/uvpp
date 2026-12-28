@@ -7,8 +7,7 @@
 // 代价（同机单核实测）：32 B 316 ns（与 OpenSSL EVP 的 343 ns 持平），
 // 1 MiB 224 MiB/s（OpenSSL 1635 MiB/s，约 7x）。故只在无 libcrypto 时使用，
 // 加密开启的构建一律走 OpenSSL，绝不使用本实现。
-#ifndef UVPP_CORE_DETAIL_SHA256_SCALAR_H_
-#define UVPP_CORE_DETAIL_SHA256_SCALAR_H_
+#pragma once
 
 #include <cstddef>
 #include <cstdint>
@@ -189,4 +188,3 @@ inline void Sha256ScalarOneshot(const void* data, std::size_t length,
 
 }  // namespace uvpp::detail
 
-#endif  // UVPP_CORE_DETAIL_SHA256_SCALAR_H_

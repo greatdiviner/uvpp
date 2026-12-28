@@ -9,8 +9,7 @@
 // 一致才接管压缩函数。这样即便某个平台的编译器内建行为与预期不符（例如没有
 // 工具链可在本机验证的 ARM 路径），最坏也只是静默回落到标量——摘要错误的代价
 // 是内容寻址静默失效，不可接受。
-#ifndef UVPP_CORE_DETAIL_SHA256_ACCEL_H_
-#define UVPP_CORE_DETAIL_SHA256_ACCEL_H_
+#pragma once
 
 #include <cstddef>
 #include <cstdint>
@@ -295,4 +294,3 @@ inline void InstallAccel() noexcept {
 }  // namespace sha256_accel
 }  // namespace uvpp::detail
 
-#endif  // UVPP_CORE_DETAIL_SHA256_ACCEL_H_

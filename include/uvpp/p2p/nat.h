@@ -103,6 +103,9 @@ struct Mapping {
   std::uint16_t external_port = 0;
   /// Granted lifetime. `0` means "not mapped" (a successful delete).
   std::uint32_t lifetime_seconds = 0;
+  /// IGDv2 IPv6 防火墙针孔的唯一 ID（`AddPinhole` 的 `NewUniqueID`，续期/删除用）；
+  /// `0` = 普通端口映射，不是针孔。
+  std::uint16_t pinhole_unique_id = 0;
 
   bool active() const noexcept { return lifetime_seconds > 0; }
 };
