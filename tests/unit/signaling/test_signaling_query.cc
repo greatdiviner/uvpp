@@ -474,6 +474,8 @@ Task<void> QueryFlow(Offline* t) {
 
 #if defined(UVPP_HAS_CRYPTO)
 
+using uvpp::signaling::HmacTicketSigner;
+
 UVPP_TEST(query, offers_rank_and_tickets_verify) {
   LoopThread thread("query-offers");
   thread.Start();

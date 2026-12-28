@@ -1,3 +1,26 @@
+## 5.35.0 — 2026-12-28
+
+### p2p：IPv6 SSDP 发现 + IGDv2 IPv6 防火墙针孔，`gateway_discovery_options` 收成平凡可拷贝（PLAN-PORT-MAPPING §21）
+
+- **IPv6 SSDP 发现**（`include/uvpp/p2p/nat_upnp.h` / `src/p2p/nat_gateway.cc`）：
+  - 新增 `kSsdpMulticastIpv6 = "ff02::c"` 与 `kUpnpIpv6FirewallSearchTarget = "urn:schemas-upnp-org:service:WANIPv6FirewallControl:1"`；`SsdpBuildMSearch(search_target, mx_seconds, host_header)` 增加第三参数，空串仍输出 v5.22 的 IPv4 `HOST: 239.255.255.250:1900`（线格式逐字节不变），IPv6 侧传 `[ff02::c]:1900`（IPv6 字面量必须带方括号）。
+  - 新增 `IsWanIpv6FirewallServiceType()`（大小写不敏感匹配前缀，`:1`/`:2` 都认）与 `SelectWanIpv6FirewallService()`（跳过无 `controlURL` 的服务；设备没有该服务时返回 `nullptr`）。
+  - `ProbeUpnpIpv6()`：bind `AnyIpv6(0)` + `UV_UDP_IPV6ONLY`，组播加入尽力而为，`M-SEARCH` 用防火墙 ST；应答要求 `LOCATION` 与应答方同主机（`SameHostText()`，两端都先 `Endpoint::ParseIpv6(...,0,&e)` 再比较）且解析为 `AF_INET6`，随后拉 description 填 `supports_ipv6_pinhole` / `ipv6_firewall_service_type` / `ipv6_firewall_control_url`。
+  - `gateway_discovery_options` 增 `enable_upnp_ipv6`（默认 `true`）、`ssdp_target_ipv6`（默认 `[ff02::c]:1900`）、`ssdp_bind_ipv6`、`ssdp_ipv6_interface`；IPv4/IPv6 两路独立开关。`gateway_device` 增 `supports_ipv6_pinhole` / `ipv6_firewall_service_type` / `ipv6_firewall_control_url`。
+  - `PortMapper::FindDevice()` 跳过"防火墙专属"设备（`supports_ipv6_pinhole && ipv6_firewall_service_type == service_type`），避免 IPv4 `AddPortMapping` 打到防火墙命名空间只换回 401。
+- **IGDv2 IPv6 防火墙针孔**（`nat_upnp.h` / `src/p2p/nat_upnp.cc`）：`upnp_pinhole_request` / `upnp_firewall_status`；线格式 `UpnpBuildAddPinholeArgs`（六个参数按 IGDv2 §5.A.2.1 的位置顺序）、`UpnpBuildUpdatePinholeArgs`、`UpnpBuildDeletePinholeArgs`、`UpnpBuildGetPinholePacketsArgs`、`UpnpBuildCheckPinholeWorkingArgs`；解析 `ParseUpnpFirewallStatus`（`NewFirewallEnabled`/`NewInboundPinholeAllowed`，兼容省略 `New` 前缀的固件，两个字段都缺 → `UV_EPROTO`）、`ParseUpnpAddPinholeResponse`（`NewUniqueID`）、`ParseUpnpPinholePackets`、`ParseUpnpPinholeWorking`；`UpnpIgd` 增 `GetFirewallStatus` / `AddPinhole` / `UpdatePinhole` / `DeletePinhole` / `GetPinholePackets` / `CheckPinholeWorking`（复用 `PostSoap` 的大小限制、拒 DOCTYPE/ENTITY、超时与取消；空 `internal_client` 直接 `UV_EINVAL`）。错误码 `701→UV_ENOSPC`（针孔表满）、`702→UV_EACCES`（防火墙关着）、`703→UV_EPERM`（策略禁止）、`704→UV_ENOENT`（针孔已被清掉）、`705–708→UV_EINVAL`。
+- **`gateway_discovery_options` 收成平凡可拷贝**：唯一的 `std::string ssdp_ipv6_interface` 换成 `char ssdp_ipv6_interface[32]`。原因是 GCC 11.4 在"协程按值参数为非平凡可拷贝类型 + 实参是 prvalue"时会在收尾释放一个错位指针（`free(): invalid pointer` → `SIGABRT`，ASan 定位到协程帧内部），本版的结构体增长把它暴露出来；改成 POD 后参数拷贝退化为 `memcpy`，`nat_gateway` 原有的 prvalue 用例恢复全绿。**约定**：会作为协程按值参数的 options 结构保持平凡可拷贝。
+- **测试**（新增 `tests/unit/p2p/test_port_mapping_v527.cc`，5 项）：IPv6 M-SEARCH `HOST` 头与默认线格式不变；防火墙服务识别/选择（含无 `controlURL`、仅 IGDv1）；针孔线格式与四个应答解析（含漏 `New` 前缀、字段全缺）；假 SOAP 网关上的 GetFirewallStatus→AddPinhole→Update→GetPinholePackets→CheckPinholeWorking→Delete 全链路（含请求序列与 `SOAPACTION` 命名空间断言、空 `internal_client` 拦在发包前）；701/702/703/704/705/708 错误码映射与发现选项默认值。
+- **文档/版本**：`docs/PLAN-PORT-MAPPING.md`（§21 落地记录含缺陷复盘、§22 实测、排期表 v5.34.0 行）、`docs/DESIGN.md`、`docs/API-REFERENCE.md`、`include/uvpp/version.h`（5.34.0）。
+- **实测（Linux x86_64，版本串 `5.34.0`）**：`port_mapping_v527` 5 tests、`port_mapper` 12 tests、`nat_gateway` 5 tests 均 0 failed；ON 全量 1378 tests, 0 failed；OFF 全量 1157 tests, 0 failed。
+- **顺带修复**（`tests/unit/signaling/test_signaling_query.cc`）：`offers_rank_and_tickets_verify` 在 `UVPP_HAS_CRYPTO`
+  分支里用到 `HmacTicketSigner`，但对应的 `using uvpp::signaling::HmacTicketSigner;` 在上一轮加 `#if` 守卫时被
+  误删，导致 **只有 `UVPP_FILTER_CRYPTO=ON` 的构建**编译失败（`'HmacTicketSigner' has not been declared`）。
+  补回该 `using`，OFF 构建不受影响。
+- **本版边界**：`PortMapper` 仍未按 IPv6 请求自动走 pinhole（pinhole 目前只能由调用方直接用 `UpnpIgd` 驱动）；PCP `FILTER` 选项线格式仍未做；IPv6 SSDP/针孔只在回环假 SSDP + 假 SOAP 上验证，真实运营商 IPv6 网关与 OpenWrt/FRITZ!Box 差异待平台验证。
+## 5.33.0 — 2026-12-28
+## 5.34.0 — 2026-12-28
+
 ## 5.34.0 — 2026-12-28
 
 ### feat(hash)：crypto-off 构建内置标量 SHA-256——40 个红用例清零
@@ -33,7 +56,6 @@ crypto-on 构建数字不变（`file_id` 100 B 114 ns、200 B 208 ns、64 MiB 15
 
 注意：标量实现只保证*可用*，大块吞吐约为 OpenSSL 的 1/5.5。到 10 Gbps 级块校验仍需 crypto-on；
 若要 crypto-off 也跑满带宽，需要按平台加 SHA 扩展（见后续计划）。
-
 ## 5.33.0 — 2026-12-28
 
 ### perf(hash)：一次性 SHA-256 按长度择实现——`file_id` 快 2–3×，64 MiB 块不回退
@@ -103,7 +125,6 @@ SHA-NI 的吞吐（1037 vs 1571 MiB/s，见 5.32.0），故大块一律 EVP。
 - **本版边界**：改动位于 `#if defined(UVPP_HAS_CRYPTO)` 内，`UVPP_FILTER_CRYPTO=OFF` 时
   `kSha256` 仍返回 `UV_ENOTSUP`；短输入（16–64 B）每次仍未降到 100 ns 以下，
   要解决需内置一份标量/SHA-NI 实现（下一版评估）。
-
 ## 5.30.0 — 2026-12-28
 
 ### 示例：`pooled_ws_server`——每 worker 一个 loop、一个监听器、一个端口

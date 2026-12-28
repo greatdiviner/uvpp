@@ -115,7 +115,8 @@ int WanServiceRank(std::string_view service_type) noexcept {
 
 }  // namespace
 
-std::string SsdpBuildMSearch(std::string_view search_target, int mx_seconds) {
+std::string SsdpBuildMSearch(std::string_view search_target, int mx_seconds,
+                             std::string_view host_header) {
   if (mx_seconds < 1) {
     mx_seconds = 1;
   }
@@ -126,9 +127,13 @@ std::string SsdpBuildMSearch(std::string_view search_target, int mx_seconds) {
   out.reserve(180);
   out += "M-SEARCH * HTTP/1.1\r\n";
   out += "HOST: ";
-  out += kSsdpMulticastIpv4;
-  out += ":";
-  out += std::to_string(kSsdpPort);
+  if (host_header.empty()) {
+    out += kSsdpMulticastIpv4;
+    out += ":";
+    out += std::to_string(kSsdpPort);
+  } else {
+    out += host_header;
+  }
   out += "\r\n";
   out += "MAN: \"ssdp:discover\"\r\n";
   out += "MX: ";
@@ -582,6 +587,22 @@ const char* ProtocolText(Protocol protocol) noexcept {
 
 }  // namespace
 
+bool IsWanIpv6FirewallServiceType(std::string_view service_type) noexcept {
+  return ContainsIgnoreCaseLocal(service_type,
+                                 "urn:schemas-upnp-org:service:wanipv6firewallcontrol:");
+}
+
+const upnp_service* SelectWanIpv6FirewallService(const upnp_description& desc) noexcept {
+  for (const auto& service : desc.services) {
+    if (!service.control_url.empty() &&
+        IsWanIpv6FirewallServiceType(service.service_type)) {
+      return &service;
+    }
+  }
+  return nullptr;
+}
+
+
 const char* UpnpErrorName(std::uint16_t code) noexcept {
   switch (code) {
     case 401:
@@ -606,6 +627,22 @@ const char* UpnpErrorName(std::uint16_t code) noexcept {
       return "WildCardNotPermittedInSrcIP";
     case 733:
       return "ConflictInMappingEntry";
+    case 701:
+      return "PinholeSpaceExhausted";
+    case 702:
+      return "FirewallDisabled";
+    case 703:
+      return "InboundPinholeNotAllowed";
+    case 704:
+      return "NoSuchEntry";
+    case 705:
+      return "ProtocolNotSupported";
+    case 706:
+      return "InternalPortWildcardingNotAllowed";
+    case 707:
+      return "ProtocolWildcardingNotAllowed";
+    case 708:
+      return "WildcardNotPermittedInSrcAddr";
     default:
       return "Unknown";
   }
@@ -630,6 +667,22 @@ int MapUpnpError(std::uint16_t code) noexcept {
       return UV_EADDRINUSE;
     case 725:
       return UV_ENOTSUP;
+    // IPv6 防火墙控制（IGDv2 §5.A.2）：租约表满 / 防火墙被关 / 策略不许打洞都
+    // 属于"这台设备现在没法给针孔"，用 UV_ENOSPC/UV_EACCES/UV_EPERM 区分开，
+    // 便于上层决定是换设备还是提示用户去关防火墙。
+    case 701:
+      return UV_ENOSPC;
+    case 702:
+      return UV_EACCES;
+    case 703:
+      return UV_EPERM;
+    case 704:
+      return UV_ENOENT;
+    case 705:
+    case 706:
+    case 707:
+    case 708:
+      return UV_EINVAL;
     case 501:
     default:
       return UV_EIO;
@@ -709,6 +762,131 @@ std::string UpnpBuildGetGenericPortMappingArgs(std::uint32_t index) {
   out += std::to_string(index);
   out += "</NewPortMappingIndex>";
   return out;
+}
+
+std::string UpnpBuildAddPinholeArgs(const upnp_pinhole_request& request) {
+  // Field order matters: some IGDv2 stacks match by position rather than name.
+  std::string out;
+  out += "<NewRemoteHost>";
+  out += XmlEscape(request.remote_host);
+  out += "</NewRemoteHost><NewRemotePort>";
+  out += std::to_string(request.remote_port);
+  out += "</NewRemotePort><NewInternalClient>";
+  out += XmlEscape(request.internal_client);
+  out += "</NewInternalClient><NewInternalPort>";
+  out += std::to_string(request.internal_port);
+  out += "</NewInternalPort><NewProtocol>";
+  out += ProtocolText(request.protocol);
+  out += "</NewProtocol><NewLeaseTime>";
+  out += std::to_string(request.lease_seconds);
+  out += "</NewLeaseTime>";
+  return out;
+}
+
+std::string UpnpBuildUpdatePinholeArgs(std::uint16_t unique_id, std::uint32_t lease_seconds) {
+  std::string out = "<NewUniqueID>";
+  out += std::to_string(unique_id);
+  out += "</NewUniqueID><NewLeaseTime>";
+  out += std::to_string(lease_seconds);
+  out += "</NewLeaseTime>";
+  return out;
+}
+
+std::string UpnpBuildDeletePinholeArgs(std::uint16_t unique_id) {
+  std::string out = "<NewUniqueID>";
+  out += std::to_string(unique_id);
+  out += "</NewUniqueID>";
+  return out;
+}
+
+std::string UpnpBuildGetPinholePacketsArgs(std::uint16_t unique_id) {
+  return UpnpBuildDeletePinholeArgs(unique_id);
+}
+
+std::string UpnpBuildCheckPinholeWorkingArgs(std::uint16_t unique_id) {
+  return UpnpBuildDeletePinholeArgs(unique_id);
+}
+
+Result<upnp_firewall_status> ParseUpnpFirewallStatus(std::string_view response_xml) {
+  // The IGDv2 spec names the out arguments with the `New` prefix
+  // (`NewFirewallEnabled` / `NewInboundPinholeAllowed`); a few stacks drop it for
+  // these two, so accept both spellings.
+  auto enabled = ExtractElement(response_xml, "NewFirewallEnabled");
+  if (!enabled.has_value()) {
+    enabled = ExtractElement(response_xml, "FirewallEnabled");
+  }
+  auto pinhole = ExtractElement(response_xml, "NewInboundPinholeAllowed");
+  if (!pinhole.has_value()) {
+    pinhole = ExtractElement(response_xml, "InboundPinholeAllowed");
+  }
+  if (!enabled.has_value() && !pinhole.has_value()) {
+    return Error(UV_EPROTO);
+  }
+  auto parse_bool = [](const std::string& text) -> std::optional<bool> {
+    const std::string lower = Lower(Trim(text));
+    if (lower == "1" || lower == "true" || lower == "yes") {
+      return true;
+    }
+    if (lower == "0" || lower == "false" || lower == "no") {
+      return false;
+    }
+    return std::nullopt;
+  };
+  upnp_firewall_status status;
+  if (enabled.has_value()) {
+    auto value = parse_bool(*enabled);
+    if (!value.has_value()) {
+      return Error(UV_EPROTO);
+    }
+    status.firewall_enabled = *value;
+  }
+  if (pinhole.has_value()) {
+    auto value = parse_bool(*pinhole);
+    if (!value.has_value()) {
+      return Error(UV_EPROTO);
+    }
+    status.inbound_pinhole_allowed = *value;
+  }
+  return status;
+}
+
+Result<std::uint16_t> ParseUpnpAddPinholeResponse(std::string_view response_xml) {
+  auto text = ExtractElement(response_xml, "NewUniqueID");
+  if (!text.has_value() || text->empty()) {
+    return Error(UV_EPROTO);
+  }
+  std::uint16_t id = 0;
+  if (!ParseUnsigned(*text, &id)) {
+    return Error(UV_EPROTO);
+  }
+  return id;
+}
+
+Result<std::uint32_t> ParseUpnpPinholePackets(std::string_view response_xml) {
+  auto text = ExtractElement(response_xml, "NewPinholePackets");
+  if (!text.has_value() || text->empty()) {
+    return Error(UV_EPROTO);
+  }
+  std::uint32_t packets = 0;
+  if (!ParseUnsigned(*text, &packets)) {
+    return Error(UV_EPROTO);
+  }
+  return packets;
+}
+
+Result<bool> ParseUpnpPinholeWorking(std::string_view response_xml) {
+  auto text = ExtractElement(response_xml, "NewIsWorking");
+  if (!text.has_value()) {
+    return Error(UV_EPROTO);
+  }
+  const std::string lower = Lower(Trim(*text));
+  if (lower == "1" || lower == "true") {
+    return true;
+  }
+  if (lower == "0" || lower == "false") {
+    return false;
+  }
+  return Error(UV_EPROTO);
 }
 
 upnp_soap_fault ParseUpnpSoapFault(std::string_view response_xml) {
@@ -939,6 +1117,68 @@ Task<Result<void>> UpnpIgd::AddPortMappingInternal(const upnp_port_mapping_reque
     co_return Error(body.error());
   }
   co_return Result<void>{};
+}
+
+Task<Result<upnp_firewall_status>> UpnpIgd::GetFirewallStatus(CancelToken token) {
+  auto body = co_await PostSoap("GetFirewallStatus", {}, token);
+  if (!body) {
+    co_return Error(body.error());
+  }
+  co_return ParseUpnpFirewallStatus(*body);
+}
+
+Task<Result<std::uint16_t>> UpnpIgd::AddPinhole(const upnp_pinhole_request& request,
+                                               CancelToken token) {
+  // A pinhole needs an internal client; a wildcard internal port is only legal on
+  // stacks that advertise it, so treat "no client" as a caller bug up front.
+  if (request.internal_client.empty()) {
+    co_return Error(UV_EINVAL);
+  }
+  if (request.internal_port == 0 && !request.remote_host.empty()) {
+    // remote host given but no port is legal (any port from that host); nothing to do.
+  }
+  auto body = co_await PostSoap("AddPinhole", UpnpBuildAddPinholeArgs(request), token);
+  if (!body) {
+    co_return Error(body.error());
+  }
+  co_return ParseUpnpAddPinholeResponse(*body);
+}
+
+Task<Result<void>> UpnpIgd::UpdatePinhole(std::uint16_t unique_id, std::uint32_t lease_seconds,
+                                         CancelToken token) {
+  auto body = co_await PostSoap("UpdatePinhole",
+                                UpnpBuildUpdatePinholeArgs(unique_id, lease_seconds), token);
+  if (!body) {
+    co_return Error(body.error());
+  }
+  co_return Result<void>{};
+}
+
+Task<Result<void>> UpnpIgd::DeletePinhole(std::uint16_t unique_id, CancelToken token) {
+  auto body = co_await PostSoap("DeletePinhole", UpnpBuildDeletePinholeArgs(unique_id), token);
+  if (!body) {
+    co_return Error(body.error());
+  }
+  co_return Result<void>{};
+}
+
+Task<Result<std::uint32_t>> UpnpIgd::GetPinholePackets(std::uint16_t unique_id,
+                                                     CancelToken token) {
+  auto body = co_await PostSoap("GetPinholePackets",
+                                UpnpBuildGetPinholePacketsArgs(unique_id), token);
+  if (!body) {
+    co_return Error(body.error());
+  }
+  co_return ParseUpnpPinholePackets(*body);
+}
+
+Task<Result<bool>> UpnpIgd::CheckPinholeWorking(std::uint16_t unique_id, CancelToken token) {
+  auto body = co_await PostSoap("CheckPinholeWorking",
+                                UpnpBuildCheckPinholeWorkingArgs(unique_id), token);
+  if (!body) {
+    co_return Error(body.error());
+  }
+  co_return ParseUpnpPinholeWorking(*body);
 }
 
 }  // namespace uvpp::nat

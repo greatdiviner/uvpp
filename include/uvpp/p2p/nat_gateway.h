@@ -39,6 +39,11 @@ struct gateway_device {
   bool supports_tcp = false;
   bool supports_ipv4 = true;
   bool supports_ipv6 = false;
+  /// IGDv2 IPv6 防火墙控制是否可用（`WANIPv6FirewallControl:1` 服务存在）。
+  bool supports_ipv6_pinhole = false;
+  /// 该服务的 SOAP namespace 与 controlURL（针孔请求直接用它，不再二次发现）。
+  std::string ipv6_firewall_service_type;
+  std::string ipv6_firewall_control_url;
   mapping_protocol protocol = mapping_protocol::kUnknown;
   bool usable = false;                  ///< a probe answered / a WAN service was parsed
   std::uint64_t discovered_at_ns = 0;   ///< clock::uptime_ns() at discovery
@@ -58,6 +63,18 @@ struct gateway_discovery_options {
   bool enable_nat_pmp = true;
   bool enable_pcp = true;
   bool enable_upnp = true;
+  /// IPv6 SSDP（`[ff02::c]:1900` 组播，M-SEARCH 带 `WANIPv6FirewallControl` ST）。
+  /// IPv4 与 IPv6 两路各自独立：一台路由器常常只有 IPv6 侧开放针孔。
+  bool enable_upnp_ipv6 = true;
+  Endpoint ssdp_target_ipv6 = Endpoint::FromString("[ff02::c]:1900");
+  /// 可选 IPv6 bind / 组播出口接口（接口名或本地地址）；空 = 交给内核。
+  Endpoint ssdp_bind_ipv6;
+  /// 组播出口接口名（如 `eth0`），空串 = 交给内核。
+  ///
+  /// 这里故意用定长 `char[]` 而不是 `std::string`：`gateway_discovery_options`
+  /// 是整个 `DiscoverGateways()` 协程的按值参数，保持 POD / 平凡可拷贝能让
+  /// 编译器对参数的拷贝/省略都是 memcpy，不和协程帧里的非平凡析构纠缠。
+  char ssdp_ipv6_interface[32] = {};
   /// When true, fetch LOCATION over HTTP and parse the description XML to fill
   /// model/service/control endpoint.  With it false the UPnP probe only proves
   /// SSDP reachability and yields an unusable entry.

@@ -318,6 +318,13 @@ const gateway_device* PortMapper::FindDevice(const std::vector<gateway_device>& 
         (!device.control_endpoint.valid() || device.control_url.empty())) {
       continue;
     }
+    // A firewall-only device (IGDv2 `WANIPv6FirewallControl`, no WAN connection
+    // service) cannot serve AddPortMapping.  Skipping it here keeps the IPv4 MAP
+    // path from probing a namespace that would only answer 401 InvalidAction.
+    if (protocol == mapping_protocol::kUpnpIgd && device.supports_ipv6_pinhole &&
+        device.ipv6_firewall_service_type == device.service_type) {
+      continue;
+    }
     return &device;
   }
   return nullptr;

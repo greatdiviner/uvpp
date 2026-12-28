@@ -1,6 +1,6 @@
 # PLAN-PORT-MAPPING：端口映射设备发现与多协议端口映射能力
 
-> 状态：**v5.26.0 已落地 PCP `THIRD_PARTY`（受控开关+白名单）、主 socket 的 PCP IPv6 pinhole（`LocalAddressToward`）、以及映射结果并入 `NatProfileCache` 连续失败计数（2026-12-28）；真实网关/移动端平台矩阵与 ASan 在本云主机 BLOCKED（见 §18/§20）**。排期 **v5.22.0–v5.26.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
+> 状态：**v5.35.0 已落地 IPv6 SSDP 发现（`[ff02::c]:1900` + `WANIPv6FirewallControl` ST）与 IGDv2 IPv6 防火墙针孔客户端（Add/Update/Delete/GetPinholePackets/CheckPinholeWorking，701–708 错误码细分），并把 `gateway_discovery_options` 收成平凡可拷贝结构以规避 GCC 11 协程按值非平凡参数的帧析构缺陷（2026-12-28）；真实网关/移动端平台矩阵与 ASan 在本云主机 BLOCKED（见 §18/§20/§22）**。排期 **v5.22.0–v5.35.0**，依赖 `PLAN-IP-NAT-DISCOVERY`（NAT 画像/缓存/候选策略）与 `PLAN-CLOCK`（`clock::uptime_ns()`）。
 > 输入需求：补充端口映射设备发现能力，补充缺失的各种端口映射能力，增强设备 P2P 打洞成功率。
 
 ---
@@ -204,6 +204,7 @@ struct mapping_lease {
 | **v5.24.0** | PCP IPv6 pinhole/ANNOUNCE/PEER（受控）、候选注入与端口保持策略、失效回调、指标/统计 | `nat_discovery` 策略单测 + 映射候选注入单测；对称 NAT 端口保持用例；租约丢失重测用例 |
 | **v5.26.0** | 能力收口：PCP `THIRD_PARTY`（默认 `EACCES`+白名单）、主 socket PCP IPv6 pinhole（`LocalAddressToward`，解掉 `UV_ENOTSUP`）、映射结果并入 `NatProfileCache` 连续失败计数（`on_connect_result`/`connect_result_sink`） | 线格式往返/坏包拒绝、策略门三态、失败计数与成功归零、IPv6 回环假网关 Map 全绿；全量测试与层检查通过；真实 IPv6 网关/`FILTER` 选项仍待平台验证 |
 | **v5.25.0** | P5 结构化诊断事件 + `port_mapping_probe` 示例；平台真机/netns 网关矩阵（OpenWrt/miniupnpd/UPnP IGDv2、PCP server、NAT-PMP）、IPv6 pinhole、Android/iOS 本地网络行为、性能/功耗 | 事件/示例单测与示例语法检查通过；全量测试、层检查通过；真实网关/移动端/ASan 在云主机 **BLOCKED**（见 §18，假网关证据见测试） |
+| **v5.35.0** | IPv6 SSDP 发现（`[ff02::c]:1900` + `WANIPv6FirewallControl` ST、同主机校验、`AF_INET6` LOCATION）与 IGDv2 IPv6 防火墙针孔客户端（Add/Update/Delete/GetPinholePackets/CheckPinholeWorking、701–708 错误码细分）；`gateway_discovery_options` 收成平凡可拷贝以规避 GCC 11 协程帧缺陷 | 假 SOAP/假 SSDP 全链路、错误码映射、prvalue 实参回归全绿；ON 1378 / OFF 1157 全量通过；真实 IPv6 网关与运营商 pinhole 行为待平台验证（§22） |
 
 依赖：v5.21.0 的 NAT 发现缓存/报告/候选策略（`NatProfileCache`、`EvaluateNatLinkStrategy`、`ApplyNatPolicyToCandidates`）与本计划直接衔接；`PLAN-HTTP-WS-TLS-AUDIT` 不受影响（UPnP SOAP 不新增 `p2p → web` 依赖）。
 
@@ -451,3 +452,45 @@ struct mapping_lease {
 - 定向：`port_mapping_v526` 5 tests, 0 failed（线格式往返、策略门、失败计数、成功回调、IPv6 假网关 Map）；`port_mapper` 回归 12 tests, 0 failed；`nat` 回归通过。
 - 全量：ON（`build-pg`）**1373 tests, 0 failed**；OFF（`build`）**1152 tests, 0 failed**；`check_layers.py`（0 new / 42 grandfathered）、`check_include_guards.py`（全部 `#pragma once`）通过。
 - 平台矩阵：与 §18 相同仍为 BLOCKED（无物理路由器/无 Android·iOS 真机/无 netns 权限）；本版新增的 IPv6 证据仅限回环假网关，不代替真机结论。
+
+## 21. 落地记录（v5.35.0，2026-12-28）
+
+### 21.1 IPv6 SSDP 发现
+
+- 常量与 M-SEARCH（`include/uvpp/p2p/nat_upnp.h`）：`kSsdpMulticastIpv6 = "ff02::c"`、`kUpnpIpv6FirewallSearchTarget = "urn:schemas-upnp-org:service:WANIPv6FirewallControl:1"`；`SsdpBuildMSearch(search_target, mx_seconds, host_header)` 新增第三参数，空串仍走 IPv4 默认 `HOST: 239.255.255.250:1900`（与 v5.22 线格式逐字节相同），IPv6 侧传 `[ff02::c]:1900`——IPv6 字面量不带方括号不是合法 `HOST`。
+- 服务识别：`IsWanIpv6FirewallServiceType()`（大小写不敏感匹配 `urn:schemas-upnp-org:service:wanipv6firewallcontrol:` 前缀，故 `:1`/`:2` 都认）、`SelectWanIpv6FirewallService(desc)`（跳过没有 `controlURL` 的服务；设备根本没有该服务时返回 `nullptr`，这是 IGDv1 与"IPv6 防火墙不可远程驱动"路由器的正常情况）。
+- 探测（`src/p2p/nat_gateway.cc`）：`ProbeUpnpIpv6()` 与 `ProbeUpnp()` 同形状——bind `AnyIpv6(0)` + `UV_UDP_IPV6ONLY`，组播加入尽力而为（失败不终止探测，单播测试目标照样可用），`M-SEARCH` 用防火墙 ST，收到的应答要求 `LOCATION` 与应答主机**同一主机**（`SameHostText()` 先各自 `Endpoint::ParseIpv6(...,0,&e)` 再比较，端口都是 0 所以 `operator==` 只比地址），且 `LOCATION` 必须解析成 `AF_INET6`；随后拉 description 填 `supports_ipv6_pinhole` / `ipv6_firewall_service_type` / `ipv6_firewall_control_url`。
+- 选项与设备字段：`gateway_discovery_options{enable_upnp_ipv6=true, ssdp_target_ipv6=[ff02::c]:1900, ssdp_bind_ipv6, ssdp_ipv6_interface[32]}`；`gateway_device{supports_ipv6_pinhole, ipv6_firewall_service_type, ipv6_firewall_control_url}`。IPv4 与 IPv6 两路**独立开关**：一台路由器常常只有 IPv6 侧开放针孔，关掉 IPv4 UPnP 不应连带关掉 IPv6 探测。
+- `PortMapper::FindDevice()` 保护：`kUpnpIgd` 且设备是"防火墙专属"（`supports_ipv6_pinhole && ipv6_firewall_service_type == service_type`，即没有 WAN 连接服务）时跳过——否则 IPv4 `AddPortMapping` 会打到防火墙命名空间，只换回 401 `InvalidAction`。
+
+### 21.2 IGDv2 IPv6 防火墙针孔
+
+语义与 IPv4 端口映射不同：针孔是**按来源地址+端口**放行入站，不是把端口转给内网某台机器，所以 `remote_host` 为空只表示"任意来源"，多数固件会以 708 `WildcardNotPermittedInSrcAddr` 拒绝。
+
+- 请求/状态：`upnp_pinhole_request{remote_host, remote_port(0=通配), internal_client(必填), internal_port(0=通配), protocol, lease_seconds}`、`upnp_firewall_status{firewall_enabled, inbound_pinhole_allowed}`。
+- 线格式：`UpnpBuildAddPinholeArgs`（六个参数按 IGDv2 §5.A.2.1 的**位置顺序**输出：RemoteHost / RemotePort / InternalClient / InternalPort / Protocol / LeaseTime，部分协议栈按位置而非名字匹配）、`UpnpBuildUpdatePinholeArgs`、`UpnpBuildDeletePinholeArgs`、`UpnpBuildGetPinholePacketsArgs`、`UpnpBuildCheckPinholeWorkingArgs`。
+- 应答解析：`ParseUpnpFirewallStatus`（`NewFirewallEnabled` / `NewInboundPinholeAllowed`，同时兼容省略 `New` 前缀的固件；两个字段都缺 → `UV_EPROTO`，不能当成"防火墙关着"）、`ParseUpnpAddPinholeResponse`（`NewUniqueID`）、`ParseUpnpPinholePackets`（`NewPinholePackets`）、`ParseUpnpPinholeWorking`（`NewIsWorking`）。
+- 客户端：`UpnpIgd` 增 `GetFirewallStatus` / `AddPinhole` / `UpdatePinhole` / `DeletePinhole` / `GetPinholePackets` / `CheckPinholeWorking`，全部走既有 `PostSoap`（同一套大小限制、拒 DOCTYPE/ENTITY、超时与取消）。`options.service_type` 必须是防火墙服务类型，否则网关回 401。`AddPinhole` 对空 `internal_client` 直接 `UV_EINVAL`，不发包。
+- 错误码映射（`MapUpnpError`）：701 `PinholeSpaceExhausted` → `UV_ENOSPC`（换设备或等回收）、702 `FirewallDisabled` → `UV_EACCES`（提示用户开防火墙）、703 `InboundPinholeNotAllowed` → `UV_EPERM`（策略禁止）、704 `NoSuchEntry` → `UV_ENOENT`（针孔已被网关清掉）、705/706/707/708 → `UV_EINVAL`。分开放是刻意的：上层能区分"换设备"、"让用户动手"、"这个针孔没了"三种处置。
+
+### 21.3 `gateway_discovery_options` 收成平凡可拷贝（真实缺陷，必须记）
+
+改动过程中发现一个**编译器层面的真实崩溃**，与本版功能无关、但被本版的结构体增长暴露：
+
+- 现象：`DiscoverGateways(loop, gateway_discovery_options{.timeout_ms = 0})`（用**临时对象**做实参）在同一进程内第二次调用前后 `free(): invalid pointer` → `SIGABRT`；把这个临时对象先落到具名变量再传，一切正常。
+- 定位：把帧内的 `fprintf` / ASan 都用上后确认——GCC 11.4（Ubuntu 22.04 默认 `g++`）在"协程按值参数是非平凡可拷贝类型 + 实参是 prvalue + 帧较大"时，会在 `.actor` 的收尾里对一个错位的指针做释放（ASan：`attempting free on address which was not malloc()-ed`，偏移落在协程帧内部）。改私有帧池、去自定义 `operator new/delete`、换 `-O0` 都不影响结论。
+- 处置：把 `gateway_discovery_options` 里唯一的 `std::string ssdp_ipv6_interface` 换成定长 `char ssdp_ipv6_interface[32]`。结构体因此变成平凡可拷贝（POD），参数拷贝/省略退化为 `memcpy`，不再和协程帧中的非平凡析构纠缠；接口名本来就是定长（`IFNAMSIZ`=16）。**约定**：会作为协程按值参数、且可能被 prvalue 实参调用的 options 结构一律保持平凡可拷贝，非平凡字段放堆上或改用定长缓冲。
+- 反向证据：`nat_gateway` 5 项（含原先用 prvalue 实参的 `discovery_validates_arguments_and_handles_no_probes`）在修复后全绿；`v527` 5 项亦全绿。
+
+### 21.4 本版边界（未做，写明留给后续）
+
+- `PortMapper` 仍未按 IPv6 请求自动走 pinhole 路径：当前 pinhole 只能由调用方直接用 `UpnpIgd` 驱动，`PortMapper` 只在 `FindDevice` 里跳过防火墙专属设备。把 `port_mapping_request` 扩成"v4 MAP / v6 pinhole"两态、并把 pinhole 的 `UniqueID` 纳入租约续期，是下一版的事。
+- `FILTER` 的 PCP 选项线格式仍未做（v5.26 起只有策略开关）。
+- IPv6 SSDP / 针孔只在回环假网关（`udp6` 上的假 SSDP + 假 SOAP）上验证；真实运营商 IPv6 网关（DHCPv6-PD 后的 pinhole 行为）与 OpenWrt/FRITZ!Box 差异仍待平台验证，见 §22。
+
+## 22. v5.35.0 实测记录（2026-12-28，Linux x86_64 云主机）
+
+- 新增/修改：`include/uvpp/p2p/nat_upnp.h`、`src/p2p/nat_upnp.cc`、`include/uvpp/p2p/nat_gateway.h`、`src/p2p/nat_gateway.cc`、`src/p2p/port_mapper.cc`、`tests/unit/p2p/test_port_mapping_v527.cc`、`CMakeLists.txt`、`include/uvpp/version.h`（5.35.0）、`CHANGELOG.md`、`docs/{PLAN-PORT-MAPPING,DESIGN,API-REFERENCE}.md`。
+- 定向：`port_mapping_v527` 5 tests, 0 failed（IPv6 M-SEARCH `HOST` 头与默认线格式不变；防火墙服务识别/选择；针孔参数线格式与漏 `New` 前缀解析；假 SOAP 网关上的 GetFirewallStatus→AddPinhole→Update→GetPinholePackets→CheckPinholeWorking→Delete 全链路 + 空 `internal_client` 拦在发包前；701/702/703/704/705/708 错误码映射与选项默认值）；`port_mapper` 回归 12 tests, 0 failed；`nat_gateway` 5 tests, 0 failed（含 §21.3 的 prvalue 回归）。
+- 全量：ON（`build-pg`）**1378 tests, 0 failed**；OFF（`build`）**1157 tests, 0 failed**；`check_layers.py`（0 new / 42 grandfathered）、`check_include_guards.py`（全部 `#pragma once`）通过。
+- 平台矩阵：与 §18/§20 相同仍为 BLOCKED（无物理路由器、无 Android·iOS 真机、无 netns 权限）。本版 IPv6 证据仅限回环假网关与假 SOAP 服务，不代替真机结论。

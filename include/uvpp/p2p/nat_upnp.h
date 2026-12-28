@@ -21,15 +21,19 @@
 namespace uvpp::nat {
 
 inline constexpr std::string_view kSsdpMulticastIpv4 = "239.255.255.250";
+inline constexpr std::string_view kSsdpMulticastIpv6 = "ff02::c";
 inline constexpr std::uint16_t kSsdpPort = 1900;
 inline constexpr std::string_view kUpnpIgdSearchTarget =
     "urn:schemas-upnp-org:device:InternetGatewayDevice:1";
+/// 同一台设备在 IPv6 上以这个 service 类型宣告 IGDv2 防火墙穿透能力（§5.A.2）。
+inline constexpr std::string_view kUpnpIpv6FirewallSearchTarget =
+    "urn:schemas-upnp-org:service:WANIPv6FirewallControl:1";
 
-/// Build an SSDP M-SEARCH datagram.  The HOST header is always the standard
-/// IPv4 multicast address/port; a caller probing a unicast test endpoint still
-/// sends the same M-SEARCH payload.
+/// Build an SSDP M-SEARCH datagram.  `host_header` is what goes into HOST: the
+/// IPv4 group by default, or `[ff02::c]:1900` for the IPv6 probe (the header
+/// must carry the brackets - an IPv6 literal without them is not a valid host).
 UVPP_API std::string SsdpBuildMSearch(std::string_view search_target = kUpnpIgdSearchTarget,
-                                      int mx_seconds = 1);
+                                      int mx_seconds = 1, std::string_view host_header = {});
 
 struct ssdp_response {
   int status_code = 0;
@@ -85,6 +89,15 @@ UVPP_API const upnp_service* SelectWanConnectionService(const upnp_description& 
 UVPP_API Result<Url> ResolveUpnpControlUrl(std::string_view location,
                                            std::string_view control_url);
 
+/// True for `urn:schemas-upnp-org:service:WANIPv6FirewallControl:*` (IGDv2 §5.A.2).
+UVPP_API bool IsWanIpv6FirewallServiceType(std::string_view service_type) noexcept;
+
+/// Pick the IPv6 firewall control service.  Returns nullptr when the device has
+/// no `WANIPv6FirewallControl` service at all - which is the normal case for
+/// IGDv1 and for routers whose IPv6 firewall cannot be driven remotely.
+UVPP_API const upnp_service* SelectWanIpv6FirewallService(
+    const upnp_description& desc) noexcept;
+
 // --- SOAP 编解码与 IGD 客户端（PLAN-PORT-MAPPING v5.23.0） --------------------
 
 /// UPnP IGD / UPnP Device Architecture 常见错误码。数值就是 SOAP fault 中的
@@ -102,6 +115,15 @@ enum class upnp_error_code : std::uint16_t {
   kConflictWithOtherMechanisms = 729,
   kWildCardNotPermittedInSrcIp = 732,
   kConflictInMappingEntryOther = 733,
+  // IGDv2 §5.A.2 防火墙控制（WANIPv6FirewallControl）
+  kPinholeSpaceExhausted = 701,
+  kFirewallDisabled = 702,
+  kInboundPinholeNotAllowed = 703,
+  kNoSuchEntry = 704,
+  kProtocolNotSupported = 705,
+  kInternalPortWildcardingNotAllowed = 706,
+  kProtocolWildcardingNotAllowed = 707,
+  kWildcardNotPermittedInSrcAddr = 708,
 };
 
 /// "InvalidAction"/"ConflictInMappingEntry"... 的稳定名称（未知码返回 "Unknown"）。
@@ -166,6 +188,43 @@ UVPP_API Result<Endpoint> ParseUpnpExternalIpResponse(std::string_view response_
 /// 解析 GetSpecificPortMappingEntry / GetGenericPortMappingEntry 应答。
 UVPP_API Result<upnp_mapping_entry> ParseUpnpMappingEntryResponse(std::string_view response_xml);
 
+// --- IGDv2 IPv6 防火墙控制（WANIPv6FirewallControl，v5.27.0） ---------------
+
+/// 一次 AddPinhole 请求：在路由器的 IPv6 防火墙上开一个入站针孔。
+/// 注意语义与 IPv4 端口映射不同——针孔是**按来源地址+端口**放行，不是把端口
+/// 转给内网某台机器，所以 `remote_host` 为空只表示"任意来源"（多数固件要求
+/// 显式给出，否则 708 `WildcardNotPermittedInSrcAddr`）。
+struct upnp_pinhole_request {
+  std::string remote_host;          ///< 远端 IPv6 地址（空 = 通配，常被拒）
+  std::uint16_t remote_port = 0;    ///< 0 = 通配（要求 707 允许）
+  std::string internal_client;      ///< 内网 IPv6 地址（必填）
+  std::uint16_t internal_port = 0;  ///< 0 = 通配（要求 706 允许）
+  Protocol protocol = Protocol::kUdp;
+  /// 0 = permanent（IGDv2 允许永久针孔）；非 0 到点自动失效。
+  std::uint32_t lease_seconds = 3600;
+};
+
+struct upnp_firewall_status {
+  bool firewall_enabled = false;        ///< FirewallEnabled
+  bool inbound_pinhole_allowed = false; ///< InboundPinholeAllowed
+};
+
+UVPP_API std::string UpnpBuildAddPinholeArgs(const upnp_pinhole_request& request);
+UVPP_API std::string UpnpBuildUpdatePinholeArgs(std::uint16_t unique_id,
+                                               std::uint32_t lease_seconds);
+UVPP_API std::string UpnpBuildDeletePinholeArgs(std::uint16_t unique_id);
+UVPP_API std::string UpnpBuildGetPinholePacketsArgs(std::uint16_t unique_id);
+UVPP_API std::string UpnpBuildCheckPinholeWorkingArgs(std::uint16_t unique_id);
+
+/// 解析 GetFirewallStatus 应答。
+UVPP_API Result<upnp_firewall_status> ParseUpnpFirewallStatus(std::string_view response_xml);
+/// 解析 AddPinhole 应答的 `<NewUniqueID>`。
+UVPP_API Result<std::uint16_t> ParseUpnpAddPinholeResponse(std::string_view response_xml);
+/// 解析 GetPinholePackets 应答的 `<NewPinholePackets>`。
+UVPP_API Result<std::uint32_t> ParseUpnpPinholePackets(std::string_view response_xml);
+/// 解析 CheckPinholeWorking 应答的 `<NewIsWorking>`。
+UVPP_API Result<bool> ParseUpnpPinholeWorking(std::string_view response_xml);
+
 struct upnp_igd_options {
   Endpoint control_endpoint;  ///< HTTP control host:port（来自发现结果）
   /// control URL 路径（来自 gateway_device::control_url），相对 control_endpoint 解析。
@@ -199,6 +258,20 @@ class UVPP_API UpnpIgd final : public std::enable_shared_from_this<UpnpIgd> {
       CancelToken token = {});
   Task<Result<upnp_mapping_entry>> GetGenericPortMappingEntry(std::uint32_t index,
                                                               CancelToken token = {});
+
+  /// IGDv2 IPv6 防火墙控制。`options.service_type` 必须是
+  /// `urn:schemas-upnp-org:service:WANIPv6FirewallControl:1`（见
+  /// `SelectWanIpv6FirewallService`），否则网关回 401 InvalidAction。
+  Task<Result<upnp_firewall_status>> GetFirewallStatus(CancelToken token = {});
+  /// 成功返回网关分配的 UniqueID（用于 Update/Delete/查询计数）。
+  Task<Result<std::uint16_t>> AddPinhole(const upnp_pinhole_request& request,
+                                         CancelToken token = {});
+  Task<Result<void>> UpdatePinhole(std::uint16_t unique_id, std::uint32_t lease_seconds,
+                                   CancelToken token = {});
+  Task<Result<void>> DeletePinhole(std::uint16_t unique_id, CancelToken token = {});
+  Task<Result<std::uint32_t>> GetPinholePackets(std::uint16_t unique_id,
+                                                CancelToken token = {});
+  Task<Result<bool>> CheckPinholeWorking(std::uint16_t unique_id, CancelToken token = {});
 
  private:
   UpnpIgd(Loop* loop, upnp_igd_options options, Url url);

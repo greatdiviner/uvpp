@@ -56,6 +56,35 @@ std::string HostFromEndpoint(const Endpoint& endpoint) {
   return colon == std::string::npos ? text : text.substr(0, colon);
 }
 
+/// Compare two textual hosts across IPv4/IPv6 spellings: `::1` and
+/// `0:0:0:0:0:0:0:1` are the same address, and LOCATION may carry either form.
+bool SameHostText(std::string_view a, std::string_view b) {
+  const std::string left = Lower(a);
+  const std::string right = Lower(b);
+  if (left == right) {
+    return true;
+  }
+  const std::string left_bare =
+      left.size() > 2 && left.front() == '[' ? left.substr(1, left.size() - 2) : left;
+  const std::string right_bare =
+      right.size() > 2 && right.front() == '[' ? right.substr(1, right.size() - 2) : right;
+  if (left_bare == right_bare) {
+    return true;
+  }
+  if (left_bare.find(':') == std::string::npos || right_bare.find(':') == std::string::npos) {
+    return false;
+  }
+  Endpoint l;
+  Endpoint r;
+  if (Endpoint::ParseIpv6(left_bare.c_str(), 0, &l) != 0) {
+    return false;
+  }
+  if (Endpoint::ParseIpv6(right_bare.c_str(), 0, &r) != 0) {
+    return false;
+  }
+  return l == r;  // both ports are 0, so this compares the address only
+}
+
 Endpoint EndpointFromUrl(const Url& url) {
   const std::string authority = url.host + ":" + std::to_string(url.EffectivePort());
   return Endpoint::FromString(authority.c_str(), 0);
@@ -324,6 +353,148 @@ Task<std::vector<gateway_device>> ProbeUpnp(Loop* loop, const gateway_discovery_
 }
 
 
+// IPv6 SSDP (§5.A.2 / IGDv2): the same M-SEARCH over `[ff02::c]:1900`, with the
+// `WANIPv6FirewallControl` service type. Kept as a separate probe rather than
+// folded into ProbeUpnp because a device answering on one family very often does
+// not answer on the other, and a single socket can only be bound to one of them.
+Task<std::vector<gateway_device>> ProbeUpnpIpv6(Loop* loop,
+                                                const gateway_discovery_options& options,
+                                                CancelToken token) {
+  std::vector<gateway_device> out;
+  if (!options.ssdp_target_ipv6.valid()) {
+    co_return out;
+  }
+  Deadline deadline(loop, std::chrono::milliseconds(kProbeBudgetMs), token);
+  int rc = 0;
+  auto socket = Udp::Create(loop, &rc);
+  if (!socket) {
+    co_return out;
+  }
+  const Endpoint bind_addr = options.ssdp_bind_ipv6.valid() ? options.ssdp_bind_ipv6
+                                                            : Endpoint::AnyIpv6(0);
+  rc = socket->Bind(bind_addr, UV_UDP_IPV6ONLY);
+  if (rc < 0) {
+    co_return out;
+  }
+  // Multicast membership is best-effort: a unicast test target (or a host with no
+  // multicast-capable interface) still works, and failing here must not kill the
+  // whole probe.
+  const std::string iface(options.ssdp_ipv6_interface);
+  (void)socket->JoinMulticastGroup(options.ssdp_target_ipv6, iface);
+  if (!iface.empty()) {
+    (void)socket->SetMulticastInterface(iface);
+  }
+  auto inbox = std::make_shared<Channel<Datagram>>(16);
+  std::weak_ptr<Channel<Datagram>> weak_inbox = inbox;
+  rc = socket->RecvStart([weak_inbox](int status, const Endpoint& from, std::string_view data) {
+    if (status < 0) {
+      return;
+    }
+    if (auto channel = weak_inbox.lock()) {
+      (void)channel->TrySend(Datagram{from, std::string(data)});
+    }
+  });
+  if (rc < 0) {
+    co_return out;
+  }
+  const std::string target_text = options.ssdp_target_ipv6.ToString();
+  std::string host_header = target_text;
+  if (host_header.empty() || host_header[0] != '[') {
+    host_header = "[" + host_header + "]";
+  }
+  const std::string search =
+      SsdpBuildMSearch(kUpnpIpv6FirewallSearchTarget, 1, host_header);
+  if (socket->TrySend(options.ssdp_target_ipv6, search) < 0) {
+    co_return out;
+  }
+  for (;;) {
+    auto datagram = co_await inbox->Recv(deadline.Token());
+    if (!datagram) {
+      co_return out;
+    }
+    auto parsed = ParseSsdpResponse((*datagram).payload);
+    if (!parsed || !(*parsed).valid) {
+      continue;
+    }
+    auto location = Url::Parse((*parsed).location);
+    if (!location || (*location).scheme != "http") {
+      continue;
+    }
+    if (!SameHostText(HostFromEndpoint((*datagram).from), (*location).host)) {
+      continue;  // LOCATION must be on the host that answered
+    }
+    const Endpoint http_endpoint = EndpointFromUrl(*location);
+    if (!http_endpoint.valid() || http_endpoint.family() != AF_INET6) {
+      continue;
+    }
+    gateway_device device;
+    device.priority = 100;
+    device.gateway = http_endpoint;
+    device.control_endpoint = http_endpoint;
+    device.service_type = (*parsed).st;
+    device.model_name = "UPnP IGD (IPv6)";
+    device.supports_udp = true;
+    device.supports_tcp = true;
+    device.supports_ipv4 = false;
+    device.supports_ipv6 = true;
+    device.protocol = mapping_protocol::kUpnpIgd;
+    device.discovered_at_ns = clock::uptime_ns().value_or(0);
+    if (!options.fetch_upnp_description) {
+      out.push_back(std::move(device));
+      co_return out;
+    }
+    auto reply = co_await detail::HttpRequest(loop, *location, "GET", {}, {}, kMaxDescriptionBytes,
+                                              deadline.Token());
+    if (!reply || (*reply).status_code != 200) {
+      continue;
+    }
+    auto description = ParseUpnpDescription((*reply).body);
+    if (!description) {
+      continue;
+    }
+    const upnp_service* firewall = SelectWanIpv6FirewallService(*description);
+    const upnp_service* wan = SelectWanConnectionService(*description);
+    if (firewall == nullptr && wan == nullptr) {
+      continue;  // an IGD that exposes neither cannot be driven from here
+    }
+    const std::string model = !(*description).model_name.empty() ? (*description).model_name
+                                                                 : (*description).friendly_name;
+    if (!model.empty()) {
+      device.model_name = model;
+    }
+    if (wan != nullptr) {
+      auto control = ResolveUpnpControlUrl((*parsed).location, wan->control_url);
+      if (control) {
+        const Endpoint endpoint = EndpointFromUrl(*control);
+        if (endpoint.valid()) {
+          device.service_type = wan->service_type;
+          device.control_endpoint = endpoint;
+          device.control_url = (*control).Target();
+        }
+      }
+    }
+    if (firewall != nullptr) {
+      // A pinhole control URL is recorded even when an IPv4 MAP service exists:
+      // the two live under different service types on the same device.
+      auto control = ResolveUpnpControlUrl((*parsed).location, firewall->control_url);
+      if (control) {
+        device.supports_ipv6_pinhole = true;
+        device.ipv6_firewall_service_type = firewall->service_type;
+        device.ipv6_firewall_control_url = (*control).Target();
+        if (wan == nullptr) {
+          device.service_type = firewall->service_type;
+          device.control_endpoint = EndpointFromUrl(*control);
+          device.control_url = (*control).Target();
+        }
+      }
+    }
+    device.usable = true;
+    out.push_back(std::move(device));
+    co_return out;
+  }
+}
+
+
 Task<void> RunNatPmpProbe(Loop* loop, Endpoint gateway, CancelToken token,
                           gateway_device* out) {
   *out = co_await ProbeNatPmp(loop, gateway, token);
@@ -336,6 +507,11 @@ Task<void> RunPcpProbe(Loop* loop, Endpoint gateway, CancelToken token, gateway_
 Task<void> RunUpnpProbe(Loop* loop, gateway_discovery_options options, CancelToken token,
                         std::vector<gateway_device>* out) {
   *out = co_await ProbeUpnp(loop, options, token);
+}
+
+Task<void> RunUpnpIpv6Probe(Loop* loop, gateway_discovery_options options, CancelToken token,
+                            std::vector<gateway_device>* out) {
+  *out = co_await ProbeUpnpIpv6(loop, options, token);
 }
 
 }  // namespace
@@ -363,7 +539,8 @@ Task<Result<std::vector<gateway_device>>> DiscoverGateways(Loop* loop,
   if (options.timeout_ms <= 0) {
     co_return Error(UV_EINVAL);
   }
-  if (!options.enable_nat_pmp && !options.enable_pcp && !options.enable_upnp) {
+  if (!options.enable_nat_pmp && !options.enable_pcp && !options.enable_upnp &&
+      !options.enable_upnp_ipv6) {
     co_return std::vector<gateway_device>{};
   }
   Deadline total(loop, std::chrono::milliseconds(options.timeout_ms), token);
@@ -380,6 +557,7 @@ Task<Result<std::vector<gateway_device>>> DiscoverGateways(Loop* loop,
   std::vector<gateway_device> pmp_devices;
   std::vector<gateway_device> pcp_devices;
   std::vector<gateway_device> upnp_devices;
+  std::vector<gateway_device> upnp_ipv6_devices;
   pmp_devices.reserve(gateway_candidates.size());
   pcp_devices.reserve(gateway_candidates.size());
   if (options.enable_nat_pmp) {
@@ -399,6 +577,9 @@ Task<Result<std::vector<gateway_device>>> DiscoverGateways(Loop* loop,
   if (options.enable_upnp) {
     group.Spawn(RunUpnpProbe(loop, options, total.Token(), &upnp_devices));
   }
+  if (options.enable_upnp_ipv6) {
+    group.Spawn(RunUpnpIpv6Probe(loop, options, total.Token(), &upnp_ipv6_devices));
+  }
   (void)co_await group;
 
   std::vector<gateway_device> results;
@@ -413,6 +594,11 @@ Task<Result<std::vector<gateway_device>>> DiscoverGateways(Loop* loop,
     }
   }
   for (const auto& device : upnp_devices) {
+    if (device.usable) {
+      results.push_back(device);
+    }
+  }
+  for (const auto& device : upnp_ipv6_devices) {
     if (device.usable) {
       results.push_back(device);
     }
