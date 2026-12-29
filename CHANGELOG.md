@@ -34,6 +34,40 @@
 - **`MmapSink` 过滤**：`MmapSink::Options` 新增 `level` 与 `tag_prefixes`，与 File/Console 一致。
 - 文档：`docs/API-REFERENCE.md` 日志章节新增「按进程 × 模块路由」小节与示例。
 
+## 5.83.0 — 2026-12-30
+
+### 新增
+
+- **资源索引值切 Protobuf（P3a，`docs/PLAN-PROTOBUF.md` §5/§6）**：`pcdn::resource` 的 Redis 索引值
+  在旧 TLV 记录尾部追加一份 `uvpp.v1` protobuf 副本（`tag 0x00FF | len u32_be | BlockEntry/FileMeta`），
+  读侧有副本就按 protobuf 解、没有就回落旧 TLV。
+  - schema：`proto/uvpp/v1/index.proto`（`enum BlockStatus` 0–5、`enum FileStatus` 0–5、
+    `enum ReplicaState` 0–6、`Digest`/`U8Value`/`U32Value`/`U64Value` 三档 presence 包装、
+    `ReplicaInfo` 13 字段、`BlockEntry` 15 字段、`FileMeta` 12 字段），`optimize_for = LITE_RUNTIME`；
+    字段号与枚举值进 `proto/lock/index.lock`，受 `check_proto_frozen.py` 守护（现 5 份锁）。
+  - `include/uvpp/pcdn/resource/wire_proto.h` + `src/pcdn/resource/wire_proto.cc`：
+    `EncodeBlockEntryProto`/`DecodeBlockEntryProto`、`EncodeFileMetaProto`/`DecodeFileMetaProto`、
+    `AppendProtoCopy`（在旧值尾部追加副本字段）、`FindProtoCopy`（扫 TLV 帧定位副本，
+    无副本 `UV_ENOENT`、值被破坏 `UV_EPROTO`）；`kProtoCopyTag = 0x00FF`、`kIndexValueMaxBytes = 4 MiB`。
+    写侧自洽检查与旧编码同口径（`replica_count == replicas.size()`、`index_version == kIndexFormatVersion`、
+    块号不越 `BlockLayout::Count()`、文件 meta 的 `block_size`/`piece_size` 必须是常量）。
+  - `src/pcdn/resource/redis_index.cc` 的 4 个读写点统一走 `BuildBlockValue`/`BuildFileMetaValue`/
+    `DecodeBlockValue`/`DecodeFileMetaValue`：写侧追加副本、读侧优先副本。
+    `UVPP_WIRE_PROTOBUF=OFF` 时三个 helper 退化为原编码，字节与 v5.80.0 完全一致。
+  - `uvpp/pcdn.h` 条件纳入新头；`scripts/ci/check_layers.py` 的 `pcdn` 依赖新增 `proto`
+    （生成头 `<uvpp/v1/index.pb.h>` 只允许声明了 proto 依赖的模块引用）。
+  - 测试 `tests/unit/pcdn/test_index_wire_proto.cc`（6 项）：全字段往返 / 副本 optional 为空不得填 0 /
+    混合值里旧字段原样保留且旧解码器仍能解（滚动升级兼容证明）/ 无副本报 `UV_ENOENT` /
+    写侧 5 条自洽拒绝 / 坏字节与被截断的副本。
+
+### 为什么是"追加一个 TLV 字段"而不是换编码或另起键
+
+索引值是二进制 TLV（`tag u16_be | len u32_be | value`），没有 config 那种"首字节必为数字"的空位，
+不能靠前缀分流。改成一个键存两份也保证不了原子性。把 protobuf 副本当成一个**额外的未知 tag** 追加，
+旧读侧按 §3.2 规则 1「未知 Tag 跳过」自然读到完整旧记录，新读侧先扫 `0x00FF` 再决定解哪套——
+一次写、一个键、一条 TTL，代价只是过渡期每条值多存约一倍。索引在 Redis-only 部署里是权威存储，
+让老副本读不到等于丢数据，这个代价值得。P6 删旧字段后只剩 `0x00FF`。
+
 ## 5.80.0 — 2026-12-29
 
 ### 新增

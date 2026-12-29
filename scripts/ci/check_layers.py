@@ -22,7 +22,8 @@ DEPENDENCIES = {
     "rpc": {"core", "transport"},
     "p2p": {"core", "platform", "transport", "resilience"},
     "signaling": {"core", "platform", "transport", "p2p", "web", "store"},
-    "pcdn": {"core", "platform", "transport", "p2p", "signaling", "store"},
+    # pcdn 的资源索引值编码桥用生成码（PLAN-PROTOBUF P3a）。
+    "pcdn": {"core", "platform", "transport", "p2p", "signaling", "store", "proto"},
     # registry/config 的 wire_proto 桥用生成码编解码自己的值（PLAN-PROTOBUF P2）。
     "registry": {"core", "platform", "transport", "store", "proto"},
     "config": {"core", "store", "proto"},

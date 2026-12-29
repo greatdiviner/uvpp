@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 #include <uvpp/pcdn/resource/redis_index.h>
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#include <uvpp/pcdn/resource/wire_proto.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -1130,11 +1133,62 @@ Task<Result<void>> RedisIndex::PutBlock(const BlockEntry& entry) {
   co_return co_await PutBlocks(std::span<const BlockEntry>(&entry, 1));
 }
 
+namespace {
+
+/// 写侧统一出口（P3a）：先拿旧 TLV 字节（对外契约不变），再追加一份 protobuf 副本。
+///
+/// 追加而不是替换，是因为滚动升级期间老副本读的是旧字段（未知 tag 跳过），
+/// 只写 protobuf 会让它把整条索引当成缺失。P6 删旧字段后这里只剩 protobuf。
+Result<std::vector<std::uint8_t>> BuildBlockValue(const BlockEntry& entry) {
+  auto legacy = EncodeBlockEntry(entry);
+  if (!legacy) return legacy;
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  auto proto = EncodeBlockEntryProto(entry);
+  if (!proto) return Error(proto.error());
+  return AppendProtoCopy(std::span<const std::uint8_t>(legacy.value()), proto.value());
+#else
+  return legacy;
+#endif
+}
+
+Result<std::vector<std::uint8_t>> BuildFileMetaValue(const FileMeta& meta) {
+  auto legacy = EncodeFileMeta(meta);
+  if (!legacy) return legacy;
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  auto proto = EncodeFileMetaProto(meta);
+  if (!proto) return Error(proto.error());
+  return AppendProtoCopy(std::span<const std::uint8_t>(legacy.value()), proto.value());
+#else
+  return legacy;
+#endif
+}
+
+/// 读侧统一入口：有 protobuf 副本就按它解，没有才回落旧 TLV（旧写新读）。
+Result<BlockEntry> DecodeBlockValue(std::span<const std::uint8_t> value) {
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  auto copy = FindProtoCopy(value);
+  if (copy) return DecodeBlockEntryProto(copy.value());
+  if (copy.error() != UV_ENOENT) return Error(copy.error());
+#endif
+  return DecodeBlockEntry(value);
+}
+
+Result<FileMeta> DecodeFileMetaValue(std::span<const std::uint8_t> value) {
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  auto copy = FindProtoCopy(value);
+  if (copy) return DecodeFileMetaProto(copy.value());
+  if (copy.error() != UV_ENOENT) return Error(copy.error());
+#endif
+  return DecodeFileMeta(value);
+}
+
+}  // namespace
+
 Task<Result<void>> RedisIndex::PutBlocks(std::span<const BlockEntry> entries) {
   std::vector<std::pair<std::uint16_t, std::string>> commands;
   commands.reserve(entries.size());
   for (const auto& entry : entries) {
-    auto value = EncodeBlockEntry(entry);
+    auto value = BuildBlockValue(entry);
     if (!value) {
       co_return Error(value.error());
     }
@@ -1166,7 +1220,7 @@ ReadOutcome DecodeBlockReply(const RedisReply& reply, const Digest& file_id_sha2
     return ReadOutcome::kCorrupt;
   }
   const auto* data = reinterpret_cast<const std::uint8_t*>(reply.text.data());
-  auto decoded = DecodeBlockEntry(std::span<const std::uint8_t>(data, reply.text.size()));
+  auto decoded = DecodeBlockValue(std::span<const std::uint8_t>(data, reply.text.size()));
   if (!decoded) {
     return ReadOutcome::kCorrupt;
   }
@@ -1259,7 +1313,7 @@ Task<Result<std::vector<std::optional<BlockEntry>>>> RedisIndex::GetBlocks(
 }
 
 Task<Result<void>> RedisIndex::PutFileMeta(const FileMeta& meta) {
-  auto value = EncodeFileMeta(meta);
+  auto value = BuildFileMetaValue(meta);
   if (!value) {
     co_return Error(value.error());
   }
@@ -1305,7 +1359,7 @@ Task<Result<std::optional<FileMeta>>> RedisIndex::GetFileMeta(const Digest& file
     co_return Result<std::optional<FileMeta>>(std::nullopt);
   }
   const auto* data = reinterpret_cast<const std::uint8_t*>(reply.text.data());
-  auto decoded = DecodeFileMeta(std::span<const std::uint8_t>(data, reply.text.size()));
+  auto decoded = DecodeFileMetaValue(std::span<const std::uint8_t>(data, reply.text.size()));
   if (!decoded) {
     ++stats_.corrupt;
     co_return Result<std::optional<FileMeta>>(std::nullopt);

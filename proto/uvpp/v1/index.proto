@@ -1,0 +1,119 @@
+// uvpp.v1 index projection: the Redis values the PCDN resource index stores
+// (docs/PLAN-PROTOBUF.md §5, batch P3a).
+//
+// Storage form (§4.3 / §4.4 of the resource-index protocol):
+//
+//   SET <index prefix>:block:<file_sha256>:<block_id>  <legacy TLV fields…> <00FF | len | this message>
+//
+// The protobuf copy rides as **one extra TLV field** (tag 0x00FF) appended after
+// the legacy fields, so an old reader (which skips unknown tags by §3.2 rule 1)
+// keeps seeing the same record, while a new reader takes the protobuf copy and
+// never has to reassemble the dozen per-field tags. P6 drops the legacy fields
+// and leaves only this field (dual write is transitional, see docs/DESIGN.md).
+//
+// Frozen contract: field numbers and enum values are append-only and are
+// checked by scripts/ci/check_proto_frozen.py against proto/lock/*.lock.
+
+syntax = "proto3";
+
+package uvpp.v1;
+
+import "uvpp/v1/common.proto";
+
+option optimize_for = LITE_RUNTIME;
+
+// pcdn::resource::BlockStatus (§4.3). Values match the C++ enum exactly.
+enum BlockStatus {
+  BLOCK_STATUS_PENDING_VERIFICATION = 0;
+  BLOCK_STATUS_DISPUTED = 1;
+  BLOCK_STATUS_CONFIRMED = 2;
+  BLOCK_STATUS_DEGRADED = 3;
+  BLOCK_STATUS_DISABLED = 4;
+  BLOCK_STATUS_DELETED = 5;
+}
+
+// pcdn::resource::FileStatus (§4.2). Values match the C++ enum exactly.
+enum FileStatus {
+  FILE_STATUS_PENDING = 0;
+  FILE_STATUS_DEPLOYING = 1;
+  FILE_STATUS_READY = 2;
+  FILE_STATUS_PARTIAL = 3;
+  FILE_STATUS_DISPUTED = 4;
+  FILE_STATUS_DISABLED = 5;
+}
+
+// pcdn::resource::ReplicaState (§4.4). Values match the C++ enum exactly.
+enum ReplicaState {
+  REPLICA_STATE_UNKNOWN = 0;
+  REPLICA_STATE_DEPLOYING = 1;
+  REPLICA_STATE_READY = 2;
+  REPLICA_STATE_CHECKING = 3;
+  REPLICA_STATE_BAD = 4;
+  REPLICA_STATE_DISABLED = 5;
+  REPLICA_STATE_DELETING = 6;
+}
+
+// proto3 （3.12）没有标量 presence 的 `optional`，而这些字段在 C++ 侧是
+// std::optional：0 是合法值（load = 0 表示没有连接），不能拿 0 当"没写"。
+// 所以用一层单字段包装：消息字段自身带 presence，语义无损。
+message U8Value {
+  uint32 value = 1;  // 取值 0..255，越界即坏数据
+}
+
+message U32Value {
+  uint32 value = 1;
+}
+
+message U64Value {
+  uint64 value = 1;
+}
+
+// 一个 block 的副本记录（§4.4）。字段号与旧 TLV tag 一一对应（0x0101 → 1）。
+message ReplicaInfo {
+  bytes node_id = 1;
+  bytes endpoint_ref = 2;
+  ReplicaState state = 3;
+  Digest reported_hash = 4;    // 有 presence，缺省即"没报过"
+  U64Value last_report_at = 5; // Unix 秒
+  U32Value load = 6;
+  U32Value weight = 7;
+  U32Value priority = 8;
+  U64Value capability_flags = 9;
+  U8Value verified = 10;       // 0/1
+  U8Value endpoint_type = 11;
+  bytes zone_ref = 12;
+}
+
+// block value（§4.3）。v1 不存 block_offset/block_length：由 total_size 与固定
+// 常量算出来，存冗余字段只会制造两份不一致的真相。
+message BlockEntry {
+  uint32 index_version = 1;    // 0x0001，必须等于 kIndexFormatVersion
+  Digest file_id_sha256 = 2;
+  uint32 block_id = 3;
+  uint64 total_size = 4;
+  Digest block_sha256 = 5;
+  BlockStatus status = 6;
+  U64Value created_at = 7;
+  U64Value updated_at = 8;
+  uint32 replica_count = 9;    // 必须等于 replicas.size()
+  repeated ReplicaInfo replicas = 10;
+  bytes manifest_ref = 11;
+  Digest content_root_hash = 12;
+  bytes schedule_hint = 13;
+  U64Value confirmed_at = 14;
+}
+
+// file meta value（§4.2）。
+message FileMeta {
+  uint32 index_version = 1;
+  Digest file_id_sha256 = 2;
+  uint64 total_size = 3;
+  uint64 block_size = 4;              // 必须是固定常量 kBlockSize
+  uint64 piece_size = 5;              // 必须是固定常量 kPieceSize
+  uint64 block_count = 6;
+  FileStatus status = 7;
+  U64Value created_at = 8;
+  U64Value updated_at = 9;
+  Digest content_root_hash = 10;
+  bytes catalog_ref = 11;             // PG 侧主键引用，不含 URL
+}

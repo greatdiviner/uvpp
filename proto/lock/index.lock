@@ -1,0 +1,69 @@
+package uvpp.v1
+enum BlockStatus
+  BLOCK_STATUS_PENDING_VERIFICATION 0
+  BLOCK_STATUS_DISPUTED 1
+  BLOCK_STATUS_CONFIRMED 2
+  BLOCK_STATUS_DEGRADED 3
+  BLOCK_STATUS_DISABLED 4
+  BLOCK_STATUS_DELETED 5
+enum FileStatus
+  FILE_STATUS_PENDING 0
+  FILE_STATUS_DEPLOYING 1
+  FILE_STATUS_READY 2
+  FILE_STATUS_PARTIAL 3
+  FILE_STATUS_DISPUTED 4
+  FILE_STATUS_DISABLED 5
+enum ReplicaState
+  REPLICA_STATE_UNKNOWN 0
+  REPLICA_STATE_DEPLOYING 1
+  REPLICA_STATE_READY 2
+  REPLICA_STATE_CHECKING 3
+  REPLICA_STATE_BAD 4
+  REPLICA_STATE_DISABLED 5
+  REPLICA_STATE_DELETING 6
+message BlockEntry
+  index_version uint32 1
+  file_id_sha256 Digest 2
+  block_id uint32 3
+  total_size uint64 4
+  block_sha256 Digest 5
+  status BlockStatus 6
+  created_at U64Value 7
+  updated_at U64Value 8
+  replica_count uint32 9
+  replicas repeatedReplicaInfo 10
+  manifest_ref bytes 11
+  content_root_hash Digest 12
+  schedule_hint bytes 13
+  confirmed_at U64Value 14
+message FileMeta
+  index_version uint32 1
+  file_id_sha256 Digest 2
+  total_size uint64 3
+  block_size uint64 4
+  piece_size uint64 5
+  block_count uint64 6
+  status FileStatus 7
+  created_at U64Value 8
+  updated_at U64Value 9
+  content_root_hash Digest 10
+  catalog_ref bytes 11
+message ReplicaInfo
+  node_id bytes 1
+  endpoint_ref bytes 2
+  state ReplicaState 3
+  reported_hash Digest 4
+  last_report_at U64Value 5
+  load U32Value 6
+  weight U32Value 7
+  priority U32Value 8
+  capability_flags U64Value 9
+  verified U8Value 10
+  endpoint_type U8Value 11
+  zone_ref bytes 12
+message U32Value
+  value uint32 1
+message U64Value
+  value uint64 1
+message U8Value
+  value uint32 1

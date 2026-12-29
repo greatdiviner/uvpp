@@ -2125,7 +2125,8 @@ if(UVPP_BUILD_TESTS)
     if(UVPP_WIRE_PROTOBUF)
       # 值编码桥（P2）的用例只在用了新编码时才编入：它们断言的是"新编码怎么回事"。
       target_sources(uvpp_tests PRIVATE tests/unit/registry/test_registry_wire_proto.cc
-                                       tests/unit/config/test_config_wire_proto.cc)
+                                       tests/unit/config/test_config_wire_proto.cc
+                                       tests/unit/pcdn/test_index_wire_proto.cc)
     endif()
   endif()
   target_link_libraries(uvpp_tests PRIVATE uvpp)

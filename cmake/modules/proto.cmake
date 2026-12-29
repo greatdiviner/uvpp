@@ -28,7 +28,8 @@ if(UVPP_PROTOBUF)
     uvpp/v1/common.proto
     uvpp/v1/envelope.proto
     uvpp/v1/registry.proto
-    uvpp/v1/config.proto)
+    uvpp/v1/config.proto
+    uvpp/v1/index.proto)
 
   # Every schema path (also used as DEPENDS so any schema edit regenerates all
   # outputs; the set is tiny and protoc takes milliseconds).
@@ -72,4 +73,5 @@ endif()
 # 翻译单元整体被 `#if UVPP_HAS_WIRE_PROTOBUF` 压成空，因此源码清单可以常备。
 set(UVPP_PROTO_WIRE_SOURCES
   src/registry/wire_proto.cc
-  src/config/wire_proto.cc)
+  src/config/wire_proto.cc
+  src/pcdn/resource/wire_proto.cc)

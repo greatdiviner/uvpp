@@ -5977,3 +5977,29 @@ config 是 `"<rev> <cur> <schema>\n<doc>"`）。这套文本在三处吃亏：�
 "声明了 `proto` 依赖的模块 + `proto`"，仍要求对应 `.proto` 存在。`registry`/`config` 因此显式
 声明了 `proto` 依赖（它们只碰值编码，不碰信封）。
 
+### v5.83.0：资源索引值切 protobuf（PLAN-PROTOBUF §5 P3a）
+
+**问题**：`pcdn::resource` 的 Redis 索引值是定长 TLV（`tag u16_be | len u32_be | value`），
+`BlockEntry` 要写 15 个字段、副本列表每个 13 个。滚动升级期间新旧副本必须能互读。
+
+**做法：protobuf 副本骑在一个额外 TLV 字段上**
+
+    <旧 TLV 字段…> <tag 0x00FF | len u32_be | v1::BlockEntry 字节>
+
+写侧 `BuildBlockValue`/`BuildFileMetaValue` 先拿旧编码（`EncodeBlockEntry`/`EncodeFileMeta`，
+公开契约不变），再追加副本；读侧 `DecodeBlockValue`/`DecodeFileMetaValue` 先 `FindProtoCopy`
+扫 `0x00FF`，命中解 protobuf，未命中（`UV_ENOENT`）回落旧解码器。
+
+**为什么不是前缀分流或另起键**：索引值首字节恒是 tag 高字节 `0x00`，没有 config 那种"数字开头"
+的空位做前缀；另起一个键存 protobuf 则做不到"一次写一个键一条 TTL"，也保不住原子性。
+而"未知 tag 跳过"是旧解码器**已有**的规则（§3.2 规则 1），追加一个 tag 就天然对老副本透明。
+
+**代价与退场**：过渡期每条值多存约一倍（Redis-only 部署里索引是权威存储，老副本读不到等于丢数据，
+值得）。P6 删掉旧字段后，值里只剩 `0x00FF` 一份。
+
+**失败语义**：`FindProtoCopy` 无副本 → `UV_ENOENT`（正常路径）；TLV 帧截断/长度越界 → `UV_EPROTO`
+（值已损坏，不能静默当成旧值解出半条记录）。副本解不动 → `UV_EINVAL`/`UV_ENOTSUP`，
+与旧解码器一致由上层计 `corrupt` 并当 miss。
+
+**presence**：`verified`/`load`/`priority`/`capability_flags` 等 `std::optional` 字段用
+`U8Value`/`U32Value`/`U64Value` 包装（protoc 3.12 不支持 proto3 `optional`），保证"没设"与"设成 0"可分。

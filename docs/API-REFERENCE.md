@@ -2411,6 +2411,28 @@ SET uvpp:config:doc:<ns>:<key> <0x00 || v1::ConfigCacheValue> PX <ttl>
 用例：`tests/unit/registry/test_registry_wire_proto.cc`（6 项）、`tests/unit/config/test_config_wire_proto.cc`（6 项），
 仅 `UVPP_WIRE_PROTOBUF=1` 时编入 `uvpp_tests`。
 
+### 值编码：pcdn 资源索引（P3a，`UVPP_WIRE_PROTOBUF`，默认 ON）
+
+`pcdn::resource` 的 Redis 索引值（`BlockEntry` / `FileMeta`）在旧 TLV 记录尾部追加一份
+`uvpp.v1` protobuf 副本，读侧优先副本、缺失回落旧 TLV。开关同 P2。接口在
+`include/uvpp/pcdn/resource/wire_proto.h`（已由 `<uvpp/pcdn.h>` 条件纳入）。
+
+```text
+SET <key> <旧 TLV 字段…> <tag 0x00FF | len u32_be | v1::BlockEntry>  PX <ttl>
+```
+
+| 接口 | 说明 |
+| --- | --- |
+| `kProtoCopyTag = 0x00FF`、`kIndexValueMaxBytes = 4 MiB` | 副本承载 tag（落在旧 tag 表空档）/ 单条值上限 |
+| `EncodeBlockEntryProto(const BlockEntry&)` | 写侧自洽检查同 `EncodeBlockEntry`：`replica_count == replicas.size()`、`index_version == kIndexFormatVersion`、块号 < `BlockLayout::Count(total_size)`；`manifest_ref`/`schedule_hint` 超 1 MiB → `UV_EMSGSIZE`；其余错误 → `UV_EINVAL` |
+| `DecodeBlockEntryProto(span)` | 坏字节/截断/未消费整包 → `UV_EPROTO`；`Digest` 非 32 字节、`replica_count` 与副本数不符、块号越界、`replica_count>0xFFFFFFFF` → `UV_EINVAL`；`index_version` 不是 1、未知 `BlockStatus`/`ReplicaState` → `UV_ENOTSUP` |
+| `EncodeFileMetaProto(const FileMeta&)` / `DecodeFileMetaProto(span)` | 与 `EncodeFileMeta`/`DecodeFileMeta` 同口径：`block_size == kBlockSize`、`piece_size == kPieceSize`、`block_count == BlockLayout::Count(total_size)`，不符 `UV_EINVAL` |
+| `AppendProtoCopy(legacy, body)` | 在旧值尾部追加 `tag|len|body`；总长超 4 MiB → `UV_EMSGSIZE`。只追加、不重排 |
+| `FindProtoCopy(value)` | 扫 TLV 帧返回副本 payload 视图；**无副本 → `UV_ENOENT`**（调用方回落旧解码）；帧被截断/长度越界 → `UV_EPROTO` |
+
+`UVPP_WIRE_PROTOBUF=OFF` 时上述接口不存在，`redis_index` 的读写字节与 v5.80.0 完全一致。
+用例见 `tests/unit/pcdn/test_index_wire_proto.cc`（6 项，仅 `UVPP_WIRE_PROTOBUF=1` 时编入）。
+
 ## 平台支持
 
 支持清单与基线策略见 [`docs/SUPPORTED_PLATFORMS.md`](SUPPORTED_PLATFORMS.md)：主线常态化 CI 验证，可选兼容仅保证可编译；系统版本对齐 2020 年前后发布版本。
