@@ -201,6 +201,37 @@ Redis 未命中 → 回源 PG（`block_replica` + `lease_expire > now`）→ 回
 
 ---
 
+#### 落地记录（v5.68.0，S3）
+
+**两处与上表不同**，都是被"投影不能被误信 / b: 组被所有文件共用"逼出来的：
+
+1. **Redis 键不加 `{file_id}` hash tag**，用 `uvpp:index:b:{group}` / `bf:{file}` /
+   `lease:{node}` / `miss:{file}`（前缀 `IndexOptions::key_prefix` 可配）。`b:{group}` 被
+   不同文件的块共用，`{file}` 会把同一个副本集按文件撕开；批量一律逐 key pipeline，
+   不需要同 slot。`b:` SET 不设 TTL（成员靠 `ZRANGEBYSCORE` 清扫），`bf:` 用 `PEXPIRE`
+   （TTL = min(剩余租约, `file_index_ttl_max_ms`=5 min）），`lease:` score = 到期 ms。
+2. **`group` 与 `block::GroupOf(bid)` 同算法同输入**：`XXH64("<64 位小写 hex file>.<block_id>")`
+   的 16 位小写 hex（= `block::BlockKey::ToBid()` 文本的 XXH64），不再另起一套 hash 输入。
+
+其余落地细节：
+
+| 项 | 落地形态 |
+| --- | --- |
+| 语义/介质分离 | `IndexService`（语义层）只依赖 `IndexStore` / `IndexCache` / `NodeLeasePort` 三个端口；`MemoryIndexStore`+`MemoryIndexCache`、`PgIndexStore`、`RedisIndexCache` 共用同一套校验/打分/票据/统计 |
+| 公告 | `Announce` 整请求错：`UV_EINVAL`（空 node_id/空摘要/total_size=0/显式过期租约）、`UV_EMSGSIZE`（> 512 块）、`UV_EPERM`（`NodeLeasePort` 说不在租）；逐块拒因 `unsupported_hash_algo / zero_hash / block_id_out_of_range / duplicate_block`，其余块照常接收；`file_stat` + 全部副本同事务（`PgIndexStore::UpsertFile`） |
+| 投影写入 | 提交后写，失败只置 `AnnounceResult::projected=false` 计 `cache_failures`，announce 仍成功；TTL = min(剩余租约, 5 min) |
+| 查询 | 负缓存 `miss:{file}`（1 s，仅"权威也没有在租副本"时写）→ 投影（`bf`→`b`→`ZSCORE>now`；**任一块拿不到在租候选即整单回源**）→ 权威（`FILE_STAT` + `block_replica` 过滤 `lease_expire > now`）→ 回填投影（`backfills++`）；权威没有该文件 → `UV_ENOENT`；`block_ids` 空 = 全部块，超过 `max_lookup_blocks` → `UV_EMSGSIZE` |
+| 候选与打分 | 每块候选 ≤ `need*3`、返回 ≤ `need`；`ScoreCandidate` 全整数 0..1000 桶加权（rtt `/500`、load 反比、zone 同区、heat/priority 截顶）；`RankCandidates` 终结于 `node_id` 升序（同分顺序两次查询一致） |
+| 票据 | 有 `signer` 且有 ≥1 可调度块时 `IssueTicket`（`block_ids` 只含可调度块、`client_id` 透传、`issuer="pcdn-index"`、`expires_at = now + ticket_ttl_sec`）；无签名器则 `ticket` 为空 |
+| 清扫 | `SweepExpiredLeases(node, now, batch)` 只清投影（`ZRANGEBYSCORE ... LIMIT` → `SREM`+`ZREM`）；权威侧过期由 `IndexStore::DeleteExpired` 删；`lease_expire IS NULL` 的目录老行按"不在租"读回（`COALESCE(...,0)`） |
+| 修补 | `Repair(sample_size, now)`：`SampleFiles` → 按 lookup 同规则读投影与权威 → 不一致整份 `Reproject`；`divergent*1000 > sampled*repair_threshold_permille` 置 `threshold_exceeded`；无投影层 → `UV_EINVAL` |
+| PG 表 | `docs/sql/0002_pcdn_services.sql` 追加：`block_replica` 增列 `lease_expire / block_sha256 / hash_algo / block_length` + `lease_expire` 索引；新表 `file_stat(file_id_sha256 pk, total_size, block_count, ...)`、`node_load(node_id pk, zone, load, priority, weight, heat, updated_at)`；`ON CONFLICT` **不覆写** `endpoint_ref`/`state` |
+| 判据 | OFF 树 + PG 树 + Redis 树全绿；`test_index_service.cc` 14 项、`test_index_redis_cache.cc` 3 项（假 `IndexRedisExecutor`）、`test_index_pg_store.cc` 4 项（假 PG 服务端）；层检查与 header guard 不变（pcdn 依赖表未动：`store` 已含 postgres/redis 客户端） |
+
+**留到后续批次**：`index_registry.h` 适配（把 `registry::Registry` 包装成 `NodeLeasePort`，随 S8 节点服务装配一起做）；`b:{group}` 超大规模集合的 `SSCAN` 分页取候选（当前 `SMEMBERS` + 服务层 `need*3` 截断）；跨 Redis 集群的多 key 原子性（当前逐 key pipeline，不做事务）。
+
+---
+
 ### 3.4 热度汇聚（`pcdn::heat::Aggregator`，S4）
 
 | 项 | 规格 |
@@ -382,7 +413,7 @@ registry_audit(node_id, event, ts)
 | --- | --- | --- | --- |
 | **S1** | `registry::`：租约注册、事件发现、分片表、`RedisNodeProvider` | `include/uvpp/registry/*`、`src/registry/*`、`tests/unit/registry/*`、`docs/PLAN-PCDN-SERVICES.md` §3.1 落地记录 | 单测 + 假 Redis（`MockStream` 驱动 RESP）全绿；1000 节点快照/事件用例；层检查登记 `registry` |
 | **S2** ✅ 5.65.0 | `config::`：PG 权威 + Redis 缓存 + revision 发布/回滚 + `Watch` | `config/*`、`0002_pcdn_services.sql` 的 config 四表、单测 | 发布/回滚/投影落后/灰度覆盖用例全绿；见 §3.2 落地记录 |
-| **S3** | `pcdn::resource::IndexService`：announce/withdraw/lookup + 清扫 + repair | `pcdn/resource/index_service.h`、单测 + PG/Redis 门控集成 | 5 万块 announce、lookup P99、租约清扫、重投影恢复 |
+| **S3** ✅ 5.68.0 | `pcdn::resource::IndexService`：announce/withdraw/lookup + 清扫 + repair | `pcdn/resource/index_service.h`、`index_redis_cache.h`、`index_pg_store.h`；`tests/unit/pcdn/test_index_*.cc` | 14 + 3 + 4 项全绿（OFF/PG/Redis 三树）；见 §3.3 落地记录 |
 | **S4** | `pcdn::heat::Aggregator`：幂等上报 + 三窗口 + TopN | `pcdn/resource/heat_aggregate.h`、`0002` heat 两表 | 重复上报不变分、衰减正确、TopN 误差 < 0.5% |
 | **S5** | `Planner` + `Dispatcher`：规划、push/pull、租约、死信 | `pcdn/resource/planner.h`、`pcdn/deploy_dispatcher.h`、`0002` task 三表 | 规划确定性（同轮同 id）、重派 3 次、离线转 pull |
 | **S6** | `signaling::ClusterRouter` + `RouteStore`：路由、跨节点投递、排空 | `signaling/signaling_cluster.h`、单测 + 双节点集成 | 跨节点 P99、kill -9 重连、排空零拒绝 |

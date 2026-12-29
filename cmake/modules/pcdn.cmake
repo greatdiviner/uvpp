@@ -15,11 +15,14 @@ set(UVPP_PCDN_SOURCES
   src/pcdn/resource/security.cc
   src/pcdn/resource/observability.cc
   src/pcdn/resource/rollout.cc
+  src/pcdn/resource/index_service.cc
+  src/pcdn/resource/index_redis_cache.cc
 )
 
 # PCDN 目录的 PostgreSQL 适配层：只有 UVPP_POSTGRES=ON 时才加入 uvpp（见 CMakeLists.txt）。
 set(UVPP_PCDN_POSTGRES_PORT_SOURCES
   src/pcdn/resource/pg_port.cc
+  src/pcdn/resource/index_pg_store.cc
 )
 
 set(UVPP_PCDN_TRANSFER_SOURCES

@@ -1953,6 +1953,91 @@ Redis 键（前缀默认 `uvpp:config`）：
 不改变 `Publish` 的返回值。PG 侧表结构见
 [`docs/sql/0002_pcdn_services.sql`](sql/0002_pcdn_services.sql)。
 
+## 资源索引：`uvpp/pcdn/resource/index_service.h`（v5.68.0，S3）
+
+`pcdn::resource::IndexService`：节点 announce 自己有哪块 → 查询方按文件/块要候选节点 →
+服务端打分、截断、签票据。**PG（或内存）权威，Redis 投影，租约读时生效**。
+
+```cpp
+#include <uvpp/pcdn.h>
+
+// 单进程 / 测试：内存权威 + 内存投影
+auto svc = uvpp::pcdn::resource::CreateInMemoryIndex().value();
+
+uvpp::pcdn::resource::AnnounceRequest announce;
+announce.node_id = "node-a";
+announce.file_id_sha256 = file_digest;
+announce.total_size = total_size;                 // 块数 = BlockLayout::Count(total_size)
+announce.blocks.push_back({/*block_id=*/0, block_sha256, uvpp::pcdn::resource::BlockHashAlgo::kSha256,
+                           /*block_length=*/uvpp::pcdn::resource::kBlockSize, /*frames=*/{}});
+announce.lease_expire_unix_ms = 0;                // 0 = 用 options.default_lease_ms（60 s）
+announce.now_unix_ms = now_ms;
+auto res = co_await svc->Announce(announce);
+// res->accepted / res->rejected[]（逐块拒因）/ res->lease_expire_unix_ms / res->projected
+
+uvpp::pcdn::resource::LookupRequest lookup;
+lookup.file_id_sha256 = file_digest;
+lookup.block_ids = {0, 1};                        // 空 = 文件全部块
+lookup.need = 3;                                  // 每块最多回几个候选（候选池 ≤ need*3）
+lookup.zone = "xa";
+lookup.rtts.push_back({"node-a", 12000});         // query.h 的 RttHint
+lookup.client_id = "client-9";
+lookup.now_unix_ms = now_ms;
+auto hit = co_await svc->Lookup(lookup);
+// hit->blocks[i].schedulable / .nodes（≤ need，已打分排序）
+// hit->cache_hit / negative_hit / ticket / ticket_expire_at
+```
+
+生产形态（权威需 `UVPP_POSTGRES=ON`，投影需 `UVPP_REDIS=ON`）：
+
+```cpp
+auto store = std::make_shared<uvpp::pcdn::resource::PgIndexStore>(pg_pool);
+auto cache = uvpp::pcdn::resource::RedisIndexCache::Create(
+                 std::make_shared<uvpp::pcdn::resource::ClientIndexRedisExecutor>(redis_client),
+                 uvpp::pcdn::resource::IndexOptions{.key_prefix = "uvpp:index"}).value();
+
+uvpp::pcdn::resource::IndexServiceDeps deps;
+deps.store = store;
+deps.cache = cache;                                  // 可空：没有投影就每次回源
+deps.node_lease = my_registry_lease_port;            // 可空：不校验注册租约
+deps.signer = my_ticket_signer;                      // 可空：不签票据
+auto svc = uvpp::pcdn::resource::CreateIndexService(std::move(deps)).value();
+```
+
+| 方法 | 返回 | 行为口径 |
+| --- | --- | --- |
+| `Announce(req)` | `AnnounceResult` | `UV_EINVAL`（空 node_id / 空摘要 / `total_size=0` / 显式租约已过期）；`UV_EMSGSIZE`（> 512 块）；`UV_EPERM`（`NodeLeasePort` 说不在租）；逐块拒因回在 `rejected[]`，其余块照常入库 |
+| `Withdraw(req)` | 删除行数 | `block_ids` 空 = 撤该节点在该文件的全部副本；投影尽力删除（失败只计 `cache_failures`） |
+| `Lookup(req)` | `LookupResult` | 负缓存 → 投影（逐块验租约，任一块拿不到在租候选则整单回源）→ 权威 → 回填投影；权威没有该文件 → `UV_ENOENT`；`block_ids` 超 `max_lookup_blocks` → `UV_EMSGSIZE` |
+| `SweepExpiredLeases(node, now, batch)` | 清理条数 | 只清投影（`lease:{node}` 过期成员 + 对应 `b:{group}` 成员）；无投影层返回 0 |
+| `Repair(sample_size, now)` | `RepairReport` | 抽样比对投影与权威；不一致整份重投影；`divergent*1000 > sampled*threshold_permille` 置 `threshold_exceeded`；无投影层 → `UV_EINVAL` |
+| `Stats()` | `IndexStats` | `announces/withholds/blocks_accepted/blocks_rejected/lookups/lookup_hits/lookup_misses/negative_hits/backfills/sweeps/cache_failures/repairs` |
+
+常量与打分（纯函数，单测可直接断言）：
+
+| 项 | 值 |
+| --- | --- |
+| `kMaxBlocksPerAnnounce` | 512 |
+| `kCandidateFactor` | 3（候选池 = `need * 3`；`IndexOptions::candidate_factor` 只能调小不能调大） |
+| `kMissCacheTtlMs` / `kFileIndexTtlMaxMs` / `kRepairThresholdPermille` / `kMaxLookupBlocks` | 1000 / 300000 / 1 / 1024 |
+| `BlockHashAlgo` | `kSha256=1`、`kBlake3=2`（白名单，其余整块拒） |
+| `BlockGroupHex(file, block)` | `XXH64("<64 位小写 hex file>.<block_id>")` 的 16 位小写 hex（与 `block::GroupOf(bid)` 同算法） |
+| `ScoreCandidate` | `Σ bucket*w`：rtt `max(0,(500ms-rtt)/500)`、load `1000-min(load,1000)`、zone 同区 1000、heat/priority `min(x,1000)`；权重默认 `rtt4/load2/zone3/heat1/priority2` |
+| `RankCandidates` | score 降 → priority 降 → rtt 升（未知最后）→ load 升 → node_id 升（稳定终判） |
+
+Redis 键（前缀 `IndexOptions::key_prefix`，默认 `uvpp:index`）：
+
+| 键 | 类型 | 内容 |
+| --- | --- | --- |
+| `<p>:b:{group}` | SET | 块的副本节点集 |
+| `<p>:bf:{file_hex}` | HASH | `block_id → group`（`PEXPIRE`，TTL = min(剩余租约, 5 min)） |
+| `<p>:lease:{node_id}` | ZSET | member `<file_hex>.<block_id>`，score = 到期 ms |
+| `<p>:miss:{file_hex}` | STRING | 负缓存（`PX` 1 s） |
+
+**不加 `{file}` hash tag**：`b:{group}` 被所有文件共用，加 tag 会把同一副本集撕成多份；
+批量一律逐 key pipeline。租约永远读时判断（`ZSCORE > now`），Redis 里的分数可能比权威新
+也可能旧。PG 侧表见 [`docs/sql/0002_pcdn_services.sql`](sql/0002_pcdn_services.sql)。
+
 ## 平台支持
 
 支持清单与基线策略见 [`docs/SUPPORTED_PLATFORMS.md`](SUPPORTED_PLATFORMS.md)：主线常态化 CI 验证，可选兼容仅保证可编译；系统版本对齐 2020 年前后发布版本。

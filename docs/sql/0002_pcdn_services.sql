@@ -1,4 +1,4 @@
--- uvpp PCDN 控制面 · 0002：配置中心（S2）权威表。
+-- uvpp PCDN 控制面 · 0002：配置中心（S2）与资源索引（S3）权威表。
 --
 -- 三条设计约束决定了这里的形状：
 --
@@ -55,6 +55,42 @@ CREATE TABLE IF NOT EXISTS config_override (
   updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (ns, key),
   CHECK (length(key) BETWEEN 1 AND 128)
+);
+
+-- ---------------------------------------------------------------------------
+-- S3 资源索引（pcdn::resource::IndexService 的权威侧）
+--
+-- 副本行复用 0001 的 block_replica（同一张表、同一个主键），只加列不改原列：
+-- `lease_expire` 是索引自己的租约列（NULL = 老目录行没有租约，读路径按"不在租"过滤，
+-- 不会被误当成永不过期）；`block_sha256 / hash_algo / block_length` 是 announce
+-- 带来的块自述，`endpoint_ref` 与 `state` 沿用目录口径（announce 不覆写已有的
+-- endpoint_ref，见 PgIndexStore::UpsertFile 的 ON CONFLICT 子句）。
+-- ---------------------------------------------------------------------------
+
+ALTER TABLE block_replica ADD COLUMN IF NOT EXISTS lease_expire TIMESTAMPTZ;
+ALTER TABLE block_replica ADD COLUMN IF NOT EXISTS block_sha256 BYTEA;
+ALTER TABLE block_replica ADD COLUMN IF NOT EXISTS hash_algo SMALLINT NOT NULL DEFAULT 1;
+ALTER TABLE block_replica ADD COLUMN IF NOT EXISTS block_length BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS block_replica_lease ON block_replica (lease_expire);
+
+CREATE TABLE IF NOT EXISTS file_stat (
+  file_id_sha256 BYTEA       PRIMARY KEY,
+  total_size     BIGINT      NOT NULL,
+  block_count    INTEGER     NOT NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (total_size > 0),
+  CHECK (block_count > 0)
+);
+
+CREATE TABLE IF NOT EXISTS node_load (
+  node_id    TEXT        PRIMARY KEY,
+  zone       TEXT        NOT NULL DEFAULT '',
+  load       INTEGER     NOT NULL DEFAULT 0,
+  priority   INTEGER     NOT NULL DEFAULT 0,
+  weight     INTEGER     NOT NULL DEFAULT 0,
+  heat       INTEGER     NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 COMMIT;

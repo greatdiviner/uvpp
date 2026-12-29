@@ -1486,6 +1486,7 @@ if(UVPP_BUILD_TESTS)
     tests/unit/pcdn/test_security.cc
     tests/unit/pcdn/test_observability.cc
     tests/unit/pcdn/test_rollout.cc
+    tests/unit/pcdn/test_index_service.cc
     tests/unit/pcdn/test_resource_fuzz.cc
     tests/unit/store/test_redis_command.cc
     tests/unit/store/test_redis_resp.cc
@@ -1636,6 +1637,7 @@ if(UVPP_BUILD_TESTS)
     target_sources(uvpp_tests PRIVATE tests/unit/store/test_redis_connection.cc tests/unit/store/test_redis_pipeline.cc
                                      tests/unit/store/test_redis_pool.cc tests/unit/store/test_redis_subscriber.cc
                                      tests/unit/store/test_redis_client.cc tests/unit/pcdn/test_redis_executor.cc
+                                     tests/unit/pcdn/test_index_redis_cache.cc
                                      tests/unit/store/test_redis_integration.cc)
   endif()
   # store::postgres 的用例只覆盖"不需要服务端"的部分（SQLSTATE 名字、Value 值语义、
@@ -1660,7 +1662,8 @@ if(UVPP_BUILD_TESTS)
                                      tests/unit/store/test_pg_param.cc tests/unit/store/test_pg_connection.cc
                                      tests/unit/store/test_pg_tx.cc tests/unit/store/test_pg_pool.cc
                                      tests/unit/store/test_pg_client.cc
-                                     tests/unit/pcdn/test_pg_port.cc tests/unit/pcdn/test_pg_catalog_contract.cc)
+                                     tests/unit/pcdn/test_pg_port.cc tests/unit/pcdn/test_pg_catalog_contract.cc
+                                     tests/unit/pcdn/test_index_pg_store.cc)
   endif()
   if(UVPP_TLS AND UVPP_DTLS)
     target_sources(uvpp_tests PRIVATE tests/unit/transport/test_dtls.cc)

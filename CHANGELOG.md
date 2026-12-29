@@ -1,3 +1,70 @@
+## 5.68.0 — 2026-12-29
+
+### 新增
+
+- **`uvpp::pcdn::resource::IndexService`（S3 控制面第三件）**：资源索引更新/查询服务。
+  语义层 `IndexService` 与权威 `IndexStore`、投影 `IndexCache`、注册租约端口
+  `NodeLeasePort` 分离；内存实现（`MemoryIndexStore` + `MemoryIndexCache`）与
+  PG/Redis 实现共用同一套校验、打分、票据与统计逻辑。
+  - `IndexService`：`Announce()`、`Withdraw()`、`Lookup()`、`SweepExpiredLeases()`、
+    `Repair()`、`Stats()`。
+  - 三条硬语义：**PG 权威、Redis 投影**（投影未命中回源并回填，TTL = min(剩余租约, 5 min)）；
+    **一次 announce 一个事务**（`file_stat` + 全部 `block_replica` 行同事务，投影提交后写、
+    失败只标 `projected=false` 不报错）；**租约到期是读时行为**（lookup 永远按
+    `lease_expire > now` 过滤，清扫只清理投影）。
+  - 校验不静默截断：空 node_id / 空 file 摘要 / `total_size=0` / 显式过期租约 → `UV_EINVAL`；
+    单次 > `kMaxBlocksPerAnnounce`(512) 块 → `UV_EMSGSIZE`；`NodeLeasePort` 说不在租 →
+    `UV_EPERM`；逐块拒因 `unsupported_hash_algo / zero_hash / block_id_out_of_range /
+    duplicate_block` 回在 `AnnounceResult::rejected[]`，其余块照常接收。
+  - 查询：负缓存 `miss:{file}`（TTL 1 s）命中直接 `negative_hit`；投影候选任一请求块拿不到
+    在租节点就**整单回源**（不做半信半疑的拼接）；每块候选 ≤ `need*3`，返回 ≤ `need`；
+    候选打分（RTT × 负载 × 地域 × 热度 × 优先级，全整数 0..1000 桶，跨平台一致）后按
+    `score 降 → priority 降 → rtt 升（未知最后）→ load 升 → node_id 升` 排序；有签名器且
+    有可调度块时由 `IssueTicket` 签票据。
+  - 维护：`SweepExpiredLeases(node, now, batch)` 按节点清单过期投影成员（只动投影，
+    权威侧过期由 `DeleteExpired` 负责）；`Repair(sample_size, now)` 抽样比对投影与权威、
+    不一致整份重投影，`divergent*1000 > sampled*threshold_permille` 置 `threshold_exceeded`。
+  - 打分/键计划全是纯函数：`BlockGroupHex()`（= `XXH64("<file_hex>.<block_id>")` 16 位
+    hex，与 `block::GroupOf(bid)` 同算法同输入）、`LeaseMember()/ParseLeaseMember()`、
+    `BlockSetKey/FileIndexKey/LeaseKey/MissKey`、`ScoreCandidate/RankCandidates`。
+  - 工厂：`CreateIndexService(deps)`、`CreateInMemoryIndex(options)`。
+- **Redis 投影 `RedisIndexCache`**（需 `UVPP_REDIS=ON`）：`RedisIndexExecutor` 端口
+  （`Execute` / `Pipeline`）+ `ClientIndexRedisExecutor` 包 `store::redis::Client`。
+  - 键（前缀 `IndexOptions::key_prefix`，默认 `uvpp:index`）：`<p>:b:{group}` SET（`SADD`/`SREM`/
+    `SMEMBERS`）、`<p>:bf:{file_hex}` HASH（`HSET` + `PEXPIRE`）、`<p>:lease:{node}` ZSET
+    （member `<file_hex>.<block>`，score 到期 ms；`ZADD`/`ZSCORE`/`ZRANGEBYSCORE`+`ZREM`）、
+    `<p>:miss:{file_hex}` STRING（`SET ... PX`，`EXISTS` 判断）。
+  - **不加 hash tag `{file}`**（`b:{group}` 被所有文件共用，加 tag 会撕碎副本集；批量走 pipeline）。
+  - `Command::Arg()` 只存视图：拼出的键/成员全部先落局部 `std::string` 再构造命令（
+    这一处悬垂视图是本批唯一真 bug，单测直接钉住键名）。
+- **`PgIndexStore`**（需 `UVPP_POSTGRES=ON`）：复用 0001 的 `block_replica`（同主键）并
+  在 0002 追加 `lease_expire / block_sha256 / hash_algo / block_length` 列与
+  `file_stat`、`node_load` 两表；`UpsertFile` 单事务写 `file_stat` + 每副本一条
+  `block_replica` upsert；`ON CONFLICT` **不覆写**目录侧的 `endpoint_ref` / `state`；
+  `lease_expire IS NULL` 的老目录行按"不在租"（`COALESCE(...,0)`）读回；`LoadProfiles`
+  用单条 `IN ($1..$n)` 查 `node_load`，缺失节点回默认画像并保持输入顺序。
+- **`docs/sql/0002_pcdn_services.sql`**：追加 S3 的 ALTER 与 `file_stat` / `node_load` 表。
+
+### 测试
+
+- `tests/unit/pcdn/test_index_service.cc` 14 项：键计划与枚举文本（含 group 与
+  `block::GroupOf` 逐字节对齐、严格反解）、打分与稳定排序、选项校验、announce 整请求
+  与逐块拒绝（部分接收 + 覆盖幂等）、注册租约闸门、投影冷→回源→回填→命中→租约过期→
+  负缓存→过期回源→`UV_ENOENT`、多节点打分/need 截断/查询块数上限、撤回（部分/全部）、
+  票据签发与验签、清扫只动投影、repair 抽样与重投影、无投影层时每次回源。
+- `tests/unit/pcdn/test_index_redis_cache.cc` 3 项（`UVPP_REDIS=ON` 构型）：假
+  `IndexRedisExecutor` 执行真实键形，断言键名/TTL/成员格式、端到端
+  announce→lookup→投影清空回填→repair、Redis 全挂时 announce 仍成功只标
+  `projected=false`、`Create` 参数校验。
+- `tests/unit/pcdn/test_index_pg_store.cc` 4 项（`UVPP_POSTGRES=ON` 构型，假 PG 服务端）：
+  UpsertFile 单事务边界与冲突子句（不碰 `endpoint_ref`/`state`）、Replicas/FileStat
+  行解码（hex→bytea、NULL 块哈希、NULL 租约、hash_algo 枚举、按块过滤 SQL）、
+  DeleteReplicas/DeleteExpired 的 affected_rows 汇总、SampleFiles 与 LoadProfiles
+  的 `IN` 列表与顺序对齐。
+- 三棵树：OFF（`UVPP_POSTGRES=OFF`，含 `UVPP_REDIS=OFF`）、PG（`UVPP_POSTGRES=ON`）、
+  Redis（`UVPP_REDIS=ON`）全量回归通过。
+
+---
 ## 5.67.0 — 2026-12-29
 
 ### fix(p2p)：三后端同机横评，修 ngtcp2 流控不还额度与 xquic 大块入队尾部滞留
