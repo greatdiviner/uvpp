@@ -92,21 +92,20 @@ QUIC shows up in two roles with different sockets underneath, and they should no
 - **Signaling** (`quic::Client` / `quic::Server` / `quic::Session`, msquic): the client's raw UDP socket does not bind a fixed port; it connects straight to the signaling service's QUIC endpoint, and the payload on the wire is bare QUIC with no extra header.
 - **P2P data path** (`p2p`, `P2pQuicBackend`): QUIC shares one raw UDP socket with STUN and KCP, so a 2-byte prefix is inserted before every QUIC payload — byte 0 is a magic that keeps it from colliding with STUN's standard header, byte 1 is the protocol type used to route the payload (KCP, QUIC, ...). The stack never sees the prefix: the socket owner adds it on send and strips it before `FeedDatagram()`.
 
-Three interchangeable backends sit behind `P2pQuicBackend` for the P2P role — picoquic, ngtcp2 and xquic. None of them owns a socket, each is off by default (build flags `UVPP_PICOQUIC` / `UVPP_NGTCP2` / `UVPP_XQUIC`), and all three have the same shape: inbound via `FeedDatagram()`, outbound via the `Attach().send` callback (`docs/QUIC-SHARED-SOCKET.md`).
+Two interchangeable backends sit behind `P2pQuicBackend` for the P2P role — picoquic and ngtcp2. Neither owns a socket, each is off by default (build flags `UVPP_PICOQUIC` / `UVPP_NGTCP2`), and both have the same shape: inbound via `FeedDatagram()`, outbound via the `Attach().send` callback (`docs/QUIC-SHARED-SOCKET.md`). Their sources are git submodules (`third_party/picotls`, `third_party/picoquic`, `third_party/ngtcp2`): after `git submodule update --init --recursive` CMake builds them in tree. Both run TLS through the same picotls on OpenSSL 3, the library `UVPP_TLS` already links — one TLS stack, one libcrypto, no BoringSSL.
 
 ### Which stack to pick
 
-`uvpp_bench_quic_backends` (built with `UVPP_BUILD_BENCHMARKS=ON` and at least one backend) puts the three backends in one process with **no socket in the loop**: each side's `send` queues the datagram, and the next round feeds it to the peer through `FeedDatagram()`. What it measures is the adapter plus the QUIC stack's own CPU cost — TLS 1.3 record layer, framing, ACKs, stream bookkeeping — and nothing else. It is not a network benchmark.
+`uvpp_bench_quic_backends` (built with `UVPP_BUILD_BENCHMARKS=ON` and at least one backend) puts the backends in one process with **no socket in the loop**: each side's `send` queues the datagram, and the next round feeds it to the peer through `FeedDatagram()`. What it measures is the adapter plus the QUIC stack's own CPU cost — TLS 1.3 record layer, framing, ACKs, stream bookkeeping — and nothing else. It is not a network benchmark.
 
-Method: 16 MiB one-way stream, 16 KiB chunks, 2-vCPU VM, 5 rounds alternating A B C A B C (background load on this box drifts 2–3x over a minute, so a block-per-backend order would compare different machines); the best round per backend is shown.
+Method: 16 MiB one-way stream, 16 KiB chunks, 2-vCPU VM, 5 rounds alternating A B A B (background load on this box drifts 2–3x over a minute, so a block-per-backend order would compare different machines); the best round per backend is shown.
 
 | Backend | Throughput | CPU per MiB | Relative CPU | 16 MiB datagrams | wire/pay | Active path migration |
 | --- | --- | --- | --- | --- | --- | --- |
 | **ngtcp2** | **35.5 MiB/s** | **27.8 ms** | **1.00x** | 22 676 | 1.070 | yes |
 | picoquic | 24.2 MiB/s | 38.1 ms | 1.37x | 15 038 | 1.032 | yes |
-| xquic | 9.9 MiB/s | 100.0 ms | 3.60x | 16 044 | 1.036 | no (`Migrate()` → `UV_ENOTSUP`) |
 
-**Verdict: ngtcp2 first, picoquic second, xquic last.** Read the ratios, not the absolute numbers: absolute values move with the host's background load, while the ordering and the ~1.4x / ~3.6x CPU gaps held across repeated alternating runs. xquic's cost is inside its own `xqc_engine_main_logic` and ACK handling, not in the adapter's copies; raising `P2pXquicOptions::ack_frequency` (default 8, 0 keeps xquic's 2) trims ACK traffic and CPU on bulk transfers but leaves the gap in the same order of magnitude. xquic has no proactive path probe, so its `Migrate()` fails closed while ngtcp2 and picoquic support it. All three sit behind the same `P2pQuicBackend` interface, so choosing is a one-line change; the bench also found and fixed two real bugs (ngtcp2 never returned flow-control credit, xquic stranded data queued past one window), see section 8 of `docs/QUIC-SHARED-SOCKET.md`.
+**Verdict: ngtcp2 first, picoquic second.** Read the ratios, not the absolute numbers: absolute values move with the host's background load, while the ordering and the ~1.4x CPU gap held across repeated alternating runs. Both sit behind the same `P2pQuicBackend` interface, so choosing is a one-line change. A third stack, xquic, was measured the same way at 3.60x ngtcp2's CPU (9.9 MiB/s, 100.0 ms, no proactive path migration) and has been removed from the tree; the bench also found and fixed two real bugs (ngtcp2 never returned flow-control credit, xquic stranded data queued past one window), see section 8 of `docs/QUIC-SHARED-SOCKET.md`.
 
 ## How it differs from other libraries
 
@@ -126,7 +125,7 @@ In one line: **a C++23 coroutine network stack on top of libuv**, not "yet anoth
 **Do not use uvpp if**:
 
 - you only need an HTTP server — Drogon has a wider feature surface, or just use nginx;
-- you need HTTP/2 or HTTP/3 — only HTTP/1.1 and WebSocket are here (QUIC itself was evaluated and measured in `docs/QUIC-EVAL.md`, and three interchangeable P2P backends — picoquic, ngtcp2, xquic — share the one UDP socket, but all are off by default);
+- you need HTTP/2 or HTTP/3 — only HTTP/1.1 and WebSocket are here (QUIC itself was evaluated and measured in `docs/QUIC-EVAL.md`, and two interchangeable P2P backends — picoquic and ngtcp2 — share the one UDP socket, but both are off by default);
 - your toolchain is stuck on C++17 — without coroutines uvpp's main value is gone, use uvw;
 - you need multi-core linear scaling of throughput — one core is already at the ceiling (`docs/BENCH-IO-PATH.md`); go further with `LoopPool` + `SO_REUSEPORT` across processes, or move to the io_uring / Seastar line;
 - you need 100k connections on Windows — supported, but only Linux x86_64 has been load-tested (`docs/HTTP-WS-TLS-AUDIT-FINAL.md`).

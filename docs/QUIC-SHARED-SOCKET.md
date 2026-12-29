@@ -1,5 +1,10 @@
 # QUIC 与统一 UDP socket：msquic 能不能塞进来，picoquic 怎么塞进来了
 
+> 现状（5.71.0）：P2P 数据面只保留 picoquic 与 ngtcp2 两个后端，xquic 因 CPU 代价高出 3.6x 已从仓库
+> 移除（第七、八节保留为当时的评估记录）。picotls / picoquic / ngtcp2 三个源码是 `third_party/` 下
+> 的 git submodule，默认由 uvpp 的 CMake 树内构建；两者的 TLS 都统一到 OpenSSL 3（经 picotls），
+> 不再有 BoringSSL。
+
 > 结论：**不能**。不是因为没找到参数，而是 msquic 的结构与"单 socket 统一收发"是反方向：
 > 它按 CPU 建 socket、自己持有 fd、内核按 4 元组分流。要让它走我们这一个 socket，只能 fork
 > 它自己的 platform datapath。下面的证据都在 msquic 源码里可直接核（版本：main，2026-12）。
@@ -83,7 +88,9 @@ auto qt = P2pQuicDataTransport::Create(loop, udp_main, opts, *be);
 单测 `tests/unit/p2p/test_picoquic_backend.cc` 全程**没有 socket**：两个后端用回调互相喂数据报，
 跑通 TLS 1.3 握手、双向流往返、cap fail closed、`Migrate()`/`Rollback()` 的 PATH_CHALLENGE。
 
-构建：`-DUVPP_PICOQUIC=ON -DUVPP_PICOQUIC_ROOT=<prefix>`（或逐个指定 include/lib），默认 OFF。
+构建：`-DUVPP_PICOQUIC=ON`，默认 OFF。源码来自 submodule `third_party/picoquic`（连同
+`third_party/picotls`，`git submodule update --init --recursive` 后 CMake 树内自动构建）；
+没有初始化 submodule 时回退到旧的外部前缀方式 `-DUVPP_PICOQUIC_ROOT=<prefix>`（或逐个指定 include/lib）。
 
 ## 六、第二个后端：`P2pNgtcp2Backend`（5.64.0）
 
@@ -137,16 +144,18 @@ crypto 走 **picotls**（与 picoquic 同一份构建），因为系统 OpenSSL 
    `ptls_set_negotiated_protocol()`，否则 EncryptedExtensions 里不会带 ALPN，客户端拿到的是空。
    hook 结构体的 `super` 必须放在首位，才能从 `self` 反推回自己的 `Impl*`。
 
-构建：`-DUVPP_NGTCP2=ON -DUVPP_NGTCP2_INCLUDE_DIR=<ngtcp2>/lib/includes
--DUVPP_NGTCP2_CRYPTO_INCLUDE_DIR=<ngtcp2>/crypto/includes
--DUVPP_NGTCP2_EXTRA_INCLUDE_DIRS=<build>/lib/includes`（`version.h` 是构建时生成的，源码树里
-没有），再加 `UVPP_NGTCP2_LIBRARY` / `UVPP_NGTCP2_CRYPTO_LIBRARY`。默认 OFF。
+构建：`-DUVPP_NGTCP2=ON`，默认 OFF。源码来自 submodule `third_party/ngtcp2`，树内构建（`lib/ngtcp2_*.c`
+加 `crypto/picotls/picotls.c` + `crypto/shared.c`，`version.h`/`config.h` 由 uvpp 的 CMake 生成到构建树；
+不直接 `add_subdirectory(ngtcp2)` 是因为 ngtcp2 与 picotls 的 CMake 都会创建名为 `check` 的自定义目标，
+而同名目标不允许共存）。没有初始化 submodule 时回退到旧的外部前缀方式：`UVPP_NGTCP2_INCLUDE_DIR` /
+`UVPP_NGTCP2_CRYPTO_INCLUDE_DIR` / `UVPP_NGTCP2_EXTRA_INCLUDE_DIRS` / `UVPP_NGTCP2_LIBRARY` /
+`UVPP_NGTCP2_CRYPTO_LIBRARY`。
 
 单测 `tests/unit/p2p/test_ngtcp2_backend.cc` 与 picoquic 那组同形：无 socket、两个后端互喂数据
 报，跑握手 + ALPN + 双向流往返、cap < 1200 fail closed、`Migrate()`/`Rollback()` 后连接仍可用。
 全量单测 1184 / 0 failed。
 
-## 七、第三个后端：`P2pXquicBackend`（5.65.0）
+## 七、第三个后端：`P2pXquicBackend`（5.65.0，5.71.0 已移除）
 
 xquic 的形状和 picoquic、ngtcp2 都不同：它有一个**engine**，连接表在 engine 里，应用把
 "一个字节数组 + 一对地址 + 收包时刻"塞进 `xqc_engine_packet_process()`，出向由
@@ -242,7 +251,7 @@ cap < 1200 fail closed、`Migrate()` 明确拒绝且链路仍可用、2 MiB 单�
 
 用法：`uvpp_bench_quic_backends [--mib 16] [--chunk 16] [--rounds 5]`（`UVPP_QBENCH_DEBUG=1` 打印每轮
 进度，`UVPP_QBENCH_PROF=1` 打印各阶段耗时）。指标为 MiB/s、user/sys ms、cpu-ms/MiB、报文数与
-`wire/pay`（线上字节 / 有效载荷字节）。轮次按 A B C A B C 交替而不是一个后端跑完再换下一个：这台
+`wire/pay`（线上字节 / 有效载荷字节）。轮次按 A B（当时含 xquic 为 A B C）交替而不是一个后端跑完再换下一个：这台
 2 vCPU 机器的后台负载一分钟内会漂 2–3 倍，分块跑等于拿不同的机器作对比。实测（16 MiB、16 KiB
 分块、2 核机器、5 个交替轮次取最好，xquic 为默认 `ack_frequency=8`）：
 

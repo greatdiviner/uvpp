@@ -40,3 +40,20 @@ with Windows. Nothing is redistributed.
 implemented in-tree with the C++ standard library and libuv only. They introduce no new third-party
 dependency and add no new redistribution obligation beyond libuv and the optional OpenSSL/zlib/msquic
 components already listed in the build configuration.
+
+## KCP (`third_party/kcp`)
+
+- Upstream: https://github.com/skywind3000/kcp (MIT)
+- Vendored in-tree as `third_party/kcp/ikcp.c` / `ikcp.h` (the upstream single-file
+  library plus its LICENSE and README) with uvpp's own patches applied, so the
+  patched copy is maintained here rather than through a submodule.
+
+## QUIC data-plane backends (`third_party/picotls`, `third_party/picoquic`, `third_party/ngtcp2`)
+
+- picotls: https://github.com/h2o/picotls (MIT)
+- picoquic: https://github.com/private-octopus/picoquic (MIT)
+- ngtcp2: https://github.com/ngtcp2/ngtcp2 (MIT)
+- All three are git submodules pinned to fixed commits and are only used when
+  `UVPP_PICOQUIC` or `UVPP_NGTCP2` is enabled (both default OFF). They run TLS
+  through picotls on the same OpenSSL 3 that `UVPP_TLS` links; no second TLS
+  library is involved.

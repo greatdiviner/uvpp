@@ -1,3 +1,26 @@
+## 5.72.0 — 2026-12-29
+
+### refactor(quic)：移除 xquic 后端；picotls/picoquic/ngtcp2 改为 git submodule 并树内构建；TLS 统一到 OpenSSL 3
+
+- **移除 xquic 后端**（`P2pXquicBackend`、`UVPP_XQUIC*` / `UVPP_BORINGSSL_*` CMake 选项与配置、
+  `tests/unit/p2p/test_xquic_backend.cc`、bench 中的 xquic 分支）：三后端横评里 xquic 的 CPU 代价
+  是 ngtcp2 的 3.60x（9.9 MiB/s、100.0 ms、无主动路径迁移），保留它只会把 BoringSSL 带进构建。
+  `P2pQuicBackend` 只保留 picoquic 与 ngtcp2 两个后端；README 双语选型小节与
+  `docs/QUIC-SHARED-SOCKET.md` 同步更新（选型数据保留，xquic 一节标注为已移除）。
+- **外部依赖 submodule 化**：新增 `third_party/picotls`（h2o/picotls @ e446233b）、
+  `third_party/picoquic`（private-octopus/picoquic @ 88da9a44）、`third_party/ngtcp2`
+  （ngtcp2/ngtcp2 @ 5fcdec94）。执行 `git submodule update --init --recursive` 后，uvpp 的 CMake
+  默认在树内构建它们（picoquic 的 FetchContent 指向本地 picotls；ngtcp2 的 `lib/ngtcp2_*.c` 加
+  `crypto/picotls/picotls.c` + `crypto/shared.c` 由 uvpp 自己的目标编译，`version.h`/`config.h`
+  生成到构建树——不直接 `add_subdirectory(ngtcp2)`，因为它与 picotls 的 CMake 都会创建名为
+  `check` 的自定义目标）。未初始化 submodule 时保留旧的 `UVPP_PICOQUIC_ROOT` / `UVPP_NGTCP2_ROOT`
+  外部前缀回退路径。
+- **TLS 统一**：两个 QUIC 后端与 uvpp 自身的 TLS/DTLS 共用同一份 OpenSSL 3——picotls 基于它编译，
+  picoquic 直接用 picotls，ngtcp2 走 `libngtcp2_crypto_picotls`；BoringSSL 依赖随 xquic 一起消失。
+- KCP 仍保留在 `third_party/kcp` 树内（含我们的补丁，不入 submodule）；protobuf 依然是库内自带的
+  proto3 wire 编解码，不引入 libprotobuf。
+- `THIRD_PARTY_NOTICES.md` 补 KCP 与三个 QUIC submodule 的条目。
+
 ## 5.71.0 — 2026-12-29
 
 ### 新增

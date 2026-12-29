@@ -1,6 +1,6 @@
-// Same-machine, same-window comparison of the three PEP-QUIC backends that ride
-// the shared UDP socket (picoquic / ngtcp2 / xquic), with **no socket and no
-// kernel in the loop**: two engines hand datagrams to each other through exactly
+// Same-machine, same-window comparison of the two PEP-QUIC backends that ride
+// the shared UDP socket (picoquic / ngtcp2), with **no socket and no kernel in
+// the loop**: two engines hand datagrams to each other through exactly
 // the `Attach().send` / `FeedDatagram()` calls `P2pQuicDataTransport` uses.
 //
 // What it measures is therefore the cost of the adapter plus the QUIC stack
@@ -20,9 +20,6 @@
 #endif
 #if defined(UVPP_HAS_NGTCP2) && UVPP_HAS_NGTCP2
 #include <uvpp/p2p/ngtcp2_backend.h>
-#endif
-#if defined(UVPP_HAS_XQUIC) && UVPP_HAS_XQUIC
-#include <uvpp/p2p/xquic_backend.h>
 #endif
 
 #include "../tests/support/test_tls_certificate.h"
@@ -376,27 +373,6 @@ std::vector<Kind> Kinds() {
       [](P2pQuicBackend& b) { return static_cast<P2pNgtcp2Backend&>(b).Pump(); },
       [](P2pQuicBackend& b, std::uint64_t id, std::string_view data, bool fin) {
         return static_cast<P2pNgtcp2Backend&>(b).QueueStreamData(id, data, fin);
-      }});
-#endif
-#if defined(UVPP_HAS_XQUIC) && UVPP_HAS_XQUIC
-  kinds.push_back(Kind{
-      "xquic",
-      [](bool server, const std::string& cert, const std::string& key, const Endpoint& local) {
-        P2pXquicOptions o;
-        o.server = server;
-        o.local = local;
-        if (server) {
-          o.cert_file = cert;
-          o.key_file = key;
-        }
-        auto made = P2pXquicBackend::Create(nullptr, std::move(o));
-        if (!made) return Result<std::shared_ptr<P2pQuicBackend>>(Error(made.error()));
-        return Result<std::shared_ptr<P2pQuicBackend>>(
-            std::static_pointer_cast<P2pQuicBackend>(std::move(*made)));
-      },
-      [](P2pQuicBackend& b) { return static_cast<P2pXquicBackend&>(b).Pump(); },
-      [](P2pQuicBackend& b, std::uint64_t id, std::string_view data, bool fin) {
-        return static_cast<P2pXquicBackend&>(b).QueueStreamData(id, data, fin);
       }});
 #endif
   return kinds;

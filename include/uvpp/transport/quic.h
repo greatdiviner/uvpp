@@ -7,13 +7,12 @@
 // QUIC transport: `quic::Client` / `quic::Server` / `quic::Session`, a thin
 // msquic wrapper with the same shape as `tcp::`.
 //
-// Why msquic and nothing else: the three-stack measurement in
-// docs/QUIC-EVAL.md put msquic, xquic and tquic in the same performance band
-// (encrypted and plaintext alike); what separated them was engineering:
-// xquic has no Windows story at all, tquic is a Rust toolchain plus its own
-// pacing/plaintext quirks, msquic ships the C ABI, Windows/Linux/macOS and
-// receive-buffer streaming this library needs. The decision is recorded in
-// docs/QUIC-EVAL.md.
+// Why msquic and nothing else: the stack measurement in docs/QUIC-EVAL.md put
+// msquic, xquic and tquic in the same performance band (encrypted and
+// plaintext alike); what separated them was engineering: xquic has no Windows
+// story at all, tquic is a Rust toolchain plus its own pacing/plaintext quirks,
+// msquic ships the C ABI, Windows/Linux/macOS and receive-buffer streaming this
+// library needs. The decision is recorded in docs/QUIC-EVAL.md.
 //
 // Layout:
 //

@@ -9,9 +9,8 @@
 // P2pQuicBackend interface so the choice is a build flag, not an API change.
 //
 // TLS: ngtcp2 ships crypto/picotls, i.e. this backend reuses the exact picotls
-// build picoquic already links (one TLS, one set of libcrypto primitives), which
-// is also why it cannot collide with xquic's BoringSSL the way two OpenSSL
-// builds would.
+// build picoquic already links, and that picotls is built on the OpenSSL 3
+// UVPP_TLS uses - one TLS stack, one libcrypto.
 //
 // SPDX-License-Identifier: MIT
 

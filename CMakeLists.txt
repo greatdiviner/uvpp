@@ -251,17 +251,6 @@ set(UVPP_NGTCP2_EXTRA_INCLUDE_DIRS "" CACHE STRING
     "extra -I dirs for UVPP_NGTCP2 (a build tree keeps the generated ngtcp2/version.h here)")
 set(UVPP_NGTCP2_LIBRARY "" CACHE FILEPATH "libngtcp2.a when UVPP_NGTCP2=ON")
 set(UVPP_NGTCP2_CRYPTO_LIBRARY "" CACHE FILEPATH "libngtcp2_crypto_picotls.a when UVPP_NGTCP2=ON")
-option(UVPP_XQUIC
-  "Build the xquic P2P QUIC backend (uvpp::p2p::P2pXquicBackend); needs xquic + BoringSSL"
-  OFF)
-set(UVPP_XQUIC_ROOT "" CACHE PATH "xquic source/build tree when UVPP_XQUIC=ON")
-set(UVPP_XQUIC_INCLUDE_DIR "" CACHE PATH "directory containing xquic/xquic.h when UVPP_XQUIC=ON")
-set(UVPP_XQUIC_SRC_DIR "" CACHE PATH
-    "xquic src/ directory (xqc_client_connect lives in transport/xqc_client.h) when UVPP_XQUIC=ON")
-set(UVPP_XQUIC_LIBRARY "" CACHE FILEPATH "libxquic-static.a when UVPP_XQUIC=ON")
-set(UVPP_BORINGSSL_INCLUDE_DIR "" CACHE PATH "BoringSSL include/ when UVPP_XQUIC=ON")
-set(UVPP_BORINGSSL_SSL_LIBRARY "" CACHE FILEPATH "BoringSSL libssl.a when UVPP_XQUIC=ON")
-set(UVPP_BORINGSSL_CRYPTO_LIBRARY "" CACHE FILEPATH "BoringSSL libcrypto.a when UVPP_XQUIC=ON")
 option(UVPP_FILTER_ZLIB
   "Build the zlib based message compressors (uvpp::filter MakeCompressor); needs zlib"
   OFF)
@@ -1063,6 +1052,176 @@ else()
   set(UVPP_CONFIG_FIND_QUIC "")
 endif()
 
+# ---------------------------------------------------------------------------
+# QUIC data-plane backends: picoquic and ngtcp2
+# ---------------------------------------------------------------------------
+# Both are "no socket" QUIC stacks: uvpp feeds them datagrams from the shared
+# UdpMainSocket and sends whatever they emit, so they coexist with STUN and KCP
+# on one port.  Off by default and independent of UVPP_QUIC (msquic, the
+# signaling transport).
+#
+# TLS: one stack for both backends and for uvpp itself.  picotls
+# (picotls-core + picotls-openssl) is built against OpenSSL 3, the same library
+# UVPP_TLS links; picoquic uses picotls directly and ngtcp2 uses it through
+# libngtcp2_crypto_picotls.  ngtcp2's own OpenSSL backend needs OpenSSL 3.5+
+# and its BoringSSL backend would drag in a second TLS library, so neither is
+# used.
+#
+# Sources: h2o/picotls, private-octopus/picoquic and ngtcp2/ngtcp2 are git
+# submodules under third_party/.  When they are checked out
+# (`git submodule update --init --recursive`) the blocks below build them in
+# tree, so nothing has to be installed first.  If they are absent, the old
+# prebuilt-prefix discovery (UVPP_PICOQUIC_ROOT / UVPP_NGTCP2_ROOT and the
+# -DUVPP_*_INCLUDE_DIR / _LIBRARY variables) is used instead.
+if(UVPP_PICOQUIC OR UVPP_NGTCP2)
+  if(NOT TARGET OpenSSL::SSL OR NOT TARGET OpenSSL::Crypto)
+    uvpp_find_openssl()
+    if(NOT OPENSSL_FOUND)
+      message(FATAL_ERROR
+        "UVPP_PICOQUIC/UVPP_NGTCP2=ON need OpenSSL 3 (the TLS library UVPP_TLS uses)")
+    endif()
+  endif()
+  set(_uvpp_third_party "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+  set(UVPP_QUIC_IN_TREE OFF)
+  if(EXISTS "${_uvpp_third_party}/picotls/CMakeLists.txt"
+     AND EXISTS "${_uvpp_third_party}/picoquic/CMakeLists.txt"
+     AND EXISTS "${_uvpp_third_party}/ngtcp2/CMakeLists.txt")
+    set(UVPP_QUIC_IN_TREE ON)
+  endif()
+
+  if(UVPP_QUIC_IN_TREE)
+    if(NOT EXISTS "${_uvpp_third_party}/picotls/deps/picotest/picotest.c")
+      message(FATAL_ERROR
+        "third_party/picotls is missing its deps/picotest submodule; run "
+        "`git submodule update --init --recursive` in the uvpp checkout.")
+    endif()
+
+    # picoquic pulls picotls in through FetchContent; point that at the
+    # submodule so nothing is downloaded and both backends share one picotls.
+    set(FETCHCONTENT_SOURCE_DIR_PICOTLS "${_uvpp_third_party}/picotls" CACHE PATH
+        "picotls checkout used by picoquic's FetchContent" FORCE)
+    set(PICOQUIC_FETCH_PTLS ON CACHE BOOL "picotls comes from third_party/picotls" FORCE)
+    foreach(_uvpp_pq_opt IN ITEMS BUILD_DEMO BUILD_HTTP BUILD_PQBENCH BUILD_LOGLIB
+                                BUILD_LOGREADER BUILD_PICO_SIM picoquic_BUILD_TESTS)
+      set(${_uvpp_pq_opt} OFF CACHE BOOL "disabled: uvpp builds picoquic as a library only" FORCE)
+    endforeach()
+    # uvpp always links the third-party code statically into its own archive;
+    # picotls and picoquic follow BUILD_SHARED_LIBS.
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "third-party QUIC libraries are static" FORCE)
+    set(BUILD_TESTING OFF CACHE BOOL "third-party QUIC tests are not configured" FORCE)
+    add_subdirectory("${_uvpp_third_party}/picoquic"
+                     "${CMAKE_BINARY_DIR}/third_party/picoquic" EXCLUDE_FROM_ALL)
+    # picotls exports its headers through directory properties rather than the
+    # targets' usage requirements, so name them here for uvpp and ngtcp2's glue.
+    set(_uvpp_picotls_include "${_uvpp_third_party}/picotls/include")
+    target_include_directories(uvpp PRIVATE ${_uvpp_picotls_include} ${OPENSSL_INCLUDE_DIR})
+
+    if(UVPP_PICOQUIC)
+      target_sources(uvpp PRIVATE src/p2p/picoquic_backend.cc)
+      target_compile_definitions(uvpp PUBLIC UVPP_HAS_PICOQUIC=1)
+      # Wrapped in BUILD_INTERFACE because the build tree links the targets
+      # directly, while the exported install rules cannot reference targets
+      # that live outside uvpp's export set.
+      target_link_libraries(uvpp PRIVATE
+        $<BUILD_INTERFACE:picoquic-core>
+        $<BUILD_INTERFACE:picotls-openssl>
+        $<BUILD_INTERFACE:picotls-core>
+        $<BUILD_INTERFACE:picotls-minicrypto>
+        OpenSSL::SSL OpenSSL::Crypto)
+      message(STATUS "uvpp: picoquic backend enabled (third_party/picoquic, in-tree)")
+    endif()
+
+    if(UVPP_NGTCP2)
+      set(_ng "${_uvpp_third_party}/ngtcp2")
+      set(_ng_gen "${CMAKE_BINARY_DIR}/third_party/ngtcp2")
+      file(MAKE_DIRECTORY "${_ng_gen}/lib/includes/ngtcp2")
+      # version.h: upstream fills this from project(ngtcp2 VERSION x.y.z).
+      file(STRINGS "${_ng}/CMakeLists.txt" _ng_proj REGEX "^project\\(ngtcp2 VERSION ")
+      string(REGEX MATCH "VERSION ([0-9]+)\\.([0-9]+)\\.([0-9]+)" _ "${_ng_proj}")
+      set(PACKAGE_VERSION "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}.${CMAKE_MATCH_3}")
+      math(EXPR _ng_ver_dec
+           "${CMAKE_MATCH_1} * 65536 + ${CMAKE_MATCH_2} * 256 + ${CMAKE_MATCH_3}")
+      math(EXPR PACKAGE_VERSION_NUM "${_ng_ver_dec}" OUTPUT_FORMAT HEXADECIMAL)
+      configure_file("${_ng}/lib/includes/ngtcp2/version.h.in"
+                     "${_ng_gen}/lib/includes/ngtcp2/version.h" @ONLY)
+      # config.h: the same feature probes ngtcp2's own CMake runs, written to
+      # our build tree from the upstream template.
+      include(CheckIncludeFile)
+      check_include_file("arpa/inet.h" HAVE_ARPA_INET_H)
+      check_include_file("netinet/in.h" HAVE_NETINET_IN_H)
+      check_include_file("netinet/ip.h" HAVE_NETINET_IP_H)
+      check_include_file("unistd.h" HAVE_UNISTD_H)
+      check_include_file("sys/endian.h" HAVE_SYS_ENDIAN_H)
+      check_include_file("endian.h" HAVE_ENDIAN_H)
+      check_include_file("byteswap.h" HAVE_BYTESWAP_H)
+      check_include_file("asm/types.h" HAVE_ASM_TYPES_H)
+      check_include_file("linux/netlink.h" HAVE_LINUX_NETLINK_H)
+      check_include_file("linux/rtnetlink.h" HAVE_LINUX_RTNETLINK_H)
+      include(CheckTypeSize)
+      check_type_size("ssize_t" SIZEOF_SSIZE_T)
+      if(SIZEOF_SSIZE_T STREQUAL "")
+        set(ssize_t ptrdiff_t)
+      endif()
+      include(CheckSymbolExists)
+      if(HAVE_ENDIAN_H)
+        check_symbol_exists(be64toh "endian.h" HAVE_DECL_BE64TOH)
+      endif()
+      if(NOT HAVE_DECL_BE64TOH AND HAVE_SYS_ENDIAN_H)
+        check_symbol_exists(be64toh "sys/endian.h" HAVE_DECL_BE64TOH)
+      endif()
+      check_symbol_exists(bswap_64 "byteswap.h" HAVE_DECL_BSWAP_64)
+      check_symbol_exists(explicit_bzero "string.h" HAVE_EXPLICIT_BZERO)
+      check_symbol_exists(memset_s "string.h" HAVE_MEMSET_S)
+      if(CMAKE_C_BYTE_ORDER STREQUAL "BIG_ENDIAN")
+        set(WORDS_BIGENDIAN 1)
+      endif()
+      configure_file("${_ng}/cmakeconfig.h.in" "${_ng_gen}/config.h")
+      # ngtcp2's own CMakeLists cannot be added as a subdirectory next to
+      # picotls: both create a custom target named "check" and CMake requires
+      # globally unique target names.  The two static libraries are therefore
+      # described here directly (lib/ngtcp2_*.c + crypto/picotls + shared.c).
+      file(GLOB _ng_lib_sources "${_ng}/lib/ngtcp2_*.c")
+      add_library(uvpp_ngtcp2 STATIC ${_ng_lib_sources})
+      target_compile_definitions(uvpp_ngtcp2 PUBLIC NGTCP2_STATICLIB
+                                 PRIVATE BUILDING_NGTCP2 HAVE_CONFIG_H)
+      target_include_directories(uvpp_ngtcp2
+        PUBLIC "$<BUILD_INTERFACE:${_ng}/lib/includes>"
+               "$<BUILD_INTERFACE:${_ng_gen}/lib/includes>"
+        PRIVATE "${_ng}/lib" "${_ng_gen}")
+      set_target_properties(uvpp_ngtcp2 PROPERTIES
+        POSITION_INDEPENDENT_CODE ${UVPP_BUILD_SHARED})
+      add_library(uvpp_ngtcp2_crypto_picotls STATIC
+        "${_ng}/crypto/picotls/picotls.c" "${_ng}/crypto/shared.c")
+      target_compile_definitions(uvpp_ngtcp2_crypto_picotls
+        PRIVATE BUILDING_NGTCP2 HAVE_CONFIG_H NGTCP2_STATICLIB)
+      target_include_directories(uvpp_ngtcp2_crypto_picotls
+        PUBLIC "$<BUILD_INTERFACE:${_ng}/crypto/includes>"
+        PRIVATE "${_ng}/lib/includes" "${_ng_gen}/lib/includes" "${_ng}/lib"
+                "${_ng}/crypto" "${_ng}/crypto/picotls" "${_ng_gen}"
+                ${_uvpp_picotls_include} ${OPENSSL_INCLUDE_DIR})
+      target_link_libraries(uvpp_ngtcp2_crypto_picotls
+        PUBLIC uvpp_ngtcp2
+        PRIVATE $<BUILD_INTERFACE:picotls-core> $<BUILD_INTERFACE:picotls-openssl>
+                $<BUILD_INTERFACE:picotls-minicrypto> OpenSSL::Crypto)
+      set_target_properties(uvpp_ngtcp2_crypto_picotls PROPERTIES
+        POSITION_INDEPENDENT_CODE ${UVPP_BUILD_SHARED})
+      if(NOT MSVC)
+        target_compile_options(uvpp_ngtcp2 PRIVATE -w)
+        target_compile_options(uvpp_ngtcp2_crypto_picotls PRIVATE -w)
+      endif()
+
+      target_sources(uvpp PRIVATE src/p2p/ngtcp2_backend.cc)
+      target_compile_definitions(uvpp PUBLIC UVPP_HAS_NGTCP2=1)
+      target_link_libraries(uvpp PRIVATE
+        $<BUILD_INTERFACE:uvpp_ngtcp2_crypto_picotls>
+        $<BUILD_INTERFACE:uvpp_ngtcp2>
+        $<BUILD_INTERFACE:picotls-core>
+        $<BUILD_INTERFACE:picotls-openssl>
+        $<BUILD_INTERFACE:picotls-minicrypto>
+        OpenSSL::SSL OpenSSL::Crypto)
+      message(STATUS "uvpp: ngtcp2 backend enabled (third_party/ngtcp2, in-tree, crypto=picotls)")
+    endif()
+  else()
 # QUIC: picoquic, the P2P data-plane backend.  Off by default and independent of
 # UVPP_QUIC: picoquic never opens a socket, it is fed datagrams, so this is the
 # only QUIC implementation that can live behind the shared UdpMainSocket.
@@ -1202,79 +1361,7 @@ else()
   set(_uvpp_ngtcp2_libs "")
 endif()
 
-# QUIC: xquic, the third P2P data-plane backend.  Same "no socket" contract, but
-# its TLS is BoringSSL, whose public symbols collide with the OpenSSL 3 build the
-# TLS module already links.  The isolation is a *build* flag rather than a
-# separate .so: BoringSSL is compiled with BORINGSSL_PREFIX=UVPP_BSL (every
-# public user-visible name becomes UVPP_BSL_*), and xquic is compiled against
-# that prefixed build.  Two copies then coexist in one static library without
-# interposing on each other.
-if(UVPP_XQUIC)
-  find_path(UVPP_XQUIC_INCLUDE_DIR xquic/xquic.h
-    HINTS ${UVPP_XQUIC_ROOT} ${UVPP_XQUIC_ROOT}/include
-    PATH_SUFFIXES include)
-  find_path(UVPP_XQUIC_SRC_DIR transport/xqc_client.h
-    HINTS ${UVPP_XQUIC_ROOT} ${UVPP_XQUIC_ROOT}/src
-    PATH_SUFFIXES src)
-  find_library(UVPP_XQUIC_LIBRARY NAMES xquic-static libxquic-static
-    HINTS ${UVPP_XQUIC_ROOT} ${UVPP_XQUIC_ROOT}/lib ${UVPP_XQUIC_ROOT}/lib64
-    PATH_SUFFIXES lib lib64)
-  if(NOT UVPP_BORINGSSL_INCLUDE_DIR)
-    find_path(UVPP_BORINGSSL_INCLUDE_DIR openssl/ssl.h
-      HINTS ${UVPP_XQUIC_ROOT}/third_party/boringssl
-      PATH_SUFFIXES include)
   endif()
-  if(NOT UVPP_BORINGSSL_SSL_LIBRARY)
-    find_library(UVPP_BORINGSSL_SSL_LIBRARY NAMES ssl libssl
-      HINTS ${UVPP_XQUIC_ROOT}/third_party/boringssl PATH_SUFFIXES lib build lib/Release)
-  endif()
-  if(NOT UVPP_BORINGSSL_CRYPTO_LIBRARY)
-    find_library(UVPP_BORINGSSL_CRYPTO_LIBRARY NAMES crypto libcrypto
-      HINTS ${UVPP_XQUIC_ROOT}/third_party/boringssl PATH_SUFFIXES lib build lib/Release)
-  endif()
-  if(NOT UVPP_XQUIC_INCLUDE_DIR OR NOT UVPP_XQUIC_SRC_DIR OR NOT UVPP_XQUIC_LIBRARY OR
-     NOT UVPP_BORINGSSL_INCLUDE_DIR OR NOT UVPP_BORINGSSL_SSL_LIBRARY OR
-     NOT UVPP_BORINGSSL_CRYPTO_LIBRARY)
-    message(FATAL_ERROR
-      "UVPP_XQUIC=ON needs xquic/xquic.h, the xquic src/ tree, libxquic-static.a and a "
-      "symbol-prefixed BoringSSL (libssl.a, libcrypto.a); set -DUVPP_XQUIC_INCLUDE_DIR=, "
-      "-DUVPP_XQUIC_SRC_DIR=, -DUVPP_XQUIC_LIBRARY= and the -DUVPP_BORINGSSL_* paths.")
-  endif()
-  target_sources(uvpp PRIVATE src/p2p/xquic_backend.cc)
-  target_compile_definitions(uvpp PUBLIC UVPP_HAS_XQUIC=1)
-  # BoringSSL's include/ is deliberately *not* on this target's include path: xquic's
-  # headers do not reference it, and putting it here would shadow the OpenSSL 3
-  # headers that src/transport/tls.cc needs (BoringSSL's <openssl/ssl.h> lacks
-  # SSL_CTX_set_ciphersuites, ASN1_TIME_to_tm, ...).  UVPP_BORINGSSL_INCLUDE_DIR is
-  # still validated above because whoever builds xquic needs it to compile against
-  # the prefixed BoringSSL.
-  target_include_directories(uvpp PRIVATE
-    ${UVPP_XQUIC_INCLUDE_DIR} ${UVPP_XQUIC_SRC_DIR})
-  # Left-to-right static resolution: xquic calls into BoringSSL, and BoringSSL's
-  # C++ half needs libstdc++ (built into g++/libuvpp already by the compiler
-  # driver), libm for the congestion-control math and libdl for the allocator.
-  # Which congestion controllers are actually inside libxquic-static.a depends on how
-  # xquic itself was configured (XQC_ENABLE_BBR2/COPA/RENO/UNLIMITED default OFF) and
-  # those macros are private to xquic's own translation units.  Probe the archive so a
-  # user who rebuilds xquic with them on gets them from uvpp without patching anything.
-  if(CMAKE_NM)
-    execute_process(COMMAND ${CMAKE_NM} -g --defined-only ${UVPP_XQUIC_LIBRARY}
-      OUTPUT_VARIABLE _uvpp_xquic_syms ERROR_QUIET)
-    foreach(_uvpp_cc BBR2 RENO COPA UNLIMITED)
-      string(TOLOWER "${_uvpp_cc}" _uvpp_cc_lc)
-      if(_uvpp_xquic_syms MATCHES " [A-Z] xqc_${_uvpp_cc_lc}_cb")
-        target_compile_definitions(uvpp PRIVATE UVPP_XQUIC_CC_${_uvpp_cc}=1)
-        set(_uvpp_xquic_cc_list "${_uvpp_xquic_cc_list} ${_uvpp_cc_lc}")
-      endif()
-    endforeach()
-    if(_uvpp_xquic_cc_list)
-      message(STATUS "uvpp: xquic extra congestion controllers:${_uvpp_xquic_cc_list}")
-    endif()
-  endif()
-  target_link_libraries(uvpp PRIVATE
-    ${UVPP_XQUIC_LIBRARY} ${UVPP_BORINGSSL_SSL_LIBRARY} ${UVPP_BORINGSSL_CRYPTO_LIBRARY}
-    m dl)
-  message(STATUS "uvpp: xquic backend enabled (${UVPP_XQUIC_LIBRARY})")
 endif()
 
 # Message compressors: zlib is the reference implementation, not a hard dependency.
@@ -1619,9 +1706,6 @@ if(UVPP_BUILD_TESTS)
     if(UVPP_NGTCP2)
       target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_ngtcp2_backend.cc)
     endif()
-    if(UVPP_XQUIC)
-      target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_xquic_backend.cc)
-    endif()
   endif()
   if(UVPP_HTTP)
     target_sources(uvpp_tests PRIVATE tests/unit/web/test_http.cc tests/unit/web/test_websocket.cc tests/unit/web/test_url.cc
@@ -1845,7 +1929,7 @@ if(UVPP_BUILD_BENCHMARKS AND NOT CMAKE_CROSSCOMPILING)
   # only makes sense with at least one backend compiled in, and it borrows the
   # test suite's embedded self-signed certificate, so it is registered here
   # rather than in the generic loop.
-  if(UVPP_PICOQUIC OR UVPP_NGTCP2 OR UVPP_XQUIC)
+  if(UVPP_PICOQUIC OR UVPP_NGTCP2)
     add_executable(uvpp_bench_quic_backends benchmarks/quic_backends.cc)
     target_link_libraries(uvpp_bench_quic_backends PRIVATE uvpp)
     target_include_directories(uvpp_bench_quic_backends PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/support)
