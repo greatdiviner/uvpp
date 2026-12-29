@@ -6,6 +6,8 @@
 > 网络报文构造、本地持久化元数据读写。
 > 定位：底层轻量二进制编解码工具，**不做反射、不做 schema、不替代 Protobuf**；
 > 复杂业务结构化消息仍走可选 Protobuf 插件。
+> 补充（2026-12-29）：**P2P 数据面（客户端/SDK 之间）固定用本工具表达**，不引 protobuf；
+> 控制面（客户端↔信令、PCDN 后端服务互调）走 `protobuf-lite`，见 `PLAN-PROTOBUF.md` §11。
 > 不影响已发布的 v5.1.0 API；`uvpp/core/codec.h` 的流分帧 Codec 保持原职责不变。
 
 

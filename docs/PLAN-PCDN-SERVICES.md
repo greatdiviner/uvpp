@@ -549,9 +549,9 @@ registry_audit(node_id, event, ts)
 | 优雅退出 | SIGTERM → 摘注册 → 拒新 → 排空 ≤ 10 s → 退；注册清理必须成功（失败重试 3 次后强制退出并打点） |
 | 多环境 | 一套二进制、`--env` 决定 Redis/PG 前缀与 k8s namespace；**不同 env 不得共享 Redis 实例前缀** |
 | 构建 | `UVPP_REDIS`/`UVPP_POSTGRES` 仍默认 OFF；`apps/uvppd` 只在两者 ON 时构建（CMake 里 `if(UVPP_REDIS AND UVPP_POSTGRES)`） |
-| 协议 | **全后端共用一套 Protobuf**：`proto/uvpp/v1/` 一棵树 + `uvpp::proto` 编解码层 + 三级嵌套信封
+| 协议 | **控制面全后端共用一套 Protobuf**（`protobuf-lite`，`protoc` 生成；P2P 数据面走 `util::codec` 自定义二进制）：`proto/uvpp/v1/` 一棵树 + `uvpp::proto` 编解码层 + 三级嵌套信封
 （`Envelope` / `ModulePacket` / 业务消息，照信令口径），不按服务各写一套、不引 libprotobuf；
-服务只提供自己的消息集与 `msg_type`。细则与迁移批次见 `docs/PLAN-PROTOBUF.md`（P1–P6）；
+服务只提供自己的消息集与 `msg_type`。细则、运行时分档（控制面 lite / 数据面 codec）与迁移批次见 `docs/PLAN-PROTOBUF.md`（P1–P6、§11）；
 例外：STUN/TURN/ICE、TLS/HTTP/WS/QUIC、UVNP Binder/Probe、KCP 内部头、Redis RESP、PG wire、piece 裸负载不换 |
 
 ---

@@ -16,12 +16,15 @@
 2. **三级嵌套照信令**：`Envelope{EnvelopeHeader, payload}` → `ModulePacket{ModuleHeader, payload}` →
    业务 `XxxRequest/XxxResponse`。外层只做路由/可靠性，中层做模块与租户隔离，内层才是业务；
    **核心不解析内层**，所以新增业务消息不改核心。
-3. **不引 libprotobuf / protoc**。编解码复用 `util::codec`（v5.2.0 已落地）的 primitive/varint/reader/writer
-   与 `p2p/p2p_wire.h` 已验证的 proto3 wire 子集；`.proto` 是**规范源**，实现是手写结构，
-   两者由 golden 字节串 + 字段号锁定脚本双向校验。
-4. **统一的是「消息」，不是「传输」**。TCP 长度前缀、WS 二进制帧、QUIC stream 消息、UDP 数据报、
-   Redis RESP、PG wire、STUN/TURN/ICE 的 RFC 线格式、TLS/HTTP 帧**都不改**——它们不是服务自定义协议，
-   换成 protobuf 会破坏互通与性能（见 §9 例外清单）。
+3. **控制面统一 `protobuf-lite`，数据面归 `util::codec`**（2026-12-29 决策，见 §11）：
+   客户端/移动端与信令服务之间、以及 PCDN 后端服务之间，**完全使用 protobuf-lite**（`optimize_for = LITE_RUNTIME`、
+   `protoc` 生成，线格式即标准 proto3）；客户端/SDK 之间的 **P2P 通信不用 protobuf**，用
+   `util::codec`（v5.2.0 已落地）的定长/变长二进制自定义协议。`.proto` 是唯一规范源，
+   无论哪一侧实现都按它对齐，字段号与枚举值由 `scripts/ci/check_proto_frozen.py` 锁定。
+4. **统一的是「控制面消息」，不是「传输」也不是「数据面」**。TCP 长度前缀、WS 二进制帧、
+   QUIC stream 消息、UDP 数据报、Redis RESP、PG wire、STUN/TURN/ICE 的 RFC 线格式、TLS/HTTP 帧**都不改**；
+   P2P 数据面（Binder/Probe、候选交换后的直连报文、piece 负载）走 `util::codec` 自定义二进制，
+   不引入 protobuf（见 §9 例外清单、§11 分档）。
 
 ---
 
@@ -37,7 +40,9 @@
 
 **非目标**
 
-- 不做 IDL 代码生成流水线（不引入 protoc）；手写结构 + `.proto` 校验，换取 OFF 构建零依赖。
+- 不把 protobuf 引到 P2P 数据面与热路径：那里用 `util::codec`（定长/变长）而不是 protobuf-lite。
+- 控制面**要**用 protoc + protobuf-lite 生成（不再手写 C++ 结构），因此构建链新增一条可选依赖：
+  `UVPP_PROTOBUF=ON` 才编控制面协议；OFF 时库仍可构建，只是协议层不导出（与 `UVPP_REDIS`/`UVPP_POSTGRES` 同策略）。
 - 不做 protobuf 反射、不做 `Any` / `google.protobuf.Timestamp` 等外部依赖类型（时间统一 uint64 毫秒）。
 - 不改传输层与标准协议线格式（§9）。
 - 不为每个服务单独建 `.proto` 包：包只有一个 `uvpp.v1`，服务差异由 `module` + `msg_type` 表达。
@@ -196,7 +201,7 @@ class MessageRegistry {
 
 | 批次 | 内容 | 交付物 | 退出条件 |
 | --- | --- | --- | --- |
-| **P1** | 公共层：`uvpp::proto`（Envelope/ModulePacket/Registry/上限）+ `proto/uvpp/v1/{envelope,common}.proto`；`p2p_wire.h` 收口到公共层（线格式不变） | `include/uvpp/proto/{wire,envelope,registry}.h`、`src/proto/*.cc`、`proto/uvpp/v1/*.proto`、`scripts/ci/check_proto_frozen.py`、`tests/unit/proto/*` | 往返/golden/坏输入（截断、超长 varint、超上限、未知字段、未知 module）全绿；`p2p_wire` 既有用例一条不改全绿；OFF 构建零第三方依赖 |
+| **P1** | 控制面公共层：`proto/uvpp/v1/{envelope,common}.proto` + `protoc` 生成 + `uvpp::proto`（Envelope/ModulePacket/Registry/上限）；`UVPP_PROTOBUF` 开关；`p2p_wire.h` 保持自有实现（数据面不换） | `include/uvpp/proto/{envelope,registry}.h`、`proto/uvpp/v1/*.proto`、`cmake/modules/proto.cmake`、`scripts/ci/check_proto_frozen.py`、`tests/unit/proto/*` | 往返/坏输入（截断、超上限、未知字段、未知 module）全绿；`protoc` 生成的类型与 `.proto` 一致；`UVPP_PROTOBUF=OFF` 时库仍全量构建与测试通过 |
 | **P2** | `registry` + `config` 值编码切 protobuf（双读单写） | `proto/uvpp/v1/{registry,config}.proto`、`src/registry/redis_store.cc`、`src/config/redis_cache.cc`、对应测试 | 新旧值互读、旧写新读不崩、开关 OFF 回到文本编码；S1/S2 既有用例全绿 |
 | **P3** | `pcdn::resource` 值编码 + 控制消息切 protobuf；`resource_protocol.h` 信封退化为 `Envelope(module=index)` 的薄封装 | `proto/uvpp/v1/index.proto`、`src/pcdn/resource/redis_index.cc`、`resource_protocol.cc`、测试 | 值往返、控制消息往返、**piece 裸负载不变**、4 MiB 上限生效；S3 用例全绿 |
 | **P4** | `heat` + `deploy`：上报、规划、任务、租约、死信消息切 protobuf | `proto/uvpp/v1/{heat,deploy}.proto`、`src/pcdn/resource/{heat_aggregate,planner,deploy_dispatcher}.cc`、测试 | S4/S5 用例全绿；任务 payload 双读兼容 |
@@ -242,6 +247,7 @@ class MessageRegistry {
 | TLS / HTTP/1.1 / WebSocket 帧 / QUIC | 标准协议，且由 OpenSSL / 自研栈实现；统一层只在**其内部负载**上生效 |
 | TCP 长度前缀、WS 一帧一包、QUIC stream 边界 | 这是**分帧**，不是消息语义；各传输保留自己的分帧 |
 | UVNP v2 Binder / Probe（`p2p_wire.h`） | 定长 24/40 字节、每秒数万包的热路径；protobuf 会膨胀且破坏既有冻结契约（`docs/PROTOBUF.md`） |
+| P2P 数据面（客户端/SDK 之间的直连协议） | 走 `util::codec` 自定义二进制：定长优先、零拷贝视图、每秒数万包；protobuf 的逐字段复制与信封开销在这里是纯亏（§11） |
 | KCP 内部头（`kcp_v2`） | 传输内部 ARQ 头，不对外 |
 | Redis RESP / PostgreSQL wire | 数据库协议，不是我们的消息 |
 | PCDN piece 负载 | 裸字节传输，二次封装纯亏；只统一「请求/响应头」 |
@@ -257,3 +263,39 @@ class MessageRegistry {
 | `PLAN-SIGNALING.md` §14 | L1 的 `SignalingPacket` 收敛为「`module=signaling` 的 Envelope」特例；L9 与本文 P6 合并交付 `uvppd` |
 | `PLAN-PCDN-SERVICES.md` | S1–S5 已交付的服务在 P2–P4 做「值编码换 protobuf」的改造；S6/S6b 的会话内核不改 |
 | `PLAN-REDIS.md` | Redis 键名与结构不变，只换 **value** 的编码；键计划仍是纯函数 |
+
+---
+
+## 11. 运行时分档（2026-12-29 决策）
+
+**决策**：客户端 / 移动端与信令服务之间**完全使用 protobuf-lite**；客户端与 SDK 之间的 **P2P 通信使用
+`util::codec` 的二进制自定义协议**（不用 protobuf）。PCDN 后端各服务之间沿用同一套 protobuf-lite 消息。
+
+| 路径 | 线格式 / 运行时 | 为什么 |
+| --- | --- | --- |
+| 客户端 / 移动端 ↔ 信令服务（Access） | **protobuf-lite**，`protoc` 生成 | 跨语言（C++/Kotlin/Swift/JS）共用一份 schema；字段演进由工具保证；消息不大，lite 的 200–500 KB/ABI 可接受 |
+| 信令 Access ↔ Signaling、Signaling ↔ 业务服务 | **protobuf-lite**（P0 进程内同一套消息类型，P1 换 gRPC 时不改） | 与任务书 §12.4 的 gRPC 边界一致；进程内调用零序列化，拆进程后天然可复用 |
+| PCDN 后端服务互调（registry/config/index/heat/deploy） | **protobuf-lite** | 一套 schema、一套注册表；Redis/PG 的 value 也用它，跨进程可读 |
+| 客户端 / SDK ↔ 客户端 / SDK（P2P 数据面） | **`util::codec` 自定义二进制**（定长优先 + 零拷贝视图） | 每秒数万包、弱网、包体敏感；protobuf 的逐字段复制与两层信封在这里是纯亏 |
+| UVNP v2 Binder / Probe | 保持既有 `p2p_wire.h` 定长布局 | 冻结契约，不改 |
+| STUN/TURN/ICE、TLS/HTTP/WS/QUIC、KCP 头、Redis RESP、PG wire、piece 负载 | 不改 | 标准协议 / 分帧 / 裸负载 |
+
+**这条分档的后果（必须一起落地，否则只做一半）**
+
+1. **构建链新增可选依赖**：`UVPP_PROTOBUF=ON` 时用 `protoc`（host 工具）生成 C++ 代码并入 `uvpp::proto`；
+   `OFF` 时库照常全量构建与测试（协议层不导出）。Android/iOS 交叉编译要单独准备 host `protoc`，
+   这是本决策唯一的硬成本，写进 `DEPLOYMENT.md`。
+2. **移动端体积预算**：lite 运行时 + 生成代码按 **≤ 400 KB/ABI** 设门禁；CI 对每 ABI 的 `.so`/`.a` 做增量比对，
+   超阈值失败；用 `nm --size-sort` / `bloaty` 出 top 符号。
+3. **protobuf 不进 UI 层**：Java/Kotlin 与 Swift 层不链 protobuf，SDK 对外只暴露不透明句柄 + 字节缓冲；
+   protobuf 只活在 C++ 内核。这样 dex 与 Swift 侧体积增量为 0，也免掉 R8 keep 规则。
+4. **lite 的排障缺口要补**：lite 没有 `TextFormat`/`DebugString`/反射 JSON，因此在服务端（可用 full 或
+   单独 dump 工具）提供「按 schema 打印」的离线工具，抓包排查依赖它。
+5. **P2P 数据面的 codec 口径要钉死**：字段布局、字节序（`_be`/`_le` 后缀规范沿用 v5.x 的命名口径）、
+   版本号与未知字段策略，写进 `PLAN-CODEC.md` 与 `ARCH` 的对应章节；**不允许**为了省事在 P2P 报文里塞 protobuf。
+6. **两边共享枚举与字段语义**：即使 P2P 不用 protobuf，`client_id`/`session_id`/错误码/端点等语义仍来自同一份
+   `common.proto` 的定义（代码里用 codec 表达，不重新发明语义），避免「控制面一套码、数据面另一套码」。
+
+**代价与收益的直白结论**：这套分档换来的是「控制面 schema 驱动 + 跨语言一致」和「数据面零拷贝 + 最小包体」，
+代价是仓库里同时存在两套序列化实现（protobuf-lite 与 `util::codec`）。界线必须清楚：**按消息类型分，
+不按心情分**——凡是「人对人」的控制消息走 protobuf-lite，凡是「机器对机器、每毫秒都在跑」的数据报文走 codec。

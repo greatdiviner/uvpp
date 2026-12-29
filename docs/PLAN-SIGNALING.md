@@ -516,6 +516,9 @@ ICE restart（重建 Agent 即可）、DTLS-SRTP（§18）。
    **信令不单独立一套 proto**：全后端共用 `docs/PLAN-PROTOBUF.md` 的 `proto/uvpp/v1/` 与 `uvpp::proto`
    公共层，`SignalingPacket` 收敛为「`module = signaling` 的 `Envelope`」特例（外层 `EnvelopeHeader`
    ↔ `SignalingHeader`，中层 `ModulePacket` ↔ `TenantPacket`），这样 PCDN 各服务与信令是同一套嵌套。
+   运行时按 `PLAN-PROTOBUF.md` §11 分档：**客户端/移动端 ↔ 信令、Access ↔ Signaling、Signaling ↔ 业务**
+   一律 `protobuf-lite`（`protoc` 生成）；**客户端与 SDK 之间的 P2P 数据面**走 `util::codec` 自定义二进制，
+   信令对 P2P 报文只当不透明 bytes 转发，不解析、不重编码。
 2. **竞速只按 `RTT1+RTT2`，冠军确定后才 Register**（任务书 §7.3 唯一默认实现）：
    `t1` = 传输建连，`t2` = `HandshakeRequest→Response`；败者在 Handshake 后立即关闭、不发 Register，
    因此不产生注册会话与孤儿路由。`t3` 与 `T=t1+t2+t3` 只进监控与接入点质量分，不参与排名。
