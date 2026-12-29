@@ -37,3 +37,18 @@ message Endpoint {
   string zone = 6;
   string isp = 7;
 }
+
+// proto3 （3.12）没有标量 presence 的 `optional`，而多个模块的 C++ 字段是
+// std::optional：0 是合法值（load = 0 表示没有连接），不能拿 0 当"没写"。
+// 所以用一层单字段包装：消息字段自身带 presence，语义无损。
+message U8Value {
+  uint32 value = 1;  // 取值 0..255，越界即坏数据
+}
+
+message U32Value {
+  uint32 value = 1;
+}
+
+message U64Value {
+  uint64 value = 1;
+}

@@ -15,10 +15,21 @@
 
 #include <uvpp/pcdn/resource/resource_codec.h>
 
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#include <uvpp/pcdn/resource/deploy_wire_proto.h>
+#include <uvpp/pcdn/resource/wire_proto.h>
+#endif
+
 
 namespace uvpp {
 namespace pcdn {
 namespace resource {
+// 旧 TLV 编解码器（本文件后半实现）：先声明，供上面的统一出口调用。
+Result<std::vector<std::uint8_t>> EncodeDeployBlockRequestLegacy(const DeployBlockRequest& request);
+Result<DeployBlockRequest> DecodeDeployBlockRequestLegacy(std::span<const std::uint8_t> payload);
+Result<std::vector<std::uint8_t>> EncodeDeployBlockResponseLegacy(const DeployBlockResponse& response);
+Result<DeployBlockResponse> DecodeDeployBlockResponseLegacy(std::span<const std::uint8_t> payload);
+
 namespace {
 
 bool IsZeroDigest(const Digest& digest) noexcept {
@@ -36,6 +47,58 @@ TlvLimits DeployLimits() {
   limits.max_bytes = 1u << 20;
   return limits;
 }
+
+namespace {
+
+// P4 的值层统一出口：旧 TLV 契约不变（对外仍可被老节点解析），在尾部追加一份 protobuf 副本。
+// 读侧有副本解副本、没副本回落旧 TLV；`FindProtoCopy` 返回 `UV_EPROTO` 时说明值已被破坏，
+// 宁可当损坏也不当成"旧值"猜（与 P3a 同口径）。
+Result<std::vector<std::uint8_t>> BuildRequestValue(const DeployBlockRequest& request) {
+  auto legacy = EncodeDeployBlockRequestLegacy(request);
+  if (!legacy) return legacy;
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  auto proto = EncodeDeployRequestProto(request);
+  if (!proto) {
+    // 副本都编不出来时退回旧值：请求本身是合法的（legacy 已校验），没必要让写侧失败。
+    return legacy;
+  }
+  return AppendDeployProtoCopy(std::span<const std::uint8_t>(legacy.value()), proto.value());
+#else
+  return legacy;
+#endif
+}
+
+Result<std::vector<std::uint8_t>> BuildResponseValue(const DeployBlockResponse& response) {
+  auto legacy = EncodeDeployBlockResponseLegacy(response);
+  if (!legacy) return legacy;
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  auto proto = EncodeDeployResponseProto(response);
+  if (!proto) return legacy;
+  return AppendDeployProtoCopy(std::span<const std::uint8_t>(legacy.value()), proto.value());
+#else
+  return legacy;
+#endif
+}
+
+Result<DeployBlockRequest> DecodeRequestValue(std::span<const std::uint8_t> payload) {
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  auto copy = FindProtoCopy(payload);
+  if (copy) return DecodeDeployRequestProto(copy.value());
+  if (copy.error() != UV_ENOENT) return Error(copy.error());
+#endif
+  return DecodeDeployBlockRequestLegacy(payload);
+}
+
+Result<DeployBlockResponse> DecodeResponseValue(std::span<const std::uint8_t> payload) {
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  auto copy = FindProtoCopy(payload);
+  if (copy) return DecodeDeployResponseProto(copy.value());
+  if (copy.error() != UV_ENOENT) return Error(copy.error());
+#endif
+  return DecodeDeployBlockResponseLegacy(payload);
+}
+
+}  // namespace
 
 Result<std::vector<std::uint8_t>> EncodeSourceNode(const SourceNode& node) {
   TlvWriter writer;
@@ -133,7 +196,7 @@ Result<DeployPlan> ValidateDeployRequest(const DeployBlockRequest& request) {
   return plan;
 }
 
-Result<std::vector<std::uint8_t>> EncodeDeployBlockRequest(const DeployBlockRequest& request) {
+Result<std::vector<std::uint8_t>> EncodeDeployBlockRequestLegacy(const DeployBlockRequest& request) {
   auto plan = ValidateDeployRequest(request);
   if (!plan) return Error(plan.error());
   TlvWriter writer(nullptr, DeployLimits());
@@ -156,7 +219,7 @@ Result<std::vector<std::uint8_t>> EncodeDeployBlockRequest(const DeployBlockRequ
   return writer.take();
 }
 
-Result<DeployBlockRequest> DecodeDeployBlockRequest(std::span<const std::uint8_t> payload) {
+Result<DeployBlockRequest> DecodeDeployBlockRequestLegacy(std::span<const std::uint8_t> payload) {
   TlvReader reader(payload, DeployLimits());
   DeployBlockRequest request;
   request.block_size = 0;
@@ -274,7 +337,7 @@ Result<void> ValidateDeployResponse(const DeployBlockResponse& response, const D
   return {};
 }
 
-Result<std::vector<std::uint8_t>> EncodeDeployBlockResponse(const DeployBlockResponse& response) {
+Result<std::vector<std::uint8_t>> EncodeDeployBlockResponseLegacy(const DeployBlockResponse& response) {
   TlvWriter writer(nullptr, DeployLimits());
   writer.digest(0x0001, response.file_id_sha256)
       .u32(0x0002, response.block_id)
@@ -292,7 +355,7 @@ Result<std::vector<std::uint8_t>> EncodeDeployBlockResponse(const DeployBlockRes
   return writer.take();
 }
 
-Result<DeployBlockResponse> DecodeDeployBlockResponse(std::span<const std::uint8_t> payload) {
+Result<DeployBlockResponse> DecodeDeployBlockResponseLegacy(std::span<const std::uint8_t> payload) {
   TlvReader reader(payload, DeployLimits());
   DeployBlockResponse response;
   bool has_succeeded = false;
@@ -608,6 +671,27 @@ Result<bool> NeedsContentDecoding(std::string_view content_encoding) {
   // 未知编码宁可失败：把压缩数据当明文算 hash，会得到一个"永远对不上"的块，
   // 然后被表决系统当成坏节点。
   return Error(UV_ENOTSUP);
+}
+
+// ---------------------------------------------------------------------------
+// 公开入口（P4）：写侧"旧 TLV + protobuf 副本"，读侧"有副本解副本、否则解旧 TLV"。
+// 契约不变：调用方仍然拿到/交出同一份字节，不需要知道当前构型。
+// ---------------------------------------------------------------------------
+
+Result<std::vector<std::uint8_t>> EncodeDeployBlockRequest(const DeployBlockRequest& request) {
+  return BuildRequestValue(request);
+}
+
+Result<DeployBlockRequest> DecodeDeployBlockRequest(std::span<const std::uint8_t> payload) {
+  return DecodeRequestValue(payload);
+}
+
+Result<std::vector<std::uint8_t>> EncodeDeployBlockResponse(const DeployBlockResponse& response) {
+  return BuildResponseValue(response);
+}
+
+Result<DeployBlockResponse> DecodeDeployBlockResponse(std::span<const std::uint8_t> payload) {
+  return DecodeResponseValue(payload);
 }
 
 }  // namespace resource

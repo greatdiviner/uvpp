@@ -6031,3 +6031,26 @@ RequestId | Status | PayloadLength`），与其它控制面服务各写一套信
 **payload 不再是零拷贝**：protobuf 解析必然拷贝，`Envelope` 新增 `owned_payload` 承载这份拷贝，
 `payload` 指向它；OFF 构型仍零拷贝指向输入。若将来要回零拷贝，正确做法是让调用方直接持有
 `v1::Envelope`，而不是让 `Envelope` 再借一份 span。
+
+### v5.85.0：heat / deploy 消息切 protobuf（PLAN-PROTOBUF §5 P4）
+
+**deploy**：`DeployBlockRequest`/`DeployBlockResponse` 的线上值是资源面信封的 payload。沿用 P3a 的
+"副本骑在额外 TLV 字段上"：
+
+    <旧 TLV 字段…> <00FF | len | v1::DeployBlockRequest>
+
+与索引值的**唯一差别是上限**：deploy 旧层单字段 64 KiB、整包 1 MiB（`DeployLimits()`）。副本超过
+64 KiB 时 `AppendDeployProtoCopy` 原样返回旧值——老读侧会把超长字段判成
+`field_length_above_limit_is_msgsize`，在滚动升级窗口里等于断服务。宁可这一条不带副本
+（老节点照读、新节点回落旧码），也不能让对端解析失败。
+
+**heat**：两条路各走各的。
+- 上报（`HeatReport`）此前**没有**线上编码，本批新加 `EncodeHeatReport`/`DecodeHeatReport`；
+  `HeatDelta` 存结构化 `HeatKey`（kind/group/index/file 摘要），key 文本只是 Redis ZSET 的成员表示，
+  不进线上格式。
+- 分片元数据（`ShardMeta`）走 registry 那套形态：同一 `HSET` 里旧文本字段 `t60/t300/t3600/top/rollup`
+  照旧写，再挂一个 `v2` 二进制字段；读侧先找 `v2`，没有才回落文本。`initialized` 不进编码——
+  它由"读出空 HASH"判定，存两份状态位只会制造两个真相。
+
+**P4 没碰 `rpc.h` 的 push/pull 容器**：那是 UVR1 帧，和 signaling 共用改动面，留到 P5 一起换，
+省一次全量回归。本批换的是 deploy 的**内容**，P5 换的是它的**容器**。

@@ -10,6 +10,9 @@
 
 #include <uvpp/core/hash.h>
 #include <uvpp/pcdn/resource/deploy.h>
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#include <uvpp/pcdn/resource/deploy_wire_proto.h>
+#endif
 #include <uvpp/pcdn/resource/layout.h>
 
 #include <cstdint>
@@ -78,13 +81,29 @@ UVPP_TEST(block_deploy, deploy_type_only_accepts_zero_and_one) {
   request.deploy_type = static_cast<DeployType>(2);
   CHECK_EQ(uvpp::pcdn::resource::EncodeDeployBlockRequest(request).error(), UV_EINVAL);
 
-  // 解码侧：手工构造 DeployType=255 的载荷，必须 UV_EINVAL 而不是降级为默认值。
+#if defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF
+  // protobuf 构型：手工构造 `deploy_type = 2`（字段 10，varint），解码必须拒，
+  // 且按"未知枚举 == UV_ENOTSUP"的口径（与 registry/index 同一条规则），不降级成默认值。
+  // 先拿一条合法 protobuf 请求，再在尾部追加 `deploy_type = 2`（字段 10，varint）。
+  // protobuf 对同一标量字段后者覆盖前者，所以解出来就是一个未定义的 DeployType。
+  auto proto = uvpp::pcdn::resource::EncodeDeployRequestProto(MakeHttpRequest());
+  CHECK_TRUE(proto.has_value());
+  std::vector<std::uint8_t> payload = *proto;
+  payload.push_back(0x50);
+  payload.push_back(0x02);
+  // 未知 DeployType -> UV_ENOTSUP（与 registry/index 同一条规则），不降级成默认值。
+  CHECK_EQ(uvpp::pcdn::resource::DecodeDeployRequestProto(payload).error(), UV_ENOTSUP);
+  // 喂给公开解码器时更早失败：这些字节没有 0x00FF 副本 -> 走旧 TLV 解析 -> UV_EPROTO。
+  CHECK_EQ(uvpp::pcdn::resource::DecodeDeployBlockRequest(payload).error(), UV_EPROTO);
+#else
+  // 旧定长 TLV 构型：手工把 DeployType=255 塞进载荷，必须 UV_EINVAL 而不是降级为默认值。
   auto encoded = uvpp::pcdn::resource::EncodeDeployBlockRequest(MakeHttpRequest());
   CHECK_TRUE(encoded.has_value());
   std::vector<std::uint8_t> payload = *encoded;
   // 最后一个字段就是 0x000A + len 1 + value；把 value 改成 255。
   payload.back() = 0xFF;
   CHECK_EQ(uvpp::pcdn::resource::DecodeDeployBlockRequest(payload).error(), UV_EINVAL);
+#endif
 }
 
 UVPP_TEST(block_deploy, request_requires_source_by_type) {

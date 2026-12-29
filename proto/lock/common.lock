@@ -14,3 +14,9 @@ message Error
   code uint32 1
   message string 2
   retry_after_ms uint64 3
+message U32Value
+  value uint32 1
+message U64Value
+  value uint64 1
+message U8Value
+  value uint32 1

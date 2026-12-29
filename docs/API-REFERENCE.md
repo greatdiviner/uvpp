@@ -2411,6 +2411,35 @@ SET uvpp:config:doc:<ns>:<key> <0x00 || v1::ConfigCacheValue> PX <ttl>
 用例：`tests/unit/registry/test_registry_wire_proto.cc`（6 项）、`tests/unit/config/test_config_wire_proto.cc`（6 项），
 仅 `UVPP_WIRE_PROTOBUF=1` 时编入 `uvpp_tests`。
 
+### 消息编码：deploy / heat（P4，`UVPP_WIRE_PROTOBUF`，默认 ON）
+
+**deploy**（`include/uvpp/pcdn/resource/deploy_wire_proto.h`）— 资源面信封的 payload 值：
+
+```text
+<旧 TLV 字段…> <00FF | len u32_be | v1::DeployBlockRequest>   // 请求
+<旧 TLV 字段…> <00FF | len u32_be | v1::DeployBlockResponse>  // 响应
+```
+
+| 接口 | 说明 |
+| --- | --- |
+| `kDeployProtoCopyMaxBytes = 64 KiB` | 副本上限（= 旧 TLV 层单字段上限） |
+| `EncodeDeployRequestProto` / `DecodeDeployRequestProto` | 写侧校验同 `ValidateDeployRequest`（类型/布局常量/块号/必填）；解侧坏字节 `UV_EPROTO`、未知 `DeployType` `UV_ENOTSUP`、缺必填 `UV_EINVAL` |
+| `EncodeDeployResponseProto` / `DecodeDeployResponseProto` | `succeeded`/`deploy_error_code` 用 `U32Value` 保 presence；`succeeded > 1` 或非法错误码 `UV_EPROTO` |
+| `AppendDeployProtoCopy(legacy, body)` | 在旧值尾部追加副本；**副本 > 64 KiB 或总长 > 1 MiB 时原样返回旧值**（不让老读侧判超限） |
+
+公开的 `EncodeDeployBlockRequest` / `DecodeDeployBlockRequest` / `EncodeDeployBlockResponse` /
+`DecodeDeployBlockResponse` 仍是主入口：写侧自动追加副本，读侧有副本解副本、没副本解旧 TLV。
+
+**heat**（`include/uvpp/pcdn/resource/heat_wire_proto.h`）：
+
+| 接口 | 说明 |
+| --- | --- |
+| `EncodeHeatReport` / `DecodeHeatReport` | `HeatReport` 的线上编码（本批新增，此前没有字节契约）；空 `node_id`、非法 `HeatKey`、>4096 条 delta 拒 |
+| `EncodeShardMetaProto` / `DecodeShardMetaProto` | Redis HASH 的 `v2` 字段（`kShardMetaProtoField`）；`initialized` 不进编码 |
+| `kHeatReportMaxBytes = 4 MiB` | 单条上报上限 |
+
+用例见 `tests/unit/pcdn/test_deploy_heat_wire_proto.cc`（9 项，仅 `UVPP_WIRE_PROTOBUF=1` 时编入）。
+
 ### 资源面控制信封：`resource_protocol.h`（P3b，`UVPP_PROTOBUF`）
 
 `pcdn::resource` 的控制信封按构型两态，**C++ 接口不变**（`Header`/`Envelope`/`PeekHeader`/

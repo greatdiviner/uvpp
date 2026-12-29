@@ -39,6 +39,8 @@
 #include <uvpp/pcdn/resource/resource_codec.h>
 #include <uvpp/pcdn/resource/resource_protocol.h>
 #if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#include <uvpp/pcdn/resource/deploy_wire_proto.h>
+#include <uvpp/pcdn/resource/heat_wire_proto.h>
 #include <uvpp/pcdn/resource/wire_proto.h>
 #endif
 #include <uvpp/pcdn/transfer.h>

@@ -34,6 +34,33 @@
 - **`MmapSink` 过滤**：`MmapSink::Options` 新增 `level` 与 `tag_prefixes`，与 File/Console 一致。
 - 文档：`docs/API-REFERENCE.md` 日志章节新增「按进程 × 模块路由」小节与示例。
 
+## 5.85.0 — 2026-12-30
+
+### 新增
+
+- **heat / deploy 消息切 Protobuf（P4，`docs/PLAN-PROTOBUF.md` §5/§6）**
+  - schema：`proto/uvpp/v1/deploy.proto`（`enum DeployType` 0–1、`enum DeployErrorCode` 0–11、
+    `SourceNode`、`DeployBlockRequest`、`DeployBlockResponse`）与 `proto/uvpp/v1/heat.proto`
+    （`enum HeatKind`、`HeatKey`、`HeatDelta`、`HeatReport`、`HeatShardMeta`）。presence 包装
+    `U8Value`/`U32Value`/`U64Value` 从 `index.proto` 上移到 `common.proto`（三个业务 schema 共用）。
+    锁文件增至 7 份。
+  - `include/uvpp/pcdn/resource/deploy_wire_proto.h` + `src/pcdn/resource/deploy_wire_proto.cc`：
+    部署请求/响应往返 + `AppendDeployProtoCopy`（旧 TLV 尾部追加 `0x00FF | len | DeployBlock*`）。
+  - `include/uvpp/pcdn/resource/heat_wire_proto.h` + `src/pcdn/resource/heat_wire_proto.cc`：
+    新增 `EncodeHeatReport`/`DecodeHeatReport`（此前 `HeatReport` 没有线上编码）；
+    `EncodeShardMetaProto`/`DecodeShardMetaProto`，副本写进 Redis HASH 的 `v2` 字段。
+  - `src/pcdn/resource/deploy.cc`：四个公开编解码入口变薄壳，旧 TLV 实现改名 `*Legacy` 留在同文件，
+    写侧"旧字段 + 副本"、读侧"有副本解副本、否则解旧 TLV"。
+  - `src/pcdn/resource/heat_redis_staging.cc`：`SetMeta` 双写（文本字段 + `v2`），`Meta()` 优先 `v2`。
+  - 测试 `tests/unit/pcdn/test_deploy_heat_wire_proto.cc`（9 项）；`test_block_deploy.cc` 的
+    `DeployType=255` 用例按构型分流（protobuf 侧 `UV_ENOTSUP`，旧 TLV 侧 `UV_EINVAL`）。
+
+### 注意
+
+- `AppendDeployProtoCopy` 在副本超过 **64 KiB** 时**不追加**、原样返回旧值：旧 TLV 层单字段上限就是
+  64 KiB，超了会让老读侧判 `field_length_above_limit_is_msgsize`，在升级窗口里等于断服务。
+  `HeatDelta` 存结构化 `HeatKey` 而不是 key 文本（文本形只是 Redis ZSET 成员表示）。
+
 ## 5.84.0 — 2026-12-30
 
 ### 变更

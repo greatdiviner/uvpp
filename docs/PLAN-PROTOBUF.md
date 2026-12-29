@@ -183,8 +183,8 @@ class MessageRegistry {
 | `registry`（S1） | Redis `k=v` 文本记录（`redis_store.h`） | `registry.proto` 的 `NodeInfo` 消息（Redis 值） | P2 |
 | `config`（S2） | Redis 值 `"<entry_rev> <cur_rev> <schema>\n<doc>"` 文本头 + doc 原文 | `config.proto` 的 `ConfigEntry`（doc 仍是不透明 bytes，便于整段校验） | P2 |
 | `index`（S3） | 自定义信封（Magic `0x5550` + MessageType + RequestId + Status + TLV payload）；值编码 `EncodeBlockEntry/FileMeta/ReplicaInfo`（u16 tag + u32 len 定长 TLV） | `index.proto` 值消息 + `Envelope(module=index)` 承载控制消息；**piece 负载保持裸字节**（不二次封装） | P3a ✅ 5.83.0（值）/ P3b ✅ 5.84.0（控制消息）|
-| `heat`（S4） | 上报走资源面信封；聚合落 PG（SQL 表不变） | `heat.proto` 上报/查询消息；PG 表结构不动 | P4 |
-| `deploy`（S5） | 任务 payload 走资源面信封 TLV；push/pull 走 `rpc.h` UVR1 | `deploy.proto` Task/Plan/Lease/DeadLetter；push/pull 的 payload 换成 `Envelope` | P4 |
+| `heat`（S4） | 上报走资源面信封；聚合落 PG（SQL 表不变） | `heat.proto` 上报/查询消息；PG 表结构不动 | P4 ✅ 5.85.0 |
+| `deploy`（S5） | 任务 payload 走资源面信封 TLV；push/pull 走 `rpc.h` UVR1 | `deploy.proto` 请求/响应 + heat 上报；push/pull 的 payload 换成 `Envelope`（推迟到 P5） | P4 ✅ 5.85.0 |
 | `signaling`（S6/S6b/L1） | 对外：Protobuf `SignalingPacket`（L1 计划）；库内：`Envelope` + varint TLV | 对外收敛为 `module=signaling` 的 `Envelope`；库内信封保留（L1 的 Access 转换层） | P5（复用 P1 公共层） |
 | `rpc.h`（UVR1） | 24 B 头 + method 字符串 + opaque payload | 头保留（分帧/取消语义），**payload 定为 `Envelope`**；method 字符串保留兼容 | P5 |
 | `p2p` 协商（UVNP v2） | `p2p_wire.h` proto3 子集（已 protobuf） | 编解码收口到 `uvpp::proto`（不再自带一份 varint），**线格式不变** | P1 |
@@ -205,11 +205,11 @@ class MessageRegistry {
 | **P2** ✅ 5.80.0 | `registry` + `config` 值编码切 protobuf（registry 双写过渡 / config 双读单写） | `proto/uvpp/v1/{registry,config}.proto`、`src/registry/redis_store.cc`、`src/config/redis_cache.cc`、对应测试 | 新旧值互读、旧写新读不崩、开关 OFF 回到文本编码；S1/S2 既有用例全绿 |
 | **P3a** ✅ 5.83.0 | `pcdn::resource` **值编码**切 protobuf（`BlockEntry`/`FileMeta`，副本骑在旧 TLV 的 `0x00FF` 字段上，双写双读） | `proto/uvpp/v1/index.proto`、`src/pcdn/resource/redis_index.cc`、`include/uvpp/pcdn/resource/wire_proto.h` + `.cc`、测试 | 值往返、副本 optional 保留、旧值双读、4 MiB 上限生效；S3 用例全绿；`WIRE=OFF` 字节不变 |
 | **P3b** ✅ 5.84.0 | **控制消息**切 protobuf：`resource_protocol.h` 信封退化为 `uvpp.v1.Envelope(module=MODULE_INDEX)` 的薄封装，`MessageType`→`msg_type`、`Status`→`status` 按数值直传 | `resource_protocol.{h,cc}`、测试 | 控制消息往返、**piece 裸负载不变**、`PeekHeader` 对版本宽容；S3 既有用例全绿 |
-| **P4** | `heat` + `deploy`：上报、规划、任务、租约、死信消息切 protobuf | `proto/uvpp/v1/{heat,deploy}.proto`、`src/pcdn/resource/{heat_aggregate,planner,deploy_dispatcher}.cc`、测试 | S4/S5 用例全绿；任务 payload 双读兼容 |
+| **P4** ✅ 5.85.0 | `heat` + `deploy`：部署请求/响应、heat 上报、heat 分片元数据切 protobuf（副本骑 `0x00FF` / HASH 的 `v2` 字段） | `proto/uvpp/v1/{heat,deploy}.proto`、`deploy_wire_proto.{h,cc}`、`heat_wire_proto.{h,cc}`、`src/pcdn/resource/{deploy,heat_redis_staging}.cc`、测试 | S4/S5 用例全绿；老节点仍能读旧字段；副本超 64 KiB 不追加 |
 | **P5** | `signaling` 对外层收敛 + `rpc.h` payload 换成 `Envelope` | `proto/uvpp/v1/signaling.proto`、`src/signaling/access_session.cc`（L3 内）、`src/rpc/*`、测试 | L1/L3 用例全绿；`rpc` 的 method 兼容用例；旧 `SignalingPacket` 解码器保留一届 |
 | **P6** | `uvppd` 内部角色调用 + 旧编码退役 + 文档收尾 | `apps/uvppd/`、CHANGELOG 退役条目、`docs/PROTOBUF.md` 汇总表、`ARCH` 一章 | 全仓只剩 `uvpp::proto` 一套编解码；`grep -r "EncodeVarint\|tlv::Writer" src/` 无业务侧命中 |
 
-依赖：P1 → P2/P3a（可并行）→ P3b/P4 → P5 → P6。每批固定动作不变（三树全量测试 + 层检查 + 头卫哨 +
+依赖：P1 → P2/P3a（可并行）→ P3b → P4 → P5 → P6。每批固定动作不变（三树全量测试 + 层检查 + 头卫哨 +
 文档 + 版本抬 MINOR + fetch/rebase/push）。
 
 ---
@@ -498,3 +498,47 @@ class MessageRegistry {
 - ON 树（`UVPP_PROTOBUF=ON` + `WIRE=ON`）：**1219 tests, 0 failed**。
 - OFF 默认树：**1278 tests, 0 failed**（= 1273 + 本批新增的分流用例在 OFF 侧的变体）。
 - 层检查：仍只有既有 `include/uvpp/transport/quic.h` 1 条；头卫哨全绿。
+
+### P4（v5.85.0，2026-12-30）heat + deploy
+
+**交付物**
+
+- schema：`proto/uvpp/v1/deploy.proto`（`enum DeployType` 0–1、`enum DeployErrorCode` 0–11、
+  `SourceNode`、`DeployBlockRequest` 11 字段、`DeployBlockResponse` 13 字段）与
+  `proto/uvpp/v1/heat.proto`（`enum HeatKind` 1–2、`HeatKey`、`HeatDelta`、`HeatReport`、`HeatShardMeta`）；
+  `presence` 包装 `U8Value`/`U32Value`/`U64Value` 从 `index.proto` **上移到 `common.proto`**（三处共用，
+  放在某个业务 schema 里会让别的模块被迫 import 它）。锁文件增至 7 份。
+- 桥：`include/uvpp/pcdn/resource/deploy_wire_proto.h` + `.cc`（`EncodeDeployRequestProto` /
+  `DecodeDeployRequestProto` / `EncodeDeployResponseProto` / `DecodeDeployResponseProto` /
+  `AppendDeployProtoCopy`，`kDeployProtoCopyMaxBytes = 64 KiB`）；
+  `include/uvpp/pcdn/resource/heat_wire_proto.h` + `.cc`（`EncodeHeatReport` / `DecodeHeatReport` /
+  `EncodeShardMetaProto` / `DecodeShardMetaProto`，`kShardMetaProtoField = "v2"`）。三个头由 `<uvpp/pcdn.h>` 条件纳入。
+- 落地点：
+  - `src/pcdn/resource/deploy.cc`：公开的 `EncodeDeployBlockRequest`/`DecodeDeployBlockRequest`/
+    `EncodeDeployBlockResponse`/`DecodeDeployBlockResponse` 变薄壳，走 `BuildRequestValue`/
+    `BuildResponseValue`/`DecodeRequestValue`/`DecodeResponseValue`；旧 TLV 编解码器改名 `*Legacy` 留在同文件，
+    仍是"读老值"和"读混合值"的实际解码器。
+  - `src/pcdn/resource/heat_redis_staging.cc`：`SetMeta` 在同一 `HSET` 里追加 `v2`（双写），
+    `Meta()` 先找 `v2` 命中就按 protobuf 解、没命中回落文本字段。
+- 测试：`tests/unit/pcdn/test_deploy_heat_wire_proto.cc` 9 项（请求/响应全字段往返、`requested_at`
+  presence、混合值里旧字段原样保留且旧解码器仍能解、副本超 64 KiB 不追加、写侧 4 条拒绝、坏字节、
+  上报往返与拒绝、分片元数据往返）；`tests/unit/pcdn/test_block_deploy.cc` 的"DeployType=255"用例按构型分流。
+
+**与 §6 计划表的偏差（以落地实现为准）**
+
+- **P4 只做 deploy 请求/响应 + heat 上报/元数据，不碰 `rpc.h` 的 push/pull**。计划表把"push/pull 的
+  payload 换成 `Envelope`"也放在 P4，但那是 `rpc.h`（UVR1 帧）的事，与 signaling 共用同一批改动面，
+  放到 **P5** 一起做更省一次全量回归；本批把 deploy 的**内容**换了，`rpc` 的**容器**在 P5 换。
+- **副本超 64 KiB 时策略是"不追加"而不是"报错"**。旧 TLV 层给单字段 64 KiB / 整包 1 MiB
+  （`DeployLimits()`），副本一旦超过 64 KiB，老读侧会判 `field_length_above_limit_is_msgsize` ——
+  升级窗口里等于断服务。所以 `AppendDeployProtoCopy` 在超限时原样返回旧值：宁可这一条不带副本
+  （老节点照样能读、新节点回落旧码），也不能让对端解析失败。
+- **heat 上报是新增编码，不是迁移**。`HeatReport` 之前只存在于进程内（没有字节契约），
+  本批给它补上 `EncodeHeatReport`/`DecodeHeatReport`（直接 protobuf 字节，没有旧格式要兼容）。
+- **`HeatDelta` 存结构化 `HeatKey` 而不是 key 文本**。文本形（`p:<16hex>:<idx>` / `f:<32hex>`）
+  只是 Redis ZSET 的成员表示，线上传结构化字段更省字节也没有解析歧义；两边转换由
+  `EncodeHeatKey`/`ParseHeatKey` 负责，proto 不存冗余文本。
+- **`ShardMeta.initialized` 不进 protobuf**：它表示"这条 meta 是否真的存在过"，由"读出空 HASH"
+  判定；编码里再存一份状态位只会制造两个真相。
+- **未知 `DeployType` 在 protobuf 侧报 `UV_ENOTSUP`**（与 registry/index 同一条规则），
+  而旧 TLV 侧报 `UV_EINVAL`；两种情况都拒，不降级成默认值。

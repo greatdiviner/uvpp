@@ -53,21 +53,6 @@ enum ReplicaState {
   REPLICA_STATE_DELETING = 6;
 }
 
-// proto3 （3.12）没有标量 presence 的 `optional`，而这些字段在 C++ 侧是
-// std::optional：0 是合法值（load = 0 表示没有连接），不能拿 0 当"没写"。
-// 所以用一层单字段包装：消息字段自身带 presence，语义无损。
-message U8Value {
-  uint32 value = 1;  // 取值 0..255，越界即坏数据
-}
-
-message U32Value {
-  uint32 value = 1;
-}
-
-message U64Value {
-  uint64 value = 1;
-}
-
 // 一个 block 的副本记录（§4.4）。字段号与旧 TLV tag 一一对应（0x0101 → 1）。
 message ReplicaInfo {
   bytes node_id = 1;

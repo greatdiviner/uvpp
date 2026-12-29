@@ -1,0 +1,25 @@
+package uvpp.v1
+enum HeatKind
+  HEAT_KIND_UNSPECIFIED 0
+  HEAT_KIND_PIECE 1
+  HEAT_KIND_FILE 2
+message HeatDelta
+  key HeatKey 1
+  hits uint64 2
+  bytes uint64 3
+message HeatKey
+  kind HeatKind 1
+  group uint64 2
+  index uint32 3
+  file_id_sha256 Digest 4
+message HeatReport
+  node_id string 1
+  epoch uint64 2
+  seq uint64 3
+  deltas repeatedHeatDelta 4
+message HeatShardMeta
+  tick_60s uint64 1
+  tick_300s uint64 2
+  tick_3600s uint64 3
+  top_projected_at uint64 4
+  rollup_flushed_at uint64 5

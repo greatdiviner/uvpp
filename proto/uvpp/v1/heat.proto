@@ -1,0 +1,62 @@
+// uvpp.v1 heat messages: node heat reports and the heat shard metadata that the
+// aggregator keeps in Redis (docs/PLAN-PROTOBUF.md §5 P4).
+//
+// Two storage forms:
+//
+//   * HeatReport — the wire payload a node sends to the aggregator
+//     (`uvpp::pcdn::resource::EncodeHeatReport`), carried as protobuf bytes.
+//   * HeatShardMeta — the Redis HASH of one shard: the legacy text fields
+//     `t60/t300/t3600/top/rollup` are still written (dual write) and the
+//     protobuf copy rides in the extra `v2` field, exactly like registry (P2),
+//     so a rolling upgrade never loses the tick clock.
+//
+// Frozen contract: field numbers and enum values are append-only and are
+// checked by scripts/ci/check_proto_frozen.py against proto/lock/*.lock.
+
+syntax = "proto3";
+
+package uvpp.v1;
+
+import "uvpp/v1/common.proto";
+
+option optimize_for = LITE_RUNTIME;
+
+// pcdn::heat::HeatKind. Values match the C++ enum exactly (0 is invalid).
+enum HeatKind {
+  HEAT_KIND_UNSPECIFIED = 0;
+  HEAT_KIND_PIECE = 1;
+  HEAT_KIND_FILE = 2;
+}
+
+// pcdn::heat::HeatKey: structured key (the text form `p:<hex>:<idx>` / `f:<hex>`
+// stays the Redis/ZSET member, see EncodeHeatKey; this message never stores it).
+message HeatKey {
+  HeatKind kind = 1;
+  uint64 group = 2;              // kPiece: block hash
+  uint32 index = 3;              // kPiece: piece index
+  Digest file_id_sha256 = 4;     // kFile
+}
+
+// One `(key, hits, bytes)` delta inside a report.
+message HeatDelta {
+  HeatKey key = 1;
+  uint64 hits = 2;
+  uint64 bytes = 3;
+}
+
+// pcdn::resource::HeatReport: one node increment report (every ~5 s).
+message HeatReport {
+  string node_id = 1;
+  uint64 epoch = 2;
+  uint64 seq = 3;                 // monotonic within one (node, epoch)
+  repeated HeatDelta deltas = 4;
+}
+
+// pcdn::resource::ShardMeta: window tick clock + projection/rollup timestamps.
+message HeatShardMeta {
+  uint64 tick_60s = 1;
+  uint64 tick_300s = 2;
+  uint64 tick_3600s = 3;
+  uint64 top_projected_at = 4;
+  uint64 rollup_flushed_at = 5;
+}

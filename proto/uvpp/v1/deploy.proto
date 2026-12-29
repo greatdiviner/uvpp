@@ -1,0 +1,80 @@
+// uvpp.v1 deploy messages: the PCDN resource-plane deploy request/response that
+// rides inside resource_protocol's Envelope payload (docs/PLAN-PROTOBUF.md §5 P4).
+//
+// Wire form: the payload of a `DeployBlockRequest` / `DeployBlockResponse`
+// envelope is `<legacy TLV fields…> <00FF | len | this message>` — the protobuf
+// copy rides as one extra TLV field (tag 0x00FF), so an old node keeps parsing
+// the legacy fields (§3.2 rule 1 "skip unknown tag") while a new node takes the
+// protobuf copy. Same transitional shape as index.proto (P3a).
+//
+// Frozen contract: field numbers and enum values are append-only and are
+// checked by scripts/ci/check_proto_frozen.py against proto/lock/*.lock.
+
+syntax = "proto3";
+
+package uvpp.v1;
+
+import "uvpp/v1/common.proto";
+
+option optimize_for = LITE_RUNTIME;
+
+// pcdn::resource::DeployType (§6.1). Values match the C++ enum exactly.
+enum DeployType {
+  DEPLOY_TYPE_HTTP = 0;  // metric service gives the source URL, node pulls it
+  DEPLOY_TYPE_P2P = 1;   // a source node that already has the block feeds the bytes
+}
+
+// pcdn::resource::DeployErrorCode (§6.3). Values match the C++ enum exactly.
+enum DeployErrorCode {
+  DEPLOY_ERROR_OK = 0;
+  DEPLOY_ERROR_SOURCE_UNREACHABLE = 1;
+  DEPLOY_ERROR_SOURCE_FORBIDDEN = 2;
+  DEPLOY_ERROR_SOURCE_NOT_FOUND = 3;
+  DEPLOY_ERROR_RANGE_UNSUPPORTED = 4;
+  DEPLOY_ERROR_LENGTH_MISMATCH = 5;
+  DEPLOY_ERROR_HASH_MISMATCH = 6;
+  DEPLOY_ERROR_ENCODE_DECODE_ERROR = 7;
+  DEPLOY_ERROR_STORAGE_ERROR = 8;
+  DEPLOY_ERROR_TIMEOUT = 9;
+  DEPLOY_ERROR_CANCELED = 10;
+  DEPLOY_ERROR_INTERNAL = 11;
+}
+
+// pcdn::resource::SourceNode: a peer that already holds the block (DeployType=1).
+message SourceNode {
+  string node_id = 1;        // <= 128 bytes, non-empty
+  string endpoint = 2;       // host:port, empty = use the registry
+  Digest block_sha256 = 3;   // self-claimed hash, untrusted (diagnostics only)
+}
+
+// pcdn::resource::DeployBlockRequest (§6.2).
+message DeployBlockRequest {
+  string source_url = 1;                   // required when deploy_type = HTTP
+  Digest file_id_sha256 = 2;
+  uint32 block_id = 3;
+  uint64 total_size = 4;
+  uint64 block_size = 5;                   // must equal kBlockSize
+  uint64 piece_size = 6;                   // must equal kPieceSize
+  string deploy_task_id = 7;
+  string auth_context = 8;
+  U64Value requested_at = 9;               // Unix seconds (presence matters)
+  DeployType deploy_type = 10;
+  repeated SourceNode source_nodes = 11;   // required when deploy_type = P2P
+}
+
+// pcdn::resource::DeployBlockResponse (§6.3).
+message DeployBlockResponse {
+  Digest file_id_sha256 = 1;
+  uint32 block_id = 2;
+  uint64 total_size = 3;
+  Digest block_sha256 = 4;                 // hash computed by the node
+  uint64 actual_block_length = 5;
+  string node_id = 6;
+  string deploy_task_id = 7;
+  string node_local_state = 8;
+  U64Value finished_at = 9;                // Unix seconds (presence matters)
+  string error_message = 10;
+  string source_etag = 11;
+  U32Value succeeded = 12;                 // 0/1, presence matters (unset != false)
+  U32Value deploy_error_code = 13;         // pcdn::resource::DeployErrorCode
+}

@@ -61,9 +61,3 @@ message ReplicaInfo
   verified U8Value 10
   endpoint_type U8Value 11
   zone_ref bytes 12
-message U32Value
-  value uint32 1
-message U64Value
-  value uint64 1
-message U8Value
-  value uint32 1

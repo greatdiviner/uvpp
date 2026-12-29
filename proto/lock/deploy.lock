@@ -1,0 +1,47 @@
+package uvpp.v1
+enum DeployErrorCode
+  DEPLOY_ERROR_OK 0
+  DEPLOY_ERROR_SOURCE_UNREACHABLE 1
+  DEPLOY_ERROR_SOURCE_FORBIDDEN 2
+  DEPLOY_ERROR_SOURCE_NOT_FOUND 3
+  DEPLOY_ERROR_RANGE_UNSUPPORTED 4
+  DEPLOY_ERROR_LENGTH_MISMATCH 5
+  DEPLOY_ERROR_HASH_MISMATCH 6
+  DEPLOY_ERROR_ENCODE_DECODE_ERROR 7
+  DEPLOY_ERROR_STORAGE_ERROR 8
+  DEPLOY_ERROR_TIMEOUT 9
+  DEPLOY_ERROR_CANCELED 10
+  DEPLOY_ERROR_INTERNAL 11
+enum DeployType
+  DEPLOY_TYPE_HTTP 0
+  DEPLOY_TYPE_P2P 1
+message DeployBlockRequest
+  source_url string 1
+  file_id_sha256 Digest 2
+  block_id uint32 3
+  total_size uint64 4
+  block_size uint64 5
+  piece_size uint64 6
+  deploy_task_id string 7
+  auth_context string 8
+  requested_at U64Value 9
+  deploy_type DeployType 10
+  source_nodes repeatedSourceNode 11
+message DeployBlockResponse
+  file_id_sha256 Digest 1
+  block_id uint32 2
+  total_size uint64 3
+  block_sha256 Digest 4
+  actual_block_length uint64 5
+  node_id string 6
+  deploy_task_id string 7
+  node_local_state string 8
+  finished_at U64Value 9
+  error_message string 10
+  source_etag string 11
+  succeeded U32Value 12
+  deploy_error_code U32Value 13
+message SourceNode
+  node_id string 1
+  endpoint string 2
+  block_sha256 Digest 3
