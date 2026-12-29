@@ -493,6 +493,62 @@ UVPP_TEST(log_route, flat_file_sink_deletes_old_logs_without_compression) {
   CHECK_TRUE(SetProcessName("main"));
 }
 
+UVPP_TEST(log_route, flat_file_sink_100b_file_230b_quota_exact_generations) {
+  // 40 条 40/41 字节的行：100B/文件 → 每文件 2 条，共 20 个序号；
+  // 230B 活跃配额 → 只保留最后 2 个未压缩 .log（82+82=164 ≤ 230），前 18 个变成 .log.zip。
+  const auto root = UniqueDir("flatexact");
+  CHECK_TRUE(SetProcessName("worker"));
+  FlatFileSink::Options options;
+  options.directory = root.string();
+  options.module = "a";
+  options.process = "b";
+  options.file_bytes = 100;
+  options.quota_bytes = 230;
+  options.compress_old = true;
+  options.max_archives = 0;  // 不限归档保留数
+  options.file.pattern = "{message}";
+  options.file.flush_each = true;
+  auto created = FlatFileSink::Create(options);
+  CHECK_TRUE(created);
+  if (!created) return;
+
+  Logger logger(Level::kTrace, created->get());
+  const std::string payload(38, 'x');
+  for (int i = 0; i < 40; ++i) {
+    CHECK_EQ(logger.Info("conn.a", payload + std::to_string(i)), 0);
+  }
+  const FlatFileSink::Stats stats = (*created)->stats();
+  CHECK_EQ(stats.written, std::uint64_t{40});
+  CHECK_EQ(stats.failed, std::uint64_t{0});
+  CHECK_EQ(stats.compress_failed, std::uint64_t{0});
+  CHECK_EQ(stats.compressed, std::uint64_t{18});
+  CHECK_EQ(stats.deleted, std::uint64_t{0});
+  (*created)->Close();
+
+  const std::string date = CurrentDate();
+  const std::string prefix = "a.b." + date + ".";
+  std::size_t active_logs = 0;
+  std::size_t zips = 0;
+  std::uint64_t active_bytes = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(root)) {
+    const std::string name = entry.path().filename().string();
+    if (name == prefix + "19.log" || name == prefix + "20.log") {
+      ++active_logs;
+      active_bytes += entry.file_size();
+      CHECK_EQ(entry.file_size(), std::uintmax_t{82});
+    } else if (name.size() > 8 && name.substr(name.size() - 8) == ".log.zip") {
+      ++zips;
+    } else {
+      CHECK_TRUE(false);
+    }
+  }
+  CHECK_EQ(active_logs, std::size_t{2});
+  CHECK_EQ(zips, std::size_t{18});
+  CHECK_EQ(active_bytes, std::uint64_t{164});
+  RemoveDir(root);
+  CHECK_TRUE(SetProcessName("main"));
+}
+
 UVPP_TEST(log_route, flat_file_sink_resumes_existing_file_after_restart) {
   const auto root = UniqueDir("flatresume");
   CHECK_TRUE(SetProcessName("worker"));
