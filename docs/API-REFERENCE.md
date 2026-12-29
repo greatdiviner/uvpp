@@ -365,6 +365,18 @@ target_link_libraries(app PRIVATE uvpp::uvpp)
 
 libuv 来源由 `UVPP_LIBUV_PROVIDER` 决定：`auto`（默认，有 `third_party/libuv` 就用它，否则 FetchContent）、`fetch`、`vendored`、`system`（`find_package(libuv)`）。源码放进 `third_party/libuv` 即可离线构建。
 
+可选的第三方依赖都是 `third_party/` 下的 git submodule，`git clone --recursive` 后默认在树内构建，并共用 `auto | vendored | system` 的 provider 开关：`auto` 有 submodule 就树内构建、缺失（或宿主机缺少其构建工具）才回退系统库，`vendored` 强制树内，`system` 强制 `find_package`。
+
+| 依赖 | 开关 | 树内构建方式 / 需要 | 强制系统库 |
+| --- | --- | --- | --- |
+| zlib-ng（`third_party/zlib-ng`） | `UVPP_ZLIB_PROVIDER` | `add_subdirectory` | `system`；另有 `UVPP_ZLIB_PREFIX` 显式前缀 |
+| OpenSSL 3.6（`third_party/openssl`） | `UVPP_OPENSSL_PROVIDER` | 上游自带 `Configure` + `make`（经 ExternalProject，需 perl、make；POSIX） | `system`；`UVPP_OPENSSL_JOBS` 控制并行度 |
+| picoquic / ngtcp2（`third_party/{picoquic,ngtcp2,picotls}`） | `UVPP_PICOQUIC` / `UVPP_NGTCP2` | `add_subdirectory`；缺失时回退 `UVPP_*_ROOT` 前缀 | 外部前缀 |
+| PostgreSQL 18 libpq（`third_party/postgresql`） | `UVPP_POSTGRES_PROVIDER` | 上游 `configure --disable-shared` + `make -C src/interfaces/libpq submake-libpgport libpq.a`（经 ExternalProject，需 make、flex、bison，POSIX；按同一份 OpenSSL 配置 `--with-ssl=openssl`；只产静态 `libpq.a`） | `system`（`find_package(PostgreSQL 14)`）；`UVPP_POSTGRES_JOBS` 控制并行度；`UVPP_POSTGRES_BISON` / `UVPP_POSTGRES_FLEX` 指向非 PATH 上的 bison/flex |
+| SQLite / SQLCipher | `UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER` | 随仓库 vendored 的官方 amalgamation（不是 submodule），二者互斥 | — |
+
+树内 OpenSSL 一律静态构建（`no-shared`）并安装到构建树的 `third_party/openssl-install`；树内 libpq 也只出静态 `libpq.a`（连同 `libpgcommon_shlib.a`、`libpgport.a` 一起链进 `PostgreSQL::PostgreSQL`），产物留在构建树的 `third_party/postgresql-build`。libpq 是对 Git 检出无条件要求 bison/flex 的，因此 `auto` 在找不到这两个工具时会回退系统 libpq，`vendored` 则直接报错提示装工具或改用 `system`。Windows 上 `auto` 跳过树内 OpenSSL/PostgreSQL，直接用系统库。
+
 最小示例：
 
 ```cpp
@@ -1626,8 +1638,7 @@ uvpp::log::Info("net.kcp", "conv migrated");  // 自动带出上下文字段与�
 
 两个可选插件（均默认关闭，关闭时返回 `UV_ENOTSUP` 且不引入额外依赖）：
 
-- **`log::MmapSink`**（`-DUVPP_LOG_MMAP=ON`）：纯自研 mmap 环形缓冲日志，不依赖 Mars。写入只推环形缓冲，后台按 `flush_interval` 刷成文本归档，支持按大小/日期滚动、按天数与文件数清理、进程异常退出后恢复未刷帧；环满或 IO 失败可丢帧计数并可配置 `fallback` Sink。跨 POSIX `mmap/msync` 与 Windows `CreateFileMappingW/MapViewOfFile`。
-- **`log::MarsXlog`**（`-DUVPP_LOG_MARS_XLOG=ON`）：可选适配 Mars xlog（需提供 `mars/xlog/xlogger_interface.h` 与 xlog 库），复用其 mmap 缓冲、zlib/zstd 压缩与崩溃保日志能力；`Create(Options)` 失败或未编译时返回 `UV_ENOTSUP`，`available()` 可查询。
+- **`log::MmapSink`**（`-DUVPP_LOG_MMAP=ON`）：纯自研 mmap 环形缓冲日志，不依赖任何外部日志库。写入只推环形缓冲，后台按 `flush_interval` 刷成文本归档，支持按大小/日期滚动、按天数与文件数清理、进程异常退出后恢复未刷帧；环满或 IO 失败可丢帧计数并可配置 `fallback` Sink。跨 POSIX `mmap/msync` 与 Windows `CreateFileMappingW/MapViewOfFile`。
 
 ### 轻量无依赖指标框架
 
@@ -2497,7 +2508,7 @@ CHANGELOG.md      按版本记录的变更（3.0.0 起）
 - 不做常驻 `StreamReader`（"后台一直读、前方走队列"）：会让"谁拥有缓冲"变成第二个生命周期问题。`Read()` 每次一块 + `ReadExactly`/`ReadUntil` 的残留缓冲已经覆盖分帧需求。`Write()` 仍是拷贝语义（libuv 的 `uv_write` 拷贝到请求里）：零拷贝版本要调用方保证缓冲活到写完，等 `Buffer`/写请求池落地再谈。
 - 不做 M:N 调度器（把 N 个 loop 上的协程搬来搬去）：协程帧与句柄、loop、线程都强绑定，跨 loop 迁移就是 `uv_*` 层面的不支持，包一层也变不出来。
 - 不做 `ping` / `tracert`：`uv_poll` 能等到 ICMP 原始套接字可读，但收发 ICMP、构造/校验报文、TTL 递减与路由推断都是网络诊断模块的活，不属于"libuv 的 C++ 壳"。真的需要时用 `Tcp/Udp` + `RawSocket` 的建议方案见 DESIGN §18。
-- 不把日志后端绑定到核心：`log::` 只提供 `Sink` 抽象，`MmapSink`/`MarsXlog` 都是默认关闭的可选插件；业务可随时替换自定义 Sink，核心不硬链日志库。
+- 不把日志后端绑定到核心：`log::` 只提供 `Sink` 抽象，`MmapSink` 是默认关闭的自研可选插件；业务可随时替换自定义 Sink，核心不硬链日志库。
 - 不做跨 loop 的句柄迁移（libuv 不支持）。
 - 不隐藏线程规则：除了上表列出的接口，其余都要求 loop 线程，uvpp 用 `IsLoopThread()` 显式暴露而不是猜测。
 
@@ -2508,6 +2519,6 @@ CHANGELOG.md      按版本记录的变更（3.0.0 起）
 - **信令与组网**：`tlv::`、`signaling::`（帧/会话/目录同步/查询订阅/协商/策略/运维面/集群路由）、`p2p::Socket` 单端口复用、`stun::`（含 MESSAGE-INTEGRITY 与主备重传）、`ice::`（含 Lite、Restart、relay 数据面与候选对预算）、`turn::` 客户端、`nat::`（NAT-PMP/PCP）。
 - **PCDN 与加固**：`hash::`/`verify::` 两级校验、`piece::Cache`/`Reader`、`block::Store`、`pcdn::Scheduler`/`Server`、`deploy::TaskManager`、`resource::Registry`、`p2p::Mux`、`circuit::Breaker`、`config::SnapshotStore`、`transport::Router`、`probe::`、`watchdog`/`chaos` 测试注入，以及 TLS 轮换/多证书、WFQ/pacing、Path MTU、TraceId 等生产加固能力。
 - **QUIC**：`-DUVPP_PICOQUIC=ON` / `-DUVPP_NGTCP2=ON` 在树内构建 picoquic / ngtcp2（+ picotls，TLS 统一 OpenSSL 3），实测对比见 `docs/QUIC-EVAL.md` 与 `docs/QUIC-SHARED-SOCKET.md`；关闭开关时核心零 QUIC 依赖。
-- **可观测性（v3.61–v3.64）**：统一日志抽象、可选 Mars xlog 适配、自研 mmap 日志插件、无依赖指标框架，以及 Router / 分片缓存 / ICE 的真实指标接线（见上文「日志与指标」）。
+- **可观测性（v3.61–v3.64）**：统一日志抽象、自研 mmap 日志插件、无依赖指标框架，以及 Router / 分片缓存 / ICE 的真实指标接线（见上文「日志与指标」）。
 
 各版本验收条件、设计取舍与遗留限制分别见 `docs/PLAN-SIGNALING.md`、`docs/PLAN-PCDN.md`、`docs/PLAN-HARDENING.md` 与 `docs/DESIGN.md`。

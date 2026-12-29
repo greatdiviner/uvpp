@@ -83,3 +83,29 @@ components already listed in the build configuration.
 - How it arrives: vendored amalgamation generated from tag `v4.22.0` (see
   `third_party/sqlcipher/README.md`), compiled only when
   `UVPP_PLUGIN_STORE_SQLCIPHER=ON`, and linked against OpenSSL 3's libcrypto.
+
+## OpenSSL (`third_party/openssl`)
+
+- Upstream: https://github.com/openssl/openssl
+- License: Apache-2.0 (see `third_party/openssl/LICENSE.txt`)
+- How it arrives: as the git submodule `third_party/openssl` (pinned to tag
+  `openssl-3.6.5`), built in tree by default through its own `Configure` +
+  `make` when perl and make exist on a POSIX host
+  (`UVPP_OPENSSL_PROVIDER=auto`). `-DUVPP_OPENSSL_PROVIDER=system` uses an
+  installed OpenSSL 3 via `find_package(OpenSSL 3.0)`; `vendored` makes the
+  submodule mandatory. Needed by `UVPP_TLS` / `UVPP_DTLS`,
+  `UVPP_FILTER_CRYPTO`, the QUIC backends and `UVPP_PLUGIN_STORE_SQLCIPHER`.
+- When built in tree it is linked statically into uvpp; ship OpenSSL's
+  Apache-2.0 notice with any distributed artifact that contains it.
+
+## PostgreSQL libpq (`third_party/postgresql`)
+
+- Upstream: https://github.com/postgres/postgres
+- License: PostgreSQL License (BSD-like, see `third_party/postgresql/COPYRIGHT`)
+- How it arrives: as the git submodule `third_party/postgresql` (pinned to tag
+  `REL_18_7`), built in tree by default on POSIX hosts with make
+  (`UVPP_POSTGRES_PROVIDER=auto`) — its Configure and
+  `make -C src/interfaces/libpq` run through ExternalProject, which (as
+  upstream documents for Git checkouts) also needs flex and bison.
+  `-DUVPP_POSTGRES_PROVIDER=system` uses `find_package(PostgreSQL 14)` instead.
+  Only compiled when `UVPP_POSTGRES=ON` (default OFF).

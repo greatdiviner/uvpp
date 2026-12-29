@@ -1,3 +1,31 @@
+## 5.79.0 — 2026-12-29
+
+### build：OpenSSL 与 PostgreSQL 进 submodule；删除 Mars xlog 适配
+
+- **OpenSSL 3.6.5 进 submodule**：新增 git submodule `third_party/openssl`（固定 tag
+  `openssl-3.6.5`），新增 `UVPP_OPENSSL_PROVIDER=auto|vendored|system`（`UVPP_OPENSSL_JOBS`
+  控制并行度）：`auto` 在 POSIX 且找到 perl/make 时经 ExternalProject 用上游自己的
+  `Configure`（`no-shared no-module no-apps no-docs no-tests -fPIC --libdir=lib`）+
+  `make build_libs && make install_dev`，安装到构建树 `third_party/openssl-install`；
+  否则回退 `find_package(OpenSSL 3.0)`。`system` 强制系统库，`vendored` 强制 submodule。
+  所有使用方（`UVPP_TLS`/`UVPP_DTLS`、`UVPP_FILTER_CRYPTO`、picoquic/ngtcp2、
+  `UVPP_PLUGIN_STORE_SQLCIPHER`）看到的仍是同一对 `OpenSSL::SSL` / `OpenSSL::Crypto`
+  目标与 `OPENSSL_*` 变量；SQLCipher 分支不再直接 `find_package(OpenSSL ...)`。
+- **PostgreSQL 18.7（libpq）进 submodule**：新增 git submodule `third_party/postgresql`
+  （固定 `REL_18_7`）；`UVPP_POSTGRES=ON` 时新增
+  `UVPP_POSTGRES_PROVIDER=auto|vendored|system`（`UVPP_POSTGRES_JOBS` 控制并行度）：
+  树内经 ExternalProject 跑上游 `configure`（`--without-readline --without-zlib
+  --without-icu --with-ssl=openssl`，CPPFLAGS/LDFLAGS 指向同一份 OpenSSL）+
+  `make -C src/interfaces/libpq`，把 `libpq.a`、`libpgcommon.a`、`libpgport.a` 与头文件
+  目录包成 `PostgreSQL::PostgreSQL`。上游对 Git 检出要求 flex + bison，树内构建同样需要；
+  `system` 回退 `find_package(PostgreSQL 14)`。
+- **移除 Mars xlog 适配**：自研 `log::MmapSink` 已覆盖其能力，删除 `log::MarsXlog` 类与
+  `UVPP_LOG_MARS_XLOG` / `UVPP_MARS_XLOG_ROOT` / `UVPP_MARS_XLOG_LIBRARY` 选项及对应
+  源码、测试、示例。
+- 文档：README 中英文新增「第三方依赖」表并同步 clone 提示；`docs/API-REFERENCE.md`、
+  `docs/DEPLOYMENT.md` 增补 provider 说明；`THIRD_PARTY_NOTICES.md` 增补 OpenSSL、
+  PostgreSQL 条目。
+
 ## 5.78.0 — 2026-12-29
 
 ### 新增

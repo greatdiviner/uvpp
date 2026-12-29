@@ -19,8 +19,7 @@ int main() {
 
   const auto stats = logger.stats();
   std::cout << "written=" << stats.written << " filtered=" << stats.filtered
-            << " failed=" << stats.failed << " mars_xlog="
-            << (uvpp::log::MarsXlog::available() ? "on" : "off") << "\n";
+            << " failed=" << stats.failed << "\n";
   for (const auto& record : memory.records()) {
     std::cout << "  [" << uvpp::log::LevelName(record.level) << "][" << record.tag << "] "
               << record.message << "\n";

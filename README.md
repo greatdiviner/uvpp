@@ -141,14 +141,30 @@ In one line: **a C++23 coroutine network stack on top of libuv**, not "yet anoth
 
 ## Requirements and platforms
 
-- Language / compilers: **C++23**, GCC ≥ 11, Clang ≥ 16, MSVC ≥ 19.35 (VS 2022 17.5); below that, configure fails with a plain-language error. No third-party dependencies besides libuv; the library target compiles with `-fno-exceptions` / `/EHs-c-` by default.
+- Language / compilers: **C++23**, GCC ≥ 11, Clang ≥ 16, MSVC ≥ 19.35 (VS 2022 17.5); below that, configure fails with a plain-language error. The default build has no third-party dependency besides libuv; optional features use the submodules listed under [Third-party dependencies](#third-party-dependencies). The library target compiles with `-fno-exceptions` / `/EHs-c-` by default.
 - libuv: **v1.53.0** (CMake default, override with `UVPP_LIBUV_TAG`); minimum 1.41.0.
 - Platforms and architectures: Windows x86_64, Linux x86_64 / aarch64, Android arm64-v8a, macOS arm64, iOS arm64 (details in `docs/SUPPORTED_PLATFORMS.md`).
+
+## Third-party dependencies
+
+Everything optional is pinned as a git submodule under `third_party/` and built in tree by CMake, so `git clone --recursive` is the whole setup: libuv (always), zlib-ng (compression), picotls + picoquic + ngtcp2 (QUIC data path), OpenSSL 3 (TLS/DTLS, the AEAD filters, QUIC crypto and SQLCipher) and PostgreSQL (the optional libpq client). The provider-switched ones share one `auto | vendored | system` pattern: `auto` builds the submodule in tree and only falls back to the host library when the submodule, or a tool its build needs, is missing.
+
+| Dependency | Used by | Switch | In-tree build needs | Force the system copy with |
+| --- | --- | --- | --- | --- |
+| libuv | every transport | `UVPP_LIBUV_PROVIDER=auto\|fetch\|vendored\|system` | CMake | `system` |
+| zlib-ng | HTTP/WS gzip, `uvpp::filter` | `UVPP_ZLIB_PROVIDER=auto\|vendored\|system` | CMake | `system` |
+| OpenSSL 3.6 | TLS/DTLS, QUIC crypto, SQLCipher | `UVPP_OPENSSL_PROVIDER=auto\|vendored\|system` | perl + make (upstream's own Configure) | `system` |
+| picoquic / ngtcp2 (+ picotls) | P2P QUIC data path | `UVPP_PICOQUIC` / `UVPP_NGTCP2`, `UVPP_*_ROOT` for a prebuilt prefix | CMake | external prefix |
+| PostgreSQL 18 (libpq) | `UVPP_POSTGRES` store client | `UVPP_POSTGRES_PROVIDER=auto\|vendored\|system` | make + flex + bison (upstream's Git-checkout requirement) | `system` |
+| SQLite / SQLCipher | metadata store, PCDN block cache | `UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER` | vendored amalgamations (`third_party/sqlite3`, `third_party/sqlcipher`), not submodules | — |
+| KCP (ikcp) | `UVPP_KCP` | vendored source + documented patch (`third_party/kcp`) | — | — |
+
+The in-tree OpenSSL and PostgreSQL paths are POSIX-only: on Windows `auto` uses the system libraries (point CMake at them with your usual prefix variables, or pass `-DUVPP_OPENSSL_PROVIDER=system` / `-DUVPP_POSTGRES_PROVIDER=system`).
 
 ## Quick start
 
 ```bash
-git clone --recursive <repo> && cd uvpp   # libuv, zlib-ng and the QUIC libs are submodules
+git clone --recursive <repo> && cd uvpp   # libuv, zlib-ng, OpenSSL, QUIC and PostgreSQL are submodules
 cmake --preset linux-x64
 cmake --build --preset linux-x64
 ctest --test-dir build/linux-x64

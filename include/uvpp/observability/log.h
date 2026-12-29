@@ -312,45 +312,6 @@ class UVPP_API MemorySink : public Sink {
   std::vector<StoredRecord> records_;
 };
 
-/// 可选 Mars xlog 适配组件。默认构型 `UVPP_HAS_MARS_XLOG=0`，核心不链接 xlog，
-/// `Create` 返回 `UV_ENOTSUP`；以 `-DUVPP_LOG_MARS_XLOG=ON` 编译时复用 xlog 的
-/// mmap 环形缓冲、zlib/zstd 压缩与崩溃保日志能力，覆盖 Windows/Linux/Android/iOS/macOS。
-class UVPP_API MarsXlog : public Sink {
- public:
-  struct Options {
-    std::string log_dir;    ///< 必填：xlog 日志文件目录
-    std::string cache_dir;  ///< 必填：xlog mmap 缓存目录（独立目录，防止 SIGBUS）
-    std::string name_prefix = "uvpp";
-    std::string pub_key;
-    Level min_level = Level::kDebug;
-    bool sync_mode = false;     ///< false=异步（默认，生产推荐），true=同步
-    bool compress = true;       ///< true=zlib 压缩，false=zstd（取决于 xlog 构建）
-    int compress_level = 6;
-    int cache_days = 0;         ///< 0 表示使用 xlog 默认策略
-    std::uint64_t max_file_size = 0;  ///< 0 表示不按大小切分
-    long max_alive_seconds = 0;       ///< 0 表示使用 xlog 默认保留期
-    bool console = false;
-  };
-
-  static Result<std::unique_ptr<MarsXlog>> Create(const Options& options);
-  ~MarsXlog() override;
-
-  MarsXlog(const MarsXlog&) = delete;
-  MarsXlog& operator=(const MarsXlog&) = delete;
-
-  int Write(const Record& record) noexcept override;
-  void Flush() noexcept;
-  void Close() noexcept;
-
-  /// 当前二进制是否编译进了 Mars xlog 适配。
-  static bool available() noexcept;
-
- private:
-  struct Impl;
-  explicit MarsXlog(std::unique_ptr<Impl> impl) noexcept;
-  std::unique_ptr<Impl> impl_;
-};
-
 }  // namespace log
 }  // namespace uvpp
 

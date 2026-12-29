@@ -1,4 +1,4 @@
-// uvpp::log 统一日志抽象 + 可选 Mars xlog 适配（v3.61）。
+// uvpp::log 统一日志抽象与可替换 Sink（v3.61）。
 //
 // SPDX-License-Identifier: MIT
 
@@ -104,18 +104,4 @@ UVPP_TEST(log, default_logger_free_functions_route_to_sink) {
   CHECK_EQ(memory.size(), std::size_t{1});
   logger.SetSink(nullptr);
   logger.SetLevel(old_level);
-}
-
-UVPP_TEST(log, mars_xlog_component_is_optional_and_off_by_default) {
-#if defined(UVPP_HAS_MARS_XLOG) && UVPP_HAS_MARS_XLOG
-  CHECK_TRUE(uvpp::log::MarsXlog::available());
-#else
-  CHECK_FALSE(uvpp::log::MarsXlog::available());
-  uvpp::log::MarsXlog::Options options;
-  options.log_dir = "/tmp/uvpp-xlog-unused";
-  options.cache_dir = "/tmp/uvpp-xlog-unused-cache";
-  auto created = uvpp::log::MarsXlog::Create(options);
-  CHECK_FALSE(created);
-  CHECK_EQ(created.error(), UV_ENOTSUP);
-#endif
 }
