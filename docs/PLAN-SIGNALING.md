@@ -12,6 +12,12 @@
 已实现的前置能力见 §10 的"现成"列。
 
 > 服务端产品的集群架构（Redis 归属表/账本、PeerSupervisor、单跳转发、`/discover` 加权随机、重定向与主动 `Migrate()`、容量复合分、v1–v4 演进触发条件）见 [`ARCH-SIGNALING.md`](ARCH-SIGNALING.md)（v5.4.0 基线，2026-12-26 加入开发计划）；执行顺序与验收清单文档 `DESIGN_SIGNALING_MVP.md` 尚未提供。
+>
+> **产品化口径（2026-12-29 更新）**：飞书《UVPP 长连接信令服务架构与协议设计 v1.1（开发任务书）》
+> （<https://my.feishu.cn/docx/LOj1dXjoQopI6TxMIzWc49WOnVh>）把服务端拆成 **Access（接入面）/ Signaling（路由面）**
+> 两层、把对外协议定为 **Protobuf `SignalingPacket` + `TenantPacket`**、把建连定为**三阶段三段 RTT**
+> （竞速只比 `RTT1+RTT2`）。本文 §1–§13 仍是**库内实现**口径（TLV 信封、`Envelope`、会话状态机），
+> 任务书的落地批次与差异裁决见本文新增的 **§14**；`PLAN-PCDN-SERVICES.md` 的 S6/S6b 是它的前置批次。
 
 ---
 
@@ -62,6 +68,29 @@ signaling::PolicyService   策略下发 / 统计上报 / 探测任务 / ACL（§
 ---
 
 ## 3. 线格式 v1
+
+### 3.0 两层：对外 Protobuf 外层，库内 TLV 信封
+
+任务书 v1.1 要求客户端与 Access 之间走 Protobuf `SignalingPacket`（`SignalingHeader` + 不透明 payload），
+`TENANT_MESSAGE` 时 payload 内再套一层 `TenantPacket`。这与本文 §3 的 TLV 信封**不是二选一**，而是两层：
+
+| 边界 | 线格式 | 谁负责 |
+| --- | --- | --- |
+| 客户端 ↔ Access（对外） | Protobuf `SignalingPacket` / `TenantPacket`，字段号与枚举值照任务书 §10.2/§10.3 冻结 | `signaling::` 新增 `signaling_wire.h`（见 §14 L1） |
+| Access ↔ Signaling、节点 ↔ 节点（库内） | 本文 §3 的 `Envelope` + TLV（长度前缀 + 20 字节头 + TLV body） | 既有 `Codec` / `Envelope`，**不改** |
+
+理由有三条，缺一条这套分层就不成立：
+
+1. **回答不了的问题不放进协议**：TLV 的「未知 tag 原样保留」是节点间转发与再编码的保真能力，
+   而对外要的是「字段号只增不删、枚举不复用」的 Protobuf 兼容承诺——两种兼容手段服务两种读者。
+2. **已有能力不能推倒**：ACK/去重/离线队列/集群路由/`ClusterRouter`/WSS 网关全部建立在 `Envelope` 上，
+   换成 Protobuf 就要重测 1200+ 条用例；反过来，Access 做一次「Protobuf ↔ Envelope」转换成本是线性的一层。
+3. **P1 物理拆分不返工**：Access 与 Signaling 之间的 gRPC 消息体本身就是 Protobuf，
+   转换点天然落在「Access 收包 → 内部 Envelope → SessionSink」这一处，拆进程时只是把 SessionSink 从函数调用换成流。
+
+对外 `.proto` 与手写 wire 结构的关系、以及「不引 protoc/libprotobuf」的落地方式见 §14 L1。
+
+### 3.1 TLV 信封本身
 
 一条消息 = **长度前缀 + 20 字节头 + TLV body**。
 
@@ -286,6 +315,10 @@ class TicketSigner {         // 一次性访问票据
 
 每版都以"能跑、能测、能交付补丁"为界；括号里是退出条件。
 
+> 3.26–3.35 是**库内**版本的已完成序列；服务端产品化的批次（Access/Signaling 两层、Protobuf 外层、
+> 接入点调度、批量推送、迁移状态机）改用 L1–L9 编号，见 §14。两套编号不冲突：库内版本管"库能力"，
+> L 批次管"服务形态"。
+
 **3.26 `tlv::`**（`uvpp/tlv.h` + 用例）
 `Writer`（u16/u32/u64/bytes/string/嵌套/tag 复用检测）、`Reader`（严格长度、越界即 `UV_EPROTO`）、
 `Map`（解码为有序字段表，未知 tag 原样保留，再编码逐字节相同）。退出条件：往返、未知字段保真、
@@ -449,3 +482,145 @@ ICE restart（重建 Agent 即可）、DTLS-SRTP（§18）。
    + `recycled` 永不复用同一 ID，而不是把 ID 让给新设备。
 5. **时钟回拨**对雪花发号的影响已在 `SnowflakeIds` 里处理（见 §6），但跨节点时钟偏差仍会打乱
    "ID 单调递增"的假设——所以任何地方都不许把 ClientId 大小当时间用。
+
+---
+
+## 14. 产品化：Access / Signaling 两层落地（L1–L9）
+
+任务书 v1.1 要的是一套「Access 连接面 + Signaling 路由面 + Protobuf 外层 + 接入点调度 + 可排空迁移」
+的长连接基础设施。库内已经有的东西（会话状态机、ACK/去重、离线队列、集群路由、WSS 接入、传输竞速）
+在 §1–§13 与 `PLAN-PCDN-SERVICES.md` S6/S6b 里；本节只列**还缺的四件事**：对外协议、Access 角色、
+调度与批量推送、迁移状态机，以及它们的分批顺序。
+
+### 14.1 差距盘点（任务书 → 已有件 → 缺什么）
+
+| 任务书要求 | 仓库已有 | 缺什么 |
+| --- | --- | --- |
+| TLS/TCP、QUIC、WSS 三种加密接入 | 客户端竞速在 `signaling_transport.h`；服务端 TLS 在 `ServerOptions::tls`、WSS 在 `signaling::WssGateway`（S6b）、QUIC 服务端在 `transport` QUIC 后端 | **Access 这个连接面角色**：多监听聚合、本地连接表、发送队列/背压、连接级心跳超时与限流、DRAINING 状态机 |
+| Protobuf `SignalingPacket` + `TenantPacket` | `signaling::Envelope` + `Codec`（§3）；`docs/PROTOBUF.md` 与 `p2p_wire.h` 的 proto3 wire 子集 | `SignalingHeader` 11 字段、`PacketType`/`ErrorCode` 数值表、`TenantHeader`、`PushDeliver` / `MigrateNotify` / `ConfigPush` / `Endpoint` 全部消息体 |
+| 三阶段 RTT，竞速只比 `RTT1+RTT2`，冠军后才 Register | `SignalingTransportDialer` 竞速到「安全通道建立」为止；`Reachability`/`ReachabilityOk`（RTT2 语义）、`AllocateClientId`+`Hello`（RTT3 语义）都在 | 竞速窗口没把 Handshake 纳入；没有「冠军 → 关败者 → 只冠军 Register」的显式口径、指标与好马竞速/熔断 |
+| 接入点列表 + 版本 + 加权调度 + DRAINING 摘除 | `registry::NodeInfo`：`NodeRole::kSignaling`、`NodeStatus::kDraining`、`NodeLoad{current,max}`、双端点、租约 | `transport_mask` / `weight` / `list_version` 字段；按 region/isp 分组的 `EndpointList` 与 HMAC 签名；`ConfigPush` 版本变化推送 |
+| 四类推送目标 + 按 Access 聚合批量 + ACK 重投 | `Server::Delivery{kSent,kQueued,kNotOnline}`、`Message` 的 `push_id`/`Ack`、`PolicyService`/`QueryService` 的房间与订阅能力 | 按 node 聚合的 `PushDeliver` 批、按 `push_id` 的超时重投账本、`sig:deliver:{node}` 断流兜底 |
+| DRAINING → `MigrateNotify`（随机延迟）→ 排空 → 重新注册 | `ClusterDrainer::Drain`（S6）：摘注册 → 逐个 `Migrate`（`policy{reconnect_to}` + `bye{kMigrate}`）→ 轮询会话归零 | `MigrateNotify{delay_min/max, deadline, preferred_endpoints}`、`EMPTY` 判定（未 ACK 清空 / 路由对账）、SIGTERM 接线 |
+| 在线路由 / 会话 / 限流 / 幂等 / nonce | `sig:route` / `sig:bus` / `sig:offline` / `sig:sess`（S6）、`registry::RedisNodeProvider`、`resilience::rate_limit`、`circuit_breaker` | `connection_id` 维度（CAS 删路由、踢线）、`sig:processed:{client_msg_id}`、`sig:nonce` |
+| P0 模块化单体、P1 物理拆分 | 无 `apps/uvppd` | `PLAN-PCDN-SERVICES.md` 的 S8，与本节 L9 合并交付 |
+
+### 14.2 口径裁决
+
+1. **Protobuf 外层用内建 proto3 wire，不引 libprotobuf**。`signaling_wire.h` 的编解码复用
+   `p2p/p2p_wire.h` 里已验证的 varint / length-delimited / 未知字段跳过逻辑，硬上限统一
+   （单帧 ≤ 1 MiB、字符串 ≤ 64 KiB、repeated ≤ 4096、嵌套 ≤ 8）。`proto/signaling/v1/*.proto`、
+   `proto/tenant/v1/*.proto` 只作**规范源**入库，实现是手写结构，两者用 golden 字节串双向校验；
+   OFF 构建不需要 protoc，CI 也不需要 protobuf 运行时。`payload_encoding` v1 只接受 `0=Protobuf`，
+   其它值回 `PROTOCOL_VERSION_UNSUPPORTED`，不回退成 JSON。
+2. **竞速只按 `RTT1+RTT2`，冠军确定后才 Register**（任务书 §7.3 唯一默认实现）：
+   `t1` = 传输建连，`t2` = `HandshakeRequest→Response`；败者在 Handshake 后立即关闭、不发 Register，
+   因此不产生注册会话与孤儿路由。`t3` 与 `T=t1+t2+t3` 只进监控与接入点质量分，不参与排名。
+   与 `experience/signaling-race-two-rtt-before-register.md` 同口径。
+3. **信令 QUIC 是裸报文，P2P 共享 socket 才用两字节前缀**：信令 QUIC 客户端用独立 socket 直连服务端，
+   UDP payload 就是标准 QUIC 报文，**不加任何自定义包头**；P2P 单端口复用（STUN/KCP/QUIC 共用一个 port）
+   才走 2 字节前缀。代码里必须是两条入口，文档每处提 QUIC 都要写清是哪一条。
+4. **离线只做「未确认可靠帧」的有界队列**：`sig:offline:{client}`（LIST，200 条 / 15 min）的语义收窄为
+   token 下发、任务、系统通知这类**必须可靠投递**的帧，登录后按 `seq` 有界重放并清空；
+   聊天室最近 100 条 / 30 分钟窗口归租户业务，Signaling 只回 `resync_required`。
+5. **不推倒 S6 已上线的 Redis 键**：`sig:route:{client}` 保持 STRING = `node_id`（`ClusterRouter` 的
+   热路径是一次 `GET`，不能变成 `HGETALL`），另加 `sig:conn:{client}` Hash 承载
+   `connection_id`/`session_id`/`transport`/`endpoint_id`/时间戳，CAS 删路由与踢线都靠它的
+   `connection_id` 比对；`sig:sess:*` 在 L3 改名为 `sig:session:*`（`kLegacySessionKey` 开关控制双写，默认关）。
+6. **节点注册复用 `registry::NodeInfo`，不新建 `sig:node:*`**：扩 `transport_mask`（TLS_TCP/QUIC/WSS 位掩码）、
+   `weight`（默认 100）、`list_version`；心跳仍是 registry 租约（10 s / 30 s TTL），
+   `online_conns` 用 `NodeLoad.current_connections`。好处是 S6 的准入与 L4 的调度读**同一份**节点视图。
+
+### 14.3 批次
+
+与 `PLAN-PCDN-SERVICES.md` 的 S7（STUN）、S8（uvppd 外壳）并行；**L9 与 S8 合并交付**。
+每批固定动作不变：OFF/ON(/Redis) 三树全量测试 + `check_layers.py` + `check_include_guards.py` +
+CHANGELOG / API-REFERENCE / DESIGN / 本文件落地记录 + 版本号抬 MINOR + `fetch → rebase → 全量重跑 → push`。
+
+| 批次 | 内容 | 交付物 | 退出条件 |
+| --- | --- | --- | --- |
+| **L1** | 对外协议层：`SignalingPacket` / `TenantPacket` / 全部消息体；三种帧映射（TCP 4 字节大端长度前缀、WSS 一帧一包、QUIC 一 stream 一包） | `signaling/signaling_wire.h`、`src/signaling/signaling_wire.cc`、`proto/signaling/v1/signaling.proto`、`proto/tenant/v1/tenant.proto`、`tests/unit/signaling/test_signaling_wire.cc`、`docs/PROTOBUF.md` 增补 | 半包/粘包/超大帧/非法长度/未知字段透传/枚举保号全绿；golden 字节串与 `.proto` 一致；1 MiB 上限硬生效 |
+| **L2** | Access 连接面：`AccessServer`（三监听同 `Loop`）、`LocalConnectionTable`、`SendQueue`（高水位 1000 条 / 2 MiB）、心跳超时、连接级限流、`AccessStats` | `signaling/access.h`、`src/signaling/access.cc`、`tests/unit/signaling/test_access.cc` | 连接表生命周期、背压丢弃计数、心跳超时关连接、三监听共存全绿；`Server::ServeStream` 一行复用、不改 |
+| **L3** | 三阶段线上化：`Handshake*`/`Register*`/`Heartbeat*` 映射到 `Reachability`/`AllocateClientId`+`Hello`/`Heartbeat`；`session_token` 签发与校验（`sig:session:*`，存 SHA-256）；`client_register_id` 幂等；错误码表 | `signaling/access_session.h`、`src/signaling/access_session.cc`、`tests/unit/signaling/test_access_session.cc` | 三阶段全流程、token 续期/失效、重复 register 幂等、9 个错误码路径全绿 |
+| **L4** | 接入点调度：`NodeInfo` 扩字段；`EndpointList`（按 region/isp 分组、单调版本、HMAC 签名）；`ConfigPush` 版本变化推送；DRAINING 摘除 | `registry/node_info.h`（扩）、`signaling/endpoint_list.h`、`src/signaling/endpoint_list.cc`、`tests/unit/registry/test_node_info.cc` 增补、`tests/unit/signaling/test_endpoint_list.cc` | 版本单调、签名校验、DRAINING 不进新列表、加权选择分布全绿 |
+| **L5** | 客户端竞速对齐：竞速窗口含 Handshake、冠军注册、好马竞速探测、熔断（5 次/30 s）、`t1/t2/t3/race_ms` 指标 | `signaling/signaling_transport.h`（扩 `SignalingRacePolicy`）、`signaling/signaling_race.h`、`tests/unit/signaling/test_signaling_race.cc` | 两阶段排名口径、败者不 Register、冠军失败换候选、熔断半开恢复全绿 |
+| **L6** | 推送链路：`PushDeliver` 按 node 聚合批量、`push_id` 重投账本、`sig:deliver:{node}` 断流兜底、房间目标批量查路由、背压/丢弃策略接线 | `signaling/push_delivery.h`、`src/signaling/push_delivery.cc`、`tests/unit/signaling/test_push_delivery*.cc` | 单点/房间目标、批量聚合、ACK 超时重投同 `push_id` 幂等、断流兜底全绿（OFF / Redis 双树） |
+| **L7** | 迁移与升级：`MigrateNotify`；Access 状态机 `REGISTERED→ACTIVE→DRAINING→EMPTY→STOPPED`；排空判定（连接 0 / 队列空 / 未 ACK 清 / 路由对账）；SIGTERM 接线；复用 S6 `ClusterDrainer` | `signaling/access_drain.h`、`src/signaling/access_drain.cc`、`tests/unit/signaling/test_access_drain.cc` | 随机延迟范围、`deadline` 强关、全部条件满足才 `EMPTY`、升级后重新注册全绿 |
+| **L8** | 可靠性与安全（横切）：`sig:processed` 幂等（24 h）、`last_seq` 缺口 / `resync_required`、三档限流（连接/租户/服务端）回 `RATE_LIMITED{retry_after_ms}`、nonce 防重放（±5 min）、日志脱敏（`peer_id` 哈希、禁 payload 明文）、`trace_id` 贯穿 | `signaling/reliability.h`、`signaling/guard.h`、`src/signaling/{reliability,guard}.cc`、`tests/unit/signaling/test_signaling_guard*.cc` | 重复 `client_msg_id` 单次生效、窗口内补 / 窗口外 resync、三档限流与 `retry_after`、nonce 重放拒绝 |
+| **L9** | 与 S8 合并：`apps/uvppd` 承载 Access+Signaling（+ PCDN 各角色）、SIGTERM 排空、整链压测 | `apps/uvppd/`、`deploy/compose/`、`docs/DEPLOYMENT.md`、`docs/RUNBOOK-PCDN.md`、压测报告 | 任务书 §18.1 九条全过；§18.2 给出容量基线、`race_ms` P95、房间扇出、kill -9 与滚动升级零感知；聊天室 v1.4 首个租户端到端 |
+
+依赖：L1 → L2 → L3 →（L4 与 L6 可并行）→ L5 依赖 L3 的 Handshake 线上化 →
+L7 依赖 L2 的 DRAINING 与 L6 的未 ACK 账本 → L8 横切、可与 L4–L7 交错 → L9 最后。
+
+### 14.4 数据模型增量
+
+| 键 | 类型 | 用途 | TTL |
+| --- | --- | --- | --- |
+| `sig:conn:{client_hex}` | Hash | 连接身份（`connection_id`/`session_id`/`transport`/`endpoint_id`/region/时间戳），CAS 删路由与踢线 | 45 s |
+| `sig:session:{session_hex}` | String | 会话（`peer_id`/`tenant`/`token_hash`/device），取代 `sig:sess:*` | 7 d |
+| `sig:endpoints:{region}` | Hash | `EndpointList` 序列化体 + `list_version` + HMAC 签名 | 长期，版本化 |
+| `sig:processed:{client_msg_id}` | String | 上行幂等结果占位 | 24 h |
+| `sig:nonce:{hex}` | String | Register / 关键写请求的 nonce | 5 min |
+| `sig:deliver:{node_id}` | Stream | gRPC 流断开时的待投递兜底（严格限长） | 15 min |
+
+PostgreSQL：本节**不新增业务表**；仅 L9 可选落 `signaling_audit`（注册 / 鉴权失败 / 踢线 / 迁移 / 配置版本变更），
+默认关闭（`UVPP_SIGNALING_AUDIT=OFF`），是否落库由部署方决定。
+
+Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 slot（统一用 `{client}` hash tag），
+否则 Lua 原子注册会跨槽失败——这条在 L1 定稿前先落地，别等到 L7 才发现。
+
+### 14.5 验收映射（任务书 §18.1 九条 → 批次）
+
+| # | 验收点 | 批次 |
+| --- | --- | --- |
+| 1 | 三协议（P0 至少 WSS + TLS/TCP）三阶段建连、心跳、收发、正常关闭 | L2 / L3 |
+| 2 | 竞速只按 `RTT1+RTT2` 排名，败者 Handshake 后关闭且不发 Register、无孤儿会话/路由 | L5 |
+| 3 | 列表下发与版本递增，DRAINING 不再被选中 | L4 |
+| 4 | 滚动升级：无新连接、无新投递、随机延迟重连、排空后退、重新注册 ACTIVE | L7 |
+| 5 | 单点与房间推送正确、同房间顺序、重复 `client_msg_id` 不重复 | L6 / L8 |
+| 6 | 断线重连保留成员关系，`last_seq` 窗口内补齐、窗口外 `resync_required` | L8 |
+| 7 | 同 peer 新连接接管：旧连接收 `KickNotify` 关闭，旧断开事件不删新路由 | L8（`sig:conn` CAS） |
+| 8 | 租户隔离：A 租户消息不会被 B 租户收到，核心日志无 payload 明文 | L8 |
+| 9 | 鉴权与限流：错误凭证 / 过期 token / 超频均拒绝并带 `retry_after_ms` | L3 / L8 |
+
+非功能验收（L9）：单节点连接容量基线（内存/FD/CPU 不随连接数线性恶化）、`race_ms` P95 优于单协议固定接入、
+200 人/房高频扇出、滚动升级期新连接成功率 ≥ 99.9% 且无路由残留、Redis 主从切换 / gRPC 断流 / Access 强杀下自愈、
+全链指标可在大盘查看并按 `trace_id` 串起一次请求。
+
+### 14.6 风险与不做
+
+**风险**
+
+1. **手写 wire 与 `.proto` 漂移**：golden 字节串 + `.proto` 规范源双向校验；新增字段先改 `.proto` 再改结构。
+2. **1 MiB 帧 + TCP 队头阻塞**：大帧只出现在租户层，Access 侧单连接发送队列设高水位，超限按「丢可过期、保关键」处理。
+3. **LB 连接倾斜**：长连接不能只靠 LB 健康检查，必须配合 Access 主动 DRAINING（L7）。
+4. **gRPC 与 `Loop` 的桥接成本**：若 grpc-cpp 集成不可接受，P1 允许先上「UVPP 自定义 TCP + Protobuf」内部 RPC
+   （任务书 §12.4 明确许可），但必须在文档里标为过渡方案，接口签名仍对齐 gRPC。
+
+**不做（本节内）**
+
+- 不做账号体系、离线推送（APNs/FCM）、跨机房多活、Kafka 集群、完整服务网格。
+- 不做明文 `tcp://` / `ws://` 对外接入（仅测试内网可开）。
+- 不在信令核心解析 `TenantPacket`；不把聊天/VoIP 字段写进 `SignalingHeader`。
+- 不把 DTLS 作为第四种接入协议；不给 WebTransport 提前占正式枚举号。
+- 不做消息持久化与历史漫游（归租户业务）。
+
+### 14.7 与既有批次的关系
+
+| 既有 | 在本节中的角色 |
+| --- | --- |
+| S6（`ClusterRouter` / `sig:bus` / `sig:offline` / 准入 / `ClusterDrainer`，v5.77.0） | **会话内核**，L6/L7 直接复用；`policy{reconnect_to}` 在 L7 升级为 `MigrateNotify` |
+| S6b（`WssGateway` / `Server::ServeStream`，v5.69.0） | Access 的 WSS 监听，L2 三监听之一，一行接入 |
+| S7（`p2p::stun::Server`） | 并行无依赖；STUN 与信令 Access 不共享 UDP 端口（§14.2 第 3 条） |
+| S8（`apps/uvppd`） | 与 L9 合并：uvppd 同时承载 Access + Signaling + PCDN 各角色 |
+| S6 遗留压测（2000 连接 P99、kill -9 重连、排空零拒绝） | 并入 L9 整链压测 |
+
+### 14.8 开工前决策点
+
+1. **P0 是否物理拆分 Access/Signaling**：本节按「同进程、接口照 gRPC 签名」推进（与任务书建议一致）。
+2. **QUIC 服务端后端**：`signaling` 侧接哪个（msquic / picoquic / XQUIC / ngtcp2），与 P2P 数据面选型结论保持一致，
+   避免仓库里同时活着两套 QUIC 后端。
+3. **内部 RPC 形态**：P1 用 grpc-cpp，还是「UVPP 自定义 TCP + Protobuf」过渡（§14.6 风险 4）。
+4. **接入点列表权威源**：P0 用 registry + Redis 自管（本节默认），P1 是否对接发布系统 / K8s Endpoints。
+5. **序号体系**：`packet_id`（连接级）/ `tenant_seq`（租户级）/ `room_seq`（房间级）的分配点必须在 L8 前定稿，
+   否则补拉会错。

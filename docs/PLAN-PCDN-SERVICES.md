@@ -568,6 +568,11 @@ registry_audit(node_id, event, ts)
 
 每批固定动作（不变）：ON/OFF 双构建 + 全量测试 + `check_layers.py` + `check_include_guards.py` + 文档（CHANGELOG、API-REFERENCE、DESIGN、本文件落地记录）+ 版本号抬 MINOR + `fetch → rebase → 全量重跑 → push`。
 
+**信令产品化不在本表内**：任务书 v1.1 要的 Access / Signaling 两层、Protobuf `SignalingPacket` 外层、
+接入点列表调度、`PushDeliver` 批量投递与 `MigrateNotify` 迁移状态机，批次编号为 **L1–L9**，
+排在 `docs/PLAN-SIGNALING.md` §14。S6/S6b 是它的**前置批次**（会话内核 + WSS 入口）；
+S7 与 L1–L8 并行无依赖；**S8 与 L9 合并交付**（`uvppd` 同时承载 Access + Signaling + PCDN 各角色）。
+
 ---
 
 ## 7. 验收与压测口径
