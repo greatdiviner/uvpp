@@ -52,6 +52,13 @@ struct UVPP_API P2pNgtcp2Options {
   /// values are "reno", "cubic", "bbr", "bbr2"; anything else is rejected at
   /// Create() time rather than silently falling back.
   std::string cc_algo;
+  /// Minimum number of received ack-eliciting packets before an immediate ACK
+  /// is sent.  Default 16; 0 keeps ngtcp2's own default of 2.  On the 16 MiB
+  /// single-stream bench raising it from 2 to 16 cut standalone ACK datagrams
+  /// (22 442 -> 16 012), wire/pay 1.070 -> 1.045 and cpu-ms/MiB 11.2 -> 7.7.
+  /// The trade-off is a slower ACK signal under loss: small-packet or lossy
+  /// links can set it back to 2.
+  std::size_t ack_thresh = 16;
   /// Where the shared UdpMainSocket is bound.  ngtcp2 records a local address in
   /// every read/write call; we do not own a socket to ask, so the owner tells
   /// us.  Empty means "same family as the peer, port 0".

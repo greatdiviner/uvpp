@@ -91,10 +91,10 @@ P2P 这一侧在 `P2pQuicBackend` 后面接了两个可互换的后端——pico
 
 | 后端 | 吞吐 | 每 MiB CPU | 相对 CPU | 16 MiB 报文数 | wire/pay | 主动路径迁移 |
 | --- | --- | --- | --- | --- | --- | --- |
-| **ngtcp2** | **35.5 MiB/s** | **27.8 ms** | **1.00x** | 22 676 | 1.070 | 支持 |
-| picoquic | 24.2 MiB/s | 38.1 ms | 1.37x | 15 038 | 1.032 | 支持 |
+| **ngtcp2** | **125.8 MiB/s** | **7.7 ms** | **1.00x** | 16 012 | 1.045 | 支持 |
+| picoquic | 62.6 MiB/s | 13.4 ms | 1.74x | 14 941 | 1.032 | 支持 |
 
-**结论：ngtcp2 第一，picoquic 第二。** 要看比值而不是绝对值：绝对值随宿主机后台负载浮动，而排序和约 1.4x 的 CPU 差距在多次交替运行里保持不变。两者都在同一个 `P2pQuicBackend` 接口后面，换后端只是改一行。第三个协议栈 xquic 用同样的方法测出来是 ngtcp2 的 3.60x CPU（9.9 MiB/s、100.0 ms、没有主动路径迁移），已经移出仓库；这次横评还顺手抓到并修掉了两个真 bug（ngtcp2 从不交还流控额度，xquic 超过一个窗口的入队数据滞留），见 `docs/QUIC-SHARED-SOCKET.md` 第八节。
+**结论：ngtcp2 第一，picoquic 第二。** 要看比值而不是绝对值：绝对值随宿主机后台负载浮动，而排序和约 1.7x 的 CPU 差距在多次交替运行里保持不变。ngtcp2 的数字用的是 `P2pNgtcp2Options::ack_thresh = 16`：用 ngtcp2 默认的 2 在同一天 A/B 实测为 87.6 MiB/s、11.2 ms/MiB、22 442 个报文、wire/pay 1.070——每两三个数据包就单独发一个 ACK 报文。两者都在同一个 `P2pQuicBackend` 接口后面，换后端只是改一行。第三个协议栈 xquic 用同样的方法测出来是 ngtcp2 的 3.60x CPU（9.9 MiB/s、100.0 ms、没有主动路径迁移），已经移出仓库；这次横评还顺手抓到并修掉了两个真 bug（ngtcp2 从不交还流控额度，xquic 超过一个窗口的入队数据滞留），见 `docs/QUIC-SHARED-SOCKET.md` 第八节。
 
 ## 与其他库的区别
 

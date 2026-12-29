@@ -1,3 +1,17 @@
+## 5.74.0 — 2026-12-29
+
+### perf(p2p)：ngtcp2 `ack_thresh` 默认 16（批量传输 CPU 降 ~34%）；libuv 改为 `third_party/libuv` submodule
+
+- ngtcp2 默认每收到 2 个 ack-eliciting 包就立即发 ACK，大流量下每两三个数据包就多出一个
+  独立的 ACK 报文，每个都要走一遍 owner socket 的写+喂路径。同窗口 A/B（16 MiB、16 KiB 分块、
+  5 轮交替）：报文 22 442 → 16 012、wire/pay 1.070 → 1.045、cpu-ms/MiB 11.2 → 7.7
+  （吞吐 87.6 → 125.8 MiB/s），相对 picoquic 从 1.5x 提升到 ~1.7x。
+  新增 `P2pNgtcp2Options::ack_thresh`（默认 16，0 = ngtcp2 默认 2）；代价是丢包下 ACK 信号变慢，
+  小报文/弱网可设回 2。README 双语选型表与 `docs/QUIC-SHARED-SOCKET.md` 第八节同步刷新。
+- **libuv 进 `third_party/libuv`**：新增 git submodule 固定到 v1.53.0，`UVPP_LIBUV_PROVIDER=auto`
+  在 submodule 存在时直接在树内构建（沿用既有 vendored 分支），未初始化时仍回退 FetchContent；
+  `THIRD_PARTY_NOTICES.md` 同步更新。
+
 ## 5.73.0 — 2026-12-29
 
 ### refactor(quic)：移除 msquic 传输（`uvpp::quic::Client/Server/Session`），QUIC 只保留 P2P 的 picoquic / ngtcp2

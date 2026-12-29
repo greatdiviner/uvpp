@@ -99,10 +99,10 @@ Method: 16 MiB one-way stream, 16 KiB chunks, 2-vCPU VM, 5 rounds alternating A 
 
 | Backend | Throughput | CPU per MiB | Relative CPU | 16 MiB datagrams | wire/pay | Active path migration |
 | --- | --- | --- | --- | --- | --- | --- |
-| **ngtcp2** | **35.5 MiB/s** | **27.8 ms** | **1.00x** | 22 676 | 1.070 | yes |
-| picoquic | 24.2 MiB/s | 38.1 ms | 1.37x | 15 038 | 1.032 | yes |
+| **ngtcp2** | **125.8 MiB/s** | **7.7 ms** | **1.00x** | 16 012 | 1.045 | yes |
+| picoquic | 62.6 MiB/s | 13.4 ms | 1.74x | 14 941 | 1.032 | yes |
 
-**Verdict: ngtcp2 first, picoquic second.** Read the ratios, not the absolute numbers: absolute values move with the host's background load, while the ordering and the ~1.4x CPU gap held across repeated alternating runs. Both sit behind the same `P2pQuicBackend` interface, so choosing is a one-line change. A third stack, xquic, was measured the same way at 3.60x ngtcp2's CPU (9.9 MiB/s, 100.0 ms, no proactive path migration) and has been removed from the tree; the bench also found and fixed two real bugs (ngtcp2 never returned flow-control credit, xquic stranded data queued past one window), see section 8 of `docs/QUIC-SHARED-SOCKET.md`.
+**Verdict: ngtcp2 first, picoquic second.** Read the ratios, not the absolute numbers: absolute values move with the host's background load, while the ordering and the ~1.7x CPU gap held across repeated alternating runs. ngtcp2's numbers use `P2pNgtcp2Options::ack_thresh = 16`: with ngtcp2's default 2, the same day's A/B measured 87.6 MiB/s, 11.2 ms/MiB, 22 442 datagrams and wire/pay 1.070, because one standalone ACK datagram is sent per couple of data packets. Both sit behind the same `P2pQuicBackend` interface, so choosing is a one-line change. A third stack, xquic, was measured the same way at 3.60x ngtcp2's CPU (9.9 MiB/s, 100.0 ms, no proactive path migration) and has been removed from the tree; the bench also found and fixed two real bugs (ngtcp2 never returned flow-control credit, xquic stranded data queued past one window), see section 8 of `docs/QUIC-SHARED-SOCKET.md`.
 
 ## How it differs from other libraries
 

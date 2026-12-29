@@ -841,6 +841,11 @@ ngtcp2_settings MakeSettings(const P2pNgtcp2Backend::Impl& d, ngtcp2_cc_algo cc_
   // past the path limit the owner already accounted for.  Keeping every datagram
   // at the inner ceiling is both correct and the fastest shape here.
   settings.no_tx_udp_payload_size_shaping = 1;
+  // ngtcp2 defaults to acknowledging every 2nd ack-eliciting packet, which on a
+  // bulk transfer means a standalone ACK datagram per couple of data packets -
+  // each one a full write + feed pair through the owner's socket path.  The
+  // default of 16 collapses most of those (see P2pNgtcp2Options::ack_thresh).
+  if (d.options.ack_thresh != 0) settings.ack_thresh = d.options.ack_thresh;
   settings.initial_rtt = 100 * NGTCP2_MILLISECONDS;
   settings.handshake_timeout = 10 * NGTCP2_SECONDS;
   return settings;

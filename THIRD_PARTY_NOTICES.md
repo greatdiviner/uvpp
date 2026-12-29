@@ -8,11 +8,11 @@ third-party components at build or run time.
 - Upstream: https://github.com/libuv/libuv
 - License: MIT (libuv is distributed under the same MIT text as `LICENSE`,
   with copyright held by the libuv contributors)
-- How it arrives: by default `CMakeLists.txt` fetches the tag pinned in
-  `UVPP_LIBUV_TAG` through `FetchContent`, so libuv source is **not** vendored
-  in this repository. `-DUVPP_LIBUV_PROVIDER=vendored` expects a checkout in
-  `third_party/libuv`, and `-DUVPP_LIBUV_PROVIDER=system` uses a libuv that is
-  already installed on the machine.
+- How it arrives: as the git submodule `third_party/libuv` (pinned to
+  v1.53.0), built in tree by default. If the submodule is not checked out,
+  `CMakeLists.txt` falls back to fetching the tag pinned in `UVPP_LIBUV_TAG`
+  through `FetchContent` (`-DUVPP_LIBUV_PROVIDER=fetch`), and
+  `-DUVPP_LIBUV_PROVIDER=system` uses an installed libuv.
 - Because libuv is linked into the same binary as uvpp, any distributed
   artifact that contains uvpp also contains libuv. Ship libuv's MIT notice with
   it; if you build statically, the notice is the only obligation.
