@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -101,6 +102,7 @@ Record ViewStored(const StoredRecord& stored, std::vector<FieldValue>* views) {
   rec.tag = stored.tag.c_str();
   rec.message = stored.message;
   rec.process_id = stored.process_id;
+  rec.process_name = stored.process_name;
   rec.coroutine_id = stored.coroutine_id;
   if (!stored.file.empty()) {
     rec.source.file = stored.file.c_str();
@@ -293,6 +295,13 @@ FileSink::~FileSink() { Close(); }
 
 Result<std::shared_ptr<FileSink>> FileSink::Create(Options options) {
   if (options.path.empty()) return uvpp::Error(UV_EINVAL);
+  // 跨平台自动建父目录：路径里带子目录（例如 logs/{process}/app.log）时不需要调用方先 mkdir。
+  const std::filesystem::path parent = std::filesystem::path(options.path).parent_path();
+  if (!parent.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(parent, ec);
+    if (ec) return uvpp::Error(UV_EIO);
+  }
   FormatterPtr formatter;
   const int rc = BuildFormatter(&formatter, options.pattern, options.json, options.otel_json,
                                 options.timezone, options.precision, false,

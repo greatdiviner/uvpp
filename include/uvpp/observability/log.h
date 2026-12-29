@@ -88,6 +88,8 @@ struct Record {
 
   // v5.3 追加字段（全部有默认值，不破坏旧调用）
   std::uint32_t process_id = 0;
+  /// 进程级稳定身份（如 "main" / "klink"），跨重启不变；与 PID 不同，可安全用于文件名/路由。
+  std::string_view process_name;
   std::uint64_t coroutine_id = 0;
   SourceLocation source{};
   std::string_view logger_name;
@@ -245,6 +247,20 @@ class UVPP_API Logger {
 /// 默认日志器（uvpp 内部统一使用 `log::Default()` / 便捷函数）。
 UVPP_API Logger& Default() noexcept;
 
+// ---------------------------------------------------------------------------
+// 进程级稳定身份
+// ---------------------------------------------------------------------------
+
+/// 进程名允许的字符：`[A-Za-z0-9._-]`，长度 1..64；它会被用于日志模板与路径模板，
+/// 所以拒绝路径分隔符、控制字符与空白，保证在 Windows / POSIX / Android / iOS 上都是合法文件名。
+/// 未设置时进程名为 `"main"`。
+///
+/// 约定：每个进程在启动早期、开始打日志前调用一次（如 Android 主进程 "main"、
+/// 长连接进程 "klink"）。同一进程名在每次启动后保持不变，日志文件名/目录因此跨重启稳定。
+UVPP_API Result<void> SetProcessName(std::string_view name);
+/// 当前进程的稳定名称（默认 `"main"`）；返回值指向进程生命周期内稳定的存储，线程安全。
+UVPP_API std::string_view ProcessName() noexcept;
+
 inline void SetSink(Sink* sink) noexcept { Default().SetSink(sink); }
 inline void SetSink(std::shared_ptr<Sink> sink) noexcept { Default().SetSink(std::move(sink)); }
 inline void SetLevel(Level level) noexcept { Default().SetLevel(level); }
@@ -280,6 +296,7 @@ struct StoredRecord {
 
   // v5.3 追加字段
   std::uint32_t process_id = 0;
+  std::string process_name;
   std::uint64_t coroutine_id = 0;
   std::string file;
   std::uint32_t line = 0;

@@ -11,7 +11,11 @@
 #pragma once
 
 #define UVPP_VERSION_MAJOR 5
+<<<<<<< HEAD
 #define UVPP_VERSION_MINOR 80
+=======
+#define UVPP_VERSION_MINOR 81
+>>>>>>> ace478e (observability/log: route logs by stable process name x module (v5.80.0))
 #define UVPP_VERSION_PATCH 0
 
 // Internal helpers: the extra indirection expands the numeric macros before

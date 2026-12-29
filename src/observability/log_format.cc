@@ -586,6 +586,7 @@ enum class FieldId : std::uint8_t {
   kThread,
   kTid,
   kPid,
+  kProcess,
   kCoroutine,
   kError,
   kKv,
@@ -615,6 +616,7 @@ FieldId CanonicalField(std::string_view name) noexcept {
   if (name == "thread" || name == "thread_name") return FieldId::kThread;
   if (name == "tid" || name == "thread_id") return FieldId::kTid;
   if (name == "pid") return FieldId::kPid;
+  if (name == "process" || name == "proc" || name == "process_name") return FieldId::kProcess;
   if (name == "coroutine") return FieldId::kCoroutine;
   if (name == "error" || name == "err") return FieldId::kError;
   if (name == "kv" || name == "fields") return FieldId::kKv;
@@ -907,6 +909,16 @@ std::string RenderField(const Record& record, const Segment& seg, const TextForm
     }
     case FieldId::kPid:
       return std::to_string(record.process_id);
+    case FieldId::kProcess: {
+      std::string s(record.process_name);
+      if (spec.lower) s = ToLowerAscii(s);
+      if (spec.upper) {
+        for (char& c : s) {
+          if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        }
+      }
+      return s;
+    }
     case FieldId::kCoroutine:
       return std::to_string(record.coroutine_id);
     case FieldId::kError: {
@@ -1051,6 +1063,7 @@ void AppendAttributes(Writer* out, const Record& record, bool redact) noexcept {
   out->Append('{');
   bool first = true;
   AppendJsonStringField(out, "tag", record.tag == nullptr ? "" : record.tag, &first, false, false);
+  AppendJsonStringField(out, "process", record.process_name, &first, false, false);
   AppendJsonStringField(out, "logger", record.logger_name, &first, false, false);
   AppendJsonStringField(out, "service", record.service_name, &first, false, false);
   AppendJsonStringField(out, "env", record.env, &first, false, false);
@@ -1240,6 +1253,7 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
     AppendJsonStringField(&w, "host", record.host, &first, opt.include_empty, false);
     AppendJsonKey(&w, "pid", &first);
     w.AppendUInt(record.process_id);
+    AppendJsonStringField(&w, "process", record.process_name, &first, opt.include_empty, false);
     AppendJsonKey(&w, "tid", &first);
     w.AppendUInt(record.thread_id);
     if (record.coroutine_id != 0 || opt.include_empty) {

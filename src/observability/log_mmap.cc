@@ -637,10 +637,22 @@ MmapSink::MmapSink(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl))
 
 MmapSink::~MmapSink() { Close(); }
 
+namespace {
+bool MmapTagMatches(std::string_view tag, const std::vector<std::string>& prefixes) noexcept {
+  if (prefixes.empty()) return true;
+  for (const std::string& prefix : prefixes) {
+    if (tag.size() >= prefix.size() && tag.substr(0, prefix.size()) == prefix) return true;
+  }
+  return false;
+}
+}  // namespace
+
 int MmapSink::Write(const Record& record) noexcept {
   if (impl_ == nullptr) return UV_EINVAL;
   Impl& impl = *impl_;
+  if (static_cast<int>(record.level) < static_cast<int>(impl.options.level)) return 0;
   const std::string_view tag = record.tag == nullptr ? std::string_view() : std::string_view(record.tag);
+  if (!MmapTagMatches(tag, impl.options.tag_prefixes)) return 0;
   const std::string_view message = record.message;
   const std::size_t tag_len = tag.size() > 0xFFFFu ? 0xFFFFu : tag.size();
   if (message.size() > 0xFFFFFFFFu) return UV_EMSGSIZE;

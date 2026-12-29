@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace uvpp {
 namespace log {
@@ -43,6 +44,8 @@ class UVPP_API MmapSink : public Sink {
     std::string log_dir;    ///< 必填：归档文本日志目录
     std::string cache_dir;  ///< mmap 文件目录；空则使用 log_dir
     std::string name_prefix = "uvpp";
+    Level level = Level::kTrace;                 ///< Sink 级最低级别（Logger 级别之外再过滤一层）
+    std::vector<std::string> tag_prefixes;       ///< 空 = 全部；否则 tag 命中任一前缀才写入
     std::uint64_t ring_bytes = 1024 * 1024;      ///< 环形缓冲大小（最小 1 KiB）
     std::uint64_t max_file_bytes = 8 * 1024 * 1024;  ///< 单归档文件大小上限；0 不按大小切分
     std::uint32_t max_keep_files = 8;            ///< 保留最近文件数；0 不限

@@ -1947,6 +1947,7 @@ if(UVPP_BUILD_TESTS)
     tests/unit/observability/test_log.cc
     tests/unit/observability/test_log_template.cc
     tests/unit/observability/test_log_mmap.cc
+    tests/unit/observability/test_log_route.cc
     tests/unit/observability/test_metrics.cc
     tests/unit/core/test_loop_pool.cc
     tests/unit/platform/test_socket_options.cc
@@ -2117,7 +2118,7 @@ if(UVPP_BUILD_TESTS)
     target_sources(uvpp_tests PRIVATE tests/unit/transport/test_dtls.cc)
   endif()
   if(UVPP_LOG_MMAP)
-    set_source_files_properties(tests/unit/observability/test_log_mmap.cc PROPERTIES COMPILE_DEFINITIONS UVPP_HAS_LOG_MMAP=1)
+    set_source_files_properties(tests/unit/observability/test_log_mmap.cc tests/unit/observability/test_log_route.cc PROPERTIES COMPILE_DEFINITIONS UVPP_HAS_LOG_MMAP=1)
   endif()
   if(UVPP_PROTOBUF)
     target_sources(uvpp_tests PRIVATE tests/unit/proto/test_proto_envelope.cc)

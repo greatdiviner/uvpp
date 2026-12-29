@@ -6,10 +6,13 @@
 
 #include <uv.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 namespace uvpp {
 namespace log {
@@ -42,6 +45,22 @@ std::uint64_t ThreadIdToU64(ThreadId self) noexcept {
 std::uint64_t CurrentThreadId() noexcept { return ThreadIdToU64(uv_thread_self()); }
 
 thread_local std::vector<LogContext> g_context_stack;
+
+// Process identity: an atomic pointer to immutable storage.  Every SetProcessName
+// allocates a fresh string and retires the previous one instead of deleting it,
+// so concurrent readers in Logger::LogWithFieldsAt never observe a dangling view.
+std::atomic<const std::string*>& ProcessNameSlot() noexcept {
+  static std::atomic<const std::string*> slot{nullptr};
+  return slot;
+}
+std::mutex& ProcessNameMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+std::vector<std::unique_ptr<std::string>>& RetiredProcessNames() {
+  static std::vector<std::unique_ptr<std::string>> retired;
+  return retired;
+}
 
 void PushContext(LogContext context) { g_context_stack.push_back(std::move(context)); }
 void PopContext() {
@@ -104,6 +123,27 @@ int SeverityNumber(Level level) noexcept {
       return 21;
   }
   return 9;
+}
+
+Result<void> SetProcessName(std::string_view name) {
+  if (name.empty() || name.size() > 64) return uvpp::Error(UV_EINVAL);
+  for (const char c : name) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                    c == '_' || c == '-' || c == '.';
+    if (!ok) return uvpp::Error(UV_EINVAL);
+  }
+  std::lock_guard<std::mutex> lock(ProcessNameMutex());
+  auto fresh = std::make_unique<std::string>(name);
+  const std::string* raw = fresh.get();
+  RetiredProcessNames().push_back(std::move(fresh));
+  ProcessNameSlot().store(raw, std::memory_order_release);
+  return {};
+}
+
+std::string_view ProcessName() noexcept {
+  static const std::string kDefault("main");
+  const std::string* current = ProcessNameSlot().load(std::memory_order_acquire);
+  return current == nullptr ? std::string_view(kDefault) : std::string_view(*current);
 }
 
 const LogContext& CurrentContext() noexcept {
@@ -258,6 +298,7 @@ int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::string_view 
   record.timestamp_ns = UnixNanos();
   record.thread_id = CurrentThreadId();
   record.process_id = static_cast<std::uint32_t>(uv_os_getpid());
+  record.process_name = ProcessName();
   record.coroutine_id = 0;
   record.tag = tag.data() == nullptr ? "" : tag.data();
   record.message = message;
@@ -345,6 +386,7 @@ StoredRecord CopyRecord(const Record& record) {
   stored.tag = record.tag == nullptr ? std::string() : std::string(record.tag);
   stored.message = std::string(record.message);
   stored.process_id = record.process_id;
+  stored.process_name = std::string(record.process_name);
   stored.coroutine_id = record.coroutine_id;
   if (record.source.file != nullptr) {
     stored.file = record.source.file;

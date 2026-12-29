@@ -1,3 +1,23 @@
+## 5.81.0 — 2026-12-29
+
+### 新增：按「稳定进程名 × 模块」路由日志（多进程、跨平台统一）
+
+- **进程级稳定身份**：新增 `log::SetProcessName()` / `log::ProcessName()`（默认 `"main"`，
+  字符集 `[A-Za-z0-9._-]`、1..64），`Record::process_name` / `StoredRecord::process_name`
+  自动携带，文本模板新增 `{process}`（别名 `{proc}`/`{process_name}`），JSON 与 OTel
+  属性输出 `"process"` 字段。进程维度用稳定进程名（Android 风格 `main`/`klink`）而不是 PID。
+- **`RouterSink`**（`log_route.h`）：按 `(process_name, tag 模块前缀)` 首匹配的互斥路由器；
+  命中规则不再写兜底（不同于 `MultiSink` 广播），未命中走 `fallback` 或计入 `unmatched`；
+  规则快照原子替换、`Write` 热路径无锁；`stats()` 给出 routed/fallback/unmatched/failed。
+- **路径模板与自动建目录**：`ExpandPathTemplate` 支持 `{process}`/`{pid}`/`{date}`/`{date:<fmt>}`；
+  `OpenFileDestination` / `OpenMmapDestination` 展开模板后建目的地，可选外包 `AsyncSink`；
+  `FileSink::Create` 现在自动逐级创建父目录（`std::filesystem`，全平台同一实现）。
+- **声明式一步安装**：`SetupProcessLogger(ProcessLoggerOptions)` 设进程名 → 按 `RouteSpec`
+  建 File/Mmap 目的地并组成 `RouterSink` → `default_path` 兜底 → 替换默认 Logger 管线；
+  属于其它进程的规则在安装时跳过，不提前建文件也不抢占别进程的 mmap 文件。
+- **`MmapSink` 过滤**：`MmapSink::Options` 新增 `level` 与 `tag_prefixes`，与 File/Console 一致。
+- 文档：`docs/API-REFERENCE.md` 日志章节新增「按进程 × 模块路由」小节与示例。
+
 ## 5.80.0 — 2026-12-29
 
 ### 新增

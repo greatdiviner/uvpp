@@ -1622,7 +1622,7 @@ uvpp::log::Info("net.kcp", "conv migrated");  // 自动带出上下文字段与�
 
 - **字段**：`{timestamp}`（`rfc3339/ms/us/ns`、`unix*`、strftime 风格与 `%3f/%6f/%9f/%z`）、
   `{level}`/`{level_short}`/`{severity_number}`、`{tag}`/`{logger}`、`{caller}`/`{file}`/`{line}`/`{function}`、
-  `{tid}`/`{pid}`/`{coroutine}`、`{trace_id}`/`{span_id}`/`{parent_span_id}`/`{request_id}`/`{node_id}`、
+  `{tid}`/`{pid}`/`{process}`/`{coroutine}`、`{trace_id}`/`{span_id}`/`{parent_span_id}`/`{request_id}`/`{node_id}`、
   `{service}`/`{env}`/`{host}`、`{error}`/`{error:name}`、`{message}`、`{kv}`/自定义字段；支持
   对齐/宽度/大小写/截断/默认值 `-` 等格式参数。
 - **格式器**：`TextFormatter`（模板预编译、TTY 自动颜色、可选换行转义）与 `JsonFormatter`
@@ -1638,7 +1638,42 @@ uvpp::log::Info("net.kcp", "conv migrated");  // 自动带出上下文字段与�
 
 两个可选插件（均默认关闭，关闭时返回 `UV_ENOTSUP` 且不引入额外依赖）：
 
-- **`log::MmapSink`**（`-DUVPP_LOG_MMAP=ON`）：纯自研 mmap 环形缓冲日志，不依赖任何外部日志库。写入只推环形缓冲，后台按 `flush_interval` 刷成文本归档，支持按大小/日期滚动、按天数与文件数清理、进程异常退出后恢复未刷帧；环满或 IO 失败可丢帧计数并可配置 `fallback` Sink。跨 POSIX `mmap/msync` 与 Windows `CreateFileMappingW/MapViewOfFile`。
+- **`log::MmapSink`**（`-DUVPP_LOG_MMAP=ON`）：纯自研 mmap 环形缓冲日志，不依赖任何外部日志库。写入只推环形缓冲，后台按 `flush_interval` 刷成文本归档，支持按大小/日期滚动、按天数与文件数清理、进程异常退出后恢复未刷帧；环满或 IO 失败可丢帧计数并可配置 `fallback` Sink。跨 POSIX `mmap/msync` 与 Windows `CreateFileMappingW/MapViewOfFile`。`Options` 带 `level` 与 `tag_prefixes`（与 `FileSink`/`ConsoleSink` 一致的 sink 级过滤）。
+
+#### 按「进程 × 模块」路由（v5.80.0，`<uvpp/observability/log_route.h>`）
+
+多进程 APP（主进程、长连接进程、推送进程……）里，进程维度用**跨重启稳定的进程名**（Android 风格：`main`、`klink`），不用 PID：
+
+- `log::SetProcessName("klink")`：进程启动早期调用一次（字符集 `[A-Za-z0-9._-]`，1..64；未设置默认 `"main"`）。`log::ProcessName()` 读取；每条 `Record::process_name` 自动带上，文本模板 `{process}`、JSON/OTel 字段 `"process"` 同步输出。
+- `log::RouterSink`：按 `(process_name, tag 模块前缀)` **首匹配互斥**路由，命中规则直接写对应目的地并返回，不会再写兜底文件（杜绝 `MultiSink` 广播式「专属 + 兜底」重复）；都不命中交给 `Options::fallback`，没设兜底则丢弃并计入 `stats().unmatched`。规则在 `AddRule` 时整表快照原子替换，`Write` 热路径无锁。
+- `log::OpenFileDestination` / `log::OpenMmapDestination`：路径模板展开（`{process}`、`{pid}`、`{date}`、`{date:<strftime 格式>}`）→ **自动建父目录**（`std::filesystem`，POSIX/Windows/Android/iOS/macOS 同一套实现）→ 创建 `FileSink`/`MmapSink`，可选外包 `AsyncSink`。
+- `log::SetupProcessLogger(ProcessLoggerOptions)`：一步安装——设置进程名、按 `routes`（`RouteSpec{process, modules, kind, file|mmap}`）建目的地并挂成 `RouterSink`、未命中记录写 `default_path` 兜底文件（模板同样支持 `{process}`）。规则表可多进程共用：`process` 非空且不等于本进程名的规则在安装时直接跳过，不会提前建文件或抢占别的进程的 mmap。
+
+```cpp
+#include <uvpp/observability/log_route.h>
+
+uvpp::log::ProcessLoggerOptions options;
+options.process_name = "klink";                                  // 本进程稳定名
+options.default_path = "logs/{process}/default.log";             // 未定义模块 → 统一兜底文件
+uvpp::log::RouteSpec conn;                                       // 长连接模块
+conn.modules = {"conn.", "net."};
+conn.file.path = "logs/conn/{process}/conn.log";                 // 同模块在不同进程各写各的文件
+conn.file.rotate_bytes = 16 * 1024 * 1024;
+uvpp::log::RouteSpec live;                                       // 直播业务模块（MmapSink）
+live.modules = {"live."};
+live.kind = uvpp::log::RouteKind::kMmap;
+live.mmap.log_dir = "logs/{process}/live";
+live.mmap.name_prefix = "live";
+options.routes = {conn, live};
+options.async = true;                                            // 所有目的地外包 AsyncSink
+uvpp::log::SetupProcessLogger(options);
+
+uvpp::log::Info("conn.link", "dial ok");   // -> logs/conn/klink/conn.log
+uvpp::log::Info("live.room", "join");      // -> logs/klink/live/live_<date>_<seq>.log
+uvpp::log::Info("misc.boot", "up");        // -> logs/klink/default.log
+```
+
+落地要点：同一 `(process, module)` 对应同一文件时每个进程只能有一个该名字的实例；`MmapSink` 的 mmap 文件是 `<cache_dir>/<name_prefix>.mmap`，用 `{process}` 放进 `log_dir` 或 `name_prefix` 即天然隔离多进程；`{pid}` 只留作排查字段，不用于需要跨重启稳定的文件名。
 
 ### 轻量无依赖指标框架
 
