@@ -40,6 +40,14 @@ jobs:
       - name: Fail on macro guards, missing guards, or doubled `#pragma once`
         run: python3 scripts/ci/check_include_guards.py
 
+  proto-schema-frozen:
+    name: proto-schema-frozen
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail if proto/uvpp/v1 breaks a frozen field number, type or enum value
+        run: python3 scripts/ci/check_proto_frozen.py
+
   node-block-cache:
     name: pcdn-node-cache-sqlite
     runs-on: ubuntu-latest

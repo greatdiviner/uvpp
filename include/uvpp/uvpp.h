@@ -23,6 +23,10 @@
 #if defined(UVPP_HAS_REGISTRY) && UVPP_HAS_REGISTRY
 #include <uvpp/registry.h>
 #endif
+
+#if defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF
+#include <uvpp/proto.h>
+#endif
 #include <uvpp/resilience.h>
 #include <uvpp/observability.h>
 #include <uvpp/rpc.h>

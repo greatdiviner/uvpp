@@ -15,6 +15,8 @@ find_dependency(libuv)
 @UVPP_CONFIG_FIND_ZLIB@
 # Metadata store plugin dependency (empty unless SQLite plugin was enabled).
 @UVPP_CONFIG_FIND_STORE@
+# Shared control-plane Protobuf layer (empty unless UVPP_PROTOBUF=ON).
+@UVPP_CONFIG_FIND_PROTOBUF@
 list(REMOVE_AT CMAKE_MODULE_PATH -1)
 
 include("${CMAKE_CURRENT_LIST_DIR}/uvpp-targets.cmake")

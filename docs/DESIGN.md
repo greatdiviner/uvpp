@@ -5910,3 +5910,38 @@ dedupe 拦截。`Server::Clients()` 只暴露已握手客户端，供排空枚�
 `UV_ENOENT`/`UV_EIO` 翻转。依赖方向新增 `signaling → store`（仅 `UVPP_HAS_REDIS` 下需要
 `store/redis`），已在 `scripts/ci/check_layers.py` 声明。未在本批做真实 Redis + 两进程 2000
 连接 P99 / kill -9 重连压测（随 S8 `uvppd` 整链验证）。
+
+## v5.78.0：统一控制面协议层 P1（`uvpp::proto` + protobuf-lite 生成）
+
+**定位**：PCDN 后端各服务与信令控制面共用一套 schema（`proto/uvpp/v1/*.proto`，单一包 `uvpp.v1`），
+由 `protoc` 以 `LITE_RUNTIME` 生成 C++ 并编入库；公共层只做两件事：信封校验/编解码（`Envelope` /
+`ModulePacket`）与「(module, msg_type) → 消息类型」注册表（`MessageRegistry`）。客户端/SDK 之间的
+P2P 数据面**不**走 protobuf（仍用 `util::codec`），见 `docs/PLAN-PROTOBUF.md` §11。
+
+**构建开关**：`UVPP_PROTOBUF` 默认 OFF。OFF 时不调用 `find_package(Protobuf)`、不生成也不编译任何
+proto 源、不添加 protobuf include 路径，`UVPP_HAS_PROTOBUF=0`（`<uvpp/uvpp.h>` 据此条件包含
+`<uvpp/proto.h>`）。ON 时 `cmake/modules/proto.cmake` 用 `find_package(Protobuf REQUIRED)`，
+以 `protobuf::protoc` 自定义命令把 schema 生成到 `${CMAKE_CURRENT_BINARY_DIR}/proto_gen/uvpp/v1/`，
+`target_link_libraries(uvpp PUBLIC protobuf::libprotobuf-lite)`，生成头目录以 `SYSTEM PUBLIC`
+加入（protobuf 3.12 头在 `-Wpedantic` 下零告警），安装时生成头落到 `include/uvpp/v1/`，
+并在 `uvpp-config.cmake` 里写入 `find_dependency(Protobuf)`（仅 ON 时）。
+
+**两级嵌套**：`Envelope{EnvelopeHeader, payload}` 负责路由/可靠性/追踪（10 字段），
+`ModulePacket{ModuleHeader, payload}` 负责模块/租户/幂等（7 字段，含 `ext` map）。字段号与枚举值
+是冻结契约：`scripts/ci/check_proto_frozen.py` 解析 `.proto` 与 `proto/lock/*.lock` 快照对比，
+拦「删字段未 reserve / 改类型 / 改字段号 / 复用退役号 / 删枚举值 / 枚举值复用」，允许纯增量改动
+（`--write` 刷新快照）。
+
+**失败语义**：版本或编码不认识 → `UV_ENOTSUP`（不猜）；`MODULE_UNSPECIFIED` / `msg_type == 0` /
+空 `msg_name` → `UV_EINVAL`；超长字段、`ext` 超限、整帧 > 4 MiB → `UV_EMSGSIZE`；截断/坏字节/未消费
+整包 → `UV_EPROTO`。`Decode` 先比大小再进 `CodedInputStream`（总字节上限 4 MiB、递归上限 8），
+未知字段由 protobuf-lite 的内部 unknown-field 缓冲保留，`Decode && Encode` 后原样写回（已用
+尾部追加 `78 05` 的用例锁定）。
+
+**proto3 的坑**：未知枚举值在 proto3 里不进字段、进 unknown fields，所以读到未知 `module` 时
+`header.module()` 是 `0`（`MODULE_UNSPECIFIED`）并被 `Validate` 拒绝——看起来是 `UV_EINVAL`
+而不是「未知枚举」，两种都算 fail closed，用例接受任一。
+
+**层检查**：`check_layers.py` 登记 `proto` 模块（`envelope` / `registry`，依赖仅 `core`），并把
+`<uvpp/v1/<name>.pb.h>` 生成头特判为「对应 `proto/uvpp/v1/<name>.proto` 存在且只有 `proto`
+模块可以引用」。

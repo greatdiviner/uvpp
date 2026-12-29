@@ -1,0 +1,37 @@
+package uvpp.v1
+enum Module
+  MODULE_UNSPECIFIED 0
+  MODULE_REGISTRY 1
+  MODULE_CONFIG 2
+  MODULE_INDEX 3
+  MODULE_HEAT 4
+  MODULE_DEPLOY 5
+  MODULE_SIGNALING 6
+  MODULE_STUN 7
+  MODULE_RPC 8
+  MODULE_NODE 9
+message Envelope
+  header EnvelopeHeader 1
+  payload bytes 2
+message EnvelopeHeader
+  wire_version uint32 1
+  module Module 2
+  msg_type uint32 3
+  request_id uint64 4
+  trace_id string 5
+  flags uint32 6
+  status uint32 7
+  seq uint64 8
+  timestamp_ms uint64 9
+  payload_encoding uint32 10
+message ModuleHeader
+  module Module 1
+  tenant_id string 2
+  msg_name string 3
+  seq uint64 4
+  client_msg_id string 5
+  version uint32 6
+  ext map<string,string> 7
+message ModulePacket
+  header ModuleHeader 1
+  payload bytes 2

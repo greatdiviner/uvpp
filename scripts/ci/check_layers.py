@@ -9,7 +9,7 @@ import argparse, re, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-MODULES = {'core': ['async', 'buffer', 'cache', 'cancel', 'clock', 'codec', 'combinators', 'config', 'context', 'coro_io', 'error', 'export', 'go', 'handle', 'hash', 'loop', 'loop_pool', 'loop_thread', 'mock_stream', 'phases', 'poll', 'result', 'select', 'signal', 'stall', 'store', 'stream', 'task', 'timer', 'tlv', 'util', 'work'], 'platform': ['dns', 'fs', 'interface', 'os', 'process', 'random', 'resolve', 'socket_options', 'url'], 'transport': ['connection_state', 'datagram', 'dialer', 'dtls', 'endpoint', 'kcp', 'kcp_auth', 'kcp_migration', 'kcp_stream', 'kcp_v2', 'path_mtu', 'pipe', 'quic', 'service', 'stream_client', 'stream_server', 'tcp', 'tls', 'transport', 'transport_address', 'transport_context', 'transport_manager', 'transport_node', 'transport_router', 'transports', 'udp'], 'web': ['compress', 'filter', 'http', 'http_client', 'http_pool', 'http_server', 'http_service', 'websocket', 'ws_client'], 'p2p': ['ice', 'nat', 'p2p', 'p2p_crypto', 'p2p_kcp', 'p2p_metrics', 'p2p_mux', 'p2p_negotiate', 'p2p_path', 'p2p_scenario_metrics', 'p2p_signaling_wire', 'p2p_socket_group', 'p2p_transport', 'p2p_udp', 'p2p_wire', 'stun', 'turn'], 'signaling': ['discovery', 'signal_channel', 'signaling', 'signaling_catalog', 'signaling_cluster', 'signaling_negotiate', 'signaling_ops', 'signaling_policy', 'signaling_query', 'signaling_router', 'signaling_transport', 'signaling_wss'], 'pcdn': ['block', 'deploy_task', 'heat', 'pcdn_scheduler', 'pcdn_server', 'piece', 'resource', 'transfer'], 'resilience': ['bandwidth_estimator', 'circuit_breaker', 'fec', 'probe', 'quality', 'rate_limit', 'tap', 'throttle'], 'observability': ['log', 'log_mmap', 'metric_sink', 'metrics', 'trace'], 'rpc': ['rpc'], 'registry': ['event', 'lease', 'node_info', 'node_provider', 'options', 'redis_store', 'registry', 'store'], 'config': ['config', 'options', 'pg_store', 'redis_cache'], 'store': [], 'integrations': []}
+MODULES = {'core': ['async', 'buffer', 'cache', 'cancel', 'clock', 'codec', 'combinators', 'config', 'context', 'coro_io', 'error', 'export', 'go', 'handle', 'hash', 'loop', 'loop_pool', 'loop_thread', 'mock_stream', 'phases', 'poll', 'result', 'select', 'signal', 'stall', 'store', 'stream', 'task', 'timer', 'tlv', 'util', 'work'], 'platform': ['dns', 'fs', 'interface', 'os', 'process', 'random', 'resolve', 'socket_options', 'url'], 'transport': ['connection_state', 'datagram', 'dialer', 'dtls', 'endpoint', 'kcp', 'kcp_auth', 'kcp_migration', 'kcp_stream', 'kcp_v2', 'path_mtu', 'pipe', 'quic', 'service', 'stream_client', 'stream_server', 'tcp', 'tls', 'transport', 'transport_address', 'transport_context', 'transport_manager', 'transport_node', 'transport_router', 'transports', 'udp'], 'web': ['compress', 'filter', 'http', 'http_client', 'http_pool', 'http_server', 'http_service', 'websocket', 'ws_client'], 'p2p': ['ice', 'nat', 'p2p', 'p2p_crypto', 'p2p_kcp', 'p2p_metrics', 'p2p_mux', 'p2p_negotiate', 'p2p_path', 'p2p_scenario_metrics', 'p2p_signaling_wire', 'p2p_socket_group', 'p2p_transport', 'p2p_udp', 'p2p_wire', 'stun', 'turn'], 'signaling': ['discovery', 'signal_channel', 'signaling', 'signaling_catalog', 'signaling_cluster', 'signaling_negotiate', 'signaling_ops', 'signaling_policy', 'signaling_query', 'signaling_router', 'signaling_transport', 'signaling_wss'], 'pcdn': ['block', 'deploy_task', 'heat', 'pcdn_scheduler', 'pcdn_server', 'piece', 'resource', 'transfer'], 'resilience': ['bandwidth_estimator', 'circuit_breaker', 'fec', 'probe', 'quality', 'rate_limit', 'tap', 'throttle'], 'observability': ['log', 'log_mmap', 'metric_sink', 'metrics', 'trace'], 'rpc': ['rpc'], 'registry': ['event', 'lease', 'node_info', 'node_provider', 'options', 'redis_store', 'registry', 'store'], 'config': ['config', 'options', 'pg_store', 'redis_cache'], 'store': [], 'integrations': [], 'proto': ['envelope', 'registry']}
 ROOT_ALLOWED = {"uvpp.h", "version.h"} | {f"{m}.h" for m in MODULES}
 ROOT_UMBRELLAS = {f"{m}.h": m for m in MODULES}
 DEPENDENCIES = {
@@ -27,6 +27,8 @@ DEPENDENCIES = {
     "config": {"core", "store"},
     "store": {"core", "platform", "transport", "observability"},
     "integrations": {"core", "platform", "transport", "web", "observability"},
+    # uvpp::proto only depends on core (result/error); protobuf-lite is external.
+    "proto": {"core"},
 }
 # Baseline captured at the v5.0.0 mechanical layout migration: these edges
 # already existed in the monolithic tree and are tracked for later cleanup.
@@ -64,6 +66,9 @@ GRANDFATHERED = {
 }
 
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]uvpp/([^>"]+)[>"]', re.MULTILINE)
+# protoc-generated headers live in the build tree, not in include/uvpp:
+# <uvpp/v1/<name>.pb.h> is generated from proto/uvpp/v1/<name>.proto.
+PROTO_GEN_RE = re.compile(r'^v1/([^/]+)\.pb\.h$')
 
 def file_module(rel: str):
     parts = Path(rel).parts
@@ -93,6 +98,8 @@ def main() -> int:
         umbrella = inc_root / f"{m}.h"
         if umbrella.is_file():
             for inc in INCLUDE_RE.findall(umbrella.read_text(errors="ignore")):
+                if m == "proto" and PROTO_GEN_RE.match(inc):
+                    continue
                 if not inc.startswith(f"{m}/"):
                     violations.append(
                         f"include/uvpp/{m}.h: umbrella includes another module <uvpp/{inc}>")
@@ -113,6 +120,15 @@ def main() -> int:
             rel = p.relative_to(ROOT).as_posix()
             src_mod = file_module(rel)
             for inc in INCLUDE_RE.findall(p.read_text(errors="ignore")):
+                gen = PROTO_GEN_RE.match(inc)
+                if gen:
+                    proto_src = ROOT / "proto" / "uvpp" / "v1" / f"{gen.group(1)}.proto"
+                    if not proto_src.is_file():
+                        violations.append(
+                            f"{rel}: include <uvpp/{inc}> has no proto/uvpp/v1/{gen.group(1)}.proto")
+                    if src_mod not in (None, "proto"):
+                        violations.append(f"{rel}: {src_mod} module includes generated proto header <uvpp/{inc}>")
+                    continue
                 target = inc_root / inc
                 if not target.is_file():
                     violations.append(f"{rel}: include <uvpp/{inc}> does not exist")

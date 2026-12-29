@@ -2270,6 +2270,45 @@ auto report = co_await ClusterDrainer::Drain(*server, d);             // DrainRe
 取舍与验收边界见 [`docs/DESIGN.md`](DESIGN.md)「S6 落地」与
 [`docs/PLAN-PCDN-SERVICES.md`](PLAN-PCDN-SERVICES.md) §3.6 落地记录。
 
+## 控制面统一协议层：`uvpp/proto.h`（可选，`UVPP_PROTOBUF=ON`）
+
+一套 schema 树 `proto/uvpp/v1/*.proto`、单一包 `uvpp.v1`，所有 PCDN 后端服务与信令控制面共用；由 `protoc` 生成 protobuf-lite（`optimize_for = LITE_RUNTIME`）C++ 代码并随库编译。公共头 `include/uvpp/proto/envelope.h` 直接 `#include <uvpp/v1/envelope.pb.h>`，安装时生成头落在 `include/uvpp/v1/`；伞头是 `<uvpp/proto.h>`，`<uvpp/uvpp.h>` 在 `UVPP_HAS_PROTOBUF=1` 时也纳入。默认 `UVPP_PROTOBUF=OFF`：不找 protobuf/protoc、不编任何源，库照常全量构建与测试。设计见 [`docs/PLAN-PROTOBUF.md`](PLAN-PROTOBUF.md)。
+
+```bash
+# 打开统一协议层：需要 libprotobuf-lite + 同版本 protoc（3.12+ 验证；交叉编译时用宿主机 protoc）
+cmake -S . -B build -DUVPP_PROTOBUF=ON \
+  -DProtobuf_INCLUDE_DIR=/usr/include \
+  -DProtobuf_LITE_LIBRARY=/usr/lib/x86_64-linux-gnu/libprotobuf-lite.a \
+  -DProtobuf_PROTOC_EXECUTABLE=/usr/bin/protoc
+```
+
+### 两级嵌套信封
+
+| 消息 | 字段 | 作用 |
+| --- | --- | --- |
+| `v1::Envelope` | `header = 1`（`EnvelopeHeader`）、`payload = 2`（bytes） | L1 路由 / 可靠性 / 追踪：`wire_version`、`module`、`msg_type`、`request_id`、`trace_id`、`flags`、`status`、`seq`、`timestamp_ms`、`payload_encoding` |
+| `v1::ModulePacket` | `header = 1`（`ModuleHeader`）、`payload = 2`（bytes） | L2 模块 / 租户 / 幂等：`module`、`tenant_id`、`msg_name`、`seq`、`client_msg_id`、`version`、`ext`（`map<string,string>`） |
+| `v1::Module` | 0–9：`UNSPECIFIED`、`REGISTRY`、`CONFIG`、`INDEX`、`HEAT`、`DEPLOY`、`SIGNALING`、`STUN`、`RPC`、`NODE` | 目标模块。字段号与枚举值冻结：`scripts/ci/check_proto_frozen.py` 对照 `proto/lock/*.lock` 检查，只许增不许改 |
+| `v1::Empty` / `v1::Error` / `v1::Digest` / `v1::Endpoint` | 见 `proto/uvpp/v1/common.proto` | 各模块共用的小消息（空体 / 业务错误 `{code,message,retry_after_ms}` / SHA-256 / 端点） |
+
+### API（`namespace uvpp::proto`）
+
+| 接口 | 说明 |
+| --- | --- |
+| `kWireVersion = 1`、`kPayloadEncodingProtobuf = 0` | 当前协议层版本 / 唯一允许的 payload 编码 |
+| `kMaxEnvelopeBytes = 4 MiB`、`kMaxNestingDepth = 8` | 单帧硬上限 / protobuf 嵌套上限 |
+| `kMaxTraceIdBytes = 64`、`kMaxTenantIdBytes = 64`、`kMaxMsgNameBytes = 128`、`kMaxClientMsgIdBytes = 128`、`kMaxExtEntries = 256`、`kMaxExtKeyBytes = 64`、`kMaxExtValueBytes = 256` | 字段级上限，编解码两侧统一执行 |
+| `envelope_flags::{kAckRequired=0x01, kResponse=0x02, kReliable=0x04, kControl=0x08}` | `EnvelopeHeader.flags` 位定义 |
+| `Validate(const v1::EnvelopeHeader&)` | `wire_version != 1` / `payload_encoding != 0` / 未知 `module` → `UV_ENOTSUP`；`MODULE_UNSPECIFIED` / `msg_type == 0` → `UV_EINVAL`；`trace_id` 超长 → `UV_EMSGSIZE` |
+| `Validate(const v1::ModuleHeader&)` | 未知 `module` → `UV_ENOTSUP`；`MODULE_UNSPECIFIED` / 空 `msg_name` → `UV_EINVAL`；超长字符串 / `ext` 超条数或超长 → `UV_EMSGSIZE` |
+| `Encode(const v1::Envelope&)`、`EncodeModulePacket(const v1::ModulePacket&)` | 先 `Validate` 再序列化；整帧 > 4 MiB → `UV_EMSGSIZE` |
+| `Decode(span \| string_view)`、`DecodeModulePacket(...)` | 先查大小上限（`UV_EMSGSIZE`）→ `CodedInputStream` 限 4 MiB / 递归 8 层 → 坏字节或未消费整包 `UV_EPROTO` → 头部校验；未知字段由 protobuf-lite 保留并在再编码时原样写回 |
+| `MessageRegistry::Register<Msg>(module, msg_type, name)` | 启动期登记 protobuf-lite 消息类型（`Msg` 派生 `google::protobuf::MessageLite`）；重复槽 / `msg_type == 0` / 空名 / 非法或 `UNSPECIFIED` 模块 / 超长名 → `false` |
+| `MessageRegistry::Contains / Name / size` | 查询已登记槽位（`msg_type` 按模块作用域，从 1 起、退役不复用） |
+| `MessageRegistry::Decode(module, msg_type, payload)` | 未登记 → `UV_ENOTSUP`；payload > 4 MiB → `UV_EMSGSIZE`；坏字节 → `UV_EPROTO`；成功返回 `shared_ptr<MessageLite>` |
+
+失败一律 fail closed，不按猜测解码；不抛异常，全部 `Result<T>`。用例见 `tests/unit/proto/test_proto_envelope.cc`（仅 `UVPP_PROTOBUF=ON` 时编入 `uvpp_tests`）。
+
 ## 平台支持
 
 支持清单与基线策略见 [`docs/SUPPORTED_PLATFORMS.md`](SUPPORTED_PLATFORMS.md)：主线常态化 CI 验证，可选兼容仅保证可编译；系统版本对齐 2020 年前后发布版本。

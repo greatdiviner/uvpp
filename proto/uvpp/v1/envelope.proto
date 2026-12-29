@@ -1,0 +1,68 @@
+// uvpp.v1 two-level envelope shared by every PCDN backend service and the
+// signaling control plane (docs/PLAN-PROTOBUF.md §2).
+//
+//   Envelope      { EnvelopeHeader header; bytes payload; }   // routing / reliability
+//   ModulePacket  { ModuleHeader   header; bytes payload; }   // module / tenant / idempotency
+//   payload       -> module business message (XxxRequest / XxxResponse / XxxEvent)
+//
+// The core only parses Envelope; ModulePacket and the business message are
+// opaque bytes to anyone but the target module.
+//
+// Frozen contract: field numbers and enum values are append-only and are
+// checked by scripts/ci/check_proto_frozen.py against proto/lock/*.lock.
+
+syntax = "proto3";
+
+package uvpp.v1;
+
+option optimize_for = LITE_RUNTIME;
+
+// Backend module ids. Values are frozen; never reuse a retired number.
+enum Module {
+  MODULE_UNSPECIFIED = 0;
+  MODULE_REGISTRY = 1;   // registry:: service discovery / leases
+  MODULE_CONFIG = 2;     // config:: configuration center
+  MODULE_INDEX = 3;      // pcdn::resource::IndexService
+  MODULE_HEAT = 4;       // pcdn::heat::Aggregator
+  MODULE_DEPLOY = 5;     // Planner / Dispatcher
+  MODULE_SIGNALING = 6;  // signaling:: Access / Signaling
+  MODULE_STUN = 7;       // p2p::stun::Server
+  MODULE_RPC = 8;        // rpc.h transport-level control
+  MODULE_NODE = 9;       // apps/uvppd node shell
+}
+
+// Level 1 header: routing, reliability, tracing. Read by gateways, Access,
+// rate limiters, forwarders and audits; no business fields here.
+message EnvelopeHeader {
+  uint32 wire_version = 1;      // protocol layer version, currently 1 (UV_ENOTSUP otherwise)
+  Module module = 2;            // target module; MODULE_UNSPECIFIED is invalid
+  uint32 msg_type = 3;          // module-scoped message id (0 = reserved/invalid)
+  uint64 request_id = 4;        // request/response pairing + dedupe
+  string trace_id = 5;          // end-to-end trace id (<= 64 bytes)
+  uint32 flags = 6;             // bit0 ack, bit1 response, bit2 reliable, bit3 control
+  uint32 status = 7;            // business result code; 0 = success
+  uint64 seq = 8;               // per-direction monotonic sequence
+  uint64 timestamp_ms = 9;      // sender wall clock (Unix ms)
+  uint32 payload_encoding = 10; // 0 = Protobuf (only allowed value in v1)
+}
+
+message Envelope {
+  EnvelopeHeader header = 1;
+  bytes payload = 2;            // serialized ModulePacket (or compact business message)
+}
+
+// Level 2 header: module / tenant isolation, idempotency, protocol version.
+message ModuleHeader {
+  Module module = 1;                    // must match EnvelopeHeader.module
+  string tenant_id = 2;                 // business tenant; empty = default tenant (<= 64 bytes)
+  string msg_name = 3;                  // e.g. "pcdn.index.AnnounceRequest" (<= 128 bytes)
+  uint64 seq = 4;                       // module-scoped sequence
+  string client_msg_id = 5;             // idempotency key (<= 128 bytes)
+  uint32 version = 6;                   // module protocol version (0 = module default)
+  map<string, string> ext = 7;          // passthrough key/value pairs (<= 256 entries)
+}
+
+message ModulePacket {
+  ModuleHeader header = 1;
+  bytes payload = 2;            // serialized module business message
+}

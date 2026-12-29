@@ -201,7 +201,7 @@ class MessageRegistry {
 
 | 批次 | 内容 | 交付物 | 退出条件 |
 | --- | --- | --- | --- |
-| **P1** | 控制面公共层：`proto/uvpp/v1/{envelope,common}.proto` + `protoc` 生成 + `uvpp::proto`（Envelope/ModulePacket/Registry/上限）；`UVPP_PROTOBUF` 开关；`p2p_wire.h` 保持自有实现（数据面不换） | `include/uvpp/proto/{envelope,registry}.h`、`proto/uvpp/v1/*.proto`、`cmake/modules/proto.cmake`、`scripts/ci/check_proto_frozen.py`、`tests/unit/proto/*` | 往返/坏输入（截断、超上限、未知字段、未知 module）全绿；`protoc` 生成的类型与 `.proto` 一致；`UVPP_PROTOBUF=OFF` 时库仍全量构建与测试通过 |
+| **P1** ✅ 5.78.0 | 控制面公共层：`proto/uvpp/v1/{envelope,common}.proto` + `protoc` 生成 + `uvpp::proto`（Envelope/ModulePacket/Registry/上限）；`UVPP_PROTOBUF` 开关；`p2p_wire.h` 保持自有实现（数据面不换） | `include/uvpp/proto/{envelope,registry}.h`、`proto/uvpp/v1/*.proto`、`cmake/modules/proto.cmake`、`scripts/ci/check_proto_frozen.py`、`tests/unit/proto/*` | 往返/坏输入（截断、超上限、未知字段、未知 module）全绿；`protoc` 生成的类型与 `.proto` 一致；`UVPP_PROTOBUF=OFF` 时库仍全量构建与测试通过 |
 | **P2** | `registry` + `config` 值编码切 protobuf（双读单写） | `proto/uvpp/v1/{registry,config}.proto`、`src/registry/redis_store.cc`、`src/config/redis_cache.cc`、对应测试 | 新旧值互读、旧写新读不崩、开关 OFF 回到文本编码；S1/S2 既有用例全绿 |
 | **P3** | `pcdn::resource` 值编码 + 控制消息切 protobuf；`resource_protocol.h` 信封退化为 `Envelope(module=index)` 的薄封装 | `proto/uvpp/v1/index.proto`、`src/pcdn/resource/redis_index.cc`、`resource_protocol.cc`、测试 | 值往返、控制消息往返、**piece 裸负载不变**、4 MiB 上限生效；S3 用例全绿 |
 | **P4** | `heat` + `deploy`：上报、规划、任务、租约、死信消息切 protobuf | `proto/uvpp/v1/{heat,deploy}.proto`、`src/pcdn/resource/{heat_aggregate,planner,deploy_dispatcher}.cc`、测试 | S4/S5 用例全绿；任务 payload 双读兼容 |
@@ -299,3 +299,59 @@ class MessageRegistry {
 **代价与收益的直白结论**：这套分档换来的是「控制面 schema 驱动 + 跨语言一致」和「数据面零拷贝 + 最小包体」，
 代价是仓库里同时存在两套序列化实现（protobuf-lite 与 `util::codec`）。界线必须清楚：**按消息类型分，
 不按心情分**——凡是「人对人」的控制消息走 protobuf-lite，凡是「机器对机器、每毫秒都在跑」的数据报文走 codec。
+
+---
+
+## 12. 落地记录
+
+### P1（v5.78.0，2026-12-29）控制面公共层
+
+**交付物**
+
+- schema：`proto/uvpp/v1/common.proto`（`Empty`、`Error{code,message,retry_after_ms}`、`Digest`、
+  `Endpoint`）与 `proto/uvpp/v1/envelope.proto`（`enum Module` 0–9、`EnvelopeHeader` 10 字段、
+  `Envelope{header,payload}`、`ModuleHeader` 7 字段含 `ext` map、`ModulePacket{header,payload}`），
+  均 `syntax = "proto3"`、`package uvpp.v1`、`option optimize_for = LITE_RUNTIME`。
+- 公共层：`include/uvpp/proto/envelope.h` + `registry.h` + 伞头 `include/uvpp/proto.h`；
+  `src/proto/envelope.cc`（`Validate`、`Encode`/`EncodeModulePacket`、`Decode`/`DecodeModulePacket`）、
+  `src/proto/registry.cc`（`MessageRegistry`：`Register<Msg>`、`Contains`、`Name`、`Decode`、`size`）。
+- 构建：`cmake/modules/proto.cmake` + `CMakeLists.txt` 的 `option(UVPP_PROTOBUF)`（默认 OFF）；
+  ON 时 `find_package(Protobuf REQUIRED)`、`protobuf::protoc` 生成到
+  `${CMAKE_CURRENT_BINARY_DIR}/proto_gen/uvpp/v1/`、链接 `protobuf::libprotobuf-lite`（`PUBLIC`）、
+  `UVPP_HAS_PROTOBUF=1`、生成头随 `install()` 落到 `include/uvpp/v1/`、`uvpp-config.cmake.in` 增
+  `@UVPP_CONFIG_FIND_PROTOBUF@`。OFF 时不找依赖、不编任何源、`UVPP_HAS_PROTOBUF=0`。
+- 冻结检查：`scripts/ci/check_proto_frozen.py` + `proto/lock/{common,envelope}.lock`（`--write`
+  刷新；拦删字段未 reserve、改类型、改号、复用退役号、删枚举值、枚举值改名/改值/复用；已用
+  「改类型 / 删字段 / reserve 后删 / 复用退役号」四条负例验证）。
+- 层检查：`scripts/ci/check_layers.py` 登记 `proto: [envelope, registry]`、`DEPENDENCIES["proto"] =
+  {"core"}`；`<uvpp/v1/<name>.pb.h>` 生成头特判为「`proto/uvpp/v1/<name>.proto` 存在且仅 `proto`
+  模块可引用」，`include/uvpp/proto.h` 伞头的生成头包含放行。
+- 测试：`tests/unit/proto/test_proto_envelope.cc` 9 项（仅 `UVPP_PROTOBUF=ON` 时编入 `uvpp_tests`）：
+  枚举/常量冻结、信封往返、**golden 字节**（header `08 01 10 03 18 07 20 2a`，Envelope
+  `0a 08 ... 12 02 68 69`）、头部逐项拒绝（wire_version/encoding→ENOTSUP，UNSPECIFIED/msg_type=0→EINVAL，
+  trace_id 超长→EMSGSIZE）、未知 module（wire 值 10）拒绝、截断→EPROTO / 4 MiB+1→EMSGSIZE /
+  超帧 payload 编码→EMSGSIZE、ModulePacket 往返 + ModuleHeader 上限（空 msg_name、tenant/ext 超限）、
+  未知字段 `78 05` 解码后原样保留、`MessageRegistry`（注册/重复/0/空名/未登记 ENOTSUP/坏字节 EPROTO/
+  超限 EMSGSIZE/解码出 `Error` 字段）。
+
+**与 §4 设计草案的偏差（以落地实现为准）**
+
+- §4 用 `Writer`/`Reader` 手写 protobuf 的草案作废：按 §11 决策改为 `protoc` 生成的 protobuf-lite
+  类型，公共层不再自带 varint/TLV 编解码，也不再提供 `EnvelopeView` 零拷贝视图（lite 消息反序列化
+  持有自己的 bytes；`payload` 仍是不透明 `bytes`，业务消息解码由 `MessageRegistry` 完成）。
+- `Validate` 返回 `Result<void>` 而非 bool，错误码区分 `UV_ENOTSUP` / `UV_EINVAL` / `UV_EMSGSIZE`。
+- `MessageRegistry::Register` 返回 `bool`（启动期失败语义保留），只接受 `protobuf-lite`
+  （`google::protobuf::MessageLite`）派生类型；`Decode` 按槽位返回 `shared_ptr<MessageLite>`。
+- 字段级上限里 §4 的「repeated ≤ 4096 / 解码步数 ≤ 1e6」在 P1 无 repeated 字段与手写解析器，未设；
+  §11 新增的「消息字符串上限 + `ext` map 上限（256 条 / key 64 B / value 256 B）」已设。
+  嵌套上限 `kMaxNestingDepth = 8` 通过 `CodedInputStream::SetRecursionLimit` 生效。
+- `p2p_wire.h`（§5 表中列在 P1 的「收口到 `uvpp::proto`」）本批**未动**：它属于 P2P 数据面冻结契约，
+  按 §11 口径留在自有实现，后续若收口只换实现不改字节（见 §9 例外清单）。
+- 构建验证记录：`UVPP_PROTOBUF=ON` 树（protoc/libprotobuf-lite 3.12.4，本地取自 Ubuntu 22.04 包 +
+  GitHub release protoc）全量构建 + `uvpp_tests` **1193 tests, 0 failed**（含 `proto.*` 9 项；
+  该树默认 TLS/FILTER_CRYPTO/FILTER_ZLIB 关闭，故基线少于 OFF 默认构型）；`UVPP_PROTOBUF=OFF`
+  默认构型全量重编 + 全量测试 **1268 tests, 0 failed**（与 v5.77.0 持平，库在 OFF 下行为不变）。
+  `cmake --install` 验证生成头落 `include/uvpp/v1/{common,envelope}.pb.h`、`uvpp-config.cmake`
+  写入 `find_dependency(Protobuf)`、`uvpp-targets.cmake` 链接 `protobuf::libprotobuf-lite`。
+  `.github/workflows/ci.yml` 新增 `proto-schema-frozen` job 跑 `check_proto_frozen.py`；
+  protobuf 版本矩阵与 Android/iOS 交叉编译用的 host `protoc` 流水线留待 P2 之前补。

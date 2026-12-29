@@ -217,6 +217,9 @@ option(UVPP_REDIS
 option(UVPP_POSTGRES
   "Build the optional PostgreSQL client (uvpp::store::postgres); needs libpq 14+"
   OFF)
+option(UVPP_PROTOBUF
+  "Build the shared control-plane Protobuf layer (uvpp::proto, protobuf-lite); needs protobuf + protoc"
+  OFF)
 option(UVPP_INTEGRATIONS
   "Build the optional external-service adapters (SigV4/pb/snappy/json_scan; S3/ES/Consul/Prometheus); needs UVPP_HTTP=ON"
   OFF)
@@ -488,7 +491,7 @@ else()
   set(UVPP_LIBRARY_TYPE STATIC)
 endif()
 
-foreach(_uvpp_module core platform transport web p2p signaling pcdn registry config resilience observability rpc store integrations)
+foreach(_uvpp_module core platform transport web p2p signaling pcdn registry config resilience observability rpc store integrations proto)
   include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules/${_uvpp_module}.cmake)
 endforeach()
 
@@ -725,6 +728,23 @@ if(UVPP_POSTGRES)
   message(STATUS "uvpp: PostgreSQL client enabled (libpq ${PostgreSQL_VERSION_STRING})")
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_POSTGRES=0)
+endif()
+
+# Shared Protobuf control-plane layer (PLAN-PROTOBUF §11). OFF by default: no
+# source is compiled, no protobuf include path is added, and no uvpp::proto
+# symbol exists in the archive. When ON, protoc turns proto/uvpp/v1/*.proto
+# into LITE_RUNTIME C++ under ${CMAKE_CURRENT_BINARY_DIR}/proto_gen and
+# uvpp::proto (envelope helpers + MessageRegistry) joins the library.
+if(UVPP_PROTOBUF)
+  target_sources(uvpp PRIVATE ${UVPP_PROTO_SOURCES})
+  target_include_directories(uvpp SYSTEM PUBLIC
+    $<BUILD_INTERFACE:${UVPP_PROTO_GENERATED_DIR}>)
+  target_link_libraries(uvpp PUBLIC protobuf::libprotobuf-lite)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_PROTOBUF=1)
+  set(UVPP_CONFIG_FIND_PROTOBUF "find_dependency(Protobuf)")
+else()
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_PROTOBUF=0)
+  set(UVPP_CONFIG_FIND_PROTOBUF "")
 endif()
 
 
@@ -1779,6 +1799,9 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_LOG_MMAP)
     set_source_files_properties(tests/unit/observability/test_log_mmap.cc PROPERTIES COMPILE_DEFINITIONS UVPP_HAS_LOG_MMAP=1)
   endif()
+  if(UVPP_PROTOBUF)
+    target_sources(uvpp_tests PRIVATE tests/unit/proto/test_proto_envelope.cc)
+  endif()
   target_link_libraries(uvpp_tests PRIVATE uvpp)
   target_include_directories(uvpp_tests PRIVATE tests/support)
   # 测试需要定位仓库内文件（如 docs/sql/0001_pcdn_catalog.sql 与 PgSchemaSql() 逐字节比对）。
@@ -1951,6 +1974,12 @@ if(UVPP_INSTALL)
     INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
   install(DIRECTORY include/uvpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  if(UVPP_PROTOBUF)
+    # Generated lite headers live at include/uvpp/v1/*.pb.h so the public header
+    # <uvpp/proto/envelope.h> (#include <uvpp/v1/envelope.pb.h>) works for consumers.
+    install(FILES ${UVPP_PROTO_GENERATED_HEADERS}
+      DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/uvpp/v1)
+  endif()
   install(FILES cmake/Findlibuv.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/uvpp)
 
   include(CMakePackageConfigHelpers)

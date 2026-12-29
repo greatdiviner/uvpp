@@ -1,0 +1,16 @@
+package uvpp.v1
+message Digest
+  sha256 bytes 1
+message Empty
+message Endpoint
+  host string 1
+  port uint32 2
+  transport string 3
+  weight uint32 4
+  region string 5
+  zone string 6
+  isp string 7
+message Error
+  code uint32 1
+  message string 2
+  retry_after_ms uint64 3

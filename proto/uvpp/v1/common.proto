@@ -1,0 +1,39 @@
+// uvpp.v1 common scalar messages shared by every PCDN backend service and the
+// signaling control plane. One schema tree, one package: `uvpp.v1`.
+//
+// Frozen contract: field numbers and enum values are append-only and are
+// checked by scripts/ci/check_proto_frozen.py against proto/lock/*.lock.
+// See docs/PLAN-PROTOBUF.md.
+
+syntax = "proto3";
+
+package uvpp.v1;
+
+option optimize_for = LITE_RUNTIME;
+
+// Explicit "no payload" body (e.g. an ACK that carries only the envelope).
+message Empty {}
+
+// Business-level failure carried inside a payload when the envelope status is
+// not enough (status stays the coarse code, Error carries detail).
+message Error {
+  uint32 code = 1;            // module-defined non-zero code (0 = success)
+  string message = 2;         // human readable, never carries credentials
+  uint64 retry_after_ms = 3;  // > 0 only for retryable rate-limit/busy errors
+}
+
+// 32-byte SHA-256 digest (raw bytes, no hex).
+message Digest {
+  bytes sha256 = 1;
+}
+
+// Network endpoint used by registry / signaling endpoint lists.
+message Endpoint {
+  string host = 1;         // DNS name or IP literal
+  uint32 port = 2;
+  string transport = 3;    // short name: tls_tcp / quic / wss / udp
+  uint32 weight = 4;       // scheduling weight (default 100)
+  string region = 5;
+  string zone = 6;
+  string isp = 7;
+}

@@ -1,3 +1,47 @@
+## 5.78.0 — 2026-12-29
+
+### 新增
+
+- **PCDN 统一控制面 Protobuf 公共层（P1，`uvpp::proto`）**：一套 schema 树 `proto/uvpp/v1/`、
+  单一包 `uvpp.v1`，所有后端服务与信令控制面共用（`docs/PLAN-PROTOBUF.md`）。
+  - schema：`proto/uvpp/v1/common.proto`（`Empty`、`Error{code,message,retry_after_ms}`、`Digest`、
+    `Endpoint`）与 `proto/uvpp/v1/envelope.proto`（`enum Module` 0–9、`EnvelopeHeader` 10 字段、
+    `Envelope{header,payload}`、`ModuleHeader` 7 字段含 `ext` map、`ModulePacket{header,payload}`），
+    全部 `optimize_for = LITE_RUNTIME`。
+  - `include/uvpp/proto/envelope.h`（+ `src/proto/envelope.cc`）：常量 `kWireVersion=1`、
+    `kPayloadEncodingProtobuf=0`、`kMaxEnvelopeBytes=4 MiB`、`kMaxNestingDepth=8`、
+    `kMaxTraceIdBytes=64`、`kMaxTenantIdBytes=64`、`kMaxMsgNameBytes=128`、`kMaxClientMsgIdBytes=128`、
+    `kMaxExtEntries=256`、`kMaxExtKeyBytes=64`、`kMaxExtValueBytes=256`、
+    `envelope_flags::{kAckRequired,kResponse,kReliable,kControl}`；
+    `Validate(EnvelopeHeader/ModuleHeader)`、`Encode`/`EncodeModulePacket`、
+    `Decode`/`DecodeModulePacket`（`span` 与 `string_view` 重载）。失败语义：版本/编码/未知枚举 →
+    `UV_ENOTSUP`，`UNSPECIFIED`/`msg_type=0`/空 `msg_name` → `UV_EINVAL`，超限 → `UV_EMSGSIZE`，
+    坏字节/截断/未消费整包 → `UV_EPROTO`。未知字段由 protobuf-lite 保留并原样再编码。
+  - `include/uvpp/proto/registry.h`（+ `src/proto/registry.cc`）：`MessageRegistry`，
+    `Register<Msg>(module, msg_type, name)`（仅 `google::protobuf::MessageLite` 派生类型）、
+    `Contains`、`Name`、`Decode(module, msg_type, payload)`、`size`；伞头 `include/uvpp/proto.h`，
+    `<uvpp/uvpp.h>` 在 `UVPP_HAS_PROTOBUF=1` 时纳入。
+  - 构建：`cmake/modules/proto.cmake` + `option(UVPP_PROTOBUF)`（默认 OFF，OFF 时不找 protobuf、
+    不编任何源，库照常全量构建）。ON 时 `find_package(Protobuf REQUIRED)`、`protoc` 以
+    `--proto_path=proto --cpp_out=${CMAKE_CURRENT_BINARY_DIR}/proto_gen` 生成
+    `uvpp/v1/{common,envelope}.pb.{h,cc}`、`target_link_libraries(uvpp PUBLIC protobuf::libprotobuf-lite)`、
+    `UVPP_HAS_PROTOBUF=1`、生成头安装到 `include/uvpp/v1/`、`uvpp-config.cmake.in` 增
+    `@UVPP_CONFIG_FIND_PROTOBUF@`。
+  - 冻结检查：`scripts/ci/check_proto_frozen.py` + `proto/lock/{common,envelope}.lock`（`--write`
+    刷新），拦「删字段未 reserve / 改类型 / 改号 / 复用退役号 / 删枚举值 / 枚举值复用」。
+  - 层检查：`check_layers.py` 登记 `proto` 模块（`envelope`/`registry`，依赖仅 `core`），并把
+    `<uvpp/v1/<name>.pb.h>` 生成头特判为对应 `proto/uvpp/v1/<name>.proto` 存在且仅 `proto` 可引用。
+  - 测试：`tests/unit/proto/test_proto_envelope.cc` 9 项（仅 ON 树编入 `uvpp_tests`）：常量/枚举冻结、
+    信封往返、golden 字节、头部逐项拒绝、未知 module、截断/超 4 MiB、ModulePacket 与 ModuleHeader
+    上限、未知字段保留、`MessageRegistry` 注册与解码。
+  - 文档：`docs/API-REFERENCE.md` 新增「控制面统一协议层」章、`docs/DESIGN.md` 追加 v5.78.0 节、
+    `docs/PLAN-PROTOBUF.md` §6 标 P1 ✅ + §12 落地记录。
+  - CI：`.github/workflows/ci.yml` 新增 `proto-schema-frozen` job（`check_proto_frozen.py`）。
+  - 验证：`UVPP_PROTOBUF=ON` 全量构建 + 1193 tests / 0 failed（含 `proto.*` 9 项）；
+    `UVPP_PROTOBUF=OFF` 默认构型全量重编 + 1268 tests / 0 failed；`check_layers.py` 仅剩既有 1 条
+    `transport/quic.h` 违规；`check_include_guards.py` OK（266 头）；安装导出的生成头与
+    `find_dependency(Protobuf)` 已核对。
+
 ## 5.77.0 — 2026-12-29
 
 ### 新增
