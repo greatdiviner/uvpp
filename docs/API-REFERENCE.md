@@ -1650,7 +1650,7 @@ uvpp::log::Info("net.kcp", "conv migrated");  // 自动带出上下文字段与�
   文件名固定为 `<module>.<process>.<yyyymmdd>.<seq>.log`（例如模块 `a`、进程 `b` → `a.b.20261229.1.log`）：
   - **单文件上限** `file_bytes`（默认 1 MiB）：写满后自动切换下一个序号（`.2.log`、`.3.log`……），跨本地日期时从当日序号重新递增并继续沿用配额目录。
   - **每 module×process 配额** `quota_bytes`（默认 3 MiB）：如 1 MiB/文件 + 3 MiB 配额 = 最多保留 3 个活跃 `.log`；超出配额时从最旧的文件开始回收。不同模块/进程各自独立配置配额（例如长连接 3 MiB、直播 4 MiB）。
-  - **旧文件压缩** `compress_old = true`（默认）：回收时把最旧的 `.log` 压缩为同名 `.log.zip`（如 `a.b.20261229.1.log.zip`）后删除原文件，zip 自包含写入（启用 zlib 时 deflate 压缩，否则标准 zip store），不引入新依赖；`compress_old = false` 则直接删除。`max_archives` 可限制每个 module×process 保留的 `.log.zip` 个数（0 = 全部保留）。
+  - **旧文件压缩** `compress_old = true`（默认）：回收时把最旧的 `.log` 压缩为同名 `.log.zip`（如 `a.b.20261229.1.log.zip`）后删除原文件，zip 自包含写入（启用 zlib 时 deflate 压缩，否则标准 zip store），不引入新依赖；`compress_old = false` 则直接删除。`max_archives` 可限制每个 module×process 保留的 `.log.zip` 个数（0 = 全部保留）。注意：`quota_bytes` 只统计**未压缩的活跃 `.log`**（含当前正在写的文件），`.log.zip` 不占配额；归档保留数量只由 `max_archives` 控制。压缩在 Sink 的写路径上执行，高吞吐场景可设置 `ProcessLoggerOptions::async = true` 让它跑在 `AsyncSink` 后台线程。
   - 重启时自动扫描目录：同一天未写满的最新文件续写，已存在序号不会复用；`stats()` 提供 written/rotated/compressed/deleted/archives_removed/compress_failed/failed 与当前文件路径。
   - 格式/级别/模块过滤复用 `FlatFileOptions::file`（即 `FileSink::Options`，`path` 忽略）。
 - `log::OpenFileDestination` / `log::OpenMmapDestination`：自定义路径/模板方案（`{process}`、`{pid}`、`{date}`、`{date:<strftime 格式>}`）→ 自动建父目录 → 创建 `FileSink`/`MmapSink`，可选外包 `AsyncSink`；需要子目录或 mmap 环形缓冲时使用。
