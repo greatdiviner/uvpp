@@ -1,10 +1,9 @@
-// uvpp log routing example: route logs by stable process name x module (v5.81).
+// uvpp log routing example: flat per-module quota logs in one directory (v5.82).
 //
 // SPDX-License-Identifier: MIT
 
 #include <filesystem>
 #include <iostream>
-#include <memory>
 #include <string>
 
 #include <uvpp/observability/log.h>
@@ -20,41 +19,50 @@ int main() {
   fs::remove_all(root, ec);
   fs::create_directories(root, ec);
 
-  // 进程维度用跨重启稳定的进程名（main / klink / ...），不是 PID。
-  if (!SetProcessName("klink")) return 1;
+  // 进程维度用跨重启稳定的进程名（main / worker / ...），不是 PID。
+  if (!SetProcessName("worker")) return 1;
 
-  // 每个模块目的地：路径模板展开 {process}/{date}，父目录自动创建。
-  auto conn = OpenFileDestination(
-      FileSink::Options{.path = (root / "conn" / "{process}" / "conn.log").string()});
-  if (!conn) return 3;
-  auto live = OpenFileDestination(
-      FileSink::Options{.path = (root / "live" / "{process}" / "live-{date}.log").string()});
-  if (!live) return 4;
-  auto fallback = OpenFileDestination(
-      FileSink::Options{.path = (root / "{process}" / "default.log").string()});
-  if (!fallback) return 5;
-  auto router = RouterSink::Create(RouterSink::Options{.fallback = *fallback});
-  if (!router) return 2;
+  ProcessLoggerOptions options;
+  options.process_name = "worker";
+  options.min_level = Level::kInfo;
+  // 所有日志平铺在同一个目录下，文件名 <module>.<process>.<yyyymmdd>.<seq>.log。
+  options.directory = root.string();
+  options.default_flat.file.flush_each = true;
 
-  // 首匹配互斥：长连接模块 → conn.log，直播模块 → live-<date>.log，其余 → default.log。
-  if (!(*router)->AddRule(RouteRule{.process = "klink", .modules = {"conn.", "net."}, .sink = *conn})) return 6;
-  if (!(*router)->AddRule(RouteRule{.process = "klink", .modules = {"live."}, .sink = *live})) return 7;
+  RouteSpec conn;
+  conn.modules = {"conn.", "net."};
+  conn.kind = RouteKind::kFlat;
+  conn.flat.file_bytes = 1u << 20;    // 单文件 1 MiB 写满后切下一个序号
+  conn.flat.quota_bytes = 3u << 20;   // 本模块×进程最多 3 个活跃 .log（3 MiB）
+  conn.flat.compress_old = true;      // 超配额时最旧的 .log 压成 .log.zip
+  conn.flat.file.flush_each = true;
+  options.routes.push_back(conn);
 
-  Logger logger(Level::kInfo, router->get());
-  logger.Info("conn.link", "dial ok");
-  logger.Info("live.room", "join room 42");
-  logger.Info("misc.boot", "process up");
+  RouteSpec live;
+  live.modules = {"live."};
+  live.kind = RouteKind::kFlat;
+  live.flat.file_bytes = 1u << 20;
+  live.flat.quota_bytes = 4u << 20;   // 其他模块可以有自己的配额：最多 4 个文件
+  live.flat.compress_old = true;
+  live.flat.file.flush_each = true;
+  options.routes.push_back(live);
 
-  router->get()->Flush();
-  const auto stats = router->get()->stats();
-  std::cout << "routed=" << stats.routed << " fallback=" << stats.fallback
-            << " unmatched=" << stats.unmatched << " failed=" << stats.failed << "\n";
-  for (const auto& entry : fs::recursive_directory_iterator(root)) {
+  if (!SetupProcessLogger(options)) return 2;
+
+  if (UVPP_LOG_INFO("conn.link", "dial ok") != 0) return 3;
+  if (UVPP_LOG_INFO("live.room", "join room 42") != 0) return 4;
+  if (UVPP_LOG_INFO("misc.boot", "process up") != 0) return 5;
+
+  auto* router = dynamic_cast<RouterSink*>(Default().sink());
+  if (router != nullptr) router->Flush();
+
+  for (const auto& entry : fs::directory_iterator(root)) {
     if (entry.is_regular_file()) {
-      std::cout << "  " << fs::relative(entry.path(), root).generic_string()
+      std::cout << "  " << entry.path().filename().generic_string()
                 << " (" << entry.file_size() << " bytes)\n";
     }
   }
+  ResetDefault();
   fs::remove_all(root, ec);
-  return stats.routed == 2 && stats.fallback == 1 && stats.failed == 0 ? 0 : 8;
+  return 0;
 }

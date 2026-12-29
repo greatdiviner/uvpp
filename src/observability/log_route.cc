@@ -59,6 +59,24 @@ void FlushSink(Sink* sink) noexcept {
   else if (auto* router = dynamic_cast<RouterSink*>(sink)) router->Flush();
 }
 
+std::string DeriveFlatModule(const std::vector<std::string>& modules) {
+  if (modules.empty()) return "default";
+  std::string prefix = modules.front();
+  while (!prefix.empty() &&
+         (prefix.back() == '.' || prefix.back() == '/' || prefix.back() == ':' ||
+          prefix.back() == ' ')) {
+    prefix.pop_back();
+  }
+  std::string out;
+  out.reserve(prefix.size());
+  for (const char c : prefix) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                    c == '_' || c == '-';
+    out.push_back(ok ? c : '_');
+  }
+  return out.empty() ? std::string("default") : out;
+}
+
 struct RouteEntry {
   std::string process;
   std::vector<std::string> modules;
@@ -246,6 +264,20 @@ Result<std::shared_ptr<Sink>> OpenFileDestination(FileSink::Options options, boo
   return std::shared_ptr<Sink>(*queued);
 }
 
+Result<std::shared_ptr<Sink>> OpenFlatFileDestination(FlatFileOptions options, bool async_,
+                                                      AsyncSink::Options async_options) {
+  if (options.directory.empty()) return uvpp::Error(UV_EINVAL);
+  options.directory = ExpandPathTemplate(options.directory);
+  if (options.directory.empty()) return uvpp::Error(UV_EINVAL);
+  auto created = FlatFileSink::Create(std::move(options));
+  if (!created) return uvpp::Error(created.error());
+  std::shared_ptr<Sink> sink = *created;
+  if (!async_) return sink;
+  auto queued = AsyncSink::Create(std::move(sink), async_options);
+  if (!queued) return uvpp::Error(queued.error());
+  return std::shared_ptr<Sink>(*queued);
+}
+
 Result<std::shared_ptr<Sink>> OpenMmapDestination(MmapSink::Options options, bool async_,
                                                   AsyncSink::Options async_options) {
   if (options.log_dir.empty() || options.name_prefix.empty()) return uvpp::Error(UV_EINVAL);
@@ -271,25 +303,37 @@ Result<void> SetupProcessLogger(const ProcessLoggerOptions& options) {
     const Result<void> name_rc = SetProcessName(options.process_name);
     if (!name_rc) return uvpp::Error(name_rc.error());
   }
+  const std::string_view current_process = ProcessName();
   RouterSink::Options router_options;
-  if (!options.default_path.empty()) {
-    FileSink::Options fallback_options = options.default_file;
-    fallback_options.path = options.default_path;
+  if (!options.default_module.empty()) {
+    FlatFileOptions fallback_options = options.default_flat;
+    if (fallback_options.directory.empty()) fallback_options.directory = options.directory;
+    if (fallback_options.module.empty()) fallback_options.module = options.default_module;
+    if (fallback_options.process.empty()) fallback_options.process = std::string(current_process);
     auto fallback =
-        OpenFileDestination(std::move(fallback_options), options.async, options.async_options);
+        OpenFlatFileDestination(std::move(fallback_options), options.async, options.async_options);
     if (!fallback) return uvpp::Error(fallback.error());
     router_options.fallback = *fallback;
   }
   auto created_router = RouterSink::Create(std::move(router_options));
   if (!created_router) return uvpp::Error(created_router.error());
   std::shared_ptr<RouterSink> router = *created_router;
-  const std::string_view current_process = ProcessName();
   for (const RouteSpec& spec : options.routes) {
     // 一张规则表可以由多个进程共用：属于别的进程的规则在安装阶段就跳过，
     // 不会在本进程里预先打开文件句柄或抢占别的进程的 mmap 文件。
     if (!spec.process.empty() && spec.process != current_process) continue;
     std::shared_ptr<Sink> destination;
-    if (spec.kind == RouteKind::kFile) {
+    if (spec.kind == RouteKind::kFlat) {
+      FlatFileOptions flat = spec.flat;
+      if (flat.directory.empty()) flat.directory = options.directory;
+      if (flat.module.empty()) {
+        flat.module = spec.module_name.empty() ? DeriveFlatModule(spec.modules) : spec.module_name;
+      }
+      if (flat.process.empty()) flat.process = std::string(current_process);
+      auto created = OpenFlatFileDestination(std::move(flat), options.async, options.async_options);
+      if (!created) return uvpp::Error(created.error());
+      destination = *created;
+    } else if (spec.kind == RouteKind::kFile) {
       auto created = OpenFileDestination(spec.file, options.async, options.async_options);
       if (!created) return uvpp::Error(created.error());
       destination = *created;

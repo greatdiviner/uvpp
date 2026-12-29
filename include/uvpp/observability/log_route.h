@@ -25,7 +25,7 @@ namespace log {
 // ---------------------------------------------------------------------------
 
 /// 展开日志路径模板：
-///   {process}        当前进程稳定名称（`ProcessName()`，如 main / klink）
+///   {process}        当前进程稳定名称（`ProcessName()`，如 main / worker）
 ///   {pid}            当前进程 PID（仅排查用；不要用于需要跨重启稳定的文件名）
 ///   {date}           本地日期 yyyymmdd
 ///   {date:<fmt>}     本地日期按 strftime 格式展开，如 {date:%Y-%m}、{date:%Y/%m}
@@ -95,6 +95,12 @@ class UVPP_API RouterSink final : public Sink {
 UVPP_API Result<std::shared_ptr<Sink>> OpenFileDestination(
     FileSink::Options options, bool async_ = false, AsyncSink::Options async_options = {});
 
+/// 平铺配额目的地：展开 `directory` 中的路径模板后创建 `FlatFileSink`
+/// （`<module>.<process>.<yyyymmdd>.<seq>.log` 全部平铺，无子目录；按单文件上限切分、
+/// 按 module×process 配额回收旧文件并压缩为 `.log.zip`）。`async_` 为 true 时外包 `AsyncSink`。
+UVPP_API Result<std::shared_ptr<Sink>> OpenFlatFileDestination(
+    FlatFileOptions options, bool async_ = false, AsyncSink::Options async_options = {});
+
 /// 展开 `options.log_dir` / `cache_dir` / `name_prefix` 模板后创建 `MmapSink`。
 /// 注意 mmap 文件是 `<cache_dir>/<name_prefix>.mmap`，同一目录下每个进程的 `name_prefix`
 /// 必须唯一；把 `{process}` 放进 `log_dir` 或 `name_prefix` 即可天然隔离多进程。
@@ -106,39 +112,50 @@ UVPP_API Result<std::shared_ptr<Sink>> OpenMmapDestination(
 // 声明式配置入口
 // ---------------------------------------------------------------------------
 
-enum class RouteKind : std::uint8_t { kFile = 0, kMmap };
+enum class RouteKind : std::uint8_t { kFile = 0, kMmap, kFlat };
 
 /// 一条声明式路由：模块前缀 → 目的地。
 /// 复用 `FileSink::Options` / `MmapSink::Options`，其中的路径字段按模板展开
 /// （`{process}` / `{date}` / `{date:<fmt>}` / `{pid}`），其余字段（格式、级别、滚动等）原样生效。
+/// `kind == kFlat` 时走平铺配额布局：`<module>.<process>.<yyyymmdd>.<seq>.log` 全部直接写在
+/// 同一个目录下（无子目录），由 `flat` 描述（其中未填的目录/模块/大小/配额继承
+/// `ProcessLoggerOptions` 的默认值）。
 struct RouteSpec {
   std::string process;               ///< 空 = 任意进程；非空需精确等于本进程的 ProcessName()
   std::vector<std::string> modules;  ///< tag 前缀；空 = 任意模块（可作兜底规则）
+  /// kFlat 文件名里的模块段；空 = 取 modules 第一个前缀去掉尾部 `.`/`/`/`:` 并清洗非法字符。
+  std::string module_name;
   RouteKind kind = RouteKind::kFile;
   FileSink::Options file;  ///< kind == kFile：`file.path` 支持路径模板
   MmapSink::Options mmap;  ///< kind == kMmap：`log_dir` / `cache_dir` / `name_prefix` 支持模板
+  FlatFileOptions flat;    ///< kind == kFlat：平铺配额文件选项（格式字段用 flat.file）
 };
 
 /// 一步安装「进程 × 模块」日志管线的配置。
 struct ProcessLoggerOptions {
-  /// 本进程稳定名（Android 风格进程名，如 "main" / "klink"）；空 = 保持当前 ProcessName()。
+  /// 本进程稳定名（Android 风格进程名，如 "main" / "worker"）；空 = 保持当前 ProcessName()。
   std::string process_name = "main";
   Level min_level = Level::kInfo;  ///< 默认 Logger 的最低级别
   /// true：本次创建的每个 File / Mmap 目的地都外包一层 AsyncSink（共用 async_options）。
   bool async = false;
   AsyncSink::Options async_options{};
-  /// 没命中任何 routes 的记录写这个文件（路径模板，会自动建目录）；
-  /// 空 = 不设兜底（未命中记录丢弃并计入 RouterSink::stats().unmatched）。
-  std::string default_path = "logs/{process}/default.log";
-  /// 兜底文件的格式/滚动选项（path 由 default_path 覆盖）。
-  FileSink::Options default_file{};
+  /// 所有平铺文件（routes 中 kFlat 与兜底）共用的统一输出目录：目录内直接平铺
+  /// `<module>.<process>.<yyyymmdd>.<seq>.log` / `.log.zip`，不建子目录。支持路径模板。
+  std::string directory = "logs";
+  /// 未命中任何 routes 的记录写到 `<directory>/<default_module>.<process>.<date>.<seq>.log`；
+  /// 空串 = 不设兜底（未命中记录丢弃并计入 RouterSink::stats().unmatched）。
+  std::string default_module = "default";
+  /// 兜底文件的平铺配额配置；`directory` / `module` / `process` 为空时分别取
+  /// `ProcessLoggerOptions::directory` / `default_module` / 当前进程名；其余字段（file_bytes、
+  /// quota_bytes、compress_old、max_archives、file 格式）按 `FlatFileOptions` 默认或显式配置。
+  FlatFileOptions default_flat{};
   /// 按顺序首匹配。规则表可多进程共用：`process` 非空且不等于本进程名的规则在安装时直接跳过，
   /// 不会在本进程里提前建文件或打开别的进程的 mmap。
   std::vector<RouteSpec> routes;
 };
 
 /// 安装默认 Logger 的进程级日志管线：
-/// 设置进程名 → 按 routes 顺序建目的地并组成 `RouterSink` → 挂上 default_path 兜底 →
+/// 设置进程名 → 按 routes 顺序建目的地并组成 `RouterSink` → 挂上平铺兜底文件 →
 /// 设级别并替换 `Default()` 的 Sink（会替换掉之前 `Setup/AddFile/...` 装好的管线）。
 UVPP_API Result<void> SetupProcessLogger(const ProcessLoggerOptions& options);
 

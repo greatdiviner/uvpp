@@ -1,3 +1,19 @@
+## 5.82.0 — 2026-12-30
+
+### 新增：平铺目录 + 每 module×process 配额 + 旧文件 zip 压缩
+
+- **`log::FlatFileSink`**（`log_sinks.h`）：所有日志平铺在同一个目录、无子目录，文件名
+  `<module>.<process>.<yyyymmdd>.<seq>.log`（例 `a.b.20261229.1.log`）。单文件写满 `file_bytes`
+  自动切下一个序号；活跃 `.log` 总大小受 `quota_bytes` 限制（1 MiB 文件 + 3 MiB 配额 = 最多 3 个文件），
+  超限时最旧 `.log` 默认压缩为同名 `.log.zip`（`compress_old=false` 时直接删除），`max_archives`
+  可限制压缩包保留数。zip 写入自包含（zlib deflate / 标准 store），重启自动续写无重复序号。
+- **`RouteKind::kFlat` 与 `FlatFileOptions`**：`RouteSpec` 增加平铺配额路由，`module_name` 可显式指定
+  文件名模块段（空则从 `modules` 首个前缀推导）；`ProcessLoggerOptions` 改为统一 `directory` +
+  `default_flat` 兜底，未命中记录写 `<directory>/<default_module>.<process>.<date>.<seq>.log`。
+- **`log::OpenFlatFileDestination`**：模板展开 + 自动建目录 + 可选 `AsyncSink` 包装。
+- 示例/文档：`examples/observability/log_routing.cc` 改用平铺配额布局（3 MiB / 4 MiB 配额示例）；
+  `docs/API-REFERENCE.md` 更新「按进程 × 模块路由」小节。进程名示例统一改为 `worker`，不再使用第三方产品名。
+
 ## 5.81.0 — 2026-12-29
 
 ### 新增：按「稳定进程名 × 模块」路由日志（多进程、跨平台统一）
@@ -5,7 +21,7 @@
 - **进程级稳定身份**：新增 `log::SetProcessName()` / `log::ProcessName()`（默认 `"main"`，
   字符集 `[A-Za-z0-9._-]`、1..64），`Record::process_name` / `StoredRecord::process_name`
   自动携带，文本模板新增 `{process}`（别名 `{proc}`/`{process_name}`），JSON 与 OTel
-  属性输出 `"process"` 字段。进程维度用稳定进程名（Android 风格 `main`/`klink`）而不是 PID。
+  属性输出 `"process"` 字段。进程维度用稳定进程名（Android 风格 `main`/`worker`）而不是 PID。
 - **`RouterSink`**（`log_route.h`）：按 `(process_name, tag 模块前缀)` 首匹配的互斥路由器；
   命中规则不再写兜底（不同于 `MultiSink` 广播），未命中走 `fallback` 或计入 `unmatched`；
   规则快照原子替换、`Write` 热路径无锁；`stats()` 给出 routed/fallback/unmatched/failed。

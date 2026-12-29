@@ -88,7 +88,7 @@ struct Record {
 
   // v5.3 追加字段（全部有默认值，不破坏旧调用）
   std::uint32_t process_id = 0;
-  /// 进程级稳定身份（如 "main" / "klink"），跨重启不变；与 PID 不同，可安全用于文件名/路由。
+  /// 进程级稳定身份（如 "main" / "worker"），跨重启不变；与 PID 不同，可安全用于文件名/路由。
   std::string_view process_name;
   std::uint64_t coroutine_id = 0;
   SourceLocation source{};
@@ -256,7 +256,7 @@ UVPP_API Logger& Default() noexcept;
 /// 未设置时进程名为 `"main"`。
 ///
 /// 约定：每个进程在启动早期、开始打日志前调用一次（如 Android 主进程 "main"、
-/// 长连接进程 "klink"）。同一进程名在每次启动后保持不变，日志文件名/目录因此跨重启稳定。
+/// 长连接进程 "worker"）。同一进程名在每次启动后保持不变，日志文件名/目录因此跨重启稳定。
 UVPP_API Result<void> SetProcessName(std::string_view name);
 /// 当前进程的稳定名称（默认 `"main"`）；返回值指向进程生命周期内稳定的存储，线程安全。
 UVPP_API std::string_view ProcessName() noexcept;

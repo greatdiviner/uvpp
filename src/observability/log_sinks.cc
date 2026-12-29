@@ -13,8 +13,11 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <map>
 #include <deque>
 #include <filesystem>
 #include <mutex>
@@ -35,6 +38,9 @@
 #endif
 #if defined(__unix__) || defined(__APPLE__)
 #include <syslog.h>
+#endif
+#if defined(UVPP_HAS_ZLIB) && UVPP_HAS_ZLIB
+#include <zlib.h>
 #endif
 
 namespace uvpp {
@@ -347,6 +353,558 @@ void FileSink::Close() noexcept {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   impl_->CloseFileLocked();
   impl_->closed = true;
+}
+
+// ---------------------------------------------------------------------------
+// FlatFileSink：平铺目录配额文件（<module>.<process>.<yyyymmdd>.<seq>.log + .log.zip）
+// ---------------------------------------------------------------------------
+namespace {
+
+std::string FlatDateString() noexcept {
+  const std::time_t now = std::time(nullptr);
+  std::tm tm{};
+#if defined(_WIN32)
+  localtime_s(&tm, &now);
+#else
+  localtime_r(&now, &tm);
+#endif
+  char buf[16] = {};
+  if (std::strftime(buf, sizeof(buf), "%Y%m%d", &tm) == 0) return "00000000";
+  return std::string(buf);
+}
+
+void Put16(std::vector<unsigned char>* out, std::uint16_t v) {
+  out->push_back(static_cast<unsigned char>(v & 0xffu));
+  out->push_back(static_cast<unsigned char>((v >> 8) & 0xffu));
+}
+
+void Put32(std::vector<unsigned char>* out, std::uint32_t v) {
+  for (int i = 0; i < 4; ++i) out->push_back(static_cast<unsigned char>((v >> (8 * i)) & 0xffu));
+}
+
+std::uint32_t Crc32Update(std::uint32_t crc, const unsigned char* data, std::size_t len) noexcept {
+#if defined(UVPP_HAS_ZLIB) && UVPP_HAS_ZLIB
+  return static_cast<std::uint32_t>(::crc32(crc, data, static_cast<uInt>(len)));
+#else
+  std::uint32_t c = ~crc;
+  for (std::size_t i = 0; i < len; ++i) {
+    c ^= data[i];
+    for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+  }
+  return ~c;
+#endif
+}
+
+void DosDateTime(std::uint16_t* dos_time, std::uint16_t* dos_date) noexcept {
+  const std::time_t now = std::time(nullptr);
+  std::tm tm{};
+#if defined(_WIN32)
+  localtime_s(&tm, &now);
+#else
+  localtime_r(&now, &tm);
+#endif
+  *dos_time = static_cast<std::uint16_t>((tm.tm_hour << 11) | (tm.tm_min << 5) | (tm.tm_sec / 2));
+  *dos_date = static_cast<std::uint16_t>(((tm.tm_year > 80 ? tm.tm_year - 80 : 0) << 9) |
+                                         ((tm.tm_mon + 1) << 5) | tm.tm_mday);
+}
+
+bool WriteZipArchive(const std::string& src_path, const std::string& zip_path) noexcept {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const std::uintmax_t src_size = fs::file_size(src_path, ec);
+  if (ec || src_size > 0xFFFFFFFFull) return false;
+
+  std::FILE* in = std::fopen(src_path.c_str(), "rb");
+  if (in == nullptr) return false;
+  const std::string tmp_path = zip_path + ".tmp";
+  std::FILE* out = std::fopen(tmp_path.c_str(), "wb");
+  if (out == nullptr) {
+    std::fclose(in);
+    return false;
+  }
+
+  const std::string entry_name = fs::path(src_path).filename().string();
+  std::uint16_t dos_time = 0;
+  std::uint16_t dos_date = 0;
+  DosDateTime(&dos_time, &dos_date);
+  const bool use_deflate =
+#if defined(UVPP_HAS_ZLIB) && UVPP_HAS_ZLIB
+      true;
+#else
+      false;
+#endif
+  const std::uint16_t method = use_deflate ? 8 : 0;
+
+  // Local file header（CRC 与压缩后大小先占位，流式写完后回填）。
+  std::vector<unsigned char> hdr;
+  Put32(&hdr, 0x04034b50u);
+  Put16(&hdr, 20);  // version needed
+  Put16(&hdr, 0);   // flags
+  Put16(&hdr, method);
+  Put16(&hdr, dos_time);
+  Put16(&hdr, dos_date);
+  Put32(&hdr, 0);  // crc32 placeholder
+  Put32(&hdr, 0);  // compressed size placeholder
+  Put32(&hdr, 0);  // uncompressed size placeholder
+  Put16(&hdr, static_cast<std::uint16_t>(entry_name.size()));
+  Put16(&hdr, 0);  // extra len
+  bool ok = std::fwrite(hdr.data(), 1, hdr.size(), out) == hdr.size() &&
+            std::fwrite(entry_name.data(), 1, entry_name.size(), out) == entry_name.size();
+
+  std::uint32_t crc = 0;
+  std::uint64_t uncompressed = 0;
+  std::uint64_t compressed = 0;
+  const std::uint64_t local_offset = 0;
+
+  if (ok && use_deflate) {
+#if defined(UVPP_HAS_ZLIB) && UVPP_HAS_ZLIB
+    z_stream zs{};
+    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) !=
+        Z_OK) {
+      ok = false;
+    } else {
+      unsigned char inbuf[65536];
+      unsigned char outbuf[65536];
+      for (;;) {
+        const std::size_t n = std::fread(inbuf, 1, sizeof(inbuf), in);
+        if (n == 0) break;
+        crc = Crc32Update(crc, inbuf, n);
+        uncompressed += n;
+        zs.next_in = inbuf;
+        zs.avail_in = static_cast<uInt>(n);
+        do {
+          zs.next_out = outbuf;
+          zs.avail_out = sizeof(outbuf);
+          const int rc = deflate(&zs, Z_NO_FLUSH);
+          if (rc == Z_STREAM_ERROR) {
+            ok = false;
+            break;
+          }
+          const std::size_t have = sizeof(outbuf) - zs.avail_out;
+          if (have > 0 && std::fwrite(outbuf, 1, have, out) != have) {
+            ok = false;
+            break;
+          }
+          compressed += have;
+        } while (zs.avail_in > 0 && ok);
+        if (!ok) break;
+      }
+      if (std::ferror(in)) ok = false;
+      if (ok) {
+        for (;;) {
+          zs.next_out = outbuf;
+          zs.avail_out = sizeof(outbuf);
+          const int rc = deflate(&zs, Z_FINISH);
+          if (rc == Z_STREAM_ERROR) {
+            ok = false;
+            break;
+          }
+          const std::size_t have = sizeof(outbuf) - zs.avail_out;
+          if (have > 0 && std::fwrite(outbuf, 1, have, out) != have) {
+            ok = false;
+            break;
+          }
+          compressed += have;
+          if (rc == Z_STREAM_END) break;
+        }
+      }
+      deflateEnd(&zs);
+    }
+#endif
+  } else if (ok) {
+    unsigned char buf[65536];
+    for (;;) {
+      const std::size_t n = std::fread(buf, 1, sizeof(buf), in);
+      if (n == 0) break;
+      crc = Crc32Update(crc, buf, n);
+      uncompressed += n;
+      if (std::fwrite(buf, 1, n, out) != n) {
+        ok = false;
+        break;
+      }
+      compressed += n;
+    }
+    if (std::ferror(in)) ok = false;
+  }
+
+  std::uint64_t cd_offset = 0;
+  if (ok) {
+    // 回填 local header 的 crc/大小。
+#if defined(_WIN32)
+    ok = _fseeki64(out, 14, SEEK_SET) == 0;
+#else
+    ok = ::fseeko(out, 14, SEEK_SET) == 0;
+#endif
+    std::vector<unsigned char> patch;
+    Put32(&patch, crc);
+    Put32(&patch, static_cast<std::uint32_t>(compressed));
+    Put32(&patch, static_cast<std::uint32_t>(uncompressed));
+    ok = ok && std::fwrite(patch.data(), 1, patch.size(), out) == patch.size();
+  }
+  if (ok) {
+    // 跳到末尾写 central directory。
+#if defined(_WIN32)
+    ok = _fseeki64(out, 0, SEEK_END) == 0;
+#else
+    ok = ::fseeko(out, 0, SEEK_END) == 0;
+#endif
+    if (ok) {
+      long pos = std::ftell(out);
+      cd_offset = pos > 0 ? static_cast<std::uint64_t>(pos) : 0;
+    }
+  }
+  if (ok) {
+    std::vector<unsigned char> cd;
+    Put32(&cd, 0x02014b50u);
+    Put16(&cd, 20);  // version made by
+    Put16(&cd, 20);  // version needed
+    Put16(&cd, 0);   // flags
+    Put16(&cd, method);
+    Put16(&cd, dos_time);
+    Put16(&cd, dos_date);
+    Put32(&cd, crc);
+    Put32(&cd, static_cast<std::uint32_t>(compressed));
+    Put32(&cd, static_cast<std::uint32_t>(uncompressed));
+    Put16(&cd, static_cast<std::uint16_t>(entry_name.size()));
+    Put16(&cd, 0);  // extra len
+    Put16(&cd, 0);  // comment len
+    Put16(&cd, 0);  // disk start
+    Put16(&cd, 0);  // internal attrs
+    Put32(&cd, 0);  // external attrs
+    Put32(&cd, static_cast<std::uint32_t>(local_offset));
+    ok = std::fwrite(cd.data(), 1, cd.size(), out) == cd.size() &&
+         std::fwrite(entry_name.data(), 1, entry_name.size(), out) == entry_name.size();
+    const std::uint32_t cd_size = static_cast<std::uint32_t>(cd.size() + entry_name.size());
+    std::vector<unsigned char> eocd;
+    Put32(&eocd, 0x06054b50u);
+    Put16(&eocd, 0);  // disk
+    Put16(&eocd, 0);  // cd start disk
+    Put16(&eocd, 1);  // entries on disk
+    Put16(&eocd, 1);  // entries total
+    Put32(&eocd, cd_size);
+    Put32(&eocd, static_cast<std::uint32_t>(cd_offset));
+    Put16(&eocd, 0);  // comment len
+    ok = ok && std::fwrite(eocd.data(), 1, eocd.size(), out) == eocd.size();
+  }
+
+  std::fclose(in);
+  if (std::fclose(out) != 0) ok = false;
+  if (!ok) {
+    std::remove(tmp_path.c_str());
+    return false;
+  }
+  if (!RenameReplace(tmp_path, zip_path)) {
+    std::remove(tmp_path.c_str());
+    return false;
+  }
+  return true;
+}
+
+bool ValidFlatSegment(std::string_view s) noexcept {
+  if (s.empty() || s == "." || s == ".." || s.size() > 96) return false;
+  for (const char c : s) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                    c == '_' || c == '-';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+bool ParseFlatFileName(std::string_view name, const std::string& prefix, std::string* date,
+                       std::uint64_t* seq, bool* is_zip) noexcept {
+  if (name.size() <= prefix.size() || name.substr(0, prefix.size()) != prefix) return false;
+  std::string_view rest = name.substr(prefix.size());
+  if (rest.size() > 8 && rest.substr(rest.size() - 8) == ".log.zip") {
+    *is_zip = true;
+    rest.remove_suffix(8);
+  } else if (rest.size() > 4 && rest.substr(rest.size() - 4) == ".log") {
+    *is_zip = false;
+    rest.remove_suffix(4);
+  } else {
+    return false;
+  }
+  const std::size_t dot = rest.rfind('.');
+  if (dot == std::string_view::npos || dot == 0 || dot + 1 >= rest.size()) return false;
+  const std::string_view seq_text = rest.substr(dot + 1);
+  if (seq_text.empty() || seq_text.size() > 12) return false;
+  std::uint64_t value = 0;
+  for (const char c : seq_text) {
+    if (c < '0' || c > '9') return false;
+    value = value * 10 + static_cast<std::uint64_t>(c - '0');
+  }
+  if (value == 0) return false;
+  *date = std::string(rest.substr(0, dot));
+  *seq = value;
+  return true;
+}
+
+}  // namespace
+
+struct FlatFileSink::Impl {
+  struct ActiveFile {
+    std::string path;
+    std::uint64_t size = 0;
+    std::string date;
+    std::uint64_t seq = 0;
+  };
+  struct ArchiveFile {
+    std::string path;
+    std::string date;
+    std::uint64_t seq = 0;
+  };
+
+  Options options;
+  std::string module;
+  std::string process;
+  FormattedCore core;
+  mutable std::mutex mutex;
+  std::FILE* file = nullptr;
+  std::uint64_t size = 0;
+  std::string current_date;
+  std::uint64_t current_seq = 0;
+  std::string current_path;
+  bool closed = false;
+  std::vector<ActiveFile> closed_files;  // 最旧在前
+  std::uint64_t closed_bytes = 0;
+  std::vector<ArchiveFile> archives;  // 最旧在前
+  std::map<std::string, std::uint64_t> max_seq_by_date;
+  Stats stats;
+
+  Impl(Options o, FormattedCore c) : options(std::move(o)), core(std::move(c)) {}
+
+  void SortArchivesLocked() {
+    std::sort(archives.begin(), archives.end(), [](const ArchiveFile& a, const ArchiveFile& b) {
+      if (a.date != b.date) return a.date < b.date;
+      return a.seq < b.seq;
+    });
+  }
+
+  void CloseFileLocked() noexcept {
+    if (file != nullptr) {
+      std::fflush(file);
+      std::fclose(file);
+      file = nullptr;
+    }
+  }
+
+  void AddClosedLocked(ActiveFile entry) {
+    if (entry.size == 0) return;
+    closed_bytes += entry.size;
+    closed_files.push_back(std::move(entry));
+    // 文件名日期+序号递增，按 (date, seq) 保序。
+    std::sort(closed_files.begin(), closed_files.end(), [](const ActiveFile& a, const ActiveFile& b) {
+      if (a.date != b.date) return a.date < b.date;
+      return a.seq < b.seq;
+    });
+  }
+
+  void PurgeArchivesLocked() noexcept {
+    while (options.max_archives > 0 && archives.size() > options.max_archives) {
+      const ArchiveFile& oldest = archives.front();
+      if (std::remove(oldest.path.c_str()) == 0) ++stats.archives_removed;
+      archives.erase(archives.begin());
+    }
+  }
+
+  void ScanExistingLocked() noexcept {
+    namespace fs = std::filesystem;
+    const std::string prefix = module + "." + process + ".";
+    std::error_code ec;
+    fs::directory_iterator it(options.directory, ec);
+    if (ec) return;
+    for (; it != fs::directory_iterator(); it.increment(ec)) {
+      if (ec) break;
+      const fs::directory_entry& entry = *it;
+      if (!entry.is_regular_file(ec)) continue;
+      const std::string name = entry.path().filename().string();
+      std::string date;
+      std::uint64_t seq = 0;
+      bool is_zip = false;
+      if (!ParseFlatFileName(name, prefix, &date, &seq, &is_zip)) continue;
+      auto& max_seq = max_seq_by_date[date];
+      if (seq > max_seq) max_seq = seq;
+      if (is_zip) {
+        archives.push_back(ArchiveFile{entry.path().string(), date, seq});
+      } else {
+        const std::uintmax_t sz = entry.file_size(ec);
+        if (!ec && sz > 0) closed_files.push_back(ActiveFile{entry.path().string(), sz, date, seq});
+      }
+    }
+    std::sort(closed_files.begin(), closed_files.end(), [](const ActiveFile& a, const ActiveFile& b) {
+      if (a.date != b.date) return a.date < b.date;
+      return a.seq < b.seq;
+    });
+    SortArchivesLocked();
+    // 同日最新活跃文件：继续追加（若未写满）；否则留给首次 Write 开新序号。
+    const std::string today = FlatDateString();
+    for (auto rit = closed_files.rbegin(); rit != closed_files.rend(); ++rit) {
+      if (rit->date != today) break;
+      if (rit->seq != max_seq_by_date[today]) continue;
+      // 打开最新文件续写；已写满的文件留在 closed_files，等配额压缩/删除。
+      if (options.file_bytes > 0 && rit->size >= options.file_bytes) break;
+      file = std::fopen(rit->path.c_str(), "ab");
+      if (file != nullptr) {
+        size = rit->size;
+        current_date = rit->date;
+        current_seq = rit->seq;
+        current_path = rit->path;
+        stats.current_path = current_path;
+        closed_bytes -= rit->size;
+        size_t idx = static_cast<size_t>(std::distance(closed_files.begin(), rit.base()) - 1);
+        closed_files.erase(closed_files.begin() + static_cast<std::ptrdiff_t>(idx));
+      }
+      break;
+    }
+    closed_bytes = 0;
+    for (const ActiveFile& f : closed_files) closed_bytes += f.size;
+    PurgeArchivesLocked();
+  }
+
+  bool OpenNewLocked(const std::string& date) noexcept {
+    namespace fs = std::filesystem;
+    std::uint64_t& next = max_seq_by_date[date];
+    ++next;
+    const std::string name = module + "." + process + "." + date + "." +
+                             std::to_string(next) + ".log";
+    const std::string path = (fs::path(options.directory) / name).string();
+    file = std::fopen(path.c_str(), "ab");
+    if (file == nullptr) {
+      --next;
+      return false;
+    }
+    size = 0;
+    current_date = date;
+    current_seq = next;
+    current_path = path;
+    stats.current_path = path;
+    return true;
+  }
+
+  void EnforceQuotaLocked(std::size_t pending_len) noexcept {
+    if (options.quota_bytes == 0) return;
+    while (closed_bytes + size + pending_len > options.quota_bytes && !closed_files.empty()) {
+      ActiveFile old = closed_files.front();
+      closed_files.erase(closed_files.begin());
+      closed_bytes -= old.size;
+      if (options.compress_old) {
+        const std::string zip_path = old.path + ".zip";
+        if (WriteZipArchive(old.path, zip_path)) {
+          std::remove(old.path.c_str());
+          archives.push_back(ArchiveFile{zip_path, old.date, old.seq});
+          SortArchivesLocked();
+          ++stats.compressed;
+          PurgeArchivesLocked();
+        } else {
+          ++stats.compress_failed;
+          // 压缩失败保留原文件并停止本轮配额回收（下次写入再试），不丢日志。
+          closed_files.insert(closed_files.begin(), std::move(old));
+          closed_bytes += closed_files.front().size;
+          break;
+        }
+      } else {
+        if (std::remove(old.path.c_str()) == 0) {
+          ++stats.deleted;
+        } else {
+          closed_files.insert(closed_files.begin(), std::move(old));
+          closed_bytes += closed_files.front().size;
+          break;
+        }
+      }
+    }
+  }
+};
+
+FlatFileSink::FlatFileSink(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+FlatFileSink::~FlatFileSink() { Close(); }
+
+Result<std::shared_ptr<FlatFileSink>> FlatFileSink::Create(Options options) {
+  namespace fs = std::filesystem;
+  if (options.directory.empty()) return uvpp::Error(UV_EINVAL);
+  if (options.module.empty()) options.module = "default";
+  if (options.process.empty()) options.process = std::string(ProcessName());
+  if (!ValidFlatSegment(options.module) || !ValidFlatSegment(options.process)) {
+    return uvpp::Error(UV_EINVAL);
+  }
+  if (options.file_bytes == 0) options.file_bytes = 1u << 20;
+  std::error_code ec;
+  fs::create_directories(options.directory, ec);
+  if (ec) return uvpp::Error(UV_EIO);
+
+  FormatterPtr formatter;
+  const FileSink::Options& fo = options.file;
+  const int rc = BuildFormatter(&formatter, fo.pattern, fo.json, fo.otel_json, fo.timezone,
+                                fo.precision, false, fo.redact_sensitive, fo.escape_newlines,
+                                fo.include_empty, fo.max_record_bytes);
+  if (rc != 0) return uvpp::Error(rc);
+  FormattedCore core(formatter, fo.level, fo.tag_prefixes, fo.max_record_bytes);
+  auto impl = std::make_unique<Impl>(std::move(options), std::move(core));
+  impl->module = impl->options.module;
+  impl->process = impl->options.process;
+  {
+    std::lock_guard<std::mutex> lock(impl->mutex);
+    impl->ScanExistingLocked();
+  }
+  return std::shared_ptr<FlatFileSink>(new FlatFileSink(std::move(impl)));
+}
+
+int FlatFileSink::Write(const Record& record) noexcept {
+  if (impl_ == nullptr) return UV_EINVAL;
+  if (impl_->core.Filtered(record)) return 0;
+  Impl& impl = *impl_;
+  std::lock_guard<std::mutex> lock(impl.mutex);
+  if (impl.closed) return UV_EBADF;
+  std::size_t len = 0;
+  int rc = impl.core.FormatLocked(record, &len);
+  if (rc != 0) {
+    ++impl.stats.failed;
+    return rc;
+  }
+  const std::string today = FlatDateString();
+  bool need_new = impl.file == nullptr || impl.current_date != today;
+  if (!need_new && impl.size > 0 && impl.size + len > impl.options.file_bytes) need_new = true;
+  if (need_new) {
+    if (impl.file != nullptr) {
+      impl.CloseFileLocked();
+      impl.AddClosedLocked(Impl::ActiveFile{impl.current_path, impl.size, impl.current_date,
+                                            impl.current_seq});
+      ++impl.stats.rotated;
+    }
+    if (!impl.OpenNewLocked(today)) {
+      ++impl.stats.failed;
+      return LastErrnoToUv();
+    }
+  }
+  impl.EnforceQuotaLocked(len);
+  const std::size_t written = std::fwrite(impl.core.buffer().data(), 1, len, impl.file);
+  if (written != len) {
+    ++impl.stats.failed;
+    return LastErrnoToUv();
+  }
+  impl.size += len;
+  ++impl.stats.written;
+  if (impl.options.file.flush_each) std::fflush(impl.file);
+  return 0;
+}
+
+void FlatFileSink::Flush() noexcept {
+  if (impl_ == nullptr) return;
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  if (impl_->file != nullptr) std::fflush(impl_->file);
+}
+
+void FlatFileSink::Close() noexcept {
+  if (impl_ == nullptr) return;
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  impl_->CloseFileLocked();
+  impl_->closed = true;
+}
+
+FlatFileSink::Stats FlatFileSink::stats() const noexcept {
+  Stats out;
+  if (impl_ == nullptr) return out;
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  out = impl_->stats;
+  return out;
 }
 
 // ---------------------------------------------------------------------------

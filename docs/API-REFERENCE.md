@@ -1642,40 +1642,54 @@ uvpp::log::Info("net.kcp", "conv migrated");  // 自动带出上下文字段与�
 
 #### 按「进程 × 模块」路由（v5.80.0，`<uvpp/observability/log_route.h>`）
 
-多进程 APP（主进程、长连接进程、推送进程……）里，进程维度用**跨重启稳定的进程名**（Android 风格：`main`、`klink`），不用 PID：
+多进程 APP（主进程、长连接进程、推送进程……）里，进程维度用**跨重启稳定的进程名**（Android 风格：`main`、`worker`），不用 PID：
 
-- `log::SetProcessName("klink")`：进程启动早期调用一次（字符集 `[A-Za-z0-9._-]`，1..64；未设置默认 `"main"`）。`log::ProcessName()` 读取；每条 `Record::process_name` 自动带上，文本模板 `{process}`、JSON/OTel 字段 `"process"` 同步输出。
+- `log::SetProcessName("worker")`：进程启动早期调用一次（字符集 `[A-Za-z0-9._-]`，1..64；未设置默认 `"main"`）。`log::ProcessName()` 读取；每条 `Record::process_name` 自动带上，文本模板 `{process}`、JSON/OTel 字段 `"process"` 同步输出。
 - `log::RouterSink`：按 `(process_name, tag 模块前缀)` **首匹配互斥**路由，命中规则直接写对应目的地并返回，不会再写兜底文件（杜绝 `MultiSink` 广播式「专属 + 兜底」重复）；都不命中交给 `Options::fallback`，没设兜底则丢弃并计入 `stats().unmatched`。规则在 `AddRule` 时整表快照原子替换，`Write` 热路径无锁。
-- `log::OpenFileDestination` / `log::OpenMmapDestination`：路径模板展开（`{process}`、`{pid}`、`{date}`、`{date:<strftime 格式>}`）→ **自动建父目录**（`std::filesystem`，POSIX/Windows/Android/iOS/macOS 同一套实现）→ 创建 `FileSink`/`MmapSink`，可选外包 `AsyncSink`。
-- `log::SetupProcessLogger(ProcessLoggerOptions)`：一步安装——设置进程名、按 `routes`（`RouteSpec{process, modules, kind, file|mmap}`）建目的地并挂成 `RouterSink`、未命中记录写 `default_path` 兜底文件（模板同样支持 `{process}`）。规则表可多进程共用：`process` 非空且不等于本进程名的规则在安装时直接跳过，不会提前建文件或抢占别的进程的 mmap。
+- `log::FlatFileSink` / `log::OpenFlatFileDestination`（v5.82.0 起，**推荐的默认布局**）：统一输出目录 + **平铺无子目录**。
+  文件名固定为 `<module>.<process>.<yyyymmdd>.<seq>.log`（例如模块 `a`、进程 `b` → `a.b.20261229.1.log`）：
+  - **单文件上限** `file_bytes`（默认 1 MiB）：写满后自动切换下一个序号（`.2.log`、`.3.log`……），跨本地日期时从当日序号重新递增并继续沿用配额目录。
+  - **每 module×process 配额** `quota_bytes`（默认 3 MiB）：如 1 MiB/文件 + 3 MiB 配额 = 最多保留 3 个活跃 `.log`；超出配额时从最旧的文件开始回收。不同模块/进程各自独立配置配额（例如长连接 3 MiB、直播 4 MiB）。
+  - **旧文件压缩** `compress_old = true`（默认）：回收时把最旧的 `.log` 压缩为同名 `.log.zip`（如 `a.b.20261229.1.log.zip`）后删除原文件，zip 自包含写入（启用 zlib 时 deflate 压缩，否则标准 zip store），不引入新依赖；`compress_old = false` 则直接删除。`max_archives` 可限制每个 module×process 保留的 `.log.zip` 个数（0 = 全部保留）。
+  - 重启时自动扫描目录：同一天未写满的最新文件续写，已存在序号不会复用；`stats()` 提供 written/rotated/compressed/deleted/archives_removed/compress_failed/failed 与当前文件路径。
+  - 格式/级别/模块过滤复用 `FlatFileOptions::file`（即 `FileSink::Options`，`path` 忽略）。
+- `log::OpenFileDestination` / `log::OpenMmapDestination`：自定义路径/模板方案（`{process}`、`{pid}`、`{date}`、`{date:<strftime 格式>}`）→ 自动建父目录 → 创建 `FileSink`/`MmapSink`，可选外包 `AsyncSink`；需要子目录或 mmap 环形缓冲时使用。
+- `log::SetupProcessLogger(ProcessLoggerOptions)`：一步安装——设置进程名、按 `routes`（`RouteSpec{process, module_name, modules, kind, file|mmap|flat}`）建目的地并挂成 `RouterSink`；未命中记录写 `<directory>/<default_module>.<process>.<date>.<seq>.log`（`default_module` 为空则不设兜底）。`kind = RouteKind::kFlat` 走平铺配额布局，`directory`/`module`/`process` 留空时分别继承 `ProcessLoggerOptions::directory`、`module_name`（或 `modules` 首个前缀去掉尾部 `.`/`/`/`:`）、当前进程名；规则表可多进程共用，`process` 非空且不等于本进程名的规则在安装时直接跳过。
 
 ```cpp
 #include <uvpp/observability/log_route.h>
 
 uvpp::log::ProcessLoggerOptions options;
-options.process_name = "klink";                                  // 本进程稳定名
-options.default_path = "logs/{process}/default.log";             // 未定义模块 → 统一兜底文件
-uvpp::log::RouteSpec conn;                                       // 长连接模块
-conn.modules = {"conn.", "net."};
-conn.file.path = "logs/conn/{process}/conn.log";                 // 同模块在不同进程各写各的文件
-conn.file.rotate_bytes = 16 * 1024 * 1024;
-uvpp::log::RouteSpec live;                                       // 直播业务模块（MmapSink）
+options.process_name = "worker";                     // 本进程稳定名
+options.directory = "logs";                          // 所有日志平铺在这一个目录，无子目录
+options.default_flat.file.flush_each = true;
+
+uvpp::log::RouteSpec conn;                           // 长连接模块：a.b. 式平铺文件名
+conn.modules = {"conn.", "net."};                    // module 段自动取 "conn"
+conn.kind = uvpp::log::RouteKind::kFlat;
+conn.flat.file_bytes = 1u << 20;                     // 单文件 1 MiB
+conn.flat.quota_bytes = 3u << 20;                    // 最多 3 个活跃 .log
+conn.flat.compress_old = true;                       // 最旧的 .log → .log.zip
+options.routes.push_back(conn);
+
+uvpp::log::RouteSpec live;                           // 其他模块可以有自己的配额
 live.modules = {"live."};
-live.kind = uvpp::log::RouteKind::kMmap;
-live.mmap.log_dir = "logs/{process}/live";
-live.mmap.name_prefix = "live";
-options.routes = {conn, live};
-options.async = true;                                            // 所有目的地外包 AsyncSink
+live.kind = uvpp::log::RouteKind::kFlat;
+live.flat.file_bytes = 1u << 20;
+live.flat.quota_bytes = 4u << 20;                    // 最多 4 个活跃 .log
+options.routes.push_back(live);
+
 uvpp::log::SetupProcessLogger(options);
 
-uvpp::log::Info("conn.link", "dial ok");   // -> logs/conn/klink/conn.log
-uvpp::log::Info("live.room", "join");      // -> logs/klink/live/live_<date>_<seq>.log
-uvpp::log::Info("misc.boot", "up");        // -> logs/klink/default.log
+uvpp::log::Info("conn.link", "dial ok");   // -> logs/conn.worker.20261229.1.log
+uvpp::log::Info("live.room", "join");      // -> logs/live.worker.20261229.1.log
+uvpp::log::Info("misc.boot", "up");        // -> logs/default.worker.20261229.1.log
+// 写满 1 MiB → logs/conn.worker.20261229.2.log；超 3 MiB 配额 → 最旧的 .1.log 变成 .1.log.zip
 ```
 
-落地要点：同一 `(process, module)` 对应同一文件时每个进程只能有一个该名字的实例；`MmapSink` 的 mmap 文件是 `<cache_dir>/<name_prefix>.mmap`，用 `{process}` 放进 `log_dir` 或 `name_prefix` 即天然隔离多进程；`{pid}` 只留作排查字段，不用于需要跨重启稳定的文件名。
+落地要点：同一 `(process, module)` 在同一个 `directory` 下每个进程只能有一个该名字的实例；文件名里的 `module`/`process` 只允许 `[A-Za-z0-9_-]`；`MmapSink` 仍是独立可选方案（mmap 文件在 `<cache_dir>/<name_prefix>.mmap`）；`{pid}` 只留作排查字段，不用于需要跨重启稳定的文件名。
 
-可运行示例见 `examples/observability/log_routing.cc`（`uvpp_example_log_routing`，v5.81.0 起）。
+可运行示例见 `examples/observability/log_routing.cc`（`uvpp_example_log_routing`，v5.82.0 起展示平铺配额布局）。
 
 ### 轻量无依赖指标框架
 

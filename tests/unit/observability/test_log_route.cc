@@ -78,6 +78,19 @@ std::string CurrentYear() {
   return buf;
 }
 
+std::string CurrentDate() {
+  const std::time_t now = std::time(nullptr);
+  std::tm tm{};
+#if defined(_WIN32)
+  localtime_s(&tm, &now);
+#else
+  localtime_r(&now, &tm);
+#endif
+  char buf[16] = {};
+  std::strftime(buf, sizeof(buf), "%Y%m%d", &tm);
+  return buf;
+}
+
 struct FixedRecord {
   Record record;
   std::string tag;
@@ -98,15 +111,15 @@ UVPP_TEST(log_route, process_name_default_validation_and_record_field) {
   CHECK_TRUE(SetProcessName("main"));
   CHECK_EQ(std::string(ProcessName()), std::string("main"));
 
-  CHECK_TRUE(SetProcessName("klink"));
-  CHECK_EQ(std::string(ProcessName()), std::string("klink"));
+  CHECK_TRUE(SetProcessName("worker"));
+  CHECK_EQ(std::string(ProcessName()), std::string("worker"));
   CHECK_FALSE(SetProcessName(""));
   CHECK_FALSE(SetProcessName("a/b"));
   CHECK_FALSE(SetProcessName("a b"));
   CHECK_FALSE(SetProcessName("x\\y"));
   CHECK_FALSE(SetProcessName(std::string(65, 'a')));
   // 非法值的设置不能破坏当前进程名
-  CHECK_EQ(std::string(ProcessName()), std::string("klink"));
+  CHECK_EQ(std::string(ProcessName()), std::string("worker"));
 
   MemorySink memory;
   Logger logger(Level::kTrace, &memory);
@@ -114,7 +127,7 @@ UVPP_TEST(log_route, process_name_default_validation_and_record_field) {
   const auto records = memory.records();
   CHECK_EQ(records.size(), std::size_t{1});
   if (records.size() == 1) {
-    CHECK_EQ(records[0].process_name, std::string("klink"));
+    CHECK_EQ(records[0].process_name, std::string("worker"));
     CHECK_TRUE(records[0].process_id != 0);
   }
 
@@ -130,7 +143,7 @@ UVPP_TEST(log_route, process_name_default_validation_and_record_field) {
     const auto queued_records = inner->records();
     CHECK_EQ(queued_records.size(), std::size_t{1});
     if (queued_records.size() == 1) {
-      CHECK_EQ(queued_records[0].process_name, std::string("klink"));
+      CHECK_EQ(queued_records[0].process_name, std::string("worker"));
     }
     (*queued)->Close();
   }
@@ -139,7 +152,7 @@ UVPP_TEST(log_route, process_name_default_validation_and_record_field) {
 }
 
 UVPP_TEST(log_route, pattern_process_field_and_json_output) {
-  CHECK_TRUE(SetProcessName("klink"));
+  CHECK_TRUE(SetProcessName("worker"));
   FixedRecord fr;
   fr.tag = "conn.link";
   fr.message = "m";
@@ -147,7 +160,7 @@ UVPP_TEST(log_route, pattern_process_field_and_json_output) {
   fr.record.timestamp_ns = 1700000000123456789ULL;
   fr.record.thread_id = 7;
   fr.record.process_id = 777;
-  fr.record.process_name = "klink";
+  fr.record.process_name = "worker";
   fr.record.tag = fr.tag.c_str();
   fr.record.message = fr.message;
   fr.record.logger_name = "uvpp";
@@ -159,7 +172,7 @@ UVPP_TEST(log_route, pattern_process_field_and_json_output) {
   if (text) {
     std::string out;
     FormatText(**text, fr.record, &out);
-    CHECK_EQ(out, std::string("klink|conn.link|klink|777|m"));
+    CHECK_EQ(out, std::string("worker|conn.link|worker|777|m"));
   }
 
   JsonFormatterOptions jopts;
@@ -170,7 +183,7 @@ UVPP_TEST(log_route, pattern_process_field_and_json_output) {
     std::size_t written = 0;
     CHECK_EQ((*json)->Format(fr.record, std::span<char>(buffer.data(), buffer.size()), &written), 0);
     const std::string out(buffer.data(), written);
-    CHECK_TRUE(out.find("\"process\":\"klink\"") != std::string::npos);
+    CHECK_TRUE(out.find("\"process\":\"worker\"") != std::string::npos);
   }
 
   JsonFormatterOptions oopts;
@@ -182,19 +195,19 @@ UVPP_TEST(log_route, pattern_process_field_and_json_output) {
     std::size_t written = 0;
     CHECK_EQ((*otel)->Format(fr.record, std::span<char>(buffer.data(), buffer.size()), &written), 0);
     const std::string out(buffer.data(), written);
-    CHECK_TRUE(out.find("\"process\":\"klink\"") != std::string::npos);
+    CHECK_TRUE(out.find("\"process\":\"worker\"") != std::string::npos);
   }
   CHECK_TRUE(SetProcessName("main"));
 }
 
 UVPP_TEST(log_route, expand_path_template_tokens) {
-  CHECK_TRUE(SetProcessName("klink"));
+  CHECK_TRUE(SetProcessName("worker"));
   const std::string path = ExpandPathTemplate("logs/{process}/conn-{date}.log");
-  CHECK_TRUE(path.rfind("logs/klink/conn-", 0) == 0);
-  CHECK_TRUE(path.size() > std::strlen("logs/klink/conn-.log"));
+  CHECK_TRUE(path.rfind("logs/worker/conn-", 0) == 0);
+  CHECK_TRUE(path.size() > std::strlen("logs/worker/conn-.log"));
   CHECK_EQ(ExpandPathTemplate("{date:%Y}"), CurrentYear());
   CHECK_EQ(ExpandPathTemplate("{pid}"), std::to_string(static_cast<unsigned long long>(uv_os_getpid())));
-  CHECK_EQ(ExpandPathTemplate("{unknown}/{process}"), std::string("{unknown}/klink"));
+  CHECK_EQ(ExpandPathTemplate("{unknown}/{process}"), std::string("{unknown}/worker"));
   CHECK_EQ(ExpandPathTemplate("open{brace"), std::string("open{brace"));
   CHECK_EQ(ExpandPathTemplate("plain/path.log"), std::string("plain/path.log"));
   CHECK_TRUE(SetProcessName("main"));
@@ -212,11 +225,11 @@ UVPP_TEST(log_route, router_sink_first_match_exclusive_and_fallback) {
   if (!created) return;
   auto router = *created;
 
-  RouteRule klink_conn;
-  klink_conn.process = "klink";
-  klink_conn.modules = {"conn."};
-  klink_conn.sink = conn;
-  CHECK_TRUE(router->AddRule(klink_conn));
+  RouteRule worker_conn;
+  worker_conn.process = "worker";
+  worker_conn.modules = {"conn."};
+  worker_conn.sink = conn;
+  CHECK_TRUE(router->AddRule(worker_conn));
   RouteRule any_msg;
   any_msg.modules = {"msg."};
   any_msg.sink = msg;
@@ -235,12 +248,12 @@ UVPP_TEST(log_route, router_sink_first_match_exclusive_and_fallback) {
   CHECK_EQ(router->rule_count(), std::size_t{2});
 
   Logger logger(Level::kTrace, router.get());
-  CHECK_TRUE(SetProcessName("klink"));
+  CHECK_TRUE(SetProcessName("worker"));
   CHECK_EQ(logger.Info("conn.link", "k-conn"), 0);
   CHECK_EQ(logger.Info("msg.push", "k-msg"), 0);
   CHECK_EQ(logger.Info("live.room", "k-live"), 0);
 
-  // 同一个 conn. 模块换到 main 进程：klink 规则不匹配，落到兜底而不是 conn 目的地
+  // 同一个 conn. 模块换到 main 进程：worker 规则不匹配，落到兜底而不是 conn 目的地
   CHECK_TRUE(SetProcessName("main"));
   CHECK_EQ(logger.Info("conn.link", "m-conn"), 0);
 
@@ -271,7 +284,7 @@ UVPP_TEST(log_route, router_sink_first_match_exclusive_and_fallback) {
 
 UVPP_TEST(log_route, open_file_destination_expands_template_creates_dirs_and_wraps_async) {
   const auto root = UniqueDir("filedest");
-  CHECK_TRUE(SetProcessName("klink"));
+  CHECK_TRUE(SetProcessName("worker"));
   FileSink::Options options;
   options.path = (root / "{process}" / "conn-{date:%Y}.log").string();
   options.pattern = "{process}|{module}|{message}";
@@ -286,10 +299,10 @@ UVPP_TEST(log_route, open_file_destination_expands_template_creates_dirs_and_wra
     CHECK_TRUE(queued != nullptr);
     if (queued != nullptr) queued->Flush();
 
-    const std::filesystem::path file = root / "klink" / ("conn-" + CurrentYear() + ".log");
+    const std::filesystem::path file = root / "worker" / ("conn-" + CurrentYear() + ".log");
     CHECK_TRUE(std::filesystem::exists(file));
     const std::string content = ReadFile(file);
-    CHECK_TRUE(content.find("klink|conn.link|hello-file") != std::string::npos);
+    CHECK_TRUE(content.find("worker|conn.link|hello-file") != std::string::npos);
   }
   CHECK_TRUE(SetProcessName("main"));
   RemoveDir(root);
@@ -298,32 +311,32 @@ UVPP_TEST(log_route, open_file_destination_expands_template_creates_dirs_and_wra
 UVPP_TEST(log_route, setup_process_logger_routes_process_and_module) {
   const auto root = UniqueDir("setup");
   ProcessLoggerOptions options;
-  options.process_name = "klink";
+  options.process_name = "worker";
   options.min_level = Level::kTrace;
-  options.default_path = (root / "{process}" / "default.log").string();
-  options.default_file.flush_each = true;
+  options.directory = root.string();
+  options.default_flat.file.flush_each = true;
 
   RouteSpec main_conn;
   main_conn.process = "main";
   main_conn.modules = {"conn."};
-  main_conn.file.path = (root / "{process}" / "main-conn.log").string();
-  main_conn.file.flush_each = true;
+  main_conn.kind = RouteKind::kFlat;
+  main_conn.flat.file.flush_each = true;
 
   RouteSpec conn;
   conn.modules = {"conn."};
-  conn.file.path = (root / "{process}" / "conn.log").string();
-  conn.file.pattern = "{process}|{module}|{message}";
-  conn.file.flush_each = true;
+  conn.kind = RouteKind::kFlat;
+  conn.flat.file.pattern = "{process}|{module}|{message}";
+  conn.flat.file.flush_each = true;
 
   RouteSpec msg;
   msg.modules = {"msg."};
-  msg.file.path = (root / "{process}" / "msg.log").string();
-  msg.file.flush_each = true;
-  msg.file.json = true;
+  msg.kind = RouteKind::kFlat;
+  msg.flat.file.json = true;
+  msg.flat.file.flush_each = true;
 
   options.routes = {main_conn, conn, msg};
   CHECK_TRUE(SetupProcessLogger(options));
-  CHECK_EQ(std::string(ProcessName()), std::string("klink"));
+  CHECK_EQ(std::string(ProcessName()), std::string("worker"));
 
   CHECK_EQ(UVPP_LOG_INFO("conn.link", "c-line"), 0);
   CHECK_EQ(UVPP_LOG_INFO("msg.push", "m-line"), 0);
@@ -331,32 +344,199 @@ UVPP_TEST(log_route, setup_process_logger_routes_process_and_module) {
 
   if (auto* router = dynamic_cast<RouterSink*>(Default().sink())) router->Flush();
 
-  const std::string conn_log = ReadFile(root / "klink" / "conn.log");
-  CHECK_TRUE(conn_log.find("klink|conn.link|c-line") != std::string::npos);
+  const std::string date = CurrentDate();
+  const std::filesystem::path conn_file = root / ("conn.worker." + date + ".1.log");
+  const std::filesystem::path msg_file = root / ("msg.worker." + date + ".1.log");
+  const std::filesystem::path default_file = root / ("default.worker." + date + ".1.log");
+  CHECK_TRUE(std::filesystem::exists(conn_file));
+  CHECK_TRUE(std::filesystem::exists(msg_file));
+  CHECK_TRUE(std::filesystem::exists(default_file));
+
+  // 所有日志直接平铺在根目录下，没有子目录。
+  std::size_t regular_files = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(root)) {
+    CHECK_FALSE(entry.is_directory());
+    if (entry.is_regular_file()) ++regular_files;
+  }
+  CHECK_EQ(regular_files, std::size_t{3});
+
+  const std::string conn_log = ReadFile(conn_file);
+  CHECK_TRUE(conn_log.find("worker|conn.link|c-line") != std::string::npos);
   CHECK_TRUE(conn_log.find("m-line") == std::string::npos);
 
-  const std::string msg_log = ReadFile(root / "klink" / "msg.log");
+  const std::string msg_log = ReadFile(msg_file);
   CHECK_TRUE(msg_log.find("\"message\":\"m-line\"") != std::string::npos);
-  CHECK_TRUE(msg_log.find("\"process\":\"klink\"") != std::string::npos);
+  CHECK_TRUE(msg_log.find("\"process\":\"worker\"") != std::string::npos);
   CHECK_TRUE(msg_log.find("c-line") == std::string::npos);
 
-  const std::string default_log = ReadFile(root / "klink" / "default.log");
+  const std::string default_log = ReadFile(default_file);
   CHECK_TRUE(default_log.find("l-line") != std::string::npos);
-  // 互斥：命中 conn./msg. 的记录不会重复写进兜底文件
   CHECK_TRUE(default_log.find("c-line") == std::string::npos);
   CHECK_TRUE(default_log.find("m-line") == std::string::npos);
-  // 别的进程的规则文件没有被创建
-  CHECK_FALSE(std::filesystem::exists(root / "klink" / "main-conn.log"));
+  // 别的进程的规则文件没有被创建（目录里没有任何带 main 段或子目录的文件）。
+  for (const auto& entry : std::filesystem::directory_iterator(root)) {
+    CHECK_TRUE(entry.path().filename().string().find(".main.") == std::string::npos);
+  }
 
   ResetDefault();
   CHECK_TRUE(SetProcessName("main"));
   RemoveDir(root);
 }
 
+UVPP_TEST(log_route, flat_file_sink_flat_name_rotation_quota_and_zip) {
+  const auto root = UniqueDir("flatquota");
+  CHECK_TRUE(SetProcessName("worker"));
+  FlatFileSink::Options options;
+  options.directory = root.string();
+  options.module = "a";
+  options.process = "b";
+  options.file_bytes = 100;
+  options.quota_bytes = 230;
+  options.compress_old = true;
+  options.max_archives = 2;
+  options.file.pattern = "{message}";
+  options.file.flush_each = true;
+  auto created = FlatFileSink::Create(options);
+  CHECK_TRUE(created);
+  if (!created) return;
+
+  Logger logger(Level::kTrace, created->get());
+  const std::string payload(38, 'x');
+  for (int i = 0; i < 40; ++i) {
+    CHECK_EQ(logger.Info("conn.a", payload + std::to_string(i)), 0);
+  }
+  const FlatFileSink::Stats stats = (*created)->stats();
+  CHECK_EQ(stats.written, std::uint64_t{40});
+  CHECK_EQ(stats.failed, std::uint64_t{0});
+  CHECK_EQ(stats.compress_failed, std::uint64_t{0});
+  CHECK_TRUE(stats.rotated > 0);
+  CHECK_TRUE(stats.compressed > 0);
+
+  const std::string date = CurrentDate();
+  const std::string prefix = "a.b." + date + ".";
+  std::size_t active_logs = 0;
+  std::size_t zip_archives = 0;
+  std::uint64_t active_bytes = 0;
+  bool saw_zip = false;
+  for (const auto& entry : std::filesystem::directory_iterator(root)) {
+    CHECK_FALSE(entry.is_directory());
+    const std::string name = entry.path().filename().string();
+    CHECK_TRUE(name.rfind(prefix, 0) == 0);
+    CHECK_TRUE(name.find(".tmp") == std::string::npos);
+    const std::string ext = name.size() > 8 ? name.substr(name.size() - 8) : name;
+    if (name.size() > 8 && name.substr(name.size() - 8) == ".log.zip") {
+      ++zip_archives;
+      saw_zip = true;
+      CHECK_TRUE(entry.file_size() > 22);
+      const std::string bytes = ReadFile(entry.path());
+      CHECK_EQ(bytes.substr(0, 4), std::string("PK\x03\x04", 4));
+      CHECK_EQ(bytes.substr(bytes.size() - 22, 4), std::string("PK\x05\x06", 4));
+      CHECK_TRUE(bytes.find(name.substr(0, name.size() - 4)) != std::string::npos);
+    } else if (name.size() > 4 && name.substr(name.size() - 4) == ".log") {
+      ++active_logs;
+      const auto sz = entry.file_size();
+      active_bytes += sz;
+      CHECK_TRUE(sz <= 100);
+      CHECK_TRUE(sz > 0);
+    } else {
+      CHECK_TRUE(false);
+    }
+    (void)ext;
+  }
+  CHECK_TRUE(saw_zip);
+  CHECK_TRUE(active_logs >= 1 && active_logs <= 3);
+  CHECK_TRUE(active_bytes <= 230);
+  CHECK_TRUE(zip_archives >= 1 && zip_archives <= 2);
+
+  (*created)->Close();
+  RemoveDir(root);
+  CHECK_TRUE(SetProcessName("main"));
+}
+
+UVPP_TEST(log_route, flat_file_sink_deletes_old_logs_without_compression) {
+  const auto root = UniqueDir("flatdel");
+  CHECK_TRUE(SetProcessName("worker"));
+  FlatFileSink::Options options;
+  options.directory = root.string();
+  options.module = "mod";
+  options.process = "worker";
+  options.file_bytes = 100;
+  options.quota_bytes = 200;
+  options.compress_old = false;
+  options.file.pattern = "{message}";
+  auto created = FlatFileSink::Create(options);
+  CHECK_TRUE(created);
+  if (!created) return;
+  Logger logger(Level::kTrace, created->get());
+  const std::string payload(38, 'y');
+  for (int i = 0; i < 30; ++i) {
+    CHECK_EQ(logger.Info("x", payload + std::to_string(i)), 0);
+  }
+  const FlatFileSink::Stats stats = (*created)->stats();
+  CHECK_EQ(stats.written, std::uint64_t{30});
+  CHECK_EQ(stats.failed, std::uint64_t{0});
+  CHECK_EQ(stats.compressed, std::uint64_t{0});
+  CHECK_TRUE(stats.deleted > 0);
+
+  std::uint64_t total = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(root)) {
+    CHECK_FALSE(entry.is_directory());
+    const std::string name = entry.path().filename().string();
+    CHECK_TRUE(name.find(".zip") == std::string::npos);
+    CHECK_TRUE(name.find(".tmp") == std::string::npos);
+    CHECK_TRUE(entry.file_size() <= 100);
+    total += entry.file_size();
+  }
+  CHECK_TRUE(total <= 200);
+  (*created)->Close();
+  RemoveDir(root);
+  CHECK_TRUE(SetProcessName("main"));
+}
+
+UVPP_TEST(log_route, flat_file_sink_resumes_existing_file_after_restart) {
+  const auto root = UniqueDir("flatresume");
+  CHECK_TRUE(SetProcessName("worker"));
+  FlatFileSink::Options options;
+  options.directory = root.string();
+  options.module = "a";
+  options.process = "b";
+  options.file_bytes = 64 * 1024;
+  options.quota_bytes = 256 * 1024;
+  options.file.pattern = "{message}";
+  const std::string date = CurrentDate();
+  const std::filesystem::path file = root / ("a.b." + date + ".1.log");
+  {
+    auto first = FlatFileSink::Create(options);
+    CHECK_TRUE(first);
+    if (!first) return;
+    Logger logger(Level::kTrace, first->get());
+    CHECK_EQ(logger.Info("x", "first-line"), 0);
+    (*first)->Close();
+  }
+  {
+    auto second = FlatFileSink::Create(options);
+    CHECK_TRUE(second);
+    if (!second) return;
+    const FlatFileSink::Stats before = (*second)->stats();
+    CHECK_EQ(before.rotated, std::uint64_t{0});
+    Logger logger(Level::kTrace, second->get());
+    CHECK_EQ(logger.Info("x", "second-line"), 0);
+    (*second)->Flush();
+    (*second)->Close();
+  }
+  const std::string content = ReadFile(file);
+  CHECK_TRUE(content.find("first-line") != std::string::npos);
+  CHECK_TRUE(content.find("second-line") != std::string::npos);
+  // 续写同一个文件，没有新建 .2.log。
+  CHECK_FALSE(std::filesystem::exists(root / ("a.b." + date + ".2.log")));
+  RemoveDir(root);
+  CHECK_TRUE(SetProcessName("main"));
+}
+
 #if defined(UVPP_HAS_LOG_MMAP) && UVPP_HAS_LOG_MMAP
 UVPP_TEST(log_route, mmap_destination_template_and_filters) {
   const auto root = UniqueDir("mmapdest");
-  CHECK_TRUE(SetProcessName("klink"));
+  CHECK_TRUE(SetProcessName("worker"));
   MmapSink::Options options;
   options.log_dir = (root / "{process}").string();
   options.name_prefix = "conn";
@@ -379,7 +559,7 @@ UVPP_TEST(log_route, mmap_destination_template_and_filters) {
     auto* mmap = dynamic_cast<MmapSink*>(created->get());
     CHECK_TRUE(mmap != nullptr);
     if (mmap != nullptr) CHECK_EQ(mmap->Flush(), 0);
-    const std::string text = ReadLogFiles(root / "klink", "conn_");
+    const std::string text = ReadLogFiles(root / "worker", "conn_");
     CHECK_TRUE(text.find("warn-kept") != std::string::npos);
     CHECK_TRUE(text.find("info-filtered") == std::string::npos);
     CHECK_TRUE(text.find("other-module-filtered") == std::string::npos);
