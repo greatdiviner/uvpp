@@ -102,6 +102,19 @@ struct Options {
   /// refused with 403.
   std::vector<std::string> allowed_origins;
 
+  /// Server side subprotocols (`Sec-WebSocket-Protocol`, RFC 6455 §4.1) this
+  /// server speaks. `Accept()` picks the first token the client offered that
+  /// appears in this list (exact, case-sensitive) and echoes it in the 101;
+  /// when the list is non-empty and the client offered none of them, the
+  /// upgrade is refused with 400 (`UV_EPROTO`) before the 101 goes out.
+  /// Empty = do not negotiate; a `Sec-WebSocket-Protocol` offer is ignored.
+  std::vector<std::string> subprotocols;
+
+  /// Server side: called when `Accept()` refuses an upgrade, before the 4xx
+  /// response is written. `reason` is the short diagnostic text (the same one
+  /// the response body carries). Handlers count failures here.
+  std::function<void(std::string_view reason)> on_reject;
+
   /// Connection lifecycle limits (W-41). Zero = unlimited.
   /// `max_messages`: data messages delivered before closing with 1008.
   /// `max_lifetime`: wall time from creation after which the next read fails
@@ -155,6 +168,8 @@ struct WsNegotiated {
   bool deflate = false;
   bool send_takeover = false;
   bool recv_takeover = false;
+  /// the `Sec-WebSocket-Protocol` value that was agreed in the handshake (empty = none).
+  std::string subprotocol;
 };
 
 }  // namespace detail
@@ -234,6 +249,8 @@ class UVPP_API Connection {
   bool closed() const;
   /// True when `permessage-deflate` was negotiated for this connection.
   bool deflate_active() const;
+  /// The agreed `Sec-WebSocket-Protocol` value (empty when none was negotiated).
+  const std::string& subprotocol() const;
   /// Close status code seen on the wire (0 when none).
   std::uint16_t close_code() const;
   std::string close_reason() const;
@@ -285,6 +302,11 @@ struct HandshakeOptions {
   std::string target = "/";            ///< request target
   std::vector<std::pair<std::string, std::string>> headers;  ///< extra request headers
   std::string subprotocol;             ///< `Sec-WebSocket-Protocol` to offer
+  /// When true (browsers behave this way), a 101 that does not echo |subprotocol|
+  /// fails the dial with `UV_EPROTO`. When false (default), a server that does
+  /// not implement the subprotocol negotiation at all — no header in the 101 —
+  /// is accepted; an echo of a *different* protocol is always refused.
+  bool require_subprotocol = false;
   /// Client redirect policy (W-36): a 3xx handshake response is refused unless
   /// `follow_redirects` is set, in which case `Location` is resolved against
   /// the dialed URL and retried up to `max_redirects` times (exceeding it is

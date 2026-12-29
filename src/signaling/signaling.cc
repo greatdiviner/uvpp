@@ -2178,7 +2178,11 @@ struct ServerImpl : public std::enable_shared_from_this<ServerImpl> {
     return live;
   }
 
-  Task<void> Handle(std::shared_ptr<Stream> stream);
+  /// |wrap_tls| = false 用于 ServeStream()：调用方已经终结了 TLS（如 WSS Upgrade）。
+  Task<void> Handle(std::shared_ptr<Stream> stream, bool wrap_tls = true);
+
+  /// ServeStream() 接管的流（weak）：Shutdown()/Close() 宽限期到后要能强关它们。
+  std::vector<std::weak_ptr<Stream>> attached;
 };
 
 // ---------------------------------------------------------------------------
@@ -2977,14 +2981,15 @@ struct SessionFactory {
   }
 };
 
-Task<void> HandleStream(std::shared_ptr<ServerImpl> self, std::shared_ptr<Stream> stream) {
-  co_await self->Handle(std::move(stream));
+Task<void> HandleStream(std::shared_ptr<ServerImpl> self, std::shared_ptr<Stream> stream,
+                        bool wrap_tls = true) {
+  co_await self->Handle(std::move(stream), wrap_tls);
 }
 
-Task<void> ServerImpl::Handle(std::shared_ptr<Stream> stream) {
+Task<void> ServerImpl::Handle(std::shared_ptr<Stream> stream, bool wrap_tls) {
   ++stats.accepted;
 #if defined(UVPP_HAS_TLS)
-  if (options.tls) {
+  if (wrap_tls && options.tls) {
     int error = 0;
     auto tls = TlsStream::Create(stream, options.tls, &error);
     if (!tls) {
@@ -2999,6 +3004,7 @@ Task<void> ServerImpl::Handle(std::shared_ptr<Stream> stream) {
     stream = std::move(tls);
   }
 #endif
+  if (!wrap_tls) attached.push_back(stream);
   auto session = SessionFactory::Create(shared_from_this(), std::move(stream));
   sessions.push_back(session);
   co_await SessionFactory::Run(session);
@@ -3176,6 +3182,12 @@ Result<std::shared_ptr<Server>> Server::Create(Loop* loop, ServerOptions options
   return server;
 }
 
+Task<Result<void>> Server::ServeStream(std::shared_ptr<Stream> stream) {
+  if (!impl_ || !stream) co_return Error(UV_EINVAL);
+  co_await detail::HandleStream(impl_, std::move(stream), /*wrap_tls=*/false);
+  co_return Result<void>{};
+}
+
 Task<Result<void>> Server::Serve(CancelToken token) {
   if (!impl_) {
     co_return Error(UV_EINVAL);
@@ -3209,7 +3221,18 @@ Task<Result<StopReport>> Server::Shutdown(std::chrono::milliseconds grace) {
   const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::nanoseconds(spent_ns));
   const auto remaining = spent >= effective ? std::chrono::milliseconds(0) : effective - spent;
-  co_return co_await impl_->streams->Shutdown(remaining);
+  auto served = co_await impl_->streams->Shutdown(remaining);
+  // ServeStream() 接管的外部流（WSS）不归 StreamServer 管：宽限期到后在这里强关。
+  for (auto it = impl_->attached.begin(); it != impl_->attached.end();) {
+    auto stream = it->lock();
+    if (!stream) {
+      it = impl_->attached.erase(it);
+      continue;
+    }
+    if (stream->IsOpen()) stream->Close();
+    ++it;
+  }
+  co_return served;
 }
 
 void Server::Close() {
@@ -3217,6 +3240,10 @@ void Server::Close() {
     return;
   }
   impl_->serving = false;
+  for (auto& weak : impl_->attached) {
+    if (auto stream = weak.lock()) stream->Close();
+  }
+  impl_->attached.clear();
   impl_->streams->Close();
 }
 

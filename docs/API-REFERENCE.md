@@ -2038,6 +2038,44 @@ Redis 键（前缀 `IndexOptions::key_prefix`，默认 `uvpp:index`）：
 批量一律逐 key pipeline。租约永远读时判断（`ZSCORE > now`），Redis 里的分数可能比权威新
 也可能旧。PG 侧表见 [`docs/sql/0002_pcdn_services.sql`](sql/0002_pcdn_services.sql)。
 
+## 浏览器端信令：WSS 接入（`uvpp/signaling/signaling_wss.h`，v5.69.0，S6b）
+
+原生客户端（SDK/节点）的信令建连仍是 QUIC / TLS-TCP 竞争（`SignalingTransportDialer`，见上节）。
+浏览器打不了 QUIC 也开不了裸 TLS-TCP，只能开 WebSocket；`signaling::WssGateway` 让同一个
+`signaling::Server` 多出一个 `wss://host/ws` 入口，Upgrade 后的连接注入同一会话层：
+
+```cpp
+#include <uvpp/uvpp.h>   // 需要 UVPP_HTTP=ON 且 UVPP_TRANSPORT_ADAPTERS=ON
+
+uvpp::signaling::WssOptions wss;
+wss.bind = uvpp::Endpoint::AnyIpv4(443);
+wss.tls = server_tls_context;                      // wss://；空 = 明文 ws://（内网/测试）
+wss.path = "/ws";
+wss.subprotocol = "uvpp-signal";                   // 101 之前强制校验并原样回
+wss.allowed_origins = {"https://app.example"};     // 空 = 不限制（生产必须配）
+auto gateway = uvpp::signaling::WssGateway::Create(loop, wss, signal_server).value();
+UVPP_GO(loop, gateway->Serve());
+// 浏览器：new WebSocket("wss://host/ws", "uvpp-signal")，
+// 每条信令帧作为一条 binary 消息收发（就是 EncodeFrame 的字节）。
+```
+
+| 接口 | 行为 |
+| --- | --- |
+| `WssGateway::Create(loop, WssOptions, target)` | 绑端口、建 `http::Server`（`tls` / `websocket_options.subprotocols={subprotocol}` / `allowed_origins` / `max_message_bytes` / `on_reject`），注册 `OnWebSocket(path)`；`UV_EINVAL`（空 loop/target、非法 bind、path 不以 `/` 开头、空 subprotocol/max_message_bytes） |
+| `Serve(token)` / `Shutdown(grace)` / `Close()` | 转发到底层 `http::Server`；`Shutdown(grace<0)` 用 `WssOptions::shutdown_grace` |
+| `local_endpoint()` / `options()` / `stats()` | `WssGatewayStats{accepted, active, closed, upgrade_failed_origin, upgrade_failed_subprotocol, upgrade_failed_handshake}` |
+| `Server::ServeStream(stream)` | 接管一条已完成 TLS 的外部字节流（跳过 `ServerOptions::tls`）跑完整信令会话，结束返回；计入 `stats().accepted`，`Shutdown()` 同样发 `bye`，宽限期到后被强关；须在 Server 的 loop 线程调用 |
+| `SignalingTransportKind::kTlsWs = 3` | 会话种类标记（浏览器 WSS）；不参与原生客户端竞争 |
+
+WebSocket 侧新增（`uvpp/web/websocket.h`）：
+
+| 接口 | 行为 |
+| --- | --- |
+| `ws::Options::subprotocols` | 服务端接受列表；`ws::Accept` 按客户端 `Sec-WebSocket-Protocol` 顺序选第一个精确命中的回在 101；非空且无命中 → 400 `UV_EPROTO`（`subprotocol not offered`） |
+| `ws::Options::on_reject(reason)` | 服务端在拒绝的 4xx 写出之前回调，`reason` 与响应体同文案 |
+| `ws::Connection::subprotocol()` | 协商出的子协议（空 = 未协商） |
+| `ws::HandshakeOptions::require_subprotocol` | 默认 false；true（浏览器语义）时 101 未回执 `subprotocol` 即 `UV_EPROTO`；回了别的值恒为 `UV_EPROTO` |
+
 ## 平台支持
 
 支持清单与基线策略见 [`docs/SUPPORTED_PLATFORMS.md`](SUPPORTED_PLATFORMS.md)：主线常态化 CI 验证，可选兼容仅保证可编译；系统版本对齐 2020 年前后发布版本。

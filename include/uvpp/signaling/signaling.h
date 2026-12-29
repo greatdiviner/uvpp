@@ -1366,6 +1366,16 @@ class UVPP_API Server final : public std::enable_shared_from_this<Server> {
   /// 想要「客户端知道我要走了」请用 `Shutdown()`。
   void Close();
 
+  /// 接管一条**已经完成传输**的字节流，按普通信令会话跑完它的整个生命周期
+  /// （握手、去重、离线队列、`on_session_closed` 等全部照旧），会话结束时返回。
+  ///
+  /// 用于把非原生客户端接进同一个 `Server`：浏览器经 `http::Server` 升级的
+  /// WebSocket 由 `signaling::WssGateway` 包成 `WsStreamAdapter` 后交给这里。
+  /// 这条流不会再套 `ServerOptions::tls`（TLS 由调用方终结）；它计入
+  /// `stats().accepted`，`Shutdown()` 时随其他会话一起发 `bye`，宽限期到后被强关。
+  /// 必须在 `Server` 自己的 loop 线程上调用。
+  Task<Result<void>> ServeStream(std::shared_ptr<Stream> stream);
+
   /// 投递一条消息给某个客户端。
   ///
   /// `kSent`   有活会话，已经进发送队列；

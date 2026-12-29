@@ -844,6 +844,11 @@ if(UVPP_HTTP)
   target_sources(uvpp PRIVATE ${UVPP_WEB_HTTP_SOURCES} ${UVPP_PLATFORM_URL_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_HTTP=1)
 endif()
+# Browser signaling access (WSS gateway, signaling_wss.h): needs the WebSocket
+# codec (UVPP_HTTP) and the Stream adapter that wraps ws::Connection.
+if(UVPP_HTTP AND UVPP_TRANSPORT_ADAPTERS)
+  target_sources(uvpp PRIVATE ${UVPP_SIGNALING_WSS_SOURCES})
+endif()
 
 # Optional external-service adapters (PLAN-INTEGRATIONS). OFF by default: no
 # source compiled and no uvpp::integrations symbol in the archive.
@@ -1621,6 +1626,9 @@ if(UVPP_BUILD_TESTS)
     target_sources(uvpp_tests PRIVATE tests/unit/web/test_http.cc tests/unit/web/test_websocket.cc tests/unit/web/test_url.cc
                                      tests/unit/web/test_http_server.cc tests/unit/web/test_http_content.cc tests/unit/web/test_compress.cc
                                      tests/unit/web/test_ws_deflate.cc tests/unit/web/test_ws_client.cc)
+    if(UVPP_TRANSPORT_ADAPTERS)
+      target_sources(uvpp_tests PRIVATE tests/unit/signaling/test_signaling_wss.cc)
+    endif()
   endif()
   if(UVPP_TLS)
     target_sources(uvpp_tests PRIVATE tests/unit/transport/test_tls.cc)

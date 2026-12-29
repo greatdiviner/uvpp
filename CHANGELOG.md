@@ -1,3 +1,41 @@
+## 5.69.0 — 2026-12-29
+
+### 新增
+
+- **浏览器端信令接入：`signaling::WssGateway`（S6b）**：原生客户端信令通道仍是 QUIC / TLS-TCP
+  竞争（`SignalingEndpoint` / `SignalingTransportDialer` 不变）；浏览器只能开 WebSocket，
+  所以服务端在同一条信令 `Server` 旁边开一个 WSS 入口，把 Upgrade 后的连接注入同一会话层。
+  - `signaling_wss.h` / `signaling_wss.cc`：`WssGateway::Create(loop, WssOptions, target)`
+    自带一个 `http::Server`（同 Loop，不新增线程），在 `path`（默认 `/ws`）上 `OnWebSocket`；
+    `WssOptions{tls, path, subprotocol="uvpp-signal", allowed_origins, max_message_bytes, shutdown_grace}`，
+    配了 `tls` 即 `wss://`，空为明文 `ws://`（内网 / 测试）。成功后 `transport::WsStreamAdapter`
+    把 `ws::Connection` 包成 `Stream` 交给 `Server::ServeStream()`，一条信令帧 = 一条 binary WS 消息，
+    `EncodeFrame` / `FrameReader` / `Envelope` / `allocate_client_id` / `hello` / ACK / 去重 / 离线队列
+    全部复用，不另写协议。凭证仍在首条消息里，不进 URL query。
+  - `WssGatewayStats{accepted, active, closed, upgrade_failed_origin, upgrade_failed_subprotocol,
+    upgrade_failed_handshake}`；拒绝计数由新加的 `ws::Options::on_reject(reason)` 在 4xx 写出前打点。
+  - `signaling::Server::ServeStream(std::shared_ptr<Stream>)`：接管已完成 TLS 的字节流跑完整会话
+    （跳过 `ServerOptions::tls`），计入 `accepted`，参与 `Shutdown()` 的 `bye` 广播，宽限期到后被强关。
+  - `SignalingTransportKind` 增 `kTlsWs = 3`：只是「浏览器会话」种类标记，不进原生客户端竞争。
+  - 分层：`signaling` 模块依赖表增 `web`（`signaling_wss.cc` 直接用 `http::Server` / `ws`），
+    `MODULES['signaling']` 增 `signaling_wss`；CMake 在 `UVPP_HTTP AND UVPP_TRANSPORT_ADAPTERS`
+    时才编译 `UVPP_SIGNALING_WSS_SOURCES`。`UVPP_HTTP=OFF` 构型下头整体 `#if` 不声明。
+
+- **WebSocket 子协议协商（RFC 6455 §4.1）**：`ws::Options::subprotocols`（服务端接受列表：
+  按客户端 `Sec-WebSocket-Protocol` 提议顺序选第一个精确命中的并原样回在 101；一个都不命中
+  在 101 之前回 400 `UV_EPROTO`）、`ws::Connection::subprotocol()`（协商结果）、
+  `ws::HandshakeOptions::require_subprotocol`（浏览器语义：101 没回执即 `UV_EPROTO`，默认 false
+  以兼容不实现子协议协商的服务端）；101 回了别的协议值一律 `UV_EPROTO`。
+
+### 测试
+
+- 新增 `tests/unit/signaling/test_signaling_wss.cc`（5 项，`UVPP_HTTP && UVPP_TRANSPORT_ADAPTERS`
+  门控）：ws 上浏览器形状全流程（allocate → hello → 0x90 回显 → 重复 request_id 得 `kDuplicate`
+  → close，gateway counters 归位）；子协议不符（别的值 / 空）两次都在 101 前被拒且计数；
+  Origin 白名单拦外站放行本站；TLS(WSS) 全流程；`WssGateway::Create` 参数校验。
+- OFF 树全量 1241 tests / 0 failed（含原有 `ws_client.per_dial_handshake_overrides_the_defaults`，
+  其「服务端不实现子协议协商时 dial 仍成功」的语义由 `require_subprotocol=false` 保持）。
+
 ## 5.68.0 — 2026-12-29
 
 ### 新增

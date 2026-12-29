@@ -39,6 +39,10 @@ namespace signaling {
 enum class SignalingTransportKind : std::uint8_t {
   kQuic = 1,
   kTlsTcp = 2,
+  /// Browser transport: RFC 6455 WebSocket over TLS (see signaling_wss.h).
+  /// Native clients keep dialing kQuic / kTlsTcp; WSS is never part of their
+  /// race — it exists so a browser page can open a signaling session.
+  kTlsWs = 3,
 };
 
 /// Stable tuple describing one signaling server. The cache key is derived from

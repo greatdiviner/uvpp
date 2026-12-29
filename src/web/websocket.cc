@@ -824,6 +824,7 @@ struct Connection::Impl {
   std::shared_ptr<Stream> stream;
   bool is_client = false;
   Options options;
+  std::string subprotocol;
   /// Bytes arrive here and are consumed by advancing |read_pos|: erasing the
   /// consumed prefix on every frame moved the tail on every read (the header is
   /// 2 bytes, so a 64 KiB message paid ~n^2 memmove). The prefix is reclaimed
@@ -1523,6 +1524,7 @@ std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, b
   connection->impl_->deflate = negotiated.deflate;
   connection->impl_->send_takeover = negotiated.send_takeover;
   connection->impl_->recv_takeover = negotiated.recv_takeover;
+  connection->impl_->subprotocol = negotiated.subprotocol;
   connection->impl_->deflate_min_bytes = options.deflate.min_bytes;
   const int level = options.deflate.level;
   connection->impl_->deflate_level = level < 1 ? 1 : (level > 9 ? 9 : level);
@@ -1556,6 +1558,8 @@ bool Connection::is_client() const { return impl_->is_client; }
 bool Connection::closed() const { return impl_->closed; }
 
 bool Connection::deflate_active() const { return impl_->deflate; }
+
+const std::string& Connection::subprotocol() const { return impl_->subprotocol; }
 
 std::uint16_t Connection::close_code() const { return impl_->close_code; }
 
@@ -1998,7 +2002,31 @@ Task<Result<std::shared_ptr<Connection>>> RunAccept(std::shared_ptr<AcceptOp> op
     }
   }
 
+  std::string chosen_subprotocol;
+  if (problem == nullptr && !op->options.subprotocols.empty()) {
+    const std::string* offered = request.headers.Get("Sec-WebSocket-Protocol");
+    if (offered != nullptr) {
+      const std::string_view all(*offered);
+      std::size_t pos = 0;
+      while (pos < all.size() && chosen_subprotocol.empty()) {
+        const std::size_t comma = all.find(',', pos);
+        const std::string_view token = http::Trim(
+            all.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos));
+        for (const auto& candidate : op->options.subprotocols) {
+          if (token == candidate) {
+            chosen_subprotocol = candidate;
+            break;
+          }
+        }
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1;
+      }
+    }
+    if (chosen_subprotocol.empty()) problem = "subprotocol not offered";
+  }
+
   if (problem != nullptr) {
+    if (op->options.on_reject) op->options.on_reject(problem);
     const bool forbidden = forbidden_origin;
     http::Response rejection;
     rejection.status = forbidden ? 403 : 400;
@@ -2016,8 +2044,12 @@ Task<Result<std::shared_ptr<Connection>>> RunAccept(std::shared_ptr<AcceptOp> op
   switching.headers.Set("Upgrade", "websocket");
   switching.headers.Set("Connection", "Upgrade");
   switching.headers.Set("Sec-WebSocket-Accept", AcceptKey(http::Trim(*key)));
+  if (!chosen_subprotocol.empty()) {
+    switching.headers.Set("Sec-WebSocket-Protocol", chosen_subprotocol);
+  }
 
   detail::WsNegotiated negotiated;
+  negotiated.subprotocol = chosen_subprotocol;
   if (op->options.deflate.enabled && DeflateAvailable()) {
     const std::string* extension = request.headers.Get("Sec-WebSocket-Extensions");
     bool peer_server_no_takeover = false;
@@ -2105,6 +2137,16 @@ Task<Result<std::shared_ptr<Connection>>> RunDial(std::shared_ptr<DialOp> op) {
   }
 
   detail::WsNegotiated negotiated;
+  if (const std::string* selected = response.headers.Get("Sec-WebSocket-Protocol")) {
+    if (!handshake.subprotocol.empty()) {
+      // The server must echo exactly the one subprotocol we offered; anything
+      // else (missing, different) is a handshake failure, not a downgrade.
+      if (http::Trim(*selected) != handshake.subprotocol) co_return Error(UV_EPROTO);
+      negotiated.subprotocol = handshake.subprotocol;
+    }
+  } else if (!handshake.subprotocol.empty() && handshake.require_subprotocol) {
+    co_return Error(UV_EPROTO);
+  }
   if (const std::string* extension = response.headers.Get("Sec-WebSocket-Extensions")) {
     bool peer_server_no_takeover = false;
     bool peer_client_no_takeover = false;

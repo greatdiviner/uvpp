@@ -5727,3 +5727,35 @@ v5.53.0 把针孔候选补齐了，但"该拿哪个 IPv6 去开针孔"仍然留�
 - **Redis `Command::Arg` 只存视图**。拼出来的键与成员必须先落到局部 `std::string` 再构造
   命令，否则临时析构后命令里是悬垂视图——这是本批唯一一个真 bug，被假执行器的
   `Project` 键名断言直接抓出来。
+
+### S6b 落地：浏览器端 WSS 接入（v5.69.0）
+
+原生客户端信令建连仍是 QUIC / TLS-TCP 竞争（`SignalingTransportDialer` 与 `SignalingEndpoint`
+一字未改）；WSS 是浏览器端的接入方式，所以实现放在**服务端**：`signaling::WssGateway`
+自带一个 `http::Server`（与信令 `Server` 同一个 `Loop`，不新增线程），在 `/ws` 上 `OnWebSocket`。
+Upgrade 成功（子协议 `uvpp-signal` 已在 101 之前校验、Origin 按白名单校验）后，用既有的
+`transport::WsStreamAdapter` 把 `ws::Connection` 包成 `Stream`，交给新加的
+`signaling::Server::ServeStream()`。这样一条信令帧 = 一条 binary WebSocket 消息，
+`EncodeFrame`/`FrameReader`/`Envelope`/`allocate_client_id`/`hello`/ACK/去重/离线队列全部复用，
+只换了字节传输。
+
+落地时确定的三个取舍：
+
+1. **子协议协商由 `ws` 层做，不在 handler 里补**。`http::Server` 在调用 `UpgradeHandler` 之前
+   就已经写了 101，handler 再检查就只能关连接，不满足「协商失败按握手失败处理」。于是
+   `ws::Options` 增 `subprotocols`（服务端按客户端提议顺序选第一个精确命中的并原样回执，无命中
+   回 400 `UV_EPROTO`）与 `on_reject`（4xx 之前回调，gateway 拿它按原因计数）；
+   `ws::HandshakeOptions` 增 `require_subprotocol`（默认 false 以保持既有 `ws_client`「服务端没实现
+   子协议协商仍可 dial」的语义，浏览器形状的调用方传 true），101 回了别的协议值恒为 `UV_EPROTO`。
+2. **`ServeStream()` 不做 TLS**。WSS 的 TLS 已由 `http::Server` 终结，`ServeStream` 走
+   `Handle(stream, wrap_tls=false)`，不套 `ServerOptions::tls`；外部流记进 `ServerImpl::attached`
+   弱引用表，`Shutdown()` 等完 `StreamServer` 后把还开着的强关，`Close()` 一并清掉。
+3. **分层表如实登记**。`signaling_wss.cc` 直接使用 `http::Server` / `ws::Connection`，
+   所以 `scripts/ci/check_layers.py` 的 `DEPENDENCIES['signaling']` 增加 `web`、`MODULES['signaling']`
+   增加 `signaling_wss`；CMake 在 `UVPP_HTTP AND UVPP_TRANSPORT_ADAPTERS` 时编译
+   `UVPP_SIGNALING_WSS_SOURCES`，否则 `signaling_wss.h` 整体 `#if` 不声明。
+
+测试在 `tests/unit/signaling/test_signaling_wss.cc`（5 项）：用 `Tcp` + `ws::Dial` + 手动帧模拟
+浏览器（`require_subprotocol=true`），走完 allocate → hello → 业务回显 → 重复 request_id 得
+`kDuplicate` → close，并核对 gateway counters；另有子协议不符、Origin 白名单、TLS(WSS) 全流程与
+`Create` 参数校验。

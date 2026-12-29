@@ -16,3 +16,4 @@
 #include <uvpp/signaling/signaling_query.h>
 #include <uvpp/signaling/signaling_router.h>
 #include <uvpp/signaling/signaling_transport.h>
+#include <uvpp/signaling/signaling_wss.h>
