@@ -73,7 +73,7 @@ HTTP 那半现在能判定了：`pairbench.sh` 原先只认 WS 客户端，所�
   压缩那四行请按 **1.8–2.4x** 的区间读，而不是当成一个固定数字。
 - 这份优势里有一部分来自压缩库，应该讲清楚：同一条 WS+deflate 格，服务端每消息
   **zlib-ng 是 8.97 µs，发行版 zlib 1.2.11 是 14.7 µs**，而 uWebSockets 链的是后者。uvpp
-  不带 `UVPP_ZLIB_PREFIX` 构建就会回到那个慢数字，所以这不是纯算法对比。
+  默认链 `third_party/zlib-ng` git submodule（`UVPP_ZLIB_PROVIDER=system` 才切回系统 zlib，会回到那个慢数字），所以这不是纯算法对比。
 
 两个 worker 在这台 2 vCPU 机器上的表现（`examples/web/pooled_ws_server.cc`，`LoopPool` + `SO_REUSEPORT`，WS 回声 4 KiB，32 连接 × 32 深 pipeline）：1 个 worker 446k QPS，2 个 worker 509k QPS（+14%），每消息 CPU 持平在 1.80 对 1.98 µs，两个 worker 的 CPU 分配为 53/47。uWebSockets 对应从 419k 升到 469k。斜率小是因为客户端共用这同一对核：每消息 1.98（服务端）+ 1.13（客户端）µs，两个核的上限就在 645k QPS 附近，509k 是它的 79%。要真正判定扩展性仍需 4 核以上的机器（`docs/BENCH-E2E.md`）。两个池化示例现在都在 `SIGTERM` 上优雅排空——停 accept、发 close `1001` 或半关、等满 `--grace-ms`、再停该 worker——`scripts/scale-matrix.sh` 则对同一端口跑 1×1 / 1×N / N×1 / N×N 四种形态（`docs/SCALING.md`）。
 

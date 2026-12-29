@@ -2368,8 +2368,9 @@ auto store = uvpp::store::OpenStore(opts);     // Result<shared_ptr<MetadataStor
 if (!store) { /* UV_ENOTSUP / UV_EINVAL ... */ }
 ```
 
-- `-DUVPP_PLUGIN_STORE_SQLITE=ON`：启用 SQLite 持久化插件（`find_package(SQLite3)`，默认持久化后端）
-- `-DUVPP_PLUGIN_STORE_SQLCIPHER=ON -DUVPP_SQLCIPHER_ROOT=<prefix>`：启用 SQLCipher 加密插件（与 SQLite 互斥；密钥由调用方通过 `StoreOptions::encryption_key` 运行时传入，不落盘/不打印）
+- `-DUVPP_PLUGIN_STORE_SQLITE=ON`：启用 SQLite 持久化插件（编译内置 `third_party/sqlite3` 3.55.0 amalgamation，默认持久化后端）
+- `-DUVPP_PLUGIN_STORE_SQLCIPHER=ON`：启用 SQLCipher 加密插件（编译内置 `third_party/sqlcipher` 4.22.0 amalgamation + OpenSSL Crypto；与 SQLite 互斥；密钥由调用方通过 `StoreOptions::encryption_key` 运行时传入，不落盘/不打印）
+- `-DUVPP_PCDN_NODE_CACHE=ON`：PCDN 块缓存，需开启 `UVPP_PLUGIN_STORE_SQLITE` 或 `UVPP_PLUGIN_STORE_SQLCIPHER` 之一；`block_meta` 走同一个 `uvpp::sql` 封装
 - `-DUVPP_STORE=OFF` 或各插件 `OFF`：裁剪对应实现，请求未编译后端返回 `UV_ENOTSUP`
 
 接口为同步/线程安全，长事务请放工作线程；详见 `docs/PLAN-METADATA-STORE.md`。

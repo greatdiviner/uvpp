@@ -1,3 +1,29 @@
+## 5.76.0 — 2026-12-29
+
+### build：zlib-ng 进 submodule；SQLite/SQLCipher 改为内置 amalgamation + 统一无异常 C++ 封装
+
+- **zlib-ng 统一为唯一压缩库**：新增 git submodule `third_party/zlib-ng`（固定 2.3.3），
+  `UVPP_FILTER_ZLIB=ON` 时默认在树内以 zlib 兼容模式（`ZLIB_COMPAT=ON`）构建；
+  新增 `UVPP_ZLIB_PROVIDER=auto|vendored|system`，`system` 才回退系统 zlib，
+  `UVPP_ZLIB_PREFIX` 仍可显式覆盖。README 中英文对应段落同步。
+- **SQLite / SQLCipher**：上游都没有可 `add_subdirectory` 的 CMake 构建、也不在仓库里
+  提交 amalgamation，因此按“submodule 不行就用 amalgamation”落为随仓库 vendored 的官方
+  amalgamation：`third_party/sqlite3`（3.55.0，公有领域）与 `third_party/sqlcipher`
+  （v4.22.0，BSD-style，OpenSSL 加密），各带 README 记录来源/生成命令/SHA-256。
+  CMake 不再 `find_package(SQLite3)`、不再需要 `UVPP_SQLCIPHER_ROOT`：
+  `UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER` 仍严格二选一（同时开启在
+  configure 阶段报错），SQLCipher 分支定义 `SQLITE_HAS_CODEC=1`、`SQLITE_EXTRA_INIT/SHUTDOWN`（4.22 要求）并
+  链接 `OpenSSL::Crypto`。
+  `UVPP_PCDN_NODE_CACHE=ON` 现在接受二者之一。
+- **统一 C++ SQL 接口**：新增内部封装 `uvpp::sql::Connection` / `uvpp::sql::Statement`
+  （`src/core/detail/sql_backend.h`、`src/core/sql_backend.cc`）：RAII、move-only、
+  `-fno-exceptions` 下可编译，提供 `Open/Close/Exec/BusyTimeout/Changes/WalCheckpoint`
+  与 `Prepare/Bind*/Step/Column*/Reset/ClearBindings`，并用 `sql::MapError` / `sql::IsFatal`
+  把 sqlite 返回码映射为 uv 错误码（SQLCipher 构建才把 `SQLITE_NOTADB` 当口令错误
+  `UV_EACCES`）。`src/core/store_sqlite.cc` 与 `src/pcdn/block.cc` 已全部改走该封装，
+  不再直接调用 `sqlite3_*`。
+- `THIRD_PARTY_NOTICES.md` 增补 zlib-ng、SQLite、SQLCipher 条目。
+
 ## 5.75.0 — 2026-12-29
 
 ### 新增

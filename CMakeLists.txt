@@ -282,13 +282,11 @@ option(UVPP_STORE
 option(UVPP_PLUGIN_STORE_MEMORY
   "Build the in-memory metadata store plugin (no dependency, default)" ON)
 option(UVPP_PLUGIN_STORE_SQLITE
-  "Build the SQLite metadata store plugin (needs SQLite3, persistent default)" OFF)
+  "Build the SQLite metadata store plugin (vendored SQLite 3.55.0 amalgamation, persistent default)" OFF)
 option(UVPP_PLUGIN_STORE_SQLCIPHER
-  "Build the SQLCipher metadata store plugin (needs SQLCipher; mutually exclusive with SQLite)" OFF)
+  "Build the SQLCipher metadata store plugin (vendored SQLCipher 4.22.0 amalgamation; mutually exclusive with SQLite)" OFF)
 option(UVPP_PCDN_NODE_CACHE
-  "Build the PCDN node block cache (content-addressed blocks + SQLite block_meta; requires UVPP_PLUGIN_STORE_SQLITE)" OFF)
-set(UVPP_SQLCIPHER_ROOT "" CACHE PATH
-    "SQLCipher install prefix when UVPP_PLUGIN_STORE_SQLCIPHER=ON")
+  "Build the PCDN node block cache (content-addressed blocks + block_meta table; requires UVPP_PLUGIN_STORE_SQLITE or UVPP_PLUGIN_STORE_SQLCIPHER)" OFF)
 option(UVPP_TRANSPORT_MANAGER
   "Build the unified transport Node and ConnectionManager (uvpp::transport)" ON)
 option(UVPP_METRICS
@@ -508,17 +506,18 @@ add_library(uvpp ${UVPP_LIBRARY_TYPE}
   ${UVPP_OBSERVABILITY_SOURCES})
 add_library(uvpp::uvpp ALIAS uvpp)
 
-# PCDN node block cache: opt-in, requires SQLite3 (no silent in-memory downgrade).
+# PCDN node block cache: opt-in, needs one of the two SQL engines (block_meta
+# lives in the selected SQLite/SQLCipher amalgamation, no silent in-memory
+# downgrade).
 if(UVPP_PCDN_NODE_CACHE)
-  if(NOT UVPP_PLUGIN_STORE_SQLITE)
+  if(NOT UVPP_PLUGIN_STORE_SQLITE AND NOT UVPP_PLUGIN_STORE_SQLCIPHER)
     message(FATAL_ERROR
-      "uvpp: UVPP_PCDN_NODE_CACHE=ON requires UVPP_PLUGIN_STORE_SQLITE=ON (block_meta lives in SQLite).")
+      "uvpp: UVPP_PCDN_NODE_CACHE=ON requires UVPP_PLUGIN_STORE_SQLITE=ON or "
+      "UVPP_PLUGIN_STORE_SQLCIPHER=ON (block_meta lives in the SQL engine).")
   endif()
-  find_package(SQLite3 REQUIRED)
   target_sources(uvpp PRIVATE src/pcdn/block.cc src/pcdn/cache_source.cc)
-  target_link_libraries(uvpp PRIVATE SQLite::SQLite3)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_PCDN_NODE_CACHE=1 UVPP_HAS_PCDN_SQLITE=1)
-  message(STATUS "uvpp: PCDN node block cache enabled (SQLite ${SQLite3_VERSION})")
+  message(STATUS "uvpp: PCDN node block cache enabled")
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_PCDN_NODE_CACHE=0 UVPP_HAS_PCDN_SQLITE=0)
 endif()
@@ -564,31 +563,47 @@ if(UVPP_STORE)
     target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE_MEMORY=0)
   endif()
   if(UVPP_PLUGIN_STORE_SQLITE)
-    find_package(SQLite3 REQUIRED)
-    target_sources(uvpp PRIVATE ${UVPP_CORE_STORE_SQLITE_SOURCES})
-    target_link_libraries(uvpp PRIVATE SQLite::SQLite3)
+    # Vendored SQLite amalgamation (third_party/sqlite3, public domain).  Built
+    # straight into uvpp like the KCP file, so it needs no export target.
+    set(_uvpp_sql_amalgamation "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite3/sqlite3.c")
+    if(NOT EXISTS "${_uvpp_sql_amalgamation}")
+      message(FATAL_ERROR "uvpp: ${_uvpp_sql_amalgamation} is missing")
+    endif()
+    target_sources(uvpp PRIVATE ${_uvpp_sql_amalgamation} ${UVPP_CORE_STORE_SQLITE_SOURCES})
+    target_include_directories(uvpp SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite3")
     target_compile_definitions(uvpp PRIVATE UVPP_STORE_BACKEND_SQLCIPHER=0)
     target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE_SQLITE=1 UVPP_HAS_STORE_SQLCIPHER=0)
-    set(UVPP_CONFIG_FIND_STORE "find_dependency(SQLite3)")
-    message(STATUS "uvpp: metadata store SQLite plugin enabled (${SQLite3_VERSION})")
-  elseif(UVPP_PLUGIN_STORE_SQLCIPHER)
-    find_path(UVPP_SQLCIPHER_INCLUDE_DIR sqlite3.h
-      HINTS ${UVPP_SQLCIPHER_ROOT} ${UVPP_SQLCIPHER_ROOT}/include ENV SQLCIPHER_ROOT
-      PATH_SUFFIXES sqlcipher include include/sqlcipher)
-    find_library(UVPP_SQLCIPHER_LIBRARY NAMES sqlcipher libsqlcipher
-      HINTS ${UVPP_SQLCIPHER_ROOT} ${UVPP_SQLCIPHER_ROOT}/lib ${UVPP_SQLCIPHER_ROOT}/lib64
-            ENV SQLCIPHER_ROOT)
-    if(NOT UVPP_SQLCIPHER_INCLUDE_DIR OR NOT UVPP_SQLCIPHER_LIBRARY)
-      message(FATAL_ERROR
-        "UVPP_PLUGIN_STORE_SQLCIPHER=ON needs sqlite3.h and libsqlcipher; "
-        "install SQLCipher or set -DUVPP_SQLCIPHER_ROOT=<prefix>.")
+    if(MSVC)
+      set_source_files_properties("${_uvpp_sql_amalgamation}" PROPERTIES COMPILE_OPTIONS "/W0")
+    else()
+      set_source_files_properties("${_uvpp_sql_amalgamation}" PROPERTIES COMPILE_OPTIONS "-w")
     endif()
-    target_sources(uvpp PRIVATE ${UVPP_CORE_STORE_SQLITE_SOURCES})
-    target_include_directories(uvpp PRIVATE ${UVPP_SQLCIPHER_INCLUDE_DIR})
-    target_link_libraries(uvpp PRIVATE ${UVPP_SQLCIPHER_LIBRARY})
-    target_compile_definitions(uvpp PRIVATE UVPP_STORE_BACKEND_SQLCIPHER=1)
+    set(UVPP_CONFIG_FIND_STORE "")
+    message(STATUS "uvpp: metadata store SQLite plugin enabled (vendored SQLite 3.55.0)")
+  elseif(UVPP_PLUGIN_STORE_SQLCIPHER)
+    # Vendored SQLCipher amalgamation (third_party/sqlcipher, BSD-style; see
+    # LICENSE.txt).  Same C API as SQLite, but the pages are encrypted with
+    # OpenSSL's libcrypto, so this branch needs OpenSSL::Crypto.
+    set(_uvpp_sql_amalgamation "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlcipher/sqlite3.c")
+    if(NOT EXISTS "${_uvpp_sql_amalgamation}")
+      message(FATAL_ERROR "uvpp: ${_uvpp_sql_amalgamation} is missing")
+    endif()
+    find_package(OpenSSL 3.0 COMPONENTS Crypto REQUIRED)
+    target_sources(uvpp PRIVATE ${_uvpp_sql_amalgamation} ${UVPP_CORE_STORE_SQLITE_SOURCES})
+    target_include_directories(uvpp SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlcipher")
+    target_link_libraries(uvpp PRIVATE OpenSSL::Crypto)
+    target_compile_definitions(uvpp PRIVATE UVPP_STORE_BACKEND_SQLCIPHER=1 SQLITE_HAS_CODEC=1
+                                             SQLITE_TEMP_STORE=2
+                                             SQLITE_EXTRA_INIT=sqlcipher_extra_init
+                                             SQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown)
     target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE_SQLITE=0 UVPP_HAS_STORE_SQLCIPHER=1)
-    message(STATUS "uvpp: metadata store SQLCipher plugin enabled (${UVPP_SQLCIPHER_LIBRARY})")
+    if(MSVC)
+      set_source_files_properties("${_uvpp_sql_amalgamation}" PROPERTIES COMPILE_OPTIONS "/W0")
+    else()
+      set_source_files_properties("${_uvpp_sql_amalgamation}" PROPERTIES COMPILE_OPTIONS "-w")
+    endif()
+    set(UVPP_CONFIG_FIND_STORE "")
+    message(STATUS "uvpp: metadata store SQLCipher plugin enabled (vendored SQLCipher 4.22.0, OpenSSL)")
   else()
     target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE_SQLITE=0 UVPP_HAS_STORE_SQLCIPHER=0)
   endif()
@@ -900,12 +915,50 @@ function(uvpp_find_openssl)
   set(OpenSSL_FOUND FALSE PARENT_SCOPE)
 endfunction()
 
+set(UVPP_ZLIB_PROVIDER "auto" CACHE STRING
+  "Where zlib comes from: auto | vendored | system (auto = third_party/zlib-ng submodule, else system)")
+set_property(CACHE UVPP_ZLIB_PROVIDER PROPERTY STRINGS auto vendored system)
 set(UVPP_ZLIB_PREFIX "" CACHE PATH
-  "Use the zlib installed at this prefix instead of the system one. Point it at a \
-faster drop-in (zlib-ng, Cloudflare zlib) to speed up permessage-deflate: the \
-message codecs are the only zlib users, so nothing else has to agree.")
+  "Explicit zlib install prefix (overrides auto/system discovery; rarely needed now \
+that zlib-ng is the default in-tree dependency).")
 
 function(uvpp_find_zlib)
+  # zlib-ng is the canonical compressor: a zlib-ABI-compatible drop-in with
+  # SIMD-optimised deflate/inflate and a native CMake build.  It lives in
+  # third_party/zlib-ng as a git submodule and is compiled in tree by default,
+  # the same way libuv and the QUIC libraries are.
+  if(NOT UVPP_ZLIB_PROVIDER STREQUAL "system" AND NOT UVPP_ZLIB_PREFIX AND
+     EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib-ng/CMakeLists.txt")
+    set(_uvpp_saved_build_shared_libs "${BUILD_SHARED_LIBS}")
+    if(UVPP_DEPS_SHARED)
+      set(BUILD_SHARED_LIBS ON)
+    else()
+      set(BUILD_SHARED_LIBS OFF)
+    endif()
+    set(_uvpp_saved_build_testing "${BUILD_TESTING}")
+    set(BUILD_TESTING OFF)
+    set(ZLIB_COMPAT ON CACHE BOOL "" FORCE)
+    set(ZLIB_ALIASES ON CACHE BOOL "" FORCE)
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib-ng"
+                     "${CMAKE_BINARY_DIR}/third_party/zlib-ng" EXCLUDE_FROM_ALL)
+    set(BUILD_TESTING "${_uvpp_saved_build_testing}")
+    set(BUILD_SHARED_LIBS "${_uvpp_saved_build_shared_libs}")
+    if(TARGET zlib-ng)
+      set_target_properties(zlib-ng PROPERTIES POSITION_INDEPENDENT_CODE ON)
+      if(NOT TARGET ZLIB::ZLIB)
+        add_library(ZLIB::ZLIB ALIAS zlib-ng)
+      endif()
+    endif()
+    message(STATUS "uvpp: zlib from third_party/zlib-ng (in-tree, zlib-compatible)")
+    set(ZLIB_FOUND TRUE PARENT_SCOPE)
+    set(ZLIB_VERSION_STRING "zlib-ng 2.3.3 (in-tree)" PARENT_SCOPE)
+    return()
+  endif()
+  if(UVPP_ZLIB_PROVIDER STREQUAL "vendored")
+    message(FATAL_ERROR
+      "UVPP_ZLIB_PROVIDER=vendored needs third_party/zlib-ng/CMakeLists.txt "
+      "(run git submodule update --init third_party/zlib-ng)")
+  endif()
   # An explicit prefix wins over any discovery: a drop-in zlib is a build choice,
   # not something to be guessed from the environment. `find_package` cannot be
   # asked to prefer it, because CMake's bundled FindZLIB module takes precedence
@@ -1323,7 +1376,8 @@ if(UVPP_FILTER_ZLIB)
     message(FATAL_ERROR "UVPP_FILTER_ZLIB=ON needs zlib (static or shared libraries not found)")
   endif()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_ZLIB=1)
-  target_link_libraries(uvpp PRIVATE ZLIB::ZLIB)
+  target_link_libraries(uvpp PRIVATE
+    "$<BUILD_INTERFACE:ZLIB::ZLIB>" "$<INSTALL_INTERFACE:ZLIB::ZLIB>")
   # A *static* uvpp exports this dependency in its interface, so the installed
   # package config has to look it up for the consumer - otherwise configuring a
   # consumer fails on a missing ZLIB::ZLIB target. A shared uvpp keeps it private,

@@ -4,7 +4,7 @@
 
 #include <uvpp/pcdn/block.h>
 
-#include <sqlite3.h>
+#include "../core/detail/sql_backend.h"
 
 #include <algorithm>
 #include <chrono>
@@ -230,16 +230,20 @@ struct PendingRow {
   std::uint64_t downloaded_bytes = 0;
 };
 
+// Block metadata table.  Runs on the shared sql::Connection/Statement wrapper
+// (third_party/sqlite3 or third_party/sqlcipher, whichever the build selected),
+// so the cache code is identical for both engines.
 class MetaDb {
  public:
   MetaDb() = default;
-  ~MetaDb() { Close(); }
+  ~MetaDb() = default;
   MetaDb(const MetaDb&) = delete;
   MetaDb& operator=(const MetaDb&) = delete;
 
   bool Open(const std::string& path, std::uint32_t busy_timeout_ms) {
     Close();
-    if (sqlite3_open(path.c_str(), &db_) != SQLITE_OK) {
+    const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX;
+    if (db_.Open(path, flags) != SQLITE_OK) {
       Close();
       return false;
     }
@@ -262,70 +266,46 @@ class MetaDb {
     return true;
   }
 
-  void Close() {
-    if (db_ != nullptr) {
-      sqlite3_close(db_);
-      db_ = nullptr;
-    }
-  }
+  void Close() { db_.Close(); }
 
-  bool ok() const noexcept { return db_ != nullptr; }
+  bool ok() const noexcept { return db_.open(); }
 
-  bool Exec(const char* sql) {
-    if (db_ == nullptr) return false;
-    char* err = nullptr;
-    const int rc = sqlite3_exec(db_, sql, nullptr, nullptr, &err);
-    if (err != nullptr) sqlite3_free(err);
-    return rc == SQLITE_OK;
-  }
+  bool Exec(const char* sql) { return db_.open() && db_.Exec(sql) == SQLITE_OK; }
 
   bool LoadAll(std::map<std::string, Row, std::less<>>& out) {
     out.clear();
-    if (db_ == nullptr) return false;
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, "SELECT bid, block_sha256, last_used_ms, uploaded_bytes, "
-                               "downloaded_bytes FROM block_meta;", -1, &stmt, nullptr) != SQLITE_OK) {
+    if (!db_.open()) return false;
+    sql::Statement stmt;
+    if (stmt.Prepare(db_, "SELECT bid, block_sha256, last_used_ms, uploaded_bytes, "
+                          "downloaded_bytes FROM block_meta;") != SQLITE_OK) {
       return false;
     }
     bool ok = true;
     while (true) {
-      const int rc = sqlite3_step(stmt);
+      const int rc = stmt.Step();
       if (rc == SQLITE_DONE) break;
       if (rc != SQLITE_ROW) { ok = false; break; }
       Row row;
-      const unsigned char* bid = sqlite3_column_text(stmt, 0);
-      const unsigned char* sha = sqlite3_column_text(stmt, 1);
-      row.bid = bid != nullptr ? reinterpret_cast<const char*>(bid) : "";
-      row.block_sha256 = sha != nullptr ? reinterpret_cast<const char*>(sha) : "";
-      row.last_used_ms = static_cast<std::uint64_t>(sqlite3_column_int64(stmt, 2));
-      row.uploaded_bytes = static_cast<std::uint64_t>(sqlite3_column_int64(stmt, 3));
-      row.downloaded_bytes = static_cast<std::uint64_t>(sqlite3_column_int64(stmt, 4));
+      row.bid = stmt.ColumnText(0);
+      row.block_sha256 = stmt.ColumnText(1);
+      row.last_used_ms = static_cast<std::uint64_t>(stmt.ColumnInt64(2));
+      row.uploaded_bytes = static_cast<std::uint64_t>(stmt.ColumnInt64(3));
+      row.downloaded_bytes = static_cast<std::uint64_t>(stmt.ColumnInt64(4));
       out[row.bid] = std::move(row);
     }
-    sqlite3_finalize(stmt);
     return ok;
   }
 
   bool InsertRow(const Row& row) {
-    if (db_ == nullptr) return false;
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, "INSERT INTO block_meta (bid, block_sha256, last_used_ms, "
-                              "uploaded_bytes, downloaded_bytes) VALUES (?, ?, ?, ?, ?);",
-                           -1, &stmt, nullptr) != SQLITE_OK) {
+    if (!db_.open()) return false;
+    sql::Statement stmt;
+    if (stmt.Prepare(db_, "INSERT INTO block_meta (bid, block_sha256, last_used_ms, "
+                          "uploaded_bytes, downloaded_bytes) VALUES (?, ?, ?, ?, ?);") !=
+        SQLITE_OK) {
       return false;
     }
-    sqlite3_bind_text(stmt, 1, row.bid.c_str(), -1, SQLITE_TRANSIENT);
-    if (row.block_sha256.empty()) {
-      sqlite3_bind_null(stmt, 2);
-    } else {
-      sqlite3_bind_text(stmt, 2, row.block_sha256.c_str(), -1, SQLITE_TRANSIENT);
-    }
-    sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(row.last_used_ms));
-    sqlite3_bind_int64(stmt, 4, static_cast<sqlite3_int64>(row.uploaded_bytes));
-    sqlite3_bind_int64(stmt, 5, static_cast<sqlite3_int64>(row.downloaded_bytes));
-    const int rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-    return rc == SQLITE_DONE;
+    return BindRow(stmt, row.bid, row.block_sha256, row.last_used_ms, row.uploaded_bytes,
+                   row.downloaded_bytes) == SQLITE_OK && stmt.Step() == SQLITE_DONE;
   }
 
   bool BeginTxn() { return Exec("BEGIN IMMEDIATE;"); }
@@ -333,22 +313,18 @@ class MetaDb {
   void RollbackTxn() { (void)Exec("ROLLBACK;"); }
 
   bool DeleteRow(std::string_view bid) {
-    if (db_ == nullptr) return false;
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, "DELETE FROM block_meta WHERE bid = ?;", -1, &stmt, nullptr) !=
-        SQLITE_OK) {
+    if (!db_.open()) return false;
+    sql::Statement stmt;
+    if (stmt.Prepare(db_, "DELETE FROM block_meta WHERE bid = ?;") != SQLITE_OK) {
       return false;
     }
-    sqlite3_bind_text(stmt, 1, bid.data(), static_cast<int>(bid.size()), SQLITE_TRANSIENT);
-    const int rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-    return rc == SQLITE_DONE;
+    return stmt.BindText(1, bid) == SQLITE_OK && stmt.Step() == SQLITE_DONE;
   }
 
   bool UpsertBatch(const std::map<std::string, PendingRow, std::less<>>& batch) {
-    if (db_ == nullptr) return false;
+    if (!db_.open()) return false;
     if (!Exec("BEGIN IMMEDIATE;")) return false;
-    sqlite3_stmt* stmt = nullptr;
+    sql::Statement stmt;
     const char* sql =
         "INSERT INTO block_meta (bid, block_sha256, last_used_ms, uploaded_bytes, downloaded_bytes) "
         "VALUES (?, ?, ?, ?, ?) "
@@ -357,26 +333,21 @@ class MetaDb {
         "last_used_ms = MAX(block_meta.last_used_ms, excluded.last_used_ms),"
         "uploaded_bytes = block_meta.uploaded_bytes + excluded.uploaded_bytes,"
         "downloaded_bytes = block_meta.downloaded_bytes + excluded.downloaded_bytes;";
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    if (stmt.Prepare(db_, sql) != SQLITE_OK) {
       Exec("ROLLBACK;");
       return false;
     }
     bool ok = true;
     for (const auto& [bid, row] : batch) {
-      sqlite3_reset(stmt);
-      sqlite3_clear_bindings(stmt);
-      sqlite3_bind_text(stmt, 1, bid.c_str(), -1, SQLITE_TRANSIENT);
-      if (row.block_sha256.empty()) {
-        sqlite3_bind_null(stmt, 2);
-      } else {
-        sqlite3_bind_text(stmt, 2, row.block_sha256.c_str(), -1, SQLITE_TRANSIENT);
+      (void)stmt.Reset();
+      (void)stmt.ClearBindings();
+      if (BindRow(stmt, bid, row.block_sha256, row.last_used_ms, row.uploaded_bytes,
+                 row.downloaded_bytes) != SQLITE_OK ||
+          stmt.Step() != SQLITE_DONE) {
+        ok = false;
+        break;
       }
-      sqlite3_bind_int64(stmt, 3, static_cast<sqlite3_int64>(row.last_used_ms));
-      sqlite3_bind_int64(stmt, 4, static_cast<sqlite3_int64>(row.uploaded_bytes));
-      sqlite3_bind_int64(stmt, 5, static_cast<sqlite3_int64>(row.downloaded_bytes));
-      if (sqlite3_step(stmt) != SQLITE_DONE) { ok = false; break; }
     }
-    sqlite3_finalize(stmt);
     if (!ok) {
       Exec("ROLLBACK;");
       return false;
@@ -385,7 +356,21 @@ class MetaDb {
   }
 
  private:
-  sqlite3* db_ = nullptr;
+  static int BindRow(sql::Statement& stmt, std::string_view bid, std::string_view sha,
+                     std::uint64_t last_used_ms, std::uint64_t uploaded_bytes,
+                     std::uint64_t downloaded_bytes) {
+    int rc = stmt.BindText(1, bid);
+    if (rc != SQLITE_OK) return rc;
+    rc = sha.empty() ? stmt.BindNull(2) : stmt.BindText(2, sha);
+    if (rc != SQLITE_OK) return rc;
+    rc = stmt.BindInt64(3, static_cast<std::int64_t>(last_used_ms));
+    if (rc != SQLITE_OK) return rc;
+    rc = stmt.BindInt64(4, static_cast<std::int64_t>(uploaded_bytes));
+    if (rc != SQLITE_OK) return rc;
+    return stmt.BindInt64(5, static_cast<std::int64_t>(downloaded_bytes));
+  }
+
+  sql::Connection db_;
 };
 
 }  // namespace

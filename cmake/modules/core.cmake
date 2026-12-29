@@ -36,4 +36,5 @@ set(UVPP_CORE_STORE_MEMORY_SOURCES
 )
 set(UVPP_CORE_STORE_SQLITE_SOURCES
   src/core/store_sqlite.cc
+  src/core/sql_backend.cc
 )

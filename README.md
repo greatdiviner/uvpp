@@ -80,8 +80,9 @@ recording rather than hiding:
 - Part of that advantage is the compression library, and it is worth stating:
   the same WS+deflate cell costs **8.97 us per message against zlib-ng and
   14.7 us against the distribution's zlib 1.2.11**, while uWebSockets links the
-  latter. Building uvpp without `UVPP_ZLIB_PREFIX` gives back the slower number,
-  so the comparison is not all algorithm.
+  latter. uvpp builds against the `third_party/zlib-ng` git submodule by default
+  (`UVPP_ZLIB_PROVIDER=system` switches to a system zlib, which gives back the
+  slower number), so the comparison is not all algorithm.
 
 Two workers on this 2-vCPU box (`examples/web/pooled_ws_server.cc`, `LoopPool` + `SO_REUSEPORT`, WS echo 4 KiB, 32 connections x 32-deep pipeline): 1 worker 446k QPS, 2 workers 509k QPS (+14%), CPU per message flat at 1.80 vs 1.98 µs, worker CPU split 53/47. uWebSockets' equivalent went 419k -> 469k. The slope is small because the client shares the same two cores: at 1.98 (server) + 1.13 (client) µs per message two cores cap out near 645k QPS, and 509k is 79% of that. A 4-core box is still what a scaling verdict needs (`docs/BENCH-E2E.md`). Both pooled examples now drain on `SIGTERM` - stop accepting, send close `1001` or half-close, wait out `--grace-ms`, then stop the worker - and `scripts/scale-matrix.sh` runs the 1x1 / 1xN / Nx1 / NxN shapes against one port (`docs/SCALING.md`).
 

@@ -16,7 +16,7 @@
 #if (defined(UVPP_HAS_STORE_SQLITE) && UVPP_HAS_STORE_SQLITE) || \
     (defined(UVPP_HAS_STORE_SQLCIPHER) && UVPP_HAS_STORE_SQLCIPHER)
 
-#include <sqlite3.h>
+#include "detail/sql_backend.h"
 
 #if !defined(_WIN32)
 #include <sys/stat.h>
@@ -58,97 +58,16 @@ constexpr const char* kCreateSchemaSql =
     ");"
     "CREATE INDEX IF NOT EXISTS uvpp_kv_expires ON uvpp_kv(ns, expires_at_ms);";
 
-struct StmtGuard {
-  sqlite3_stmt* stmt = nullptr;
-  StmtGuard() = default;
-  StmtGuard(const StmtGuard&) = delete;
-  StmtGuard& operator=(const StmtGuard&) = delete;
-  ~StmtGuard() {
-    if (stmt != nullptr) {
-      sqlite3_finalize(stmt);
-    }
-  }
-};
-
-bool IsEncryptedBackend(Backend backend) noexcept { return backend == Backend::kSqlCipher; }
-
-int MapSqliteError(int rc, Backend backend) noexcept {
-  switch (rc & 0xFF) {
-    case SQLITE_OK:
-      return 0;
-    case SQLITE_BUSY:
-    case SQLITE_LOCKED:
-      return UV_EBUSY;
-    case SQLITE_NOMEM:
-      return UV_ENOMEM;
-    case SQLITE_READONLY:
-      return UV_EPERM;
-    case SQLITE_FULL:
-      return UV_ENOSPC;
-    case SQLITE_CANTOPEN:
-      return UV_ENOENT;
-    case SQLITE_NOTADB:
-      return IsEncryptedBackend(backend) ? UV_EACCES : UV_EPROTO;
-    case SQLITE_CORRUPT:
-      return UV_EPROTO;
-    case SQLITE_AUTH:
-      return UV_EACCES;
-    case SQLITE_CONSTRAINT:
-      return UV_EINVAL;
-    case SQLITE_RANGE:
-    case SQLITE_MISUSE:
-      return UV_EINVAL;
-    case SQLITE_IOERR:
-      return UV_EIO;
-    default:
-      return UV_EIO;
-  }
+int Prepare(sql::Connection& db, std::string_view sql, sql::Statement* out) noexcept {
+  return out->Prepare(db, sql);
 }
 
-bool IsFatalSqliteRc(int rc) noexcept {
-  switch (rc & 0xFF) {
-    case SQLITE_CORRUPT:
-    case SQLITE_NOTADB:
-    case SQLITE_IOERR:
-    case SQLITE_NOMEM:
-      return true;
-    default:
-      return false;
-  }
+int BindText(sql::Statement& stmt, int index, std::string_view text) noexcept {
+  return stmt.BindText(index, text);
 }
 
-int Prepare(sqlite3* db, std::string_view sql, StmtGuard* out) noexcept {
-  if (sql.size() > static_cast<std::size_t>(INT_MAX)) {
-    return UV_EMSGSIZE;
-  }
-  sqlite3_stmt* raw = nullptr;
-  const int rc = sqlite3_prepare_v2(db, sql.data(), static_cast<int>(sql.size()), &raw, nullptr);
-  if (rc != SQLITE_OK) {
-    if (raw != nullptr) {
-      sqlite3_finalize(raw);
-    }
-    return rc;
-  }
-  out->stmt = raw;
-  return SQLITE_OK;
-}
-
-int BindText(sqlite3_stmt* stmt, int index, std::string_view text) noexcept {
-  if (text.size() > static_cast<std::size_t>(INT_MAX)) {
-    return SQLITE_TOOBIG;
-  }
-  return sqlite3_bind_text(stmt, index, text.data(), static_cast<int>(text.size()),
-                           SQLITE_TRANSIENT);
-}
-
-int BindBlob(sqlite3_stmt* stmt, int index, std::span<const std::byte> value) noexcept {
-  if (value.size() > static_cast<std::size_t>(INT_MAX)) {
-    return SQLITE_TOOBIG;
-  }
-  static const char kEmptyBlob = 0;
-  const void* data = value.empty() ? static_cast<const void*>(&kEmptyBlob)
-                                   : static_cast<const void*>(value.data());
-  return sqlite3_bind_blob(stmt, index, data, static_cast<int>(value.size()), SQLITE_TRANSIENT);
+int BindBlob(sql::Statement& stmt, int index, std::span<const std::byte> value) noexcept {
+  return stmt.BindBlob(index, value);
 }
 
 std::string UpperBoundForPrefix(std::string_view prefix) {
@@ -162,32 +81,6 @@ std::string UpperBoundForPrefix(std::string_view prefix) {
     }
   }
   return {};
-}
-
-std::vector<std::byte> ColumnBlob(sqlite3_stmt* stmt, int index) {
-  const int bytes = sqlite3_column_bytes(stmt, index);
-  if (bytes <= 0) {
-    return {};
-  }
-  const void* data = sqlite3_column_blob(stmt, index);
-  if (data == nullptr) {
-    return {};
-  }
-  std::vector<std::byte> out(static_cast<std::size_t>(bytes));
-  std::memcpy(out.data(), data, static_cast<std::size_t>(bytes));
-  return out;
-}
-
-std::string ColumnText(sqlite3_stmt* stmt, int index) {
-  const int bytes = sqlite3_column_bytes(stmt, index);
-  if (bytes <= 0) {
-    return {};
-  }
-  const unsigned char* text = sqlite3_column_text(stmt, index);
-  if (text == nullptr) {
-    return {};
-  }
-  return std::string(reinterpret_cast<const char*>(text), static_cast<std::size_t>(bytes));
 }
 
 class SqliteStore final : public MetadataStore {
@@ -217,20 +110,14 @@ class SqliteStore final : public MetadataStore {
     }
     flags |= SQLITE_OPEN_NOMUTEX;
 
-    sqlite3* db = nullptr;
-    int rc = sqlite3_open_v2(options.path.c_str(), &db, flags, nullptr);
+    sql::Connection conn;
+    int rc = conn.Open(options.path, flags);
     if (rc != SQLITE_OK) {
-      if (db != nullptr) {
-        sqlite3_close(db);
-      }
-      return Error(MapSqliteError(rc, backend));
+      return Error(sql::MapError(rc));
     }
 
     auto fail_open = [&](int code) -> Result<std::shared_ptr<MetadataStore>> {
-      if (db != nullptr) {
-        sqlite3_close(db);
-        db = nullptr;
-      }
+      conn.Close();
       return Error(code);
     };
 
@@ -239,7 +126,7 @@ class SqliteStore final : public MetadataStore {
       const auto count = options.busy_timeout.count();
       busy_ms = count > INT_MAX ? INT_MAX : static_cast<int>(count);
     }
-    sqlite3_busy_timeout(db, busy_ms);
+    (void)conn.BusyTimeout(busy_ms);
 
     if (backend == Backend::kSqlCipher) {
       std::string sql = "PRAGMA key = '";
@@ -252,25 +139,21 @@ class SqliteStore final : public MetadataStore {
         }
       }
       sql += "'";
-      char* errmsg = nullptr;
-      rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &errmsg);
-      if (errmsg != nullptr) {
-        sqlite3_free(errmsg);
-      }
+      rc = conn.Exec(sql);
       std::fill(sql.begin(), sql.end(), '\0');
       sql.clear();
       if (rc != SQLITE_OK) {
-        return fail_open(MapSqliteError(rc, backend));
+        return fail_open(sql::MapError(rc));
       }
     }
 
     // Force the first page read now: this is where SQLCipher authenticates the
     // key and where a corrupt/non-database file is detected.
     {
-      StmtGuard probe;
-      rc = Prepare(db, "SELECT count(*) FROM sqlite_master;", &probe);
+      sql::Statement probe;
+      rc = Prepare(conn, "SELECT count(*) FROM sqlite_master;", &probe);
       if (rc == SQLITE_OK) {
-        rc = sqlite3_step(probe.stmt);
+        rc = probe.Step();
         if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
           // Keep the original error code for mapping.
         } else {
@@ -278,31 +161,24 @@ class SqliteStore final : public MetadataStore {
         }
       }
       if (rc != SQLITE_OK) {
-        return fail_open(MapSqliteError(rc, backend));
+        return fail_open(sql::MapError(rc));
       }
     }
 
-    auto exec_simple = [&](const char* sql) -> int {
-      char* errmsg = nullptr;
-      const int exec_rc = sqlite3_exec(db, sql, nullptr, nullptr, &errmsg);
-      if (errmsg != nullptr) {
-        sqlite3_free(errmsg);
-      }
-      return exec_rc;
-    };
+    auto exec_simple = [&](const char* sql) -> int { return conn.Exec(sql); };
 
     rc = exec_simple("PRAGMA foreign_keys=ON;");
     if (rc != SQLITE_OK) {
-      return fail_open(MapSqliteError(rc, backend));
+      return fail_open(sql::MapError(rc));
     }
     if (!options.read_only) {
       rc = exec_simple("PRAGMA journal_mode=WAL;");
       if (rc != SQLITE_OK) {
-        return fail_open(MapSqliteError(rc, backend));
+        return fail_open(sql::MapError(rc));
       }
       rc = exec_simple("PRAGMA synchronous=NORMAL;");
       if (rc != SQLITE_OK) {
-        return fail_open(MapSqliteError(rc, backend));
+        return fail_open(sql::MapError(rc));
       }
 #if !defined(_WIN32)
       if (options.path != ":memory:") {
@@ -314,63 +190,58 @@ class SqliteStore final : public MetadataStore {
     if (!options.read_only) {
       rc = exec_simple(kCreateSchemaSql);
       if (rc != SQLITE_OK) {
-        return fail_open(MapSqliteError(rc, backend));
+        return fail_open(sql::MapError(rc));
       }
-      StmtGuard select;
-      rc = Prepare(db, "SELECT value FROM uvpp_meta WHERE key='schema_version';", &select);
+      sql::Statement select;
+      rc = Prepare(conn, "SELECT value FROM uvpp_meta WHERE key='schema_version';", &select);
       if (rc != SQLITE_OK) {
-        return fail_open(MapSqliteError(rc, backend));
+        return fail_open(sql::MapError(rc));
       }
-      int step_rc = sqlite3_step(select.stmt);
+      int step_rc = select.Step();
       if (step_rc == SQLITE_ROW) {
-        const std::string value = ColumnText(select.stmt, 0);
+        const std::string value = select.ColumnText(0);
         if (value != "1") {
           return fail_open(UV_EPROTO);
         }
       } else if (step_rc == SQLITE_DONE) {
-        StmtGuard insert;
-        rc = Prepare(db, "INSERT INTO uvpp_meta(key, value) VALUES('schema_version', '1');",
+        sql::Statement insert;
+        rc = Prepare(conn, "INSERT INTO uvpp_meta(key, value) VALUES('schema_version', '1');",
                      &insert);
         if (rc == SQLITE_OK) {
-          rc = sqlite3_step(insert.stmt);
+          rc = insert.Step();
           if (rc == SQLITE_DONE) {
             rc = SQLITE_OK;
           }
         }
         if (rc != SQLITE_OK) {
-          return fail_open(MapSqliteError(rc, backend));
+          return fail_open(sql::MapError(rc));
         }
       } else {
-        return fail_open(MapSqliteError(step_rc, backend));
+        return fail_open(sql::MapError(step_rc));
       }
     } else {
-      StmtGuard verify;
-      rc = Prepare(db, "SELECT value FROM uvpp_meta WHERE key='schema_version';", &verify);
+      sql::Statement verify;
+      rc = Prepare(conn, "SELECT value FROM uvpp_meta WHERE key='schema_version';", &verify);
       if (rc != SQLITE_OK) {
-        return fail_open(rc == SQLITE_ERROR ? UV_ENOENT : MapSqliteError(rc, backend));
+        return fail_open(rc == SQLITE_ERROR ? UV_ENOENT : sql::MapError(rc));
       }
-      const int step_rc = sqlite3_step(verify.stmt);
+      const int step_rc = verify.Step();
       if (step_rc == SQLITE_ROW) {
-        if (ColumnText(verify.stmt, 0) != "1") {
+        if (verify.ColumnText(0) != "1") {
           return fail_open(UV_EPROTO);
         }
       } else if (step_rc == SQLITE_DONE) {
         return fail_open(UV_ENOENT);
       } else {
-        return fail_open(MapSqliteError(step_rc, backend));
+        return fail_open(sql::MapError(step_rc));
       }
     }
 
     return std::shared_ptr<MetadataStore>(new SqliteStore(
-        db, backend, options.read_only, options.max_value_bytes));
+        std::move(conn), backend, options.read_only, options.max_value_bytes));
   }
 
-  ~SqliteStore() override {
-    if (db_ != nullptr) {
-      sqlite3_close(db_);
-      db_ = nullptr;
-    }
-  }
+  ~SqliteStore() override { db_.Close(); }
 
   Backend backend() const noexcept override { return backend_; }
 
@@ -391,7 +262,7 @@ class SqliteStore final : public MetadataStore {
     if (const int rc = PurgeExpiredLocked(ns, now); rc != 0) {
       return Error(rc);
     }
-    StmtGuard select;
+    sql::Statement select;
     int rc = Prepare(db_,
                      "SELECT value, version, expires_at_ms FROM uvpp_kv "
                      "WHERE ns=? AND key=? AND (expires_at_ms=0 OR expires_at_ms>?);",
@@ -399,17 +270,17 @@ class SqliteStore final : public MetadataStore {
     if (rc != SQLITE_OK) {
       return Error(SqlError(rc));
     }
-    rc = BindText(select.stmt, 1, ns);
+    rc = BindText(select, 1, ns);
     if (rc == SQLITE_OK) {
-      rc = BindText(select.stmt, 2, key);
+      rc = BindText(select, 2, key);
     }
     if (rc == SQLITE_OK) {
-      rc = sqlite3_bind_int64(select.stmt, 3, now);
+      rc = select.BindInt64(3, now);
     }
     if (rc != SQLITE_OK) {
       return Error(SqlError(rc));
     }
-    const int step_rc = sqlite3_step(select.stmt);
+    const int step_rc = select.Step();
     if (step_rc == SQLITE_DONE) {
       return Error(UV_ENOENT);
     }
@@ -418,9 +289,9 @@ class SqliteStore final : public MetadataStore {
     }
     Entry entry;
     entry.key.assign(key.data(), key.size());
-    entry.value = ColumnBlob(select.stmt, 0);
-    entry.version = static_cast<std::uint64_t>(sqlite3_column_int64(select.stmt, 1));
-    entry.expires_at_unix_ms = sqlite3_column_int64(select.stmt, 2);
+    entry.value = select.ColumnBlob(0);
+    entry.version = static_cast<std::uint64_t>(select.ColumnInt64(1));
+    entry.expires_at_unix_ms = select.ColumnInt64(2);
     return entry;
   }
 
@@ -445,7 +316,7 @@ class SqliteStore final : public MetadataStore {
       return Error(rc);
     }
     const std::uint64_t next_version = found ? current_version + 1 : 1;
-    StmtGuard write;
+    sql::Statement write;
     if (found) {
       rc = Prepare(db_,
                    "UPDATE uvpp_kv SET value=?, version=?, expires_at_ms=?, updated_at_ms=? "
@@ -462,44 +333,44 @@ class SqliteStore final : public MetadataStore {
     }
     const std::int64_t expires = expires_at_unix_ms > 0 ? expires_at_unix_ms : 0;
     if (found) {
-      rc = BindBlob(write.stmt, 1, value);
+      rc = BindBlob(write, 1, value);
       if (rc == SQLITE_OK) {
-        rc = sqlite3_bind_int64(write.stmt, 2, static_cast<sqlite3_int64>(next_version));
+        rc = write.BindInt64(2, static_cast<sqlite3_int64>(next_version));
       }
       if (rc == SQLITE_OK) {
-        rc = sqlite3_bind_int64(write.stmt, 3, expires);
+        rc = write.BindInt64(3, expires);
       }
       if (rc == SQLITE_OK) {
-        rc = sqlite3_bind_int64(write.stmt, 4, now);
+        rc = write.BindInt64(4, now);
       }
       if (rc == SQLITE_OK) {
-        rc = BindText(write.stmt, 5, ns);
+        rc = BindText(write, 5, ns);
       }
       if (rc == SQLITE_OK) {
-        rc = BindText(write.stmt, 6, key);
+        rc = BindText(write, 6, key);
       }
     } else {
-      rc = BindText(write.stmt, 1, ns);
+      rc = BindText(write, 1, ns);
       if (rc == SQLITE_OK) {
-        rc = BindText(write.stmt, 2, key);
+        rc = BindText(write, 2, key);
       }
       if (rc == SQLITE_OK) {
-        rc = BindBlob(write.stmt, 3, value);
+        rc = BindBlob(write, 3, value);
       }
       if (rc == SQLITE_OK) {
-        rc = sqlite3_bind_int64(write.stmt, 4, static_cast<sqlite3_int64>(next_version));
+        rc = write.BindInt64(4, static_cast<sqlite3_int64>(next_version));
       }
       if (rc == SQLITE_OK) {
-        rc = sqlite3_bind_int64(write.stmt, 5, expires);
+        rc = write.BindInt64(5, expires);
       }
       if (rc == SQLITE_OK) {
-        rc = sqlite3_bind_int64(write.stmt, 6, now);
+        rc = write.BindInt64(6, now);
       }
     }
     if (rc != SQLITE_OK) {
       return Error(SqlError(rc));
     }
-    rc = sqlite3_step(write.stmt);
+    rc = write.Step();
     if (rc != SQLITE_DONE) {
       return Error(SqlError(rc));
     }
@@ -521,23 +392,23 @@ class SqliteStore final : public MetadataStore {
     if (const int rc = PurgeExpiredLocked(ns, now); rc != 0) {
       return Error(rc);
     }
-    StmtGuard del;
+    sql::Statement del;
     int rc = Prepare(db_, "DELETE FROM uvpp_kv WHERE ns=? AND key=?;", &del);
     if (rc != SQLITE_OK) {
       return Error(SqlError(rc));
     }
-    rc = BindText(del.stmt, 1, ns);
+    rc = BindText(del, 1, ns);
     if (rc == SQLITE_OK) {
-      rc = BindText(del.stmt, 2, key);
+      rc = BindText(del, 2, key);
     }
     if (rc != SQLITE_OK) {
       return Error(SqlError(rc));
     }
-    rc = sqlite3_step(del.stmt);
+    rc = del.Step();
     if (rc != SQLITE_DONE) {
       return Error(SqlError(rc));
     }
-    return sqlite3_changes(db_) > 0;
+    return db_.Changes() > 0;
   }
 
   Result<std::vector<Entry>> List(std::string_view ns, std::string_view prefix = {},
@@ -561,34 +432,34 @@ class SqliteStore final : public MetadataStore {
       sql += " AND key<?";
     }
     sql += " ORDER BY key ASC LIMIT ?;";
-    StmtGuard select;
+    sql::Statement select;
     int rc = Prepare(db_, sql, &select);
     if (rc != SQLITE_OK) {
       return Error(SqlError(rc));
     }
-    rc = BindText(select.stmt, 1, ns);
+    rc = BindText(select, 1, ns);
     if (rc == SQLITE_OK) {
-      rc = sqlite3_bind_int64(select.stmt, 2, now);
+      rc = select.BindInt64(2, now);
     }
     if (rc == SQLITE_OK) {
-      rc = BindText(select.stmt, 3, prefix);
+      rc = BindText(select, 3, prefix);
     }
     int next_index = 4;
     if (rc == SQLITE_OK && !prefix.empty() && !upper.empty()) {
-      rc = BindText(select.stmt, next_index++, upper);
+      rc = BindText(select, next_index++, upper);
     }
     if (rc == SQLITE_OK) {
       const std::size_t cap = EffectiveListLimit(limit);
-      rc = sqlite3_bind_int(select.stmt, next_index,
-                            cap > static_cast<std::size_t>(INT_MAX) ? INT_MAX
-                                                                   : static_cast<int>(cap));
+      rc = select.BindInt(next_index, cap > static_cast<std::size_t>(INT_MAX)
+                                          ? INT_MAX
+                                          : static_cast<int>(cap));
     }
     if (rc != SQLITE_OK) {
       return Error(SqlError(rc));
     }
     std::vector<Entry> entries;
     while (true) {
-      rc = sqlite3_step(select.stmt);
+      rc = select.Step();
       if (rc == SQLITE_DONE) {
         break;
       }
@@ -596,10 +467,10 @@ class SqliteStore final : public MetadataStore {
         return Error(SqlError(rc));
       }
       Entry entry;
-      entry.key = ColumnText(select.stmt, 0);
-      entry.value = ColumnBlob(select.stmt, 1);
-      entry.version = static_cast<std::uint64_t>(sqlite3_column_int64(select.stmt, 2));
-      entry.expires_at_unix_ms = sqlite3_column_int64(select.stmt, 3);
+      entry.key = select.ColumnText(0);
+      entry.value = select.ColumnBlob(1);
+      entry.version = static_cast<std::uint64_t>(select.ColumnInt64(2));
+      entry.expires_at_unix_ms = select.ColumnInt64(3);
       entries.push_back(std::move(entry));
     }
     return entries;
@@ -634,19 +505,19 @@ class SqliteStore final : public MetadataStore {
     }
     for (const Mutation& mutation : mutations) {
       if (mutation.op == Mutation::Op::kDelete) {
-        StmtGuard del;
+        sql::Statement del;
         int rc = Prepare(db_, "DELETE FROM uvpp_kv WHERE ns=? AND key=?;", &del);
         if (rc != SQLITE_OK) {
           return rollback(SqlError(rc));
         }
-        rc = BindText(del.stmt, 1, ns);
+        rc = BindText(del, 1, ns);
         if (rc == SQLITE_OK) {
-          rc = BindText(del.stmt, 2, mutation.key);
+          rc = BindText(del, 2, mutation.key);
         }
         if (rc != SQLITE_OK) {
           return rollback(SqlError(rc));
         }
-        rc = sqlite3_step(del.stmt);
+        rc = del.Step();
         if (rc != SQLITE_DONE) {
           return rollback(SqlError(rc));
         }
@@ -669,7 +540,7 @@ class SqliteStore final : public MetadataStore {
         next_version = expected_current + 1;
       }
       const std::int64_t expires = mutation.expires_at_unix_ms > 0 ? mutation.expires_at_unix_ms : 0;
-      StmtGuard write;
+      sql::Statement write;
       if (found) {
         rc = Prepare(db_,
                      "UPDATE uvpp_kv SET value=?, version=?, expires_at_ms=?, updated_at_ms=? "
@@ -685,44 +556,44 @@ class SqliteStore final : public MetadataStore {
         return rollback(SqlError(rc));
       }
       if (found) {
-        rc = BindBlob(write.stmt, 1, mutation.value);
+        rc = BindBlob(write, 1, mutation.value);
         if (rc == SQLITE_OK) {
-          rc = sqlite3_bind_int64(write.stmt, 2, static_cast<sqlite3_int64>(next_version));
+          rc = write.BindInt64(2, static_cast<sqlite3_int64>(next_version));
         }
         if (rc == SQLITE_OK) {
-          rc = sqlite3_bind_int64(write.stmt, 3, expires);
+          rc = write.BindInt64(3, expires);
         }
         if (rc == SQLITE_OK) {
-          rc = sqlite3_bind_int64(write.stmt, 4, now);
+          rc = write.BindInt64(4, now);
         }
         if (rc == SQLITE_OK) {
-          rc = BindText(write.stmt, 5, ns);
+          rc = BindText(write, 5, ns);
         }
         if (rc == SQLITE_OK) {
-          rc = BindText(write.stmt, 6, mutation.key);
+          rc = BindText(write, 6, mutation.key);
         }
       } else {
-        rc = BindText(write.stmt, 1, ns);
+        rc = BindText(write, 1, ns);
         if (rc == SQLITE_OK) {
-          rc = BindText(write.stmt, 2, mutation.key);
+          rc = BindText(write, 2, mutation.key);
         }
         if (rc == SQLITE_OK) {
-          rc = BindBlob(write.stmt, 3, mutation.value);
+          rc = BindBlob(write, 3, mutation.value);
         }
         if (rc == SQLITE_OK) {
-          rc = sqlite3_bind_int64(write.stmt, 4, static_cast<sqlite3_int64>(next_version));
+          rc = write.BindInt64(4, static_cast<sqlite3_int64>(next_version));
         }
         if (rc == SQLITE_OK) {
-          rc = sqlite3_bind_int64(write.stmt, 5, expires);
+          rc = write.BindInt64(5, expires);
         }
         if (rc == SQLITE_OK) {
-          rc = sqlite3_bind_int64(write.stmt, 6, now);
+          rc = write.BindInt64(6, now);
         }
       }
       if (rc != SQLITE_OK) {
         return rollback(SqlError(rc));
       }
-      rc = sqlite3_step(write.stmt);
+      rc = write.Step();
       if (rc != SQLITE_DONE) {
         return rollback(SqlError(rc));
       }
@@ -739,8 +610,7 @@ class SqliteStore final : public MetadataStore {
     if (read_only_) {
       return Result<void>{};
     }
-    const int rc = sqlite3_wal_checkpoint_v2(db_, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr,
-                                             nullptr);
+    const int rc = db_.WalCheckpoint({}, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
     if (rc != SQLITE_OK && rc != SQLITE_BUSY) {
       return Error(SqlError(rc));
     }
@@ -748,25 +618,22 @@ class SqliteStore final : public MetadataStore {
   }
 
  private:
-  SqliteStore(sqlite3* db, Backend backend, bool read_only, std::uint64_t max_value_bytes)
-      : db_(db),
+  SqliteStore(sql::Connection&& db, Backend backend, bool read_only,
+              std::uint64_t max_value_bytes)
+      : db_(std::move(db)),
         backend_(backend),
         read_only_(read_only),
         max_value_bytes_(max_value_bytes) {}
 
   int SqlError(int rc) noexcept {
-    if (IsFatalSqliteRc(rc)) {
+    if (sql::IsFatal(rc)) {
       healthy_ = false;
     }
-    return MapSqliteError(rc, backend_);
+    return sql::MapError(rc);
   }
 
   int ExecLocked(const char* sql) noexcept {
-    char* errmsg = nullptr;
-    const int rc = sqlite3_exec(db_, sql, nullptr, nullptr, &errmsg);
-    if (errmsg != nullptr) {
-      sqlite3_free(errmsg);
-    }
+    const int rc = db_.Exec(sql);
     return rc == SQLITE_OK ? 0 : SqlError(rc);
   }
 
@@ -774,21 +641,21 @@ class SqliteStore final : public MetadataStore {
     if (read_only_) {
       return 0;
     }
-    StmtGuard del;
+    sql::Statement del;
     int rc = Prepare(db_,
                      "DELETE FROM uvpp_kv WHERE ns=? AND expires_at_ms>0 AND expires_at_ms<=?;",
                      &del);
     if (rc != SQLITE_OK) {
       return SqlError(rc);
     }
-    rc = BindText(del.stmt, 1, ns);
+    rc = BindText(del, 1, ns);
     if (rc == SQLITE_OK) {
-      rc = sqlite3_bind_int64(del.stmt, 2, now);
+      rc = del.BindInt64(2, now);
     }
     if (rc != SQLITE_OK) {
       return SqlError(rc);
     }
-    rc = sqlite3_step(del.stmt);
+    rc = del.Step();
     if (rc != SQLITE_DONE) {
       return SqlError(rc);
     }
@@ -797,7 +664,7 @@ class SqliteStore final : public MetadataStore {
 
   int SelectVersionLocked(std::string_view ns, std::string_view key, std::int64_t now,
                           bool* found, std::uint64_t* version) noexcept {
-    StmtGuard select;
+    sql::Statement select;
     int rc = Prepare(db_,
                      "SELECT version FROM uvpp_kv "
                      "WHERE ns=? AND key=? AND (expires_at_ms=0 OR expires_at_ms>?);",
@@ -805,20 +672,20 @@ class SqliteStore final : public MetadataStore {
     if (rc != SQLITE_OK) {
       return SqlError(rc);
     }
-    rc = BindText(select.stmt, 1, ns);
+    rc = BindText(select, 1, ns);
     if (rc == SQLITE_OK) {
-      rc = BindText(select.stmt, 2, key);
+      rc = BindText(select, 2, key);
     }
     if (rc == SQLITE_OK) {
-      rc = sqlite3_bind_int64(select.stmt, 3, now);
+      rc = select.BindInt64(3, now);
     }
     if (rc != SQLITE_OK) {
       return SqlError(rc);
     }
-    rc = sqlite3_step(select.stmt);
+    rc = select.Step();
     if (rc == SQLITE_ROW) {
       *found = true;
-      *version = static_cast<std::uint64_t>(sqlite3_column_int64(select.stmt, 0));
+      *version = static_cast<std::uint64_t>(select.ColumnInt64(0));
       return 0;
     }
     if (rc == SQLITE_DONE) {
@@ -872,7 +739,7 @@ class SqliteStore final : public MetadataStore {
     return UV_EINVAL;
   }
 
-  sqlite3* db_ = nullptr;
+  sql::Connection db_;
   Backend backend_ = Backend::kSqlite;
   bool read_only_ = false;
   std::uint64_t max_value_bytes_ = 0;

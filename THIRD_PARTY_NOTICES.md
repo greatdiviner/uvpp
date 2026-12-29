@@ -57,3 +57,29 @@ components already listed in the build configuration.
   `UVPP_PICOQUIC` or `UVPP_NGTCP2` is enabled (both default OFF). They run TLS
   through picotls on the same OpenSSL 3 that `UVPP_TLS` links; no second TLS
   library is involved.
+
+## zlib-ng (`third_party/zlib-ng`)
+
+- Upstream: https://github.com/zlib-ng/zlib-ng
+- License: zlib license (see `third_party/zlib-ng/LICENSE.md`)
+- How it arrives: as the git submodule `third_party/zlib-ng` (pinned to 2.3.3),
+  compiled in tree in zlib-compatible mode (`ZLIB_COMPAT=ON`) when
+  `UVPP_FILTER_ZLIB=ON`.  `UVPP_ZLIB_PROVIDER=system` falls back to a system
+  zlib; `UVPP_ZLIB_PREFIX=<prefix>` still overrides with an explicit prefix.
+
+## SQLite (`third_party/sqlite3`)
+
+- Upstream: https://github.com/sqlite/sqlite
+- License: public domain (SQLite)
+- How it arrives: vendored amalgamation `sqlite3.c`/`sqlite3.h`/`sqlite3ext.h`
+  generated from tag `version-3.55.0` (see `third_party/sqlite3/README.md`),
+  compiled only when `UVPP_PLUGIN_STORE_SQLITE=ON`.
+
+## SQLCipher (`third_party/sqlcipher`)
+
+- Upstream: https://github.com/sqlcipher/sqlcipher
+- License: BSD-style (see `third_party/sqlcipher/LICENSE.txt`); SQLite parts
+  public domain
+- How it arrives: vendored amalgamation generated from tag `v4.22.0` (see
+  `third_party/sqlcipher/README.md`), compiled only when
+  `UVPP_PLUGIN_STORE_SQLCIPHER=ON`, and linked against OpenSSL 3's libcrypto.
