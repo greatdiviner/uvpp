@@ -138,6 +138,7 @@ P2P 这一侧在 `P2pQuicBackend` 后面接了两个可互换的后端——pico
 ## 快速开始
 
 ```bash
+git clone --recursive <repo> && cd uvpp   # libuv、zlib-ng 与 QUIC 库都是 submodule
 cmake --preset linux-x64
 cmake --build --preset linux-x64
 ctest --test-dir build/linux-x64

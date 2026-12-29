@@ -8,7 +8,12 @@
 > 与 `OpenStore`），实现 `src/core/store.cc`、`src/core/store_memory.cc`、
 > `src/core/store_sqlite.cc`（SQLite/SQLCipher 共享），测试 `tests/unit/core/test_store.cc`，
 > CMake 选项 `UVPP_STORE` / `UVPP_PLUGIN_STORE_MEMORY` / `UVPP_PLUGIN_STORE_SQLITE` /
-> `UVPP_PLUGIN_STORE_SQLCIPHER` / `UVPP_SQLCIPHER_ROOT`。落地细节见文末 §实现记录。
+> `UVPP_PLUGIN_STORE_SQLCIPHER`。落地细节见文末 §实现记录。
+>
+> **v5.76.0 修订**：两个引擎改为随仓库 vendored 的官方 amalgamation
+> （`third_party/sqlite3` 3.55.0 / `third_party/sqlcipher` 4.22.0），不再
+> `find_package(SQLite3)`，也不再需要 `UVPP_SQLCIPHER_ROOT`；两者共用一套无异常
+> C++ 封装 `uvpp::sql::Connection` / `uvpp::sql::Statement`（`src/core/detail/sql_backend.h`）。
 
 ---
 
@@ -317,3 +322,21 @@ CREATE INDEX IF NOT EXISTS uvpp_kv_expires ON uvpp_kv(ns, expires_at_ms);
 - **测试**：`tests/unit/core/test_store.cc` 覆盖 Memory 契约/配额/并发/只读/后端可用性；
   `UVPP_HAS_STORE_SQLITE` 构型额外覆盖持久化重开、只读、`kAuto`、缺失/损坏文件与空 schema；
   `UVPP_HAS_STORE_SQLCIPHER` 分支覆盖密钥往返与错误密钥（本机无 SQLCipher 库，未实编）。
+
+## 实现记录补充（v5.76.0：vendored amalgamation + 统一 C++ 封装）
+
+- 上游 `sqlite/sqlite` 与 `sqlcipher/sqlcipher` 都没有可 `add_subdirectory` 的 CMake 构建，
+  也不在仓库里提交 amalgamation，因此不走 submodule，改为把官方单文件 amalgamation 随仓库
+  vendored（各自的 `README.md` 记录 tag、commit、生成命令与 SHA-256）。
+- CMake：`UVPP_PLUGIN_STORE_SQLITE` 编译 `third_party/sqlite3/sqlite3.c`；
+  `UVPP_PLUGIN_STORE_SQLCIPHER` 编译 `third_party/sqlcipher/sqlite3.c`，并定义
+  `SQLITE_HAS_CODEC=1`、`SQLITE_TEMP_STORE=2`、`SQLITE_EXTRA_INIT=sqlcipher_extra_init`、
+  `SQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown`，链接 `OpenSSL::Crypto`。二者仍互斥。
+- 统一封装 `uvpp::sql`（`src/core/detail/sql_backend.h`、`src/core/sql_backend.cc`）：
+  RAII、move-only、`-fno-exceptions` 可编译；`Connection` 提供
+  `Open/Close/BusyTimeout/Exec/Changes/WalCheckpoint`，`Statement` 提供
+  `Prepare/Bind*/Step/Column*/Reset/ClearBindings`；`MapError` / `IsFatal` 负责返回码到
+  uv 错误码的映射（SQLCipher 构建才把 `SQLITE_NOTADB` 映射为 `UV_EACCES`）。
+  `store_sqlite.cc` 与 `pcdn/block.cc` 均不再直接调用 `sqlite3_*`。
+- 验证：SQLite 树 `./uvpp_tests store`、PCDN 块缓存用例通过；SQLCipher 树用探针实测
+  加密写入 / 正确密钥重开读取成功、错误密钥返回 `UV_EACCES`（-13）。

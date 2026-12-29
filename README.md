@@ -148,6 +148,7 @@ In one line: **a C++23 coroutine network stack on top of libuv**, not "yet anoth
 ## Quick start
 
 ```bash
+git clone --recursive <repo> && cd uvpp   # libuv, zlib-ng and the QUIC libs are submodules
 cmake --preset linux-x64
 cmake --build --preset linux-x64
 ctest --test-dir build/linux-x64

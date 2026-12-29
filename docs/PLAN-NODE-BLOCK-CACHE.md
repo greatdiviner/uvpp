@@ -169,3 +169,11 @@
 | 层检查 | `scripts/ci/check_layers.py` 0 new violation，`pcdn` 不新增越界依赖 |
 | 文档 | `CHANGELOG.md` 5.8.0 条目写明存储布局不兼容、启动清空重建并记 `layout_reset`；`PLAN-PCDN` §9 的 P7 同步完成 Redis key 与命名对齐 |
 | 评审项 | 目录与表中不出现任何片级哈希（无侧车文件、`piece_xxh64` 列未创建）；`block_meta` 五列齐全、`Seal` 返回前该行可查、手工删两行后 SQL 放大比与手算一致；无 `open` 失败仍返回可服务的路径 |
+
+## 实现记录补充（v5.76.0）
+
+`UVPP_PCDN_NODE_CACHE=ON` 不再要求 `UVPP_PLUGIN_STORE_SQLITE=ON`，只要
+`UVPP_PLUGIN_STORE_SQLITE` 或 `UVPP_PLUGIN_STORE_SQLCIPHER` 两者之一开启即可（都没有则
+`FATAL_ERROR`）。`MetaDb` 已改走 `uvpp::sql::Connection` / `uvpp::sql::Statement` 封装
+（`src/core/detail/sql_backend.h`），引擎由构建期选定的 amalgamation 决定，`block.cc`
+不再直接调用 `sqlite3_*`，也不再依赖 `find_package(SQLite3)`。
