@@ -549,6 +549,10 @@ registry_audit(node_id, event, ts)
 | 优雅退出 | SIGTERM → 摘注册 → 拒新 → 排空 ≤ 10 s → 退；注册清理必须成功（失败重试 3 次后强制退出并打点） |
 | 多环境 | 一套二进制、`--env` 决定 Redis/PG 前缀与 k8s namespace；**不同 env 不得共享 Redis 实例前缀** |
 | 构建 | `UVPP_REDIS`/`UVPP_POSTGRES` 仍默认 OFF；`apps/uvppd` 只在两者 ON 时构建（CMake 里 `if(UVPP_REDIS AND UVPP_POSTGRES)`） |
+| 协议 | **全后端共用一套 Protobuf**：`proto/uvpp/v1/` 一棵树 + `uvpp::proto` 编解码层 + 三级嵌套信封
+（`Envelope` / `ModulePacket` / 业务消息，照信令口径），不按服务各写一套、不引 libprotobuf；
+服务只提供自己的消息集与 `msg_type`。细则与迁移批次见 `docs/PLAN-PROTOBUF.md`（P1–P6）；
+例外：STUN/TURN/ICE、TLS/HTTP/WS/QUIC、UVNP Binder/Probe、KCP 内部头、Redis RESP、PG wire、piece 裸负载不换 |
 
 ---
 
@@ -567,6 +571,9 @@ registry_audit(node_id, event, ts)
 | **S8** | `apps/uvppd`：多角色入口、健康检查、compose 端到端 | `apps/uvppd/`、`deploy/compose/`、`docs/DEPLOYMENT.md` 增补、`RUNBOOK-PCDN.md` 增补 | compose 起 6 角色 + Redis + PG，跑通「节点注册 → 索引 announce → 热度上报 → 规划下发 → 节点执行 → 查询命中」全链路 |
 
 每批固定动作（不变）：ON/OFF 双构建 + 全量测试 + `check_layers.py` + `check_include_guards.py` + 文档（CHANGELOG、API-REFERENCE、DESIGN、本文件落地记录）+ 版本号抬 MINOR + `fetch → rebase → 全量重跑 → push`。
+
+**协议统一（P1–P6）也不在本表内**：它横切 S1–S5 已交付服务的值编码与后续 L1–L9，
+批次与迁移矩阵见 `docs/PLAN-PROTOBUF.md`；P6 与 L9 / S8 合并交付 `uvppd`。
 
 **信令产品化不在本表内**：任务书 v1.1 要的 Access / Signaling 两层、Protobuf `SignalingPacket` 外层、
 接入点列表调度、`PushDeliver` 批量投递与 `MigrateNotify` 迁移状态机，批次编号为 **L1–L9**，
