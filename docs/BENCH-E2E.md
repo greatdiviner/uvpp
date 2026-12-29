@@ -384,8 +384,8 @@ The client must be linked against zlib-ng for the deflate cells (system zlib
 1.2.11 inflates ~4x slower and becomes the bottleneck):
 
 ```sh
-cc -O2 -pthread -I/home/user/deps/zlib-ng/include -o wsc  wsc.c /home/user/deps/zlib-ng/lib/libz.a
-cc -O2 -pthread -DWSC_TLS -I/home/user/deps/zlib-ng/include -o wscs wsc.c /home/user/deps/zlib-ng/lib/libz.a -lssl -lcrypto
+cc -O2 -pthread -Ithird_party/zlib-ng/include -o wsc  wsc.c build/linux-x64/libz.a
+cc -O2 -pthread -DWSC_TLS -Ithird_party/zlib-ng/include -o wscs wsc.c build/linux-x64/libz.a -lssl -lcrypto
 PIPE=16 sh /home/user/pairbench.sh ws 0 1 5
 ```
 

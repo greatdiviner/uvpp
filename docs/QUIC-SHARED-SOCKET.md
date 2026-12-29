@@ -4,6 +4,9 @@
 > 移除（第七、八节保留为当时的评估记录）。picotls / picoquic / ngtcp2 三个源码是 `third_party/` 下
 > 的 git submodule，默认由 uvpp 的 CMake 树内构建；两者的 TLS 都统一到 OpenSSL 3（经 picotls），
 > 不再有 BoringSSL。
+>
+> 更新（5.73.0）：msquic 也从仓库移除了，本文第一至六节保留为「为什么 msquic 塞不进来」的
+> 评估记录，当前实现只有 picoquic 与 ngtcp2 两条路径。
 
 > 结论：**不能**。不是因为没找到参数，而是 msquic 的结构与"单 socket 统一收发"是反方向：
 > 它按 CPU 建 socket、自己持有 fd、内核按 4 元组分流。要让它走我们这一个 socket，只能 fork

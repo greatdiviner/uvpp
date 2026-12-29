@@ -23,8 +23,10 @@ UVPP_BIN=${UVPP_BIN:-/home/user/build-uvpp/uvpp_bench_io_path}
 UWS_BIN=${UWS_BIN:-/home/user/uws/uws_echo}
 CERT_DIR=${CERT_DIR:-/home/user/certs}
 NGINX=${NGINX:-/usr/sbin/nginx}
-ZLIB_NG_INC=${ZLIB_NG_INC:-/home/user/deps/zlib-ng/include}
-ZLIB_NG_LIB=${ZLIB_NG_LIB:-/home/user/deps/zlib-ng/lib/libz.a}
+# zlib-ng ships as third_party/ submodule; the built archive lives in whichever
+# build tree you configured (override both if you use a system zlib instead).
+ZLIB_NG_INC=${ZLIB_NG_INC:-$REPO/third_party/zlib-ng}
+ZLIB_NG_LIB=${ZLIB_NG_LIB:-$(ls "$REPO"/build/*/third_party/zlib-ng/libz.a "$REPO"/build/*/libz.a 2>/dev/null | head -1)}
 CC=${CC:-cc}
 # The client is the ruler, so it is built from this repo rather than borrowed from
 # wherever someone happened to compile it last - a stale per-frame client caps

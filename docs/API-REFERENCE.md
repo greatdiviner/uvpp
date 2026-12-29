@@ -153,7 +153,7 @@ auto session = co_await (*client)->Dial("example.com", 9000);   // tcp::Session 
 | **`P2pSignalingChannel` / `P2pObservedEvent` / `ScenarioMetrics P2P`**（`uvpp/p2p_signaling_wire.h`、`uvpp/p2p_metrics.h`、`uvpp/p2p_scenario_metrics.h`，v4.10） | 信令流（QUIC-TLS/TCP-TLS 竞速胜者）与主 UDP 回调 | **信令收口 + P2P 可观测性**：`P2pSignalingChannel` 整包 ≤4KB 自动分片（逻辑消息 ≤1MiB/256 片）、串行写、自动回 Pong、`kError` `"UVSE"` 12B 回执、`kKeepalive` `"UVKA"` 16B 映射 `SignalingKeepalive`；`P2pEventCallback` 覆盖 STUN/Binder/Punch/Probe/协商/切换/迁移/端口轮换/UDP 丢弃，桥接到 `ScenarioMetrics` 固定 tag 桶（无 IP/peer_id 高基数标签） | 协程内，loop 线程 |
 | **`P2pSocketGroup`**（`uvpp/p2p_socket_group.h`，v4.11，`UVPP_P2P_MULTI_SOCKET` 默认 OFF） | `UdpMainSocket` × N | **高隔离/多网卡多 UDP socket 可选组**：唯一 `kControl`（STUN/TURN、binder/probe/negotiate、信令）+ 多个 `kData`/`kAux`；运行时 `AddSocket`/`RemoveSocket`、按名设置 sink/发送、聚合 stats；重名/非法控制配置/超限/组内端点冲突（`UV_EADDRINUSE`）/移除控制 socket 全部 fail closed；关闭时公共头为空壳、零新增编译开销 | loop 线程 |
 | **`P2pDataTransport` / `P2pAdaptiveModeController` / `P2pModeCoordinator`**（`uvpp/p2p_transport.h`，v4.09） | 主 UDP socket 回调（KCP/QUIC 共用） | **三模式数据面与自适应切换**：`P2pDataTransport` 抽象；`P2pKcpDataTransport` 映射 KCP 密文 / KCP 密文+FEC（FEC 为 KCP 内置可选层）；`P2pQuicBackend` 回调式后端 + `P2pQuicDataTransport` 把 QUIC 原始数据报封装为 `TYPE_QUIC_PAYLOAD` 走同一主 UDP socket（仅 TLS1.3 原生或叠加业务 AEAD，CID/SCID/reset token，迁移失败自动回滚）；四档链路质量 + 滞回状态机（5s 最小驻留、KCP 10s 优质回 QUIC、FEC 10s<12% 先降 KCP）；offerer 单方 `mode_switch` 协调（22B 固定载荷走信令 kind 8/9，epoch 防重放、拒绝/确认/回滚）；可选打洞前公网 TCP/TLS 快速路径，失败回落打洞 | loop 线程 |
-| **`quic::Client` / `quic::Server` / `quic::Session`**（`-DUVPP_QUIC=ON`，默认关，需 msquic） | msquic（`libmsquic`，`-DUVPP_MSQUIC_ROOT=<prefix>`） | **QUIC 传输**：`Session` 实现 `Stream`（一条双向流 = 一个会话），形状对齐 `tcp::`；`Shutdown()` 是 FIN，`Close()` 在对端已 FIN 时优雅发 FIN/否则 RESET，客户端关闭会关连接；证书/私钥走文件、ALPN 两端匹配、`verify_peer` 可校验证书；`Options::allow_plaintext` 仅基准用且需两端同时开启；回调经 `LoopGate` 回到 loop 线程，loop 先销毁也不 UAF | 协程内，loop 线程（msquic 回调跨线程 `Post`） |
+| **`p2p::P2pQuicBackend`**（`-DUVPP_PICOQUIC=ON` / `-DUVPP_NGTCP2=ON`，默认关） | picoquic、ngtcp2 + picotls（`third_party/` submodule，树内构建，TLS 走 OpenSSL 3） | **QUIC 数据面**：后端不持有 socket，入站 `FeedDatagram()`、出站经 `Attach().send` 回调，与 STUN/KCP 共用同一个 UDP socket（2 字节前缀分流）；`QuicStream` 提供可靠有序字节流、`Migrate()`/`Rollback()` 走 PATH_CHALLENGE 语义；`P2pNgtcp2Options::ack_thresh` 控制主动 ACK 阈值（默认 16） | 协程内，loop 线程 |
 | `ConnectTo` / `WriteTo` / `ReadFrom` / `ConnectPipe` / `Lookup` | `uv_connect` / `uv_write` / `uv_read` / `getaddrinfo` | **`co_await` 版 I/O**，失败以 `int` 错误码返回，不用异常 | 协程内，loop 线程 |
 
 HTTP/1.1 · HTTPS · WebSocket · WSS 的 L1 验收结论见 [docs/HTTP-WS-TLS-AUDIT-FINAL.md](HTTP-WS-TLS-AUDIT-FINAL.md)（v5.5.5：66/66 P0 PASS、114/120 P1 PASS、5 项环境受限、1 项阻塞；**L1 有条件通过，仅对 Linux x86_64 运行时成立**，Windows / Android / iOS / macOS 本轮无运行证据）。逐条证据见 [matrix.md](audits/http-ws/2026-12-25/matrix.md) 与 [results.json](audits/http-ws/2026-12-25/results.json)。
@@ -544,7 +544,7 @@ co_await tls->Write("GET / HTTP/1.1\r\n\r\n");
 - **关停是 best-effort 的 `close_notify`**：发一次 `SSL_shutdown` 并把待发字节冲出去，然后内层 `Shutdown()`；对端已经消失不会让关停变成错误。
 - **单线程所有权**：一个 `TlsStream` 与它的 `SSL*` 不跨线程（和 `Tcp`/`Pipe` 一致）；`TlsContext` 是 `shared_ptr`，可跨线程共享，但只能在没有在飞握手时修改（`UseCertificatePem`/`SetAlpnProtocols` 在启动阶段调用）。
 
-边界（有意不做）：不做 0-RTT / early data、不做 `SSL_SESSION` 复用 API（OpenSSL 的 ticket 默认就生效）、不在 `TlsStream` 里承载 QUIC（QUIC 见独立模块 `quic.h`，封装 msquic）、不自己实现 TLS 也不引入第三套 TLS 栈。最低协议版本 TLS 1.2。
+边界（有意不做）：不做 0-RTT / early data、不做 `SSL_SESSION` 复用 API（OpenSSL 的 ticket 默认就生效）、不在 `TlsStream` 里承载 QUIC（QUIC 只在 P2P 数据面，见 `p2p::P2pQuicBackend`）、不自己实现 TLS 也不引入第三套 TLS 栈。最低协议版本 TLS 1.2。
 
 构建：`-DUVPP_TLS=ON`（默认 OFF，核心保持无第三方依赖），需要 OpenSSL ≥ 3.0；开启后 `uvpp-config.cmake` 里会带上 `find_dependency(OpenSSL)`，静态库把 `OpenSSL::SSL/Crypto` 以 `$<LINK_ONLY:...>` 传给接入方，接入方不需要自己写链接规则。
 
@@ -1079,7 +1079,7 @@ NAT 映射，并用带滞回的状态机在 QUIC 密文 / KCP 密文 / KCP 密�
   头把 body 交给 `backend->FeedDatagram`；`P2pQuicBackendContext::send` 把后端原始数据报经
   `SendPrivate(kQuicPayload)` 发出。仅允许 `kTransportNative` 与 `kAead`；自动生成 8B CID/SCID 与
   16B reset token；`Connect()` 校验 `tls13_verified`；`Migrate()` 使用后端 PATH_CHALLENGE 语义，
-  失败时调用 `Rollback()` 保留旧路径。msquic 无外部 socket 注入，因此默认共用主 socket，
+  失败时调用 `Rollback()` 保留旧路径。两个后端都不持有自己的 socket，因此默认共用主 socket，
   `UVPP_P2P_QUIC_DEDICATED_SOCKET` 仅作显式 opt-in（默认 OFF，绝不静默开双端口）。
 - **自适应切换**：`P2pAdaptiveModeController` 依据 `P2pLinkMetrics` 分四档（loss<3% 且 jitter<30ms
   优质；3–8% 或 30–80ms 中等；≥8% 或 ≥80ms 弱网；≥20% 恶劣）；默认 QUIC 起步，弱网切 KCP 密文、
@@ -2239,7 +2239,7 @@ Linux 的下限从 Ubuntu 20.04 提到了 **22.04**：20.04 默认的 GCC 9.4 �
 
 ```bash
 cmake -S . -B build -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
-# 可选外部依赖：TLS 加 -DUVPP_TLS=ON（OpenSSL ≥ 3.0）；DTLS 加 -DUVPP_TLS=ON -DUVPP_DTLS=ON（复用同一 OpenSSL）；QUIC 加 -DUVPP_QUIC=ON -DUVPP_MSQUIC_ROOT=<msquic 前缀>
+# 可选外部依赖：TLS 加 -DUVPP_TLS=ON（OpenSSL ≥ 3.0）；DTLS 加 -DUVPP_TLS=ON -DUVPP_DTLS=ON（复用同一 OpenSSL）；QUIC 加 -DUVPP_PICOQUIC=ON 或 -DUVPP_NGTCP2=ON（两者源码为 third_party submodule，树内构建，TLS 复用同一 OpenSSL 3）
 cmake --build build --config Debug          # 单配置生成器去掉 --config
 ./build/Debug/uvpp_tests.exe                # 或 ctest --test-dir build -C Debug
 ./build/Debug/uvpp_tests.exe timer           # 按名字子串过滤
@@ -2408,7 +2408,7 @@ CHANGELOG.md      按版本记录的变更（3.0.0 起）
 
 - **信令与组网**：`tlv::`、`signaling::`（帧/会话/目录同步/查询订阅/协商/策略/运维面/集群路由）、`p2p::Socket` 单端口复用、`stun::`（含 MESSAGE-INTEGRITY 与主备重传）、`ice::`（含 Lite、Restart、relay 数据面与候选对预算）、`turn::` 客户端、`nat::`（NAT-PMP/PCP）。
 - **PCDN 与加固**：`hash::`/`verify::` 两级校验、`piece::Cache`/`Reader`、`block::Store`、`pcdn::Scheduler`/`Server`、`deploy::TaskManager`、`resource::Registry`、`p2p::Mux`、`circuit::Breaker`、`config::SnapshotStore`、`transport::Router`、`probe::`、`watchdog`/`chaos` 测试注入，以及 TLS 轮换/多证书、WFQ/pacing、Path MTU、TraceId 等生产加固能力。
-- **QUIC**：`-DUVPP_QUIC=ON -DUVPP_MSQUIC_ROOT=<prefix>` 接入 msquic，三栈实测对比见 `docs/QUIC-EVAL.md`；关闭开关时核心零 QUIC 依赖。
+- **QUIC**：`-DUVPP_PICOQUIC=ON` / `-DUVPP_NGTCP2=ON` 在树内构建 picoquic / ngtcp2（+ picotls，TLS 统一 OpenSSL 3），实测对比见 `docs/QUIC-EVAL.md` 与 `docs/QUIC-SHARED-SOCKET.md`；关闭开关时核心零 QUIC 依赖。
 - **可观测性（v3.61–v3.64）**：统一日志抽象、可选 Mars xlog 适配、自研 mmap 日志插件、无依赖指标框架，以及 Router / 分片缓存 / ICE 的真实指标接线（见上文「日志与指标」）。
 
 各版本验收条件、设计取舍与遗留限制分别见 `docs/PLAN-SIGNALING.md`、`docs/PLAN-PCDN.md`、`docs/PLAN-HARDENING.md` 与 `docs/DESIGN.md`。

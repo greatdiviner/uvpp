@@ -10,8 +10,8 @@
 
 ```bash
 # 压缩格必须链 zlib-ng：系统 zlib 1.2.11 的 inflate 慢约 4 倍，客户端会成为瓶颈
-cc -O2 -pthread -I/home/user/deps/zlib-ng/include -o wsc wsc.c /home/user/deps/zlib-ng/lib/libz.a
-cc -O2 -pthread -DWSC_TLS -I/home/user/deps/zlib-ng/include -o wscs wsc.c /home/user/deps/zlib-ng/lib/libz.a -lssl -lcrypto
+cc -O2 -pthread -Ithird_party/zlib-ng -o wsc wsc.c build/linux-x64/libz.a
+cc -O2 -pthread -DWSC_TLS -Ithird_party/zlib-ng -o wscs wsc.c build/linux-x64/libz.a -lssl -lcrypto
 
 # uvpp（同一进程内的 ws-echo 模式，见 benchmarks/io_path.cc）
 uvpp_bench_io_path --mode ws-echo --port 21701 &
