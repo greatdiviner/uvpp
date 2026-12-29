@@ -34,6 +34,33 @@
 - **`MmapSink` 过滤**：`MmapSink::Options` 新增 `level` 与 `tag_prefixes`，与 File/Console 一致。
 - 文档：`docs/API-REFERENCE.md` 日志章节新增「按进程 × 模块路由」小节与示例。
 
+## 5.84.0 — 2026-12-30
+
+### 变更
+
+- **资源面控制信封切 Protobuf（P3b，`docs/PLAN-PROTOBUF.md` §5/§6）**：`pcdn::resource` 的
+  `resource_protocol.h` 从自造 20 字节定长头退化为 `uvpp.v1.Envelope(module=MODULE_INDEX)` 的薄封装。
+  - 线上：`EnvelopeHeader{wire_version=1, module=MODULE_INDEX, msg_type, request_id, status, flags,
+    payload_encoding=0}` + `payload=<裸字节>`。`MessageType`（`0x0010`～`0x0061`）的数值直接当
+    `msg_type`，`Status`（0～18）当 `status`：两个枚举的值不变，抓包/日志/既有实现的对照表继续有效，
+    控制面各模块共用同一套 `status` 字段。
+  - **payload 不二次封装**：`BlockRequest`/`PieceResponse` 的体仍是块/片裸字节，逐字节放进
+    `Envelope.payload`（PLAN §9 例外清单）。控制头收进 `EnvelopeHeader`，网关/限流/审计读同一批字段。
+  - C++ 接口一字未改：`Header`/`Envelope`/`PeekHeader`/`DecodeEnvelope`/`EncodeEnvelope` 签名与语义保持，
+    `Envelope` 新增 `owned_payload`（`shared_ptr<const std::string>`）承载解码出的 payload——
+    protobuf 解析必然拷贝，`payload` 不再指向输入缓冲，但仍与 `Envelope` 同寿命（OFF 构型仍零拷贝）。
+  - `kEnvelopeHeaderBytes` 在 protobuf 构型下为 0（没有定长头）；`kMagic` 只在 OFF 构型上线，
+    保留作抓包对照与迁移文档。
+  - `UVPP_PROTOBUF=OFF` 构型下实现逐字节不变（旧定长头），`#else` 分支保留完整旧编解码器。
+  - 错误口径：`PeekHeader` 仍对 `wire_version` 宽容（好回同版本 `kUnsupported`），对 `flags != 0`、
+    `msg_type`/`status` 超 u16、垃圾/截断字节严格 `UV_EPROTO`；`DecodeEnvelope` 额外把
+    `wire_version != 1`、`module != MODULE_INDEX`、`payload_encoding != 0` 判成 `UV_ENOTSUP`。
+- 测试改造：`tests/unit/pcdn/test_resource_protocol.cc` 里 6 条钉死线上字节的用例按构型分流——
+  protobuf 构型新增/改写 `envelope_wire_is_uvpp_v1_protobuf_with_raw_payload`、
+  `garbage_prefix_is_rejected`、`payload_truncation_is_rejected`，并把 `unsupported_version`、
+  `non_zero_flags`、`unknown_message_type` 改成用公共编码器构造（不再改字节偏移），
+  `bad_magic`、`every_truncated_prefix` 仅在 OFF 构型断言。
+
 ## 5.83.0 — 2026-12-30
 
 ### 新增

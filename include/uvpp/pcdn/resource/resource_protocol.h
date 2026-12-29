@@ -5,28 +5,34 @@
 #pragma once
 
 /// @file resource_protocol.h
-/// @brief PCDN v1 资源面统一信封（《PCDN v1 资源索引缓存与数据面协议》§3.3）。
+/// @brief PCDN 资源面统一控制信封（`docs/PLAN-PROTOBUF.md` §5 P3b）。
 ///
-/// ```text
-/// Magic u16 = 0x5550 | Version u8 | Flags u8 | MessageType u16
-/// RequestId u64 | Status u16 | PayloadLength u32 | Payload(TLV)
-/// ```
+/// 同一套 C++ 接口（`Header`/`Envelope`/`PeekHeader`/`DecodeEnvelope`/`EncodeEnvelope`）
+/// 对应两种线上格式，由 `UVPP_PROTOBUF` 决定：
 ///
-/// 为什么资源面不复用 `uvpp::tlv` 与 `uvnp_v2` 的 proto3 wire：
+/// | 构型 | 线上格式 |
+/// | --- | --- |
+/// | `UVPP_PROTOBUF=ON`（v5.84.0 起默认路径） | `uvpp.v1.Envelope{ header{module=MODULE_INDEX, msg_type, request_id, status, wire_version, flags}, payload=<裸字节> }` |
+/// | `UVPP_PROTOBUF=OFF` | v1 定长头（`Magic u16 = 0x5550 | Version u8 | Flags u8 | MessageType u16 | RequestId u64 | Status u16 | PayloadLength u32`）+ payload |
 ///
-/// | 格式 | 现状 | 为什么不能用在这里 |
-/// | --- | --- | --- |
-/// | `uvpp::tlv` | tag(varint) + len(varint) | 资源面要求 `Tag u16 / Length u32` 定长大端，抓包与跨语言实现都要照文档逐字节对照；varint 会改变字节布局 |
-/// | `uvnp_v2` proto wire | 字段号 + wire type，无消息级状态 | 资源面每条消息都要带 `RequestId` 与 `Status`（业务结果码 0～18），proto wire 只能把它们塞成字段，等于自造一套信封 |
+/// **payload 不二次封装**（PLAN §9 例外清单）：`BlockRequest`/`PieceResponse` 的体是块/片裸字节，
+/// 逐字节原样放进 `Envelope.payload`，不再套一层业务消息。控制头（类型、请求号、结果码）
+/// 则收进 `EnvelopeHeader`，与其它控制面服务共用同一套信封，网关/限流/审计读同一批字段。
 ///
-/// 所以：**两个域并存、互不复用**。`uvnp_v2` 继续只管 p2p 协商，
-/// 部署 / 节点列表 / 数据面 / 删除命令全部走本信封。
+/// `MessageType` 的数值直接作为 `EnvelopeHeader.msg_type`（`0x0010`～`0x0061`），`Status` 作为
+/// `EnvelopeHeader.status`（0～18）：两个枚举的值保持不变，所以抓包、日志、既有实现对照仍按原表，
+/// 同时 `status` 与其它模块的控制面结果码共用一个字段。`flags` 在 v1 必须为 0
+/// （`EnvelopeHeader.flags` 的 bit0～bit3 本协议不使用）。
 ///
-/// 解码是**零拷贝**：`Envelope::payload` 指向调用方缓冲。缓冲活多久，payload 就活多久。
+/// 解码的 payload **不再指向输入缓冲**：protobuf 解析会把 `payload` 拷进消息对象，
+/// 所以 `Envelope::payload` 指向 `Envelope::owned_payload`（构造它的那条消息），
+/// 生命周期与 `Envelope` 相同。OFF 构型仍是零拷贝指向输入。
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 #include <uvpp/core/export.h>
@@ -36,12 +42,19 @@ namespace uvpp {
 namespace pcdn {
 namespace resource {
 
-/// 信封魔数。前两字节 `0x55 0x50`（ASCII "UP"）。
+/// 旧定长头的魔数（`0x55 0x50` = "UP"）。**仅 `UVPP_PROTOBUF=OFF` 的线上格式使用**；
+/// protobuf 构型下它只作为文档与迁移对照保留，不再出现在字节里。
 inline constexpr std::uint16_t kMagic = 0x5550;
-/// 协议版本。v1 固定 1；不兼容版本直接 `UV_ENOTSUP`，不做隐式降级。
+/// 协议版本。两种构型都固定 1（protobuf 构型写进 `EnvelopeHeader.wire_version`）；
+/// 不兼容版本直接 `UV_ENOTSUP`，不做隐式降级。
 inline constexpr std::uint8_t kVersion = 1;
-/// 信封定长头：2 + 1 + 1 + 2 + 8 + 2 + 4。
+/// 旧定长头长度：2 + 1 + 1 + 2 + 8 + 2 + 4。**仅 OFF 构型使用**：protobuf 构型没有定长头，
+/// payload 的偏移由 protobuf 自身携带（`kEnvelopeHeaderBytes` 在此构型下为 0）。
+#if defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF
+inline constexpr std::size_t kEnvelopeHeaderBytes = 0;
+#else
 inline constexpr std::size_t kEnvelopeHeaderBytes = 20;
+#endif
 /// 单条消息上限 4 MiB（§3.2）。piece 批量响应也受这条约束。
 inline constexpr std::uint32_t kMaxMessageBytes = 4u << 20;
 
@@ -94,7 +107,11 @@ struct UVPP_API Header {
   std::uint32_t payload_length = 0;
 };
 
-/// 一条完整消息。`payload` 指向解码输入缓冲，不拥有数据。
+/// 一条完整消息。
+///
+/// `payload` 是只读视图：OFF 构型指向解码输入缓冲；protobuf 构型指向 `owned_payload`
+/// （`DecodeEnvelope` 从解析出的消息里搬出来的那份拷贝）。两种情形下 `Envelope` 都必须活得比
+/// `payload` 长，不要把 `payload` 单独存起来。
 struct UVPP_API Envelope {
   std::uint8_t version = kVersion;
   std::uint8_t flags = 0;
@@ -102,6 +119,8 @@ struct UVPP_API Envelope {
   std::uint64_t request_id = 0;
   Status status = Status::kOk;
   std::span<const std::uint8_t> payload;
+  /// protobuf 构型的 payload 宿主；OFF 构型为空。`EncodeEnvelope` 忽略它。
+  std::shared_ptr<const std::string> owned_payload;
 };
 
 struct UVPP_API Limits {
@@ -121,11 +140,12 @@ UVPP_API const char* StatusName(std::uint16_t status) noexcept;
 /// `Status = kUnsupported` 的**同版本**错误消息，而不是静默断连。
 /// 所以 `PeekHeader` 对 `version` 宽容，对 `magic` / 长度 / flags 仍严格。
 ///
-/// 错误：`UV_EPROTO`（短包、magic 不符、flags 非 0、垃圾尾字节）、
-/// `UV_EMSGSIZE`（声明长度或总长越过 `limits`）。
+/// 错误：`UV_EPROTO`（短包、magic 不符、flags 非 0、垃圾尾字节；protobuf 构型为：解析失败、
+/// `flags` 非 0、`msg_type`/`status` 超出 u16）、`UV_EMSGSIZE`（声明长度或总长越过 `limits`）。
 UVPP_API Result<Header> PeekHeader(std::span<const std::uint8_t> in, Limits limits = {});
 
-/// 解码一条完整消息。版本不符返回 `UV_ENOTSUP`；其余错误同 `PeekHeader`。
+/// 解码一条完整消息。版本不符返回 `UV_ENOTSUP`；protobuf 构型下模块不是 `MODULE_INDEX`
+/// 或 `payload_encoding` 不是 0 也返回 `UV_ENOTSUP`；其余错误同 `PeekHeader`。
 ///
 /// 未知 `MessageType` 不报错（前向兼容），由上层决定回 `kUnsupported`。
 UVPP_API Result<Envelope> DecodeEnvelope(std::span<const std::uint8_t> in, Limits limits = {});

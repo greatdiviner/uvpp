@@ -182,7 +182,7 @@ class MessageRegistry {
 | --- | --- | --- | --- |
 | `registry`（S1） | Redis `k=v` 文本记录（`redis_store.h`） | `registry.proto` 的 `NodeInfo` 消息（Redis 值） | P2 |
 | `config`（S2） | Redis 值 `"<entry_rev> <cur_rev> <schema>\n<doc>"` 文本头 + doc 原文 | `config.proto` 的 `ConfigEntry`（doc 仍是不透明 bytes，便于整段校验） | P2 |
-| `index`（S3） | 自定义信封（Magic `0x5550` + MessageType + RequestId + Status + TLV payload）；值编码 `EncodeBlockEntry/FileMeta/ReplicaInfo`（u16 tag + u32 len 定长 TLV） | `index.proto` 值消息 + `Envelope(module=index)` 承载控制消息；**piece 负载保持裸字节**（不二次封装） | P3a ✅ 5.83.0（值）/ P3b（控制消息）|
+| `index`（S3） | 自定义信封（Magic `0x5550` + MessageType + RequestId + Status + TLV payload）；值编码 `EncodeBlockEntry/FileMeta/ReplicaInfo`（u16 tag + u32 len 定长 TLV） | `index.proto` 值消息 + `Envelope(module=index)` 承载控制消息；**piece 负载保持裸字节**（不二次封装） | P3a ✅ 5.83.0（值）/ P3b ✅ 5.84.0（控制消息）|
 | `heat`（S4） | 上报走资源面信封；聚合落 PG（SQL 表不变） | `heat.proto` 上报/查询消息；PG 表结构不动 | P4 |
 | `deploy`（S5） | 任务 payload 走资源面信封 TLV；push/pull 走 `rpc.h` UVR1 | `deploy.proto` Task/Plan/Lease/DeadLetter；push/pull 的 payload 换成 `Envelope` | P4 |
 | `signaling`（S6/S6b/L1） | 对外：Protobuf `SignalingPacket`（L1 计划）；库内：`Envelope` + varint TLV | 对外收敛为 `module=signaling` 的 `Envelope`；库内信封保留（L1 的 Access 转换层） | P5（复用 P1 公共层） |
@@ -204,7 +204,7 @@ class MessageRegistry {
 | **P1** ✅ 5.78.0 | 控制面公共层：`proto/uvpp/v1/{envelope,common}.proto` + `protoc` 生成 + `uvpp::proto`（Envelope/ModulePacket/Registry/上限）；`UVPP_PROTOBUF` 开关；`p2p_wire.h` 保持自有实现（数据面不换） | `include/uvpp/proto/{envelope,registry}.h`、`proto/uvpp/v1/*.proto`、`cmake/modules/proto.cmake`、`scripts/ci/check_proto_frozen.py`、`tests/unit/proto/*` | 往返/坏输入（截断、超上限、未知字段、未知 module）全绿；`protoc` 生成的类型与 `.proto` 一致；`UVPP_PROTOBUF=OFF` 时库仍全量构建与测试通过 |
 | **P2** ✅ 5.80.0 | `registry` + `config` 值编码切 protobuf（registry 双写过渡 / config 双读单写） | `proto/uvpp/v1/{registry,config}.proto`、`src/registry/redis_store.cc`、`src/config/redis_cache.cc`、对应测试 | 新旧值互读、旧写新读不崩、开关 OFF 回到文本编码；S1/S2 既有用例全绿 |
 | **P3a** ✅ 5.83.0 | `pcdn::resource` **值编码**切 protobuf（`BlockEntry`/`FileMeta`，副本骑在旧 TLV 的 `0x00FF` 字段上，双写双读） | `proto/uvpp/v1/index.proto`、`src/pcdn/resource/redis_index.cc`、`include/uvpp/pcdn/resource/wire_proto.h` + `.cc`、测试 | 值往返、副本 optional 保留、旧值双读、4 MiB 上限生效；S3 用例全绿；`WIRE=OFF` 字节不变 |
-| **P3b** | **控制消息**切 protobuf：`resource_protocol.h` 信封退化为 `Envelope(module=index)` 的薄封装，`MessageType`/`Status` 映射到 `index.proto` | `resource_protocol.{h,cc}`、`src/pcdn/resource/{data_plane,index_service,deploy}.cc`、测试 | 控制消息往返、**piece 裸负载不变**、未知字段忽略；S3 既有用例全绿 |
+| **P3b** ✅ 5.84.0 | **控制消息**切 protobuf：`resource_protocol.h` 信封退化为 `uvpp.v1.Envelope(module=MODULE_INDEX)` 的薄封装，`MessageType`→`msg_type`、`Status`→`status` 按数值直传 | `resource_protocol.{h,cc}`、测试 | 控制消息往返、**piece 裸负载不变**、`PeekHeader` 对版本宽容；S3 既有用例全绿 |
 | **P4** | `heat` + `deploy`：上报、规划、任务、租约、死信消息切 protobuf | `proto/uvpp/v1/{heat,deploy}.proto`、`src/pcdn/resource/{heat_aggregate,planner,deploy_dispatcher}.cc`、测试 | S4/S5 用例全绿；任务 payload 双读兼容 |
 | **P5** | `signaling` 对外层收敛 + `rpc.h` payload 换成 `Envelope` | `proto/uvpp/v1/signaling.proto`、`src/signaling/access_session.cc`（L3 内）、`src/rpc/*`、测试 | L1/L3 用例全绿；`rpc` 的 method 兼容用例；旧 `SignalingPacket` 解码器保留一届 |
 | **P6** | `uvppd` 内部角色调用 + 旧编码退役 + 文档收尾 | `apps/uvppd/`、CHANGELOG 退役条目、`docs/PROTOBUF.md` 汇总表、`ARCH` 一章 | 全仓只剩 `uvpp::proto` 一套编解码；`grep -r "EncodeVarint\|tlv::Writer" src/` 无业务侧命中 |
@@ -460,3 +460,41 @@ class MessageRegistry {
 - `UVPP_PROTOBUF=OFF` 默认构型：全量重编 + **1273 tests, 0 failed**（1267 + 上游 v5.81.0 日志路由 6；本批在 OFF 下零行为变化，
   三个 helper 的 `#else` 分支就是原编码）。
 - 层检查：仅既有 `include/uvpp/transport/quic.h` 1 条；头卫哨 270 头。
+
+### P3b（v5.84.0，2026-12-30）资源面控制信封
+
+**交付物**
+
+- `include/uvpp/pcdn/resource/resource_protocol.h`：C++ 接口一字未改，线上换族：
+  `uvpp.v1.Envelope{header{wire_version=1, module=MODULE_INDEX, msg_type, request_id, status, flags,
+  payload_encoding=0}, payload=<裸字节>}`。`Envelope` 新增 `owned_payload`
+  （`std::shared_ptr<const std::string>`）承载解码出的 payload。
+- `src/pcdn/resource/resource_protocol.cc`：按 `UVPP_HAS_PROTOBUF` 分两份实现——
+  ON 走 `v1::Envelope`（用 `CodedInputStream` 裸解析，不用 `proto::Decode`，因为后者一上来就把
+  版本不符报 `UV_ENOTSUP`，而 `PeekHeader` 必须在版本不符时也能交出 header）；OFF 原样保留
+  20 字节定长头编解码器。
+- 测试 `tests/unit/pcdn/test_resource_protocol.cc`：6 条钉死线上字节的用例按构型分流，
+  新增 `envelope_wire_is_uvpp_v1_protobuf_with_raw_payload`、`garbage_prefix_is_rejected`、
+  `payload_truncation_is_rejected`；`bad_magic`、`every_truncated_prefix` 仅 OFF 断言。
+
+**与 §6 计划表的偏差（以落地实现为准）**
+
+- **枚举不搬进 `index.proto`，直接按数值直传 `EnvelopeHeader.msg_type` / `.status`**。
+  计划表写的是「`MessageType`/`Status` 映射到 `index.proto`」；实际做下来发现两边是同一组
+  冻结数值（`0x0010`～`0x0061`、0～18），搬到 proto 里再映射一次等于制造第二份真相，
+  还要为它加一套 `check_proto_frozen` 守护。直传后：抓包对照表不变、日志不变、
+  网关看不到 `msg_type` 的具体语义也不影响路由（`module=MODULE_INDEX` 已经够）。
+- **只做一层信封，不做 `ModulePacket`**。资源面是点对点控制 + 裸负载，没有租户/幂等键需求；
+  再套一层会把 4 MiB 上限和 payload 偏移搞复杂。等 P5 signaling / P6 uvppd 真需要 tenant 时再上第二层。
+- **`payload` 不再是零拷贝**：protobuf 解析必然拷贝 payload，`Envelope::payload` 改为指向
+  `owned_payload`。代价是每次解码多一次 payload 拷贝（`PieceResponse` 最大 4 MiB）；
+  收益是控制头与其它服务统一。若要回到零拷贝，只能让调用方直接持有 `v1::Envelope`——
+  那是 P6「全仓只剩一套编解码」时再评估的事。
+- **`kEnvelopeHeaderBytes` 在 ON 构型取 0**：保留常量名是为了让既有代码（日志里打印"头长度"）
+  不改；语义变成"本构型的定长头长度"，protobuf 自然为 0。
+
+**构建验证**
+
+- ON 树（`UVPP_PROTOBUF=ON` + `WIRE=ON`）：**1219 tests, 0 failed**。
+- OFF 默认树：**1278 tests, 0 failed**（= 1273 + 本批新增的分流用例在 OFF 侧的变体）。
+- 层检查：仍只有既有 `include/uvpp/transport/quic.h` 1 条；头卫哨全绿。

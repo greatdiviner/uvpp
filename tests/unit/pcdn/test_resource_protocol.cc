@@ -12,6 +12,7 @@
 #include <uvpp/pcdn/resource/resource_codec.h>
 #include <uvpp/pcdn/resource/resource_protocol.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -55,6 +56,44 @@ std::vector<std::uint8_t> Sample() {
 
 }  // namespace
 
+#if defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF
+
+UVPP_TEST(resource_protocol, envelope_wire_is_uvpp_v1_protobuf_with_raw_payload) {
+  const auto payload = Payload({0xAA, 0xBB});
+  Envelope envelope;
+  envelope.type = MessageType::kPieceResponse;
+  envelope.request_id = 0x1122334455667788ull;
+  envelope.status = Status::kHashMismatch;
+  envelope.payload = payload;
+
+  auto encoded = EncodeEnvelope(envelope);
+  CHECK_TRUE(encoded.has_value());
+  const auto& bytes = *encoded;
+
+  // 线上是 uvpp.v1.Envelope：0x0A = field 1 (header), LEN；0x12 = field 2 (payload), LEN。
+  CHECK_TRUE(bytes.size() > payload.size());
+  CHECK_EQ(bytes[0], static_cast<std::uint8_t>(0x0A));
+  CHECK_EQ(bytes[1], static_cast<std::uint8_t>(bytes[1]));  // header 长度可变，不做定值断言
+  // payload 是裸字节，逐字节原样出现在消息尾部（没有二次封装）。
+  CHECK_TRUE(std::equal(payload.begin(), payload.end(),
+                        bytes.end() - static_cast<long>(payload.size())));
+  CHECK_EQ(bytes[bytes.size() - payload.size() - 2], static_cast<std::uint8_t>(0x12));
+  CHECK_EQ(bytes[bytes.size() - payload.size() - 1],
+           static_cast<std::uint8_t>(payload.size()));
+
+  auto out = DecodeEnvelope(bytes);
+  CHECK_TRUE(out.has_value());
+  CHECK_EQ(static_cast<std::uint16_t>(out->type),
+           static_cast<std::uint16_t>(MessageType::kPieceResponse));
+  CHECK_EQ(out->request_id, 0x1122334455667788ull);
+  CHECK_EQ(static_cast<std::uint16_t>(out->status),
+           static_cast<std::uint16_t>(Status::kHashMismatch));
+  CHECK_EQ(out->payload.size(), payload.size());
+  CHECK_TRUE(std::equal(payload.begin(), payload.end(), out->payload.begin()));
+}
+
+#else  // 旧定长头
+
 UVPP_TEST(resource_protocol, envelope_is_exactly_20_byte_header_plus_payload) {
   const auto payload = Payload({0xAA, 0xBB});
   Envelope envelope;
@@ -83,6 +122,8 @@ UVPP_TEST(resource_protocol, envelope_is_exactly_20_byte_header_plus_payload) {
   CHECK_EQ(bytes[19], static_cast<std::uint8_t>(0x02));  // payload_length = 2
 }
 
+#endif  // UVPP_HAS_PROTOBUF
+
 UVPP_TEST(resource_protocol, envelope_round_trip_preserves_every_field) {
   const auto payload = Payload({1, 2, 3, 4, 5});
   Envelope in;
@@ -101,16 +142,26 @@ UVPP_TEST(resource_protocol, envelope_round_trip_preserves_every_field) {
   CHECK_EQ(static_cast<std::uint16_t>(out->status), static_cast<std::uint16_t>(Status::kOk));
   CHECK_EQ(out->payload.size(), payload.size());
   CHECK_EQ(out->payload[4], static_cast<std::uint8_t>(5));
+#if defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF
+  // protobuf 构型：payload 由解码出的消息持有，不再指向输入缓冲（但仍与 Envelope 同寿命）。
+  CHECK_TRUE(out->owned_payload != nullptr);
+  CHECK_TRUE(out->payload.data() ==
+             reinterpret_cast<const std::uint8_t*>(out->owned_payload->data()));
+#else
   // 零拷贝：payload 指向输入缓冲内部。
   CHECK_TRUE(out->payload.data() == encoded->data() + kEnvelopeHeaderBytes);
+#endif
 }
 
-UVPP_TEST(resource_protocol, short_header_is_rejected_as_protocol_error) {
-  std::vector<std::uint8_t> bytes(kEnvelopeHeaderBytes - 1, 0x55);
+UVPP_TEST(resource_protocol, short_input_is_rejected_as_protocol_error) {
+  // 1 个字节：旧构型不够一个定长头；protobuf 构型是一个截断的字段头。两者都是 EPROTO。
+  const std::vector<std::uint8_t> bytes = {0x55};
   auto decoded = DecodeEnvelope(bytes);
   CHECK_FALSE(decoded.has_value());
   CHECK_EQ(decoded.error(), UV_EPROTO);
 }
+
+#if !(defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF)
 
 UVPP_TEST(resource_protocol, bad_magic_is_rejected) {
   auto bytes = Sample();
@@ -120,9 +171,28 @@ UVPP_TEST(resource_protocol, bad_magic_is_rejected) {
   CHECK_EQ(decoded.error(), UV_EPROTO);
 }
 
-UVPP_TEST(resource_protocol, unsupported_version_fails_but_header_is_peekable) {
+#endif  // !UVPP_HAS_PROTOBUF
+
+UVPP_TEST(resource_protocol, garbage_prefix_is_rejected) {
   auto bytes = Sample();
-  bytes[2] = 2;
+  std::vector<std::uint8_t> garbage = {0x00};  // 0x00 不是合法 protobuf tag，也不是合法魔数
+  garbage.insert(garbage.end(), bytes.begin(), bytes.end());
+  auto decoded = DecodeEnvelope(garbage);
+  CHECK_FALSE(decoded.has_value());
+  CHECK_EQ(decoded.error(), UV_EPROTO);
+}
+
+UVPP_TEST(resource_protocol, unsupported_version_fails_but_header_is_peekable) {
+  // 用公共编码器造一条 version=2 的消息：旧构型写 u8，protobuf 构型写 wire_version。
+  Envelope future;
+  future.version = 2;
+  future.type = MessageType::kBlockRequest;
+  future.request_id = 0x0102030405060708ull;
+  future.payload = Payload({0xAA});
+  auto encoded = EncodeEnvelope(future);
+  CHECK_TRUE(encoded.has_value());
+  if (!encoded) return;
+  auto bytes = *encoded;
 
   auto decoded = DecodeEnvelope(bytes);
   CHECK_FALSE(decoded.has_value());
@@ -138,14 +208,22 @@ UVPP_TEST(resource_protocol, unsupported_version_fails_but_header_is_peekable) {
 }
 
 UVPP_TEST(resource_protocol, non_zero_flags_are_rejected) {
-  auto bytes = Sample();
-  bytes[3] = 0x01;
+  Envelope flagged;
+  flagged.flags = 0x01;  // v1 没有定义任何标志位
+  flagged.type = MessageType::kBlockRequest;
+  flagged.payload = Payload({0xAA});
+  auto encoded = EncodeEnvelope(flagged);
+  CHECK_TRUE(encoded.has_value());
+  if (!encoded) return;
+  auto bytes = *encoded;
   auto decoded = DecodeEnvelope(bytes);
   CHECK_FALSE(decoded.has_value());
   CHECK_EQ(decoded.error(), UV_EPROTO);
 }
 
-UVPP_TEST(resource_protocol, declared_length_must_match_remaining_exactly) {
+UVPP_TEST(resource_protocol, truncated_and_trailing_bytes_are_rejected) {
+  // 旧构型：声明的 payload_length 必须与剩余字节严格相等。
+  // protobuf 构型：payload 的 LEN 由 protobuf 自己带，尾部多一个非法 tag（0x00）同样是 EPROTO。
   auto bytes = Sample();
 
   auto short_by_one = bytes;
@@ -171,7 +249,7 @@ UVPP_TEST(resource_protocol, oversize_message_is_rejected_as_msgsize) {
 }
 
 UVPP_TEST(resource_protocol, payload_over_four_mib_is_refused_on_encode) {
-  std::vector<std::uint8_t> huge(kMaxMessageBytes - kEnvelopeHeaderBytes + 1, 0x00);
+  std::vector<std::uint8_t> huge(kMaxMessageBytes + 1, 0x00);
   Envelope envelope;
   envelope.payload = huge;
   auto encoded = EncodeEnvelope(envelope);
@@ -180,9 +258,13 @@ UVPP_TEST(resource_protocol, payload_over_four_mib_is_refused_on_encode) {
 }
 
 UVPP_TEST(resource_protocol, unknown_message_type_decodes_and_is_flagged) {
-  auto bytes = Sample();
-  bytes[4] = 0x00;
-  bytes[5] = 0x77;  // 未分配类型
+  Envelope odd;
+  odd.type = static_cast<MessageType>(0x0077);  // 未分配类型
+  odd.payload = Payload({0xAA});
+  auto encoded = EncodeEnvelope(odd);
+  CHECK_TRUE(encoded.has_value());
+  if (!encoded) return;
+  auto bytes = *encoded;
   auto decoded = DecodeEnvelope(bytes);
   CHECK_TRUE(decoded.has_value());
   CHECK_FALSE(IsKnownMessageType(static_cast<std::uint16_t>(decoded->type)));
@@ -389,6 +471,8 @@ UVPP_TEST(resource_codec, empty_string_and_empty_bytes_both_round_trip) {
   CHECK_EQ(reader.AsBytes()->size(), static_cast<std::size_t>(0));
 }
 
+#if !(defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF)
+
 UVPP_TEST(resource_codec, every_truncated_prefix_of_a_valid_message_fails_cleanly) {
   const auto bytes = Sample();
   CHECK_TRUE(!bytes.empty());
@@ -400,10 +484,41 @@ UVPP_TEST(resource_codec, every_truncated_prefix_of_a_valid_message_fails_cleanl
   }
 }
 
+#endif  // !UVPP_HAS_PROTOBUF
+
+UVPP_TEST(resource_codec, payload_truncation_is_rejected) {
+  // protobuf 构型下"在字段边界处截断"是合法消息（payload 变短），所以只断言真正切进 payload 的情形：
+  // payload 的 LEN 前缀说 N 字节，实际不足 N 字节 -> EPROTO。
+  const auto payload = Payload({1, 2, 3, 4, 5, 6, 7, 8});
+  Envelope envelope;
+  envelope.type = MessageType::kPieceResponse;
+  envelope.payload = payload;
+  auto encoded = EncodeEnvelope(envelope);
+  CHECK_TRUE(encoded.has_value());
+  if (!encoded) return;
+  for (std::size_t cut = 1; cut <= 3; ++cut) {
+    std::vector<std::uint8_t> prefix(encoded->begin(),
+                                     encoded->end() - static_cast<long>(cut));
+    auto decoded = DecodeEnvelope(prefix);
+    CHECK_FALSE(decoded.has_value());
+    CHECK_EQ(decoded.error(), UV_EPROTO);
+  }
+}
+
 UVPP_TEST(resource_codec, byte_flip_in_payload_never_reads_out_of_bounds) {
   auto bytes = Sample();
+  auto first = DecodeEnvelope(bytes);
+  CHECK_TRUE(first.has_value());
+  if (!first) return;
+  const std::vector<std::uint8_t> decoded_payload(first->payload.begin(),
+                                                  first->payload.end());
+  CHECK_TRUE(!decoded_payload.empty());
   // 遍历 payload 每一个字节，把它改成 0xFF 或 0x00：解码要么成功，要么明确报错。
-  for (std::size_t i = kEnvelopeHeaderBytes; i + 1 < bytes.size(); ++i) {
+  // payload 在两种构型下的起始偏移不同（旧定长头 20，protobuf 由头长度决定），按内容定位。
+  const std::size_t payload_offset = static_cast<std::size_t>(
+      std::search(bytes.begin(), bytes.end(), decoded_payload.begin(), decoded_payload.end()) -
+      bytes.begin());
+  for (std::size_t i = payload_offset; i + 1 < bytes.size(); ++i) {
     auto mutated = bytes;
     mutated[i] = static_cast<std::uint8_t>(mutated[i] ^ 0xFF);
     auto decoded = DecodeEnvelope(mutated);

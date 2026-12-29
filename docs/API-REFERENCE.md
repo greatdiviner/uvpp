@@ -2411,6 +2411,25 @@ SET uvpp:config:doc:<ns>:<key> <0x00 || v1::ConfigCacheValue> PX <ttl>
 用例：`tests/unit/registry/test_registry_wire_proto.cc`（6 项）、`tests/unit/config/test_config_wire_proto.cc`（6 项），
 仅 `UVPP_WIRE_PROTOBUF=1` 时编入 `uvpp_tests`。
 
+### 资源面控制信封：`resource_protocol.h`（P3b，`UVPP_PROTOBUF`）
+
+`pcdn::resource` 的控制信封按构型两态，**C++ 接口不变**（`Header`/`Envelope`/`PeekHeader`/
+`DecodeEnvelope`/`EncodeEnvelope`）：
+
+| 构型 | 线上格式 |
+| --- | --- |
+| `UVPP_PROTOBUF=ON` | `uvpp.v1.Envelope{header{wire_version=1, module=MODULE_INDEX, msg_type, request_id, status, flags, payload_encoding=0}, payload=<裸字节>}` |
+| `UVPP_PROTOBUF=OFF` | `Magic u16=0x5550 | Version u8 | Flags u8 | MessageType u16 | RequestId u64 | Status u16 | PayloadLength u32` + payload |
+
+- `MessageType`（`0x0010`～`0x0061`）数值直传 `msg_type`，`Status`（0～18）直传 `status`；两个枚举的值不变。
+- **payload 不二次封装**：块/片裸字节原样作为 `Envelope.payload`（`PLAN-PROTOBUF` §9 例外）。
+- protobuf 构型下 `Envelope::payload` 指向新增的 `Envelope::owned_payload`
+  （`shared_ptr<const std::string>`），与 `Envelope` 同寿命；OFF 构型仍指向输入缓冲（零拷贝）。
+- `kEnvelopeHeaderBytes`：OFF 为 20，ON 为 0；`kMagic` 仅 OFF 构型上线。
+- 错误：`PeekHeader` 对 `wire_version` 宽容（便于回同版本 `kUnsupported`）；`flags != 0`、
+  `msg_type`/`status` 超 u16、垃圾/截断字节 → `UV_EPROTO`；超 `Limits::max_message_bytes` → `UV_EMSGSIZE`；
+  `DecodeEnvelope` 另把版本不符、`module != MODULE_INDEX`、`payload_encoding != 0` 判 `UV_ENOTSUP`。
+
 ### 值编码：pcdn 资源索引（P3a，`UVPP_WIRE_PROTOBUF`，默认 ON）
 
 `pcdn::resource` 的 Redis 索引值（`BlockEntry` / `FileMeta`）在旧 TLV 记录尾部追加一份

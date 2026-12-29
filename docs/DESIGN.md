@@ -6003,3 +6003,31 @@ config 是 `"<rev> <cur> <schema>\n<doc>"`）。这套文本在三处吃亏：�
 
 **presence**：`verified`/`load`/`priority`/`capability_flags` 等 `std::optional` 字段用
 `U8Value`/`U32Value`/`U64Value` 包装（protoc 3.12 不支持 proto3 `optional`），保证"没设"与"设成 0"可分。
+
+### v5.84.0：资源面控制信封切 protobuf（PLAN-PROTOBUF §5 P3b）
+
+**问题**：`resource_protocol.h` 自造 20 字节定长头（`Magic 0x5550 | Version | Flags | MessageType |
+RequestId | Status | PayloadLength`），与其它控制面服务各写一套信封。P3b 把它收进统一信封。
+
+**做法**：同一套 C++ 接口，两种线上格式——
+
+    uvpp.v1.Envelope {
+      header { wire_version = 1, module = MODULE_INDEX,
+               msg_type = <MessageType 数值>, request_id, status = <Status 数值>,
+               flags = 0, payload_encoding = 0 }
+      payload = <块/片裸字节，不二次封装>
+    }
+
+`MessageType`（`0x0010`～`0x0061`）与 `Status`（0～18）**按数值直传**：把枚举搬进 `index.proto`
+等于造第二份真相，还得为它加一套冻结守护；直传后抓包对照表、日志、既有实现对照都不变。
+
+**只做一层信封**：资源面是点对点控制 + 裸负载，没有租户/幂等键需求，不套 `ModulePacket`；
+第二层留到 P5 signaling / P6 uvppd 真需要 tenant 时再上。
+
+**PeekHeader 必须绕过 `proto::Decode`**：后者一上来就把 `wire_version != 1` 判成 `UV_ENOTSUP`，
+而 `PeekHeader` 的用途正是在版本不符时也把 header 交出来，好回一条同版本的 `kUnsupported`。
+所以 ON 构型用 `CodedInputStream` 裸解析，版本判定只放在 `DecodeEnvelope`。
+
+**payload 不再是零拷贝**：protobuf 解析必然拷贝，`Envelope` 新增 `owned_payload` 承载这份拷贝，
+`payload` 指向它；OFF 构型仍零拷贝指向输入。若将来要回零拷贝，正确做法是让调用方直接持有
+`v1::Envelope`，而不是让 `Envelope` 再借一份 span。
