@@ -604,7 +604,7 @@ bool ValidFlatSegment(std::string_view s) noexcept {
   if (s.empty() || s == "." || s == ".." || s.size() > 96) return false;
   for (const char c : s) {
     const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                    c == '_' || c == '-';
+                    c == '_' || c == '-' || c == '.';
     if (!ok) return false;
   }
   return true;

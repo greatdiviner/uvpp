@@ -1687,7 +1687,7 @@ uvpp::log::Info("misc.boot", "up");        // -> logs/default.worker.20261229.1.
 // 写满 1 MiB → logs/conn.worker.20261229.2.log；超 3 MiB 配额 → 最旧的 .1.log 变成 .1.log.zip
 ```
 
-落地要点：同一 `(process, module)` 在同一个 `directory` 下每个进程只能有一个该名字的实例；文件名里的 `module`/`process` 只允许 `[A-Za-z0-9_-]`；`MmapSink` 仍是独立可选方案（mmap 文件在 `<cache_dir>/<name_prefix>.mmap`）；`{pid}` 只留作排查字段，不用于需要跨重启稳定的文件名。
+落地要点：同一 `(process, module)` 在同一个 `directory` 下每个进程只能有一个该名字的实例；文件名里的 `module`/`process` 只允许 `[A-Za-z0-9._-]`（`.` 与 `ProcessName()` 的字符集一致）；`MmapSink` 仍是独立可选方案（mmap 文件在 `<cache_dir>/<name_prefix>.mmap`）；`{pid}` 只留作排查字段，不用于需要跨重启稳定的文件名。
 
 可运行示例见 `examples/observability/log_routing.cc`（`uvpp_example_log_routing`，v5.82.0 起展示平铺配额布局）。
 

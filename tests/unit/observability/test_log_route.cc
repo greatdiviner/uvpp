@@ -549,6 +549,31 @@ UVPP_TEST(log_route, flat_file_sink_100b_file_230b_quota_exact_generations) {
   CHECK_TRUE(SetProcessName("main"));
 }
 
+UVPP_TEST(log_route, flat_file_sink_accepts_dotted_process_name) {
+  const auto root = UniqueDir("flatdot");
+  CHECK_TRUE(SetProcessName("svc.worker"));
+  FlatFileSink::Options options;
+  options.directory = root.string();
+  options.module = "a";
+  options.process = std::string(ProcessName());  // 含 '.' 的稳定进程名
+  options.file.pattern = "{message}";
+  options.file.flush_each = true;
+  auto created = FlatFileSink::Create(options);
+  CHECK_TRUE(created);
+  if (!created) {
+    CHECK_TRUE(SetProcessName("main"));
+    return;
+  }
+  Logger logger(Level::kTrace, created->get());
+  CHECK_EQ(logger.Info("conn.a", "dot-line"), 0);
+  (*created)->Close();
+  const std::filesystem::path file = root / ("a.svc.worker." + CurrentDate() + ".1.log");
+  CHECK_TRUE(std::filesystem::exists(file));
+  CHECK_TRUE(ReadFile(file).find("dot-line") != std::string::npos);
+  RemoveDir(root);
+  CHECK_TRUE(SetProcessName("main"));
+}
+
 UVPP_TEST(log_route, flat_file_sink_resumes_existing_file_after_restart) {
   const auto root = UniqueDir("flatresume");
   CHECK_TRUE(SetProcessName("worker"));
