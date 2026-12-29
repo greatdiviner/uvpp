@@ -757,6 +757,9 @@ struct FlatFileSink::Impl {
     }
     closed_bytes = 0;
     for (const ActiveFile& f : closed_files) closed_bytes += f.size;
+    // 启动时立即按当前配额回收一次：上次异常退出/配额调小后，残留的旧 .log
+    // 不必等到下一次 Write 才被压缩或删除。
+    EnforceQuotaLocked(0);
     PurgeArchivesLocked();
   }
 

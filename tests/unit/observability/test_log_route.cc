@@ -549,6 +549,65 @@ UVPP_TEST(log_route, flat_file_sink_100b_file_230b_quota_exact_generations) {
   CHECK_TRUE(SetProcessName("main"));
 }
 
+UVPP_TEST(log_route, flat_file_sink_enforces_lowered_quota_on_startup) {
+  // 先以大配额写出 20 个未压缩 .log；再用 230 字节配额重启同一个目录，
+  // Create 时应立即把旧文件回收成 .log.zip，只留下 .19.log/.20.log（82+82=164）。
+  const auto root = UniqueDir("flatstartup");
+  CHECK_TRUE(SetProcessName("worker"));
+  FlatFileSink::Options options;
+  options.directory = root.string();
+  options.module = "a";
+  options.process = "b";
+  options.file_bytes = 100;
+  options.quota_bytes = 100000;  // 首次：不触发压缩
+  options.compress_old = true;
+  options.file.pattern = "{message}";
+  const std::string payload(38, 'x');
+  {
+    auto first = FlatFileSink::Create(options);
+    CHECK_TRUE(first);
+    if (!first) return;
+    Logger logger(Level::kTrace, first->get());
+    for (int i = 0; i < 40; ++i) {
+      CHECK_EQ(logger.Info("conn.a", payload + std::to_string(i)), 0);
+    }
+    const FlatFileSink::Stats first_stats = (*first)->stats();
+    CHECK_EQ(first_stats.compressed, std::uint64_t{0});
+    CHECK_EQ(first_stats.rotated, std::uint64_t{19});
+    (*first)->Close();
+  }
+  options.quota_bytes = 230;
+  auto reopened = FlatFileSink::Create(options);
+  CHECK_TRUE(reopened);
+  if (reopened) {
+    const FlatFileSink::Stats stats = (*reopened)->stats();
+    CHECK_EQ(stats.compressed, std::uint64_t{18});
+    CHECK_EQ(stats.compress_failed, std::uint64_t{0});
+    (*reopened)->Close();
+
+    const std::string prefix = "a.b." + CurrentDate() + ".";
+    std::size_t active_logs = 0;
+    std::size_t zips = 0;
+    std::uint64_t active_bytes = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(root)) {
+      const std::string name = entry.path().filename().string();
+      if (name == prefix + "19.log" || name == prefix + "20.log") {
+        ++active_logs;
+        active_bytes += entry.file_size();
+      } else if (name.size() > 8 && name.substr(name.size() - 8) == ".log.zip") {
+        ++zips;
+      } else {
+        CHECK_TRUE(false);
+      }
+    }
+    CHECK_EQ(active_logs, std::size_t{2});
+    CHECK_EQ(zips, std::size_t{18});
+    CHECK_EQ(active_bytes, std::uint64_t{164});
+  }
+  RemoveDir(root);
+  CHECK_TRUE(SetProcessName("main"));
+}
+
 UVPP_TEST(log_route, flat_file_sink_accepts_dotted_process_name) {
   const auto root = UniqueDir("flatdot");
   CHECK_TRUE(SetProcessName("svc.worker"));
