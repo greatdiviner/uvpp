@@ -70,6 +70,13 @@ struct UVPP_API P2pXquicOptions {
   /// xquic's own packet ceiling.  Must be >= 1200 (the RFC 9000 Initial-padding
   /// floor); the adapter refuses a smaller Attach() cap outright.
   std::size_t max_packet_size = kP2pQuicMaxDatagramBytes;
+  /// How many ack-eliciting packets may arrive before an ACK is emitted; 0 keeps
+  /// xquic's own default (2).  The bench on 16 MiB single-stream transfers
+  /// shows 8-16 as where the curve flattens: 8 cuts ACK datagrams by ~25% and
+  /// CPU by ~19% (34.5 -> 27.9 cpu-ms/MiB) against 2.  The cost of raising it is
+  /// a slower loss signal: a lost packet is still ACKed by the ACK timer when
+  /// traffic pauses, so interactive traffic can leave this at 0 if it wants.
+  std::uint32_t ack_frequency = 8;
 };
 
 class P2pXquicBackend;

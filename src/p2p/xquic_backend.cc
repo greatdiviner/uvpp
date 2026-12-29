@@ -732,6 +732,7 @@ Result<std::shared_ptr<P2pXquicBackend>> P2pXquicBackend::Create(Loop* loop,
   d.conn_settings.init_idle_time_out = 60000;
   d.conn_settings.idle_time_out = 30000;
   d.conn_settings.max_pkt_out_size = d.send_cap;
+  if (d.options.ack_frequency != 0) d.conn_settings.ack_frequency = d.options.ack_frequency;
   if (d.server_side) {
     // Server-side defaults apply to every accepted connection; without them the
     // per-connection idle timer is armed with a zero interval and the first

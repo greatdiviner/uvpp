@@ -248,22 +248,32 @@ bool RunOne(const Kind& kind, const std::string& cert, const std::string& key, s
   std::uint64_t queued = 0;
   std::uint64_t progress = 0;
   int stalls = 0;
+
+  const bool prof = std::getenv("UVPP_QBENCH_PROF") != nullptr;
+  auto ns = []() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+  long long t_queue = 0, t_pump_c = 0, t_del_c = 0, t_pump_s = 0, t_del_s = 0, t_drain = 0;
   while (received < target) {
     ++rounds;
     // Fill the stream.  QueueStreamData returns 0 for "accepted" and UV_EAGAIN
     // when the backend's own buffer is full; both are normal, the difference is
     // that the second one needs a pump round before anything more is accepted.
     const std::size_t before = queued;
+    long long t0 = prof ? ns() : 0;
     while (queued < target) {
       const int rc = kind.queue(**client, 0,
                                 std::string_view(payload.data(), payload.size()), false);
       if (rc != 0) break;
       queued += payload.size();
     }
+    long long t1 = prof ? ns() : 0;
     kind.pump(**client);
+    long long t2 = prof ? ns() : 0;
     DeliverAll(&cw);
+    long long t3 = prof ? ns() : 0;
     kind.pump(**server);
+    long long t4 = prof ? ns() : 0;
     DeliverAll(&sw);
+    long long t5 = prof ? ns() : 0;
     if (auto st = (*server)->stream()) {
       for (int i = 0; i < 8192; ++i) {
         const DrainStep step = DrainOnce(st.get());
@@ -277,6 +287,11 @@ bool RunOne(const Kind& kind, const std::string& cert, const std::string& key, s
         ++chunks;
         if (received >= target) break;
       }
+    }
+    if (prof) {
+      long long t6 = ns();
+      t_queue += t1 - t0; t_pump_c += t2 - t1; t_del_c += t3 - t2;
+      t_pump_s += t4 - t3; t_del_s += t5 - t4; t_drain += t6 - t5;
     }
     if (std::getenv("UVPP_QBENCH_DEBUG") && rounds <= 3) {
       std::fprintf(stderr, "[%s] round=%llu queued=%llu received=%llu\n", kind.name, (unsigned long long)rounds,
@@ -309,10 +324,12 @@ bool RunOne(const Kind& kind, const std::string& cert, const std::string& key, s
   row->wire_bytes = cw.wire_bytes + sw.wire_bytes;
   row->wire_overhead = received > 0 ? static_cast<double>(row->wire_bytes) / received : 0;
 
-  if (std::getenv("UVPP_QBENCH_DEBUG") != nullptr) {
+  if (std::getenv("UVPP_QBENCH_DEBUG") != nullptr && prof != false) {
     std::fprintf(stderr, "[%s] rounds=%llu queues=%llu chunks=%llu stalls=%d recv=%llu\n",
                  kind.name, (unsigned long long)rounds, (unsigned long long)queues,
                  (unsigned long long)chunks, stalls, (unsigned long long)received);
+    std::fprintf(stderr, "[%s] ms: queue=%.0f pump_c=%.0f del_c=%.0f pump_s=%.0f del_s=%.0f drain=%.0f\n",
+                 kind.name, t_queue / 1e6, t_pump_c / 1e6, t_del_c / 1e6, t_pump_s / 1e6, t_del_s / 1e6, t_drain / 1e6);
   }
   (*client)->Close();
   (*server)->Close();
@@ -412,28 +429,36 @@ int main(int argc, char** argv) {
   std::printf("%-10s %10s %10s %12s %10s %10s %10s %8s\n", "backend", "MiB/s", "sec", "datagrams",
               "user ms", "sys ms", "cpu/MiB", "wire/pay");
 
-  std::vector<Row> best;
-  for (const Kind& kind : Kinds()) {
-    Row chosen;
-    bool have = false;
-    for (int r = 0; r < repeat; ++r) {
+  // Rounds alternate across the backends (A B C A B C ...) rather than running
+  // one backend to completion first: this box is a shared 2-vCPU VM whose
+  // background load drifts by 2-3x over a minute, so a block-per-backend order
+  // would hand whichever backend ran first a different machine than the last.
+  const std::vector<Kind> kinds = Kinds();
+  std::vector<Row> best(kinds.size());
+  std::vector<bool> have(kinds.size(), false);
+  for (int r = 0; r < repeat; ++r) {
+    for (std::size_t i = 0; i < kinds.size(); ++i) {
       Row row;
-      if (!RunOne(kind, cert, key, mib, chunk_kib * 1024, &row)) continue;
-      if (!have || row.mib_per_s > chosen.mib_per_s) chosen = row;
-      have = true;
+      if (!RunOne(kinds[i], cert, key, mib, chunk_kib * 1024, &row)) continue;
+      if (!have[i] || row.mib_per_s > best[i].mib_per_s) best[i] = row;
+      have[i] = true;
     }
-    if (!have) {
-      std::printf("%-10s  build or handshake failed\n", kind.name);
+  }
+  bool any = false;
+  for (std::size_t i = 0; i < kinds.size(); ++i) {
+    if (!have[i]) {
+      std::printf("%-10s  build or handshake failed\n", kinds[i].name);
       continue;
     }
+    any = true;
+    const Row& chosen = best[i];
     std::printf("%-10s %10.1f %10.3f %12llu %10.1f %10.1f %10.2f %8.3f\n", chosen.name.c_str(),
                 chosen.mib_per_s, chosen.seconds,
                 static_cast<unsigned long long>(chosen.datagrams), chosen.user_ms, chosen.sys_ms,
                 chosen.cpu_ms_per_mib, chosen.wire_overhead);
-    best.push_back(chosen);
   }
 
   std::remove(cert.c_str());
   std::remove(key.c_str());
-  return best.empty() ? 1 : 0;
+  return any ? 0 : 1;
 }

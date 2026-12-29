@@ -85,6 +85,29 @@ recording rather than hiding:
 
 Two workers on this 2-vCPU box (`examples/web/pooled_ws_server.cc`, `LoopPool` + `SO_REUSEPORT`, WS echo 4 KiB, 32 connections x 32-deep pipeline): 1 worker 446k QPS, 2 workers 509k QPS (+14%), CPU per message flat at 1.80 vs 1.98 µs, worker CPU split 53/47. uWebSockets' equivalent went 419k -> 469k. The slope is small because the client shares the same two cores: at 1.98 (server) + 1.13 (client) µs per message two cores cap out near 645k QPS, and 509k is 79% of that. A 4-core box is still what a scaling verdict needs (`docs/BENCH-E2E.md`). Both pooled examples now drain on `SIGTERM` - stop accepting, send close `1001` or half-close, wait out `--grace-ms`, then stop the worker - and `scripts/scale-matrix.sh` runs the 1x1 / 1xN / Nx1 / NxN shapes against one port (`docs/SCALING.md`).
 
+## QUIC: two ways it rides UDP, and which stack to pick
+
+QUIC shows up in two roles with different sockets underneath, and they should not be confused:
+
+- **Signaling** (`quic::Client` / `quic::Server` / `quic::Session`, msquic): the client's raw UDP socket does not bind a fixed port; it connects straight to the signaling service's QUIC endpoint, and the payload on the wire is bare QUIC with no extra header.
+- **P2P data path** (`p2p`, `P2pQuicBackend`): QUIC shares one raw UDP socket with STUN and KCP, so a 2-byte prefix is inserted before every QUIC payload — byte 0 is a magic that keeps it from colliding with STUN's standard header, byte 1 is the protocol type used to route the payload (KCP, QUIC, ...). The stack never sees the prefix: the socket owner adds it on send and strips it before `FeedDatagram()`.
+
+Three interchangeable backends sit behind `P2pQuicBackend` for the P2P role — picoquic, ngtcp2 and xquic. None of them owns a socket, each is off by default (build flags `UVPP_PICOQUIC` / `UVPP_NGTCP2` / `UVPP_XQUIC`), and all three have the same shape: inbound via `FeedDatagram()`, outbound via the `Attach().send` callback (`docs/QUIC-SHARED-SOCKET.md`).
+
+### Which stack to pick
+
+`uvpp_bench_quic_backends` (built with `UVPP_BUILD_BENCHMARKS=ON` and at least one backend) puts the three backends in one process with **no socket in the loop**: each side's `send` queues the datagram, and the next round feeds it to the peer through `FeedDatagram()`. What it measures is the adapter plus the QUIC stack's own CPU cost — TLS 1.3 record layer, framing, ACKs, stream bookkeeping — and nothing else. It is not a network benchmark.
+
+Method: 16 MiB one-way stream, 16 KiB chunks, 2-vCPU VM, 5 rounds alternating A B C A B C (background load on this box drifts 2–3x over a minute, so a block-per-backend order would compare different machines); the best round per backend is shown.
+
+| Backend | Throughput | CPU per MiB | Relative CPU | 16 MiB datagrams | wire/pay | Active path migration |
+| --- | --- | --- | --- | --- | --- | --- |
+| **ngtcp2** | **35.5 MiB/s** | **27.8 ms** | **1.00x** | 22 676 | 1.070 | yes |
+| picoquic | 24.2 MiB/s | 38.1 ms | 1.37x | 15 038 | 1.032 | yes |
+| xquic | 9.9 MiB/s | 100.0 ms | 3.60x | 16 044 | 1.036 | no (`Migrate()` → `UV_ENOTSUP`) |
+
+**Verdict: ngtcp2 first, picoquic second, xquic last.** Read the ratios, not the absolute numbers: absolute values move with the host's background load, while the ordering and the ~1.4x / ~3.6x CPU gaps held across repeated alternating runs. xquic's cost is inside its own `xqc_engine_main_logic` and ACK handling, not in the adapter's copies; raising `P2pXquicOptions::ack_frequency` (default 8, 0 keeps xquic's 2) trims ACK traffic and CPU on bulk transfers but leaves the gap in the same order of magnitude. xquic has no proactive path probe, so its `Migrate()` fails closed while ngtcp2 and picoquic support it. All three sit behind the same `P2pQuicBackend` interface, so choosing is a one-line change; the bench also found and fixed two real bugs (ngtcp2 never returned flow-control credit, xquic stranded data queued past one window), see section 8 of `docs/QUIC-SHARED-SOCKET.md`.
+
 ## How it differs from other libraries
 
 In one line: **a C++23 coroutine network stack on top of libuv**, not "yet another RAII wrapper". Beyond TCP/UDP/pipe/KCP/HTTP/WS it ships ICE/STUN/TURN traversal, a signaling channel and a PCDN block cache — three things the C++ ecosystem has no drop-in replacement for. The mental model is Go's: `net.Dialer` maps to `Dialer`, `pion` to `ice::Agent`, `http.Server` to `http::Server`.

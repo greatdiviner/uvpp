@@ -240,15 +240,22 @@ cap < 1200 fail closed、`Migrate()` 明确拒绝且链路仍可用、2 MiB 单�
 下一轮再读——不能对挂起的帧手动 resume，后端自己的 `Wake()` 也会 resume 同一个句柄。没有进度的轮次
 睡 100 µs，让协议栈基于墙钟的 ACK 延迟 / PTO 定时器有机会触发。
 
-用法：`uvpp_bench_quic_backends [--mib 16] [--chunk 16] [--rounds 3]`（`UVPP_QBENCH_DEBUG=1` 打印每轮
-进度）。指标为 MiB/s、user/sys ms、cpu-ms/MiB、报文数与 `wire/pay`（线上字节 / 有效载荷字节）。
-实测（16 MiB、16 KiB 分块、2 核机器、单轮）：
+用法：`uvpp_bench_quic_backends [--mib 16] [--chunk 16] [--rounds 5]`（`UVPP_QBENCH_DEBUG=1` 打印每轮
+进度，`UVPP_QBENCH_PROF=1` 打印各阶段耗时）。指标为 MiB/s、user/sys ms、cpu-ms/MiB、报文数与
+`wire/pay`（线上字节 / 有效载荷字节）。轮次按 A B C A B C 交替而不是一个后端跑完再换下一个：这台
+2 vCPU 机器的后台负载一分钟内会漂 2–3 倍，分块跑等于拿不同的机器作对比。实测（16 MiB、16 KiB
+分块、2 核机器、5 个交替轮次取最好，xquic 为默认 `ack_frequency=8`）：
 
-| 后端 | MiB/s | cpu-ms/MiB | datagrams | wire/pay |
-|---|---|---|---|---|
-| picoquic | 21.5 | 43.0 | 15037 | 1.032 |
-| ngtcp2 | 34.6 | 28.5 | 22450 | 1.068 |
-| xquic | 7.2 | 138.3 | 21383 | 1.048 |
+| 后端 | MiB/s | cpu-ms/MiB | 相对 CPU | datagrams | wire/pay |
+|---|---|---|---|---|---|
+| ngtcp2 | 35.5 | 27.8 | 1.00x | 22676 | 1.070 |
+| picoquic | 24.2 | 38.1 | 1.37x | 15038 | 1.032 |
+| xquic | 9.9 | 100.0 | 3.60x | 16044 | 1.036 |
+
+绝对值随宿主机负载浮动（同样的代码在不同窗口里整体能差 2–3 倍），排序与相对 CPU 差距稳定。
+`P2pXquicOptions::ack_frequency` 是这轮加的旋钮（默认 8，0 = xquic 原来的 2）：在空载窗口里
+8 相对 2 把 ACK 报文砍掉约 25%、xquic 的 cpu-ms/MiB 从 34.5 降到 27.9；它换的是丢包信号变慢，
+小报文交互场景可以设回 0。
 
 这测的是**适配层 + 协议栈本体的 CPU 代价**（TLS 1.3 记录层、帧封装、ACK、流记账），不是网络基准，
 不要当作对外性能结论引用。

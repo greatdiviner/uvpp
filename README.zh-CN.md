@@ -77,6 +77,29 @@ HTTP 那半现在能判定了：`pairbench.sh` 原先只认 WS 客户端，所�
 
 两个 worker 在这台 2 vCPU 机器上的表现（`examples/web/pooled_ws_server.cc`，`LoopPool` + `SO_REUSEPORT`，WS 回声 4 KiB，32 连接 × 32 深 pipeline）：1 个 worker 446k QPS，2 个 worker 509k QPS（+14%），每消息 CPU 持平在 1.80 对 1.98 µs，两个 worker 的 CPU 分配为 53/47。uWebSockets 对应从 419k 升到 469k。斜率小是因为客户端共用这同一对核：每消息 1.98（服务端）+ 1.13（客户端）µs，两个核的上限就在 645k QPS 附近，509k 是它的 79%。要真正判定扩展性仍需 4 核以上的机器（`docs/BENCH-E2E.md`）。两个池化示例现在都在 `SIGTERM` 上优雅排空——停 accept、发 close `1001` 或半关、等满 `--grace-ms`、再停该 worker——`scripts/scale-matrix.sh` 则对同一端口跑 1×1 / 1×N / N×1 / N×N 四种形态（`docs/SCALING.md`）。
 
+## QUIC：两条走 UDP 的路，以及选哪个协议栈
+
+QUIC 在库里承担两种角色，底下的 socket 形态不同，不要混在一起：
+
+- **信令**（`quic::Client` / `quic::Server` / `quic::Session`，msquic）：客户端用 UDP 裸 socket，不单独 bind 端口，直接和信令服务的 QUIC 服务端建连；线路上发的是裸 QUIC payload，没有额外包头。
+- **P2P 数据面**（`p2p`，`P2pQuicBackend`）：QUIC 与 STUN、KCP 共用同一个 UDP 裸 socket，为了区分不同协议的 payload，会在每个 QUIC payload 之前插入 2 字节——第 1 字节是 magic，用来和 STUN 的标准报文头区分；第 2 字节是协议类型，用来做 payload 路由（KCP、QUIC 等）。协议栈看不到这 2 字节：由持有 socket 的一方在发送时加上、在 `FeedDatagram()` 之前剥掉。
+
+P2P 这一侧在 `P2pQuicBackend` 后面接了三个可互换的后端——picoquic、ngtcp2、xquic。三者都不持有 socket，默认全部关闭（构建开关 `UVPP_PICOQUIC` / `UVPP_NGTCP2` / `UVPP_XQUIC`），形状完全一致：入向走 `FeedDatagram()`，出向走 `Attach().send` 回调（见 `docs/QUIC-SHARED-SOCKET.md`）。
+
+### 选型结论
+
+`uvpp_bench_quic_backends`（`UVPP_BUILD_BENCHMARKS=ON` 且至少开一个后端时构建）把三个后端放进同一个进程、**不经过 socket**：每侧 `send` 先把数据报入队，下一轮再经 `FeedDatagram()` 喂给对端。它测的是适配层加上 QUIC 协议栈自身的 CPU 开销——TLS 1.3 记录层、帧封装、ACK、流记账——没有别的。它不是网络基准。
+
+方法：16 MiB 单向流、16 KiB 分块、2 vCPU 虚机、5 轮按 A B C A B C 交替跑（这台机器的后台负载一分钟内会漂 2–3 倍，按后端分块跑等于拿不同的机器作对比）；每个后端取最好的一轮。
+
+| 后端 | 吞吐 | 每 MiB CPU | 相对 CPU | 16 MiB 报文数 | wire/pay | 主动路径迁移 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **ngtcp2** | **35.5 MiB/s** | **27.8 ms** | **1.00x** | 22 676 | 1.070 | 支持 |
+| picoquic | 24.2 MiB/s | 38.1 ms | 1.37x | 15 038 | 1.032 | 支持 |
+| xquic | 9.9 MiB/s | 100.0 ms | 3.60x | 16 044 | 1.036 | 不支持（`Migrate()` → `UV_ENOTSUP`） |
+
+**结论：ngtcp2 第一，picoquic 第二，xquic 最后。** 要看比值而不是绝对值：绝对值随宿主机后台负载浮动，而排序和约 1.4x / 约 3.6x 的 CPU 差距在多次交替运行里保持不变。xquic 慢在它自己的 `xqc_engine_main_logic` 和 ACK 处理里，不是适配层的拷贝；调大 `P2pXquicOptions::ack_frequency`（默认 8，0 表示沿用 xquic 的 2）能在大流量传输里减少 ACK 报文和 CPU，但差距仍在一个数量级上。xquic 没有主动路径探测，它的 `Migrate()` 直接失败返回，而 ngtcp2 与 picoquic 支持。三者都在同一个 `P2pQuicBackend` 接口后面，换后端只是改一行；这次横评还顺手抓到并修掉了两个真 bug（ngtcp2 从不交还流控额度，xquic 超过一个窗口的入队数据滞留），见 `docs/QUIC-SHARED-SOCKET.md` 第八节。
+
 ## 与其他库的区别
 
 一句话：**libuv 之上的 C++23 协程网络栈**，不是「又一个 RAII 封装」。除 TCP/UDP/管道/KCP/HTTP/WS 之外，它还带 ICE/STUN/TURN 穿透、信令通道和 PCDN 块缓存——这三块在 C++ 生态里没有可直接替换的实现。心智模型是 Go 的：`net.Dialer` 对应 `Dialer`，`pion` 对应 `ice::Agent`，`http.Server` 对应 `http::Server`。

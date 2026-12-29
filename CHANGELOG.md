@@ -1,3 +1,17 @@
+## 5.70.0 — 2026-12-29
+
+### perf(p2p)：xquic 增加 `ack_frequency` 选项（默认 8）；README 补 QUIC 选型测试
+
+- `P2pXquicOptions::ack_frequency`：收到多少个 ack-eliciting 包后发 ACK。默认 8（0 表示沿用
+  xquic 的 2）。空载窗口里 16 MiB 单向流：8 相对 2 报文数 21381 → 16038、cpu-ms/MiB 34.5 → 27.9；
+  代价是丢包信号变慢，小报文交互可设回 0。
+- `benchmarks/quic_backends.cc`：轮次改为跨后端交替（A B C A B C）取最好一轮，避免宿主机负载漂移
+  把不同后端放到不同机器状态上比较。
+- `README.md` / `README.zh-CN.md` 新增“QUIC 的两条 UDP 路径与选型测试”小节（逐句对应）：信令走
+  msquic 的裸 UDP socket 无额外包头，P2P 数据面与 STUN/KCP 共用 socket、QUIC payload 前加 2 字节
+  前缀（magic + 协议类型）；三后端横评结论 ngtcp2 > picoquic > xquic（相对 CPU 1.00x / 1.37x /
+  3.60x）。`docs/QUIC-SHARED-SOCKET.md` 第八节同步刷新口径与数据。
+
 ## 5.69.0 — 2026-12-29
 
 ### 新增
