@@ -66,6 +66,3 @@ set(UVPP_TRANSPORT_DTLS_SOURCES
   src/transport/dtls.cc
 )
 
-set(UVPP_TRANSPORT_QUIC_SOURCES
-  src/transport/quic.cc
-)

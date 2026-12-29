@@ -13,9 +13,6 @@ find_dependency(libuv)
 # cannot know which flavour a consumer will pick, so the requirement is declared
 # whenever the module was compiled in.
 @UVPP_CONFIG_FIND_ZLIB@
-# QUIC (msquic): recreates the msquic::msquic imported target the static
-# archive's interface refers to. Empty when UVPP_QUIC was off.
-@UVPP_CONFIG_FIND_QUIC@
 # Metadata store plugin dependency (empty unless SQLite plugin was enabled).
 @UVPP_CONFIG_FIND_STORE@
 list(REMOVE_AT CMAKE_MODULE_PATH -1)

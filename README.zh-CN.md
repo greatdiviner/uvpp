@@ -77,12 +77,9 @@ HTTP 那半现在能判定了：`pairbench.sh` 原先只认 WS 客户端，所�
 
 两个 worker 在这台 2 vCPU 机器上的表现（`examples/web/pooled_ws_server.cc`，`LoopPool` + `SO_REUSEPORT`，WS 回声 4 KiB，32 连接 × 32 深 pipeline）：1 个 worker 446k QPS，2 个 worker 509k QPS（+14%），每消息 CPU 持平在 1.80 对 1.98 µs，两个 worker 的 CPU 分配为 53/47。uWebSockets 对应从 419k 升到 469k。斜率小是因为客户端共用这同一对核：每消息 1.98（服务端）+ 1.13（客户端）µs，两个核的上限就在 645k QPS 附近，509k 是它的 79%。要真正判定扩展性仍需 4 核以上的机器（`docs/BENCH-E2E.md`）。两个池化示例现在都在 `SIGTERM` 上优雅排空——停 accept、发 close `1001` 或半关、等满 `--grace-ms`、再停该 worker——`scripts/scale-matrix.sh` 则对同一端口跑 1×1 / 1×N / N×1 / N×N 四种形态（`docs/SCALING.md`）。
 
-## QUIC：两条走 UDP 的路，以及选哪个协议栈
+## QUIC：只在 P2P 数据面上，以及选哪个协议栈
 
-QUIC 在库里承担两种角色，底下的 socket 形态不同，不要混在一起：
-
-- **信令**（`quic::Client` / `quic::Server` / `quic::Session`，msquic）：客户端用 UDP 裸 socket，不单独 bind 端口，直接和信令服务的 QUIC 服务端建连；线路上发的是裸 QUIC payload，没有额外包头。
-- **P2P 数据面**（`p2p`，`P2pQuicBackend`）：QUIC 与 STUN、KCP 共用同一个 UDP 裸 socket，为了区分不同协议的 payload，会在每个 QUIC payload 之前插入 2 字节——第 1 字节是 magic，用来和 STUN 的标准报文头区分；第 2 字节是协议类型，用来做 payload 路由（KCP、QUIC 等）。协议栈看不到这 2 字节：由持有 socket 的一方在发送时加上、在 `FeedDatagram()` 之前剥掉。
+QUIC 只出现在 P2P 数据面（`p2p`，`P2pQuicBackend`）：它与 STUN、KCP 共用同一个 UDP 裸 socket，为了区分不同协议的 payload，会在每个 QUIC payload 之前插入 2 字节——第 1 字节是 magic，用来和 STUN 的标准报文头区分；第 2 字节是协议类型，用来做 payload 路由（KCP、QUIC 等）。协议栈看不到这 2 字节：由持有 socket 的一方在发送时加上、在 `FeedDatagram()` 之前剥掉。信令和其他所有传输走 TCP/TLS-TCP/UDP/KCP/管道/WebSocket（浏览器经 WSS 网关接入）；基于 msquic 的 `quic::Client` / `quic::Server` / `quic::Session` 传输已经移除。
 
 P2P 这一侧在 `P2pQuicBackend` 后面接了两个可互换的后端——picoquic、ngtcp2。两者都不持有 socket，默认全部关闭（构建开关 `UVPP_PICOQUIC` / `UVPP_NGTCP2`），形状完全一致：入向走 `FeedDatagram()`，出向走 `Attach().send` 回调（见 `docs/QUIC-SHARED-SOCKET.md`）。它们的源码是 git submodule（`third_party/picotls`、`third_party/picoquic`、`third_party/ngtcp2`）：执行 `git submodule update --init --recursive` 后由 CMake 在树内一起构建。两者的 TLS 都走同一份基于 OpenSSL 3 的 picotls，也就是 `UVPP_TLS` 已经链接的那个库——一套 TLS 栈、一份 libcrypto，没有 BoringSSL。
 

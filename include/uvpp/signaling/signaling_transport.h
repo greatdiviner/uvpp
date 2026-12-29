@@ -82,7 +82,8 @@ struct UVPP_API SignalingRacePolicy {
 using SignalingDialFn = std::function<Task<Result<std::shared_ptr<Stream>>>(
     const SignalingEndpoint&, SignalingTransportKind, CancelToken)>;
 
-/// Pluggable transport adapters. The defaults build on uvpp::quic::Client and
+/// Pluggable transport adapters. The msquic QUIC leg is gone; the default quic
+/// adapter returns UV_ENOTSUP and TLS-TCP builds on
 /// Dialer + TlsStream; tests inject fakes to exercise race/cancel/backoff logic.
 struct UVPP_API SignalingTransportDialers {
   SignalingDialFn quic;

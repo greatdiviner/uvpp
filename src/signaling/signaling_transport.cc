@@ -20,9 +20,6 @@
 #include <fstream>
 #include <sstream>
 #endif
-#if defined(UVPP_HAS_QUIC) && UVPP_HAS_QUIC
-#include <uvpp/transport/quic.h>
-#endif
 
 namespace uvpp {
 namespace signaling {
@@ -116,24 +113,12 @@ SignalingTransportDialers SignalingTransportDialers::Default(Loop* loop, Signali
   dialers.quic = [loop](const SignalingEndpoint& endpoint, SignalingTransportKind kind,
                         CancelToken token) -> Task<Result<std::shared_ptr<Stream>>> {
     (void)kind;
-#if defined(UVPP_HAS_QUIC) && UVPP_HAS_QUIC && defined(UVPP_HAS_P2P_QUIC) && UVPP_HAS_P2P_QUIC
-    if (!endpoint.quic_endpoint.valid()) co_return Error(UV_EINVAL);
-    quic::Options options;
-    options.alpn = endpoint.alpn.empty() ? std::string("uvpp-signal") : endpoint.alpn;
-    options.ca_file = endpoint.ca_file;
-    options.verify_peer = endpoint.verify_peer;
-    options.allow_plaintext = false;
-    auto client = quic::Client::Create(loop, std::move(options));
-    if (!client) co_return Error(client.error());
-    auto session = co_await (*client)->DialEndpoint(endpoint.quic_endpoint, token);
-    if (!session) co_return Error(session.error());
-    co_return std::shared_ptr<Stream>(std::move(*session));
-#else
+    // The msquic QUIC transport is no longer shipped; signaling races only
+    // TLS-TCP (and the server-side WSS gateway for browsers).
     (void)loop;
     (void)endpoint;
     (void)token;
     co_return Error(UV_ENOTSUP);
-#endif
   };
   dialers.tls_tcp = [loop](const SignalingEndpoint& endpoint, SignalingTransportKind kind,
                            CancelToken token) -> Task<Result<std::shared_ptr<Stream>>> {

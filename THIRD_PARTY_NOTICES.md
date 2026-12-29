@@ -38,7 +38,7 @@ with Windows. Nothing is redistributed.
 
 `transport::ScenarioMetrics`, labelled `metrics::Registry` buckets, `Tap`, `Discovery` and `rpc::` are
 implemented in-tree with the C++ standard library and libuv only. They introduce no new third-party
-dependency and add no new redistribution obligation beyond libuv and the optional OpenSSL/zlib/msquic
+dependency and add no new redistribution obligation beyond libuv and the optional OpenSSL/zlib
 components already listed in the build configuration.
 
 ## KCP (`third_party/kcp`)

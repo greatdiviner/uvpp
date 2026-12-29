@@ -100,8 +100,8 @@ struct MigrationStats {
 class UVPP_API MigrationCoordinator final
     : public std::enable_shared_from_this<MigrationCoordinator> {
  public:
-  /// In-place QUIC migration hook. Actual msquic connection migration (when the
-  /// negotiated QUIC version supports it) is bound here by the QUIC layer.
+  /// In-place QUIC migration hook (the socketless picoquic / ngtcp2 backends
+  /// provide it) is bound here by the QUIC layer.
   using QuicMigrator =
       std::function<Task<Result<void>>(const MigrationHint&, CancelToken)>;
   /// Reconnect hook: dial a fresh stream for the hint; swapped in on success.

@@ -177,12 +177,6 @@ option(UVPP_KCP_CONV_MIGRATION
 option(UVPP_P2P_NEGOTIATION
   "Build the unified P2P negotiation layer (UVNP messages, selection, signaling transport race)"
   ON)
-option(UVPP_P2P_QUIC
-  "Enable the QUIC adapter for unified P2P negotiation (requires UVPP_P2P_NEGOTIATION and UVPP_QUIC)"
-  OFF)
-option(UVPP_P2P_QUIC_DEDICATED_SOCKET
-  "Explicit opt-in for a dedicated UDP port QUIC backend when the QUIC library cannot share the main socket"
-  OFF)
 option(UVPP_P2P_TCP
   "Enable the TLS-over-TCP adapter for unified P2P negotiation (requires UVPP_TLS to take effect)"
   ON)
@@ -229,11 +223,6 @@ option(UVPP_INTEGRATIONS
 option(UVPP_DTLS
   "Build the optional DTLS 1.2 datagram security session (uvpp::DtlsSession); needs UVPP_TLS=ON"
   OFF)
-option(UVPP_QUIC
-  "Build the QUIC transport (uvpp::quic::Client/Server/Session) on msquic; needs msquic.h + libmsquic"
-  OFF)
-set(UVPP_MSQUIC_ROOT "" CACHE PATH
-    "msquic install prefix (include/msquic.h + bin or lib/libmsquic.so) when UVPP_QUIC=ON")
 option(UVPP_PICOQUIC
   "Build the picoquic P2P QUIC backend (uvpp::p2p::P2pPicoquicBackend); needs picoquic.h + libpicotls"
   OFF)
@@ -757,7 +746,7 @@ endif()
 
 # Unified P2P negotiation (UVNP message layer, deterministic selection, signaling
 # transport race). The transport adapters are independently switchable: QUIC
-# requires UVPP_QUIC, TLS-TCP requires UVPP_TLS, and KCP's built-in optional
+# requires the msquic transport (removed), TLS-TCP requires UVPP_TLS, and KCP's built-in optional
 # FEC layer is compiled with UVPP_KCP_FEC (runtime opt-in per session).
 if(UVPP_P2P_NEGOTIATION)
   target_sources(uvpp PRIVATE ${UVPP_P2P_NEGOTIATION_SOURCES} ${UVPP_SIGNALING_P2P_SOURCES})
@@ -799,17 +788,10 @@ if(_uvpp_p2p_udp_available AND UVPP_P2P_KCP AND UVPP_KCP AND UVPP_KCP_CONV_MIGRA
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_KCP=0)
 endif()
-if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_QUIC AND UVPP_QUIC)
-  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC=1)
-  if(UVPP_P2P_QUIC_DEDICATED_SOCKET)
-    target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET=1)
-  else()
-    target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET=0)
-  endif()
-else()
-  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC=0)
-  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET=0)
-endif()
+# The msquic transport is gone, so the socketless QUIC backends (picoquic /
+# ngtcp2) are the only QUIC in the tree and none of them carries the old
+# dedicated-socket P2P negotiation adapter.
+target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC=0 UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET=0)
 if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_TCP AND UVPP_TLS)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_TCP=1)
 else()
@@ -1020,45 +1002,13 @@ else()
   set(UVPP_CONFIG_FIND_OPENSSL "")
 endif()
 
-# QUIC: msquic, off by default so the default build stays dependency-free. There
-# is no CMake package in msquic's prebuilt tarballs, so the imported target is
-# assembled here from UVPP_MSQUIC_ROOT (or a system /usr/local install).
-if(UVPP_QUIC)
-  find_path(UVPP_MSQUIC_INCLUDE_DIR msquic.h
-    HINTS ${UVPP_MSQUIC_ROOT} ${UVPP_MSQUIC_ROOT}/include ENV MSQUIC_ROOT
-    PATH_SUFFIXES include)
-  find_library(UVPP_MSQUIC_LIBRARY NAMES msquic libmsquic
-    HINTS ${UVPP_MSQUIC_ROOT} ${UVPP_MSQUIC_ROOT}/bin ${UVPP_MSQUIC_ROOT}/lib
-          ${UVPP_MSQUIC_ROOT}/lib64 ENV MSQUIC_ROOT)
-  if(NOT UVPP_MSQUIC_INCLUDE_DIR OR NOT UVPP_MSQUIC_LIBRARY)
-    message(FATAL_ERROR
-      "UVPP_QUIC=ON needs msquic.h and libmsquic; set -DUVPP_MSQUIC_ROOT=<prefix> "
-      "(a release tarball with include/ and bin/libmsquic.so).")
-  endif()
-  add_library(msquic::msquic SHARED IMPORTED)
-  set_target_properties(msquic::msquic PROPERTIES
-    IMPORTED_LOCATION "${UVPP_MSQUIC_LIBRARY}"
-    INTERFACE_INCLUDE_DIRECTORIES "${UVPP_MSQUIC_INCLUDE_DIR}"
-    INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${UVPP_MSQUIC_INCLUDE_DIR}")
-  target_sources(uvpp PRIVATE ${UVPP_TRANSPORT_QUIC_SOURCES})
-  target_compile_definitions(uvpp PUBLIC UVPP_HAS_QUIC=1)
-  target_link_libraries(uvpp PRIVATE msquic::msquic)
-  # Consumers of a *static* uvpp inherit $<LINK_ONLY:msquic::msquic>, so the
-  # installed package config recreates the imported target at the same paths.
-  set(UVPP_CONFIG_FIND_QUIC
-    "if(NOT TARGET msquic::msquic)\n  add_library(msquic::msquic SHARED IMPORTED)\n  set_target_properties(msquic::msquic PROPERTIES IMPORTED_LOCATION \"${UVPP_MSQUIC_LIBRARY}\" INTERFACE_INCLUDE_DIRECTORIES \"${UVPP_MSQUIC_INCLUDE_DIR}\")\nendif()")
-  message(STATUS "uvpp: QUIC enabled (msquic ${UVPP_MSQUIC_LIBRARY})")
-else()
-  set(UVPP_CONFIG_FIND_QUIC "")
-endif()
-
 # ---------------------------------------------------------------------------
 # QUIC data-plane backends: picoquic and ngtcp2
 # ---------------------------------------------------------------------------
 # Both are "no socket" QUIC stacks: uvpp feeds them datagrams from the shared
 # UdpMainSocket and sends whatever they emit, so they coexist with STUN and KCP
-# on one port.  Off by default and independent of UVPP_QUIC (msquic, the
-# signaling transport).
+# on one port.  Off by default; the msquic-based QUIC transport is gone, so
+# these two are the only QUIC code in the tree.
 #
 # TLS: one stack for both backends and for uvpp itself.  picotls
 # (picotls-core + picotls-openssl) is built against OpenSSL 3, the same library
@@ -1222,9 +1172,9 @@ if(UVPP_PICOQUIC OR UVPP_NGTCP2)
       message(STATUS "uvpp: ngtcp2 backend enabled (third_party/ngtcp2, in-tree, crypto=picotls)")
     endif()
   else()
-# QUIC: picoquic, the P2P data-plane backend.  Off by default and independent of
-# UVPP_QUIC: picoquic never opens a socket, it is fed datagrams, so this is the
-# only QUIC implementation that can live behind the shared UdpMainSocket.
+# QUIC: picoquic, the P2P data-plane backend (fallback when the submodules are
+# not checked out).  It never opens a socket, it is fed datagrams, so it can
+# live behind the shared UdpMainSocket.
 if(UVPP_PICOQUIC)
   find_path(UVPP_PICOQUIC_INCLUDE_DIR picoquic.h
     HINTS ${UVPP_PICOQUIC_ROOT} ${UVPP_PICOQUIC_ROOT}/include ${UVPP_PICOQUIC_ROOT}/picoquic
@@ -1763,9 +1713,6 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_TLS AND UVPP_DTLS)
     target_sources(uvpp_tests PRIVATE tests/unit/transport/test_dtls.cc)
   endif()
-  if(UVPP_QUIC)
-    target_sources(uvpp_tests PRIVATE tests/unit/transport/test_quic.cc)
-  endif()
   if(UVPP_LOG_MARS_XLOG)
     target_compile_definitions(uvpp_tests PRIVATE UVPP_HAS_MARS_XLOG=1)
   endif()
@@ -1802,9 +1749,6 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   endif()
   if(UVPP_TLS)
     list(APPEND _uvpp_examples tls_echo tls_rotation)
-  endif()
-  if(UVPP_QUIC)
-    list(APPEND _uvpp_examples quic_echo)
   endif()
   if(UVPP_METRICS)
     list(APPEND _uvpp_examples metrics_report)
@@ -1874,7 +1818,6 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   set(_uvpp_example_path_pool_server "examples/transport/pool_server.cc")
   set(_uvpp_example_path_probe_diag "examples/resilience/probe_diag.cc")
   set(_uvpp_example_path_process_info "examples/platform/process_info.cc")
-  set(_uvpp_example_path_quic_echo "examples/transport/quic_echo.cc")
   set(_uvpp_example_path_router_fallback "examples/transport/router_fallback.cc")
   set(_uvpp_example_path_service_shutdown "examples/transport/service_shutdown.cc")
   set(_uvpp_example_path_signal_watch "examples/core/signal_watch.cc")

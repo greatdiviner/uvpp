@@ -29,7 +29,6 @@
 #include <uvpp/transport/path_set.h>
 #include <uvpp/transport/pipe.h>
 #include <uvpp/transport/qos_policy.h>
-#include <uvpp/transport/quic.h>
 #include <uvpp/transport/security_profile.h>
 #include <uvpp/transport/service.h>
 #include <uvpp/transport/stream_adapter.h>

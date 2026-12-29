@@ -1,3 +1,17 @@
+## 5.73.0 — 2026-12-29
+
+### refactor(quic)：移除 msquic 传输（`uvpp::quic::Client/Server/Session`），QUIC 只保留 P2P 的 picoquic / ngtcp2
+
+- 删除 `include/uvpp/transport/quic.h`、`src/transport/quic.cc`、`tests/unit/transport/test_quic.cc`、
+  `examples/transport/quic_echo.cc`，以及 CMake 选项 `UVPP_QUIC` / `UVPP_MSQUIC_ROOT` /
+  `UVPP_P2P_QUIC` / `UVPP_P2P_QUIC_DEDICATED_SOCKET`、`msquic::msquic` 导入目标与
+  `UVPP_CONFIG_FIND_QUIC` 导出；`UVPP_HAS_P2P_QUIC` 恒为 0。
+- `transport_router` 的 `Kind::kQuic` 路由返回 `UV_ENOTSUP`；`signaling_transport` 的 quic 适配器
+  同样返回 `UV_ENOTSUP`（信令传输竞争只剩 TLS-TCP，浏览器走 `WssGateway`）；`capabilities` 不再
+  上报 `cap::kQuic`。
+- README 双语 QUIC 小节改写为"只在 P2P 数据面上"；`THIRD_PARTY_NOTICES.md` 去掉 msquic。
+- 全量单测 1240 / 0 failed。
+
 ## 5.72.0 — 2026-12-29
 
 ### refactor(quic)：移除 xquic 后端；picotls/picoquic/ngtcp2 改为 git submodule 并树内构建；TLS 统一到 OpenSSL 3

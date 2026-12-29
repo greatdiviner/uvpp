@@ -132,10 +132,6 @@ struct Router::Impl {
   std::uint32_t round_robin = 0;
   BandwidthEstimator bandwidth;
   std::shared_ptr<StreamClient> client;
-#if defined(UVPP_HAS_QUIC)
-  std::shared_ptr<quic::Client> quic_client;
-  bool quic_tried = false;
-#endif
 };
 
 Router::Router(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -262,36 +258,8 @@ Task<Result<DialResult>> Router::Dial(std::vector<Route> routes, CancelToken tok
           error = UV_ENOTSUP;
 #endif
         } else if (route.kind == Kind::kQuic) {
-#if defined(UVPP_HAS_QUIC)
-          if (!impl.quic_client && !impl.quic_tried) {
-            impl.quic_tried = true;
-            quic::Options qoptions;
-            qoptions.alpn = impl.options.quic_alpn;
-            qoptions.ca_file = impl.options.quic_ca_file;
-            qoptions.verify_peer = impl.options.quic_verify_peer;
-            qoptions.allow_plaintext = impl.options.quic_allow_plaintext;
-            qoptions.handshake_timeout_ms =
-                static_cast<std::uint32_t>(impl.options.connect_timeout.count());
-            auto created = quic::Client::Create(impl.loop, std::move(qoptions));
-            if (created) {
-              impl.quic_client = *created;
-            } else {
-              error = created.error();
-            }
-          }
-          if (error == 0 && impl.quic_client) {
-            auto dialed = co_await impl.quic_client->DialEndpoint(route.endpoint, wait);
-            if (dialed) {
-              stream = *dialed;
-            } else {
-              error = dialed.error();
-            }
-          } else if (error == 0) {
-            error = UV_ENOTSUP;
-          }
-#else
+          // msquic transport removed; QUIC routes are not dialable here.
           error = UV_ENOTSUP;
-#endif
         } else {
           error = UV_EINVAL;
         }

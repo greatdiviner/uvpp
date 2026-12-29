@@ -71,9 +71,6 @@ Capabilities LocalCapabilities() {
 #if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
   c.transports |= cap::kKcp;
 #endif
-#if defined(UVPP_HAS_QUIC) && UVPP_HAS_QUIC
-  c.transports |= cap::kQuic;
-#endif
 #if defined(UVPP_HAS_HTTP) && UVPP_HAS_HTTP
   c.transports |= cap::kHttp | cap::kWs;
 #endif
