@@ -914,6 +914,12 @@ int P2pXquicBackend::Pump() {
   d.pumping = true;
   d.pump_again = false;
   xqc_engine_main_logic(d.engine);
+  // Hand whatever the application queued - or left over from a full window - to
+  // xquic before the engine runs again: the stream write callback only lands
+  // here as a Pump(), so without this a caller that queued more than one
+  // window's worth in a single call would strand the tail in `out` forever.
+  FlushOut();
+  xqc_engine_main_logic(d.engine);
   // Any datagram that arrived while the engine was running is digested now, in
   // this same turn, instead of recursing back through FeedDatagram.
   constexpr int kMaxRounds = 8;
@@ -921,6 +927,8 @@ int P2pXquicBackend::Pump() {
     auto slot = std::move(d.inbound.front());
     d.inbound.pop_front();
     ProcessInbound(slot.from, slot.bytes, slot.length);
+    xqc_engine_main_logic(d.engine);
+    FlushOut();
     xqc_engine_main_logic(d.engine);
   }
   d.pumping = false;

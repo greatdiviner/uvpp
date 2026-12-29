@@ -1826,6 +1826,16 @@ if(UVPP_BUILD_BENCHMARKS AND NOT CMAKE_CROSSCOMPILING)
       target_compile_definitions(uvpp_bench_${benchmark} PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
     endif()
   endforeach()
+
+  # Same-machine comparison of the P2P QUIC backends on the shared socket.  It
+  # only makes sense with at least one backend compiled in, and it borrows the
+  # test suite's embedded self-signed certificate, so it is registered here
+  # rather than in the generic loop.
+  if(UVPP_PICOQUIC OR UVPP_NGTCP2 OR UVPP_XQUIC)
+    add_executable(uvpp_bench_quic_backends benchmarks/quic_backends.cc)
+    target_link_libraries(uvpp_bench_quic_backends PRIVATE uvpp)
+    target_include_directories(uvpp_bench_quic_backends PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/support)
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------

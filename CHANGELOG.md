@@ -1,3 +1,26 @@
+## 5.67.0 — 2026-12-29
+
+### fix(p2p)：三后端同机横评，修 ngtcp2 流控不还额度与 xquic 大块入队尾部滞留
+
+新增 `benchmarks/quic_backends.cc`（`uvpp_bench_quic_backends`，`UVPP_BUILD_BENCHMARKS=ON` 且至少
+开一个 QUIC 后端时构建）：picoquic / ngtcp2 / xquic 三个后端同进程、无 socket、经
+`Attach().send` → `FeedDatagram()` 互喂，测适配层 + 协议栈本体的 CPU 代价（16 MiB / 16 KiB 分块：
+picoquic 21.5 MiB/s·43.0 cpu-ms/MiB，ngtcp2 34.6·28.5，xquic 7.2·138.3；`wire/pay` 1.03–1.07）。
+它不是网络基准，数字只在同一台机器同一窗口内横比有意义；细则见 `docs/QUIC-SHARED-SOCKET.md` 第八节。
+
+bench 抓到并修掉两个真 bug：
+
+- **ngtcp2 从不交还流控额度**（`src/p2p/ngtcp2_backend.cc`）：`OnRecvStreamData()` 交付数据后没有调
+  `ngtcp2_conn_extend_max_stream_offset()` / `ngtcp2_conn_extend_max_offset()`，发送方在初始窗口
+  （单流 256 KiB、连接 1 MiB）用完后永久停住。新增回归测试
+  `ngtcp2_backend.bulk_transfer_past_the_initial_flow_control_window`（无修复时读到 262144 字节即死）。
+- **xquic 单次入队超过一个流窗口时尾部滞留**（`src/p2p/xquic_backend.cc`）：窗口满的余量留在
+  `out` 里，`stream_write_notify` 只调 `Pump()` 而 `Pump()` 原先不调 `FlushOut()`，尾部永远推不出去。
+  `Pump()` 在 `xqc_engine_main_logic()` 前后各补一次 `FlushOut()`。新增回归测试
+  `xquic_backend.bulk_transfer_queued_in_one_call_drains_to_the_end`（2 MiB 单次入队）。
+
+全量单测 1220 / 0 failed。
+
 ## 5.66.0 — 2026-12-29
 
 ### feat(p2p)：xquic 成为第三个接上统一 UDP socket 的 QUIC 后端

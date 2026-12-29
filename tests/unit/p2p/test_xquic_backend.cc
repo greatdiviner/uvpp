@@ -214,6 +214,48 @@ UVPP_TEST(xquic_backend, handshake_and_bidirectional_stream_over_no_socket) {
   pair.server->Close();
 }
 
+UVPP_TEST(xquic_backend, bulk_transfer_queued_in_one_call_drains_to_the_end) {
+  PemPair pem;
+  Pair pair;
+  CHECK(OpenPair(&pair, pem, 42031, 42032));
+
+  auto connected = pair.client->Connect(pair.server_ep);
+  Result<void> connected_result;
+  CHECK(Drive(std::move(connected), &connected_result));
+  CHECK(connected_result.has_value());
+  Settle(&pair, 16);
+  CHECK(pair.client->ready());
+
+  // 2 MiB in a single QueueStreamData call: more than one window's worth, so
+  // the adapter has to keep feeding xquic from Pump() when the stream write
+  // window opens again - the write callback only lands there as a Pump().
+  constexpr std::size_t kTotal = 2 * 1024 * 1024;
+  const std::string payload(kTotal, 'x');
+  CHECK_EQ(pair.client->QueueStreamData(0, payload, false), 0);
+
+  std::string got;
+  int idle = 0;
+  while (got.size() < kTotal && idle < 4000) {
+    pair.client->Pump();
+    pair.server->Pump();
+    auto server_stream = std::dynamic_pointer_cast<P2pXquicStream>(pair.server->stream());
+    if (server_stream != nullptr && server_stream->ReadableSize() != 0) {
+      ReadOutcome out;
+      auto read = ReadAll(pair.server->stream());
+      CHECK(Drive(std::move(read), &out));
+      CHECK_EQ(out.error, 0);
+      got += out.data;
+      idle = 0;
+    } else {
+      ++idle;
+    }
+  }
+  CHECK_EQ(got.size(), kTotal);
+
+  pair.client->Close();
+  pair.server->Close();
+}
+
 UVPP_TEST(xquic_backend, cap_below_the_rfc_floor_fails_closed) {
   PemPair pem;
   Pair pair;

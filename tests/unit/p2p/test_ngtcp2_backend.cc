@@ -212,6 +212,51 @@ UVPP_TEST(ngtcp2_backend, handshake_and_bidirectional_stream_over_no_socket) {
   pair.server->Close();
 }
 
+UVPP_TEST(ngtcp2_backend, bulk_transfer_past_the_initial_flow_control_window) {
+  PemPair pem;
+  Pair pair;
+  CHECK(OpenPair(&pair, pem, 41031, 41032));
+
+  auto connected = pair.client->Connect(pair.server_ep);
+  Result<void> connected_result;
+  CHECK(Drive(std::move(connected), &connected_result));
+  CHECK(connected_result.has_value());
+  Settle(&pair, 16);
+  CHECK(pair.client->ready());
+
+  // 1 MiB is four times the 256 KiB per-stream window the transport parameters
+  // announce, and equal to the connection window.  Without handing credit back
+  // as each chunk is delivered the peer stops after the first window and the
+  // rest of a bulk transfer never arrives.
+  constexpr std::size_t kChunk = 16 * 1024;
+  constexpr std::size_t kTotal = 1024 * 1024;
+  const std::string chunk(kChunk, 'a');
+  std::size_t queued = 0;
+  std::string got;
+  int idle = 0;
+  while (got.size() < kTotal && idle < 4000) {
+    if (queued < kTotal && pair.client->QueueStreamData(0, chunk, false) == 0) queued += kChunk;
+    pair.client->Pump();
+    pair.server->Pump();
+    auto server_stream = std::dynamic_pointer_cast<P2pNgtcp2Stream>(pair.server->stream());
+    if (server_stream != nullptr && server_stream->ReadableSize() != 0) {
+      ReadOutcome out;
+      auto read = ReadAll(pair.server->stream());
+      CHECK(Drive(std::move(read), &out));
+      CHECK_EQ(out.error, 0);
+      got += out.data;
+      idle = 0;
+    } else {
+      ++idle;
+    }
+  }
+  CHECK_EQ(queued, kTotal);
+  CHECK_EQ(got.size(), kTotal);
+
+  pair.client->Close();
+  pair.server->Close();
+}
+
 UVPP_TEST(ngtcp2_backend, cap_below_the_rfc_floor_fails_closed) {
   PemPair pem;
   Pair pair;

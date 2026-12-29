@@ -541,13 +541,20 @@ int OnHandshakeCompleted(ngtcp2_conn* conn, void* user_data) {
 int OnRecvStreamData(ngtcp2_conn* conn, uint32_t flags, int64_t stream_id, uint64_t offset,
                      const uint8_t* data, std::size_t datalen, void* user_data,
                      void* stream_user_data) {
-  (void)conn;
   (void)offset;
   (void)stream_user_data;
   auto* d = static_cast<P2pNgtcp2Backend::Impl*>(user_data);
   if (d == nullptr || d->owner == nullptr) return 0;
   const bool fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
   d->owner->DeliverStreamData(static_cast<std::uint64_t>(stream_id), data, datalen, fin);
+  // The bytes are already in the stream's own buffer, so the connection can
+  // hand the same credit back immediately.  Without these two calls the peer
+  // stops after the initial windows (256 KiB per stream / 1 MiB per
+  // connection) and a bulk transfer stalls forever.
+  if (conn != nullptr && datalen != 0) {
+    ngtcp2_conn_extend_max_stream_offset(conn, stream_id, datalen);
+    ngtcp2_conn_extend_max_offset(conn, datalen);
+  }
   return 0;
 }
 

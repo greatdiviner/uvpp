@@ -226,6 +226,46 @@ xquic 的形状和 picoquic、ngtcp2 都不同：它有一个**engine**，连接
 排查时可用 `UVPP_XQUIC_LOG=error|warn|info|debug` 打开 xquic 自己的日志（打到 stderr，
 默认关闭，不影响生产路径）。
 
-单测 `tests/unit/p2p/test_xquic_backend.cc` 三个用例：无 socket 握手 + ALPN + 双向流往返、
-cap < 1200 fail closed、`Migrate()` 明确拒绝且链路仍可用。三个 QUIC 后端（picoquic + ngtcp2 +
-xquic）同时编进同一个 `uvpp_tests` 二进制后全量 1218 / 0 failed，静态库里两份 crypto 不互相插桩。
+单测 `tests/unit/p2p/test_xquic_backend.cc` 四个用例：无 socket 握手 + ALPN + 双向流往返、
+cap < 1200 fail closed、`Migrate()` 明确拒绝且链路仍可用、2 MiB 单次入队的大块传输（见第八节）。
+三个 QUIC 后端（picoquic + ngtcp2 + xquic）同时编进同一个 `uvpp_tests` 二进制后全量 1220 / 0 failed，
+静态库里两份 crypto 不互相插桩。
+
+## 八、三后端同机横评，以及它抓到的两个真 bug（5.67.0）
+
+`benchmarks/quic_backends.cc`（可执行文件 `uvpp_bench_quic_backends`，`UVPP_BUILD_BENCHMARKS=ON` 且至少
+开一个后端时才注册）把三个后端放进同一个进程、**不经内核**：两侧都只走 `Attach().send` 与
+`FeedDatagram()`，出向报文先入队，每轮 `pump(client) → 投递 → pump(server) → 投递 → 抽干服务端流`。
+抽干用 `Stream::Read()`：一次 resume 能完成就取走，没完成说明它挂起了，直接释放这一帧（取消等待），
+下一轮再读——不能对挂起的帧手动 resume，后端自己的 `Wake()` 也会 resume 同一个句柄。没有进度的轮次
+睡 100 µs，让协议栈基于墙钟的 ACK 延迟 / PTO 定时器有机会触发。
+
+用法：`uvpp_bench_quic_backends [--mib 16] [--chunk 16] [--rounds 3]`（`UVPP_QBENCH_DEBUG=1` 打印每轮
+进度）。指标为 MiB/s、user/sys ms、cpu-ms/MiB、报文数与 `wire/pay`（线上字节 / 有效载荷字节）。
+实测（16 MiB、16 KiB 分块、2 核机器、单轮）：
+
+| 后端 | MiB/s | cpu-ms/MiB | datagrams | wire/pay |
+|---|---|---|---|---|
+| picoquic | 21.5 | 43.0 | 15037 | 1.032 |
+| ngtcp2 | 34.6 | 28.5 | 22450 | 1.068 |
+| xquic | 7.2 | 138.3 | 21383 | 1.048 |
+
+这测的是**适配层 + 协议栈本体的 CPU 代价**（TLS 1.3 记录层、帧封装、ACK、流记账），不是网络基准，
+不要当作对外性能结论引用。
+
+它抓到并修掉的两个真 bug：
+
+1. **ngtcp2 收流后从不交还流控额度**：`OnRecvStreamData()` 把字节交给流缓冲后没有
+   `ngtcp2_conn_extend_max_stream_offset()` / `ngtcp2_conn_extend_max_offset()`，发送方在初始窗口
+   （单流 256 KiB、连接 1 MiB）用完后永久停住——bench 里正好停在 262144 字节。修好后同测例搬到
+   16 MiB。回归测试 `ngtcp2_backend.bulk_transfer_past_the_initial_flow_control_window`
+   （不带修复时 `262144 != 1048576`）。
+2. **xquic 一次入队超过一个流窗口时尾部滞留**：`QueueStreamData()` 的 `FlushOut()` 把窗口放不下的
+   余量留在 `out`，原设计指望 `stream_write_notify` 回调续推；但该回调只调 `Pump()`，而 `Pump()` 不调
+   `FlushOut()`，于是 16 MiB 单轮入队时停在 27147 字节再也不动。修法是在 `Pump()` 的
+   `xqc_engine_main_logic()` 前后各补一次 `FlushOut()`。回归测试
+   `xquic_backend.bulk_transfer_queued_in_one_call_drains_to_the_end`（2 MiB 单次入队）。
+
+另外记一笔排查教训：bench 最初版本在读取协程挂起后仍反复手动 resume，等于和后端的 `Wake()` 抢着
+resume 同一个帧，读出"同一 1 MiB 被重复返回 64 次"的假象——那是 bench 的错，`Stream::ReadInto` /
+`ReadChunk` 本身没有问题。
