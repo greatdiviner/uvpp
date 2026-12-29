@@ -5801,3 +5801,65 @@ Upgrade 成功（子协议 `uvpp-signal` 已在 101 之前校验、Origin 按白
 `HeatRedisExecutor` 覆盖 13 个命令，并跑通 `Aggregator` 端到端逐拍数字与内存实现同值）、
 `test_heat_pg_rollup.cc`（4 项，PG 树，假 PG 服务端验证单事务 / `ON CONFLICT` / 回滚 /
 空 rows 不发 SQL / TopAt 与 History 行解码）。
+
+### S5 落地：部署任务规划与下发（v5.75.0）
+
+**为什么 `Planner` 是一个纯函数而不是类**：规划的全部输入（热度候选、现有副本、节点画像、
+轮次、时刻、R、并发上限、跨 zone 比例、deadline 预算）都是显式入参，输出只有
+`DeployTask` 列表和计数。没有时钟、没有 IO、没有内部状态，就能把「同轮同 id、乱序同结果」
+写成逐字段断言，也不会把 PG/Redis 的失败面混进规划逻辑；采样时刻与数据来源交给调用方
+（`uvppd` 的定时环，S8）组装。
+
+**节点选择的取舍**：规格要求「同 zone 优先源、跨 zone ≤ 30%、单节点并发 ≤ 4」。落地时
+补了两条规则把「规划」从「只要合法」拉到「好使」：(1) 目标节点先比「当前并发占用
+（`inflight_tasks` + 本轮已派）少」再比 `load/priority/rtt/node_id`——否则按静态序会把
+同一批任务全塞给排序第一的节点直到打满 4 个，而其它节点空着；(2) `source_nodes` 只从
+**已有副本**里挑，且跨 zone 配额按同 zone 源实有数折算（`C ≤ floor(S*pct/(100-pct))`），
+同 zone 源为 0 时一个跨 zone 源都不带——这比「跨 zone ≤ 30%」的独立比例更严格，保证了
+同 zone 优先的单调性。
+
+**`task_id` 为什么就是 XXH64 文本**：`PlanTaskId(group, target_node, round)` 取
+`XXH64("<group>:<target_node>:<round>")` 的 16 位小写 hex。作用有二：幂等（同一轮重复规划
+必然撞上同一个 id，`Dispatcher::Dispatch` 靠 `TaskStore::Insert` 的
+`ON CONFLICT (task_id) DO NOTHING` 返回「已存在」而不是重发）；可读（日志/Redis 键/`task`
+表主键里直接能看出是哪个块派给哪个节点）。不把 `round` 放进键前缀而是拼进 preimage，是为了
+id 仍是定长 16 hex，直接当 Redis 键后缀不超预算。
+
+**下发为什么是端口而不是直连**：规格里 push 走「信令会话（`ClusterRouter` 定向投递）」，
+而 S6 尚未建。把 push 收成 `TaskPushChannel` 端口后，Dispatcher 完全不依赖信令模块：
+`Push` 返回 `false`（节点不在线/无法直达）与返回错误（通道故障）同等处理——退回
+`PushPull` 落 pull 队列；`DispatcherDeps::push` 可空，没有 push 通道就全部走 pull。
+这样 S6 落地时只需提供一个实现该端口的类（把 `Envelope` 投到 `sig:route:{node_id}` 对应
+会话），Dispatcher 零改动。
+
+**租约与重派的状态含义**：`Dispatch` 时由服务端先 `TryLease`（`SET 1 NX PX 60s`）；节点
+`Ack` 用 `RenewLease`（`SET 1 XX PX 60s`，键在才能续），所以租约是否过期由 Redis（或内存
+实现里的调用方时刻）判定。`Ack` 续租失败不报错而是记一次 `lease_misses` 并返回 `false`——
+节点可以据此知道「这次接单不算数，重新拉」；连续 `max_lease_misses`(3) 次触发回收：
+`attempts+1`、释放旧租约、重新路由（push 或 pull）并换新租约、`lease_misses` 清零；
+`attempts > max_attempts`(3) 时置 `state = failed`、`detail = "dead_letter"`、写
+`task_dead_letter` 并记 `dead_letter` 事件。`Sweep` 里 deadline 过期只作用于
+`pending/dispatched`（还没被接单），`running` 交给租约失效；`Pull` 取到单后校验目标节点与
+`state == dispatched` 并换租约进 `running`，同一 task_id 在队列里被重复推送或多次到达时
+只有第一次能拿到租约。
+
+**PG 的 `spec` 为什么不解析 JSON**：本库没有 JSON 解析器（与 `config` 的 selector 存行式
+文本同一取舍），所以 `spec` 列虽然是 `jsonb`，只写/读固定形状
+`{"source_nodes":["a","b"]}`；`EncodeTaskSpec / DecodeTaskSpec` 是成对最小实现（只处理
+`"` 与 `\` 转义，其它形状一律拒绝返回 `UV_EPROTO`），其余字段各占一列以便 SQL 直接过滤
+（`state IN (1,2)`、`ORDER BY priority DESC, created_at ASC`）。每条语句一个事务（失败
+`ROLLBACK` 后返回错误），`task_event` 主键 `(task_id, ts, kind)` 冲突 `DO NOTHING` 避免同一
+毫秒同一类事件重复插报错；`task_dead_letter` 走 upsert（重试不冲突）。
+
+**Redis 队列的 TTL 与限长**：`PushPull` 用 pipeline 做 `LPUSH` + `PEXPIRE pull_ttl_ms`
++ `LTRIM 0 255`——TTL 每次入队刷新（滑动 10 min），`LTRIM` 把列表截到 256 条，防止节点
+长期离线时单节点队列无限增长；`RPOP` 与 `LPUSH` 配成 FIFO。租约侧全部用 `SET ... PX`
+而不是 `SETEX`，因为要带 `NX`/`XX` 条件。`RedisTaskQueue` 的 `now_ms` 入参不参与命令
+拼装（过期完全交给 Redis 服务端时钟），避免多实例时钟漂移。
+
+测试分四处：`test_planner.cc`（7 项，OFF 树，纯函数；含 1 万块 × 200 节点 < 200 ms 实测）、
+`test_dispatcher.cc`（7 项，OFF 树，内存介质；覆盖 push/离线/pull/Ack/Complete/Sweep/重派/
+死信）、`test_task_redis_queue.cc`（3 项，Redis 树，假 `TaskRedisExecutor` 覆盖
+LPUSH/RPOP/PEXPIRE/LTRIM/SET NX PX/SET XX PX/EXISTS/DEL，并跑通 Dispatcher 端到端）、
+`test_task_pg_store.cc`（4 项，PG 树，假 PG 服务端验证单事务 / `ON CONFLICT DO NOTHING` /
+12 列解码 / 失败 `ROLLBACK`）。

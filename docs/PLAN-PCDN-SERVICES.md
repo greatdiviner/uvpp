@@ -319,6 +319,60 @@ Redis 未命中 → 回源 PG（`block_replica` + `lease_expire > now`）→ 回
 
 **验收**：规划 1 万块 < 200 ms（单核）；push 到节点执行 P95 < 2 s；节点离线 10 min 后任务自动转 pull；重复下发同一 task_id 节点侧只执行一次；失败重派 3 次后进 `task_dead_letter`。
 
+#### 落地记录（v5.75.0，S5）
+
+**与上表不同的六处**（把「确定性规划 / 双通道不丢 / 租约可验证 / 死信可审计」落到可单测的实现）：
+
+1. **规划输入输出是值类型，不读任何外部状态**：`PlanInput{candidates, replicas, nodes,
+   redundancy, round, now_unix_ms, max_tasks_per_node, cross_zone_percent, deadline_ms,
+   max_tasks}` → `PlanResult{tasks, stats}`。时间由调用方传入（只用于 `deadline = now +
+   deadline_ms`），不读时钟、不碰 PG/Redis；`Planner` 因此是一个函数 `Plan(input)` 而不是类。
+2. **目标节点选择多了两级规则**：先比「当前并发占用（`inflight_tasks` + 本轮已派）」少
+   （同节点上均摊，避免 4 个任务全压到排序第一的节点），再按 `load 升 → priority 降 →
+   rtt 升（0 未知排最后）→ node_id 升`；同 zone 优先只在「已有副本所在 zone 有可用节点」
+   时生效，否则全场挑。单节点并发上限默认 `max_tasks_per_node = 4`，节点 `max_tasks` 可覆盖
+   （0 = 用输入值，输入也是 0 = 不限）。`capacity_blocks != 0 && used_blocks >= capacity_blocks`
+   的节点跳过。
+3. **跨 zone 配额按「同 zone 源实有数」折算**：`C ≤ floor(S * pct / (100 - pct))`
+   （`S` = 与目标同 zone 的已有副本数，`C` = 允许带上的跨 zone 源数），默认 30% 下
+   `S=1→0、S=3→1、S=6→2`；`pct >= 100` 不限。`source_nodes` 只取**已有副本**（不把本轮其它目标
+   当源）；不在节点表里的副本按 zone 未知归到跨 zone。`pct = 0` 时只给同 zone 源。
+4. **`task_id` 是 XXH64 的 16 位小写 hex**：`XXH64("<group>:<target_node>:<round>")`（`uvpp::hash::
+   Xxh64Sum`），不是抽象 `H(...)`；同 group/target/round 重复规划得到同 id，`Dispatcher::Dispatch`
+   靠 `TaskStore::Insert` 的 `ON CONFLICT DO NOTHING` 幂等返回。`priority = min(score/1000, 1000)`
+   （score 是定点 1 hit = 1000 分）。
+5. **push 通道是端口 `TaskPushChannel`**（S6 `signaling::ClusterRouter` 未建，本批不依赖信令
+   会话）：`Push` 返回 true 才算 push 成功；返回 false 或通道报错**同等退回** pull 队列
+   （`PushPull`），不丢任务、不区分对待。`DispatcherDeps::push` 可空（全走 pull）。
+   租约：`Dispatch` 时先 `TryLease`（服务端拿租约，节点 `Ack` 在 60 s 内 `SET XX PX` 续租即续命）；
+   `Ack` 续租失败记一次 `lease_misses`，连续 3 次触发回收（`attempts+1`，重新 push/pull + 换租约
+   + `lease_misses` 清零），`attempts > 3`（第 4 次）写 `task_dead_letter` 并置 `state = failed`。
+   `Sweep` 对 `dispatched/pending` 且 `now >= deadline` 的任务置 `expired`（`running` 不按 deadline
+   过期，交给租约失效）；`Pull(node)` 取到单后校验 `target_node` 与 `state == dispatched`，
+   跳过陈旧条目，换租约进 `running`。
+6. **`spec` 是 jsonb 但只存固定形状** `{"source_nodes":["a","b"]}`：库内不带 JSON 解析器（与
+   `config` 的 selector 存行式文本同理），`PgTaskStore` 自带成对最小编解码 `EncodeTaskSpec /
+   DecodeTaskSpec`（只处理 `"` 与 `\` 转义，坏输入 `UV_EPROTO`）；`group_hash(M BIGINT) /
+   priority / deadline / attempts / lease_misses / detail / state` 各占一列。每条 SQL 一个事务，
+   失败回滚；`task_event` 主键 `(task_id, ts, kind)` 冲突 `DO NOTHING`；`ListActive` 取
+   `state IN (1, 2)`、`ORDER BY priority DESC, created_at ASC, task_id ASC`、`LIMIT $1`。
+
+| 项 | 落地形态 |
+| --- | --- |
+| 文件 | `include/uvpp/pcdn/resource/planner.h` + `src/pcdn/resource/planner.cc`；`include/uvpp/pcdn/deploy_dispatcher.h` + `src/pcdn/deploy_dispatcher.cc`；`include/uvpp/pcdn/task_redis_queue.h` + `src/pcdn/task_redis_queue.cc`（`UVPP_HAS_REDIS`）；`include/uvpp/pcdn/task_pg_store.h` + `src/pcdn/task_pg_store.cc`（`UVPP_HAS_POSTGRES`）；伞头 `uvpp/pcdn.h` 三段接入 |
+| 规划 | `PlanTaskId` / `Plan`：候选去重（`duplicate_groups`）、`already_satisfied`、`no_eligible_node`；`max_tasks` 截断输出条数；空输入/无节点返回空结果不报错 |
+| 下发 | `Dispatcher::Dispatch / Ack / Complete / Sweep / Pull / Stats`；`MemoryTaskStore` / `MemoryTaskQueue` 为进程内实现（`records / events / dead_letters / pull_lists / lease_expire_ms` 公开便于断言） |
+| Redis 键 | `TaskPullKey = "<p>:pull:<node>"`（LPUSH + PEXPIRE + LTRIM 0 255 / RPOP）、`TaskLeaseKey = "<p>:lease:<task_id>"`（SET NX PX / SET XX PX / EXISTS / DEL），`key_prefix` 默认 `"task"` |
+| PG | `PgTaskStore` + `0002_pcdn_services.sql` S5 段落 `task / task_event / task_dead_letter`；`EncodeTaskSpec / DecodeTaskSpec` 公开导出 |
+| 测试 | `tests/unit/pcdn/test_planner.cc` 7 项（OFF）：task_id/乱序同结果+去重、R 跳过与 R+1、同 zone 源与跨 zone 30% 配额、节点排序/均摊/并发 4/容量/离线/priority 截断、1 万块 × 200 节点 < 200 ms、空输入；`test_dispatcher.cc` 7 项（OFF，内存）：push→ack→done 事件序、离线/报错转 pull→Pull→failed、重复 Dispatch 幂等、终态/缺失错误码、Sweep 过期、3 次 miss 重派 ×3 → 第 4 次死信、Ack 过期记 miss；`test_task_redis_queue.cc` 3 项（Redis 树，假 executor 覆盖 8 个命令）：键计划、队列 FIFO 与租约 NX/XX/过期/释放、Dispatcher 端到端；`test_task_pg_store.cc` 4 项（PG 树，假服务端）：spec 编解码、Insert 单事务 + ON CONFLICT、Get/ListActive 解码、Save/Event/DeadLetter + ROLLBACK |
+| 验收对照 | 规划确定性（同轮同 id、乱序同结果）与 1 万块 < 200 ms 已测；重复下发同一 task_id 节点侧只执行一次（幂等返回，不重入队列/不重 push）已测；节点离线落 pull 队列、Pull 领取已测（**`task:pull:{node}` 10 min TTL 的 Redis 过期语义**在假 executor 里由 `PEXPIRE pull_ttl_ms` 断言，真实 Redis 过期由部署侧保证）；失败重派 3 次后进 `task_dead_letter` 已测；**push 到节点执行 P95 < 2 s 未在本批做**（需 S6 信令会话 + S8 整链压测） |
+
+**留到后续**：`TaskPushChannel` 的生产实现（S6 `ClusterRouter` 定向投递 + 回执）、`Planner` 读
+`heat::Aggregator::Top()` 与 `IndexService` 现有副本/PG `block_replica` 的接线、`Dispatcher` 的
+定时 `Sweep` 环与 `task_event` 按天分区/归档、`apps/uvppd` 的部署 worker 调度（随 S8）、节点侧
+`TaskManager` 的 `TaskSpec` 组装与回传（服务端只发 `DeployTask`，节点执行器不改）、
+真实 PG/Redis 集成用例（`PGTEST_DSN` / `REDIS_TEST_*` 门控，当前四条测试均为假服务端/内存介质）。
+
 ---
 
 ### 3.6 信令服务集群化（`signaling::ClusterRouter`，S6）
@@ -484,7 +538,7 @@ registry_audit(node_id, event, ts)
 | **S2** ✅ 5.65.0 | `config::`：PG 权威 + Redis 缓存 + revision 发布/回滚 + `Watch` | `config/*`、`0002_pcdn_services.sql` 的 config 四表、单测 | 发布/回滚/投影落后/灰度覆盖用例全绿；见 §3.2 落地记录 |
 | **S3** ✅ 5.68.0 | `pcdn::resource::IndexService`：announce/withdraw/lookup + 清扫 + repair | `pcdn/resource/index_service.h`、`index_redis_cache.h`、`index_pg_store.h`；`tests/unit/pcdn/test_index_*.cc` | 14 + 3 + 4 项全绿（OFF/PG/Redis 三树）；见 §3.3 落地记录 |
 | **S4** ✅ 5.71.0 | `pcdn::heat::Aggregator`：幂等上报 + 三窗口 + TopN + PG 落库 | `pcdn/resource/heat_aggregate.h`、`heat_redis_staging.h`、`heat_pg_rollup.h`、`0002` heat 两表、`tests/unit/pcdn/test_heat_*.cc` | 6 + 3 + 4 项全绿（OFF/PG/Redis 三树）；见 §3.4 落地记录 |
-| **S5** | `Planner` + `Dispatcher`：规划、push/pull、租约、死信 | `pcdn/resource/planner.h`、`pcdn/deploy_dispatcher.h`、`0002` task 三表 | 规划确定性（同轮同 id）、重派 3 次、离线转 pull |
+| **S5** ✅ 5.75.0 | `Planner` + `Dispatcher`：规划、push/pull、租约、死信 | `pcdn/resource/planner.h`、`pcdn/deploy_dispatcher.h`、`pcdn/task_pg_store.h`、`pcdn/task_redis_queue.h`、`0002` task 三表、`tests/unit/pcdn/test_planner.cc` / `test_dispatcher.cc` / `test_task_redis_queue.cc` / `test_task_pg_store.cc` | 7 + 7 + 3 + 4 项全绿（OFF/PG/Redis 三树）；规划确定性、重派 3 次进死信、离线转 pull 已测；见 §3.5 落地记录 |
 | **S6** | `signaling::ClusterRouter` + `RouteStore`：路由、跨节点投递、排空 | `signaling/signaling_cluster.h`、单测 + 双节点集成 | 跨节点 P99、kill -9 重连、排空零拒绝 |
 | **S6b** ✅ 5.69.0 | 浏览器端 WSS 接入：`signaling::WssGateway`（`http::Server` Upgrade → `WsStreamAdapter` → `Server::ServeStream`）、`ws::Options` 子协议协商、`ServeStream`（§3.8） | `signaling/signaling_wss.h`、`signaling/signaling.h`（`ServeStream`）、`web/websocket.h`（`subprotocols`）、`tests/unit/signaling/test_signaling_wss.cc` | 5 项全绿（ws 全流程 / 子协议 / Origin / TLS-WSS / 参数校验）；OFF 全量 1241 / 0 failed |
 | **S7** | `p2p::stun::Server`：多 worker、多 IP、限流、NAT 画像 | `p2p/stun_server.h`、压测脚本 | 5 万 pps 无丢包、限流不放大 |

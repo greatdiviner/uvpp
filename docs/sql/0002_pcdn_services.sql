@@ -129,4 +129,54 @@ CREATE TABLE IF NOT EXISTS heat_delta (
   PRIMARY KEY (node_id, epoch, seq)
 );
 
+-- ---------------------------------------------------------------------------
+-- S5 部署任务规划与下发（pcdn::deploy::Dispatcher / PgTaskStore）
+--
+-- task：每条 DeployTask 一行。`state`：0 pending / 1 dispatched / 2 running /
+-- 3 done / 4 failed / 5 expired。`group_hash` 是 block::Group（XXH64 原值，BIGINT）。
+-- `spec` 是 jsonb，但本库不带 JSON 解析器，只存固定形状 {"source_nodes":["a","b"]}
+-- （编码/解码在 pcdn::deploy::EncodeTaskSpec / DecodeTaskSpec），其余字段各占一列。
+-- `attempts` 是已重派次数，`lease_misses` 是当前连续租约失效次数。
+--
+-- task_event：状态迁移审计（created/dispatched/ack/pulled/lease_miss/retry/expired/
+-- done/failed/dead_letter），detail 只放路由/原因的 JSON。
+--
+-- task_dead_letter：重派耗尽（attempts > 3）的任务，与 task.state = 4 同步写。
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS task (
+  task_id      TEXT        PRIMARY KEY,
+  target_node  TEXT        NOT NULL,
+  group_hash   BIGINT      NOT NULL,
+  spec         JSONB       NOT NULL DEFAULT '{}'::jsonb,
+  state        SMALLINT    NOT NULL DEFAULT 0,
+  priority     INTEGER     NOT NULL DEFAULT 0,
+  deadline     TIMESTAMPTZ,
+  attempts     INTEGER     NOT NULL DEFAULT 0,
+  lease_misses INTEGER     NOT NULL DEFAULT 0,
+  detail       TEXT        NOT NULL DEFAULT '',
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (state BETWEEN 0 AND 5),
+  CHECK (attempts >= 0),
+  CHECK (lease_misses >= 0)
+);
+CREATE INDEX IF NOT EXISTS task_state_deadline_idx ON task (state, deadline);
+CREATE INDEX IF NOT EXISTS task_active_order_idx
+  ON task (priority DESC, created_at ASC) WHERE state IN (1, 2);
+
+CREATE TABLE IF NOT EXISTS task_event (
+  task_id TEXT        NOT NULL,
+  ts      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  kind    TEXT        NOT NULL,
+  detail  JSONB       NOT NULL DEFAULT '{}'::jsonb,
+  PRIMARY KEY (task_id, ts, kind)
+);
+
+CREATE TABLE IF NOT EXISTS task_dead_letter (
+  task_id  TEXT        PRIMARY KEY,
+  reason   TEXT        NOT NULL,
+  moved_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 COMMIT;

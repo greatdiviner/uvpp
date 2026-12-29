@@ -2145,6 +2145,71 @@ key, score, bytes, updated_at, pk(bucket_ts, kind, key))`，`kind` 为 1(piece)/
 `History(kind, key_text, from_ms, to_ms)` 闭区间按桶升序读。语义层与 Redis/PG 实现的取舍理由见
 [`docs/DESIGN.md`](DESIGN.md)「S4 落地」与 [`docs/PLAN-PCDN-SERVICES.md`](PLAN-PCDN-SERVICES.md) §3.4 落地记录。
 
+## 部署任务规划与下发：`uvpp/pcdn/resource/planner.h` + `uvpp/pcdn/deploy_dispatcher.h`（v5.75.0，S5）
+
+把热度 TopN 候选块 + 现有副本 + 节点画像变成可下发的 `DeployTask`（纯函数规划），再由
+`Dispatcher` 走 push / pull 双通道下发到节点，带租约、续租、重派与死信。
+
+```cpp
+#include <uvpp/uvpp.h>   // 或 <uvpp/pcdn.h>
+
+namespace resource = uvpp::pcdn::resource;
+namespace deploy = uvpp::pcdn::deploy;
+
+// 1) 规划（纯函数，无 IO）
+resource::PlanInput in;
+in.now_unix_ms = now_ms;
+in.round = 7;                                   // 规划轮次，进 task_id
+in.redundancy = 2;                              // 目标副本数 R
+in.candidates = {{group, score}, ...};          // 来自 heat::Aggregator::Top()
+in.replicas = {{group, "node-a"}, ...};         // 现有副本（PG block_replica）
+in.nodes = {{.node_id="node-a", .zone="xa", ...}, ...};
+resource::PlanResult planned = resource::Plan(in);
+for (const resource::DeployTask& t : planned.tasks) { /* t.task_id 同轮同 id */ }
+
+// 2) 下发（内存实现用于测试；生产用 PgTaskStore + RedisTaskQueue + 信令 push 通道）
+auto store = std::make_shared<deploy::MemoryTaskStore>();
+auto queue = std::make_shared<deploy::MemoryTaskQueue>();
+deploy::DispatcherDeps deps; deps.store = store; deps.queue = queue;
+auto dispatcher = deploy::Dispatcher::Create(std::move(deps)).value();
+
+auto out = co_await dispatcher->Dispatch(task, now_ms);   // created / pushed / state
+auto ack = co_await dispatcher->Ack(task.task_id, now_ms); // 续租 → running
+auto st  = co_await dispatcher->Complete(task.task_id, true, "ok", now_ms);
+auto sw  = co_await dispatcher->Sweep(now_ms);            // 过期 / 租约失效重派 / 死信
+auto got = co_await dispatcher->Pull("node-a", now_ms);   // 节点离线时走 pull 队列
+```
+
+| 类型 / 函数 | 说明 |
+| --- | --- |
+| `PlanCandidate` / `PlanReplica` / `PlanNode` | 候选块 `{group, score}`（`score` 为定点热度分，1 hit = 1000）；现有副本 `{group, node_id}`；节点 `{node_id, zone, online, can_serve, inflight_tasks, max_tasks, load, rtt_ms, priority, capacity_blocks, used_blocks}`（`max_tasks=0` 用 `PlanInput::max_tasks_per_node`；`rtt_ms=0` 未知排最后；`capacity_blocks=0` 不限） |
+| `PlanInput` | `candidates / replicas / nodes / redundancy(2, 0 当 1) / round / now_unix_ms / max_tasks_per_node(4, 0 不限) / cross_zone_percent(30) / deadline_ms(600000) / max_tasks(0 不限)` |
+| `DeployTask` | `{task_id, group, target_node, source_nodes[], priority(0..1000), deadline_unix_ms}` |
+| `PlanTaskId(group, target_node, round)` | `XXH64("<group>:<target_node>:<round>")` 的 16 位小写 hex |
+| `Plan(input)` → `PlanResult` | `tasks` + `PlanStats{candidates, duplicate_groups, already_satisfied, no_eligible_node, tasks}`。候选 `score` 降序 / `group` 升序、同 group 去重取最高分；已有副本 ≥ R 跳过、本轮最多补到 R；目标节点先同 zone 后全场，按「inflight+本轮已派 少 → load 升 → priority 降 → rtt 升（未知最后）→ node_id 升」；`source_nodes` 同 zone 在前、跨 zone ≤ `floor(S*pct/(100-pct))`；`priority = min(score/1000, 1000)`；`deadline = now + deadline_ms` |
+| `DispatchState` | `kPending(0) / kDispatched(1) / kRunning(2) / kDone(3) / kFailed(4) / kExpired(5)`；`StateName`、`IsTerminal`、`operator<<` |
+| `TaskRecord` | `{task_id, group, target_node, source_nodes[], priority, deadline_unix_ms, state, attempts, lease_misses, detail, created_unix_ms, updated_unix_ms}` |
+| `TaskStore` / `MemoryTaskStore` | 端口：`Insert`（false = 已存在）/ `Get` / `Save` / `AppendEvent(task_id, kind, detail_json, ts_ms)` / `DeadLetter(task_id, reason, ts_ms)` / `ListActive(limit)`（dispatched/running，按 priority 降序、created 升序）；内存实现的 `records / events / dead_letters` 公开可查 |
+| `TaskQueue` / `MemoryTaskQueue` | 端口：`PushPull(node, task_id, ttl_ms)` / `PopPull(node)` / `TryLease(task_id, ttl_ms, now)` / `RenewLease(task_id, ttl_ms, now)` / `LeaseAlive(task_id, now)` / `ReleaseLease(task_id)`；内存实现的 `pull_lists / lease_expire_ms` 公开可查 |
+| `TaskPushChannel` | `Push(const DeployTask&) -> Task<Result<bool>>`：true = 已投在线会话；false / 错误 = 退回 pull 队列 |
+| `DispatcherOptions` | `lease_ttl_ms(60000) / max_attempts(3) / max_lease_misses(3) / pull_ttl_ms(600000) / sweep_batch(256)`；`Validate()` |
+| `Dispatcher` | `Create(Deps)`；`Dispatch(task, now)` → `DispatchOutcome{created, pushed, state}`（幂等：同 task_id 只返回现有状态）；`Ack(id, now)` → true 续租成功进 running / false 续租失败（记 miss，达上限当场重派或死信）；`Complete(id, ok, detail, now)` → 新状态（终态再调 `UV_EPERM`，缺失 `UV_ENOENT`）；`Sweep(now)` → `SweepResult{scanned, expired, lease_misses, requeued, dead_lettered}`；`Pull(node, now)` → `optional<DeployTask>`；`Stats()` → `DispatcherStats` |
+| `EncodeTaskSpec` / `DecodeTaskSpec` + `PgTaskStore` | `task_pg_store.h`（`UVPP_HAS_POSTGRES`）：`PgTaskStore(pool)` 实现 `TaskStore`；`spec` jsonb 固定形状 `{"source_nodes":[...]}`，坏输入解码 `UV_EPROTO`；`Insert` 走 `ON CONFLICT (task_id) DO NOTHING`（affected_rows>0 → true）；`Save` 的 0 行 → `UV_ENOENT`；每条 SQL 一个事务 |
+
+Redis 实现 `RedisTaskQueue`（`task_redis_queue.h`，`UVPP_HAS_REDIS`）：
+
+| 键（`<p>` = `key_prefix`，默认 `task`） | 类型 | 命令 / TTL |
+| --- | --- | --- |
+| `<p>:pull:{node_id}` | LIST | `PushPull` = pipeline `LPUSH task_id` + `PEXPIRE pull_ttl_ms` + `LTRIM 0 255`；`PopPull` = `RPOP`（nil → nullopt）。FIFO：LPUSH 入、RPOP 出 |
+| `<p>:lease:{task_id}` | STRING | `TryLease` = `SET 1 NX PX ttl`；`RenewLease` = `SET 1 XX PX ttl`（键没了 → false）；`LeaseAlive` = `EXISTS`；`ReleaseLease` = `DEL` |
+
+PG 表（`docs/sql/0002_pcdn_services.sql` S5 段落）：`task(task_id pk, target_node, group_hash,
+spec JSONB, state SMALLINT, priority, deadline, attempts, lease_misses, detail, created_at,
+updated_at)` + `(state, deadline)` 与活跃部分索引；`task_event(task_id, ts, kind, detail JSONB,
+pk(task_id, ts, kind))`（`ON CONFLICT DO NOTHING`）；`task_dead_letter(task_id pk, reason,
+moved_at)`（upsert）。语义层与 Redis/PG 实现的取舍理由见 [`docs/DESIGN.md`](DESIGN.md)
+「S5 落地」与 [`docs/PLAN-PCDN-SERVICES.md`](PLAN-PCDN-SERVICES.md) §3.5 落地记录。
+
 ## 平台支持
 
 支持清单与基线策略见 [`docs/SUPPORTED_PLATFORMS.md`](SUPPORTED_PLATFORMS.md)：主线常态化 CI 验证，可选兼容仅保证可编译；系统版本对齐 2020 年前后发布版本。

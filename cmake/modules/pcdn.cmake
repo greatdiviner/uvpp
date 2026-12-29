@@ -19,6 +19,9 @@ set(UVPP_PCDN_SOURCES
   src/pcdn/resource/index_redis_cache.cc
   src/pcdn/resource/heat_aggregate.cc
   src/pcdn/resource/heat_redis_staging.cc
+  src/pcdn/resource/planner.cc
+  src/pcdn/deploy_dispatcher.cc
+  src/pcdn/task_redis_queue.cc
 )
 
 # PCDN 目录的 PostgreSQL 适配层：只有 UVPP_POSTGRES=ON 时才加入 uvpp（见 CMakeLists.txt）。
@@ -26,6 +29,7 @@ set(UVPP_PCDN_POSTGRES_PORT_SOURCES
   src/pcdn/resource/pg_port.cc
   src/pcdn/resource/index_pg_store.cc
   src/pcdn/resource/heat_pg_rollup.cc
+  src/pcdn/task_pg_store.cc
 )
 
 set(UVPP_PCDN_TRANSFER_SOURCES
