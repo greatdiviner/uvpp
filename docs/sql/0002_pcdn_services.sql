@@ -93,4 +93,40 @@ CREATE TABLE IF NOT EXISTS node_load (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- ---------------------------------------------------------------------------
+-- S4 热度汇聚（pcdn::heat::Aggregator 的权威侧）
+--
+-- heat_rollup：每 5 分钟桶的 TopN 快照（每分片 2000 行）。`score` 是该桶 z300 窗口的
+-- 已衰减定点分数（1 hit = 1000 分，整数）；`bytes` 是该桶内该 key 的字节累计（不衰减，
+-- 只回答"这个桶传了多少字节"）。主键含 bucket_ts 才支持按天分区的后续拆分；当前单表 +
+-- (kind, bucket_ts desc) 索引。
+--
+-- heat_delta：原始上报的审计表（可选落盘）。热路径（Report）不写它——每条上报都写一行
+-- 会把 5 s 一条的增量放大成 PG 写压力，去重与暂存都在 Redis（heat:in / heat:dedup）里做。
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS heat_rollup (
+  bucket_ts  TIMESTAMPTZ NOT NULL,
+  kind       SMALLINT    NOT NULL,          -- 1 = piece, 2 = file
+  key        TEXT        NOT NULL,          -- 规范热度键文本 p:<16hex>:<idx> / f:<64hex>
+  score      BIGINT      NOT NULL DEFAULT 0,
+  bytes      BIGINT      NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (bucket_ts, kind, key),
+  CHECK (kind IN (1, 2)),
+  CHECK (score >= 0),
+  CHECK (bytes >= 0)
+);
+CREATE INDEX IF NOT EXISTS heat_rollup_kind_bucket_score_idx
+  ON heat_rollup (kind, bucket_ts DESC, score DESC);
+
+CREATE TABLE IF NOT EXISTS heat_delta (
+  node_id TEXT        NOT NULL,
+  epoch   BIGINT      NOT NULL,
+  seq     BIGINT      NOT NULL,
+  ts      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  payload JSONB       NOT NULL DEFAULT '{}'::jsonb,
+  PRIMARY KEY (node_id, epoch, seq)
+);
+
 COMMIT;

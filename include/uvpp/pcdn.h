@@ -19,11 +19,14 @@
 #include <uvpp/pcdn/resource/deploy.h>
 #include <uvpp/pcdn/resource/downloader.h>
 #include <uvpp/pcdn/resource/file_id.h>
+#include <uvpp/pcdn/resource/heat_aggregate.h>
 #include <uvpp/pcdn/resource/index_service.h>
 #if defined(UVPP_HAS_POSTGRES) && UVPP_HAS_POSTGRES
+#include <uvpp/pcdn/resource/heat_pg_rollup.h>
 #include <uvpp/pcdn/resource/index_pg_store.h>
 #endif
 #if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#include <uvpp/pcdn/resource/heat_redis_staging.h>
 #include <uvpp/pcdn/resource/index_redis_cache.h>
 #endif
 #include <uvpp/pcdn/resource/layout.h>

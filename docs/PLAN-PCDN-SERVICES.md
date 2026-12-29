@@ -247,6 +247,57 @@ Redis 未命中 → 回源 PG（`block_replica` + `lease_expire > now`）→ 回
 
 **验收**：10 万 key × 200 节点/分钟的增量，单写者 CPU < 30%；重复上报 3 次不改变分数；窗口滚动 1 h 后冷 key 分数衰减到 1/2；TopN 与 PG 5 min 聚合值抽样误差 < 0.5%。
 
+#### 落地记录（v5.71.0，S4）
+
+**与上表不同的六处**（都是把「可精确断言 / 单写者按分片推进 / 防重复计数」落到整数实现的结果）：
+
+1. **分数是整数定点**：1 hit = `kScoreScale = 1000` 分，窗口分数是 `uint64`，衰减就是
+   `score >> ticks`（`ticks ≥ 63` 为 0）。内存实现与 Redis 实现逐位一致，测试断言精确值，
+   不依赖浮点舍入；`bytes` 独立累计，不混进分数。
+2. **三个窗口是「质量守恒的阶梯半衰」，不是三个独立连续衰减器**：`z60` 每 60 s 减半，
+   减半流出的那一半 `ZINCRBY` 进 `z300`；`z300` 每 300 s 减半，流出的一半进 `z3600`；
+   `z3600` 每 3600 s 减半（不再下滚）。同一份热度在任一时刻只在一个窗口承担衰减，
+   不重复计数；新到增量在衰减之后排空，进 `z60` 时不立刻打折；单次滚动跳拍
+   （`elapsed / period > 1`）时一次补 `ticks` 个半衰（一次右移 `ticks` 位）。
+   与 `Σ w_i * 2^(-age/half_life)` 的误差来自 tick 粒度量化（60 s / 300 s 一阶），
+   1 h 冷 key 在 `z3600` 上恰为 1/2，「1 h 衰减到 1/2」的验收口径一致。
+3. **暂存键按分片带前缀**：`<p>:in:{s}:{key}`（HASH `hits/bytes`，`PEXPIRE staging_ttl_ms`）
+   + 索引 `<p>:ink:{s}`（SET，`SADD` key 文本），而不是 `heat:in:{key}`。分片锁
+   `lock:heat:{s}`（`SET 1 NX PX lock_ttl_ms` = 10 s）是分片作用域，写者按分片推进，
+   暂存键带分片号才与锁的作用域一致；`Drain` 时 `SMEMBERS ink` → pipeline `HGETALL` + `DEL`
+   → `DEL ink`。
+4. **分片与时钟元数据**：默认 `shard_count = 16`，`shard = FNV-1a64(规范键文本) % shard_count`；
+   每分片一个 `<p>:meta:{s}` HASH（`t60/t300/t3600/top/rollup` 五个时钟，ms），用来跳拍补
+   衰减与节流投影/落库；首次滚动把五个时钟置为 `now`（首拍只排空不衰减）。
+   `Roll` 逐分片 `TryLock`，拿不到就 `shards_locked_out++` 跳过（不是错误）；
+   `RollResult` 的 `ticks_* / drained_deltas / ...` 是本次调用跨分片的合计。
+5. **键文本是唯一口径**：`p:<16 位小写 hex group>:<十进制 index>` 与 `f:<64 位小写 hex 摘要>`，
+   `ParseHeatKey` 严格（大写、前导零、越界、未知前缀一律 `UV_EINVAL`）；内存与 Redis 存
+   的都是这段文本，不存二进制结构。
+6. **落库**：`heat_rollup(bucket_ts, kind, key, score, bytes, updated_at, pk(bucket_ts, kind, key))`，
+   `kind` 存 SMALLINT 枚举（1 piece / 2 file）；`bucket_ts = now - now % rollup_period_ms`
+   （默认 300 s）；每桶一个事务逐行 `INSERT ... ON CONFLICT (bucket_ts, kind, key) DO UPDATE
+   SET score = EXCLUDED.score, bytes = EXCLUDED.bytes, updated_at = now()`（重试/双写幂等）；
+   `bytes` 取自分片桶表 `<p>:bkt:{s}`（HASH，`AddBucketBytes` → `HGETALL` + `DEL` 的
+   `TakeBucketBytes`）；`heat_delta` 表已建但热路径不写（审计留到需要回放/对账时）；
+   **按天分区留后续**（当前普通表，主键含 `bucket_ts`，后续 `PARTITION BY RANGE (bucket_ts)`）。
+
+| 项 | 落地形态 |
+| --- | --- |
+| 文件 | `include/uvpp/pcdn/resource/heat_aggregate.h` + `src/.../heat_aggregate.cc`（语义层 `Aggregator`、端口 `HeatStaging`/`HeatRollupStore`、`MemoryHeatStaging`/`MemoryHeatRollup`）；`heat_redis_staging.h/.cc`（`UVPP_HAS_REDIS`）；`heat_pg_rollup.h/.cc`（`UVPP_HAS_POSTGRES`）；伞头 `uvpp/pcdn.h` 三个分支接入 |
+| `Report` | 空 `node_id` / 某 delta `hits==0 && bytes==0` → `UV_EINVAL`；`deltas.size() > max_deltas_per_report`(4096) → `UV_EMSGSIZE`；去重 `MarkReport(node, epoch, seq)` 为 false → `duplicate=true, accepted=0`；按分片 `Stage`，任一分片失败则 `UnmarkReport` 回滚去重键并 `stage_failures++` 后返回错误（同 seq 重试仍可接收） |
+| `Roll(now)` | 逐分片：z3600 tick → z300 tick（流出进 z3600）→ z60 tick（流出进 z300）→ `Drain` 进 z60（`hits*1000`）+ 有 `rollup` 时 `AddBucketBytes` → TopN 投影（`now - top_projected_at >= top_project_interval_ms`，读 z300 排序截断到 `top_n_per_shard` 写 `SetTop`）→ 落库（`now - rollup_flushed_at >= rollup_period_ms`，读 z300 TopN + `TakeBucketBytes` 组装 `RollupRecord` 调 `WriteBucket`）→ `SetMeta` |
+| `Top(limit)` | 逐分片 `GetTop`（`ZRANGE top 0 -1 WITHSCORES`）→ 合并按 `score 降, 键文本升` 排序 → 截断；非法键文本跳过 |
+| Redis 键 | `<p>:dedup:{node}:{epoch}` / `in:{s}:{key}` / `ink:{s}` / `z:{60s|300s|3600s}:{s}` / `meta:{s}` / `top:{s}` / `bkt:{s}` / `<lp>:{s}`（`key_prefix` 默认 `uvpp:heat`，`lock_prefix` 默认 `lock:heat`，尾部冒号自动剥掉）；`Pipeline` 走 `RunChecked`（条数不符 `UV_EPROTO`，单条 `outcome.error` 或错误回复 → `UV_EIO`） |
+| PG | `PgHeatRollup(pool)`：`WriteBucket` 单事务（空 rows 直接返回不发 SQL；出错 `ROLLBACK` 并返回错误）、`TopAt`（`bucket_ts = to_timestamp($1/1000.0) AND kind=$2 ORDER BY score DESC, key ASC LIMIT $3`）、`History`（`EXTRACT(EPOCH FROM bucket_ts)*1000` 起、闭区间 `[from, to]`、`ORDER BY bucket_ts`） |
+| 测试 | `tests/unit/pcdn/test_heat_aggregate.cc` 6 项（OFF）：键/分片/衰减纯函数、上报校验+去重+暂存失败回滚、逐拍精确衰减+投影+落库、TopN 容量+锁互斥/过期+空滚动、内存 `MemoryHeatRollup` upsert/History 边界、Create 校验；`test_heat_redis_staging.cc` 3 项（Redis 树，假 `HeatRedisExecutor` 覆盖 13 个命令）；`test_heat_pg_rollup.cc` 4 项（PG 树，假 PG 服务端：单事务/ON CONFLICT/回滚/空 rows 不发 SQL/TopAt 与 History 解码） |
+| 验收对照 | 重复上报不变分（含 Redis 端到端）；衰减逐拍精确断言（z60 100000→50000→…→3125，z300→50000，z3600 46875，跳 5 拍 3125→97、z300→28028、z3600→71875）；TopN 与 PG 落库同源（同一 `z300` 快照，无抽样误差）；**10 万 key × 200 节点/分钟 CPU 基准未在本批做**（随 S8 压测） |
+
+**留到后续**：`heat_rollup` 按天分区与冷数据归档；`heat_delta` 审计写入策略（当前不写）与回放工具；
+多写者窗口重复扣减的收敛性压力测试（锁过期后新写者重扫场景）；`apps/uvppd` 的汇聚 worker 调度
+（本批只给 `Aggregator`，不含「每 5 s 收报 / 每 10 s 滚动」的定时环）；TopN 供 `IndexService`
+打分与 `Planner` 读取的接线（随 S5/S8）。
+
 ---
 
 ### 3.5 部署任务生成与下发（`Planner` + `Dispatcher`，S5）
@@ -432,7 +483,7 @@ registry_audit(node_id, event, ts)
 | **S1** | `registry::`：租约注册、事件发现、分片表、`RedisNodeProvider` | `include/uvpp/registry/*`、`src/registry/*`、`tests/unit/registry/*`、`docs/PLAN-PCDN-SERVICES.md` §3.1 落地记录 | 单测 + 假 Redis（`MockStream` 驱动 RESP）全绿；1000 节点快照/事件用例；层检查登记 `registry` |
 | **S2** ✅ 5.65.0 | `config::`：PG 权威 + Redis 缓存 + revision 发布/回滚 + `Watch` | `config/*`、`0002_pcdn_services.sql` 的 config 四表、单测 | 发布/回滚/投影落后/灰度覆盖用例全绿；见 §3.2 落地记录 |
 | **S3** ✅ 5.68.0 | `pcdn::resource::IndexService`：announce/withdraw/lookup + 清扫 + repair | `pcdn/resource/index_service.h`、`index_redis_cache.h`、`index_pg_store.h`；`tests/unit/pcdn/test_index_*.cc` | 14 + 3 + 4 项全绿（OFF/PG/Redis 三树）；见 §3.3 落地记录 |
-| **S4** | `pcdn::heat::Aggregator`：幂等上报 + 三窗口 + TopN | `pcdn/resource/heat_aggregate.h`、`0002` heat 两表 | 重复上报不变分、衰减正确、TopN 误差 < 0.5% |
+| **S4** ✅ 5.71.0 | `pcdn::heat::Aggregator`：幂等上报 + 三窗口 + TopN + PG 落库 | `pcdn/resource/heat_aggregate.h`、`heat_redis_staging.h`、`heat_pg_rollup.h`、`0002` heat 两表、`tests/unit/pcdn/test_heat_*.cc` | 6 + 3 + 4 项全绿（OFF/PG/Redis 三树）；见 §3.4 落地记录 |
 | **S5** | `Planner` + `Dispatcher`：规划、push/pull、租约、死信 | `pcdn/resource/planner.h`、`pcdn/deploy_dispatcher.h`、`0002` task 三表 | 规划确定性（同轮同 id）、重派 3 次、离线转 pull |
 | **S6** | `signaling::ClusterRouter` + `RouteStore`：路由、跨节点投递、排空 | `signaling/signaling_cluster.h`、单测 + 双节点集成 | 跨节点 P99、kill -9 重连、排空零拒绝 |
 | **S6b** ✅ 5.69.0 | 浏览器端 WSS 接入：`signaling::WssGateway`（`http::Server` Upgrade → `WsStreamAdapter` → `Server::ServeStream`）、`ws::Options` 子协议协商、`ServeStream`（§3.8） | `signaling/signaling_wss.h`、`signaling/signaling.h`（`ServeStream`）、`web/websocket.h`（`subprotocols`）、`tests/unit/signaling/test_signaling_wss.cc` | 5 项全绿（ws 全流程 / 子协议 / Origin / TLS-WSS / 参数校验）；OFF 全量 1241 / 0 failed |

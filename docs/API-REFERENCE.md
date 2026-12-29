@@ -2076,6 +2076,75 @@ WebSocket 侧新增（`uvpp/web/websocket.h`）：
 | `ws::Connection::subprotocol()` | 协商出的子协议（空 = 未协商） |
 | `ws::HandshakeOptions::require_subprotocol` | 默认 false；true（浏览器语义）时 101 未回执 `subprotocol` 即 `UV_EPROTO`；回了别的值恒为 `UV_EPROTO` |
 
+## 热度汇聚：`uvpp/pcdn/resource/heat_aggregate.h`（v5.71.0，S4）
+
+节点每 5 s 上报一次"看了哪些块/文件、看了几次、走了多少字节"的增量；服务端按
+`(node_id, epoch, seq)` 幂等去重后暂存，单写者按分片滚动三个半衰窗口（60 s / 300 s / 3600 s），
+投影 TopN 给索引打分与部署规划读，每 5 分钟把 TopN 快照 + 桶内字节落 PG。
+
+```cpp
+#include <uvpp/uvpp.h>   // 或 <uvpp/pcdn.h>
+
+namespace heat = uvpp::pcdn::heat;
+
+// 内存实现（测试 / 单进程）：直接拿到 Aggregator
+auto agg = heat::CreateInMemoryHeatAggregator().value();
+
+// 生产：Redis 暂存（UVPP_HAS_REDIS）+ PG 落库（UVPP_HAS_POSTGRES）
+auto staging = heat::RedisHeatStaging::Create(executor).value();
+auto rollup = std::make_shared<heat::PgHeatRollup>(pool);
+heat::AggregatorDeps deps;
+deps.staging = staging;
+deps.rollup = rollup;
+auto agg = heat::CreateHeatAggregator(std::move(deps)).value();
+
+// 1) 上报（每节点 5 s 一次，seq 单调递增；重复上报返回 duplicate=true）
+heat::HeatReport report;
+report.node_id = "node-a";
+report.epoch = 1;                      // 节点每次重启 +1，旧 epoch 的去重键自然过期
+report.seq = 42;
+report.deltas.push_back({heat::HeatKey::Piece(group, index), 10, 64 * 1024});
+report.deltas.push_back({heat::HeatKey::File(file_sha256_digest), 1, 0});
+auto r = co_await agg->Report(report);   // r.value().duplicate / accepted
+
+// 2) 滚动（单写者定时调，例如每 10 s 一次；分片锁拿不到就跳过该分片）
+auto rolled = co_await agg->Roll(now_unix_ms);
+
+// 3) TopN（跨分片合并，按 score 降序、同分键文本升序）
+auto top = co_await agg->Top(100);
+```
+
+| 类型 / 函数 | 说明 |
+| --- | --- |
+| `HeatKey` | `{kind, group, index, file_id_sha256}`；`HeatKey::Piece(group, index)`（`group` 是 `block::GroupOf(bid)` 的 16 位值）或 `HeatKey::File(digest)`；两种 kind 之外不新增第三种。`EncodeHeatKey` / `ParseHeatKey` 用规范文本 `p:<16 位小写 hex>:<十进制 index>` / `f:<64 位小写 hex>`，反解严格（非法 `UV_EINVAL`） |
+| `HeatWindow` | `k60s / k300s / k3600s`；`WindowName` → `"60s"/"300s"/"3600s"`，`WindowHalfLifeMs` → 60000/300000/3600000；`DecayScore(score, ticks)` = `ticks >= 63 ? 0 : score >> ticks`；`ShardOf(key_text, shard_count)` = FNV-1a64 % count |
+| 常量 | `kScoreScale = 1000`（1 hit = 1000 分整数定点）、`kDefaultShardCount = 16`、`kDedupTtlMs = 300000`、`kStagingTtlMs = 600000`、`kLockTtlMs = 10000`、`kTopProjectIntervalMs = 60000`、`kRollupPeriodMs = 300000`、`kDefaultTopNPerShard = 2000`、`kDefaultMaxDeltasPerReport = 4096` |
+| `HeatReport` / `ReportResult` | `Report(report)`：空 `node_id` 或某 delta `hits==0 && bytes==0` → `UV_EINVAL`；`deltas.size() > max_deltas_per_report` → `UV_EMSGSIZE`；重复 `(node, epoch, seq)` → `duplicate=true, accepted=0`；任一分片暂存失败回滚去重键并返回错误（可重试） |
+| `Roll(now_unix_ms)` → `RollResult` | 逐分片拿锁后：z3600 tick → z300 tick（流出量进 z3600）→ z60 tick（流出量进 z300）→ 排空暂存进 z60（`hits*1000`）+ 桶字节累计 → TopN 投影（`top_project_interval_ms`）→ PG 落库（`rollup_period_ms`）→ 写回时钟；拿不到锁的分片计 `shards_locked_out`，返回成功。结果里的 `shards_rolled / ticks_* / drained_deltas / rollup_rows` 都是本次跨分片合计 |
+| `Top(limit)` → `vector<TopEntry>` | 逐分片读 `top:{s}` 投影（`HeatTopKey`），合并排序后截断；`limit=0` 不截断 |
+| `AggregatorStats` | `reports / duplicates / deltas_accepted / roll_calls / top_projects / rollup_flushes / rollup_rows / stage_failures` |
+| `AggregatorOptions` | `shard_count(16) / dedup_ttl_ms / staging_ttl_ms / lock_ttl_ms / max_deltas_per_report / top_project_interval_ms / rollup_period_ms / top_n_per_shard / key_prefix("uvpp:heat") / lock_prefix("lock:heat")`；`Validate()` 校验分片数、各项 TTL/间隔非 0、前缀非空、`top_n_per_shard >= 1` |
+| 端口 | `HeatStaging`（16 个虚方法：去重、暂存、窗口、元数据、TopN、桶字节、分片锁）与 `HeatRollupStore`（`WriteBucket / TopAt / History`）；`MemoryHeatStaging` / `MemoryHeatRollup` 是进程内实现（带 `ScoreOf / StagedCount / IsLocked / rows / Clear` 测试辅助） |
+
+Redis 实现 `RedisHeatStaging`（`heat_redis_staging.h`，`UVPP_HAS_REDIS`）键计划：
+
+| 键（`<p>` = `key_prefix`，`<lp>` = `lock_prefix`，`<s>` = 分片号） | 类型 | 命令 / TTL |
+| --- | --- | --- |
+| `<p>:dedup:{node_id}:{epoch}` | SET | `SADD seq` + `PEXPIRE dedup_ttl_ms`；`MarkReport` 以 `SADD` 返回 1 为新上报；`UnmarkReport` = `SREM` |
+| `<p>:in:{s}:{key}` / `<p>:ink:{s}` | HASH / SET | `HINCRBY hits / bytes` + `PEXPIRE staging_ttl_ms` + `SADD ink`；`Drain` = `SMEMBERS ink` → pipeline `HGETALL` + `DEL` → `DEL ink` |
+| `<p>:z:{60s|300s|3600s}:{s}` | ZSET | `ZRANGE ... WITHSCORES` / `ZINCRBY` / `ZADD` / `ZREM`（分数为整数定点） |
+| `<p>:meta:{s}` | HASH | 字段 `t60 / t300 / t3600 / top / rollup`（ms）；`HGETALL` / `HSET` |
+| `<p>:top:{s}` | ZSET | `SetTop` = `DEL` + `ZADD`；`GetTop` = `ZRANGE 0 -1 WITHSCORES` |
+| `<p>:bkt:{s}` | HASH | 当前 5 分钟桶的 key → bytes 累计；`HINCRBY` / `HGETALL` + `DEL` |
+| `<lp>:{s}` | STRING | `SET 1 NX PX lock_ttl_ms`（`TryLock`）/ `DEL`（`Unlock`） |
+
+PG 实现 `PgHeatRollup`（`heat_pg_rollup.h`，`UVPP_HAS_POSTGRES`）：表 `heat_rollup(bucket_ts, kind,
+key, score, bytes, updated_at, pk(bucket_ts, kind, key))`，`kind` 为 1(piece)/2(file)；
+`WriteBucket` 一个桶一个事务逐行 upsert（`ON CONFLICT DO UPDATE SET score, bytes, updated_at`；
+空 rows 不发 SQL；出错回滚）；`TopAt(bucket_ts_ms, kind, limit)` 按 `score DESC, key ASC` 读；
+`History(kind, key_text, from_ms, to_ms)` 闭区间按桶升序读。语义层与 Redis/PG 实现的取舍理由见
+[`docs/DESIGN.md`](DESIGN.md)「S4 落地」与 [`docs/PLAN-PCDN-SERVICES.md`](PLAN-PCDN-SERVICES.md) §3.4 落地记录。
+
 ## 平台支持
 
 支持清单与基线策略见 [`docs/SUPPORTED_PLATFORMS.md`](SUPPORTED_PLATFORMS.md)：主线常态化 CI 验证，可选兼容仅保证可编译；系统版本对齐 2020 年前后发布版本。

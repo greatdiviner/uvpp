@@ -1,3 +1,65 @@
+## 5.71.0 — 2026-12-29
+
+### 新增
+
+- **热度汇聚服务：`pcdn::heat::Aggregator`（S4）**：节点上报「看了哪些 piece / 文件、几次、多少字节」
+  的增量，服务端幂等去重 → 暂存 → 三窗口半衰滚动 → TopN 投影 → 5 分钟桶落 PG。
+  - `include/uvpp/pcdn/resource/heat_aggregate.h` / `src/pcdn/resource/heat_aggregate.cc`（语义层）：
+    `Report` / `Roll(now)` / `Top(limit)` / `Stats()`。只依赖 `HeatStaging`（去重、暂存、三窗口、
+    分片元数据、TopN、5 分钟桶字节、分片锁）与 `HeatRollupStore`（`WriteBucket / TopAt / History`）
+    两个端口；`MemoryHeatStaging` + `MemoryHeatRollup` 是进程内实现，`CreateInMemoryHeatAggregator()`
+    一步拿到可跑的 `Aggregator`。
+  - 键口径：`HeatKey::Piece(group, index)` / `HeatKey::File(sha256)`，规范文本
+    `p:<16 位小写 hex>:<index>` / `f:<64 位小写 hex>`（`EncodeHeatKey` / `ParseHeatKey`，严格反解）；
+    不新增第三种 kind。
+  - 分数是整数定点（1 hit = `kScoreScale` = 1000 分）：`DecayScore(score, ticks) = score >> ticks`。
+  - 三窗口是**质量守恒的阶梯半衰**：暂存排空后进 `z60`（不打折）；每 60 s `z60` 减半、
+    流出的一半进 `z300`；每 300 s `z300` 减半、流出的一半进 `z3600`；每 3600 s `z3600` 减半。
+    跳拍时一次右移 `ticks` 位补齐。分片默认 16（`ShardOf` = FNV-1a64 % count）。
+  - `Report`：空 `node_id` / 某 delta `hits==0 && bytes==0` → `UV_EINVAL`；
+    `deltas.size() > max_deltas_per_report`(4096) → `UV_EMSGSIZE`；重复 `(node, epoch, seq)` →
+    `duplicate=true, accepted=0`；`Stage` 任一分片失败回滚去重键（`UnmarkReport`）后返回错误。
+  - `Roll(now)`：逐分片 `TryLock`（拿不到计 `shards_locked_out` 跳过），顺序为 z3600 tick →
+    z300 tick → z60 tick → 排空暂存 → TopN 投影（`top_project_interval_ms`=60 s，取 `z300` 快照
+    排序截断到 `top_n_per_shard`=2000）→ 落库（`rollup_period_ms`=300 s，`bucket_ts = now - now %
+    period`，`z300` TopN 的 score + 桶内 bytes 累计）→ 写回分片时钟。
+  - `RollResult` 的 `shards_rolled / shards_locked_out / drained_deltas / ticks_60s / ticks_300s /
+    ticks_3600s / top_projected / rollup_written / rollup_rows` 都是本次调用跨分片合计。
+  - `include/uvpp/pcdn/resource/heat_redis_staging.h` / `.cc`（`UVPP_HAS_REDIS`）：
+    `RedisHeatStaging::Create(executor, options)`，最窄端口 `HeatRedisExecutor`（`Execute` + `Pipeline`，
+    同 `IndexRedisExecutor` 形状）+ `ClientHeatRedisExecutor`；键计划函数 `HeatDedupKey /
+    HeatStageKey(prefix, shard, key) / HeatStageIndexKey / HeatWindowKey / HeatMetaKey / HeatTopKey /
+    HeatBucketBytesKey / HeatLockKey`。键形 `<p>:dedup:{node}:{epoch}`（SET+SADD+PEXPIRE）、
+    `<p>:in:{s}:{key}` + `<p>:ink:{s}`（HASH HINCRBY hits/bytes、TTL、SET 索引）、
+    `<p>:z:{60s|300s|3600s}:{s}`、`<p>:meta:{s}`（t60/t300/t3600/top/rollup）、`<p>:top:{s}`、
+    `<p>:bkt:{s}`、`<lp>:{s}`（`SET 1 NX PX`）。
+  - `include/uvpp/pcdn/resource/heat_pg_rollup.h` / `.cc`（`UVPP_HAS_POSTGRES`）：`PgHeatRollup(pool)`；
+    `WriteBucket` 一个桶一个事务逐行 `INSERT ... ON CONFLICT (bucket_ts, kind, key) DO UPDATE SET
+    score, bytes, updated_at = now()`（空 rows 不发 SQL，出错回滚）；`TopAt(bucket_ts_ms, kind, limit)`
+    按 `score DESC, key ASC`；`History(kind, key_text, from_ms, to_ms)` 闭区间按桶升序。
+  - `docs/sql/0002_pcdn_services.sql`：`heat_rollup(bucket_ts, kind SMALLINT(1=piece,2=file), key,
+    score, bytes, updated_at, pk(bucket_ts, kind, key))` + 索引 `(kind, bucket_ts DESC, score DESC)`；
+    `heat_delta(node_id, epoch, seq, ts, payload JSONB)` 审计表（热路径不写；按天分区留后续）。
+  - 伞头 `include/uvpp/pcdn.h` 接入三段（基础 / PostgreSQL / Redis）；`cmake/modules/pcdn.cmake`
+    登记 `heat_aggregate.cc`、`heat_redis_staging.cc`、`heat_pg_rollup.cc`。
+
+### 测试
+
+- 新增 `tests/unit/pcdn/test_heat_aggregate.cc`（6 项，OFF 树）：键编解码/严格反解/分片/衰减纯函数、
+  上报整请求校验 + 去重幂等 + 暂存失败回滚去重键后可重试、逐拍精确衰减（z60 100000→50000→…→3125、
+  z300 →50000、z3600 46875；跳 5 拍 3125→97、z300 28028、z3600 71875）+ TopN 投影 + 落库桶对齐、
+  TopN 容量截断 + 分片锁互斥/过期 + 空滚动、`MemoryHeatRollup` upsert/TopAt/History 边界、
+  `Create*` 参数校验。
+- 新增 `tests/unit/pcdn/test_heat_redis_staging.cc`（3 项，Redis 树，假 `HeatRedisExecutor` 覆盖
+  SADD/SREM/PEXPIRE/HINCRBY/HGETALL/HSET/DEL/SMEMBERS/ZADD/ZINCRBY/ZREM/ZRANGE WITHSCORES/SET NX PX）：
+  键形与 Stage/Drain、窗口/Top/桶字节/分片锁/元数据、`Aggregator` over `RedisHeatStaging` 端到端
+  与内存实现逐拍同值。
+- 新增 `tests/unit/pcdn/test_heat_pg_rollup.cc`（4 项，PG 树，假 PG 服务端）：`WriteBucket` 单事务
+  + `ON CONFLICT` 子句、出错 `ROLLBACK`、空 rows 不发 SQL、`TopAt` / `History` SQL 形状与行解码。
+- 三树全量：OFF 1247 / PG 1476 / Redis 1325 tests，0 failed。
+- `python3 scripts/ci/check_layers.py`：0 new violations（42 grandfathered）；
+  `python3 scripts/ci/check_include_guards.py`：259 header(s)，全 `#pragma once`。
+
 ## 5.70.0 — 2026-12-29
 
 ### perf(p2p)：xquic 增加 `ack_frequency` 选项（默认 8）；README 补 QUIC 选型测试

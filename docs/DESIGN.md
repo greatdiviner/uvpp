@@ -5759,3 +5759,45 @@ Upgrade 成功（子协议 `uvpp-signal` 已在 101 之前校验、Origin 按白
 浏览器（`require_subprotocol=true`），走完 allocate → hello → 业务回显 → 重复 request_id 得
 `kDuplicate` → close，并核对 gateway counters；另有子协议不符、Origin 白名单、TLS(WSS) 全流程与
 `Create` 参数校验。
+
+
+### S4 落地：热度汇聚（v5.71.0）
+
+`pcdn::heat::Aggregator` 是**语义层**：只依赖 `HeatStaging`（暂存 / 窗口 / 元数据 / TopN / 桶字节 /
+分片锁，16 个方法）与 `HeatRollupStore`（PG 三方法）两个端口，`Report` / `Roll` / `Top` 的校验、
+分片、衰减、投影、落库决策只写一份；`MemoryHeatStaging`+`MemoryHeatRollup`、
+`RedisHeatStaging`、`PgHeatRollup` 各自只负责介质。和 S3 的 `IndexService` 同一套组织方式。
+
+落地时定下来的六个取舍：
+
+1. **分数用整数定点（1 hit = 1000 分），衰减用右移**。窗口分数、TopN、落库 `score` 全程
+   `uint64`：`DecayScore(s, ticks) = ticks >= 63 ? 0 : s >> ticks`。浮点会让内存实现与 Redis
+   （ZSET score 走文本解析）出现末位差，测试就只能断言近似；整数让「逐拍衰减」能被精确断言。
+2. **三个窗口是一份热度的「质量守恒阶梯半衰」，不是三个独立衰减器**。新到增量排空后直接
+   进 `z60`（不立刻打折）；每 60 s `z60` 减半，减半流出的那一半加进 `z300`；每 300 s `z300`
+   减半，流出的那一半加进 `z3600`；每 3600 s `z3600` 减半。这样任一时刻一份热度只在一个
+   窗口里承担衰减，不会在三个窗口里被各算一遍再加总（那会让 TopN 变成 3 倍加权）。代价是
+   它只逼近 `Σ w_i * 2^(-age/half_life)` 到 tick 粒度：60 s 内的冷 key 在 `z300` 上要等
+   60 s 半衰后才开始流入，1 h 冷 key 在 `z3600` 上恰好 1/2（验收口径）。跳拍（`Roll` 隔了
+   多拍才调）时 `ticks = elapsed / period` 一次补齐（一次右移 `ticks` 位），不逐拍循环。
+3. **暂存键按分片带前缀**（`<p>:in:{s}:{key}` + 索引 `<p>:ink:{s}`）。`lock:heat:{s}` 是分片锁，
+   `Roll` 逐分片拿锁、算分片内所有 key；暂存若不带分片号，锁的作用域和数据的归属就对不上
+   （两个写者各持不同分片锁却去写同一个 `heat:in:{key}`）。`Roll` 内部顺序固定为
+   z3600 tick → z300 tick → z60 tick → 排空暂存 → 投影 → 落库，**先衰减后进新量**，
+   否则刚上报的热度会被当拍打折。
+4. **去重键失败要回滚**。`Report` 先 `MarkReport(SADD)`；若随后 `Stage` 任一分片失败，
+   必须 `UnmarkReport(SREM)` 再返回错误，否则节点重试同一个 `seq` 会被当成 duplicate 丢弃，
+   这次增量就永久丢了。`stage_failures` 就是这条路径的计数。
+5. **TopN 投影与落库都取 `z300` 快照**。`Top()` 只读 `top:{s}`，不实时扫描 `z300`（避免把
+   读压力压到 Redis 大 key 上）；投影每 `top_project_interval_ms`（默认 60 s）重算一次，
+   容量 `top_n_per_shard`（默认 2000）。落库与投影同源（同一个 `z300`），所以「TopN 与 PG
+   5 min 聚合值抽样误差」在语义上是 0——差的是节拍（投影每 60 s，落库每 300 s）。
+6. **`WriteBucket` 一个桶一个事务**，冲突子句只更新 `score / bytes / updated_at`，不改主键。
+   空 rows 直接返回不发 SQL（无数据的上报分片不会去开事务）。`heat_delta` 表建了但热路径
+   不写——审计表写放大太高，留到确实需要对账/回放时再定策略。
+
+测试分三处：`test_heat_aggregate.cc`（6 项，OFF 树，内存介质；含一个 `FailingStaging` 壳验证
+暂存失败回滚去重键后可重试）、`test_heat_redis_staging.cc`（3 项，Redis 树，假
+`HeatRedisExecutor` 覆盖 13 个命令，并跑通 `Aggregator` 端到端逐拍数字与内存实现同值）、
+`test_heat_pg_rollup.cc`（4 项，PG 树，假 PG 服务端验证单事务 / `ON CONFLICT` / 回滚 /
+空 rows 不发 SQL / TopAt 与 History 行解码）。
