@@ -495,6 +495,8 @@ const char* ToString(Status status) noexcept {
       return "unsupported";
     case Status::kBadRequest:
       return "bad_request";
+    case Status::kSessionMoved:
+      return "session_moved";
   }
   return "unknown";
 }
@@ -2824,6 +2826,22 @@ Task<void> SessionImpl::Greet(const Hello& hello, const UserId& user_id, const C
     ++replayed;
     ++server->stats.offline_replayed;
   }
+  // 共享离线队列（跨节点/全局离线）：按 seq 有界重放，落后于客户端已确认位点的
+  // 条目直接丢弃（与本地 TakeReplay 同一判据），随后清空该客户端的队列。
+  if (server->deps.offline) {
+    auto stored = co_await server->deps.offline->Replay(client_id, kSharedOfflineLimit);
+    if (stored) {
+      for (Envelope& envelope : *stored) {
+        if (!SeqAfter(envelope.seq, after)) {
+          continue;
+        }
+        PostRaw(std::move(envelope));
+        ++replayed;
+        ++server->stats.offline_replayed;
+      }
+      co_await server->deps.offline->Clear(client_id);
+    }
+  }
   ++server->stats.handshakes;
   co_return;
 }
@@ -3273,6 +3291,12 @@ Task<Result<Server::Delivery>> Server::Deliver(const ClientId& client, const Mes
   envelope.flags = delivery_flags;
   envelope.seq = slot.next_seq++;
   envelope.ack = slot.last_ack;
+  if (impl_->deps.offline) {
+    auto pushed = co_await impl_->deps.offline->Push(client, envelope);
+    if (!pushed) co_return Error(pushed.error());
+    ++impl_->stats.offline_queued;
+    co_return Delivery::kQueued;
+  }
   impl_->Enqueue(slot, Queued{envelope, std::chrono::steady_clock::now()});
   ++impl_->stats.offline_queued;
   co_return Delivery::kQueued;
@@ -3304,6 +3328,12 @@ Task<Result<Server::Delivery>> Server::DeliverFrame(const ClientId& client, Enve
   }
   envelope.seq = slot.next_seq++;
   envelope.ack = slot.last_ack;
+  if (impl_->deps.offline) {
+    auto pushed = co_await impl_->deps.offline->Push(client, envelope);
+    if (!pushed) co_return Error(pushed.error());
+    ++impl_->stats.offline_queued;
+    co_return Delivery::kQueued;
+  }
   impl_->Enqueue(slot, Queued{std::move(envelope), std::chrono::steady_clock::now()});
   ++impl_->stats.offline_queued;
   co_return Delivery::kQueued;
@@ -3335,6 +3365,12 @@ Task<Result<Server::Delivery>> Server::DeliverReply(const ClientId& client,
   envelope.request_id = request_id;
   envelope.seq = slot.next_seq++;
   envelope.ack = slot.last_ack;
+  if (impl_->deps.offline) {
+    auto pushed = co_await impl_->deps.offline->Push(client, envelope);
+    if (!pushed) co_return Error(pushed.error());
+    ++impl_->stats.offline_queued;
+    co_return Delivery::kQueued;
+  }
   impl_->Enqueue(slot, Queued{envelope, std::chrono::steady_clock::now()});
   ++impl_->stats.offline_queued;
   co_return Delivery::kQueued;
@@ -3371,6 +3407,18 @@ const std::string& Server::node() const noexcept {
   return impl_ ? impl_->options.node : empty;
 }
 std::size_t Server::session_count() const { return impl_ ? impl_->LiveSessions().size() : 0; }
+std::vector<ClientId> Server::Clients() const {
+  std::vector<ClientId> out;
+  if (!impl_) {
+    return out;
+  }
+  for (const auto& session : impl_->LiveSessions()) {
+    if (session && session->ready()) {
+      out.push_back(session->client_id());
+    }
+  }
+  return out;
+}
 
 Task<Result<std::size_t>> Server::Rekey() {
   if (!impl_) {

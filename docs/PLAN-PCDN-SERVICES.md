@@ -388,6 +388,27 @@ Redis 未命中 → 回源 PG（`block_replica` + `lease_expire > now`）→ 回
 
 **验收**：两节点 2000 连接，跨节点投递 P99 < 15 ms；kill -9 一个节点，客户端 5 s 内重连到另一节点且离线消息不丢（≤ 200 条内）；排空期间新连接 0 个被拒（全部重定向成功）。
 
+#### 落地记录（v5.77.0，S6）
+
+- 交付文件：`include/uvpp/signaling/signaling_cluster.h`、`src/signaling/signaling_cluster.cc`、
+  `tests/unit/signaling/test_signaling_cluster.cc`（7 项，OFF 树）、
+  `tests/unit/signaling/test_signaling_cluster_redis.cc`（3 项，Redis 树）；`signaling.h` 增加
+  `Status::kSessionMoved(4009)`、`OfflineStore` 端口、`ServerDependencies::offline`、`Server::Clients()`；
+  `signaling.cc` 接入共享离线队列（无活会话可靠帧落队、`Greet` 按 seq 有界重放并清空、`Clients()` 枚举）；
+  `scripts/ci/check_layers.py` 登记 `signaling_cluster` 并允许 `signaling → store`。
+- 落地口径：`ClusterKeys` = `sig:route:{client}`（STRING = node_id，TTL 60 s）/
+  `sig:bus:{node}`（PUBLISH Envelope 原样字节）/ `sig:offline:{client}`（LIST，200 条 / 15 min）/
+  `sig:sess:{session}`（清理索引）；`MemoryBus` + `MemoryBusLink` + `ClusterBusInbox` 覆盖
+  总线注入；`RedisRoutingStore` / `RedisOfflineStore` / `RedisBusLink` 走窄执行器端口；
+  `Hello::node` 复用为 `node_hint`（既有跨节点 seq 归零逻辑）；排空 `ClusterDrainer::Drain`
+  发 `policy{reconnect_to}` + `bye{kMigrate}` 并等会话归零；`SelectAdmissionTarget` 只选未满
+  最低利用率节点，不新增拒绝路径。
+- 验收对照：单进程双节点语义链（路由/总线注入/离线重放/排空重定向）已测；**两节点 2000 连接
+  跨节点 P99 < 15 ms、kill -9 重连与排空期新连接零拒绝的整链压测未在本批做**（需 S8 `uvppd`
+  外壳 + 真实 Redis 多进程；当前 Redis 命令用假执行器验证，总线订阅泵依赖真实
+  `store::redis::Subscriber`）；关键消息（token/任务）RPC 兜底通道留到 S8 与 S5 `TaskPushChannel`
+  生产实现一起接。
+
 ---
 
 ### 3.7 打洞配套服务（`p2p::stun::Server`，S7）
@@ -466,7 +487,8 @@ Redis 未命中 → 回源 PG（`block_replica` + `lease_expire > now`）→ 回
 | `heat:in:{key}` / `heat:z:{w}` / `heat:top:{shard}` | HASH / ZSET / ZSET | 300 s / — / — | 热度暂存、窗口、TopN |
 | `heat:dedup:{node}:{epoch}` | SET | 300 s | 上报幂等 |
 | `task:pull:{node_id}` / `task:lease:{task_id}` | LIST / STRING | 10 min / 60 s | 拉取队列与租约 |
-| `sig:route:{client}` / `sig:offline:{client}` | STRING / LIST | 60 s / 15 min | 会话路由与离线 |
+| `sig:route:{client}` / `sig:offline:{client}` | STRING / LIST | 60 s / 15 min | 会话路由（node_id）与离线（200 条） |
+| `sig:bus:{node}` / `sig:sess:{session}` | pub/sub / STRING | — / 60 s | 跨节点投递频道（Envelope 原样字节）/ 会话清理索引 |
 | `nat:prof:{node}` | STRING | 1 h | NAT 行为画像 |
 | `lock:*` | STRING(PX) | 10 s | 单写者锁 |
 
@@ -539,7 +561,7 @@ registry_audit(node_id, event, ts)
 | **S3** ✅ 5.68.0 | `pcdn::resource::IndexService`：announce/withdraw/lookup + 清扫 + repair | `pcdn/resource/index_service.h`、`index_redis_cache.h`、`index_pg_store.h`；`tests/unit/pcdn/test_index_*.cc` | 14 + 3 + 4 项全绿（OFF/PG/Redis 三树）；见 §3.3 落地记录 |
 | **S4** ✅ 5.71.0 | `pcdn::heat::Aggregator`：幂等上报 + 三窗口 + TopN + PG 落库 | `pcdn/resource/heat_aggregate.h`、`heat_redis_staging.h`、`heat_pg_rollup.h`、`0002` heat 两表、`tests/unit/pcdn/test_heat_*.cc` | 6 + 3 + 4 项全绿（OFF/PG/Redis 三树）；见 §3.4 落地记录 |
 | **S5** ✅ 5.75.0 | `Planner` + `Dispatcher`：规划、push/pull、租约、死信 | `pcdn/resource/planner.h`、`pcdn/deploy_dispatcher.h`、`pcdn/task_pg_store.h`、`pcdn/task_redis_queue.h`、`0002` task 三表、`tests/unit/pcdn/test_planner.cc` / `test_dispatcher.cc` / `test_task_redis_queue.cc` / `test_task_pg_store.cc` | 7 + 7 + 3 + 4 项全绿（OFF/PG/Redis 三树）；规划确定性、重派 3 次进死信、离线转 pull 已测；见 §3.5 落地记录 |
-| **S6** | `signaling::ClusterRouter` + `RouteStore`：路由、跨节点投递、排空 | `signaling/signaling_cluster.h`、单测 + 双节点集成 | 跨节点 P99、kill -9 重连、排空零拒绝 |
+| **S6** ✅ 5.77.0 | `signaling::ClusterRouter` 集群化：路由表 / 总线 / 共享离线 / 准入 / 排空 | `signaling/signaling_cluster.h`、`tests/unit/signaling/test_signaling_cluster*.cc` | 10 项全绿（内存总线注入/离线重放/准入/排空 + Redis 命令语义）；2000 连接 P99、kill -9 重连留 S8 整链 |
 | **S6b** ✅ 5.69.0 | 浏览器端 WSS 接入：`signaling::WssGateway`（`http::Server` Upgrade → `WsStreamAdapter` → `Server::ServeStream`）、`ws::Options` 子协议协商、`ServeStream`（§3.8） | `signaling/signaling_wss.h`、`signaling/signaling.h`（`ServeStream`）、`web/websocket.h`（`subprotocols`）、`tests/unit/signaling/test_signaling_wss.cc` | 5 项全绿（ws 全流程 / 子协议 / Origin / TLS-WSS / 参数校验）；OFF 全量 1241 / 0 failed |
 | **S7** | `p2p::stun::Server`：多 worker、多 IP、限流、NAT 画像 | `p2p/stun_server.h`、压测脚本 | 5 万 pps 无丢包、限流不放大 |
 | **S8** | `apps/uvppd`：多角色入口、健康检查、compose 端到端 | `apps/uvppd/`、`deploy/compose/`、`docs/DEPLOYMENT.md` 增补、`RUNBOOK-PCDN.md` 增补 | compose 起 6 角色 + Redis + PG，跑通「节点注册 → 索引 announce → 热度上报 → 规划下发 → 节点执行 → 查询命中」全链路 |

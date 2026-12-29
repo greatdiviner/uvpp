@@ -2210,6 +2210,66 @@ pk(task_id, ts, kind))`（`ON CONFLICT DO NOTHING`）；`task_dead_letter(task_i
 moved_at)`（upsert）。语义层与 Redis/PG 实现的取舍理由见 [`docs/DESIGN.md`](DESIGN.md)
 「S5 落地」与 [`docs/PLAN-PCDN-SERVICES.md`](PLAN-PCDN-SERVICES.md) §3.5 落地记录。
 
+### 信令服务集群化：`uvpp/signaling/signaling_cluster.h`（v5.77.0，S6）
+
+把 `signaling::ClusterRouter` 接到集群基础设施：Redis 路由表、跨节点消息总线、共享离线队列、
+容量准入与优雅排空。
+
+```cpp
+#include <uvpp/uvpp.h>   // 或 <uvpp/signaling/signaling_cluster.h>
+
+using namespace uvpp::signaling;
+
+ClusterKeys keys;                       // 默认前缀 "sig"
+// sig:route:{client} = node_id（TTL 60 s）；sig:bus:{node}；sig:offline:{client}（200 条/15 min）
+auto routing = RedisRoutingStore::Create(redis_client, keys);          // 或 MemoryRoutingStore
+auto offline = RedisOfflineStore::Create(redis_client, keys);          // 或 MemoryOfflineStore
+
+// 节点装配：Server 的 deps.routing / deps.offline 与 ClusterRouter 共享同一份存储
+ServerDependencies deps;
+deps.routing = routing;
+deps.offline = offline;
+// auto server = Server::Create(loop, options, deps).value();
+// ClusterOptions co; co.node = "node-a"; co.routing = routing;
+// auto router = ClusterRouter::Create(co, server).value();
+// chain->Add(router);
+
+// 跨节点总线：发布侧 = PeerLink，订阅侧 = ClusterBusInbox
+auto bus = std::make_shared<MemoryBus>();                              // 生产用 Redis PUBLISH + Subscriber
+auto link = RedisBusLink::Create(executor, "node-b", keys).value();    // PUBLISH sig:bus:node-b
+router->AttachPeer(link);
+auto inbox = ClusterBusInbox::Create(bus, "node-a", router).value();  // 解码后注入本节点
+
+// 容量准入与排空（SIGTERM：摘注册 → 重定向 → 等 in-flight 归零）
+std::string target = SelectAdmissionTarget({"node-a", conns, capacity}, candidates);
+DrainOptions d; d.redirect_to = "node-b"; d.on_deregister = [] { /* registry.Erase */ };
+auto report = co_await ClusterDrainer::Drain(*server, d);             // DrainReport
+```
+
+| 类型 / 函数 | 说明 |
+| --- | --- |
+| `ClusterKeys` | `prefix`（默认 `"sig"`）；`Route(client)` = `sig:route:{hex}`、`Bus(node)` = `sig:bus:{node}`、`Offline(client)` = `sig:offline:{hex}`、`Session(session)` = `sig:sess:{hex}`（`Remove(session)` 清理索引） |
+| 常量 | `kClusterRouteTtl(60s)` / `kClusterRouteRefresh(20s)` / `kClusterOfflineLimit(200)` / `kClusterOfflineTtl(15min)` / `kClusterDrainTimeout(10s)` |
+| `ClusterBus` / `MemoryBus` | `Publish(node, payload)`（无订阅者 = 成功）、`Subscribe(node, Deliver)`（每 node 一个回调，重复覆盖）、`Unsubscribe(node)`；内存版 `subscribed()` / `subscriber_count()` |
+| `MemoryBusLink` | 实现 `PeerLink`：`Send(frame)` → `EncodeFrame` 后 `Publish(node, 字节)`；`max_frame_bytes = kDefaultMaxMessageBytes` |
+| `ClusterBusInbox` | `Create(bus, node, router)` 订阅 `node` 频道；payload 必须恰好一帧，`ClusterRouter::Handle(nullptr, frame)` 注入；`received()` / `malformed()` / `injected()` / `attached()` |
+| `OfflineStore`（`signaling.h`） | 端口：`Push(client, frame)` / `Replay(client, limit)` / `Clear(client)`；`kSharedOfflineLimit = 200` |
+| `MemoryOfflineStore(limit=200, ttl=15min)` | 超限丢最旧、按入队时间 TTL 过滤；`Size(client)` 返回未过期条数 |
+| `ServerDependencies::offline` | 非空时：无活会话的可靠帧（`Deliver` / `DeliverFrame` / `DeliverReply`）落共享队列并返回 `Delivery::kQueued`；握手成功后按 seq（`SeqAfter`）有界重放并 `Clear`。空 = 原节点内离线队列不变 |
+| `Status::kSessionMoved` | `4009`，`ToString` = `"session_moved"`：路由表是提示不是权威，对端节点无此会话时按它重查/重连 |
+| `Server::Clients()` | 当前在线且已握手的 `ClientId` 列表（排空/运维枚举） |
+| `RedisCommandExecutor` / `ClientRedisExecutor` | 极窄命令执行端口（`Execute(Command) -> Task<Result<Reply>>`）；生产实现借 `store::redis::Client` 池连接 |
+| `RedisRoutingStore` | `Create(executor/client, keys)`：`Upsert` = `SET route node PX ttl`（+ `SET sess client PX ttl`）、`Lookup` = `GET`（nil → `UV_ENOENT`）、`Touch` = `PEXPIRE`（0 → `UV_ENOENT`）、`Remove(session)` = `GET sess` → `DEL route sess`（无索引也成功）；空 node → `UV_EINVAL`；Redis error → `UV_EIO` |
+| `RedisOfflineStore` | `Create(executor/client, keys, limit=200, ttl=15min)`：`Push` = `RPUSH` + `LTRIM -N -1` + `PEXPIRE`；`Replay` = `LRANGE 0 N-1`（坏条目跳过）；`Clear` = `DEL` |
+| `RedisBusLink` | `Create(executor, target_node, keys)`：`Send` = `PUBLISH sig:bus:{target} <frame bytes>`；`max_frame_bytes = kDefaultMaxMessageBytes` |
+| `RunBusSubscriber` | 订阅泵：`Subscriber::Next` 循环，`kMessage` 交给 `Deliver`，其它帧跳过；断线/取消返回错误 |
+| `NodeCapacity` / `SelectAdmissionTarget` | 本节点未满或 `capacity=0` 返回空串；否则返回利用率最低且未满的候选节点，无候选返回空串 |
+| `DrainOptions` / `DrainReport` | `redirect_to` / `pick_target(client)` / `on_deregister` / `timeout(10s)` / `poll(50ms)` → `{deregistered, redirected, failed, remaining, timed_out}` |
+| `ClusterDrainer::Drain(server, options)` | 摘注册 → 逐个 `Server::Migrate(client, target)`（`policy{reconnect_to}` + `bye{kMigrate}`，`UV_ENOENT` 不算失败）→ 轮询等 `session_count()==0` 或超时 |
+
+取舍与验收边界见 [`docs/DESIGN.md`](DESIGN.md)「S6 落地」与
+[`docs/PLAN-PCDN-SERVICES.md`](PLAN-PCDN-SERVICES.md) §3.6 落地记录。
+
 ## 平台支持
 
 支持清单与基线策略见 [`docs/SUPPORTED_PLATFORMS.md`](SUPPORTED_PLATFORMS.md)：主线常态化 CI 验证，可选兼容仅保证可编译；系统版本对齐 2020 年前后发布版本。

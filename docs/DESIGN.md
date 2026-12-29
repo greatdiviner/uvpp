@@ -5863,3 +5863,50 @@ id 仍是定长 16 hex，直接当 Redis 键后缀不超预算。
 LPUSH/RPOP/PEXPIRE/LTRIM/SET NX PX/SET XX PX/EXISTS/DEL，并跑通 Dispatcher 端到端）、
 `test_task_pg_store.cc`（4 项，PG 树，假 PG 服务端验证单事务 / `ON CONFLICT DO NOTHING` /
 12 列解码 / 失败 `ROLLBACK`）。
+
+
+### S6 落地：信令服务集群化（v5.77.0）
+
+**为什么单独一层 `signaling_cluster`**：`signaling_router.h` 在 v3.35 已经把"谁负责把帧送进
+客户端 X 的会话"抽象成 `Router`（`LocalRouter` / `ClusterRouter`），并留好了两个扩展点：
+`RoutingStore`（台账）与 `PeerLink`（节点间链路）。S6 不重写路由决策，而是把这两个端口落到
+真实集群介质上，并补齐 PLAN §3.6 的另外三件事：共享离线队列、容量准入、优雅排空。
+
+**键与值的取舍**：`sig:route:{client}` 的值按规格只存 `node_id`（不存 session id），
+`SessionRecord::session` 在 Lookup 后为空；`Remove(session)` 要按会话删路由，因此额外写
+`sig:sess:{session}` = client_hex 作为清理索引（同 TTL，随 Upsert 一起写；无索引时 Remove 成功
+返回，不等价于报错）。TTL 60 s 由握手写入、心跳 Touch 续期（既有 `ServerImpl::OnHeartbeat`
+已按 `heartbeat * 5/2` 调 `Touch`，缺键时 `ENOENT` 触发补写）；20 s 刷新节奏是部署侧会话活跃
+上报的约定值（`kClusterRouteRefresh`）。`sig:offline:{client}` 用 `RPUSH` 尾插 + `LTRIM -N -1`
+（丢最旧）+ `PEXPIRE` 滑动 15 min；重放用 `LRANGE 0 N-1`，坏条目跳过而不是让整次重放失败。
+
+**总线与 PeerLink**：`MemoryBusLink` / `RedisBusLink` 把 `ClusterRouter::SendToPeer` 包好的
+`forward` 帧按 `Envelope` 原样字节发布到 `sig:bus:{node}`；`ClusterBusInbox` 订阅本节点频道，
+严格解码"恰好一帧"后调用 `ClusterRouter::Handle(nullptr, frame)`，与既有入站 `forward` 走同一条
+`HandleForward` 路径（target 有效落本地会话、为空派给 `NodeFrameHandler`）。pub/sub 不可靠的
+边界不变：关键消息（token 下发、任务）由上层 RPC 兜底 + 客户端重试（留到 S8 整链）。
+
+**共享离线队列与节点内队列并存**：`ServerDependencies::offline` 为空时行为与之前完全一致
+（节点内存队列）；配置后，无活会话的可靠帧在 `Deliver/DeliverFrame/DeliverReply` 统一落共享队列，
+握手时在 `Greet` 里按 `SeqAfter(seq, after)` 过滤后 `PostRaw` 并清空。两套队列不互相复制：
+本节点断线重连仍走节点内队列，跨节点/全局离线才进共享队列；重复投递由会话层 `request_id`
+dedupe 拦截。`Server::Clients()` 只暴露已握手客户端，供排空枚举。
+
+**容量准入与一致性**：`SelectAdmissionTarget` 是纯函数——本地 `capacity=0` 视为不限容量；
+本地满时按利用率最低（同率按节点名）选未满候选，全部满则返回空串，不新增直接拒绝路径。
+`Status::kSessionMoved(4009)` 表示"路由表说在 A、A 说没有这个会话"：路由表是提示不是权威，
+调用方据此按 registry 重连/重查。`Hello::node` 已经是客户端带回的原节点提示（既有 `Greet`
+按它决定跨节点时 `last_server_seq` 归零），S6 沿用该字段作为 `node_hint`，不新增协议字段。
+
+**优雅排空**：`ClusterDrainer::Drain` 按顺序做三件事：`on_deregister`（registry/负载均衡摘流）
+→ 对 `Server::Clients()` 快照逐个 `Server::Migrate(client, target)`（即 `policy{reconnect_to}`
++ `bye{kMigrate}`，客户端能拿到新节点地址而不是 `bye{kShutdown}`）→ 轮询等
+`session_count()==0` 或超时（默认 10 s，`UV_ENOENT` 视为客户端已自行离开不计失败）。
+`Drain` 不调用 `Server::Shutdown()`：关停流程会让客户端收到 `bye{kShutdown}`，与排空语义冲突。
+
+**Redis 实现的可测性**：沿用 `registry::RedisStore` 的窄端口 `RedisCommandExecutor`——
+`RedisRoutingStore` / `RedisOfflineStore` / `RedisBusLink` 只依赖 `Execute(Command)`，测试用
+假执行器在 `UVPP_REDIS=ON` 构建里不需要真实 Redis 就能覆盖命令形状、TTL 单位、LTRIM 负索引、
+`UV_ENOENT`/`UV_EIO` 翻转。依赖方向新增 `signaling → store`（仅 `UVPP_HAS_REDIS` 下需要
+`store/redis`），已在 `scripts/ci/check_layers.py` 声明。未在本批做真实 Redis + 两进程 2000
+连接 P99 / kill -9 重连压测（随 S8 `uvppd` 整链验证）。

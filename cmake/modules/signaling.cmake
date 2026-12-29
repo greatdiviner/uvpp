@@ -8,6 +8,7 @@ set(UVPP_SIGNALING_SOURCES
   src/signaling/signaling_policy.cc
   src/signaling/signaling_ops.cc
   src/signaling/signaling_router.cc
+  src/signaling/signaling_cluster.cc
 )
 
 set(UVPP_SIGNALING_DISCOVERY_SOURCES

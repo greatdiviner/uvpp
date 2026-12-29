@@ -1,3 +1,45 @@
+## 5.77.0 — 2026-12-29
+
+### 新增
+
+- **信令服务集群化（S6）**：`include/uvpp/signaling/signaling_cluster.h` +
+  `src/signaling/signaling_cluster.cc`，把既有 `signaling::ClusterRouter`（台账 + 对端链路）
+  接到集群基础设施上。
+  - `ClusterKeys`：`sig:route:{client_hex}`（STRING = `node_id`，TTL 60 s / 心跳续期）、
+    `sig:bus:{node}`（pub/sub 频道）、`sig:offline:{client_hex}`（LIST，上限 200 条 / TTL 15 min）、
+    `sig:sess:{session_hex}`（仅 `Remove(session)` 清理索引）；常量
+    `kClusterRouteTtl=60s` / `kClusterRouteRefresh=20s` / `kClusterOfflineLimit=200` /
+    `kClusterOfflineTtl=15min` / `kClusterDrainTimeout=10s`。
+  - `ClusterBus` / `MemoryBus` / `MemoryBusLink` / `ClusterBusInbox`：`PeerLink::Send` 把
+    `Envelope` 原样字节发布到 `sig:bus:{node}`；收件箱解码恰好一帧后交给
+    `ClusterRouter::Handle(nullptr, frame)` 注入本地会话（坏帧只计数，不毒化总线）。
+  - `OfflineStore`（`signaling.h` 新增端口，`ServerDependencies::offline`）+ `MemoryOfflineStore`：
+    没有活会话的可靠帧落共享队列；握手成功后按 `seq` 有界重放并清空，重复由会话层 dedupe 处理；
+    满 200 条丢最旧、TTL 15 min。
+  - `RedisRoutingStore` / `RedisOfflineStore` / `RedisBusLink`（`UVPP_HAS_REDIS`）：
+    沿用 `registry::RedisStore` 的窄执行器端口（`RedisCommandExecutor` / `ClientRedisExecutor`），
+    命令：路由 `SET key node PX ttl` / `GET` / `PEXPIRE`（0 → `UV_ENOENT`）/ `DEL`；
+    离线 `RPUSH` + `LTRIM -N -1` + `PEXPIRE` / `LRANGE 0 N-1`（坏条目跳过）/ `DEL`；
+    总线 `PUBLISH sig:bus:{node} <Envelope 字节>`；Redis error 应答统一翻 `UV_EIO`。
+  - `SelectAdmissionTarget(local, candidates)`：本地满（或 `capacity=0` 视为不限）就选利用率最低
+    且未满的节点，无可用节点返回空串——不新增直接拒绝路径。
+  - `ClusterDrainer::Drain`：摘注册回调 → 对每个在线客户端 `Migrate(client, target)`（发
+    `policy{reconnect_to}` + `bye{kMigrate}`）→ 等 in-flight 会话归零或超时（默认 ≤ 10 s），
+    返回 `DrainReport{deregistered, redirected, failed, remaining, timed_out}`。
+  - `signaling.h`：新增 `Status::kSessionMoved = 4009`（`"session_moved"`，路由表是提示不是权威，
+    对端节点无此会话时按它重查/重连）与 `Server::Clients()`（在线已握手客户端枚举，排空用）；
+    `ServerDependencies::offline` 缺省为空 = 保持原有节点内离线队列行为。
+  - 模块依赖：`signaling` 允许依赖 `store`（Redis 介质），`check_layers.py` 的 `MODULES` 登记
+    `signaling_cluster`；伞头 `<uvpp/signaling.h>` 纳入新头。
+  - 测试：`test_signaling_cluster.cc` 7 项（OFF 树：键名/常量/状态码、内存总线、`ClusterBusInbox`
+    经总线向 `ClusterRouter` 注入并送达在线客户端、内存离线队列上限与 TTL、共享离线队列在登录时
+    重放并清空、容量准入、排空重定向与超时）；`test_signaling_cluster_redis.cc` 3 项（Redis 树：
+    路由命令语义与错误翻转、离线 LIST 截断/重放/坏条目/清空、BUS `PUBLISH` 载荷与订阅泵参数）。
+  - 留到后续：真实 Redis + 多进程两节点 2000 连接 P99 < 15 ms 压测、kill -9 故障重连与
+    排空期间新连接零拒绝的整链验证（随 S8 `uvppd` 外壳做）、客户端 token 的 `node_hint`
+    显式字段（当前复用 `hello.node` 做原节点提示与跨节点 seq 归零）、关键消息（token/任务）
+    RPC 兜底通道。
+
 ## 5.76.0 — 2026-12-29
 
 ### build：zlib-ng 进 submodule；SQLite/SQLCipher 改为内置 amalgamation + 统一无异常 C++ 封装

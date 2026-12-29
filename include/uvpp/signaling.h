@@ -10,6 +10,7 @@
 #include <uvpp/signaling/signal_channel.h>
 #include <uvpp/signaling/signaling.h>
 #include <uvpp/signaling/signaling_catalog.h>
+#include <uvpp/signaling/signaling_cluster.h>
 #include <uvpp/signaling/signaling_negotiate.h>
 #include <uvpp/signaling/signaling_ops.h>
 #include <uvpp/signaling/signaling_policy.h>

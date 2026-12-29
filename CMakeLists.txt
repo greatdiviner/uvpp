@@ -1652,6 +1652,7 @@ if(UVPP_BUILD_TESTS)
     tests/unit/signaling/test_signaling_catalog.cc
     tests/unit/signaling/test_signaling_ops.cc
     tests/unit/signaling/test_signaling_router.cc
+    tests/unit/signaling/test_signaling_cluster.cc
     tests/unit/p2p/test_p2p.cc
     tests/unit/signaling/test_signaling_reachability.cc)
   # v3.73 opt-in plugins: only compile the plugin test object when at least one
@@ -1739,6 +1740,7 @@ if(UVPP_BUILD_TESTS)
                                      tests/unit/pcdn/test_index_redis_cache.cc
                                      tests/unit/pcdn/test_heat_redis_staging.cc
                                      tests/unit/pcdn/test_task_redis_queue.cc
+                                     tests/unit/signaling/test_signaling_cluster_redis.cc
                                      tests/unit/store/test_redis_integration.cc)
   endif()
   # store::postgres 的用例只覆盖"不需要服务端"的部分（SQLSTATE 名字、Value 值语义、

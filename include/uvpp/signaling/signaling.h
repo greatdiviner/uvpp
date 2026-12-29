@@ -191,6 +191,9 @@ enum class Status : std::uint16_t {
   kUnsupported = 4007,
   /// 消息体形状不合法（例如 `kNatted` 的可达性里没有 `local`）。
   kBadRequest = 4008,
+  /// 路由表是提示不是权威：目标客户端已经不在被转发到的节点上（节点重启/会话迁走）。
+  /// 收到它的一侧按 registry 重连/重查路由，而不是把这条消息当成彻底投不出去。
+  kSessionMoved = 4009,
 };
 
 UVPP_API const char* ToString(Status status) noexcept;
@@ -989,6 +992,22 @@ class UVPP_API RoutingStore {
   virtual Task<Result<void>> Remove(const SessionId& session) = 0;
 };
 
+/// 共享离线队列（`sig:offline:{client}` LIST）：节点没挂这个客户端时，可靠帧落到这里，
+/// 客户端在任一节点重新登录后按 seq 有界重放，再交给会话层原有的 dedupe 去重。
+///
+/// 它**不是**按节点私有的内存队列的替代：节点自己的离线队列仍然管"本节点会话断线重连"，
+/// 只有跨节点/全局离线才走这里。上限 200 条、TTL 15 分钟由实现守住。
+class UVPP_API OfflineStore {
+ public:
+  virtual ~OfflineStore() = default;
+  virtual Task<Result<void>> Push(const ClientId& client, const Envelope& frame) = 0;
+  virtual Task<Result<std::vector<Envelope>>> Replay(const ClientId& client,
+                                                     std::size_t limit) = 0;
+  virtual Task<Result<void>> Clear(const ClientId& client) = 0;
+};
+
+inline constexpr std::size_t kSharedOfflineLimit = 200;
+
 class UVPP_API MemoryRoutingStore final : public RoutingStore {
  public:
   Task<Result<void>> Upsert(const SessionRecord& record) override;
@@ -1230,6 +1249,9 @@ class UVPP_API ServiceChain final : public Service, public std::enable_shared_fr
 struct UVPP_API ServerDependencies {
   std::shared_ptr<ClientStore> clients;
   std::shared_ptr<RoutingStore> routing;
+  /// 空 = 只用节点内离线队列（旧行为）。非空 = 无活会话时可靠帧也落共享队列，
+  /// 握手成功后按 seq 有界重放并清空。
+  std::shared_ptr<OfflineStore> offline;
   std::shared_ptr<IdGenerator> ids;
   /// 空 = 拒绝一切握手（`UV_ENOTSUP` 在建 Server 时就报，不等到线上）。
   std::shared_ptr<AuthVerifier> auth;
@@ -1403,6 +1425,8 @@ class UVPP_API Server final : public std::enable_shared_from_this<Server> {
   /// 本节点名（`ServerOptions::node`；为空时构造期就填成 `bind.ToString()`）。
   const std::string& node() const noexcept;
   std::size_t session_count() const;
+  /// 当前在线且已完成握手的客户端（排空/运维枚举用；顺序不保证）。
+  std::vector<ClientId> Clients() const;
   /// 为所有在线会话下发新的应用层帧密钥（需双方配置相同初始 cipher_key）。
   /// 返回成功排入队列的会话数。
   Task<Result<std::size_t>> Rekey();
