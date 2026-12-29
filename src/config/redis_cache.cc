@@ -5,6 +5,9 @@
 #include <uvpp/config/redis_cache.h>
 
 #include <uvpp/config/options.h>
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#include <uvpp/config/wire_proto.h>
+#endif
 
 #if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
 #include <uvpp/store/redis/redis_client.h>
@@ -20,6 +23,40 @@ namespace {
 
 constexpr std::uint32_t kRevisionTtlMs = 0;             // revision 键不设 TTL：它是投影的判据
 constexpr std::uint32_t kDocTtlMs = 10 * 60 * 1000;     // 文档 10 分钟自然过期，防冷键堆积
+
+// ---------------------------------------------------------------------------
+// 投影值的编解码分派（P2）：UVPP_WIRE_PROTOBUF=ON 时写新编码、读两种编码都收。
+// 公开的 EncodeCacheValue/DecodeCacheValue 保持旧文本契约不变（有测试直接钉它）。
+// ---------------------------------------------------------------------------
+
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+constexpr bool kWireProto = true;
+#else
+constexpr bool kWireProto = false;
+#endif
+
+/// 写投影用：新编码（带 0x00 前缀）或旧文本。新编码不该失败（限额比旧编码宽松），
+/// 真失败了也退回旧文本而不是丢掉这次投影写——投影是加速层，坏一条等于下次多回源一次，
+/// 而丢写会让新鲜文档在 TTL 内读不到。
+std::string EncodeProjectionValue(const ConfigEntry& entry, std::uint64_t current) {
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  if (auto encoded = EncodeCacheValueProto(entry, current)) return std::move(encoded.value());
+#endif
+  static_cast<void>(kWireProto);
+  return EncodeCacheValue(entry, current);
+}
+
+/// 读投影用：按首字节分流，两种编码都认（滚动升级期间新旧写者并存）。
+Result<ConfigEntry> DecodeProjectionValue(std::string_view ns, std::string_view key,
+                                          std::string_view value) {
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  if (!value.empty() && value.front() == kProtoValuePrefix)
+    return DecodeCacheValueProto(ns, key, value);
+#else
+  static_cast<void>(kWireProto);
+#endif
+  return DecodeCacheValue(ns, key, value);
+}
 
 std::optional<std::uint64_t> ParseU64(std::string_view text) {
   if (text.empty()) return std::nullopt;
@@ -41,6 +78,18 @@ std::optional<std::uint64_t> DecodeCacheStamp(std::string_view value) {
   const auto second = rest.find(' ');
   if (second == std::string_view::npos) return std::nullopt;
   return ParseU64(rest.substr(0, second));
+}
+
+/// 判新用：同样按首字节分流。
+std::optional<std::uint64_t> DecodeProjectionStamp(std::string_view value) {
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  if (!value.empty() && value.front() == kProtoValuePrefix) {
+    auto stamp = DecodeCacheStampProto(value);
+    if (!stamp) return std::nullopt;
+    return stamp.value();
+  }
+#endif
+  return DecodeCacheStamp(value);
 }
 
 }  // namespace
@@ -149,7 +198,7 @@ Task<Result<std::uint64_t>> RedisConfigCache::Publish(std::string_view ns,
     ConfigEntry written = entry;
     written.revision = revision.value();
     auto set = co_await executor_->Set(CacheDocKey(prefix, ns, entry.key),
-                                       EncodeCacheValue(written, revision.value()), kDocTtlMs);
+                                       EncodeProjectionValue(written, revision.value()), kDocTtlMs);
     static_cast<void>(set);
     changed.push_back(entry.key);
   }
@@ -205,12 +254,12 @@ Task<Result<std::optional<ConfigEntry>>> RedisConfigCache::Get(std::string_view 
   const auto prefix = options_.key_prefix;
   auto cached = co_await executor_->Get(CacheDocKey(prefix, ns, key));
   if (cached && cached.value()) {
-    auto decoded = DecodeCacheValue(ns, key, *cached.value());
+    auto decoded = DecodeProjectionValue(ns, key, *cached.value());
     if (decoded) {
       // 与 cfg:rev 比对（比的是"写入投影时的当前版本"，不是文档自己的版本）：
       // 投影落后于权威时不能当真，否则"写权威成功、写投影失败"会留下永远新鲜的旧文档。
       auto current = co_await executor_->Get(CacheRevisionKey(prefix, ns));
-      auto stamp = DecodeCacheStamp(*cached.value());
+      auto stamp = DecodeProjectionStamp(*cached.value());
       bool fresh = false;
       if (current && current.value() && stamp) {
         const auto rev = ParseU64(*current.value());
@@ -234,7 +283,8 @@ Task<Result<std::optional<ConfigEntry>>> RedisConfigCache::Get(std::string_view 
       if (now) current = now.value();
     }
     auto set = co_await executor_->Set(CacheDocKey(prefix, ns, key),
-                                      EncodeCacheValue(*authoritative.value(), current), kDocTtlMs);
+                                      EncodeProjectionValue(*authoritative.value(), current),
+                                      kDocTtlMs);
     static_cast<void>(set);
   }
   co_return authoritative;

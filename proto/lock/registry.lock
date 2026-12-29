@@ -1,0 +1,37 @@
+package uvpp.v1
+enum NodeRole
+  NODE_ROLE_UNSPECIFIED 0
+  NODE_ROLE_SIGNALING 1
+  NODE_ROLE_RESOURCE 2
+  NODE_ROLE_HEAT 3
+  NODE_ROLE_DEPLOY 4
+  NODE_ROLE_CONFIG 5
+  NODE_ROLE_STUN 6
+enum NodeStatus
+  NODE_STATUS_UNKNOWN 0
+  NODE_STATUS_STARTING 1
+  NODE_STATUS_READY 2
+  NODE_STATUS_DEGRADED 3
+  NODE_STATUS_DRAINING 4
+  NODE_STATUS_STOPPING 5
+  NODE_STATUS_OFFLINE 6
+message NodeInfo
+  node_id string 1
+  roles repeatedNodeRole 2
+  public_endpoint Endpoint 3
+  internal_endpoint Endpoint 4
+  region string 5
+  zone string 6
+  version string 7
+  instance_id string 8
+  load NodeLoad 9
+  status NodeStatus 10
+  started_at_unix_ms uint64 11
+  updated_at_unix_ms uint64 12
+message NodeLoad
+  current_connections uint32 1
+  max_connections uint32 2
+message NodeRecord
+  info NodeInfo 1
+  lease_epoch uint64 2
+  lease_expire_unix_ms uint64 3

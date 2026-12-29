@@ -26,7 +26,9 @@ if(UVPP_PROTOBUF)
   set(UVPP_PROTO_SCHEMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/proto")
   set(UVPP_PROTO_SCHEMA_FILES
     uvpp/v1/common.proto
-    uvpp/v1/envelope.proto)
+    uvpp/v1/envelope.proto
+    uvpp/v1/registry.proto
+    uvpp/v1/config.proto)
 
   # Every schema path (also used as DEPENDS so any schema edit regenerates all
   # outputs; the set is tiny and protoc takes milliseconds).
@@ -64,3 +66,10 @@ if(UVPP_PROTOBUF)
 else()
   message(STATUS "uvpp: UVPP_PROTOBUF=OFF, shared control-plane protobuf layer disabled")
 endif()
+
+# registry/config 的值编码桥（docs/PLAN-PROTOBUF.md §5 P2）。它们属于 registry/config
+# 模块，但依赖生成码，所以只在 UVPP_PROTOBUF=ON 时进入构建；开关 OFF 时这些
+# 翻译单元整体被 `#if UVPP_HAS_WIRE_PROTOBUF` 压成空，因此源码清单可以常备。
+set(UVPP_PROTO_WIRE_SOURCES
+  src/registry/wire_proto.cc
+  src/config/wire_proto.cc)

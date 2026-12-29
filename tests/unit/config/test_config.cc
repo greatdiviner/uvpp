@@ -21,6 +21,9 @@
 
 #include <uvpp/uvpp.h>
 #include <uvpp/config.h>
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#include <uvpp/config/wire_proto.h>
+#endif
 
 #include "test_framework.h"
 
@@ -154,6 +157,53 @@ class FakeRedis final : public config::RedisCacheExecutor {
 // ---------------------------------------------------------------------------
 // 纯函数层
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 投影值断言的公共工具：P2 起投影编码随 UVPP_WIRE_PROTOBUF 变，断言不钉字节形态。
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::optional<config::ConfigEntry> DecodeProjection(const std::string& ns, const std::string& key,
+                                                   const std::string& value) {
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  if (!value.empty() && value.front() == config::kProtoValuePrefix) {
+    auto entry = config::DecodeCacheValueProto(ns, key, value);
+    if (!entry) return std::nullopt;
+    return entry.value();
+  }
+#endif
+  auto entry = config::DecodeCacheValue(ns, key, value);
+  if (!entry) return std::nullopt;
+  return entry.value();
+}
+
+/// 投影里记的"写入时当前 revision"（判新用的那个字段）。
+std::optional<std::uint64_t> ProjectionStamp(const std::string& value) {
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  if (!value.empty() && value.front() == config::kProtoValuePrefix) {
+    auto stamp = config::DecodeCacheStampProto(value);
+    if (!stamp) return std::nullopt;
+    return stamp.value();
+  }
+#endif
+  const auto eol = value.find('\n');
+  const auto header = value.substr(0, eol);
+  const auto first = header.find(' ');
+  if (first == std::string::npos) return std::nullopt;
+  const auto rest = header.substr(first + 1);
+  const auto second = rest.find(' ');
+  if (second == std::string::npos) return std::nullopt;
+  const auto text = rest.substr(0, second);
+  std::uint64_t out = 0;
+  for (const char ch : text) {
+    if (ch < '0' || ch > '9') return std::nullopt;
+    out = out * 10 + static_cast<std::uint64_t>(ch - '0');
+  }
+  return out;
+}
+
+}  // namespace
 
 UVPP_TEST(config, key_plan_and_value_codec) {
   CHECK_EQ(config::CacheRevisionKey("uvpp:config", "signaling"),
@@ -552,7 +602,18 @@ UVPP_TEST(config, redis_projection_hit_miss_and_notify) {
   Drive(loop.get(), cfg->Publish("signaling",
                                  std::vector<config::ConfigEntry>{MakeEntry("a", "1")}, {}));
   CHECK_EQ(fake->Peek("uvpp:config:rev:signaling").value_or("<none>"), std::string("1"));
-  CHECK_EQ(fake->Peek("uvpp:config:doc:signaling:a").value_or("<none>"), std::string("1 1 1\n1"));
+  {
+    // 字节形态随开关变（旧文本 / 0x00 前缀的 protobuf），语义不变。
+    const auto stored = fake->Peek("uvpp:config:doc:signaling:a").value_or("<none>");
+    auto entry = DecodeProjection("signaling", "a", stored);
+    CHECK_TRUE(static_cast<bool>(entry));
+    if (entry) {
+      CHECK_EQ(entry.value().doc, std::string("1"));
+      CHECK_EQ(entry.value().revision, 1u);
+      CHECK_EQ(entry.value().schema_ver, 1u);
+    }
+    CHECK_EQ(ProjectionStamp(stored).value_or(0u), 1u);
+  }
   CHECK_EQ(fake->TtlOf("uvpp:config:doc:signaling:a"), 10u * 60u * 1000u);
   CHECK_EQ(fake->TtlOf("uvpp:config:rev:signaling"), 0u);  // revision 键不过期
 
@@ -573,8 +634,16 @@ UVPP_TEST(config, redis_projection_hit_miss_and_notify) {
   auto stale = Drive(loop.get(), cfg->Get("signaling", "a"));
   CHECK_EQ(stale.value()->doc, std::string("1"));
   // 回源回填时写的是"当前 revision"（2），文档自己的 revision 仍是 1。
-  CHECK_EQ(fake->Peek("uvpp:config:doc:signaling:a").value_or("<none>"),
-           std::string("1 2 1\n1"));
+  {
+    const auto stored = fake->Peek("uvpp:config:doc:signaling:a").value_or("<none>");
+    auto entry = DecodeProjection("signaling", "a", stored);
+    CHECK_TRUE(static_cast<bool>(entry));
+    if (entry) {
+      CHECK_EQ(entry.value().revision, 1u);  // 文档自己的版本
+      CHECK_EQ(entry.value().doc, std::string("1"));
+    }
+    CHECK_EQ(ProjectionStamp(stored).value_or(0u), 2u);  // 写入时的当前版本
+  }
 
   // 删除：投影键必须立刻消失（不是等 TTL）。
   Drive(loop.get(), cfg->Delete("signaling", std::vector<std::string>{"a"}, {}));

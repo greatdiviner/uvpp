@@ -15,6 +15,9 @@
 #if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
 
 #include <uvpp/core/error.h>
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#include <uvpp/registry/wire_proto.h>
+#endif
 
 #include <string>
 #include <utility>
@@ -79,7 +82,18 @@ Task<Result<std::optional<NodeRecord>>> RedisStore::Get(std::string_view node_id
   if (items.empty()) co_return std::optional<NodeRecord>{};
   if (items.size() % 2 != 0) co_return Error(UV_EIO);
 
-  // HGETALL 是 field/value 交替；拼回行式文本，交给与内存实现同一个解码器。
+  // 新编码优先：`v2` 字段就是整条记录，不必再靠十几个字段拼文本。
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  for (std::size_t i = 0; i + 1 < items.size(); i += 2) {
+    if (std::string_view(items[i].View()) != kRecordProtoField) continue;
+    auto decoded = DecodeRecordProto(items[i + 1].View());
+    if (!decoded) co_return Error(decoded.error());
+    co_return std::optional<NodeRecord>{std::move(decoded.value())};
+  }
+#endif
+
+  // 旧编码回落（或 `v2` 缺失）：HGETALL 是 field/value 交替，拼回行式文本，
+  // 交给与内存实现同一个解码器。
   std::string text;
   text.reserve(items.size() * 12);
   for (std::size_t i = 0; i + 1 < items.size(); i += 2) {

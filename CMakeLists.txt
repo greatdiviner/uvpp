@@ -220,6 +220,9 @@ option(UVPP_POSTGRES
 option(UVPP_PROTOBUF
   "Build the shared control-plane Protobuf layer (uvpp::proto, protobuf-lite); needs protobuf + protoc"
   OFF)
+option(UVPP_WIRE_PROTOBUF
+  "Store registry/config values as uvpp.v1 protobuf (needs UVPP_PROTOBUF); OFF forces the legacy text codec"
+  ON)
 option(UVPP_INTEGRATIONS
   "Build the optional external-service adapters (SigV4/pb/snappy/json_scan; S3/ES/Consul/Prometheus); needs UVPP_HTTP=ON"
   OFF)
@@ -1108,10 +1111,24 @@ if(UVPP_PROTOBUF)
     $<BUILD_INTERFACE:${UVPP_PROTO_GENERATED_DIR}>)
   target_link_libraries(uvpp PUBLIC protobuf::libprotobuf-lite)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_PROTOBUF=1)
+  if(UVPP_PROTO_SOURCES)
+    target_sources(uvpp PRIVATE ${UVPP_PROTO_WIRE_SOURCES})
+  endif()
   set(UVPP_CONFIG_FIND_PROTOBUF "find_dependency(Protobuf)")
+  if(UVPP_WIRE_PROTOBUF)
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_WIRE_PROTOBUF=1)
+    message(STATUS "uvpp: registry/config values use protobuf (UVPP_WIRE_PROTOBUF=ON)")
+  else()
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_WIRE_PROTOBUF=0)
+    message(STATUS "uvpp: registry/config values use the legacy text codec (UVPP_WIRE_PROTOBUF=OFF)")
+  endif()
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_PROTOBUF=0)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_WIRE_PROTOBUF=0)
   set(UVPP_CONFIG_FIND_PROTOBUF "")
+  if(UVPP_WIRE_PROTOBUF)
+    message(STATUS "uvpp: UVPP_WIRE_PROTOBUF ignored (UVPP_PROTOBUF=OFF)")
+  endif()
 endif()
 
 
@@ -2104,6 +2121,11 @@ if(UVPP_BUILD_TESTS)
   endif()
   if(UVPP_PROTOBUF)
     target_sources(uvpp_tests PRIVATE tests/unit/proto/test_proto_envelope.cc)
+    if(UVPP_WIRE_PROTOBUF)
+      # 值编码桥（P2）的用例只在用了新编码时才编入：它们断言的是"新编码怎么回事"。
+      target_sources(uvpp_tests PRIVATE tests/unit/registry/test_registry_wire_proto.cc
+                                       tests/unit/config/test_config_wire_proto.cc)
+    endif()
   endif()
   target_link_libraries(uvpp_tests PRIVATE uvpp)
   target_include_directories(uvpp_tests PRIVATE tests/support)

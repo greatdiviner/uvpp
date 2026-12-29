@@ -1,0 +1,68 @@
+// uvpp.v1 registry projection: the Redis value a control-plane registry node
+// record is stored as (docs/PLAN-PROTOBUF.md §5, batch P2).
+//
+// Storage form: `HSET <prefix>:node:<node_id> ... v2 <this message>` — one hash
+// field carrying the whole record, so a reader never has to reassemble a dozen
+// per-field values. During the transition the legacy `k=v` fields are written
+// next to it (dual write, see docs/DESIGN.md v5.79.0).
+//
+// Frozen contract: field numbers and enum values are append-only and are
+// checked by scripts/ci/check_proto_frozen.py against proto/lock/*.lock.
+
+syntax = "proto3";
+
+package uvpp.v1;
+
+import "uvpp/v1/common.proto";
+
+option optimize_for = LITE_RUNTIME;
+
+// registry::NodeRole as a real enum (the text codec used short names to avoid
+// enum drift; here the numbers are frozen and checked, so numbers are safer).
+enum NodeRole {
+  NODE_ROLE_UNSPECIFIED = 0;
+  NODE_ROLE_SIGNALING = 1;
+  NODE_ROLE_RESOURCE = 2;
+  NODE_ROLE_HEAT = 3;
+  NODE_ROLE_DEPLOY = 4;
+  NODE_ROLE_CONFIG = 5;
+  NODE_ROLE_STUN = 6;
+}
+
+// registry::NodeStatus, same numbering as the text codec's name table order.
+enum NodeStatus {
+  NODE_STATUS_UNKNOWN = 0;
+  NODE_STATUS_STARTING = 1;
+  NODE_STATUS_READY = 2;
+  NODE_STATUS_DEGRADED = 3;
+  NODE_STATUS_DRAINING = 4;
+  NODE_STATUS_STOPPING = 5;
+  NODE_STATUS_OFFLINE = 6;
+}
+
+message NodeLoad {
+  uint32 current_connections = 1;
+  uint32 max_connections = 2;
+}
+
+message NodeInfo {
+  string node_id = 1;
+  repeated NodeRole roles = 2;              // bitmask order, deduplicated
+  Endpoint public_endpoint = 3;             // host is the bare address ("1.2.3.4" / "::1")
+  Endpoint internal_endpoint = 4;           // empty host = same as public
+  string region = 5;
+  string zone = 6;
+  string version = 7;
+  string instance_id = 8;
+  NodeLoad load = 9;
+  NodeStatus status = 10;
+  uint64 started_at_unix_ms = 11;
+  uint64 updated_at_unix_ms = 12;
+}
+
+// registry::NodeRecord: the node plus the two lease fields only the registry cares about.
+message NodeRecord {
+  NodeInfo info = 1;
+  uint64 lease_epoch = 2;           // monotonically increasing per register/renew
+  uint64 lease_expire_unix_ms = 3;  // Unix ms, cross-machine comparable
+}

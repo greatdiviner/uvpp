@@ -1,0 +1,10 @@
+package uvpp.v1
+message ConfigCacheValue
+  entry ConfigEntry 1
+  current_revision uint64 2
+message ConfigEntry
+  ns string 1
+  key string 2
+  doc bytes 3
+  revision uint64 4
+  schema_ver uint32 5

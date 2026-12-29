@@ -25,3 +25,7 @@
 #if defined(UVPP_HAS_POSTGRES) && UVPP_HAS_POSTGRES
 #include <uvpp/config/pg_store.h>
 #endif
+
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#include <uvpp/config/wire_proto.h>
+#endif

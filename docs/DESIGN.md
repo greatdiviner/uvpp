@@ -5945,3 +5945,35 @@ proto 源、不添加 protobuf include 路径，`UVPP_HAS_PROTOBUF=0`（`<uvpp/u
 **层检查**：`check_layers.py` 登记 `proto` 模块（`envelope` / `registry`，依赖仅 `core`），并把
 `<uvpp/v1/<name>.pb.h>` 生成头特判为「对应 `proto/uvpp/v1/<name>.proto` 存在且只有 `proto`
 模块可以引用」。
+
+### v5.80.0：registry/config 值编码切 protobuf（PLAN-PROTOBUF §5 P2）
+
+**为什么值编码也要换**：S1/S2 的 Redis 值原本是自造文本（registry 是 `k=v` 行拼成十几个 HASH 字段，
+config 是 `"<rev> <cur> <schema>\n<doc>"`）。这套文本在三处吃亏：加一个字段就要同时改编码、解码、
+`AppendFields()` 与所有断言；`k=v` 里字符串带 `=`/换行就得转义；跨语言端（移动端、运维工具）要各写
+一份解析器。换成 `uvpp.v1` 后字段增删只动 `.proto`（冻结检查兜住破坏性改动），解析器由 `protoc` 生成。
+
+**两条编码的迁移口径不同，理由不同**：
+
+- **registry 双写**：节点记录是"活体状态"，老副本读不到新编码就等于该节点从索引里消失（不是读到旧值，
+  而是解失败被当坏数据删掉）。所以 `PlanPut()` 在同一个 `HSET` 里既写旧 `k=v` 字段、又写 `v2`
+  = 整条 `v1::NodeRecord`——一次 RTT、一次原子写，两个版本都能读。这是**过渡期**手段，不是长期形态：
+  `docs/PLAN-PROTOBUF.md` §5 的"单写"目标在 P6 删旧字段时达成。
+- **config 单写 + 双读**：投影是可重建的加速层，写失败只是下次多回源一次，不需要为老副本保鲜；
+  反过来读侧必须两种都收（老进程写的文本值还在 TTL 内）。分流靠首字节：新值以 `0x00` 开场，
+  旧文本必以十进制数字开场，一个字节就够，不必试解析两遍。
+
+**读侧优先级与失败语义**：registry 的 `Get()` 先找 `v2`，找到就按 protobuf 解（不再拼文本），
+解码失败**不回落**——一个字段坏掉的记录比没有记录更危险，宁可当作坏数据让核心层按租约处理；
+只有 `v2` 缺失（老进程刚写过）才走旧路径。config 的读侧顺序没变：解值 → 比 `cfg:rev` 判新 →
+不新鲜就 `DEL` 回源，只是"解值"和"取 stamp"都按首字节分派。
+
+**上限与拒绝**：registry 单条 16 KiB、config 单值 `kMaxDocBytes + 4 KiB`；两者都用
+`CodedInputStream` 设总字节上限与 `proto::kMaxNestingDepth` 递归上限，坏字节 `UV_EPROTO`、超限
+`UV_EMSGSIZE`、未知枚举 `UV_ENOTSUP`、缺必填 `UV_EINVAL`。未知枚举不猜成 `UNSPECIFIED`：
+`NodeStatus` 多一个状态时，老进程应该明确拒绝这条记录而不是把它当 `kUnknown` 混进可用集合。
+
+**层检查的口径变化**：生成头 `<uvpp/v1/*.pb.h>` 原先只许 `proto` 模块引用；P2 起放宽为
+"声明了 `proto` 依赖的模块 + `proto`"，仍要求对应 `.proto` 存在。`registry`/`config` 因此显式
+声明了 `proto` 依赖（它们只碰值编码，不碰信封）。
+

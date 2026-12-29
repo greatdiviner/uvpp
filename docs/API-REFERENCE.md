@@ -2320,6 +2320,46 @@ cmake -S . -B build -DUVPP_PROTOBUF=ON \
 
 失败一律 fail closed，不按猜测解码；不抛异常，全部 `Result<T>`。用例见 `tests/unit/proto/test_proto_envelope.cc`（仅 `UVPP_PROTOBUF=ON` 时编入 `uvpp_tests`）。
 
+### 值编码：registry / config（P2，`UVPP_WIRE_PROTOBUF`，默认 ON）
+
+控制面两个服务的 Redis 值从文本换成 `uvpp.v1` 消息。开关 `UVPP_WIRE_PROTOBUF` 默认 ON，
+`UVPP_PROTOBUF=OFF` 时强制 OFF（configure 会打 STATUS），产生 `UVPP_HAS_WIRE_PROTOBUF=1/0`；
+OFF 时下面两组接口整体不存在，`PlanPut()`/`RedisStore::Get()`/`RedisConfigCache` 回到 v5.78.0 的文本编码。
+
+**registry**（`include/uvpp/registry/wire_proto.h`）— HASH 里的 `v2` 字段：
+
+```text
+HSET uvpp:registry:node:<node_id> <legacy k=v fields…> v2 <v1::NodeRecord>
+```
+
+| 接口 | 说明 |
+| --- | --- |
+| `kRecordProtoField = "v2"`、`kRecordProtoMaxBytes = 16 KiB` | HASH 字段名 / 单条上限 |
+| `registry::EncodeRecordProto(const NodeRecord&)` | 角色位掩码按位序展开为 `repeated NodeRole`；`Endpoint` 拆成 `host`+`port`（IPv6 不带方括号）；缺 `node_id`、`public_endpoint` 非法 → `UV_EINVAL`；超 16 KiB → `UV_EMSGSIZE` |
+| `registry::DecodeRecordProto(span \| string_view)` | 坏字节/截断/未消费整包 → `UV_EPROTO`；缺 `node_id` 或 `public_endpoint` → `UV_EINVAL`；未知角色/状态枚举 → `UV_ENOTSUP`；空 `internal_endpoint` 回落为 `public_endpoint` |
+
+写入是**过渡期双写**：`PlanPut()` 的 `HSET` 在旧字段之后追加 `v2`，老副本仍能读旧字段；
+`RedisStore::Get()` 优先取 `v2`，缺失或坏字节才回落旧路径。P6 删旧字段后只剩一项。
+
+**config**（`include/uvpp/config/wire_proto.h`）— STRING 值带一字节前缀：
+
+```text
+SET uvpp:config:doc:<ns>:<key> <0x00 || v1::ConfigCacheValue> PX <ttl>
+```
+
+| 接口 | 说明 |
+| --- | --- |
+| `kProtoValuePrefix = '\x00'` | 新编码标记（旧文本值必以十进制数字开头，不会撞） |
+| `config::EncodeCacheValueProto(entry, current_revision)` | `ns`/`key`/`doc` 超过 `kMaxNamespaceLength`/`kMaxKeyLength`/`kMaxDocBytes` → `UV_EMSGSIZE` |
+| `config::DecodeCacheValueProto(ns, key, value)` | 无前缀 → `UV_EINVAL`；只有前缀或坏字节 → `UV_EPROTO`；值里的 `ns`/`key` 与 Redis 键不一致 → `UV_EINVAL` |
+| `config::DecodeCacheStampProto(value)` | 只取"写入时当前 revision"（判新用），不构造 `ConfigEntry` |
+
+公开的 `EncodeCacheValue`/`DecodeCacheValue` **保持旧文本契约不变**（对外仍可用于兼容读写）；
+`RedisConfigCache` 内部改走新编码写入、按首字节分流读取（两种都收），新编码失败时退回旧文本而不是丢写。
+
+用例：`tests/unit/registry/test_registry_wire_proto.cc`（6 项）、`tests/unit/config/test_config_wire_proto.cc`（6 项），
+仅 `UVPP_WIRE_PROTOBUF=1` 时编入 `uvpp_tests`。
+
 ## 平台支持
 
 支持清单与基线策略见 [`docs/SUPPORTED_PLATFORMS.md`](SUPPORTED_PLATFORMS.md)：主线常态化 CI 验证，可选兼容仅保证可编译；系统版本对齐 2020 年前后发布版本。

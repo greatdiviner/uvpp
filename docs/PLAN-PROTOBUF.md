@@ -202,7 +202,7 @@ class MessageRegistry {
 | 批次 | 内容 | 交付物 | 退出条件 |
 | --- | --- | --- | --- |
 | **P1** ✅ 5.78.0 | 控制面公共层：`proto/uvpp/v1/{envelope,common}.proto` + `protoc` 生成 + `uvpp::proto`（Envelope/ModulePacket/Registry/上限）；`UVPP_PROTOBUF` 开关；`p2p_wire.h` 保持自有实现（数据面不换） | `include/uvpp/proto/{envelope,registry}.h`、`proto/uvpp/v1/*.proto`、`cmake/modules/proto.cmake`、`scripts/ci/check_proto_frozen.py`、`tests/unit/proto/*` | 往返/坏输入（截断、超上限、未知字段、未知 module）全绿；`protoc` 生成的类型与 `.proto` 一致；`UVPP_PROTOBUF=OFF` 时库仍全量构建与测试通过 |
-| **P2** | `registry` + `config` 值编码切 protobuf（双读单写） | `proto/uvpp/v1/{registry,config}.proto`、`src/registry/redis_store.cc`、`src/config/redis_cache.cc`、对应测试 | 新旧值互读、旧写新读不崩、开关 OFF 回到文本编码；S1/S2 既有用例全绿 |
+| **P2** ✅ 5.80.0 | `registry` + `config` 值编码切 protobuf（registry 双写过渡 / config 双读单写） | `proto/uvpp/v1/{registry,config}.proto`、`src/registry/redis_store.cc`、`src/config/redis_cache.cc`、对应测试 | 新旧值互读、旧写新读不崩、开关 OFF 回到文本编码；S1/S2 既有用例全绿 |
 | **P3** | `pcdn::resource` 值编码 + 控制消息切 protobuf；`resource_protocol.h` 信封退化为 `Envelope(module=index)` 的薄封装 | `proto/uvpp/v1/index.proto`、`src/pcdn/resource/redis_index.cc`、`resource_protocol.cc`、测试 | 值往返、控制消息往返、**piece 裸负载不变**、4 MiB 上限生效；S3 用例全绿 |
 | **P4** | `heat` + `deploy`：上报、规划、任务、租约、死信消息切 protobuf | `proto/uvpp/v1/{heat,deploy}.proto`、`src/pcdn/resource/{heat_aggregate,planner,deploy_dispatcher}.cc`、测试 | S4/S5 用例全绿；任务 payload 双读兼容 |
 | **P5** | `signaling` 对外层收敛 + `rpc.h` payload 换成 `Envelope` | `proto/uvpp/v1/signaling.proto`、`src/signaling/access_session.cc`（L3 内）、`src/rpc/*`、测试 | L1/L3 用例全绿；`rpc` 的 method 兼容用例；旧 `SignalingPacket` 解码器保留一届 |
@@ -355,3 +355,53 @@ class MessageRegistry {
   写入 `find_dependency(Protobuf)`、`uvpp-targets.cmake` 链接 `protobuf::libprotobuf-lite`。
   `.github/workflows/ci.yml` 新增 `proto-schema-frozen` job 跑 `check_proto_frozen.py`；
   protobuf 版本矩阵与 Android/iOS 交叉编译用的 host `protoc` 流水线留待 P2 之前补。
+
+### P2（v5.80.0，2026-12-29）registry + config 值编码
+
+**交付物**
+
+- schema：`proto/uvpp/v1/registry.proto`（`enum NodeRole` 0–6、`enum NodeStatus` 0–6、`NodeLoad`、
+  `NodeInfo` 12 字段、`NodeRecord{info, lease_epoch, lease_expire_unix_ms}`）与
+  `proto/uvpp/v1/config.proto`（`ConfigEntry{ns,key,doc,revision,schema_ver}`、
+  `ConfigCacheValue{entry, current_revision}`），均 `LITE_RUNTIME`；`proto/lock/{registry,config}.lock`
+  由 `check_proto_frozen.py --write` 生成并纳入 CI（job `proto-schema-frozen` 现在管 4 份快照）。
+- 值编码桥：`include/uvpp/registry/wire_proto.h` + `src/registry/wire_proto.cc`（`kRecordProtoField="v2"`、
+  `kRecordProtoMaxBytes=16 KiB`、`EncodeRecordProto`/`DecodeRecordProto`）；
+  `include/uvpp/config/wire_proto.h` + `src/config/wire_proto.cc`（`kProtoValuePrefix='\x00'`、
+  `EncodeCacheValueProto`/`DecodeCacheValueProto`/`DecodeCacheStampProto`）。两个头各自纳入
+  `<uvpp/registry.h>` / `<uvpp/config.h>` 伞头，且整体包在 `#if UVPP_HAS_WIRE_PROTOBUF` 里。
+- 构建：`option(UVPP_WIRE_PROTOBUF ... ON)`（`UVPP_PROTOBUF=OFF` 时强制 OFF 并打 STATUS）；
+  `cmake/modules/proto.cmake` 增 `UVPP_PROTO_WIRE_SOURCES`（两个 wire 源，仅 `UVPP_PROTOBUF=ON`
+  时进 `uvpp`）；`UVPP_HAS_WIRE_PROTOBUF=1/0` 由 `CMakeLists.txt` 的 PROTOBUF 块定义。
+- 落地点：`registry::PlanPut()` 在同一 `HSET` 追加 `v2`（双写）；`RedisStore::Get()` 优先 `v2`、
+  缺失才回落文本；`RedisConfigCache` 的 2 个写点与 2 个读点改走 `EncodeProjectionValue`/
+  `DecodeProjectionValue`/`DecodeProjectionStamp` 三个内部分派函数（公开的
+  `EncodeCacheValue`/`DecodeCacheValue` 仍是旧文本契约）。
+- 层检查：`registry`/`config` 各登记 `wire_proto` 头、各声明 `proto` 依赖；生成头规则从
+  「仅 `proto` 模块」放宽为「声明了 `proto` 依赖的模块 + `proto`」，仍要求 `proto/uvpp/v1/<name>.proto` 存在。
+- 测试：`tests/unit/registry/test_registry_wire_proto.cc` 6 项（字段全量往返、IPv6 端点 + 空 internal
+  回落、`PlanPut` 双写形状 + 老文本仍可解、缺必填拒绝、坏字节/截断/未知枚举拒绝、超 16 KiB 拒绝）、
+  `tests/unit/config/test_config_wire_proto.cc` 6 项（多行 doc 往返 + stamp、空 doc、ns/key 不一致拒绝、
+  旧文本/坏字节拒绝（含"只有前缀"→`UV_EPROTO`）、新值交旧解码器只读不懂不崩、超长 doc/key/ns 拒绝）；两文件仅
+  `UVPP_WIRE_PROTOBUF=1` 编入。
+
+**与 §6 计划表的偏差（以落地实现为准）**
+
+- **registry 是双写而非"写只写新"**：§5/§6 写"双读单写"，但节点记录一旦只写 `v2`，滚动升级期间老副本
+  读到没有 `k=v` 字段的 HASH 会 `UV_EINVAL` 拒解，表现是"节点莫名消失"而不是"读不到新值"。所以过渡期
+  在同一个 `HSET` 里两类字段都写（一次 RTT，原子），P6 删旧字段时回归单写。已写进
+  `docs/DESIGN.md` v5.80.0 与 `wire_proto.h` 头部注释。
+- **config 单写**：投影可重建、TTL 10 min，无需为老副本保鲜；读侧按首字节分派两种都收。新编码失败
+  （理论上只有超限）时退回旧文本而不是丢写——丢写会让新鲜文档在 TTL 内读不到，代价比编码不一致更大。
+- **`DecodeRecordProto` 解码失败不回落文本**：若 `v2` 在但解不动，直接报错，不尝试旧字段拼装。
+  一个坏字段的记录被当成有效记录，比被当成坏数据更危险。
+- **`DecodeCacheValueProto` 校验 ns/key 一致性**：值里带了 `ns`/`key` 就必须与 Redis 键一致，
+  否则 `UV_EINVAL`（键下挂了别人的文档是数据损坏）。
+- **既有断言改造**：`tests/unit/config/test_config.cc` 的 `redis_projection_hit_miss_and_notify`
+  原先把投影值钉成 `"1 1 1\n1"` / `"1 2 1\n1"`，现在改走公共解码器比对语义（文档 revision、
+  写入时 current revision、doc 内容），两种编码下都成立。`tests/unit/registry/test_registry.cc`
+  的 HSET 形状断言（`(argv.size()-2) % 2 == 0`、必带 `epoch`/`exp`）在双写后仍成立，未改。
+- **构建验证**：`UVPP_PROTOBUF=ON` + `UVPP_WIRE_PROTOBUF=ON` 树全量构建 + **1204 tests, 0 failed**
+  （= 本批前的 1192 + 本批 12）；`UVPP_PROTOBUF=OFF` 默认构型全量重编 + **1267 tests, 0 failed**
+  （与 5.79.0 基线逐项持平，本批在 OFF 下零行为变化）。两树都以 `UVPP_OPENSSL_PROVIDER=system`
+  配置（5.79.0 起的 vendored OpenSSL submodule 与离线环境无关本批判断）。层检查仍只有既有的 `include/uvpp/transport/quic.h` 1 条违规。

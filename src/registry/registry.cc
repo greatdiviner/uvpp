@@ -17,6 +17,9 @@
 
 #include <uvpp/core/error.h>
 #include <uvpp/registry/store.h>
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#include <uvpp/registry/wire_proto.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -451,6 +454,14 @@ std::vector<PlannedCommand> PlanPut(const NodeRecord& record, std::chrono::milli
   hset.argv.push_back("HSET");
   hset.argv.push_back(NodeKey(options, record.info.node_id));
   AppendFields(&hset.argv, record);
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  // 过渡期双写：老副本只认 `k=v` 字段，同一 HASH 里再挂一份 protobuf 记录
+  // （`v2`），新副本优先读它。P6 删旧字段时这里只留一项。
+  if (auto proto = EncodeRecordProto(record)) {
+    hset.argv.emplace_back(kRecordProtoField);
+    hset.argv.push_back(std::move(proto.value()));
+  }
+#endif
   plan.push_back(std::move(hset));
 
   PlannedCommand expire;

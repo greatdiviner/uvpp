@@ -1,3 +1,38 @@
+## 5.80.0 — 2026-12-29
+
+### 新增
+
+- **registry/config 值编码切 Protobuf（P2，`docs/PLAN-PROTOBUF.md` §5）**：控制面两个服务的 Redis
+  值从文本编码换成 `uvpp.v1` protobuf-lite 消息，旧值仍可读（双读单写 / 双写过渡）。
+  - schema：`proto/uvpp/v1/registry.proto`（`enum NodeRole` 0–6、`enum NodeStatus` 0–6、`NodeLoad`、
+    `NodeInfo`、`NodeRecord{info,lease_epoch,lease_expire_unix_ms}`）与 `proto/uvpp/v1/config.proto`
+    （`ConfigEntry{ns,key,doc,revision,schema_ver}`、`ConfigCacheValue{entry,current_revision}`），
+    均 `optimize_for = LITE_RUNTIME`，字段号与枚举值进 `proto/lock/*.lock` 受 `check_proto_frozen.py` 守护。
+  - `include/uvpp/registry/wire_proto.h` + `src/registry/wire_proto.cc`：
+    `EncodeRecordProto`/`DecodeRecordProto`（角色位掩码 ↔ `repeated NodeRole`、`Endpoint` ↔
+    `Endpoint{host,port}`、空 internal 端点回落 public、16 KiB 上限、未知枚举 `UV_ENOTSUP`）。
+  - `include/uvpp/config/wire_proto.h` + `src/config/wire_proto.cc`：
+    `EncodeCacheValueProto`/`DecodeCacheValueProto`/`DecodeCacheStampProto`；新值以单字节 `0x00` 标记
+    与旧文本（必以十进制数字开头）区分，值里的 `ns`/`key` 与 Redis 键不一致按 `UV_EINVAL` 拒。
+- **`UVPP_WIRE_PROTOBUF` 构建开关**（默认 ON，`UVPP_PROTOBUF=OFF` 时强制 OFF 并打印 STATUS）：
+  产生 `UVPP_HAS_WIRE_PROTOBUF=1/0`；OFF 时两个 `wire_proto.cc` 压空、`PlanPut()`/`RedisStore::Get()`/
+  `RedisConfigCache` 完全回到 v5.78.0 的文本编码。`cmake/modules/proto.cmake` 增 `UVPP_PROTO_WIRE_SOURCES`。
+- `tests/unit/registry/test_registry_wire_proto.cc`（6 项）与
+  `tests/unit/config/test_config_wire_proto.cc`（6 项），仅 `UVPP_WIRE_PROTOBUF=1` 时编入。
+
+### 变更
+
+- `registry::PlanPut()` 的 `HSET` 在旧 `k=v` 字段之后**追加 `v2` 字段**（整条 `v1::NodeRecord`）：
+  过渡期双写，老副本仍能读旧字段；`RedisStore::Get()` 优先取 `v2`，缺失或坏字节时回落旧路径。
+  P6 删旧字段后只剩一项（`docs/PLAN-PROTOBUF.md` §5）。
+- `RedisConfigCache` 的写路径改走新编码、读路径按首字节分流（两种都收），因此滚动升级期间
+  "旧写新读"不会把新鲜文档当成未命中；新编码失败时退回旧文本而不是丢写。
+- `scripts/ci/check_layers.py`：`registry`/`config` 登记 `wire_proto` 头并声明 `proto` 依赖；
+  生成头 `<uvpp/v1/*.pb.h>` 的引用规则从"仅 `proto` 模块"放宽为"声明了 `proto` 依赖的模块 + `proto`"，
+  且仍要求对应的 `proto/uvpp/v1/<name>.proto` 存在。
+- `tests/unit/config/test_config.cc` 的 Redis 投影断言从钉死旧文本字节改成走公共解码器比对语义
+  （文档 revision、写入时 current revision、doc 内容），两种编码下都成立。
+
 ## 5.79.0 — 2026-12-29
 
 ### build：OpenSSL 与 PostgreSQL 进 submodule；删除 Mars xlog 适配

@@ -1,0 +1,37 @@
+// uvpp.v1 config projection: the Redis value a config document is cached as
+// (docs/PLAN-PROTOBUF.md §5, batch P2).
+//
+// Storage form: `SET <prefix>:doc:<ns>:<key> <0x00 || this message> PX <ttl>`.
+// The single leading 0x00 byte is the "protobuf value" marker: the legacy text
+// form always starts with a decimal digit, so one byte tells the two apart and
+// a reader can accept both during the transition.
+//
+// The authoritative store stays PostgreSQL; this is only the fast path.
+//
+// Frozen contract: field numbers and enum values are append-only and are
+// checked by scripts/ci/check_proto_frozen.py against proto/lock/*.lock.
+
+syntax = "proto3";
+
+package uvpp.v1;
+
+option optimize_for = LITE_RUNTIME;
+
+// config::ConfigEntry (the document itself stays opaque bytes: the config
+// center only transports it, and "whole blob" comparison must not depend on
+// the doc's own encoding).
+message ConfigEntry {
+  string ns = 1;
+  string key = 2;
+  bytes doc = 3;
+  uint64 revision = 4;     // revision this document was written at
+  uint32 schema_ver = 5;   // business schema version, passed through untouched
+}
+
+// What actually lands in Redis: the entry plus the writer's view of the
+// namespace revision ("is this projection fresh?" is decided by comparing
+// current_revision with `cfg:rev:<ns>`).
+message ConfigCacheValue {
+  ConfigEntry entry = 1;
+  uint64 current_revision = 2;
+}
