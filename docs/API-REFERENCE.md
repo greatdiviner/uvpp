@@ -1675,6 +1675,8 @@ uvpp::log::Info("misc.boot", "up");        // -> logs/klink/default.log
 
 落地要点：同一 `(process, module)` 对应同一文件时每个进程只能有一个该名字的实例；`MmapSink` 的 mmap 文件是 `<cache_dir>/<name_prefix>.mmap`，用 `{process}` 放进 `log_dir` 或 `name_prefix` 即天然隔离多进程；`{pid}` 只留作排查字段，不用于需要跨重启稳定的文件名。
 
+可运行示例见 `examples/observability/log_routing.cc`（`uvpp_example_log_routing`，v5.81.0 起）。
+
 ### 轻量无依赖指标框架
 
 `metrics::Registry` 在内存中预注册四类核心句柄，热路径只做原子操作：
