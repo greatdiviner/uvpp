@@ -95,7 +95,7 @@ HTTP 那半现在能判定了：`pairbench.sh` 原先只认 WS 客户端，所�
 **以下情况不要用 uvpp**：
 
 - 只需要一个 HTTP 服务器——Drogon 功能面更宽，或者直接用 nginx；
-- 需要 HTTP/2 或 HTTP/3——这里只有 HTTP/1.1 与 WebSocket（QUIC 评估并实测过，见 `docs/QUIC-EVAL.md`，默认关闭）；
+- 需要 HTTP/2 或 HTTP/3——这里只有 HTTP/1.1 与 WebSocket（QUIC 本身评估并实测过，见 `docs/QUIC-EVAL.md`；picoquic、ngtcp2、xquic 三个可互换的 P2P 后端共用同一个 UDP socket，但全部默认关闭）；
 - 工具链还卡在 C++17——没有协程，uvpp 的主要价值就没了，用 uvw；
 - 需要多核线性扩展吞吐——单核已经到顶（`docs/BENCH-IO-PATH.md`）；要更高就靠进程级 `LoopPool` + `SO_REUSEPORT`，或换到 io_uring / Seastar 那条路；
 - 需要在 Windows 上撑 10 万连接——支持，但只有 Linux x86_64 做过压测（`docs/HTTP-WS-TLS-AUDIT-FINAL.md`）。

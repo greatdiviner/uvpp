@@ -4,11 +4,34 @@
 
 #include <uvpp/core/loop.h>
 
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+
+#include <execinfo.h>
+#include <unistd.h>
 #include <exception>
 #include <string>
 #include <vector>
+
+namespace {
+
+// A crashed test used to just print the RUN line and die, which is useless on a
+// box without gdb.  The handler dumps the call stack through backtrace_symbols_fd
+// (raw addresses; pair with addr2line on the non-stripped binary) and re-raises so
+// the exit status still reflects the signal.
+void CrashHandler(int signal_number) {
+  void* frames[64];
+  const int captured = ::backtrace(frames, 64);
+  const char banner[] = "\n=== fatal signal, stack (addr2line the addresses) ===\n";
+  (void)!::write(STDERR_FILENO, banner, sizeof(banner) - 1);
+  ::backtrace_symbols_fd(frames, captured, STDERR_FILENO);
+  ::signal(signal_number, SIG_DFL);
+  ::raise(signal_number);
+}
+
+}  // namespace
 
 namespace uvpp_test {
 
@@ -74,5 +97,7 @@ int RunAll(const char* filter) {
 }  // namespace uvpp_test
 
 int main(int argc, char** argv) {
+  ::signal(SIGSEGV, CrashHandler);
+  ::signal(SIGABRT, CrashHandler);
   return uvpp_test::RunAll(argc > 1 ? argv[1] : nullptr);
 }

@@ -1,3 +1,53 @@
+## 5.66.0 — 2026-12-29
+
+### feat(p2p)：xquic 成为第三个接上统一 UDP socket 的 QUIC 后端
+
+`P2pXquicBackend`（`include/uvpp/p2p/xquic_backend.h`、`src/p2p/xquic_backend.cc`）与 picoquic、
+ngtcp2 同形：**不持有 socket**，入向 `FeedDatagram()`、出向 `Attach().send`，三个实现在同一套
+`P2pQuicBackend` 抽象后面可直接换。xquic 的 engine 天然只吃"字节 + 一对地址 + 收包时刻"，
+是三家里面最容易接到共享 socket 上的形状。
+
+**隔离方案改成了编译期前缀，不是独立 .so。** libuvpp 是静态库，后端类派生自
+`P2pQuicBackend`，把后端放进独立 .so 意味着同一进程两份 `P2pQuicBackend` 类型和两套全局状态，
+跨边界返回 `shared_ptr` 属未定义行为。改成 BoringSSL 以 `-DBORINGSSL_PREFIX=UVPP_BSL` 重编
+（公开符号全部变成 `UVPP_BSL_*`），xquic 也带同一宏编译：两份 crypto 在同一个静态库里共存，
+无 dlopen、无第二份 libuvpp。已用 `nm` 核验（libcrypto.a 有 2595 个 `T UVPP_BSL_*`，
+裸 `SSL_*`/`CRYPTO_*` 为空）。
+
+实现层面必须做的取舍（细节见 `docs/QUIC-SHARED-SOCKET.md` 第七节）：
+
+- **角色在创建时固定**：`xqc_engine_create()` 就决定了 client/server，因此
+  `P2pXquicOptions` 增加 `server` 字段（服务端必须给证书/私钥）。服务端还必须显式
+  `xqc_server_set_conn_settings()`，否则被接受的连接空闲定时器以 0 间隔起算，第一条 Initial 就被超时关掉。
+- **`recv_time` 必须是墙钟微秒**：xquic 的 `xqc_monotonic_timestamp` 默认就是 `gettimeofday()`，
+  传 0 会让所有定时器算在 1970 年。`set_event_timer` 的 `wake_after` 是同一时钟上的相对微秒，
+  对外仍统一暴露微秒的 `NextWakeTimeUs()`。
+- **不做 Retry**：P2P 两端都在 NAT 后面，握手前多一个往返不划算，
+  `conn_retry_packet_condition_check` 返回 `XQC_FALSE`；同时必须给
+  `conn_send_packet_before_accept` 写回调，否则重试包都发不出去。
+- **流是推送式的**：数据到了在 `stream_read_notify` 里把 `xqc_stream_recv()` 抽干再唤醒读者；
+  写侧 `xqc_stream_send()` 返回 `-XQC_EAGAIN` 表示窗口满，等 `stream_write_notify` 续泵。
+- **迁移是反应式的**：xquic 在报文到达时自己做 RFC 9000 §9 路径校验，没有"主动验证新路径"
+  的原语，`Migrate()` 因此返回 `UV_ENOTSUP`（fail closed），`stats().path_challenges_sent` 恒 0。
+- 客户端发起连接用 `xqc_client_connect()`（声明在 `src/transport/xqc_client.h`，xquic 自己的
+  HTTP/3 层也这么用），所以 CMake 多要一个 `UVPP_XQUIC_SRC_DIR`。
+
+踩过的两个致命坑（每个都写了注释并有单测兜住）：`xqc_engine_register_alpn()` 的 `alp_ctx`
+会被引擎在销毁时 `xqc_free()`，传 `&impl` 就是让引擎 free 掉后端对象，析构必崩，改成传
+`nullptr` 并从连接 user_data 取上下文；`stream_create_notify` 的第二个参数是**流**的 user_data
+（对端开的流为 NULL），必须用 `xqc_get_conn_user_data_by_stream()`。另外 BoringSSL 的 `include/`
+不能进 uvpp 的 include 路径（会遮蔽 `src/transport/tls.cc` 要的 OpenSSL 3 头）。
+
+新增 `UVPP_XQUIC`（默认 OFF）与 `UVPP_XQUIC_ROOT/INCLUDE_DIR/SRC_DIR/LIBRARY`、
+`UVPP_BORINGSSL_INCLUDE_DIR/SSL_LIBRARY/CRYPTO_LIBRARY`；CMake 会 `nm` 探测
+libxquic-static.a 里实际编入了哪些拥塞控制（xquic 的 BBR2/RENO/COPA/UNLIMITED 默认全部 OFF），
+有就自动放开对应 `cc_algo` 名字。xquic 自己的日志可用 `UVPP_XQUIC_LOG=error|warn|info|debug`
+打开（默认关闭）。测试主程序新增崩溃栈打印（无 gdb 的机器上也能定位）。
+
+单测 `tests/unit/p2p/test_xquic_backend.cc` 三个用例：无 socket 握手 + ALPN + 双向流往返、
+cap < 1200 fail closed、`Migrate()` 明确拒绝且链路仍可用。**三个 QUIC 后端同编进一个
+`uvpp_tests` 二进制：1218 / 0 failed。**
+
 ## 5.65.0 — 2026-12-29
 
 ### 新增
@@ -49,6 +99,7 @@
   `UVPP_REDIS=ON`（投影真实现的编译面）。
 
 ---
+
 
 ## 5.64.0 — 2026-12-29
 

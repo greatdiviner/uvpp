@@ -103,7 +103,7 @@ In one line: **a C++23 coroutine network stack on top of libuv**, not "yet anoth
 **Do not use uvpp if**:
 
 - you only need an HTTP server — Drogon has a wider feature surface, or just use nginx;
-- you need HTTP/2 or HTTP/3 — only HTTP/1.1 and WebSocket are here (QUIC was evaluated and measured, see `docs/QUIC-EVAL.md`, off by default);
+- you need HTTP/2 or HTTP/3 — only HTTP/1.1 and WebSocket are here (QUIC itself was evaluated and measured in `docs/QUIC-EVAL.md`, and three interchangeable P2P backends — picoquic, ngtcp2, xquic — share the one UDP socket, but all are off by default);
 - your toolchain is stuck on C++17 — without coroutines uvpp's main value is gone, use uvw;
 - you need multi-core linear scaling of throughput — one core is already at the ceiling (`docs/BENCH-IO-PATH.md`); go further with `LoopPool` + `SO_REUSEPORT` across processes, or move to the io_uring / Seastar line;
 - you need 100k connections on Windows — supported, but only Linux x86_64 has been load-tested (`docs/HTTP-WS-TLS-AUDIT-FINAL.md`).

@@ -85,7 +85,7 @@ auto qt = P2pQuicDataTransport::Create(loop, udp_main, opts, *be);
 
 构建：`-DUVPP_PICOQUIC=ON -DUVPP_PICOQUIC_ROOT=<prefix>`（或逐个指定 include/lib），默认 OFF。
 
-## 六、第二个后端：`P2pNgtcp2Backend`（5.63.0）
+## 六、第二个后端：`P2pNgtcp2Backend`（5.64.0）
 
 picoquic 之后接的是 ngtcp2。选它的理由不是"更快"，而是**形状同样对**：
 `ngtcp2_conn_read_pkt()` 吃一段收到的字节、`ngtcp2_conn_write_pkt()` / `writev_stream()`
@@ -145,3 +145,87 @@ crypto 走 **picotls**（与 picoquic 同一份构建），因为系统 OpenSSL 
 单测 `tests/unit/p2p/test_ngtcp2_backend.cc` 与 picoquic 那组同形：无 socket、两个后端互喂数据
 报，跑握手 + ALPN + 双向流往返、cap < 1200 fail closed、`Migrate()`/`Rollback()` 后连接仍可用。
 全量单测 1184 / 0 failed。
+
+## 七、第三个后端：`P2pXquicBackend`（5.65.0）
+
+xquic 的形状和 picoquic、ngtcp2 都不同：它有一个**engine**，连接表在 engine 里，应用把
+"一个字节数组 + 一对地址 + 收包时刻"塞进 `xqc_engine_packet_process()`，出向由
+`write_socket` 回调吐出来。整个 API 里没有任何 socket——正是 `UdpMainSocket` 想要的形状。
+
+### 为什么最终没有用独立 .so
+
+最初的想法是把 xquic + BoringSSL 关进 `libuvpp_quic_xquic.so`（`-fvisibility=hidden` +
+`-Wl,-Bsymbolic`），理由是 uvpp 已经链了 OpenSSL 3.0.2 与 picotls，BoringSSL 的
+`SSL_*`/`CRYPTO_*`/`EVP_*` 与它同名。实际动手时发现两点：
+
+1. libuvpp 是**静态库**。后端类派生自 `P2pQuicBackend`，若放进独立 .so，这个 .so 自己也要
+   链一份 libuvpp——同一进程里两份静态库意味着两个 `P2pQuicBackend` 类型（RTTI/vtable 身份
+   不同）和两套全局状态，跨边界返回 `shared_ptr` 是未定义行为。
+2. 改为"只从宿主可执行文件解析符号"（`-rdynamic` + 未定义符号）会要求每个使用方都开
+   `ENABLE_EXPORTS`，把库的使用姿势绑死在插件模型上。
+
+所以改成**编译期隔离**：BoringSSL 用 `-DBORINGSSL_PREFIX=UVPP_BSL` 重新编译，其
+`include/openssl/prefix_symbols.h`（BoringSSL 已把它做成随源码签入的文件）会用
+`#pragma redefine_extname` / 宏把每个公开符号改名成 `UVPP_BSL_*`；xquic 再以
+`-DBORINGSSL_PREFIX=UVPP_BSL` 编译，于是它调用的是 `UVPP_BSL_SSL_CTX_new` 这一类名字。
+两份 crypto 在同一个静态库里共存，互不插桩，也没有 dlopen。
+
+验证方式：`nm -g --defined-only libcrypto.a | grep ' T UVPP_BSL_'` 有 2595 个符号，且
+`grep ' T \(SSL_\|CRYPTO_\|EVP_\)'` 为空。
+
+### 与另外两个后端的差异
+
+- **角色在创建时固定**：xquic 的 engine 在 `xqc_engine_create()` 时就决定了
+  `XQC_ENGINE_CLIENT` / `XQC_ENGINE_SERVER`，不像 ngtcp2 可以靠"有没有人调 `Connect()`"推断。
+  因此 `P2pXquicOptions` 增加 `server` 字段，服务端必须给证书/私钥。
+- **服务端默认连接参数必须显式设置**：不调 `xqc_server_set_conn_settings()` 时，每个被接受的
+  连接的空闲定时器以 0 间隔起算，第一条 Initial 进来就被当空闲超时关掉。
+- **`recv_time` 必须是墙钟微秒**：xquic 的 `xqc_monotonic_timestamp` 默认就是
+  `gettimeofday()`（见 `src/common/xqc_time.c`），传 0 会让所有定时器算在 1970 年，连接立刻超时。
+  `set_event_timer` 给的 `wake_after` 也是同一时钟上的相对微秒。
+- **地址校验（token）默认关闭**：P2P 两端都在 NAT 后面，握手前多一个 Retry 往返得不偿失。
+  `conn_retry_packet_condition_check` 返回 `XQC_FALSE`，xquic 就直接接受 Initial；同时必须给
+  `conn_send_packet_before_accept` 一个写回调，否则它连重试包都发不出去（`send retry packet
+  failed, conn_send_packet_before_accept is NULL`）。
+- **流是推送式的**：数据到了走 `stream_read_notify`，后端在回调里把 `xqc_stream_recv()` 抽干，
+  存进 `P2pXquicStream` 的入向缓冲再唤醒读者；写侧 `xqc_stream_send()` 会缓冲，返回
+  `-XQC_EAGAIN` 表示窗口满，等 `stream_write_notify` 继续——所以后端的 `out` 队列只是"xquic 没
+  收下的残余"，上限 4 MiB。
+- **客户端发起连接用的是半内部 API**：`xqc_client_connect()` 声明在
+  `src/transport/xqc_client.h`（xquic 自己的 HTTP/3 层也这么用），是唯一"把对端地址当参数传
+  进去、而不是传 socket"的入口；因此 CMake 里要多给一个 `UVPP_XQUIC_SRC_DIR`。
+- **迁移是反应式的，没有主动探测**：xquic 在新地址的报文到达时自己做 RFC 9000 §9 路径校验，
+  但没有"现在去验证这条新路径"的原语。`Migrate()` 因此返回 `UV_ENOTSUP`（fail closed），
+  `Rollback()` 是空操作，`stats().path_challenges_sent` 永远为 0——这是能力差异，不是缺陷。
+
+构建：`-DUVPP_XQUIC=ON -DUVPP_XQUIC_INCLUDE_DIR=<xquic>/include
+-DUVPP_XQUIC_SRC_DIR=<xquic>/src -DUVPP_XQUIC_LIBRARY=<build>/libxquic-static.a
+-DUVPP_BORINGSSL_INCLUDE_DIR=<boringssl>/include -DUVPP_BORINGSSL_SSL_LIBRARY=<build>/libssl.a
+-DUVPP_BORINGSSL_CRYPTO_LIBRARY=<build>/libcrypto.a`。xquic 本身要用
+`-DSSL_TYPE=boringssl -DSSL_INC_PATH=... -DSSL_LIB_PATH="libssl.a;libcrypto.a"
+-DCMAKE_C_FLAGS="-DBORINGSSL_PREFIX=UVPP_BSL"` 构建（它的 `xquic-static` 目标才是我们要的，
+`xquic` 目标是带 version-script 的 .so，`xqc_client_connect` 不在导出表里）。默认 OFF。
+
+### 初始化顺序上踩过的坑（都有单测兜住）
+
+1. **`alp_ctx` 会被 xquic 释放**：`xqc_engine_register_alpn(..., ap_cbs, alp_ctx)` 的最后一个参数
+   会被 `xqc_engine_free_alpn_list()` 在 `xqc_engine_destroy()` 里 `xqc_free()` 掉。传
+   `&impl` 等于把自己的后端对象交给引擎去 free：销毁时连接关闭通知就作用在已释放内存上，
+   析构直接段错误。本后端传 `nullptr`，所有回调都从**连接的** user_data 取上下文——那是 xquic
+   从不释放的。
+2. **`stream_create_notify` 的第二个参数是"流自己的" user_data**，对端开的流这里是 NULL，
+   拿它当连接上下文就永远绑不上（现象：对端已经 `recv_bytes:4`，本侧 `stream()` 还是空）。
+   正确做法是 `xqc_get_conn_user_data_by_stream(stream)`，在这个回调里再
+   `xqc_stream_set_user_data(stream, impl)`，后续读写/关闭回调就有了上下文。
+3. **BoringSSL 的 `include/` 不能进 uvpp 的 include 路径**：xquic 的公开头并不引用它，而它会遮蔽
+   `src/transport/tls.cc` 需要的 OpenSSL 3 头（BoringSSL 没有 `SSL_CTX_set_ciphersuites`、
+   `ASN1_TIME_to_tm`）。所以 `UVPP_BORINGSSL_INCLUDE_DIR` 只做校验，不加入 `target_include_directories`。
+4. **服务端不接受 Retry** 时 `conn_send_packet_before_accept` 也必须给写回调，否则连重试包都发不出去
+   （`send retry packet failed, conn_send_packet_before_accept is NULL`）。
+
+排查时可用 `UVPP_XQUIC_LOG=error|warn|info|debug` 打开 xquic 自己的日志（打到 stderr，
+默认关闭，不影响生产路径）。
+
+单测 `tests/unit/p2p/test_xquic_backend.cc` 三个用例：无 socket 握手 + ALPN + 双向流往返、
+cap < 1200 fail closed、`Migrate()` 明确拒绝且链路仍可用。三个 QUIC 后端（picoquic + ngtcp2 +
+xquic）同时编进同一个 `uvpp_tests` 二进制后全量 1218 / 0 failed，静态库里两份 crypto 不互相插桩。

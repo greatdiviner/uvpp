@@ -251,6 +251,17 @@ set(UVPP_NGTCP2_EXTRA_INCLUDE_DIRS "" CACHE STRING
     "extra -I dirs for UVPP_NGTCP2 (a build tree keeps the generated ngtcp2/version.h here)")
 set(UVPP_NGTCP2_LIBRARY "" CACHE FILEPATH "libngtcp2.a when UVPP_NGTCP2=ON")
 set(UVPP_NGTCP2_CRYPTO_LIBRARY "" CACHE FILEPATH "libngtcp2_crypto_picotls.a when UVPP_NGTCP2=ON")
+option(UVPP_XQUIC
+  "Build the xquic P2P QUIC backend (uvpp::p2p::P2pXquicBackend); needs xquic + BoringSSL"
+  OFF)
+set(UVPP_XQUIC_ROOT "" CACHE PATH "xquic source/build tree when UVPP_XQUIC=ON")
+set(UVPP_XQUIC_INCLUDE_DIR "" CACHE PATH "directory containing xquic/xquic.h when UVPP_XQUIC=ON")
+set(UVPP_XQUIC_SRC_DIR "" CACHE PATH
+    "xquic src/ directory (xqc_client_connect lives in transport/xqc_client.h) when UVPP_XQUIC=ON")
+set(UVPP_XQUIC_LIBRARY "" CACHE FILEPATH "libxquic-static.a when UVPP_XQUIC=ON")
+set(UVPP_BORINGSSL_INCLUDE_DIR "" CACHE PATH "BoringSSL include/ when UVPP_XQUIC=ON")
+set(UVPP_BORINGSSL_SSL_LIBRARY "" CACHE FILEPATH "BoringSSL libssl.a when UVPP_XQUIC=ON")
+set(UVPP_BORINGSSL_CRYPTO_LIBRARY "" CACHE FILEPATH "BoringSSL libcrypto.a when UVPP_XQUIC=ON")
 option(UVPP_FILTER_ZLIB
   "Build the zlib based message compressors (uvpp::filter MakeCompressor); needs zlib"
   OFF)
@@ -1186,6 +1197,81 @@ else()
   set(_uvpp_ngtcp2_libs "")
 endif()
 
+# QUIC: xquic, the third P2P data-plane backend.  Same "no socket" contract, but
+# its TLS is BoringSSL, whose public symbols collide with the OpenSSL 3 build the
+# TLS module already links.  The isolation is a *build* flag rather than a
+# separate .so: BoringSSL is compiled with BORINGSSL_PREFIX=UVPP_BSL (every
+# public user-visible name becomes UVPP_BSL_*), and xquic is compiled against
+# that prefixed build.  Two copies then coexist in one static library without
+# interposing on each other.
+if(UVPP_XQUIC)
+  find_path(UVPP_XQUIC_INCLUDE_DIR xquic/xquic.h
+    HINTS ${UVPP_XQUIC_ROOT} ${UVPP_XQUIC_ROOT}/include
+    PATH_SUFFIXES include)
+  find_path(UVPP_XQUIC_SRC_DIR transport/xqc_client.h
+    HINTS ${UVPP_XQUIC_ROOT} ${UVPP_XQUIC_ROOT}/src
+    PATH_SUFFIXES src)
+  find_library(UVPP_XQUIC_LIBRARY NAMES xquic-static libxquic-static
+    HINTS ${UVPP_XQUIC_ROOT} ${UVPP_XQUIC_ROOT}/lib ${UVPP_XQUIC_ROOT}/lib64
+    PATH_SUFFIXES lib lib64)
+  if(NOT UVPP_BORINGSSL_INCLUDE_DIR)
+    find_path(UVPP_BORINGSSL_INCLUDE_DIR openssl/ssl.h
+      HINTS ${UVPP_XQUIC_ROOT}/third_party/boringssl
+      PATH_SUFFIXES include)
+  endif()
+  if(NOT UVPP_BORINGSSL_SSL_LIBRARY)
+    find_library(UVPP_BORINGSSL_SSL_LIBRARY NAMES ssl libssl
+      HINTS ${UVPP_XQUIC_ROOT}/third_party/boringssl PATH_SUFFIXES lib build lib/Release)
+  endif()
+  if(NOT UVPP_BORINGSSL_CRYPTO_LIBRARY)
+    find_library(UVPP_BORINGSSL_CRYPTO_LIBRARY NAMES crypto libcrypto
+      HINTS ${UVPP_XQUIC_ROOT}/third_party/boringssl PATH_SUFFIXES lib build lib/Release)
+  endif()
+  if(NOT UVPP_XQUIC_INCLUDE_DIR OR NOT UVPP_XQUIC_SRC_DIR OR NOT UVPP_XQUIC_LIBRARY OR
+     NOT UVPP_BORINGSSL_INCLUDE_DIR OR NOT UVPP_BORINGSSL_SSL_LIBRARY OR
+     NOT UVPP_BORINGSSL_CRYPTO_LIBRARY)
+    message(FATAL_ERROR
+      "UVPP_XQUIC=ON needs xquic/xquic.h, the xquic src/ tree, libxquic-static.a and a "
+      "symbol-prefixed BoringSSL (libssl.a, libcrypto.a); set -DUVPP_XQUIC_INCLUDE_DIR=, "
+      "-DUVPP_XQUIC_SRC_DIR=, -DUVPP_XQUIC_LIBRARY= and the -DUVPP_BORINGSSL_* paths.")
+  endif()
+  target_sources(uvpp PRIVATE src/p2p/xquic_backend.cc)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_XQUIC=1)
+  # BoringSSL's include/ is deliberately *not* on this target's include path: xquic's
+  # headers do not reference it, and putting it here would shadow the OpenSSL 3
+  # headers that src/transport/tls.cc needs (BoringSSL's <openssl/ssl.h> lacks
+  # SSL_CTX_set_ciphersuites, ASN1_TIME_to_tm, ...).  UVPP_BORINGSSL_INCLUDE_DIR is
+  # still validated above because whoever builds xquic needs it to compile against
+  # the prefixed BoringSSL.
+  target_include_directories(uvpp PRIVATE
+    ${UVPP_XQUIC_INCLUDE_DIR} ${UVPP_XQUIC_SRC_DIR})
+  # Left-to-right static resolution: xquic calls into BoringSSL, and BoringSSL's
+  # C++ half needs libstdc++ (built into g++/libuvpp already by the compiler
+  # driver), libm for the congestion-control math and libdl for the allocator.
+  # Which congestion controllers are actually inside libxquic-static.a depends on how
+  # xquic itself was configured (XQC_ENABLE_BBR2/COPA/RENO/UNLIMITED default OFF) and
+  # those macros are private to xquic's own translation units.  Probe the archive so a
+  # user who rebuilds xquic with them on gets them from uvpp without patching anything.
+  if(CMAKE_NM)
+    execute_process(COMMAND ${CMAKE_NM} -g --defined-only ${UVPP_XQUIC_LIBRARY}
+      OUTPUT_VARIABLE _uvpp_xquic_syms ERROR_QUIET)
+    foreach(_uvpp_cc BBR2 RENO COPA UNLIMITED)
+      string(TOLOWER "${_uvpp_cc}" _uvpp_cc_lc)
+      if(_uvpp_xquic_syms MATCHES " [A-Z] xqc_${_uvpp_cc_lc}_cb")
+        target_compile_definitions(uvpp PRIVATE UVPP_XQUIC_CC_${_uvpp_cc}=1)
+        set(_uvpp_xquic_cc_list "${_uvpp_xquic_cc_list} ${_uvpp_cc_lc}")
+      endif()
+    endforeach()
+    if(_uvpp_xquic_cc_list)
+      message(STATUS "uvpp: xquic extra congestion controllers:${_uvpp_xquic_cc_list}")
+    endif()
+  endif()
+  target_link_libraries(uvpp PRIVATE
+    ${UVPP_XQUIC_LIBRARY} ${UVPP_BORINGSSL_SSL_LIBRARY} ${UVPP_BORINGSSL_CRYPTO_LIBRARY}
+    m dl)
+  message(STATUS "uvpp: xquic backend enabled (${UVPP_XQUIC_LIBRARY})")
+endif()
+
 # Message compressors: zlib is the reference implementation, not a hard dependency.
 # The filter header and the whole chain work without it - only the resulting
 # factory returns UV_ENOTSUP, which is what "not compiled in" looks like.
@@ -1525,6 +1611,9 @@ if(UVPP_BUILD_TESTS)
     endif()
     if(UVPP_NGTCP2)
       target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_ngtcp2_backend.cc)
+    endif()
+    if(UVPP_XQUIC)
+      target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_xquic_backend.cc)
     endif()
   endif()
   if(UVPP_HTTP)

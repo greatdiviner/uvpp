@@ -27,6 +27,9 @@
 #if defined(UVPP_HAS_PICOQUIC) && UVPP_HAS_PICOQUIC
 #include <uvpp/p2p/picoquic_backend.h>
 #endif
+#if defined(UVPP_HAS_XQUIC) && UVPP_HAS_XQUIC
+#include <uvpp/p2p/xquic_backend.h>
+#endif
 #include <uvpp/p2p/ip_capability.h>
 #include <uvpp/p2p/nat_discovery.h>
 #include <uvpp/p2p/nat_gateway.h>
