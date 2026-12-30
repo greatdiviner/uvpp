@@ -17,6 +17,7 @@
 #include <uvpp/signaling/signaling_query.h>
 #include <uvpp/signaling/signaling_router.h>
 #include <uvpp/signaling/signaling_transport.h>
+#include <uvpp/signaling/signaling_race.h>
 #include <uvpp/signaling/signaling_wire.h>
 #include <uvpp/signaling/access.h>
 #include <uvpp/signaling/access_session.h>

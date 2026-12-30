@@ -825,3 +825,45 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   key 轮换暂未做（单 key，后续可加 previous key）。
 - 测试：默认构型（TLS=ON、PROTOBUF=OFF）1325 tests / 0 failed；vendored Protobuf 构型
   （TLS=OFF、INTEGRATIONS=ON）1360 tests / 0 failed。
+
+**L5 落地记录（v5.104.0）**
+
+- `SignalingRacePolicy` 扩展 L5 策略字段：`handshake_timeout=3s`、`register_timeout=5s`、
+  `race_collect_window=50ms`、`max_race_candidates=4`、熔断阈值 5 次/30 s/半开冷却 30 s、
+  好马连续 3 次 P95 低于冠军 80%、P95 样本窗口 16。
+- 新增 `include/uvpp/signaling/signaling_race.h` + `src/signaling/signaling_race.cc`：
+  `SignalingRaceCandidate`（candidate_id/endpoint/transport/priority，稳定键
+  `SignalingRaceCandidateKey` 为 endpoint 元组+transport）、`SignalingRaceMetrics`
+  (`t1_ms/t2_ms/t3_ms/race_ms/total_ms`)、`SignalingRaceAttempt`、`SignalingRaceResult`、
+  `SignalingRaceProbeOutcome/Result`、`SignalingCircuitBreaker`、`SignalingRaceClient`、
+  `SignalingRaceStats`；默认 Handshake/Register 走 L1 wire 编解码，也可注入
+  `SignalingRaceHandshakeFn`/`SignalingRaceRegisterFn`。
+- 两阶段竞速：候选并发执行 `t1` 传输建连（QUIC/TLS-TCP，独立 `connect_timeout`）与 `t2`
+  Handshake（独立 `handshake_timeout`），只按 `race_ms=t1+t2` 升序排名（同分按 priority、
+  candidate_id）；首个成功后在 `race_collect_window` 内继续收集已完成候选作为回退池；在途败者
+  取消并关闭流。`max_race_candidates` 截断按 priority/candidate_id 择优；拒绝空/重复 ID、空端点、
+  `kTlsWs`（浏览器专用）。
+- 冠军注册：仅排名第一候选发 RegisterRequest（`t3_ms`/`total_ms` 独立记录，不参与排名），
+  其余已完成 Handshake 的败者不 Register；冠军 Register 失败（含服务端 Error 映射、超时、取消）
+  关闭后按 `race_ms` 顺序切到下一个已 Handshake 候选；全部失败关闭全部流返回最后错误；调用方
+  取消关闭所有已收集流返回 `UV_ECANCELED`。
+- 熔断：`SignalingCircuitBreaker` 按稳定 endpoint+transport 键维护滑动窗口失败计数，默认 5 次/
+  30 s；Open 后冷却 `half_open_after` 只放行一个半开探测，探测成功回 Closed、失败重新 Open；
+  熔断跳过候选记录 `kCircuitOpen`/`UV_EAGAIN` 与 `circuit_open_rejects`/`circuit_half_open_probes`/
+  `circuit_opens` 统计。Dial/Handshake/Register 失败都会计入候选熔断。
+- 好马探测：`ProbeGoodHorse` 复制两阶段竞速但关闭所有探测流且从不调用 Register；滚动 P95
+  （nearest-rank，默认窗口 16）连续 `good_horse_consecutive_wins` 次低于当前冠军 P95 的
+  `good_horse_improvement_ratio` 后置 `should_switch` 并更新 `preferred_candidate_key()`，
+  不打断当前冠军连接；变慢则清零连续计数。
+- 退出条件验证：`test_signaling_race.cc` 6 项全绿——`ranks_t1_plus_t2_champion_only_registers`
+  （3 候选 t1/t2 不同，验证仅冠军 Register、race_ms=t1+t2、败者流关闭）、
+  `champion_register_failure_falls_back_in_race_order`（冠军失败按 race_ms 顺序回退、全失败关流）、
+  `circuit_open_skips_candidate_and_half_open_recovers`、`circuit_breaker_threshold_window_half_open`、
+  `good_horse_probe_never_registers_and_switches_after_three`、`create_and_candidate_validation`。
+- 偏差/后续：本批默认 QUIC 传输仍受 §14.8 服务端后端选型影响（默认 dialers.quic 返回
+  `UV_ENOTSUP`），竞速逻辑本身与传输无关；好马探测结果仅记录 `preferred_candidate_key`，下一轮
+  Connect 的候选排序/亲和加权与重连触发留给后续接入面集成；熔断与质量样本为进程内状态，跨进程
+  共享留给监控/注册面。
+- 测试：默认构型（TLS=ON、PROTOBUF=OFF）1332 tests / 0 failed；vendored Protobuf 构型
+  （TLS=OFF、INTEGRATIONS=ON）1367 tests / 0 failed。
+

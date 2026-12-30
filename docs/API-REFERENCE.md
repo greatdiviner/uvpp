@@ -2503,6 +2503,32 @@ Handshake / Register / Heartbeat 三阶段；`AccessOptions::local_heartbeat=fal
 用例：`tests/unit/signaling/test_access_session.cc`（4 项：三阶段全流程、幂等与 token 轮换、过期/篡改
 与凭证重注册、9 个错误码路径）。
 
+### 客户端竞速对齐（`include/uvpp/signaling/signaling_race.h`，L5 v5.104.0）
+
+`uvpp::signaling::SignalingRaceClient` 把客户端建连拆成两阶段竞速 + 冠军注册：传输建连
+（`t1_ms`）+ Handshake（`t2_ms`）按 `race_ms = t1_ms + t2_ms` 排名，仅冠军发送 Register
+（`t3_ms` 单独统计，不参与排名）。非冠军候选完成 Handshake 后不 Register 并被关闭；冠军 Register
+失败时按 `race_ms` 顺序对已 Handshake 候选回退注册。
+
+| 接口/类型 | 说明 |
+| --- | --- |
+| `SignalingRaceCandidate` | candidate_id / `SignalingEndpoint` / transport（仅 kQuic/kTlsTcp；kTlsWs 拒绝）/ priority（越小越优先） |
+| `SignalingRaceCandidateKey` | 稳定熔断/质量键：endpoint server_id+quic/tls endpoint+server_name+alpn + transport |
+| `SignalingRaceMetrics` | `t1_ms`（传输）、`t2_ms`（Handshake）、`t3_ms`（Register）、`race_ms=t1+t2`（排名）、`total_ms=race_ms+t3` |
+| `SignalingRaceAttempt` | 每候选耗时/阶段/错误/是否 dial、handshake、register、cancelled；失败阶段 `SignalingRaceStage`（kCircuitOpen/kDial/kHandshake/kRegister） |
+| `SignalingRaceResult` | 获胜 `connection`/`candidate`/`handshake`/`registration`、`metrics`、全部 `attempts`、`fallbacks_tried`（冠军失败后试过的回退数） |
+| `SignalingCircuitBreaker` | 按稳定键维护失败滑动窗口（默认 5 次/30 s），`Allow/OnSuccess/OnFailure/StateOf/Reset/Clear`；Open 冷却后仅放行一个 half-open 探测；支持注入 monotonic ms，便于测试 |
+| `SignalingRacePolicy` 新字段 | `handshake_timeout=3s`、`register_timeout=5s`、`race_collect_window=50ms`、`max_race_candidates=4`、`circuit_breaker_failure_threshold=5`、`circuit_breaker_window=30s`、`circuit_breaker_half_open_after=30s`、`good_horse_consecutive_wins=3`、`good_horse_improvement_ratio=0.8`、`good_horse_sample_window=16` |
+| `SignalingRaceClient::Create` | 校验 loop/超时/候选上限/熔断/好马策略；dialers 全空时用 `SignalingTransportDialers::Default`，handshake/register 为空时用默认 L1 wire 实现（可经 `SignalingRaceClientOptions` 注入自定义回调与 HandshakeRequest 模板） |
+| `Connect(candidates, RegisterRequest, CancelToken)` | 候选截断到 `max_race_candidates`（按 priority/candidate_id）；并发 t1+t2 竞速，收集窗口内保留已完成候选；仅冠军 Register，失败按 race_ms 回退；失败/取消关闭所有流并返回错误 |
+| `ProbeGoodHorse(candidates, CancelToken)` | 只做 t1+t2 的好马探测（绝不 Register），更新滚动 P95；连续 3 次低于冠军 P95 的 80% 时 `should_switch=true` 并更新 `preferred_candidate_key()`，不中断当前连接 |
+| `SignalingRaceStats` / 访问器 | races、circuit_open_rejects、circuit_half_open_probes、circuit_opens、dial/handshake/register 失败与成功、losing_streams_closed、good_horse_probes/switches；`champion_candidate_key()` / `preferred_candidate_key()` |
+| 默认 wire 实现 | `DefaultHandshakeHandler` / `DefaultRegisterHandler` 通过 Stream + L1 wire 编解码收发 HandshakeRequest/Response、RegisterRequest/Response；服务端 Error 包按 `ErrorCode` 映射（2001–2006 → UV_EACCES 等） |
+
+用例：`tests/unit/signaling/test_signaling_race.cc`（6 项：熔断阈值/滑动窗口/半开、创建与候选校验、
+两阶段排名+冠军唯一注册、冠军注册失败按 race_ms 回退+全失败关流、熔断跳过+半开恢复、好马探测不注册
+与三连优切换）。
+
 ### 接入点调度（`include/uvpp/signaling/endpoint_list.h`，L4 v5.102.0）
 
 `uvpp::signaling::EndpointList` 把节点快照投影为按 region/isp 分组、版本单调、HMAC 签名的客户端

@@ -6214,3 +6214,32 @@ OFFLINE 节点被摘除；相同内容重复发布不产生新版本/推送；�
 签名校验/篡改拒绝、DRAINING 摘除、加权分布与掩码过滤、空列表、NodeInfo 校验与编解码兼容；默认
 构型 1325 tests、vendored Protobuf 构型 1360 tests 全绿。`AccessSession` 动态端点接线与 HMAC key
 轮换留待接入面集成批次。
+
+### v5.104.0：客户端竞速对齐（PLAN-SIGNALING §14 L5）
+
+L5 把客户端建连从“只竞速传输”推进到任务书 §6/§7 的两阶段排名：每个候选独立记录传输建连 `t1`
+与 Handshake `t2`，只按 `race_ms = t1 + t2` 升序排名；Handshake 成功后仅冠军发送
+RegisterRequest（`t3` 单独做总耗时与观测，不参与排名）。首个 Handshake 成功后保留
+`race_collect_window`（默认 50 ms）收集其他已完成候选，既避免等满 handshake_timeout，又为“冠军
+Register 失败后按 race_ms 顺序回退到下一个已 Handshake 候选”留好回退池；在途败者被取消并关闭流，
+败者永不 Register，注册成功时关闭其余保留候选，避免孤儿连接。候选按 priority/candidate_id 截断到
+`max_race_candidates`（默认 4），拒绝浏览器专用的 `kTlsWs`、空/重复 candidate_id 与空端点。
+
+失败保护采用按稳定 endpoint+transport 键隔离的 `SignalingCircuitBreaker`：默认 30 s 滑动窗口内
+5 次失败即 Open，冷却 30 s 后只放行一个半开探测（同一时刻并发探测被拒绝），成功回 Closed、失败
+重新计时 Open；熔断跳过候选会写入 attempts（`kCircuitOpen`/`UV_EAGAIN`）并计数，不发起无谓拨号。
+Dial/Handshake/Register 失败都计入候选健康度；由于离当前调度与负载无关，同一 endpoint 不同传输
+各自拥有独立熔断状态。
+
+好马探测 `ProbeGoodHorse` 复用两阶段竞速路径（含熔断与指标），但所有探测流在返回前关闭且不调用
+Register；每候选维护 rolling P95（nearest-rank，默认窗口 16），连续 `good_horse_consecutive_wins`
+（默认 3）次 P95 低于当前冠军 P95 的 `good_horse_improvement_ratio`（默认 0.8）才置
+`should_switch` 并更新 `preferred_candidate_key()`，同时清零连续计数，避免抖动导致频繁切换；
+当前冠军连接不被中断，实际重连时由调用方参考 preferred 候选并沿用新一次竞速排序。默认
+Handshake/Register 实现直接基于 `Stream` 与 L1 `signaling_wire` 编解码，生产也可通过
+`SignalingRaceClientOptions` 注入自定义回调；QUIC 真实拨号仍取决于 §14.8 服务端后端选型。
+6 项新测试覆盖熔断阈值/滑动窗口/半开恢复、参数与候选校验、t1+t2 排名与冠军唯一注册、冠军失败
+按 race_ms 回退与全失败关流、熔断跳过与半开恢复、好马三连优切换且探测不 Register；默认构型
+1332 tests、vendored Protobuf 构型 1367 tests 全绿。好马结果接入重连候选排序/亲和加权、熔断
+与质量样本跨进程共享留待后续接入面批次。
+

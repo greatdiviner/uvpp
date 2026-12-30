@@ -1,3 +1,37 @@
+## 5.104.0 — 2026-12-30
+
+### 新增：客户端竞速对齐 `signaling::SignalingRaceClient`（PLAN-SIGNALING §14 L5）
+
+- **扩展策略**：`SignalingRacePolicy` 增加 `handshake_timeout=3s`、`register_timeout=5s`、
+  `race_collect_window=50ms`、`max_race_candidates=4`、`circuit_breaker_failure_threshold=5`、
+  `circuit_breaker_window=30s`、`circuit_breaker_half_open_after=30s`、
+  `good_horse_consecutive_wins=3`、`good_horse_improvement_ratio=0.8`、`good_horse_sample_window=16`。
+- **新增公共头**：`include/uvpp/signaling/signaling_race.h`（纳入 `uvpp/signaling.h` 伞头），实现
+  `src/signaling/signaling_race.cc`，测试 `tests/unit/signaling/test_signaling_race.cc` 6 项。
+- **两阶段竞速**：每候选独立预算 `t1`（传输建连，QUIC / TLS-TCP）与 `t2`（HandshakeRequest/Response），
+  仅按 `race_ms = t1 + t2` 升序排名（同分按 priority、candidate_id）；首个 Handshake 成功后保留
+  `race_collect_window` 收集其他已完成候选用于失败回退；其余在途候选取消并关闭流。候选按
+  priority/candidate_id 排序后最多启动 `max_race_candidates` 个，拒绝 `kTlsWs`（浏览器专用）和重复/
+  空 candidate_id/非法端点。
+- **冠军注册与失败换候选**：只有排名第一的冠军发送 RegisterRequest（`t3` 与 `total_ms` 单独记录，
+  不参与排名），败者绝不 Register；冠军 Register 失败时关闭其连接并按其 `race_ms` 顺序对剩余已完成
+  Handshake 的候选依次 Register；全部失败则关闭所有流并返回最后一个错误；支持 `CancelToken` 取消，
+  取消时关闭全部已收集流并返回 `UV_ECANCELED`。
+- **熔断**：`SignalingCircuitBreaker` 按稳定 endpoint+transport 键统计滑动窗口失败（默认 5 次/30 s），
+  达到阈值进入 Open；冷却后半开只放行一个探测（并发调用拒绝），成功回 Closed、失败重新计时 Open；
+  熔断打开时跳过候选并记录 `kCircuitOpen`/`UV_EAGAIN` 与 `circuit_open_rejects` 统计。
+- **好马探测**：`ProbeGoodHorse` 只做传输建连+Handshake，绝不发送 Register；记录每候选滚动质量
+  P95 样本，连续 `good_horse_consecutive_wins` 次探测 P95 低于当前冠军的
+  `good_horse_improvement_ratio`（默认 80%）后置 `should_switch` 并更新
+  `preferred_candidate_key()`，不中断当前冠军；下一候选变慢时清零连续计数。
+- **默认协议实现**：`DefaultHandshakeHandler` / `DefaultRegisterHandler` 基于 Stream + L1 wire 编解码
+  （TCP 4 字节长度前缀、WSS/QUIC 整帧），请求头携带 packet_id/version/type/request_id/timestamp_ms，
+  服务端 Error 包按 ErrorCode 映射为 libuv 错误码；可注入自定义回调替换，便于测试与特殊接入方式。
+- **统计与测试**：`SignalingRaceStats` 覆盖 races、熔断跳过/半开探测/打开、各阶段失败、注册尝试/成功、
+  败者流关闭、好马探测/切换等计数。6 项新测试覆盖熔断阈值/滑动窗口/半开恢复、创建与候选校验、
+  两阶段排名与败者不注册、冠军注册失败回退顺序与全失败关闭、熔断跳过与半开恢复、好马三连优切换
+  且探测不 Register。默认构型 1332 tests / 0 failed；vendored Protobuf 构型 1367 tests / 0 failed。
+
 ## 5.103.0 — 2026-12-30
 
 ### 易用性：零样板字段、printf/流式日志、去重采样与编译期裁剪（不牺牲热路径性能）

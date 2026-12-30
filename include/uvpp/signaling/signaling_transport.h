@@ -75,6 +75,31 @@ struct UVPP_API SignalingRacePolicy {
   /// TCP it is the application ping interval.
   std::chrono::milliseconds keepalive_interval{15000};
   std::uint32_t keepalive_max_missed = 3;
+
+  // --- L5 signaling race alignment (signaling_race.h) ---------------------
+  /// RTT2 (HandshakeRequest/Response) budget per candidate.
+  std::chrono::milliseconds handshake_timeout{3000};
+  /// RTT3 (RegisterRequest/Response) budget for the champion / fallback order.
+  std::chrono::milliseconds register_timeout{5000};
+  /// How long to keep collecting already-finished handshake candidates after
+  /// the first one arrives (so a champion registration failure can fall back
+  /// to the next-ranked candidate without a fresh race). 0 = collect only
+  /// whatever is already queued when the first success arrives.
+  std::chrono::milliseconds race_collect_window{50};
+  /// Maximum number of candidates launched in one race round (the rest are
+  /// dropped after deterministic priority ordering).
+  std::size_t max_race_candidates = 4;
+  /// Circuit breaker: open after this many failures inside |window|.
+  std::uint32_t circuit_breaker_failure_threshold = 5;
+  std::chrono::milliseconds circuit_breaker_window{30000};
+  /// Open -> half-open cool-down before a single trial is allowed.
+  std::chrono::milliseconds circuit_breaker_half_open_after{30000};
+  /// Good-horse probe: candidate P95 must be below ratio * champion P95 for
+  /// this many consecutive probes before it becomes the preferred candidate.
+  std::uint32_t good_horse_consecutive_wins = 3;
+  double good_horse_improvement_ratio = 0.8;
+  /// Rolling sample window used to compute P95 quality scores.
+  std::size_t good_horse_sample_window = 16;
 };
 
 /// One transport attempt. Implementations must return a securely handshaken

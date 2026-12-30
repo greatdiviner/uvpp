@@ -25,6 +25,7 @@ set(UVPP_SIGNALING_CHANNEL_SOURCES
 
 set(UVPP_SIGNALING_P2P_SOURCES
   src/signaling/signaling_transport.cc
+  src/signaling/signaling_race.cc
 )
 
 # Browser transport (WSS gateway on http::Server): compiled only when

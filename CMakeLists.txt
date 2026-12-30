@@ -2055,6 +2055,7 @@ if(UVPP_BUILD_TESTS)
   endif()
   if(UVPP_P2P_NEGOTIATION)
     target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_p2p_negotiate.cc tests/unit/signaling/test_signaling_transport.cc
+                                     tests/unit/signaling/test_signaling_race.cc
                                      tests/unit/p2p/test_p2p_transport.cc)
     if(UVPP_P2P_PROTOBUF_WIRE)
       target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_p2p_wire.cc tests/unit/p2p/test_p2p_signaling_wire.cc
