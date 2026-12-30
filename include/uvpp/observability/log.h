@@ -335,6 +335,7 @@ struct FastFileHotCache {
 };
 inline UVPP_LOG_TLS thread_local FastFileHotCache g_fast_hot;
 inline void FastFileHotInvalidate() noexcept { g_fast_hot.ctx = nullptr; g_fast_hot.ready = false; }
+
 inline void FastWalStoreValidEnd(FastWalHeader* h, std::uint64_t v) noexcept {
 #if defined(_MSC_VER)
   std::atomic_ref<std::uint64_t>(h->valid_end).store(v, std::memory_order_release);
@@ -401,6 +402,109 @@ UVPP_LOG_HIDDEN std::uint64_t FastCurrentThreadId() noexcept;
 UVPP_LOG_HIDDEN std::uint32_t FastCurrentProcessId() noexcept;
 UVPP_LOG_HIDDEN void RegisterFastSinkHook(Sink* sink, void* ctx, unsigned char kind) noexcept;
 UVPP_LOG_HIDDEN void UnregisterFastSinkHook(Sink* sink) noexcept;
+
+/// 把一条日志直接格式化并写入目标 FileSink 的每线程 WAL/最终 mmap（无锁热路径）。
+/// 由 Logger 直连与 RouterSink 分发共用：`slot` 是调用方私有的 TLS 缓存条目，
+/// `stat` 为所属 Logger 的统计槽（路由分发时可传 nullptr）。
+/// 返回 0 表示已写入或按级别过滤；`kFastFallback` 表示需回落通用路径（不改动任何状态）。
+inline int FastFileFormatAt(
+    FastFileHotCache* slot, const FastFileCtx* ctx, FastStatSlot* stat, Level level,
+    std::string_view tag, std::string_view message, std::span<const FieldValue> fields,
+    SourceLocation source, bool source_enabled) noexcept {
+  if (__builtin_expect(ctx == nullptr || !ctx->tags_empty, 0)) return kFastFallback;
+  if (static_cast<int>(level) < ctx->min_level) return 0;
+  if (ctx->format_cap == 0) return kFastFallback;
+  FastFileHotCache& hot = *slot;
+  if (__builtin_expect(hot.ctx != ctx || hot.cookie != ctx->cookie || hot.fs == nullptr ||
+                           hot.stat != stat || !hot.ready,
+                       0)) {
+    hot.ctx = nullptr;
+    hot.ready = false;
+    const std::uint32_t tid = FastThreadIndex();
+    FastFileSlot* fs = tid < 256 ? ctx->slots[tid].load(std::memory_order_acquire) : nullptr;
+    if (__builtin_expect(fs == nullptr, 0)) return kFastFallback;
+    if (ctx->direct_mmap ? (fs->map.load(std::memory_order_relaxed) == nullptr ||
+                            !ctx->inline_direct)
+                         : (!fs->has_file || fs->wal == nullptr)) {
+      return kFastFallback;
+    }
+    hot.cookie = ctx->cookie;
+    hot.ctx = ctx;
+    hot.fs = fs;
+    hot.stat = stat;
+    hot.wal = fs->wal;
+    hot.map = fs->map.load(std::memory_order_relaxed);
+    hot.base = fs->wal_base;
+    hot.pos = fs->pos.load(std::memory_order_acquire);
+    hot.header = fs->wal != nullptr
+        ? reinterpret_cast<FastWalHeader*>(fs->wal + fs->wal_cap - kFastWalHeaderBytes)
+        : nullptr;
+    hot.file_min_level = ctx->min_level;
+    hot.max_size = ctx->max_message < ctx->format_cap ? ctx->max_message
+        : (ctx->format_cap > 0 ? ctx->format_cap - 1 : 0);
+    std::uint64_t lim = ctx->file_bytes;
+    if (!ctx->direct_mmap && fs->wal != nullptr) {
+      const std::uint64_t wal_lim = hot.base + fs->wal_cap - kFastWalHeaderBytes;
+      if (wal_lim < lim) lim = wal_lim;
+    }
+    hot.limit = lim;
+    hot.ready = true;
+  }
+  auto publish = [&](std::uint64_t npos) noexcept {
+    hot.pos = npos;
+    hot.fs->pos.store(npos, std::memory_order_release);
+    hot.fs->written.store(hot.fs->written.load(std::memory_order_relaxed) + 1,
+                          std::memory_order_relaxed);
+    if (hot.stat != nullptr) {
+      hot.stat->written.store(hot.stat->written.load(std::memory_order_relaxed) + 1,
+                              std::memory_order_relaxed);
+    }
+  };
+  if (ctx->message_only && fields.empty()) {
+    if (__builtin_expect(message.size() > hot.max_size, 0)) return kFastFallback;
+    const std::size_t total = message.size() + 1;
+    if (__builtin_expect(hot.pos + total <= hot.limit, 1)) {
+      char* dst = ctx->direct_mmap ? (hot.map + hot.pos) : (hot.wal + (hot.pos - hot.base));
+      FastCopyLine(dst, message.data(), message.size());
+      dst[message.size()] = '\n';
+      publish(hot.pos + total);
+      return 0;
+    }
+    return kFastFallback;
+  }
+  if (ctx->direct_mmap) return kFastFallback;  // 非 message-only 的 direct 模式保持通用路径
+  if (__builtin_expect(hot.pos + ctx->format_cap > hot.limit, 0)) return kFastFallback;
+  char* dst = hot.wal + (hot.pos - hot.base);
+  std::size_t written = 0;
+  int fmt_rc;
+  // 默认模板不含结构化字段位（{kv}/{fields}），因此即使带字段也可直接快格式化，
+  // 与通用路径输出一致（字段本来就不会出现在该模板里）。
+  if (ctx->format_default_fast != nullptr) {
+    fmt_rc = ctx->format_default_fast(ctx->formatter, level, FastNowNanos(), tag, message, dst,
+                                      ctx->format_cap, &written);
+  } else {
+    if (ctx->format_record == nullptr) return kFastFallback;
+    if (trace::Current().valid()) return kFastFallback;
+    Record rec;
+    rec.level = level;
+    rec.timestamp_ns = FastNowNanos();
+    rec.thread_id = FastCurrentThreadId();
+    rec.process_id = FastCurrentProcessId();
+    rec.process_name = ProcessName();
+    rec.tag = tag.data() == nullptr ? "" : tag.data();
+    rec.message = message;
+    rec.logger_name = std::string_view("uvpp");
+    rec.fields = fields;
+    if (source_enabled) rec.source = source;
+    fmt_rc = ctx->format_record(ctx->formatter, rec, dst, ctx->format_cap, &written);
+  }
+  if (__builtin_expect(fmt_rc == 0 && written + 1 <= ctx->format_cap, 1)) {
+    dst[written] = '\n';
+    publish(hot.pos + written + 1);
+    return 0;
+  }
+  return kFastFallback;
+}
 }  // namespace detail
 
 /// uvpp 统一日志出口回调接口：外部业务实现它即可替换日志后端，调用点不变。
@@ -599,231 +703,39 @@ inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::strin
       return 0;
     }
   }
-  if (__builtin_expect(fields.empty() && detail::g_context_depth == 0, 1)) {
-    Sink* hsink = sink_.load(std::memory_order_relaxed);
-    const int hlv = level_.load(std::memory_order_relaxed);
-    detail::FastFileHotCache& hot = detail::g_fast_hot;
-    if (hsink != nullptr && hot.ready && hot.logger == this && hot.sink == hsink &&
-        hot.logger_level == hlv) {
-      const detail::FastFileCtx* hctx =
-          static_cast<const detail::FastFileCtx*>(hsink->fast_ctx_);
-      if (hctx != nullptr && hctx == hot.ctx && hot.cookie == hctx->cookie &&
-          hot.stat != nullptr &&
-          hot.stat->alive.load(std::memory_order_relaxed)) {
-        if (static_cast<int>(level) < hlv) {
-          filtered_.fetch_add(1, std::memory_order_relaxed);
-          return 0;
-        }
-        if (__builtin_expect(static_cast<int>(level) >= hot.file_min_level, 1)) {
-          if (hctx->message_only) {
-            if (__builtin_expect(message.size() <= hot.max_size, 1)) {
-              const std::size_t total = message.size() + 1;
-              if (__builtin_expect(hot.pos + total <= hot.limit, 1)) {
-                const std::uint64_t npos = hot.pos + total;
-                char* dst = hctx->direct_mmap ? (hot.map + hot.pos)
-                                              : (hot.wal + (hot.pos - hot.base));
-                detail::FastCopyLine(dst, message.data(), message.size());
-                dst[message.size()] = '\n';
-                hot.pos = npos;
-                hot.fs->pos.store(npos, std::memory_order_release);
-                hot.fs->written.store(hot.fs->written.load(std::memory_order_relaxed) + 1,
-                                      std::memory_order_relaxed);
-                hot.stat->written.store(
-                    hot.stat->written.load(std::memory_order_relaxed) + 1,
-                    std::memory_order_relaxed);
-                if (__builtin_expect(level == Level::kFatal, 0)) Flush();
-                return 0;
-              }
-            }
-          } else if (!hctx->direct_mmap && hctx->format_cap != 0 &&
-                     (hctx->format_default_fast != nullptr ||
-                      (hctx->format_record != nullptr && !trace::Current().valid())) &&
-                     __builtin_expect(hot.pos + hctx->format_cap <= hot.limit, 1)) {
-            char* dst = hot.wal + (hot.pos - hot.base);
-            std::size_t written = 0;
-            int fmt_rc;
-            if (hctx->format_default_fast != nullptr) {
-              fmt_rc = hctx->format_default_fast(
-                  hctx->formatter, level, detail::FastNowNanos(), tag, message, dst,
-                  hctx->format_cap, &written);
-            } else {
-              Record rec;
-              rec.level = level;
-              rec.timestamp_ns = detail::FastNowNanos();
-              rec.thread_id = detail::FastCurrentThreadId();
-              rec.process_id = detail::FastCurrentProcessId();
-              rec.process_name = ProcessName();
-              rec.tag = tag.data() == nullptr ? "" : tag.data();
-              rec.message = message;
-              rec.logger_name = std::string_view("uvpp");
-              if (source_enabled_.load(std::memory_order_relaxed)) rec.source = source;
-              fmt_rc = hctx->format_record(hctx->formatter, rec, dst, hctx->format_cap,
-                                           &written);
-            }
-            if (__builtin_expect(fmt_rc == 0 && written + 1 <= hctx->format_cap, 1)) {
-              dst[written] = '\n';
-              const std::uint64_t npos = hot.pos + written + 1;
-              hot.pos = npos;
-              hot.fs->pos.store(npos, std::memory_order_release);
-              hot.fs->written.store(hot.fs->written.load(std::memory_order_relaxed) + 1,
-                                    std::memory_order_relaxed);
-              hot.stat->written.store(
-                  hot.stat->written.load(std::memory_order_relaxed) + 1,
-                  std::memory_order_relaxed);
-              if (__builtin_expect(level == Level::kFatal, 0)) Flush();
-              return 0;
-            }
-            // 格式化失败/超限：此处不做额外统计，直接回落完整路径按原语义处理。
-          }
-        }
-      }
-    }
-  }
   if (static_cast<int>(level) < level_.load(std::memory_order_relaxed)) {
     filtered_.fetch_add(1, std::memory_order_relaxed);
     return 0;
   }
   Sink* sink = sink_.load(std::memory_order_acquire);
-  if (sink == nullptr) {
+  if (__builtin_expect(sink == nullptr, 0)) {
     no_sink_.fetch_add(1, std::memory_order_relaxed);
     return 0;
   }
-  if (fields.empty() && detail::g_context_depth == 0) {
+  // 无上下文时走各内置 Sink 的无锁/O(1) 快路径；命中 trace 上下文或有结构化字段时保守回落。
+  if (__builtin_expect(detail::g_context_depth == 0, 1)) {
     const unsigned char kind = sink->fast_kind_;
-    if (kind != detail::kFastNone) {
+    if (__builtin_expect(kind != detail::kFastNone, 1)) {
       int fast_rc;
       if (kind == detail::kFastFile) {
-        const detail::FastFileCtx* ctx =
-            static_cast<const detail::FastFileCtx*>(sink->fast_ctx_);
-        const bool fast_message =
-            ctx != nullptr && ctx->message_only && ctx->tags_empty &&
-            static_cast<int>(level) >= ctx->min_level &&
-            message.size() <= ctx->max_message &&
-            message.size() + 1 <= ctx->format_cap;
-        const bool fast_format =
-            ctx != nullptr && !ctx->message_only && ctx->tags_empty &&
-            !ctx->direct_mmap && ctx->format_cap != 0 &&
-            static_cast<int>(level) >= ctx->min_level &&
-            (ctx->format_default_fast != nullptr ||
-             (ctx->format_record != nullptr && !trace::Current().valid()));
-        if (fast_message || fast_format) {
-          detail::FastFileHotCache& hot = detail::g_fast_hot;
-          if (__builtin_expect(hot.ctx != ctx || hot.cookie != ctx->cookie ||
-                                   hot.logger != this || hot.fs == nullptr ||
-                                   hot.stat == nullptr ||
-                                   !hot.stat->alive.load(std::memory_order_relaxed),
-                               0)) {
-            const std::uint32_t tid = detail::FastThreadIndex();
-            detail::FastFileSlot* fs =
-                tid < 256 ? ctx->slots[tid].load(std::memory_order_acquire) : nullptr;
-            detail::FastStatSlot* stat = detail::SlotFor(this);
-            hot.ctx = nullptr;
-            if (fs != nullptr &&
-                (ctx->direct_mmap ? (fs->map.load(std::memory_order_relaxed) != nullptr && ctx->inline_direct)
-                                  : (fs->has_file && fs->wal != nullptr))) {
-              hot.cookie = ctx->cookie;
-              hot.ctx = ctx;
-              hot.fs = fs;
-              hot.stat = stat;
-              hot.logger = this;
-              hot.wal = fs->wal;
-              hot.map = fs->map.load(std::memory_order_relaxed);
-              hot.base = fs->wal_base;
-              hot.pos = fs->pos.load(std::memory_order_acquire);
-              hot.header = fs->wal != nullptr
-                  ? reinterpret_cast<detail::FastWalHeader*>(
-                        fs->wal + fs->wal_cap - detail::kFastWalHeaderBytes) : nullptr;
-              hot.sink = sink;
-              hot.logger_level = level_.load(std::memory_order_relaxed);
-              hot.file_min_level = ctx->min_level;
-              hot.max_size = ctx->max_message < ctx->format_cap ? ctx->max_message
-                  : (ctx->format_cap > 0 ? ctx->format_cap - 1 : 0);
-              hot.ready = true;
-              std::uint64_t lim = ctx->file_bytes;
-              if (!ctx->direct_mmap && fs->wal != nullptr) {
-                const std::uint64_t wal_lim =
-                    hot.base + fs->wal_cap - detail::kFastWalHeaderBytes;
-                if (wal_lim < lim) lim = wal_lim;
-              }
-              hot.limit = lim;
-            }
-          }
-          if (__builtin_expect(hot.ctx == ctx, 1)) {
-            if (ctx->message_only) {
-              detail::FastFileSlot* fs = hot.fs;
-              const std::size_t total = message.size() + 1;
-              if (__builtin_expect(hot.pos + total <= hot.limit, 1)) {
-                const std::uint64_t npos = hot.pos + total;
-                char* dst;
-                if (ctx->direct_mmap) {
-                  if (!ctx->inline_direct) goto fast_miss;
-                  dst = hot.map + hot.pos;
-                } else {
-                  dst = hot.wal + (hot.pos - hot.base);
-                }
-                detail::FastCopyLine(dst, message.data(), message.size());
-                dst[message.size()] = '\n';
-                hot.pos = npos;
-                hot.fs->pos.store(npos, std::memory_order_release);
-                fs->written.store(fs->written.load(std::memory_order_relaxed) + 1,
-                                  std::memory_order_relaxed);
-                detail::FastStatSlot* stat = hot.stat;
-                stat->written.store(stat->written.load(std::memory_order_relaxed) + 1,
-                                    std::memory_order_relaxed);
-                if (__builtin_expect(level == Level::kFatal, 0)) Flush();
-                return 0;
-              }
-            } else if (__builtin_expect(hot.pos + ctx->format_cap <= hot.limit, 1)) {
-              char* dst = hot.wal + (hot.pos - hot.base);
-              std::size_t written = 0;
-              int fmt_rc;
-              if (ctx->format_default_fast != nullptr) {
-                fmt_rc = ctx->format_default_fast(
-                    ctx->formatter, level, detail::FastNowNanos(), tag, message, dst,
-                    ctx->format_cap, &written);
-              } else {
-                Record rec;
-                rec.level = level;
-                rec.timestamp_ns = detail::FastNowNanos();
-                rec.thread_id = detail::FastCurrentThreadId();
-                rec.process_id = detail::FastCurrentProcessId();
-                rec.process_name = ProcessName();
-                rec.tag = tag.data() == nullptr ? "" : tag.data();
-                rec.message = message;
-                rec.logger_name = std::string_view("uvpp");
-                if (source_enabled_.load(std::memory_order_relaxed)) rec.source = source;
-                fmt_rc = ctx->format_record(ctx->formatter, rec, dst, ctx->format_cap,
-                                            &written);
-              }
-              if (__builtin_expect(fmt_rc == 0 && written + 1 <= ctx->format_cap, 1)) {
-                dst[written] = '\n';
-                const std::uint64_t npos = hot.pos + written + 1;
-                hot.pos = npos;
-                hot.fs->pos.store(npos, std::memory_order_release);
-                detail::FastFileSlot* fs = hot.fs;
-                fs->written.store(fs->written.load(std::memory_order_relaxed) + 1,
-                                  std::memory_order_relaxed);
-                detail::FastStatSlot* stat = hot.stat;
-                stat->written.store(stat->written.load(std::memory_order_relaxed) + 1,
-                                    std::memory_order_relaxed);
-                if (__builtin_expect(level == Level::kFatal, 0)) Flush();
-                return 0;
-              }
-              // 格式化失败/超限时由下方完整路径按原语义处理。
-            }
-          }
-        }
-fast_miss:
-        fast_rc = detail::FastWriteFileImpl(sink->fast_ctx_, level, tag, message, source,
-                                            source_enabled_.load(std::memory_order_relaxed));
-      } else if (kind == detail::kFastConsole) {
+        fast_rc = detail::FastFileFormatAt(
+            &detail::g_fast_hot, static_cast<const detail::FastFileCtx*>(sink->fast_ctx_),
+            detail::SlotFor(this), level, tag, message, fields, source,
+            source_enabled_.load(std::memory_order_relaxed));
+      } else if (kind == detail::kFastConsole && fields.empty()) {
         fast_rc = detail::FastWriteConsoleImpl(sink->fast_ctx_, level, tag, message);
+      } else if (kind == detail::kFastRouter && fields.empty()) {
+        fast_rc = detail::FastRouterWriteImpl(
+            sink->fast_ctx_, level, tag, message, source,
+            source_enabled_.load(std::memory_order_relaxed));
       } else {
-        fast_rc = detail::FastRouterWriteImpl(sink->fast_ctx_, level, tag, message, source,
-                                              source_enabled_.load(std::memory_order_relaxed));
+        fast_rc = detail::kFastFallback;
       }
       if (__builtin_expect(fast_rc != detail::kFastFallback, 1)) {
-        detail::FastStatAdd(this, fast_rc == 0);
+        // FileSink 成功写入已在快路径内计入所属 Logger 的统计槽，避免重复 +1。
+        if (kind != detail::kFastFile || fast_rc != 0) {
+          detail::FastStatAdd(this, fast_rc == 0);
+        }
         if (__builtin_expect(level == Level::kFatal && fast_rc == 0, 0)) Flush();
         return fast_rc;
       }

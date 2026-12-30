@@ -25,6 +25,12 @@ namespace {
 // ---------------------------------------------------------------------------
 // 输出缓冲：硬容量不足 -> UV_ENOBUFS；软 limit 达到 -> 截断（文本模式）。
 // ---------------------------------------------------------------------------
+/// 两位十进制查表：`kDigits2[2*n]`/`kDigits2[2*n+1]` 给出 n (0..99) 的两位文本。
+inline constexpr char kDigits2[] =
+    "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+    "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
 class Writer {
  public:
   Writer(std::span<char> out, std::size_t limit, bool soft_limit)
@@ -53,18 +59,54 @@ class Writer {
     }
     return AppendSlow(std::string_view(&c, 1));
   }
-  bool AppendInt(long long v) noexcept {
-    char buf[32];
-    const auto res = std::to_chars(buf, buf + sizeof(buf), v);
-    if (res.ec != std::errc{}) return false;
-    return Append(std::string_view(buf, static_cast<std::size_t>(res.ptr - buf)));
-  }
+  /// 十进制整数写入：用两位查表法（每轮出两位）从尾部倒填，比通用 to_chars 少了
+  /// 分支与错误码处理，是日志里出现频率最高的数字转换。
   bool AppendUInt(unsigned long long v) noexcept {
-    char buf[32];
-    const auto res = std::to_chars(buf, buf + sizeof(buf), v);
-    if (res.ec != std::errc{}) return false;
-    return Append(std::string_view(buf, static_cast<std::size_t>(res.ptr - buf)));
+    char buf[24];
+    const std::size_t n = FormatUInt(buf, sizeof(buf), v);
+    if (n == 0) return false;
+    return Append(std::string_view(buf, n));
   }
+  bool AppendInt(long long v) noexcept {
+    if (v >= 0) return AppendUInt(static_cast<unsigned long long>(v));
+    // 取绝对值时避开 LLONG_MIN 溢出：先 +1 再取负，最后补回 1。
+    const unsigned long long mag =
+        static_cast<unsigned long long>(-(v + 1)) + static_cast<unsigned long long>(1);
+    char buf[25];
+    buf[0] = '-';
+    const std::size_t n = FormatUInt(buf + 1, sizeof(buf) - 1, mag);
+    if (n == 0) return false;
+    return Append(std::string_view(buf, n + 1));
+  }
+
+ private:
+  /// 把无符号值以正序写进 `out[0..cap)`，返回写入长度；返回 0 表示缓冲不足。
+  static std::size_t FormatUInt(char* out, std::size_t cap, unsigned long long v) noexcept {
+    char tmp[24];
+    char* const end = tmp + sizeof(tmp);
+    char* p = end;
+    while (v >= 100) {
+      const unsigned idx = static_cast<unsigned>(v % 100) * 2;
+      v /= 100;
+      p -= 2;
+      p[0] = kDigits2[idx];
+      p[1] = kDigits2[idx + 1];
+    }
+    if (v >= 10) {
+      const unsigned idx = static_cast<unsigned>(v) * 2;
+      p -= 2;
+      p[0] = kDigits2[idx];
+      p[1] = kDigits2[idx + 1];
+    } else {
+      *--p = static_cast<char>('0' + v);
+    }
+    const std::size_t n = static_cast<std::size_t>(end - p);
+    if (n > cap) return 0;
+    std::memcpy(out, p, n);
+    return n;
+  }
+
+ public:
   bool AppendHexUInt(unsigned long long v, bool upper = false) noexcept {
     char buf[32];
     const auto res = std::to_chars(buf, buf + sizeof(buf), v, 16);
@@ -164,6 +206,19 @@ bool IsSensitiveKey(std::string_view key) noexcept {
   return false;
 }
 
+/// 判定 8 个 ASCII 字节是否全部"无需转义"（不含控制字符、引号、反斜杠和高位字节）。
+/// 仅在整块都是 <0x80 时给出否定结论；任何非 ASCII/特殊字符都会保守返回 true 走标量路径，
+/// 因此这个判断只可能误报（多一点标量处理），不会漏转义。
+inline bool JsonChunkNeedsEscape(std::uint64_t w) noexcept {
+  if (w & 0x8080808080808080ULL) return true;
+  if ((w - 0x2020202020202020ULL) & ~w & 0x8080808080808080ULL) return true;
+  const std::uint64_t quote = w ^ 0x2222222222222222ULL;
+  if ((quote - 0x0101010101010101ULL) & ~quote & 0x8080808080808080ULL) return true;
+  const std::uint64_t backslash = w ^ 0x5C5C5C5C5C5C5C5CULL;
+  if ((backslash - 0x0101010101010101ULL) & ~backslash & 0x8080808080808080ULL) return true;
+  return false;
+}
+
 void AppendJsonEscapedBody(Writer* out, std::string_view s) noexcept {
   static constexpr char kHex[] = "0123456789abcdef";
   std::size_t i = 0;
@@ -208,8 +263,15 @@ void AppendJsonEscapedBody(Writer* out, std::string_view s) noexcept {
       continue;
     }
     if (c < 0x80) {
-      // 连续普通 ASCII 一段一次写入，避免逐字符 Append 的边界检查与函数调用。
+      // 先用 8 字节字一次判定是否含需转义字节，整块安全就整块跳过；
+      // 只有命中特殊字符的窗口才逐字节结算，避免长消息逐字符扫描。
       std::size_t end = i + 1;
+      while (end + 8 <= s.size()) {
+        std::uint64_t chunk = 0;
+        std::memcpy(&chunk, s.data() + end, 8);
+        if (JsonChunkNeedsEscape(chunk)) break;
+        end += 8;
+      }
       while (end < s.size()) {
         const unsigned char next = static_cast<unsigned char>(s[end]);
         if (next < 0x20 || next >= 0x80 || next == '"' || next == '\\') break;
@@ -431,23 +493,25 @@ bool FillTm(std::uint64_t timestamp_ns, TimeZone tz, std::tm* tm, std::uint64_t*
 }
 
 void AppendPaddedUnsigned(Writer* out, unsigned value, int width, char pad = '0') noexcept {
+  // 一次 Append 完成补位与数字：先本地拼好 "000123" 再整体拷贝，避免每个补位字符
+  // 各走一次 Writer::Append（每次都有容量/上限检查）。
   char buf[32];
   int n = 0;
+  char rev[16];
+  int rn = 0;
   if (value == 0) {
-    buf[n++] = '0';
+    rev[rn++] = '0';
   } else {
-    char rev[32];
-    int rn = 0;
-    while (value > 0 && rn < 32) {
+    while (value > 0 && rn < 16) {
       rev[rn++] = static_cast<char>('0' + value % 10);
       value /= 10;
     }
-    while (rn > 0) buf[n++] = rev[--rn];
   }
-  while (n < width) {
-    out->Append(pad);
+  while (width > rn && n < 32) {
+    buf[n++] = pad;
     --width;
   }
+  while (rn > 0 && n < 32) buf[n++] = rev[--rn];
   out->Append(std::string_view(buf, static_cast<std::size_t>(n)));
 }
 
@@ -456,6 +520,16 @@ int DigitsForPrecision(TimestampPrecision p) noexcept { return static_cast<int>(
 void AppendFraction(Writer* out, std::uint64_t nsec, int digits) noexcept {
   if (digits <= 0) return;
   if (digits > 9) digits = 9;
+  // 3 位毫秒是绝对热点：一次写入三字节，省去除法后的又一轮十进制拆解。
+  if (digits == 3) {
+    const std::uint32_t ms = static_cast<std::uint32_t>(nsec / 1000000ULL);
+    char buf[3];
+    buf[0] = static_cast<char>('0' + ms / 100);
+    buf[1] = static_cast<char>('0' + (ms / 10) % 10);
+    buf[2] = static_cast<char>('0' + ms % 10);
+    out->Append(std::string_view(buf, 3));
+    return;
+  }
   static constexpr std::uint32_t kPow10[] = {1,      10,      100,      1000,     10000,
                                              100000, 1000000, 10000000, 100000000};
   const std::uint32_t scaled =
@@ -1232,6 +1306,131 @@ void AppendJsonKey(Writer* out, std::string_view key, bool* first) noexcept {
   out->Append(':');
 }
 
+/// 级别与 severity_number 的固定组合块（省掉键、级别名与数字三次单独追加）。
+inline const char* JsonLevelBlock(Level level) noexcept {
+  switch (level) {
+    case Level::kTrace: return ",\"level\":\"TRACE\",\"severity_number\":1";
+    case Level::kDebug: return ",\"level\":\"DEBUG\",\"severity_number\":5";
+    case Level::kInfo: return ",\"level\":\"INFO\",\"severity_number\":9";
+    case Level::kWarn: return ",\"level\":\"WARN\",\"severity_number\":13";
+    case Level::kError: return ",\"level\":\"ERROR\",\"severity_number\":17";
+    case Level::kFatal: return ",\"level\":\"FATAL\",\"severity_number\":21";
+  }
+  return ",\"level\":\"INFO\",\"severity_number\":9";
+}
+
+/// 同一线程内恒定不变的尾部块 `"pid":N,"process":"X","tid":M`。
+/// 这些值在一条日志之间完全稳定，按 (pid, tid, 进程名) 缓存整段字符串，
+/// 避免每条日志重复 to_chars 与进程名转义扫描。
+struct JsonTailConst {
+  std::uint32_t pid = 0;
+  std::uint64_t tid = 0;
+  const char* process = nullptr;
+  std::size_t process_size = 0;
+  bool include_empty = false;
+  bool valid = false;
+  char buf[192];
+  std::size_t len = 0;
+};
+inline UVPP_LOG_TLS thread_local JsonTailConst g_json_tail;
+
+inline std::string_view JsonTailBlock(Writer* scratch, std::uint32_t pid, std::uint64_t tid,
+                                      std::string_view process, bool include_empty) noexcept {
+  JsonTailConst& c = g_json_tail;
+  const char* process_data = process.empty() ? nullptr : process.data();
+  if (__builtin_expect(c.valid && c.pid == pid && c.tid == tid && c.process == process_data &&
+                           c.process_size == process.size() &&
+                           c.include_empty == include_empty,
+                       1)) {
+    return std::string_view(c.buf, c.len);
+  }
+  char* const base = c.buf;
+  Writer w(std::span<char>(base, sizeof(c.buf)), sizeof(c.buf), false);
+  w.Append(",\"pid\":");
+  w.AppendUInt(pid);
+  if (!process.empty() || include_empty) {
+    w.Append(",\"process\":\"");
+    w.Append(process);
+    w.Append('"');
+  }
+  w.Append(",\"tid\":");
+  w.AppendUInt(tid);
+  if (w.ok()) {
+    c.len = w.size();
+    c.pid = pid;
+    c.tid = tid;
+    c.process = process_data;
+    c.process_size = process.size();
+    c.include_empty = include_empty;
+    c.valid = true;
+    return std::string_view(c.buf, c.len);
+  }
+  c.valid = false;
+  scratch->Append(",\"pid\":");
+  scratch->AppendUInt(pid);
+  if (!process.empty() || include_empty) {
+    scratch->Append(",\"process\":\"");
+    scratch->Append(process);
+    scratch->Append('"');
+  }
+  scratch->Append(",\"tid\":");
+  scratch->AppendUInt(tid);
+  return {};
+}
+
+/// tag + logger 恒定块：同线程内 tag/logger 不变时直接复用 `,"tag":"...","logger":"..."`。
+/// 返回 0 表示已填充（`*out` 可能为空，表示两个键都不输出）；返回 1 表示缓冲不足需回落。
+struct JsonTagLoggerConst {
+  const char* tag = nullptr;
+  std::size_t tag_size = 0;
+  const char* logger = nullptr;
+  std::size_t logger_size = 0;
+  bool include_empty = false;
+  bool valid = false;
+  char buf[384];
+  std::size_t len = 0;
+};
+inline UVPP_LOG_TLS thread_local JsonTagLoggerConst g_json_tag_logger;
+
+inline void AppendJsonCommaStringValue(Writer* out, const char* literal_key,
+                                       std::string_view value) noexcept {
+  out->Append(literal_key);
+  AppendJsonEscapedBody(out, value);
+  out->Append('"');
+}
+
+inline int JsonTagLoggerBlock(std::string_view tag, std::string_view logger, bool include_empty,
+                              std::string_view* out) noexcept {
+  JsonTagLoggerConst& c = g_json_tag_logger;
+  const char* const tag_data = tag.empty() ? nullptr : tag.data();
+  const char* const logger_data = logger.empty() ? nullptr : logger.data();
+  if (__builtin_expect(c.valid && c.tag == tag_data && c.tag_size == tag.size() &&
+                           c.logger == logger_data && c.logger_size == logger.size() &&
+                           c.include_empty == include_empty,
+                       1)) {
+    *out = std::string_view(c.buf, c.len);
+    return 0;
+  }
+  Writer w(std::span<char>(c.buf, sizeof(c.buf)), sizeof(c.buf), false);
+  if (!tag.empty() || include_empty) AppendJsonCommaStringValue(&w, ",\"tag\":\"", tag);
+  if (!logger.empty() || include_empty) {
+    AppendJsonCommaStringValue(&w, ",\"logger\":\"", logger);
+  }
+  if (!w.ok()) {
+    c.valid = false;
+    return 1;
+  }
+  c.len = w.size();
+  c.tag = tag_data;
+  c.tag_size = tag.size();
+  c.logger = logger_data;
+  c.logger_size = logger.size();
+  c.include_empty = include_empty;
+  c.valid = true;
+  *out = std::string_view(c.buf, c.len);
+  return 0;
+}
+
 /// 常量 JSON 键（已带引号和冒号，如 `"timestamp":`）：跳过转义扫描。
 void AppendJsonKeyLiteral(Writer* out, std::string_view prequoted, bool* first) noexcept {
   if (!*first) out->Append(',');
@@ -1498,19 +1697,16 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
   // JSON 不做软截断（截断会破坏结构）；超过上限按缓冲不足处理。
   Writer w(out, opt.max_output_bytes, false);
 
-  char ts_buf[96];
-  Writer ts_writer(std::span<char>(ts_buf, sizeof(ts_buf)), sizeof(ts_buf), false);
-  AppendTimestamp(&ts_writer, record.timestamp_ns, opt.timezone, opt.precision,
-                  "rfc3339");
-  const std::string_view timestamp(ts_buf, ts_writer.size());
-
-  w.Append('{');
   bool first = true;
   const bool redact = opt.redact_sensitive;
 
   if (opt.otel_fields) {
+    char ts_buf[96];
+    Writer ts_writer(std::span<char>(ts_buf, sizeof(ts_buf)), sizeof(ts_buf), false);
+    AppendTimestamp(&ts_writer, record.timestamp_ns, opt.timezone, opt.precision, "rfc3339");
+    w.Append('{');
     AppendJsonKeyLiteral(&w, "\"timestamp\":", &first);
-    AppendJsonSafeString(&w, timestamp);
+    AppendJsonSafeString(&w, std::string_view(ts_buf, ts_writer.size()));
     AppendJsonKeyLiteral(&w, "\"severity_text\":", &first);
     AppendJsonSafeString(&w, LevelName(record.level));
     AppendJsonKeyLiteral(&w, "\"severity_number\":", &first);
@@ -1534,18 +1730,25 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
     AppendJsonKeyLiteral(&w, "\"attributes\":", &first);
     AppendAttributes(&w, record, redact);
   } else {
-    AppendJsonKeyLiteral(&w, "\"timestamp\":", &first);
-    AppendJsonSafeString(&w, timestamp);
-    AppendJsonKeyLiteral(&w, "\"level\":", &first);
-    AppendJsonSafeString(&w, LevelName(record.level));
-    AppendJsonKeyLiteral(&w, "\"severity_number\":", &first);
-    w.AppendInt(SeverityNumber(record.level));
-    AppendJsonStringFieldLiteral(&w, "\"tag\":", record.tag == nullptr ? "" : record.tag,
-                                 &first, opt.include_empty, false);
-    AppendJsonStringFieldLiteral(&w, "\"logger\":", record.logger_name, &first,
-                                 opt.include_empty, false);
-    AppendJsonKeyLiteral(&w, "\"message\":", &first);
-    AppendJsonEscaped(&w, record.message);
+    // 前缀合并：`{"timestamp":"` + 时间戳 + `"` 三段代替原来的逐键追加。
+    w.Append("{\"timestamp\":\"");
+    AppendTimestamp(&w, record.timestamp_ns, opt.timezone, opt.precision, "rfc3339");
+    w.Append('"');
+    first = false;
+    w.Append(JsonLevelBlock(record.level));
+    const std::string_view tag_value =
+        record.tag == nullptr ? std::string_view{} : std::string_view(record.tag);
+    std::string_view tag_logger;
+    if (JsonTagLoggerBlock(tag_value, record.logger_name, opt.include_empty, &tag_logger) == 0) {
+      w.Append(tag_logger);
+    } else {
+      AppendJsonStringFieldLiteral(&w, "\"tag\":", tag_value, &first, opt.include_empty, false);
+      AppendJsonStringFieldLiteral(&w, "\"logger\":", record.logger_name, &first,
+                                   opt.include_empty, false);
+    }
+    w.Append(",\"message\":\"");
+    AppendJsonEscapedBody(&w, record.message);
+    w.Append('"');
     if (record.source.file != nullptr) {
       AppendJsonKeyLiteral(&w, "\"file\":", &first);
       AppendJsonEscaped(&w, Basename(record.source.file));
@@ -1582,12 +1785,17 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
                                  false);
     AppendJsonStringFieldLiteral(&w, "\"host\":", record.host, &first, opt.include_empty,
                                  false);
-    AppendJsonKeyLiteral(&w, "\"pid\":", &first);
-    w.AppendUInt(record.process_id);
-    AppendJsonStringFieldLiteral(&w, "\"process\":", record.process_name, &first,
-                                 opt.include_empty, false);
-    AppendJsonKeyLiteral(&w, "\"tid\":", &first);
-    w.AppendUInt(record.thread_id);
+    const std::string_view tail =
+        JsonTailBlock(&w, record.process_id, record.thread_id, record.process_name,
+                      opt.include_empty);
+    if (!tail.empty()) {
+      if (first) {
+        w.Append(tail.substr(1));
+      } else {
+        w.Append(tail);
+      }
+      first = false;
+    }
     if (record.coroutine_id != 0 || opt.include_empty) {
       AppendJsonKeyLiteral(&w, "\"coroutine\":", &first);
       w.AppendUInt(record.coroutine_id);
@@ -1596,8 +1804,19 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
       AppendJsonKeyLiteral(&w, "\"error\":", &first);
       w.AppendInt(record.error_code);
     }
-    AppendJsonKeyLiteral(&w, "\"attributes\":", &first);
-    AppendAttributes(&w, record, redact);
+    if (record.fields.empty() && record.tag == nullptr && record.process_name.empty() &&
+        record.logger_name.empty() && record.service_name.empty() && record.env.empty() &&
+        record.host.empty() && record.request_id.empty() && record.node_id.empty()) {
+      if (first) {
+        w.Append("\"attributes\":{}");
+      } else {
+        w.Append(",\"attributes\":{}");
+      }
+      first = false;
+    } else {
+      AppendJsonKeyLiteral(&w, "\"attributes\":", &first);
+      AppendAttributes(&w, record, redact);
+    }
   }
   w.Append('}');
   if (!w.ok()) return w.overflow() ? UV_ENOBUFS : UV_ENOBUFS;

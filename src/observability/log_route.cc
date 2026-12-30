@@ -305,6 +305,28 @@ RouterSink::Stats RouterSink::stats() const noexcept {
 
 namespace detail {
 
+namespace {
+struct RouterMatchCache {
+  void* impl = nullptr;
+  const void* snap = nullptr;
+  const char* process = nullptr;
+  std::size_t tag_size = 0;
+  std::uint64_t tag_hash = 0;
+  std::ptrdiff_t index = -2;
+};
+inline UVPP_LOG_TLS thread_local RouterMatchCache g_router_match;
+inline UVPP_LOG_TLS thread_local FastFileHotCache g_fast_hot_router;
+
+inline std::uint64_t HashTag(std::string_view tag) noexcept {
+  std::uint64_t h = 1469598103934665603ULL;
+  for (const char c : tag) {
+    h ^= static_cast<unsigned char>(c);
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+}  // namespace
+
 // RouterSink 快路径：按当前只读快照做一次规则匹配，命中 File/Console 目标时直接走
 // 对应 Sink 的快速写入，避免 LogSlow 构造 Record 与额外的虚函数分发。
 // 目标不是快速 Sink（自定义 Sink、嵌套 Router）时返回 kFastFallback，由 Logger 回落通用路径。
@@ -317,12 +339,15 @@ int FastRouterWriteImpl(void* ctx, Level level, std::string_view tag,
   const RouteSnapshot* snap = impl.snapshot.load(std::memory_order_acquire);
   if (snap == nullptr) return kFastFallback;
 
+  // File 目标直接走目标 FileSink 的无锁热路径（与 Logger 直连同一套格式化/写入），
+  // 避免回到 FastWriteFileImpl 的 SpinMutex + WAL 头发布；Console 目标走其快路径。
   auto write_fast = [&](Sink* target, std::atomic<std::uint64_t>& counter,
                         int* rc_out) noexcept -> bool {
     const unsigned char kind = target->fast_kind_;
     int rc = kFastFallback;
     if (kind == kFastFile) {
-      rc = FastWriteFileImpl(target->fast_ctx_, level, tag, message, source, source_enabled);
+      rc = FastFileFormatAt(&g_fast_hot_router, static_cast<const FastFileCtx*>(target->fast_ctx_),
+                            nullptr, level, tag, message, {}, source, source_enabled);
     } else if (kind == kFastConsole) {
       rc = FastWriteConsoleImpl(target->fast_ctx_, level, tag, message);
     } else {
@@ -335,26 +360,76 @@ int FastRouterWriteImpl(void* ctx, Level level, std::string_view tag,
     return true;
   };
 
+  // 规则匹配缓存：同一线程、同一快照、同一进程名与同一 tag 反复打日志时跳过规则遍历，
+  // 只保留一次前缀兜底校验，保证 tag 缓冲被复用时也不会误路由。
   const std::string_view process = ProcessName();
-  for (const RouteEntry& entry : snap->rules) {
-    if (!entry.process.empty() && entry.process != process) continue;
-    if (!ModuleMatches(tag, entry.modules)) continue;
-    if (static_cast<int>(level) < entry.min_level) return 0;
-    int rc = 0;
-    if (!write_fast(entry.sink.get(), impl.routed, &rc)) return kFastFallback;
-    return rc;
-  }
-  if (impl.fallback != nullptr) {
-    if (static_cast<int>(level) <
-        impl.fallback_min_level.load(std::memory_order_relaxed)) {
-      return 0;
+  const std::uint64_t tag_hash = HashTag(tag);
+  RouterMatchCache& cache = g_router_match;
+  std::ptrdiff_t index = -2;  // -2 = 未命中任何规则, -1 = 兜底
+  if (__builtin_expect(cache.impl == &impl && cache.snap == snap &&
+                           cache.process == process.data() &&
+                           cache.tag_size == tag.size() && cache.tag_hash == tag_hash &&
+                           cache.index < static_cast<std::ptrdiff_t>(snap->rules.size()),
+                       1)) {
+    index = cache.index;
+    if (index >= 0) {
+      const RouteEntry& entry = snap->rules[static_cast<std::size_t>(index)];
+      if (__builtin_expect(ModuleMatches(tag, entry.modules) &&
+                               (entry.process.empty() || entry.process == process),
+                           1)) {
+        if (static_cast<int>(level) < entry.min_level) return 0;
+        int rc = 0;
+        if (!write_fast(entry.sink.get(), impl.routed, &rc)) return kFastFallback;
+        return rc;
+      }
+      index = -2;
+    } else if (index == -1) {
+      if (impl.fallback == nullptr) index = -2;
     }
-    int rc = 0;
-    if (!write_fast(impl.fallback.get(), impl.fallback_hits, &rc)) return kFastFallback;
-    return rc;
+  } else {
+    index = -2;
   }
-  impl.unmatched.fetch_add(1, std::memory_order_relaxed);
-  return 0;
+  if (index == -2) {
+    for (std::size_t i = 0; i < snap->rules.size(); ++i) {
+      const RouteEntry& entry = snap->rules[i];
+      if (!entry.process.empty() && entry.process != process) continue;
+      if (!ModuleMatches(tag, entry.modules)) continue;
+      cache.impl = &impl;
+      cache.snap = snap;
+      cache.process = process.data();
+      cache.tag_size = tag.size();
+      cache.tag_hash = tag_hash;
+      cache.index = static_cast<std::ptrdiff_t>(i);
+      if (static_cast<int>(level) < entry.min_level) return 0;
+      int rc = 0;
+      if (!write_fast(entry.sink.get(), impl.routed, &rc)) return kFastFallback;
+      return rc;
+    }
+    cache.impl = &impl;
+    cache.snap = snap;
+    cache.process = process.data();
+    cache.tag_size = tag.size();
+    cache.tag_hash = tag_hash;
+    cache.index = impl.fallback != nullptr ? -1 : -2;
+    if (impl.fallback != nullptr) {
+      if (static_cast<int>(level) <
+          impl.fallback_min_level.load(std::memory_order_relaxed)) {
+        return 0;
+      }
+      int rc = 0;
+      if (!write_fast(impl.fallback.get(), impl.fallback_hits, &rc)) return kFastFallback;
+      return rc;
+    }
+    impl.unmatched.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  // 命中兜底规则缓存。
+  if (static_cast<int>(level) < impl.fallback_min_level.load(std::memory_order_relaxed)) {
+    return 0;
+  }
+  int rc = 0;
+  if (!write_fast(impl.fallback.get(), impl.fallback_hits, &rc)) return kFastFallback;
+  return rc;
 }
 
 }  // namespace detail

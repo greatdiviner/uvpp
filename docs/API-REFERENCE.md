@@ -1671,10 +1671,14 @@ uvpp::log::Flush();
   直接 API、宏、字段重载走同一套无锁 TLS WAL 快路径。`Field` 不堆分配（仅在下一次同步 `Sink::Write` 期间被引用）。
   非 `message_only` 的 `FileSink` 默认文本/JSON 模板也在 `Logger` 内直接格式化进 WAL；默认文本模板还可通过
   `Formatter::FormatDefaultFast` 跳过完整 `Record` 构造，目标容量不足或存在活动 trace 时安全回落通用路径；
-  `RouterSink` 按只读快照匹配后直接分发到快速 `FileSink`/`ConsoleSink`。
+  `RouterSink` 按只读快照匹配后直接分发到快速 `FileSink`/`ConsoleSink`，并按
+  `(impl, 快照, 进程名, tag 长度, tag 哈希)` 缓存上次命中的规则下标，命中后仍做一次模块/进程校验兜底；
+  分发到文件路由时直接复用同一套无锁写入函数（`detail::FastFileFormatAt`），不再经过 `SpinMutex` 与 WAL 头发布。
   `TextFormatter` 对无宽度/精度/颜色修饰的字段直写输出缓冲，`std::tm` 与默认时间戳前缀按秒缓存；`JsonFormatter`
-  对连续普通 ASCII 片段批量写入。`UVPP_LOGF_*` 常见 `%s/%d/%u/%x/%o/%c/%%` 走无 locale 的 `to_chars` 快路径，
-  其余格式自动回退 `vsnprintf`；流式 `LogMessage` 的浮点/指针使用 `to_chars`。
+  把 `level`+`severity_number` 合成静态常量块，`pid`/`process`/`tid`、`tag`/`logger` 与空 `attributes` 按线程缓存的
+  恒定文本一次写入，时间戳直写主缓冲，并对连续普通 ASCII 片段先做 8 字节字级预筛（只会在命中窗口退化为逐字节，
+  不会漏转义）。`Writer::AppendInt/AppendUInt` 用两位十进制查表倒填；`UVPP_LOGF_*` 常见
+  `%s/%d/%u/%x/%o/%c/%%` 走无 locale 的整数快路径，其余格式自动回退 `vsnprintf`；流式 `LogMessage` 的浮点/指针使用 `to_chars`。
 
 - **字段**：`{timestamp}`（`rfc3339/ms/us/ns`、`unix*`、strftime 风格与 `%3f/%6f/%9f/%z`）、
   `{level}`/`{level_short}`/`{severity_number}`、`{tag}`/`{logger}`、`{caller}`/`{file}`/`{line}`/`{function}`、

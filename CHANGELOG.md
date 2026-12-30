@@ -1,3 +1,35 @@
+## 6.1.0 — 2026-12-31
+
+### 日志性能：统一无锁落盘入口、路由匹配缓存、JSON 常量块与 SWAR 转义预筛
+
+- **统一无锁落盘入口 `detail::FastFileFormatAt`**：把 FileSink 的每线程 `FastFileHotCache` 热路径从
+  `Logger::LogWithFieldsAt` 抽成可复用函数，`Logger` 与 `RouterSink` 分发共用同一实现（TLS 槽初始化、
+  message-only 直写、默认模板直达格式化、`publish()` 更新 `pos/written/stat` 只保留一份）。
+  `Logger::LogWithFieldsAt` 的快路径分派由此从约 120 行重复内联收敛到约 30 行。
+- **路由规则匹配缓存**：`RouterSink` 按 `(impl, 快照指针, 进程名, tag 长度, tag 哈希)` 缓存上次命中的规则下标，
+  命中后仍做一次 `ModuleMatches`/进程名校验兜底，避免 tag 缓冲被复用时误路由；分发到文件路由时直接调用
+  `FastFileFormatAt`，不再回到 `SpinMutex` + WAL 头发布的通用路径。无命中/兜底分别以 `-1`/`-2` 占位缓存。
+- **默认模板带结构化字段也走快路径**：默认模板不含 `{kv}/{fields}`，字段本就不参与输出，因此
+  `format_default_fast` 分支不再要求 `fields.empty()`；带字段调用与纯文本调用落到同一条直达渲染路径。
+- **JSON 常量块与恒定尾部缓存**：`level`+`severity_number` 合成 6 条静态常量块；`pid`/`process`/`tid` 按
+  `(pid, tid, 进程名, include_empty)` 缓存成一段 TLS 文本；`tag`+`logger` 同样按值指针缓存；无附加字段时
+  `"attributes":{}` 直接走常量；`{"timestamp":"` 与时间戳改为直写主缓冲，省掉中间缓冲拷贝。
+- **JSON 转义 8 字节 SWAR 预筛**：连续 ASCII 段先用 64 位字一次判定是否含控制字符/引号/反斜杠/非 ASCII 字节，
+  整块安全即整块跳过（`Writer::Append` 一次），命中窗口才逐字节结算。判定只可能误报（退化为标量处理），
+  不会漏转义，UTF-8 校验与非法字节替换为 U+FFFD 的语义保持不变。
+- **整数格式化改两位查表**：`Writer::AppendUInt/AppendInt` 用 `kDigits2` 两位查表从尾部倒填替换 `std::to_chars`，
+  并按位截断返回实际长度（`FormatUInt` 返回 0 表示缓冲不足），负值走一次取绝对值避免 `LLONG_MIN` 溢出。
+- **基准（200k×32B，2 vCPU VM，`LD_PRELOAD=fastclock.so`，`/dev/shm`，单线程）**：
+  - 默认模板格式化微基准：~5.96–6.15ms（5.109.0 ~6.2–7.0ms）；
+  - 默认模板 FileSink 完整写入：~17.6–18.2ms（5.109.0 ~20.8–21.3ms）；
+  - JSON 完整写入：~63.7–66.4ms（5.109.0 ~93.6ms，5.107.0 ~143ms）；
+  - 带结构化字段：~27.0–32.7ms（5.109.0 ~41.0ms）；
+  - `{message}` message-only：~5.1–6.4ms（5.109.0 ~7.3–8.0ms）；
+  - 路由默认模板：~28.2–30.4ms（5.109.0 ~32.4ms，`routed=200000/fb=0/failed=0`）；
+  - `UVPP_LOGF_*` 整数格式化（易用性基准）：~16.5–18.2ms（5.109.0 ~19.7ms）。
+- **测试**：`uvpp_tests log_template` 15/15、`log_route` 23/23、`log` 79/79、`coro` 44/44、`version` 12/12 全部通过
+  （JSON 输出与通用格式化路径仍逐字节一致）。
+
 ## 6.0.0 — 2026-12-31
 
 ### 破坏性：公共头结构、依赖方向与命名规范化
