@@ -9,10 +9,62 @@
 ## 先看结论
 
 - **它是什么**：不是「又一个 libuv 的 RAII 封装」，而是协程优先的网络栈——六种传输共用一套 `Stream` / `Client` / `Server` / `Session` 形状，一套错误模型（`int` 错误码 + `Result<T>`，零异常，CI 强制），协议层（HTTP/1.1、WebSocket、KCP、TLS、RPC）叠在同一个 loop 上。
-- **十二个模块，一个依赖**：`core`（协程、缓冲、编解码、`LoopPool`）、`transport`（TCP/UDP/管道/KCP/TLS/DTLS）、`web`（HTTP/WS 客户端与服务端）、`p2p`（ICE/STUN/TURN、NAT、IPv6）、`rpc`、`signaling`、`pcdn`、`store`、`resilience`（限流、熔断、FEC、质量）、`observability`（指标、追踪、日志）、`integrations`（S3/Consul/ES/Prometheus）、`platform`。libuv 是唯一的第三方运行时依赖。
+- **十五个模块，一个依赖**：`core`（协程、缓冲、编解码、`LoopPool`）、`platform`（OS、异步文件、DNS、进程、网卡）、`transport`（TCP/UDP/管道/KCP/TLS/DTLS）、`web`（HTTP/1.1 + WebSocket）、`p2p`（ICE/STUN/TURN、NAT、IPv6）、`rpc`、`signaling`、`pcdn`、`config`、`registry`、`proto`、`store`、`resilience`（限流、熔断、FEC、质量）、`observability`（指标、追踪、日志）、`integrations`（S3/Consul/ES/Prometheus）。libuv 是唯一的第三方运行时依赖。
 - **赢在哪里**：每个场景都对着该场景最强的竞品测，八个工作负载里六个领先（**121%–243% QPS**）、两个持平（105% 与 109%）；**每一个**场景的单请求 CPU 都低于竞品或与之相当：**0.39x–1.10x**。
 - **差得最多的几格**：WebSocket/WSS 开 `permessage-deflate` 是 uWebSockets 的 **2.3–2.4 倍**，CPU 只要它的 **0.39–0.43x**；普通 HTTP/1.1 长连接是 nginx 的 **158%**，CPU 只要 **0.60x**。
 - **为什么**：优势来自系统调用，不是微技巧。uvpp 合并写（一次 `write` 覆盖多条响应）、直接从 libuv 的缓冲里解析，所以 `sys` 是 **3.3–4.3 µs/请求，而 nginx 是 6.4–7.7 µs**；压缩上它遵守客户端真正要求的 `no_context_takeover`，uWebSockets 不遵守。
+
+## 主要模块
+
+每个模块都有自己的伞头文件（`<uvpp/core.h>`、`<uvpp/web.h>` 等）；按需包含单个模块，或包含 `<uvpp/uvpp.h>` 使用整套能力。可选模块由构建开关控制，不会给核心引入新的运行时依赖。
+
+| 伞头 | 模块 | 提供什么 |
+| --- | --- | --- |
+| `core` | 协程运行时与基础原语 | `Task`/`Channel`/`Select`/`WaitGroup`/`UVPP_GO`、`Loop`/`LoopThread`/`LoopPool`、缓冲、编解码、TLV、`Stream` 基类、拨号/解析器、DNS 缓存、元数据存储 |
+| `platform` | 操作系统与文件系统适配 | 异步 `Fs`/`File`、`Process` 子进程、DNS 解析、网络接口、主机信息、CSPRNG（`Random`）、socket 选项、URL 工具 |
+| `transport` | 传输层与连接引擎 | TCP、UDP、Unix/Windows 管道、KCP（64 位 conv、迁移、鉴权）、TLS、DTLS 的统一流/报文门面；重试/竞速拨号、传输管理与路由、QoS、路径 MTU、指标、`SO_REUSEPORT` 扩展 |
+| `web` | HTTP/1.1 与 WebSocket | HTTP 客户端/服务端、`http::Service` 路由、静态内容/Range/ETag、压缩与过滤器、连接池；支持 `permessage-deflate` 的 WebSocket 客户端/服务端；不含 HTTP/2、HTTP/3 |
+| `p2p` | NAT 穿透与 P2P 数据面 | ICE（RFC 8445）、STUN 客户端/应答器（RFC 5780）、TURN 客户端、NAT-PMP/PCP/UPnP、IPv6 SSDP/IGDv2 针孔；P2P 复用/传输/协商；共享 UDP socket + 2 字节协议前缀，可选 picoquic/ngtcp2 后端 |
+| `signaling` | 信令与接入控制面 | 基于 seq/ack 续传与离线队列的信令通道/会话；路由、发现、集群、策略、查询、WSS 网关；接入/会话服务、接入点列表调度与目录同步 |
+| `pcdn` | PCDN 数据面 | 块/分片/资源目录与 `file_id`、缓存源、调度器、节点服务端、部署任务/分发器、传输/下载、热度聚合 |
+| `config` | 配置中心 | 带命名空间/版本的 `config::` 条目；内存与 PostgreSQL 权威存储，可选 Redis 缓存投影 |
+| `registry` | 服务注册与租约 | 内存/Redis 注册表、节点信息与提供器、`LeaseManager` 心跳/注册/注销、发现事件与 `EndpointList` 输入 |
+| `proto` | 共享控制面协议 | 单一 `proto/uvpp/v1` schema 树及信封/注册表编解码，PCDN 与信令后端共用（`UVPP_PROTOBUF=ON` 构建） |
+| `store` | 数据库客户端插件 | 可选 Redis RESP2 客户端与 PostgreSQL libpq 连接池/事务/超时；核心 `MetadataStore`（`Memory`/SQLite/SQLCipher）位于 `core/store.h` |
+| `resilience` | 韧性与质量治理 | 令牌桶限流、熔断器、FEC、带宽估计、链路质量/探测、流量 tap/throttle |
+| `observability` | 指标、追踪与日志 | 兼容 Prometheus 的指标注册表/输出、trace/span 上下文传播、结构化崩溃安全日志（详见下文） |
+| `integrations` | 外部服务客户端 | 可选 S3（SigV4）、Consul、Elasticsearch、Prometheus remote-write；JSON 扫描、Snappy 与 protobuf 线协议助手 |
+| `rpc` | 轻量 RPC | 运行于任意 uvpp `Stream` 的请求/响应 + 通知 RPC，共用同一个 loop 与错误模型 |
+
+### 日志（`observability/log.h`）
+
+`uvpp::log` 是内置在同一库中的结构化、崩溃安全日志模块，不引入额外运行时依赖：
+
+- **结构化记录与上下文**：`Record` 携带级别、时间戳、线程/进程身份、源码位置、trace/span/request/node 字段与结构化 KV；`Field(...)`、`ContextScope` 与 `ScopedField` 让结构化日志一行写完，每条记录可渲染为文本或 NDJSON/OTel JSON。
+- **两种 Sink，一套契约**：`ConsoleSink` 输出到平台原生日志（Android logcat / iOS os_log）或带 TTY 颜色的标准流；`FileSink` 是唯一的文件 Sink，负责平铺的 `<module>.<process>.<yyyymmdd>.<seq>.log`、崩溃安全的 mmap WAL 恢复、按 module×process 配额轮转与异步 zip/gzip 归档且不丢行；`MemorySink` 与自定义 `Sink` 可直接替换。
+- **易用调用方式**：`UVPP_LOG_*` 支持结构化字段，`UVPP_LOGF_*` 做编译期 printf 格式检查且参数懒求值，`UVPP_LOG_STREAM_*` 提供 `<<` 写法，`UVPP_LOG_ONCE_*` 与 `UVPP_LOG_EVERY_N_*` 给高频循环降噪，`UVPP_LOG_COMPILE_LEVEL` 在编译期裁掉低级别；`Logger::Enabled()` / `Flush()` 与 `log::Flush()` 负责门控和退出前刷盘。
+- **多进程路由**：使用跨重启稳定的进程名（`main`、`worker` 等）而不是 PID；`RouterSink` / `SetupProcessLogger` 按进程 × 模块前缀把日志分流到同一个平铺目录，支持 `{process}`/`{date}` 路径模板，文件名跨重启保持稳定。
+- **安全与速度兼得的快路径**：无锁线程本地 WAL 游标、message-only 直接格式化、缓存进程身份与后台刷盘/压缩；在 200k×32B 基准中，2 vCPU 虚机上单线程 message-only 文件写入约 3.5–4.7 ms，gzip 轮转约 6–8 ms。
+
+```cpp
+#include <uvpp/observability/log.h>
+#include <uvpp/observability/log_route.h>
+
+uvpp::log::ProcessLoggerOptions opts;
+opts.process_name = "worker";
+opts.directory = "logs";
+uvpp::log::RouteSpec net;
+net.modules = {"net.", "conn."};
+net.file.file_bytes = 1u << 20;
+net.file.quota_bytes = 3u << 20;
+opts.routes.push_back(net);
+auto handle = uvpp::log::SetupProcessLogger(opts).value();
+
+uvpp::log::ContextScope ctx{uvpp::log::LogContext{.request_id = "req-7"}};
+UVPP_LOG_INFO("net.kcp", "conv migrated", uvpp::log::Field("conv", 42));
+UVPP_LOGF_WARN("net.kcp", "retry=%d rtt=%.2fms", attempt, rtt_ms);
+UVPP_LOG_STREAM_INFO("net.kcp") << "fd=" << fd << " state=ready";
+```
 
 ## 实测性能
 

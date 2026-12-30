@@ -9,10 +9,62 @@ One API for TCP, UDP, Unix pipes, KCP, HTTP/1.1, WebSocket, TLS, DTLS 1.2, ICE /
 ## At a glance
 
 - **What it is**: not "another RAII wrapper for libuv", but a coroutine-first network stack — one `Stream` / `Client` / `Server` / `Session` shape across six transports, one error model (`int` codes + `Result<T>`, zero exceptions, enforced in CI), and protocol layers (HTTP/1.1, WebSocket, KCP, TLS, RPC) on top of the same loop.
-- **Twelve modules, one dependency**: `core` (coroutines, buffers, codecs, `LoopPool`), `transport` (TCP/UDP/pipe/KCP/TLS/DTLS), `web` (HTTP/WS client+server), `p2p` (ICE/STUN/TURN, NAT, IPv6), `rpc`, `signaling`, `pcdn`, `store`, `resilience` (rate limit, breaker, FEC, quality), `observability` (metrics, tracing, logs), `integrations` (S3/Consul/ES/Prometheus), `platform`. libuv is the only third-party runtime dependency.
+- **Fifteen modules, one dependency**: `core` (coroutines, buffers, codecs, `LoopPool`), `platform` (OS, async FS, DNS, process, interfaces), `transport` (TCP/UDP/pipe/KCP/TLS/DTLS), `web` (HTTP/1.1 + WebSocket), `p2p` (ICE/STUN/TURN, NAT, IPv6), `rpc`, `signaling`, `pcdn`, `config`, `registry`, `proto`, `store`, `resilience` (rate limit, breaker, FEC, quality), `observability` (metrics, tracing, logger), `integrations` (S3/Consul/ES/Prometheus). libuv is the only third-party runtime dependency.
 - **Where it wins**: against the strongest competitor *in each scenario*, on eight measured workloads it is ahead in six (**121%–243% QPS**) and level in two (105% and 109%). In **every** scenario it spends less CPU per request than the competitor, or the same: **0.39x–1.10x**.
 - **Biggest margins**: WebSocket/WSS with `permessage-deflate` is **2.3–2.4x** uWebSockets at **0.39–0.43x** its CPU; plain HTTP/1.1 keep-alive is **158%** of nginx at **0.60x** its CPU.
 - **Why**: the wins are made of syscalls, not micro-tricks. uvpp coalesces writes (one `write` covers many responses) and reads straight out of libuv's buffer, so `sys` time is **3.3–4.3 µs/request against nginx's 6.4–7.7 µs**; on compression it honours the `no_context_takeover` the client actually asked for, which uWebSockets does not.
+
+## Main modules
+
+Every module has its own umbrella header (`<uvpp/core.h>`, `<uvpp/web.h>`, ...); include only the modules you need, or `<uvpp/uvpp.h>` for the full stack. Optional modules are gated by their build flags and never pull new dependencies into the core.
+
+| Header | Module | What it provides |
+| --- | --- | --- |
+| `core` | Coroutine runtime & primitives | `Task`/`Channel`/`Select`/`WaitGroup`/`UVPP_GO`, `Loop`/`LoopThread`/`LoopPool`, buffers, codecs, TLV, `Stream` base, dialer/resolver, DNS cache, metadata store |
+| `platform` | OS & filesystem adapters | Async `Fs`/`File`, `Process` spawn, DNS resolver, network interfaces, OS facts, CSPRNG (`Random`), socket options, URL helpers |
+| `transport` | Transports & connection engine | Unified stream/datagram facades for TCP, UDP, Unix/Windows pipes, KCP (64-bit conv, migration, auth), TLS, DTLS; retry/racing dialer, transport manager/router, QoS, path MTU, metrics, `SO_REUSEPORT` scaling |
+| `web` | HTTP/1.1 & WebSocket | HTTP client/server, `http::Service` routing, static/Range/ETag content, compression & filters, connection pool; WebSocket client/server with `permessage-deflate`; no HTTP/2 or HTTP/3 |
+| `p2p` | NAT traversal & P2P data path | ICE (RFC 8445), STUN client/responder (RFC 5780), TURN client, NAT-PMP/PCP/UPnP, IPv6 SSDP/IGDv2 pinholes; P2P mux/transport/negotiation; shared UDP socket with 2-byte protocol prefix and optional picoquic/ngtcp2 backends |
+| `signaling` | Signaling & access control plane | Signaling channel/session with seq/ack continuation and offline queue; router, discovery, cluster, policy, query, WSS gateway; access/session service, endpoint-list scheduling and catalog sync |
+| `pcdn` | PCDN data plane | Block/piece/resource catalog and `file_id`, cache source, scheduler, node server, deploy task/dispatcher, transfer/download, heat aggregation |
+| `config` | Configuration center | `config::` entries with namespaces/versions; in-memory and PostgreSQL authority plus optional Redis cache projection |
+| `registry` | Service registry & leases | In-memory/Redis registry, node info and provider, `LeaseManager` heartbeat/registration/deregistration, discovery events and `EndpointList` inputs |
+| `proto` | Shared control-plane schema | Single `proto/uvpp/v1` schema tree and envelope/registry codec shared by PCDN and signaling backends (built with `UVPP_PROTOBUF=ON`) |
+| `store` | Database client plugins | Optional Redis RESP2 client and PostgreSQL libpq pool/transactions/timeouts; core `MetadataStore` (`Memory`/SQLite/SQLCipher) lives in `core/store.h` |
+| `resilience` | Resilience & quality controls | Token-bucket rate limiting, circuit breaker, FEC, bandwidth estimator, link quality/probes, traffic tap/throttle |
+| `observability` | Metrics, tracing & logging | Prometheus-compatible metric registry/sinks, trace/span context propagation, structured crash-safe logger (detailed below) |
+| `integrations` | External service clients | Optional S3 (SigV4), Consul, Elasticsearch, Prometheus remote-write; JSON scanner, Snappy and protobuf wire helpers |
+| `rpc` | Lightweight RPC | Request/response + notification RPC over any uvpp `Stream`, sharing the same loop and error model |
+
+### Logging (`observability/log.h`)
+
+`uvpp::log` is a structured, crash-safe logger built into the same library, with no extra runtime dependency:
+
+- **Structured records and context**: `Record` carries level, timestamp, thread/process identity, source location, trace/span/request/node fields and structured key-values; `Field(...)`, `ContextScope` and `ScopedField` make structured logs one line, and every record can be rendered as text or NDJSON/OTel JSON.
+- **Two sinks, one contract**: `ConsoleSink` writes to platform logs (Android logcat / iOS os_log) or stdio with TTY colors; `FileSink` is the only file sink and owns flat `<module>.<process>.<yyyymmdd>.<seq>.log` files, crash-safe mmap WAL recovery, per module×process quota rotation and asynchronous zip/gzip archiving with zero dropped lines; `MemorySink` and custom `Sink` are drop-in alternatives.
+- **Ergonomic call styles**: `UVPP_LOG_*` accepts structured fields, `UVPP_LOGF_*` does compile-time checked printf formatting with lazy arguments, `UVPP_LOG_STREAM_*` offers `<<` syntax, `UVPP_LOG_ONCE_*` and `UVPP_LOG_EVERY_N_*` throttle noisy loops, and `UVPP_LOG_COMPILE_LEVEL` strips lower levels at compile time; `Logger::Enabled()` / `Flush()` and `log::Flush()` cover guards and shutdown.
+- **Multi-process routing**: use a stable process name (`main`, `worker`, ...) rather than PID; `RouterSink` / `SetupProcessLogger` route by process × module prefix into the same flat directory with `{process}`/`{date}` templates, preserving filename stability across restarts.
+- **Fast path without giving up safety**: lock-free per-thread WAL cursors, message-only direct formatting, cached process identity and background flush/compression; in the 200k×32B benchmark a single-thread message-only file write takes about 3.5–4.7 ms and gzip rotation about 6–8 ms on a 2-vCPU VM.
+
+```cpp
+#include <uvpp/observability/log.h>
+#include <uvpp/observability/log_route.h>
+
+uvpp::log::ProcessLoggerOptions opts;
+opts.process_name = "worker";
+opts.directory = "logs";
+uvpp::log::RouteSpec net;
+net.modules = {"net.", "conn."};
+net.file.file_bytes = 1u << 20;
+net.file.quota_bytes = 3u << 20;
+opts.routes.push_back(net);
+auto handle = uvpp::log::SetupProcessLogger(opts).value();
+
+uvpp::log::ContextScope ctx{uvpp::log::LogContext{.request_id = "req-7"}};
+UVPP_LOG_INFO("net.kcp", "conv migrated", uvpp::log::Field("conv", 42));
+UVPP_LOGF_WARN("net.kcp", "retry=%d rtt=%.2fms", attempt, rtt_ms);
+UVPP_LOG_STREAM_INFO("net.kcp") << "fd=" << fd << " state=ready";
+```
 
 ## Measured performance
 
