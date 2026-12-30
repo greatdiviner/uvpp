@@ -1,6 +1,6 @@
 # PLAN-CONV64：KCP 会话标识扩展到 64 位并移除 tag 字段
 
-> 实施状态（v4.17.0，最终形态）：按用户决定「KCP 只保留 64 位 conv 实现和接口」，v1 / 32 位 conv 路径已从代码库彻底删除，不再采用 §1.4 的 v1/v2 双 socket 灰度共存。vendored `third_party/kcp/ikcp.{h,c}` 唯一实现 29B 统一头 + `IUINT64 conv`；`KcpConn`/`KcpOptions`、`KcpStream`/`KcpListener`、`KcpMigrationState` 外层头与 AEAD AAD、`p2p::Socket` 会话表、`P2pKcpHub`/`UFEC`（28B 头）、`P2pCommit::conv`/`TransportRouterOptions::kcp_conv` 全部为 `uint64_t`。删除旧 32 位协商模块 `kcp_conv.{h,cc}` 与 `KcpConvNegotiator`/`KcpSessionRegistry`/`DialNegotiated`/`AttachConvNegotiator`/`AttachConvRegistry`，协商统一走 `KcpV2Negotiator`/`KcpV2ConvSpace`。`KcpAuthProvider` 抽到 `include/uvpp/kcp_auth.h` 供 v2 与 P2P 共用。保留的 §1.4 仅作历史设计记录，以本状态为准；实现细节见 `docs/DESIGN_KCP_V2.md`。
+> 实施状态（v4.17.0，最终形态）：按用户决定「KCP 只保留 64 位 conv 实现和接口」，v1 / 32 位 conv 路径已从代码库彻底删除，不再采用 §1.4 的 v1/v2 双 socket 灰度共存。vendored `third_party/kcp/ikcp.{h,c}` 唯一实现 29B 统一头 + `IUINT64 conv`；`KcpConn`/`KcpOptions`、`KcpStream`/`KcpListener`、`KcpMigrationState` 外层头与 AEAD AAD、`p2p::Socket` 会话表、`KcpHub`/`UFEC`（28B 头）、`Commit::conv`/`TransportRouterOptions::kcp_conv` 全部为 `uint64_t`。删除旧 32 位协商模块 `kcp_conv.{h,cc}` 与 `KcpConvNegotiator`/`KcpSessionRegistry`/`DialNegotiated`/`AttachConvNegotiator`/`AttachConvRegistry`，协商统一走 `KcpNegotiator`/`KcpConvSpace`。`KcpAuthProvider` 抽到 `include/uvpp/kcp_auth.h` 供 v2 与 P2P 共用。保留的 §1.4 仅作历史设计记录，以本状态为准；实现细节见 `docs/DESIGN_KCP_V2.md`。
 
 
 实现规范。目标读者：实现 Agent / 编码人员。版本：v1.0 适用：uvpp 传输层 KCP 通道（v2 帧）本文所有"必须/禁止"均为硬约束，不可按实现习惯调整。

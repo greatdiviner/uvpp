@@ -33,7 +33,7 @@ using uvpp::Tcp;
 using uvpp::TcpListener;
 using uvpp::TcpStream;
 
-LengthPrefixedOptions Options() {
+LengthPrefixedOptions WireOptions() {
   LengthPrefixedOptions options;
   options.prefix = uvpp::FramePrefix::kVarint;  // 2 bytes of framing for a 200 byte frame
   options.max_message = 1 * 1024 * 1024;
@@ -59,8 +59,8 @@ Task<Result<void>> UpperCaseEcho(std::shared_ptr<Codec> codec, const char* tag) 
 /// Runs the protocol over an in-memory wire and checks the answer.
 Task<Result<void>> MemoryRun() {
   auto wire = MockStream::CreatePair(Loop::Current());
-  auto server = LengthPrefixedCodec::Create(wire.server, Options());
-  auto client = LengthPrefixedCodec::Create(wire.client, Options());
+  auto server = LengthPrefixedCodec::Create(wire.server, WireOptions());
+  auto client = LengthPrefixedCodec::Create(wire.client, WireOptions());
   if (server == nullptr || client == nullptr) co_return uvpp::Error(UV_EINVAL);
 
   // Server side runs as its own coroutine, exactly like it would on a socket.
@@ -101,7 +101,7 @@ Task<void> Demo(std::atomic<int>* finished) {
   uvpp::SessionSet sessions;
   UVPP_GO(Loop::Current(), uvpp::Serve(listener, sessions,
                                       [](std::shared_ptr<Stream> stream) -> Task<void> {
-                                        auto codec = LengthPrefixedCodec::Create(stream, Options());
+                                        auto codec = LengthPrefixedCodec::Create(stream, WireOptions());
                                         if (codec == nullptr) co_return;
                                         (void)co_await UpperCaseEcho(codec, "tcp");
                                       }));
@@ -118,7 +118,7 @@ Task<void> Demo(std::atomic<int>* finished) {
       if (!connected) {
         std::fprintf(stderr, "connect: %s\n", uvpp::StrError(connected.error()).c_str());
       } else {
-        auto codec = LengthPrefixedCodec::Create(raw, Options());
+        auto codec = LengthPrefixedCodec::Create(raw, WireOptions());
         if (codec != nullptr) {
           const std::string messages[] = {"first frame", "second frame, a bit longer"};
           for (const std::string& message : messages) {

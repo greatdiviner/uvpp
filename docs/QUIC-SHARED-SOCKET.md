@@ -46,11 +46,11 @@
 ## 三、推荐路线
 
 1. **换"吃数据报吐数据报"的 QUIC 栈**：ngtcp2 / picoquic / quiche 都不持有 socket，天然适配
-   `P2pQuicBackend::FeedDatagram` 与 `Attach().send`。picoquic 自带 TLS 且是 C，集成最省事；
+   `QuicBackend::FeedDatagram` 与 `Attach().send`。picoquic 自带 TLS 且是 C，集成最省事；
    ngtcp2 成熟、CC 与加密后端可插拔，生产用得多。
 2. **msquic 留在专用端口那条线**：它是那条线里成熟度与性能最好的选择，`UVPP_P2P_QUIC_DEDICATED_SOCKET`
    默认 OFF 的语义就是"不在默认路径静默拆双端口"。
-3. **已经就位的缝**：`P2pQuicBackendContext::max_datagram_bytes = 1200`（**内层**数据报上限，
+3. **已经就位的缝**：`QuicBackendContext::max_datagram_bytes = 1200`（**内层**数据报上限，
    RFC 9000 §14.1 的 Initial 下限；外层 UDP 载荷是 `kP2pQuicMaxOuterDatagramBytes = 1202`）。
    任何后端只要遵守它，并且把 `Attach().send` 的输入当成"裸 QUIC 数据报"、把 `FeedDatagram`
    的输入当成"已剥壳的裸数据报"，就能直接挂到共享 socket 上，不需要知道前缀的存在。
@@ -60,17 +60,17 @@
 不行。NAT 映射的键是本地 `(ip, port)`；msquic 用自己的 socket 就一定是另一个本地端口，也就一定是
 另一条映射。所谓"共用 NAT 映射"等价于"共用一个本地端口"，也就是本文讨论的这件事本身。
 
-## 五、落地：`P2pPicoquicBackend`（5.62.0）
+## 五、落地：`PicoquicBackend`（5.62.0）
 
 推荐路线的第一条已经实现。`include/uvpp/p2p/picoquic_backend.h` 里的
-`P2pPicoquicBackend` 是 `P2pQuicBackend` 的一个实现，**自己不持有 socket**：
+`PicoquicBackend` 是 `QuicBackend` 的一个实现，**自己不持有 socket**：
 
 ```cpp
-auto be = P2pPicoquicBackend::Create(loop, P2pPicoquicOptions{
+auto be = PicoquicBackend::Create(loop, PicoquicOptions{
     .cert_file = "cert.pem", .key_file = "key.pem",      // 服务端；客户端留空
     .alpn = "uvpp", .local = Endpoint::AnyIpv4(0),
 });
-auto qt = P2pQuicDataTransport::Create(loop, udp_main, opts, *be);
+auto qt = QuicDataTransport::Create(loop, udp_main, opts, *be);
 ```
 
 - **入向**：`UdpMainSocket` 剥掉 2 字节前缀后调 `FeedDatagram(from, payload)`，后端把
@@ -95,15 +95,15 @@ auto qt = P2pQuicDataTransport::Create(loop, udp_main, opts, *be);
 `third_party/picotls`，`git submodule update --init --recursive` 后 CMake 树内自动构建）；
 没有初始化 submodule 时回退到旧的外部前缀方式 `-DUVPP_PICOQUIC_ROOT=<prefix>`（或逐个指定 include/lib）。
 
-## 六、第二个后端：`P2pNgtcp2Backend`（5.64.0）
+## 六、第二个后端：`Ngtcp2Backend`（5.64.0）
 
 picoquic 之后接的是 ngtcp2。选它的理由不是"更快"，而是**形状同样对**：
 `ngtcp2_conn_read_pkt()` 吃一段收到的字节、`ngtcp2_conn_write_pkt()` / `writev_stream()`
-产出要发的字节，全程不碰 socket，于是和 picoquic 后端共享同一套 `P2pQuicBackend`
+产出要发的字节，全程不碰 socket，于是和 picoquic 后端共享同一套 `QuicBackend`
 接口与同一套"入向 `FeedDatagram`、出向 `Attach().send`"的接线：
 
 ```cpp
-auto be = P2pNgtcp2Backend::Create(loop, P2pNgtcp2Options{
+auto be = Ngtcp2Backend::Create(loop, Ngtcp2Options{
     .cert_file = "cert.pem", .key_file = "key.pem",   // 服务端；客户端留空
     .alpn = "uvpp", .cc_algo = "cubic",
 });
@@ -170,8 +170,8 @@ xquic 的形状和 picoquic、ngtcp2 都不同：它有一个**engine**，连接
 `-Wl,-Bsymbolic`），理由是 uvpp 已经链了 OpenSSL 3.0.2 与 picotls，BoringSSL 的
 `SSL_*`/`CRYPTO_*`/`EVP_*` 与它同名。实际动手时发现两点：
 
-1. libuvpp 是**静态库**。后端类派生自 `P2pQuicBackend`，若放进独立 .so，这个 .so 自己也要
-   链一份 libuvpp——同一进程里两份静态库意味着两个 `P2pQuicBackend` 类型（RTTI/vtable 身份
+1. libuvpp 是**静态库**。后端类派生自 `QuicBackend`，若放进独立 .so，这个 .so 自己也要
+   链一份 libuvpp——同一进程里两份静态库意味着两个 `QuicBackend` 类型（RTTI/vtable 身份
    不同）和两套全局状态，跨边界返回 `shared_ptr` 是未定义行为。
 2. 改为"只从宿主可执行文件解析符号"（`-rdynamic` + 未定义符号）会要求每个使用方都开
    `ENABLE_EXPORTS`，把库的使用姿势绑死在插件模型上。

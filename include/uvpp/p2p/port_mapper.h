@@ -35,7 +35,6 @@ struct PortMappingFilter {
   std::uint16_t remote_port = 0;
 };
 
-using port_mapping_filter [[deprecated("use PortMappingFilter")]] = PortMappingFilter;
 
 /// 构造"原子替换过滤"的 `pcp_filters`：前面加一条清空项（`prefix_length == 0`），
 /// 后面跟 `filters` 原样。RFC 6887 §13.3 的 FILTER 语义是按序叠加成并集，所以只发新
@@ -77,7 +76,6 @@ struct PortMappingRequest {
   std::vector<PortMappingFilter> pcp_filters;
 };
 
-using port_mapping_request [[deprecated("use PortMappingRequest")]] = PortMappingRequest;
 
 enum class MappingState : std::uint8_t {
   kIdle = 0,
@@ -89,7 +87,6 @@ enum class MappingState : std::uint8_t {
   kClosed,
 };
 
-using mapping_state [[deprecated("use MappingState")]] = MappingState;
 
 struct MappingLease {
   MappingProtocol protocol = MappingProtocol::kUnknown;
@@ -110,7 +107,6 @@ struct MappingLease {
   std::uint16_t pinhole_unique_id = 0;
 };
 
-using mapping_lease [[deprecated("use MappingLease")]] = MappingLease;
 
 /// 租约丢失事件：续期失败、租约到期或网络变化导致当前映射失效。
 struct MappingLostEvent {
@@ -120,7 +116,6 @@ struct MappingLostEvent {
   MappingLease lease;            ///< 丢失前的租约快照
 };
 
-using mapping_lost_event [[deprecated("use MappingLostEvent")]] = MappingLostEvent;
 
 /// 结构化诊断事件类型；事件仅通过 `on_mapping_event` 回调交付，p2p 层不依赖 log 模块。
 enum class MappingEventKind : std::uint8_t {
@@ -140,7 +135,6 @@ enum class MappingEventKind : std::uint8_t {
   kCircuitOpen,
 };
 
-using mapping_event_kind [[deprecated("use MappingEventKind")]] = MappingEventKind;
 
 /// 稳定事件名（对应日志事件 `nat.gateway.*` / `nat.mapping.*`）。
 UVPP_API const char* MappingEventName(MappingEventKind kind) noexcept;
@@ -161,7 +155,6 @@ struct MappingEvent {
   std::uint64_t network_generation = 0;                  ///< 网络变化代数（InvalidateOnNetworkChange 递增）
 };
 
-using mapping_event [[deprecated("use MappingEvent")]] = MappingEvent;
 
 struct PortMapperStats {
   std::uint64_t discoveries = 0;
@@ -181,7 +174,6 @@ struct PortMapperStats {
   std::int32_t last_error = 0;
 };
 
-using port_mapper_stats [[deprecated("use PortMapperStats")]] = PortMapperStats;
 
 struct PortMapperOptions {
   bool enable_pcp = true;
@@ -242,7 +234,6 @@ struct PortMapperOptions {
   std::uint64_t circuit_other_ns = 60ULL * 1000000000ULL;
 };
 
-using port_mapper_options [[deprecated("use PortMapperOptions")]] = PortMapperOptions;
 
 /// 主 socket 线协议回调（NAT-PMP/PCP 必须从数据 socket 发出；UPnP 由
 /// PortMapper 自己通过 HTTP SOAP 控制面完成）。
@@ -257,7 +248,6 @@ struct PortMapperBackend {
   std::function<Task<Result<Endpoint>>(MappingProtocol, CancelToken)> external_address;
 };
 
-using port_mapper_backend [[deprecated("use PortMapperBackend")]] = PortMapperBackend;
 
 /// 统一端口映射状态机：Discovering → Mapping → Active → Renewing → Active；
 /// 失败协议进入熔断表并按 PCP > NAT-PMP > UPnP 顺序回退；网络变化清空缓存/熔断。

@@ -20,7 +20,7 @@
   - 一行 `log::Setup(log::Preset::kConsoleDetail)` 用内置模板开箱即用；
   - 一行 `log::SetPattern("...")` 换任意模板；
   - 一行 `log::AddFile("app.log", {.level=kDebug, .rotate_bytes=...})` 加目的地；
-  - 只有复杂场景才需要写完整 `LoggerConfig` / 自定义 `Formatter` / `Sink`。
+  - 只有复杂场景才需要写完整 `LoggerOptions` / 自定义 `Formatter` / `Sink`。
 - **上下文自动注入**：`trace::Current()`/`SpanScope`/`LogContext` 自动填入 `trace_id`/`span_id`/`request_id` 等，调用点不改；协程跨线程调度后仍保持正确上下文。
 - **兼容现有 API**：`Logger::Log/Info/Warn...`、`SetSink`、`MemorySink`、`MarsXlog`、`MmapSink` 行为不变；默认预设不配置时仍可正常输出。
 
@@ -296,7 +296,7 @@ AddCallback([](const StoredRecord& r) { /* 桥接到公司 SDK */ });
 ### 6.2 完整配置（多 logger / 精细路由）
 
 ```cpp
-struct LoggerConfig {
+struct LoggerOptions {
   Level min_level = Level::kInfo;
   std::string format = "{timestamp:%Y-%m-%d %H:%M:%S.%3f} [{level}] [{tag}] {message}";
   TimeZone timezone = TimeZone::kLocal;
@@ -309,8 +309,8 @@ struct LoggerConfig {
   std::shared_ptr<const ContextInfo> static_fields;  // service/env/node 等
 };
 
-Result<void> Logger::Configure(const LoggerConfig& config);  // 启动期校验，非法模板返回 UV_EINVAL
-LoggerConfig Logger::config() const;
+Result<void> Logger::Configure(const LoggerOptions& config);  // 启动期校验，非法模板返回 UV_EINVAL
+LoggerOptions Logger::config() const;
 ```
 
 - 配置以不可变快照原子替换（`shared_ptr<const Snapshot>`），支持运行期热更新模板/级别/目的地；热路径只读一次快照。

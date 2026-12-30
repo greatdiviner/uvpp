@@ -51,14 +51,11 @@ struct UVPP_API PicoquicOptions {
   /// Empty means "same family as the peer, port 0".
   Endpoint local{};
 };
-using P2pPicoquicOptions [[deprecated("use PicoquicOptions")]] = PicoquicOptions;
 
 
 class PicoquicBackend;
-using P2pPicoquicBackend [[deprecated("use PicoquicBackend")]] = PicoquicBackend;
 
 class PicoquicStream;
-using P2pPicoquicStream [[deprecated("use PicoquicStream")]] = PicoquicStream;
 
 
 /// A QUIC stream (one stream id) exposed as a uvpp `Stream`, so HTTP/3, framing

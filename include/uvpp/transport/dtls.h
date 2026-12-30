@@ -93,8 +93,6 @@ class UVPP_API DtlsContext final {
   const DtlsOptions& options() const noexcept;
   bool HasCertificate() const noexcept;
   bool HasPsk() const noexcept;
-  [[deprecated("use HasCertificate")]] bool has_certificate() const noexcept { return HasCertificate(); }
-  [[deprecated("use HasPsk")]] bool has_psk() const noexcept { return HasPsk(); }
 
   /// Server: certificate chain + private key, both PEM.
   int UseCertificatePem(std::string_view certificate_pem, std::string_view private_key_pem);

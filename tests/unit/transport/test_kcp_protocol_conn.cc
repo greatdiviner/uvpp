@@ -22,12 +22,12 @@ using uvpp::Endpoint;
 using uvpp::KcpAuthProvider;
 using uvpp::KcpOptions;
 using uvpp::KcpConn;
-using uvpp::KcpV2ControlMessage;
-using uvpp::KcpV2Demux;
-using uvpp::KcpV2FrameOptions;
-using uvpp::KcpV2Header;
-using uvpp::KcpV2Keys;
-using uvpp::KcpV2SessionOptions;
+using uvpp::KcpControlMessage;
+using uvpp::KcpDemux;
+using uvpp::KcpFrameOptions;
+using uvpp::KcpWireHeader;
+using uvpp::KcpFrameKeys;
+using uvpp::KcpSessionOptions;
 
 constexpr std::uint64_t kMsNanos = 1000000ull;
 
@@ -108,47 +108,47 @@ class FakeAead16 final : public KcpAuthProvider {
   }
 };
 
-KcpV2Keys Keys() {
-  KcpV2Keys keys;
+KcpFrameKeys Keys() {
+  KcpFrameKeys keys;
   for (int i = 0; i < 4; ++i) {
     keys.key[i] = "v2-phase-" + std::to_string(i);
   }
   return keys;
 }
 
-KcpV2FrameOptions FrameConfig() {
-  KcpV2FrameOptions cfg;
+KcpFrameOptions FrameConfig() {
+  KcpFrameOptions cfg;
   cfg.ciphertext = true;
   cfg.keys = Keys();
   cfg.provider = std::make_shared<FakeAead16>();
   return cfg;
 }
 
-std::string BuildPlainFrame(const KcpV2Header& header, std::span<const std::uint8_t> payload) {
-  std::string frame(uvpp::kKcpV2HeaderSize + payload.size(), '\0');
+std::string BuildPlainFrame(const KcpWireHeader& header, std::span<const std::uint8_t> payload) {
+  std::string frame(uvpp::kKcpWireHeaderSize + payload.size(), '\0');
   auto* out = reinterpret_cast<std::uint8_t*>(frame.data());
-  KcpV2Header wire = header;
+  KcpWireHeader wire = header;
   wire.len = static_cast<std::uint32_t>(payload.size());
-  uvpp::EncodeKcpV2Header(wire, out);
-  if (!payload.empty()) std::memcpy(out + uvpp::kKcpV2HeaderSize, payload.data(), payload.size());
+  uvpp::EncodeKcpWireHeader(wire, out);
+  if (!payload.empty()) std::memcpy(out + uvpp::kKcpWireHeaderSize, payload.data(), payload.size());
   return frame;
 }
 
 uvpp::Result<std::string> SealPlainFrame(std::span<const std::uint8_t> plain_frame,
                                          const Endpoint& src, const Endpoint& dst,
-                                         const KcpV2FrameOptions& cfg, std::uint8_t phase = 0) {
-  KcpV2Header h;
-  if (!uvpp::DecodeKcpV2Header(plain_frame, &h)) return uvpp::Error(UV_EPROTO);
-  if (plain_frame.size() < uvpp::kKcpV2HeaderSize + h.len) return uvpp::Error(UV_EPROTO);
-  auto payload = plain_frame.subspan(uvpp::kKcpV2HeaderSize, h.len);
-  return uvpp::EncodeKcpV2Frame(h, payload, src, dst, cfg, phase);
+                                         const KcpFrameOptions& cfg, std::uint8_t phase = 0) {
+  KcpWireHeader h;
+  if (!uvpp::DecodeKcpWireHeader(plain_frame, &h)) return uvpp::Error(UV_EPROTO);
+  if (plain_frame.size() < uvpp::kKcpWireHeaderSize + h.len) return uvpp::Error(UV_EPROTO);
+  auto payload = plain_frame.subspan(uvpp::kKcpWireHeaderSize, h.len);
+  return uvpp::EncodeKcpFrame(h, payload, src, dst, cfg, phase);
 }
 
-bool SingleFrame(const std::string& frame, KcpV2Header* header, std::string* payload) {
-  if (frame.size() < uvpp::kKcpV2HeaderSize) return false;
-  if (!uvpp::DecodeKcpV2Header(Bytes(frame), header)) return false;
-  if (frame.size() != uvpp::kKcpV2HeaderSize + header->len) return false;
-  *payload = frame.substr(uvpp::kKcpV2HeaderSize);
+bool SingleFrame(const std::string& frame, KcpWireHeader* header, std::string* payload) {
+  if (frame.size() < uvpp::kKcpWireHeaderSize) return false;
+  if (!uvpp::DecodeKcpWireHeader(Bytes(frame), header)) return false;
+  if (frame.size() != uvpp::kKcpWireHeaderSize + header->len) return false;
+  *payload = frame.substr(uvpp::kKcpWireHeaderSize);
   return true;
 }
 
@@ -171,7 +171,7 @@ struct EndpointQueue {
 
 }  // namespace
 
-UVPP_TEST(kcp_v2_conn, create_conv64_and_29b_frame) {
+UVPP_TEST(kcp_protocol_conn, create_conv64_and_29b_frame) {
   int error = 0;
   KcpOptions zero;
   zero.conv = 0;
@@ -197,8 +197,8 @@ UVPP_TEST(kcp_v2_conn, create_conv64_and_29b_frame) {
 
   CHECK_EQ(out.q.size(), 1u);
   const std::string frame = out.q.front();
-  CHECK_EQ(frame.size(), uvpp::kKcpV2HeaderSize + 5);
-  KcpV2Header h;
+  CHECK_EQ(frame.size(), uvpp::kKcpWireHeaderSize + 5);
+  KcpWireHeader h;
   std::string payload;
   CHECK_TRUE(SingleFrame(frame, &h, &payload));
   CHECK_EQ(h.conv, kConv);
@@ -209,7 +209,7 @@ UVPP_TEST(kcp_v2_conn, create_conv64_and_29b_frame) {
 
   // Wrong 64-bit conv, reserved ctrl bits and truncated payload are rejected by
   // the kernel without mutating state.
-  KcpV2Header bad = h;
+  KcpWireHeader bad = h;
   bad.conv = kConv + 1;
   std::string wrong = BuildPlainFrame(bad, Bytes(payload));
   CHECK_EQ(conn->Input(Bytes(wrong)), UV_EPROTO);
@@ -219,12 +219,12 @@ UVPP_TEST(kcp_v2_conn, create_conv64_and_29b_frame) {
   CHECK_EQ(conn->Input(Bytes(wrong)), UV_EPROTO);
   bad = h;
   bad.len = 10;
-  std::string truncated(uvpp::kKcpV2HeaderSize + 2, '\0');
-  uvpp::EncodeKcpV2Header(bad, reinterpret_cast<std::uint8_t*>(truncated.data()));
+  std::string truncated(uvpp::kKcpWireHeaderSize + 2, '\0');
+  uvpp::EncodeKcpWireHeader(bad, reinterpret_cast<std::uint8_t*>(truncated.data()));
   CHECK_EQ(conn->Input(Bytes(truncated)), UV_EINVAL);
 }
 
-UVPP_TEST(kcp_v2_conn, stream_loopback_preserves_64bit_conv_and_single_frame_datagrams) {
+UVPP_TEST(kcp_protocol_conn, stream_loopback_preserves_64bit_conv_and_single_frame_datagrams) {
   constexpr std::uint64_t kConv = 0xFEDCBA9876543210ull;
   KcpOptions opt = KcpOptions::Preset(uvpp::KcpMode::kFast3);
   opt.conv = kConv;
@@ -238,7 +238,7 @@ UVPP_TEST(kcp_v2_conn, stream_loopback_preserves_64bit_conv_and_single_frame_dat
   std::size_t max_frame = 0;
   a->SetOutput([&](std::span<const std::uint8_t> d) {
     std::string s = ToString(d);
-    KcpV2Header h;
+    KcpWireHeader h;
     std::string payload;
     if (!SingleFrame(s, &h, &payload) || h.conv != kConv) return -42;
     max_frame = std::max(max_frame, s.size());
@@ -247,7 +247,7 @@ UVPP_TEST(kcp_v2_conn, stream_loopback_preserves_64bit_conv_and_single_frame_dat
   });
   b->SetOutput([&](std::span<const std::uint8_t> d) {
     std::string s = ToString(d);
-    KcpV2Header h;
+    KcpWireHeader h;
     std::string payload;
     if (!SingleFrame(s, &h, &payload) || h.conv != kConv) return -42;
     b_frames.push_back(std::move(s));
@@ -291,7 +291,7 @@ UVPP_TEST(kcp_v2_conn, stream_loopback_preserves_64bit_conv_and_single_frame_dat
   CHECK_TRUE(b->Stats().bytes_received > 0u);
 }
 
-UVPP_TEST(kcp_v2_conn, lossy_link_retransmits) {
+UVPP_TEST(kcp_protocol_conn, lossy_link_retransmits) {
   constexpr std::uint64_t kConv = 0x0000000100000002ull;
   KcpOptions opt = KcpOptions::Preset(uvpp::KcpMode::kFast2);
   opt.conv = kConv;
@@ -318,7 +318,7 @@ UVPP_TEST(kcp_v2_conn, lossy_link_retransmits) {
       std::string f = std::move(from.front());
       from.pop_front();
       if (!dropped) {
-        KcpV2Header h;
+        KcpWireHeader h;
         std::string p;
         if (SingleFrame(f, &h, &p) && h.cmd == 81) {
           dropped = true;
@@ -348,7 +348,7 @@ UVPP_TEST(kcp_v2_conn, lossy_link_retransmits) {
   CHECK_TRUE(a->Stats().retransmits > 0u);
 }
 
-UVPP_TEST(kcp_v2_conn, aead_demux_integration_and_tamper_does_not_reach_kernel) {
+UVPP_TEST(kcp_protocol_conn, aead_demux_integration_and_tamper_does_not_reach_kernel) {
   constexpr std::uint64_t kConv = 0xA1B2C3D4E5F60718ull;
   const Endpoint a_ep = Ep("10.0.0.1", 1111);
   const Endpoint b_ep = Ep("10.0.0.2", 2222);
@@ -359,16 +359,16 @@ UVPP_TEST(kcp_v2_conn, aead_demux_integration_and_tamper_does_not_reach_kernel) 
   CHECK_TRUE(a != nullptr);
   CHECK_TRUE(b != nullptr);
 
-  KcpV2FrameOptions cfg = FrameConfig();
-  KcpV2Demux demux_b;
-  KcpV2SessionOptions sb;
+  KcpFrameOptions cfg = FrameConfig();
+  KcpDemux demux_b;
+  KcpSessionOptions sb;
   sb.conv = kConv;
   sb.ciphertext = true;
   sb.frame = cfg;
   sb.local = b_ep;
   sb.current_path = a_ep;
   CHECK_TRUE(demux_b.AddSession(sb).has_value());
-  demux_b.SetFrameInputCallback([&](std::uint64_t conv, const KcpV2Header& h,
+  demux_b.SetFrameInputCallback([&](std::uint64_t conv, const KcpWireHeader& h,
                                     std::span<const std::uint8_t> payload) {
     if (conv != kConv) return;
     b->Input(Bytes(BuildPlainFrame(h, payload)));
@@ -385,8 +385,8 @@ UVPP_TEST(kcp_v2_conn, aead_demux_integration_and_tamper_does_not_reach_kernel) 
   CHECK_TRUE(a->Send(Bytes("secure-v2")).has_value());
   a->Update(1000ull * kMsNanos);
   CHECK_FALSE(wire.empty());
-  KcpV2Header wh;
-  CHECK_TRUE(uvpp::DecodeKcpV2Header(Bytes(wire), &wh));
+  KcpWireHeader wh;
+  CHECK_TRUE(uvpp::DecodeKcpWireHeader(Bytes(wire), &wh));
   CHECK_EQ(wh.conv, kConv);
   CHECK_EQ(wh.key_phase(), 2u);
 
@@ -419,8 +419,8 @@ UVPP_TEST(kcp_v2_conn, aead_demux_integration_and_tamper_does_not_reach_kernel) 
     now += 10ull * kMsNanos;
     b->Update(now);
     if (!reply_wire.empty()) {
-      KcpV2Demux demux_a;
-      KcpV2SessionOptions sa = sb;
+      KcpDemux demux_a;
+      KcpSessionOptions sa = sb;
       sa.local = a_ep;
       sa.current_path = b_ep;
       if (demux_a.AddSession(sa)) {
@@ -431,7 +431,7 @@ UVPP_TEST(kcp_v2_conn, aead_demux_integration_and_tamper_does_not_reach_kernel) 
       // Feed the reply back through B's own demux only after re-encrypting from
       // A's perspective would be wrong; instead verify the raw reply at A's
       // kernel by reconstructing its plaintext frame when AEAD succeeds.
-      auto opened = uvpp::DecodeKcpV2Frame(Bytes(reply_wire), b_ep, a_ep, cfg);
+      auto opened = uvpp::DecodeKcpFrame(Bytes(reply_wire), b_ep, a_ep, cfg);
       CHECK_TRUE(opened.has_value());
       a->Input(Bytes(BuildPlainFrame(opened->header,
           std::span<const std::uint8_t>(
@@ -445,7 +445,7 @@ UVPP_TEST(kcp_v2_conn, aead_demux_integration_and_tamper_does_not_reach_kernel) 
   CHECK_EQ(received, "secure-v2");
 }
 
-UVPP_TEST(kcp_v2_conn, authenticated_source_migration_keeps_conv) {
+UVPP_TEST(kcp_protocol_conn, authenticated_source_migration_keeps_conv) {
   constexpr std::uint64_t kConv = 0xDEADBEEF12345678ull;
   const Endpoint a1 = Ep("10.0.0.1", 4000);
   const Endpoint a2 = Ep("10.0.0.1", 5000);  // NAT port rebind
@@ -457,16 +457,16 @@ UVPP_TEST(kcp_v2_conn, authenticated_source_migration_keeps_conv) {
   CHECK_TRUE(a != nullptr);
   CHECK_TRUE(b != nullptr);
 
-  KcpV2FrameOptions cfg = FrameConfig();
-  KcpV2Demux demux;
-  KcpV2SessionOptions s;
+  KcpFrameOptions cfg = FrameConfig();
+  KcpDemux demux;
+  KcpSessionOptions s;
   s.conv = kConv;
   s.ciphertext = true;
   s.frame = cfg;
   s.local = b_ep;
   s.current_path = a1;
   CHECK_TRUE(demux.AddSession(s).has_value());
-  demux.SetFrameInputCallback([&](std::uint64_t, const KcpV2Header& h,
+  demux.SetFrameInputCallback([&](std::uint64_t, const KcpWireHeader& h,
                                   std::span<const std::uint8_t> payload) {
     b->Input(Bytes(BuildPlainFrame(h, payload)));
   });
@@ -491,16 +491,16 @@ UVPP_TEST(kcp_v2_conn, authenticated_source_migration_keeps_conv) {
   demux.OnDatagram(Bytes(wire), a2, b_ep, 2000);
   CHECK_EQ(b->Stats().datagrams_received, before + 1);
   CHECK_EQ(challenges.size(), 1u);
-  auto challenge_msg = uvpp::DecodeKcpV2Control(Bytes(challenges.front()));
+  auto challenge_msg = uvpp::DecodeKcpControl(Bytes(challenges.front()));
   CHECK_TRUE(challenge_msg.has_value());
-  CHECK_EQ(challenge_msg->cmd, uvpp::kKcpV2CmdPathChallenge);
+  CHECK_EQ(challenge_msg->cmd, uvpp::kKcpCmdPathChallenge);
   CHECK_EQ(challenge_msg->conv, kConv);  // conv frozen across migration
 
-  KcpV2ControlMessage response;
-  response.cmd = uvpp::kKcpV2CmdPathResponse;
+  KcpControlMessage response;
+  response.cmd = uvpp::kKcpCmdPathResponse;
   response.conv = kConv;
   response.nonce = challenge_msg->nonce;
-  auto encoded = uvpp::EncodeKcpV2Control(response);
+  auto encoded = uvpp::EncodeKcpControl(response);
   CHECK_TRUE(encoded.has_value());
   demux.OnDatagram(Bytes(*encoded), a2, b_ep, 2001);
   auto info = demux.FindSession(kConv);

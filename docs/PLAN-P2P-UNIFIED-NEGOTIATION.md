@@ -6,7 +6,7 @@
 > v4.06–v4.10 已全部落地，已并入最新「PCDN-P2P 单 UDP 主套接字 + Protobuf
 > 载荷 + 统一报文格式」完整方案（见 §2.3）。排期 **v4.06–v4.10**，接在 KCP conv/迁移计划
 > （v4.03–v4.05）之后。**v4.11 扩展已落地**：`UVPP_P2P_MULTI_SOCKET`（默认 OFF）提供
-> `P2pSocketGroup` 高隔离/多网卡多 socket 可选路径，默认单 socket 行为不变。
+> `SocketGroup` 高隔离/多网卡多 socket 可选路径，默认单 socket 行为不变。
 > 目标：在统一打洞建连协议（下称 **UVNP**，uvpp Negotiation Protocol）之上，同时支持
 > **TCP / QUIC / KCP** 三种数据面与 **密文认证 / 传输原生 TLS / 明文 Tag** 安全模式；信令通道
 > 与 P2P 数据面都按明确的加密传输优先级自动建连与回退，支持候选地址 Ping/Pong 探测、能力协商、
@@ -80,7 +80,7 @@
 常规回落。** 明文仅允许内网白名单显式配置，默认拒绝。
 
 ```cpp
-enum class SignalingTransportKind : uint8_t { kQuic = 1, kTlsTcp = 2 };
+enum class TransportKind : uint8_t { kQuic = 1, kTlsTcp = 2 };
 
 struct SignalingEndpoint {
   Endpoint quic;                   // 可空：服务端未部署 QUIC 时仍保留 TCP 密文候选
@@ -90,7 +90,7 @@ struct SignalingEndpoint {
   std::shared_ptr<TlsContext> tls; // QUIC 与 TCP 共用信任根/证书校验策略
 };
 
-struct SignalingRacePolicy {
+struct RacePolicy {
   std::chrono::milliseconds connect_timeout{3000};  // 单候选总超时
   std::chrono::milliseconds happy_eyeballs_delay{250}; // 粘性候选先发，另一候选错峰启动
   bool allow_plaintext = false;    // 仅内网白名单调试，默认 false
@@ -117,7 +117,7 @@ struct SignalingRacePolicy {
 4. **安全失败不绕过**：证书链/主机名/ALPN 校验失败属于安全失败，不得换另一个传输绕过；
    只有候选不可达/超时/服务端不支持时才由另一候选胜出。默认 `allow_plaintext=false`；
    明文仅内网白名单显式开启，且不进入常规选型/重试流程。
-5. **传输记忆**：按 `(server_id, 解析后的端点集合)` 缓存最近一次胜出的 `SignalingTransportKind`
+5. **传输记忆**：按 `(server_id, 解析后的端点集合)` 缓存最近一次胜出的 `TransportKind`
    （默认 TTL 10min）。下次重连把缓存类型作为粘性首选：先启动该类型，经过
    `happy_eyeballs_delay` 或它直接失败后再启动另一类型，仍然先完成安全握手者胜出；胜者更新
    缓存。缓存只影响起跑顺序，不允许跳过另一候选（除非上层配置了单候选）。服务端地址/证书
@@ -155,7 +155,7 @@ struct SignalingRacePolicy {
   载荷；单条信令 **≤ 4KB**（`body_len <= 4096`，超限 `UV_E2BIG`，不截断）。候选/索引超过
   4KB 时按序号分片为多条信令帧，或由业务通道拉取，不接受单帧无限增长。
 - **保活**：QUIC 使用原生 idle 探测；TCP 使用应用层 ping/pong 心跳（复用
-  `SignalingKeepalive` 计量），连续 N 次超时关闭会话并走竞速重连。
+  `Keepalive` 计量），连续 N 次超时关闭会话并走竞速重连。
 
 ### 2.3.2 统一私有公共头与报文分派
 
@@ -288,7 +288,7 @@ v1。未知版本/未知 critical 字段/未知 msg_type 一律拒绝或丢弃�
   解码前丢弃。
 - QUIC 不默认附加底层 FEC；若业务需要冗余纠错，放在 QUIC 上层应用层实现。
 - KCP、QUIC 收包走主 UDP 入口回调分发，发包回调统一 `sendto`；`UVPP_KCP_FEC` 编译默认 ON
-  （运行时由 `P2pKcpFecOptions.enabled` opt-in），未启用该编译开关的构建拒绝该模式并回退
+  （运行时由 `KcpFecOptions.enabled` opt-in），未启用该编译开关的构建拒绝该模式并回退
   `KCP 密文`。
 
 ### 2.3.6 架构取舍、扩展与可观测性
@@ -320,24 +320,24 @@ v1。未知版本/未知 critical 字段/未知 msg_type 一律拒绝或丢弃�
 ### 3.1 传输与安全模式
 
 ```cpp
-enum class P2pTransport : uint8_t { kKcp = 1, kQuic = 2, kTcp = 3 };
+enum class Transport : uint8_t { kKcp = 1, kQuic = 2, kTcp = 3 };
 
-enum class P2pSecurityMode : uint8_t {
+enum class SecurityMode : uint8_t {
   kAead = 1,            // 业务层 AEAD/HMAC 信封（KCP 默认；QUIC/TCP 可选双保险）
   kTransportNative = 2, // QUIC TLS 1.3 或 TCP TLS 1.2/1.3 传输保护，业务层不套信封
   kPlainTag = 3,        // KCP 明文 + 4 字节 session_tag（受控内网，仅显式允许）
   kPlain = 4,           // 无认证明文（仅显式 loopback/调试，公网策略默认拒绝）
 };
 
-enum class P2pDataMode : uint8_t {
+enum class DataMode : uint8_t {
   kQuicCipher = 1,   // 初始默认：QUIC + TLS 1.3（或叠加业务 AEAD）
   kKcpCipher = 2,    // 弱网兜底：KCP + 密文认证
   kKcpCipherFec = 3, // 恶劣链路：KCP 密文 + KCP 内置可选 FEC
 };
 
-struct P2pCapability {
-  P2pTransport transport;    // kTcp 仅用于可选公网直连快速路径，不作为 UDP 打洞后常规回落
-  P2pSecurityMode security;
+struct Capability {
+  Transport transport;    // kTcp 仅用于可选公网直连快速路径，不作为 UDP 打洞后常规回落
+  SecurityMode security;
   bool supports_migration;   // QUIC CID 迁移 / KCP secure-or-tag 迁移
   bool supports_relay;       // 是否可经 TURN/中继降级
   bool supports_fec;         // 是否支持 KCP 内置可选 FEC（密文 + FEC 模式）
@@ -345,14 +345,14 @@ struct P2pCapability {
 };
 ```
 
-`CapabilitySet` 是 `P2pCapability` 的固定上限数组（最多 8 项，禁止无界 vector），并带 schema
+`CapabilitySet` 是 `Capability` 的固定上限数组（最多 8 项，禁止无界 vector），并带 schema
 版本和能力位图。双方交换的每一项必须同时声明"传输 + 安全模式"，避免出现"选了 QUIC 但要求
 KCP Tag"这种非法组合。
 
 ### 3.2 Offer / Answer 关键字段
 
 ```cpp
-struct P2pOffer {
+struct Offer {
   uint64_t session_id;       // 发起方 CSPRNG/雪花，防重放
   uint64_t nonce;            // 本次握手随机数
   uint8_t tie_breaker;       // 发起方/响应方角色与平局权重
@@ -366,7 +366,7 @@ struct P2pOffer {
 };
 ```
 
-`P2pAnswer` 携带响应方 `session_id` 回显、`nonce`、`local_caps`、`key_share`、
+`Answer` 携带响应方 `session_id` 回显、`nonce`、`local_caps`、`key_share`、
 `candidates`、可接受的 `selected_by_offerer` 候选集合与错误码。`P2pCandidate` 统一抽象
 host/srflx/relay 并新增 `reachability`（`kDirectPublic`/`kReflexive`/`kRelay`）与
 `direct_public` 标志：
@@ -394,7 +394,7 @@ host/srflx/relay 并新增 `reachability`（`kDirectPublic`/`kReflexive`/`kRelay
 
 ### 4.1 模式能力交集与起步
 
-1. 双方在 Offer/Answer 中声明 `P2pDataMode` 支持位图（含 `supports_fec`）。取交集：
+1. 双方在 Offer/Answer 中声明 `DataMode` 支持位图（含 `supports_fec`）。取交集：
    `QUIC 密文`要求 `UVPP_QUIC` 可用且双方支持 `kTransportNative`/`kAead`；
    `KCP 密文+FEC`要求双方都开启/支持 KCP 内置 FEC；`KCP 密文`是加密兜底。
 2. 起步优先顺序：`QUIC 密文` →（若 QUIC 不可用/握手失败）`KCP 密文`；
@@ -493,7 +493,7 @@ host/srflx/relay 并新增 `reachability`（`kDirectPublic`/`kReflexive`/`kRelay
   服务端复用 uvpp 现有 `TcpStream` + `TlsStream`，ALPN 建议 `uvpp-p2p/1`。默认验证服务端
   证书/主机名；双向认证（mTLS）由策略 `require_mtls` 控制。证书校验失败直接判该 TCP 候选
   失败并回退 UDP 打洞 + QUIC/KCP 三模式流程，不得无 TLS 直连。
-- TCP 数据面也接入统一 `Stream` 抽象与 `P2pDataTransport` 适配器；取消/超时/限速/指标与
+- TCP 数据面也接入统一 `Stream` 抽象与 `DataTransport` 适配器；取消/超时/限速/指标与
   QUIC/KCP 一致。TCP 的「加密」可以是传输层 TLS，也可以叠加业务层 `kAead`（由能力协商
   决定）；默认至少有一层认证加密。
 - 若对端只有私网/反射地址（NAT 后不可直接入站），不生成 `kTcp` 候选，直接进入 UDP 打洞与
@@ -628,13 +628,13 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 
 拟新增头文件：
 
-- `include/uvpp/p2p_negotiate.h`：`P2pTransport`、`P2pSecurityMode`、`P2pCapability`、
-  `P2pCandidate`、`P2pOffer/P2pAnswer/P2pSelect`、`P2pSelectionPolicy`、
+- `include/uvpp/p2p_negotiate.h`：`Transport`、`SecurityMode`、`Capability`、
+  `P2pCandidate`、`Offer/Answer/P2pSelect`、`SelectionPolicy`、
   `P2pNegotiationOptions`、`P2pNegotiationSession`（协程化 `Start/HandleSignal/Accept/
   Select/Commit/Migrate/Cancel`，纯错误码，无裸指针）。
 - `include/uvpp/p2p_path.h`：`CandidatePair`、`PathSet`、`PathProbe`（UVNP Ping/Pong 编解码与
   评分）、`PathManager`（迁移协调、降级/回滚）。
-- `include/uvpp/p2p_transport.h`：`P2pDataTransport` 抽象（`DialKcp`/`DialQuic`/`Migrate`/
+- `include/uvpp/p2p_transport.h`：`DataTransport` 抽象（`DialKcp`/`DialQuic`/`Migrate`/
   `Send/Recv`），KCP/QUIC 两个适配器；`KcpAuthProvider` 复用 v4.04。
 - `include/uvpp/p2p_wire.h`：`UvnpHeader` 固定 20B 编解码、私有 `msg_type` 枚举、Binder/Probe
   固定二进制结构、内置最小 proto3 wire 编解码器与全部 Protobuf 消息类型（无 libprotobuf 依赖）。
@@ -646,7 +646,7 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 编译开关：
 
 - `UVPP_P2P_NEGOTIATION`（默认 ON）：UVNP 编解码、状态机、选型、路径探测，以及信令通道
-  `SignalingTransportDialer`（QUIC → TLS/TCP 并发竞速）；实际 QUIC 协议依赖 `UVPP_QUIC`；
+  `TransportDialer`（QUIC → TLS/TCP 并发竞速）；实际 QUIC 协议依赖 `UVPP_QUIC`；
 - `UVPP_P2P_UDP`（v4.07 新增，默认 ON，依赖 `UVPP_P2P_NEGOTIATION`）：单 UDP 主套接字、
   STUN/TURN 透传、私有公共头分用、Binder/Probe 回调收发；关闭时退回各自独立传输路径；
 - `UVPP_P2P_PROTOBUF_WIRE`（v4.07 新增，默认 ON）：启用 `version=2` Protobuf 载荷编解码
@@ -654,7 +654,7 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 - `UVPP_P2P_QUIC_DEDICATED_SOCKET`（v4.09 新增，默认 OFF）：显式允许无法共享主 socket 的
   QUIC 后端使用专用端口；开启才在候选广告端口族，绝不静默启用；
 - `UVPP_P2P_MULTI_SOCKET`（v4.11 新增，默认 OFF，依赖 `UVPP_P2P_UDP`）：高隔离/多网卡场景可选独立数据 socket，
-  `P2pSocketGroup` 管理唯一 `kControl` + 多个 `kData`/`kAux`，组内端点冲突/重名/控制 socket 保护全部 fail closed；
+  `SocketGroup` 管理唯一 `kControl` + 多个 `kData`/`kAux`，组内端点冲突/重名/控制 socket 保护全部 fail closed；
 - `UVPP_P2P_QUIC`（默认 OFF，依赖 `UVPP_QUIC`）：QUIC 密文数据面适配器（初始默认模式）；
 - `UVPP_P2P_TCP`（默认 ON，依赖 `UVPP_TLS`）：可选公网直连 TCP/TLS 快速路径（打洞前）；
 - `UVPP_P2P_CRYPTO`（默认 ON，需 `UVPP_TLS || UVPP_FILTER_CRYPTO`）：X25519+HKDF-SHA256 密钥调度与 AES-256-GCM KCP provider；
@@ -673,7 +673,7 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 ### v4.06 — UVNP 消息层、能力交集、确定性选型与信令通道优先级（✅ 已完成）
 - 新增 `p2p_negotiate.h/.cc`：UVNP v1 固定 20B 信封 + TLV body，Offer/Answer/Candidate/Select/
   Commit/Abort 编解码、固定上限、version/flags、未知 critical TLV 拒绝/可选 TLV 透传、canonical
-  transcript；能力交集、整数评分与 tie-break 选型、`P2pSelectionPolicy` 默认权重、T0 公网
+  transcript；能力交集、整数评分与 tie-break 选型、`SelectionPolicy` 默认权重、T0 公网
   TCP/TLS → T1 QUIC → T2 KCP+AEAD 选型与明文拒绝；协商状态机（重复/乱序/nonce/超时/abort/cancel）；
 - 新增 `signaling_transport.h/.cc`：QUIC 密文与 TCP/TLS 密文 Happy Eyeballs 竞速、胜者留用
   败者取消、安全失败不回落、指数退避+jitter、胜者类型 TTL 缓存粘性、QUIC idle/TCP 应用层告警
@@ -735,7 +735,7 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
   739 均 0 failed；21 个新增/修改对象在 Windows x64/macOS arm64/Android arm64 编译通过。
 
 ### v4.09（已完成）— QUIC/TCP 适配器、单 socket 回调、三模式自适应切换与迁移
-- `p2p_transport.h` 定义 `P2pDataTransport`；KCP/QUIC 适配器与可选公网直连 TCP/TLS
+- `p2p_transport.h` 定义 `DataTransport`；KCP/QUIC 适配器与可选公网直连 TCP/TLS
   快速路径；QUIC 后端实现回调式 `FeedDatagram`/`SendFn` 接入 `UdpMainSocket`
   （`TYPE_QUIC_PAYLOAD` 收发，默认单 socket 共享 NAT 映射）；如需 msquic，先评估其外部
   socket 注入能力，无法共享时仅允许 `UVPP_P2P_QUIC_DEDICATED_SOCKET=ON` 显式专用端口并
@@ -750,8 +750,8 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 
 ### v4.10 — 信令 Protobuf 收口、集成示例、可观测性与全矩阵收口（已落地）
 - ✅ 信令通道 Protobuf `SignalingEnvelope`（20B 公共头 + Protobuf，整包 ≤4KB，超长逻辑消息自动分片，
-  ≤1MiB/256 片走 `P2pSignalingReassembler` 重组）、`P2pSignalingChannel` 流式 Send/Receive/自动回 Pong、
-  错误回执 `"UVSE"` 12B 固定头 + ≤512B detail、保活 `"UVKA"` 16B Ping/Pong 映射 `SignalingKeepalive`；
+  ≤1MiB/256 片走 `SignalingReassembler` 重组）、`SignalingChannel` 流式 Send/Receive/自动回 Pong、
+  错误回执 `"UVSE"` 12B 固定头 + ≤512B detail、保活 `"UVKA"` 16B Ping/Pong 映射 `Keepalive`；
   信令仍只做 QUIC-TLS/TCP-TLS 并发竞速与胜者缓存；
 - ✅ 新增 `examples/p2p_negotiate.cc` 全流程示例（信令竞速 → 通道分片/错误/保活 → 本地 STUN 绑定 →
   单 UDP 主 socket Binder 打洞 → 签名 Probe/PathSet → 能力交集/确定性选型/协商状态机 transcript →
@@ -768,12 +768,12 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 ---
 
 ### v4.11 — 多 UDP socket 可选扩展（✅ 已完成）
-- 新增 `P2pSocketGroup`：默认空配置等价单 `control` socket；显式配置必须恰好一个 `kControl`，
+- 新增 `SocketGroup`：默认空配置等价单 `control` socket；显式配置必须恰好一个 `kControl`，
   可附加多个 `kData`/`kAux`；默认端口 0 由 OS 分配，固定端口冲突仍走 `fallback_port_count` 轮换；
   组内相同本地地址+端口在绑定后校验并拒绝（`UV_EADDRINUSE`），失败前不触发端口选择回调。
 - `UVPP_P2P_MULTI_SOCKET` 默认 OFF：关闭时 `p2p_socket_group.h` 为空壳、无新增源文件编译；
   开启时可运行时 `AddSocket`/`RemoveSocket`、按名字设置 sink/发送、聚合 `UdpMainSocketStats`，
-  并把专用 `kData` socket 交给 `P2pKcpHub`/QUIC 后端实现控制/数据端口隔离。
+  并把专用 `kData` socket 交给 `KcpHub`/QUIC 后端实现控制/数据端口隔离。
 - 测试 `tests/test_p2p_v411.cc` 4 项覆盖配置校验、动态增删、端点冲突、回调、双 socket 收包隔离
   与统计聚合；`UVPP_P2P_MULTI_SOCKET=ON` 全库编译与测试对象编译通过。
 
@@ -791,7 +791,7 @@ CONNECTED -> MIGRATING (path validate) -> CONNECTED | MIGRATION_HOLD -> CONNECTE
 | 内置 Protobuf wire 解析缺陷 | 仅实现受控 proto3 子集，所有长度/嵌套/varint 有硬上限并防溢出；未知字段按规则透传/拒绝；`.proto` 契约 + golden 向量 + diff/fuzz；不引入 libprotobuf 运行时依赖 |
 | 端口冲突轮换导致候选失效 | 绑定成功后上报最终端口并重新生成 host 候选参与信令交换；旧候选按 TTL 淘汰；`socket_port_rotated` 日志/指标与重试退避 |
 | v1 TLV 与 v2 Protobuf 双格式分裂 | version + flags 显式分派，decoder 双版本并存；v1↔v2 golden 互通测试；未知 critical 字段 fail closed；`UVPP_P2P_PROTOBUF_WIRE=OFF` 明确只走 v1 |
-| 单 socket 队头阻塞/QoS 竞争 | 收包后按 `(tag, priority)` 有界队列 + 限流/WFQ 调度，超限按优先级丢弃并计数；高隔离/多网卡场景由 v4.11 默认 OFF 的 `UVPP_P2P_MULTI_SOCKET` / `P2pSocketGroup` 提供独立 socket 扩展 |
+| 单 socket 队头阻塞/QoS 竞争 | 收包后按 `(tag, priority)` 有界队列 + 限流/WFQ 调度，超限按优先级丢弃并计数；高隔离/多网卡场景由 v4.11 默认 OFF 的 `UVPP_P2P_MULTI_SOCKET` / `SocketGroup` 提供独立 socket 扩展 |
 | 明文 Tag 被误解为认证 | 默认 `kAead`/`kTransportNative`；`kPlainTag` 仅显式允许 + 文档标明安全边界 + 指标区分 refused/invalid |
 | 复杂状态机泄漏候选/密钥 | 统一 `CancelToken` + `defer`/RAII + 超时器；每个状态限制候选数、pair 数、TTL；泄漏检查用例 |
 | QUIC 被墙/超时导致信令建连慢 | QUIC/TCP 密文并发 Happy Eyeballs 竞速（先握手成功者留用，另一路立即取消），不串行等待；成功类型缓存为下次粘性首选；都失败指数退避；绝不降级明文/WSS/KCP |

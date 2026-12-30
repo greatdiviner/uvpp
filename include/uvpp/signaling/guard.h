@@ -1,5 +1,6 @@
 // uvpp - 信令安全与限流护栏（任务书 v1.1 §13/§15；PLAN-SIGNALING §14 L8）。
 //
+// SPDX-License-Identifier: MIT
 // 横切三件事，都是 §18.1 验收第 8/9 条的直接来源：
 //
 // 1. **三档限流**：连接档（单连接上行速率）、租户档（租户总速率）、服务端档（节点总速率）。
@@ -16,7 +17,6 @@
 // `SignalingGuard` 把上面三件事 + `reliability.h` 的幂等/序号窗口组合成一条准入流水线，
 // 给出「是否处理 / 回什么错误 / 是否要补拉或 resync」的单次判定，调用方只需接线。
 //
-// SPDX-License-Identifier: MIT
 
 #pragma once
 

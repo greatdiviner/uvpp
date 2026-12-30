@@ -1,5 +1,6 @@
 // uvpp - 信令可靠性：上行幂等与序号窗口（任务书 v1.1 §12/§13；PLAN-SIGNALING §14 L8）。
 //
+// SPDX-License-Identifier: MIT
 // L6 的 `PushAckLedger` 解决的是「下行 PushDeliver 的重投与去重」，本层解决**上行**的两件事：
 //
 // 1. `sig:processed:{client_msg_id}`（24 h）：同一条租户消息被重复投递（客户端重试、
@@ -24,7 +25,6 @@
 // 线程模型：纯数据 + `std::map`，无锁；调用方按连接/会话串行化（Access 每个连接一条
 // 事件队列，天然串行）。
 //
-// SPDX-License-Identifier: MIT
 
 #pragma once
 

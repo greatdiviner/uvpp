@@ -87,8 +87,6 @@ class UVPP_API PieceSource final
   const PieceSourceInfo& info() const noexcept;
   bool SupportsPieces() const noexcept;
   bool SupportsRanges() const noexcept;
-  [[deprecated("use SupportsPieces")]] bool supports_pieces() const noexcept { return SupportsPieces(); }
-  [[deprecated("use SupportsRanges")]] bool supports_ranges() const noexcept { return SupportsRanges(); }
   const PieceSourceStats& stats() const noexcept;
 
   Task<Result<piece::Blob>> FetchPiece(piece::Key key, CancelToken token = {});

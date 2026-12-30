@@ -62,12 +62,12 @@ R1/R2 落地记录：`include/uvpp/store.h` 空壳伞头 + `cmake/modules/store.
 
 R3 落地记录（v5.6.6）：`redis_timeout.h`（RAII `Timeout`：派生 CancelSource + 一次性 Timer；`expired()` 仅认自家
 Timer 的 `UV_ETIMEDOUT`）+ `redis_connection.{h,cc}`（`Create`/`Handshake`/`Execute`/`healthy`/`Poison`/`Close`/
-`endpoint`/`loop`/`setname_failures` + `Dial` + `TlsConfig`/`DialOptions`）；`UVPP_STORE_REDIS_SOURCES` 首次填入
+`endpoint`/`loop`/`setname_failures` + `Dial` + `TlsOptions`/`DialOptions`）；`UVPP_STORE_REDIS_SOURCES` 首次填入
 `redis_connection.cc`。裁决：① `Execute` 检查顺序 `poisoned_||busy_`→`UV_EBUSY`、未握手→`UV_EPROTO`、空命令→`UV_EINVAL`；
 ② 回复后 `HasPending()` 为真按协议错 `UV_EPROTO` + Poison + Close（防流错位）；③ `Handshake` 不设内部 Timer（归
 调用方 connect 预算），AUTH 被拒 `kAuth`→`UV_EACCES` / 其它→`UV_EPROTO`、SELECT 被拒→`UV_EINVAL`、SETNAME 被拒
 只计数；④ `Dial` 以 `Tcp::Create`+`ConnectTo` 拨号（不经 Router），可选包 `TlsStream` 并握手，不跑 Redis 握手；
-`UVPP_TLS=OFF` + `tls.enabled` 在任何 socket 前 `UV_ENOTSUP`；`TlsConfig::context` 复用调用方的 `TlsContext`；
+`UVPP_TLS=OFF` + `tls.enabled` 在任何 socket 前 `UV_ENOTSUP`；`TlsOptions::context` 复用调用方的 `TlsContext`；
 ⑤ `Create` 拒绝无 loop 的 stream（`Timeout` 依赖 loop）；⑥ `Command` 删拷贝保移动（R2 补丁，防 `owned_` 悬垂视图）；
 ⑦ `DialOptions` 无默认实参（GCC 11 对嵌套聚合 NSDMI 默认实参报错）；⑧ 语料里 `co_await Dial(..., Options{}, ...)` 触发
 GCC 11.4 聚合体临时量双析构，一律用具名局部量。单测 19 项（`redis_connection` 17 + `redis_timeout` 2），仅
@@ -91,7 +91,7 @@ R4 落地记录（v5.6.7）：按任务书 §4 的 7 头文件清单不拆新头
 `error != 0` 且 `reply` 清空为 `kNil`，目标连接 Poison+Close、本连接保持健康；整批期限到点/父取消 → 整批错误
 + 本连接 Poison+Close；⑧ `moved`/`ask`/`cross_slot` 统计本批观察到的对应错误回复条数；⑨ 同批同端点只 `Open()`
 一次并顺序复用，`Pipeline` 结束释放本批打开的连接；目标 == 本连接 `endpoint()` 且健康时在本连接直接重放；
-⑩ `DirectDialer` 每次 `Dial + Handshake` 新建（透传 `DialOptions`，TLS 集群由调用方填带 `TlsConfig` 的
+⑩ `DirectDialer` 每次 `Dial + Handshake` 新建（透传 `DialOptions`，TLS 集群由调用方填带 `TlsOptions` 的
 `DialOptions`）。测试 `tests/unit/store/test_redis_pipeline.cc` 22 项（§18.5 七条全覆盖 + 链式 MOVED、同目标复用、
 无 dialer、hostname 端点、拨号失败隔离、ASKING 被拒、切批、单条超限、守卫/空批/忙、默认重载、DirectDialer 真 TCP
 环回、SlotCache、ParseRedirectEndpoint）；ON+TLS 构型全量 1171 项 0 失败；OFF 构型 1130 项 0 失败且 `nm` 无

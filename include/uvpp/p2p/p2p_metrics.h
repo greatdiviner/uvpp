@@ -35,7 +35,6 @@ enum class ObservedEventType : std::uint8_t {
   kModeSwitchRequest = 18,
   kModeSwitchRollback = 19,
 };
-using P2pObservedEventType [[deprecated("use ObservedEventType")]] = ObservedEventType;
 
 
 enum class UdpDropReason : std::uint8_t {
@@ -49,7 +48,6 @@ enum class UdpDropReason : std::uint8_t {
   kNoSink = 8,
   kOther = 9,
 };
-using P2pUdpDropReason [[deprecated("use UdpDropReason")]] = UdpDropReason;
 
 
 struct UVPP_API ObservedEvent {
@@ -62,11 +60,9 @@ struct UVPP_API ObservedEvent {
   std::uint32_t target = 0;
   std::uint64_t duration_us = 0;
 };
-using P2pObservedEvent [[deprecated("use ObservedEvent")]] = ObservedEvent;
 
 
 using EventCallback = std::function<void(const ObservedEvent&)>;
-using P2pEventCallback [[deprecated("use EventCallback")]] = EventCallback;
 
 
 inline void EmitP2pEvent(const EventCallback& callback,

@@ -1,4 +1,4 @@
-// v4.16: KCP v2 (CONV64) frame, allocator, negotiation and authenticated demux.
+// KCP CONV64 wire/frame/allocator/negotiation/authenticated demux.
 //
 // SPDX-License-Identifier: MIT
 
@@ -24,18 +24,18 @@ namespace {
 
 using uvpp::Endpoint;
 using uvpp::KcpAuthProvider;
-using uvpp::KcpV2ControlMessage;
-using uvpp::KcpV2ConvSpace;
-using uvpp::KcpV2Demux;
-using uvpp::KcpV2FrameOptions;
-using uvpp::KcpV2HalfAllocator;
-using uvpp::KcpV2Header;
-using uvpp::KcpV2Keys;
-using uvpp::KcpV2Negotiator;
-using uvpp::KcpV2NegotiatorOptions;
-using uvpp::KcpV2PathOptions;
-using uvpp::KcpV2PathValidator;
-using uvpp::KcpV2SessionOptions;
+using uvpp::KcpControlMessage;
+using uvpp::KcpConvSpace;
+using uvpp::KcpDemux;
+using uvpp::KcpFrameOptions;
+using uvpp::KcpConvHalfAllocator;
+using uvpp::KcpWireHeader;
+using uvpp::KcpFrameKeys;
+using uvpp::KcpNegotiator;
+using uvpp::KcpNegotiatorOptions;
+using uvpp::KcpPathOptions;
+using uvpp::KcpPathValidator;
+using uvpp::KcpSessionOptions;
 
 std::span<const std::uint8_t> AsBytes(const std::string& s) {
   return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());
@@ -115,8 +115,8 @@ class FakeAead16 final : public KcpAuthProvider {
   }
 };
 
-KcpV2Keys Keys() {
-  KcpV2Keys keys;
+KcpFrameKeys Keys() {
+  KcpFrameKeys keys;
   keys.key[0] = "phase-0-key";
   keys.key[1] = "phase-1-key";
   keys.key[2] = "phase-2-key";
@@ -124,16 +124,16 @@ KcpV2Keys Keys() {
   return keys;
 }
 
-KcpV2FrameOptions FrameConfig(bool ciphertext = true) {
-  KcpV2FrameOptions cfg;
+KcpFrameOptions FrameConfig(bool ciphertext = true) {
+  KcpFrameOptions cfg;
   cfg.ciphertext = ciphertext;
   cfg.keys = Keys();
   cfg.provider = std::make_shared<FakeAead16>();
   return cfg;
 }
 
-KcpV2Header Header(std::uint64_t conv, std::uint32_t sn, std::uint32_t len = 0) {
-  KcpV2Header h;
+KcpWireHeader Header(std::uint64_t conv, std::uint32_t sn, std::uint32_t len = 0) {
+  KcpWireHeader h;
   h.conv = conv;
   h.cmd = 81;
   h.frg = 0;
@@ -147,8 +147,8 @@ KcpV2Header Header(std::uint64_t conv, std::uint32_t sn, std::uint32_t len = 0) 
 
 }  // namespace
 
-UVPP_TEST(kcp_v2, header_29_bytes_offsets_and_roundtrip) {
-  KcpV2Header h;
+UVPP_TEST(kcp_protocol, header_29_bytes_offsets_and_roundtrip) {
+  KcpWireHeader h;
   h.conv = 0x1122334455667788ull;
   h.set_key_phase(2);
   h.cmd = 81;
@@ -158,8 +158,8 @@ UVPP_TEST(kcp_v2, header_29_bytes_offsets_and_roundtrip) {
   h.sn = 0x05060708;
   h.una = 0x090A0B0C;
   h.len = 0x0D0E0F10;
-  std::uint8_t bytes[uvpp::kKcpV2HeaderSize] = {};
-  uvpp::EncodeKcpV2Header(h, bytes);
+  std::uint8_t bytes[uvpp::kKcpWireHeaderSize] = {};
+  uvpp::EncodeKcpWireHeader(h, bytes);
   CHECK_EQ(bytes[0], std::uint8_t{0x88});
   CHECK_EQ(bytes[7], std::uint8_t{0x11});
   CHECK_EQ(bytes[8], std::uint8_t{0x20});
@@ -173,8 +173,8 @@ UVPP_TEST(kcp_v2, header_29_bytes_offsets_and_roundtrip) {
   CHECK_EQ(bytes[21], std::uint8_t{0x0C});
   CHECK_EQ(bytes[25], std::uint8_t{0x10});
 
-  KcpV2Header decoded;
-  CHECK(uvpp::DecodeKcpV2Header(bytes, &decoded));
+  KcpWireHeader decoded;
+  CHECK(uvpp::DecodeKcpWireHeader(bytes, &decoded));
   CHECK_EQ(decoded.conv, h.conv);
   CHECK_EQ(decoded.key_phase(), std::uint8_t{2});
   CHECK_EQ(decoded.cmd, std::uint8_t{81});
@@ -184,10 +184,10 @@ UVPP_TEST(kcp_v2, header_29_bytes_offsets_and_roundtrip) {
   CHECK_EQ(decoded.sn, std::uint32_t{0x05060708});
   CHECK_EQ(decoded.una, std::uint32_t{0x090A0B0C});
   CHECK_EQ(decoded.len, std::uint32_t{0x0D0E0F10});
-  CHECK(!uvpp::DecodeKcpV2Header(std::span<const std::uint8_t>(bytes, 28), &decoded));
+  CHECK(!uvpp::DecodeKcpWireHeader(std::span<const std::uint8_t>(bytes, 28), &decoded));
 }
 
-UVPP_TEST(kcp_v2, frame_plaintext_and_ciphertext_codec) {
+UVPP_TEST(kcp_protocol, frame_plaintext_and_ciphertext_codec) {
   const Endpoint src = Ep("127.0.0.1", 1000);
   const Endpoint dst = Ep("127.0.0.1", 9000);
   const std::uint64_t conv = 0x1122334455667788ull;
@@ -195,14 +195,14 @@ UVPP_TEST(kcp_v2, frame_plaintext_and_ciphertext_codec) {
   for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>(i + 1);
 
   // Plaintext: 29 + payload.
-  auto plain = uvpp::EncodeKcpV2Frame(Header(conv, 7), payload, src, dst, FrameConfig(false), 0);
+  auto plain = uvpp::EncodeKcpFrame(Header(conv, 7), payload, src, dst, FrameConfig(false), 0);
   CHECK(plain);
   CHECK_EQ(plain->size(), std::size_t{29 + 32});
-  KcpV2Header ph;
-  CHECK(uvpp::DecodeKcpV2Header(AsBytes(*plain), &ph));
+  KcpWireHeader ph;
+  CHECK(uvpp::DecodeKcpWireHeader(AsBytes(*plain), &ph));
   CHECK_EQ(ph.key_phase(), std::uint8_t{0});
   CHECK_EQ(ph.len, std::uint32_t{32});
-  auto pd = uvpp::DecodeKcpV2Frame(AsBytes(*plain), src, dst, FrameConfig(false));
+  auto pd = uvpp::DecodeKcpFrame(AsBytes(*plain), src, dst, FrameConfig(false));
   CHECK(pd);
   CHECK(!pd->ciphertext);
   CHECK_EQ(pd->plaintext.size(), payload.size());
@@ -210,96 +210,96 @@ UVPP_TEST(kcp_v2, frame_plaintext_and_ciphertext_codec) {
 
   // Ciphertext: 29 + ciphertext(len) + 16-byte tag; tag is not in len.
   auto cfg = FrameConfig(true);
-  auto sealed = uvpp::EncodeKcpV2Frame(Header(conv, 0x01020304), payload, src, dst, cfg, 2);
+  auto sealed = uvpp::EncodeKcpFrame(Header(conv, 0x01020304), payload, src, dst, cfg, 2);
   CHECK(sealed);
   CHECK_EQ(sealed->size(), std::size_t{29 + 32 + 16});
-  KcpV2Header sh;
-  CHECK(uvpp::DecodeKcpV2Header(AsBytes(*sealed), &sh));
+  KcpWireHeader sh;
+  CHECK(uvpp::DecodeKcpWireHeader(AsBytes(*sealed), &sh));
   CHECK_EQ(sh.key_phase(), std::uint8_t{2});
   CHECK_EQ(sh.len, std::uint32_t{32});
   CHECK_EQ((*sealed)[8], std::uint8_t{0x20});
   CHECK(std::memcmp(sealed->data() + 29, payload.data(), payload.size()) != 0);
 
-  auto sd = uvpp::DecodeKcpV2Frame(AsBytes(*sealed), src, dst, cfg);
+  auto sd = uvpp::DecodeKcpFrame(AsBytes(*sealed), src, dst, cfg);
   CHECK(sd);
   CHECK(sd->ciphertext);
   CHECK_EQ(sd->plaintext, std::string(payload.begin(), payload.end()));
   CHECK_EQ(sd->header.sn, std::uint32_t{0x01020304});
 
   // AAD binds the 29-byte header and both endpoints.
-  auto wrong_peer = uvpp::DecodeKcpV2Frame(AsBytes(*sealed), dst, src, cfg);
+  auto wrong_peer = uvpp::DecodeKcpFrame(AsBytes(*sealed), dst, src, cfg);
   CHECK(!wrong_peer);
-  auto wrong_addr = uvpp::DecodeKcpV2Frame(AsBytes(*sealed), Ep("127.0.0.1", 1001), dst, cfg);
+  auto wrong_addr = uvpp::DecodeKcpFrame(AsBytes(*sealed), Ep("127.0.0.1", 1001), dst, cfg);
   CHECK(!wrong_addr);
   std::string tampered = *sealed;
   tampered[17] = static_cast<char>(tampered[17] ^ 0x01);  // flip sn in header: tag no longer authenticates
-  CHECK(!uvpp::DecodeKcpV2Frame(AsBytes(tampered), src, dst, cfg));
+  CHECK(!uvpp::DecodeKcpFrame(AsBytes(tampered), src, dst, cfg));
   tampered = *sealed;
   tampered[29] = static_cast<char>(tampered[29] ^ 0x01);
-  CHECK(!uvpp::DecodeKcpV2Frame(AsBytes(tampered), src, dst, cfg));
+  CHECK(!uvpp::DecodeKcpFrame(AsBytes(tampered), src, dst, cfg));
   tampered = *sealed;
   tampered.back() = static_cast<char>(tampered.back() ^ 0x01);
-  CHECK(!uvpp::DecodeKcpV2Frame(AsBytes(tampered), src, dst, cfg));
+  CHECK(!uvpp::DecodeKcpFrame(AsBytes(tampered), src, dst, cfg));
   tampered = *sealed;
   tampered.pop_back();
-  CHECK(!uvpp::DecodeKcpV2Frame(AsBytes(tampered), src, dst, cfg));
+  CHECK(!uvpp::DecodeKcpFrame(AsBytes(tampered), src, dst, cfg));
 
   // Reserved ctrl bits are rejected.
   tampered = *sealed;
   tampered[8] = static_cast<char>(tampered[8] | 0x01);
-  CHECK(!uvpp::DecodeKcpV2Frame(AsBytes(tampered), src, dst, cfg));
+  CHECK(!uvpp::DecodeKcpFrame(AsBytes(tampered), src, dst, cfg));
 
   // Key phase must exist; missing key fails closed.
   auto missing = cfg;
   missing.keys.key[2].clear();
-  CHECK(!uvpp::EncodeKcpV2Frame(Header(conv, 1), payload, src, dst, missing, 2));
-  CHECK(!uvpp::DecodeKcpV2Frame(AsBytes(*sealed), src, dst, missing));
+  CHECK(!uvpp::EncodeKcpFrame(Header(conv, 1), payload, src, dst, missing, 2));
+  CHECK(!uvpp::DecodeKcpFrame(AsBytes(*sealed), src, dst, missing));
   missing.provider.reset();
-  CHECK(!uvpp::DecodeKcpV2Frame(AsBytes(*sealed), src, dst, missing));
+  CHECK(!uvpp::DecodeKcpFrame(AsBytes(*sealed), src, dst, missing));
 }
 
-UVPP_TEST(kcp_v2, control_frames_roundtrip_and_malformed) {
-  KcpV2ControlMessage ping;
-  ping.cmd = uvpp::kKcpV2CmdPing;
+UVPP_TEST(kcp_protocol, control_frames_roundtrip_and_malformed) {
+  KcpControlMessage ping;
+  ping.cmd = uvpp::kKcpCmdPing;
   ping.half_conv = 0x12345678;
   ping.nonce = 0x0123456789ABCDEFull;
   ping.public_key = std::string("pub\0A", 5);
-  auto encoded = uvpp::EncodeKcpV2Control(ping);
+  auto encoded = uvpp::EncodeKcpControl(ping);
   CHECK(encoded);
-  CHECK(uvpp::IsKcpV2Control(AsBytes(*encoded)));
-  auto decoded = uvpp::DecodeKcpV2Control(AsBytes(*encoded));
+  CHECK(uvpp::IsKcpControlFrame(AsBytes(*encoded)));
+  auto decoded = uvpp::DecodeKcpControl(AsBytes(*encoded));
   CHECK(decoded);
-  CHECK_EQ(decoded->cmd, uvpp::kKcpV2CmdPing);
+  CHECK_EQ(decoded->cmd, uvpp::kKcpCmdPing);
   CHECK_EQ(decoded->half_conv, ping.half_conv);
   CHECK_EQ(decoded->nonce, ping.nonce);
   CHECK(decoded->public_key == ping.public_key);
 
-  KcpV2ControlMessage pong;
-  pong.cmd = uvpp::kKcpV2CmdPong;
+  KcpControlMessage pong;
+  pong.cmd = uvpp::kKcpCmdPong;
   pong.half_conv = 0xCAFEBABE;
   pong.nonce = 9;
-  auto p = uvpp::EncodeKcpV2Control(pong);
+  auto p = uvpp::EncodeKcpControl(pong);
   CHECK(p);
-  auto pd = uvpp::DecodeKcpV2Control(AsBytes(*p));
+  auto pd = uvpp::DecodeKcpControl(AsBytes(*p));
   CHECK(pd);
-  CHECK_EQ(pd->cmd, uvpp::kKcpV2CmdPong);
+  CHECK_EQ(pd->cmd, uvpp::kKcpCmdPong);
   CHECK_EQ(pd->half_conv, std::uint32_t{0xCAFEBABE});
 
-  KcpV2ControlMessage confirm;
-  confirm.cmd = uvpp::kKcpV2CmdConfirm;
+  KcpControlMessage confirm;
+  confirm.cmd = uvpp::kKcpCmdConfirm;
   confirm.conv = 0x1122334455667788ull;
   confirm.data = "first-frame";
-  auto c = uvpp::EncodeKcpV2Control(confirm);
+  auto c = uvpp::EncodeKcpControl(confirm);
   CHECK(c);
   CHECK_EQ(c->size(), std::size_t{8 + 8 + confirm.data.size()});
 
-  KcpV2ControlMessage challenge;
-  challenge.cmd = uvpp::kKcpV2CmdPathChallenge;
+  KcpControlMessage challenge;
+  challenge.cmd = uvpp::kKcpCmdPathChallenge;
   challenge.conv = 0x1122334455667788ull;
   challenge.nonce = 0x0102030405060708ull;
-  auto ch = uvpp::EncodeKcpV2Control(challenge);
+  auto ch = uvpp::EncodeKcpControl(challenge);
   CHECK(ch);
-  auto chd = uvpp::DecodeKcpV2Control(AsBytes(*ch));
+  auto chd = uvpp::DecodeKcpControl(AsBytes(*ch));
   CHECK(chd);
   CHECK_EQ(chd->conv, challenge.conv);
   CHECK_EQ(chd->nonce, challenge.nonce);
@@ -307,32 +307,32 @@ UVPP_TEST(kcp_v2, control_frames_roundtrip_and_malformed) {
   // Malformed: wrong magic / version / length / unknown cmd.
   std::string bad = *encoded;
   bad[0] = static_cast<char>(bad[0] ^ 1);
-  CHECK(!uvpp::DecodeKcpV2Control(AsBytes(bad)));
+  CHECK(!uvpp::DecodeKcpControl(AsBytes(bad)));
   bad = *encoded;
   bad[4] = 2;
-  CHECK(!uvpp::DecodeKcpV2Control(AsBytes(bad)));
+  CHECK(!uvpp::DecodeKcpControl(AsBytes(bad)));
   bad = *encoded;
   bad.pop_back();
-  CHECK(!uvpp::DecodeKcpV2Control(AsBytes(bad)));
+  CHECK(!uvpp::DecodeKcpControl(AsBytes(bad)));
   bad = *encoded;
   bad[5] = static_cast<char>(0xEE);
-  auto unknown = uvpp::DecodeKcpV2Control(AsBytes(bad));
+  auto unknown = uvpp::DecodeKcpControl(AsBytes(bad));
   CHECK(unknown);
   CHECK_EQ(unknown->cmd, std::uint8_t{0xEE});
 
-  KcpV2ControlMessage huge;
-  huge.cmd = uvpp::kKcpV2CmdConfirm;
+  KcpControlMessage huge;
+  huge.cmd = uvpp::kKcpCmdConfirm;
   huge.data.assign(600, 'x');
-  CHECK(!uvpp::EncodeKcpV2Control(huge));
+  CHECK(!uvpp::EncodeKcpControl(huge));
 }
 
-UVPP_TEST(kcp_v2, allocator_csprng_increment_collision_and_reseed) {
+UVPP_TEST(kcp_protocol, allocator_csprng_increment_collision_and_reseed) {
   // Failing CSPRNG must fail closed at construction.
-  auto failed = KcpV2HalfAllocator::Create([](std::uint32_t*) { return static_cast<int>(UV_EIO); });
+  auto failed = KcpConvHalfAllocator::Create([](std::uint32_t*) { return static_cast<int>(UV_EIO); });
   CHECK(!failed);
 
   std::atomic<int> seed_calls{0};
-  auto alloc = KcpV2HalfAllocator::CreateWithSeed(100, [&](std::uint32_t* out) {
+  auto alloc = KcpConvHalfAllocator::CreateWithSeed(100, [&](std::uint32_t* out) {
     ++seed_calls;
     *out = 0xFFFFFFFEu;
     return 0;
@@ -357,7 +357,7 @@ UVPP_TEST(kcp_v2, allocator_csprng_increment_collision_and_reseed) {
 
   // Reseed boundary: capacity=2 -> third allocation reseeds and restarts at
   // seed+1; deterministic source makes the new seed observable.
-  auto small = KcpV2HalfAllocator::CreateWithSeed(
+  auto small = KcpConvHalfAllocator::CreateWithSeed(
       0xFFFFFFFFu, [&](std::uint32_t* out) {
         ++seed_calls;
         *out = 0xFFFFFFFEu;
@@ -376,7 +376,7 @@ UVPP_TEST(kcp_v2, allocator_csprng_increment_collision_and_reseed) {
   CHECK_EQ((*small)->seed(), std::uint32_t{0xFFFFFFFEu});
 
   // Duplicate on allocation is skipped: reseed lands on an already-active value.
-  auto dup = KcpV2HalfAllocator::CreateWithSeed(
+  auto dup = KcpConvHalfAllocator::CreateWithSeed(
       0x80000000u, [&](std::uint32_t* out) {
         *out = 0x80000001u;
         return 0;
@@ -393,7 +393,7 @@ UVPP_TEST(kcp_v2, allocator_csprng_increment_collision_and_reseed) {
   CHECK_EQ((*dup)->stats().dup_on_alloc, std::uint64_t{1});
 
   // Reseed CSPRNG failure fails closed: no allocation is returned.
-  auto fail_reseed = KcpV2HalfAllocator::CreateWithSeed(
+  auto fail_reseed = KcpConvHalfAllocator::CreateWithSeed(
       50, [&](std::uint32_t*) { return static_cast<int>(UV_EIO); }, 1);
   CHECK(fail_reseed);
   auto ok = (*fail_reseed)->Allocate();
@@ -404,8 +404,8 @@ UVPP_TEST(kcp_v2, allocator_csprng_increment_collision_and_reseed) {
   CHECK((*fail_reseed)->IsActive(*ok));
 }
 
-UVPP_TEST(kcp_v2, allocator_multithread_no_active_duplicates) {
-  auto alloc = KcpV2HalfAllocator::Create();
+UVPP_TEST(kcp_protocol, allocator_multithread_no_active_duplicates) {
+  auto alloc = KcpConvHalfAllocator::Create();
   CHECK(alloc);
   constexpr int kThreads = 8;
   constexpr int kPerThread = 150000;
@@ -433,8 +433,8 @@ UVPP_TEST(kcp_v2, allocator_multithread_no_active_duplicates) {
   CHECK_EQ((*alloc)->stats().active, total);
 }
 
-UVPP_TEST(kcp_v2, conv_space_high_low_independent_sets) {
-  auto space = KcpV2ConvSpace::CreateWithSeeds(10, 20);
+UVPP_TEST(kcp_protocol, conv_space_high_low_independent_sets) {
+  auto space = KcpConvSpace::CreateWithSeeds(10, 20);
   CHECK(space);
   auto h1 = (*space)->AllocateHigh();
   auto l1 = (*space)->AllocateLow();
@@ -452,33 +452,33 @@ UVPP_TEST(kcp_v2, conv_space_high_low_independent_sets) {
   CHECK_EQ((*space)->low_stats().seed, std::uint32_t{20});
 }
 
-UVPP_TEST(kcp_v2, negotiator_ping_pong_idempotency_rate_and_timeout) {
-  KcpV2NegotiatorOptions opts;
+UVPP_TEST(kcp_protocol, negotiator_ping_pong_idempotency_rate_and_timeout) {
+  KcpNegotiatorOptions opts;
   opts.local_public_key = "pub-B";
   opts.max_pending_pings = 2;
   // Deterministic seeds: high=11, low=22; next low allocation is 23.
   std::uint32_t seed_seq[] = {11, 22, 33, 44};
   int seed_i = 0;
-  auto neg = KcpV2Negotiator::Create(opts, [&](std::uint32_t* out) {
+  auto neg = KcpNegotiator::Create(opts, [&](std::uint32_t* out) {
     *out = seed_seq[seed_i++ % 4];
     return 0;
   });
   CHECK(neg);
 
-  KcpV2ControlMessage ping;
-  ping.cmd = uvpp::kKcpV2CmdPing;
+  KcpControlMessage ping;
+  ping.cmd = uvpp::kKcpCmdPing;
   ping.half_conv = 7;
   ping.nonce = 99;
   ping.public_key = "pub-A";
-  const auto ping_frame = uvpp::EncodeKcpV2Control(ping);
+  const auto ping_frame = uvpp::EncodeKcpControl(ping);
   CHECK(ping_frame);
   const Endpoint a = Ep("127.0.0.1", 5000);
 
   auto pong = (*neg)->HandlePing(AsBytes(*ping_frame), a, 1000);
   CHECK(pong);
-  auto pd = uvpp::DecodeKcpV2Control(AsBytes(*pong));
+  auto pd = uvpp::DecodeKcpControl(AsBytes(*pong));
   CHECK(pd);
-  CHECK_EQ(pd->cmd, uvpp::kKcpV2CmdPong);
+  CHECK_EQ(pd->cmd, uvpp::kKcpCmdPong);
   CHECK_EQ(pd->half_conv, std::uint32_t{23});
   CHECK_EQ(pd->nonce, std::uint64_t{99});
   CHECK_EQ(pd->public_key, std::string("pub-B"));
@@ -495,7 +495,7 @@ UVPP_TEST(kcp_v2, negotiator_ping_pong_idempotency_rate_and_timeout) {
   // After 5 s but within 10 s TTL: idempotent retransmit returns same conv_lo.
   auto pong2 = (*neg)->HandlePing(AsBytes(*ping_frame), a, 6000);
   CHECK(pong2);
-  auto pd2 = uvpp::DecodeKcpV2Control(AsBytes(*pong2));
+  auto pd2 = uvpp::DecodeKcpControl(AsBytes(*pong2));
   CHECK(pd2);
   CHECK_EQ(pd2->half_conv, std::uint32_t{23});
   CHECK_EQ((*neg)->stats().idempotent_hits, std::uint64_t{1});
@@ -503,7 +503,7 @@ UVPP_TEST(kcp_v2, negotiator_ping_pong_idempotency_rate_and_timeout) {
 
   // Same source, new nonce within 5 s of last accepted PING: rate limited.
   ping.nonce = 100;
-  const auto ping_new_nonce = uvpp::EncodeKcpV2Control(ping);
+  const auto ping_new_nonce = uvpp::EncodeKcpControl(ping);
   CHECK(ping_new_nonce);
   CHECK(!(*neg)->HandlePing(AsBytes(*ping_new_nonce), a, 7000));
 
@@ -515,7 +515,7 @@ UVPP_TEST(kcp_v2, negotiator_ping_pong_idempotency_rate_and_timeout) {
   CHECK_EQ((*neg)->PendingKeys(), std::size_t{2});
   const Endpoint c = Ep("127.0.0.1", 5002);
   ping.nonce = 101;
-  const auto ping_c = uvpp::EncodeKcpV2Control(ping);
+  const auto ping_c = uvpp::EncodeKcpControl(ping);
   CHECK(ping_c);
   CHECK(!(*neg)->HandlePing(AsBytes(*ping_c), c, 7000));
   CHECK((*neg)->stats().ping_queue_overflow >= 1);
@@ -539,7 +539,7 @@ UVPP_TEST(kcp_v2, negotiator_ping_pong_idempotency_rate_and_timeout) {
   CHECK((*neg)->stats().malformed >= 1);
 
   // Demux can aggregate node-wide counters from the shared negotiator/space.
-  KcpV2Demux aggregate;
+  KcpDemux aggregate;
   aggregate.SetNegotiator(*neg);
   aggregate.SetConvSpace((*neg)->space());
   aggregate.Sweep(30000);
@@ -548,10 +548,10 @@ UVPP_TEST(kcp_v2, negotiator_ping_pong_idempotency_rate_and_timeout) {
   CHECK_EQ(agg.half_open_timeout, (*neg)->stats().half_open_timeout);
 }
 
-UVPP_TEST(kcp_v2, negotiator_csprng_failure_is_silent) {
+UVPP_TEST(kcp_protocol, negotiator_csprng_failure_is_silent) {
   int calls = 0;
-  KcpV2NegotiatorOptions opts;
-  auto neg = KcpV2Negotiator::Create(opts, [&](std::uint32_t* out) {
+  KcpNegotiatorOptions opts;
+  auto neg = KcpNegotiator::Create(opts, [&](std::uint32_t* out) {
     // high/low creation succeed; low allocation's first seed is also creation.
     if (calls++ < 1) {
       *out = 7;
@@ -568,12 +568,12 @@ UVPP_TEST(kcp_v2, negotiator_csprng_failure_is_silent) {
   CHECK_EQ(calls, 2);
 }
 
-UVPP_TEST(kcp_v2, path_validator_challenge_rate_timeout_migration_amplification) {
+UVPP_TEST(kcp_protocol, path_validator_challenge_rate_timeout_migration_amplification) {
   Endpoint cur = Ep("127.0.0.1", 1000);
   std::vector<Endpoint> sent_to;
   std::vector<std::uint64_t> nonces;
-  KcpV2PathValidator validator(
-      KcpV2PathOptions{},
+  KcpPathValidator validator(
+      KcpPathOptions{},
       [&](const Endpoint& dst, std::span<const std::uint8_t> nonce_bytes) {
         sent_to.push_back(dst);
         CHECK_EQ(nonce_bytes.size(), std::size_t{8});
@@ -633,10 +633,10 @@ UVPP_TEST(kcp_v2, path_validator_challenge_rate_timeout_migration_amplification)
   CHECK(validator.stats().amplification_denied >= 1);
 
   // Candidate cap: at most 4 live; new ones evict the oldest.
-  KcpV2PathOptions cap_opts;
+  KcpPathOptions cap_opts;
   cap_opts.max_candidates = 2;
   cap_opts.challenge_interval = 0ms;
-  KcpV2PathValidator capped(cap_opts, [](const Endpoint&, std::span<const std::uint8_t>) {});
+  KcpPathValidator capped(cap_opts, [](const Endpoint&, std::span<const std::uint8_t>) {});
   capped.SetCurrentPath(cur);
   for (int i = 0; i < 4; ++i) {
     capped.ObserveIncoming(Ep("127.0.0.1", static_cast<unsigned short>(5000 + i)), 64,
@@ -646,7 +646,7 @@ UVPP_TEST(kcp_v2, path_validator_challenge_rate_timeout_migration_amplification)
   CHECK_EQ(capped.stats().candidates_evicted, std::uint64_t{2});
 
   // 30 s aging removes unanswered candidates.
-  KcpV2PathValidator aged;
+  KcpPathValidator aged;
   aged.SetCurrentPath(cur);
   aged.ObserveIncoming(Ep("127.0.0.1", 6000), 64, 0);
   CHECK_EQ(aged.stats().candidates, std::size_t{1});
@@ -655,14 +655,14 @@ UVPP_TEST(kcp_v2, path_validator_challenge_rate_timeout_migration_amplification)
   CHECK(aged.stats().challenge_fail >= 1);
 }
 
-UVPP_TEST(kcp_v2, demux_auth_before_state_and_path_validation) {
+UVPP_TEST(kcp_protocol, demux_auth_before_state_and_path_validation) {
   const Endpoint local = Ep("127.0.0.1", 9000);
   const Endpoint path_a = Ep("127.0.0.1", 1000);
   const Endpoint path_b = Ep("127.0.0.1", 2000);
   const std::uint64_t conv = 0x1122334455667788ull;
   auto provider = std::make_shared<FakeAead16>();
 
-  KcpV2SessionOptions cfg;
+  KcpSessionOptions cfg;
   cfg.conv = conv;
   cfg.ciphertext = true;
   cfg.frame = FrameConfig(true);
@@ -670,7 +670,7 @@ UVPP_TEST(kcp_v2, demux_auth_before_state_and_path_validation) {
   cfg.local = local;
   cfg.current_path = path_a;
 
-  KcpV2Demux demux;
+  KcpDemux demux;
   std::vector<std::string> inputs;
   std::vector<std::uint64_t> established;
   std::vector<std::string> challenges;
@@ -696,8 +696,8 @@ UVPP_TEST(kcp_v2, demux_auth_before_state_and_path_validation) {
 
   const std::string payload = "kcp-payload-123";
   auto make_frame = [&](const Endpoint& src, std::uint32_t sn) {
-    KcpV2Header h = Header(conv, sn);
-    auto f = uvpp::EncodeKcpV2Frame(
+    KcpWireHeader h = Header(conv, sn);
+    auto f = uvpp::EncodeKcpFrame(
         h, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(payload.data()),
                                          payload.size()),
         src, local, cfg.frame, 0);
@@ -713,8 +713,8 @@ UVPP_TEST(kcp_v2, demux_auth_before_state_and_path_validation) {
 
   // Unknown conv data increments conv_unknown.
   auto unknown = make_frame(path_a, 1);
-  std::uint8_t conv9[uvpp::kKcpV2HeaderSize] = {};
-  uvpp::EncodeKcpV2Header(Header(conv + 1, 1), conv9);
+  std::uint8_t conv9[uvpp::kKcpWireHeaderSize] = {};
+  uvpp::EncodeKcpWireHeader(Header(conv + 1, 1), conv9);
   std::memcpy(unknown.data(), conv9, 8);
   demux.OnDatagram(AsBytes(unknown), path_a, local, 20);
   CHECK_EQ(demux.stats().conv_unknown, std::uint64_t{1});
@@ -748,22 +748,22 @@ UVPP_TEST(kcp_v2, demux_auth_before_state_and_path_validation) {
   CHECK_EQ(inputs.size(), std::size_t{2});
   CHECK_EQ(challenges.size(), std::size_t{1});
   CHECK(demux.FindSession(conv)->current_path == path_a);
-  auto ch = uvpp::DecodeKcpV2Control(AsBytes(challenges[0]));
+  auto ch = uvpp::DecodeKcpControl(AsBytes(challenges[0]));
   CHECK(ch);
-  CHECK_EQ(ch->cmd, uvpp::kKcpV2CmdPathChallenge);
+  CHECK_EQ(ch->cmd, uvpp::kKcpCmdPathChallenge);
   CHECK_EQ(ch->conv, conv);
 
-  KcpV2ControlMessage response;
-  response.cmd = uvpp::kKcpV2CmdPathResponse;
+  KcpControlMessage response;
+  response.cmd = uvpp::kKcpCmdPathResponse;
   response.conv = conv;
   response.nonce = ch->nonce ^ 1;
-  auto bad_resp = uvpp::EncodeKcpV2Control(response);
+  auto bad_resp = uvpp::EncodeKcpControl(response);
   CHECK(bad_resp);
   demux.OnDatagram(AsBytes(*bad_resp), path_b, local, 60);
   CHECK(demux.FindSession(conv)->current_path == path_a);
 
   response.nonce = ch->nonce;
-  auto resp = uvpp::EncodeKcpV2Control(response);
+  auto resp = uvpp::EncodeKcpControl(response);
   CHECK(resp);
   demux.OnDatagram(AsBytes(*resp), path_b, local, 70);
   CHECK(demux.FindSession(conv)->current_path == path_b);
@@ -776,17 +776,17 @@ UVPP_TEST(kcp_v2, demux_auth_before_state_and_path_validation) {
 
   // Incoming PATH_CHALLENGE from the peer is answered with a matching
   // PATH_RESPONSE (echoed nonce, same conv).
-  KcpV2ControlMessage incoming_challenge;
-  incoming_challenge.cmd = uvpp::kKcpV2CmdPathChallenge;
+  KcpControlMessage incoming_challenge;
+  incoming_challenge.cmd = uvpp::kKcpCmdPathChallenge;
   incoming_challenge.conv = conv;
   incoming_challenge.nonce = 0x0A0B0C0D0E0F1011ull;
-  auto enc_challenge = uvpp::EncodeKcpV2Control(incoming_challenge);
+  auto enc_challenge = uvpp::EncodeKcpControl(incoming_challenge);
   CHECK(enc_challenge);
   demux.OnDatagram(AsBytes(*enc_challenge), path_b, local, 85);
   CHECK_EQ(replies.size(), std::size_t{1});
-  auto echoed = uvpp::DecodeKcpV2Control(AsBytes(replies[0]));
+  auto echoed = uvpp::DecodeKcpControl(AsBytes(replies[0]));
   CHECK(echoed);
-  CHECK_EQ(echoed->cmd, uvpp::kKcpV2CmdPathResponse);
+  CHECK_EQ(echoed->cmd, uvpp::kKcpCmdPathResponse);
   CHECK_EQ(echoed->conv, conv);
   CHECK_EQ(echoed->nonce, incoming_challenge.nonce);
 
@@ -794,20 +794,20 @@ UVPP_TEST(kcp_v2, demux_auth_before_state_and_path_validation) {
   // responder's PONG is handed to the reply sender.
   demux.SetNegotiationCallback([&](std::span<const std::uint8_t>, const Endpoint& src,
                                    std::uint64_t) -> std::optional<std::string> {
-    KcpV2ControlMessage pong;
-    pong.cmd = uvpp::kKcpV2CmdPong;
+    KcpControlMessage pong;
+    pong.cmd = uvpp::kKcpCmdPong;
     pong.half_conv = 77;
     pong.nonce = 123;
-    auto encoded = uvpp::EncodeKcpV2Control(pong);
+    auto encoded = uvpp::EncodeKcpControl(pong);
     CHECK(encoded);
     CHECK(src == path_b);
     return *encoded;
   });
-  KcpV2ControlMessage ping;
-  ping.cmd = uvpp::kKcpV2CmdPing;
+  KcpControlMessage ping;
+  ping.cmd = uvpp::kKcpCmdPing;
   ping.half_conv = 7;
   ping.nonce = 123;
-  auto ping_frame = uvpp::EncodeKcpV2Control(ping);
+  auto ping_frame = uvpp::EncodeKcpControl(ping);
   CHECK(ping_frame);
   demux.OnDatagram(AsBytes(*ping_frame), path_b, local, 90);
   CHECK_EQ(replies.size(), std::size_t{2});
@@ -820,14 +820,14 @@ UVPP_TEST(kcp_v2, demux_auth_before_state_and_path_validation) {
   CHECK_EQ(demux.stats().malformed, std::uint64_t{1});
 }
 
-UVPP_TEST(kcp_v2, demux_plaintext_migration_policy) {
+UVPP_TEST(kcp_protocol, demux_plaintext_migration_policy) {
   const Endpoint local = Ep("127.0.0.1", 9000);
   const Endpoint path_a = Ep("127.0.0.1", 1000);
   const Endpoint path_b = Ep("127.0.0.1", 2000);
   const std::string payload = "plain-kcp";
 
-  auto add_session = [&](KcpV2Demux& demux, std::uint64_t conv, bool auto_migrate) {
-    KcpV2SessionOptions cfg;
+  auto add_session = [&](KcpDemux& demux, std::uint64_t conv, bool auto_migrate) {
+    KcpSessionOptions cfg;
     cfg.conv = conv;
     cfg.ciphertext = false;
     cfg.frame = FrameConfig(false);
@@ -837,7 +837,7 @@ UVPP_TEST(kcp_v2, demux_plaintext_migration_policy) {
     CHECK(demux.AddSession(cfg));
   };
 
-  KcpV2Demux demux;
+  KcpDemux demux;
   add_session(demux, 42, false);
   add_session(demux, 43, true);
   std::vector<std::uint64_t> inputs;
@@ -851,7 +851,7 @@ UVPP_TEST(kcp_v2, demux_plaintext_migration_policy) {
   });
 
   auto frame = [&](std::uint64_t conv, std::uint32_t sn, const Endpoint& src) {
-    auto f = uvpp::EncodeKcpV2Frame(
+    auto f = uvpp::EncodeKcpFrame(
         Header(conv, sn),
         std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(payload.data()),
                                       payload.size()),
@@ -882,13 +882,13 @@ UVPP_TEST(kcp_v2, demux_plaintext_migration_policy) {
   CHECK(demux.FindSession(43)->current_path == path_a);
 }
 
-UVPP_TEST(kcp_v2, demux_path_response_unknown_conv_and_reply_errors) {
-  KcpV2Demux demux;
-  KcpV2ControlMessage response;
-  response.cmd = uvpp::kKcpV2CmdPathResponse;
+UVPP_TEST(kcp_protocol, demux_path_response_unknown_conv_and_reply_errors) {
+  KcpDemux demux;
+  KcpControlMessage response;
+  response.cmd = uvpp::kKcpCmdPathResponse;
   response.conv = 0x1122334455667788ull;
   response.nonce = 1;
-  auto r = uvpp::EncodeKcpV2Control(response);
+  auto r = uvpp::EncodeKcpControl(response);
   CHECK(r);
   demux.OnDatagram(AsBytes(*r), Ep("127.0.0.1", 1000), Ep("127.0.0.1", 9000), 1);
   CHECK_EQ(demux.stats().conv_unknown, std::uint64_t{1});

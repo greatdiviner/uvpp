@@ -70,7 +70,6 @@ struct TlsOptions {
   std::shared_ptr<TlsContext> context;
 };
 
-using TlsConfig [[deprecated("use TlsOptions")]] = TlsOptions;
 
 class Timeout;
 class RedirectDialer;

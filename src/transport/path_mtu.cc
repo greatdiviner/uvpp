@@ -79,7 +79,13 @@ void PathMtu::OnProbeResult(std::size_t probe_size, bool success, std::uint64_t 
 }
 
 int PathMtu::Apply(KcpStream& stream) const {
+#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
   return stream.SetMtu(static_cast<int>(current_mtu_));
+#else
+  // Trim build (`-DUVPP_KCP=OFF`): there is no KCP MTU to set.
+  (void)stream;
+  return UV_ENOTSUP;
+#endif
 }
 
 int SetDontFragment(Udp& socket, bool enable) noexcept {

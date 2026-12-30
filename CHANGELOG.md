@@ -1,3 +1,34 @@
+## 7.0.0 — 2026-12-31
+
+### 破坏性：KCP 协议头按层拆分、符号去版本号、删除全部 deprecated 别名
+
+- **KCP 协议头按层拆分**（`kcp.h` 保持 socket-free 的 ARQ 引擎不动）：
+  - `transport/kcp_wire.h`：29 字节线格式的唯一真相源（`KcpWireHeader`、`Encode/DecodeKcpWireHeader`、
+    `kKcpWireHeaderSize`/`kKcpFrameTagSize`/`kKcpMinFrameSize`、`UVK2` 控制帧常量、`IsKcpControlFrame`），
+    零依赖、无特性宏守卫，`kcp.h` 与协议层共用同一份布局知识；
+  - `transport/kcp_frame.h`：明文/密文帧与 `header||src||dst` AAD；
+  - `transport/kcp_conv.h`：conv64 半位分配器与 `KcpConvStats`；
+  - `transport/kcp_handshake.h`：`UVK2` 控制帧编解与 `KcpNegotiator`；
+  - `transport/kcp_session.h`：`KcpPathValidator` 与认证优先 `KcpDemux`；
+  - 原 `transport/kcp_v2.h` / `src/transport/kcp_v2.cc` 删除，实现拆为
+    `src/transport/kcp_{wire,frame,conv,handshake,session}.cc` + 共享内部头 `detail/kcp_bytes_internal.h`。
+- **符号名去掉 `V2` 版本号**：`KcpV2Header→KcpWireHeader`、`KcpV2Keys→KcpFrameKeys`、
+  `KcpV2DecodedFrame→KcpDecodedFrame`、`KcpV2AllocatorStats→KcpConvStats`、`KcpV2HalfAllocator→KcpConvHalfAllocator`、
+  `KcpV2ConvSpace→KcpConvSpace`、`KcpV2ControlMessage→KcpControlMessage`、`KcpV2Negotiator*→KcpNegotiator*`、
+  `KcpV2Path*→KcpPath*`、`KcpV2Session*→KcpSession*`、`KcpV2Stats→KcpSessionStats`、`KcpV2Demux→KcpDemux`；
+  常量 `kKcpV2*→kKcp*`，`kKcpHeaderSize` 统一为 `kKcpWireHeaderSize`。`KcpConn` 的 flush 拆帧改用
+  `DecodeKcpWireHeader`，不再手写 `p + 25` 偏移。
+- **删除全部 `[[deprecated]]` 兼容层（185 处）**：164 个旧名 `using` 别名（`P2p*`/`Signaling*` 前缀、
+  `*Config`/`*Policy` 选项名、44 个 snake_case 类型）+ 21 个 snake_case 谓词方法（`is_ip()`、`has_psk()`、
+  `supports_ranges()` 等）。uvpp 不承诺向后兼容，公共 API 只保留规范名，仓库内调用点、示例、测试与文档同步改写。
+- **文档与测试更名**：`docs/DESIGN_KCP_V2.md` → `docs/DESIGN_KCP_PROTOCOL.md`；
+  `tests/unit/transport/test_kcp_v2{,_conn}.cc` → `test_kcp_protocol{,_conn}.cc`（套件名 `kcp_protocol`）。
+- **裁剪构型显式 fail-closed**：`UVPP_KCP=OFF` 时 `StreamClient::DialKcp`、`StreamServer::ListenKcp`、
+  `p2p::Socket::{SetKcpServer,AcceptKcp,DialKcp}`、`PathMtu::Apply(KcpStream&)` 保留签名但返回 `UV_ENOTSUP`，
+  `p2p::Socket` 收包 hub 不再对未知报文误配 KCP 会话；KCP 专属测试用例按 `UVPP_HAS_KCP` 条件注册。
+- **验证**：`uvpp_tests` 1379 项全绿（Release）；`UVPP_KCP=OFF`（Release，`-DUVPP_TLS=ON`）1288 项全绿；
+  `check_layers.py`、`check_public_api_style.py`、`check_include_guards.py` 通过。
+
 ## 6.7.0 — 2026-12-31
 
 ### 日志性能：时间戳改走内核粗粒度时钟（全链路最高 13 倍）
@@ -214,10 +245,10 @@
     实现分别位于 `src/transport/stream_adapters.cc` 与新增 `src/transport/connect_awaiters.cc`；
   - `core/stream.h`、`core/coro_io.h` 不再包含任何 transport 头。
 - **删除转发头**：移除 `transport/transport.h`、`transport_{address,context,manager,node}.h`，调用方直接包含具体头。
-- **命名规范化（旧名保留 deprecated 别名）**：
+- **命名规范化（旧名当时保留 deprecated 别名，7.0.0 已全部删除）**：
   - 44 个 snake_case 类型改 PascalCase，20 个 snake_case 谓词方法改 PascalCase；
   - 113 个 `P2p*`/`Signaling*`/`Pcdn*` 模块前缀去重（`QuicBackend`、`RaceClient`、`Packet`、`UserId` 等）；
-  - 选项结构统一 `*Options`（`TlsOptions`、`LoggerOptions`、`LinkQualityOptions`、`KcpV2FrameOptions`、`fec::Options` 等）；
+  - 选项结构统一 `*Options`（`TlsOptions`、`LoggerOptions`、`LinkQualityOptions`、`KcpFrameOptions`、`fec::Options` 等）；
   - `signaling::UserId` 由 `std::string` 别名升级为强类型 `struct UserId`。
 - **命名空间归位**：`signaling/discovery.h` 的 `Discovery*` / `NodeProvider` 迁入 `uvpp::signaling`，
   `uvpp::transport::*` 保留兼容 `using` 别名。
@@ -422,9 +453,9 @@
   后续候选还包括模块级 Logger / 路由感知 `Enabled`、运行时按模块调级别、`EVERY_N` 取模优化与 Fatal 自动 Flush 语义。
 ## 5.104.0 — 2026-12-30
 
-### 新增：客户端竞速对齐 `signaling::SignalingRaceClient`（PLAN-SIGNALING §14 L5）
+### 新增：客户端竞速对齐 `signaling::RaceClient`（PLAN-SIGNALING §14 L5）
 
-- **扩展策略**：`SignalingRacePolicy` 增加 `handshake_timeout=3s`、`register_timeout=5s`、
+- **扩展策略**：`RacePolicy` 增加 `handshake_timeout=3s`、`register_timeout=5s`、
   `race_collect_window=50ms`、`max_race_candidates=4`、`circuit_breaker_failure_threshold=5`、
   `circuit_breaker_window=30s`、`circuit_breaker_half_open_after=30s`、
   `good_horse_consecutive_wins=3`、`good_horse_improvement_ratio=0.8`、`good_horse_sample_window=16`。
@@ -439,7 +470,7 @@
   不参与排名），败者绝不 Register；冠军 Register 失败时关闭其连接并按其 `race_ms` 顺序对剩余已完成
   Handshake 的候选依次 Register；全部失败则关闭所有流并返回最后一个错误；支持 `CancelToken` 取消，
   取消时关闭全部已收集流并返回 `UV_ECANCELED`。
-- **熔断**：`SignalingCircuitBreaker` 按稳定 endpoint+transport 键统计滑动窗口失败（默认 5 次/30 s），
+- **熔断**：`CircuitBreaker` 按稳定 endpoint+transport 键统计滑动窗口失败（默认 5 次/30 s），
   达到阈值进入 Open；冷却后半开只放行一个探测（并发调用拒绝），成功回 Closed、失败重新计时 Open；
   熔断打开时跳过候选并记录 `kCircuitOpen`/`UV_EAGAIN` 与 `circuit_open_rejects` 统计。
 - **好马探测**：`ProbeGoodHorse` 只做传输建连+Handshake，绝不发送 Register；记录每候选滚动质量
@@ -449,7 +480,7 @@
 - **默认协议实现**：`DefaultHandshakeHandler` / `DefaultRegisterHandler` 基于 Stream + L1 wire 编解码
   （TCP 4 字节长度前缀、WSS/QUIC 整帧），请求头携带 packet_id/version/type/request_id/timestamp_ms，
   服务端 Error 包按 ErrorCode 映射为 libuv 错误码；可注入自定义回调替换，便于测试与特殊接入方式。
-- **统计与测试**：`SignalingRaceStats` 覆盖 races、熔断跳过/半开探测/打开、各阶段失败、注册尝试/成功、
+- **统计与测试**：`RaceStats` 覆盖 races、熔断跳过/半开探测/打开、各阶段失败、注册尝试/成功、
   败者流关闭、好马探测/切换等计数。6 项新测试覆盖熔断阈值/滑动窗口/半开恢复、创建与候选校验、
   两阶段排名与败者不注册、冠军注册失败回退顺序与全失败关闭、熔断跳过与半开恢复、好马三连优切换
   且探测不 Register。默认构型 1332 tests / 0 failed；vendored Protobuf 构型 1367 tests / 0 failed。
@@ -668,7 +699,7 @@
 ### 新增：信令对外协议层 `signaling::wire`（PLAN-SIGNALING §14 L1）
 
 - **规范源 .proto 两份**：`proto/signaling/v1/signaling.proto`（`uvpp.signaling.v1`：TransportType /
-  PacketType / ErrorCode 三枚举 + `SignalingHeader/SignalingPacket` 与 Handshake/Register/Heartbeat/
+  PacketType / ErrorCode 三枚举 + `Header/Packet` 与 Handshake/Register/Heartbeat/
   Endpoint/MigrateNotify/KickNotify/ConfigPush/Ack/Error/PushDeliver 全部消息体）与
   `proto/tenant/v1/tenant.proto`（`uvpp.tenant.v1`：`TenantHeader/TenantPacket`）；两包纳入
   `scripts/ci/check_proto_frozen.py`（新增锁 `proto/lock/signaling_v1_signaling.lock`、
@@ -848,7 +879,7 @@
 
 ### 注意
 
-- signaling 的 TLV 体**一个字节都没动**：所有 S6/S6b 用例无需改动；整体迁移留给 L1（`SignalingPacket`）那一批。
+- signaling 的 TLV 体**一个字节都没动**：所有 S6/S6b 用例无需改动；整体迁移留给 L1（`Packet`）那一批。
 - 位表不统一：改动任一边的位号都是破坏性变更，映射表写在 `signaling_wire_proto.h` 头注释里。
 
 ## 5.86.1 — 2026-12-30
@@ -1280,7 +1311,7 @@
   独立的 ACK 报文，每个都要走一遍 owner socket 的写+喂路径。同窗口 A/B（16 MiB、16 KiB 分块、
   5 轮交替）：报文 22 442 → 16 012、wire/pay 1.070 → 1.045、cpu-ms/MiB 11.2 → 7.7
   （吞吐 87.6 → 125.8 MiB/s），相对 picoquic 从 1.5x 提升到 ~1.7x。
-  新增 `P2pNgtcp2Options::ack_thresh`（默认 16，0 = ngtcp2 默认 2）；代价是丢包下 ACK 信号变慢，
+  新增 `Ngtcp2Options::ack_thresh`（默认 16，0 = ngtcp2 默认 2）；代价是丢包下 ACK 信号变慢，
   小报文/弱网可设回 2。README 双语选型表与 `docs/QUIC-SHARED-SOCKET.md` 第八节同步刷新。
 - **libuv 进 `third_party/libuv`**：新增 git submodule 固定到 v1.53.0，`UVPP_LIBUV_PROVIDER=auto`
   在 submodule 存在时直接在树内构建（沿用既有 vendored 分支），未初始化时仍回退 FetchContent；
@@ -1307,7 +1338,7 @@
 - **移除 xquic 后端**（`P2pXquicBackend`、`UVPP_XQUIC*` / `UVPP_BORINGSSL_*` CMake 选项与配置、
   `tests/unit/p2p/test_xquic_backend.cc`、bench 中的 xquic 分支）：三后端横评里 xquic 的 CPU 代价
   是 ngtcp2 的 3.60x（9.9 MiB/s、100.0 ms、无主动路径迁移），保留它只会把 BoringSSL 带进构建。
-  `P2pQuicBackend` 只保留 picoquic 与 ngtcp2 两个后端；README 双语选型小节与
+  `QuicBackend` 只保留 picoquic 与 ngtcp2 两个后端；README 双语选型小节与
   `docs/QUIC-SHARED-SOCKET.md` 同步更新（选型数据保留，xquic 一节标注为已移除）。
 - **外部依赖 submodule 化**：新增 `third_party/picotls`（h2o/picotls @ e446233b）、
   `third_party/picoquic`（private-octopus/picoquic @ 88da9a44）、`third_party/ngtcp2`

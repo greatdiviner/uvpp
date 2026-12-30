@@ -47,7 +47,7 @@ LengthPrefixedOptions Frames() {
 /// this build actually has. With both off the stack is empty and `Build` hands the
 /// codec back untouched - the same demo then runs over plain frames, which is the
 /// point of putting the knob in one struct.
-filter::Stack Config() {
+filter::Stack Pipeline() {
   filter::Stack stack;
 #ifdef UVPP_HAS_ZLIB
   stack.compressor = filter::Compressor::kDeflate;  // raw DEFLATE, level 6
@@ -89,8 +89,8 @@ Task<Result<void>> Echo(std::shared_ptr<Codec> codec) {
 Task<Result<void>> MemoryRun() {
   auto wire = MockStream::CreatePair(Loop::Current());
   int error = 0;
-  auto server = filter::Build(LengthPrefixedCodec::Create(wire.server, Frames()), Config(), &error);
-  auto client = filter::Build(LengthPrefixedCodec::Create(wire.client, Frames()), Config(), &error);
+  auto server = filter::Build(LengthPrefixedCodec::Create(wire.server, Frames()), Pipeline(), &error);
+  auto client = filter::Build(LengthPrefixedCodec::Create(wire.client, Frames()), Pipeline(), &error);
   if (server == nullptr || client == nullptr) co_return uvpp::Error(error != 0 ? error : UV_EINVAL);
 
   UVPP_GO(Loop::Current(), Echo(server));
@@ -134,7 +134,7 @@ Task<void> Demo(std::atomic<int>* finished) {
                                         int error = 0;
                                         auto codec = filter::Build(
                                             LengthPrefixedCodec::Create(stream, Frames()),
-                                            Config(), &error);
+                                            Pipeline(), &error);
                                         if (codec == nullptr) co_return;
                                         (void)co_await Echo(codec);
                                       }));
@@ -151,7 +151,7 @@ Task<void> Demo(std::atomic<int>* finished) {
       if (!connected) {
         std::fprintf(stderr, "connect: %s\n", uvpp::StrError(connected.error()).c_str());
       } else {
-        auto codec = filter::Build(LengthPrefixedCodec::Create(raw, Frames()), Config(), &error);
+        auto codec = filter::Build(LengthPrefixedCodec::Create(raw, Frames()), Pipeline(), &error);
         if (codec != nullptr) {
           const std::string tcp_messages[] = {"over tcp", std::string(1000, 'z')};
           for (const std::string& message : tcp_messages) {

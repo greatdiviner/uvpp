@@ -245,7 +245,6 @@ class UVPP_API Connection {
 
   std::shared_ptr<Stream> stream() const;
   bool IsClient() const;
-  [[deprecated("use IsClient")]] bool is_client() const { return IsClient(); }
   /// True once a close frame was read or written; no further messages flow.
   bool closed() const;
   /// True when `permessage-deflate` was negotiated for this connection.

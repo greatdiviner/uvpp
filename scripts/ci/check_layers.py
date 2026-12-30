@@ -29,7 +29,7 @@ MODULES = {
     'transport': [
         'access_policy', 'address', 'capabilities', 'connection_state', 'context', 'datagram',
         'detail/accept_slot', 'dialer', 'dtls', 'kcp', 'kcp_auth', 'kcp_migration', 'kcp_stream',
-        'kcp_v2', 'kind', 'manager', 'metrics', 'migration', 'node', 'path_mtu', 'path_set',
+        'kcp_conv', 'kcp_frame', 'kcp_handshake', 'kcp_session', 'kcp_wire', 'kind', 'manager', 'metrics', 'migration', 'node', 'path_mtu', 'path_set',
         'pipe', 'pipe_stream', 'qos_policy', 'security_profile', 'service', 'stream_adapter',
         'stream_client', 'stream_server', 'tcp', 'tcp_stream', 'tls', 'transport_router',
         'transports', 'udp',

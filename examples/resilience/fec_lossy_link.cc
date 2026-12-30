@@ -98,7 +98,7 @@ struct Totals {
 void RunPhase(const Phase& phase, Rng* rng, const fec::Policy& policy,
               fec::LossEstimator* estimator, Totals* totals) {
   int error = 0;
-  fec::Config send_config;
+  fec::Options send_config;
   send_config.scheme = fec::Scheme::kReedSolomon;
   send_config.source_symbols = 8;
   send_config.repair_symbols = 0;  // start optimistic, add redundancy when it hurts
@@ -110,7 +110,7 @@ void RunPhase(const Phase& phase, Rng* rng, const fec::Policy& policy,
     return;
   }
 
-  fec::Config recv_config;
+  fec::Options recv_config;
   recv_config.max_buffered_blocks = 32;
   auto receiver = Receiver::Create(recv_config, &error);
   if (receiver == nullptr) {
@@ -168,7 +168,7 @@ void RunPhase(const Phase& phase, Rng* rng, const fec::Policy& policy,
 
     fec::Feedback feedback;
     feedback.loss_rate = estimator->rate();
-    const fec::Config tuned = fec::RecommendedConfig(policy, send_config, feedback);
+    const fec::Options tuned = fec::RecommendedConfig(policy, send_config, feedback);
     if (tuned.source_symbols != send_config.source_symbols ||
         tuned.repair_symbols != send_config.repair_symbols) {
       (void)sender->SetConfig(tuned);  // takes effect from the next block

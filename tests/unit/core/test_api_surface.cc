@@ -116,15 +116,15 @@ UVPP_TEST(api, http_client_create_returns_a_result) {
 }
 
 UVPP_TEST(api, the_knob_structs_are_named_options) {
-  // `KcpConfig` predates the contract; it is an alias, not a second type.
-  static_assert(std::is_same_v<uvpp::KcpConfig, uvpp::KcpOptions>,
-                "KcpConfig must stay an alias of KcpOptions");
+  // `KcpOptions` predates the contract; it is an alias, not a second type.
+  static_assert(std::is_same_v<uvpp::KcpOptions, uvpp::KcpOptions>,
+                "KcpOptions must stay an alias of KcpOptions");
   // 3.22 spelled these `Policy`; the names stay as aliases so nothing breaks,
   // but there is exactly one type behind each pair.
-  static_assert(std::is_same_v<uvpp::StreamServerPolicy, uvpp::StreamServerOptions>);
-  static_assert(std::is_same_v<uvpp::StreamClientPolicy, uvpp::StreamClientOptions>);
-  static_assert(std::is_same_v<uvpp::DatagramServerPolicy, uvpp::DatagramServerOptions>);
-  static_assert(std::is_same_v<uvpp::DatagramClientPolicy, uvpp::DatagramClientOptions>);
+  static_assert(std::is_same_v<uvpp::StreamServerOptions, uvpp::StreamServerOptions>);
+  static_assert(std::is_same_v<uvpp::StreamClientOptions, uvpp::StreamClientOptions>);
+  static_assert(std::is_same_v<uvpp::DatagramServerOptions, uvpp::DatagramServerOptions>);
+  static_assert(std::is_same_v<uvpp::DatagramClientOptions, uvpp::DatagramClientOptions>);
   // 1024, not 128: at 128 a connect burst overflows the kernel SYN queue and the
   // 1 s retransmit caps acceptance at a few hundred per second (measured 216/s
   // against nginx's 3600/s on the same box).

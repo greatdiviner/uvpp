@@ -70,7 +70,6 @@ struct UVPP_API Options {
   /// 未知报文限速桶容量（突发）。<= 0 时取 `max(rate * 0.01, 1.0)`。
   double unknown_burst = 500.0;
 };
-using P2pOptions [[deprecated("use Options")]] = Options;
 
 struct UVPP_API Stats {
   std::uint64_t datagrams = 0;
@@ -86,7 +85,6 @@ struct UVPP_API Stats {
   /// 被未知报文令牌桶拦下的数量（这些报文同时仍计入 `unknown`）。
   std::uint64_t unknown_rate_limited = 0;
 };
-using P2pStats [[deprecated("use Stats")]] = Stats;
 
 /// 大响应源地址校验（无状态 cookie，防 UDP 放大/反射）。
 ///

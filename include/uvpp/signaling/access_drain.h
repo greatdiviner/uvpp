@@ -1,5 +1,6 @@
 // uvpp - Access 排空与滚动升级（任务书 v1.1 §7.4 / §10；PLAN-SIGNALING §14 L7）。
 //
+// SPDX-License-Identifier: MIT
 // L2 的 `AccessServer` 只会在 `Shutdown()` 里「先关监听再关连接」，L7 要补的是
 // **可排空迁移**这一条生产路径：
 //
@@ -28,7 +29,6 @@
 // `LocalConnectionTable` 与 `SendQueue`）；`AccessLifecycle` 只存纯数据，可在
 // 任意线程读 `phase()`（写入仍应在 loop 线程）。
 //
-// SPDX-License-Identifier: MIT
 
 #pragma once
 

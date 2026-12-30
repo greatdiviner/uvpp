@@ -43,7 +43,6 @@ struct UVPP_API X25519KeyPair {
   std::string private_key;
   std::string public_key;
 };
-using P2pX25519KeyPair [[deprecated("use X25519KeyPair")]] = X25519KeyPair;
 
 
 /// Generates an ephemeral X25519 key pair using OpenSSL CSPRNG.
@@ -80,7 +79,6 @@ struct UVPP_API KeySchedule {
     return initiator ? responder_to_initiator : initiator_to_responder;
   }
 };
-using P2pKeySchedule [[deprecated("use KeySchedule")]] = KeySchedule;
 
 
 struct UVPP_API KeyScheduleInput {
@@ -94,7 +92,6 @@ struct UVPP_API KeyScheduleInput {
   /// Binds the schedule to one negotiation session.
   std::uint64_t session_id = 0;
 };
-using P2pKeyScheduleInput [[deprecated("use KeyScheduleInput")]] = KeyScheduleInput;
 
 
 /// X25519 + HKDF-SHA256 key schedule.  Both peers compute the same values from
@@ -134,7 +131,6 @@ class UVPP_API AeadAuthProvider final : public KcpAuthProvider {
       : base_key_(base_key) {}
   std::array<std::uint8_t, kP2pKeyBytes> base_key_{};
 };
-using P2pAeadAuthProvider [[deprecated("use AeadAuthProvider")]] = AeadAuthProvider;
 
 #endif  // UVPP_HAS_KCP_CONV_MIGRATION
 

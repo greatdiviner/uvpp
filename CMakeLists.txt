@@ -172,7 +172,7 @@ option(UVPP_KCP
   "Build the KCP transport core (uvpp::KcpConn / uvpp::KcpStream); vendors MIT-licensed ikcp"
   ON)
 option(UVPP_KCP_CONV_MIGRATION
-  "Build the KCP 64-bit conv protocol core (KcpV2Frame/Demux/Negotiator/PathValidator) and migration envelope; no 32-bit conv path"
+  "Build the KCP 64-bit conv protocol core (KcpWireHeader/KcpFrame/KcpDemux/KcpNegotiator/KcpPathValidator) and migration envelope; no 32-bit conv path"
   ON)
 option(UVPP_P2P_NEGOTIATION
   "Build the unified P2P negotiation layer (UVNP messages, selection, signaling transport race)"
@@ -230,12 +230,12 @@ option(UVPP_DTLS
   "Build the optional DTLS 1.2 datagram security session (uvpp::DtlsSession); needs UVPP_TLS=ON"
   OFF)
 option(UVPP_PICOQUIC
-  "Build the picoquic P2P QUIC backend (uvpp::p2p::P2pPicoquicBackend); needs picoquic.h + libpicotls"
+  "Build the picoquic P2P QUIC backend (uvpp::p2p::PicoquicBackend); needs picoquic.h + libpicotls"
   OFF)
 set(UVPP_PICOQUIC_ROOT "" CACHE PATH
     "picoquic install prefix (include/ + lib/libpicoquic-core.a + libpicotls-*.a) when UVPP_PICOQUIC=ON")
 option(UVPP_NGTCP2
-  "Build the ngtcp2 P2P QUIC backend (uvpp::p2p::P2pNgtcp2Backend); needs ngtcp2.h + libpicotls"
+  "Build the ngtcp2 P2P QUIC backend (uvpp::p2p::Ngtcp2Backend); needs ngtcp2.h + libpicotls"
   OFF)
 set(UVPP_NGTCP2_ROOT "" CACHE PATH
     "ngtcp2 prefix/tree (include/ + lib/libngtcp2.a + libngtcp2_crypto_picotls.a) when UVPP_NGTCP2=ON")
@@ -2052,8 +2052,8 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_KCP)
     target_sources(uvpp_tests PRIVATE tests/unit/transport/test_kcp.cc tests/unit/transport/test_kcp_stream.cc)
     if(UVPP_KCP_CONV_MIGRATION)
-      target_sources(uvpp_tests PRIVATE tests/unit/transport/test_kcp_migration.cc tests/unit/transport/test_kcp_v2.cc
-                                       tests/unit/transport/test_kcp_v2_conn.cc)
+      target_sources(uvpp_tests PRIVATE tests/unit/transport/test_kcp_migration.cc tests/unit/transport/test_kcp_protocol.cc
+                                       tests/unit/transport/test_kcp_protocol_conn.cc)
     endif()
   endif()
   if(UVPP_P2P_NEGOTIATION)

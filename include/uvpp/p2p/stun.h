@@ -265,7 +265,6 @@ class UVPP_API Message {
 
   /// 有没有 MESSAGE-INTEGRITY（0x0008）或 MESSAGE-INTEGRITY-SHA256（0x001C）。
   bool HasMessageIntegrity() const noexcept;
-  [[deprecated("use HasMessageIntegrity")]] bool has_message_integrity() const noexcept { return HasMessageIntegrity(); }
 
   /// 算一遍 HMAC 并把 MESSAGE-INTEGRITY 追加到**最后一个属性**（FINGERPRINT 之前）。
   ///
@@ -389,7 +388,6 @@ struct ClientOptions {
 };
 
 /// 3.x spelling; `XxxOptions` is what every knob bag in the library is called.
-using ClientPolicy [[deprecated("use ClientOptions")]] = ClientOptions;
 
 /// What one exchange heard back: the message plus **who sent it**.
 ///

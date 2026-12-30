@@ -260,6 +260,7 @@ Task<void> KcpScenario(KcpState* state) {
   co_return;
 }
 
+#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
 UVPP_TEST(p2p, kcp_dial_and_accept_on_one_port) {
   LoopThread thread("p2p-kcp");
   thread.Start();
@@ -334,6 +335,7 @@ UVPP_TEST(p2p, kcp_dial_and_accept_on_one_port) {
   thread.Stop();
   thread.Join();
 }
+#endif  // UVPP_HAS_KCP
 
 struct AcceptGuardState {
   std::shared_ptr<Socket>* socket = nullptr;

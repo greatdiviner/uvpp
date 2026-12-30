@@ -20,7 +20,7 @@
 
 ## 2. 指标与告警（§13）
 
-指标名与任务书 §13 逐字一致，统一经 `metrics::MetricSink` 输出（`PcdnMetrics` 封装，见 `observability.h`）。
+指标名与任务书 §13 逐字一致，统一经 `metrics::MetricSink` 输出（`Metrics` 封装，见 `observability.h`）。
 
 ### 2.1 告警分类口径
 

@@ -21,7 +21,7 @@
   支持嵌套；元素数与嵌套深度上限）。
 - 构建：`src/core/util/codec.cc` 加入 `cmake/modules/core.cmake` 的 `UVPP_CORE_SOURCES`，不新增独立 target，零第三方依赖。
 - 首批迁移：`src/core/tlv.cc` 的 canonical varint 与字节读写、`src/core/codec.cc` 旧 varint（薄转发，保留宽松行为与 `UV_EINVAL`）；
-  `src/transport/kcp.cc`、`kcp_v2.cc`、`kcp_migration.cc`、`kcp_stream.cc`、`src/p2p/p2p_kcp.cc` 的字节序读写统一为 `util::codec` primitive；
+  `src/transport/kcp.cc`、`kcp_{wire,frame,conv,handshake,session}.cc`、`kcp_migration.cc`、`kcp_stream.cc`、`src/p2p/p2p_kcp.cc` 的字节序读写统一为 `util::codec` primitive；
   `include/uvpp/core/detail/endian.h` 收敛为 `primitive_c.h` 的薄包装，`third_party/kcp/ikcp.c` 无需改动 C 源码。
 - 测试：新增 `tests/unit/core/test_util_codec.cc`（15 项），覆盖显式大小端/非对齐、varint 边界与非法编码、混合字段往返、
   sticky writer/回滚、reader 原子性与 `Rewind`、字符串/容器/嵌套/输入总字节限制、容器稳定性与零拷贝视图；
@@ -262,7 +262,7 @@ v5.0.0 起公共头按十个模块组织并禁止新增平铺根头，因此本�
 
 - uvpp KCP 封装层的 64 位 conv、序列号、确认号、窗口、重传计数、FEC 元数据、迁移/认证载荷头等，
   统一走 codec 整数/字节接口；
-- 首批文件：`src/transport/kcp.cc`、`src/transport/kcp_v2.cc`、`src/transport/kcp_migration.cc`、
+- 首批文件：`src/transport/kcp.cc`、`src/transport/kcp_{wire,frame,conv,handshake,session}.cc`、`src/transport/kcp_migration.cc`、
   `src/transport/kcp_stream.cc`、`src/p2p/p2p_kcp.cc`；`third_party/kcp/ikcp.c` 通过共享的 C 兼容
   primitive 底层头使用同一实现，不改变上游 KCP 24B 头的线上格式；
 - 不在 uvpp 自己的 KCP 封装层内手写大小端转换、字节偏移解析。

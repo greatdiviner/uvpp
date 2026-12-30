@@ -50,7 +50,6 @@ struct UVPP_API RaceCandidate {
   /// Lower value wins ties and priority truncation at max_race_candidates.
   std::uint32_t priority = 0;
 };
-using SignalingRaceCandidate [[deprecated("use RaceCandidate")]] = RaceCandidate;
 
 
 /// Stable circuit-breaker / quality key derived from the candidate endpoint
@@ -64,7 +63,6 @@ enum class RaceStage : std::uint8_t {
   kHandshake = 3,
   kRegister = 4,
 };
-using SignalingRaceStage [[deprecated("use RaceStage")]] = RaceStage;
 
 
 struct UVPP_API RaceMetrics {
@@ -76,7 +74,6 @@ struct UVPP_API RaceMetrics {
   /// race_ms + t3.
   std::uint64_t total_ms = 0;
 };
-using SignalingRaceMetrics [[deprecated("use RaceMetrics")]] = RaceMetrics;
 
 
 struct UVPP_API RaceAttempt {
@@ -97,7 +94,6 @@ struct UVPP_API RaceAttempt {
   RaceStage failure_stage = RaceStage::kNone;
   int error = 0;
 };
-using SignalingRaceAttempt [[deprecated("use RaceAttempt")]] = RaceAttempt;
 
 
 struct UVPP_API RaceResult {
@@ -111,7 +107,6 @@ struct UVPP_API RaceResult {
   /// tried (and failed) before registration succeeded.
   std::uint32_t fallbacks_tried = 0;
 };
-using SignalingRaceResult [[deprecated("use RaceResult")]] = RaceResult;
 
 
 struct UVPP_API RaceProbeOutcome {
@@ -128,7 +123,6 @@ struct UVPP_API RaceProbeOutcome {
   std::uint32_t consecutive_better = 0;
   bool should_switch = false;
 };
-using SignalingRaceProbeOutcome [[deprecated("use RaceProbeOutcome")]] = RaceProbeOutcome;
 
 
 struct UVPP_API RaceProbeResult {
@@ -136,7 +130,6 @@ struct UVPP_API RaceProbeResult {
   std::string champion_candidate_key;
   std::string preferred_candidate_key;
 };
-using SignalingRaceProbeResult [[deprecated("use RaceProbeResult")]] = RaceProbeResult;
 
 
 /// Circuit breaker keyed by stable endpoint+transport key. Time is injected as
@@ -184,7 +177,6 @@ class UVPP_API CircuitBreaker {
   std::chrono::milliseconds half_open_after_{30000};
   std::map<std::string, Entry, std::less<>> entries_;
 };
-using SignalingCircuitBreaker [[deprecated("use CircuitBreaker")]] = CircuitBreaker;
 
 
 struct UVPP_API RaceStats {
@@ -202,21 +194,18 @@ struct UVPP_API RaceStats {
   std::uint64_t good_horse_probes = 0;
   std::uint64_t good_horse_switches = 0;
 };
-using SignalingRaceStats [[deprecated("use RaceStats")]] = RaceStats;
 
 
 /// Per-candidate RTT2 callback. Implementations must honour |token| and return
 /// the decoded HandshakeResponse or an error.
 using RaceHandshakeFn = std::function<Task<Result<wire::HandshakeResponse>>(
     const RaceCandidate&, Stream&, CancelToken)>;
-using SignalingRaceHandshakeFn [[deprecated("use RaceHandshakeFn")]] = RaceHandshakeFn;
 
 
 /// Per-candidate RTT3 callback (only invoked for the champion / fallback order).
 using RaceRegisterFn = std::function<Task<Result<wire::RegisterResponse>>(
     const RaceCandidate&, Stream&, const wire::HandshakeResponse&,
     const wire::RegisterRequest&, CancelToken)>;
-using SignalingRaceRegisterFn [[deprecated("use RaceRegisterFn")]] = RaceRegisterFn;
 
 
 struct UVPP_API RaceClientOptions {
@@ -227,7 +216,6 @@ struct UVPP_API RaceClientOptions {
   /// are filled when empty).
   wire::HandshakeRequest handshake_request;
 };
-using SignalingRaceClientOptions [[deprecated("use RaceClientOptions")]] = RaceClientOptions;
 
 
 /// Two-stage signaling race client (L5).
@@ -294,7 +282,6 @@ class UVPP_API RaceClient {
   std::string champion_key_;
   std::string preferred_key_;
 };
-using SignalingRaceClient [[deprecated("use RaceClient")]] = RaceClient;
 
 
 }  // namespace signaling

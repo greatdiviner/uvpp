@@ -981,7 +981,7 @@ base64 编码的是**载荷**，帧头仍然是二进制的。要端到端纯文
 
 ### 17.12.7 模块化：默认 OFF，缺失是错误码
 
-`UVPP_FILTER_ZLIB` / `UVPP_FILTER_CRYPTO` 默认 OFF，因为它们是**可选依赖**：一个只做 TCP 服务端的项目不该被迫装 OpenSSL。`filter_deflate.cc` / `filter_crypto.cc` 都是单文件内 `#if` 实现 / `#else` 桩，永远参与编译，所以"没编译进来"表现为工厂返回 `UV_ENOTSUP`，而不是链接错误——业务代码可以用 `UVPP_HAS_ZLIB` / `UVPP_HAS_CRYPTO`（`PUBLIC` 定义）在编译期决定配置，`filter_pipeline` 示例的 `Config()` 就是这么写的：模块全关时自动退化成空栈，同一个示例照跑。
+`UVPP_FILTER_ZLIB` / `UVPP_FILTER_CRYPTO` 默认 OFF，因为它们是**可选依赖**：一个只做 TCP 服务端的项目不该被迫装 OpenSSL。`filter_deflate.cc` / `filter_crypto.cc` 都是单文件内 `#if` 实现 / `#else` 桩，永远参与编译，所以"没编译进来"表现为工厂返回 `UV_ENOTSUP`，而不是链接错误——业务代码可以用 `UVPP_HAS_ZLIB` / `UVPP_HAS_CRYPTO`（`PUBLIC` 定义）在编译期决定配置，`filter_pipeline` 示例的 `Pipeline()` 就是这么写的：模块全关时自动退化成空栈，同一个示例照跑。
 
 ### 17.12.8 FEC 为什么不在这里
 
@@ -1433,7 +1433,7 @@ FIN 还要重发：UDP 不保证送达，loopback 在高负载下也会丢。`fi
 
 ### 17.24.3 为什么沿用 kcptun 的档位名
 
-因为运维的词汇表里已经有这些名字。`nodelay`/`interval`/`fast_resend`/`nc` 四个数字的组合有几十种，每一种在某个场景下都"有道理"，结果就是每个项目自己拍一套、互相不兼容。kcptun 的 `normal/fast/fast2/fast3` 是事实标准：`fast2` 意味着 `nodelay=1, interval=20ms, resend=2`，`fast3` 是 `interval=10ms`。uvpp 直接继承这套名字与数值（`KcpOptions::Preset`，`KcpConfig` 是它的旧别名），只在 `kManual` 时读用户字段。四个档位全部默认 `no_congestion_control = true`——这不是疏忽，KCP 在丢包链路上胜过 TCP 的原因就是它不把丢包当拥塞。
+因为运维的词汇表里已经有这些名字。`nodelay`/`interval`/`fast_resend`/`nc` 四个数字的组合有几十种，每一种在某个场景下都"有道理"，结果就是每个项目自己拍一套、互相不兼容。kcptun 的 `normal/fast/fast2/fast3` 是事实标准：`fast2` 意味着 `nodelay=1, interval=20ms, resend=2`，`fast3` 是 `interval=10ms`。uvpp 直接继承这套名字与数值（`KcpOptions::Preset`），只在 `kManual` 时读用户字段。四个档位全部默认 `no_congestion_control = true`——这不是疏忽，KCP 在丢包链路上胜过 TCP 的原因就是它不把丢包当拥塞。
 
 `nodelay` 的具体含义值得写下来，因为名字很误导：它不等于"不发 ACK 延迟"这么简单，而是三件事一起发生——ACK 立即发、RTO 不退避（不翻倍）、最小 RTO 降到 30ms。再加上 `fast_resend=2`（两个后续段被 ACK 就重传，不等超时），这才是"激进重传"的完整含义。
 
@@ -1546,7 +1546,7 @@ GCC 11.4 对 `co_await` 完整表达式里创建的**聚合初始化临时量**�
 1. **动词**：客户端 `Dial`（要等 → `Task<Result<...>>`，构造即同步 → `Result<...>`），服务端 `Listen`，accept `co_await listener->Accept(token)`，优雅停 `GracefulStop`/`Shutdown(grace)`。`Connect`/`Bind` 是 libuv 保真层的原动词，只在 `Tcp`/`Udp`/`Pipe` 这类句柄包装上出现。
 2. **参数顺序**：`(loop, 目标, 自己的 Options, 通用 ListenOptions, CancelToken)`。loop 永远是显式第一个参数——它决定句柄属于哪个线程，让 API 去猜 `Loop::Current()` 只会把跨线程误用推迟到运行期。
 3. **报错**：入口点返回 `Result<T>`，不返回 `int* error`、不抛异常。`Result` 里带的是 libuv 错误码（`UV_EINVAL` 之类），与 `StrError` 配合。低层工厂 `Tcp::Create(loop, int* error)`、`TlsStream::Create(..., int* error)` 保留 `int*` 形态：它们是"给 libuv 句柄套一层壳"，与 libuv 的调用风格一致，且不承担"这层是面向用户的入口"的责任。
-4. **命名**：旋钮结构体一律 `XxxOptions`（`ClientOptions`/`ServerOptions`/`KcpOptions`/`TlsOptions`/`SocketOptions`/`ListenOptions`/`CompressionOptions`/`DeflateOptions`/`ResolveOptions`），默认值写在结构体里，入口点只接一个 `const XxxOptions& = {}`。`KcpConfig` 是 3.21.0 之前的名字，保留为 `using KcpConfig = KcpOptions;`，不是第二套类型。
+4. **命名**：旋钮结构体一律 `XxxOptions`（`ClientOptions`/`ServerOptions`/`KcpOptions`/`TlsOptions`/`SocketOptions`/`ListenOptions`/`CompressionOptions`/`DeflateOptions`/`ResolveOptions`），默认值写在结构体里，入口点只接一个 `const XxxOptions& = {}`。7.0.0 起不存在任何旧名别名：`KcpOptions` 一类的过渡名字已删除，结构和入口只保留一个规范名。
 5. **`nullptr` 不是"随便挑一个 loop"**：`Listen(nullptr, ...)`、`Client::Create(nullptr)` 一律 `UV_EINVAL`。
 
 由此带来的两个具体改动：
@@ -1648,14 +1648,14 @@ GCC 11.4 对 `co_await` 完整表达式里创建的**聚合初始化临时量**�
 
 ### 2. `Policy` → `Options`：一个词
 
-3.22.0 引入了 `StreamServerPolicy`/`StreamClientPolicy`/`DatagramServerPolicy`/`DatagramClientPolicy`，而库里其他每一种旋钮集合都叫 `XxxOptions`（`KcpOptions`、`SocketOptions`、`ListenOptions`、`ClientOptions`、`ServerOptions`、`TlsOptions`…）。同一个角色两个词，只说明它是分两次写的。
+3.22.0 引入了 `StreamServerOptions`/`StreamClientOptions`/`DatagramServerOptions`/`DatagramClientOptions`，而库里其他每一种旋钮集合都叫 `XxxOptions`（`KcpOptions`、`SocketOptions`、`ListenOptions`、`ClientOptions`、`ServerOptions`、`TlsOptions`…）。同一个角色两个词，只说明它是分两次写的。
 
 3.23.0 统一成 `XxxOptions`，旧的三个名字保留为 `using`：
 
 ```cpp
 struct StreamServerOptions { ListenOptions listen; std::size_t max_connections = 1024;
                              std::chrono::milliseconds shutdown_grace{5000}; };
-using StreamServerPolicy = StreamServerOptions;   // 3.22 名字，保留到 4.0
+using StreamServerOptions = StreamServerOptions;   // 3.22 名字，保留到 4.0
 ```
 
 访问器同理：`options()` / `SetOptions()` 是规范形式，`policy()` / `SetPolicy()` 作为一行的转发保留。
@@ -1692,8 +1692,8 @@ using StreamServerPolicy = StreamServerOptions;   // 3.22 名字，保留到 4.0
 ### 别名清单（4.0 删除）
 
 ```cpp
-using StreamServerPolicy   = StreamServerOptions;    using StreamClientPolicy   = StreamClientOptions;
-using DatagramServerPolicy = DatagramServerOptions;  using DatagramClientPolicy = DatagramClientOptions;
+using StreamServerOptions   = StreamServerOptions;    using StreamClientOptions   = StreamClientOptions;
+using DatagramServerOptions = DatagramServerOptions;  using DatagramClientOptions = DatagramClientOptions;
 Xxx::policy() / SetPolicy()        -> options() / SetOptions()
 ConnectionCount() / SessionCount() -> connection_count()
 LocalName() / PeerName()           -> local_name() / peer_name()（Stream 上两者都在，转发）
@@ -4355,7 +4355,7 @@ DNS localhost、TLS 受信 CA + 主机名握手、HTTP 200/404、ICMP 能力不�
 
 **未知报文限速 + CookieGuard**（`include/uvpp/p2p.h`）：
 
-- `P2pOptions::unknown_rate_per_second/unknown_burst` 构造独立的 `TokenBucket`，只拦"短于 8 字节的
+- `Options::unknown_rate_per_second/unknown_burst` 构造独立的 `TokenBucket`，只拦"短于 8 字节的
   未知报文"以及"无会话/backlog 满/Adopt 失败的拒收报文"；被拦时 `unknown` 与
   `unknown_rate_limited` 同时加一，`datagrams == stun + nat + kcp + unknown` 的守恒不被破坏。
 - `CookieGuard::Create(options)` 校验窗口/阈值/放大系数，空 `secret` 用系统随机源生成 32 字节。
@@ -4681,15 +4681,15 @@ UVKC 握手入口不改变 UVKC 线格式，旧 raw KCP 与 v4.03/v4.04 显式 A
 实现。v4.06 把控制面收进两个头文件，并用纯错误码/协程化的入口暴露。
 
 **信令竞速（`signaling_transport.h`）**：`SignalingEndpoint` 描述 `server_id`、QUIC 与 TLS/TCP
-端点、SNI/ALPN、TLS 上下文与 CA；`SignalingRacePolicy` 固定 `connect_timeout=3s`、
+端点、SNI/ALPN、TLS 上下文与 CA；`RacePolicy` 固定 `connect_timeout=3s`、
 `happy_eyeballs_delay=250ms`、`backoff 500ms..30s`、`jitter=0.2`、`cache_ttl=10min`、
-`max_race_rounds=0`（无限）与 `allow_plaintext=false`。`SignalingTransportDialer::Dial(token)` 每轮
+`max_race_rounds=0`（无限）与 `allow_plaintext=false`。`TransportDialer::Dial(token)` 每轮
 把 QUIC 与 TLS/TCP 两个候选喂进 `Channel<CandidateOutcome>`：未命中缓存时两路同时起跑；命中
 缓存时粘性类型立即起跑，另一类延迟 `happy_eyeballs_delay`。先拿到已安全握手且可用的 stream
 者胜出，取消共享 `CancelSource` 并关闭另一个已建立的 stream；安全类错误（`UV_EPROTO`/
 `UV_EACCES`）立即终止整轮与后续重试，不允许换传输绕过证书校验；只有可达性/超时/不支持类失败
-才按指数退避 + jitter 进入下一轮。胜者写 `SignalingTransportCache`，下次重连作为粘性首选但
-不跳过另一候选（除非上层配置单候选）。`SignalingKeepalive` 记录发送/接收/最后活动、missed
+才按指数退避 + jitter 进入下一轮。胜者写 `TransportCache`，下次重连作为粘性首选但
+不跳过另一候选（除非上层配置单候选）。`Keepalive` 记录发送/接收/最后活动、missed
 次数与超时原因，QUIC 走原生 idle 探测，TCP 走应用层 ping/pong。
 
 **UVNP 消息层（`p2p_negotiate.h/.cc`）**：固定 20B 信封（`"UVNP"`、version、type、flags、
@@ -4699,9 +4699,9 @@ canonical；限制单包 65535B、16 个 TLV、单个 TLV 1KiB、32 个候选、
 `UV_E2BIG`；未知可选 TLV 原样透传。`EncodeP2pTranscript` 把 canonical Offer/Answer/候选与选型
 串起来用于后续 ECDH/HKDF 与 commit MAC。
 
-**能力与确定性选型**：`P2pCapabilitySet` 是固定 8 项数组，同时声明传输 + 安全模式 + 迁移/中继/
+**能力与确定性选型**：`CapabilitySet` 是固定 8 项数组，同时声明传输 + 安全模式 + 迁移/中继/
 FEC/偏好。选型时先取双方能力交集，再与 `offer.modes & answer.modes` 以及本地
-`P2pLocalEnvironment`（quic/tcp_tls/kcp_fec 编译可用性）求交——不信任对端自报的 `modes`；
+`LocalEnvironment`（quic/tcp_tls/kcp_fec 编译可用性）求交——不信任对端自报的 `modes`；
 `kPlain`/`kPlainTag` 在 `require_secure=true` 或 `allow_plaintext=false` 时返回 `UV_EACCES`，
 不会因为评分高而选中。优先级：`prefer_direct_public_tcp` 且存在双方确认的直连公网 TCP 候选时
 选 `kTcpDirect`；初始丢包 ≥20% 且双方支持 FEC 直达 `kKcpCipherFec`；否则 QUIC → KCP → FEC。
@@ -4710,7 +4710,7 @@ FEC/偏好。选型时先取双方能力交集，再与 `offer.modes & answer.mo
 tie-break 由 `offer.tie_breaker & 1` 决定 `path_id` 高低；`path_id=(local_id<<16)|remote_id`。
 无交集/无候选返回 `UV_ENOTCONN`。
 
-**状态机**：`P2pNegotiationMachine` 校验 `session_id != 0`、`timeouts` 全为正；initiator 与
+**状态机**：`NegotiationMachine` 校验 `session_id != 0`、`timeouts` 全为正；initiator 与
 responder 走 `Offer→Answer→Select→Commit` 两组对称转移；重复同会话/nonce 返回 `kDuplicate`
 且不重复生效；角色不符/乱序/错误 nonce 分别返回 `UV_EPERM`/`UV_EPROTO`/`UV_EINVAL`；
 `Expire(now_ms)` 用单调时钟，`now >= deadline` 或当前阶段 deadline 到期进入 `kFailed` +
@@ -4745,7 +4745,7 @@ Protobuf ≤4KB）、内置最小 proto3 wire 编解码（不引入 libprotobuf�
 `p2p_path.h` 三个头文件落地，不引入 libprotobuf，全部能力可用编译开关裁剪。
 
 **UVNP v2 线格式（`p2p_wire.h/.cc`）**：公共 20B 头为 `"UVNP" | version(1) | type(1) |
-flags(2) | session_id(8) | body_len(4)`（网络序）。`version=1` 仍按 v4.06 `P2pMessageType`
+flags(2) | session_id(8) | body_len(4)`（网络序）。`version=1` 仍按 v4.06 `MessageType`
 与 `kP2pMsgFlag*` 解释，`version=2` 使用 `UvnpMsgType`：Binder `0x01`、ProbePing `0x02`、
 P2P Negotiate `0x03`、KCP `0x04`、QUIC `0x05`、信令 `0x20..0x3F`；flags 七位（Protobuf、
 Critical、Response、Nomination、Relay、Trickle、Authenticated），未知非零位 `UV_ENOTSUP`。
@@ -4844,12 +4844,12 @@ transcript。`DeriveP2pKeySchedule` 输入 transcript、本端私钥、对端公
 confirm_key/confirm_tag/path_key/cookie_key/migrate_key` 以及角色方向密钥
 `initiator_to_responder`/`responder_to_initiator`（均 32B）。`VerifyP2pConfirmTag` 常量时间比较
 对端 confirm tag；`MakeP2pPathProbeAuth` 用 `path_key` 生成 16B 截断 HMAC 的 `k_path` 签名/校验
-回调。`P2pAeadAuthProvider` 实现 `KcpAuthProvider`：基密钥为 `k_migrate`，`DeriveKey` 对
+回调。`AeadAuthProvider` 实现 `KcpAuthProvider`：基密钥为 `k_migrate`，`DeriveKey` 对
 `session_token` 做 HKDF 派生（空 token 拒绝），`Seal` 输出 `nonce(12)||ciphertext||tag(16)`，
 `Open` 把 AAD 与密文一起验签，任何截断/篡改/错 token 返回 `UV_EACCES` 且不泄露明文。
 
-**信令 Protobuf 与有界分片（`p2p_signaling_wire.h/.cc`）**：`P2pSignalingKind` 定义七类消息
-（identity/token/candidate/schedule/resource_index/error/keepalive），`P2pSignalingMessage`
+**信令 Protobuf 与有界分片（`p2p_signaling_wire.h/.cc`）**：`SignalingKind` 定义七类消息
+（identity/token/candidate/schedule/resource_index/error/keepalive），`SignalingMessage`
 序列化为 `SignalingMessage`（字段号：1 kind、2 session_id、3 peer_id、4 token、5 candidate、
 6 extra_tlvs、7 payload、8 resource_id）；候选复用 `NegotiateEnvelope` 的 Candidate 布局，
 `extra_tlvs` 继续走 v4.06 规范 TLV blob，critical 未知字段编解码两端 `UV_ENOTSUP`。单条信令
@@ -4859,7 +4859,7 @@ fragment_index, fragment_count, chunk}` 切片（默认 3500B chunk、最多 256
 `(session_id,message_id)` 为键，最多 64 个 pending，每消息累计字节受上限约束；乱序可收敛、
 重复片拒绝、fragment_count 变化或端点/flags 不一致 fail closed，完整消息解析成功后才交付。
 
-**KCP 统一数据面（`p2p_kcp.h/.cc` 与 `KcpStream::AdoptDatagramTransport`）**：`P2pKcpHub::Create`
+**KCP 统一数据面（`p2p_kcp.h/.cc` 与 `KcpStream::AdoptDatagramTransport`）**：`KcpHub::Create`
 在 `UdpMainSocket` 上安装 `kKcpPayload` sink；回调拿到的是带 2 字节前缀的完整数据报，Hub 校验
 前缀与类型后取 body（`subspan(kUvnpDataHeaderBytes)`）按 LE32 conv 查活跃会话并喂入 KCP。`Open` 校验 peer/认证
 参数/FEC 选项/conv 冲突，使用 UVNP commit 的 conv/peer_id/session_tag/token 和可插拔
@@ -4872,7 +4872,7 @@ FIN/linger/Abort 与既有路径保持一致；`ConfigureMigration` 提供 AEAD 
 映射，不拆控制/数据 socket。
 
 **KCP 内置可选 FEC**：vendored ikcp 不提供 FEC 输出/恢复钩子，若把 FEC 做成 UDP 全局过滤层会
-干扰 QUIC/拥塞判断；因此把 XOR-FEC 放在 KCP 密文数据面层、仅由 `P2pKcpFecOptions.enabled`
+干扰 QUIC/拥塞判断；因此把 XOR-FEC 放在 KCP 密文数据面层、仅由 `KcpFecOptions.enabled`
 运行时开启。分片 body 为 24B 头（conv、`"UFEC"`、version、flags、group_id、shard_index、
 data_shards、parity_shards、sealed_len）+ 每分片独立 AES-256-GCM 密文，AAD 绑定 conv/group/
 shard/参数；明文数据分片为 `u16 len||payload||zero padding`，校验分片为 `u16 shard_size||
@@ -4898,21 +4898,21 @@ XOR(padded data)`。首版只支持 `parity_shards=1`（其余 `UV_ENOTSUP`）�
 **问题**：v4.08 已有 UVNP 协商与 KCP 数据面，但还缺统一的传输抽象、QUIC 接入共享 UDP
 套接字的路径、以及运行期按链路质量在 QUIC 密文 / KCP 密文 / KCP 密文+FEC 之间带滞回切换的机制。
 
-**数据面抽象（`p2p_transport.h/.cc`）**：`P2pDataTransport` 统一 `mode()/security()/peer_endpoint()/
-stream()/WriteQueueSize()/stats()/SetLinkMetrics()/Migrate()/Abort()`。`P2pKcpDataTransport`
-包装 `P2pKcpHub`：`Open` 校验 `kAead` 必须 `payload_auth=true`、`kPlainTag` 必须
+**数据面抽象（`p2p_transport.h/.cc`）**：`DataTransport` 统一 `mode()/security()/peer_endpoint()/
+stream()/WriteQueueSize()/stats()/SetLinkMetrics()/Migrate()/Abort()`。`KcpDataTransport`
+包装 `KcpHub`：`Open` 校验 `kAead` 必须 `payload_auth=true`、`kPlainTag` 必须
 `payload_auth=false && kcp_plain_auto_migrate=true`，否则 fail closed；`mode()` 直接反映
 `fec_enabled()`；`Migrate()` 返回 `UV_ENOTSUP`（KCP 认证迁移只能由入站包触发）。统计聚合
 `migration_stats` 与 `fec_stats` 的 delta 与认证失败计数。
 
 **QUIC 回调后端与单 socket 复用**：不把具体 QUIC 库写死进库的核心路径，而是定义
-`P2pQuicBackend`（Attach/Connect/FeedDatagram/Migrate/Rollback/stream/stats/link_metrics/Close）。
-`P2pQuicDataTransport::Create(loop, socket, options, backend)` 安装 `kQuicPayload` sink（与 KCP
-sink 按类型字节互不覆盖），收包校验 2 字节前缀与类型后剥壳喂 `FeedDatagram`；`P2pQuicBackendContext::send`
+`QuicBackend`（Attach/Connect/FeedDatagram/Migrate/Rollback/stream/stats/link_metrics/Close）。
+`QuicDataTransport::Create(loop, socket, options, backend)` 安装 `kQuicPayload` sink（与 KCP
+sink 按类型字节互不覆盖），收包校验 2 字节前缀与类型后剥壳喂 `FeedDatagram`；`QuicBackendContext::send`
 经 `UdpMainSocket::SendPrivate(kQuicPayload)` 加壳发送，保证 QUIC/KCP/STUN 共用同一 NAT 映射。
 外层不再有 `session_id`，适配器也就没有"会话不匹配"可计：一条来自别的连接的数据报会在 QUIC 栈内
 被 CID/密钥丢弃，按源地址过滤反而会打断迁移（`PATH_CHALLENGE` 的报文本来就来自新端点）。
-`P2pQuicBackendContext::max_datagram_bytes` 描述的是**内层** QUIC 数据报上限，取 `1200`：
+`QuicBackendContext::max_datagram_bytes` 描述的是**内层** QUIC 数据报上限，取 `1200`：
 RFC 9000 §14.1 要求客户端 Initial 至少补齐到 1200，任何合规栈都正好发 1200，所以这是后端能接受的
 下限而不是可以往下压的预算；外层 UDP 载荷对应 `kP2pQuicMaxOuterDatagramBytes = 1202`，仍能放进
 IPv6 最小路径（1280 - 48 = 1232）。cap < 1200 时 `Attach()` 直接 `UV_EINVAL` fail closed，不静默
@@ -4926,10 +4926,10 @@ msquic 没有外部 socket 注入接口：默认构型只启用可共享 socket 
 KCP+FEC 先要求 loss 连续 10s <12% 降到 KCP（防止在 12–20% 抖动区间乒乓），之后再满足 10s 优质才
 升级 QUIC；目标不在 `common_modes` 交集内时保持当前模式并标 `kCapabilitySkipped`。
 
-**模式切换协调**：`P2pModeSwitchMessage` 固定 22B 二进制（`UVMS` + version/kind/target/accepted/
+**模式切换协调**：`ModeSwitchMessage` 固定 22B 二进制（`UVMS` + version/kind/target/accepted/
 reason/error/epoch），编解码未知版本/类型/标志、零 epoch、长度不符全部 fail closed。信令层扩展
-`P2pSignalingKind::kModeSwitch(8)`/`kModeSwitchAck(9)`，`SignalingMessage.payload` 承载 22B，不改
-proto 字段号且旧版本对未知 kind fail closed。`P2pModeCoordinator` 仅 offerer 可 `BeginSwitch`，
+`SignalingKind::kModeSwitch(8)`/`kModeSwitchAck(9)`，`SignalingMessage.payload` 承载 22B，不改
+proto 字段号且旧版本对未知 kind fail closed。`ModeCoordinator` 仅 offerer 可 `BeginSwitch`，
 遵守最小驻留与单 pending；answerer 按 epoch 防重放并对重复请求幂等返回 ACK，过期/忙/不支持返回
 携带错误码的拒绝 ACK；offerer `HandleAck` 处理拒绝，`ConfirmActive` 提交，`Rollback` 恢复旧模式并计数。
 
@@ -4942,21 +4942,21 @@ proto 字段号且旧版本对未知 kind fail closed。`P2pModeCoordinator` 仅
 **问题**：v4.09 已能协商并切换 QUIC/KCP/KCP+FEC，但信令还只有分片编码器/重组器，没有可用的流式
 收发会话、错误回执与保活映射；打洞/探测/协商/切换/迁移事件也尚未进入统一的 `ScenarioMetrics` 视图。
 
-**信令通道 (`p2p_signaling_wire.h/.cc`)**：`P2pSignalingChannel` 绑定一条已由 QUIC-TLS/TCP-TLS 竞速
+**信令通道 (`p2p_signaling_wire.h/.cc`)**：`SignalingChannel` 绑定一条已由 QUIC-TLS/TCP-TLS 竞速
 胜出的 `Stream`。发送侧将逻辑 `SignalingMessage` 经 `SignalingEnvelope` 自动分片为整包 ≤4096B 的 UVNP v2
 数据包（20B 头 + Protobuf，body ≤4076B），同一协程 `Mutex` 串行写；接收侧在字节流上按 20B 头定界
 （magic/version/type区间/Protobuf flag/session/长度全部校验，头字段按线上小端），再交给有界
-`P2pSignalingReassembler`（≤1MiB、≤256 片、≤64 pending）重组。遇到 `kKeepalive` Ping 时自动回 Pong 并
-喂 `SignalingKeepalive::Touch`，Pong 喂 `OnPong` 后跳过，不向业务层交付；Ping 周期由 `RunKeepalive` 驱动。
+`SignalingReassembler`（≤1MiB、≤256 片、≤64 pending）重组。遇到 `kKeepalive` Ping 时自动回 Pong 并
+喂 `Keepalive::Touch`，Pong 喂 `OnPong` 后跳过，不向业务层交付；Ping 周期由 `RunKeepalive` 驱动。
 `SendError` 构造 `kError` 回执：固定 12B `"UVSE"` 头（version/reason/error_code/reserved=0）+ ≤512B detail；
 `kKeepalive` 固定 16B `"UVKA"`（version/kind/seq/nonce），全部未知/越界/截断 fail closed。
 
 **统一可观测性**：`p2p_metrics.h` 定义低基数事件枚举（STUN 结果、Binder 收发、Punch 结果、Probe 发送/接收/
 超时/失败/PMTU 回退、协商阶段与选型模式、模式切换请求/接受/拒绝/回滚、迁移成功/失败/回滚、端口轮换、
-UDP 丢弃原因、信令错误、保活结果）与 `P2pEventCallback`；`MakeP2pScenarioMetricsCallback` 将事件折叠到
+UDP 丢弃原因、信令错误、保活结果）与 `EventCallback`；`MakeP2pScenarioMetricsCallback` 将事件折叠到
 `ScenarioMetrics` 的固定 `ConnectionTag` 桶，不接收 IP/peer_id/tenant 等高基数字段。`ScenarioMetrics`
 新增对应 `ScenarioTagSnapshot` 字段（模式 5 桶、协商阶段 9 桶、UDP 丢弃 9 桶）、`RecordP2p*` API 及
-`OnCounter/OnHistogram` 固定名称映射；`P2pModeCoordinator` 仅在 `ConfirmActive` 记一次 accepted，回滚只计
+`OnCounter/OnHistogram` 固定名称映射；`ModeCoordinator` 仅在 `ConfirmActive` 记一次 accepted，回滚只计
 rollback，避免同一事件在请求/ACK/确认三处重复计数。
 
 **示例**：`examples/p2p_negotiate.cc` 用注入的本地拨号器复现信令 Happy Eyeballs 竞速（QUIC-TLS 胜出、
@@ -4968,11 +4968,11 @@ Probe/PathSet、能力交集/确定性选型/状态机 transcript、三模式滞
 ### 多 UDP socket 可选扩展（v4.11）
 
 `UVPP_P2P_MULTI_SOCKET`（默认 OFF）新增 `include/uvpp/p2p_socket_group.h` / `src/p2p_socket_group.cc`：
-`P2pSocketGroup` 在单个 loop 上管理一个 `kControl` socket 与多个 `kData` / `kAux` socket，用于高隔离、
+`SocketGroup` 在单个 loop 上管理一个 `kControl` socket 与多个 `kData` / `kAux` socket，用于高隔离、
 多网卡队列或独立数据端口场景，避免把默认单 socket 方案改成双 socket（会引入两次打洞与对称 NAT 失败率
 上升）。关闭开关时头文件只剩宏守卫、不编译源文件，默认库行为与 v4.10 完全一致。
 
-- **配置与生命周期**：`P2pSocketGroupOptions{sockets, max_sockets, on_port_selected, observer}`；
+- **配置与生命周期**：`SocketGroupOptions{sockets, max_sockets, on_port_selected, observer}`；
   `Create(loop, options)` 空列表等价单 `control`（`AnyIpv4(0)`），显式列表必须恰好一个
   `kControl`；`AddSocket(spec)` 运行时追加 data/aux（空名按角色生成 `data`/`data-1`/`aux-1`），
   `RemoveSocket(name)` 关闭并移除（控制 socket 返回 `UV_EBUSY`）；`Close()` 幂等关闭全部。
@@ -4984,7 +4984,7 @@ Probe/PathSet、能力交集/确定性选型/状态机 transcript、三模式滞
 - **按名路由与统计**：`Control()`/`SocketFor(role,index)`/`Find(name)` 获取 socket；`SetStunSink`/
   `SetSignalingSink`/`SetSink(name,type,sink)` 与 `SendRaw`/`SendPrivate`/`SendPacket` 按名字路由，
   未知名字返回 `UV_ENOENT`；`stats()` 聚合 `UdpMainSocketStats` 全部计数并附逐 socket 条目。
-  业务可把 `kData` socket 直接交给 `P2pKcpHub::Create` 或 QUIC 后端，实现控制/数据端口隔离；
+  业务可把 `kData` socket 直接交给 `KcpHub::Create` 或 QUIC 后端，实现控制/数据端口隔离；
   每个 socket 独立维护自己的限流桶、端口轮换计数与 sink。
 - **错误码**：非法参数/配置/追加第二控制 socket `UV_EINVAL`；重名 `UV_EEXIST`；超过 `max_sockets`
   `UV_ENOSPC`；组内端点冲突 `UV_EADDRINUSE`；移除控制 socket `UV_EBUSY`；未知名字 `UV_ENOENT`；
@@ -5000,7 +5000,7 @@ Probe/PathSet、能力交集/确定性选型/状态机 transcript、三模式滞
 
 **分层**：`DtlsContext` 持有 `SSL_CTX*`，`DtlsSession` 持有 `SSL*`、入站/出站 datagram 队列与重传
 `Timer`；会话不拥有 socket，数据报通过 `FeedDatagram` 进入、`output_fn` 离开，因此可挂在
-`UdpMainSocket`、`P2pSocketGroup` 的 `kData` socket 或业务自有 UDP 入口上，MTU、端口轮换、NAT
+`UdpMainSocket`、`SocketGroup` 的 `kData` socket 或业务自有 UDP 入口上，MTU、端口轮换、NAT
 映射复用仍由外层统一管理。BIO 采用自定义 datagram `BIO_METHOD`：`BioRead` 一次弹出一个完整
 datagram，`BioWrite` 入出站队列，`BIO_CTRL_DGRAM_QUERY_MTU/SET_MTU/GET_FALLBACK_MTU/FLUSH` 映射
 预算；未实现的 peer/connected 控制返回 0，避免 OpenSSL 读取未初始化地址。
@@ -5195,27 +5195,27 @@ Linux x86_64·aarch64 / Android aarch64 / macOS arm64（iOS 需 Xcode SDK/CI）�
 
 v2 的目标是把 KCP 会话标识从 32 位扩展到 64 位并删除 4 字节 session tag：高 32 位由
 PING 发起方分配、低 32 位由 PONG 响应方分配，节点各维护 high/low 两套全局活跃集合。
-`KcpV2HalfAllocator` 启动时用 `uvpp::RandomBytes()`（libuv `uv_random`，OS CSPRNG）取
+`KcpConvHalfAllocator` 启动时用 `uvpp::RandomBytes()`（libuv `uv_random`，OS CSPRNG）取
 32 位 seed，`next=seed/used=0`；每次分配 `next+=1`，活跃集合命中则 `dup_on_alloc` 并继续
 自增，`used>=2^32` 时重新取 seed，CSPRNG 失败返回错误且不产出候选值（fail closed，无
-time/rand/PID 降级）。`KcpV2ConvSpace` 把 high/low 两个分配器组合成节点级 conv 空间，
+time/rand/PID 降级）。`KcpConvSpace` 把 high/low 两个分配器组合成节点级 conv 空间，
 release 幂等并允许半位在会话销毁/半开超时后回收。
 
 线格式采用 29 字节小端统一头（`conv64|ctrl|cmd|frg|wnd|ts|sn|una|len`），`ctrl` bit5..4 为
 keyphase，其余保留位发送为 0、接收非 0 判 malformed。明文帧是 `header||payload`；密文帧是
 `header||AEAD(payload, nonce=sn, AAD=header||src||dst)||tag16`，`len` 只记明文长度。这样密文
-认证失败时无需触碰 sn 窗口/RTT/路径状态，`KcpV2Demux` 严格把 AEAD 验证放在任何状态更新和
+认证失败时无需触碰 sn 窗口/RTT/路径状态，`KcpDemux` 严格把 AEAD 验证放在任何状态更新和
 输入回调之前，按源记录 `AuthFailureCount(src)`。控制帧独立于 29B 头：`"UVK2"|ver|cmd|len|payload`，
 PING/PONG 携带 half_conv、nonce、公钥；CONFIRM 携带 conv64 与首包数据；PATH_CHALLENGE/
-RESPONSE 携带 conv64 与随机 nonce。`KcpV2Negotiator` 实现 `(conv_hi,nonce)->conv_lo` 10s
+RESPONSE 携带 conv64 与随机 nonce。`KcpNegotiator` 实现 `(conv_hi,nonce)->conv_lo` 10s
 幂等缓存、单源 PING 5s 限速、4096 全局 pending 上限、10s 半开超时释放 low 半位，拒绝路径
-一律静默丢弃。`KcpV2PathValidator` 实现候选 ≤4、每路径 5s 一次挑战、1s 超时/3 次重试、
+一律静默丢弃。`KcpPathValidator` 实现候选 ≤4、每路径 5s 一次挑战、1s 超时/3 次重试、
 30s 老化、挑战发送字节 ≤3×已收字节的防放大门槛，只有匹配随机 nonce 的 PATH_RESPONSE 才
 切换 `current_path`；明文默认拒绝新地址，`plain_auto_migrate` 仅作内网白名单显式开启。
 
 v1 与 v2 按规范独立 socket/端口灰度共存，本波不修改 vendored `ikcp` 的 24B 头与既有
 `KcpStream`/`KcpListener`/P2P 接线，因此全量 865 项回归保持通过；v2 的 ikcp 29B 内核替换与
-真实数据面适配留待后续波次。新增 `docs/DESIGN_KCP_V2.md`、`tests/test_kcp_v2.cc` 12 项
+真实数据面适配留待后续波次。新增 `docs/DESIGN_KCP_PROTOCOL.md`、`tests/test_kcp_protocol.cc` 12 项
 （含 8 线程 120 万活跃无重复、reseed 边界、幂等/限速/半开超时、认证先于状态、路径验证与
 防放大、明文策略），ASan/UBSan 通过；Windows x86_64 / Linux aarch64 / Android aarch64 /
 macOS arm64 交叉编译通过。
@@ -5242,13 +5242,13 @@ UVKC Ping/Pong 协商路径，KCP 在库内只有一种会话标识与线格式�
   共用；`KcpMigrationState` 保留 AEAD 密文认证迁移与显式 PlainTag，但外层头升级为 conv64：
   明文 tag 头 12B=`conv64+tag32`，密文信封 16B=`conv64+"UVKE"+ver+flags+rsvd`，AAD 追加
   LE64 conv；`ParseKcpHeader` 从偏移 17 读 `sn`，最小数据报 29B。
-- **P2P 与 FEC**：`P2pKcpHub`/`P2pKcpOptions::conv` 为 `uint64_t`；`UFEC` 分片头扩展为
+- **P2P 与 FEC**：`KcpHub`/`P2pKcpOptions::conv` 为 `uint64_t`；`UFEC` 分片头扩展为
   28B（conv64+`"UFEC"`+ver/flags/rsvd+group/shard/shards/sealed_len），FEC AAD 绑定 LE64
-  conv；`P2pCommit::conv` / `TransportRouterOptions::kcp_conv` / Protobuf commit conv 均
+  conv；`Commit::conv` / `TransportRouterOptions::kcp_conv` / Protobuf commit conv 均
   64 位，二进制 envelope 使用 `AppendU64/U64`，varint 不再禁止大于 `0xFFFFFFFF` 的值；
-  `P2pKcpOptions::registry` 删除。`KcpV2Demux` 新增 `FrameInputCallback`，优先于字节级回调。
+  `P2pKcpOptions::registry` 删除。`KcpDemux` 新增 `FrameInputCallback`，优先于字节级回调。
 - **兼容性与验证**：不提供 32 位回退；`UVPP_KCP_CONV_MIGRATION=OFF` 只裁剪 v2/迁移及依赖
-  它的 P2P 集成，KCP 传输仍为 conv64。KCP 相关测试 60 项全绿（含新增 `test_kcp_v2_conn`
+  它的 P2P 集成，KCP 传输仍为 conv64。KCP 相关测试 60 项全绿（含新增 `test_kcp_protocol_conn`
   5 项：29B 单帧、64 位 conv 端到端回环、丢包重传、AEAD demux 篡改隔离、认证源迁移保持
   conv），全量 `build/uvpp_tests` 与四平台交叉编译见 CHANGELOG v4.17.0。
 
@@ -5358,7 +5358,7 @@ reader 的总输入/字符串/容器/深度提供硬上限。有序容器（`set
 首批迁移沿用既有 wire 格式不变：TLV（`src/core/tlv.cc`）的 tag/len varint 与写端长度计算改为
 `util::codec`（TLV 仍保持 canonical varint、tag 0 拒绝与未知字段逐字节透传），旧
 `uvpp::codec::AppendVarint/VarintSize/DecodeVarint` 改为薄转发（保留历史宽松 varint 与
-`UV_EINVAL` 行为）；uvpp KCP 封装层（`src/transport/kcp.cc`、`kcp_v2.cc`、`kcp_migration.cc`、
+`UV_EINVAL` 行为）；uvpp KCP 封装层（`src/transport/kcp.cc`、`kcp_{wire,frame,conv,handshake,session}.cc`、`kcp_migration.cc`、
 `kcp_stream.cc`、`src/p2p/p2p_kcp.cc`）的手写大小端工具全部改为 codec primitive，
 `third_party/kcp/ikcp.c` 通过共享的 `primitive_c.h` 保持 C 编译不变。其余手写协议字节解析点
 （signaling/rpc/p2p wire/STUN/TURN/FEC/持久化等）在后续批次按同一规则清理，新增二进制协议字段
@@ -5398,9 +5398,9 @@ Json/OtelJson）与 `PatternForPreset/IsJsonPreset`。
 
 ## 17.96 IPv4/IPv6 能力探测、NAT 两轴画像与四套接字 STUN Responder（v5.4.0）
 
-**能力与标签**（`p2p/ip_capability.h` / `src/p2p/ip_capability.cc`）：`ipv6_address_class` 对 IPv6
+**能力与标签**（`p2p/ip_capability.h` / `src/p2p/ip_capability.cc`）：`Ipv6AddressClass` 对 IPv6
 前缀分类（unspecified/loopback/link-local/ULA/NAT64/IPv4-mapped/multicast/global/other，
-`2001:db8::/32`、6to4、Teredo 不误报为公网单播）；`nat_label` 由 RFC 5780 的 mapping × filtering
+`2001:db8::/32`、6to4、Teredo 不误报为公网单播）；`NatLabel` 由 RFC 5780 的 mapping × filtering
 两轴纯函数 `DeriveNatLabel` 推导，`open_internet` 仅当 mapping 与本机地址一致（IPv4 无 NAT 或
 IPv6 公网前缀）且过滤 endpoint-independent；非公网 IPv6 锥形归 `nat66`；全失败或 P0 无响应归
 `udp_blocked`。`ProbeLocalIpCapability` 只做本地探测（AF_INET/AF_INET6 UDP socket 创建、接口枚举、
@@ -5425,12 +5425,12 @@ UDP `connect()` 路由可达性），不发送任何数据报；网卡列表复�
 `check_layers.py` OK。v5.20.0 起计时使用 `clock::uptime_ns()`（`MonotonicNanos()` 保留为其兼容包装）。
 
 **v5.21.0 缓存/上报/候选策略**（`p2p/nat_discovery.h` / `src/p2p/nat_discovery.cc`）：`NatProfileCache`
-按地址族缓存 `nat_profile`（默认 600 s，基于 `clock::uptime_ns()`），支持 `InvalidateOnNetworkChange()`
+按地址族缓存 `NatProfile`（默认 600 s，基于 `clock::uptime_ns()`），支持 `InvalidateOnNetworkChange()`
 网络变更失效（递增 network generation）与 `RecordConnectResult()` 60 s 窗口连续 3 次失败触发重测；
 `Socket::DiscoverNatProfileCached()` 命中缓存不重发 STUN，未命中探测后写回。`BuildNatReport()` 输出
 调度/拨测用结构化字段；`EvaluateNatLinkStrategy()` 按 §10.1 矩阵给出 IPv4/IPv6 可用性/直连/打洞/
 偏好 IPv6/中继兜底；`ApplyNatPolicyToCandidates()` 过滤不可用地址族候选并把策略折叠进
-`P2pCandidate::priority`。`DiscoverNatProfile` 本身计时全部切换为 `clock::uptime_ns()`；`nat_profile`
+`P2pCandidate::priority`。`DiscoverNatProfile` 本身计时全部切换为 `clock::uptime_ns()`；`NatProfile`
 增加 `family/rtt_ms/probed_at_ns`。独立服务端示例、P1/P2/P3 并发与 netns/真机验证仍在
 `docs/PLAN-IP-NAT-DISCOVERY.md` 待办；端口映射设备发现与多协议映射另见
 [`docs/PLAN-PORT-MAPPING.md`](PLAN-PORT-MAPPING.md)。
@@ -5443,22 +5443,22 @@ UDP `connect()` 路由可达性），不发送任何数据报；网卡列表复�
 client IP）与 SSDP M-SEARCH（独立临时 UDP socket；校验 `LOCATION` 主机与响应源主机一致，拉取 description
 用 `p2p` 允许的 `Tcp`/`TcpStream` 极简 HTTP/1.1 GET，不引入 `web`；仅支持 `Content-Length` 或关闭连接，
 拒绝 `Transfer-Encoding: chunked` 与超大 body）。结果按可用性 + 协议优先级（NAT-PMP 10 / PCP 20 / UPnP 100）
-排序，`gateway_device` 记录协议/网关/控制端点/controlURL/模型名/能力与 `clock::uptime_ns()` 发现时间。
+排序，`GatewayDevice` 记录协议/网关/控制端点/controlURL/模型名/能力与 `clock::uptime_ns()` 发现时间。
 `GatewayDiscoveryCache` 提供 30 min 正向缓存、每协议 5 min 负缓存、`InvalidateOnNetworkChange()` 递增
 generation；`DiscoverGatewaysCached()` 命中直接返回、跳过负缓存协议、探测后写回正/负结果。缓存/负缓存/网络失效
 已在 `test_nat_gateway.cc` 用假网关/假 SSDP/假 HTTP 验证。v5.22.0 未包含：SCPD 查询与租期上下限读取、
 SOAP `AddPortMapping`/`DeletePortMapping`/`GetExternalIPAddress`、`PortMapper` 续期/回退/熔断、PCP IPv6/PEER、
 映射候选注入，按 `docs/PLAN-PORT-MAPPING.md` 排期在 v5.23–v5.25 实施。
 
-**v5.23.0 UPnP SOAP 客户端、PortMapper 与主 socket PCP 映射**：`nat_upnp` 在 SSDP/XML 之上新增 SOAP envelope/action 参数构造（`UpnpBuild*`）、fault/响应解析（`ParseUpnpSoapFault`、`ParseUpnpExternalIpResponse`、`ParseUpnpMappingEntryResponse`）、UPnP 错误码→libuv 负码映射（718→`UV_EADDRINUSE`、725→`UV_ENOTSUP` 等）与 `UpnpIgd` 客户端（5 个 action，经 p2p 内部 HTTP 助手 `nat_http.h` 走 `Tcp/TcpStream`，仅 http、同主机、64 KiB 上限、超时映射 `UV_ETIMEDOUT`，不依赖 `web`）。`PortMapper` 负责发现→按 PCP > NAT-PMP > UPnP 顺序尝试→失败熔断→UPnP 718 换端口/725 降级永久租期→续期（`renewal_at_ns` 为半租期夹取 [30s,1800s]）→按原协议回退→删除；NAT-PMP/PCP 的请求由 `port_mapper_backend` 注入到 `p2p::Socket` 主 UDP socket（`Socket::MapPortAuto` 绑定 `MapPort/PcpMapPort`，`Dispatch` 识别网关 PCP 应答并计入 `stats.nat`，PCP 客户端 IPv4 由临时 UDP `Connect(gateway)` 读路由源地址，不发包）。`nat.h` 公开 `PcpEncodeMap/PcpDecodeMap/PcpResultError`，与 NAT-PMP 线格式对称；`Socket::ReleasePortMapping` 调用 `PortMapper::Release`。后台定时续期/候选注入/网络失效回调留 v5.24.0。测试 `test_port_mapper.cc` 覆盖 SOAP 编解码与假 SOAP 服务端、718/725/拒绝/超时/熔断、状态机回退/续期/删除/网络失效、以及假 UDP 网关断言 MapPortAuto 的源端口始终等于主 socket 端口。
+**v5.23.0 UPnP SOAP 客户端、PortMapper 与主 socket PCP 映射**：`nat_upnp` 在 SSDP/XML 之上新增 SOAP envelope/action 参数构造（`UpnpBuild*`）、fault/响应解析（`ParseUpnpSoapFault`、`ParseUpnpExternalIpResponse`、`ParseUpnpMappingEntryResponse`）、UPnP 错误码→libuv 负码映射（718→`UV_EADDRINUSE`、725→`UV_ENOTSUP` 等）与 `UpnpIgd` 客户端（5 个 action，经 p2p 内部 HTTP 助手 `nat_http.h` 走 `Tcp/TcpStream`，仅 http、同主机、64 KiB 上限、超时映射 `UV_ETIMEDOUT`，不依赖 `web`）。`PortMapper` 负责发现→按 PCP > NAT-PMP > UPnP 顺序尝试→失败熔断→UPnP 718 换端口/725 降级永久租期→续期（`renewal_at_ns` 为半租期夹取 [30s,1800s]）→按原协议回退→删除；NAT-PMP/PCP 的请求由 `PortMapperBackend` 注入到 `p2p::Socket` 主 UDP socket（`Socket::MapPortAuto` 绑定 `MapPort/PcpMapPort`，`Dispatch` 识别网关 PCP 应答并计入 `stats.nat`，PCP 客户端 IPv4 由临时 UDP `Connect(gateway)` 读路由源地址，不发包）。`nat.h` 公开 `PcpEncodeMap/PcpDecodeMap/PcpResultError`，与 NAT-PMP 线格式对称；`Socket::ReleasePortMapping` 调用 `PortMapper::Release`。后台定时续期/候选注入/网络失效回调留 v5.24.0。测试 `test_port_mapper.cc` 覆盖 SOAP 编解码与假 SOAP 服务端、718/725/拒绝/超时/熔断、状态机回退/续期/删除/网络失效、以及假 UDP 网关断言 MapPortAuto 的源端口始终等于主 socket 端口。
 
-**v5.24.0 PCP IPv6/ANNOUNCE/受控 PEER、自动续期/丢失回调与映射候选注入**：`nat::Pcp` 支持 IPv4/IPv6 网关与 pinhole MAP，客户端地址/外部地址按 IPv4-mapped 或原生 IPv6 编解码；新增 ANNOUNCE（24 B，不建映射）、受 `pcp_peer_policy` 白名单约束的 PEER（80 B，默认 `UV_EACCES`，不暴露 THIRD_PARTY）；结果码提供 `pcp_result_code/PcpResultCode/PcpResultName` 结构化视图；重传加 0..window/8 随机抖动。`PortMapper` 用一次性 `Timer` 按 `renewal_at_ns` 自动 `Renew()`，失败先发 `on_mapping_lost` 再熔断回退；网络变化清理并通知 `UV_ENETUNREACH`；`preserve_internal_port` 默认优先请求内部端口用于对称 NAT 可预测候选。`nat_discovery` 新增 `BuildMappingCandidate/UpsertMappingCandidate/RemoveMappingCandidate` 把活动租约注入 `kDirectPublic` 候选（同 `(family,port)` 保留高优先级），`Socket::MapPortAuto` 保存候选、丢失/Release 撤回，`SetPortMappingLostCallback` 对接上层重探。
+**v5.24.0 PCP IPv6/ANNOUNCE/受控 PEER、自动续期/丢失回调与映射候选注入**：`nat::Pcp` 支持 IPv4/IPv6 网关与 pinhole MAP，客户端地址/外部地址按 IPv4-mapped 或原生 IPv6 编解码；新增 ANNOUNCE（24 B，不建映射）、受 `PcpPeerPolicy` 白名单约束的 PEER（80 B，默认 `UV_EACCES`，不暴露 THIRD_PARTY）；结果码提供 `PcpCode/PcpResultCode/PcpResultName` 结构化视图；重传加 0..window/8 随机抖动。`PortMapper` 用一次性 `Timer` 按 `renewal_at_ns` 自动 `Renew()`，失败先发 `on_mapping_lost` 再熔断回退；网络变化清理并通知 `UV_ENETUNREACH`；`preserve_internal_port` 默认优先请求内部端口用于对称 NAT 可预测候选。`nat_discovery` 新增 `BuildMappingCandidate/UpsertMappingCandidate/RemoveMappingCandidate` 把活动租约注入 `kDirectPublic` 候选（同 `(family,port)` 保留高优先级），`Socket::MapPortAuto` 保存候选、丢失/Release 撤回，`SetPortMappingLostCallback` 对接上层重探。
 
 
 ### 17.x 双时钟与连续时钟定时器（v5.20.0）
 
-`uvpp::clock` 提供两条单调时钟：`clock_type::uptime`（系统休眠暂停；Linux/Android `CLOCK_MONOTONIC`、
-Darwin `mach_absolute_time`、Windows `QueryPerformanceCounter`）与 `clock_type::continuous`（休眠继续
+`uvpp::clock` 提供两条单调时钟：`ClockType::uptime`（系统休眠暂停；Linux/Android `CLOCK_MONOTONIC`、
+Darwin `mach_absolute_time`、Windows `QueryPerformanceCounter`）与 `ClockType::continuous`（休眠继续
 计入；Linux/Android `CLOCK_BOOTTIME`、Darwin `mach_continuous_time`、Windows
 `QueryUnbiasedInterruptTimePrecise`，不可用时降级并在 `clock::Capabilities()` 标记 `continuous_degraded`）。
 读取失败返回 `Result<Nanos>` 负错误码，不返回伪造的 0；`MonotonicNanos()` 委托 `clock::uptime_ns()`。
@@ -5498,17 +5498,17 @@ loop 维护独立截止时间表（`(deadline_ns, sequence)` 排序），Timer �
 最后一类原本包含 `uv_metrics`、`uv_interface_addresses`、`uv_os_*`、`uv_spawn`、`uv_random`：它们都属于"不改变协程层形状、可以按需增量加"，现已分别在 3.10 / 3.12 / 3.13 / 3.14 / 3.15 落地（§17.16.4、§17.18、§17.19、§17.20、§17.21）。libuv 的公开能力里，uvpp **不再有意留白**的部分只剩上表列出的那些。
 
 
-**v5.25.0 端口映射结构化诊断事件与 probe 示例**：`PortMapper` 新增可选 `on_mapping_event` 回调与 `mapping_event`/`mapping_event_kind`/`MappingEventName()`，覆盖网关发现/探测失败、映射尝试/添加/失败/冲突、续期/续期失败、丢失、删除/删除失败、回退与熔断打开；事件携带协议、传输类型、网关、内外部端口、租期、租约快照、错误码、`uptime_ms`、`duration_ms` 与随 `InvalidateOnNetworkChange()` 递增的 `network_generation`。p2p 层不依赖日志模块，调用方可把稳定事件名桥接到 `observability/log` 或指标。新增 `examples/p2p/port_mapping_probe.cc` 作为独立诊断命令。真实路由器/移动端矩阵在无设备的云主机标记 BLOCKED，回环假网关测试作为替代证据。
+**v5.25.0 端口映射结构化诊断事件与 probe 示例**：`PortMapper` 新增可选 `on_mapping_event` 回调与 `MappingEvent`/`MappingEventKind`/`MappingEventName()`，覆盖网关发现/探测失败、映射尝试/添加/失败/冲突、续期/续期失败、丢失、删除/删除失败、回退与熔断打开；事件携带协议、传输类型、网关、内外部端口、租期、租约快照、错误码、`uptime_ms`、`duration_ms` 与随 `InvalidateOnNetworkChange()` 递增的 `network_generation`。p2p 层不依赖日志模块，调用方可把稳定事件名桥接到 `observability/log` 或指标。新增 `examples/p2p/port_mapping_probe.cc` 作为独立诊断命令。真实路由器/移动端矩阵在无设备的云主机标记 BLOCKED，回环假网关测试作为替代证据。
 
-**v5.26.0 PCP `THIRD_PARTY`、主 socket PCP IPv6 与映射失败计数归一**：`nat::Pcp` 新增 `PcpThirdPartyRequest/PcpThirdPartyReply` 与 80 字节线格式 `PcpEncodeThirdParty`/`PcpDecodeThirdParty`（沿用 PEER 的 24 字节公共头，末段地址换成第三方内部地址）；`pcp_peer_policy` 增加 `allow_third_party`（默认关）与 `third_party_allowlist`，`Pcp::ThirdParty()` 未开启或地址+端口未精确命中即 `UV_EACCES`，不开这个口子本机就不会被当成他人的打洞跳板。主 socket 的 `PcpMapPort` 不再对 IPv6 网关返回 `UV_ENOTSUP`：新增 `LocalAddressToward()`，IPv4 走原 `LocalIpv4Toward()`，IPv6 用一次性 connected UDP socket 让内核给出源地址（`Endpoint` 没有 `ParseIpv6`，这条路不猜地址），PCP 的 client 地址按实际族编码与校验。映射结果与 NAT 重测计数归一：`port_mapper_options::on_connect_result(bool, now_ns)` 在添加/续期成功后报 `true`、`Map()` 全协议失败与 `EmitLost()` 报 `false`；`NatProfileCache::connect_result_sink()` 直接把它绑到 `RecordConnectResult`，于是「端口映射失败」和「P2P 连接失败」共用同一连续失败窗口，`NeedsReprobe()` 不再有两份账。`port_mapper.h` 只声明 `std::function` 而不 include `nat_discovery.h`，因为后者已经包含前者。
+**v5.26.0 PCP `THIRD_PARTY`、主 socket PCP IPv6 与映射失败计数归一**：`nat::Pcp` 新增 `PcpThirdPartyRequest/PcpThirdPartyReply` 与 80 字节线格式 `PcpEncodeThirdParty`/`PcpDecodeThirdParty`（沿用 PEER 的 24 字节公共头，末段地址换成第三方内部地址）；`PcpPeerPolicy` 增加 `allow_third_party`（默认关）与 `third_party_allowlist`，`Pcp::ThirdParty()` 未开启或地址+端口未精确命中即 `UV_EACCES`，不开这个口子本机就不会被当成他人的打洞跳板。主 socket 的 `PcpMapPort` 不再对 IPv6 网关返回 `UV_ENOTSUP`：新增 `LocalAddressToward()`，IPv4 走原 `LocalIpv4Toward()`，IPv6 用一次性 connected UDP socket 让内核给出源地址（`Endpoint` 没有 `ParseIpv6`，这条路不猜地址），PCP 的 client 地址按实际族编码与校验。映射结果与 NAT 重测计数归一：`PortMapperOptions::on_connect_result(bool, now_ns)` 在添加/续期成功后报 `true`、`Map()` 全协议失败与 `EmitLost()` 报 `false`；`NatProfileCache::connect_result_sink()` 直接把它绑到 `RecordConnectResult`，于是「端口映射失败」和「P2P 连接失败」共用同一连续失败窗口，`NeedsReprobe()` 不再有两份账。`port_mapper.h` 只声明 `std::function` 而不 include `nat_discovery.h`，因为后者已经包含前者。
 
 **v5.35.0 IPv6 SSDP 发现与 IGDv2 IPv6 防火墙针孔**：SSDP 探测多了一条 IPv6 腿——`SsdpBuildMSearch` 的第三个参数带 `HOST` 头（空串 = 原来的 IPv4 组播地址，保证旧线格式逐字节不变），IPv6 腿用 `[ff02::c]:1900` 与 `WANIPv6FirewallControl` 的 `ST`；`ProbeUpnpIpv6()` 与 IPv4 腿同形状（临时 UDP socket、组播加入尽力而为、同一 `kProbeBudgetMs` 预算），但应答校验更严：`LOCATION` 必须与应答方同主机（IPv6 文本有多种写法，`SameHostText()` 先各自 `Endpoint::ParseIpv6(...,0,&e)` 再比较，两端端口都是 0，所以 `operator==` 只比地址），且必须解析成 `AF_INET6`——否则一台双栈路由器会用 IPv4 `LOCATION` 把针孔请求引到错误的命名空间。设备描述里同时存在 WAN 连接服务与 IPv6 防火墙服务是常态，两者分别记录（`control_url` 给 IPv4 MAP，`ipv6_firewall_control_url` 给 pinhole），`PortMapper::FindDevice()` 只为 IPv4 MAP 选设备，遇到"只有防火墙服务"的设备直接跳过，避免 401 `InvalidAction`。
 
-针孔的语义与 IPv4 端口映射不同：它按来源地址+端口放行入站，`remote_host` 空只表示"任意来源"，多数固件用 708 拒绝。因此 `upnp_pinhole_request` 保留 `0 = 通配` 的表达而把"要不要通配"交给网关的错误码回答；`AddPinhole` 只对"没有 `internal_client`"这一种明显调用方 bug 提前返回 `UV_EINVAL`。错误码按处置方式分流：701 针孔表满（换设备/等回收，`UV_ENOSPC`）、702 防火墙关着（提示用户，`UV_EACCES`）、703 策略不许（`UV_EPERM`）、704 针孔已不存在（`UV_ENOENT`）、705–708 参数/通配不被支持（`UV_EINVAL`）。
+针孔的语义与 IPv4 端口映射不同：它按来源地址+端口放行入站，`remote_host` 空只表示"任意来源"，多数固件用 708 拒绝。因此 `UpnpPinholeRequest` 保留 `0 = 通配` 的表达而把"要不要通配"交给网关的错误码回答；`AddPinhole` 只对"没有 `internal_client`"这一种明显调用方 bug 提前返回 `UV_EINVAL`。错误码按处置方式分流：701 针孔表满（换设备/等回收，`UV_ENOSPC`）、702 防火墙关着（提示用户，`UV_EACCES`）、703 策略不许（`UV_EPERM`）、704 针孔已不存在（`UV_ENOENT`）、705–708 参数/通配不被支持（`UV_EINVAL`）。
 
-一个必须写进设计约束的坑：`gateway_discovery_options` 是 `DiscoverGateways()` 协程的按值参数。GCC 11.4 在"参数类型非平凡可拷贝 + 实参是 prvalue"时会在协程收尾释放错位指针（`free(): invalid pointer`），本版新增两个 `Endpoint` 字段使帧变大后稳定触发。修法不是绕开编译器，而是把结构体收成平凡可拷贝：唯一的 `std::string` 换成定长 `char ssdp_ipv6_interface[32]`（接口名本来就是 `IFNAMSIZ`=16）。由此得到一条库内约定：**会被协程按值接收、且可能被临时对象调用的 options 结构保持平凡可拷贝**，非平凡内容放堆上或定长缓冲。
+一个必须写进设计约束的坑：`GatewayDiscoveryOptions` 是 `DiscoverGateways()` 协程的按值参数。GCC 11.4 在"参数类型非平凡可拷贝 + 实参是 prvalue"时会在协程收尾释放错位指针（`free(): invalid pointer`），本版新增两个 `Endpoint` 字段使帧变大后稳定触发。修法不是绕开编译器，而是把结构体收成平凡可拷贝：唯一的 `std::string` 换成定长 `char ssdp_ipv6_interface[32]`（接口名本来就是 `IFNAMSIZ`=16）。由此得到一条库内约定：**会被协程按值接收、且可能被临时对象调用的 options 结构保持平凡可拷贝**，非平凡内容放堆上或定长缓冲。
 
-**v5.39.0 `PortMapper` 的 IPv6 防火墙针孔路径**：`port_mapping_request::ipv6_pinhole` 把一份请求分成两态——`false` 是原来的 IPv4/IPv6 端口映射（PCP/NAT-PMP/UPnP `AddPortMapping`），`true` 是 IGDv2 防火墙针孔（`WANIPv6FirewallControl` 的 `AddPinhole/UpdatePinhole/DeletePinhole`）。针孔不是"外部端口转给内网某台机器"，而是**放行到本机某端口的入站**：没有外部端口可协商（`suggested_external_port` 忽略，`external_port == internal_port`），网关也不返回外部地址（`mapping_lease::external_endpoint` 为空，对端拨的是本机自己的全球 IPv6 + `internal_port`）。`PortMapper` 对针孔只走 UPnP 一条路（PCP 的 IPv6 pinhole 在主 socket），设备由 `FindPinholeDevice()` 挑"`supports_ipv6_pinhole` + `ipv6_firewall_control_url` 非空"的那台，客户端用 `ipv6_firewall_service_type`/`ipv6_firewall_control_url` 这对命名空间（与 IPv4 MAP 的 `service_type`/`control_url` 不是一回事）。租约用 `pinhole` + `pinhole_unique_id` 记住网关分配的 `UniqueID`：`Renew()` 走 `UpdatePinhole`，`Release()` 走 `DeletePinhole`。一条刻意的不对称：**704 `NoSuchEntry` 的续期失败不熔断**——针孔被网关清掉不代表映射器坏了，而 UPnP 是针孔唯一的协议，熔断会让回退的 `Map()` 连 `AddPinhole` 都走不到；其余错误照常熔断。`GetFirewallStatus` 只作诊断（`FirewallEnabled=0 → UV_EACCES`、`InboundPinholeAllowed=0 → UV_EPERM`），固件没实现它不拦路，交给 `AddPinhole` 自己的 702/703 走 `MapUpnpError`。
+**v5.39.0 `PortMapper` 的 IPv6 防火墙针孔路径**：`PortMappingRequest::ipv6_pinhole` 把一份请求分成两态——`false` 是原来的 IPv4/IPv6 端口映射（PCP/NAT-PMP/UPnP `AddPortMapping`），`true` 是 IGDv2 防火墙针孔（`WANIPv6FirewallControl` 的 `AddPinhole/UpdatePinhole/DeletePinhole`）。针孔不是"外部端口转给内网某台机器"，而是**放行到本机某端口的入站**：没有外部端口可协商（`suggested_external_port` 忽略，`external_port == internal_port`），网关也不返回外部地址（`MappingLease::external_endpoint` 为空，对端拨的是本机自己的全球 IPv6 + `internal_port`）。`PortMapper` 对针孔只走 UPnP 一条路（PCP 的 IPv6 pinhole 在主 socket），设备由 `FindPinholeDevice()` 挑"`supports_ipv6_pinhole` + `ipv6_firewall_control_url` 非空"的那台，客户端用 `ipv6_firewall_service_type`/`ipv6_firewall_control_url` 这对命名空间（与 IPv4 MAP 的 `service_type`/`control_url` 不是一回事）。租约用 `pinhole` + `pinhole_unique_id` 记住网关分配的 `UniqueID`：`Renew()` 走 `UpdatePinhole`，`Release()` 走 `DeletePinhole`。一条刻意的不对称：**704 `NoSuchEntry` 的续期失败不熔断**——针孔被网关清掉不代表映射器坏了，而 UPnP 是针孔唯一的协议，熔断会让回退的 `Map()` 连 `AddPinhole` 都走不到；其余错误照常熔断。`GetFirewallStatus` 只作诊断（`FirewallEnabled=0 → UV_EACCES`、`InboundPinholeAllowed=0 → UV_EPERM`），固件没实现它不拦路，交给 `AddPinhole` 自己的 702/703 走 `MapUpnpError`。
 
 **v5.42.0 PCP `FILTER` 选项与受控 `MapFiltered`**：FILTER（RFC 6887 §13.3）是 MAP 请求的
 一个选项：24 字节 TLV，`code=3 | reserved | length=20`，随后 `reserved | prefix_len | port(2)`
@@ -5521,16 +5521,16 @@ loop 维护独立截止时间表（`(deadline_ns, sequence)` 排序），Timer �
 `PcpFilterValid()` 拒掉而不是悄悄改写；二是带 FILTER 的 `lifetime == 0` 删除请求按 RFC 会被
 网关回 MALFORMED_OPTION，本地编码器直接返回空串、`MapFiltered` 返回 `UV_EINVAL`。
 
-入口和 THIRD_PARTY 一样默认拒绝：`pcp_peer_policy::allow_filter` 不开时 `Pcp::MapFiltered()`
+入口和 THIRD_PARTY 一样默认拒绝：`PcpPeerPolicy::allow_filter` 不开时 `Pcp::MapFiltered()`
 直接 `UV_EACCES`，一个包都不发。`PcpMap()` 的 `filters` 参数按值收——它是协程参数，引用会在
 调用方临时 `std::vector` 析构后悬空（和 §17.27 记的 GCC 11 协程参数拷贝规则同一类坑）。
 本版只到 `nat` 层：`PortMapper` / `p2p::Socket` 的 PCP 路径还没有接 FILTER，真机/网关上的
 FILTER 支持情况仍 BLOCKED。
 
 **v5.45.0 `PortMapper` 接通 PCP `FILTER`**：把 5.42.0 的线格式接到统一映射器上。上层给
-`port_mapping_request::pcp_filters`（`port_mapping_filter { remote_host, prefix_length,
+`PortMappingRequest::pcp_filters`（`PortMappingFilter { remote_host, prefix_length,
 remote_port }` 的列表，文本形态，前缀长度沿用线上语义：IPv4 写 96+位数，写 24 直接
-`UV_EINVAL` 不静默改写），另设 `port_mapper_options::allow_pcp_filter`（默认 `false`）。
+`UV_EINVAL` 不静默改写），另设 `PortMapperOptions::allow_pcp_filter`（默认 `false`）。
 `Map()` 在 `Discover()` 之前处理过滤：没开闸门 `UV_EACCES`、针孔 + filters `UV_EINVAL`、
 转换失败 `UV_EINVAL`、PCP 被配置关掉 `UV_ENOTSUP`——四种都 0 次发现、0 次 map 回调、0 个包。
 `ProtocolOrder()` 在 filters 非空时只给 `{kPcp}`："映射建好但过滤没生效"意味着任意公网
@@ -5592,7 +5592,7 @@ v5.53.0 把针孔候选补齐了，但"该拿哪个 IPv6 去开针孔"仍然留�
 
 - `LocalIpv6()` 按两条路取值。显式绑定具体 IPv6（`bind=[fd00::1]:0`）时原样返回——调用方自己
   指定了地址就尊重它，连回环也照原样返回；没绑定时建一个临时 UDP socket、`connect()` 一个 IPv6
-  探测目标（默认 `2001:4860:4860::8888:53`，`port_mapper_options::ipv6_probe_target` 可换），
+  探测目标（默认 `2001:4860:4860::8888:53`，`PortMapperOptions::ipv6_probe_target` 可换），
   读 `getsockname()` 得到内核对"去这个目标会走哪张网卡、用哪个地址"的选择。**一个包都不发**：
   UDP `connect()` 只做路由决策，不产生流量。
 - 自动路径只接受 `kGlobalUnicast` 与 `kUniqueLocal`。链路本地要有 scope id 才能用、回环对端
@@ -5721,7 +5721,7 @@ v5.53.0 把针孔候选补齐了，但"该拿哪个 IPv6 去开针孔"仍然留�
 
 ### S6b 落地：浏览器端 WSS 接入（v5.69.0）
 
-原生客户端信令建连仍是 QUIC / TLS-TCP 竞争（`SignalingTransportDialer` 与 `SignalingEndpoint`
+原生客户端信令建连仍是 QUIC / TLS-TCP 竞争（`TransportDialer` 与 `SignalingEndpoint`
 一字未改）；WSS 是浏览器端的接入方式，所以实现放在**服务端**：`signaling::WssGateway`
 自带一个 `http::Server`（与信令 `Server` 同一个 `Loop`，不新增线程），在 `/ws` 上 `OnWebSocket`。
 Upgrade 成功（子协议 `uvpp-signal` 已在 101 之前校验、Origin 按白名单校验）后，用既有的
@@ -6225,7 +6225,7 @@ Register 失败后按 race_ms 顺序回退到下一个已 Handshake 候选”留
 败者永不 Register，注册成功时关闭其余保留候选，避免孤儿连接。候选按 priority/candidate_id 截断到
 `max_race_candidates`（默认 4），拒绝浏览器专用的 `kTlsWs`、空/重复 candidate_id 与空端点。
 
-失败保护采用按稳定 endpoint+transport 键隔离的 `SignalingCircuitBreaker`：默认 30 s 滑动窗口内
+失败保护采用按稳定 endpoint+transport 键隔离的 `CircuitBreaker`：默认 30 s 滑动窗口内
 5 次失败即 Open，冷却 30 s 后只放行一个半开探测（同一时刻并发探测被拒绝），成功回 Closed、失败
 重新计时 Open；熔断跳过候选会写入 attempts（`kCircuitOpen`/`UV_EAGAIN`）并计数，不发起无谓拨号。
 Dial/Handshake/Register 失败都计入候选健康度；由于离当前调度与负载无关，同一 endpoint 不同传输
@@ -6237,7 +6237,7 @@ Register；每候选维护 rolling P95（nearest-rank，默认窗口 16），连
 `should_switch` 并更新 `preferred_candidate_key()`，同时清零连续计数，避免抖动导致频繁切换；
 当前冠军连接不被中断，实际重连时由调用方参考 preferred 候选并沿用新一次竞速排序。默认
 Handshake/Register 实现直接基于 `Stream` 与 L1 `signaling_wire` 编解码，生产也可通过
-`SignalingRaceClientOptions` 注入自定义回调；QUIC 真实拨号仍取决于 §14.8 服务端后端选型。
+`RaceClientOptions` 注入自定义回调；QUIC 真实拨号仍取决于 §14.8 服务端后端选型。
 6 项新测试覆盖熔断阈值/滑动窗口/半开恢复、参数与候选校验、t1+t2 排名与冠军唯一注册、冠军失败
 按 race_ms 回退与全失败关流、熔断跳过与半开恢复、好马三连优切换且探测不 Register；默认构型
 1332 tests、vendored Protobuf 构型 1367 tests 全绿。好马结果接入重连候选排序/亲和加权、熔断
@@ -6275,8 +6275,7 @@ Stream MAXLEN/TTL/XRANGE/XDEL 与 Coordinator 端到端兜底重放）。
 
 ## 6.0.0 公共头结构与命名整理
 
-本次为 6.0.0 破坏性清理，目标是把公共头边界收敛为“模块目录 = 依赖方向 = 命名空间”，同时用
-`[[deprecated]]` 别名给下游一个平滑迁移窗口：
+本次为 6.0.0 破坏性清理，目标是把公共头边界收敛为“模块目录 = 依赖方向 = 命名空间”，6.0.0 当时用 `[[deprecated]]` 别名给下游一个迁移窗口，**7.0.0 已把这些别名全部删除**，公共 API 不再保留任何旧名：
 
 1. **拆分巨无霸头**：`include/uvpp/signaling/signaling.h` 拆为 `protocol.h` / `store.h` / `auth.h` /
    `service.h` / `server.h` / `client.h`；`core/go.h` 拆为 `core/go/{detail,channel,sync,ticker}.h`；
@@ -6289,8 +6288,7 @@ Stream MAXLEN/TTL/XRANGE/XDEL 与 Coordinator 端到端兜底重放）。
 3. **删除转发头**：移除 `transport/transport.h` 与 `transport_{address,context,manager,node}.h`；
    根目录模块伞头只聚合本模块头；`include/uvpp/<module>.h` 由 `check_layers.py` 强制。
 4. **命名规范**：44 个 snake_case 类型改 PascalCase；20 个 snake_case 谓词方法改 PascalCase；
-   113 个 `P2p*`/`Signaling*`/`Pcdn*` 模块前缀去重；选项结构统一 `*Options`（`*Config`/`*Policy`
-   保留为 deprecated 别名）；`signaling::UserId` 改为强类型，替代 `std::string` 裸别名。
+   113 个 `P2p*`/`Signaling*`/`Pcdn*` 模块前缀去重；选项结构统一 `*Options`（`*Config`/`*Policy` 旧名已于 7.0.0 删除）；`signaling::UserId` 改为强类型，替代 `std::string` 裸别名。
 5. **命名空间归位**：`signaling/discovery.h` 的 `Discovery*` 系列迁入 `uvpp::signaling`，
    原 `uvpp::transport::Discovery*` 以 `using` 别名兼容。
 6. **自动化守护**：`scripts/ci/check_public_api_style.py` 检查 SPDX、`#pragma once`、转发头、

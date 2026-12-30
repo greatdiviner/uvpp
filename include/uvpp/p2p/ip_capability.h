@@ -33,7 +33,6 @@ enum class Ipv6AddressClass : std::uint8_t {
   kOther,
 };
 
-using ipv6_address_class [[deprecated("use Ipv6AddressClass")]] = Ipv6AddressClass;
 
 /// High-level NAT label derived from the two RFC 5780 axes.  `kOpenInternet` is
 /// reserved for a host whose mapping equals its local address on a public address.
@@ -48,7 +47,6 @@ enum class NatLabel : std::uint8_t {
   kUdpBlocked,
 };
 
-using nat_label [[deprecated("use NatLabel")]] = NatLabel;
 
 /// Structured reason a discovery failed or produced a degraded result.
 enum class FailureAttribution : std::uint8_t {
@@ -64,7 +62,6 @@ enum class FailureAttribution : std::uint8_t {
   kProbeInconsistent,
 };
 
-using failure_attribution [[deprecated("use FailureAttribution")]] = FailureAttribution;
 
 enum class ProbeMode : std::uint8_t {
   kUnknown = 0,
@@ -72,7 +69,6 @@ enum class ProbeMode : std::uint8_t {
   kMultiNode,
 };
 
-using probe_mode [[deprecated("use ProbeMode")]] = ProbeMode;
 
 UVPP_API const char* Name(Ipv6AddressClass value) noexcept;
 UVPP_API const char* Name(NatLabel value) noexcept;
@@ -118,7 +114,6 @@ struct LocalIpCapability {
   std::uint64_t sampled_at_ns = 0;
 };
 
-using local_ip_capability [[deprecated("use LocalIpCapability")]] = LocalIpCapability;
 
 /// Probe local socket/address-family/route capability synchronously.
 UVPP_API LocalIpCapability ProbeLocalIpCapability();
@@ -137,7 +132,6 @@ struct NatProbeResult {
   std::uint32_t rtt_ms = 0;
 };
 
-using nat_probe_result [[deprecated("use NatProbeResult")]] = NatProbeResult;
 
 /// Result of a NAT discovery run.  It is always a value: even a completely
 /// blocked UDP path is reported as `udp_blocked`/`kUdpBlocked`, not as an error.
@@ -167,6 +161,5 @@ struct NatProfile {
   std::uint64_t probed_at_ns = 0;
 };
 
-using nat_profile [[deprecated("use NatProfile")]] = NatProfile;
 
 }  // namespace uvpp::p2p

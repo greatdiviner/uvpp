@@ -13,7 +13,7 @@ length-delimited 与未知字段跳过。线类型 group（3/4）、字段号 0�
 | --- | --- | --- | --- |
 | 0 | 4 | magic | ASCII `"UVNP"` |
 | 4 | 1 | version | `1` = v4.06 TLV；`2` = 固定二进制 / Protobuf |
-| 5 | 1 | type | v2：`0x01` Binder、`0x02` Probe、`0x03` P2P Negotiate、`0x04` KCP、`0x05` QUIC、`0x20..0x3F` 信令；v1 沿用 `P2pMessageType` |
+| 5 | 1 | type | v2：`0x01` Binder、`0x02` Probe、`0x03` P2P Negotiate、`0x04` KCP、`0x05` QUIC、`0x20..0x3F` 信令；v1 沿用 `MessageType` |
 | 6 | 2 | flags | v2：Protobuf/Critical/Response/Nomination/Relay/Trickle/Authenticated；v1 沿用 `kP2pMsgFlag*` |
 | 8 | 8 | session_id | 网络序 |
 | 16 | 4 | body_len | 网络序；必须与数据报剩余长度完全相等 |
@@ -81,21 +81,21 @@ v4.06 的 `EncodeP2p*`/`DecodeP2pMessage`/`PeekP2pMessageType` 仍只处理 v1 T
 | 消息 | 字段 | 说明 |
 | --- | --- | --- |
 | `SignalingEnvelope` | `1 message_id` / `2 fragment_index` / `3 fragment_count` / `4 chunk` | `message_id != 0`，`fragment_index < fragment_count`，`chunk` 使整包 ≤4096B |
-| `SignalingMessage` | `1 kind` / `2 session_id` / `3 peer_id` / `4 token` / `5 candidate` / `6 extra_tlvs` / `7 payload` / `8 resource_id` | `kind` 1..9：identity/token/candidate/schedule/resource_index/error/keepalive/mode_switch/mode_switch_ack（8/9 的 payload 为 22B 固定二进制 `P2pModeSwitchMessage`，见 `p2p_transport.h`）；`session_id != 0`；`kind=candidate` 必须带 `candidate` |
+| `SignalingMessage` | `1 kind` / `2 session_id` / `3 peer_id` / `4 token` / `5 candidate` / `6 extra_tlvs` / `7 payload` / `8 resource_id` | `kind` 1..9：identity/token/candidate/schedule/resource_index/error/keepalive/mode_switch/mode_switch_ack（8/9 的 payload 为 22B 固定二进制 `ModeSwitchMessage`，见 `p2p_transport.h`）；`session_id != 0`；`kind=candidate` 必须带 `candidate` |
 
 - 单条消息总长硬上限 `kP2pSignalingMaxMessageBytes=1MiB`，默认分片载荷 3500B，最多
   `kP2pSignalingMaxFragments=256` 片；`peer_id`/`token`/`resource_id`/`payload` 各自也受
   1MiB 消息总预算约束（v4.10 起不再限制 2048B，便于大资源索引分片），`extra_tlvs` 仍走第 3 节
   规范 TLV blob，critical 未知字段编码/解码两端 `UV_ENOTSUP`。
-- 接收端 `P2pSignalingReassembler(max_message_bytes=1MiB, max_fragments=256, max_pending=64)`
+- 接收端 `SignalingReassembler(max_message_bytes=1MiB, max_fragments=256, max_pending=64)`
   按 `(session_id, message_id)` 有界重组：要求版本/类型区间/`kUvnpFlagProtobuf` 一致且
   `fragment_count` 恒定、`fragment_index < fragment_count`，重复片元拒绝、乱序允许、越界/截断/
   未知关键字段 fail closed；pending 数超限或总字节超限返回 `UV_E2BIG`。
-- **v4.10 流式通道**：`P2pSignalingChannel::Receive` 在字节流上先读 20B UVNP 头（长度字段小端，
+- **v4.10 流式通道**：`SignalingChannel::Receive` 在字节流上先读 20B UVNP 头（长度字段小端，
   校验 `"UVNP"`/version=2/类型区间/`kUvnpFlagProtobuf`/session），再读 `body_len` 字节并交给
-  `P2pSignalingReassembler`。`Send` 自动分片并在同一 co-routine `Mutex` 下串行写，`SendError`
+  `SignalingReassembler`。`Send` 自动分片并在同一 co-routine `Mutex` 下串行写，`SendError`
   发 `kError` 回执，`SendKeepalive`/`RunKeepalive` 发应用层 Ping，`Receive` 遇到 Ping 自动回
-  Pong、遇到 Pong 只更新 `SignalingKeepalive` 并跳过（不交付业务层）。
+  Pong、遇到 Pong 只更新 `Keepalive` 并跳过（不交付业务层）。
 - **`kError` 载荷（错误回执）**：12B 固定头 + 0..512B UTF-8 detail，整段作为 `SignalingMessage.payload`：
   - 偏移 0..3：magic `"UVSE"`；4：version=1；5..6：reason（u16 BE）；7..10：error_code（i32 BE）；
     11：reserved=0（非 0 拒绝）；12..：detail 原始字节。未知版本 `UV_ENOTSUP`，长度越界
@@ -103,6 +103,6 @@ v4.06 的 `EncodeP2p*`/`DecodeP2pMessage`/`PeekP2pMessageType` 仍只处理 v1 T
 - **`kKeepalive` 载荷（应用层保活映射）**：16B 固定 `SignalingMessage.payload`：
   - 偏移 0..3：magic `"UVKA"`；4：version=1；5：kind（1=Ping，2=Pong）；6..7：seq（u16 BE）；
     8..15：nonce（u64 BE）。QUIC 仍以原生 idle timeout 为主，TCP 用该 Ping/Pong 喂
-    `SignalingKeepalive::Touch/OnPong`；未知 kind/version/长度一律 fail closed。
+    `Keepalive::Touch/OnPong`；未知 kind/version/长度一律 fail closed。
 - 信令只承载控制面（身份、token、候选、调度、资源索引、错误、保活、模式切换），不传输
   PCDN 业务数据；超过 4KB 的逻辑消息必须分片，单条逻辑消息超过 1MiB 直接 `UV_E2BIG`。

@@ -33,7 +33,6 @@ struct DatagramServerOptions {
 };
 
 /// 3.22 name; `XxxOptions` is what every other knob bag in the library is called.
-using DatagramServerPolicy [[deprecated("use DatagramServerOptions")]] = DatagramServerOptions;
 
 /// One bound UDP socket, one handler per datagram.
 ///
@@ -123,7 +122,6 @@ struct DatagramClientOptions {
   std::chrono::milliseconds timeout{1000};
 };
 
-using DatagramClientPolicy [[deprecated("use DatagramClientOptions")]] = DatagramClientOptions;
 
 /// The outgoing half: send a datagram, wait for the answer.
 ///

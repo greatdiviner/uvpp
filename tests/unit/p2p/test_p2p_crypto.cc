@@ -18,8 +18,10 @@ namespace {
 
 using uvpp::Endpoint;
 using uvpp::IsError;
+#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP && defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
 using uvpp::KcpAuthProvider;
 using uvpp::AeadAuthProvider;
+#endif
 using uvpp::P2pCandidate;
 using uvpp::Commit;
 using uvpp::DataMode;
@@ -209,6 +211,7 @@ UVPP_TEST(p2p_crypto, key_schedule_symmetric_directional_and_transcript_bound) {
 #endif
 }
 
+#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP && defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
 UVPP_TEST(p2p_crypto, aead_provider_seals_opens_and_rejects_tampering) {
   std::array<std::uint8_t, 32> base{};
   for (std::size_t i = 0; i < base.size(); ++i) base[i] = static_cast<std::uint8_t>(i + 1);
@@ -254,3 +257,4 @@ UVPP_TEST(p2p_crypto, aead_provider_seals_opens_and_rejects_tampering) {
   std::array<std::uint8_t, 16> short_key{};
   CHECK_EQ((AeadAuthProvider::Create(short_key)).error(), UV_EINVAL);
 }
+#endif  // UVPP_HAS_KCP

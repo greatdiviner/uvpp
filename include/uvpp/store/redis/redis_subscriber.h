@@ -70,7 +70,6 @@ class UVPP_API Subscriber final : public std::enable_shared_from_this<Subscriber
 
   /// 内部订阅表是否包含 |channel|。
   bool IsSubscribed(std::string_view channel) const;
-  [[deprecated("use IsSubscribed")]] bool is_subscribed(std::string_view channel) const { return IsSubscribed(channel); }
   std::size_t channel_count() const noexcept { return channels_.size(); }
   Connection* connection() const noexcept { return conn_.get(); }
 

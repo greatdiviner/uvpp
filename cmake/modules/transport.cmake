@@ -50,12 +50,16 @@ set(UVPP_TRANSPORT_POLICY_SOURCES
 set(UVPP_TRANSPORT_KCP_SOURCES
   src/transport/kcp.cc
   src/transport/kcp_stream.cc
+  src/transport/kcp_wire.cc
   third_party/kcp/ikcp.c
 )
 
 set(UVPP_TRANSPORT_KCP_MIGRATION_SOURCES
+  src/transport/kcp_conv.cc
+  src/transport/kcp_frame.cc
+  src/transport/kcp_handshake.cc
   src/transport/kcp_migration.cc
-  src/transport/kcp_v2.cc
+  src/transport/kcp_session.cc
 )
 
 set(UVPP_TRANSPORT_TLS_SOURCES

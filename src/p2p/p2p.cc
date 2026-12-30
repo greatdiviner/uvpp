@@ -212,6 +212,7 @@ void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
     (void)inbox->TrySend(std::move(box));
     return;
   }
+#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
   // 3. KCP: 64-bit conv in the first eight bytes, little endian (v2 wire order).
   if (data.size() < 8) {
     ++stats.unknown;
@@ -250,6 +251,12 @@ void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
   ++stats.kcp;
   (void)session->Feed(std::span<const std::uint8_t>(bytes, data.size()), from);
   (void)accept->TrySend(session);
+#else
+  // Trim build (`-DUVPP_KCP=OFF`): no KCP session table exists, so a KCP-shaped
+  // datagram is just another unclassified packet.
+  ++stats.unknown;
+  (void)AllowUnclassified();
+#endif
 }
 
 Result<Endpoint> Socket::Impl::ResolveGateway() {
@@ -735,6 +742,7 @@ Task<Result<std::shared_ptr<KcpStream>>> Socket::DialKcp(Endpoint peer, KcpOptio
   if (conv == 0) {
     co_return Error(UV_EAGAIN);
   }
+#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
   std::shared_ptr<KcpStream> session = KcpStream::Adopt(impl_->socket, peer, config, conv);
   if (!session) {
     co_return Error(UV_ENOMEM);
@@ -742,9 +750,16 @@ Task<Result<std::shared_ptr<KcpStream>>> Socket::DialKcp(Endpoint peer, KcpOptio
   impl_->sessions.emplace(conv, std::weak_ptr<KcpStream>(session));
   ++impl_->stats.kcp_sessions;
   co_return session;
+#else
+  // Trim build (`-DUVPP_KCP=OFF`): keep the signature, fail closed.
+  (void)config;
+  (void)conv;
+  co_return Error(UV_ENOTSUP);
+#endif
 }
 
 void Socket::SetKcpServer(KcpOptions config, std::size_t backlog) {
+#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
   impl_->server_mode = true;
   impl_->server_config = std::move(config);
   if (backlog != 0 && backlog != impl_->options.backlog) {
@@ -761,6 +776,11 @@ void Socket::SetKcpServer(KcpOptions config, std::size_t backlog) {
     }
     impl_->accept = std::move(fresh);
   }
+#else
+  // Trim build (`-DUVPP_KCP=OFF`): nothing can be accepted, so do not pretend.
+  (void)config;
+  (void)backlog;
+#endif
 }
 
 
@@ -773,11 +793,16 @@ Task<Result<std::shared_ptr<KcpStream>>> Socket::AcceptKcp(CancelToken token) {
     // come. `SetKcpServer` is the fix, so say what is missing.
     co_return Error(UV_EINVAL);
   }
+#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
   UVPP_TRY(session, co_await impl_->accept->Recv(token));
   if (!*session) {
     co_return Error(UV_EOF);
   }
   co_return *session;
+#else
+  // Trim build (`-DUVPP_KCP=OFF`): `SetKcpServer` never enables server mode.
+  co_return Error(UV_ENOTSUP);
+#endif
 }
 
 Task<Result<Endpoint>> Socket::ExternalAddress(std::chrono::milliseconds timeout, CancelToken token) {

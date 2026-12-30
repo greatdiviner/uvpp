@@ -54,7 +54,6 @@ struct UVPP_API LinkMetrics {
   double jitter_ms = 0.0;
   double rtt_ms = 0.0;
 };
-using P2pLinkMetrics [[deprecated("use LinkMetrics")]] = LinkMetrics;
 
 
 enum class P2pLinkQuality : std::uint8_t {
@@ -87,7 +86,6 @@ struct UVPP_API AdaptiveSwitchPolicy {
   std::uint64_t quic_return_stable_ms = kP2pKcpToQuicStableMs;
   std::uint64_t fec_downgrade_stable_ms = kP2pFecDowngradeStableMs;
 };
-using P2pAdaptiveSwitchPolicy [[deprecated("use AdaptiveSwitchPolicy")]] = AdaptiveSwitchPolicy;
 
 
 enum class SwitchReason : std::uint16_t {
@@ -101,7 +99,6 @@ enum class SwitchReason : std::uint16_t {
   kCapabilitySkipped = 7,
   kMinDwell = 8,
 };
-using P2pSwitchReason [[deprecated("use SwitchReason")]] = SwitchReason;
 
 
 struct UVPP_API ModeSwitchDecision {
@@ -112,7 +109,6 @@ struct UVPP_API ModeSwitchDecision {
   SwitchReason reason = SwitchReason::kNone;
   std::uint64_t stable_ms = 0;
 };
-using P2pModeSwitchDecision [[deprecated("use ModeSwitchDecision")]] = ModeSwitchDecision;
 
 
 /// Chooses the starting mode from the negotiated common-mode bitmask.  QUIC
@@ -163,7 +159,6 @@ class UVPP_API AdaptiveModeController final {
   bool fec_downgrade_active_ = false;
   std::uint64_t fec_downgrade_since_ms_ = 0;
 };
-using P2pAdaptiveModeController [[deprecated("use AdaptiveModeController")]] = AdaptiveModeController;
 
 
 // ---------------------------------------------------------------------------
@@ -174,7 +169,6 @@ enum class ModeSwitchKind : std::uint8_t {
   kRequest = 1,
   kAck = 2,
 };
-using P2pModeSwitchKind [[deprecated("use ModeSwitchKind")]] = ModeSwitchKind;
 
 
 inline constexpr std::size_t kP2pModeSwitchPayloadBytes = 22;
@@ -188,7 +182,6 @@ struct UVPP_API ModeSwitchMessage {
   std::int32_t error_code = 0;
   std::uint64_t epoch = 0;
 };
-using P2pModeSwitchMessage [[deprecated("use ModeSwitchMessage")]] = ModeSwitchMessage;
 
 
 /// Fixed-binary 21-byte mode_switch payload carried in
@@ -201,7 +194,6 @@ enum class ModeCoordinatorRole : std::uint8_t {
   kOfferer = 1,
   kAnswerer = 2,
 };
-using P2pModeCoordinatorRole [[deprecated("use ModeCoordinatorRole")]] = ModeCoordinatorRole;
 
 
 /// Offerer-only switch initiator with answerer capability validation + ACK and
@@ -264,7 +256,6 @@ class UVPP_API ModeCoordinator final {
   EventCallback observer_;
   AdaptiveModeController controller_;
 };
-using P2pModeCoordinator [[deprecated("use ModeCoordinator")]] = ModeCoordinator;
 
 
 // ---------------------------------------------------------------------------
@@ -281,7 +272,6 @@ struct UVPP_API DataTransportStats {
   std::uint64_t rollbacks = 0;
   std::uint64_t auth_failures = 0;
 };
-using P2pDataTransportStats [[deprecated("use DataTransportStats")]] = DataTransportStats;
 
 
 class UVPP_API DataTransport {
@@ -301,7 +291,6 @@ class UVPP_API DataTransport {
   virtual Task<Result<void>> Migrate(const Endpoint& new_peer, CancelToken token = {}) = 0;
   virtual void Abort() noexcept = 0;
 };
-using P2pDataTransport [[deprecated("use DataTransport")]] = DataTransport;
 
 
 // ---------------------------------------------------------------------------
@@ -319,7 +308,6 @@ struct UVPP_API KcpDataOptions {
   LinkMetrics initial_metrics{};
   EventCallback observer;
 };
-using P2pKcpDataOptions [[deprecated("use KcpDataOptions")]] = KcpDataOptions;
 
 
 class UVPP_API KcpDataTransport final : public DataTransport,
@@ -367,7 +355,6 @@ class UVPP_API KcpDataTransport final : public DataTransport,
   std::uint64_t rollback_seen_ = 0;
   EventCallback observer_;
 };
-using P2pKcpDataTransport [[deprecated("use KcpDataTransport")]] = KcpDataTransport;
 
 
 #endif  // P2P_UDP && KCP && KCP_CONV_MIGRATION
@@ -399,7 +386,6 @@ struct UVPP_API QuicIds {
   std::string scid;         ///< source connection id (8 bytes if generated)
   std::string reset_token;  ///< stateless reset token (16 bytes if generated)
 };
-using P2pQuicIds [[deprecated("use QuicIds")]] = QuicIds;
 
 
 struct UVPP_API QuicTransportOptions {
@@ -413,11 +399,9 @@ struct UVPP_API QuicTransportOptions {
   QuicIds ids{};  ///< empty fields are filled with CSPRNG bytes at Create
   EventCallback observer;
 };
-using P2pQuicTransportOptions [[deprecated("use QuicTransportOptions")]] = QuicTransportOptions;
 
 
 using QuicSendFn = std::function<int(const Endpoint&, std::span<const std::uint8_t>)>;
-using P2pQuicSendFn [[deprecated("use QuicSendFn")]] = QuicSendFn;
 
 
 struct UVPP_API QuicBackendContext {
@@ -435,7 +419,6 @@ struct UVPP_API QuicBackendContext {
   /// (`0xA5 | kQuicPayload`) and transmits through the shared UdpMainSocket.
   QuicSendFn send;
 };
-using P2pQuicBackendContext [[deprecated("use QuicBackendContext")]] = QuicBackendContext;
 
 
 struct UVPP_API QuicBackendStats {
@@ -445,7 +428,6 @@ struct UVPP_API QuicBackendStats {
   std::uint64_t rollbacks = 0;
   bool tls13_verified = false;
 };
-using P2pQuicBackendStats [[deprecated("use QuicBackendStats")]] = QuicBackendStats;
 
 
 /// Pluggable QUIC protocol backend.  A backend owns QUIC framing/TLS 1.3/path
@@ -473,7 +455,6 @@ class UVPP_API QuicBackend {
   virtual LinkMetrics link_metrics() const = 0;
   virtual void Close() = 0;
 };
-using P2pQuicBackend [[deprecated("use QuicBackend")]] = QuicBackend;
 
 
 #if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP
@@ -532,7 +513,6 @@ class UVPP_API QuicDataTransport final : public DataTransport,
   std::uint64_t rollbacks_ = 0;
   EventCallback observer_;
 };
-using P2pQuicDataTransport [[deprecated("use QuicDataTransport")]] = QuicDataTransport;
 
 
 #endif  // UVPP_HAS_P2P_UDP
@@ -547,7 +527,6 @@ struct UVPP_API DirectTcpOptions {
   SecurityMode security = SecurityMode::kTransportNative;
   std::uint8_t common_modes = 0;  ///< must include kP2pModeBitTcpDirect
 };
-using P2pDirectTcpOptions [[deprecated("use DirectTcpOptions")]] = DirectTcpOptions;
 
 
 enum class DirectTcpOutcome : std::uint8_t {
@@ -556,7 +535,6 @@ enum class DirectTcpOutcome : std::uint8_t {
   kFailed = 2,         ///< dial/TLS failed: caller proceeds to UDP hole punching
   kConnected = 3,      ///< direct TCP/TLS data path established
 };
-using P2pDirectTcpOutcome [[deprecated("use DirectTcpOutcome")]] = DirectTcpOutcome;
 
 
 struct UVPP_API DirectTcpResult {
@@ -564,15 +542,12 @@ struct UVPP_API DirectTcpResult {
   int error = 0;
   std::shared_ptr<Stream> stream;
 };
-using P2pDirectTcpResult [[deprecated("use DirectTcpResult")]] = DirectTcpResult;
 
 
 using TcpDialResult = Result<std::shared_ptr<Stream>>;
-using P2pTcpDialResult [[deprecated("use TcpDialResult")]] = TcpDialResult;
 
 using TcpDialFn =
     std::function<Task<TcpDialResult>(const Endpoint&, CancelToken)>;
-using P2pTcpDialFn [[deprecated("use TcpDialFn")]] = TcpDialFn;
 
 
 /// Tries the pre-punch TCP/TLS fast path.  Never throws; any dial/TLS error is
@@ -621,7 +596,6 @@ class UVPP_API TcpDirectTransport final : public DataTransport {
   SecurityMode security_ = SecurityMode::kTransportNative;
   LinkMetrics metrics_{};
 };
-using P2pTcpDirectTransport [[deprecated("use TcpDirectTransport")]] = TcpDirectTransport;
 
 
 #endif  // UVPP_HAS_P2P_NEGOTIATION

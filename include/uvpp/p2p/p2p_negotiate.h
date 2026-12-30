@@ -44,7 +44,6 @@ enum class Transport : std::uint8_t {
   kQuic = 2,
   kTcp = 3,
 };
-using P2pTransport [[deprecated("use Transport")]] = Transport;
 
 
 enum class SecurityMode : std::uint8_t {
@@ -53,7 +52,6 @@ enum class SecurityMode : std::uint8_t {
   kPlainTag = 3,        ///< KCP 明文 + 4 字节 session_tag（仅显式允许）
   kPlain = 4,           ///< 无认证明文（仅 loopback/调试，禁止自动选型）
 };
-using P2pSecurityMode [[deprecated("use SecurityMode")]] = SecurityMode;
 
 
 enum class DataMode : std::uint8_t {
@@ -64,7 +62,6 @@ enum class DataMode : std::uint8_t {
   /// T0 可选公网 TCP/TLS 快速路径（打洞前），不属于 UDP 打洞后的三模式。
   kTcpDirect = 4,
 };
-using P2pDataMode [[deprecated("use DataMode")]] = DataMode;
 
 
 inline constexpr std::uint8_t kP2pModeBitQuicCipher = 1u << 0;
@@ -106,7 +103,6 @@ enum class Reachability : std::uint8_t {
   kReflexive = 3,
   kRelay = 4,
 };
-using P2pReachability [[deprecated("use Reachability")]] = Reachability;
 
 
 inline constexpr std::uint16_t kP2pTlvFlagCritical = 0x0001;
@@ -125,7 +121,6 @@ struct UVPP_API Capability {
   /// 本端偏好 0..255；只在同层/同模式内参与评分。
   std::uint8_t preference = 0;
 };
-using P2pCapability [[deprecated("use Capability")]] = Capability;
 
 
 /// 固定上限的能力集合（最多 8 项，不分配无界 vector）。
@@ -138,7 +133,6 @@ struct UVPP_API CapabilitySet {
   const Capability* Find(Transport transport, SecurityMode security) const noexcept;
   bool empty() const noexcept { return size == 0; }
 };
-using P2pCapabilitySet [[deprecated("use CapabilitySet")]] = CapabilitySet;
 
 
 UVPP_API CapabilitySet MakeP2pCapabilities(std::initializer_list<Capability> items);
@@ -164,7 +158,6 @@ struct UVPP_API Tlv {
   std::uint16_t flags = 0;
   std::string value;
 };
-using P2pTlv [[deprecated("use Tlv")]] = Tlv;
 
 
 enum class MessageType : std::uint8_t {
@@ -175,7 +168,6 @@ enum class MessageType : std::uint8_t {
   kCommit = 5,
   kAbort = 6,
 };
-using P2pMessageType [[deprecated("use MessageType")]] = MessageType;
 
 
 struct UVPP_API Offer {
@@ -195,7 +187,6 @@ struct UVPP_API Offer {
   std::vector<P2pCandidate> candidates;
   std::vector<Tlv> extra_tlvs;
 };
-using P2pOffer [[deprecated("use Offer")]] = Offer;
 
 
 struct UVPP_API Answer {
@@ -213,7 +204,6 @@ struct UVPP_API Answer {
   std::int32_t error_code = 0;
   std::vector<Tlv> extra_tlvs;
 };
-using P2pAnswer [[deprecated("use Answer")]] = Answer;
 
 
 struct UVPP_API CandidateSignal {
@@ -223,7 +213,6 @@ struct UVPP_API CandidateSignal {
   P2pCandidate candidate;
   std::vector<Tlv> extra_tlvs;
 };
-using P2pCandidateSignal [[deprecated("use CandidateSignal")]] = CandidateSignal;
 
 
 struct UVPP_API P2pSelect {
@@ -253,7 +242,6 @@ struct UVPP_API Commit {
   std::uint32_t session_tag = 0;
   std::vector<Tlv> extra_tlvs;
 };
-using P2pCommit [[deprecated("use Commit")]] = Commit;
 
 
 struct UVPP_API Abort {
@@ -264,12 +252,10 @@ struct UVPP_API Abort {
   std::string reason;
   std::vector<Tlv> extra_tlvs;
 };
-using P2pAbort [[deprecated("use Abort")]] = Abort;
 
 
 using NegotiationMessage =
     std::variant<Offer, Answer, CandidateSignal, P2pSelect, Commit, Abort>;
-using P2pNegotiationMessage [[deprecated("use NegotiationMessage")]] = NegotiationMessage;
 
 
 UVPP_API Result<std::string> EncodeP2pOffer(const Offer& offer);
@@ -300,7 +286,6 @@ struct UVPP_API LocalEnvironment {
   bool tcp_tls_available = false;
   bool kcp_fec_available = false;
 };
-using P2pLocalEnvironment [[deprecated("use LocalEnvironment")]] = LocalEnvironment;
 
 
 UVPP_API LocalEnvironment DefaultP2pEnvironment() noexcept;
@@ -320,7 +305,6 @@ struct UVPP_API SelectionWeights {
   int latency_bucket = 200;
   int loss_bucket = 100;
 };
-using P2pSelectionWeights [[deprecated("use SelectionWeights")]] = SelectionWeights;
 
 
 struct UVPP_API SelectionPolicy {
@@ -333,7 +317,6 @@ struct UVPP_API SelectionPolicy {
   double initial_loss_percent = 0.0;
   SelectionWeights weights{};
 };
-using P2pSelectionPolicy [[deprecated("use SelectionPolicy")]] = SelectionPolicy;
 
 struct UVPP_API Selection {
   DataMode mode = DataMode::kNone;
@@ -345,7 +328,6 @@ struct UVPP_API Selection {
   std::int64_t score = 0;
   std::uint8_t common_modes = 0;
 };
-using P2pSelection [[deprecated("use Selection")]] = Selection;
 
 
 /// 起步模式：默认 QUIC 密文 → KCP 密文；初始丢包 >=20% 且双方支持时直达 KCP 密文+FEC。
@@ -375,7 +357,6 @@ enum class NegotiationState : std::uint8_t {
   kFailed = 7,
   kClosed = 8,
 };
-using P2pNegotiationState [[deprecated("use NegotiationState")]] = NegotiationState;
 
 
 struct UVPP_API NegotiationTimeouts {
@@ -383,7 +364,6 @@ struct UVPP_API NegotiationTimeouts {
   std::chrono::milliseconds committing{2000};
   std::chrono::milliseconds handshake{15000};
 };
-using P2pNegotiationTimeouts [[deprecated("use NegotiationTimeouts")]] = NegotiationTimeouts;
 
 
 enum class TransitionKind : std::uint8_t {
@@ -391,14 +371,12 @@ enum class TransitionKind : std::uint8_t {
   kDuplicate = 2,
   kIgnored = 3,
 };
-using P2pTransitionKind [[deprecated("use TransitionKind")]] = TransitionKind;
 
 
 struct UVPP_API Transition {
   TransitionKind kind = TransitionKind::kAccepted;
   NegotiationState state = NegotiationState::kIdle;
 };
-using P2pTransition [[deprecated("use Transition")]] = Transition;
 
 
 /// 无 I/O 的协商状态机：校验 session/顺序/重复/超时；资源与重试由上层负责。
@@ -452,7 +430,6 @@ class UVPP_API NegotiationMachine final
   std::optional<Commit> commit_;
   EventCallback observer_;
 };
-using P2pNegotiationMachine [[deprecated("use NegotiationMachine")]] = NegotiationMachine;
 
 
 #endif  // UVPP_HAS_P2P_NEGOTIATION

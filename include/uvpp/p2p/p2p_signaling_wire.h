@@ -54,7 +54,6 @@ enum class SignalingKind : std::uint8_t {
   kModeSwitch = 8,
   kModeSwitchAck = 9,
 };
-using P2pSignalingKind [[deprecated("use SignalingKind")]] = SignalingKind;
 
 
 /// One logical signaling message.  Candidate is used by kCandidate; peer_id by
@@ -71,7 +70,6 @@ struct UVPP_API SignalingMessage {
   std::vector<Tlv> extra_tlvs;
   std::string payload;
 };
-using P2pSignalingMessage [[deprecated("use SignalingMessage")]] = SignalingMessage;
 
 
 
@@ -85,7 +83,6 @@ struct UVPP_API SignalingErrorPayload {
   std::uint16_t reason = 0;
   std::string detail;
 };
-using P2pSignalingErrorPayload [[deprecated("use SignalingErrorPayload")]] = SignalingErrorPayload;
 
 
 UVPP_API Result<std::string> EncodeP2pSignalingErrorPayload(
@@ -97,7 +94,6 @@ enum class SignalingKeepaliveKind : std::uint8_t {
   kPing = 1,
   kPong = 2,
 };
-using P2pSignalingKeepaliveKind [[deprecated("use SignalingKeepaliveKind")]] = SignalingKeepaliveKind;
 
 
 /// Typed kKeepalive payload: QUIC still relies on native idle timeout while
@@ -110,7 +106,6 @@ struct UVPP_API SignalingKeepalivePayload {
   std::uint16_t seq = 0;
   std::uint64_t nonce = 0;
 };
-using P2pSignalingKeepalivePayload [[deprecated("use SignalingKeepalivePayload")]] = SignalingKeepalivePayload;
 
 
 UVPP_API Result<std::string> EncodeP2pSignalingKeepalivePayload(
@@ -137,7 +132,6 @@ struct UVPP_API SignalingFragmentOptions {
   /// complete 4096-byte packet ceiling.
   std::size_t max_chunk_bytes = kP2pSignalingDefaultChunkBytes;
 };
-using P2pSignalingFragmentOptions [[deprecated("use SignalingFragmentOptions")]] = SignalingFragmentOptions;
 
 
 /// Serializes and fragments one logical message into complete UVNP packets.
@@ -187,7 +181,6 @@ class UVPP_API SignalingReassembler {
   std::size_t max_pending_;
   std::unordered_map<Key, Pending, KeyHash> pending_;
 };
-using P2pSignalingReassembler [[deprecated("use SignalingReassembler")]] = SignalingReassembler;
 
 
 struct UVPP_API SignalingChannelStats {
@@ -202,7 +195,6 @@ struct UVPP_API SignalingChannelStats {
   std::uint64_t errors_received = 0;
   std::uint64_t malformed_packets = 0;
 };
-using P2pSignalingChannelStats [[deprecated("use SignalingChannelStats")]] = SignalingChannelStats;
 
 
 struct UVPP_API SignalingChannelOptions {
@@ -218,7 +210,6 @@ struct UVPP_API SignalingChannelOptions {
   std::uint32_t first_message_id = 0;
   EventCallback observer;
 };
-using P2pSignalingChannelOptions [[deprecated("use SignalingChannelOptions")]] = SignalingChannelOptions;
 
 
 /// Framed signaling session over one already-secure stream (the winner of
@@ -281,7 +272,6 @@ class UVPP_API SignalingChannel final
   std::atomic<std::uint32_t> next_message_id_{1};
   std::atomic<bool> closed_{false};
 };
-using P2pSignalingChannel [[deprecated("use SignalingChannel")]] = SignalingChannel;
 
 
 

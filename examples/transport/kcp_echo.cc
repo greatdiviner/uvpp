@@ -31,7 +31,7 @@ using namespace std::chrono_literals;
 namespace {
 
 using uvpp::Endpoint;
-using uvpp::KcpConfig;
+using uvpp::KcpOptions;
 using uvpp::KcpListener;
 using uvpp::KcpMode;
 using uvpp::KcpStream;
@@ -93,7 +93,7 @@ Task<Result<void>> EchoOnce(std::shared_ptr<KcpStream> stream, std::string_view 
 /// The client: three payloads, one of them big enough to need segmentation and
 /// therefore to exercise the ARQ window.
 Task<Result<void>> Client(Endpoint server, Loop* loop, bool* ok) {
-  auto dialed = KcpStream::Dial(loop, server, KcpConfig::Preset(KcpMode::kFast2));
+  auto dialed = KcpStream::Dial(loop, server, KcpOptions::Preset(KcpMode::kFast2));
   if (!dialed) {
     co_return uvpp::Error(dialed.error());
   }
@@ -158,7 +158,7 @@ int main() {
   }
 
   auto listener = KcpListener::Listen(loop.get(), Endpoint::LoopbackIpv4(0),
-                                      KcpConfig::Preset(KcpMode::kFast2));
+                                      KcpOptions::Preset(KcpMode::kFast2));
   if (!listener) {
     std::fprintf(stderr, "kcp listen failed: %s\n", uvpp::StrError(listener.error()).c_str());
     return 1;

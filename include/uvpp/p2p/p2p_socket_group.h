@@ -58,7 +58,6 @@ struct UVPP_API SocketSpec {
   /// the group observer is used only when the per-socket observer is empty.
   UdpMainSocketOptions options{};
 };
-using P2pSocketSpec [[deprecated("use SocketSpec")]] = SocketSpec;
 
 
 struct UVPP_API SocketGroupOptions {
@@ -74,7 +73,6 @@ struct UVPP_API SocketGroupOptions {
   /// Fallback observer for sockets whose own options.observer is empty.
   EventCallback observer;
 };
-using P2pSocketGroupOptions [[deprecated("use SocketGroupOptions")]] = SocketGroupOptions;
 
 
 struct UVPP_API SocketStatsEntry {
@@ -82,7 +80,6 @@ struct UVPP_API SocketStatsEntry {
   UdpSocketRole role = UdpSocketRole::kControl;
   UdpMainSocketStats stats{};
 };
-using P2pSocketStatsEntry [[deprecated("use SocketStatsEntry")]] = SocketStatsEntry;
 
 
 struct UVPP_API SocketGroupStats {
@@ -90,7 +87,6 @@ struct UVPP_API SocketGroupStats {
   UdpMainSocketStats total{};
   std::vector<SocketStatsEntry> sockets;
 };
-using P2pSocketGroupStats [[deprecated("use SocketGroupStats")]] = SocketGroupStats;
 
 
 /// Owns a control socket plus optional dedicated data/auxiliary sockets on one
@@ -171,7 +167,6 @@ class UVPP_API SocketGroup final : public std::enable_shared_from_this<SocketGro
   std::uint64_t next_auto_id_ = 0;
   bool closed_ = false;
 };
-using P2pSocketGroup [[deprecated("use SocketGroup")]] = SocketGroup;
 
 
 #endif  // UVPP_HAS_P2P_MULTI_SOCKET && UVPP_HAS_P2P_UDP

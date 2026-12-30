@@ -58,7 +58,6 @@ enum class NatReprobeReason : std::uint8_t {
   kConsecutiveFailures,
 };
 
-using nat_reprobe_reason [[deprecated("use NatReprobeReason")]] = NatReprobeReason;
 
 UVPP_API const char* Name(NatReprobeReason reason) noexcept;
 
@@ -68,7 +67,6 @@ struct NatCacheOptions {
   std::uint32_t failure_threshold = kNatReprobeFailureThreshold;
 };
 
-using nat_cache_options [[deprecated("use NatCacheOptions")]] = NatCacheOptions;
 
 /// Thread-safe per-family cache for NatProfile plus failure-driven re-probe
 /// accounting.  Callers pass an explicit `now_ns` sampled from
@@ -148,7 +146,6 @@ struct NatDiscoveryReport {
   std::uint64_t generated_at_ns = 0;
 };
 
-using nat_discovery_report [[deprecated("use NatDiscoveryReport")]] = NatDiscoveryReport;
 
 /// Build the structured report consumed by the scheduler/diagnostics layer:
 /// both raw axes, derived label, failure attribution and local capability.
@@ -170,7 +167,6 @@ struct NatFamilyStrategy {
   std::uint32_t priority = 0;
 };
 
-using nat_family_strategy [[deprecated("use NatFamilyStrategy")]] = NatFamilyStrategy;
 
 struct NatLinkStrategy {
   NatFamilyStrategy ipv4;
@@ -181,7 +177,6 @@ struct NatLinkStrategy {
   bool relay_fallback = false;
 };
 
-using nat_link_strategy [[deprecated("use NatLinkStrategy")]] = NatLinkStrategy;
 
 /// Pure strategy from the optional per-family profiles and local capability.
 UVPP_API NatLinkStrategy EvaluateNatLinkStrategy(const std::optional<NatProfile>& v4,
@@ -195,7 +190,6 @@ struct NatCandidateApplyResult {
   std::size_t removed = 0;
 };
 
-using nat_candidate_apply_result [[deprecated("use NatCandidateApplyResult")]] = NatCandidateApplyResult;
 
 /// Filter out candidates whose family is not usable (e.g. IPv6 link-local /
 /// ULA / UDP blocked) and fold the family strategy into candidate priorities.
@@ -210,7 +204,6 @@ struct MappingCandidateMeta {
   bool fixed_external_port = false;
 };
 
-using mapping_candidate_meta [[deprecated("use MappingCandidateMeta")]] = MappingCandidateMeta;
 
 /// 映射成功注入候选的默认优先级（数值越小越优先；高于 STUN 反射候选）。
 inline constexpr std::uint32_t kDirectMappingCandidatePriority = 50;

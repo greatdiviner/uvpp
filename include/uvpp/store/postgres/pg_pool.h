@@ -149,7 +149,6 @@ class UVPP_API Transaction {
 
   bool active() const noexcept;
   bool NeedsRollback() const noexcept { return needs_rollback_; }
-  [[deprecated("use NeedsRollback")]] bool needs_rollback() const noexcept { return NeedsRollback(); }
 
  private:
   Lease lease_;

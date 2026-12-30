@@ -147,7 +147,6 @@ class UVPP_API Metrics {
  private:
   metrics::MetricSink* sink_;
 };
-using PcdnMetrics [[deprecated("use Metrics")]] = Metrics;
 
 // ---------------------------------------------------------------------------
 // 脱敏请求日志（T8 / §13）

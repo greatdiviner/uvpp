@@ -129,7 +129,7 @@ class SimulatedLink {
 std::unique_ptr<uvpp::KcpConn> MakeConn(std::uint64_t conv = 7,
                                         uvpp::KcpMode mode = uvpp::KcpMode::kFast3,
                                         int window = 256) {
-  uvpp::KcpConfig config = uvpp::KcpConfig::Preset(mode);
+  uvpp::KcpOptions config = uvpp::KcpOptions::Preset(mode);
   config.conv = conv;
   config.send_window = window;
   config.recv_window = window;
@@ -292,7 +292,7 @@ UVPP_TEST(kcp, presets_are_kcptun_profiles) {
       {uvpp::KcpMode::kFast3, 1, 10, 2, "fast3"},
   };
   for (const auto& expect : expectations) {
-    const uvpp::KcpConfig config = uvpp::KcpConfig::Preset(expect.mode);
+    const uvpp::KcpOptions config = uvpp::KcpOptions::Preset(expect.mode);
     CHECK_EQ(config.nodelay, expect.nodelay);
     CHECK_EQ(config.interval_ms, expect.interval);
     CHECK_EQ(config.fast_resend, expect.resend);
@@ -355,7 +355,7 @@ UVPP_TEST(kcp, aggressive_tuning_moves_more_bytes_over_a_lossy_link) {
 }
 
 UVPP_TEST(kcp, send_reports_backpressure_instead_of_growing) {
-  uvpp::KcpConfig config = uvpp::KcpConfig::Preset(uvpp::KcpMode::kFast3);
+  uvpp::KcpOptions config = uvpp::KcpOptions::Preset(uvpp::KcpMode::kFast3);
   config.conv = 3;
   config.send_window = 4;
   config.max_queued_segments = 4;
@@ -384,7 +384,7 @@ UVPP_TEST(kcp, send_reports_backpressure_instead_of_growing) {
 }
 
 UVPP_TEST(kcp, dead_link_is_detected_when_the_peer_vanishes) {
-  uvpp::KcpConfig config = uvpp::KcpConfig::Preset(uvpp::KcpMode::kFast3);
+  uvpp::KcpOptions config = uvpp::KcpOptions::Preset(uvpp::KcpMode::kFast3);
   config.conv = 5;
   config.dead_link = 4;  // give up quickly, this is a unit test
   int error = 0;
@@ -429,7 +429,7 @@ UVPP_TEST(kcp, mtu_window_and_stream_mode_are_retunable_at_runtime) {
 }
 
 UVPP_TEST(kcp, message_mode_keeps_boundaries_and_refuses_partial_sends) {
-  uvpp::KcpConfig config = uvpp::KcpConfig::Preset(uvpp::KcpMode::kFast3);
+  uvpp::KcpOptions config = uvpp::KcpOptions::Preset(uvpp::KcpMode::kFast3);
   config.conv = 21;
   config.stream_mode = false;
   config.send_window = 2;
@@ -486,7 +486,7 @@ UVPP_TEST(kcp, message_mode_keeps_boundaries_and_refuses_partial_sends) {
 
 UVPP_TEST(kcp, bad_config_is_clamped_not_rejected) {
   int error = 0;
-  uvpp::KcpConfig config = uvpp::KcpConfig::Preset(uvpp::KcpMode::kFast3);
+  uvpp::KcpOptions config = uvpp::KcpOptions::Preset(uvpp::KcpMode::kFast3);
   config.conv = 0;
   auto bad = uvpp::KcpConn::Create(config, &error);
   CHECK_TRUE(bad == nullptr);
@@ -507,14 +507,14 @@ UVPP_TEST(kcp, bad_config_is_clamped_not_rejected) {
   CHECK_EQ(conn->config().send_window, 1);
   CHECK_EQ(conn->config().interval_ms, 10);
   CHECK_EQ(conn->config().fast_resend, 0);
-  CHECK_TRUE(uvpp::KcpConn::Create(uvpp::KcpConfig::Preset(uvpp::KcpMode::kFast), nullptr) != nullptr);
+  CHECK_TRUE(uvpp::KcpConn::Create(uvpp::KcpOptions::Preset(uvpp::KcpMode::kFast), nullptr) != nullptr);
 }
 
 UVPP_TEST(kcp, apply_mode_switches_a_live_connection) {
   auto a = MakeConn(13);
   CHECK_TRUE(a->Stats().no_congestion_control);
 
-  uvpp::KcpConfig polite = uvpp::KcpConfig::Preset(uvpp::KcpMode::kManual);
+  uvpp::KcpOptions polite = uvpp::KcpOptions::Preset(uvpp::KcpMode::kManual);
   polite.nodelay = 0;
   polite.interval_ms = 40;
   polite.fast_resend = 0;
@@ -523,7 +523,7 @@ UVPP_TEST(kcp, apply_mode_switches_a_live_connection) {
   CHECK_FALSE(a->Stats().no_congestion_control);
   CHECK_EQ(a->config().interval_ms, 40);
 
-  CHECK_EQ(a->ApplyMode(uvpp::KcpConfig::Preset(uvpp::KcpMode::kFast2)), 0);
+  CHECK_EQ(a->ApplyMode(uvpp::KcpOptions::Preset(uvpp::KcpMode::kFast2)), 0);
   CHECK_TRUE(a->Stats().no_congestion_control);
   CHECK_EQ(a->config().interval_ms, 20);
   CHECK_EQ(a->config().nodelay, 1);

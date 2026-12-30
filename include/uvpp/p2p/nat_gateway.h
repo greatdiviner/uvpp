@@ -23,7 +23,6 @@ enum class MappingProtocol : std::uint8_t {
   kUpnpIgd = 3,
 };
 
-using mapping_protocol [[deprecated("use MappingProtocol")]] = MappingProtocol;
 
 /// Stable lowercase name: "unknown", "nat_pmp", "pcp", "upnp_igd".
 UVPP_API const char* MappingProtocolName(MappingProtocol protocol) noexcept;
@@ -51,7 +50,6 @@ struct GatewayDevice {
   std::uint64_t discovered_at_ns = 0;   ///< clock::uptime_ns() at discovery
 };
 
-using gateway_device [[deprecated("use GatewayDevice")]] = GatewayDevice;
 
 struct GatewayDiscoveryOptions {
   /// Total discovery budget.  All probes run concurrently under this token.
@@ -86,7 +84,6 @@ struct GatewayDiscoveryOptions {
   std::size_t max_gateways = 8;
 };
 
-using gateway_discovery_options [[deprecated("use GatewayDiscoveryOptions")]] = GatewayDiscoveryOptions;
 
 /// Probe the IPv4 default gateway and/or SSDP concurrently.  Never throws;
 /// returned devices are sorted by `usable` then ascending `priority`.
@@ -102,7 +99,6 @@ struct GatewayCacheOptions {
   std::uint64_t negative_ttl_ns = 5ULL * 60ULL * 1000000000ULL;
 };
 
-using gateway_cache_options [[deprecated("use GatewayCacheOptions")]] = GatewayCacheOptions;
 
 /// In-memory gateway discovery cache: positive device list with TTL, per-protocol
 /// negative cache and network-change invalidation (generation counter).

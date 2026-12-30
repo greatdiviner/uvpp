@@ -8,7 +8,7 @@
 
 ## 1. 结论前置与边界
 
-- **IPv4、IPv6 都要做判定**；不要用一维 NAT 类型枚举，使用「映射行为（mapping）+ 过滤行为（filtering）」两条正交轴，再由两轴推导对外展示标签 `nat_label`；其中 `open_internet` 表示**真正公网直连**（IPv4 无 NAT，或 IPv6 有 `2000::/3` 公网前缀且 STUN 反射地址与本地地址一致）。
+- **IPv4、IPv6 都要做判定**；不要用一维 NAT 类型枚举，使用「映射行为（mapping）+ 过滤行为（filtering）」两条正交轴，再由两轴推导对外展示标签 `NatLabel`；其中 `open_internet` 表示**真正公网直连**（IPv4 无 NAT，或 IPv6 有 `2000::/3` 公网前缀且 STUN 反射地址与本地地址一致）。
 - 必须使用最终发送 P2P 数据的那个主 UDP socket 做探测（绑定固定本地端口）；每个地址族各一个 socket、绑定同一端口号，族内所有流量共用该 socket。两族映射天然独立，不违背「单 socket 复用同一 NAT 映射」原则。
 - 探测全程使用 `clock::uptime_ns()`（休眠期间链路不存在，禁止 `continuous`）；按 `PLAN-CLOCK` 目标 v5.4.0 落地，若实现时该模块尚未合入，临时使用 `uvpp::MonotonicNanos()` 并标注待替换，不得使用墙钟。
 - 判定结果只用于排序与策略选择，不当作「一定能打通」的判据；实际建联仍靠多候选并行 + 中继兜底。
@@ -24,7 +24,7 @@
 |---|---|---|
 | `net/capability/*` | `include/uvpp/p2p/ip_capability.h` + `src/p2p/ip_capability.cc`（或平台适配放 `src/platform/ip_capability_*.cc`） | 地址分类、网卡/地址枚举、`capability_snapshot` 组装；纯本地无网络 |
 | `net/stun/*` | 扩展现有 `include/uvpp/p2p/stun.h`、`src/p2p/stun.cc`（必要时拆 `stun_discovery.cc`） | 复用成熟编解码/Client/Responder；仅补缺口属性、服务端能力与扩展选项，保持旧 API 行为 |
-| `net/nat/*` | 新增 `include/uvpp/p2p/nat_discovery.h` + `src/p2p/nat_discovery.cc` | 两轴枚举/标签推导纯函数、探针计划、客户端状态机、`nat_profile`/`capability_snapshot` 高层接口 |
+| `net/nat/*` | 新增 `include/uvpp/p2p/nat_discovery.h` + `src/p2p/nat_discovery.cc` | 两轴枚举/标签推导纯函数、探针计划、客户端状态机、`NatProfile`/`capability_snapshot` 高层接口 |
 | `apps/stun-server/*` | 嵌入库：扩展 `stun::Responder`（或 `stun::DiscoveryServer`）；独立可执行：`examples/p2p/stun_server.cc` | 不新增与现有目录不一致的 `apps/`；配置结构、套接字矩阵、限流、指标都在库内可测 |
 | `net/endpoint.hpp` | 复用 `include/uvpp/transport/endpoint.h` | 不重复造地址类型 |
 
@@ -74,7 +74,7 @@ enum class filtering_behavior : std::uint8_t {
   kAddressPortDependent,      // 只接受已通信过的 IP + 端口
 };
 
-enum class nat_label : std::uint8_t {
+enum class NatLabel : std::uint8_t {
   kUnknown,
   kOpenInternet,              // 真正公网直连：mapping == open（或 IPv6 公网且 mapped == local）
   kFullCone,
@@ -105,11 +105,11 @@ enum class nat_label : std::uint8_t {
 ### 3.3 结果结构
 
 ```cpp
-struct nat_profile {
+struct NatProfile {
   int family = 0;                    // AF_INET / AF_INET6
   mapping_behavior mapping = mapping_behavior::kUnknown;
   filtering_behavior filtering = filtering_behavior::kUnknown;
-  nat_label label = nat_label::kUnknown;
+  NatLabel label = NatLabel::kUnknown;
   Endpoint local;                    // 主 socket 本地地址（端口固定）
   Endpoint mapped;                   // STUN 反射地址
   bool mapped_equals_local = false;
@@ -126,8 +126,8 @@ struct capability_snapshot {
   bool nat64_env = false;
   bool expensive_link = false;
   bool constrained_link = false;
-  std::optional<nat_profile> v4;
-  std::optional<nat_profile> v6;
+  std::optional<NatProfile> v4;
+  std::optional<NatProfile> v6;
   std::uint64_t generated_at_ns = 0;
 };
 ```
@@ -143,7 +143,7 @@ struct capability_snapshot {
 | L1 栈支持 | `socket(AF_INET6, SOCK_DGRAM, 0)` 成功；Linux 再查 `/proc/sys/net/ipv6/conf/all/disable_ipv6` | 失败即该族不可用；不产生网络流量 |
 | L2 地址就绪 | 存在非 loopback、非 link-local 地址 | 按平台接口枚举并做 §3.1 分类 |
 | L3 路由就绪 | `connect()` UDP 后检查 `SO_ERROR` 非 `ENETUNREACH`/`EHOSTUNREACH` | 有地址不代表能走；探测 socket 不发送数据 |
-| L4 端到端 | STUN Binding 收到响应 | 只有这级算「通」；结果进入 `nat_profile` |
+| L4 端到端 | STUN Binding 收到响应 | 只有这级算「通」；结果进入 `NatProfile` |
 
 ### 4.1 平台接口
 
@@ -210,7 +210,7 @@ struct capability_snapshot {
 
 ### 6.3 模式 B：多节点（服务端不支持 `OTHER-ADDRESS` 时）
 
-向两台位于不同 IP 的自建节点各发一次基础请求，比较映射判 IP 维度；再向同一节点的第二端口发一次，判端口维度。能测出映射行为，但过滤行为无法判定（响应都来自通信过的地址），此时 `filtering = kUnknown`，标签按映射推导并在 `probe_mode = kMultiNode` 中记录。多节点配置由应用通过 `DiscoveryOptions::servers` 提供，不在库内硬编码公网地址。
+向两台位于不同 IP 的自建节点各发一次基础请求，比较映射判 IP 维度；再向同一节点的第二端口发一次，判端口维度。能测出映射行为，但过滤行为无法判定（响应都来自通信过的地址），此时 `filtering = kUnknown`，标签按映射推导并在 `ProbeMode = kMultiNode` 中记录。多节点配置由应用通过 `DiscoveryOptions::servers` 提供，不在库内硬编码公网地址。
 
 ### 6.4 可选：端口可预测性探测（增强项）
 
@@ -326,14 +326,14 @@ idle
 | 缓存 TTL | 600 s（与 `CACHE-TIMEOUT` 对齐）；网络变更立即失效 |
 | 优先级 | 不阻塞业务主流程，预算耗尽立即返回当前已有结论/`unknown` |
 
-失败时不阻塞业务：返回 `unknown` 并在上报中标注；建联照常走 Happy Eyeballs/多候选策略。状态机所有定时器默认 `clock_type::uptime`，需 `PLAN-CLOCK` 的冻结补偿语义（后台冻结期间不执行探针，唤醒后按需补测）。
+失败时不阻塞业务：返回 `unknown` 并在上报中标注；建联照常走 Happy Eyeballs/多候选策略。状态机所有定时器默认 `ClockType::uptime`，需 `PLAN-CLOCK` 的冻结补偿语义（后台冻结期间不执行探针，唤醒后按需补测）。
 
 ### 9.2 降级路径
 
 | 情况 | 处理 |
 |---|---|
 | 服务端无 `OTHER-ADDRESS` | 切模式 B（多节点）；没有多节点配置则 `mapping`/`filtering` 标 `unknown` 并记录 `mode` |
-| 只有单节点且不能换 IP | 只判端口维度，映射精度降为部分可用，标 `unknown` 并附 `probe_mode` |
+| 只有单节点且不能换 IP | 只判端口维度，映射精度降为部分可用，标 `unknown` 并附 `ProbeMode` |
 | 全部探针超时 | `udp_blocked`（该族），记录失败归因 |
 | 结果两轴矛盾（mapped 稳定但端口跳变，或 P2/P3 响应与推导冲突） | 标 `unknown`，不猜；记录 `PROBE_INCONSISTENT` |
 
@@ -361,11 +361,11 @@ idle
 
 ### 10.2 上报字段（给调度层）
 
-`family`、`label`、`mapping`、`filtering`、`mapped_equals_local`、`rtt_ms`、`v6_addr_class`、`dual_stack`、`nat64_env`、`probe_mode`、`generated_at_ns`；建议评分 `score = family_bonus + label_bonus - rtt_penalty`，其中 `open_internet` 加分最高、`symmetric` 扣分、隧道类直接过滤，具体系数由调度层配置而非硬编码在探测模块。上报包含原始两轴字段，调度层可直接做精细排序而不只依赖派生标签。
+`family`、`label`、`mapping`、`filtering`、`mapped_equals_local`、`rtt_ms`、`v6_addr_class`、`dual_stack`、`nat64_env`、`ProbeMode`、`generated_at_ns`；建议评分 `score = family_bonus + label_bonus - rtt_penalty`，其中 `open_internet` 加分最高、`symmetric` 扣分、隧道类直接过滤，具体系数由调度层配置而非硬编码在探测模块。上报包含原始两轴字段，调度层可直接做精细排序而不只依赖派生标签。
 
 ### 10.3 与拨测/诊断对接
 
-拨测模块复用 `capability_snapshot` 与 `nat_profile` 输出诊断结果（不重复探测）；P2P 打洞失败日志带失败归因码与 `nat_profile` 摘要，便于定位是 NAT 限制还是时序问题。
+拨测模块复用 `capability_snapshot` 与 `NatProfile` 输出诊断结果（不重复探测）；P2P 打洞失败日志带失败归因码与 `NatProfile` 摘要，便于定位是 NAT 限制还是时序问题。
 
 ---
 
@@ -439,7 +439,7 @@ idle
 - **v5.5.0**：上述 1–7 步核心能力（编解码补齐、能力探测、服务端四 socket 矩阵、客户端两轴状态机、缓存/归因、P2P/调度对接）与测试、文档。
   （v5.4.0 已先落地其中 1–4 的核心部分，见 §16；剩余项与 PLAN-CLOCK 依赖继续按原顺序推进。）
 - **v5.5.1（可选增强）**：模式 B 多节点自动发现、`RESPONSE-PORT` 端口预测、更多平台原生网络状态监听与真机指标记录。
-- 依赖：`PLAN-CLOCK` v5.4.0 的 `clock_type::uptime` 与 `clock::uptime_ns()`；在时钟模块落地前实现者不得引入墙钟替代，统一用现有 `MonotonicNanos()` 暂代并在代码/计划中标记替换点。
+- 依赖：`PLAN-CLOCK` v5.4.0 的 `ClockType::uptime` 与 `clock::uptime_ns()`；在时钟模块落地前实现者不得引入墙钟替代，统一用现有 `MonotonicNanos()` 暂代并在代码/计划中标记替换点。
 
 
 ---
@@ -448,9 +448,9 @@ idle
 
 已实现（并有 `tests/unit/p2p/test_nat_discovery.cc` 覆盖）：
 
-- **`p2p/ip_capability.h/.cc`**：`ipv6_address_class`、`nat_label`、`failure_attribution`、`probe_mode`、
-  `ClassifyIpv6Address`、`DeriveNatLabel`、`ProbeLocalIpCapability`、`IsLocalInterfaceAddress`、`nat_probe_result`、
-  `nat_profile`。接口枚举复用 `uvpp::InterfaceList`（libuv 跨平台网卡列表）；socket 能力与 UDP 路由可达性
+- **`p2p/ip_capability.h/.cc`**：`Ipv6AddressClass`、`NatLabel`、`FailureAttribution`、`ProbeMode`、
+  `ClassifyIpv6Address`、`DeriveNatLabel`、`ProbeLocalIpCapability`、`IsLocalInterfaceAddress`、`NatProbeResult`、
+  `NatProfile`。接口枚举复用 `uvpp::InterfaceList`（libuv 跨平台网卡列表）；socket 能力与 UDP 路由可达性
   用本地 socket/`connect()` 做无发包探测。未接入 NWPathMonitor/Android NetworkCallback 的 `metered`/
   `constrained` 结论，字段保持 `metered_known=false`。
 - **`p2p/stun.h/.cc`**：属性常量补齐与 `CACHE-TIMEOUT` 读写；`Responder` 4 槽位矩阵
@@ -484,7 +484,7 @@ idle
 ## 17. 落地记录（v5.21.0：缓存/触发/上报/候选策略）
 
 - **探测时钟与字段**（`src/p2p/p2p.cc`、`include/uvpp/p2p/ip_capability.h`）：`DiscoverNatProfile` 的预算计时、
-  `elapsed_ms()` 与结束时间戳全部使用 `clock::uptime_ns()`；起始读取失败返回对应负错误码；`nat_profile`
+  `elapsed_ms()` 与结束时间戳全部使用 `clock::uptime_ns()`；起始读取失败返回对应负错误码；`NatProfile`
   增加 `family`/`rtt_ms`/`probed_at_ns`（默认 0，不破坏既有聚合初始化）。
 - **缓存与触发**（`include/uvpp/p2p/nat_discovery.h`、新增 `src/p2p/nat_discovery.cc`）：
   - `NatProfileCache`：线程安全，双族槽位；`kNatProfileCacheTtlNs = 600s`、`kNatReprobeFailureWindowNs = 60s`、

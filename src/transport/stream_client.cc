@@ -138,7 +138,14 @@ Task<Result<std::shared_ptr<KcpStream>>> StreamClient::DialKcp(Endpoint remote,
   // handshake to wait for). Wrapped in a `Task` anyway so every transport is
   // dialed with the same `co_await client->DialXxx(...)` shape; it completes
   // without ever suspending.
+#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
   co_return KcpStream::Dial(loop_, remote, config, socket);
+#else
+  // Trim build (`-DUVPP_KCP=OFF`): keep the API and the dial counter, fail closed.
+  (void)config;
+  (void)socket;
+  co_return Error(UV_ENOTSUP);
+#endif
 }
 
 #endif  // UVPP_HAS_DNS

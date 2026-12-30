@@ -40,7 +40,6 @@ enum class ClockType {
   continuous,
 };
 
-using clock_type [[deprecated("use ClockType")]] = ClockType;
 
 namespace clock {
 

@@ -38,7 +38,6 @@ struct StreamServerOptions {
 };
 
 /// 3.22 name; kept so code written against it keeps compiling.
-using StreamServerPolicy [[deprecated("use StreamServerOptions")]] = StreamServerOptions;
 
 /// A listener, the sessions it accepted, and the policy between them.
 ///

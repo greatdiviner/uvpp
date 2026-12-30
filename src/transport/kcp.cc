@@ -89,15 +89,22 @@ struct KcpConn::Impl {
     if (buf == nullptr || len <= 0) {
       return 0;
     }
-    // The kernel may pack several segments into one flush buffer. A v2 datagram
-    // is one frame, so split on 29 + len boundaries and invoke the caller once
-    // per frame; a malformed tail is dropped rather than forwarded.
+    // The kernel may pack several segments into one flush buffer. One datagram is
+    // one frame, so split on 29 + len boundaries and invoke the caller once per
+    // frame; a malformed tail is dropped rather than forwarded. The header is
+    // decoded by the shared wire codec - a hand-written offset here is how a
+    // layout change silently starts dropping large packets.
     const auto* p = reinterpret_cast<const std::uint8_t*>(buf);
     int remaining = len;
     int rc = 0;
-    while (remaining >= static_cast<int>(kKcpHeaderSize)) {
-      const std::uint32_t payload_len = util::codec::load_u32_le(p + 25);
-      const std::size_t frame_len = kKcpHeaderSize + static_cast<std::size_t>(payload_len);
+    while (remaining >= static_cast<int>(kKcpWireHeaderSize)) {
+      KcpWireHeader header;
+      if (!DecodeKcpWireHeader(std::span<const std::uint8_t>(
+                                   p, static_cast<std::size_t>(remaining)),
+                               &header)) {
+        break;
+      }
+      const std::size_t frame_len = kKcpWireHeaderSize + static_cast<std::size_t>(header.len);
       if (frame_len > static_cast<std::size_t>(remaining)) {
         break;
       }

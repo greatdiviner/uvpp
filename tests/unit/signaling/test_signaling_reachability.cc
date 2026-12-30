@@ -142,7 +142,11 @@ bool StartNode(LoopThread& thread, Node* node, Transport transport, Probes* prob
     options.node = "n1";
     options.heartbeat = 200ms;
     options.idle_timeout = 10s;
+#if defined(UVPP_HAS_KCP)
     options.transport = transport;
+#else
+    (void)transport;
+#endif
     uvpp::signaling::ServerDependencies deps;
     deps.clients = std::make_shared<uvpp::signaling::MemoryClientStore>();
     deps.routing = std::make_shared<uvpp::signaling::MemoryRoutingStore>();
@@ -182,6 +186,7 @@ void Spawn(LoopThread& thread, Task<void> task) {
   thread.RunInLoopSync([&]() { UVPP_GO(thread.loop(), std::move(task)); });
 }
 
+#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
 struct Flow {
   std::shared_ptr<Client> client;
   std::shared_ptr<Socket> socket;
@@ -350,6 +355,7 @@ UVPP_TEST(reachability, kcp_signaling_without_a_shared_socket) {
   thread.Join();
 }
 
+#endif  // UVPP_HAS_KCP
 // ---------------------------------------------------------------------------
 // 3. 形状不合法就拒绝，绝不静默存一条用不了的记录
 // ---------------------------------------------------------------------------
@@ -367,6 +373,7 @@ Task<void> BadShapeFlow(std::shared_ptr<Client> client, uvpp_test::Cell<int>* st
   *status = ok ? 0 : ok.error();
   co_return;
 }
+
 
 UVPP_TEST(reachability, rejects_direct_without_an_address) {
   LoopThread thread("reachability-bad");

@@ -46,7 +46,6 @@ class UVPP_API Param {
   static Param Json(std::string_view raw);
 
   bool IsNull() const noexcept { return is_null_; }
-  [[deprecated("use IsNull")]] bool is_null() const noexcept { return IsNull(); }
   /// 已编码的文本；`IsNull()` 为真时为空。
   std::string_view encoded() const noexcept { return encoded_; }
 

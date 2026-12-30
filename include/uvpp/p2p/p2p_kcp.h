@@ -44,7 +44,6 @@ struct UVPP_API KcpFecOptions {
   /// Flush a partially filled group after this idle interval (>=1ms).
   std::chrono::milliseconds flush_interval{20};
 };
-using P2pKcpFecOptions [[deprecated("use KcpFecOptions")]] = KcpFecOptions;
 
 
 struct UVPP_API KcpFecStats {
@@ -57,7 +56,6 @@ struct UVPP_API KcpFecStats {
   std::uint64_t groups_delivered = 0;
   std::uint64_t shards_recovered = 0;
 };
-using P2pKcpFecStats [[deprecated("use KcpFecStats")]] = KcpFecStats;
 
 
 struct UVPP_API P2pKcpOptions {
@@ -82,7 +80,6 @@ struct UVPP_API KcpHubStats {
   std::uint64_t unknown_conv = 0;
   std::uint64_t delivered = 0;
 };
-using P2pKcpHubStats [[deprecated("use KcpHubStats")]] = KcpHubStats;
 
 
 /// Encodes one group of migration-encoded KCP datagrams into AEAD-protected
@@ -125,14 +122,11 @@ class UVPP_API KcpFecDecoder {
   explicit KcpFecDecoder(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 };
-using P2pKcpFecDecoder [[deprecated("use KcpFecDecoder")]] = KcpFecDecoder;
 
 
 class KcpTransport;
-using P2pKcpTransport [[deprecated("use KcpTransport")]] = KcpTransport;
 
 class UVPP_API KcpHub;
-using P2pKcpHub [[deprecated("use KcpHub")]] = KcpHub;
 
 
 /// One KCP session attached to a shared UdpMainSocket.  The stream's outbound

@@ -61,6 +61,7 @@ Result<std::shared_ptr<StreamServer>> StreamServer::ListenKcp(Loop* loop, const 
   if (loop == nullptr) {
     return Error(UV_EINVAL);
   }
+#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
   Result<std::shared_ptr<KcpListener>> listener =
       KcpListener::Listen(loop, local, kcp, socket, options.listen);
   if (!listener) {
@@ -68,6 +69,15 @@ Result<std::shared_ptr<StreamServer>> StreamServer::ListenKcp(Loop* loop, const 
   }
   return Adopt(std::move(*listener), std::move(handler), options,
                (*listener)->local_endpoint());
+#else
+  // Trim build (`-DUVPP_KCP=OFF`): keep the entry point, fail closed.
+  (void)local;
+  (void)handler;
+  (void)kcp;
+  (void)socket;
+  (void)options;
+  return Error(UV_ENOTSUP);
+#endif
 }
 
 Result<std::shared_ptr<StreamServer>> StreamServer::Adopt(std::shared_ptr<Listener> listener,

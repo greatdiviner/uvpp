@@ -118,7 +118,6 @@ class UVPP_API StreamAdapter final : public Stream,
   SendFn send_;
   bool closed_ = false;
 };
-using P2pStreamAdapter [[deprecated("use StreamAdapter")]] = StreamAdapter;
 
 
 }  // namespace transport

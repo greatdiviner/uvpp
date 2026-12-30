@@ -21,7 +21,7 @@ namespace {
 
 using uvpp::Endpoint;
 using uvpp::KcpAuthProvider;
-using uvpp::KcpConfig;
+using uvpp::KcpOptions;
 using uvpp::KcpIncomingPacket;
 using uvpp::KcpListener;
 using uvpp::KcpMigrationContext;
@@ -468,7 +468,7 @@ UVPP_TEST(kcp_migration, stream_and_listener_configure_fail_closed_and_populate_
     auto sock = Udp::Create(thread.loop(), &error);
     CHECK_TRUE(sock != nullptr);
     CHECK_EQ(sock->Bind(Endpoint::LoopbackIpv4(0)), 0);
-    stream = KcpStream::Adopt(sock, ep, KcpConfig::Preset(KcpMode::kFast3), 0x00050006u);
+    stream = KcpStream::Adopt(sock, ep, KcpOptions::Preset(KcpMode::kFast3), 0x00050006u);
     CHECK_TRUE(stream != nullptr);
     CHECK_EQ(stream->ConfigureMigration("peer-x", "tok-x", 0xCAFEBABEu, opts, nullptr).error(), UV_EINVAL);
     CHECK_EQ(stream->ConfigureMigration("peer-x", "", 0xCAFEBABEu, opts, auth).error(), UV_EACCES);
@@ -520,7 +520,7 @@ static void RunUdpMigrationAckTest(bool payload_auth, bool plain_auto) {
     const Endpoint ep_a = sock_a->Local();
     const Endpoint ep_b = sock_b->Local();
 
-    KcpConfig cfg = KcpConfig::Preset(KcpMode::kFast3);
+    KcpOptions cfg = KcpOptions::Preset(KcpMode::kFast3);
     cfg.send_window = 64;
     cfg.recv_window = 64;
     cfg.interval_ms = 10;
@@ -603,7 +603,7 @@ UVPP_TEST(kcp_migration, udp_plain_off_drops_new_address_and_keeps_primary) {
     CHECK_EQ(sock_a->Bind(Endpoint::LoopbackIpv4(0)), 0);
     CHECK_EQ(sock_b->Bind(Endpoint::LoopbackIpv4(0)), 0);
     CHECK_EQ(sock_c->Bind(Endpoint::LoopbackIpv4(0)), 0);
-    KcpConfig cfg = KcpConfig::Preset(KcpMode::kFast3);
+    KcpOptions cfg = KcpOptions::Preset(KcpMode::kFast3);
     cfg.interval_ms = 10;
     server = KcpStream::Adopt(sock_b, sock_a->Local(), cfg, conv);
     CHECK_TRUE(server != nullptr);

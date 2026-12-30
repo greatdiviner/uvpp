@@ -94,7 +94,6 @@ struct UVPP_API Field {
   std::string_view raw;
 
   bool IsProtocolTag() const noexcept { return tag <= kProtocolTagMax; }
-  [[deprecated("use IsProtocolTag")]] bool is_protocol_tag() const noexcept { return IsProtocolTag(); }
 };
 
 /// Iterates a body one field at a time, with a view of each field and no allocation.

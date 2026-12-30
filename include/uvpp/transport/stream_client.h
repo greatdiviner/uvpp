@@ -31,7 +31,7 @@ namespace uvpp {
 /// What a stream client adds to a dialer: how many times to try, and how long to
 /// wait between tries.
 ///
-/// `StreamClientPolicy` is the 3.22 name and stays as an alias: the library spells
+/// `StreamClientOptions` is the 3.22 name and stays as an alias: the library spells
 /// every knob bag `XxxOptions` (`KcpOptions`, `SocketOptions`, `ClientOptions`),
 /// so the client layer follows that instead of inventing a second word.
 struct StreamClientOptions {
@@ -44,7 +44,6 @@ struct StreamClientOptions {
   std::chrono::milliseconds backoff{200};
 };
 
-using StreamClientPolicy [[deprecated("use StreamClientOptions")]] = StreamClientOptions;
 
 /// What `DialPipe()` hands back. A pipe has a name instead of an address, so it
 /// gets its own small result rather than an `Endpoint` that would always be empty.

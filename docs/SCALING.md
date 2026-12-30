@@ -29,7 +29,7 @@
 | `tcp::Server` / `StreamServer`，以及在其上的 `http::Server`（HTTP/HTTPS/WS/WSS） | `ListenOptions::reuse_port` → `UV_TCP_REUSEPORT` | 支持，四形态实测通过 |
 | `Udp` | `Udp::Bind(endpoint, UV_UDP_REUSEPORT)`（调用方传标志） | 支持。分流粒度是 4 元组，所以每个"流"落到一个 socket；无连接的报文按源端口散开 |
 | `KcpListener` | `SocketOptions::reuse_port` → `UV_UDP_REUSEPORT` | **本轮修正**：此前只映射成 `REUSEADDR`，第二个 bind 会成功却吞掉全部报文（见下），现在两个 listener 各得一部分会话 |
-| `p2p::P2pQuicBackend` | 不自持 socket | 后端不监听端口：QUIC 报文在调用方那个共用 UDP socket 上收发，水平扩展跟随该 socket 的策略（`reuse_port` 或 accept 轮转） |
+| `p2p::QuicBackend` | 不自持 socket | 后端不监听端口：QUIC 报文在调用方那个共用 UDP socket 上收发，水平扩展跟随该 socket 的策略（`reuse_port` 或 accept 轮转） |
 | `PipeListener`（AF_UNIX） | — | 不能。AF_UNIX 没有 `SO_REUSEPORT`，同一路径第二个 bind 直接 `EADDRINUSE` |
 
 KCP 那条值得单独说，因为它是**静默**错的那种：Linux 上 `SO_REUSEADDR` 就允许第二个 UDP socket

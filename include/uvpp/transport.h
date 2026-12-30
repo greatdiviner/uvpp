@@ -16,9 +16,13 @@
 #include <uvpp/transport/dtls.h>
 #include <uvpp/transport/kcp.h>
 #include <uvpp/transport/kcp_auth.h>
+#include <uvpp/transport/kcp_conv.h>
+#include <uvpp/transport/kcp_frame.h>
+#include <uvpp/transport/kcp_handshake.h>
 #include <uvpp/transport/kcp_migration.h>
+#include <uvpp/transport/kcp_session.h>
 #include <uvpp/transport/kcp_stream.h>
-#include <uvpp/transport/kcp_v2.h>
+#include <uvpp/transport/kcp_wire.h>
 #include <uvpp/transport/kind.h>
 #include <uvpp/transport/manager.h>
 #include <uvpp/transport/metrics.h>

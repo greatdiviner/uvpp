@@ -146,14 +146,12 @@ struct Header {
   std::string trace_id;
   std::string unknown_fields;
 };
-using SignalingHeader [[deprecated("use Header")]] = Header;
 
 struct Packet {
   Header header;
   std::string payload;
   std::string unknown_fields;
 };
-using SignalingPacket [[deprecated("use Packet")]] = Packet;
 
 struct HandshakeRequest {
   std::uint32_t client_version = 0;

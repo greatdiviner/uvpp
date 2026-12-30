@@ -217,6 +217,7 @@ UVPP_TEST(transports, pipe_client_and_server_speak_one_vocabulary) {
   RemovePipeName(name);
 }
 
+#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
 UVPP_TEST(transports, kcp_client_and_server_speak_one_vocabulary) {
   LoopThread thread("uvpp.transports.kcp");
   CHECK_EQ(thread.Start(), 0);
@@ -265,6 +266,7 @@ UVPP_TEST(transports, kcp_client_and_server_speak_one_vocabulary) {
   thread.Stop();
   thread.Join();
 }
+#endif  // UVPP_HAS_KCP
 
 UVPP_TEST(transports, udp_is_the_pair_it_says_it_is) {
   LoopThread thread("uvpp.transports.udp");

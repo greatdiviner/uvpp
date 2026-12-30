@@ -56,7 +56,6 @@ struct LinkQualityOptions {
   std::uint64_t goodput_bucket_nanos = 100ull * 1000 * 1000;  ///< 100 ms
 };
 
-using LinkQualityConfig [[deprecated("use LinkQualityOptions")]] = LinkQualityOptions;
 
 struct LinkQualitySnapshot {
   // RTT, nanoseconds

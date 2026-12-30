@@ -66,14 +66,11 @@ struct UVPP_API Ngtcp2Options {
   /// us.  Empty means "same family as the peer, port 0".
   Endpoint local{};
 };
-using P2pNgtcp2Options [[deprecated("use Ngtcp2Options")]] = Ngtcp2Options;
 
 
 class Ngtcp2Backend;
-using P2pNgtcp2Backend [[deprecated("use Ngtcp2Backend")]] = Ngtcp2Backend;
 
 class Ngtcp2Stream;
-using P2pNgtcp2Stream [[deprecated("use Ngtcp2Stream")]] = Ngtcp2Stream;
 
 
 /// A QUIC stream (one stream id) exposed as a uvpp `Stream`, so HTTP/3, framing

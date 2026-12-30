@@ -106,9 +106,9 @@
 | 6 | `version` | uint32 | 模块协议版本（模块内演进用，不替代 `wire_version`） |
 | 7 | `ext` | map<string,string> | 跨服务透传的少量键值（核心不解释） |
 
-**与信令的对应**：`EnvelopeHeader` ↔ `SignalingHeader`，`ModulePacket` ↔ `TenantPacket`，
+**与信令的对应**：`EnvelopeHeader` ↔ `Header`，`ModulePacket` ↔ `TenantPacket`，
 `module` ↔ `tenant_id/app_id`，`MessageType=TENANT_MESSAGE` ↔ `module=xxx` + 内层业务消息。
-信令的 `SignalingPacket` 收敛为「`module = signaling` 的 Envelope」特例，不算第二套协议。
+信令的 `Packet` 收敛为「`module = signaling` 的 Envelope」特例，不算第二套协议。
 
 ---
 
@@ -291,7 +291,7 @@ class MessageRegistry {
 | TCP 长度前缀、WS 一帧一包、QUIC stream 边界 | 这是**分帧**，不是消息语义；各传输保留自己的分帧 |
 | UVNP v2 Binder / Probe（`p2p_wire.h`） | 定长 24/40 字节、每秒数万包的热路径；protobuf 会膨胀且破坏既有冻结契约（`docs/PROTOBUF.md`） |
 | P2P 数据面（客户端/SDK 之间的直连协议） | 走 `util::codec` 自定义二进制：定长优先、零拷贝视图、每秒数万包；protobuf 的逐字段复制与信封开销在这里是纯亏（§11） |
-| KCP 内部头（`kcp_v2`） | 传输内部 ARQ 头，不对外 |
+| KCP 内部头（`kcp_wire`/`kcp_frame`/`kcp_conv`/`kcp_handshake`/`kcp_session`） | 传输内部 ARQ 头，不对外 |
 | Redis RESP / PostgreSQL wire | 数据库协议，不是我们的消息 |
 | PCDN piece 负载 | 裸字节传输，二次封装纯亏；只统一「请求/响应头」 |
 | `util::codec` 的 `EncodeVarint` | 这是底层原语本身，`uvpp::proto` 建在它上面，不能自己依赖自己 |
@@ -306,7 +306,7 @@ class MessageRegistry {
 | --- | --- |
 | `PLAN-CODEC.md` | `util::codec` 是**底层原语**（varint/primitive/reader/writer），本文的 `uvpp::proto` 建在它上面；两者不重叠：codec 不做 schema，proto 做 schema 与注册表 |
 | `docs/PROTOBUF.md` | UVNP v2 的冻结契约；P1 把它的 wire 实现收口到 `uvpp::proto`，**契约与字节布局不变** |
-| `PLAN-SIGNALING.md` §14 | L1 的 `SignalingPacket` 收敛为「`module=signaling` 的 Envelope」特例；L9 与本文 P6 合并交付 `uvppd` |
+| `PLAN-SIGNALING.md` §14 | L1 的 `Packet` 收敛为「`module=signaling` 的 Envelope」特例；L9 与本文 P6 合并交付 `uvppd` |
 | `PLAN-PCDN-SERVICES.md` | S1–S5 已交付的服务在 P2–P4 做「值编码换 protobuf」的改造；S6/S6b 的会话内核不改 |
 | `PLAN-REDIS.md` | Redis 键名与结构不变，只换 **value** 的编码；键计划仍是纯函数 |
 
@@ -611,7 +611,7 @@ class MessageRegistry {
 - **signaling 只换外层，不换 TLV 体**。计划表写的 `src/signaling/access_session.cc`（L3 内）暗示要把
   会话内核也切过去；实际做法是把 `signaling::Envelope`（帧头）与 `uvpp.v1.Envelope`（外层）
   用一对纯函数互转，`body` 原样透传。理由：signaling 的 TLV 体有 60+ 个 tag 被 12 个 op 共享，
-  整体迁移是 L1 那一批（`SignalingPacket`）的事；本轮只需要"对外只有一套信封"这件事成立，
+  整体迁移是 L1 那一批（`Packet`）的事；本轮只需要"对外只有一套信封"这件事成立，
   网关/限流/审计因此不必认识第二套帧格式。所有 S6/S6b 用例因此一条也不需要改。
 - **两张 flags 位表逐位映射，不统一位号**。signaling 的 `kReliable=0x01`、`kAckRequested=0x02`、
   `kResponse=0x04`，统一信封是 `kAckRequired=0x01`、`kResponse=0x02`、`kReliable=0x04`——

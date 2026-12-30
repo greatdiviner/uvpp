@@ -335,6 +335,7 @@ UVPP_TEST(stream_client, dial_pipe_uses_the_same_entry_point) {
   RemovePipeName(name);
 }
 
+#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
 UVPP_TEST(stream_client, dial_kcp_uses_the_same_entry_point) {
   LoopThread thread("uvpp.stream_client.kcp");
   CHECK_EQ(thread.Start(), 0);
@@ -391,5 +392,6 @@ UVPP_TEST(stream_client, dial_kcp_uses_the_same_entry_point) {
   thread.Stop();
   thread.Join();
 }
+#endif  // UVPP_HAS_KCP
 
 #endif  // UVPP_HAS_DNS

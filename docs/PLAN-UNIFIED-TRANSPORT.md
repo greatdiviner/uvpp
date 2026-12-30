@@ -124,7 +124,7 @@
   缺失/非法 version 返回 `UV_EPROTO`；`Negotiate` 取交集并给出 `compatible`/`legacy_peer`，
   `ExchangeCapabilities` 以 4 字节大端长度 + TLV 交换；`CapabilityPolicy` 按 `ConnectionTag` 给默认角色/传输；
   `WsStreamAdapter`（依赖 `UVPP_HTTP`）把 WS 数据消息映射为字节流、关闭帧映射 `UV_EOF`，
-  `P2pStreamAdapter` 通过 `SendFn` + `Pump()`/`OnDatagram()` 驱动 `p2p::Mux`，窗口满/无数据时 1ms 协作让出并响应
+  `StreamAdapter` 通过 `SendFn` + `Pump()`/`OnDatagram()` 驱动 `p2p::Mux`，窗口满/无数据时 1ms 协作让出并响应
   `CancelToken`；`tests/unit/transport/{capabilities,stream_adapter}_test.cc`（6 个用例）；全量 **724 tests, 0 failed**；
   关闭两个开关的独立构型编译通过。
 

@@ -27,7 +27,7 @@ namespace {
 using uvpp::CancelSource;
 using uvpp::CancelToken;
 using uvpp::Endpoint;
-using uvpp::KcpConfig;
+using uvpp::KcpOptions;
 using uvpp::KcpListener;
 using uvpp::KcpMode;
 using uvpp::JoinHandle;
@@ -54,8 +54,8 @@ std::string MakePayload(std::size_t size) {
 
 /// A config tuned for a loopback test: kcptun's fastest profile, small windows so
 /// the test finishes in milliseconds instead of seconds.
-KcpConfig TestConfig() {
-  KcpConfig config = KcpConfig::Preset(KcpMode::kFast3);
+KcpOptions TestConfig() {
+  KcpOptions config = KcpOptions::Preset(KcpMode::kFast3);
   config.send_window = 256;
   config.recv_window = 256;
   config.mtu = 1200;

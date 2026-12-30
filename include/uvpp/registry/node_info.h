@@ -67,7 +67,6 @@ struct UVPP_API NodeLoad {
 
   /// 0 表示"没报容量"，不是"容量为零"；两者在调度端含义完全不同。
   bool HasCapacity() const noexcept { return max_connections != 0; }
-  [[deprecated("use HasCapacity")]] bool has_capacity() const noexcept { return HasCapacity(); }
 };
 
 // 字段上限：全部参与 Redis 键值与时序存储，必须防住一条异常数据撑爆内存/索引。

@@ -1,6 +1,9 @@
-# KCP v2（CONV64 v1.0）协议与实现说明
+# KCP CONV64 协议与实现说明
 
-对应计划：`docs/PLAN-CONV64.md`。实现入口：`include/uvpp/kcp_v2.h`、`src/kcp_v2.cc`，测试：`tests/test_kcp_v2.cc`。
+对应计划：`docs/PLAN-CONV64.md`。实现入口：`include/uvpp/transport/kcp_wire.h`（29B 线格式）、`kcp_frame.h`（帧/AEAD）、
+`kcp_conv.h`（conv64 分配器）、`kcp_handshake.h`（控制帧与协商）、`kcp_session.h`（路径验证与 demux），
+实现分别位于 `src/transport/kcp_wire.cc`、`kcp_frame.cc`、`kcp_conv.cc`、`kcp_handshake.cc`、`kcp_session.cc`；
+测试：`tests/unit/transport/test_kcp_protocol.cc`、`test_kcp_protocol_conn.cc`、`test_kcp_migration.cc`。
 
 ## 1. 线格式
 
@@ -29,8 +32,8 @@
 - AAD 规范：`29B 线头 || endpoint(src) || endpoint(dst)`；endpoint 编码为
   `family(1: 4/6) | addr bytes(4/16) | port(2 LE)`。
 - 保留 v1 的 4 字节 session tag 完全删除；密文只靠 AEAD，明文只靠 conv 匹配。
-- v1 与 v2 不混跑：独立端口/socket，禁止读头猜版本；`KcpV2Demux` 对 `<29B` 的非控制帧直接
-  `short_packet` 丢弃，不会把 24B/32B v1 帧当 v2。
+- 各 conv 世代不混跑：独立端口/socket，禁止读头猜版本；`KcpDemux` 对 `<29B` 的非控制帧直接
+  `short_packet` 丢弃，不会把 24B/32B 旧帧当 29B 帧。
 
 ### 1.2 控制帧（PING/PONG/CONFIRM/PATH）
 
@@ -63,7 +66,7 @@ release(x): active.erase(x)   # 幂等；半开会话超时/会话销毁移除�
 
 - 依赖平台 CSPRNG：`uvpp::RandomBytes()` 最终走 libuv 的 `uv_random`（`getrandom`、
   `BCryptGenRandom`、`arc4random_buf` 等）；禁止 time/rand/PID 降级。
-- `KcpV2HalfAllocator::CreateWithSeed(seed, source, capacity)` 仅用于测试确定性复现和缩小
+- `KcpConvHalfAllocator::CreateWithSeed(seed, source, capacity)` 仅用于测试确定性复现和缩小
   reseed 边界；生产使用默认 `capacity=2^32`。
 
 ## 3. 协商时序
@@ -83,13 +86,13 @@ A                                           B
 - HALF_OPEN 10s 未确认由 `Sweep()` 回收并 `ReleaseLow()`；`MarkEstablished()` 之后 low 半位
   仍属于已建立会话，直到上层销毁会话调用 `ReleaseLow/ReleaseConv`。
 
-## 4. 收包与认证顺序（`KcpV2Demux::OnDatagram`）
+## 4. 收包与认证顺序（`KcpDemux::OnDatagram`）
 
 1. 非控制帧且 `len < 29`：`short_packet++` 丢弃。
 2. 以 `UVK2` magic 识别控制帧：PING 交协商回调；PATH_RESPONSE 进入对应会话路径验证并回写
    当前路径；PATH_CHALLENGE 回显 PATH_RESPONSE；未知 cmd 计入 `control_unknown`。
 3. 数据帧按首 8 字节 conv64 查表；查不到 -> `conv_unknown++`（控制 PING 不走此计数器）。
-4. 校验 dst 与 session.local 一致；密文会话必须先 `DecodeKcpV2Frame` 完成 AEAD 验证：
+4. 校验 dst 与 session.local 一致；密文会话必须先 `DecodeKcpFrame` 完成 AEAD 验证：
    失败只累加 `aead_fail` 与按源 `AuthFailureCount(src)`，不触碰路径、序列窗口、RTT 或 KCP 输入。
 5. 验证通过后才更新路径候选、触发 PATH_CHALLENGE、调用输入回调 `InputCallback(conv, payload)`。
    明文从新地址进入时，若 `plain_auto_migrate=false` 直接 `plaintext_migration_refused` 丢弃；
@@ -109,13 +112,13 @@ A                                           B
 
 | 计划计数器 | 实现 |
 | --- | --- |
-| `conv_unknown` | `KcpV2Stats::conv_unknown` |
-| `conv_dup_on_alloc` / `conv_reseed` | `KcpV2AllocatorStats`；`KcpV2Demux::SetConvSpace` 聚合 |
+| `conv_unknown` | `KcpSessionStats::conv_unknown` |
+| `conv_dup_on_alloc` / `conv_reseed` | `KcpConvStats`；`KcpDemux::SetConvSpace` 聚合 |
 | `csprng_fail` | 分配器 / 协商器统计；demux 聚合时累加 |
-| `aead_fail[src]` | `KcpV2Stats::aead_fail` + `AuthFailureCount(src)` |
-| `ping_rate_limited` / 队列溢出 | `KcpV2NegotiatorStats`；demux `SetNegotiator` 聚合限速 |
-| `path_challenge_ok/fail` | `KcpV2PathStats` / `KcpV2Stats` |
-| `half_open_timeout` | `KcpV2NegotiatorStats`；demux 聚合 |
+| `aead_fail[src]` | `KcpSessionStats::aead_fail` + `AuthFailureCount(src)` |
+| `ping_rate_limited` / 队列溢出 | `KcpNegotiatorStats`；demux `SetNegotiator` 聚合限速 |
+| `path_challenge_ok/fail` | `KcpPathStats` / `KcpSessionStats` |
+| `half_open_timeout` | `KcpNegotiatorStats`；demux 聚合 |
 
 测试覆盖：29B 布局/保留位、明文/密文帧与 AAD 绑定、tag 不计 len、控制帧畸形、分配器失败
 fail closed/自增/碰撞/reseed 边界（容量注入）/8 线程 120 万活跃无重复、PING/PONG 幂等与限速
@@ -124,7 +127,7 @@ fail closed/自增/碰撞/reseed 边界（容量注入）/8 线程 120 万活跃
 
 ## 7. 当前边界（v4.17 最终形态）：唯一 64 位 conv
 
-用户明确决定「KCP 只保留 64 位 conv 实现和接口」后，v4.17 放弃 v1/v2 双栈与 32 位回退，
+用户明确决定「KCP 只保留 64 位 conv 实现和接口」后，v4.17 放弃双栈与 32 位回退，
 全链路只存在一种 KCP 线格式：
 
 - **唯一内核**：`third_party/kcp/ikcp.{h,c}` 实现 29B 小端统一头与 `IUINT64 conv`；
@@ -133,7 +136,7 @@ fail closed/自增/碰撞/reseed 边界（容量注入）/8 线程 120 万活跃
 - **`KcpConn` / `KcpOptions`**：`conv` 为 `uint64_t`；`KcpConn::Create` 校验 conv/参数；
   `KcpConn` 输出回调把内核批次按 `29 + len` 切分为单帧数据报（上层拿到即是一条完整
   KCP 帧），错误映射 `-1/-3/-4 -> UV_EPROTO`、`-2 -> UV_EINVAL`。v4.16 曾尝试的
-  `KcpV2Conn` 独立类与 `ikcp_v2.*` 副本已删除，`KcpConn` 本身即 v2 数据面。
+  `KcpV2Conn` 独立类与 `ikcp_v2.*` 副本已删除，`KcpConn` 本身即 64 位 conv 数据面。
 - **`KcpStream` / `KcpListener`**：`KcpOptions::conv` / `KcpStream::conv()` 为 `uint64_t`；
   `Dial` 用 `RandomUInt64` 生成非零 conv64（失败 fail closed），`Adopt` 保留调用方 conv；
   会话头 29B、FIN 12B（`conv64 + "uvpp"`）；`KcpListener` 按前 8 字节 conv64 查表；
@@ -142,19 +145,17 @@ fail closed/自增/碰撞/reseed 边界（容量注入）/8 线程 120 万活跃
   （`conv64 + tag32`，tag 位于偏移 8，内层 KCP 位于 12），密文信封头 16B
   （`conv64 + "UVKE" + ver + flags + rsvd`），AAD 追加 LE64 conv，`ParseKcpHeader` 从偏移 17
   读 `sn`，最小数据报 29B；AEAD 密文认证迁移与显式 PlainTag（默认关、公网禁用）保留。
-- **P2P KCP / FEC / 协商**：`P2pKcpHub` 会话表与 `P2pKcpOptions::conv` 为 `uint64_t`，
+- **P2P KCP / FEC / 协商**：`KcpHub` 会话表与 `P2pKcpOptions::conv` 为 `uint64_t`，
   `UFEC` 分片头 28B（`conv64 + "UFEC" + ver + flags + rsvd + group_id + shard_index +
-  data_shards + parity_shards + sealed_len`，AAD 绑定 LE64 conv）；`P2pCommit::conv` /
+  data_shards + parity_shards + sealed_len`，AAD 绑定 LE64 conv）；`Commit::conv` /
   `TransportRouterOptions::kcp_conv` / Protobuf commit `conv` 均为 64 位（二进制 envelope
   用 `AppendU64/U64`，varint 不再限制 `0xFFFFFFFF`）。`P2pKcpOptions::registry` 与
   `KcpSessionRegistry` 已删除。
-- **认证接口复用**：`KcpAuthProvider` 从迁移模块抽到 `include/uvpp/kcp_auth.h`，由 v2
-  帧/迁移与 `p2p_crypto` 共用；`KcpV2Demux::FrameInputCallback` 接收
-  `(uint64_t conv, const KcpV2Header&, span<const uint8_t>)` 并优先于字节级回调。
-- **裁剪**：`UVPP_KCP=OFF` 关闭全部 KCP；`UVPP_KCP_CONV_MIGRATION=OFF` 关闭 v2
-  协商/迁移核心及依赖它的 P2P KCP 集成，剩余 KCP 传输仍为 64 位 conv，不存在回退到
+- **认证接口复用**：`KcpAuthProvider` 从迁移模块抽到 `include/uvpp/kcp_auth.h`，由帧/迁移与 `p2p_crypto` 共用；`KcpDemux::FrameInputCallback` 接收
+  `(uint64_t conv, const KcpWireHeader&, span<const uint8_t>)` 并优先于字节级回调。
+- **裁剪**：`UVPP_KCP=OFF` 关闭全部 KCP；`UVPP_KCP_CONV_MIGRATION=OFF` 关闭协商/迁移核心及依赖它的 P2P KCP 集成，剩余 KCP 传输仍为 64 位 conv，不存在回退到
   32 位或 v1 的构建分支。
-- **验证**：`test_kcp`、`test_kcp_migration`、`test_kcp_v2`、`test_kcp_v2_conn`
+- **验证**：`test_kcp`、`test_kcp_migration`、`test_kcp_protocol`、`test_kcp_protocol_conn`
   （新增 5 项：单帧 29B、64 位 conv 回环、丢包重传、AEAD demux 篡改不触内核、认证源迁移
   保持 conv）及 `p2p_kcp`/`p2p_transport` 等 KCP 匹配项共 60 项全绿；`build/uvpp_tests`
   全量回归与四平台交叉编译结果见 CHANGELOG v4.17.0。

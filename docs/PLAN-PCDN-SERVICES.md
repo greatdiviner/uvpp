@@ -472,16 +472,16 @@ Redis 未命中 → 回源 PG（`block_replica` + `lease_expire > now`）→ 回
 
 ### 3.8 浏览器端 WSS 接入（`signaling::WssGateway`，S6b）
 
-**现状与角色划分**：原生客户端信令通道走 `SignalingTransportDialer`（QUIC / TLS-TCP 竞争，已有）。
+**现状与角色划分**：原生客户端信令通道走 `TransportDialer`（QUIC / TLS-TCP 竞争，已有）。
 浏览器既打不了 QUIC，也开不了裸 TLS-TCP，只能在 443/TCP 上 `new WebSocket("wss://host/ws", "uvpp-signal")`。
 所以 WSS 的定位是**浏览器端接入**，**不进**原生客户端的传输竞争：`SignalingEndpoint` /
-`SignalingTransportDialer` / `SignalingTransportCache` 一字不改；服务端在同一条信令 `Server`
+`TransportDialer` / `TransportCache` 一字不改；服务端在同一条信令 `Server`
 旁边再开一个 WebSocket 入口，把浏览器 Upgrade 后的连接注入同一个会话层——
 帧编码、`Envelope`、`allocate_client_id`/`hello`、ACK、去重、离线队列全部复用。
 
 | 项 | 规格 |
 | --- | --- |
-| 枚举 | `SignalingTransportKind` 增 `kTlsWs = 3`：只作为「浏览器会话」的种类/观测标记，不参与 `SignalingEndpoint` 与竞争候选 |
+| 枚举 | `TransportKind` 增 `kTlsWs = 3`：只作为「浏览器会话」的种类/观测标记，不参与 `SignalingEndpoint` 与竞争候选 |
 | 服务端接入 | `signaling::WssGateway`（`signaling_wss.h` / `signaling_wss.cc`）：自带一个 `http::Server`（与信令 `Server` 同一个 `Loop`，不新增线程），在 `path`（默认 `/ws`）上 `OnWebSocket` Upgrade；成功后 `transport::WsStreamAdapter` 把 `ws::Connection` 包成 `Stream` 交给 `Server::ServeStream()` |
 | 会话层接入 | `signaling::Server::ServeStream(std::shared_ptr<Stream>)`：接管一条已完成传输层安全（TLS 已由调用方终结）的字节流，跑完整信令会话（跳过 `ServerOptions::tls`）；计入 `stats().accepted`；`Shutdown()` 时同其他会话一起收 `bye`，宽限期到后被强关 |
 | TLS | `WssOptions::tls` 交给 `http::Server` 终结 TLS（`wss://`，SNI/验链由 `TlsContext` 配置）；空 = 明文 `ws://`（内网 / 测试） |
@@ -496,7 +496,7 @@ Redis 未命中 → 回源 PG（`block_replica` + `lease_expire > now`）→ 回
 在 `ws://` 与 `wss://`（TLS）两条路径上都跑通；子协议不符 / Origin 不符在 101 之前被拒并计数；
 原有 signaling / ws_client 用例一条不改全绿。
 
-**不做**：不把 WSS 加进客户端传输竞争；不改 `SignalingEndpoint` 与 `SignalingTransportDialer`；
+**不做**：不把 WSS 加进客户端传输竞争；不改 `SignalingEndpoint` 与 `TransportDialer`；
 不扩 HTTP/2、不做 `permessage-deflate`（信令帧很小）；不改信令协议本身。
 
 #### 落地记录（v5.69.0，S6b）
@@ -505,7 +505,7 @@ Redis 未命中 → 回源 PG（`block_replica` + `lease_expire > now`）→ 回
 | --- | --- |
 | `ws::Options` | 增 `subprotocols`（服务端接受列表）与 `on_reject(reason)`（拒绝前回调）；`Accept()` 按客户端 `Sec-WebSocket-Protocol` 列表顺序选第一个命中的精确值回在 101，未命中回 400 `subprotocol not offered`；`Connection::subprotocol()` 暴露协商结果 |
 | `ws::HandshakeOptions` | 增 `require_subprotocol`（默认 false，兼容「服务端没实现子协议协商、不回该头」的老行为）；101 回了别的协议值一律 `UV_EPROTO` |
-| `signaling::Server` | 增 `ServeStream(stream)`：`Handle(stream, wrap_tls=false)`，`attached` 弱引用表在 `Shutdown()` 宽限期到/`Close()` 时强关；`SignalingTransportKind` 增 `kTlsWs = 3`（仅标记） |
+| `signaling::Server` | 增 `ServeStream(stream)`：`Handle(stream, wrap_tls=false)`，`attached` 弱引用表在 `Shutdown()` 宽限期到/`Close()` 时强关；`TransportKind` 增 `kTlsWs = 3`（仅标记） |
 | `signaling::WssGateway` | `Create(loop, WssOptions, target)` → 自带 `http::Server::Listen`（`tls`/`websocket_options.subprotocols`/`allowed_origins`/`max_message_bytes`/`on_reject`），`OnWebSocket(path)` → `RunUpgrade` → `WsStreamAdapter` → `target->ServeStream`；`Serve/Shutdown/Close/local_endpoint/stats` |
 | 分层 | `signaling` 模块依赖表增 `web`（`signaling_wss.cc` 直接使用 `http::Server`/`ws`）；`MODULES['signaling']` 增 `signaling_wss`；CMake `UVPP_HTTP AND UVPP_TRANSPORT_ADAPTERS` 时编译 `UVPP_SIGNALING_WSS_SOURCES` |
 | 测试 | 新增 `tests/unit/signaling/test_signaling_wss.cc` 5 项：ws 全流程、子协议不符两次均拒、Origin 白名单拦/放、TLS(WSS) 全流程、Create 参数校验；OFF 树全量 1241 / 0 failed |
@@ -621,7 +621,7 @@ registry_audit(node_id, event, ts)
 **协议统一（P1–P6）也不在本表内**：它横切 S1–S5 已交付服务的值编码与后续 L1–L9，
 批次与迁移矩阵见 `docs/PLAN-PROTOBUF.md`；P6 与 L9 / S8 合并交付 `uvppd`。
 
-**信令产品化不在本表内**：任务书 v1.1 要的 Access / Signaling 两层、Protobuf `SignalingPacket` 外层、
+**信令产品化不在本表内**：任务书 v1.1 要的 Access / Signaling 两层、Protobuf `Packet` 外层、
 接入点列表调度、`PushDeliver` 批量投递与 `MigrateNotify` 迁移状态机，批次编号为 **L1–L9**，
 排在 `docs/PLAN-SIGNALING.md` §14。S6/S6b 是它的**前置批次**（会话内核 + WSS 入口）；
 S7 与 L1–L8 并行无依赖；**S8 与 L9 合并交付**（`uvppd` 同时承载 Access + Signaling + PCDN 各角色）。

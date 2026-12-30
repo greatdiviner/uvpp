@@ -6,6 +6,7 @@
 
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>
+#include <uvpp/transport/kcp_wire.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -17,9 +18,9 @@
 
 namespace uvpp {
 
-/// The only KCP wire header: 29 bytes little-endian
-/// (conv64 | ctrl | cmd | frg | wnd | ts | sn | una | len).
-inline constexpr std::size_t kKcpHeaderSize = 29;
+/// The ARQ engine speaks the same 29-byte header as every other KCP layer; the
+/// layout (and its size constant) lives in `kcp_wire.h`, so there is exactly one
+/// definition of it.
 
 /// Tuning profiles, named exactly like kcptun's `-mode` because that is the
 /// vocabulary operators already use when they say "we run fast2".
@@ -104,7 +105,6 @@ struct KcpOptions {
 /// Name used by everything before 3.21.0. Kept so existing code compiles; new
 /// code should say `KcpOptions`, because every other knobs struct in the library
 /// is `XxxOptions` (docs/DESIGN.md, "Entry-point contract").
-using KcpConfig [[deprecated("use KcpOptions")]] = KcpOptions;
 
 /// A snapshot of the ARQ state, cheap enough to log once a second.
 struct KcpStats {

@@ -46,7 +46,6 @@ enum class TransportKind : std::uint8_t {
   /// race — it exists so a browser page can open a signaling session.
   kTlsWs = 3,
 };
-using SignalingTransportKind [[deprecated("use TransportKind")]] = TransportKind;
 
 
 /// Stable tuple describing one signaling server. The cache key is derived from
@@ -105,14 +104,12 @@ struct UVPP_API RacePolicy {
   /// Rolling sample window used to compute P95 quality scores.
   std::size_t good_horse_sample_window = 16;
 };
-using SignalingRacePolicy [[deprecated("use RacePolicy")]] = RacePolicy;
 
 
 /// One transport attempt. Implementations must return a securely handshaken
 /// stream or an error; returning a plaintext stream is a contract violation.
 using DialFn = std::function<Task<Result<std::shared_ptr<Stream>>>(
     const SignalingEndpoint&, TransportKind, CancelToken)>;
-using SignalingDialFn [[deprecated("use DialFn")]] = DialFn;
 
 
 /// Pluggable transport adapters. The msquic QUIC leg is gone; the default quic
@@ -124,7 +121,6 @@ struct UVPP_API TransportDialers {
 
   static TransportDialers Default(Loop* loop, RacePolicy policy = {});
 };
-using SignalingTransportDialers [[deprecated("use TransportDialers")]] = TransportDialers;
 
 
 /// Loop-thread bounded cache of the last winning transport.
@@ -145,7 +141,6 @@ class UVPP_API TransportCache {
   };
   std::map<std::string, Entry> entries_;
 };
-using SignalingTransportCache [[deprecated("use TransportCache")]] = TransportCache;
 
 
 /// Per-connection keepalive accounting.
@@ -203,7 +198,6 @@ class UVPP_API Keepalive final
   int reason_ = 0;
   bool stopped_ = false;
 };
-using SignalingKeepalive [[deprecated("use Keepalive")]] = Keepalive;
 
 
 struct UVPP_API Connection {
@@ -217,7 +211,6 @@ struct UVPP_API Connection {
   /// True when the winning transport came from the sticky cache.
   bool from_cache = false;
 };
-using SignalingConnection [[deprecated("use Connection")]] = Connection;
 
 
 struct UVPP_API DialerStats {
@@ -231,7 +224,6 @@ struct UVPP_API DialerStats {
   std::uint64_t retries = 0;
   std::uint64_t losing_attempts_cancelled = 0;
 };
-using SignalingDialerStats [[deprecated("use DialerStats")]] = DialerStats;
 
 
 /// Races signaling transports according to RacePolicy.
@@ -273,7 +265,6 @@ class UVPP_API TransportDialer final
   DialerStats stats_;
   bool closed_ = false;
 };
-using SignalingTransportDialer [[deprecated("use TransportDialer")]] = TransportDialer;
 
 
 }  // namespace signaling

@@ -58,7 +58,7 @@
 | `<uvpp/kcp_auth.h>` | `<uvpp/transport/kcp_auth.h>` |
 | `<uvpp/kcp_migration.h>` | `<uvpp/transport/kcp_migration.h>` |
 | `<uvpp/kcp_stream.h>` | `<uvpp/transport/kcp_stream.h>` |
-| `<uvpp/kcp_v2.h>` | `<uvpp/transport/kcp_v2.h>` |
+| `<uvpp/kcp_session.h>` | `<uvpp/transport/kcp_session.h>` |
 | `<uvpp/log.h>` | `<uvpp/observability/log.h>` |
 | `<uvpp/log_mmap.h>` | `<uvpp/observability/log_mmap.h>` |
 | `<uvpp/loop.h>` | `<uvpp/core/loop.h>` |
@@ -155,7 +155,7 @@
 | `<uvpp/transport/kcp_auth.h>` | `transport` |
 | `<uvpp/transport/kcp_migration.h>` | `transport` |
 | `<uvpp/transport/kcp_stream.h>` | `transport` |
-| `<uvpp/transport/kcp_v2.h>` | `transport` |
+| `<uvpp/transport/kcp_session.h>` | `transport` |
 | `<uvpp/transport/kind.h>` | `transport` |
 | `<uvpp/transport/manager.h>` | `transport` |
 | `<uvpp/transport/metrics.h>` | `transport` |
@@ -184,7 +184,7 @@
 | --- | --- |
 | `core` | `src/core/async.cc`, `src/core/buffer.cc`, `src/core/cancel.cc`, `src/core/clock.cc`, `src/core/codec.cc`, `src/core/config.cc`, `src/core/coro_io.cc`, `src/core/detail/sha1_internal.h`, `src/core/endpoint.cc`, `src/core/error.cc`, `src/core/handle.cc`, `src/core/hash.cc`, `src/core/loop.cc`, `src/core/loop_pool.cc`, `src/core/loop_thread.cc`, `src/core/mock_stream.cc`, `src/core/phases.cc`, `src/core/poll.cc`, `src/core/signal.cc`, `src/core/stall.cc`, `src/core/stream.cc`, `src/core/task.cc`, `src/core/timer.cc`, `src/core/tlv.cc`, `src/core/util.cc`, `src/core/version.cc`, `src/core/work.cc` |
 | `platform` | `src/platform/dns.cc`, `src/platform/fs.cc`, `src/platform/interface.cc`, `src/platform/os.cc`, `src/platform/process.cc`, `src/platform/random.cc`, `src/platform/resolve.cc`, `src/platform/resolve_apple.cc`, `src/platform/resolve_threadpool.cc`, `src/platform/resolve_windows.cc`, `src/platform/socket_options.cc`, `src/platform/url.cc` |
-| `transport` | `src/transport/access_policy.cc`, `src/transport/address.cc`, `src/transport/capabilities.cc`, `src/transport/connection_state.cc`, `src/transport/context.cc`, `src/transport/datagram.cc`, `src/transport/dialer.cc`, `src/transport/dtls.cc`, `src/transport/kcp.cc`, `src/transport/kcp_migration.cc`, `src/transport/kcp_stream.cc`, `src/transport/kcp_v2.cc`, `src/transport/kind.cc`, `src/transport/manager.cc`, `src/transport/metrics.cc`, `src/transport/migration.cc`, `src/transport/node.cc`, `src/transport/path_mtu.cc`, `src/transport/path_set.cc`, `src/transport/pipe.cc`, `src/transport/qos_policy.cc`, `src/transport/quic.cc`, `src/transport/security_profile.cc`, `src/transport/service.cc`, `src/transport/stream_adapter.cc`, `src/transport/connect_awaiters.cc`, `src/transport/stream_adapters.cc`, `src/transport/stream_client.cc`, `src/transport/stream_server.cc`, `src/transport/tcp.cc`, `src/transport/tls.cc`, `src/transport/transport_router.cc`, `src/transport/udp.cc` |
+| `transport` | `src/transport/access_policy.cc`, `src/transport/address.cc`, `src/transport/capabilities.cc`, `src/transport/connection_state.cc`, `src/transport/context.cc`, `src/transport/datagram.cc`, `src/transport/dialer.cc`, `src/transport/dtls.cc`, `src/transport/kcp.cc`, `src/transport/kcp_migration.cc`, `src/transport/kcp_stream.cc`, `src/transport/kcp_conv.cc`, `src/transport/kcp_frame.cc`, `src/transport/kcp_handshake.cc`, `src/transport/kcp_session.cc`, `src/transport/kcp_wire.cc`, `src/transport/kind.cc`, `src/transport/manager.cc`, `src/transport/metrics.cc`, `src/transport/migration.cc`, `src/transport/node.cc`, `src/transport/path_mtu.cc`, `src/transport/path_set.cc`, `src/transport/pipe.cc`, `src/transport/qos_policy.cc`, `src/transport/quic.cc`, `src/transport/security_profile.cc`, `src/transport/service.cc`, `src/transport/stream_adapter.cc`, `src/transport/connect_awaiters.cc`, `src/transport/stream_adapters.cc`, `src/transport/stream_client.cc`, `src/transport/stream_server.cc`, `src/transport/tcp.cc`, `src/transport/tls.cc`, `src/transport/transport_router.cc`, `src/transport/udp.cc` |
 | `web` | `src/web/compress.cc`, `src/web/detail/filter_internal.h`, `src/web/filter.cc`, `src/web/filter_crypto.cc`, `src/web/filter_deflate.cc`, `src/web/http.cc`, `src/web/http_client.cc`, `src/web/http_content.cc`, `src/web/http_pool.cc`, `src/web/http_server.cc`, `src/web/http_service.cc`, `src/web/websocket.cc`, `src/web/ws_client.cc` |
 | `p2p` | `src/p2p/ice.cc`, `src/p2p/ip_capability.cc`, `src/p2p/nat_discovery.cc`, `src/p2p/nat_gateway.cc`, `src/p2p/nat_http.cc`, `src/p2p/nat_upnp.cc`, `src/p2p/nat.cc`, `src/p2p/port_mapper.cc`, `src/p2p/p2p.cc`, `src/p2p/p2p_crypto.cc`, `src/p2p/p2p_kcp.cc`, `src/p2p/p2p_negotiate.cc`, `src/p2p/p2p_path.cc`, `src/p2p/p2p_scenario_metrics.cc`, `src/p2p/p2p_signaling_wire.cc`, `src/p2p/p2p_socket_group.cc`, `src/p2p/p2p_transport.cc`, `src/p2p/p2p_udp.cc`, `src/p2p/p2p_wire.cc`, `src/p2p/stun.cc`, `src/p2p/turn.cc` |
 | `signaling` | `src/signaling/detail/signaling_internal.h`, `src/signaling/discovery.cc`, `src/signaling/signal_channel.cc`, `src/signaling/signaling.cc`, `src/signaling/signaling_catalog.cc`, `src/signaling/signaling_negotiate.cc`, `src/signaling/signaling_ops.cc`, `src/signaling/signaling_policy.cc`, `src/signaling/signaling_query.cc`, `src/signaling/signaling_router.cc`, `src/signaling/signaling_transport.cc` |
@@ -230,7 +230,7 @@
 > - `TcpStream` / `TcpListener` 与 `ConnectTo` / `Accept` 协程 awaiter 移入 `<uvpp/transport/tcp_stream.h>`；`PipeStream` / `PipeListener` 与 `ConnectPipe` 移入 `<uvpp/transport/pipe_stream.h>`；实现分别位于 `src/transport/stream_adapters.cc` 与 `src/transport/connect_awaiters.cc`，`core/stream.h`、`core/coro_io.h` 不再反向依赖 transport。
 > - `signaling::discovery.h` 的 `Discovery*` / `NodeProvider` 归位到 `uvpp::signaling`；`uvpp::transport::*` 旧名保留为 `using` 兼容别名。
 > - 巨无霸头 `signaling/signaling.h`、`core/go.h`、`core/cache.h` 按领域拆分，原文件保留为聚合伞头。
-> - 公共类型统一 PascalCase、选项结构统一 `*Options`、模块前缀去重；旧名以 `[[deprecated("use New")]]` 别名保留。
+> - 公共类型统一 PascalCase、选项结构统一 `*Options`、模块前缀去重；6.0.0 的 `[[deprecated("use New")]]` 旧名别名已在 7.0.0 全部删除。
 `<uvpp/uvpp.h>` 现在只包含这十个模块伞头与 `<uvpp/version.h>`。
 `scripts/ci/check_layers.py` 允许根目录存在上述伞头，并继续检查跨模块依赖方向。
 
@@ -243,7 +243,7 @@
 
 ## v5.20.0 双时钟（PLAN-CLOCK）
 
-- `include/uvpp/core/clock.h`：`clock_type`、`uvpp::clock::{uptime_ns, continuous_ns, now_ns, Capabilities, SetSourceForTest}`；`MonotonicNanos()` 委托 uptime。
+- `include/uvpp/core/clock.h`：`ClockType`、`uvpp::clock::{uptime_ns, continuous_ns, now_ns, Capabilities, SetSourceForTest}`；`MonotonicNanos()` 委托 uptime。
 - `src/core/clock.cc`：POSIX / Darwin / Windows 平台时钟适配与降级诊断（公共头不引入平台头，core 零新增依赖）。
-- `include/uvpp/core/timer.h` + `src/core/timer.cc`：`Timer::Options` / `Start(..., clock_type)` / `clock()`，continuous 截止时间注册表与 `PollContinuousTimers` 补偿。
-- `include/uvpp/core/loop.h` + `src/core/loop.cc`：`RunAfter/RunEvery(..., clock_type)` 重载、`MakeTimer(clock_type)` 与内部 unref `uv_prepare_t`（每次 libuv 迭代开始的连续定时器检查，不计入 `OpenHandleCount`）。
+- `include/uvpp/core/timer.h` + `src/core/timer.cc`：`Timer::Options` / `Start(..., ClockType)` / `clock()`，continuous 截止时间注册表与 `PollContinuousTimers` 补偿。
+- `include/uvpp/core/loop.h` + `src/core/loop.cc`：`RunAfter/RunEvery(..., ClockType)` 重载、`MakeTimer(ClockType)` 与内部 unref `uv_prepare_t`（每次 libuv 迭代开始的连续定时器检查，不计入 `OpenHandleCount`）。

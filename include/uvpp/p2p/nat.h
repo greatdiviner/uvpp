@@ -178,7 +178,6 @@ enum class PcpCode : std::uint8_t {
   kUnknown = 255,
 };
 
-using pcp_result_code [[deprecated("use PcpCode")]] = PcpCode;
 
 UVPP_API PcpCode PcpResultCode(std::uint8_t raw) noexcept;
 UVPP_API const char* PcpResultName(PcpCode code) noexcept;
@@ -313,7 +312,6 @@ struct PcpPeerPolicy {
   std::vector<Endpoint> third_party_allowlist;
 };
 
-using pcp_peer_policy [[deprecated("use PcpPeerPolicy")]] = PcpPeerPolicy;
 
 /// Transport knobs shared by both protocols.
 struct TransportOptions {

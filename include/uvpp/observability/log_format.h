@@ -155,7 +155,6 @@ struct LoggerOptions {
   std::vector<std::string> tag_prefixes;   ///< 仅接收匹配前缀的 tag；空 = 全部
 };
 
-using LoggerConfig [[deprecated("use LoggerOptions")]] = LoggerOptions;
 
 }  // namespace log
 }  // namespace uvpp

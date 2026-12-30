@@ -94,7 +94,7 @@ schema 清单与生成规则在 `cmake/modules/proto.cmake`。
 | `deploy` 请求/响应 | 旧 TLV 字段 + `0x00FF` 副本（>64 KiB 不追加） | 先 `0x00FF`，无则旧 TLV | 同上 |
 | `heat` 分片元数据 | 文本字段 `t60/t300/t3600/top/rollup` + `v2` | 先 `v2`，无则文本 | 同上 |
 | `heat` 上报 | `HeatReport` protobuf（**新增编码**，旧层无字节契约） | 同一份 | — |
-| 信令 `body` | varint TLV（**没换**） | 原样 | 归 L1（`SignalingPacket`） |
+| 信令 `body` | varint TLV（**没换**） | 原样 | 归 L1（`Packet`） |
 | rpc `payload` | `Envelope`（`Payload` 约定） | `proto::Decode` | 无旧编码要删（原为 opaque） |
 
 "双读"两档失败语义统一：**有 `v2` 但解不动 → 报错，不回落**（把坏的当旧的凑出个值，比报错更危险）。
@@ -109,7 +109,7 @@ schema 清单与生成规则在 `cmake/modules/proto.cmake`。
 | `src/core/config.cc`（配置快照 `tlv::Writer`） | `core` 层不能依赖 `proto`（层次方向：`proto` 依赖 `core`）；快照是进程内/本机缓存，不跨服务 |
 | `src/observability/trace.cc`（trace 上下文 `tlv::Writer`） | 传播头要小、无 schema，且观测层不应为了传播多引一个协议依赖 |
 | `src/transport/capabilities.cc`（能力协商 TLV） | 在握手/协商期就要能解，且要和 `UVPP_PROTOBUF=OFF` 的库互通；换编码等于换传输协议 |
-| `src/signaling/*` 的 varint TLV 体 | 60+ tag 被 12 个 op 共享；整体迁移是 L1（`SignalingPacket`）那一批，P5 只换外层信封 |
+| `src/signaling/*` 的 varint TLV 体 | 60+ tag 被 12 个 op 共享；整体迁移是 L1（`Packet`）那一批，P5 只换外层信封 |
 | `p2p_wire.h` / `p2p_signaling_wire.h`（UVNP v2） | 冻结契约 + 每秒数万包的热路径（见 `docs/PROTOBUF.md`） |
 | P2P 数据面（客户端/SDK 互连） | 走 `util::codec` 自定义二进制：定长优先、零拷贝视图（`PLAN-PROTOBUF` §11） |
 | STUN/TURN/ICE、TLS、HTTP、WS 帧、QUIC、KCP 头、Redis RESP、PG wire、piece 负载 | 标准协议 / 分帧 / 裸负载；统一层只在"其内部业务负载"上生效 |
@@ -136,7 +136,7 @@ schema 清单与生成规则在 `cmake/modules/proto.cmake`。
 
 - **`uvppd` 内部角色调用（原 P6 的后半）**：`apps/uvppd/` 还没建（S8 的活），本轮记作 **P6b**，
   等 `apps/uvppd` 起来后按同一层 `Envelope` 接线，不再另立"第二次迁移"。
-- **L1 `SignalingPacket`**：信令 TLV 体整体迁移（tag ↔ 字段）与 `signaling.proto` 合并，归 `PLAN-SIGNALING.md` §14。
+- **L1 `Packet`**：信令 TLV 体整体迁移（tag ↔ 字段）与 `signaling.proto` 合并，归 `PLAN-SIGNALING.md` §14。
 - **旧读路径删除 ✅ 5.92.0（P6d）**：registry/config 的旧文本读路径原定 5.90.0 删除；5.90.0 被 log 性能批次占用、5.91.0 交付 S7，顺延到 5.92.0 已落地（见 §4 与 `PLAN-PROTOBUF.md` §12「P6d」）。
 - **`ModulePacket`（L2）**：目前没有消费者；需要租户/幂等键的服务上线时再套，schema 已就绪。
 
@@ -148,7 +148,7 @@ schema 清单与生成规则在 `cmake/modules/proto.cmake`。
 C++ 运行时是手写 proto3 wire 实现 `include/uvpp/signaling/signaling_wire.h`
 （namespace `uvpp::signaling::wire`，不依赖 libprotobuf/protoc，OFF 构型也编译）。
 
-- 消息：`SignalingHeader`/`SignalingPacket` + Handshake/Register/Heartbeat/Endpoint/MigrateNotify/
+- 消息：`Header`/`Packet` + Handshake/Register/Heartbeat/Endpoint/MigrateNotify/
   KickNotify/ConfigPush/Ack/Error/PushDeliver 共 17 个（含 `TenantHeader`/`TenantPacket`），各有
   `EncodeX`/`DecodeX`；未知字段按原字节保留；枚举数值照任务书冻结表；`CheckPacketVersion()` 判
   `version==1 && payload_encoding==0`，否则回 `kProtocolVersionUnsupported`。

@@ -157,7 +157,6 @@ class UVPP_API KcpMigrationState final
   bool payload_auth() const noexcept { return options_.payload_auth; }
   bool plain_auto_migrate() const noexcept { return options_.kcp_plain_auto_migrate; }
   bool HasMigrated() const noexcept { return has_migrated_; }
-  [[deprecated("use HasMigrated")]] bool has_migrated() const noexcept { return HasMigrated(); }
   std::uint64_t migrate_last_time() const noexcept { return migrate_last_time_; }
   const KcpMigrationOptions& options() const noexcept { return options_; }
   KcpMigrationStats stats() const noexcept { return stats_; }

@@ -45,7 +45,6 @@ struct SsdpResponse {
   bool valid = false;  ///< status 200 and a non-empty LOCATION
 };
 
-using ssdp_response [[deprecated("use SsdpResponse")]] = SsdpResponse;
 
 /// Parse an SSDP response (`HTTP/1.1 200 OK` + headers).  Returns UV_EPROTO for
 /// a malformed status line/oversized payload; a non-200 or LOCATION-less reply
@@ -60,7 +59,6 @@ struct UpnpService {
   std::string scpd_url;
 };
 
-using upnp_service [[deprecated("use UpnpService")]] = UpnpService;
 
 struct UpnpDescription {
   std::string device_type;
@@ -69,7 +67,6 @@ struct UpnpDescription {
   std::vector<UpnpService> services;
 };
 
-using upnp_description [[deprecated("use UpnpDescription")]] = UpnpDescription;
 
 struct UpnpParseLimits {
   std::size_t max_bytes = 64 * 1024;
@@ -77,7 +74,6 @@ struct UpnpParseLimits {
   std::size_t max_depth = 32;
 };
 
-using upnp_parse_limits [[deprecated("use UpnpParseLimits")]] = UpnpParseLimits;
 
 /// Parse an UPnP device description XML.  Rejects DOCTYPE/ENTITY declarations,
 /// oversized input, excessive nesting/element counts and unbalanced tags.
@@ -135,7 +131,6 @@ enum class UpnpErrorCode : std::uint16_t {
   kWildcardNotPermittedInSrcAddr = 708,
 };
 
-using upnp_error_code [[deprecated("use UpnpErrorCode")]] = UpnpErrorCode;
 
 /// "InvalidAction"/"ConflictInMappingEntry"... 的稳定名称（未知码返回 "Unknown"）。
 UVPP_API const char* UpnpErrorName(std::uint16_t code) noexcept;
@@ -157,7 +152,6 @@ struct UpnpPortMappingRequest {
   std::uint32_t lease_seconds = 3600;
 };
 
-using upnp_port_mapping_request [[deprecated("use UpnpPortMappingRequest")]] = UpnpPortMappingRequest;
 
 struct UpnpMappingEntry {
   Protocol protocol = Protocol::kUdp;
@@ -170,7 +164,6 @@ struct UpnpMappingEntry {
   std::uint32_t lease_seconds = 0;
 };
 
-using upnp_mapping_entry [[deprecated("use UpnpMappingEntry")]] = UpnpMappingEntry;
 
 /// 生成 SOAPAction 头值（不含外层引号）：`<service_type>#<action>`。
 UVPP_API std::string UpnpSoapActionValue(std::string_view service_type,
@@ -195,7 +188,6 @@ struct UpnpSoapFault {
   std::string description;           ///< `<errorDescription>`（若有）
 };
 
-using upnp_soap_fault [[deprecated("use UpnpSoapFault")]] = UpnpSoapFault;
 
 /// 识别 SOAP Fault（HTTP 500/200 都可能携带）；没有 fault 时返回全零结构。
 UVPP_API UpnpSoapFault ParseUpnpSoapFault(std::string_view response_xml);
@@ -221,14 +213,12 @@ struct UpnpPinholeRequest {
   std::uint32_t lease_seconds = 3600;
 };
 
-using upnp_pinhole_request [[deprecated("use UpnpPinholeRequest")]] = UpnpPinholeRequest;
 
 struct UpnpFirewallStatus {
   bool firewall_enabled = false;        ///< FirewallEnabled
   bool inbound_pinhole_allowed = false; ///< InboundPinholeAllowed
 };
 
-using upnp_firewall_status [[deprecated("use UpnpFirewallStatus")]] = UpnpFirewallStatus;
 
 UVPP_API std::string UpnpBuildAddPinholeArgs(const UpnpPinholeRequest& request);
 UVPP_API std::string UpnpBuildUpdatePinholeArgs(std::uint16_t unique_id,
@@ -256,7 +246,6 @@ struct UpnpIgdOptions {
   std::size_t max_response_bytes = 64 * 1024;
 };
 
-using upnp_igd_options [[deprecated("use UpnpIgdOptions")]] = UpnpIgdOptions;
 
 /// 极简 UPnP IGD SOAP 客户端：POST 到网关 controlURL，使用 `Tcp`/`TcpStream`，
 /// 不依赖 web 模块；不跟随跨主机重定向，响应限制大小并拒绝 DOCTYPE/ENTITY。

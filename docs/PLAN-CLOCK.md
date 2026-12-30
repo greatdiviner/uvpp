@@ -14,7 +14,7 @@
   - `uptime_clock`：设备系统休眠（suspend-to-idle / S3）时停止计数；单调递增，不受墙钟修改影响。用于 KCP 重传、心跳、RTT 统计、滑动窗口、拥塞控制、协议超时等。
   - `continuous_clock`：设备系统休眠期间继续递增；单调递增，不受墙钟修改影响，重启重置。用于跨待机超时的会话有效期、离线任务过期、缓存 TTL 等需要计入休眠时长的业务。
 - **平台适配层**：把 Linux / Android / Darwin（iOS / macOS）/ Windows 的原生时钟统一换算为纳秒；能力差异（Android `CLOCK_BOOTTIME`、Darwin `mach_continuous_time`、Windows `QueryUnbiasedInterruptTimePrecise`）在运行时或编译期检测，不支持时按约定降级并记录日志提示。
-- **定时器时钟源**：`Timer` 支持显式指定 `clock_type::uptime` 或 `clock_type::continuous`，默认 `uptime`；不提供全局默认切换开关，避免业务误用。
+- **定时器时钟源**：`Timer` 支持显式指定 `ClockType::uptime` 或 `ClockType::continuous`，默认 `uptime`；不提供全局默认切换开关，避免业务误用。
 - **冻结恢复补偿**：事件循环正常阻塞等待；进程从后台冻结恢复后，读取选中时钟快照、计算真实流逝时间，遍历对应定时器队列并批量触发已到期的回调；不承诺后台唤醒执行。
 - **协议栈统一口径**：KCP/QUIC/ICE/P2P/拨测/限速/心跳等协议路径显式或默认使用 `uptime`；会话 TTL、离线任务、缓存 TTL、业务退避截止时间显式使用 `continuous`；日志时间戳与自然时间窗口对齐继续走墙钟（`UnixMillis` / `UnixSeconds` / `log` 现有时间格式器）。
 - **兼容现有 API**：`MonotonicNanos()` 保留并委托到 `clock::uptime_ns()` 的快路径；`Stopwatch` 继续使用单调时钟；现有 `Timer::Start(delay, cb)` / `Loop::RunAfter` / `RunEvery` 行为不变。
@@ -56,7 +56,7 @@
 
 ## 3. 场景选择建议
 
-默认一律使用 `uptime_clock`；只有业务语义明确要求「关机、休眠的时间也要计入」时，才显式传 `clock_type::continuous`。定时器 API 不提供全局默认切换开关，避免业务误用。
+默认一律使用 `uptime_clock`；只有业务语义明确要求「关机、休眠的时间也要计入」时，才显式传 `ClockType::continuous`。定时器 API 不提供全局默认切换开关，避免业务误用。
 
 | 场景 | 时钟选择 | 理由 |
 |---|---|---|
@@ -93,7 +93,7 @@
 ```cpp
 namespace uvpp {
 
-enum class clock_type {
+enum class ClockType {
   uptime,      // 系统休眠时停止计数
   continuous,  // 系统休眠期间继续递增
 };
@@ -115,8 +115,8 @@ struct Capabilities {
 Result<Nanos> uptime_ns();
 Result<Nanos> continuous_ns();
 
-/// 按显式时钟源读取；协议层默认传 clock_type::uptime。
-Result<Nanos> now_ns(clock_type type);
+/// 按显式时钟源读取；协议层默认传 ClockType::uptime。
+Result<Nanos> now_ns(ClockType type);
 
 /// 首次探测并缓存平台时钟能力/降级状态（进程内幂等、线程安全）。
 const Capabilities& Capabilities();
@@ -130,13 +130,13 @@ UVPP_API std::uint64_t MonotonicNanos();
 }  // namespace uvpp
 ```
 
-`Timer` 支持指定时钟源，默认 `clock_type::uptime`；新增重载不破坏现有调用：
+`Timer` 支持指定时钟源，默认 `ClockType::uptime`；新增重载不破坏现有调用：
 
 ```cpp
 class UVPP_API Timer : public Handle {
  public:
   struct Options {
-    clock_type clock = clock_type::uptime;  // 协议默认行为
+    ClockType clock = ClockType::uptime;  // 协议默认行为
     bool self_closing = false;
   };
 
@@ -144,13 +144,13 @@ class UVPP_API Timer : public Handle {
   static std::shared_ptr<Timer> Create(Loop* loop, Options options, int* error = nullptr);
 
   int Start(std::chrono::milliseconds delay, Callback callback);
-  int Start(std::chrono::milliseconds delay, Callback callback, clock_type clock);
+  int Start(std::chrono::milliseconds delay, Callback callback, ClockType clock);
   int Start(std::chrono::milliseconds delay, std::chrono::milliseconds repeat,
             Callback callback);
   int Start(std::chrono::milliseconds delay, std::chrono::milliseconds repeat,
-            Callback callback, clock_type clock);
+            Callback callback, ClockType clock);
 
-  clock_type clock() const noexcept;
+  ClockType clock() const noexcept;
   // ...既有 Again/Stop/SetRepeat/SetSelfClosing 保持不变
 };
 ```
@@ -160,10 +160,10 @@ class UVPP_API Timer : public Handle {
 ```cpp
 std::shared_ptr<Timer> RunAfter(std::chrono::milliseconds delay,
                                 std::function<void()> callback,
-                                clock_type clock = clock_type::uptime);
+                                ClockType clock = ClockType::uptime);
 std::shared_ptr<Timer> RunEvery(std::chrono::milliseconds interval,
                                 std::function<void()> callback,
-                                clock_type clock = clock_type::uptime);
+                                ClockType clock = ClockType::uptime);
 ```
 
 设计要点：
@@ -235,7 +235,7 @@ std::shared_ptr<Timer> RunEvery(std::chrono::milliseconds interval,
 
 1. 独立平台适配层，隔离各操作系统原生 API（建议 `src/platform/clock_*.cc` 或 `src/core/clock_*.cc`，公共头保持 `include/uvpp/core/clock.h` 的 umbrella 导出）。
 2. 时钟读取失败返回错误状态（纯错误码/`Result`），保证安全；降级路径可观测、只告警一次。
-3. `Timer` 支持 `clock_type` 选择；保留旧签名与默认行为；`Loop::RunAfter/RunEvery` 增加时钟源重载。
+3. `Timer` 支持 `ClockType` 选择；保留旧签名与默认行为；`Loop::RunAfter/RunEvery` 增加时钟源重载。
 4. 事件循环在进程恢复运行时，基于选中时钟自动补偿、批量检查超时；不改变现有 `uv_timer` 语义。
 5. 配套单元测试，验证单调性、差值计算、降级策略、定时器时钟选择、冻结恢复补偿、重复定时器合并触发、停止/析构语义。
 6. 对外文档明确区分两类时钟能力、平台降级风险、后台冻结限制，并更新 README / DESIGN / CHANGELOG / LAYOUT-MAP 与平台支持矩阵。
@@ -250,11 +250,11 @@ std::shared_ptr<Timer> RunEvery(std::chrono::milliseconds interval,
   - 模拟读取失败注入（适配层可注入测试钩子）：返回负错误码、不返回 0/垃圾值。
 - **定时器测试**：
   - 默认 `Start` 仍走 `uptime`，现有全部 timer 用例通过。
-  - 显式 `clock_type::continuous` 的 `Start`/`Again`/`Stop` 与重复定时器行为正确；`due_in()/clock()` 回读正确。
+  - 显式 `ClockType::continuous` 的 `Start`/`Again`/`Stop` 与重复定时器行为正确；`due_in()/clock()` 回读正确。
   - 冻结补偿：测试注入可控时钟快照，模拟 30 分钟冻结后调用 loop 检查，验证一次性定时器全部触发、重复定时器合并触发不风暴、新注册定时器在下一轮生效、已 Stop 的定时器不触发。
   - 未到期定时器不被提前触发；批量到期按 deadline 顺序触发；回调抛错策略与现有 timer 一致（异常禁用编译选项下不适用）。
 - **回归**：全量 `uvpp_tests`、平台构型（Windows x86_64 / Linux x86_64&aarch64 / Android aarch64 / macOS arm64 / iOS arm64）编译检查；`python3 scripts/ci/check_layers.py` OK；独立头/consumer 验证。
-- **文档验收**：README 明确给出 `clock_type` 选择表与最小示例；CHANGELOG 记录 v5.4.0；DESIGN/LAYOUT-MAP 说明适配层位置与降级行为；计划文档标记已实现。
+- **文档验收**：README 明确给出 `ClockType` 选择表与最小示例；CHANGELOG 记录 v5.4.0；DESIGN/LAYOUT-MAP 说明适配层位置与降级行为；计划文档标记已实现。
 
 ---
 
@@ -269,7 +269,7 @@ std::shared_ptr<Timer> RunEvery(std::chrono::milliseconds interval,
 
 ## 12. 落地记录（v5.20.0）
 
-- **双时钟 API**：`include/uvpp/core/clock.h` 新增 `clock_type { uptime, continuous }`、`uvpp::clock::{Nanos, Capabilities, uptime_ns, continuous_ns, now_ns, Capabilities, SetSourceForTest}`；`MonotonicNanos()` 改为委托 `clock::uptime_ns()`（读取失败返回 0）。
+- **双时钟 API**：`include/uvpp/core/clock.h` 新增 `ClockType { uptime, continuous }`、`uvpp::clock::{Nanos, Capabilities, uptime_ns, continuous_ns, now_ns, Capabilities, SetSourceForTest}`；`MonotonicNanos()` 改为委托 `clock::uptime_ns()`（读取失败返回 0）。
 - **平台适配**（`src/core/clock.cc`，公共头不引入平台头，`core` 层不新增依赖）：
   - Linux / Android：`CLOCK_MONOTONIC` / `CLOCK_BOOTTIME`，后者不可用时降级 `CLOCK_MONOTONIC` 并置 `continuous_degraded`；`clock_gettime` 失败转负 libuv 错误码。
   - Darwin：`mach_absolute_time` / `mach_continuous_time`（deployment target 低于 10.12/10.0 时编译期降级），`mach_timebase_info` 换算（`__int128` 或分步）。
@@ -277,10 +277,10 @@ std::shared_ptr<Timer> RunEvery(std::chrono::milliseconds interval,
   - `Capabilities()` 进程内幂等、线程安全；降级或 uptime 不可用时向 stderr 打印一次告警（`core` 不依赖 observability 日志模块，调用方仍可按 `Capabilities()` 结构化记录）。
   - `SetSourceForTest` 为测试注入读时钟/失败钩子，不改变真实平台能力探测。
 - **Timer / Loop**：
-  - `Timer::Options { clock_type clock = uptime; bool self_closing = false; }`、`Timer::Create(loop, options, error)`、`Start(..., clock_type)` 重载、`clock()`；旧签名保留并沿用 Options 中选定的时钟（默认 uptime）。
+  - `Timer::Options { ClockType clock = uptime; bool self_closing = false; }`、`Timer::Create(loop, options, error)`、`Start(..., ClockType)` 重载、`clock()`；旧签名保留并沿用 Options 中选定的时钟（默认 uptime）。
   - `Timer` 的 `uptime` 路径继续直接使用 `uv_timer_t`；`continuous` 路径由每个 loop 维护独立注册表，按 `(deadline_ns, sequence)` 排序，每个 Timer 自身 `uv_timer_t` 只作为唤醒器；loop 内建一个 unref 的内部 `uv_prepare_t` 在每次 libuv 迭代开始时驱动补偿，并用每 loop 迭代序号保证回调中新建/重启的定时器只在下一轮生效（`ArmWake` 至少 1 ms 避免同轮折叠）。
   - `Loop` 内建一个 unref 的内部 `uv_prepare_t`，在每次 libuv 迭代开始调用 `detail::PollContinuousTimers(loop)`，读取连续时钟快照并批量触发到期回调；一次性按 deadline 顺序逐个触发，重复定时器以触发时刻快照推进到下一个未来周期（合并错过周期，不产生风暴）；回调中 Stop 的定时器不会在同批后续被触发；新注册/重启的定时器进入下一轮；`Stop/Close/loop 析构` 从注册表移除。
-  - 新增 `Loop::MakeTimer(clock_type, int*)`、`RunAfter(delay, cb, clock_type, int* = nullptr)`、`RunEvery(interval, cb, clock_type, int* = nullptr)`；保留原 `RunAfter/RunEvery` 签名（原第三参是 `int* error`，因此带时钟源版本采用重载而非默认参数）。
+  - 新增 `Loop::MakeTimer(ClockType, int*)`、`RunAfter(delay, cb, ClockType, int* = nullptr)`、`RunEvery(interval, cb, ClockType, int* = nullptr)`；保留原 `RunAfter/RunEvery` 签名（原第三参是 `int* error`，因此带时钟源版本采用重载而非默认参数）。
   - 限制与边界：不承诺后台唤醒/冻结期间执行回调；进程恢复后的补偿发生在下一次 loop 迭代开始；`continuous` 定时器在 `due_in()`/`repeat()`/`clock()`/`IsActive()`/`Again()` 上语义与 uptime 对齐（one-shot `Again()` 仍返回 `UV_EINVAL`）。
 - **测试**：`tests/unit/core/test_clock.cc` 新增单调性/差值、Linux 后端名与 Capabilities 幂等、失败注入、注入源驱动；`tests/unit/core/test_timer.cc` 新增真实时钟 continuous、Options/Start/Again/Stop/due_in/repeat/clock、30 分钟冻结批量补偿（顺序、coalesce、停止、回调内新建下一轮）、失败注入与工厂重载、RunAfter/RunEvery。
 - **协议/业务口径**：默认 `uptime` 的现有调用方行为不变；`docs/API-REFERENCE.md` 增加双时钟选择表与示例，`src/p2p/ip_capability.cc` 的探测时间戳改用 `clock::uptime_ns()`。

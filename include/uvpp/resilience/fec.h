@@ -74,7 +74,6 @@ struct Options {
   std::size_t max_buffered_blocks = 64;
 };
 
-using Config [[deprecated("use Options")]] = Options;
 
 /// 0 when the fields *this role* uses are sane, otherwise `UV_EINVAL`.
 int ValidateConfig(const Options& config, bool for_sender);

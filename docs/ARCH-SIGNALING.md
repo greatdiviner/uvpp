@@ -190,7 +190,7 @@ A 在 node-1，B 在 node-3
 ### 5.2 节点互联
 
 - 10 台全互联，不做分层。 45 对链路，比任何中心方案都简单也更快
-- 建链走 SignalingTransportDialer（QUIC vs TLS-TCP 竞速），与客户端共用同一条代码路径
+- 建链走 TransportDialer（QUIC vs TLS-TCP 竞速），与客户端共用同一条代码路径
 - 鉴权用 device_hint = "node:<name>"，走同一个 AuthVerifier——不开只在生产才打开的后门
 - 链路「连着」≠ 节点「活着」：摘链路要靠 LinkQuality::loss_ppm（应用层失败率，不是 TCP 丢包率）
 
@@ -476,7 +476,7 @@ A 连不上 B、A 的时钟不准、A 觉得某节点满了——这些都只是
 | 架构阶段 | 内容 | 仓库落点 / 依赖 | 触发条件 |
 |---|---|---|---|
 | v1 单机 | TLS-TCP 接入、鉴权、票据、进程外壳、限流、端到端测试 | `signaling::Server` / `Session` / `Client`（已实现）+ `AuthVerifier`、`TicketSigner` 业务接口 | —— |
-| v2 集群 | Redis Store（归属表/账本）、PeerSupervisor、成员表、单跳 `forward`、集群测试 | `signaling::` 新增 `RoutingStore` 抽象 + Redis 插件（核心零 Redis 依赖，遵守 `PLAN-METADATA-STORE` 插件模式）；节点间链路走 `SignalingTransportDialer` | 单节点 fd 或内存 > 70% |
+| v2 集群 | Redis Store（归属表/账本）、PeerSupervisor、成员表、单跳 `forward`、集群测试 | `signaling::` 新增 `RoutingStore` 抽象 + Redis 插件（核心零 Redis 依赖，遵守 `PLAN-METADATA-STORE` 插件模式）；节点间链路走 `TransportDialer` | 单节点 fd 或内存 > 70% |
 | v3 接入形态 | `Server::AttachStream()` + `Client::ConnectOver()`、QUIC、WSS、`WsStreamAdapter` | `transport/` 统一 Stream 入口（`PLAN-UNIFIED-TRANSPORT`）；`quic::Session` 已继承 `Stream`，`ws::Connection` 需补 `WsStreamAdapter` | 需要浏览器接入或 QUIC 加速 |
 | v4 规模化 | `/discover` 加权随机、重定向、主动再平衡、SQL 账本 | 业务层 HTTP 入口 + `signaling::` 容量复合分与 `Migrate()` | 被重定向比率 > 1% 或节点数 > 20 |
 

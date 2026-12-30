@@ -26,6 +26,7 @@ using uvpp::Udp;
 using uvpp::net::PathMtu;
 using uvpp::net::PathMtuOptions;
 
+#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
 Task<void> DialAndApply(Loop* loop, Endpoint peer, const PathMtu* mtu, int* applied_mtu,
                         int* apply_rc, int* done) {
   auto dialed = KcpStream::Dial(loop, peer, KcpOptions{});
@@ -43,6 +44,7 @@ Task<void> DialAndApply(Loop* loop, Endpoint peer, const PathMtu* mtu, int* appl
   stream->Close();
   *done = 1;
 }
+#endif  // UVPP_HAS_KCP
 
 }  // namespace
 
@@ -137,6 +139,7 @@ UVPP_TEST(path_mtu, floor_min_mtu_converges_after_failure) {
   CHECK_FALSE(static_cast<bool>(PathMtu::Create(bad)));
 }
 
+#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
 UVPP_TEST(path_mtu, apply_to_kcp_stream_and_set_dont_fragment) {
   PathMtuOptions options;
   options.initial_mtu = 1500;
@@ -181,3 +184,4 @@ UVPP_TEST(path_mtu, apply_to_kcp_stream_and_set_dont_fragment) {
   thread.Stop();
   thread.Join();
 }
+#endif  // UVPP_HAS_KCP

@@ -84,11 +84,6 @@ class UVPP_API Address {
   bool IsReflexive() const noexcept { return kind_ == AddressKind::kReflexive && valid(); }
   bool IsRelay() const noexcept { return kind_ == AddressKind::kRelay && valid(); }
   bool IsCandidate() const noexcept { return kind_ == AddressKind::kCandidate && valid(); }
-  [[deprecated("use IsIp")]] bool is_ip() const noexcept { return IsIp(); }
-  [[deprecated("use IsDomain")]] bool is_domain() const noexcept { return IsDomain(); }
-  [[deprecated("use IsReflexive")]] bool is_reflexive() const noexcept { return IsReflexive(); }
-  [[deprecated("use IsRelay")]] bool is_relay() const noexcept { return IsRelay(); }
-  [[deprecated("use IsCandidate")]] bool is_candidate() const noexcept { return IsCandidate(); }
 
   /// Numeric endpoint for every kind except kDomain (which returns an empty
   /// endpoint).  This is the non-fallible accessor; use `ToEndpoint()` when the
