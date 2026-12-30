@@ -79,6 +79,8 @@ class UVPP_API RouterSink final : public Sink {
 
  private:
   struct Impl;
+  friend int detail::FastRouterWriteImpl(void*, Level, std::string_view, std::string_view,
+                                         SourceLocation, bool) noexcept;
   explicit RouterSink(std::unique_ptr<Impl> impl) noexcept;
   std::unique_ptr<Impl> impl_;
 };

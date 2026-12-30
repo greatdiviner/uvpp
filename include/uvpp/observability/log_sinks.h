@@ -61,7 +61,8 @@ int FastWriteConsoleImpl(void*, Level, std::string_view, std::string_view) noexc
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((visibility("hidden")))
 #endif
-int FastWriteFileImpl(void*, Level, std::string_view, std::string_view) noexcept;
+int FastWriteFileImpl(void*, Level, std::string_view, std::string_view,
+                      SourceLocation, bool) noexcept;
 }  // namespace detail
 
 class UVPP_API ConsoleSink final : public Sink {
@@ -188,7 +189,8 @@ class UVPP_API FileSink final : public Sink {
   std::string mmap_path() const;
 
  private:
-  friend int detail::FastWriteFileImpl(void*, Level, std::string_view, std::string_view) noexcept;
+  friend int detail::FastWriteFileImpl(void*, Level, std::string_view, std::string_view,
+                                       SourceLocation, bool) noexcept;
   struct Impl;
   explicit FileSink(std::shared_ptr<Impl> impl) noexcept;
   std::shared_ptr<Impl> impl_;

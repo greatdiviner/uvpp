@@ -1658,6 +1658,11 @@ uvpp::log::Flush();
   不会求值（仍保留 `stats().filtered` 计数）。流式 `<<` 的参数按 C++ 流语义先求值，只跳过拼装与写入。
 - **热路径**：宏捕获 `SourceLocation` 不影响 `message_only` 模板的 `FileSink`/`ConsoleSink` 快速路径；
   直接 API、宏、字段重载走同一套无锁 TLS WAL 快路径。`Field` 不堆分配（仅在下一次同步 `Sink::Write` 期间被引用）。
+  非 `message_only` 的 `FileSink` 默认文本/JSON 模板也在 `Logger` 内直接构造最小 `Record` 并格式化进 WAL/最终文件 mmap，
+  目标容量不足或存在活动 trace 时安全回落通用路径；`RouterSink` 按只读快照匹配后直接分发到快速 `FileSink`/`ConsoleSink`。
+  `TextFormatter` 对无宽度/精度/颜色修饰的字段直写输出缓冲，`std::tm` 与默认时间戳前缀按秒缓存；`JsonFormatter`
+  对连续普通 ASCII 片段批量写入。`UVPP_LOGF_*` 常见 `%s/%d/%u/%x/%o/%c/%%` 走无 locale 的 `to_chars` 快路径，
+  其余格式自动回退 `vsnprintf`；流式 `LogMessage` 的浮点/指针使用 `to_chars`。
 
 - **字段**：`{timestamp}`（`rfc3339/ms/us/ns`、`unix*`、strftime 风格与 `%3f/%6f/%9f/%z`）、
   `{level}`/`{level_short}`/`{severity_number}`、`{tag}`/`{logger}`、`{caller}`/`{file}`/`{line}`/`{function}`、

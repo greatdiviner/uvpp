@@ -199,6 +199,7 @@ inline constexpr int kLogCompiledOut = 0;
 inline constexpr unsigned char kFastNone = 0;
 inline constexpr unsigned char kFastFile = 1;
 inline constexpr unsigned char kFastConsole = 2;
+inline constexpr unsigned char kFastRouter = 3;
 
 inline UVPP_LOG_TLS thread_local std::uint32_t g_fast_thread_id = 0xffffffffu;
 inline std::atomic<std::uint32_t> g_fast_thread_seq{0};
@@ -251,6 +252,10 @@ struct FastWalHeader {
   std::uint64_t magic;
   std::uint64_t base;
   std::uint64_t valid_end;
+};
+
+struct FastRouterCtx {
+  void* impl = nullptr;
 };
 
 struct FastFileCtx {
@@ -378,8 +383,14 @@ inline void FastCopyLine(char* __restrict dst, const char* __restrict src,
   if (n == 1) dst[0] = src[0];
 }
 
-UVPP_LOG_HIDDEN int FastWriteFileImpl(void*, Level, std::string_view, std::string_view) noexcept;
+UVPP_LOG_HIDDEN int FastWriteFileImpl(void*, Level, std::string_view, std::string_view,
+                                    SourceLocation, bool) noexcept;
 UVPP_LOG_HIDDEN int FastWriteConsoleImpl(void*, Level, std::string_view, std::string_view) noexcept;
+UVPP_LOG_HIDDEN int FastRouterWriteImpl(void*, Level, std::string_view, std::string_view,
+                                       SourceLocation, bool) noexcept;
+UVPP_LOG_HIDDEN std::uint64_t FastNowNanos() noexcept;
+UVPP_LOG_HIDDEN std::uint64_t FastCurrentThreadId() noexcept;
+UVPP_LOG_HIDDEN std::uint32_t FastCurrentProcessId() noexcept;
 UVPP_LOG_HIDDEN void RegisterFastSinkHook(Sink* sink, void* ctx, unsigned char kind) noexcept;
 UVPP_LOG_HIDDEN void UnregisterFastSinkHook(Sink* sink) noexcept;
 }  // namespace detail
@@ -397,6 +408,8 @@ class UVPP_API Sink {
   friend class Logger;
   friend void detail::RegisterFastSinkHook(Sink*, void*, unsigned char) noexcept;
   friend void detail::UnregisterFastSinkHook(Sink*) noexcept;
+  friend int detail::FastRouterWriteImpl(void*, Level, std::string_view, std::string_view,
+                                         SourceLocation, bool) noexcept;
   void* fast_ctx_ = nullptr;
   unsigned char fast_kind_ = 0;
 };
@@ -683,9 +696,13 @@ inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::strin
           }
         }
 fast_miss:
-        fast_rc = detail::FastWriteFileImpl(sink->fast_ctx_, level, tag, message);
-      } else {
+        fast_rc = detail::FastWriteFileImpl(sink->fast_ctx_, level, tag, message, source,
+                                            source_enabled_.load(std::memory_order_relaxed));
+      } else if (kind == detail::kFastConsole) {
         fast_rc = detail::FastWriteConsoleImpl(sink->fast_ctx_, level, tag, message);
+      } else {
+        fast_rc = detail::FastRouterWriteImpl(sink->fast_ctx_, level, tag, message, source,
+                                              source_enabled_.load(std::memory_order_relaxed));
       }
       if (__builtin_expect(fast_rc != detail::kFastFallback, 1)) {
         detail::FastStatAdd(this, fast_rc == 0);
@@ -871,7 +888,115 @@ UVPP_API void CopyRecordInto(const Record& record, StoredRecord& out);
 #endif
 
 namespace detail {
+inline bool AppendFastFmtRaw(char* buf, std::size_t cap, std::size_t* len,
+                             const char* data, std::size_t n) noexcept {
+  if (*len + n > cap) return false;
+  if (n != 0) std::memcpy(buf + *len, data, n);
+  *len += n;
+  return true;
+}
+
+inline bool FastFormatV(char* buf, std::size_t cap, const char* fmt, va_list ap,
+                        std::size_t* out_len) noexcept {
+  std::size_t len = 0;
+  const char* p = fmt;
+  const char* literal = p;
+  while (*p != '\0') {
+    if (*p != '%') {
+      ++p;
+      continue;
+    }
+    if (!AppendFastFmtRaw(buf, cap, &len, literal, static_cast<std::size_t>(p - literal))) {
+      return false;
+    }
+    ++p;
+    if (*p == '%') {
+      if (!AppendFastFmtRaw(buf, cap, &len, "%", 1)) return false;
+      ++p;
+      literal = p;
+      continue;
+    }
+    int long_count = 0;
+    bool is_size = false;
+    if (*p == 'l') {
+      long_count = 1;
+      ++p;
+      if (*p == 'l') {
+        long_count = 2;
+        ++p;
+      }
+    } else if (*p == 'z') {
+      is_size = true;
+      ++p;
+    }
+    char conv = *p;
+    if (conv == '\0') return false;
+    ++p;
+    char num[64];
+    std::string_view text;
+    if (conv == 'd' || conv == 'i') {
+      int n = 0;
+      long long value = 0;
+      if (long_count == 2) {
+        value = va_arg(ap, long long);
+      } else if (long_count == 1) {
+        value = va_arg(ap, long);
+      } else if (is_size) {
+        value = static_cast<long long>(va_arg(ap, std::ptrdiff_t));
+      } else {
+        value = va_arg(ap, int);
+      }
+      const auto r = std::to_chars(num, num + sizeof(num), value);
+      if (r.ec != std::errc{}) return false;
+      n = static_cast<int>(r.ptr - num);
+      text = std::string_view(num, static_cast<std::size_t>(n));
+    } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+      unsigned long long value = 0;
+      if (long_count == 2) {
+        value = va_arg(ap, unsigned long long);
+      } else if (long_count == 1) {
+        value = va_arg(ap, unsigned long);
+      } else if (is_size) {
+        value = static_cast<unsigned long long>(va_arg(ap, std::size_t));
+      } else {
+        value = va_arg(ap, unsigned int);
+      }
+      const int base = conv == 'o' ? 8 : (conv == 'u' ? 10 : 16);
+      const auto r = std::to_chars(num, num + sizeof(num), value, base);
+      if (r.ec != std::errc{}) return false;
+      if (conv == 'X') {
+        for (char* q = num; q < r.ptr; ++q) {
+          if (*q >= 'a' && *q <= 'f') *q = static_cast<char>(*q - 'a' + 'A');
+        }
+      }
+      text = std::string_view(num, static_cast<std::size_t>(r.ptr - num));
+    } else if (conv == 's') {
+      const char* str = va_arg(ap, const char*);
+      if (str == nullptr) str = "(null)";
+      const std::size_t n = std::strlen(str);
+      if (!AppendFastFmtRaw(buf, cap, &len, str, n)) return false;
+      literal = p;
+      continue;
+    } else if (conv == 'c') {
+      const char c = static_cast<char>(va_arg(ap, int));
+      if (!AppendFastFmtRaw(buf, cap, &len, &c, 1)) return false;
+      literal = p;
+      continue;
+    } else {
+      return false;
+    }
+    if (!AppendFastFmtRaw(buf, cap, &len, text.data(), text.size())) return false;
+    literal = p;
+  }
+  if (!AppendFastFmtRaw(buf, cap, &len, literal, static_cast<std::size_t>(p - literal))) {
+    return false;
+  }
+  *out_len = len;
+  return true;
+}
+
 /// printf 风格格式化并写入；先检查级别，级别关闭时不格式化参数；常规行长走栈缓冲零分配。
+/// 常见 `%s/%d/%u/%x/%o` 走无 locale 的 to_chars 快路径，其余格式回退 vsnprintf。
 UVPP_LOG_PRINTF_FORMAT_(5, 6)
 inline int LogfAt(Logger& logger, Level level, std::string_view tag, SourceLocation source,
                   const char* fmt, ...) noexcept {
@@ -882,6 +1007,15 @@ inline int LogfAt(Logger& logger, Level level, std::string_view tag, SourceLocat
   char stack_buf[1024];
   va_list ap;
   va_start(ap, fmt);
+  va_list probe;
+  va_copy(probe, ap);
+  std::size_t fast_len = 0;
+  if (FastFormatV(stack_buf, sizeof(stack_buf), fmt, probe, &fast_len)) {
+    va_end(probe);
+    va_end(ap);
+    return logger.LogAt(level, tag, std::string_view(stack_buf, fast_len), source);
+  }
+  va_end(probe);
   const int n = std::vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap);
   va_end(ap);
   if (n < 0) return logger.LogAt(level, tag, std::string_view{}, source);

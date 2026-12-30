@@ -3530,19 +3530,38 @@ int FastWriteConsoleImpl(void* ctx, Level level, std::string_view tag,
 __attribute__((no_stack_protector))
 #endif
 int FastWriteFileImpl(void* ctx, Level level, std::string_view tag,
-                      std::string_view message) noexcept {
-
+                      std::string_view message, SourceLocation source,
+                      bool source_enabled) noexcept {
   FileSink::Impl& impl = *static_cast<FileSink::Impl*>(
       static_cast<FastFileCtx*>(ctx)->impl);
-  detail::FastFileHotInvalidate();
   if (static_cast<int>(level) < static_cast<int>(impl.options.level)) return 0;
   if (!TagMatches(tag, impl.options.tag_prefixes)) return 0;
-  if (!impl.message_only) return kFastFallback;
-  if (message.size() > impl.options.max_record_bytes ||
-      message.size() + 1 > impl.format_cap) {
-    return kFastFallback;
+  if (impl.message_only) {
+    detail::FastFileHotInvalidate();
+    if (message.size() > impl.options.max_record_bytes ||
+        message.size() + 1 > impl.format_cap) {
+      return kFastFallback;
+    }
+    const int rc = impl.AppendLine(message.data(), message.size(), true);
+    if (rc != 0) impl.NoteFailure();
+    return rc;
   }
-  const int rc = impl.AppendLine(message.data(), message.size(), true);
+  // 非 message-only（默认文本/JSON 模板）：在快路径内直接构造最小 Record 并格式化进
+  // WAL，避免落回 Logger::LogSlow 的上下文/追踪/统计工作；有活动 trace 时保守回落。
+  if (trace::Current().valid()) return kFastFallback;
+  Record record;
+  record.level = level;
+  record.timestamp_ns = detail::FastNowNanos();
+  record.thread_id = detail::FastCurrentThreadId();
+  record.process_id = detail::FastCurrentProcessId();
+  record.process_name = ProcessName();
+  record.tag = tag.data() == nullptr ? "" : tag.data();
+  record.message = message;
+  record.logger_name = std::string_view("uvpp");
+  if (source_enabled) record.source = source;
+  const int rc = impl.TryFormatDirect(record);
+  detail::FastFileHotInvalidate();
+  if (rc == FileSink::Impl::kDirectFormatFallback) return kFastFallback;
   if (rc != 0) impl.NoteFailure();
   return rc;
 }

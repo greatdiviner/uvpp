@@ -140,6 +140,7 @@ std::string ExpandPathTemplate(std::string_view pattern) {
 // ---------------------------------------------------------------------------
 
 struct RouterSink::Impl {
+  detail::FastRouterCtx fast_ctx;
   std::shared_ptr<Sink> fallback;
   std::atomic<const RouteSnapshot*> snapshot{nullptr};
   std::mutex mutate_mutex;
@@ -152,8 +153,15 @@ struct RouterSink::Impl {
   std::atomic<std::uint64_t> failed{0};
 };
 
-RouterSink::RouterSink(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
-RouterSink::~RouterSink() = default;
+RouterSink::RouterSink(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {
+  if (impl_ != nullptr) {
+    impl_->fast_ctx.impl = impl_.get();
+    detail::RegisterFastSinkHook(this, &impl_->fast_ctx, detail::kFastRouter);
+  }
+}
+RouterSink::~RouterSink() {
+  detail::UnregisterFastSinkHook(this);
+}
 
 Result<std::shared_ptr<RouterSink>> RouterSink::Create() { return Create(Options{}); }
 
@@ -242,6 +250,58 @@ RouterSink::Stats RouterSink::stats() const noexcept {
   out.failed = impl_->failed.load(std::memory_order_relaxed);
   return out;
 }
+
+
+namespace detail {
+
+// RouterSink 快路径：按当前只读快照做一次规则匹配，命中 File/Console 目标时直接走
+// 对应 Sink 的快速写入，避免 LogSlow 构造 Record 与额外的虚函数分发。
+// 目标不是快速 Sink（自定义 Sink、嵌套 Router）时返回 kFastFallback，由 Logger 回落通用路径。
+int FastRouterWriteImpl(void* ctx, Level level, std::string_view tag,
+                        std::string_view message, SourceLocation source,
+                        bool source_enabled) noexcept {
+  if (ctx == nullptr) return kFastFallback;
+  RouterSink::Impl& impl = *static_cast<RouterSink::Impl*>(
+      static_cast<FastRouterCtx*>(ctx)->impl);
+  const RouteSnapshot* snap = impl.snapshot.load(std::memory_order_acquire);
+  if (snap == nullptr) return kFastFallback;
+
+  auto write_fast = [&](Sink* target, std::atomic<std::uint64_t>& counter,
+                        int* rc_out) noexcept -> bool {
+    const unsigned char kind = target->fast_kind_;
+    int rc = kFastFallback;
+    if (kind == kFastFile) {
+      rc = FastWriteFileImpl(target->fast_ctx_, level, tag, message, source, source_enabled);
+    } else if (kind == kFastConsole) {
+      rc = FastWriteConsoleImpl(target->fast_ctx_, level, tag, message);
+    } else {
+      return false;
+    }
+    if (rc == kFastFallback) return false;
+    if (rc == 0) counter.fetch_add(1, std::memory_order_relaxed);
+    else impl.failed.fetch_add(1, std::memory_order_relaxed);
+    *rc_out = rc;
+    return true;
+  };
+
+  const std::string_view process = ProcessName();
+  for (const RouteEntry& entry : snap->rules) {
+    if (!entry.process.empty() && entry.process != process) continue;
+    if (!ModuleMatches(tag, entry.modules)) continue;
+    int rc = 0;
+    if (!write_fast(entry.sink.get(), impl.routed, &rc)) return kFastFallback;
+    return rc;
+  }
+  if (impl.fallback != nullptr) {
+    int rc = 0;
+    if (!write_fast(impl.fallback.get(), impl.fallback_hits, &rc)) return kFastFallback;
+    return rc;
+  }
+  impl.unmatched.fetch_add(1, std::memory_order_relaxed);
+  return 0;
+}
+
+}  // namespace detail
 
 // ---------------------------------------------------------------------------
 // 目的地构造：统一走 FileSink（mmap WAL 持久化，永不丢日志）

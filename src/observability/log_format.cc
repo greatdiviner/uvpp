@@ -83,6 +83,18 @@ class Writer {
     if (res.ec != std::errc{}) return false;
     return Append(std::string_view(buf, static_cast<std::size_t>(res.ptr - buf)));
   }
+  bool AppendHexUInt(unsigned long long v, bool upper = false) noexcept {
+    char buf[32];
+    const auto res = std::to_chars(buf, buf + sizeof(buf), v, 16);
+    if (res.ec != std::errc{}) return false;
+    std::string_view sv(buf, static_cast<std::size_t>(res.ptr - buf));
+    if (upper) {
+      for (std::size_t i = 0; i < sv.size(); ++i) {
+        if (buf[i] >= 'a' && buf[i] <= 'f') buf[i] = static_cast<char>(buf[i] - 'a' + 'A');
+      }
+    }
+    return Append(sv);
+  }
 
  private:
   char* data_;
@@ -135,9 +147,8 @@ bool IsSensitiveKey(std::string_view key) noexcept {
   return false;
 }
 
-void AppendJsonEscaped(Writer* out, std::string_view s) noexcept {
+void AppendJsonEscapedBody(Writer* out, std::string_view s) noexcept {
   static constexpr char kHex[] = "0123456789abcdef";
-  out->Append('"');
   std::size_t i = 0;
   while (i < s.size() && out->ok()) {
     const unsigned char c = static_cast<unsigned char>(s[i]);
@@ -180,8 +191,15 @@ void AppendJsonEscaped(Writer* out, std::string_view s) noexcept {
       continue;
     }
     if (c < 0x80) {
-      out->Append(static_cast<char>(c));
-      ++i;
+      // 连续普通 ASCII 一段一次写入，避免逐字符 Append 的边界检查与函数调用。
+      std::size_t end = i + 1;
+      while (end < s.size()) {
+        const unsigned char next = static_cast<unsigned char>(s[end]);
+        if (next < 0x20 || next >= 0x80 || next == '"' || next == '\\') break;
+        ++end;
+      }
+      out->Append(s.substr(i, end - i));
+      i = end;
       continue;
     }
     // 验证 UTF-8 序列；非法字节替换为 U+FFFD。
@@ -220,43 +238,62 @@ void AppendJsonEscaped(Writer* out, std::string_view s) noexcept {
       i += len;
     }
   }
+}
+
+void AppendJsonEscaped(Writer* out, std::string_view s) noexcept {
+  out->Append('"');
+  AppendJsonEscapedBody(out, s);
   out->Append('"');
 }
 
-std::string JsonEscapeToString(std::string_view s) {
-  std::vector<char> buf(s.size() * 6 + 8);
-  Writer out(std::span<char>(buf.data(), buf.size()), buf.size(), true);
-  AppendJsonEscaped(&out, s);
-  return std::string(buf.data(), out.size());
-}
 
-std::string FormatDouble(double v) {
+void AppendDoubleText(Writer* out, double v) noexcept {
+  if (std::isnan(v)) {
+    out->Append("nan");
+    return;
+  }
+  if (std::isinf(v)) {
+    out->Append(v > 0 ? "inf" : "-inf");
+    return;
+  }
   char buf[64];
-  if (std::isnan(v)) return "nan";
-  if (std::isinf(v)) return v > 0 ? "inf" : "-inf";
   const int n = std::snprintf(buf, sizeof(buf), "%.15g", v);
-  return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string();
+  if (n > 0) out->Append(std::string_view(buf, static_cast<std::size_t>(n)));
 }
 
-std::string FieldValueString(const FieldValue& f, bool redact) {
-  if (redact && IsSensitiveKey(f.key)) return "***";
+void AppendFieldValueText(Writer* out, const FieldValue& f, bool redact) noexcept {
+  if (redact && IsSensitiveKey(f.key)) {
+    out->Append("***");
+    return;
+  }
   switch (f.kind) {
     case ValueKind::kString:
+      out->Append(f.text);
+      break;
     case ValueKind::kErrorCode:
+      if (!f.text.empty()) out->Append(f.text);
+      else out->AppendInt(static_cast<long long>(static_cast<int>(f.i64)));
+      break;
     case ValueKind::kTimeNs:
-      if (!f.text.empty()) return std::string(f.text);
-      if (f.kind == ValueKind::kErrorCode) return std::to_string(static_cast<int>(f.i64));
-      return std::to_string(f.u64);
+      if (!f.text.empty()) out->Append(f.text);
+      else out->AppendUInt(f.u64);
+      break;
     case ValueKind::kInt:
-      return f.text.empty() ? std::to_string(f.i64) : std::string(f.text);
+      if (!f.text.empty()) out->Append(f.text);
+      else out->AppendInt(static_cast<long long>(f.i64));
+      break;
     case ValueKind::kUint:
-      return f.text.empty() ? std::to_string(f.u64) : std::string(f.text);
+      if (!f.text.empty()) out->Append(f.text);
+      else out->AppendUInt(f.u64);
+      break;
     case ValueKind::kDouble:
-      return f.text.empty() ? FormatDouble(f.f64) : std::string(f.text);
+      if (!f.text.empty()) out->Append(f.text);
+      else AppendDoubleText(out, f.f64);
+      break;
     case ValueKind::kBool:
-      return f.text.empty() ? (f.b ? "true" : "false") : std::string(f.text);
+      out->Append(f.text.empty() ? (f.b ? "true" : "false") : f.text);
+      break;
   }
-  return {};
 }
 
 void AppendJsonFieldValue(Writer* out, const FieldValue& f, bool redact) noexcept {
@@ -266,32 +303,40 @@ void AppendJsonFieldValue(Writer* out, const FieldValue& f, bool redact) noexcep
   }
   switch (f.kind) {
     case ValueKind::kInt:
-      if (f.text.empty()) {
-        out->AppendInt(f.i64);
-      } else {
-        out->Append(f.text);
-      }
+      if (f.text.empty()) out->AppendInt(static_cast<long long>(f.i64));
+      else out->Append(f.text);
       break;
     case ValueKind::kUint:
-      if (f.text.empty()) {
-        out->AppendUInt(f.u64);
-      } else {
-        out->Append(f.text);
-      }
+      if (f.text.empty()) out->AppendUInt(f.u64);
+      else out->Append(f.text);
       break;
     case ValueKind::kDouble:
-      if (f.text.empty()) {
-        out->Append(FormatDouble(f.f64));
-      } else {
-        out->Append(f.text);
-      }
+      if (f.text.empty()) AppendDoubleText(out, f.f64);
+      else out->Append(f.text);
       break;
     case ValueKind::kBool:
-      out->Append(f.b ? "true" : "false");
+      out->Append(f.text.empty() ? (f.b ? "true" : "false") : f.text);
       break;
-    default: {
-      const std::string s = FieldValueString(f, false);
-      AppendJsonEscaped(out, s);
+    case ValueKind::kString:
+      AppendJsonEscaped(out, f.text);
+      break;
+    case ValueKind::kErrorCode:
+    case ValueKind::kTimeNs: {
+      if (!f.text.empty()) {
+        AppendJsonEscaped(out, f.text);
+      } else {
+        char buf[32];
+        std::string_view sv;
+        if (f.kind == ValueKind::kErrorCode) {
+          const auto r = std::to_chars(buf, buf + sizeof(buf),
+                                       static_cast<int>(f.i64));
+          sv = std::string_view(buf, static_cast<std::size_t>(r.ptr - buf));
+        } else {
+          const auto r = std::to_chars(buf, buf + sizeof(buf), f.u64);
+          sv = std::string_view(buf, static_cast<std::size_t>(r.ptr - buf));
+        }
+        AppendJsonEscaped(out, sv);
+      }
       break;
     }
   }
@@ -328,19 +373,43 @@ bool FillTm(std::uint64_t timestamp_ns, TimeZone tz, std::tm* tm, std::uint64_t*
             int* offset_out) noexcept {
   const std::time_t secs = static_cast<std::time_t>(timestamp_ns / 1000000000ULL);
   *nsec_out = timestamp_ns % 1000000000ULL;
+  // 大多数日志共享同一秒：缓存已换算好的 tm 与 UTC 偏移，避免每条日志都做
+  // localtime_r / 时区偏移计算；跨秒或换时区时自动重算。
+  struct TmCache {
+    std::time_t secs = 0;
+    TimeZone tz = TimeZone::kLocal;
+    std::tm tm{};
+    int offset = 0;
+    bool valid = false;
+  };
+  thread_local TmCache cache;
+  if (cache.valid && cache.secs == secs && cache.tz == tz) {
+    *tm = cache.tm;
+    *offset_out = cache.offset;
+    return true;
+  }
+  std::tm local{};
 #if defined(_WIN32)
-  const errno_t rc = tz == TimeZone::kUtc ? ::gmtime_s(tm, &secs) : ::localtime_s(tm, &secs);
+  const errno_t rc = tz == TimeZone::kUtc ? ::gmtime_s(&local, &secs)
+                                          : ::localtime_s(&local, &secs);
   if (rc != 0) return false;
 #else
-  if ((tz == TimeZone::kUtc ? ::gmtime_r(&secs, tm) : ::localtime_r(&secs, tm)) == nullptr) {
+  if ((tz == TimeZone::kUtc ? ::gmtime_r(&secs, &local) : ::localtime_r(&secs, &local)) ==
+      nullptr) {
     return false;
   }
 #endif
-  if (tz == TimeZone::kUtc) {
-    *offset_out = 0;
-  } else {
-    *offset_out = static_cast<int>(TimegmPortable(*tm) - static_cast<int64_t>(secs));
+  int offset = 0;
+  if (tz != TimeZone::kUtc) {
+    offset = static_cast<int>(TimegmPortable(local) - static_cast<int64_t>(secs));
   }
+  cache.secs = secs;
+  cache.tz = tz;
+  cache.tm = local;
+  cache.offset = offset;
+  cache.valid = true;
+  *tm = local;
+  *offset_out = offset;
   return true;
 }
 
@@ -370,14 +439,11 @@ int DigitsForPrecision(TimestampPrecision p) noexcept { return static_cast<int>(
 void AppendFraction(Writer* out, std::uint64_t nsec, int digits) noexcept {
   if (digits <= 0) return;
   if (digits > 9) digits = 9;
-  char buf[16];
-  for (int i = 0; i < 9; ++i) buf[i] = static_cast<char>('0');
-  std::uint64_t v = nsec;
-  for (int i = 8; i >= 0; --i) {
-    buf[i] = static_cast<char>('0' + (v % 10));
-    v /= 10;
-  }
-  out->Append(std::string_view(buf, static_cast<std::size_t>(digits)));
+  static constexpr std::uint32_t kPow10[] = {1,      10,      100,      1000,     10000,
+                                             100000, 1000000, 10000000, 100000000};
+  const std::uint32_t scaled =
+      static_cast<std::uint32_t>(nsec / kPow10[9 - digits]);
+  AppendPaddedUnsigned(out, scaled, digits);
 }
 
 void AppendOffset(Writer* out, int offset_seconds, bool colon) noexcept {
@@ -550,8 +616,32 @@ void AppendTimestamp(Writer* out, std::uint64_t timestamp_ns, TimeZone tz,
     FormatTimeWithSpec(out, tm, nsec, offset, precision, spec);
     return;
   }
-  // 默认：按精度补小数与偏移。
-  FormatTimeWithSpec(out, tm, nsec, offset, precision, "%Y-%m-%d %H:%M:%S");
+  // 默认：按秒缓存 `YYYY-MM-DD HH:MM:SS` 前缀，再追加小数与偏移；高吞吐场景
+  // 同一秒内每条日志只做一次 O(1) 拷贝 + 小数转换。
+  struct DatePrefixCache {
+    std::uint64_t secs = ~std::uint64_t{0};
+    TimeZone tz = TimeZone::kLocal;
+    char buf[40];
+    std::size_t len = 0;
+  };
+  thread_local DatePrefixCache date_cache;
+  const std::uint64_t secs = timestamp_ns / 1000000000ULL;
+  if (date_cache.secs != secs || date_cache.tz != tz) {
+    Writer pw(std::span<char>(date_cache.buf, sizeof(date_cache.buf)), sizeof(date_cache.buf),
+              false);
+    FormatTimeWithSpec(&pw, tm, nsec, offset, precision, "%Y-%m-%d %H:%M:%S");
+    if (!pw.overflow()) {
+      date_cache.len = pw.size();
+      date_cache.secs = secs;
+      date_cache.tz = tz;
+    } else {
+      FormatTimeWithSpec(out, tm, nsec, offset, precision, "%Y-%m-%d %H:%M:%S");
+      date_cache.secs = ~std::uint64_t{0};
+    }
+  }
+  if (date_cache.secs == secs && date_cache.tz == tz) {
+    out->Append(std::string_view(date_cache.buf, date_cache.len));
+  }
   const int digits = DigitsForPrecision(precision);
   if (digits > 0) {
     out->Append('.');
@@ -774,264 +864,234 @@ Result<std::shared_ptr<CompiledTemplate>> Compile(std::string_view pattern) {
   return compiled;
 }
 
-std::string RenderField(const Record& record, const Segment& seg, const TextFormatterOptions& opt) {
-  const FieldSpec& spec = seg.spec;
-  auto kv_string = [&]() -> std::string {
-    std::string out;
-    bool first = true;
-    for (const FieldValue& f : record.fields) {
-      if (!first) out.push_back(' ');
-      first = false;
-      out += std::string(f.key);
-      out.push_back('=');
-      out += FieldValueString(f, opt.redact_sensitive);
-    }
-    return out;
+void AppendTransformed(Writer* out, std::string_view s, bool lower, bool upper) noexcept {
+  if (!lower && !upper) {
+    out->Append(s);
+    return;
+  }
+  auto convert = [lower, upper](char c) noexcept {
+    if (lower && c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (upper && c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    return c;
   };
+  char stack[256];
+  if (s.size() <= sizeof(stack)) {
+    for (std::size_t i = 0; i < s.size(); ++i) stack[i] = convert(s[i]);
+    out->Append(std::string_view(stack, s.size()));
+    return;
+  }
+  for (char c : s) out->Append(convert(c));
+}
 
+void AppendEscapedNewlines(Writer* out, std::string_view s) noexcept {
+  std::size_t start = 0;
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    if (s[i] != '\n' && s[i] != '\r') continue;
+    if (i > start) out->Append(s.substr(start, i - start));
+    out->Append(s[i] == '\n' ? "\\n" : "\\r");
+    start = i + 1;
+  }
+  if (start < s.size()) out->Append(s.substr(start));
+}
+
+void RenderFieldTo(Writer* out, const Record& record, const Segment& seg,
+                   const TextFormatterOptions& opt) noexcept {
+  const FieldSpec& spec = seg.spec;
   switch (seg.id) {
-    case FieldId::kTimestamp: {
-      std::vector<char> buf(128);
-      for (;;) {
-        Writer w(std::span<char>(buf.data(), buf.size()), buf.size(), false);
-        AppendTimestamp(&w, record.timestamp_ns, opt.timezone, opt.precision, spec.time_format);
-        if (w.ok()) {
-          return std::string(buf.data(), w.size());
-        }
-        if (buf.size() >= 4096) return {};
-        buf.resize(buf.size() * 2);
-      }
-    }
+    case FieldId::kTimestamp:
+      AppendTimestamp(out, record.timestamp_ns, opt.timezone, opt.precision, spec.time_format);
+      return;
     case FieldId::kLevel: {
-      if (spec.short_flag) return LevelShortName(record.level);
-      std::string s = LevelName(record.level);
-      if (spec.lower) s = ToLowerAscii(s);
-      if (spec.upper) {
-        for (char& c : s) {
-          if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-        }
+      if (spec.short_flag) {
+        AppendTransformed(out, LevelShortName(record.level), spec.lower, spec.upper);
+      } else {
+        AppendTransformed(out, LevelName(record.level), spec.lower, spec.upper);
       }
-      return s;
+      return;
     }
     case FieldId::kLevelShort:
-      return LevelShortName(record.level);
+      out->Append(LevelShortName(record.level));
+      return;
     case FieldId::kSeverityNumber:
-      return std::to_string(SeverityNumber(record.level));
+      out->AppendInt(SeverityNumber(record.level));
+      return;
     case FieldId::kLogger:
-      return std::string(record.logger_name);
-    case FieldId::kTag: {
-      std::string s = record.tag == nullptr ? std::string() : std::string(record.tag);
-      if (spec.lower) s = ToLowerAscii(s);
-      if (spec.upper) {
-        for (char& c : s) {
-          if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-        }
-      }
-      return s;
-    }
-    case FieldId::kMessage: {
-      std::string s(record.message);
+      out->Append(record.logger_name);
+      return;
+    case FieldId::kTag:
+      AppendTransformed(out, record.tag == nullptr ? std::string_view{} : std::string_view(record.tag),
+                        spec.lower, spec.upper);
+      return;
+    case FieldId::kMessage:
       if (spec.json) {
-        const std::string escaped = JsonEscapeToString(s);
-        return escaped.size() >= 2 ? escaped.substr(1, escaped.size() - 2) : std::string();
+        AppendJsonEscapedBody(out, record.message);
+      } else if (opt.escape_newlines) {
+        AppendEscapedNewlines(out, record.message);
+      } else {
+        out->Append(record.message);
       }
-      if (opt.escape_newlines) {
-        std::string e;
-        e.reserve(s.size() + 8);
-        for (char c : s) {
-          if (c == '\n') e += "\\n";
-          else if (c == '\r') e += "\\r";
-          else e.push_back(c);
-        }
-        return e;
-      }
-      return s;
-    }
+      return;
     case FieldId::kTraceId: {
-      if (!record.trace_id.valid()) return spec.has_default ? spec.default_value : "-";
-      std::string s = record.trace_id.ToHex();
-      if (spec.short_flag && s.size() > 8) s = s.substr(s.size() - 8);
-      return s;
+      if (!record.trace_id.valid()) {
+        if (spec.has_default) out->Append(spec.default_value);
+        else out->Append("-");
+        return;
+      }
+      const std::string hex = record.trace_id.ToHex();
+      std::string_view sv(hex);
+      if (spec.short_flag && sv.size() > 8) sv.remove_prefix(sv.size() - 8);
+      out->Append(sv);
+      return;
     }
     case FieldId::kSpanId: {
-      std::string s(record.span_id);
-      if (spec.short_flag && s.size() > 8) s = s.substr(s.size() - 8);
-      if (s.empty() && spec.has_default) return spec.default_value;
-      return s;
+      std::string_view sv = record.span_id;
+      if (spec.short_flag && sv.size() > 8) sv.remove_prefix(sv.size() - 8);
+      if (sv.empty() && spec.has_default) out->Append(spec.default_value);
+      else out->Append(sv);
+      return;
     }
     case FieldId::kParentSpanId: {
-      std::string s(record.parent_span_id);
-      if (spec.short_flag && s.size() > 8) s = s.substr(s.size() - 8);
-      if (s.empty() && spec.has_default) return spec.default_value;
-      return s;
+      std::string_view sv = record.parent_span_id;
+      if (spec.short_flag && sv.size() > 8) sv.remove_prefix(sv.size() - 8);
+      if (sv.empty() && spec.has_default) out->Append(spec.default_value);
+      else out->Append(sv);
+      return;
     }
-    case FieldId::kRequestId: {
-      std::string s(record.request_id);
-      if (s.empty() && spec.has_default) return spec.default_value;
-      return s;
-    }
-    case FieldId::kNodeId: {
-      std::string s(record.node_id);
-      if (s.empty() && spec.has_default) return spec.default_value;
-      return s;
-    }
+    case FieldId::kRequestId:
+      if (record.request_id.empty() && spec.has_default) out->Append(spec.default_value);
+      else out->Append(record.request_id);
+      return;
+    case FieldId::kNodeId:
+      if (record.node_id.empty() && spec.has_default) out->Append(spec.default_value);
+      else out->Append(record.node_id);
+      return;
     case FieldId::kService:
-      return std::string(record.service_name);
+      out->Append(record.service_name);
+      return;
     case FieldId::kEnv:
-      return std::string(record.env);
+      out->Append(record.env);
+      return;
     case FieldId::kHost:
-      return std::string(record.host);
+      out->Append(record.host);
+      return;
     case FieldId::kFile: {
-      if (record.source.file == nullptr) return {};
+      if (record.source.file == nullptr) return;
       std::string_view file(record.source.file);
-      return std::string(spec.full ? file : Basename(file));
+      out->Append(spec.full ? file : Basename(file));
+      return;
     }
     case FieldId::kLine:
-      return record.source.file == nullptr ? std::string() : std::to_string(record.source.line);
+      if (record.source.file != nullptr) out->AppendUInt(record.source.line);
+      return;
     case FieldId::kFunction:
-      return record.source.function == nullptr ? std::string() : std::string(record.source.function);
+      if (record.source.function != nullptr) out->Append(record.source.function);
+      return;
     case FieldId::kSource: {
-      if (record.source.file == nullptr) return {};
-      std::string s(Basename(record.source.file));
-      s.push_back(':');
-      s += std::to_string(record.source.line);
-      return s;
+      if (record.source.file == nullptr) return;
+      out->Append(Basename(record.source.file));
+      out->Append(':');
+      out->AppendUInt(record.source.line);
+      return;
     }
     case FieldId::kThread:
-      return std::to_string(record.thread_id);
-    case FieldId::kTid: {
-      if (spec.upper) {
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "%llX", static_cast<unsigned long long>(record.thread_id));
-        return buf;
-      }
-      return std::to_string(record.thread_id);
-    }
+      out->AppendUInt(record.thread_id);
+      return;
+    case FieldId::kTid:
+      if (spec.upper) out->AppendHexUInt(record.thread_id, true);
+      else out->AppendUInt(record.thread_id);
+      return;
     case FieldId::kPid:
-      return std::to_string(record.process_id);
-    case FieldId::kProcess: {
-      std::string s(record.process_name);
-      if (spec.lower) s = ToLowerAscii(s);
-      if (spec.upper) {
-        for (char& c : s) {
-          if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-        }
-      }
-      return s;
-    }
+      out->AppendUInt(record.process_id);
+      return;
+    case FieldId::kProcess:
+      AppendTransformed(out, record.process_name, spec.lower, spec.upper);
+      return;
     case FieldId::kCoroutine:
-      return std::to_string(record.coroutine_id);
+      out->AppendUInt(record.coroutine_id);
+      return;
     case FieldId::kError: {
-      if (record.error_code == 0) return {};
-      if (spec.error_name) {
-        if (record.error_code < 0) {
-          const char* name = uv_err_name(record.error_code);
-          if (name != nullptr && name[0] != '\0') return std::string(name);
+      if (record.error_code == 0) return;
+      if (spec.error_name && record.error_code < 0) {
+        const char* name = uv_err_name(record.error_code);
+        if (name != nullptr && name[0] != '\0') {
+          out->Append(name);
+          return;
         }
-        return std::to_string(record.error_code);
       }
-      return std::to_string(record.error_code);
+      out->AppendInt(record.error_code);
+      return;
     }
     case FieldId::kKv: {
       if (!spec.kv_key.empty()) {
         const FieldValue* f = FindField(record, spec.kv_key);
-        if (f == nullptr) return spec.has_default ? spec.default_value : std::string();
-        return FieldValueString(*f, opt.redact_sensitive);
+        if (f == nullptr) {
+          if (spec.has_default) out->Append(spec.default_value);
+        } else {
+          AppendFieldValueText(out, *f, opt.redact_sensitive);
+        }
+        return;
       }
       if (spec.json) {
-        std::vector<char> buf(256 + record.fields.size() * 64);
-        Writer w(std::span<char>(buf.data(), buf.size()), buf.size(), true);
-        w.Append('{');
+        out->Append('{');
         bool first = true;
         for (const FieldValue& f : record.fields) {
-          if (!first) w.Append(',');
+          if (!first) out->Append(',');
           first = false;
-          AppendJsonEscaped(&w, f.key);
-          w.Append(':');
-          AppendJsonFieldValue(&w, f, opt.redact_sensitive);
+          AppendJsonEscaped(out, f.key);
+          out->Append(':');
+          AppendJsonFieldValue(out, f, opt.redact_sensitive);
         }
-        w.Append('}');
-        return std::string(buf.data(), w.size());
+        out->Append('}');
+        return;
       }
-      return kv_string();
+      bool first = true;
+      for (const FieldValue& f : record.fields) {
+        if (!first) out->Append(' ');
+        first = false;
+        out->Append(f.key);
+        out->Append('=');
+        AppendFieldValueText(out, f, opt.redact_sensitive);
+      }
+      return;
     }
     case FieldId::kCustom: {
       const FieldValue* f = FindField(record, seg.name);
-      if (f == nullptr) return spec.has_default ? spec.default_value : std::string();
-      return FieldValueString(*f, opt.redact_sensitive);
+      if (f == nullptr) {
+        if (spec.has_default) out->Append(spec.default_value);
+      } else {
+        AppendFieldValueText(out, *f, opt.redact_sensitive);
+      }
+      return;
     }
   }
-  return {};
 }
 
-void AppendStyled(Writer* out, std::string text, const FieldSpec& spec, bool color_allowed,
-                  bool is_level, Level level) noexcept {
+void AppendStyledView(Writer* out, std::string_view text, const FieldSpec& spec,
+                      bool color_allowed, bool is_level, Level level) noexcept {
   if (spec.precision >= 0 && static_cast<std::size_t>(spec.precision) < text.size()) {
     std::size_t cut = static_cast<std::size_t>(spec.precision);
     while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
-    text.resize(cut);
+    text = text.substr(0, cut);
   }
-  if (spec.width > static_cast<int>(text.size())) {
-    const std::size_t pad = static_cast<std::size_t>(spec.width) - text.size();
-    const std::size_t left = spec.align == FieldSpec::Align::kLeft
-                                 ? 0
-                                 : (spec.align == FieldSpec::Align::kRight ? pad : pad / 2);
-    const std::size_t right = pad - left;
-    for (std::size_t i = 0; i < left; ++i) out->Append(' ');
-    const bool use_color = color_allowed && spec.color && is_level;
-    if (use_color) {
-      const char* code = "\x1b[37m";
-      switch (level) {
-        case Level::kTrace:
-          code = "\x1b[90m";
-          break;
-        case Level::kDebug:
-          code = "\x1b[36m";
-          break;
-        case Level::kInfo:
-          code = "\x1b[32m";
-          break;
-        case Level::kWarn:
-          code = "\x1b[33m";
-          break;
-        case Level::kError:
-          code = "\x1b[31m";
-          break;
-        case Level::kFatal:
-          code = "\x1b[1;31m";
-          break;
-      }
-      out->Append(code);
-      out->Append(text);
-      out->Append("\x1b[0m");
-    } else {
-      out->Append(text);
-    }
-    for (std::size_t i = 0; i < right; ++i) out->Append(' ');
-    return;
-  }
+  const std::size_t pad =
+      spec.width > static_cast<int>(text.size())
+          ? static_cast<std::size_t>(spec.width) - text.size()
+          : 0;
+  const std::size_t left = spec.align == FieldSpec::Align::kLeft
+                               ? 0
+                               : (spec.align == FieldSpec::Align::kRight ? pad : pad / 2);
+  const std::size_t right = pad - left;
+  for (std::size_t i = 0; i < left; ++i) out->Append(' ');
   const bool use_color = color_allowed && spec.color && is_level;
   if (use_color) {
     const char* code = "\x1b[37m";
     switch (level) {
-      case Level::kTrace:
-        code = "\x1b[90m";
-        break;
-      case Level::kDebug:
-        code = "\x1b[36m";
-        break;
-      case Level::kInfo:
-        code = "\x1b[32m";
-        break;
-      case Level::kWarn:
-        code = "\x1b[33m";
-        break;
-      case Level::kError:
-        code = "\x1b[31m";
-        break;
-      case Level::kFatal:
-        code = "\x1b[1;31m";
-        break;
+      case Level::kTrace: code = "\x1b[90m"; break;
+      case Level::kDebug: code = "\x1b[36m"; break;
+      case Level::kInfo: code = "\x1b[32m"; break;
+      case Level::kWarn: code = "\x1b[33m"; break;
+      case Level::kError: code = "\x1b[31m"; break;
+      case Level::kFatal: code = "\x1b[1;31m"; break;
     }
     out->Append(code);
     out->Append(text);
@@ -1039,7 +1099,22 @@ void AppendStyled(Writer* out, std::string text, const FieldSpec& spec, bool col
   } else {
     out->Append(text);
   }
+  for (std::size_t i = 0; i < right; ++i) out->Append(' ');
 }
+
+struct RenderScratch {
+  static constexpr std::size_t kInlineBytes = 512;
+  char inline_buf[kInlineBytes];
+  std::vector<char> heap;
+  char* data() noexcept { return heap.empty() ? inline_buf : heap.data(); }
+  std::size_t capacity() const noexcept {
+    return heap.empty() ? kInlineBytes : heap.size();
+  }
+  void Grow() {
+    const std::size_t next = capacity() * 2;
+    heap.resize(next);
+  }
+};
 
 void AppendJsonKey(Writer* out, std::string_view key, bool* first) noexcept {
   if (!*first) out->Append(',');
@@ -1189,15 +1264,38 @@ int TextFormatter::Format(const Record& record, std::span<char> out,
       }
     }
   }
+  RenderScratch scratch;
   for (const Segment& seg : impl_->tmpl->segments) {
     if (!w.ok()) break;
     if (!seg.is_field) {
       w.Append(seg.literal);
       continue;
     }
-    std::string text = RenderField(record, seg, opt);
-    AppendStyled(&w, std::move(text), seg.spec, opt.color, seg.id == FieldId::kLevel,
-                 record.level);
+    // 多数模板字段不带宽度/精度/颜色修饰：直接渲染进最终缓冲，省去 scratch 中转
+    // 与二次拷贝；带修饰时仍走 scratch 以保持截断、对齐和着色的完整语义。
+    const bool needs_style =
+        seg.spec.width > 0 || seg.spec.precision >= 0 ||
+        (opt.color && seg.spec.color && seg.id == FieldId::kLevel);
+    if (!needs_style) {
+      RenderFieldTo(&w, record, seg, opt);
+      continue;
+    }
+    const std::size_t max_limit = opt.max_output_bytes;
+    std::size_t field_len = 0;
+    for (;;) {
+      const std::size_t cap = scratch.capacity();
+      const std::size_t limit = cap < max_limit ? cap : max_limit;
+      Writer fw(std::span<char>(scratch.data(), cap), limit, true);
+      RenderFieldTo(&fw, record, seg, opt);
+      if (fw.overflow() || (cap < max_limit && fw.size() >= cap)) {
+        scratch.Grow();
+        continue;
+      }
+      field_len = fw.size();
+      break;
+    }
+    AppendStyledView(&w, std::string_view(scratch.data(), field_len), seg.spec, opt.color,
+                     seg.id == FieldId::kLevel, record.level);
   }
   if (w.overflow()) return UV_ENOBUFS;
   if (written != nullptr) *written = w.size();

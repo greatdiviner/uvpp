@@ -8,6 +8,7 @@
 
 #include <uv.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #if !defined(_WIN32)
@@ -233,6 +234,12 @@ void PopContext() {
 std::string_view ViewOrEmpty(const std::string& s) noexcept { return std::string_view(s); }
 
 }  // namespace
+
+namespace detail {
+std::uint64_t FastNowNanos() noexcept { return UnixNanos(); }
+std::uint64_t FastCurrentThreadId() noexcept { return CurrentThreadId(); }
+std::uint32_t FastCurrentProcessId() noexcept { return CurrentProcessId(); }
+}  // namespace detail
 
 const char* LevelName(Level level) noexcept {
   switch (level) {
@@ -483,13 +490,15 @@ void LogMessage::Append(std::string_view text) noexcept {
 }
 
 void LogMessage::AppendDouble(double value) noexcept {
+  if (value != value) {
+    Append("nan");
+    return;
+  }
   char buf[64];
-  const int n = std::snprintf(buf, sizeof(buf), "%g", value);
-  if (n > 0) {
-    const auto len = static_cast<std::size_t>(n) < sizeof(buf)
-                         ? static_cast<std::size_t>(n)
-                         : sizeof(buf) - 1;
-    Append(std::string_view(buf, len));
+  const auto res = std::to_chars(buf, buf + sizeof(buf), value,
+                                 std::chars_format::general, 6);
+  if (res.ec == std::errc{}) {
+    Append(std::string_view(buf, static_cast<std::size_t>(res.ptr - buf)));
   }
 }
 
@@ -499,8 +508,13 @@ LogMessage& LogMessage::operator<<(const void* pointer) noexcept {
     return *this;
   }
   char buf[32];
-  const int n = std::snprintf(buf, sizeof(buf), "%p", pointer);
-  if (n > 0) Append(std::string_view(buf, static_cast<std::size_t>(n)));
+  buf[0] = '0';
+  buf[1] = 'x';
+  const auto res = std::to_chars(buf + 2, buf + sizeof(buf),
+                                 reinterpret_cast<std::uintptr_t>(pointer), 16);
+  if (res.ec == std::errc{}) {
+    Append(std::string_view(buf, static_cast<std::size_t>(res.ptr - buf)));
+  }
   return *this;
 }
 
@@ -517,7 +531,7 @@ int Logger::LogSlow(Level level, std::string_view tag, std::string_view message,
   // 避免每条日志在栈上默认构造/清零整个 Record（约 272 字节）。
   // Record 只在本次 Sink::Write 调用期间有效（与 API 约定一致）。
   const bool empty_context = detail::g_context_depth == 0;
-  if (empty_context && fields.empty() && source.file == nullptr) {
+  if (empty_context && fields.empty()) {
     struct FastRecordSlot {
       Record record;
       FastRecordSlot() noexcept {
@@ -536,6 +550,16 @@ int Logger::LogSlow(Level level, std::string_view tag, std::string_view message,
       cached.process_name = ProcessName();
       cached.tag = tag.data() == nullptr ? "" : tag.data();
       cached.message = message;
+      cached.source = source_enabled_.load(std::memory_order_relaxed) ? source : SourceLocation{};
+      cached.trace_id = trace::TraceId{};
+      cached.span_id = {};
+      cached.parent_span_id = {};
+      cached.request_id = {};
+      cached.node_id = {};
+      cached.service_name = {};
+      cached.env = {};
+      cached.host = {};
+      cached.fields = {};
       const int rc = sink->Write(cached);
       if (rc == 0) {
         written_.fetch_add(1, std::memory_order_relaxed);
@@ -588,11 +612,19 @@ int Logger::LogSlow(Level level, std::string_view tag, std::string_view message,
     }
   }
 
-  std::vector<FieldValue> views;
+  // 字段视图必须活到 sink->Write 返回；常见 ≤16 个字段时栈内联，避免每条日志分配。
+  std::array<FieldValue, 16> inline_views;
+  std::vector<FieldValue> heap_views;
   if (!ctx.fields.empty() || !fields.empty()) {
-    views.reserve(ctx.fields.size() + fields.size());
+    const std::size_t total = ctx.fields.size() + fields.size();
+    FieldValue* out = inline_views.data();
+    if (total > inline_views.size()) {
+      heap_views.resize(total);
+      out = heap_views.data();
+    }
+    std::size_t index = 0;
     for (const OwnedFieldValue& f : ctx.fields) {
-      FieldValue v;
+      FieldValue& v = out[index++];
       v.key = f.key;
       v.kind = f.kind;
       v.text = f.text;
@@ -600,10 +632,9 @@ int Logger::LogSlow(Level level, std::string_view tag, std::string_view message,
       v.u64 = f.u64;
       v.f64 = f.f64;
       v.b = f.b;
-      views.push_back(v);
     }
-    for (const FieldValue& f : fields) views.push_back(f);
-    record.fields = std::span<const FieldValue>(views.data(), views.size());
+    for (const FieldValue& f : fields) out[index++] = f;
+    record.fields = std::span<const FieldValue>(out, index);
   }
 
   const int rc = sink->Write(record);

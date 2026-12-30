@@ -1,3 +1,30 @@
+## 5.105.0 — 2026-12-30
+
+### 日志性能：默认文本/JSON 模板零分配直写、RouterSink 快路径与 printf 快格式化
+
+- **默认文本模板直写与零分配**：重写 `TextFormatter` 渲染路径，字段直写输出 `Writer`，无宽度/精度/颜色修饰的
+  字段免去 scratch 中转与二次拷贝；逐字段 `std::string` 分配全部移除，整数/浮点/十六进制/JSON 转义均直写；
+  `std::tm` 按秒/时区缓存，默认时间戳 `YYYY-MM-DD HH:MM:SS` 前缀按秒缓存，仅追加小数与偏移。
+- **JSON 转义批量写入**：`AppendJsonEscapedBody` 将连续普通 ASCII 片段合并为一次 `Writer::Append`，避免逐字符
+  边界检查；JSON 模板 200k×32B 从 ~194ms 降至 ~139ms（fastclock VM，同口径）。
+- **FileSink 默认模板快路径**：非 message-only 的 FileSink 在 `Logger::LogWithFieldsAt` 中直接构造最小 `Record`
+  并调用 `TryFormatDirect` 格式化进 WAL/最终文件 mmap，跳过 `LogSlow` 的通用上下文字段与统计工作；有活动 trace
+  或目标格式容量不足时安全回落通用路径，不改变 WAL 崩溃恢复、配额轮转与不丢行语义。
+- **RouterSink 快路径**：`RouterSink` 注册为快速路由 Sink，按只读快照匹配 `(process, module)` 后直接分发到
+  目标 `FileSink`/`ConsoleSink` 的快速写入，目标不是快速 Sink 或无快照时回落通用路径；`routed/fallback/failed/unmatched`
+  统计语义保持一致。
+- **printf 与流式快路径**：`UVPP_LOGF_*` 常见 `%s/%d/%u/%x/%X/%o/%c/%%` 等转换走无 locale 的 `std::to_chars`
+  直写栈缓冲（不支持的格式自动回退 `vsnprintf`，超长保持自动扩容）；流式 `LogMessage` 的浮点和指针改用
+  `std::to_chars`，不再调用 `snprintf`。
+- **结构化字段合并栈内联**：`Logger::LogSlow` 合并上下文与显式字段时 ≤16 个字段使用栈内 `std::array` 视图，
+  超过 16 个才回退堆分配；字段视图生命周期覆盖同步 `Sink::Write` 调用，修复了栈视图提前析构导致的悬空 span。
+- **基准（200k×32B，2 vCPU VM，`LD_PRELOAD=fastclock.so`，`/dev/shm`，单线程）**：
+  - 默认文本模板 `{timestamp:%Y-%m-%d %H:%M:%S.%3f} [{level}] [{tag}] {message}`：~46ms（原 ~65ms，同机同口径）；
+  - `RouterSink` 路由到默认模板 FileSink：~46ms，`routed=200000 / fallback=0 / failed=0`；
+  - `{message}` message-only：~5–6ms；JSON：~139ms。
+- **测试**：`uvpp_tests log_template` 13/13、`log_route` 21/21、`log` 75/75 全部通过。
+- **说明**：`LogContext` 目前仍为线程本地栈，跨 `co_await` 协程切换/线程迁移的上下文安全传播留待后续批次；
+  后续候选还包括模块级 Logger / 路由感知 `Enabled`、运行时按模块调级别、`EVERY_N` 取模优化与 Fatal 自动 Flush 语义。
 ## 5.104.0 — 2026-12-30
 
 ### 新增：客户端竞速对齐 `signaling::SignalingRaceClient`（PLAN-SIGNALING §14 L5）
