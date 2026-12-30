@@ -732,3 +732,13 @@ class MessageRegistry {
 - **index / deploy / heat 的旧字段副本本批未动**：它们仍是"单键单值内的双写/双读"，退役需数据迁移确认，
   见 §6 与 `docs/ARCH-PROTOBUF.md` §4。本批只退 registry/config 两个"整值双读"的旧读路径（原计划 5.90.0，
   被 log 性能批次占用顺延至 5.92.0）。
+
+### 依赖治理（v5.94.0，2026-12-30）Protobuf 加入 submodule
+
+- **submodule**：新增 `third_party/protobuf`（`protocolbuffers/protobuf`，tag `v21.12`，commit `f0dc78d7e6e331b8c6bb2d5283e06aa26883ca7c`；最后一个不带 abseil 依赖的 3.x 系列，提供 `libprotobuf-lite` + `protoc`）。
+- **provider 开关**：`UVPP_PROTOBUF_PROVIDER=auto|vendored|system`（默认 `auto`）。`auto` 在有 submodule 且非交叉编译时走 `vendored`，否则回退 `system`（`find_package(Protobuf)`，`-DProtobuf_*` 显式前缀保持兼容）；`vendored` 用 `add_subdirectory` 树内构建（`protobuf_BUILD_TESTS/CONFORMANCE/EXAMPLES/INSTALL=OFF`、静态、`WITH_ZLIB=OFF`、`MSVC_STATIC_RUNTIME=OFF`），同树构建 `protobuf::protoc`。
+- **交叉编译**：Android/iOS 等交叉构型下 `vendored` 只编目标 `libprotobuf-lite`，`protoc` 必须用宿主机可执行文件：`-DUVPP_PROTOC_EXECUTABLE=/path/to/host/protoc`（缺失直接报错，不猜测）。
+- **安装导出**：vendored 构型把 `libprotobuf-lite` 收进 `uvpp-targets`（导出为 `uvpp::libprotobuf-lite`）并随 `uvpp` 安装到同一前缀（含 `google/protobuf` 头）；`uvpp-config.cmake` 在此构型下不再 `find_dependency(Protobuf)`。`system` 构型保持原行为。
+- **JSON 现状**：仓库没有第三方 JSON 依赖——`integrations/json_scan`、`pb`、`snappy` 为自研零依赖实现（见 `PLAN-INTEGRATIONS.md`），因此不加 JSON submodule。
+- **其余依赖全部 submodule 化**：SQLite / SQLCipher / KCP 也改为 submodule（`third_party/sqlite3`、`third_party/sqlcipher`、`third_party/kcp`），分别固定在本仓库的 `deps/sqlite3`、`deps/sqlcipher`、`deps/kcp` 分支（`shallow = true`）：上游 `sqlite/sqlite`、`sqlcipher/sqlcipher` 不提交 amalgamation 且其 autotools/Tcl 构建不适合跨平台，KCP 为 uvpp 64 位 conv 修改版。现在 `third_party/` 下所有目录都是 git submodule（libuv、zlib-ng、openssl、picoquic、picotls、ngtcp2、postgresql、protobuf、kcp、sqlite3、sqlcipher）。
+- **验证**：OFF 构型全量测试 + 系统 Protobuf 构型 + vendored Protobuf 构型（`build-protobuf-vendor`）全量构建与测试；安装导出配置生成通过。

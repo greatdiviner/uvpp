@@ -1,3 +1,15 @@
+## 5.94.0 — 2026-12-30
+
+### 构建：Protobuf 加入 submodule，provider 化
+
+- **新增 submodule** `third_party/protobuf`（`protocolbuffers/protobuf` `v21.12`，最后一个不依赖 abseil 的 3.x 版本）。
+- **`UVPP_PROTOBUF_PROVIDER=auto|vendored|system`**（默认 `auto`）：`auto` 在非交叉编译且 submodule 存在时走树内构建，否则回退系统 `find_package(Protobuf)`；`vendored` 用 `add_subdirectory` 树内构建静态 `libprotobuf-lite`（`WITH_ZLIB=OFF`、tests/examples/install 关）；`system` 保持原行为（`-DProtobuf_*` 显式前缀仍可用）。
+- **交叉编译**：`vendored` 在 Android/iOS 等交叉构型只编目标 `libprotobuf-lite`，`protoc` 用 `-DUVPP_PROTOC_EXECUTABLE=...` 指定的宿主机可执行文件；未指定直接报错。
+- **安装导出**：vendored 构型把 `libprotobuf-lite` 一并收入 `uvpp-targets`（导出为 `uvpp::libprotobuf-lite`）并安装 `google/protobuf` 头，`uvpp-config.cmake` 不再 `find_dependency(Protobuf)`；system 构型仍 `find_dependency(Protobuf)`。
+- **JSON**：无第三方 JSON 依赖（`integrations/json_scan` / `pb` / `snappy` 自研），不新增 submodule。
+- **其余全部 submodule 化**：SQLite / SQLCipher / KCP 从仓库内文件改为 submodule（`third_party/sqlite3`、`third_party/sqlcipher`、`third_party/kcp`，指向本仓库 `deps/sqlite3` / `deps/sqlcipher` / `deps/kcp` 孤儿分支，`.gitmodules` 设 `shallow = true`）；至此 `third_party/` 下全部 11 个第三方目录都是 submodule。
+- **验证**：OFF 构型、system Protobuf 构型、vendored Protobuf 构型三树全量构建与测试通过；vendored 构型安装导出配置生成通过。
+
 ## 5.93.0 — 2026-12-30
 
 ### 新增：信令对外协议层 `signaling::wire`（PLAN-SIGNALING §14 L1）

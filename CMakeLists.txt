@@ -1109,12 +1109,23 @@ if(UVPP_PROTOBUF)
   target_sources(uvpp PRIVATE ${UVPP_PROTO_SOURCES})
   target_include_directories(uvpp SYSTEM PUBLIC
     $<BUILD_INTERFACE:${UVPP_PROTO_GENERATED_DIR}>)
-  target_link_libraries(uvpp PUBLIC protobuf::libprotobuf-lite)
+  if(UVPP_PROTOBUF_PROVIDER_RESOLVED STREQUAL "vendored")
+    # The in-tree protobuf-lite target is installed in the same export set as
+    # uvpp (see the install block below), so the exported uvpp target refers to
+    # uvpp::libprotobuf-lite and needs no find_dependency(Protobuf).
+    target_link_libraries(uvpp PUBLIC protobuf::libprotobuf-lite)
+  else()
+    target_link_libraries(uvpp PUBLIC protobuf::libprotobuf-lite)
+  endif()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_PROTOBUF=1)
   if(UVPP_PROTO_SOURCES)
     target_sources(uvpp PRIVATE ${UVPP_PROTO_WIRE_SOURCES})
   endif()
-  set(UVPP_CONFIG_FIND_PROTOBUF "find_dependency(Protobuf)")
+  if(UVPP_PROTOBUF_PROVIDER_RESOLVED STREQUAL "vendored")
+    set(UVPP_CONFIG_FIND_PROTOBUF "")
+  else()
+    set(UVPP_CONFIG_FIND_PROTOBUF "find_dependency(Protobuf)")
+  endif()
   if(UVPP_WIRE_PROTOBUF)
     target_compile_definitions(uvpp PUBLIC UVPP_HAS_WIRE_PROTOBUF=1)
     message(STATUS "uvpp: registry/config values use protobuf (UVPP_WIRE_PROTOBUF=ON)")
@@ -2328,6 +2339,16 @@ if(UVPP_INSTALL)
     # <uvpp/proto/envelope.h> (#include <uvpp/v1/envelope.pb.h>) works for consumers.
     install(FILES ${UVPP_PROTO_GENERATED_HEADERS}
       DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/uvpp/v1)
+    if(UVPP_PROTOBUF_PROVIDER_RESOLVED STREQUAL "vendored")
+      # Vendored build: install protobuf-lite together with uvpp so the exported
+      # uvpp target's PUBLIC link on protobuf::libprotobuf-lite resolves.
+      install(TARGETS libprotobuf-lite EXPORT uvpp-targets
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+      install(DIRECTORY third_party/protobuf/src/google
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    endif()
   endif()
   install(FILES cmake/Findlibuv.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/uvpp)
 

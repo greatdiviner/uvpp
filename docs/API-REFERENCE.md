@@ -374,7 +374,9 @@ libuv 来源由 `UVPP_LIBUV_PROVIDER` 决定：`auto`（默认，有 `third_part
 | OpenSSL 3.6（`third_party/openssl`） | `UVPP_OPENSSL_PROVIDER` | 上游自带 `Configure` + `make`（经 ExternalProject，需 perl、make；POSIX） | `system`；`UVPP_OPENSSL_JOBS` 控制并行度 |
 | picoquic / ngtcp2（`third_party/{picoquic,ngtcp2,picotls}`） | `UVPP_PICOQUIC` / `UVPP_NGTCP2` | `add_subdirectory`；缺失时回退 `UVPP_*_ROOT` 前缀 | 外部前缀 |
 | PostgreSQL 18 libpq（`third_party/postgresql`） | `UVPP_POSTGRES_PROVIDER` | 上游 `configure --disable-shared` + `make -C src/interfaces/libpq submake-libpgport libpq.a`（经 ExternalProject，需 make、flex、bison，POSIX；按同一份 OpenSSL 配置 `--with-ssl=openssl`；只产静态 `libpq.a`） | `system`（`find_package(PostgreSQL 14)`）；`UVPP_POSTGRES_JOBS` 控制并行度；`UVPP_POSTGRES_BISON` / `UVPP_POSTGRES_FLEX` 指向非 PATH 上的 bison/flex |
-| SQLite / SQLCipher | `UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER` | 随仓库 vendored 的官方 amalgamation（不是 submodule），二者互斥 | — |
+| Protobuf 21.12（`third_party/protobuf`，`libprotobuf-lite` + `protoc`） | `UVPP_PROTOBUF_PROVIDER` | `add_subdirectory`；树内同时构建 `libprotobuf-lite` 与 `protoc`，交叉编译时需 `UVPP_PROTOC_EXECUTABLE` 指向宿主机 protoc 并只编目标库 | `system`（`find_package(Protobuf)`，`Protobuf_*` 显式前缀仍可用） |
+| SQLite / SQLCipher（`third_party/sqlite3`、`third_party/sqlcipher`） | `UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER` | submodule（本仓库 `deps/sqlite3` / `deps/sqlcipher` 分支，官方 amalgamation 快照，`shallow = true`），二者互斥 | — |
+| KCP（`third_party/kcp`） | `UVPP_KCP` | submodule（本仓库 `deps/kcp` 分支，uvpp 64 位 conv 补丁版，`shallow = true`） | — |
 
 树内 OpenSSL 一律静态构建（`no-shared`）并安装到构建树的 `third_party/openssl-install`；树内 libpq 也只出静态 `libpq.a`（连同 `libpgcommon_shlib.a`、`libpgport.a` 一起链进 `PostgreSQL::PostgreSQL`），产物留在构建树的 `third_party/postgresql-build`。libpq 是对 Git 检出无条件要求 bison/flex 的，因此 `auto` 在找不到这两个工具时会回退系统 libpq，`vendored` 则直接报错提示装工具或改用 `system`。Windows 上 `auto` 跳过树内 OpenSSL/PostgreSQL，直接用系统库。
 
@@ -2347,8 +2349,12 @@ auto report = co_await ClusterDrainer::Drain(*server, d);             // DrainRe
 一套 schema 树 `proto/uvpp/v1/*.proto`、单一包 `uvpp.v1`，所有 PCDN 后端服务与信令控制面共用；由 `protoc` 生成 protobuf-lite（`optimize_for = LITE_RUNTIME`）C++ 代码并随库编译。公共头 `include/uvpp/proto/envelope.h` 直接 `#include <uvpp/v1/envelope.pb.h>`，安装时生成头落在 `include/uvpp/v1/`；伞头是 `<uvpp/proto.h>`，`<uvpp/uvpp.h>` 在 `UVPP_HAS_PROTOBUF=1` 时也纳入。默认 `UVPP_PROTOBUF=OFF`：不找 protobuf/protoc、不编任何源，库照常全量构建与测试。设计见 [`docs/PLAN-PROTOBUF.md`](PLAN-PROTOBUF.md)。
 
 ```bash
-# 打开统一协议层：需要 libprotobuf-lite + 同版本 protoc（3.12+ 验证；交叉编译时用宿主机 protoc）
-cmake -S . -B build -DUVPP_PROTOBUF=ON \
+# 打开统一协议层：默认从 third_party/protobuf submodule 树内构建 libprotobuf-lite + protoc（21.12）
+cmake -S . -B build -DUVPP_PROTOBUF=ON
+# 交叉编译（Android/iOS 等）：树内只编目标库，protoc 用宿主机可执行文件
+cmake -S . -B build -DUVPP_PROTOBUF=ON -DUVPP_PROTOC_EXECUTABLE=/usr/bin/protoc
+# 强制用系统 Protobuf（find_package(Protobuf)，-DProtobuf_* 前缀仍可用）
+cmake -S . -B build -DUVPP_PROTOBUF=ON -DUVPP_PROTOBUF_PROVIDER=system \
   -DProtobuf_INCLUDE_DIR=/usr/include \
   -DProtobuf_LITE_LIBRARY=/usr/lib/x86_64-linux-gnu/libprotobuf-lite.a \
   -DProtobuf_PROTOC_EXECUTABLE=/usr/bin/protoc

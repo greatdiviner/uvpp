@@ -1,6 +1,6 @@
 # ARCH-PROTOBUF：uvpp 统一控制面协议层（落地总览）
 
-> 状态：**P1–P6a + P6c 验收收尾 + P6d 旧读退役 + 信令对外协议层 L1 已落地**（v5.78.0 → v5.93.0；P6b 随 S8）。本文是"现在到底是什么样"的汇总，不写"打算怎么做"；
+> 状态：**P1–P6a + P6c 验收收尾 + P6d 旧读退役 + 信令对外协议层 L1 + 依赖 submodule 化已落地**（v5.78.0 → v5.94.0；P6b 随 S8）。本文是"现在到底是什么样"的汇总，不写"打算怎么做"；
 > 计划、逐批落地记录与"与计划的偏差"见 [`PLAN-PROTOBUF.md`](PLAN-PROTOBUF.md)，逐接口签名见
 > [`API-REFERENCE.md`](API-REFERENCE.md) 的「统一协议层」系列小节。
 >
@@ -74,7 +74,7 @@ schema 清单与生成规则在 `cmake/modules/proto.cmake`。
 
 | 开关 | 默认 | 打开后发生什么 | 关闭时 |
 | --- | --- | --- | --- |
-| `UVPP_PROTOBUF` | OFF | 找 protobuf-lite + protoc；生成 `*.pb.*`；编 `uvpp::proto`（`envelope.cc`/`registry.cc`）；`UVPP_HAS_PROTOBUF=1`；链 `protobuf::libprotobuf-lite`（PUBLIC）；`<uvpp/proto.h>` 非空 | 不找依赖、不编任何源；`UVPP_HAS_PROTOBUF=0` |
+| `UVPP_PROTOBUF` | OFF | 按 `UVPP_PROTOBUF_PROVIDER`（`auto\|vendored\|system`）取 protobuf-lite + protoc：默认 `auto` 在非交叉编译时用 `third_party/protobuf` submodule 树内构建（21.12），交叉编译用 `UVPP_PROTOC_EXECUTABLE` 宿主机 protoc；生成 `*.pb.*`；编 `uvpp::proto`（`envelope.cc`/`registry.cc`）；`UVPP_HAS_PROTOBUF=1`；链 `protobuf::libprotobuf-lite`（PUBLIC）；`<uvpp/proto.h>` 非空；vendored 构型安装时 `libprotobuf-lite` 随 `uvpp-targets` 导出并一并安装 protobuf 头 | 不找依赖、不编任何源；`UVPP_HAS_PROTOBUF=0` |
 | `UVPP_WIRE_PROTOBUF` | 跟随 | 启用各模块的 wire bridge（`UVPP_PROTO_WIRE_SOURCES`：registry/config/index/deploy/heat/signaling/rpc）；`UVPP_HAS_WIRE_PROTOBUF=1`；写侧新编码、读侧双读 | 各 bridge 编译成空 TU；值编码与线格式回到旧实现 |
 | `UVPP_RPC` | OFF | rpc 模块参与构建；`UVPP_WIRE_PROTOBUF=1` 时 `rpc_envelope.cc` 一并编入 | rpc 模块不存在 |
 

@@ -6147,3 +6147,15 @@ golden 字节双向校验兜住：同一段 hex 既由手写实现编解码，�
 分帧从消息编解码拆出来：`FrameDecoder` 用 4 字节大端长度前缀流式切帧，前缀长度 0 即 `UV_EPROTO`、
 超上限只凭前缀即 `UV_EMSGSIZE`（不等数据凑齐），出错后粘性停止直到 `Reset()`；WSS/QUIC 每次 append
 就是一整帧，不做额外前缀（信令 QUIC 是裸 QUIC 报文，不加 P2P 共享 socket 的两字节 magic）。
+
+### v5.94.0：Protobuf 依赖 submodule 化
+
+控制面 `UVPP_PROTOBUF=ON` 原先依赖宿主机的 `find_package(Protobuf)`；本批把 Protobuf 21.12（最后一个不带
+abseil 的 3.x）加为 `third_party/protobuf` submodule，并沿用仓库既有的 `auto | vendored | system` provider 口径
+（`UVPP_PROTOBUF_PROVIDER`）。默认 `auto`：非交叉编译且有 submodule 时在树内 `add_subdirectory` 静态构建
+`libprotobuf-lite` 与 `protoc`；交叉编译（Android/iOS）时树内只编目标库、`protoc` 必须由
+`UVPP_PROTOC_EXECUTABLE` 提供宿主机可执行文件；`system` 保留原 `find_package(Protobuf)` 路径与 `-DProtobuf_*` 覆盖。
+vendored 构型的安装导出必须把 `libprotobuf-lite` 纳入同一个 export set（否则 CMake 生成期报
+"target uvpp requires libprotobuf-lite not in any export set"），因此该构型下 `uvpp-targets` 额外导出
+`uvpp::libprotobuf-lite` 并随安装前缀携带 `google/protobuf` 头，`uvpp-config.cmake` 不再查找系统 Protobuf。
+JSON 仍为零第三方依赖（`json_scan`/`pb`/`snappy` 自研）。SQLite / SQLCipher / KCP 同样改为 submodule（`deps/sqlite3`、`deps/sqlcipher`、`deps/kcp` 分支，`shallow = true`）：上游 SQLite/SQLCipher 不提交 amalgamation，KCP 是 64 位 conv 修改版，因此快照托管在本仓库的专用分支，主仓 `third_party/` 下全部 11 个目录统一为 submodule。

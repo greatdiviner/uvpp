@@ -137,7 +137,7 @@ P2P 这一侧在 `P2pQuicBackend` 后面接了两个可互换的后端——pico
 
 ## 第三方依赖
 
-所有可选依赖都以 git submodule 固定在 `third_party/` 下，并由 CMake 在树内一起构建，因此 `git clone --recursive` 就是全部准备：libuv（始终）、zlib-ng（压缩）、picotls + picoquic + ngtcp2（QUIC 数据面）、OpenSSL 3（TLS/DTLS、AEAD 过滤器、QUIC 加密与 SQLCipher）以及 PostgreSQL（可选的 libpq 客户端）。带 provider 开关的依赖共用同一套 `auto | vendored | system` 规则：`auto` 在树内构建 submodule，只有当 submodule（或它构建所需的工具）缺失时才回退到宿主机库。
+所有可选依赖都以 git submodule 固定在 `third_party/` 下，并由 CMake 在树内一起构建，因此 `git clone --recursive` 就是全部准备：libuv（始终）、zlib-ng（压缩）、picotls + picoquic + ngtcp2（QUIC 数据面）、OpenSSL 3（TLS/DTLS、AEAD 过滤器、QUIC 加密与 SQLCipher）、PostgreSQL（可选的 libpq 客户端）、Protobuf 21.12（可选的 `UVPP_PROTOBUF` 控制面协议层：libprotobuf-lite + protoc）以及 SQLite / SQLCipher / KCP（分别固定在本仓库的 `deps/sqlite3`、`deps/sqlcipher`、`deps/kcp` 分支上，`shallow = true`，内容为官方 amalgamation 快照 / uvpp KCP 补丁版本）。JSON 不需要第三方库：`integrations/json_scan`、`pb`、`snappy` 均为自研零依赖实现。带 provider 开关的依赖共用同一套 `auto | vendored | system` 规则：`auto` 在树内构建 submodule，只有当 submodule（或它构建所需的工具）缺失时才回退到宿主机库。
 
 | 依赖 | 用于 | 开关 | 树内构建需要 | 强制用系统库 |
 | --- | --- | --- | --- | --- |
@@ -146,15 +146,16 @@ P2P 这一侧在 `P2pQuicBackend` 后面接了两个可互换的后端——pico
 | OpenSSL 3.6 | TLS/DTLS、QUIC 加密、SQLCipher | `UVPP_OPENSSL_PROVIDER=auto\|vendored\|system` | perl + make（上游自己的 Configure） | `system` |
 | picoquic / ngtcp2（+ picotls） | P2P QUIC 数据面 | `UVPP_PICOQUIC` / `UVPP_NGTCP2`，预编译前缀用 `UVPP_*_ROOT` | CMake | 外部前缀 |
 | PostgreSQL 18（libpq） | `UVPP_POSTGRES` 存储客户端 | `UVPP_POSTGRES_PROVIDER=auto\|vendored\|system` | make + flex + bison（上游对 Git 检出的要求） | `system` |
-| SQLite / SQLCipher | 元数据存储、PCDN 块缓存 | `UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER` | 随仓库 vendored 的官方 amalgamation（`third_party/sqlite3`、`third_party/sqlcipher`），不是 submodule | — |
-| KCP（ikcp） | `UVPP_KCP` | 随仓库源码 + 文档化补丁（`third_party/kcp`） | — | — |
+| SQLite / SQLCipher | 元数据存储、PCDN 块缓存 | `UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER` | submodule `third_party/sqlite3` / `third_party/sqlcipher`（`deps/sqlite3` / `deps/sqlcipher` 分支：官方 amalgamation 快照） | — |
+| Protobuf 21.12（`libprotobuf-lite` + `protoc`） | `UVPP_PROTOBUF` 控制面协议层 | `UVPP_PROTOBUF_PROVIDER=auto\|vendored\|system`；交叉编译用 `UVPP_PROTOC_EXECUTABLE` 指定宿主机 protoc | CMake | `system` |
+| KCP（ikcp） | `UVPP_KCP` | submodule `third_party/kcp`（`deps/kcp` 分支：uvpp 64 位 conv 补丁版） | — | — |
 
 树内 OpenSSL 与 PostgreSQL 只走 POSIX：Windows 上 `auto` 用系统库（用你惯用的前缀变量指向它们，或显式传 `-DUVPP_OPENSSL_PROVIDER=system` / `-DUVPP_POSTGRES_PROVIDER=system`）。
 
 ## 快速开始
 
 ```bash
-git clone --recursive <repo> && cd uvpp   # libuv、zlib-ng、OpenSSL、QUIC 与 PostgreSQL 都是 submodule
+git clone --recursive <repo> && cd uvpp   # 所有第三方依赖都是 submodule
 cmake --preset linux-x64
 cmake --build --preset linux-x64
 ctest --test-dir build/linux-x64
