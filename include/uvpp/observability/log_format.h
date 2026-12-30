@@ -103,6 +103,10 @@ struct JsonFormatterOptions {
   bool include_empty = false;
   bool redact_sensitive = true;
   bool otel_fields = false;  ///< 使用 OTel 风格字段名（severity_text/body/attributes）
+  /// 精简模式：省略同进程/同日志器恒定的 `pid`/`tid`/`process`/`logger` 四个字段
+  /// （它们由文件维度与部署信息即可确定），用于压缩单行体积、降低落盘与采集带宽。
+  /// `tag`/`service`/`env`/`host`/`request_id`/`node_id` 仍然保留。
+  bool lean = false;
   std::size_t max_output_bytes = 8192;
 };
 

@@ -125,7 +125,7 @@ int main() {
 
 `uvpp::log` 是内置在同一库中的结构化、崩溃安全日志模块，不引入额外运行时依赖：
 
-- **结构化记录与上下文**：`Record` 携带级别、时间戳、线程/进程身份、源码位置、trace/span/request/node 字段与结构化 KV；`Field(...)`、`ContextScope` 与 `ScopedField` 让结构化日志一行写完，每条记录可渲染为文本或 NDJSON/OTel JSON。
+- **结构化记录与上下文**：`Record` 携带级别、时间戳、线程/进程身份、源码位置、trace/span/request/node 字段与结构化 KV；`Field(...)`、`ContextScope` 与 `ScopedField` 让结构化日志一行写完，每条记录可渲染为文本或 NDJSON/OTel JSON；JSON 格式器还提供 `lean` 精简开关，省略进程恒定的 `pid`/`tid`/`process`/`logger`，单条记录体积约减少四分之一，200k×32B 基准中 JSON 写入时间快 27%。
 - **两种 Sink，一套契约**：`ConsoleSink` 输出到平台原生日志（Android logcat / iOS os_log）或带 TTY 颜色的标准流；`FileSink` 是唯一的文件 Sink，负责平铺的 `<module>.<process>.<yyyymmdd>.<seq>.log`、崩溃安全的 mmap WAL 恢复、按 module×process 配额轮转与异步 zip/gzip 归档且不丢行；`MemorySink` 与自定义 `Sink` 可直接替换。
 - **易用调用方式**：`UVPP_LOG_*` 支持结构化字段，`UVPP_LOGF_*` 做编译期 printf 格式检查且参数懒求值，`UVPP_LOG_STREAM_*` 提供 `<<` 写法，`UVPP_LOG_ONCE_*` 与 `UVPP_LOG_EVERY_N_*` 给高频循环降噪，`UVPP_LOG_COMPILE_LEVEL` 在编译期裁掉低级别；`Logger::Enabled()` / `Flush()` 与 `log::Flush()` 负责门控和退出前刷盘。
 - **多进程路由**：使用跨重启稳定的进程名（`main`、`worker` 等）而不是 PID；`RouterSink` / `SetupProcessLogger` 按进程 × 模块前缀把日志分流到同一个平铺目录，支持 `{process}`/`{date}` 路径模板，文件名跨重启保持稳定。

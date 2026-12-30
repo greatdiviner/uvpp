@@ -1687,6 +1687,10 @@ uvpp::log::Flush();
   对齐/宽度/大小写/截断/默认值 `-` 等格式参数。
 - **格式器**：`TextFormatter`（模板预编译、TTY 自动颜色、可选换行转义）与 `JsonFormatter`
   （单行 NDJSON、UTF-8 校验、敏感键脱敏 `***`、`otel_fields` 对齐 OpenTelemetry 字段）。
+  `JsonFormatterOptions::lean`（默认 `false`，`FileSink::Options::json_lean` / `ConsoleSink::Options::json_lean` 直通）
+  开启后省略同进程/同日志器恒定的 `pid`/`tid`/`process`/`logger` 与 `attributes` 内重复的 `process`/`logger`，
+  其余字段与转义、脱敏、UTF-8 语义完全不变；200k×32B 基准中 JSON 完整写入由约 74.6 ms 降到约 54.4 ms（-27%）。
+  单进程服务用它可以省掉每条记录里四段恒定文本，跨进程聚合场景或需要进程身份时应保持默认关闭。
 - **目的地（仅两种）**：
   - `ConsoleSink`：平台控制台输出。`ConsoleTarget::kAuto`（默认）在 Android 用 logcat、iOS 用 os_log，Windows/Linux/macOS 及 `stream_override` 用标准输出/错误流；TTY 自动颜色，每行自动补换行并刷新。
   - `FileSink`：唯一的落盘目的地，**只采用平铺配额布局**，所有日志文件直接写入一个目录（无子目录）：

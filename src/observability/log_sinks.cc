@@ -304,8 +304,9 @@ int LastErrnoToUv() noexcept {
 }
 
 int BuildFormatter(FormatterPtr* out, const std::string& pattern, bool json, bool otel_json,
-                   TimeZone tz, TimestampPrecision precision, bool color, bool redact,
-                   bool escape_newlines, bool include_empty, std::size_t max_bytes) {
+                   bool json_lean, TimeZone tz, TimestampPrecision precision, bool color,
+                   bool redact, bool escape_newlines, bool include_empty,
+                   std::size_t max_bytes) {
   if (json || otel_json) {
     JsonFormatterOptions o;
     o.timezone = tz;
@@ -313,6 +314,7 @@ int BuildFormatter(FormatterPtr* out, const std::string& pattern, bool json, boo
     o.include_empty = include_empty;
     o.redact_sensitive = redact;
     o.otel_fields = otel_json;
+    o.lean = json_lean;
     o.max_output_bytes = max_bytes == 0 ? 8192 : std::max<std::size_t>(max_bytes, 256);
     auto created = JsonFormatter::Create(o);
     if (!created) return created.error();
@@ -453,7 +455,7 @@ Result<std::shared_ptr<ConsoleSink>> ConsoleSink::Create(Options options) {
   }
   FormatterPtr formatter;
   const int rc = BuildFormatter(&formatter, options.pattern, options.json, options.otel_json,
-                                options.timezone, options.precision, color,
+                                options.json_lean, options.timezone, options.precision, color,
                                 options.redact_sensitive, options.escape_newlines,
                                 options.include_empty, options.max_record_bytes);
   if (rc != 0) return uvpp::Error(rc);
@@ -2015,7 +2017,7 @@ Result<std::shared_ptr<FileSink>> FileSink::Create(Options options) {
 
   FormatterPtr formatter;
   const int fmt_rc = BuildFormatter(&formatter, options.pattern, options.json, options.otel_json,
-                                    options.timezone, options.precision, false,
+                                    options.json_lean, options.timezone, options.precision, false,
                                     options.redact_sensitive, options.escape_newlines,
                                     options.include_empty, options.max_record_bytes);
   if (fmt_rc != 0) return uvpp::Error(fmt_rc);
@@ -3111,8 +3113,9 @@ Result<std::shared_ptr<FlatFileSink>> FlatFileSink::Create(Options options) {
 
   FormatterPtr formatter;
   const FileSink::Options& fo = options.file;
-  const int rc = BuildFormatter(&formatter, fo.pattern, fo.json, fo.otel_json, fo.timezone,
-                                fo.precision, false, fo.redact_sensitive, fo.escape_newlines,
+  const int rc = BuildFormatter(&formatter, fo.pattern, fo.json, fo.otel_json, fo.json_lean,
+                                fo.timezone, fo.precision, false, fo.redact_sensitive,
+                                fo.escape_newlines,
                                 fo.include_empty, fo.max_record_bytes);
   if (rc != 0) return uvpp::Error(rc);
   FormattedCore core(formatter, fo.level, fo.tag_prefixes, fo.max_record_bytes);

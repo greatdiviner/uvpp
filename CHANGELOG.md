@@ -1,3 +1,24 @@
+## 6.2.0 — 2026-12-31
+
+### 日志性能：JSON 精简模式 `lean`（省略进程恒定字段）
+
+- **新增 `JsonFormatterOptions::lean`（默认 `false`）**：开启后 JSON 不再输出同进程/同日志器恒定的
+  `pid`、`tid`、`process`、`logger` 四个字段，其余字段（`timestamp`、`level`、`severity_number`、`tag`、`message`、
+  `file`、`line`、`function`、trace/span/request/node、`service`、`env`、`host`、`coroutine`、`error`、`attributes`）
+  逐字节不变；`attributes` 内部重复输出的 `process`/`logger` 同步省略，`tag` 保留（它是唯一跨记录变化的标识）。
+  语义边界：`lean` 只减字段，不改格式、不改转义、不改 UTF-8 校验与脱敏，单行 NDJSON 仍以 `\n` 结束。
+- **两个 Sink 直通开关**：`FileSink::Options::json_lean` 与 `ConsoleSink::Options::json_lean`，`BuildFormatter`
+  统一透传，`SetupProcessLogger` 路由出的文件 Sink 同样生效；`otel_fields` 同时开启时仍作用于 `attributes`。
+- **基准（200k×32B、2 vCPU VM、`/dev/shm`、`LD_PRELOAD=fastclock.so`、单线程，同轮 A/B 5 次）**：
+  - JSON 完整写入：~71.5–76.6 ms（中位 74.6 ms）；
+  - JSON `lean` 完整写入：~53.3–55.7 ms（中位 54.4 ms），**同轮降低约 20.2 ms（-27%）**；
+  - 同轮默认模板 16.4–17.6 ms（与 6.1.0 记录值一致，说明差距来自 JSON 记录体积而非机器抖动）。
+  - 归因：`pid/tid/process/logger` 使每条记录从约 175 字节膨胀到约 230 字节，跨越的 cache line 从 3 条增到 4–5 条；
+    mmap 未热页每次写入要付 RFO，这是 JSON 与默认文本（71 字节/2 条 line）差距的主体。本轮同步验证并**否决**了
+    “JSON 头部常量块合并”“整行栈缓冲一次 memcpy”“路由匹配内容级校验”三项（均为噪声或负收益，已回退）。
+- **测试**：`uvpp_tests log_template` 16/16（新增 `json_lean_sink_option`，覆盖 FileSink 透传与体积对比）、
+  `log` 80/80、`log_route` 23/23、`coro` 44/44、`version` 全部通过。
+
 ## 6.1.0 — 2026-12-31
 
 ### 日志性能：统一无锁落盘入口、路由匹配缓存、JSON 常量块与 SWAR 转义预筛

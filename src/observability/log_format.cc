@@ -1468,13 +1468,16 @@ void AppendJsonStringField(Writer* out, std::string_view key, std::string_view v
   }
 }
 
-void AppendAttributes(Writer* out, const Record& record, bool redact) noexcept {
+void AppendAttributes(Writer* out, const Record& record, bool redact,
+                      bool skip_process_logger = false) noexcept {
   out->Append('{');
   bool first = true;
   AppendJsonStringFieldLiteral(out, "\"tag\":", record.tag == nullptr ? "" : record.tag,
                                &first, false, false);
-  AppendJsonStringFieldLiteral(out, "\"process\":", record.process_name, &first, false, false);
-  AppendJsonStringFieldLiteral(out, "\"logger\":", record.logger_name, &first, false, false);
+  if (!skip_process_logger) {
+    AppendJsonStringFieldLiteral(out, "\"process\":", record.process_name, &first, false, false);
+    AppendJsonStringFieldLiteral(out, "\"logger\":", record.logger_name, &first, false, false);
+  }
   AppendJsonStringFieldLiteral(out, "\"service\":", record.service_name, &first, false, false);
   AppendJsonStringFieldLiteral(out, "\"env\":", record.env, &first, false, false);
   AppendJsonStringFieldLiteral(out, "\"host\":", record.host, &first, false, false);
@@ -1728,7 +1731,7 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
       AppendJsonEscaped(&w, caller);
     }
     AppendJsonKeyLiteral(&w, "\"attributes\":", &first);
-    AppendAttributes(&w, record, redact);
+    AppendAttributes(&w, record, redact, opt.lean);
   } else {
     // 前缀合并：`{"timestamp":"` + 时间戳 + `"` 三段代替原来的逐键追加。
     w.Append("{\"timestamp\":\"");
@@ -1738,12 +1741,13 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
     w.Append(JsonLevelBlock(record.level));
     const std::string_view tag_value =
         record.tag == nullptr ? std::string_view{} : std::string_view(record.tag);
+    const std::string_view log_name = opt.lean ? std::string_view{} : record.logger_name;
     std::string_view tag_logger;
-    if (JsonTagLoggerBlock(tag_value, record.logger_name, opt.include_empty, &tag_logger) == 0) {
+    if (JsonTagLoggerBlock(tag_value, log_name, opt.include_empty, &tag_logger) == 0) {
       w.Append(tag_logger);
     } else {
       AppendJsonStringFieldLiteral(&w, "\"tag\":", tag_value, &first, opt.include_empty, false);
-      AppendJsonStringFieldLiteral(&w, "\"logger\":", record.logger_name, &first,
+      AppendJsonStringFieldLiteral(&w, "\"logger\":", log_name, &first,
                                    opt.include_empty, false);
     }
     w.Append(",\"message\":\"");
@@ -1786,8 +1790,9 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
     AppendJsonStringFieldLiteral(&w, "\"host\":", record.host, &first, opt.include_empty,
                                  false);
     const std::string_view tail =
-        JsonTailBlock(&w, record.process_id, record.thread_id, record.process_name,
-                      opt.include_empty);
+        opt.lean ? std::string_view{}
+                 : JsonTailBlock(&w, record.process_id, record.thread_id, record.process_name,
+                                 opt.include_empty);
     if (!tail.empty()) {
       if (first) {
         w.Append(tail.substr(1));
@@ -1804,9 +1809,12 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
       AppendJsonKeyLiteral(&w, "\"error\":", &first);
       w.AppendInt(record.error_code);
     }
-    if (record.fields.empty() && record.tag == nullptr && record.process_name.empty() &&
-        record.logger_name.empty() && record.service_name.empty() && record.env.empty() &&
-        record.host.empty() && record.request_id.empty() && record.node_id.empty()) {
+    const bool attributes_empty =
+        record.fields.empty() && record.tag == nullptr &&
+        (opt.lean || (record.process_name.empty() && record.logger_name.empty())) &&
+        record.service_name.empty() && record.env.empty() && record.host.empty() &&
+        record.request_id.empty() && record.node_id.empty();
+    if (attributes_empty) {
       if (first) {
         w.Append("\"attributes\":{}");
       } else {
@@ -1815,7 +1823,7 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
       first = false;
     } else {
       AppendJsonKeyLiteral(&w, "\"attributes\":", &first);
-      AppendAttributes(&w, record, redact);
+      AppendAttributes(&w, record, redact, opt.lean);
     }
   }
   w.Append('}');

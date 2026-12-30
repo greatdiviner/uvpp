@@ -296,6 +296,29 @@ UVPP_TEST(log_template, json_formatter_escaping_fields_and_otel_mode) {
   CHECK_TRUE(oj.find("\"caller\":\"kcp.cc:42\"") != std::string::npos);
   CHECK_TRUE(oj.find("\"attributes\":{") != std::string::npos);
 
+  // 精简模式：省略同进程/同日志器恒定的 pid/tid/process/logger，保留 tag 与其它字段。
+  JsonFormatterOptions lopt;
+  lopt.timezone = TimeZone::kUtc;
+  lopt.lean = true;
+  auto lean = *JsonFormatter::Create(lopt);
+  CHECK_EQ(lean->Format(r, std::span<char>(buf.data(), buf.size()), &written), 0);
+  const std::string lj(buf.data(), written);
+  CHECK_TRUE(lj.find("\"pid\"") == std::string::npos);
+  CHECK_TRUE(lj.find("\"tid\"") == std::string::npos);
+  CHECK_TRUE(lj.find("\"process\"") == std::string::npos);
+  CHECK_TRUE(lj.find("\"logger\"") == std::string::npos);
+  CHECK_TRUE(lj.find("\"tag\":\"net.kcp\"") != std::string::npos);
+  CHECK_TRUE(lj.find("\"level\":\"WARN\"") != std::string::npos);
+  CHECK_TRUE(lj.find("\"attempt\":3") != std::string::npos);
+  CHECK_TRUE(lj.find("\"authorization\":\"***\"") != std::string::npos);
+  CHECK_TRUE(lj.size() < json.size());
+  CHECK_TRUE(lj.find('\n') == std::string::npos);
+
+  // 非精简模式仍带 pid/process/tid/logger。
+  CHECK_TRUE(json.find("\"pid\":777") != std::string::npos);
+  CHECK_TRUE(json.find("\"tid\":42") != std::string::npos);
+  CHECK_TRUE(json.find("\"logger\":\"uvpp\"") != std::string::npos);
+
   // 小缓冲返回 ENOBUFS 而不是输出截断 JSON。
   std::vector<char> tiny(16);
   CHECK_EQ(jf->Format(r, std::span<char>(tiny.data(), tiny.size()), &written), UV_ENOBUFS);
@@ -467,6 +490,58 @@ UVPP_TEST(log_template, console_sink_pattern_json_and_filters) {
   std::fclose(tmp);
   CHECK_EQ(content, std::string("WARN  [net.kcp] [0123456789abcdef0123456789abcdef/0123456789abcdef] [kcp.cc:42] conv migrated\n"
                                 "DEBUG [net.tcp] [0123456789abcdef0123456789abcdef/0123456789abcdef] [kcp.cc:42] no newline\n"));
+}
+
+UVPP_TEST(log_template, json_lean_sink_option) {
+  namespace fs = std::filesystem;
+  const std::string base = "/tmp/uvpp_log_lean_" + std::to_string(static_cast<long>(getpid()));
+  std::error_code ec;
+  fs::remove_all(base, ec);
+  auto dump = [&](const std::string& sub, bool lean) {
+    FileSink::Options opts;
+    opts.directory = base + "/" + sub;
+    opts.module = "lean";
+    opts.process = "worker";
+    opts.json = true;
+    opts.json_lean = lean;
+    opts.quota_bytes = 1024 * 1024;
+    opts.compress_old = false;
+    opts.file_bytes = 1024 * 1024;
+    opts.flush_each = true;
+    opts.ring_bytes = 4096;
+    opts.flush_interval = std::chrono::milliseconds(0);
+    auto created = FileSink::Create(opts);
+    CHECK_TRUE(created);
+    if (!created) return std::string();
+    auto sink = *created;
+    Record r;
+    r.level = Level::kInfo;
+    r.tag = "net.kcp";
+    r.logger_name = "uvpp";
+    r.message = "lean-check";
+    CHECK_EQ(sink->Write(r), 0);
+    sink->Flush();
+    sink->Close();
+    std::string out;
+    for (const auto& entry : fs::directory_iterator(opts.directory)) {
+      const std::string name = entry.path().filename().string();
+      if (name.empty() || name[0] == '.') continue;
+      out += ReadFile(entry.path());
+    }
+    return out;
+  };
+  const std::string full = dump("full", false);
+  const std::string lean = dump("lean", true);
+  CHECK_TRUE(full.find("\"pid\"") != std::string::npos);
+  CHECK_TRUE(full.find("\"logger\"") != std::string::npos);
+  CHECK_TRUE(full.find("\"tag\":\"net.kcp\"") != std::string::npos);
+  CHECK_TRUE(lean.find("\"lean-check\"") != std::string::npos);
+  CHECK_TRUE(lean.find("\"pid\"") == std::string::npos);
+  CHECK_TRUE(lean.find("\"logger\"") == std::string::npos);
+  CHECK_TRUE(lean.find("\"tid\"") == std::string::npos);
+  CHECK_TRUE(lean.find("\"tag\":\"net.kcp\"") != std::string::npos);
+  CHECK_TRUE(lean.size() < full.size());
+  fs::remove_all(base, ec);
 }
 
 UVPP_TEST(log_template, file_sink_rotation_and_contents) {
