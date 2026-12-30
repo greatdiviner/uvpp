@@ -612,8 +612,13 @@ int Logger::LogSlow(Level level, std::string_view tag, std::string_view message,
   // 无上下文字段的常见路径：复用 thread_local 的 Record 存储并只覆盖每条会变化的字段，
   // 避免每条日志在栈上默认构造/清零整个 Record（约 272 字节）。
   // Record 只在本次 Sink::Write 调用期间有效（与 API 约定一致）。
-  const bool empty_context = detail::g_context_depth == 0;
-  if (empty_context && fields.empty()) {
+  // 有 `LogContext`/`ContextScope` 但没有活动 trace、也没有上下文字段时同样可以复用
+  // TLS Record：只覆盖每条会变化的字段即可（trace 无效时不存在 span/parent 继承，
+  // 语义与逐条构造完全一致），避免每条日志在栈上清零整个 Record。
+  const bool reusable_record =
+      fields.empty() && !ctx.trace_id.valid() && !trace::Current().valid() &&
+      ctx.fields.empty();
+  if (reusable_record) {
     struct FastRecordSlot {
       Record record;
       FastRecordSlot() noexcept {
@@ -623,9 +628,7 @@ int Logger::LogSlow(Level level, std::string_view tag, std::string_view message,
     };
     UVPP_LOG_TLS thread_local FastRecordSlot slot;
     Record& cached = slot.record;
-    const trace::TraceId current_trace = trace::Current();
-    // 有活动 trace 时需要从 SpanContext 补 span/parent；回退通用实现以保证语义。
-    if (!current_trace.valid()) {
+    {
       cached.level = level;
       cached.timestamp_ns = UnixNanos();
       cached.process_id = CurrentProcessId();
@@ -636,11 +639,13 @@ int Logger::LogSlow(Level level, std::string_view tag, std::string_view message,
       cached.trace_id = trace::TraceId{};
       cached.span_id = {};
       cached.parent_span_id = {};
-      cached.request_id = {};
-      cached.node_id = {};
-      cached.service_name = {};
-      cached.env = {};
-      cached.host = {};
+      cached.request_id = ViewOrEmpty(ctx.request_id);
+      cached.node_id = ViewOrEmpty(ctx.node_id);
+      cached.service_name = ViewOrEmpty(ctx.service_name);
+      cached.env = ViewOrEmpty(ctx.env);
+      cached.host = ViewOrEmpty(ctx.host);
+      cached.logger_name =
+          ctx.logger_name.empty() ? std::string_view("uvpp") : ViewOrEmpty(ctx.logger_name);
       cached.fields = {};
       const int rc = sink->Write(cached);
       if (rc == 0) {

@@ -1,3 +1,30 @@
+## 6.4.0 — 2026-12-31
+
+### 日志性能：带 `LogContext` 的记录复用 TLS Record、文本走无锁快路径、JSON 通用路径复用头部前缀
+
+前几轮把 JSON 的记录体积压到最小集后，剩余成本的大头转到了「有上下文（`SetCurrentContext`/`ContextScope`）
+时退化成通用路径」：每条在栈上清零 272 字节 `Record`、再经 `FileSink::Write` 的加锁入口。本批处理这条路径。
+
+- **带上下文也复用 TLS Record**：`Logger::LogSlow` 原来只在“无上下文且无字段”时用 thread_local `Record`；
+  现在只要有 `LogContext` 但没有活动 trace、也没有上下文字段，就同样复用，仅覆盖每条的 `request_id`/`node_id`/
+  `service`/`env`/`host`/`logger_name`（此时不存在 span/parent 继承，语义与逐条构造完全一致）。
+- **默认文本模板在有上下文时接入无锁快路径**：`detail::FastFileFormatAt` 新增可选 `const FastContextRefs*`
+  参数，命中“无 trace、无上下文字段”时把六个上下文字符串直接填进快路径构造的 `Record`，省掉加锁入口。
+- **JSON 在有上下文时仍走 `FileSink::Write`**：同一份改动里实测 JSON 走快路径反而更慢（多一次热缓存校验与
+  容量预检），因此只在 `format_default_fast != nullptr`（默认文本模板）时接管；这是按实测选择而非统一改造。
+- **通用 JSON 路径复用整行前缀**：`drop_severity_number + lean + 非空 tag` 时，通用分支也用 6.3.0 的
+  `JsonMinimalHead` 缓存前缀（`{"timestamp":"...","level":"X","tag":"...","message":"`），后面再接调用点/
+  trace/attributes 等字段，省掉 6 次小 `Append` 与逐条时间戳格式化。
+- **基准（200k×32B、2 vCPU、`/dev/shm`、`fastclock.so`，同一二进制交替 A/B，5–6 组中位）**：
+  - 真实上下文 + 默认文本模板：26.2 ms → **18.3 ms（-30%）**；
+  - 真实上下文 + JSON `minimal`：46.8 ms → **28.6 ms（-39%）**；
+  - 真实上下文 + 完整 JSON：149.1 ms → 约 101 ms；`lean + dedup`：94.0 ms → 约 68.6 ms；
+  - 同轮裸记录对照：默认文本 16.8–22.2 ms、`minimal` 28.3–34.6 ms（宿主 `run_delay` 波动，一律用同轮 A/B 判断）。
+- **本轮验证并否决**：把 `publish()` 里的 `written.load()+store` 换成 `fetch_add`（`default` 中位 16.8→19.4 ms，
+  单生产者下 lock 前缀的全屏障破坏了 store buffer 流水，反而更慢）。
+- **测试**：`uvpp_tests log` 81/81、`log_template` 17/17、`log_route` 23/23、`coro` 44/44（协程上下文隔离与
+  trace/span 自动注入全部通过）、`version` 12/12。
+
 ## 6.3.0 — 2026-12-31
 
 ### 日志性能：JSON 字段裁剪档位（`minimal`）、`attributes` 去重与整行前缀快路径

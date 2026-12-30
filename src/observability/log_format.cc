@@ -1836,27 +1836,46 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
         }
       }
     }
-    // 前缀合并：`{"timestamp":"` + 时间戳 + `"` 三段代替原来的逐键追加。
-    w.Append("{\"timestamp\":\"");
-    AppendTimestamp(&w, record.timestamp_ns, opt.timezone, opt.precision, "rfc3339");
-    w.Append('"');
-    first = false;
-    w.Append(opt.drop_severity_number ? JsonLevelOnlyBlock(record.level)
-                                      : JsonLevelBlock(record.level));
     const std::string_view tag_value =
         record.tag == nullptr ? std::string_view{} : std::string_view(record.tag);
-    const std::string_view log_name = opt.lean ? std::string_view{} : record.logger_name;
-    std::string_view tag_logger;
-    if (JsonTagLoggerBlock(tag_value, log_name, opt.include_empty, &tag_logger) == 0) {
-      w.Append(tag_logger);
-    } else {
-      AppendJsonStringFieldLiteral(&w, "\"tag\":", tag_value, &first, opt.include_empty, false);
-      AppendJsonStringFieldLiteral(&w, "\"logger\":", log_name, &first,
-                                   opt.include_empty, false);
+    // 通用路径也复用“秒级前缀 + level + tag + `,"message":"`”这段缓存：
+    // 条件与逐字段版的输出逐字节一致（lean 才省略 logger，include_empty 才允许空 tag）。
+    bool head_done = false;
+    if (opt.drop_severity_number && opt.lean && !opt.include_empty && !tag_value.empty() &&
+        tag_value.size() <= 64) {
+      const std::string_view head = JsonMinimalHead(record.level, tag_value, false,
+                                                    record.timestamp_ns, opt.timezone,
+                                                    opt.precision);
+      if (!head.empty()) {
+        w.Append(head);
+        AppendJsonEscapedBody(&w, record.message);
+        w.Append('"');
+        first = false;
+        head_done = true;
+      }
     }
-    w.Append(",\"message\":\"");
-    AppendJsonEscapedBody(&w, record.message);
-    w.Append('"');
+    if (!head_done) {
+      // 前缀合并：`{"timestamp":"` + 时间戳 + `"` 三段代替原来的逐键追加。
+      w.Append("{\"timestamp\":\"");
+      AppendTimestamp(&w, record.timestamp_ns, opt.timezone, opt.precision, "rfc3339");
+      w.Append('"');
+      first = false;
+      w.Append(opt.drop_severity_number ? JsonLevelOnlyBlock(record.level)
+                                        : JsonLevelBlock(record.level));
+      const std::string_view log_name = opt.lean ? std::string_view{} : record.logger_name;
+      std::string_view tag_logger;
+      if (JsonTagLoggerBlock(tag_value, log_name, opt.include_empty, &tag_logger) == 0) {
+        w.Append(tag_logger);
+      } else {
+        AppendJsonStringFieldLiteral(&w, "\"tag\":", tag_value, &first, opt.include_empty,
+                                     false);
+        AppendJsonStringFieldLiteral(&w, "\"logger\":", log_name, &first,
+                                     opt.include_empty, false);
+      }
+      w.Append(",\"message\":\"");
+      AppendJsonEscapedBody(&w, record.message);
+      w.Append('"');
+    }
     if (!opt.drop_caller && record.source.file != nullptr) {
       AppendJsonKeyLiteral(&w, "\"file\":", &first);
       AppendJsonEscaped(&w, Basename(record.source.file));

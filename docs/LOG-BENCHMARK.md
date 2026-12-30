@@ -8,6 +8,23 @@
 （同步落盘、异步单/多生产者、空 Sink、平铺布局、平铺配额 + gzip 归档、Mmap 环形日志），
 目标是每个场景都与该场景下最强的业内人士实现对齐并超过。
 
+## 6.4.0 带上下文记录的路径收敛
+
+> 采集时间 2026-12-31，同机同口径（200k×32B、`/dev/shm`、`fastclock.so`），两个二进制交替 A/B，5–6 组取中位。
+> “真实上下文”= `UVPP_LOG_INFO` 宏 + `SetCurrentContext(service/env/host/request_id/node_id)`。
+
+| 场景 | 6.3.0 中位 ms | 6.4.0 中位 ms | 变化 |
+|---|---:|---:|---:|
+| 真实上下文 + 默认文本模板 | 26.2 | **18.3** | -30% |
+| 真实上下文 + JSON `minimal` | 46.8 | **28.6** | -39% |
+| 真实上下文 + JSON 完整 | 149.1 | ~101 | -32% |
+| 真实上下文 + JSON `lean`+`dedup` | 94.0 | ~68.6 | -27% |
+
+> 归因：`LogContext` 存在时旧实现每条都在栈上清零 272 字节 `Record` 并经加锁入口写入；改为复用 TLS
+> `Record` 后文本直接吃满收益，JSON 则因为记录体积大、字段分支多，走 `FileSink::Write` 通用路径反而比
+> 无锁快路径更快（少一次热缓存校验与容量预检），因此两类格式按实测分别选路。
+> 否决项：`publish()` 的 `load+store` 换 `fetch_add`（`default` 16.8→19.4 ms，lock 前缀全屏障破坏 store 流水）。
+
 ## 6.3.0 JSON 字段裁剪（`lean` / `attributes_dedup` / `minimal`）
 
 > 采集时间 2026-12-31，同一台 2 核 VM，200,000 条 32B 消息，`LD_PRELOAD=fastclock.so`，`FileSink` 256 KiB/文件、

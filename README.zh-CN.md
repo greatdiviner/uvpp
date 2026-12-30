@@ -129,6 +129,7 @@ int main() {
 - **两种 Sink，一套契约**：`ConsoleSink` 输出到平台原生日志（Android logcat / iOS os_log）或带 TTY 颜色的标准流；`FileSink` 是唯一的文件 Sink，负责平铺的 `<module>.<process>.<yyyymmdd>.<seq>.log`、崩溃安全的 mmap WAL 恢复、按 module×process 配额轮转与异步 zip/gzip 归档且不丢行；`MemorySink` 与自定义 `Sink` 可直接替换。
 - **易用调用方式**：`UVPP_LOG_*` 支持结构化字段，`UVPP_LOGF_*` 做编译期 printf 格式检查且参数懒求值，`UVPP_LOG_STREAM_*` 提供 `<<` 写法，`UVPP_LOG_ONCE_*` 与 `UVPP_LOG_EVERY_N_*` 给高频循环降噪，`UVPP_LOG_COMPILE_LEVEL` 在编译期裁掉低级别；`Logger::Enabled()` / `Flush()` 与 `log::Flush()` 负责门控和退出前刷盘。
 - **多进程路由**：使用跨重启稳定的进程名（`main`、`worker` 等）而不是 PID；`RouterSink` / `SetupProcessLogger` 按进程 × 模块前缀把日志分流到同一个平铺目录，支持 `{process}`/`{date}` 路径模板，文件名跨重启保持稳定。
+- **带上下文同样是快路径**：只要没有活动 trace，带 `LogContext`/`ContextScope`（service、env、host、request/node id）的记录也复用 thread_local `Record`，默认文本模板还走无锁文件入口；JSON 记录则按实测留在通用 `FileSink::Write`，因为大记录在通用路径更快。
 - **安全与速度兼得的快路径**：无锁线程本地 WAL 游标、message-only 直接格式化、缓存进程身份与后台刷盘/压缩；在 2 vCPU 虚机的 200k×32B 基准中，单线程 message-only 文件写入约 3.5–4.7 ms，gzip 轮转约 5–7 ms——与主流 C++ 日志库的同台对比数字见 [`docs/LOG-BENCHMARK.md`](docs/LOG-BENCHMARK.md)。
 
 ```cpp

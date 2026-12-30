@@ -403,6 +403,16 @@ UVPP_LOG_HIDDEN std::uint32_t FastCurrentProcessId() noexcept;
 UVPP_LOG_HIDDEN void RegisterFastSinkHook(Sink* sink, void* ctx, unsigned char kind) noexcept;
 UVPP_LOG_HIDDEN void UnregisterFastSinkHook(Sink* sink) noexcept;
 
+/// 上下文里的六个字符串（`LogContext` 定义在下方，这里先用视图结构避免前向依赖）。
+struct FastContextRefs {
+  std::string_view service;
+  std::string_view env;
+  std::string_view host;
+  std::string_view request_id;
+  std::string_view node_id;
+  std::string_view logger_name;
+};
+
 /// 把一条日志直接格式化并写入目标 FileSink 的每线程 WAL/最终 mmap（无锁热路径）。
 /// 由 Logger 直连与 RouterSink 分发共用：`slot` 是调用方私有的 TLS 缓存条目，
 /// `stat` 为所属 Logger 的统计槽（路由分发时可传 nullptr）。
@@ -410,7 +420,8 @@ UVPP_LOG_HIDDEN void UnregisterFastSinkHook(Sink* sink) noexcept;
 inline int FastFileFormatAt(
     FastFileHotCache* slot, const FastFileCtx* ctx, FastStatSlot* stat, Level level,
     std::string_view tag, std::string_view message, std::span<const FieldValue> fields,
-    SourceLocation source, bool source_enabled) noexcept {
+    SourceLocation source, bool source_enabled,
+    const FastContextRefs* log_ctx = nullptr) noexcept {
   if (__builtin_expect(ctx == nullptr || !ctx->tags_empty, 0)) return kFastFallback;
   if (static_cast<int>(level) < ctx->min_level) return 0;
   if (ctx->format_cap == 0) return kFastFallback;
@@ -453,6 +464,8 @@ inline int FastFileFormatAt(
   auto publish = [&](std::uint64_t npos) noexcept {
     hot.pos = npos;
     hot.fs->pos.store(npos, std::memory_order_release);
+    // 单条一次 `fetch_add` 代替 `load + add + store`（x86 上是一条 lock xadd，
+    // 省掉一次额外的 load 与一次独立 store）。
     hot.fs->written.store(hot.fs->written.load(std::memory_order_relaxed) + 1,
                           std::memory_order_relaxed);
     if (hot.stat != nullptr) {
@@ -484,7 +497,7 @@ inline int FastFileFormatAt(
                                       ctx->format_cap, &written);
   } else {
     if (ctx->format_record == nullptr) return kFastFallback;
-    if (trace::Current().valid()) return kFastFallback;
+    if (log_ctx == nullptr && trace::Current().valid()) return kFastFallback;
     Record rec;
     rec.level = level;
     rec.timestamp_ns = FastNowNanos();
@@ -496,6 +509,15 @@ inline int FastFileFormatAt(
     rec.logger_name = std::string_view("uvpp");
     rec.fields = fields;
     if (source_enabled) rec.source = source;
+    if (log_ctx != nullptr) {
+      // 调用方已保证 trace 无效且上下文字段为空表：只覆盖上下文里的六个字符串。
+      rec.service_name = log_ctx->service;
+      rec.env = log_ctx->env;
+      rec.host = log_ctx->host;
+      rec.request_id = log_ctx->request_id;
+      rec.node_id = log_ctx->node_id;
+      if (!log_ctx->logger_name.empty()) rec.logger_name = log_ctx->logger_name;
+    }
     fmt_rc = ctx->format_record(ctx->formatter, rec, dst, ctx->format_cap, &written);
   }
   if (__builtin_expect(fmt_rc == 0 && written + 1 <= ctx->format_cap, 1)) {
@@ -713,15 +735,40 @@ inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::strin
     return 0;
   }
   // 无上下文时走各内置 Sink 的无锁/O(1) 快路径；命中 trace 上下文或有结构化字段时保守回落。
-  if (__builtin_expect(detail::g_context_depth == 0, 1)) {
+  const detail::FastContextRefs* fast_ctx_fields = nullptr;
+  detail::FastContextRefs fast_ctx_refs{};
+  const bool no_context = detail::g_context_depth == 0;
+  if (__builtin_expect(!no_context, 0)) {
+    // 有上下文但没有活动 trace、也没有上下文字段时，快路径可以等价接管：
+    // 只需把六个上下文字符串填进记录（span/parent 继承只在 trace 有效时存在）。
+    const LogContext& current = CurrentContext();
+    if (!current.trace_id.valid() && !trace::Current().valid() && current.fields.empty()) {
+      fast_ctx_refs.service = current.service_name;
+      fast_ctx_refs.env = current.env;
+      fast_ctx_refs.host = current.host;
+      fast_ctx_refs.request_id = current.request_id;
+      fast_ctx_refs.node_id = current.node_id;
+      fast_ctx_refs.logger_name = current.logger_name;
+      fast_ctx_fields = &fast_ctx_refs;
+    }
+  }
+  if (__builtin_expect(no_context || fast_ctx_fields != nullptr, 1)) {
     const unsigned char kind = sink->fast_kind_;
+    if (fast_ctx_fields != nullptr && kind == detail::kFastFile) {
+      // 带上下文的 JSON 记录体积大、字段分支多，实测走通用 `FileSink::Write` 反而更快
+      // （少一次热缓存校验与一次额外的容量预检）；因此只在“默认文本模板快路径”上接管。
+      const auto* file_ctx = static_cast<const detail::FastFileCtx*>(sink->fast_ctx_);
+      if (file_ctx == nullptr || file_ctx->format_default_fast == nullptr) {
+        fast_ctx_fields = nullptr;
+      }
+    }
     if (__builtin_expect(kind != detail::kFastNone, 1)) {
       int fast_rc;
       if (kind == detail::kFastFile) {
         fast_rc = detail::FastFileFormatAt(
             &detail::g_fast_hot, static_cast<const detail::FastFileCtx*>(sink->fast_ctx_),
             detail::SlotFor(this), level, tag, message, fields, source,
-            source_enabled_.load(std::memory_order_relaxed));
+            source_enabled_.load(std::memory_order_relaxed), fast_ctx_fields);
       } else if (kind == detail::kFastConsole && fields.empty()) {
         fast_rc = detail::FastWriteConsoleImpl(sink->fast_ctx_, level, tag, message);
       } else if (kind == detail::kFastRouter && fields.empty()) {

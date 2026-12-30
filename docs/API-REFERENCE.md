@@ -1674,6 +1674,10 @@ uvpp::log::Flush();
   `RouterSink` 按只读快照匹配后直接分发到快速 `FileSink`/`ConsoleSink`，并按
   `(impl, 快照, 进程名, tag 长度, tag 哈希)` 缓存上次命中的规则下标，命中后仍做一次模块/进程校验兜底；
   分发到文件路由时直接复用同一套无锁写入函数（`detail::FastFileFormatAt`），不再经过 `SpinMutex` 与 WAL 头发布。
+  带 `LogContext`/`ContextScope` 的记录在没有活动 trace、也没有上下文字段时同样复用 thread_local `Record`
+  （只覆盖 `request_id`/`node_id`/`service`/`env`/`host`/`logger_name`），默认文本模板还会经
+  `FastFileFormatAt` 的 `FastContextRefs` 走无锁入口；JSON 记录在这一情形下仍走 `FileSink::Write`
+  （实测更快，见 `docs/LOG-BENCHMARK.md`）。
   `TextFormatter` 对无宽度/精度/颜色修饰的字段直写输出缓冲，`std::tm` 与默认时间戳前缀按秒缓存；`JsonFormatter`
   把 `level`+`severity_number` 合成静态常量块，`pid`/`process`/`tid`、`tag`/`logger` 与空 `attributes` 按线程缓存的
   恒定文本一次写入，时间戳直写主缓冲，并对连续普通 ASCII 片段先做 8 字节字级预筛（只会在命中窗口退化为逐字节，
