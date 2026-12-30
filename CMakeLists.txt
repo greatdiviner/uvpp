@@ -295,9 +295,6 @@ option(UVPP_TRANSPORT_MANAGER
 option(UVPP_METRICS
   "Build the lightweight in-memory metrics framework (uvpp::metrics, no OTel dependency)"
   ON)
-option(UVPP_LOG_MMAP
-  "Build the self-contained mmap ring-buffer log::MmapSink plugin (no external log library)"
-  OFF)
 set(UVPP_LIBUV_PROVIDER "auto" CACHE STRING
     "Where libuv comes from: auto | fetch | vendored | system")
 set_property(CACHE UVPP_LIBUV_PROVIDER PROPERTY STRINGS auto fetch vendored system)
@@ -1814,12 +1811,6 @@ if(NOT UVPP_METRICS)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_METRICS=0)
 endif()
 
-if(UVPP_LOG_MMAP)
-  # Keep the switch local to the plugin translation unit so toggling it does not
-  # rewrite compile lines (or trigger rebuilds) across the rest of the library.
-  set_source_files_properties(src/observability/log_mmap.cc PROPERTIES COMPILE_DEFINITIONS UVPP_HAS_LOG_MMAP=1)
-endif()
-
 # C++23: std::coroutine is what uvpp::Task is built on, and std::expected /
 # std::move_only_function are used in the coroutine layer. Consumers inherit
 # this through the PUBLIC feature so their translation units agree with ours.
@@ -1975,7 +1966,6 @@ if(UVPP_BUILD_TESTS)
     tests/integration/test_chaos.cc
     tests/unit/observability/test_log.cc
     tests/unit/observability/test_log_template.cc
-    tests/unit/observability/test_log_mmap.cc
     tests/unit/observability/test_log_route.cc
     tests/unit/observability/test_metrics.cc
     tests/unit/core/test_loop_pool.cc
@@ -2148,9 +2138,6 @@ if(UVPP_BUILD_TESTS)
   if(UVPP_TLS AND UVPP_DTLS)
     target_sources(uvpp_tests PRIVATE tests/unit/transport/test_dtls.cc)
   endif()
-  if(UVPP_LOG_MMAP)
-    set_source_files_properties(tests/unit/observability/test_log_mmap.cc tests/unit/observability/test_log_route.cc PROPERTIES COMPILE_DEFINITIONS UVPP_HAS_LOG_MMAP=1)
-  endif()
   if(UVPP_PROTOBUF)
     target_sources(uvpp_tests PRIVATE tests/unit/proto/test_proto_envelope.cc
                                      tests/unit/proto/test_proto_golden.cc
@@ -2203,9 +2190,7 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   if(UVPP_METRICS)
     list(APPEND _uvpp_examples metrics_report)
   endif()
-  if(UVPP_LOG_MMAP)
-    list(APPEND _uvpp_examples mmap_logging)
-  endif()
+  list(APPEND _uvpp_examples mmap_logging)
   if(UVPP_FEC)
     list(APPEND _uvpp_examples fec_lossy_link)
   endif()

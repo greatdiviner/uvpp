@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <condition_variable>
 #include <cstdio>
 #include <unistd.h>
@@ -435,18 +436,25 @@ UVPP_TEST(log_template, console_sink_pattern_json_and_filters) {
 }
 
 UVPP_TEST(log_template, file_sink_rotation_and_contents) {
-  const std::string base = "/tmp/uvpp_log_rotate_" + std::to_string(static_cast<long>(getpid()));
-  std::remove(base.c_str());
-  std::remove((base + ".1").c_str());
-  std::remove((base + ".2").c_str());
-  std::remove((base + ".3").c_str());
+  namespace fs = std::filesystem;
+  const fs::path dir = "/tmp/uvpp_log_rotate_" + std::to_string(static_cast<long>(getpid()));
+  std::error_code ec;
+  fs::remove_all(dir, ec);
   FileSink::Options opts;
-  opts.path = base;
+  opts.directory = dir.string();
+  opts.module = "rotate";
+  opts.process = "worker";
+  opts.file_bytes = 40;
+  opts.quota_bytes = 1024 * 1024;
+  opts.compress_old = false;
   opts.pattern = "{level} {message}";
-  opts.rotate_bytes = 40;
-  opts.max_files = 2;
   opts.flush_each = true;
-  auto sink = *FileSink::Create(opts);
+  opts.ring_bytes = 4096;
+  opts.flush_interval = std::chrono::milliseconds(0);
+  auto created = FileSink::Create(opts);
+  CHECK_TRUE(created);
+  if (!created) return;
+  auto sink = *created;
   for (int i = 0; i < 6; ++i) {
     const std::string message = "line-" + std::to_string(i) + "-xxxxxxxxxxxxxxxx";
     Record r;
@@ -455,110 +463,27 @@ UVPP_TEST(log_template, file_sink_rotation_and_contents) {
     r.message = message;
     CHECK_EQ(sink->Write(r), 0);
   }
+  sink->Flush();
+  const FileSink::Stats stats = sink->stats();
+  CHECK_TRUE(stats.rotations >= 2);
+  CHECK_EQ(stats.dropped, std::uint64_t{0});
   sink->Close();
-  const std::string cur = ReadFile(base);
-  const std::string one = ReadFile(base + ".1");
-  const std::string two = ReadFile(base + ".2");
-  CHECK_TRUE(cur.find("line-5-") != std::string::npos);
-  CHECK_TRUE(!one.empty());
-  CHECK_TRUE(!two.empty());
-  CHECK_TRUE(ReadFile(base + ".3").empty());
-  CHECK_TRUE(cur.find('\n') != std::string::npos);
-  std::remove(base.c_str());
-  std::remove((base + ".1").c_str());
-  std::remove((base + ".2").c_str());
+  const std::string prefix = "rotate.worker.";
+  std::size_t files = 0;
+  bool saw_last = false;
+  for (const auto& entry : fs::directory_iterator(dir)) {
+    const std::string name = entry.path().filename().string();
+    if (!name.empty() && name[0] == '.') continue;
+    ++files;
+    CHECK_TRUE(name.rfind(prefix, 0) == 0);
+    CHECK_TRUE(name.size() > 4 && name.substr(name.size() - 4) == ".log");
+    if (ReadFile(entry.path()).find("line-5-") != std::string::npos) saw_last = true;
+  }
+  CHECK_TRUE(files >= 3);
+  CHECK_TRUE(saw_last);
+  fs::remove_all(dir, ec);
   FileSink::Options bad;
   CHECK_EQ(FileSink::Create(bad).error(), UV_EINVAL);
-}
-
-UVPP_TEST(log_template, async_sink_flush_and_overflow_policies) {
-  auto memory = std::make_shared<MemorySink>();
-  auto async = *AsyncSink::Create(memory);
-  for (int i = 0; i < 100; ++i) {
-    const std::string message = "m" + std::to_string(i);
-    Record r;
-    r.level = Level::kInfo;
-    r.tag = "async";
-    r.message = message;
-    CHECK_EQ(async->Write(r), 0);
-  }
-  async->Flush();
-  const auto stats = async->stats();
-  CHECK_EQ(stats.written, std::uint64_t{100});
-  CHECK_EQ(stats.failed, std::uint64_t{0});
-  CHECK_EQ(stats.queue_depth, std::size_t{0});
-  CHECK_EQ(memory->size(), std::size_t{100});
-  async->Close();
-  async->Close();  // 幂等
-  Record late;
-  late.tag = "async";
-  late.message = "late";
-  CHECK_EQ(async->Write(late), UV_ECANCELED);
-
-  // kBlock：队列满时阻塞到后台释放，不丢日志。
-  auto gate = std::make_shared<GateSink>();
-  AsyncSink::Options bopts;
-  bopts.capacity = 2;
-  bopts.overflow = AsyncSink::Overflow::kBlock;
-  bopts.block_timeout_ms = 500;
-  auto blocked = *AsyncSink::Create(gate, bopts);
-  std::thread producer([&] {
-    for (int i = 0; i < 4; ++i) {
-      const std::string message = "g" + std::to_string(i);
-      Record r;
-      r.tag = "gate";
-      r.message = message;
-      blocked->Write(r);
-    }
-  });
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  gate->Release();
-  producer.join();
-  blocked->Flush();
-  CHECK_EQ(blocked->stats().dropped, std::uint64_t{0});
-  CHECK_EQ(gate->lines.size(), std::size_t{4});
-  blocked->Close();
-
-  // kDropNewest：队列满时丢弃新记录并计数。
-  auto gate2 = std::make_shared<GateSink>();
-  AsyncSink::Options dopts;
-  dopts.capacity = 1;
-  dopts.overflow = AsyncSink::Overflow::kDropNewest;
-  auto dropping = *AsyncSink::Create(gate2, dopts);
-  for (int i = 0; i < 5; ++i) {
-    const std::string message = "d" + std::to_string(i);
-    Record r;
-    r.tag = "drop";
-    r.message = message;
-    dropping->Write(r);
-  }
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
-  const auto dstat = dropping->stats();
-  CHECK_TRUE(dstat.dropped >= 1);
-  gate2->Release();
-  dropping->Close();
-}
-
-UVPP_TEST(log_template, multi_and_callback_sink) {
-  auto memory = std::make_shared<MemorySink>();
-  auto callback_sink = std::make_shared<CallbackSink>(StoredRecordCallback([](const StoredRecord& r) {
-    callback_count.fetch_add(1);
-    callback_last = r.message;
-  }));
-  MultiSink multi({memory, callback_sink});
-  Record r = SampleRecord();
-  CHECK_EQ(multi.Write(r), 0);
-  CHECK_EQ(memory->size(), std::size_t{1});
-  CHECK_EQ(callback_count.load(), 1);
-  CHECK_EQ(callback_last, std::string("conv migrated"));
-
-  // 子 Sink 失败不影响其他子项，且返回首个错误。
-  auto failing = std::make_shared<FailingSink>();
-  auto memory2 = std::make_shared<MemorySink>();
-  MultiSink multi2({failing, memory2});
-  CHECK_EQ(multi2.Write(r), UV_EIO);
-  CHECK_EQ(memory2->size(), std::size_t{1});
-  CHECK_EQ(multi2.size(), std::size_t{2});
 }
 
 UVPP_TEST(log_template, logger_configure_custom_destination_and_factory) {
@@ -627,40 +552,7 @@ UVPP_TEST(log_template, presets_setup_and_add_sinks) {
   // Setup 的 console + 追加的 console 各输出一行。
   CHECK_TRUE(content.find("INFO via setup") != std::string::npos);
   CHECK_EQ(AddFile("", {}).error(), UV_EINVAL);
-  CHECK_EQ(AddCallback(RecordCallback{}).error(), UV_EINVAL);
-  CHECK_TRUE(static_cast<bool>(AddCallback([](const Record&) {})));
   ResetDefault();
   CHECK_TRUE(Default().sink() == nullptr);
 }
 
-UVPP_TEST(log_template, platform_sinks_and_unavailable_paths) {
-  auto android = *AndroidLogSink::Create("uvpp");
-  SampleRecord();
-  {
-    Record r = SampleRecord();
-#if defined(__ANDROID__)
-    CHECK_EQ(android->Write(r), 0);
-#else
-    CHECK_EQ(android->Write(r), UV_ENOTSUP);
-#endif
-  }
-  auto apple = *AppleLogSink::Create("uvpp");
-  {
-    Record r = SampleRecord();
-#if defined(__APPLE__)
-    (void)apple->Write(r);
-#else
-    CHECK_EQ(apple->Write(r), UV_ENOTSUP);
-#endif
-  }
-  auto debug = *DebugOutputSink::Create();
-  {
-    Record r = SampleRecord();
-#if defined(_WIN32)
-    CHECK_EQ(debug->Write(r), 0);
-#else
-    CHECK_EQ(debug->Write(r), UV_ENOTSUP);
-#endif
-  }
-  CHECK_EQ(AndroidLogSink::Create("").error(), UV_EINVAL);
-}

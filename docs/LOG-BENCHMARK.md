@@ -1,5 +1,9 @@
 # 日志模块性能基准（uvpp vs spdlog / quill / fmtlog）
 
+> 说明：下表数据采集于 v5.90.0（当时含 `AsyncSink` / 独立 `MmapSink`）。v5.92.0 起日志输出只保留
+> `ConsoleSink` 与统一 `FileSink`（固定平铺配额布局 + 默认 mmap 环形 WAL），`AsyncSink`/`MmapSink`
+> 已并入 `FileSink`；下表保留作为 v5.90.0 历史基线，统一 FileSink 的新一轮基准复测另行更新。
+
 对比对象：`uvpp::log`（v5.90.0）、spdlog、quill、fmtlog。覆盖日志写入的**单条热路径成本**
 （同步落盘、异步单/多生产者、空 Sink、平铺布局、平铺配额 + gzip 归档、Mmap 环形日志），
 目标是每个场景都与该场景下最强的业内人士实现对齐并超过。

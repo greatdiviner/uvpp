@@ -5,8 +5,8 @@
 #include <uvpp/observability/log_sinks.h>
 
 #include <uvpp/observability/log_format.h>
-#include <uvpp/observability/log_mmap.h>
 #include <uvpp/observability/log_route.h>
+#include "log_archive.h"
 
 #include <uv.h>
 
@@ -32,11 +32,15 @@
 #include <android/log.h>
 #endif
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <os/log.h>
 #endif
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 #if defined(__unix__) || defined(__APPLE__)
@@ -151,48 +155,6 @@ int BuildFormatter(FormatterPtr* out, const std::string& pattern, bool json, boo
   return 0;
 }
 
-// 把 StoredRecord 还原为只读 Record 视图（views 必须比返回的 Record 活得久）。
-Record ViewStored(const StoredRecord& stored, std::vector<FieldValue>* views) {
-  Record rec;
-  rec.level = stored.level;
-  rec.timestamp_ns = stored.timestamp_ns;
-  rec.thread_id = stored.thread_id;
-  rec.tag = stored.tag.c_str();
-  rec.message = stored.message;
-  rec.process_id = stored.process_id;
-  rec.process_name = stored.process_name;
-  rec.coroutine_id = stored.coroutine_id;
-  if (!stored.file.empty()) {
-    rec.source.file = stored.file.c_str();
-    rec.source.line = stored.line;
-    rec.source.function = stored.function.empty() ? nullptr : stored.function.c_str();
-  }
-  rec.logger_name = stored.logger_name;
-  rec.service_name = stored.service_name;
-  rec.env = stored.env;
-  rec.host = stored.host;
-  rec.trace_id = stored.trace_id;
-  rec.span_id = stored.span_id;
-  rec.parent_span_id = stored.parent_span_id;
-  rec.request_id = stored.request_id;
-  rec.node_id = stored.node_id;
-  rec.error_code = stored.error_code;
-  views->reserve(stored.fields.size());
-  for (const OwnedFieldValue& f : stored.fields) {
-    FieldValue v;
-    v.key = f.key;
-    v.kind = f.kind;
-    v.text = f.text;
-    v.i64 = f.i64;
-    v.u64 = f.u64;
-    v.f64 = f.f64;
-    v.b = f.b;
-    views->push_back(v);
-  }
-  rec.fields = std::span<const FieldValue>(views->data(), views->size());
-  return rec;
-}
-
 // 简单的格式化 Sink 基类辅助：持有一个 Formatter 与输出缓冲。
 class FormattedCore {
  public:
@@ -246,13 +208,15 @@ class FormattedCore {
 // ConsoleSink
 // ---------------------------------------------------------------------------
 struct ConsoleSink::Impl {
+  enum class Backend : std::uint8_t { kStdio = 0, kAndroid, kApple };
   Options options;
   FormattedCore core;
   std::FILE* stream = nullptr;
+  Backend backend = Backend::kStdio;
   std::mutex mutex;
 
-  Impl(Options o, FormattedCore c, std::FILE* s)
-      : options(std::move(o)), core(std::move(c)), stream(s) {}
+  Impl(Options o, FormattedCore c, std::FILE* s, Backend b)
+      : options(std::move(o)), core(std::move(c)), stream(s), backend(b) {}
 };
 
 ConsoleSink::ConsoleSink(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -261,12 +225,34 @@ ConsoleSink::~ConsoleSink() = default;
 Result<std::shared_ptr<ConsoleSink>> ConsoleSink::Create() { return Create(Options{}); }
 
 Result<std::shared_ptr<ConsoleSink>> ConsoleSink::Create(Options options) {
+  bool native_android = false;
+  bool native_apple = false;
+#if defined(__ANDROID__)
+  native_android = true;
+#elif defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+  native_apple = true;
+#endif
+  Impl::Backend backend = Impl::Backend::kStdio;
   std::FILE* stream = options.stream_override;
-  if (stream == nullptr) {
-    stream = options.stream == ConsoleStream::kStderr ? stderr : stdout;
+  if (stream != nullptr) {
+    backend = Impl::Backend::kStdio;
+  } else if (options.target == ConsoleTarget::kStdio) {
+    backend = Impl::Backend::kStdio;
+  } else if (options.target == ConsoleTarget::kNative) {
+    if (native_android) backend = Impl::Backend::kAndroid;
+    else if (native_apple) backend = Impl::Backend::kApple;
+    else return uvpp::Error(UV_ENOTSUP);
+  } else {  // kAuto
+    if (native_android) backend = Impl::Backend::kAndroid;
+    else if (native_apple) backend = Impl::Backend::kApple;
+  }
+  if (backend == Impl::Backend::kStdio) {
+    if (stream == nullptr) {
+      stream = options.stream == ConsoleStream::kStderr ? stderr : stdout;
+    }
   }
   bool color = false;
-  if (!options.json && !options.otel_json) {
+  if (backend == Impl::Backend::kStdio && !options.json && !options.otel_json) {
     if (options.color == ColorMode::kAlways) color = true;
     else if (options.color == ColorMode::kAuto) color = IsTty(stream);
   }
@@ -277,25 +263,62 @@ Result<std::shared_ptr<ConsoleSink>> ConsoleSink::Create(Options options) {
                                 options.include_empty, options.max_record_bytes);
   if (rc != 0) return uvpp::Error(rc);
   FormattedCore core(formatter, options.level, options.tag_prefixes, options.max_record_bytes);
-  auto impl = std::make_unique<Impl>(std::move(options), std::move(core), stream);
+  auto impl = std::make_unique<Impl>(std::move(options), std::move(core), stream, backend);
   return std::shared_ptr<ConsoleSink>(new ConsoleSink(std::move(impl)));
 }
 
 int ConsoleSink::Write(const Record& record) noexcept {
-  if (impl_ == nullptr || impl_->stream == nullptr) return UV_EINVAL;
+  if (impl_ == nullptr) return UV_EINVAL;
+  if (impl_->backend == Impl::Backend::kStdio && impl_->stream == nullptr) return UV_EINVAL;
   if (impl_->core.Filtered(record)) return 0;
   std::lock_guard<std::mutex> lock(impl_->mutex);
   std::size_t len = 0;
   const int rc = impl_->core.FormatLocked(record, &len);
   if (rc != 0) return rc;
-  const std::size_t written =
-      std::fwrite(impl_->core.buffer().data(), 1, len, impl_->stream);
-  std::fflush(impl_->stream);
-  return written == len ? 0 : LastErrnoToUv();
+  const char* data = impl_->core.buffer().data();
+  if (impl_->backend == Impl::Backend::kStdio) {
+    const std::size_t written = std::fwrite(data, 1, len, impl_->stream);
+    std::fflush(impl_->stream);
+    return written == len ? 0 : LastErrnoToUv();
+  }
+  const std::size_t line_len = len > 0 && data[len - 1] == '\n' ? len - 1 : len;
+#if defined(__ANDROID__)
+  if (impl_->backend == Impl::Backend::kAndroid) {
+    int prio = ANDROID_LOG_INFO;
+    switch (record.level) {
+      case Level::kTrace: prio = ANDROID_LOG_VERBOSE; break;
+      case Level::kDebug: prio = ANDROID_LOG_DEBUG; break;
+      case Level::kInfo: prio = ANDROID_LOG_INFO; break;
+      case Level::kWarn: prio = ANDROID_LOG_WARN; break;
+      case Level::kError: prio = ANDROID_LOG_ERROR; break;
+      case Level::kFatal: prio = ANDROID_LOG_FATAL; break;
+    }
+    const std::string line(data, line_len);
+    (void)__android_log_print(prio, impl_->options.platform_tag.c_str(), "%s", line.c_str());
+    return 0;
+  }
+#endif
+#if defined(__APPLE__)
+  if (impl_->backend == Impl::Backend::kApple) {
+    os_log_type_t type = OS_LOG_TYPE_DEFAULT;
+    switch (record.level) {
+      case Level::kTrace:
+      case Level::kDebug: type = OS_LOG_TYPE_DEBUG; break;
+      case Level::kInfo: type = OS_LOG_TYPE_INFO; break;
+      case Level::kWarn: type = OS_LOG_TYPE_DEFAULT; break;
+      case Level::kError: type = OS_LOG_TYPE_ERROR; break;
+      case Level::kFatal: type = OS_LOG_TYPE_FAULT; break;
+    }
+    os_log_with_type(OS_LOG_DEFAULT, type, "%{public}s: %{public}.*s",
+                     impl_->options.platform_tag.c_str(), static_cast<int>(line_len), data);
+    return 0;
+  }
+#endif
+  return UV_ENOTSUP;
 }
 
 void ConsoleSink::Flush() noexcept {
-  if (impl_ == nullptr || impl_->stream == nullptr) return;
+  if (impl_ == nullptr || impl_->backend != Impl::Backend::kStdio || impl_->stream == nullptr) return;
   std::lock_guard<std::mutex> lock(impl_->mutex);
   std::fflush(impl_->stream);
 }
@@ -303,7 +326,7 @@ void ConsoleSink::Flush() noexcept {
 const ConsoleSink::Options& ConsoleSink::options() const noexcept { return impl_->options; }
 
 // ---------------------------------------------------------------------------
-// FileSink
+// FileSink：统一持久化文件 Sink（mmap 环形 WAL + 归档 writer，绝不丢日志）
 // ---------------------------------------------------------------------------
 namespace {
 bool RenameReplace(const std::string& from, const std::string& to) noexcept {
@@ -312,75 +335,379 @@ bool RenameReplace(const std::string& from, const std::string& to) noexcept {
 #endif
   return std::rename(from.c_str(), to.c_str()) == 0;
 }
+
+constexpr std::uint32_t kFileRingMagic = 0x55565452u;  // "UVTR" text ring
+constexpr std::uint32_t kFileRingVersion = 2;
+constexpr std::uint64_t kFileRingHeaderBytes = 4096;
+constexpr std::uint32_t kFileFrameMagic = 0x55544652u;  // "UVFR" text frame
+constexpr std::uint64_t kFileRingMinBytes = 1024;
+
+struct FileRingHeader {
+  std::uint32_t magic = 0;
+  std::uint32_t version = 0;
+  std::uint64_t ring_size = 0;
+  std::uint64_t write_pos = 0;
+  std::uint64_t flushed_pos = 0;
+  std::uint64_t reserved = 0;
+};
+
+struct FileFrameHeader {
+  std::uint32_t magic = 0;
+  std::uint32_t payload_len = 0;
+  std::uint32_t checksum = 0;
+  std::uint32_t reserved = 0;
+};
+
+std::uint32_t FileFnv32(const std::uint8_t* data, std::size_t size) noexcept {
+  std::uint64_t h = 1469598103934665603ULL;
+  constexpr std::uint64_t kPrime = 1099511628211ULL;
+  while (size >= 8) {
+    std::uint64_t word = 0;
+    std::memcpy(&word, data, sizeof(word));
+    h ^= word;
+    h *= kPrime;
+    data += 8;
+    size -= 8;
+  }
+  while (size-- > 0) {
+    h ^= *data++;
+    h *= kPrime;
+  }
+  return static_cast<std::uint32_t>(h ^ (h >> 32));
+}
+
+struct FileRingMapping {
+  void* address = nullptr;
+  std::uint64_t size = 0;
+#ifdef _WIN32
+  HANDLE file = INVALID_HANDLE_VALUE;
+  HANDLE mapping = nullptr;
+#else
+  int fd = -1;
+#endif
+
+  int Open(const std::string& path, std::uint64_t total_size, bool* created) {
+    std::error_code ec;
+    *created = !std::filesystem::exists(path, ec);
+#ifdef _WIN32
+    const std::wstring wide(path.begin(), path.end());
+    file = ::CreateFileW(wide.c_str(), GENERIC_READ | GENERIC_WRITE,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return UV_EIO;
+    LARGE_INTEGER sz;
+    sz.QuadPart = static_cast<LONGLONG>(total_size);
+    if (!::SetFilePointerEx(file, sz, nullptr, FILE_BEGIN) || !::SetEndOfFile(file)) {
+      ::CloseHandle(file);
+      file = INVALID_HANDLE_VALUE;
+      return UV_EIO;
+    }
+    mapping = ::CreateFileMappingW(file, nullptr, PAGE_READWRITE,
+                                   static_cast<DWORD>(total_size >> 32),
+                                   static_cast<DWORD>(total_size & 0xFFFFFFFFu), nullptr);
+    if (mapping == nullptr) {
+      ::CloseHandle(file);
+      file = INVALID_HANDLE_VALUE;
+      return UV_EIO;
+    }
+    address = ::MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, static_cast<SIZE_T>(total_size));
+    if (address == nullptr) {
+      ::CloseHandle(mapping);
+      ::CloseHandle(file);
+      mapping = nullptr;
+      file = INVALID_HANDLE_VALUE;
+      return UV_EIO;
+    }
+#else
+    fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0644);
+    if (fd < 0) return UV_EIO;
+    if (::ftruncate(fd, static_cast<off_t>(total_size)) != 0) {
+      ::close(fd);
+      fd = -1;
+      return UV_EIO;
+    }
+    address = ::mmap(nullptr, static_cast<std::size_t>(total_size), PROT_READ | PROT_WRITE,
+                     MAP_SHARED, fd, 0);
+    if (address == MAP_FAILED) {
+      address = nullptr;
+      ::close(fd);
+      fd = -1;
+      return UV_EIO;
+    }
+#endif
+    size = total_size;
+    return 0;
+  }
+
+  int Sync() noexcept {
+    if (address == nullptr) return UV_EIO;
+#ifdef _WIN32
+    return ::FlushViewOfFile(address, static_cast<SIZE_T>(size)) ? 0 : UV_EIO;
+#else
+    return ::msync(address, static_cast<std::size_t>(size), MS_SYNC) == 0 ? 0 : UV_EIO;
+#endif
+  }
+
+  void Close() noexcept {
+    if (address != nullptr) {
+#ifdef _WIN32
+      ::UnmapViewOfFile(address);
+#else
+      ::munmap(address, static_cast<std::size_t>(size));
+#endif
+      address = nullptr;
+    }
+#ifdef _WIN32
+    if (mapping != nullptr) {
+      ::CloseHandle(mapping);
+      mapping = nullptr;
+    }
+    if (file != INVALID_HANDLE_VALUE) {
+      ::CloseHandle(file);
+      file = INVALID_HANDLE_VALUE;
+    }
+#else
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+#endif
+    size = 0;
+  }
+};
+
+std::string FileSinkMmapPath(const FileSink::Options& options, const std::string& process) {
+  namespace fs = std::filesystem;
+  const std::string module = options.module.empty() ? "default" : options.module;
+  const fs::path dir = options.cache_dir.empty() ? fs::path(options.directory)
+                                                 : fs::path(options.cache_dir);
+  return (dir / ("." + module + "." + process + ".mmap")).string();
+}
 }  // namespace
 
 struct FileSink::Impl {
   Options options;
-  FormattedCore core;
-  SpinMutex mutex;
-  std::FILE* file = nullptr;
-  std::uint64_t size = 0;
+  FormatterPtr formatter;
+  bool message_only = false;
+  std::size_t format_cap = 0;
+
+  FileRingMapping mapping;
+  std::uint64_t ring_size = 0;
+  std::string mmap_path;
+  FileRingHeader header;
+
+  std::mutex ring_mutex;
+  std::mutex flush_mutex;
+  std::mutex archive_mutex;
   bool closed = false;
-  std::vector<char> io_buffer;
-  // 自管理的写缓冲：message-only 快路径按记录 memcpy，攒满再 fwrite，避免每条日志一次
-  // stdio fwrite（FILE 锁 + 虚调用开销）。
-  std::vector<char> write_buffer;
-  std::size_t write_used = 0;
-  // 批量写使用的格式化暂存区（只在持锁路径使用）。
-  std::vector<char> batch_staging;
 
-  Impl(Options o, FormattedCore c) : options(std::move(o)), core(std::move(c)) {}
+  std::shared_ptr<FlatFileSink> flat_sink;
 
-  int FlushWriteLocked() noexcept {
-    if (file == nullptr || write_used == 0) return 0;
-    const std::size_t n = std::fwrite(write_buffer.data(), 1, write_used, file);
-    if (n != write_used) {
-      write_used = 0;
-      return LastErrnoToUv();
+  std::thread flusher;
+  std::mutex cv_mutex;
+  std::condition_variable cv;
+  bool stop_requested = false;
+
+  std::atomic<std::uint64_t> written{0};
+  std::atomic<std::uint64_t> enqueued{0};
+  std::atomic<std::uint64_t> flushed{0};
+  std::atomic<std::uint64_t> recovered{0};
+  std::atomic<std::uint64_t> failed{0};
+  std::atomic<std::uint64_t> io_errors{0};
+  std::atomic<std::uint64_t> rotations{0};
+  std::atomic<std::uint64_t> archive_bytes{0};
+  std::atomic<std::uint64_t> flushes{0};
+
+  std::uint8_t* data() noexcept {
+    return static_cast<std::uint8_t*>(mapping.address) + kFileRingHeaderBytes;
+  }
+  const std::uint8_t* data() const noexcept {
+    return static_cast<const std::uint8_t*>(mapping.address) + kFileRingHeaderBytes;
+  }
+
+  void StoreHeader() { std::memcpy(mapping.address, &header, sizeof(header)); }
+
+  void LoadHeader() {
+    std::memcpy(&header, mapping.address, sizeof(header));
+    const bool invalid = header.magic != kFileRingMagic || header.version != kFileRingVersion ||
+                         header.ring_size != ring_size ||
+                         header.flushed_pos > header.write_pos ||
+                         header.write_pos - header.flushed_pos > ring_size;
+    if (invalid) {
+      header = FileRingHeader{};
+      header.magic = kFileRingMagic;
+      header.version = kFileRingVersion;
+      header.ring_size = ring_size;
+      StoreHeader();
     }
-    write_used = 0;
+  }
+
+  void ReadRing(std::uint64_t pos, std::uint8_t* dst, std::size_t len) const noexcept {
+    const std::uint8_t* ring = data();
+    const std::uint64_t offset = pos % ring_size;
+    const std::size_t first = static_cast<std::size_t>(
+        std::min<std::uint64_t>(ring_size - offset, len));
+    std::memcpy(dst, ring + offset, first);
+    if (first < len) std::memcpy(dst + first, ring, len - first);
+  }
+
+  const std::uint8_t* RingSlice(std::uint64_t pos, std::size_t len,
+                                std::vector<std::uint8_t>* scratch) const noexcept {
+    const std::uint8_t* ring = data();
+    const std::uint64_t offset = pos % ring_size;
+    if (offset + len <= ring_size) return ring + offset;
+    scratch->resize(len);
+    ReadRing(pos, scratch->data(), len);
+    return scratch->data();
+  }
+
+  int AppendArchive(std::string_view text, std::uint64_t frame_count) {
+    if (text.empty()) return 0;
+    std::lock_guard<std::mutex> lock(archive_mutex);
+    if (flat_sink == nullptr) return UV_EINVAL;
+    const FlatFileSink::Stats before = flat_sink->stats();
+    const int rc = flat_sink->AppendText(text);
+    const FlatFileSink::Stats after = flat_sink->stats();
+    if (rc != 0) {
+      io_errors.fetch_add(1, std::memory_order_relaxed);
+      return rc;
+    }
+    archive_bytes.fetch_add(text.size(), std::memory_order_relaxed);
+    flushed.fetch_add(frame_count, std::memory_order_relaxed);
+    if (after.rotated > before.rotated) {
+      rotations.fetch_add(after.rotated - before.rotated, std::memory_order_relaxed);
+    }
     return 0;
   }
 
-  int OpenLocked() noexcept {
-    file = std::fopen(options.path.c_str(), "ab");
-    if (file == nullptr) return LastErrnoToUv();
-    write_used = 0;
-    if (options.io_buffer_bytes > 0) {
-      if (write_buffer.size() != options.io_buffer_bytes) write_buffer.resize(options.io_buffer_bytes);
-      (void)std::setvbuf(file, nullptr, _IONBF, 0);
+  // 调用方必须持有 flush_mutex。
+  int DrainPending() noexcept {
+    std::uint64_t snapshot = 0;
+    std::uint64_t start = 0;
+    {
+      std::lock_guard<std::mutex> lock(ring_mutex);
+      if (mapping.address == nullptr) return 0;
+      snapshot = header.write_pos;
+      start = header.flushed_pos;
     }
-    std::fseek(file, 0, SEEK_END);
-    const long pos = std::ftell(file);
-    size = pos > 0 ? static_cast<std::uint64_t>(pos) : 0;
-    return 0;
-  }
-
-  void CloseFileLocked() noexcept {
-    if (file != nullptr) {
-      (void)FlushWriteLocked();
-      std::fflush(file);
-      std::fclose(file);
-      file = nullptr;
-    }
-    write_used = 0;
-  }
-
-  int RotateLocked() noexcept {
-    CloseFileLocked();
-    const std::string& path = options.path;
-    if (options.max_files == 0) {
-      std::remove(path.c_str());
-    } else {
-      for (std::size_t i = options.max_files; i >= 2; --i) {
-        const std::string from = path + "." + std::to_string(i - 1);
-        const std::string to = path + "." + std::to_string(i);
-        RenameReplace(from, to);
+    if (snapshot <= start) return 0;
+    const std::uint64_t pending = snapshot - start;
+    std::string chunk;
+    chunk.reserve(256 * 1024);
+    std::uint64_t chunk_frames = 0;
+    std::uint64_t consumed = 0;
+    int rc = 0;
+    std::vector<std::uint8_t> scratch;
+    while (consumed + sizeof(FileFrameHeader) <= pending) {
+      FileFrameHeader fh{};
+      ReadRing(start + consumed, reinterpret_cast<std::uint8_t*>(&fh), sizeof(fh));
+      if (fh.magic != kFileFrameMagic) break;
+      const std::size_t payload_start = static_cast<std::size_t>(consumed + sizeof(FileFrameHeader));
+      if (payload_start + fh.payload_len > pending) break;
+      const std::uint8_t* payload = RingSlice(start + payload_start, fh.payload_len, &scratch);
+      if (FileFnv32(payload, fh.payload_len) != fh.checksum) break;
+      chunk.append(reinterpret_cast<const char*>(payload), fh.payload_len);
+      ++chunk_frames;
+      consumed = payload_start + fh.payload_len;
+      if (chunk.size() >= 256 * 1024) {
+        rc = AppendArchive(chunk, chunk_frames);
+        if (rc != 0) break;
+        chunk.clear();
+        chunk_frames = 0;
       }
-      RenameReplace(path, path + ".1");
     }
-    size = 0;
-    return OpenLocked();
+    if (rc == 0 && !chunk.empty()) rc = AppendArchive(chunk, chunk_frames);
+    if (rc != 0) {
+      io_errors.fetch_add(1, std::memory_order_relaxed);
+      return rc;
+    }
+    {
+      std::lock_guard<std::mutex> lock(ring_mutex);
+      if (header.flushed_pos < start + consumed) header.flushed_pos = start + consumed;
+      // 崩溃残留的撕裂尾帧：截断到最后一个完整帧，避免堵死环形区。
+      if (header.write_pos > start + consumed) header.write_pos = start + consumed;
+      StoreHeader();
+    }
+    if (options.sync_flush) {
+      const int sync_rc = mapping.Sync();
+      if (sync_rc != 0) {
+        io_errors.fetch_add(1, std::memory_order_relaxed);
+        return sync_rc;
+      }
+    }
+    return 0;
+  }
+
+  int FlushInternal() noexcept {
+    std::lock_guard<std::mutex> lock(flush_mutex);
+    {
+      std::lock_guard<std::mutex> ring_lock(ring_mutex);
+      if (mapping.address == nullptr) return 0;
+      if (closed) return UV_EBADF;
+    }
+    flushes.fetch_add(1, std::memory_order_relaxed);
+    const int rc = DrainPending();
+    if (rc == 0 && flat_sink != nullptr) flat_sink->Flush();
+    return rc;
+  }
+
+  int RecoverPending() {
+    std::uint64_t start = 0;
+    std::uint64_t snapshot = 0;
+    {
+      std::lock_guard<std::mutex> lock(ring_mutex);
+      start = header.flushed_pos;
+      snapshot = header.write_pos;
+    }
+    if (snapshot <= start) return 0;
+    const std::uint64_t pending = snapshot - start;
+    std::string text;
+    std::uint64_t frames = 0;
+    std::uint64_t consumed = 0;
+    std::vector<std::uint8_t> scratch;
+    while (consumed + sizeof(FileFrameHeader) <= pending) {
+      FileFrameHeader fh{};
+      ReadRing(start + consumed, reinterpret_cast<std::uint8_t*>(&fh), sizeof(fh));
+      if (fh.magic != kFileFrameMagic) break;
+      const std::size_t payload_start = static_cast<std::size_t>(consumed + sizeof(FileFrameHeader));
+      if (payload_start + fh.payload_len > pending) break;
+      const std::uint8_t* payload = RingSlice(start + payload_start, fh.payload_len, &scratch);
+      if (FileFnv32(payload, fh.payload_len) != fh.checksum) break;
+      text.append(reinterpret_cast<const char*>(payload), fh.payload_len);
+      ++frames;
+      consumed = payload_start + fh.payload_len;
+    }
+    if (!text.empty()) {
+      const int rc = AppendArchive(text, frames);
+      if (rc != 0) return rc;
+    }
+    {
+      std::lock_guard<std::mutex> lock(ring_mutex);
+      header.flushed_pos = start + consumed;
+      header.write_pos = header.flushed_pos;  // 丢弃不完整尾帧
+      StoreHeader();
+    }
+    recovered.fetch_add(frames, std::memory_order_relaxed);
+    return 0;
+  }
+
+  void FlushLoop() {
+    std::unique_lock<std::mutex> lock(cv_mutex);
+    while (!stop_requested) {
+      if (cv.wait_for(lock, options.flush_interval, [this]() { return stop_requested; })) break;
+      lock.unlock();
+      (void)FlushInternal();
+      lock.lock();
+    }
+  }
+
+  void StopThread() {
+    {
+      std::lock_guard<std::mutex> lock(cv_mutex);
+      stop_requested = true;
+    }
+    cv.notify_all();
+    if (flusher.joinable()) flusher.join();
   }
 };
 
@@ -388,201 +715,250 @@ FileSink::FileSink(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl))
 FileSink::~FileSink() { Close(); }
 
 Result<std::shared_ptr<FileSink>> FileSink::Create(Options options) {
-  if (options.path.empty()) return uvpp::Error(UV_EINVAL);
-  // 跨平台自动建父目录：路径里带子目录（例如 logs/{process}/app.log）时不需要调用方先 mkdir。
-  const std::filesystem::path parent = std::filesystem::path(options.path).parent_path();
-  if (!parent.empty()) {
-    std::error_code ec;
-    std::filesystem::create_directories(parent, ec);
-    if (ec) return uvpp::Error(UV_EIO);
-  }
+  if (options.directory.empty()) return uvpp::Error(UV_EINVAL);
+  if (options.module.empty()) options.module = "default";
+  if (options.process.empty()) options.process = std::string(ProcessName());
+  if (options.ring_bytes < kFileRingMinBytes) return uvpp::Error(UV_EINVAL);
+  if (options.max_record_bytes == 0) options.max_record_bytes = 4096;
+
   FormatterPtr formatter;
-  const int rc = BuildFormatter(&formatter, options.pattern, options.json, options.otel_json,
-                                options.timezone, options.precision, false,
-                                options.redact_sensitive, options.escape_newlines,
-                                options.include_empty, options.max_record_bytes);
-  if (rc != 0) return uvpp::Error(rc);
-  FormattedCore core(formatter, options.level, options.tag_prefixes, options.max_record_bytes);
-  auto impl = std::make_unique<Impl>(std::move(options), std::move(core));
-  const int open_rc = impl->OpenLocked();
-  if (open_rc != 0) return uvpp::Error(open_rc);
+  const int fmt_rc = BuildFormatter(&formatter, options.pattern, options.json, options.otel_json,
+                                    options.timezone, options.precision, false,
+                                    options.redact_sensitive, options.escape_newlines,
+                                    options.include_empty, options.max_record_bytes);
+  if (fmt_rc != 0) return uvpp::Error(fmt_rc);
+
+  auto impl = std::make_unique<Impl>();
+  impl->options = options;
+  impl->formatter = formatter;
+  impl->message_only = formatter != nullptr && formatter->IsMessageOnly();
+  impl->format_cap = std::max<std::size_t>(options.max_record_bytes, 256) + 1024;
+
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  fs::create_directories(impl->options.directory, ec);
+  if (ec) return uvpp::Error(UV_EIO);
+  const fs::path cache = impl->options.cache_dir.empty() ? fs::path(impl->options.directory)
+                                                         : fs::path(impl->options.cache_dir);
+  fs::create_directories(cache, ec);
+  if (ec) return uvpp::Error(UV_EIO);
+
+  // 归档后端先打开，再恢复 WAL 残留帧。
+  FlatFileOptions fo;
+  fo.directory = impl->options.directory;
+  fo.module = impl->options.module;
+  fo.process = impl->options.process;
+  fo.file_bytes = impl->options.file_bytes > 0 ? impl->options.file_bytes : (1u << 20);
+  fo.quota_bytes = impl->options.quota_bytes;
+  fo.compress_old = impl->options.compress_old;
+  fo.archive_format = impl->options.archive_format;
+  fo.max_archives = impl->options.max_archives;
+  fo.async_compress = impl->options.async_compress;
+  fo.file.level = impl->options.level;
+  fo.file.tag_prefixes = impl->options.tag_prefixes;
+  fo.file.pattern = impl->options.pattern;
+  fo.file.json = impl->options.json;
+  fo.file.otel_json = impl->options.otel_json;
+  fo.file.timezone = impl->options.timezone;
+  fo.file.precision = impl->options.precision;
+  fo.file.redact_sensitive = impl->options.redact_sensitive;
+  fo.file.escape_newlines = impl->options.escape_newlines;
+  fo.file.include_empty = impl->options.include_empty;
+  fo.file.max_record_bytes = impl->options.max_record_bytes;
+  fo.file.io_buffer_bytes = impl->options.io_buffer_bytes;
+  fo.file.flush_each = impl->options.flush_each;
+  auto created_flat = FlatFileSink::Create(std::move(fo));
+  if (!created_flat) return uvpp::Error(created_flat.error());
+  impl->flat_sink = *created_flat;
+
+  impl->ring_size = impl->options.ring_bytes;
+  impl->mmap_path = FileSinkMmapPath(impl->options, impl->options.process);
+  const std::uint64_t total = kFileRingHeaderBytes + impl->ring_size;
+  bool created = false;
+  const int map_rc = impl->mapping.Open(impl->mmap_path, total, &created);
+  if (map_rc != 0) return uvpp::Error(map_rc);
+  if (impl->options.prefault && created) {
+    std::memset(impl->data(), 0, static_cast<std::size_t>(impl->ring_size));
+  }
+  impl->LoadHeader();
+  const int rec_rc = impl->RecoverPending();
+  if (rec_rc != 0) {
+    impl->mapping.Close();
+    return uvpp::Error(rec_rc);
+  }
+  if (impl->flat_sink != nullptr) impl->flat_sink->Flush();
+  if (impl->options.sync_flush) (void)impl->mapping.Sync();
+  if (impl->options.flush_interval.count() > 0) {
+    impl->flusher = std::thread([raw = impl.get()]() { raw->FlushLoop(); });
+  }
   return std::shared_ptr<FileSink>(new FileSink(std::move(impl)));
 }
 
 int FileSink::Write(const Record& record) noexcept {
   if (impl_ == nullptr) return UV_EINVAL;
-  if (impl_->core.Filtered(record)) return 0;
-  std::lock_guard<SpinMutex> lock(impl_->mutex);
-  if (impl_->closed || impl_->file == nullptr) return UV_EBADF;
-  // 高频快路径：模板就是 "{message}" 时跳过 Formatter 虚调用与模板遍历，
-  // 直接写进自有缓冲；超过 max_record_bytes 的消息回退通用格式化以保持截断语义。
-  if (impl_->core.message_only() && !impl_->write_buffer.empty() &&
-      record.message.size() <= impl_->core.message_limit()) {
-    const std::size_t msg_len = record.message.size();
-    const std::size_t len = msg_len + 1;
-    if (impl_->options.rotate_bytes > 0 && impl_->size > 0 &&
-        impl_->size + len > impl_->options.rotate_bytes) {
-      const int rot_rc = impl_->RotateLocked();
-      if (rot_rc != 0) return rot_rc;
-    }
-    if (impl_->write_used + len > impl_->write_buffer.size()) {
-      const int flush_rc = impl_->FlushWriteLocked();
-      if (flush_rc != 0) return flush_rc;
-    }
-    if (len <= impl_->write_buffer.size()) {
-      char* dst = impl_->write_buffer.data() + impl_->write_used;
-      CopyBytesInline(dst, record.message.data(), msg_len);
-      dst[msg_len] = '\n';
-      impl_->write_used += len;
-      impl_->size += len;
-      if (impl_->options.flush_each) {
-        const int flush_rc = impl_->FlushWriteLocked();
-        if (flush_rc != 0) return flush_rc;
-        std::fflush(impl_->file);
-      }
-      return 0;
-    }
-  }
+  Impl& impl = *impl_;
+  if (static_cast<int>(record.level) < static_cast<int>(impl.options.level)) return 0;
+  const std::string_view tag = record.tag == nullptr ? std::string_view() : std::string_view(record.tag);
+  if (!TagMatches(tag, impl.options.tag_prefixes)) return 0;
+
+  thread_local std::vector<char> format_buf;
+  if (format_buf.size() < impl.format_cap) format_buf.resize(impl.format_cap);
   std::size_t len = 0;
-  int rc = impl_->core.FormatLocked(record, &len);
-  if (rc != 0) return rc;
-  if (impl_->options.rotate_bytes > 0 && impl_->size > 0 &&
-      impl_->size + len > impl_->options.rotate_bytes) {
-    rc = impl_->RotateLocked();
-    if (rc != 0) return rc;
-  }
-  if (!impl_->write_buffer.empty()) {
-    if (impl_->write_used + len > impl_->write_buffer.size()) {
-      rc = impl_->FlushWriteLocked();
-      if (rc != 0) return rc;
+  if (impl.message_only && record.message.size() + 1 <= impl.format_cap &&
+      record.message.size() <= impl.options.max_record_bytes) {
+    if (!record.message.empty()) {
+      CopyBytesInline(format_buf.data(), record.message.data(), record.message.size());
     }
-    if (len <= impl_->write_buffer.size()) {
-      CopyBytesInline(impl_->write_buffer.data() + impl_->write_used,
-                        impl_->core.buffer().data(), len);
-      impl_->write_used += len;
-      impl_->size += len;
-      if (impl_->options.flush_each) {
-        rc = impl_->FlushWriteLocked();
-        if (rc != 0) return rc;
-        std::fflush(impl_->file);
+    format_buf[record.message.size()] = '\n';
+    len = record.message.size() + 1;
+  } else {
+    std::size_t written = 0;
+    const int rc = impl.formatter->Format(
+        record, std::span<char>(format_buf.data(), format_buf.size()), &written);
+    if (rc != 0) {
+      impl.failed.fetch_add(1, std::memory_order_relaxed);
+      return rc;
+    }
+    if (written + 1 > format_buf.size()) {
+      impl.failed.fetch_add(1, std::memory_order_relaxed);
+      return UV_EMSGSIZE;
+    }
+    format_buf[written] = '\n';
+    len = written + 1;
+  }
+
+  const std::size_t payload_size = static_cast<std::size_t>(len);
+  const std::size_t frame_size = sizeof(FileFrameHeader) + payload_size;
+  if (frame_size > impl.ring_size) {
+    impl.failed.fetch_add(1, std::memory_order_relaxed);
+    return UV_EMSGSIZE;
+  }
+  std::uint8_t stack_frame[1024];
+  thread_local std::vector<std::uint8_t> heap_frame;
+  std::uint8_t* frame = stack_frame;
+  if (frame_size > sizeof(stack_frame)) {
+    heap_frame.resize(frame_size);
+    frame = heap_frame.data();
+  }
+  FileFrameHeader fh;
+  fh.magic = kFileFrameMagic;
+  fh.payload_len = static_cast<std::uint32_t>(payload_size);
+  fh.checksum = FileFnv32(reinterpret_cast<const std::uint8_t*>(format_buf.data()), payload_size);
+  fh.reserved = 0;
+  std::memcpy(frame, &fh, sizeof(fh));
+  std::memcpy(frame + sizeof(FileFrameHeader), format_buf.data(), payload_size);
+
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> lock(impl.ring_mutex);
+      if (impl.closed || impl.mapping.address == nullptr) {
+        impl.failed.fetch_add(1, std::memory_order_relaxed);
+        return UV_EBADF;
       }
-      return 0;
+      const std::uint64_t pending = impl.header.write_pos - impl.header.flushed_pos;
+      const std::uint64_t free_bytes = impl.ring_size > pending ? impl.ring_size - pending : 0;
+      if (frame_size <= free_bytes) {
+        const std::uint64_t offset = impl.header.write_pos % impl.ring_size;
+        const std::size_t first = static_cast<std::size_t>(
+            std::min<std::uint64_t>(impl.ring_size - offset, frame_size));
+        std::uint8_t* const ring = impl.data();
+        std::memcpy(ring + offset, frame, first);
+        if (first < frame_size) std::memcpy(ring, frame + first, frame_size - first);
+        std::atomic_thread_fence(std::memory_order_release);
+        impl.header.write_pos += frame_size;
+        impl.StoreHeader();
+        impl.enqueued.fetch_add(1, std::memory_order_relaxed);
+        impl.written.fetch_add(1, std::memory_order_relaxed);
+        break;
+      }
+    }
+    // 环满：同步刷盘腾降空间；绝不丢弃日志。
+    const int flush_rc = impl.FlushInternal();
+    if (flush_rc != 0) {
+      {
+        std::lock_guard<std::mutex> lock(impl.ring_mutex);
+        if (!impl.closed && impl.mapping.address != nullptr) {
+          const std::uint64_t pending = impl.header.write_pos - impl.header.flushed_pos;
+          const std::uint64_t free_bytes = impl.ring_size > pending ? impl.ring_size - pending : 0;
+          if (frame_size <= free_bytes) continue;  // 其他线程可能已腾出空间
+        }
+      }
+      impl.failed.fetch_add(1, std::memory_order_relaxed);
+      return flush_rc;
     }
   }
-  const std::size_t written =
-      std::fwrite(impl_->core.buffer().data(), 1, len, impl_->file);
-  if (written != len) return LastErrnoToUv();
-  impl_->size += len;
-  if (impl_->options.flush_each) std::fflush(impl_->file);
+  if (impl.options.flush_each) {
+    const int flush_rc = impl.FlushInternal();
+    if (flush_rc != 0 && flush_rc != UV_EBADF) return flush_rc;
+  }
   return 0;
 }
 
 int FileSink::WriteBatch(std::span<const Record> records) noexcept {
   if (impl_ == nullptr) return UV_EINVAL;
-  Impl& impl = *impl_;
-  std::lock_guard<SpinMutex> lock(impl.mutex);
-  if (impl.closed || impl.file == nullptr) return UV_EBADF;
-  if (impl.core.message_only() && !impl.write_buffer.empty() &&
-      impl.options.rotate_bytes == 0 && !impl.options.flush_each) {
-    for (const Record& record : records) {
-      if (impl.core.Filtered(record)) continue;
-      const std::size_t msg_len = record.message.size();
-      if (msg_len > impl.core.message_limit()) {
-        const std::size_t len = impl.write_used;
-        (void)len;
-        // 超长记录回退到通用缓冲路径：先冲出已缓存内容，再单独格式化追加。
-        const int flush_rc = impl.FlushWriteLocked();
-        if (flush_rc != 0) return flush_rc;
-        std::size_t fmt_len = 0;
-        const int fmt_rc = impl.core.FormatLocked(record, &fmt_len);
-        if (fmt_rc != 0) return fmt_rc;
-        const std::size_t written = std::fwrite(impl.core.buffer().data(), 1, fmt_len, impl.file);
-        if (written != fmt_len) return LastErrnoToUv();
-        impl.size += fmt_len;
-        continue;
-      }
-      const std::size_t len = msg_len + 1;
-      if (impl.write_used + len > impl.write_buffer.size()) {
-        const int flush_rc = impl.FlushWriteLocked();
-        if (flush_rc != 0) return flush_rc;
-      }
-      if (len <= impl.write_buffer.size()) {
-        char* dst = impl.write_buffer.data() + impl.write_used;
-        CopyBytesInline(dst, record.message.data(), msg_len);
-        dst[msg_len] = '\n';
-        impl.write_used += len;
-        impl.size += len;
-      } else {
-        const int flush_rc = impl.FlushWriteLocked();
-        if (flush_rc != 0) return flush_rc;
-        std::size_t fmt_len = 0;
-        const int fmt_rc = impl.core.FormatLocked(record, &fmt_len);
-        if (fmt_rc != 0) return fmt_rc;
-        const std::size_t written = std::fwrite(impl.core.buffer().data(), 1, fmt_len, impl.file);
-        if (written != fmt_len) return LastErrnoToUv();
-        impl.size += fmt_len;
-      }
-    }
-    return 0;
-  }
-  const std::size_t max_record = impl.core.capacity();
-  if (impl.batch_staging.size() < max_record) impl.batch_staging.resize(max_record);
-  std::size_t used = 0;
-  bool wrote_any = false;
-  auto flush_staged = [&impl, &used]() -> int {
-    if (used == 0) return 0;
-    const std::size_t n = std::fwrite(impl.batch_staging.data(), 1, used, impl.file);
-    if (n != used) return LastErrnoToUv();
-    impl.size += used;
-    used = 0;
-    return 0;
-  };
   for (const Record& record : records) {
-    if (impl.core.Filtered(record)) continue;
-    if (impl.batch_staging.size() - used < max_record) {
-      impl.batch_staging.resize(used + max_record);
-    }
-    const std::size_t offset = used;
-    std::size_t len = 0;
-    const int fmt_rc = impl.core.FormatAtLocked(record, impl.batch_staging.data() + offset,
-                                                impl.batch_staging.size() - offset, &len);
-    if (fmt_rc != 0) {
-      const int flush_rc = flush_staged();
-      return flush_rc != 0 ? flush_rc : fmt_rc;
-    }
-    if (impl.options.rotate_bytes > 0 && impl.size + offset > 0 &&
-        impl.size + offset + len > impl.options.rotate_bytes) {
-      const int flush_rc = flush_staged();
-      if (flush_rc != 0) return flush_rc;
-      const int rot_rc = impl.RotateLocked();
-      if (rot_rc != 0) return rot_rc;
-      if (offset > 0) std::memmove(impl.batch_staging.data(), impl.batch_staging.data() + offset, len);
-      used = len;
-    } else {
-      used = offset + len;
-    }
-    wrote_any = true;
+    const int rc = Write(record);
+    if (rc != 0) return rc;
   }
-  const int flush_rc = flush_staged();
-  if (flush_rc != 0) return flush_rc;
-  if (wrote_any && impl.options.flush_each) std::fflush(impl.file);
   return 0;
 }
 
 void FileSink::Flush() noexcept {
   if (impl_ == nullptr) return;
-  std::lock_guard<SpinMutex> lock(impl_->mutex);
-  if (impl_->file != nullptr) {
-    (void)impl_->FlushWriteLocked();
-    std::fflush(impl_->file);
-  }
+  (void)impl_->FlushInternal();
 }
 
 void FileSink::Close() noexcept {
   if (impl_ == nullptr) return;
-  std::lock_guard<SpinMutex> lock(impl_->mutex);
-  impl_->CloseFileLocked();
-  impl_->closed = true;
+  Impl& impl = *impl_;
+  impl.StopThread();
+  std::lock_guard<std::mutex> flush_lock(impl.flush_mutex);
+  {
+    std::lock_guard<std::mutex> ring_lock(impl.ring_mutex);
+    if (impl.closed) return;
+    impl.closed = true;
+  }
+  (void)impl.DrainPending();
+  {
+    std::lock_guard<std::mutex> ring_lock(impl.ring_mutex);
+    (void)impl.mapping.Sync();
+    impl.mapping.Close();
+  }
+  if (impl.flat_sink != nullptr) impl.flat_sink->Close();
+}
+
+FileSink::Stats FileSink::stats() const noexcept {
+  Stats out;
+  if (impl_ == nullptr) return out;
+  const Impl& impl = *impl_;
+  out.written = impl.written.load(std::memory_order_relaxed);
+  out.enqueued = impl.enqueued.load(std::memory_order_relaxed);
+  out.flushed = impl.flushed.load(std::memory_order_relaxed);
+  out.recovered = impl.recovered.load(std::memory_order_relaxed);
+  out.failed = impl.failed.load(std::memory_order_relaxed);
+  out.io_errors = impl.io_errors.load(std::memory_order_relaxed);
+  out.dropped = 0;
+  out.rotations = impl.rotations.load(std::memory_order_relaxed);
+  out.archive_bytes = impl.archive_bytes.load(std::memory_order_relaxed);
+  out.flushes = impl.flushes.load(std::memory_order_relaxed);
+  if (impl.flat_sink != nullptr) {
+    const FlatFileSink::Stats fs = impl.flat_sink->stats();
+    out.compressed = fs.compressed;
+    out.deleted = fs.deleted;
+    out.archives_removed = fs.archives_removed;
+    out.compress_failed = fs.compress_failed;
+    out.pending_compressions = fs.pending_compressions;
+    out.active_bytes = fs.active_bytes;
+    out.active_files = fs.active_files;
+    out.archived_files = fs.archived_files;
+    out.quota_bytes = fs.quota_bytes;
+    out.current_path = fs.current_path;
+  }
+  return out;
+}
+
+std::string FileSink::mmap_path() const {
+  return impl_ == nullptr ? std::string() : impl_->mmap_path;
 }
 
 // ---------------------------------------------------------------------------
@@ -1471,809 +1847,6 @@ FlatFileSink::Stats FlatFileSink::stats() const noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// AsyncSink
-// ---------------------------------------------------------------------------
-struct AsyncSink::Impl {
-  static constexpr std::size_t kChunk = 32;
-  static constexpr std::size_t kMaxFastProducers = 64;
-  static constexpr std::size_t kFastRingMax = 4096;
-  static constexpr std::size_t kFastBatch = 64;
-  // 后台线程休眠后，累计到该数量的待处理记录才唤醒一次，摊销唤醒开销；
-  // Flush/Close/慢路径/超时都会提前唤醒，避免稀疏日志长时间滞留。
-  static constexpr std::size_t kWakeBatch = 256;
-  struct Chunk {
-    std::unique_ptr<StoredRecord[]> records{new StoredRecord[kChunk]};
-    std::size_t begin = 0;
-    std::size_t end = 0;
-    std::size_t count() const noexcept { return end - begin; }
-  };
-
-  // 每个写入线程独占一个无锁 SPSC 环（生产者只写 tail/槽位，后台线程只写 head），
-  // 消除所有生产者共享同一把互斥锁/worker 抢锁导致的缓存行往返；槽位跨轮复用，
-  // 字符串容量在首轮后保留，稳态零堆分配。
-  struct alignas(64) FastProducer {
-    Impl* owner = nullptr;
-    std::unique_ptr<StoredRecord[]> ring;
-    std::size_t ring_capacity = 0;
-    std::size_t mask = 0;
-    alignas(64) std::atomic<std::uint64_t> tail{0};
-    // 生产者线程独占的 head 缓存：热路径无需每写一条就读 worker 的 head，
-    // 避免 worker 每批写 head 引起的缓存行往返；仅在按缓存值判定环满时才刷新。
-    std::uint64_t cached_head = 0;
-    alignas(64) std::atomic<std::uint64_t> head{0};
-    std::atomic<std::uint64_t> dropped{0};
-    std::uint64_t notified_head = 0;  // worker 独占：上一次唤醒空间等待者的 head
-
-    FastProducer(Impl* o, std::size_t cap)
-        : owner(o), ring(new StoredRecord[cap]), ring_capacity(cap), mask(cap - 1) {}
-  };
-
-  static std::uint64_t NextSinkId() noexcept {
-    static std::atomic<std::uint64_t> next{1};
-    return next.fetch_add(1, std::memory_order_relaxed);
-  }
-
-  std::shared_ptr<Sink> inner;
-  Options options;
-  std::thread worker;
-  mutable std::mutex mutex;
-  std::condition_variable work_cv;
-  std::condition_variable space_cv;
-  std::condition_variable idle_cv;
-  // 分块队列（慢路径：小容量/丢弃策略/超线程数回退）。
-  std::deque<std::unique_ptr<Chunk>> chunks;
-  std::unique_ptr<Chunk> write_chunk;
-  std::vector<std::unique_ptr<Chunk>> chunk_pool;
-  std::size_t queued = 0;
-  std::uint64_t enqueued = 0;
-  std::uint64_t dropped = 0;
-  std::uint64_t written = 0;
-  std::uint64_t failed = 0;
-  std::atomic<bool> closed{false};
-  bool in_flight = false;
-  bool worker_sleeping = false;
-  std::atomic<std::uint64_t> pushed{0};
-  std::atomic<std::uint64_t> slow_queued{0};
-  std::uint32_t space_waiters = 0;
-  std::atomic<std::uint32_t> idle_waiters{0};
-
-  // 无锁快路径。
-  bool fast_enabled = false;
-  std::uint64_t id = 0;
-  std::size_t fast_ring_cap = 0;
-  std::mutex producers_mutex;
-  std::array<FastProducer*, kMaxFastProducers> producers{};
-  std::atomic<std::size_t> producer_count{0};
-  std::vector<std::unique_ptr<FastProducer>> producer_storage;
-  std::atomic<bool> fast_sleeping{false};
-  std::atomic<std::uint32_t> fast_space_waiters{0};
-  std::atomic<std::uint64_t> failed_fast{0};
-  FileSink* inner_file = nullptr;
-  FlatFileSink* inner_flat = nullptr;
-
-  Impl(std::shared_ptr<Sink> sink, Options o)
-      : inner(std::move(sink)), options(o), id(NextSinkId()) {
-    inner_flat = dynamic_cast<FlatFileSink*>(inner.get());
-    inner_file = inner_flat == nullptr ? dynamic_cast<FileSink*>(inner.get()) : nullptr;
-    if (o.overflow == Overflow::kBlock && o.capacity >= 1024) {
-      fast_enabled = true;
-      std::size_t cap = 1;
-      const std::size_t want = std::min<std::size_t>(o.capacity, kFastRingMax);
-      while (cap * 2 <= want) cap *= 2;
-      fast_ring_cap = cap;
-    }
-  }
-
-  FastProducer* AcquireFastProducer() noexcept {
-    if (!fast_enabled) return nullptr;
-    std::lock_guard<std::mutex> lock(producers_mutex);
-    if (producer_storage.size() >= kMaxFastProducers) return nullptr;
-    auto p = std::make_unique<FastProducer>(this, fast_ring_cap);
-    FastProducer* raw = p.get();
-    producer_storage.push_back(std::move(p));
-    const std::size_t idx = producer_storage.size() - 1;
-    producers[idx] = raw;
-    producer_count.store(idx + 1, std::memory_order_release);
-    return raw;
-  }
-
-  bool FastPendingAtLeast(std::size_t threshold) const noexcept {
-    std::size_t total = 0;
-    const std::size_t n = producer_count.load(std::memory_order_acquire);
-    for (std::size_t i = 0; i < n; ++i) {
-      FastProducer* p = producers[i];
-      const std::uint64_t tail = p->tail.load(std::memory_order_acquire);
-      const std::uint64_t head = p->head.load(std::memory_order_acquire);
-      total += static_cast<std::size_t>(tail - head);
-      if (total >= threshold) return true;
-    }
-    return total >= threshold;
-  }
-
-  bool FastHasData() const noexcept {
-    const std::size_t n = producer_count.load(std::memory_order_acquire);
-    for (std::size_t i = 0; i < n; ++i) {
-      FastProducer* p = producers[i];
-      if (p->tail.load(std::memory_order_acquire) != p->head.load(std::memory_order_relaxed)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  bool has_data_locked() const noexcept {
-    return !chunks.empty() || (write_chunk != nullptr && write_chunk->count() > 0);
-  }
-  bool empty_locked() const noexcept { return !has_data_locked(); }
-
-  static void ClearRecordForReuse(StoredRecord& r) noexcept {
-    r.tag.clear();
-    r.message.clear();
-    r.process_name.clear();
-    r.file.clear();
-    r.function.clear();
-    r.logger_name.clear();
-    r.service_name.clear();
-    r.env.clear();
-    r.host.clear();
-    r.span_id.clear();
-    r.parent_span_id.clear();
-    r.request_id.clear();
-    r.node_id.clear();
-    r.fields.clear();
-  }
-
-  void ReleaseChunk(Chunk& chunk) noexcept {
-    for (std::size_t i = chunk.begin; i < chunk.end; ++i) {
-      ClearRecordForReuse(chunk.records[i]);
-    }
-    chunk.begin = chunk.end = 0;
-  }
-
-  std::unique_ptr<Chunk> AcquireChunkLocked() {
-    if (!chunk_pool.empty()) {
-      auto chunk = std::move(chunk_pool.back());
-      chunk_pool.pop_back();
-      return chunk;
-    }
-    return std::make_unique<Chunk>();
-  }
-
-  std::size_t ProcessStoredBatch(StoredRecord* arr, std::size_t count,
-                                 std::vector<Record>& records,
-                                 std::vector<std::vector<FieldValue>>& views_store,
-                                 std::vector<FieldValue>& single_views) noexcept {
-    std::size_t fail_count = 0;
-    if (inner_flat != nullptr || inner_file != nullptr) {
-      records.clear();
-      views_store.clear();
-      views_store.resize(count);
-      for (std::size_t i = 0; i < count; ++i) {
-        records.push_back(ViewStored(arr[i], &views_store[i]));
-      }
-      const std::span<const Record> batch(records.data(), records.size());
-      const int rc = inner_flat != nullptr ? inner_flat->WriteBatch(batch)
-                                           : inner_file->WriteBatch(batch);
-      if (rc != 0) fail_count = count;
-    } else {
-      for (std::size_t i = 0; i < count; ++i) {
-        single_views.clear();
-        const Record record = ViewStored(arr[i], &single_views);
-        const int rc = inner != nullptr ? inner->Write(record) : UV_EINVAL;
-        if (rc != 0) ++fail_count;
-      }
-    }
-    return fail_count;
-  }
-
-  static inline void CpuRelax() noexcept {
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
-    __builtin_ia32_pause();
-#elif defined(__aarch64__) || defined(__arm__)
-    __asm__ __volatile__("yield" ::: "memory");
-#endif
-  }
-
-  int FastPush(FastProducer* p, const Record& record) noexcept {
-    const std::uint64_t tail = p->tail.load(std::memory_order_relaxed);
-    if (tail - p->cached_head >= p->ring_capacity) {
-      p->cached_head = p->head.load(std::memory_order_acquire);
-      if (tail - p->cached_head >= p->ring_capacity) {
-        const bool has_timeout = options.block_timeout_ms > 0;
-        const auto deadline = has_timeout
-                                  ? std::chrono::steady_clock::now() +
-                                        std::chrono::milliseconds(options.block_timeout_ms)
-                                  : std::chrono::steady_clock::time_point{};
-        std::uint32_t spins = 0;
-        while (tail - p->cached_head >= p->ring_capacity && spins < 64) {
-          if (closed.load(std::memory_order_acquire)) return UV_ECANCELED;
-          if (has_timeout && std::chrono::steady_clock::now() >= deadline) {
-            p->dropped.fetch_add(1, std::memory_order_relaxed);
-            return 0;
-          }
-          ++spins;
-          CpuRelax();
-          p->cached_head = p->head.load(std::memory_order_acquire);
-        }
-        if (tail - p->cached_head >= p->ring_capacity) {
-          std::unique_lock<std::mutex> lock(mutex);
-          fast_space_waiters.fetch_add(1, std::memory_order_relaxed);
-          for (;;) {
-            p->cached_head = p->head.load(std::memory_order_acquire);
-            if (tail - p->cached_head < p->ring_capacity) break;
-            if (closed.load(std::memory_order_acquire)) {
-              fast_space_waiters.fetch_sub(1, std::memory_order_relaxed);
-              return UV_ECANCELED;
-            }
-            if (has_timeout && std::chrono::steady_clock::now() >= deadline) {
-              fast_space_waiters.fetch_sub(1, std::memory_order_relaxed);
-              p->dropped.fetch_add(1, std::memory_order_relaxed);
-              return 0;
-            }
-            space_cv.wait(lock);
-          }
-          fast_space_waiters.fetch_sub(1, std::memory_order_relaxed);
-        }
-      }
-    }
-    CopyRecordInto(record, p->ring[tail & p->mask]);
-    p->tail.store(tail + 1, std::memory_order_release);
-    if (fast_sleeping.load(std::memory_order_relaxed)) {
-      // 后台线程休眠时累计到阈值再唤醒一次；休眠期间 head 不变，读取 head 是
-      // 生产者本地的独占缓存行，成本极低。
-      const std::uint64_t new_tail = tail + 1;
-      if (new_tail - p->head.load(std::memory_order_acquire) >= kWakeBatch) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (fast_sleeping.load(std::memory_order_relaxed)) {
-          fast_sleeping.store(false, std::memory_order_relaxed);
-          work_cv.notify_one();
-        }
-      }
-    }
-    return 0;
-  }
-
-  void Run() noexcept {
-    std::vector<Record> records;
-    records.reserve(kFastBatch);
-    std::vector<std::vector<FieldValue>> views_store;
-    views_store.reserve(kFastBatch);
-    std::vector<FieldValue> single_views;
-    single_views.reserve(16);
-    std::uint64_t failed_fast_local = 0;
-    for (;;) {
-      bool did_work = false;
-      std::size_t last_batch_items = 0;
-      // 1) 排空所有快路径生产者的 SPSC 环（每轮每个生产者最多取 64 条）。
-      const std::size_t pc = producer_count.load(std::memory_order_acquire);
-      for (std::size_t i = 0; i < pc; ++i) {
-        FastProducer* p = producers[i];
-        const std::uint64_t head = p->head.load(std::memory_order_relaxed);
-        const std::uint64_t tail = p->tail.load(std::memory_order_acquire);
-        if (tail == head) continue;
-        const std::size_t n = static_cast<std::size_t>(
-            std::min<std::uint64_t>(tail - head, kFastBatch));
-        const std::size_t start = static_cast<std::size_t>(head & p->mask);
-        const std::size_t first = std::min(n, p->ring_capacity - start);
-        std::size_t fails = 0;
-        if (inner_flat != nullptr || inner_file != nullptr) {
-          // 合并跨环尾的连续段，避免拆成两次 WriteBatch。
-          records.clear();
-          views_store.clear();
-          views_store.resize(n);
-          for (std::size_t k = 0; k < n; ++k) {
-            records.push_back(ViewStored(p->ring[(start + k) & p->mask], &views_store[k]));
-          }
-          const std::span<const Record> batch(records.data(), records.size());
-          const int rc = inner_flat != nullptr ? inner_flat->WriteBatch(batch)
-                                               : inner_file->WriteBatch(batch);
-          if (rc != 0) fails = n;
-        } else {
-          (void)first;
-          for (std::size_t k = 0; k < n; ++k) {
-            single_views.clear();
-            const Record record = ViewStored(p->ring[(start + k) & p->mask], &single_views);
-            const int rc = inner != nullptr ? inner->Write(record) : UV_EINVAL;
-            if (rc != 0) ++fails;
-          }
-        }
-        if (fails != 0) failed_fast_local += fails;
-        last_batch_items += n;
-        p->head.store(head + n, std::memory_order_release);
-        if (fast_space_waiters.load(std::memory_order_acquire) > 0) {
-          std::lock_guard<std::mutex> lock(mutex);
-          if (fast_space_waiters.load(std::memory_order_relaxed) > 0 &&
-              head + n - p->notified_head >= p->ring_capacity / 2) {
-            p->notified_head = head + n;
-            space_cv.notify_all();
-          }
-        }
-        did_work = true;
-      }
-      // 2) 慢路径队列：只有存在待处理记录时才去碰互斥锁。
-      if (slow_queued.load(std::memory_order_acquire) > 0) {
-        std::unique_ptr<Chunk> work;
-        std::size_t count = 0;
-        {
-          std::unique_lock<std::mutex> lock(mutex);
-          if (!chunks.empty()) {
-            work = std::move(chunks.front());
-            chunks.pop_front();
-          } else if (write_chunk != nullptr && write_chunk->count() > 0) {
-            work = std::move(write_chunk);
-          }
-          if (work != nullptr) {
-            count = work->count();
-            queued -= count;
-            slow_queued.store(queued, std::memory_order_release);
-            in_flight = true;
-            did_work = true;
-          }
-          if (space_waiters > 0) space_cv.notify_all();
-        }
-        if (work != nullptr) {
-          const std::size_t ok_count = count;
-          const std::size_t fail_count = ProcessStoredBatch(
-              work->records.get() + work->begin, count, records, views_store, single_views);
-          // 逐条处理时失败数可能少于 count；再按是否回退精确统计。
-          ReleaseChunk(*work);
-          bool recycle = false;
-          {
-            std::lock_guard<std::mutex> lock(mutex);
-            in_flight = false;
-            // ProcessStoredBatch 返回失败条数（File/Flat 批量失败时整批算失败）。
-            written += (fail_count > ok_count ? 0 : ok_count - fail_count);
-            failed += fail_count;
-            if (chunk_pool.size() < 64) {
-              chunk_pool.push_back(std::move(work));
-              recycle = true;
-            }
-            if (empty_locked() && idle_waiters > 0) idle_cv.notify_all();
-          }
-          if (!recycle) work.reset();
-        }
-      }
-      if (failed_fast_local != 0) {
-        failed_fast.store(failed_fast_local, std::memory_order_relaxed);
-      }
-      if (did_work) {
-        // Flush 等待者存在且此刻已经清空时通知（正常写入路径该原子为 0，几乎零开销）。
-        if (idle_waiters.load(std::memory_order_relaxed) > 0 && slow_queued.load(std::memory_order_relaxed) == 0 &&
-            !FastHasData()) {
-          std::lock_guard<std::mutex> lock(mutex);
-          if (idle_waiters.load(std::memory_order_relaxed) > 0 && empty_locked() && !in_flight && !FastHasData()) {
-            idle_cv.notify_all();
-          }
-        }
-        continue;
-      }
-      if (closed.load(std::memory_order_acquire)) {
-        // 关闭前已通过上面的分支处理完所有快/慢队列数据。
-        return;
-      }
-      // 3) 空闲等待：不做忙轮询/退避自旋；直接持锁休眠，累到 kWakeBatch 或
-      // Flush/Close/慢路径/1ms 超时才被唤醒，避免与生产者争用缓存行。
-      {
-        std::unique_lock<std::mutex> lock(mutex);
-        worker_sleeping = true;
-        fast_sleeping.store(true, std::memory_order_release);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        auto pred = [this] {
-          return closed.load(std::memory_order_acquire) || has_data_locked() ||
-                 slow_queued.load(std::memory_order_acquire) > 0 ||
-                 idle_waiters.load(std::memory_order_acquire) > 0 ||
-                 FastPendingAtLeast(kWakeBatch);
-        };
-        if (pred()) {
-          worker_sleeping = false;
-          fast_sleeping.store(false, std::memory_order_release);
-          continue;
-        }
-        work_cv.wait_for(lock, std::chrono::milliseconds(1), pred);
-        worker_sleeping = false;
-        fast_sleeping.store(false, std::memory_order_release);
-      }
-    }
-  }
-};
-
-AsyncSink::AsyncSink(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
-AsyncSink::~AsyncSink() { Close(); }
-
-Result<std::shared_ptr<AsyncSink>> AsyncSink::Create(std::shared_ptr<Sink> inner) {
-  return Create(std::move(inner), Options{});
-}
-
-Result<std::shared_ptr<AsyncSink>> AsyncSink::Create(std::shared_ptr<Sink> inner,
-                                                     Options options) {
-  if (inner == nullptr || options.capacity == 0) return uvpp::Error(UV_EINVAL);
-  auto impl = std::make_unique<Impl>(std::move(inner), options);
-  auto* raw = impl.get();
-  std::shared_ptr<AsyncSink> sink(new AsyncSink(std::move(impl)));
-  raw->worker = std::thread([raw] { raw->Run(); });
-  return sink;
-}
-
-int AsyncSink::Write(const Record& record) noexcept {
-  if (impl_ == nullptr) return UV_EINVAL;
-  Impl* impl = impl_.get();
-  if (impl->closed.load(std::memory_order_acquire)) return UV_ECANCELED;
-  if (impl->fast_enabled) {
-    struct FastCache {
-      const Impl* impl = nullptr;
-      std::uint64_t id = 0;
-      Impl::FastProducer* producer = nullptr;
-    };
-    thread_local FastCache cache;
-    Impl::FastProducer* fp = nullptr;
-    if (cache.impl == impl && cache.id == impl->id) {
-      fp = cache.producer;
-    } else {
-      fp = impl->AcquireFastProducer();
-      cache.impl = impl;
-      cache.id = impl->id;
-      cache.producer = fp;
-    }
-    if (fp != nullptr) {
-      return impl->FastPush(fp, record);
-    }
-  }
-  bool wake_worker = false;
-  {
-    std::unique_lock<std::mutex> lock(impl->mutex);
-    if (impl->closed.load(std::memory_order_acquire)) return UV_ECANCELED;
-    while (impl->queued >= impl->options.capacity) {
-      switch (impl->options.overflow) {
-        case Overflow::kDropNewest:
-          ++impl->dropped;
-          return 0;
-        case Overflow::kDropOldest: {
-          ++impl->dropped;
-          bool dropped_one = false;
-          while (!impl->chunks.empty()) {
-            auto& front = impl->chunks.front();
-            if (front->begin < front->end) {
-              Impl::ClearRecordForReuse(front->records[front->begin]);
-              ++front->begin;
-              --impl->queued;
-              dropped_one = true;
-              if (front->begin == front->end) {
-                impl->chunks.pop_front();
-              }
-              break;
-            }
-            impl->chunks.pop_front();
-          }
-          if (!dropped_one && impl->write_chunk != nullptr && impl->write_chunk->count() > 0) {
-            Impl::ClearRecordForReuse(impl->write_chunk->records[impl->write_chunk->begin]);
-            ++impl->write_chunk->begin;
-            --impl->queued;
-            dropped_one = true;
-            if (impl->write_chunk->begin == impl->write_chunk->end) {
-              impl->write_chunk->begin = impl->write_chunk->end = 0;
-            }
-          }
-          (void)dropped_one;
-          break;
-        }
-        case Overflow::kBlock: {
-          ++impl->space_waiters;
-          if (impl->options.block_timeout_ms == 0) {
-            impl->space_cv.wait(lock, [this, impl] {
-              return impl->closed.load(std::memory_order_acquire) ||
-                     impl->queued < impl->options.capacity;
-            });
-          } else {
-            impl->space_cv.wait_for(lock, std::chrono::milliseconds(impl->options.block_timeout_ms),
-                                    [this, impl] {
-                                      return impl->closed.load(std::memory_order_acquire) ||
-                                             impl->queued < impl->options.capacity;
-                                    });
-          }
-          --impl->space_waiters;
-          if (impl->closed.load(std::memory_order_acquire)) return UV_ECANCELED;
-          if (impl->queued >= impl->options.capacity) {
-            ++impl->dropped;
-            return 0;
-          }
-          break;
-        }
-      }
-      if (impl->options.overflow != Overflow::kBlock ||
-          impl->queued < impl->options.capacity) {
-        break;
-      }
-    }
-    if (impl->write_chunk == nullptr) {
-      impl->write_chunk = impl->AcquireChunkLocked();
-    } else if (impl->write_chunk->end == Impl::kChunk) {
-      impl->chunks.push_back(std::move(impl->write_chunk));
-      impl->write_chunk = impl->AcquireChunkLocked();
-    }
-    Impl::Chunk& chunk = *impl->write_chunk;
-    CopyRecordInto(record, chunk.records[chunk.end]);
-    ++chunk.end;
-    ++impl->queued;
-    ++impl->enqueued;
-    impl->slow_queued.store(impl->queued, std::memory_order_release);
-    impl->pushed.store(impl->enqueued, std::memory_order_release);
-    wake_worker = impl->worker_sleeping;
-    if (wake_worker) impl->worker_sleeping = false;
-  }
-  if (wake_worker) impl->work_cv.notify_one();
-  return 0;
-}
-
-namespace {
-void FlushWrappedSink(Sink* sink) noexcept {
-  if (sink == nullptr) return;
-  if (auto* file = dynamic_cast<FileSink*>(sink)) file->Flush();
-  else if (auto* console = dynamic_cast<ConsoleSink*>(sink)) console->Flush();
-  else if (auto* flat = dynamic_cast<FlatFileSink*>(sink)) flat->Flush();
-  else if (auto* mmap = dynamic_cast<MmapSink*>(sink)) (void)mmap->Flush();
-  else if (auto* multi = dynamic_cast<MultiSink*>(sink)) multi->Flush();
-  else if (auto* async = dynamic_cast<AsyncSink*>(sink)) async->Flush();
-  else if (auto* router = dynamic_cast<RouterSink*>(sink)) router->Flush();
-}
-}  // namespace
-
-void AsyncSink::Flush() noexcept {
-  if (impl_ == nullptr) return;
-  Impl* impl = impl_.get();
-  {
-    std::unique_lock<std::mutex> lock(impl->mutex);
-    ++impl->idle_waiters;
-    impl->work_cv.notify_all();
-    impl->idle_cv.wait(lock, [impl] {
-      return impl->empty_locked() && !impl->in_flight && !impl->FastHasData();
-    });
-    --impl->idle_waiters;
-  }
-  FlushWrappedSink(impl->inner.get());
-}
-
-void AsyncSink::Close() noexcept {
-  if (impl_ == nullptr) return;
-  Impl* impl = impl_.get();
-  {
-    std::lock_guard<std::mutex> lock(impl->mutex);
-    impl->closed.store(true, std::memory_order_release);
-  }
-  impl->fast_sleeping.store(false, std::memory_order_relaxed);
-  impl->work_cv.notify_all();
-  impl->space_cv.notify_all();
-  if (impl->worker.joinable()) impl->worker.join();
-}
-
-AsyncSink::AsyncStats AsyncSink::stats() const noexcept {
-  AsyncStats out;
-  if (impl_ == nullptr) return out;
-  Impl* impl = impl_.get();
-  {
-    std::lock_guard<std::mutex> lock(impl->mutex);
-    out.enqueued = impl->enqueued;
-    out.dropped = impl->dropped;
-    out.written = impl->written;
-    out.failed = impl->failed;
-    out.queue_depth = impl->queued;
-  }
-  const std::size_t pc = impl->producer_count.load(std::memory_order_acquire);
-  std::uint64_t fast_enqueued = 0;
-  std::uint64_t fast_head = 0;
-  std::uint64_t fast_dropped = 0;
-  for (std::size_t i = 0; i < pc; ++i) {
-    Impl::FastProducer* p = impl->producers[i];
-    const std::uint64_t tail = p->tail.load(std::memory_order_acquire);
-    const std::uint64_t head = p->head.load(std::memory_order_acquire);
-    fast_enqueued += tail;
-    fast_head += head;
-    fast_dropped += p->dropped.load(std::memory_order_relaxed);
-    out.queue_depth += static_cast<std::size_t>(tail - head);
-  }
-  const std::uint64_t fast_failed = impl->failed_fast.load(std::memory_order_relaxed);
-  out.enqueued += fast_enqueued;
-  out.dropped += fast_dropped;
-  out.failed += fast_failed;
-  out.written += fast_head >= fast_failed ? fast_head - fast_failed : 0;
-  return out;
-}
-
-// ---------------------------------------------------------------------------
-// MultiSink / CallbackSink
-// ---------------------------------------------------------------------------
-MultiSink::MultiSink(std::vector<std::shared_ptr<Sink>> sinks) : sinks_(std::move(sinks)) {}
-
-void MultiSink::Add(std::shared_ptr<Sink> sink) {
-  if (sink == nullptr) return;
-  std::lock_guard<std::mutex> lock(mutex_);
-  sinks_.push_back(std::move(sink));
-}
-
-std::size_t MultiSink::size() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return sinks_.size();
-}
-
-int MultiSink::Write(const Record& record) noexcept {
-  std::vector<std::shared_ptr<Sink>> sinks;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    sinks = sinks_;
-  }
-  int first_error = 0;
-  for (const auto& sink : sinks) {
-    if (sink == nullptr) continue;
-    const int rc = sink->Write(record);
-    if (rc != 0 && first_error == 0) first_error = rc;
-  }
-  return first_error;
-}
-
-void MultiSink::Flush() noexcept {
-  std::vector<std::shared_ptr<Sink>> sinks;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    sinks = sinks_;
-  }
-  for (const auto& sink : sinks) {
-    if (auto* file = dynamic_cast<FileSink*>(sink.get())) file->Flush();
-    else if (auto* console = dynamic_cast<ConsoleSink*>(sink.get())) console->Flush();
-    else if (auto* async = dynamic_cast<AsyncSink*>(sink.get())) async->Flush();
-    else if (auto* multi = dynamic_cast<MultiSink*>(sink.get())) multi->Flush();
-  }
-}
-
-CallbackSink::CallbackSink(RecordCallback callback) : callback_(std::move(callback)) {}
-CallbackSink::CallbackSink(StoredRecordCallback callback)
-    : stored_callback_(std::move(callback)) {}
-
-int CallbackSink::Write(const Record& record) noexcept {
-  if (callback_) {
-    callback_(record);
-    return 0;
-  }
-  if (stored_callback_) {
-    StoredRecord stored = CopyRecord(record);
-    stored_callback_(stored);
-    return 0;
-  }
-  return 0;
-}
-
-// ---------------------------------------------------------------------------
-// 平台 Sink
-// ---------------------------------------------------------------------------
-Result<std::shared_ptr<AndroidLogSink>> AndroidLogSink::Create(std::string tag) {
-  if (tag.empty()) return uvpp::Error(UV_EINVAL);
-  return std::shared_ptr<AndroidLogSink>(new AndroidLogSink(std::move(tag)));
-}
-
-int AndroidLogSink::Write(const Record& record) noexcept {
-#if defined(__ANDROID__)
-  int prio = ANDROID_LOG_INFO;
-  switch (record.level) {
-    case Level::kTrace:
-      prio = ANDROID_LOG_VERBOSE;
-      break;
-    case Level::kDebug:
-      prio = ANDROID_LOG_DEBUG;
-      break;
-    case Level::kInfo:
-      prio = ANDROID_LOG_INFO;
-      break;
-    case Level::kWarn:
-      prio = ANDROID_LOG_WARN;
-      break;
-    case Level::kError:
-      prio = ANDROID_LOG_ERROR;
-      break;
-    case Level::kFatal:
-      prio = ANDROID_LOG_FATAL;
-      break;
-  }
-  const std::string msg(record.message);
-  __android_log_write(prio, tag_.c_str(), msg.c_str());
-  return 0;
-#else
-  (void)record;
-  return UV_ENOTSUP;
-#endif
-}
-
-Result<std::shared_ptr<AppleLogSink>> AppleLogSink::Create(std::string subsystem) {
-  if (subsystem.empty()) return uvpp::Error(UV_EINVAL);
-  return std::shared_ptr<AppleLogSink>(new AppleLogSink(std::move(subsystem)));
-}
-
-int AppleLogSink::Write(const Record& record) noexcept {
-#if defined(__APPLE__)
-  os_log_type_t type = OS_LOG_TYPE_DEFAULT;
-  switch (record.level) {
-    case Level::kTrace:
-    case Level::kDebug:
-      type = OS_LOG_TYPE_DEBUG;
-      break;
-    case Level::kInfo:
-      type = OS_LOG_TYPE_INFO;
-      break;
-    case Level::kWarn:
-    case Level::kError:
-      type = OS_LOG_TYPE_ERROR;
-      break;
-    case Level::kFatal:
-      type = OS_LOG_TYPE_FAULT;
-      break;
-  }
-  os_log_with_type(OS_LOG_DEFAULT, type, "[%{public}s] %{public}.*s", record.tag == nullptr ? "" : record.tag,
-                   static_cast<int>(record.message.size()), record.message.data());
-  return 0;
-#else
-  (void)record;
-  return UV_ENOTSUP;
-#endif
-}
-
-Result<std::shared_ptr<DebugOutputSink>> DebugOutputSink::Create() {
-  return std::shared_ptr<DebugOutputSink>(new DebugOutputSink());
-}
-
-int DebugOutputSink::Write(const Record& record) noexcept {
-#if defined(_WIN32)
-  std::string line = "[";
-  line += record.tag == nullptr ? "" : record.tag;
-  line += "] ";
-  line.append(record.message.data(), record.message.size());
-  line += "\n";
-  OutputDebugStringA(line.c_str());
-  return 0;
-#else
-  (void)record;
-  return UV_ENOTSUP;
-#endif
-}
-
-Result<std::shared_ptr<SyslogSink>> SyslogSink::Create(std::string ident) {
-#if defined(__unix__) || defined(__APPLE__)
-  if (ident.empty()) return uvpp::Error(UV_EINVAL);
-  return std::shared_ptr<SyslogSink>(new SyslogSink(std::move(ident)));
-#else
-  (void)ident;
-  return uvpp::Error(UV_ENOTSUP);
-#endif
-}
-
-int SyslogSink::Write(const Record& record) noexcept {
-#if defined(__unix__) || defined(__APPLE__)
-  int prio = LOG_INFO;
-  switch (record.level) {
-    case Level::kTrace:
-    case Level::kDebug:
-      prio = LOG_DEBUG;
-      break;
-    case Level::kInfo:
-      prio = LOG_INFO;
-      break;
-    case Level::kWarn:
-      prio = LOG_WARNING;
-      break;
-    case Level::kError:
-      prio = LOG_ERR;
-      break;
-    case Level::kFatal:
-      prio = LOG_CRIT;
-      break;
-  }
-  openlog(ident_.c_str(), LOG_PID | LOG_NDELAY, LOG_USER);
-  std::string msg(record.message);
-  syslog(prio, "%s", msg.c_str());
-  return 0;
-#else
-  (void)record;
-  return UV_ENOTSUP;
-#endif
-}
-
-// ---------------------------------------------------------------------------
 // Logger::Configure / Logger::config 与内部 FormatterSink
 // ---------------------------------------------------------------------------
 namespace {
@@ -2378,10 +1951,33 @@ LoggerConfig Logger::config() const {
 // ---------------------------------------------------------------------------
 namespace {
 
+class FanoutSink final : public Sink {
+ public:
+  explicit FanoutSink(std::vector<std::shared_ptr<Sink>> sinks) : sinks_(std::move(sinks)) {}
+  int Write(const Record& record) noexcept override {
+    int first_error = 0;
+    for (const auto& sink : sinks_) {
+      if (sink == nullptr) continue;
+      const int rc = sink->Write(record);
+      if (rc != 0 && first_error == 0) first_error = rc;
+    }
+    return first_error;
+  }
+  void Flush() noexcept {
+    for (const auto& sink : sinks_) {
+      if (auto* file = dynamic_cast<FileSink*>(sink.get())) file->Flush();
+      else if (auto* console = dynamic_cast<ConsoleSink*>(sink.get())) console->Flush();
+    }
+  }
+
+ private:
+  std::vector<std::shared_ptr<Sink>> sinks_;
+};
+
 struct DefaultPipeline {
   std::mutex mutex;
   std::vector<std::shared_ptr<Sink>> children;
-  std::shared_ptr<MultiSink> root;
+  std::shared_ptr<FanoutSink> root;
   std::size_t console_index = static_cast<std::size_t>(-1);
   ConsoleSink::Options console_options;
   Level level = Level::kInfo;
@@ -2392,7 +1988,7 @@ struct DefaultPipeline {
       Default().SetSink(nullptr);
       return;
     }
-    root = std::make_shared<MultiSink>(children);
+    root = std::make_shared<FanoutSink>(children);
     Default().SetSink(root);
   }
 };
@@ -2477,8 +2073,8 @@ Result<void> AddConsole(ConsoleSink::Options options) {
   return {};
 }
 
-Result<void> AddFile(const std::string& path, FileSink::Options options) {
-  options.path = path;
+Result<void> AddFile(const std::string& directory, FileSink::Options options) {
+  options.directory = directory;
   if (options.pattern.empty() && !options.json && !options.otel_json) {
     options.pattern = PatternForPreset(Preset::kDefault);
   }
@@ -2487,16 +2083,6 @@ Result<void> AddFile(const std::string& path, FileSink::Options options) {
   auto& pipeline = Pipeline();
   std::lock_guard<std::mutex> lock(pipeline.mutex);
   pipeline.children.push_back(*sink);
-  pipeline.ApplyLocked();
-  return {};
-}
-
-Result<void> AddCallback(RecordCallback callback) {
-  if (!callback) return uvpp::Error(UV_EINVAL);
-  auto sink = std::make_shared<CallbackSink>(std::move(callback));
-  auto& pipeline = Pipeline();
-  std::lock_guard<std::mutex> lock(pipeline.mutex);
-  pipeline.children.push_back(sink);
   pipeline.ApplyLocked();
   return {};
 }

@@ -16,12 +16,16 @@
 
 #include <uvpp/observability/log.h>
 #include <uvpp/observability/log_format.h>
-#include <uvpp/observability/log_mmap.h>
 #include <uvpp/observability/log_route.h>
 #include <uvpp/observability/log_sinks.h>
 #include <uvpp/uvpp.h>
 
 #include "test_framework.h"
+
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -131,22 +135,14 @@ UVPP_TEST(log_route, process_name_default_validation_and_record_field) {
     CHECK_TRUE(records[0].process_id != 0);
   }
 
-  // AsyncSink 走 CopyRecord/ViewStored 往返，process_name 必须保留
-  auto inner = std::make_shared<MemorySink>();
-  auto queued = AsyncSink::Create(inner);
-  CHECK_TRUE(queued);
-  if (queued) {
-    Logger async_logger(Level::kTrace);
-    async_logger.SetSink(*queued);
-    CHECK_EQ(async_logger.Info("conn.link", "queued-line"), 0);
-    (*queued)->Flush();
-    const auto queued_records = inner->records();
-    CHECK_EQ(queued_records.size(), std::size_t{1});
-    if (queued_records.size() == 1) {
-      CHECK_EQ(queued_records[0].process_name, std::string("worker"));
-    }
-    (*queued)->Close();
-  }
+  // CopyRecord 往返必须保留 process_name
+  Record record{};
+  record.tag = "conn.link";
+  record.message = "copied-line";
+  record.process_name = ProcessName();
+  const StoredRecord copied = CopyRecord(record);
+  CHECK_EQ(copied.process_name, std::string("worker"));
+  CHECK_EQ(copied.message, std::string("copied-line"));
 
   CHECK_TRUE(SetProcessName("main"));
 }
@@ -282,27 +278,38 @@ UVPP_TEST(log_route, router_sink_first_match_exclusive_and_fallback) {
   }
 }
 
-UVPP_TEST(log_route, open_file_destination_expands_template_creates_dirs_and_wraps_async) {
+UVPP_TEST(log_route, open_file_destination_expands_template_and_flat_layout) {
   const auto root = UniqueDir("filedest");
   CHECK_TRUE(SetProcessName("worker"));
   FileSink::Options options;
-  options.path = (root / "{process}" / "conn-{date:%Y}.log").string();
+  options.directory = (root / "{process}").string();
+  options.module = "conn";
   options.pattern = "{process}|{module}|{message}";
   options.flush_each = true;
-  auto created = OpenFileDestination(options, /*async_=*/true);
+  auto created = OpenFileDestination(options);
   CHECK_TRUE(created);
   if (created) {
     Logger logger(Level::kTrace);
     logger.SetSink(*created);
     CHECK_EQ(logger.Info("conn.link", "hello-file"), 0);
-    auto* queued = dynamic_cast<AsyncSink*>(created->get());
-    CHECK_TRUE(queued != nullptr);
-    if (queued != nullptr) queued->Flush();
+    auto* durable = dynamic_cast<FileSink*>(created->get());
+    CHECK_TRUE(durable != nullptr);
+    if (durable != nullptr) {
+      durable->Flush();
+      CHECK_TRUE(durable->stats().dropped == 0);
+    }
 
-    const std::filesystem::path file = root / "worker" / ("conn-" + CurrentYear() + ".log");
-    CHECK_TRUE(std::filesystem::exists(file));
-    const std::string content = ReadFile(file);
+    const std::filesystem::path dir = root / "worker";
+    CHECK_TRUE(std::filesystem::is_directory(dir));
+    const std::string prefix = "conn.worker." + CurrentDate() + ".";
+    const std::string content = ReadLogFiles(dir, prefix);
     CHECK_TRUE(content.find("worker|conn.link|hello-file") != std::string::npos);
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+      const std::string name = entry.path().filename().string();
+      if (!name.empty() && name[0] == '.') continue;
+      CHECK_TRUE(name.rfind(prefix, 0) == 0);
+      CHECK_TRUE(name.size() > 4 && name.substr(name.size() - 4) == ".log");
+    }
   }
   CHECK_TRUE(SetProcessName("main"));
   RemoveDir(root);
@@ -314,28 +321,24 @@ UVPP_TEST(log_route, setup_process_logger_routes_process_and_module) {
   options.process_name = "worker";
   options.min_level = Level::kTrace;
   options.directory = root.string();
-  options.default_flat.file.flush_each = true;
+  options.default_file.flush_each = true;
 
   RouteSpec main_conn;
   main_conn.process = "main";
   main_conn.modules = {"conn."};
-  main_conn.kind = RouteKind::kFlat;
-  main_conn.flat.file.flush_each = true;
+  main_conn.file.flush_each = true;
 
   RouteSpec conn;
   conn.modules = {"conn."};
-  conn.kind = RouteKind::kFlat;
-  conn.flat.file.pattern = "{process}|{module}|{message}";
-  conn.flat.file.flush_each = true;
+  conn.file.pattern = "{process}|{module}|{message}";
+  conn.file.flush_each = true;
 
   RouteSpec msg;
   msg.modules = {"msg."};
-  msg.kind = RouteKind::kFlat;
-  msg.flat.file.json = true;
-  msg.flat.file.flush_each = true;
+  msg.file.json = true;
+  msg.file.flush_each = true;
 
   options.routes = {main_conn, conn, msg};
-  options.async = true;
   auto setup = SetupProcessLogger(options);
   CHECK_TRUE(setup);
   if (!setup) return;
@@ -347,7 +350,7 @@ UVPP_TEST(log_route, setup_process_logger_routes_process_and_module) {
   CHECK_EQ(UVPP_LOG_INFO("msg.push", "m-line"), 0);
   CHECK_EQ(UVPP_LOG_INFO("live.room", "l-line"), 0);
 
-  handle.Flush();  // 通过句柄刷新所有 AsyncSink 与底层 FlatFileSink
+  handle.Flush();  // 刷新所有 FileSink 的 mmap WAL 与后台压缩队列
 
   const ProcessLoggerStats live = handle.stats();
   CHECK_EQ(live.router.routed, std::uint64_t{2});
@@ -359,14 +362,13 @@ UVPP_TEST(log_route, setup_process_logger_routes_process_and_module) {
   bool saw_default = false;
   for (const ProcessLogDestinationStats& dst : live.destinations) {
     CHECK_EQ(dst.process, std::string("worker"));
-    CHECK_EQ(static_cast<int>(dst.kind), static_cast<int>(RouteKind::kFlat));
-    CHECK_TRUE(dst.has_flat);
-    CHECK_FALSE(dst.has_mmap);
-    CHECK_EQ(dst.flat.written, std::uint64_t{1});
-    CHECK_EQ(dst.flat.failed, std::uint64_t{0});
-    CHECK_EQ(dst.flat.quota_bytes, std::uint64_t{3u << 20});
-    CHECK_TRUE(dst.flat.active_files >= 1);
-    CHECK_TRUE(dst.flat.active_bytes > 0);
+    CHECK_EQ(dst.file.enqueued, std::uint64_t{1});
+    CHECK_EQ(dst.file.flushed, std::uint64_t{1});
+    CHECK_EQ(dst.file.written, std::uint64_t{1});
+    CHECK_EQ(dst.file.failed, std::uint64_t{0});
+    CHECK_EQ(dst.file.quota_bytes, std::uint64_t{3u << 20});
+    CHECK_TRUE(dst.file.active_files >= 1);
+    CHECK_TRUE(dst.file.active_bytes > 0);
     if (dst.module == "conn") saw_conn = true;
     if (dst.module == "msg") saw_msg = true;
     if (dst.module == "default") saw_default = true;
@@ -383,13 +385,18 @@ UVPP_TEST(log_route, setup_process_logger_routes_process_and_module) {
   CHECK_TRUE(std::filesystem::exists(msg_file));
   CHECK_TRUE(std::filesystem::exists(default_file));
 
-  // 所有日志直接平铺在根目录下，没有子目录。
-  std::size_t regular_files = 0;
+  // 所有日志直接平铺在根目录下，没有子目录；隐藏的 .mmap 是持久化 WAL 缓存。
+  std::size_t log_files = 0;
+  std::size_t mmap_files = 0;
   for (const auto& entry : std::filesystem::directory_iterator(root)) {
     CHECK_FALSE(entry.is_directory());
-    if (entry.is_regular_file()) ++regular_files;
+    if (!entry.is_regular_file()) continue;
+    const std::string name = entry.path().filename().string();
+    if (name.size() > 5 && name.substr(name.size() - 5) == ".mmap") ++mmap_files;
+    else ++log_files;
   }
-  CHECK_EQ(regular_files, std::size_t{3});
+  CHECK_EQ(log_files, std::size_t{3});
+  CHECK_EQ(mmap_files, std::size_t{3});
 
   const std::string conn_log = ReadFile(conn_file);
   CHECK_TRUE(conn_log.find("worker|conn.link|c-line") != std::string::npos);
@@ -417,7 +424,7 @@ UVPP_TEST(log_route, setup_process_logger_routes_process_and_module) {
 UVPP_TEST(log_route, flat_file_sink_flat_name_rotation_quota_and_zip) {
   const auto root = UniqueDir("flatquota");
   CHECK_TRUE(SetProcessName("worker"));
-  FlatFileSink::Options options;
+  FileSink::Options options;
   options.directory = root.string();
   options.module = "a";
   options.process = "b";
@@ -425,9 +432,9 @@ UVPP_TEST(log_route, flat_file_sink_flat_name_rotation_quota_and_zip) {
   options.quota_bytes = 230;
   options.compress_old = true;
   options.max_archives = 2;
-  options.file.pattern = "{message}";
-  options.file.flush_each = true;
-  auto created = FlatFileSink::Create(options);
+  options.pattern = "{message}";
+  options.flush_each = true;
+  auto created = FileSink::Create(options);
   CHECK_TRUE(created);
   if (!created) return;
 
@@ -437,11 +444,11 @@ UVPP_TEST(log_route, flat_file_sink_flat_name_rotation_quota_and_zip) {
     CHECK_EQ(logger.Info("conn.a", payload + std::to_string(i)), 0);
   }
   (*created)->Flush();  // 等待后台压缩队列排空
-  const FlatFileSink::Stats stats = (*created)->stats();
+  const FileSink::Stats stats = (*created)->stats();
   CHECK_EQ(stats.written, std::uint64_t{40});
   CHECK_EQ(stats.failed, std::uint64_t{0});
   CHECK_EQ(stats.compress_failed, std::uint64_t{0});
-  CHECK_TRUE(stats.rotated > 0);
+  CHECK_TRUE(stats.rotations > 0);
   CHECK_TRUE(stats.compressed > 0);
 
   const std::string date = CurrentDate();
@@ -453,6 +460,7 @@ UVPP_TEST(log_route, flat_file_sink_flat_name_rotation_quota_and_zip) {
   for (const auto& entry : std::filesystem::directory_iterator(root)) {
     CHECK_FALSE(entry.is_directory());
     const std::string name = entry.path().filename().string();
+    if (!name.empty() && name[0] == '.') continue;
     CHECK_TRUE(name.rfind(prefix, 0) == 0);
     CHECK_TRUE(name.find(".tmp") == std::string::npos);
     const std::string ext = name.size() > 8 ? name.substr(name.size() - 8) : name;
@@ -488,15 +496,15 @@ UVPP_TEST(log_route, flat_file_sink_flat_name_rotation_quota_and_zip) {
 UVPP_TEST(log_route, flat_file_sink_deletes_old_logs_without_compression) {
   const auto root = UniqueDir("flatdel");
   CHECK_TRUE(SetProcessName("worker"));
-  FlatFileSink::Options options;
+  FileSink::Options options;
   options.directory = root.string();
   options.module = "mod";
   options.process = "worker";
   options.file_bytes = 100;
   options.quota_bytes = 200;
   options.compress_old = false;
-  options.file.pattern = "{message}";
-  auto created = FlatFileSink::Create(options);
+  options.pattern = "{message}";
+  auto created = FileSink::Create(options);
   CHECK_TRUE(created);
   if (!created) return;
   Logger logger(Level::kTrace, created->get());
@@ -504,7 +512,8 @@ UVPP_TEST(log_route, flat_file_sink_deletes_old_logs_without_compression) {
   for (int i = 0; i < 30; ++i) {
     CHECK_EQ(logger.Info("x", payload + std::to_string(i)), 0);
   }
-  const FlatFileSink::Stats stats = (*created)->stats();
+  (*created)->Flush();
+  const FileSink::Stats stats = (*created)->stats();
   CHECK_EQ(stats.written, std::uint64_t{30});
   CHECK_EQ(stats.failed, std::uint64_t{0});
   CHECK_EQ(stats.compressed, std::uint64_t{0});
@@ -514,6 +523,7 @@ UVPP_TEST(log_route, flat_file_sink_deletes_old_logs_without_compression) {
   for (const auto& entry : std::filesystem::directory_iterator(root)) {
     CHECK_FALSE(entry.is_directory());
     const std::string name = entry.path().filename().string();
+    if (!name.empty() && name[0] == '.') continue;
     CHECK_TRUE(name.find(".zip") == std::string::npos);
     CHECK_TRUE(name.find(".tmp") == std::string::npos);
     CHECK_TRUE(entry.file_size() <= 100);
@@ -530,7 +540,7 @@ UVPP_TEST(log_route, flat_file_sink_100b_file_230b_quota_exact_generations) {
   // 230B 活跃配额 → 只保留最后 2 个未压缩 .log（82+82=164 ≤ 230），前 18 个变成 .log.zip。
   const auto root = UniqueDir("flatexact");
   CHECK_TRUE(SetProcessName("worker"));
-  FlatFileSink::Options options;
+  FileSink::Options options;
   options.directory = root.string();
   options.module = "a";
   options.process = "b";
@@ -538,9 +548,9 @@ UVPP_TEST(log_route, flat_file_sink_100b_file_230b_quota_exact_generations) {
   options.quota_bytes = 230;
   options.compress_old = true;
   options.max_archives = 0;  // 不限归档保留数
-  options.file.pattern = "{message}";
-  options.file.flush_each = true;
-  auto created = FlatFileSink::Create(options);
+  options.pattern = "{message}";
+  options.flush_each = true;
+  auto created = FileSink::Create(options);
   CHECK_TRUE(created);
   if (!created) return;
 
@@ -550,7 +560,7 @@ UVPP_TEST(log_route, flat_file_sink_100b_file_230b_quota_exact_generations) {
     CHECK_EQ(logger.Info("conn.a", payload + std::to_string(i)), 0);
   }
   (*created)->Flush();  // 等待后台压缩队列排空
-  const FlatFileSink::Stats stats = (*created)->stats();
+  const FileSink::Stats stats = (*created)->stats();
   CHECK_EQ(stats.written, std::uint64_t{40});
   CHECK_EQ(stats.failed, std::uint64_t{0});
   CHECK_EQ(stats.compress_failed, std::uint64_t{0});
@@ -570,6 +580,7 @@ UVPP_TEST(log_route, flat_file_sink_100b_file_230b_quota_exact_generations) {
   std::uint64_t active_bytes = 0;
   for (const auto& entry : std::filesystem::directory_iterator(root)) {
     const std::string name = entry.path().filename().string();
+    if (!name.empty() && name[0] == '.') continue;
     if (name == prefix + "19.log" || name == prefix + "20.log") {
       ++active_logs;
       active_bytes += entry.file_size();
@@ -592,34 +603,35 @@ UVPP_TEST(log_route, flat_file_sink_enforces_lowered_quota_on_startup) {
   // Create 时应立即把旧文件回收成 .log.zip，只留下 .19.log/.20.log（82+82=164）。
   const auto root = UniqueDir("flatstartup");
   CHECK_TRUE(SetProcessName("worker"));
-  FlatFileSink::Options options;
+  FileSink::Options options;
   options.directory = root.string();
   options.module = "a";
   options.process = "b";
   options.file_bytes = 100;
   options.quota_bytes = 100000;  // 首次：不触发压缩
   options.compress_old = true;
-  options.file.pattern = "{message}";
+  options.pattern = "{message}";
   const std::string payload(38, 'x');
   {
-    auto first = FlatFileSink::Create(options);
+    auto first = FileSink::Create(options);
     CHECK_TRUE(first);
     if (!first) return;
     Logger logger(Level::kTrace, first->get());
     for (int i = 0; i < 40; ++i) {
       CHECK_EQ(logger.Info("conn.a", payload + std::to_string(i)), 0);
     }
-    const FlatFileSink::Stats first_stats = (*first)->stats();
+    (*first)->Flush();
+    const FileSink::Stats first_stats = (*first)->stats();
     CHECK_EQ(first_stats.compressed, std::uint64_t{0});
-    CHECK_EQ(first_stats.rotated, std::uint64_t{19});
+    CHECK_EQ(first_stats.rotations, std::uint64_t{19});
     (*first)->Close();
   }
   options.quota_bytes = 230;
-  auto reopened = FlatFileSink::Create(options);
+  auto reopened = FileSink::Create(options);
   CHECK_TRUE(reopened);
   if (reopened) {
     (*reopened)->Flush();  // 等待启动回收产生的后台压缩队列排空
-    const FlatFileSink::Stats stats = (*reopened)->stats();
+    const FileSink::Stats stats = (*reopened)->stats();
     CHECK_EQ(stats.compressed, std::uint64_t{18});
     CHECK_EQ(stats.compress_failed, std::uint64_t{0});
     (*reopened)->Close();
@@ -630,6 +642,7 @@ UVPP_TEST(log_route, flat_file_sink_enforces_lowered_quota_on_startup) {
     std::uint64_t active_bytes = 0;
     for (const auto& entry : std::filesystem::directory_iterator(root)) {
       const std::string name = entry.path().filename().string();
+      if (!name.empty() && name[0] == '.') continue;
       if (name == prefix + "19.log" || name == prefix + "20.log") {
         ++active_logs;
         active_bytes += entry.file_size();
@@ -650,13 +663,13 @@ UVPP_TEST(log_route, flat_file_sink_enforces_lowered_quota_on_startup) {
 UVPP_TEST(log_route, flat_file_sink_accepts_dotted_process_name) {
   const auto root = UniqueDir("flatdot");
   CHECK_TRUE(SetProcessName("svc.worker"));
-  FlatFileSink::Options options;
+  FileSink::Options options;
   options.directory = root.string();
   options.module = "a";
   options.process = std::string(ProcessName());  // 含 '.' 的稳定进程名
-  options.file.pattern = "{message}";
-  options.file.flush_each = true;
-  auto created = FlatFileSink::Create(options);
+  options.pattern = "{message}";
+  options.flush_each = true;
+  auto created = FileSink::Create(options);
   CHECK_TRUE(created);
   if (!created) {
     CHECK_TRUE(SetProcessName("main"));
@@ -675,17 +688,17 @@ UVPP_TEST(log_route, flat_file_sink_accepts_dotted_process_name) {
 UVPP_TEST(log_route, flat_file_sink_resumes_existing_file_after_restart) {
   const auto root = UniqueDir("flatresume");
   CHECK_TRUE(SetProcessName("worker"));
-  FlatFileSink::Options options;
+  FileSink::Options options;
   options.directory = root.string();
   options.module = "a";
   options.process = "b";
   options.file_bytes = 64 * 1024;
   options.quota_bytes = 256 * 1024;
-  options.file.pattern = "{message}";
+  options.pattern = "{message}";
   const std::string date = CurrentDate();
   const std::filesystem::path file = root / ("a.b." + date + ".1.log");
   {
-    auto first = FlatFileSink::Create(options);
+    auto first = FileSink::Create(options);
     CHECK_TRUE(first);
     if (!first) return;
     Logger logger(Level::kTrace, first->get());
@@ -693,11 +706,11 @@ UVPP_TEST(log_route, flat_file_sink_resumes_existing_file_after_restart) {
     (*first)->Close();
   }
   {
-    auto second = FlatFileSink::Create(options);
+    auto second = FileSink::Create(options);
     CHECK_TRUE(second);
     if (!second) return;
-    const FlatFileSink::Stats before = (*second)->stats();
-    CHECK_EQ(before.rotated, std::uint64_t{0});
+    const FileSink::Stats before = (*second)->stats();
+    CHECK_EQ(before.rotations, std::uint64_t{0});
     Logger logger(Level::kTrace, second->get());
     CHECK_EQ(logger.Info("x", "second-line"), 0);
     (*second)->Flush();
@@ -715,7 +728,7 @@ UVPP_TEST(log_route, flat_file_sink_resumes_existing_file_after_restart) {
 UVPP_TEST(log_route, flat_file_sink_gzip_archive_and_stats) {
   const auto root = UniqueDir("flatgzip");
   CHECK_TRUE(SetProcessName("worker"));
-  FlatFileSink::Options options;
+  FileSink::Options options;
   options.directory = root.string();
   options.module = "a";
   options.process = "b";
@@ -725,9 +738,9 @@ UVPP_TEST(log_route, flat_file_sink_gzip_archive_and_stats) {
   options.archive_format = ArchiveFormat::kGzip;
   options.async_compress = false;  // 同步压缩路径
   options.max_archives = 0;
-  options.file.pattern = "{message}";
-  options.file.flush_each = true;
-  auto created = FlatFileSink::Create(options);
+  options.pattern = "{message}";
+  options.flush_each = true;
+  auto created = FileSink::Create(options);
   CHECK_TRUE(created);
   if (!created) return;
   Logger logger(Level::kTrace, created->get());
@@ -735,7 +748,7 @@ UVPP_TEST(log_route, flat_file_sink_gzip_archive_and_stats) {
   for (int i = 0; i < 40; ++i) {
     CHECK_EQ(logger.Info("conn.a", payload + std::to_string(i)), 0);
   }
-  const FlatFileSink::Stats stats = (*created)->stats();
+  const FileSink::Stats stats = (*created)->stats();
   CHECK_EQ(stats.written, std::uint64_t{40});
   CHECK_EQ(stats.compressed, std::uint64_t{18});
   CHECK_EQ(stats.compress_failed, std::uint64_t{0});
@@ -751,6 +764,7 @@ UVPP_TEST(log_route, flat_file_sink_gzip_archive_and_stats) {
   std::size_t zips = 0;
   for (const auto& entry : std::filesystem::directory_iterator(root)) {
     const std::string name = entry.path().filename().string();
+    if (!name.empty() && name[0] == '.') continue;
     CHECK_TRUE(name.rfind(prefix, 0) == 0);
     CHECK_TRUE(name.find(".tmp") == std::string::npos);
     if (name.size() > 7 && name.substr(name.size() - 7) == ".log.gz") {
@@ -777,7 +791,7 @@ UVPP_TEST(log_route, flat_file_sink_gzip_archive_and_stats) {
 UVPP_TEST(log_route, flat_file_sink_async_compression_drains_on_flush_and_close) {
   const auto root = UniqueDir("flatasync");
   CHECK_TRUE(SetProcessName("worker"));
-  FlatFileSink::Options options;
+  FileSink::Options options;
   options.directory = root.string();
   options.module = "a";
   options.process = "b";
@@ -787,8 +801,8 @@ UVPP_TEST(log_route, flat_file_sink_async_compression_drains_on_flush_and_close)
   options.archive_format = ArchiveFormat::kGzip;
   options.async_compress = true;  // 默认异步压缩
   options.max_archives = 2;
-  options.file.pattern = "{message}";
-  auto created = FlatFileSink::Create(options);
+  options.pattern = "{message}";
+  auto created = FileSink::Create(options);
   CHECK_TRUE(created);
   if (!created) return;
   Logger logger(Level::kTrace, created->get());
@@ -798,7 +812,7 @@ UVPP_TEST(log_route, flat_file_sink_async_compression_drains_on_flush_and_close)
   }
   // 写路径只入队不阻塞；Flush 等待后台压缩队列排空并完成 max_archives 清理。
   (*created)->Flush();
-  const FlatFileSink::Stats stats = (*created)->stats();
+  const FileSink::Stats stats = (*created)->stats();
   CHECK_EQ(stats.written, std::uint64_t{40});
   CHECK_EQ(stats.compress_failed, std::uint64_t{0});
   CHECK_EQ(stats.pending_compressions, std::uint64_t{0});
@@ -812,6 +826,7 @@ UVPP_TEST(log_route, flat_file_sink_async_compression_drains_on_flush_and_close)
   for (const auto& entry : std::filesystem::directory_iterator(root)) {
     CHECK_FALSE(entry.is_directory());
     const std::string name = entry.path().filename().string();
+    if (!name.empty() && name[0] == '.') continue;
     CHECK_TRUE(name.find(".tmp") == std::string::npos);
     ++files;
   }
@@ -824,10 +839,14 @@ UVPP_TEST(log_route, batch_write_and_async_sink_batching) {
   const auto root = UniqueDir("batch");
   CHECK_TRUE(SetProcessName("worker"));
 
-  // FileSink::WriteBatch：一次锁、一次 flush，多条输出完整。
+  // FileSink 平铺模式 WriteBatch：多条输出完整。
   {
     FileSink::Options options;
-    options.path = (root / "file" / "batch.log").string();
+    options.directory = (root / "file").string();
+    options.module = "batch";
+    options.process = "worker";
+    options.file_bytes = 256 * 1024;
+    options.quota_bytes = 1024 * 1024;
     options.pattern = "{message}";
     options.io_buffer_bytes = 8192;
     auto file = FileSink::Create(options);
@@ -848,7 +867,8 @@ UVPP_TEST(log_route, batch_write_and_async_sink_batching) {
     }
     CHECK_EQ((*file)->WriteBatch(records), 0);
     (*file)->Flush();
-    const std::string text = ReadFile(root / "file" / "batch.log");
+    (*file)->Close();
+    const std::string text = ReadLogFiles(root / "file", "batch.worker.");
     std::size_t newlines = 0;
     for (char c : text) newlines += c == '\n' ? 1 : 0;
     CHECK_EQ(newlines, std::size_t{100});
@@ -856,9 +876,9 @@ UVPP_TEST(log_route, batch_write_and_async_sink_batching) {
     CHECK_TRUE(text.find("file-batch-line-0") != std::string::npos);
   }
 
-  // FlatFileSink::WriteBatch：仍然按条执行轮转/配额，批量 flush。
+  // 统一 FileSink 平铺模式 WriteBatch：仍然按条执行轮转/配额。
   {
-    FlatFileSink::Options options;
+    FileSink::Options options;
     options.directory = (root / "flatbatch").string();
     options.module = "a";
     options.process = "b";
@@ -866,10 +886,10 @@ UVPP_TEST(log_route, batch_write_and_async_sink_batching) {
     options.quota_bytes = 2048;
     options.compress_old = true;
     options.archive_format = ArchiveFormat::kGzip;
-    options.file.pattern = "{message}";
-    options.file.flush_each = true;
-    options.file.io_buffer_bytes = 8192;
-    auto flat = FlatFileSink::Create(options);
+    options.pattern = "{message}";
+    options.flush_each = true;
+    options.io_buffer_bytes = 8192;
+    auto flat = FileSink::Create(options);
     CHECK_TRUE(flat);
     if (!flat) return;
     std::vector<std::string> msgs;
@@ -887,7 +907,7 @@ UVPP_TEST(log_route, batch_write_and_async_sink_batching) {
     }
     CHECK_EQ((*flat)->WriteBatch(records), 0);
     (*flat)->Flush();
-    const FlatFileSink::Stats stats = (*flat)->stats();
+    const FileSink::Stats stats = (*flat)->stats();
     CHECK_EQ(stats.written, std::uint64_t{50});
     CHECK_EQ(stats.failed, std::uint64_t{0});
     CHECK_EQ(stats.pending_compressions, std::uint64_t{0});
@@ -896,94 +916,48 @@ UVPP_TEST(log_route, batch_write_and_async_sink_batching) {
     (*flat)->Close();
   }
 
-  // AsyncSink 批量出队 + 批量写入内层 FlatFileSink。
-  {
-    FlatFileSink::Options options;
-    options.directory = (root / "asyncbatch").string();
-    options.module = "a";
-    options.process = "b";
-    options.file_bytes = 2048;
-    options.quota_bytes = 8192;
-    options.compress_old = true;
-    options.archive_format = ArchiveFormat::kZip;
-    options.file.pattern = "{message}";
-    auto flat = FlatFileSink::Create(options);
-    CHECK_TRUE(flat);
-    if (!flat) return;
-    AsyncSink::Options async_options;
-    async_options.capacity = 1024;
-    async_options.overflow = AsyncSink::Overflow::kBlock;
-    auto async = AsyncSink::Create(*flat, async_options);
-    CHECK_TRUE(async);
-    if (!async) return;
-    Logger logger(Level::kTrace);
-    logger.SetSink(*async);
-    for (int i = 0; i < 200; ++i) {
-      CHECK_EQ(logger.Info("conn.a", "async-batch-line-" + std::to_string(i)), 0);
-    }
-    (*async)->Flush();
-    const AsyncSink::AsyncStats async_stats = (*async)->stats();
-    CHECK_EQ(async_stats.enqueued, std::uint64_t{200});
-    CHECK_EQ(async_stats.written, std::uint64_t{200});
-    CHECK_EQ(async_stats.dropped, std::uint64_t{0});
-    CHECK_EQ(async_stats.failed, std::uint64_t{0});
-    const FlatFileSink::Stats flat_stats = (*flat)->stats();
-    CHECK_EQ(flat_stats.written, std::uint64_t{200});
-    CHECK_EQ(flat_stats.failed, std::uint64_t{0});
-    CHECK_EQ(flat_stats.pending_compressions, std::uint64_t{0});
-    CHECK_TRUE(flat_stats.active_files >= 1);
-    CHECK_TRUE(flat_stats.active_bytes <= 8192);
-    (*async)->Close();  // 关闭 AsyncSink 后再关闭内层
-    (*flat)->Close();
-  }
-
   RemoveDir(root);
   CHECK_TRUE(SetProcessName("main"));
 }
 
-#if defined(UVPP_HAS_LOG_MMAP) && UVPP_HAS_LOG_MMAP
 UVPP_TEST(log_route, mmap_flat_layout_uses_flat_quota_and_archive) {
   const auto root = UniqueDir("mmapflat");
   CHECK_TRUE(SetProcessName("worker"));
-  MmapSink::Options options;
-  options.log_dir = root.string();
-  options.name_prefix = "mm";
+  FileSink::Options options;
+  options.directory = root.string();
   options.module = "mm";
   options.process = "worker";
   options.ring_bytes = 8192;
-  options.max_file_bytes = 120;
+  options.file_bytes = 120;
   options.quota_bytes = 300;
   options.compress_old = true;
   options.archive_format = ArchiveFormat::kZip;
   options.max_archives = 0;
-  options.flat_layout = true;
   options.flush_interval = std::chrono::milliseconds(0);
   options.sync_flush = true;
-  auto created = MmapSink::Create(options);
+  auto created = FileSink::Create(options);
   CHECK_TRUE(created);
   if (!created) return;
   Logger logger(Level::kTrace, created->get());
   for (int i = 0; i < 24; ++i) {
     CHECK_EQ(logger.Info("conn.a", "flat-mmap-line-" + std::to_string(i)), 0);
   }
-  CHECK_EQ((*created)->Flush(), 0);
+  (*created)->Flush();
   (*created)->Close();  // 排空平铺 sink 的后台压缩队列
-  CHECK_TRUE((*created)->uses_flat_layout());
-  const FlatFileSink::Stats fs = (*created)->flat_stats();
+  const FileSink::Stats fs = (*created)->stats();
   CHECK_EQ(fs.written, std::uint64_t{24});
   CHECK_EQ(fs.compress_failed, std::uint64_t{0});
   CHECK_EQ(fs.pending_compressions, std::uint64_t{0});
   CHECK_EQ(fs.quota_bytes, std::uint64_t{300});
-  CHECK_TRUE(fs.rotated > 0);
+  CHECK_TRUE(fs.rotations > 0);
   CHECK_TRUE(fs.compressed > 0);
   CHECK_EQ(fs.archived_files, fs.compressed);
   CHECK_TRUE(fs.active_bytes <= 300);
   CHECK_TRUE(fs.active_files >= 1);
-  const MmapSinkStats ms = (*created)->stats();
-  CHECK_EQ(ms.frames_enqueued, std::uint64_t{24});
-  CHECK_EQ(ms.frames_flushed, std::uint64_t{24});
-  CHECK_EQ(ms.io_errors, std::uint64_t{0});
-  CHECK_TRUE(ms.archive_rolls > 0);
+  CHECK_EQ(fs.enqueued, std::uint64_t{24});
+  CHECK_EQ(fs.flushed, std::uint64_t{24});
+  CHECK_EQ(fs.io_errors, std::uint64_t{0});
+  CHECK_EQ(fs.dropped, std::uint64_t{0});
 
   const std::string prefix = "mm.worker." + CurrentDate() + ".";
   std::size_t active_logs = 0;
@@ -991,7 +965,7 @@ UVPP_TEST(log_route, mmap_flat_layout_uses_flat_quota_and_archive) {
   for (const auto& entry : std::filesystem::directory_iterator(root)) {
     CHECK_FALSE(entry.is_directory());
     const std::string name = entry.path().filename().string();
-    if (name == "mm.mmap") continue;  // mmap 环形缓冲文件
+    if (name == ".mm.worker.mmap") continue;  // mmap 环形缓冲文件
     CHECK_TRUE(name.rfind(prefix, 0) == 0);
     CHECK_TRUE(name.find(".tmp") == std::string::npos);
     if (name.size() > 8 && name.substr(name.size() - 8) == ".log.zip") {
@@ -1012,18 +986,17 @@ UVPP_TEST(log_route, mmap_flat_layout_uses_flat_quota_and_archive) {
 UVPP_TEST(log_route, mmap_destination_template_and_filters) {
   const auto root = UniqueDir("mmapdest");
   CHECK_TRUE(SetProcessName("worker"));
-  MmapSink::Options options;
-  options.log_dir = (root / "{process}").string();
-  options.name_prefix = "conn";
+  FileSink::Options options;
+  options.directory = (root / "{process}").string();
+  options.module = "conn";
   options.tag_prefixes = {"conn."};
   options.level = Level::kWarn;
   options.ring_bytes = 4096;
-  options.max_file_bytes = 0;
-  options.max_keep_files = 0;
-  options.max_keep_days = 0;
+  options.file_bytes = 64 * 1024;
+  options.quota_bytes = 256 * 1024;
   options.flush_interval = std::chrono::milliseconds(0);
   options.sync_flush = true;
-  auto created = OpenMmapDestination(options);
+  auto created = OpenFileDestination(options);
   CHECK_TRUE(created);
   if (created) {
     Logger logger(Level::kTrace);
@@ -1031,10 +1004,13 @@ UVPP_TEST(log_route, mmap_destination_template_and_filters) {
     CHECK_EQ(logger.Info("conn.a", "info-filtered"), 0);
     CHECK_EQ(logger.Warn("conn.a", "warn-kept"), 0);
     CHECK_EQ(logger.Warn("msg.b", "other-module-filtered"), 0);
-    auto* mmap = dynamic_cast<MmapSink*>(created->get());
-    CHECK_TRUE(mmap != nullptr);
-    if (mmap != nullptr) CHECK_EQ(mmap->Flush(), 0);
-    const std::string text = ReadLogFiles(root / "worker", "conn_");
+    auto* durable = dynamic_cast<FileSink*>(created->get());
+    CHECK_TRUE(durable != nullptr);
+    if (durable != nullptr) {
+      durable->Flush();
+      CHECK_EQ(durable->stats().dropped, std::uint64_t{0});
+    }
+    const std::string text = ReadLogFiles(root / "worker", "conn.");
     CHECK_TRUE(text.find("warn-kept") != std::string::npos);
     CHECK_TRUE(text.find("info-filtered") == std::string::npos);
     CHECK_TRUE(text.find("other-module-filtered") == std::string::npos);
@@ -1042,4 +1018,132 @@ UVPP_TEST(log_route, mmap_destination_template_and_filters) {
   CHECK_TRUE(SetProcessName("main"));
   RemoveDir(root);
 }
+// v5.91: 统一 FileSink（mmap WAL）无损持久化与崩溃恢复验收。
+UVPP_TEST(log_route, durable_file_sink_flat_lossless_when_ring_full) {
+  const auto root = UniqueDir("durableflat");
+  CHECK_TRUE(SetProcessName("worker"));
+  FileSink::Options options;
+  options.directory = root.string();
+  options.module = "mm";
+  options.process = "worker";
+  options.pattern = "{message}";
+  options.ring_bytes = 1024;
+  options.file_bytes = 64 * 1024;
+  options.quota_bytes = 256 * 1024;
+  options.compress_old = true;
+  options.flush_interval = std::chrono::milliseconds(0);
+  options.sync_flush = true;
+  auto created = FileSink::Create(options);
+  CHECK_TRUE(created);
+  if (!created) return;
+  Logger logger(Level::kTrace, created->get());
+  const std::string payload(280, 'x');
+  for (int i = 0; i < 40; ++i) {
+    CHECK_EQ(logger.Info("conn.a", "lossless-" + std::to_string(i) + "-" + payload), 0);
+  }
+  (*created)->Flush();
+  const FileSink::Stats st = (*created)->stats();
+  CHECK_EQ(st.written, std::uint64_t{40});
+  CHECK_EQ(st.enqueued, std::uint64_t{40});
+  CHECK_EQ(st.flushed, std::uint64_t{40});
+  CHECK_EQ(st.dropped, std::uint64_t{0});
+  CHECK_EQ(st.failed, std::uint64_t{0});
+  CHECK_TRUE(st.active_files >= 1);
+  CHECK_TRUE((*created)->mmap_path().find(".mmap") != std::string::npos);
+  (*created)->Close();
+
+  const std::string text = ReadLogFiles(root, "mm.worker.");
+  CHECK_TRUE(text.find("lossless-0-") != std::string::npos);
+  CHECK_TRUE(text.find("lossless-39-") != std::string::npos);
+  RemoveDir(root);
+  CHECK_TRUE(SetProcessName("main"));
+}
+
+UVPP_TEST(log_route, durable_file_sink_crash_never_loses_any_line) {
+#ifndef _WIN32
+  const auto root = UniqueDir("durablecrash");
+  std::error_code ec;
+  std::filesystem::create_directories(root, ec);
+  CHECK_TRUE(SetProcessName("worker"));
+  const pid_t pid = ::fork();
+  CHECK_TRUE(pid >= 0);
+  if (pid == 0) {
+    FileSink::Options options;
+    options.directory = root.string();
+    options.module = "crash";
+    options.process = "worker";
+    options.file_bytes = 64 * 1024;
+    options.quota_bytes = 1024 * 1024;
+    options.pattern = "{message}";
+    options.ring_bytes = 4096;
+    options.flush_interval = std::chrono::milliseconds(0);
+    options.sync_flush = false;
+    auto created = FileSink::Create(options);
+    if (!created) ::_exit(2);
+    auto sink = *created;
+    for (int i = 0; i < 300; ++i) {
+      Record r;
+      r.level = Level::kInfo;
+      r.tag = "crash";
+      r.message = "crash-line-" + std::to_string(i);
+      if (sink->Write(r) != 0) ::_exit(3);
+    }
+    // 不 Flush、不 Close，直接退出模拟进程崩溃；环形 WAL 中必须有全部 300 行。
+    ::_exit(0);
+  }
+  int status = 0;
+  CHECK_TRUE(::waitpid(pid, &status, 0) == pid);
+  CHECK_TRUE(WIFEXITED(status));
+  CHECK_EQ(WEXITSTATUS(status), 0);
+
+  FileSink::Options reopen;
+  reopen.directory = root.string();
+  reopen.module = "crash";
+  reopen.process = "worker";
+  reopen.file_bytes = 64 * 1024;
+  reopen.quota_bytes = 1024 * 1024;
+  reopen.pattern = "{message}";
+  reopen.ring_bytes = 4096;
+  reopen.flush_interval = std::chrono::milliseconds(0);
+  auto recovered = FileSink::Create(reopen);
+  CHECK_TRUE(recovered);
+  if (!recovered) return;
+  CHECK_TRUE((*recovered)->stats().recovered > 0);
+  CHECK_EQ((*recovered)->stats().dropped, std::uint64_t{0});
+  (*recovered)->Close();
+  const std::string text = ReadLogFiles(root, "crash.worker.");
+  for (int i = 0; i < 300; ++i) {
+    CHECK_TRUE(text.find("crash-line-" + std::to_string(i) + "\n") != std::string::npos);
+  }
+  RemoveDir(root);
+  CHECK_TRUE(SetProcessName("main"));
 #endif
+}
+
+UVPP_TEST(log_route, durable_file_sink_formats_pattern_json_and_filters) {
+  const auto root = UniqueDir("durablefmt");
+  FileSink::Options options;
+  options.directory = root.string();
+  options.module = "fmt";
+  options.process = "main";
+  options.pattern = "{process}|{module}|{message}";
+  options.tag_prefixes = {"conn."};
+  options.level = Level::kWarn;
+  options.ring_bytes = 4096;
+  options.flush_interval = std::chrono::milliseconds(0);
+  options.sync_flush = true;
+  auto created = FileSink::Create(options);
+  CHECK_TRUE(created);
+  if (!created) return;
+  Logger logger(Level::kTrace, created->get());
+  CHECK_EQ(logger.Info("conn.a", "filtered-level"), 0);
+  CHECK_EQ(logger.Warn("msg.a", "filtered-tag"), 0);
+  CHECK_EQ(logger.Warn("conn.a", "kept-pattern"), 0);
+  (*created)->Flush();
+  (*created)->Close();
+  const std::string text = ReadLogFiles(root, "fmt.main.");
+  CHECK_TRUE(text.find("main|conn.a|kept-pattern") != std::string::npos);
+  CHECK_TRUE(text.find("filtered-level") == std::string::npos);
+  CHECK_TRUE(text.find("filtered-tag") == std::string::npos);
+  RemoveDir(root);
+}

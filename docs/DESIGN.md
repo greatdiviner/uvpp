@@ -4475,9 +4475,7 @@ DNS localhost、TLS 受信 CA + 主机名握手、HTTP 200/404、ICMP 能力不�
 
 ## 17.71 自研 mmap 环形缓冲日志插件（v3.63.0）
 
-**插件模型**（`include/uvpp/log_mmap.h`）：`MmapSink : public log::Sink`，`Create(Options)` 返回
-`Result<std::unique_ptr<MmapSink>>`；`Options` 含 `log_dir/cache_dir/name_prefix/ring_bytes/
-max_file_bytes/max_keep_files/max_keep_days/flush_interval/sync_flush/fallback`。默认 `UVPP_LOG_MMAP=OFF`，
+**历史插件（v5.92 起并入统一 FileSink）**：早期独立 `MmapSink`（`log_mmap.h`）已删除，其 mmap 环形 WAL、崩溃恢复与 `prefault` 能力全部内置到唯一文件 Sink `FileSink`，无需构建开关。以下为旧设计记录：~~`MmapSink` 默认可选~~，
 `src/log_mmap.cc` 走 stub 分支（`available()==false`，`Create/Write/Flush` 返回 `UV_ENOTSUP`）；开启时由
 CMake 对 `src/log_mmap.cc` 单独定义 `UVPP_HAS_LOG_MMAP=1`，不依赖 Mars 头文件/库。跨平台映射封装在
 `MappedFile`：POSIX `open+ftruncate+mmap/msync/munmap`，Windows `CreateFileW+CreateFileMappingW+
@@ -5391,14 +5389,7 @@ Json/OtelJson）与 `PatternForPreset/IsJsonPreset`。
 
 **Sink 与极简配置**（`log_sinks.h` / `src/observability/log_sinks.cc`）：`ByteSink` 作为字节目的地
 抽象，`ConsoleSink` 支持 stdout/stderr 或外部 stream、TTY 自动颜色、级别与 tag 前缀过滤；
-`FileSink` 支持追加、按 `rotate_bytes` 滚动 `.1..N`、`max_files` 保留与 `flush_each`；
-`AsyncSink` 以单个后台线程 + 有界 `deque` 解耦写日志，满队列按 `kDropOldest/kDropNewest/kBlock`
-处理，`Flush/Close` 幂等并暴露 enqueued/dropped/written/failed/queue_depth 统计；`MultiSink` 按序扇出
-且子项失败不影响其他子项；`CallbackSink` 支持 Record/StoredRecord 回调；平台 Sink 封装 Android
-`__android_log_write`、Apple `os_log_with_type`、Windows `OutputDebugStringA`、POSIX `syslog`，不支持的
-平台返回 `UV_ENOTSUP`。`Logger::Configure(LoggerConfig)` 构建 Text/Json 或自定义 Formatter 与
-destination 并保留配置快照；`Setup/SetPattern/AddConsole/AddFile/AddCallback/ResetDefault` 提供一行式
-默认 logger 配置。失败只计入统计、返回 Sink 错误码，不改变业务返回值、不递归记录日志失败。
+日志内置输出统一收敛为两种 Sink：`ConsoleSink`（Android logcat / iOS os_log / Windows·Linux·macOS 终端，按平台自动选择）与 `FileSink`（唯一文件输出，固定平铺配额布局 `<module>.<process>.<yyyymmdd>.<seq>.log`，写路径默认 mmap 环形 WAL、环满同步刷盘不丢行、进程崩溃后启动恢复、后台按间隔刷入归档并支持旧文件异步 zip/gzip 压缩与配额回收）。旧的 `FlatFileSink` 仅作为私有归档 writer 存在于 `src/observability/log_archive.h`，不再作为公开 Sink；`AsyncSink`/`MultiSink`/`CallbackSink`/独立平台 Sink/`MmapSink` 已移除。`Setup/SetPattern/AddConsole/AddFile/ResetDefault` 提供一行式默认 Logger 配置。
 
 **构建与验证**：`log_format.cc`/`log_sinks.cc` 加入 `cmake/modules/observability.cmake`，
 `log_format.h`/`log_sinks.h` 加入 `observability.h` 伞头；新增 `test_log_template.cc` 15 项用例；
@@ -6105,7 +6096,7 @@ RequestId | Status | PayloadLength`），与其它控制面服务各写一套信
 - **性能**：block value 换成 protobuf-lite 后 encode ~1.25×、decode ~2.0–2.1×（1 副本 <1 µs、8 副本 ~3.5 µs），
   字节体积降到 legacy 的 63–66%。这是"统一值编码"的真实代价，写在 PLAN §7 验收结论里，不当作 ±10% 达标。
 
-### v5.91.0：多 worker STUN 服务（PLAN-PCDN-SERVICES S7）
+### v5.92.0：多 worker STUN 服务（PLAN-PCDN-SERVICES S7）
 
 `stun::Responder` 是一个 loop、一组 socket、一张限流表——够做单机测试应答端，不够做公网服务。
 `stun::Service` 把 N 个 `Responder` 放到 N 个 `LoopThread` 上：worker 0 先按 `ResponderSpec` 绑
