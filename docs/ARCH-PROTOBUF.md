@@ -1,6 +1,6 @@
 # ARCH-PROTOBUF：uvpp 统一控制面协议层（落地总览）
 
-> 状态：**P1–P6a + P6c 验收收尾 + P6d 旧读退役已落地**（v5.78.0 → v5.92.0；P6b 随 S8）。本文是"现在到底是什么样"的汇总，不写"打算怎么做"；
+> 状态：**P1–P6a + P6c 验收收尾 + P6d 旧读退役 + 信令对外协议层 L1 已落地**（v5.78.0 → v5.93.0；P6b 随 S8）。本文是"现在到底是什么样"的汇总，不写"打算怎么做"；
 > 计划、逐批落地记录与"与计划的偏差"见 [`PLAN-PROTOBUF.md`](PLAN-PROTOBUF.md)，逐接口签名见
 > [`API-REFERENCE.md`](API-REFERENCE.md) 的「统一协议层」系列小节。
 >
@@ -33,7 +33,7 @@ proto/uvpp/v1/                      protoc (LITE_RUNTIME)        运行时（C++
    不套信封；线上传的消息才套信封。
 3. **同一份 schema 跨消费方**：C++ 服务、Redis 值、其他语言用 `protoc` 生成的代码读的是同一段字节。
 4. **两张构型共存**：`UVPP_PROTOBUF=OFF` 时一行 protobuf 代码都不编，库与旧编码完全一致（开关矩阵见 §3）。
-5. **字段号冻结**：删字段 / 改类型 / 复用枚举值被 `scripts/ci/check_proto_frozen.py` 挡住（`proto/lock/` 8 份）。
+5. **字段号冻结**：删字段 / 改类型 / 复用枚举值被 `scripts/ci/check_proto_frozen.py` 挡住（`proto/lock/` 10 份：uvpp.v1 八份 + 信令/租户对外协议各一份）。
 
 ---
 
@@ -80,7 +80,7 @@ schema 清单与生成规则在 `cmake/modules/proto.cmake`。
 
 三棵验证树：`build`（默认 OFF：OFF/OFF）、`build-proto`（ON + WIRE + RPC）。
 用例数（v5.92.0）：ON 1267（全过）、OFF 1290（全过）（`UVPP_WIRE_PROTOBUF` 相关用例只在 ON 编入）。
-验收手段：`scripts/ci/check_proto_frozen.py`（8 schema 冻结）、`--selftest`（11 负例）、`scripts/ci/check_proto_golden.py`（2 fixture 跨语言）、`tests/unit/proto/test_proto_{golden,limits}.cc`、`tests/unit/pcdn/test_pcdn_proto_limits.cc`、`benchmarks/proto_wire.cc`。
+验收手段：`scripts/ci/check_proto_frozen.py`（10 schema 冻结）、`--selftest`（11 负例）、`scripts/ci/check_proto_golden.py`（6 fixture 跨语言：uvpp.v1 2 + 信令/租户 4）、`tests/unit/proto/test_proto_{golden,limits}.cc`、`tests/unit/pcdn/test_pcdn_proto_limits.cc`、`benchmarks/proto_wire.cc`。
 
 ---
 
@@ -139,3 +139,25 @@ schema 清单与生成规则在 `cmake/modules/proto.cmake`。
 - **L1 `SignalingPacket`**：信令 TLV 体整体迁移（tag ↔ 字段）与 `signaling.proto` 合并，归 `PLAN-SIGNALING.md` §14。
 - **旧读路径删除 ✅ 5.92.0（P6d）**：registry/config 的旧文本读路径原定 5.90.0 删除；5.90.0 被 log 性能批次占用、5.91.0 交付 S7，顺延到 5.92.0 已落地（见 §4 与 `PLAN-PROTOBUF.md` §12「P6d」）。
 - **`ModulePacket`（L2）**：目前没有消费者；需要租户/幂等键的服务上线时再套，schema 已就绪。
+
+### 信令对外协议层（L1，v5.93.0）
+
+任务书 §10 的对外两层协议在 `proto/signaling/v1/signaling.proto`（`uvpp.signaling.v1`）与
+`proto/tenant/v1/tenant.proto`（`uvpp.tenant.v1`）两份规范源里冻结（锁文件
+`proto/lock/signaling_v1_signaling.lock` / `proto/lock/tenant_v1_tenant.lock`，冻结 schema 总数 10），
+C++ 运行时是手写 proto3 wire 实现 `include/uvpp/signaling/signaling_wire.h`
+（namespace `uvpp::signaling::wire`，不依赖 libprotobuf/protoc，OFF 构型也编译）。
+
+- 消息：`SignalingHeader`/`SignalingPacket` + Handshake/Register/Heartbeat/Endpoint/MigrateNotify/
+  KickNotify/ConfigPush/Ack/Error/PushDeliver 共 17 个（含 `TenantHeader`/`TenantPacket`），各有
+  `EncodeX`/`DecodeX`；未知字段按原字节保留；枚举数值照任务书冻结表；`CheckPacketVersion()` 判
+  `version==1 && payload_encoding==0`，否则回 `kProtocolVersionUnsupported`。
+- 分帧：TLS/TCP 4 字节大端长度前缀（`FrameDecoder` 处理半包/粘包/非法长度）、WSS 一帧一包、
+  QUIC 一 stream 一包；`EncodeFramedPacket`/`DecodeWssFrame`/`DecodeQuicStreamFrame`。
+- 上限：单帧 ≤ 1 MiB、string ≤ 64 KiB、repeated ≤ 4096、map ≤ 256、嵌套 ≤ 8；超限 `UV_EMSGSIZE`，
+  畸形 `UV_EPROTO`。
+- 校验：`tests/proto_golden/signaling_v1.golden`（4 fixture，C++ 手写实现 + python protoc 双向校验，
+  由 `scripts/ci/check_proto_golden.py` 跨三根 schema 目录跑，现共 6 fixture）。
+
+既有 `uvpp.v1.Envelope` ↔ 旧帧的映射（P5 `signaling_wire_proto.h`）保持不变；L1 是新的对外线格式，
+两者在 L2/L3 的 Access 接入层汇合。

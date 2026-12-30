@@ -2423,9 +2423,31 @@ SET uvpp:config:doc:<ns>:<key> <0x00 || v1::ConfigCacheValue> PX <ttl>
 用例：`tests/unit/registry/test_registry_wire_proto.cc`（7 项）、`tests/unit/config/test_config_wire_proto.cc`（6 项），
 仅 `UVPP_WIRE_PROTOBUF=1` 时编入 `uvpp_tests`。
 
+### 信令对外协议层（`include/uvpp/signaling/signaling_wire.h`，L1 v5.93.0）
+
+namespace `uvpp::signaling::wire`：任务书 §10.2/§10.3 的两层消息（`SignalingPacket` + `TenantPacket`）
+与三种传输分帧，手写 proto3 wire（不依赖 protobuf 运行时，任何构型都编入）。规范源：
+`proto/signaling/v1/signaling.proto`、`proto/tenant/v1/tenant.proto`（冻结锁见 `proto/lock/`）。
+
+| 接口 | 说明 |
+| --- | --- |
+| 常量 | `kProtocolVersion=1`、`kMaxFrameBytes=1 MiB`、`kMaxStringBytes=64 KiB`、`kMaxRepeatedItems=4096`、`kMaxMapEntries=256`、`kMaxNestingDepth=8`；`kHeaderFlagAckRequired/Compressed/Encrypted`、`kPayloadProtobuf/Json/Encrypted`、`kPushFlagAckRequired/Droppable` |
+| 枚举 | `TransportType`（0/1/2/3）、`PacketType`（1–11、20、21）、`ErrorCode`（1001…5000）——数值与 `.proto` 一致只增不改 |
+| 消息结构 | `SignalingHeader/Packet`、`HandshakeRequest/Response`、`RegisterRequest/Response`、`Endpoint`、`HeartbeatRequest/Response`、`MigrateNotify`、`KickNotify`、`ConfigPush`、`Ack`、`Error`、`PushDeliver`、`TenantHeader`、`TenantPacket`；每个都有 `std::string unknown_fields` 保留未识别字段原字节 |
+| `EncodeX(const X&)` / `DecodeX(string_view)` | 17 个消息各一对；编码规范 proto3（零值省略、map 按 key 升序、嵌套 header 总是写）；超限 `UV_EMSGSIZE`，畸形 `UV_EPROTO` |
+| `CheckPacketVersion(const SignalingHeader&)` | 0 或 `kProtocolVersionUnsupported(1001)`；只接受 `version==1 && payload_encoding==0` |
+| `ParsePacketType/ParseTransportType/ParseErrorCode(value, *out)` | 判是否为已知枚举值（解码本身容忍未知值并保留原数值） |
+| `EncodeTcpFrame(bytes, max)` | 4 字节大端长度前缀；空帧 `UV_EINVAL`、超限 `UV_EMSGSIZE` |
+| `EncodeFramedPacket(transport, packet, max)` | TLS_TCP 加前缀；WSS/QUIC 原样（一帧/一 stream 一包）；`kUnspecified` → `UV_EINVAL` |
+| `FrameDecoder(transport, max)` | `Append(span)` 喂字节、`Next()` 取帧：TCP 半包/粘包；长度 0 `UV_EPROTO`、>上限 `UV_EMSGSIZE`（只凭 4 字节前缀即拒）；失败后粘性，需 `Reset()`；WSS/QUIC 一次 `Append` 即一整帧（空帧 `UV_EPROTO`） |
+| `DecodeWssFrame` / `DecodeQuicStreamFrame` | 整包便捷入口：空 → `UV_EPROTO`，> max → `UV_EMSGSIZE`，否则 `DecodeSignalingPacket` |
+
+用例：`tests/unit/signaling/test_signaling_wire.cc`（14 项，所有构型编入）；golden：
+`tests/proto_golden/signaling_v1.golden`（4 fixture，`scripts/ci/check_proto_golden.py` 共 6 fixture）。
+
 ### 协议层落地总览
 
-协议层 8 个 schema、各模块接线点、三条开关矩阵（`UVPP_PROTOBUF` / `UVPP_WIRE_PROTOBUF` / `UVPP_RPC`）、
+协议层 8 个 uvpp.v1 schema + 信令/租户对外协议 2 个 schema（L1，v5.93.0）、各模块接线点、三条开关矩阵（`UVPP_PROTOBUF` / `UVPP_WIRE_PROTOBUF` / `UVPP_RPC`）、
 兼容与退役时间表、例外清单、加消息检查表，汇总在 [`docs/ARCH-PROTOBUF.md`](ARCH-PROTOBUF.md)。
 
 > v5.88.0 起 `registry::PlanPut()` 的 `HSET` 只写 `v2` 一个字段（旧 `k=v` 文本字段停写）；

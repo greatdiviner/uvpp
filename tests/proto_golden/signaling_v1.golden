@@ -1,0 +1,62 @@
+# uvpp.signaling.v1 / uvpp.tenant.v1 golden wire fixtures (PLAN-SIGNALING §14 L1).
+#
+# 同一段字节有两个独立消费方：
+#   * C++：tests/unit/signaling/test_signaling_wire.cc 的手写 proto3 wire 编解码；
+#   * Python：scripts/ci/check_proto_golden.py 用 protoc --python_out 生成的消息类解码。
+#
+# 字段号/线类型/枚举值与 proto/signaling/v1/signaling.proto、proto/tenant/v1/tenant.proto
+# 任何一边对不上，说明规范源与手写实现漂了。
+# 格式：`[name]` 块头；`message=` 全名；`hex=` 线上字节；其余 `路径=值` 是字段断言。
+
+[signaling_packet]
+message=uvpp.signaling.v1.SignalingPacket
+hex=0a280807100118072204636861742a03696f7332057265712d31382a40015080d095ffbc315a03742d31120568656c6c6f
+header.packet_id=7
+header.version=1
+header.type=7
+header.tenant_id=chat
+header.app_id=ios
+header.request_id=req-1
+header.session_id=42
+header.flags=1
+header.payload_encoding=0
+header.timestamp_ms=1700000000000
+header.trace_id=t-1
+payload=hello
+
+[register_request]
+message=uvpp.signaling.v1.RegisterRequest
+hex=0a06706565722d3112067365637265741a03746f6b20092a057265672d3130eed2d4093a07616e64726f69644208636e2d6e6f7274684a04636d636352056465762d315a060a016b120176
+peer_id=peer-1
+credential=secret
+session_token=tok
+last_seq=9
+client_register_id=reg-1
+client_version=20261230
+platform=android
+region=cn-north
+isp=cmcc
+device_id=dev-1
+
+[register_response]
+message=uvpp.signaling.v1.RegisterResponse
+hex=0a05746f6b2d32106318fbd095ffbc31201e285a30053a290a0465702d311207312e322e332e3418bb03200128643208636e2d6e6f727468480150909e96ffbc3140014a0a0a046368617412026f6e
+session_token=tok-2
+session_id=99
+server_time_ms=1700000000123
+heartbeat_interval_sec=30
+heartbeat_timeout_sec=90
+endpoint_list_version=5
+resync_required=True
+
+[tenant_packet]
+message=uvpp.tenant.v1.TenantPacket
+hex=0a360a04636861741203696f731a11636861742e73656e645f6d65737361676520052a036d2d3130013880d095ffbc3142060a016b120176120568656c6c6f
+header.tenant_id=chat
+header.app_id=ios
+header.tenant_msg_type=chat.send_message
+header.tenant_seq=5
+header.client_msg_id=m-1
+header.version=1
+header.timestamp_ms=1700000000000
+payload=hello

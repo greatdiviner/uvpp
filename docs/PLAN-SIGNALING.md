@@ -545,7 +545,7 @@ CHANGELOG / API-REFERENCE / DESIGN / 本文件落地记录 + 版本号抬 MINOR 
 
 | 批次 | 内容 | 交付物 | 退出条件 |
 | --- | --- | --- | --- |
-| **L1** | 对外协议层：`SignalingPacket` / `TenantPacket` / 全部消息体；三种帧映射（TCP 4 字节大端长度前缀、WSS 一帧一包、QUIC 一 stream 一包） | `signaling/signaling_wire.h`、`src/signaling/signaling_wire.cc`、`proto/signaling/v1/signaling.proto`、`proto/tenant/v1/tenant.proto`、`tests/unit/signaling/test_signaling_wire.cc`、`docs/PROTOBUF.md` 增补 | 半包/粘包/超大帧/非法长度/未知字段透传/枚举保号全绿；golden 字节串与 `.proto` 一致；1 MiB 上限硬生效 |
+| **L1** ✅ 5.93.0 | 对外协议层：`SignalingPacket` / `TenantPacket` / 全部消息体；三种帧映射（TCP 4 字节大端长度前缀、WSS 一帧一包、QUIC 一 stream 一包） | `signaling/signaling_wire.h`、`src/signaling/signaling_wire.cc`、`proto/signaling/v1/signaling.proto`、`proto/tenant/v1/tenant.proto`、`tests/unit/signaling/test_signaling_wire.cc`、`docs/PROTOBUF.md` 增补 | 半包/粘包/超大帧/非法长度/未知字段透传/枚举保号全绿；golden 字节串与 `.proto` 一致；1 MiB 上限硬生效 |
 | **L2** | Access 连接面：`AccessServer`（三监听同 `Loop`）、`LocalConnectionTable`、`SendQueue`（高水位 1000 条 / 2 MiB）、心跳超时、连接级限流、`AccessStats` | `signaling/access.h`、`src/signaling/access.cc`、`tests/unit/signaling/test_access.cc` | 连接表生命周期、背压丢弃计数、心跳超时关连接、三监听共存全绿；`Server::ServeStream` 一行复用、不改 |
 | **L3** | 三阶段线上化：`Handshake*`/`Register*`/`Heartbeat*` 映射到 `Reachability`/`AllocateClientId`+`Hello`/`Heartbeat`；`session_token` 签发与校验（`sig:session:*`，存 SHA-256）；`client_register_id` 幂等；错误码表 | `signaling/access_session.h`、`src/signaling/access_session.cc`、`tests/unit/signaling/test_access_session.cc` | 三阶段全流程、token 续期/失效、重复 register 幂等、9 个错误码路径全绿 |
 | **L4** | 接入点调度：`NodeInfo` 扩字段；`EndpointList`（按 region/isp 分组、单调版本、HMAC 签名）；`ConfigPush` 版本变化推送；DRAINING 摘除 | `registry/node_info.h`（扩）、`signaling/endpoint_list.h`、`src/signaling/endpoint_list.cc`、`tests/unit/registry/test_node_info.cc` 增补、`tests/unit/signaling/test_endpoint_list.cc` | 版本单调、签名校验、DRAINING 不进新列表、加权选择分布全绿 |
@@ -630,3 +630,60 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 4. **接入点列表权威源**：P0 用 registry + Redis 自管（本节默认），P1 是否对接发布系统 / K8s Endpoints。
 5. **序号体系**：`packet_id`（连接级）/ `tenant_seq`（租户级）/ `room_seq`（房间级）的分配点必须在 L8 前定稿，
    否则补拉会错。
+
+### 14.9 落地记录
+
+#### L1（v5.93.0，2026-12-30）对外协议层（SignalingPacket / TenantPacket / 全部消息体 + 三种分帧）
+
+**交付物**
+
+- **规范源 .proto**：`proto/signaling/v1/signaling.proto`（package `uvpp.signaling.v1`：`TransportType` /
+  `PacketType` / `ErrorCode` 三枚举、`SignalingHeader` / `SignalingPacket` 与全部 13 个消息体）与
+  `proto/tenant/v1/tenant.proto`（package `uvpp.tenant.v1`：`TenantHeader` / `TenantPacket`），字段号与
+  枚举值逐条照任务书 §10.2 / §10.3。两份新 schema 纳入 `scripts/ci/check_proto_frozen.py`
+  （锁文件 `proto/lock/signaling_v1_signaling.lock`、`proto/lock/tenant_v1_tenant.lock`，冻结 schema
+  由 8 份增至 10 份）。
+- **手写 proto3 wire 实现**：`include/uvpp/signaling/signaling_wire.h` + `src/signaling/signaling_wire.cc`
+  （namespace `uvpp::signaling::wire`）。不依赖 libprotobuf / protoc，OFF 构型照常编译（§14.2 裁决 1）。
+  17 个消息各有 `EncodeX()` / `DecodeX()`；解码按原字节保留未知字段（`unknown_fields`），再编码追加在末尾；
+  规范 proto3 编码（零值/空串/空 repeated/空 map 不写、map 按 key 升序写、repeated string 空元素照写）。
+- **版本判定**：`CheckPacketVersion()`——`version != 1` 或 `payload_encoding != 0` 返回
+  `ErrorCode::kProtocolVersionUnsupported`（1001）；不回落 JSON。解码本身宽容（便于先拿 `request_id` 再回
+  Error 包）。`ParsePacketType/TransportType/ErrorCode()` 判已知枚举；解码遇到未知枚举值原值保留。
+- **分帧**：`EncodeTcpFrame()`（4 字节大端长度前缀，空帧 `UV_EINVAL`、超限 `UV_EMSGSIZE`）、
+  `EncodeFramedPacket(transport, packet)`（TLS_TCP 加前缀；WSS/QUIC 裸包，一帧/一 stream 一包）；
+  `FrameDecoder(transport, max_frame_bytes)` 流式解码：TCP 任意切分（半包/粘包）+ 前缀长度 0 立即
+  `UV_EPROTO`、> 上限只凭 4 字节前缀即 `UV_EMSGSIZE`，失败后粘性锁死需 `Reset()`；WSS/QUIC 一次
+  `Append()` 必为一整帧（空帧 `UV_EPROTO`、超限 `UV_EMSGSIZE`）；`DecodeWssFrame()` /
+  `DecodeQuicStreamFrame()` 便捷整包入口。
+- **硬上限**：单帧 ≤ 1 MiB、单 string 字段 ≤ 64 KiB、单个 repeated ≤ 4096 项、map ≤ 256 项、
+  嵌套深度 ≤ 8；超限一律 `UV_EMSGSIZE`，不截断；畸形 wire（截断 varint、字段号 0、group wire type、
+  length 越界、10 字节溢出 varint、32 位字段超范围）一律 `UV_EPROTO`。bytes 字段（payload /
+  tenant_packet / credential / nonce 等）不受 64 KiB string 上限约束，只受整帧 1 MiB 约束。
+- **golden 双向校验**：`tests/proto_golden/signaling_v1.golden`（4 个 fixture：SignalingPacket、
+  RegisterRequest、RegisterResponse（含 repeated Endpoint + map）、TenantPacket）；
+  `tests/unit/signaling/test_signaling_wire.cc`（14 项，C++ 手写实现逐字节编码 + 解码断言 + 再编码稳定）；
+  `scripts/ci/check_proto_golden.py` 扩展为三根 schema 目录（uvpp/signaling/tenant）并把 golden 增至
+  6 fixture（Protobuf python 侧独立解码校验，现跑出 6 fixture OK）。
+- **测试**（14 项）：golden×4（packet / register request+response / tenant packet）、全消息往返
+  （Handshake*/Register*/Heartbeat*/Endpoint/MigrateNotify/KickNotify/ConfigPush/Ack/Error/PushDeliver/
+  SignalingHeader）、未知字段透传（追加 field 99 后解码→再编码逐字节一致）、枚举保号+未知枚举保留+
+  Parse 检查、版本判定 1001、TCP 前缀字节序、TCP 半包（逐字节 / 头部 2 字节）与粘包、
+  TCP 非法长度（0 / 1 MiB+1 / 自定义 8 字节上限）、WSS/QUIC 裸帧与超限/空帧、1 MiB 硬上限（编码与解码）、
+  string/repeated/map 上限、畸形输入矩阵。
+
+**与 §14.2 裁决 / 任务书的偏差（以落地实现为准）**
+
+- **不在 `proto/uvpp/v1/` 下建子包、也不复用 `uvpp.v1` 的 `Endpoint`/`Error`/`Ack` 名字**：任务书 §10.2
+  的 `uvpp.signaling.v1` 包与 `common.proto` 已有的 `Endpoint`/`Error` 同名但字段不同，强行并进 `uvpp.v1`
+  会改冻结契约；所以规范源保留 `proto/signaling/v1/signaling.proto` 与 `proto/tenant/v1/tenant.proto`
+  两个独立包，`uvpp.v1.Envelope` 与 `SignalingPacket` 的外层映射仍由既有 P5 `signaling_wire_proto.h`
+  提供（原 `SignalingFrame` 不动）。将来若把信令外层整体收敛成 Envelope 特例，是 L2/L3 接入层的事。
+- **不直接复用 `p2p/p2p_wire.h` 的 `ProtoWriter/ProtoReader`**：它在 `UVPP_HAS_P2P_NEGOTIATION=ON`
+  时才编译，L1 对外协议层必须在任何构型（含 P2P_NEGOTIATION=OFF、UVPP_PROTOBUF=OFF）可用；因此在
+  `signaling_wire.cc` 内置同一套最小 proto3 wire 子集（varint/fixed/length-delimited/未知字段跳过），
+  规则与上限保持一致。
+- **`docs/PROTOBUF.md` 未动**：按 P6a 已定案它只讲 UVNP v2 冻结契约；L1 的 schema/接口说明落在本文件
+  §14.9、`docs/ARCH-PROTOBUF.md` 与 `docs/API-REFERENCE.md`。
+- **嵌套深度上限是常量 + 结构约束**：现有 17 个消息最大合法嵌套 2 层（SignalingPacket→Header /
+  map entry），`kMaxNestingDepth=8` 在解码入口逐层检查（未知 length-delimited 字段只按字节跳过不递归）。

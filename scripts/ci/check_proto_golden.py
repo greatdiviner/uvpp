@@ -26,7 +26,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PROTO_DIR = ROOT / "proto"
-GOLDEN = ROOT / "tests" / "proto_golden" / "uvpp_v1.golden"
+GOLDEN_DIR = ROOT / "tests" / "proto_golden"
+DEFAULT_GOLDENS = (GOLDEN_DIR / "uvpp_v1.golden", GOLDEN_DIR / "signaling_v1.golden")
 
 
 def find_protoc(explicit: str | None) -> str | None:
@@ -78,7 +79,8 @@ def resolve(obj, path: str):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--protoc", default=None)
-    ap.add_argument("--golden", default=str(GOLDEN))
+    ap.add_argument("--golden", action="append", default=None,
+                    help="golden file(s); default: uvpp_v1.golden + signaling_v1.golden")
     ap.add_argument("--dump-hex", action="store_true",
                     help="print the hex each fixture message serializes to (debug aid)")
     args = ap.parse_args()
@@ -100,7 +102,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         gen_dir = Path(tmp) / "gen"
         gen_dir.mkdir()
-        schemas = sorted((PROTO_DIR / "uvpp" / "v1").glob("*.proto"))
+        schemas = []
+        for sub in ("uvpp/v1", "signaling/v1", "tenant/v1"):
+            schemas.extend(sorted((PROTO_DIR / sub).glob("*.proto")))
         cmd = [protoc, f"--proto_path={PROTO_DIR}", f"--python_out={gen_dir}"] + [str(p) for p in schemas]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
@@ -108,21 +112,30 @@ def main() -> int:
             return 1
 
         sys.path.insert(0, str(gen_dir))
-        blocks = parse_golden(Path(args.golden).read_text())
+        golden_paths = [Path(g) for g in args.golden] if args.golden else list(DEFAULT_GOLDENS)
+        blocks = []
+        for gp in golden_paths:
+            if not gp.is_file():
+                print(f"proto golden check: golden file missing: {gp}")
+                return 1
+            blocks.extend(parse_golden(gp.read_text()))
 
         # 消息类可能不在与它同名的文件里（SignalingFrame 在 signaling_pb2 里），
-        # 所以把生成出来的 *_pb2 全导进来，按类名找。
+        # 生成目录按 .proto 相对路径布局（signaling/v1/signaling_pb2.py 而不是
+        # uvpp/signaling/v1/...），所以把全部 *_pb2 按文件路径导进来，用
+        # DESCRIPTOR.package 对上 golden 里的包名，再按类名找。
         import importlib
 
         modules = []
-        for mod_file in sorted((gen_dir / "uvpp" / "v1").glob("*_pb2.py")):
-            modules.append(importlib.import_module(f"uvpp.v1.{mod_file.stem}"))
+        for mod_file in sorted(gen_dir.rglob("*_pb2.py")):
+            rel = mod_file.relative_to(gen_dir).with_suffix("")
+            mod_name = ".".join(rel.parts)
+            mod = importlib.import_module(mod_name)
+            modules.append((mod.DESCRIPTOR.package, mod))
 
         def find_class(package: str, short: str):
-            if package != "uvpp.v1":
-                return None
-            for mod in modules:
-                if hasattr(mod, short):
+            for pkg, mod in modules:
+                if pkg == package and hasattr(mod, short):
                     return getattr(mod, short)
             return None
 

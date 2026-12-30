@@ -375,6 +375,35 @@ def selftest() -> int:
     return 0
 
 
+# Schema roots that carry a frozen wire contract:
+#   * proto/uvpp/v1/*.proto        — 统一控制面协议层（PLAN-PROTOBUF）
+#   * proto/signaling/v1/*.proto   — 信令对外协议（PLAN-SIGNALING §14 L1）
+#   * proto/tenant/v1/*.proto      — 租户协议层（PLAN-SIGNALING §14 L1）
+SCHEMA_DIRS = (
+    PROTO_DIR / "uvpp" / "v1",
+    PROTO_DIR / "signaling" / "v1",
+    PROTO_DIR / "tenant" / "v1",
+)
+
+
+def schema_files() -> list[Path]:
+    out: list[Path] = []
+    for d in SCHEMA_DIRS:
+        out.extend(sorted(d.glob("*.proto")))
+    return out
+
+
+def lock_path_for(proto: Path) -> Path:
+    """uvpp/v1 keeps its historical flat `proto/lock/<stem>.lock` names; the
+    signaling/tenant roots use the path prefix so `signaling.proto` in two
+    different packages can never collide (signaling_v1_signaling.lock)."""
+    rel = proto.relative_to(PROTO_DIR)
+    if rel.parts[:2] == ("uvpp", "v1"):
+        return LOCK_DIR / f"{proto.stem}.lock"
+    flat = "_".join(rel.parts).removesuffix(".proto")
+    return LOCK_DIR / f"{flat}.lock"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--write", action="store_true", help="regenerate proto/lock/*.lock")
@@ -384,24 +413,24 @@ def main() -> int:
     if args.selftest:
         return selftest()
 
-    protos = sorted((PROTO_DIR / "uvpp" / "v1").glob("*.proto"))
+    protos = schema_files()
     if not protos:
-        print("proto froze check: no proto/uvpp/v1/*.proto found")
+        print("proto froze check: no proto schema files found")
         return 1
     if args.write:
         LOCK_DIR.mkdir(parents=True, exist_ok=True)
         for proto in protos:
-            lock = LOCK_DIR / f"{proto.stem}.lock"
+            lock = lock_path_for(proto)
             lock.write_text(render_lock(parse_proto(proto.read_text())))
             print(f"wrote {lock.relative_to(ROOT)}")
         return 0
 
     problems: list[str] = []
     for proto in protos:
-        lock = LOCK_DIR / f"{proto.stem}.lock"
+        lock = lock_path_for(proto)
         if not lock.is_file():
-            problems.append(f"proto/{proto.name}: lock file proto/lock/{proto.stem}.lock is missing "
-                            f"(run with --write and commit it)")
+            problems.append(f"proto/{proto.relative_to(PROTO_DIR)}: lock file "
+                            f"{lock.relative_to(ROOT)} is missing (run with --write and commit it)")
             continue
         problems += check_one(proto, lock)
     if problems:

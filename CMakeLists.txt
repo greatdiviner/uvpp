@@ -1999,7 +1999,8 @@ if(UVPP_BUILD_TESTS)
     tests/unit/signaling/test_signaling_router.cc
     tests/unit/signaling/test_signaling_cluster.cc
     tests/unit/p2p/test_p2p.cc
-    tests/unit/signaling/test_signaling_reachability.cc)
+    tests/unit/signaling/test_signaling_reachability.cc
+    tests/unit/signaling/test_signaling_wire.cc)
   # v3.73 opt-in plugins: only compile the plugin test object when at least one
   # plugin switch is ON; all-OFF builds must not get an empty extra object.
   if(UVPP_DISCOVERY OR UVPP_TAP OR UVPP_SIGNAL_CHANNEL OR UVPP_RPC)

@@ -1,0 +1,204 @@
+// uvpp.signaling.v1 — 信令对外协议（任务书 v1.1 §10.2；PLAN-SIGNALING §14 L1）。
+//
+// 这份 .proto 是规范源（frozen wire contract）：C++ 运行时是手写实现
+// （include/uvpp/signaling/signaling_wire.h，内建 proto3 wire，不依赖 libprotobuf/protoc），
+// 两者由 tests/proto_golden/signaling_v1.golden + scripts/ci/check_proto_golden.py
+// 用 golden 字节串双向校验（PLAN-SIGNALING §14.2 裁决 1）。
+//
+// 分帧（不计入本 schema）：
+//   * TLS/TCP：4 字节大端长度前缀 + 一个 SignalingPacket；
+//   * WSS    ：一个二进制 WebSocket 帧 = 一个 SignalingPacket；
+//   * QUIC   ：一条 stream = 一个 SignalingPacket（裸 QUIC 报文，不加自定义包头）。
+//
+// 字段号与枚举值只增不删、永不复用；改类型视为破坏。见 docs/PLAN-SIGNALING.md §14。
+
+syntax = "proto3";
+
+package uvpp.signaling.v1;
+
+option optimize_for = LITE_RUNTIME;
+
+enum TransportType {
+  TRANSPORT_UNSPECIFIED = 0;
+  TLS_TCP = 1;
+  QUIC = 2;
+  WSS = 3;
+}
+
+enum PacketType {
+  PACKET_TYPE_UNSPECIFIED = 0;
+
+  HANDSHAKE_REQUEST = 1;
+  HANDSHAKE_RESPONSE = 2;
+  REGISTER_REQUEST = 3;
+  REGISTER_RESPONSE = 4;
+  HEARTBEAT_REQUEST = 5;
+  HEARTBEAT_RESPONSE = 6;
+
+  TENANT_MESSAGE = 7;       // payload = TenantPacket
+  PUSH_DELIVER = 8;         // 服务端 → 客户端的下行投递信封
+  MIGRATE_NOTIFY = 9;       // 服务端 → 客户端迁移通知
+  KICK_NOTIFY = 10;         // 同 peer 新连接接管，踢旧连接
+  CONFIG_PUSH = 11;         // 接入点列表/配置推送
+
+  ACK = 20;
+  ERROR = 21;
+}
+
+enum ErrorCode {
+  ERROR_UNSPECIFIED = 0;
+  PROTOCOL_VERSION_UNSUPPORTED = 1001;
+  HANDSHAKE_FAILED = 1002;
+  PEER_AUTH_FAILED = 2001;
+  PEER_ID_RETIRED = 2002;
+  PEER_RATE_LIMITED = 2003;
+  PEER_BANNED = 2004;
+  SESSION_INVALID = 2005;
+  SESSION_EXPIRED = 2006;
+  TENANT_NOT_FOUND = 3001;
+  TENANT_UNAUTHORIZED = 3002;
+  MESSAGE_TOO_LARGE = 3003;
+  RATE_LIMITED = 4001;
+  SERVER_BUSY = 4002;
+  OVERLOADED = 4003;
+  INTERNAL_ERROR = 5000;
+}
+
+message SignalingHeader {
+  uint64 packet_id = 1;          // 连接内单调递增，用于 ACK/去重
+  uint32 version = 2;            // 外层协议版本，当前为 1
+  PacketType type = 3;
+  string tenant_id = 4;          // 租户标识；非租户消息可为空
+  string app_id = 5;             // 同一租户下的应用/端标识
+  string request_id = 6;         // 外层请求响应配对 ID（UUID 或字符串）
+  uint64 session_id = 7;         // 注册成功后的会话 ID
+  uint32 flags = 8;              // bit0: 需要 ACK；bit1: 压缩；bit2: 加密信封
+  uint32 payload_encoding = 9;   // 0=Protobuf，1=JSON，2=加密信封（预留）
+  uint64 timestamp_ms = 10;      // 发送方毫秒时间戳
+  string trace_id = 11;          // 链路追踪 ID
+}
+
+message SignalingPacket {
+  SignalingHeader header = 1;
+  bytes payload = 2;
+}
+
+message HandshakeRequest {
+  uint32 client_version = 1;
+  string platform = 2;             // ios/android/windows/macos/linux/web
+  string device_id = 3;
+  uint32 supported_transports = 4; // bitmask：TLS_TCP/QUIC/WSS
+  string network_type = 5;         // wifi/5g/4g/...
+  uint64 client_time_ms = 6;
+  bytes nonce = 7;
+  repeated string supported_compressions = 8;
+}
+
+message HandshakeResponse {
+  uint32 server_version = 1;
+  uint64 server_time_ms = 2;
+  uint32 heartbeat_interval_sec = 3;
+  uint32 heartbeat_timeout_sec = 4;
+  uint32 max_frame_bytes = 5;
+  bytes server_nonce = 6;
+  repeated string supported_compressions = 7;
+  string session_challenge = 8;    // 可选，用于注册前挑战
+}
+
+message RegisterRequest {
+  string peer_id = 1;
+  bytes credential = 2;          // peer_secret 或租户签名凭证，按 tenant 约定
+  string session_token = 3;      // 重连恢复，首次为空
+  uint64 last_seq = 4;           // 该 peer 最近收到的全局/租户序号
+  string client_register_id = 5; // 注册幂等键
+  uint32 client_version = 6;
+  string platform = 7;
+  string region = 8;
+  string isp = 9;
+  string device_id = 10;
+  map<string, string> ext = 11;  // 租户/端扩展，核心不解释
+}
+
+message Endpoint {
+  string endpoint_id = 1;
+  string host = 2;
+  uint32 port = 3;
+  TransportType transport = 4;
+  uint32 weight = 5;
+  string region = 6;
+  string zone = 7;
+  string isp = 8;
+  uint32 priority = 9;
+  uint64 expire_at_ms = 10;
+}
+
+message RegisterResponse {
+  string session_token = 1;
+  uint64 session_id = 2;
+  uint64 server_time_ms = 3;
+  uint32 heartbeat_interval_sec = 4;
+  uint32 heartbeat_timeout_sec = 5;
+  uint64 endpoint_list_version = 6;
+  repeated Endpoint endpoints = 7;
+  bool resync_required = 8;
+  map<string, string> tenant_config = 9;
+}
+
+message HeartbeatRequest {
+  uint64 client_time_ms = 1;
+  uint64 last_seq = 2;
+  uint32 send_queue_depth = 3;
+}
+
+message HeartbeatResponse {
+  uint64 server_time_ms = 1;
+  uint64 server_seq = 2;
+  uint32 heartbeat_interval_sec = 3;
+}
+
+message MigrateNotify {
+  string reason = 1;             // UPGRADE / LOAD_BALANCE / FAULT
+  uint32 delay_min_ms = 2;
+  uint32 delay_max_ms = 3;
+  uint64 deadline_ms = 4;
+  uint64 endpoint_list_version = 5;
+  repeated Endpoint preferred_endpoints = 6;
+}
+
+message KickNotify {
+  string reason = 1;             // DUPLICATE_LOGIN / ADMIN_KICK / POLICY
+  string message = 2;
+}
+
+message ConfigPush {
+  uint64 endpoint_list_version = 1;
+  repeated Endpoint endpoints = 2;
+  uint32 heartbeat_interval_sec = 3;
+  map<string, string> tenant_config = 4;
+}
+
+message Ack {
+  string request_id = 1;
+  uint64 packet_id = 2;
+  uint32 code = 3;               // 0 成功，非 0 见 ErrorCode
+  string message = 4;
+}
+
+message Error {
+  uint32 code = 1;
+  string message = 2;
+  string request_id = 3;
+  bool retryable = 4;
+  uint32 retry_after_ms = 5;
+}
+
+message PushDeliver {
+  string push_id = 1;            // 服务端投递 ID，用于 ACK/去重
+  string tenant_id = 2;
+  string app_id = 3;
+  string target_peer_id = 4;
+  uint64 seq = 5;
+  bytes tenant_packet = 6;       // 序列化后的 TenantPacket
+  uint64 expire_at_ms = 7;
+  uint32 flags = 8;              // bit0: 必须 ACK；bit1: 可丢弃（弱网/过期）
+}

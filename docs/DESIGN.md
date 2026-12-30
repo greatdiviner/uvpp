@@ -6132,3 +6132,18 @@ RequestId | Status | PayloadLength`），与其它控制面服务各写一套信
   删键、回源、回填新编码。写入侧同步断开"编码失败退回旧文本"，否则等于往缓存里写一条下一版没人认的脏值。
 - OFF 构型（`UVPP_WIRE_PROTOBUF=OFF`）走 `#else` 分支保持旧文本读写，`EncodeCacheValue`/`DecodeCacheValue`
   与 `EncodeRecord`/`DecodeRecord` 作为公开工具保留，不再参与 WIRE=ON 的 Redis 读写。
+
+### v5.93.0：信令对外协议层（PLAN-SIGNALING §14 L1）
+
+对外协议用两份规范源 `.proto` 冻结（`proto/signaling/v1/signaling.proto`、`proto/tenant/v1/tenant.proto`），
+但 C++ 运行时是手写 proto3 wire 编解码（`signaling_wire.h/.cc`）——原因：对外协议层必须在不装 protobuf
+的构建构型（UVPP_PROTOBUF=OFF）里也能工作，同时它的包名/消息名与已冻结的 `uvpp.v1`（`Endpoint`/`Error`
+重名）冲突，不能直接并进统一包；沿用 §14.2 "内建 proto3 wire、不引 libprotobuf" 的口径。漂移风险由
+golden 字节双向校验兜住：同一段 hex 既由手写实现编解码，也由 `protoc --python_out` 生成的 Python 类
+独立解码并断言字段（`scripts/ci/check_proto_golden.py`，现 6 fixture）。
+
+编码按规范 proto3：零值标量/空串/空 repeated/空 map 不写、map 按 key 升序写、嵌套 header 消息总是写出、
+未知字段按原字节收集在 `unknown_fields` 并原样追加；解码遇到未知枚举值保留原值而不是拒帧，便于回滚兼容。
+分帧从消息编解码拆出来：`FrameDecoder` 用 4 字节大端长度前缀流式切帧，前缀长度 0 即 `UV_EPROTO`、
+超上限只凭前缀即 `UV_EMSGSIZE`（不等数据凑齐），出错后粘性停止直到 `Reset()`；WSS/QUIC 每次 append
+就是一整帧，不做额外前缀（信令 QUIC 是裸 QUIC 报文，不加 P2P 共享 socket 的两字节 magic）。

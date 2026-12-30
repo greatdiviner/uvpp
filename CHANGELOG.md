@@ -1,3 +1,37 @@
+## 5.93.0 — 2026-12-30
+
+### 新增：信令对外协议层 `signaling::wire`（PLAN-SIGNALING §14 L1）
+
+- **规范源 .proto 两份**：`proto/signaling/v1/signaling.proto`（`uvpp.signaling.v1`：TransportType /
+  PacketType / ErrorCode 三枚举 + `SignalingHeader/SignalingPacket` 与 Handshake/Register/Heartbeat/
+  Endpoint/MigrateNotify/KickNotify/ConfigPush/Ack/Error/PushDeliver 全部消息体）与
+  `proto/tenant/v1/tenant.proto`（`uvpp.tenant.v1`：`TenantHeader/TenantPacket`）；两包纳入
+  `scripts/ci/check_proto_frozen.py`（新增锁 `proto/lock/signaling_v1_signaling.lock`、
+  `proto/lock/tenant_v1_tenant.lock`，冻结 schema 8 → 10）。
+- **手写 proto3 wire 运行时**：`include/uvpp/signaling/signaling_wire.h` + `src/signaling/signaling_wire.cc`
+  （`uvpp::signaling::wire`）：17 个消息的 `EncodeX/DecodeX`，零依赖 libprotobuf/protoc（OFF 构型可编）；
+  未知字段按原字节保留并再编码追加；未知枚举值保留原数值；`CheckPacketVersion()` 对
+  `version!=1` / `payload_encoding!=0` 回 `kProtocolVersionUnsupported(1001)`。
+- **三种分帧**：`EncodeTcpFrame`（4 字节大端长度前缀）、`EncodeFramedPacket`（TLS_TCP / WSS / QUIC，
+  WSS 一帧一包、QUIC 一 stream 一包均无前缀）、`FrameDecoder`（TCP 半包/粘包/非法长度 0 → `UV_EPROTO`/
+  超上限只凭 4 字节前缀即 `UV_EMSGSIZE`/错误粘性需 `Reset()`；WSS/QUIC 一次一帧）、
+  `DecodeWssFrame` / `DecodeQuicStreamFrame`。
+- **硬上限**：单帧 1 MiB、string 64 KiB、repeated 4096、map 256、嵌套 8；超限 `UV_EMSGSIZE`、
+  畸形 wire `UV_EPROTO`，不截断。
+- **测试**：`tests/unit/signaling/test_signaling_wire.cc` 14 项（golden 4 + 全消息往返 + 未知字段透传 +
+  枚举保号/版本判定 + TCP 前缀/半包/粘包/非法长度/超大帧 + WSS/QUIC 分帧 + 1 MiB/字符串/repeated/map
+  上限 + 畸形矩阵）；golden 文件 `tests/proto_golden/signaling_v1.golden`（4 fixture），
+  `scripts/ci/check_proto_golden.py` 扩展覆盖三根 schema 目录（共 6 fixture，Python protoc 独立解码）。
+
+### 注意
+
+- 信令 QUIC 是裸 QUIC 报文（一 stream 一包，无自定义前缀），与 P2P 单端口复用场景的两字节 magic 前缀
+  是两条不同入口（PLAN-SIGNALING §14.2 裁决 3）。
+- 新对外协议层与既有 `uvpp.v1.Envelope` ↔ 旧帧映射（P5 `signaling_wire_proto.h`）并存：后者保留旧链路，
+  L1 是 Access 接入层的新线格式，两者在 L2/L3 汇合；既有 `SignalingFrame` 未改。
+- 规范源 `.proto` 落在 `proto/signaling/v1` 与 `proto/tenant/v1` 两个独立包，未并入 `uvpp.v1`：
+  `Endpoint`/`Error` 与 `uvpp.v1` 已有消息同名不同字段，合并会破坏冻结契约。
+
 ## 5.92.0 — 2026-12-30
 
 ### 退役：registry / config 旧读路径删除（PLAN-PROTOBUF P6d，原定 5.90.0 顺延）

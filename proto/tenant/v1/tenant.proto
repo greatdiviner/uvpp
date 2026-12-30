@@ -1,0 +1,27 @@
+// uvpp.tenant.v1 — 租户协议层（任务书 v1.1 §10.3；PLAN-SIGNALING §14 L1）。
+//
+// 信令核心只透传 TenantPacket，不解析其 payload；tenant_msg_type / client_msg_id /
+// tenant_seq 归租户业务解释。规范源，运行时为手写 proto3 wire 实现
+// （include/uvpp/signaling/signaling_wire.h），golden 字节双向校验。
+
+syntax = "proto3";
+
+package uvpp.tenant.v1;
+
+option optimize_for = LITE_RUNTIME;
+
+message TenantHeader {
+  string tenant_id = 1;
+  string app_id = 2;
+  string tenant_msg_type = 3;    // 如 chat.send_message / chat.join_room
+  uint64 tenant_seq = 4;         // 租户内序号（可选，按租户策略）
+  string client_msg_id = 5;      // 业务幂等键
+  uint32 version = 6;
+  uint64 timestamp_ms = 7;
+  map<string, string> ext = 8;
+}
+
+message TenantPacket {
+  TenantHeader header = 1;
+  bytes payload = 2;             // 租户自定义 Protobuf
+}

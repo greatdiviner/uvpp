@@ -1,0 +1,147 @@
+package uvpp.signaling.v1
+enum ErrorCode
+  ERROR_UNSPECIFIED 0
+  PROTOCOL_VERSION_UNSUPPORTED 1001
+  HANDSHAKE_FAILED 1002
+  PEER_AUTH_FAILED 2001
+  PEER_ID_RETIRED 2002
+  PEER_RATE_LIMITED 2003
+  PEER_BANNED 2004
+  SESSION_INVALID 2005
+  SESSION_EXPIRED 2006
+  TENANT_NOT_FOUND 3001
+  TENANT_UNAUTHORIZED 3002
+  MESSAGE_TOO_LARGE 3003
+  RATE_LIMITED 4001
+  SERVER_BUSY 4002
+  OVERLOADED 4003
+  INTERNAL_ERROR 5000
+enum PacketType
+  PACKET_TYPE_UNSPECIFIED 0
+  HANDSHAKE_REQUEST 1
+  HANDSHAKE_RESPONSE 2
+  REGISTER_REQUEST 3
+  REGISTER_RESPONSE 4
+  HEARTBEAT_REQUEST 5
+  HEARTBEAT_RESPONSE 6
+  TENANT_MESSAGE 7
+  PUSH_DELIVER 8
+  MIGRATE_NOTIFY 9
+  KICK_NOTIFY 10
+  CONFIG_PUSH 11
+  ACK 20
+  ERROR 21
+enum TransportType
+  TRANSPORT_UNSPECIFIED 0
+  TLS_TCP 1
+  QUIC 2
+  WSS 3
+message Ack
+  request_id string 1
+  packet_id uint64 2
+  code uint32 3
+  message string 4
+message ConfigPush
+  endpoint_list_version uint64 1
+  endpoints repeatedEndpoint 2
+  heartbeat_interval_sec uint32 3
+  tenant_config map<string,string> 4
+message Endpoint
+  endpoint_id string 1
+  host string 2
+  port uint32 3
+  transport TransportType 4
+  weight uint32 5
+  region string 6
+  zone string 7
+  isp string 8
+  priority uint32 9
+  expire_at_ms uint64 10
+message Error
+  code uint32 1
+  message string 2
+  request_id string 3
+  retryable bool 4
+  retry_after_ms uint32 5
+message HandshakeRequest
+  client_version uint32 1
+  platform string 2
+  device_id string 3
+  supported_transports uint32 4
+  network_type string 5
+  client_time_ms uint64 6
+  nonce bytes 7
+  supported_compressions repeatedstring 8
+message HandshakeResponse
+  server_version uint32 1
+  server_time_ms uint64 2
+  heartbeat_interval_sec uint32 3
+  heartbeat_timeout_sec uint32 4
+  max_frame_bytes uint32 5
+  server_nonce bytes 6
+  supported_compressions repeatedstring 7
+  session_challenge string 8
+message HeartbeatRequest
+  client_time_ms uint64 1
+  last_seq uint64 2
+  send_queue_depth uint32 3
+message HeartbeatResponse
+  server_time_ms uint64 1
+  server_seq uint64 2
+  heartbeat_interval_sec uint32 3
+message KickNotify
+  reason string 1
+  message string 2
+message MigrateNotify
+  reason string 1
+  delay_min_ms uint32 2
+  delay_max_ms uint32 3
+  deadline_ms uint64 4
+  endpoint_list_version uint64 5
+  preferred_endpoints repeatedEndpoint 6
+message PushDeliver
+  push_id string 1
+  tenant_id string 2
+  app_id string 3
+  target_peer_id string 4
+  seq uint64 5
+  tenant_packet bytes 6
+  expire_at_ms uint64 7
+  flags uint32 8
+message RegisterRequest
+  peer_id string 1
+  credential bytes 2
+  session_token string 3
+  last_seq uint64 4
+  client_register_id string 5
+  client_version uint32 6
+  platform string 7
+  region string 8
+  isp string 9
+  device_id string 10
+  ext map<string,string> 11
+message RegisterResponse
+  session_token string 1
+  session_id uint64 2
+  server_time_ms uint64 3
+  heartbeat_interval_sec uint32 4
+  heartbeat_timeout_sec uint32 5
+  endpoint_list_version uint64 6
+  endpoints repeatedEndpoint 7
+  resync_required bool 8
+  tenant_config map<string,string> 9
+message SignalingHeader
+  packet_id uint64 1
+  version uint32 2
+  type PacketType 3
+  tenant_id string 4
+  app_id string 5
+  request_id string 6
+  session_id uint64 7
+  flags uint32 8
+  payload_encoding uint32 9
+  timestamp_ms uint64 10
+  trace_id string 11
+message SignalingPacket
+  header SignalingHeader 1
+  payload bytes 2
