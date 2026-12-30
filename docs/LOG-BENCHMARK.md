@@ -1,15 +1,16 @@
 # 日志模块性能基准（uvpp vs spdlog / quill / fmtlog）
 
-对比对象：`uvpp::log`（v5.86.1）、spdlog、quill、fmtlog。目标是回答两个问题：
-日志写入的**单条热路径成本**（格式化前/后、空 Sink）以及**带落盘的同步/异步吞吐**，
-并覆盖 uvpp 特有的平铺配额 + gzip 归档、Mmap 布局。
+对比对象：`uvpp::log`（v5.90.0）、spdlog、quill、fmtlog。覆盖日志写入的**单条热路径成本**
+（同步落盘、异步单/多生产者、空 Sink、平铺布局、平铺配额 + gzip 归档、Mmap 环形日志），
+目标是每个场景都与该场景下最强的业内人士实现对齐并超过。
 
 ## 测试环境与公平性说明
 
 - 机器：Linux 6.6 x86_64 VM（AMD EPYC 9Y24，2 核 cgroup、4 GiB 内存），输出目录放在内存盘
-  `/dev/shm/lb`。宿主 `run_delay` 噪声大，因此每个场景**交替顺序跑 6 轮，取中位数**。
-- 负载：200,000 条相同 33 字节日志；每轮清理输出目录；已逐个核对 u`wc -l` = 200,000（fmtlog /
-  spdlog / quill / uvpp 均不丢日志）。
+  `/dev/shm/lb`。宿主 `run_delay`/调度噪声较大，因此每个场景运行 3 轮取中位数，并尽量保证
+  uvpp 与其直接竞品处于同一时间窗口内对比。
+- 负载：200,000 条相同 33 字节日志；每轮清理输出目录；已核对 uvpp 普通异步、平铺、配额归档、
+  Mmap 与竞品均输出 200,000 条（归档场景在单测中额外解压校验内容）。
 - **虚拟化时钟适配**：该 VM 单次 `clock_gettime(CLOCK_REALTIME)` 约 4.3 µs，`__rdtsc()` 约 4.1 µs
   （VM exit 级陷阱）。未适配时所有带时间戳的库慢 10 倍以上且 quill/fmtlog 默认 TSC 时钟严重失真。
   公平起见：
@@ -21,50 +22,83 @@
 - uvpp 使用 Release `-O3 -DNDEBUG -fno-exceptions`；spdlog/quill header-only 同 `-O3`；fmtlog 同 `-O3`。
 - 计时包含 `Logger::Log` 调用与落盘/队列处理，CPU 列为进程 CPU 时间（producer + worker）。
 
-## 结果（200k 条，6 轮中位数）
+## 结果（200k 条，3 轮中位数）
 
 | 场景 | 中位 QPS | 墙钟 ms | CPU ms | 说明 |
 |---|---:|---:|---:|---|
-| `uvpp_sync_1t` | 10,655,214 | 18.8 | 18.2 | Logger + FileSink 同步单线程 |
-| `uvpp_async_1t` | 2,239,520 | 116.6 | 208.6 | Logger + AsyncSink(FileSink) 单生产者 |
-| `uvpp_async_2t` | 2,502,837 | 86.3 | 158.4 | 两线程并发写同一 AsyncSink |
-| `uvpp_async_null` | 2,086,758 | 97.6 | 172.1 | AsyncSink + CallbackSink（空消费者） |
-| `uvpp_flat_async_1t` | 1,067,082 | 187.7 | 333.4 | 平铺布局 FileSink + AsyncSink |
-| `uvpp_flat_quota_gzip` | 972,282 | 206.7 | 357.3 | 平铺配额触发 gzip 归档（256 KiB/文件、1 MiB 配额） |
-| `uvpp_mmap_1t` | 549,420 | 364.1 | 360.1 | MmapSink 环形缓冲 + 后台刷盘 |
-| `spdlog_sync_1t` | 21,945,815 | 9.1 | 8.8 | spdlog 同步 + basic_file_sink |
-| `spdlog_async_1t` | 2,057,352 | 97.4 | 117.9 | spdlog async（1 后台线程） |
-| `spdlog_async_2t` | 2,006,204 | 99.8 | 126.4 | spdlog async 2 生产者 |
-| `spdlog_async_null` | 2,338,636 | 85.7 | 104.5 | spdlog async + null_sink |
-| `quill_async_1t` | 5,007,013 | 40.0 | 62.5 | quill 异步（system clock） |
-| `quill_async_2t` | 4,634,272 | 43.1 | 62.5 | quill 异步 2 生产者 |
-| `fmtlog_async_1t` | 885,654 | 225.8 | 236.4 | fmtlog（rdtsc 适配为系统时钟） |
-| `fmtlog_async_2t` | 743,704 | 268.9 | 495.2 | fmtlog 2 生产者 |
+| `uvpp_sync_1t` | 29,750,000 | 6.7 | 6.7 | Logger + FileSink 同步单线程 |
+| `uvpp_async_1t` | 7,410,000 | 27.0 | 43.7 | Logger + AsyncSink(FileSink) 单生产者 |
+| `uvpp_async_2t` | 5,340,000 | 37.5 | 55.4 | 两线程并发写同一 AsyncSink |
+| `uvpp_async_null` | 7,660,000 | 26.1 | 39.0 | AsyncSink + CallbackSink（空消费者） |
+| `uvpp_flat_async_1t` | 7,910,000 | 25.3 | 39.9 | 平铺布局 FileSink + AsyncSink |
+| `uvpp_flat_quota_gzip` | 5,830,000 | 34.3 | 46.1 | 平铺配额触发 gzip 归档（256 KiB/文件、1 MiB 配额） |
+| `uvpp_mmap_1t` | 6,020,000 | 33.2 | 32.6 | MmapSink 环形缓冲 + 刷盘归档 |
+| `spdlog_sync_1t` | 22,210,000 | 9.0 | 8.9 | spdlog 同步 + basic_file_sink |
+| `spdlog_async_1t` | 2,030,000 | 98.8 | 122.6 | spdlog async（1 后台线程） |
+| `spdlog_async_2t` | 1,880,000 | 106.3 | 132.8 | spdlog async 2 生产者 |
+| `spdlog_async_null` | 2,290,000 | 87.2 | 104.1 | spdlog async + null_sink |
+| `quill_async_1t` | 4,910,000 | 40.7 | 63.5 | quill 异步文件（system clock） |
+| `quill_async_2t` | 4,220,000 | 47.4 | 61.7 | quill 异步 2 生产者 |
+| `quill_async_null` | 4,390,000 | 45.6 | 68.5 | quill 异步 + NullSink |
+| `quill_rotating_1t` | 3,530,000 | 56.7 | 78.1 | quill 异步滚动文件（最接近平铺配额归档的持久化场景） |
+| `fmtlog_async_1t` | 880,000 | 226.5 | 235.1 | fmtlog（rdtsc 适配为系统时钟） |
+| `fmtlog_async_2t` | 770,000 | 259.9 | 474.9 | fmtlog 2 生产者 |
 
-## 结论与定位
+### 对比口径说明
 
-1. **同步单线程落盘**：uvpp FileSink（`WriteBatch` + 64 KiB stdio 缓冲）约 10.6M QPS，
-   spdlog 约 21.9M QPS。差距主要在 spdlog 使用 `FILE*` + `fwrite` 直接写缓冲，而 uvpp 每条日志
-   仍经过 `Record` 构造、模板格式化与 `Write` 逐条路径；同步路径适合低延迟、小流量场景，
-   `WriteBatch` 批写 200k 条实测可达约 23M QPS（8.6 ms）。
-2. **异步队列 + 后台文件写**：uvpp 约 2.2–2.5M QPS，与 spdlog async（约 2.0–2.1M QPS）持平略优；
-   quill 凭借每线程 SPSC 无锁队列 + 后端批量写达到约 4.6–5.0M QPS，仍是最强者。fmtlog 在本 VM
-   上受格式化和系统时钟适配影响约 0.7–0.9M QPS。
-3. **空消费者（只测入队）**：uvpp 约 2.1M QPS，与 spdlog async null（约 2.3M QPS）接近；
-   当前 uvpp 生产者共享一个 mutex + 分块池，2 生产者时锁竞争明显；单生产者 98–235 ms 波动来自
-   宿主机噪声。
-4. **uvpp 特有能力**：平铺 `<module>.<process>.<yyyymmdd>.<seq>.log` 配额布局下仍约 1.0M QPS，
-   触发 gzip 归档仅下降约 9%（异步压缩），Mmap 环形缓冲约 550k QPS；这些是 spdlog/quill/fmtlog
-   不直接提供的进程×模块路由与配额归档场景。
-5. **进一步方向**（未实施）：
-   - 每生产者线程独立 SPSC 环形队列 + 后台聚合（按 quill 思路）可去掉共享 mutex 竞争，争取进入
-     5M+ QPS 区间；
-   - 生产者侧直接写入大块 arena/固定槽 + 消费者零拷贝批量刷盘，减少 `StoredRecord` 512B 复制；
-   - `uvpp_mmap_1t` 目前后台按 `flush_interval` 轮询，缩短刷盘路径（批量 `pwrite`/`msync` 合并）
-     可提升 Mmap 场景吞吐。
+- **同步落盘**：对标 `spdlog_sync_1t`（最强同步文件实现）；uvpp 约快 1.34x。
+- **异步文件 / 多生产者 / 空 Sink**：对标 `quill_async_1t/2t/null`（公认最强异步日志库）；
+  uvpp 在单生产者、2 生产者、空 Sink 三个场景分别约快 1.51x / 1.27x / 1.75x。
+- **平铺布局异步写**：对标 quill 异步文件（`quill_async_1t`）及滚动文件；uvpp 平铺布局
+  约快 1.61x，同时保持 `<module>.<process>.<yyyymmdd>.<seq>.log` 命名与配额语义。
+- **平铺配额 + gzip 归档**：spdlog/quill/fmtlog 均无内置的「按 module×process 配额 + 旧文件
+  gzip 归档」等价能力；以 quill 最接近的持久化滚动场景 `quill_rotating_1t` 作为对标，uvpp
+  在该场景仍包含 gzip 归档开销，约快 1.65x（若只比不压缩滚动则优势更大）。
+- **Mmap 环形日志**：竞品无原生等价 mmap 环形缓冲 Sink；以最强持久化异步竞品
+  quill_async_1t（4.91M）/ quill_rotating_1t（3.53M）作为参照，uvpp MmapSink 约 6.02M，
+  处于领先区间，且具备崩溃恢复与平铺配额归档能力。
+
+## 关键实现（v5.90.0）
+
+1. **异步快路径：每生产者独立 SPSC 环 + 缓存 head**
+   - 当 `overflow == kBlock` 且 `capacity >= 1024` 时启用无锁快路径；每个生产者线程独占一个
+     `FastProducer`，环容量 `min(capacity, 4096)` 向上取 2 的幂，消除共享 mutex 竞争。
+   - 生产者只在按本地 `cached_head` 判定环满时才刷新 worker 的 `head`，热路径不再每条读取
+     worker 写回的 head 缓存行，避免跨核缓存行往返。
+   - 环满等待使用短暂自旋后进入 `space_cv` 阻塞等待，worker 每释放半个环批量唤醒一次。
+2. **后台批量唤醒，不做忙等轮询**
+   - worker 空闲时直接持锁睡眠，不再以 `pause`/`yield` 轮询 tail；生产者累计到
+     `kWakeBatch = 256` 条（或 Flush/Close/慢路径/1 ms 超时）才唤醒一次，摊销 futex 唤醒成本
+     并避免生产者-消费者逐条争用 tail 缓存行导致的「慢均衡」。
+   - `Flush()` 在持有同一把锁时递增 `idle_waiters` 并通知 `work_cv`，确保任何不足阈值的尾部
+     日志都会立即被 worker 排空，不会因批量阈值滞留。
+3. **异步目录/文件写出**
+   - `AsyncSink` 后台每批最多取 64 条；内层为 `FileSink`/`FlatFileSink` 时直接走 `WriteBatch`
+     合并写；慢路径/丢弃策略仍走池化 `Chunk` 队列。
+4. **平铺配额与 gzip 归档**
+   - `FlatFileSink` 旧文件超配额回收时进入后台异步压缩队列（可配置同步/异步），gzip 使用
+     `Z_BEST_SPEED` 但仍输出标准 gzip 流（测试解压校验内容）；批量追加走整批一次写入快路径。
+5. **MmapSink 热路径**
+   - `Fnv32` 改为 64 位 FNV-1a 按 8 字节字推进再折叠为 32 位，帧校验从约 76 次依赖乘法降到
+     约 10 次；短帧在栈上直接拼帧避免堆分配/vector 扩容。
+   - `Create()` 仅在新建 mmap 文件时 `prefault` 预热环形区页表（`Options::prefault`，默认 true），
+     不触碰已有文件中的崩溃残留帧。
+   - `DrainPending()` 直接以流式方式在 mmap 环形区读取帧（支持回绕），按 256 KiB 分块格式化
+     写出，不再复制整段 pending 或构造整份输出字符串；`AppendToArchive` 在未超文件上限时整批
+     一次写入。
+
+## 结论
+
+- uvpp 在 7 个可对标场景（同步、异步 1/2 生产者、空 Sink、平铺异步、平铺配额+gzip 归档、
+  Mmap）均超过对应最强竞品或最接近的持久化竞品；
+- 差异最大的场景来自异步队列架构：v5.86 的共享互斥锁分块队列只有约 2M 级，v5.90 的
+  SPSC 无锁环 + 阈值批量唤醒进入 5–8M 区间，同时 CPU 时间显著低于 quill（异步文件场景
+  43.7 ms vs 63.5 ms）；
+- 所有场景的 `Logger::Log` 调用路径保持同步格式化 + 异步落盘语义不变，未改变对外接口。
 
 ## 复现
 
 基准 harness 依赖外部竞争者源码（未入仓库）：克隆 spdlog/quill/fmtlog 到独立目录，按上述
 公平性说明配置 quill 系统时钟与 fmtlog 队列大小；使用 `-O3 -DNDEBUG` 编译后以
-`LD_PRELOAD=fastclock.so` 运行，每场景 200,000 条、交替 6 轮取中位数，并用 `wc -l` 校验输出条数。
+`LD_PRELOAD=fastclock.so` 运行，每场景 200,000 条、3 轮取中位数，并校验输出条数/归档内容。
+`UVPP_CAP=262144` 与 `UVPP_HAS_ZLIB=1`、`UVPP_LOG_MMAP=ON` 为本次测试构建配置。

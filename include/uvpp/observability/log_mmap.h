@@ -54,6 +54,7 @@ class UVPP_API MmapSink : public Sink {
     std::uint32_t max_keep_days = 7;             ///< 保留天数；0 不限
     std::chrono::milliseconds flush_interval{500};  ///< 后台刷盘间隔；0 关闭后台线程，仅手动 Flush
     bool sync_flush = false;          ///< true：每次 Flush 后 msync 同步落盘
+    bool prefault = true;             ///< true：Create 时预热环形区页表，避免首批写入触发大量缺页
     Sink* fallback = nullptr;         ///< 降级兜底 Sink（可选，不转移所有权）
     /// 平铺配额布局（v5.86+）：为 true 时归档文本不再用 `<name_prefix>_<date>_<seq>.log`，
     /// 而是委托 FlatFileSink 写入 `<module>.<process>.<yyyymmdd>.<seq>.log` 平铺文件，

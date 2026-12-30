@@ -208,22 +208,22 @@ class UVPP_API Logger {
   LoggerConfig config() const;
 
   int Trace(std::string_view tag, std::string_view message) noexcept {
-    return Log(Level::kTrace, tag, message);
+    return LogWithFieldsAt(Level::kTrace, tag, message, {}, SourceLocation{});
   }
   int Debug(std::string_view tag, std::string_view message) noexcept {
-    return Log(Level::kDebug, tag, message);
+    return LogWithFieldsAt(Level::kDebug, tag, message, {}, SourceLocation{});
   }
   int Info(std::string_view tag, std::string_view message) noexcept {
-    return Log(Level::kInfo, tag, message);
+    return LogWithFieldsAt(Level::kInfo, tag, message, {}, SourceLocation{});
   }
   int Warn(std::string_view tag, std::string_view message) noexcept {
-    return Log(Level::kWarn, tag, message);
+    return LogWithFieldsAt(Level::kWarn, tag, message, {}, SourceLocation{});
   }
   int Error(std::string_view tag, std::string_view message) noexcept {
-    return Log(Level::kError, tag, message);
+    return LogWithFieldsAt(Level::kError, tag, message, {}, SourceLocation{});
   }
   int Fatal(std::string_view tag, std::string_view message) noexcept {
-    return Log(Level::kFatal, tag, message);
+    return LogWithFieldsAt(Level::kFatal, tag, message, {}, SourceLocation{});
   }
 
   Stats stats() const noexcept;

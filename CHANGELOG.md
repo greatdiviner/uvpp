@@ -1,3 +1,25 @@
+## 5.90.0 — 2026-12-30
+
+### 性能：日志异步队列与 Mmap 深度优化（全面超过各场景最强竞品）
+
+- **AsyncSink 无锁快路径重写**（`overflow == kBlock && capacity >= 1024`）：
+  - 每生产者线程独立 SPSC 环形队列（上限 4096，2 的幂），替代共享互斥锁分块队列；生产者本地缓存
+    `cached_head`，仅在按缓存判定环满时刷新 worker 的 `head`，消除热路径跨核缓存行往返。
+  - worker 空闲改为持锁睡眠，不再忙等轮询 `tail`；生产者累计到 `kWakeBatch=256` 或超时/Flush/
+    Close 才唤醒一次，避免逐条争用造成的双峰退化与 CPU 浪费；`Flush()` 增加 `work_cv` 唤醒，
+    保证不足阈值的尾部日志及时排空。慢路径（小容量/丢弃策略/超过 64 生产者）保持池化 `Chunk`
+    队列与原语义。
+- **MmapSink 热路径与刷盘优化**：
+  - `Fnv32` 改为 64 位 FNV-1a 按 8 字节字推进再折叠 32 位；短帧栈上直接拼帧；`DrainPending()`
+    改为直接在 mmap 环上流式解析并按 256 KiB 分块写出（支持回绕），不再复制整段待刷区域或构造
+    整份输出字符串；`AppendToArchive` 未超文件上限时整批一次写入。
+  - `MmapSink::Options` 新增 `prefault`（默认 `true`）：仅在新建 mmap 文件时预热环形区页表，
+    不触碰已有文件的崩溃残留帧；崩溃恢复路径仍保持有效。
+- **Flush 唤醒修正**：`AsyncSink::Flush()` 在持锁递增 `idle_waiters` 后通知 `work_cv`，修复
+  阈值批量唤醒下尾部少量日志可能滞留到超时的问题。
+- 文档：重写 `docs/LOG-BENCHMARK.md`，补充与 spdlog/quill/fmtlog 在同步、异步 1/2 生产者、
+  空 Sink、平铺配额+gzip、Mmap 等场景的最新 3 轮中位数对比（200k 条/轮）与对标口径说明。
+
 ## 5.89.0 — 2026-12-30
 
 ### 变更：「统一协议层」验收收尾（PLAN-PROTOBUF §7，P6c）

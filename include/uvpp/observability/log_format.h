@@ -47,6 +47,8 @@ class UVPP_API Formatter {
   virtual ~Formatter() = default;
   virtual int Format(const Record& record, std::span<char> out,
                      std::size_t* written) const noexcept = 0;
+  /// 模板是否等价于只输出 `record.message`（Sink 可据此跳过虚调用直接写消息）。
+  virtual bool IsMessageOnly() const noexcept { return false; }
 };
 
 using FormatterPtr = std::shared_ptr<Formatter>;
@@ -69,6 +71,7 @@ class UVPP_API TextFormatter final : public Formatter {
 
   int Format(const Record& record, std::span<char> out,
              std::size_t* written) const noexcept override;
+  bool IsMessageOnly() const noexcept override;
   const std::string& pattern() const;
 
  private:

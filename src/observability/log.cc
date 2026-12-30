@@ -45,7 +45,10 @@ std::uint64_t ThreadIdToU64(ThreadId self) noexcept {
   }
 }
 
-std::uint64_t CurrentThreadId() noexcept { return ThreadIdToU64(uv_thread_self()); }
+std::uint64_t CurrentThreadId() noexcept {
+  thread_local const std::uint64_t cached = ThreadIdToU64(uv_thread_self());
+  return cached;
+}
 
 // 进程 ID 在两次 fork 之间不变：缓存后每次日志只做一次 relaxed 原子读，
 // 避免每条日志一次 getpid 系统调用（虚拟化环境下可达 ~200ns/次）。
@@ -317,6 +320,38 @@ int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::string_view 
   }
 
   const LogContext& ctx = CurrentContext();
+  // 无上下文字段的常见路径：复用 thread_local 的 Record 存储并只覆盖每条会变化的字段，
+  // 避免每条日志在栈上默认构造/清零整个 Record（约 272 字节）。
+  // Record 只在本次 Sink::Write 调用期间有效（与 API 约定一致）。
+  const bool empty_context = g_context_stack.empty();
+  if (empty_context && fields.empty() && source.file == nullptr) {
+    struct FastRecordSlot {
+      Record record;
+      FastRecordSlot() noexcept {
+        record.logger_name = std::string_view("uvpp");
+        record.thread_id = CurrentThreadId();
+      }
+    };
+    thread_local FastRecordSlot slot;
+    Record& cached = slot.record;
+    const trace::TraceId current_trace = trace::Current();
+    // 有活动 trace 时需要从 SpanContext 补 span/parent；回退通用实现以保证语义。
+    if (!current_trace.valid()) {
+      cached.level = level;
+      cached.timestamp_ns = UnixNanos();
+      cached.process_id = CurrentProcessId();
+      cached.process_name = ProcessName();
+      cached.tag = tag.data() == nullptr ? "" : tag.data();
+      cached.message = message;
+      const int rc = sink->Write(cached);
+      if (rc == 0) {
+        written_.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        failed_.fetch_add(1, std::memory_order_relaxed);
+      }
+      return rc;
+    }
+  }
   Record record;
   record.level = level;
   record.timestamp_ns = UnixNanos();
@@ -336,22 +371,28 @@ int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::string_view 
   if (source_enabled_.load(std::memory_order_relaxed)) record.source = source;
 
   // trace/span: LogContext 显式值优先；否则取当前 trace::Current()/SpanContext。
+  // 无 trace 上下文（绝大多数日志）时不读取 SpanContext 的 TLS 拷贝。
   const trace::TraceId trace_id = ctx.trace_id.valid() ? ctx.trace_id : trace::Current();
   record.trace_id = trace_id;
-  const trace::SpanContext span_ctx = trace::CurrentSpanContext();
   std::string span_hex;
   std::string parent_hex;
   if (!ctx.span_id.empty()) {
     record.span_id = ViewOrEmpty(ctx.span_id);
-  } else if (span_ctx.span.valid() && span_ctx.trace == trace_id) {
-    span_hex = span_ctx.span.ToHex();
-    record.span_id = span_hex;
+  } else if (trace_id.valid()) {
+    const trace::SpanContext span_ctx = trace::CurrentSpanContext();
+    if (span_ctx.span.valid() && span_ctx.trace == trace_id) {
+      span_hex = span_ctx.span.ToHex();
+      record.span_id = span_hex;
+    }
   }
   if (!ctx.parent_span_id.empty()) {
     record.parent_span_id = ViewOrEmpty(ctx.parent_span_id);
-  } else if (span_ctx.parent.valid() && span_ctx.trace == trace_id) {
-    parent_hex = span_ctx.parent.ToHex();
-    record.parent_span_id = parent_hex;
+  } else if (trace_id.valid()) {
+    const trace::SpanContext span_ctx = trace::CurrentSpanContext();
+    if (span_ctx.parent.valid() && span_ctx.trace == trace_id) {
+      parent_hex = span_ctx.parent.ToHex();
+      record.parent_span_id = parent_hex;
+    }
   }
 
   std::vector<FieldValue> views;
@@ -402,35 +443,52 @@ Logger& Default() noexcept {
   return logger;
 }
 
+namespace {
+inline void AssignOrClear(std::string& dst, std::string_view src) {
+  if (!src.empty()) {
+    dst.assign(src);
+  } else if (!dst.empty()) {
+    dst.clear();
+  }
+}
+}  // namespace
+
 void CopyRecordInto(const Record& record, StoredRecord& stored) {
   stored.level = record.level;
   stored.timestamp_ns = record.timestamp_ns;
   stored.thread_id = record.thread_id;
-  stored.tag.assign(record.tag == nullptr ? std::string_view{} : std::string_view(record.tag));
+  AssignOrClear(stored.tag, record.tag == nullptr ? std::string_view{}
+                                                  : std::string_view(record.tag));
+  // message 是最常非空的字段，直接 assign 复用槽位已有容量（稳态零分配）。
   stored.message.assign(record.message);
   stored.process_id = record.process_id;
-  stored.process_name.assign(record.process_name);
+  AssignOrClear(stored.process_name, record.process_name);
   stored.coroutine_id = record.coroutine_id;
   if (record.source.file != nullptr) {
-    stored.file.assign(record.source.file);
+    AssignOrClear(stored.file, record.source.file);
     stored.line = record.source.line;
-    if (record.source.function != nullptr) stored.function.assign(record.source.function);
-    else stored.function.clear();
+    AssignOrClear(stored.function,
+                  record.source.function == nullptr ? std::string_view{}
+                                                    : std::string_view(record.source.function));
   } else {
-    stored.file.clear();
+    if (!stored.file.empty()) stored.file.clear();
     stored.line = 0;
-    stored.function.clear();
+    if (!stored.function.empty()) stored.function.clear();
   }
-  stored.logger_name.assign(record.logger_name);
-  stored.service_name.assign(record.service_name);
-  stored.env.assign(record.env);
-  stored.host.assign(record.host);
+  AssignOrClear(stored.logger_name, record.logger_name);
+  AssignOrClear(stored.service_name, record.service_name);
+  AssignOrClear(stored.env, record.env);
+  AssignOrClear(stored.host, record.host);
   stored.trace_id = record.trace_id;
-  stored.span_id.assign(record.span_id);
-  stored.parent_span_id.assign(record.parent_span_id);
-  stored.request_id.assign(record.request_id);
-  stored.node_id.assign(record.node_id);
+  AssignOrClear(stored.span_id, record.span_id);
+  AssignOrClear(stored.parent_span_id, record.parent_span_id);
+  AssignOrClear(stored.request_id, record.request_id);
+  AssignOrClear(stored.node_id, record.node_id);
   stored.error_code = record.error_code;
+  if (record.fields.empty()) {
+    if (!stored.fields.empty()) stored.fields.clear();
+    return;
+  }
   stored.fields.clear();
   stored.fields.reserve(record.fields.size());
   for (const FieldValue& f : record.fields) {

@@ -1108,6 +1108,7 @@ bool IsJsonPreset(Preset preset) noexcept {
 struct TextFormatter::Impl {
   TextFormatterOptions options;
   std::shared_ptr<CompiledTemplate> tmpl;
+  bool message_only = false;
 };
 
 TextFormatter::TextFormatter(std::shared_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -1121,6 +1122,15 @@ Result<std::shared_ptr<TextFormatter>> TextFormatter::Create(TextFormatterOption
   auto impl = std::make_shared<Impl>();
   impl->options = std::move(options);
   impl->tmpl = *compiled;
+  if (impl->tmpl->segments.size() == 1 && !impl->options.escape_newlines) {
+    const Segment& seg = impl->tmpl->segments[0];
+    impl->message_only = seg.is_field && seg.id == FieldId::kMessage &&
+                         !seg.spec.has_default && seg.spec.width == 0 &&
+                         seg.spec.precision < 0 && !seg.spec.lower && !seg.spec.upper &&
+                         !seg.spec.json && !seg.spec.short_flag && !seg.spec.full &&
+                         !seg.spec.error_name && seg.spec.time_format.empty() &&
+                         seg.spec.kv_key.empty();
+  }
   return std::shared_ptr<TextFormatter>(new TextFormatter(std::move(impl)));
 }
 
@@ -1131,6 +1141,54 @@ int TextFormatter::Format(const Record& record, std::span<char> out,
   // max_output_bytes 是软上限；外层缓冲更小时按真实容量返回 ENOBUFS。
   const TextFormatterOptions& opt = impl_->options;
   Writer w(out, opt.max_output_bytes, true);
+  // 高频单字段模板（例如 FileSink 只输出 "{message}"）零分配快路径：
+  // 直接把 string_view 写入输出缓冲，避免每条日志构造/销毁 std::string。
+  if (impl_->tmpl->segments.size() == 1) {
+    const Segment& seg = impl_->tmpl->segments[0];
+    if (seg.is_field && !seg.spec.has_default && seg.spec.width == 0 &&
+        seg.spec.precision < 0 && !seg.spec.lower && !seg.spec.upper &&
+        !seg.spec.json && !seg.spec.short_flag && !seg.spec.full &&
+        !seg.spec.error_name && seg.spec.time_format.empty() && seg.spec.kv_key.empty()) {
+      const std::string_view* text = nullptr;
+      std::string_view tmp;
+      switch (seg.id) {
+        case FieldId::kMessage:
+          if (opt.escape_newlines) break;
+          text = &record.message;
+          break;
+        case FieldId::kTag:
+          tmp = record.tag == nullptr ? std::string_view{} : std::string_view(record.tag);
+          text = &tmp;
+          break;
+        case FieldId::kLogger: text = &record.logger_name; break;
+        case FieldId::kProcess: text = &record.process_name; break;
+        case FieldId::kService: text = &record.service_name; break;
+        case FieldId::kEnv: text = &record.env; break;
+        case FieldId::kHost: text = &record.host; break;
+        case FieldId::kSpanId: text = &record.span_id; break;
+        case FieldId::kParentSpanId: text = &record.parent_span_id; break;
+        case FieldId::kRequestId: text = &record.request_id; break;
+        case FieldId::kNodeId: text = &record.node_id; break;
+        case FieldId::kLevel:
+          if (!seg.spec.color) {
+            tmp = LevelName(record.level);
+            text = &tmp;
+          }
+          break;
+        case FieldId::kLevelShort:
+          tmp = LevelShortName(record.level);
+          text = &tmp;
+          break;
+        default: break;
+      }
+      if (text != nullptr) {
+        w.Append(*text);
+        if (w.overflow()) return UV_ENOBUFS;
+        if (written != nullptr) *written = w.size();
+        return 0;
+      }
+    }
+  }
   for (const Segment& seg : impl_->tmpl->segments) {
     if (!w.ok()) break;
     if (!seg.is_field) {
@@ -1144,6 +1202,10 @@ int TextFormatter::Format(const Record& record, std::span<char> out,
   if (w.overflow()) return UV_ENOBUFS;
   if (written != nullptr) *written = w.size();
   return 0;
+}
+
+bool TextFormatter::IsMessageOnly() const noexcept {
+  return impl_ != nullptr && impl_->message_only;
 }
 
 const std::string& TextFormatter::pattern() const {

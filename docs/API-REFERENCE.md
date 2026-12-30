@@ -1631,7 +1631,7 @@ uvpp::log::Info("net.kcp", "conv migrated");  // 自动带出上下文字段与�
   `kDropOldest/kDropNewest/kBlock` + `Flush/Close/stats`）、`MultiSink`、`CallbackSink`，以及
   Android logcat / Apple os_log / Windows OutputDebugString / POSIX syslog 平台 Sink（不可用平台返回
   `UV_ENOTSUP`）；自定义 `ByteSink` + `LoggerConfig` 可直接接入 `Logger::Configure`。
-- **热路径与异步队列**：`Logger::Log` 缓存进程号（POSIX 下 fork 子进程自动失效重取），异步队列用 `CopyRecordInto` 复用 `StoredRecord` 字符串容量、32 条一块的 `Chunk` 池化队列与 `pushed` 计数唤醒（不逐条 notify），`try_lock` 自旋后阻塞；详见 `docs/LOG-BENCHMARK.md`。
+- **热路径与异步队列**：`Logger::Log` 缓存进程号（POSIX 下 fork 子进程自动失效重取）。`AsyncSink` 在 `overflow == kBlock` 且 `capacity >= 1024` 时启用每生产者独立 SPSC 无锁环（单环上限 4096），生产者本地缓存 `cached_head` 避免热路径读取 worker 的 head 缓存行；ring 满短暂自旋后进入 `space_cv` 阻塞等待。worker 空闲直接睡眠，累计 `kWakeBatch=256` 条或 Flush/Close/慢路径/1 ms 超时唤醒一次，空闲不与生产者争用 `tail` 缓存行；不足阈值时 `Flush()` 也会主动通知 `work_cv`。小容量、丢弃策略或超过 64 生产者的场景回退到 `CopyRecordInto` 复用 `StoredRecord` 字符串容量的池化 `Chunk` 队列；慢路径内层为 `FileSink`/`FlatFileSink` 时按批最多 64 条走 `WriteBatch`；详见 `docs/LOG-BENCHMARK.md`。
 - **全字段配置**：`Logger::Configure(LoggerConfig)` 支持独立 level、pattern/JSON、时区/精度、
   tag 前缀过滤与自定义 Formatter/ByteSink；`Logger::LogAt/LogWithFields...` 与 `UVPP_LOG_*` 宏
   保留源码位置且不改变既有 `Log/Info/Warn...` 行为。
@@ -1639,7 +1639,7 @@ uvpp::log::Info("net.kcp", "conv migrated");  // 自动带出上下文字段与�
 
 两个可选插件（均默认关闭，关闭时返回 `UV_ENOTSUP` 且不引入额外依赖）：
 
-- **`log::MmapSink`**（`-DUVPP_LOG_MMAP=ON`）：纯自研 mmap 环形缓冲日志，不依赖任何外部日志库。写入只推环形缓冲，后台按 `flush_interval` 刷成文本归档，支持按大小/日期滚动、按天数与文件数清理、进程异常退出后恢复未刷帧；环满或 IO 失败可丢帧计数并可配置 `fallback` Sink。跨 POSIX `mmap/msync` 与 Windows `CreateFileMappingW/MapViewOfFile`。`Options` 带 `level` 与 `tag_prefixes`（与 `FileSink`/`ConsoleSink` 一致的 sink 级过滤）。v5.86 起支持 **平铺配额布局**：设置 `flat_layout = true`（可配 `module`/`process`/`quota_bytes`/`compress_old`/`archive_format`/`max_archives`/`async_compress`）后，归档文本委托 `FlatFileSink` 写成 `<module>.<process>.<yyyymmdd>.<seq>.log` 及 `.log.zip`/`.log.gz`，受每 module×process 配额与归档保留上限管理（旧 `max_keep_files`/`max_keep_days` 不再生效）；`uses_flat_layout()` / `flat_stats()` 可查询底层平铺统计。
+- **`log::MmapSink`**（`-DUVPP_LOG_MMAP=ON`）：纯自研 mmap 环形缓冲日志，不依赖任何外部日志库。写入只推环形缓冲，后台按 `flush_interval` 刷成文本归档，支持按大小/日期滚动、按天数与文件数清理、进程异常退出后恢复未刷帧；环满或 IO 失败可丢帧计数并可配置 `fallback` Sink。跨 POSIX `mmap/msync` 与 Windows `CreateFileMappingW/MapViewOfFile`。`Options` 带 `level`、`tag_prefixes`（与 `FileSink`/`ConsoleSink` 一致的 sink 级过滤）与 `prefault`（默认 `true`，仅在新建 mmap 文件时预热环形区页表，不清零已有文件以保留崩溃未刷帧；`Fnv32` 使用 64 位字推进折叠、`DrainPending()` 在环形区流式解析并按 256 KiB 分块写出）。v5.86 起支持 **平铺配额布局**：设置 `flat_layout = true`（可配 `module`/`process`/`quota_bytes`/`compress_old`/`archive_format`/`max_archives`/`async_compress`）后，归档文本委托 `FlatFileSink` 写成 `<module>.<process>.<yyyymmdd>.<seq>.log` 及 `.log.zip`/`.log.gz`，受每 module×process 配额与归档保留上限管理（旧 `max_keep_files`/`max_keep_days` 不再生效）；`uses_flat_layout()` / `flat_stats()` 可查询底层平铺统计。
 
 #### 按「进程 × 模块」路由（v5.80.0，`<uvpp/observability/log_route.h>`）
 
