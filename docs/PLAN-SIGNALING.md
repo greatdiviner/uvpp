@@ -944,7 +944,7 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   `include/uvpp/transport/quic.h`，`check_include_guards.py` 283 headers OK，
   `check_proto_frozen.py` 10 schema OK。
 
-**L8 落地记录（v6.6.0）**
+**L8 落地记录（v6.7.0）**
 
 - 交付：`include/uvpp/signaling/reliability.h`、`include/uvpp/signaling/guard.h`、
   `src/signaling/reliability.cc`、`src/signaling/guard.cc`、
@@ -976,7 +976,8 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 - 口径与后续：`sig:processed` / `sig:nonce` 本批只落内存实现，Redis 写路径与 `sig:conn` CAS 踢线
   一并在 L9（`apps/uvppd` 接线）落地；`SignalingGuard` 目前是可选门面，`AccessSession` /
   `SignalingService` 的强制接线也在 L9 做，避免本批改动既有连接状态机。
-- 测试结果：默认构型 1351 tests / 0 failed（其中 `test_signaling_guard` 19/19）；Redis 与
-  vendored Protobuf 构型在推送前按三树重跑记录。已知既有 flaky：
-  `log_route.mmap_flat_layout_uses_flat_quota_and_archive` 在全量高负载下偶发失败，单跑与单文件跑均通过，
-  与本批无关。
+- 测试结果（6.6.0 三树全量）：默认构型（TLS=ON、PROTOBUF=OFF、REDIS=OFF）1351 tests / 0 failed
+  （其中 `test_signaling_guard` 26/26）；Redis 构型（Release、REDIS=ON）1438 tests / 0 failed；
+  vendored Protobuf 构型（Release、TLS=OFF、INTEGRATIONS=ON）1412 tests / 0 failed。
+  `check_layers.py` 0 新增违规、`check_include_guards.py` 300 headers OK、`check_proto_frozen.py`
+  10 schema OK。构建提示：本机 4 GB 内存下 `-j3` 会 `cc1plus: Killed`，重编三树统一用 `-j2`。

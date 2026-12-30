@@ -2944,7 +2944,7 @@ CHANGELOG.md      按版本记录的变更（3.0.0 起）
 
 各版本验收条件、设计取舍与遗留限制分别见 `docs/PLAN-SIGNALING.md`、`docs/PLAN-PCDN.md`、`docs/PLAN-HARDENING.md` 与 `docs/DESIGN.md`。
 
-### 可靠性与安全护栏（`include/uvpp/signaling/reliability.h`、`include/uvpp/signaling/guard.h`，L8 v6.6.0）
+### 可靠性与安全护栏（`include/uvpp/signaling/reliability.h`、`include/uvpp/signaling/guard.h`，L8 v6.7.0）
 
 | 类型 | 用途 | 关键字段 / 方法 |
 | --- | --- | --- |

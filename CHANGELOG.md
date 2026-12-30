@@ -210,7 +210,7 @@
 - **测试**：`uvpp_tests log_template` 15/15（新增默认模板直达格式与通用格式一致性测试）、`log_route` 23/23、
   `coro` 44/44、`log` 79/79 全部通过。
 
-## 6.6.0 — 2026-12-31
+## 6.7.0 — 2026-12-31
 
 ### 新增：信令可靠性与安全护栏 `signaling::{reliability,guard}`（PLAN-SIGNALING §14 L8）
 
@@ -236,9 +236,10 @@
 - **组合准入**：`SignalingGuard` = 三档限流 + nonce + 幂等 + 序号窗口 + 脱敏；`AdmitRegister()` 先限流
   再验 nonce（避免重放打满桶），`OnTenantPacket()` 先幂等后序号（重复回放结果、缺口等待补拉、
   窗口外要求 resync），`CompleteTenantPacket()` / `FailTenantPacket()` 收尾。
-- **测试**：`tests/unit/signaling/test_signaling_guard.cc` 新增 19 项（键名、幂等 5 项、序号窗口 5 项、
-  三档限流 5 项、nonce 3 项、trace/脱敏 3 项、组合准入 4 项）。全量：默认构型 1351 tests / 0 failed；
-  Redis 与 vendored Protobuf 构型见下方验证行。
+- **测试**：`tests/unit/signaling/test_signaling_guard.cc` 新增 26 项（键名 1、幂等 5、序号窗口 5、
+  三档限流 5、nonce 3、trace/脱敏 3、组合准入 4）。全量三树：默认构型（TLS=ON、PROTOBUF=OFF、
+  REDIS=OFF）1351 tests / 0 failed；Redis 构型（REDIS=ON）1438 tests / 0 failed；vendored Protobuf
+  构型（TLS=OFF、INTEGRATIONS=ON）1412 tests / 0 failed。
 - **口径**：`sig:nonce` / `sig:processed` 目前只有内存实现（Redis 侧键名与 TTL 已定稿，写路径随 L9
   的 `apps/uvppd` 接线）；`sig:conn` CAS 踢线仍归 L8 之后的网关接入批次。
 
