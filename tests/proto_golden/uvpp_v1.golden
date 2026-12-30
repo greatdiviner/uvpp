@@ -1,0 +1,26 @@
+# uvpp.v1 golden wire fixtures (PLAN-PROTOBUF §7.1).
+#
+# 同一段字节有两个独立消费方：
+#   * C++：tests/unit/proto/test_proto_golden.cc 用 protobuf-lite 生成并比对；
+#   * Python：scripts/ci/check_proto_golden.py 用 protoc --python_out 生成的消息类解码。
+#
+# 任何一边对不上，说明字段号/线类型/语义漂了。
+# 格式：`[name]` 块头；`message=` 消息全名；`hex=` 线上字节；其余 `路径=值` 是字段断言
+# （嵌套用点号；bytes 断言按 UTF-8 文本，非 UTF-8 的用 length 断言）。
+
+[envelope_minimal]
+message=uvpp.v1.Envelope
+hex=0a08080110031807202a12026869
+header.wire_version=1
+header.module=3
+header.msg_type=7
+header.request_id=42
+payload=hi
+
+[signaling_frame]
+message=uvpp.v1.SignalingFrame
+hex=0801100518062204626f6479
+protocol_version=1
+ack=5
+flags=6
+body=body

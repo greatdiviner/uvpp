@@ -2121,13 +2121,16 @@ if(UVPP_BUILD_TESTS)
     set_source_files_properties(tests/unit/observability/test_log_mmap.cc tests/unit/observability/test_log_route.cc PROPERTIES COMPILE_DEFINITIONS UVPP_HAS_LOG_MMAP=1)
   endif()
   if(UVPP_PROTOBUF)
-    target_sources(uvpp_tests PRIVATE tests/unit/proto/test_proto_envelope.cc)
+    target_sources(uvpp_tests PRIVATE tests/unit/proto/test_proto_envelope.cc
+                                     tests/unit/proto/test_proto_golden.cc
+                                     tests/unit/proto/test_proto_limits.cc)
     if(UVPP_WIRE_PROTOBUF)
       # 值编码桥（P2）的用例只在用了新编码时才编入：它们断言的是"新编码怎么回事"。
       target_sources(uvpp_tests PRIVATE tests/unit/registry/test_registry_wire_proto.cc
                                        tests/unit/config/test_config_wire_proto.cc
                                        tests/unit/pcdn/test_index_wire_proto.cc
                                        tests/unit/pcdn/test_deploy_heat_wire_proto.cc
+                                       tests/unit/pcdn/test_pcdn_proto_limits.cc
                                        tests/unit/signaling/test_signaling_wire_proto.cc)
       if(UVPP_RPC)
         # rpc 帧的 Envelope payload（P5）只在 rpc 模块和统一编码都开时才存在。
@@ -2289,6 +2292,12 @@ if(UVPP_BUILD_BENCHMARKS AND NOT CMAKE_CROSSCOMPILING)
   # only makes sense with at least one backend compiled in, and it borrows the
   # test suite's embedded self-signed certificate, so it is registered here
   # rather than in the generic loop.
+  # 统一协议层的值编码微基准（PLAN-PROTOBUF §7.4）：老 TLV / protobuf / 线上混合值三种形态。
+  if(UVPP_PROTOBUF AND UVPP_WIRE_PROTOBUF)
+    add_executable(uvpp_bench_proto_wire benchmarks/proto_wire.cc)
+    target_link_libraries(uvpp_bench_proto_wire PRIVATE uvpp)
+  endif()
+
   if(UVPP_PICOQUIC OR UVPP_NGTCP2)
     add_executable(uvpp_bench_quic_backends benchmarks/quic_backends.cc)
     target_link_libraries(uvpp_bench_quic_backends PRIVATE uvpp)

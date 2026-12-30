@@ -1,3 +1,31 @@
+## 5.89.0 — 2026-12-30
+
+### 变更：「统一协议层」验收收尾（PLAN-PROTOBUF §7，P6c）
+
+- **跨语言 golden**：`tests/proto_golden/uvpp_v1.golden` 两个 fixture（`Envelope` 最小帧
+  `0a08080110031807202a12026869`、`SignalingFrame` `0801100518062204626f6479`）。
+  `tests/unit/proto/test_proto_golden.cc`（C++ protobuf-lite 解 + 再序列化逐字节相等）与
+  `scripts/ci/check_proto_golden.py`（`protoc --python_out` 生成 Python 绑定解同一段 hex）双端一致。
+- **冻结检查负例自检**：`python3 scripts/ci/check_proto_frozen.py --selftest` 11 例（删字段/改类型/改号/
+  复用退役号/删改枚举值/删消息各一条，以及带 `reserved` 后删字段与纯新增字段两类放行）。
+- **五条上限拒绝用例**：`tests/unit/proto/test_proto_limits.cc`（4 MiB 帧、`trace_id` 64 B、40 层伪造嵌套、
+  varint 炸弹）+ `tests/unit/pcdn/test_pcdn_proto_limits.cc`（deploy `auth_context` 64 KiB+1 → `EMSGSIZE`、
+  heat report 4097 条 deltas → `E2BIG`）。
+- **微基准**：`benchmarks/proto_wire.cc` → `uvpp_bench_proto_wire`，测 legacy / protobuf / 线上混合值
+  （`FindProtoCopy` + `DecodeBlockEntryProto`）三形态。
+- **CI**：`proto-schema-frozen` job 追加 `--selftest` 与 golden 两步。
+- 文档：`docs/PLAN-PROTOBUF.md` §6 增 **P6c** ✅ 5.89.0、§7 写验收结论、§12 记 P6c；
+  `docs/ARCH-PROTOBUF.md` 状态行与用例数更新。
+
+### 注意
+
+- **性能口径有偏差（如实记）**：block value 微基准 1 副本 legacy encode/decode 585/389 ns vs
+  proto 730/788 ns；8 副本 legacy 2376/1616 ns vs proto 3259/3454 ns——encode ~1.25×、decode ~2.0–2.1×，
+  同量级但**超过 PLAN §7.4 的 ±10%**。字节体积 proto 是 legacy 的 63–66%（1 副本 239 B vs 363 B）。
+  绝对成本 <4 µs/次，Redis 读路径不敏感。
+- **嵌套 8 层 / 1e6 步 varint 两条是口径说明**：v1 schema 真实深度只有 3、解码无步数计数器，靠 4 MiB
+  帧上限在解析前兜住（用例验证 40 层伪造字节不崩、`2^63-1` 长度与 12 续位 varint → `EPROTO`）。
+
 ## 5.88.0 — 2026-12-30
 
 ### 变更：「统一协议层」旧编码退役 + 文档收尾（PLAN-PROTOBUF P6a）

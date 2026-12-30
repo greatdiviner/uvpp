@@ -6089,3 +6089,18 @@ RequestId | Status | PayloadLength`），与其它控制面服务各写一套信
 "何时只留副本"由数据迁移进度决定，与 tag 编号无关。
 
 `docs/ARCH-PROTOBUF.md` 是这一层协议的落地总览（P1–P6a），后续新增消息照它的 §6 检查表走。
+
+### v5.89.0：统一协议层验收收尾（PLAN-PROTOBUF §7，P6c）
+
+`§7` 四条验收逐条落成可重复执行的检查，而不是口头结论：
+
+- **跨语言**：golden 字节单点存进 `tests/proto_golden/uvpp_v1.golden`，C++（protobuf-lite）与 Python
+  （`protoc --python_out` 产物）各解一遍、各自再序列化必须等于原字节。golden 只锁"这段字节解出来是什么
+  字段"，不锁"某消息序列化后的字节顺序"——后者跨语言生成器不保证（map 顺序、默认值省略），与 §8.4 一致。
+- **冻结核对自身要有负例**：`check_proto_frozen.py --selftest` 用临时 proto 现场改坏 11 次（删字段、改类型、
+  改号、复用退役号、删改枚举…），确认每条都报错、两条合法的放行也放行。没有负例的 checker 与没有 checker 等价。
+- **上限**：4 MiB 帧、64 KiB 字符串（`trace_id` 与 deploy `auth_context` 各一侧）、4096 repeated、8 层嵌套、
+  varint 炸弹各一条拒绝用例。`proto -> pcdn` 的层规则不允许测试跨目录 include，所以 pcdn 侧两条放在
+  `tests/unit/pcdn/test_pcdn_proto_limits.cc`。
+- **性能**：block value 换成 protobuf-lite 后 encode ~1.25×、decode ~2.0–2.1×（1 副本 <1 µs、8 副本 ~3.5 µs），
+  字节体积降到 legacy 的 63–66%。这是"统一值编码"的真实代价，写在 PLAN §7 验收结论里，不当作 ±10% 达标。

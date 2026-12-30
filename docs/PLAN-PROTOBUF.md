@@ -209,6 +209,7 @@ class MessageRegistry {
 | **P5** ✅ 5.87.0 | `signaling` 对外层收敛 + `rpc.h` payload 换成 `Envelope` | `proto/uvpp/v1/signaling.proto`、`signaling_wire_proto.{h,cc}`、`rpc_envelope.{h,cc}`、测试 | signaling 帧往返（TLV 体不动、未知 type 保留、异构 module 拒）；`rpc` method 字符串共存；旧帧解码器原样保留 |
 | **P6a** ✅ 5.88.0 | 旧编码退役（registry 转单写 + 冻结 `0x00FF`）+ 文档收尾（`docs/ARCH-PROTOBUF.md` 汇总表/例外清单） | `src/registry/registry.cc`、`registry/wire_proto.h`、两份 registry 用例、`docs/ARCH-PROTOBUF.md` | registry 写侧只剩 `v2`；`EncodeVarint`/`tlv::Writer` 剩余 7 个站点全在例外表；ARCH 总览成文 |
 | **P6b** | `uvppd` 内部角色调用（等 S8 `apps/uvppd` 骨架） | `apps/uvppd/`、角色间调用套 `Envelope` | 随 S8 的退出条件；不另立第二次迁移 |
+| **P6c** ✅ 5.89.0 | §7 验收收尾：跨语言 golden、冻结检查负例自检、五条上限拒绝用例、block value 微基准 | `tests/proto_golden/uvpp_v1.golden`、`scripts/ci/check_proto_golden.py`、`check_proto_frozen.py --selftest`、`tests/unit/proto/test_proto_{golden,limits}.cc`、`tests/unit/pcdn/test_pcdn_proto_limits.cc`、`benchmarks/proto_wire.cc`、CI 的 `proto-schema-frozen` 两步 | golden 字节 C++/Python 双解一致；selftest 11 例拦截三类改动；五条上限各 1 条拒绝用例；微基准出数并如实记录与 ±10% 口径的偏差 |
 
 依赖：P1 → P2/P3a（可并行）→ P3b → P4 → P5 ✅ → P6。每批固定动作不变（三树全量测试 + 层检查 + 头卫哨 +
 文档 + 版本抬 MINOR + fetch/rebase/push）。
@@ -225,6 +226,45 @@ class MessageRegistry {
 4. **性能不退化**：`index` 的 block value 编解码与现状同量级（微基准 ±10% 内）；
    信封加 2 层带来的每消息字节开销 ≤ 典型消息体的 5%（信令小消息单独列表说明）。
 5. **可退役**：P6 后全仓业务侧无第二套 varint/TLV 实现；`docs/API-REFERENCE.md` 只剩一个协议入口。
+
+### 验收结论（v5.89.0，P6c）
+
+1. **跨语言 golden ✅（部分）**：`tests/proto_golden/uvpp_v1.golden` 两个 fixture（`Envelope` 最小帧
+   `0a08080110031807202a12026869`、`SignalingFrame` `0801100518062204626f6479`）。C++ 侧
+   `tests/unit/proto/test_proto_golden.cc` 用 protobuf-lite `ParseFromString` 解、字段断言、再
+   `SerializeAsString()` 逐字节比对；跨语言侧 `scripts/ci/check_proto_golden.py` 用 `protoc --python_out`
+   生成 Python 绑定解同一段 hex（`SerializeToString()==raw` + 字段值），已本地跑通。
+   **Python 可以装进 ubuntu-latest，Go 也可以**，本轮只落了 Python 一种（计划写的是"Go/Python"二选一）。
+   CI：`proto-schema-frozen` job 追加 `--selftest` 与 golden 两步（protoc 找不到或无 python protobuf 时
+   golden 脚本打印 SKIP 并返回 0，不阻断）。
+   **C++ 服务 / Redis 值**这两种消费方由 P2–P6a 的既有用例覆盖（同一 key 的跨进程读写）。
+2. **字段号冻结负例自检 ✅**：`python3 scripts/ci/check_proto_frozen.py --selftest` 11 例全过，覆盖
+   「删字段 / 改类型 / 改字段号 / 复用已退役字段号 / 删枚举值 / 改枚举名 / 改枚举号 / 复用已退役枚举值 /
+   删消息 / 加了 `reserved` 后删字段放行 / 纯新增字段放行」。
+3. **上限拒绝用例 ✅（两条口径说明）**：`proto_limits.*`（proto-only：4 MiB 帧、`trace_id` 64 B、
+   40 层伪造嵌套、varint 炸弹）+ `pcdn_proto_limits.*`（deploy `auth_context` 64 KiB+1 → `EMSGSIZE`、
+   heat report 4097 条 deltas → `E2BIG`）。**口径说明**：v1 schema 最大真实嵌套深度只有 3
+   （`ModulePacket → ModuleHeader → map entry`），"8 层嵌套拒绝"没有真实消息可构造，用例断言的是
+   `kMaxNestingDepth==8` 且 40 层伪造字节不崩、不进 `Decode`；"1e6 步 varint 炸弹"同理没有步数计数器——
+   解码工作在解析前被 4 MiB 字节上限兜住（炸弹用例验证的是 `2^63-1` 长度声明与 12 续位 varint → `EPROTO`，
+   4 MiB 的 2 字节字段袋 → `EMSGSIZE`）。
+4. **性能 ⚠️ 有偏差，如实记录**：`uvpp_bench_proto_wire`（Release，200k 次/项，两次运行取第二次）：
+
+   | BlockEntry | legacy encode | legacy decode | proto encode | proto decode | 线上值读（`FindProtoCopy`+proto decode） |
+   | --- | --- | --- | --- | --- | --- |
+   | 1 副本（legacy 363 B / proto 239 B / 值 608 B） | 529–585 ns | 389–395 ns | 700–730 ns | 788–808 ns | 797–832 ns |
+   | 8 副本（legacy 1518 B / proto 953 B / 值 2477 B） | 2376–2468 ns | 1616–1665 ns | 3238–3259 ns | 3454–3554 ns | 3434–3518 ns |
+
+   结论：**同量级但不满足 ±10%**——`proto-lite` 的 encode 是手写 TLV 的 ~1.25×，decode 是 ~2.0–2.1×
+   （解码多出字段分发 + `std::string`/`optional` 赋值）。绝对成本：1 副本 <1 µs、8 副本 ~3.5 µs，
+   而一次 Redis 往返是几十 µs 量级，读路径不敏感。**不改写口径**：±10% 这条当时按"手写编解码可替换"
+   写的，实际换成 protobuf-lite 值编码后字节体积降到 legacy 的 63–66%，但解码 CPU 代价如实翻倍。
+   - **信封开销**：最小 `Envelope`（`EnvelopeHeader` 8 B 体 + 2 B 头 = 10 B，payload 字段 2 B 头 + 2 B `hi`）
+     共 14 B → 相对 payload 开销是定值 12 B，只有 body ≥ 240 B 才 ≤5%。心跳/ACK 这类小帧不满足，
+     按 §8.1 归"紧凑变体"允许项（`signaling.proto` 的 `SignalingFrame` 已把 signaling 专有头收进来）。
+5. **可退役 ✅**：`grep -r "tlv::Writer\|EncodeVarint" src/` 剩 7 个站点全在 §9 例外表；业务侧（registry /
+   config / index / deploy / heat / signaling 外层 / rpc payload）已全部走 protobuf 或 `Envelope`。
+   `docs/API-REFERENCE.md` 的「协议层落地总览」只指向一个入口 `docs/ARCH-PROTOBUF.md`。
 
 ---
 
@@ -622,3 +662,36 @@ class MessageRegistry {
   作为前置，这属于数据迁移而不是协议层能替它决定的事。
 - **index/deploy/heat 的旧字段本轮不删**：它们与副本写在同一个值里（单键单值），删旧字段要等
   数据侧确认全部值都带副本；`0x00FF` 已冻结，这条可以慢慢来，接口不变。
+
+### P6c（v5.89.0，2026-12-30）验收收尾（PLAN §7 四条）
+
+**交付物**
+
+- **跨语言 golden**：`tests/proto_golden/uvpp_v1.golden`（两个 fixture：`Envelope` 最小帧、`SignalingFrame`）、
+  `tests/unit/proto/test_proto_golden.cc`（C++ protobuf-lite 解 + 字段断言 + 再序列化逐字节相等）、
+  `scripts/ci/check_proto_golden.py`（`protoc --python_out` 到临时目录，遍历 `uvpp/v1/*_pb2.py`
+  按类名找消息，`SerializeToString()==raw` + 字段值；需 `PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python`
+  绕开 protoc 3.12 的 py 输出与 protobuf 7 运行时的不兼容；找不到 protoc/无 protobuf 时打印 SKIP 返回 0）。
+  注意 `SignalingFrame` 在 `signalling_pb2` 而不是同名模块——脚本按 `hasattr` 遍历，不按类名推导模块名。
+- **冻结检查负例自检**：`check_proto_frozen.py --selftest`（11 例，内嵌一份临时 proto 改坏 N 次，直接调
+  `check_one`，走 `tempfile.TemporaryDirectory`，不碰仓库文件）。
+- **五条上限**：`tests/unit/proto/test_proto_limits.cc`（proto-only 4 项）+ `tests/unit/pcdn/test_pcdn_proto_limits.cc`
+  （pcdn 侧 2 项：deploy 64 KiB+1 → `EMSGSIZE`、heat 4097 条 deltas → `E2BIG`）。
+  拆成两个目录的原因：`check_layers.py` 禁止 `proto -> pcdn` 依赖（测试目录也算模块归属）。
+- **微基准**：`benchmarks/proto_wire.cc` → `uvpp_bench_proto_wire`（`UVPP_PROTOBUF && UVPP_WIRE_PROTOBUF`
+  时注册），测 legacy encode/decode、proto encode/decode、`FindProtoCopy`+`DecodeBlockEntryProto` 三形态，
+  1 副本与 8 副本两档。
+- **CI**：`proto-schema-frozen` job 追加 `python3 scripts/ci/check_proto_frozen.py --selftest` 与 golden 两步
+  （`apt-get install protobuf-compiler` + `pip install protobuf`）。
+- CMake：`uvpp_tests` 清单加 golden / limits（`UVPP_PROTOBUF` 下）与 pcdn limits（`UVPP_WIRE_PROTOBUF` 下）；
+  benchmark 注册。
+
+**与 §7 验收口径的偏差（以落地实现为准）**
+
+- **性能 ±10% 未达成**（proto decode ~2× legacy，encode ~1.25×）：实测数字与解释见 §7「验收结论 4」。
+  同量级、绝对成本 <4 µs，但确实不是 ±10%；不粉饰，CHANGELOG 里也照写。
+- **跨语言只落 Python**（计划写 Go/Python 二选一），C++ 服务/Redis 值两路消费由既有用例覆盖。
+- **8 层嵌套 / 1e6 步 varint 两条是"口径说明"而非真能构造的拒绝**：v1 schema 最大深度 3、无步数计数器；
+  前者断言配置值与伪造深字节不崩，后者靠 4 MiB 帧上限在解析前兜住。
+- **CI 的 golden 步骤允许 SKIP**：ubuntu-latest 上 apt-get 到 protoc 3.12 时 python protobuf 版本由 pip 决定，
+  版本不匹配风险不应当阻断整个 CI；本地已用 `/tmp/pbprefix/bin/protoc` 3.12.4 + protobuf 7 跑通。

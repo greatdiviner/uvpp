@@ -272,10 +272,117 @@ def check_one(proto: Path, lock: Path) -> list[str]:
     return problems
 
 
+_SELF_BASE = """syntax = "proto3";
+package uvpp.v1;
+
+enum Mode {
+  MODE_UNSPECIFIED = 0;
+  MODE_A = 1;
+  MODE_B = 2;
+}
+
+message Thing {
+  uint32 id = 1;
+  string name = 2;
+  reserved 9;
+  reserved "old";
+}
+"""
+
+
+def selftest() -> int:
+    """Negative cases for the frozen check itself (PLAN-PROTOBUF §7.2).
+
+    Each case mutates a known-good schema/lock pair and asserts the check
+    reports it; a silent regression in this script would let a breaking wire
+    change through CI.
+    """
+    import tempfile
+
+    base = parse_proto(_SELF_BASE)
+    lock_text = render_lock(base)
+
+    cases = {
+        "field_removed_without_reserve": (
+            "message Thing {\n  string name = 2;\n  reserved 9;\n  reserved \"old\";\n}\n",
+            "was removed without reserving"),
+        "field_removed_after_reserve_is_ok": (
+            "message Thing {\n  string name = 2;\n  reserved 1;\n  reserved 9;\n  reserved \"old\";\n}\n",
+            None),
+        "field_type_changed": (
+            "message Thing {\n  uint64 id = 1;\n  string name = 2;\n  reserved 9;\n  reserved \"old\";\n}\n",
+            "changed type"),
+        "field_number_changed": (
+            "message Thing {\n  uint32 id = 3;\n  string name = 2;\n  reserved 9;\n  reserved \"old\";\n}\n",
+            "changed number"),
+        "retired_number_reused": (
+            "message Thing {\n  uint32 id = 1;\n  string name = 2;\n  string other = 9;\n"
+            "  reserved 9;\n  reserved \"old\";\n}\n",
+            "uses reserved number"),
+        "enum_value_removed": (
+            "enum Mode {\n  MODE_UNSPECIFIED = 0;\n  MODE_A = 1;\n}\n",
+            "was removed"),
+        "enum_value_renamed": (
+            "enum Mode {\n  MODE_UNSPECIFIED = 0;\n  MODE_A = 1;\n  MODE_C = 2;\n}\n",
+            "was removed"),
+        "enum_value_renumbered": (
+            "enum Mode {\n  MODE_UNSPECIFIED = 0;\n  MODE_A = 1;\n  MODE_B = 5;\n}\n",
+            "changed value"),
+        "enum_retired_value_reused": (
+            "enum Mode {\n  MODE_UNSPECIFIED = 0;\n  MODE_A = 1;\n  MODE_B = 2;\n  MODE_C = 2;\n}\n",
+            "reuses retired value"),
+        "message_removed": (
+            "",
+            "message Thing was removed"),
+        "additive_field_is_ok": (
+            "message Thing {\n  uint32 id = 1;\n  string name = 2;\n  bool flag = 3;\n"
+            "  reserved 9;\n  reserved \"old\";\n}\n",
+            None),
+    }
+
+    # 把"enum Mode"与"message Thing"两段拼回一个完整 schema：case 只替换它要动的那一段。
+    head = _SELF_BASE[: _SELF_BASE.index("enum Mode")]
+    enum_and_msg = _SELF_BASE[_SELF_BASE.index("enum Mode"):]
+
+    failures: list[str] = []
+    for name, (replacement, expect) in cases.items():
+        # 替换 enum Mode 时，message Thing 保持原样；反之亦然。
+        if "enum Mode" in replacement or replacement.strip() == "":
+            text = head + replacement + ("\nmessage Thing {\n  uint32 id = 1;\n  string name = 2;\n"
+                                        "  reserved 9;\n  reserved \"old\";\n}\n" if replacement.strip() else "")
+        elif "message Thing" in replacement:
+            text = head + enum_and_msg[: enum_and_msg.index("message Thing")] + replacement
+        else:
+            text = replacement
+        with tempfile.TemporaryDirectory() as tmp:
+            proto = Path(tmp) / "self.proto"
+            lock = Path(tmp) / "self.lock"
+            proto.write_text(text)
+            lock.write_text(lock_text)
+            problems = check_one(proto, lock)
+        hit = expect is None and not problems
+        if expect is not None:
+            hit = any(expect in p for p in problems)
+        if not hit:
+            failures.append(f"selftest {name}: expected {expect!r}, got {problems}")
+
+    if failures:
+        print(f"proto frozen selftest: {len(failures)} broken")
+        for f in failures:
+            print("  " + f)
+        return 1
+    print(f"proto frozen selftest: OK ({len(cases)} case(s))")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--write", action="store_true", help="regenerate proto/lock/*.lock")
+    ap.add_argument("--selftest", action="store_true",
+                    help="run the negative cases that prove this check catches breaking changes")
     args = ap.parse_args()
+    if args.selftest:
+        return selftest()
 
     protos = sorted((PROTO_DIR / "uvpp" / "v1").glob("*.proto"))
     if not protos:

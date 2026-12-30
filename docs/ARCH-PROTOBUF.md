@@ -1,6 +1,6 @@
 # ARCH-PROTOBUF：uvpp 统一控制面协议层（落地总览）
 
-> 状态：**P1–P6a 已落地**（v5.78.0 → v5.88.0）。本文是"现在到底是什么样"的汇总，不写"打算怎么做"；
+> 状态：**P1–P6a + P6c 验收收尾已落地**（v5.78.0 → v5.89.0；P6b 随 S8）。本文是"现在到底是什么样"的汇总，不写"打算怎么做"；
 > 计划、逐批落地记录与"与计划的偏差"见 [`PLAN-PROTOBUF.md`](PLAN-PROTOBUF.md)，逐接口签名见
 > [`API-REFERENCE.md`](API-REFERENCE.md) 的「统一协议层」系列小节。
 >
@@ -79,7 +79,8 @@ schema 清单与生成规则在 `cmake/modules/proto.cmake`。
 | `UVPP_RPC` | OFF | rpc 模块参与构建；`UVPP_WIRE_PROTOBUF=1` 时 `rpc_envelope.cc` 一并编入 | rpc 模块不存在 |
 
 三棵验证树：`build`（默认 OFF：OFF/OFF）、`build-proto`（ON + WIRE + RPC）。
-用例数（v5.88.0）：ON 1252+、OFF 1283+（`UVPP_WIRE_PROTOBUF` 相关用例只在 ON 编入）。
+用例数（v5.89.0）：ON 1261（全过）、OFF 1284（全过）（`UVPP_WIRE_PROTOBUF` 相关用例只在 ON 编入）。
+验收手段：`scripts/ci/check_proto_frozen.py`（8 schema 冻结）、`--selftest`（11 负例）、`scripts/ci/check_proto_golden.py`（2 fixture 跨语言）、`tests/unit/proto/test_proto_{golden,limits}.cc`、`tests/unit/pcdn/test_pcdn_proto_limits.cc`、`benchmarks/proto_wire.cc`。
 
 ---
 
