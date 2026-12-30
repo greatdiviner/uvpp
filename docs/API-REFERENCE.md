@@ -1638,7 +1638,7 @@ uvpp::log::Info("net.kcp", "conv migrated");  // 自动带出上下文字段与�
 
 两个可选插件（均默认关闭，关闭时返回 `UV_ENOTSUP` 且不引入额外依赖）：
 
-- **`log::MmapSink`**（`-DUVPP_LOG_MMAP=ON`）：纯自研 mmap 环形缓冲日志，不依赖任何外部日志库。写入只推环形缓冲，后台按 `flush_interval` 刷成文本归档，支持按大小/日期滚动、按天数与文件数清理、进程异常退出后恢复未刷帧；环满或 IO 失败可丢帧计数并可配置 `fallback` Sink。跨 POSIX `mmap/msync` 与 Windows `CreateFileMappingW/MapViewOfFile`。`Options` 带 `level` 与 `tag_prefixes`（与 `FileSink`/`ConsoleSink` 一致的 sink 级过滤）。
+- **`log::MmapSink`**（`-DUVPP_LOG_MMAP=ON`）：纯自研 mmap 环形缓冲日志，不依赖任何外部日志库。写入只推环形缓冲，后台按 `flush_interval` 刷成文本归档，支持按大小/日期滚动、按天数与文件数清理、进程异常退出后恢复未刷帧；环满或 IO 失败可丢帧计数并可配置 `fallback` Sink。跨 POSIX `mmap/msync` 与 Windows `CreateFileMappingW/MapViewOfFile`。`Options` 带 `level` 与 `tag_prefixes`（与 `FileSink`/`ConsoleSink` 一致的 sink 级过滤）。v5.86 起支持 **平铺配额布局**：设置 `flat_layout = true`（可配 `module`/`process`/`quota_bytes`/`compress_old`/`archive_format`/`max_archives`/`async_compress`）后，归档文本委托 `FlatFileSink` 写成 `<module>.<process>.<yyyymmdd>.<seq>.log` 及 `.log.zip`/`.log.gz`，受每 module×process 配额与归档保留上限管理（旧 `max_keep_files`/`max_keep_days` 不再生效）；`uses_flat_layout()` / `flat_stats()` 可查询底层平铺统计。
 
 #### 按「进程 × 模块」路由（v5.80.0，`<uvpp/observability/log_route.h>`）
 
@@ -1650,11 +1650,12 @@ uvpp::log::Info("net.kcp", "conv migrated");  // 自动带出上下文字段与�
   文件名固定为 `<module>.<process>.<yyyymmdd>.<seq>.log`（例如模块 `a`、进程 `b` → `a.b.20261229.1.log`）：
   - **单文件上限** `file_bytes`（默认 1 MiB）：写满后自动切换下一个序号（`.2.log`、`.3.log`……），跨本地日期时从当日序号重新递增并继续沿用配额目录。
   - **每 module×process 配额** `quota_bytes`（默认 3 MiB）：如 1 MiB/文件 + 3 MiB 配额 = 最多保留 3 个活跃 `.log`；超出配额时从最旧的文件开始回收。不同模块/进程各自独立配置配额（例如长连接 3 MiB、直播 4 MiB）。
-  - **旧文件压缩** `compress_old = true`（默认）：回收时把最旧的 `.log` 压缩为同名 `.log.zip`（如 `a.b.20261229.1.log.zip`）后删除原文件，zip 自包含写入（启用 zlib 时 deflate 压缩，否则标准 zip store），不引入新依赖；`compress_old = false` 则直接删除。`max_archives` 可限制每个 module×process 保留的 `.log.zip` 个数（0 = 全部保留）。注意：`quota_bytes` 只统计**未压缩的活跃 `.log`**（含当前正在写的文件），`.log.zip` 不占配额；归档保留数量只由 `max_archives` 控制。压缩在 Sink 的写路径上执行，高吞吐场景可设置 `ProcessLoggerOptions::async = true` 让它跑在 `AsyncSink` 后台线程。
+  - **旧文件压缩与归档格式**：`compress_old = true`（默认）时回收的最旧 `.log` 按 `archive_format` 压缩归档后删除原文件：`ArchiveFormat::kZip`（默认）输出同名 `.log.zip`（如 `a.b.20261229.1.log.zip`，zlib 可用时 deflate，否则标准 zip store）；`ArchiveFormat::kGzip` 输出同名 `.log.gz`（zlib 可用时标准 gzip 流，否则标准 gzip 头 + stored deflate 块，仍可被 gzip 工具解压）。`compress_old = false` 则直接删除。`max_archives` 可限制每个 module×process 保留的归档个数（0 = 全部保留）。注意：`quota_bytes` 只统计**未压缩的活跃 `.log`**（含当前正在写的文件），归档文件不占配额；归档保留数量只由 `max_archives` 控制。
+  - **异步压缩（默认开启）**：`async_compress = true` 时超配额回收的旧 `.log` 投入后台压缩队列，写日志线程不被 zip/gzip 压缩阻塞；`Flush()` 等待队列与在途压缩排空，`Close()`/析构排空并 join；`async_compress = false` 时在写路径同步压缩。`stats()` 额外提供 `pending_compressions`、`active_bytes`、`active_files`、`archived_files`、`quota_bytes`，可直接观测配额占用与后台压缩状态。
   - 重启时自动扫描目录：同一天未写满的最新文件续写，已存在序号不会复用，并按当前配额立即回收一次残留旧文件；`stats()` 提供 written/rotated/compressed/deleted/archives_removed/compress_failed/failed 与当前文件路径。
   - 格式/级别/模块过滤复用 `FlatFileOptions::file`（即 `FileSink::Options`，`path` 忽略）。
 - `log::OpenFileDestination` / `log::OpenMmapDestination`：自定义路径/模板方案（`{process}`、`{pid}`、`{date}`、`{date:<strftime 格式>}`）→ 自动建父目录 → 创建 `FileSink`/`MmapSink`，可选外包 `AsyncSink`；需要子目录或 mmap 环形缓冲时使用。
-- `log::SetupProcessLogger(ProcessLoggerOptions)`：一步安装——设置进程名、按 `routes`（`RouteSpec{process, module_name, modules, kind, file|mmap|flat}`）建目的地并挂成 `RouterSink`；未命中记录写 `<directory>/<default_module>.<process>.<date>.<seq>.log`（`default_module` 为空则不设兜底）。`kind = RouteKind::kFlat` 走平铺配额布局，`directory`/`module`/`process` 留空时分别继承 `ProcessLoggerOptions::directory`、`module_name`（或 `modules` 首个前缀去掉尾部 `.`/`/`/`:`）、当前进程名；规则表可多进程共用，`process` 非空且不等于本进程名的规则在安装时直接跳过。
+- `log::SetupProcessLogger(ProcessLoggerOptions)`：一步安装——设置进程名、按 `routes`（`RouteSpec{process, module_name, modules, kind, file|mmap|flat}`）建目的地并挂成 `RouterSink`；未命中记录写 `<directory>/<default_module>.<process>.<date>.<seq>.log`（`default_module` 为空则不设兜底）。`kind = RouteKind::kFlat` 走平铺配额布局，`directory`/`module`/`process` 留空时分别继承 `ProcessLoggerOptions::directory`、`module_name`（或 `modules` 首个前缀去掉尾部 `.`/`/`/`:`）、当前进程名；规则表可多进程共用，`process` 非空且不等于本进程名的规则在安装时直接跳过。v5.86 起返回 `Result<ProcessLoggerHandle>`：`handle.stats()` 线程安全返回 `ProcessLoggerStats{router, destinations}`，按 module×process 提供 `RouteKind`、`FlatFileSink::Stats`（写入量、压缩数、活跃/配额占用等）与 `MmapSinkStats`；句柄持有原管线目的地，替换默认 Logger 后仍可读取。
 
 ```cpp
 #include <uvpp/observability/log_route.h>
@@ -1679,7 +1680,13 @@ live.flat.file_bytes = 1u << 20;
 live.flat.quota_bytes = 4u << 20;                    // 最多 4 个活跃 .log
 options.routes.push_back(live);
 
-uvpp::log::SetupProcessLogger(options);
+// v5.86：可选 gzip 归档与异步压缩开关（默认异步压缩开启）
+conn.flat.archive_format = uvpp::log::ArchiveFormat::kGzip;  // 旧文件 -> .log.gz，默认 kZip
+conn.flat.async_compress = true;                            // 默认 true：写线程不被压缩阻塞
+
+auto setup = uvpp::log::SetupProcessLogger(options);
+// setup 非空时可直接读取运行期统计：
+// auto st = setup->stats();  // st.router + 每个 module×process 目的地的写入/压缩/配额占用
 
 uvpp::log::Info("conn.link", "dial ok");   // -> logs/conn.worker.20261229.1.log
 uvpp::log::Info("live.room", "join");      // -> logs/live.worker.20261229.1.log
@@ -1687,7 +1694,7 @@ uvpp::log::Info("misc.boot", "up");        // -> logs/default.worker.20261229.1.
 // 写满 1 MiB → logs/conn.worker.20261229.2.log；超 3 MiB 配额 → 最旧的 .1.log 变成 .1.log.zip
 ```
 
-落地要点：同一 `(process, module)` 在同一个 `directory` 下每个进程只能有一个该名字的实例；文件名里的 `module`/`process` 只允许 `[A-Za-z0-9._-]`（`.` 与 `ProcessName()` 的字符集一致）；`MmapSink` 仍是独立可选方案（mmap 文件在 `<cache_dir>/<name_prefix>.mmap`）；`{pid}` 只留作排查字段，不用于需要跨重启稳定的文件名。
+落地要点：同一 `(process, module)` 在同一个 `directory` 下每个进程只能有一个该名字的实例；文件名里的 `module`/`process` 只允许 `[A-Za-z0-9._-]`（`.` 与 `ProcessName()` 的字符集一致）；`MmapSink` 仍是独立可选方案（mmap 文件在 `<cache_dir>/<name_prefix>.mmap`，v5.86 起 `flat_layout=true` 可把归档文本委托平铺配额布局）；`{pid}` 只留作排查字段，不用于需要跨重启稳定的文件名。
 
 可运行示例见 `examples/observability/log_routing.cc`（`uvpp_example_log_routing`，v5.82.0 起展示平铺配额布局）。
 

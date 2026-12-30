@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace uvpp {
@@ -115,6 +116,9 @@ class UVPP_API FileSink final : public Sink {
   std::unique_ptr<Impl> impl_;
 };
 
+/// 旧日志归档格式：kZip → `<name>.log.zip`；kGzip → `<name>.log.gz`。
+enum class ArchiveFormat : std::uint8_t { kZip = 0, kGzip };
+
 /// 平铺配额文件 Sink（v5.82.0）：所有日志平铺在同一个目录下，不建子目录。
 ///
 /// 文件名固定为 `<module>.<process>.<yyyymmdd>.<seq>.log`（例如
@@ -132,19 +136,28 @@ class UVPP_API FlatFileSink final : public Sink {
     std::string process;    ///< 文件名进程段；空 = 创建时的 ProcessName()
     std::uint64_t file_bytes = 1u << 20;    ///< 单文件上限；写满自动切下一个序号；0 = 用默认 1 MiB
     std::uint64_t quota_bytes = 3u << 20;   ///< 本 module×process 活跃 .log 总配额；0 = 不限制
-    bool compress_old = true;               ///< 超配额时最旧 .log 压成 .log.zip 并删除原文件；false = 直接删除
-    std::size_t max_archives = 0;           ///< 保留的 .log.zip 上限；0 = 全部保留
+    bool compress_old = true;               ///< 超配额时最旧 .log 压成归档并删除原文件；false = 直接删除
+    ArchiveFormat archive_format = ArchiveFormat::kZip;  ///< 归档格式：.log.zip 或 .log.gz
+    std::size_t max_archives = 0;           ///< 保留的归档文件上限；0 = 全部保留
+    /// true（默认）：压缩在后台线程执行，写日志线程不被压缩阻塞；Flush/Close 会等待队列排空。
+    /// false：在写路径同步压缩。
+    bool async_compress = true;
     FileSink::Options file;  ///< 格式/过滤/滚动以外的文件选项（path 忽略；pattern/json/level 等生效）
   };
 
   struct Stats {
     std::uint64_t written = 0;           ///< 成功写入的记录数
     std::uint64_t rotated = 0;           ///< 因写满或跨日切到新文件次数
-    std::uint64_t compressed = 0;        ///< 旧 .log 压缩成 .log.zip 的次数
+    std::uint64_t compressed = 0;        ///< 旧 .log 压缩成归档的次数
     std::uint64_t deleted = 0;           ///< 未压缩旧 .log 被删除的次数
-    std::uint64_t archives_removed = 0;  ///< 因 max_archives 清理的 .zip 个数
+    std::uint64_t archives_removed = 0;  ///< 因 max_archives 清理的归档个数
     std::uint64_t compress_failed = 0;   ///< 压缩失败次数（原文件保留）
     std::uint64_t failed = 0;            ///< 写入失败次数
+    std::uint64_t pending_compressions = 0;  ///< 排队中/进行中的后台压缩任务数
+    std::uint64_t active_bytes = 0;      ///< 当前未压缩活跃 .log 总字节（含当前文件）
+    std::uint64_t active_files = 0;      ///< 当前未压缩活跃 .log 文件数
+    std::uint64_t archived_files = 0;    ///< 当前保留的归档文件数（.log.zip/.log.gz）
+    std::uint64_t quota_bytes = 0;       ///< 生效的活跃配额（0 = 不限）
     std::string current_path;            ///< 当前正在写的文件（空 = 尚未打开）
   };
 
@@ -152,6 +165,9 @@ class UVPP_API FlatFileSink final : public Sink {
   ~FlatFileSink() override;
 
   int Write(const Record& record) noexcept override;
+  /// 直接追加已经格式化好的文本（按行应用轮转/配额/归档，供 MmapSink 平铺模式等复用）。
+  /// 不经过 Formatter；空文本返回 0。
+  int AppendText(std::string_view text) noexcept;
   void Flush() noexcept;
   void Close() noexcept;
   Stats stats() const noexcept;

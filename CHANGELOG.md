@@ -1,3 +1,32 @@
+## 5.86.0 — 2026-12-30
+
+### 新增：日志平铺布局增强（异步压缩 / gzip / Mmap 平铺 / 运行期统计句柄）
+
+- **`FlatFileSink` 异步压缩**：新增 `async_compress`（默认 `true`）。超配额回收的旧 `.log`
+  投入后台压缩队列，写日志线程不再被 zip/gzip 压缩阻塞；`Flush()` 等待队列与在途压缩排空，
+  `Close()`/析构先排空再 join；`async_compress=false` 保留同步压缩路径。队列积压超过 64 个任务时
+  当前写入线程回退同步压缩，避免无界积压。
+- **gzip 归档格式**：新增 `ArchiveFormat::{kZip, kGzip}`（`archive_format`，默认 `kZip`）。
+  `kGzip` 输出 `<name>.log.gz`（zlib 可用时 `deflateInit2(15+16)` 标准 gzip 流，无 zlib 时输出
+  标准 gzip 头 + stored deflate 块 + CRC32/ISIZE，跨构建可解压）；目录扫描/重启续写/归档清理同时
+  识别 `.log.zip` 与 `.log.gz`。
+- **`FlatFileSink::AppendText`**：可直接追加已格式化文本（按行应用轮转/配额/归档），供
+  `MmapSink` 平铺模式复用；`FlatFileSink::Stats` 新增 `pending_compressions`、`active_bytes`、
+  `active_files`、`archived_files`、`quota_bytes`，直接反映配额占用与后台压缩状态。
+- **`MmapSink` 平铺配额布局**：`MmapSink::Options` 新增 `flat_layout`、`module`、`process`、
+  `quota_bytes`、`compress_old`、`archive_format`、`max_archives`、`async_compress`。开启后归档文本
+  委托 `FlatFileSink`，输出 `<module>.<process>.<yyyymmdd>.<seq>.log` 及 `.log.zip`/`.log.gz`，
+  受每 module×process 配额与归档保留上限管理；新增 `flat_stats()` 与 `uses_flat_layout()`。
+  旧默认布局与选项不变。
+- **运行期日志统计句柄**：`SetupProcessLogger` 返回类型改为 `Result<ProcessLoggerHandle>`，
+  `handle.stats()` 线程安全返回 `ProcessLoggerStats{router, destinations}`，按 module×process
+  给出 `RouteKind`、`FlatFileSink::Stats`（写入量/压缩数/活跃与配额占用）与 `MmapSinkStats`；
+  句柄持有各目的地共享指针，替换默认 Logger 后仍可读取。`RouterSink::Flush` 与
+  `AsyncSink::Flush` 现在都会刷新内层 `FlatFileSink` / `AsyncSink` / `MmapSink`，保证 Flush 后
+  归档完成可观察。
+- 测试：`tests/unit/observability/test_log_route.cc` 新增 gzip 归档、异步压缩排空、
+  Mmap 平铺配额归档及 SetupProcessLogger 统计句柄用例（共 16 个 log_route 用例）。
+
 ## 5.82.0 — 2026-12-30
 
 ### 新增：平铺目录 + 每 module×process 配额 + 旧文件 zip 压缩

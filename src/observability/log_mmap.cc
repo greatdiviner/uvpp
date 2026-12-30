@@ -241,6 +241,7 @@ struct MmapSink::Impl {
 
   std::mutex flush_mutex;
   std::mutex archive_mutex;
+  std::shared_ptr<FlatFileSink> flat_sink;  // 平铺布局时替代旧归档文件
   std::ofstream archive;
   std::filesystem::path current_archive_path;
   std::string current_date;
@@ -404,6 +405,22 @@ struct MmapSink::Impl {
   int AppendToArchive(const std::string& text, std::uint64_t frame_count) {
     if (text.empty()) return 0;
     std::lock_guard<std::mutex> archive_lock(archive_mutex);
+    if (flat_sink != nullptr) {
+      const std::uint64_t before_rolls = flat_sink->stats().rotated;
+      const int rc = flat_sink->AppendText(text);
+      const std::uint64_t after_rolls = flat_sink->stats().rotated;
+      if (rc != 0) {
+        io_errors.fetch_add(1, std::memory_order_relaxed);
+        frames_dropped_io.fetch_add(frame_count, std::memory_order_relaxed);
+        return rc;
+      }
+      archive_bytes.fetch_add(text.size(), std::memory_order_relaxed);
+      if (after_rolls > before_rolls) {
+        archive_rolls.fetch_add(after_rolls - before_rolls, std::memory_order_relaxed);
+      }
+      frames_flushed.fetch_add(frame_count, std::memory_order_relaxed);
+      return 0;
+    }
     const std::string date = TodayStamp();
     if (!archive.is_open()) {
       const int rc = OpenArchive();
@@ -615,10 +632,32 @@ Result<std::unique_ptr<MmapSink>> MmapSink::Create(const Options& options) {
   const int open_rc = impl->mapping.Open(impl->mmap_path, total, &created);
   if (open_rc != 0) return uvpp::Error(open_rc);
   impl->LoadHeader();
-  const int archive_rc = impl->OpenArchive();
-  if (archive_rc != 0) {
-    impl->mapping.Close();
-    return uvpp::Error(archive_rc);
+  int archive_rc = 0;
+  if (impl->options.flat_layout) {
+    FlatFileOptions fo;
+    fo.directory = impl->options.log_dir;
+    fo.module = impl->options.module.empty() ? impl->options.name_prefix : impl->options.module;
+    fo.process = impl->options.process.empty() ? std::string(ProcessName()) : impl->options.process;
+    fo.file_bytes = impl->options.max_file_bytes > 0
+                        ? impl->options.max_file_bytes
+                        : (impl->options.quota_bytes > 0 ? impl->options.quota_bytes : (8u << 20));
+    fo.quota_bytes = impl->options.quota_bytes;
+    fo.compress_old = impl->options.compress_old;
+    fo.archive_format = impl->options.archive_format;
+    fo.max_archives = impl->options.max_archives;
+    fo.async_compress = impl->options.async_compress;
+    auto flat = FlatFileSink::Create(std::move(fo));
+    if (!flat) {
+      impl->mapping.Close();
+      return uvpp::Error(flat.error());
+    }
+    impl->flat_sink = *flat;
+  } else {
+    archive_rc = impl->OpenArchive();
+    if (archive_rc != 0) {
+      impl->mapping.Close();
+      return uvpp::Error(archive_rc);
+    }
   }
   const int recover_rc = impl->RecoverPending();
   if (recover_rc != 0) {
@@ -729,6 +768,7 @@ void MmapSink::Close() noexcept {
       impl.archive.close();
     }
   }
+  if (impl.flat_sink != nullptr) impl.flat_sink->Close();
 }
 
 MmapSinkStats MmapSink::stats() const noexcept {
@@ -746,6 +786,15 @@ MmapSinkStats MmapSink::stats() const noexcept {
   out.io_errors = impl.io_errors.load(std::memory_order_relaxed);
   out.archive_bytes = impl.archive_bytes.load(std::memory_order_relaxed);
   return out;
+}
+
+FlatFileSink::Stats MmapSink::flat_stats() const noexcept {
+  if (impl_ == nullptr || impl_->flat_sink == nullptr) return {};
+  return impl_->flat_sink->stats();
+}
+
+bool MmapSink::uses_flat_layout() const noexcept {
+  return impl_ != nullptr && impl_->flat_sink != nullptr;
 }
 
 std::string MmapSink::mmap_path() const { return impl_ == nullptr ? std::string() : impl_->mmap_path; }
@@ -767,6 +816,8 @@ int MmapSink::Write(const Record&) noexcept { return UV_ENOTSUP; }
 int MmapSink::Flush() noexcept { return UV_ENOTSUP; }
 void MmapSink::Close() noexcept {}
 MmapSinkStats MmapSink::stats() const noexcept { return {}; }
+FlatFileSink::Stats MmapSink::flat_stats() const noexcept { return {}; }
+bool MmapSink::uses_flat_layout() const noexcept { return false; }
 std::string MmapSink::mmap_path() const { return {}; }
 bool MmapSink::available() noexcept { return false; }
 }  // namespace log

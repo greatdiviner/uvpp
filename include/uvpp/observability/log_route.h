@@ -154,10 +154,45 @@ struct ProcessLoggerOptions {
   std::vector<RouteSpec> routes;
 };
 
+/// 单个目的地的运行期统计快照。
+struct ProcessLogDestinationStats {
+  std::string process;   ///< 目的地对应的进程名
+  std::string module;    ///< 模块名（平铺 module / 路由派生模块 / 兜底 default_module）
+  RouteKind kind = RouteKind::kFile;
+  bool has_flat = false;  ///< true：`flat` 有效（FlatFileSink 或平铺模式 MmapSink 底层）
+  FlatFileSink::Stats flat{};
+  bool has_mmap = false;  ///< true：`mmap` 有效
+  MmapSinkStats mmap{};
+};
+
+/// `SetupProcessLogger` 返回的管线运行期统计快照类型。
+struct ProcessLoggerStats {
+  RouterSink::Stats router{};
+  std::vector<ProcessLogDestinationStats> destinations;
+};
+
+/// `SetupProcessLogger` 返回的运行期日志统计句柄（线程安全，可随时读取）。
+/// 句柄持有各目的地的共享指针，即使之后替换了默认 Logger 也能继续读取原管线统计。
+class UVPP_API ProcessLoggerHandle {
+ public:
+  ProcessLoggerHandle() noexcept = default;
+  bool valid() const noexcept { return impl_ != nullptr; }
+  /// 读取当前 RouterSink 总统计 + 各 module×process 目的地统计（写入量、压缩数、
+  /// 活跃/配额占用等）。
+  ProcessLoggerStats stats() const;
+
+ private:
+  struct Impl;
+  explicit ProcessLoggerHandle(std::shared_ptr<Impl> impl) noexcept;
+  std::shared_ptr<Impl> impl_;
+  friend Result<ProcessLoggerHandle> SetupProcessLogger(const ProcessLoggerOptions&);
+};
+
 /// 安装默认 Logger 的进程级日志管线：
 /// 设置进程名 → 按 routes 顺序建目的地并组成 `RouterSink` → 挂上平铺兜底文件 →
 /// 设级别并替换 `Default()` 的 Sink（会替换掉之前 `Setup/AddFile/...` 装好的管线）。
-UVPP_API Result<void> SetupProcessLogger(const ProcessLoggerOptions& options);
+/// 返回的句柄可用于运行期读取各 module×process 的写入/压缩/配额占用统计。
+UVPP_API Result<ProcessLoggerHandle> SetupProcessLogger(const ProcessLoggerOptions& options);
 
 }  // namespace log
 }  // namespace uvpp

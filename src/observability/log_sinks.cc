@@ -5,6 +5,8 @@
 #include <uvpp/observability/log_sinks.h>
 
 #include <uvpp/observability/log_format.h>
+#include <uvpp/observability/log_mmap.h>
+#include <uvpp/observability/log_route.h>
 
 #include <uv.h>
 
@@ -356,7 +358,7 @@ void FileSink::Close() noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// FlatFileSink：平铺目录配额文件（<module>.<process>.<yyyymmdd>.<seq>.log + .log.zip）
+// FlatFileSink：平铺目录配额文件（<module>.<process>.<yyyymmdd>.<seq>.log + 归档）
 // ---------------------------------------------------------------------------
 namespace {
 
@@ -600,6 +602,136 @@ bool WriteZipArchive(const std::string& src_path, const std::string& zip_path) n
   return true;
 }
 
+bool WriteGzipArchive(const std::string& src_path, const std::string& gzip_path) noexcept {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const std::uintmax_t src_size = fs::file_size(src_path, ec);
+  if (ec || src_size > 0xFFFFFFFFull) return false;
+  std::FILE* in = std::fopen(src_path.c_str(), "rb");
+  if (in == nullptr) return false;
+  const std::string tmp_path = gzip_path + ".tmp";
+  std::FILE* out = std::fopen(tmp_path.c_str(), "wb");
+  if (out == nullptr) {
+    std::fclose(in);
+    return false;
+  }
+  bool ok = true;
+#if defined(UVPP_HAS_ZLIB) && UVPP_HAS_ZLIB
+  z_stream zs{};
+  if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+    ok = false;
+  } else {
+    unsigned char inbuf[65536];
+    unsigned char outbuf[65536];
+    for (;;) {
+      const std::size_t n = std::fread(inbuf, 1, sizeof(inbuf), in);
+      if (n == 0) break;
+      zs.next_in = inbuf;
+      zs.avail_in = static_cast<uInt>(n);
+      while (zs.avail_in > 0 && ok) {
+        zs.next_out = outbuf;
+        zs.avail_out = sizeof(outbuf);
+        const int rc = deflate(&zs, Z_NO_FLUSH);
+        if (rc == Z_STREAM_ERROR) {
+          ok = false;
+          break;
+        }
+        const std::size_t have = sizeof(outbuf) - zs.avail_out;
+        if (have > 0 && std::fwrite(outbuf, 1, have, out) != have) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) break;
+    }
+    if (std::ferror(in)) ok = false;
+    if (ok) {
+      for (;;) {
+        zs.next_out = outbuf;
+        zs.avail_out = sizeof(outbuf);
+        const int rc = deflate(&zs, Z_FINISH);
+        if (rc == Z_STREAM_ERROR) {
+          ok = false;
+          break;
+        }
+        const std::size_t have = sizeof(outbuf) - zs.avail_out;
+        if (have > 0 && std::fwrite(outbuf, 1, have, out) != have) {
+          ok = false;
+          break;
+        }
+        if (rc == Z_STREAM_END) break;
+      }
+    }
+    deflateEnd(&zs);
+  }
+#else
+  // 没有 zlib 时输出标准 gzip 容器 + 存储式 deflate 块（gzip 工具可解压）。
+  const unsigned char header[10] = {0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff};
+  ok = std::fwrite(header, 1, sizeof(header), out) == sizeof(header);
+  std::uint32_t crc = 0;
+  std::uint64_t total = 0;
+  if (ok && src_size == 0) {
+    const unsigned char block[5] = {0x01, 0x00, 0x00, 0xff, 0xff};
+    ok = std::fwrite(block, 1, sizeof(block), out) == sizeof(block);
+  }
+  while (ok && total < src_size) {
+    unsigned char buf[65535];
+    const std::size_t want =
+        (src_size - total) > sizeof(buf) ? sizeof(buf) : static_cast<std::size_t>(src_size - total);
+    const std::size_t n = std::fread(buf, 1, want, in);
+    if (n == 0) {
+      ok = false;
+      break;
+    }
+    crc = Crc32Update(crc, buf, n);
+    total += n;
+    const bool final_block = (total == src_size);
+    const std::uint16_t len = static_cast<std::uint16_t>(n & 0xffffu);
+    const std::uint16_t nlen = static_cast<std::uint16_t>(~len);
+    const unsigned char block_hdr[5] = {static_cast<unsigned char>(final_block ? 0x01 : 0x00),
+                                        static_cast<unsigned char>(len & 0xffu),
+                                        static_cast<unsigned char>((len >> 8) & 0xffu),
+                                        static_cast<unsigned char>(nlen & 0xffu),
+                                        static_cast<unsigned char>((nlen >> 8) & 0xffu)};
+    if (std::fwrite(block_hdr, 1, sizeof(block_hdr), out) != sizeof(block_hdr) ||
+        std::fwrite(buf, 1, n, out) != n) {
+      ok = false;
+      break;
+    }
+  }
+  if (ok) {
+    const std::uint32_t isize = static_cast<std::uint32_t>(src_size & 0xffffffffu);
+    unsigned char trailer[8];
+    for (int i = 0; i < 4; ++i) {
+      trailer[i] = static_cast<unsigned char>((crc >> (8 * i)) & 0xffu);
+      trailer[4 + i] = static_cast<unsigned char>((isize >> (8 * i)) & 0xffu);
+    }
+    ok = std::fwrite(trailer, 1, sizeof(trailer), out) == sizeof(trailer);
+  }
+#endif
+  std::fclose(in);
+  if (std::fclose(out) != 0) ok = false;
+  if (!ok) {
+    std::remove(tmp_path.c_str());
+    return false;
+  }
+  if (!RenameReplace(tmp_path, gzip_path)) {
+    std::remove(tmp_path.c_str());
+    return false;
+  }
+  return true;
+}
+
+std::string ArchiveTargetPath(ArchiveFormat format, const std::string& log_path) {
+  return log_path + (format == ArchiveFormat::kGzip ? ".gz" : ".zip");
+}
+
+bool WriteArchiveFile(ArchiveFormat format, const std::string& src_path,
+                      const std::string& target_path) noexcept {
+  return format == ArchiveFormat::kGzip ? WriteGzipArchive(src_path, target_path)
+                                        : WriteZipArchive(src_path, target_path);
+}
+
 bool ValidFlatSegment(std::string_view s) noexcept {
   if (s.empty() || s == "." || s == ".." || s.size() > 96) return false;
   for (const char c : s) {
@@ -611,14 +743,17 @@ bool ValidFlatSegment(std::string_view s) noexcept {
 }
 
 bool ParseFlatFileName(std::string_view name, const std::string& prefix, std::string* date,
-                       std::uint64_t* seq, bool* is_zip) noexcept {
+                       std::uint64_t* seq, bool* is_archive) noexcept {
   if (name.size() <= prefix.size() || name.substr(0, prefix.size()) != prefix) return false;
   std::string_view rest = name.substr(prefix.size());
   if (rest.size() > 8 && rest.substr(rest.size() - 8) == ".log.zip") {
-    *is_zip = true;
+    *is_archive = true;
     rest.remove_suffix(8);
+  } else if (rest.size() > 7 && rest.substr(rest.size() - 7) == ".log.gz") {
+    *is_archive = true;
+    rest.remove_suffix(7);
   } else if (rest.size() > 4 && rest.substr(rest.size() - 4) == ".log") {
-    *is_zip = false;
+    *is_archive = false;
     rest.remove_suffix(4);
   } else {
     return false;
@@ -653,6 +788,8 @@ struct FlatFileSink::Impl {
     std::uint64_t seq = 0;
   };
 
+  static constexpr std::size_t kMaxCompressQueue = 64;
+
   Options options;
   std::string module;
   std::string process;
@@ -669,8 +806,22 @@ struct FlatFileSink::Impl {
   std::vector<ArchiveFile> archives;  // 最旧在前
   std::map<std::string, std::uint64_t> max_seq_by_date;
   Stats stats;
+  // 异步压缩：后台线程从队列取已关闭的 .log 压缩成归档。
+  std::thread compressor;
+  std::condition_variable compress_cv;
+  std::deque<ActiveFile> compress_queue;
+  bool async_compress_enabled = false;
+  bool stop_compressor = false;
+  std::uint64_t compress_in_flight = 0;
 
   Impl(Options o, FormattedCore c) : options(std::move(o)), core(std::move(c)) {}
+
+  void SortActiveLocked() {
+    std::sort(closed_files.begin(), closed_files.end(), [](const ActiveFile& a, const ActiveFile& b) {
+      if (a.date != b.date) return a.date < b.date;
+      return a.seq < b.seq;
+    });
+  }
 
   void SortArchivesLocked() {
     std::sort(archives.begin(), archives.end(), [](const ArchiveFile& a, const ArchiveFile& b) {
@@ -691,11 +842,7 @@ struct FlatFileSink::Impl {
     if (entry.size == 0) return;
     closed_bytes += entry.size;
     closed_files.push_back(std::move(entry));
-    // 文件名日期+序号递增，按 (date, seq) 保序。
-    std::sort(closed_files.begin(), closed_files.end(), [](const ActiveFile& a, const ActiveFile& b) {
-      if (a.date != b.date) return a.date < b.date;
-      return a.seq < b.seq;
-    });
+    SortActiveLocked();
   }
 
   void PurgeArchivesLocked() noexcept {
@@ -703,6 +850,46 @@ struct FlatFileSink::Impl {
       const ArchiveFile& oldest = archives.front();
       if (std::remove(oldest.path.c_str()) == 0) ++stats.archives_removed;
       archives.erase(archives.begin());
+    }
+  }
+
+  bool CompressTask(const ActiveFile& task, std::string* target_out) noexcept {
+    const std::string target = ArchiveTargetPath(options.archive_format, task.path);
+    if (!WriteArchiveFile(options.archive_format, task.path, target)) return false;
+    std::remove(task.path.c_str());
+    if (target_out != nullptr) *target_out = target;
+    return true;
+  }
+
+  void CompressionLoop() {
+    for (;;) {
+      ActiveFile task;
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        compress_cv.wait(lock, [this] { return stop_compressor || !compress_queue.empty(); });
+        if (compress_queue.empty() && stop_compressor) break;
+        task = std::move(compress_queue.front());
+        compress_queue.pop_front();
+        ++compress_in_flight;
+      }
+      std::string target;
+      const bool ok = CompressTask(task, &target);
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        --compress_in_flight;
+        if (ok) {
+          archives.push_back(ArchiveFile{target, task.date, task.seq});
+          SortArchivesLocked();
+          ++stats.compressed;
+          PurgeArchivesLocked();
+        } else {
+          ++stats.compress_failed;
+          closed_files.push_back(task);
+          closed_bytes += task.size;
+          SortActiveLocked();
+        }
+        compress_cv.notify_all();
+      }
     }
   }
 
@@ -719,21 +906,18 @@ struct FlatFileSink::Impl {
       const std::string name = entry.path().filename().string();
       std::string date;
       std::uint64_t seq = 0;
-      bool is_zip = false;
-      if (!ParseFlatFileName(name, prefix, &date, &seq, &is_zip)) continue;
+      bool is_archive = false;
+      if (!ParseFlatFileName(name, prefix, &date, &seq, &is_archive)) continue;
       auto& max_seq = max_seq_by_date[date];
       if (seq > max_seq) max_seq = seq;
-      if (is_zip) {
+      if (is_archive) {
         archives.push_back(ArchiveFile{entry.path().string(), date, seq});
       } else {
         const std::uintmax_t sz = entry.file_size(ec);
         if (!ec && sz > 0) closed_files.push_back(ActiveFile{entry.path().string(), sz, date, seq});
       }
     }
-    std::sort(closed_files.begin(), closed_files.end(), [](const ActiveFile& a, const ActiveFile& b) {
-      if (a.date != b.date) return a.date < b.date;
-      return a.seq < b.seq;
-    });
+    SortActiveLocked();
     SortArchivesLocked();
     // 同日最新活跃文件：继续追加（若未写满）；否则留给首次 Write 开新序号。
     const std::string today = FlatDateString();
@@ -749,7 +933,6 @@ struct FlatFileSink::Impl {
         current_seq = rit->seq;
         current_path = rit->path;
         stats.current_path = current_path;
-        closed_bytes -= rit->size;
         size_t idx = static_cast<size_t>(std::distance(closed_files.begin(), rit.base()) - 1);
         closed_files.erase(closed_files.begin() + static_cast<std::ptrdiff_t>(idx));
       }
@@ -790,30 +973,55 @@ struct FlatFileSink::Impl {
       closed_files.erase(closed_files.begin());
       closed_bytes -= old.size;
       if (options.compress_old) {
-        const std::string zip_path = old.path + ".zip";
-        if (WriteZipArchive(old.path, zip_path)) {
-          std::remove(old.path.c_str());
-          archives.push_back(ArchiveFile{zip_path, old.date, old.seq});
+        if (async_compress_enabled && compress_queue.size() < kMaxCompressQueue) {
+          compress_queue.push_back(std::move(old));
+          compress_cv.notify_one();
+          continue;
+        }
+        std::string target;
+        if (CompressTask(old, &target)) {
+          archives.push_back(ArchiveFile{target, old.date, old.seq});
           SortArchivesLocked();
           ++stats.compressed;
           PurgeArchivesLocked();
         } else {
           ++stats.compress_failed;
-          // 压缩失败保留原文件并停止本轮配额回收（下次写入再试），不丢日志。
-          closed_files.insert(closed_files.begin(), std::move(old));
-          closed_bytes += closed_files.front().size;
+          closed_files.push_back(std::move(old));
+          closed_bytes += closed_files.back().size;
+          SortActiveLocked();
           break;
         }
       } else {
         if (std::remove(old.path.c_str()) == 0) {
           ++stats.deleted;
         } else {
-          closed_files.insert(closed_files.begin(), std::move(old));
-          closed_bytes += closed_files.front().size;
+          closed_files.push_back(std::move(old));
+          closed_bytes += closed_files.back().size;
+          SortActiveLocked();
           break;
         }
       }
     }
+  }
+
+  int AppendBufferLocked(const char* data, std::size_t len) noexcept {
+    const std::string today = FlatDateString();
+    bool need_new = file == nullptr || current_date != today;
+    if (!need_new && size > 0 && size + len > options.file_bytes) need_new = true;
+    if (need_new) {
+      if (file != nullptr) {
+        CloseFileLocked();
+        AddClosedLocked(ActiveFile{current_path, size, current_date, current_seq});
+        ++stats.rotated;
+      }
+      if (!OpenNewLocked(today)) return LastErrnoToUv();
+    }
+    EnforceQuotaLocked(len);
+    const std::size_t written = std::fwrite(data, 1, len, file);
+    if (written != len) return LastErrnoToUv();
+    size += len;
+    if (options.file.flush_each) std::fflush(file);
+    return 0;
   }
 };
 
@@ -843,11 +1051,17 @@ Result<std::shared_ptr<FlatFileSink>> FlatFileSink::Create(Options options) {
   auto impl = std::make_unique<Impl>(std::move(options), std::move(core));
   impl->module = impl->options.module;
   impl->process = impl->options.process;
+  impl->async_compress_enabled = impl->options.async_compress;
   {
     std::lock_guard<std::mutex> lock(impl->mutex);
     impl->ScanExistingLocked();
   }
-  return std::shared_ptr<FlatFileSink>(new FlatFileSink(std::move(impl)));
+  auto raw = impl.get();
+  std::shared_ptr<FlatFileSink> sink(new FlatFileSink(std::move(impl)));
+  if (raw->async_compress_enabled) {
+    raw->compressor = std::thread([raw] { raw->CompressionLoop(); });
+  }
+  return sink;
 }
 
 int FlatFileSink::Write(const Record& record) noexcept {
@@ -862,44 +1076,65 @@ int FlatFileSink::Write(const Record& record) noexcept {
     ++impl.stats.failed;
     return rc;
   }
-  const std::string today = FlatDateString();
-  bool need_new = impl.file == nullptr || impl.current_date != today;
-  if (!need_new && impl.size > 0 && impl.size + len > impl.options.file_bytes) need_new = true;
-  if (need_new) {
-    if (impl.file != nullptr) {
-      impl.CloseFileLocked();
-      impl.AddClosedLocked(Impl::ActiveFile{impl.current_path, impl.size, impl.current_date,
-                                            impl.current_seq});
-      ++impl.stats.rotated;
-    }
-    if (!impl.OpenNewLocked(today)) {
-      ++impl.stats.failed;
-      return LastErrnoToUv();
-    }
-  }
-  impl.EnforceQuotaLocked(len);
-  const std::size_t written = std::fwrite(impl.core.buffer().data(), 1, len, impl.file);
-  if (written != len) {
+  rc = impl.AppendBufferLocked(impl.core.buffer().data(), len);
+  if (rc != 0) {
     ++impl.stats.failed;
-    return LastErrnoToUv();
+    return rc;
   }
-  impl.size += len;
   ++impl.stats.written;
-  if (impl.options.file.flush_each) std::fflush(impl.file);
+  return 0;
+}
+
+int FlatFileSink::AppendText(std::string_view text) noexcept {
+  if (impl_ == nullptr) return UV_EINVAL;
+  if (text.empty()) return 0;
+  Impl& impl = *impl_;
+  std::lock_guard<std::mutex> lock(impl.mutex);
+  if (impl.closed) return UV_EBADF;
+  std::size_t offset = 0;
+  while (offset < text.size()) {
+    const std::size_t newline = text.find('\n', offset);
+    const std::size_t end = newline == std::string_view::npos ? text.size() : newline + 1;
+    const std::size_t len = end - offset;
+    const int rc = impl.AppendBufferLocked(text.data() + offset, len);
+    if (rc != 0) {
+      ++impl.stats.failed;
+      return rc;
+    }
+    ++impl.stats.written;
+    offset = end;
+  }
   return 0;
 }
 
 void FlatFileSink::Flush() noexcept {
   if (impl_ == nullptr) return;
-  std::lock_guard<std::mutex> lock(impl_->mutex);
-  if (impl_->file != nullptr) std::fflush(impl_->file);
+  Impl& impl = *impl_;
+  std::unique_lock<std::mutex> lock(impl.mutex);
+  if (impl.file != nullptr) std::fflush(impl.file);
+  if (impl.async_compress_enabled) {
+    impl.compress_cv.wait(lock, [&impl] {
+      return impl.compress_queue.empty() && impl.compress_in_flight == 0;
+    });
+  }
 }
 
 void FlatFileSink::Close() noexcept {
   if (impl_ == nullptr) return;
-  std::lock_guard<std::mutex> lock(impl_->mutex);
-  impl_->CloseFileLocked();
-  impl_->closed = true;
+  Impl& impl = *impl_;
+  bool should_join = false;
+  {
+    std::lock_guard<std::mutex> lock(impl.mutex);
+    if (impl.closed) return;
+    impl.closed = true;
+    impl.CloseFileLocked();
+    if (impl.async_compress_enabled) {
+      impl.stop_compressor = true;
+      impl.compress_cv.notify_all();
+      should_join = true;
+    }
+  }
+  if (should_join && impl.compressor.joinable()) impl.compressor.join();
 }
 
 FlatFileSink::Stats FlatFileSink::stats() const noexcept {
@@ -907,6 +1142,13 @@ FlatFileSink::Stats FlatFileSink::stats() const noexcept {
   if (impl_ == nullptr) return out;
   std::lock_guard<std::mutex> lock(impl_->mutex);
   out = impl_->stats;
+  out.pending_compressions =
+      static_cast<std::uint64_t>(impl_->compress_queue.size() + impl_->compress_in_flight);
+  out.active_bytes = impl_->closed_bytes + impl_->size;
+  out.active_files = static_cast<std::uint64_t>(impl_->closed_files.size()) +
+                     (impl_->file != nullptr ? 1u : 0u);
+  out.archived_files = static_cast<std::uint64_t>(impl_->archives.size());
+  out.quota_bytes = impl_->options.quota_bytes;
   return out;
 }
 
@@ -1018,10 +1260,28 @@ int AsyncSink::Write(const Record& record) noexcept {
   return 0;
 }
 
+namespace {
+void FlushWrappedSink(Sink* sink) noexcept {
+  if (sink == nullptr) return;
+  if (auto* file = dynamic_cast<FileSink*>(sink)) file->Flush();
+  else if (auto* console = dynamic_cast<ConsoleSink*>(sink)) console->Flush();
+  else if (auto* flat = dynamic_cast<FlatFileSink*>(sink)) flat->Flush();
+  else if (auto* mmap = dynamic_cast<MmapSink*>(sink)) (void)mmap->Flush();
+  else if (auto* multi = dynamic_cast<MultiSink*>(sink)) multi->Flush();
+  else if (auto* async = dynamic_cast<AsyncSink*>(sink)) async->Flush();
+  else if (auto* router = dynamic_cast<RouterSink*>(sink)) router->Flush();
+}
+}  // namespace
+
 void AsyncSink::Flush() noexcept {
   if (impl_ == nullptr) return;
-  std::unique_lock<std::mutex> lock(impl_->mutex);
-  impl_->idle_cv.wait(lock, [this] { return impl_->queue.empty() && !impl_->in_flight; });
+  {
+    std::unique_lock<std::mutex> lock(impl_->mutex);
+    impl_->idle_cv.wait(lock, [this] { return impl_->queue.empty() && !impl_->in_flight; });
+  }
+  // 内层 Sink 也可能有缓冲或异步压缩队列（FlatFileSink / MmapSink / FileSink 等），
+  // 一并刷新，保证 Flush 后文件内容与归档都可观察。
+  FlushWrappedSink(impl_->inner.get());
 }
 
 void AsyncSink::Close() noexcept {

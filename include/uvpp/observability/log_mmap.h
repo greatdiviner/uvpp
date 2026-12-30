@@ -8,6 +8,8 @@
 #include <uvpp/observability/log.h>
 #include <uvpp/core/result.h>
 
+#include <uvpp/observability/log_sinks.h>
+
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -53,6 +55,17 @@ class UVPP_API MmapSink : public Sink {
     std::chrono::milliseconds flush_interval{500};  ///< 后台刷盘间隔；0 关闭后台线程，仅手动 Flush
     bool sync_flush = false;          ///< true：每次 Flush 后 msync 同步落盘
     Sink* fallback = nullptr;         ///< 降级兜底 Sink（可选，不转移所有权）
+    /// 平铺配额布局（v5.86+）：为 true 时归档文本不再用 `<name_prefix>_<date>_<seq>.log`，
+    /// 而是委托 FlatFileSink 写入 `<module>.<process>.<yyyymmdd>.<seq>.log` 平铺文件，
+    /// 并按 `quota_bytes` / `max_archives` 压缩归档（`max_keep_files` / `max_keep_days` 不再生效）。
+    bool flat_layout = false;
+    std::string module;         ///< 平铺模式模块名；空 = name_prefix
+    std::string process;        ///< 平铺模式进程名；空 = 创建时的 ProcessName()
+    std::uint64_t quota_bytes = 3u << 20;   ///< 平铺模式活跃 .log 总配额；0 = 不限
+    bool compress_old = true;   ///< 平铺模式超配额压缩旧文件；false = 直接删除
+    ArchiveFormat archive_format = ArchiveFormat::kZip;  ///< 平铺模式归档格式
+    std::size_t max_archives = 0;  ///< 平铺模式归档保留上限；0 = 不限
+    bool async_compress = true;    ///< 平铺模式异步压缩（同 FlatFileSink::Options）
   };
 
   static Result<std::unique_ptr<MmapSink>> Create(const Options& options);
@@ -67,6 +80,9 @@ class UVPP_API MmapSink : public Sink {
   /// 停止后台线程、最后一次 Flush 并解除映射；可重复调用。
   void Close() noexcept;
   MmapSinkStats stats() const noexcept;
+  /// 平铺模式下底层 FlatFileSink 的统计；非平铺模式返回默认值。
+  FlatFileSink::Stats flat_stats() const noexcept;
+  bool uses_flat_layout() const noexcept;
   /// mmap 文件绝对/拼接路径（诊断用）。
   std::string mmap_path() const;
   static bool available() noexcept;

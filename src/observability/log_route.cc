@@ -53,6 +53,7 @@ void FlushSink(Sink* sink) noexcept {
   if (sink == nullptr) return;
   if (auto* file = dynamic_cast<FileSink*>(sink)) file->Flush();
   else if (auto* console = dynamic_cast<ConsoleSink*>(sink)) console->Flush();
+  else if (auto* flat = dynamic_cast<FlatFileSink*>(sink)) flat->Flush();
   else if (auto* async = dynamic_cast<AsyncSink*>(sink)) async->Flush();
   else if (auto* mmap = dynamic_cast<MmapSink*>(sink)) (void)mmap->Flush();
   else if (auto* multi = dynamic_cast<MultiSink*>(sink)) multi->Flush();
@@ -250,6 +251,41 @@ RouterSink::Stats RouterSink::stats() const noexcept {
 // 目的地构造
 // ---------------------------------------------------------------------------
 
+namespace {
+
+Result<std::shared_ptr<FlatFileSink>> CreateFlatFileSink(FlatFileOptions options) {
+  if (options.directory.empty()) return uvpp::Error(UV_EINVAL);
+  options.directory = ExpandPathTemplate(options.directory);
+  if (options.directory.empty()) return uvpp::Error(UV_EINVAL);
+  auto created = FlatFileSink::Create(std::move(options));
+  if (!created) return uvpp::Error(created.error());
+  return *created;
+}
+
+Result<std::shared_ptr<MmapSink>> CreateMmapSinkTyped(MmapSink::Options options) {
+  if (options.log_dir.empty() || options.name_prefix.empty()) return uvpp::Error(UV_EINVAL);
+  options.log_dir = ExpandPathTemplate(options.log_dir);
+  if (!options.cache_dir.empty()) options.cache_dir = ExpandPathTemplate(options.cache_dir);
+  options.name_prefix = ExpandPathTemplate(options.name_prefix);
+  if (!options.module.empty()) options.module = ExpandPathTemplate(options.module);
+  if (!options.process.empty()) options.process = ExpandPathTemplate(options.process);
+  if (options.log_dir.empty() || options.name_prefix.empty()) return uvpp::Error(UV_EINVAL);
+  auto created = MmapSink::Create(options);
+  if (!created) return uvpp::Error(created.error());
+  return std::shared_ptr<MmapSink>(std::move(*created));
+}
+
+std::string RouteLabel(const RouteSpec& spec) {
+  if (!spec.module_name.empty()) return spec.module_name;
+  if (!spec.modules.empty()) {
+    const std::string derived = DeriveFlatModule(spec.modules);
+    if (!derived.empty()) return derived;
+  }
+  return "*";
+}
+
+}  // namespace
+
 Result<std::shared_ptr<Sink>> OpenFileDestination(FileSink::Options options, bool async_,
                                                   AsyncSink::Options async_options) {
   if (options.path.empty()) return uvpp::Error(UV_EINVAL);
@@ -266,10 +302,7 @@ Result<std::shared_ptr<Sink>> OpenFileDestination(FileSink::Options options, boo
 
 Result<std::shared_ptr<Sink>> OpenFlatFileDestination(FlatFileOptions options, bool async_,
                                                       AsyncSink::Options async_options) {
-  if (options.directory.empty()) return uvpp::Error(UV_EINVAL);
-  options.directory = ExpandPathTemplate(options.directory);
-  if (options.directory.empty()) return uvpp::Error(UV_EINVAL);
-  auto created = FlatFileSink::Create(std::move(options));
+  auto created = CreateFlatFileSink(std::move(options));
   if (!created) return uvpp::Error(created.error());
   std::shared_ptr<Sink> sink = *created;
   if (!async_) return sink;
@@ -280,14 +313,9 @@ Result<std::shared_ptr<Sink>> OpenFlatFileDestination(FlatFileOptions options, b
 
 Result<std::shared_ptr<Sink>> OpenMmapDestination(MmapSink::Options options, bool async_,
                                                   AsyncSink::Options async_options) {
-  if (options.log_dir.empty() || options.name_prefix.empty()) return uvpp::Error(UV_EINVAL);
-  options.log_dir = ExpandPathTemplate(options.log_dir);
-  if (!options.cache_dir.empty()) options.cache_dir = ExpandPathTemplate(options.cache_dir);
-  options.name_prefix = ExpandPathTemplate(options.name_prefix);
-  if (options.log_dir.empty() || options.name_prefix.empty()) return uvpp::Error(UV_EINVAL);
-  auto created = MmapSink::Create(options);
+  auto created = CreateMmapSinkTyped(std::move(options));
   if (!created) return uvpp::Error(created.error());
-  std::shared_ptr<Sink> sink(std::move(*created));
+  std::shared_ptr<Sink> sink = *created;
   if (!async_) return sink;
   auto queued = AsyncSink::Create(std::move(sink), async_options);
   if (!queued) return uvpp::Error(queued.error());
@@ -295,25 +323,86 @@ Result<std::shared_ptr<Sink>> OpenMmapDestination(MmapSink::Options options, boo
 }
 
 // ---------------------------------------------------------------------------
+// ProcessLoggerHandle
+// ---------------------------------------------------------------------------
+
+struct ProcessLoggerHandle::Impl {
+  struct Entry {
+    std::shared_ptr<FlatFileSink> flat;
+    std::shared_ptr<MmapSink> mmap;
+    std::string process;
+    std::string module;
+    RouteKind kind = RouteKind::kFile;
+  };
+  std::shared_ptr<RouterSink> router;
+  std::vector<Entry> entries;
+};
+
+ProcessLoggerHandle::ProcessLoggerHandle(std::shared_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {}
+
+ProcessLoggerStats ProcessLoggerHandle::stats() const {
+  ProcessLoggerStats out;
+  if (impl_ == nullptr) return out;
+  if (impl_->router != nullptr) out.router = impl_->router->stats();
+  out.destinations.reserve(impl_->entries.size());
+  for (const Impl::Entry& entry : impl_->entries) {
+    ProcessLogDestinationStats dst;
+    dst.process = entry.process;
+    dst.module = entry.module;
+    dst.kind = entry.kind;
+    if (entry.flat != nullptr) {
+      dst.has_flat = true;
+      dst.flat = entry.flat->stats();
+    }
+    if (entry.mmap != nullptr) {
+      dst.has_mmap = true;
+      dst.mmap = entry.mmap->stats();
+      if (entry.mmap->uses_flat_layout()) {
+        dst.has_flat = true;
+        dst.flat = entry.mmap->flat_stats();
+      }
+    }
+    out.destinations.push_back(std::move(dst));
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // SetupProcessLogger
 // ---------------------------------------------------------------------------
 
-Result<void> SetupProcessLogger(const ProcessLoggerOptions& options) {
+Result<ProcessLoggerHandle> SetupProcessLogger(const ProcessLoggerOptions& options) {
   if (!options.process_name.empty()) {
     const Result<void> name_rc = SetProcessName(options.process_name);
     if (!name_rc) return uvpp::Error(name_rc.error());
   }
   const std::string_view current_process = ProcessName();
+  auto handle_impl = std::make_shared<ProcessLoggerHandle::Impl>();
   RouterSink::Options router_options;
   if (!options.default_module.empty()) {
     FlatFileOptions fallback_options = options.default_flat;
     if (fallback_options.directory.empty()) fallback_options.directory = options.directory;
     if (fallback_options.module.empty()) fallback_options.module = options.default_module;
     if (fallback_options.process.empty()) fallback_options.process = std::string(current_process);
-    auto fallback =
-        OpenFlatFileDestination(std::move(fallback_options), options.async, options.async_options);
+    const std::string fallback_process = fallback_options.process;
+    const std::string fallback_module = fallback_options.module;
+    auto fallback = CreateFlatFileSink(std::move(fallback_options));
     if (!fallback) return uvpp::Error(fallback.error());
-    router_options.fallback = *fallback;
+    std::shared_ptr<FlatFileSink> flat_typed = *fallback;
+    std::shared_ptr<Sink> destination = flat_typed;
+    if (options.async) {
+      auto queued = AsyncSink::Create(destination, options.async_options);
+      if (!queued) return uvpp::Error(queued.error());
+      destination = *queued;
+    }
+    router_options.fallback = destination;
+    ProcessLoggerHandle::Impl::Entry entry;
+    entry.flat = flat_typed;
+    entry.process = fallback_process;
+    entry.module = fallback_module;
+    entry.kind = RouteKind::kFlat;
+    handle_impl->entries.push_back(std::move(entry));
   }
   auto created_router = RouterSink::Create(std::move(router_options));
   if (!created_router) return uvpp::Error(created_router.error());
@@ -323,6 +412,10 @@ Result<void> SetupProcessLogger(const ProcessLoggerOptions& options) {
     // 不会在本进程里预先打开文件句柄或抢占别的进程的 mmap 文件。
     if (!spec.process.empty() && spec.process != current_process) continue;
     std::shared_ptr<Sink> destination;
+    ProcessLoggerHandle::Impl::Entry entry;
+    entry.process = spec.process.empty() ? std::string(current_process) : spec.process;
+    entry.module = RouteLabel(spec);
+    entry.kind = spec.kind;
     if (spec.kind == RouteKind::kFlat) {
       FlatFileOptions flat = spec.flat;
       if (flat.directory.empty()) flat.directory = options.directory;
@@ -330,18 +423,35 @@ Result<void> SetupProcessLogger(const ProcessLoggerOptions& options) {
         flat.module = spec.module_name.empty() ? DeriveFlatModule(spec.modules) : spec.module_name;
       }
       if (flat.process.empty()) flat.process = std::string(current_process);
-      auto created = OpenFlatFileDestination(std::move(flat), options.async, options.async_options);
+      entry.module = flat.module;
+      auto created = CreateFlatFileSink(std::move(flat));
       if (!created) return uvpp::Error(created.error());
-      destination = *created;
+      entry.flat = *created;
+      destination = entry.flat;
+      if (options.async) {
+        auto queued = AsyncSink::Create(destination, options.async_options);
+        if (!queued) return uvpp::Error(queued.error());
+        destination = *queued;
+      }
     } else if (spec.kind == RouteKind::kFile) {
       auto created = OpenFileDestination(spec.file, options.async, options.async_options);
       if (!created) return uvpp::Error(created.error());
       destination = *created;
     } else {
-      auto created = OpenMmapDestination(spec.mmap, options.async, options.async_options);
+      auto created = CreateMmapSinkTyped(spec.mmap);
       if (!created) return uvpp::Error(created.error());
-      destination = *created;
+      entry.mmap = *created;
+      if (spec.mmap.flat_layout) {
+        entry.module = spec.mmap.module.empty() ? spec.mmap.name_prefix : spec.mmap.module;
+      }
+      destination = entry.mmap;
+      if (options.async) {
+        auto queued = AsyncSink::Create(destination, options.async_options);
+        if (!queued) return uvpp::Error(queued.error());
+        destination = *queued;
+      }
     }
+    handle_impl->entries.push_back(std::move(entry));
     RouteRule rule;
     rule.process = spec.process;
     rule.modules = spec.modules;
@@ -349,9 +459,10 @@ Result<void> SetupProcessLogger(const ProcessLoggerOptions& options) {
     auto added = router->AddRule(std::move(rule));
     if (!added) return uvpp::Error(added.error());
   }
+  handle_impl->router = router;
   Default().SetLevel(options.min_level);
   Default().SetSink(std::shared_ptr<Sink>(router));
-  return {};
+  return ProcessLoggerHandle(handle_impl);
 }
 
 }  // namespace log
