@@ -2420,6 +2420,14 @@ SET uvpp:config:doc:<ns>:<key> <0x00 || v1::ConfigCacheValue> PX <ttl>
 用例：`tests/unit/registry/test_registry_wire_proto.cc`（6 项）、`tests/unit/config/test_config_wire_proto.cc`（6 项），
 仅 `UVPP_WIRE_PROTOBUF=1` 时编入 `uvpp_tests`。
 
+### 协议层落地总览
+
+协议层 8 个 schema、各模块接线点、三条开关矩阵（`UVPP_PROTOBUF` / `UVPP_WIRE_PROTOBUF` / `UVPP_RPC`）、
+兼容与退役时间表、例外清单、加消息检查表，汇总在 [`docs/ARCH-PROTOBUF.md`](ARCH-PROTOBUF.md)。
+
+> v5.88.0 起 `registry::PlanPut()` 的 `HSET` 只写 `v2` 一个字段（旧 `k=v` 文本字段停写）；
+> 读侧仍双读，旧读路径 5.90.0 删除。
+
 ### 消息编码：signaling 外层 + rpc payload（P5，`UVPP_WIRE_PROTOBUF`）
 
 **signaling**（`include/uvpp/signaling/signaling_wire_proto.h`）— 一帧 → `uvpp.v1.Envelope(module=MODULE_SIGNALING)`：

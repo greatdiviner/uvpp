@@ -189,7 +189,7 @@ class MessageRegistry {
 | `rpc.h`（UVR1） | 24 B 头 + method 字符串 + opaque payload | 头保留（分帧/取消语义），**payload 定为 `Envelope`**；method 字符串保留兼容 | P5 ✅ 5.87.0 |
 | `p2p` 协商（UVNP v2） | `p2p_wire.h` proto3 子集（已 protobuf） | 编解码收口到 `uvpp::proto`（不再自带一份 varint），**线格式不变** | P1 |
 | `stun`（S7） | STUN 是 RFC 5389 标准线格式 | **不改**；服务内部 RPC 与指标用统一层 | — |
-| `uvppd`（S8/L9） | 无协议（进程外壳） | 内部角色间调用的 payload 用统一层 | P6 |
+| `uvppd`（S8/L9） | 无协议（进程外壳） | 内部角色间调用的 payload 用统一层 | P6b（等 S8） |
 
 **兼容手段（每批同一套）**：`wire_version` 分支 + **双读单写**（读新旧两种、写只写新）+ 开关
 （`UVPP_WIRE_PROTOBUF=ON` 时新编码默认开，OFF 回旧编码）+ 保留期（一个 MINOR 版本内保留旧解码器，
@@ -207,7 +207,8 @@ class MessageRegistry {
 | **P3b** ✅ 5.84.0 | **控制消息**切 protobuf：`resource_protocol.h` 信封退化为 `uvpp.v1.Envelope(module=MODULE_INDEX)` 的薄封装，`MessageType`→`msg_type`、`Status`→`status` 按数值直传 | `resource_protocol.{h,cc}`、测试 | 控制消息往返、**piece 裸负载不变**、`PeekHeader` 对版本宽容；S3 既有用例全绿 |
 | **P4** ✅ 5.85.0 | `heat` + `deploy`：部署请求/响应、heat 上报、heat 分片元数据切 protobuf（副本骑 `0x00FF` / HASH 的 `v2` 字段） | `proto/uvpp/v1/{heat,deploy}.proto`、`deploy_wire_proto.{h,cc}`、`heat_wire_proto.{h,cc}`、`src/pcdn/resource/{deploy,heat_redis_staging}.cc`、测试 | S4/S5 用例全绿；老节点仍能读旧字段；副本超 64 KiB 不追加 |
 | **P5** ✅ 5.87.0 | `signaling` 对外层收敛 + `rpc.h` payload 换成 `Envelope` | `proto/uvpp/v1/signaling.proto`、`signaling_wire_proto.{h,cc}`、`rpc_envelope.{h,cc}`、测试 | signaling 帧往返（TLV 体不动、未知 type 保留、异构 module 拒）；`rpc` method 字符串共存；旧帧解码器原样保留 |
-| **P6** | `uvppd` 内部角色调用 + 旧编码退役 + 文档收尾 | `apps/uvppd/`、CHANGELOG 退役条目、`docs/PROTOBUF.md` 汇总表、`ARCH` 一章 | 全仓只剩 `uvpp::proto` 一套编解码；`grep -r "EncodeVarint\|tlv::Writer" src/` 无业务侧命中 |
+| **P6a** ✅ 5.88.0 | 旧编码退役（registry 转单写 + 冻结 `0x00FF`）+ 文档收尾（`docs/ARCH-PROTOBUF.md` 汇总表/例外清单） | `src/registry/registry.cc`、`registry/wire_proto.h`、两份 registry 用例、`docs/ARCH-PROTOBUF.md` | registry 写侧只剩 `v2`；`EncodeVarint`/`tlv::Writer` 剩余 7 个站点全在例外表；ARCH 总览成文 |
+| **P6b** | `uvppd` 内部角色调用（等 S8 `apps/uvppd` 骨架） | `apps/uvppd/`、角色间调用套 `Envelope` | 随 S8 的退出条件；不另立第二次迁移 |
 
 依赖：P1 → P2/P3a（可并行）→ P3b → P4 → P5 ✅ → P6。每批固定动作不变（三树全量测试 + 层检查 + 头卫哨 +
 文档 + 版本抬 MINOR + fetch/rebase/push）。
@@ -252,6 +253,9 @@ class MessageRegistry {
 | KCP 内部头（`kcp_v2`） | 传输内部 ARQ 头，不对外 |
 | Redis RESP / PostgreSQL wire | 数据库协议，不是我们的消息 |
 | PCDN piece 负载 | 裸字节传输，二次封装纯亏；只统一「请求/响应头」 |
+| `util::codec` 的 `EncodeVarint` | 这是底层原语本身，`uvpp::proto` 建在它上面，不能自己依赖自己 |
+| `core/config` 快照、`observability/trace` 上下文 | `core` 层不能依赖 `proto`（层次方向）；且都是进程内/极小的传播头 |
+| `transport/capabilities` 能力协商 | 握手期就要能解，且必须与 `UVPP_PROTOBUF=OFF` 的库互通；换编码等于换传输协议 |
 
 ---
 
@@ -581,3 +585,40 @@ class MessageRegistry {
   却会让现有 `Client::Call("registry.Lookup")` 的调用点全部改写。
 - **`Frame::status` 与 `header.status` 双写**（仅响应帧）。传输层状态位（响应 payload 前 4 字节）
   不动，因为那是 UVR1 的既有契约；信封里镜像一份是为了让业务侧读一处就够。
+
+### P6a（v5.88.0，2026-12-30）旧编码退役 + 文档收尾
+
+**交付物**
+
+- **registry 转单写**（`src/registry/registry.cc` 的 `PlanPut`）：`UVPP_WIRE_PROTOBUF=1` 时 `HSET`
+  只写一个 `v2` 字段（`HSET <key> v2 <v1::NodeRecord>`），不再附带 `k=v` 文本字段——§5 的"单写"目标兑现。
+  编码失败（理论上只有超限）时退回旧字段，不丢写。**读侧仍双读**（先 `v2`、无则回落文本），
+  覆盖升级窗口里还留着旧行的数据；旧读路径按保留期定于 **5.90.0** 删除。
+  回归单写的代价写在 `CHANGELOG` 的「注意」里：Rolling 升级前所有节点必须已 ≥ 5.80.0
+  （否则老副本读到的是本行最后一次双写留下的旧字段快照）。
+- **`0x00FF` 定案：改名取消**。P3a 留下的"是否把副本 tag 改名成正式字段号 `0x000F`"的议题结论是**不改**——
+  它已经是冻结的线上常量，改名换来的是"看着整齐"，代价是再开一段双读窗口 + 一次全量数据重写。
+  只能靠数据迁移决定"何时只留副本"，与 tag 叫什么都无关。写进 `wire_proto.h` 头注释。
+- **文档收尾**：新增 [`docs/ARCH-PROTOBUF.md`](ARCH-PROTOBUF.md)——落地总览（schema 总表、每一处"用什么包什么"、
+  三条开关矩阵、兼容/退役时间表、例外清单、加消息检查表、未完成项）。文中明确：
+  `grep -r "tlv::Writer\|EncodeVarint" src/` 剩余 7 个站点（`core/util/codec`、`core/config`、
+  `observability/trace`、`transport/capabilities`、`signaling/*` ×3）**全部在例外表里**，无业务侧命中。
+- 测试：`tests/unit/registry/test_registry.cc` 的 `plan_put_and_erase_shapes` 按构型分流；
+  `tests/unit/registry/test_registry_wire_proto.cc` 的 `plan_put_dual_writes_…` 改为
+  `plan_put_writes_only_v2_from_p6_on`（断言 `HSET` 只有 `v2` 一项 + 旧文本仍可解）。
+- `docs/PLAN-PROTOBUF.md` §9 例外清单补上 `util::codec` / `core/config` / `trace` / `capabilities` 四行。
+
+**与 §6 计划表的偏差（以落地实现为准）**
+
+- **P6 拆成 P6a + P6b**。计划表把 `apps/uvppd/` 与旧编码退役放在同一批；但 `apps/uvppd/` 还不存在
+  （S8 的活，`PLAN-PCDN-SERVICES.md` 的 G8 未开工），不能为了凑一批去新建一个没有角色实现的空壳。
+  所以本轮只交付**退役 + 文档**（P6a，5.88.0），`uvppd` 内部角色调用记作 **P6b**，随 S8 一起做，
+  不再另立第二次迁移——schema 与 `Envelope`/`ModulePacket` 已就绪，S8 只需套上。
+- **`docs/PROTOBUF.md` 不动**：它是 UVNP v2（P2P 数据面）的冻结契约，不是统一控制面协议层的文档。
+  汇总表落在**新建的 `docs/ARCH-PROTOBUF.md`**（"ARCH 一章"）；`docs/PROTOBUF.md` 保持"只讲 UVNP v2"
+  这一件事，两者在 ARCH 的 §5 例外表里互相引用。
+- **旧读路径不随本批删**：计划表写"保留期一个 MINOR，两个 MINOR 后删除"。registry 旧读（`k=v` 文本）
+  与 config 旧读留到 5.90.0——删它们会让升级前写入的 Redis 行立刻不可读，需要一次全量数据重写
+  作为前置，这属于数据迁移而不是协议层能替它决定的事。
+- **index/deploy/heat 的旧字段本轮不删**：它们与副本写在同一个值里（单键单值），删旧字段要等
+  数据侧确认全部值都带副本；`0x00FF` 已冻结，这条可以慢慢来，接口不变。

@@ -98,7 +98,7 @@ UVPP_TEST(registry_wire_proto, ipv6_endpoint_and_empty_internal) {
   CHECK_EQ(decoded.value().info.roles, registry::NodeRole::kResource);
 }
 
-UVPP_TEST(registry_wire_proto, plan_put_dual_writes_v2_next_to_legacy_fields) {
+UVPP_TEST(registry_wire_proto, plan_put_writes_only_v2_from_p6_on) {
   registry::NodeRecord record;
   record.info = MakeNode("node-plan", registry::NodeRole::kConfig);
   record.lease_epoch = 5;
@@ -108,25 +108,17 @@ UVPP_TEST(registry_wire_proto, plan_put_dual_writes_v2_next_to_legacy_fields) {
   CHECK_TRUE(!plan.empty());
   const auto& argv = plan.front().argv;
   CHECK_EQ(argv[0], std::string("HSET"));
+  // P6 单写：HSET 只有 key + 一个 `v2` 字段，旧 `k=v` 字段一个都不再写。
+  CHECK_EQ(argv.size(), std::size_t{4});
+  CHECK_EQ(argv[2], std::string(registry::kRecordProtoField));
+  CHECK_EQ((argv.size() - 2) % 2, std::size_t{0});
 
-  bool saw_v2 = false;
-  bool saw_epoch = false;
-  std::string proto_bytes;
-  for (std::size_t i = 2; i + 1 < argv.size(); i += 2) {
-    if (argv[i] == registry::kRecordProtoField) {
-      saw_v2 = true;
-      proto_bytes = argv[i + 1];
-    }
-    if (argv[i] == "epoch") saw_epoch = argv[i + 1] == "5";
-  }
-  CHECK_TRUE(saw_v2);    // 新编码
-  CHECK_TRUE(saw_epoch);  // 老字段还在（滚动升级期间老副本要能读）
-
-  auto decoded = registry::DecodeRecordProto(proto_bytes);
+  auto decoded = registry::DecodeRecordProto(argv[3]);
   CHECK_TRUE(static_cast<bool>(decoded));
   if (decoded) CHECK_EQ(decoded.value().info.node_id, std::string("node-plan"));
 
-  // 老文本路径仍然自洽：同一个记录的 `k=v` 也能解回来（旧写新读）。
+  // 旧文本行仍可读（"双读"里的回落一侧）：EncodeRecord/DecodeRecord 保留，
+  // RedisStore::Get 在没有 `v2` 字段的老行上仍用它。计划 5.90.0 删除。
   const auto text = registry::EncodeRecord(record);
   auto legacy = registry::DecodeRecord(text);
   CHECK_TRUE(static_cast<bool>(legacy));

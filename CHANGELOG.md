@@ -1,3 +1,26 @@
+## 5.88.0 — 2026-12-30
+
+### 变更：「统一协议层」旧编码退役 + 文档收尾（PLAN-PROTOBUF P6a）
+
+- **registry 转单写**：`PlanPut()` 在 `UVPP_WIRE_PROTOBUF=1` 时 `HSET` 只写 `v2`
+  一个字段（`v1::NodeRecord`），不再附带 `k=v` 文本字段；编码失败（理论上只有超限）退回旧字段，
+  不丢写。读侧仍双读（先 `v2`，无则回落文本），旧读路径计划 **5.90.0** 删除。
+- **`0x00FF` 副本 tag 定案冻结**：不改名成 `0x000F`——已经是线上常量，"看着整齐"的收益抵不上
+  再开一段双读窗口 + 一次全量数据重写的代价。
+- **文档**：新增 `docs/ARCH-PROTOBUF.md`（统一控制面协议层落地总览：schema 总表、每种走线的
+  封装方式、三条开关矩阵、兼容/退役时间表、例外清单、加消息检查表、未完成项）。
+  `docs/PLAN-PROTOBUF.md` §9 例外清单补齐 `util::codec` / `core/config` / `observability/trace` /
+  `transport/capabilities` 四行。
+- 测试：`registry.plan_put_and_erase_shapes` 按构型分流；`registry_wire_proto` 的
+  `plan_put_dual_writes_…` 改为 `plan_put_writes_only_v2_from_p6_on`。
+
+### 注意
+
+- **滚动升级前置**：5.88.0 起 registry 写入不再带 `k=v` 文本字段；5.80.0 之前的老副本读这种行
+  会拿到本行最后一次双写留下的旧字段快照。升级到 5.88.0 前所有节点必须已 ≥ 5.80.0。
+- P6 拆为 **P6a（本批：退役 + 文档）** 与 **P6b（`apps/uvppd` 内部角色调用，随 S8 一起做）**：
+  `apps/uvppd/` 尚未开工，本批不建没有角色实现的空壳。
+
 ## 5.87.0 — 2026-12-30
 
 ### 新增

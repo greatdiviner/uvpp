@@ -231,6 +231,12 @@ UVPP_TEST(registry, plan_put_and_erase_shapes) {
   CHECK_EQ(put.size(), std::size_t{5});  // HSET + EXPIRE + SADD nodes + 2 × SADD role
   CHECK_EQ(put[0].argv[0], std::string("HSET"));
   CHECK_EQ(put[0].argv[1], std::string("uvpp:registry:node:node-plan"));
+  // 值的形状按构型分流：统一 protobuf 开时单写 `v2`（P6），否则按 `k=v` 成对全量写。
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  CHECK_EQ(put[0].argv.size(), std::size_t{4});  // HSET key v2 <bytes>
+  CHECK_EQ(put[0].argv[2], std::string("v2"));
+  CHECK_TRUE(!put[0].argv[3].empty());
+#else
   // HSET 必须全量写：field/value 成对，且带 epoch/exp。
   CHECK_EQ((put[0].argv.size() - 2) % 2, std::size_t{0});
   bool saw_epoch = false;
@@ -241,6 +247,7 @@ UVPP_TEST(registry, plan_put_and_erase_shapes) {
   }
   CHECK_TRUE(saw_epoch);
   CHECK_TRUE(saw_exp);
+#endif
   CHECK_EQ(put[1].argv[0], std::string("EXPIRE"));
   CHECK_EQ(put[1].argv[2], std::string("7"));  // 6 s 向上取整 + 1 s 余量
   CHECK_EQ(put[2].argv[0], std::string("SADD"));

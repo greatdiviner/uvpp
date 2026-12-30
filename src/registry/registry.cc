@@ -453,14 +453,20 @@ std::vector<PlannedCommand> PlanPut(const NodeRecord& record, std::chrono::milli
   hset.argv.reserve(2 + 32);
   hset.argv.push_back("HSET");
   hset.argv.push_back(NodeKey(options, record.info.node_id));
-  AppendFields(&hset.argv, record);
 #if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
-  // 过渡期双写：老副本只认 `k=v` 字段，同一 HASH 里再挂一份 protobuf 记录
-  // （`v2`），新副本优先读它。P6 删旧字段时这里只留一项。
+  // P6 起**单写**：只写 `v2` 一条 protobuf 记录（`docs/PLAN-PROTOBUF.md` §6 P6）。
+  // 读侧仍双读（`RedisStore::Get` 先找 `v2`，没有才回落旧 `k=v` 文本），
+  // 所以升级窗口里旧行照样可读；但 5.80.0 之前的老副本读到的是本行最后一次
+  // 双写留下的旧字段快照——滚动升级前所有节点必须已经 ≥ 5.80.0。
+  // 编码失败（理论上只有超限）时退回旧字段而不是丢写：PUT 失败比编码不一致更糟。
   if (auto proto = EncodeRecordProto(record)) {
     hset.argv.emplace_back(kRecordProtoField);
     hset.argv.push_back(std::move(proto.value()));
+  } else {
+    AppendFields(&hset.argv, record);
   }
+#else
+  AppendFields(&hset.argv, record);
 #endif
   plan.push_back(std::move(hset));
 
