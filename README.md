@@ -1,4 +1,4 @@
-# ikcp — vendored KCP
+# ikcp — pinned KCP fork (uvpp submodule)
 
 KCP is a reliable ARQ protocol over UDP: it trades bandwidth for latency, which
 is why it is the transport of choice for signalling, node control and other
@@ -6,9 +6,9 @@ small-packet links where a TCP handshake or a head-of-line stall costs more than
 the retransmissions do.
 
 uvpp wraps it rather than re-implementing it. Upstream is a single 2000-line C
-file with no build system of its own, which is exactly the kind of dependency
-worth vendoring: pin it, patch it in one documented place, ship it inside the
-library, and never make a consumer fetch it.
+file with no build system of its own. uvpp pins its patched fork (64-bit conv,
+29-byte header) as the `third_party/kcp` submodule from the `deps/kcp` branch
+of `greatdiviner/uvpp`; this repository is the pinned source snapshot.
 
 ## Provenance
 
