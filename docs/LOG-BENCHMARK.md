@@ -8,6 +8,28 @@
 （同步落盘、异步单/多生产者、空 Sink、平铺布局、平铺配额 + gzip 归档、Mmap 环形日志），
 目标是每个场景都与该场景下最强的业内人士实现对齐并超过。
 
+## 6.3.0 JSON 字段裁剪（`lean` / `attributes_dedup` / `minimal`）
+
+> 采集时间 2026-12-31，同一台 2 核 VM，200,000 条 32B 消息，`LD_PRELOAD=fastclock.so`，`FileSink` 256 KiB/文件、
+> 不压缩、无配额上限，单线程，每档 5 轮取中位。两个口径：**裸记录**（直接 API，无 caller/部署字段）与
+> **真实上下文**（`UVPP_LOG_INFO` 宏 + `service`/`env`/`host`/`request_id`/`node_id`，即生产里最常见的形态）。
+
+| 档位 | 裸记录 中位 ms | 真实上下文 中位 ms | 相对该口径完整 JSON |
+|---|---:|---:|---:|
+| 完整 JSON | 69.3 | 149.1 | — |
+| `lean` | 51.7 | 131.8 | -25% / -12% |
+| `attributes_dedup` | — | 100.0 | -33% |
+| `lean` + `attributes_dedup` | — | 94.0 | -37% |
+| `minimal` | **31.0** | **50.1** | **-55% / -66%** |
+| 默认文本模板（对照） | 17.8 | 17.8 | — |
+
+> 关键结论：
+> 1. `attributes` 此前把外层已输出的 `tag`/`service`/`env`/`host`/`request_id`/`node_id` 再复制一遍，
+>    真实记录下这是最大的一笔浪费（-33%）；去掉后 `attributes` 只承载调用方字段。
+> 2. `minimal` 在无 attributes 时走“缓存前缀 + message + 结尾”，裸记录已接近默认文本成本（31.0 vs 17.8 ms）。
+> 3. 否决项：写前 `__builtin_prefetch` 写意图预取（噪声/略负）、`zero_copy=true` 直写最终文件
+>    （minimal 50.1→105.9 ms，lean+dedup 94.0→180.4 ms）。高频 JSON 必须走 WAL 环 + 后台刷盘。
+
 ## 6.2.0 JSON 精简模式（`lean`）
 
 > 采集时间 2026-12-31，同一台 2 核 VM，200,000 条 32B 消息，`LD_PRELOAD=fastclock.so`，

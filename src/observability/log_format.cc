@@ -35,16 +35,17 @@ class Writer {
  public:
   Writer(std::span<char> out, std::size_t limit, bool soft_limit)
       : data_(out.data()), cap_(out.size()),
-        limit_(limit == 0 ? out.size() : limit), soft_limit_(soft_limit) {}
+        // limit_ 一 inception 就夹到缓冲容量内，保证 `len_ <= limit_` 恒成立，
+        // 热路径只需要比较一次剩余容量（原来是 limit/cap 两次）。
+        limit_(std::min<std::size_t>(limit == 0 ? out.size() : limit, out.size())),
+        soft_limit_(soft_limit) {}
 
   bool ok() const noexcept { return !overflow_ && !limit_hit_; }
   bool overflow() const noexcept { return overflow_; }
   std::size_t size() const noexcept { return len_; }
 
   bool Append(std::string_view s) noexcept {
-    if (__builtin_expect(!overflow_ && !limit_hit_ && len_ < limit_ &&
-                             s.size() <= limit_ - len_ && s.size() <= cap_ - len_,
-                         1)) {
+    if (__builtin_expect(!overflow_ && !limit_hit_ && s.size() <= limit_ - len_, 1)) {
       std::memcpy(data_ + len_, s.data(), s.size());
       len_ += s.size();
       return true;
@@ -53,7 +54,7 @@ class Writer {
   }
 
   bool Append(char c) noexcept {
-    if (__builtin_expect(!overflow_ && !limit_hit_ && len_ < limit_ && len_ < cap_, 1)) {
+    if (__builtin_expect(!overflow_ && !limit_hit_ && len_ < limit_, 1)) {
       data_[len_++] = c;
       return true;
     }
@@ -1319,6 +1320,70 @@ inline const char* JsonLevelBlock(Level level) noexcept {
   return ",\"level\":\"INFO\",\"severity_number\":9";
 }
 
+/// `drop_severity_number` 时只要可读级别（省掉 `"severity_number":N` 这一段）。
+inline const char* JsonLevelOnlyBlock(Level level) noexcept {
+  switch (level) {
+    case Level::kTrace: return ",\"level\":\"TRACE\"";
+    case Level::kDebug: return ",\"level\":\"DEBUG\"";
+    case Level::kInfo: return ",\"level\":\"INFO\"";
+    case Level::kWarn: return ",\"level\":\"WARN\"";
+    case Level::kError: return ",\"level\":\"ERROR\"";
+    case Level::kFatal: return ",\"level\":\"FATAL\"";
+  }
+  return ",\"level\":\"INFO\"";
+}
+
+/// `minimal` 且无任何 attributes 时的整行前缀：`{"timestamp":"<ts>","level":"X","tag":"<tag>","message":"`。
+/// 秒级内 level 与 tag 通常恒定，整段按 (秒, 时区, 精度, level, tag 内容) 缓存后一次拷贝，
+/// 让每条记录从 6 次小 Append 收敛成“一次前缀 + message + 一次结尾”。
+struct JsonHeadCache {
+  std::uint64_t secs = ~std::uint64_t{0};
+  TimeZone tz = TimeZone::kLocal;
+  TimestampPrecision precision = TimestampPrecision::kMilliseconds;
+  Level level = Level::kInfo;
+  char tag[64];
+  std::size_t tag_len = 0;
+  char buf[224];
+  std::size_t len = 0;
+  bool valid = false;
+};
+inline UVPP_LOG_TLS thread_local JsonHeadCache g_json_head;
+
+inline std::string_view JsonMinimalHead(Level level, std::string_view tag, bool include_empty,
+                                        std::uint64_t timestamp_ns, TimeZone tz,
+                                        TimestampPrecision precision) noexcept {
+  JsonHeadCache& c = g_json_head;
+  const std::uint64_t secs = timestamp_ns / 1000000000ULL;
+  if (c.valid && c.secs == secs && c.tz == tz && c.precision == precision &&
+      c.level == level && c.tag_len == tag.size() &&
+      std::memcmp(c.tag, tag.data(), tag.size()) == 0) {
+    return std::string_view(c.buf, c.len);
+  }
+  Writer pw(std::span<char>(c.buf, sizeof(c.buf)), sizeof(c.buf), false);
+  pw.Append("{\"timestamp\":\"");
+  AppendTimestamp(&pw, timestamp_ns, tz, precision, "rfc3339");
+  pw.Append('"');
+  pw.Append(JsonLevelOnlyBlock(level));
+  if (!tag.empty() || include_empty) {
+    pw.Append(",\"tag\":");
+    AppendJsonEscaped(&pw, tag);
+  }
+  pw.Append(",\"message\":\"");
+  if (!pw.ok()) {
+    c.valid = false;
+    return std::string_view{};
+  }
+  c.secs = secs;
+  c.tz = tz;
+  c.precision = precision;
+  c.level = level;
+  c.tag_len = tag.size();
+  std::memcpy(c.tag, tag.data(), tag.size());
+  c.len = pw.size();
+  c.valid = true;
+  return std::string_view(c.buf, c.len);
+}
+
 /// 同一线程内恒定不变的尾部块 `"pid":N,"process":"X","tid":M`。
 /// 这些值在一条日志之间完全稳定，按 (pid, tid, 进程名) 缓存整段字符串，
 /// 避免每条日志重复 to_chars 与进程名转义扫描。
@@ -1469,20 +1534,26 @@ void AppendJsonStringField(Writer* out, std::string_view key, std::string_view v
 }
 
 void AppendAttributes(Writer* out, const Record& record, bool redact,
-                      bool skip_process_logger = false) noexcept {
+                      bool skip_process_logger = false,
+                      bool skip_external = false) noexcept {
   out->Append('{');
   bool first = true;
-  AppendJsonStringFieldLiteral(out, "\"tag\":", record.tag == nullptr ? "" : record.tag,
-                               &first, false, false);
-  if (!skip_process_logger) {
-    AppendJsonStringFieldLiteral(out, "\"process\":", record.process_name, &first, false, false);
-    AppendJsonStringFieldLiteral(out, "\"logger\":", record.logger_name, &first, false, false);
+  if (!skip_external) {
+    AppendJsonStringFieldLiteral(out, "\"tag\":", record.tag == nullptr ? "" : record.tag,
+                                 &first, false, false);
+    if (!skip_process_logger) {
+      AppendJsonStringFieldLiteral(out, "\"process\":", record.process_name, &first, false,
+                                   false);
+      AppendJsonStringFieldLiteral(out, "\"logger\":", record.logger_name, &first, false,
+                                   false);
+    }
+    AppendJsonStringFieldLiteral(out, "\"service\":", record.service_name, &first, false, false);
+    AppendJsonStringFieldLiteral(out, "\"env\":", record.env, &first, false, false);
+    AppendJsonStringFieldLiteral(out, "\"host\":", record.host, &first, false, false);
+    AppendJsonStringFieldLiteral(out, "\"request_id\":", record.request_id, &first, false,
+                                 false);
+    AppendJsonStringFieldLiteral(out, "\"node_id\":", record.node_id, &first, false, false);
   }
-  AppendJsonStringFieldLiteral(out, "\"service\":", record.service_name, &first, false, false);
-  AppendJsonStringFieldLiteral(out, "\"env\":", record.env, &first, false, false);
-  AppendJsonStringFieldLiteral(out, "\"host\":", record.host, &first, false, false);
-  AppendJsonStringFieldLiteral(out, "\"request_id\":", record.request_id, &first, false, false);
-  AppendJsonStringFieldLiteral(out, "\"node_id\":", record.node_id, &first, false, false);
   for (const FieldValue& f : record.fields) {
     AppendJsonKey(out, f.key, &first);
     AppendJsonFieldValue(out, f, redact);
@@ -1687,6 +1758,14 @@ JsonFormatter::~JsonFormatter() = default;
 
 Result<std::shared_ptr<JsonFormatter>> JsonFormatter::Create(JsonFormatterOptions options) {
   if (options.max_output_bytes == 0) return uvpp::Error(UV_EINVAL);
+  if (options.minimal) {
+    options.lean = true;
+    options.omit_empty_attributes = true;
+    options.drop_deployment = true;
+    options.drop_caller = true;
+    options.drop_severity_number = true;
+    options.attributes_dedup = true;
+  }
   auto impl = std::make_shared<Impl>();
   impl->options = options;
   return std::shared_ptr<JsonFormatter>(new JsonFormatter(std::move(impl)));
@@ -1733,12 +1812,37 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
     AppendJsonKeyLiteral(&w, "\"attributes\":", &first);
     AppendAttributes(&w, record, redact, opt.lean);
   } else {
+    // `minimal` 下整行只由 prefix + message 组成（无 caller/deployment/pid 等，attributes 为空）：
+    // 直接走“缓存前缀 + 转义 message + 结尾”三段，省掉逐键追加与前缀分段格式化。
+    if (opt.minimal) {
+      const std::string_view tag_for_head =
+          record.tag == nullptr ? std::string_view{} : std::string_view(record.tag);
+      const bool no_attributes =
+          record.fields.empty() && record.service_name.empty() && record.env.empty() &&
+          record.host.empty() && record.request_id.empty() && record.node_id.empty() &&
+          record.span_id.empty() && record.parent_span_id.empty() && !record.trace_id.valid() &&
+          record.coroutine_id == 0 && record.error_code == 0;
+      if (no_attributes && !tag_for_head.empty() && tag_for_head.size() <= 64) {
+        const std::string_view head = JsonMinimalHead(record.level, tag_for_head,
+                                                      opt.include_empty, record.timestamp_ns,
+                                                      opt.timezone, opt.precision);
+        if (!head.empty()) {
+          w.Append(head);
+          AppendJsonEscapedBody(&w, record.message);
+          w.Append("\"}");
+          if (!w.ok()) return UV_ENOBUFS;
+          if (written != nullptr) *written = w.size();
+          return 0;
+        }
+      }
+    }
     // 前缀合并：`{"timestamp":"` + 时间戳 + `"` 三段代替原来的逐键追加。
     w.Append("{\"timestamp\":\"");
     AppendTimestamp(&w, record.timestamp_ns, opt.timezone, opt.precision, "rfc3339");
     w.Append('"');
     first = false;
-    w.Append(JsonLevelBlock(record.level));
+    w.Append(opt.drop_severity_number ? JsonLevelOnlyBlock(record.level)
+                                      : JsonLevelBlock(record.level));
     const std::string_view tag_value =
         record.tag == nullptr ? std::string_view{} : std::string_view(record.tag);
     const std::string_view log_name = opt.lean ? std::string_view{} : record.logger_name;
@@ -1753,7 +1857,7 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
     w.Append(",\"message\":\"");
     AppendJsonEscapedBody(&w, record.message);
     w.Append('"');
-    if (record.source.file != nullptr) {
+    if (!opt.drop_caller && record.source.file != nullptr) {
       AppendJsonKeyLiteral(&w, "\"file\":", &first);
       AppendJsonEscaped(&w, Basename(record.source.file));
       AppendJsonKeyLiteral(&w, "\"line\":", &first);
@@ -1762,7 +1866,7 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
         AppendJsonKeyLiteral(&w, "\"function\":", &first);
         AppendJsonEscaped(&w, record.source.function);
       }
-    } else if (opt.include_empty) {
+    } else if (!opt.drop_caller && opt.include_empty) {
       AppendJsonKeyLiteral(&w, "\"file\":", &first);
       AppendJsonSafeString(&w, "");
       AppendJsonKeyLiteral(&w, "\"line\":", &first);
@@ -1783,12 +1887,14 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
                                  opt.include_empty, false);
     AppendJsonStringFieldLiteral(&w, "\"node_id\":", record.node_id, &first,
                                  opt.include_empty, false);
-    AppendJsonStringFieldLiteral(&w, "\"service\":", record.service_name, &first,
-                                 opt.include_empty, false);
-    AppendJsonStringFieldLiteral(&w, "\"env\":", record.env, &first, opt.include_empty,
-                                 false);
-    AppendJsonStringFieldLiteral(&w, "\"host\":", record.host, &first, opt.include_empty,
-                                 false);
+    if (!opt.drop_deployment) {
+      AppendJsonStringFieldLiteral(&w, "\"service\":", record.service_name, &first,
+                                   opt.include_empty, false);
+      AppendJsonStringFieldLiteral(&w, "\"env\":", record.env, &first, opt.include_empty,
+                                   false);
+      AppendJsonStringFieldLiteral(&w, "\"host\":", record.host, &first, opt.include_empty,
+                                   false);
+    }
     const std::string_view tail =
         opt.lean ? std::string_view{}
                  : JsonTailBlock(&w, record.process_id, record.thread_id, record.process_name,
@@ -1809,21 +1915,27 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
       AppendJsonKeyLiteral(&w, "\"error\":", &first);
       w.AppendInt(record.error_code);
     }
+    // `attributes_dedup` 下 attributes 只剩调用方自带字段，外层字段不再参与判空，
+    // 否则 tag 非空的记录会输出一个空的 `"attributes":{}`。
     const bool attributes_empty =
-        record.fields.empty() && record.tag == nullptr &&
-        (opt.lean || (record.process_name.empty() && record.logger_name.empty())) &&
-        record.service_name.empty() && record.env.empty() && record.host.empty() &&
-        record.request_id.empty() && record.node_id.empty();
+        record.fields.empty() &&
+        (opt.attributes_dedup ||
+         (record.tag == nullptr &&
+          (opt.lean || (record.process_name.empty() && record.logger_name.empty())) &&
+          record.service_name.empty() && record.env.empty() && record.host.empty() &&
+          record.request_id.empty() && record.node_id.empty()));
     if (attributes_empty) {
-      if (first) {
-        w.Append("\"attributes\":{}");
-      } else {
-        w.Append(",\"attributes\":{}");
+      if (!opt.omit_empty_attributes) {
+        if (first) {
+          w.Append("\"attributes\":{}");
+        } else {
+          w.Append(",\"attributes\":{}");
+        }
+        first = false;
       }
-      first = false;
     } else {
       AppendJsonKeyLiteral(&w, "\"attributes\":", &first);
-      AppendAttributes(&w, record, redact, opt.lean);
+      AppendAttributes(&w, record, redact, opt.lean, opt.attributes_dedup);
     }
   }
   w.Append('}');

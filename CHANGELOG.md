@@ -1,3 +1,37 @@
+## 6.3.0 — 2026-12-31
+
+### 日志性能：JSON 字段裁剪档位（`minimal`）、`attributes` 去重与整行前缀快路径
+
+在 6.2.0 `lean`（省 `pid`/`tid`/`process`/`logger`）之上再压一层记录体积，并修正 `attributes` 的结构性重复。
+
+- **新增四个独立裁剪开关**（`JsonFormatterOptions`）：
+  - `omit_empty_attributes`：无结构化字段时不输出空 `"attributes":{}`（省 15 字节/条）；
+  - `drop_deployment`：省略部署期恒定的 `service`/`env`/`host`；
+  - `drop_caller`：省略调用点 `file`/`line`/`function`；
+  - `drop_severity_number`：省略 `severity_number`，只留可读的 `level`。
+- **新增 `attributes_dedup`**：`attributes` 只保留调用方自带的 `fields`，不再重复外层已逐条输出的
+  `tag`/`process`/`logger`/`service`/`env`/`host`/`request_id`/`node_id`。此前这些键在一条记录里出现两次
+  （外层一次、`attributes` 内一次），高频写入时接近翻倍体积。同时修正判空逻辑：去重后 `attributes` 只由
+  `fields` 决定，`tag` 非空不会再产生一个空的 `"attributes":{}`。
+- **新增 `minimal` 预设**：一次性打开 `lean` + 上述五项，得到最小可变字段集
+  （`timestamp`/`level`/`tag`/`message`/`trace_*`/`coroutine`/`error` + 调用方字段）。
+- **整行前缀快路径**：`minimal` 且无任何 attributes 时，整行只由 `{"timestamp":"<ts>","level":"X","tag":"<tag>","message":"`
+  前缀 + 转义 message + `"}` 组成；前缀按 `(秒, 时区, 精度, level, tag 内容)` 线程级缓存，每条从 6 次小 `Append`
+  收敛成 3 次。与逐字段路径**逐字节等价**（新增用例对三条形态做等价比对）。
+- **两个 Sink 直通**：`FileSink::Options` / `ConsoleSink::Options` 新增 `json_minimal` 与 `json_attributes_dedup`。
+- **Writer 容量检查收敛**：构造时把 `limit_` 夹到缓冲容量内，建立 `len_ <= limit_` 不变式，热路径 `Append`
+  的判据从“4 个比较 + 2 次减法”减到 1 次减法比较；`AppendSlow` 的软截断/硬上限语义不变。
+- **基准（200k×32B、2 vCPU VM、`/dev/shm`、`LD_PRELOAD=fastclock.so`、单线程，各 5 轮取中位）**：
+  - 无外部上下文（直接 API，无 caller/deployment）：JSON 69.3 ms、`lean` 51.7 ms、`minimal` **31.0 ms**
+    （相对 JSON -55%，相对 `lean` -40%；默认文本模板同轮 17.8 ms）。
+  - 真实上下文（`UVPP_LOG_INFO` 宏 + `service/env/host/request_id/node_id`）：JSON 149.1 ms、
+    `attributes_dedup` 100.0 ms（-33%）、`lean` 131.8 ms、`lean + dedup` 94.0 ms（-37%）、
+    `minimal` **50.1 ms**（相对 JSON -66%）。
+- **本轮验证并否决**：JSON 写前 `__builtin_prefetch` 写意图预取（real 149.1→146.2 属噪声、minimal 51.3→54.1 略差）；
+  `zero_copy=true` 直写最终文件（minimal 50.1→105.9、lean+dedup 94.0→180.4，WAL 环 + 后台刷盘才是高频 JSON 的正确路径）。
+- **测试**：`uvpp_tests log_template` 17/17（新增 `json_minimal_matches_explicit_flags`：快路径与逐字段路径逐字节等价、
+  `minimal` 字段集断言、`attributes` 去重断言）、`log` 81/81、`log_route` 23/23、`coro` 44/44、`version` 12/12 全绿。
+
 ## 6.2.0 — 2026-12-31
 
 ### 日志性能：JSON 精简模式 `lean`（省略进程恒定字段）

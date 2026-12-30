@@ -107,6 +107,20 @@ struct JsonFormatterOptions {
   /// （它们由文件维度与部署信息即可确定），用于压缩单行体积、降低落盘与采集带宽。
   /// `tag`/`service`/`env`/`host`/`request_id`/`node_id` 仍然保留。
   bool lean = false;
+  /// 无结构化字段时不输出空 `"attributes":{}`（每条省 15 字节）。
+  bool omit_empty_attributes = false;
+  /// 省略部署期恒定的 `service`/`env`/`host`（它们由进程启动参数与主机事实即可确定）。
+  bool drop_deployment = false;
+  /// 省略调用点 `file`/`line`/`function`（高频写入时同一 tag 的调用点高度集中）。
+  bool drop_caller = false;
+  /// 省略 `severity_number`（保留可读的 `level`，OTel 消费者才需要数字级别）。
+  bool drop_severity_number = false;
+  /// `attributes` 只保留真正的结构化字段，不再重复外层已有的 `tag`/`process`/`logger`/
+  /// `service`/`env`/`host`/`request_id`/`node_id`。
+  bool attributes_dedup = false;
+  /// 便捷预设：一次性打开 `lean` 与上述五项裁剪，得到最小的可变字段集
+  /// （`timestamp`/`level`/`tag`/`message`/`trace_*` 与调用方自己带的结构化字段）。
+  bool minimal = false;
   std::size_t max_output_bytes = 8192;
 };
 

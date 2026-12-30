@@ -73,7 +73,9 @@ class UVPP_API ConsoleSink final : public Sink {
     std::string pattern;  ///< 空则使用默认模板
     bool json = false;
     bool otel_json = false;
-    bool json_lean = false;  ///< JSON 精简模式：省略 pid/tid/process/logger
+    bool json_lean = false;
+    bool json_minimal = false; ///< 见 JsonFormatterOptions::minimal（隐含 lean）
+    bool json_attributes_dedup = false; ///< 见 JsonFormatterOptions::attributes_dedup  ///< JSON 精简模式：省略 pid/tid/process/logger
     ConsoleStream stream = ConsoleStream::kStdout;
     ColorMode color = ColorMode::kAuto;
     ConsoleTarget target = ConsoleTarget::kAuto;  ///< 默认按平台自动选择
@@ -153,7 +155,9 @@ class UVPP_API FileSink final : public Sink {
     std::string pattern;
     bool json = false;
     bool otel_json = false;
-    bool json_lean = false;  ///< JSON 精简模式：省略 pid/tid/process/logger
+    bool json_lean = false;
+    bool json_minimal = false; ///< 见 JsonFormatterOptions::minimal（隐含 lean）
+    bool json_attributes_dedup = false; ///< 见 JsonFormatterOptions::attributes_dedup  ///< JSON 精简模式：省略 pid/tid/process/logger
     TimeZone timezone = TimeZone::kLocal;
     TimestampPrecision precision = TimestampPrecision::kMilliseconds;
     bool redact_sensitive = true;

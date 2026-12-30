@@ -1691,6 +1691,15 @@ uvpp::log::Flush();
   开启后省略同进程/同日志器恒定的 `pid`/`tid`/`process`/`logger` 与 `attributes` 内重复的 `process`/`logger`，
   其余字段与转义、脱敏、UTF-8 语义完全不变；200k×32B 基准中 JSON 完整写入由约 74.6 ms 降到约 54.4 ms（-27%）。
   单进程服务用它可以省掉每条记录里四段恒定文本，跨进程聚合场景或需要进程身份时应保持默认关闭。
+  再往下一档是四个独立裁剪开关 `omit_empty_attributes`（空 `attributes` 不输出）、`drop_deployment`
+  （省 `service`/`env`/`host`）、`drop_caller`（省 `file`/`line`/`function`）、`drop_severity_number`
+  （省数字级别），以及 `attributes_dedup`（`attributes` 只留调用方 `fields`，不再重复外层已输出的
+  `tag`/`process`/`logger`/`service`/`env`/`host`/`request_id`/`node_id`）。`minimal = true` 是一次性打开
+  `lean` 与上述五项的预设（**会覆盖**同名开关的显式取值），得到最小可变字段集；此档在无 attributes 时走
+  “缓存前缀 + message + 结尾”三段整行路径，与逐字段路径逐字节等价。基准（200k×32B，真实上下文含 caller
+  与部署字段）：JSON 149.1 ms → `minimal` 50.1 ms（-66%）；无外部上下文时 69.3 ms → 31.0 ms。
+  注意这些开关只作用于普通 JSON 字段集；`otel_fields` 模式仍按 OTel 字段集（`severity_text`/`body`/`attributes`）
+  输出，只受 `lean`（省略 `attributes` 内重复的 `process`/`logger`）影响。
 - **目的地（仅两种）**：
   - `ConsoleSink`：平台控制台输出。`ConsoleTarget::kAuto`（默认）在 Android 用 logcat、iOS 用 os_log，Windows/Linux/macOS 及 `stream_override` 用标准输出/错误流；TTY 自动颜色，每行自动补换行并刷新。
   - `FileSink`：唯一的落盘目的地，**只采用平铺配额布局**，所有日志文件直接写入一个目录（无子目录）：

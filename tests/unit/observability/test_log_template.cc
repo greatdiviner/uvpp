@@ -492,6 +492,83 @@ UVPP_TEST(log_template, console_sink_pattern_json_and_filters) {
                                 "DEBUG [net.tcp] [0123456789abcdef0123456789abcdef/0123456789abcdef] [kcp.cc:42] no newline\n"));
 }
 
+UVPP_TEST(log_template, json_minimal_matches_explicit_flags) {
+  auto render = [](const JsonFormatterOptions& opt, const Record& r) {
+    auto jf = JsonFormatter::Create(opt);
+    CHECK_TRUE(jf);
+    std::vector<char> buf(4096);
+    std::size_t written = 0;
+    if (!jf) return std::string();
+    CHECK_EQ((*jf)->Format(r, std::span<char>(buf.data(), buf.size()), &written), 0);
+    return std::string(buf.data(), written);
+  };
+  JsonFormatterOptions minimal;
+  minimal.timezone = TimeZone::kUtc;
+  minimal.minimal = true;
+
+  JsonFormatterOptions explicit_flags;
+  explicit_flags.timezone = TimeZone::kUtc;
+  explicit_flags.lean = true;
+  explicit_flags.omit_empty_attributes = true;
+  explicit_flags.drop_deployment = true;
+  explicit_flags.drop_caller = true;
+  explicit_flags.drop_severity_number = true;
+  explicit_flags.attributes_dedup = true;
+
+  // 1) 无结构化字段：走“缓存前缀 + message”整行快路径，必须与逐字段版逐字节相同。
+  Record bare;
+  bare.level = Level::kInfo;
+  bare.timestamp_ns = 1700000000123456789ULL;
+  bare.tag = "net.kcp";
+  bare.message = "plain \"line\"\n";
+  const std::string minimal_bare = render(minimal, bare);
+  CHECK_EQ(minimal_bare, render(explicit_flags, bare));
+  CHECK_TRUE(minimal_bare.find("\"tag\":\"net.kcp\"") != std::string::npos);
+  CHECK_TRUE(minimal_bare.find("\"level\":\"INFO\"") != std::string::npos);
+  CHECK_TRUE(minimal_bare.find("\"severity_number\"") == std::string::npos);
+  CHECK_TRUE(minimal_bare.find("\"attributes\"") == std::string::npos);
+  CHECK_TRUE(minimal_bare.find("\"pid\"") == std::string::npos);
+  CHECK_TRUE(minimal_bare.find("\"file\"") == std::string::npos);
+  CHECK_TRUE(minimal_bare.find('\n') == std::string::npos);
+
+  // 2) 带 trace/span/request/node/coroutine/error：回落通用路径，字段集仍是“外层一套 + fields”。
+  Record rich = SampleRecord();
+  const std::string minimal_rich = render(minimal, rich);
+  CHECK_EQ(minimal_rich, render(explicit_flags, rich));
+  CHECK_TRUE(minimal_rich.find("\"trace_id\":\"0123456789abcdef0123456789abcdef\"") !=
+             std::string::npos);
+  CHECK_TRUE(minimal_rich.find("\"request_id\":\"req-7\"") != std::string::npos);
+  CHECK_TRUE(minimal_rich.find("\"node_id\":\"node-9\"") != std::string::npos);
+  CHECK_TRUE(minimal_rich.find("\"error\":-110") != std::string::npos);
+  CHECK_TRUE(minimal_rich.find("\"service\"") == std::string::npos);
+  CHECK_TRUE(minimal_rich.find("\"host\"") == std::string::npos);
+  CHECK_TRUE(minimal_rich.find("\"file\"") == std::string::npos);
+  CHECK_TRUE(minimal_rich.find("\"severity_number\"") == std::string::npos);
+  // 无结构化字段时 attributes 整体省略（不是输出空对象）。
+  CHECK_TRUE(minimal_rich.find("\"attributes\"") == std::string::npos);
+
+  // 3) 多字段记录：minimal 与显式 flag 版同样逐字节一致。
+  Record with_fields = SampleRecord();
+  with_fields.trace_id = {};
+  with_fields.span_id = {};
+  with_fields.parent_span_id = {};
+  FieldValue f0;
+  f0.key = "attempt";
+  f0.kind = ValueKind::kInt;
+  f0.i64 = 3;
+  with_fields.fields = std::span<const FieldValue>(&f0, 1);
+  const std::string minimal_fields = render(minimal, with_fields);
+  CHECK_EQ(minimal_fields, render(explicit_flags, with_fields));
+  // attributes 只留真正的结构化字段：外层已输出的 tag/request_id/service 等不再重复。
+  const std::size_t attrs = minimal_fields.find("\"attributes\":");
+  CHECK_TRUE(attrs != std::string::npos);
+  const std::string attrs_part = minimal_fields.substr(attrs);
+  CHECK_TRUE(attrs_part.find("\"attempt\":3") != std::string::npos);
+  CHECK_TRUE(attrs_part.find("\"request_id\"") == std::string::npos);
+  CHECK_TRUE(attrs_part.find("\"tag\"") == std::string::npos);
+  CHECK_TRUE(attrs_part.find("\"service\"") == std::string::npos);
+}
+
 UVPP_TEST(log_template, json_lean_sink_option) {
   namespace fs = std::filesystem;
   const std::string base = "/tmp/uvpp_log_lean_" + std::to_string(static_cast<long>(getpid()));
