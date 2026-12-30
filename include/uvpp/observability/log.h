@@ -222,40 +222,34 @@ inline UVPP_LOG_TLS thread_local std::uint32_t g_context_depth = 0;
 
 inline void FastCopyLine(char* __restrict dst, const char* __restrict src,
                          std::size_t n) noexcept {
-  if (n >= 16) {
-    if (n <= 16) {
-      std::uint64_t a, b;
-      std::memcpy(&a, src, 8); std::memcpy(&b, src + 8, 8);
-      std::memcpy(dst, &a, 8); std::memcpy(dst + 8, &b, 8);
+  if (n >= 32) {
+    if (n <= 32) {
+      std::memcpy(dst, src, 16);
+      std::memcpy(dst + 16, src + 16, 16);
       return;
     }
-    if (n <= 32) {
-      std::uint64_t a, b, c, d;
-      std::memcpy(&a, src, 8); std::memcpy(&b, src + 8, 8);
-      std::memcpy(&c, src + n - 16, 8); std::memcpy(&d, src + n - 8, 8);
-      std::memcpy(dst, &a, 8); std::memcpy(dst + 8, &b, 8);
-      std::memcpy(dst + n - 16, &c, 8); std::memcpy(dst + n - 8, &d, 8);
+    if (n <= 64) {
+      std::memcpy(dst, src, 32);
+      std::memcpy(dst + n - 32, src + n - 32, 32);
       return;
     }
     std::size_t off = 0;
-    for (; off + 32 <= n; off += 32) {
-      std::uint64_t a, b, c, d;
-      std::memcpy(&a, src + off, 8); std::memcpy(&b, src + off + 8, 8);
-      std::memcpy(&c, src + off + 16, 8); std::memcpy(&d, src + off + 24, 8);
-      std::memcpy(dst + off, &a, 8); std::memcpy(dst + off + 8, &b, 8);
-      std::memcpy(dst + off + 16, &c, 8); std::memcpy(dst + off + 24, &d, 8);
+    for (; off + 64 <= n; off += 64) {
+      std::memcpy(dst + off, src + off, 32);
+      std::memcpy(dst + off + 32, src + off + 32, 32);
     }
-    std::uint64_t a, b, c, d;
-    std::memcpy(&a, src + n - 32, 8); std::memcpy(&b, src + n - 24, 8);
-    std::memcpy(&c, src + n - 16, 8); std::memcpy(&d, src + n - 8, 8);
-    std::memcpy(dst + n - 32, &a, 8); std::memcpy(dst + n - 24, &b, 8);
-    std::memcpy(dst + n - 16, &c, 8); std::memcpy(dst + n - 8, &d, 8);
+    std::memcpy(dst + n - 64, src + n - 64, 32);
+    std::memcpy(dst + n - 32, src + n - 32, 32);
+    return;
+  }
+  if (n >= 16) {
+    std::memcpy(dst, src, 16);
+    std::memcpy(dst + n - 16, src + n - 16, 16);
     return;
   }
   if (n >= 8) {
-    std::uint64_t a, b;
-    std::memcpy(&a, src, 8); std::memcpy(&b, src + n - 8, 8);
-    std::memcpy(dst, &a, 8); std::memcpy(dst + n - 8, &b, 8);
+    std::memcpy(dst, src, 8);
+    std::memcpy(dst + n - 8, src + n - 8, 8);
     return;
   }
   if (n >= 4) {

@@ -170,6 +170,10 @@ class UVPP_API FileSink final : public Sink {
     std::string cache_dir;  ///< mmap 文件目录；空 = 目标目录/文件所在目录
     std::chrono::milliseconds flush_interval{500};  ///< 后台刷盘间隔；0 = 仅按需/手动 Flush
     bool sync_flush = false;   ///< true：每次刷盘后 msync，覆盖掉电/OS 崩溃
+    /// true：真正的单次拷贝落盘——直接 mmap 最终 .log 文件并就地写入，跳过隐藏 WAL 的
+    /// 二次 pwrite 拷贝（崩溃时文件内容仍在 MAP_SHARED 页缓存中；配合 sync_flush 可落盘）。
+    /// 默认 false 保持隐藏 WAL + 批量 pwrite 的既有语义。
+    bool zero_copy = false;
     bool prefault = true;      ///< 新建 mmap 时预热环形区页表
   };
 
@@ -186,8 +190,8 @@ class UVPP_API FileSink final : public Sink {
  private:
   friend int detail::FastWriteFileImpl(void*, Level, std::string_view, std::string_view) noexcept;
   struct Impl;
-  explicit FileSink(std::unique_ptr<Impl> impl) noexcept;
-  std::unique_ptr<Impl> impl_;
+  explicit FileSink(std::shared_ptr<Impl> impl) noexcept;
+  std::shared_ptr<Impl> impl_;
 };
 
 // ---------------------------------------------------------------------------

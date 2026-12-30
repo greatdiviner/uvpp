@@ -1634,7 +1634,7 @@ uvpp::log::Info("net.kcp", "conv migrated");  // 自动带出上下文字段与�
 - **目的地（仅两种）**：
   - `ConsoleSink`：平台控制台输出。`ConsoleTarget::kAuto`（默认）在 Android 用 logcat、iOS 用 os_log，Windows/Linux/macOS 及 `stream_override` 用标准输出/错误流；TTY 自动颜色，每行自动补换行并刷新。
   - `FileSink`：唯一的落盘目的地，**只采用平铺配额布局**，所有日志文件直接写入一个目录（无子目录）：
-    `<directory>/<module>.<process>.<yyyymmdd>.<seq>.log`。写路径先格式化并追加到 mmap 环形 WAL，后台线程按 `flush_interval`（默认 500ms）刷入归档文本；环满时同步刷盘腾空间后重试，**不丢弃任何一行**；进程崩溃后下次 `FileSink::Create` 自动校验并恢复 WAL 中未刷帧。`sync_flush=true` 时额外 `msync` 覆盖掉电/OS 崩溃。`WriteBatch(span<const Record>)` 按条写入并走同一套无损路径；`Flush()` 刷 WAL 并等待后台压缩队列排空。
+    `<directory>/<module>.<process>.<yyyymmdd>.<seq>.log`。写路径先格式化并追加到 mmap 环形 WAL，后台线程按 `flush_interval`（默认 500ms）刷入归档文本；环满时同步刷盘腾空间后重试，**不丢弃任何一行**；进程崩溃后下次 `FileSink::Create` 自动校验并恢复 WAL 中未刷帧。`sync_flush=true` 时额外 `msync` 覆盖掉电/OS 崩溃。`zero_copy=true`（或 `flush_each/sync_flush`）改用 direct mmap 直接写最终 `.log`，省去隐藏 WAL 的二次 `pwrite` 拷贝；格式化输出在容量足够时直接格式化进 WAL/最终文件 mmap，不再经过临时缓冲二次拷贝。`WriteBatch(span<const Record>)` 按条写入并走同一套无损路径；`Flush()` 排空后台压缩队列（必要时由调用线程直接完成排队/在途归档任务）。
   - 自定义 `ByteSink` + `LoggerConfig` 仍可直接接入 `Logger::Configure`，但不再提供 `AsyncSink`/`MultiSink`/`CallbackSink`/独立平台 Sink/MmapSink。
 - **平铺配额**：`file_bytes`（默认 1 MiB）写满后切换下一序号（`.2.log`、`.3.log`……），跨本地日期重新从当日序号递增；`quota_bytes`（默认 3 MiB）按每个 module×process 独立统计活跃 `.log`，超限从最旧文件回收。`compress_old=true`（默认）按 `archive_format` 压缩为 `.log.zip`（默认）或 `.log.gz`，`max_archives` 限制保留归档数（0=不限）；`compress_old=false` 直接删除。`async_compress=true`（默认）后台异步压缩，`Flush()` 等待队列排空。mmap 文件为输出目录下隐藏文件 `.<module>.<process>.mmap`（`cache_dir` 可覆盖目录）。
 - **热路径**：`Logger::Log` 缓存进程号（POSIX 下 fork 子进程自动失效重取）；`FileSink::Write` 格式化后直接写 mmap 环形 WAL，后台批量刷入平铺归档。

@@ -69,6 +69,7 @@ void WarmGzipCompressionThread();
 struct CompressionJob {
   void* owner = nullptr;
   void (*step)(void*) = nullptr;
+  std::shared_ptr<void> keep_alive;
 };
 class CompressionExecutor {
  public:
@@ -110,14 +111,17 @@ class CompressionExecutor {
     }
   }
 
-  void Post(void* owner, void (*step)(void*)) {
+  void Post(void* owner, void (*step)(void*),
+            std::shared_ptr<void> keep_alive = nullptr) {
     if (failed_) {
-      std::thread([owner, step] { step(owner); }).detach();
+      std::thread([owner, step, keep = std::move(keep_alive)] {
+        step(owner);
+      }).detach();
       return;
     }
     {
       std::lock_guard<std::mutex> lock(queue_mutex_);
-      queue_.push_back(CompressionJob{owner, step});
+      queue_.push_back(CompressionJob{owner, step, std::move(keep_alive)});
     }
     queue_cv_.notify_one();
   }
@@ -788,7 +792,7 @@ bool TruncateFd(int fd, std::uint64_t size) noexcept {
 }
 }  // namespace
 
-struct FileSink::Impl {
+struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
   struct ClosedFile {
     std::string path;
     std::uint64_t size = 0;
@@ -840,9 +844,14 @@ struct FileSink::Impl {
   std::map<std::string, std::uint64_t> max_seq_by_date_;
   Stats stats_;
 
+  struct CompressionTask {
+    ClosedFile file;
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> done{false};
+  };
   std::condition_variable compress_cv;
-  std::deque<ClosedFile> compress_queue;
-  std::uint64_t compress_in_flight = 0;
+  std::deque<std::shared_ptr<CompressionTask>> compress_queue;
+  std::vector<std::shared_ptr<CompressionTask>> compress_inflight;
   bool compress_scheduled = false;
 
   Impl() = default;
@@ -1141,7 +1150,8 @@ struct FileSink::Impl {
     }
     if (!options.prefault) return;
     char* map = s.map.load(std::memory_order_relaxed);
-    if (map == nullptr || file_bytes < (64u << 10)) return;
+    // 小文件（<=1 MiB）写满仅几十个页，线程创建/销毁本身比页错误更贵，直接内联写触发即可。
+    if (map == nullptr || file_bytes <= (1u << 20)) return;
     const std::size_t limit = std::min<std::size_t>(file_bytes, 8u << 20);
     s.prefault_stop.store(false, std::memory_order_relaxed);
     s.prefault_worker = std::thread([&s, map, limit]() {
@@ -1177,46 +1187,141 @@ struct FileSink::Impl {
   void ScheduleCompressionLocked() {
     if (compress_scheduled || compress_queue.empty()) return;
     compress_scheduled = true;
+    std::shared_ptr<Impl> keep = weak_from_this().lock();
     GlobalCompressionExecutor().Post(this, +[](void* p) {
       static_cast<Impl*>(p)->ProcessCompressionJobs();
-    });
+    }, std::static_pointer_cast<void>(keep));
   }
 
   void ProcessCompressionJobs() noexcept {
     std::unique_lock<std::mutex> lock(control_mutex);
-    while (!compress_queue.empty()) {
-      ClosedFile task = std::move(compress_queue.front());
-      compress_queue.pop_front();
-      ProcessCompressionTaskLocked(lock, std::move(task));
+    for (;;) {
+      std::shared_ptr<CompressionTask> task;
+      {
+        if (!compress_queue.empty()) {
+          task = std::move(compress_queue.front());
+          compress_queue.pop_front();
+        }
+      }
+      if (!task) {
+        compress_scheduled = false;
+        compress_cv.notify_all();
+        return;
+      }
+      compress_inflight.push_back(task);
+      lock.unlock();
+      RunCompressionTask(task, false);
+      lock.lock();
     }
-    compress_scheduled = false;
+  }
+
+  // 压缩可被 Flush/Close 抢占：取消者在本线程直接完成该任务；原后台线程即使被宿主
+  // 延迟唤醒，也只会丢弃自己的临时文件，不再阻塞 Flush 尾延迟。
+  void RunCompressionTask(const std::shared_ptr<CompressionTask>& task, bool force) noexcept {
+    if ((!force && task->cancelled.load(std::memory_order_acquire)) ||
+        task->done.load(std::memory_order_acquire)) {
+      FinishTaskUnderLock(task);
+      return;
+    }
+    const ArchiveFormat format = options.archive_format;
+    static std::atomic<std::uint64_t> seq{0};
+    const std::string target =
+        task->file.path + (format == ArchiveFormat::kGzip ? ".gz" : ".zip");
+    const std::string tmp =
+        target + ".part." + std::to_string(static_cast<unsigned long>(::getpid())) + "." +
+        std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+    const bool compressed = WriteArchiveFile(format, task->file.path, tmp);
+    if (!compressed) {
+      std::remove(tmp.c_str());
+      std::unique_lock<std::mutex> lock(control_mutex);
+      if (!task->done.exchange(true, std::memory_order_acq_rel)) {
+        ++stats_.compress_failed;
+        closed_files_.push_back(task->file);
+        closed_bytes_ += task->file.size;
+        SortClosedLocked();
+      }
+      EraseInflightLocked(task);
+      compress_cv.notify_all();
+      return;
+    }
+    std::unique_lock<std::mutex> lock(control_mutex);
+    if (!force && task->cancelled.load(std::memory_order_acquire)) {
+      lock.unlock();
+      std::remove(tmp.c_str());
+      FinishTaskUnderLock(task);
+      return;
+    }
+    if (task->done.exchange(true, std::memory_order_acq_rel)) {
+      lock.unlock();
+      std::remove(tmp.c_str());
+      FinishTaskUnderLock(task);
+      return;
+    }
+    bool published = false;
+#if defined(_WIN32)
+    (void)std::remove(target.c_str());
+    published = (::MoveFileExA(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING) != 0);
+#else
+    published = (::rename(tmp.c_str(), target.c_str()) == 0);
+#endif
+    if (published) {
+      std::remove(task->file.path.c_str());
+      archives_.push_back(ArchiveFile{target, task->file.date, task->file.seq});
+      SortArchivesLocked();
+      ++stats_.compressed;
+      stats_.archive_bytes += task->file.size;
+      PurgeArchivesLocked();
+    } else {
+      std::remove(tmp.c_str());
+      ++stats_.compress_failed;
+      closed_files_.push_back(task->file);
+      closed_bytes_ += task->file.size;
+      SortClosedLocked();
+    }
+    EraseInflightLocked(task);
     compress_cv.notify_all();
   }
 
-  // 调用方须持有 control_mutex；压缩期间临时释放，完成后重新加锁并更新统计。
-  void ProcessCompressionTaskLocked(std::unique_lock<std::mutex>& lock, ClosedFile task) noexcept {
-    ++compress_in_flight;
-    const ArchiveFormat format = options.archive_format;
-    lock.unlock();
-    const std::string target =
-        task.path + (format == ArchiveFormat::kGzip ? ".gz" : ".zip");
-    const bool ok = WriteArchiveFile(format, task.path, target);
-    if (ok) std::remove(task.path.c_str());
-    lock.lock();
-    --compress_in_flight;
-    if (ok) {
-      archives_.push_back(ArchiveFile{target, task.date, task.seq});
-      SortArchivesLocked();
-      ++stats_.compressed;
-      stats_.archive_bytes += task.size;
-      PurgeArchivesLocked();
-    } else {
-      ++stats_.compress_failed;
-      closed_files_.push_back(task);
-      closed_bytes_ += task.size;
-      SortClosedLocked();
-    }
+  void FinishTaskUnderLock(const std::shared_ptr<CompressionTask>& task) noexcept {
+    std::unique_lock<std::mutex> lock(control_mutex);
+    EraseInflightLocked(task);
     compress_cv.notify_all();
+  }
+
+  void EraseInflightLocked(const std::shared_ptr<CompressionTask>& task) noexcept {
+    auto it = std::find(compress_inflight.begin(), compress_inflight.end(), task);
+    if (it != compress_inflight.end()) compress_inflight.erase(it);
+  }
+
+  // Flush/Close：取消并亲自完成排队与在途任务（POSIX 下源文件可按打开 fd 安全读取）；
+  // 后台线程若仍被抢占，恢复后只清理自身临时文件，不影响 Flush 返回与对象生命周期。
+  void DrainCompressionLocked(std::unique_lock<std::mutex>& lock) noexcept {
+#if defined(_WIN32)
+    // Windows 不允许在读取方仍持有源文件时删除源文件，沿用等待后台线程排空。
+    if (compress_scheduled || !compress_queue.empty() || !compress_inflight.empty()) {
+      compress_cv.wait(lock, [this] {
+        return !compress_scheduled && compress_queue.empty() && compress_inflight.empty();
+      });
+    }
+#else
+    (void)lock;
+    std::vector<std::shared_ptr<CompressionTask>> tasks;
+    while (!compress_queue.empty()) {
+      tasks.push_back(std::move(compress_queue.front()));
+      compress_queue.pop_front();
+    }
+    for (auto& t : compress_inflight) {
+      t->cancelled.store(true, std::memory_order_release);
+      tasks.push_back(t);
+    }
+    compress_scheduled = false;
+    lock.unlock();
+    for (auto& t : tasks) {
+      RunCompressionTask(t, true);
+    }
+    lock.lock();
+    compress_cv.notify_all();
+#endif
   }
 
   void EnforceQuotaLocked(std::uint64_t active_bytes) noexcept {
@@ -1227,7 +1332,9 @@ struct FileSink::Impl {
       closed_bytes_ -= old.size;
       if (options.compress_old) {
         if (options.async_compress && compress_queue.size() < 64) {
-          compress_queue.push_back(std::move(old));
+          auto task = std::make_shared<CompressionTask>();
+          task->file = std::move(old);
+          compress_queue.push_back(std::move(task));
           ScheduleCompressionLocked();
           continue;
         }
@@ -1506,6 +1613,58 @@ struct FileSink::Impl {
     return 0;
   }
 
+  static constexpr int kDirectFormatFallback = -0x7fff0001;
+
+  // 格式化输出直接写入最终存储区（默认模式的 WAL mmap 或 direct_mmap 的最终 .log 映射），
+  // 省去“先写线程栈/TLS 临时缓冲再 memcpy 进环”的一次完整数据拷贝。
+  // 当剩余容量不足（接近轮转/环满边界）时返回 fallback，由旧路径负责 Flush/轮转后重试。
+  int TryFormatDirect(const Record& record) noexcept {
+    if (closed_atomic_.load(std::memory_order_acquire)) return UV_EBADF;
+    if (format_cap == 0 || format_cap > file_bytes) return kDirectFormatFallback;
+    const std::uint32_t tid = ThreadIndex();
+    if (tid >= kSlotCount) return kDirectFormatFallback;
+    ThreadSlot& slot = SlotFor(tid);
+    if (!direct_mmap) {
+      std::lock_guard<SpinMutex> sl(slot.io_lock);
+      if (!slot.has_file || slot.wal == nullptr) return kDirectFormatFallback;
+      const std::uint64_t pos = slot.pos.load(std::memory_order_relaxed);
+      if (pos + format_cap > file_bytes) return kDirectFormatFallback;
+      if (slot.wal_len + format_cap > slot.wal_cap) return kDirectFormatFallback;
+      char* dst = slot.wal + slot.wal_len;
+      std::size_t written = 0;
+      const int fmt_rc = formatter->Format(
+          record, std::span<char>(dst, format_cap), &written);
+      if (fmt_rc != 0) return fmt_rc;
+      if (written + 1 > format_cap) return UV_EMSGSIZE;
+      dst[written] = '\n';
+      slot.wal_len += written + 1;
+      slot.pos.store(pos + written + 1, std::memory_order_relaxed);
+      slot.written.store(slot.written.load(std::memory_order_relaxed) + 1,
+                         std::memory_order_relaxed);
+      return 0;
+    }
+    char* map = slot.map.load(std::memory_order_acquire);
+    if (map == nullptr) return kDirectFormatFallback;
+    const std::uint64_t pos = slot.pos.load(std::memory_order_relaxed);
+    if (pos + format_cap > file_bytes) return kDirectFormatFallback;
+    std::size_t written = 0;
+    const int fmt_rc = formatter->Format(
+        record, std::span<char>(map + pos, format_cap), &written);
+    if (fmt_rc != 0) return fmt_rc;
+    if (written + 1 > format_cap) return UV_EMSGSIZE;
+    map[pos + written] = '\n';
+    slot.pos.store(pos + written + 1, std::memory_order_relaxed);
+    slot.written.store(slot.written.load(std::memory_order_relaxed) + 1,
+                       std::memory_order_relaxed);
+    if (options.flush_each &&
+        (options.sync_flush || options.compress_old ||
+         (options.quota_bytes != 0 && options.quota_bytes <= (1u << 20)))) {
+      std::unique_lock<std::mutex> lock(control_mutex);
+      FlushLocked(lock);
+    }
+    return 0;
+  }
+
   UVPP_LOG_ALWAYS_INLINE int AppendLineWal(const char* data, std::size_t len, bool add_newline,
                     std::uint32_t tid) noexcept {
     const std::size_t total = len + (add_newline ? 1 : 0);
@@ -1690,11 +1849,7 @@ struct FileSink::Impl {
     }
     const std::uint64_t active = ActiveShardBytesLocked();
     EnforceQuotaLocked(active);
-    if (compress_scheduled || !compress_queue.empty() || compress_in_flight > 0) {
-      compress_cv.wait(lock, [this] {
-        return !compress_scheduled && compress_queue.empty() && compress_in_flight == 0;
-      });
-    }
+    DrainCompressionLocked(lock);
     if (direct_mmap && options.sync_flush) {
       for (std::uint32_t i = 0; i < kSlotCount; ++i) {
         ThreadSlot* sp = static_cast<ThreadSlot*>(slots_[i].load(std::memory_order_acquire));
@@ -1713,7 +1868,7 @@ struct FileSink::Impl {
   }
 };
 
-FileSink::FileSink(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+FileSink::FileSink(std::shared_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 FileSink::~FileSink() {
   detail::UnregisterFastSink(this);
   Close();
@@ -1733,9 +1888,9 @@ Result<std::shared_ptr<FileSink>> FileSink::Create(Options options) {
                                     options.include_empty, options.max_record_bytes);
   if (fmt_rc != 0) return uvpp::Error(fmt_rc);
 
-  auto impl = std::make_unique<Impl>();
+  auto impl = std::make_shared<Impl>();
   impl->options = options;
-  impl->direct_mmap = options.flush_each || options.sync_flush;
+  impl->direct_mmap = options.flush_each || options.sync_flush || options.zero_copy;
   impl->formatter = formatter;
   impl->message_only = formatter != nullptr && formatter->IsMessageOnly();
   impl->format_cap = std::max<std::size_t>(options.max_record_bytes, 256) + 1024;
@@ -1802,6 +1957,11 @@ int FileSink::Write(const Record& record) noexcept {
     const int rc = impl.AppendLine(record.message.data(), record.message.size(), true);
     if (rc != 0) impl.NoteFailure();
     return rc;
+  }
+  const int direct_rc = impl.TryFormatDirect(record);
+  if (direct_rc != Impl::kDirectFormatFallback) {
+    if (direct_rc != 0) impl.NoteFailure();
+    return direct_rc;
   }
   UVPP_LOG_TLS thread_local std::vector<char> format_buf;
   if (format_buf.size() < impl.format_cap) format_buf.resize(impl.format_cap);
@@ -1891,13 +2051,7 @@ void FileSink::Close() noexcept {
       if (p != nullptr) finalize_slot(*p);
     }
     finalize_slot(impl.overflow_slot_);
-    while (impl.compress_scheduled || !impl.compress_queue.empty() ||
-           impl.compress_in_flight > 0) {
-      if (!impl.compress_queue.empty() && !impl.compress_scheduled) {
-        impl.ScheduleCompressionLocked();
-      }
-      impl.compress_cv.wait(lock);
-    }
+    impl.DrainCompressionLocked(lock);
   }
 }
 
@@ -1928,7 +2082,8 @@ FileSink::Stats FileSink::stats() const noexcept {
   out.deleted = impl.stats_.deleted;
   out.archives_removed = impl.stats_.archives_removed;
   out.compress_failed = impl.stats_.compress_failed;
-  out.pending_compressions = static_cast<std::uint64_t>(impl.compress_queue.size() + impl.compress_in_flight);
+  out.pending_compressions = static_cast<std::uint64_t>(
+      impl.compress_queue.size() + impl.compress_inflight.size());
   const std::uint64_t active_shards_bytes = impl.ActiveShardBytesLocked();
   out.active_bytes = impl.closed_bytes_ + active_shards_bytes;
   out.active_files = static_cast<std::uint64_t>(impl.closed_files_.size()) +

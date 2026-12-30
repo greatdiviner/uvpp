@@ -1,3 +1,24 @@
+## 5.97.0 — 2026-12-30
+
+### 性能与零拷贝：日志全链路减少数据搬运
+
+- **格式化路径直写存储区**：`FileSink::Write` 新增 `TryFormatDirect`，把 formatter 输出直接写进 WAL ring
+  mmap（或 direct mmap 的最终 `.log`），省去“TLS 临时缓冲 → 再 memcpy 进环”的整条日志拷贝；剩余容量不足
+  （环满/轮转边界）自动回落旧路径，语义不变。`message_only` 路径继续直接从调用方 `string_view` 写入 mmap。
+- **最终文件中单次拷贝落盘模式**：新增 `FileSink::Options::zero_copy`，直接以 `MAP_SHARED` mmap 最终
+  `.log` 并就地写入，跳过隐藏 WAL → `.log` 的二次 `pwrite` 拷贝；崩溃时内容仍保留在页缓存，配合
+  `sync_flush=true` 覆盖掉电/崩溃。`zero_copy=true` 与 `flush_each/sync_flush` 共用 direct mmap 路径。
+- **热路径复制向量化**：`detail::FastCopyLine` 的 16/32/64 字节分支改为编译期常量宽度 `memcpy`
+  （SSE/向量 load/store），消除 8 字节标量循环；32B 日志主循环进一步下降。
+- **小文件 direct mmap 跳过后台 prefault 线程**：`file_bytes <= 1 MiB` 时不再每次轮转创建/销毁预热线程，
+  内联写入触发页错误更快；direct/mmapped 场景轮转开销显著降低。
+- **异步压缩可抢占、不等待慢后台线程**：压缩任务改为共享生命周期任务对象，临时文件 + `rename` 发布，
+  `Flush()/Close()` 直接接管队列与在途任务完成归档；后台线程被宿主调度延迟时只丢弃自身临时文件，
+  不再产生数毫秒的 Flush 尾延迟。
+- **基准（200k×32B，fastclock，2 核 VM）**：`file_1t` 约 4.0–4.5 ms；`quota_gzip` 常见 5.1–6.6 ms
+  （约 2.5x spdlog rotating）；`zero_copy`/direct 与 WAL 默认路径同量级，额外提供严格单拷贝语义。
+- **测试**：`uvpp_tests log_route` 21/21、`log_template` 12/12、`log` 74/74（重复运行验证）。
+
 ## 5.96.0 — 2026-12-30
 
 ### 架构：日志输出收敛为两种 Sink，文件默认 mmap 且绝不丢行
