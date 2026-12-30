@@ -816,6 +816,60 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
   };
   static constexpr std::uint32_t kSlotCount = 256;
   static constexpr std::size_t kWalBytes = 65536;
+  static constexpr std::uint64_t kWalHeaderMagic = 0x5556505057414C31ULL;
+
+  static std::size_t WalUsable(const ThreadSlot& s) noexcept {
+    return s.wal_cap > detail::kFastWalHeaderBytes
+               ? s.wal_cap - detail::kFastWalHeaderBytes : 0;
+  }
+  static detail::FastWalHeader* WalHeaderOf(ThreadSlot& s) noexcept {
+    if (s.wal == nullptr || s.wal_cap < detail::kFastWalHeaderBytes) return nullptr;
+    return reinterpret_cast<detail::FastWalHeader*>(
+        s.wal + s.wal_cap - detail::kFastWalHeaderBytes);
+  }
+  static void ResetWalHeaderLocked(ThreadSlot& s, std::uint64_t base) noexcept {
+    auto* h = WalHeaderOf(s);
+    if (h == nullptr) return;
+    h->magic = kWalHeaderMagic;
+    detail::FastWalStoreValidEnd(h, 0);
+    h->base = base;
+  }
+  static void PublishWalHeaderLocked(ThreadSlot& s) noexcept {
+    auto* h = WalHeaderOf(s);
+    if (h == nullptr) return;
+    h->magic = kWalHeaderMagic;
+    h->base = s.wal_base;
+    detail::FastWalStoreValidEnd(h, s.wal_len);
+  }
+  std::uint64_t PublishedWalPosLocked(ThreadSlot& s) noexcept {
+    const std::uint64_t slot_pos = s.pos.load(std::memory_order_relaxed);
+    auto* h = WalHeaderOf(s);
+    if (h != nullptr && h->magic == kWalHeaderMagic && h->base == s.wal_base) {
+      const std::uint64_t rel =
+          std::atomic_ref<std::uint64_t>(h->valid_end).load(std::memory_order_acquire);
+      const std::uint64_t hpos = s.wal_base + rel;
+      return hpos > slot_pos ? hpos : slot_pos;
+    }
+    return slot_pos;
+  }
+  void SyncFastCursorLocked(ThreadSlot& s) noexcept {
+    if (s.wal == nullptr) return;
+    const std::uint64_t pos = PublishedWalPosLocked(s);
+    s.pos.store(pos, std::memory_order_relaxed);
+    std::uint64_t rel = pos >= s.wal_base ? pos - s.wal_base : 0;
+    const std::size_t usable = WalUsable(s);
+    if (rel > usable) rel = usable;
+    s.wal_len = static_cast<std::size_t>(rel);
+  }
+  void ResetWalWindowLocked(ThreadSlot& s, std::uint64_t new_base) noexcept {
+    s.wal_base = new_base;
+    s.wal_flushed = new_base;
+    s.wal_len = 0;
+    if (s.wal != nullptr) {
+      std::memset(s.wal, 0, WalUsable(s));
+    }
+    ResetWalHeaderLocked(s, new_base);
+  }
 
   Options options;
   bool direct_mmap = false;
@@ -974,6 +1028,8 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
       s.wal_cap = 0;
       s.wal_len = 0;
     }
+    s.wal_base = 0;
+    s.wal_flushed = 0;
     if (s.wal_fd >= 0) {
       ::close(s.wal_fd);
       s.wal_fd = -1;
@@ -1011,20 +1067,33 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
     s.wal = base;
     s.wal_cap = kWalBytes;
     s.wal_len = 0;
+    s.wal_base = 0;
+    s.wal_flushed = 0;
+    ResetWalHeaderLocked(s, 0);
     s.wal_fd = fd;
     s.wal_path = path;
     return 0;
   }
 
   int FlushWalLocked(ThreadSlot& s) noexcept {
-    if (s.wal_len == 0 || s.wal == nullptr) return 0;
-    const std::uint64_t base = s.pos.load(std::memory_order_relaxed) - s.wal_len;
+    if (s.wal == nullptr) return 0;
+    const std::uint64_t base = s.wal_base;
+    const std::uint64_t pos_snap = PublishedWalPosLocked(s);
+    std::uint64_t start_file = s.wal_flushed;
+    if (start_file < base) start_file = base;
+    if (pos_snap <= start_file) return 0;
+    const std::size_t usable = WalUsable(s);
+    std::uint64_t start_rel = start_file - base;
+    std::uint64_t end_rel = pos_snap - base;
+    if (end_rel > usable) end_rel = usable;
+    if (start_rel >= end_rel) return 0;
     const int fd = s.fd.load(std::memory_order_relaxed);
     if (fd < 0) return UV_EBADF;
+    const std::size_t len = static_cast<std::size_t>(end_rel - start_rel);
     std::size_t off = 0;
-    while (off < s.wal_len) {
-      const ssize_t n = ::pwrite(fd, s.wal + off, s.wal_len - off,
-                                 static_cast<off_t>(base + off));
+    while (off < len) {
+      const ssize_t n = ::pwrite(fd, s.wal + start_rel + off, len - off,
+                                 static_cast<off_t>(start_file + off));
       if (n <= 0) {
         if (errno == EINTR) continue;
         ++stats_.io_errors;
@@ -1032,6 +1101,7 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
       }
       off += static_cast<std::size_t>(n);
     }
+    s.wal_flushed = start_file + len;
     s.wal_len = 0;
     return 0;
   }
@@ -1060,6 +1130,7 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
         --next;
         return UV_EIO;
       }
+      ResetWalWindowLocked(s, 0);
       stats_.current_path = path;
       return 0;
     }
@@ -1111,6 +1182,7 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
         s.has_file = false;
         return UV_EIO;
       }
+      ResetWalWindowLocked(s, s.pos.load(std::memory_order_relaxed));
       stats_.current_path = f.path;
       return 0;
     }
@@ -1436,19 +1508,53 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
       }
       ::close(wfd);
       payload.resize(got);
-      const std::size_t logical = LastNewlineEnd(payload.data(), payload.size());
+      std::uint64_t valid_end = 0;
+      std::uint64_t wal_base = 0;
+      bool has_hdr = false;
+      const std::size_t data_bytes =
+          got >= detail::kFastWalHeaderBytes ? got - detail::kFastWalHeaderBytes : got;
+      if (got >= detail::kFastWalHeaderBytes) {
+        detail::FastWalHeader h{};
+        std::memcpy(&h, payload.data() + data_bytes, sizeof(h));
+        if (h.magic == kWalHeaderMagic) {
+          has_hdr = true;
+          valid_end = h.valid_end;
+          wal_base = h.base;
+        }
+      }
+      std::size_t logical = 0;
+      if (has_hdr) {
+        std::size_t scan_limit = 0;
+        while (scan_limit < data_bytes && payload[scan_limit] != '\0') ++scan_limit;
+        logical = LastNewlineEnd(payload.data(), scan_limit);
+        (void)valid_end;
+      } else {
+        logical = LastNewlineEnd(payload.data(), payload.size());
+      }
       if (logical == 0) continue;
       const std::string log_path =
           path_for(module + "." + process + "." + date + "." + seq_s + ".log");
-      const int fd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-      if (fd >= 0) {
-        std::size_t off = 0;
-        while (off < logical) {
-          const ssize_t w = ::write(fd, payload.data() + off, logical - off);
-          if (w <= 0) { if (w < 0 && errno == EINTR) continue; break; }
-          off += static_cast<std::size_t>(w);
+      std::size_t skip = 0;
+      if (has_hdr) {
+        struct stat lst {};
+        if (::stat(log_path.c_str(), &lst) == 0 && S_ISREG(lst.st_mode) &&
+            static_cast<std::uint64_t>(lst.st_size) > wal_base) {
+          const std::uint64_t rel =
+              static_cast<std::uint64_t>(lst.st_size) - wal_base;
+          skip = rel < logical ? static_cast<std::size_t>(rel) : logical;
         }
-        ::close(fd);
+      }
+      if (skip < logical) {
+        const int lfd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (lfd >= 0) {
+          std::size_t off = skip;
+          while (off < logical) {
+            const ssize_t w = ::write(lfd, payload.data() + off, logical - off);
+            if (w <= 0) { if (w < 0 && errno == EINTR) continue; break; }
+            off += static_cast<std::size_t>(w);
+          }
+          ::close(lfd);
+        }
       }
       std::remove(path.c_str());
     }
@@ -1627,9 +1733,10 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
     if (!direct_mmap) {
       std::lock_guard<SpinMutex> sl(slot.io_lock);
       if (!slot.has_file || slot.wal == nullptr) return kDirectFormatFallback;
+      SyncFastCursorLocked(slot);
       const std::uint64_t pos = slot.pos.load(std::memory_order_relaxed);
       if (pos + format_cap > file_bytes) return kDirectFormatFallback;
-      if (slot.wal_len + format_cap > slot.wal_cap) return kDirectFormatFallback;
+      if (slot.wal_len + format_cap > WalUsable(slot)) return kDirectFormatFallback;
       char* dst = slot.wal + slot.wal_len;
       std::size_t written = 0;
       const int fmt_rc = formatter->Format(
@@ -1638,9 +1745,12 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
       if (written + 1 > format_cap) return UV_EMSGSIZE;
       dst[written] = '\n';
       slot.wal_len += written + 1;
-      slot.pos.store(pos + written + 1, std::memory_order_relaxed);
+      const std::uint64_t npos = pos + written + 1;
+      slot.pos.store(npos, std::memory_order_release);
+      PublishWalHeaderLocked(slot);
       slot.written.store(slot.written.load(std::memory_order_relaxed) + 1,
                          std::memory_order_relaxed);
+      detail::FastFileHotInvalidate();
       return 0;
     }
     char* map = slot.map.load(std::memory_order_acquire);
@@ -1677,6 +1787,7 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
         const int rc = InitShardLocked(s);
         if (rc != 0) return rc;
       }
+      SyncFastCursorLocked(s);
       const std::uint64_t pos = s.pos.load(std::memory_order_relaxed);
       if (pos + total > file_bytes) {
         RotateShardLocked(s);
@@ -1684,21 +1795,26 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
       }
       ThreadSlot& slot = s;
       const std::uint64_t cur = slot.pos.load(std::memory_order_relaxed);
-      if (total > slot.wal_cap || slot.wal == nullptr) {
+      const std::size_t usable = WalUsable(slot);
+      if (total > usable || slot.wal == nullptr) {
         int rc = FlushWalLocked(slot);
         if (rc != 0) return rc;
         rc = WriteFdAtLocked(slot, cur, data, len, add_newline);
         if (rc != 0) return rc;
+        slot.pos.store(cur + total, std::memory_order_relaxed);
+        ResetWalWindowLocked(slot, cur + total);
       } else {
-        if (slot.wal_len + total > slot.wal_cap) {
+        if (slot.wal_len + total > usable) {
           int rc = FlushWalLocked(slot);
           if (rc != 0) return rc;
+          ResetWalWindowLocked(slot, cur);
         }
         FastCopyLine(slot.wal + slot.wal_len, data, len);
         if (add_newline) slot.wal[slot.wal_len + len] = '\n';
         slot.wal_len += total;
+        slot.pos.store(cur + total, std::memory_order_relaxed);
+        PublishWalHeaderLocked(slot);
       }
-      slot.pos.store(cur + total, std::memory_order_relaxed);
       ++written_overflow_;
       return 0;
     }
@@ -1707,22 +1823,29 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
       {
         std::lock_guard<SpinMutex> sl(slot.io_lock);
         if (slot.has_file && slot.wal != nullptr) {
+          SyncFastCursorLocked(slot);
           const std::uint64_t pos = slot.pos.load(std::memory_order_relaxed);
           if (pos + total <= file_bytes) {
-            if (slot.wal_len + total <= slot.wal_cap) {
+            const std::size_t usable = WalUsable(slot);
+            if (slot.wal_len + total <= usable) {
               FastCopyLine(slot.wal + slot.wal_len, data, len);
               if (add_newline) slot.wal[slot.wal_len + len] = '\n';
               slot.wal_len += total;
-            } else if (total <= slot.wal_cap) {
+              slot.pos.store(pos + total, std::memory_order_relaxed);
+              PublishWalHeaderLocked(slot);
+            } else if (total <= usable) {
               int rc = FlushWalLocked(slot);
               if (rc != 0) {
                 slot.failed.store(slot.failed.load(std::memory_order_relaxed) + 1,
                                   std::memory_order_relaxed);
                 return rc;
               }
+              ResetWalWindowLocked(slot, pos);
               FastCopyLine(slot.wal + slot.wal_len, data, len);
               if (add_newline) slot.wal[slot.wal_len + len] = '\n';
               slot.wal_len += total;
+              slot.pos.store(pos + total, std::memory_order_relaxed);
+              PublishWalHeaderLocked(slot);
             } else {
               int rc = FlushWalLocked(slot);
               if (rc != 0) {
@@ -1736,10 +1859,12 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
                                   std::memory_order_relaxed);
                 return rc;
               }
+              slot.pos.store(pos + total, std::memory_order_relaxed);
+              ResetWalWindowLocked(slot, pos + total);
             }
-            slot.pos.store(pos + total, std::memory_order_relaxed);
             slot.written.store(slot.written.load(std::memory_order_relaxed) + 1,
                                std::memory_order_relaxed);
+            detail::FastFileHotInvalidate();
             return 0;
           }
         }
@@ -1773,6 +1898,7 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
   }
 
   UVPP_LOG_ALWAYS_INLINE int AppendLine(const char* data, std::size_t len, bool add_newline) noexcept {
+    detail::FastFileHotInvalidate();
     const std::size_t total = len + (add_newline ? 1 : 0);
     if (total == 0) return 0;
     if (closed_atomic_.load(std::memory_order_acquire)) return UV_EBADF;
@@ -1941,6 +2067,8 @@ Result<std::shared_ptr<FileSink>> FileSink::Create(Options options) {
     raw->fast_ctx.message_only = raw->message_only;
     raw->fast_ctx.direct_mmap = raw->direct_mmap;
     raw->fast_ctx.inline_direct = raw->direct_mmap && !raw->options.flush_each;
+    static std::atomic<std::uint64_t> cookie_seq{0};
+    raw->fast_ctx.cookie = cookie_seq.fetch_add(1, std::memory_order_relaxed) + 1;
   }
   std::shared_ptr<FileSink> sink(new FileSink(std::move(impl)));
   detail::RegisterFastSink(sink.get(), &sink->impl_->fast_ctx, detail::FastKind::kFile);
@@ -1949,6 +2077,7 @@ Result<std::shared_ptr<FileSink>> FileSink::Create(Options options) {
 
 int FileSink::Write(const Record& record) noexcept {
   if (impl_ == nullptr) return UV_EINVAL;
+  detail::FastFileHotInvalidate();
   Impl& impl = *impl_;
   if (static_cast<int>(record.level) < static_cast<int>(impl.options.level)) return 0;
   const std::string_view tag = record.tag == nullptr ? std::string_view() : std::string_view(record.tag);
@@ -1999,6 +2128,7 @@ void FileSink::Flush() noexcept {
 
 void FileSink::Close() noexcept {
   if (impl_ == nullptr) return;
+  detail::FastFileHotInvalidate();
   Impl& impl = *impl_;
   {
     std::unique_lock<std::mutex> lock(impl.control_mutex);
@@ -3404,6 +3534,7 @@ int FastWriteFileImpl(void* ctx, Level level, std::string_view tag,
 
   FileSink::Impl& impl = *static_cast<FileSink::Impl*>(
       static_cast<FastFileCtx*>(ctx)->impl);
+  detail::FastFileHotInvalidate();
   if (static_cast<int>(level) < static_cast<int>(impl.options.level)) return 0;
   if (!TagMatches(tag, impl.options.tag_prefixes)) return 0;
   if (!impl.message_only) return kFastFallback;

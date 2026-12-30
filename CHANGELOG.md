@@ -1,3 +1,17 @@
+## 5.101.0 — 2026-12-30
+
+### 性能与崩溃恢复：线程本地 WAL 游标、无锁快路径与窗口头恢复
+
+- **线程本地游标快路径**：`FastFileHotCache` 缓存当前槽位的 WAL 映射、窗口 `base/limit`、文件槽位与日志级别；
+  `Logger::LogWithFieldsAt` 增加早期预检查，命中后直接向线程独占 WAL 窗口追加整行（不再获取 `io_lock`），
+  只发布槽位 `pos`，窗口满/换片时由慢路径同步并复位窗口。
+- **WAL 窗口头与崩溃恢复**：每个隐藏 WAL 末尾保留 32 字节头（magic/base/valid_end）；窗口重置时清零数据区，
+  进程崩溃后恢复扫描按首个 NUL 截断并回放完整行，避免旧窗口残留数据被误恢复；分片轮转复用原 WAL 映射并
+  通过重命名切换隐藏文件，去掉重复 `mmap/munmap` 与页预驻留开销。
+- **基准（200k×32B，fastclock，2 核 VM，含宿主机噪声）**：`file_1t` 约 3.1–4.8 ms；`quota_gzip` 由约
+  7.1 ms 降至约 5.4 ms；`quota_direct` 约 23 ms（直写 mmap 新文件页错误受虚拟机页分配成本限制）。
+- **测试**：`uvpp_tests log_route` 21/21、`log_template` 12/12、`log` 74/74。
+
 ## 5.100.0 — 2026-12-30
 
 ### 新增：信令 Access 会话层 `signaling::AccessSessionService`（PLAN-SIGNALING §14 L3）
