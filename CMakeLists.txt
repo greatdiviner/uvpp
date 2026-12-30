@@ -2023,7 +2023,8 @@ if(UVPP_BUILD_TESTS)
     tests/unit/signaling/test_signaling_wire.cc
     tests/unit/signaling/test_access.cc
     tests/unit/signaling/test_access_session.cc
-    tests/unit/signaling/test_endpoint_list.cc)
+    tests/unit/signaling/test_endpoint_list.cc
+    tests/unit/signaling/test_push_delivery.cc)
   # v3.73 opt-in plugins: only compile the plugin test object when at least one
   # plugin switch is ON; all-OFF builds must not get an empty extra object.
   if(UVPP_DISCOVERY OR UVPP_TAP OR UVPP_SIGNAL_CHANNEL OR UVPP_RPC)
@@ -2111,6 +2112,7 @@ if(UVPP_BUILD_TESTS)
                                      tests/unit/pcdn/test_heat_redis_staging.cc
                                      tests/unit/pcdn/test_task_redis_queue.cc
                                      tests/unit/signaling/test_signaling_cluster_redis.cc
+                                     tests/unit/signaling/test_push_delivery_redis.cc
                                      tests/unit/store/test_redis_integration.cc)
   endif()
   # store::postgres 的用例只覆盖"不需要服务端"的部分（SQLSTATE 名字、Value 值语义、

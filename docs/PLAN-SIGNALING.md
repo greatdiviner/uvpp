@@ -867,3 +867,40 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 - 测试：默认构型（TLS=ON、PROTOBUF=OFF）1332 tests / 0 failed；vendored Protobuf 构型
   （TLS=OFF、INTEGRATIONS=ON）1367 tests / 0 failed。
 
+**L6 落地记录（v5.108.0）**
+
+- 新增 `include/uvpp/signaling/push_delivery.h` + `src/signaling/push_delivery.cc`，纳入
+  `uvpp/signaling.h` 伞头；CMake 加入 `UVPP_SIGNALING_SOURCES`、测试加入基础清单与
+  `if(UVPP_REDIS)` 清单；`check_layers.py` signaling 模块登记 `push_delivery`。
+- 目标与聚合：`PushRequest`（tenant/app/target/target_id/push_id/tenant_packet/seq/expire_at_ms/
+  ack_required/droppable）支持 `kPeer` 与 `kRoom`；`kTag`/`kBroadcast` 预留回 `UV_ENOTSUP`。
+  房间成员经 `PushRoomMemberProvider` 取集合、去重保序，再经 `PushRouteResolver::ResolveBatch`
+  一次批量查路由（`MemoryPushRouteResolver`；Redis `RedisPushRouteResolver` 使用 256 个一块的
+  `MGET sig:route:{peer}`），在线 peer 按 `node_id` 聚合，按 `max_batch_deliveries=32` /
+  `max_batch_bytes=512 KiB` 切批后交给 `PushNodeTransport`。离线 peer 计 `offline_targets`。
+- 断流兜底：`PushNodeTransport::Connected` 为 false 或 `Send` 失败时，批次逐条写
+  `PushFallbackStore`（`sig:deliver:{node_id}`）；`PushCoordinator::ReplayFallback` 先 Peek 再按批
+  Send，成功后按 entry id Remove，失败保留并返回错误（未连接 `UV_ENOTCONN`）。内存实现严格
+  上限 200 丢最旧；Redis `RedisPushFallbackStore` 使用 `XADD key MAXLEN 200 * payload <bytes>` +
+  `PEXPIRE 900000` + `XRANGE key - + COUNT n` + `XDEL key id...` + `DEL`，坏条目跳过。
+- ACK 账本：`PushAckLedger` 以 `(peer_id, push_id)` 为键（容量 4096、默认超时 5 s），
+  `CollectDue(now)` 到期条目 attempts+1 并延长 deadline；`PushCoordinator::RetryUnacked` 用同
+  push_id/同消息体重发，断流时同样落兜底；`HandleAck`/`HandleAckPacket`（`Ack.request_id`）
+  首次清除账本，重复 ACK 幂等并计 `duplicate_acks`；超过 `deliver.expire_at_ms` 的条目停止重投。
+- 背压/丢弃接线：`LocalPushDispatcher` 在 Access loop 线程按 `LocalConnectionTable::FindByPeer`
+  找连接，编码 `kPushDeliver` 包调 `AccessConnection::SendPacket(packet, droppable)`，直接复用
+  L2 SendQueue 高水位丢旧可丢弃/丢新/硬水位拒绝与慢消费策略；输出 accepted、dropped_new
+  （`UV_EAGAIN`）、dropped_oldest（队列丢旧可丢弃差值）、rejected（`UV_ENOSPC`）、not_online
+  （`UV_EPIPE`/无连接）、malformed、draining_rejected；DRAINING 状态拒绝新推送。
+- 测试结果：默认构型（TLS=ON、PROTOBUF=OFF、REDIS=OFF）1338 tests / 0 failed；Redis 构型（Release、PROTOBUF=OFF、REDIS=ON）1399 tests / 0 failed；vendored Protobuf 构型（Release、TLS=OFF、INTEGRATIONS=ON）1373 tests / 0 failed；`check_layers.py` 仅既有基线 `include/uvpp/transport/quic.h`，`check_include_guards.py` 282 headers OK，`check_proto_frozen.py` 10 schema OK。
+- 附带修复：`UVPP_REDIS=ON` 且 `UVPP_WIRE_PROTOBUF=OFF` 时 `heat_redis_staging.cc` 因 `kShardMetaProtoField` 被条件编译包裹且误写为 `resource::` 命名空间而编不过；现将其定义无条件置于 `include/uvpp/pcdn/resource/heat_wire_proto.h`（含 `<string_view>`）并让 Redis 版无条件 include 与引用。
+- 退出条件验证：OFF 构型 `test_push_delivery.cc` 6 项全绿（单点字段/校验、房间批量路由+按 node
+  聚合+按 peer ACK、断流兜底与重连批量重放、ACK 超时同 push_id 重投+重复 ACK 幂等、内存兜底
+  上限/删除、LocalPushDispatcher 背压与 DRAINING）；Redis 构型 `test_push_delivery_redis.cc`
+  3 项全绿（MGET 批量路由+nil 离线+错误 UV_EIO、Stream MAXLEN/TTL/XRANGE/XDEL/Clear、Coordinator
+  经 Redis 路由与兜底断流重放端到端）。
+- 偏差/后续：P0 内部节点流仍是 `PushNodeTransport` 抽象端口（测试用内存替身），P1 再接
+  gRPC/内部 RPC；房间成员来源当前为端口+内存实现（业务侧接入房间成员集合 Redis 介质由租户层
+  注入）；同房间并发请求的严格房间级串行化与 `last_seq` 缺口补拉按 §14.5 归入 L8；P0 重投由
+  调用方/定时器显式调用 `RetryUnacked(now_ms)`，loop 定时器接线留待 L7/L9 集成；`sig:conn:*`
+  与 `sig:session:*` 的 Redis 介质仍按 L3/L7 决议逐步接入。

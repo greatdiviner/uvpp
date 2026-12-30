@@ -1,3 +1,43 @@
+## 5.108.0 — 2026-12-31
+
+### 新增：推送链路 `signaling::PushCoordinator` / `LocalPushDispatcher`（PLAN-SIGNALING §14 L6）
+
+- **新增公共头**：`include/uvpp/signaling/push_delivery.h`（纳入 `uvpp/signaling.h` 伞头），实现
+  `src/signaling/push_delivery.cc`，测试 `tests/unit/signaling/test_push_delivery.cc`（6 项，OFF 构型）
+  与 `tests/unit/signaling/test_push_delivery_redis.cc`（3 项，仅 `UVPP_REDIS=ON`）。
+- **目标解析与按 node 聚合**：`PushCoordinator::Push` 支持单点（`kPeer`）与房间（`kRoom`）目标；
+  房间成员去重保序后经 `PushRouteResolver::ResolveBatch` **一次批量查路由**（Redis 实现为
+  分块 `MGET sig:route:{peer}`），按 `node_id` 聚合为 `PushNodeBatch`，按条数（默认 32）与字节
+  （默认 512 KiB）切批，填充 `PushDeliver` 的 push_id/tenant/app/peer/seq/tenant_packet/expire_at_ms
+  与 `kPushFlagAckRequired`/`kPushFlagDroppable`；`kTag`/`kBroadcast` 预留返回 `UV_ENOTSUP`。
+- **断流兜底 `sig:deliver:{node_id}`**：节点未连接或 `Send` 失败时把批次逐条写入兜底存储；
+  `ReplayFallback(node)` 在节点重连后按批次重放，仅在 `Send` 成功后按 entry id 删除（先 `Peek`
+  非破坏重放，失败保留）。内存实现严格 FIFO 上限丢最旧；Redis 实现为 Stream：
+  `XADD key MAXLEN <limit> * payload <bytes>`（默认 200）+ `PEXPIRE 900000`（15 min）+
+  `XRANGE key - + COUNT n` + `XDEL key id...` + `DEL` 清空，坏条目跳过避免堵死重放。
+- **ACK 重投账本**：`PushAckLedger` 按 `(peer_id, push_id)` 记录未 ACK 投递（容量 4096、默认超时
+  5 s），`CollectDue(now)` 到期的条目递增 attempts 并延长 deadline，`PushCoordinator::RetryUnacked`
+  重发**完全相同的 push_id 与消息体**（同房间多 peer 共享 push_id 但按 peer 分别记账）；首次
+  `HandleAck`/`HandleAckPacket`（`Ack.request_id` 为 push_id）移除账本，重复 ACK 幂等返回 false
+  并计入 `duplicate_acks`；重投时断流同样落兜底；`expire_at_ms` 到期的条目不再重投。
+- **背压/丢弃接线**：`LocalPushDispatcher` 在 Access 本节点按 `target_peer_id` 查
+  `LocalConnectionTable::FindByPeer`，将 `PushDeliver` 编码为 `kPushDeliver` 包并调用
+  `AccessConnection::SendPacket(packet, droppable)`，直接复用 L2 `SendQueue` 的 1000 条/2 MiB
+  高水位与 2000 条/4 MiB 硬水位策略；统计 accepted / dropped_new（`UV_EAGAIN`）/
+  dropped_oldest（队列丢旧可丢弃帧差值）/ rejected（`UV_ENOSPC`）/ not_online（`UV_EPIPE` 或
+  无连接）/ malformed / draining_rejected，DRAINING 状态拒绝新推送。
+- **统计与访问器**：`PushDeliveryStats`（pushes/resolved/online/offline/batches/deliveries/
+  fallback queued+replayed/redelivered/failed）、`PushAckLedgerStats`、`ack_ledger()`、`options()`；
+  `MemoryPushNodeTransport` / `MemoryPushFallbackStore` / `MemoryPushRoomMemberProvider` 供 OFF
+  构型与测试使用；Redis 版 `RedisPushRouteResolver` / `RedisPushFallbackStore` 仅在
+  `UVPP_HAS_REDIS=1` 编译。
+- **测试**：OFF 构型 6 项覆盖单点字段与请求校验、房间去重/单批路由/按 node 聚合/按 peer ACK、
+  断流兜底与重连批量重放、ACK 超时同 push_id 重投与重复 ACK 幂等、内存兜底严格上限与按 id 删除、
+  LocalPushDispatcher 队列背压与 DRAINING；Redis 构型 3 项覆盖批量 MGET 路由、Stream
+  MAXLEN/TTL/XRANGE/XDEL 与 Coordinator 端到端兜底重放。
+- **验证**：默认构型（TLS=ON、PROTOBUF=OFF、REDIS=OFF）1338 tests / 0 failed；Redis 构型（Release、PROTOBUF=OFF、REDIS=ON）1399 tests / 0 failed；vendored Protobuf 构型（Release、TLS=OFF、INTEGRATIONS=ON）1373 tests / 0 failed。
+- **附带修复**：`UVPP_REDIS=ON` 且 `UVPP_WIRE_PROTOBUF=OFF` 时 `src/pcdn/resource/heat_redis_staging.cc` 因 `kShardMetaProtoField` 定义被 `UVPP_HAS_WIRE_PROTOBUF` 包住且误写命名空间而无法编译；现将 `kShardMetaProtoField = "v2"` 移到 `include/uvpp/pcdn/resource/heat_wire_proto.h` 的无条件区域并统一引用，修复 Redis + 非 protobuf 组合构建。
+
 ## 5.107.0 — 2026-12-30
 
 ### 日志上下文协程安全：跨 `co_await`/线程迁移自动保存恢复、并发协程隔离

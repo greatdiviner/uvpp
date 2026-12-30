@@ -2538,6 +2538,39 @@ Handshake / Register / Heartbeat 三阶段；`AccessOptions::local_heartbeat=fal
 两阶段排名+冠军唯一注册、冠军注册失败按 race_ms 回退+全失败关流、熔断跳过+半开恢复、好马探测不注册
 与三连优切换）。
 
+### 推送链路（`include/uvpp/signaling/push_delivery.h`，L6 v5.108.0）
+
+`uvpp::signaling::PushCoordinator` 把业务 Push 请求解析为目标 peer（单点/房间成员）→ 批量查路由 →
+按 `node_id` 聚合 `PushDeliver` 批次 → 经节点流发送；断流/发送失败落 `sig:deliver:{node_id}` 兜底，
+重连用 `ReplayFallback` 重放；`PushAckLedger` 按 `(peer_id, push_id)` 跟踪未 ACK 投递并在超时后以
+相同 push_id/消息体重投。`LocalPushDispatcher` 在 Access 节点侧把批次写入本地连接发送队列。
+
+| 接口/类型 | 说明 |
+| --- | --- |
+| `PushDeliveryKeys` | `Deliver(node_id)` → `sig:deliver:{node}`；`Route(peer_id)` → `sig:route:{peer}` |
+| `PushRequest` | tenant_id/app_id/target(`kPeer`/`kRoom`，`kTag`/`kBroadcast` 预留 `UV_ENOTSUP`)/target_id/push_id/tenant_packet/seq/expire_at_ms/ack_required/droppable；空 push_id/target_id → `UV_EINVAL` |
+| `PushResponse` | resolved_peers/online_targets/offline_targets/aggregated_nodes/batches_sent/deliveries_sent/fallback_queued/dropped/failed/duplicate_push_ids/fallback_used |
+| `PushDeliveryOptions` | fallback_ttl=15min、fallback_limit=200、max_batch_deliveries=32、max_batch_bytes=512KiB、ack_timeout=5s、ack_max_entries=4096、keys |
+| `PushRouteResolver` / `MemoryPushRouteResolver` | `ResolveBatch(peer_ids) -> map<peer, PushRoute{peer_id,node_id}>`；缺失 peer 视为离线（不报错）；房间目标必须一次批量解析 |
+| `PushRoomMemberProvider` / `MemoryPushRoomMemberProvider` | `Members(room_id)`；Coordinator 对成员去重并保持首次出现顺序 |
+| `PushNodeTransport` / `MemoryPushNodeTransport` | `Connected(node)`、`Send(node, vector<PushDeliver>)`；内存替身提供 `SetConnected`/`SetFailNext`/`batches()` 供测试 |
+| `PushFallbackStore` / `MemoryPushFallbackStore` | `Append(node, deliver)`、`Peek(node, limit)`（非破坏）、`Remove(node, entry_ids)`、`Clear(node)`；内存实现严格上限丢最旧，entry_id 从 1 递增 |
+| `PushAckLedger` | `Track(deliver, node_id, now_ms)`（同 `(peer,push_id)` 重复返回 false）、`Ack(peer, push_id)`（首次 true；重复 ACK 幂等 false 计 duplicate_acks）、`Contains`、`CollectDue(now, limit)`（过期 `expire_at_ms` 丢弃；到期条目 attempts+1、deadline 顺延）、`Remove`/`Clear`/`size()`/`stats()` |
+| `PushCoordinator::Create(options, routes, rooms, transport, fallback={})` | 校验 routes/transport 非空；rooms 仅房间目标需要；fallback 可为空（断流计 failed） |
+| `Push(request, now_ms=0)` | 单点/房间展开 → 批量路由 → 按 node 聚合并按条数/字节切批；成功发送记入 ACK 账本（仅 `kPushFlagAckRequired`）；断流/失败逐条落兜底（不记账，重放成功后才记账）；`kTag`/`kBroadcast` → `UV_ENOTSUP` |
+| `ReplayFallback(node, now_ms=0)` | 未连接返回 `UV_ENOTCONN` 保留兜底；按批 `Send` 成功后 `Remove` 对应 entry id；返回 `PushFlushResult{replayed,batches_sent,duplicate_push_ids}` |
+| `RetryUnacked(now_ms, limit=64)` | 取到期未 ACK 条目，用原 `PushDeliver`（同 push_id/body）重发；断流落兜底；返回 `PushRedeliveryReport{due,redelivered,fallback_queued,failed}` |
+| `HandleAck` / `HandleAckPacket` | `HandleAck(peer, push_id)`；`HandleAckPacket(peer, Ack)` 用 `Ack.request_id` 作为 push_id；返回是否首次确认 |
+| `LocalPushDispatcher` | 构造接收 `const LocalConnectionTable*`；`SetDraining`/`draining`；`DeliverBatch(deliveries)` 同步编码 `kPushDeliver` 并调 `AccessConnection::SendPacket(packet, droppable)`，返回 `LocalPushBatchResult{total,accepted,dropped_new,dropped_oldest,rejected,not_online,malformed,draining_rejected}`；收到 `UV_EAGAIN` 计 dropped_new、`UV_ENOSPC` 计 rejected、`UV_EPIPE` 计 not_online；DRAINING 拒绝全部批次 |
+| `RedisPushRouteResolver`（`UVPP_HAS_REDIS=1`） | `Create(executor/client, keys={})`；按 256 个一块发送 `MGET sig:route:{peer}`，nil 视为离线，error reply → `UV_EIO` |
+| `RedisPushFallbackStore`（`UVPP_HAS_REDIS=1`） | `Create(executor/client, keys={}, limit=200, ttl=15min)`；`XADD key MAXLEN limit * payload <bytes>` + `PEXPIRE ttl_ms` + `XRANGE key - + COUNT n` + `XDEL key id...` + `DEL`；Peek 跳过无法解码的坏条目 |
+
+用例：`tests/unit/signaling/test_push_delivery.cc`（6 项：单点与校验、房间聚合与按 peer ACK、
+断流兜底与重放、ACK 超时同 push_id 重投与重复 ACK 幂等、内存兜底上限/删除、
+LocalPushDispatcher 背压与 DRAINING）；`tests/unit/signaling/test_push_delivery_redis.cc`（3 项，仅
+`UVPP_REDIS=ON`：批量 MGET 路由、Stream MAXLEN/TTL/XRANGE/XDEL/Clear、Coordinator 经 Redis
+路由+兜底端到端）。
+
 ### 接入点调度（`include/uvpp/signaling/endpoint_list.h`，L4 v5.102.0）
 
 `uvpp::signaling::EndpointList` 把节点快照投影为按 region/isp 分组、版本单调、HMAC 签名的客户端

@@ -13,6 +13,19 @@
 
 #include <uvpp/pcdn/resource/heat_aggregate.h>
 
+#include <string_view>
+
+namespace uvpp {
+namespace pcdn {
+namespace heat {
+
+/// 分片元数据副本在 Redis HASH 里的字段名（v2；即使 WIRE_PROTOBUF=OFF 也要用于跳过旧读）。
+inline constexpr std::string_view kShardMetaProtoField = "v2";
+
+}  // namespace heat
+}  // namespace pcdn
+}  // namespace uvpp
+
 #if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
 
 #include <cstddef>
@@ -29,8 +42,6 @@ namespace uvpp {
 namespace pcdn {
 namespace heat {
 
-/// 分片元数据副本在 Redis HASH 里的字段名。
-inline constexpr std::string_view kShardMetaProtoField = "v2";
 /// 单条上报上限（4 MiB，与资源面消息上限同一把尺子）。
 inline constexpr std::size_t kHeatReportMaxBytes = 4u << 20;
 

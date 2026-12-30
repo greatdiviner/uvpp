@@ -4,9 +4,7 @@
 
 #include <uvpp/pcdn/resource/heat_redis_staging.h>
 
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
 #include <uvpp/pcdn/resource/heat_wire_proto.h>
-#endif
 
 #if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
 
@@ -383,7 +381,7 @@ Task<Result<ShardMeta>> RedisHeatStaging::Meta(std::uint32_t shard) {
 #if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
   // 新值优先：`v2` 在就按 protobuf 解，没有才回落文本字段（旧写新读）。
   for (std::size_t i = 0; i + 1 < items.size(); i += 2) {
-    if (items[i].View() != resource::kShardMetaProtoField) continue;
+    if (items[i].View() != kShardMetaProtoField) continue;
     const std::string_view raw = items[i + 1].View();
     auto decoded = resource::DecodeShardMetaProto(std::span<const std::uint8_t>(
         reinterpret_cast<const std::uint8_t*>(raw.data()), raw.size()));
@@ -394,7 +392,7 @@ Task<Result<ShardMeta>> RedisHeatStaging::Meta(std::uint32_t shard) {
 #endif
   for (std::size_t i = 0; i + 1 < items.size(); i += 2) {
     const std::string_view field = items[i].View();
-    if (field == resource::kShardMetaProtoField) continue;  // 副本字段不是 U64 文本，跳过
+    if (field == kShardMetaProtoField) continue;  // 副本字段不是 U64 文本，跳过
     const auto value = ParseU64(items[i + 1].View());
     if (!value) continue;
     if (field == "t60") meta.tick_60s = *value;
@@ -419,7 +417,7 @@ Task<Result<void>> RedisHeatStaging::SetMeta(std::uint32_t shard, const ShardMet
   // 双写：同一个 HSET 里再挂一份 protobuf 副本。老副本读文本字段，新副本读 `v2`，
   // 一次 RTT、原子，滚动升级期间不会出现"tick 时钟丢了"这种不可恢复的错。
   if (auto encoded = resource::EncodeShardMetaProto(meta); encoded) {
-    hset.Arg(std::string(resource::kShardMetaProtoField));
+    hset.Arg(std::string(kShardMetaProtoField));
     hset.Arg(std::string(reinterpret_cast<const char*>(encoded->data()), encoded->size()));
   }
 #endif

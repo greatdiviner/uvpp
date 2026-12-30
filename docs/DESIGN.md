@@ -6243,3 +6243,31 @@ Handshake/Register 实现直接基于 `Stream` 与 L1 `signaling_wire` 编解码
 1332 tests、vendored Protobuf 构型 1367 tests 全绿。好马结果接入重连候选排序/亲和加权、熔断
 与质量样本跨进程共享留待后续接入面批次。
 
+### v5.108.0：推送链路与断流兜底（PLAN-SIGNALING §14 L6）
+
+L6 补齐 Signaling→Access 的 P0 推送链路：`PushCoordinator` 先把目标展开成 peer 集合（单点直接
+使用 target_id，房间经 `PushRoomMemberProvider` 取成员并去重保序），再用一次 `ResolveBatch` 批量查
+路由（Redis 版把 256 个 `sig:route:{peer}` 合成一条 `MGET`，避免房间扇出时逐 peer 往返），在线
+peer 按 `node_id` 聚合后按条数 32 / 字节 512 KiB 切批交给 `PushNodeTransport`。每批填充
+`PushDeliver` 的 push_id/tenant/app/peer/seq/tenant_packet/expire_at_ms 与 ACK/Droppable 标志；
+`kTag`/`kBroadcast` 留接口先回 `UV_ENOTSUP`。
+
+断流兜底不依赖节点流本身可靠：节点未连接或 Send 返回错误时，批次逐条写 `sig:deliver:{node_id}`；
+`ReplayFallback` 在重连后先非破坏 Peek、按批 Send，成功后按 Stream entry id `XDEL`/Remove，失败
+保留条目防止丢消息。Redis 实现使用 `XADD ... MAXLEN 200 * payload <bytes>`（严格限长）+ `PEXPIRE
+900000`（15 min）+ `XRANGE ... COUNT n`，坏条目跳过避免一条脏数据堵死整个队列；内存实现严格上限
+丢最旧，保证 OFF 构型和无 Redis 测试同一语义。
+
+ACK 重投账本按 `(peer_id, push_id)` 记忆未确认投递：同房间多 peer 共享 push_id 时各自独立记账，
+不会因一个 peer ACK 误删其他 peer；`RetryUnacked(now_ms)` 只重发到期条目，且必须复用原
+`PushDeliver`（同 push_id、同 seq/tenant_packet/flags），重投断流时同样落兜底；首次 ACK 移除账本，
+重复 ACK 幂等并计数，超过 `expire_at_ms` 的条目不再重投。P0 由调用方显式驱动 `RetryUnacked`
+（便于测试注入逻辑时钟），loop 定时器接线放到 L7/L9 集成。
+
+背压策略不加第二套队列：`LocalPushDispatcher` 在 Access 本节点 loop 线程按 peer 查
+`LocalConnectionTable::FindByPeer`，编码 `kPushDeliver` 包并调用
+`AccessConnection::SendPacket(packet, droppable)`，让 L2 `SendQueue`（1000 条/2 MiB 高水位、
+2000 条/4 MiB 硬水位、丢旧可丢弃帧/丢新可丢弃帧/关键帧硬水位拒绝）成为唯一执行者；dispatcher
+只负责把 `UV_EAGAIN`/`UV_ENOSPC`/`UV_EPIPE` 与队列 dropped_oldest 差值映射为运维统计，DRAINING
+状态直接拒绝新推送。3 项 OFF 测试与 3 项 Redis 测试分别覆盖上述路径（含 Redis MGET 命令形状、
+Stream MAXLEN/TTL/XRANGE/XDEL 与 Coordinator 端到端兜底重放）。
