@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <chrono>
+#include <thread>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
@@ -1019,6 +1020,48 @@ UVPP_TEST(log_route, mmap_destination_template_and_filters) {
   RemoveDir(root);
 }
 // v5.91: 统一 FileSink（mmap WAL）无损持久化与崩溃恢复验收。
+UVPP_TEST(log_route, file_sink_multithread_ring_full_never_drops_lines) {
+  const auto root = UniqueDir("mtfull");
+  CHECK_TRUE(SetProcessName("worker"));
+  FileSink::Options options;
+  options.directory = root.string();
+  options.module = "mt";
+  options.process = "worker";
+  options.pattern = "{message}";
+  options.ring_bytes = 4096;
+  options.file_bytes = 64 * 1024;
+  options.quota_bytes = 1024 * 1024;
+  options.compress_old = false;
+  options.flush_interval = std::chrono::milliseconds(0);
+  auto created = FileSink::Create(options);
+  CHECK_TRUE(created);
+  if (!created) return;
+  Logger logger(Level::kTrace, created->get());
+  const std::string payload(300, 'm');
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 2; ++t) {
+    threads.emplace_back([&, t] {
+      for (int i = 0; i < 500; ++i) {
+        CHECK_EQ(logger.Info("conn.mt", "t" + std::to_string(t) + "-" + std::to_string(i) + "-" + payload), 0);
+      }
+    });
+  }
+  for (auto& th : threads) th.join();
+  (*created)->Flush();
+  const FileSink::Stats st = (*created)->stats();
+  CHECK_EQ(st.written, std::uint64_t{1000});
+  CHECK_EQ(st.flushed, std::uint64_t{1000});
+  CHECK_EQ(st.dropped, std::uint64_t{0});
+  CHECK_EQ(st.failed, std::uint64_t{0});
+  (*created)->Close();
+  const std::string text = ReadLogFiles(root, "mt.worker.");
+  std::size_t lines = 0;
+  for (char c : text) lines += c == '\n' ? 1 : 0;
+  CHECK_EQ(lines, std::size_t{1000});
+  RemoveDir(root);
+  CHECK_TRUE(SetProcessName("main"));
+}
+
 UVPP_TEST(log_route, durable_file_sink_flat_lossless_when_ring_full) {
   const auto root = UniqueDir("durableflat");
   CHECK_TRUE(SetProcessName("worker"));

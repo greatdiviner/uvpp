@@ -624,8 +624,9 @@ struct FileSink::Impl {
     {
       std::lock_guard<std::mutex> lock(ring_mutex);
       if (header.flushed_pos < start + consumed) header.flushed_pos = start + consumed;
-      // 崩溃残留的撕裂尾帧：截断到最后一个完整帧，避免堵死环形区。
-      if (header.write_pos > start + consumed) header.write_pos = start + consumed;
+      // 注意：不截断 header.write_pos —— 其他生产者可能在本轮刷盘快照之后
+      // 又写入了新帧，截断会静默丢失这些并发写入。撕裂尾帧的截断只在
+      // 启动恢复路径 RecoverPending 中进行。
       StoreHeader();
     }
     if (options.sync_flush) {
