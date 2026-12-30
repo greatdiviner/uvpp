@@ -2943,3 +2943,41 @@ CHANGELOG.md      按版本记录的变更（3.0.0 起）
 - **可观测性（v3.61–v3.64）**：统一日志抽象、自研 mmap 日志插件、无依赖指标框架，以及 Router / 分片缓存 / ICE 的真实指标接线（见上文「日志与指标」）。
 
 各版本验收条件、设计取舍与遗留限制分别见 `docs/PLAN-SIGNALING.md`、`docs/PLAN-PCDN.md`、`docs/PLAN-HARDENING.md` 与 `docs/DESIGN.md`。
+
+### 可靠性与安全护栏（`include/uvpp/signaling/reliability.h`、`include/uvpp/signaling/guard.h`，L8 v6.6.0）
+
+| 类型 | 用途 | 关键字段 / 方法 |
+| --- | --- | --- |
+| `ReliabilityKeys` | `sig:processed:{client_msg_id}` / `sig:nonce:{hex}` 键名 | `Processed()`、`Nonce()`、`prefix` |
+| `IdempotencyStore` | 上行幂等接口（24 h） | `Begin()`、`Commit()`、`Abort()`、`Lookup()`、`PurgeExpired()` |
+| `MemoryIdempotencyStore` | 进程内参考实现 | 三态 `kNew`/`kDuplicate`/`kInFlight`，`in_flight_ttl`、`max_entries` 淘汰 |
+| `SeqWindow` | 每作用域序号窗口 / 缺口判定 | `Observe(scope, seq, now_ms)` → `SeqAdvance`；`ResetScope()`、`LastDelivered()`、`RequiresResync()` |
+| `ThreeTierRateLimiter` | 服务端 / 连接 / 租户三档令牌桶 | `Allow(conn, tenant, now_ms)` → `RateDecision{allowed, tier, retry_after_ms, code}` |
+| `NonceReplayGuard` | ±5 min nonce 防重放 | `Check()`、`CheckAt()` → `kFresh`/`kReplay`/`kExpired`/`kInvalid` |
+| `TraceIds` | `trace_id`/`span_id` 生成、解析、格式化 | `New()`、`Parse()`（含 W3C `traceparent`）、`Format()`、`ToTraceparent()`、`Ensure()` |
+| `LogRedactor` | 核心日志脱敏 | `Peer()`、`Session()`、`PacketSummary()`、`TenantPacketSummary()`（不含 payload） |
+| `SignalingGuard` | 组合准入门面 | `AdmitRegister()`、`OnTenantPacket()`、`CompleteTenantPacket()`、`FailTenantPacket()`、`ResyncScope()` |
+
+```cpp
+uvpp::signaling::SignalingGuard guard;  // 默认：连接 20/s、租户 200/s、服务端 10000/s
+
+auto admit = guard.AdmitRegister(conn_key, tenant_id, nonce, header.timestamp_ms, now_ms);
+if (!admit.allowed) {
+  // admit.error.code == RATE_LIMITED(4001) 时带 retry_after_ms；nonce 重放回 PEER_AUTH_FAILED(2001)
+  return admit.error;
+}
+
+auto outcome = guard.OnTenantPacket(scope, tenant_packet, now_ms);
+switch (outcome.seq.event) {
+  case uvpp::signaling::SeqEvent::kInOrder: {
+    auto result = Handle(tenant_packet);           // 业务
+    guard.CompleteTenantPacket(tenant_packet.header.client_msg_id, result, now_ms);
+    break;
+  }
+  case uvpp::signaling::SeqEvent::kDuplicate:      // 回放 outcome.idempotency.result
+  case uvpp::signaling::SeqEvent::kGap:            // 按 missing_from/missing_count 补拉后重放
+  case uvpp::signaling::SeqEvent::kResyncRequired: // 要求客户端全量 resync，之后 ResyncScope()
+  case uvpp::signaling::SeqEvent::kInvalid:        // 回错误
+    break;
+}
+```

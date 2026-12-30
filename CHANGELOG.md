@@ -189,6 +189,38 @@
 - **测试**：`uvpp_tests log_template` 15/15（新增默认模板直达格式与通用格式一致性测试）、`log_route` 23/23、
   `coro` 44/44、`log` 79/79 全部通过。
 
+## 6.6.0 — 2026-12-31
+
+### 新增：信令可靠性与安全护栏 `signaling::{reliability,guard}`（PLAN-SIGNALING §14 L8）
+
+- **上行幂等**：`signaling/reliability.h` 的 `IdempotencyStore` / `MemoryIdempotencyStore` 实现
+  `sig:processed:{client_msg_id}`（TTL 24 h）：`Begin()` 占位、`Commit()` 落结果、`Abort()` 释放；
+  `kNew` / `kDuplicate`（回放上次结果）/ `kInFlight`（带 `retry_after_ms`）三态，占位超
+  `in_flight_ttl`（默认 30 s）自动失效，`max_entries` 满时按最早过期淘汰。键名由
+  `ReliabilityKeys` 统一生成。
+- **序号窗口**：`SeqWindow` 为每个作用域（tenant/peer/room）维护「期望序号 + 最近 `window_frames`
+  条已收集合」，给出 `kInOrder` / `kDuplicate` / `kGap{missing_from, missing_count}` /
+  `kResyncRequired` / `kInvalid` 五类判定；早于窗口下沿或超前超过窗口 → 置 resync 标志并**持续**
+  返回 `kResyncRequired`，直到 `ResetScope()`（客户端 resync 完成）才恢复；作用域空闲
+  `ttl`（默认 5 min）回收。
+- **三档限流**：`ThreeTierRateLimiter` 按「服务端 → 连接 → 租户」顺序扣令牌桶，任一档不足回
+  `RateDecision{allowed=false, tier, retry_after_ms, code=RATE_LIMITED}`；`retry_after_ms` 由缺口除以
+  补充速率向上取整（最小 1 ms）。空 key 表示该档不跟踪；键表超上限按最久未用淘汰。
+- **nonce 防重放**：`NonceReplayGuard` ±5 min 窗口（可配），`kFresh` / `kReplay`（带剩余 TTL 的
+  `retry_after_ms`）/ `kExpired`（`CheckAt` 的请求时间戳超窗）/ `kInvalid`（长度越界）。
+- **日志脱敏与 `trace_id` 贯穿**：`LogRedactor` 对 `peer_id` / `session_id` 做加盐哈希
+  （`peer#<16 hex>`、`sess#<16 hex>`），`PacketSummary` / `TenantPacketSummary` 只输出包类型、字节数、
+  租户、序号与 `trace_id`，**不含 payload 明文**；`TraceIds` 生成 / 解析 / 格式化 32+16 hex 上下文
+  并兼容 W3C `traceparent`。
+- **组合准入**：`SignalingGuard` = 三档限流 + nonce + 幂等 + 序号窗口 + 脱敏；`AdmitRegister()` 先限流
+  再验 nonce（避免重放打满桶），`OnTenantPacket()` 先幂等后序号（重复回放结果、缺口等待补拉、
+  窗口外要求 resync），`CompleteTenantPacket()` / `FailTenantPacket()` 收尾。
+- **测试**：`tests/unit/signaling/test_signaling_guard.cc` 新增 19 项（键名、幂等 5 项、序号窗口 5 项、
+  三档限流 5 项、nonce 3 项、trace/脱敏 3 项、组合准入 4 项）。全量：默认构型 1351 tests / 0 failed；
+  Redis 与 vendored Protobuf 构型见下方验证行。
+- **口径**：`sig:nonce` / `sig:processed` 目前只有内存实现（Redis 侧键名与 TTL 已定稿，写路径随 L9
+  的 `apps/uvppd` 接线）；`sig:conn` CAS 踢线仍归 L8 之后的网关接入批次。
+
 ## 6.4.0 — 2026-12-31
 
 ### 新增：Access 排空与滚动升级 `signaling::AccessDrainer`（PLAN-SIGNALING §14 L7）

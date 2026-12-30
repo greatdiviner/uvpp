@@ -15,6 +15,8 @@ set(UVPP_SIGNALING_SOURCES
   src/signaling/endpoint_list.cc
   src/signaling/push_delivery.cc
   src/signaling/access_drain.cc
+  src/signaling/reliability.cc
+  src/signaling/guard.cc
 )
 
 set(UVPP_SIGNALING_DISCOVERY_SOURCES

@@ -6323,3 +6323,27 @@ DRAINING——把没数清当成清干净，是滚动升级里最贵的误判。
 与 S6 的分工保持不变：`ClusterDrainer` 排的是 Signaling 会话（`policy{reconnect_to}` + `bye{kMigrate}`），
 本层排的是 Access 连接（`MigrateNotify` + 本地队列 + 未 ACK 账本）。P0 单体只有前者不够、后者也不需要
 双份，P1 物理拆分后两层串联：先让连接走，再让会话走。
+
+### v6.6.0：信令可靠性与安全护栏（PLAN-SIGNALING §14 L8）
+
+L8 是横切层，不改 L2–L7 的连接状态机，只提供四个可组合的判定器 + 一个门面：
+
+1. **幂等**（`IdempotencyStore`）：`sig:processed:{client_msg_id}` 的 24 h 记录，`kNew` 才执行、
+   `kDuplicate` 回放、`kInFlight` 回 `retry_after_ms`。占位与结果共用一条记录：占位 30 s 失效，
+   结果 24 h；淘汰按最早过期。Redis 实现只在 L9 接线，本批键名/TTL 已定稿。
+2. **序号窗口**（`SeqWindow`）：`expected` 单调推进，窗口内保留已收集合用于重复判定。三类异常分开：
+   窗口内超前 → `kGap`（可补拉）；早于下沿或超前超过窗口 → `kResyncRequired`（不可补拉）；
+   `seq == 0` → `kInvalid`。resync 是**粘性**标志，避免跳号后静默接续造成永久空洞。
+3. **三档限流**（`ThreeTierRateLimiter`）：固定顺序 服务端 → 连接 → 租户，前档被拒即返回，不扣
+   后档；`retry_after_ms` 由令牌缺口除以补充速率向上取整。空 key 表示该档不跟踪，方便单测和
+   灰度期只开其中一档。
+4. **nonce + 脱敏 + trace**（`NonceReplayGuard` / `LogRedactor` / `TraceIds`）：nonce ±5 min 一次性；
+   日志只出哈希后的 `peer#`/`sess#` 与包的元信息（类型/字节/租户/序号/trace），payload 永不出现在
+   核心日志；trace 上下文支持 32+16 hex 与 W3C `traceparent`，`Ensure()` 保证下游不丢链。
+5. **门面**（`SignalingGuard`）：`AdmitRegister` 先限流后 nonce，`OnTenantPacket` 先幂等后序号。
+   顺序是刻意固定的——重放请求不能先花掉令牌桶预算；幂等命中时不再动窗口，避免「重发的包把
+   `expected` 推走」。
+
+性能与内存：全部结构是 `std::map` + 单层记录，无锁、无分配热路径外的拷贝；键表都带上限并按最久
+未用/最早过期淘汰，最坏内存可估算（幂等 65536 条、nonce 65536 条、限流桶 65536+4096，序号窗口按
+活跃作用域数 × 窗口帧数）。

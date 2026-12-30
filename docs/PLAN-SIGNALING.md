@@ -943,3 +943,40 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   导致 Redis 构型编不过，已改为全限定 `uvpp::TlsOptions`。`check_layers.py` 仅既有基线
   `include/uvpp/transport/quic.h`，`check_include_guards.py` 283 headers OK，
   `check_proto_frozen.py` 10 schema OK。
+
+**L8 落地记录（v6.6.0）**
+
+- 交付：`include/uvpp/signaling/reliability.h`、`include/uvpp/signaling/guard.h`、
+  `src/signaling/reliability.cc`、`src/signaling/guard.cc`、
+  `tests/unit/signaling/test_signaling_guard.cc`（19 项）；两个头文件都进 `uvpp/signaling.h` 伞头，
+  `check_layers.py` 的 signaling 模块清单加入 `reliability` / `guard`，CMake 走
+  `cmake/modules/signaling.cmake` 单一来源。
+- **`sig:processed` 幂等（24 h）**：`MemoryIdempotencyStore` 三态（`kNew` / `kDuplicate` /
+  `kInFlight`）。`Begin()` 占位、`Commit()` 落结果、`Abort()` 释放；占位默认 30 s 失效（请求被
+  杀也能重试）；`max_entries` 满时淘汰最早过期项。键名 `sig:processed:{client_msg_id}`。
+- **`last_seq` 缺口 / `resync_required`**：`SeqWindow` 每作用域维护期望序号 + 窗口内已收集合。
+  `seq == expected` 正常交付；窗口内重复 → `kDuplicate`；`expected < seq <= expected + window` →
+  `kGap` 并给出 `missing_from/missing_count` 供上层补拉；早于窗口下沿、或超前超过窗口 → 置
+  resync 标志并持续拒绝（即使后续序号正确），直到 `ResetScope(next_seq)`。
+- **三档限流**：`ThreeTierRateLimiter` 令牌桶，顺序固定「服务端 → 连接 → 租户」——前档被拒不扣
+  后档，避免级联扣减；被拒回 `RateDecision{allowed=false, tier, retry_after_ms, code=RATE_LIMITED}`，
+  `retry_after_ms = ceil(缺口 / 补充速率)`（最小 1 ms）。空 key 表示该档不跟踪（`AllowServer()`
+  只跑服务端档）；连接/租户桶键表超上限按最久未用淘汰。
+- **nonce 防重放（±5 min）**：`NonceReplayGuard::CheckAt()` 先按请求时间戳与本地时钟的偏差判
+  `kExpired`，再按 `kReplay` / `kFresh` 登记，`kReplay` 给出剩余 TTL 作为 `retry_after_ms`；
+  空串或长度越界 → `kInvalid`。
+- **日志脱敏 / `trace_id`**：`LogRedactor` 加盐 FNV-1a 64 哈希出 `peer#<16 hex>` / `sess#<16 hex>`；
+  `PacketSummary` 只打 `type/bytes/tenant/trace_id`，`TenantPacketSummary` 打
+  `tenant/type/seq/bytes/msg(哈希)`，两者都不含 payload；`TraceIds` 提供 `New/Parse/Format/ToTraceparent/Ensure`，
+  `Parse` 兼容 `<trace>/<span>`、`<trace>,<span>` 与 W3C `traceparent`。
+- **组合准入**：`SignalingGuard::AdmitRegister()` 先限流后 nonce（重放请求不会先打满桶），
+  `OnTenantPacket()` 先幂等后序号：重复回放上次结果、缺口不执行业务等补拉、窗口外回
+  `kSessionInvalid` 要求 resync；`CompleteTenantPacket()` / `FailTenantPacket()` / `ResyncScope()`
+  收尾。
+- 口径与后续：`sig:processed` / `sig:nonce` 本批只落内存实现，Redis 写路径与 `sig:conn` CAS 踢线
+  一并在 L9（`apps/uvppd` 接线）落地；`SignalingGuard` 目前是可选门面，`AccessSession` /
+  `SignalingService` 的强制接线也在 L9 做，避免本批改动既有连接状态机。
+- 测试结果：默认构型 1351 tests / 0 failed（其中 `test_signaling_guard` 19/19）；Redis 与
+  vendored Protobuf 构型在推送前按三树重跑记录。已知既有 flaky：
+  `log_route.mmap_flat_layout_uses_flat_quota_and_archive` 在全量高负载下偶发失败，单跑与单文件跑均通过，
+  与本批无关。
