@@ -1,3 +1,28 @@
+## 5.92.0 — 2026-12-30
+
+### 退役：registry / config 旧读路径删除（PLAN-PROTOBUF P6d，原定 5.90.0 顺延）
+
+- **registry 只读 `v2`**：`UVPP_WIRE_PROTOBUF=ON` 时 `RedisStore::Get` 不再拼 `k=v` 文本来解，
+  改走新增的 `registry::DecodeStoredRecordFields(span<const string_view>)`（`include/uvpp/registry/wire_proto.h`）：
+  空序列 → `nullopt`；无 `v2` 的旧行 → `UV_EPROTO`；奇数长度应答 → `UV_EPROTO`；有 `v2` → `DecodeRecordProto`。
+  `RedisStore::Get` 现在只剩"收 field/value → 调它"一层薄壳。
+- **registry 写侧同步收口**：`PlanPut` 在 WIRE=ON 时编码失败不再退回写旧 `k=v` 字段（无人能读），
+  改为写空 `v2` 占位——行与集合成员都在，读时明确报 `UV_EINVAL`。
+- **config 投影只认 `0x00` 前缀**：`RedisConfigCache` 在 WIRE=ON 时旧文本投影值判未命中（删键 + 回源 + 回填），
+  `EncodeProjectionValue` 改 `Result<std::string>`：编码失败跳过这次投影写，不再退回写旧文本。
+  公开的 `EncodeCacheValue`/`DecodeCacheValue` 旧文本 API 保留（OFF 构型仍用）。
+- **测试**：`test_registry_wire_proto.cc` 新增 `stored_record_fields_only_accept_v2_from_5_92`（7 项）；
+  `test_config.cc` 的 `redis_projection_hit_miss_and_notify` 种子按构型编码，并加 WIRE=ON 专属断言
+  （旧文本投影被忽略、回源回填新编码）。
+
+### 注意（升级前置）
+
+- **滚动升级前必须完成 registry / config 投影的重写**（≥ 5.80.0 写入的行已带 `v2` / `0x00` 前缀）。
+  未迁移的旧行在 ON 构型下读出来就是 `UV_EPROTO`（registry）或按未命中回源（config，可由权威存储自愈）。
+- OFF 构型（`UVPP_WIRE_PROTOBUF=OFF`）行为与 5.78.0 完全一致，不受本批影响。
+- `RedisStore` 只在 `UVPP_REDIS=ON` 时编译；本机两棵验证树为 `UVPP_REDIS=OFF`，读策略由无条件编译的
+  `DecodeStoredRecordFields()` 单测钉死。
+
 ## 5.91.0 — 2026-12-30
 
 ### 新增：多 worker STUN 服务 `stun::Service`（PLAN-PCDN-SERVICES S7）

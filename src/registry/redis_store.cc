@@ -2,7 +2,8 @@
 //
 // 这一层没有任何租约语义（那些在 `Core` 里），只有三件事：
 //   1. 把 `PlanPut()/PlanErase()` 产出的 argv 变成 `Command`；
-//   2. 把 `HGETALL` 的应答重新拼成 `k=v` 文本交给 `DecodeRecord()`；
+//   2. 把 `HGETALL` 的应答交给 `DecodeStoredRecordFields()`（WIRE=ON：只认 `v2`，5.92.0 起）；
+//      WIRE=OFF 时仍拼成 `k=v` 文本交给 `DecodeRecord()`；
 //   3. 把错误翻成 libuv 负码：应答是 error 一律 `UV_EIO`（Redis 侧的问题不是
 //      调用方参数问题，不能伪装成 `UV_EINVAL`）。
 //
@@ -20,7 +21,9 @@
 #endif
 
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace uvpp {
 namespace registry {
@@ -82,18 +85,17 @@ Task<Result<std::optional<NodeRecord>>> RedisStore::Get(std::string_view node_id
   if (items.empty()) co_return std::optional<NodeRecord>{};
   if (items.size() % 2 != 0) co_return Error(UV_EIO);
 
-  // 新编码优先：`v2` 字段就是整条记录，不必再靠十几个字段拼文本。
 #if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
-  for (std::size_t i = 0; i + 1 < items.size(); i += 2) {
-    if (std::string_view(items[i].View()) != kRecordProtoField) continue;
-    auto decoded = DecodeRecordProto(items[i + 1].View());
-    if (!decoded) co_return Error(decoded.error());
-    co_return std::optional<NodeRecord>{std::move(decoded.value())};
-  }
-#endif
-
-  // 旧编码回落（或 `v2` 缺失）：HGETALL 是 field/value 交替，拼回行式文本，
-  // 交给与内存实现同一个解码器。
+  // 5.92.0 起读侧只有 `v2` 一条路（旧 `k=v` 读路径已删）：策略在
+  // `DecodeStoredRecordFields()` 一处，未迁移的旧行回 `UV_EPROTO`。
+  std::vector<std::string_view> fields;
+  fields.reserve(items.size());
+  for (const auto& item : items) fields.push_back(std::string_view(item.View()));
+  auto decoded = DecodeStoredRecordFields(fields);
+  if (!decoded) co_return Error(decoded.error());
+  co_return decoded.value();
+#else
+  // OFF 构型：HGETALL 是 field/value 交替，拼回行式文本，交给与内存实现同一个解码器。
   std::string text;
   text.reserve(items.size() * 12);
   for (std::size_t i = 0; i + 1 < items.size(); i += 2) {
@@ -105,6 +107,7 @@ Task<Result<std::optional<NodeRecord>>> RedisStore::Get(std::string_view node_id
   auto decoded = DecodeRecord(text);
   if (!decoded) co_return Error(decoded.error());
   co_return std::optional<NodeRecord>{std::move(decoded.value())};
+#endif
 }
 
 Task<Result<void>> RedisStore::Erase(const NodeRecord& record) {

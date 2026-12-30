@@ -6118,3 +6118,17 @@ RequestId | Status | PayloadLength`），与其它控制面服务各写一套信
 
 计数分到 worker 上（原子计数器，loop 线程内写），`ServiceStats` 汇总；`Close()` 先在各自 loop 线程停收、
 关 socket，再停并线程，关闭前拍一份快照，所以 Close 之后读到的仍是终值而不是全零。
+
+### v5.92.0：registry / config 旧读路径退役（PLAN-PROTOBUF P6d）
+
+双读窗口的两侧（registry 的 `k=v` 文本 / config 的旧文本投影）在 5.92.0 到期收掉，WIRE=ON 构型只读 protobuf。
+关键是把"读不到旧格式怎么办"从隐式回落改成显式语义：
+
+- registry：读策略收进纯函数 `DecodeStoredRecordFields()`——空字段序列才是"键不存在"（`nullopt`），
+  有字段但没有 `v2` 是"未迁移的旧行"，统一 `UV_EPROTO`。`RedisStore::Get` 只负责收集 field/value，
+  不再自己拼文本，也不再因为"找不到 `v2`"就退回旧解码器。写侧 `PlanPut` 在编码失败时写空 `v2`：
+  HSET 不能让"写坏"变成"没有 `v2` 的旧行"，空值让读侧报 `UV_EINVAL` 指向真正原因。
+- config：投影是可重建的加速层，所以旧文本值不必报错给调用方——解码失败本来就按"未命中"处理：
+  删键、回源、回填新编码。写入侧同步断开"编码失败退回旧文本"，否则等于往缓存里写一条下一版没人认的脏值。
+- OFF 构型（`UVPP_WIRE_PROTOBUF=OFF`）走 `#else` 分支保持旧文本读写，`EncodeCacheValue`/`DecodeCacheValue`
+  与 `EncodeRecord`/`DecodeRecord` 作为公开工具保留，不再参与 WIRE=ON 的 Redis 读写。

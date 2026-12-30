@@ -1,6 +1,6 @@
 # ARCH-PROTOBUF：uvpp 统一控制面协议层（落地总览）
 
-> 状态：**P1–P6a + P6c 验收收尾已落地**（v5.78.0 → v5.89.0；P6b 随 S8）。本文是"现在到底是什么样"的汇总，不写"打算怎么做"；
+> 状态：**P1–P6a + P6c 验收收尾 + P6d 旧读退役已落地**（v5.78.0 → v5.92.0；P6b 随 S8）。本文是"现在到底是什么样"的汇总，不写"打算怎么做"；
 > 计划、逐批落地记录与"与计划的偏差"见 [`PLAN-PROTOBUF.md`](PLAN-PROTOBUF.md)，逐接口签名见
 > [`API-REFERENCE.md`](API-REFERENCE.md) 的「统一协议层」系列小节。
 >
@@ -79,7 +79,7 @@ schema 清单与生成规则在 `cmake/modules/proto.cmake`。
 | `UVPP_RPC` | OFF | rpc 模块参与构建；`UVPP_WIRE_PROTOBUF=1` 时 `rpc_envelope.cc` 一并编入 | rpc 模块不存在 |
 
 三棵验证树：`build`（默认 OFF：OFF/OFF）、`build-proto`（ON + WIRE + RPC）。
-用例数（v5.91.0）：ON 1266（全过）、OFF 1290（全过）（`UVPP_WIRE_PROTOBUF` 相关用例只在 ON 编入）。
+用例数（v5.92.0）：ON 1267（全过）、OFF 1290（全过）（`UVPP_WIRE_PROTOBUF` 相关用例只在 ON 编入）。
 验收手段：`scripts/ci/check_proto_frozen.py`（8 schema 冻结）、`--selftest`（11 负例）、`scripts/ci/check_proto_golden.py`（2 fixture 跨语言）、`tests/unit/proto/test_proto_{golden,limits}.cc`、`tests/unit/pcdn/test_pcdn_proto_limits.cc`、`benchmarks/proto_wire.cc`。
 
 ---
@@ -88,8 +88,8 @@ schema 清单与生成规则在 `cmake/modules/proto.cmake`。
 
 | 数据 | 写 | 读 | 旧路径何时删 |
 | --- | --- | --- | --- |
-| `registry` 节点记录 | **5.88.0 起单写 `v2`**（5.80.0–5.87.x 双写） | 先 `v2`（解不开即报错），无 `v2` 回落 `k=v` 文本 | 旧读 5.92.0 删 |
-| `config` 缓存投影 | 单写 protobuf（失败退回旧文本，不丢写） | 按首字节分派两种都收 | 旧读 5.92.0 删 |
+| `registry` 节点记录 | **5.88.0 起单写 `v2`**（5.80.0–5.87.x 双写） | **5.92.0 起只认 `v2`**（`DecodeStoredRecordFields`）：无 `v2` 旧行 → `UV_EPROTO` | 旧读 5.92.0 已删 |
+| `config` 缓存投影 | 单写 protobuf（5.92.0 起编码失败跳过投影写，不回退旧文本） | **5.92.0 起只认 `0x00` 前缀**；旧文本值判未命中回源 | 旧读 5.92.0 已删 |
 | `index` 块/文件值 | 旧 TLV 字段 + `0x00FF` protobuf 副本（双写） | 先 `0x00FF`，无则旧 TLV | 副本名冻结，只留副本待数据迁移 |
 | `deploy` 请求/响应 | 旧 TLV 字段 + `0x00FF` 副本（>64 KiB 不追加） | 先 `0x00FF`，无则旧 TLV | 同上 |
 | `heat` 分片元数据 | 文本字段 `t60/t300/t3600/top/rollup` + `v2` | 先 `v2`，无则文本 | 同上 |
@@ -137,5 +137,5 @@ schema 清单与生成规则在 `cmake/modules/proto.cmake`。
 - **`uvppd` 内部角色调用（原 P6 的后半）**：`apps/uvppd/` 还没建（S8 的活），本轮记作 **P6b**，
   等 `apps/uvppd` 起来后按同一层 `Envelope` 接线，不再另立"第二次迁移"。
 - **L1 `SignalingPacket`**：信令 TLV 体整体迁移（tag ↔ 字段）与 `signaling.proto` 合并，归 `PLAN-SIGNALING.md` §14。
-- **旧读路径删除**：registry/config 的旧文本读路径原定 5.90.0 删除；5.90.0 被 log 性能批次占用、5.91.0 交付 S7，顺延到 **5.92.0**（见 §4）。
+- **旧读路径删除 ✅ 5.92.0（P6d）**：registry/config 的旧文本读路径原定 5.90.0 删除；5.90.0 被 log 性能批次占用、5.91.0 交付 S7，顺延到 5.92.0 已落地（见 §4 与 `PLAN-PROTOBUF.md` §12「P6d」）。
 - **`ModulePacket`（L2）**：目前没有消费者；需要租户/幂等键的服务上线时再套，schema 已就绪。

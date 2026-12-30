@@ -455,15 +455,15 @@ std::vector<PlannedCommand> PlanPut(const NodeRecord& record, std::chrono::milli
   hset.argv.push_back(NodeKey(options, record.info.node_id));
 #if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
   // P6 起**单写**：只写 `v2` 一条 protobuf 记录（`docs/PLAN-PROTOBUF.md` §6 P6）。
-  // 读侧仍双读（`RedisStore::Get` 先找 `v2`，没有才回落旧 `k=v` 文本），
-  // 所以升级窗口里旧行照样可读；但 5.80.0 之前的老副本读到的是本行最后一次
-  // 双写留下的旧字段快照——滚动升级前所有节点必须已经 ≥ 5.80.0。
-  // 编码失败（理论上只有超限）时退回旧字段而不是丢写：PUT 失败比编码不一致更糟。
+  // 5.92.0 起读侧**只认** `v2`（旧 `k=v` 读路径已删），所以这里也不再退回写旧字段——
+  // 写旧字段的行没人能读。编码失败（理论上只有超限/必填缺失）时写一个**空的** `v2`：
+  // 行还在、集合成员也在，读的时候 `DecodeRecordProto("")` 会明确报 `UV_EINVAL`，
+  // 比"没有 v2 → 未迁移旧行 `UV_EPROTO`"更能指向真正的原因。
+  hset.argv.emplace_back(kRecordProtoField);
   if (auto proto = EncodeRecordProto(record)) {
-    hset.argv.emplace_back(kRecordProtoField);
     hset.argv.push_back(std::move(proto.value()));
   } else {
-    AppendFields(&hset.argv, record);
+    hset.argv.emplace_back();
   }
 #else
   AppendFields(&hset.argv, record);

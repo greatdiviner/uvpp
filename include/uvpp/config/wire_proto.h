@@ -5,8 +5,9 @@
 //     SET <prefix>:doc:<ns>:<key> <0x00 || v1::ConfigCacheValue> PX <ttl>
 //
 // 开头那一个 `0x00` 是"这是 protobuf 值"的标记：旧文本形态永远以十进制数字开头
-// （`"<entry_rev> <cur_rev> <schema>\n<doc>"`），所以一个字节就能把两种分清，
-// 读侧两种都收（双读），写侧只写新（单写：投影是可重建的加速层，不需要双写）。
+// （`"<entry_rev> <cur_rev> <schema>\n<doc>"`）。5.92.0 起 WIRE=ON 时读侧**只认**
+// protobuf 值（没有 `0x00` 前缀的旧文本值按损坏处理 → 当未命中回源），写侧只写新。
+// 旧文本 API（`EncodeCacheValue`/`DecodeCacheValue`）保留给 OFF 构型与对外兼容。
 //
 // 开关：`UVPP_WIRE_PROTOBUF=OFF`（或 `UVPP_PROTOBUF=OFF`）时本头整体为空，
 // `RedisConfigCache` 回到文本编码/解码，行为与 v5.78.0 一致。

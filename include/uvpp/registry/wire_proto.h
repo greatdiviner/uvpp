@@ -2,13 +2,13 @@
 //
 // 存储形态（Redis HASH）：
 //
-//     HSET <prefix>:node:<node_id> <legacy k=v fields…> v2 <v1::NodeRecord>
+//     HSET <prefix>:node:<node_id> v2 <v1::NodeRecord>
 //
-// * 新读：HGETALL 里存在 `v2` 字段就按 protobuf 解（不信任逐字段拼装）；
-// * 写：**单写 `v2`**（P6 起，见 `docs/PLAN-PROTOBUF.md` §6）。5.80.0–5.87.x 是过渡期双写
-//   （同一 `HSET` 里 `k=v` + `v2` 都写，老副本读不到新编码等于节点消失），P6 到期收掉。
-// * 读：仍**双读**——`v2` 在就解 `v2`（解不开即报错，不回落拼装），没有才回落旧的
-//   `k=v` 文本，覆盖升级窗口里还留着旧行的数据。旧读路径计划在 5.90.0 删除。
+// * 写：**单写 `v2`**（P6 起，5.88.0）。5.80.0–5.87.x 是过渡期双写（同一 `HSET` 里
+//   `k=v` + `v2` 都写），P6 到期收掉。
+// * 读：**只认 `v2`**（5.92.0 起，旧 `k=v` 读路径已删除）：`HGETALL` 里没有 `v2`
+//   的行返回 `UV_EPROTO`（未迁移的旧行）；`v2` 解不开按错误返回，不回落拼装。
+//   读策略落在 `DecodeStoredRecordFields()` 一处，`RedisStore::Get()` 只调它。
 // * 开关：`UVPP_WIRE_PROTOBUF=OFF`（或 `UVPP_PROTOBUF=OFF`）时本头整体为空，
 //   `PlanPut()` 只写旧字段、`RedisStore::Get()` 只读旧字段——与 v5.78.0 完全一致。
 //
@@ -27,6 +27,8 @@
 #include <uvpp/core/result.h>
 
 #include <cstddef>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -45,6 +47,16 @@ UVPP_API Result<std::string> EncodeRecordProto(const NodeRecord& record);
 /// 字节 → `NodeRecord`。坏字节/截断 `UV_EPROTO`，缺必填 `UV_EINVAL`，
 /// 未知角色/状态枚举 `UV_ENOTSUP`（与信封同口径：不认识就拒，不猜）。
 UVPP_API Result<NodeRecord> DecodeRecordProto(std::string_view bytes);
+
+/// HGETALL 的扁平 field/value 序列 → `std::optional<NodeRecord>`（5.92.0 起唯一读入口）。
+///
+/// * 空序列 → `std::nullopt`（键不存在）；
+/// * 奇数长度 → `UV_EPROTO`（应答畸形）；
+/// * 有字段但**没有 `v2`** → `UV_EPROTO`（5.88.0 前写入、未迁移的旧行；旧读路径已删除，
+///   调用方按损坏/未迁移处理，不再尝试 `k=v` 拼装）；
+/// * 有 `v2` → `DecodeRecordProto(v2)`，错误原样带回。
+UVPP_API Result<std::optional<NodeRecord>> DecodeStoredRecordFields(
+    std::span<const std::string_view> fields);
 
 }  // namespace registry
 }  // namespace uvpp

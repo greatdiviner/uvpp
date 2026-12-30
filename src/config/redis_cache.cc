@@ -35,27 +35,32 @@ constexpr bool kWireProto = true;
 constexpr bool kWireProto = false;
 #endif
 
-/// 写投影用：新编码（带 0x00 前缀）或旧文本。新编码不该失败（限额比旧编码宽松），
-/// 真失败了也退回旧文本而不是丢掉这次投影写——投影是加速层，坏一条等于下次多回源一次，
-/// 而丢写会让新鲜文档在 TTL 内读不到。
-std::string EncodeProjectionValue(const ConfigEntry& entry, std::uint64_t current) {
+/// 写投影用：WIRE=ON 时只有 protobuf 新编码（带 0x00 前缀），失败返回错误、调用方跳过这次投影写；
+/// WIRE=OFF 时写旧文本。5.92.0 起不再"失败退回旧文本"——旧文本已没人认，写进去等于脏缓存。
+Result<std::string> EncodeProjectionValue(const ConfigEntry& entry, std::uint64_t current) {
 #if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
-  if (auto encoded = EncodeCacheValueProto(entry, current)) return std::move(encoded.value());
-#endif
+  if (auto encoded = EncodeCacheValueProto(entry, current)) {
+    return Result<std::string>{std::move(encoded.value())};
+  } else {
+    return Result<std::string>{Error(encoded.error())};
+  }
+#else
   static_cast<void>(kWireProto);
-  return EncodeCacheValue(entry, current);
+  return Result<std::string>{EncodeCacheValue(entry, current)};
+#endif
 }
 
-/// 读投影用：按首字节分流，两种编码都认（滚动升级期间新旧写者并存）。
+/// 读投影用：5.92.0 起 WIRE=ON 只认带 `0x00` 前缀的 protobuf 值；旧文本值返回 `UV_EPROTO`
+/// （`RedisConfigCache::Get` 当未命中处理：删键、回源、回填）。WIRE=OFF 仍读旧文本。
 Result<ConfigEntry> DecodeProjectionValue(std::string_view ns, std::string_view key,
                                           std::string_view value) {
 #if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
-  if (!value.empty() && value.front() == kProtoValuePrefix)
-    return DecodeCacheValueProto(ns, key, value);
+  if (value.empty() || value.front() != kProtoValuePrefix) return Result<ConfigEntry>{Error(UV_EPROTO)};
+  return DecodeCacheValueProto(ns, key, value);
 #else
   static_cast<void>(kWireProto);
-#endif
   return DecodeCacheValue(ns, key, value);
+#endif
 }
 
 std::optional<std::uint64_t> ParseU64(std::string_view text) {
@@ -80,16 +85,16 @@ std::optional<std::uint64_t> DecodeCacheStamp(std::string_view value) {
   return ParseU64(rest.substr(0, second));
 }
 
-/// 判新用：同样按首字节分流。
+/// 判新用：WIRE=ON 只认 protobuf 值（旧文本值 → nullopt → 当未命中回源）。
 std::optional<std::uint64_t> DecodeProjectionStamp(std::string_view value) {
 #if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
-  if (!value.empty() && value.front() == kProtoValuePrefix) {
-    auto stamp = DecodeCacheStampProto(value);
-    if (!stamp) return std::nullopt;
-    return stamp.value();
-  }
-#endif
+  if (value.empty() || value.front() != kProtoValuePrefix) return std::nullopt;
+  auto stamp = DecodeCacheStampProto(value);
+  if (!stamp) return std::nullopt;
+  return stamp.value();
+#else
   return DecodeCacheStamp(value);
+#endif
 }
 
 }  // namespace
@@ -197,9 +202,10 @@ Task<Result<std::uint64_t>> RedisConfigCache::Publish(std::string_view ns,
   for (const auto& entry : entries) {
     ConfigEntry written = entry;
     written.revision = revision.value();
-    auto set = co_await executor_->Set(CacheDocKey(prefix, ns, entry.key),
-                                       EncodeProjectionValue(written, revision.value()), kDocTtlMs);
-    static_cast<void>(set);
+    if (auto encoded = EncodeProjectionValue(written, revision.value())) {
+      auto set = co_await executor_->Set(CacheDocKey(prefix, ns, entry.key), encoded.value(), kDocTtlMs);
+      static_cast<void>(set);
+    }
     changed.push_back(entry.key);
   }
   co_await Sync(ns, revision.value(), changed);
@@ -282,10 +288,10 @@ Task<Result<std::optional<ConfigEntry>>> RedisConfigCache::Get(std::string_view 
       auto now = co_await inner_->CurrentRevision(ns);
       if (now) current = now.value();
     }
-    auto set = co_await executor_->Set(CacheDocKey(prefix, ns, key),
-                                      EncodeProjectionValue(*authoritative.value(), current),
-                                      kDocTtlMs);
-    static_cast<void>(set);
+    if (auto encoded = EncodeProjectionValue(*authoritative.value(), current)) {
+      auto set = co_await executor_->Set(CacheDocKey(prefix, ns, key), encoded.value(), kDocTtlMs);
+      static_cast<void>(set);
+    }
   }
   co_return authoritative;
 }

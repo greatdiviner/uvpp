@@ -210,6 +210,7 @@ class MessageRegistry {
 | **P6a** ✅ 5.88.0 | 旧编码退役（registry 转单写 + 冻结 `0x00FF`）+ 文档收尾（`docs/ARCH-PROTOBUF.md` 汇总表/例外清单） | `src/registry/registry.cc`、`registry/wire_proto.h`、两份 registry 用例、`docs/ARCH-PROTOBUF.md` | registry 写侧只剩 `v2`；`EncodeVarint`/`tlv::Writer` 剩余 7 个站点全在例外表；ARCH 总览成文 |
 | **P6b** | `uvppd` 内部角色调用（等 S8 `apps/uvppd` 骨架） | `apps/uvppd/`、角色间调用套 `Envelope` | 随 S8 的退出条件；不另立第二次迁移 |
 | **P6c** ✅ 5.89.0 | §7 验收收尾：跨语言 golden、冻结检查负例自检、五条上限拒绝用例、block value 微基准 | `tests/proto_golden/uvpp_v1.golden`、`scripts/ci/check_proto_golden.py`、`check_proto_frozen.py --selftest`、`tests/unit/proto/test_proto_{golden,limits}.cc`、`tests/unit/pcdn/test_pcdn_proto_limits.cc`、`benchmarks/proto_wire.cc`、CI 的 `proto-schema-frozen` 两步 | golden 字节 C++/Python 双解一致；selftest 11 例拦截三类改动；五条上限各 1 条拒绝用例；微基准出数并如实记录与 ±10% 口径的偏差 |
+| **P6d** ✅ 5.92.0 | 旧读路径退役：`UVPP_WIRE_PROTOBUF=ON` 时 registry/config **只读 protobuf**，旧 `k=v`/文本读回落删除；OFF 构型照旧 | `src/registry/redis_store.cc`、`include/uvpp/registry/wire_proto.h` + `.cc`（`DecodeStoredRecordFields`）、`src/config/redis_cache.cc`、`src/registry/registry.cc`、两份 wire_proto 用例 + `test_config.cc` | ON 下无 `v2` 行 → `UV_EPROTO`、旧文本投影 → 未命中回源；OFF 构型旧文本路径原样全绿 |
 
 依赖：P1 → P2/P3a（可并行）→ P3b → P4 → P5 ✅ → P6。每批固定动作不变（三树全量测试 + 层检查 + 头卫哨 +
 文档 + 版本抬 MINOR + fetch/rebase/push）。
@@ -695,3 +696,39 @@ class MessageRegistry {
   前者断言配置值与伪造深字节不崩，后者靠 4 MiB 帧上限在解析前兜住。
 - **CI 的 golden 步骤允许 SKIP**：ubuntu-latest 上 apt-get 到 protoc 3.12 时 python protobuf 版本由 pip 决定，
   版本不匹配风险不应当阻断整个 CI；本地已用 `/tmp/pbprefix/bin/protoc` 3.12.4 + protobuf 7 跑通。
+
+### P6d（v5.92.0，2026-12-30）旧读路径退役（registry / config 只读 protobuf）
+
+**交付物**
+
+- **registry 读侧只认 `v2`**（`src/registry/redis_store.cc` 的 `RedisStore::Get`）：`UVPP_HAS_WIRE_PROTOBUF=1`
+  时不再把 HGETALL 拼成 `k=v` 文本走 `DecodeRecord()`，而是交给新拆出来的
+  `DecodeStoredRecordFields(span<const string_view>)`（`include/uvpp/registry/wire_proto.h`）。语义：
+  空字段序列（键不存在）→ `nullopt`；奇数长度应答 → `UV_EPROTO`；**有字段但没有 `v2`**（5.88.0 前写入、
+  未迁移的旧行）→ `UV_EPROTO`；有 `v2` → `DecodeRecordProto`，错误原样带回。
+- **registry 写侧同步收口**（`src/registry/registry.cc` 的 `PlanPut`）：WIRE=ON 时编码失败不再回退写
+  `k=v` 旧字段（读了没人认），而是写一个空的 `v2` 占位——行与集合成员都在，读时明确报 `UV_EINVAL`，
+  比"没有 `v2` → 旧行 `UV_EPROTO`"更能指向真正的坏记录。
+- **config 投影读侧只认 `0x00` 前缀**（`src/config/redis_cache.cc`）：`DecodeProjectionValue()` 在 WIRE=ON 时
+  对无前缀的旧文本值直接回 `UV_EPROTO`（`RedisConfigCache::Get` 把解码失败当未命中：删键、回源、回填），
+  `DecodeProjectionStamp()` 对旧文本值回 `nullopt`（同样判未命中）。`EncodeProjectionValue()` 改为
+  `Result<std::string>`：新编码失败返回错误、调用方跳过这次投影写，不再退回写旧文本（旧文本没人认，
+  写进去等于脏缓存）。公开的 `EncodeCacheValue`/`DecodeCacheValue` 旧文本契约保留给 OFF 构型。
+- **兼容**：`UVPP_WIRE_PROTOBUF=OFF` / `UVPP_PROTOBUF=OFF` 构型完全不变（仍写/读旧文本），
+  `src/registry/wire_proto.{h,cc}` 与 `src/config/redis_cache.cc` 的 WIRE 分支整体不编入。
+- **测试**：`tests/unit/registry/test_registry_wire_proto.cc` 新增 `stored_record_fields_only_accept_v2_from_5_92`
+  （空序列 nullopt / 混合行认 `v2` / 只有旧字段 → `UV_EPROTO` / 畸形奇数 → `UV_EPROTO` / 空 `v2` → `UV_EINVAL` /
+  超限记录 `PlanPut` 也只写空 `v2`）；`tests/unit/config/test_config.cc` 的 `redis_projection_hit_miss_and_notify`
+  种子改为按构型编码（`SeedProjection`），并加 WIRE=ON 专属断言：旧文本投影被忽略、回源后回填成新编码。
+
+**口径与偏差**
+
+- **未迁移旧行的错误码取 `UV_EPROTO`**（而非 `UV_ENOENT`）：行存在但内容不再是可识别格式，属数据损坏/未迁移；
+  `ENOENT` 留作"键真的不存在"（`nullopt`）。升级前置条件写进 CHANGELOG「注意」：滚动升级前必须完成
+  registry / config 投影的全量重写（≥ 5.80.0 写入的行已带 `v2` / `0x00`），否则旧行读出来就是 `UV_EPROTO`。
+- **`RedisStore` 本体未在 ON 树直接编译**：`src/registry/redis_store.cc` 只在 `UVPP_REDIS=ON` 时编译，
+  本机两棵验证树均为 `UVPP_REDIS=OFF`；因此把读策略拆成无条件编译的 `DecodeStoredRecordFields()` 并在 ON 树
+  用单测钉死，`RedisStore::Get` 只剩"收集 field/value → 调它"的一层薄壳。
+- **index / deploy / heat 的旧字段副本本批未动**：它们仍是"单键单值内的双写/双读"，退役需数据迁移确认，
+  见 §6 与 `docs/ARCH-PROTOBUF.md` §4。本批只退 registry/config 两个"整值双读"的旧读路径（原计划 5.90.0，
+  被 log 性能批次占用顺延至 5.92.0）。

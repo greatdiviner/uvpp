@@ -226,6 +226,20 @@ Result<NodeRecord> DecodeRecordProto(std::string_view bytes) {
   return record;
 }
 
+Result<std::optional<NodeRecord>> DecodeStoredRecordFields(
+    std::span<const std::string_view> fields) {
+  if (fields.empty()) return Result<std::optional<NodeRecord>>{std::optional<NodeRecord>{}};
+  if (fields.size() % 2 != 0) return Result<std::optional<NodeRecord>>{Error(UV_EPROTO)};
+  for (std::size_t i = 0; i + 1 < fields.size(); i += 2) {
+    if (fields[i] != kRecordProtoField) continue;
+    auto decoded = DecodeRecordProto(fields[i + 1]);
+    if (!decoded) return Result<std::optional<NodeRecord>>{Error(decoded.error())};
+    return Result<std::optional<NodeRecord>>{std::optional<NodeRecord>{std::move(decoded.value())}};
+  }
+  // 有字段没 `v2`：旧 `k=v` 行。5.92.0 起旧读路径已删——明确报错，不猜。
+  return Result<std::optional<NodeRecord>>{Error(UV_EPROTO)};
+}
+
 }  // namespace registry
 }  // namespace uvpp
 

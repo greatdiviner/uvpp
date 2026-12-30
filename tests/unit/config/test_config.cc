@@ -203,6 +203,16 @@ std::optional<std::uint64_t> ProjectionStamp(const std::string& value) {
   return out;
 }
 
+/// 5.92.0 起 WIRE=ON 读侧只认 protobuf 投影值：种缓存种子必须按当前构型编码。
+std::string SeedProjection(const config::ConfigEntry& entry, std::uint64_t stamp) {
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  auto encoded = config::EncodeCacheValueProto(entry, stamp);
+  return encoded ? encoded.value() : std::string();
+#else
+  return config::EncodeCacheValue(entry, stamp);
+#endif
+}
+
 }  // namespace
 
 UVPP_TEST(config, key_plan_and_value_codec) {
@@ -623,14 +633,34 @@ UVPP_TEST(config, redis_projection_hit_miss_and_notify) {
   CHECK_EQ(messages.at(0).second, std::string("rev 1 a"));
 
   // 命中：投影里的值就是答案（dirty 一次权威读不到的值来证明这一点）。
-  fake->Put("uvpp:config:doc:signaling:a", "1 1 1\nfrom-cache");
+  {
+    auto cached_entry = MakeEntry("a", "from-cache");
+    cached_entry.revision = 1;
+    fake->Put("uvpp:config:doc:signaling:a", SeedProjection(cached_entry, 1));
+  }
   auto hit = Drive(loop.get(), cfg->Get("signaling", "a"));
   CHECK_EQ(hit.value()->doc, std::string("from-cache"));
+
+#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+  // 5.92.0：WIRE=ON 旧文本投影不再被认——当未命中回源（拿到权威 "1"），顺手回填新编码。
+  fake->Put("uvpp:config:doc:signaling:a", "1 1 1\nfrom-legacy");
+  auto legacy_ignored = Drive(loop.get(), cfg->Get("signaling", "a"));
+  CHECK_TRUE(static_cast<bool>(legacy_ignored));
+  CHECK_EQ(legacy_ignored.value()->doc, std::string("1"));
+  {
+    const auto stored = fake->Peek("uvpp:config:doc:signaling:a").value_or("<none>");
+    CHECK_TRUE(!stored.empty() && stored.front() == config::kProtoValuePrefix);
+  }
+#endif
 
   // 投影落后（文档 revision 1 < cfg:rev 2）：必须当未命中并回源。
   Drive(loop.get(), cfg->Publish("signaling",
                                  std::vector<config::ConfigEntry>{MakeEntry("b", "2")}, {}));
-  fake->Put("uvpp:config:doc:signaling:a", "1 1 1\nstale");
+  {
+    auto stale_entry = MakeEntry("a", "stale");
+    stale_entry.revision = 1;
+    fake->Put("uvpp:config:doc:signaling:a", SeedProjection(stale_entry, 1));
+  }
   auto stale = Drive(loop.get(), cfg->Get("signaling", "a"));
   CHECK_EQ(stale.value()->doc, std::string("1"));
   // 回源回填时写的是"当前 revision"（2），文档自己的 revision 仍是 1。

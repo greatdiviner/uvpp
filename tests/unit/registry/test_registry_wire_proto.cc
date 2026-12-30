@@ -1,10 +1,12 @@
 // v5.80.0: registry 值的 Protobuf 编码（P2，docs/PLAN-PROTOBUF.md §5）。
 //
-// 只在 `UVPP_WIRE_PROTOBUF=1` 的构建树里编译（CMake 侧按开关编入）。测四件事：
+// 只在 `UVPP_WIRE_PROTOBUF=1` 的构建树里编译（CMake 侧按开关编入）。测五件事：
 //   1. 往返：位掩码角色、IPv4/IPv6 端点、空 internal 端点、状态、租约字段都不丢；
-//   2. 双写：`PlanPut()` 的 `HSET` 里既有老 `k=v` 字段，也有 `v2` protobuf 值；
+//   2. 单写：`PlanPut()` 的 `HSET` 只有 `v2` protobuf 值（P6 起，不再写 `k=v` 字段）；
 //   3. 拒绝：缺必填、坏字节、截断、未知枚举一律报错，不猜；
-//   4. 互读：老 `k=v` 文本仍能被 `DecodeRecord()` 解（旧写新读不崩）。
+//   4. 读侧唯一入口 `DecodeStoredRecordFields()`（5.92.0 起旧 `k=v` 读路径已删）：
+//      有 `v2` 才解得出，没有 `v2` 的旧行一律 `UV_EPROTO`，空序列才是"不存在"；
+//   5. 兼容：旧文本 `EncodeRecord()/DecodeRecord()` 工具仍在（OFF 构型与单测自用）。
 //
 // SPDX-License-Identifier: MIT
 
@@ -117,12 +119,62 @@ UVPP_TEST(registry_wire_proto, plan_put_writes_only_v2_from_p6_on) {
   CHECK_TRUE(static_cast<bool>(decoded));
   if (decoded) CHECK_EQ(decoded.value().info.node_id, std::string("node-plan"));
 
-  // 旧文本行仍可读（"双读"里的回落一侧）：EncodeRecord/DecodeRecord 保留，
-  // RedisStore::Get 在没有 `v2` 字段的老行上仍用它。计划 5.90.0 删除。
+  // 读侧唯一入口：`v2` 在就解得出；旧 `k=v` 行（没有 `v2`）5.92.0 起不再可读。
+  const std::vector<std::string_view> stored = {registry::kRecordProtoField, argv[3]};
+  auto via_store = registry::DecodeStoredRecordFields(stored);
+  CHECK_TRUE(static_cast<bool>(via_store));
+  CHECK_TRUE(via_store.value().has_value());
+  if (via_store && via_store.value()) CHECK_EQ(via_store.value()->lease_epoch, 5u);
+
+  // 旧文本编码工具还在（OFF 构型仍用它），但 Redis 读路径不再走这里。
   const auto text = registry::EncodeRecord(record);
   auto legacy = registry::DecodeRecord(text);
   CHECK_TRUE(static_cast<bool>(legacy));
   if (legacy) CHECK_EQ(legacy.value().lease_epoch, 5u);
+}
+
+UVPP_TEST(registry_wire_proto, stored_record_fields_only_accept_v2_from_5_92) {
+  registry::NodeRecord record;
+  record.info = MakeNode("node-stored", registry::NodeRole::kResource);
+  record.lease_epoch = 9;
+  record.lease_expire_unix_ms = 1234;
+  auto bytes = registry::EncodeRecordProto(record).value();
+
+  // 键不存在（空字段序列）→ nullopt，不是错误。
+  auto empty = registry::DecodeStoredRecordFields({});
+  CHECK_TRUE(static_cast<bool>(empty));
+  CHECK_TRUE(!empty.value().has_value());
+
+  // `v2` 与旧字段并存的老行：认 `v2`，不拼文本。
+  const std::vector<std::string_view> mixed = {"node_id", "node-stored", "v2", bytes, "epoch", "9"};
+  auto from_mixed = registry::DecodeStoredRecordFields(mixed);
+  CHECK_TRUE(static_cast<bool>(from_mixed));
+  CHECK_TRUE(from_mixed.value().has_value());
+  if (from_mixed && from_mixed.value())
+    CHECK_EQ(from_mixed.value()->info.node_id, std::string("node-stored"));
+
+  // 只有 `k=v` 字段、没有 `v2` 的未迁移旧行：5.92.0 起旧读路径已删 → UV_EPROTO。
+  const std::vector<std::string_view> legacy_only = {"node_id", "node-stored", "roles", "4", "epoch", "9"};
+  auto from_legacy = registry::DecodeStoredRecordFields(legacy_only);
+  CHECK_TRUE(!from_legacy);
+  CHECK_EQ(from_legacy.error(), UV_EPROTO);
+
+  // 畸形应答（field/value 不成对）→ UV_EPROTO。
+  const std::vector<std::string_view> odd = {"v2"};
+  CHECK_EQ(registry::DecodeStoredRecordFields(odd).error(), UV_EPROTO);
+
+  // 空 `v2`（PlanPut 编码失败时的占位）：读出来是 UV_EINVAL，指向真正的坏记录。
+  const std::vector<std::string_view> blank = {registry::kRecordProtoField, ""};
+  CHECK_EQ(registry::DecodeStoredRecordFields(blank).error(), UV_EINVAL);
+
+  // PlanPut 遇到编不出来的记录（超限）也只写 `v2`（空值），不退回去写旧字段。
+  registry::NodeRecord huge;
+  huge.info = MakeNode("node-huge", registry::NodeRole::kHeat);
+  huge.info.region = std::string(registry::kRecordProtoMaxBytes + 1, 'a');
+  const auto plan = registry::PlanPut(huge, std::chrono::milliseconds{6000}, registry::RegistryOptions{});
+  CHECK_EQ(plan.front().argv.size(), std::size_t{4});
+  CHECK_EQ(plan.front().argv[2], std::string(registry::kRecordProtoField));
+  CHECK_TRUE(plan.front().argv[3].empty());
 }
 
 UVPP_TEST(registry_wire_proto, rejects_missing_required_fields) {
