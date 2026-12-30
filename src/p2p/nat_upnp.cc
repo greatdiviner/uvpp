@@ -144,7 +144,7 @@ std::string SsdpBuildMSearch(std::string_view search_target, int mx_seconds,
   return out;
 }
 
-Result<ssdp_response> ParseSsdpResponse(std::string_view payload) {
+Result<SsdpResponse> ParseSsdpResponse(std::string_view payload) {
   if (payload.empty() || payload.size() > 8192) {
     return Error(UV_EPROTO);
   }
@@ -166,7 +166,7 @@ Result<ssdp_response> ParseSsdpResponse(std::string_view payload) {
       std::isdigit(static_cast<unsigned char>(rest[2])) == 0) {
     return Error(UV_EPROTO);
   }
-  ssdp_response response;
+  SsdpResponse response;
   response.status_code = (rest[0] - '0') * 100 + (rest[1] - '0') * 10 + (rest[2] - '0');
 
   std::size_t pos = line_end + 1;
@@ -204,20 +204,20 @@ Result<ssdp_response> ParseSsdpResponse(std::string_view payload) {
   return response;
 }
 
-Result<upnp_description> ParseUpnpDescription(std::string_view xml, upnp_parse_limits limits) {
+Result<UpnpDescription> ParseUpnpDescription(std::string_view xml, UpnpParseLimits limits) {
   if (xml.empty() || xml.size() > limits.max_bytes) {
     return Error(UV_EINVAL);
   }
   if (ContainsIgnoreCase(xml, "<!doctype") || ContainsIgnoreCase(xml, "<!entity")) {
     return Error(UV_EPROTO);
   }
-  upnp_description desc;
+  UpnpDescription desc;
   struct StackEntry {
     std::string name;
     std::string text;
   };
   std::vector<StackEntry> stack;
-  upnp_service current_service;
+  UpnpService current_service;
   bool in_service = false;
   std::size_t elements = 0;
   std::size_t pos = 0;
@@ -302,7 +302,7 @@ Result<upnp_description> ParseUpnpDescription(std::string_view xml, upnp_parse_l
                            !current_service.control_url.empty())) {
           desc.services.push_back(current_service);
         }
-        current_service = upnp_service{};
+        current_service = UpnpService{};
         in_service = false;
       }
       continue;
@@ -331,12 +331,12 @@ Result<upnp_description> ParseUpnpDescription(std::string_view xml, upnp_parse_l
     }
     if (name == "service" && !self_closing) {
       in_service = true;
-      current_service = upnp_service{};
+      current_service = UpnpService{};
     }
     if (!self_closing) {
       stack.push_back(StackEntry{name, {}});
     } else if (name == "service") {
-      current_service = upnp_service{};
+      current_service = UpnpService{};
       in_service = false;
     }
   }
@@ -350,8 +350,8 @@ bool IsWanConnectionServiceType(std::string_view service_type) noexcept {
   return WanServiceRank(service_type) > 0;
 }
 
-const upnp_service* SelectWanConnectionService(const upnp_description& desc) noexcept {
-  const upnp_service* best = nullptr;
+const UpnpService* SelectWanConnectionService(const UpnpDescription& desc) noexcept {
+  const UpnpService* best = nullptr;
   int best_rank = 0;
   for (const auto& service : desc.services) {
     const int rank = WanServiceRank(service.service_type);
@@ -592,7 +592,7 @@ bool IsWanIpv6FirewallServiceType(std::string_view service_type) noexcept {
                                  "urn:schemas-upnp-org:service:wanipv6firewallcontrol:");
 }
 
-const upnp_service* SelectWanIpv6FirewallService(const upnp_description& desc) noexcept {
+const UpnpService* SelectWanIpv6FirewallService(const UpnpDescription& desc) noexcept {
   for (const auto& service : desc.services) {
     if (!service.control_url.empty() &&
         IsWanIpv6FirewallServiceType(service.service_type)) {
@@ -717,7 +717,7 @@ std::string UpnpBuildSoapEnvelope(std::string_view service_type, std::string_vie
   return out;
 }
 
-std::string UpnpBuildAddPortMappingArgs(const upnp_port_mapping_request& request) {
+std::string UpnpBuildAddPortMappingArgs(const UpnpPortMappingRequest& request) {
   std::string out;
   out += "<NewRemoteHost>";
   out += XmlEscape(request.remote_host);
@@ -764,7 +764,7 @@ std::string UpnpBuildGetGenericPortMappingArgs(std::uint32_t index) {
   return out;
 }
 
-std::string UpnpBuildAddPinholeArgs(const upnp_pinhole_request& request) {
+std::string UpnpBuildAddPinholeArgs(const UpnpPinholeRequest& request) {
   // Field order matters: some IGDv2 stacks match by position rather than name.
   std::string out;
   out += "<NewRemoteHost>";
@@ -807,7 +807,7 @@ std::string UpnpBuildCheckPinholeWorkingArgs(std::uint16_t unique_id) {
   return UpnpBuildDeletePinholeArgs(unique_id);
 }
 
-Result<upnp_firewall_status> ParseUpnpFirewallStatus(std::string_view response_xml) {
+Result<UpnpFirewallStatus> ParseUpnpFirewallStatus(std::string_view response_xml) {
   // The IGDv2 spec names the out arguments with the `New` prefix
   // (`NewFirewallEnabled` / `NewInboundPinholeAllowed`); a few stacks drop it for
   // these two, so accept both spellings.
@@ -832,7 +832,7 @@ Result<upnp_firewall_status> ParseUpnpFirewallStatus(std::string_view response_x
     }
     return std::nullopt;
   };
-  upnp_firewall_status status;
+  UpnpFirewallStatus status;
   if (enabled.has_value()) {
     auto value = parse_bool(*enabled);
     if (!value.has_value()) {
@@ -889,8 +889,8 @@ Result<bool> ParseUpnpPinholeWorking(std::string_view response_xml) {
   return Error(UV_EPROTO);
 }
 
-upnp_soap_fault ParseUpnpSoapFault(std::string_view response_xml) {
-  upnp_soap_fault fault;
+UpnpSoapFault ParseUpnpSoapFault(std::string_view response_xml) {
+  UpnpSoapFault fault;
   const auto code_text = ExtractElement(response_xml, "errorCode");
   if (!code_text.has_value()) {
     return fault;
@@ -926,8 +926,8 @@ Result<Endpoint> ParseUpnpExternalIpResponse(std::string_view response_xml) {
   return Error(UV_EPROTO);
 }
 
-Result<upnp_mapping_entry> ParseUpnpMappingEntryResponse(std::string_view response_xml) {
-  upnp_mapping_entry entry;
+Result<UpnpMappingEntry> ParseUpnpMappingEntryResponse(std::string_view response_xml) {
+  UpnpMappingEntry entry;
   if (auto remote = ExtractElement(response_xml, "NewRemoteHost"); remote.has_value()) {
     entry.remote_host = *remote;
   }
@@ -973,12 +973,12 @@ Result<upnp_mapping_entry> ParseUpnpMappingEntryResponse(std::string_view respon
   return entry;
 }
 
-UpnpIgd::UpnpIgd(Loop* loop, upnp_igd_options options, Url url)
+UpnpIgd::UpnpIgd(Loop* loop, UpnpIgdOptions options, Url url)
     : loop_(loop), options_(std::move(options)), url_(std::move(url)) {}
 
 UpnpIgd::~UpnpIgd() = default;
 
-Result<std::shared_ptr<UpnpIgd>> UpnpIgd::Create(Loop* loop, upnp_igd_options options) {
+Result<std::shared_ptr<UpnpIgd>> UpnpIgd::Create(Loop* loop, UpnpIgdOptions options) {
   if (loop == nullptr || !options.control_endpoint.valid() || options.control_url.empty() ||
       options.service_type.empty()) {
     return Error(UV_EINVAL);
@@ -1030,7 +1030,7 @@ Task<Result<std::string>> UpnpIgd::PostSoap(std::string_view action, std::string
       ContainsIgnoreCaseLocal((*reply).body, "<!entity")) {
     co_return Error(UV_EPROTO);
   }
-  const upnp_soap_fault fault = ParseUpnpSoapFault((*reply).body);
+  const UpnpSoapFault fault = ParseUpnpSoapFault((*reply).body);
   if (fault.error != 0) {
     co_return Error(fault.error);
   }
@@ -1044,7 +1044,7 @@ Task<Result<Endpoint>> UpnpIgd::GetExternalIPAddress(CancelToken token) {
   co_return co_await GetExternalIPAddressInternal(token);
 }
 
-Task<Result<void>> UpnpIgd::AddPortMapping(const upnp_port_mapping_request& request,
+Task<Result<void>> UpnpIgd::AddPortMapping(const UpnpPortMappingRequest& request,
                                            CancelToken token) {
   co_return co_await AddPortMappingInternal(request, token);
 }
@@ -1064,7 +1064,7 @@ Task<Result<void>> UpnpIgd::DeletePortMapping(Protocol protocol, std::uint16_t e
   co_return Result<void>{};
 }
 
-Task<Result<upnp_mapping_entry>> UpnpIgd::GetSpecificPortMappingEntry(
+Task<Result<UpnpMappingEntry>> UpnpIgd::GetSpecificPortMappingEntry(
     Protocol protocol, std::uint16_t external_port, std::string remote_host, CancelToken token) {
   if (external_port == 0) {
     co_return Error(UV_EINVAL);
@@ -1089,7 +1089,7 @@ Task<Result<upnp_mapping_entry>> UpnpIgd::GetSpecificPortMappingEntry(
   co_return *entry;
 }
 
-Task<Result<upnp_mapping_entry>> UpnpIgd::GetGenericPortMappingEntry(std::uint32_t index,
+Task<Result<UpnpMappingEntry>> UpnpIgd::GetGenericPortMappingEntry(std::uint32_t index,
                                                                     CancelToken token) {
   auto body = co_await PostSoap("GetGenericPortMappingEntry",
                                 UpnpBuildGetGenericPortMappingArgs(index), token);
@@ -1107,7 +1107,7 @@ Task<Result<Endpoint>> UpnpIgd::GetExternalIPAddressInternal(CancelToken token) 
   co_return ParseUpnpExternalIpResponse(*body);
 }
 
-Task<Result<void>> UpnpIgd::AddPortMappingInternal(const upnp_port_mapping_request& request,
+Task<Result<void>> UpnpIgd::AddPortMappingInternal(const UpnpPortMappingRequest& request,
                                                    CancelToken token) {
   if (request.external_port == 0 || request.internal_port == 0) {
     co_return Error(UV_EINVAL);
@@ -1119,7 +1119,7 @@ Task<Result<void>> UpnpIgd::AddPortMappingInternal(const upnp_port_mapping_reque
   co_return Result<void>{};
 }
 
-Task<Result<upnp_firewall_status>> UpnpIgd::GetFirewallStatus(CancelToken token) {
+Task<Result<UpnpFirewallStatus>> UpnpIgd::GetFirewallStatus(CancelToken token) {
   auto body = co_await PostSoap("GetFirewallStatus", {}, token);
   if (!body) {
     co_return Error(body.error());
@@ -1127,7 +1127,7 @@ Task<Result<upnp_firewall_status>> UpnpIgd::GetFirewallStatus(CancelToken token)
   co_return ParseUpnpFirewallStatus(*body);
 }
 
-Task<Result<std::uint16_t>> UpnpIgd::AddPinhole(const upnp_pinhole_request& request,
+Task<Result<std::uint16_t>> UpnpIgd::AddPinhole(const UpnpPinholeRequest& request,
                                                CancelToken token) {
   // A pinhole needs an internal client; a wildcard internal port is only legal on
   // stacks that advertise it, so treat "no client" as a caller bug up front.

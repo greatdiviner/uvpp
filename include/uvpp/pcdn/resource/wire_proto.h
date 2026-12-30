@@ -1,5 +1,7 @@
 // uvpp - 资源索引值的 Protobuf 编码（`v1::BlockEntry` / `v1::FileMeta`，P3a）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 存储形态（Redis STRING，见 `proto/uvpp/v1/index.proto` 头注释）：
 //
 //     <旧 TLV 字段…> <tag 0x00FF | len u32_be | v1::BlockEntry 字节>

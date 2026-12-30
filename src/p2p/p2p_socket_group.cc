@@ -38,13 +38,13 @@ void AddStats(UdpMainSocketStats& total, const UdpMainSocketStats& one) noexcept
 
 }  // namespace
 
-P2pSocketGroup::P2pSocketGroup(Loop* loop, P2pSocketGroupOptions options)
+SocketGroup::SocketGroup(Loop* loop, SocketGroupOptions options)
     : loop_(loop), options_(std::move(options)) {}
 
-P2pSocketGroup::~P2pSocketGroup() { Close(); }
+SocketGroup::~SocketGroup() { Close(); }
 
-Result<std::shared_ptr<P2pSocketGroup>> P2pSocketGroup::Create(
-    Loop* loop, P2pSocketGroupOptions options) {
+Result<std::shared_ptr<SocketGroup>> SocketGroup::Create(
+    Loop* loop, SocketGroupOptions options) {
   if (loop == nullptr) return Error(UV_EINVAL);
   if (options.max_sockets == 0 || options.max_sockets > kP2pSocketGroupHardMaxSockets) {
     return Error(UV_EINVAL);
@@ -59,9 +59,9 @@ Result<std::shared_ptr<P2pSocketGroup>> P2pSocketGroup::Create(
   }
   if (options.sockets.size() > options.max_sockets) return Error(UV_ENOSPC);
 
-  std::shared_ptr<P2pSocketGroup> group(new P2pSocketGroup(loop, std::move(options)));
+  std::shared_ptr<SocketGroup> group(new SocketGroup(loop, std::move(options)));
   if (implicit) {
-    P2pSocketSpec control;
+    SocketSpec control;
     control.name = "control";
     control.role = UdpSocketRole::kControl;
     control.options.bind_address = Endpoint::AnyIpv4(0);
@@ -82,14 +82,14 @@ Result<std::shared_ptr<P2pSocketGroup>> P2pSocketGroup::Create(
   return group;
 }
 
-bool P2pSocketGroup::HasName(std::string_view name) const noexcept {
+bool SocketGroup::HasName(std::string_view name) const noexcept {
   for (const auto& e : sockets_) {
     if (e.name == name) return true;
   }
   return false;
 }
 
-bool P2pSocketGroup::HasLocalEndpoint(const Endpoint& ep) const noexcept {
+bool SocketGroup::HasLocalEndpoint(const Endpoint& ep) const noexcept {
   if (!ep.valid()) return false;
   for (const auto& e : sockets_) {
     if (e.socket && e.socket->local_endpoint() == ep) return true;
@@ -97,21 +97,21 @@ bool P2pSocketGroup::HasLocalEndpoint(const Endpoint& ep) const noexcept {
   return false;
 }
 
-P2pSocketGroup::Entry* P2pSocketGroup::FindEntry(std::string_view name) noexcept {
+SocketGroup::Entry* SocketGroup::FindEntry(std::string_view name) noexcept {
   for (auto& e : sockets_) {
     if (e.name == name) return &e;
   }
   return nullptr;
 }
 
-const P2pSocketGroup::Entry* P2pSocketGroup::FindEntry(std::string_view name) const noexcept {
+const SocketGroup::Entry* SocketGroup::FindEntry(std::string_view name) const noexcept {
   for (const auto& e : sockets_) {
     if (e.name == name) return &e;
   }
   return nullptr;
 }
 
-std::string P2pSocketGroup::MakeName(UdpSocketRole role) const {
+std::string SocketGroup::MakeName(UdpSocketRole role) const {
   const std::string base = role == UdpSocketRole::kControl   ? "control"
                            : role == UdpSocketRole::kData    ? "data"
                                                              : "aux";
@@ -122,7 +122,7 @@ std::string P2pSocketGroup::MakeName(UdpSocketRole role) const {
   }
 }
 
-std::size_t P2pSocketGroup::role_count(UdpSocketRole role) const noexcept {
+std::size_t SocketGroup::role_count(UdpSocketRole role) const noexcept {
   std::size_t n = 0;
   for (const auto& e : sockets_) {
     if (e.role == role) ++n;
@@ -130,11 +130,11 @@ std::size_t P2pSocketGroup::role_count(UdpSocketRole role) const noexcept {
   return n;
 }
 
-std::shared_ptr<UdpMainSocket> P2pSocketGroup::Control() const noexcept {
+std::shared_ptr<UdpMainSocket> SocketGroup::Control() const noexcept {
   return SocketFor(UdpSocketRole::kControl);
 }
 
-std::shared_ptr<UdpMainSocket> P2pSocketGroup::SocketFor(UdpSocketRole role,
+std::shared_ptr<UdpMainSocket> SocketGroup::SocketFor(UdpSocketRole role,
                                                         std::size_t index) const noexcept {
   std::size_t seen = 0;
   for (const auto& e : sockets_) {
@@ -145,13 +145,13 @@ std::shared_ptr<UdpMainSocket> P2pSocketGroup::SocketFor(UdpSocketRole role,
   return nullptr;
 }
 
-std::shared_ptr<UdpMainSocket> P2pSocketGroup::Find(std::string_view name) const noexcept {
+std::shared_ptr<UdpMainSocket> SocketGroup::Find(std::string_view name) const noexcept {
   const auto* e = FindEntry(name);
   return e ? e->socket : nullptr;
 }
 
-Result<std::shared_ptr<UdpMainSocket>> P2pSocketGroup::AddSocketInternal(
-    P2pSocketSpec spec, bool required_control) {
+Result<std::shared_ptr<UdpMainSocket>> SocketGroup::AddSocketInternal(
+    SocketSpec spec, bool required_control) {
   if (closed_) return Error(UV_EBUSY);
   if (spec.role == UdpSocketRole::kControl) {
     if (!required_control || role_count(UdpSocketRole::kControl) != 0) {
@@ -192,13 +192,13 @@ Result<std::shared_ptr<UdpMainSocket>> P2pSocketGroup::AddSocketInternal(
   return socket;
 }
 
-Result<std::shared_ptr<UdpMainSocket>> P2pSocketGroup::AddSocket(P2pSocketSpec spec) {
+Result<std::shared_ptr<UdpMainSocket>> SocketGroup::AddSocket(SocketSpec spec) {
   if (closed_) return Error(UV_EBUSY);
   if (spec.role == UdpSocketRole::kControl) return Error(UV_EINVAL);
   return AddSocketInternal(std::move(spec), false);
 }
 
-Result<void> P2pSocketGroup::RemoveSocket(std::string_view name) {
+Result<void> SocketGroup::RemoveSocket(std::string_view name) {
   if (closed_) return Error(UV_EBUSY);
   for (auto it = sockets_.begin(); it != sockets_.end(); ++it) {
     if (it->name != name) continue;
@@ -210,21 +210,21 @@ Result<void> P2pSocketGroup::RemoveSocket(std::string_view name) {
   return Error(UV_ENOENT);
 }
 
-Result<void> P2pSocketGroup::SetStunSink(std::string_view name, UvnpDatagramSink sink) {
+Result<void> SocketGroup::SetStunSink(std::string_view name, UvnpDatagramSink sink) {
   auto* entry = FindEntry(name);
   if (!entry || !entry->socket) return Error(UV_ENOENT);
   entry->socket->SetStunSink(std::move(sink));
   return Result<void>{};
 }
 
-Result<void> P2pSocketGroup::SetSignalingSink(std::string_view name, UvnpDatagramSink sink) {
+Result<void> SocketGroup::SetSignalingSink(std::string_view name, UvnpDatagramSink sink) {
   auto* entry = FindEntry(name);
   if (!entry || !entry->socket) return Error(UV_ENOENT);
   entry->socket->SetSignalingSink(std::move(sink));
   return Result<void>{};
 }
 
-Result<void> P2pSocketGroup::SetSink(std::string_view name, UvnpMsgType type,
+Result<void> SocketGroup::SetSink(std::string_view name, UvnpMsgType type,
                                      UvnpDatagramSink sink) {
   auto* entry = FindEntry(name);
   if (!entry || !entry->socket) return Error(UV_ENOENT);
@@ -232,13 +232,13 @@ Result<void> P2pSocketGroup::SetSink(std::string_view name, UvnpMsgType type,
   return Result<void>{};
 }
 
-int P2pSocketGroup::SendRaw(std::string_view name, const Endpoint& to, std::string_view data) {
+int SocketGroup::SendRaw(std::string_view name, const Endpoint& to, std::string_view data) {
   auto* entry = FindEntry(name);
   if (!entry || !entry->socket) return UV_ENOENT;
   return entry->socket->SendRaw(to, data);
 }
 
-int P2pSocketGroup::SendPrivate(std::string_view name, const Endpoint& to, UvnpMsgType type,
+int SocketGroup::SendPrivate(std::string_view name, const Endpoint& to, UvnpMsgType type,
                                 std::uint64_t session_id, std::uint16_t flags,
                                 std::span<const std::uint8_t> body) {
   auto* entry = FindEntry(name);
@@ -246,19 +246,19 @@ int P2pSocketGroup::SendPrivate(std::string_view name, const Endpoint& to, UvnpM
   return entry->socket->SendPrivate(to, type, session_id, flags, body);
 }
 
-int P2pSocketGroup::SendPacket(std::string_view name, const Endpoint& to,
+int SocketGroup::SendPacket(std::string_view name, const Endpoint& to,
                                std::string_view packet) {
   auto* entry = FindEntry(name);
   if (!entry || !entry->socket) return UV_ENOENT;
   return entry->socket->SendPacket(to, packet);
 }
 
-P2pSocketGroupStats P2pSocketGroup::stats() const {
-  P2pSocketGroupStats out;
+SocketGroupStats SocketGroup::stats() const {
+  SocketGroupStats out;
   out.socket_count = sockets_.size();
   out.sockets.reserve(sockets_.size());
   for (const auto& e : sockets_) {
-    P2pSocketStatsEntry entry;
+    SocketStatsEntry entry;
     entry.name = e.name;
     entry.role = e.role;
     if (e.socket) entry.stats = e.socket->stats();
@@ -268,7 +268,7 @@ P2pSocketGroupStats P2pSocketGroup::stats() const {
   return out;
 }
 
-void P2pSocketGroup::Close() {
+void SocketGroup::Close() {
   if (closed_) return;
   for (auto& e : sockets_) {
     if (e.socket) e.socket->Close();

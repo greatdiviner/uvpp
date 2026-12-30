@@ -254,11 +254,11 @@ bool ParseHeader(std::string_view symbol, Header* header, int* error) {
 
 std::size_t HeaderSize() noexcept { return kHeaderSize; }
 
-std::size_t MaxSymbolSize(const Config& config) noexcept {
+std::size_t MaxSymbolSize(const Options& config) noexcept {
   return kHeaderSize + config.symbol_size;
 }
 
-int ValidateConfig(const Config& config, bool for_sender) {
+int ValidateConfig(const Options& config, bool for_sender) {
   if (for_sender) {
     if (config.source_symbols < 1 || config.source_symbols > 64) return UV_EINVAL;
     if (config.repair_symbols < 0 || config.repair_symbols > 32) return UV_EINVAL;
@@ -285,7 +285,7 @@ int ValidateConfig(const Config& config, bool for_sender) {
 // ---------------------------------------------------------------------------
 
 struct Sender::Impl {
-  Config config;
+  Options config;
   std::uint32_t block = 1;
   std::vector<std::string> sources;  // sized to config.source_symbols
   int source_count = 0;
@@ -373,7 +373,7 @@ struct Sender::Impl {
 Sender::Sender() : impl_(std::make_unique<Impl>()) {}
 Sender::~Sender() = default;
 
-std::shared_ptr<Sender> Sender::Create(const Config& config, int* error) {
+std::shared_ptr<Sender> Sender::Create(const Options& config, int* error) {
   const int rc = ValidateConfig(config, true);
   if (rc != 0) {
     if (error != nullptr) *error = rc;
@@ -419,7 +419,7 @@ Result<std::vector<std::string>> Sender::Flush() {
   return out;
 }
 
-int Sender::SetConfig(const Config& config) {
+int Sender::SetConfig(const Options& config) {
   const int rc = ValidateConfig(config, true);
   if (rc != 0) return rc;
   impl_->config = config;
@@ -430,7 +430,7 @@ int Sender::SetConfig(const Config& config) {
   return 0;
 }
 
-Config Sender::config() const { return impl_->config; }
+Options Sender::config() const { return impl_->config; }
 
 Stats Sender::stats() const { return impl_->stats; }
 
@@ -460,7 +460,7 @@ struct Ready {
 }  // namespace
 
 struct Receiver::Impl {
-  Config config;
+  Options config;
   std::map<std::uint32_t, BlockState> blocks;
   std::map<std::uint32_t, Ready> ready;
   bool started = false;
@@ -618,7 +618,7 @@ struct Receiver::Impl {
 Receiver::Receiver() : impl_(std::make_unique<Impl>()) {}
 Receiver::~Receiver() = default;
 
-std::shared_ptr<Receiver> Receiver::Create(const Config& config, int* error) {
+std::shared_ptr<Receiver> Receiver::Create(const Options& config, int* error) {
   const int rc = ValidateConfig(config, false);
   if (rc != 0) {
     if (error != nullptr) *error = rc;
@@ -766,7 +766,7 @@ int RequiredRepair(int k, double p, double target, int max_repair) {
   return -1;
 }
 
-Recommendation Recommend(const Policy& policy, const Config& current, const Feedback& feedback) {
+Recommendation Recommend(const Policy& policy, const Options& current, const Feedback& feedback) {
   Recommendation result;
   result.source_symbols = current.source_symbols;
   result.repair_symbols = current.repair_symbols;
@@ -825,9 +825,9 @@ Recommendation Recommend(const Policy& policy, const Config& current, const Feed
   return result;
 }
 
-Config RecommendedConfig(const Policy& policy, const Config& current, const Feedback& feedback) {
+Options RecommendedConfig(const Policy& policy, const Options& current, const Feedback& feedback) {
   const Recommendation recommendation = Recommend(policy, current, feedback);
-  Config config = current;
+  Options config = current;
   config.source_symbols = recommendation.source_symbols;
   config.repair_symbols = recommendation.repair_symbols;
   if (ValidateConfig(config, true) != 0) return current;

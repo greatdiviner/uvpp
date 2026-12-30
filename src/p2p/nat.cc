@@ -1297,7 +1297,7 @@ Task<Result<Mapping>> Pmp::Unmap(Protocol protocol, std::uint16_t internal_port,
 struct Pcp::Impl {
   PcpOptions options;
   Session session;
-  pcp_peer_policy policy;
+  PcpPeerPolicy policy;
 };
 
 Pcp::Pcp(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -1398,9 +1398,9 @@ Task<Result<PcpAnnounceReply>> Pcp::Announce(std::uint32_t lifetime_seconds,
   co_return co_await PcpAnnounce(impl_->session, lifetime_seconds, token);
 }
 
-void Pcp::SetPeerPolicy(pcp_peer_policy policy) noexcept { impl_->policy = std::move(policy); }
+void Pcp::SetPeerPolicy(PcpPeerPolicy policy) noexcept { impl_->policy = std::move(policy); }
 
-const pcp_peer_policy& Pcp::peer_policy() const noexcept { return impl_->policy; }
+const PcpPeerPolicy& Pcp::peer_policy() const noexcept { return impl_->policy; }
 
 namespace {
 
@@ -1521,42 +1521,42 @@ Task<Result<PcpThirdPartyReply>> Pcp::ThirdParty(const PcpThirdPartyRequest& req
   co_return co_await PcpThirdParty(impl_->session, request, token);
 }
 
-pcp_result_code PcpResultCode(std::uint8_t raw) noexcept {
+PcpCode PcpResultCode(std::uint8_t raw) noexcept {
   switch (raw) {
-    case 0: return pcp_result_code::kSuccess;
-    case 1: return pcp_result_code::kUnsupportedVersion;
-    case 2: return pcp_result_code::kNotAuthorized;
-    case 3: return pcp_result_code::kMalformedRequest;
-    case 4: return pcp_result_code::kUnsupportedOpcode;
-    case 5: return pcp_result_code::kUnsupportedOption;
-    case 6: return pcp_result_code::kMalformedOption;
-    case 7: return pcp_result_code::kNetworkFailure;
-    case 8: return pcp_result_code::kNoResources;
-    case 9: return pcp_result_code::kUnsupportedProtocol;
-    case 10: return pcp_result_code::kUserExQuota;
-    case 11: return pcp_result_code::kCannotProvideExternal;
-    case 12: return pcp_result_code::kAddressMismatch;
-    case 13: return pcp_result_code::kExcessiveRemotePeers;
-    default: return pcp_result_code::kUnknown;
+    case 0: return PcpCode::kSuccess;
+    case 1: return PcpCode::kUnsupportedVersion;
+    case 2: return PcpCode::kNotAuthorized;
+    case 3: return PcpCode::kMalformedRequest;
+    case 4: return PcpCode::kUnsupportedOpcode;
+    case 5: return PcpCode::kUnsupportedOption;
+    case 6: return PcpCode::kMalformedOption;
+    case 7: return PcpCode::kNetworkFailure;
+    case 8: return PcpCode::kNoResources;
+    case 9: return PcpCode::kUnsupportedProtocol;
+    case 10: return PcpCode::kUserExQuota;
+    case 11: return PcpCode::kCannotProvideExternal;
+    case 12: return PcpCode::kAddressMismatch;
+    case 13: return PcpCode::kExcessiveRemotePeers;
+    default: return PcpCode::kUnknown;
   }
 }
 
-const char* PcpResultName(pcp_result_code code) noexcept {
+const char* PcpResultName(PcpCode code) noexcept {
   switch (code) {
-    case pcp_result_code::kSuccess: return "SUCCESS";
-    case pcp_result_code::kUnsupportedVersion: return "UNSUPP_VERSION";
-    case pcp_result_code::kNotAuthorized: return "NOT_AUTHORIZED";
-    case pcp_result_code::kMalformedRequest: return "MALFORMED_REQUEST";
-    case pcp_result_code::kUnsupportedOpcode: return "UNSUPP_OPCODE";
-    case pcp_result_code::kUnsupportedOption: return "UNSUPP_OPTION";
-    case pcp_result_code::kMalformedOption: return "MALFORMED_OPTION";
-    case pcp_result_code::kNetworkFailure: return "NETWORK_FAILURE";
-    case pcp_result_code::kNoResources: return "NO_RESOURCES";
-    case pcp_result_code::kUnsupportedProtocol: return "UNSUPP_PROTOCOL";
-    case pcp_result_code::kUserExQuota: return "USER_EX_QUOTA";
-    case pcp_result_code::kCannotProvideExternal: return "CANNOT_PROVIDE_EXTERNAL";
-    case pcp_result_code::kAddressMismatch: return "ADDRESS_MISMATCH";
-    case pcp_result_code::kExcessiveRemotePeers: return "EXCESSIVE_REMOTE_PEERS";
+    case PcpCode::kSuccess: return "SUCCESS";
+    case PcpCode::kUnsupportedVersion: return "UNSUPP_VERSION";
+    case PcpCode::kNotAuthorized: return "NOT_AUTHORIZED";
+    case PcpCode::kMalformedRequest: return "MALFORMED_REQUEST";
+    case PcpCode::kUnsupportedOpcode: return "UNSUPP_OPCODE";
+    case PcpCode::kUnsupportedOption: return "UNSUPP_OPTION";
+    case PcpCode::kMalformedOption: return "MALFORMED_OPTION";
+    case PcpCode::kNetworkFailure: return "NETWORK_FAILURE";
+    case PcpCode::kNoResources: return "NO_RESOURCES";
+    case PcpCode::kUnsupportedProtocol: return "UNSUPP_PROTOCOL";
+    case PcpCode::kUserExQuota: return "USER_EX_QUOTA";
+    case PcpCode::kCannotProvideExternal: return "CANNOT_PROVIDE_EXTERNAL";
+    case PcpCode::kAddressMismatch: return "ADDRESS_MISMATCH";
+    case PcpCode::kExcessiveRemotePeers: return "EXCESSIVE_REMOTE_PEERS";
     default: return "UNKNOWN";
   }
 }

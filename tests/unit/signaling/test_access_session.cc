@@ -76,9 +76,9 @@ std::string Sha256Hex(std::string_view text) {
   return uvpp::hash::ToHex(std::span<const std::byte>(bytes, digest->size()));
 }
 
-SignalingPacket BasePacket(PacketType type, const std::string& request_id,
+Packet BasePacket(PacketType type, const std::string& request_id,
                            std::uint32_t version = kProtocolVersion) {
-  SignalingPacket packet;
+  Packet packet;
   packet.header.version = version;
   packet.header.type = type;
   packet.header.packet_id = 1;
@@ -87,7 +87,7 @@ SignalingPacket BasePacket(PacketType type, const std::string& request_id,
   return packet;
 }
 
-SignalingPacket MakeHandshakePacket(const std::string& request_id,
+Packet MakeHandshakePacket(const std::string& request_id,
                                     const std::string& nonce = "client-nonce") {
   HandshakeRequest request;
   request.client_version = 20261230;
@@ -99,12 +99,12 @@ SignalingPacket MakeHandshakePacket(const std::string& request_id,
   request.nonce = nonce;
   request.supported_compressions = {"gzip", "zstd"};
   auto payload = EncodeHandshakeRequest(request);
-  SignalingPacket packet = BasePacket(PacketType::kHandshakeRequest, request_id);
+  Packet packet = BasePacket(PacketType::kHandshakeRequest, request_id);
   packet.payload = payload ? *payload : std::string();
   return packet;
 }
 
-SignalingPacket MakeRegisterPacket(const std::string& request_id,
+Packet MakeRegisterPacket(const std::string& request_id,
                                    const std::string& peer_id,
                                    const std::string& credential,
                                    const std::string& session_token,
@@ -123,12 +123,12 @@ SignalingPacket MakeRegisterPacket(const std::string& request_id,
   request.device_id = device_id;
   request.ext["mode"] = "test";
   auto payload = EncodeRegisterRequest(request);
-  SignalingPacket packet = BasePacket(PacketType::kRegisterRequest, request_id);
+  Packet packet = BasePacket(PacketType::kRegisterRequest, request_id);
   packet.payload = payload ? *payload : std::string();
   return packet;
 }
 
-SignalingPacket MakeHeartbeatPacket(const std::string& request_id, std::uint64_t last_seq,
+Packet MakeHeartbeatPacket(const std::string& request_id, std::uint64_t last_seq,
                                     std::uint32_t queue_depth,
                                     std::uint64_t session_id = 0) {
   HeartbeatRequest request;
@@ -136,18 +136,18 @@ SignalingPacket MakeHeartbeatPacket(const std::string& request_id, std::uint64_t
   request.last_seq = last_seq;
   request.send_queue_depth = queue_depth;
   auto payload = EncodeHeartbeatRequest(request);
-  SignalingPacket packet = BasePacket(PacketType::kHeartbeatRequest, request_id);
+  Packet packet = BasePacket(PacketType::kHeartbeatRequest, request_id);
   packet.header.session_id = session_id;
   packet.payload = payload ? *payload : std::string();
   return packet;
 }
 
-Task<Result<SignalingPacket>> ReadPacket(std::shared_ptr<Stream> stream, FrameDecoder* decoder) {
+Task<Result<Packet>> ReadPacket(std::shared_ptr<Stream> stream, FrameDecoder* decoder) {
   for (;;) {
     auto next = decoder->Next();
     if (!next) co_return uvpp::Error(next.error());
     if (next->has_value()) {
-      auto packet = DecodeSignalingPacket(**next);
+      auto packet = DecodePacket(**next);
       if (!packet) co_return uvpp::Error(packet.error());
       co_return *packet;
     }
@@ -170,7 +170,7 @@ Task<void> AcceptTask(std::shared_ptr<AccessServer> server, std::shared_ptr<Stre
 }
 
 Task<void> ExchangeTask(std::shared_ptr<Stream> client, FrameDecoder* decoder,
-                        SignalingPacket packet, SignalingPacket* reply,
+                        Packet packet, Packet* reply,
                         uvpp_test::Cell<int>* done, uvpp_test::Cell<int>* error) {
   auto encoded = EncodeFramedPacket(TransportType::kTlsTcp, packet);
   if (!encoded) {
@@ -198,7 +198,7 @@ Task<void> ExchangeTask(std::shared_ptr<Stream> client, FrameDecoder* decoder,
 Task<void> DirectHandleTask(std::shared_ptr<AccessSessionService> service,
                             std::shared_ptr<AccessConnection> connection,
                             std::shared_ptr<Stream> client, FrameDecoder* decoder,
-                            SignalingPacket packet, SignalingPacket* reply,
+                            Packet packet, Packet* reply,
                             uvpp_test::Cell<int>* done, uvpp_test::Cell<int>* error) {
   co_await service->Handle(std::move(connection), std::move(packet));
   auto incoming = co_await ReadPacket(client, decoder);
@@ -271,10 +271,10 @@ class Harness {
     return uvpp_test::WaitFor([this]() { return server_->connection_count() == 1; });
   }
 
-  bool Exchange(const SignalingPacket& packet, SignalingPacket* reply) {
+  bool Exchange(const Packet& packet, Packet* reply) {
     op_done_ = 0;
     op_error_ = 0;
-    reply_ = SignalingPacket{};
+    reply_ = Packet{};
     thread_.RunInLoopSync([this, packet]() {
       UVPP_GO(thread_.loop(),
                     ExchangeTask(client_, &decoder_, packet, &reply_, &op_done_, &op_error_));
@@ -289,10 +289,10 @@ class Harness {
     return true;
   }
 
-  bool DirectHandle(const SignalingPacket& packet, SignalingPacket* reply) {
+  bool DirectHandle(const Packet& packet, Packet* reply) {
     op_done_ = 0;
     op_error_ = 0;
-    reply_ = SignalingPacket{};
+    reply_ = Packet{};
     bool found = false;
     thread_.RunInLoopSync([this, packet, &found]() {
       auto connections = server_->connections().Snapshot();
@@ -363,13 +363,13 @@ class Harness {
   FrameDecoder decoder_{TransportType::kTlsTcp};
   uvpp_test::Cell<int> op_done_{0};
   uvpp_test::Cell<int> op_error_{0};
-  SignalingPacket reply_;
+  Packet reply_;
 };
 
 class ScriptedAuthenticator final : public AccessPeerAuthenticator {
  public:
   explicit ScriptedAuthenticator(AccessAuthDecision decision) : decision_(std::move(decision)) {}
-  Task<AccessAuthDecision> Authenticate(const RegisterRequest&, const SignalingHeader&) override {
+  Task<AccessAuthDecision> Authenticate(const RegisterRequest&, const Header&) override {
     co_return decision_;
   }
 
@@ -404,7 +404,7 @@ UVPP_TEST(access_session, three_phase_handshake_register_heartbeat) {
   CHECK_TRUE(harness.Start(auth, options));
   CHECK_TRUE(harness.store_ != nullptr);
 
-  SignalingPacket reply;
+  Packet reply;
   CHECK_TRUE(harness.Exchange(MakeHandshakePacket("hs-1"), &reply));
   CHECK_EQ(static_cast<std::uint32_t>(reply.header.type),
            static_cast<std::uint32_t>(PacketType::kHandshakeResponse));
@@ -508,9 +508,9 @@ UVPP_TEST(access_session, idempotent_register_and_token_renewal) {
   Harness harness;
   CHECK_TRUE(harness.Start(auth, options));
 
-  SignalingPacket reply;
+  Packet reply;
   CHECK_TRUE(harness.Exchange(MakeHandshakePacket("hs-1"), &reply));
-  const SignalingPacket first_request =
+  const Packet first_request =
       MakeRegisterPacket("reg-1", peer_id, "secret-beta", "", "register-dup-1");
   CHECK_TRUE(harness.Exchange(first_request, &reply));
   CHECK_EQ(static_cast<std::uint32_t>(reply.header.type),
@@ -590,7 +590,7 @@ UVPP_TEST(access_session, expired_and_tampered_token_fall_back_to_credential) {
   Harness harness;
   CHECK_TRUE(harness.Start(auth, options));
 
-  SignalingPacket reply;
+  Packet reply;
   CHECK_TRUE(harness.Exchange(MakeHandshakePacket("hs-1"), &reply));
   CHECK_TRUE(harness.Exchange(MakeRegisterPacket("reg-1", peer_id, "secret-gamma", "",
                                                  "register-exp-1"),
@@ -656,9 +656,9 @@ UVPP_TEST(access_session, nine_error_code_paths) {
     AccessSessionOptions options;
     Harness harness;
     CHECK_TRUE(harness.Start(auth, options));
-    SignalingPacket bad = MakeHandshakePacket("hs-bad-version");
+    Packet bad = MakeHandshakePacket("hs-bad-version");
     bad.header.version = kProtocolVersion + 1;
-    SignalingPacket reply;
+    Packet reply;
     CHECK_TRUE(harness.DirectHandle(bad, &reply));
     CHECK_EQ(static_cast<std::uint32_t>(reply.header.type),
              static_cast<std::uint32_t>(PacketType::kError));
@@ -675,7 +675,7 @@ UVPP_TEST(access_session, nine_error_code_paths) {
     AccessSessionOptions options;
     Harness harness;
     CHECK_TRUE(harness.Start(auth, options));
-    SignalingPacket reply;
+    Packet reply;
     CHECK_TRUE(harness.Exchange(
         MakeRegisterPacket("reg-no-handshake", "peer-hs", "secret-hs", "", "reg-1002"),
         &reply));
@@ -692,7 +692,7 @@ UVPP_TEST(access_session, nine_error_code_paths) {
     AccessSessionOptions options;
     Harness harness;
     CHECK_TRUE(harness.Start(auth, options));
-    SignalingPacket reply;
+    Packet reply;
     CHECK_TRUE(harness.Exchange(MakeHandshakePacket("hs-1"), &reply));
     CHECK_TRUE(harness.Exchange(
         MakeRegisterPacket("reg-auth", "peer-auth", "wrong-secret", "", "reg-2001"), &reply));
@@ -710,7 +710,7 @@ UVPP_TEST(access_session, nine_error_code_paths) {
     AccessSessionOptions options;
     Harness harness;
     CHECK_TRUE(harness.Start(auth, options));
-    SignalingPacket reply;
+    Packet reply;
     CHECK_TRUE(harness.Exchange(MakeHandshakePacket("hs-1"), &reply));
     CHECK_TRUE(harness.Exchange(
         MakeRegisterPacket("reg-retired", "peer-retired", "secret", "", "reg-2002"), &reply));
@@ -728,7 +728,7 @@ UVPP_TEST(access_session, nine_error_code_paths) {
     AccessSessionOptions options;
     Harness harness;
     CHECK_TRUE(harness.Start(auth, options));
-    SignalingPacket reply;
+    Packet reply;
     CHECK_TRUE(harness.Exchange(MakeHandshakePacket("hs-1"), &reply));
     CHECK_TRUE(harness.Exchange(
         MakeRegisterPacket("reg-limited", "peer-limited", "secret", "", "reg-2003"), &reply));
@@ -748,7 +748,7 @@ UVPP_TEST(access_session, nine_error_code_paths) {
     AccessSessionOptions options;
     Harness harness;
     CHECK_TRUE(harness.Start(auth, options));
-    SignalingPacket reply;
+    Packet reply;
     CHECK_TRUE(harness.Exchange(MakeHandshakePacket("hs-1"), &reply));
     CHECK_TRUE(harness.Exchange(
         MakeRegisterPacket("reg-banned", "peer-banned", "secret", "", "reg-2004"), &reply));
@@ -764,7 +764,7 @@ UVPP_TEST(access_session, nine_error_code_paths) {
     AccessSessionOptions options;
     Harness harness;
     CHECK_TRUE(harness.Start(auth, options));
-    SignalingPacket reply;
+    Packet reply;
     CHECK_TRUE(harness.Exchange(MakeHandshakePacket("hs-1"), &reply));
     CHECK_TRUE(harness.Exchange(
         MakeRegisterPacket("reg-invalid", "peer-x", "", "invalid-token", "reg-2005"), &reply));
@@ -790,7 +790,7 @@ UVPP_TEST(access_session, nine_error_code_paths) {
     AccessSessionOptions options;
     Harness harness;
     CHECK_TRUE(harness.Start(auth, options, store));
-    SignalingPacket reply;
+    Packet reply;
     CHECK_TRUE(harness.Exchange(MakeHandshakePacket("hs-1"), &reply));
     CHECK_TRUE(harness.Exchange(
         MakeRegisterPacket("reg-expired", "peer-expired", "", token, "reg-2006"), &reply));
@@ -812,7 +812,7 @@ UVPP_TEST(access_session, nine_error_code_paths) {
     AccessSessionOptions options;
     Harness harness;
     CHECK_TRUE(harness.Start(auth, options));
-    SignalingPacket reply;
+    Packet reply;
     CHECK_TRUE(harness.Exchange(MakeHandshakePacket("hs-1"), &reply));
     CHECK_TRUE(harness.Exchange(
         MakeRegisterPacket("reg-rate", "peer-any", "credential", "", "reg-4001"), &reply));

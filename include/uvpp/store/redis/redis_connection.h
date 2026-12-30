@@ -1,5 +1,7 @@
 // uvpp - store::redis Connection: one exclusive, loop-affine RESP2 connection.
 //
+// SPDX-License-Identifier: MIT
+//
 // A Connection is the smallest unit that owns a byte stream: exactly one batch
 // of commands may be in flight at a time (a second caller gets `UV_EBUSY`;
 // concurrency is the pool's job), and create/use/close all happen on the
@@ -29,7 +31,7 @@
 #include <uvpp/core/stream.h>
 #include <uvpp/core/task.h>
 #include <uvpp/store/redis/redis_resp.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 
 #include <chrono>
 #include <cstddef>
@@ -60,13 +62,15 @@ namespace redis {
 /// There is deliberately no "allow plaintext" fallback: when uvpp was built
 /// with `UVPP_TLS=OFF`, `Dial` with `enabled == true` returns `UV_ENOTSUP`
 /// before touching the network instead of silently speaking cleartext.
-struct TlsConfig {
+struct TlsOptions {
   bool enabled = false;
   /// SNI / certificate name to check. Dial does not guess it from the IP
   /// endpoint; the caller (which knows the host name) fills it in.
   std::string server_name;
   std::shared_ptr<TlsContext> context;
 };
+
+using TlsConfig [[deprecated("use TlsOptions")]] = TlsOptions;
 
 class Timeout;
 class RedirectDialer;
@@ -229,7 +233,7 @@ class UVPP_API Connection final : public std::enable_shared_from_this<Connection
     /// caller arms its own connect budget around Dial + Handshake, so the two
     /// share one deadline). `<= 0` disables the internal timer.
     std::chrono::milliseconds connect_timeout{3000};
-    TlsConfig tls{};
+    TlsOptions tls{};
   };
 
   /// |stream| must already be connected (plain TCP, or a TLS stream whose

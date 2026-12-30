@@ -83,9 +83,9 @@ inline constexpr char kP2pRttUs[] = "p2p_rtt_us";
 }  // namespace metric_names
 
 /// §13 指标上报门面。空 `sink` 等价于全部关闭；非线程安全（与判定层其它对象一致）。
-class UVPP_API PcdnMetrics {
+class UVPP_API Metrics {
  public:
-  explicit PcdnMetrics(metrics::MetricSink* sink = nullptr) noexcept;
+  explicit Metrics(metrics::MetricSink* sink = nullptr) noexcept;
 
   // 通用出口（标签串形如 "result=Ok" 或 "result=Ok,version=v1,redis=hit"）。
   void Counter(std::string_view name, double value = 1.0, std::string_view labels = {},
@@ -147,6 +147,7 @@ class UVPP_API PcdnMetrics {
  private:
   metrics::MetricSink* sink_;
 };
+using PcdnMetrics [[deprecated("use Metrics")]] = Metrics;
 
 // ---------------------------------------------------------------------------
 // 脱敏请求日志（T8 / §13）

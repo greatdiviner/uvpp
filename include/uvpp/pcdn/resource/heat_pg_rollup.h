@@ -1,5 +1,7 @@
 // uvpp - pcdn::heat::PgHeatRollup：热度汇聚的 PG 落库（S4）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 表（`docs/sql/0002_pcdn_services.sql` 的 S4 部分）：
 //
 //   heat_rollup(bucket_ts, kind, key, score, bytes, updated_at, pk(bucket_ts, kind, key))

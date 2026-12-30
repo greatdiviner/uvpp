@@ -18,9 +18,9 @@
 namespace uvpp::p2p {
 namespace {
 
-nat_family_strategy EvaluateFamily(const std::optional<nat_profile>& profile, bool local_ok,
+NatFamilyStrategy EvaluateFamily(const std::optional<NatProfile>& profile, bool local_ok,
                                    bool ipv6) {
-  nat_family_strategy out;
+  NatFamilyStrategy out;
   if (!local_ok) {
     return out;
   }
@@ -30,39 +30,39 @@ nat_family_strategy EvaluateFamily(const std::optional<nat_profile>& profile, bo
     out.priority = 120;
     return out;
   }
-  const nat_label label = profile->label;
-  if (label == nat_label::kUdpBlocked) {
+  const NatLabel label = profile->label;
+  if (label == NatLabel::kUdpBlocked) {
     out.udp_blocked = true;
     return out;
   }
   out.usable = true;
   switch (label) {
-    case nat_label::kOpenInternet:
+    case NatLabel::kOpenInternet:
       out.direct_public = true;
       out.priority = 400;
       break;
-    case nat_label::kFullCone:
+    case NatLabel::kFullCone:
       out.priority = 320;
       break;
-    case nat_label::kRestrictedCone:
+    case NatLabel::kRestrictedCone:
       out.priority = 300;
       break;
-    case nat_label::kPortRestrictedCone:
+    case NatLabel::kPortRestrictedCone:
       out.priority = 280;
       break;
-    case nat_label::kNat66:
+    case NatLabel::kNat66:
       out.demoted = true;
       out.priority = 200;
       break;
-    case nat_label::kSymmetric:
+    case NatLabel::kSymmetric:
       out.symmetric = true;
       out.priority = 80;
       break;
-    case nat_label::kUnknown:
+    case NatLabel::kUnknown:
       out.demoted = true;
       out.priority = 60;
       break;
-    case nat_label::kUdpBlocked:
+    case NatLabel::kUdpBlocked:
       out.usable = false;
       out.udp_blocked = true;
       break;
@@ -74,23 +74,23 @@ nat_family_strategy EvaluateFamily(const std::optional<nat_profile>& profile, bo
 
 }  // namespace
 
-const char* Name(nat_reprobe_reason reason) noexcept {
+const char* Name(NatReprobeReason reason) noexcept {
   switch (reason) {
-    case nat_reprobe_reason::kNone:
+    case NatReprobeReason::kNone:
       return "NONE";
-    case nat_reprobe_reason::kNoCache:
+    case NatReprobeReason::kNoCache:
       return "NO_CACHE";
-    case nat_reprobe_reason::kExpired:
+    case NatReprobeReason::kExpired:
       return "EXPIRED";
-    case nat_reprobe_reason::kNetworkChanged:
+    case NatReprobeReason::kNetworkChanged:
       return "NETWORK_CHANGED";
-    case nat_reprobe_reason::kConsecutiveFailures:
+    case NatReprobeReason::kConsecutiveFailures:
       return "CONSECUTIVE_FAILURES";
   }
   return "UNKNOWN";
 }
 
-NatProfileCache::NatProfileCache(nat_cache_options options) : options_(options) {
+NatProfileCache::NatProfileCache(NatCacheOptions options) : options_(options) {
   if (options_.failure_threshold == 0) {
     options_.failure_threshold = kNatReprobeFailureThreshold;
   }
@@ -99,7 +99,7 @@ NatProfileCache::NatProfileCache(nat_cache_options options) : options_(options) 
   }
 }
 
-void NatProfileCache::Store(const nat_profile& profile, std::uint64_t now_ns) {
+void NatProfileCache::Store(const NatProfile& profile, std::uint64_t now_ns) {
   std::lock_guard<std::mutex> lock(mutex_);
   const bool ipv6 = profile.family == AF_INET6 || (profile.family == 0 && profile.ipv6);
   Slot& slot = ipv6 ? v6_ : v4_;
@@ -109,7 +109,7 @@ void NatProfileCache::Store(const nat_profile& profile, std::uint64_t now_ns) {
   ResetFailuresLocked();
 }
 
-std::optional<nat_profile> NatProfileCache::Lookup(bool ipv6, std::uint64_t now_ns) const {
+std::optional<NatProfile> NatProfileCache::Lookup(bool ipv6, std::uint64_t now_ns) const {
   std::lock_guard<std::mutex> lock(mutex_);
   const Slot& slot = ipv6 ? v6_ : v4_;
   if (!slot.profile || slot.invalidated) {
@@ -180,26 +180,26 @@ std::uint32_t NatProfileCache::consecutive_failures(std::uint64_t now_ns) const 
   return consecutive_failures_;
 }
 
-nat_reprobe_reason NatProfileCache::ReprobeReason(bool ipv6, std::uint64_t now_ns) const {
+NatReprobeReason NatProfileCache::ReprobeReason(bool ipv6, std::uint64_t now_ns) const {
   std::lock_guard<std::mutex> lock(mutex_);
   if (FailureTriggerActiveLocked(now_ns)) {
-    return nat_reprobe_reason::kConsecutiveFailures;
+    return NatReprobeReason::kConsecutiveFailures;
   }
   const Slot& slot = ipv6 ? v6_ : v4_;
   if (slot.invalidated) {
-    return nat_reprobe_reason::kNetworkChanged;
+    return NatReprobeReason::kNetworkChanged;
   }
   if (!slot.profile) {
-    return nat_reprobe_reason::kNoCache;
+    return NatReprobeReason::kNoCache;
   }
   if (now_ns < slot.stored_at_ns || now_ns - slot.stored_at_ns >= options_.ttl_ns) {
-    return nat_reprobe_reason::kExpired;
+    return NatReprobeReason::kExpired;
   }
-  return nat_reprobe_reason::kNone;
+  return NatReprobeReason::kNone;
 }
 
 bool NatProfileCache::NeedsReprobe(bool ipv6, std::uint64_t now_ns) const {
-  return ReprobeReason(ipv6, now_ns) != nat_reprobe_reason::kNone;
+  return ReprobeReason(ipv6, now_ns) != NatReprobeReason::kNone;
 }
 
 std::uint64_t NatProfileCache::network_generation() const {
@@ -212,9 +212,9 @@ std::uint64_t NatProfileCache::last_invalidation_ns() const {
   return last_invalidation_ns_;
 }
 
-nat_discovery_report BuildNatReport(const nat_profile& profile, const local_ip_capability& local,
+NatDiscoveryReport BuildNatReport(const NatProfile& profile, const LocalIpCapability& local,
                                     bool dual_stack) {
-  nat_discovery_report report;
+  NatDiscoveryReport report;
   report.family = profile.family != 0 ? profile.family : (profile.ipv6 ? AF_INET6 : AF_INET);
   report.dual_stack = dual_stack;
   report.label = profile.label;
@@ -236,13 +236,13 @@ nat_discovery_report BuildNatReport(const nat_profile& profile, const local_ip_c
   return report;
 }
 
-nat_link_strategy EvaluateNatLinkStrategy(const std::optional<nat_profile>& v4,
-                                          const std::optional<nat_profile>& v6,
-                                          const local_ip_capability& local) {
-  nat_link_strategy strategy;
+NatLinkStrategy EvaluateNatLinkStrategy(const std::optional<NatProfile>& v4,
+                                          const std::optional<NatProfile>& v6,
+                                          const LocalIpCapability& local) {
+  NatLinkStrategy strategy;
   const bool v4_local_ok = local.v4_socket_ok && local.v4_route_ok && local.has_v4_non_loopback;
   const bool v6_local_ok = local.v6_socket_ok && local.v6_route_ok &&
-                           local.strongest_v6 == ipv6_address_class::kGlobalUnicast;
+                           local.strongest_v6 == Ipv6AddressClass::kGlobalUnicast;
   strategy.ipv4 = EvaluateFamily(v4, v4_local_ok, false);
   strategy.ipv6 = EvaluateFamily(v6, v6_local_ok, true);
   if (!strategy.ipv6.usable) {
@@ -262,13 +262,13 @@ nat_link_strategy EvaluateNatLinkStrategy(const std::optional<nat_profile>& v4,
 }
 
 #if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
-nat_candidate_apply_result ApplyNatPolicyToCandidates(const nat_link_strategy& strategy,
+NatCandidateApplyResult ApplyNatPolicyToCandidates(const NatLinkStrategy& strategy,
                                                        std::vector<P2pCandidate>& candidates) {
-  nat_candidate_apply_result result;
+  NatCandidateApplyResult result;
   std::size_t write = 0;
   for (std::size_t i = 0; i < candidates.size(); ++i) {
     P2pCandidate candidate = candidates[i];
-    const nat_family_strategy* family = nullptr;
+    const NatFamilyStrategy* family = nullptr;
     if (candidate.endpoint.family() == AF_INET6) {
       family = &strategy.ipv6;
     } else if (candidate.endpoint.family() == AF_INET) {
@@ -288,22 +288,22 @@ nat_candidate_apply_result ApplyNatPolicyToCandidates(const nat_link_strategy& s
   result.kept = write;
   return result;
 }
-Result<P2pCandidate> BuildMappingCandidate(const nat::mapping_lease& lease, std::uint16_t id,
+Result<P2pCandidate> BuildMappingCandidate(const nat::MappingLease& lease, std::uint16_t id,
                                             std::uint32_t priority) {
-  if (id == 0 || lease.state != nat::mapping_state::kActive || !lease.external_endpoint.valid() ||
+  if (id == 0 || lease.state != nat::MappingState::kActive || !lease.external_endpoint.valid() ||
       lease.external_endpoint.port() == 0) {
     return Error(UV_EINVAL);
   }
   P2pCandidate candidate;
   candidate.id = id;
   candidate.endpoint = lease.external_endpoint;
-  candidate.reachability = P2pReachability::kDirectPublic;
+  candidate.reachability = Reachability::kDirectPublic;
   candidate.direct_public = true;
   candidate.priority = priority;
-  std::uint8_t mask = static_cast<std::uint8_t>((1u << static_cast<unsigned>(P2pTransport::kKcp)) |
-                                                  (1u << static_cast<unsigned>(P2pTransport::kQuic)));
+  std::uint8_t mask = static_cast<std::uint8_t>((1u << static_cast<unsigned>(Transport::kKcp)) |
+                                                  (1u << static_cast<unsigned>(Transport::kQuic)));
   if (lease.mapping.protocol == nat::Protocol::kTcp) {
-    mask = static_cast<std::uint8_t>(mask | (1u << static_cast<unsigned>(P2pTransport::kTcp)));
+    mask = static_cast<std::uint8_t>(mask | (1u << static_cast<unsigned>(Transport::kTcp)));
   }
   candidate.transport_mask = mask;
   return candidate;
@@ -314,7 +314,7 @@ namespace {
 /// 去重/覆盖规则（Build 之后的部分），针孔与普通映射共用：同 id 覆盖；同 (family, port)
 /// 只保留优先级更高（数值更小）的候选。
 bool UpsertBuiltCandidate(std::vector<P2pCandidate>& candidates, const P2pCandidate& incoming,
-                          const nat::mapping_lease& lease, mapping_candidate_meta* meta) {
+                          const nat::MappingLease& lease, MappingCandidateMeta* meta) {
   for (const P2pCandidate& existing : candidates) {
     if (existing.endpoint.family() == incoming.endpoint.family() &&
         existing.endpoint.port() == incoming.endpoint.port() && existing.id != incoming.id &&
@@ -360,19 +360,19 @@ Endpoint EndpointWithPort(const Endpoint& base, std::uint16_t port) {
   return out;
 }
 
-std::uint8_t MappingTransportMask(const nat::mapping_lease& lease) {
-  std::uint8_t mask = static_cast<std::uint8_t>((1u << static_cast<unsigned>(P2pTransport::kKcp)) |
-                                                (1u << static_cast<unsigned>(P2pTransport::kQuic)));
+std::uint8_t MappingTransportMask(const nat::MappingLease& lease) {
+  std::uint8_t mask = static_cast<std::uint8_t>((1u << static_cast<unsigned>(Transport::kKcp)) |
+                                                (1u << static_cast<unsigned>(Transport::kQuic)));
   if (lease.mapping.protocol == nat::Protocol::kTcp) {
-    mask = static_cast<std::uint8_t>(mask | (1u << static_cast<unsigned>(P2pTransport::kTcp)));
+    mask = static_cast<std::uint8_t>(mask | (1u << static_cast<unsigned>(Transport::kTcp)));
   }
   return mask;
 }
 
 }  // namespace
 
-bool UpsertMappingCandidate(std::vector<P2pCandidate>& candidates, const nat::mapping_lease& lease,
-                            std::uint16_t id, mapping_candidate_meta* meta) {
+bool UpsertMappingCandidate(std::vector<P2pCandidate>& candidates, const nat::MappingLease& lease,
+                            std::uint16_t id, MappingCandidateMeta* meta) {
   auto built = BuildMappingCandidate(lease, id);
   if (!built) {
     return false;
@@ -380,33 +380,33 @@ bool UpsertMappingCandidate(std::vector<P2pCandidate>& candidates, const nat::ma
   return UpsertBuiltCandidate(candidates, *built, lease, meta);
 }
 
-Result<P2pCandidate> BuildPinholeCandidate(const nat::mapping_lease& lease,
+Result<P2pCandidate> BuildPinholeCandidate(const nat::MappingLease& lease,
                                            const Endpoint& local_ipv6, std::uint16_t id,
                                            std::uint32_t priority) {
-  if (id == 0 || lease.state != nat::mapping_state::kActive || !lease.pinhole ||
+  if (id == 0 || lease.state != nat::MappingState::kActive || !lease.pinhole ||
       lease.mapping.internal_port == 0) {
     return Error(UV_EINVAL);
   }
   if (!local_ipv6.valid() || local_ipv6.family() != AF_INET6) {
     return Error(UV_EADDRNOTAVAIL);
   }
-  const ipv6_address_class cls = ClassifyIpv6Address(local_ipv6);
-  if (cls != ipv6_address_class::kGlobalUnicast && cls != ipv6_address_class::kUniqueLocal) {
+  const Ipv6AddressClass cls = ClassifyIpv6Address(local_ipv6);
+  if (cls != Ipv6AddressClass::kGlobalUnicast && cls != Ipv6AddressClass::kUniqueLocal) {
     return Error(UV_EADDRNOTAVAIL);
   }
   P2pCandidate candidate;
   candidate.id = id;
   candidate.endpoint = EndpointWithPort(local_ipv6, lease.mapping.internal_port);
-  candidate.reachability = P2pReachability::kDirectPublic;
+  candidate.reachability = Reachability::kDirectPublic;
   candidate.direct_public = true;
   candidate.priority = priority;
   candidate.transport_mask = MappingTransportMask(lease);
   return candidate;
 }
 
-bool UpsertPinholeCandidate(std::vector<P2pCandidate>& candidates, const nat::mapping_lease& lease,
+bool UpsertPinholeCandidate(std::vector<P2pCandidate>& candidates, const nat::MappingLease& lease,
                             const Endpoint& local_ipv6, std::uint16_t id,
-                            mapping_candidate_meta* meta) {
+                            MappingCandidateMeta* meta) {
   auto built = BuildPinholeCandidate(lease, local_ipv6, id);
   if (!built) {
     return false;

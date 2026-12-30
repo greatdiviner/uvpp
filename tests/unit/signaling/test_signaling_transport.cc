@@ -35,7 +35,7 @@ constexpr int kPending = 12345;
 struct Outcome {
   uvpp_test::Cell<int> done{kPending};
   int error = 0;
-  SignalingConnection connection;
+  Connection connection;
 };
 
 Endpoint EndpointFor(unsigned short port) {
@@ -55,8 +55,8 @@ SignalingEndpoint BaseEndpoint(const std::string& id = "signal-1") {
   return endpoint;
 }
 
-SignalingRacePolicy FastPolicy() {
-  SignalingRacePolicy policy;
+RacePolicy FastPolicy() {
+  RacePolicy policy;
   policy.connect_timeout = 500ms;
   policy.happy_eyeballs_delay = 0ms;
   policy.backoff_initial = 10ms;
@@ -73,7 +73,7 @@ Result<std::shared_ptr<Stream>> FakeStream() {
   return std::shared_ptr<Stream>(MockStream::Create());
 }
 
-Task<void> RunDialTask(std::shared_ptr<SignalingTransportDialer> dialer, CancelToken token,
+Task<void> RunDialTask(std::shared_ptr<TransportDialer> dialer, CancelToken token,
                        Outcome* outcome) {
   auto result = co_await dialer->Dial(token);
   if (result) {
@@ -85,19 +85,19 @@ Task<void> RunDialTask(std::shared_ptr<SignalingTransportDialer> dialer, CancelT
   outcome->done = 1;
 }
 
-void StartDial(const std::shared_ptr<SignalingTransportDialer>& dialer, CancelToken token,
+void StartDial(const std::shared_ptr<TransportDialer>& dialer, CancelToken token,
                Outcome* outcome) {
   UVPP_GO(uvpp::Loop::Current(), RunDialTask(dialer, token, outcome));
 }
 
-Task<void> WaitKeepaliveTask(std::shared_ptr<SignalingKeepalive> keepalive, CancelToken token,
+Task<void> WaitKeepaliveTask(std::shared_ptr<Keepalive> keepalive, CancelToken token,
                              uvpp_test::Cell<int>* result) {
   auto waited = co_await keepalive->Wait(token);
   *result = waited ? 0 : waited.error();
 }
 
-Task<void> InvokeDialFnTask(SignalingDialFn fn, SignalingEndpoint endpoint,
-                            SignalingTransportKind kind, uvpp_test::Cell<int>* result) {
+Task<void> InvokeDialFnTask(DialFn fn, SignalingEndpoint endpoint,
+                            TransportKind kind, uvpp_test::Cell<int>* result) {
   auto dialed = co_await fn(endpoint, kind, CancelToken{});
   *result = dialed ? 0 : dialed.error();
 }
@@ -116,13 +116,13 @@ class LoopFixture {
 }  // namespace
 
 UVPP_TEST(signaling_transport, cache_ttl_key_isolation_and_validation) {
-  SignalingTransportCache cache;
+  TransportCache cache;
   SignalingEndpoint endpoint = BaseEndpoint();
-  cache.Store(endpoint, SignalingTransportKind::kQuic, 1000, 500ms);
+  cache.Store(endpoint, TransportKind::kQuic, 1000, 500ms);
   CHECK_EQ(cache.size(), std::size_t{1});
   auto hit = cache.Lookup(endpoint, 1499);
   CHECK(hit.has_value());
-  CHECK(*hit == SignalingTransportKind::kQuic);
+  CHECK(*hit == TransportKind::kQuic);
   CHECK_FALSE(cache.Lookup(endpoint, 1500).has_value());
 
   SignalingEndpoint other_id = endpoint;
@@ -142,16 +142,16 @@ UVPP_TEST(signaling_transport, cache_ttl_key_isolation_and_validation) {
   CHECK_FALSE(cache.Lookup(other_tls, 1200).has_value());
 
   // Storing the same key replaces the entry; zero TTL erases it.
-  cache.Store(endpoint, SignalingTransportKind::kTlsTcp, 1100, 500ms);
+  cache.Store(endpoint, TransportKind::kTlsTcp, 1100, 500ms);
   auto replaced = cache.Lookup(endpoint, 1200);
   CHECK(replaced.has_value());
-  CHECK(*replaced == SignalingTransportKind::kTlsTcp);
-  cache.Store(endpoint, SignalingTransportKind::kQuic, 1200, 0ms);
+  CHECK(*replaced == TransportKind::kTlsTcp);
+  cache.Store(endpoint, TransportKind::kQuic, 1200, 0ms);
   CHECK_FALSE(cache.Lookup(endpoint, 1200).has_value());
-  cache.Store(endpoint, SignalingTransportKind::kQuic, 1200, 500ms);
+  cache.Store(endpoint, TransportKind::kQuic, 1200, 500ms);
   cache.Erase(endpoint);
   CHECK_EQ(cache.size(), std::size_t{0});
-  cache.Store(endpoint, SignalingTransportKind::kQuic, 1200, 500ms);
+  cache.Store(endpoint, TransportKind::kQuic, 1200, 500ms);
   cache.Clear();
   CHECK_EQ(cache.size(), std::size_t{0});
 
@@ -159,22 +159,22 @@ UVPP_TEST(signaling_transport, cache_ttl_key_isolation_and_validation) {
   CHECK_EQ(fixture.Start(), 0);
   fixture.RunInLoopSync([&]() {
     auto policy = FastPolicy();
-    SignalingTransportDialers dialers;
+    TransportDialers dialers;
     SignalingEndpoint bad;
-    CHECK_FALSE(SignalingTransportDialer::Create(fixture.loop(), bad, policy, dialers));
+    CHECK_FALSE(TransportDialer::Create(fixture.loop(), bad, policy, dialers));
     {
-      SignalingRacePolicy broken = policy;
+      RacePolicy broken = policy;
       broken.connect_timeout = 0ms;
-      SignalingTransportDialers valid;
-      valid.quic = [](const SignalingEndpoint&, SignalingTransportKind, CancelToken)
+      TransportDialers valid;
+      valid.quic = [](const SignalingEndpoint&, TransportKind, CancelToken)
           -> Task<Result<std::shared_ptr<Stream>>> { co_return FakeStream(); };
-      CHECK_FALSE(SignalingTransportDialer::Create(fixture.loop(), endpoint, broken, valid));
+      CHECK_FALSE(TransportDialer::Create(fixture.loop(), endpoint, broken, valid));
       broken = policy;
       broken.backoff_jitter = 1.5;
-      CHECK_FALSE(SignalingTransportDialer::Create(fixture.loop(), endpoint, broken, valid));
+      CHECK_FALSE(TransportDialer::Create(fixture.loop(), endpoint, broken, valid));
       broken = policy;
       broken.keepalive_max_missed = 0;
-      CHECK_FALSE(SignalingTransportDialer::Create(fixture.loop(), endpoint, broken, valid));
+      CHECK_FALSE(TransportDialer::Create(fixture.loop(), endpoint, broken, valid));
     }
   });
 }
@@ -186,13 +186,13 @@ UVPP_TEST(signaling_transport, quic_wins_race_cancels_loser_and_cache_makes_stic
   auto loser_cancelled = std::make_shared<std::atomic<int>>(0);
   auto quic_calls = std::make_shared<std::atomic<int>>(0);
   auto tls_calls = std::make_shared<std::atomic<int>>(0);
-  SignalingTransportDialers dialers;
-  dialers.quic = [quic_calls](const SignalingEndpoint&, SignalingTransportKind, CancelToken)
+  TransportDialers dialers;
+  dialers.quic = [quic_calls](const SignalingEndpoint&, TransportKind, CancelToken)
       -> Task<Result<std::shared_ptr<Stream>>> {
     (*quic_calls)++;
     co_return FakeStream();
   };
-  dialers.tls_tcp = [loser_cancelled, tls_calls](const SignalingEndpoint&, SignalingTransportKind,
+  dialers.tls_tcp = [loser_cancelled, tls_calls](const SignalingEndpoint&, TransportKind,
                                                 CancelToken token)
       -> Task<Result<std::shared_ptr<Stream>>> {
     (*tls_calls)++;
@@ -203,12 +203,12 @@ UVPP_TEST(signaling_transport, quic_wins_race_cancels_loser_and_cache_makes_stic
     }
     co_return FakeStream();
   };
-  auto cache = std::make_shared<SignalingTransportCache>();
+  auto cache = std::make_shared<TransportCache>();
   auto policy = FastPolicy();
   policy.happy_eyeballs_delay = 150ms;
-  std::shared_ptr<SignalingTransportDialer> dialer;
+  std::shared_ptr<TransportDialer> dialer;
   fixture.RunInLoopSync([&]() {
-    auto created = SignalingTransportDialer::Create(fixture.loop(), BaseEndpoint(), policy, dialers,
+    auto created = TransportDialer::Create(fixture.loop(), BaseEndpoint(), policy, dialers,
                                                     cache);
     CHECK(static_cast<bool>(created));
     if (created) dialer = *created;
@@ -219,7 +219,7 @@ UVPP_TEST(signaling_transport, quic_wins_race_cancels_loser_and_cache_makes_stic
   fixture.RunInLoopSync([&]() { StartDial(dialer, CancelToken{}, &first); });
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return first.done.get() == 1; }, 5s));
   CHECK_EQ(first.error, 0);
-  CHECK(first.connection.kind == SignalingTransportKind::kQuic);
+  CHECK(first.connection.kind == TransportKind::kQuic);
   CHECK(first.connection.keepalive != nullptr);
   CHECK_EQ(first.connection.attempts, std::size_t{2});
   CHECK_FALSE(first.connection.from_cache);
@@ -230,7 +230,7 @@ UVPP_TEST(signaling_transport, quic_wins_race_cancels_loser_and_cache_makes_stic
   auto cached = cache->Lookup(BaseEndpoint(),
                               static_cast<std::int64_t>(uvpp::MonotonicNanos() / 1'000'000ull));
   CHECK(cached.has_value());
-  CHECK(*cached == SignalingTransportKind::kQuic);
+  CHECK(*cached == TransportKind::kQuic);
 
   // The second dial starts the cached QUIC candidate first; TLS waits the
   // Happy Eyeballs delay and loses to the immediate cached winner.
@@ -238,7 +238,7 @@ UVPP_TEST(signaling_transport, quic_wins_race_cancels_loser_and_cache_makes_stic
   fixture.RunInLoopSync([&]() { StartDial(dialer, CancelToken{}, &second); });
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return second.done.get() == 1; }, 5s));
   CHECK_EQ(second.error, 0);
-  CHECK(second.connection.kind == SignalingTransportKind::kQuic);
+  CHECK(second.connection.kind == TransportKind::kQuic);
   CHECK_TRUE(second.connection.from_cache);
   CHECK_EQ(second.connection.attempts, std::size_t{2});
   CHECK_EQ(quic_calls->load(), 2);
@@ -261,20 +261,20 @@ UVPP_TEST(signaling_transport, tls_tcp_wins_and_becomes_cached_sticky_preference
   CHECK_EQ(fixture.Start(), 0);
 
   auto quic_calls = std::make_shared<std::atomic<int>>(0);
-  SignalingTransportDialers dialers;
-  dialers.quic = [quic_calls](const SignalingEndpoint&, SignalingTransportKind, CancelToken)
+  TransportDialers dialers;
+  dialers.quic = [quic_calls](const SignalingEndpoint&, TransportKind, CancelToken)
       -> Task<Result<std::shared_ptr<Stream>>> {
     (*quic_calls)++;
     co_return Error(UV_ECONNREFUSED);
   };
-  dialers.tls_tcp = [](const SignalingEndpoint&, SignalingTransportKind, CancelToken)
+  dialers.tls_tcp = [](const SignalingEndpoint&, TransportKind, CancelToken)
       -> Task<Result<std::shared_ptr<Stream>>> { co_return FakeStream(); };
-  auto cache = std::make_shared<SignalingTransportCache>();
+  auto cache = std::make_shared<TransportCache>();
   auto policy = FastPolicy();
   policy.happy_eyeballs_delay = 250ms;
-  std::shared_ptr<SignalingTransportDialer> dialer;
+  std::shared_ptr<TransportDialer> dialer;
   fixture.RunInLoopSync([&]() {
-    auto created = SignalingTransportDialer::Create(fixture.loop(), BaseEndpoint("s-tls"), policy,
+    auto created = TransportDialer::Create(fixture.loop(), BaseEndpoint("s-tls"), policy,
                                                     dialers, cache);
     CHECK(static_cast<bool>(created));
     if (created) dialer = *created;
@@ -283,20 +283,20 @@ UVPP_TEST(signaling_transport, tls_tcp_wins_and_becomes_cached_sticky_preference
   fixture.RunInLoopSync([&]() { StartDial(dialer, CancelToken{}, &first); });
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return first.done.get() == 1; }, 5s));
   CHECK_EQ(first.error, 0);
-  CHECK(first.connection.kind == SignalingTransportKind::kTlsTcp);
+  CHECK(first.connection.kind == TransportKind::kTlsTcp);
   CHECK_EQ(quic_calls->load(), 1);
 
   // Make QUIC healthy on the second dial: the cached TLS candidate is sticky
   // and wins before QUIC's delayed start.
   auto quic_healthy = std::make_shared<std::atomic<int>>(0);
-  dialers.quic = [quic_healthy](const SignalingEndpoint&, SignalingTransportKind, CancelToken)
+  dialers.quic = [quic_healthy](const SignalingEndpoint&, TransportKind, CancelToken)
       -> Task<Result<std::shared_ptr<Stream>>> {
     (*quic_healthy)++;
     co_return FakeStream();
   };
-  std::shared_ptr<SignalingTransportDialer> dialer2;
+  std::shared_ptr<TransportDialer> dialer2;
   fixture.RunInLoopSync([&]() {
-    auto created = SignalingTransportDialer::Create(fixture.loop(), BaseEndpoint("s-tls"), policy,
+    auto created = TransportDialer::Create(fixture.loop(), BaseEndpoint("s-tls"), policy,
                                                     dialers, cache);
     CHECK(static_cast<bool>(created));
     if (created) dialer2 = *created;
@@ -305,7 +305,7 @@ UVPP_TEST(signaling_transport, tls_tcp_wins_and_becomes_cached_sticky_preference
   fixture.RunInLoopSync([&]() { StartDial(dialer2, CancelToken{}, &second); });
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return second.done.get() == 1; }, 5s));
   CHECK_EQ(second.error, 0);
-  CHECK(second.connection.kind == SignalingTransportKind::kTlsTcp);
+  CHECK(second.connection.kind == TransportKind::kTlsTcp);
   CHECK_TRUE(second.connection.from_cache);
   // QUIC's delayed start is cancelled before its dialer runs (or is cancelled
   // by the winner immediately after).
@@ -317,8 +317,8 @@ UVPP_TEST(signaling_transport, security_failure_stops_race_without_fallback_or_c
   CHECK_EQ(fixture.Start(), 0);
 
   auto quic_cancelled = std::make_shared<std::atomic<int>>(0);
-  SignalingTransportDialers dialers;
-  dialers.quic = [quic_cancelled](const SignalingEndpoint&, SignalingTransportKind,
+  TransportDialers dialers;
+  dialers.quic = [quic_cancelled](const SignalingEndpoint&, TransportKind,
                                   CancelToken token) -> Task<Result<std::shared_ptr<Stream>>> {
     auto slept = co_await uvpp::SleepFor(300ms, token);
     if (!slept) {
@@ -327,14 +327,14 @@ UVPP_TEST(signaling_transport, security_failure_stops_race_without_fallback_or_c
     }
     co_return FakeStream();
   };
-  dialers.tls_tcp = [](const SignalingEndpoint&, SignalingTransportKind, CancelToken)
+  dialers.tls_tcp = [](const SignalingEndpoint&, TransportKind, CancelToken)
       -> Task<Result<std::shared_ptr<Stream>>> { co_return Error(UV_EACCES); };
-  auto cache = std::make_shared<SignalingTransportCache>();
+  auto cache = std::make_shared<TransportCache>();
   auto policy = FastPolicy();
   policy.max_race_rounds = 5;
-  std::shared_ptr<SignalingTransportDialer> dialer;
+  std::shared_ptr<TransportDialer> dialer;
   fixture.RunInLoopSync([&]() {
-    auto created = SignalingTransportDialer::Create(fixture.loop(), BaseEndpoint("s-sec"), policy,
+    auto created = TransportDialer::Create(fixture.loop(), BaseEndpoint("s-sec"), policy,
                                                     dialers, cache);
     CHECK(static_cast<bool>(created));
     if (created) dialer = *created;
@@ -359,23 +359,23 @@ UVPP_TEST(signaling_transport, backoff_retries_until_tls_succeeds) {
   CHECK_EQ(fixture.Start(), 0);
 
   auto tls_attempts = std::make_shared<std::atomic<int>>(0);
-  SignalingTransportDialers dialers;
-  dialers.quic = [](const SignalingEndpoint&, SignalingTransportKind, CancelToken)
+  TransportDialers dialers;
+  dialers.quic = [](const SignalingEndpoint&, TransportKind, CancelToken)
       -> Task<Result<std::shared_ptr<Stream>>> { co_return Error(UV_ECONNREFUSED); };
-  dialers.tls_tcp = [tls_attempts](const SignalingEndpoint&, SignalingTransportKind, CancelToken)
+  dialers.tls_tcp = [tls_attempts](const SignalingEndpoint&, TransportKind, CancelToken)
       -> Task<Result<std::shared_ptr<Stream>>> {
     const int attempt = ++(*tls_attempts);
     if (attempt < 3) co_return Error(UV_ECONNREFUSED);
     co_return FakeStream();
   };
-  auto cache = std::make_shared<SignalingTransportCache>();
+  auto cache = std::make_shared<TransportCache>();
   auto policy = FastPolicy();
   policy.max_race_rounds = 5;
   policy.backoff_initial = 5ms;
   policy.backoff_max = 10ms;
-  std::shared_ptr<SignalingTransportDialer> dialer;
+  std::shared_ptr<TransportDialer> dialer;
   fixture.RunInLoopSync([&]() {
-    auto created = SignalingTransportDialer::Create(fixture.loop(), BaseEndpoint("s-backoff"),
+    auto created = TransportDialer::Create(fixture.loop(), BaseEndpoint("s-backoff"),
                                                     policy, dialers, cache);
     CHECK(static_cast<bool>(created));
     if (created) dialer = *created;
@@ -384,7 +384,7 @@ UVPP_TEST(signaling_transport, backoff_retries_until_tls_succeeds) {
   fixture.RunInLoopSync([&]() { StartDial(dialer, CancelToken{}, &outcome); });
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return outcome.done.get() == 1; }, 5s));
   CHECK_EQ(outcome.error, 0);
-  CHECK(outcome.connection.kind == SignalingTransportKind::kTlsTcp);
+  CHECK(outcome.connection.kind == TransportKind::kTlsTcp);
   CHECK_EQ(outcome.connection.rounds, std::uint32_t{2});
   CHECK_EQ(tls_attempts->load(), 3);
   fixture.RunInLoopSync([&]() {
@@ -402,16 +402,16 @@ UVPP_TEST(signaling_transport, all_candidates_fail_respects_max_rounds_and_calle
   LoopFixture fixture;
   CHECK_EQ(fixture.Start(), 0);
 
-  SignalingTransportDialers failing;
-  failing.quic = [](const SignalingEndpoint&, SignalingTransportKind, CancelToken)
+  TransportDialers failing;
+  failing.quic = [](const SignalingEndpoint&, TransportKind, CancelToken)
       -> Task<Result<std::shared_ptr<Stream>>> { co_return Error(UV_ECONNREFUSED); };
-  failing.tls_tcp = [](const SignalingEndpoint&, SignalingTransportKind, CancelToken)
+  failing.tls_tcp = [](const SignalingEndpoint&, TransportKind, CancelToken)
       -> Task<Result<std::shared_ptr<Stream>>> { co_return Error(UV_ETIMEDOUT); };
   auto policy = FastPolicy();
   policy.max_race_rounds = 1;
-  std::shared_ptr<SignalingTransportDialer> dialer;
+  std::shared_ptr<TransportDialer> dialer;
   fixture.RunInLoopSync([&]() {
-    auto created = SignalingTransportDialer::Create(fixture.loop(), BaseEndpoint("s-fail"), policy,
+    auto created = TransportDialer::Create(fixture.loop(), BaseEndpoint("s-fail"), policy,
                                                     failing, nullptr);
     CHECK(static_cast<bool>(created));
     if (created) dialer = *created;
@@ -432,9 +432,9 @@ UVPP_TEST(signaling_transport, all_candidates_fail_respects_max_rounds_and_calle
   policy_two.max_race_rounds = 2;
   policy_two.backoff_initial = 1ms;
   policy_two.backoff_max = 1ms;
-  std::shared_ptr<SignalingTransportDialer> two_rounds;
+  std::shared_ptr<TransportDialer> two_rounds;
   fixture.RunInLoopSync([&]() {
-    auto created = SignalingTransportDialer::Create(fixture.loop(), BaseEndpoint("s-fail2"),
+    auto created = TransportDialer::Create(fixture.loop(), BaseEndpoint("s-fail2"),
                                                     policy_two, failing, nullptr);
     CHECK(static_cast<bool>(created));
     if (created) two_rounds = *created;
@@ -454,15 +454,15 @@ UVPP_TEST(signaling_transport, caller_cancel_and_close) {
   CHECK_EQ(fixture.Start(), 0);
 
   auto started = std::make_shared<std::atomic<int>>(0);
-  SignalingTransportDialers hanging;
-  hanging.quic = [started](const SignalingEndpoint&, SignalingTransportKind, CancelToken token)
+  TransportDialers hanging;
+  hanging.quic = [started](const SignalingEndpoint&, TransportKind, CancelToken token)
       -> Task<Result<std::shared_ptr<Stream>>> {
     (*started)++;
     auto slept = co_await uvpp::SleepFor(5s, token);
     if (!slept) co_return Error(slept.error());
     co_return FakeStream();
   };
-  hanging.tls_tcp = [started](const SignalingEndpoint&, SignalingTransportKind, CancelToken token)
+  hanging.tls_tcp = [started](const SignalingEndpoint&, TransportKind, CancelToken token)
       -> Task<Result<std::shared_ptr<Stream>>> {
     (*started)++;
     auto slept = co_await uvpp::SleepFor(5s, token);
@@ -471,10 +471,10 @@ UVPP_TEST(signaling_transport, caller_cancel_and_close) {
   };
   auto policy = FastPolicy();
   policy.max_race_rounds = 0;
-  std::shared_ptr<SignalingTransportDialer> dialer;
+  std::shared_ptr<TransportDialer> dialer;
   auto source = std::make_shared<CancelSource>(fixture.loop());
   fixture.RunInLoopSync([&]() {
-    auto created = SignalingTransportDialer::Create(fixture.loop(), BaseEndpoint("s-cancel"), policy,
+    auto created = TransportDialer::Create(fixture.loop(), BaseEndpoint("s-cancel"), policy,
                                                     hanging, nullptr);
     CHECK(static_cast<bool>(created));
     if (created) dialer = *created;
@@ -499,15 +499,15 @@ UVPP_TEST(signaling_transport, keepalive_accounting_expiry_and_wait) {
   LoopFixture fixture;
   CHECK_EQ(fixture.Start(), 0);
 
-  std::shared_ptr<SignalingKeepalive> keepalive;
+  std::shared_ptr<Keepalive> keepalive;
   std::shared_ptr<MockStream> stream;
   fixture.RunInLoopSync([&]() {
     stream = MockStream::Create(fixture.loop());
-    SignalingKeepalive::Options options;
+    Keepalive::Options options;
     options.interval = 100ms;
     options.max_missed = 3;
-    auto created = SignalingKeepalive::Create(fixture.loop(), stream,
-                                              SignalingTransportKind::kTlsTcp, options);
+    auto created = Keepalive::Create(fixture.loop(), stream,
+                                              TransportKind::kTlsTcp, options);
     CHECK(static_cast<bool>(created));
     if (created) keepalive = *created;
   });
@@ -523,18 +523,18 @@ UVPP_TEST(signaling_transport, keepalive_accounting_expiry_and_wait) {
   keepalive->Touch(1300);
   CHECK_EQ(keepalive->missed(1300), std::uint32_t{0});
   CHECK_FALSE(keepalive->expired(1300));
-  CHECK_EQ(static_cast<int>(keepalive->kind()), static_cast<int>(SignalingTransportKind::kTlsTcp));
+  CHECK_EQ(static_cast<int>(keepalive->kind()), static_cast<int>(TransportKind::kTlsTcp));
   CHECK_TRUE(keepalive->stream() == stream);
   CHECK_TRUE(stream->IsOpen());
 
-  std::shared_ptr<SignalingKeepalive> waiter;
+  std::shared_ptr<Keepalive> waiter;
   fixture.RunInLoopSync([&]() {
     auto s = MockStream::Create(fixture.loop());
-    SignalingKeepalive::Options options;
+    Keepalive::Options options;
     options.interval = 20ms;
     options.max_missed = 1;
-    auto created = SignalingKeepalive::Create(fixture.loop(), s,
-                                              SignalingTransportKind::kQuic, options);
+    auto created = Keepalive::Create(fixture.loop(), s,
+                                              TransportKind::kQuic, options);
     CHECK(static_cast<bool>(created));
     if (created) waiter = *created;
   });
@@ -550,13 +550,13 @@ UVPP_TEST(signaling_transport, keepalive_accounting_expiry_and_wait) {
   CHECK_FALSE(waiter->stream()->IsOpen());
 
   // Wait cancellation leaves the connection healthy and reports ECANCELED.
-  std::shared_ptr<SignalingKeepalive> cancellable;
+  std::shared_ptr<Keepalive> cancellable;
   fixture.RunInLoopSync([&]() {
-    SignalingKeepalive::Options options;
+    Keepalive::Options options;
     options.interval = 50ms;
     options.max_missed = 5;
-    auto created = SignalingKeepalive::Create(
-        fixture.loop(), MockStream::Create(fixture.loop()), SignalingTransportKind::kTlsTcp, options);
+    auto created = Keepalive::Create(
+        fixture.loop(), MockStream::Create(fixture.loop()), TransportKind::kTlsTcp, options);
     CHECK(static_cast<bool>(created));
     if (created) cancellable = *created;
   });
@@ -570,36 +570,36 @@ UVPP_TEST(signaling_transport, keepalive_accounting_expiry_and_wait) {
   CHECK_EQ(cancel_result.get(), UV_ECANCELED);
   CHECK_EQ(cancellable->reason(), 0);
   fixture.RunInLoopSync([&]() {
-    SignalingKeepalive::Options bad;
+    Keepalive::Options bad;
     bad.interval = 0ms;
-    CHECK_FALSE(SignalingKeepalive::Create(fixture.loop(), MockStream::Create(), 
-                                           SignalingTransportKind::kQuic, bad));
+    CHECK_FALSE(Keepalive::Create(fixture.loop(), MockStream::Create(),
+                                           TransportKind::kQuic, bad));
     bad.interval = 10ms;
     bad.max_missed = 0;
-    CHECK_FALSE(SignalingKeepalive::Create(fixture.loop(), MockStream::Create(),
-                                           SignalingTransportKind::kQuic, bad));
-    SignalingKeepalive::Options defaults;
-    CHECK_FALSE(SignalingKeepalive::Create(nullptr, MockStream::Create(),
-                                           SignalingTransportKind::kQuic, defaults));
+    CHECK_FALSE(Keepalive::Create(fixture.loop(), MockStream::Create(),
+                                           TransportKind::kQuic, bad));
+    Keepalive::Options defaults;
+    CHECK_FALSE(Keepalive::Create(nullptr, MockStream::Create(),
+                                           TransportKind::kQuic, defaults));
   });
 }
 
 UVPP_TEST(signaling_transport, default_adapters_respect_compile_flags_and_do_not_allow_plaintext) {
   LoopFixture fixture;
   CHECK_EQ(fixture.Start(), 0);
-  SignalingTransportDialers dialers;
+  TransportDialers dialers;
   SignalingEndpoint endpoint = BaseEndpoint("s-default");
   const auto policy = FastPolicy();
   CHECK_FALSE(policy.allow_plaintext);
   fixture.RunInLoopSync([&]() {
-    dialers = SignalingTransportDialers::Default(fixture.loop(), policy);
+    dialers = TransportDialers::Default(fixture.loop(), policy);
     CHECK_TRUE(static_cast<bool>(dialers.quic));
     CHECK_TRUE(static_cast<bool>(dialers.tls_tcp));
   });
 #if !defined(UVPP_HAS_P2P_QUIC) || !UVPP_HAS_P2P_QUIC
   uvpp_test::Cell<int> quic_result{kPending};
   fixture.RunInLoopSync([&]() {
-    UVPP_GO(fixture.loop(), InvokeDialFnTask(dialers.quic, endpoint, SignalingTransportKind::kQuic,
+    UVPP_GO(fixture.loop(), InvokeDialFnTask(dialers.quic, endpoint, TransportKind::kQuic,
                                              &quic_result));
   });
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return quic_result.get() != kPending; }, 2s));
@@ -609,7 +609,7 @@ UVPP_TEST(signaling_transport, default_adapters_respect_compile_flags_and_do_not
   uvpp_test::Cell<int> tls_result{kPending};
   fixture.RunInLoopSync([&]() {
     UVPP_GO(fixture.loop(), InvokeDialFnTask(dialers.tls_tcp, endpoint,
-                                             SignalingTransportKind::kTlsTcp, &tls_result));
+                                             TransportKind::kTlsTcp, &tls_result));
   });
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return tls_result.get() != kPending; }, 2s));
   CHECK_EQ(tls_result.get(), UV_ENOTSUP);

@@ -1,7 +1,7 @@
 // Same-machine, same-window comparison of the two PEP-QUIC backends that ride
 // the shared UDP socket (picoquic / ngtcp2), with **no socket and no kernel in
 // the loop**: two engines hand datagrams to each other through exactly
-// the `Attach().send` / `FeedDatagram()` calls `P2pQuicDataTransport` uses.
+// the `Attach().send` / `FeedDatagram()` calls `QuicDataTransport` uses.
 //
 // What it measures is therefore the cost of the adapter plus the QUIC stack
 // itself - framing, header protection, TLS 1.3 records, ACK generation, stream
@@ -109,19 +109,19 @@ std::string TempPem(const char* suffix, const char* body) {
 /// One backend under test: how to build it and how to push its engine forward.
 struct Kind {
   const char* name = "";
-  std::function<Result<std::shared_ptr<P2pQuicBackend>>(bool server, const std::string& cert,
+  std::function<Result<std::shared_ptr<QuicBackend>>(bool server, const std::string& cert,
                                                         const std::string& key,
                                                         const Endpoint& local)>
       make;
-  std::function<int(P2pQuicBackend&)> pump;  ///< 0 when the backend has no Pump()
+  std::function<int(QuicBackend&)> pump;  ///< 0 when the backend has no Pump()
   /// The three backends expose the identical QueueStreamData, but on their own
-  /// concrete type rather than on P2pQuicBackend, so it is part of the descriptor.
-  std::function<int(P2pQuicBackend&, std::uint64_t, std::string_view, bool)> queue;
+  /// concrete type rather than on QuicBackend, so it is part of the descriptor.
+  std::function<int(QuicBackend&, std::uint64_t, std::string_view, bool)> queue;
 };
 
 struct Wiring {
-  P2pQuicBackend* self = nullptr;
-  P2pQuicBackend* peer = nullptr;
+  QuicBackend* self = nullptr;
+  QuicBackend* peer = nullptr;
   Endpoint self_ep{};
   Endpoint peer_ep{};
   std::uint64_t datagrams = 0;
@@ -133,13 +133,13 @@ struct Wiring {
 };
 
 /// Attaches one side and wires its `send` straight into the other side.
-bool Attach(Wiring* w, P2pQuicBackend& self, P2pQuicBackend& peer, const Endpoint& self_ep,
+bool Attach(Wiring* w, QuicBackend& self, QuicBackend& peer, const Endpoint& self_ep,
             const Endpoint& peer_ep) {
   w->self = &self;
   w->peer = &peer;
   w->self_ep = self_ep;
   w->peer_ep = peer_ep;
-  P2pQuicBackendContext ctx;
+  QuicBackendContext ctx;
   ctx.session_id = 7;
   ctx.peer = peer_ep;
   ctx.alpn = "uvpp";
@@ -339,40 +339,40 @@ std::vector<Kind> Kinds() {
   kinds.push_back(Kind{
       "picoquic",
       [](bool server, const std::string& cert, const std::string& key, const Endpoint& local) {
-        P2pPicoquicOptions o;
+        PicoquicOptions o;
         o.local = local;
         if (server) {
           o.cert_file = cert;
           o.key_file = key;
         }
-        auto made = P2pPicoquicBackend::Create(nullptr, std::move(o));
-        if (!made) return Result<std::shared_ptr<P2pQuicBackend>>(Error(made.error()));
-        return Result<std::shared_ptr<P2pQuicBackend>>(
-            std::static_pointer_cast<P2pQuicBackend>(std::move(*made)));
+        auto made = PicoquicBackend::Create(nullptr, std::move(o));
+        if (!made) return Result<std::shared_ptr<QuicBackend>>(Error(made.error()));
+        return Result<std::shared_ptr<QuicBackend>>(
+            std::static_pointer_cast<QuicBackend>(std::move(*made)));
       },
-      [](P2pQuicBackend& b) { return static_cast<P2pPicoquicBackend&>(b).Pump(); },
-      [](P2pQuicBackend& b, std::uint64_t id, std::string_view data, bool fin) {
-        return static_cast<P2pPicoquicBackend&>(b).QueueStreamData(id, data, fin);
+      [](QuicBackend& b) { return static_cast<PicoquicBackend&>(b).Pump(); },
+      [](QuicBackend& b, std::uint64_t id, std::string_view data, bool fin) {
+        return static_cast<PicoquicBackend&>(b).QueueStreamData(id, data, fin);
       }});
 #endif
 #if defined(UVPP_HAS_NGTCP2) && UVPP_HAS_NGTCP2
   kinds.push_back(Kind{
       "ngtcp2",
       [](bool server, const std::string& cert, const std::string& key, const Endpoint& local) {
-        P2pNgtcp2Options o;
+        Ngtcp2Options o;
         o.local = local;
         if (server) {
           o.cert_file = cert;
           o.key_file = key;
         }
-        auto made = P2pNgtcp2Backend::Create(nullptr, std::move(o));
-        if (!made) return Result<std::shared_ptr<P2pQuicBackend>>(Error(made.error()));
-        return Result<std::shared_ptr<P2pQuicBackend>>(
-            std::static_pointer_cast<P2pQuicBackend>(std::move(*made)));
+        auto made = Ngtcp2Backend::Create(nullptr, std::move(o));
+        if (!made) return Result<std::shared_ptr<QuicBackend>>(Error(made.error()));
+        return Result<std::shared_ptr<QuicBackend>>(
+            std::static_pointer_cast<QuicBackend>(std::move(*made)));
       },
-      [](P2pQuicBackend& b) { return static_cast<P2pNgtcp2Backend&>(b).Pump(); },
-      [](P2pQuicBackend& b, std::uint64_t id, std::string_view data, bool fin) {
-        return static_cast<P2pNgtcp2Backend&>(b).QueueStreamData(id, data, fin);
+      [](QuicBackend& b) { return static_cast<Ngtcp2Backend&>(b).Pump(); },
+      [](QuicBackend& b, std::uint64_t id, std::string_view data, bool fin) {
+        return static_cast<Ngtcp2Backend&>(b).QueueStreamData(id, data, fin);
       }});
 #endif
   return kinds;

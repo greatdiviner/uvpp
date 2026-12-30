@@ -1,5 +1,7 @@
 // uvpp - pcdn::heat::RedisHeatStaging：热度汇聚的 Redis 暂存 / 窗口 / TopN 投影（S4）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 键计划（`<p>` = `AggregatorOptions::key_prefix`，默认 `uvpp:heat`；`<lp>` = `lock_prefix`，
 // 默认 `lock:heat`；`<s>` = 分片号十进制）：
 //

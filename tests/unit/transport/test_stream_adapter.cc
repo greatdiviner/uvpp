@@ -28,7 +28,7 @@ using uvpp::LoopThread;
 using uvpp::MockStream;
 using uvpp::Stream;
 using uvpp::Task;
-using uvpp::transport::P2pStreamAdapter;
+using uvpp::transport::StreamAdapter;
 namespace p2p = uvpp::p2p;
 using uvpp::CancelSource;
 namespace ws = uvpp::ws;
@@ -112,8 +112,8 @@ UVPP_TEST(transport_adapters, p2p_mux_stream_contract) {
 
   std::shared_ptr<p2p::Mux> mux_a;
   std::shared_ptr<p2p::Mux> mux_b;
-  std::shared_ptr<P2pStreamAdapter> a;
-  std::shared_ptr<P2pStreamAdapter> b;
+  std::shared_ptr<StreamAdapter> a;
+  std::shared_ptr<StreamAdapter> b;
   std::deque<std::vector<std::byte>> to_b;
   std::deque<std::vector<std::byte>> to_a;
 
@@ -142,8 +142,8 @@ UVPP_TEST(transport_adapters, p2p_mux_stream_contract) {
       to_a.emplace_back(datagram.begin(), datagram.end());
       return uvpp::Result<void>{};
     };
-    auto ca = P2pStreamAdapter::Create(mux_a, *opened, thread.loop(), send_a);
-    auto cb = P2pStreamAdapter::Create(mux_b, *accepted, thread.loop(), send_b);
+    auto ca = StreamAdapter::Create(mux_a, *opened, thread.loop(), send_a);
+    auto cb = StreamAdapter::Create(mux_b, *accepted, thread.loop(), send_b);
     CHECK_TRUE(ca.has_value());
     CHECK_TRUE(cb.has_value());
     if (ca) a = *ca;
@@ -219,12 +219,12 @@ UVPP_TEST(transport_adapters, p2p_mux_stream_contract) {
   auto opened = mux_c->Open();
   while (mux_c->HasOutbound()) (void)mux_d->OnDatagram(mux_c->NextOutbound());
   auto accepted = mux_d->Accept();
-  std::shared_ptr<P2pStreamAdapter> c;
-  std::shared_ptr<P2pStreamAdapter> d;
+  std::shared_ptr<StreamAdapter> c;
+  std::shared_ptr<StreamAdapter> d;
   thread.RunInLoopSync([&]() {
     auto noop = [](std::span<const std::byte>) -> uvpp::Result<void> { return {}; };
-    auto cc = P2pStreamAdapter::Create(mux_c, *opened, thread.loop(), noop);
-    auto dd = P2pStreamAdapter::Create(mux_d, *accepted, thread.loop(), noop);
+    auto cc = StreamAdapter::Create(mux_c, *opened, thread.loop(), noop);
+    auto dd = StreamAdapter::Create(mux_d, *accepted, thread.loop(), noop);
     if (cc) c = *cc;
     if (dd) d = *dd;
   });

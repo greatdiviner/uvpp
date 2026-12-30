@@ -1,5 +1,7 @@
 // uvpp - deploy 消息的 Protobuf 编码（`v1::DeployBlockRequest` / `v1::DeployBlockResponse`，P4）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 线上形态（`resources_protocol` 的 envelope payload）：
 //
 //     <旧 TLV 字段…> <tag 0x00FF | len u32_be | v1::DeployBlockRequest 字节>

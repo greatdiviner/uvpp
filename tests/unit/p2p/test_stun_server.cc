@@ -247,7 +247,7 @@ UVPP_TEST(stun_service, integrity_secret_rejects_unsigned_and_signs_replies) {
   auto decoded = Message::Decode(reply_wire);
   CHECK_TRUE(static_cast<bool>(decoded));
   CHECK_TRUE((*decoded).type() == MessageType::kBindingSuccess);
-  CHECK_TRUE((*decoded).has_message_integrity());
+  CHECK_TRUE((*decoded).HasMessageIntegrity());
   CHECK_TRUE((*decoded).transaction() == Transaction(0x61));
 
   const ServiceStats stats = (*service)->stats();

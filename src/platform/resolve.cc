@@ -11,7 +11,7 @@
 
 #include <uvpp/platform/detail/resolve_backend.h>
 #include <uvpp/platform/detail/resolve_job.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/loop.h>
 
 namespace uvpp {

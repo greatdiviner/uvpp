@@ -14,7 +14,6 @@
 #include <uvpp/transport/datagram.h>
 #include <uvpp/transport/dialer.h>
 #include <uvpp/transport/dtls.h>
-#include <uvpp/transport/endpoint.h>
 #include <uvpp/transport/kcp.h>
 #include <uvpp/transport/kcp_auth.h>
 #include <uvpp/transport/kcp_migration.h>
@@ -36,11 +35,8 @@
 #include <uvpp/transport/stream_server.h>
 #include <uvpp/transport/tcp.h>
 #include <uvpp/transport/tls.h>
-#include <uvpp/transport/transport.h>
-#include <uvpp/transport/transport_address.h>
-#include <uvpp/transport/transport_context.h>
-#include <uvpp/transport/transport_manager.h>
-#include <uvpp/transport/transport_node.h>
 #include <uvpp/transport/transport_router.h>
+#include <uvpp/transport/tcp_stream.h>
+#include <uvpp/transport/pipe_stream.h>
 #include <uvpp/transport/transports.h>
 #include <uvpp/transport/udp.h>

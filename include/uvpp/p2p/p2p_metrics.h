@@ -2,6 +2,8 @@
 //
 // Modules emit fixed typed events through an optional callback; no remote IP,
 // peer id, tenant or other unbounded value is ever put into a label.
+//
+// SPDX-License-Identifier: MIT
 
 #pragma once
 
@@ -12,7 +14,7 @@
 
 namespace uvpp {
 
-enum class P2pObservedEventType : std::uint8_t {
+enum class ObservedEventType : std::uint8_t {
   kStunResult = 1,
   kBinderTx = 2,
   kBinderRx = 3,
@@ -33,8 +35,10 @@ enum class P2pObservedEventType : std::uint8_t {
   kModeSwitchRequest = 18,
   kModeSwitchRollback = 19,
 };
+using P2pObservedEventType [[deprecated("use ObservedEventType")]] = ObservedEventType;
 
-enum class P2pUdpDropReason : std::uint8_t {
+
+enum class UdpDropReason : std::uint8_t {
   kTooShort = 1,
   kUnknownMagic = 2,
   kUnknownType = 3,
@@ -45,9 +49,11 @@ enum class P2pUdpDropReason : std::uint8_t {
   kNoSink = 8,
   kOther = 9,
 };
+using P2pUdpDropReason [[deprecated("use UdpDropReason")]] = UdpDropReason;
 
-struct UVPP_API P2pObservedEvent {
-  P2pObservedEventType type = P2pObservedEventType::kUdpDrop;
+
+struct UVPP_API ObservedEvent {
+  ObservedEventType type = ObservedEventType::kUdpDrop;
   bool success = false;
   int status = 0;
   /// Mode / negotiation phase / drop reason / final port / keepalive sequence.
@@ -56,11 +62,15 @@ struct UVPP_API P2pObservedEvent {
   std::uint32_t target = 0;
   std::uint64_t duration_us = 0;
 };
+using P2pObservedEvent [[deprecated("use ObservedEvent")]] = ObservedEvent;
 
-using P2pEventCallback = std::function<void(const P2pObservedEvent&)>;
 
-inline void EmitP2pEvent(const P2pEventCallback& callback,
-                         const P2pObservedEvent& event) {
+using EventCallback = std::function<void(const ObservedEvent&)>;
+using P2pEventCallback [[deprecated("use EventCallback")]] = EventCallback;
+
+
+inline void EmitP2pEvent(const EventCallback& callback,
+                         const ObservedEvent& event) {
   if (callback) callback(event);
 }
 

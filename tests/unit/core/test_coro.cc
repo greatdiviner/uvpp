@@ -12,6 +12,8 @@
 #include <vector>
 
 #include <uvpp/uvpp.h>
+#include <uvpp/transport/tcp_stream.h>
+#include <uvpp/transport/pipe_stream.h>
 
 #if defined(_WIN32)
 #include <process.h>

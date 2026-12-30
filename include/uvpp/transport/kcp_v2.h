@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/export.h>
 #include <uvpp/transport/kcp_auth.h>
 #include <uvpp/core/result.h>
@@ -110,13 +110,15 @@ struct KcpV2Keys {
 
 /// Encrypted/plaintext frame configuration. Ciphertext always requires a
 /// KcpAuthProvider and a non-empty key for the selected phase.
-struct KcpV2FrameConfig {
+struct KcpV2FrameOptions {
   bool ciphertext = true;
   KcpV2Keys keys;
   std::shared_ptr<KcpAuthProvider> provider;
   bool peer_id_as_aad = false;
   std::string peer_id;
 };
+
+using KcpV2FrameConfig [[deprecated("use KcpV2FrameOptions")]] = KcpV2FrameOptions;
 
 /// Deterministic AAD: 29-byte wire header || canonical src endpoint ||
 /// canonical dst endpoint. Canonical endpoint = family(1) | address bytes |
@@ -133,12 +135,12 @@ struct KcpV2DecodedFrame {
 UVPP_API Result<std::string> EncodeKcpV2Frame(const KcpV2Header& header,
                                               std::span<const std::uint8_t> payload,
                                               const Endpoint& src, const Endpoint& dst,
-                                              const KcpV2FrameConfig& config,
+                                              const KcpV2FrameOptions& config,
                                               std::uint8_t key_phase = 0);
 
 UVPP_API Result<KcpV2DecodedFrame> DecodeKcpV2Frame(std::span<const std::uint8_t> datagram,
                                                     const Endpoint& src, const Endpoint& dst,
-                                                    const KcpV2FrameConfig& config);
+                                                    const KcpV2FrameOptions& config);
 
 // ---------------------------------------------------------------------------
 // 64-bit conv allocation
@@ -440,15 +442,17 @@ struct KcpV2Stats {
   std::uint64_t auth_fail_sources = 0;
 };
 
-struct KcpV2SessionConfig {
+struct KcpV2SessionOptions {
   std::uint64_t conv = 0;
   bool ciphertext = true;
-  KcpV2FrameConfig frame;
+  KcpV2FrameOptions frame;
   Endpoint local;
   Endpoint current_path;
   bool plain_auto_migrate = false;
   KcpV2PathOptions path_options;
 };
+
+using KcpV2SessionConfig [[deprecated("use KcpV2SessionOptions")]] = KcpV2SessionOptions;
 
 /// One demultiplexed KCP v2 session. `OnInput` receives only authenticated
 /// payload bytes; the demux guarantees AEAD verification precedes it.
@@ -497,7 +501,7 @@ class UVPP_API KcpV2Demux final {
     negotiator_ = std::move(negotiator);
   }
 
-  Result<void> AddSession(KcpV2SessionConfig config);
+  Result<void> AddSession(KcpV2SessionOptions config);
   bool RemoveSession(std::uint64_t conv);
   std::optional<KcpV2SessionInfo> FindSession(std::uint64_t conv) const;
   std::size_t SessionCount() const;
@@ -515,7 +519,7 @@ class UVPP_API KcpV2Demux final {
 
  private:
   struct Session {
-    KcpV2SessionConfig config;
+    KcpV2SessionOptions config;
     std::unique_ptr<KcpV2PathValidator> path;
     bool established = true;
   };

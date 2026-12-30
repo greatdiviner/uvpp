@@ -876,9 +876,9 @@ TlsStream::TlsStream(std::shared_ptr<Stream> inner, std::shared_ptr<TlsContext> 
       // An IP literal is verified against the certificate's IP SAN and is never
       // sent as SNI (RFC 6066 §3 forbids it); a name is verified as a host name.
       unsigned char address[16];
-      const bool is_ip = uv_inet_pton(AF_INET, server_name.c_str(), address) == 0 ||
+      const bool IsIp = uv_inet_pton(AF_INET, server_name.c_str(), address) == 0 ||
                          uv_inet_pton(AF_INET6, server_name.c_str(), address) == 0;
-      if (is_ip) {
+      if (IsIp) {
         X509_VERIFY_PARAM* param = SSL_get0_param(impl_->ssl);
         X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
         X509_VERIFY_PARAM_set1_ip_asc(param, server_name.c_str());

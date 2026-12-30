@@ -1,5 +1,7 @@
 // uvpp - config 的 Protobuf 值编码（`v1::ConfigCacheValue`，P2）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 存储形态（Redis STRING）：
 //
 //     SET <prefix>:doc:<ns>:<key> <0x00 || v1::ConfigCacheValue> PX <ttl>

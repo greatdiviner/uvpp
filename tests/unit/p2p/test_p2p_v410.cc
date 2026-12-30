@@ -31,8 +31,8 @@ std::span<const std::uint8_t> Bytes(const std::string& s) {
                                        s.size());
 }
 
-P2pSignalingMessage MakeSignal(P2pSignalingKind kind, const std::string& body) {
-  P2pSignalingMessage m;
+SignalingMessage MakeSignal(SignalingKind kind, const std::string& body) {
+  SignalingMessage m;
   m.kind = kind;
   m.session_id = 42;
   m.peer_id = "peer-a";
@@ -41,25 +41,25 @@ P2pSignalingMessage MakeSignal(P2pSignalingKind kind, const std::string& body) {
   return m;
 }
 
-Task<void> ChannelClientFlow(std::shared_ptr<P2pSignalingChannel> a,
-                             std::shared_ptr<P2pSignalingChannel> b,
+Task<void> ChannelClientFlow(std::shared_ptr<SignalingChannel> a,
+                             std::shared_ptr<SignalingChannel> b,
                              Cell<int>* done, Cell<int>* err) {
   (void)b;
   std::string big(12000, 'x');
-  P2pSignalingMessage msg = MakeSignal(P2pSignalingKind::kResourceIndex, big);
+  SignalingMessage msg = MakeSignal(SignalingKind::kResourceIndex, big);
   auto sent = co_await a->Send(msg);
   if (!sent) {
     err->operator=(sent.error());
     done->operator=(1);
     co_return;
   }
-  auto ping = co_await a->SendKeepalive(P2pSignalingKeepaliveKind::kPing, 7, 0xABCDEFull);
+  auto ping = co_await a->SendKeepalive(SignalingKeepaliveKind::kPing, 7, 0xABCDEFull);
   if (!ping) {
     err->operator=(ping.error());
     done->operator=(1);
     co_return;
   }
-  auto hello = co_await a->Send(MakeSignal(P2pSignalingKind::kIdentity, "hello"));
+  auto hello = co_await a->Send(MakeSignal(SignalingKind::kIdentity, "hello"));
   auto got = co_await a->Receive();
   if (!hello || !got || !got->has_value() ||
       (*got)->payload != "world") {
@@ -77,28 +77,28 @@ Task<void> ChannelClientFlow(std::shared_ptr<P2pSignalingChannel> a,
   done->operator=(1);
 }
 
-Task<void> ChannelServerFlow(std::shared_ptr<P2pSignalingChannel> b,
-                             std::shared_ptr<P2pSignalingChannel> a,
+Task<void> ChannelServerFlow(std::shared_ptr<SignalingChannel> b,
+                             std::shared_ptr<SignalingChannel> a,
                              Cell<int>* done, Cell<int>* err) {
   (void)a;
   auto big = co_await b->Receive();
   if (!big || !big->has_value() ||
-      (*big)->kind != P2pSignalingKind::kResourceIndex || (*big)->payload.size() != 12000) {
+      (*big)->kind != SignalingKind::kResourceIndex || (*big)->payload.size() != 12000) {
     err->operator=(!big ? big.error() : UV_EPROTO);
     done->operator=(1);
     co_return;
   }
   auto first = co_await b->Receive();
   if (!first || !first->has_value() ||
-      (*first)->kind != P2pSignalingKind::kIdentity || (*first)->payload != "hello") {
+      (*first)->kind != SignalingKind::kIdentity || (*first)->payload != "hello") {
     err->operator=(!first ? first.error() : UV_EPROTO);
     done->operator=(1);
     co_return;
   }
-  auto sent = co_await b->Send(MakeSignal(P2pSignalingKind::kIdentity, "world"));
+  auto sent = co_await b->Send(MakeSignal(SignalingKind::kIdentity, "world"));
   auto second = co_await b->Receive();
   if (!sent || !second || !second->has_value() ||
-      (*second)->kind != P2pSignalingKind::kError) {
+      (*second)->kind != SignalingKind::kError) {
     err->operator=(!second ? second.error() : UV_EPROTO);
     done->operator=(1);
     co_return;
@@ -122,7 +122,7 @@ Task<void> ChannelServerFlow(std::shared_ptr<P2pSignalingChannel> b,
 }  // namespace
 
 UVPP_TEST(p2p_v410, typed_error_and_keepalive_payloads_fail_closed) {
-  P2pSignalingErrorPayload e;
+  SignalingErrorPayload e;
   e.error_code = UV_EACCES;
   e.reason = 7;
   e.detail = "denied";
@@ -141,19 +141,19 @@ UVPP_TEST(p2p_v410, typed_error_and_keepalive_payloads_fail_closed) {
   bad = *eb;
   bad[4] = 2;
   CHECK_EQ(DecodeP2pSignalingErrorPayload(Bytes(bad)).has_value(), false);
-  P2pSignalingErrorPayload huge;
+  SignalingErrorPayload huge;
   huge.detail.assign(513, 'a');
   CHECK(IsError(EncodeP2pSignalingErrorPayload(huge), UV_E2BIG));
 
-  P2pSignalingKeepalivePayload k;
-  k.kind = P2pSignalingKeepaliveKind::kPong;
+  SignalingKeepalivePayload k;
+  k.kind = SignalingKeepaliveKind::kPong;
   k.seq = 0x1234;
   k.nonce = 0x0102030405060708ull;
   auto kb = EncodeP2pSignalingKeepalivePayload(k);
   CHECK(kb.has_value());
   auto kd = DecodeP2pSignalingKeepalivePayload(Bytes(*kb));
   CHECK(kd.has_value());
-  CHECK(kd->kind == P2pSignalingKeepaliveKind::kPong);
+  CHECK(kd->kind == SignalingKeepaliveKind::kPong);
   CHECK_EQ(kd->seq, 0x1234u);
   CHECK_EQ(kd->nonce, 0x0102030405060708ull);
   CHECK_EQ(DecodeP2pSignalingKeepalivePayload(Bytes(*kb).first(15)).has_value(), false);
@@ -165,33 +165,33 @@ UVPP_TEST(p2p_v410, signaling_channel_fragments_ping_pong_and_error_receipt) {
   LoopThread thread("uvpp.p2p.v410.channel");
   CHECK_EQ(thread.Start(), 0);
   auto wire = MockStream::CreatePair(thread.loop());
-  std::shared_ptr<P2pSignalingChannel> a;
-  std::shared_ptr<P2pSignalingChannel> b;
-  std::shared_ptr<signaling::SignalingKeepalive> ka;
-  std::shared_ptr<signaling::SignalingKeepalive> kb;
+  std::shared_ptr<SignalingChannel> a;
+  std::shared_ptr<SignalingChannel> b;
+  std::shared_ptr<signaling::Keepalive> ka;
+  std::shared_ptr<signaling::Keepalive> kb;
   Cell<int> cdone{0};
   Cell<int> cerr{0};
   Cell<int> sdone{0};
   Cell<int> serr{0};
   std::atomic<int> error_events{0};
   CHECK_TRUE(thread.RunInLoopSync([&]() {
-    P2pSignalingChannelOptions oa;
+    SignalingChannelOptions oa;
     oa.max_chunk_bytes = 1000;
-    oa.observer = [&](const P2pObservedEvent& ev) {
-      if (ev.type == P2pObservedEventType::kSignalingError && ev.success) ++error_events;
+    oa.observer = [&](const ObservedEvent& ev) {
+      if (ev.type == ObservedEventType::kSignalingError && ev.success) ++error_events;
     };
-    P2pSignalingChannelOptions ob;
+    SignalingChannelOptions ob;
     ob.max_chunk_bytes = 1000;
-    auto ca = P2pSignalingChannel::Create(thread.loop(), wire.client, 42, oa);
-    auto cb = P2pSignalingChannel::Create(thread.loop(), wire.server, 42, ob);
+    auto ca = SignalingChannel::Create(thread.loop(), wire.client, 42, oa);
+    auto cb = SignalingChannel::Create(thread.loop(), wire.server, 42, ob);
     CHECK(ca.has_value() && cb.has_value());
     if (!ca || !cb) return;
     a = *ca;
     b = *cb;
-    auto k1 = signaling::SignalingKeepalive::Create(
-        thread.loop(), wire.client, signaling::SignalingTransportKind::kTlsTcp);
-    auto k2 = signaling::SignalingKeepalive::Create(
-        thread.loop(), wire.server, signaling::SignalingTransportKind::kTlsTcp);
+    auto k1 = signaling::Keepalive::Create(
+        thread.loop(), wire.client, signaling::TransportKind::kTlsTcp);
+    auto k2 = signaling::Keepalive::Create(
+        thread.loop(), wire.server, signaling::TransportKind::kTlsTcp);
     CHECK(k1.has_value() && k2.has_value());
     if (k1) {
       ka = *k1;
@@ -230,9 +230,9 @@ UVPP_TEST(p2p_v410, scenario_metrics_bridge_records_low_cardinality_fields) {
   CHECK_TRUE(static_cast<bool>(metrics));
   auto sink = p2p::MakeP2pScenarioMetricsCallback(*metrics, transport::ConnectionTag::kP2pPeer);
   CHECK_TRUE(static_cast<bool>(sink));
-  auto emit = [&](P2pObservedEventType type, bool ok, std::uint32_t value = 0,
+  auto emit = [&](ObservedEventType type, bool ok, std::uint32_t value = 0,
                   std::uint32_t target = 0, std::uint64_t us = 0) {
-    P2pObservedEvent ev;
+    ObservedEvent ev;
     ev.type = type;
     ev.success = ok;
     ev.value = value;
@@ -240,24 +240,24 @@ UVPP_TEST(p2p_v410, scenario_metrics_bridge_records_low_cardinality_fields) {
     ev.duration_us = us;
     sink(ev);
   };
-  emit(P2pObservedEventType::kStunResult, true, 0, 0, 12000);
-  emit(P2pObservedEventType::kBinderTx, true);
-  emit(P2pObservedEventType::kBinderRx, true);
-  emit(P2pObservedEventType::kPunchResult, true, 0, 0, 9000);
-  emit(P2pObservedEventType::kPathProbeSent, true);
-  emit(P2pObservedEventType::kPathProbeReceived, true, 0, 0, 15000);
-  emit(P2pObservedEventType::kPathProbeTimeout, false);
-  emit(P2pObservedEventType::kPathProbePmtuFallback, true);
-  emit(P2pObservedEventType::kNegotiationPhase, true, 6);
-  emit(P2pObservedEventType::kNegotiationSelectedMode, true, 2);
-  emit(P2pObservedEventType::kModeSwitchRequest, true);
-  emit(P2pObservedEventType::kModeSwitch, true);
-  emit(P2pObservedEventType::kModeSwitch, false);
-  emit(P2pObservedEventType::kModeSwitchRollback, false);
-  emit(P2pObservedEventType::kMigrateResult, true);
-  emit(P2pObservedEventType::kMigrateResult, false, 0, 1);
-  emit(P2pObservedEventType::kSocketPortRotated, true, 41001);
-  emit(P2pObservedEventType::kUdpDrop, false, static_cast<std::uint32_t>(P2pUdpDropReason::kRateLimited));
+  emit(ObservedEventType::kStunResult, true, 0, 0, 12000);
+  emit(ObservedEventType::kBinderTx, true);
+  emit(ObservedEventType::kBinderRx, true);
+  emit(ObservedEventType::kPunchResult, true, 0, 0, 9000);
+  emit(ObservedEventType::kPathProbeSent, true);
+  emit(ObservedEventType::kPathProbeReceived, true, 0, 0, 15000);
+  emit(ObservedEventType::kPathProbeTimeout, false);
+  emit(ObservedEventType::kPathProbePmtuFallback, true);
+  emit(ObservedEventType::kNegotiationPhase, true, 6);
+  emit(ObservedEventType::kNegotiationSelectedMode, true, 2);
+  emit(ObservedEventType::kModeSwitchRequest, true);
+  emit(ObservedEventType::kModeSwitch, true);
+  emit(ObservedEventType::kModeSwitch, false);
+  emit(ObservedEventType::kModeSwitchRollback, false);
+  emit(ObservedEventType::kMigrateResult, true);
+  emit(ObservedEventType::kMigrateResult, false, 0, 1);
+  emit(ObservedEventType::kSocketPortRotated, true, 41001);
+  emit(ObservedEventType::kUdpDrop, false, static_cast<std::uint32_t>(UdpDropReason::kRateLimited));
   auto s = (*metrics)->TagSnapshot(transport::ConnectionTag::kP2pPeer);
   CHECK_EQ(s.stun_success, 1ull);
   CHECK_EQ(s.binder_tx, 1ull);
@@ -277,7 +277,7 @@ UVPP_TEST(p2p_v410, scenario_metrics_bridge_records_low_cardinality_fields) {
   CHECK_EQ(s.migrate_rollback, 1ull);
   CHECK_EQ(s.socket_port_rotated, 1ull);
   CHECK_EQ(s.last_rotated_port, 41001u);
-  CHECK_EQ(s.udp_drops[static_cast<std::size_t>(P2pUdpDropReason::kRateLimited)], 1ull);
+  CHECK_EQ(s.udp_drops[static_cast<std::size_t>(UdpDropReason::kRateLimited)], 1ull);
   CHECK(s.AverageStunMs() > 11.9 && s.AverageStunMs() < 12.1);
   CHECK(s.AveragePathProbeRttMs() > 14.9 && s.AveragePathProbeRttMs() < 15.1);
   // Counter-sink path also maps fixed names; no high-cardinality labels exist.
@@ -298,7 +298,7 @@ UVPP_TEST(p2p_v410, malformed_wire_fuzz_stays_bounded) {
     rng ^= rng >> 9;
     return rng;
   };
-  P2pSignalingReassembler ra(4096, 32, 8);
+  SignalingReassembler ra(4096, 32, 8);
   for (int i = 0; i < 2000; ++i) {
     std::string s;
     const std::size_t len = static_cast<std::size_t>(next() % 4200);
@@ -348,8 +348,8 @@ int RunExtraRotationOps(Loop* loop, std::atomic<int>* rotations) {
     conflict.fallback_port_count = 16;
     conflict.fallback_port_start = held >= 65000 ? static_cast<std::uint16_t>(1024)
                                                   : static_cast<std::uint16_t>(held + 1);
-    conflict.observer = [&](const P2pObservedEvent& ev) {
-      if (ev.type == P2pObservedEventType::kSocketPortRotated) ++(*rotations);
+    conflict.observer = [&](const ObservedEvent& ev) {
+      if (ev.type == ObservedEventType::kSocketPortRotated) ++(*rotations);
     };
     auto rotated = UdpMainSocket::Create(loop, conflict);
     CHECK(rotated.has_value());
@@ -387,14 +387,14 @@ UVPP_TEST(p2p_v410, two_thousand_negotiation_cancel_timeout_and_rotation_ops_do_
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     const std::uint8_t all = kP2pModeBitQuicCipher | kP2pModeBitKcpCipher |
                              kP2pModeBitKcpCipherFec;
-    const P2pDataMode modes[3] = {P2pDataMode::kQuicCipher, P2pDataMode::kKcpCipher,
-                                  P2pDataMode::kKcpCipherFec};
+    const DataMode modes[3] = {DataMode::kQuicCipher, DataMode::kKcpCipher,
+                                  DataMode::kKcpCipherFec};
     std::uint64_t now = 0;
-    P2pModeCoordinator offerer(P2pModeCoordinatorRole::kOfferer, modes[0], all, now);
-    P2pModeCoordinator answerer(P2pModeCoordinatorRole::kAnswerer, modes[0], all, now);
+    ModeCoordinator offerer(ModeCoordinatorRole::kOfferer, modes[0], all, now);
+    ModeCoordinator answerer(ModeCoordinatorRole::kAnswerer, modes[0], all, now);
     for (int i = 0; i < 990; ++i) {
       now += 5010;
-      const P2pDataMode target = modes[static_cast<std::size_t>(i + 1) % 3];
+      const DataMode target = modes[static_cast<std::size_t>(i + 1) % 3];
       auto req = offerer.BeginSwitch(target, now, 1);
       if (req) {
         auto ack = answerer.HandleRequest(*req, now + 1);
@@ -410,8 +410,8 @@ UVPP_TEST(p2p_v410, two_thousand_negotiation_cancel_timeout_and_rotation_ops_do_
       if (child.Token().cancelled()) ++cancels;
       // Timeout path: stale epoch is rejected without mutating state.
       if ((i % 16) == 0) {
-        P2pModeSwitchMessage stale;
-        stale.kind = P2pModeSwitchKind::kRequest;
+        ModeSwitchMessage stale;
+        stale.kind = ModeSwitchKind::kRequest;
         stale.target_mode = modes[static_cast<std::size_t>(i) % 3];
         stale.epoch = 1;
         auto rej = answerer.HandleRequest(stale, now);

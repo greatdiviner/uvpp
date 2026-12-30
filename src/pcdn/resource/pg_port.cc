@@ -46,7 +46,7 @@ Result<PgResult> MapResult(const QueryResult& result) {
   const ResultSet& set = result.At(0);
   // 只有命令结果集（INSERT/UPDATE/DELETE…）才有"受影响行数"；行结果集（SELECT…）
   // 的 CommandComplete 标签里带的是行数，不是 affected，固定填 0 避免误读。
-  if (set.is_command()) {
+  if (set.IsCommand()) {
     mapped.affected_rows = set.affected_rows();
   } else {
     mapped.rows.reserve(set.rows());

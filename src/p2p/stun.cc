@@ -396,7 +396,7 @@ void Message::Remove(Attribute type) {
                     attributes_.end());
 }
 
-bool Message::has_message_integrity() const noexcept {
+bool Message::HasMessageIntegrity() const noexcept {
   return Find(static_cast<std::uint16_t>(Attribute::kMessageIntegrity)) != nullptr ||
          Find(static_cast<std::uint16_t>(Attribute::kMessageIntegritySha256)) != nullptr;
 }

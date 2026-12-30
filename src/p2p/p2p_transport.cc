@@ -22,10 +22,10 @@
 namespace uvpp {
 namespace p2p {
 namespace {
-void EmitTransportEvent(const P2pEventCallback& callback, P2pObservedEventType type,
+void EmitTransportEvent(const EventCallback& callback, ObservedEventType type,
                         bool success, std::uint32_t value = 0, std::uint32_t target = 0) {
   if (!callback) return;
-  P2pObservedEvent event;
+  ObservedEvent event;
   event.type = type;
   event.success = success;
   event.value = value;
@@ -34,7 +34,7 @@ void EmitTransportEvent(const P2pEventCallback& callback, P2pObservedEventType t
 }
 
 
-std::uint8_t ModeBit(P2pDataMode mode) noexcept { return P2pDataModeBit(mode); }
+std::uint8_t ModeBit(DataMode mode) noexcept { return P2pDataModeBit(mode); }
 
 constexpr const char kModeSwitchMagic[4] = {'U', 'V', 'M', 'S'};
 
@@ -62,12 +62,12 @@ std::uint64_t GetU64(const std::uint8_t* p) {
   return v;
 }
 
-bool IsSwitchableMode(P2pDataMode mode) noexcept {
-  return mode == P2pDataMode::kQuicCipher || mode == P2pDataMode::kKcpCipher ||
-         mode == P2pDataMode::kKcpCipherFec;
+bool IsSwitchableMode(DataMode mode) noexcept {
+  return mode == DataMode::kQuicCipher || mode == DataMode::kKcpCipher ||
+         mode == DataMode::kKcpCipherFec;
 }
 
-bool ModeAllowedByMask(P2pDataMode mode, std::uint8_t common_modes) noexcept {
+bool ModeAllowedByMask(DataMode mode, std::uint8_t common_modes) noexcept {
   const auto bit = ModeBit(mode);
   return bit != 0 && (common_modes & bit) != 0;
 }
@@ -78,7 +78,7 @@ bool ModeAllowedByMask(P2pDataMode mode, std::uint8_t common_modes) noexcept {
 // Link quality and adaptive controller
 // ---------------------------------------------------------------------------
 
-P2pLinkQuality ClassifyP2pLinkQuality(const P2pLinkMetrics& metrics) noexcept {
+P2pLinkQuality ClassifyP2pLinkQuality(const LinkMetrics& metrics) noexcept {
   const double loss = std::isfinite(metrics.loss_percent) ? metrics.loss_percent : 100.0;
   const double jitter = std::isfinite(metrics.jitter_ms) ? metrics.jitter_ms : 100000.0;
   if (loss >= kP2pSevereLossPercent) return P2pLinkQuality::kSevere;
@@ -87,48 +87,48 @@ P2pLinkQuality ClassifyP2pLinkQuality(const P2pLinkMetrics& metrics) noexcept {
   return P2pLinkQuality::kGood;
 }
 
-P2pDataMode ChooseP2pAdaptiveInitialMode(std::uint8_t common_modes,
-                                         const P2pLinkMetrics& initial_metrics,
-                                         const P2pAdaptiveSwitchPolicy& policy) noexcept {
+DataMode ChooseP2pAdaptiveInitialMode(std::uint8_t common_modes,
+                                         const LinkMetrics& initial_metrics,
+                                         const AdaptiveSwitchPolicy& policy) noexcept {
   const bool severe = initial_metrics.loss_percent >= policy.severe_loss_percent;
-  if (severe && ModeAllowedByMask(P2pDataMode::kKcpCipherFec, common_modes)) {
-    return P2pDataMode::kKcpCipherFec;
+  if (severe && ModeAllowedByMask(DataMode::kKcpCipherFec, common_modes)) {
+    return DataMode::kKcpCipherFec;
   }
-  if (ModeAllowedByMask(P2pDataMode::kQuicCipher, common_modes)) {
-    return P2pDataMode::kQuicCipher;
+  if (ModeAllowedByMask(DataMode::kQuicCipher, common_modes)) {
+    return DataMode::kQuicCipher;
   }
-  if (ModeAllowedByMask(P2pDataMode::kKcpCipher, common_modes)) {
-    return P2pDataMode::kKcpCipher;
+  if (ModeAllowedByMask(DataMode::kKcpCipher, common_modes)) {
+    return DataMode::kKcpCipher;
   }
-  if (ModeAllowedByMask(P2pDataMode::kKcpCipherFec, common_modes)) {
-    return P2pDataMode::kKcpCipherFec;
+  if (ModeAllowedByMask(DataMode::kKcpCipherFec, common_modes)) {
+    return DataMode::kKcpCipherFec;
   }
-  return P2pDataMode::kNone;
+  return DataMode::kNone;
 }
 
-P2pAdaptiveModeController::P2pAdaptiveModeController(P2pDataMode initial_mode,
+AdaptiveModeController::AdaptiveModeController(DataMode initial_mode,
                                                      std::uint8_t common_modes,
                                                      std::uint64_t now_ms,
-                                                     P2pAdaptiveSwitchPolicy policy) noexcept
+                                                     AdaptiveSwitchPolicy policy) noexcept
     : current_(initial_mode),
       common_modes_(common_modes),
       policy_(policy),
       mode_since_ms_(now_ms) {
   if (!ModeAllowed(current_, common_modes_)) {
-    current_ = ChooseP2pAdaptiveInitialMode(common_modes_, P2pLinkMetrics{}, policy_);
+    current_ = ChooseP2pAdaptiveInitialMode(common_modes_, LinkMetrics{}, policy_);
   }
 }
 
-bool P2pAdaptiveModeController::ModeAllowed(P2pDataMode mode, std::uint8_t common_modes) noexcept {
+bool AdaptiveModeController::ModeAllowed(DataMode mode, std::uint8_t common_modes) noexcept {
   return ModeAllowedByMask(mode, common_modes);
 }
 
-P2pModeSwitchDecision P2pAdaptiveModeController::OnMetrics(const P2pLinkMetrics& metrics,
+ModeSwitchDecision AdaptiveModeController::OnMetrics(const LinkMetrics& metrics,
                                                            std::uint64_t now_ms) noexcept {
   return Evaluate(metrics, now_ms);
 }
 
-P2pModeSwitchDecision P2pAdaptiveModeController::Evaluate(const P2pLinkMetrics& metrics,
+ModeSwitchDecision AdaptiveModeController::Evaluate(const LinkMetrics& metrics,
                                                           std::uint64_t now_ms) noexcept {
   const auto quality = ClassifyP2pLinkQuality(metrics);
   const bool good = quality == P2pLinkQuality::kGood;
@@ -159,28 +159,28 @@ P2pModeSwitchDecision P2pAdaptiveModeController::Evaluate(const P2pLinkMetrics& 
           : 0;
   const std::uint64_t dwell_ms = now_ms >= mode_since_ms_ ? now_ms - mode_since_ms_ : 0;
 
-  P2pModeSwitchDecision d;
+  ModeSwitchDecision d;
   d.current_mode = current_;
   d.target_mode = current_;
   d.quality = quality;
   d.stable_ms = 0;
 
-  auto capability_skipped = [&](P2pDataMode wanted) {
-    if (wanted != P2pDataMode::kNone && !ModeAllowed(wanted, common_modes_)) {
-      d.reason = P2pSwitchReason::kCapabilitySkipped;
+  auto capability_skipped = [&](DataMode wanted) {
+    if (wanted != DataMode::kNone && !ModeAllowed(wanted, common_modes_)) {
+      d.reason = SwitchReason::kCapabilitySkipped;
       d.target_mode = current_;
       return true;
     }
     return false;
   };
 
-  auto request = [&](P2pDataMode target, P2pSwitchReason reason, std::uint64_t stable) {
+  auto request = [&](DataMode target, SwitchReason reason, std::uint64_t stable) {
     if (capability_skipped(target)) return;
     d.target_mode = target;
     d.stable_ms = stable;
     if (target == current_) return;
     if (dwell_ms < policy_.min_dwell_ms) {
-      d.reason = P2pSwitchReason::kMinDwell;
+      d.reason = SwitchReason::kMinDwell;
       d.should_switch = false;
       return;
     }
@@ -189,78 +189,78 @@ P2pModeSwitchDecision P2pAdaptiveModeController::Evaluate(const P2pLinkMetrics& 
   };
 
   switch (current_) {
-    case P2pDataMode::kQuicCipher:
+    case DataMode::kQuicCipher:
       if (quality == P2pLinkQuality::kSevere) {
-        if (ModeAllowed(P2pDataMode::kKcpCipherFec, common_modes_)) {
-          request(P2pDataMode::kKcpCipherFec, P2pSwitchReason::kLinkSevere, 0);
-        } else if (ModeAllowed(P2pDataMode::kKcpCipher, common_modes_)) {
-          request(P2pDataMode::kKcpCipher, P2pSwitchReason::kLinkSevere, 0);
+        if (ModeAllowed(DataMode::kKcpCipherFec, common_modes_)) {
+          request(DataMode::kKcpCipherFec, SwitchReason::kLinkSevere, 0);
+        } else if (ModeAllowed(DataMode::kKcpCipher, common_modes_)) {
+          request(DataMode::kKcpCipher, SwitchReason::kLinkSevere, 0);
         } else {
-          d.reason = P2pSwitchReason::kCapabilitySkipped;
+          d.reason = SwitchReason::kCapabilitySkipped;
         }
       } else if (quality == P2pLinkQuality::kWeak) {
-        if (ModeAllowed(P2pDataMode::kKcpCipher, common_modes_)) {
-          request(P2pDataMode::kKcpCipher, P2pSwitchReason::kLinkWeak, 0);
+        if (ModeAllowed(DataMode::kKcpCipher, common_modes_)) {
+          request(DataMode::kKcpCipher, SwitchReason::kLinkWeak, 0);
         } else {
-          d.reason = P2pSwitchReason::kCapabilitySkipped;
+          d.reason = SwitchReason::kCapabilitySkipped;
         }
       } else {
-        d.reason = quality == P2pLinkQuality::kGood ? P2pSwitchReason::kLinkGood
-                                                    : P2pSwitchReason::kLinkMild;
+        d.reason = quality == P2pLinkQuality::kGood ? SwitchReason::kLinkGood
+                                                    : SwitchReason::kLinkMild;
       }
       break;
 
-    case P2pDataMode::kKcpCipher:
+    case DataMode::kKcpCipher:
       if (quality == P2pLinkQuality::kSevere) {
-        if (ModeAllowed(P2pDataMode::kKcpCipherFec, common_modes_)) {
-          request(P2pDataMode::kKcpCipherFec, P2pSwitchReason::kLinkSevere, 0);
+        if (ModeAllowed(DataMode::kKcpCipherFec, common_modes_)) {
+          request(DataMode::kKcpCipherFec, SwitchReason::kLinkSevere, 0);
         } else {
-          d.reason = P2pSwitchReason::kCapabilitySkipped;
+          d.reason = SwitchReason::kCapabilitySkipped;
         }
       } else if (quality == P2pLinkQuality::kGood) {
         if (good_stable_ms >= policy_.quic_return_stable_ms) {
-          if (ModeAllowed(P2pDataMode::kQuicCipher, common_modes_)) {
-            request(P2pDataMode::kQuicCipher, P2pSwitchReason::kQuicHysteresis, good_stable_ms);
+          if (ModeAllowed(DataMode::kQuicCipher, common_modes_)) {
+            request(DataMode::kQuicCipher, SwitchReason::kQuicHysteresis, good_stable_ms);
           } else {
-            d.reason = P2pSwitchReason::kCapabilitySkipped;
+            d.reason = SwitchReason::kCapabilitySkipped;
             d.stable_ms = good_stable_ms;
           }
         } else {
-          d.reason = P2pSwitchReason::kLinkGood;
+          d.reason = SwitchReason::kLinkGood;
           d.stable_ms = good_stable_ms;
         }
       } else {
-        d.reason = quality == P2pLinkQuality::kMild ? P2pSwitchReason::kLinkMild
-                                                    : P2pSwitchReason::kLinkWeak;
+        d.reason = quality == P2pLinkQuality::kMild ? SwitchReason::kLinkMild
+                                                    : SwitchReason::kLinkWeak;
       }
       break;
 
-    case P2pDataMode::kKcpCipherFec:
+    case DataMode::kKcpCipherFec:
       if (quality == P2pLinkQuality::kSevere) {
-        d.reason = P2pSwitchReason::kLinkSevere;
+        d.reason = SwitchReason::kLinkSevere;
       } else if (fec_below_stable_ms >= policy_.fec_downgrade_stable_ms &&
-                 ModeAllowed(P2pDataMode::kKcpCipher, common_modes_)) {
-        request(P2pDataMode::kKcpCipher, P2pSwitchReason::kFecHysteresis, fec_below_stable_ms);
+                 ModeAllowed(DataMode::kKcpCipher, common_modes_)) {
+        request(DataMode::kKcpCipher, SwitchReason::kFecHysteresis, fec_below_stable_ms);
       } else if (fec_below_stable_ms >= policy_.fec_downgrade_stable_ms &&
-                 !ModeAllowed(P2pDataMode::kKcpCipher, common_modes_) &&
-                 ModeAllowed(P2pDataMode::kQuicCipher, common_modes_) &&
+                 !ModeAllowed(DataMode::kKcpCipher, common_modes_) &&
+                 ModeAllowed(DataMode::kQuicCipher, common_modes_) &&
                  good_stable_ms >= policy_.quic_return_stable_ms) {
-        request(P2pDataMode::kQuicCipher, P2pSwitchReason::kQuicHysteresis, good_stable_ms);
+        request(DataMode::kQuicCipher, SwitchReason::kQuicHysteresis, good_stable_ms);
       } else {
-        d.reason = P2pSwitchReason::kFecHysteresis;
+        d.reason = SwitchReason::kFecHysteresis;
         d.stable_ms = fec_below_stable_ms;
       }
       break;
 
-    case P2pDataMode::kNone:
-    case P2pDataMode::kTcpDirect:
-      d.reason = P2pSwitchReason::kCapabilitySkipped;
+    case DataMode::kNone:
+    case DataMode::kTcpDirect:
+      d.reason = SwitchReason::kCapabilitySkipped;
       break;
   }
   return d;
 }
 
-void P2pAdaptiveModeController::ApplyMode(P2pDataMode mode, std::uint64_t now_ms) noexcept {
+void AdaptiveModeController::ApplyMode(DataMode mode, std::uint64_t now_ms) noexcept {
   current_ = mode;
   mode_since_ms_ = now_ms;
   good_active_ = false;
@@ -269,7 +269,7 @@ void P2pAdaptiveModeController::ApplyMode(P2pDataMode mode, std::uint64_t now_ms
   fec_downgrade_since_ms_ = 0;
 }
 
-void P2pAdaptiveModeController::RollbackMode(P2pDataMode mode, std::uint64_t now_ms) noexcept {
+void AdaptiveModeController::RollbackMode(DataMode mode, std::uint64_t now_ms) noexcept {
   ApplyMode(mode, now_ms);
 }
 
@@ -277,9 +277,9 @@ void P2pAdaptiveModeController::RollbackMode(P2pDataMode mode, std::uint64_t now
 // mode_switch payload codec
 // ---------------------------------------------------------------------------
 
-Result<std::string> EncodeP2pModeSwitchPayload(const P2pModeSwitchMessage& message) {
+Result<std::string> EncodeP2pModeSwitchPayload(const ModeSwitchMessage& message) {
   if (message.version != 1) return Error(UV_ENOTSUP);
-  if (message.kind != P2pModeSwitchKind::kRequest && message.kind != P2pModeSwitchKind::kAck) {
+  if (message.kind != ModeSwitchKind::kRequest && message.kind != ModeSwitchKind::kAck) {
     return Error(UV_EINVAL);
   }
   if (!IsSwitchableMode(message.target_mode)) return Error(UV_EINVAL);
@@ -297,21 +297,21 @@ Result<std::string> EncodeP2pModeSwitchPayload(const P2pModeSwitchMessage& messa
   return out;
 }
 
-Result<P2pModeSwitchMessage> DecodeP2pModeSwitchPayload(std::span<const std::uint8_t> bytes) {
+Result<ModeSwitchMessage> DecodeP2pModeSwitchPayload(std::span<const std::uint8_t> bytes) {
   if (bytes.size() != kP2pModeSwitchPayloadBytes) return Error(UV_EINVAL);
   if (std::memcmp(bytes.data(), kModeSwitchMagic, sizeof(kModeSwitchMagic)) != 0) {
     return Error(UV_EINVAL);
   }
-  P2pModeSwitchMessage m;
+  ModeSwitchMessage m;
   m.version = bytes[4];
   if (m.version != 1) return Error(UV_ENOTSUP);
   const auto kind = bytes[5];
-  if (kind != static_cast<std::uint8_t>(P2pModeSwitchKind::kRequest) &&
-      kind != static_cast<std::uint8_t>(P2pModeSwitchKind::kAck)) {
+  if (kind != static_cast<std::uint8_t>(ModeSwitchKind::kRequest) &&
+      kind != static_cast<std::uint8_t>(ModeSwitchKind::kAck)) {
     return Error(UV_EINVAL);
   }
-  m.kind = static_cast<P2pModeSwitchKind>(kind);
-  m.target_mode = static_cast<P2pDataMode>(bytes[6]);
+  m.kind = static_cast<ModeSwitchKind>(kind);
+  m.target_mode = static_cast<DataMode>(bytes[6]);
   if (!IsSwitchableMode(m.target_mode)) return Error(UV_EINVAL);
   if (bytes[7] > 1) return Error(UV_EINVAL);
   m.accepted = bytes[7] == 1;
@@ -323,26 +323,26 @@ Result<P2pModeSwitchMessage> DecodeP2pModeSwitchPayload(std::span<const std::uin
 }
 
 // ---------------------------------------------------------------------------
-// P2pModeCoordinator
+// ModeCoordinator
 // ---------------------------------------------------------------------------
 
-P2pModeCoordinator::P2pModeCoordinator(P2pModeCoordinatorRole role, P2pDataMode initial_mode,
+ModeCoordinator::ModeCoordinator(ModeCoordinatorRole role, DataMode initial_mode,
                                        std::uint8_t common_modes, std::uint64_t now_ms,
-                                       P2pAdaptiveSwitchPolicy policy) noexcept
+                                       AdaptiveSwitchPolicy policy) noexcept
     : role_(role),
       common_modes_(common_modes),
       active_mode_(initial_mode),
       last_switch_ms_(now_ms),
       controller_(initial_mode, common_modes, now_ms, policy) {
   if (!ModeAllowedByMask(active_mode_, common_modes_)) {
-    active_mode_ = ChooseP2pAdaptiveInitialMode(common_modes_, P2pLinkMetrics{}, policy);
+    active_mode_ = ChooseP2pAdaptiveInitialMode(common_modes_, LinkMetrics{}, policy);
   }
 }
 
-P2pModeSwitchDecision P2pModeCoordinator::Evaluate(const P2pLinkMetrics& metrics,
+ModeSwitchDecision ModeCoordinator::Evaluate(const LinkMetrics& metrics,
                                                    std::uint64_t now_ms) noexcept {
-  P2pModeSwitchDecision d;
-  if (role_ != P2pModeCoordinatorRole::kOfferer || switch_pending()) {
+  ModeSwitchDecision d;
+  if (role_ != ModeCoordinatorRole::kOfferer || switch_pending()) {
     d.current_mode = active_mode_;
     d.target_mode = active_mode_;
     return d;
@@ -350,15 +350,15 @@ P2pModeSwitchDecision P2pModeCoordinator::Evaluate(const P2pLinkMetrics& metrics
   auto decision = controller_.OnMetrics(metrics, now_ms);
   if (decision.should_switch && !ModeAllowedByMask(decision.target_mode, common_modes_)) {
     decision.should_switch = false;
-    decision.reason = P2pSwitchReason::kCapabilitySkipped;
+    decision.reason = SwitchReason::kCapabilitySkipped;
   }
   return decision;
 }
 
-Result<P2pModeSwitchMessage> P2pModeCoordinator::BeginSwitch(P2pDataMode target_mode,
+Result<ModeSwitchMessage> ModeCoordinator::BeginSwitch(DataMode target_mode,
                                                              std::uint64_t now_ms,
                                                              std::uint16_t reason) {
-  if (role_ != P2pModeCoordinatorRole::kOfferer) return Error(UV_EACCES);
+  if (role_ != ModeCoordinatorRole::kOfferer) return Error(UV_EACCES);
   if (!IsSwitchableMode(target_mode) || target_mode == active_mode_) return Error(UV_EINVAL);
   if (!ModeAllowedByMask(target_mode, common_modes_)) return Error(UV_ENOTSUP);
   if (switch_pending()) return Error(UV_EBUSY);
@@ -369,34 +369,34 @@ Result<P2pModeSwitchMessage> P2pModeCoordinator::BeginSwitch(P2pDataMode target_
   pending_mode_ = target_mode;
   pending_epoch_ = epoch_;
   ack_received_ = false;
-  P2pModeSwitchMessage msg;
-  msg.kind = P2pModeSwitchKind::kRequest;
+  ModeSwitchMessage msg;
+  msg.kind = ModeSwitchKind::kRequest;
   msg.target_mode = target_mode;
   msg.reason = reason;
   msg.epoch = pending_epoch_;
-  EmitTransportEvent(observer_, P2pObservedEventType::kModeSwitchRequest, true,
+  EmitTransportEvent(observer_, ObservedEventType::kModeSwitchRequest, true,
                      static_cast<std::uint32_t>(target_mode), reason);
   return msg;
 }
 
-P2pModeSwitchMessage P2pModeCoordinator::HandleRequest(const P2pModeSwitchMessage& request,
+ModeSwitchMessage ModeCoordinator::HandleRequest(const ModeSwitchMessage& request,
                                                        std::uint64_t now_ms) noexcept {
   (void)now_ms;
-  P2pModeSwitchMessage ack;
-  ack.kind = P2pModeSwitchKind::kAck;
+  ModeSwitchMessage ack;
+  ack.kind = ModeSwitchKind::kAck;
   ack.target_mode = request.target_mode;
   ack.epoch = request.epoch;
   ack.accepted = false;
   auto reject = [&](int code) {
     ack.error_code = code;
     ack.accepted = false;
-    EmitTransportEvent(observer_, P2pObservedEventType::kModeSwitch, false,
+    EmitTransportEvent(observer_, ObservedEventType::kModeSwitch, false,
                        static_cast<std::uint32_t>(request.target_mode), 0);
     return ack;
   };
-  if (role_ != P2pModeCoordinatorRole::kAnswerer) return reject(UV_EACCES);
+  if (role_ != ModeCoordinatorRole::kAnswerer) return reject(UV_EACCES);
   if (request.version != 1) return reject(UV_ENOTSUP);
-  if (request.kind != P2pModeSwitchKind::kRequest) return reject(UV_EINVAL);
+  if (request.kind != ModeSwitchKind::kRequest) return reject(UV_EINVAL);
   if (!IsSwitchableMode(request.target_mode)) return reject(UV_EINVAL);
   if (request.epoch == 0) return reject(UV_EINVAL);
   if (request.epoch < last_epoch_ ||
@@ -428,20 +428,20 @@ P2pModeSwitchMessage P2pModeCoordinator::HandleRequest(const P2pModeSwitchMessag
   return ack;
 }
 
-Result<void> P2pModeCoordinator::HandleAck(const P2pModeSwitchMessage& ack,
+Result<void> ModeCoordinator::HandleAck(const ModeSwitchMessage& ack,
                                            std::uint64_t now_ms) noexcept {
   (void)now_ms;
-  if (role_ != P2pModeCoordinatorRole::kOfferer) return Error(UV_EACCES);
+  if (role_ != ModeCoordinatorRole::kOfferer) return Error(UV_EACCES);
   if (ack.version != 1) return Error(UV_ENOTSUP);
-  if (ack.kind != P2pModeSwitchKind::kAck) return Error(UV_EINVAL);
+  if (ack.kind != ModeSwitchKind::kAck) return Error(UV_EINVAL);
   if (!switch_pending()) return Error(UV_EBUSY);
   if (ack.epoch != pending_epoch_ || ack.target_mode != pending_mode_) return Error(UV_EBUSY);
   if (!ack.accepted) {
     const int code = ack.error_code != 0 ? ack.error_code : UV_EACCES;
-    pending_mode_ = P2pDataMode::kNone;
+    pending_mode_ = DataMode::kNone;
     pending_epoch_ = 0;
     ack_received_ = false;
-    EmitTransportEvent(observer_, P2pObservedEventType::kModeSwitch, false,
+    EmitTransportEvent(observer_, ObservedEventType::kModeSwitch, false,
                        static_cast<std::uint32_t>(ack.target_mode), 0);
     return Error(code);
   }
@@ -449,26 +449,26 @@ Result<void> P2pModeCoordinator::HandleAck(const P2pModeSwitchMessage& ack,
   return Result<void>{};
 }
 
-Result<void> P2pModeCoordinator::ConfirmActive(std::uint64_t now_ms) noexcept {
+Result<void> ModeCoordinator::ConfirmActive(std::uint64_t now_ms) noexcept {
   if (!switch_pending()) return Error(UV_EINVAL);
-  if (role_ == P2pModeCoordinatorRole::kOfferer && !ack_received_) return Error(UV_EAGAIN);
+  if (role_ == ModeCoordinatorRole::kOfferer && !ack_received_) return Error(UV_EAGAIN);
   previous_mode_ = active_mode_;
   previous_available_ = true;
   active_mode_ = pending_mode_;
-  pending_mode_ = P2pDataMode::kNone;
+  pending_mode_ = DataMode::kNone;
   pending_epoch_ = 0;
   ack_received_ = false;
   last_switch_ms_ = now_ms;
   controller_.ApplyMode(active_mode_, now_ms);
-  EmitTransportEvent(observer_, P2pObservedEventType::kModeSwitch, true,
+  EmitTransportEvent(observer_, ObservedEventType::kModeSwitch, true,
                      static_cast<std::uint32_t>(active_mode_), 0);
   return Result<void>{};
 }
 
-void P2pModeCoordinator::Rollback(std::uint64_t now_ms) noexcept {
+void ModeCoordinator::Rollback(std::uint64_t now_ms) noexcept {
   bool did_rollback = false;
   if (switch_pending()) {
-    pending_mode_ = P2pDataMode::kNone;
+    pending_mode_ = DataMode::kNone;
     pending_epoch_ = 0;
     ack_received_ = false;
     did_rollback = true;
@@ -482,7 +482,7 @@ void P2pModeCoordinator::Rollback(std::uint64_t now_ms) noexcept {
   }
   if (did_rollback) {
     ++rollback_count_;
-    EmitTransportEvent(observer_, P2pObservedEventType::kModeSwitchRollback, false,
+    EmitTransportEvent(observer_, ObservedEventType::kModeSwitchRollback, false,
                        static_cast<std::uint32_t>(active_mode_), 0);
   }
 }
@@ -495,17 +495,17 @@ void P2pModeCoordinator::Rollback(std::uint64_t now_ms) noexcept {
     defined(UVPP_HAS_KCP) && UVPP_HAS_KCP && \
     defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
 
-Result<std::shared_ptr<P2pKcpDataTransport>> P2pKcpDataTransport::Open(
-    std::shared_ptr<P2pKcpHub> hub, P2pKcpDataOptions options) {
+Result<std::shared_ptr<KcpDataTransport>> KcpDataTransport::Open(
+    std::shared_ptr<KcpHub> hub, KcpDataOptions options) {
   if (!hub) return Error(UV_EINVAL);
-  if (options.security != P2pSecurityMode::kAead &&
-      options.security != P2pSecurityMode::kPlainTag) {
+  if (options.security != SecurityMode::kAead &&
+      options.security != SecurityMode::kPlainTag) {
     return Error(UV_EACCES);
   }
-  if (options.security == P2pSecurityMode::kAead && !options.kcp.migration.payload_auth) {
+  if (options.security == SecurityMode::kAead && !options.kcp.migration.payload_auth) {
     return Error(UV_EINVAL);
   }
-  if (options.security == P2pSecurityMode::kPlainTag &&
+  if (options.security == SecurityMode::kPlainTag &&
       (options.kcp.migration.payload_auth || !options.kcp.migration.kcp_plain_auto_migrate)) {
     return Error(UV_EINVAL);
   }
@@ -515,34 +515,34 @@ Result<std::shared_ptr<P2pKcpDataTransport>> P2pKcpDataTransport::Open(
               options.initial_metrics, std::move(options.observer));
 }
 
-Result<std::shared_ptr<P2pKcpDataTransport>> P2pKcpDataTransport::Wrap(
-    std::shared_ptr<P2pKcpHub> hub, std::shared_ptr<P2pKcpTransport> transport,
-    P2pSecurityMode security, P2pLinkMetrics initial_metrics, P2pEventCallback observer) {
+Result<std::shared_ptr<KcpDataTransport>> KcpDataTransport::Wrap(
+    std::shared_ptr<KcpHub> hub, std::shared_ptr<KcpTransport> transport,
+    SecurityMode security, LinkMetrics initial_metrics, EventCallback observer) {
   if (!hub || !transport) return Error(UV_EINVAL);
-  if (security != P2pSecurityMode::kAead && security != P2pSecurityMode::kPlainTag) {
+  if (security != SecurityMode::kAead && security != SecurityMode::kPlainTag) {
     return Error(UV_EACCES);
   }
-  return std::shared_ptr<P2pKcpDataTransport>(
-      new P2pKcpDataTransport(std::move(hub), std::move(transport), security,
+  return std::shared_ptr<KcpDataTransport>(
+      new KcpDataTransport(std::move(hub), std::move(transport), security,
                               initial_metrics, std::move(observer)));
 }
 
-Loop* P2pKcpDataTransport::loop() const noexcept { return kcp_->stream()->loop(); }
+Loop* KcpDataTransport::loop() const noexcept { return kcp_->stream()->loop(); }
 
-P2pDataMode P2pKcpDataTransport::mode() const noexcept {
-  return kcp_->fec_enabled() ? P2pDataMode::kKcpCipherFec : P2pDataMode::kKcpCipher;
+DataMode KcpDataTransport::mode() const noexcept {
+  return kcp_->fec_enabled() ? DataMode::kKcpCipherFec : DataMode::kKcpCipher;
 }
 
-Endpoint P2pKcpDataTransport::peer_endpoint() const { return kcp_->peer_endpoint(); }
+Endpoint KcpDataTransport::peer_endpoint() const { return kcp_->peer_endpoint(); }
 
-std::shared_ptr<Stream> P2pKcpDataTransport::stream() const { return kcp_->stream(); }
+std::shared_ptr<Stream> KcpDataTransport::stream() const { return kcp_->stream(); }
 
-std::size_t P2pKcpDataTransport::WriteQueueSize() const noexcept {
+std::size_t KcpDataTransport::WriteQueueSize() const noexcept {
   return kcp_->WriteQueueSize();
 }
 
-P2pDataTransportStats P2pKcpDataTransport::stats() const {
-  P2pDataTransportStats s;
+DataTransportStats KcpDataTransport::stats() const {
+  DataTransportStats s;
   s.link = metrics_;
   const auto ms = kcp_->migration_stats();
   const auto fs = kcp_->fec_stats();
@@ -556,19 +556,19 @@ P2pDataTransportStats P2pKcpDataTransport::stats() const {
   return s;
 }
 
-void P2pKcpDataTransport::SetLinkMetrics(const P2pLinkMetrics& metrics) noexcept {
+void KcpDataTransport::SetLinkMetrics(const LinkMetrics& metrics) noexcept {
   metrics_ = metrics;
 }
 
-Task<Result<void>> P2pKcpDataTransport::Migrate(const Endpoint& new_peer, CancelToken token) {
+Task<Result<void>> KcpDataTransport::Migrate(const Endpoint& new_peer, CancelToken token) {
   (void)new_peer;
   (void)token;
-  EmitTransportEvent(observer_, P2pObservedEventType::kMigrateResult, false,
+  EmitTransportEvent(observer_, ObservedEventType::kMigrateResult, false,
                      static_cast<std::uint32_t>(mode()), 0);
   co_return Error(UV_ENOTSUP);
 }
 
-void P2pKcpDataTransport::Abort() noexcept {
+void KcpDataTransport::Abort() noexcept {
   if (kcp_ && kcp_->stream()) kcp_->stream()->Close();
 }
 
@@ -592,13 +592,13 @@ Result<std::string> RandomId(std::size_t bytes) {
 
 }  // namespace
 
-Result<std::shared_ptr<P2pQuicDataTransport>> P2pQuicDataTransport::Create(
-    Loop* loop, std::shared_ptr<UdpMainSocket> socket, P2pQuicTransportOptions options,
-    std::shared_ptr<P2pQuicBackend> backend) {
+Result<std::shared_ptr<QuicDataTransport>> QuicDataTransport::Create(
+    Loop* loop, std::shared_ptr<UdpMainSocket> socket, QuicTransportOptions options,
+    std::shared_ptr<QuicBackend> backend) {
   if (!loop || !socket || !backend) return Error(UV_EINVAL);
   if (!options.peer.valid()) return Error(UV_EINVAL);
-  if (options.security != P2pSecurityMode::kTransportNative &&
-      options.security != P2pSecurityMode::kAead) {
+  if (options.security != SecurityMode::kTransportNative &&
+      options.security != SecurityMode::kAead) {
     // Plain / PlainTag must never be auto-selected for QUIC.
     return Error(UV_EACCES);
   }
@@ -626,11 +626,11 @@ Result<std::shared_ptr<P2pQuicDataTransport>> P2pQuicDataTransport::Create(
   if (options.alpn.empty() || options.alpn.size() > 255) return Error(UV_EINVAL);
 
   auto observer = options.observer;
-  auto self = std::shared_ptr<P2pQuicDataTransport>(
-      new P2pQuicDataTransport(loop, std::move(socket), std::move(options), std::move(backend)));
+  auto self = std::shared_ptr<QuicDataTransport>(
+      new QuicDataTransport(loop, std::move(socket), std::move(options), std::move(backend)));
   self->observer_ = std::move(observer);
 
-  P2pQuicBackendContext ctx;
+  QuicBackendContext ctx;
   ctx.session_id = self->options_.session_id;
   ctx.peer = self->options_.peer;
   ctx.security = self->options_.security;
@@ -644,7 +644,7 @@ Result<std::shared_ptr<P2pQuicDataTransport>> P2pQuicDataTransport::Create(
   auto attached = self->backend_->Attach(std::move(ctx));
   if (!attached) return Error(attached.error());
 
-  std::weak_ptr<P2pQuicDataTransport> weak = self;
+  std::weak_ptr<QuicDataTransport> weak = self;
   self->socket_->SetSink(
       UvnpMsgType::kQuicPayload,
       [weak](const Endpoint& from, std::span<const std::uint8_t> packet) {
@@ -653,16 +653,16 @@ Result<std::shared_ptr<P2pQuicDataTransport>> P2pQuicDataTransport::Create(
   return self;
 }
 
-P2pQuicDataTransport::~P2pQuicDataTransport() {
+QuicDataTransport::~QuicDataTransport() {
   ClearSink();
   if (backend_) backend_->Close();
 }
 
-void P2pQuicDataTransport::ClearSink() noexcept {
+void QuicDataTransport::ClearSink() noexcept {
   if (socket_) socket_->SetSink(UvnpMsgType::kQuicPayload, UvnpDatagramSink{});
 }
 
-int P2pQuicDataTransport::SendRaw(const Endpoint& to, std::span<const std::uint8_t> datagram) {
+int QuicDataTransport::SendRaw(const Endpoint& to, std::span<const std::uint8_t> datagram) {
   if (closed_ || !socket_) return UV_ECANCELED;
   if (!to.valid()) return UV_EINVAL;
   if (datagram.empty()) return UV_EINVAL;
@@ -675,7 +675,7 @@ int P2pQuicDataTransport::SendRaw(const Endpoint& to, std::span<const std::uint8
   return rc;
 }
 
-void P2pQuicDataTransport::OnDatagram(const Endpoint& from,
+void QuicDataTransport::OnDatagram(const Endpoint& from,
                                       std::span<const std::uint8_t> packet) {
   if (closed_ || !backend_) return;
   if (packet.size() <= kUvnpDataHeaderBytes || !UvnpIsDataPrefix(packet) ||
@@ -694,7 +694,7 @@ void P2pQuicDataTransport::OnDatagram(const Endpoint& from,
   (void)backend_->FeedDatagram(from, body);
 }
 
-Task<Result<void>> P2pQuicDataTransport::Connect(CancelToken token) {
+Task<Result<void>> QuicDataTransport::Connect(CancelToken token) {
   if (closed_ || !backend_) co_return Error(UV_ECANCELED);
   if (connected_) co_return Result<void>{};
   auto connected = co_await backend_->Connect(options_.peer, token);
@@ -712,7 +712,7 @@ Task<Result<void>> P2pQuicDataTransport::Connect(CancelToken token) {
   co_return Result<void>{};
 }
 
-Endpoint P2pQuicDataTransport::peer_endpoint() const {
+Endpoint QuicDataTransport::peer_endpoint() const {
   if (backend_) {
     const Endpoint p = backend_->peer_endpoint();
     if (p.valid()) return p;
@@ -720,17 +720,17 @@ Endpoint P2pQuicDataTransport::peer_endpoint() const {
   return options_.peer;
 }
 
-std::shared_ptr<Stream> P2pQuicDataTransport::stream() const {
+std::shared_ptr<Stream> QuicDataTransport::stream() const {
   return backend_ ? backend_->stream() : nullptr;
 }
 
-std::size_t P2pQuicDataTransport::WriteQueueSize() const noexcept {
+std::size_t QuicDataTransport::WriteQueueSize() const noexcept {
   auto s = backend_ ? backend_->stream() : nullptr;
   return s ? s->WriteQueueSize() : 0;
 }
 
-P2pDataTransportStats P2pQuicDataTransport::stats() const {
-  P2pDataTransportStats s;
+DataTransportStats QuicDataTransport::stats() const {
+  DataTransportStats s;
   s.link = metrics_;
   s.datagrams_sent = datagrams_sent_;
   s.datagrams_received = datagrams_received_;
@@ -750,11 +750,11 @@ P2pDataTransportStats P2pQuicDataTransport::stats() const {
   return s;
 }
 
-void P2pQuicDataTransport::SetLinkMetrics(const P2pLinkMetrics& metrics) noexcept {
+void QuicDataTransport::SetLinkMetrics(const LinkMetrics& metrics) noexcept {
   metrics_ = metrics;
 }
 
-Task<Result<void>> P2pQuicDataTransport::Migrate(const Endpoint& new_peer, CancelToken token) {
+Task<Result<void>> QuicDataTransport::Migrate(const Endpoint& new_peer, CancelToken token) {
   if (closed_ || !backend_) co_return Error(UV_ECANCELED);
   if (!connected_) co_return Error(UV_ENOTCONN);
   if (!new_peer.valid()) co_return Error(UV_EINVAL);
@@ -763,19 +763,19 @@ Task<Result<void>> P2pQuicDataTransport::Migrate(const Endpoint& new_peer, Cance
   if (!res) {
     backend_->Rollback();
     ++rollbacks_;
-    EmitTransportEvent(observer_, P2pObservedEventType::kMigrateResult, false,
-                       static_cast<std::uint32_t>(P2pDataMode::kQuicCipher), 1);
+    EmitTransportEvent(observer_, ObservedEventType::kMigrateResult, false,
+                       static_cast<std::uint32_t>(DataMode::kQuicCipher), 1);
     co_return Error(res.error());
   }
   const Endpoint actual = backend_->peer_endpoint();
   options_.peer = actual.valid() ? actual : new_peer;
   ++migrations_;
-  EmitTransportEvent(observer_, P2pObservedEventType::kMigrateResult, true,
-                     static_cast<std::uint32_t>(P2pDataMode::kQuicCipher), 0);
+  EmitTransportEvent(observer_, ObservedEventType::kMigrateResult, true,
+                     static_cast<std::uint32_t>(DataMode::kQuicCipher), 0);
   co_return Result<void>{};
 }
 
-void P2pQuicDataTransport::Abort() noexcept {
+void QuicDataTransport::Abort() noexcept {
   if (closed_) return;
   closed_ = true;
   connected_ = false;
@@ -789,47 +789,47 @@ void P2pQuicDataTransport::Abort() noexcept {
 // Optional direct public TCP/TLS fast path
 // ---------------------------------------------------------------------------
 
-Task<P2pDirectTcpResult> TryP2pDirectTcp(const P2pDirectTcpOptions& options,
-                                         const Endpoint& peer, P2pTcpDialFn dialer,
+Task<DirectTcpResult> TryP2pDirectTcp(const DirectTcpOptions& options,
+                                         const Endpoint& peer, TcpDialFn dialer,
                                          CancelToken token) {
-  P2pDirectTcpResult result;
+  DirectTcpResult result;
   if (!options.prefer_direct_public_tcp) {
-    result.outcome = P2pDirectTcpOutcome::kDisabled;
+    result.outcome = DirectTcpOutcome::kDisabled;
     co_return result;
   }
-  if (options.reachability != P2pReachability::kDirectPublic) {
-    result.outcome = P2pDirectTcpOutcome::kNotEligible;
+  if (options.reachability != Reachability::kDirectPublic) {
+    result.outcome = DirectTcpOutcome::kNotEligible;
     result.error = UV_EHOSTUNREACH;
     co_return result;
   }
   if ((options.common_modes & kP2pModeBitTcpDirect) == 0) {
-    result.outcome = P2pDirectTcpOutcome::kNotEligible;
+    result.outcome = DirectTcpOutcome::kNotEligible;
     result.error = UV_ENOTSUP;
     co_return result;
   }
-  if (options.security != P2pSecurityMode::kTransportNative &&
-      options.security != P2pSecurityMode::kAead) {
-    result.outcome = P2pDirectTcpOutcome::kNotEligible;
+  if (options.security != SecurityMode::kTransportNative &&
+      options.security != SecurityMode::kAead) {
+    result.outcome = DirectTcpOutcome::kNotEligible;
     result.error = UV_EACCES;
     co_return result;
   }
   if (!peer.valid() || !dialer) {
-    result.outcome = P2pDirectTcpOutcome::kFailed;
+    result.outcome = DirectTcpOutcome::kFailed;
     result.error = UV_EINVAL;
     co_return result;
   }
   auto dialed = co_await dialer(peer, token);
   if (!dialed) {
-    result.outcome = P2pDirectTcpOutcome::kFailed;
+    result.outcome = DirectTcpOutcome::kFailed;
     result.error = dialed.error();
     co_return result;
   }
   if (!dialed.value()) {
-    result.outcome = P2pDirectTcpOutcome::kFailed;
+    result.outcome = DirectTcpOutcome::kFailed;
     result.error = UV_ECONNRESET;
     co_return result;
   }
-  result.outcome = P2pDirectTcpOutcome::kConnected;
+  result.outcome = DirectTcpOutcome::kConnected;
   result.error = 0;
   result.stream = std::move(dialed.value());
   co_return result;
@@ -851,40 +851,40 @@ Task<Result<std::shared_ptr<Stream>>> DialP2pTlsTcp(std::shared_ptr<Dialer> dial
 }
 #endif
 
-Result<std::shared_ptr<P2pTcpDirectTransport>> P2pTcpDirectTransport::Create(
-    Endpoint peer, std::shared_ptr<Stream> stream, P2pSecurityMode security) {
+Result<std::shared_ptr<TcpDirectTransport>> TcpDirectTransport::Create(
+    Endpoint peer, std::shared_ptr<Stream> stream, SecurityMode security) {
   if (!peer.valid() || !stream) return Error(UV_EINVAL);
-  if (security != P2pSecurityMode::kTransportNative &&
-      security != P2pSecurityMode::kAead) {
+  if (security != SecurityMode::kTransportNative &&
+      security != SecurityMode::kAead) {
     return Error(UV_EACCES);
   }
-  return std::shared_ptr<P2pTcpDirectTransport>(
-      new P2pTcpDirectTransport(peer, std::move(stream), security));
+  return std::shared_ptr<TcpDirectTransport>(
+      new TcpDirectTransport(peer, std::move(stream), security));
 }
 
-Loop* P2pTcpDirectTransport::loop() const noexcept { return stream_->loop(); }
+Loop* TcpDirectTransport::loop() const noexcept { return stream_->loop(); }
 
-std::size_t P2pTcpDirectTransport::WriteQueueSize() const noexcept {
+std::size_t TcpDirectTransport::WriteQueueSize() const noexcept {
   return stream_->WriteQueueSize();
 }
 
-P2pDataTransportStats P2pTcpDirectTransport::stats() const {
-  P2pDataTransportStats s;
+DataTransportStats TcpDirectTransport::stats() const {
+  DataTransportStats s;
   s.link = metrics_;
   return s;
 }
 
-void P2pTcpDirectTransport::SetLinkMetrics(const P2pLinkMetrics& metrics) noexcept {
+void TcpDirectTransport::SetLinkMetrics(const LinkMetrics& metrics) noexcept {
   metrics_ = metrics;
 }
 
-Task<Result<void>> P2pTcpDirectTransport::Migrate(const Endpoint& new_peer, CancelToken token) {
+Task<Result<void>> TcpDirectTransport::Migrate(const Endpoint& new_peer, CancelToken token) {
   (void)new_peer;
   (void)token;
   co_return Error(UV_ENOTSUP);
 }
 
-void P2pTcpDirectTransport::Abort() noexcept {
+void TcpDirectTransport::Abort() noexcept {
   if (stream_) stream_->Close();
 }
 

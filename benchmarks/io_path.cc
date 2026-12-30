@@ -24,6 +24,7 @@
 // runs in its own process so the two do not fight for one core.
 
 #include <uvpp/uvpp.h>
+#include <uvpp/transport/tcp_stream.h>
 #include "../src/web/ws_prof.h"
 
 #include <algorithm>

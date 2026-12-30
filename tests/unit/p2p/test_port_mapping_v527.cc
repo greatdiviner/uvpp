@@ -170,7 +170,7 @@ class FakeSoapServer {
 
 std::shared_ptr<UpnpIgd> MakeClient(LoopThread& thread, const Endpoint& endpoint,
                                     std::string_view service_type, bool* ok) {
-  upnp_igd_options options;
+  UpnpIgdOptions options;
   options.control_endpoint = endpoint;
   options.control_url = "/ctl/Firewall";
   options.service_type = std::string(service_type);
@@ -221,39 +221,39 @@ UVPP_TEST(nat_v527, ipv6_firewall_service_selection) {
       "urn:schemas-upnp-org:service:WANIPConnection:2"));
   CHECK_FALSE(IsWanIpv6FirewallServiceType(""));
 
-  upnp_description desc;
-  upnp_service wan;
+  UpnpDescription desc;
+  UpnpService wan;
   wan.service_type = "urn:schemas-upnp-org:service:WANIPConnection:2";
   wan.service_id = "urn:upnp-org:serviceId:WANIPConn1";
   wan.control_url = "/ctl/IPConn";
-  upnp_service firewall;
+  UpnpService firewall;
   firewall.service_type = std::string(kFirewallServiceType);
   firewall.service_id = "urn:upnp-org:serviceId:WANIPv6FC1";
   firewall.control_url = "/ctl/IPv6FC";
   desc.services.push_back(wan);
   desc.services.push_back(firewall);
 
-  const upnp_service* fw = SelectWanIpv6FirewallService(desc);
+  const UpnpService* fw = SelectWanIpv6FirewallService(desc);
   CHECK_TRUE(fw != nullptr);
   if (fw != nullptr) {
     CHECK_EQ(fw->control_url, std::string("/ctl/IPv6FC"));
     CHECK_EQ(fw->service_id, std::string("urn:upnp-org:serviceId:WANIPv6FC1"));
   }
   // IPv4 端口映射仍选 WANIPConnection，两者互不干扰。
-  const upnp_service* ipv4 = SelectWanConnectionService(desc);
+  const UpnpService* ipv4 = SelectWanConnectionService(desc);
   CHECK_TRUE(ipv4 != nullptr);
   if (ipv4 != nullptr) {
     CHECK_EQ(ipv4->control_url, std::string("/ctl/IPConn"));
   }
 
   // 没有 controlURL 的服务不可用；只有 IGDv1 设备时返回 nullptr。
-  upnp_description no_url;
-  upnp_service broken = firewall;
+  UpnpDescription no_url;
+  UpnpService broken = firewall;
   broken.control_url.clear();
   no_url.services.push_back(broken);
   CHECK_TRUE(SelectWanIpv6FirewallService(no_url) == nullptr);
 
-  upnp_description only_v1;
+  UpnpDescription only_v1;
   only_v1.services.push_back(wan);
   CHECK_TRUE(SelectWanIpv6FirewallService(only_v1) == nullptr);
 }
@@ -261,7 +261,7 @@ UVPP_TEST(nat_v527, ipv6_firewall_service_selection) {
 // --- 3. 针孔参数的线格式与应答解析 -------------------------------------------
 
 UVPP_TEST(nat_v527, pinhole_codecs_and_parsers) {
-  upnp_pinhole_request request;
+  UpnpPinholeRequest request;
   request.remote_host = "2001:db8::1";
   request.remote_port = 443;
   request.internal_client = "2001:db8::10";
@@ -280,7 +280,7 @@ UVPP_TEST(nat_v527, pinhole_codecs_and_parsers) {
   CHECK_TRUE(args.rfind("<NewRemoteHost>", 0) == 0);
   CHECK_TRUE(args.find("</NewLeaseTime>") == args.size() - std::string("</NewLeaseTime>").size());
 
-  upnp_pinhole_request wildcard;
+  UpnpPinholeRequest wildcard;
   wildcard.internal_client = "2001:db8::10";
   const std::string wildcard_args = UpnpBuildAddPinholeArgs(wildcard);
   CHECK_TRUE(wildcard_args.find("<NewRemoteHost></NewRemoteHost>") != std::string::npos);
@@ -372,13 +372,13 @@ UVPP_TEST(nat_v527, pinhole_client_end_to_end) {
   CHECK_TRUE(ok);
 
   uvpp_test::Cell<int> status{-1};
-  uvpp_test::Guarded<upnp_firewall_status> firewall;
+  uvpp_test::Guarded<UpnpFirewallStatus> firewall;
   uvpp_test::Guarded<std::uint16_t> unique_id;
   uvpp_test::Guarded<std::uint32_t> packets;
   uvpp_test::Guarded<bool> working;
   thread.RunInLoopSync([&]() {
     UVPP_GO(thread.loop(), [](std::shared_ptr<UpnpIgd> igd,
-                              uvpp_test::Guarded<upnp_firewall_status>* fw,
+                              uvpp_test::Guarded<UpnpFirewallStatus>* fw,
                               uvpp_test::Guarded<std::uint16_t>* uid,
                               uvpp_test::Guarded<std::uint32_t>* pkts,
                               uvpp_test::Guarded<bool>* wk,
@@ -388,17 +388,17 @@ UVPP_TEST(nat_v527, pinhole_client_end_to_end) {
         *st = fw_status.error();
         co_return;
       }
-      fw->with([&](upnp_firewall_status& slot) { slot = *fw_status; });
+      fw->with([&](UpnpFirewallStatus& slot) { slot = *fw_status; });
 
       // 空 internal_client 属于调用方 bug，必须在发包前拦下。
-      upnp_pinhole_request invalid;
+      UpnpPinholeRequest invalid;
       auto rejected = co_await igd->AddPinhole(invalid);
       if (rejected || rejected.error() != UV_EINVAL) {
         *st = rejected ? -1 : rejected.error();
         co_return;
       }
 
-      upnp_pinhole_request request;
+      UpnpPinholeRequest request;
       request.remote_host = "2001:db8::1";
       request.remote_port = 443;
       request.internal_client = "2001:db8::10";
@@ -443,7 +443,7 @@ UVPP_TEST(nat_v527, pinhole_client_end_to_end) {
   CHECK_TRUE(uvpp_test::WaitFor([&] { return status.get() != -1; }, 5s));
   CHECK_EQ(status.get(), 0);
 
-  const upnp_firewall_status fw = firewall.with([](const upnp_firewall_status& s) { return s; });
+  const UpnpFirewallStatus fw = firewall.with([](const UpnpFirewallStatus& s) { return s; });
   CHECK_TRUE(fw.firewall_enabled);
   CHECK_TRUE(fw.inbound_pinhole_allowed);
   CHECK_EQ(static_cast<int>(unique_id.with([](const std::uint16_t& v) { return v; })), 4097);
@@ -517,7 +517,7 @@ UVPP_TEST(nat_v527, pinhole_fault_codes_and_gateway_options) {
     thread.RunInLoopSync([&]() {
       UVPP_GO(thread.loop(), [](std::shared_ptr<UpnpIgd> igd, uvpp_test::Cell<int>* st)
                                   -> Task<void> {
-        upnp_pinhole_request request;
+        UpnpPinholeRequest request;
         request.internal_client = "2001:db8::10";
         request.internal_port = 51820;
         auto added = co_await igd->AddPinhole(request);
@@ -533,14 +533,14 @@ UVPP_TEST(nat_v527, pinhole_fault_codes_and_gateway_options) {
   thread.Join();
 
   // 发现选项：IPv6 探测默认开启，目标是 [ff02::c]:1900；关掉后不参与早退判断。
-  gateway_discovery_options defaults;
+  GatewayDiscoveryOptions defaults;
   CHECK_TRUE(defaults.enable_upnp_ipv6);
   CHECK_EQ(defaults.ssdp_target_ipv6.ToString(), std::string("[ff02::c]:1900"));
   CHECK_EQ(defaults.ssdp_target_ipv6.family(), AF_INET6);
   CHECK_FALSE(defaults.ssdp_bind_ipv6.valid());
   CHECK_EQ(defaults.ssdp_ipv6_interface[0], '\0');
 
-  gateway_device device;
+  GatewayDevice device;
   CHECK_FALSE(device.supports_ipv6_pinhole);
   CHECK_TRUE(device.ipv6_firewall_service_type.empty());
   CHECK_TRUE(device.ipv6_firewall_control_url.empty());

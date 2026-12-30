@@ -1,5 +1,7 @@
 // uvpp integrations module umbrella header (optional layer, UVPP_INTEGRATIONS).
 //
+// SPDX-License-Identifier: MIT
+//
 // This module is NOT included by <uvpp/uvpp.h>: UVPP_INTEGRATIONS is OFF by
 // default so a consumer that only wants the core library never links the
 // external-service adapters. Include the individual headers you use:

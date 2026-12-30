@@ -1,5 +1,7 @@
 // uvpp - pcdn::resource::PgIndexStore：资源索引的权威存储（PostgreSQL）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 表（`docs/sql/0002_pcdn_services.sql` 的 S3 部分 + 0001 的 `block_replica`）：
 //
 //   file_stat(file_id_sha256 pk, total_size, block_count, created_at, updated_at)

@@ -29,7 +29,7 @@ class UVPP_API Timer : public Handle {
   /// sleep; deadlines are compensated when the loop wakes). |self_closing|
   /// matches SetSelfClosing().
   struct Options {
-    clock_type clock = clock_type::uptime;
+    ClockType clock = ClockType::uptime;
     bool self_closing = false;
   };
 
@@ -44,9 +44,9 @@ class UVPP_API Timer : public Handle {
   int Start(std::chrono::milliseconds delay, std::chrono::milliseconds repeat, Callback callback);
 
   /// Explicit-clock overloads; the selected clock becomes clock().
-  int Start(std::chrono::milliseconds delay, Callback callback, clock_type clock);
+  int Start(std::chrono::milliseconds delay, Callback callback, ClockType clock);
   int Start(std::chrono::milliseconds delay, std::chrono::milliseconds repeat, Callback callback,
-            clock_type clock);
+            ClockType clock);
 
   void Stop();
   /// Restarts with the timeout/repeat the timer was started with.
@@ -58,7 +58,7 @@ class UVPP_API Timer : public Handle {
   std::chrono::milliseconds due_in() const;
   bool IsRepeating() const;
   /// Clock source used by the current/last Start().
-  clock_type clock() const noexcept;
+  ClockType clock() const noexcept;
 
   /// Makes the timer close itself right after its callback returned.
   void SetSelfClosing(bool self_closing) noexcept;

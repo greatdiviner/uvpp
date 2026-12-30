@@ -1,5 +1,7 @@
 // uvpp - signaling 帧 ↔ uvpp.v1.Envelope 的外层映射（PLAN-PROTOBUF §5 P5）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 目的只有一个：让 signaling 的对外帧和 PCDN 后端各服务走**同一套外层信封**
 // （`uvpp.v1.Envelope`，module = `MODULE_SIGNALING`），网关/限流/审计/转发因此不必
 // 认识第二套帧格式；而 signaling 自己的 TLV 体**一个字节都不动**——`Fields()` 之后

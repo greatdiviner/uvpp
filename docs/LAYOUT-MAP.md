@@ -1,4 +1,4 @@
-# uvpp 目录映射表（v5.0.0）
+# uvpp 目录映射表（v6.0.0）
 
 > 本表由目录重构生成：旧 `include/uvpp/<name>.h` 直接迁移到模块目录，**不保留旧路径兼容**。
 > 下游升级时按表把 `#include <旧路径>` 替换为 `#include <新路径>`；`uvpp/uvpp.h` 与 `uvpp/version.h` 路径不变。
@@ -36,7 +36,7 @@
 | `<uvpp/discovery.h>` | `<uvpp/signaling/discovery.h>` |
 | `<uvpp/dns.h>` | `<uvpp/platform/dns.h>` |
 | `<uvpp/dtls.h>` | `<uvpp/transport/dtls.h>` |
-| `<uvpp/endpoint.h>` | `<uvpp/transport/endpoint.h>` |
+| `<uvpp/endpoint.h>` | `<uvpp/core/endpoint.h>` |
 | `<uvpp/error.h>` | `<uvpp/core/error.h>` |
 | `<uvpp/export.h>` | `<uvpp/core/export.h>` |
 | `<uvpp/fec.h>` | `<uvpp/resilience/fec.h>` |
@@ -128,11 +128,7 @@
 | `<uvpp/transfer.h>` | `<uvpp/pcdn/transfer.h>` |
 | `<uvpp/transfer/piece_source.h>` | `<uvpp/pcdn/transfer/piece_source.h>` |
 | `<uvpp/transfer/range.h>` | `<uvpp/pcdn/transfer/range.h>` |
-| `<uvpp/transport.h>` | `<uvpp/transport/transport.h>` |
-| `<uvpp/transport_address.h>` | `<uvpp/transport/transport_address.h>` |
-| `<uvpp/transport_context.h>` | `<uvpp/transport/transport_context.h>` |
-| `<uvpp/transport_manager.h>` | `<uvpp/transport/transport_manager.h>` |
-| `<uvpp/transport_node.h>` | `<uvpp/transport/transport_node.h>` |
+| `<uvpp/transport.h>` | `<uvpp/transport.h>` |
 | `<uvpp/transport_router.h>` | `<uvpp/transport/transport_router.h>` |
 | `<uvpp/transports.h>` | `<uvpp/transport/transports.h>` |
 | `<uvpp/turn.h>` | `<uvpp/p2p/turn.h>` |
@@ -155,7 +151,6 @@
 | `<uvpp/transport/datagram.h>` | `transport` |
 | `<uvpp/transport/dialer.h>` | `transport` |
 | `<uvpp/transport/dtls.h>` | `transport` |
-| `<uvpp/transport/endpoint.h>` | `transport` |
 | `<uvpp/transport/kcp.h>` | `transport` |
 | `<uvpp/transport/kcp_auth.h>` | `transport` |
 | `<uvpp/transport/kcp_migration.h>` | `transport` |
@@ -169,20 +164,16 @@
 | `<uvpp/transport/path_mtu.h>` | `transport` |
 | `<uvpp/transport/path_set.h>` | `transport` |
 | `<uvpp/transport/pipe.h>` | `transport` |
+| `<uvpp/transport/pipe_stream.h>` | `transport` |
 | `<uvpp/transport/qos_policy.h>` | `transport` |
-| `<uvpp/transport/quic.h>` | `transport` |
 | `<uvpp/transport/security_profile.h>` | `transport` |
 | `<uvpp/transport/service.h>` | `transport` |
 | `<uvpp/transport/stream_adapter.h>` | `transport` |
 | `<uvpp/transport/stream_client.h>` | `transport` |
 | `<uvpp/transport/stream_server.h>` | `transport` |
 | `<uvpp/transport/tcp.h>` | `transport` |
+| `<uvpp/transport/tcp_stream.h>` | `transport` |
 | `<uvpp/transport/tls.h>` | `transport` |
-| `<uvpp/transport/transport.h>` | `transport` |
-| `<uvpp/transport/transport_address.h>` | `transport` |
-| `<uvpp/transport/transport_context.h>` | `transport` |
-| `<uvpp/transport/transport_manager.h>` | `transport` |
-| `<uvpp/transport/transport_node.h>` | `transport` |
 | `<uvpp/transport/transport_router.h>` | `transport` |
 | `<uvpp/transport/transports.h>` | `transport` |
 | `<uvpp/transport/udp.h>` | `transport` |
@@ -191,9 +182,9 @@
 
 | 模块 | 源文件 |
 | --- | --- |
-| `core` | `src/core/async.cc`, `src/core/buffer.cc`, `src/core/cancel.cc`, `src/core/clock.cc`, `src/core/codec.cc`, `src/core/config.cc`, `src/core/coro_io.cc`, `src/core/detail/sha1_internal.h`, `src/core/error.cc`, `src/core/handle.cc`, `src/core/hash.cc`, `src/core/loop.cc`, `src/core/loop_pool.cc`, `src/core/loop_thread.cc`, `src/core/mock_stream.cc`, `src/core/phases.cc`, `src/core/poll.cc`, `src/core/signal.cc`, `src/core/stall.cc`, `src/core/stream.cc`, `src/core/task.cc`, `src/core/timer.cc`, `src/core/tlv.cc`, `src/core/util.cc`, `src/core/version.cc`, `src/core/work.cc` |
+| `core` | `src/core/async.cc`, `src/core/buffer.cc`, `src/core/cancel.cc`, `src/core/clock.cc`, `src/core/codec.cc`, `src/core/config.cc`, `src/core/coro_io.cc`, `src/core/detail/sha1_internal.h`, `src/core/endpoint.cc`, `src/core/error.cc`, `src/core/handle.cc`, `src/core/hash.cc`, `src/core/loop.cc`, `src/core/loop_pool.cc`, `src/core/loop_thread.cc`, `src/core/mock_stream.cc`, `src/core/phases.cc`, `src/core/poll.cc`, `src/core/signal.cc`, `src/core/stall.cc`, `src/core/stream.cc`, `src/core/task.cc`, `src/core/timer.cc`, `src/core/tlv.cc`, `src/core/util.cc`, `src/core/version.cc`, `src/core/work.cc` |
 | `platform` | `src/platform/dns.cc`, `src/platform/fs.cc`, `src/platform/interface.cc`, `src/platform/os.cc`, `src/platform/process.cc`, `src/platform/random.cc`, `src/platform/resolve.cc`, `src/platform/resolve_apple.cc`, `src/platform/resolve_threadpool.cc`, `src/platform/resolve_windows.cc`, `src/platform/socket_options.cc`, `src/platform/url.cc` |
-| `transport` | `src/transport/access_policy.cc`, `src/transport/address.cc`, `src/transport/capabilities.cc`, `src/transport/connection_state.cc`, `src/transport/context.cc`, `src/transport/datagram.cc`, `src/transport/dialer.cc`, `src/transport/dtls.cc`, `src/transport/endpoint.cc`, `src/transport/kcp.cc`, `src/transport/kcp_migration.cc`, `src/transport/kcp_stream.cc`, `src/transport/kcp_v2.cc`, `src/transport/kind.cc`, `src/transport/manager.cc`, `src/transport/metrics.cc`, `src/transport/migration.cc`, `src/transport/node.cc`, `src/transport/path_mtu.cc`, `src/transport/path_set.cc`, `src/transport/pipe.cc`, `src/transport/qos_policy.cc`, `src/transport/quic.cc`, `src/transport/security_profile.cc`, `src/transport/service.cc`, `src/transport/stream_adapter.cc`, `src/transport/stream_adapters.cc`, `src/transport/stream_client.cc`, `src/transport/stream_server.cc`, `src/transport/tcp.cc`, `src/transport/tls.cc`, `src/transport/transport_router.cc`, `src/transport/udp.cc` |
+| `transport` | `src/transport/access_policy.cc`, `src/transport/address.cc`, `src/transport/capabilities.cc`, `src/transport/connection_state.cc`, `src/transport/context.cc`, `src/transport/datagram.cc`, `src/transport/dialer.cc`, `src/transport/dtls.cc`, `src/transport/kcp.cc`, `src/transport/kcp_migration.cc`, `src/transport/kcp_stream.cc`, `src/transport/kcp_v2.cc`, `src/transport/kind.cc`, `src/transport/manager.cc`, `src/transport/metrics.cc`, `src/transport/migration.cc`, `src/transport/node.cc`, `src/transport/path_mtu.cc`, `src/transport/path_set.cc`, `src/transport/pipe.cc`, `src/transport/qos_policy.cc`, `src/transport/quic.cc`, `src/transport/security_profile.cc`, `src/transport/service.cc`, `src/transport/stream_adapter.cc`, `src/transport/connect_awaiters.cc`, `src/transport/stream_adapters.cc`, `src/transport/stream_client.cc`, `src/transport/stream_server.cc`, `src/transport/tcp.cc`, `src/transport/tls.cc`, `src/transport/transport_router.cc`, `src/transport/udp.cc` |
 | `web` | `src/web/compress.cc`, `src/web/detail/filter_internal.h`, `src/web/filter.cc`, `src/web/filter_crypto.cc`, `src/web/filter_deflate.cc`, `src/web/http.cc`, `src/web/http_client.cc`, `src/web/http_content.cc`, `src/web/http_pool.cc`, `src/web/http_server.cc`, `src/web/http_service.cc`, `src/web/websocket.cc`, `src/web/ws_client.cc` |
 | `p2p` | `src/p2p/ice.cc`, `src/p2p/ip_capability.cc`, `src/p2p/nat_discovery.cc`, `src/p2p/nat_gateway.cc`, `src/p2p/nat_http.cc`, `src/p2p/nat_upnp.cc`, `src/p2p/nat.cc`, `src/p2p/port_mapper.cc`, `src/p2p/p2p.cc`, `src/p2p/p2p_crypto.cc`, `src/p2p/p2p_kcp.cc`, `src/p2p/p2p_negotiate.cc`, `src/p2p/p2p_path.cc`, `src/p2p/p2p_scenario_metrics.cc`, `src/p2p/p2p_signaling_wire.cc`, `src/p2p/p2p_socket_group.cc`, `src/p2p/p2p_transport.cc`, `src/p2p/p2p_udp.cc`, `src/p2p/p2p_wire.cc`, `src/p2p/stun.cc`, `src/p2p/turn.cc` |
 | `signaling` | `src/signaling/detail/signaling_internal.h`, `src/signaling/discovery.cc`, `src/signaling/signal_channel.cc`, `src/signaling/signaling.cc`, `src/signaling/signaling_catalog.cc`, `src/signaling/signaling_negotiate.cc`, `src/signaling/signaling_ops.cc`, `src/signaling/signaling_policy.cc`, `src/signaling/signaling_query.cc`, `src/signaling/signaling_router.cc`, `src/signaling/signaling_transport.cc` |
@@ -230,7 +221,16 @@
 | `<uvpp/rpc.h>` | `include/uvpp/rpc/*.h` |
 
 注意区分：根目录 `<uvpp/transport.h>` 是 `transport` 模块伞头，而
-`<uvpp/transport/transport.h>` 是具体类型头；`<uvpp/p2p.h>` 与 `<uvpp/p2p/p2p.h>` 同理。
+`<uvpp/transport.h>` 是模块伞头；`<uvpp/p2p.h>` 与 `<uvpp/p2p/p2p.h>` 同理。
+
+> v6.0.0 起删除了 `uvpp/transport/transport.h` 与 `transport_{address,context,manager,node}.h` 五个转发头，请直接包含 `<uvpp/transport/address.h>`、`<uvpp/transport/context.h>`、`<uvpp/transport/manager.h>`、`<uvpp/transport/node.h>`、`<uvpp/transport/kind.h>` 等具体头。
+>
+> v6.0.0 公共头结构整理：
+> - `Endpoint` 从 `transport` 迁入 core：`<uvpp/core/endpoint.h>` / `src/core/endpoint.cc`，反转 core → transport 依赖。
+> - `TcpStream` / `TcpListener` 与 `ConnectTo` / `Accept` 协程 awaiter 移入 `<uvpp/transport/tcp_stream.h>`；`PipeStream` / `PipeListener` 与 `ConnectPipe` 移入 `<uvpp/transport/pipe_stream.h>`；实现分别位于 `src/transport/stream_adapters.cc` 与 `src/transport/connect_awaiters.cc`，`core/stream.h`、`core/coro_io.h` 不再反向依赖 transport。
+> - `signaling::discovery.h` 的 `Discovery*` / `NodeProvider` 归位到 `uvpp::signaling`；`uvpp::transport::*` 旧名保留为 `using` 兼容别名。
+> - 巨无霸头 `signaling/signaling.h`、`core/go.h`、`core/cache.h` 按领域拆分，原文件保留为聚合伞头。
+> - 公共类型统一 PascalCase、选项结构统一 `*Options`、模块前缀去重；旧名以 `[[deprecated("use New")]]` 别名保留。
 `<uvpp/uvpp.h>` 现在只包含这十个模块伞头与 `<uvpp/version.h>`。
 `scripts/ci/check_layers.py` 允许根目录存在上述伞头，并继续检查跨模块依赖方向。
 

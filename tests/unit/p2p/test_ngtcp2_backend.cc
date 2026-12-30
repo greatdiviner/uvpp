@@ -47,8 +47,8 @@ class PemPair {
 };
 
 struct Pair {
-  std::shared_ptr<P2pNgtcp2Backend> client;
-  std::shared_ptr<P2pNgtcp2Backend> server;
+  std::shared_ptr<Ngtcp2Backend> client;
+  std::shared_ptr<Ngtcp2Backend> server;
   Endpoint client_ep;
   Endpoint server_ep;
   std::size_t largest_outer = 0;   ///< max inner datagram seen on the wire
@@ -63,25 +63,25 @@ bool OpenPair(Pair* pair, const PemPair& pem, std::uint16_t client_port,
   pair->client_ep = Endpoint::LoopbackIpv4(client_port);
   pair->server_ep = Endpoint::LoopbackIpv4(server_port);
 
-  P2pNgtcp2Options copt;
+  Ngtcp2Options copt;
   copt.alpn = "uvpp";
   copt.local = pair->client_ep;
-  auto client = P2pNgtcp2Backend::Create(nullptr, copt);
+  auto client = Ngtcp2Backend::Create(nullptr, copt);
   if (!client) return false;
 
-  P2pNgtcp2Options sopt;
+  Ngtcp2Options sopt;
   sopt.alpn = "uvpp";
   sopt.cert_file = pem.cert();
   sopt.key_file = pem.key();
   sopt.local = pair->server_ep;
-  auto server = P2pNgtcp2Backend::Create(nullptr, sopt);
+  auto server = Ngtcp2Backend::Create(nullptr, sopt);
   if (!server) return false;
 
   pair->client = *client;
   pair->server = *server;
 
   Pair* p = pair;
-  P2pQuicBackendContext cc;
+  QuicBackendContext cc;
   cc.peer = p->server_ep;
   cc.alpn = "uvpp";
   cc.max_datagram_bytes = cap == 0 ? kP2pQuicMaxDatagramBytes : cap;
@@ -94,7 +94,7 @@ bool OpenPair(Pair* pair, const PemPair& pem, std::uint16_t client_port,
   };
   if (!pair->client->Attach(std::move(cc))) return false;
 
-  P2pQuicBackendContext sc;
+  QuicBackendContext sc;
   sc.peer = p->client_ep;
   sc.alpn = "uvpp";
   sc.max_datagram_bytes = cap == 0 ? kP2pQuicMaxDatagramBytes : cap;
@@ -183,7 +183,7 @@ UVPP_TEST(ngtcp2_backend, handshake_and_bidirectional_stream_over_no_socket) {
   CHECK_EQ(pair.client->QueueStreamData(0, "ping", false), 0);
   Settle(&pair, 4);
   CHECK(pair.server->stream() != nullptr);
-  auto server_stream = std::dynamic_pointer_cast<P2pNgtcp2Stream>(pair.server->stream());
+  auto server_stream = std::dynamic_pointer_cast<Ngtcp2Stream>(pair.server->stream());
   CHECK(server_stream != nullptr);
   if (server_stream) CHECK_EQ(server_stream->ReadableSize(), static_cast<std::size_t>(4));
 
@@ -238,7 +238,7 @@ UVPP_TEST(ngtcp2_backend, bulk_transfer_past_the_initial_flow_control_window) {
     if (queued < kTotal && pair.client->QueueStreamData(0, chunk, false) == 0) queued += kChunk;
     pair.client->Pump();
     pair.server->Pump();
-    auto server_stream = std::dynamic_pointer_cast<P2pNgtcp2Stream>(pair.server->stream());
+    auto server_stream = std::dynamic_pointer_cast<Ngtcp2Stream>(pair.server->stream());
     if (server_stream != nullptr && server_stream->ReadableSize() != 0) {
       ReadOutcome out;
       auto read = ReadAll(pair.server->stream());

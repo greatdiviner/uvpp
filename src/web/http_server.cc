@@ -8,6 +8,7 @@
 #include <uv.h>
 
 #include <uvpp/observability/log.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include <algorithm>
 #include <atomic>

@@ -1,5 +1,7 @@
 // uvpp - registry::LeaseManager：把"注册 + 定时心跳 + 排空 + 注销"收成一个对象。
 //
+// SPDX-License-Identifier: MIT
+//
 // 为什么要有它：租约的正确用法有三个容易写错的点，让每个服务各写一遍必然出事：
 //
 //   1. **心跳间隔与 TTL 的关系**。间隔必须显著小于 TTL（`RegistryOptions::Validate()`

@@ -522,7 +522,7 @@ UVPP_TEST(log_template, file_sink_rotation_and_contents) {
 
 UVPP_TEST(log_template, logger_configure_custom_destination_and_factory) {
   auto dest = std::make_shared<CaptureByteSink>();
-  LoggerConfig cfg;
+  LoggerOptions cfg;
   cfg.min_level = Level::kDebug;
   cfg.pattern = "{level:<5} [{trace_id}/{span_id}] [{kv:order_id}] {message}";
   cfg.timezone = TimeZone::kUtc;
@@ -540,7 +540,7 @@ UVPP_TEST(log_template, logger_configure_custom_destination_and_factory) {
   const std::string out = dest->Get();
   CHECK_EQ(out, std::string("INFO  [-/] [o-42] hello\n"));
 
-  LoggerConfig bad;
+  LoggerOptions bad;
   bad.pattern = "{unclosed";
   Logger logger2;
   CHECK_EQ(logger2.Configure(bad).error(), UV_EINVAL);

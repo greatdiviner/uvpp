@@ -1,5 +1,7 @@
 // uvpp - a small RAII / smart-pointer C++ wrapper around libuv.
 //
+// SPDX-License-Identifier: MIT
+//
 // Type-length-value: the message body format of `signaling::` (docs/PLAN-SIGNALING.md §3),
 // usable on its own for any binary protocol whose fields are numbered.
 //
@@ -39,6 +41,9 @@
 //     uninitialised buffer actually means.
 //
 // SPDX-License-Identifier: MIT
+//
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 #include <uvpp/core/export.h>
@@ -88,7 +93,8 @@ struct UVPP_API Field {
   /// field survives a decode/re-encode round trip.
   std::string_view raw;
 
-  bool is_protocol_tag() const noexcept { return tag <= kProtocolTagMax; }
+  bool IsProtocolTag() const noexcept { return tag <= kProtocolTagMax; }
+  [[deprecated("use IsProtocolTag")]] bool is_protocol_tag() const noexcept { return IsProtocolTag(); }
 };
 
 /// Iterates a body one field at a time, with a view of each field and no allocation.

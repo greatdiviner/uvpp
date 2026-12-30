@@ -53,8 +53,8 @@ std::uint64_t ReadU64(std::span<const std::uint8_t> b, std::size_t off) {
 }
 
 bool ValidV1Type(std::uint8_t type) noexcept {
-  return type >= static_cast<std::uint8_t>(P2pMessageType::kOffer) &&
-         type <= static_cast<std::uint8_t>(P2pMessageType::kAbort);
+  return type >= static_cast<std::uint8_t>(MessageType::kOffer) &&
+         type <= static_cast<std::uint8_t>(MessageType::kAbort);
 }
 
 bool ValidUvnpFlagsForType(std::uint8_t type, std::uint16_t flags) noexcept {
@@ -426,30 +426,30 @@ Result<Endpoint> ReadEndpointMessage(std::span<const std::uint8_t> bytes, bool c
   return ep;
 }
 
-std::uint32_t SecurityBit(P2pSecurityMode s) noexcept {
+std::uint32_t SecurityBit(SecurityMode s) noexcept {
   const auto raw = static_cast<std::uint8_t>(s);
   return raw >= 1 && raw <= 4 ? (1u << (raw - 1)) : 0u;
 }
 
-std::uint32_t CapabilityDataModeMask(const P2pCapability& cap) noexcept {
+std::uint32_t CapabilityDataModeMask(const Capability& cap) noexcept {
   switch (cap.transport) {
-    case P2pTransport::kQuic:
-      if (cap.security == P2pSecurityMode::kTransportNative) return kP2pModeBitQuicCipher;
+    case Transport::kQuic:
+      if (cap.security == SecurityMode::kTransportNative) return kP2pModeBitQuicCipher;
       return 0;
-    case P2pTransport::kKcp:
-      if (cap.security == P2pSecurityMode::kAead) {
+    case Transport::kKcp:
+      if (cap.security == SecurityMode::kAead) {
         return cap.supports_fec ? kP2pModeBitKcpCipherFec : kP2pModeBitKcpCipher;
       }
       return 0;
-    case P2pTransport::kTcp:
-      if (cap.security == P2pSecurityMode::kTransportNative) return kP2pModeBitTcpDirect;
+    case Transport::kTcp:
+      if (cap.security == SecurityMode::kTransportNative) return kP2pModeBitTcpDirect;
       return 0;
   }
   return 0;
 }
 
 Result<void> WriteCapabilityMessage(ProtoWriter* parent, std::uint32_t field,
-                                    const P2pCapability& cap) {
+                                    const Capability& cap) {
   if (static_cast<std::uint8_t>(cap.transport) < 1 ||
       static_cast<std::uint8_t>(cap.transport) > 3) {
     return Error(UV_EINVAL);
@@ -482,16 +482,16 @@ Result<void> WriteCapabilityMessage(ProtoWriter* parent, std::uint32_t field,
                                       bytes.size()));
 }
 
-P2pTransport TransportFromDataModeMask(std::uint32_t mask) noexcept {
-  if (mask & kP2pModeBitTcpDirect) return P2pTransport::kTcp;
-  if (mask & (kP2pModeBitKcpCipherFec | kP2pModeBitKcpCipher)) return P2pTransport::kKcp;
-  if (mask & kP2pModeBitQuicCipher) return P2pTransport::kQuic;
-  return P2pTransport::kKcp;
+Transport TransportFromDataModeMask(std::uint32_t mask) noexcept {
+  if (mask & kP2pModeBitTcpDirect) return Transport::kTcp;
+  if (mask & (kP2pModeBitKcpCipherFec | kP2pModeBitKcpCipher)) return Transport::kKcp;
+  if (mask & kP2pModeBitQuicCipher) return Transport::kQuic;
+  return Transport::kKcp;
 }
 
-Result<P2pCapability> ReadCapabilityMessage(std::span<const std::uint8_t> bytes, bool critical) {
+Result<Capability> ReadCapabilityMessage(std::span<const std::uint8_t> bytes, bool critical) {
   ProtoReader reader(bytes);
-  P2pCapability cap;
+  Capability cap;
   std::uint32_t data_mode_mask = 0;
   std::uint32_t security_mask = 0;
   std::uint32_t transport_ext = 0;
@@ -546,13 +546,13 @@ Result<P2pCapability> ReadCapabilityMessage(std::span<const std::uint8_t> bytes,
     }
   }
   if (transport_ext != 0) {
-    cap.transport = static_cast<P2pTransport>(transport_ext);
+    cap.transport = static_cast<Transport>(transport_ext);
   } else {
     if (data_mode_mask == 0) return Error(UV_EINVAL);
     cap.transport = TransportFromDataModeMask(data_mode_mask);
   }
   if (security_ext != 0) {
-    cap.security = static_cast<P2pSecurityMode>(security_ext);
+    cap.security = static_cast<SecurityMode>(security_ext);
   } else {
     int bit = -1;
     for (int i = 0; i < 4; ++i) {
@@ -562,7 +562,7 @@ Result<P2pCapability> ReadCapabilityMessage(std::span<const std::uint8_t> bytes,
       }
     }
     if (bit < 0) return Error(UV_EINVAL);
-    cap.security = static_cast<P2pSecurityMode>(bit + 1);
+    cap.security = static_cast<SecurityMode>(bit + 1);
   }
   if (data_mode_mask & ~static_cast<std::uint32_t>(0xFF)) return Error(UV_EINVAL);
   return cap;
@@ -572,8 +572,8 @@ Result<void> WriteCandidateMessage(ProtoWriter* parent, std::uint32_t field,
                                    const P2pCandidate& candidate) {
   if (candidate.id == 0 || !candidate.endpoint.valid()) return Error(UV_EINVAL);
   const std::uint8_t known_transports =
-      P2pTransportBit(P2pTransport::kKcp) | P2pTransportBit(P2pTransport::kQuic) |
-      P2pTransportBit(P2pTransport::kTcp);
+      P2pTransportBit(Transport::kKcp) | P2pTransportBit(Transport::kQuic) |
+      P2pTransportBit(Transport::kTcp);
   if (candidate.transport_mask == 0 ||
       (candidate.transport_mask & static_cast<std::uint8_t>(~known_transports)) != 0) {
     return Error(UV_EINVAL);
@@ -642,7 +642,7 @@ Result<P2pCandidate> ReadCandidateMessage(std::span<const std::uint8_t> bytes, b
           break;
         case 5:
           if (*v < 1 || *v > 4) return Error(UV_EINVAL);
-          c.reachability = static_cast<P2pReachability>(*v);
+          c.reachability = static_cast<Reachability>(*v);
           break;
         case 6:
           c.direct_public = *v != 0;
@@ -671,15 +671,15 @@ Result<P2pCandidate> ReadCandidateMessage(std::span<const std::uint8_t> bytes, b
   }
   if (c.id == 0 || !has_endpoint || c.transport_mask == 0) return Error(UV_EINVAL);
   const std::uint8_t known_transports =
-      P2pTransportBit(P2pTransport::kKcp) | P2pTransportBit(P2pTransport::kQuic) |
-      P2pTransportBit(P2pTransport::kTcp);
+      P2pTransportBit(Transport::kKcp) | P2pTransportBit(Transport::kQuic) |
+      P2pTransportBit(Transport::kTcp);
   if ((c.transport_mask & static_cast<std::uint8_t>(~known_transports)) != 0) {
     return Error(UV_EINVAL);
   }
   return c;
 }
 
-Result<void> ValidateTlvs(const std::vector<P2pTlv>& tlvs) {
+Result<void> ValidateTlvs(const std::vector<Tlv>& tlvs) {
   if (tlvs.size() > kP2pMaxExtraTlvs) return Error(UV_E2BIG);
   for (const auto& tlv : tlvs) {
     if (tlv.value.size() > kP2pMaxTlvValue) return Error(UV_E2BIG);
@@ -688,9 +688,9 @@ Result<void> ValidateTlvs(const std::vector<P2pTlv>& tlvs) {
   return Result<void>{};
 }
 
-std::string EncodeTlvBlob(const std::vector<P2pTlv>& tlvs) {
-  std::vector<P2pTlv> sorted = tlvs;
-  std::sort(sorted.begin(), sorted.end(), [](const P2pTlv& a, const P2pTlv& b) {
+std::string EncodeTlvBlob(const std::vector<Tlv>& tlvs) {
+  std::vector<Tlv> sorted = tlvs;
+  std::sort(sorted.begin(), sorted.end(), [](const Tlv& a, const Tlv& b) {
     return std::tie(a.id, a.flags, a.value) < std::tie(b.id, b.flags, b.value);
   });
   std::string out;
@@ -704,7 +704,7 @@ std::string EncodeTlvBlob(const std::vector<P2pTlv>& tlvs) {
   return out;
 }
 
-Result<void> DecodeTlvBlob(std::span<const std::uint8_t> bytes, std::vector<P2pTlv>* out) {
+Result<void> DecodeTlvBlob(std::span<const std::uint8_t> bytes, std::vector<Tlv>* out) {
   out->clear();
   if (bytes.empty()) return Result<void>{};
   if (bytes.size() < 2) return Error(UV_EINVAL);
@@ -715,7 +715,7 @@ Result<void> DecodeTlvBlob(std::span<const std::uint8_t> bytes, std::vector<P2pT
   out->reserve(count);
   for (std::uint16_t i = 0; i < count; ++i) {
     if (pos + 6 > bytes.size()) return Error(UV_EINVAL);
-    P2pTlv tlv;
+    Tlv tlv;
     tlv.id = ReadU16(bytes, pos);
     tlv.flags = ReadU16(bytes, pos + 2);
     const std::uint16_t len = ReadU16(bytes, pos + 4);
@@ -766,7 +766,7 @@ Result<std::vector<std::uint16_t>> ReadPackedU16(ProtoReader* reader, ProtoWireT
   return out;
 }
 
-Result<void> WriteOfferMessage(ProtoWriter* w, const P2pOffer& offer, bool critical) {
+Result<void> WriteOfferMessage(ProtoWriter* w, const Offer& offer, bool critical) {
   (void)critical;
   if (offer.session_id == 0 || offer.local_peer_id.size() > 256 ||
       offer.signaling_ticket.size() > 2048 || offer.key_share.size() > 256 ||
@@ -816,10 +816,10 @@ Result<void> WriteOfferMessage(ProtoWriter* w, const P2pOffer& offer, bool criti
   return x;
 }
 
-Result<P2pOffer> ReadOfferMessage(std::span<const std::uint8_t> bytes, std::uint64_t session,
+Result<Offer> ReadOfferMessage(std::span<const std::uint8_t> bytes, std::uint64_t session,
                                   bool critical) {
   ProtoReader reader(bytes);
-  P2pOffer offer;
+  Offer offer;
   offer.version = kUvnpVersion2;
   offer.session_id = session;
   for (;;) {
@@ -922,7 +922,7 @@ Result<P2pOffer> ReadOfferMessage(std::span<const std::uint8_t> bytes, std::uint
   return offer;
 }
 
-Result<void> WriteAnswerMessage(ProtoWriter* w, const P2pAnswer& answer) {
+Result<void> WriteAnswerMessage(ProtoWriter* w, const Answer& answer) {
   if (answer.session_id == 0 || answer.local_peer_id.size() > 256 ||
       answer.key_share.size() > 256 || answer.capabilities.size > kP2pMaxCapabilities ||
       answer.candidates.size() > kP2pMaxCandidates ||
@@ -968,10 +968,10 @@ Result<void> WriteAnswerMessage(ProtoWriter* w, const P2pAnswer& answer) {
   return x;
 }
 
-Result<P2pAnswer> ReadAnswerMessage(std::span<const std::uint8_t> bytes, std::uint64_t session,
+Result<Answer> ReadAnswerMessage(std::span<const std::uint8_t> bytes, std::uint64_t session,
                                     bool critical) {
   ProtoReader reader(bytes);
-  P2pAnswer answer;
+  Answer answer;
   answer.version = kUvnpVersion2;
   answer.session_id = session;
   for (;;) {
@@ -1069,7 +1069,7 @@ Result<P2pAnswer> ReadAnswerMessage(std::span<const std::uint8_t> bytes, std::ui
   return answer;
 }
 
-Result<void> WriteCandidateSignalMessage(ProtoWriter* w, const P2pCandidateSignal& signal) {
+Result<void> WriteCandidateSignalMessage(ProtoWriter* w, const CandidateSignal& signal) {
   if (signal.session_id == 0) return Error(UV_EINVAL);
   auto r = ValidateTlvs(signal.extra_tlvs);
   if (!r) return r;
@@ -1086,10 +1086,10 @@ Result<void> WriteCandidateSignalMessage(ProtoWriter* w, const P2pCandidateSigna
   return x;
 }
 
-Result<P2pCandidateSignal> ReadCandidateSignalMessage(std::span<const std::uint8_t> bytes,
+Result<CandidateSignal> ReadCandidateSignalMessage(std::span<const std::uint8_t> bytes,
                                                         std::uint64_t session, bool critical) {
   ProtoReader reader(bytes);
-  P2pCandidateSignal signal;
+  CandidateSignal signal;
   signal.version = kUvnpVersion2;
   signal.session_id = session;
   bool has_candidate = false;
@@ -1205,20 +1205,20 @@ Result<P2pSelect> ReadSelectMessage(std::span<const std::uint8_t> bytes, std::ui
         case 3: {
           if (*v > 4) return Error(UV_EINVAL);
           const auto raw = static_cast<std::uint8_t>(*v);
-          if (raw < static_cast<std::uint8_t>(P2pDataMode::kNone) ||
-              raw > static_cast<std::uint8_t>(P2pDataMode::kTcpDirect)) {
+          if (raw < static_cast<std::uint8_t>(DataMode::kNone) ||
+              raw > static_cast<std::uint8_t>(DataMode::kTcpDirect)) {
             return Error(UV_EINVAL);
           }
-          select.mode = static_cast<P2pDataMode>(raw);
+          select.mode = static_cast<DataMode>(raw);
           break;
         }
         case 4:
           if (*v < 1 || *v > 4) return Error(UV_EINVAL);
-          select.security = static_cast<P2pSecurityMode>(*v);
+          select.security = static_cast<SecurityMode>(*v);
           break;
         case 7:
           if (*v < 1 || *v > 3) return Error(UV_EINVAL);
-          select.transport = static_cast<P2pTransport>(*v);
+          select.transport = static_cast<Transport>(*v);
           break;
         case 8:
           if (*v > 0xFFFFu) return Error(UV_EINVAL);
@@ -1254,7 +1254,7 @@ Result<P2pSelect> ReadSelectMessage(std::span<const std::uint8_t> bytes, std::ui
   return select;
 }
 
-Result<void> WriteCommitMessage(ProtoWriter* w, const P2pCommit& commit) {
+Result<void> WriteCommitMessage(ProtoWriter* w, const Commit& commit) {
   if (commit.session_id == 0) return Error(UV_EINVAL);
   auto r = ValidateTlvs(commit.extra_tlvs);
   if (!r) return r;
@@ -1285,10 +1285,10 @@ Result<void> WriteCommitMessage(ProtoWriter* w, const P2pCommit& commit) {
   return x;
 }
 
-Result<P2pCommit> ReadCommitMessage(std::span<const std::uint8_t> bytes, std::uint64_t session,
+Result<Commit> ReadCommitMessage(std::span<const std::uint8_t> bytes, std::uint64_t session,
                                     bool critical) {
   ProtoReader reader(bytes);
-  P2pCommit commit;
+  Commit commit;
   commit.version = kUvnpVersion2;
   commit.session_id = session;
   for (;;) {
@@ -1319,7 +1319,7 @@ Result<P2pCommit> ReadCommitMessage(std::span<const std::uint8_t> bytes, std::ui
           break;
         case 3: {
           if (*v > 4) return Error(UV_EINVAL);
-          commit.mode = static_cast<P2pDataMode>(static_cast<std::uint8_t>(*v));
+          commit.mode = static_cast<DataMode>(static_cast<std::uint8_t>(*v));
           break;
         }
         case 4:
@@ -1327,11 +1327,11 @@ Result<P2pCommit> ReadCommitMessage(std::span<const std::uint8_t> bytes, std::ui
           break;
         case 6:
           if (*v < 1 || *v > 3) return Error(UV_EINVAL);
-          commit.transport = static_cast<P2pTransport>(*v);
+          commit.transport = static_cast<Transport>(*v);
           break;
         case 7:
           if (*v < 1 || *v > 4) return Error(UV_EINVAL);
-          commit.security = static_cast<P2pSecurityMode>(*v);
+          commit.security = static_cast<SecurityMode>(*v);
           break;
         case 8:
           commit.conv = *v;
@@ -1362,7 +1362,7 @@ Result<P2pCommit> ReadCommitMessage(std::span<const std::uint8_t> bytes, std::ui
   return commit;
 }
 
-Result<void> WriteAbortMessage(ProtoWriter* w, const P2pAbort& abort) {
+Result<void> WriteAbortMessage(ProtoWriter* w, const Abort& abort) {
   if (abort.session_id == 0 || abort.reason.size() > 2048) return Error(UV_EINVAL);
   auto r = ValidateTlvs(abort.extra_tlvs);
   if (!r) return r;
@@ -1383,10 +1383,10 @@ Result<void> WriteAbortMessage(ProtoWriter* w, const P2pAbort& abort) {
   return x;
 }
 
-Result<P2pAbort> ReadAbortMessage(std::span<const std::uint8_t> bytes, std::uint64_t session,
+Result<Abort> ReadAbortMessage(std::span<const std::uint8_t> bytes, std::uint64_t session,
                                   bool critical) {
   ProtoReader reader(bytes);
-  P2pAbort abort;
+  Abort abort;
   abort.version = kUvnpVersion2;
   abort.session_id = session;
   for (;;) {
@@ -1611,7 +1611,7 @@ Result<void> ProtoReader::SkipField(ProtoWireType type) {
   return Error(UV_ENOTSUP);
 }
 
-Result<std::string> EncodeUvnpNegotiationPacket(const P2pNegotiationMessage& message,
+Result<std::string> EncodeUvnpNegotiationPacket(const NegotiationMessage& message,
                                                 std::uint16_t flags) {
   if ((flags & static_cast<std::uint16_t>(~kUvnpFlagKnownMask)) != 0) {
     return Error(UV_ENOTSUP);
@@ -1622,19 +1622,19 @@ Result<std::string> EncodeUvnpNegotiationPacket(const P2pNegotiationMessage& mes
   std::visit(
       [&](const auto& value) {
         using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, P2pOffer>) {
+        if constexpr (std::is_same_v<T, Offer>) {
           session_id = value.session_id;
           wrote = WriteOfferMessage(&body, value, false);
-        } else if constexpr (std::is_same_v<T, P2pAnswer>) {
+        } else if constexpr (std::is_same_v<T, Answer>) {
           session_id = value.session_id;
           wrote = WriteAnswerMessage(&body, value);
-        } else if constexpr (std::is_same_v<T, P2pCandidateSignal>) {
+        } else if constexpr (std::is_same_v<T, CandidateSignal>) {
           session_id = value.session_id;
           wrote = WriteCandidateSignalMessage(&body, value);
         } else if constexpr (std::is_same_v<T, P2pSelect>) {
           session_id = value.session_id;
           wrote = WriteSelectMessage(&body, value);
-        } else if constexpr (std::is_same_v<T, P2pCommit>) {
+        } else if constexpr (std::is_same_v<T, Commit>) {
           session_id = value.session_id;
           wrote = WriteCommitMessage(&body, value);
         } else {
@@ -1656,7 +1656,7 @@ Result<std::string> EncodeUvnpNegotiationPacket(const P2pNegotiationMessage& mes
   }
 
   // Wrap as NegotiateEnvelope oneof: field 1=Offer, 2=Answer, 3=Candidate,
-  // 4=Select, 5=Commit, 6=Abort.  The body writer already wrote the inner bytes
+  // 4=P2pSelect, 5=Commit, 6=Abort.  The body writer already wrote the inner bytes
   // directly, so re-wrap by building the envelope with a length-delimited tag.
   std::string inner = body.TakeBytes();
   ProtoWriter envelope(kUvnpMaxNegotiateBytes - kUvnpHeaderBytes);
@@ -1664,11 +1664,11 @@ Result<std::string> EncodeUvnpNegotiationPacket(const P2pNegotiationMessage& mes
   std::visit(
       [&](const auto& value) {
         using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, P2pOffer>) envelope_field = 1;
-        else if constexpr (std::is_same_v<T, P2pAnswer>) envelope_field = 2;
-        else if constexpr (std::is_same_v<T, P2pCandidateSignal>) envelope_field = 3;
+        if constexpr (std::is_same_v<T, Offer>) envelope_field = 1;
+        else if constexpr (std::is_same_v<T, Answer>) envelope_field = 2;
+        else if constexpr (std::is_same_v<T, CandidateSignal>) envelope_field = 3;
         else if constexpr (std::is_same_v<T, P2pSelect>) envelope_field = 4;
-        else if constexpr (std::is_same_v<T, P2pCommit>) envelope_field = 5;
+        else if constexpr (std::is_same_v<T, Commit>) envelope_field = 5;
         else envelope_field = 6;
       },
       message);
@@ -1685,7 +1685,7 @@ Result<std::string> EncodeUvnpNegotiationPacket(const P2pNegotiationMessage& mes
                                    wrapped.size()));
 }
 
-Result<P2pMessageType> PeekUvnpNegotiationType(std::span<const std::uint8_t> packet) {
+Result<MessageType> PeekUvnpNegotiationType(std::span<const std::uint8_t> packet) {
   auto hdr = ParseUvnpHeader(packet);
   if (!hdr) return Error(hdr.error());
   if (hdr->version == kUvnpVersionLegacy) {
@@ -1703,10 +1703,10 @@ Result<P2pMessageType> PeekUvnpNegotiationType(std::span<const std::uint8_t> pac
   if (type != ProtoWireType::kLengthDelimited || field < 1 || field > 6) {
     return Error(UV_ENOTSUP);
   }
-  return static_cast<P2pMessageType>(field);
+  return static_cast<MessageType>(field);
 }
 
-Result<P2pNegotiationMessage> DecodeUvnpNegotiationPacket(
+Result<NegotiationMessage> DecodeUvnpNegotiationPacket(
     std::span<const std::uint8_t> packet) {
   auto hdr = ParseUvnpHeader(packet);
   if (!hdr) return Error(hdr.error());
@@ -1742,36 +1742,36 @@ Result<P2pNegotiationMessage> DecodeUvnpNegotiationPacket(
     }
   }
   if (selected_field == 0) return Error(UV_EINVAL);
-  switch (static_cast<P2pMessageType>(selected_field)) {
-    case P2pMessageType::kOffer: {
+  switch (static_cast<MessageType>(selected_field)) {
+    case MessageType::kOffer: {
       auto v = ReadOfferMessage(payload, hdr->session_id, critical);
       if (!v) return Error(v.error());
-      return P2pNegotiationMessage{std::move(*v)};
+      return NegotiationMessage{std::move(*v)};
     }
-    case P2pMessageType::kAnswer: {
+    case MessageType::kAnswer: {
       auto v = ReadAnswerMessage(payload, hdr->session_id, critical);
       if (!v) return Error(v.error());
-      return P2pNegotiationMessage{std::move(*v)};
+      return NegotiationMessage{std::move(*v)};
     }
-    case P2pMessageType::kCandidate: {
+    case MessageType::kCandidate: {
       auto v = ReadCandidateSignalMessage(payload, hdr->session_id, critical);
       if (!v) return Error(v.error());
-      return P2pNegotiationMessage{std::move(*v)};
+      return NegotiationMessage{std::move(*v)};
     }
-    case P2pMessageType::kSelect: {
+    case MessageType::kSelect: {
       auto v = ReadSelectMessage(payload, hdr->session_id, critical);
       if (!v) return Error(v.error());
-      return P2pNegotiationMessage{std::move(*v)};
+      return NegotiationMessage{std::move(*v)};
     }
-    case P2pMessageType::kCommit: {
+    case MessageType::kCommit: {
       auto v = ReadCommitMessage(payload, hdr->session_id, critical);
       if (!v) return Error(v.error());
-      return P2pNegotiationMessage{std::move(*v)};
+      return NegotiationMessage{std::move(*v)};
     }
-    case P2pMessageType::kAbort: {
+    case MessageType::kAbort: {
       auto v = ReadAbortMessage(payload, hdr->session_id, critical);
       if (!v) return Error(v.error());
-      return P2pNegotiationMessage{std::move(*v)};
+      return NegotiationMessage{std::move(*v)};
     }
   }
   return Error(UV_ENOTSUP);

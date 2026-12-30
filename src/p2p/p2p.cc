@@ -114,7 +114,7 @@ bool EndpointMatchesLocal(const Endpoint& local, const Endpoint& mapped) {
 
 struct Socket::Impl {
   Loop* loop = nullptr;
-  P2pOptions options;
+  Options options;
   std::shared_ptr<Udp> socket;
   Endpoint local;
   /// The one queue both waiters share. STUN and NAT-PMP probes are serialised by their
@@ -129,7 +129,7 @@ struct Socket::Impl {
   KcpOptions server_config;
   Endpoint gateway;
   bool gateway_resolved = false;
-  P2pStats stats;
+  Stats stats;
   std::optional<TokenBucket> unknown_bucket;
 
   bool AllowUnclassified() {
@@ -152,7 +152,7 @@ struct Socket::Impl {
                                        CancelToken token);
   Task<Result<Endpoint>> StunBindAt(const Endpoint& to, std::chrono::milliseconds timeout,
                                     int attempts, CancelToken token);
-  Task<Result<nat_probe_result>> NatProbe(const Endpoint& to, bool change_ip, bool change_port,
+  Task<Result<NatProbeResult>> NatProbe(const Endpoint& to, bool change_ip, bool change_port,
                                           std::chrono::milliseconds timeout, int attempts,
                                           CancelToken token);
   Task<Result<Inbox>> NatQuery(std::string_view request, std::uint8_t request_opcode,
@@ -177,7 +177,7 @@ struct Socket::Impl {
 #if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
   std::optional<P2pCandidate> mapping_candidate;
 #endif
-  std::function<void(const nat::mapping_lost_event&)> mapping_lost_callback;
+  std::function<void(const nat::MappingLostEvent&)> mapping_lost_callback;
 };
 
 void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
@@ -345,7 +345,7 @@ Task<Result<Endpoint>> Socket::Impl::StunBindAt(const Endpoint& to, std::chrono:
   co_return Error(UV_EPROTO);
 }
 
-Task<Result<nat_probe_result>> Socket::Impl::NatProbe(const Endpoint& to, bool change_ip,
+Task<Result<NatProbeResult>> Socket::Impl::NatProbe(const Endpoint& to, bool change_ip,
                                                          bool change_port,
                                                          std::chrono::milliseconds timeout,
                                                          int attempts, CancelToken token) {
@@ -360,7 +360,7 @@ Task<Result<nat_probe_result>> Socket::Impl::NatProbe(const Endpoint& to, bool c
   const std::uint64_t started = MonotonicNanos();
   UVPP_TRY(reply, co_await StunExchange(to, request, timeout, attempts, token));
   const std::uint64_t elapsed = MonotonicNanos() - started;
-  nat_probe_result outcome;
+  NatProbeResult outcome;
   outcome.from = (*reply).from;
   outcome.rtt_ms = static_cast<std::uint32_t>(
       std::min<std::uint64_t>(elapsed / 1'000'000ULL, 0xFFFFFFFFULL));
@@ -517,8 +517,8 @@ Task<Result<Endpoint>> Socket::Impl::ProbeLocalIpv6(const Endpoint& target, Canc
   if (local->family() != AF_INET6) {
     co_return Error(UV_EADDRNOTAVAIL);
   }
-  const ipv6_address_class cls = ClassifyIpv6Address(*local);
-  if (cls != ipv6_address_class::kGlobalUnicast && cls != ipv6_address_class::kUniqueLocal) {
+  const Ipv6AddressClass cls = ClassifyIpv6Address(*local);
+  if (cls != Ipv6AddressClass::kGlobalUnicast && cls != Ipv6AddressClass::kUniqueLocal) {
     // 链路本地（要 scope id，发到对端没用）/ 回环 / 文档前缀等，都不算"可开针孔的地址"。
     co_return Error(UV_EADDRNOTAVAIL);
   }
@@ -623,7 +623,7 @@ Socket::~Socket() {
   }
 }
 
-Result<std::shared_ptr<Socket>> Socket::Create(Loop* loop, P2pOptions options) {
+Result<std::shared_ptr<Socket>> Socket::Create(Loop* loop, Options options) {
   if (loop == nullptr) {
     return Error(UV_EINVAL);
   }
@@ -690,7 +690,7 @@ std::uint16_t Socket::port() const noexcept { return impl_->local.port(); }
 
 Loop* Socket::loop() const noexcept { return impl_->loop; }
 
-P2pStats Socket::stats() const { return impl_->stats; }
+Stats Socket::stats() const { return impl_->stats; }
 
 std::size_t Socket::session_count() const {
   std::size_t live = 0;
@@ -840,14 +840,14 @@ Task<Result<Endpoint>> Socket::LocalIpv6(CancelToken token) {
   }
   // 1) 显式绑定了某个具体 IPv6（不是 `::`）→ 就用它，连回环也照原样返回（调用方自己选的路）。
   if (impl_->options.bind.valid() && impl_->options.bind.family() == AF_INET6 &&
-      ClassifyIpv6Address(impl_->options.bind) != ipv6_address_class::kUnspecified) {
+      ClassifyIpv6Address(impl_->options.bind) != Ipv6AddressClass::kUnspecified) {
     co_return impl_->options.bind;
   }
   // 2) 否则借路由表挑。
   co_return co_await impl_->ProbeLocalIpv6(Endpoint{}, token);
 }
 
-Task<Result<nat::mapping_lease>> Socket::MapPinholeAuto(nat::port_mapper_options options,
+Task<Result<nat::MappingLease>> Socket::MapPinholeAuto(nat::PortMapperOptions options,
                                                         CancelToken token) {
   if (options.upnp_ipv6_internal_client.empty()) {
     Result<Endpoint> local = Error(UV_EADDRNOTAVAIL);
@@ -861,7 +861,7 @@ Task<Result<nat::mapping_lease>> Socket::MapPinholeAuto(nat::port_mapper_options
     }
     options.upnp_ipv6_internal_client = AddressOnly(*local);
   }
-  nat::port_mapping_request request;
+  nat::PortMappingRequest request;
   request.protocol = nat::Protocol::kUdp;
   request.internal_port = port();
   request.ipv6_pinhole = true;
@@ -869,8 +869,8 @@ Task<Result<nat::mapping_lease>> Socket::MapPinholeAuto(nat::port_mapper_options
   co_return co_await MapPortAuto(std::move(request), std::move(options), token);
 }
 
-Task<Result<nat::mapping_lease>> Socket::MapPortAuto(nat::port_mapping_request request,
-                                                     nat::port_mapper_options options,
+Task<Result<nat::MappingLease>> Socket::MapPortAuto(nat::PortMappingRequest request,
+                                                     nat::PortMapperOptions options,
                                                      CancelToken token) {
   if (request.internal_port == 0) {
     request.internal_port = port();
@@ -913,31 +913,31 @@ Task<Result<nat::mapping_lease>> Socket::MapPortAuto(nat::port_mapping_request r
     }
   }
   std::weak_ptr<Socket> weak = shared_from_this();
-  nat::port_mapper_backend backend;
-  backend.map = [weak](nat::mapping_protocol protocol, const nat::MappingRequest& wire,
+  nat::PortMapperBackend backend;
+  backend.map = [weak](nat::MappingProtocol protocol, const nat::MappingRequest& wire,
                        CancelToken token) -> Task<Result<nat::Mapping>> {
     auto self = weak.lock();
     if (!self) {
       co_return Error(UV_ECANCELED);
     }
-    if (protocol == nat::mapping_protocol::kPcp) {
+    if (protocol == nat::MappingProtocol::kPcp) {
       co_return co_await self->impl_->PcpMapPort(wire.protocol, wire.suggested_external_port,
                                                  wire.lifetime_seconds, wire.filters,
                                                  std::chrono::milliseconds(250), 9, token);
     }
-    if (protocol == nat::mapping_protocol::kNatPmp) {
+    if (protocol == nat::MappingProtocol::kNatPmp) {
       co_return co_await self->MapPort(wire.protocol, wire.suggested_external_port,
                                        wire.lifetime_seconds, token);
     }
     co_return Error(UV_ENOTSUP);
   };
-  backend.external_address = [weak](nat::mapping_protocol protocol,
+  backend.external_address = [weak](nat::MappingProtocol protocol,
                                     CancelToken token) -> Task<Result<Endpoint>> {
     auto self = weak.lock();
     if (!self) {
       co_return Error(UV_ECANCELED);
     }
-    if (protocol == nat::mapping_protocol::kNatPmp) {
+    if (protocol == nat::MappingProtocol::kNatPmp) {
       co_return co_await self->ExternalAddress(std::chrono::milliseconds(250), token);
     }
     co_return Error(UV_ENOTSUP);
@@ -946,7 +946,7 @@ Task<Result<nat::mapping_lease>> Socket::MapPortAuto(nat::port_mapping_request r
   auto user_lost = options.on_mapping_lost;
   std::weak_ptr<Socket> weak_sock = shared_from_this();
   options.on_mapping_updated = [weak_sock, user_updated,
-                                pinhole_local](const nat::mapping_lease& lease) {
+                                pinhole_local](const nat::MappingLease& lease) {
     if (auto self = weak_sock.lock()) {
 #if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
       auto candidate = lease.pinhole ? BuildPinholeCandidate(lease, pinhole_local, 1)
@@ -962,7 +962,7 @@ Task<Result<nat::mapping_lease>> Socket::MapPortAuto(nat::port_mapping_request r
       user_updated(lease);
     }
   };
-  options.on_mapping_lost = [weak_sock, user_lost](const nat::mapping_lost_event& event) {
+  options.on_mapping_lost = [weak_sock, user_lost](const nat::MappingLostEvent& event) {
     if (auto self = weak_sock.lock()) {
 #if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
       self->impl_->mapping_candidate.reset();
@@ -993,8 +993,8 @@ Task<Result<nat::mapping_lease>> Socket::MapPortAuto(nat::port_mapping_request r
   co_return mapped;
 }
 
-Task<Result<nat::mapping_lease>> Socket::ReplacePcpFilters(
-    std::vector<nat::port_mapping_filter> filters, CancelToken token) {
+Task<Result<nat::MappingLease>> Socket::ReplacePcpFilters(
+    std::vector<nat::PortMappingFilter> filters, CancelToken token) {
   if (!impl_->port_mapper) {
     co_return Error(UV_ENOENT);
   }
@@ -1019,7 +1019,7 @@ std::optional<P2pCandidate> Socket::port_mapping_candidate() const {
 #endif
 
 void Socket::SetPortMappingLostCallback(
-    std::function<void(const nat::mapping_lost_event&)> callback) {
+    std::function<void(const nat::MappingLostEvent&)> callback) {
   impl_->mapping_lost_callback = std::move(callback);
 }
 
@@ -1102,7 +1102,7 @@ Task<Result<NatReport>> Socket::Probe(const stun::Server& server, bool try_mappi
 }
 
 
-Task<Result<nat_profile>> Socket::DiscoverNatProfile(const stun::Server& server,
+Task<Result<NatProfile>> Socket::DiscoverNatProfile(const stun::Server& server,
                                                      NatProbeOptions options, CancelToken token) {
   if (!server.primary.valid()) {
     co_return Error(UV_EINVAL);
@@ -1111,10 +1111,10 @@ Task<Result<nat_profile>> Socket::DiscoverNatProfile(const stun::Server& server,
     co_return Error(UV_ECANCELED);
   }
 
-  nat_profile profile;
+  NatProfile profile;
   const bool full_coords = server.alternate_ip.valid() && server.alternate_port.valid();
-  profile.mode = full_coords || options.alternative_nodes.empty() ? probe_mode::kRfc5780SingleNode
-                                                                  : probe_mode::kMultiNode;
+  profile.mode = full_coords || options.alternative_nodes.empty() ? ProbeMode::kRfc5780SingleNode
+                                                                  : ProbeMode::kMultiNode;
   const bool profile_ipv6 = server.primary.family() == AF_INET6;
   profile.ipv6 = profile_ipv6;
 
@@ -1161,15 +1161,15 @@ Task<Result<nat_profile>> Socket::DiscoverNatProfile(const stun::Server& server,
     profile.rtt_ms = profile.p0.rtt_ms;
   };
   auto note_error = [&](int error) {
-    if (profile.failure != failure_attribution::kNone) {
+    if (profile.failure != FailureAttribution::kNone) {
       return;
     }
     if (error == UV_ETIMEDOUT) {
-      profile.failure = failure_attribution::kProbeTimeout;
+      profile.failure = FailureAttribution::kProbeTimeout;
     } else if (error == UV_EPROTO) {
-      profile.failure = failure_attribution::kProbeInconsistent;
+      profile.failure = FailureAttribution::kProbeInconsistent;
     } else {
-      profile.failure = failure_attribution::kStunUnreachable;
+      profile.failure = FailureAttribution::kStunUnreachable;
     }
   };
 
@@ -1179,8 +1179,8 @@ Task<Result<nat_profile>> Socket::DiscoverNatProfile(const stun::Server& server,
     const int attempts = attempts_for(timeout_ms);
     if (timeout_ms <= 0 || attempts <= 0) {
       profile.udp_blocked = true;
-      profile.label = nat_label::kUdpBlocked;
-      profile.failure = failure_attribution::kProbeTimeout;
+      profile.label = NatLabel::kUdpBlocked;
+      profile.failure = FailureAttribution::kProbeTimeout;
       finalize();
       co_return profile;
     }
@@ -1193,18 +1193,18 @@ Task<Result<nat_profile>> Socket::DiscoverNatProfile(const stun::Server& server,
       }
       note_error(result.error());
       profile.udp_blocked = result.error() == UV_ETIMEDOUT;
-      profile.label = profile.udp_blocked ? nat_label::kUdpBlocked : nat_label::kUnknown;
+      profile.label = profile.udp_blocked ? NatLabel::kUdpBlocked : NatLabel::kUnknown;
       finalize();
       co_return profile;
     }
     if (!result->response_origin_ok) {
-      profile.failure = failure_attribution::kProbeInconsistent;
+      profile.failure = FailureAttribution::kProbeInconsistent;
       finalize();
       co_return profile;
     }
     profile.p0 = *result;
     if (!result->answered) {
-      profile.failure = failure_attribution::kProbeInconsistent;
+      profile.failure = FailureAttribution::kProbeInconsistent;
       finalize();
       co_return profile;
     }
@@ -1278,10 +1278,10 @@ Task<Result<nat_profile>> Socket::DiscoverNatProfile(const stun::Server& server,
     }
     profile.behavior.mapping = stun::ClassifyMapping(mapping_probe);
     if (profile.behavior.mapping == stun::Mapping::kUnknown &&
-        profile.failure == failure_attribution::kNone) {
-      profile.failure = failure_attribution::kProbeTimeout;
+        profile.failure == FailureAttribution::kNone) {
+      profile.failure = FailureAttribution::kProbeTimeout;
     }
-  } else if (profile.mode == probe_mode::kMultiNode && !options.alternative_nodes.empty()) {
+  } else if (profile.mode == ProbeMode::kMultiNode && !options.alternative_nodes.empty()) {
     // Mode B: independent nodes can only classify endpoint-independent vs
     // destination-dependent mapping; filtering stays unknown by design.
     bool got_first = false;
@@ -1329,8 +1329,8 @@ Task<Result<nat_profile>> Socket::DiscoverNatProfile(const stun::Server& server,
                                      : stun::Mapping::kAddressAndPortDependent;
     } else {
       profile.behavior.mapping = stun::Mapping::kUnknown;
-      if (profile.failure == failure_attribution::kNone) {
-        profile.failure = failure_attribution::kProbeTimeout;
+      if (profile.failure == FailureAttribution::kNone) {
+        profile.failure = FailureAttribution::kProbeTimeout;
       }
     }
   }
@@ -1395,34 +1395,34 @@ Task<Result<nat_profile>> Socket::DiscoverNatProfile(const stun::Server& server,
       }
     }
     if (origin_inconsistent) {
-      profile.failure = failure_attribution::kProbeInconsistent;
+      profile.failure = FailureAttribution::kProbeInconsistent;
     }
     filtering.change_ip_probed = p3_probed;
     filtering.change_ip_answered = p3_answered;
     filtering.change_port_probed = p2_probed;
     filtering.change_port_answered = p2_answered;
     profile.behavior.filtering = stun::ClassifyFiltering(filtering);
-    if (!p3_probed && !p2_probed && profile.failure == failure_attribution::kNone) {
-      profile.failure = failure_attribution::kProbeTimeout;
+    if (!p3_probed && !p2_probed && profile.failure == FailureAttribution::kNone) {
+      profile.failure = FailureAttribution::kProbeTimeout;
     }
   }
 
   const bool v6_global =
-      profile_ipv6 && ClassifyIpv6Address(profile.behavior.reflexive) == ipv6_address_class::kGlobalUnicast;
+      profile_ipv6 && ClassifyIpv6Address(profile.behavior.reflexive) == Ipv6AddressClass::kGlobalUnicast;
   profile.label = DeriveNatLabel(profile.behavior.mapping, profile.behavior.filtering,
                                  profile.mapped_equals_local, profile_ipv6, v6_global, false);
-  if (profile.failure == failure_attribution::kNone) {
-    if (profile.label == nat_label::kNat66) {
-      profile.failure = failure_attribution::kV6Nat66;
-    } else if (profile.label == nat_label::kSymmetric && !profile_ipv6) {
-      profile.failure = failure_attribution::kSymmetricV4;
+  if (profile.failure == FailureAttribution::kNone) {
+    if (profile.label == NatLabel::kNat66) {
+      profile.failure = FailureAttribution::kV6Nat66;
+    } else if (profile.label == NatLabel::kSymmetric && !profile_ipv6) {
+      profile.failure = FailureAttribution::kSymmetricV4;
     }
   }
   finalize();
   co_return profile;
 }
 
-Task<Result<nat_profile>> Socket::DiscoverNatProfileCached(const stun::Server& server,
+Task<Result<NatProfile>> Socket::DiscoverNatProfileCached(const stun::Server& server,
                                                            NatProbeOptions options,
                                                            NatProfileCache& cache,
                                                            CancelToken token) {

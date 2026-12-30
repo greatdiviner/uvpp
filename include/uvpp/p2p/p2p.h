@@ -15,7 +15,7 @@
 
 #include <uvpp/core/cancel.h>
 #include <uvpp/core/clock.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/export.h>
 #include <uvpp/transport/kcp.h>
 #include <uvpp/transport/kcp_stream.h>
@@ -51,7 +51,7 @@ namespace p2p {
 ///     auto mapping  = co_await socket->MapPort(nat::Protocol::kUdp); // 同一个端口的映射
 ///     auto session  = co_await socket->DialKcp(peer);              // 同一个端口的 KCP
 ///     // 三件事看到的都是 socket->local_endpoint() 这一个端口
-struct UVPP_API P2pOptions {
+struct UVPP_API Options {
   /// 绑定地址。端口 0 = 让内核挑——**挑了之后就用这一个**，`local_endpoint()` 回读。
   Endpoint bind = Endpoint::AnyIpv4(0);
   /// 透传给 socket（`reuse_address`、内核缓冲等）。`reuse_port` 在这里没有意义：
@@ -70,8 +70,9 @@ struct UVPP_API P2pOptions {
   /// 未知报文限速桶容量（突发）。<= 0 时取 `max(rate * 0.01, 1.0)`。
   double unknown_burst = 500.0;
 };
+using P2pOptions [[deprecated("use Options")]] = Options;
 
-struct UVPP_API P2pStats {
+struct UVPP_API Stats {
   std::uint64_t datagrams = 0;
   std::uint64_t stun = 0;
   std::uint64_t nat = 0;
@@ -85,6 +86,7 @@ struct UVPP_API P2pStats {
   /// 被未知报文令牌桶拦下的数量（这些报文同时仍计入 `unknown`）。
   std::uint64_t unknown_rate_limited = 0;
 };
+using P2pStats [[deprecated("use Stats")]] = Stats;
 
 /// 大响应源地址校验（无状态 cookie，防 UDP 放大/反射）。
 ///
@@ -160,7 +162,7 @@ struct UVPP_API NatReport {
 
 class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
  public:
-  static Result<std::shared_ptr<Socket>> Create(Loop* loop, P2pOptions options = {});
+  static Result<std::shared_ptr<Socket>> Create(Loop* loop, Options options = {});
 
   Socket(const Socket&) = delete;
   Socket& operator=(const Socket&) = delete;
@@ -169,7 +171,7 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
   Endpoint local_endpoint() const;
   std::uint16_t port() const noexcept;
   Loop* loop() const noexcept;
-  P2pStats stats() const;
+  Stats stats() const;
   /// 活着的 KCP 会话数。
   std::size_t session_count() const;
 
@@ -196,8 +198,8 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
   Task<Result<nat::Mapping>> UnmapPort(nat::Protocol transport, CancelToken token = {});
   /// 自动协议选择映射（PCP > NAT-PMP > UPnP IGD；NAT-PMP/PCP 走本 socket 主端口，
   /// UPnP 控制面独立 TCP 但映射到本 socket 端口）。返回活动租约与外部端点。
-  Task<Result<nat::mapping_lease>> MapPortAuto(nat::port_mapping_request request = {},
-                                               nat::port_mapper_options options = {},
+  Task<Result<nat::MappingLease>> MapPortAuto(nat::PortMappingRequest request = {},
+                                               nat::PortMapperOptions options = {},
                                                CancelToken token = {});
   /// 删除 MapPortAuto 建立的当前映射（网关删除失败尽力而为，返回错误码）。
   Task<Result<void>> ReleasePortMapping(CancelToken token = {});
@@ -205,10 +207,10 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
   /// 本机可用的 IPv6 源地址（端口 0）。**只做一件事**：告诉调用方"该拿哪个 IPv6 去开针孔"。
   ///
   /// 取值顺序：
-  /// 1. `P2pOptions::bind` 是具体的 IPv6（不是 `::`）→ 直接返回该地址（调用方显式绑定的就是它，
+  /// 1. `Options::bind` 是具体的 IPv6（不是 `::`）→ 直接返回该地址（调用方显式绑定的就是它，
   ///    即使是回环也照原样返回，不做"可公网"判断）；
   /// 2. 否则让内核挑源地址：建一个临时 UDP socket，`connect()` 到 IPv6 探测目标
-  ///    （默认 `2001:4860:4860::8888:53`，`port_mapper_options::ipv6_probe_target` 可换），
+  ///    （默认 `2001:4860:4860::8888:53`，`PortMapperOptions::ipv6_probe_target` 可换），
   ///    读回 `getsockname()`。**不发包**，只借路由表。
   /// 3. 拿到的地址必须是 `kGlobalUnicast` 或 `kUniqueLocal`；链路本地 / 回环 / IPv4-mapped /
   ///    文档前缀等一律 `UV_EADDRNOTAVAIL`（针孔候选不接受这类地址，见 `BuildPinholeCandidate`）。
@@ -219,26 +221,26 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
   /// 一键 IPv6 针孔：`request.ipv6_pinhole = true` + 本端口，本机 IPv6 由 `LocalIpv6()` 自动取
   /// （`options.upnp_ipv6_internal_client` 已填则不覆盖），然后走 `MapPortAuto()`。
   /// 也就是"不需要自己找 IPv6 地址、不需要自己拼 request"的针孔入口。
-  Task<Result<nat::mapping_lease>> MapPinholeAuto(nat::port_mapper_options options = {},
+  Task<Result<nat::MappingLease>> MapPinholeAuto(nat::PortMapperOptions options = {},
                                                  CancelToken token = {});
   /// 把当前活动 PCP 租约的 FILTER 整组换掉（见 `nat::PortMapper::ReplacePcpFilters`）。
   /// 还没通过 MapPortAuto 建过映射 → `UV_ENOENT`；活动协议不是 PCP → `UV_ENOTSUP`。
-  Task<Result<nat::mapping_lease>> ReplacePcpFilters(
-      std::vector<nat::port_mapping_filter> filters, CancelToken token = {});
+  Task<Result<nat::MappingLease>> ReplacePcpFilters(
+      std::vector<nat::PortMappingFilter> filters, CancelToken token = {});
 #if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
   /// 当前活动映射对应的 kDirectPublic 候选（未映射/租约丢失后为 nullopt）。
   std::optional<P2pCandidate> port_mapping_candidate() const;
 #endif
   /// 租约丢失回调（续期失败/到期/网络变化）；在 loop 线程调用。
   void SetPortMappingLostCallback(
-      std::function<void(const nat::mapping_lost_event&)> callback);
+      std::function<void(const nat::MappingLostEvent&)> callback);
   /// RFC 5780 全套：三个目的地看同一个端口 → 映射行为；两组 change-request → 过滤行为。
   /// |server| 需要 `complete()` 才有完整结论，否则对应半边是 `kUnknown`。
   Task<Result<stun::Behavior>> DiscoverNat(const stun::Server& server, CancelToken token = {});
   /// 统一 NAT 画像（RFC 5780 单节点 / 多节点降级）：复用**当前主 UDP 端口**，
   /// 带单探针超时、重试、总预算和 mapped==local 早停，输出映射×过滤两轴、
   /// 标签与失败归因。UDP 完全不通时返回 `udp_blocked` 画像，而不是抛错误。
-  Task<Result<nat_profile>> DiscoverNatProfile(const stun::Server& server,
+  Task<Result<NatProfile>> DiscoverNatProfile(const stun::Server& server,
                                                NatProbeOptions options = {},
                                                CancelToken token = {});
   /// Cached wrapper around DiscoverNatProfile(): returns a fresh cached profile
@@ -246,7 +248,7 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
   /// otherwise probes once, stores the result and returns it.  Call
   /// NatProfileCache::InvalidateOnNetworkChange() on route/network changes and
   /// consult ReprobeReason()/RecordConnectResult() for failure-triggered probes.
-  Task<Result<nat_profile>> DiscoverNatProfileCached(const stun::Server& server,
+  Task<Result<NatProfile>> DiscoverNatProfileCached(const stun::Server& server,
                                                      NatProbeOptions options,
                                                      NatProfileCache& cache,
                                                      CancelToken token = {});

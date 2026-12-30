@@ -43,10 +43,10 @@ bool RefillBucket(double* tokens, std::uint64_t* last_ns, double rate, double bu
   return true;
 }
 
-void EmitDrop(const UdpMainSocketOptions& options, P2pUdpDropReason reason) {
+void EmitDrop(const UdpMainSocketOptions& options, UdpDropReason reason) {
   if (!options.observer) return;
-  P2pObservedEvent event;
-  event.type = P2pObservedEventType::kUdpDrop;
+  ObservedEvent event;
+  event.type = ObservedEventType::kUdpDrop;
   event.success = false;
   event.value = static_cast<std::uint32_t>(reason);
   EmitP2pEvent(options.observer, event);
@@ -167,8 +167,8 @@ Result<void> UdpMainSocket::BindAndStart() {
   }
   if (options_.on_port_selected) options_.on_port_selected(local_.port());
   if (stats_.port_rotations > 0 && options_.observer) {
-    P2pObservedEvent event;
-    event.type = P2pObservedEventType::kSocketPortRotated;
+    ObservedEvent event;
+    event.type = ObservedEventType::kSocketPortRotated;
     event.success = true;
     event.value = local_.port();
     EmitP2pEvent(options_.observer, event);
@@ -280,25 +280,25 @@ void UdpMainSocket::OnRecv(int status, const Endpoint& from, std::string_view da
   // branch below applies its own floor.
   if (bytes.size() < kUvnpDataHeaderBytes) {
     ++stats_.too_short;
-    EmitDrop(options_, P2pUdpDropReason::kTooShort);
+    EmitDrop(options_, UdpDropReason::kTooShort);
     return;
   }
   const std::uint64_t now_ns = MonotonicNanos();
   if (!AllowGlobal(now_ns)) {
     ++stats_.rate_limited;
-    EmitDrop(options_, P2pUdpDropReason::kRateLimited);
+    EmitDrop(options_, UdpDropReason::kRateLimited);
     return;
   }
   if (!AllowSource(from, now_ns)) {
     ++stats_.per_source_limited;
-    EmitDrop(options_, P2pUdpDropReason::kPerSourceLimited);
+    EmitDrop(options_, UdpDropReason::kPerSourceLimited);
     return;
   }
 
   if (UvnpIsStunMagic(bytes)) {
     if (bytes.size() < 20) {
       ++stats_.malformed;
-      EmitDrop(options_, P2pUdpDropReason::kMalformed);
+      EmitDrop(options_, UdpDropReason::kMalformed);
       return;
     }
     ++stats_.stun;
@@ -310,7 +310,7 @@ void UdpMainSocket::OnRecv(int status, const Endpoint& from, std::string_view da
   // a data datagram is valid from 3 bytes (prefix + type + one payload byte).
   if (!UvnpIsDataPrefix(bytes) && bytes.size() < kUvnpHeaderBytes) {
     ++stats_.too_short;
-    EmitDrop(options_, P2pUdpDropReason::kTooShort);
+    EmitDrop(options_, UdpDropReason::kTooShort);
     return;
   }
   if (UvnpIsDataPrefix(bytes)) {
@@ -320,12 +320,12 @@ void UdpMainSocket::OnRecv(int status, const Endpoint& from, std::string_view da
     // inner protocol's key (conv / CID) is the only multiplexing authority.
     if (!UvnpIsDataPayloadType(bytes[1])) {
       ++stats_.unknown_type;
-      EmitDrop(options_, P2pUdpDropReason::kUnknownType);
+      EmitDrop(options_, UdpDropReason::kUnknownType);
       return;
     }
     if (bytes.size() == kUvnpDataHeaderBytes) {
       ++stats_.malformed;
-      EmitDrop(options_, P2pUdpDropReason::kMalformed);
+      EmitDrop(options_, UdpDropReason::kMalformed);
       return;
     }
     if (bytes[1] == static_cast<std::uint8_t>(UvnpMsgType::kKcpPayload)) {
@@ -334,7 +334,7 @@ void UdpMainSocket::OnRecv(int status, const Endpoint& from, std::string_view da
         kcp_sink_(from, bytes);
       } else {
         ++stats_.dropped_no_sink;
-        EmitDrop(options_, P2pUdpDropReason::kNoSink);
+        EmitDrop(options_, UdpDropReason::kNoSink);
       }
       return;
     }
@@ -343,23 +343,23 @@ void UdpMainSocket::OnRecv(int status, const Endpoint& from, std::string_view da
       quic_sink_(from, bytes);
     } else {
       ++stats_.dropped_no_sink;
-      EmitDrop(options_, P2pUdpDropReason::kNoSink);
+      EmitDrop(options_, UdpDropReason::kNoSink);
     }
     return;
   }
   if (std::memcmp(bytes.data(), "UVNP", 4) != 0) {
     ++stats_.unknown_magic;
-    EmitDrop(options_, P2pUdpDropReason::kUnknownMagic);
+    EmitDrop(options_, UdpDropReason::kUnknownMagic);
     return;
   }
   auto header = ParseUvnpHeader(bytes);
   if (!header) {
     if (header.error() == UV_ENOTSUP) {
       ++stats_.unsupported;
-      EmitDrop(options_, P2pUdpDropReason::kUnsupported);
+      EmitDrop(options_, UdpDropReason::kUnsupported);
     } else {
       ++stats_.malformed;
-      EmitDrop(options_, P2pUdpDropReason::kMalformed);
+      EmitDrop(options_, UdpDropReason::kMalformed);
     }
     return;
   }
@@ -369,7 +369,7 @@ void UdpMainSocket::OnRecv(int status, const Endpoint& from, std::string_view da
       negotiate_sink_(from, bytes);
     } else {
       ++stats_.dropped_no_sink;
-      EmitDrop(options_, P2pUdpDropReason::kNoSink);
+      EmitDrop(options_, UdpDropReason::kNoSink);
     }
     return;
   }
@@ -383,7 +383,7 @@ void UdpMainSocket::DispatchVersion2(const Endpoint& from,
   const auto type = header.type;
   if (!UvnpIsKnownMsgType(type)) {
     ++stats_.unknown_type;
-    EmitDrop(options_, P2pUdpDropReason::kUnknownType);
+    EmitDrop(options_, UdpDropReason::kUnknownType);
     return;
   }
   switch (static_cast<UvnpMsgType>(type)) {
@@ -391,7 +391,7 @@ void UdpMainSocket::DispatchVersion2(const Endpoint& from,
       if (packet.size() < kUvnpMinBinderBytes || packet.size() > kUvnpMaxBinderBytes ||
           header.body_len != kUvnpBinderBodyBytes) {
         ++stats_.malformed;
-        EmitDrop(options_, P2pUdpDropReason::kMalformed);
+        EmitDrop(options_, UdpDropReason::kMalformed);
         return;
       }
       ++stats_.binder;
@@ -405,7 +405,7 @@ void UdpMainSocket::DispatchVersion2(const Endpoint& from,
       if (packet.size() > kUvnpMaxProbeBytes ||
           header.body_len < kUvnpProbeFixedBytes) {
         ++stats_.malformed;
-        EmitDrop(options_, P2pUdpDropReason::kMalformed);
+        EmitDrop(options_, UdpDropReason::kMalformed);
         return;
       }
       ++stats_.probe;
@@ -418,12 +418,12 @@ void UdpMainSocket::DispatchVersion2(const Endpoint& from,
     case UvnpMsgType::kP2pNegotiate:
       if (packet.size() > kUvnpMaxNegotiateBytes) {
         ++stats_.malformed;
-        EmitDrop(options_, P2pUdpDropReason::kMalformed);
+        EmitDrop(options_, UdpDropReason::kMalformed);
         return;
       }
       if ((header.flags & kUvnpFlagProtobuf) == 0) {
         ++stats_.unsupported;
-        EmitDrop(options_, P2pUdpDropReason::kUnsupported);
+        EmitDrop(options_, UdpDropReason::kUnsupported);
         return;
       }
       ++stats_.negotiate;
@@ -457,13 +457,13 @@ void UdpMainSocket::DispatchVersion2(const Endpoint& from,
   }
   if (!UvnpIsSignalingMsgType(type)) {
     ++stats_.unknown_type;
-    EmitDrop(options_, P2pUdpDropReason::kUnknownType);
+    EmitDrop(options_, UdpDropReason::kUnknownType);
     return;
   }
   if (header.body_len > kUvnpMaxSignalingBytes - kUvnpHeaderBytes ||
       (header.flags & kUvnpFlagProtobuf) == 0) {
     ++stats_.unsupported;
-    EmitDrop(options_, P2pUdpDropReason::kUnsupported);
+    EmitDrop(options_, UdpDropReason::kUnsupported);
     return;
   }
   ++stats_.signaling;
@@ -471,7 +471,7 @@ void UdpMainSocket::DispatchVersion2(const Endpoint& from,
     signaling_sink_(from, packet);
   } else {
     ++stats_.dropped_no_sink;
-    EmitDrop(options_, P2pUdpDropReason::kNoSink);
+    EmitDrop(options_, UdpDropReason::kNoSink);
   }
 }
 

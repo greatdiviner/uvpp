@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include <uvpp/uvpp.h>
+#include <uvpp/transport/tcp_stream.h>
 
 using namespace std::chrono_literals;
 

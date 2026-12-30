@@ -14,6 +14,7 @@
 #include <uvpp/observability/metrics.h>
 #include <uvpp/resilience/quality.h>
 #include <uvpp/uvpp.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include "test_framework.h"
 #include "test_support.h"
@@ -281,7 +282,7 @@ UVPP_TEST(router, tcp_dial_reports_state_metrics_and_writes) {
            static_cast<int>(uvpp::transport::TrafficPriority::kHigh));
   CHECK_EQ(static_cast<int>(outcome.context.transport), static_cast<int>(Kind::kTcp));
   CHECK_EQ(outcome.context.tenant, std::string("tenant-a"));
-  CHECK_TRUE(outcome.context.remote.is_ip());
+  CHECK_TRUE(outcome.context.remote.IsIp());
   CHECK_TRUE(outcome.context.remote.ToEndpoint().value() == target);
   CHECK_TRUE(outcome.context.local.valid());
   CHECK_TRUE(outcome.context.Labels().find("tag=client") != std::string::npos);

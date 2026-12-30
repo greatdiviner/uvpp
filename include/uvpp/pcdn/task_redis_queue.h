@@ -1,5 +1,7 @@
 // uvpp - pcdn::deploy::RedisTaskQueue：部署下发的 Redis 拉取队列与租约（S5）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 键计划（`<p>` = `key_prefix`，默认 `task`；PLAN-PCDN-SERVICES §4.1）：
 //
 //   <p>:pull:{node_id}    LIST   — 节点待办任务队列（`LPUSH` 入、`RPOP` 出，FIFO；

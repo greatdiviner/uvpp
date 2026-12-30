@@ -12,6 +12,7 @@
 //      作为 Accepted QUIC stream 入口，验证同表/同统计/同 Loop）。
 
 #include <uvpp/uvpp.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include "test_framework.h"
 #include "test_support.h"
@@ -63,9 +64,9 @@ class LoopFixture {
   LoopThread thread_;
 };
 
-SignalingPacket MakePacket(PacketType type, const std::string& request_id,
+Packet MakePacket(PacketType type, const std::string& request_id,
                            std::string payload = {}, std::uint64_t packet_id = 1) {
-  SignalingPacket packet;
+  Packet packet;
   packet.header.version = kProtocolVersion;
   packet.header.type = type;
   packet.header.packet_id = packet_id;
@@ -75,23 +76,23 @@ SignalingPacket MakePacket(PacketType type, const std::string& request_id,
   return packet;
 }
 
-SignalingPacket MakeHeartbeatRequest(const std::string& request_id, std::uint64_t packet_id = 1,
+Packet MakeHeartbeatRequest(const std::string& request_id, std::uint64_t packet_id = 1,
                                      std::uint64_t session_id = 0) {
   HeartbeatRequest request;
   request.client_time_ms = 1234;
   auto payload = EncodeHeartbeatRequest(request);
-  SignalingPacket packet = MakePacket(PacketType::kHeartbeatRequest, request_id,
+  Packet packet = MakePacket(PacketType::kHeartbeatRequest, request_id,
                                       payload ? *payload : std::string(), packet_id);
   packet.header.session_id = session_id;
   return packet;
 }
 
-Task<Result<SignalingPacket>> ReadPacket(std::shared_ptr<Stream> stream, FrameDecoder* decoder) {
+Task<Result<Packet>> ReadPacket(std::shared_ptr<Stream> stream, FrameDecoder* decoder) {
   for (;;) {
     auto next = decoder->Next();
     if (!next) co_return Error(next.error());
     if (next->has_value()) {
-      auto packet = DecodeSignalingPacket(**next);
+      auto packet = DecodePacket(**next);
       if (!packet) co_return Error(packet.error());
       co_return *packet;
     }
@@ -104,7 +105,7 @@ Task<Result<SignalingPacket>> ReadPacket(std::shared_ptr<Stream> stream, FrameDe
 }
 
 Task<void> WritePackets(const std::shared_ptr<Stream>& stream, TransportType transport,
-                        const std::vector<SignalingPacket>& packets) {
+                        const std::vector<Packet>& packets) {
   std::string bytes;
   for (const auto& packet : packets) {
     auto encoded = EncodeFramedPacket(transport, packet);
@@ -247,7 +248,7 @@ Task<void> LifecycleClient(std::shared_ptr<MockStream> client, LifecycleState* s
     state->client_done = 1;
     co_return;
   }
-  std::vector<SignalingPacket> request_packets = {
+  std::vector<Packet> request_packets = {
       MakePacket(PacketType::kHandshakeRequest, "hs-1", *payload)};
   co_await WritePackets(client, TransportType::kTlsTcp, request_packets);
   FrameDecoder decoder(TransportType::kTlsTcp);
@@ -276,7 +277,7 @@ UVPP_TEST(access, local_connection_table_lifecycle_and_identity) {
   std::shared_ptr<AccessServer> server;
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     auto handler = [state](std::shared_ptr<AccessConnection> conn,
-                           SignalingPacket packet) -> Task<void> {
+                           Packet packet) -> Task<void> {
       state->handler_calls = state->handler_calls.get() + 1;
       state->handler_conn_id = conn->id();
       conn->BindIdentity("peer-1", 42);
@@ -288,7 +289,7 @@ UVPP_TEST(access, local_connection_table_lifecycle_and_identity) {
       response.max_frame_bytes = static_cast<std::uint32_t>(kMaxFrameBytes);
       auto payload = EncodeHandshakeResponse(response);
       if (!payload) co_return;
-      SignalingPacket reply;
+      Packet reply;
       reply.header.version = kProtocolVersion;
       reply.header.type = PacketType::kHandshakeResponse;
       reply.header.packet_id = 1;
@@ -404,7 +405,7 @@ UVPP_TEST(access, heartbeat_request_gets_response_and_rate_limit_returns_retry_a
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return server->stats().active == 1; }));
 
   // 三帧一次写入（TCP 粘包）：前两帧得到 HeartbeatResponse，第三帧被限流回 Error。
-  std::vector<SignalingPacket> requests = {
+  std::vector<Packet> requests = {
       MakeHeartbeatRequest("hb-1", 1),
       MakeHeartbeatRequest("hb-2", 2),
       MakeHeartbeatRequest("hb-3", 3),
@@ -583,7 +584,7 @@ UVPP_TEST(access, unsupported_packet_version_gets_error_and_closes) {
                                                                         pair.server)); });
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return server->stats().active == 1; }));
 
-  SignalingPacket bad = MakePacket(PacketType::kHandshakeRequest, "v2");
+  Packet bad = MakePacket(PacketType::kHandshakeRequest, "v2");
   bad.header.version = 2;
   thread.RunInLoopSync(
       [&]() { UVPP_GO(thread.loop(), WritePackets(pair.client, TransportType::kTlsTcp, {bad})); });

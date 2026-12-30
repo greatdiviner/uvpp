@@ -181,7 +181,7 @@ const char* const* Query::values() const noexcept {
   values_.clear();
   values_.reserve(params_.size());
   for (const Param& param : params_) {
-    values_.push_back(param.is_null() ? nullptr : param.encoded().data());
+    values_.push_back(param.IsNull() ? nullptr : param.encoded().data());
   }
   return values_.data();
 }
@@ -190,7 +190,7 @@ const int* Query::lengths() const noexcept {
   lengths_.clear();
   lengths_.reserve(params_.size());
   for (const Param& param : params_) {
-    lengths_.push_back(param.is_null() ? 0 : static_cast<int>(param.encoded().size()));
+    lengths_.push_back(param.IsNull() ? 0 : static_cast<int>(param.encoded().size()));
   }
   return lengths_.data();
 }

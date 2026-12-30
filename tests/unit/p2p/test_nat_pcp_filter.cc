@@ -43,7 +43,7 @@ using uvpp::nat::PcpOptions;
 using uvpp::nat::Protocol;
 using uvpp::nat::Mapping;
 using uvpp::Task;
-using uvpp::nat::pcp_peer_policy;
+using uvpp::nat::PcpPeerPolicy;
 
 std::string NonceOf(std::uint8_t seed) {
   std::string nonce(12, '\0');
@@ -357,7 +357,7 @@ UVPP_TEST(nat_pcp_filter, pcp_map_filtered_policy_and_gateway) {
       auto blocked = co_await pcp->MapFiltered(request, {ok});
       *denied = blocked ? 0 : blocked.error();
 
-      pcp_peer_policy policy;
+      PcpPeerPolicy policy;
       policy.allow_filter = true;
       pcp->SetPeerPolicy(policy);
 

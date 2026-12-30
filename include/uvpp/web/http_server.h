@@ -6,7 +6,7 @@
 
 #include <uvpp/core/cancel.h>
 #include <uvpp/web/compress.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/export.h>
 #include <uvpp/web/http.h>
 #include <uvpp/web/http_service.h>
@@ -25,6 +25,7 @@
 #include <vector>
 
 #include <uvpp/transport/tls.h>
+#include <uvpp/transport/tcp_stream.h>
 
 namespace uvpp {
 

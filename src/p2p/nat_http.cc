@@ -9,6 +9,7 @@
 #include <uvpp/core/loop.h>
 #include <uvpp/core/stream.h>
 #include <uvpp/transport/tcp.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include <cctype>
 #include <charconv>

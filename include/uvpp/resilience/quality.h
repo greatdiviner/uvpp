@@ -49,12 +49,14 @@ namespace uvpp {
 ///    `Snapshot()` reports the explicit ratio and the inferred one separately,
 ///    because on a reordering link they disagree and the operator needs to know.
 
-struct LinkQualityConfig {
+struct LinkQualityOptions {
   std::size_t latency_window = 256;   ///< RTT samples kept for p50/p95/p99
   double jitter_alpha = 1.0 / 16;     ///< RFC 3550 uses 1/16
   std::size_t goodput_buckets = 10;   ///< ring length for the goodput window
   std::uint64_t goodput_bucket_nanos = 100ull * 1000 * 1000;  ///< 100 ms
 };
+
+using LinkQualityConfig [[deprecated("use LinkQualityOptions")]] = LinkQualityOptions;
 
 struct LinkQualitySnapshot {
   // RTT, nanoseconds
@@ -90,9 +92,9 @@ struct LinkQualitySnapshot {
 
 class UVPP_API LinkQuality {
  public:
-  explicit LinkQuality(LinkQualityConfig config = {});
+  explicit LinkQuality(LinkQualityOptions config = {});
 
-  void Configure(LinkQualityConfig config);
+  void Configure(LinkQualityOptions config);
 
   /// One RTT measurement (a ping/ack round trip, a QUIC RTT sample, ...).
   void AddRttSample(std::uint64_t nanos, std::uint64_t now_nanos = MonotonicNanos());
@@ -121,7 +123,7 @@ class UVPP_API LinkQuality {
  private:
   void AdvanceWindow(std::uint64_t now_nanos) const;
 
-  LinkQualityConfig config_;
+  LinkQualityOptions config_;
   std::array<std::uint64_t, 256> rtts_{};  ///< config_.latency_window <= 256
   std::size_t rtt_count_ = 0;
   std::size_t rtt_next_ = 0;

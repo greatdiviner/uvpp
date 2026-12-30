@@ -1,5 +1,7 @@
 // uvpp - registry::NodeInfo：注册中心的节点描述（角色、端点、负载、状态）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 这是七个控制面服务共同的"我在哪、我能干什么、我现在多忙"的单一数据形状。
 // 三条设计约束写在最前面，因为后面所有代码都在守它们：
 //
@@ -18,7 +20,7 @@
 
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 
 #include <cstdint>
 #include <string>
@@ -64,7 +66,8 @@ struct UVPP_API NodeLoad {
   bool operator!=(const NodeLoad& other) const noexcept { return !(*this == other); }
 
   /// 0 表示"没报容量"，不是"容量为零"；两者在调度端含义完全不同。
-  bool has_capacity() const noexcept { return max_connections != 0; }
+  bool HasCapacity() const noexcept { return max_connections != 0; }
+  [[deprecated("use HasCapacity")]] bool has_capacity() const noexcept { return HasCapacity(); }
 };
 
 // 字段上限：全部参与 Redis 键值与时序存储，必须防住一条异常数据撑爆内存/索引。

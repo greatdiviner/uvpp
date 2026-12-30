@@ -1,5 +1,7 @@
 // uvpp - signaling::CatalogService / CatalogClient: 资源目录同步.
 //
+// SPDX-License-Identifier: MIT
+//
 // 需求（《netuv 分布式信令 & PCDN-P2P 信令服务》§4）要的是三件事：
 //
 //   1. 客户端把自己"有哪些块"告诉服务端，服务端维护全局副本表供调度查询；
@@ -22,6 +24,8 @@
 // 一条重要的分工：**库不算块哈希、不知道块大小、不解释 `quality` 位**。`file_id` 是
 // 规范化过的 URL 字符串、`block_id` 是块索引，这两件事在 `signaling.h` 里已经定死；
 // 这里只负责把"我有什么"可靠地同步过去。
+//
+// SPDX-License-Identifier: MIT
 
 #pragma once
 

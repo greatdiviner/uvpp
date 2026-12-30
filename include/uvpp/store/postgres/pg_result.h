@@ -85,6 +85,7 @@ class UVPP_API Value {
 
   Kind kind() const noexcept { return kind_; }
   bool IsNull() const noexcept { return kind_ == Kind::kNull; }
+  [[deprecated("use IsNull")]] bool is_null() const noexcept { return IsNull(); }
 
   /// 非 `kInt` 时返回 0；调用方先用 `kind()` 判断。
   std::int64_t AsInt() const noexcept;
@@ -146,12 +147,13 @@ class UVPP_API ResultSet {
   /// * `nulls`：可空。为空表示没有 NULL；非空时 `nulls[r][c] == true` 即该格为 SQL NULL
   ///   （`nulls` 可以比 `rows` 短，缺的部分按非 NULL 处理）。
   ///
-  /// 这种结果集 `is_command()` 恒为 false、`affected_rows()` 恒为 0、列名恒为空。
+  /// 这种结果集 `IsCommand()` 恒为 false、`affected_rows()` 恒为 0、列名恒为空。
   static ResultSet FromText(std::vector<Oid> column_types,
                             std::vector<std::vector<std::string>> rows,
                             std::vector<std::vector<bool>> nulls = {});
 
-  bool is_command() const noexcept;
+  bool IsCommand() const noexcept;
+  [[deprecated("use IsCommand")]] bool is_command() const noexcept { return IsCommand(); }
   std::uint64_t affected_rows() const noexcept;
   std::size_t rows() const noexcept;
   std::size_t cols() const noexcept;

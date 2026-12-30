@@ -26,12 +26,12 @@ using uvpp::store::postgres::Param;
 using uvpp::store::postgres::Query;
 
 UVPP_TEST(pg_param, ScalarEncodingsAreTextFormat) {
-  CHECK_TRUE(Param().is_null());
-  CHECK_TRUE(Param::Null().is_null());
+  CHECK_TRUE(Param().IsNull());
+  CHECK_TRUE(Param::Null().IsNull());
   CHECK_TRUE(Param::Null().encoded().empty());
 
   const Param text = Param::Text("hello");
-  CHECK_TRUE(!text.is_null());
+  CHECK_TRUE(!text.IsNull());
   CHECK_TRUE(text.encoded() == "hello");
 
   CHECK_TRUE(Param::Int(-42).encoded() == "-42");
@@ -43,12 +43,12 @@ UVPP_TEST(pg_param, ScalarEncodingsAreTextFormat) {
 UVPP_TEST(pg_param, BytesUseHexEscapeForEveryByte) {
   const std::string raw("\x00\x01\xfe\xff", 4);
   const Param bytes = Param::Bytes(raw);
-  CHECK_TRUE(!bytes.is_null());
+  CHECK_TRUE(!bytes.IsNull());
   CHECK_TRUE(bytes.encoded() == "\\x0001feff");
 
   // 空 batch 也是一个合法的 bytea 字面量，不能退化成 NULL。
   const Param empty = Param::Bytes("");
-  CHECK_TRUE(!empty.is_null());
+  CHECK_TRUE(!empty.IsNull());
   CHECK_TRUE(empty.encoded() == "\\x");
 }
 

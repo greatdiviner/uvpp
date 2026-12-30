@@ -100,20 +100,20 @@ class Reader {
 };
 
 bool ValidTransport(std::uint8_t v) noexcept {
-  return v >= static_cast<std::uint8_t>(P2pTransport::kKcp) &&
-         v <= static_cast<std::uint8_t>(P2pTransport::kTcp);
+  return v >= static_cast<std::uint8_t>(Transport::kKcp) &&
+         v <= static_cast<std::uint8_t>(Transport::kTcp);
 }
 bool ValidSecurity(std::uint8_t v) noexcept {
-  return v >= static_cast<std::uint8_t>(P2pSecurityMode::kAead) &&
-         v <= static_cast<std::uint8_t>(P2pSecurityMode::kPlain);
+  return v >= static_cast<std::uint8_t>(SecurityMode::kAead) &&
+         v <= static_cast<std::uint8_t>(SecurityMode::kPlain);
 }
 bool ValidDataMode(std::uint8_t v) noexcept {
-  return v >= static_cast<std::uint8_t>(P2pDataMode::kQuicCipher) &&
-         v <= static_cast<std::uint8_t>(P2pDataMode::kTcpDirect);
+  return v >= static_cast<std::uint8_t>(DataMode::kQuicCipher) &&
+         v <= static_cast<std::uint8_t>(DataMode::kTcpDirect);
 }
 bool ValidReachability(std::uint8_t v) noexcept {
-  return v >= static_cast<std::uint8_t>(P2pReachability::kHost) &&
-         v <= static_cast<std::uint8_t>(P2pReachability::kRelay);
+  return v >= static_cast<std::uint8_t>(Reachability::kHost) &&
+         v <= static_cast<std::uint8_t>(Reachability::kRelay);
 }
 
 Result<void> ValidateEnvelopeFields(std::uint8_t version, std::uint16_t flags) {
@@ -122,7 +122,7 @@ Result<void> ValidateEnvelopeFields(std::uint8_t version, std::uint16_t flags) {
   return Result<void>{};
 }
 
-Result<void> ValidateTlvs(const std::vector<P2pTlv>& tlvs) {
+Result<void> ValidateTlvs(const std::vector<Tlv>& tlvs) {
   if (tlvs.size() > kP2pMaxExtraTlvs) return Error(UV_E2BIG);
   for (const auto& tlv : tlvs) {
     if (tlv.value.size() > kP2pMaxTlvValue) return Error(UV_E2BIG);
@@ -130,9 +130,9 @@ Result<void> ValidateTlvs(const std::vector<P2pTlv>& tlvs) {
   return Result<void>{};
 }
 
-void EncodeTlvs(std::string* out, const std::vector<P2pTlv>& tlvs) {
-  std::vector<P2pTlv> sorted = tlvs;
-  std::sort(sorted.begin(), sorted.end(), [](const P2pTlv& a, const P2pTlv& b) {
+void EncodeTlvs(std::string* out, const std::vector<Tlv>& tlvs) {
+  std::vector<Tlv> sorted = tlvs;
+  std::sort(sorted.begin(), sorted.end(), [](const Tlv& a, const Tlv& b) {
     return std::tie(a.id, a.flags, a.value) < std::tie(b.id, b.flags, b.value);
   });
   AppendU16(out, static_cast<std::uint16_t>(sorted.size()));
@@ -144,14 +144,14 @@ void EncodeTlvs(std::string* out, const std::vector<P2pTlv>& tlvs) {
   }
 }
 
-Result<void> DecodeTlvs(Reader* reader, std::vector<P2pTlv>* out) {
+Result<void> DecodeTlvs(Reader* reader, std::vector<Tlv>* out) {
   std::uint16_t count = 0;
   if (!reader->U16(&count)) return Error(UV_EINVAL);
   if (count > kP2pMaxExtraTlvs) return Error(UV_E2BIG);
   out->clear();
   out->reserve(count);
   for (std::uint16_t i = 0; i < count; ++i) {
-    P2pTlv tlv;
+    Tlv tlv;
     std::uint16_t size = 0;
     if (!reader->U16(&tlv.id) || !reader->U16(&tlv.flags) || !reader->U16(&size)) {
       return Error(UV_EINVAL);
@@ -172,8 +172,8 @@ Result<void> AppendCandidate(std::string* out, const P2pCandidate& candidate) {
   if (candidate.id == 0) return Error(UV_EINVAL);
   if (!candidate.endpoint.valid()) return Error(UV_EINVAL);
   if ((candidate.transport_mask & ~static_cast<std::uint8_t>(
-           P2pTransportBit(P2pTransport::kKcp) | P2pTransportBit(P2pTransport::kQuic) |
-           P2pTransportBit(P2pTransport::kTcp))) != 0) {
+           P2pTransportBit(Transport::kKcp) | P2pTransportBit(Transport::kQuic) |
+           P2pTransportBit(Transport::kTcp))) != 0) {
     return Error(UV_EINVAL);
   }
   if (candidate.transport_mask == 0) return Error(UV_EINVAL);
@@ -241,22 +241,22 @@ Result<P2pCandidate> DecodeCandidate(Reader* reader) {
     return Error(UV_EINVAL);
   }
   if ((candidate.transport_mask & ~static_cast<std::uint8_t>(
-           P2pTransportBit(P2pTransport::kKcp) | P2pTransportBit(P2pTransport::kQuic) |
-           P2pTransportBit(P2pTransport::kTcp))) != 0 ||
+           P2pTransportBit(Transport::kKcp) | P2pTransportBit(Transport::kQuic) |
+           P2pTransportBit(Transport::kTcp))) != 0 ||
       candidate.transport_mask == 0 || !ValidReachability(reach) || direct > 1) {
     return Error(UV_EINVAL);
   }
-  candidate.reachability = static_cast<P2pReachability>(reach);
+  candidate.reachability = static_cast<Reachability>(reach);
   candidate.direct_public = direct != 0;
   return candidate;
 }
 
-Result<void> AppendCapabilities(std::string* out, const P2pCapabilitySet& caps) {
+Result<void> AppendCapabilities(std::string* out, const CapabilitySet& caps) {
   if (caps.size > kP2pMaxCapabilities) return Error(UV_E2BIG);
-  std::array<P2pCapability, kP2pMaxCapabilities> sorted{};
+  std::array<Capability, kP2pMaxCapabilities> sorted{};
   std::copy_n(caps.items.begin(), caps.size, sorted.begin());
   std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(caps.size),
-            [](const P2pCapability& a, const P2pCapability& b) {
+            [](const Capability& a, const Capability& b) {
               return std::tie(a.transport, a.security) < std::tie(b.transport, b.security);
             });
   AppendU8(out, static_cast<std::uint8_t>(caps.size));
@@ -282,8 +282,8 @@ Result<void> AppendCapabilities(std::string* out, const P2pCapabilitySet& caps) 
   return Result<void>{};
 }
 
-Result<P2pCapabilitySet> DecodeCapabilities(Reader* reader) {
-  P2pCapabilitySet caps;
+Result<CapabilitySet> DecodeCapabilities(Reader* reader) {
+  CapabilitySet caps;
   std::uint8_t count = 0;
   if (!reader->U8(&count)) return Error(UV_EINVAL);
   if (count > kP2pMaxCapabilities) return Error(UV_E2BIG);
@@ -295,9 +295,9 @@ Result<P2pCapabilitySet> DecodeCapabilities(Reader* reader) {
     }
     if (!ValidTransport(transport) || !ValidSecurity(security)) return Error(UV_ENOTSUP);
     if ((bits & ~0x07u) != 0) return Error(UV_ENOTSUP);
-    P2pCapability cap;
-    cap.transport = static_cast<P2pTransport>(transport);
-    cap.security = static_cast<P2pSecurityMode>(security);
+    Capability cap;
+    cap.transport = static_cast<Transport>(transport);
+    cap.security = static_cast<SecurityMode>(security);
     cap.supports_migration = (bits & 0x01) != 0;
     cap.supports_relay = (bits & 0x02) != 0;
     cap.supports_fec = (bits & 0x04) != 0;
@@ -332,7 +332,7 @@ Result<std::vector<P2pCandidate>> DecodeCandidates(Reader* reader) {
   return candidates;
 }
 
-Result<std::string> WrapEnvelope(P2pMessageType type, std::uint8_t version, std::uint16_t flags,
+Result<std::string> WrapEnvelope(MessageType type, std::uint8_t version, std::uint16_t flags,
                                  std::uint64_t session_id, std::string body) {
   auto valid = ValidateEnvelopeFields(version, flags);
   if (!valid) return Error(valid.error());
@@ -351,7 +351,7 @@ Result<std::string> WrapEnvelope(P2pMessageType type, std::uint8_t version, std:
 
 struct Envelope {
   std::uint8_t version = 0;
-  P2pMessageType type = P2pMessageType::kOffer;
+  MessageType type = MessageType::kOffer;
   std::uint16_t flags = 0;
   std::uint64_t session_id = 0;
   std::span<const std::uint8_t> body;
@@ -364,11 +364,11 @@ Result<Envelope> ParseEnvelope(std::span<const std::uint8_t> bytes) {
   env.version = bytes[4];
   const std::uint8_t type = bytes[5];
   if (env.version != kP2pNegotiationVersion) return Error(UV_ENOTSUP);
-  if (type < static_cast<std::uint8_t>(P2pMessageType::kOffer) ||
-      type > static_cast<std::uint8_t>(P2pMessageType::kAbort)) {
+  if (type < static_cast<std::uint8_t>(MessageType::kOffer) ||
+      type > static_cast<std::uint8_t>(MessageType::kAbort)) {
     return Error(UV_ENOTSUP);
   }
-  env.type = static_cast<P2pMessageType>(type);
+  env.type = static_cast<MessageType>(type);
   env.flags = static_cast<std::uint16_t>(bytes[6]) |
               static_cast<std::uint16_t>(bytes[7] << 8);
   if ((env.flags & static_cast<std::uint16_t>(~kP2pMsgKnownFlags)) != 0) {
@@ -385,15 +385,15 @@ Result<Envelope> ParseEnvelope(std::span<const std::uint8_t> bytes) {
 
 }  // namespace
 
-P2pCapabilitySet MakeP2pCapabilities(std::initializer_list<P2pCapability> items) {
-  P2pCapabilitySet set;
+CapabilitySet MakeP2pCapabilities(std::initializer_list<Capability> items) {
+  CapabilitySet set;
   for (const auto& item : items) {
     if (!set.Add(item)) break;
   }
   return set;
 }
 
-Result<void> P2pCapabilitySet::Add(const P2pCapability& capability) {
+Result<void> CapabilitySet::Add(const Capability& capability) {
   if (!ValidTransport(static_cast<std::uint8_t>(capability.transport)) ||
       !ValidSecurity(static_cast<std::uint8_t>(capability.security))) {
     return Error(UV_EINVAL);
@@ -404,20 +404,20 @@ Result<void> P2pCapabilitySet::Add(const P2pCapability& capability) {
   return Result<void>{};
 }
 
-bool P2pCapabilitySet::Contains(P2pTransport transport, P2pSecurityMode security) const noexcept {
+bool CapabilitySet::Contains(Transport transport, SecurityMode security) const noexcept {
   return Find(transport, security) != nullptr;
 }
 
-const P2pCapability* P2pCapabilitySet::Find(P2pTransport transport,
-                                             P2pSecurityMode security) const noexcept {
+const Capability* CapabilitySet::Find(Transport transport,
+                                             SecurityMode security) const noexcept {
   for (std::size_t i = 0; i < size; ++i) {
     if (items[i].transport == transport && items[i].security == security) return &items[i];
   }
   return nullptr;
 }
 
-P2pLocalEnvironment DefaultP2pEnvironment() noexcept {
-  P2pLocalEnvironment env;
+LocalEnvironment DefaultP2pEnvironment() noexcept {
+  LocalEnvironment env;
 #if defined(UVPP_HAS_P2P_QUIC) && UVPP_HAS_P2P_QUIC
   env.quic_available = true;
 #endif
@@ -430,28 +430,28 @@ P2pLocalEnvironment DefaultP2pEnvironment() noexcept {
   return env;
 }
 
-std::uint8_t P2pSupportedDataModes(const P2pCapabilitySet& caps,
-                                   const P2pLocalEnvironment& env) noexcept {
+std::uint8_t P2pSupportedDataModes(const CapabilitySet& caps,
+                                   const LocalEnvironment& env) noexcept {
   std::uint8_t modes = 0;
   const bool has_quic_transport =
-      caps.Contains(P2pTransport::kQuic, P2pSecurityMode::kTransportNative) ||
-      caps.Contains(P2pTransport::kQuic, P2pSecurityMode::kAead);
+      caps.Contains(Transport::kQuic, SecurityMode::kTransportNative) ||
+      caps.Contains(Transport::kQuic, SecurityMode::kAead);
   if (env.quic_available && has_quic_transport) modes |= kP2pModeBitQuicCipher;
 
-  const P2pCapability* kcp = caps.Find(P2pTransport::kKcp, P2pSecurityMode::kAead);
+  const Capability* kcp = caps.Find(Transport::kKcp, SecurityMode::kAead);
   if (kcp != nullptr) {
     modes |= kP2pModeBitKcpCipher;
     if (env.kcp_fec_available && kcp->supports_fec) modes |= kP2pModeBitKcpCipherFec;
   }
   const bool has_tcp_transport =
-      caps.Contains(P2pTransport::kTcp, P2pSecurityMode::kTransportNative) ||
-      caps.Contains(P2pTransport::kTcp, P2pSecurityMode::kAead);
+      caps.Contains(Transport::kTcp, SecurityMode::kTransportNative) ||
+      caps.Contains(Transport::kTcp, SecurityMode::kAead);
   if (env.tcp_tls_available && has_tcp_transport) modes |= kP2pModeBitTcpDirect;
   return modes;
 }
 
-std::uint8_t P2pIntersectDataModes(const P2pOffer& offer, const P2pAnswer& answer,
-                                   const P2pLocalEnvironment& env) noexcept {
+std::uint8_t P2pIntersectDataModes(const Offer& offer, const Answer& answer,
+                                   const LocalEnvironment& env) noexcept {
   if (offer.version != kP2pNegotiationVersion || answer.version != kP2pNegotiationVersion) return 0;
   if (offer.session_id == 0 || offer.session_id != answer.session_id) return 0;
   const std::uint8_t declared = offer.modes & answer.modes;
@@ -459,18 +459,18 @@ std::uint8_t P2pIntersectDataModes(const P2pOffer& offer, const P2pAnswer& answe
 
   std::uint8_t common = 0;
   const bool quic_native =
-      offer.capabilities.Contains(P2pTransport::kQuic, P2pSecurityMode::kTransportNative) &&
-      answer.capabilities.Contains(P2pTransport::kQuic, P2pSecurityMode::kTransportNative);
+      offer.capabilities.Contains(Transport::kQuic, SecurityMode::kTransportNative) &&
+      answer.capabilities.Contains(Transport::kQuic, SecurityMode::kTransportNative);
   const bool quic_aead =
-      offer.capabilities.Contains(P2pTransport::kQuic, P2pSecurityMode::kAead) &&
-      answer.capabilities.Contains(P2pTransport::kQuic, P2pSecurityMode::kAead);
+      offer.capabilities.Contains(Transport::kQuic, SecurityMode::kAead) &&
+      answer.capabilities.Contains(Transport::kQuic, SecurityMode::kAead);
   if (env.quic_available && (declared & kP2pModeBitQuicCipher) != 0 &&
       (quic_native || quic_aead)) {
     common |= kP2pModeBitQuicCipher;
   }
 
-  const P2pCapability* okcp = offer.capabilities.Find(P2pTransport::kKcp, P2pSecurityMode::kAead);
-  const P2pCapability* akcp = answer.capabilities.Find(P2pTransport::kKcp, P2pSecurityMode::kAead);
+  const Capability* okcp = offer.capabilities.Find(Transport::kKcp, SecurityMode::kAead);
+  const Capability* akcp = answer.capabilities.Find(Transport::kKcp, SecurityMode::kAead);
   if (okcp != nullptr && akcp != nullptr && (declared & kP2pModeBitKcpCipher) != 0) {
     common |= kP2pModeBitKcpCipher;
     if (env.kcp_fec_available && (declared & kP2pModeBitKcpCipherFec) != 0 &&
@@ -480,11 +480,11 @@ std::uint8_t P2pIntersectDataModes(const P2pOffer& offer, const P2pAnswer& answe
   }
 
   const bool tcp_native =
-      offer.capabilities.Contains(P2pTransport::kTcp, P2pSecurityMode::kTransportNative) &&
-      answer.capabilities.Contains(P2pTransport::kTcp, P2pSecurityMode::kTransportNative);
+      offer.capabilities.Contains(Transport::kTcp, SecurityMode::kTransportNative) &&
+      answer.capabilities.Contains(Transport::kTcp, SecurityMode::kTransportNative);
   const bool tcp_aead =
-      offer.capabilities.Contains(P2pTransport::kTcp, P2pSecurityMode::kAead) &&
-      answer.capabilities.Contains(P2pTransport::kTcp, P2pSecurityMode::kAead);
+      offer.capabilities.Contains(Transport::kTcp, SecurityMode::kAead) &&
+      answer.capabilities.Contains(Transport::kTcp, SecurityMode::kAead);
   if (env.tcp_tls_available && (declared & kP2pModeBitTcpDirect) != 0 &&
       (tcp_native || tcp_aead)) {
     common |= kP2pModeBitTcpDirect;
@@ -494,15 +494,15 @@ std::uint8_t P2pIntersectDataModes(const P2pOffer& offer, const P2pAnswer& answe
 
 namespace {
 
-bool HasEligibleTcpPair(const P2pOffer& offer, const P2pAnswer& answer) noexcept {
-  const auto tcp_bit = P2pTransportBit(P2pTransport::kTcp);
+bool HasEligibleTcpPair(const Offer& offer, const Answer& answer) noexcept {
+  const auto tcp_bit = P2pTransportBit(Transport::kTcp);
   for (const auto& local : offer.candidates) {
-    if (!local.direct_public || local.reachability != P2pReachability::kDirectPublic ||
+    if (!local.direct_public || local.reachability != Reachability::kDirectPublic ||
         (local.transport_mask & tcp_bit) == 0) {
       continue;
     }
     for (const auto& remote : answer.candidates) {
-      if (!remote.direct_public || remote.reachability != P2pReachability::kDirectPublic ||
+      if (!remote.direct_public || remote.reachability != Reachability::kDirectPublic ||
           (remote.transport_mask & tcp_bit) == 0) {
         continue;
       }
@@ -517,37 +517,37 @@ bool HasEligibleTcpPair(const P2pOffer& offer, const P2pAnswer& answer) noexcept
   return false;
 }
 
-Result<void> ValidatePolicy(const P2pSelectionPolicy& policy) {
+Result<void> ValidatePolicy(const SelectionPolicy& policy) {
   if (policy.require_secure && policy.allow_plaintext) return Error(UV_EINVAL);
   return Result<void>{};
 }
 
-P2pSecurityMode PickSecurity(const P2pOffer& offer, const P2pAnswer& answer,
-                             P2pTransport transport) noexcept {
-  if ((transport == P2pTransport::kQuic || transport == P2pTransport::kTcp) &&
-      offer.capabilities.Contains(transport, P2pSecurityMode::kTransportNative) &&
-      answer.capabilities.Contains(transport, P2pSecurityMode::kTransportNative)) {
-    return P2pSecurityMode::kTransportNative;
+SecurityMode PickSecurity(const Offer& offer, const Answer& answer,
+                             Transport transport) noexcept {
+  if ((transport == Transport::kQuic || transport == Transport::kTcp) &&
+      offer.capabilities.Contains(transport, SecurityMode::kTransportNative) &&
+      answer.capabilities.Contains(transport, SecurityMode::kTransportNative)) {
+    return SecurityMode::kTransportNative;
   }
-  if (offer.capabilities.Contains(transport, P2pSecurityMode::kAead) &&
-      answer.capabilities.Contains(transport, P2pSecurityMode::kAead)) {
-    return P2pSecurityMode::kAead;
+  if (offer.capabilities.Contains(transport, SecurityMode::kAead) &&
+      answer.capabilities.Contains(transport, SecurityMode::kAead)) {
+    return SecurityMode::kAead;
   }
-  return P2pSecurityMode::kPlain;
+  return SecurityMode::kPlain;
 }
 
-bool ModeLegal(P2pDataMode mode, P2pTransport transport, P2pSecurityMode security) noexcept {
+bool ModeLegal(DataMode mode, Transport transport, SecurityMode security) noexcept {
   switch (mode) {
-    case P2pDataMode::kQuicCipher:
-      return transport == P2pTransport::kQuic &&
-             (security == P2pSecurityMode::kTransportNative || security == P2pSecurityMode::kAead);
-    case P2pDataMode::kKcpCipher:
-    case P2pDataMode::kKcpCipherFec:
-      return transport == P2pTransport::kKcp && security == P2pSecurityMode::kAead;
-    case P2pDataMode::kTcpDirect:
-      return transport == P2pTransport::kTcp &&
-             (security == P2pSecurityMode::kTransportNative || security == P2pSecurityMode::kAead);
-    case P2pDataMode::kNone:
+    case DataMode::kQuicCipher:
+      return transport == Transport::kQuic &&
+             (security == SecurityMode::kTransportNative || security == SecurityMode::kAead);
+    case DataMode::kKcpCipher:
+    case DataMode::kKcpCipherFec:
+      return transport == Transport::kKcp && security == SecurityMode::kAead;
+    case DataMode::kTcpDirect:
+      return transport == Transport::kTcp &&
+             (security == SecurityMode::kTransportNative || security == SecurityMode::kAead);
+    case DataMode::kNone:
       return false;
   }
   return false;
@@ -555,9 +555,9 @@ bool ModeLegal(P2pDataMode mode, P2pTransport transport, P2pSecurityMode securit
 
 }  // namespace
 
-Result<P2pDataMode> ChooseP2pInitialMode(const P2pOffer& offer, const P2pAnswer& answer,
-                                         const P2pSelectionPolicy& policy,
-                                         const P2pLocalEnvironment& environment) {
+Result<DataMode> ChooseP2pInitialMode(const Offer& offer, const Answer& answer,
+                                         const SelectionPolicy& policy,
+                                         const LocalEnvironment& environment) {
   auto vp = ValidatePolicy(policy);
   if (!vp) return Error(vp.error());
   if (answer.error_code != 0) return Error(answer.error_code < 0 ? answer.error_code : UV_ECONNREFUSED);
@@ -566,39 +566,39 @@ Result<P2pDataMode> ChooseP2pInitialMode(const P2pOffer& offer, const P2pAnswer&
 
   if (policy.prefer_direct_public_tcp && (modes & kP2pModeBitTcpDirect) != 0 &&
       HasEligibleTcpPair(offer, answer)) {
-    return P2pDataMode::kTcpDirect;
+    return DataMode::kTcpDirect;
   }
   if (policy.initial_loss_percent >= 20.0 && (modes & kP2pModeBitKcpCipherFec) != 0) {
-    return P2pDataMode::kKcpCipherFec;
+    return DataMode::kKcpCipherFec;
   }
-  if ((modes & kP2pModeBitQuicCipher) != 0) return P2pDataMode::kQuicCipher;
-  if ((modes & kP2pModeBitKcpCipher) != 0) return P2pDataMode::kKcpCipher;
-  if ((modes & kP2pModeBitKcpCipherFec) != 0) return P2pDataMode::kKcpCipherFec;
+  if ((modes & kP2pModeBitQuicCipher) != 0) return DataMode::kQuicCipher;
+  if ((modes & kP2pModeBitKcpCipher) != 0) return DataMode::kKcpCipher;
+  if ((modes & kP2pModeBitKcpCipherFec) != 0) return DataMode::kKcpCipherFec;
   return Error(UV_ENOTSUP);
 }
 
 namespace {
 
 struct SelectedModeInfo {
-  P2pDataMode mode = P2pDataMode::kNone;
-  P2pTransport transport = P2pTransport::kKcp;
-  P2pSecurityMode security = P2pSecurityMode::kAead;
+  DataMode mode = DataMode::kNone;
+  Transport transport = Transport::kKcp;
+  SecurityMode security = SecurityMode::kAead;
 };
 
-SelectedModeInfo ModeInfo(const P2pOffer& offer, const P2pAnswer& answer, P2pDataMode mode) {
-  P2pTransport transport = P2pTransport::kKcp;
+SelectedModeInfo ModeInfo(const Offer& offer, const Answer& answer, DataMode mode) {
+  Transport transport = Transport::kKcp;
   switch (mode) {
-    case P2pDataMode::kQuicCipher:
-      transport = P2pTransport::kQuic;
+    case DataMode::kQuicCipher:
+      transport = Transport::kQuic;
       break;
-    case P2pDataMode::kKcpCipher:
-    case P2pDataMode::kKcpCipherFec:
-      transport = P2pTransport::kKcp;
+    case DataMode::kKcpCipher:
+    case DataMode::kKcpCipherFec:
+      transport = Transport::kKcp;
       break;
-    case P2pDataMode::kTcpDirect:
-      transport = P2pTransport::kTcp;
+    case DataMode::kTcpDirect:
+      transport = Transport::kTcp;
       break;
-    case P2pDataMode::kNone:
+    case DataMode::kNone:
       break;
   }
   return SelectedModeInfo{mode, transport, PickSecurity(offer, answer, transport)};
@@ -613,9 +613,9 @@ const P2pCandidate* FindCandidate(const std::vector<P2pCandidate>& candidates, s
 
 }  // namespace
 
-Result<P2pSelection> SelectP2pPath(const P2pOffer& offer, const P2pAnswer& answer,
-                                   const P2pSelectionPolicy& policy,
-                                   const P2pLocalEnvironment& environment) {
+Result<Selection> SelectP2pPath(const Offer& offer, const Answer& answer,
+                                   const SelectionPolicy& policy,
+                                   const LocalEnvironment& environment) {
   auto mode = ChooseP2pInitialMode(offer, answer, policy, environment);
   if (!mode) return Error(mode.error());
   const std::uint8_t common_modes = P2pIntersectDataModes(offer, answer, environment);
@@ -624,17 +624,17 @@ Result<P2pSelection> SelectP2pPath(const P2pOffer& offer, const P2pAnswer& answe
   if (!ModeLegal(info.mode, info.transport, info.security)) return Error(UV_ENOTSUP);
 
   const auto transport_bit = P2pTransportBit(info.transport);
-  const P2pCapability* local_cap = offer.capabilities.Find(info.transport, info.security);
-  const P2pCapability* remote_cap = answer.capabilities.Find(info.transport, info.security);
+  const Capability* local_cap = offer.capabilities.Find(info.transport, info.security);
+  const Capability* remote_cap = answer.capabilities.Find(info.transport, info.security);
   if (local_cap == nullptr || remote_cap == nullptr) return Error(UV_ENOTSUP);
 
   const bool migration_bonus = local_cap->supports_migration && remote_cap->supports_migration;
   bool found = false;
-  P2pSelection best;
+  Selection best;
   for (const auto& local : offer.candidates) {
     if ((local.transport_mask & transport_bit) == 0) continue;
-    if (info.mode == P2pDataMode::kTcpDirect &&
-        (!local.direct_public || local.reachability != P2pReachability::kDirectPublic)) {
+    if (info.mode == DataMode::kTcpDirect &&
+        (!local.direct_public || local.reachability != Reachability::kDirectPublic)) {
       continue;
     }
     if (!answer.accepted_candidate_ids.empty() &&
@@ -644,8 +644,8 @@ Result<P2pSelection> SelectP2pPath(const P2pOffer& offer, const P2pAnswer& answe
     }
     for (const auto& remote : answer.candidates) {
       if ((remote.transport_mask & transport_bit) == 0) continue;
-      if (info.mode == P2pDataMode::kTcpDirect &&
-          (!remote.direct_public || remote.reachability != P2pReachability::kDirectPublic)) {
+      if (info.mode == DataMode::kTcpDirect &&
+          (!remote.direct_public || remote.reachability != Reachability::kDirectPublic)) {
         continue;
       }
       const int latency = (static_cast<int>(local.latency_ms) + remote.latency_ms) / 2;
@@ -659,7 +659,7 @@ Result<P2pSelection> SelectP2pPath(const P2pOffer& offer, const P2pAnswer& answe
           static_cast<std::int64_t>(latency_bucket) * policy.weights.latency_bucket +
           static_cast<std::int64_t>(loss_bucket) * policy.weights.loss_bucket -
           static_cast<std::int64_t>(local.relay_cost) - remote.relay_cost;
-      P2pSelection candidate;
+      Selection candidate;
       candidate.mode = info.mode;
       candidate.transport = info.transport;
       candidate.security = info.security;
@@ -686,9 +686,9 @@ Result<P2pSelection> SelectP2pPath(const P2pOffer& offer, const P2pAnswer& answe
   return best;
 }
 
-Result<void> ValidateP2pSelect(const P2pOffer& offer, const P2pAnswer& answer,
-                               const P2pSelect& select, const P2pSelectionPolicy& policy,
-                               const P2pLocalEnvironment& environment) {
+Result<void> ValidateP2pSelect(const Offer& offer, const Answer& answer,
+                               const P2pSelect& select, const SelectionPolicy& policy,
+                               const LocalEnvironment& environment) {
   auto vp = ValidatePolicy(policy);
   if (!vp) return Error(vp.error());
   if (select.version != kP2pNegotiationVersion) return Error(UV_ENOTSUP);
@@ -698,14 +698,14 @@ Result<void> ValidateP2pSelect(const P2pOffer& offer, const P2pAnswer& answer,
   }
   if (answer.error_code != 0) return Error(answer.error_code < 0 ? answer.error_code : UV_ECONNREFUSED);
   const std::uint8_t modes = P2pIntersectDataModes(offer, answer, environment);
-  if (select.mode == P2pDataMode::kNone || (modes & P2pDataModeBit(select.mode)) == 0) {
+  if (select.mode == DataMode::kNone || (modes & P2pDataModeBit(select.mode)) == 0) {
     return Error(UV_ENOTSUP);
   }
-  if (select.security == P2pSecurityMode::kPlainTag || select.security == P2pSecurityMode::kPlain) {
+  if (select.security == SecurityMode::kPlainTag || select.security == SecurityMode::kPlain) {
     return Error(UV_EACCES);
   }
   if (!ModeLegal(select.mode, select.transport, select.security)) return Error(UV_EINVAL);
-  if (select.mode == P2pDataMode::kTcpDirect && !policy.prefer_direct_public_tcp) {
+  if (select.mode == DataMode::kTcpDirect && !policy.prefer_direct_public_tcp) {
     return Error(UV_ENOTSUP);
   }
   if (!offer.capabilities.Contains(select.transport, select.security) ||
@@ -724,10 +724,10 @@ Result<void> ValidateP2pSelect(const P2pOffer& offer, const P2pAnswer& answer,
                 local->id) == answer.accepted_candidate_ids.end()) {
     return Error(UV_EACCES);
   }
-  if (select.mode == P2pDataMode::kTcpDirect &&
+  if (select.mode == DataMode::kTcpDirect &&
       (!local->direct_public || !remote->direct_public ||
-       local->reachability != P2pReachability::kDirectPublic ||
-       remote->reachability != P2pReachability::kDirectPublic)) {
+       local->reachability != Reachability::kDirectPublic ||
+       remote->reachability != Reachability::kDirectPublic)) {
     return Error(UV_ENOTSUP);
   }
   const std::uint32_t expected_path =
@@ -736,7 +736,7 @@ Result<void> ValidateP2pSelect(const P2pOffer& offer, const P2pAnswer& answer,
   return Result<void>{};
 }
 
-Result<std::string> EncodeP2pOffer(const P2pOffer& offer) {
+Result<std::string> EncodeP2pOffer(const Offer& offer) {
   auto vf = ValidateEnvelopeFields(offer.version, offer.flags);
   if (!vf) return Error(vf.error());
   if (offer.session_id == 0 || offer.local_peer_id.size() > kPeerIdLimit ||
@@ -759,16 +759,16 @@ Result<std::string> EncodeP2pOffer(const P2pOffer& offer) {
   auto tlvs = ValidateTlvs(offer.extra_tlvs);
   if (!tlvs) return Error(tlvs.error());
   EncodeTlvs(&body, offer.extra_tlvs);
-  return WrapEnvelope(P2pMessageType::kOffer, offer.version, offer.flags, offer.session_id,
+  return WrapEnvelope(MessageType::kOffer, offer.version, offer.flags, offer.session_id,
                       std::move(body));
 }
 
-Result<P2pOffer> DecodeP2pOffer(std::span<const std::uint8_t> bytes) {
+Result<Offer> DecodeP2pOffer(std::span<const std::uint8_t> bytes) {
   auto env = ParseEnvelope(bytes);
   if (!env) return Error(env.error());
-  if (env->type != P2pMessageType::kOffer) return Error(UV_EINVAL);
+  if (env->type != MessageType::kOffer) return Error(UV_EINVAL);
   Reader reader(env->body);
-  P2pOffer offer;
+  Offer offer;
   offer.version = env->version;
   offer.flags = env->flags;
   offer.session_id = env->session_id;
@@ -794,7 +794,7 @@ Result<P2pOffer> DecodeP2pOffer(std::span<const std::uint8_t> bytes) {
   return offer;
 }
 
-Result<std::string> EncodeP2pAnswer(const P2pAnswer& answer) {
+Result<std::string> EncodeP2pAnswer(const Answer& answer) {
   auto vf = ValidateEnvelopeFields(answer.version, answer.flags);
   if (!vf) return Error(vf.error());
   if (answer.session_id == 0 || answer.local_peer_id.size() > kPeerIdLimit ||
@@ -817,16 +817,16 @@ Result<std::string> EncodeP2pAnswer(const P2pAnswer& answer) {
   auto tlvs = ValidateTlvs(answer.extra_tlvs);
   if (!tlvs) return Error(tlvs.error());
   EncodeTlvs(&body, answer.extra_tlvs);
-  return WrapEnvelope(P2pMessageType::kAnswer, answer.version, answer.flags, answer.session_id,
+  return WrapEnvelope(MessageType::kAnswer, answer.version, answer.flags, answer.session_id,
                       std::move(body));
 }
 
-Result<P2pAnswer> DecodeP2pAnswer(std::span<const std::uint8_t> bytes) {
+Result<Answer> DecodeP2pAnswer(std::span<const std::uint8_t> bytes) {
   auto env = ParseEnvelope(bytes);
   if (!env) return Error(env.error());
-  if (env->type != P2pMessageType::kAnswer) return Error(UV_EINVAL);
+  if (env->type != MessageType::kAnswer) return Error(UV_EINVAL);
   Reader reader(env->body);
-  P2pAnswer answer;
+  Answer answer;
   answer.version = env->version;
   answer.flags = env->flags;
   answer.session_id = env->session_id;
@@ -857,7 +857,7 @@ Result<P2pAnswer> DecodeP2pAnswer(std::span<const std::uint8_t> bytes) {
   return answer;
 }
 
-Result<std::string> EncodeP2pCandidateSignal(const P2pCandidateSignal& signal) {
+Result<std::string> EncodeP2pCandidateSignal(const CandidateSignal& signal) {
   auto vf = ValidateEnvelopeFields(signal.version, signal.flags);
   if (!vf) return Error(vf.error());
   if (signal.session_id == 0) return Error(UV_EINVAL);
@@ -867,16 +867,16 @@ Result<std::string> EncodeP2pCandidateSignal(const P2pCandidateSignal& signal) {
   auto tlvs = ValidateTlvs(signal.extra_tlvs);
   if (!tlvs) return Error(tlvs.error());
   EncodeTlvs(&body, signal.extra_tlvs);
-  return WrapEnvelope(P2pMessageType::kCandidate, signal.version, signal.flags, signal.session_id,
+  return WrapEnvelope(MessageType::kCandidate, signal.version, signal.flags, signal.session_id,
                       std::move(body));
 }
 
-Result<P2pCandidateSignal> DecodeP2pCandidateSignal(std::span<const std::uint8_t> bytes) {
+Result<CandidateSignal> DecodeP2pCandidateSignal(std::span<const std::uint8_t> bytes) {
   auto env = ParseEnvelope(bytes);
   if (!env) return Error(env.error());
-  if (env->type != P2pMessageType::kCandidate) return Error(UV_EINVAL);
+  if (env->type != MessageType::kCandidate) return Error(UV_EINVAL);
   Reader reader(env->body);
-  P2pCandidateSignal signal;
+  CandidateSignal signal;
   signal.version = env->version;
   signal.flags = env->flags;
   signal.session_id = env->session_id;
@@ -908,14 +908,14 @@ Result<std::string> EncodeP2pSelect(const P2pSelect& select) {
   auto tlvs = ValidateTlvs(select.extra_tlvs);
   if (!tlvs) return Error(tlvs.error());
   EncodeTlvs(&body, select.extra_tlvs);
-  return WrapEnvelope(P2pMessageType::kSelect, select.version, select.flags, select.session_id,
+  return WrapEnvelope(MessageType::kSelect, select.version, select.flags, select.session_id,
                       std::move(body));
 }
 
 Result<P2pSelect> DecodeP2pSelect(std::span<const std::uint8_t> bytes) {
   auto env = ParseEnvelope(bytes);
   if (!env) return Error(env.error());
-  if (env->type != P2pMessageType::kSelect) return Error(UV_EINVAL);
+  if (env->type != MessageType::kSelect) return Error(UV_EINVAL);
   Reader reader(env->body);
   P2pSelect select;
   select.version = env->version;
@@ -930,16 +930,16 @@ Result<P2pSelect> DecodeP2pSelect(std::span<const std::uint8_t> bytes) {
   if (!ValidDataMode(mode) || !ValidTransport(transport) || !ValidSecurity(security)) {
     return Error(UV_ENOTSUP);
   }
-  select.mode = static_cast<P2pDataMode>(mode);
-  select.transport = static_cast<P2pTransport>(transport);
-  select.security = static_cast<P2pSecurityMode>(security);
+  select.mode = static_cast<DataMode>(mode);
+  select.transport = static_cast<Transport>(transport);
+  select.security = static_cast<SecurityMode>(security);
   auto tlvs = DecodeTlvs(&reader, &select.extra_tlvs);
   if (!tlvs) return Error(tlvs.error());
   if (select.session_id == 0) return Error(UV_EINVAL);
   return select;
 }
 
-Result<std::string> EncodeP2pCommit(const P2pCommit& commit) {
+Result<std::string> EncodeP2pCommit(const Commit& commit) {
   auto vf = ValidateEnvelopeFields(commit.version, commit.flags);
   if (!vf) return Error(vf.error());
   if (commit.session_id == 0 || !ValidDataMode(static_cast<std::uint8_t>(commit.mode)) ||
@@ -957,16 +957,16 @@ Result<std::string> EncodeP2pCommit(const P2pCommit& commit) {
   auto tlvs = ValidateTlvs(commit.extra_tlvs);
   if (!tlvs) return Error(tlvs.error());
   EncodeTlvs(&body, commit.extra_tlvs);
-  return WrapEnvelope(P2pMessageType::kCommit, commit.version, commit.flags, commit.session_id,
+  return WrapEnvelope(MessageType::kCommit, commit.version, commit.flags, commit.session_id,
                       std::move(body));
 }
 
-Result<P2pCommit> DecodeP2pCommit(std::span<const std::uint8_t> bytes) {
+Result<Commit> DecodeP2pCommit(std::span<const std::uint8_t> bytes) {
   auto env = ParseEnvelope(bytes);
   if (!env) return Error(env.error());
-  if (env->type != P2pMessageType::kCommit) return Error(UV_EINVAL);
+  if (env->type != MessageType::kCommit) return Error(UV_EINVAL);
   Reader reader(env->body);
-  P2pCommit commit;
+  Commit commit;
   commit.version = env->version;
   commit.flags = env->flags;
   commit.session_id = env->session_id;
@@ -979,16 +979,16 @@ Result<P2pCommit> DecodeP2pCommit(std::span<const std::uint8_t> bytes) {
   if (!ValidDataMode(mode) || !ValidTransport(transport) || !ValidSecurity(security)) {
     return Error(UV_ENOTSUP);
   }
-  commit.mode = static_cast<P2pDataMode>(mode);
-  commit.transport = static_cast<P2pTransport>(transport);
-  commit.security = static_cast<P2pSecurityMode>(security);
+  commit.mode = static_cast<DataMode>(mode);
+  commit.transport = static_cast<Transport>(transport);
+  commit.security = static_cast<SecurityMode>(security);
   auto tlvs = DecodeTlvs(&reader, &commit.extra_tlvs);
   if (!tlvs) return Error(tlvs.error());
   if (commit.session_id == 0) return Error(UV_EINVAL);
   return commit;
 }
 
-Result<std::string> EncodeP2pAbort(const P2pAbort& abort) {
+Result<std::string> EncodeP2pAbort(const Abort& abort) {
   auto vf = ValidateEnvelopeFields(abort.version, abort.flags);
   if (!vf) return Error(vf.error());
   if (abort.session_id == 0 || abort.reason.size() > 512) return Error(UV_EINVAL);
@@ -998,16 +998,16 @@ Result<std::string> EncodeP2pAbort(const P2pAbort& abort) {
   auto tlvs = ValidateTlvs(abort.extra_tlvs);
   if (!tlvs) return Error(tlvs.error());
   EncodeTlvs(&body, abort.extra_tlvs);
-  return WrapEnvelope(P2pMessageType::kAbort, abort.version, abort.flags, abort.session_id,
+  return WrapEnvelope(MessageType::kAbort, abort.version, abort.flags, abort.session_id,
                       std::move(body));
 }
 
-Result<P2pAbort> DecodeP2pAbort(std::span<const std::uint8_t> bytes) {
+Result<Abort> DecodeP2pAbort(std::span<const std::uint8_t> bytes) {
   auto env = ParseEnvelope(bytes);
   if (!env) return Error(env.error());
-  if (env->type != P2pMessageType::kAbort) return Error(UV_EINVAL);
+  if (env->type != MessageType::kAbort) return Error(UV_EINVAL);
   Reader reader(env->body);
-  P2pAbort abort;
+  Abort abort;
   abort.version = env->version;
   abort.flags = env->flags;
   abort.session_id = env->session_id;
@@ -1020,77 +1020,77 @@ Result<P2pAbort> DecodeP2pAbort(std::span<const std::uint8_t> bytes) {
   return abort;
 }
 
-Result<std::string> EncodeP2pMessage(const P2pNegotiationMessage& message) {
+Result<std::string> EncodeP2pMessage(const NegotiationMessage& message) {
   return std::visit(
       [](const auto& value) -> Result<std::string> {
         using T = std::decay_t<decltype(value)>;
-        if constexpr (std::is_same_v<T, P2pOffer>) return EncodeP2pOffer(value);
-        else if constexpr (std::is_same_v<T, P2pAnswer>) return EncodeP2pAnswer(value);
-        else if constexpr (std::is_same_v<T, P2pCandidateSignal>) {
+        if constexpr (std::is_same_v<T, Offer>) return EncodeP2pOffer(value);
+        else if constexpr (std::is_same_v<T, Answer>) return EncodeP2pAnswer(value);
+        else if constexpr (std::is_same_v<T, CandidateSignal>) {
           return EncodeP2pCandidateSignal(value);
         } else if constexpr (std::is_same_v<T, P2pSelect>) return EncodeP2pSelect(value);
-        else if constexpr (std::is_same_v<T, P2pCommit>) return EncodeP2pCommit(value);
+        else if constexpr (std::is_same_v<T, Commit>) return EncodeP2pCommit(value);
         else return EncodeP2pAbort(value);
       },
       message);
 }
 
-Result<P2pNegotiationMessage> DecodeP2pMessage(std::span<const std::uint8_t> bytes) {
+Result<NegotiationMessage> DecodeP2pMessage(std::span<const std::uint8_t> bytes) {
   auto type = PeekP2pMessageType(bytes);
   if (!type) return Error(type.error());
   switch (*type) {
-    case P2pMessageType::kOffer: {
+    case MessageType::kOffer: {
       auto value = DecodeP2pOffer(bytes);
       if (!value) return Error(value.error());
-      return P2pNegotiationMessage{std::move(*value)};
+      return NegotiationMessage{std::move(*value)};
     }
-    case P2pMessageType::kAnswer: {
+    case MessageType::kAnswer: {
       auto value = DecodeP2pAnswer(bytes);
       if (!value) return Error(value.error());
-      return P2pNegotiationMessage{std::move(*value)};
+      return NegotiationMessage{std::move(*value)};
     }
-    case P2pMessageType::kCandidate: {
+    case MessageType::kCandidate: {
       auto value = DecodeP2pCandidateSignal(bytes);
       if (!value) return Error(value.error());
-      return P2pNegotiationMessage{std::move(*value)};
+      return NegotiationMessage{std::move(*value)};
     }
-    case P2pMessageType::kSelect: {
+    case MessageType::kSelect: {
       auto value = DecodeP2pSelect(bytes);
       if (!value) return Error(value.error());
-      return P2pNegotiationMessage{std::move(*value)};
+      return NegotiationMessage{std::move(*value)};
     }
-    case P2pMessageType::kCommit: {
+    case MessageType::kCommit: {
       auto value = DecodeP2pCommit(bytes);
       if (!value) return Error(value.error());
-      return P2pNegotiationMessage{std::move(*value)};
+      return NegotiationMessage{std::move(*value)};
     }
-    case P2pMessageType::kAbort: {
+    case MessageType::kAbort: {
       auto value = DecodeP2pAbort(bytes);
       if (!value) return Error(value.error());
-      return P2pNegotiationMessage{std::move(*value)};
+      return NegotiationMessage{std::move(*value)};
     }
   }
   return Error(UV_ENOTSUP);
 }
 
-Result<P2pMessageType> PeekP2pMessageType(std::span<const std::uint8_t> bytes) {
+Result<MessageType> PeekP2pMessageType(std::span<const std::uint8_t> bytes) {
   if (bytes.size() < kEnvelopeHeader) return Error(UV_EINVAL);
   if (std::memcmp(bytes.data(), kMagic, sizeof(kMagic)) != 0) return Error(UV_EINVAL);
   if (bytes[4] != kP2pNegotiationVersion) return Error(UV_ENOTSUP);
   const std::uint8_t type = bytes[5];
-  if (type < static_cast<std::uint8_t>(P2pMessageType::kOffer) ||
-      type > static_cast<std::uint8_t>(P2pMessageType::kAbort)) {
+  if (type < static_cast<std::uint8_t>(MessageType::kOffer) ||
+      type > static_cast<std::uint8_t>(MessageType::kAbort)) {
     return Error(UV_ENOTSUP);
   }
-  return static_cast<P2pMessageType>(type);
+  return static_cast<MessageType>(type);
 }
 
 bool IsP2pNegotiationMessage(std::span<const std::uint8_t> bytes) noexcept {
   return bytes.size() >= 4 && std::memcmp(bytes.data(), kMagic, sizeof(kMagic)) == 0;
 }
 
-Result<std::string> EncodeP2pTranscript(const P2pOffer& offer, const P2pAnswer& answer,
-                                        const P2pSelect& select, const P2pCommit& commit) {
+Result<std::string> EncodeP2pTranscript(const Offer& offer, const Answer& answer,
+                                        const P2pSelect& select, const Commit& commit) {
   auto eo = EncodeP2pOffer(offer);
   if (!eo) return Error(eo.error());
   auto ea = EncodeP2pAnswer(answer);
@@ -1109,58 +1109,58 @@ Result<std::string> EncodeP2pTranscript(const P2pOffer& offer, const P2pAnswer& 
   return out;
 }
 
-P2pNegotiationMachine::P2pNegotiationMachine(std::uint64_t session_id, bool initiator,
-                                             P2pNegotiationTimeouts timeouts)
+NegotiationMachine::NegotiationMachine(std::uint64_t session_id, bool initiator,
+                                             NegotiationTimeouts timeouts)
     : session_id_(session_id), initiator_(initiator), timeouts_(timeouts) {
   created_ms_ = MonotonicNanos() / 1'000'000ull;
   deadline_ms_ = created_ms_ + static_cast<std::uint64_t>(timeouts_.handshake.count());
   phase_deadline_ms_ = created_ms_ + static_cast<std::uint64_t>(timeouts_.offer_answer.count());
 }
 
-Result<std::shared_ptr<P2pNegotiationMachine>> P2pNegotiationMachine::Create(
-    std::uint64_t session_id, bool initiator, P2pNegotiationTimeouts timeouts) {
+Result<std::shared_ptr<NegotiationMachine>> NegotiationMachine::Create(
+    std::uint64_t session_id, bool initiator, NegotiationTimeouts timeouts) {
   if (session_id == 0) return Error(UV_EINVAL);
   if (timeouts.offer_answer.count() <= 0 || timeouts.committing.count() <= 0 ||
       timeouts.handshake.count() <= 0) {
     return Error(UV_EINVAL);
   }
-  return std::shared_ptr<P2pNegotiationMachine>(
-      new P2pNegotiationMachine(session_id, initiator, timeouts));
+  return std::shared_ptr<NegotiationMachine>(
+      new NegotiationMachine(session_id, initiator, timeouts));
 }
 
-bool P2pNegotiationMachine::terminal() const noexcept {
-  return state_ == P2pNegotiationState::kFailed || state_ == P2pNegotiationState::kClosed ||
-         state_ == P2pNegotiationState::kCommitted;
+bool NegotiationMachine::terminal() const noexcept {
+  return state_ == NegotiationState::kFailed || state_ == NegotiationState::kClosed ||
+         state_ == NegotiationState::kCommitted;
 }
 
-P2pTransition P2pNegotiationMachine::Make(P2pTransitionKind kind) const noexcept {
-  if (observer_ && kind == P2pTransitionKind::kAccepted) {
-    P2pObservedEvent phase;
-    phase.type = P2pObservedEventType::kNegotiationPhase;
-    phase.success = state_ != P2pNegotiationState::kFailed &&
-                    state_ != P2pNegotiationState::kClosed;
+Transition NegotiationMachine::Make(TransitionKind kind) const noexcept {
+  if (observer_ && kind == TransitionKind::kAccepted) {
+    ObservedEvent phase;
+    phase.type = ObservedEventType::kNegotiationPhase;
+    phase.success = state_ != NegotiationState::kFailed &&
+                    state_ != NegotiationState::kClosed;
     phase.value = static_cast<std::uint32_t>(state_);
     phase.status = last_error_;
     EmitP2pEvent(observer_, phase);
-    if (state_ == P2pNegotiationState::kSelected && select_) {
-      P2pObservedEvent selected;
-      selected.type = P2pObservedEventType::kNegotiationSelectedMode;
+    if (state_ == NegotiationState::kSelected && select_) {
+      ObservedEvent selected;
+      selected.type = ObservedEventType::kNegotiationSelectedMode;
       selected.success = true;
       selected.value = static_cast<std::uint32_t>(select_->mode);
       selected.target = static_cast<std::uint32_t>(select_->security);
       EmitP2pEvent(observer_, selected);
     }
   }
-  return P2pTransition{kind, state_};
+  return Transition{kind, state_};
 }
 
-void P2pNegotiationMachine::TouchDeadline(std::chrono::milliseconds phase) {
+void NegotiationMachine::TouchDeadline(std::chrono::milliseconds phase) {
   const std::uint64_t now = MonotonicNanos() / 1'000'000ull;
   const std::uint64_t phase_deadline = now + static_cast<std::uint64_t>(phase.count());
   phase_deadline_ms_ = std::min(deadline_ms_, phase_deadline);
 }
 
-bool P2pNegotiationMachine::HasOfferCandidate(std::uint16_t id) const noexcept {
+bool NegotiationMachine::HasOfferCandidate(std::uint16_t id) const noexcept {
   if (!offer_) return false;
   for (const auto& c : offer_->candidates) {
     if (c.id == id) return true;
@@ -1168,7 +1168,7 @@ bool P2pNegotiationMachine::HasOfferCandidate(std::uint16_t id) const noexcept {
   return false;
 }
 
-bool P2pNegotiationMachine::HasAnswerCandidate(std::uint16_t id) const noexcept {
+bool NegotiationMachine::HasAnswerCandidate(std::uint16_t id) const noexcept {
   if (!answer_) return false;
   for (const auto& c : answer_->candidates) {
     if (c.id == id) return true;
@@ -1176,83 +1176,83 @@ bool P2pNegotiationMachine::HasAnswerCandidate(std::uint16_t id) const noexcept 
   return false;
 }
 
-Result<P2pTransition> P2pNegotiationMachine::SendOffer(const P2pOffer& offer) {
+Result<Transition> NegotiationMachine::SendOffer(const Offer& offer) {
   if (!initiator_) return Error(UV_EPERM);
   if (offer.version != kP2pNegotiationVersion) return Error(UV_ENOTSUP);
   if (offer.session_id != session_id_ || offer.session_id == 0) return Error(UV_EINVAL);
-  if (state_ != P2pNegotiationState::kIdle) return Error(UV_EPROTO);
+  if (state_ != NegotiationState::kIdle) return Error(UV_EPROTO);
   offer_ = offer;
-  state_ = P2pNegotiationState::kOfferSent;
+  state_ = NegotiationState::kOfferSent;
   TouchDeadline(timeouts_.offer_answer);
-  return Make(P2pTransitionKind::kAccepted);
+  return Make(TransitionKind::kAccepted);
 }
 
-Result<P2pTransition> P2pNegotiationMachine::ReceiveOffer(const P2pOffer& offer) {
+Result<Transition> NegotiationMachine::ReceiveOffer(const Offer& offer) {
   if (initiator_) return Error(UV_EPERM);
   if (offer.version != kP2pNegotiationVersion) return Error(UV_ENOTSUP);
   if (offer.session_id != session_id_ || offer.session_id == 0) return Error(UV_EINVAL);
-  if (state_ == P2pNegotiationState::kOfferReceived ||
-      state_ == P2pNegotiationState::kAnswerSent || state_ == P2pNegotiationState::kSelected ||
-      state_ == P2pNegotiationState::kCommitted) {
+  if (state_ == NegotiationState::kOfferReceived ||
+      state_ == NegotiationState::kAnswerSent || state_ == NegotiationState::kSelected ||
+      state_ == NegotiationState::kCommitted) {
     if (offer_ && offer_->session_id == offer.session_id && offer_->nonce == offer.nonce) {
-      return Make(P2pTransitionKind::kDuplicate);
+      return Make(TransitionKind::kDuplicate);
     }
     return Error(UV_EPROTO);
   }
-  if (state_ != P2pNegotiationState::kIdle) return Error(UV_EPROTO);
+  if (state_ != NegotiationState::kIdle) return Error(UV_EPROTO);
   offer_ = offer;
-  state_ = P2pNegotiationState::kOfferReceived;
+  state_ = NegotiationState::kOfferReceived;
   TouchDeadline(timeouts_.offer_answer);
-  return Make(P2pTransitionKind::kAccepted);
+  return Make(TransitionKind::kAccepted);
 }
 
-Result<P2pTransition> P2pNegotiationMachine::SendAnswer(const P2pAnswer& answer) {
+Result<Transition> NegotiationMachine::SendAnswer(const Answer& answer) {
   if (initiator_) return Error(UV_EPERM);
   if (answer.version != kP2pNegotiationVersion) return Error(UV_ENOTSUP);
   if (answer.session_id != session_id_ || answer.session_id == 0) return Error(UV_EINVAL);
   if (!offer_ || answer.nonce != offer_->nonce) return Error(UV_EPROTO);
-  if (state_ != P2pNegotiationState::kOfferReceived) return Error(UV_EPROTO);
+  if (state_ != NegotiationState::kOfferReceived) return Error(UV_EPROTO);
   answer_ = answer;
-  state_ = P2pNegotiationState::kAnswerSent;
+  state_ = NegotiationState::kAnswerSent;
   TouchDeadline(timeouts_.committing);
-  return Make(P2pTransitionKind::kAccepted);
+  return Make(TransitionKind::kAccepted);
 }
 
-Result<P2pTransition> P2pNegotiationMachine::ReceiveAnswer(const P2pAnswer& answer) {
+Result<Transition> NegotiationMachine::ReceiveAnswer(const Answer& answer) {
   if (!initiator_) return Error(UV_EPERM);
   if (answer.version != kP2pNegotiationVersion) return Error(UV_ENOTSUP);
   if (answer.session_id != session_id_ || answer.session_id == 0) return Error(UV_EINVAL);
   if (!offer_ || answer.nonce != offer_->nonce) return Error(UV_EPROTO);
-  if (state_ == P2pNegotiationState::kAnswerReceived || state_ == P2pNegotiationState::kSelected ||
-      state_ == P2pNegotiationState::kCommitted) {
-    if (answer_ && answer_->nonce == answer.nonce) return Make(P2pTransitionKind::kDuplicate);
+  if (state_ == NegotiationState::kAnswerReceived || state_ == NegotiationState::kSelected ||
+      state_ == NegotiationState::kCommitted) {
+    if (answer_ && answer_->nonce == answer.nonce) return Make(TransitionKind::kDuplicate);
     return Error(UV_EPROTO);
   }
-  if (state_ != P2pNegotiationState::kOfferSent) return Error(UV_EPROTO);
+  if (state_ != NegotiationState::kOfferSent) return Error(UV_EPROTO);
   answer_ = answer;
-  state_ = P2pNegotiationState::kAnswerReceived;
+  state_ = NegotiationState::kAnswerReceived;
   TouchDeadline(timeouts_.committing);
-  return Make(P2pTransitionKind::kAccepted);
+  return Make(TransitionKind::kAccepted);
 }
 
-Result<P2pTransition> P2pNegotiationMachine::ReceiveCandidate(
-    const P2pCandidateSignal& candidate) {
+Result<Transition> NegotiationMachine::ReceiveCandidate(
+    const CandidateSignal& candidate) {
   if (candidate.version != kP2pNegotiationVersion) return Error(UV_ENOTSUP);
   if (candidate.session_id != session_id_ || candidate.session_id == 0) return Error(UV_EINVAL);
-  if (state_ == P2pNegotiationState::kFailed || state_ == P2pNegotiationState::kClosed) {
+  if (state_ == NegotiationState::kFailed || state_ == NegotiationState::kClosed) {
     return Error(UV_EPROTO);
   }
-  if (state_ == P2pNegotiationState::kIdle) return Error(UV_EPROTO);
-  return Make(P2pTransitionKind::kAccepted);
+  if (state_ == NegotiationState::kIdle) return Error(UV_EPROTO);
+  return Make(TransitionKind::kAccepted);
 }
 
-Result<P2pTransition> P2pNegotiationMachine::SendSelect(const P2pSelect& select) {
+Result<Transition> NegotiationMachine::SendSelect(const P2pSelect& select) {
   if (!initiator_) return Error(UV_EPERM);
   if (select.version != kP2pNegotiationVersion) return Error(UV_ENOTSUP);
   if (select.session_id != session_id_ || select.session_id == 0) return Error(UV_EINVAL);
-  if (state_ != P2pNegotiationState::kAnswerReceived) return Error(UV_EPROTO);
+  if (state_ != NegotiationState::kAnswerReceived) return Error(UV_EPROTO);
   if (!offer_ || !answer_) return Error(UV_EPROTO);
-  if (select.mode == P2pDataMode::kNone) return Error(UV_ENOTSUP);
+  if (select.mode == DataMode::kNone) return Error(UV_ENOTSUP);
   if (!HasOfferCandidate(select.local_candidate_id) ||
       !HasAnswerCandidate(select.remote_candidate_id)) {
     return Error(UV_EINVAL);
@@ -1262,24 +1262,24 @@ Result<P2pTransition> P2pNegotiationMachine::SendSelect(const P2pSelect& select)
       select.remote_candidate_id;
   if (select.path_id != expected) return Error(UV_EINVAL);
   select_ = select;
-  state_ = P2pNegotiationState::kSelected;
+  state_ = NegotiationState::kSelected;
   TouchDeadline(timeouts_.committing);
-  return Make(P2pTransitionKind::kAccepted);
+  return Make(TransitionKind::kAccepted);
 }
 
-Result<P2pTransition> P2pNegotiationMachine::ReceiveSelect(const P2pSelect& select) {
+Result<Transition> NegotiationMachine::ReceiveSelect(const P2pSelect& select) {
   if (initiator_) return Error(UV_EPERM);
   if (select.version != kP2pNegotiationVersion) return Error(UV_ENOTSUP);
   if (select.session_id != session_id_ || select.session_id == 0) return Error(UV_EINVAL);
-  if (state_ == P2pNegotiationState::kSelected || state_ == P2pNegotiationState::kCommitted) {
+  if (state_ == NegotiationState::kSelected || state_ == NegotiationState::kCommitted) {
     if (select_ && select_->path_id == select.path_id && select_->mode == select.mode) {
-      return Make(P2pTransitionKind::kDuplicate);
+      return Make(TransitionKind::kDuplicate);
     }
     return Error(UV_EPROTO);
   }
-  if (state_ != P2pNegotiationState::kAnswerSent) return Error(UV_EPROTO);
+  if (state_ != NegotiationState::kAnswerSent) return Error(UV_EPROTO);
   if (!offer_ || !answer_) return Error(UV_EPROTO);
-  if (select.mode == P2pDataMode::kNone) return Error(UV_ENOTSUP);
+  if (select.mode == DataMode::kNone) return Error(UV_ENOTSUP);
   if (!HasOfferCandidate(select.local_candidate_id) ||
       !HasAnswerCandidate(select.remote_candidate_id)) {
     return Error(UV_EINVAL);
@@ -1289,76 +1289,76 @@ Result<P2pTransition> P2pNegotiationMachine::ReceiveSelect(const P2pSelect& sele
       select.remote_candidate_id;
   if (select.path_id != expected) return Error(UV_EINVAL);
   select_ = select;
-  state_ = P2pNegotiationState::kSelected;
+  state_ = NegotiationState::kSelected;
   TouchDeadline(timeouts_.committing);
-  return Make(P2pTransitionKind::kAccepted);
+  return Make(TransitionKind::kAccepted);
 }
 
-Result<P2pTransition> P2pNegotiationMachine::SendCommit(const P2pCommit& commit) {
+Result<Transition> NegotiationMachine::SendCommit(const Commit& commit) {
   if (initiator_) return Error(UV_EPERM);
   if (commit.version != kP2pNegotiationVersion) return Error(UV_ENOTSUP);
   if (commit.session_id != session_id_ || commit.session_id == 0) return Error(UV_EINVAL);
-  if (state_ != P2pNegotiationState::kSelected || !select_) return Error(UV_EPROTO);
+  if (state_ != NegotiationState::kSelected || !select_) return Error(UV_EPROTO);
   if (commit.path_id != select_->path_id || commit.mode != select_->mode ||
       commit.transport != select_->transport || commit.security != select_->security) {
     return Error(UV_EINVAL);
   }
   commit_ = commit;
-  state_ = P2pNegotiationState::kCommitted;
-  return Make(P2pTransitionKind::kAccepted);
+  state_ = NegotiationState::kCommitted;
+  return Make(TransitionKind::kAccepted);
 }
 
-Result<P2pTransition> P2pNegotiationMachine::ReceiveCommit(const P2pCommit& commit) {
+Result<Transition> NegotiationMachine::ReceiveCommit(const Commit& commit) {
   if (!initiator_) return Error(UV_EPERM);
   if (commit.version != kP2pNegotiationVersion) return Error(UV_ENOTSUP);
   if (commit.session_id != session_id_ || commit.session_id == 0) return Error(UV_EINVAL);
-  if (state_ == P2pNegotiationState::kCommitted) {
+  if (state_ == NegotiationState::kCommitted) {
     if (commit_ && commit_->path_id == commit.path_id && commit_->conv == commit.conv &&
         commit_->session_tag == commit.session_tag) {
-      return Make(P2pTransitionKind::kDuplicate);
+      return Make(TransitionKind::kDuplicate);
     }
     return Error(UV_EPROTO);
   }
-  if (state_ != P2pNegotiationState::kSelected || !select_) return Error(UV_EPROTO);
+  if (state_ != NegotiationState::kSelected || !select_) return Error(UV_EPROTO);
   if (commit.path_id != select_->path_id || commit.mode != select_->mode ||
       commit.transport != select_->transport || commit.security != select_->security) {
     return Error(UV_EINVAL);
   }
   commit_ = commit;
-  state_ = P2pNegotiationState::kCommitted;
-  return Make(P2pTransitionKind::kAccepted);
+  state_ = NegotiationState::kCommitted;
+  return Make(TransitionKind::kAccepted);
 }
 
-Result<P2pTransition> P2pNegotiationMachine::ReceiveAbort(const P2pAbort& abort) {
+Result<Transition> NegotiationMachine::ReceiveAbort(const Abort& abort) {
   if (abort.version != kP2pNegotiationVersion) return Error(UV_ENOTSUP);
   if (abort.session_id != session_id_ || abort.session_id == 0) return Error(UV_EINVAL);
-  if (state_ == P2pNegotiationState::kFailed || state_ == P2pNegotiationState::kClosed) {
-    return Make(P2pTransitionKind::kDuplicate);
+  if (state_ == NegotiationState::kFailed || state_ == NegotiationState::kClosed) {
+    return Make(TransitionKind::kDuplicate);
   }
   last_error_ = abort.error_code != 0 ? abort.error_code : UV_ECANCELED;
-  state_ = P2pNegotiationState::kFailed;
-  return Make(P2pTransitionKind::kAccepted);
+  state_ = NegotiationState::kFailed;
+  return Make(TransitionKind::kAccepted);
 }
 
-Result<P2pTransition> P2pNegotiationMachine::Cancel() {
-  if (state_ == P2pNegotiationState::kClosed) return Make(P2pTransitionKind::kDuplicate);
-  if (state_ == P2pNegotiationState::kCommitted) return Error(UV_EPROTO);
+Result<Transition> NegotiationMachine::Cancel() {
+  if (state_ == NegotiationState::kClosed) return Make(TransitionKind::kDuplicate);
+  if (state_ == NegotiationState::kCommitted) return Error(UV_EPROTO);
   last_error_ = UV_ECANCELED;
-  state_ = P2pNegotiationState::kClosed;
-  return Make(P2pTransitionKind::kAccepted);
+  state_ = NegotiationState::kClosed;
+  return Make(TransitionKind::kAccepted);
 }
 
-Result<P2pTransition> P2pNegotiationMachine::Expire(std::uint64_t now_ms) {
-  if (state_ == P2pNegotiationState::kCommitted || state_ == P2pNegotiationState::kFailed ||
-      state_ == P2pNegotiationState::kClosed) {
-    return Make(P2pTransitionKind::kIgnored);
+Result<Transition> NegotiationMachine::Expire(std::uint64_t now_ms) {
+  if (state_ == NegotiationState::kCommitted || state_ == NegotiationState::kFailed ||
+      state_ == NegotiationState::kClosed) {
+    return Make(TransitionKind::kIgnored);
   }
   if (now_ms >= deadline_ms_ || now_ms >= phase_deadline_ms_) {
     last_error_ = UV_ETIMEDOUT;
-    state_ = P2pNegotiationState::kFailed;
-    return Make(P2pTransitionKind::kAccepted);
+    state_ = NegotiationState::kFailed;
+    return Make(TransitionKind::kAccepted);
   }
-  return Make(P2pTransitionKind::kIgnored);
+  return Make(TransitionKind::kIgnored);
 }
 
 }  // namespace uvpp

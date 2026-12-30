@@ -17,6 +17,7 @@
 #include <uvpp/core/context.h>
 #include <uvpp/core/coro_io.h>
 #include <uvpp/core/error.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/export.h>
 #include <uvpp/core/go.h>
 #include <uvpp/core/handle.h>

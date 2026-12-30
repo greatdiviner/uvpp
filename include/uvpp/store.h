@@ -1,4 +1,6 @@
 // uvpp store module umbrella header.
+//
+// SPDX-License-Identifier: MIT
 // Include this to mark the module; the optional store clients are plugins and
 // are pulled in explicitly from their own headers:
 //

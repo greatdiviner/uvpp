@@ -17,7 +17,7 @@
 #include <uvpp/observability/metric_sink.h>
 #include <uvpp/store/redis/redis_connection.h>
 #include <uvpp/store/redis/redis_pool.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 
 #include <cstddef>
 #include <memory>

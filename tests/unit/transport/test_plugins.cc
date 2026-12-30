@@ -14,6 +14,7 @@
 #include <uvpp/core/mock_stream.h>
 #include <uvpp/p2p/p2p_mux.h>
 #include <uvpp/uvpp.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include "test_framework.h"
 #include "test_support.h"
@@ -896,8 +897,8 @@ Task<void> TcpCancelScript(ScriptOut* out, SlowState* slow) {
 struct P2pPumpState {
   std::deque<std::vector<std::byte>> to_a;
   std::deque<std::vector<std::byte>> to_b;
-  std::shared_ptr<uvpp::transport::P2pStreamAdapter> a;
-  std::shared_ptr<uvpp::transport::P2pStreamAdapter> b;
+  std::shared_ptr<uvpp::transport::StreamAdapter> a;
+  std::shared_ptr<uvpp::transport::StreamAdapter> b;
   std::atomic<bool> stop{false};
 };
 
@@ -950,8 +951,8 @@ Task<void> P2pRpcScript(ScriptOut* out, SlowState* slow) {
     state.to_a.emplace_back(datagram.begin(), datagram.end());
     return uvpp::Result<void>{};
   };
-  auto a = uvpp::transport::P2pStreamAdapter::Create(mux_a, *opened, loop, send_a);
-  auto b = uvpp::transport::P2pStreamAdapter::Create(mux_b, *accepted, loop, send_b);
+  auto a = uvpp::transport::StreamAdapter::Create(mux_a, *opened, loop, send_a);
+  auto b = uvpp::transport::StreamAdapter::Create(mux_b, *accepted, loop, send_b);
   if (!a || !b) SCRIPT_FAIL(out, 4);
   state.a = *a;
   state.b = *b;

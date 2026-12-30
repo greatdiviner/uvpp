@@ -1,5 +1,7 @@
 // uvpp - signaling 集群化（S6）：路由表 / 消息总线 / 共享离线队列 / 优雅排空。
 //
+// SPDX-License-Identifier: MIT
+//
 // 设计取舍见 docs/DESIGN.md「S6 落地」与 docs/PLAN-PCDN-SERVICES.md §3.6。
 //
 // 这一层把 `signaling::ClusterRouter`（`signaling_router.h` 已经给出的"台账 + 对端链路"）

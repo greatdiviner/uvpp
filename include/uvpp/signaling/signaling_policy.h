@@ -1,5 +1,7 @@
 // uvpp - signaling::PolicyService（业务策略：放行、配额、紧急阻断、兜底中继）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 设计取舍见 docs/DESIGN.md §17.41。这里的核心判断是：
 //
 //   1. **策略必须结构化**。`kPolicy` 在协议里是"不透明字节"，但"不透明"最终一定会
@@ -10,6 +12,8 @@
 //      节点的内存。`PolicyStore` 只给契约，`MemoryPolicyStore` 是单机实现。
 //   3. **阻断是双边的**。服务端拒绝协商（`NegotiationService` 查 `IsBlocked`）之外，还要
 //      把名单下发给客户端（`Push`），否则客户端会一直重试一个注定被拒的对端。
+//
+// SPDX-License-Identifier: MIT
 
 #pragma once
 

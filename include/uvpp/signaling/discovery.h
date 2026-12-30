@@ -33,7 +33,7 @@ namespace uvpp {
 class Resolver;
 class DnsCache;
 
-namespace transport {
+namespace signaling {
 
 /// One node as reported by a discovery provider.  `address` is a literal IP or
 /// a host name; resolving/dialing is left to the transport layer.
@@ -181,6 +181,19 @@ class UVPP_API Discovery final : public std::enable_shared_from_this<Discovery> 
   std::vector<ChangeCallback> observers_;
 };
 
+}  // namespace signaling
+
+// Compatibility aliases for the original (misplaced) transport namespace.
+namespace transport {
+using signaling::Discovery;
+using signaling::DiscoveryNode;
+using signaling::DiscoverySnapshot;
+using signaling::DiscoveryOptions;
+using signaling::DiscoveryStats;
+using signaling::NodeProvider;
+using signaling::StaticNodeProvider;
+using signaling::CallbackNodeProvider;
+using signaling::DnsNodeProvider;
 }  // namespace transport
 }  // namespace uvpp
 

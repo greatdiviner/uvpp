@@ -104,7 +104,7 @@ struct KcpOptions {
 /// Name used by everything before 3.21.0. Kept so existing code compiles; new
 /// code should say `KcpOptions`, because every other knobs struct in the library
 /// is `XxxOptions` (docs/DESIGN.md, "Entry-point contract").
-using KcpConfig = KcpOptions;
+using KcpConfig [[deprecated("use KcpOptions")]] = KcpOptions;
 
 /// A snapshot of the ARQ state, cheap enough to log once a second.
 struct KcpStats {

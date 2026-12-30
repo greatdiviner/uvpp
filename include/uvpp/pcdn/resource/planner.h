@@ -1,5 +1,7 @@
 // uvpp - pcdn::resource::Planner：部署任务规划（纯函数，无 IO，S5）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 输入：热度 TopN 候选块 + 现有副本 + 节点画像（zone / 在线 / 容量 / 负载 / 优先级 / RTT）+ 目标冗余度 R。
 // 输出：`DeployTask{ task_id, group, target_node, source_nodes[], priority, deadline_unix_ms }` 列表。
 //

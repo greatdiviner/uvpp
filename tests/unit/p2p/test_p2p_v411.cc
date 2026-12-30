@@ -28,8 +28,8 @@ std::span<const std::uint8_t> Bytes(const std::string& s) {
                                        s.size());
 }
 
-P2pSocketSpec MakeSpec(std::string name, UdpSocketRole role) {
-  P2pSocketSpec spec;
+SocketSpec MakeSpec(std::string name, UdpSocketRole role) {
+  SocketSpec spec;
   spec.name = std::move(name);
   spec.role = role;
   spec.options.bind_address = Endpoint::LoopbackIpv4(0);
@@ -48,9 +48,9 @@ UVPP_TEST(p2p_v411, multi_socket_group_defaults_and_validation) {
   LoopThread thread("uvpp.p2p.v411.defaults");
   CHECK_EQ(thread.Start(), 0);
 
-  std::shared_ptr<P2pSocketGroup> group;
+  std::shared_ptr<SocketGroup> group;
   CHECK_TRUE(thread.RunInLoopSync([&]() {
-    auto created = P2pSocketGroup::Create(thread.loop());
+    auto created = SocketGroup::Create(thread.loop());
     CHECK(created.has_value());
     group = *created;
     CHECK_EQ(group->socket_count(), 1u);
@@ -64,27 +64,27 @@ UVPP_TEST(p2p_v411, multi_socket_group_defaults_and_validation) {
     CHECK(group->Control()->bound());
     CHECK(group->Control()->port() != 0);
 
-    P2pSocketGroupOptions bad;
+    SocketGroupOptions bad;
     bad.max_sockets = 0;
-    CHECK_EQ(P2pSocketGroup::Create(thread.loop(), bad).error(), UV_EINVAL);
+    CHECK_EQ(SocketGroup::Create(thread.loop(), bad).error(), UV_EINVAL);
     bad.max_sockets = kP2pSocketGroupHardMaxSockets + 1;
-    CHECK_EQ(P2pSocketGroup::Create(thread.loop(), bad).error(), UV_EINVAL);
+    CHECK_EQ(SocketGroup::Create(thread.loop(), bad).error(), UV_EINVAL);
 
     // Explicit lists must contain exactly one control socket.
-    P2pSocketGroupOptions no_control;
+    SocketGroupOptions no_control;
     no_control.sockets.push_back(MakeSpec("data", UdpSocketRole::kData));
-    CHECK_EQ(P2pSocketGroup::Create(thread.loop(), no_control).error(), UV_EINVAL);
-    P2pSocketGroupOptions two_controls;
+    CHECK_EQ(SocketGroup::Create(thread.loop(), no_control).error(), UV_EINVAL);
+    SocketGroupOptions two_controls;
     two_controls.sockets.push_back(MakeSpec("c1", UdpSocketRole::kControl));
     two_controls.sockets.push_back(MakeSpec("c2", UdpSocketRole::kControl));
-    CHECK_EQ(P2pSocketGroup::Create(thread.loop(), two_controls).error(), UV_EINVAL);
-    P2pSocketGroupOptions too_many;
+    CHECK_EQ(SocketGroup::Create(thread.loop(), two_controls).error(), UV_EINVAL);
+    SocketGroupOptions too_many;
     too_many.max_sockets = 2;
     too_many.sockets.push_back(MakeSpec("control", UdpSocketRole::kControl));
     too_many.sockets.push_back(MakeSpec("d1", UdpSocketRole::kData));
     too_many.sockets.push_back(MakeSpec("d2", UdpSocketRole::kData));
-    CHECK_EQ(P2pSocketGroup::Create(thread.loop(), too_many).error(), UV_ENOSPC);
-    CHECK_EQ(P2pSocketGroup::Create(nullptr).error(), UV_EINVAL);
+    CHECK_EQ(SocketGroup::Create(thread.loop(), too_many).error(), UV_ENOSPC);
+    CHECK_EQ(SocketGroup::Create(nullptr).error(), UV_EINVAL);
 
     group->Close();
     CHECK(group->closed());
@@ -109,10 +109,10 @@ UVPP_TEST(p2p_v411, multi_socket_group_add_remove_collision_and_callbacks) {
   std::vector<std::uint16_t> selected_ports;
   int per_socket_calls = 0;
   std::shared_ptr<UdpMainSocket> data_socket;
-  std::shared_ptr<P2pSocketGroup> group;
+  std::shared_ptr<SocketGroup> group;
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
-    P2pSocketGroupOptions options;
+    SocketGroupOptions options;
     options.sockets.push_back(MakeSpec("control", UdpSocketRole::kControl));
     options.on_port_selected = [&](std::string_view name, UdpSocketRole role,
                                    std::uint16_t port) {
@@ -120,7 +120,7 @@ UVPP_TEST(p2p_v411, multi_socket_group_add_remove_collision_and_callbacks) {
       selected_roles.push_back(role);
       selected_ports.push_back(port);
     };
-    auto created = P2pSocketGroup::Create(thread.loop(), std::move(options));
+    auto created = SocketGroup::Create(thread.loop(), std::move(options));
     CHECK(created.has_value());
     group = *created;
     CHECK_EQ(group->socket_count(), 1u);
@@ -178,11 +178,11 @@ UVPP_TEST(p2p_v411, multi_socket_group_add_remove_collision_and_callbacks) {
     CHECK_EQ(group->socket_count(), 3u);
 
     // A group at max_sockets rejects further additions.
-    P2pSocketGroupOptions small;
+    SocketGroupOptions small;
     small.max_sockets = 2;
     small.sockets.push_back(MakeSpec("control", UdpSocketRole::kControl));
     small.sockets.push_back(MakeSpec("data", UdpSocketRole::kData));
-    auto full = P2pSocketGroup::Create(thread.loop(), std::move(small));
+    auto full = SocketGroup::Create(thread.loop(), std::move(small));
     CHECK(full.has_value());
     CHECK((*full)->socket_count() == 2u);
     CHECK_EQ((*full)->AddSocket(MakeSpec("extra", UdpSocketRole::kAux)).error(), UV_ENOSPC);
@@ -193,7 +193,7 @@ UVPP_TEST(p2p_v411, multi_socket_group_add_remove_collision_and_callbacks) {
   // while the control socket remains untouched.
   const bool drained = thread.RunInLoopSync([&]() {
 #if defined(UVPP_HAS_P2P_KCP) && UVPP_HAS_P2P_KCP
-    auto hub = P2pKcpHub::Create(thread.loop(), data_socket);
+    auto hub = KcpHub::Create(thread.loop(), data_socket);
     CHECK(hub.has_value());
     CHECK((*hub)->loop() == thread.loop());
 #endif
@@ -214,13 +214,13 @@ UVPP_TEST(p2p_v411, multi_socket_group_sinks_send_isolation_and_stats) {
   std::atomic<int> data_rx{0};
   std::atomic<int> control_rx{0};
   std::string data_payload;
-  std::shared_ptr<P2pSocketGroup> group;
+  std::shared_ptr<SocketGroup> group;
   std::shared_ptr<UdpMainSocket> peer;
   CHECK_TRUE(thread.RunInLoopSync([&]() {
-    P2pSocketGroupOptions options;
+    SocketGroupOptions options;
     options.sockets.push_back(MakeSpec("control", UdpSocketRole::kControl));
     options.sockets.push_back(MakeSpec("data", UdpSocketRole::kData));
-    auto created = P2pSocketGroup::Create(thread.loop(), std::move(options));
+    auto created = SocketGroup::Create(thread.loop(), std::move(options));
     CHECK(created.has_value());
     group = *created;
     UdpMainSocketOptions peer_options;

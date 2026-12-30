@@ -64,7 +64,7 @@ std::chrono::milliseconds BackoffDelay(std::chrono::milliseconds initial,
 }
 
 struct CandidateOutcome {
-  SignalingTransportKind kind = SignalingTransportKind::kQuic;
+  TransportKind kind = TransportKind::kQuic;
   std::shared_ptr<Stream> stream;
   int error = 0;
 };
@@ -72,8 +72,8 @@ struct CandidateOutcome {
 // A free coroutine function (not a capturing lambda): every argument is copied
 // into the coroutine frame, so nothing dangles across suspension points.
 Task<void> RunCandidate(Loop* loop, SignalingEndpoint endpoint,
-                        std::chrono::milliseconds connect_timeout, SignalingTransportKind kind,
-                        std::chrono::milliseconds delay, SignalingDialFn dial_fun,
+                        std::chrono::milliseconds connect_timeout, TransportKind kind,
+                        std::chrono::milliseconds delay, DialFn dial_fun,
                         std::shared_ptr<CancelSource> round_cancel,
                         std::shared_ptr<Channel<CandidateOutcome>> outcomes) {
   if (delay.count() > 0) {
@@ -107,10 +107,10 @@ Task<void> RunCandidate(Loop* loop, SignalingEndpoint endpoint,
 
 }  // namespace
 
-SignalingTransportDialers SignalingTransportDialers::Default(Loop* loop, SignalingRacePolicy policy) {
-  SignalingTransportDialers dialers;
+TransportDialers TransportDialers::Default(Loop* loop, RacePolicy policy) {
+  TransportDialers dialers;
   (void)policy;
-  dialers.quic = [loop](const SignalingEndpoint& endpoint, SignalingTransportKind kind,
+  dialers.quic = [loop](const SignalingEndpoint& endpoint, TransportKind kind,
                         CancelToken token) -> Task<Result<std::shared_ptr<Stream>>> {
     (void)kind;
     // The msquic QUIC transport is no longer shipped; signaling races only
@@ -120,7 +120,7 @@ SignalingTransportDialers SignalingTransportDialers::Default(Loop* loop, Signali
     (void)token;
     co_return Error(UV_ENOTSUP);
   };
-  dialers.tls_tcp = [loop](const SignalingEndpoint& endpoint, SignalingTransportKind kind,
+  dialers.tls_tcp = [loop](const SignalingEndpoint& endpoint, TransportKind kind,
                            CancelToken token) -> Task<Result<std::shared_ptr<Stream>>> {
     (void)kind;
 #if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS && defined(UVPP_HAS_P2P_TCP) && UVPP_HAS_P2P_TCP && \
@@ -179,7 +179,7 @@ SignalingTransportDialers SignalingTransportDialers::Default(Loop* loop, Signali
   return dialers;
 }
 
-std::optional<SignalingTransportKind> SignalingTransportCache::Lookup(
+std::optional<TransportKind> TransportCache::Lookup(
     const SignalingEndpoint& endpoint, std::int64_t now_ms) const {
   const auto it = entries_.find(CacheKey(endpoint));
   if (it == entries_.end()) return std::nullopt;
@@ -187,7 +187,7 @@ std::optional<SignalingTransportKind> SignalingTransportCache::Lookup(
   return it->second.kind;
 }
 
-void SignalingTransportCache::Store(const SignalingEndpoint& endpoint, SignalingTransportKind kind,
+void TransportCache::Store(const SignalingEndpoint& endpoint, TransportKind kind,
                                     std::int64_t now_ms, std::chrono::milliseconds ttl) {
   if (ttl.count() <= 0) {
     entries_.erase(CacheKey(endpoint));
@@ -196,43 +196,43 @@ void SignalingTransportCache::Store(const SignalingEndpoint& endpoint, Signaling
   entries_[CacheKey(endpoint)] = Entry{kind, now_ms + static_cast<std::int64_t>(ttl.count())};
 }
 
-void SignalingTransportCache::Erase(const SignalingEndpoint& endpoint) {
+void TransportCache::Erase(const SignalingEndpoint& endpoint) {
   entries_.erase(CacheKey(endpoint));
 }
 
-void SignalingTransportCache::Clear() { entries_.clear(); }
+void TransportCache::Clear() { entries_.clear(); }
 
-SignalingKeepalive::SignalingKeepalive(Loop* loop, std::shared_ptr<Stream> stream,
-                                       SignalingTransportKind kind, Options options)
+Keepalive::Keepalive(Loop* loop, std::shared_ptr<Stream> stream,
+                                       TransportKind kind, Options options)
     : loop_(loop),
       stream_(std::move(stream)),
       kind_(kind),
       options_(options),
       last_activity_ms_(NowMs()) {}
 
-Result<std::shared_ptr<SignalingKeepalive>> SignalingKeepalive::Create(
-    Loop* loop, std::shared_ptr<Stream> stream, SignalingTransportKind kind) {
+Result<std::shared_ptr<Keepalive>> Keepalive::Create(
+    Loop* loop, std::shared_ptr<Stream> stream, TransportKind kind) {
   return Create(loop, std::move(stream), kind, Options{});
 }
 
-Result<std::shared_ptr<SignalingKeepalive>> SignalingKeepalive::Create(
-    Loop* loop, std::shared_ptr<Stream> stream, SignalingTransportKind kind, Options options) {
+Result<std::shared_ptr<Keepalive>> Keepalive::Create(
+    Loop* loop, std::shared_ptr<Stream> stream, TransportKind kind, Options options) {
   if (loop == nullptr || !stream) return Error(UV_EINVAL);
   if (options.interval.count() <= 0 || options.max_missed == 0) return Error(UV_EINVAL);
-  return std::shared_ptr<SignalingKeepalive>(
-      new SignalingKeepalive(loop, std::move(stream), kind, options));
+  return std::shared_ptr<Keepalive>(
+      new Keepalive(loop, std::move(stream), kind, options));
 }
 
-std::uint64_t SignalingKeepalive::NowMs() { return uvpp::signaling::NowMs(); }
+std::uint64_t Keepalive::NowMs() { return uvpp::signaling::NowMs(); }
 
-void SignalingKeepalive::OnPong(std::uint64_t now_ms) {
+void Keepalive::OnPong(std::uint64_t now_ms) {
   if (stopped_ || reason_ != 0) return;
   last_activity_ms_ = now_ms != 0 ? now_ms : NowMs();
 }
 
-void SignalingKeepalive::Touch(std::uint64_t now_ms) { OnPong(now_ms); }
+void Keepalive::Touch(std::uint64_t now_ms) { OnPong(now_ms); }
 
-std::uint32_t SignalingKeepalive::missed(std::uint64_t now_ms) const {
+std::uint32_t Keepalive::missed(std::uint64_t now_ms) const {
   const std::uint64_t now = now_ms != 0 ? now_ms : NowMs();
   if (now <= last_activity_ms_) return 0;
   const std::uint64_t interval = static_cast<std::uint64_t>(options_.interval.count());
@@ -240,18 +240,18 @@ std::uint32_t SignalingKeepalive::missed(std::uint64_t now_ms) const {
   return count > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<std::uint32_t>(count);
 }
 
-bool SignalingKeepalive::expired(std::uint64_t now_ms) const {
+bool Keepalive::expired(std::uint64_t now_ms) const {
   if (reason_ == UV_ETIMEDOUT) return true;
   if (reason_ != 0 || stopped_) return false;
   return missed(now_ms) >= options_.max_missed;
 }
 
-void SignalingKeepalive::Stop() {
+void Keepalive::Stop() {
   stopped_ = true;
   if (reason_ == 0) reason_ = UV_ECANCELED;
 }
 
-Task<Result<void>> SignalingKeepalive::Wait(CancelToken token) {
+Task<Result<void>> Keepalive::Wait(CancelToken token) {
   for (;;) {
     if (reason_ != 0) co_return Error(reason_);
     if (stopped_) co_return Error(UV_ECANCELED);
@@ -268,19 +268,19 @@ Task<Result<void>> SignalingKeepalive::Wait(CancelToken token) {
   }
 }
 
-SignalingTransportDialer::SignalingTransportDialer(Loop* loop, SignalingEndpoint endpoint,
-                                                   SignalingRacePolicy policy,
-                                                   SignalingTransportDialers dialers,
-                                                   std::shared_ptr<SignalingTransportCache> cache)
+TransportDialer::TransportDialer(Loop* loop, SignalingEndpoint endpoint,
+                                                   RacePolicy policy,
+                                                   TransportDialers dialers,
+                                                   std::shared_ptr<TransportCache> cache)
     : loop_(loop),
       endpoint_(std::move(endpoint)),
       policy_(std::move(policy)),
       dialers_(std::move(dialers)),
       cache_(std::move(cache)) {}
 
-Result<std::shared_ptr<SignalingTransportDialer>> SignalingTransportDialer::Create(
-    Loop* loop, SignalingEndpoint endpoint, SignalingRacePolicy policy,
-    SignalingTransportDialers dialers, std::shared_ptr<SignalingTransportCache> cache) {
+Result<std::shared_ptr<TransportDialer>> TransportDialer::Create(
+    Loop* loop, SignalingEndpoint endpoint, RacePolicy policy,
+    TransportDialers dialers, std::shared_ptr<TransportCache> cache) {
   if (loop == nullptr) return Error(UV_EINVAL);
   if (endpoint.server_id.empty() && !endpoint.quic_endpoint.valid() &&
       !endpoint.tls_endpoint.valid()) {
@@ -294,17 +294,17 @@ Result<std::shared_ptr<SignalingTransportDialer>> SignalingTransportDialer::Crea
     return Error(UV_EINVAL);
   }
   if (!dialers.quic && !dialers.tls_tcp) return Error(UV_EINVAL);
-  return std::shared_ptr<SignalingTransportDialer>(
-      new SignalingTransportDialer(loop, std::move(endpoint), std::move(policy), std::move(dialers),
+  return std::shared_ptr<TransportDialer>(
+      new TransportDialer(loop, std::move(endpoint), std::move(policy), std::move(dialers),
                                    std::move(cache)));
 }
 
-void SignalingTransportDialer::Close() noexcept { closed_ = true; }
+void TransportDialer::Close() noexcept { closed_ = true; }
 
-Task<Result<SignalingConnection>> SignalingTransportDialer::DialRound(std::uint32_t round,
+Task<Result<Connection>> TransportDialer::DialRound(std::uint32_t round,
                                                                        bool use_cache,
                                                                        CancelToken token) {
-  std::shared_ptr<SignalingTransportDialer> self = shared_from_this();
+  std::shared_ptr<TransportDialer> self = shared_from_this();
   std::shared_ptr<CancelSource> round_cancel =
       token.valid() ? std::make_shared<CancelSource>(CancelSource::Derived(token, loop_))
                     : std::make_shared<CancelSource>(loop_);
@@ -312,27 +312,27 @@ Task<Result<SignalingConnection>> SignalingTransportDialer::DialRound(std::uint3
   // returns early on caller cancellation.
   auto outcomes = std::make_shared<Channel<CandidateOutcome>>(2);
 
-  std::optional<SignalingTransportKind> sticky;
+  std::optional<TransportKind> sticky;
   if (use_cache && cache_) sticky = cache_->Lookup(endpoint_, static_cast<std::int64_t>(NowMs()));
   const bool cache_hit = sticky.has_value();
 
   struct Candidate {
-    SignalingTransportKind kind;
+    TransportKind kind;
     std::chrono::milliseconds delay;
   };
   std::array<Candidate, 2> candidates{};
-  candidates[0] = {SignalingTransportKind::kQuic, std::chrono::milliseconds(0)};
-  candidates[1] = {SignalingTransportKind::kTlsTcp, std::chrono::milliseconds(0)};
+  candidates[0] = {TransportKind::kQuic, std::chrono::milliseconds(0)};
+  candidates[1] = {TransportKind::kTlsTcp, std::chrono::milliseconds(0)};
   std::size_t candidate_count = 2;
   if (cache_hit) {
     stats_.cache_hits++;
-    if (*sticky == SignalingTransportKind::kQuic) {
+    if (*sticky == TransportKind::kQuic) {
       candidates[0].delay = std::chrono::milliseconds(0);
       candidates[1].delay = policy_.happy_eyeballs_delay;
     } else {
-      candidates[0].kind = SignalingTransportKind::kTlsTcp;
+      candidates[0].kind = TransportKind::kTlsTcp;
       candidates[0].delay = std::chrono::milliseconds(0);
-      candidates[1].kind = SignalingTransportKind::kQuic;
+      candidates[1].kind = TransportKind::kQuic;
       candidates[1].delay = policy_.happy_eyeballs_delay;
     }
     if (policy_.happy_eyeballs_delay.count() == 0) candidate_count = 2;
@@ -341,8 +341,8 @@ Task<Result<SignalingConnection>> SignalingTransportDialer::DialRound(std::uint3
 
   for (std::size_t i = 0; i < candidate_count; ++i) {
     const Candidate initial = candidates[i];
-    SignalingDialFn dial_fun =
-        initial.kind == SignalingTransportKind::kQuic ? dialers_.quic : dialers_.tls_tcp;
+    DialFn dial_fun =
+        initial.kind == TransportKind::kQuic ? dialers_.quic : dialers_.tls_tcp;
     UVPP_GO(loop_, RunCandidate(loop_, endpoint_, policy_.connect_timeout, initial.kind,
                                 initial.delay, std::move(dial_fun), round_cancel, outcomes));
   }
@@ -362,7 +362,7 @@ Task<Result<SignalingConnection>> SignalingTransportDialer::DialRound(std::uint3
       if (completed < candidate_count) {
         stats_.losing_attempts_cancelled += candidate_count - completed;
       }
-      if (outcome.kind == SignalingTransportKind::kQuic) {
+      if (outcome.kind == TransportKind::kQuic) {
         stats_.quic_wins++;
       } else {
         stats_.tls_tcp_wins++;
@@ -371,16 +371,16 @@ Task<Result<SignalingConnection>> SignalingTransportDialer::DialRound(std::uint3
         cache_->Store(endpoint_, outcome.kind, static_cast<std::int64_t>(NowMs()),
                       policy_.cache_ttl);
       }
-      SignalingConnection connection;
+      Connection connection;
       connection.kind = outcome.kind;
       connection.stream = outcome.stream;
       connection.attempts = candidate_count;
       connection.rounds = round;
       connection.from_cache = cache_hit;
-      SignalingKeepalive::Options keepalive_options;
+      Keepalive::Options keepalive_options;
       keepalive_options.interval = policy_.keepalive_interval;
       keepalive_options.max_missed = policy_.keepalive_max_missed;
-      auto keepalive = SignalingKeepalive::Create(loop_, outcome.stream, outcome.kind,
+      auto keepalive = Keepalive::Create(loop_, outcome.stream, outcome.kind,
                                                   keepalive_options);
       if (keepalive) connection.keepalive = std::move(*keepalive);
       co_return connection;
@@ -397,7 +397,7 @@ Task<Result<SignalingConnection>> SignalingTransportDialer::DialRound(std::uint3
   co_return Error(last_error);
 }
 
-Task<Result<SignalingConnection>> SignalingTransportDialer::Dial(CancelToken token) {
+Task<Result<Connection>> TransportDialer::Dial(CancelToken token) {
   if (closed_) co_return Error(UV_EINVAL);
   if (token.cancelled()) co_return Error(UV_ECANCELED);
   stats_.dials++;

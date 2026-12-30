@@ -27,7 +27,7 @@ using uvpp::KcpAuthProvider;
 using uvpp::KcpV2ControlMessage;
 using uvpp::KcpV2ConvSpace;
 using uvpp::KcpV2Demux;
-using uvpp::KcpV2FrameConfig;
+using uvpp::KcpV2FrameOptions;
 using uvpp::KcpV2HalfAllocator;
 using uvpp::KcpV2Header;
 using uvpp::KcpV2Keys;
@@ -35,7 +35,7 @@ using uvpp::KcpV2Negotiator;
 using uvpp::KcpV2NegotiatorOptions;
 using uvpp::KcpV2PathOptions;
 using uvpp::KcpV2PathValidator;
-using uvpp::KcpV2SessionConfig;
+using uvpp::KcpV2SessionOptions;
 
 std::span<const std::uint8_t> AsBytes(const std::string& s) {
   return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());
@@ -124,8 +124,8 @@ KcpV2Keys Keys() {
   return keys;
 }
 
-KcpV2FrameConfig FrameConfig(bool ciphertext = true) {
-  KcpV2FrameConfig cfg;
+KcpV2FrameOptions FrameConfig(bool ciphertext = true) {
+  KcpV2FrameOptions cfg;
   cfg.ciphertext = ciphertext;
   cfg.keys = Keys();
   cfg.provider = std::make_shared<FakeAead16>();
@@ -662,7 +662,7 @@ UVPP_TEST(kcp_v2, demux_auth_before_state_and_path_validation) {
   const std::uint64_t conv = 0x1122334455667788ull;
   auto provider = std::make_shared<FakeAead16>();
 
-  KcpV2SessionConfig cfg;
+  KcpV2SessionOptions cfg;
   cfg.conv = conv;
   cfg.ciphertext = true;
   cfg.frame = FrameConfig(true);
@@ -827,7 +827,7 @@ UVPP_TEST(kcp_v2, demux_plaintext_migration_policy) {
   const std::string payload = "plain-kcp";
 
   auto add_session = [&](KcpV2Demux& demux, std::uint64_t conv, bool auto_migrate) {
-    KcpV2SessionConfig cfg;
+    KcpV2SessionOptions cfg;
     cfg.conv = conv;
     cfg.ciphertext = false;
     cfg.frame = FrameConfig(false);

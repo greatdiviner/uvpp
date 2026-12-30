@@ -25,7 +25,7 @@ using uvpp::Error;
 using uvpp::IsError;
 using uvpp::Loop;
 using uvpp::LoopThread;
-using uvpp::P2pReachability;
+using uvpp::Reachability;
 using uvpp::Result;
 using uvpp::Task;
 using uvpp::UvnpMsgType;
@@ -81,7 +81,7 @@ CandidatePair MakePair(std::uint16_t local, std::uint16_t remote, const Endpoint
   pair.relay = relay;
   pair.direct_public = direct;
   pair.priority = priority;
-  pair.reachability = direct ? P2pReachability::kDirectPublic : P2pReachability::kRelay;
+  pair.reachability = direct ? Reachability::kDirectPublic : Reachability::kRelay;
   return pair;
 }
 

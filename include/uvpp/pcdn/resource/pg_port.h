@@ -22,7 +22,7 @@
 ///   借用连接之前就返回。
 /// * **结果**：只接受单条结果集（`QueryResult::size() > 1` → `UV_EPROTO`，多语句不走
 ///   参数化端口）；行单元取 `Value::RawText()`（NULL → `nullopt`）；`command_tag` 留空；
-///   命令结果（`is_command()`）`rows` 为空、`affected_rows = ResultSet::affected_rows()`；
+///   命令结果（`IsCommand()`）`rows` 为空、`affected_rows = ResultSet::affected_rows()`；
 ///   行结果 `rows` 逐格文本、`affected_rows` 固定 0（SELECT 标签里的行数不算 affected）。
 /// * **失败**：`Result::error()` 原样透传（传输 / 超时 / 取消是负错误码；SQLSTATE 错误是
 ///   `SqlErrorCode(kind)` 映射码，细节看 `Connection::last_sql_error()`）；SQLSTATE 类

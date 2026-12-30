@@ -90,8 +90,8 @@ Endpoint EndpointFromUrl(const Url& url) {
   return Endpoint::FromString(authority.c_str(), 0);
 }
 
-Task<gateway_device> ProbeNatPmp(Loop* loop, const Endpoint& gateway, CancelToken token) {
-  gateway_device device;
+Task<GatewayDevice> ProbeNatPmp(Loop* loop, const Endpoint& gateway, CancelToken token) {
+  GatewayDevice device;
   if (!gateway.valid()) {
     co_return device;
   }
@@ -148,15 +148,15 @@ Task<gateway_device> ProbeNatPmp(Loop* loop, const Endpoint& gateway, CancelToke
     device.supports_tcp = true;
     device.supports_ipv4 = gateway.family() == AF_INET;
     device.supports_ipv6 = gateway.family() == AF_INET6;
-    device.protocol = mapping_protocol::kNatPmp;
+    device.protocol = MappingProtocol::kNatPmp;
     device.usable = true;
     device.discovered_at_ns = clock::uptime_ns().value_or(0);
     co_return device;
   }
 }
 
-Task<gateway_device> ProbePcp(Loop* loop, const Endpoint& gateway, CancelToken token) {
-  gateway_device device;
+Task<GatewayDevice> ProbePcp(Loop* loop, const Endpoint& gateway, CancelToken token) {
+  GatewayDevice device;
   if (!gateway.valid()) {
     co_return device;
   }
@@ -231,16 +231,16 @@ Task<gateway_device> ProbePcp(Loop* loop, const Endpoint& gateway, CancelToken t
     device.supports_tcp = true;
     device.supports_ipv4 = gateway.family() == AF_INET;
     device.supports_ipv6 = gateway.family() == AF_INET6;
-    device.protocol = mapping_protocol::kPcp;
+    device.protocol = MappingProtocol::kPcp;
     device.usable = true;
     device.discovered_at_ns = clock::uptime_ns().value_or(0);
     co_return device;
   }
 }
 
-Task<std::vector<gateway_device>> ProbeUpnp(Loop* loop, const gateway_discovery_options& options,
+Task<std::vector<GatewayDevice>> ProbeUpnp(Loop* loop, const GatewayDiscoveryOptions& options,
                                             CancelToken token) {
-  std::vector<gateway_device> out;
+  std::vector<GatewayDevice> out;
   if (!options.ssdp_target.valid()) {
     co_return out;
   }
@@ -294,7 +294,7 @@ Task<std::vector<gateway_device>> ProbeUpnp(Loop* loop, const gateway_discovery_
     if (!http_endpoint.valid()) {
       continue;
     }
-    gateway_device device;
+    GatewayDevice device;
     device.priority = 100;
     device.gateway = http_endpoint;
     device.control_endpoint = http_endpoint;
@@ -304,7 +304,7 @@ Task<std::vector<gateway_device>> ProbeUpnp(Loop* loop, const gateway_discovery_
     device.supports_tcp = true;
     device.supports_ipv4 = http_endpoint.family() == AF_INET;
     device.supports_ipv6 = http_endpoint.family() == AF_INET6;
-    device.protocol = mapping_protocol::kUpnpIgd;
+    device.protocol = MappingProtocol::kUpnpIgd;
     device.discovered_at_ns = clock::uptime_ns().value_or(0);
     if (!options.fetch_upnp_description) {
       device.usable = true;
@@ -320,7 +320,7 @@ Task<std::vector<gateway_device>> ProbeUpnp(Loop* loop, const gateway_discovery_
     if (!description) {
       continue;
     }
-    const upnp_service* service = SelectWanConnectionService(*description);
+    const UpnpService* service = SelectWanConnectionService(*description);
     if (service == nullptr) {
       continue;
     }
@@ -357,10 +357,10 @@ Task<std::vector<gateway_device>> ProbeUpnp(Loop* loop, const gateway_discovery_
 // `WANIPv6FirewallControl` service type. Kept as a separate probe rather than
 // folded into ProbeUpnp because a device answering on one family very often does
 // not answer on the other, and a single socket can only be bound to one of them.
-Task<std::vector<gateway_device>> ProbeUpnpIpv6(Loop* loop,
-                                                const gateway_discovery_options& options,
+Task<std::vector<GatewayDevice>> ProbeUpnpIpv6(Loop* loop,
+                                                const GatewayDiscoveryOptions& options,
                                                 CancelToken token) {
-  std::vector<gateway_device> out;
+  std::vector<GatewayDevice> out;
   if (!options.ssdp_target_ipv6.valid()) {
     co_return out;
   }
@@ -427,7 +427,7 @@ Task<std::vector<gateway_device>> ProbeUpnpIpv6(Loop* loop,
     if (!http_endpoint.valid() || http_endpoint.family() != AF_INET6) {
       continue;
     }
-    gateway_device device;
+    GatewayDevice device;
     device.priority = 100;
     device.gateway = http_endpoint;
     device.control_endpoint = http_endpoint;
@@ -437,7 +437,7 @@ Task<std::vector<gateway_device>> ProbeUpnpIpv6(Loop* loop,
     device.supports_tcp = true;
     device.supports_ipv4 = false;
     device.supports_ipv6 = true;
-    device.protocol = mapping_protocol::kUpnpIgd;
+    device.protocol = MappingProtocol::kUpnpIgd;
     device.discovered_at_ns = clock::uptime_ns().value_or(0);
     if (!options.fetch_upnp_description) {
       out.push_back(std::move(device));
@@ -452,8 +452,8 @@ Task<std::vector<gateway_device>> ProbeUpnpIpv6(Loop* loop,
     if (!description) {
       continue;
     }
-    const upnp_service* firewall = SelectWanIpv6FirewallService(*description);
-    const upnp_service* wan = SelectWanConnectionService(*description);
+    const UpnpService* firewall = SelectWanIpv6FirewallService(*description);
+    const UpnpService* wan = SelectWanConnectionService(*description);
     if (firewall == nullptr && wan == nullptr) {
       continue;  // an IGD that exposes neither cannot be driven from here
     }
@@ -496,42 +496,42 @@ Task<std::vector<gateway_device>> ProbeUpnpIpv6(Loop* loop,
 
 
 Task<void> RunNatPmpProbe(Loop* loop, Endpoint gateway, CancelToken token,
-                          gateway_device* out) {
+                          GatewayDevice* out) {
   *out = co_await ProbeNatPmp(loop, gateway, token);
 }
 
-Task<void> RunPcpProbe(Loop* loop, Endpoint gateway, CancelToken token, gateway_device* out) {
+Task<void> RunPcpProbe(Loop* loop, Endpoint gateway, CancelToken token, GatewayDevice* out) {
   *out = co_await ProbePcp(loop, gateway, token);
 }
 
-Task<void> RunUpnpProbe(Loop* loop, gateway_discovery_options options, CancelToken token,
-                        std::vector<gateway_device>* out) {
+Task<void> RunUpnpProbe(Loop* loop, GatewayDiscoveryOptions options, CancelToken token,
+                        std::vector<GatewayDevice>* out) {
   *out = co_await ProbeUpnp(loop, options, token);
 }
 
-Task<void> RunUpnpIpv6Probe(Loop* loop, gateway_discovery_options options, CancelToken token,
-                            std::vector<gateway_device>* out) {
+Task<void> RunUpnpIpv6Probe(Loop* loop, GatewayDiscoveryOptions options, CancelToken token,
+                            std::vector<GatewayDevice>* out) {
   *out = co_await ProbeUpnpIpv6(loop, options, token);
 }
 
 }  // namespace
 
-const char* MappingProtocolName(mapping_protocol protocol) noexcept {
+const char* MappingProtocolName(MappingProtocol protocol) noexcept {
   switch (protocol) {
-    case mapping_protocol::kNatPmp:
+    case MappingProtocol::kNatPmp:
       return "nat_pmp";
-    case mapping_protocol::kPcp:
+    case MappingProtocol::kPcp:
       return "pcp";
-    case mapping_protocol::kUpnpIgd:
+    case MappingProtocol::kUpnpIgd:
       return "upnp_igd";
-    case mapping_protocol::kUnknown:
+    case MappingProtocol::kUnknown:
     default:
       return "unknown";
   }
 }
 
-Task<Result<std::vector<gateway_device>>> DiscoverGateways(Loop* loop,
-                                                           gateway_discovery_options options,
+Task<Result<std::vector<GatewayDevice>>> DiscoverGateways(Loop* loop,
+                                                           GatewayDiscoveryOptions options,
                                                            CancelToken token) {
   if (loop == nullptr) {
     co_return Error(UV_EINVAL);
@@ -541,7 +541,7 @@ Task<Result<std::vector<gateway_device>>> DiscoverGateways(Loop* loop,
   }
   if (!options.enable_nat_pmp && !options.enable_pcp && !options.enable_upnp &&
       !options.enable_upnp_ipv6) {
-    co_return std::vector<gateway_device>{};
+    co_return std::vector<GatewayDevice>{};
   }
   Deadline total(loop, std::chrono::milliseconds(options.timeout_ms), token);
   std::vector<Endpoint> gateway_candidates;
@@ -554,10 +554,10 @@ Task<Result<std::vector<gateway_device>>> DiscoverGateways(Loop* loop,
   if (gateway.valid()) {
     gateway_candidates.push_back(gateway);
   }
-  std::vector<gateway_device> pmp_devices;
-  std::vector<gateway_device> pcp_devices;
-  std::vector<gateway_device> upnp_devices;
-  std::vector<gateway_device> upnp_ipv6_devices;
+  std::vector<GatewayDevice> pmp_devices;
+  std::vector<GatewayDevice> pcp_devices;
+  std::vector<GatewayDevice> upnp_devices;
+  std::vector<GatewayDevice> upnp_ipv6_devices;
   pmp_devices.reserve(gateway_candidates.size());
   pcp_devices.reserve(gateway_candidates.size());
   if (options.enable_nat_pmp) {
@@ -582,7 +582,7 @@ Task<Result<std::vector<gateway_device>>> DiscoverGateways(Loop* loop,
   }
   (void)co_await group;
 
-  std::vector<gateway_device> results;
+  std::vector<GatewayDevice> results;
   for (const auto& device : pmp_devices) {
     if (device.usable) {
       results.push_back(device);
@@ -603,7 +603,7 @@ Task<Result<std::vector<gateway_device>>> DiscoverGateways(Loop* loop,
       results.push_back(device);
     }
   }
-  std::sort(results.begin(), results.end(), [](const gateway_device& a, const gateway_device& b) {
+  std::sort(results.begin(), results.end(), [](const GatewayDevice& a, const GatewayDevice& b) {
     if (a.usable != b.usable) {
       return a.usable > b.usable;
     }
@@ -618,27 +618,27 @@ Task<Result<std::vector<gateway_device>>> DiscoverGateways(Loop* loop,
   co_return results;
 }
 
-GatewayDiscoveryCache::GatewayDiscoveryCache(gateway_cache_options options)
+GatewayDiscoveryCache::GatewayDiscoveryCache(GatewayCacheOptions options)
     : options_(options) {
   failure_ns_.fill(0);
 }
 
-std::size_t GatewayDiscoveryCache::FailureSlot(mapping_protocol protocol) noexcept {
+std::size_t GatewayDiscoveryCache::FailureSlot(MappingProtocol protocol) noexcept {
   switch (protocol) {
-    case mapping_protocol::kNatPmp:
+    case MappingProtocol::kNatPmp:
       return 0;
-    case mapping_protocol::kPcp:
+    case MappingProtocol::kPcp:
       return 1;
-    case mapping_protocol::kUpnpIgd:
+    case MappingProtocol::kUpnpIgd:
       return 2;
-    case mapping_protocol::kUnknown:
+    case MappingProtocol::kUnknown:
     default:
       return 3;
   }
 }
 
 bool GatewayDiscoveryCache::Lookup(std::uint64_t now_ns,
-                                   std::vector<gateway_device>* out) const {
+                                   std::vector<GatewayDevice>* out) const {
   if (!positive_valid_ || devices_.empty()) {
     return false;
   }
@@ -651,7 +651,7 @@ bool GatewayDiscoveryCache::Lookup(std::uint64_t now_ns,
   return true;
 }
 
-bool GatewayDiscoveryCache::HasRecentFailure(mapping_protocol protocol,
+bool GatewayDiscoveryCache::HasRecentFailure(MappingProtocol protocol,
                                             std::uint64_t now_ns) const {
   if (options_.negative_ttl_ns == 0) {
     return false;
@@ -663,18 +663,18 @@ bool GatewayDiscoveryCache::HasRecentFailure(mapping_protocol protocol,
   return now_ns - failed_at < options_.negative_ttl_ns;
 }
 
-void GatewayDiscoveryCache::Store(std::vector<gateway_device> devices,
+void GatewayDiscoveryCache::Store(std::vector<GatewayDevice> devices,
                                   std::uint64_t now_ns) {
   devices_ = std::move(devices);
   stored_at_ns_ = now_ns;
   positive_valid_ = !devices_.empty();
 }
 
-void GatewayDiscoveryCache::RecordSuccess(mapping_protocol protocol) noexcept {
+void GatewayDiscoveryCache::RecordSuccess(MappingProtocol protocol) noexcept {
   failure_ns_[FailureSlot(protocol)] = 0;
 }
 
-void GatewayDiscoveryCache::RecordFailure(mapping_protocol protocol,
+void GatewayDiscoveryCache::RecordFailure(MappingProtocol protocol,
                                           std::uint64_t now_ns) noexcept {
   failure_ns_[FailureSlot(protocol)] = now_ns == 0 ? 1 : now_ns;
 }
@@ -695,28 +695,28 @@ void GatewayDiscoveryCache::Clear() noexcept {
   failure_ns_.fill(0);
 }
 
-Task<Result<std::vector<gateway_device>>> DiscoverGatewaysCached(
-    Loop* loop, gateway_discovery_options options, GatewayDiscoveryCache& cache,
+Task<Result<std::vector<GatewayDevice>>> DiscoverGatewaysCached(
+    Loop* loop, GatewayDiscoveryOptions options, GatewayDiscoveryCache& cache,
     CancelToken token) {
   const std::uint64_t now_ns = clock::uptime_ns().value_or(0);
-  std::vector<gateway_device> cached;
+  std::vector<GatewayDevice> cached;
   if (cache.Lookup(now_ns, &cached)) {
     co_return cached;
   }
   const bool want_pmp = options.enable_nat_pmp;
   const bool want_pcp = options.enable_pcp;
   const bool want_upnp = options.enable_upnp;
-  if (options.enable_nat_pmp && cache.HasRecentFailure(mapping_protocol::kNatPmp, now_ns)) {
+  if (options.enable_nat_pmp && cache.HasRecentFailure(MappingProtocol::kNatPmp, now_ns)) {
     options.enable_nat_pmp = false;
   }
-  if (options.enable_pcp && cache.HasRecentFailure(mapping_protocol::kPcp, now_ns)) {
+  if (options.enable_pcp && cache.HasRecentFailure(MappingProtocol::kPcp, now_ns)) {
     options.enable_pcp = false;
   }
-  if (options.enable_upnp && cache.HasRecentFailure(mapping_protocol::kUpnpIgd, now_ns)) {
+  if (options.enable_upnp && cache.HasRecentFailure(MappingProtocol::kUpnpIgd, now_ns)) {
     options.enable_upnp = false;
   }
   if (!options.enable_nat_pmp && !options.enable_pcp && !options.enable_upnp) {
-    co_return std::vector<gateway_device>{};
+    co_return std::vector<GatewayDevice>{};
   }
   auto result = co_await DiscoverGateways(loop, options, token);
   if (!result) {
@@ -726,30 +726,30 @@ Task<Result<std::vector<gateway_device>>> DiscoverGatewaysCached(
   bool found_pcp = false;
   bool found_upnp = false;
   for (const auto& device : *result) {
-    found_pmp = found_pmp || device.protocol == mapping_protocol::kNatPmp;
-    found_pcp = found_pcp || device.protocol == mapping_protocol::kPcp;
-    found_upnp = found_upnp || device.protocol == mapping_protocol::kUpnpIgd;
+    found_pmp = found_pmp || device.protocol == MappingProtocol::kNatPmp;
+    found_pcp = found_pcp || device.protocol == MappingProtocol::kPcp;
+    found_upnp = found_upnp || device.protocol == MappingProtocol::kUpnpIgd;
   }
   const std::uint64_t updated_ns = clock::uptime_ns().value_or(now_ns);
   if (want_pmp) {
     if (found_pmp) {
-      cache.RecordSuccess(mapping_protocol::kNatPmp);
+      cache.RecordSuccess(MappingProtocol::kNatPmp);
     } else {
-      cache.RecordFailure(mapping_protocol::kNatPmp, updated_ns);
+      cache.RecordFailure(MappingProtocol::kNatPmp, updated_ns);
     }
   }
   if (want_pcp) {
     if (found_pcp) {
-      cache.RecordSuccess(mapping_protocol::kPcp);
+      cache.RecordSuccess(MappingProtocol::kPcp);
     } else {
-      cache.RecordFailure(mapping_protocol::kPcp, updated_ns);
+      cache.RecordFailure(MappingProtocol::kPcp, updated_ns);
     }
   }
   if (want_upnp) {
     if (found_upnp) {
-      cache.RecordSuccess(mapping_protocol::kUpnpIgd);
+      cache.RecordSuccess(MappingProtocol::kUpnpIgd);
     } else {
-      cache.RecordFailure(mapping_protocol::kUpnpIgd, updated_ns);
+      cache.RecordFailure(MappingProtocol::kUpnpIgd, updated_ns);
     }
   }
   if (!result->empty()) {

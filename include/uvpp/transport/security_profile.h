@@ -92,7 +92,8 @@ class UVPP_API SecurityProfile final
   const SecurityProfileOptions& options() const noexcept;
   bool requires_client_certificate() const noexcept;
   bool verifies_peer() const noexcept;
-  bool has_context() const noexcept;
+  bool HasContext() const noexcept;
+  [[deprecated("use HasContext")]] bool has_context() const noexcept { return HasContext(); }
 
   /// Thread-safe snapshot of the current TLS context (null when unavailable).
   std::shared_ptr<TlsContext> context() const noexcept;

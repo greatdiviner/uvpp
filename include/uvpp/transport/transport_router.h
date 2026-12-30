@@ -7,7 +7,7 @@
 #include <uvpp/resilience/bandwidth_estimator.h>
 #include <uvpp/core/cancel.h>
 #include <uvpp/transport/connection_state.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/export.h>
 #include <uvpp/observability/metric_sink.h>
 #include <uvpp/core/result.h>

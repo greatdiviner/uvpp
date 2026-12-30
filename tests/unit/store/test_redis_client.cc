@@ -17,6 +17,7 @@
 #include <uvpp/observability/metric_sink.h>
 #include <uvpp/store/redis/redis_client.h>
 #include <uvpp/transport/tcp.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include <chrono>
 #include <deque>

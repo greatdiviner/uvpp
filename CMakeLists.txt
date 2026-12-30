@@ -1979,14 +1979,14 @@ if(UVPP_BUILD_TESTS)
     tests/unit/resilience/test_quality.cc
     tests/unit/resilience/test_probe.cc
     tests/unit/transport/test_transport_router.cc
-    tests/unit/transport/context_test.cc
-    tests/unit/transport/manager_test.cc
-    tests/unit/transport/capabilities_test.cc
-    tests/unit/transport/stream_adapter_test.cc
-    tests/unit/transport/ice_trickle_policy_test.cc
-    tests/unit/transport/path_set_test.cc
-    tests/unit/transport/policy_test.cc
-    tests/unit/pcdn/transfer_test.cc
+    tests/unit/transport/test_context.cc
+    tests/unit/transport/test_manager.cc
+    tests/unit/transport/test_capabilities.cc
+    tests/unit/transport/test_stream_adapter.cc
+    tests/unit/transport/test_ice_trickle_policy.cc
+    tests/unit/transport/test_path_set.cc
+    tests/unit/transport/test_policy.cc
+    tests/unit/pcdn/test_transfer.cc
     tests/unit/resilience/test_rate_limit.cc
     tests/unit/core/test_api_surface.cc
     tests/unit/transport/test_stream_server.cc
@@ -2028,10 +2028,10 @@ if(UVPP_BUILD_TESTS)
   # v3.73 opt-in plugins: only compile the plugin test object when at least one
   # plugin switch is ON; all-OFF builds must not get an empty extra object.
   if(UVPP_DISCOVERY OR UVPP_TAP OR UVPP_SIGNAL_CHANNEL OR UVPP_RPC)
-    target_sources(uvpp_tests PRIVATE tests/unit/transport/plugins_test.cc)
+    target_sources(uvpp_tests PRIVATE tests/unit/transport/test_plugins.cc)
   endif()
   if(UVPP_TRANSPORT_METRICS)
-    target_sources(uvpp_tests PRIVATE tests/unit/transport/observability_test.cc)
+    target_sources(uvpp_tests PRIVATE tests/unit/transport/test_observability.cc)
   endif()
   # Ticket 签名是 HMAC-SHA256（OpenSSL）。没有 crypto 的构型里 `HmacTicketSigner`
   # 根本不存在（而不是退化成一个假签名器），所以这几组用例在该构型下不编译 ——

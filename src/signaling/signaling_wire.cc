@@ -331,7 +331,7 @@ void WriteMapField(Writer& w, std::uint32_t field,
 // ---------------------------------------------------------------------------
 // 前向声明
 // ---------------------------------------------------------------------------
-Result<SignalingHeader> DecodeSignalingHeaderImpl(std::string_view bytes, int depth);
+Result<Header> DecodeHeaderImpl(std::string_view bytes, int depth);
 Result<Endpoint> DecodeEndpointImpl(std::string_view bytes, int depth);
 Result<TenantHeader> DecodeTenantHeaderImpl(std::string_view bytes, int depth);
 
@@ -339,7 +339,7 @@ Result<TenantHeader> DecodeTenantHeaderImpl(std::string_view bytes, int depth);
 // 各消息 Impl
 // ---------------------------------------------------------------------------
 
-void EncodeSignalingHeaderImpl(Writer& w, const SignalingHeader& m) {
+void EncodeHeaderImpl(Writer& w, const Header& m) {
   w.Varint(1, m.packet_id);
   w.Varint(2, m.version);
   w.Varint(3, static_cast<std::uint32_t>(m.type));
@@ -354,8 +354,8 @@ void EncodeSignalingHeaderImpl(Writer& w, const SignalingHeader& m) {
   w.Raw(m.unknown_fields);
 }
 
-Result<SignalingHeader> DecodeSignalingHeaderImpl(std::string_view bytes, int depth) {
-  using M = SignalingHeader;
+Result<Header> DecodeHeaderImpl(std::string_view bytes, int depth) {
+  using M = Header;
   if (!CheckDepth(depth)) return Result<M>{::uvpp::Error(UV_EMSGSIZE)};
   if (bytes.size() > kMaxFrameBytes) return Result<M>{::uvpp::Error(UV_EMSGSIZE)};
   Reader r(bytes);
@@ -387,9 +387,9 @@ Result<SignalingHeader> DecodeSignalingHeaderImpl(std::string_view bytes, int de
   return Result<M>{std::move(m)};
 }
 
-void EncodeSignalingPacketImpl(Writer& w, const SignalingPacket& m) {
+void EncodePacketImpl(Writer& w, const Packet& m) {
   Writer header(kMaxFrameBytes);
-  EncodeSignalingHeaderImpl(header, m.header);
+  EncodeHeaderImpl(header, m.header);
   if (header.err != 0) {
     w.Fail(header.err);
     return;
@@ -399,8 +399,8 @@ void EncodeSignalingPacketImpl(Writer& w, const SignalingPacket& m) {
   w.Raw(m.unknown_fields);
 }
 
-Result<SignalingPacket> DecodeSignalingPacketImpl(std::string_view bytes, int depth) {
-  using M = SignalingPacket;
+Result<Packet> DecodePacketImpl(std::string_view bytes, int depth) {
+  using M = Packet;
   if (!CheckDepth(depth)) return Result<M>{::uvpp::Error(UV_EMSGSIZE)};
   if (bytes.size() > kMaxFrameBytes) return Result<M>{::uvpp::Error(UV_EMSGSIZE)};
   Reader r(bytes);
@@ -415,7 +415,7 @@ Result<SignalingPacket> DecodeSignalingPacketImpl(std::string_view bytes, int de
         if (wt == kWireLengthDelimited) {
           std::string_view sv;
           if (!r.ReadLengthSlice(sv)) return ReaderFail<M>(r);
-          auto sub = DecodeSignalingHeaderImpl(sv, depth + 1);
+          auto sub = DecodeHeaderImpl(sv, depth + 1);
           if (!sub) return Result<M>{::uvpp::Error(sub.error())};
           m.header = std::move(sub.value());
           continue;
@@ -1167,8 +1167,8 @@ Result<std::string> FinishEncode(EncodeFn&& fn) {
     return Decode##Message##Impl(bytes, 0);                                        \
   }
 
-UVPP_DEFINE_WIRE_CODEC(SignalingHeader)
-UVPP_DEFINE_WIRE_CODEC(SignalingPacket)
+UVPP_DEFINE_WIRE_CODEC(Header)
+UVPP_DEFINE_WIRE_CODEC(Packet)
 UVPP_DEFINE_WIRE_CODEC(HandshakeRequest)
 UVPP_DEFINE_WIRE_CODEC(HandshakeResponse)
 UVPP_DEFINE_WIRE_CODEC(RegisterRequest)
@@ -1187,7 +1187,7 @@ UVPP_DEFINE_WIRE_CODEC(TenantPacket)
 
 #undef UVPP_DEFINE_WIRE_CODEC
 
-std::uint32_t CheckPacketVersion(const SignalingHeader& header) noexcept {
+std::uint32_t CheckPacketVersion(const Header& header) noexcept {
   if (header.version != kProtocolVersion) {
     return static_cast<std::uint32_t>(ErrorCode::kProtocolVersionUnsupported);
   }
@@ -1278,18 +1278,18 @@ Result<std::string> EncodeTcpFrame(std::string_view packet_bytes, std::size_t ma
   return Result<std::string>{std::move(out)};
 }
 
-Result<std::string> EncodeSignalingPacketFrame(const SignalingPacket& packet) {
-  auto bytes = EncodeSignalingPacket(packet);
+Result<std::string> EncodeSignalingPacketFrame(const Packet& packet) {
+  auto bytes = EncodePacket(packet);
   if (!bytes) return Result<std::string>{::uvpp::Error(bytes.error())};
   if (bytes.value().size() > kMaxFrameBytes) return Result<std::string>{::uvpp::Error(UV_EMSGSIZE)};
   return bytes;
 }
 
-Result<std::string> EncodeFramedPacket(TransportType transport, const SignalingPacket& packet,
+Result<std::string> EncodeFramedPacket(TransportType transport, const Packet& packet,
                                        std::size_t max_frame_bytes) {
   if (max_frame_bytes == 0 || max_frame_bytes > kMaxFrameBytes)
     max_frame_bytes = kMaxFrameBytes;
-  auto encoded = EncodeSignalingPacket(packet);
+  auto encoded = EncodePacket(packet);
   if (!encoded) return Result<std::string>{::uvpp::Error(encoded.error())};
   if (encoded.value().empty() || encoded.value().size() > max_frame_bytes)
     return Result<std::string>{::uvpp::Error(UV_EMSGSIZE)};
@@ -1394,22 +1394,22 @@ Result<std::optional<std::string>> FrameDecoder::Next() {
   return Result<std::optional<std::string>>{std::move(frame)};
 }
 
-Result<SignalingPacket> DecodeWssFrame(std::string_view frame_bytes,
+Result<Packet> DecodeWssFrame(std::string_view frame_bytes,
                                        std::size_t max_frame_bytes) {
   if (max_frame_bytes == 0 || max_frame_bytes > kMaxFrameBytes)
     max_frame_bytes = kMaxFrameBytes;
-  if (frame_bytes.empty()) return Result<SignalingPacket>{::uvpp::Error(UV_EPROTO)};
-  if (frame_bytes.size() > max_frame_bytes) return Result<SignalingPacket>{::uvpp::Error(UV_EMSGSIZE)};
-  return DecodeSignalingPacket(frame_bytes);
+  if (frame_bytes.empty()) return Result<Packet>{::uvpp::Error(UV_EPROTO)};
+  if (frame_bytes.size() > max_frame_bytes) return Result<Packet>{::uvpp::Error(UV_EMSGSIZE)};
+  return DecodePacket(frame_bytes);
 }
 
-Result<SignalingPacket> DecodeQuicStreamFrame(std::string_view stream_bytes,
+Result<Packet> DecodeQuicStreamFrame(std::string_view stream_bytes,
                                               std::size_t max_frame_bytes) {
   if (max_frame_bytes == 0 || max_frame_bytes > kMaxFrameBytes)
     max_frame_bytes = kMaxFrameBytes;
-  if (stream_bytes.empty()) return Result<SignalingPacket>{::uvpp::Error(UV_EPROTO)};
-  if (stream_bytes.size() > max_frame_bytes) return Result<SignalingPacket>{::uvpp::Error(UV_EMSGSIZE)};
-  return DecodeSignalingPacket(stream_bytes);
+  if (stream_bytes.empty()) return Result<Packet>{::uvpp::Error(UV_EPROTO)};
+  if (stream_bytes.size() > max_frame_bytes) return Result<Packet>{::uvpp::Error(UV_EMSGSIZE)};
+  return DecodePacket(stream_bytes);
 }
 
 }  // namespace wire

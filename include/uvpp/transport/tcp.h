@@ -17,7 +17,7 @@
 
 #include <uvpp/core/buffer.h>
 #include <uvpp/transport/detail/accept_slot.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/handle.h>
 #include <uvpp/platform/socket_options.h>
 

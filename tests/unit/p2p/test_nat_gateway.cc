@@ -24,9 +24,9 @@ using uvpp::LoopThread;
 using uvpp::Task;
 using uvpp::Tcp;
 using uvpp::Udp;
-using uvpp::nat::gateway_device;
-using uvpp::nat::gateway_discovery_options;
-using uvpp::nat::mapping_protocol;
+using uvpp::nat::GatewayDevice;
+using uvpp::nat::GatewayDiscoveryOptions;
+using uvpp::nat::MappingProtocol;
 using uvpp::nat::ParseSsdpResponse;
 using uvpp::nat::ParseUpnpDescription;
 using uvpp::nat::ResolveUpnpControlUrl;
@@ -346,7 +346,7 @@ UVPP_TEST(nat_gateway, upnp_codecs_xml_limits_and_service_selection) {
   CHECK_TRUE(!ParseUpnpDescription("<root><device></root>").has_value());
   CHECK_TRUE(!ParseUpnpDescription("<root><a><b></a></b></root>").has_value());
   CHECK_TRUE(!ParseUpnpDescription(std::string(65 * 1024, 'x')).has_value());
-  uvpp::nat::upnp_parse_limits tight;
+  uvpp::nat::UpnpParseLimits tight;
   tight.max_depth = 4;
   CHECK_TRUE(!ParseUpnpDescription("<a><b><c><d><e/></d></c></b></a>", tight).has_value());
   tight = {};
@@ -360,43 +360,43 @@ UVPP_TEST(nat_gateway, discover_nat_pmp_and_pcp_concurrently) {
   FakeGatewayUdp gateway;
   CHECK_TRUE(gateway.Start(thread));
 
-  gateway_discovery_options options;
+  GatewayDiscoveryOptions options;
   options.gateway_override = gateway.endpoint();
   options.enable_upnp = false;
   options.timeout_ms = 1000;
 
   uvpp_test::Cell<int> status{-1};
-  uvpp_test::Guarded<std::vector<gateway_device>> devices;
+  uvpp_test::Guarded<std::vector<GatewayDevice>> devices;
   thread.RunInLoopSync([&]() {
-    UVPP_GO(thread.loop(), [](LoopThread& loop_thread, gateway_discovery_options opts,
-                              uvpp_test::Guarded<std::vector<gateway_device>>* out,
+    UVPP_GO(thread.loop(), [](LoopThread& loop_thread, GatewayDiscoveryOptions opts,
+                              uvpp_test::Guarded<std::vector<GatewayDevice>>* out,
                               uvpp_test::Cell<int>* st) -> Task<void> {
       auto result = co_await uvpp::nat::DiscoverGateways(loop_thread.loop(), opts);
       if (!result) {
         *st = result.error();
         co_return;
       }
-      out->with([&](std::vector<gateway_device>& slot) { slot = std::move(*result); });
+      out->with([&](std::vector<GatewayDevice>& slot) { slot = std::move(*result); });
       *st = 0;
     }(thread, options, &devices, &status));
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return status.get() != -1; }, 5s));
   CHECK_EQ(status.get(), 0);
-  const auto found = devices.with([](const std::vector<gateway_device>& v) { return v; });
+  const auto found = devices.with([](const std::vector<GatewayDevice>& v) { return v; });
   CHECK_EQ(found.size(), std::size_t{2});
-  CHECK_TRUE(found[0].protocol == mapping_protocol::kNatPmp);
+  CHECK_TRUE(found[0].protocol == MappingProtocol::kNatPmp);
   CHECK_EQ(found[0].priority, 10);
   CHECK_TRUE(found[0].usable);
   CHECK_TRUE(found[0].supports_udp && found[0].supports_tcp);
   CHECK_TRUE(found[0].gateway == gateway.endpoint());
   CHECK_TRUE(found[0].discovered_at_ns > 0);
-  CHECK_TRUE(found[1].protocol == mapping_protocol::kPcp);
+  CHECK_TRUE(found[1].protocol == MappingProtocol::kPcp);
   CHECK_EQ(found[1].priority, 20);
   CHECK_TRUE(found[1].usable);
   CHECK_TRUE(found[1].gateway == gateway.endpoint());
   CHECK_TRUE(std::string(uvpp::nat::MappingProtocolName(found[0].protocol)) == "nat_pmp");
   CHECK_TRUE(std::string(uvpp::nat::MappingProtocolName(found[1].protocol)) == "pcp");
-  CHECK_TRUE(std::string(uvpp::nat::MappingProtocolName(mapping_protocol::kUpnpIgd)) ==
+  CHECK_TRUE(std::string(uvpp::nat::MappingProtocolName(MappingProtocol::kUpnpIgd)) ==
              "upnp_igd");
   CHECK_EQ(gateway.pmp_requests(), 1);
   CHECK_EQ(gateway.pcp_requests(), 1);
@@ -421,7 +421,7 @@ UVPP_TEST(nat_gateway, discover_ssdp_upnp_fetches_description_and_validates_loca
       "http://127.0.0.1:" + std::to_string(http_ep.port()) + "/desc.xml";
   CHECK_TRUE(ssdp.Start(thread, location));
 
-  gateway_discovery_options options;
+  GatewayDiscoveryOptions options;
   options.enable_nat_pmp = false;
   options.enable_pcp = false;
   options.enable_upnp = true;
@@ -429,25 +429,25 @@ UVPP_TEST(nat_gateway, discover_ssdp_upnp_fetches_description_and_validates_loca
   options.timeout_ms = 1500;
 
   uvpp_test::Cell<int> status{-1};
-  uvpp_test::Guarded<std::vector<gateway_device>> devices;
+  uvpp_test::Guarded<std::vector<GatewayDevice>> devices;
   thread.RunInLoopSync([&]() {
-    UVPP_GO(thread.loop(), [](LoopThread& loop_thread, gateway_discovery_options opts,
-                              uvpp_test::Guarded<std::vector<gateway_device>>* out,
+    UVPP_GO(thread.loop(), [](LoopThread& loop_thread, GatewayDiscoveryOptions opts,
+                              uvpp_test::Guarded<std::vector<GatewayDevice>>* out,
                               uvpp_test::Cell<int>* st) -> Task<void> {
       auto result = co_await uvpp::nat::DiscoverGateways(loop_thread.loop(), opts);
       if (!result) {
         *st = result.error();
         co_return;
       }
-      out->with([&](std::vector<gateway_device>& slot) { slot = std::move(*result); });
+      out->with([&](std::vector<GatewayDevice>& slot) { slot = std::move(*result); });
       *st = 0;
     }(thread, options, &devices, &status));
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return status.get() != -1; }, 5s));
   CHECK_EQ(status.get(), 0);
-  const auto found = devices.with([](const std::vector<gateway_device>& v) { return v; });
+  const auto found = devices.with([](const std::vector<GatewayDevice>& v) { return v; });
   CHECK_EQ(found.size(), std::size_t{1});
-  CHECK_TRUE(found[0].protocol == mapping_protocol::kUpnpIgd);
+  CHECK_TRUE(found[0].protocol == MappingProtocol::kUpnpIgd);
   CHECK_EQ(found[0].priority, 100);
   CHECK_TRUE(found[0].usable);
   CHECK_TRUE(found[0].model_name == "FakeRouter");
@@ -463,27 +463,27 @@ UVPP_TEST(nat_gateway, discover_ssdp_upnp_fetches_description_and_validates_loca
   ssdp.Stop(thread);
   FakeSsdpServer evil;
   CHECK_TRUE(evil.Start(thread, "http://localhost:" + std::to_string(http_ep.port()) + "/x"));
-  gateway_discovery_options reject_options = options;
+  GatewayDiscoveryOptions reject_options = options;
   reject_options.ssdp_target = evil.endpoint();
   reject_options.timeout_ms = 1500;
   uvpp_test::Cell<int> reject_status{-1};
-  uvpp_test::Guarded<std::vector<gateway_device>> rejected;
+  uvpp_test::Guarded<std::vector<GatewayDevice>> rejected;
   thread.RunInLoopSync([&]() {
-    UVPP_GO(thread.loop(), [](LoopThread& loop_thread, gateway_discovery_options opts,
-                              uvpp_test::Guarded<std::vector<gateway_device>>* out,
+    UVPP_GO(thread.loop(), [](LoopThread& loop_thread, GatewayDiscoveryOptions opts,
+                              uvpp_test::Guarded<std::vector<GatewayDevice>>* out,
                               uvpp_test::Cell<int>* st) -> Task<void> {
       auto result = co_await uvpp::nat::DiscoverGateways(loop_thread.loop(), opts);
       if (!result) {
         *st = result.error();
         co_return;
       }
-      out->with([&](std::vector<gateway_device>& slot) { slot = std::move(*result); });
+      out->with([&](std::vector<GatewayDevice>& slot) { slot = std::move(*result); });
       *st = 0;
     }(thread, reject_options, &rejected, &reject_status));
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return reject_status.get() != -1; }, 5s));
   CHECK_EQ(reject_status.get(), 0);
-  const auto none = rejected.with([](const std::vector<gateway_device>& v) { return v; });
+  const auto none = rejected.with([](const std::vector<GatewayDevice>& v) { return v; });
   CHECK_EQ(none.size(), std::size_t{0});
   CHECK_EQ(http_state->requests, 1);  // rejected before HTTP GET
   (void)old_endpoint;
@@ -498,18 +498,18 @@ UVPP_TEST(nat_gateway, discovery_validates_arguments_and_handles_no_probes) {
   LoopThread thread("uvpp.gateway.args");
   CHECK_EQ(thread.Start(), 0);
   uvpp_test::Cell<int> status{-1};
-  uvpp_test::Guarded<std::vector<gateway_device>> devices;
+  uvpp_test::Guarded<std::vector<GatewayDevice>> devices;
   thread.RunInLoopSync([&]() {
     UVPP_GO(thread.loop(), [](LoopThread& loop_thread,
-                              uvpp_test::Guarded<std::vector<gateway_device>>* out,
+                              uvpp_test::Guarded<std::vector<GatewayDevice>>* out,
                               uvpp_test::Cell<int>* st) -> Task<void> {
       auto bad_timeout = co_await uvpp::nat::DiscoverGateways(
-          loop_thread.loop(), gateway_discovery_options{.timeout_ms = 0});
+          loop_thread.loop(), GatewayDiscoveryOptions{.timeout_ms = 0});
       if (bad_timeout || bad_timeout.error() != UV_EINVAL) {
         *st = bad_timeout ? -1 : bad_timeout.error();
         co_return;
       }
-      gateway_discovery_options none;
+      GatewayDiscoveryOptions none;
       none.enable_nat_pmp = false;
       none.enable_pcp = false;
       none.enable_upnp = false;
@@ -518,13 +518,13 @@ UVPP_TEST(nat_gateway, discovery_validates_arguments_and_handles_no_probes) {
         *st = result.error();
         co_return;
       }
-      out->with([&](std::vector<gateway_device>& slot) { slot = std::move(*result); });
+      out->with([&](std::vector<GatewayDevice>& slot) { slot = std::move(*result); });
       *st = 0;
     }(thread, &devices, &status));
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return status.get() != -1; }, 5s));
   CHECK_EQ(status.get(), 0);
-  CHECK_EQ(devices.with([](const std::vector<gateway_device>& v) { return v.size(); }),
+  CHECK_EQ(devices.with([](const std::vector<GatewayDevice>& v) { return v.size(); }),
            std::size_t{0});
   thread.Stop();
   thread.Join();
@@ -532,42 +532,42 @@ UVPP_TEST(nat_gateway, discovery_validates_arguments_and_handles_no_probes) {
 
 UVPP_TEST(nat_gateway, cache_ttl_negative_and_network_invalidation) {
   using uvpp::nat::GatewayDiscoveryCache;
-  using uvpp::nat::gateway_cache_options;
+  using uvpp::nat::GatewayCacheOptions;
   using uvpp::nat::DiscoverGatewaysCached;
 
-  gateway_cache_options cache_opts;
+  GatewayCacheOptions cache_opts;
   cache_opts.positive_ttl_ns = 1000;
   cache_opts.negative_ttl_ns = 500;
   GatewayDiscoveryCache cache(cache_opts);
   CHECK_EQ(cache.options().positive_ttl_ns, std::uint64_t{1000});
   const std::uint64_t t0 = 10'000;
-  std::vector<gateway_device> out;
+  std::vector<GatewayDevice> out;
   CHECK_TRUE(!cache.Lookup(t0, &out));
 
-  cache.RecordFailure(mapping_protocol::kNatPmp, t0);
-  CHECK_TRUE(cache.HasRecentFailure(mapping_protocol::kNatPmp, t0 + 1));
-  CHECK_TRUE(cache.HasRecentFailure(mapping_protocol::kNatPmp, t0 + 499));
-  CHECK_TRUE(!cache.HasRecentFailure(mapping_protocol::kNatPmp, t0 + 500));
-  CHECK_TRUE(!cache.HasRecentFailure(mapping_protocol::kPcp, t0 + 1));
-  cache.RecordSuccess(mapping_protocol::kNatPmp);
-  CHECK_TRUE(!cache.HasRecentFailure(mapping_protocol::kNatPmp, t0 + 1));
+  cache.RecordFailure(MappingProtocol::kNatPmp, t0);
+  CHECK_TRUE(cache.HasRecentFailure(MappingProtocol::kNatPmp, t0 + 1));
+  CHECK_TRUE(cache.HasRecentFailure(MappingProtocol::kNatPmp, t0 + 499));
+  CHECK_TRUE(!cache.HasRecentFailure(MappingProtocol::kNatPmp, t0 + 500));
+  CHECK_TRUE(!cache.HasRecentFailure(MappingProtocol::kPcp, t0 + 1));
+  cache.RecordSuccess(MappingProtocol::kNatPmp);
+  CHECK_TRUE(!cache.HasRecentFailure(MappingProtocol::kNatPmp, t0 + 1));
 
-  gateway_device dev;
-  dev.protocol = mapping_protocol::kNatPmp;
+  GatewayDevice dev;
+  dev.protocol = MappingProtocol::kNatPmp;
   dev.priority = 10;
   dev.usable = true;
   cache.Store({dev}, t0);
   CHECK_TRUE(cache.Lookup(t0 + 999, &out));
   CHECK_EQ(out.size(), std::size_t{1});
-  CHECK_TRUE(out[0].protocol == mapping_protocol::kNatPmp);
+  CHECK_TRUE(out[0].protocol == MappingProtocol::kNatPmp);
   CHECK_TRUE(!cache.Lookup(t0 + 1000, &out));
 
-  cache.RecordFailure(mapping_protocol::kUpnpIgd, t0 + 10);
+  cache.RecordFailure(MappingProtocol::kUpnpIgd, t0 + 10);
   cache.InvalidateOnNetworkChange(t0 + 20);
   CHECK_EQ(cache.network_generation(), std::uint64_t{1});
   CHECK_EQ(cache.last_invalidation_ns(), t0 + 20);
   CHECK_TRUE(!cache.Lookup(t0 + 21, &out));
-  CHECK_TRUE(!cache.HasRecentFailure(mapping_protocol::kUpnpIgd, t0 + 21));
+  CHECK_TRUE(!cache.HasRecentFailure(MappingProtocol::kUpnpIgd, t0 + 21));
   cache.Store({dev}, t0 + 30);
   cache.Clear();
   CHECK_TRUE(!cache.Lookup(t0 + 31, &out));
@@ -578,7 +578,7 @@ UVPP_TEST(nat_gateway, cache_ttl_negative_and_network_invalidation) {
   CHECK_EQ(thread.Start(), 0);
   FakeGatewayUdp gateway;
   CHECK_TRUE(gateway.Start(thread));
-  gateway_discovery_options options;
+  GatewayDiscoveryOptions options;
   options.gateway_override = gateway.endpoint();
   options.enable_upnp = false;
   options.timeout_ms = 1000;
@@ -586,7 +586,7 @@ UVPP_TEST(nat_gateway, cache_ttl_negative_and_network_invalidation) {
   uvpp_test::Cell<int> status{-1};
   uvpp_test::Guarded<int> sizes;
   thread.RunInLoopSync([&]() {
-    UVPP_GO(thread.loop(), [](LoopThread& loop_thread, gateway_discovery_options opts,
+    UVPP_GO(thread.loop(), [](LoopThread& loop_thread, GatewayDiscoveryOptions opts,
                               GatewayDiscoveryCache* cache_ptr,
                               uvpp_test::Guarded<int>* size_out,
                               uvpp_test::Cell<int>* st) -> Task<void> {

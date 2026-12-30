@@ -486,7 +486,7 @@ class UVPP_API ScopedField {
   std::uint64_t token_ = 0;
 };
 
-struct LoggerConfig;
+struct LoggerOptions;
 
 /// 进程内日志器：持有可替换 Sink + 最低级别 + 统计。热路径仅原子读，不加锁。
 class UVPP_API Logger {
@@ -524,8 +524,8 @@ class UVPP_API Logger {
                       std::span<const FieldValue> fields, SourceLocation source) noexcept;
 
   /// 应用完整配置（编译模板、重建格式化目的地的默认控制台管线）。非法模板返回 UV_EINVAL。
-  Result<void> Configure(const LoggerConfig& config);
-  LoggerConfig config() const;
+  Result<void> Configure(const LoggerOptions& config);
+  LoggerOptions config() const;
 
   int Trace(std::string_view tag, std::string_view message) noexcept {
     return LogWithFieldsAt(Level::kTrace, tag, message, {}, SourceLocation{});
@@ -586,7 +586,7 @@ class UVPP_API Logger {
   mutable std::mutex sink_mutex_;
   std::shared_ptr<Sink> owned_sink_;
   mutable std::mutex config_mutex_;
-  std::shared_ptr<const LoggerConfig> config_;
+  std::shared_ptr<const LoggerOptions> config_;
 };
 
 inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::string_view message,

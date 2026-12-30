@@ -1,5 +1,7 @@
 // uvpp - 接入点列表（EndpointList；PLAN-SIGNALING §14 L4）。
 //
+// SPDX-License-Identifier: MIT
+//
 // L4 把注册中心里的信令节点投影成客户端可消费的接入点列表：
 //   * 按 region / isp 分组，组内按 node_id 稳定排序；
 //   * 只收录 `EndpointListState::kReady` 节点，DRAINING / OFFLINE 不进新列表；
@@ -20,7 +22,7 @@
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>
 #include <uvpp/signaling/signaling_wire.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 
 #include <cstdint>
 #include <functional>

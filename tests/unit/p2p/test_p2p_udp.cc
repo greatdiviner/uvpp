@@ -28,10 +28,10 @@ using uvpp::IsError;
 using uvpp::Loop;
 using uvpp::LoopThread;
 using uvpp::P2pCandidate;
-using uvpp::P2pOffer;
-using uvpp::P2pReachability;
-using uvpp::P2pSecurityMode;
-using uvpp::P2pTransport;
+using uvpp::Offer;
+using uvpp::Reachability;
+using uvpp::SecurityMode;
+using uvpp::Transport;
 using uvpp::Result;
 using uvpp::UvnpMsgType;
 using namespace uvpp::p2p;
@@ -68,23 +68,23 @@ std::string Str(std::span<const std::uint8_t> bytes) {
   return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 }
 
-P2pOffer OfferV2(std::uint64_t session) {
-  P2pOffer offer;
+Offer OfferV2(std::uint64_t session) {
+  Offer offer;
   offer.version = uvpp::kUvnpVersion2;
   offer.session_id = session;
   offer.local_peer_id = "peer";
   offer.modes = uvpp::kP2pModeBitQuicCipher;
-  uvpp::P2pCapability cap;
-  cap.transport = P2pTransport::kQuic;
-  cap.security = P2pSecurityMode::kTransportNative;
+  uvpp::Capability cap;
+  cap.transport = Transport::kQuic;
+  cap.security = SecurityMode::kTransportNative;
   (void)offer.capabilities.Add(cap);
   P2pCandidate candidate;
   candidate.id = 1;
   Endpoint ep;
   CHECK_EQ(Endpoint::ParseIpv4("127.0.0.1", 6881, &ep), 0);
   candidate.endpoint = ep;
-  candidate.transport_mask = uvpp::P2pTransportBit(P2pTransport::kQuic);
-  candidate.reachability = P2pReachability::kHost;
+  candidate.transport_mask = uvpp::P2pTransportBit(Transport::kQuic);
+  candidate.reachability = Reachability::kHost;
   offer.candidates.push_back(candidate);
   return offer;
 }
@@ -215,7 +215,7 @@ UVPP_TEST(p2p_udp, dispatch_order_stun_passthrough_and_private_types) {
     CHECK(v2_offer.has_value());
     CHECK_EQ(a->SendPacket(to, *v2_offer), 0);
 
-    P2pOffer v1_offer = OfferV2(0x9999);
+    Offer v1_offer = OfferV2(0x9999);
     v1_offer.version = uvpp::kP2pNegotiationVersion;
     auto v1_packet = uvpp::EncodeP2pOffer(v1_offer);
     CHECK(v1_packet.has_value());

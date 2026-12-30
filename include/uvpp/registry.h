@@ -1,5 +1,7 @@
 // uvpp - registry 伞头：注册发现（`registry::`）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 用法（单进程/测试）：
 //
 //     auto reg = uvpp::registry::CreateInMemoryRegistry().value();

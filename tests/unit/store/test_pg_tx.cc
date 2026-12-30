@@ -534,7 +534,7 @@ Task<void> TxCommitScenario(std::shared_ptr<Connection> conn, TxCommitOutcome* o
   auto committed = co_await tx.Commit();
   out->commit_error = committed ? 0 : committed.error();
   out->active_after_commit = tx.active();
-  out->needs_rollback_after_commit = tx.needs_rollback();
+  out->needs_rollback_after_commit = tx.NeedsRollback();
   out->state_after_commit = TxStatusName(raw->transaction_state());
   *done = true;
   co_return;
@@ -719,7 +719,7 @@ Task<void> TxDtorScenario(std::shared_ptr<Connection> conn, TxDtorOutcome* out,
       Transaction tx = std::move(began.value());
       auto result = co_await tx.Execute(MakeQuery("SELECT 1"));
       out->exec_error = result ? 0 : result.error();
-      out->needs_rollback_before_dtor = tx.needs_rollback();
+      out->needs_rollback_before_dtor = tx.NeedsRollback();
     }
   }
   *done = true;

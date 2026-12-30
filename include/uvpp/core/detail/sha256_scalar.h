@@ -7,6 +7,9 @@
 // 代价（同机单核实测）：32 B 316 ns（与 OpenSSL EVP 的 343 ns 持平），
 // 1 MiB 224 MiB/s（OpenSSL 1635 MiB/s，约 7x）。故只在无 libcrypto 时使用，
 // 加密开启的构建一律走 OpenSSL，绝不使用本实现。
+//
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 #include <cstddef>

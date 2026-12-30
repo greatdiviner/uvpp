@@ -148,36 +148,36 @@ void WsStreamAdapter::Close() noexcept {
 
 #endif  // UVPP_HAS_HTTP
 
-P2pStreamAdapter::P2pStreamAdapter(std::shared_ptr<p2p::Mux> mux, std::uint32_t stream_id,
+StreamAdapter::StreamAdapter(std::shared_ptr<p2p::Mux> mux, std::uint32_t stream_id,
                                    Loop* loop, SendFn send)
     : mux_(std::move(mux)), stream_id_(stream_id), loop_(loop), send_(std::move(send)) {}
 
-Result<std::shared_ptr<P2pStreamAdapter>> P2pStreamAdapter::Create(
+Result<std::shared_ptr<StreamAdapter>> StreamAdapter::Create(
     std::shared_ptr<p2p::Mux> mux, std::uint32_t stream_id, Loop* loop, SendFn send) {
   if (!mux || !send || loop == nullptr || stream_id == 0) return Error(UV_EINVAL);
   if (!mux->StreamExists(stream_id)) return Error(UV_ENOENT);
-  return std::shared_ptr<P2pStreamAdapter>(
-      new P2pStreamAdapter(std::move(mux), stream_id, loop, std::move(send)));
+  return std::shared_ptr<StreamAdapter>(
+      new StreamAdapter(std::move(mux), stream_id, loop, std::move(send)));
 }
 
-Loop* P2pStreamAdapter::loop() const noexcept { return loop_; }
+Loop* StreamAdapter::loop() const noexcept { return loop_; }
 
-bool P2pStreamAdapter::IsOpen() const noexcept {
+bool StreamAdapter::IsOpen() const noexcept {
   if (closed_ || !mux_) return false;
   auto state = mux_->StateOf(stream_id_);
   if (!state) return false;
   return *state != p2p::StreamState::kClosed && *state != p2p::StreamState::kReset;
 }
 
-std::string P2pStreamAdapter::LocalName() const {
+std::string StreamAdapter::LocalName() const {
   return "p2p-mux:" + std::to_string(stream_id_);
 }
 
-std::string P2pStreamAdapter::PeerName() const {
+std::string StreamAdapter::PeerName() const {
   return "p2p-mux-peer:" + std::to_string(stream_id_);
 }
 
-Result<void> P2pStreamAdapter::Pump() {
+Result<void> StreamAdapter::Pump() {
   if (!mux_ || !send_) return Error(UV_EBADF);
   while (mux_->HasOutbound()) {
     auto datagram = mux_->NextOutbound();
@@ -188,14 +188,14 @@ Result<void> P2pStreamAdapter::Pump() {
   return Result<void>{};
 }
 
-Result<void> P2pStreamAdapter::OnDatagram(std::span<const std::byte> datagram) {
+Result<void> StreamAdapter::OnDatagram(std::span<const std::byte> datagram) {
   if (!mux_) return Error(UV_EBADF);
   auto fed = mux_->OnDatagram(datagram);
   if (!fed) return Error(fed.error());
   return Pump();
 }
 
-Task<Result<std::string>> P2pStreamAdapter::ReadChunk(CancelToken token) {
+Task<Result<std::string>> StreamAdapter::ReadChunk(CancelToken token) {
   if (!mux_) co_return Error(UV_EBADF);
   std::byte buffer[16 * 1024];
   for (;;) {
@@ -221,7 +221,7 @@ Task<Result<std::string>> P2pStreamAdapter::ReadChunk(CancelToken token) {
   }
 }
 
-Task<Result<std::size_t>> P2pStreamAdapter::WriteV(std::span<const std::string_view> parts,
+Task<Result<std::size_t>> StreamAdapter::WriteV(std::span<const std::string_view> parts,
                                                    CancelToken token) {
   if (!mux_) co_return Error(UV_EBADF);
   const std::string payload = JoinParts(parts);
@@ -244,7 +244,7 @@ Task<Result<std::size_t>> P2pStreamAdapter::WriteV(std::span<const std::string_v
   co_return offset;
 }
 
-Task<Result<std::size_t>> P2pStreamAdapter::WriteShared(
+Task<Result<std::size_t>> StreamAdapter::WriteShared(
     std::shared_ptr<const ByteBuffer> owner, std::string_view slice, CancelToken token) {
   if (!owner) co_return Error(UV_EINVAL);
   const std::string data(slice.empty() ? owner->View() : slice);
@@ -253,13 +253,13 @@ Task<Result<std::size_t>> P2pStreamAdapter::WriteShared(
   co_return co_await WriteV(std::span<const std::string_view>(&part, 1), token);
 }
 
-Task<Result<void>> P2pStreamAdapter::Drain(std::size_t low, CancelToken token) {
+Task<Result<void>> StreamAdapter::Drain(std::size_t low, CancelToken token) {
   (void)low;
   (void)token;
   co_return Result<void>{};
 }
 
-Task<Result<void>> P2pStreamAdapter::Shutdown(CancelToken token) {
+Task<Result<void>> StreamAdapter::Shutdown(CancelToken token) {
   (void)token;
   if (!mux_) co_return Error(UV_EBADF);
   auto closed = mux_->Close(stream_id_);
@@ -269,7 +269,7 @@ Task<Result<void>> P2pStreamAdapter::Shutdown(CancelToken token) {
   co_return Result<void>{};
 }
 
-Task<Result<void>> P2pStreamAdapter::WaitClosed(CancelToken token) {
+Task<Result<void>> StreamAdapter::WaitClosed(CancelToken token) {
   for (;;) {
     if (!IsOpen()) co_return Result<void>{};
     if (token.cancelled()) co_return Error(CancelledCode(token));
@@ -278,7 +278,7 @@ Task<Result<void>> P2pStreamAdapter::WaitClosed(CancelToken token) {
   }
 }
 
-void P2pStreamAdapter::Close() noexcept {
+void StreamAdapter::Close() noexcept {
   if (closed_ || !mux_) return;
   closed_ = true;
   (void)mux_->Reset(stream_id_, 0);

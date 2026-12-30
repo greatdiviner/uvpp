@@ -1,5 +1,7 @@
 // uvpp - pcdn::deploy::PgTaskStore：部署任务的 PostgreSQL 持久化（S5）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 表（`docs/sql/0002_pcdn_services.sql` S5 段落）：
 //   task              — 每条部署任务一行（状态机、attempts、lease_misses、deadline、spec）
 //   task_event        — 状态迁移审计（created/dispatched/ack/pulled/lease_miss/retry/done/failed/expired/dead_letter）

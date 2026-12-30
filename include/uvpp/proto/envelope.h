@@ -1,5 +1,7 @@
 // uvpp - shared Protobuf control-plane envelope (uvpp.v1, protobuf-lite).
 //
+// SPDX-License-Identifier: MIT
+//
 // One schema tree for every PCDN backend service and the signaling control
 // plane: proto/uvpp/v1/{common,envelope}.proto. Two nested levels:
 //

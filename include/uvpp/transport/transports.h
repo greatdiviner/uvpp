@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Per-transport namespaces: `tcp::Client` / `udp::Server` / `pipe::Session` …
 //
 // One vocabulary for all six transports, so the call site says which transport it
@@ -38,6 +39,8 @@
 #include <uvpp/transport/tls.h>
 #include <uvpp/web/websocket.h>
 #include <uvpp/web/ws_client.h>
+#include <uvpp/transport/tcp_stream.h>
+#include <uvpp/transport/pipe_stream.h>
 
 #include <chrono>
 #include <cstddef>

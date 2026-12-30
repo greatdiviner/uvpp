@@ -6,7 +6,7 @@
 
 #include <uvpp/core/export.h>
 
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 
 #include <array>
 #include <cstddef>

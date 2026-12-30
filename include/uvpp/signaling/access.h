@@ -1,5 +1,7 @@
 // uvpp - Access 连接面（任务书 v1.1 §4.1；PLAN-SIGNALING §14 L2）。
 //
+// SPDX-License-Identifier: MIT
+//
 // Access 是无状态连接面：负责传输监听/接管、分帧、本地连接表、单连接发送队列
 // 与背压、心跳超时、连接级限流和统计；不解析 TenantPacket 业务内容，也不做
 // 鉴权/路由/推送目标计算（这些在 Signaling / L3 以上）。
@@ -14,7 +16,7 @@
 //
 // 分帧由 L1 `signaling_wire.h` 统一处理：TLS/TCP 4 字节大端长度前缀，WSS 一帧
 // 一包，QUIC 一条 stream 一包；Access 不解析 TenantPacket，只把解出的
-// `SignalingPacket` 交给 `AccessPacketHandler`（L3 映射 Handshake/Register）。
+// `Packet` 交给 `AccessPacketHandler`（L3 映射 Handshake/Register）。
 //
 // 线程模型：与 uvpp 其他连接对象一致，create/serve/accept/close 都在创建时传入
 // 的 `Loop` 线程上调用；`AccessStats` 可在任意线程读取（原子快照）。
@@ -28,7 +30,7 @@
 #include <uvpp/core/stream.h>
 #include <uvpp/core/task.h>
 #include <uvpp/signaling/signaling_wire.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/transport/service.h>
 
 #include <chrono>
@@ -195,7 +197,7 @@ class UVPP_API AccessConnection final : public std::enable_shared_from_this<Acce
   /// 编码一帧并写入发送队列（`droppable=true` 表示超限时可丢弃）。
   /// 队列拒绝可丢弃新帧 → `UV_EAGAIN`；超过硬水位 → `UV_ENOSPC`；
   /// 连接已关闭 → `UV_EPIPE`；编码失败原样返回（`UV_EMSGSIZE` 等）。
-  Result<void> SendPacket(const wire::SignalingPacket& packet, bool droppable = false);
+  Result<void> SendPacket(const wire::Packet& packet, bool droppable = false);
 
   /// 编码并发送一个 Error 包（关键帧，不入丢弃候选）。
   Result<void> SendError(wire::ErrorCode code, std::string_view message,
@@ -332,10 +334,10 @@ struct UVPP_API AccessStats {
   std::uint64_t wss_upgrade_failed = 0;
 };
 
-/// L3 及以上的上行包入口：Access 解出 SignalingPacket 后（心跳已在 Access 内处理）
+/// L3 及以上的上行包入口：Access 解出 Packet 后（心跳已在 Access 内处理）
 /// 原样交给它；handler 返回后读循环继续。handler 可通过连接发送应答。
 using AccessPacketHandler =
-    std::function<Task<void>(std::shared_ptr<AccessConnection>, wire::SignalingPacket)>;
+    std::function<Task<void>(std::shared_ptr<AccessConnection>, wire::Packet)>;
 
 /// Access 接入服务器：同一 `Loop` 上聚合 TLS/TCP、WSS 监听，并接受外部
 /// （例如 QUIC 服务端后端）移交的连接流。

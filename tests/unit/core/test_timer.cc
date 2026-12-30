@@ -29,9 +29,9 @@ Result<clock::Nanos> FailingClockSource() { return Error(UV_EIO); }
 struct ContinuousOverride {
   ContinuousOverride(std::uint64_t start_ns, Result<clock::Nanos> (*source)()) {
     g_fake_continuous_ns.store(start_ns, std::memory_order_release);
-    clock::SetSourceForTest(clock_type::continuous, source);
+    clock::SetSourceForTest(ClockType::continuous, source);
   }
-  ~ContinuousOverride() { clock::SetSourceForTest(clock_type::continuous, nullptr); }
+  ~ContinuousOverride() { clock::SetSourceForTest(ClockType::continuous, nullptr); }
 };
 
 void AdvanceFakeMillis(std::uint64_t ms) {
@@ -191,8 +191,8 @@ UVPP_TEST(timer, continuous_timer_fires_on_real_clock) {
 
   CHECK_TRUE(thread.RunInLoopSync([&]() {
     CHECK_EQ(timer->Start(10ms, [&]() { hits.fetch_add(1, std::memory_order_relaxed); },
-                         clock_type::continuous), 0);
-    CHECK_TRUE(timer->clock() == clock_type::continuous);
+                         ClockType::continuous), 0);
+    CHECK_TRUE(timer->clock() == ClockType::continuous);
   }));
 
   CHECK_TRUE(WaitFor([&]() { return hits.load() == 1; }, 2s));
@@ -210,9 +210,9 @@ UVPP_TEST(timer, continuous_options_start_again_stop_and_due_in) {
   auto loop = Loop::Create();
   CHECK_TRUE(loop != nullptr);
 
-  auto timer = Timer::Create(loop.get(), Timer::Options{clock_type::continuous, false});
+  auto timer = Timer::Create(loop.get(), Timer::Options{ClockType::continuous, false});
   CHECK_TRUE(timer != nullptr);
-  CHECK_TRUE(timer->clock() == clock_type::continuous);
+  CHECK_TRUE(timer->clock() == ClockType::continuous);
 
   int hits = 0;
   CHECK_EQ(timer->Start(20s, [&]() { ++hits; }), 0);
@@ -231,7 +231,7 @@ UVPP_TEST(timer, continuous_options_start_again_stop_and_due_in) {
   CHECK_EQ(timer->due_in().count(), 0);
   CHECK_EQ(timer->Again(), static_cast<int>(UV_EINVAL));  // one-shot has no repeat
 
-  CHECK_EQ(timer->Start(5s, 5s, [&]() { ++hits; }, clock_type::continuous), 0);
+  CHECK_EQ(timer->Start(5s, 5s, [&]() { ++hits; }, ClockType::continuous), 0);
   CHECK_EQ(timer->repeat().count(), 5000);
   CHECK_EQ(timer->due_in().count(), 5000);
   AdvanceFakeMillis(5000);
@@ -266,7 +266,7 @@ UVPP_TEST(timer, continuous_freeze_compensation_orders_and_coalesces) {
   std::shared_ptr<Timer> stopped;
   std::shared_ptr<Timer> new_timer;
 
-  Timer::Options cont{clock_type::continuous, false};
+  Timer::Options cont{ClockType::continuous, false};
   auto early = Timer::Create(loop.get(), cont);
   auto repeat = Timer::Create(loop.get(), cont);
   auto mid = Timer::Create(loop.get(), cont);
@@ -342,18 +342,18 @@ UVPP_TEST(timer, continuous_failure_and_factory_overloads) {
   auto loop = Loop::Create();
   CHECK_TRUE(loop != nullptr);
 
-  auto timer = Timer::Create(loop.get(), Timer::Options{clock_type::continuous, false});
+  auto timer = Timer::Create(loop.get(), Timer::Options{ClockType::continuous, false});
   CHECK_TRUE(timer != nullptr);
   CHECK_EQ(timer->Start(10ms, []() {}), static_cast<int>(UV_EIO));
   CHECK_FALSE(timer->IsActive());
 
   auto uptime = Timer::Create(loop.get());
-  CHECK_TRUE(uptime->clock() == clock_type::uptime);
+  CHECK_TRUE(uptime->clock() == ClockType::uptime);
   CHECK_EQ(uptime->Start(10ms, []() {}), 0);
   uptime->Stop();
 
   int error = 0;
-  auto failed = loop->RunAfter(5ms, []() {}, clock_type::continuous, &error);
+  auto failed = loop->RunAfter(5ms, []() {}, ClockType::continuous, &error);
   CHECK_TRUE(failed == nullptr);
   CHECK_EQ(error, static_cast<int>(UV_EIO));
   timer->Close();
@@ -368,19 +368,19 @@ UVPP_TEST(timer, continuous_run_after_and_run_every_factories) {
 
   int after_hits = 0;
   int error = -1;
-  auto after = loop->RunAfter(0ms, [&]() { ++after_hits; }, clock_type::continuous, &error);
+  auto after = loop->RunAfter(0ms, [&]() { ++after_hits; }, ClockType::continuous, &error);
   CHECK_TRUE(after != nullptr);
   CHECK_EQ(error, 0);
-  CHECK_TRUE(after->clock() == clock_type::continuous);
+  CHECK_TRUE(after->clock() == ClockType::continuous);
   loop->RunNoWait();
   CHECK_EQ(after_hits, 1);
   CHECK_FALSE(after->IsOpen());
 
   int every_hits = 0;
-  auto every = loop->RunEvery(25ms, [&]() { ++every_hits; }, clock_type::continuous, &error);
+  auto every = loop->RunEvery(25ms, [&]() { ++every_hits; }, ClockType::continuous, &error);
   CHECK_TRUE(every != nullptr);
   CHECK_EQ(error, 0);
-  CHECK_TRUE(every->clock() == clock_type::continuous);
+  CHECK_TRUE(every->clock() == ClockType::continuous);
   CHECK_EQ(every->repeat().count(), 25);
   CHECK_EQ(every_hits, 0);
   every->Close();

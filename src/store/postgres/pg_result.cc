@@ -429,7 +429,7 @@ ResultSet::~ResultSet() {
   if (res_ != nullptr) PQclear(res_);
 }
 
-bool ResultSet::is_command() const noexcept {
+bool ResultSet::IsCommand() const noexcept {
   return res_ != nullptr && PQresultStatus(res_) == PGRES_COMMAND_OK;
 }
 

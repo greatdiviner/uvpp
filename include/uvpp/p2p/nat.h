@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // NAT port mapping over the gateway's own control protocol: NAT-PMP (RFC 6886)
 // and PCP (RFC 6887).
 //
@@ -17,7 +18,7 @@
 //   * NAT-PMP (RFC 6886) and PCP (RFC 6887, opcodes MAP/ANNOUNCE/PEER, IPv4 and
 //     IPv6 pinholes). UPnP/IGD lives in nat_upnp.h/nat_gateway.h. PCP `THIRD_PARTY`
 //     and `FILTER` are opt-in only: both are refused by policy until the caller
-//     turns them on (`pcp_peer_policy`), and THIRD_PARTY additionally needs an
+//     turns them on (`PcpPeerPolicy`), and THIRD_PARTY additionally needs an
 //     exact address/port allowlist hit.
 //   * The gateway address is either given or read from the OS routing table
 //     (`FindDefaultGatewayIpv4`). Nothing is sent until a call is made; nothing
@@ -33,7 +34,7 @@
 #pragma once
 
 #include <uvpp/core/cancel.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>
 #include <uvpp/core/task.h>
@@ -108,8 +109,8 @@ struct MappingRequest {
   /// PCP FILTER 选项（RFC 6887 §13.3）。只对 PCP 的 MAP 有意义，NAT-PMP / UPnP 忽略；
   /// 空 = 普通 MAP。它由 `PcpEncodeMap()` 直接编进线上，所以它本身是**策略无关的
   /// 载具**：`Pcp::Map()` 见到非空 `filters` 会按 `MapFiltered()` 的规矩走
-  /// `pcp_peer_policy::allow_filter` 闸门（默认 `UV_EACCES`），`p2p::Socket` 的 PCP
-  /// 通道则由 `port_mapper_options::allow_pcp_filter` 把关。
+  /// `PcpPeerPolicy::allow_filter` 闸门（默认 `UV_EACCES`），`p2p::Socket` 的 PCP
+  /// 通道则由 `PortMapperOptions::allow_pcp_filter` 把关。
   std::vector<PcpFilter> filters;
 };
 
@@ -159,7 +160,7 @@ UVPP_API Result<Endpoint> DecodePmpAddressReply(std::string_view payload);
 /// Structured PCP result codes (RFC 6887 §7.4). `PcpResultError()` still maps
 /// these to portable libuv errors; this enum keeps the protocol-level meaning
 /// available so callers can choose fallbacks without parsing strings.
-enum class pcp_result_code : std::uint8_t {
+enum class PcpCode : std::uint8_t {
   kSuccess = 0,
   kUnsupportedVersion = 1,
   kNotAuthorized = 2,
@@ -177,12 +178,14 @@ enum class pcp_result_code : std::uint8_t {
   kUnknown = 255,
 };
 
-UVPP_API pcp_result_code PcpResultCode(std::uint8_t raw) noexcept;
-UVPP_API const char* PcpResultName(pcp_result_code code) noexcept;
+using pcp_result_code [[deprecated("use PcpCode")]] = PcpCode;
+
+UVPP_API PcpCode PcpResultCode(std::uint8_t raw) noexcept;
+UVPP_API const char* PcpResultName(PcpCode code) noexcept;
 
 struct PcpMapReply {
   std::uint8_t result = 0;      ///< RFC 6887 §7.4 result code (0 = success)
-  pcp_result_code code = pcp_result_code::kSuccess;
+  PcpCode code = PcpCode::kSuccess;
   std::uint32_t lifetime = 0;   ///< granted lifetime in seconds
   std::uint16_t internal_port = 0;
   std::uint16_t external_port = 0;
@@ -207,7 +210,7 @@ UVPP_API std::optional<PcpMapReply> PcpDecodeMap(std::string_view nonce, const E
 // 请求里可以带多条 FILTER，按线上顺序叠加（并集）；`prefix_length == 0` 的一条
 // 表示"先清空已有过滤器"，所以"换一条过滤"= `{prefix 0, 新 filter}` 两条。
 //
-// 和其它 PCP 扩展一样默认关闭：`pcp_peer_policy::allow_filter` 不打开时
+// 和其它 PCP 扩展一样默认关闭：`PcpPeerPolicy::allow_filter` 不打开时
 // `Pcp::MapFiltered()` 直接 `UV_EACCES`，一个包都不发。
 
 /// 一条 FILTER 是否可上线：`prefix_length == 0` 时要求 `remote_port == 0`（地址忽略）；
@@ -231,7 +234,7 @@ UVPP_API int PcpResultError(std::uint8_t result) noexcept;
 /// `lifetime_seconds == 0` 表示"正在关闭"。应答携带网关回显的外部地址。
 struct PcpAnnounceReply {
   std::uint8_t result = 0;
-  pcp_result_code code = pcp_result_code::kSuccess;
+  PcpCode code = PcpCode::kSuccess;
   std::uint32_t lifetime = 0;
   Endpoint external_address;
 };
@@ -257,7 +260,7 @@ struct PcpPeerRequest {
 
 struct PcpPeerReply {
   std::uint8_t result = 0;
-  pcp_result_code code = pcp_result_code::kSuccess;
+  PcpCode code = PcpCode::kSuccess;
   std::uint32_t lifetime = 0;
   std::uint16_t internal_port = 0;
   std::uint16_t external_port = 0;
@@ -285,7 +288,7 @@ struct PcpThirdPartyRequest {
 
 struct PcpThirdPartyReply {
   std::uint8_t result = 0;
-  pcp_result_code code = pcp_result_code::kSuccess;
+  PcpCode code = PcpCode::kSuccess;
   std::uint32_t lifetime = 0;
   std::uint16_t internal_port = 0;
   std::uint16_t external_port = 0;
@@ -301,7 +304,7 @@ UVPP_API std::optional<PcpThirdPartyReply> PcpDecodeThirdParty(std::string_view 
                                                               std::string_view payload);
 
 /// PEER/THIRD_PARTY 的显式策略：默认全部关闭；开启后仍要求目标精确命中的白名单。
-struct pcp_peer_policy {
+struct PcpPeerPolicy {
   bool allow_peer = false;
   std::vector<Endpoint> peer_allowlist;
   bool allow_filter = false;  ///< 打开后 `Pcp::MapFiltered()` 才发 FILTER 选项（默认拒绝）
@@ -309,6 +312,8 @@ struct pcp_peer_policy {
   bool allow_third_party = false;
   std::vector<Endpoint> third_party_allowlist;
 };
+
+using pcp_peer_policy [[deprecated("use PcpPeerPolicy")]] = PcpPeerPolicy;
 
 /// Transport knobs shared by both protocols.
 struct TransportOptions {
@@ -438,8 +443,8 @@ class UVPP_API Pcp final : public std::enable_shared_from_this<Pcp> {
   Task<Result<PcpThirdPartyReply>> ThirdParty(const PcpThirdPartyRequest& request,
                                               CancelToken token = {});
 
-  void SetPeerPolicy(pcp_peer_policy policy) noexcept;
-  const pcp_peer_policy& peer_policy() const noexcept;
+  void SetPeerPolicy(PcpPeerPolicy policy) noexcept;
+  const PcpPeerPolicy& peer_policy() const noexcept;
 
   Endpoint gateway() const;
   Loop* loop() const noexcept;

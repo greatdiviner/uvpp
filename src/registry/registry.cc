@@ -200,7 +200,7 @@ Result<void> ValidateNodeInfo(const NodeInfo& info) {
   if (auto rc = CheckText(info.version, kMaxVersionLength, true); !rc) return rc;
   if (auto rc = CheckText(info.instance_id, kMaxInstanceIdLength, true); !rc) return rc;
   if (info.status == NodeStatus::kOffline) return Result<void>{Error(UV_EINVAL)};
-  if (info.load.current_connections > info.load.max_connections && info.load.has_capacity()) {
+  if (info.load.current_connections > info.load.max_connections && info.load.HasCapacity()) {
     return Result<void>{Error(UV_EINVAL)};
   }
   return Result<void>{};

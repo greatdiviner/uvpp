@@ -1,3 +1,31 @@
+## 6.0.0 — 2026-12-31
+
+### 破坏性：公共头结构、依赖方向与命名规范化
+
+- **拆分巨无霸头（保持伞头兼容）**：
+  - `signaling/signaling.h` 拆为 `signaling/{protocol,store,auth,service,server,client}.h`；
+  - `core/go.h` 拆为 `core/go/{detail,channel,sync,ticker}.h`；
+  - `core/cache.h` 拆为 `core/cache/{common,lru,fifo,lfu,slru,frequency_sketch,wtenylfu,arc}.h`；
+  - 原头文件保留为聚合伞头，每个子头可独立包含。
+- **core → transport 依赖倒置**：
+  - `Endpoint` 移至 `include/uvpp/core/endpoint.h` + `src/core/endpoint.cc`；
+  - TCP/Pipe 流适配器与 connect/accept awaiter 拆至 `include/uvpp/transport/{tcp_stream,pipe_stream}.h`，
+    实现分别位于 `src/transport/stream_adapters.cc` 与新增 `src/transport/connect_awaiters.cc`；
+  - `core/stream.h`、`core/coro_io.h` 不再包含任何 transport 头。
+- **删除转发头**：移除 `transport/transport.h`、`transport_{address,context,manager,node}.h`，调用方直接包含具体头。
+- **命名规范化（旧名保留 deprecated 别名）**：
+  - 44 个 snake_case 类型改 PascalCase，20 个 snake_case 谓词方法改 PascalCase；
+  - 113 个 `P2p*`/`Signaling*`/`Pcdn*` 模块前缀去重（`QuicBackend`、`RaceClient`、`Packet`、`UserId` 等）；
+  - 选项结构统一 `*Options`（`TlsOptions`、`LoggerOptions`、`LinkQualityOptions`、`KcpV2FrameOptions`、`fec::Options` 等）；
+  - `signaling::UserId` 由 `std::string` 别名升级为强类型 `struct UserId`。
+- **命名空间归位**：`signaling/discovery.h` 的 `Discovery*` / `NodeProvider` 迁入 `uvpp::signaling`，
+  `uvpp::transport::*` 保留兼容 `using` 别名。
+- **SPDX 与测试命名**：全部公共头补齐 `SPDX-License-Identifier: MIT`；10 个 `*_test.cc` 统一为 `test_*.cc`。
+- **CI 守护**：新增 `scripts/ci/check_public_api_style.py` + 基线文件，检查 SPDX、`#pragma once`、转发头、
+  新 snake_case 类型、`*Config`/`*Policy` 选项后缀、`using namespace` 与目录/命名空间一致性；
+  `check_layers.py` 按文件树重建模块清单并增加“未声明头文件”反向检查。
+- **文档**：中英文 README 同步新类型名（逐句对应），更新 `docs/API-REFERENCE.md`、`docs/LAYOUT-MAP.md`、
+  `docs/DESIGN.md` §6.0.0。
 ## 5.109.0 — 2026-12-31
 
 ### 日志性能：默认模板/JSON 热路径直达格式化、无锁 WAL 快写与 Writer 快路径

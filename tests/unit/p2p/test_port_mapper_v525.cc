@@ -24,8 +24,8 @@ using uvpp::Result;
 using uvpp::Task;
 using namespace uvpp::nat;
 
-gateway_device MakeDevice(mapping_protocol protocol, std::uint16_t port = 5351) {
-  gateway_device device;
+GatewayDevice MakeDevice(MappingProtocol protocol, std::uint16_t port = 5351) {
+  GatewayDevice device;
   device.protocol = protocol;
   device.gateway = Endpoint::LoopbackIpv4(port);
   device.control_endpoint = device.gateway;
@@ -33,12 +33,12 @@ gateway_device MakeDevice(mapping_protocol protocol, std::uint16_t port = 5351) 
   device.supports_udp = true;
   device.supports_ipv4 = true;
   device.usable = true;
-  device.priority = protocol == mapping_protocol::kPcp ? 20 : 10;
+  device.priority = protocol == MappingProtocol::kPcp ? 20 : 10;
   return device;
 }
 
-bool HasEvent(const std::vector<mapping_event>& events, mapping_event_kind kind,
-              mapping_protocol mapper) {
+bool HasEvent(const std::vector<MappingEvent>& events, MappingEventKind kind,
+              MappingProtocol mapper) {
   for (const auto& event : events) {
     if (event.kind == kind && event.mapper == mapper) {
       return true;
@@ -47,8 +47,8 @@ bool HasEvent(const std::vector<mapping_event>& events, mapping_event_kind kind,
   return false;
 }
 
-const mapping_event* FindEvent(const std::vector<mapping_event>& events, mapping_event_kind kind,
-                               mapping_protocol mapper) {
+const MappingEvent* FindEvent(const std::vector<MappingEvent>& events, MappingEventKind kind,
+                               MappingProtocol mapper) {
   for (const auto& event : events) {
     if (event.kind == kind && event.mapper == mapper) {
       return &event;
@@ -57,8 +57,8 @@ const mapping_event* FindEvent(const std::vector<mapping_event>& events, mapping
   return nullptr;
 }
 
-const mapping_event* FindLastEvent(const std::vector<mapping_event>& events,
-                                   mapping_event_kind kind, mapping_protocol mapper) {
+const MappingEvent* FindLastEvent(const std::vector<MappingEvent>& events,
+                                   MappingEventKind kind, MappingProtocol mapper) {
   for (auto it = events.rbegin(); it != events.rend(); ++it) {
     if (it->kind == kind && it->mapper == mapper) {
       return &*it;
@@ -73,21 +73,21 @@ UVPP_TEST(port_mapper_v525, event_lifecycle_and_network_generation) {
   LoopThread thread("uvpp.port_mapper_v525.lifecycle");
   CHECK_EQ(thread.Start(), 0);
 
-  uvpp_test::Guarded<std::vector<mapping_event>> events;
-  port_mapper_options options;
+  uvpp_test::Guarded<std::vector<MappingEvent>> events;
+  PortMapperOptions options;
   options.enable_pcp = false;
   options.enable_upnp = false;
   options.auto_renew = false;
-  options.on_mapping_event = [&events](const mapping_event& event) {
-    events.with([&](std::vector<mapping_event>& list) { list.push_back(event); });
+  options.on_mapping_event = [&events](const MappingEvent& event) {
+    events.with([&](std::vector<MappingEvent>& list) { list.push_back(event); });
   };
 
-  port_mapper_backend backend;
-  backend.discover = [](const gateway_discovery_options&, uvpp::CancelToken)
-      -> Task<Result<std::vector<gateway_device>>> {
-    co_return std::vector<gateway_device>{MakeDevice(mapping_protocol::kNatPmp)};
+  PortMapperBackend backend;
+  backend.discover = [](const GatewayDiscoveryOptions&, uvpp::CancelToken)
+      -> Task<Result<std::vector<GatewayDevice>>> {
+    co_return std::vector<GatewayDevice>{MakeDevice(MappingProtocol::kNatPmp)};
   };
-  backend.map = [](mapping_protocol, const MappingRequest& request, uvpp::CancelToken)
+  backend.map = [](MappingProtocol, const MappingRequest& request, uvpp::CancelToken)
       -> Task<Result<Mapping>> {
     Mapping mapping;
     mapping.protocol = request.protocol;
@@ -115,7 +115,7 @@ UVPP_TEST(port_mapper_v525, event_lifecycle_and_network_generation) {
   uvpp_test::Cell<int> release_status{-1};
   thread.RunInLoopSync([&]() {
     UVPP_GO(thread.loop(), [](std::shared_ptr<PortMapper> m, uvpp_test::Cell<int>* st) -> Task<void> {
-      port_mapping_request request;
+      PortMappingRequest request;
       request.protocol = Protocol::kUdp;
       request.internal_port = 51820;
       request.lifetime_seconds = 3600;
@@ -130,17 +130,17 @@ UVPP_TEST(port_mapper_v525, event_lifecycle_and_network_generation) {
   CHECK_TRUE(uvpp_test::WaitFor([&] { return map_status.get() != -1; }, 5s));
   CHECK_EQ(map_status.get(), 0);
 
-  auto after_add = events.with([](const std::vector<mapping_event>& v) { return v; });
-  const mapping_event* discovered =
-      FindEvent(after_add, mapping_event_kind::kGatewayDiscovered, mapping_protocol::kNatPmp);
+  auto after_add = events.with([](const std::vector<MappingEvent>& v) { return v; });
+  const MappingEvent* discovered =
+      FindEvent(after_add, MappingEventKind::kGatewayDiscovered, MappingProtocol::kNatPmp);
   CHECK_TRUE(discovered != nullptr);
   if (discovered != nullptr) {
     CHECK_EQ(discovered->gateway.ToString(), std::string("127.0.0.1:5351"));
     CHECK_EQ(discovered->network_generation, 0u);
   }
-  CHECK_TRUE(HasEvent(after_add, mapping_event_kind::kMappingAttempt, mapping_protocol::kNatPmp));
-  const mapping_event* added =
-      FindEvent(after_add, mapping_event_kind::kMappingAdded, mapping_protocol::kNatPmp);
+  CHECK_TRUE(HasEvent(after_add, MappingEventKind::kMappingAttempt, MappingProtocol::kNatPmp));
+  const MappingEvent* added =
+      FindEvent(after_add, MappingEventKind::kMappingAdded, MappingProtocol::kNatPmp);
   CHECK_TRUE(added != nullptr);
   if (added != nullptr) {
     CHECK_EQ(std::string(MappingEventName(added->kind)), std::string("nat.mapping.added"));
@@ -149,7 +149,7 @@ UVPP_TEST(port_mapper_v525, event_lifecycle_and_network_generation) {
     CHECK_EQ(added->internal_port, 51820u);
     CHECK_EQ(added->external_port, 51820u);
     CHECK_EQ(added->lifetime_seconds, 3600u);
-    CHECK_TRUE(added->lease.state == mapping_state::kActive);
+    CHECK_TRUE(added->lease.state == MappingState::kActive);
     CHECK_EQ(added->lease.external_endpoint.ToString(), std::string("203.0.113.7:51820"));
     CHECK_EQ(added->network_generation, 0u);
   }
@@ -162,14 +162,14 @@ UVPP_TEST(port_mapper_v525, event_lifecycle_and_network_generation) {
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return renew_status.get() != -1; }, 5s));
   CHECK_EQ(renew_status.get(), 0);
-  auto after_renew = events.with([](const std::vector<mapping_event>& v) { return v; });
-  const mapping_event* renewed =
-      FindEvent(after_renew, mapping_event_kind::kMappingRenewed, mapping_protocol::kNatPmp);
+  auto after_renew = events.with([](const std::vector<MappingEvent>& v) { return v; });
+  const MappingEvent* renewed =
+      FindEvent(after_renew, MappingEventKind::kMappingRenewed, MappingProtocol::kNatPmp);
   CHECK_TRUE(renewed != nullptr);
   if (renewed != nullptr) {
     CHECK_EQ(std::string(MappingEventName(renewed->kind)), std::string("nat.mapping.renewed"));
     CHECK_EQ(renewed->external_port, 51820u);
-    CHECK_TRUE(renewed->lease.state == mapping_state::kActive);
+    CHECK_TRUE(renewed->lease.state == MappingState::kActive);
   }
 
   thread.RunInLoopSync([&]() {
@@ -180,9 +180,9 @@ UVPP_TEST(port_mapper_v525, event_lifecycle_and_network_generation) {
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return release_status.get() != -1; }, 5s));
   CHECK_EQ(release_status.get(), 0);
-  auto after_release = events.with([](const std::vector<mapping_event>& v) { return v; });
-  const mapping_event* removed =
-      FindEvent(after_release, mapping_event_kind::kMappingRemoved, mapping_protocol::kNatPmp);
+  auto after_release = events.with([](const std::vector<MappingEvent>& v) { return v; });
+  const MappingEvent* removed =
+      FindEvent(after_release, MappingEventKind::kMappingRemoved, MappingProtocol::kNatPmp);
   CHECK_TRUE(removed != nullptr);
   if (removed != nullptr) {
     CHECK_EQ(std::string(MappingEventName(removed->kind)), std::string("nat.mapping.removed"));
@@ -195,7 +195,7 @@ UVPP_TEST(port_mapper_v525, event_lifecycle_and_network_generation) {
   thread.RunInLoopSync([&]() {
     mapper->InvalidateOnNetworkChange();
     UVPP_GO(thread.loop(), [](std::shared_ptr<PortMapper> m, uvpp_test::Cell<int>* st) -> Task<void> {
-      port_mapping_request request;
+      PortMappingRequest request;
       request.protocol = Protocol::kUdp;
       request.internal_port = 51820;
       request.lifetime_seconds = 3600;
@@ -205,17 +205,17 @@ UVPP_TEST(port_mapper_v525, event_lifecycle_and_network_generation) {
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return map_status.get() != -1; }, 5s));
   CHECK_EQ(map_status.get(), 0);
-  auto after_second_map = events.with([](const std::vector<mapping_event>& v) { return v; });
-  const mapping_event* second_added =
-      FindLastEvent(after_second_map, mapping_event_kind::kMappingAdded, mapping_protocol::kNatPmp);
+  auto after_second_map = events.with([](const std::vector<MappingEvent>& v) { return v; });
+  const MappingEvent* second_added =
+      FindLastEvent(after_second_map, MappingEventKind::kMappingAdded, MappingProtocol::kNatPmp);
   CHECK_TRUE(second_added != nullptr);
   if (second_added != nullptr) {
     CHECK_EQ(second_added->network_generation, 1u);
   }
   thread.RunInLoopSync([&]() { mapper->InvalidateOnNetworkChange(); });
-  auto after_invalidate = events.with([](const std::vector<mapping_event>& v) { return v; });
-  const mapping_event* lost =
-      FindEvent(after_invalidate, mapping_event_kind::kMappingLost, mapping_protocol::kNatPmp);
+  auto after_invalidate = events.with([](const std::vector<MappingEvent>& v) { return v; });
+  const MappingEvent* lost =
+      FindEvent(after_invalidate, MappingEventKind::kMappingLost, MappingProtocol::kNatPmp);
   CHECK_TRUE(lost != nullptr);
   if (lost != nullptr) {
     CHECK_EQ(lost->error, static_cast<int>(UV_ENETUNREACH));
@@ -232,28 +232,28 @@ UVPP_TEST(port_mapper_v525, event_conflict_fallback_and_probe_failures) {
   LoopThread thread("uvpp.port_mapper_v525.fallback");
   CHECK_EQ(thread.Start(), 0);
 
-  uvpp_test::Guarded<std::vector<mapping_event>> events;
+  uvpp_test::Guarded<std::vector<MappingEvent>> events;
   uvpp_test::Cell<int> pcp_calls{0};
   uvpp_test::Cell<bool> discover_fail{false};
   uvpp_test::Cell<bool> release_fail{false};
 
-  port_mapper_options options;
+  PortMapperOptions options;
   options.enable_upnp = false;
   options.auto_renew = false;
-  options.on_mapping_event = [&events](const mapping_event& event) {
-    events.with([&](std::vector<mapping_event>& list) { list.push_back(event); });
+  options.on_mapping_event = [&events](const MappingEvent& event) {
+    events.with([&](std::vector<MappingEvent>& list) { list.push_back(event); });
   };
 
-  port_mapper_backend backend;
-  backend.discover = [&discover_fail](const gateway_discovery_options&, uvpp::CancelToken)
-      -> Task<Result<std::vector<gateway_device>>> {
+  PortMapperBackend backend;
+  backend.discover = [&discover_fail](const GatewayDiscoveryOptions&, uvpp::CancelToken)
+      -> Task<Result<std::vector<GatewayDevice>>> {
     if (discover_fail.get()) {
       co_return Error(UV_EACCES);
     }
-    co_return std::vector<gateway_device>{MakeDevice(mapping_protocol::kPcp),
-                                          MakeDevice(mapping_protocol::kNatPmp)};
+    co_return std::vector<GatewayDevice>{MakeDevice(MappingProtocol::kPcp),
+                                          MakeDevice(MappingProtocol::kNatPmp)};
   };
-  backend.map = [&pcp_calls, &release_fail](mapping_protocol protocol,
+  backend.map = [&pcp_calls, &release_fail](MappingProtocol protocol,
                                             const MappingRequest& request, uvpp::CancelToken)
       -> Task<Result<Mapping>> {
     if (request.lifetime_seconds == 0) {
@@ -267,7 +267,7 @@ UVPP_TEST(port_mapper_v525, event_conflict_fallback_and_probe_failures) {
       removed.lifetime_seconds = 0;
       co_return removed;
     }
-    if (protocol == mapping_protocol::kPcp) {
+    if (protocol == MappingProtocol::kPcp) {
       const int call = pcp_calls.get() + 1;
       pcp_calls = call;
       if (call == 1) {
@@ -306,7 +306,7 @@ UVPP_TEST(port_mapper_v525, event_conflict_fallback_and_probe_failures) {
   uvpp_test::Cell<int> status{-1};
   thread.RunInLoopSync([&]() {
     UVPP_GO(thread.loop(), [](std::shared_ptr<PortMapper> m, uvpp_test::Cell<int>* st) -> Task<void> {
-      port_mapping_request request;
+      PortMappingRequest request;
       request.protocol = Protocol::kUdp;
       request.internal_port = 51820;
       request.lifetime_seconds = 1800;
@@ -320,40 +320,40 @@ UVPP_TEST(port_mapper_v525, event_conflict_fallback_and_probe_failures) {
         *st = renewed.error();
         co_return;
       }
-      *st = renewed->protocol == mapping_protocol::kNatPmp ? 0 : -2;
+      *st = renewed->protocol == MappingProtocol::kNatPmp ? 0 : -2;
     }(mapper, &status));
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return status.get() != -1; }, 5s));
   CHECK_EQ(status.get(), 0);
 
-  auto snapshot = events.with([](const std::vector<mapping_event>& v) { return v; });
-  const mapping_event* conflict =
-      FindEvent(snapshot, mapping_event_kind::kMappingConflict, mapping_protocol::kPcp);
+  auto snapshot = events.with([](const std::vector<MappingEvent>& v) { return v; });
+  const MappingEvent* conflict =
+      FindEvent(snapshot, MappingEventKind::kMappingConflict, MappingProtocol::kPcp);
   CHECK_TRUE(conflict != nullptr);
   if (conflict != nullptr) {
     CHECK_EQ(std::string(MappingEventName(conflict->kind)), std::string("nat.mapping.conflict"));
     CHECK_EQ(conflict->error, static_cast<int>(UV_EADDRINUSE));
     CHECK_EQ(conflict->external_port, 51821u);
   }
-  CHECK_TRUE(HasEvent(snapshot, mapping_event_kind::kMappingAdded, mapping_protocol::kPcp));
-  const mapping_event* renew_failed =
-      FindEvent(snapshot, mapping_event_kind::kMappingRenewFailed, mapping_protocol::kPcp);
+  CHECK_TRUE(HasEvent(snapshot, MappingEventKind::kMappingAdded, MappingProtocol::kPcp));
+  const MappingEvent* renew_failed =
+      FindEvent(snapshot, MappingEventKind::kMappingRenewFailed, MappingProtocol::kPcp);
   CHECK_TRUE(renew_failed != nullptr);
   if (renew_failed != nullptr) {
     CHECK_EQ(renew_failed->error, static_cast<int>(UV_ETIMEDOUT));
   }
-  const mapping_event* lost =
-      FindEvent(snapshot, mapping_event_kind::kMappingLost, mapping_protocol::kPcp);
+  const MappingEvent* lost =
+      FindEvent(snapshot, MappingEventKind::kMappingLost, MappingProtocol::kPcp);
   CHECK_TRUE(lost != nullptr);
   if (lost != nullptr) {
     CHECK_EQ(lost->error, static_cast<int>(UV_ETIMEDOUT));
   }
-  CHECK_TRUE(HasEvent(snapshot, mapping_event_kind::kCircuitOpen, mapping_protocol::kPcp));
-  CHECK_TRUE(HasEvent(snapshot, mapping_event_kind::kFallback, mapping_protocol::kPcp));
-  CHECK_TRUE(HasEvent(snapshot, mapping_event_kind::kMappingAdded, mapping_protocol::kNatPmp));
+  CHECK_TRUE(HasEvent(snapshot, MappingEventKind::kCircuitOpen, MappingProtocol::kPcp));
+  CHECK_TRUE(HasEvent(snapshot, MappingEventKind::kFallback, MappingProtocol::kPcp));
+  CHECK_TRUE(HasEvent(snapshot, MappingEventKind::kMappingAdded, MappingProtocol::kNatPmp));
   // UPnP is enabled? disabled in options, so no probe failure for it.
-  CHECK_FALSE(HasEvent(snapshot, mapping_event_kind::kGatewayProbeFailed,
-                       mapping_protocol::kUpnpIgd));
+  CHECK_FALSE(HasEvent(snapshot, MappingEventKind::kGatewayProbeFailed,
+                       MappingProtocol::kUpnpIgd));
 
   // Release failure emits a removed_failed event.
   release_fail = true;
@@ -366,10 +366,10 @@ UVPP_TEST(port_mapper_v525, event_conflict_fallback_and_probe_failures) {
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return status.get() != -1; }, 5s));
   CHECK_EQ(status.get(), static_cast<int>(UV_EIO));
-  auto after_release = events.with([](const std::vector<mapping_event>& v) { return v; });
-  const mapping_event* removed_failed =
-      FindEvent(after_release, mapping_event_kind::kMappingRemovedFailed,
-                mapping_protocol::kNatPmp);
+  auto after_release = events.with([](const std::vector<MappingEvent>& v) { return v; });
+  const MappingEvent* removed_failed =
+      FindEvent(after_release, MappingEventKind::kMappingRemovedFailed,
+                MappingProtocol::kNatPmp);
   CHECK_TRUE(removed_failed != nullptr);
   if (removed_failed != nullptr) {
     CHECK_EQ(removed_failed->error, static_cast<int>(UV_EIO));
@@ -378,8 +378,8 @@ UVPP_TEST(port_mapper_v525, event_conflict_fallback_and_probe_failures) {
   // Probe failure for an enabled protocol missing from discovery, plus total
   // discovery failure reporting the underlying error.
   options.enable_upnp = true;
-  options.on_mapping_event = [&events](const mapping_event& event) {
-    events.with([&](std::vector<mapping_event>& list) { list.push_back(event); });
+  options.on_mapping_event = [&events](const MappingEvent& event) {
+    events.with([&](std::vector<MappingEvent>& list) { list.push_back(event); });
   };
   std::shared_ptr<PortMapper> mapper2;
   thread.RunInLoopSync([&]() {
@@ -393,20 +393,20 @@ UVPP_TEST(port_mapper_v525, event_conflict_fallback_and_probe_failures) {
   status = -1;
   thread.RunInLoopSync([&]() {
     UVPP_GO(thread.loop(), [](std::shared_ptr<PortMapper> m, uvpp_test::Cell<int>* st) -> Task<void> {
-      port_mapping_request request;
+      PortMappingRequest request;
       request.protocol = Protocol::kUdp;
       request.internal_port = 51820;
       request.lifetime_seconds = 60;
-      request.preferred = mapping_protocol::kUpnpIgd;
+      request.preferred = MappingProtocol::kUpnpIgd;
       auto mapped = co_await m->Map(request);
       *st = mapped ? 0 : mapped.error();
     }(mapper2, &status));
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return status.get() != -1; }, 5s));
   CHECK_EQ(status.get(), 0);
-  auto with_upnp = events.with([](const std::vector<mapping_event>& v) { return v; });
-  const mapping_event* probe_failed =
-      FindEvent(with_upnp, mapping_event_kind::kGatewayProbeFailed, mapping_protocol::kUpnpIgd);
+  auto with_upnp = events.with([](const std::vector<MappingEvent>& v) { return v; });
+  const MappingEvent* probe_failed =
+      FindEvent(with_upnp, MappingEventKind::kGatewayProbeFailed, MappingProtocol::kUpnpIgd);
   CHECK_TRUE(probe_failed != nullptr);
   if (probe_failed != nullptr) {
     CHECK_EQ(probe_failed->error, static_cast<int>(UV_ENOENT));
@@ -418,7 +418,7 @@ UVPP_TEST(port_mapper_v525, event_conflict_fallback_and_probe_failures) {
   status = -1;
   thread.RunInLoopSync([&]() {
     UVPP_GO(thread.loop(), [](std::shared_ptr<PortMapper> m, uvpp_test::Cell<int>* st) -> Task<void> {
-      port_mapping_request request;
+      PortMappingRequest request;
       request.protocol = Protocol::kUdp;
       request.internal_port = 51820;
       auto mapped = co_await m->Map(request);
@@ -427,10 +427,10 @@ UVPP_TEST(port_mapper_v525, event_conflict_fallback_and_probe_failures) {
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return status.get() != -1; }, 5s));
   CHECK_EQ(status.get(), static_cast<int>(UV_EACCES));
-  auto failure_events = events.with([](const std::vector<mapping_event>& v) { return v; });
+  auto failure_events = events.with([](const std::vector<MappingEvent>& v) { return v; });
   bool saw_eacces_probe = false;
   for (const auto& event : failure_events) {
-    if (event.kind == mapping_event_kind::kGatewayProbeFailed &&
+    if (event.kind == MappingEventKind::kGatewayProbeFailed &&
         event.error == static_cast<int>(UV_EACCES)) {
       saw_eacces_probe = true;
     }

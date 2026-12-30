@@ -1,5 +1,7 @@
 // uvpp - multi-worker STUN service (PLAN-PCDN-SERVICES S7).
 //
+// SPDX-License-Identifier: MIT
+//
 // `stun::Responder` is one loop, one socket set, one bucket table: enough for a
 // single-core test responder, not for a public service. This wraps N of them -
 // one per loop thread - all bound to the same 2x2 address set through

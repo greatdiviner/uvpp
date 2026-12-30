@@ -1,5 +1,7 @@
 // uvpp - a small RAII / smart-pointer C++ wrapper around libuv.
 //
+// SPDX-License-Identifier: MIT
+//
 // ICE (RFC 8445): the part that turns "I have some candidates" into "here is a
 // validated, nominated path, and here is the socket it lives on".
 //
@@ -49,10 +51,13 @@
 //     STUN client in the world has; authenticated checks are the ICE path.
 //
 // SPDX-License-Identifier: MIT
+//
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 #include <uvpp/core/cancel.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/export.h>
 #include <uvpp/observability/metrics.h>
 #include <uvpp/core/result.h>
@@ -141,6 +146,7 @@ struct Packet {
   std::string data;
 };
 
+
 /// 中继分配器：ICE 只需要"给我一个别人能连的地址"，不关心它是不是 TURN。
 ///
 /// 存在的理由是把 `ice.h` 与 `turn.h` 解耦：TURN 是实现，ICE 只认这四个虚函数。
@@ -213,6 +219,7 @@ struct UVPP_API SelectionPolicy {
 
   static SelectionPolicy Default() noexcept { return SelectionPolicy{}; }
 };
+
 
 /// 该候选对是否包含中继候选（本地或远端为 relay）。
 UVPP_API bool IsRelayPair(const Candidate& local, const Candidate& remote) noexcept;

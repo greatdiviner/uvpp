@@ -25,7 +25,7 @@ struct TimerCore : HandleCore {
 
   /// Clock selected by Options/Start(). Guarded by the loop-thread contract of
   /// Start/Stop/Again; read directly by due_in()/repeat()/clock().
-  clock_type clock = clock_type::uptime;
+  ClockType clock = ClockType::uptime;
 
   /// Continuous-clock deadline state. Only touched on the loop thread (and
   /// protected against teardown through the registry helpers below).
@@ -146,7 +146,7 @@ void FireCore(TimerCore* core) {
     }
   }
 
-  const bool continuous = core->clock == clock_type::continuous;
+  const bool continuous = core->clock == ClockType::continuous;
   const uint64_t generation = core->cont_generation;
 
   if (callback) {
@@ -168,7 +168,7 @@ void FireCore(TimerCore* core) {
   if (!continuous) {
     return;  // libuv handles repeat/one-shot for uptime timers.
   }
-  if (core->clock != clock_type::continuous || !core->cont_active ||
+  if (core->clock != ClockType::continuous || !core->cont_active ||
       core->cont_generation != generation ||
       core->close_requested.load(std::memory_order_acquire)) {
     return;  // callback stopped or restarted the timer.
@@ -194,7 +194,7 @@ void OnWakeTimer(uv_timer_t* handle) {
   if (core == nullptr || core->close_requested.load(std::memory_order_acquire)) {
     return;
   }
-  if (core->clock == clock_type::continuous) {
+  if (core->clock == ClockType::continuous) {
     if (!core->cont_active) {
       return;
     }
@@ -283,7 +283,7 @@ int Timer::Start(std::chrono::milliseconds delay, Callback callback) {
   if (core == nullptr) {
     return UV_EBADF;
   }
-  const clock_type selected = core->clock;
+  const ClockType selected = core->clock;
   return Start(delay, std::chrono::milliseconds(0), std::move(callback), selected);
 }
 
@@ -293,23 +293,23 @@ int Timer::Start(std::chrono::milliseconds delay, std::chrono::milliseconds repe
   if (core == nullptr) {
     return UV_EBADF;
   }
-  const clock_type selected = core->clock;
+  const ClockType selected = core->clock;
   return Start(delay, repeat_interval, std::move(callback), selected);
 }
 
-int Timer::Start(std::chrono::milliseconds delay, Callback callback, clock_type clock) {
+int Timer::Start(std::chrono::milliseconds delay, Callback callback, ClockType clock) {
   return Start(delay, std::chrono::milliseconds(0), std::move(callback), clock);
 }
 
 int Timer::Start(std::chrono::milliseconds delay, std::chrono::milliseconds repeat_interval,
-                 Callback callback, clock_type clock) {
+                 Callback callback, ClockType clock) {
   auto* core = core_as<TimerCore>();
   if (core == nullptr) {
     return UV_EBADF;
   }
 
   Result<clock::Nanos> now(clock::Nanos{0});
-  if (clock == clock_type::continuous) {
+  if (clock == ClockType::continuous) {
     now = clock::continuous_ns();
     if (!now) {
       return now.error();
@@ -325,7 +325,7 @@ int Timer::Start(std::chrono::milliseconds delay, std::chrono::milliseconds repe
   }
 
   ++core->cont_generation;
-  if (core->clock == clock_type::continuous && core->cont_active) {
+  if (core->clock == ClockType::continuous && core->cont_active) {
     core->cont_active = false;
     UnregisterContinuous(core);
   }
@@ -333,7 +333,7 @@ int Timer::Start(std::chrono::milliseconds delay, std::chrono::milliseconds repe
   core->cont_delay_ms = delay_ms;
   core->cont_repeat_ms = repeat_ms;
 
-  if (clock == clock_type::uptime) {
+  if (clock == ClockType::uptime) {
     core->cont_active = false;
     return uv_timer_start(&core->timer, &OnWakeTimer, delay_ms, repeat_ms);
   }
@@ -358,7 +358,7 @@ void Timer::Stop() {
     return;
   }
   ++core->cont_generation;
-  if (core->clock == clock_type::continuous) {
+  if (core->clock == ClockType::continuous) {
     core->cont_active = false;
     UnregisterContinuous(core);
   }
@@ -370,7 +370,7 @@ int Timer::Again() {
   if (core == nullptr) {
     return UV_EBADF;
   }
-  if (core->clock == clock_type::uptime) {
+  if (core->clock == ClockType::uptime) {
     return uv_timer_again(&core->timer);
   }
   if (core->cont_repeat_ms == 0) {
@@ -410,7 +410,7 @@ std::chrono::milliseconds Timer::repeat() const {
   if (core == nullptr) {
     return std::chrono::milliseconds(0);
   }
-  if (core->clock == clock_type::continuous) {
+  if (core->clock == ClockType::continuous) {
     return std::chrono::milliseconds(core->cont_repeat_ms);
   }
   return std::chrono::milliseconds(uv_timer_get_repeat(&core->timer));
@@ -421,7 +421,7 @@ std::chrono::milliseconds Timer::due_in() const {
   if (core == nullptr) {
     return std::chrono::milliseconds(0);
   }
-  if (core->clock == clock_type::continuous) {
+  if (core->clock == ClockType::continuous) {
     if (!core->cont_active || core->close_requested.load(std::memory_order_acquire)) {
       return std::chrono::milliseconds(0);
     }
@@ -437,9 +437,9 @@ std::chrono::milliseconds Timer::due_in() const {
 
 bool Timer::IsRepeating() const { return repeat().count() > 0; }
 
-clock_type Timer::clock() const noexcept {
+ClockType Timer::clock() const noexcept {
   auto* core = core_as<TimerCore>();
-  return core != nullptr ? core->clock : clock_type::uptime;
+  return core != nullptr ? core->clock : ClockType::uptime;
 }
 
 void Timer::SetSelfClosing(bool self_closing) noexcept {
@@ -477,7 +477,7 @@ void PollContinuousTimers(Loop* loop) {
     iteration = ++state.iteration;
     for (TimerCore* core : state.timers) {
       if (core == nullptr || !core->cont_active ||
-          core->clock != clock_type::continuous ||
+          core->clock != ClockType::continuous ||
           core->close_requested.load(std::memory_order_acquire)) {
         continue;
       }
@@ -501,7 +501,7 @@ void PollContinuousTimers(Loop* loop) {
   for (const Due& entry : due) {
     TimerCore* core = entry.core;
     // A previous callback in this batch may have stopped or restarted it.
-    if (!core->cont_active || core->clock != clock_type::continuous ||
+    if (!core->cont_active || core->clock != ClockType::continuous ||
         core->close_requested.load(std::memory_order_acquire)) {
       continue;
     }

@@ -6206,7 +6206,7 @@ vendored Protobuf 构型 1353 tests 全绿。会话存储、鉴权仍通过端�
 L4 在 registry 与 signaling 之间定下“节点 → 客户端接入点列表”的投影边界：`registry::NodeInfo` 扩出
 `isp`、`transport_mask`（TLS/TCP / QUIC / WSS 位掩码，默认 TLS/TCP）、`weight`（默认 100）与
 `list_version`，校验与行式/protobuf 双编码同步，旧记录缺字段补默认值；传输位掩码常量上移到
-`transport/endpoint.h`，registry 与 signaling 共用而不互相依赖。`signaling::EndpointList` 以
+`core/endpoint.h`，registry 与 signaling 共用而不互相依赖。`signaling::EndpointList` 以
 region/isp 分组并排序，使用 core::hash 的 SHA-256 拼 HMAC-SHA256 对“版本+全部分组记录字段”的规范
 字节签名（任意构型可用，不依赖 OpenSSL），提供加权 `Select` 与按传输掩码展开 `wire::Endpoint`。
 `EndpointListPublisher` 只在内容变化时递增版本、重签并生成 `ConfigPush` 同步回调观察者；DRAINING/
@@ -6271,3 +6271,28 @@ ACK 重投账本按 `(peer_id, push_id)` 记忆未确认投递：同房间多 pe
 只负责把 `UV_EAGAIN`/`UV_ENOSPC`/`UV_EPIPE` 与队列 dropped_oldest 差值映射为运维统计，DRAINING
 状态直接拒绝新推送。3 项 OFF 测试与 3 项 Redis 测试分别覆盖上述路径（含 Redis MGET 命令形状、
 Stream MAXLEN/TTL/XRANGE/XDEL 与 Coordinator 端到端兜底重放）。
+
+
+## 6.0.0 公共头结构与命名整理
+
+本次为 6.0.0 破坏性清理，目标是把公共头边界收敛为“模块目录 = 依赖方向 = 命名空间”，同时用
+`[[deprecated]]` 别名给下游一个平滑迁移窗口：
+
+1. **拆分巨无霸头**：`include/uvpp/signaling/signaling.h` 拆为 `protocol.h` / `store.h` / `auth.h` /
+   `service.h` / `server.h` / `client.h`；`core/go.h` 拆为 `core/go/{detail,channel,sync,ticker}.h`；
+   `core/cache.h` 拆为 `core/cache/{common,lru,fifo,lfu,slru,frequency_sketch,wtenylfu,arc}.h`。
+   原文件只保留聚合伞头职责，单头可独立 `#include`。
+2. **core → transport 依赖倒置**：`Endpoint` 移入 `<uvpp/core/endpoint.h>`、`src/core/endpoint.cc`；
+   `TcpStream`/`TcpListener` 与 `ConnectTo`/`Accept` 移入 `<uvpp/transport/tcp_stream.h>`，
+   `PipeStream`/`PipeListener` 与 `ConnectPipe` 移入 `<uvpp/transport/pipe_stream.h>`，
+   `src/core/stream.h` 与 `src/core/coro_io.h` 不再包含任何 transport 头。
+3. **删除转发头**：移除 `transport/transport.h` 与 `transport_{address,context,manager,node}.h`；
+   根目录模块伞头只聚合本模块头；`include/uvpp/<module>.h` 由 `check_layers.py` 强制。
+4. **命名规范**：44 个 snake_case 类型改 PascalCase；20 个 snake_case 谓词方法改 PascalCase；
+   113 个 `P2p*`/`Signaling*`/`Pcdn*` 模块前缀去重；选项结构统一 `*Options`（`*Config`/`*Policy`
+   保留为 deprecated 别名）；`signaling::UserId` 改为强类型，替代 `std::string` 裸别名。
+5. **命名空间归位**：`signaling/discovery.h` 的 `Discovery*` 系列迁入 `uvpp::signaling`，
+   原 `uvpp::transport::Discovery*` 以 `using` 别名兼容。
+6. **自动化守护**：`scripts/ci/check_public_api_style.py` 检查 SPDX、`#pragma once`、转发头、
+   snake_case 新类型、`*Config`/`*Policy` 新选项结构、`using namespace` 与目录/命名空间一致性；
+   历史债务固化在 `public_api_style_baseline.json`，只阻止新增违反。

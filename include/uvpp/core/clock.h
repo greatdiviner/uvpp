@@ -35,10 +35,12 @@ namespace uvpp {
 /// retries). `continuous` keeps advancing during device sleep (session TTLs,
 /// offline tasks, cache expiry). Neither is the wall clock: logs and absolute
 /// timestamps continue to use UnixMillis()/UnixSeconds().
-enum class clock_type {
+enum class ClockType {
   uptime,
   continuous,
 };
+
+using clock_type [[deprecated("use ClockType")]] = ClockType;
 
 namespace clock {
 
@@ -66,7 +68,7 @@ UVPP_API Result<Nanos> uptime_ns();
 UVPP_API Result<Nanos> continuous_ns();
 
 /// Reads the clock selected by |type|.
-UVPP_API Result<Nanos> now_ns(clock_type type);
+UVPP_API Result<Nanos> now_ns(ClockType type);
 
 /// Platform capabilities and degradation report; idempotent and thread-safe.
 UVPP_API const Capabilities& Capabilities();
@@ -74,7 +76,7 @@ UVPP_API const Capabilities& Capabilities();
 /// Test hook: installs |source| as the reader for |type|; nullptr restores the
 /// real platform clock. Tests use this to inject read failures and simulated
 /// suspend jumps (a frozen clock value advancing by 30 minutes).
-UVPP_API void SetSourceForTest(clock_type type, Result<Nanos> (*source)());
+UVPP_API void SetSourceForTest(ClockType type, Result<Nanos> (*source)());
 
 }  // namespace clock
 

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 
 #include <cstring>
 #include <string>

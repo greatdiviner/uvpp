@@ -76,12 +76,12 @@ class UVPP_API WsStreamAdapter final : public Stream {
 /// `mux->NextOutbound()` datagrams, and inbound datagrams must be fed through
 /// `OnDatagram()`.  `Read`/`Write` suspend cooperatively (1 ms yield) while the
 /// mux window is full or no bytes are buffered, observing `CancelToken`.
-class UVPP_API P2pStreamAdapter final : public Stream,
-                                        public std::enable_shared_from_this<P2pStreamAdapter> {
+class UVPP_API StreamAdapter final : public Stream,
+                                        public std::enable_shared_from_this<StreamAdapter> {
  public:
   using SendFn = std::function<Result<void>(std::span<const std::byte>)>;
 
-  static Result<std::shared_ptr<P2pStreamAdapter>> Create(
+  static Result<std::shared_ptr<StreamAdapter>> Create(
       std::shared_ptr<p2p::Mux> mux, std::uint32_t stream_id, Loop* loop, SendFn send);
 
   Loop* loop() const noexcept override;
@@ -109,7 +109,7 @@ class UVPP_API P2pStreamAdapter final : public Stream,
   const std::shared_ptr<p2p::Mux>& mux() const noexcept { return mux_; }
 
  private:
-  P2pStreamAdapter(std::shared_ptr<p2p::Mux> mux, std::uint32_t stream_id, Loop* loop,
+  StreamAdapter(std::shared_ptr<p2p::Mux> mux, std::uint32_t stream_id, Loop* loop,
                    SendFn send);
 
   std::shared_ptr<p2p::Mux> mux_;
@@ -118,6 +118,8 @@ class UVPP_API P2pStreamAdapter final : public Stream,
   SendFn send_;
   bool closed_ = false;
 };
+using P2pStreamAdapter [[deprecated("use StreamAdapter")]] = StreamAdapter;
+
 
 }  // namespace transport
 }  // namespace uvpp

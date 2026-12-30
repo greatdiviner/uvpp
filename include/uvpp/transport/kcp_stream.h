@@ -15,7 +15,7 @@
 #include <string>
 #include <string_view>
 
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/transport/kcp.h>
 #include <uvpp/core/loop.h>
 #include <uvpp/core/result.h>

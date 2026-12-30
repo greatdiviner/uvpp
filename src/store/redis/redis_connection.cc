@@ -11,6 +11,7 @@
 #include <uvpp/transport/tcp.h>
 #include <uvpp/store/redis/redis_timeout.h>
 #include <uvpp/transport/tls.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include <cstdint>
 #include <string>

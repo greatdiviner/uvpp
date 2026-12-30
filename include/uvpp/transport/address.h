@@ -14,7 +14,7 @@
 /// must be resolved through `Resolver` first, so `ToEndpoint()` returns
 /// `UV_EAI_NONAME` instead of silently doing blocking DNS.
 
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>
 
@@ -79,11 +79,16 @@ class UVPP_API Address {
 
   AddressKind kind() const noexcept { return kind_; }
   bool valid() const noexcept;
-  bool is_ip() const noexcept { return kind_ == AddressKind::kIp && valid(); }
-  bool is_domain() const noexcept { return kind_ == AddressKind::kDomain && valid(); }
-  bool is_reflexive() const noexcept { return kind_ == AddressKind::kReflexive && valid(); }
-  bool is_relay() const noexcept { return kind_ == AddressKind::kRelay && valid(); }
-  bool is_candidate() const noexcept { return kind_ == AddressKind::kCandidate && valid(); }
+  bool IsIp() const noexcept { return kind_ == AddressKind::kIp && valid(); }
+  bool IsDomain() const noexcept { return kind_ == AddressKind::kDomain && valid(); }
+  bool IsReflexive() const noexcept { return kind_ == AddressKind::kReflexive && valid(); }
+  bool IsRelay() const noexcept { return kind_ == AddressKind::kRelay && valid(); }
+  bool IsCandidate() const noexcept { return kind_ == AddressKind::kCandidate && valid(); }
+  [[deprecated("use IsIp")]] bool is_ip() const noexcept { return IsIp(); }
+  [[deprecated("use IsDomain")]] bool is_domain() const noexcept { return IsDomain(); }
+  [[deprecated("use IsReflexive")]] bool is_reflexive() const noexcept { return IsReflexive(); }
+  [[deprecated("use IsRelay")]] bool is_relay() const noexcept { return IsRelay(); }
+  [[deprecated("use IsCandidate")]] bool is_candidate() const noexcept { return IsCandidate(); }
 
   /// Numeric endpoint for every kind except kDomain (which returns an empty
   /// endpoint).  This is the non-fallible accessor; use `ToEndpoint()` when the

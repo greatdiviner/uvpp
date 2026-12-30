@@ -56,7 +56,7 @@ enum class Scheme : std::uint8_t {
 /// One struct, both roles. `Sender` reads the first four fields; `Receiver` reads
 /// the last two (it learns k/r/scheme/symbol_size from each symbol header, which
 /// is what makes the parameters changeable mid-stream).
-struct Config {
+struct Options {
   /// Sender: field / scheme. Receiver: ignored.
   Scheme scheme = Scheme::kReedSolomon;
   /// Sender: source symbols per block (k). 1..64.
@@ -74,12 +74,14 @@ struct Config {
   std::size_t max_buffered_blocks = 64;
 };
 
+using Config [[deprecated("use Options")]] = Options;
+
 /// 0 when the fields *this role* uses are sane, otherwise `UV_EINVAL`.
-int ValidateConfig(const Config& config, bool for_sender);
+int ValidateConfig(const Options& config, bool for_sender);
 /// Bytes of header in front of every symbol's payload (16).
 std::size_t HeaderSize() noexcept;
 /// Header + `config.symbol_size`: the largest datagram the sender emits.
-std::size_t MaxSymbolSize(const Config& config) noexcept;
+std::size_t MaxSymbolSize(const Options& config) noexcept;
 
 struct Stats {
   std::uint64_t blocks = 0;
@@ -99,7 +101,7 @@ struct ReceiverStats {
 
 /// Encodes a byte stream into `k + r` datagram symbols per block.
 ///
-///     fec::Config config;                       // k = 10, r = 3, 1200-byte symbols
+///     fec::Options config;                       // k = 10, r = 3, 1200-byte symbols
 ///     auto sender = fec::Sender::Create(config, &error);
 ///     auto symbols = co_await ...;              // not a coroutine: pure CPU
 ///     for (auto& symbol : *sender->Add(payload)) co_await udp->SendTo(symbol, peer);
@@ -114,7 +116,7 @@ class UVPP_API Sender {
   ~Sender();
 
   /// `nullptr` (with `*error` set) on an invalid config.
-  static std::shared_ptr<Sender> Create(const Config& config, int* error = nullptr);
+  static std::shared_ptr<Sender> Create(const Options& config, int* error = nullptr);
 
   /// Appends payload; returns the symbols to transmit now (frequently empty).
   Result<std::vector<std::string>> Add(std::string_view payload);
@@ -123,8 +125,8 @@ class UVPP_API Sender {
 
   /// Applies from the *next* block. Safe mid-stream: every symbol header carries
   /// its own k/r/scheme/symbol_size, so the receiver follows automatically.
-  int SetConfig(const Config& config);
-  Config config() const;
+  int SetConfig(const Options& config);
+  Options config() const;
   Stats stats() const;
 
  private:
@@ -164,10 +166,10 @@ class UVPP_API Receiver {
   Receiver& operator=(const Receiver&) = delete;
   ~Receiver();
 
-  static std::shared_ptr<Receiver> Create(const Config& config, int* error = nullptr);
+  static std::shared_ptr<Receiver> Create(const Options& config, int* error = nullptr);
 
   /// One datagram in. Errors are `UV_EINVAL`/`UV_EPROTO` (not a symbol of ours)
-  /// and `UV_EMSGSIZE` (larger than `Config::max_symbol_size`); a symbol that is
+  /// and `UV_EMSGSIZE` (larger than `Options::max_symbol_size`); a symbol that is
   /// merely useless (duplicate, or a block that is not decodable yet) is *not* an
   /// error and yields an empty `Output`.
   Result<Output> Put(std::string_view symbol);
@@ -269,11 +271,11 @@ UVPP_API int RequiredRepair(int k, double p, double target, int max_repair);
 /// The decision, as a pure function of the policy, the current config and the
 /// feedback. Picks the `(k, r)` with the lowest overhead that still meets
 /// `target_residual`, applies hysteresis, and clamps to the policy's bounds.
-UVPP_API Recommendation Recommend(const Policy& policy, const Config& current,
+UVPP_API Recommendation Recommend(const Policy& policy, const Options& current,
                                   const Feedback& feedback);
 
 /// `Recommend` folded into a config ready for `Sender::SetConfig`.
-UVPP_API Config RecommendedConfig(const Policy& policy, const Config& current,
+UVPP_API Options RecommendedConfig(const Policy& policy, const Options& current,
                                   const Feedback& feedback);
 
 }  // namespace fec

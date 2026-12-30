@@ -6,17 +6,14 @@
 
 #include <uvpp/core/cancel.h>
 #include <uvpp/core/detail/stream_state.h>
-#include <uvpp/transport/endpoint.h>
 #include <uvpp/core/export.h>
 #if defined(UVPP_HAS_FS)
 #include <uvpp/platform/fs.h>
 #endif
-#include <uvpp/transport/pipe.h>
 #include <uvpp/platform/resolve.h>
 #include <uvpp/core/result.h>
 #include <uvpp/core/signal.h>
 #include <uvpp/core/task.h>
-#include <uvpp/transport/tcp.h>
 
 #include <coroutine>
 #include <cstddef>
@@ -59,108 +56,6 @@ struct IoSlot : Op {
 using StatusSlot = IoSlot<int>;
 
 }  // namespace detail
-
-// --- connect ------------------------------------------------------------------
-
-/// `co_await ConnectTo(tcp, Endpoint::FromString("127.0.0.1:80"))`.
-///
-/// The first argument stays explicit (the Tcp owns the socket; the awaiter only
-/// borrows it). Loop and cancellation token are injected by the promise.
-class UVPP_API TcpConnectAwaiter {
- public:
-  TcpConnectAwaiter(Tcp* tcp, Endpoint remote) noexcept;
-  TcpConnectAwaiter(Tcp* tcp, Endpoint remote, CancelToken token) noexcept;
-  ~TcpConnectAwaiter();
-
-  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
-  void OnToken(CancelToken token) noexcept { if (!token_.valid()) token_ = std::move(token); }
-
-  bool await_ready() const noexcept { return tcp_ == nullptr; }
-  bool await_suspend(std::coroutine_handle<> handle);
-  Result<void> await_resume() const noexcept;
-
- private:
-  Tcp* tcp_ = nullptr;
-  Loop* loop_ = nullptr;
-  Endpoint remote_;
-  CancelToken token_;
-  std::shared_ptr<detail::StatusSlot> slot_;
-  detail::HookRegistration hook_;
-};
-
-inline TcpConnectAwaiter ConnectTo(Tcp* tcp, Endpoint remote) noexcept {
-  return TcpConnectAwaiter(tcp, std::move(remote));
-}
-
-/// Same, with an explicit token: needed when one operation has to obey two sources
-/// of cancellation (the caller's and a per-attempt deadline), which is what a
-/// Happy Eyeballs race does. The promise only injects its own token when the
-/// awaiter has none, so the explicit one wins.
-inline TcpConnectAwaiter ConnectTo(Tcp* tcp, Endpoint remote, CancelToken token) noexcept {
-  // A prvalue return: the awaiter is deliberately not copyable or movable.
-  return TcpConnectAwaiter(tcp, std::move(remote), std::move(token));
-}
-
-/// Same for uvpp::Pipe (Unix domain socket / Windows named pipe).
-class UVPP_API PipeConnectAwaiter {
- public:
-  PipeConnectAwaiter(Pipe* pipe, std::string name);
-  ~PipeConnectAwaiter();
-
-  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
-  void OnToken(CancelToken token) noexcept { if (!token_.valid()) token_ = std::move(token); }
-
-  bool await_ready() const noexcept { return pipe_ == nullptr; }
-  bool await_suspend(std::coroutine_handle<> handle);
-  Result<void> await_resume() const noexcept;
-
- private:
-  Pipe* pipe_ = nullptr;
-  Loop* loop_ = nullptr;
-  std::string name_;
-  CancelToken token_;
-  std::shared_ptr<detail::StatusSlot> slot_;
-  detail::HookRegistration hook_;
-};
-
-inline PipeConnectAwaiter ConnectPipe(Pipe* pipe, std::string name) {
-  return PipeConnectAwaiter(pipe, std::move(name));
-}
-
-// --- accept -------------------------------------------------------------------
-
-/// `co_await Accept(server)` - the next connection of a Listen(backlog) server.
-///
-///     for (;;) {
-///       auto accepted = co_await Accept(server.get());
-///       if (!accepted) break;                 // UV_ECANCELED / UV_EOF
-///       UVPP_GO(loop, Serve((*accepted).get()));
-///     }
-class UVPP_API AcceptAwaiter {
- public:
-  explicit AcceptAwaiter(Tcp* server) noexcept : server_(server) {}
-  ~AcceptAwaiter();
-
-  void OnLoop(Loop* loop) noexcept { loop_ = loop; }
-  void OnToken(CancelToken token) noexcept {
-    if (!token_.valid()) {
-      token_ = std::move(token);
-    }
-  }
-
-  bool await_ready() const noexcept { return server_ == nullptr; }
-  bool await_suspend(std::coroutine_handle<> handle);
-  Result<std::shared_ptr<Tcp>> await_resume() noexcept;
-
- private:
-  Tcp* server_ = nullptr;
-  Loop* loop_ = nullptr;
-  CancelToken token_;
-  std::shared_ptr<detail::AcceptSlot> slot_;
-  detail::HookRegistration hook_;
-};
-
-inline AcceptAwaiter Accept(Tcp* server) noexcept { return AcceptAwaiter(server); }
 
 // --- signals ------------------------------------------------------------------
 
@@ -340,7 +235,7 @@ class StreamReadAwaiter {
     // `epoll_ctl` DEL and ADD on every single request.
     if constexpr (requires(Stream* s) { s->ReadSlotPtr(); }) {
       detail::ReadSlot* slot = stream_->ReadSlotPtr();
-      if (slot != nullptr && slot->has_cached_chunk()) {
+      if (slot != nullptr && slot->HasCachedChunk()) {
         slot_raw_ = slot;
         return true;
       }
@@ -562,7 +457,7 @@ class StreamReadIntoAwaiter {
     if (stream_ == nullptr || dst_ == nullptr) return true;
     if constexpr (requires(Stream* s) { s->ReadSlotPtr(); }) {
       detail::ReadSlot* slot = stream_->ReadSlotPtr();
-      if (slot != nullptr && slot->has_cached_chunk()) {
+      if (slot != nullptr && slot->HasCachedChunk()) {
         slot_raw_ = slot;
         return true;
       }

@@ -70,7 +70,7 @@ std::string PeerKey(const Address& remote) {
     std::string ip = EndpointIpText(remote.endpoint());
     if (!ip.empty()) return ip;
   }
-  if (remote.is_domain()) return std::string(remote.host());
+  if (remote.IsDomain()) return std::string(remote.host());
   return "unknown";
 }
 

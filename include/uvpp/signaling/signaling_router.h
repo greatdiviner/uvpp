@@ -1,5 +1,7 @@
 // uvpp - signaling::Router（跨节点投递）：多信令节点如何把一个客户端当成"一个人的一个地址"。
 //
+// SPDX-License-Identifier: MIT
+//
 // 设计取舍见 docs/DESIGN.md §17.43。这一层只回答一个问题：
 //
 //   **"我要把这一帧交给客户端 X，谁负责把它送进 X 的会话？"**

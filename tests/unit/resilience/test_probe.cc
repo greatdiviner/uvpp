@@ -17,6 +17,7 @@
 #if defined(UVPP_HAS_TLS)
 #include "test_tls_certificate.h"
 #include <uvpp/transport/tls.h>
+#include <uvpp/transport/tcp_stream.h>
 #endif
 
 #include <atomic>

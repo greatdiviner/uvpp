@@ -1,8 +1,10 @@
 // uvpp - single UDP main socket for PCDN-P2P (UVNP v4.07).
+//
+// SPDX-License-Identifier: MIT
 
 #pragma once
 
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/export.h>
 #include <uvpp/p2p/p2p_metrics.h>
 #include <uvpp/p2p/p2p_wire.h>
@@ -50,7 +52,7 @@ struct UVPP_API UdpMainSocketOptions {
   /// caller can regenerate host candidates for signaling.
   std::function<void(std::uint16_t)> on_port_selected;
   /// Optional fixed-cardinality observability hook (drops + port rotation).
-  P2pEventCallback observer;
+  EventCallback observer;
 };
 
 struct UVPP_API UdpMainSocketStats {

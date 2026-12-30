@@ -6,13 +6,14 @@
 
 #include <uvpp/core/cancel.h>
 #include <uvpp/platform/dns.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/export.h>
 #include <uvpp/platform/resolve.h>
 #include <uvpp/core/result.h>
 #include <uvpp/core/stream.h>
 #include <uvpp/core/task.h>
 #include <uvpp/transport/tcp.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include <chrono>
 #include <cstddef>

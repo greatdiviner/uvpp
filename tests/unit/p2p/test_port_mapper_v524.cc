@@ -84,7 +84,7 @@ UVPP_TEST(port_mapper_v524, pcp_ipv6_map_codec_and_result_codes) {
   CHECK_TRUE(decoded.has_value());
   if (decoded.has_value()) {
     CHECK_EQ(decoded->result, 0);
-    CHECK_TRUE(decoded->code == pcp_result_code::kSuccess);
+    CHECK_TRUE(decoded->code == PcpCode::kSuccess);
     CHECK_EQ(decoded->lifetime, 3600u);
     CHECK_EQ(decoded->internal_port, 51820);
     CHECK_EQ(decoded->external_port, 40000);
@@ -94,10 +94,10 @@ UVPP_TEST(port_mapper_v524, pcp_ipv6_map_codec_and_result_codes) {
     CHECK_TRUE(decoded->external_address.ToString().find("2001:db8") != std::string::npos);
   }
 
-  CHECK_TRUE(PcpResultCode(8) == pcp_result_code::kNoResources);
-  CHECK_TRUE(PcpResultCode(99) == pcp_result_code::kUnknown);
-  CHECK_EQ(std::string(PcpResultName(pcp_result_code::kNoResources)), std::string("NO_RESOURCES"));
-  CHECK_EQ(std::string(PcpResultName(pcp_result_code::kUnsupportedOpcode)),
+  CHECK_TRUE(PcpResultCode(8) == PcpCode::kNoResources);
+  CHECK_TRUE(PcpResultCode(99) == PcpCode::kUnknown);
+  CHECK_EQ(std::string(PcpResultName(PcpCode::kNoResources)), std::string("NO_RESOURCES"));
+  CHECK_EQ(std::string(PcpResultName(PcpCode::kUnsupportedOpcode)),
            std::string("UNSUPP_OPCODE"));
   CHECK_EQ(PcpResultError(8), static_cast<int>(UV_ENOSPC));
 }
@@ -120,7 +120,7 @@ UVPP_TEST(port_mapper_v524, pcp_announce_and_peer_codec_and_policy) {
   CHECK_TRUE(decoded_announce.has_value());
   if (decoded_announce.has_value()) {
     CHECK_EQ(decoded_announce->lifetime, 60u);
-    CHECK_TRUE(decoded_announce->code == pcp_result_code::kSuccess);
+    CHECK_TRUE(decoded_announce->code == PcpCode::kSuccess);
     CHECK_EQ(decoded_announce->external_address.ToString(), std::string("198.51.100.33:51820"));
   }
 
@@ -247,7 +247,7 @@ UVPP_TEST(port_mapper_v524, pcp_announce_and_peer_codec_and_policy) {
       } else {
         *denied_out = rejected.error();
       }
-      pcp_peer_policy policy;
+      PcpPeerPolicy policy;
       policy.allow_peer = true;
       policy.peer_allowlist = {Endpoint::FromString("203.0.113.9:3478", 0)};
       pcp->SetPeerPolicy(policy);
@@ -295,11 +295,11 @@ UVPP_TEST(port_mapper_v524, auto_renew_preserves_port_and_emits_lost) {
   uvpp_test::Cell<int> lost_reason{0};
   uvpp_test::Guarded<int> lost_protocol;
 
-  port_mapper_backend backend;
-  backend.discover = [](const gateway_discovery_options&, uvpp::CancelToken)
-      -> Task<Result<std::vector<gateway_device>>> {
-    gateway_device device;
-    device.protocol = mapping_protocol::kPcp;
+  PortMapperBackend backend;
+  backend.discover = [](const GatewayDiscoveryOptions&, uvpp::CancelToken)
+      -> Task<Result<std::vector<GatewayDevice>>> {
+    GatewayDevice device;
+    device.protocol = MappingProtocol::kPcp;
     device.gateway = Endpoint::LoopbackIpv4(5351);
     device.control_endpoint = device.gateway;
     device.service_type = "pcp";
@@ -307,9 +307,9 @@ UVPP_TEST(port_mapper_v524, auto_renew_preserves_port_and_emits_lost) {
     device.supports_ipv4 = true;
     device.usable = true;
     device.priority = 20;
-    co_return std::vector<gateway_device>{device};
+    co_return std::vector<GatewayDevice>{device};
   };
-  backend.map = [&map_calls, &suggested_port](mapping_protocol, const MappingRequest& request,
+  backend.map = [&map_calls, &suggested_port](MappingProtocol, const MappingRequest& request,
                                              uvpp::CancelToken) -> Task<Result<Mapping>> {
     map_calls = map_calls.get() + 1;
     if (request.lifetime_seconds == 0) {
@@ -333,18 +333,18 @@ UVPP_TEST(port_mapper_v524, auto_renew_preserves_port_and_emits_lost) {
     co_return Error(UV_ETIMEDOUT);
   };
 
-  port_mapper_options options;
+  PortMapperOptions options;
   options.enable_pcp = true;
   options.enable_natpmp = false;
   options.enable_upnp = false;
   options.auto_renew = true;
   options.min_renewal_ns = 50ULL * 1000000ULL;
   options.max_renewal_ns = 100ULL * 1000000ULL;
-  options.on_mapping_updated = [&updated_count](const mapping_lease&) {
+  options.on_mapping_updated = [&updated_count](const MappingLease&) {
     updated_count = updated_count.get() + 1;
   };
   options.on_mapping_lost = [&lost_count, &lost_reason, &lost_protocol](
-                                const mapping_lost_event& event) {
+                                const MappingLostEvent& event) {
     lost_count = lost_count.get() + 1;
     lost_reason = event.reason;
     lost_protocol.with([&](int& slot) { slot = static_cast<int>(event.protocol); });
@@ -367,8 +367,8 @@ UVPP_TEST(port_mapper_v524, auto_renew_preserves_port_and_emits_lost) {
     UVPP_GO(thread.loop(), [](std::shared_ptr<PortMapper> pm, uvpp_test::Cell<int>* st,
                               uvpp_test::Guarded<uint16_t>* port_out,
                               uvpp_test::Guarded<uint32_t>* renewal_out) -> Task<void> {
-      port_mapping_request request;
-      request.preferred = mapping_protocol::kPcp;
+      PortMappingRequest request;
+      request.preferred = MappingProtocol::kPcp;
       request.internal_port = 50000;
       request.lifetime_seconds = 3600;
       auto mapped = co_await pm->Map(request);
@@ -393,13 +393,13 @@ UVPP_TEST(port_mapper_v524, auto_renew_preserves_port_and_emits_lost) {
   // EmitLost 在回退 Map() 之前：lost 回调到时回退的 Map 还在路上（状态 kDiscovering），
   // 要等它走完才落到 kFailed——整机高负载下这两步之间的窗口会拉长，直接断言会偶发失败。
   CHECK_TRUE(uvpp_test::WaitFor(
-      [&] { return lost_count.get() > 0 && mapper->state() == mapping_state::kFailed; }, 5s));
+      [&] { return lost_count.get() > 0 && mapper->state() == MappingState::kFailed; }, 5s));
   CHECK_EQ(lost_count.get(), 1);
   CHECK_EQ(lost_reason.get(), static_cast<int>(UV_ETIMEDOUT));
   CHECK_EQ(lost_protocol.with([](const int& v) { return v; }),
-           static_cast<int>(mapping_protocol::kPcp));
+           static_cast<int>(MappingProtocol::kPcp));
   CHECK_EQ(map_calls.get(), 2);
-  CHECK_TRUE(mapper->state() == mapping_state::kFailed);
+  CHECK_TRUE(mapper->state() == MappingState::kFailed);
   CHECK_TRUE(mapper->stats().auto_renew_ticks >= 1ULL);
   CHECK_EQ(mapper->stats().lost_events, 1ULL);
   CHECK_TRUE(mapper->lease().last_error == UV_ETIMEDOUT);
@@ -410,9 +410,9 @@ UVPP_TEST(port_mapper_v524, auto_renew_preserves_port_and_emits_lost) {
 }
 
 UVPP_TEST(port_mapper_v524, mapping_candidate_injection_dedup_and_remove) {
-  mapping_lease lease;
-  lease.protocol = mapping_protocol::kPcp;
-  lease.state = mapping_state::kActive;
+  MappingLease lease;
+  lease.protocol = MappingProtocol::kPcp;
+  lease.state = MappingState::kActive;
   lease.mapping.protocol = Protocol::kUdp;
   lease.mapping.internal_port = 40000;
   lease.mapping.external_port = 40000;
@@ -424,22 +424,22 @@ UVPP_TEST(port_mapper_v524, mapping_candidate_injection_dedup_and_remove) {
   CHECK_TRUE(built.has_value());
   if (built) {
     CHECK_EQ(built->id, 1);
-    CHECK_TRUE(built->reachability == uvpp::P2pReachability::kDirectPublic);
+    CHECK_TRUE(built->reachability == uvpp::Reachability::kDirectPublic);
     CHECK_TRUE(built->direct_public);
     CHECK_EQ(built->priority, uvpp::p2p::kDirectMappingCandidatePriority);
-    CHECK_TRUE((built->transport_mask & (1u << static_cast<unsigned>(uvpp::P2pTransport::kKcp))) != 0);
-    CHECK_TRUE((built->transport_mask & (1u << static_cast<unsigned>(uvpp::P2pTransport::kQuic))) != 0);
-    CHECK_TRUE((built->transport_mask & (1u << static_cast<unsigned>(uvpp::P2pTransport::kTcp))) == 0);
+    CHECK_TRUE((built->transport_mask & (1u << static_cast<unsigned>(uvpp::Transport::kKcp))) != 0);
+    CHECK_TRUE((built->transport_mask & (1u << static_cast<unsigned>(uvpp::Transport::kQuic))) != 0);
+    CHECK_TRUE((built->transport_mask & (1u << static_cast<unsigned>(uvpp::Transport::kTcp))) == 0);
   }
-  mapping_lease inactive = lease;
-  inactive.state = mapping_state::kFailed;
+  MappingLease inactive = lease;
+  inactive.state = MappingState::kFailed;
   CHECK_FALSE(uvpp::p2p::BuildMappingCandidate(inactive, 1).has_value());
 
   std::vector<uvpp::P2pCandidate> candidates;
-  uvpp::p2p::mapping_candidate_meta meta;
+  uvpp::p2p::MappingCandidateMeta meta;
   CHECK_TRUE(uvpp::p2p::UpsertMappingCandidate(candidates, lease, 1, &meta));
   CHECK_EQ(candidates.size(), 1u);
-  CHECK_TRUE(meta.protocol == mapping_protocol::kPcp);
+  CHECK_TRUE(meta.protocol == MappingProtocol::kPcp);
   CHECK_EQ(meta.expires_at_ns, 123456ULL);
   CHECK_TRUE(meta.fixed_external_port);
 
@@ -448,7 +448,7 @@ UVPP_TEST(port_mapper_v524, mapping_candidate_injection_dedup_and_remove) {
   better.id = 2;
   better.endpoint = lease.external_endpoint;
   better.priority = 10;
-  better.reachability = uvpp::P2pReachability::kReflexive;
+  better.reachability = uvpp::Reachability::kReflexive;
   candidates.push_back(better);
   // Incoming default priority (50) is worse than 10: reject and leave list as is.
   CHECK_FALSE(uvpp::p2p::UpsertMappingCandidate(candidates, lease, 1));

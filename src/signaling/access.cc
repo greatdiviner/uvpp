@@ -318,7 +318,7 @@ std::uint64_t AccessConnection::LastActivityNanos() const noexcept {
   return impl_ ? impl_->last_activity_ns : 0;
 }
 
-Result<void> AccessConnection::SendPacket(const wire::SignalingPacket& packet, bool droppable) {
+Result<void> AccessConnection::SendPacket(const wire::Packet& packet, bool droppable) {
   if (!impl_) return Error(UV_EINVAL);
   Impl& d = *impl_;
   if (!d.open.load(std::memory_order_acquire) || d.flush_close.load(std::memory_order_acquire)) {
@@ -347,7 +347,7 @@ Result<void> AccessConnection::SendError(wire::ErrorCode code, std::string_view 
   auto payload = wire::EncodeError(error);
   if (!payload) return Error(payload.error());
 
-  wire::SignalingPacket packet;
+  wire::Packet packet;
   packet.header.version = wire::kProtocolVersion;
   packet.header.type = wire::PacketType::kError;
   packet.header.packet_id = impl_->next_packet_id++;
@@ -418,7 +418,7 @@ Task<void> AccessConnection::RunReader() {
   Impl& d = *impl_;
   wire::FrameDecoder decoder(d.transport, d.options.max_frame_bytes);
 
-  auto handle_heartbeat = [&](const wire::SignalingPacket& request) {
+  auto handle_heartbeat = [&](const wire::Packet& request) {
     detail::Bump(d.counters->heartbeats_in);
     wire::HeartbeatResponse response;
     response.server_time_ms = static_cast<std::uint64_t>(std::max<std::int64_t>(0, UnixMillis()));
@@ -432,7 +432,7 @@ Task<void> AccessConnection::RunReader() {
       detail::Bump(d.counters->protocol_errors);
       return;
     }
-    wire::SignalingPacket reply;
+    wire::Packet reply;
     reply.header.version = wire::kProtocolVersion;
     reply.header.type = wire::PacketType::kHeartbeatResponse;
     reply.header.packet_id = d.next_packet_id++;
@@ -479,7 +479,7 @@ Task<void> AccessConnection::RunReader() {
       std::string frame = std::move(**next);
       detail::Bump(d.counters->frames_in);
 
-      auto packet = wire::DecodeSignalingPacket(frame);
+      auto packet = wire::DecodePacket(frame);
       if (!packet) {
         detail::Bump(d.counters->protocol_errors);
         stop_reading = true;

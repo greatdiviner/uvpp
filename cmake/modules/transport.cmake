@@ -1,7 +1,6 @@
 # cmake/modules/transport.cmake — uvpp transport 模块源码清单（单一来源）。
 
 set(UVPP_TRANSPORT_SOURCES
-  src/transport/endpoint.cc
   src/transport/pipe.cc
   src/transport/service.cc
   src/transport/datagram.cc
@@ -12,6 +11,7 @@ set(UVPP_TRANSPORT_SOURCES
   src/transport/connection_state.cc
   src/transport/transport_router.cc
   src/transport/stream_adapters.cc
+  src/transport/connect_awaiters.cc
   src/transport/address.cc
   src/transport/context.cc
   src/transport/kind.cc

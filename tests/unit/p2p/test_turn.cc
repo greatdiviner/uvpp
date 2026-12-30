@@ -117,7 +117,7 @@ void StartFakeTurn(LoopThread& thread, FakeTurn* turn) {
         raw->TrySend(from, reply.Encode());
       };
 
-      if (!request->has_message_integrity()) {
+      if (!request->HasMessageIntegrity()) {
         ++turn->unsigned_requests;
         challenge(401);
         return;

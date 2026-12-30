@@ -1,10 +1,12 @@
 // uvpp - P2P path probing: binder hole punching, concurrent ping/pong probes,
 // PMTU fallback, PathSet ranking and failed-pair cooldown (UVNP v4.07).
+//
+// SPDX-License-Identifier: MIT
 
 #pragma once
 
 #include <uvpp/core/cancel.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/export.h>
 #include <uvpp/core/go.h>
 #include <uvpp/p2p/p2p_metrics.h>
@@ -59,7 +61,7 @@ struct UVPP_API CandidatePair {
   std::uint16_t remote_candidate_id = 0;
   Endpoint local;
   Endpoint remote;
-  P2pReachability reachability = P2pReachability::kHost;
+  Reachability reachability = Reachability::kHost;
   bool direct_public = false;
   bool relay = false;
   std::uint32_t priority = 0;
@@ -80,7 +82,7 @@ struct UVPP_API PathProbeOptions {
   bool nomination = false;
   PathProbeAuth auth;
   /// Optional low-cardinality observability hook (binder/probe/punch events).
-  P2pEventCallback observer;
+  EventCallback observer;
 };
 
 struct UVPP_API PathProbeResult {

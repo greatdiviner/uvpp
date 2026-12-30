@@ -1,7 +1,9 @@
 // uvpp - Access 会话层（Handshake / Register / Heartbeat；PLAN-SIGNALING §14 L3）。
 //
+// SPDX-License-Identifier: MIT
+//
 // L2 `AccessServer` 负责连接（传输、分帧、队列、心跳超时、限流）；L3
-// `AccessSessionService` 作为它的 `AccessPacketHandler`，把 L1 `SignalingPacket`
+// `AccessSessionService` 作为它的 `AccessPacketHandler`，把 L1 `Packet`
 // 里的三阶段消息落到会话语义：
 //   * HandshakeRequest/Response → 探活、版本/时间/心跳参数协商、服务端 nonce；
 //   * RegisterRequest/Response  → 身份鉴权（长期 credential 或短期 session_token）、
@@ -124,7 +126,7 @@ class UVPP_API AccessPeerAuthenticator {
  public:
   virtual ~AccessPeerAuthenticator() = default;
   virtual Task<AccessAuthDecision> Authenticate(const wire::RegisterRequest& request,
-                                                 const wire::SignalingHeader& header) = 0;
+                                                 const wire::Header& header) = 0;
 };
 
 /// 进程内参考实现：peer_id → credential SHA-256；支持 retired/banned/rate-limited。
@@ -142,7 +144,7 @@ class UVPP_API MemoryAccessPeerAuthenticator final : public AccessPeerAuthentica
   bool HasPeer(std::string_view peer_id) const;
 
   Task<AccessAuthDecision> Authenticate(const wire::RegisterRequest& request,
-                                        const wire::SignalingHeader& header) override;
+                                        const wire::Header& header) override;
 
  private:
   struct Peer {
@@ -233,7 +235,7 @@ class UVPP_API AccessSessionService final
 
   /// 直接处理一条上行包（心跳请求要由本服务处理时，AccessOptions::local_heartbeat
   /// 应设为 false；默认 true 时心跳已在 L2 Access 内回复）。
-  Task<void> Handle(std::shared_ptr<AccessConnection> connection, wire::SignalingPacket packet);
+  Task<void> Handle(std::shared_ptr<AccessConnection> connection, wire::Packet packet);
 
   /// 返回可交给 `AccessServer::Create(..., handler)` 的 `AccessPacketHandler`。
   AccessPacketHandler Handler();

@@ -34,7 +34,7 @@ using uvpp::LoopThread;
 using uvpp::Result;
 using uvpp::Task;
 using uvpp::Udp;
-using uvpp::p2p::P2pOptions;
+using uvpp::p2p::Options;
 using uvpp::p2p::Socket;
 using uvpp::stun::Filtering;
 using uvpp::stun::Mapping;
@@ -46,7 +46,7 @@ using uvpp::stun::Server;
 /// that reads the cell without waiting would pass even if the scenario never ran.
 constexpr int kPending = 1 << 30;
 
-std::shared_ptr<Socket> MakeSocket(Loop* loop, P2pOptions options = {}) {
+std::shared_ptr<Socket> MakeSocket(Loop* loop, Options options = {}) {
   auto socket = Socket::Create(loop, std::move(options));
   return socket ? *socket : nullptr;
 }
@@ -90,7 +90,7 @@ UVPP_TEST(p2p, reject_invalid_options) {
   LoopThread thread("p2p-invalid");
   thread.Start();
   thread.RunInLoopSync([&]() {
-    P2pOptions options;
+    Options options;
     options.bind = Endpoint{};
     auto socket = Socket::Create(thread.loop(), options);
     CHECK_FALSE(socket);
@@ -506,7 +506,7 @@ UVPP_TEST(p2p, pmp_mapping_from_the_socket_port) {
 
   std::shared_ptr<Socket> socket;
   thread.RunInLoopSync([&]() {
-    P2pOptions options;
+    Options options;
     options.gateway = gateway_address;  // explicit: a unit test has no routing table
     socket = MakeSocket(thread.loop(), options);
   });
@@ -610,7 +610,7 @@ UVPP_TEST(p2p, unknown_datagrams_are_counted_not_swallowed) {
 UVPP_TEST(p2p, unknown_flood_is_rate_limited_without_touching_legal_traffic) {
   uvpp::LoopThread thread("uvpp.p2p.unknown-flood");
   CHECK_EQ(thread.Start(), 0);
-  uvpp::p2p::P2pOptions options;
+  uvpp::p2p::Options options;
   options.bind = Endpoint::LoopbackIpv4(0);
   options.unknown_rate_per_second = 50.0;
   options.unknown_burst = 5.0;

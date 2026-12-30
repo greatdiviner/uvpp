@@ -97,7 +97,8 @@ struct ReadSlot : Op {
   bool borrow = false;
 
   std::size_t queued() const noexcept { return chunks.size() - head; }
-  bool has_cached_chunk() const noexcept { return queued() != 0 || status != 0; }
+  bool HasCachedChunk() const noexcept { return queued() != 0 || status != 0; }
+  [[deprecated("use HasCachedChunk")]] bool has_cached_chunk() const noexcept { return HasCachedChunk(); }
 
   /// Arms the slot for the next chunk: the previous read is finished with.
   /// Queued chunks are deliberately kept - they belong to the caller, not to

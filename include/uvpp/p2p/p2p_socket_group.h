@@ -6,7 +6,9 @@
 // the explicit opt-in escape hatch for deployments that need traffic isolation
 // or per-NIC queues: the caller binds a control socket plus one or more
 // dedicated data/auxiliary sockets, then hands each socket to the transport
-// that should use it (for example P2pKcpHub::Create(loop, data_socket)).
+// that should use it (for example KcpHub::Create(loop, data_socket)).
+//
+// SPDX-License-Identifier: MIT
 
 #pragma once
 
@@ -37,7 +39,7 @@ inline constexpr bool kP2pMultiSocketEnabled = true;
 inline constexpr std::size_t kP2pSocketGroupDefaultMaxSockets = 8;
 inline constexpr std::size_t kP2pSocketGroupHardMaxSockets = 64;
 
-/// Logical role of a socket in a P2pSocketGroup.
+/// Logical role of a socket in a SocketGroup.
 enum class UdpSocketRole : std::uint8_t {
   kControl = 0,  ///< STUN/TURN, binder/probe/negotiate and signaling (exactly one)
   kData = 1,     ///< dedicated KCP / QUIC data traffic (zero or more)
@@ -45,7 +47,7 @@ enum class UdpSocketRole : std::uint8_t {
 };
 
 /// One socket to bind as part of a group.
-struct UVPP_API P2pSocketSpec {
+struct UVPP_API SocketSpec {
   /// Unique non-empty name; empty asks the group to generate one from the role
   /// ("control", "data", "data-1", "aux", ...).
   std::string name;
@@ -56,11 +58,13 @@ struct UVPP_API P2pSocketSpec {
   /// the group observer is used only when the per-socket observer is empty.
   UdpMainSocketOptions options{};
 };
+using P2pSocketSpec [[deprecated("use SocketSpec")]] = SocketSpec;
 
-struct UVPP_API P2pSocketGroupOptions {
+
+struct UVPP_API SocketGroupOptions {
   /// Explicit socket list.  Empty creates a single control socket on
   /// Endpoint::AnyIpv4(0), preserving the v4.10 single-socket default.
-  std::vector<P2pSocketSpec> sockets;
+  std::vector<SocketSpec> sockets;
   /// Maximum number of live sockets (1..kP2pSocketGroupHardMaxSockets).
   std::size_t max_sockets = kP2pSocketGroupDefaultMaxSockets;
   /// Called once per socket after a successful bind with the final port.
@@ -68,34 +72,40 @@ struct UVPP_API P2pSocketGroupOptions {
   std::function<void(std::string_view name, UdpSocketRole role, std::uint16_t port)>
       on_port_selected;
   /// Fallback observer for sockets whose own options.observer is empty.
-  P2pEventCallback observer;
+  EventCallback observer;
 };
+using P2pSocketGroupOptions [[deprecated("use SocketGroupOptions")]] = SocketGroupOptions;
 
-struct UVPP_API P2pSocketStatsEntry {
+
+struct UVPP_API SocketStatsEntry {
   std::string name;
   UdpSocketRole role = UdpSocketRole::kControl;
   UdpMainSocketStats stats{};
 };
+using P2pSocketStatsEntry [[deprecated("use SocketStatsEntry")]] = SocketStatsEntry;
 
-struct UVPP_API P2pSocketGroupStats {
+
+struct UVPP_API SocketGroupStats {
   std::size_t socket_count = 0;
   UdpMainSocketStats total{};
-  std::vector<P2pSocketStatsEntry> sockets;
+  std::vector<SocketStatsEntry> sockets;
 };
+using P2pSocketGroupStats [[deprecated("use SocketGroupStats")]] = SocketGroupStats;
+
 
 /// Owns a control socket plus optional dedicated data/auxiliary sockets on one
 /// Loop.  All methods are loop-thread calls, matching UdpMainSocket; sockets
 /// are not shared across threads.  The group never reuses a local endpoint
 /// within itself (same address + port is rejected with UV_EADDRINUSE), and
 /// closing the group closes every socket.
-class UVPP_API P2pSocketGroup final : public std::enable_shared_from_this<P2pSocketGroup> {
+class UVPP_API SocketGroup final : public std::enable_shared_from_this<SocketGroup> {
  public:
-  static Result<std::shared_ptr<P2pSocketGroup>> Create(Loop* loop,
-                                                        P2pSocketGroupOptions options = {});
-  ~P2pSocketGroup();
+  static Result<std::shared_ptr<SocketGroup>> Create(Loop* loop,
+                                                        SocketGroupOptions options = {});
+  ~SocketGroup();
 
-  P2pSocketGroup(const P2pSocketGroup&) = delete;
-  P2pSocketGroup& operator=(const P2pSocketGroup&) = delete;
+  SocketGroup(const SocketGroup&) = delete;
+  SocketGroup& operator=(const SocketGroup&) = delete;
 
   Loop* loop() const noexcept { return loop_; }
   std::size_t socket_count() const noexcept { return sockets_.size(); }
@@ -114,7 +124,7 @@ class UVPP_API P2pSocketGroup final : public std::enable_shared_from_this<P2pSoc
   /// auto-generated; duplicate names return UV_EEXIST, a second control socket
   /// returns UV_EINVAL, exceeding max_sockets returns UV_ENOSPC, and a local
   /// endpoint collision returns UV_EADDRINUSE after closing the new socket.
-  Result<std::shared_ptr<UdpMainSocket>> AddSocket(P2pSocketSpec spec);
+  Result<std::shared_ptr<UdpMainSocket>> AddSocket(SocketSpec spec);
 
   /// Close and remove a data/auxiliary socket.  Removing the control socket
   /// returns UV_EBUSY; unknown names return UV_ENOENT.
@@ -133,7 +143,7 @@ class UVPP_API P2pSocketGroup final : public std::enable_shared_from_this<P2pSoc
 
   /// Aggregated counters across all live sockets, plus one entry per socket in
   /// creation order.
-  P2pSocketGroupStats stats() const;
+  SocketGroupStats stats() const;
 
   /// Close every socket and clear the group (idempotent).
   void Close();
@@ -145,9 +155,9 @@ class UVPP_API P2pSocketGroup final : public std::enable_shared_from_this<P2pSoc
     std::shared_ptr<UdpMainSocket> socket;
   };
 
-  P2pSocketGroup(Loop* loop, P2pSocketGroupOptions options);
+  SocketGroup(Loop* loop, SocketGroupOptions options);
 
-  Result<std::shared_ptr<UdpMainSocket>> AddSocketInternal(P2pSocketSpec spec,
+  Result<std::shared_ptr<UdpMainSocket>> AddSocketInternal(SocketSpec spec,
                                                            bool required_control);
   std::string MakeName(UdpSocketRole role) const;
   bool HasName(std::string_view name) const noexcept;
@@ -156,11 +166,13 @@ class UVPP_API P2pSocketGroup final : public std::enable_shared_from_this<P2pSoc
   const Entry* FindEntry(std::string_view name) const noexcept;
 
   Loop* loop_ = nullptr;
-  P2pSocketGroupOptions options_;
+  SocketGroupOptions options_;
   std::vector<Entry> sockets_;
   std::uint64_t next_auto_id_ = 0;
   bool closed_ = false;
 };
+using P2pSocketGroup [[deprecated("use SocketGroup")]] = SocketGroup;
+
 
 #endif  // UVPP_HAS_P2P_MULTI_SOCKET && UVPP_HAS_P2P_UDP
 

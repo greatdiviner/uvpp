@@ -22,6 +22,7 @@
 #endif
 #if defined(UVPP_HAS_TLS)
 #include <uvpp/transport/tls.h>
+#include <uvpp/transport/tcp_stream.h>
 #endif
 
 #include <algorithm>

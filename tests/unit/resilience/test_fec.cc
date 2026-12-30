@@ -37,8 +37,8 @@ std::string Pattern(std::size_t size, std::uint32_t seed) {
   return bytes;
 }
 
-fec::Config MakeConfig(fec::Scheme scheme, int k, int r, std::size_t symbol_size) {
-  fec::Config config;
+fec::Options MakeConfig(fec::Scheme scheme, int k, int r, std::size_t symbol_size) {
+  fec::Options config;
   config.scheme = scheme;
   config.source_symbols = k;
   config.repair_symbols = r;
@@ -47,7 +47,7 @@ fec::Config MakeConfig(fec::Scheme scheme, int k, int r, std::size_t symbol_size
   return config;
 }
 
-std::vector<std::string> Encode(const fec::Config& config, std::string_view payload, bool flush) {
+std::vector<std::string> Encode(const fec::Options& config, std::string_view payload, bool flush) {
   std::vector<std::string> symbols;
   int error = -1;
   auto sender = Sender::Create(config, &error);
@@ -105,12 +105,12 @@ Delivery Deliver(Receiver* receiver, const std::vector<std::string>& symbols) {
 UVPP_TEST(fec, config_and_symbol_validation) {
   CHECK_EQ(fec::HeaderSize(), static_cast<std::size_t>(16));
 
-  fec::Config config = MakeConfig(fec::Scheme::kReedSolomon, 4, 2, 64);
+  fec::Options config = MakeConfig(fec::Scheme::kReedSolomon, 4, 2, 64);
   CHECK_EQ(fec::ValidateConfig(config, true), 0);
   CHECK_EQ(fec::ValidateConfig(config, false), 0);
   CHECK_EQ(fec::MaxSymbolSize(config), static_cast<std::size_t>(16 + 64));
 
-  fec::Config bad = config;
+  fec::Options bad = config;
   bad.source_symbols = 0;
   CHECK_EQ(fec::ValidateConfig(bad, true), UV_EINVAL);
   bad = config;
@@ -128,7 +128,7 @@ UVPP_TEST(fec, config_and_symbol_validation) {
   bad.max_buffered_blocks = 0;
   CHECK_EQ(fec::ValidateConfig(bad, false), UV_EINVAL);
 
-  fec::Config no_sources = config;
+  fec::Options no_sources = config;
   no_sources.source_symbols = 0;
   int error = 1;
   CHECK_TRUE(Sender::Create(no_sources, &error) == nullptr);
@@ -140,7 +140,7 @@ UVPP_TEST(fec, config_and_symbol_validation) {
 }
 
 UVPP_TEST(fec, malformed_symbols_are_rejected) {
-  const fec::Config config = MakeConfig(fec::Scheme::kReedSolomon, 2, 1, 32);
+  const fec::Options config = MakeConfig(fec::Scheme::kReedSolomon, 2, 1, 32);
   const std::string payload = Pattern(64, 1);
   std::vector<std::string> symbols = Encode(config, payload, false);
   CHECK_EQ(symbols.size(), static_cast<std::size_t>(3));
@@ -186,7 +186,7 @@ UVPP_TEST(fec, malformed_symbols_are_rejected) {
 // --- round trips ------------------------------------------------------------------
 
 UVPP_TEST(fec, round_trip_without_loss) {
-  const fec::Config config = MakeConfig(fec::Scheme::kReedSolomon, 4, 2, 64);
+  const fec::Options config = MakeConfig(fec::Scheme::kReedSolomon, 4, 2, 64);
   const std::string payload = Pattern(256, 7);
   std::vector<std::string> symbols = Encode(config, payload, false);
   CHECK_EQ(symbols.size(), static_cast<std::size_t>(6));
@@ -210,7 +210,7 @@ UVPP_TEST(fec, round_trip_without_loss) {
 }
 
 UVPP_TEST(fec, every_single_and_double_erasure_is_recovered) {
-  const fec::Config config = MakeConfig(fec::Scheme::kReedSolomon, 4, 2, 32);
+  const fec::Options config = MakeConfig(fec::Scheme::kReedSolomon, 4, 2, 32);
   const std::string payload = Pattern(4 * 32, 11);
   const std::vector<std::string> symbols = Encode(config, payload, false);
   CHECK_EQ(symbols.size(), static_cast<std::size_t>(6));
@@ -250,7 +250,7 @@ UVPP_TEST(fec, every_single_and_double_erasure_is_recovered) {
 }
 
 UVPP_TEST(fec, xor_scheme_recovers_exactly_one_loss) {
-  const fec::Config config = MakeConfig(fec::Scheme::kXor, 5, 1, 24);
+  const fec::Options config = MakeConfig(fec::Scheme::kXor, 5, 1, 24);
   const std::string payload = Pattern(5 * 24, 3);
   const std::vector<std::string> symbols = Encode(config, payload, false);
   CHECK_EQ(symbols.size(), static_cast<std::size_t>(6));
@@ -280,7 +280,7 @@ UVPP_TEST(fec, reed_solomon_handles_realistic_blocks) {
   const Case cases[] = {{10, 3, 256}, {32, 8, 128}, {2, 1, 1200}, {64, 16, 512}};
 
   for (const Case& item : cases) {
-    const fec::Config config = MakeConfig(fec::Scheme::kReedSolomon, item.k, item.r, item.symbol_size);
+    const fec::Options config = MakeConfig(fec::Scheme::kReedSolomon, item.k, item.r, item.symbol_size);
     const std::string payload =
         Pattern(static_cast<std::size_t>(item.k) * item.symbol_size, static_cast<std::uint32_t>(item.k));
     const std::vector<std::string> symbols = Encode(config, payload, false);
@@ -310,7 +310,7 @@ UVPP_TEST(fec, reed_solomon_handles_realistic_blocks) {
 }
 
 UVPP_TEST(fec, stream_splits_at_arbitrary_boundaries) {
-  const fec::Config config = MakeConfig(fec::Scheme::kReedSolomon, 4, 2, 16);
+  const fec::Options config = MakeConfig(fec::Scheme::kReedSolomon, 4, 2, 16);
   const std::string payload = Pattern(100, 5);  // not a multiple of 16: needs a flush
 
   int error = -1;
@@ -345,7 +345,7 @@ UVPP_TEST(fec, stream_splits_at_arbitrary_boundaries) {
 }
 
 UVPP_TEST(fec, partial_block_flush_keeps_the_tail) {
-  const fec::Config config = MakeConfig(fec::Scheme::kReedSolomon, 8, 2, 64);
+  const fec::Options config = MakeConfig(fec::Scheme::kReedSolomon, 8, 2, 64);
   const std::string payload = Pattern(40, 9);  // less than one symbol
 
   const std::vector<std::string> symbols = Encode(config, payload, true);
@@ -360,7 +360,7 @@ UVPP_TEST(fec, partial_block_flush_keeps_the_tail) {
 }
 
 UVPP_TEST(fec, duplicates_are_ignored) {
-  const fec::Config config = MakeConfig(fec::Scheme::kReedSolomon, 2, 1, 16);
+  const fec::Options config = MakeConfig(fec::Scheme::kReedSolomon, 2, 1, 16);
   const std::string payload = Pattern(32, 13);
   const std::vector<std::string> symbols = Encode(config, payload, false);
 
@@ -385,7 +385,7 @@ UVPP_TEST(fec, duplicates_are_ignored) {
 // --- gaps -------------------------------------------------------------------------
 
 UVPP_TEST(fec, a_lost_block_is_reported_as_a_gap) {
-  const fec::Config config = MakeConfig(fec::Scheme::kReedSolomon, 2, 0, 16);
+  const fec::Options config = MakeConfig(fec::Scheme::kReedSolomon, 2, 0, 16);
   int error = -1;
   auto sender = Sender::Create(config, &error);
   CHECK_TRUE(sender != nullptr);
@@ -430,7 +430,7 @@ UVPP_TEST(fec, a_lost_block_is_reported_as_a_gap) {
 }
 
 UVPP_TEST(fec, expect_pins_the_start_of_the_stream) {
-  const fec::Config config = MakeConfig(fec::Scheme::kReedSolomon, 1, 0, 16);
+  const fec::Options config = MakeConfig(fec::Scheme::kReedSolomon, 1, 0, 16);
   int error = -1;
   auto sender = Sender::Create(config, &error);
   CHECK_TRUE(sender != nullptr);
@@ -461,7 +461,7 @@ UVPP_TEST(fec, expect_pins_the_start_of_the_stream) {
 }
 
 UVPP_TEST(fec, memory_bound_jumps_forward_and_reports_it) {
-  fec::Config config = MakeConfig(fec::Scheme::kReedSolomon, 1, 0, 8);
+  fec::Options config = MakeConfig(fec::Scheme::kReedSolomon, 1, 0, 8);
   config.max_buffered_blocks = 2;
   int error = -1;
   auto sender = Sender::Create(config, &error);
@@ -505,7 +505,7 @@ UVPP_TEST(fec, memory_bound_jumps_forward_and_reports_it) {
 }
 
 UVPP_TEST(fec, configurations_can_change_between_blocks) {
-  const fec::Config config = MakeConfig(fec::Scheme::kReedSolomon, 4, 1, 32);
+  const fec::Options config = MakeConfig(fec::Scheme::kReedSolomon, 4, 1, 32);
   int error = -1;
   auto sender = Sender::Create(config, &error);
   CHECK_TRUE(sender != nullptr);
@@ -516,7 +516,7 @@ UVPP_TEST(fec, configurations_can_change_between_blocks) {
   auto symbols = sender->Add(first);
   CHECK_TRUE(symbols.has_value());
 
-  const fec::Config changed = MakeConfig(fec::Scheme::kReedSolomon, 6, 2, 32);
+  const fec::Options changed = MakeConfig(fec::Scheme::kReedSolomon, 6, 2, 32);
   CHECK_EQ(sender->SetConfig(changed), 0);
   auto more = sender->Add(second);
   CHECK_TRUE(more.has_value());
@@ -531,7 +531,7 @@ UVPP_TEST(fec, configurations_can_change_between_blocks) {
 }
 
 UVPP_TEST(fec, sender_accounting_matches_the_wire) {
-  const fec::Config config = MakeConfig(fec::Scheme::kReedSolomon, 4, 2, 16);
+  const fec::Options config = MakeConfig(fec::Scheme::kReedSolomon, 4, 2, 16);
   int error = -1;
   auto sender = Sender::Create(config, &error);
   CHECK_TRUE(sender != nullptr);
@@ -577,7 +577,7 @@ UVPP_TEST(fec, block_loss_probability_matches_the_binomial_tail) {
 
 UVPP_TEST(fec, policy_spends_more_on_redundancy_as_loss_grows) {
   fec::Policy policy;
-  const fec::Config start = MakeConfig(fec::Scheme::kReedSolomon, 10, 0, 512);
+  const fec::Options start = MakeConfig(fec::Scheme::kReedSolomon, 10, 0, 512);
 
   int previous_repair = -1;
   const double rates[] = {0.0, 0.001, 0.01, 0.05, 0.1, 0.2, 0.4};
@@ -605,14 +605,14 @@ UVPP_TEST(fec, policy_spends_more_on_redundancy_as_loss_grows) {
 
 UVPP_TEST(fec, policy_does_not_flap_within_the_hysteresis_band) {
   fec::Policy policy;
-  const fec::Config start = MakeConfig(fec::Scheme::kReedSolomon, 10, 0, 512);
+  const fec::Options start = MakeConfig(fec::Scheme::kReedSolomon, 10, 0, 512);
 
   fec::Feedback calm;
   calm.loss_rate = 0.02;
   const fec::Recommendation first = fec::Recommend(policy, start, calm);
   CHECK_TRUE(first.changed);
 
-  fec::Config settled = start;
+  fec::Options settled = start;
   settled.source_symbols = first.source_symbols;
   settled.repair_symbols = first.repair_symbols;
 
@@ -630,7 +630,7 @@ UVPP_TEST(fec, policy_does_not_flap_within_the_hysteresis_band) {
   CHECK_TRUE(third.repair_symbols > first.repair_symbols);
 
   // And back to a clean link: the redundancy is given up again.
-  fec::Config loaded = settled;
+  fec::Options loaded = settled;
   loaded.source_symbols = third.source_symbols;
   loaded.repair_symbols = third.repair_symbols;
   fec::Feedback clean;
@@ -652,14 +652,14 @@ UVPP_TEST(fec, policy_respects_the_overhead_budget) {
   fec::Policy policy;
   policy.max_overhead = 1.5;
   policy.max_repair_symbols = 8;
-  const fec::Config start = MakeConfig(fec::Scheme::kReedSolomon, 8, 1, 256);
+  const fec::Options start = MakeConfig(fec::Scheme::kReedSolomon, 8, 1, 256);
 
   fec::Feedback hopeless;
   hopeless.loss_rate = 0.6;  // no (k, r) inside the budget can meet 1e-3
   const fec::Recommendation recommendation = fec::Recommend(policy, start, hopeless);
   CHECK_TRUE(recommendation.overhead <= policy.max_overhead + 1e-9);
 
-  const fec::Config applied = fec::RecommendedConfig(policy, start, hopeless);
+  const fec::Options applied = fec::RecommendedConfig(policy, start, hopeless);
   CHECK_EQ(fec::ValidateConfig(applied, true), 0);
   CHECK_TRUE(static_cast<double>(applied.source_symbols + applied.repair_symbols) /
                  applied.source_symbols <=

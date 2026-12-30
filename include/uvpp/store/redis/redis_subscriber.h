@@ -1,5 +1,7 @@
 // uvpp - store::redis Subscriber: a Connection in RESP2 pub/sub mode (任务书 §12).
 //
+// SPDX-License-Identifier: MIT
+//
 // RESP2 push frames are plain arrays (`*3 message foo bar`), not RESP3 `>`
 // pushes, so this class reuses the same Reader/Reply as everything else and
 // only decodes the first item text. The connection is owned by the Subscriber
@@ -67,7 +69,8 @@ class UVPP_API Subscriber final : public std::enable_shared_from_this<Subscriber
   Task<Result<void>> Reattach(std::shared_ptr<Connection> connection, CancelToken token = {});
 
   /// 内部订阅表是否包含 |channel|。
-  bool is_subscribed(std::string_view channel) const;
+  bool IsSubscribed(std::string_view channel) const;
+  [[deprecated("use IsSubscribed")]] bool is_subscribed(std::string_view channel) const { return IsSubscribed(channel); }
   std::size_t channel_count() const noexcept { return channels_.size(); }
   Connection* connection() const noexcept { return conn_.get(); }
 

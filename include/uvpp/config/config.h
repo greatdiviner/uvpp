@@ -1,5 +1,7 @@
 // uvpp - config:: 配置中心：版本化文档、原子发布、订阅回查、覆盖与回滚。
 //
+// SPDX-License-Identifier: MIT
+//
 // 语义要点（实现与测试都按这几条写）：
 //
 //   1. **PostgreSQL 是权威，Redis 是投影**。`ConfigStore` 端口只承诺"原子追加一个

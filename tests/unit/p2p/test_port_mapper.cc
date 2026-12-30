@@ -165,22 +165,22 @@ class FakeSoapServer {
 
 struct LeaseOutcome {
   int error = 0;
-  mapping_lease lease;
+  MappingLease lease;
 };
 
-LeaseOutcome RunMap(LoopThread& thread, PortMapper* mapper, port_mapping_request request) {
+LeaseOutcome RunMap(LoopThread& thread, PortMapper* mapper, PortMappingRequest request) {
   uvpp_test::Cell<int> status{-1};
-  uvpp_test::Guarded<mapping_lease> lease;
+  uvpp_test::Guarded<MappingLease> lease;
   thread.RunInLoopSync([&]() {
-    UVPP_GO(thread.loop(), [](PortMapper* m, port_mapping_request r,
-                              uvpp_test::Guarded<mapping_lease>* out,
+    UVPP_GO(thread.loop(), [](PortMapper* m, PortMappingRequest r,
+                              uvpp_test::Guarded<MappingLease>* out,
                               uvpp_test::Cell<int>* st) -> Task<void> {
       auto result = co_await m->Map(std::move(r));
       if (!result) {
         *st = result.error();
         co_return;
       }
-      out->with([&](mapping_lease& slot) { slot = *result; });
+      out->with([&](MappingLease& slot) { slot = *result; });
       *st = 0;
     }(mapper, std::move(request), &lease, &status));
   });
@@ -188,23 +188,23 @@ LeaseOutcome RunMap(LoopThread& thread, PortMapper* mapper, port_mapping_request
   LeaseOutcome outcome;
   outcome.error = status.get();
   if (outcome.error == 0) {
-    outcome.lease = lease.with([](const mapping_lease& l) { return l; });
+    outcome.lease = lease.with([](const MappingLease& l) { return l; });
   }
   return outcome;
 }
 
 LeaseOutcome RunRenew(LoopThread& thread, PortMapper* mapper) {
   uvpp_test::Cell<int> status{-1};
-  uvpp_test::Guarded<mapping_lease> lease;
+  uvpp_test::Guarded<MappingLease> lease;
   thread.RunInLoopSync([&]() {
-    UVPP_GO(thread.loop(), [](PortMapper* m, uvpp_test::Guarded<mapping_lease>* out,
+    UVPP_GO(thread.loop(), [](PortMapper* m, uvpp_test::Guarded<MappingLease>* out,
                               uvpp_test::Cell<int>* st) -> Task<void> {
       auto result = co_await m->Renew();
       if (!result) {
         *st = result.error();
         co_return;
       }
-      out->with([&](mapping_lease& slot) { slot = *result; });
+      out->with([&](MappingLease& slot) { slot = *result; });
       *st = 0;
     }(mapper, &lease, &status));
   });
@@ -212,7 +212,7 @@ LeaseOutcome RunRenew(LoopThread& thread, PortMapper* mapper) {
   LeaseOutcome outcome;
   outcome.error = status.get();
   if (outcome.error == 0) {
-    outcome.lease = lease.with([](const mapping_lease& l) { return l; });
+    outcome.lease = lease.with([](const MappingLease& l) { return l; });
   }
   return outcome;
 }
@@ -229,13 +229,13 @@ int RunRelease(LoopThread& thread, PortMapper* mapper) {
   return status.get();
 }
 
-gateway_device Device(mapping_protocol protocol, Endpoint gateway = {}) {
-  gateway_device device;
+GatewayDevice Device(MappingProtocol protocol, Endpoint gateway = {}) {
+  GatewayDevice device;
   device.protocol = protocol;
   device.usable = true;
   device.gateway = gateway;
-  device.priority = protocol == mapping_protocol::kNatPmp ? 10
-                    : protocol == mapping_protocol::kPcp  ? 20
+  device.priority = protocol == MappingProtocol::kNatPmp ? 10
+                    : protocol == MappingProtocol::kPcp  ? 20
                                                           : 100;
   return device;
 }
@@ -262,7 +262,7 @@ UVPP_TEST(port_mapper, upnp_soap_codecs_and_fault_mapping) {
 
   const std::string service = "urn:schemas-upnp-org:service:WANIPConnection:2";
   CHECK_TRUE(UpnpSoapActionValue(service, "AddPortMapping") == service + "#AddPortMapping");
-  upnp_port_mapping_request req;
+  UpnpPortMappingRequest req;
   req.protocol = Protocol::kTcp;
   req.external_port = 40000;
   req.internal_port = 51820;
@@ -287,7 +287,7 @@ UVPP_TEST(port_mapper, upnp_soap_codecs_and_fault_mapping) {
                  .find("<NewPortMappingIndex>7</NewPortMappingIndex>") != std::string::npos);
 
   const std::string fault = SoapFault(718, "ConflictInMappingEntry");
-  const upnp_soap_fault parsed = ParseUpnpSoapFault(fault);
+  const UpnpSoapFault parsed = ParseUpnpSoapFault(fault);
   CHECK_EQ(parsed.error, UV_EADDRINUSE);
   CHECK_EQ(parsed.upnp_code, 718);
   CHECK_TRUE(parsed.description == "ConflictInMappingEntry");
@@ -341,7 +341,7 @@ UVPP_TEST(port_mapper, upnp_igd_client_actions_and_timeout) {
     return SoapOk(action);
   }));
 
-  upnp_igd_options options;
+  UpnpIgdOptions options;
   options.control_endpoint = server.endpoint();
   options.control_url = "/ctl/WANIPConnection";
   options.timeout_ms = 500;
@@ -357,11 +357,11 @@ UVPP_TEST(port_mapper, upnp_igd_client_actions_and_timeout) {
 
   uvpp_test::Cell<int> status{-1};
   uvpp_test::Guarded<Endpoint> external;
-  uvpp_test::Guarded<upnp_mapping_entry> generic;
+  uvpp_test::Guarded<UpnpMappingEntry> generic;
   thread.RunInLoopSync([&]() {
     UVPP_GO(thread.loop(), [](std::shared_ptr<UpnpIgd> client,
                               uvpp_test::Guarded<Endpoint>* ext,
-                              uvpp_test::Guarded<upnp_mapping_entry>* gen,
+                              uvpp_test::Guarded<UpnpMappingEntry>* gen,
                               uvpp_test::Cell<int>* st) -> Task<void> {
       auto ip = co_await client->GetExternalIPAddress();
       if (!ip) {
@@ -369,7 +369,7 @@ UVPP_TEST(port_mapper, upnp_igd_client_actions_and_timeout) {
         co_return;
       }
       ext->with([&](Endpoint& slot) { slot = *ip; });
-      upnp_port_mapping_request req;
+      UpnpPortMappingRequest req;
       req.protocol = Protocol::kUdp;
       req.external_port = 40000;
       req.internal_port = 51820;
@@ -391,7 +391,7 @@ UVPP_TEST(port_mapper, upnp_igd_client_actions_and_timeout) {
         *st = got.error();
         co_return;
       }
-      gen->with([&](upnp_mapping_entry& slot) { slot = *got; });
+      gen->with([&](UpnpMappingEntry& slot) { slot = *got; });
       auto deleted = co_await client->DeletePortMapping(Protocol::kUdp, 40000);
       if (!deleted) {
         *st = deleted.error();
@@ -403,7 +403,7 @@ UVPP_TEST(port_mapper, upnp_igd_client_actions_and_timeout) {
   CHECK_TRUE(uvpp_test::WaitFor([&] { return status.get() != -1; }, 5s));
   CHECK_EQ(status.get(), 0);
   CHECK_TRUE(external.with([](const Endpoint& e) { return e.ToString(); }) == "203.0.113.7:0");
-  CHECK_EQ(generic.with([](const upnp_mapping_entry& e) { return e.external_port; }), 40001);
+  CHECK_EQ(generic.with([](const UpnpMappingEntry& e) { return e.external_port; }), 40001);
   const auto requests = server.requests();
   CHECK_EQ(requests.size(), std::size_t{5});
   CHECK_TRUE(requests[0].find("POST /ctl/WANIPConnection HTTP/1.1\r\n") == 0);
@@ -432,7 +432,7 @@ UVPP_TEST(port_mapper, upnp_igd_client_actions_and_timeout) {
     }
     return SoapOk(action);
   }));
-  upnp_igd_options fault_opts = options;
+  UpnpIgdOptions fault_opts = options;
   fault_opts.control_endpoint = faults.endpoint();
   std::shared_ptr<UpnpIgd> fault_client;
   thread.RunInLoopSync([&]() {
@@ -447,7 +447,7 @@ UVPP_TEST(port_mapper, upnp_igd_client_actions_and_timeout) {
     uvpp_test::Cell<int> err{-1};
     thread.RunInLoopSync([&]() {
       UVPP_GO(thread.loop(), [](std::shared_ptr<UpnpIgd> client, uvpp_test::Cell<int>* st) -> Task<void> {
-        upnp_port_mapping_request req;
+        UpnpPortMappingRequest req;
         req.external_port = 40000;
         req.internal_port = 51820;
         req.internal_client = "127.0.0.1";
@@ -468,7 +468,7 @@ UVPP_TEST(port_mapper, upnp_igd_client_actions_and_timeout) {
   // Silent server: the request times out at the configured budget.
   FakeSoapServer silent;
   CHECK_TRUE(silent.Start(thread, [](const std::string&) -> std::string { return {}; }));
-  upnp_igd_options timeout_opts = options;
+  UpnpIgdOptions timeout_opts = options;
   timeout_opts.control_endpoint = silent.endpoint();
   timeout_opts.timeout_ms = 80;
   std::shared_ptr<UpnpIgd> timeout_client;
@@ -505,24 +505,24 @@ UVPP_TEST(port_mapper, fallback_circuit_breaker_renewal_and_release) {
   bool pcp_fail = true;
   bool pmp_fail = false;
   bool renew_fail = false;
-  port_mapper_backend backend;
-  backend.discover = [](const gateway_discovery_options&,
-                        uvpp::CancelToken) -> Task<Result<std::vector<gateway_device>>> {
-    std::vector<gateway_device> devices;
-    gateway_device pcp = Device(mapping_protocol::kPcp);
-    gateway_device pmp = Device(mapping_protocol::kNatPmp);
+  PortMapperBackend backend;
+  backend.discover = [](const GatewayDiscoveryOptions&,
+                        uvpp::CancelToken) -> Task<Result<std::vector<GatewayDevice>>> {
+    std::vector<GatewayDevice> devices;
+    GatewayDevice pcp = Device(MappingProtocol::kPcp);
+    GatewayDevice pmp = Device(MappingProtocol::kNatPmp);
     devices.push_back(pcp);
     devices.push_back(pmp);
     co_return devices;
   };
   backend.map = [state, &pcp_fail, &pmp_fail, &renew_fail](
-                    mapping_protocol protocol, const MappingRequest& request,
+                    MappingProtocol protocol, const MappingRequest& request,
                     uvpp::CancelToken) -> Task<Result<Mapping>> {
     std::lock_guard<std::mutex> lock(state->mutex);
     state->lifetimes.push_back(request.lifetime_seconds);
     state->last_internal_port = request.internal_port;
     state->last_lifetime = request.lifetime_seconds;
-    if (protocol == mapping_protocol::kPcp) {
+    if (protocol == MappingProtocol::kPcp) {
       state->pcp_calls++;
       if (pcp_fail) {
         co_return Error(UV_ENOTSUP);
@@ -550,27 +550,27 @@ UVPP_TEST(port_mapper, fallback_circuit_breaker_renewal_and_release) {
     mapping.internal_port = request.internal_port;
     mapping.external_port = request.suggested_external_port == 0 ? 41000 : request.suggested_external_port;
     mapping.lifetime_seconds = 3600;
-    if (protocol == mapping_protocol::kPcp) {
+    if (protocol == MappingProtocol::kPcp) {
       mapping.external_address = Endpoint::FromString("203.0.113.5", 0);
     }
     co_return mapping;
   };
-  backend.external_address = [](mapping_protocol, uvpp::CancelToken) -> Task<Result<Endpoint>> {
+  backend.external_address = [](MappingProtocol, uvpp::CancelToken) -> Task<Result<Endpoint>> {
     co_return Endpoint::FromString("203.0.113.9", 0);
   };
 
-  auto created = PortMapper::Create(thread.loop(), port_mapper_options{}, backend);
+  auto created = PortMapper::Create(thread.loop(), PortMapperOptions{}, backend);
   CHECK_TRUE(created.has_value());
   std::shared_ptr<PortMapper> mapper = *created;
 
-  port_mapping_request request;
+  PortMappingRequest request;
   request.protocol = Protocol::kUdp;
   request.internal_port = 51820;
   request.lifetime_seconds = 3600;
   auto outcome = RunMap(thread, mapper.get(), request);
   CHECK_EQ(outcome.error, 0);
-  CHECK_TRUE(outcome.lease.protocol == mapping_protocol::kNatPmp);  // PCP fell back
-  CHECK_TRUE(outcome.lease.state == mapping_state::kActive);
+  CHECK_TRUE(outcome.lease.protocol == MappingProtocol::kNatPmp);  // PCP fell back
+  CHECK_TRUE(outcome.lease.state == MappingState::kActive);
   CHECK_TRUE(outcome.lease.external_endpoint.valid());
   CHECK_EQ(outcome.lease.external_endpoint.port(), 51820);
   CHECK_TRUE(outcome.lease.mapping.external_address.ToString() == "203.0.113.9:0");
@@ -587,7 +587,7 @@ UVPP_TEST(port_mapper, fallback_circuit_breaker_renewal_and_release) {
   // Renew succeeds on the same protocol/external port.
   auto renewed = RunRenew(thread, mapper.get());
   CHECK_EQ(renewed.error, 0);
-  CHECK_TRUE(renewed.lease.protocol == mapping_protocol::kNatPmp);
+  CHECK_TRUE(renewed.lease.protocol == MappingProtocol::kNatPmp);
   CHECK_EQ(renewed.lease.mapping.external_port, 51820);
   CHECK_EQ(mapper->stats().renewals, 1ULL);
   CHECK_EQ(mapper->stats().renew_success, 1ULL);
@@ -606,29 +606,29 @@ UVPP_TEST(port_mapper, fallback_circuit_breaker_renewal_and_release) {
   CHECK_EQ(failed_renew.error, UV_ETIMEDOUT);
   CHECK_EQ(mapper->stats().renew_failures, 1ULL);
   CHECK_EQ(mapper->stats().fallbacks, 1ULL);
-  CHECK_TRUE(mapper->state() == mapping_state::kFailed);
+  CHECK_TRUE(mapper->state() == MappingState::kFailed);
 
   // Network change clears circuits and invalidated lease; PCP becomes usable again.
   mapper->InvalidateOnNetworkChange();
   CHECK_EQ(mapper->stats().circuit_opens, 2ULL);
-  CHECK_TRUE(mapper->state() == mapping_state::kIdle);
+  CHECK_TRUE(mapper->state() == MappingState::kIdle);
   outcome = RunMap(thread, mapper.get(), request);
   CHECK_EQ(outcome.error, 0);
-  CHECK_TRUE(outcome.lease.protocol == mapping_protocol::kPcp);
+  CHECK_TRUE(outcome.lease.protocol == MappingProtocol::kPcp);
   CHECK_TRUE(outcome.lease.external_endpoint.ToString() == "203.0.113.5:51820");
 
   // Release sends lifetime=0 on the active protocol.
   const int released = RunRelease(thread, mapper.get());
   CHECK_EQ(released, 0);
   CHECK_EQ(mapper->stats().deletes, 1ULL);
-  CHECK_TRUE(mapper->state() == mapping_state::kClosed);
+  CHECK_TRUE(mapper->state() == MappingState::kClosed);
   CHECK_TRUE(state->lifetimes.back() == 0u);
 
   // Default order with PCP disabled still maps through NAT-PMP.
   pcp_fail = false;
   pmp_fail = false;
   renew_fail = false;
-  port_mapper_options pmp_only;
+  PortMapperOptions pmp_only;
   pmp_only.enable_pcp = false;
   pmp_only.enable_upnp = false;
   auto second_result = PortMapper::Create(thread.loop(), pmp_only, backend);
@@ -636,7 +636,7 @@ UVPP_TEST(port_mapper, fallback_circuit_breaker_renewal_and_release) {
   std::shared_ptr<PortMapper> second = *second_result;
   auto second_outcome = RunMap(thread, second.get(), request);
   CHECK_EQ(second_outcome.error, 0);
-  CHECK_TRUE(second_outcome.lease.protocol == mapping_protocol::kNatPmp);
+  CHECK_TRUE(second_outcome.lease.protocol == MappingProtocol::kNatPmp);
 
   mapper.reset();
   second.reset();
@@ -670,17 +670,17 @@ UVPP_TEST(port_mapper, upnp_success_conflict_725_permanent_and_delete) {
     }
     return SoapOk(action);
   }));
-  gateway_device upnp = Device(mapping_protocol::kUpnpIgd);
+  GatewayDevice upnp = Device(MappingProtocol::kUpnpIgd);
   upnp.control_endpoint = server.endpoint();
   upnp.control_url = "/ctl/WANIPConn";
   upnp.service_type = "urn:schemas-upnp-org:service:WANIPConnection:2";
 
-  port_mapper_backend backend;
-  backend.discover = [upnp](const gateway_discovery_options&,
-                            uvpp::CancelToken) -> Task<Result<std::vector<gateway_device>>> {
-    co_return std::vector<gateway_device>{upnp};
+  PortMapperBackend backend;
+  backend.discover = [upnp](const GatewayDiscoveryOptions&,
+                            uvpp::CancelToken) -> Task<Result<std::vector<GatewayDevice>>> {
+    co_return std::vector<GatewayDevice>{upnp};
   };
-  port_mapper_options options;
+  PortMapperOptions options;
   options.enable_pcp = false;
   options.enable_natpmp = false;
   options.upnp_internal_client = "192.168.1.20";
@@ -691,13 +691,13 @@ UVPP_TEST(port_mapper, upnp_success_conflict_725_permanent_and_delete) {
   CHECK_TRUE(created.has_value());
   std::shared_ptr<PortMapper> mapper = *created;
 
-  port_mapping_request request;
+  PortMappingRequest request;
   request.protocol = Protocol::kUdp;
   request.internal_port = 51820;
   request.lifetime_seconds = 3600;
   auto outcome = RunMap(thread, mapper.get(), request);
   CHECK_EQ(outcome.error, 0);
-  CHECK_TRUE(outcome.lease.protocol == mapping_protocol::kUpnpIgd);
+  CHECK_TRUE(outcome.lease.protocol == MappingProtocol::kUpnpIgd);
   CHECK_EQ(outcome.lease.mapping.external_port, 40000);
   CHECK_TRUE(outcome.lease.external_endpoint.ToString() == "198.51.100.8:40000");
   CHECK_TRUE(!outcome.lease.permanent_lease);
@@ -769,28 +769,28 @@ UVPP_TEST(port_mapper, upnp_refusal_timeout_and_circuit) {
     }
     return {};
   }));
-  gateway_device upnp = Device(mapping_protocol::kUpnpIgd);
+  GatewayDevice upnp = Device(MappingProtocol::kUpnpIgd);
   upnp.control_endpoint = server.endpoint();
   upnp.control_url = "/ctl";
-  port_mapper_backend backend;
-  backend.discover = [upnp](const gateway_discovery_options&,
-                            uvpp::CancelToken) -> Task<Result<std::vector<gateway_device>>> {
-    co_return std::vector<gateway_device>{upnp};
+  PortMapperBackend backend;
+  backend.discover = [upnp](const GatewayDiscoveryOptions&,
+                            uvpp::CancelToken) -> Task<Result<std::vector<GatewayDevice>>> {
+    co_return std::vector<GatewayDevice>{upnp};
   };
-  port_mapper_options options;
+  PortMapperOptions options;
   options.enable_pcp = false;
   options.enable_natpmp = false;
   options.upnp_internal_client = "192.168.1.20";
   options.upnp_timeout_ms = 80;
   auto created = PortMapper::Create(thread.loop(), options, backend);
   std::shared_ptr<PortMapper> mapper = *created;
-  port_mapping_request request;
+  PortMappingRequest request;
   request.internal_port = 51820;
   request.lifetime_seconds = 3600;
 
   auto outcome = RunMap(thread, mapper.get(), request);
   CHECK_EQ(outcome.error, UV_EIO);
-  CHECK_TRUE(mapper->state() == mapping_state::kFailed);
+  CHECK_TRUE(mapper->state() == MappingState::kFailed);
   CHECK_EQ(mapper->stats().map_failures, 1ULL);
   const std::size_t attempts_after_refusal = server.request_count();
   // Circuit is open: a second Map does not hit the server again.
@@ -805,7 +805,7 @@ UVPP_TEST(port_mapper, upnp_refusal_timeout_and_circuit) {
   std::shared_ptr<PortMapper> timeout_mapper = *timeout_result;
   outcome = RunMap(thread, timeout_mapper.get(), request);
   CHECK_EQ(outcome.error, UV_ETIMEDOUT);
-  CHECK_TRUE(timeout_mapper->state() == mapping_state::kFailed);
+  CHECK_TRUE(timeout_mapper->state() == MappingState::kFailed);
 
   mapper.reset();
   timeout_mapper.reset();
@@ -976,7 +976,7 @@ UVPP_TEST(port_mapper, socket_map_port_auto_pcp_and_natpmp_use_main_socket) {
   FakeUpnpUdpGateway gateway;
   CHECK_TRUE(gateway.Start(thread));
 
-  uvpp::p2p::P2pOptions socket_options;
+  uvpp::p2p::Options socket_options;
   socket_options.bind = Endpoint::LoopbackIpv4(0);
   socket_options.gateway = gateway.endpoint();
   std::shared_ptr<uvpp::p2p::Socket> socket;
@@ -991,30 +991,30 @@ UVPP_TEST(port_mapper, socket_map_port_auto_pcp_and_natpmp_use_main_socket) {
   const std::uint16_t main_port = socket->port();
 
   uvpp_test::Cell<int> status{-1};
-  uvpp_test::Guarded<mapping_lease> first_lease;
+  uvpp_test::Guarded<MappingLease> first_lease;
   uvpp_test::Cell<int> release_status{-99};
   thread.RunInLoopSync([&]() {
     UVPP_GO(thread.loop(), [](std::shared_ptr<uvpp::p2p::Socket> sock,
-                              uvpp_test::Guarded<mapping_lease>* out,
+                              uvpp_test::Guarded<MappingLease>* out,
                               uvpp_test::Cell<int>* st,
                               uvpp_test::Cell<int>* release_out) -> Task<void> {
-      port_mapping_request request;
-      request.preferred = mapping_protocol::kPcp;
+      PortMappingRequest request;
+      request.preferred = MappingProtocol::kPcp;
       request.internal_port = sock->port();
       request.suggested_external_port = 40000;
       request.lifetime_seconds = 1800;
-      port_mapper_options options;
+      PortMapperOptions options;
       options.enable_upnp = false;
       options.enable_natpmp = false;
-      // Discovery uses the gateway override supplied via P2pOptions.
+      // Discovery uses the gateway override supplied via Options.
       auto mapped = co_await sock->MapPortAuto(request, options);
       if (!mapped) {
         *st = mapped.error();
         co_return;
       }
-      out->with([&](mapping_lease& slot) { slot = *mapped; });
+      out->with([&](MappingLease& slot) { slot = *mapped; });
       const auto candidate = sock->port_mapping_candidate();
-      if (!candidate.has_value() || candidate->reachability != uvpp::P2pReachability::kDirectPublic ||
+      if (!candidate.has_value() || candidate->reachability != uvpp::Reachability::kDirectPublic ||
           !candidate->direct_public || candidate->endpoint.ToString() != "203.0.113.7:40000" ||
           candidate->id != 1) {
         *release_out = -7777;
@@ -1038,8 +1038,8 @@ UVPP_TEST(port_mapper, socket_map_port_auto_pcp_and_natpmp_use_main_socket) {
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return status.get() != -1; }, 5s));
   CHECK_EQ(status.get(), 0);
-  const mapping_lease lease = first_lease.with([](const mapping_lease& l) { return l; });
-  CHECK_TRUE(lease.protocol == mapping_protocol::kPcp);
+  const MappingLease lease = first_lease.with([](const MappingLease& l) { return l; });
+  CHECK_TRUE(lease.protocol == MappingProtocol::kPcp);
   CHECK_EQ(lease.mapping.external_port, 40000);
   CHECK_EQ(lease.external_endpoint.ToString(), std::string("203.0.113.7:40000"));
   CHECK_EQ(release_status.get(), 0);
@@ -1053,16 +1053,16 @@ UVPP_TEST(port_mapper, socket_map_port_auto_pcp_and_natpmp_use_main_socket) {
 
   // NAT-PMP path through the same main socket (PCP disabled at mapper level).
   uvpp_test::Cell<int> pmp_status{-1};
-  uvpp_test::Guarded<mapping_lease> pmp_lease;
+  uvpp_test::Guarded<MappingLease> pmp_lease;
   thread.RunInLoopSync([&]() {
     UVPP_GO(thread.loop(), [](std::shared_ptr<uvpp::p2p::Socket> sock,
-                              uvpp_test::Guarded<mapping_lease>* out,
+                              uvpp_test::Guarded<MappingLease>* out,
                               uvpp_test::Cell<int>* st) -> Task<void> {
-      port_mapping_request request;
-      request.preferred = mapping_protocol::kNatPmp;
+      PortMappingRequest request;
+      request.preferred = MappingProtocol::kNatPmp;
       request.internal_port = sock->port();
       request.lifetime_seconds = 1800;
-      port_mapper_options options;
+      PortMapperOptions options;
       options.enable_pcp = false;
       options.enable_natpmp = true;
       options.enable_upnp = false;
@@ -1072,14 +1072,14 @@ UVPP_TEST(port_mapper, socket_map_port_auto_pcp_and_natpmp_use_main_socket) {
         *st = mapped.error();
         co_return;
       }
-      out->with([&](mapping_lease& slot) { slot = *mapped; });
+      out->with([&](MappingLease& slot) { slot = *mapped; });
       *st = 0;
     }(socket, &pmp_lease, &pmp_status));
   });
   CHECK_TRUE(uvpp_test::WaitFor([&] { return pmp_status.get() != -1; }, 5s));
   CHECK_EQ(pmp_status.get(), 0);
-  const mapping_lease pmp = pmp_lease.with([](const mapping_lease& l) { return l; });
-  CHECK_TRUE(pmp.protocol == mapping_protocol::kNatPmp);
+  const MappingLease pmp = pmp_lease.with([](const MappingLease& l) { return l; });
+  CHECK_TRUE(pmp.protocol == MappingProtocol::kNatPmp);
   CHECK_EQ(pmp.mapping.external_port, 40001);
   CHECK_EQ(pmp.external_endpoint.ToString(), std::string("203.0.113.7:40001"));
   CHECK_EQ(gateway.pmp_maps(), 1);

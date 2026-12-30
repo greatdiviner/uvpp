@@ -121,7 +121,7 @@ Task<Result<void>> Subscriber::Reattach(std::shared_ptr<Connection> connection, 
   co_return Result<void>{};
 }
 
-bool Subscriber::is_subscribed(std::string_view channel) const { return channels_.find(channel) != channels_.end(); }
+bool Subscriber::IsSubscribed(std::string_view channel) const { return channels_.find(channel) != channels_.end(); }
 
 }  // namespace redis
 }  // namespace store

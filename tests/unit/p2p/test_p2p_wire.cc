@@ -17,22 +17,22 @@ namespace {
 
 using uvpp::Endpoint;
 using uvpp::IsError;
-using uvpp::P2pAbort;
-using uvpp::P2pAnswer;
+using uvpp::Abort;
+using uvpp::Answer;
 using uvpp::P2pCandidate;
-using uvpp::P2pCandidateSignal;
-using uvpp::P2pCapability;
-using uvpp::P2pCapabilitySet;
-using uvpp::P2pCommit;
-using uvpp::P2pDataMode;
-using uvpp::P2pMessageType;
-using uvpp::P2pNegotiationMessage;
-using uvpp::P2pOffer;
-using uvpp::P2pReachability;
-using uvpp::P2pSecurityMode;
+using uvpp::CandidateSignal;
+using uvpp::Capability;
+using uvpp::CapabilitySet;
+using uvpp::Commit;
+using uvpp::DataMode;
+using uvpp::MessageType;
+using uvpp::NegotiationMessage;
+using uvpp::Offer;
+using uvpp::Reachability;
+using uvpp::SecurityMode;
 using uvpp::P2pSelect;
-using uvpp::P2pTransport;
-using uvpp::P2pTlv;
+using uvpp::Transport;
+using uvpp::Tlv;
 using uvpp::ProtoReader;
 using uvpp::ProtoWireType;
 using uvpp::ProtoWriter;
@@ -58,8 +58,8 @@ P2pCandidate Candidate(std::uint16_t id, unsigned short port) {
   c.id = id;
   c.endpoint = Ep("203.0.113.7", port);
   c.transport_mask = static_cast<std::uint8_t>(
-      uvpp::P2pTransportBit(P2pTransport::kKcp) | uvpp::P2pTransportBit(P2pTransport::kQuic));
-  c.reachability = P2pReachability::kDirectPublic;
+      uvpp::P2pTransportBit(Transport::kKcp) | uvpp::P2pTransportBit(Transport::kQuic));
+  c.reachability = Reachability::kDirectPublic;
   c.direct_public = true;
   c.priority = 1000u + id;
   c.latency_ms = 12;
@@ -68,9 +68,9 @@ P2pCandidate Candidate(std::uint16_t id, unsigned short port) {
   return c;
 }
 
-P2pCapability Cap(P2pTransport transport, P2pSecurityMode security, bool migration, bool fec,
+Capability Cap(Transport transport, SecurityMode security, bool migration, bool fec,
                   std::uint8_t preference) {
-  P2pCapability cap;
+  Capability cap;
   cap.transport = transport;
   cap.security = security;
   cap.supports_migration = migration;
@@ -79,8 +79,8 @@ P2pCapability Cap(P2pTransport transport, P2pSecurityMode security, bool migrati
   return cap;
 }
 
-P2pOffer MakeOffer() {
-  P2pOffer offer;
+Offer MakeOffer() {
+  Offer offer;
   offer.version = uvpp::kUvnpVersion2;
   offer.flags = uvpp::kP2pMsgFlagNomination | uvpp::kP2pMsgFlagRelayAllowed;
   offer.session_id = 0x1122334455667788ull;
@@ -94,14 +94,14 @@ P2pOffer MakeOffer() {
   offer.signaling_ticket = "ticket-1";
   offer.key_share.assign(32, static_cast<char>(0x5A));
   CHECK(offer.capabilities
-            .Add(Cap(P2pTransport::kQuic, P2pSecurityMode::kTransportNative, true, false, 7))
+            .Add(Cap(Transport::kQuic, SecurityMode::kTransportNative, true, false, 7))
             .has_value());
   CHECK(offer.capabilities
-            .Add(Cap(P2pTransport::kKcp, P2pSecurityMode::kAead, true, true, 5))
+            .Add(Cap(Transport::kKcp, SecurityMode::kAead, true, true, 5))
             .has_value());
   offer.candidates.push_back(Candidate(1, 6881));
   offer.candidates.push_back(Candidate(2, 6882));
-  P2pTlv tlv;
+  Tlv tlv;
   tlv.id = 7;
   tlv.flags = 0;
   tlv.value = "opt";
@@ -344,7 +344,7 @@ UVPP_TEST(p2p_wire, header_stun_binder_and_probe_wire) {
 
 UVPP_TEST(p2p_wire, negotiate_v2_roundtrip_all_message_types) {
   // Offer
-  const P2pOffer offer = MakeOffer();
+  const Offer offer = MakeOffer();
   auto offer_packet = uvpp::EncodeUvnpNegotiationPacket(offer);
   CHECK(offer_packet.has_value());
   CHECK(offer_packet->size() <= uvpp::kUvnpMaxNegotiateBytes);
@@ -355,11 +355,11 @@ UVPP_TEST(p2p_wire, negotiate_v2_roundtrip_all_message_types) {
   CHECK_EQ(oh->session_id, offer.session_id);
   auto peeked = uvpp::PeekUvnpNegotiationType(Bytes(*offer_packet));
   CHECK(peeked.has_value());
-  CHECK(*peeked == P2pMessageType::kOffer);
+  CHECK(*peeked == MessageType::kOffer);
   auto offer_msg = uvpp::DecodeUvnpNegotiationPacket(Bytes(*offer_packet));
   CHECK(offer_msg.has_value());
-  CHECK(std::holds_alternative<P2pOffer>(*offer_msg));
-  const auto& dec_offer = std::get<P2pOffer>(*offer_msg);
+  CHECK(std::holds_alternative<Offer>(*offer_msg));
+  const auto& dec_offer = std::get<Offer>(*offer_msg);
   CHECK_EQ(static_cast<int>(dec_offer.version), static_cast<int>(uvpp::kUvnpVersion2));
   CHECK_EQ(dec_offer.flags, offer.flags);
   CHECK_EQ(dec_offer.session_id, offer.session_id);
@@ -390,7 +390,7 @@ UVPP_TEST(p2p_wire, negotiate_v2_roundtrip_all_message_types) {
   CHECK_EQ(dec_offer.extra_tlvs[0].value, offer.extra_tlvs[0].value);
 
   // Answer
-  P2pAnswer answer;
+  Answer answer;
   answer.version = uvpp::kUvnpVersion2;
   answer.flags = uvpp::kP2pMsgFlagRelayAllowed;
   answer.session_id = offer.session_id;
@@ -399,7 +399,7 @@ UVPP_TEST(p2p_wire, negotiate_v2_roundtrip_all_message_types) {
   answer.local_peer_id = "peer-answer";
   answer.key_share.assign(32, static_cast<char>(0x3C));
   CHECK(answer.capabilities
-            .Add(Cap(P2pTransport::kQuic, P2pSecurityMode::kTransportNative, true, false, 6))
+            .Add(Cap(Transport::kQuic, SecurityMode::kTransportNative, true, false, 6))
             .has_value());
   answer.candidates.push_back(Candidate(5, 7000));
   answer.accepted_candidate_ids.push_back(1);
@@ -409,8 +409,8 @@ UVPP_TEST(p2p_wire, negotiate_v2_roundtrip_all_message_types) {
   CHECK(answer_packet.has_value());
   auto answer_msg = uvpp::DecodeUvnpNegotiationPacket(Bytes(*answer_packet));
   CHECK(answer_msg.has_value());
-  CHECK(std::holds_alternative<P2pAnswer>(*answer_msg));
-  const auto& dec_answer = std::get<P2pAnswer>(*answer_msg);
+  CHECK(std::holds_alternative<Answer>(*answer_msg));
+  const auto& dec_answer = std::get<Answer>(*answer_msg);
   CHECK_EQ(dec_answer.nonce, answer.nonce);
   CHECK_EQ(dec_answer.flags, answer.flags);
   CHECK_EQ(dec_answer.modes, answer.modes);
@@ -423,7 +423,7 @@ UVPP_TEST(p2p_wire, negotiate_v2_roundtrip_all_message_types) {
   CHECK_EQ(dec_answer.error_code, std::int32_t{0});
 
   // Candidate signal
-  P2pCandidateSignal signal;
+  CandidateSignal signal;
   signal.version = uvpp::kUvnpVersion2;
   signal.flags = uvpp::kP2pMsgFlagTrickle;
   signal.session_id = offer.session_id;
@@ -432,20 +432,20 @@ UVPP_TEST(p2p_wire, negotiate_v2_roundtrip_all_message_types) {
   CHECK(signal_packet.has_value());
   auto signal_msg = uvpp::DecodeUvnpNegotiationPacket(Bytes(*signal_packet));
   CHECK(signal_msg.has_value());
-  CHECK(std::holds_alternative<P2pCandidateSignal>(*signal_msg));
-  const auto& dec_signal = std::get<P2pCandidateSignal>(*signal_msg);
+  CHECK(std::holds_alternative<CandidateSignal>(*signal_msg));
+  const auto& dec_signal = std::get<CandidateSignal>(*signal_msg);
   CHECK_EQ(dec_signal.candidate.id, std::uint16_t{9});
   CHECK_EQ(dec_signal.candidate.endpoint.ToString(), signal.candidate.endpoint.ToString());
   CHECK_EQ(dec_signal.flags, signal.flags);
 
-  // Select
+  // P2pSelect
   P2pSelect select;
   select.version = uvpp::kUvnpVersion2;
   select.flags = uvpp::kP2pMsgFlagNomination;
   select.session_id = offer.session_id;
-  select.mode = P2pDataMode::kQuicCipher;
-  select.transport = P2pTransport::kQuic;
-  select.security = P2pSecurityMode::kTransportNative;
+  select.mode = DataMode::kQuicCipher;
+  select.transport = Transport::kQuic;
+  select.security = SecurityMode::kTransportNative;
   select.path_id = 0x00010002u;
   select.local_candidate_id = 1;
   select.remote_candidate_id = 5;
@@ -456,9 +456,9 @@ UVPP_TEST(p2p_wire, negotiate_v2_roundtrip_all_message_types) {
   CHECK(select_msg.has_value());
   CHECK(std::holds_alternative<P2pSelect>(*select_msg));
   const auto& dec_select = std::get<P2pSelect>(*select_msg);
-  CHECK(dec_select.mode == P2pDataMode::kQuicCipher);
-  CHECK(dec_select.transport == P2pTransport::kQuic);
-  CHECK(dec_select.security == P2pSecurityMode::kTransportNative);
+  CHECK(dec_select.mode == DataMode::kQuicCipher);
+  CHECK(dec_select.transport == Transport::kQuic);
+  CHECK(dec_select.security == SecurityMode::kTransportNative);
   CHECK_EQ(dec_select.path_id, select.path_id);
   CHECK_EQ(dec_select.local_candidate_id, std::uint16_t{1});
   CHECK_EQ(dec_select.remote_candidate_id, std::uint16_t{5});
@@ -466,12 +466,12 @@ UVPP_TEST(p2p_wire, negotiate_v2_roundtrip_all_message_types) {
   CHECK_EQ(dec_select.flags, select.flags);
 
   // Commit
-  P2pCommit commit;
+  Commit commit;
   commit.version = uvpp::kUvnpVersion2;
   commit.session_id = offer.session_id;
-  commit.mode = P2pDataMode::kKcpCipher;
-  commit.transport = P2pTransport::kKcp;
-  commit.security = P2pSecurityMode::kAead;
+  commit.mode = DataMode::kKcpCipher;
+  commit.transport = Transport::kKcp;
+  commit.security = SecurityMode::kAead;
   commit.path_id = select.path_id;
   commit.conv = 0x12345678u;
   commit.session_tag = 0x9ABCDEF0u;
@@ -479,16 +479,16 @@ UVPP_TEST(p2p_wire, negotiate_v2_roundtrip_all_message_types) {
   CHECK(commit_packet.has_value());
   auto commit_msg = uvpp::DecodeUvnpNegotiationPacket(Bytes(*commit_packet));
   CHECK(commit_msg.has_value());
-  CHECK(std::holds_alternative<P2pCommit>(*commit_msg));
-  const auto& dec_commit = std::get<P2pCommit>(*commit_msg);
-  CHECK(dec_commit.mode == P2pDataMode::kKcpCipher);
-  CHECK(dec_commit.transport == P2pTransport::kKcp);
+  CHECK(std::holds_alternative<Commit>(*commit_msg));
+  const auto& dec_commit = std::get<Commit>(*commit_msg);
+  CHECK(dec_commit.mode == DataMode::kKcpCipher);
+  CHECK(dec_commit.transport == Transport::kKcp);
   CHECK_EQ(dec_commit.path_id, commit.path_id);
   CHECK_EQ(dec_commit.conv, commit.conv);
   CHECK_EQ(dec_commit.session_tag, commit.session_tag);
 
   // Abort
-  P2pAbort abort;
+  Abort abort;
   abort.version = uvpp::kUvnpVersion2;
   abort.session_id = offer.session_id;
   abort.error_code = -12;
@@ -497,8 +497,8 @@ UVPP_TEST(p2p_wire, negotiate_v2_roundtrip_all_message_types) {
   CHECK(abort_packet.has_value());
   auto abort_msg = uvpp::DecodeUvnpNegotiationPacket(Bytes(*abort_packet));
   CHECK(abort_msg.has_value());
-  CHECK(std::holds_alternative<P2pAbort>(*abort_msg));
-  const auto& dec_abort = std::get<P2pAbort>(*abort_msg);
+  CHECK(std::holds_alternative<Abort>(*abort_msg));
+  const auto& dec_abort = std::get<Abort>(*abort_msg);
   CHECK_EQ(dec_abort.error_code, abort.error_code);
   CHECK_EQ(dec_abort.reason, abort.reason);
 
@@ -510,7 +510,7 @@ UVPP_TEST(p2p_wire, negotiate_v2_roundtrip_all_message_types) {
 
 UVPP_TEST(p2p_wire, v1_v2_interop_unknown_fields_and_critical_fail_closed) {
   // v1 TLV packet still decodes through the dual-version entry point.
-  P2pOffer v1_offer = MakeOffer();
+  Offer v1_offer = MakeOffer();
   v1_offer.version = uvpp::kP2pNegotiationVersion;
   v1_offer.extra_tlvs.clear();
   v1_offer.flags = uvpp::kP2pMsgFlagTrickle;
@@ -519,11 +519,11 @@ UVPP_TEST(p2p_wire, v1_v2_interop_unknown_fields_and_critical_fail_closed) {
   CHECK_EQ(static_cast<int>((*v1_packet)[4]), static_cast<int>(uvpp::kP2pNegotiationVersion));
   auto v1_type = uvpp::PeekUvnpNegotiationType(Bytes(*v1_packet));
   CHECK(v1_type.has_value());
-  CHECK(*v1_type == P2pMessageType::kOffer);
+  CHECK(*v1_type == MessageType::kOffer);
   auto v1_msg = uvpp::DecodeUvnpNegotiationPacket(Bytes(*v1_packet));
   CHECK(v1_msg.has_value());
-  CHECK(std::holds_alternative<P2pOffer>(*v1_msg));
-  CHECK_EQ(std::get<P2pOffer>(*v1_msg).session_id, v1_offer.session_id);
+  CHECK(std::holds_alternative<Offer>(*v1_msg));
+  CHECK_EQ(std::get<Offer>(*v1_msg).session_id, v1_offer.session_id);
   // Legacy DecodeP2pMessage remains v1-only; v2 packets are not misparsed there.
   auto v2_packet = uvpp::EncodeUvnpNegotiationPacket(MakeOffer());
   CHECK(v2_packet.has_value());
@@ -539,8 +539,8 @@ UVPP_TEST(p2p_wire, v1_v2_interop_unknown_fields_and_critical_fail_closed) {
                                       uvpp::kUvnpFlagProtobuf, MakeOffer().session_id, body);
   auto decoded = uvpp::DecodeUvnpNegotiationPacket(Bytes(with_unknown));
   CHECK(decoded.has_value());
-  CHECK(std::holds_alternative<P2pOffer>(*decoded));
-  CHECK_EQ(std::get<P2pOffer>(*decoded).session_id, MakeOffer().session_id);
+  CHECK(std::holds_alternative<Offer>(*decoded));
+  CHECK_EQ(std::get<Offer>(*decoded).session_id, MakeOffer().session_id);
 
   // With kUvnpFlagCritical set, the same unknown field fails closed.
   std::string with_critical = WrapBody(
@@ -588,7 +588,7 @@ UVPP_TEST(p2p_wire, v1_v2_interop_unknown_fields_and_critical_fail_closed) {
 
 UVPP_TEST(p2p_wire, negotiate_v2_size_limits_and_invalid_fields) {
   // Oversized v2 negotiation body (signaling ticket pushes it past 1200 bytes).
-  P2pOffer big = MakeOffer();
+  Offer big = MakeOffer();
   big.version = uvpp::kUvnpVersionLegacy;
   big.candidates.clear();
   for (std::uint16_t i = 0; i < uvpp::kP2pMaxCandidates; ++i) {
@@ -601,8 +601,8 @@ UVPP_TEST(p2p_wire, negotiate_v2_size_limits_and_invalid_fields) {
 
   // Critical extra TLV is rejected on v2 decode as well.
   auto packet_with_critical_tlv = [&]() {
-    P2pOffer offer = MakeOffer();
-    P2pTlv tlv;
+    Offer offer = MakeOffer();
+    Tlv tlv;
     tlv.id = 55;
     tlv.flags = uvpp::kP2pTlvFlagCritical;
     tlv.value = "x";
@@ -614,16 +614,16 @@ UVPP_TEST(p2p_wire, negotiate_v2_size_limits_and_invalid_fields) {
   CHECK(IsError(uvpp::EncodeUvnpNegotiationPacket(critical_tlv), UV_ENOTSUP));
 
   // Missing required fields: zero session id and zero candidate id.
-  P2pOffer zero_session = MakeOffer();
+  Offer zero_session = MakeOffer();
   zero_session.session_id = 0;
   CHECK(IsError(uvpp::EncodeUvnpNegotiationPacket(zero_session), UV_EINVAL));
-  P2pOffer zero_candidate = MakeOffer();
+  Offer zero_candidate = MakeOffer();
   zero_candidate.candidates[0].id = 0;
   CHECK(IsError(uvpp::EncodeUvnpNegotiationPacket(zero_candidate), UV_EINVAL));
-  P2pOffer zero_mask = MakeOffer();
+  Offer zero_mask = MakeOffer();
   zero_mask.candidates[0].transport_mask = 0;
   CHECK(IsError(uvpp::EncodeUvnpNegotiationPacket(zero_mask), UV_EINVAL));
-  P2pOffer empty_ep = MakeOffer();
+  Offer empty_ep = MakeOffer();
   empty_ep.candidates[0].endpoint = Endpoint();
   CHECK(IsError(uvpp::EncodeUvnpNegotiationPacket(empty_ep), UV_EINVAL));
 
@@ -635,7 +635,7 @@ UVPP_TEST(p2p_wire, negotiate_v2_size_limits_and_invalid_fields) {
   CHECK(IsError(uvpp::DecodeUvnpNegotiationPacket(Bytes(no_payload)), UV_EINVAL));
 
   // Two recognized oneof payloads (Offer + Abort) -> UV_EINVAL.
-  P2pAbort abort;
+  Abort abort;
   abort.version = uvpp::kUvnpVersion2;
   abort.session_id = MakeOffer().session_id;
   abort.reason = "x";

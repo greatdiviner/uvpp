@@ -9,6 +9,7 @@
 #include <uvpp/core/result.h>
 #include <uvpp/core/stream.h>
 #include <uvpp/core/task.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include <cstddef>
 #include <cstdint>

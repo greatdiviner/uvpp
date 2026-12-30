@@ -106,7 +106,7 @@ unsigned int PskClientCallback(SSL* ssl, const char* /*hint*/, char* identity,
                                unsigned int max_identity_len, unsigned char* psk,
                                unsigned int max_psk_len) {
   auto* ctx = static_cast<DtlsContext*>(SSL_get_ex_data(ssl, ContextExIndex()));
-  if (ctx == nullptr || !ctx->has_psk()) return 0;
+  if (ctx == nullptr || !ctx->HasPsk()) return 0;
   const DtlsPsk& cred = ctx->options().psk;
   if (cred.identity.size() + 1 > max_identity_len || cred.key.size() > max_psk_len) {
     return 0;
@@ -120,7 +120,7 @@ unsigned int PskClientCallback(SSL* ssl, const char* /*hint*/, char* identity,
 unsigned int PskServerCallback(SSL* ssl, const char* identity, unsigned char* psk,
                                unsigned int max_psk_len) {
   auto* ctx = static_cast<DtlsContext*>(SSL_get_ex_data(ssl, ContextExIndex()));
-  if (ctx == nullptr || !ctx->has_psk() || identity == nullptr) return 0;
+  if (ctx == nullptr || !ctx->HasPsk() || identity == nullptr) return 0;
   const DtlsPsk& cred = ctx->options().psk;
   const std::string_view got(identity);
   if (got.size() != cred.identity.size() ||
@@ -228,13 +228,13 @@ struct DtlsContext::Impl {
   DtlsOptions options;
   SSL_CTX* ctx = nullptr;
   int init_error = 0;
-  bool has_certificate = false;
-  bool has_psk = false;
+  bool HasCertificate = false;
+  bool HasPsk = false;
 };
 
 DtlsContext::DtlsContext(DtlsOptions options) : impl_(new Impl) {
   impl_->options = std::move(options);
-  impl_->has_psk = !impl_->options.psk.identity.empty();
+  impl_->HasPsk = !impl_->options.psk.identity.empty();
   impl_->ctx = SSL_CTX_new(impl_->options.role == DtlsRole::kClient ? DTLS_client_method()
                                                                    : DTLS_server_method());
   if (impl_->ctx == nullptr) {
@@ -248,7 +248,7 @@ DtlsContext::DtlsContext(DtlsOptions options) : impl_(new Impl) {
 
   int verify_mode = SSL_VERIFY_NONE;
   if (impl_->options.role == DtlsRole::kClient) {
-    if (impl_->options.verify_peer && !impl_->has_psk) verify_mode = SSL_VERIFY_PEER;
+    if (impl_->options.verify_peer && !impl_->HasPsk) verify_mode = SSL_VERIFY_PEER;
   } else {
     if (impl_->options.verify_peer || impl_->options.require_client_certificate) {
       verify_mode = SSL_VERIFY_PEER;
@@ -278,7 +278,7 @@ DtlsContext::DtlsContext(DtlsOptions options) : impl_(new Impl) {
     }
   }
 
-  if (impl_->has_psk) {
+  if (impl_->HasPsk) {
     SSL_CTX_set_psk_client_callback(impl_->ctx, &PskClientCallback);
     SSL_CTX_set_psk_server_callback(impl_->ctx, &PskServerCallback);
     const std::string& list =
@@ -334,10 +334,10 @@ DtlsContext::~DtlsContext() {
 }
 
 const DtlsOptions& DtlsContext::options() const noexcept { return impl_->options; }
-bool DtlsContext::has_certificate() const noexcept {
-  return impl_ != nullptr && impl_->has_certificate;
+bool DtlsContext::HasCertificate() const noexcept {
+  return impl_ != nullptr && impl_->HasCertificate;
 }
-bool DtlsContext::has_psk() const noexcept { return impl_ != nullptr && impl_->has_psk; }
+bool DtlsContext::HasPsk() const noexcept { return impl_ != nullptr && impl_->HasPsk; }
 
 int DtlsContext::UseCertificatePem(std::string_view certificate_pem,
                                    std::string_view private_key_pem) {
@@ -394,7 +394,7 @@ int DtlsContext::UseCertificatePem(std::string_view certificate_pem,
   }
   BIO_free(cert_bio);
   ERR_clear_error();
-  impl_->has_certificate = true;
+  impl_->HasCertificate = true;
   return 0;
 }
 
@@ -434,7 +434,7 @@ int DtlsContext::UseDefaultTrustStore() {
 int DtlsContext::SetCipherList(std::string cipher_list) {
   if (impl_ == nullptr || impl_->ctx == nullptr) return UV_EINVAL;
   if (cipher_list.empty()) {
-    cipher_list = impl_->has_psk ? PskDefaultCipherList() : CertDefaultCipherList();
+    cipher_list = impl_->HasPsk ? PskDefaultCipherList() : CertDefaultCipherList();
   }
   if (SSL_CTX_set_cipher_list(impl_->ctx, cipher_list.c_str()) != 1) return UV_EPROTO;
   impl_->options.cipher_list = std::move(cipher_list);
@@ -511,7 +511,7 @@ Result<std::shared_ptr<DtlsSession>> DtlsSession::Create(
       if (SSL_set_tlsext_host_name(st.ssl, opts.server_name.c_str()) != 1) {
         return Error(UV_EPROTO);
       }
-      if (opts.verify_peer && !session->context_->has_psk()) {
+      if (opts.verify_peer && !session->context_->HasPsk()) {
         X509_VERIFY_PARAM* param = SSL_get0_param(st.ssl);
         X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
         if (X509_VERIFY_PARAM_set1_host(param, opts.server_name.data(),

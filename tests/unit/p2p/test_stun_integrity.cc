@@ -125,7 +125,7 @@ UVPP_TEST(stun_integrity, rfc5769_request_verifies_with_the_short_term_password)
   // 先确认它本身是一条能解出来的报文（不是一堆看起来对的字节）。
   const Message decoded = Take(Message::Decode(wire));
   CHECK_EQ(static_cast<int>(decoded.type()), static_cast<int>(MessageType::kBindingRequest));
-  CHECK_TRUE(decoded.has_message_integrity());
+  CHECK_TRUE(decoded.HasMessageIntegrity());
   const auto software = decoded.software();  // 先落地：optional 临时量一取址就悬垂
   CHECK_TRUE(software.has_value());
   CHECK_EQ(*software, std::string("STUN test client"));
@@ -185,7 +185,7 @@ UVPP_TEST(stun_integrity, sign_and_verify_round_trip_for_both_algorithms) {
     Message request(MessageType::kBindingRequest, Transaction(0x31));
     request.SetSoftware("uvpp-test");
     request.SetRawAttribute(static_cast<std::uint16_t>(uvpp::stun::Attribute::kUsername), "alice");
-    CHECK_TRUE(!request.has_message_integrity());
+    CHECK_TRUE(!request.HasMessageIntegrity());
 
     const IntegrityKey key{"s3cr3t", algorithm};
     const std::string wire = Take(request.EncodeWithIntegrity(key));
@@ -195,12 +195,12 @@ UVPP_TEST(stun_integrity, sign_and_verify_round_trip_for_both_algorithms) {
     CHECK_EQ(static_cast<int>(verified), static_cast<int>(algorithm));
 
     // EncodeWithIntegrity 不修改原对象：原报文仍然"未签名"。
-    CHECK_TRUE(!request.has_message_integrity());
+    CHECK_TRUE(!request.HasMessageIntegrity());
 
     // SetMessageIntegrity 改的是 this，之后 Encode() 直接可用。
     Message signed_copy = request;
     CHECK_TRUE(static_cast<bool>(signed_copy.SetMessageIntegrity(key)));
-    CHECK_TRUE(signed_copy.has_message_integrity());
+    CHECK_TRUE(signed_copy.HasMessageIntegrity());
     const std::string again = signed_copy.Encode();
     CHECK_EQ(again, wire);
 
@@ -211,7 +211,7 @@ UVPP_TEST(stun_integrity, sign_and_verify_round_trip_for_both_algorithms) {
     // Remove 之后就验不出来了（UV_ENOENT，而不是 EACCES）。
     signed_copy.Remove(uvpp::stun::Attribute::kMessageIntegrity);
     signed_copy.Remove(uvpp::stun::Attribute::kMessageIntegritySha256);
-    CHECK_TRUE(!signed_copy.has_message_integrity());
+    CHECK_TRUE(!signed_copy.HasMessageIntegrity());
     CHECK_EQ(ErrorOf(uvpp::stun::VerifyIntegrity(signed_copy.Encode(), key.secret)),
              UV_ENOENT);
   }

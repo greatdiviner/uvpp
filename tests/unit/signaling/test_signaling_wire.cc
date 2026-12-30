@@ -40,8 +40,8 @@ std::string HexToBytes(const std::string& hex) {
   return out;
 }
 
-wire::SignalingPacket GoldenSignalingPacket() {
-  wire::SignalingPacket p;
+wire::Packet GoldenSignalingPacket() {
+  wire::Packet p;
   p.header.packet_id = 7;
   p.header.version = 1;
   p.header.type = wire::PacketType::kTenantMessage;
@@ -121,12 +121,12 @@ UVPP_TEST(signaling_wire, golden_signaling_packet_matches_proto) {
       "0a280807100118072204636861742a03696f7332057265712d31382a40015080d095ffbc315a03742d31"
       "120568656c6c6f");
   CHECK_TRUE(!golden.empty());
-  auto encoded = wire::EncodeSignalingPacket(GoldenSignalingPacket());
+  auto encoded = wire::EncodePacket(GoldenSignalingPacket());
   CHECK_TRUE(static_cast<bool>(encoded));
   if (!encoded) return;
   CHECK_EQ(encoded.value(), golden);
 
-  auto decoded = wire::DecodeSignalingPacket(golden);
+  auto decoded = wire::DecodePacket(golden);
   CHECK_TRUE(static_cast<bool>(decoded));
   if (!decoded) return;
   CHECK_EQ(decoded.value().header.packet_id, 7u);
@@ -142,7 +142,7 @@ UVPP_TEST(signaling_wire, golden_signaling_packet_matches_proto) {
   CHECK_EQ(decoded.value().header.trace_id, std::string("t-1"));
   CHECK_EQ(decoded.value().payload, std::string("hello"));
   // 再编码稳定。
-  auto again = wire::EncodeSignalingPacket(decoded.value());
+  auto again = wire::EncodePacket(decoded.value());
   CHECK_TRUE(static_cast<bool>(again));
   if (again) CHECK_EQ(again.value(), golden);
 }
@@ -393,7 +393,7 @@ UVPP_TEST(signaling_wire, all_message_bodies_roundtrip) {
       CHECK_EQ(pd.value().flags, 1u);
     }
   }
-  // Endpoint 单独编解码与 SignalingHeader 单独编解码
+  // Endpoint 单独编解码与 Header 单独编解码
   {
     wire::Endpoint ep;
     ep.endpoint_id = "id";
@@ -412,9 +412,9 @@ UVPP_TEST(signaling_wire, all_message_bodies_roundtrip) {
     CHECK_TRUE(static_cast<bool>(dec));
     if (dec) CHECK_EQ(static_cast<std::uint32_t>(dec.value().transport), 3u);
 
-    auto h_enc = wire::EncodeSignalingHeader(GoldenSignalingPacket().header);
+    auto h_enc = wire::EncodeHeader(GoldenSignalingPacket().header);
     CHECK_TRUE(static_cast<bool>(h_enc));
-    auto h_dec = wire::DecodeSignalingHeader(h_enc.value());
+    auto h_dec = wire::DecodeHeader(h_enc.value());
     CHECK_TRUE(static_cast<bool>(h_dec));
     if (h_dec) CHECK_EQ(h_dec.value().request_id, std::string("req-1"));
   }
@@ -431,25 +431,25 @@ UVPP_TEST(signaling_wire, unknown_fields_pass_through_roundtrip) {
   // 追加一个未来字段：field 99 varint 1234（tag = 99<<3|0 = 0x318 → 变长 98 06）
   std::string extended = golden;
   extended.append("\x98\x06\xd2\x09", 4);
-  auto decoded = wire::DecodeSignalingPacket(extended);
+  auto decoded = wire::DecodePacket(extended);
   CHECK_TRUE(static_cast<bool>(decoded));
   if (!decoded) return;
   CHECK_TRUE(!decoded.value().unknown_fields.empty());
   CHECK_EQ(decoded.value().header.request_id, std::string("req-1"));
-  auto reencoded = wire::EncodeSignalingPacket(decoded.value());
+  auto reencoded = wire::EncodePacket(decoded.value());
   CHECK_TRUE(static_cast<bool>(reencoded));
   if (reencoded) CHECK_EQ(reencoded.value(), extended);  // 未知字段原样保留在末尾
 }
 
 UVPP_TEST(signaling_wire, unknown_enum_values_are_preserved_and_parsers_check_known) {
   // PacketType 98 未来枚举：解码不拒、原值保留、再编码不变。
-  wire::SignalingHeader h;
+  wire::Header h;
   h.version = 1;
   h.type = static_cast<wire::PacketType>(98);
-  auto enc = wire::EncodeSignalingHeader(h);
+  auto enc = wire::EncodeHeader(h);
   CHECK_TRUE(static_cast<bool>(enc));
   if (!enc) return;
-  auto dec = wire::DecodeSignalingHeader(enc.value());
+  auto dec = wire::DecodeHeader(enc.value());
   CHECK_TRUE(static_cast<bool>(dec));
   if (dec) CHECK_EQ(static_cast<std::uint32_t>(dec.value().type), 98u);
 
@@ -481,7 +481,7 @@ UVPP_TEST(signaling_wire, unknown_enum_values_are_preserved_and_parsers_check_kn
 }
 
 UVPP_TEST(signaling_wire, packet_version_check_rejects_non_v1_or_non_protobuf) {
-  wire::SignalingHeader h;
+  wire::Header h;
   h.version = wire::kProtocolVersion;
   h.payload_encoding = wire::kPayloadProtobuf;
   CHECK_EQ(wire::CheckPacketVersion(h), 0u);
@@ -516,14 +516,14 @@ UVPP_TEST(signaling_wire, tcp_frame_prefix_is_4byte_big_endian) {
   auto framed_packet = wire::EncodeFramedPacket(wire::TransportType::kTlsTcp, GoldenSignalingPacket());
   CHECK_TRUE(static_cast<bool>(framed_packet));
   if (framed_packet) {
-    const std::string raw = wire::EncodeSignalingPacket(GoldenSignalingPacket()).value();
+    const std::string raw = wire::EncodePacket(GoldenSignalingPacket()).value();
     CHECK_EQ(framed_packet.value().size(), raw.size() + 4);
     CHECK_EQ(framed_packet.value().substr(4), raw);
   }
 }
 
 UVPP_TEST(signaling_wire, tcp_decoder_handles_half_and_sticky_packets) {
-  const std::string raw = wire::EncodeSignalingPacket(GoldenSignalingPacket()).value();
+  const std::string raw = wire::EncodePacket(GoldenSignalingPacket()).value();
   auto f1 = wire::EncodeTcpFrame(raw);
   auto f2 = wire::EncodeTcpFrame(std::string("second"));
   CHECK_TRUE(static_cast<bool>(f1) && static_cast<bool>(f2));
@@ -610,7 +610,7 @@ UVPP_TEST(signaling_wire, tcp_decoder_rejects_illegal_length_and_oversize) {
 }
 
 UVPP_TEST(signaling_wire, wss_and_quic_frames_are_one_packet_no_prefix) {
-  const std::string raw = wire::EncodeSignalingPacket(GoldenSignalingPacket()).value();
+  const std::string raw = wire::EncodePacket(GoldenSignalingPacket()).value();
   auto wss = wire::EncodeFramedPacket(wire::TransportType::kWss, GoldenSignalingPacket());
   auto quic = wire::EncodeFramedPacket(wire::TransportType::kQuic, GoldenSignalingPacket());
   CHECK_TRUE(static_cast<bool>(wss) && static_cast<bool>(quic));
@@ -660,28 +660,28 @@ UVPP_TEST(signaling_wire, wss_and_quic_frames_are_one_packet_no_prefix) {
 UVPP_TEST(signaling_wire, frame_limit_is_1mib) {
   // 解码：> 1 MiB 的输入在解析前直接拒。
   const std::string over(wire::kMaxFrameBytes + 1, '\0');
-  CHECK_EQ(wire::DecodeSignalingPacket(over).error(), UV_EMSGSIZE);
+  CHECK_EQ(wire::DecodePacket(over).error(), UV_EMSGSIZE);
   CHECK_EQ(wire::DecodeTenantPacket(over).error(), UV_EMSGSIZE);
 
   // 编码：payload 顶到超过 1 MiB 总量即拒。
-  wire::SignalingPacket p = GoldenSignalingPacket();
+  wire::Packet p = GoldenSignalingPacket();
   p.payload.assign(wire::kMaxFrameBytes, 'x');
-  CHECK_EQ(wire::EncodeSignalingPacket(p).error(), UV_EMSGSIZE);
+  CHECK_EQ(wire::EncodePacket(p).error(), UV_EMSGSIZE);
   CHECK_EQ(wire::EncodeSignalingPacketFrame(p).error(), UV_EMSGSIZE);
   CHECK_EQ(wire::EncodeFramedPacket(wire::TransportType::kTlsTcp, p).error(), UV_EMSGSIZE);
   CHECK_EQ(wire::EncodeTcpFrame(std::string(wire::kMaxFrameBytes + 1, 'x')).error(),
            UV_EMSGSIZE);
 
   // 合法边界：payload 刚好使整帧 ≤ 1 MiB 能编能解（bytes 字段不受 64 KiB 字符串上限约束）。
-  wire::SignalingPacket ok;
+  wire::Packet ok;
   ok.header.version = 1;
   ok.header.type = wire::PacketType::kTenantMessage;
   ok.payload.assign(300000, 'y');
-  auto enc = wire::EncodeSignalingPacket(ok);
+  auto enc = wire::EncodePacket(ok);
   CHECK_TRUE(static_cast<bool>(enc));
   if (enc) {
     CHECK_TRUE(enc.value().size() <= wire::kMaxFrameBytes);
-    auto dec = wire::DecodeSignalingPacket(enc.value());
+    auto dec = wire::DecodePacket(enc.value());
     CHECK_TRUE(static_cast<bool>(dec));
     if (dec) CHECK_EQ(dec.value().payload.size(), std::size_t{300000});
   }
@@ -735,22 +735,22 @@ UVPP_TEST(signaling_wire, string_repeated_and_map_limits_are_enforced) {
 
 UVPP_TEST(signaling_wire, malformed_wire_is_rejected) {
   // 截断的 varint（packet_id=1 的 tag 后只有续延字节）。
-  CHECK_EQ(wire::DecodeSignalingHeader(std::string("\x08\x80", 2)).error(), UV_EPROTO);
+  CHECK_EQ(wire::DecodeHeader(std::string("\x08\x80", 2)).error(), UV_EPROTO);
   // 字段号 0（tag=0）。
-  CHECK_EQ(wire::DecodeSignalingHeader(std::string("\x00", 1)).error(), UV_EPROTO);
+  CHECK_EQ(wire::DecodeHeader(std::string("\x00", 1)).error(), UV_EPROTO);
   // wire type 3（group，不支持）。
-  CHECK_EQ(wire::DecodeSignalingHeader(std::string("\x0b", 1)).error(), UV_EPROTO);
+  CHECK_EQ(wire::DecodeHeader(std::string("\x0b", 1)).error(), UV_EPROTO);
   // wire type 6/7 非法。
-  CHECK_EQ(wire::DecodeSignalingHeader(std::string("\x0e", 1)).error(), UV_EPROTO);
+  CHECK_EQ(wire::DecodeHeader(std::string("\x0e", 1)).error(), UV_EPROTO);
   // length-delimited 长度超过剩余字节（截断）。
   CHECK_EQ(wire::DecodeKickNotify(std::string("\x0a\x05he", 4)).error(), UV_EPROTO);
   // 嵌套子消息截断。
-  CHECK_EQ(wire::DecodeSignalingPacket(std::string("\x0a\x10\x08", 3)).error(), UV_EPROTO);
+  CHECK_EQ(wire::DecodePacket(std::string("\x0a\x10\x08", 3)).error(), UV_EPROTO);
   // 10 字节溢出 varint（>64 位）——tag 字段。
   const std::string overflow("\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02", 10);
-  CHECK_EQ(wire::DecodeSignalingHeader(overflow).error(), UV_EPROTO);
+  CHECK_EQ(wire::DecodeHeader(overflow).error(), UV_EPROTO);
   // uint32 字段写入 > UINT32_MAX → UV_EPROTO。
-  CHECK_EQ(wire::DecodeSignalingHeader(std::string("\x10\x80\x80\x80\x80\x10", 6)).error(),
+  CHECK_EQ(wire::DecodeHeader(std::string("\x10\x80\x80\x80\x80\x10", 6)).error(),
            UV_EPROTO);
   // 已知字段但线类型不匹配（field 2 of KickNotify 是 string 却给 varint）：按未知字段跳过并保留，
   // 不破坏解码。
@@ -764,7 +764,7 @@ UVPP_TEST(signaling_wire, malformed_wire_is_rejected) {
   auto with_fixed = wire::DecodeKickNotify(std::string("\x15\x01\x02\x03\x04\x19\x01\x02\x03\x04\x05\x06\x07\x08", 14));
   CHECK_TRUE(static_cast<bool>(with_fixed));
   // 空输入合法：所有字段为默认值（proto3 语义），但版本判定会拒（version=0）。
-  auto empty = wire::DecodeSignalingPacket("");
+  auto empty = wire::DecodePacket("");
   CHECK_TRUE(static_cast<bool>(empty));
   if (empty)
     CHECK_EQ(wire::CheckPacketVersion(empty.value().header),

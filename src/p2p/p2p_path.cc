@@ -59,10 +59,10 @@ Result<std::string> SignProbePacket(const PathProbeAuth& auth, UvnpProbeMessage 
                          std::span<const std::uint8_t>(mac->data(), kUvnpProbeMacBytes));
 }
 
-void EmitProbeEvent(const PathProbeOptions& options, P2pObservedEventType type, bool success,
+void EmitProbeEvent(const PathProbeOptions& options, ObservedEventType type, bool success,
                     std::uint64_t duration_us = 0, int status = 0) {
   if (!options.observer) return;
-  P2pObservedEvent event;
+  ObservedEvent event;
   event.type = type;
   event.success = success;
   event.duration_us = duration_us;
@@ -283,7 +283,7 @@ int PathProbe::SendBinder(const Endpoint& remote, std::uint64_t txid, std::uint6
   const int rc = socket_->SendPacket(remote, *encoded);
   if (rc < 0) return rc;
   ++stats_.binders_sent;
-  EmitProbeEvent(options_, P2pObservedEventType::kBinderTx, true);
+  EmitProbeEvent(options_, ObservedEventType::kBinderTx, true);
   return 0;
 }
 
@@ -342,12 +342,12 @@ Task<Result<PathProbeResult>> PathProbe::ProbeOne(const CandidatePair& pair_in,
     if (rc < 0) {
       result.attempts = attempt + 1;
       result.status = rc;
-      EmitProbeEvent(options_, P2pObservedEventType::kPathProbeFailed, false, 0, rc);
-      EmitProbeEvent(options_, P2pObservedEventType::kPunchResult, false, 0, rc);
+      EmitProbeEvent(options_, ObservedEventType::kPathProbeFailed, false, 0, rc);
+      EmitProbeEvent(options_, ObservedEventType::kPunchResult, false, 0, rc);
       co_return result;
     }
     ++stats_.probes_sent;
-    EmitProbeEvent(options_, P2pObservedEventType::kPathProbeSent, true);
+    EmitProbeEvent(options_, ObservedEventType::kPathProbeSent, true);
 
     std::unique_ptr<Deadline> deadline;
     if (token.valid()) {
@@ -365,8 +365,8 @@ Task<Result<PathProbeResult>> PathProbe::ProbeOne(const CandidatePair& pair_in,
       result.observed_from = reply->from;
       result.status = 0;
       const std::uint64_t rtt_us = static_cast<std::uint64_t>(result.rtt_ms * 1000.0);
-      EmitProbeEvent(options_, P2pObservedEventType::kPathProbeReceived, true, rtt_us);
-      EmitProbeEvent(options_, P2pObservedEventType::kPunchResult, true, rtt_us);
+      EmitProbeEvent(options_, ObservedEventType::kPathProbeReceived, true, rtt_us);
+      EmitProbeEvent(options_, ObservedEventType::kPunchResult, true, rtt_us);
       co_return result;
     }
     if (IsError(reply, UV_ECANCELED) && token.valid() && token.cancelled()) {
@@ -388,8 +388,8 @@ Task<Result<PathProbeResult>> PathProbe::ProbeOne(const CandidatePair& pair_in,
   }
   result.attempts = attempts;
   result.status = UV_ETIMEDOUT;
-  EmitProbeEvent(options_, P2pObservedEventType::kPathProbeTimeout, false, 0, UV_ETIMEDOUT);
-  EmitProbeEvent(options_, P2pObservedEventType::kPunchResult, false, 0, UV_ETIMEDOUT);
+  EmitProbeEvent(options_, ObservedEventType::kPathProbeTimeout, false, 0, UV_ETIMEDOUT);
+  EmitProbeEvent(options_, ObservedEventType::kPunchResult, false, 0, UV_ETIMEDOUT);
   co_return result;
 }
 
@@ -418,7 +418,7 @@ Task<Result<PathProbeResult>> PathProbe::ProbePmtu(const CandidatePair& pair,
     if (result->status == UV_ECANCELED) co_return Error(UV_ECANCELED);
     if (result->reachable) co_return result;
     last_status = result->status != 0 ? result->status : UV_ETIMEDOUT;
-    EmitProbeEvent(options_, P2pObservedEventType::kPathProbePmtuFallback, false, 0,
+    EmitProbeEvent(options_, ObservedEventType::kPathProbePmtuFallback, false, 0,
                    last_status);
   }
   co_return Error(last_status);
@@ -501,7 +501,7 @@ void PathProbe::OnBinder(const Endpoint& from, std::span<const std::uint8_t> pac
   }
   if (binder->session_id != session_id_) return;
   ++stats_.binders_received;
-  EmitProbeEvent(options_, P2pObservedEventType::kBinderRx, true);
+  EmitProbeEvent(options_, ObservedEventType::kBinderRx, true);
   if ((binder->flags & kBinderReplyFlags) != 0) return;
   if (!socket_) return;
   UvnpBinderMessage reply = *binder;
@@ -511,7 +511,7 @@ void PathProbe::OnBinder(const Endpoint& from, std::span<const std::uint8_t> pac
   if (!encoded) return;
   if (socket_->SendPacket(from, *encoded) >= 0) {
     ++stats_.binders_sent;
-    EmitProbeEvent(options_, P2pObservedEventType::kBinderTx, true);
+    EmitProbeEvent(options_, ObservedEventType::kBinderTx, true);
   }
 }
 

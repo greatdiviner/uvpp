@@ -7,6 +7,8 @@
 // No libprotobuf / protoc dependency: only the proto3 wire subset needed by the
 // frozen contract in docs/PROTOBUF.md is implemented, with hard limits on every
 // length, varint and nesting step.
+//
+// SPDX-License-Identifier: MIT
 
 #pragma once
 
@@ -59,7 +61,7 @@ inline constexpr std::uint8_t kUvnpDataPrefix = 0xA5;
 inline constexpr std::size_t kUvnpDataHeaderBytes = 2;
 
 /// UDP private protocol message types (version=2).  Version=1 reinterpreted the
-/// same byte as P2pMessageType (1..6), so dispatch is version-aware.
+/// same byte as MessageType (1..6), so dispatch is version-aware.
 enum class UvnpMsgType : std::uint8_t {
   kBinder = 0x01,
   kProbePing = 0x02,
@@ -86,7 +88,7 @@ enum : std::uint16_t {
 
 struct UVPP_API UvnpHeader {
   std::uint8_t version = kUvnpVersion2;
-  std::uint8_t type = 0;  ///< UvnpMsgType for v2, P2pMessageType for v1.
+  std::uint8_t type = 0;  ///< UvnpMsgType for v2, MessageType for v1.
   std::uint16_t flags = 0;
   std::uint64_t session_id = 0;
   std::uint32_t body_len = 0;
@@ -222,17 +224,17 @@ class UVPP_API ProtoReader {
 
 /// Encodes a negotiation message as a version-2 TYPE_P2P_NEGOTIATE packet
 /// (Protobuf NegotiateEnvelope body, total <= 1200 bytes).
-UVPP_API Result<std::string> EncodeUvnpNegotiationPacket(const P2pNegotiationMessage& message,
+UVPP_API Result<std::string> EncodeUvnpNegotiationPacket(const NegotiationMessage& message,
                                                          std::uint16_t flags = 0);
 
 /// Decodes a full UVNP packet carrying negotiation data: version 1 (v4.06 TLV,
 /// delegated to DecodeP2pMessage) or version 2 (Protobuf).  Unknown version,
 /// flags or a non-negotiation type fail closed.
-UVPP_API Result<P2pNegotiationMessage> DecodeUvnpNegotiationPacket(
+UVPP_API Result<NegotiationMessage> DecodeUvnpNegotiationPacket(
     std::span<const std::uint8_t> packet);
 
 /// Peeks the inner negotiation message type from a full v1 or v2 packet.
-UVPP_API Result<P2pMessageType> PeekUvnpNegotiationType(std::span<const std::uint8_t> packet);
+UVPP_API Result<MessageType> PeekUvnpNegotiationType(std::span<const std::uint8_t> packet);
 
 #endif  // UVPP_HAS_P2P_PROTOBUF_WIRE
 

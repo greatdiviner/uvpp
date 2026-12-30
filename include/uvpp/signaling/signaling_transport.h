@@ -7,12 +7,14 @@
 //   * the winning transport is cached per stable endpoint tuple and becomes
 //     the sticky first attempt on the next dial;
 //   * QUIC relies on native idle timeout, TCP uses application ping/pong
-//     accounting handled by SignalingKeepalive.
+//     accounting handled by Keepalive.
+//
+// SPDX-License-Identifier: MIT
 
 #pragma once
 
 #include <uvpp/core/cancel.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>
 #include <uvpp/core/stream.h>
@@ -36,7 +38,7 @@ class TlsContext;
 
 namespace signaling {
 
-enum class SignalingTransportKind : std::uint8_t {
+enum class TransportKind : std::uint8_t {
   kQuic = 1,
   kTlsTcp = 2,
   /// Browser transport: RFC 6455 WebSocket over TLS (see signaling_wss.h).
@@ -44,6 +46,8 @@ enum class SignalingTransportKind : std::uint8_t {
   /// race — it exists so a browser page can open a signaling session.
   kTlsWs = 3,
 };
+using SignalingTransportKind [[deprecated("use TransportKind")]] = TransportKind;
+
 
 /// Stable tuple describing one signaling server. The cache key is derived from
 /// all fields except |tls_context| (a runtime object, not identity).
@@ -58,7 +62,7 @@ struct UVPP_API SignalingEndpoint {
   bool verify_peer = true;
 };
 
-struct UVPP_API SignalingRacePolicy {
+struct UVPP_API RacePolicy {
   std::chrono::milliseconds connect_timeout{3000};
   /// Delay before the non-sticky candidate starts when a cached winner exists.
   std::chrono::milliseconds happy_eyeballs_delay{250};
@@ -101,28 +105,34 @@ struct UVPP_API SignalingRacePolicy {
   /// Rolling sample window used to compute P95 quality scores.
   std::size_t good_horse_sample_window = 16;
 };
+using SignalingRacePolicy [[deprecated("use RacePolicy")]] = RacePolicy;
+
 
 /// One transport attempt. Implementations must return a securely handshaken
 /// stream or an error; returning a plaintext stream is a contract violation.
-using SignalingDialFn = std::function<Task<Result<std::shared_ptr<Stream>>>(
-    const SignalingEndpoint&, SignalingTransportKind, CancelToken)>;
+using DialFn = std::function<Task<Result<std::shared_ptr<Stream>>>(
+    const SignalingEndpoint&, TransportKind, CancelToken)>;
+using SignalingDialFn [[deprecated("use DialFn")]] = DialFn;
+
 
 /// Pluggable transport adapters. The msquic QUIC leg is gone; the default quic
 /// adapter returns UV_ENOTSUP and TLS-TCP builds on
 /// Dialer + TlsStream; tests inject fakes to exercise race/cancel/backoff logic.
-struct UVPP_API SignalingTransportDialers {
-  SignalingDialFn quic;
-  SignalingDialFn tls_tcp;
+struct UVPP_API TransportDialers {
+  DialFn quic;
+  DialFn tls_tcp;
 
-  static SignalingTransportDialers Default(Loop* loop, SignalingRacePolicy policy = {});
+  static TransportDialers Default(Loop* loop, RacePolicy policy = {});
 };
+using SignalingTransportDialers [[deprecated("use TransportDialers")]] = TransportDialers;
+
 
 /// Loop-thread bounded cache of the last winning transport.
-class UVPP_API SignalingTransportCache {
+class UVPP_API TransportCache {
  public:
-  std::optional<SignalingTransportKind> Lookup(const SignalingEndpoint& endpoint,
+  std::optional<TransportKind> Lookup(const SignalingEndpoint& endpoint,
                                                std::int64_t now_ms) const;
-  void Store(const SignalingEndpoint& endpoint, SignalingTransportKind kind, std::int64_t now_ms,
+  void Store(const SignalingEndpoint& endpoint, TransportKind kind, std::int64_t now_ms,
              std::chrono::milliseconds ttl);
   void Erase(const SignalingEndpoint& endpoint);
   void Clear();
@@ -130,11 +140,13 @@ class UVPP_API SignalingTransportCache {
 
  private:
   struct Entry {
-    SignalingTransportKind kind = SignalingTransportKind::kQuic;
+    TransportKind kind = TransportKind::kQuic;
     std::int64_t expires_ms = 0;
   };
   std::map<std::string, Entry> entries_;
 };
+using SignalingTransportCache [[deprecated("use TransportCache")]] = TransportCache;
+
 
 /// Per-connection keepalive accounting.
 ///
@@ -146,18 +158,18 @@ class UVPP_API SignalingTransportCache {
 ///
 /// Wait() is a cooperative monitor that resolves when the connection expires
 /// (reason() == UV_ETIMEDOUT) or when the token is cancelled.
-class UVPP_API SignalingKeepalive final
-    : public std::enable_shared_from_this<SignalingKeepalive> {
+class UVPP_API Keepalive final
+    : public std::enable_shared_from_this<Keepalive> {
  public:
   struct Options {
     std::chrono::milliseconds interval{15000};
     std::uint32_t max_missed{3};
   };
 
-  static Result<std::shared_ptr<SignalingKeepalive>> Create(
-      Loop* loop, std::shared_ptr<Stream> stream, SignalingTransportKind kind);
-  static Result<std::shared_ptr<SignalingKeepalive>> Create(
-      Loop* loop, std::shared_ptr<Stream> stream, SignalingTransportKind kind, Options options);
+  static Result<std::shared_ptr<Keepalive>> Create(
+      Loop* loop, std::shared_ptr<Stream> stream, TransportKind kind);
+  static Result<std::shared_ptr<Keepalive>> Create(
+      Loop* loop, std::shared_ptr<Stream> stream, TransportKind kind, Options options);
 
   /// Records peer activity (pong, any inbound signaling frame, QUIC activity).
   void OnPong(std::uint64_t now_ms = 0);
@@ -168,7 +180,7 @@ class UVPP_API SignalingKeepalive final
   bool expired(std::uint64_t now_ms = 0) const;
   /// 0 while healthy, UV_ETIMEDOUT after expiry, UV_ECANCELED after Stop().
   int reason() const noexcept { return reason_; }
-  SignalingTransportKind kind() const noexcept { return kind_; }
+  TransportKind kind() const noexcept { return kind_; }
   const std::shared_ptr<Stream>& stream() const noexcept { return stream_; }
   std::uint64_t last_activity_ms() const noexcept { return last_activity_ms_; }
 
@@ -179,23 +191,25 @@ class UVPP_API SignalingKeepalive final
   void Stop();
 
  private:
-  SignalingKeepalive(Loop* loop, std::shared_ptr<Stream> stream, SignalingTransportKind kind,
+  Keepalive(Loop* loop, std::shared_ptr<Stream> stream, TransportKind kind,
                      Options options);
   static std::uint64_t NowMs();
 
   Loop* loop_ = nullptr;
   std::shared_ptr<Stream> stream_;
-  SignalingTransportKind kind_ = SignalingTransportKind::kQuic;
+  TransportKind kind_ = TransportKind::kQuic;
   Options options_{};
   std::uint64_t last_activity_ms_ = 0;
   int reason_ = 0;
   bool stopped_ = false;
 };
+using SignalingKeepalive [[deprecated("use Keepalive")]] = Keepalive;
 
-struct UVPP_API SignalingConnection {
-  SignalingTransportKind kind = SignalingTransportKind::kQuic;
+
+struct UVPP_API Connection {
+  TransportKind kind = TransportKind::kQuic;
   std::shared_ptr<Stream> stream;
-  std::shared_ptr<SignalingKeepalive> keepalive;
+  std::shared_ptr<Keepalive> keepalive;
   /// Candidate attempts started in the winning round (1 or 2).
   std::size_t attempts = 0;
   /// How many race rounds were spent before success.
@@ -203,8 +217,10 @@ struct UVPP_API SignalingConnection {
   /// True when the winning transport came from the sticky cache.
   bool from_cache = false;
 };
+using SignalingConnection [[deprecated("use Connection")]] = Connection;
 
-struct UVPP_API SignalingDialerStats {
+
+struct UVPP_API DialerStats {
   std::uint64_t dials = 0;
   std::uint64_t races = 0;
   std::uint64_t quic_wins = 0;
@@ -215,46 +231,50 @@ struct UVPP_API SignalingDialerStats {
   std::uint64_t retries = 0;
   std::uint64_t losing_attempts_cancelled = 0;
 };
+using SignalingDialerStats [[deprecated("use DialerStats")]] = DialerStats;
 
-/// Races signaling transports according to SignalingRacePolicy.
+
+/// Races signaling transports according to RacePolicy.
 ///
 /// One instance is reusable on its loop; it owns the endpoint/policy and holds
 /// no per-dial state other than the optional shared cache and counters.
-class UVPP_API SignalingTransportDialer final
-    : public std::enable_shared_from_this<SignalingTransportDialer> {
+class UVPP_API TransportDialer final
+    : public std::enable_shared_from_this<TransportDialer> {
  public:
-  static Result<std::shared_ptr<SignalingTransportDialer>> Create(
-      Loop* loop, SignalingEndpoint endpoint, SignalingRacePolicy policy,
-      SignalingTransportDialers dialers, std::shared_ptr<SignalingTransportCache> cache = nullptr);
+  static Result<std::shared_ptr<TransportDialer>> Create(
+      Loop* loop, SignalingEndpoint endpoint, RacePolicy policy,
+      TransportDialers dialers, std::shared_ptr<TransportCache> cache = nullptr);
 
   /// Performs the race with backoff until a secure channel is established,
   /// the token is cancelled, a security failure occurs, or max_race_rounds is
   /// reached.
-  Task<Result<SignalingConnection>> Dial(CancelToken token = {});
+  Task<Result<Connection>> Dial(CancelToken token = {});
 
   /// Cancels every in-flight race (e.g. owner shutdown). Idempotent.
   void Close() noexcept;
 
   const SignalingEndpoint& endpoint() const noexcept { return endpoint_; }
-  const SignalingRacePolicy& policy() const noexcept { return policy_; }
-  const SignalingDialerStats& stats() const noexcept { return stats_; }
+  const RacePolicy& policy() const noexcept { return policy_; }
+  const DialerStats& stats() const noexcept { return stats_; }
 
  private:
-  SignalingTransportDialer(Loop* loop, SignalingEndpoint endpoint, SignalingRacePolicy policy,
-                           SignalingTransportDialers dialers,
-                           std::shared_ptr<SignalingTransportCache> cache);
+  TransportDialer(Loop* loop, SignalingEndpoint endpoint, RacePolicy policy,
+                           TransportDialers dialers,
+                           std::shared_ptr<TransportCache> cache);
 
-  Task<Result<SignalingConnection>> DialRound(std::uint32_t round, bool use_cache,
+  Task<Result<Connection>> DialRound(std::uint32_t round, bool use_cache,
                                               CancelToken token);
 
   Loop* loop_ = nullptr;
   SignalingEndpoint endpoint_;
-  SignalingRacePolicy policy_;
-  SignalingTransportDialers dialers_;
-  std::shared_ptr<SignalingTransportCache> cache_;
-  SignalingDialerStats stats_;
+  RacePolicy policy_;
+  TransportDialers dialers_;
+  std::shared_ptr<TransportCache> cache_;
+  DialerStats stats_;
   bool closed_ = false;
 };
+using SignalingTransportDialer [[deprecated("use TransportDialer")]] = TransportDialer;
+
 
 }  // namespace signaling
 #endif  // UVPP_HAS_P2P_NEGOTIATION

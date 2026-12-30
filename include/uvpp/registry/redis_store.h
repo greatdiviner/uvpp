@@ -1,5 +1,7 @@
 // uvpp - registry::RedisStore：把 `RegistryStore` 落到 Redis。
 //
+// SPDX-License-Identifier: MIT
+//
 // 分三层，各自都能被单独测试：
 //   1. `PlanPut()/PlanErase()`（在 `store.h`，纯函数）—— 命令形状；
 //   2. `RedisStore` —— argv → `Command` → 执行 → 解析（`HGETALL` 应答重新拼成

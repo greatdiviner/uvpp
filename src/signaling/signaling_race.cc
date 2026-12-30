@@ -38,25 +38,25 @@ std::string EndpointKey(const SignalingEndpoint& endpoint) {
   return key;
 }
 
-const char* TransportToken(SignalingTransportKind kind) {
+const char* TransportToken(TransportKind kind) {
   switch (kind) {
-    case SignalingTransportKind::kQuic:
+    case TransportKind::kQuic:
       return "quic";
-    case SignalingTransportKind::kTlsTcp:
+    case TransportKind::kTlsTcp:
       return "tls_tcp";
-    case SignalingTransportKind::kTlsWs:
+    case TransportKind::kTlsWs:
       return "tls_ws";
   }
   return "unknown";
 }
 
-wire::TransportType ToWireTransport(SignalingTransportKind kind) {
+wire::TransportType ToWireTransport(TransportKind kind) {
   switch (kind) {
-    case SignalingTransportKind::kQuic:
+    case TransportKind::kQuic:
       return wire::TransportType::kQuic;
-    case SignalingTransportKind::kTlsTcp:
+    case TransportKind::kTlsTcp:
       return wire::TransportType::kTlsTcp;
-    case SignalingTransportKind::kTlsWs:
+    case TransportKind::kTlsWs:
       return wire::TransportType::kWss;
   }
   return wire::TransportType::kUnspecified;
@@ -95,8 +95,8 @@ std::uint64_t NextPacketId() {
   return next.fetch_add(1, std::memory_order_relaxed);
 }
 
-wire::SignalingPacket MakeRequestPacket(wire::PacketType type) {
-  wire::SignalingPacket packet;
+wire::Packet MakeRequestPacket(wire::PacketType type) {
+  wire::Packet packet;
   const std::uint64_t id = NextPacketId();
   packet.header.packet_id = id;
   packet.header.version = wire::kProtocolVersion;
@@ -107,8 +107,8 @@ wire::SignalingPacket MakeRequestPacket(wire::PacketType type) {
   return packet;
 }
 
-Task<Result<wire::SignalingPacket>> ExchangePacket(Stream& stream, SignalingTransportKind kind,
-                                                    wire::SignalingPacket request,
+Task<Result<wire::Packet>> ExchangePacket(Stream& stream, TransportKind kind,
+                                                    wire::Packet request,
                                                     CancelToken token) {
   if (token.cancelled()) co_return Error(UV_ECANCELED);
   const wire::TransportType wire_transport = ToWireTransport(kind);
@@ -134,15 +134,15 @@ Task<Result<wire::SignalingPacket>> ExchangePacket(Stream& stream, SignalingTran
       auto frame = decoder.Next();
       if (!frame) co_return Error(frame.error());
       if (!frame->has_value()) break;
-      auto packet = wire::DecodeSignalingPacket(**frame);
+      auto packet = wire::DecodePacket(**frame);
       if (!packet) co_return Error(packet.error());
       co_return std::move(*packet);
     }
   }
 }
 
-Task<Result<wire::SignalingPacket>> RequestAndExpect(Stream& stream, SignalingTransportKind kind,
-                                                      wire::SignalingPacket request,
+Task<Result<wire::Packet>> RequestAndExpect(Stream& stream, TransportKind kind,
+                                                      wire::Packet request,
                                                       wire::PacketType expected,
                                                       CancelToken token) {
   auto packet = co_await ExchangePacket(stream, kind, std::move(request), token);
@@ -158,7 +158,7 @@ Task<Result<wire::SignalingPacket>> RequestAndExpect(Stream& stream, SignalingTr
 }
 
 Task<Result<wire::HandshakeResponse>> DefaultHandshakeImpl(
-    wire::HandshakeRequest request_template, SignalingTransportKind kind, Stream& stream,
+    wire::HandshakeRequest request_template, TransportKind kind, Stream& stream,
     CancelToken token) {
   wire::HandshakeRequest request = std::move(request_template);
   if (request.client_version == 0) request.client_version = UVPP_VERSION_NUMBER;
@@ -182,7 +182,7 @@ Task<Result<wire::HandshakeResponse>> DefaultHandshakeImpl(
 }
 
 Task<Result<wire::RegisterResponse>> DefaultRegisterImpl(
-    const wire::RegisterRequest& request, SignalingTransportKind kind, Stream& stream,
+    const wire::RegisterRequest& request, TransportKind kind, Stream& stream,
     CancelToken token) {
   auto payload = wire::EncodeRegisterRequest(request);
   if (!payload) co_return Error(payload.error());
@@ -196,8 +196,8 @@ Task<Result<wire::RegisterResponse>> DefaultRegisterImpl(
   co_return std::move(*decoded);
 }
 
-Result<std::vector<SignalingRaceCandidate>> PrepareCandidates(
-    const std::vector<SignalingRaceCandidate>& input, std::size_t max_candidates) {
+Result<std::vector<RaceCandidate>> PrepareCandidates(
+    const std::vector<RaceCandidate>& input, std::size_t max_candidates) {
   if (input.empty() || max_candidates == 0) return Error(UV_EINVAL);
   std::set<std::string> ids;
   for (const auto& candidate : input) {
@@ -205,19 +205,19 @@ Result<std::vector<SignalingRaceCandidate>> PrepareCandidates(
       return Error(UV_EINVAL);
     }
     if (!ids.insert(candidate.candidate_id).second) return Error(UV_EINVAL);
-    if (candidate.transport != SignalingTransportKind::kQuic &&
-        candidate.transport != SignalingTransportKind::kTlsTcp) {
+    if (candidate.transport != TransportKind::kQuic &&
+        candidate.transport != TransportKind::kTlsTcp) {
       return Error(UV_EINVAL);
     }
-    const Endpoint& endpoint = candidate.transport == SignalingTransportKind::kQuic
+    const Endpoint& endpoint = candidate.transport == TransportKind::kQuic
                                    ? candidate.endpoint.quic_endpoint
                                    : candidate.endpoint.tls_endpoint;
     if (!endpoint.valid() || endpoint.port() == 0) return Error(UV_EINVAL);
   }
-  std::vector<SignalingRaceCandidate> selected = input;
+  std::vector<RaceCandidate> selected = input;
   if (selected.size() > max_candidates) {
     std::stable_sort(selected.begin(), selected.end(),
-                     [](const SignalingRaceCandidate& a, const SignalingRaceCandidate& b) {
+                     [](const RaceCandidate& a, const RaceCandidate& b) {
                        if (a.priority != b.priority) return a.priority < b.priority;
                        return a.candidate_id < b.candidate_id;
                      });
@@ -232,14 +232,14 @@ Result<std::vector<SignalingRaceCandidate>> PrepareCandidates(
 // Candidate / breaker public helpers
 // ---------------------------------------------------------------------------
 
-std::string SignalingRaceCandidateKey(const SignalingRaceCandidate& candidate) {
+std::string SignalingRaceCandidateKey(const RaceCandidate& candidate) {
   std::string key = EndpointKey(candidate.endpoint);
   key.push_back('\x1f');
   key += TransportToken(candidate.transport);
   return key;
 }
 
-SignalingCircuitBreaker::SignalingCircuitBreaker(std::uint32_t failure_threshold,
+CircuitBreaker::CircuitBreaker(std::uint32_t failure_threshold,
                                                  std::chrono::milliseconds window,
                                                  std::chrono::milliseconds half_open_after)
     : threshold_(failure_threshold == 0 ? 1 : failure_threshold),
@@ -247,7 +247,7 @@ SignalingCircuitBreaker::SignalingCircuitBreaker(std::uint32_t failure_threshold
       half_open_after_(half_open_after.count() < 0 ? std::chrono::milliseconds(0)
                                                    : half_open_after) {}
 
-void SignalingCircuitBreaker::Prune(Entry* entry, std::uint64_t now_ms) {
+void CircuitBreaker::Prune(Entry* entry, std::uint64_t now_ms) {
   if (entry == nullptr) return;
   const std::uint64_t window_ms =
       window_.count() > 0 ? static_cast<std::uint64_t>(window_.count()) : 0;
@@ -259,7 +259,7 @@ void SignalingCircuitBreaker::Prune(Entry* entry, std::uint64_t now_ms) {
   entry->failures.erase(keep_end, entry->failures.end());
 }
 
-bool SignalingCircuitBreaker::Allow(const std::string& key, std::uint64_t now_ms) {
+bool CircuitBreaker::Allow(const std::string& key, std::uint64_t now_ms) {
   Entry& entry = entries_[key];
   Prune(&entry, now_ms);
   if (entry.state == State::kClosed) {
@@ -277,7 +277,7 @@ bool SignalingCircuitBreaker::Allow(const std::string& key, std::uint64_t now_ms
   return true;
 }
 
-void SignalingCircuitBreaker::OnSuccess(const std::string& key, std::uint64_t now_ms) {
+void CircuitBreaker::OnSuccess(const std::string& key, std::uint64_t now_ms) {
   (void)now_ms;
   Entry& entry = entries_[key];
   entry.state = State::kClosed;
@@ -286,7 +286,7 @@ void SignalingCircuitBreaker::OnSuccess(const std::string& key, std::uint64_t no
   entry.failures.clear();
 }
 
-void SignalingCircuitBreaker::OnFailure(const std::string& key, std::uint64_t now_ms) {
+void CircuitBreaker::OnFailure(const std::string& key, std::uint64_t now_ms) {
   Entry& entry = entries_[key];
   Prune(&entry, now_ms);
   const std::uint64_t cooldown_ms = half_open_after_.count() > 0
@@ -310,7 +310,7 @@ void SignalingCircuitBreaker::OnFailure(const std::string& key, std::uint64_t no
   }
 }
 
-SignalingCircuitBreaker::State SignalingCircuitBreaker::StateOf(const std::string& key,
+CircuitBreaker::State CircuitBreaker::StateOf(const std::string& key,
                                                                  std::uint64_t now_ms) {
   auto it = entries_.find(key);
   if (it == entries_.end()) return State::kClosed;
@@ -318,24 +318,24 @@ SignalingCircuitBreaker::State SignalingCircuitBreaker::StateOf(const std::strin
   return it->second.state;
 }
 
-void SignalingCircuitBreaker::Reset(const std::string& key) { entries_.erase(key); }
-void SignalingCircuitBreaker::Clear() { entries_.clear(); }
+void CircuitBreaker::Reset(const std::string& key) { entries_.erase(key); }
+void CircuitBreaker::Clear() { entries_.clear(); }
 
 // ---------------------------------------------------------------------------
 // Nested phase structures
 // ---------------------------------------------------------------------------
 
-struct SignalingRaceClient::Success {
+struct RaceClient::Success {
   std::size_t index = 0;
-  SignalingRaceCandidate candidate;
+  RaceCandidate candidate;
   std::shared_ptr<Stream> stream;
   wire::HandshakeResponse handshake;
-  SignalingRaceAttempt attempt;
+  RaceAttempt attempt;
 };
 
-struct SignalingRaceClient::PhaseResult {
+struct RaceClient::PhaseResult {
   std::vector<Success> successes;
-  std::vector<SignalingRaceAttempt> attempts;
+  std::vector<RaceAttempt> attempts;
   int last_error = 0;
 };
 
@@ -343,10 +343,10 @@ namespace {
 
 struct CandidateOutcome {
   std::size_t index = 0;
-  SignalingRaceCandidate candidate;
+  RaceCandidate candidate;
   std::shared_ptr<Stream> stream;
   wire::HandshakeResponse handshake;
-  SignalingRaceAttempt attempt;
+  RaceAttempt attempt;
 };
 
 Task<void> SendOutcome(std::shared_ptr<Channel<CandidateOutcome>> outcomes,
@@ -356,10 +356,10 @@ Task<void> SendOutcome(std::shared_ptr<Channel<CandidateOutcome>> outcomes,
   co_return;
 }
 
-Task<void> RunRaceCandidate(Loop* loop, std::size_t index, SignalingRaceCandidate candidate,
+Task<void> RunRaceCandidate(Loop* loop, std::size_t index, RaceCandidate candidate,
                             std::chrono::milliseconds connect_timeout,
                             std::chrono::milliseconds handshake_timeout,
-                            SignalingDialFn dial_fun, SignalingRaceHandshakeFn handshake_fun,
+                            DialFn dial_fun, RaceHandshakeFn handshake_fun,
                             std::shared_ptr<CancelSource> round_cancel,
                             std::shared_ptr<Channel<CandidateOutcome>> outcomes) {
   CandidateOutcome outcome;
@@ -370,13 +370,13 @@ Task<void> RunRaceCandidate(Loop* loop, std::size_t index, SignalingRaceCandidat
 
   if (round_cancel->cancelled()) co_return;
   if (!dial_fun) {
-    outcome.attempt.failure_stage = SignalingRaceStage::kDial;
+    outcome.attempt.failure_stage = RaceStage::kDial;
     outcome.attempt.error = UV_ENOTSUP;
     co_await SendOutcome(outcomes, round_cancel->Token(), std::move(outcome));
     co_return;
   }
 
-  SignalingRaceAttempt& attempt = outcome.attempt;
+  RaceAttempt& attempt = outcome.attempt;
   const std::uint64_t dial_start = NowMs();
   Deadline dial_deadline(loop, connect_timeout, round_cancel->Token());
   auto dialed = co_await dial_fun(candidate.endpoint, candidate.transport, dial_deadline.Token());
@@ -387,7 +387,7 @@ Task<void> RunRaceCandidate(Loop* loop, std::size_t index, SignalingRaceCandidat
   }
   attempt.t1_ms = t1;
   if (!dialed) {
-    attempt.failure_stage = SignalingRaceStage::kDial;
+    attempt.failure_stage = RaceStage::kDial;
     attempt.error = dial_deadline.expired() ? UV_ETIMEDOUT
                                             : (dialed.error() != 0 ? dialed.error() : UV_ECONNREFUSED);
     co_await SendOutcome(outcomes, round_cancel->Token(), std::move(outcome));
@@ -396,7 +396,7 @@ Task<void> RunRaceCandidate(Loop* loop, std::size_t index, SignalingRaceCandidat
   std::shared_ptr<Stream> stream = std::move(*dialed);
   if (!stream || !stream->IsOpen()) {
     if (stream && stream->IsOpen()) stream->Close();
-    attempt.failure_stage = SignalingRaceStage::kDial;
+    attempt.failure_stage = RaceStage::kDial;
     attempt.error = UV_EPIPE;
     co_await SendOutcome(outcomes, round_cancel->Token(), std::move(outcome));
     co_return;
@@ -405,7 +405,7 @@ Task<void> RunRaceCandidate(Loop* loop, std::size_t index, SignalingRaceCandidat
 
   if (!handshake_fun) {
     stream->Close();
-    attempt.failure_stage = SignalingRaceStage::kHandshake;
+    attempt.failure_stage = RaceStage::kHandshake;
     attempt.error = UV_ENOTSUP;
     co_await SendOutcome(outcomes, round_cancel->Token(), std::move(outcome));
     co_return;
@@ -424,7 +424,7 @@ Task<void> RunRaceCandidate(Loop* loop, std::size_t index, SignalingRaceCandidat
   attempt.total_ms = attempt.race_ms;
   if (!handshake) {
     stream->Close();
-    attempt.failure_stage = SignalingRaceStage::kHandshake;
+    attempt.failure_stage = RaceStage::kHandshake;
     attempt.error = handshake_deadline.expired()
                         ? UV_ETIMEDOUT
                         : (handshake.error() != 0 ? handshake.error() : UV_EPROTO);
@@ -443,16 +443,16 @@ Task<void> RunRaceCandidate(Loop* loop, std::size_t index, SignalingRaceCandidat
 // Client
 // ---------------------------------------------------------------------------
 
-SignalingRaceClient::SignalingRaceClient(Loop* loop, SignalingRacePolicy policy,
-                                         SignalingRaceClientOptions options)
+RaceClient::RaceClient(Loop* loop, RacePolicy policy,
+                                         RaceClientOptions options)
     : loop_(loop),
       policy_(std::move(policy)),
       options_(std::move(options)),
       breaker_(policy_.circuit_breaker_failure_threshold, policy_.circuit_breaker_window,
                policy_.circuit_breaker_half_open_after) {}
 
-Result<std::shared_ptr<SignalingRaceClient>> SignalingRaceClient::Create(
-    Loop* loop, SignalingRacePolicy policy, SignalingRaceClientOptions options) {
+Result<std::shared_ptr<RaceClient>> RaceClient::Create(
+    Loop* loop, RacePolicy policy, RaceClientOptions options) {
   if (loop == nullptr) return Error(UV_EINVAL);
   if (policy.connect_timeout.count() <= 0 || policy.handshake_timeout.count() <= 0 ||
       policy.register_timeout.count() <= 0) {
@@ -472,15 +472,15 @@ Result<std::shared_ptr<SignalingRaceClient>> SignalingRaceClient::Create(
     return Error(UV_EINVAL);
   }
   if (!options.dialers.quic && !options.dialers.tls_tcp) {
-    options.dialers = SignalingTransportDialers::Default(loop, policy);
+    options.dialers = TransportDialers::Default(loop, policy);
   }
-  std::shared_ptr<SignalingRaceClient> client(
-      new SignalingRaceClient(loop, policy, options));
+  std::shared_ptr<RaceClient> client(
+      new RaceClient(loop, policy, options));
   if (client->options_.handshake) {
     client->handshake_ = client->options_.handshake;
   } else {
     const wire::HandshakeRequest templ = client->options_.handshake_request;
-    client->handshake_ = [templ](const SignalingRaceCandidate& candidate, Stream& stream,
+    client->handshake_ = [templ](const RaceCandidate& candidate, Stream& stream,
                                  CancelToken token) -> Task<Result<wire::HandshakeResponse>> {
       return DefaultHandshakeImpl(templ, candidate.transport, stream, token);
     };
@@ -490,31 +490,31 @@ Result<std::shared_ptr<SignalingRaceClient>> SignalingRaceClient::Create(
   return client;
 }
 
-SignalingRaceHandshakeFn SignalingRaceClient::DefaultHandshakeHandler() {
-  return [](const SignalingRaceCandidate& candidate, Stream& stream,
+RaceHandshakeFn RaceClient::DefaultHandshakeHandler() {
+  return [](const RaceCandidate& candidate, Stream& stream,
             CancelToken token) -> Task<Result<wire::HandshakeResponse>> {
     return DefaultHandshakeImpl(wire::HandshakeRequest{}, candidate.transport, stream, token);
   };
 }
 
-SignalingRaceRegisterFn SignalingRaceClient::DefaultRegisterHandler() {
-  return [](const SignalingRaceCandidate& candidate, Stream& stream,
+RaceRegisterFn RaceClient::DefaultRegisterHandler() {
+  return [](const RaceCandidate& candidate, Stream& stream,
             const wire::HandshakeResponse&, const wire::RegisterRequest& request,
             CancelToken token) -> Task<Result<wire::RegisterResponse>> {
     return DefaultRegisterImpl(request, candidate.transport, stream, token);
   };
 }
 
-void SignalingRaceClient::NoteCircuitFailure(const std::string& key, std::uint64_t now_ms) {
+void RaceClient::NoteCircuitFailure(const std::string& key, std::uint64_t now_ms) {
   const auto before = breaker_.StateOf(key, now_ms);
   breaker_.OnFailure(key, now_ms);
-  if (before != SignalingCircuitBreaker::State::kOpen &&
-      breaker_.StateOf(key, now_ms) == SignalingCircuitBreaker::State::kOpen) {
+  if (before != CircuitBreaker::State::kOpen &&
+      breaker_.StateOf(key, now_ms) == CircuitBreaker::State::kOpen) {
     ++stats_.circuit_opens;
   }
 }
 
-void SignalingRaceClient::RecordQuality(const std::string& key, std::uint64_t race_ms) {
+void RaceClient::RecordQuality(const std::string& key, std::uint64_t race_ms) {
   if (key.empty()) return;
   auto& series = quality_[key];
   series.samples.push_back(race_ms);
@@ -526,12 +526,12 @@ void SignalingRaceClient::RecordQuality(const std::string& key, std::uint64_t ra
   }
 }
 
-std::uint32_t SignalingRaceClient::SampleCount(const std::string& key) const {
+std::uint32_t RaceClient::SampleCount(const std::string& key) const {
   auto it = quality_.find(key);
   return it == quality_.end() ? 0u : static_cast<std::uint32_t>(it->second.samples.size());
 }
 
-std::uint64_t SignalingRaceClient::ComputeP95(const std::string& key) const {
+std::uint64_t RaceClient::ComputeP95(const std::string& key) const {
   auto it = quality_.find(key);
   if (it == quality_.end() || it->second.samples.empty()) return 0;
   std::vector<std::uint64_t> sorted = it->second.samples;
@@ -542,27 +542,27 @@ std::uint64_t SignalingRaceClient::ComputeP95(const std::string& key) const {
   return sorted[index];
 }
 
-SignalingConnection SignalingRaceClient::MakeConnection(const SignalingRaceCandidate& candidate,
-                                                        SignalingTransportKind kind,
+Connection RaceClient::MakeConnection(const RaceCandidate& candidate,
+                                                        TransportKind kind,
                                                         std::shared_ptr<Stream> stream,
                                                         std::size_t attempts) const {
-  SignalingConnection connection;
+  Connection connection;
   connection.kind = kind;
   connection.stream = std::move(stream);
   connection.attempts = attempts;
   connection.rounds = 1;
   connection.from_cache = false;
-  SignalingKeepalive::Options keepalive_options;
+  Keepalive::Options keepalive_options;
   keepalive_options.interval = policy_.keepalive_interval;
   keepalive_options.max_missed = policy_.keepalive_max_missed;
-  auto keepalive = SignalingKeepalive::Create(loop_, connection.stream, kind, keepalive_options);
+  auto keepalive = Keepalive::Create(loop_, connection.stream, kind, keepalive_options);
   if (keepalive) connection.keepalive = std::move(*keepalive);
   (void)candidate;
   return connection;
 }
 
-Task<Result<SignalingRaceClient::PhaseResult>> SignalingRaceClient::RunRacePhase(
-    std::vector<SignalingRaceCandidate> candidates, CancelToken token) {
+Task<Result<RaceClient::PhaseResult>> RaceClient::RunRacePhase(
+    std::vector<RaceCandidate> candidates, CancelToken token) {
   PhaseResult phase;
   const std::size_t count = candidates.size();
   phase.attempts.resize(count);
@@ -588,17 +588,17 @@ Task<Result<SignalingRaceClient::PhaseResult>> SignalingRaceClient::RunRacePhase
     const bool allowed = breaker_.Allow(key, now);
     if (!allowed) {
       ++stats_.circuit_open_rejects;
-      phase.attempts[i].failure_stage = SignalingRaceStage::kCircuitOpen;
+      phase.attempts[i].failure_stage = RaceStage::kCircuitOpen;
       phase.attempts[i].error = UV_EAGAIN;
       phase.last_error = UV_EAGAIN;
       continue;
     }
-    if (before == SignalingCircuitBreaker::State::kOpen) {
+    if (before == CircuitBreaker::State::kOpen) {
       ++stats_.circuit_half_open_probes;
     }
     launched[i] = true;
     ++launched_count;
-    SignalingDialFn dial_fun = candidate.transport == SignalingTransportKind::kQuic
+    DialFn dial_fun = candidate.transport == TransportKind::kQuic
                                    ? options_.dialers.quic
                                    : options_.dialers.tls_tcp;
     UVPP_GO(loop_, RunRaceCandidate(loop_, i, candidate, policy_.connect_timeout,
@@ -637,8 +637,8 @@ Task<Result<SignalingRaceClient::PhaseResult>> SignalingRaceClient::RunRacePhase
                       std::max<std::int64_t>(0, policy_.race_collect_window.count()));
       }
     } else {
-      if (outcome.attempt.failure_stage == SignalingRaceStage::kDial) ++stats_.dial_failures;
-      if (outcome.attempt.failure_stage == SignalingRaceStage::kHandshake) {
+      if (outcome.attempt.failure_stage == RaceStage::kDial) ++stats_.dial_failures;
+      if (outcome.attempt.failure_stage == RaceStage::kHandshake) {
         ++stats_.handshake_failures;
       }
       phase.last_error =
@@ -681,7 +681,7 @@ Task<Result<SignalingRaceClient::PhaseResult>> SignalingRaceClient::RunRacePhase
     if (!launched[i]) continue;
     auto& attempt = phase.attempts[i];
     if (!attempt.dial_ok && !attempt.handshake_ok && attempt.error == 0 &&
-        attempt.failure_stage == SignalingRaceStage::kNone) {
+        attempt.failure_stage == RaceStage::kNone) {
       attempt.cancelled = true;
       attempt.error = UV_ECANCELED;
     }
@@ -700,8 +700,8 @@ Task<Result<SignalingRaceClient::PhaseResult>> SignalingRaceClient::RunRacePhase
   co_return phase;
 }
 
-Task<Result<SignalingRaceResult>> SignalingRaceClient::Connect(
-    std::vector<SignalingRaceCandidate> candidates, wire::RegisterRequest register_request,
+Task<Result<RaceResult>> RaceClient::Connect(
+    std::vector<RaceCandidate> candidates, wire::RegisterRequest register_request,
     CancelToken token) {
   ++stats_.races;
   if (token.cancelled()) co_return Error(UV_ECANCELED);
@@ -741,7 +741,7 @@ Task<Result<SignalingRaceResult>> SignalingRaceClient::Connect(
       ++stats_.register_successes;
       breaker_.OnSuccess(key, NowMs());
 
-      SignalingRaceResult result;
+      RaceResult result;
       result.connection = MakeConnection(success.candidate, success.candidate.transport,
                                          success.stream, result_phase.attempts.size());
       result.candidate = success.candidate;
@@ -771,7 +771,7 @@ Task<Result<SignalingRaceResult>> SignalingRaceClient::Connect(
     }
 
     attempt.register_ok = false;
-    attempt.failure_stage = SignalingRaceStage::kRegister;
+    attempt.failure_stage = RaceStage::kRegister;
     last_error = register_deadline.expired()
                      ? UV_ETIMEDOUT
                      : (registered.error() != 0 ? registered.error() : UV_EPROTO);
@@ -791,25 +791,25 @@ Task<Result<SignalingRaceResult>> SignalingRaceClient::Connect(
   co_return Error(last_error != 0 ? last_error : UV_ECONNREFUSED);
 }
 
-Task<Result<SignalingRaceProbeResult>> SignalingRaceClient::ProbeGoodHorse(
-    std::vector<SignalingRaceCandidate> candidates, CancelToken token) {
+Task<Result<RaceProbeResult>> RaceClient::ProbeGoodHorse(
+    std::vector<RaceCandidate> candidates, CancelToken token) {
   ++stats_.good_horse_probes;
   if (token.cancelled()) co_return Error(UV_ECANCELED);
   auto prepared = PrepareCandidates(candidates, policy_.max_race_candidates);
   if (!prepared) co_return Error(prepared.error());
-  std::vector<SignalingRaceCandidate> selected = *prepared;
+  std::vector<RaceCandidate> selected = *prepared;
   auto phase = co_await RunRacePhase(selected, token);
   if (!phase) co_return Error(phase.error());
   auto& result_phase = *phase;
 
-  SignalingRaceProbeResult result;
+  RaceProbeResult result;
   result.champion_candidate_key = champion_key_;
   result.outcomes.reserve(result_phase.attempts.size());
   const std::uint64_t champion_p95 = champion_key_.empty() ? 0 : ComputeP95(champion_key_);
 
   for (std::size_t i = 0; i < result_phase.attempts.size(); ++i) {
     const auto& attempt = result_phase.attempts[i];
-    SignalingRaceProbeOutcome outcome;
+    RaceProbeOutcome outcome;
     outcome.candidate_id = attempt.candidate_id;
     outcome.transport = attempt.transport;
     outcome.t1_ms = attempt.t1_ms;

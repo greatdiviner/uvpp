@@ -124,7 +124,7 @@ UVPP_TEST(redis_subscriber, subscribe_writes_command_and_next_returns_confirmati
     }
     auto ok = co_await wire.sub->Subscribe("foo");
     if (ok) wire.subscribe = 0; else wire.subscribe = ok.error();
-    wire.subscribed_after = wire.sub->is_subscribed("foo");
+    wire.subscribed_after = wire.sub->IsSubscribed("foo");
     co_await wire.pair.server->Write(SubscribeFrame("foo", 1));
     auto next = co_await wire.sub->Next();
     if (!next) {
@@ -267,7 +267,7 @@ UVPP_TEST(redis_subscriber, reattach_resends_every_subscribed_channel_on_new_con
   const std::string written2 = second.client->written();
   CHECK_EQ(written2, std::string("*2\r\n$9\r\nSUBSCRIBE\r\n$3\r\nbar\r\n*2\r\n$9\r\nSUBSCRIBE\r\n$3\r\nfoo\r\n"));
   CHECK_EQ(wire.sub->channel_count(), std::size_t{2});
-  CHECK_TRUE(wire.sub->is_subscribed("foo"));
+  CHECK_TRUE(wire.sub->IsSubscribed("foo"));
   thread.Stop();
   thread.Join();
 }

@@ -150,15 +150,15 @@ UVPP_TEST(dtls, context_validation_and_bounds) {
 
   auto psk_ctx = MakePskContext(DtlsRole::kClient);
   CHECK_TRUE(psk_ctx != nullptr);
-  CHECK_TRUE(psk_ctx->has_psk());
-  CHECK_TRUE(!psk_ctx->has_certificate());
+  CHECK_TRUE(psk_ctx->HasPsk());
+  CHECK_TRUE(!psk_ctx->HasCertificate());
   CHECK_EQ(psk_ctx->SetCipherList("NOT-A-CIPHER"), UV_EPROTO);
   CHECK_EQ(psk_ctx->SetCipherList(""), 0);
 
   auto cert_ctx = MakeCertServerContext();
   CHECK_TRUE(cert_ctx != nullptr);
-  CHECK_TRUE(cert_ctx->has_certificate());
-  CHECK_TRUE(!cert_ctx->has_psk());
+  CHECK_TRUE(cert_ctx->HasCertificate());
+  CHECK_TRUE(!cert_ctx->HasPsk());
   CHECK_EQ(cert_ctx->UseCertificatePem("not a pem", kPrivateKeyPem), UV_EINVAL);
   CHECK_EQ(cert_ctx->AddTrustedCertificatePem(""), UV_EINVAL);
 

@@ -3341,7 +3341,7 @@ class FormatterSink final : public Sink {
 
 }  // namespace
 
-Result<void> Logger::Configure(const LoggerConfig& config) {
+Result<void> Logger::Configure(const LoggerOptions& config) {
   FormatterPtr formatter = config.formatter;
   if (formatter == nullptr) {
     TextFormatterOptions opts;
@@ -3359,7 +3359,7 @@ Result<void> Logger::Configure(const LoggerConfig& config) {
   if (destination == nullptr) destination = std::make_shared<StdioByteSink>(stdout);
   auto sink = std::make_shared<FormatterSink>(formatter, destination, config.min_level,
                                               config.tag_prefixes, config.max_record_bytes);
-  auto snapshot = std::make_shared<LoggerConfig>(config);
+  auto snapshot = std::make_shared<LoggerOptions>(config);
   snapshot->formatter = formatter;
   snapshot->destination = destination;
   {
@@ -3372,10 +3372,10 @@ Result<void> Logger::Configure(const LoggerConfig& config) {
   return {};
 }
 
-LoggerConfig Logger::config() const {
+LoggerOptions Logger::config() const {
   std::lock_guard<std::mutex> lock(config_mutex_);
   if (config_ != nullptr) return *config_;
-  return LoggerConfig{};
+  return LoggerOptions{};
 }
 
 // ---------------------------------------------------------------------------

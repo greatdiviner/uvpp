@@ -1,5 +1,7 @@
 // uvpp - config::PostgresConfigStore：配置中心的权威存储（PG）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 表（`docs/sql/0002_pcdn_services.sql` 的 S2 部分）：
 //
 //   config_release(ns, revision, note, updated_by, created_at)   -- revision 分配器 + 审计

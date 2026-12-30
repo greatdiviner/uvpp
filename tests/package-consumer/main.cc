@@ -12,6 +12,7 @@
 // headers.
 
 #include <uvpp/uvpp.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include <chrono>
 #include <cstdio>

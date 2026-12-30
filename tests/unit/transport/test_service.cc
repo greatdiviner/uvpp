@@ -9,6 +9,7 @@
 #include <utility>
 
 #include <uvpp/uvpp.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include "test_framework.h"
 #include "test_support.h"

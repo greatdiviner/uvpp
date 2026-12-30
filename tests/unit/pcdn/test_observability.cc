@@ -80,7 +80,7 @@ using uvpp::pcdn::resource::metric_names::kRedisMissTotal;
 using uvpp::pcdn::resource::metric_names::kResourceQueryTotal;
 using uvpp::pcdn::resource::metric_names::kTicketIssueTotal;
 using uvpp::pcdn::resource::metric_names::kTicketVerifyFailTotal;
-using uvpp::pcdn::resource::PcdnMetrics;
+using uvpp::pcdn::resource::Metrics;
 using uvpp::pcdn::resource::RedactSecret;
 using uvpp::pcdn::resource::RequestLogFields;
 using uvpp::pcdn::resource::Status;
@@ -128,8 +128,8 @@ class RecordingSink final : public MetricSink {
 
 UVPP_TEST(pcdn_observability, metrics_emit_all_section13_names_and_labels) {
   RecordingSink sink;
-  PcdnMetrics metrics(&sink);
-  PcdnMetrics off(nullptr);  // 空 sink 不得崩
+  Metrics metrics(&sink);
+  Metrics off(nullptr);  // 空 sink 不得崩
   off.BlockRequest();
   off.ResourceQuery(Status::kOk, "v1", "hit");
 

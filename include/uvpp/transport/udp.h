@@ -11,7 +11,7 @@
 #include <memory>
 #include <string_view>
 
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/handle.h>
 #include <uvpp/platform/socket_options.h>
 

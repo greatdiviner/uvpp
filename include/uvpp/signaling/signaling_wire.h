@@ -1,9 +1,11 @@
 // uvpp - 信令对外协议层（任务书 v1.1 §10；PLAN-SIGNALING §14 L1）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 两层消息：
-//   SignalingPacket { SignalingHeader header; bytes payload; }
+//   Packet { Header header; bytes payload; }
 //   TenantPacket    { TenantHeader header;    bytes payload; }
-// 当 `SignalingHeader.type == TENANT_MESSAGE` 时 `SignalingPacket.payload` 就是
+// 当 `Header.type == TENANT_MESSAGE` 时 `Packet.payload` 就是
 // 序列化后的 `TenantPacket`；其余类型的 payload 是对应外层消息体
 // （HandshakeRequest / RegisterResponse / ...）。
 //
@@ -21,11 +23,11 @@
 //   map ≤ 256 项、嵌套深度 ≤ 8。
 //
 // 分帧：
-//   * TLS/TCP：4 字节大端长度前缀 + 一个 SignalingPacket（`TcpFrameDecoder` 处理半包/粘包）；
-//   * WSS    ：一个二进制帧 = 一个 SignalingPacket（无前缀）；
-//   * QUIC   ：一条 stream = 一个 SignalingPacket（裸 QUIC 报文，不加自定义包头）。
+//   * TLS/TCP：4 字节大端长度前缀 + 一个 Packet（`TcpFrameDecoder` 处理半包/粘包）；
+//   * WSS    ：一个二进制帧 = 一个 Packet（无前缀）；
+//   * QUIC   ：一条 stream = 一个 Packet（裸 QUIC 报文，不加自定义包头）。
 //
-// `SignalingHeader.payload_encoding` v1 只接受 0（Protobuf）；其它值不接受，也不回退 JSON，
+// `Header.payload_encoding` v1 只接受 0（Protobuf）；其它值不接受，也不回退 JSON，
 // 由 `CheckPacketVersion()` 返回 `ErrorCode::kProtocolVersionUnsupported` 供调用方回 Error 包。
 //
 // SPDX-License-Identifier: MIT
@@ -52,7 +54,7 @@ namespace wire {
 // 常量与上限
 // ---------------------------------------------------------------------------
 
-/// 外层协议版本（SignalingHeader.version 当前值）。
+/// 外层协议版本（Header.version 当前值）。
 inline constexpr std::uint32_t kProtocolVersion = 1u;
 /// 单帧上限（含外层与租户 payload）：1 MiB。
 inline constexpr std::size_t kMaxFrameBytes = 1u << 20;
@@ -65,12 +67,12 @@ inline constexpr std::size_t kMaxMapEntries = 256;
 /// 嵌套消息深度上限。
 inline constexpr std::size_t kMaxNestingDepth = 8;
 
-/// SignalingHeader.flags 位定义。
+/// Header.flags 位定义。
 inline constexpr std::uint32_t kHeaderFlagAckRequired = 1u << 0;
 inline constexpr std::uint32_t kHeaderFlagCompressed = 1u << 1;
 inline constexpr std::uint32_t kHeaderFlagEncrypted = 1u << 2;
 
-/// SignalingHeader.payload_encoding 取值（v1 只接受 kPayloadProtobuf）。
+/// Header.payload_encoding 取值（v1 只接受 kPayloadProtobuf）。
 inline constexpr std::uint32_t kPayloadProtobuf = 0u;
 inline constexpr std::uint32_t kPayloadJson = 1u;       // 预留，未协商不得启用
 inline constexpr std::uint32_t kPayloadEncrypted = 2u;  // 预留
@@ -130,7 +132,7 @@ enum class ErrorCode : std::uint32_t {
 // 消息（字段号见 proto/signaling/v1/signaling.proto；`unknown_fields` 保留未识别字段原字节）
 // ---------------------------------------------------------------------------
 
-struct SignalingHeader {
+struct Header {
   std::uint64_t packet_id = 0;
   std::uint32_t version = 0;
   PacketType type = PacketType::kUnspecified;
@@ -144,12 +146,14 @@ struct SignalingHeader {
   std::string trace_id;
   std::string unknown_fields;
 };
+using SignalingHeader [[deprecated("use Header")]] = Header;
 
-struct SignalingPacket {
-  SignalingHeader header;
+struct Packet {
+  Header header;
   std::string payload;
   std::string unknown_fields;
 };
+using SignalingPacket [[deprecated("use Packet")]] = Packet;
 
 struct HandshakeRequest {
   std::uint32_t client_version = 0;
@@ -310,8 +314,8 @@ struct TenantPacket {
   UVPP_API Result<std::string> Encode##Message(const Message& message);       \
   UVPP_API Result<Message> Decode##Message(std::string_view bytes);
 
-UVPP_SIGNALING_WIRE_DECLARE(SignalingHeader)
-UVPP_SIGNALING_WIRE_DECLARE(SignalingPacket)
+UVPP_SIGNALING_WIRE_DECLARE(Header)
+UVPP_SIGNALING_WIRE_DECLARE(Packet)
 UVPP_SIGNALING_WIRE_DECLARE(HandshakeRequest)
 UVPP_SIGNALING_WIRE_DECLARE(HandshakeResponse)
 UVPP_SIGNALING_WIRE_DECLARE(RegisterRequest)
@@ -337,7 +341,7 @@ UVPP_SIGNALING_WIRE_DECLARE(TenantPacket)
 /// 0 = 可继续处理；非 0 = 应回 `Error{code=…}` 的 `ErrorCode`。
 /// v1 只接受 `version == 1` 且 `payload_encoding == 0`（Protobuf）；其它值（含 0 版本 /
 /// JSON / 加密信封）一律回 `kProtocolVersionUnsupported`（1001），不回退成 JSON。
-UVPP_API std::uint32_t CheckPacketVersion(const SignalingHeader& header) noexcept;
+UVPP_API std::uint32_t CheckPacketVersion(const Header& header) noexcept;
 
 /// 枚举名/值保号：把数值转回枚举（未知值原样保留在缺省分支返回 false）。
 UVPP_API bool ParsePacketType(std::uint32_t value, PacketType* out) noexcept;
@@ -348,26 +352,26 @@ UVPP_API bool ParseErrorCode(std::uint32_t value, ErrorCode* out) noexcept;
 // 传输分帧
 // ---------------------------------------------------------------------------
 //
-// TCP   ：[len_be32][SignalingPacket 字节]；len ∈ (0, max_frame_bytes]。
-// WSS   ：一帧 = 一个 SignalingPacket（无前缀；Encoded bytes 直接当二进制消息发）。
-// QUIC  ：一条 stream = 一个 SignalingPacket（裸 QUIC payload，不加自定义包头）。
+// TCP   ：[len_be32][Packet 字节]；len ∈ (0, max_frame_bytes]。
+// WSS   ：一帧 = 一个 Packet（无前缀；Encoded bytes 直接当二进制消息发）。
+// QUIC  ：一条 stream = 一个 Packet（裸 QUIC payload，不加自定义包头）。
 //
 // `EncodeFramedPacket()` 按 TransportType 选择是否加 4 字节长度前缀；
 // `FrameDecoder` 是流式解码器：TCP 支持任意切分（半包/粘包），WSS/QUIC 每次
 // `Append()` 必须是一整帧（超一帧或空帧即错）。任何尺寸超限都不截断，直接报错。
 
-/// 给一段已序列化的 SignalingPacket 字节加 TCP 4 字节大端长度前缀。
+/// 给一段已序列化的 Packet 字节加 TCP 4 字节大端长度前缀。
 /// 空帧或 > max_frame_bytes → `UV_EMSGSIZE` / `UV_EINVAL`。
 UVPP_API Result<std::string> EncodeTcpFrame(std::string_view packet_bytes,
                                             std::size_t max_frame_bytes = kMaxFrameBytes);
 
-/// 整包编码：SignalingPacket → 字节（≤ kMaxFrameBytes，超限 `UV_EMSGSIZE`）。
-UVPP_API Result<std::string> EncodeSignalingPacketFrame(const SignalingPacket& packet);
+/// 整包编码：Packet → 字节（≤ kMaxFrameBytes，超限 `UV_EMSGSIZE`）。
+UVPP_API Result<std::string> EncodeSignalingPacketFrame(const Packet& packet);
 
-/// 按传输类型编码：TCP 加 4 字节长度前缀；WSS / QUIC 原样返回（裸 SignalingPacket）。
+/// 按传输类型编码：TCP 加 4 字节长度前缀；WSS / QUIC 原样返回（裸 Packet）。
 /// TransportType::kUnspecified → `UV_EINVAL`。
 UVPP_API Result<std::string> EncodeFramedPacket(TransportType transport,
-                                                const SignalingPacket& packet,
+                                                const Packet& packet,
                                                 std::size_t max_frame_bytes = kMaxFrameBytes);
 
 /// 流式分帧解码器（TCP：半包/粘包；WSS/QUIC：一帧一包）。
@@ -409,10 +413,10 @@ class UVPP_API FrameDecoder {
   void Fail(int err);
 };
 
-/// 便捷函数：WSS 二进制帧 / QUIC stream 整包解码（校验尺寸后转 `DecodeSignalingPacket`）。
-UVPP_API Result<SignalingPacket> DecodeWssFrame(std::string_view frame_bytes,
+/// 便捷函数：WSS 二进制帧 / QUIC stream 整包解码（校验尺寸后转 `DecodePacket`）。
+UVPP_API Result<Packet> DecodeWssFrame(std::string_view frame_bytes,
                                                 std::size_t max_frame_bytes = kMaxFrameBytes);
-UVPP_API Result<SignalingPacket> DecodeQuicStreamFrame(std::string_view stream_bytes,
+UVPP_API Result<Packet> DecodeQuicStreamFrame(std::string_view stream_bytes,
                                                       std::size_t max_frame_bytes = kMaxFrameBytes);
 
 }  // namespace wire

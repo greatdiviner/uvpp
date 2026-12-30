@@ -246,6 +246,7 @@ struct UVPP_API PgResult {
   bool HasRows() const noexcept { return !rows.empty(); }
 };
 
+
 /// PG 执行口。参数是**文本格式**加显式类型转换（`$1::bytea`），
 /// 因为二进制参数格式在 libpq 里要走 `PQexecParams` 的 format 数组，
 /// 把它写进接口会让假实现（测试）必须懂二进制编码。

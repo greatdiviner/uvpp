@@ -1,5 +1,7 @@
 // uvpp - registry::RegistryStore：注册中心的存储端口（内存 / Redis 两种实现）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 为什么要一个端口，而不是"内存实现 + Redis 实现"两份逻辑：
 // 注册中心的语义（epoch 单调、读时过期、角色索引、事件顺序）与介质无关，
 // 只有**持久化形态**与**命令形状**与介质有关。把语义写在 `RegistryCore`，

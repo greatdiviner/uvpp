@@ -24,7 +24,10 @@
 #include <uvpp/core/mock_stream.h>
 #include <uvpp/core/stream.h>
 #include <uvpp/transport/stream_server.h>
-#include <uvpp/transport/transport.h>
+#include <uvpp/transport/address.h>
+#include <uvpp/transport/context.h>
+#include <uvpp/transport/kind.h>
+#include <uvpp/transport/manager.h>
 #include <uvpp/transport/metrics.h>
 
 namespace {
@@ -156,9 +159,9 @@ Task<int> RunScenarios(Loop* loop, const std::shared_ptr<ScenarioMetrics>& metri
   // v4.10: typed P2P hole-punch / negotiation / adaptive-switch path, folded
   // through the fixed-cardinality bridge (default tag p2p_peer).
   auto p2p_sink = uvpp::p2p::MakeP2pScenarioMetricsCallback(metrics);
-  auto emit = [&](uvpp::P2pObservedEventType type, bool ok, std::uint32_t value = 0,
+  auto emit = [&](uvpp::ObservedEventType type, bool ok, std::uint32_t value = 0,
                   std::uint32_t target = 0, std::uint64_t us = 0) {
-    uvpp::P2pObservedEvent ev;
+    uvpp::ObservedEvent ev;
     ev.type = type;
     ev.success = ok;
     ev.value = value;
@@ -166,20 +169,20 @@ Task<int> RunScenarios(Loop* loop, const std::shared_ptr<ScenarioMetrics>& metri
     ev.duration_us = us;
     if (p2p_sink) p2p_sink(ev);
   };
-  emit(uvpp::P2pObservedEventType::kStunResult, true, 0, 0, 4500);
-  emit(uvpp::P2pObservedEventType::kBinderTx, true);
-  emit(uvpp::P2pObservedEventType::kBinderRx, true);
-  emit(uvpp::P2pObservedEventType::kPunchResult, true, 0, 0, 12500);
-  emit(uvpp::P2pObservedEventType::kPathProbeSent, true);
-  emit(uvpp::P2pObservedEventType::kPathProbeReceived, true, 0, 0, 15000);
-  emit(uvpp::P2pObservedEventType::kNegotiationPhase, true, 5);
-  emit(uvpp::P2pObservedEventType::kNegotiationSelectedMode, true, 2, 1);
-  emit(uvpp::P2pObservedEventType::kModeSwitchRequest, true);
-  emit(uvpp::P2pObservedEventType::kModeSwitch, true);
-  emit(uvpp::P2pObservedEventType::kMigrateResult, true);
-  emit(uvpp::P2pObservedEventType::kSocketPortRotated, true, 40123);
-  emit(uvpp::P2pObservedEventType::kUdpDrop, false,
-       static_cast<std::uint32_t>(uvpp::P2pUdpDropReason::kRateLimited));
+  emit(uvpp::ObservedEventType::kStunResult, true, 0, 0, 4500);
+  emit(uvpp::ObservedEventType::kBinderTx, true);
+  emit(uvpp::ObservedEventType::kBinderRx, true);
+  emit(uvpp::ObservedEventType::kPunchResult, true, 0, 0, 12500);
+  emit(uvpp::ObservedEventType::kPathProbeSent, true);
+  emit(uvpp::ObservedEventType::kPathProbeReceived, true, 0, 0, 15000);
+  emit(uvpp::ObservedEventType::kNegotiationPhase, true, 5);
+  emit(uvpp::ObservedEventType::kNegotiationSelectedMode, true, 2, 1);
+  emit(uvpp::ObservedEventType::kModeSwitchRequest, true);
+  emit(uvpp::ObservedEventType::kModeSwitch, true);
+  emit(uvpp::ObservedEventType::kMigrateResult, true);
+  emit(uvpp::ObservedEventType::kSocketPortRotated, true, 40123);
+  emit(uvpp::ObservedEventType::kUdpDrop, false,
+       static_cast<std::uint32_t>(uvpp::UdpDropReason::kRateLimited));
 #endif
 
   listener->Close();
@@ -217,7 +220,7 @@ void PrintTag(const uvpp::transport::ScenarioTagSnapshot& s) {
       static_cast<unsigned long long>(s.migrate_success),
       static_cast<unsigned long long>(s.socket_port_rotated),
       static_cast<unsigned long long>(
-          s.udp_drops[static_cast<std::size_t>(uvpp::P2pUdpDropReason::kRateLimited)]));
+          s.udp_drops[static_cast<std::size_t>(uvpp::UdpDropReason::kRateLimited)]));
 }
 
 }  // namespace

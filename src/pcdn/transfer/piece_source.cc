@@ -63,10 +63,10 @@ Result<std::shared_ptr<PieceSource>> PieceSource::Create(
 }
 
 const PieceSourceInfo& PieceSource::info() const noexcept { return impl_->info; }
-bool PieceSource::supports_pieces() const noexcept {
+bool PieceSource::SupportsPieces() const noexcept {
   return static_cast<bool>(impl_->fetch_piece);
 }
-bool PieceSource::supports_ranges() const noexcept {
+bool PieceSource::SupportsRanges() const noexcept {
   return static_cast<bool>(impl_->fetch_range);
 }
 const PieceSourceStats& PieceSource::stats() const noexcept { return impl_->stats; }
@@ -175,7 +175,7 @@ struct PieceFetcher::Impl : public std::enable_shared_from_this<PieceFetcher::Im
   std::size_t SupportingCount(bool want_range) const {
     std::size_t count = 0;
     for (const auto& slot : slots) {
-      if (want_range ? slot.source->supports_ranges() : slot.source->supports_pieces()) {
+      if (want_range ? slot.source->SupportsRanges() : slot.source->SupportsPieces()) {
         ++count;
       }
     }
@@ -192,8 +192,8 @@ struct PieceFetcher::Impl : public std::enable_shared_from_this<PieceFetcher::Im
       const std::size_t index = (cursor + step) % n;
       const auto& slot = slots[index];
       if (slot.isolated) continue;
-      if (want_range ? !slot.source->supports_ranges()
-                     : !slot.source->supports_pieces()) {
+      if (want_range ? !slot.source->SupportsRanges()
+                     : !slot.source->SupportsPieces()) {
         continue;
       }
       if (std::find(excluded.begin(), excluded.end(), slot.source->info().id) !=

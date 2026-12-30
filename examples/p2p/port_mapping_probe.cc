@@ -65,7 +65,7 @@ bool ParseTransport(const std::string& text, Protocol* out) {
   return false;
 }
 
-void PrintEvent(const mapping_event& event) {
+void PrintEvent(const MappingEvent& event) {
   std::printf("event %-26s mapper=%-8s transport=%s internal=%u external=%u lifetime=%u "
               "error=%d uptime_ms=%llu duration_ms=%llu network_gen=%llu\n",
               MappingEventName(event.kind), MappingProtocolName(event.mapper),
@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
     do_discover = true;
   }
 
-  gateway_discovery_options discovery;
+  GatewayDiscoveryOptions discovery;
   discovery.timeout_ms = timeout_ms;
   if (!gateway_text.empty()) {
     discovery.gateway_override = Endpoint::FromString(gateway_text.c_str(), 5351);
@@ -152,15 +152,15 @@ int main(int argc, char** argv) {
   }
 
   Loop* loop = thread.loop();
-  std::vector<gateway_device> devices;
+  std::vector<GatewayDevice> devices;
   GatewayDiscoveryCache cache;
   {
     std::atomic<int> status{-1};
     std::mutex guard;
     thread.RunInLoopSync([&]() {
-      UVPP_GO(thread.loop(), [](Loop* loop, gateway_discovery_options opts,
+      UVPP_GO(thread.loop(), [](Loop* loop, GatewayDiscoveryOptions opts,
                                 GatewayDiscoveryCache* cache_ptr, std::atomic<int>* done,
-                                std::mutex* lock, std::vector<gateway_device>* out) -> Task<void> {
+                                std::mutex* lock, std::vector<GatewayDevice>* out) -> Task<void> {
         auto found = co_await DiscoverGatewaysCached(loop, opts, *cache_ptr);
         if (!found) {
           done->store(found.error());
@@ -184,9 +184,9 @@ int main(int argc, char** argv) {
     }
   }
 
-  std::map<mapping_protocol, Endpoint> gateways;
+  std::map<MappingProtocol, Endpoint> gateways;
   for (const auto& device : devices) {
-    if (device.protocol != mapping_protocol::kUnknown) {
+    if (device.protocol != MappingProtocol::kUnknown) {
       gateways[device.protocol] = device.gateway.valid() ? device.gateway : Endpoint{};
     }
     std::printf("gateway protocol=%-8s usable=%s address=%s service=%s model=%s "
@@ -200,20 +200,20 @@ int main(int argc, char** argv) {
   std::printf("discover: %zu device(s)\n", devices.size());
 
   if (do_map) {
-    port_mapper_options options;
+    PortMapperOptions options;
     options.discovery = discovery;
     options.auto_renew = false;  // probe renews explicitly below
     options.upnp_internal_client = upnp_client;
-    options.on_mapping_event = [](const mapping_event& event) { PrintEvent(event); };
-    options.on_mapping_lost = [](const mapping_lost_event& event) {
+    options.on_mapping_event = [](const MappingEvent& event) { PrintEvent(event); };
+    options.on_mapping_lost = [](const MappingLostEvent& event) {
       std::printf("lost protocol=%s reason=%d expired=%s\n",
                   MappingProtocolName(event.protocol), event.reason,
                   event.expired ? "yes" : "no");
     };
 
     const int probe_timeout = timeout_ms;
-    port_mapper_backend backend;
-    backend.map = [gateways, probe_timeout, loop](mapping_protocol protocol,
+    PortMapperBackend backend;
+    backend.map = [gateways, probe_timeout, loop](MappingProtocol protocol,
                                                   const MappingRequest& request,
                                                   CancelToken token) -> Task<Result<Mapping>> {
       Endpoint gateway;
@@ -222,7 +222,7 @@ int main(int argc, char** argv) {
         gateway = it->second;
       }
       const auto wait = ProbeTimeout(probe_timeout);
-      if (protocol == mapping_protocol::kNatPmp) {
+      if (protocol == MappingProtocol::kNatPmp) {
         PmpOptions pmp_options;
         pmp_options.gateway = gateway;
         pmp_options.initial_timeout = wait;
@@ -233,7 +233,7 @@ int main(int argc, char** argv) {
         }
         co_return co_await (*pmp)->Map(request, token);
       }
-      if (protocol == mapping_protocol::kPcp) {
+      if (protocol == MappingProtocol::kPcp) {
         PcpOptions pcp_options;
         pcp_options.gateway = gateway;
         pcp_options.initial_timeout = wait;
@@ -247,13 +247,13 @@ int main(int argc, char** argv) {
       co_return Error(UV_ENOTSUP);
     };
     backend.external_address = [gateways, probe_timeout, loop](
-                                   mapping_protocol protocol,
+                                   MappingProtocol protocol,
                                    CancelToken token) -> Task<Result<Endpoint>> {
-      if (protocol != mapping_protocol::kNatPmp) {
+      if (protocol != MappingProtocol::kNatPmp) {
         co_return Error(UV_ENOTSUP);
       }
       Endpoint gateway;
-      const auto it = gateways.find(mapping_protocol::kNatPmp);
+      const auto it = gateways.find(MappingProtocol::kNatPmp);
       if (it != gateways.end()) {
         gateway = it->second;
       }
@@ -282,13 +282,13 @@ int main(int argc, char** argv) {
     } else {
       std::atomic<int> map_status{-1};
       std::mutex guard;
-      mapping_lease lease;
+      MappingLease lease;
       thread.RunInLoopSync([&]() {
         UVPP_GO(thread.loop(), [](std::shared_ptr<PortMapper> m, Protocol proto,
                                   std::uint16_t port, std::uint32_t lifetime,
                                   std::atomic<int>* done, std::mutex* lock,
-                                  mapping_lease* out) -> Task<void> {
-          port_mapping_request request;
+                                  MappingLease* out) -> Task<void> {
+          PortMappingRequest request;
           request.protocol = proto;
           request.internal_port = port;
           request.lifetime_seconds = lifetime;

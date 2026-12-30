@@ -171,8 +171,8 @@ UVPP_TEST(node_cache_source, piece_fetch_returns_store_bytes) {
     CHECK_TRUE(false);
     return;
   }
-  CHECK_TRUE((*source)->supports_pieces());
-  CHECK_TRUE((*source)->supports_ranges());
+  CHECK_TRUE((*source)->SupportsPieces());
+  CHECK_TRUE((*source)->SupportsRanges());
   CHECK_TRUE((*source)->info().kind == transfer::SourceKind::kLocal);
   CHECK_EQ((*source)->info().name, std::string("cache:" + fixture.bid));
 

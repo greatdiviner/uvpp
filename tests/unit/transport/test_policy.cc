@@ -14,6 +14,7 @@
 #include <uvpp/core/mock_stream.h>
 #include <uvpp/core/task.h>
 #include <uvpp/uvpp.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include "test_framework.h"
 #include "test_support.h"
@@ -499,7 +500,7 @@ UVPP_TEST(transport_policy, security_profile_tls_client_server_rotation_and_expi
       SecurityProfileOptions::TlsServer(kTestCertificatePem, kTestPrivateKeyPem));
   CHECK_TRUE(server_profile.has_value());
   if (!server_profile) return;
-  CHECK_TRUE((*server_profile)->has_context());
+  CHECK_TRUE((*server_profile)->HasContext());
   CHECK_TRUE(!(*server_profile)->requires_client_certificate());
   CHECK_TRUE(!(*server_profile)->verifies_peer());
 
@@ -507,7 +508,7 @@ UVPP_TEST(transport_policy, security_profile_tls_client_server_rotation_and_expi
       SecurityProfileOptions::TlsClient("localhost", kTestCertificatePem));
   CHECK_TRUE(client_profile.has_value());
   if (!client_profile) return;
-  CHECK_TRUE((*client_profile)->has_context());
+  CHECK_TRUE((*client_profile)->HasContext());
   CHECK_TRUE((*client_profile)->verifies_peer());
   CHECK_TRUE(!(*client_profile)->requires_client_certificate());
 

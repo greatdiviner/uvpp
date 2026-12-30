@@ -10,6 +10,7 @@
 #include <uvpp/transport/stream_client.h>
 #include <uvpp/transport/tcp.h>
 #include <uvpp/uvpp.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include <algorithm>
 #include <memory>

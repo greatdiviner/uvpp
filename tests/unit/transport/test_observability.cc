@@ -12,7 +12,8 @@
 #include <uvpp/core/loop_thread.h>
 #include <uvpp/observability/metrics.h>
 #include <uvpp/core/mock_stream.h>
-#include <uvpp/transport/transport.h>
+#include <uvpp/transport/address.h>
+#include <uvpp/transport/context.h>
 #include <uvpp/transport/manager.h>
 #include <uvpp/transport/metrics.h>
 #if defined(UVPP_HAS_RPC) && UVPP_HAS_RPC

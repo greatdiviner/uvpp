@@ -18,10 +18,11 @@
 #include <string_view>
 
 #include <uvpp/transport/dialer.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/transport/kcp_stream.h>
 #include <uvpp/transport/pipe.h>
 #include <uvpp/core/task.h>
+#include <uvpp/transport/pipe_stream.h>
 
 namespace uvpp {
 
@@ -43,7 +44,7 @@ struct StreamClientOptions {
   std::chrono::milliseconds backoff{200};
 };
 
-using StreamClientPolicy = StreamClientOptions;
+using StreamClientPolicy [[deprecated("use StreamClientOptions")]] = StreamClientOptions;
 
 /// What `DialPipe()` hands back. A pipe has a name instead of an address, so it
 /// gets its own small result rather than an `Endpoint` that would always be empty.

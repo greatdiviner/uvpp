@@ -1,5 +1,7 @@
 // uvpp - config 伞头：配置中心（`config::`）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 用法（单进程/测试）：
 //
 //     auto cfg = uvpp::config::CreateInMemoryConfig().value();

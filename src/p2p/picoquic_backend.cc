@@ -35,11 +35,11 @@ constexpr std::size_t kMinQuicDatagramBytes = 1200;
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// P2pPicoquicStream
+// PicoquicStream
 // ---------------------------------------------------------------------------
 
-struct P2pPicoquicStream::Impl {
-  P2pPicoquicBackend* owner = nullptr;
+struct PicoquicStream::Impl {
+  PicoquicBackend* owner = nullptr;
   Loop* loop = nullptr;
   std::uint64_t stream_id = 0;
 
@@ -59,12 +59,12 @@ struct P2pPicoquicStream::Impl {
 
 namespace {
 
-/// One parked `P2pPicoquicStream::Read()`.  Same shape as MockStream's reader:
+/// One parked `PicoquicStream::Read()`.  Same shape as MockStream's reader:
 /// a heap node plus a cancellation hook, so a cancelled frame cannot be resumed
 /// later with stale bytes.
 class ReadAwaiter {
  public:
-  ReadAwaiter(P2pPicoquicStream::Impl* impl, CancelToken token) noexcept
+  ReadAwaiter(PicoquicStream::Impl* impl, CancelToken token) noexcept
       : impl_(impl), loop_(impl->loop), token_(std::move(token)) {}
 
   ReadAwaiter(ReadAwaiter&& other) noexcept
@@ -115,7 +115,7 @@ class ReadAwaiter {
   }
 
  private:
-  P2pPicoquicStream::Impl* impl_ = nullptr;
+  PicoquicStream::Impl* impl_ = nullptr;
   Loop* loop_ = nullptr;
   CancelToken token_;
   std::shared_ptr<detail::ParkNode> node_;
@@ -125,7 +125,7 @@ class ReadAwaiter {
 
 /// Wakes every parked reader.  Callers must have data to hand over, or have
 /// decided the reader should see EOF/error.
-void WakeReaders(P2pPicoquicStream::Impl* impl, int code) {
+void WakeReaders(PicoquicStream::Impl* impl, int code) {
   auto waiters = std::move(impl->readers);
   impl->readers.clear();
   for (auto& node : waiters) {
@@ -135,7 +135,7 @@ void WakeReaders(P2pPicoquicStream::Impl* impl, int code) {
   }
 }
 
-void WakeCloseWaiters(P2pPicoquicStream::Impl* impl) {
+void WakeCloseWaiters(PicoquicStream::Impl* impl) {
   auto waiters = std::move(impl->close_waiters);
   impl->close_waiters.clear();
   for (auto& node : waiters) {
@@ -147,7 +147,7 @@ void WakeCloseWaiters(P2pPicoquicStream::Impl* impl) {
 
 }  // namespace
 
-P2pPicoquicStream::P2pPicoquicStream(P2pPicoquicBackend* owner, Loop* loop,
+PicoquicStream::PicoquicStream(PicoquicBackend* owner, Loop* loop,
                                      std::uint64_t stream_id) noexcept
     : owner_(owner), impl_(std::make_unique<Impl>()) {
   impl_->owner = owner;
@@ -155,34 +155,34 @@ P2pPicoquicStream::P2pPicoquicStream(P2pPicoquicBackend* owner, Loop* loop,
   impl_->stream_id = stream_id;
 }
 
-P2pPicoquicStream::~P2pPicoquicStream() {
+PicoquicStream::~PicoquicStream() {
   // Parked frames hold a pointer into |impl_|; the destructor cannot run while
   // one is parked (the frame owns a reference to this object), but be explicit.
   WakeReaders(impl_.get(), UV_EOF);
   WakeCloseWaiters(impl_.get());
 }
 
-Loop* P2pPicoquicStream::loop() const noexcept { return impl_ ? impl_->loop : nullptr; }
+Loop* PicoquicStream::loop() const noexcept { return impl_ ? impl_->loop : nullptr; }
 
-bool P2pPicoquicStream::IsOpen() const noexcept {
+bool PicoquicStream::IsOpen() const noexcept {
   return impl_ && !impl_->closed && owner_ != nullptr;
 }
 
-std::string P2pPicoquicStream::LocalName() const {
+std::string PicoquicStream::LocalName() const {
   return impl_ ? "quic:stream/" + std::to_string(impl_->stream_id) : std::string("quic:?");
 }
 
-std::string P2pPicoquicStream::PeerName() const {
+std::string PicoquicStream::PeerName() const {
   if (owner_ == nullptr) return "quic:?";
-  const Endpoint peer = const_cast<P2pPicoquicBackend*>(owner_)->peer_endpoint();
+  const Endpoint peer = const_cast<PicoquicBackend*>(owner_)->peer_endpoint();
   return peer.valid() ? peer.ToString() : std::string("quic:?");
 }
 
-std::size_t P2pPicoquicStream::ReadableSize() const noexcept {
+std::size_t PicoquicStream::ReadableSize() const noexcept {
   return impl_ ? impl_->ReadableSize() : 0;
 }
 
-Task<Result<std::string>> P2pPicoquicStream::ReadChunk(CancelToken token) {
+Task<Result<std::string>> PicoquicStream::ReadChunk(CancelToken token) {
   Impl* d = impl_.get();
   if (d == nullptr) co_return Error(UV_EINVAL);
   for (;;) {
@@ -200,7 +200,7 @@ Task<Result<std::string>> P2pPicoquicStream::ReadChunk(CancelToken token) {
   }
 }
 
-Task<Result<std::size_t>> P2pPicoquicStream::WriteV(std::span<const std::string_view> parts,
+Task<Result<std::size_t>> PicoquicStream::WriteV(std::span<const std::string_view> parts,
                                                     CancelToken token) {
   (void)token;
   if (owner_ == nullptr || impl_ == nullptr) co_return Error(UV_EBADF);
@@ -215,7 +215,7 @@ Task<Result<std::size_t>> P2pPicoquicStream::WriteV(std::span<const std::string_
   co_return total;
 }
 
-Task<Result<std::size_t>> P2pPicoquicStream::WriteShared(std::shared_ptr<const ByteBuffer> owner,
+Task<Result<std::size_t>> PicoquicStream::WriteShared(std::shared_ptr<const ByteBuffer> owner,
                                                          std::string_view slice,
                                                          CancelToken token) {
   if (!owner) co_return Error(UV_EINVAL);
@@ -223,7 +223,7 @@ Task<Result<std::size_t>> P2pPicoquicStream::WriteShared(std::shared_ptr<const B
   co_return co_await WriteV(std::span<const std::string_view>(&view, 1), std::move(token));
 }
 
-Task<Result<void>> P2pPicoquicStream::Shutdown(CancelToken token) {
+Task<Result<void>> PicoquicStream::Shutdown(CancelToken token) {
   (void)token;
   if (owner_ != nullptr && impl_ != nullptr && !impl_->closed) {
     owner_->QueueStreamData(impl_->stream_id, {}, true);
@@ -231,7 +231,7 @@ Task<Result<void>> P2pPicoquicStream::Shutdown(CancelToken token) {
   co_return Result<void>{};
 }
 
-Task<Result<void>> P2pPicoquicStream::WaitClosed(CancelToken token) {
+Task<Result<void>> PicoquicStream::WaitClosed(CancelToken token) {
   Impl* d = impl_.get();
   if (d == nullptr) co_return Error(UV_EINVAL);
   if (d->closed) co_return Result<void>{};
@@ -240,7 +240,7 @@ Task<Result<void>> P2pPicoquicStream::WaitClosed(CancelToken token) {
   co_return Result<void>{};
 }
 
-void P2pPicoquicStream::Close() noexcept {
+void PicoquicStream::Close() noexcept {
   if (impl_ == nullptr || impl_->closed) return;
   impl_->closed = true;
   impl_->error = UV_EOF;
@@ -249,14 +249,14 @@ void P2pPicoquicStream::Close() noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// P2pPicoquicBackend::Impl
+// PicoquicBackend::Impl
 // ---------------------------------------------------------------------------
 
-struct P2pPicoquicBackend::Impl {
-  P2pPicoquicBackend* owner = nullptr;
+struct PicoquicBackend::Impl {
+  PicoquicBackend* owner = nullptr;
   Loop* loop = nullptr;
-  P2pPicoquicOptions options{};
-  P2pQuicBackendContext ctx{};
+  PicoquicOptions options{};
+  QuicBackendContext ctx{};
   bool attached = false;
 
   picoquic_quic_t* quic = nullptr;
@@ -266,7 +266,7 @@ struct P2pPicoquicBackend::Impl {
   bool closed = false;
 
   std::shared_ptr<Timer> timer;
-  std::shared_ptr<P2pPicoquicStream> stream;
+  std::shared_ptr<PicoquicStream> stream;
   std::uint64_t stream_id = 0;
   bool stream_bound = false;
 
@@ -335,15 +335,15 @@ void MakeWildcardLike(const sockaddr* like, sockaddr_storage* out) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// P2pPicoquicBackend
+// PicoquicBackend
 // ---------------------------------------------------------------------------
 
-P2pPicoquicBackend::P2pPicoquicBackend(std::unique_ptr<Impl> impl) noexcept
+PicoquicBackend::PicoquicBackend(std::unique_ptr<Impl> impl) noexcept
     : impl_(std::move(impl)) {
   impl_->owner = this;
 }
 
-P2pPicoquicBackend::~P2pPicoquicBackend() {
+PicoquicBackend::~PicoquicBackend() {
   if (impl_ == nullptr) return;
   if (impl_->timer) {
     impl_->timer->Stop();
@@ -361,8 +361,8 @@ P2pPicoquicBackend::~P2pPicoquicBackend() {
   }
 }
 
-Result<std::shared_ptr<P2pPicoquicBackend>> P2pPicoquicBackend::Create(
-    Loop* loop, P2pPicoquicOptions options) {
+Result<std::shared_ptr<PicoquicBackend>> PicoquicBackend::Create(
+    Loop* loop, PicoquicOptions options) {
   if (!options.cert_file.empty() && options.key_file.empty()) {
     return Error(UV_EINVAL);
   }
@@ -412,12 +412,12 @@ Result<std::shared_ptr<P2pPicoquicBackend>> P2pPicoquicBackend::Create(
     if (!impl->timer) return Error(err != 0 ? err : UV_ENOMEM);
   }
 
-  return std::shared_ptr<P2pPicoquicBackend>(new P2pPicoquicBackend(std::move(impl)));
+  return std::shared_ptr<PicoquicBackend>(new PicoquicBackend(std::move(impl)));
 }
 
-P2pPicoquicOptions& P2pPicoquicBackend::options() noexcept { return impl_->options; }
+PicoquicOptions& PicoquicBackend::options() noexcept { return impl_->options; }
 
-Result<void> P2pPicoquicBackend::Attach(P2pQuicBackendContext context) {
+Result<void> PicoquicBackend::Attach(QuicBackendContext context) {
   Impl& d = *impl_;
   if (!context.send) return Error(UV_EINVAL);
   if (context.max_datagram_bytes < kMinQuicDatagramBytes) {
@@ -433,7 +433,7 @@ Result<void> P2pPicoquicBackend::Attach(P2pQuicBackendContext context) {
   return Result<void>{};
 }
 
-Task<Result<void>> P2pPicoquicBackend::Connect(const Endpoint& peer, CancelToken token) {
+Task<Result<void>> PicoquicBackend::Connect(const Endpoint& peer, CancelToken token) {
   // Not a coroutine itself on purpose: a coroutine stores its parameters in the
   // frame, and a `const Endpoint&` parameter would then be a reference the
   // caller's temporary no longer backs once this returns.  Copying to a value
@@ -442,7 +442,7 @@ Task<Result<void>> P2pPicoquicBackend::Connect(const Endpoint& peer, CancelToken
   return DoConnect(Endpoint(peer), token);
 }
 
-Task<Result<void>> P2pPicoquicBackend::DoConnect(Endpoint peer, CancelToken token) {
+Task<Result<void>> PicoquicBackend::DoConnect(Endpoint peer, CancelToken token) {
   (void)token;
   Impl& d = *impl_;
   if (!d.attached || !d.ctx.send) co_return Error(UV_EINVAL);
@@ -474,7 +474,7 @@ Task<Result<void>> P2pPicoquicBackend::DoConnect(Endpoint peer, CancelToken toke
   co_return Result<void>{};
 }
 
-int P2pPicoquicBackend::FeedDatagram(const Endpoint& from, std::span<const std::uint8_t> datagram) {
+int PicoquicBackend::FeedDatagram(const Endpoint& from, std::span<const std::uint8_t> datagram) {
   Impl& d = *impl_;
   if (d.quic == nullptr) return UV_EINVAL;
   if (datagram.empty()) return 0;
@@ -504,7 +504,7 @@ int P2pPicoquicBackend::FeedDatagram(const Endpoint& from, std::span<const std::
 
 /// One datagram, processed on the spot, then one pump.  Split out so the queue
 /// path and the direct path share the same decoding code.
-int P2pPicoquicBackend::ProcessInbound(const Endpoint& from, const std::uint8_t* bytes,
+int PicoquicBackend::ProcessInbound(const Endpoint& from, const std::uint8_t* bytes,
                                        std::size_t length) {
   Impl& d = *impl_;
 
@@ -543,7 +543,7 @@ int P2pPicoquicBackend::ProcessInbound(const Endpoint& from, const std::uint8_t*
   return 0;
 }
 
-int P2pPicoquicBackend::PumpAndFeed(const Endpoint& from, std::span<const std::uint8_t> datagram) {
+int PicoquicBackend::PumpAndFeed(const Endpoint& from, std::span<const std::uint8_t> datagram) {
   Impl& d = *impl_;
   // Not busy: pump first (it drains nothing yet), then digest the datagram and
   // pump again for the response.  Both go through Pump() so the drain and the
@@ -558,7 +558,7 @@ int P2pPicoquicBackend::PumpAndFeed(const Endpoint& from, std::span<const std::u
 /// Digests everything parked in `inbound` without sending.  Sending happens in
 /// Pump's prepare burst, so a burst of N received datagrams becomes one write
 /// burst instead of N - which is exactly what the shared socket wants.
-void P2pPicoquicBackend::DrainInbound() {
+void PicoquicBackend::DrainInbound() {
   Impl& d = *impl_;
   d.draining = true;
   // Bounded so a peer that keeps feeding us cannot livelock this call.
@@ -574,7 +574,7 @@ void P2pPicoquicBackend::DrainInbound() {
   if (!d.inbound.empty()) d.pump_again = true;
 }
 
-int P2pPicoquicBackend::Pump() {
+int PicoquicBackend::Pump() {
   Impl& d = *impl_;
   if (d.quic == nullptr) return UV_EINVAL;
   if (d.pumping) {
@@ -632,7 +632,7 @@ int P2pPicoquicBackend::Pump() {
   return result;
 }
 
-void P2pPicoquicBackend::ArmTimer() {
+void PicoquicBackend::ArmTimer() {
   Impl& d = *impl_;
   if (!d.timer) return;
   const std::uint64_t now = d.Now();
@@ -646,40 +646,40 @@ void P2pPicoquicBackend::ArmTimer() {
   d.timer->Start(delay_ms, [this]() { OnTimer(); });
 }
 
-void P2pPicoquicBackend::OnTimer() {
+void PicoquicBackend::OnTimer() {
   if (impl_ == nullptr) return;
   const int rc = Pump();
   if (rc < 0) impl_->last_error = rc;
 }
 
-std::uint64_t P2pPicoquicBackend::NextWakeTimeUs() const {
+std::uint64_t PicoquicBackend::NextWakeTimeUs() const {
   if (impl_->quic == nullptr) return 0;
   return picoquic_get_next_wake_time(impl_->quic, impl_->Now());
 }
 
-bool P2pPicoquicBackend::ready() const noexcept { return impl_->ready; }
+bool PicoquicBackend::ready() const noexcept { return impl_->ready; }
 
-std::string P2pPicoquicBackend::negotiated_alpn() const {
+std::string PicoquicBackend::negotiated_alpn() const {
   if (impl_->cnx == nullptr) return {};
   const char* alpn = picoquic_tls_get_negotiated_alpn(impl_->cnx);
   return alpn != nullptr ? std::string(alpn) : std::string();
 }
 
-void P2pPicoquicBackend::BindStream(std::uint64_t stream_id) {
+void PicoquicBackend::BindStream(std::uint64_t stream_id) {
   Impl& d = *impl_;
   d.stream_id = stream_id;
   d.stream_bound = true;
   if (!d.stream) {
-    d.stream = std::shared_ptr<P2pPicoquicStream>(
-        new P2pPicoquicStream(this, d.loop, stream_id));
+    d.stream = std::shared_ptr<PicoquicStream>(
+        new PicoquicStream(this, d.loop, stream_id));
   }
 }
 
-void P2pPicoquicBackend::DeliverStreamData(std::uint64_t stream_id, const std::uint8_t* bytes,
+void PicoquicBackend::DeliverStreamData(std::uint64_t stream_id, const std::uint8_t* bytes,
                                            std::size_t length, bool fin) {
   Impl& d = *impl_;
   if (!d.stream_bound || d.stream_id != stream_id) BindStream(stream_id);
-  P2pPicoquicStream::Impl* s = d.stream->impl_.get();
+  PicoquicStream::Impl* s = d.stream->impl_.get();
   if (bytes != nullptr && length != 0) {
     if (s->offset != 0 && s->offset == s->inbound.size()) {
       s->inbound.clear();
@@ -691,12 +691,12 @@ void P2pPicoquicBackend::DeliverStreamData(std::uint64_t stream_id, const std::u
   WakeReaders(s, 0);
 }
 
-void P2pPicoquicBackend::MarkClosed(int code) noexcept {
+void PicoquicBackend::MarkClosed(int code) noexcept {
   Impl& d = *impl_;
   d.closed = true;
   d.ready = false;
   if (d.stream) {
-    P2pPicoquicStream::Impl* s = d.stream->impl_.get();
+    PicoquicStream::Impl* s = d.stream->impl_.get();
     s->closed = true;
     s->error = code < 0 ? code : UV_EOF;
     WakeReaders(s, s->error);
@@ -704,7 +704,7 @@ void P2pPicoquicBackend::MarkClosed(int code) noexcept {
   }
 }
 
-int P2pPicoquicBackend::QueueStreamData(std::uint64_t stream_id, std::string_view data, bool fin) {
+int PicoquicBackend::QueueStreamData(std::uint64_t stream_id, std::string_view data, bool fin) {
   Impl& d = *impl_;
   if (d.cnx == nullptr) return UV_ENOTCONN;
   if (d.closed) return UV_EPIPE;
@@ -716,22 +716,22 @@ int P2pPicoquicBackend::QueueStreamData(std::uint64_t stream_id, std::string_vie
   return pumped < 0 ? pumped : 0;
 }
 
-std::uint64_t P2pPicoquicBackend::bound_stream_id() const noexcept {
+std::uint64_t PicoquicBackend::bound_stream_id() const noexcept {
   return impl_->stream_bound ? impl_->stream_id : 0;
 }
 
-std::uint64_t P2pPicoquicBackend::datagrams_out() const noexcept { return impl_->datagrams_out; }
+std::uint64_t PicoquicBackend::datagrams_out() const noexcept { return impl_->datagrams_out; }
 
-std::size_t P2pPicoquicBackend::largest_datagram_out() const noexcept {
+std::size_t PicoquicBackend::largest_datagram_out() const noexcept {
   return impl_->largest_out;
 }
 
-Task<Result<void>> P2pPicoquicBackend::Migrate(const Endpoint& new_peer, CancelToken token) {
+Task<Result<void>> PicoquicBackend::Migrate(const Endpoint& new_peer, CancelToken token) {
   // Same reasoning as Connect(): hand the frame a value, not a reference.
   return DoMigrate(Endpoint(new_peer), token);
 }
 
-Task<Result<void>> P2pPicoquicBackend::DoMigrate(Endpoint new_peer, CancelToken token) {
+Task<Result<void>> PicoquicBackend::DoMigrate(Endpoint new_peer, CancelToken token) {
   (void)token;
   Impl& d = *impl_;
   if (d.cnx == nullptr) co_return Error(UV_ENOTCONN);
@@ -756,7 +756,7 @@ Task<Result<void>> P2pPicoquicBackend::DoMigrate(Endpoint new_peer, CancelToken 
   co_return Result<void>{};
 }
 
-void P2pPicoquicBackend::Rollback() noexcept {
+void PicoquicBackend::Rollback() noexcept {
   Impl& d = *impl_;
   if (d.cnx == nullptr || !d.old_peer.valid()) return;
   sockaddr_storage peer_sa{};
@@ -772,11 +772,11 @@ void P2pPicoquicBackend::Rollback() noexcept {
   }
 }
 
-std::shared_ptr<Stream> P2pPicoquicBackend::stream() const {
+std::shared_ptr<Stream> PicoquicBackend::stream() const {
   return impl_->stream ? std::static_pointer_cast<Stream>(impl_->stream) : nullptr;
 }
 
-Endpoint P2pPicoquicBackend::peer_endpoint() const {
+Endpoint PicoquicBackend::peer_endpoint() const {
   Impl& d = *impl_;
   // What Connect()/Migrate()/Attach() asked us to talk to.  picoquic only moves
   // its own primary address once a path probe has been validated, so reporting
@@ -797,9 +797,9 @@ Endpoint P2pPicoquicBackend::peer_endpoint() const {
   return d.peer;
 }
 
-P2pQuicBackendStats P2pPicoquicBackend::stats() const {
+QuicBackendStats PicoquicBackend::stats() const {
   const Impl& d = *impl_;
-  P2pQuicBackendStats s;
+  QuicBackendStats s;
   s.path_challenges_sent = d.migrations;   // one probe per Migrate()
   s.path_responses_received = d.path_available;
   s.migrations = d.migrations;
@@ -808,9 +808,9 @@ P2pQuicBackendStats P2pPicoquicBackend::stats() const {
   return s;
 }
 
-P2pLinkMetrics P2pPicoquicBackend::link_metrics() const {
+LinkMetrics PicoquicBackend::link_metrics() const {
   Impl& d = *impl_;
-  P2pLinkMetrics m;
+  LinkMetrics m;
   if (d.cnx != nullptr) {
     const std::uint64_t rtt_us = picoquic_get_rtt(d.cnx);
     m.rtt_ms = static_cast<double>(rtt_us) / 1000.0;
@@ -818,7 +818,7 @@ P2pLinkMetrics P2pPicoquicBackend::link_metrics() const {
   return m;
 }
 
-void P2pPicoquicBackend::Close() {
+void PicoquicBackend::Close() {
   Impl& d = *impl_;
   if (d.closed) return;
   if (d.cnx != nullptr) {
@@ -840,7 +840,7 @@ int OnPicoquicEvent(picoquic_cnx_t* cnx, std::uint64_t stream_id, std::uint8_t* 
                     std::size_t length, picoquic_call_back_event_t event, void* callback_ctx,
                     void* stream_ctx) {
   (void)stream_ctx;
-  auto* d = static_cast<P2pPicoquicBackend::Impl*>(callback_ctx);
+  auto* d = static_cast<PicoquicBackend::Impl*>(callback_ctx);
   if (d == nullptr || d->owner == nullptr) return 0;
 
   // A server never calls picoquic_create_client_cnx: its connection is created

@@ -1,5 +1,7 @@
 // uvpp - registry 的 Protobuf 值编码（`v1::NodeRecord`，P2）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 存储形态（Redis HASH）：
 //
 //     HSET <prefix>:node:<node_id> v2 <v1::NodeRecord>

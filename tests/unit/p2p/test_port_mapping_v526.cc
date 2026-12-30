@@ -71,8 +71,8 @@ std::string MakeThirdPartyReply(const std::string& request_wire, const Endpoint&
   return reply;
 }
 
-gateway_device MakeDevice(mapping_protocol protocol) {
-  gateway_device device;
+GatewayDevice MakeDevice(MappingProtocol protocol) {
+  GatewayDevice device;
   device.protocol = protocol;
   device.gateway = Endpoint::LoopbackIpv4(5351);
   device.control_endpoint = device.gateway;
@@ -133,7 +133,7 @@ UVPP_TEST(port_mapping_v526, pcp_third_party_policy_gate) {
   LoopThread thread("uvpp.port_mapping_v526.third_party");
   CHECK_EQ(thread.Start(), 0);
 
-  pcp_peer_policy policy;  // all off by default
+  PcpPeerPolicy policy;  // all off by default
   PcpOptions options;
   options.gateway = Endpoint::LoopbackIpv4(5351);
   options.gateway_port = 5351;
@@ -226,7 +226,7 @@ UVPP_TEST(port_mapping_v526, connect_result_sink_feeds_nat_cache) {
 
   NatProfileCache cache;
   uvpp_test::Guarded<std::vector<bool>> results;
-  port_mapper_options options;
+  PortMapperOptions options;
   options.enable_pcp = false;
   options.enable_upnp = false;
   options.auto_renew = false;
@@ -235,12 +235,12 @@ UVPP_TEST(port_mapping_v526, connect_result_sink_feeds_nat_cache) {
     cache.RecordConnectResult(success, now_ns);  // mirrors connect_result_sink()
   };
 
-  port_mapper_backend backend;
-  backend.discover = [](const gateway_discovery_options&, uvpp::CancelToken)
-      -> Task<Result<std::vector<gateway_device>>> {
-    co_return std::vector<gateway_device>{MakeDevice(mapping_protocol::kNatPmp)};
+  PortMapperBackend backend;
+  backend.discover = [](const GatewayDiscoveryOptions&, uvpp::CancelToken)
+      -> Task<Result<std::vector<GatewayDevice>>> {
+    co_return std::vector<GatewayDevice>{MakeDevice(MappingProtocol::kNatPmp)};
   };
-  backend.map = [](mapping_protocol, const MappingRequest&, uvpp::CancelToken)
+  backend.map = [](MappingProtocol, const MappingRequest&, uvpp::CancelToken)
       -> Task<Result<Mapping>> {
     co_return uvpp::Error(UV_EHOSTUNREACH);
   };
@@ -258,7 +258,7 @@ UVPP_TEST(port_mapping_v526, connect_result_sink_feeds_nat_cache) {
   uvpp_test::Cell<int> status{-1};
   thread.RunInLoopSync([&]() {
     UVPP_GO(thread.loop(), [](std::shared_ptr<PortMapper> m, uvpp_test::Cell<int>* st) -> Task<void> {
-      port_mapping_request request;
+      PortMappingRequest request;
       request.protocol = Protocol::kUdp;
       request.internal_port = 51820;
       request.lifetime_seconds = 3600;
@@ -286,7 +286,7 @@ UVPP_TEST(port_mapping_v526, connect_result_sink_success_path) {
   CHECK_EQ(thread.Start(), 0);
 
   uvpp_test::Guarded<std::vector<bool>> results;
-  port_mapper_options options;
+  PortMapperOptions options;
   options.enable_pcp = false;
   options.enable_upnp = false;
   options.auto_renew = false;
@@ -294,12 +294,12 @@ UVPP_TEST(port_mapping_v526, connect_result_sink_success_path) {
     results.with([&](std::vector<bool>& list) { list.push_back(success); });
   };
 
-  port_mapper_backend backend;
-  backend.discover = [](const gateway_discovery_options&, uvpp::CancelToken)
-      -> Task<Result<std::vector<gateway_device>>> {
-    co_return std::vector<gateway_device>{MakeDevice(mapping_protocol::kNatPmp)};
+  PortMapperBackend backend;
+  backend.discover = [](const GatewayDiscoveryOptions&, uvpp::CancelToken)
+      -> Task<Result<std::vector<GatewayDevice>>> {
+    co_return std::vector<GatewayDevice>{MakeDevice(MappingProtocol::kNatPmp)};
   };
-  backend.map = [](mapping_protocol, const MappingRequest& request, uvpp::CancelToken)
+  backend.map = [](MappingProtocol, const MappingRequest& request, uvpp::CancelToken)
       -> Task<Result<Mapping>> {
     Mapping mapping;
     mapping.protocol = request.protocol;
@@ -323,7 +323,7 @@ UVPP_TEST(port_mapping_v526, connect_result_sink_success_path) {
   uvpp_test::Cell<int> status{-1};
   thread.RunInLoopSync([&]() {
     UVPP_GO(thread.loop(), [](std::shared_ptr<PortMapper> m, uvpp_test::Cell<int>* st) -> Task<void> {
-      port_mapping_request request;
+      PortMappingRequest request;
       request.protocol = Protocol::kUdp;
       request.internal_port = 51821;
       request.lifetime_seconds = 3600;

@@ -27,7 +27,7 @@ UVPP_TEST(transport_context, address_from_endpoint_and_parse) {
   CHECK_TRUE(ip.valid());
   Address a = Address::FromEndpoint(ip);
   CHECK_TRUE(a.valid());
-  CHECK_TRUE(a.is_ip());
+  CHECK_TRUE(a.IsIp());
   CHECK_EQ(static_cast<int>(a.kind()), static_cast<int>(AddressKind::kIp));
   CHECK_TRUE(a.endpoint() == ip);
   CHECK_EQ(a.port(), static_cast<std::uint16_t>(8080));
@@ -38,12 +38,12 @@ UVPP_TEST(transport_context, address_from_endpoint_and_parse) {
 
   auto parsed_ip = ParseAddress("127.0.0.1:9090");
   CHECK_TRUE(parsed_ip.has_value());
-  CHECK_TRUE(parsed_ip.value().is_ip());
+  CHECK_TRUE(parsed_ip.value().IsIp());
   CHECK_EQ(parsed_ip.value().port(), static_cast<std::uint16_t>(9090));
 
   auto parsed_v6 = ParseAddress("[::1]:9090");
   CHECK_TRUE(parsed_v6.has_value());
-  CHECK_TRUE(parsed_v6.value().is_ip());
+  CHECK_TRUE(parsed_v6.value().IsIp());
   CHECK_EQ(parsed_v6.value().port(), static_cast<std::uint16_t>(9090));
   CHECK_EQ(parsed_v6.value().ToString(), std::string("[::1]:9090"));
   auto parsed_v6_default = ParseAddress("[::1]", 7443);
@@ -54,7 +54,7 @@ UVPP_TEST(transport_context, address_from_endpoint_and_parse) {
 
   auto parsed_domain = ParseAddress("example.com:443");
   CHECK_TRUE(parsed_domain.has_value());
-  CHECK_TRUE(parsed_domain.value().is_domain());
+  CHECK_TRUE(parsed_domain.value().IsDomain());
   CHECK_EQ(std::string(parsed_domain.value().host()), std::string("example.com"));
   CHECK_EQ(parsed_domain.value().port(), static_cast<std::uint16_t>(443));
   CHECK_EQ(parsed_domain.value().ToString(), std::string("example.com:443"));
@@ -78,7 +78,7 @@ UVPP_TEST(transport_context, address_reflexive_relay_and_candidate) {
   Endpoint base = Endpoint::FromString("10.0.0.2:5000");
   Address reflexive = Address::FromReflexive(mapped, base);
   CHECK_TRUE(reflexive.valid());
-  CHECK_TRUE(reflexive.is_reflexive());
+  CHECK_TRUE(reflexive.IsReflexive());
   CHECK_TRUE(reflexive.endpoint() == mapped);
   CHECK_TRUE(reflexive.base() == base);
   CHECK_TRUE(reflexive.ToString().find("srflx(") == 0);
@@ -89,7 +89,7 @@ UVPP_TEST(transport_context, address_reflexive_relay_and_candidate) {
 
   Address relay = Address::FromRelay(mapped, "turn.example:3478");
   CHECK_TRUE(relay.valid());
-  CHECK_TRUE(relay.is_relay());
+  CHECK_TRUE(relay.IsRelay());
   CHECK_EQ(std::string(relay.relay_via()), std::string("turn.example:3478"));
   CHECK_TRUE(relay.ToString().find("relay(") == 0);
 
@@ -100,7 +100,7 @@ UVPP_TEST(transport_context, address_reflexive_relay_and_candidate) {
   candidate.foundation = "abcd1234";
   Address from_candidate = Address::FromCandidate(candidate);
   CHECK_TRUE(from_candidate.valid());
-  CHECK_TRUE(from_candidate.is_candidate());
+  CHECK_TRUE(from_candidate.IsCandidate());
   CHECK_EQ(static_cast<int>(from_candidate.candidate_origin()),
            static_cast<int>(CandidateOrigin::kServerReflexive));
   CHECK_EQ(std::string(from_candidate.foundation()), std::string("abcd1234"));

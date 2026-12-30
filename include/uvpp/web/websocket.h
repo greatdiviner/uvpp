@@ -233,18 +233,19 @@ class UVPP_API Connection {
   /// `Create` takes `options.deflate` at its word: it assumes the extension *was*
   /// negotiated. That is what a caller wiring two ends by hand wants; when there is
   /// a real handshake, use `Accept()` / `Dial()`, which decide it from the wire.
-  static std::shared_ptr<Connection> Create(std::shared_ptr<Stream> stream, bool is_client,
+  static std::shared_ptr<Connection> Create(std::shared_ptr<Stream> stream, bool client_side,
                                            Options options = {}, std::string leftover = {},
                                            int* error = nullptr);
 
   /// `Create` with the handshake outcome attached. This is what `Accept()` /
   /// `Dial()` call; applications get a working `Connection` from those.
-  static std::shared_ptr<Connection> Create(std::shared_ptr<Stream> stream, bool is_client,
+  static std::shared_ptr<Connection> Create(std::shared_ptr<Stream> stream, bool client_side,
                                            Options options, std::string leftover,
                                            const detail::WsNegotiated& negotiated, int* error);
 
   std::shared_ptr<Stream> stream() const;
-  bool is_client() const;
+  bool IsClient() const;
+  [[deprecated("use IsClient")]] bool is_client() const { return IsClient(); }
   /// True once a close frame was read or written; no further messages flow.
   bool closed() const;
   /// True when `permessage-deflate` was negotiated for this connection.

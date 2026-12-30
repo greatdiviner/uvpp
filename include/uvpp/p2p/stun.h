@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // STUN (RFC 5389) and NAT behaviour discovery (RFC 5780).
 //
 // A peer behind a NAT cannot learn its own public address, and cannot know whether
@@ -26,7 +27,7 @@
 #pragma once
 
 #include <uvpp/core/cancel.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>
 #include <uvpp/core/task.h>
@@ -263,7 +264,8 @@ class UVPP_API Message {
   void Remove(Attribute type);
 
   /// 有没有 MESSAGE-INTEGRITY（0x0008）或 MESSAGE-INTEGRITY-SHA256（0x001C）。
-  bool has_message_integrity() const noexcept;
+  bool HasMessageIntegrity() const noexcept;
+  [[deprecated("use HasMessageIntegrity")]] bool has_message_integrity() const noexcept { return HasMessageIntegrity(); }
 
   /// 算一遍 HMAC 并把 MESSAGE-INTEGRITY 追加到**最后一个属性**（FINGERPRINT 之前）。
   ///
@@ -387,7 +389,7 @@ struct ClientOptions {
 };
 
 /// 3.x spelling; `XxxOptions` is what every knob bag in the library is called.
-using ClientPolicy = ClientOptions;
+using ClientPolicy [[deprecated("use ClientOptions")]] = ClientOptions;
 
 /// What one exchange heard back: the message plus **who sent it**.
 ///

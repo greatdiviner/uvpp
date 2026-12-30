@@ -1,4 +1,4 @@
-// v5.45.0: PortMapper 接通 PCP FILTER（`port_mapping_request::pcp_filters`）。
+// v5.45.0: PortMapper 接通 PCP FILTER（`PortMappingRequest::pcp_filters`）。
 //
 // 覆盖：
 //   1. 编码载具：`PcpEncodeMap()` 见到 `request.filters` 走带 FILTER 的 84 字节 MAP；
@@ -43,22 +43,22 @@ using namespace uvpp::nat;
 
 struct LeaseOutcome {
   int error = 0;
-  mapping_lease lease;
+  MappingLease lease;
 };
 
-LeaseOutcome RunMap(LoopThread& thread, PortMapper* mapper, port_mapping_request request) {
+LeaseOutcome RunMap(LoopThread& thread, PortMapper* mapper, PortMappingRequest request) {
   uvpp_test::Cell<int> status{-9999};
-  uvpp_test::Guarded<mapping_lease> lease;
+  uvpp_test::Guarded<MappingLease> lease;
   thread.RunInLoopSync([&]() {
-    UVPP_GO(thread.loop(), [](PortMapper* m, port_mapping_request r,
-                              uvpp_test::Guarded<mapping_lease>* out,
+    UVPP_GO(thread.loop(), [](PortMapper* m, PortMappingRequest r,
+                              uvpp_test::Guarded<MappingLease>* out,
                               uvpp_test::Cell<int>* st) -> Task<void> {
       auto result = co_await m->Map(std::move(r));
       if (!result) {
         *st = result.error();
         co_return;
       }
-      out->with([&](mapping_lease& slot) { slot = *result; });
+      out->with([&](MappingLease& slot) { slot = *result; });
       *st = 0;
     }(mapper, std::move(request), &lease, &status));
   });
@@ -66,23 +66,23 @@ LeaseOutcome RunMap(LoopThread& thread, PortMapper* mapper, port_mapping_request
   LeaseOutcome outcome;
   outcome.error = status.get();
   if (outcome.error == 0) {
-    outcome.lease = lease.with([](const mapping_lease& l) { return l; });
+    outcome.lease = lease.with([](const MappingLease& l) { return l; });
   }
   return outcome;
 }
 
 LeaseOutcome RunRenew(LoopThread& thread, PortMapper* mapper) {
   uvpp_test::Cell<int> status{-9999};
-  uvpp_test::Guarded<mapping_lease> lease;
+  uvpp_test::Guarded<MappingLease> lease;
   thread.RunInLoopSync([&]() {
-    UVPP_GO(thread.loop(), [](PortMapper* m, uvpp_test::Guarded<mapping_lease>* out,
+    UVPP_GO(thread.loop(), [](PortMapper* m, uvpp_test::Guarded<MappingLease>* out,
                               uvpp_test::Cell<int>* st) -> Task<void> {
       auto result = co_await m->Renew();
       if (!result) {
         *st = result.error();
         co_return;
       }
-      out->with([&](mapping_lease& slot) { slot = *result; });
+      out->with([&](MappingLease& slot) { slot = *result; });
       *st = 0;
     }(mapper, &lease, &status));
   });
@@ -90,7 +90,7 @@ LeaseOutcome RunRenew(LoopThread& thread, PortMapper* mapper) {
   LeaseOutcome outcome;
   outcome.error = status.get();
   if (outcome.error == 0) {
-    outcome.lease = lease.with([](const mapping_lease& l) { return l; });
+    outcome.lease = lease.with([](const MappingLease& l) { return l; });
   }
   return outcome;
 }
@@ -107,11 +107,11 @@ int RunRelease(LoopThread& thread, PortMapper* mapper) {
   return status.get();
 }
 
-gateway_device Device(mapping_protocol protocol) {
-  gateway_device device;
+GatewayDevice Device(MappingProtocol protocol) {
+  GatewayDevice device;
   device.protocol = protocol;
   device.usable = true;
-  device.priority = protocol == mapping_protocol::kNatPmp ? 10 : 20;
+  device.priority = protocol == MappingProtocol::kNatPmp ? 10 : 20;
   return device;
 }
 
@@ -194,17 +194,17 @@ UVPP_TEST(port_mapping_v545, port_mapper_filter_gate_and_validation) {
     int map_calls = 0;
   };
   auto state = std::make_shared<State>();
-  port_mapper_backend backend;
-  backend.discover = [state](const gateway_discovery_options&,
-                             uvpp::CancelToken) -> Task<Result<std::vector<gateway_device>>> {
+  PortMapperBackend backend;
+  backend.discover = [state](const GatewayDiscoveryOptions&,
+                             uvpp::CancelToken) -> Task<Result<std::vector<GatewayDevice>>> {
     {
       std::lock_guard<std::mutex> lock(state->mutex);
       state->discover_calls++;
     }
-    co_return std::vector<gateway_device>{Device(mapping_protocol::kPcp),
-                                          Device(mapping_protocol::kNatPmp)};
+    co_return std::vector<GatewayDevice>{Device(MappingProtocol::kPcp),
+                                          Device(MappingProtocol::kNatPmp)};
   };
-  backend.map = [state](mapping_protocol protocol, const MappingRequest& request,
+  backend.map = [state](MappingProtocol protocol, const MappingRequest& request,
                         uvpp::CancelToken) -> Task<Result<Mapping>> {
     {
       std::lock_guard<std::mutex> lock(state->mutex);
@@ -218,22 +218,22 @@ UVPP_TEST(port_mapping_v545, port_mapper_filter_gate_and_validation) {
     co_return mapping;
   };
 
-  port_mapping_request base;
+  PortMappingRequest base;
   base.protocol = Protocol::kUdp;
   base.internal_port = 51820;
   base.lifetime_seconds = 3600;
-  port_mapping_filter good;
+  PortMappingFilter good;
   good.remote_host = "203.0.113.7";
   good.prefix_length = 120;  // IPv4 /24 的线上写法
   good.remote_port = 3478;
 
   // 1. 默认 allow_pcp_filter=false → EACCES，未发现未发包。
-  port_mapper_options opts;
+  PortMapperOptions opts;
   opts.auto_renew = false;
   auto created = PortMapper::Create(thread.loop(), opts, backend);
   CHECK_TRUE(created.has_value());
   std::shared_ptr<PortMapper> mapper = *created;
-  port_mapping_request request = base;
+  PortMappingRequest request = base;
   request.pcp_filters = {good};
   auto outcome = RunMap(thread, mapper.get(), request);
   CHECK_EQ(outcome.error, static_cast<int>(UV_EACCES));
@@ -246,22 +246,22 @@ UVPP_TEST(port_mapping_v545, port_mapper_filter_gate_and_validation) {
   CHECK_TRUE(created.has_value());
   std::shared_ptr<PortMapper> open = *created;
 
-  port_mapping_request bad = base;
-  port_mapping_filter wrong_prefix = good;
+  PortMappingRequest bad = base;
+  PortMappingFilter wrong_prefix = good;
   wrong_prefix.prefix_length = 24;  // IPv4 应写 96+24
   bad.pcp_filters = {wrong_prefix};
   outcome = RunMap(thread, open.get(), bad);
   CHECK_EQ(outcome.error, static_cast<int>(UV_EINVAL));
 
   bad = base;
-  port_mapping_filter bad_host = good;
+  PortMappingFilter bad_host = good;
   bad_host.remote_host = "not-an-address";
   bad.pcp_filters = {bad_host};
   outcome = RunMap(thread, open.get(), bad);
   CHECK_EQ(outcome.error, static_cast<int>(UV_EINVAL));
 
   bad = base;
-  port_mapping_filter empty_host = good;
+  PortMappingFilter empty_host = good;
   empty_host.remote_host.clear();
   empty_host.prefix_length = 128;
   bad.pcp_filters = {empty_host};
@@ -269,7 +269,7 @@ UVPP_TEST(port_mapping_v545, port_mapper_filter_gate_and_validation) {
   CHECK_EQ(outcome.error, static_cast<int>(UV_EINVAL));
 
   bad = base;
-  port_mapping_filter wildcard = good;
+  PortMappingFilter wildcard = good;
   wildcard.remote_host = "0.0.0.0";
   wildcard.prefix_length = 120;
   bad.pcp_filters = {wildcard};
@@ -278,7 +278,7 @@ UVPP_TEST(port_mapping_v545, port_mapper_filter_gate_and_validation) {
 
   // prefix 0 清空项：host 必须为空/可忽略，端口必须 0。
   bad = base;
-  port_mapping_filter clear_bad_port;
+  PortMappingFilter clear_bad_port;
   clear_bad_port.prefix_length = 0;
   clear_bad_port.remote_port = 53;
   bad.pcp_filters = {clear_bad_port};
@@ -297,7 +297,7 @@ UVPP_TEST(port_mapping_v545, port_mapper_filter_gate_and_validation) {
   CHECK_EQ(state->map_calls, 0);
 
   // 3. 带了 filters 但 PCP 被关（NAT-PMP 开着）：ENOTSUP，绝不回退 NAT-PMP。
-  port_mapper_options pmp_only;
+  PortMapperOptions pmp_only;
   pmp_only.auto_renew = false;
   pmp_only.enable_pcp = false;
   pmp_only.allow_pcp_filter = true;
@@ -312,7 +312,7 @@ UVPP_TEST(port_mapping_v545, port_mapper_filter_gate_and_validation) {
   // 不带 filters 的普通请求在 pmp_only 下照常回退 NAT-PMP（对照）。
   outcome = RunMap(thread, no_pcp.get(), base);
   CHECK_EQ(outcome.error, 0);
-  CHECK_TRUE(outcome.lease.protocol == mapping_protocol::kNatPmp);
+  CHECK_TRUE(outcome.lease.protocol == MappingProtocol::kNatPmp);
   CHECK_EQ(state->map_calls, 1);
 }
 
@@ -321,7 +321,7 @@ UVPP_TEST(port_mapping_v545, port_mapper_forwards_filters_renew_release) {
   CHECK_EQ(thread.Start(), 0);
 
   struct Observed {
-    mapping_protocol protocol = mapping_protocol::kUnknown;
+    MappingProtocol protocol = MappingProtocol::kUnknown;
     std::uint32_t lifetime = 0;
     std::vector<PcpFilter> filters;
   };
@@ -330,12 +330,12 @@ UVPP_TEST(port_mapping_v545, port_mapper_forwards_filters_renew_release) {
     std::vector<Observed> calls;
   };
   auto state = std::make_shared<State>();
-  port_mapper_backend backend;
-  backend.discover = [](const gateway_discovery_options&,
-                        uvpp::CancelToken) -> Task<Result<std::vector<gateway_device>>> {
-    co_return std::vector<gateway_device>{Device(mapping_protocol::kPcp)};
+  PortMapperBackend backend;
+  backend.discover = [](const GatewayDiscoveryOptions&,
+                        uvpp::CancelToken) -> Task<Result<std::vector<GatewayDevice>>> {
+    co_return std::vector<GatewayDevice>{Device(MappingProtocol::kPcp)};
   };
-  backend.map = [state](mapping_protocol protocol, const MappingRequest& request,
+  backend.map = [state](MappingProtocol protocol, const MappingRequest& request,
                         uvpp::CancelToken) -> Task<Result<Mapping>> {
     {
       std::lock_guard<std::mutex> lock(state->mutex);
@@ -351,24 +351,24 @@ UVPP_TEST(port_mapping_v545, port_mapper_forwards_filters_renew_release) {
     co_return mapping;
   };
 
-  port_mapper_options opts;
+  PortMapperOptions opts;
   opts.auto_renew = false;
   opts.allow_pcp_filter = true;
   auto created = PortMapper::Create(thread.loop(), opts, backend);
   CHECK_TRUE(created.has_value());
   std::shared_ptr<PortMapper> mapper = *created;
 
-  port_mapping_request request;
+  PortMappingRequest request;
   request.protocol = Protocol::kUdp;
   request.internal_port = 51820;
   request.lifetime_seconds = 3600;
-  port_mapping_filter clear;
+  PortMappingFilter clear;
   clear.prefix_length = 0;
-  port_mapping_filter v6;
+  PortMappingFilter v6;
   v6.remote_host = "2001:db8::1";
   v6.prefix_length = 64;
   v6.remote_port = 3478;
-  port_mapping_filter v4;
+  PortMappingFilter v4;
   v4.remote_host = "203.0.113.7";
   v4.prefix_length = 120;
   v4.remote_port = 0;
@@ -376,7 +376,7 @@ UVPP_TEST(port_mapping_v545, port_mapper_forwards_filters_renew_release) {
 
   auto mapped = RunMap(thread, mapper.get(), request);
   CHECK_EQ(mapped.error, 0);
-  CHECK_TRUE(mapped.lease.protocol == mapping_protocol::kPcp);
+  CHECK_TRUE(mapped.lease.protocol == MappingProtocol::kPcp);
 
   auto renewed = RunRenew(thread, mapper.get());
   CHECK_EQ(renewed.error, 0);
@@ -392,7 +392,7 @@ UVPP_TEST(port_mapping_v545, port_mapper_forwards_filters_renew_release) {
   CHECK_EQ(calls.size(), 3u);
   if (calls.size() == 3u) {
     // Map
-    CHECK_TRUE(calls[0].protocol == mapping_protocol::kPcp);
+    CHECK_TRUE(calls[0].protocol == MappingProtocol::kPcp);
     CHECK_EQ(calls[0].lifetime, 3600u);
     CHECK_EQ(calls[0].filters.size(), 3u);
     if (calls[0].filters.size() == 3u) {
@@ -501,7 +501,7 @@ UVPP_TEST(port_mapping_v545, pcp_map_with_request_filters_uses_same_gate) {
       auto blocked = co_await pcp->Map(request);
       *deny = blocked ? 0 : blocked.error();
 
-      pcp_peer_policy policy;
+      PcpPeerPolicy policy;
       policy.allow_filter = true;
       pcp->SetPeerPolicy(policy);
       auto ok = co_await pcp->Map(request);

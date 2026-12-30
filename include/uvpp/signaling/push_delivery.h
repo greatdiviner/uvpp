@@ -1,5 +1,7 @@
 // uvpp - signaling L6 push delivery pipeline.
 //
+// SPDX-License-Identifier: MIT
+//
 // Covers the P0 push path from the task sheet §12:
 //   * target expansion: single peer and room members, then one batched route
 //     lookup (room targets never issue one lookup per peer);

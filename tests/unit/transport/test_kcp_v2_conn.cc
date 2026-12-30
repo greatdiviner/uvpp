@@ -24,10 +24,10 @@ using uvpp::KcpOptions;
 using uvpp::KcpConn;
 using uvpp::KcpV2ControlMessage;
 using uvpp::KcpV2Demux;
-using uvpp::KcpV2FrameConfig;
+using uvpp::KcpV2FrameOptions;
 using uvpp::KcpV2Header;
 using uvpp::KcpV2Keys;
-using uvpp::KcpV2SessionConfig;
+using uvpp::KcpV2SessionOptions;
 
 constexpr std::uint64_t kMsNanos = 1000000ull;
 
@@ -116,8 +116,8 @@ KcpV2Keys Keys() {
   return keys;
 }
 
-KcpV2FrameConfig FrameConfig() {
-  KcpV2FrameConfig cfg;
+KcpV2FrameOptions FrameConfig() {
+  KcpV2FrameOptions cfg;
   cfg.ciphertext = true;
   cfg.keys = Keys();
   cfg.provider = std::make_shared<FakeAead16>();
@@ -136,7 +136,7 @@ std::string BuildPlainFrame(const KcpV2Header& header, std::span<const std::uint
 
 uvpp::Result<std::string> SealPlainFrame(std::span<const std::uint8_t> plain_frame,
                                          const Endpoint& src, const Endpoint& dst,
-                                         const KcpV2FrameConfig& cfg, std::uint8_t phase = 0) {
+                                         const KcpV2FrameOptions& cfg, std::uint8_t phase = 0) {
   KcpV2Header h;
   if (!uvpp::DecodeKcpV2Header(plain_frame, &h)) return uvpp::Error(UV_EPROTO);
   if (plain_frame.size() < uvpp::kKcpV2HeaderSize + h.len) return uvpp::Error(UV_EPROTO);
@@ -359,9 +359,9 @@ UVPP_TEST(kcp_v2_conn, aead_demux_integration_and_tamper_does_not_reach_kernel) 
   CHECK_TRUE(a != nullptr);
   CHECK_TRUE(b != nullptr);
 
-  KcpV2FrameConfig cfg = FrameConfig();
+  KcpV2FrameOptions cfg = FrameConfig();
   KcpV2Demux demux_b;
-  KcpV2SessionConfig sb;
+  KcpV2SessionOptions sb;
   sb.conv = kConv;
   sb.ciphertext = true;
   sb.frame = cfg;
@@ -420,7 +420,7 @@ UVPP_TEST(kcp_v2_conn, aead_demux_integration_and_tamper_does_not_reach_kernel) 
     b->Update(now);
     if (!reply_wire.empty()) {
       KcpV2Demux demux_a;
-      KcpV2SessionConfig sa = sb;
+      KcpV2SessionOptions sa = sb;
       sa.local = a_ep;
       sa.current_path = b_ep;
       if (demux_a.AddSession(sa)) {
@@ -457,9 +457,9 @@ UVPP_TEST(kcp_v2_conn, authenticated_source_migration_keeps_conv) {
   CHECK_TRUE(a != nullptr);
   CHECK_TRUE(b != nullptr);
 
-  KcpV2FrameConfig cfg = FrameConfig();
+  KcpV2FrameOptions cfg = FrameConfig();
   KcpV2Demux demux;
-  KcpV2SessionConfig s;
+  KcpV2SessionOptions s;
   s.conv = kConv;
   s.ciphertext = true;
   s.frame = cfg;

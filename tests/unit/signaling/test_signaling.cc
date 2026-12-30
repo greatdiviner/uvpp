@@ -12,6 +12,7 @@
 
 #include <uvpp/core/clock.h>
 #include <uvpp/uvpp.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include "test_framework.h"
 #include "test_support.h"
@@ -210,7 +211,7 @@ Task<void> StoresScenario(uvpp::signaling::MemoryClientStore* clients,
                           uvpp_test::Cell<int>* out) {
   uvpp::signaling::ClientRecord record;
   record.id = ClientId::FromUint64(77);
-  record.user = "alice";
+  record.user = uvpp::signaling::UserId{"alice"};
   record.device_hint = "dev-1";
   auto inserted = co_await clients->Insert(record);
   if (!inserted) {
@@ -223,7 +224,7 @@ Task<void> StoresScenario(uvpp::signaling::MemoryClientStore* clients,
     *out = -1000;
     co_return;
   }
-  auto by_device = co_await clients->FindByDevice("alice", "dev-1");
+  auto by_device = co_await clients->FindByDevice(uvpp::signaling::UserId{"alice"}, "dev-1");
   if (!by_device || by_device->id.ToString() != record.id.ToString()) {
     *out = -1001;
     co_return;

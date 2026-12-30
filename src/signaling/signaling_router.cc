@@ -6,7 +6,7 @@
 
 #include <uvpp/signaling/signaling_router.h>
 
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/task.h>
 
 #include <cstring>

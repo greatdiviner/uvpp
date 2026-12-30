@@ -365,10 +365,10 @@ UVPP_TEST(transfer, piece_source_fetch_and_verification_hooks) {
     thread.Join();
     return;
   }
-  CHECK_TRUE(source->supports_pieces());
-  CHECK_TRUE(source->supports_ranges());
-  CHECK_TRUE(!range_only->supports_pieces());
-  CHECK_TRUE(range_only->supports_ranges());
+  CHECK_TRUE(source->SupportsPieces());
+  CHECK_TRUE(source->SupportsRanges());
+  CHECK_TRUE(!range_only->SupportsPieces());
+  CHECK_TRUE(range_only->SupportsRanges());
   CHECK_EQ(range_only->info().id, std::uint64_t{2});
   CHECK_EQ(std::string(uvpp::transfer::SourceKindName(SourceKind::kServer)),
            std::string("server"));

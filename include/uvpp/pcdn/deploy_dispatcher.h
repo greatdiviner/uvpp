@@ -1,5 +1,7 @@
 // uvpp - pcdn::deploy::Dispatcher：部署任务下发（S5，PLAN-PCDN-SERVICES §3.5）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 服务端把 `resource::Planner` 产出的 `DeployTask` 下发到目标节点：
 //
 //   pending ──Dispatch──▶ dispatched ──Ack / Pull──▶ running ──Complete(ok)──▶ done

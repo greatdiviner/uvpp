@@ -13,6 +13,7 @@
 #include <uvpp/transport/stream_server.h>
 #include <uvpp/transport/tcp.h>
 #include <uvpp/core/util.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include <algorithm>
 #include <array>

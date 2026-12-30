@@ -315,7 +315,7 @@ UVPP_TEST(kcp_migration, ciphertext_migration_auth_window_replay_and_rate_limit)
 
   // From primary: observed, never migrates.
   CHECK_TRUE((*receiver)->HandleIncoming(Bytes(encode_sn(10)), epA, 100).deliver);
-  CHECK_TRUE(!(*receiver)->has_migrated());
+  CHECK_TRUE(!(*receiver)->HasMigrated());
   CHECK_EQ((*receiver)->stats().migrate_secure, 0ull);
 
   // From a new address: authenticated + fresh => migrate, payload has no Tag.
@@ -364,7 +364,7 @@ UVPP_TEST(kcp_migration, ciphertext_migration_auth_window_replay_and_rate_limit)
   CHECK_TRUE(static_cast<bool>(wire_far));  // delta 100 >= window 64
   CHECK_EQ((*recv2)->HandleIncoming(Bytes(*wire_far), epB, 3000).deliver, false);
   CHECK_EQ((*recv2)->stats().window_rejected, 2ull);
-  CHECK_TRUE(!(*recv2)->has_migrated());
+  CHECK_TRUE(!(*recv2)->HasMigrated());
 }
 
 UVPP_TEST(kcp_migration, plain_tag_requires_toggle_match_and_zero_tag_is_legal) {

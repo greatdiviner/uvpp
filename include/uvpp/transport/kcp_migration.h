@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/transport/kcp_auth.h>
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>
@@ -156,7 +156,8 @@ class UVPP_API KcpMigrationState final
   const Endpoint& primary_remote() const noexcept { return primary_remote_; }
   bool payload_auth() const noexcept { return options_.payload_auth; }
   bool plain_auto_migrate() const noexcept { return options_.kcp_plain_auto_migrate; }
-  bool has_migrated() const noexcept { return has_migrated_; }
+  bool HasMigrated() const noexcept { return has_migrated_; }
+  [[deprecated("use HasMigrated")]] bool has_migrated() const noexcept { return HasMigrated(); }
   std::uint64_t migrate_last_time() const noexcept { return migrate_last_time_; }
   const KcpMigrationOptions& options() const noexcept { return options_; }
   KcpMigrationStats stats() const noexcept { return stats_; }

@@ -1,5 +1,7 @@
 // uvpp - `rpc::Frame` 的 payload 定为 `uvpp.v1.Envelope`（PLAN-PROTOBUF §5 P5）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 24 字节 UVR1 头**保留**：它承担的是传输层职责（分帧、请求/响应配对、取消帧、并发上限），
 // 这些语义不属于信封，搬进 Envelope 只会让"取消一个还没 decode 的帧"变成不可能。
 // 换掉的是 payload：以前是 opaque bytes，现在约定为 `Envelope` 字节，于是所有走 rpc 的

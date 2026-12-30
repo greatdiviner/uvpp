@@ -10,6 +10,7 @@
 
 #include <uvpp/core/mock_stream.h>
 #include <uvpp/uvpp.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include "test_framework.h"
 #include "test_support.h"
@@ -335,7 +336,7 @@ UVPP_TEST(transport_manager, node_listens_dials_and_adopts_p2p_then_shuts_down) 
   CHECK_EQ(static_cast<int>(p2p.context.role), static_cast<int>(ConnectionRole::kP2p));
   CHECK_EQ(static_cast<int>(p2p.context.tag), static_cast<int>(ConnectionTag::kP2pPeer));
   CHECK_EQ(static_cast<int>(p2p.context.transport), static_cast<int>(Kind::kP2p));
-  CHECK_TRUE(p2p.context.remote.is_relay());
+  CHECK_TRUE(p2p.context.remote.IsRelay());
   CHECK_EQ(node->connections()->Count(ConnectionTag::kP2pPeer), 1u);
 
   // Shutdown is graceful for listeners and cancels/close all managed streams.

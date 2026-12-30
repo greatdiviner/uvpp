@@ -3,7 +3,7 @@
 // Why picoquic and not msquic: picoquic's data path is a pair of pure functions
 // - picoquic_incoming_packet() takes one UDP payload, picoquic_prepare_next_packet()
 // hands one back - and it never touches a socket.  That is exactly the shape
-// P2pQuicBackend needs: `FeedDatagram()` in, `Attach().send` out.  msquic owns
+// QuicBackend needs: `FeedDatagram()` in, `Attach().send` out.  msquic owns
 // its own sockets (one per CPU unless partitioned), so it can only ever sit on a
 // dedicated port; see docs/QUIC-SHARED-SOCKET.md.
 //
@@ -17,7 +17,7 @@
 
 #include <uvpp/core/loop.h>
 #include <uvpp/core/stream.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -29,7 +29,7 @@
 namespace uvpp {
 namespace p2p {
 
-struct UVPP_API P2pPicoquicOptions {
+struct UVPP_API PicoquicOptions {
   /// Server certificate and key, PEM.  Empty (the default) creates a client-only
   /// context: it can start connections but cannot accept them.
   std::string cert_file;
@@ -51,15 +51,21 @@ struct UVPP_API P2pPicoquicOptions {
   /// Empty means "same family as the peer, port 0".
   Endpoint local{};
 };
+using P2pPicoquicOptions [[deprecated("use PicoquicOptions")]] = PicoquicOptions;
 
-class P2pPicoquicBackend;
-class P2pPicoquicStream;
+
+class PicoquicBackend;
+using P2pPicoquicBackend [[deprecated("use PicoquicBackend")]] = PicoquicBackend;
+
+class PicoquicStream;
+using P2pPicoquicStream [[deprecated("use PicoquicStream")]] = PicoquicStream;
+
 
 /// A QUIC stream (one stream id) exposed as a uvpp `Stream`, so HTTP/3, framing
 /// or any protocol code above the P2P data plane keeps working unchanged.
-class UVPP_API P2pPicoquicStream final : public Stream {
+class UVPP_API PicoquicStream final : public Stream {
  public:
-  ~P2pPicoquicStream() override;
+  ~PicoquicStream() override;
 
   Loop* loop() const noexcept override;
   bool IsOpen() const noexcept override;
@@ -82,38 +88,38 @@ class UVPP_API P2pPicoquicStream final : public Stream {
   struct Impl;
 
  private:
-  friend class P2pPicoquicBackend;
-  P2pPicoquicStream(P2pPicoquicBackend* owner, Loop* loop, std::uint64_t stream_id) noexcept;
+  friend class PicoquicBackend;
+  PicoquicStream(PicoquicBackend* owner, Loop* loop, std::uint64_t stream_id) noexcept;
 
-  P2pPicoquicBackend* owner_ = nullptr;  ///< reset to null when the backend dies
+  PicoquicBackend* owner_ = nullptr;  ///< reset to null when the backend dies
   std::unique_ptr<Impl> impl_;
 };
 
-/// The picoquic-backed `P2pQuicBackend`.
+/// The picoquic-backed `QuicBackend`.
 ///
-///     auto be = P2pPicoquicBackend::Create(loop, {.cert_file = "cert.pem",
+///     auto be = PicoquicBackend::Create(loop, {.cert_file = "cert.pem",
 ///                                                 .key_file  = "key.pem"});
-///     auto qt = P2pQuicDataTransport::Create(loop, udp_main, opts, *be);
+///     auto qt = QuicDataTransport::Create(loop, udp_main, opts, *be);
 ///     co_await qt->Connect();
 ///
 /// Ownership: the backend never opens a socket.  On a loop it arms one timer to
 /// honour picoquic's retransmission deadlines; with a null loop it is purely
 /// driven by its owner (`Pump()`), which is what the unit tests do.
-class UVPP_API P2pPicoquicBackend final : public P2pQuicBackend {
+class UVPP_API PicoquicBackend final : public QuicBackend {
  public:
-  static Result<std::shared_ptr<P2pPicoquicBackend>> Create(Loop* loop,
-                                                           P2pPicoquicOptions options);
-  ~P2pPicoquicBackend() override;
+  static Result<std::shared_ptr<PicoquicBackend>> Create(Loop* loop,
+                                                           PicoquicOptions options);
+  ~PicoquicBackend() override;
 
-  Result<void> Attach(P2pQuicBackendContext context) override;
+  Result<void> Attach(QuicBackendContext context) override;
   Task<Result<void>> Connect(const Endpoint& peer, CancelToken token = {}) override;
   int FeedDatagram(const Endpoint& from, std::span<const std::uint8_t> datagram) override;
   Task<Result<void>> Migrate(const Endpoint& new_peer, CancelToken token = {}) override;
   void Rollback() noexcept override;
   std::shared_ptr<Stream> stream() const override;
   Endpoint peer_endpoint() const override;
-  P2pQuicBackendStats stats() const override;
-  P2pLinkMetrics link_metrics() const override;
+  QuicBackendStats stats() const override;
+  LinkMetrics link_metrics() const override;
   void Close() override;
 
   /// Drains every packet picoquic currently wants to send and hands it to
@@ -132,7 +138,7 @@ class UVPP_API P2pPicoquicBackend final : public P2pQuicBackend {
   /// The negotiated ALPN, or an empty string before the handshake.
   std::string negotiated_alpn() const;
 
-  P2pPicoquicOptions& options() noexcept;
+  PicoquicOptions& options() noexcept;
 
   /// Queues |data| on the bound QUIC stream.  Returns 0, or UV_EAGAIN when the
   /// connection is not ready yet or picoquic's stream queue refused it.  Public
@@ -153,7 +159,7 @@ class UVPP_API P2pPicoquicBackend final : public P2pQuicBackend {
   struct Impl;
 
  private:
-  explicit P2pPicoquicBackend(std::unique_ptr<Impl> impl) noexcept;
+  explicit PicoquicBackend(std::unique_ptr<Impl> impl) noexcept;
   void ArmTimer();
   void OnTimer();
   /// Feed one datagram while not already inside a batch, then pump.

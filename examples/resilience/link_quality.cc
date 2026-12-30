@@ -49,7 +49,7 @@ void RunTick(SimulatedLink& link, std::uint64_t now_nanos, std::uint32_t tick) {
 }  // namespace
 
 int main() {
-  uvpp::LinkQualityConfig config;
+  uvpp::LinkQualityOptions config;
   config.latency_window = 128;         // 2 s at 60 Hz, plenty for p99
   config.goodput_bucket_nanos = 100 * kMs;
 

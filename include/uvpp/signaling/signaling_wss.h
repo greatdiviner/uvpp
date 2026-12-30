@@ -28,7 +28,7 @@
 #include <uvpp/core/task.h>
 #include <uvpp/signaling/signaling.h>
 #include <uvpp/signaling/signaling_transport.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 
 #include <chrono>
 #include <cstddef>

@@ -43,7 +43,7 @@ UVPP_TEST(quality, rtt_percentiles_and_mean) {
 }
 
 UVPP_TEST(quality, rtt_ring_keeps_the_latest_window) {
-  uvpp::LinkQualityConfig config;
+  uvpp::LinkQualityOptions config;
   config.latency_window = 4;
   uvpp::LinkQuality quality(config);
 
@@ -150,7 +150,7 @@ UVPP_TEST(quality, reliability_counters_and_reset) {
 }
 
 UVPP_TEST(quality, config_is_clamped_and_bad_values_are_survived) {
-  uvpp::LinkQualityConfig config;
+  uvpp::LinkQualityOptions config;
   config.latency_window = 100000;      // above the static cap
   config.goodput_buckets = 0;          // meaningless
   config.jitter_alpha = -1.0;          // meaningless

@@ -1,5 +1,7 @@
 // uvpp - signaling::OpsService（节点自述、`stats` 应答、Prometheus 导出）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 设计取舍见 docs/DESIGN.md §17.42。三条判断：
 //
 //   1. **运维数据走协议，不走旁路**。运维要看"这台节点现在什么状况"，不该靠登录机器
@@ -11,6 +13,8 @@
 //   3. **计数来自存储，不来自本节点缓存**。`clients`/`routes` 是存储里的条数（Redis 用
 //      `SCARD`/`DBSIZE`），由 `OpsOptions` 的探针注入。缓存一份本地计数在多节点部署里
 //      必然对不上，而"对不上的监控"比没有监控更危险。
+//
+// SPDX-License-Identifier: MIT
 
 #pragma once
 

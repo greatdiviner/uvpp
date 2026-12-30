@@ -1,5 +1,7 @@
 // uvpp - signaling::QueryService / QueryClient: 资源查询、一次性票据、订阅推送.
 //
+// SPDX-License-Identifier: MIT
+//
 // 需求（《netuv 分布式信令 & PCDN-P2P 信令服务》§5）要的是五件事：
 //
 //   1. 按 `(file_id, block_id)` 问"我能从谁那儿拉"，带调度偏好；
@@ -23,6 +25,8 @@
 //
 // 分工：**库决定协议与状态机，部署决定策略**。打分的权重、票据的 TTL、订阅的上限、
 // 限流的速率都是选项；"偏好位怎么解释"与"票据怎么签"是接口（`Ranker` / `TicketSigner`）。
+//
+// SPDX-License-Identifier: MIT
 
 #pragma once
 

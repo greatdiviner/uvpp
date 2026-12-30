@@ -48,7 +48,7 @@ UVPP_TEST(pg_result, EmptyResultSetIsWellBehaved) {
   const ResultSet set;
   CHECK_EQ(set.rows(), 0u);
   CHECK_EQ(set.cols(), 0u);
-  CHECK_TRUE(!set.is_command());
+  CHECK_TRUE(!set.IsCommand());
   CHECK_EQ(set.affected_rows(), 0u);
   CHECK_TRUE(set.handle() == nullptr);
   CHECK_TRUE(set.column_name(0).empty());
@@ -365,12 +365,12 @@ UVPP_TEST(pg_result, NumericFallsBackToRawWithOid) {
   CHECK_EQ(unknown_oid.raw_oid(), 1009u);
   CHECK_TRUE(unknown_oid.Bytes() == "{a,b}");
 
-  // 列元信息：列名（FromText 恒空）/ 列类型 / 行列数 / is_command / affected_rows。
+  // 列元信息：列名（FromText 恒空）/ 列类型 / 行列数 / IsCommand / affected_rows。
   const ResultSet set = ResultSet::FromText(
       {oid::kInt4, oid::kNumeric}, {{"1", "2.5"}, {"3", "4.5"}});
   CHECK_EQ(set.rows(), 2u);
   CHECK_EQ(set.cols(), 2u);
-  CHECK_TRUE(!set.is_command());
+  CHECK_TRUE(!set.IsCommand());
   CHECK_EQ(set.affected_rows(), 0u);
   CHECK_EQ(set.column_type(1), oid::kNumeric);
   CHECK_EQ(set.column_type(9), 0u);

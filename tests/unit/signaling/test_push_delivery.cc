@@ -602,12 +602,12 @@ UVPP_TEST(push_delivery, fallback_store_drops_oldest_at_limit_and_removes_by_id)
 // 6. Access local dispatcher backpressure wiring
 // ---------------------------------------------------------------------------
 
-SignalingPacket MakeHandshakeRequestPacket() {
+Packet MakeHandshakeRequestPacket() {
   HandshakeRequest request;
   request.client_version = 1;
   request.platform = "test";
   request.device_id = "dev-1";
-  SignalingPacket packet;
+  Packet packet;
   packet.header.version = kProtocolVersion;
   packet.header.type = PacketType::kHandshakeRequest;
   packet.header.packet_id = 1;
@@ -622,7 +622,7 @@ SignalingPacket MakeHandshakeRequestPacket() {
 
 Task<void> PushHandshakeClient(std::shared_ptr<uvpp::Stream> stream,
                                std::shared_ptr<uvpp_test::Cell<int>> status) {
-  SignalingPacket packet = MakeHandshakeRequestPacket();
+  Packet packet = MakeHandshakeRequestPacket();
   auto encoded = EncodeFramedPacket(TransportType::kTlsTcp, packet);
   if (!encoded) {
     *status = encoded.error();
@@ -650,7 +650,7 @@ Task<void> PushHandshakeClient(std::shared_ptr<uvpp::Stream> stream,
     *status = UV_EPROTO;
     co_return;
   }
-  auto reply = DecodeSignalingPacket(**next);
+  auto reply = DecodePacket(**next);
   if (!reply) {
     *status = reply.error();
     co_return;
@@ -675,7 +675,7 @@ UVPP_TEST(push_delivery, local_dispatcher_wires_send_queue_backpressure_and_drai
 
   CHECK_TRUE(fixture.RunInLoopSync([&]() {
     auto handler = [](std::shared_ptr<AccessConnection> conn,
-                      SignalingPacket packet) -> Task<void> {
+                      Packet packet) -> Task<void> {
       conn->BindIdentity("peer-a", 42);
       HandshakeResponse response;
       response.server_version = 1;
@@ -684,7 +684,7 @@ UVPP_TEST(push_delivery, local_dispatcher_wires_send_queue_backpressure_and_drai
       response.max_frame_bytes = static_cast<std::uint32_t>(kMaxFrameBytes);
       auto payload = EncodeHandshakeResponse(response);
       if (!payload) co_return;
-      SignalingPacket reply;
+      Packet reply;
       reply.header.version = kProtocolVersion;
       reply.header.type = PacketType::kHandshakeResponse;
       reply.header.packet_id = 1;

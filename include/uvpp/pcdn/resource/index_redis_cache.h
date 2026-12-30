@@ -1,5 +1,7 @@
 // uvpp - pcdn::resource::RedisIndexCache：资源索引的 Redis 投影（S3）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 键计划（`<prefix>` = `IndexOptions::key_prefix`，默认 `uvpp:index`）：
 //
 //   <prefix>:b:{group}       SET  — 块的副本节点集（`SADD` / `SREM` / `SMEMBERS`）

@@ -11,7 +11,7 @@
 //      mode_switch over signaling with a capability rejection;
 //   6. typed observability folded into ScenarioMetrics by fixed tag buckets.
 //
-// Production dialers are `SignalingTransportDialers::Default(loop, policy)`;
+// Production dialers are `TransportDialers::Default(loop, policy)`;
 // the injected ones below only avoid requiring a second TLS/QUIC server in
 // this local example.
 //
@@ -36,21 +36,21 @@ using uvpp::CancelToken;
 using uvpp::Endpoint;
 using uvpp::Loop;
 using uvpp::MockStream;
-using uvpp::P2pAnswer;
+using uvpp::Answer;
 using uvpp::P2pCandidate;
-using uvpp::P2pCapability;
-using uvpp::P2pCapabilitySet;
-using uvpp::P2pCommit;
-using uvpp::P2pDataMode;
-using uvpp::P2pLocalEnvironment;
-using uvpp::P2pObservedEvent;
-using uvpp::P2pObservedEventType;
-using uvpp::P2pOffer;
-using uvpp::P2pReachability;
-using uvpp::P2pSecurityMode;
+using uvpp::Capability;
+using uvpp::CapabilitySet;
+using uvpp::Commit;
+using uvpp::DataMode;
+using uvpp::LocalEnvironment;
+using uvpp::ObservedEvent;
+using uvpp::ObservedEventType;
+using uvpp::Offer;
+using uvpp::Reachability;
+using uvpp::SecurityMode;
 using uvpp::P2pSelect;
-using uvpp::P2pSelectionPolicy;
-using uvpp::P2pTransport;
+using uvpp::SelectionPolicy;
+using uvpp::Transport;
 using uvpp::Result;
 using uvpp::Stream;
 using uvpp::Task;
@@ -67,27 +67,27 @@ constexpr bool kFecAvailable = true;
 constexpr bool kFecAvailable = false;
 #endif
 
-const char* EventName(P2pObservedEventType t) {
+const char* EventName(ObservedEventType t) {
   switch (t) {
-    case P2pObservedEventType::kStunResult: return "stun";
-    case P2pObservedEventType::kBinderTx: return "binder_tx";
-    case P2pObservedEventType::kBinderRx: return "binder_rx";
-    case P2pObservedEventType::kPunchResult: return "punch";
-    case P2pObservedEventType::kPathProbeSent: return "probe_tx";
-    case P2pObservedEventType::kPathProbeReceived: return "probe_rx";
-    case P2pObservedEventType::kPathProbeTimeout: return "probe_timeout";
-    case P2pObservedEventType::kPathProbeFailed: return "probe_failed";
-    case P2pObservedEventType::kPathProbePmtuFallback: return "pmtu_fallback";
-    case P2pObservedEventType::kNegotiationPhase: return "negotiate_phase";
-    case P2pObservedEventType::kNegotiationSelectedMode: return "selected_mode";
-    case P2pObservedEventType::kModeSwitchRequest: return "switch_request";
-    case P2pObservedEventType::kModeSwitch: return "switch_result";
-    case P2pObservedEventType::kModeSwitchRollback: return "switch_rollback";
-    case P2pObservedEventType::kMigrateResult: return "migrate";
-    case P2pObservedEventType::kSocketPortRotated: return "port_rotated";
-    case P2pObservedEventType::kUdpDrop: return "udp_drop";
-    case P2pObservedEventType::kSignalingError: return "signaling_error";
-    case P2pObservedEventType::kKeepaliveResult: return "keepalive";
+    case ObservedEventType::kStunResult: return "stun";
+    case ObservedEventType::kBinderTx: return "binder_tx";
+    case ObservedEventType::kBinderRx: return "binder_rx";
+    case ObservedEventType::kPunchResult: return "punch";
+    case ObservedEventType::kPathProbeSent: return "probe_tx";
+    case ObservedEventType::kPathProbeReceived: return "probe_rx";
+    case ObservedEventType::kPathProbeTimeout: return "probe_timeout";
+    case ObservedEventType::kPathProbeFailed: return "probe_failed";
+    case ObservedEventType::kPathProbePmtuFallback: return "pmtu_fallback";
+    case ObservedEventType::kNegotiationPhase: return "negotiate_phase";
+    case ObservedEventType::kNegotiationSelectedMode: return "selected_mode";
+    case ObservedEventType::kModeSwitchRequest: return "switch_request";
+    case ObservedEventType::kModeSwitch: return "switch_result";
+    case ObservedEventType::kModeSwitchRollback: return "switch_rollback";
+    case ObservedEventType::kMigrateResult: return "migrate";
+    case ObservedEventType::kSocketPortRotated: return "port_rotated";
+    case ObservedEventType::kUdpDrop: return "udp_drop";
+    case ObservedEventType::kSignalingError: return "signaling_error";
+    case ObservedEventType::kKeepaliveResult: return "keepalive";
   }
   return "event";
 }
@@ -118,8 +118,8 @@ PathProbeAuth MakeAuth(std::uint64_t seed) {
   return auth;
 }
 
-P2pCapability Cap(P2pTransport t, P2pSecurityMode s, bool fec = false, std::uint8_t pref = 0) {
-  P2pCapability c;
+Capability Cap(Transport t, SecurityMode s, bool fec = false, std::uint8_t pref = 0) {
+  Capability c;
   c.transport = t;
   c.security = s;
   c.supports_migration = true;
@@ -128,11 +128,11 @@ P2pCapability Cap(P2pTransport t, P2pSecurityMode s, bool fec = false, std::uint
   return c;
 }
 
-P2pCapabilitySet Caps() {
-  P2pCapabilitySet caps;
-  if (kQuicAvailable) caps.Add(Cap(P2pTransport::kQuic, P2pSecurityMode::kAead, false, 8));
-  caps.Add(Cap(P2pTransport::kKcp, P2pSecurityMode::kAead, kFecAvailable, 6));
-  caps.Add(Cap(P2pTransport::kTcp, P2pSecurityMode::kTransportNative, false, 3));
+CapabilitySet Caps() {
+  CapabilitySet caps;
+  if (kQuicAvailable) caps.Add(Cap(Transport::kQuic, SecurityMode::kAead, false, 8));
+  caps.Add(Cap(Transport::kKcp, SecurityMode::kAead, kFecAvailable, 6));
+  caps.Add(Cap(Transport::kTcp, SecurityMode::kTransportNative, false, 3));
   return caps;
 }
 
@@ -141,15 +141,15 @@ P2pCandidate Cand(std::uint16_t id, unsigned short port, std::uint8_t mask) {
   c.id = id;
   c.endpoint = Endpoint::LoopbackIpv4(port);
   c.transport_mask = mask;
-  c.reachability = P2pReachability::kHost;
+  c.reachability = Reachability::kHost;
   c.direct_public = false;
   c.priority = id;
   c.latency_ms = 5;
   return c;
 }
 
-P2pLocalEnvironment Env() {
-  P2pLocalEnvironment env;
+LocalEnvironment Env() {
+  LocalEnvironment env;
   env.quic_available = kQuicAvailable;
   env.tcp_tls_available = true;
   env.kcp_fec_available = kFecAvailable;
@@ -173,23 +173,23 @@ std::shared_ptr<uvpp::stun::Responder> StartStun(Loop* loop, uvpp::stun::Server*
   return nullptr;
 }
 
-Task<Result<void>> ExerciseSignaling(Loop* loop, P2pEventCallback observer) {
+Task<Result<void>> ExerciseSignaling(Loop* loop, EventCallback observer) {
   signaling::SignalingEndpoint endpoint;
   endpoint.server_id = "local-signaling";
   endpoint.quic_endpoint = Endpoint::LoopbackIpv4(443);
   endpoint.tls_endpoint = Endpoint::LoopbackIpv4(443);
   endpoint.server_name = "localhost";
-  signaling::SignalingRacePolicy policy;
+  signaling::RacePolicy policy;
   policy.connect_timeout = 1s;
   policy.happy_eyeballs_delay = 1ms;
   policy.max_race_rounds = 1;
   policy.backoff_initial = 10ms;
   policy.backoff_max = 50ms;
   std::shared_ptr<MockStream> winner_server;
-  signaling::SignalingTransportDialers dialers;
+  signaling::TransportDialers dialers;
   // Simulated QUIC-TLS dialer (wins at 10ms).
   dialers.quic = [loop, &winner_server](const signaling::SignalingEndpoint&,
-                                        signaling::SignalingTransportKind,
+                                        signaling::TransportKind,
                                         CancelToken token) -> Task<Result<std::shared_ptr<Stream>>> {
     auto s = co_await SleepFor(10ms, token);
     if (!s) co_return uvpp::Error(s.error());
@@ -199,35 +199,35 @@ Task<Result<void>> ExerciseSignaling(Loop* loop, P2pEventCallback observer) {
   };
   // Simulated TCP-TLS dialer (would lose at 60ms, cancelled by the winner).
   dialers.tls_tcp = [](const signaling::SignalingEndpoint&,
-                       signaling::SignalingTransportKind,
+                       signaling::TransportKind,
                        CancelToken token) -> Task<Result<std::shared_ptr<Stream>>> {
     auto s = co_await SleepFor(60ms, token);
     if (!s) co_return uvpp::Error(s.error());
     co_return uvpp::Error(UV_ETIMEDOUT);
   };
-  auto created = signaling::SignalingTransportDialer::Create(loop, endpoint, policy, dialers,
-                                                              std::make_shared<signaling::SignalingTransportCache>());
+  auto created = signaling::TransportDialer::Create(loop, endpoint, policy, dialers,
+                                                              std::make_shared<signaling::TransportCache>());
   if (!created) co_return uvpp::Error(created.error());
   auto dialer = *created;
   auto raced = co_await dialer->Dial();
   if (!raced) co_return uvpp::Error(raced.error());
   std::printf("[1] signaling race: winner=%s quic_wins=%llu tls_wins=%llu cancelled=%llu\n",
-              raced->kind == signaling::SignalingTransportKind::kQuic ? "quic-tls" : "tcp-tls",
+              raced->kind == signaling::TransportKind::kQuic ? "quic-tls" : "tcp-tls",
               static_cast<unsigned long long>(dialer->stats().quic_wins),
               static_cast<unsigned long long>(dialer->stats().tls_tcp_wins),
               static_cast<unsigned long long>(dialer->stats().losing_attempts_cancelled));
   if (!winner_server) co_return uvpp::Error(UV_EPROTO);
 
-  P2pSignalingChannelOptions co;
+  SignalingChannelOptions co;
   co.max_chunk_bytes = 1000;
   co.observer = observer;
-  P2pSignalingChannelOptions so = co;
-  auto client = P2pSignalingChannel::Create(loop, raced->stream, 0x42, co);
-  auto server = P2pSignalingChannel::Create(loop, winner_server, 0x42, so);
+  SignalingChannelOptions so = co;
+  auto client = SignalingChannel::Create(loop, raced->stream, 0x42, co);
+  auto server = SignalingChannel::Create(loop, winner_server, 0x42, so);
   if (!client || !server) co_return uvpp::Error(!client ? client.error() : server.error());
 
-  P2pSignalingMessage identity;
-  identity.kind = P2pSignalingKind::kIdentity;
+  SignalingMessage identity;
+  identity.kind = SignalingKind::kIdentity;
   identity.peer_id = "peer-a";
   identity.token = "ticket-local";
   auto sent = co_await (*client)->Send(identity);
@@ -236,20 +236,20 @@ Task<Result<void>> ExerciseSignaling(Loop* loop, P2pEventCallback observer) {
   if (!recv || !recv->has_value() || (*recv)->peer_id != "peer-a")
     co_return uvpp::Error(UV_EPROTO);
 
-  P2pSignalingMessage index;
-  index.kind = P2pSignalingKind::kResourceIndex;
+  SignalingMessage index;
+  index.kind = SignalingKind::kResourceIndex;
   index.resource_id = "https://cdn.example/f/large-index";
   std::vector<P2pCandidate> candidates;
   for (std::uint16_t i = 1; i <= 8; ++i) {
     candidates.push_back(Cand(i, static_cast<unsigned short>(7000 + i), 0x07));
   }
   for (const auto& c : candidates) {
-    P2pCandidateSignal sig;
+    CandidateSignal sig;
     sig.session_id = 0x42;
     sig.candidate = c;
     auto bytes = uvpp::EncodeP2pCandidateSignal(sig);
     if (!bytes) co_return uvpp::Error(bytes.error());
-    index.extra_tlvs.push_back(P2pTlv{100, 0, *bytes});
+    index.extra_tlvs.push_back(Tlv{100, 0, *bytes});
   }
   index.payload.assign(6000, 'i');
   sent = co_await (*client)->Send(index);
@@ -266,13 +266,13 @@ Task<Result<void>> ExerciseSignaling(Loop* loop, P2pEventCallback observer) {
       reinterpret_cast<const std::uint8_t*>((*got_err)->payload.data()), (*got_err)->payload.size()));
   if (!detail || detail->error_code != UV_ENOENT) co_return uvpp::Error(UV_EPROTO);
 
-  auto ka = signaling::SignalingKeepalive::Create(loop, winner_server,
-                                                  signaling::SignalingTransportKind::kTlsTcp);
+  auto ka = signaling::Keepalive::Create(loop, winner_server,
+                                                  signaling::TransportKind::kTlsTcp);
   if (ka) (*server)->SetKeepalive(*ka);
-  auto ping = co_await (*client)->SendKeepalive(P2pSignalingKeepaliveKind::kPing, 1, 99);
+  auto ping = co_await (*client)->SendKeepalive(SignalingKeepaliveKind::kPing, 1, 99);
   if (!ping) co_return uvpp::Error(ping.error());
-  P2pSignalingMessage tail;
-  tail.kind = P2pSignalingKind::kSchedule;
+  SignalingMessage tail;
+  tail.kind = SignalingKind::kSchedule;
   tail.payload = "done";
   sent = co_await (*client)->Send(tail);
   if (!sent) co_return uvpp::Error(sent.error());
@@ -291,7 +291,7 @@ Task<Result<void>> ExerciseSignaling(Loop* loop, P2pEventCallback observer) {
 }
 
 Task<int> RunExample(Loop* loop, std::shared_ptr<uvpp::transport::ScenarioMetrics> metrics,
-                     P2pEventCallback observer) {
+                     EventCallback observer) {
   std::printf("[0] build: quic=%s kcp=%s fec=%s\n", kQuicAvailable ? "on" : "off",
               "on", kFecAvailable ? "on" : "off");
 
@@ -309,8 +309,8 @@ Task<int> RunExample(Loop* loop, std::shared_ptr<uvpp::transport::ScenarioMetric
       auto bound = co_await (*sc)->Bind(stun_server);
       const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                           std::chrono::steady_clock::now() - t0).count();
-      P2pObservedEvent ev;
-      ev.type = P2pObservedEventType::kStunResult;
+      ObservedEvent ev;
+      ev.type = ObservedEventType::kStunResult;
       ev.duration_us = static_cast<std::uint64_t>(us > 0 ? us : 0);
       if (bound) {
         reflexive = *bound;
@@ -362,7 +362,7 @@ Task<int> RunExample(Loop* loop, std::shared_ptr<uvpp::transport::ScenarioMetric
     pair.path_id = MakeP2pPathId(1, 1);
     pair.local = a->local_endpoint();
     pair.remote = b->local_endpoint();
-    pair.reachability = P2pReachability::kHost;
+    pair.reachability = Reachability::kHost;
     pair.priority = 100;
     auto probed = co_await probe_a->Probe({pair}, {});
     if (!probed) co_return probed.error();
@@ -382,7 +382,7 @@ Task<int> RunExample(Loop* loop, std::shared_ptr<uvpp::transport::ScenarioMetric
   }
 
   // 4) Capability intersection + deterministic selection + machine transcript.
-  P2pOffer offer;
+  Offer offer;
   offer.session_id = 0x42;
   offer.nonce = 0x1122334455667788ull;
   offer.expires_ms = 999999999ull;
@@ -390,11 +390,11 @@ Task<int> RunExample(Loop* loop, std::shared_ptr<uvpp::transport::ScenarioMetric
   offer.key_share = "pub-a";
   offer.capabilities = Caps();
   const std::uint8_t mask = static_cast<std::uint8_t>(
-      uvpp::P2pTransportBit(P2pTransport::kKcp) | uvpp::P2pTransportBit(P2pTransport::kTcp) |
-      (kQuicAvailable ? uvpp::P2pTransportBit(P2pTransport::kQuic) : 0));
+      uvpp::P2pTransportBit(Transport::kKcp) | uvpp::P2pTransportBit(Transport::kTcp) |
+      (kQuicAvailable ? uvpp::P2pTransportBit(Transport::kQuic) : 0));
   offer.candidates.push_back(Cand(1, 0, mask));
   offer.modes = uvpp::P2pSupportedDataModes(offer.capabilities, Env());
-  P2pAnswer answer;
+  Answer answer;
   answer.session_id = offer.session_id;
   answer.nonce = offer.nonce;
   answer.local_peer_id = "peer-b";
@@ -402,7 +402,7 @@ Task<int> RunExample(Loop* loop, std::shared_ptr<uvpp::transport::ScenarioMetric
   answer.capabilities = Caps();
   answer.candidates.push_back(Cand(9, 0, mask));
   answer.modes = uvpp::P2pSupportedDataModes(answer.capabilities, Env());
-  auto selection = uvpp::SelectP2pPath(offer, answer, P2pSelectionPolicy{}, Env());
+  auto selection = uvpp::SelectP2pPath(offer, answer, SelectionPolicy{}, Env());
   if (!selection) co_return selection.error();
   std::printf("[4] selection: mode=%u transport=%u security=%u path_id=%u\n",
               static_cast<unsigned>(selection->mode), static_cast<unsigned>(selection->transport),
@@ -415,8 +415,8 @@ Task<int> RunExample(Loop* loop, std::shared_ptr<uvpp::transport::ScenarioMetric
   select.path_id = selection->path_id;
   select.local_candidate_id = selection->local_candidate_id;
   select.remote_candidate_id = selection->remote_candidate_id;
-  auto initiator = P2pNegotiationMachine::Create(offer.session_id, true);
-  auto responder_m = P2pNegotiationMachine::Create(offer.session_id, false);
+  auto initiator = NegotiationMachine::Create(offer.session_id, true);
+  auto responder_m = NegotiationMachine::Create(offer.session_id, false);
   if (!initiator || !responder_m)
     co_return(!initiator ? initiator.error() : responder_m.error());
   (*initiator)->SetObserver(observer);
@@ -425,7 +425,7 @@ Task<int> RunExample(Loop* loop, std::shared_ptr<uvpp::transport::ScenarioMetric
       !(*responder_m)->SendAnswer(answer) || !(*initiator)->ReceiveAnswer(answer) ||
       !(*initiator)->SendSelect(select) || !(*responder_m)->ReceiveSelect(select))
     co_return UV_EPROTO;
-  P2pCommit commit;
+  Commit commit;
   commit.session_id = offer.session_id;
   commit.mode = selection->mode;
   commit.transport = selection->transport;
@@ -443,9 +443,9 @@ Task<int> RunExample(Loop* loop, std::shared_ptr<uvpp::transport::ScenarioMetric
   // 5) Adaptive hysteresis (policy-level across all three modes) + coordinated switch.
   const std::uint8_t all = uvpp::kP2pModeBitQuicCipher | uvpp::kP2pModeBitKcpCipher |
                            uvpp::kP2pModeBitKcpCipherFec;
-  P2pAdaptiveModeController ctl(P2pDataMode::kQuicCipher, all, 0);
+  AdaptiveModeController ctl(DataMode::kQuicCipher, all, 0);
   auto sample = [](double loss, double jitter) {
-    P2pLinkMetrics m;
+    LinkMetrics m;
     m.loss_percent = loss;
     m.jitter_ms = jitter;
     m.rtt_ms = 24.0;
@@ -456,7 +456,7 @@ Task<int> RunExample(Loop* loop, std::shared_ptr<uvpp::transport::ScenarioMetric
   if (weak.should_switch) ctl.ApplyMode(weak.target_mode, t);
   auto severe = ctl.OnMetrics(sample(24.0, 20.0), t += 6000);
   if (severe.should_switch) ctl.ApplyMode(severe.target_mode, t);
-  P2pModeSwitchDecision back;
+  ModeSwitchDecision back;
   for (int i = 0; i < 12; ++i) {
     back = ctl.OnMetrics(sample(1.0, 8.0), t += 1000);
     if (back.should_switch) {
@@ -467,8 +467,8 @@ Task<int> RunExample(Loop* loop, std::shared_ptr<uvpp::transport::ScenarioMetric
   std::printf("[5] adaptive: weak->%u severe->%u return->%u final=%u\n",
               static_cast<unsigned>(weak.target_mode), static_cast<unsigned>(severe.target_mode),
               static_cast<unsigned>(back.target_mode), static_cast<unsigned>(ctl.current_mode()));
-  P2pObservedEvent sel_ev;
-  sel_ev.type = P2pObservedEventType::kNegotiationSelectedMode;
+  ObservedEvent sel_ev;
+  sel_ev.type = ObservedEventType::kNegotiationSelectedMode;
   sel_ev.success = true;
   sel_ev.value = static_cast<std::uint32_t>(selection->mode);
   sel_ev.target = static_cast<std::uint32_t>(selection->security);
@@ -476,11 +476,11 @@ Task<int> RunExample(Loop* loop, std::shared_ptr<uvpp::transport::ScenarioMetric
 
   const std::uint8_t common = static_cast<std::uint8_t>(
       uvpp::kP2pModeBitKcpCipher | (kFecAvailable ? uvpp::kP2pModeBitKcpCipherFec : 0));
-  P2pModeCoordinator offerer(P2pModeCoordinatorRole::kOfferer, P2pDataMode::kKcpCipher, common, 0);
-  P2pModeCoordinator answerer(P2pModeCoordinatorRole::kAnswerer, P2pDataMode::kKcpCipher, common, 0);
+  ModeCoordinator offerer(ModeCoordinatorRole::kOfferer, DataMode::kKcpCipher, common, 0);
+  ModeCoordinator answerer(ModeCoordinatorRole::kAnswerer, DataMode::kKcpCipher, common, 0);
   offerer.SetObserver(observer);
   answerer.SetObserver(observer);
-  const P2pDataMode target = kFecAvailable ? P2pDataMode::kKcpCipherFec : P2pDataMode::kKcpCipher;
+  const DataMode target = kFecAvailable ? DataMode::kKcpCipherFec : DataMode::kKcpCipher;
   if (target != offerer.active_mode()) {
     bool accepted = false;
     auto req = offerer.BeginSwitch(target, 10000, 4);
@@ -496,9 +496,9 @@ Task<int> RunExample(Loop* loop, std::shared_ptr<uvpp::transport::ScenarioMetric
                 static_cast<unsigned>(offerer.active_mode()));
   } else {
     // Show capability rejection explicitly when FEC is compiled out.
-    P2pModeSwitchMessage req;
-    req.kind = P2pModeSwitchKind::kRequest;
-    req.target_mode = P2pDataMode::kKcpCipherFec;
+    ModeSwitchMessage req;
+    req.kind = ModeSwitchKind::kRequest;
+    req.target_mode = DataMode::kKcpCipherFec;
     req.epoch = 1;
     auto rej = answerer.HandleRequest(req, 10001);
     std::printf("[5] mode_switch rejected accepted=%d error=%d\n", rej.accepted ? 1 : 0,
@@ -524,7 +524,7 @@ Task<int> RunExample(Loop* loop, std::shared_ptr<uvpp::transport::ScenarioMetric
 }
 
 Task<void> RunAndStop(Loop* loop, std::shared_ptr<uvpp::transport::ScenarioMetrics> metrics,
-                      P2pEventCallback observer, int* status) {
+                      EventCallback observer, int* status) {
   *status = co_await RunExample(loop, metrics, observer);
   loop->Stop();
 }
@@ -538,7 +538,7 @@ int main() {
   if (!created) return 1;
   auto metrics = *created;
   auto bridge = MakeP2pScenarioMetricsCallback(metrics);
-  P2pEventCallback observer = [bridge](const P2pObservedEvent& ev) {
+  EventCallback observer = [bridge](const ObservedEvent& ev) {
     std::printf("  event: %-16s ok=%d value=%u target=%u status=%d\n", EventName(ev.type),
                 ev.success ? 1 : 0, ev.value, ev.target, ev.status);
     if (bridge) bridge(ev);

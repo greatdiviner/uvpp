@@ -19,6 +19,7 @@
 #include <uvpp/store/redis/redis_connection.h>
 #include <uvpp/store/redis/redis_timeout.h>
 #include <uvpp/transport/tls.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #if defined(UVPP_HAS_TLS)
 #include "test_tls_certificate.h"

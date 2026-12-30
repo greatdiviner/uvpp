@@ -20,6 +20,7 @@
 #include <uvpp/core/task.h>
 #include <uvpp/store/redis/redis_connection.h>
 #include <uvpp/transport/tcp.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include <chrono>
 #include <cstddef>

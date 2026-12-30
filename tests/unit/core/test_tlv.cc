@@ -63,8 +63,8 @@ UVPP_TEST(tlv, protocol_tag_boundary) {
   const std::string body = Body({{0xff, "a"}, {0x100, "b"}});
   auto map = Map::Parse(body);
   CHECK(map.has_value());
-  CHECK((*map).Find(0xff)->is_protocol_tag());
-  CHECK(!(*map).Find(0x100)->is_protocol_tag());
+  CHECK((*map).Find(0xff)->IsProtocolTag());
+  CHECK(!(*map).Find(0x100)->IsProtocolTag());
   CHECK_EQ(uvpp::tlv::kProtocolTagMax, 0xffu);
 }
 

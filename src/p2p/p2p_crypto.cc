@@ -92,7 +92,7 @@ Result<Bytes32> HkdfExpandRaw(const Bytes32& prk, std::string_view label,
 
 }  // namespace
 
-Result<P2pX25519KeyPair> GenerateP2pX25519KeyPair() {
+Result<X25519KeyPair> GenerateP2pX25519KeyPair() {
   std::array<std::uint8_t, kP2pX25519KeyBytes> priv{};
   if (RAND_bytes(priv.data(), static_cast<int>(priv.size())) != 1) return Error(UV_EIO);
   EVP_PKEY* pkey =
@@ -103,7 +103,7 @@ Result<P2pX25519KeyPair> GenerateP2pX25519KeyPair() {
   const int ok = EVP_PKEY_get_raw_public_key(pkey, pub.data(), &pub_len);
   EVP_PKEY_free(pkey);
   if (ok != 1 || pub_len != pub.size()) return Error(UV_EIO);
-  P2pX25519KeyPair pair;
+  X25519KeyPair pair;
   pair.private_key.assign(reinterpret_cast<const char*>(priv.data()), priv.size());
   pair.public_key.assign(reinterpret_cast<const char*>(pub.data()), pub.size());
   return pair;
@@ -151,9 +151,9 @@ Result<std::string> DeriveP2pX25519SharedSecret(
 }
 
 Result<std::string> EncodeUvnpTranscriptV2(
-    const P2pOffer& offer, const P2pAnswer& answer,
-    std::span<const P2pCandidateSignal> candidates, const P2pSelect& select,
-    const P2pCommit& commit) {
+    const Offer& offer, const Answer& answer,
+    std::span<const CandidateSignal> candidates, const P2pSelect& select,
+    const Commit& commit) {
 #if defined(UVPP_HAS_P2P_PROTOBUF_WIRE) && UVPP_HAS_P2P_PROTOBUF_WIRE
   // Encode each message as its complete v2 UVNP packet and length-prefix it.
   auto enc_offer = EncodeUvnpNegotiationPacket(offer);
@@ -194,7 +194,7 @@ Result<std::string> EncodeUvnpTranscriptV2(
 #endif
 }
 
-Result<P2pKeySchedule> DeriveP2pKeySchedule(const P2pKeyScheduleInput& input) {
+Result<KeySchedule> DeriveP2pKeySchedule(const KeyScheduleInput& input) {
   if (input.transcript.empty() || input.session_id == 0 ||
       input.local_private_key.size() != kP2pX25519KeyBytes ||
       input.peer_public_key.size() != kP2pX25519KeyBytes) {
@@ -235,7 +235,7 @@ Result<P2pKeySchedule> DeriveP2pKeySchedule(const P2pKeyScheduleInput& input) {
                                      ikm.size()));
   if (!prk) return Error(prk.error());
 
-  P2pKeySchedule out;
+  KeySchedule out;
   out.transcript_hash = *transcript_hash;
   const std::array<std::uint8_t, 0> no_context{};
   auto derive = [&](std::string_view label, Bytes32* dst) -> Result<void> {
@@ -260,7 +260,7 @@ Result<P2pKeySchedule> DeriveP2pKeySchedule(const P2pKeyScheduleInput& input) {
   return out;
 }
 
-Result<void> VerifyP2pConfirmTag(const P2pKeySchedule& schedule,
+Result<void> VerifyP2pConfirmTag(const KeySchedule& schedule,
                                  std::span<const std::uint8_t> peer_tag) {
   if (peer_tag.size() != schedule.confirm_tag.size()) return Error(UV_EACCES);
   if (CRYPTO_memcmp(peer_tag.data(), schedule.confirm_tag.data(), peer_tag.size()) != 0) {
@@ -295,15 +295,15 @@ p2p::PathProbeAuth MakeP2pPathProbeAuth(std::span<const std::uint8_t> path_key) 
 
 #if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
 
-Result<std::shared_ptr<P2pAeadAuthProvider>> P2pAeadAuthProvider::Create(
+Result<std::shared_ptr<AeadAuthProvider>> AeadAuthProvider::Create(
     std::span<const std::uint8_t> base_key) {
   if (base_key.size() != kP2pKeyBytes) return Error(UV_EINVAL);
   std::array<std::uint8_t, kP2pKeyBytes> key{};
   std::memcpy(key.data(), base_key.data(), key.size());
-  return std::shared_ptr<P2pAeadAuthProvider>(new P2pAeadAuthProvider(key));
+  return std::shared_ptr<AeadAuthProvider>(new AeadAuthProvider(key));
 }
 
-Result<std::string> P2pAeadAuthProvider::DeriveKey(std::string_view session_token) const {
+Result<std::string> AeadAuthProvider::DeriveKey(std::string_view session_token) const {
   if (session_token.empty() || session_token.size() > 4096) return Error(UV_EACCES);
   auto salt = Sha256(std::span<const std::uint8_t>(
       reinterpret_cast<const std::uint8_t*>(session_token.data()), session_token.size()));
@@ -317,7 +317,7 @@ Result<std::string> P2pAeadAuthProvider::DeriveKey(std::string_view session_toke
   return std::string(reinterpret_cast<const char*>(out->data()), out->size());
 }
 
-Result<std::string> P2pAeadAuthProvider::Seal(std::span<const std::uint8_t> plaintext,
+Result<std::string> AeadAuthProvider::Seal(std::span<const std::uint8_t> plaintext,
                                               std::string_view key,
                                               std::string_view aad) const {
   if (key.size() != kP2pKeyBytes) return Error(UV_EINVAL);
@@ -358,7 +358,7 @@ Result<std::string> P2pAeadAuthProvider::Seal(std::span<const std::uint8_t> plai
   return result;
 }
 
-Result<std::string> P2pAeadAuthProvider::Open(std::span<const std::uint8_t> sealed,
+Result<std::string> AeadAuthProvider::Open(std::span<const std::uint8_t> sealed,
                                               std::string_view key,
                                               std::string_view aad) const {
   if (key.size() != kP2pKeyBytes) return Error(UV_EINVAL);

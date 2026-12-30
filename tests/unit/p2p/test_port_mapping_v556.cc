@@ -50,7 +50,7 @@ UVPP_TEST(port_mapping_v556, local_ipv6_returns_explicit_bind) {
   CHECK_EQ(thread.Start(), 0);
   std::shared_ptr<uvpp::p2p::Socket> socket;
   thread.RunInLoopSync([&]() {
-    uvpp::p2p::P2pOptions options;
+    uvpp::p2p::Options options;
     options.bind = Endpoint::LoopbackIpv6(0);
     auto created = uvpp::p2p::Socket::Create(thread.loop(), options);
     CHECK_TRUE(static_cast<bool>(created));
@@ -84,7 +84,7 @@ UVPP_TEST(port_mapping_v556, local_ipv6_returns_explicit_bind) {
   // 显式绑定 `[::1]:0` → 原样返回，端口仍是 0。
   CHECK_EQ(outcome.family.get(), static_cast<int>(AF_INET6));
   CHECK_EQ(outcome.address_class.get(),
-           static_cast<int>(uvpp::p2p::ipv6_address_class::kLoopback));
+           static_cast<int>(uvpp::p2p::Ipv6AddressClass::kLoopback));
   CHECK_EQ(outcome.port.get(), 0);
 
   thread.RunInLoopSync([&]() { socket.reset(); });
@@ -97,7 +97,7 @@ UVPP_TEST(port_mapping_v556, local_ipv6_probe_yields_usable_or_fails) {
   CHECK_EQ(thread.Start(), 0);
   std::shared_ptr<uvpp::p2p::Socket> socket;
   thread.RunInLoopSync([&]() {
-    uvpp::p2p::P2pOptions options;
+    uvpp::p2p::Options options;
     options.bind = Endpoint::LoopbackIpv4(0);  // 没绑具体 IPv6 → 走路由表探测
     auto created = uvpp::p2p::Socket::Create(thread.loop(), options);
     CHECK_TRUE(static_cast<bool>(created));
@@ -129,9 +129,9 @@ UVPP_TEST(port_mapping_v556, local_ipv6_probe_yields_usable_or_fails) {
 
   if (outcome.status.get() == 0) {
     CHECK_EQ(outcome.family.get(), static_cast<int>(AF_INET6));
-    const auto cls = static_cast<uvpp::p2p::ipv6_address_class>(outcome.address_class.get());
-    const bool usable = cls == uvpp::p2p::ipv6_address_class::kGlobalUnicast ||
-                        cls == uvpp::p2p::ipv6_address_class::kUniqueLocal;
+    const auto cls = static_cast<uvpp::p2p::Ipv6AddressClass>(outcome.address_class.get());
+    const bool usable = cls == uvpp::p2p::Ipv6AddressClass::kGlobalUnicast ||
+                        cls == uvpp::p2p::Ipv6AddressClass::kUniqueLocal;
     CHECK_TRUE(usable);
   } else {
     // 这台机器没有 IPv6 出口时，必须是一个说得清的负错误码，不能静默给个不可用地址。
@@ -154,7 +154,7 @@ UVPP_TEST(port_mapping_v556, map_pinhole_auto_honors_cancel) {
   CHECK_EQ(thread.Start(), 0);
   std::shared_ptr<uvpp::p2p::Socket> socket;
   thread.RunInLoopSync([&]() {
-    uvpp::p2p::P2pOptions options;
+    uvpp::p2p::Options options;
     options.bind = Endpoint::LoopbackIpv4(0);
     auto created = uvpp::p2p::Socket::Create(thread.loop(), options);
     CHECK_TRUE(static_cast<bool>(created));
@@ -176,7 +176,7 @@ UVPP_TEST(port_mapping_v556, map_pinhole_auto_honors_cancel) {
   thread.RunInLoopSync([&]() {
     UVPP_GO(thread.loop(), [](std::shared_ptr<uvpp::p2p::Socket> s, uvpp::CancelToken token,
                               Outcome* out) -> Task<void> {
-      port_mapper_options options;
+      PortMapperOptions options;
       auto mapped = co_await s->MapPinholeAuto(std::move(options), token);
       if (!mapped) {
         out->status = mapped.error();
@@ -198,7 +198,7 @@ UVPP_TEST(port_mapping_v556, map_pinhole_auto_probe_target_family_gate) {
   CHECK_EQ(thread.Start(), 0);
   std::shared_ptr<uvpp::p2p::Socket> socket;
   thread.RunInLoopSync([&]() {
-    uvpp::p2p::P2pOptions options;
+    uvpp::p2p::Options options;
     options.bind = Endpoint::LoopbackIpv4(0);
     auto created = uvpp::p2p::Socket::Create(thread.loop(), options);
     CHECK_TRUE(static_cast<bool>(created));
@@ -216,7 +216,7 @@ UVPP_TEST(port_mapping_v556, map_pinhole_auto_probe_target_family_gate) {
   Outcome outcome;
   thread.RunInLoopSync([&]() {
     UVPP_GO(thread.loop(), [](std::shared_ptr<uvpp::p2p::Socket> s, Outcome* out) -> Task<void> {
-      port_mapper_options options;
+      PortMapperOptions options;
       options.ipv6_probe_target = Endpoint::LoopbackIpv4(53);  // 故意给成 IPv4
       auto mapped = co_await s->MapPinholeAuto(std::move(options), uvpp::CancelToken{});
       if (!mapped) {

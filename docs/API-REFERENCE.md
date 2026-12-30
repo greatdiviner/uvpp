@@ -2,6 +2,14 @@
 
 这是 [中文 README](../README.zh-CN.md) 的完整版：逐模块的类型、线程约束与示例。入口与选型请先看 [README](../README.md)（英文）或 [中文 README](../README.zh-CN.md)。本文为中文。
 
+## v6.0.0 迁移要点
+
+- 公共头拆分：`signaling/signaling.h`、`core/go.h`、`core/cache.h` 变为伞头，按需包含子头即可，旧包含方式仍可用。
+- `Endpoint` 头文件改为 `<uvpp/core/endpoint.h>`；TCP/Pipe 流适配器与协程 connect/accept awaiter 位于
+  `<uvpp/transport/tcp_stream.h>`、`<uvpp/transport/pipe_stream.h>`。
+- 类型名统一 PascalCase、选项结构统一 `*Options`、模块前缀去重；旧名以 `[[deprecated("use New")]]` 别名保留。
+- 完整逐项列表见根目录 `CHANGELOG.md` 的 6.0.0 条目与 `docs/LAYOUT-MAP.md`。
+
 ## 错误处理：只有错误码
 
 ```cpp
@@ -1579,7 +1587,7 @@ client->Connect(uvpp::Pipe::Name("uvpp-demo"), [](int status) { /* status < 0 �
 
 | 开关 | 宏 | 能力 |
 | --- | --- | --- |
-| `UVPP_DISCOVERY` | `UVPP_HAS_DISCOVERY` | `transport::Discovery`：`NodeProvider` 抽象（静态/回调/DNS），不可变节点快照、版本与 observer、失败保留旧值 |
+| `UVPP_DISCOVERY` | `UVPP_HAS_DISCOVERY` | `signaling::Discovery`（兼容别名 `transport::Discovery`）：`NodeProvider` 抽象（静态/回调/DNS），不可变节点快照、版本与 observer、失败保留旧值 |
 | `UVPP_TAP` | `UVPP_HAS_TAP` | `tap::Tap` 流装饰器：默认关闭纯透传，确定性采样、字节预算截断、按 `ConnectionTag` 过滤 |
 | `UVPP_SIGNAL_CHANNEL` | `UVPP_HAS_SIGNAL_CHANNEL` | `channel::StreamChannel`（4 字节大端长度前缀，可靠/复用）与 `channel::DatagramChannel`（UDP + 有界入站队列） |
 | `UVPP_RPC` | `UVPP_HAS_RPC` | `rpc::Client`/`rpc::Server`：请求-响应、单向通知、超时与取消传播，可运行在 TCP 或 P2P `Mux` 流上 |
@@ -2770,7 +2778,7 @@ find_package(uvpp 5.0 REQUIRED)
 target_link_libraries(app PRIVATE uvpp::uvpp)
 ```
 
-按需包含的三种粒度（从大到小）：`#include <uvpp/uvpp.h>`（全部模块）、`#include <uvpp/<module>.h>`（单模块伞头，例如 `#include <uvpp/transport.h>`）、`#include <uvpp/<module>/<name>.h>`（单个头，例如 `#include <uvpp/core/loop.h>`）。注意根目录 `<uvpp/transport.h>` 是模块伞头，具体类型头是 `<uvpp/transport/transport.h>`；`<uvpp/p2p.h>` 与 `<uvpp/p2p/p2p.h>` 同理。
+按需包含的三种粒度（从大到小）：`#include <uvpp/uvpp.h>`（全部模块）、`#include <uvpp/<module>.h>`（单模块伞头，例如 `#include <uvpp/transport.h>`）、`#include <uvpp/<module>/<name>.h>`（单个头，例如 `#include <uvpp/core/loop.h>`）。注意根目录 `<uvpp/transport.h>` 是模块伞头，具体类型头分散在 `<uvpp/transport/<name>.h>`；`<uvpp/p2p.h>` 与 `<uvpp/p2p/p2p.h>` 同理。
 
 `include/uvpp/<module>/detail/` 是装出来的实现细节，不是 API 承诺，别在业务代码里直接 include。
 

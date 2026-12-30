@@ -261,7 +261,7 @@ bool MemoryAccessPeerAuthenticator::HasPeer(std::string_view peer_id) const {
 }
 
 Task<AccessAuthDecision> MemoryAccessPeerAuthenticator::Authenticate(
-    const wire::RegisterRequest& request, const wire::SignalingHeader& /*header*/) {
+    const wire::RegisterRequest& request, const wire::Header& /*header*/) {
   AccessAuthDecision decision;
   if (request.credential.empty()) {
     decision.error = wire::ErrorCode::kPeerAuthFailed;
@@ -433,9 +433,9 @@ struct AccessSessionService::Impl {
 
   Result<void> SendTyped(const std::shared_ptr<AccessConnection>& connection,
                          ConnectionState& state, wire::PacketType type,
-                         const wire::SignalingHeader& request_header,
+                         const wire::Header& request_header,
                          std::uint64_t session_id, std::string payload) const {
-    wire::SignalingPacket packet;
+    wire::Packet packet;
     auto& header = packet.header;
     header.packet_id = state.next_packet_id++;
     header.version = wire::kProtocolVersion;
@@ -453,7 +453,7 @@ struct AccessSessionService::Impl {
   }
 
   void SendFailure(const std::shared_ptr<AccessConnection>& connection,
-                   const wire::SignalingHeader& request_header, wire::ErrorCode code,
+                   const wire::Header& request_header, wire::ErrorCode code,
                    std::string message, bool retryable = false,
                    std::uint32_t retry_after_ms = 0, bool close_after_flush = false) {
     BumpError(code);
@@ -537,7 +537,7 @@ Result<std::shared_ptr<AccessSessionService>> AccessSessionService::Create(
 AccessPacketHandler AccessSessionService::Handler() {
   std::weak_ptr<AccessSessionService> weak = shared_from_this();
   return [weak](std::shared_ptr<AccessConnection> connection,
-                wire::SignalingPacket packet) -> Task<void> {
+                wire::Packet packet) -> Task<void> {
     auto self = weak.lock();
     if (!self) {
       co_return;
@@ -547,7 +547,7 @@ AccessPacketHandler AccessSessionService::Handler() {
 }
 
 Task<void> AccessSessionService::Handle(std::shared_ptr<AccessConnection> connection,
-                                        wire::SignalingPacket packet) {
+                                        wire::Packet packet) {
   if (!connection || !impl_) {
     co_return;
   }

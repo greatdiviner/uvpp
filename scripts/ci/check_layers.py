@@ -9,7 +9,92 @@ import argparse, re, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-MODULES = {'core': ['async', 'buffer', 'cache', 'cancel', 'clock', 'codec', 'combinators', 'config', 'context', 'coro_io', 'error', 'export', 'go', 'handle', 'hash', 'loop', 'loop_pool', 'loop_thread', 'mock_stream', 'phases', 'poll', 'result', 'select', 'signal', 'stall', 'store', 'stream', 'task', 'timer', 'tlv', 'util', 'work'], 'platform': ['dns', 'fs', 'interface', 'os', 'process', 'random', 'resolve', 'socket_options', 'url'], 'transport': ['connection_state', 'datagram', 'dialer', 'dtls', 'endpoint', 'kcp', 'kcp_auth', 'kcp_migration', 'kcp_stream', 'kcp_v2', 'path_mtu', 'pipe', 'quic', 'service', 'stream_client', 'stream_server', 'tcp', 'tls', 'transport', 'transport_address', 'transport_context', 'transport_manager', 'transport_node', 'transport_router', 'transports', 'udp'], 'web': ['compress', 'filter', 'http', 'http_client', 'http_pool', 'http_server', 'http_service', 'websocket', 'ws_client'], 'p2p': ['ice', 'nat', 'p2p', 'p2p_crypto', 'p2p_kcp', 'p2p_metrics', 'p2p_mux', 'p2p_negotiate', 'p2p_path', 'p2p_scenario_metrics', 'p2p_signaling_wire', 'p2p_socket_group', 'p2p_transport', 'p2p_udp', 'p2p_wire', 'stun', 'turn'], 'signaling': ['access', 'access_session', 'endpoint_list', 'discovery', 'signal_channel', 'signaling', 'signaling_catalog', 'signaling_cluster', 'signaling_negotiate', 'signaling_ops', 'push_delivery', 'signaling_policy', 'signaling_query', 'signaling_race', 'signaling_router', 'signaling_transport', 'signaling_wire', 'signaling_wire_proto', 'signaling_wss'], 'pcdn': ['block', 'deploy_task', 'heat', 'pcdn_scheduler', 'pcdn_server', 'piece', 'resource', 'transfer'], 'resilience': ['bandwidth_estimator', 'circuit_breaker', 'fec', 'probe', 'quality', 'rate_limit', 'tap', 'throttle'], 'observability': ['log', 'metric_sink', 'metrics', 'trace'], 'rpc': ['rpc', 'rpc_envelope'], 'registry': ['event', 'lease', 'node_info', 'node_provider', 'options', 'redis_store', 'registry', 'store', 'wire_proto'], 'config': ['config', 'options', 'pg_store', 'redis_cache', 'wire_proto'], 'store': [], 'integrations': [], 'proto': ['envelope', 'registry']}
+MODULES = {
+    'core': [
+        'async', 'buffer', 'cache', 'cache/arc', 'cache/common', 'cache/fifo',
+        'cache/frequency_sketch', 'cache/lfu', 'cache/lru', 'cache/slru', 'cache/wtenylfu',
+        'cancel', 'clock', 'codec', 'combinators', 'config', 'context', 'coro_io',
+        'detail/codec/container', 'detail/codec/primitive', 'detail/codec/primitive_c',
+        'detail/codec/reader', 'detail/codec/writer', 'detail/endian', 'detail/frame_pool',
+        'detail/handle_core', 'detail/loop_child', 'detail/sha256_accel', 'detail/sha256_scalar',
+        'detail/signal_slot', 'detail/stream_state', 'endpoint', 'error', 'export', 'go',
+        'go/channel', 'go/detail', 'go/sync', 'go/ticker', 'handle', 'hash', 'loop', 'loop_pool',
+        'loop_thread', 'mock_stream', 'phases', 'poll', 'result', 'select', 'signal', 'stall',
+        'store', 'stream', 'task', 'timer', 'tlv', 'util', 'util/codec', 'work',
+    ],
+    'platform': [
+        'detail/resolve_backend', 'detail/resolve_job', 'dns', 'fs', 'interface', 'os', 'process',
+        'random', 'resolve', 'socket_options', 'url',
+    ],
+    'transport': [
+        'access_policy', 'address', 'capabilities', 'connection_state', 'context', 'datagram',
+        'detail/accept_slot', 'dialer', 'dtls', 'kcp', 'kcp_auth', 'kcp_migration', 'kcp_stream',
+        'kcp_v2', 'kind', 'manager', 'metrics', 'migration', 'node', 'path_mtu', 'path_set',
+        'pipe', 'pipe_stream', 'qos_policy', 'security_profile', 'service', 'stream_adapter',
+        'stream_client', 'stream_server', 'tcp', 'tcp_stream', 'tls', 'transport_router',
+        'transports', 'udp',
+    ],
+    'web': [
+        'compress', 'filter', 'http', 'http_client', 'http_content', 'http_pool', 'http_server',
+        'http_service', 'websocket', 'ws_client',
+    ],
+    'p2p': [
+        'ice', 'ip_capability', 'nat', 'nat_discovery', 'nat_gateway', 'nat_upnp',
+        'ngtcp2_backend', 'p2p', 'p2p_crypto', 'p2p_kcp', 'p2p_metrics', 'p2p_mux',
+        'p2p_negotiate', 'p2p_path', 'p2p_scenario_metrics', 'p2p_signaling_wire',
+        'p2p_socket_group', 'p2p_transport', 'p2p_udp', 'p2p_wire', 'picoquic_backend',
+        'port_mapper', 'stun', 'stun_server', 'turn',
+    ],
+    'signaling': [
+        'access', 'access_session', 'auth', 'client', 'discovery', 'endpoint_list', 'protocol',
+        'push_delivery', 'server', 'service', 'signal_channel', 'signaling', 'signaling_catalog',
+        'signaling_cluster', 'signaling_negotiate', 'signaling_ops', 'signaling_policy',
+        'signaling_query', 'signaling_race', 'signaling_router', 'signaling_transport',
+        'signaling_wire', 'signaling_wire_proto', 'signaling_wss', 'store',
+    ],
+    'pcdn': [
+        'block', 'cache_source', 'deploy_dispatcher', 'deploy_task', 'heat', 'pcdn_scheduler',
+        'pcdn_server', 'piece', 'resource', 'resource/catalog', 'resource/data_plane',
+        'resource/deploy', 'resource/deploy_wire_proto', 'resource/downloader', 'resource/file_id',
+        'resource/heat_aggregate', 'resource/heat_pg_rollup', 'resource/heat_redis_staging',
+        'resource/heat_wire_proto', 'resource/index_pg_store', 'resource/index_redis_cache',
+        'resource/index_service', 'resource/layout', 'resource/observability', 'resource/pg_port',
+        'resource/planner', 'resource/query', 'resource/redis_executor', 'resource/redis_index',
+        'resource/resource_codec', 'resource/resource_protocol', 'resource/rollout',
+        'resource/security', 'resource/wire_proto', 'task_pg_store', 'task_redis_queue',
+        'transfer', 'transfer/piece_source', 'transfer/range',
+    ],
+    'resilience': [
+        'bandwidth_estimator', 'circuit_breaker', 'fec', 'probe', 'quality', 'rate_limit', 'tap',
+        'throttle',
+    ],
+    'observability': [
+        'log', 'log_format', 'log_route', 'log_sinks', 'metric_sink', 'metrics', 'trace',
+    ],
+    'rpc': [
+        'rpc', 'rpc_envelope',
+    ],
+    'registry': [
+        'event', 'lease', 'node_info', 'node_provider', 'options', 'redis_store', 'registry',
+        'store', 'wire_proto',
+    ],
+    'config': [
+        'config', 'options', 'pg_store', 'redis_cache', 'wire_proto',
+    ],
+    'store': [
+        'postgres/pg_client', 'postgres/pg_connection', 'postgres/pg_error', 'postgres/pg_param',
+        'postgres/pg_pool', 'postgres/pg_result', 'postgres/pg_timeout', 'redis/redis_client',
+        'redis/redis_connection', 'redis/redis_error', 'redis/redis_pool', 'redis/redis_resp',
+        'redis/redis_subscriber', 'redis/redis_timeout',
+    ],
+    'integrations': [
+        'consul_client', 'es_client', 'http_error', 'json_scan', 'pb', 'prom_remote_write',
+        's3_client', 'sigv4', 'snappy',
+    ],
+    'proto': [
+        'envelope', 'registry',
+    ],
+}
 ROOT_ALLOWED = {"uvpp.h", "version.h"} | {f"{m}.h" for m in MODULES}
 ROOT_UMBRELLAS = {f"{m}.h": m for m in MODULES}
 DEPENDENCIES = {
@@ -38,8 +123,7 @@ DEPENDENCIES = {
 # already existed in the monolithic tree and are tracked for later cleanup.
 # Any NEW cross-module dependency fails this check.
 GRANDFATHERED = {
-    "include/uvpp/core/coro_io.h": ['platform', 'transport'],
-    "include/uvpp/core/stream.h": ['transport'],
+    "include/uvpp/core/coro_io.h": ['platform'],
     "include/uvpp/pcdn/pcdn_server.h": ['resilience'],
     "include/uvpp/platform/interface.h": ['transport'],
     "include/uvpp/signaling/signaling_catalog.h": ['resilience'],
@@ -49,7 +133,6 @@ GRANDFATHERED = {
     "include/uvpp/transport/manager.h": ['resilience'],
     "include/uvpp/transport/qos_policy.h": ['resilience'],
     "include/uvpp/transport/stream_adapter.h": ['p2p', 'web'],
-    "include/uvpp/transport/transport.h": ['signaling'],
     "include/uvpp/transport/transport_router.h": ['resilience'],
     "include/uvpp/transport/transports.h": ['web'],
     "src/core/handle.cc": ['pcdn'],
@@ -63,9 +146,15 @@ GRANDFATHERED = {
     "src/transport/address.cc": ['p2p'],
     "src/transport/migration.cc": ['p2p'],
     "tests/unit/core/test_config.cc": ['signaling'],
-    "tests/unit/transport/observability_test.cc": ['rpc'],
-    "tests/unit/transport/plugins_test.cc": ['p2p'],
-    "tests/unit/transport/stream_adapter_test.cc": ['p2p'],
+    "tests/unit/core/test_api_surface.cc": ['transport'],
+    "tests/unit/core/test_codec.cc": ['transport'],
+    "tests/unit/core/test_coro.cc": ['transport'],
+    "tests/unit/core/test_loop_pool.cc": ['transport'],
+    "examples/core/codec_framing.cc": ['transport'],
+    "examples/core/coro_echo.cc": ['transport'],
+    "tests/unit/transport/test_observability.cc": ['rpc'],
+    "tests/unit/transport/test_plugins.cc": ['p2p'],
+    "tests/unit/transport/test_stream_adapter.cc": ['p2p'],
     "tests/unit/transport/test_transport_router.cc": ['resilience'],
 }
 
@@ -113,6 +202,17 @@ def main() -> int:
             p = inc_root / m / f"{h}.h"
             if not p.is_file():
                 violations.append(f"missing declared header: include/uvpp/{m}/{h}.h")
+    # reverse check: every header under a module directory must be declared in MODULES
+    for m in MODULES:
+        mod_dir = inc_root / m
+        if not mod_dir.exists():
+            continue
+        declared = set(MODULES[m])
+        for p in sorted(mod_dir.rglob("*.h")):
+            rel_entry = p.relative_to(mod_dir).with_suffix("").as_posix()
+            if rel_entry not in declared:
+                violations.append(
+                    f"undeclared header (not listed in MODULES): include/uvpp/{m}/{rel_entry}.h")
     # scan includes
     scan_roots = ["include", "src", "tests", "examples", "benchmarks"]
     for base in scan_roots:

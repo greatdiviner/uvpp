@@ -15,7 +15,7 @@
 /// and retries an interrupted read/write on the new active stream without
 /// replaying bytes that were already delivered.
 #include <uvpp/core/cancel.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>
 #include <uvpp/core/stream.h>

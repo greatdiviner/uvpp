@@ -1,5 +1,7 @@
 // uvpp - registry::NodeProvider：给"需要节点列表的模块"的最小只读视图。
 //
+// SPDX-License-Identifier: MIT
+//
 // 存在的理由：`signaling::Discovery` 已经有一个 `NodeProvider`（DNS/静态/回调三种
 // 来源），S6 的信令集群路由要的是同一件事——"现在有哪些信令节点、地址是什么、
 // 变了没"。如果让 signaling 直接依赖 `Registry` 接口，它会连 `Register/Deregister`

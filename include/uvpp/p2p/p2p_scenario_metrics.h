@@ -1,4 +1,6 @@
 // uvpp - bridge from typed P2P observability events to transport::ScenarioMetrics (v4.10).
+//
+// SPDX-License-Identifier: MIT
 
 #pragma once
 
@@ -17,7 +19,7 @@ namespace p2p {
 /// Returns a callback that folds P2P events into one fixed tag bucket of
 /// ScenarioMetrics.  No IP, peer id, tenant or other high-cardinality value is
 /// accepted by the sink.
-UVPP_API P2pEventCallback MakeP2pScenarioMetricsCallback(
+UVPP_API EventCallback MakeP2pScenarioMetricsCallback(
     std::shared_ptr<transport::ScenarioMetrics> metrics,
     transport::ConnectionTag tag = transport::ConnectionTag::kP2pPeer);
 

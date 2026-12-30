@@ -1,5 +1,7 @@
 // uvpp - store::redis Pool / Lease: loop-affine connection pool (任务书 §11).
 //
+// SPDX-License-Identifier: MIT
+//
 // One loop, one pool, one endpoint. The pool dials + handshakes new connections
 // with the caller-supplied Connection options, bounds total live connections by
 // `max_total`, keeps at most `max_idle` healthy ones, and parks excess Acquire
@@ -20,7 +22,7 @@
 #include <uvpp/core/task.h>
 #include <uvpp/observability/metric_sink.h>
 #include <uvpp/store/redis/redis_connection.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 
 #include <chrono>
 #include <cstddef>

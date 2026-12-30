@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // deploy::TaskManager —— 部署任务的队列、状态机、取消回收、断点跳过与增量上报。
 //
 // 设计取向与 `pcdn::Scheduler` 一致：**不做 IO、时间由调用方传入**。调度器/传输层把

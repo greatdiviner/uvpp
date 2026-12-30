@@ -129,27 +129,27 @@ bool SameIpAddress(const Endpoint& lhs, const Endpoint& rhs) noexcept {
   return false;
 }
 
-int Rank(ipv6_address_class value) noexcept {
+int Rank(Ipv6AddressClass value) noexcept {
   switch (value) {
-    case ipv6_address_class::kGlobalUnicast:
+    case Ipv6AddressClass::kGlobalUnicast:
       return 8;
-    case ipv6_address_class::kNat64:
+    case Ipv6AddressClass::kNat64:
       return 7;
-    case ipv6_address_class::kUniqueLocal:
+    case Ipv6AddressClass::kUniqueLocal:
       return 6;
-    case ipv6_address_class::kOther:
+    case Ipv6AddressClass::kOther:
       return 5;
-    case ipv6_address_class::kIpv4Mapped:
+    case Ipv6AddressClass::kIpv4Mapped:
       return 4;
-    case ipv6_address_class::kLinkLocal:
+    case Ipv6AddressClass::kLinkLocal:
       return 3;
-    case ipv6_address_class::kLoopback:
+    case Ipv6AddressClass::kLoopback:
       return 2;
-    case ipv6_address_class::kUnspecified:
+    case Ipv6AddressClass::kUnspecified:
       return 1;
-    case ipv6_address_class::kNone:
+    case Ipv6AddressClass::kNone:
       return 0;
-    case ipv6_address_class::kMulticast:
+    case Ipv6AddressClass::kMulticast:
       return 0;
   }
   return 0;
@@ -157,93 +157,93 @@ int Rank(ipv6_address_class value) noexcept {
 
 }  // namespace
 
-const char* Name(ipv6_address_class value) noexcept {
+const char* Name(Ipv6AddressClass value) noexcept {
   switch (value) {
-    case ipv6_address_class::kNone:
+    case Ipv6AddressClass::kNone:
       return "none";
-    case ipv6_address_class::kUnspecified:
+    case Ipv6AddressClass::kUnspecified:
       return "unspecified";
-    case ipv6_address_class::kLoopback:
+    case Ipv6AddressClass::kLoopback:
       return "loopback";
-    case ipv6_address_class::kLinkLocal:
+    case Ipv6AddressClass::kLinkLocal:
       return "link_local";
-    case ipv6_address_class::kUniqueLocal:
+    case Ipv6AddressClass::kUniqueLocal:
       return "ula";
-    case ipv6_address_class::kNat64:
+    case Ipv6AddressClass::kNat64:
       return "nat64";
-    case ipv6_address_class::kIpv4Mapped:
+    case Ipv6AddressClass::kIpv4Mapped:
       return "ipv4_mapped";
-    case ipv6_address_class::kMulticast:
+    case Ipv6AddressClass::kMulticast:
       return "multicast";
-    case ipv6_address_class::kGlobalUnicast:
+    case Ipv6AddressClass::kGlobalUnicast:
       return "global";
-    case ipv6_address_class::kOther:
+    case Ipv6AddressClass::kOther:
       return "other";
   }
   return "none";
 }
 
-const char* Name(nat_label value) noexcept {
+const char* Name(NatLabel value) noexcept {
   switch (value) {
-    case nat_label::kUnknown:
+    case NatLabel::kUnknown:
       return "unknown";
-    case nat_label::kOpenInternet:
+    case NatLabel::kOpenInternet:
       return "open_internet";
-    case nat_label::kFullCone:
+    case NatLabel::kFullCone:
       return "full_cone";
-    case nat_label::kRestrictedCone:
+    case NatLabel::kRestrictedCone:
       return "restricted_cone";
-    case nat_label::kPortRestrictedCone:
+    case NatLabel::kPortRestrictedCone:
       return "port_restricted_cone";
-    case nat_label::kSymmetric:
+    case NatLabel::kSymmetric:
       return "symmetric";
-    case nat_label::kNat66:
+    case NatLabel::kNat66:
       return "nat66";
-    case nat_label::kUdpBlocked:
+    case NatLabel::kUdpBlocked:
       return "udp_blocked";
   }
   return "unknown";
 }
 
-const char* Name(failure_attribution value) noexcept {
+const char* Name(FailureAttribution value) noexcept {
   switch (value) {
-    case failure_attribution::kNone:
+    case FailureAttribution::kNone:
       return "none";
-    case failure_attribution::kNoAddrV4:
+    case FailureAttribution::kNoAddrV4:
       return "NO_ADDR_V4";
-    case failure_attribution::kNoAddrV6:
+    case FailureAttribution::kNoAddrV6:
       return "NO_ADDR_V6";
-    case failure_attribution::kV6LinkLocalOnly:
+    case FailureAttribution::kV6LinkLocalOnly:
       return "V6_LINK_LOCAL_ONLY";
-    case failure_attribution::kV6Nat66:
+    case FailureAttribution::kV6Nat66:
       return "V6_NAT66";
-    case failure_attribution::kStunUnreachable:
+    case FailureAttribution::kStunUnreachable:
       return "STUN_UNREACHABLE";
-    case failure_attribution::kProbeTimeout:
+    case FailureAttribution::kProbeTimeout:
       return "PROBE_TIMEOUT";
-    case failure_attribution::kSymmetricV4:
+    case FailureAttribution::kSymmetricV4:
       return "SYMMETRIC_V4";
-    case failure_attribution::kBothSymmetric:
+    case FailureAttribution::kBothSymmetric:
       return "BOTH_SYMMETRIC";
-    case failure_attribution::kProbeInconsistent:
+    case FailureAttribution::kProbeInconsistent:
       return "PROBE_INCONSISTENT";
   }
   return "none";
 }
 
-const char* Name(probe_mode value) noexcept {
+const char* Name(ProbeMode value) noexcept {
   switch (value) {
-    case probe_mode::kUnknown:
+    case ProbeMode::kUnknown:
       return "unknown";
-    case probe_mode::kRfc5780SingleNode:
+    case ProbeMode::kRfc5780SingleNode:
       return "rfc5780";
-    case probe_mode::kMultiNode:
+    case ProbeMode::kMultiNode:
       return "multi_node";
   }
   return "unknown";
 }
 
-ipv6_address_class ClassifyIpv6Address(const in6_addr& address) noexcept {
+Ipv6AddressClass ClassifyIpv6Address(const in6_addr& address) noexcept {
   std::uint8_t b[16];
   ReadBytes(address, b);
   bool all_zero = true;
@@ -254,7 +254,7 @@ ipv6_address_class ClassifyIpv6Address(const in6_addr& address) noexcept {
     }
   }
   if (all_zero) {
-    return ipv6_address_class::kUnspecified;
+    return Ipv6AddressClass::kUnspecified;
   }
   // ::1
   bool loopback = true;
@@ -265,7 +265,7 @@ ipv6_address_class ClassifyIpv6Address(const in6_addr& address) noexcept {
     }
   }
   if (loopback && b[15] == 1) {
-    return ipv6_address_class::kLoopback;
+    return Ipv6AddressClass::kLoopback;
   }
   // ::ffff:0:0/96
   bool v4mapped = true;
@@ -276,53 +276,53 @@ ipv6_address_class ClassifyIpv6Address(const in6_addr& address) noexcept {
     }
   }
   if (v4mapped && b[10] == 0xff && b[11] == 0xff) {
-    return ipv6_address_class::kIpv4Mapped;
+    return Ipv6AddressClass::kIpv4Mapped;
   }
   if (b[0] == 0xff) {
-    return ipv6_address_class::kMulticast;
+    return Ipv6AddressClass::kMulticast;
   }
   // fe80::/10
   if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) {
-    return ipv6_address_class::kLinkLocal;
+    return Ipv6AddressClass::kLinkLocal;
   }
   // fc00::/7
   if ((b[0] & 0xfe) == 0xfc) {
-    return ipv6_address_class::kUniqueLocal;
+    return Ipv6AddressClass::kUniqueLocal;
   }
   // 64:ff9b::/96 and local-use 64:ff9b:1::/48
   const std::uint8_t nat64_head[4] = {0x00, 0x64, 0xff, 0x9b};
   if (std::memcmp(b, nat64_head, 4) == 0 && b[4] == 0 && b[5] == 0) {
-    return ipv6_address_class::kNat64;
+    return Ipv6AddressClass::kNat64;
   }
   // 2001:db8::/32 documentation, 2001::/32 Teredo, 2002::/16 6to4 are not
   // advertised as plain global unicast by this classifier.
   if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8) {
-    return ipv6_address_class::kOther;
+    return Ipv6AddressClass::kOther;
   }
   if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00) {
-    return ipv6_address_class::kOther;
+    return Ipv6AddressClass::kOther;
   }
   if (b[0] == 0x20 && b[1] == 0x02) {
-    return ipv6_address_class::kOther;
+    return Ipv6AddressClass::kOther;
   }
   // 2000::/3 global unicast.
   if ((b[0] & 0xe0) == 0x20) {
-    return ipv6_address_class::kGlobalUnicast;
+    return Ipv6AddressClass::kGlobalUnicast;
   }
-  return ipv6_address_class::kOther;
+  return Ipv6AddressClass::kOther;
 }
 
-ipv6_address_class ClassifyIpv6Address(const Endpoint& address) noexcept {
+Ipv6AddressClass ClassifyIpv6Address(const Endpoint& address) noexcept {
   if (!address.valid() || address.family() != AF_INET6) {
-    return ipv6_address_class::kNone;
+    return Ipv6AddressClass::kNone;
   }
   const auto* v6 = reinterpret_cast<const sockaddr_in6*>(address.raw());
   return ClassifyIpv6Address(v6->sin6_addr);
 }
 
-ipv6_address_class ClassifyIpv6Address(std::string_view address) noexcept {
+Ipv6AddressClass ClassifyIpv6Address(std::string_view address) noexcept {
   if (address.empty()) {
-    return ipv6_address_class::kNone;
+    return Ipv6AddressClass::kNone;
   }
   std::string text(address);
   if (text.size() >= 2 && text.front() == '[' && text.back() == ']') {
@@ -330,49 +330,49 @@ ipv6_address_class ClassifyIpv6Address(std::string_view address) noexcept {
   }
   Endpoint parsed;
   if (Endpoint::ParseIpv6(text.c_str(), 0, &parsed) != 0) {
-    return ipv6_address_class::kNone;
+    return Ipv6AddressClass::kNone;
   }
   return ClassifyIpv6Address(parsed);
 }
 
-nat_label DeriveNatLabel(stun::Mapping mapping, stun::Filtering filtering,
+NatLabel DeriveNatLabel(stun::Mapping mapping, stun::Filtering filtering,
                          bool mapped_equals_local, bool ipv6, bool ipv6_global,
                          bool udp_blocked) {
   if (udp_blocked) {
-    return nat_label::kUdpBlocked;
+    return NatLabel::kUdpBlocked;
   }
   if (mapping == stun::Mapping::kUnknown || filtering == stun::Filtering::kUnknown) {
     // Mapping alone can still identify symmetric NAT; filtering is only needed
     // to split endpoint-independent mappings into cone types.
     if (mapping == stun::Mapping::kAddressDependent ||
         mapping == stun::Mapping::kAddressAndPortDependent) {
-      return nat_label::kSymmetric;
+      return NatLabel::kSymmetric;
     }
-    return nat_label::kUnknown;
+    return NatLabel::kUnknown;
   }
   const bool endpoint_independent_mapping =
       mapping == stun::Mapping::kEndpointIndependent;
   if (!endpoint_independent_mapping) {
-    return nat_label::kSymmetric;
+    return NatLabel::kSymmetric;
   }
   switch (filtering) {
     case stun::Filtering::kEndpointIndependent:
       if (ipv6 && !ipv6_global) {
-        return nat_label::kNat66;
+        return NatLabel::kNat66;
       }
-      return mapped_equals_local ? nat_label::kOpenInternet : nat_label::kFullCone;
+      return mapped_equals_local ? NatLabel::kOpenInternet : NatLabel::kFullCone;
     case stun::Filtering::kAddressDependent:
-      return nat_label::kRestrictedCone;
+      return NatLabel::kRestrictedCone;
     case stun::Filtering::kAddressAndPortDependent:
-      return nat_label::kPortRestrictedCone;
+      return NatLabel::kPortRestrictedCone;
     case stun::Filtering::kUnknown:
-      return nat_label::kUnknown;
+      return NatLabel::kUnknown;
   }
-  return nat_label::kUnknown;
+  return NatLabel::kUnknown;
 }
 
-local_ip_capability ProbeLocalIpCapability() {
-  local_ip_capability report;
+LocalIpCapability ProbeLocalIpCapability() {
+  LocalIpCapability report;
   report.v4_socket_ok = SocketProbe(AF_INET) == 0;
   report.v6_socket_ok = SocketProbe(AF_INET6) == 0;
   report.v4_route_ok = report.v4_socket_ok && RouteProbe(AF_INET);
@@ -388,17 +388,17 @@ local_ip_capability ProbeLocalIpCapability() {
           report.has_v4_non_loopback = true;
         }
       } else if (entry.family() == AF_INET6) {
-        const ipv6_address_class cls = ClassifyIpv6Address(entry.address);
-        if (cls == ipv6_address_class::kGlobalUnicast) {
+        const Ipv6AddressClass cls = ClassifyIpv6Address(entry.address);
+        if (cls == Ipv6AddressClass::kGlobalUnicast) {
           report.has_v6_global = true;
-        } else if (cls == ipv6_address_class::kUniqueLocal) {
+        } else if (cls == Ipv6AddressClass::kUniqueLocal) {
           report.has_v6_ula = true;
-        } else if (cls == ipv6_address_class::kNat64) {
+        } else if (cls == Ipv6AddressClass::kNat64) {
           report.nat64_environment = true;
         }
-        if (!entry.internal && cls != ipv6_address_class::kLinkLocal &&
-            cls != ipv6_address_class::kLoopback &&
-            cls != ipv6_address_class::kUnspecified) {
+        if (!entry.internal && cls != Ipv6AddressClass::kLinkLocal &&
+            cls != Ipv6AddressClass::kLoopback &&
+            cls != Ipv6AddressClass::kUnspecified) {
           report.has_v6_non_loopback = true;
         }
         if (Rank(cls) > Rank(report.strongest_v6)) {

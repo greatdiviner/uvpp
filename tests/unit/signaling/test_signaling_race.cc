@@ -37,10 +37,10 @@ Endpoint EndpointFor(unsigned short port) {
   return endpoint;
 }
 
-SignalingRaceCandidate Candidate(const std::string& id, unsigned short port = 443) {
-  SignalingRaceCandidate candidate;
+RaceCandidate Candidate(const std::string& id, unsigned short port = 443) {
+  RaceCandidate candidate;
   candidate.candidate_id = id;
-  candidate.transport = SignalingTransportKind::kTlsTcp;
+  candidate.transport = TransportKind::kTlsTcp;
   candidate.endpoint.server_id = "server-" + id;
   candidate.endpoint.quic_endpoint = EndpointFor(static_cast<unsigned short>(port + 4000));
   candidate.endpoint.tls_endpoint = EndpointFor(port);
@@ -50,8 +50,8 @@ SignalingRaceCandidate Candidate(const std::string& id, unsigned short port = 44
   return candidate;
 }
 
-SignalingRacePolicy FastPolicy() {
-  SignalingRacePolicy policy;
+RacePolicy FastPolicy() {
+  RacePolicy policy;
   policy.connect_timeout = 500ms;
   policy.handshake_timeout = 500ms;
   policy.register_timeout = 500ms;
@@ -82,17 +82,17 @@ class LoopFixture {
 struct ConnectOutcome {
   uvpp_test::Cell<int> done{0};
   int error = 0;
-  std::optional<SignalingRaceResult> result;
+  std::optional<RaceResult> result;
 };
 
 struct ProbeOutcome {
   uvpp_test::Cell<int> done{0};
   int error = 0;
-  std::optional<SignalingRaceProbeResult> result;
+  std::optional<RaceProbeResult> result;
 };
 
-Task<void> RunConnectTask(std::shared_ptr<SignalingRaceClient> client,
-                          std::vector<SignalingRaceCandidate> candidates,
+Task<void> RunConnectTask(std::shared_ptr<RaceClient> client,
+                          std::vector<RaceCandidate> candidates,
                           wire::RegisterRequest request, ConnectOutcome* outcome) {
   auto result = co_await client->Connect(std::move(candidates), std::move(request), uvpp::CancelToken{});
   if (result) {
@@ -104,8 +104,8 @@ Task<void> RunConnectTask(std::shared_ptr<SignalingRaceClient> client,
   outcome->done = 1;
 }
 
-Task<void> RunProbeTask(std::shared_ptr<SignalingRaceClient> client,
-                        std::vector<SignalingRaceCandidate> candidates, ProbeOutcome* outcome) {
+Task<void> RunProbeTask(std::shared_ptr<RaceClient> client,
+                        std::vector<RaceCandidate> candidates, ProbeOutcome* outcome) {
   auto result = co_await client->ProbeGoodHorse(std::move(candidates), uvpp::CancelToken{});
   if (result) {
     outcome->result = std::move(*result);
@@ -116,7 +116,7 @@ Task<void> RunProbeTask(std::shared_ptr<SignalingRaceClient> client,
   outcome->done = 1;
 }
 
-const SignalingRaceAttempt* FindAttempt(const SignalingRaceResult& result,
+const RaceAttempt* FindAttempt(const RaceResult& result,
                                         const std::string& candidate_id) {
   for (const auto& attempt : result.attempts) {
     if (attempt.candidate_id == candidate_id) return &attempt;
@@ -124,7 +124,7 @@ const SignalingRaceAttempt* FindAttempt(const SignalingRaceResult& result,
   return nullptr;
 }
 
-const SignalingRaceProbeOutcome* FindProbe(const SignalingRaceProbeResult& result,
+const RaceProbeOutcome* FindProbe(const RaceProbeResult& result,
                                            const std::string& candidate_id) {
   for (const auto& outcome : result.outcomes) {
     if (outcome.candidate_id == candidate_id) return &outcome;
@@ -135,37 +135,37 @@ const SignalingRaceProbeOutcome* FindProbe(const SignalingRaceProbeResult& resul
 }  // namespace
 
 UVPP_TEST(signaling_race, circuit_breaker_threshold_window_half_open) {
-  SignalingCircuitBreaker breaker(5, 30000ms, 30000ms);
+  CircuitBreaker breaker(5, 30000ms, 30000ms);
   CHECK_TRUE(breaker.Allow("a", 0));
   for (std::uint64_t i = 1; i <= 4; ++i) {
     breaker.OnFailure("a", i * 1000);
-    CHECK(breaker.StateOf("a", i * 1000) == SignalingCircuitBreaker::State::kClosed);
+    CHECK(breaker.StateOf("a", i * 1000) == CircuitBreaker::State::kClosed);
   }
   CHECK_TRUE(breaker.Allow("a", 5000));
   breaker.OnFailure("a", 5000);
-  CHECK(breaker.StateOf("a", 5000) == SignalingCircuitBreaker::State::kOpen);
+  CHECK(breaker.StateOf("a", 5000) == CircuitBreaker::State::kOpen);
   CHECK_FALSE(breaker.Allow("a", 34999));
   // Cooldown elapsed: exactly one half-open trial is allowed.
   CHECK_TRUE(breaker.Allow("a", 35000));
-  CHECK(breaker.StateOf("a", 35000) == SignalingCircuitBreaker::State::kHalfOpen);
+  CHECK(breaker.StateOf("a", 35000) == CircuitBreaker::State::kHalfOpen);
   CHECK_FALSE(breaker.Allow("a", 35000));
   breaker.OnSuccess("a", 35001);
-  CHECK(breaker.StateOf("a", 35001) == SignalingCircuitBreaker::State::kClosed);
+  CHECK(breaker.StateOf("a", 35001) == CircuitBreaker::State::kClosed);
   CHECK_TRUE(breaker.Allow("a", 35002));
 
   // Sliding window: failures older than 30 s are pruned before counting.
-  SignalingCircuitBreaker windowed(5, 30000ms, 30000ms);
+  CircuitBreaker windowed(5, 30000ms, 30000ms);
   CHECK_TRUE(windowed.Allow("b", 0));
   for (std::uint64_t i = 0; i < 4; ++i) windowed.OnFailure("b", i * 1000);
   windowed.OnFailure("b", 40000);
-  CHECK(windowed.StateOf("b", 40000) == SignalingCircuitBreaker::State::kClosed);
+  CHECK(windowed.StateOf("b", 40000) == CircuitBreaker::State::kClosed);
   for (std::uint64_t i = 1; i <= 3; ++i) windowed.OnFailure("b", 40000 + i * 1000);
-  CHECK(windowed.StateOf("b", 43000) == SignalingCircuitBreaker::State::kClosed);
+  CHECK(windowed.StateOf("b", 43000) == CircuitBreaker::State::kClosed);
   windowed.OnFailure("b", 44000);
-  CHECK(windowed.StateOf("b", 44000) == SignalingCircuitBreaker::State::kOpen);
+  CHECK(windowed.StateOf("b", 44000) == CircuitBreaker::State::kOpen);
 
   // A failed half-open trial re-opens for another full cooldown.
-  SignalingCircuitBreaker half(1, 30000ms, 100ms);
+  CircuitBreaker half(1, 30000ms, 100ms);
   CHECK_TRUE(half.Allow("c", 0));
   half.OnFailure("c", 0);
   CHECK_FALSE(half.Allow("c", 99));
@@ -184,50 +184,50 @@ UVPP_TEST(signaling_race, create_and_candidate_validation) {
 
   fixture.RunInLoopSync([&]() {
     auto policy = FastPolicy();
-    SignalingRaceClientOptions options;
-    options.dialers.quic = [](const SignalingEndpoint&, SignalingTransportKind, uvpp::CancelToken)
+    RaceClientOptions options;
+    options.dialers.quic = [](const SignalingEndpoint&, TransportKind, uvpp::CancelToken)
         -> Task<Result<std::shared_ptr<Stream>>> {
       co_return std::shared_ptr<Stream>(MockStream::Create());
     };
     options.dialers.tls_tcp = options.dialers.quic;
     // defer ensure options copied; fine.
 
-    CHECK_FALSE(SignalingRaceClient::Create(nullptr, policy, options));
+    CHECK_FALSE(RaceClient::Create(nullptr, policy, options));
     {
       auto broken = policy;
       broken.handshake_timeout = 0ms;
-      CHECK_FALSE(SignalingRaceClient::Create(fixture.loop(), broken, options));
+      CHECK_FALSE(RaceClient::Create(fixture.loop(), broken, options));
       broken = policy;
       broken.register_timeout = 0ms;
-      CHECK_FALSE(SignalingRaceClient::Create(fixture.loop(), broken, options));
+      CHECK_FALSE(RaceClient::Create(fixture.loop(), broken, options));
       broken = policy;
       broken.max_race_candidates = 0;
-      CHECK_FALSE(SignalingRaceClient::Create(fixture.loop(), broken, options));
+      CHECK_FALSE(RaceClient::Create(fixture.loop(), broken, options));
       broken = policy;
       broken.circuit_breaker_failure_threshold = 0;
-      CHECK_FALSE(SignalingRaceClient::Create(fixture.loop(), broken, options));
+      CHECK_FALSE(RaceClient::Create(fixture.loop(), broken, options));
       broken = policy;
       broken.good_horse_improvement_ratio = 1.0;
-      CHECK_FALSE(SignalingRaceClient::Create(fixture.loop(), broken, options));
+      CHECK_FALSE(RaceClient::Create(fixture.loop(), broken, options));
       broken = policy;
       broken.good_horse_consecutive_wins = 0;
-      CHECK_FALSE(SignalingRaceClient::Create(fixture.loop(), broken, options));
+      CHECK_FALSE(RaceClient::Create(fixture.loop(), broken, options));
       broken = policy;
       broken.good_horse_sample_window = 0;
-      CHECK_FALSE(SignalingRaceClient::Create(fixture.loop(), broken, options));
+      CHECK_FALSE(RaceClient::Create(fixture.loop(), broken, options));
     }
-    auto created = SignalingRaceClient::Create(fixture.loop(), policy, options);
+    auto created = RaceClient::Create(fixture.loop(), policy, options);
     CHECK_TRUE(static_cast<bool>(created));
   });
 
-  std::shared_ptr<SignalingRaceClient> client;
+  std::shared_ptr<RaceClient> client;
   fixture.RunInLoopSync([&]() {
-    SignalingRaceClientOptions options;
-    options.dialers.tls_tcp = [](const SignalingEndpoint&, SignalingTransportKind, uvpp::CancelToken)
+    RaceClientOptions options;
+    options.dialers.tls_tcp = [](const SignalingEndpoint&, TransportKind, uvpp::CancelToken)
         -> Task<Result<std::shared_ptr<Stream>>> {
       co_return std::shared_ptr<Stream>(MockStream::Create());
     };
-    auto created = SignalingRaceClient::Create(fixture.loop(), FastPolicy(), options);
+    auto created = RaceClient::Create(fixture.loop(), FastPolicy(), options);
     CHECK_TRUE(static_cast<bool>(created));
     if (created) client = *created;
   });
@@ -242,7 +242,7 @@ UVPP_TEST(signaling_race, create_and_candidate_validation) {
 
   ConnectOutcome duplicate;
   fixture.RunInLoopSync([&]() {
-    auto candidates = std::vector<SignalingRaceCandidate>{Candidate("a"), Candidate("a", 444)};
+    auto candidates = std::vector<RaceCandidate>{Candidate("a"), Candidate("a", 444)};
     UVPP_GO(fixture.loop(),
             RunConnectTask(client, std::move(candidates), wire::RegisterRequest{}, &duplicate));
   });
@@ -252,7 +252,7 @@ UVPP_TEST(signaling_race, create_and_candidate_validation) {
   ConnectOutcome browser;
   fixture.RunInLoopSync([&]() {
     auto candidate = Candidate("ws");
-    candidate.transport = SignalingTransportKind::kTlsWs;
+    candidate.transport = TransportKind::kTlsWs;
     UVPP_GO(fixture.loop(), RunConnectTask(client, {candidate}, wire::RegisterRequest{}, &browser));
   });
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return browser.done.get() == 1; }, 2s));
@@ -276,7 +276,7 @@ UVPP_TEST(signaling_race, ranks_t1_plus_t2_champion_only_registers) {
   auto streams = std::make_shared<std::map<std::string, std::shared_ptr<Stream>>>();
   auto register_calls = std::make_shared<std::vector<std::string>>();
 
-  auto dial = [streams](const SignalingEndpoint& endpoint, SignalingTransportKind,
+  auto dial = [streams](const SignalingEndpoint& endpoint, TransportKind,
                         uvpp::CancelToken token) -> Task<Result<std::shared_ptr<Stream>>> {
     int delay = 0;
     if (endpoint.server_id == "server-a") delay = 10;
@@ -291,7 +291,7 @@ UVPP_TEST(signaling_race, ranks_t1_plus_t2_champion_only_registers) {
     co_return stream;
   };
 
-  auto handshake = [](const SignalingRaceCandidate& candidate, Stream&,
+  auto handshake = [](const RaceCandidate& candidate, Stream&,
                       uvpp::CancelToken token) -> Task<Result<wire::HandshakeResponse>> {
     int delay = 0;
     if (candidate.candidate_id == "a") delay = 70;
@@ -306,7 +306,7 @@ UVPP_TEST(signaling_race, ranks_t1_plus_t2_champion_only_registers) {
     co_return response;
   };
 
-  auto register_fn = [register_calls](const SignalingRaceCandidate& candidate, Stream&,
+  auto register_fn = [register_calls](const RaceCandidate& candidate, Stream&,
                                       const wire::HandshakeResponse&,
                                       const wire::RegisterRequest&,
                                       uvpp::CancelToken) -> Task<Result<wire::RegisterResponse>> {
@@ -316,13 +316,13 @@ UVPP_TEST(signaling_race, ranks_t1_plus_t2_champion_only_registers) {
     co_return response;
   };
 
-  std::shared_ptr<SignalingRaceClient> client;
+  std::shared_ptr<RaceClient> client;
   fixture.RunInLoopSync([&]() {
-    SignalingRaceClientOptions options;
+    RaceClientOptions options;
     options.dialers.tls_tcp = dial;
     options.handshake = handshake;
     options.register_fn = register_fn;
-    auto created = SignalingRaceClient::Create(fixture.loop(), FastPolicy(), options);
+    auto created = RaceClient::Create(fixture.loop(), FastPolicy(), options);
     CHECK_TRUE(static_cast<bool>(created));
     if (created) client = *created;
   });
@@ -330,7 +330,7 @@ UVPP_TEST(signaling_race, ranks_t1_plus_t2_champion_only_registers) {
 
   ConnectOutcome outcome;
   fixture.RunInLoopSync([&]() {
-    auto candidates = std::vector<SignalingRaceCandidate>{Candidate("a"), Candidate("b"),
+    auto candidates = std::vector<RaceCandidate>{Candidate("a"), Candidate("b"),
                                                          Candidate("c")};
     wire::RegisterRequest request;
     request.peer_id = "peer";
@@ -345,7 +345,7 @@ UVPP_TEST(signaling_race, ranks_t1_plus_t2_champion_only_registers) {
   CHECK_EQ(result.candidate.candidate_id, std::string("b"));
   CHECK_EQ(result.metrics.race_ms, result.metrics.t1_ms + result.metrics.t2_ms);
   CHECK_EQ(result.metrics.total_ms, result.metrics.race_ms + result.metrics.t3_ms);
-  CHECK(result.connection.kind == SignalingTransportKind::kTlsTcp);
+  CHECK(result.connection.kind == TransportKind::kTlsTcp);
   CHECK_TRUE(result.connection.stream != nullptr);
   CHECK_TRUE(result.connection.stream->IsOpen());
   CHECK_EQ(result.fallbacks_tried, std::uint32_t{0});
@@ -386,13 +386,13 @@ UVPP_TEST(signaling_race, champion_register_failure_falls_back_in_race_order) {
   auto streams = std::make_shared<std::map<std::string, std::shared_ptr<Stream>>>();
   auto register_calls = std::make_shared<std::vector<std::string>>();
 
-  auto dial = [streams](const SignalingEndpoint& endpoint, SignalingTransportKind,
+  auto dial = [streams](const SignalingEndpoint& endpoint, TransportKind,
                         uvpp::CancelToken) -> Task<Result<std::shared_ptr<Stream>>> {
     std::shared_ptr<Stream> stream = MockStream::Create();
     (*streams)[endpoint.server_id] = stream;
     co_return stream;
   };
-  auto handshake = [](const SignalingRaceCandidate& candidate, Stream&,
+  auto handshake = [](const RaceCandidate& candidate, Stream&,
                       uvpp::CancelToken token) -> Task<Result<wire::HandshakeResponse>> {
     int delay = candidate.candidate_id == "a" ? 3 : (candidate.candidate_id == "b" ? 25 : 90);
     auto slept = co_await uvpp::SleepFor(std::chrono::milliseconds(delay), token);
@@ -401,7 +401,7 @@ UVPP_TEST(signaling_race, champion_register_failure_falls_back_in_race_order) {
     response.server_version = 1;
     co_return response;
   };
-  auto register_fn = [register_calls](const SignalingRaceCandidate& candidate, Stream&,
+  auto register_fn = [register_calls](const RaceCandidate& candidate, Stream&,
                                       const wire::HandshakeResponse&,
                                       const wire::RegisterRequest&,
                                       uvpp::CancelToken) -> Task<Result<wire::RegisterResponse>> {
@@ -412,13 +412,13 @@ UVPP_TEST(signaling_race, champion_register_failure_falls_back_in_race_order) {
     co_return response;
   };
 
-  std::shared_ptr<SignalingRaceClient> client;
+  std::shared_ptr<RaceClient> client;
   fixture.RunInLoopSync([&]() {
-    SignalingRaceClientOptions options;
+    RaceClientOptions options;
     options.dialers.tls_tcp = dial;
     options.handshake = handshake;
     options.register_fn = register_fn;
-    auto created = SignalingRaceClient::Create(fixture.loop(), FastPolicy(), options);
+    auto created = RaceClient::Create(fixture.loop(), FastPolicy(), options);
     CHECK_TRUE(static_cast<bool>(created));
     if (created) client = *created;
   });
@@ -426,7 +426,7 @@ UVPP_TEST(signaling_race, champion_register_failure_falls_back_in_race_order) {
 
   ConnectOutcome outcome;
   fixture.RunInLoopSync([&]() {
-    auto candidates = std::vector<SignalingRaceCandidate>{Candidate("a"), Candidate("b"),
+    auto candidates = std::vector<RaceCandidate>{Candidate("a"), Candidate("b"),
                                                          Candidate("c")};
     UVPP_GO(fixture.loop(),
             RunConnectTask(client, std::move(candidates), wire::RegisterRequest{}, &outcome));
@@ -449,7 +449,7 @@ UVPP_TEST(signaling_race, champion_register_failure_falls_back_in_race_order) {
   CHECK_TRUE(a != nullptr && b != nullptr && c != nullptr);
   if (a && b && c) {
     CHECK(a->register_attempted && !a->register_ok);
-    CHECK(a->failure_stage == SignalingRaceStage::kRegister);
+    CHECK(a->failure_stage == RaceStage::kRegister);
     CHECK_EQ(a->error, UV_EACCES);
     CHECK(b->register_attempted && b->register_ok);
     CHECK_FALSE(c->register_attempted);
@@ -459,16 +459,16 @@ UVPP_TEST(signaling_race, champion_register_failure_falls_back_in_race_order) {
   CHECK_FALSE((*streams)["server-c"]->IsOpen());
 
   // All candidates fail Register -> error and every stream is closed.
-  SignalingRaceClientOptions failing_options;
+  RaceClientOptions failing_options;
   failing_options.dialers.tls_tcp = dial;
-  failing_options.handshake = [](const SignalingRaceCandidate&, Stream&,
+  failing_options.handshake = [](const RaceCandidate&, Stream&,
                                  uvpp::CancelToken) -> Task<Result<wire::HandshakeResponse>> {
     wire::HandshakeResponse response;
     response.server_version = 1;
     co_return response;
   };
   auto failing_calls = std::make_shared<std::atomic<int>>(0);
-  failing_options.register_fn = [failing_calls](const SignalingRaceCandidate&, Stream&,
+  failing_options.register_fn = [failing_calls](const RaceCandidate&, Stream&,
                                                 const wire::HandshakeResponse&,
                                                 const wire::RegisterRequest&,
                                                 uvpp::CancelToken)
@@ -476,9 +476,9 @@ UVPP_TEST(signaling_race, champion_register_failure_falls_back_in_race_order) {
     failing_calls->fetch_add(1);
     co_return Error(UV_EACCES);
   };
-  std::shared_ptr<SignalingRaceClient> failing;
+  std::shared_ptr<RaceClient> failing;
   fixture.RunInLoopSync([&]() {
-    auto created = SignalingRaceClient::Create(fixture.loop(), FastPolicy(), failing_options);
+    auto created = RaceClient::Create(fixture.loop(), FastPolicy(), failing_options);
     CHECK_TRUE(static_cast<bool>(created));
     if (created) failing = *created;
   });
@@ -507,19 +507,19 @@ UVPP_TEST(signaling_race, circuit_open_skips_candidate_and_half_open_recovers) {
   auto b = Candidate("b", 444);
   auto dial_calls = std::make_shared<std::map<std::string, int>>();
 
-  SignalingRaceClientOptions options;
-  options.dialers.tls_tcp = [dial_calls](const SignalingEndpoint& endpoint, SignalingTransportKind,
+  RaceClientOptions options;
+  options.dialers.tls_tcp = [dial_calls](const SignalingEndpoint& endpoint, TransportKind,
                                          uvpp::CancelToken) -> Task<Result<std::shared_ptr<Stream>>> {
     (*dial_calls)[endpoint.server_id]++;
     co_return std::shared_ptr<Stream>(MockStream::Create());
   };
-  options.handshake = [](const SignalingRaceCandidate&, Stream&,
+  options.handshake = [](const RaceCandidate&, Stream&,
                          uvpp::CancelToken) -> Task<Result<wire::HandshakeResponse>> {
     wire::HandshakeResponse response;
     response.server_version = 1;
     co_return response;
   };
-  options.register_fn = [](const SignalingRaceCandidate&, Stream&, const wire::HandshakeResponse&,
+  options.register_fn = [](const RaceCandidate&, Stream&, const wire::HandshakeResponse&,
                            const wire::RegisterRequest&,
                            uvpp::CancelToken) -> Task<Result<wire::RegisterResponse>> {
     wire::RegisterResponse response;
@@ -527,9 +527,9 @@ UVPP_TEST(signaling_race, circuit_open_skips_candidate_and_half_open_recovers) {
     co_return response;
   };
 
-  std::shared_ptr<SignalingRaceClient> client;
+  std::shared_ptr<RaceClient> client;
   fixture.RunInLoopSync([&]() {
-    auto created = SignalingRaceClient::Create(fixture.loop(), policy, options);
+    auto created = RaceClient::Create(fixture.loop(), policy, options);
     CHECK_TRUE(static_cast<bool>(created));
     if (created) client = *created;
   });
@@ -541,7 +541,7 @@ UVPP_TEST(signaling_race, circuit_open_skips_candidate_and_half_open_recovers) {
     client->circuit_breaker().OnFailure(key_a, now);
     client->circuit_breaker().OnFailure(key_a, now);
     CHECK(client->circuit_breaker().StateOf(key_a, now) ==
-          SignalingCircuitBreaker::State::kOpen);
+          CircuitBreaker::State::kOpen);
   });
 
   ConnectOutcome skipped;
@@ -557,7 +557,7 @@ UVPP_TEST(signaling_race, circuit_open_skips_candidate_and_half_open_recovers) {
     const auto* attempt_a = FindAttempt(*skipped.result, "a");
     CHECK_TRUE(attempt_a != nullptr);
     if (attempt_a) {
-      CHECK(attempt_a->failure_stage == SignalingRaceStage::kCircuitOpen);
+      CHECK(attempt_a->failure_stage == RaceStage::kCircuitOpen);
       CHECK_EQ(attempt_a->error, UV_EAGAIN);
     }
   }
@@ -581,7 +581,7 @@ UVPP_TEST(signaling_race, circuit_open_skips_candidate_and_half_open_recovers) {
     CHECK_EQ(client->stats().circuit_half_open_probes, std::uint64_t{1});
     const std::uint64_t now = uvpp::MonotonicNanos() / 1'000'000ull;
     CHECK(client->circuit_breaker().StateOf(key_a, now) ==
-          SignalingCircuitBreaker::State::kClosed);
+          CircuitBreaker::State::kClosed);
   });
 }
 
@@ -597,8 +597,8 @@ UVPP_TEST(signaling_race, good_horse_probe_never_registers_and_switches_after_th
   auto streams = std::make_shared<std::map<std::string, std::shared_ptr<Stream>>>();
   auto register_calls = std::make_shared<std::atomic<int>>(0);
 
-  SignalingRaceClientOptions options;
-  options.dialers.tls_tcp = [streams](const SignalingEndpoint& endpoint, SignalingTransportKind,
+  RaceClientOptions options;
+  options.dialers.tls_tcp = [streams](const SignalingEndpoint& endpoint, TransportKind,
                                       uvpp::CancelToken token) -> Task<Result<std::shared_ptr<Stream>>> {
     int delay = endpoint.server_id == "server-a" ? 10 : 2;
     if (delay > 0) {
@@ -609,7 +609,7 @@ UVPP_TEST(signaling_race, good_horse_probe_never_registers_and_switches_after_th
     (*streams)[endpoint.server_id] = stream;
     co_return stream;
   };
-  options.handshake = [](const SignalingRaceCandidate& candidate, Stream&,
+  options.handshake = [](const RaceCandidate& candidate, Stream&,
                          uvpp::CancelToken token) -> Task<Result<wire::HandshakeResponse>> {
     int delay = 50;
     if (candidate.candidate_id == "b") delay = 6;
@@ -620,7 +620,7 @@ UVPP_TEST(signaling_race, good_horse_probe_never_registers_and_switches_after_th
     response.server_version = 1;
     co_return response;
   };
-  options.register_fn = [register_calls](const SignalingRaceCandidate&, Stream&,
+  options.register_fn = [register_calls](const RaceCandidate&, Stream&,
                                          const wire::HandshakeResponse&,
                                          const wire::RegisterRequest&,
                                          uvpp::CancelToken)
@@ -631,9 +631,9 @@ UVPP_TEST(signaling_race, good_horse_probe_never_registers_and_switches_after_th
     co_return response;
   };
 
-  std::shared_ptr<SignalingRaceClient> client;
+  std::shared_ptr<RaceClient> client;
   fixture.RunInLoopSync([&]() {
-    auto created = SignalingRaceClient::Create(fixture.loop(), policy, options);
+    auto created = RaceClient::Create(fixture.loop(), policy, options);
     CHECK_TRUE(static_cast<bool>(created));
     if (created) client = *created;
   });

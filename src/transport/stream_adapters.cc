@@ -8,6 +8,8 @@
 #include <uvpp/core/handle.h>
 #include <uvpp/core/poll.h>
 #include <uvpp/core/phases.h>
+#include <uvpp/transport/tcp_stream.h>
+#include <uvpp/transport/pipe_stream.h>
 
 #include <algorithm>
 #include <cerrno>

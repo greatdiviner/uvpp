@@ -18,7 +18,7 @@
 #include <string>
 #include <string_view>
 
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/go.h>
 #include <uvpp/core/task.h>
 #include <uvpp/transport/udp.h>
@@ -33,7 +33,7 @@ struct DatagramServerOptions {
 };
 
 /// 3.22 name; `XxxOptions` is what every other knob bag in the library is called.
-using DatagramServerPolicy = DatagramServerOptions;
+using DatagramServerPolicy [[deprecated("use DatagramServerOptions")]] = DatagramServerOptions;
 
 /// One bound UDP socket, one handler per datagram.
 ///
@@ -123,7 +123,7 @@ struct DatagramClientOptions {
   std::chrono::milliseconds timeout{1000};
 };
 
-using DatagramClientPolicy = DatagramClientOptions;
+using DatagramClientPolicy [[deprecated("use DatagramClientOptions")]] = DatagramClientOptions;
 
 /// The outgoing half: send a datagram, wait for the answer.
 ///

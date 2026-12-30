@@ -79,11 +79,11 @@ int MapNgtcp2Error(int code) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// P2pNgtcp2Stream
+// Ngtcp2Stream
 // ---------------------------------------------------------------------------
 
-struct P2pNgtcp2Stream::Impl {
-  P2pNgtcp2Backend* owner = nullptr;
+struct Ngtcp2Stream::Impl {
+  Ngtcp2Backend* owner = nullptr;
   Loop* loop = nullptr;
   std::uint64_t stream_id = 0;
 
@@ -101,12 +101,12 @@ struct P2pNgtcp2Stream::Impl {
 
 namespace {
 
-/// One parked `P2pNgtcp2Stream::Read()`.  Same shape as the picoquic stream's:
+/// One parked `Ngtcp2Stream::Read()`.  Same shape as the picoquic stream's:
 /// a heap node plus a cancellation hook, so a cancelled frame cannot be resumed
 /// later with stale bytes.
 class ReadAwaiter {
  public:
-  ReadAwaiter(P2pNgtcp2Stream::Impl* impl, CancelToken token) noexcept
+  ReadAwaiter(Ngtcp2Stream::Impl* impl, CancelToken token) noexcept
       : impl_(impl), loop_(impl->loop), token_(std::move(token)) {}
 
   ReadAwaiter(ReadAwaiter&& other) noexcept
@@ -157,7 +157,7 @@ class ReadAwaiter {
   }
 
  private:
-  P2pNgtcp2Stream::Impl* impl_ = nullptr;
+  Ngtcp2Stream::Impl* impl_ = nullptr;
   Loop* loop_ = nullptr;
   CancelToken token_;
   std::shared_ptr<detail::ParkNode> node_;
@@ -165,7 +165,7 @@ class ReadAwaiter {
   int code_ = 0;
 };
 
-void WakeReaders(P2pNgtcp2Stream::Impl* impl, int code) {
+void WakeReaders(Ngtcp2Stream::Impl* impl, int code) {
   auto waiters = std::move(impl->readers);
   impl->readers.clear();
   for (auto& node : waiters) {
@@ -175,7 +175,7 @@ void WakeReaders(P2pNgtcp2Stream::Impl* impl, int code) {
   }
 }
 
-void WakeCloseWaiters(P2pNgtcp2Stream::Impl* impl) {
+void WakeCloseWaiters(Ngtcp2Stream::Impl* impl) {
   auto waiters = std::move(impl->close_waiters);
   impl->close_waiters.clear();
   for (auto& node : waiters) {
@@ -187,7 +187,7 @@ void WakeCloseWaiters(P2pNgtcp2Stream::Impl* impl) {
 
 }  // namespace
 
-P2pNgtcp2Stream::P2pNgtcp2Stream(P2pNgtcp2Backend* owner, Loop* loop,
+Ngtcp2Stream::Ngtcp2Stream(Ngtcp2Backend* owner, Loop* loop,
                                  std::uint64_t stream_id) noexcept
     : owner_(owner), impl_(std::make_unique<Impl>()) {
   impl_->owner = owner;
@@ -195,32 +195,32 @@ P2pNgtcp2Stream::P2pNgtcp2Stream(P2pNgtcp2Backend* owner, Loop* loop,
   impl_->stream_id = stream_id;
 }
 
-P2pNgtcp2Stream::~P2pNgtcp2Stream() {
+Ngtcp2Stream::~Ngtcp2Stream() {
   WakeReaders(impl_.get(), UV_EOF);
   WakeCloseWaiters(impl_.get());
 }
 
-Loop* P2pNgtcp2Stream::loop() const noexcept { return impl_ ? impl_->loop : nullptr; }
+Loop* Ngtcp2Stream::loop() const noexcept { return impl_ ? impl_->loop : nullptr; }
 
-bool P2pNgtcp2Stream::IsOpen() const noexcept {
+bool Ngtcp2Stream::IsOpen() const noexcept {
   return impl_ && !impl_->closed && owner_ != nullptr;
 }
 
-std::string P2pNgtcp2Stream::LocalName() const {
+std::string Ngtcp2Stream::LocalName() const {
   return impl_ ? "quic:stream/" + std::to_string(impl_->stream_id) : std::string("quic:?");
 }
 
-std::string P2pNgtcp2Stream::PeerName() const {
+std::string Ngtcp2Stream::PeerName() const {
   if (owner_ == nullptr) return "quic:?";
-  const Endpoint peer = const_cast<P2pNgtcp2Backend*>(owner_)->peer_endpoint();
+  const Endpoint peer = const_cast<Ngtcp2Backend*>(owner_)->peer_endpoint();
   return peer.valid() ? peer.ToString() : std::string("quic:?");
 }
 
-std::size_t P2pNgtcp2Stream::ReadableSize() const noexcept {
+std::size_t Ngtcp2Stream::ReadableSize() const noexcept {
   return impl_ ? impl_->ReadableSize() : 0;
 }
 
-Task<Result<std::string>> P2pNgtcp2Stream::ReadChunk(CancelToken token) {
+Task<Result<std::string>> Ngtcp2Stream::ReadChunk(CancelToken token) {
   Impl* d = impl_.get();
   if (d == nullptr) co_return Error(UV_EINVAL);
   for (;;) {
@@ -238,7 +238,7 @@ Task<Result<std::string>> P2pNgtcp2Stream::ReadChunk(CancelToken token) {
   }
 }
 
-Task<Result<std::size_t>> P2pNgtcp2Stream::WriteV(std::span<const std::string_view> parts,
+Task<Result<std::size_t>> Ngtcp2Stream::WriteV(std::span<const std::string_view> parts,
                                                   CancelToken token) {
   (void)token;
   if (owner_ == nullptr || impl_ == nullptr) co_return Error(UV_EBADF);
@@ -253,7 +253,7 @@ Task<Result<std::size_t>> P2pNgtcp2Stream::WriteV(std::span<const std::string_vi
   co_return total;
 }
 
-Task<Result<std::size_t>> P2pNgtcp2Stream::WriteShared(std::shared_ptr<const ByteBuffer> owner,
+Task<Result<std::size_t>> Ngtcp2Stream::WriteShared(std::shared_ptr<const ByteBuffer> owner,
                                                        std::string_view slice,
                                                        CancelToken token) {
   if (!owner) co_return Error(UV_EINVAL);
@@ -261,7 +261,7 @@ Task<Result<std::size_t>> P2pNgtcp2Stream::WriteShared(std::shared_ptr<const Byt
   co_return co_await WriteV(std::span<const std::string_view>(&view, 1), std::move(token));
 }
 
-Task<Result<void>> P2pNgtcp2Stream::Shutdown(CancelToken token) {
+Task<Result<void>> Ngtcp2Stream::Shutdown(CancelToken token) {
   (void)token;
   if (owner_ != nullptr && impl_ != nullptr && !impl_->closed) {
     owner_->QueueStreamData(impl_->stream_id, {}, true);
@@ -269,7 +269,7 @@ Task<Result<void>> P2pNgtcp2Stream::Shutdown(CancelToken token) {
   co_return Result<void>{};
 }
 
-Task<Result<void>> P2pNgtcp2Stream::WaitClosed(CancelToken token) {
+Task<Result<void>> Ngtcp2Stream::WaitClosed(CancelToken token) {
   Impl* d = impl_.get();
   if (d == nullptr) co_return Error(UV_EINVAL);
   if (d->closed) co_return Result<void>{};
@@ -278,7 +278,7 @@ Task<Result<void>> P2pNgtcp2Stream::WaitClosed(CancelToken token) {
   co_return Result<void>{};
 }
 
-void P2pNgtcp2Stream::Close() noexcept {
+void Ngtcp2Stream::Close() noexcept {
   if (impl_ == nullptr || impl_->closed) return;
   impl_->closed = true;
   impl_->error = UV_EOF;
@@ -296,18 +296,18 @@ void P2pNgtcp2Stream::Close() noexcept {
 /// `self`, so the hook is embedded first in the struct we cast back from.
 struct Ngtcp2AlpnSelector {
   ptls_on_client_hello_t super;
-  void* backend = nullptr;  ///< P2pNgtcp2Backend::Impl
+  void* backend = nullptr;  ///< Ngtcp2Backend::Impl
 };
 
 // ---------------------------------------------------------------------------
-// P2pNgtcp2Backend::Impl
+// Ngtcp2Backend::Impl
 // ---------------------------------------------------------------------------
 
-struct P2pNgtcp2Backend::Impl {
-  P2pNgtcp2Backend* owner = nullptr;
+struct Ngtcp2Backend::Impl {
+  Ngtcp2Backend* owner = nullptr;
   Loop* loop = nullptr;
-  P2pNgtcp2Options options{};
-  P2pQuicBackendContext ctx{};
+  Ngtcp2Options options{};
+  QuicBackendContext ctx{};
   bool attached = false;
   bool server_side = false;
   bool ready = false;       ///< TLS handshake completed
@@ -341,7 +341,7 @@ struct P2pNgtcp2Backend::Impl {
   ngtcp2_path_storage path{};  ///< local + current remote, the stack's own view
 
   std::shared_ptr<Timer> timer;
-  std::shared_ptr<P2pNgtcp2Stream> stream;
+  std::shared_ptr<Ngtcp2Stream> stream;
   std::uint64_t stream_id = 0;
   bool stream_bound = false;
   bool stream_opened = false;
@@ -395,7 +395,7 @@ namespace {
 // ---------------------------------------------------------------------------
 
 ngtcp2_conn* GetConn(ngtcp2_crypto_conn_ref* ref) {
-  auto* d = static_cast<P2pNgtcp2Backend::Impl*>(ref->user_data);
+  auto* d = static_cast<Ngtcp2Backend::Impl*>(ref->user_data);
   return d != nullptr ? d->conn : nullptr;
 }
 
@@ -403,7 +403,7 @@ namespace {
 int SelectAlpn(ptls_on_client_hello_t* self, ptls_t* tls,
                ptls_on_client_hello_parameters_t* params) {
   auto* sel = reinterpret_cast<Ngtcp2AlpnSelector*>(self);
-  auto* d = static_cast<P2pNgtcp2Backend::Impl*>(sel->backend);
+  auto* d = static_cast<Ngtcp2Backend::Impl*>(sel->backend);
   if (d == nullptr) return 0;
   const std::string& want = d->alpn_storage;
   // picotls never picks a protocol by itself: whatever the application records
@@ -449,7 +449,7 @@ X509_STORE* LoadStore(const std::string& file) {
 /// The local address ngtcp2 must see.  We do not own the socket, so the owner
 /// tells us where it is bound; without that, a same-family wildcard is the only
 /// honest answer.
-void LocalSockaddr(const P2pNgtcp2Backend::Impl& d, const Endpoint& like, sockaddr_storage* out,
+void LocalSockaddr(const Ngtcp2Backend::Impl& d, const Endpoint& like, sockaddr_storage* out,
                    unsigned* length, unsigned port_override = 0) {
   if (d.options.local.valid()) {
     std::memcpy(out, d.options.local.raw(), d.options.local.length());
@@ -481,7 +481,7 @@ void LocalSockaddr(const P2pNgtcp2Backend::Impl& d, const Endpoint& like, sockad
   }
 }
 
-bool InitPath(ngtcp2_path_storage* ps, const P2pNgtcp2Backend::Impl& d, const Endpoint& remote,
+bool InitPath(ngtcp2_path_storage* ps, const Ngtcp2Backend::Impl& d, const Endpoint& remote,
               unsigned local_port_override = 0) {
   if (!remote.valid()) return false;
   sockaddr_storage local{};
@@ -517,7 +517,7 @@ bool SameLocalAddr(const ngtcp2_path_storage& a, const ngtcp2_path_storage& b) {
           std::memcmp(a.path.local.addr, b.path.local.addr, a.path.local.addrlen) == 0);
 }
 
-bool BuildMigrationPath(ngtcp2_path_storage* ps, P2pNgtcp2Backend::Impl& d, const Endpoint& remote) {
+bool BuildMigrationPath(ngtcp2_path_storage* ps, Ngtcp2Backend::Impl& d, const Endpoint& remote) {
   if (!InitPath(ps, d, remote)) return false;
   if (d.conn != nullptr && SameLocalAddr(*ps, d.path)) {
     const unsigned port = 1 + (++d.local_nonces % 65534);
@@ -532,7 +532,7 @@ bool BuildMigrationPath(ngtcp2_path_storage* ps, P2pNgtcp2Backend::Impl& d, cons
 
 int OnHandshakeCompleted(ngtcp2_conn* conn, void* user_data) {
   (void)conn;
-  auto* d = static_cast<P2pNgtcp2Backend::Impl*>(user_data);
+  auto* d = static_cast<Ngtcp2Backend::Impl*>(user_data);
   if (d == nullptr) return 0;
   d->ready = true;
   return 0;
@@ -543,7 +543,7 @@ int OnRecvStreamData(ngtcp2_conn* conn, uint32_t flags, int64_t stream_id, uint6
                      void* stream_user_data) {
   (void)offset;
   (void)stream_user_data;
-  auto* d = static_cast<P2pNgtcp2Backend::Impl*>(user_data);
+  auto* d = static_cast<Ngtcp2Backend::Impl*>(user_data);
   if (d == nullptr || d->owner == nullptr) return 0;
   const bool fin = (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0;
   d->owner->DeliverStreamData(static_cast<std::uint64_t>(stream_id), data, datalen, fin);
@@ -560,7 +560,7 @@ int OnRecvStreamData(ngtcp2_conn* conn, uint32_t flags, int64_t stream_id, uint6
 
 int OnStreamOpen(ngtcp2_conn* conn, int64_t stream_id, void* user_data) {
   (void)conn;
-  auto* d = static_cast<P2pNgtcp2Backend::Impl*>(user_data);
+  auto* d = static_cast<Ngtcp2Backend::Impl*>(user_data);
   if (d != nullptr && d->owner != nullptr) d->owner->BindStream(static_cast<std::uint64_t>(stream_id));
   return 0;
 }
@@ -571,7 +571,7 @@ int OnStreamClose(ngtcp2_conn* conn, uint32_t flags, int64_t stream_id, uint64_t
   (void)flags;
   (void)app_error_code;
   (void)stream_user_data;
-  auto* d = static_cast<P2pNgtcp2Backend::Impl*>(user_data);
+  auto* d = static_cast<Ngtcp2Backend::Impl*>(user_data);
   if (d != nullptr && d->owner != nullptr) {
     d->owner->MarkClosed(app_error_code == 0 ? UV_EOF : UV_ECONNRESET);
     (void)stream_id;
@@ -586,7 +586,7 @@ int OnStreamReset(ngtcp2_conn* conn, int64_t stream_id, uint64_t final_size,
   (void)final_size;
   (void)app_error_code;
   (void)stream_user_data;
-  auto* d = static_cast<P2pNgtcp2Backend::Impl*>(user_data);
+  auto* d = static_cast<Ngtcp2Backend::Impl*>(user_data);
   if (d != nullptr && d->owner != nullptr) d->owner->MarkClosed(UV_ECONNRESET);
   return 0;
 }
@@ -598,7 +598,7 @@ int OnAckedStreamDataOffset(ngtcp2_conn* conn, int64_t stream_id, uint64_t offse
   (void)offset;
   (void)datalen;
   (void)stream_user_data;
-  auto* d = static_cast<P2pNgtcp2Backend::Impl*>(user_data);
+  auto* d = static_cast<Ngtcp2Backend::Impl*>(user_data);
   if (d == nullptr) return 0;
   // An ACK freed flow-control window, so a stream that was blocked may now have
   // room: clear the flag and let the next pump retry the data.
@@ -627,7 +627,7 @@ int OnGetNewConnectionId(ngtcp2_conn* conn, ngtcp2_cid* cid, uint8_t* token, std
 
 int OnHandshakeConfirmed(ngtcp2_conn* conn, void* user_data) {
   (void)conn;
-  auto* d = static_cast<P2pNgtcp2Backend::Impl*>(user_data);
+  auto* d = static_cast<Ngtcp2Backend::Impl*>(user_data);
   if (d != nullptr) d->confirmed = true;
   return 0;
 }
@@ -639,7 +639,7 @@ int OnPathValidation(ngtcp2_conn* conn, uint32_t flags, const ngtcp2_path* path,
   (void)flags;
   (void)path;
   (void)fallback_path;
-  auto* d = static_cast<P2pNgtcp2Backend::Impl*>(user_data);
+  auto* d = static_cast<Ngtcp2Backend::Impl*>(user_data);
   if (d == nullptr) return 0;
   if (res == NGTCP2_PATH_VALIDATION_RESULT_SUCCESS) {
     ++d->path_validated;
@@ -689,15 +689,15 @@ ngtcp2_cc_algo ParseCcAlgo(const std::string& name, bool* ok) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// P2pNgtcp2Backend
+// Ngtcp2Backend
 // ---------------------------------------------------------------------------
 
-P2pNgtcp2Backend::P2pNgtcp2Backend(std::unique_ptr<Impl> impl) noexcept
+Ngtcp2Backend::Ngtcp2Backend(std::unique_ptr<Impl> impl) noexcept
     : impl_(std::move(impl)) {
   impl_->owner = this;
 }
 
-P2pNgtcp2Backend::~P2pNgtcp2Backend() {
+Ngtcp2Backend::~Ngtcp2Backend() {
   if (impl_ == nullptr) return;
   if (impl_->timer) {
     impl_->timer->Stop();
@@ -729,8 +729,8 @@ P2pNgtcp2Backend::~P2pNgtcp2Backend() {
   }
 }
 
-Result<std::shared_ptr<P2pNgtcp2Backend>> P2pNgtcp2Backend::Create(Loop* loop,
-                                                                 P2pNgtcp2Options options) {
+Result<std::shared_ptr<Ngtcp2Backend>> Ngtcp2Backend::Create(Loop* loop,
+                                                                 Ngtcp2Options options) {
   if (!options.cert_file.empty() && options.key_file.empty()) return Error(UV_EINVAL);
 
   bool cc_ok = true;
@@ -807,12 +807,12 @@ Result<std::shared_ptr<P2pNgtcp2Backend>> P2pNgtcp2Backend::Create(Loop* loop,
     if (!impl->timer) return Error(err != 0 ? err : UV_ENOMEM);
   }
 
-  return std::shared_ptr<P2pNgtcp2Backend>(new P2pNgtcp2Backend(std::move(impl)));
+  return std::shared_ptr<Ngtcp2Backend>(new Ngtcp2Backend(std::move(impl)));
 }
 
-P2pNgtcp2Options& P2pNgtcp2Backend::options() noexcept { return impl_->options; }
+Ngtcp2Options& Ngtcp2Backend::options() noexcept { return impl_->options; }
 
-Result<void> P2pNgtcp2Backend::Attach(P2pQuicBackendContext context) {
+Result<void> Ngtcp2Backend::Attach(QuicBackendContext context) {
   Impl& d = *impl_;
   if (!context.send) return Error(UV_EINVAL);
   if (context.max_datagram_bytes < kMinQuicDatagramBytes) {
@@ -831,7 +831,7 @@ Result<void> P2pNgtcp2Backend::Attach(P2pQuicBackendContext context) {
 namespace {
 
 /// Settings/transport-params shared by client and server creation.
-ngtcp2_settings MakeSettings(const P2pNgtcp2Backend::Impl& d, ngtcp2_cc_algo cc_algo) {
+ngtcp2_settings MakeSettings(const Ngtcp2Backend::Impl& d, ngtcp2_cc_algo cc_algo) {
   ngtcp2_settings settings;
   ngtcp2_settings_default(&settings);
   settings.initial_ts = d.Now();
@@ -844,14 +844,14 @@ ngtcp2_settings MakeSettings(const P2pNgtcp2Backend::Impl& d, ngtcp2_cc_algo cc_
   // ngtcp2 defaults to acknowledging every 2nd ack-eliciting packet, which on a
   // bulk transfer means a standalone ACK datagram per couple of data packets -
   // each one a full write + feed pair through the owner's socket path.  The
-  // default of 16 collapses most of those (see P2pNgtcp2Options::ack_thresh).
+  // default of 16 collapses most of those (see Ngtcp2Options::ack_thresh).
   if (d.options.ack_thresh != 0) settings.ack_thresh = d.options.ack_thresh;
   settings.initial_rtt = 100 * NGTCP2_MILLISECONDS;
   settings.handshake_timeout = 10 * NGTCP2_SECONDS;
   return settings;
 }
 
-ngtcp2_transport_params MakeTransportParams(const P2pNgtcp2Backend::Impl& d) {
+ngtcp2_transport_params MakeTransportParams(const Ngtcp2Backend::Impl& d) {
   ngtcp2_transport_params params;
   ngtcp2_transport_params_default(&params);
   params.initial_max_stream_data_bidi_local = 256 * 1024;
@@ -867,14 +867,14 @@ ngtcp2_transport_params MakeTransportParams(const P2pNgtcp2Backend::Impl& d) {
   return params;
 }
 
-ngtcp2_cc_algo CcAlgoOf(const P2pNgtcp2Backend::Impl& d) {
+ngtcp2_cc_algo CcAlgoOf(const Ngtcp2Backend::Impl& d) {
   bool ok = true;
   return ParseCcAlgo(d.options.cc_algo, &ok);
 }
 
 }  // namespace
 
-Task<Result<void>> P2pNgtcp2Backend::Connect(const Endpoint& peer, CancelToken token) {
+Task<Result<void>> Ngtcp2Backend::Connect(const Endpoint& peer, CancelToken token) {
   // Not a coroutine itself on purpose: a coroutine frame stores parameters, and
   // a `const Endpoint&` parameter would then reference a caller temporary that
   // is gone once the call returns.  Copying before any suspension point is what
@@ -882,7 +882,7 @@ Task<Result<void>> P2pNgtcp2Backend::Connect(const Endpoint& peer, CancelToken t
   return DoConnect(Endpoint(peer), token);
 }
 
-Task<Result<void>> P2pNgtcp2Backend::DoConnect(Endpoint peer, CancelToken token) {
+Task<Result<void>> Ngtcp2Backend::DoConnect(Endpoint peer, CancelToken token) {
   (void)token;
   Impl& d = *impl_;
   if (!d.attached || !d.ctx.send) co_return Error(UV_EINVAL);
@@ -936,7 +936,7 @@ Task<Result<void>> P2pNgtcp2Backend::DoConnect(Endpoint peer, CancelToken token)
   co_return Result<void>{};
 }
 
-int P2pNgtcp2Backend::AcceptServerConn(const Endpoint& from, const std::uint8_t* bytes,
+int Ngtcp2Backend::AcceptServerConn(const Endpoint& from, const std::uint8_t* bytes,
                                        std::size_t length) {
   Impl& d = *impl_;
   ngtcp2_pkt_hd hd;
@@ -976,7 +976,7 @@ int P2pNgtcp2Backend::AcceptServerConn(const Endpoint& from, const std::uint8_t*
   return 0;
 }
 
-int P2pNgtcp2Backend::FeedDatagram(const Endpoint& from,
+int Ngtcp2Backend::FeedDatagram(const Endpoint& from,
                                    std::span<const std::uint8_t> datagram) {
   Impl& d = *impl_;
   if (datagram.empty()) return 0;
@@ -1006,7 +1006,7 @@ int P2pNgtcp2Backend::FeedDatagram(const Endpoint& from,
   return pumped < 0 ? pumped : 0;
 }
 
-int P2pNgtcp2Backend::PumpAndFeed(const Endpoint& from,
+int Ngtcp2Backend::PumpAndFeed(const Endpoint& from,
                                   std::span<const std::uint8_t> datagram) {
   Impl& d = *impl_;
   Impl::Inbound& slot = d.inbound.emplace_back();
@@ -1016,7 +1016,7 @@ int P2pNgtcp2Backend::PumpAndFeed(const Endpoint& from,
   return Pump();
 }
 
-int P2pNgtcp2Backend::ProcessInbound(const Endpoint& from, const std::uint8_t* bytes,
+int Ngtcp2Backend::ProcessInbound(const Endpoint& from, const std::uint8_t* bytes,
                                      std::size_t length) {
   Impl& d = *impl_;
   ++d.datagrams_in;
@@ -1052,7 +1052,7 @@ int P2pNgtcp2Backend::ProcessInbound(const Endpoint& from, const std::uint8_t* b
   return 0;
 }
 
-void P2pNgtcp2Backend::DrainInbound() {
+void Ngtcp2Backend::DrainInbound() {
   Impl& d = *impl_;
   d.draining = true;
   constexpr std::size_t kMaxDrain = 4 * Impl::kMaxQueuedIn;
@@ -1067,7 +1067,7 @@ void P2pNgtcp2Backend::DrainInbound() {
   if (!d.inbound.empty()) d.pump_again = true;
 }
 
-int P2pNgtcp2Backend::WriteOne() {
+int Ngtcp2Backend::WriteOne() {
   Impl& d = *impl_;
   if (d.conn == nullptr || d.closed) return 0;
 
@@ -1152,7 +1152,7 @@ int P2pNgtcp2Backend::WriteOne() {
   return 0;
 }
 
-int P2pNgtcp2Backend::Pump() {
+int Ngtcp2Backend::Pump() {
   Impl& d = *impl_;
   if (d.pumping) {
     d.pump_again = true;
@@ -1187,7 +1187,7 @@ int P2pNgtcp2Backend::Pump() {
   return result;
 }
 
-void P2pNgtcp2Backend::ArmTimer() {
+void Ngtcp2Backend::ArmTimer() {
   Impl& d = *impl_;
   if (!d.timer) return;
   if (d.conn == nullptr || d.closed) {
@@ -1207,7 +1207,7 @@ void P2pNgtcp2Backend::ArmTimer() {
   d.timer->Start(delay, [this]() { OnTimer(); });
 }
 
-void P2pNgtcp2Backend::OnTimer() {
+void Ngtcp2Backend::OnTimer() {
   if (impl_ == nullptr) return;
   Impl& d = *impl_;
   if (d.conn != nullptr && !d.closed) {
@@ -1222,22 +1222,22 @@ void P2pNgtcp2Backend::OnTimer() {
   if (rc < 0) d.last_error = rc;
 }
 
-std::uint64_t P2pNgtcp2Backend::NextWakeTimeUs() const {
+std::uint64_t Ngtcp2Backend::NextWakeTimeUs() const {
   if (impl_->conn == nullptr) return 0;
   const ngtcp2_tstamp expiry = ngtcp2_conn_get_expiry(impl_->conn);
   if (expiry == UINT64_MAX) return 0;
   return expiry / 1000;  // nanoseconds -> microseconds, same unit as picoquic
 }
 
-bool P2pNgtcp2Backend::ready() const noexcept { return impl_->ready; }
+bool Ngtcp2Backend::ready() const noexcept { return impl_->ready; }
 
-std::string P2pNgtcp2Backend::negotiated_alpn() const {
+std::string Ngtcp2Backend::negotiated_alpn() const {
   if (impl_->tls == nullptr) return {};
   const char* alpn = ptls_get_negotiated_protocol(impl_->tls);
   return alpn != nullptr ? std::string(alpn) : std::string();
 }
 
-void P2pNgtcp2Backend::BindStream(std::uint64_t stream_id) {
+void Ngtcp2Backend::BindStream(std::uint64_t stream_id) {
   Impl& d = *impl_;
   d.stream_id = stream_id;
   d.stream_bound = true;
@@ -1245,15 +1245,15 @@ void P2pNgtcp2Backend::BindStream(std::uint64_t stream_id) {
   // the peer and is already open on the wire.
   if (d.server_side) d.stream_opened = true;
   if (!d.stream) {
-    d.stream = std::shared_ptr<P2pNgtcp2Stream>(new P2pNgtcp2Stream(this, d.loop, stream_id));
+    d.stream = std::shared_ptr<Ngtcp2Stream>(new Ngtcp2Stream(this, d.loop, stream_id));
   }
 }
 
-void P2pNgtcp2Backend::DeliverStreamData(std::uint64_t stream_id, const std::uint8_t* bytes,
+void Ngtcp2Backend::DeliverStreamData(std::uint64_t stream_id, const std::uint8_t* bytes,
                                         std::size_t length, bool fin) {
   Impl& d = *impl_;
   if (!d.stream_bound || d.stream_id != stream_id) BindStream(stream_id);
-  P2pNgtcp2Stream::Impl* s = d.stream->impl_.get();
+  Ngtcp2Stream::Impl* s = d.stream->impl_.get();
   if (bytes != nullptr && length != 0) {
     if (s->offset != 0 && s->offset == s->inbound.size()) {
       s->inbound.clear();
@@ -1265,14 +1265,14 @@ void P2pNgtcp2Backend::DeliverStreamData(std::uint64_t stream_id, const std::uin
   WakeReaders(s, 0);
 }
 
-void P2pNgtcp2Backend::MarkClosed(int code) noexcept {
+void Ngtcp2Backend::MarkClosed(int code) noexcept {
   Impl& d = *impl_;
   if (d.closed) return;
   d.closed = true;
   d.ready = false;
   if (d.timer) d.timer->Stop();
   if (d.stream) {
-    P2pNgtcp2Stream::Impl* s = d.stream->impl_.get();
+    Ngtcp2Stream::Impl* s = d.stream->impl_.get();
     s->closed = true;
     s->error = code < 0 ? code : UV_EOF;
     WakeReaders(s, s->error);
@@ -1280,7 +1280,7 @@ void P2pNgtcp2Backend::MarkClosed(int code) noexcept {
   }
 }
 
-int P2pNgtcp2Backend::QueueStreamData(std::uint64_t stream_id, std::string_view data, bool fin) {
+int Ngtcp2Backend::QueueStreamData(std::uint64_t stream_id, std::string_view data, bool fin) {
   Impl& d = *impl_;
   if (d.conn == nullptr) return UV_ENOTCONN;
   if (d.closed) return UV_EPIPE;
@@ -1300,20 +1300,20 @@ int P2pNgtcp2Backend::QueueStreamData(std::uint64_t stream_id, std::string_view 
   return pumped < 0 ? pumped : 0;
 }
 
-std::uint64_t P2pNgtcp2Backend::bound_stream_id() const noexcept {
+std::uint64_t Ngtcp2Backend::bound_stream_id() const noexcept {
   return impl_->stream_bound ? impl_->stream_id : 0;
 }
 
-std::uint64_t P2pNgtcp2Backend::datagrams_out() const noexcept { return impl_->datagrams_out; }
+std::uint64_t Ngtcp2Backend::datagrams_out() const noexcept { return impl_->datagrams_out; }
 
-std::size_t P2pNgtcp2Backend::largest_datagram_out() const noexcept { return impl_->largest_out; }
+std::size_t Ngtcp2Backend::largest_datagram_out() const noexcept { return impl_->largest_out; }
 
-Task<Result<void>> P2pNgtcp2Backend::Migrate(const Endpoint& new_peer, CancelToken token) {
+Task<Result<void>> Ngtcp2Backend::Migrate(const Endpoint& new_peer, CancelToken token) {
   // Same reasoning as Connect(): hand the frame a value, not a reference.
   return DoMigrate(Endpoint(new_peer), token);
 }
 
-Task<Result<void>> P2pNgtcp2Backend::DoMigrate(Endpoint new_peer, CancelToken token) {
+Task<Result<void>> Ngtcp2Backend::DoMigrate(Endpoint new_peer, CancelToken token) {
   (void)token;
   Impl& d = *impl_;
   if (d.conn == nullptr) co_return Error(UV_ENOTCONN);
@@ -1335,7 +1335,7 @@ Task<Result<void>> P2pNgtcp2Backend::DoMigrate(Endpoint new_peer, CancelToken to
   co_return Result<void>{};
 }
 
-void P2pNgtcp2Backend::Rollback() noexcept {
+void Ngtcp2Backend::Rollback() noexcept {
   Impl& d = *impl_;
   if (d.conn == nullptr || !d.old_peer.valid()) return;
   ngtcp2_path_storage np;
@@ -1348,20 +1348,20 @@ void P2pNgtcp2Backend::Rollback() noexcept {
   }
 }
 
-std::shared_ptr<Stream> P2pNgtcp2Backend::stream() const {
+std::shared_ptr<Stream> Ngtcp2Backend::stream() const {
   return impl_->stream ? std::static_pointer_cast<Stream>(impl_->stream) : nullptr;
 }
 
-Endpoint P2pNgtcp2Backend::peer_endpoint() const {
+Endpoint Ngtcp2Backend::peer_endpoint() const {
   // What Connect()/Migrate()/Attach() asked us to talk to.  ngtcp2 keeps its own
   // path internally and only switches after the PATH_CHALLENGE round trip, so
   // reporting its answer here would say "the old address" right after Migrate().
   return impl_->peer;
 }
 
-P2pQuicBackendStats P2pNgtcp2Backend::stats() const {
+QuicBackendStats Ngtcp2Backend::stats() const {
   const Impl& d = *impl_;
-  P2pQuicBackendStats s;
+  QuicBackendStats s;
   s.path_challenges_sent = d.migrations;
   s.path_responses_received = d.path_validated;
   s.migrations = d.migrations;
@@ -1370,9 +1370,9 @@ P2pQuicBackendStats P2pNgtcp2Backend::stats() const {
   return s;
 }
 
-P2pLinkMetrics P2pNgtcp2Backend::link_metrics() const {
+LinkMetrics Ngtcp2Backend::link_metrics() const {
   Impl& d = *impl_;
-  P2pLinkMetrics m;
+  LinkMetrics m;
   if (d.conn != nullptr) {
     ngtcp2_conn_info info;
     ngtcp2_conn_get_conn_info(d.conn, &info);
@@ -1381,7 +1381,7 @@ P2pLinkMetrics P2pNgtcp2Backend::link_metrics() const {
   return m;
 }
 
-void P2pNgtcp2Backend::Close() {
+void Ngtcp2Backend::Close() {
   Impl& d = *impl_;
   if (d.closed) return;
   if (d.conn != nullptr) {

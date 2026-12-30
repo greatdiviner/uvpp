@@ -44,8 +44,8 @@ namespace transport {
 inline constexpr std::size_t kConnectionTagCount = 4;
 inline constexpr std::size_t kTransportKindCount = 7;
 inline constexpr std::size_t kP2pSelectedModeCount = 5;      ///< 0 none, 1 QUIC, 2 KCP, 3 KCP+FEC, 4 TCP direct
-inline constexpr std::size_t kP2pNegotiationPhaseCount = 9;  ///< P2pNegotiationState 0..8
-inline constexpr std::size_t kP2pUdpDropReasonCount = 9;     ///< P2pUdpDropReason 1..9 (0 unused)
+inline constexpr std::size_t kP2pNegotiationPhaseCount = 9;  ///< NegotiationState 0..8
+inline constexpr std::size_t kP2pUdpDropReasonCount = 9;     ///< UdpDropReason 1..9 (0 unused)
 
 /// One fixed `(tag, transport)` counter bucket.  Plain values; copied out by value.
 struct ScenarioCellSnapshot {
@@ -254,15 +254,15 @@ class UVPP_API ScenarioMetrics final : public metrics::MetricSink {
   void RecordP2pPathProbeTimeout(ConnectionTag tag, std::uint64_t count = 1) noexcept;
   void RecordP2pPathProbeFailed(ConnectionTag tag, std::uint64_t count = 1) noexcept;
   void RecordP2pPathProbePmtuFallback(ConnectionTag tag, std::uint64_t count = 1) noexcept;
-  /// phase: P2pNegotiationState numeric value (0..8).
+  /// phase: NegotiationState numeric value (0..8).
   void RecordP2pNegotiationPhase(ConnectionTag tag, std::uint8_t phase) noexcept;
-  /// mode: P2pDataMode numeric value (0..4).
+  /// mode: DataMode numeric value (0..4).
   void RecordP2pNegotiationSelectedMode(ConnectionTag tag, std::uint8_t mode) noexcept;
   void RecordP2pModeSwitchRequested(ConnectionTag tag, std::uint64_t count = 1) noexcept;
   void RecordP2pModeSwitchResult(ConnectionTag tag, bool accepted, bool rollback = false) noexcept;
   void RecordP2pMigrateResult(ConnectionTag tag, bool success, bool rollback = false) noexcept;
   void RecordP2pSocketPortRotated(ConnectionTag tag, std::uint16_t port) noexcept;
-  /// reason: P2pUdpDropReason numeric value (1..9).
+  /// reason: UdpDropReason numeric value (1..9).
   void RecordP2pUdpDrop(ConnectionTag tag, std::uint8_t reason) noexcept;
 
   /// pending 请求计数（客户端在途请求 / 服务端活动请求）。Add 后不会小于 0。

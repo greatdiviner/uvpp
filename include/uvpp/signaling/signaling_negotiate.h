@@ -1,5 +1,7 @@
 // uvpp - signaling::NegotiationService（P2P 协商：把两个人拉到一个房间里）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 设计取舍见 docs/DESIGN.md §17.41。这个服务只做四件事，而且顺序不能换：
 //
 //   1. **预校验**：票据（谁查过这块、票只能用一次）、在线、策略/阻断、配额、限速。
@@ -15,6 +17,8 @@
 //
 // 协商层**不解释载荷**：`Negotiate::body` 是 `ice::` 的候选、SDP 片段还是私有握手，
 // 库不管。这条边界让 ICE 的线格式可以独立演进，也让这个服务能被非 ICE 的传输复用。
+//
+// SPDX-License-Identifier: MIT
 
 #pragma once
 

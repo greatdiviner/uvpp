@@ -24,6 +24,7 @@
 #include <vector>
 
 #include <uvpp/transport/tls.h>
+#include <uvpp/transport/tcp_stream.h>
 
 namespace uvpp {
 

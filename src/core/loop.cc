@@ -1067,7 +1067,7 @@ std::shared_ptr<Async> Loop::MakeAsync(std::function<void()> callback, int* erro
 
 std::shared_ptr<Timer> Loop::MakeTimer(int* error) { return Timer::Create(this, error); }
 
-std::shared_ptr<Timer> Loop::MakeTimer(clock_type clock, int* error) {
+std::shared_ptr<Timer> Loop::MakeTimer(ClockType clock, int* error) {
   Timer::Options options;
   options.clock = clock;
   return Timer::Create(this, options, error);
@@ -1102,7 +1102,7 @@ std::shared_ptr<Timer> Loop::RunAfter(std::chrono::milliseconds delay, std::func
 }
 
 std::shared_ptr<Timer> Loop::RunAfter(std::chrono::milliseconds delay, std::function<void()> callback,
-                                      clock_type clock, int* error) {
+                                      ClockType clock, int* error) {
   int rc = 0;
   Timer::Options options;
   options.clock = clock;
@@ -1152,7 +1152,7 @@ std::shared_ptr<Timer> Loop::RunEvery(std::chrono::milliseconds interval, std::f
 }
 
 std::shared_ptr<Timer> Loop::RunEvery(std::chrono::milliseconds interval, std::function<void()> callback,
-                                      clock_type clock, int* error) {
+                                      ClockType clock, int* error) {
   int rc = 0;
   Timer::Options options;
   options.clock = clock;

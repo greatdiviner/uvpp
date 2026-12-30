@@ -822,7 +822,7 @@ struct Connection::Impl {
   };
 
   std::shared_ptr<Stream> stream;
-  bool is_client = false;
+  bool IsClient = false;
   Options options;
   std::string subprotocol;
   /// Bytes arrive here and are consumed by advancing |read_pos|: erasing the
@@ -1014,14 +1014,14 @@ struct Connection::Impl {
     // restored below, so unmasking in place is safe either way.
     char* const dst = const_cast<char*>(Src() + offset);
     unsigned char key[4] = {0, 0, 0, 0};
-    if (!is_client) {
+    if (!IsClient) {
       std::memcpy(key, Src() + offset - 4, 4);
       UnmaskInPlace(dst, size, key, 0);
     }
     const auto restore_mask = [&] {
       // XOR is its own inverse: restoring the wire bytes leaves the buffer in a
       // state the slow path can read (and fail) exactly as before.
-      if (!is_client) UnmaskInPlace(dst, size, key, 0);
+      if (!IsClient) UnmaskInPlace(dst, size, key, 0);
     };
     if (rsv != 0) {
       // Compressed frame, whole in the buffer: inflate into the codec's reused
@@ -1072,7 +1072,7 @@ struct Connection::Impl {
       *out = Error(UV_EINVAL);
       return true;
     }
-    if (is_client) return false;  // client frames are masked: keep that on the slow path
+    if (IsClient) return false;  // client frames are masked: keep that on the slow path
     // Coordinate with the coroutine writers before touching the shared codec or
     // the batch buffer: a contended lock simply falls back to the slow path,
     // which waits properly. Encoder in, nothing out: the codec buffer is
@@ -1135,7 +1135,7 @@ struct Connection::Impl {
     const auto op = static_cast<Opcode>(b0 & 0x0f);
     if (op != Opcode::kText && op != Opcode::kBinary) return false;
     const bool masked = (b1 & 0x80) != 0;
-    if (masked == is_client) return false;
+    if (masked == IsClient) return false;
     std::uint64_t length = b1 & 0x7f;
     std::size_t header = 2;
     if (length == 126) {
@@ -1194,7 +1194,7 @@ struct Connection::Impl {
     const auto op = static_cast<Opcode>(b0 & 0x0f);
     if (op != Opcode::kText && op != Opcode::kBinary) return false;
     const bool masked = (b1 & 0x80) != 0;
-    if (masked == is_client) return false;  // wrong direction
+    if (masked == IsClient) return false;  // wrong direction
     const std::uint64_t short_length = b1 & 0x7f;
     std::size_t header = 2;
     if (short_length == 126) {
@@ -1264,7 +1264,7 @@ struct Connection::Impl {
         return false;
     }
     header.masked = (b1 & 0x80) != 0;
-    if (header.masked == is_client) {  // wrong direction
+    if (header.masked == IsClient) {  // wrong direction
       *err = UV_EPROTO;
       return false;
     }
@@ -1342,7 +1342,7 @@ struct Connection::Impl {
         co_return Error(UV_EPROTO);
     }
     header.masked = (b1 & 0x80) != 0;
-    if (header.masked == is_client) co_return Error(UV_EPROTO);  // wrong direction
+    if (header.masked == IsClient) co_return Error(UV_EPROTO);  // wrong direction
 
     const std::uint64_t short_length = b1 & 0x7f;
     if (short_length == 126) {
@@ -1421,7 +1421,7 @@ struct Connection::Impl {
     std::size_t header_len = 0;
     header[header_len++] = static_cast<char>((fin ? 0x80 : 0x00) | (rsv1 ? 0x40 : 0x00) |
                                              static_cast<std::uint8_t>(opcode));
-    const bool mask = is_client;
+    const bool mask = IsClient;
     const unsigned char mask_bit = mask ? 0x80 : 0x00;
     if (payload.size() < 126) {
       header[header_len++] = static_cast<char>(mask_bit | static_cast<unsigned char>(payload.size()));
@@ -1501,17 +1501,17 @@ bool DeflateAvailable() noexcept {
 #endif
 }
 
-std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, bool is_client,
+std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, bool client_side,
                                                Options options, std::string leftover, int* error) {
   detail::WsNegotiated negotiated;
   negotiated.deflate = options.deflate.enabled && DeflateAvailable();
   negotiated.send_takeover = !options.deflate.no_context_takeover;
   negotiated.recv_takeover = !options.deflate.no_context_takeover;
-  return Create(std::move(stream), is_client, std::move(options), std::move(leftover), negotiated,
+  return Create(std::move(stream), client_side, std::move(options), std::move(leftover), negotiated,
                 error);
 }
 
-std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, bool is_client,
+std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, bool client_side,
                                                Options options, std::string leftover,
                                                const detail::WsNegotiated& negotiated, int* error) {
   if (stream == nullptr || options.max_message_bytes == 0) {
@@ -1520,7 +1520,7 @@ std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, b
   }
   auto connection = std::shared_ptr<Connection>(new Connection());
   connection->impl_->stream = std::move(stream);
-  connection->impl_->is_client = is_client;
+  connection->impl_->IsClient = client_side;
   connection->impl_->deflate = negotiated.deflate;
   connection->impl_->send_takeover = negotiated.send_takeover;
   connection->impl_->recv_takeover = negotiated.recv_takeover;
@@ -1553,7 +1553,7 @@ std::shared_ptr<Connection> Connection::Create(std::shared_ptr<Stream> stream, b
 
 std::shared_ptr<Stream> Connection::stream() const { return impl_->stream; }
 
-bool Connection::is_client() const { return impl_->is_client; }
+bool Connection::IsClient() const { return impl_->IsClient; }
 
 bool Connection::closed() const { return impl_->closed; }
 

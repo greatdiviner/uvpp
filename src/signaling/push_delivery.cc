@@ -404,7 +404,7 @@ Result<LocalPushBatchResult> LocalPushDispatcher::DeliverBatch(
       ++out.malformed;
       continue;
     }
-    wire::SignalingPacket packet;
+    wire::Packet packet;
     packet.header.packet_id = next_packet_id_++;
     packet.header.version = wire::kProtocolVersion;
     packet.header.type = wire::PacketType::kPushDeliver;

@@ -5,6 +5,7 @@ set(UVPP_CORE_SOURCES
   src/core/cancel.cc
   src/core/clock.cc
   src/core/coro_io.cc
+  src/core/endpoint.cc
   src/core/error.cc
   src/core/handle.cc
   src/core/loop.cc

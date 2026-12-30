@@ -122,7 +122,7 @@ class UVPP_API JsonFormatter final : public Formatter {
 };
 
 /// 一个 Logger 的完整配置（v5.3 新增；旧 `SetLevel/SetSink` 保持兼容）。
-struct LoggerConfig {
+struct LoggerOptions {
   Level min_level = Level::kInfo;
   std::string pattern = "{timestamp:%Y-%m-%d %H:%M:%S.%3f} [{level}] [{tag}] {message}";
   TimeZone timezone = TimeZone::kLocal;
@@ -136,6 +136,8 @@ struct LoggerConfig {
   std::shared_ptr<ByteSink> destination;   ///< 为空时输出到 stdout
   std::vector<std::string> tag_prefixes;   ///< 仅接收匹配前缀的 tag；空 = 全部
 };
+
+using LoggerConfig [[deprecated("use LoggerOptions")]] = LoggerOptions;
 
 }  // namespace log
 }  // namespace uvpp

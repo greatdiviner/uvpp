@@ -74,7 +74,7 @@ Result<std::uint64_t> RandomConv() {
   return Error(UV_EIO);
 }
 
-Result<void> ValidateFecOptions(const P2pKcpFecOptions& options) {
+Result<void> ValidateFecOptions(const KcpFecOptions& options) {
   if (!options.enabled) return Result<void>{};
   if (options.data_shards < 2 || options.data_shards > 8) return Error(UV_EINVAL);
   if (options.parity_shards != 1) return Error(UV_ENOTSUP);
@@ -165,10 +165,10 @@ Result<ParsedFecHeader> ParseFecHeader(std::span<const std::uint8_t> body) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// FEC encoder (public helper, also used by P2pKcpHub)
+// FEC encoder (public helper, also used by KcpHub)
 // ---------------------------------------------------------------------------
 Result<std::vector<std::string>> EncodeP2pKcpFecGroup(
-    std::uint64_t conv, std::uint32_t group_id, const P2pKcpFecOptions& options,
+    std::uint64_t conv, std::uint32_t group_id, const KcpFecOptions& options,
     const std::shared_ptr<KcpAuthProvider>& provider, std::string_view session_token,
     std::span<const std::string_view> payloads) {
 #if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
@@ -239,7 +239,7 @@ Result<std::vector<std::string>> EncodeP2pKcpFecGroup(
 // ---------------------------------------------------------------------------
 // FEC decoder
 // ---------------------------------------------------------------------------
-struct P2pKcpFecDecoder::Group {
+struct KcpFecDecoder::Group {
   Endpoint endpoint;
   std::uint16_t data_shards = 0;
   std::uint16_t parity_shards = 0;
@@ -250,12 +250,12 @@ struct P2pKcpFecDecoder::Group {
   bool parity_received = false;
 };
 
-struct P2pKcpFecDecoder::Impl {
+struct KcpFecDecoder::Impl {
   std::uint64_t conv = 0;
-  P2pKcpFecOptions options{};
+  KcpFecOptions options{};
   std::shared_ptr<KcpAuthProvider> provider;
   std::string session_key;
-  P2pKcpFecStats stats{};
+  KcpFecStats stats{};
   std::map<std::uint32_t, Group> groups;
   bool has_max_group = false;
   std::uint32_t max_group_id = 0;
@@ -296,11 +296,11 @@ Result<void> ValidateShardPlaintext(std::size_t shard_size, std::size_t max_shar
 }  // namespace
 #endif
 
-P2pKcpFecDecoder::P2pKcpFecDecoder(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
-P2pKcpFecDecoder::~P2pKcpFecDecoder() = default;
+KcpFecDecoder::KcpFecDecoder(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+KcpFecDecoder::~KcpFecDecoder() = default;
 
-Result<std::unique_ptr<P2pKcpFecDecoder>> P2pKcpFecDecoder::Create(
-    std::uint64_t conv, const P2pKcpFecOptions& options,
+Result<std::unique_ptr<KcpFecDecoder>> KcpFecDecoder::Create(
+    std::uint64_t conv, const KcpFecOptions& options,
     std::shared_ptr<KcpAuthProvider> provider, std::string_view session_token) {
 #if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
   auto opt_ok = ValidateFecOptions(options);
@@ -314,7 +314,7 @@ Result<std::unique_ptr<P2pKcpFecDecoder>> P2pKcpFecDecoder::Create(
   impl->options = options;
   impl->provider = std::move(provider);
   impl->session_key = std::move(*key);
-  return std::unique_ptr<P2pKcpFecDecoder>(new P2pKcpFecDecoder(std::move(impl)));
+  return std::unique_ptr<KcpFecDecoder>(new KcpFecDecoder(std::move(impl)));
 #else
   (void)conv;
   (void)options;
@@ -324,15 +324,15 @@ Result<std::unique_ptr<P2pKcpFecDecoder>> P2pKcpFecDecoder::Create(
 #endif
 }
 
-P2pKcpFecStats P2pKcpFecDecoder::stats() const noexcept {
-  return impl_ ? impl_->stats : P2pKcpFecStats{};
+KcpFecStats KcpFecDecoder::stats() const noexcept {
+  return impl_ ? impl_->stats : KcpFecStats{};
 }
 
-std::size_t P2pKcpFecDecoder::pending_groups() const noexcept {
+std::size_t KcpFecDecoder::pending_groups() const noexcept {
   return impl_ ? impl_->groups.size() : 0;
 }
 
-Result<std::vector<std::string>> P2pKcpFecDecoder::AddBody(
+Result<std::vector<std::string>> KcpFecDecoder::AddBody(
     const Endpoint& from, std::span<const std::uint8_t> body) {
 #if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
   if (!impl_ || impl_->provider == nullptr) return Error(UV_EACCES);
@@ -500,26 +500,26 @@ Result<std::vector<std::string>> P2pKcpFecDecoder::AddBody(
 // ---------------------------------------------------------------------------
 // Transport / Hub
 // ---------------------------------------------------------------------------
-struct P2pKcpHub::TimerOpaque {
+struct KcpHub::TimerOpaque {
   std::shared_ptr<Timer> timer;
 };
 
-P2pKcpTransport::~P2pKcpTransport() = default;
+KcpTransport::~KcpTransport() = default;
 
-std::uint64_t P2pKcpTransport::conv() const noexcept {
+std::uint64_t KcpTransport::conv() const noexcept {
   return stream_ ? stream_->conv() : 0;
 }
 
-Endpoint P2pKcpTransport::peer_endpoint() const {
+Endpoint KcpTransport::peer_endpoint() const {
   return stream_ ? stream_->peer_endpoint() : Endpoint{};
 }
 
-KcpMigrationStats P2pKcpTransport::migration_stats() const {
+KcpMigrationStats KcpTransport::migration_stats() const {
   return stream_ ? stream_->migration_stats() : KcpMigrationStats{};
 }
 
-P2pKcpFecStats P2pKcpTransport::fec_stats() const noexcept {
-  P2pKcpFecStats out = fec_out_stats_;
+KcpFecStats KcpTransport::fec_stats() const noexcept {
+  KcpFecStats out = fec_out_stats_;
   if (fec_decoder_) {
     const auto in = fec_decoder_->stats();
     out.shards_received = in.shards_received;
@@ -532,15 +532,15 @@ P2pKcpFecStats P2pKcpTransport::fec_stats() const noexcept {
   return out;
 }
 
-std::size_t P2pKcpTransport::WriteQueueSize() const noexcept {
+std::size_t KcpTransport::WriteQueueSize() const noexcept {
   return stream_ ? stream_->WriteQueueSize() : 0;
 }
 
-void P2pKcpTransport::Feed(const Endpoint& from, std::span<const std::uint8_t> datagram) {
+void KcpTransport::Feed(const Endpoint& from, std::span<const std::uint8_t> datagram) {
   if (stream_) (void)stream_->Feed(datagram, from);
 }
 
-Result<std::vector<std::string>> P2pKcpTransport::FeedFec(
+Result<std::vector<std::string>> KcpTransport::FeedFec(
     const Endpoint& from, std::span<const std::uint8_t> body) {
   if (!fec_enabled_ || !fec_decoder_) return Error(UV_ENOTSUP);
   auto payloads = fec_decoder_->AddBody(from, body);
@@ -556,11 +556,11 @@ Result<std::vector<std::string>> P2pKcpTransport::FeedFec(
   return payloads;
 }
 
-Result<std::shared_ptr<P2pKcpHub>> P2pKcpHub::Create(Loop* loop,
+Result<std::shared_ptr<KcpHub>> KcpHub::Create(Loop* loop,
                                                      std::shared_ptr<UdpMainSocket> socket) {
   if (loop == nullptr || socket == nullptr || !socket->bound()) return Error(UV_EINVAL);
-  auto hub = std::shared_ptr<P2pKcpHub>(new P2pKcpHub(loop, std::move(socket)));
-  std::weak_ptr<P2pKcpHub> weak = hub;
+  auto hub = std::shared_ptr<KcpHub>(new KcpHub(loop, std::move(socket)));
+  std::weak_ptr<KcpHub> weak = hub;
   hub->socket_->SetSink(UvnpMsgType::kKcpPayload,
                         [weak](const Endpoint& from, std::span<const std::uint8_t> packet) {
                           if (auto self = weak.lock()) self->Feed(from, packet);
@@ -568,17 +568,17 @@ Result<std::shared_ptr<P2pKcpHub>> P2pKcpHub::Create(Loop* loop,
   return hub;
 }
 
-P2pKcpHub::~P2pKcpHub() {
+KcpHub::~KcpHub() {
   if (fec_timer_ && fec_timer_->timer) fec_timer_->timer->Stop();
   fec_timer_.reset();
 }
 
-int P2pKcpHub::EnsureFecTimer() {
+int KcpHub::EnsureFecTimer() {
   if (fec_timer_ && fec_timer_->timer) return 0;
   int error = 0;
   auto timer = Timer::Create(loop_, &error);
   if (!timer) return error != 0 ? error : UV_ENOMEM;
-  std::weak_ptr<P2pKcpHub> weak = shared_from_this();
+  std::weak_ptr<KcpHub> weak = shared_from_this();
   if (auto rc = timer->Start(std::chrono::milliseconds(10), std::chrono::milliseconds(10),
                              [weak]() {
                                if (auto self = weak.lock()) self->FlushAllFec();
@@ -591,7 +591,7 @@ int P2pKcpHub::EnsureFecTimer() {
   return 0;
 }
 
-void P2pKcpHub::FlushFec(P2pKcpTransport& transport, const Endpoint& to) {
+void KcpHub::FlushFec(KcpTransport& transport, const Endpoint& to) {
 #if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
   if (transport.fec_pending_.empty()) return;
   const std::weak_ptr<UdpMainSocket> weak_socket = socket_;
@@ -633,7 +633,7 @@ void P2pKcpHub::FlushFec(P2pKcpTransport& transport, const Endpoint& to) {
 #endif
 }
 
-void P2pKcpHub::FlushAllFec() {
+void KcpHub::FlushAllFec() {
   const std::uint64_t now = MonotonicNanos();
   std::vector<std::pair<std::uint64_t, Endpoint>> flush;
   for (auto& [conv, weak] : sessions_) {
@@ -654,7 +654,7 @@ void P2pKcpHub::FlushAllFec() {
   }
 }
 
-int P2pKcpHub::SendKcpDatagram(std::uint64_t conv, const Endpoint& to,
+int KcpHub::SendKcpDatagram(std::uint64_t conv, const Endpoint& to,
                                std::span<const std::uint8_t> datagram) {
   auto it = sessions_.find(conv);
   auto transport = it == sessions_.end() ? nullptr : it->second.lock();
@@ -675,7 +675,7 @@ int P2pKcpHub::SendKcpDatagram(std::uint64_t conv, const Endpoint& to,
   return socket_->SendPacket(to, *packet);
 }
 
-Result<std::shared_ptr<P2pKcpTransport>> P2pKcpHub::Open(P2pKcpOptions options) {
+Result<std::shared_ptr<KcpTransport>> KcpHub::Open(P2pKcpOptions options) {
   if (loop_ == nullptr || socket_ == nullptr || !options.peer.valid()) {
     return Error(UV_EINVAL);
   }
@@ -706,15 +706,15 @@ Result<std::shared_ptr<P2pKcpTransport>> P2pKcpHub::Open(P2pKcpOptions options) 
   auto provider_copy = options.provider;
   auto fec_options = options.fec;
   std::string token_copy = options.session_token;
-  std::unique_ptr<P2pKcpFecDecoder> decoder;
+  std::unique_ptr<KcpFecDecoder> decoder;
   if (fec_options.enabled) {
-    auto created = P2pKcpFecDecoder::Create(conv, fec_options, provider_copy, token_copy);
+    auto created = KcpFecDecoder::Create(conv, fec_options, provider_copy, token_copy);
     if (!created) return Error(created.error());
     decoder = std::move(*created);
     if (auto timer_rc = EnsureFecTimer(); timer_rc < 0) return Error(timer_rc);
   }
 
-  std::weak_ptr<P2pKcpHub> weak_hub = shared_from_this();
+  std::weak_ptr<KcpHub> weak_hub = shared_from_this();
   KcpDatagramSendFn send = [weak_hub, conv](const Endpoint& to,
                                             std::span<const std::uint8_t> datagram) -> int {
     auto hub = weak_hub.lock();
@@ -731,8 +731,8 @@ Result<std::shared_ptr<P2pKcpTransport>> P2pKcpHub::Open(P2pKcpOptions options) 
     (*stream)->Abort();
     return Error(configured.error());
   }
-  auto transport = std::shared_ptr<P2pKcpTransport>(
-      new P2pKcpTransport(shared_from_this(), std::move(*stream)));
+  auto transport = std::shared_ptr<KcpTransport>(
+      new KcpTransport(shared_from_this(), std::move(*stream)));
   transport->udp_session_id_ = options.udp_session_id;
   transport->fec_enabled_ = fec_options.enabled;
   transport->fec_options_ = fec_options;
@@ -743,7 +743,7 @@ Result<std::shared_ptr<P2pKcpTransport>> P2pKcpHub::Open(P2pKcpOptions options) 
   return transport;
 }
 
-std::size_t P2pKcpHub::session_count() const noexcept {
+std::size_t KcpHub::session_count() const noexcept {
   std::size_t count = 0;
   for (const auto& [conv, weak] : sessions_) {
     (void)conv;
@@ -752,7 +752,7 @@ std::size_t P2pKcpHub::session_count() const noexcept {
   return count;
 }
 
-void P2pKcpHub::Feed(const Endpoint& from, std::span<const std::uint8_t> packet) {
+void KcpHub::Feed(const Endpoint& from, std::span<const std::uint8_t> packet) {
   ++stats_.datagrams;
   // The whole outer header is the 2-byte data prefix; the KCP datagram owns
   // everything behind it, including the 64-bit conv this hub routes on.

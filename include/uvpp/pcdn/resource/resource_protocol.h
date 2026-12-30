@@ -107,6 +107,7 @@ struct UVPP_API Header {
   std::uint32_t payload_length = 0;
 };
 
+
 /// 一条完整消息。
 ///
 /// `payload` 是只读视图：OFF 构型指向解码输入缓冲；protobuf 构型指向 `owned_payload`

@@ -1,5 +1,7 @@
 // uvpp - a small RAII / smart-pointer C++ wrapper around libuv.
 //
+// SPDX-License-Identifier: MIT
+//
 // 不可变配置快照与热更新存储（v3.55）。
 //
 // 设计边界：

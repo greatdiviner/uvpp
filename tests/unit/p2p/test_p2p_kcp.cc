@@ -34,7 +34,7 @@ using uvpp::KcpMode;
 using uvpp::KcpOptions;
 using uvpp::KcpMigrationOptions;
 using uvpp::LoopThread;
-using uvpp::P2pAeadAuthProvider;
+using uvpp::AeadAuthProvider;
 using uvpp::Task;
 using uvpp_test::Cell;
 using uvpp_test::Text;
@@ -69,12 +69,12 @@ Task<void> WriteMsg(std::shared_ptr<uvpp::KcpStream> stream, std::string msg, Ce
   *status = written ? 0 : written.error();
 }
 
-std::shared_ptr<P2pAeadAuthProvider> MakeProvider(std::uint8_t seed = 0x5A) {
+std::shared_ptr<AeadAuthProvider> MakeProvider(std::uint8_t seed = 0x5A) {
   std::array<std::uint8_t, 32> base{};
   for (std::size_t i = 0; i < base.size(); ++i) {
     base[i] = static_cast<std::uint8_t>(seed + i);
   }
-  auto provider = P2pAeadAuthProvider::Create(base);
+  auto provider = AeadAuthProvider::Create(base);
   CHECK(provider.has_value());
   return *provider;
 }
@@ -104,8 +104,8 @@ P2pKcpOptions BaseOptions(const Endpoint& peer, std::uint64_t conv,
 struct Pair {
   std::shared_ptr<UdpMainSocket> sock_a;
   std::shared_ptr<UdpMainSocket> sock_b;
-  std::shared_ptr<P2pKcpHub> hub_a;
-  std::shared_ptr<P2pKcpHub> hub_b;
+  std::shared_ptr<KcpHub> hub_a;
+  std::shared_ptr<KcpHub> hub_b;
   Endpoint ep_a;
   Endpoint ep_b;
 };
@@ -117,8 +117,8 @@ void RunEchoMode(bool payload_auth, bool plain_tag, const std::string& label,
   const std::uint64_t conv = 0xA1B2C3D40ABC1234ull;
   auto provider_a = payload_auth ? MakeProvider(0x31) : nullptr;
   auto provider_b = payload_auth ? MakeProvider(0x31) : nullptr;
-  std::shared_ptr<P2pKcpTransport> a;
-  std::shared_ptr<P2pKcpTransport> b;
+  std::shared_ptr<KcpTransport> a;
+  std::shared_ptr<KcpTransport> b;
   Outcome echo;
   Cell<int> written{-1};
   const std::string payload = large ? std::string(3200, 'L') : std::string("hello-kcp-data-plane");
@@ -130,8 +130,8 @@ void RunEchoMode(bool payload_auth, bool plain_tag, const std::string& label,
     auto sb = UdpMainSocket::Create(thread.loop(), uo);
     CHECK(sa.has_value());
     CHECK(sb.has_value());
-    auto hub_a = P2pKcpHub::Create(thread.loop(), *sa);
-    auto hub_b = P2pKcpHub::Create(thread.loop(), *sb);
+    auto hub_a = KcpHub::Create(thread.loop(), *sa);
+    auto hub_b = KcpHub::Create(thread.loop(), *sb);
     CHECK(hub_a.has_value());
     CHECK(hub_b.has_value());
     CHECK((*sa)->local_endpoint() != (*sb)->local_endpoint());
@@ -246,7 +246,7 @@ UVPP_TEST(p2p_kcp, fec_end_to_end_and_open_validation) {
     uo.bind_address = Endpoint::LoopbackIpv4(0);
     auto sock = UdpMainSocket::Create(thread.loop(), uo);
     CHECK(sock.has_value());
-    auto hub = P2pKcpHub::Create(thread.loop(), *sock);
+    auto hub = KcpHub::Create(thread.loop(), *sock);
     CHECK(hub.has_value());
     auto provider = MakeProvider(0x44);
     P2pKcpOptions base = BaseOptions(Endpoint::LoopbackIpv4(9999), 0x00001234u, provider);
@@ -302,9 +302,9 @@ UVPP_TEST(p2p_kcp, hub_authenticated_migration_redirects_ack_to_new_endpoint) {
   auto provider_a = MakeProvider(0x61);
   auto provider_b = MakeProvider(0x61);
   auto provider_c = MakeProvider(0x61);
-  std::shared_ptr<P2pKcpTransport> a;
-  std::shared_ptr<P2pKcpTransport> b;
-  std::shared_ptr<P2pKcpTransport> c;
+  std::shared_ptr<KcpTransport> a;
+  std::shared_ptr<KcpTransport> b;
+  std::shared_ptr<KcpTransport> c;
   std::shared_ptr<UdpMainSocket> sock_a;
   std::shared_ptr<UdpMainSocket> sock_c;
   Outcome echo;
@@ -322,8 +322,8 @@ UVPP_TEST(p2p_kcp, hub_authenticated_migration_redirects_ack_to_new_endpoint) {
     CHECK(sb.has_value());
     CHECK(sc.has_value());
     sock_c = *sc;
-    auto hub_a = P2pKcpHub::Create(thread.loop(), *sa);
-    auto hub_b = P2pKcpHub::Create(thread.loop(), *sb);
+    auto hub_a = KcpHub::Create(thread.loop(), *sa);
+    auto hub_b = KcpHub::Create(thread.loop(), *sb);
     CHECK(hub_a.has_value());
     CHECK(hub_b.has_value());
 
@@ -350,9 +350,9 @@ UVPP_TEST(p2p_kcp, hub_authenticated_migration_redirects_ack_to_new_endpoint) {
   // New endpoint C (same conv/tag/key/peer identity) sends enough KCP segments
   // so its sequence advances past what A observed from B; A must authenticate,
   // accept the migration and redirect ACKs to C.
-  std::shared_ptr<P2pKcpHub> hub_c_keep;
+  std::shared_ptr<KcpHub> hub_c_keep;
   CHECK_TRUE(thread.RunInLoopSync([&]() {
-    auto hub_c = P2pKcpHub::Create(thread.loop(), sock_c);
+    auto hub_c = KcpHub::Create(thread.loop(), sock_c);
     CHECK(hub_c.has_value());
     hub_c_keep = *hub_c;
     auto oc = BaseOptions(sock_a->local_endpoint(), conv,
@@ -377,7 +377,7 @@ UVPP_TEST(p2p_kcp, hub_authenticated_migration_redirects_ack_to_new_endpoint) {
 UVPP_TEST(p2p_kcp, fec_codec_recovers_dropped_shard_and_rejects_tampered_before_decode) {
   if constexpr (!kKcpFecCompiled) { CHECK_TRUE(true); return; }
   auto provider = MakeProvider(0x77);
-  P2pKcpFecOptions opts;
+  KcpFecOptions opts;
   opts.enabled = true;
   opts.data_shards = 4;
   opts.parity_shards = 1;
@@ -404,7 +404,7 @@ UVPP_TEST(p2p_kcp, fec_codec_recovers_dropped_shard_and_rejects_tampered_before_
   };
 
   // Drop data shard #1, deliver the rest out of order: parity recovers it.
-  auto dec = P2pKcpFecDecoder::Create(conv, opts, provider, "tok-fec");
+  auto dec = KcpFecDecoder::Create(conv, opts, provider, "tok-fec");
   CHECK(dec.has_value());
   auto r = (*dec)->AddBody(from, as_body((*bodies)[0]));
   CHECK(r.has_value());
@@ -430,7 +430,7 @@ UVPP_TEST(p2p_kcp, fec_codec_recovers_dropped_shard_and_rejects_tampered_before_
   CHECK_TRUE((*dec)->stats().replay_dropped > 0);
 
   // Tampered shard is rejected at AEAD before entering FEC state.
-  auto dec2 = P2pKcpFecDecoder::Create(conv, opts, provider, "tok-fec");
+  auto dec2 = KcpFecDecoder::Create(conv, opts, provider, "tok-fec");
   CHECK(dec2.has_value());
   r = (*dec2)->AddBody(from, as_body((*bodies)[0]));
   CHECK(r.has_value() && r->empty());
@@ -455,12 +455,12 @@ UVPP_TEST(p2p_kcp, fec_codec_recovers_dropped_shard_and_rejects_tampered_before_
 
   // Wrong key fails authentication; mixed endpoints never combine shards.
   auto wrong_provider = MakeProvider(0x99);
-  auto dec3 = P2pKcpFecDecoder::Create(conv, opts, wrong_provider, "tok-fec");
+  auto dec3 = KcpFecDecoder::Create(conv, opts, wrong_provider, "tok-fec");
   CHECK(dec3.has_value());
   CHECK_EQ(((*dec3)->AddBody(from, as_body((*bodies)[0]))).error(), UV_EACCES);
   CHECK_EQ((*dec3)->stats().shards_received, std::uint64_t{0});
 
-  auto dec4 = P2pKcpFecDecoder::Create(conv, opts, provider, "tok-fec");
+  auto dec4 = KcpFecDecoder::Create(conv, opts, provider, "tok-fec");
   CHECK(dec4.has_value());
   r = (*dec4)->AddBody(Endpoint::LoopbackIpv4(4501), as_body((*bodies)[0]));
   CHECK(r.has_value());
@@ -469,7 +469,7 @@ UVPP_TEST(p2p_kcp, fec_codec_recovers_dropped_shard_and_rejects_tampered_before_
   CHECK_EQ((*dec4)->pending_groups(), std::size_t{1});
 
   // Invalid options / payloads fail closed.
-  P2pKcpFecOptions bad_opts = opts;
+  KcpFecOptions bad_opts = opts;
   bad_opts.data_shards = 1;
   CHECK_EQ((EncodeP2pKcpFecGroup(conv, gid, bad_opts, provider, "tok-fec", views)).error(),
            UV_EINVAL);
@@ -477,6 +477,6 @@ UVPP_TEST(p2p_kcp, fec_codec_recovers_dropped_shard_and_rejects_tampered_before_
   bad_opts.parity_shards = 2;
   CHECK_EQ((EncodeP2pKcpFecGroup(conv, gid, bad_opts, provider, "tok-fec", views)).error(),
            UV_ENOTSUP);
-  CHECK_EQ((P2pKcpFecDecoder::Create(0, opts, provider, "tok-fec")).error(), UV_EINVAL);
-  CHECK_EQ((P2pKcpFecDecoder::Create(conv, opts, nullptr, "tok-fec")).error(), UV_EACCES);
+  CHECK_EQ((KcpFecDecoder::Create(0, opts, provider, "tok-fec")).error(), UV_EINVAL);
+  CHECK_EQ((KcpFecDecoder::Create(conv, opts, nullptr, "tok-fec")).error(), UV_EACCES);
 }

@@ -165,7 +165,7 @@ Task<Result<QueryResult>> Client::Execute(const Query& query, CancelToken token)
     const ResultSet& first = executed.value().At(0);
     rows = first.rows();
     affected = first.affected_rows();
-    command_result = first.is_command();
+    command_result = first.IsCommand();
   }
   int error = executed ? 0 : executed.error();
   auto released = co_await lease.Release();

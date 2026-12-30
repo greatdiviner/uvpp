@@ -1,4 +1,4 @@
-// v5.36.0: PortMapper 的 IPv6 防火墙针孔路径（`port_mapping_request::ipv6_pinhole`）。
+// v5.36.0: PortMapper 的 IPv6 防火墙针孔路径（`PortMappingRequest::ipv6_pinhole`）。
 //
 // 覆盖：
 //   1. 针孔 Map：请求打到设备的 IPv6 防火墙命名空间（不是 IPv4 的 control_url），
@@ -276,8 +276,8 @@ FakeSoapServer::Handler MakeFirewallHandler(FakeGatewayState* state) {
   };
 }
 
-gateway_device MakeGateway(const Endpoint& endpoint, bool with_pinhole) {
-  gateway_device device;
+GatewayDevice MakeGateway(const Endpoint& endpoint, bool with_pinhole) {
+  GatewayDevice device;
   device.priority = 100;
   device.gateway = endpoint;
   device.model_name = "FakeIGD";
@@ -291,22 +291,22 @@ gateway_device MakeGateway(const Endpoint& endpoint, bool with_pinhole) {
   device.supports_ipv6_pinhole = with_pinhole;
   device.ipv6_firewall_service_type = with_pinhole ? std::string(kFirewallServiceType) : "";
   device.ipv6_firewall_control_url = with_pinhole ? "/ctl/Firewall" : "";
-  device.protocol = mapping_protocol::kUpnpIgd;
+  device.protocol = MappingProtocol::kUpnpIgd;
   device.usable = true;
   return device;
 }
 
-port_mapper_backend MakeBackend(std::vector<gateway_device> devices) {
-  port_mapper_backend backend;
-  backend.discover = [devices](const gateway_discovery_options&,
-                               uvpp::CancelToken) -> Task<Result<std::vector<gateway_device>>> {
+PortMapperBackend MakeBackend(std::vector<GatewayDevice> devices) {
+  PortMapperBackend backend;
+  backend.discover = [devices](const GatewayDiscoveryOptions&,
+                               uvpp::CancelToken) -> Task<Result<std::vector<GatewayDevice>>> {
     co_return devices;
   };
   return backend;
 }
 
-port_mapper_options GlobalOptions(bool with_pinhole) {
-  port_mapper_options options;
+PortMapperOptions GlobalOptions(bool with_pinhole) {
+  PortMapperOptions options;
   options.enable_pcp = false;
   options.enable_natpmp = false;
   options.enable_upnp = with_pinhole;
@@ -318,22 +318,22 @@ port_mapper_options GlobalOptions(bool with_pinhole) {
 
 struct LeaseOutcome {
   int error = 0;
-  mapping_lease lease;
+  MappingLease lease;
 };
 
-LeaseOutcome RunMap(LoopThread& thread, PortMapper* mapper, port_mapping_request request) {
+LeaseOutcome RunMap(LoopThread& thread, PortMapper* mapper, PortMappingRequest request) {
   uvpp_test::Cell<int> status{-9999};
-  uvpp_test::Guarded<mapping_lease> lease;
+  uvpp_test::Guarded<MappingLease> lease;
   thread.RunInLoopSync([&]() {
-    UVPP_GO(thread.loop(), [](PortMapper* m, port_mapping_request r,
-                              uvpp_test::Guarded<mapping_lease>* out,
+    UVPP_GO(thread.loop(), [](PortMapper* m, PortMappingRequest r,
+                              uvpp_test::Guarded<MappingLease>* out,
                               uvpp_test::Cell<int>* st) -> Task<void> {
       auto result = co_await m->Map(std::move(r));
       if (!result) {
         *st = result.error();
         co_return;
       }
-      out->with([&](mapping_lease& slot) { slot = *result; });
+      out->with([&](MappingLease& slot) { slot = *result; });
       *st = 0;
     }(mapper, std::move(request), &lease, &status));
   });
@@ -341,23 +341,23 @@ LeaseOutcome RunMap(LoopThread& thread, PortMapper* mapper, port_mapping_request
   LeaseOutcome outcome;
   outcome.error = status.get();
   if (outcome.error == 0) {
-    outcome.lease = lease.with([](const mapping_lease& l) { return l; });
+    outcome.lease = lease.with([](const MappingLease& l) { return l; });
   }
   return outcome;
 }
 
 LeaseOutcome RunRenew(LoopThread& thread, PortMapper* mapper) {
   uvpp_test::Cell<int> status{-9999};
-  uvpp_test::Guarded<mapping_lease> lease;
+  uvpp_test::Guarded<MappingLease> lease;
   thread.RunInLoopSync([&]() {
-    UVPP_GO(thread.loop(), [](PortMapper* m, uvpp_test::Guarded<mapping_lease>* out,
+    UVPP_GO(thread.loop(), [](PortMapper* m, uvpp_test::Guarded<MappingLease>* out,
                               uvpp_test::Cell<int>* st) -> Task<void> {
       auto result = co_await m->Renew();
       if (!result) {
         *st = result.error();
         co_return;
       }
-      out->with([&](mapping_lease& slot) { slot = *result; });
+      out->with([&](MappingLease& slot) { slot = *result; });
       *st = 0;
     }(mapper, &lease, &status));
   });
@@ -365,7 +365,7 @@ LeaseOutcome RunRenew(LoopThread& thread, PortMapper* mapper) {
   LeaseOutcome outcome;
   outcome.error = status.get();
   if (outcome.error == 0) {
-    outcome.lease = lease.with([](const mapping_lease& l) { return l; });
+    outcome.lease = lease.with([](const MappingLease& l) { return l; });
   }
   return outcome;
 }
@@ -399,7 +399,7 @@ UVPP_TEST(port_mapping_v536, pinhole_map_uses_firewall_namespace) {
   CHECK_TRUE(created.has_value());
   auto mapper = *created;
 
-  port_mapping_request request;
+  PortMappingRequest request;
   request.ipv6_pinhole = true;
   request.protocol = Protocol::kUdp;
   request.internal_port = 6881;
@@ -413,13 +413,13 @@ UVPP_TEST(port_mapping_v536, pinhole_map_uses_firewall_namespace) {
   auto outcome = RunMap(thread, mapper.get(), request);
   CHECK_EQ(outcome.error, 0);
   CHECK_TRUE(outcome.lease.pinhole);
-  CHECK_TRUE(outcome.lease.protocol == mapping_protocol::kUpnpIgd);
+  CHECK_TRUE(outcome.lease.protocol == MappingProtocol::kUpnpIgd);
   CHECK_EQ(outcome.lease.pinhole_unique_id, std::uint16_t{7});
   CHECK_EQ(outcome.lease.mapping.pinhole_unique_id, std::uint16_t{7});
   CHECK_EQ(outcome.lease.mapping.internal_port, std::uint16_t{6881});
   CHECK_EQ(outcome.lease.mapping.external_port, std::uint16_t{6881});
   CHECK_EQ(outcome.lease.mapping.lifetime_seconds, 1800u);
-  CHECK_TRUE(outcome.lease.state == mapping_state::kActive);
+  CHECK_TRUE(outcome.lease.state == MappingState::kActive);
   // 网关不返回外部地址：endpoint 留空，由调用方用自己的全球 IPv6 + internal_port。
   CHECK_TRUE(!outcome.lease.external_endpoint.valid());
 
@@ -456,10 +456,10 @@ UVPP_TEST(port_mapping_v536, pinhole_input_and_status_gates) {
   FakeSoapServer server;
   CHECK_TRUE(server.Start(thread, MakeFirewallHandler(&state)));
 
-  const auto devices = std::vector<gateway_device>{MakeGateway(server.endpoint(), true)};
+  const auto devices = std::vector<GatewayDevice>{MakeGateway(server.endpoint(), true)};
 
   auto base_request = []() {
-    port_mapping_request request;
+    PortMappingRequest request;
     request.ipv6_pinhole = true;
     request.protocol = Protocol::kUdp;
     request.internal_port = 6881;
@@ -567,7 +567,7 @@ UVPP_TEST(port_mapping_v536, pinhole_renew_and_release_lifecycle) {
   auto mapper = *PortMapper::Create(thread.loop(), options,
                                     MakeBackend({MakeGateway(server.endpoint(), true)}));
 
-  port_mapping_request request;
+  PortMappingRequest request;
   request.ipv6_pinhole = true;
   request.internal_port = 6881;
   request.lifetime_seconds = 1800;
@@ -583,7 +583,7 @@ UVPP_TEST(port_mapping_v536, pinhole_renew_and_release_lifecycle) {
   CHECK_EQ(renewed.error, 0);
   CHECK_EQ(renewed.lease.pinhole_unique_id, std::uint16_t{7});
   CHECK_EQ(renewed.lease.mapping.lifetime_seconds, 1800u);
-  CHECK_TRUE(renewed.lease.state == mapping_state::kActive);
+  CHECK_TRUE(renewed.lease.state == MappingState::kActive);
   {
     const auto reqs = server.requests();
     CHECK_EQ(reqs.size(), std::size_t{3});
@@ -607,7 +607,7 @@ UVPP_TEST(port_mapping_v536, pinhole_renew_and_release_lifecycle) {
     CHECK_EQ(state.delete_calls, 1);
     CHECK_EQ(mapper->stats().deletes, 1ULL);
   }
-  CHECK_TRUE(mapper->lease().state == mapping_state::kClosed);
+  CHECK_TRUE(mapper->lease().state == MappingState::kClosed);
 
   mapper.reset();
   server.Stop(thread);
@@ -631,7 +631,7 @@ UVPP_TEST(port_mapping_v536, pinhole_renew_704_falls_back_to_new_pinhole) {
   auto mapper = *PortMapper::Create(thread.loop(), options,
                                     MakeBackend({MakeGateway(server.endpoint(), true)}));
 
-  port_mapping_request request;
+  PortMappingRequest request;
   request.ipv6_pinhole = true;
   request.internal_port = 6881;
   request.lifetime_seconds = 900;
@@ -648,7 +648,7 @@ UVPP_TEST(port_mapping_v536, pinhole_renew_704_falls_back_to_new_pinhole) {
   CHECK_TRUE(renewed.lease.pinhole);
   CHECK_EQ(renewed.lease.pinhole_unique_id, std::uint16_t{8});  // 回退重新 AddPinhole 拿新 ID
   CHECK_EQ(renewed.lease.mapping.internal_port, std::uint16_t{6881});
-  CHECK_TRUE(renewed.lease.state == mapping_state::kActive);
+  CHECK_TRUE(renewed.lease.state == MappingState::kActive);
   CHECK_EQ(state.update_calls, 1);
   CHECK_EQ(state.add_calls, 2);
   auto stats = mapper->stats();
@@ -685,14 +685,14 @@ UVPP_TEST(port_mapping_v536, pinhole_and_v4_device_selection) {
   //     IPv4 请求能走（这里用 718 冲突失败证明确实到了 AddPortMapping），
   //     针孔请求找不到设备 → UV_ENOTSUP（未尝试，不是 AddPinhole 的错）。
   {
-    gateway_device device = MakeGateway(server.endpoint(), false);
+    GatewayDevice device = MakeGateway(server.endpoint(), false);
     device.control_url = "/ctl/WANIPConn";
     auto options = GlobalOptions(true);
     options.auto_renew = false;
     options.upnp_internal_client = "192.168.1.20";
     auto mapper = *PortMapper::Create(thread.loop(), options, MakeBackend({device}));
 
-    port_mapping_request pinhole;
+    PortMappingRequest pinhole;
     pinhole.ipv6_pinhole = true;
     pinhole.internal_port = 6881;
     pinhole.lifetime_seconds = 600;
@@ -716,7 +716,7 @@ UVPP_TEST(port_mapping_v536, pinhole_and_v4_device_selection) {
     auto mapper = *PortMapper::Create(thread.loop(), options,
                                       MakeBackend({MakeGateway(server.endpoint(), true)}));
     const std::size_t before = server.request_count();
-    port_mapping_request v4;
+    PortMappingRequest v4;
     v4.internal_port = 6881;
     v4.lifetime_seconds = 600;
     auto outcome = RunMap(thread, mapper.get(), v4);
@@ -738,7 +738,7 @@ UVPP_TEST(port_mapping_v536, pinhole_and_v4_device_selection) {
     auto options = GlobalOptions(false);
     auto mapper = *PortMapper::Create(thread.loop(), options,
                                       MakeBackend({MakeGateway(server.endpoint(), true)}));
-    port_mapping_request pinhole;
+    PortMappingRequest pinhole;
     pinhole.ipv6_pinhole = true;
     pinhole.internal_port = 6881;
     pinhole.remote_host = "2001:db8::2";

@@ -45,8 +45,9 @@ class UVPP_API Param {
   /// 与 `Text` 编码相同，只做语义标注（`json` / `jsonb` 走文本）。
   static Param Json(std::string_view raw);
 
-  bool is_null() const noexcept { return is_null_; }
-  /// 已编码的文本；`is_null()` 为真时为空。
+  bool IsNull() const noexcept { return is_null_; }
+  [[deprecated("use IsNull")]] bool is_null() const noexcept { return IsNull(); }
+  /// 已编码的文本；`IsNull()` 为真时为空。
   std::string_view encoded() const noexcept { return encoded_; }
 
  private:

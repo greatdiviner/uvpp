@@ -73,7 +73,7 @@ std::uint32_t ReadU32Le(const std::uint8_t* p) noexcept {
 constexpr char kSignalingErrorMagic[4] = {'U', 'V', 'S', 'E'};
 constexpr char kSignalingKeepaliveMagic[4] = {'U', 'V', 'K', 'A'};
 
-Result<void> ValidateTlvs(const std::vector<P2pTlv>& tlvs) {
+Result<void> ValidateTlvs(const std::vector<Tlv>& tlvs) {
   if (tlvs.size() > kP2pMaxExtraTlvs) return Error(UV_E2BIG);
   for (const auto& tlv : tlvs) {
     if (tlv.value.size() > kP2pMaxTlvValue) return Error(UV_E2BIG);
@@ -82,9 +82,9 @@ Result<void> ValidateTlvs(const std::vector<P2pTlv>& tlvs) {
   return Result<void>{};
 }
 
-std::string EncodeTlvBlob(const std::vector<P2pTlv>& input) {
-  std::vector<P2pTlv> tlvs = input;
-  std::sort(tlvs.begin(), tlvs.end(), [](const P2pTlv& a, const P2pTlv& b) {
+std::string EncodeTlvBlob(const std::vector<Tlv>& input) {
+  std::vector<Tlv> tlvs = input;
+  std::sort(tlvs.begin(), tlvs.end(), [](const Tlv& a, const Tlv& b) {
     if (a.id != b.id) return a.id < b.id;
     if (a.flags != b.flags) return a.flags < b.flags;
     return a.value < b.value;
@@ -100,7 +100,7 @@ std::string EncodeTlvBlob(const std::vector<P2pTlv>& input) {
   return out;
 }
 
-Result<void> DecodeTlvBlob(std::span<const std::uint8_t> bytes, std::vector<P2pTlv>* out) {
+Result<void> DecodeTlvBlob(std::span<const std::uint8_t> bytes, std::vector<Tlv>* out) {
   if (bytes.size() < 2) return Error(UV_EINVAL);
   const std::size_t count = static_cast<std::size_t>(bytes[0]) | (bytes[1] << 8);
   if (count > kP2pMaxExtraTlvs) return Error(UV_E2BIG);
@@ -109,7 +109,7 @@ Result<void> DecodeTlvBlob(std::span<const std::uint8_t> bytes, std::vector<P2pT
   out->reserve(count);
   for (std::size_t i = 0; i < count; ++i) {
     if (bytes.size() - pos < 6) return Error(UV_EINVAL);
-    P2pTlv tlv;
+    Tlv tlv;
     tlv.id = static_cast<std::uint16_t>(bytes[pos] | (bytes[pos + 1] << 8));
     tlv.flags = static_cast<std::uint16_t>(bytes[pos + 2] | (bytes[pos + 3] << 8));
     const std::size_t len = static_cast<std::size_t>(bytes[pos + 4] | (bytes[pos + 5] << 8));
@@ -263,7 +263,7 @@ Result<P2pCandidate> ReadCandidate(std::span<const std::uint8_t> bytes) {
           break;
         case 5:
           if (*v < 1 || *v > 4) return Error(UV_EINVAL);
-          candidate.reachability = static_cast<P2pReachability>(*v);
+          candidate.reachability = static_cast<Reachability>(*v);
           break;
         case 6:
           if (*v > 1) return Error(UV_EINVAL);
@@ -313,7 +313,7 @@ Result<std::string> EncodeEnvelope(std::uint32_t message_id, std::uint32_t fragm
 
 }  // namespace
 
-Result<std::string> EncodeP2pSignalingMessage(const P2pSignalingMessage& message) {
+Result<std::string> EncodeP2pSignalingMessage(const SignalingMessage& message) {
   const auto kind = static_cast<std::uint8_t>(message.kind);
   if (kind < 1 || kind > 9) return Error(UV_EINVAL);
   if (message.session_id == 0) return Error(UV_EINVAL);
@@ -323,7 +323,7 @@ Result<std::string> EncodeP2pSignalingMessage(const P2pSignalingMessage& message
       message.payload.size() > kP2pSignalingMaxMessageBytes) {
     return Error(UV_E2BIG);
   }
-  if (message.has_candidate && message.kind != P2pSignalingKind::kCandidate) {
+  if (message.has_candidate && message.kind != SignalingKind::kCandidate) {
     return Error(UV_EINVAL);
   }
   auto tlv_ok = ValidateTlvs(message.extra_tlvs);
@@ -341,7 +341,7 @@ Result<std::string> EncodeP2pSignalingMessage(const P2pSignalingMessage& message
     rc = w.WriteString(4, message.token);
     if (!rc) return Error(rc.error());
   }
-  if (message.kind == P2pSignalingKind::kCandidate) {
+  if (message.kind == SignalingKind::kCandidate) {
     if (!message.has_candidate) return Error(UV_EINVAL);
     rc = WriteCandidate(&w, 5, message.candidate);
     if (!rc) return Error(rc.error());
@@ -363,10 +363,10 @@ Result<std::string> EncodeP2pSignalingMessage(const P2pSignalingMessage& message
   return w.TakeBytes();
 }
 
-Result<P2pSignalingMessage> DecodeP2pSignalingMessage(std::span<const std::uint8_t> bytes) {
+Result<SignalingMessage> DecodeP2pSignalingMessage(std::span<const std::uint8_t> bytes) {
   if (bytes.size() > kP2pSignalingMaxMessageBytes) return Error(UV_E2BIG);
   ProtoReader reader(bytes);
-  P2pSignalingMessage message;
+  SignalingMessage message;
   bool has_kind = false;
   for (;;) {
     std::uint32_t field = 0;
@@ -403,7 +403,7 @@ Result<P2pSignalingMessage> DecodeP2pSignalingMessage(std::span<const std::uint8
       if (!v) return Error(v.error());
       if (field == 1) {
         if (*v < 1 || *v > 9) return Error(UV_EINVAL);
-        message.kind = static_cast<P2pSignalingKind>(*v);
+        message.kind = static_cast<SignalingKind>(*v);
         has_kind = true;
       } else if (field == 2) {
         if (*v == 0) return Error(UV_EINVAL);
@@ -415,7 +415,7 @@ Result<P2pSignalingMessage> DecodeP2pSignalingMessage(std::span<const std::uint8
     }
   }
   if (!has_kind || message.session_id == 0) return Error(UV_EINVAL);
-  if (message.kind == P2pSignalingKind::kCandidate && !message.has_candidate) {
+  if (message.kind == SignalingKind::kCandidate && !message.has_candidate) {
     return Error(UV_EINVAL);
   }
   return message;
@@ -436,10 +436,10 @@ Result<std::string> EncodeP2pSignalingFragment(std::uint64_t session_id,
 }
 
 Result<std::vector<std::string>> FragmentP2pSignalingMessage(
-    std::uint64_t session_id, const P2pSignalingMessage& message,
-    P2pSignalingFragmentOptions options) {
+    std::uint64_t session_id, const SignalingMessage& message,
+    SignalingFragmentOptions options) {
   if (session_id == 0) return Error(UV_EINVAL);
-  P2pSignalingMessage copy = message;
+  SignalingMessage copy = message;
   copy.session_id = session_id;
   auto inner = EncodeP2pSignalingMessage(copy);
   if (!inner) return Error(inner.error());
@@ -473,14 +473,14 @@ Result<std::vector<std::string>> FragmentP2pSignalingMessage(
   return packets;
 }
 
-P2pSignalingReassembler::P2pSignalingReassembler(std::size_t max_message_bytes,
+SignalingReassembler::SignalingReassembler(std::size_t max_message_bytes,
                                                  std::size_t max_fragments,
                                                  std::size_t max_pending)
     : max_message_bytes_(max_message_bytes),
       max_fragments_(max_fragments),
       max_pending_(max_pending) {}
 
-Result<std::optional<P2pSignalingMessage>> P2pSignalingReassembler::AddPacket(
+Result<std::optional<SignalingMessage>> SignalingReassembler::AddPacket(
     std::span<const std::uint8_t> packet) {
   auto hdr = ParseUvnpHeader(packet);
   if (!hdr) return Error(hdr.error());
@@ -569,7 +569,7 @@ Result<std::optional<P2pSignalingMessage>> P2pSignalingReassembler::AddPacket(
     pending_.erase(it);
     return Error(UV_EINVAL);
   }
-  if (state.received != state.fragment_count) return std::optional<P2pSignalingMessage>{};
+  if (state.received != state.fragment_count) return std::optional<SignalingMessage>{};
   std::string inner;
   inner.reserve(state.total_bytes);
   for (const auto& piece : state.chunks) inner.append(piece);
@@ -578,11 +578,11 @@ Result<std::optional<P2pSignalingMessage>> P2pSignalingReassembler::AddPacket(
       reinterpret_cast<const std::uint8_t*>(inner.data()), inner.size()));
   if (!decoded) return Error(decoded.error());
   if (decoded->session_id != hdr->session_id) return Error(UV_EINVAL);
-  return std::optional<P2pSignalingMessage>{std::move(*decoded)};
+  return std::optional<SignalingMessage>{std::move(*decoded)};
 }
 
 Result<std::string> EncodeP2pSignalingErrorPayload(
-    const P2pSignalingErrorPayload& payload) {
+    const SignalingErrorPayload& payload) {
   if (payload.version != 1) return Error(UV_ENOTSUP);
   if (payload.detail.size() > kP2pSignalingErrorDetailMaxBytes) return Error(UV_E2BIG);
   std::string out;
@@ -596,7 +596,7 @@ Result<std::string> EncodeP2pSignalingErrorPayload(
   return out;
 }
 
-Result<P2pSignalingErrorPayload> DecodeP2pSignalingErrorPayload(
+Result<SignalingErrorPayload> DecodeP2pSignalingErrorPayload(
     std::span<const std::uint8_t> bytes) {
   if (bytes.size() < kP2pSignalingErrorFixedBytes) return Error(UV_EINVAL);
   if (std::memcmp(bytes.data(), kSignalingErrorMagic, sizeof(kSignalingErrorMagic)) != 0) {
@@ -607,7 +607,7 @@ Result<P2pSignalingErrorPayload> DecodeP2pSignalingErrorPayload(
   if (bytes[11] != 0) return Error(UV_EINVAL);
   const std::size_t detail_len = bytes.size() - kP2pSignalingErrorFixedBytes;
   if (detail_len > kP2pSignalingErrorDetailMaxBytes) return Error(UV_E2BIG);
-  P2pSignalingErrorPayload out;
+  SignalingErrorPayload out;
   out.version = version;
   out.reason = ReadU16Be(bytes.data() + 5);
   out.error_code = static_cast<std::int32_t>(ReadU32Be(bytes.data() + 7));
@@ -617,11 +617,11 @@ Result<P2pSignalingErrorPayload> DecodeP2pSignalingErrorPayload(
 }
 
 Result<std::string> EncodeP2pSignalingKeepalivePayload(
-    const P2pSignalingKeepalivePayload& payload) {
+    const SignalingKeepalivePayload& payload) {
   if (payload.version != 1) return Error(UV_ENOTSUP);
   const auto kind = static_cast<std::uint8_t>(payload.kind);
-  if (kind != static_cast<std::uint8_t>(P2pSignalingKeepaliveKind::kPing) &&
-      kind != static_cast<std::uint8_t>(P2pSignalingKeepaliveKind::kPong)) {
+  if (kind != static_cast<std::uint8_t>(SignalingKeepaliveKind::kPing) &&
+      kind != static_cast<std::uint8_t>(SignalingKeepaliveKind::kPong)) {
     return Error(UV_EINVAL);
   }
   std::string out;
@@ -634,7 +634,7 @@ Result<std::string> EncodeP2pSignalingKeepalivePayload(
   return out;
 }
 
-Result<P2pSignalingKeepalivePayload> DecodeP2pSignalingKeepalivePayload(
+Result<SignalingKeepalivePayload> DecodeP2pSignalingKeepalivePayload(
     std::span<const std::uint8_t> bytes) {
   if (bytes.size() != kP2pSignalingKeepalivePayloadBytes) return Error(UV_EINVAL);
   if (std::memcmp(bytes.data(), kSignalingKeepaliveMagic, sizeof(kSignalingKeepaliveMagic)) != 0) {
@@ -642,21 +642,21 @@ Result<P2pSignalingKeepalivePayload> DecodeP2pSignalingKeepalivePayload(
   }
   if (bytes[4] != 1) return Error(UV_ENOTSUP);
   const std::uint8_t kind = bytes[5];
-  if (kind != static_cast<std::uint8_t>(P2pSignalingKeepaliveKind::kPing) &&
-      kind != static_cast<std::uint8_t>(P2pSignalingKeepaliveKind::kPong)) {
+  if (kind != static_cast<std::uint8_t>(SignalingKeepaliveKind::kPing) &&
+      kind != static_cast<std::uint8_t>(SignalingKeepaliveKind::kPong)) {
     return Error(UV_EINVAL);
   }
-  P2pSignalingKeepalivePayload out;
+  SignalingKeepalivePayload out;
   out.version = bytes[4];
-  out.kind = static_cast<P2pSignalingKeepaliveKind>(kind);
+  out.kind = static_cast<SignalingKeepaliveKind>(kind);
   out.seq = ReadU16Be(bytes.data() + 6);
   out.nonce = ReadU64Be(bytes.data() + 8);
   return out;
 }
 
-P2pSignalingChannel::P2pSignalingChannel(Loop* loop, std::shared_ptr<Stream> stream,
+SignalingChannel::SignalingChannel(Loop* loop, std::shared_ptr<Stream> stream,
                                          std::uint64_t session_id,
-                                         P2pSignalingChannelOptions options)
+                                         SignalingChannelOptions options)
     : loop_(loop),
       stream_(std::move(stream)),
       session_id_(session_id),
@@ -668,41 +668,41 @@ P2pSignalingChannel::P2pSignalingChannel(Loop* loop, std::shared_ptr<Stream> str
   }
 }
 
-P2pSignalingChannel::~P2pSignalingChannel() { Close(); }
+SignalingChannel::~SignalingChannel() { Close(); }
 
-Result<std::shared_ptr<P2pSignalingChannel>> P2pSignalingChannel::Create(
+Result<std::shared_ptr<SignalingChannel>> SignalingChannel::Create(
     Loop* loop, std::shared_ptr<Stream> stream, std::uint64_t session_id,
-    P2pSignalingChannelOptions options) {
+    SignalingChannelOptions options) {
   if (loop == nullptr || !stream || session_id == 0) return Error(UV_EINVAL);
   if (!stream->IsOpen()) return Error(UV_EPIPE);
   if (options.max_chunk_bytes == 0) return Error(UV_EINVAL);
-  return std::shared_ptr<P2pSignalingChannel>(
-      new P2pSignalingChannel(loop, std::move(stream), session_id, std::move(options)));
+  return std::shared_ptr<SignalingChannel>(
+      new SignalingChannel(loop, std::move(stream), session_id, std::move(options)));
 }
 
-void P2pSignalingChannel::SetKeepalive(std::shared_ptr<signaling::SignalingKeepalive> keepalive) {
+void SignalingChannel::SetKeepalive(std::shared_ptr<signaling::Keepalive> keepalive) {
   keepalive_ = std::move(keepalive);
 }
 
-void P2pSignalingChannel::SetObserver(P2pEventCallback observer) {
+void SignalingChannel::SetObserver(EventCallback observer) {
   options_.observer = std::move(observer);
 }
 
-void P2pSignalingChannel::Emit(const P2pEventCallback& callback, P2pObservedEvent event) {
+void SignalingChannel::Emit(const EventCallback& callback, ObservedEvent event) {
   EmitP2pEvent(callback, event);
 }
 
-void P2pSignalingChannel::Close() noexcept {
+void SignalingChannel::Close() noexcept {
   closed_.store(true, std::memory_order_relaxed);
   if (stream_) stream_->Close();
 }
 
-Task<Result<void>> P2pSignalingChannel::Send(const P2pSignalingMessage& message,
+Task<Result<void>> SignalingChannel::Send(const SignalingMessage& message,
                                              CancelToken token) {
   if (closed_.load(std::memory_order_relaxed) || !stream_ || !stream_->IsOpen()) {
     co_return Error(UV_EPIPE);
   }
-  P2pSignalingMessage copy = message;
+  SignalingMessage copy = message;
   if (copy.session_id == 0) {
     copy.session_id = session_id_;
   } else if (copy.session_id != session_id_) {
@@ -719,7 +719,7 @@ Task<Result<void>> P2pSignalingChannel::Send(const P2pSignalingMessage& message,
   }
   std::uint32_t mid = next_message_id_.fetch_add(1, std::memory_order_relaxed);
   if (mid == 0) mid = next_message_id_.fetch_add(1, std::memory_order_relaxed);
-  P2pSignalingFragmentOptions fragment_options;
+  SignalingFragmentOptions fragment_options;
   fragment_options.message_id = mid;
   fragment_options.max_chunk_bytes = options_.max_chunk_bytes;
   auto packets = FragmentP2pSignalingMessage(session_id_, copy, fragment_options);
@@ -733,23 +733,23 @@ Task<Result<void>> P2pSignalingChannel::Send(const P2pSignalingMessage& message,
   co_return Result<void>{};
 }
 
-Task<Result<void>> P2pSignalingChannel::SendError(std::int32_t error_code, std::uint16_t reason,
+Task<Result<void>> SignalingChannel::SendError(std::int32_t error_code, std::uint16_t reason,
                                                   std::string_view detail, CancelToken token) {
-  P2pSignalingErrorPayload payload;
+  SignalingErrorPayload payload;
   payload.error_code = error_code;
   payload.reason = reason;
   payload.detail.assign(detail);
   auto encoded = EncodeP2pSignalingErrorPayload(payload);
   if (!encoded) co_return Error(encoded.error());
-  P2pSignalingMessage message;
-  message.kind = P2pSignalingKind::kError;
+  SignalingMessage message;
+  message.kind = SignalingKind::kError;
   message.session_id = session_id_;
   message.payload = std::move(*encoded);
   auto sent = co_await Send(message, token);
   if (!sent) co_return Error(sent.error());
   stats_.errors_sent++;
-  P2pObservedEvent event;
-  event.type = P2pObservedEventType::kSignalingError;
+  ObservedEvent event;
+  event.type = ObservedEventType::kSignalingError;
   event.success = true;
   event.status = error_code;
   event.value = static_cast<std::uint32_t>(error_code);
@@ -758,21 +758,21 @@ Task<Result<void>> P2pSignalingChannel::SendError(std::int32_t error_code, std::
   co_return Result<void>{};
 }
 
-Task<Result<P2pSignalingKeepalivePayload>> P2pSignalingChannel::SendKeepalive(
-    P2pSignalingKeepaliveKind kind, std::uint16_t seq, std::uint64_t nonce, CancelToken token) {
-  P2pSignalingKeepalivePayload payload;
+Task<Result<SignalingKeepalivePayload>> SignalingChannel::SendKeepalive(
+    SignalingKeepaliveKind kind, std::uint16_t seq, std::uint64_t nonce, CancelToken token) {
+  SignalingKeepalivePayload payload;
   payload.kind = kind;
   payload.seq = seq;
   payload.nonce = nonce;
   auto encoded = EncodeP2pSignalingKeepalivePayload(payload);
   if (!encoded) co_return Error(encoded.error());
-  P2pSignalingMessage message;
-  message.kind = P2pSignalingKind::kKeepalive;
+  SignalingMessage message;
+  message.kind = SignalingKind::kKeepalive;
   message.session_id = session_id_;
   message.payload = std::move(*encoded);
   auto sent = co_await Send(message, token);
   if (!sent) co_return Error(sent.error());
-  if (kind == P2pSignalingKeepaliveKind::kPing) {
+  if (kind == SignalingKeepaliveKind::kPing) {
     stats_.keepalive_pings_sent++;
   } else {
     stats_.keepalive_pongs_sent++;
@@ -780,7 +780,7 @@ Task<Result<P2pSignalingKeepalivePayload>> P2pSignalingChannel::SendKeepalive(
   co_return payload;
 }
 
-Task<Result<std::optional<P2pSignalingMessage>>> P2pSignalingChannel::Receive(
+Task<Result<std::optional<SignalingMessage>>> SignalingChannel::Receive(
     CancelToken token) {
   for (;;) {
     if (closed_.load(std::memory_order_relaxed) || !stream_ || !stream_->IsOpen()) {
@@ -825,10 +825,10 @@ Task<Result<std::optional<P2pSignalingMessage>>> P2pSignalingChannel::Receive(
       co_return Error(decoded.error());
     }
     if (!decoded->has_value()) continue;
-    P2pSignalingMessage message = std::move(**decoded);
+    SignalingMessage message = std::move(**decoded);
     stats_.messages_received++;
 
-    if (message.kind == P2pSignalingKind::kKeepalive) {
+    if (message.kind == SignalingKind::kKeepalive) {
       auto payload = DecodeP2pSignalingKeepalivePayload(std::span<const std::uint8_t>(
           reinterpret_cast<const std::uint8_t*>(message.payload.data()), message.payload.size()));
       if (!payload) {
@@ -836,35 +836,35 @@ Task<Result<std::optional<P2pSignalingMessage>>> P2pSignalingChannel::Receive(
         co_return Error(payload.error());
       }
       if (keepalive_ && options_.touch_keepalive) {
-        if (payload->kind == P2pSignalingKeepaliveKind::kPong) {
+        if (payload->kind == SignalingKeepaliveKind::kPong) {
           keepalive_->OnPong();
         } else {
           keepalive_->Touch();
         }
       }
-      if (payload->kind == P2pSignalingKeepaliveKind::kPong) {
+      if (payload->kind == SignalingKeepaliveKind::kPong) {
         stats_.keepalive_pongs_received++;
       }
-      P2pObservedEvent event;
-      event.type = P2pObservedEventType::kKeepaliveResult;
+      ObservedEvent event;
+      event.type = ObservedEventType::kKeepaliveResult;
       event.success = true;
       event.value = payload->seq;
       event.target = static_cast<std::uint32_t>(payload->kind);
       Emit(options_.observer, event);
-      if (payload->kind == P2pSignalingKeepaliveKind::kPing && options_.auto_reply_keepalive) {
-        auto pong = co_await SendKeepalive(P2pSignalingKeepaliveKind::kPong, payload->seq,
+      if (payload->kind == SignalingKeepaliveKind::kPing && options_.auto_reply_keepalive) {
+        auto pong = co_await SendKeepalive(SignalingKeepaliveKind::kPong, payload->seq,
                                            payload->nonce, token);
         if (!pong) co_return Error(pong.error());
       }
       continue;
     }
     if (keepalive_ && options_.touch_keepalive) keepalive_->Touch();
-    if (message.kind == P2pSignalingKind::kError) {
+    if (message.kind == SignalingKind::kError) {
       stats_.errors_received++;
       auto payload = DecodeP2pSignalingErrorPayload(std::span<const std::uint8_t>(
           reinterpret_cast<const std::uint8_t*>(message.payload.data()), message.payload.size()));
-      P2pObservedEvent event;
-      event.type = P2pObservedEventType::kSignalingError;
+      ObservedEvent event;
+      event.type = ObservedEventType::kSignalingError;
       event.success = payload.has_value();
       if (payload) {
         event.status = payload->error_code;
@@ -875,11 +875,11 @@ Task<Result<std::optional<P2pSignalingMessage>>> P2pSignalingChannel::Receive(
       }
       Emit(options_.observer, event);
     }
-    co_return std::optional<P2pSignalingMessage>{std::move(message)};
+    co_return std::optional<SignalingMessage>{std::move(message)};
   }
 }
 
-Task<Result<void>> P2pSignalingChannel::RunKeepalive(CancelToken token) {
+Task<Result<void>> SignalingChannel::RunKeepalive(CancelToken token) {
   std::uint16_t seq = 0;
   for (;;) {
     auto slept = co_await SleepFor(options_.keepalive_interval, token);
@@ -889,7 +889,7 @@ Task<Result<void>> P2pSignalingChannel::RunKeepalive(CancelToken token) {
     }
     std::uint64_t nonce = 0;
     if (RandomUInt64(&nonce) != 0) nonce = (++seq * 0x9E3779B97F4A7C15ull);
-    auto sent = co_await SendKeepalive(P2pSignalingKeepaliveKind::kPing, ++seq, nonce, token);
+    auto sent = co_await SendKeepalive(SignalingKeepaliveKind::kPing, ++seq, nonce, token);
     if (!sent) co_return Error(sent.error());
   }
 }

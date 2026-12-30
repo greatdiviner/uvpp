@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 #include <uvpp/transport/stream_server.h>
+#include <uvpp/transport/tcp_stream.h>
+#include <uvpp/transport/pipe_stream.h>
 
 #include <string>
 #include <utility>

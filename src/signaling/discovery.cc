@@ -17,7 +17,7 @@
 #include <utility>
 
 namespace uvpp {
-namespace transport {
+namespace signaling {
 
 const DiscoveryNode* DiscoverySnapshot::Find(std::string_view id) const noexcept {
   for (const auto& node : nodes) {
@@ -194,7 +194,7 @@ Task<Result<std::shared_ptr<const DiscoverySnapshot>>> Discovery::Refresh(Cancel
   co_return published;
 }
 
-}  // namespace transport
+}  // namespace signaling
 }  // namespace uvpp
 
 #endif  // UVPP_HAS_DISCOVERY

@@ -122,7 +122,7 @@ std::string BuildKcpV2Aad(std::span<const std::uint8_t> wire_header,
 Result<std::string> EncodeKcpV2Frame(const KcpV2Header& header,
                                      std::span<const std::uint8_t> payload,
                                      const Endpoint& src, const Endpoint& dst,
-                                     const KcpV2FrameConfig& config,
+                                     const KcpV2FrameOptions& config,
                                      std::uint8_t key_phase) {
   if (header.conv == 0) return Error(UV_EINVAL);
   if (!EndpointIsValidForAad(src) || !EndpointIsValidForAad(dst)) return Error(UV_EINVAL);
@@ -166,7 +166,7 @@ Result<std::string> EncodeKcpV2Frame(const KcpV2Header& header,
 
 Result<KcpV2DecodedFrame> DecodeKcpV2Frame(std::span<const std::uint8_t> datagram,
                                            const Endpoint& src, const Endpoint& dst,
-                                           const KcpV2FrameConfig& config) {
+                                           const KcpV2FrameOptions& config) {
   if (datagram.size() < kKcpV2HeaderSize) return Error(UV_EPROTO);
   KcpV2DecodedFrame result;
   if (!DecodeKcpV2Header(datagram, &result.header)) return Error(UV_EPROTO);
@@ -788,7 +788,7 @@ const KcpV2Demux::Session* KcpV2Demux::Find(std::uint64_t conv) const {
   return it == sessions_.end() ? nullptr : &it->second;
 }
 
-Result<void> KcpV2Demux::AddSession(KcpV2SessionConfig config) {
+Result<void> KcpV2Demux::AddSession(KcpV2SessionOptions config) {
   if (config.conv == 0) return Error(UV_EINVAL);
   if (sessions_.find(config.conv) != sessions_.end()) return Error(UV_EEXIST);
   if (!EndpointIsValidForAad(config.local)) return Error(UV_EINVAL);

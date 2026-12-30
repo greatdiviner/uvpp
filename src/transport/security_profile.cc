@@ -159,7 +159,7 @@ bool SecurityProfile::verifies_peer() const noexcept {
   return impl_->options.verify_peer;
 }
 
-bool SecurityProfile::has_context() const noexcept {
+bool SecurityProfile::HasContext() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   return impl_->context != nullptr;
 }

@@ -36,7 +36,7 @@ using uvpp::Error;
 using uvpp::Loop;
 using uvpp::LoopThread;
 using uvpp::Task;
-using uvpp::p2p::P2pOptions;
+using uvpp::p2p::Options;
 using uvpp::p2p::Socket;
 using uvpp::signaling::Client;
 using uvpp::signaling::ClientOptions;
@@ -240,7 +240,7 @@ UVPP_TEST(reachability, kcp_signaling_runs_on_the_p2p_socket) {
 
   std::shared_ptr<Socket> socket;
   thread.RunInLoopSync([&]() {
-    P2pOptions options;
+    Options options;
     options.bind = Endpoint::LoopbackIpv4(0);
     auto created = Socket::Create(thread.loop(), options);
     if (created) {

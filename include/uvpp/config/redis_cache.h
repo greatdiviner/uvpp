@@ -1,5 +1,7 @@
 // uvpp - config::RedisConfigCache：配置中心的 Redis 投影（只读快路径 + 变更通知）。
 //
+// SPDX-License-Identifier: MIT
+//
 // 权威在 PG（`ConfigStore`），Redis 里只有"最近一版"的投影：
 //
 //   cfg:rev:{ns}             STRING  当前 revision

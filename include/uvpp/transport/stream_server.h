@@ -17,11 +17,12 @@
 
 #include <string_view>
 
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/transport/kcp_stream.h>
 #include <uvpp/transport/service.h>
 #include <uvpp/core/stream.h>
 #include <uvpp/core/task.h>
+#include <uvpp/transport/pipe_stream.h>
 
 namespace uvpp {
 
@@ -37,7 +38,7 @@ struct StreamServerOptions {
 };
 
 /// 3.22 name; kept so code written against it keeps compiling.
-using StreamServerPolicy = StreamServerOptions;
+using StreamServerPolicy [[deprecated("use StreamServerOptions")]] = StreamServerOptions;
 
 /// A listener, the sessions it accepted, and the policy between them.
 ///

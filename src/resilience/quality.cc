@@ -31,9 +31,9 @@ std::uint64_t Percentile(const std::vector<std::uint64_t>& sorted, double fracti
 
 }  // namespace
 
-LinkQuality::LinkQuality(LinkQualityConfig config) { Configure(config); }
+LinkQuality::LinkQuality(LinkQualityOptions config) { Configure(config); }
 
-void LinkQuality::Configure(LinkQualityConfig config) {
+void LinkQuality::Configure(LinkQualityOptions config) {
   if (config.latency_window == 0 || config.latency_window > kMaxWindow) {
     config.latency_window = kMaxWindow;
   }

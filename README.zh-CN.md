@@ -110,7 +110,7 @@ int main() {
 | `transport` | 传输层与连接引擎 | TCP、UDP、Unix/Windows 管道、KCP（64 位 conv、迁移、鉴权）、TLS（`UVPP_TLS`）、DTLS 1.2（`UVPP_DTLS`）的统一流/报文门面；重试/竞速拨号、传输管理与路由、QoS、路径 MTU、指标、`SO_REUSEPORT` 扩展 |
 | `web` | HTTP/1.1 与 WebSocket | HTTP 客户端/服务端、`http::Service` 路由、静态内容/Range/ETag/304（`ServeContent`）、连接池；支持可选 `permessage-deflate` 的 WebSocket 客户端/服务端；gzip 与 deflate 需要 `UVPP_FILTER_ZLIB=ON`；不含 HTTP/2、HTTP/3 |
 | `p2p` | NAT 穿透与 P2P 数据面 | ICE（RFC 8445）、STUN 客户端与多 worker `stun::Service`（RFC 5780）、TURN 客户端、NAT-PMP/PCP/UPnP、IPv6 SSDP/IGDv2 针孔；P2P 复用/传输/协商、X25519+HKDF-SHA256 密钥派生与 AES-256-GCM KCP 鉴权、共享 UDP socket + 2 字节协议前缀，可选 picoquic/ngtcp2 后端 |
-| `signaling` | 信令与接入控制面 | 基于 seq/ack 续传与离线队列的信令通道/会话；路由、发现、集群、策略、查询、WSS 网关、目录同步；接入连接层（`AccessServer` 在同一个 loop 上聚合 TLS/TCP 与 WSS 监听并接收外部移交的连接流、`AccessConnection`、带背压的 `SendQueue`、`LocalConnectionTable`、连接级限流）与会话层（`AccessSessionService`：Handshake → Register → Heartbeat、`session_token` 只存 SHA-256 并常量时间校验、幂等注册、可插拔鉴权）；`EndpointList` 调度（按 region/ISP 分组、单调版本、HMAC-SHA256 签名、按权重选择、`ConfigPush`）；`SignalingRaceClient`（按 `t1+t2` 排名的两阶段竞速、只有冠军才注册、按序回退、熔断、好马探测） |
+| `signaling` | 信令与接入控制面 | 基于 seq/ack 续传与离线队列的信令通道/会话；路由、发现、集群、策略、查询、WSS 网关、目录同步；接入连接层（`AccessServer` 在同一个 loop 上聚合 TLS/TCP 与 WSS 监听并接收外部移交的连接流、`AccessConnection`、带背压的 `SendQueue`、`LocalConnectionTable`、连接级限流）与会话层（`AccessSessionService`：Handshake → Register → Heartbeat、`session_token` 只存 SHA-256 并常量时间校验、幂等注册、可插拔鉴权）；`EndpointList` 调度（按 region/ISP 分组、单调版本、HMAC-SHA256 签名、按权重选择、`ConfigPush`）；`RaceClient`（按 `t1+t2` 排名的两阶段竞速、只有冠军才注册、按序回退、熔断、好马探测） |
 | `pcdn` | PCDN 数据面 | 块/分片/资源目录与 `file_id`、缓存源、调度器、节点服务端、部署任务/分发器、传输/下载、热度聚合 |
 | `config` | 配置中心 | 带命名空间/版本的 `config::` 条目；内存与 PostgreSQL 权威存储，可选 Redis 缓存投影 |
 | `registry` | 服务注册与租约 | 内存/Redis 注册表、节点信息（`isp`、`weight`、`transport_mask`、`list_version`）、`LeaseManager` 心跳/注册/注销、发现事件与 `EndpointList` 输入 |
@@ -153,9 +153,9 @@ UVPP_LOG_STREAM_INFO("net.kcp") << "fd=" << fd << " state=ready";
 
 ## QUIC：只在 P2P 数据面上，以及选哪个协议栈
 
-QUIC 只出现在 P2P 数据面（`p2p`，`P2pQuicBackend`）：它与 STUN、KCP 共用同一个 UDP 裸 socket，为了区分不同协议的 payload，会在每个 QUIC payload 之前插入 2 字节——第 1 字节是 magic，用来和 STUN 的标准报文头区分；第 2 字节是协议类型，用来做 payload 路由（KCP、QUIC 等）。协议栈看不到这 2 字节：由持有 socket 的一方在发送时加上、在 `FeedDatagram()` 之前剥掉。信令和其他所有传输走 TCP/TLS-TCP/UDP/KCP/管道/WebSocket（浏览器经 WSS 网关接入）；基于 msquic 的 `quic::Client` / `quic::Server` / `quic::Session` 传输已经移除。
+QUIC 只出现在 P2P 数据面（`p2p`，`QuicBackend`）：它与 STUN、KCP 共用同一个 UDP 裸 socket，为了区分不同协议的 payload，会在每个 QUIC payload 之前插入 2 字节——第 1 字节是 magic，用来和 STUN 的标准报文头区分；第 2 字节是协议类型，用来做 payload 路由（KCP、QUIC 等）。协议栈看不到这 2 字节：由持有 socket 的一方在发送时加上、在 `FeedDatagram()` 之前剥掉。信令和其他所有传输走 TCP/TLS-TCP/UDP/KCP/管道/WebSocket（浏览器经 WSS 网关接入）；基于 msquic 的 `quic::Client` / `quic::Server` / `quic::Session` 传输已经移除。
 
-P2P 这一侧在 `P2pQuicBackend` 后面接了两个可互换的后端——picoquic、ngtcp2。两者都不持有 socket，默认全部关闭（构建开关 `UVPP_PICOQUIC` / `UVPP_NGTCP2`），形状完全一致：入向走 `FeedDatagram()`，出向走 `Attach().send` 回调（见 [`docs/QUIC-SHARED-SOCKET.md`](docs/QUIC-SHARED-SOCKET.md)）。它们的源码是 git submodule（`third_party/picotls`、`third_party/picoquic`、`third_party/ngtcp2`）：执行 `git submodule update --init --recursive` 后由 CMake 在树内一起构建。两者的 TLS 都走同一份基于 OpenSSL 3 的 picotls，也就是 `UVPP_TLS` 已经链接的那个库——一套 TLS 栈、一份 libcrypto，没有 BoringSSL。
+P2P 这一侧在 `QuicBackend` 后面接了两个可互换的后端——picoquic、ngtcp2。两者都不持有 socket，默认全部关闭（构建开关 `UVPP_PICOQUIC` / `UVPP_NGTCP2`），形状完全一致：入向走 `FeedDatagram()`，出向走 `Attach().send` 回调（见 [`docs/QUIC-SHARED-SOCKET.md`](docs/QUIC-SHARED-SOCKET.md)）。它们的源码是 git submodule（`third_party/picotls`、`third_party/picoquic`、`third_party/ngtcp2`）：执行 `git submodule update --init --recursive` 后由 CMake 在树内一起构建。两者的 TLS 都走同一份基于 OpenSSL 3 的 picotls，也就是 `UVPP_TLS` 已经链接的那个库——一套 TLS 栈、一份 libcrypto，没有 BoringSSL。
 
 ### 选型结论
 
@@ -168,7 +168,7 @@ P2P 这一侧在 `P2pQuicBackend` 后面接了两个可互换的后端——pico
 | **ngtcp2** | **125.8 MiB/s** | **7.7 ms** | **1.00x** | 16 012 | 1.045 | 支持 |
 | picoquic | 62.6 MiB/s | 13.4 ms | 1.74x | 14 941 | 1.032 | 支持 |
 
-**结论：ngtcp2 第一，picoquic 第二。** 要看比值而不是绝对值：绝对值随宿主机后台负载浮动，而排序和约 1.7x 的 CPU 差距在多次交替运行里保持不变。ngtcp2 的数字用的是 `P2pNgtcp2Options::ack_thresh = 16`：用 ngtcp2 默认的 2 在同一天 A/B 实测为 87.6 MiB/s、11.2 ms/MiB、22 442 个报文、wire/pay 1.070——每两三个数据包就单独发一个 ACK 报文。两者都在同一个 `P2pQuicBackend` 接口后面，换后端只是改一行。第三个协议栈 xquic 用同样的方法测出来是 ngtcp2 的 3.60x CPU（9.9 MiB/s、100.0 ms、没有主动路径迁移），已经移出仓库；这次横评还顺手抓到并修掉了两个真 bug（ngtcp2 从不交还流控额度，xquic 超过一个窗口的入队数据滞留），见 [`docs/QUIC-SHARED-SOCKET.md`](docs/QUIC-SHARED-SOCKET.md) 第八节。
+**结论：ngtcp2 第一，picoquic 第二。** 要看比值而不是绝对值：绝对值随宿主机后台负载浮动，而排序和约 1.7x 的 CPU 差距在多次交替运行里保持不变。ngtcp2 的数字用的是 `Ngtcp2Options::ack_thresh = 16`：用 ngtcp2 默认的 2 在同一天 A/B 实测为 87.6 MiB/s、11.2 ms/MiB、22 442 个报文、wire/pay 1.070——每两三个数据包就单独发一个 ACK 报文。两者都在同一个 `QuicBackend` 接口后面，换后端只是改一行。第三个协议栈 xquic 用同样的方法测出来是 ngtcp2 的 3.60x CPU（9.9 MiB/s、100.0 ms、没有主动路径迁移），已经移出仓库；这次横评还顺手抓到并修掉了两个真 bug（ngtcp2 从不交还流控额度，xquic 超过一个窗口的入队数据滞留），见 [`docs/QUIC-SHARED-SOCKET.md`](docs/QUIC-SHARED-SOCKET.md) 第八节。
 
 ## 与其他库的区别
 
@@ -198,7 +198,7 @@ P2P 这一侧在 `P2pQuicBackend` 后面接了两个可互换的后端——pico
 - **长连接网关 / 前端**：HTTP/1.1、WebSocket 与自己的二进制协议跑在一个 loop 上，配 `Session`/`GracefulStop` 收尾。
 - **P2P 与 NAT 穿透**：ICE（RFC 8445）、STUN 行为探测（RFC 5780）、TURN 客户端、NAT-PMP / PCP、IPv4 **与** IPv6 SSDP 发现（`ff02::c` 上的防火墙 ST、IGDv2 `AddPinhole` / 续期 / 释放）——不需要第三方 ICE/TURN 拼装。
 - **不止一个核**：`LoopPool` + `UV_TCP_REUSEPORT` 让每个 worker 在同一端口上各有一个监听器；`examples/web/pooled_ws_server.cc` 就是压测用的回声服务加这两行（`--workers N`）。`examples/web/pooled_http_server.cc` 是 HTTP 版，`uvpp_bench_io_path --mode server|ws-echo --workers N` 把同样的形状带到压测里；两个 HTTP worker 的单请求 CPU 仍在基线的 0.6 倍左右（[`docs/BENCH-E2E.md`](docs/BENCH-E2E.md)）。
-- **信令控制面**：`AccessServer` 在同一个 loop 上聚合 TLS/TCP 与 WSS 监听，并接收任意其他传输移交进来的连接流；`AccessSessionService` 跑 Handshake → Register → Heartbeat 三阶段，支持可续期的会话令牌与可插拔鉴权；`EndpointListPublisher` 为接入点列表升版本并签名以配合 `ConfigPush`；`SignalingRaceClient` 按 `t1+t2` 竞速候选，带按序回退、熔断与好马探测。
+- **信令控制面**：`AccessServer` 在同一个 loop 上聚合 TLS/TCP 与 WSS 监听，并接收任意其他传输移交进来的连接流；`AccessSessionService` 跑 Handshake → Register → Heartbeat 三阶段，支持可续期的会话令牌与可插拔鉴权；`EndpointListPublisher` 为接入点列表升版本并签名以配合 `ConfigPush`；`RaceClient` 按 `t1+t2` 竞速候选，带按序回退、熔断与好马探测。
 - **服务层零件**：熔断器、令牌桶限流、带宽估计、FEC、质量探测与流量整形在 `resilience`；指标、追踪与结构化日志在 `observability`；它们都跑在同一个 loop 上，都不需要线程池。
 - **自有协议的服务端**：`tlv` 标签编解码、`Codec` 分帧、过滤器链、KCP 可靠 UDP——都在与 TCP 相同的 `Stream` 抽象之后。
 - **跨平台一致**：Windows x86_64、Linux x86_64/aarch64、Android arm64-v8a、macOS arm64、iOS arm64——一套 CMake。
@@ -237,12 +237,12 @@ uvpp 通过 `uvpp::clock`（`include/uvpp/core/clock.h`）暴露两个单调时�
 
 | 需求 | 时钟 | 示例 |
 | --- | --- | --- |
-| 协议超时：KCP/QUIC 重传、心跳、RTT、ICE/P2P 探测、限速、优雅退出 | `clock_type::uptime`（默认；设备休眠期间暂停） | `Timer::Start(delay, cb)` / `Loop::RunAfter(delay, cb)` / `clock::uptime_ns()` |
-| 跨休眠计算的业务期限：会话 TTL、离线/部署任务、缓存 TTL | `clock_type::continuous`（设备休眠期间继续走） | `Timer::Start(delay, cb, clock_type::continuous)` / `Loop::RunAfter(delay, cb, clock_type::continuous)` / `clock::continuous_ns()` |
+| 协议超时：KCP/QUIC 重传、心跳、RTT、ICE/P2P 探测、限速、优雅退出 | `ClockType::uptime`（默认；设备休眠期间暂停） | `Timer::Start(delay, cb)` / `Loop::RunAfter(delay, cb)` / `clock::uptime_ns()` |
+| 跨休眠计算的业务期限：会话 TTL、离线/部署任务、缓存 TTL | `ClockType::continuous`（设备休眠期间继续走） | `Timer::Start(delay, cb, ClockType::continuous)` / `Loop::RunAfter(delay, cb, ClockType::continuous)` / `clock::continuous_ns()` |
 | 日志与自然时间对齐 | 墙钟 | `UnixMillis()` / `FormatRfc3339()` |
 
 ```cpp
-auto timer = uvpp::Timer::Create(loop.get(), {uvpp::clock_type::continuous, false});
+auto timer = uvpp::Timer::Create(loop.get(), {uvpp::ClockType::continuous, false});
 timer->Start(std::chrono::minutes(30), []() { /* session expired */ });
 auto caps = uvpp::clock::Capabilities();   // backend names + continuous_degraded
 ```

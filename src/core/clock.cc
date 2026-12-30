@@ -354,8 +354,8 @@ Result<Nanos> continuous_ns() {
   return value;
 }
 
-Result<Nanos> now_ns(clock_type type) {
-  return type == clock_type::continuous ? continuous_ns() : uptime_ns();
+Result<Nanos> now_ns(ClockType type) {
+  return type == ClockType::continuous ? continuous_ns() : uptime_ns();
 }
 
 const struct Capabilities& Capabilities() {
@@ -363,8 +363,8 @@ const struct Capabilities& Capabilities() {
   return caps;
 }
 
-void SetSourceForTest(clock_type type, Result<Nanos> (*source)()) {
-  if (type == clock_type::continuous) {
+void SetSourceForTest(ClockType type, Result<Nanos> (*source)()) {
+  if (type == ClockType::continuous) {
     g_continuous_source.store(source, std::memory_order_release);
   } else {
     g_uptime_source.store(source, std::memory_order_release);

@@ -99,6 +99,7 @@ class UVPP_API ByteBufferPool : public std::enable_shared_from_this<ByteBufferPo
     std::size_t watermark_bytes = 0;   ///< configured high watermark (0 = disabled)
   };
 
+
   /// |max_per_class| caps how many buffers of one size class are kept; the rest
   /// are freed on release. 32 * (1+4+16+64+256) KiB is the worst case, ~10 MiB.
   static std::shared_ptr<ByteBufferPool> Create(std::size_t max_per_class = 32);

@@ -19,18 +19,18 @@ namespace {
 using uvpp::Endpoint;
 using uvpp::IsError;
 using uvpp::KcpAuthProvider;
-using uvpp::P2pAeadAuthProvider;
+using uvpp::AeadAuthProvider;
 using uvpp::P2pCandidate;
-using uvpp::P2pCommit;
-using uvpp::P2pDataMode;
-using uvpp::P2pKeyScheduleInput;
-using uvpp::P2pAnswer;
-using uvpp::P2pCandidateSignal;
-using uvpp::P2pKeySchedule;
-using uvpp::P2pOffer;
+using uvpp::Commit;
+using uvpp::DataMode;
+using uvpp::KeyScheduleInput;
+using uvpp::Answer;
+using uvpp::CandidateSignal;
+using uvpp::KeySchedule;
+using uvpp::Offer;
 using uvpp::P2pSelect;
-using uvpp::P2pSecurityMode;
-using uvpp::P2pTransport;
+using uvpp::SecurityMode;
+using uvpp::Transport;
 using uvpp::Result;
 
 P2pCandidate MakeCandidate(std::uint16_t id, unsigned short port = 6881) {
@@ -39,13 +39,13 @@ P2pCandidate MakeCandidate(std::uint16_t id, unsigned short port = 6881) {
   c.endpoint = Endpoint::LoopbackIpv4(port);
   c.priority = 100;
   c.transport_mask = 0x07;
-  c.reachability = uvpp::P2pReachability::kHost;
+  c.reachability = uvpp::Reachability::kHost;
   c.direct_public = true;
   return c;
 }
 
-P2pOffer MakeOffer() {
-  P2pOffer o;
+Offer MakeOffer() {
+  Offer o;
   o.version = uvpp::kUvnpVersion2;
   o.flags = uvpp::kP2pMsgFlagNomination;
   o.session_id = 0x0102030405060708ull;
@@ -58,15 +58,15 @@ P2pOffer MakeOffer() {
   return o;
 }
 
-P2pCommit MakeCommit() {
-  P2pCommit c;
+Commit MakeCommit() {
+  Commit c;
   c.version = uvpp::kUvnpVersion2;
   c.session_id = 0x0102030405060708ull;
   c.conv = 0x55667788u;
   c.session_tag = 0x99AABBCCu;
-  c.mode = P2pDataMode::kKcpCipher;
-  c.transport = P2pTransport::kKcp;
-  c.security = P2pSecurityMode::kAead;
+  c.mode = DataMode::kKcpCipher;
+  c.transport = Transport::kKcp;
+  c.security = SecurityMode::kAead;
   c.path_id = 1;
   return c;
 }
@@ -84,9 +84,9 @@ Keys Gen() {
   return Keys{kp->private_key, kp->public_key};
 }
 
-std::string DeriveTranscript(const P2pOffer& offer, const P2pCommit& commit,
+std::string DeriveTranscript(const Offer& offer, const Commit& commit,
                              bool with_candidate = true) {
-  P2pAnswer answer;
+  Answer answer;
   answer.version = uvpp::kUvnpVersion2;
   answer.session_id = offer.session_id;
   answer.local_peer_id = "peer-b";
@@ -96,15 +96,15 @@ std::string DeriveTranscript(const P2pOffer& offer, const P2pCommit& commit,
   P2pSelect select;
   select.version = uvpp::kUvnpVersion2;
   select.session_id = offer.session_id;
-  select.mode = P2pDataMode::kKcpCipher;
-  select.transport = P2pTransport::kKcp;
-  select.security = P2pSecurityMode::kAead;
+  select.mode = DataMode::kKcpCipher;
+  select.transport = Transport::kKcp;
+  select.security = SecurityMode::kAead;
   select.path_id = 1;
   select.local_candidate_id = 1;
   select.remote_candidate_id = 1;
-  std::vector<P2pCandidateSignal> candidates;
+  std::vector<CandidateSignal> candidates;
   if (with_candidate) {
-    P2pCandidateSignal sig;
+    CandidateSignal sig;
     sig.version = uvpp::kUvnpVersion2;
     sig.session_id = offer.session_id;
     sig.candidate = MakeCandidate(1);
@@ -131,18 +131,18 @@ UVPP_TEST(p2p_crypto, key_schedule_symmetric_directional_and_transcript_bound) {
   CHECK_EQ(shared_ab->size(), std::size_t{32});
   CHECK(*shared_ab == *shared_ba);
 
-  const P2pOffer offer = MakeOffer();
-  const P2pCommit commit = MakeCommit();
+  const Offer offer = MakeOffer();
+  const Commit commit = MakeCommit();
   const std::string transcript = DeriveTranscript(offer, commit);
   const std::string psk = "shared-psk-1";
 
-  P2pKeyScheduleInput in_a;
+  KeyScheduleInput in_a;
   in_a.transcript = transcript;
   in_a.local_private_key = a.priv;
   in_a.peer_public_key = b.pub;
   in_a.psk = psk;
   in_a.session_id = offer.session_id;
-  P2pKeyScheduleInput in_b = in_a;
+  KeyScheduleInput in_b = in_a;
   in_b.local_private_key = b.priv;
   in_b.peer_public_key = a.pub;
   auto sa = uvpp::DeriveP2pKeySchedule(in_a);
@@ -163,17 +163,17 @@ UVPP_TEST(p2p_crypto, key_schedule_symmetric_directional_and_transcript_bound) {
   auto peer_tag = sb->confirm_tag;
   CHECK(uvpp::VerifyP2pConfirmTag(*sa, peer_tag).has_value());
 
-  P2pKeyScheduleInput wrong_psk = in_a;
+  KeyScheduleInput wrong_psk = in_a;
   wrong_psk.psk = "wrong-psk";
   auto sw = uvpp::DeriveP2pKeySchedule(wrong_psk);
   CHECK(sw.has_value());
   CHECK(sw->confirm_tag != sa->confirm_tag);
   CHECK(IsError(uvpp::VerifyP2pConfirmTag(*sa, sw->confirm_tag), UV_EACCES));
 
-  // Tampering the transcript (e.g. Select/Commit/candidate list) changes every key.
+  // Tampering the transcript (e.g. P2pSelect/Commit/candidate list) changes every key.
   auto tampered_transcript = DeriveTranscript(offer, commit, false);
   CHECK(tampered_transcript != transcript);
-  P2pKeyScheduleInput tampered = in_a;
+  KeyScheduleInput tampered = in_a;
   tampered.transcript = tampered_transcript;
   auto st = uvpp::DeriveP2pKeySchedule(tampered);
   CHECK(st.has_value());
@@ -183,7 +183,7 @@ UVPP_TEST(p2p_crypto, key_schedule_symmetric_directional_and_transcript_bound) {
   CHECK(IsError(uvpp::VerifyP2pConfirmTag(*sa, st->confirm_tag), UV_EACCES));
 
   // Invalid key material is rejected fail-closed.
-  P2pKeyScheduleInput bad = in_a;
+  KeyScheduleInput bad = in_a;
   bad.local_private_key.clear();
   CHECK_EQ((uvpp::DeriveP2pKeySchedule(bad)).error(), UV_EINVAL);
   bad = in_a;
@@ -212,7 +212,7 @@ UVPP_TEST(p2p_crypto, key_schedule_symmetric_directional_and_transcript_bound) {
 UVPP_TEST(p2p_crypto, aead_provider_seals_opens_and_rejects_tampering) {
   std::array<std::uint8_t, 32> base{};
   for (std::size_t i = 0; i < base.size(); ++i) base[i] = static_cast<std::uint8_t>(i + 1);
-  auto created = P2pAeadAuthProvider::Create(base);
+  auto created = AeadAuthProvider::Create(base);
   CHECK(created.has_value());
   auto provider = *created;
   auto key_res = provider->DeriveKey("session-token-1");
@@ -252,5 +252,5 @@ UVPP_TEST(p2p_crypto, aead_provider_seals_opens_and_rejects_tampering) {
   const std::string shortcipher = "short";
   CHECK(!(provider->Open(as_bytes(shortcipher), key, aad)).has_value());
   std::array<std::uint8_t, 16> short_key{};
-  CHECK_EQ((P2pAeadAuthProvider::Create(short_key)).error(), UV_EINVAL);
+  CHECK_EQ((AeadAuthProvider::Create(short_key)).error(), UV_EINVAL);
 }

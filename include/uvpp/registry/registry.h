@@ -1,5 +1,7 @@
 // uvpp - registry::Registry：注册中心的对外接口。
 //
+// SPDX-License-Identifier: MIT
+//
 // 语义要点（实现与测试都按这几条写）：
 //
 //   1. **注册 = 租约**。没有"永久注册"：`Register()` 拿一个 `lease_epoch`，

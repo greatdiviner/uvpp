@@ -18,6 +18,7 @@
 #include <uvpp/core/task.h>
 #include <uvpp/transport/tcp.h>
 #include <uvpp/store/redis/redis_pool.h>
+#include <uvpp/transport/tcp_stream.h>
 
 #include <chrono>
 #include <deque>

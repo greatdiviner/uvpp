@@ -15,7 +15,7 @@
 #include <string_view>
 
 #include <uvpp/core/buffer.h>
-#include <uvpp/transport/endpoint.h>
+#include <uvpp/core/endpoint.h>
 #include <uvpp/core/handle.h>
 
 namespace uvpp {
