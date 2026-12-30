@@ -13,6 +13,15 @@
 
 namespace uvpp {
 
+/// Access transport capability bits shared by registry::NodeInfo and
+/// signaling::EndpointList.  Bit order is stable and matches
+/// signaling::TransportType's numbering (offset by one).
+inline constexpr std::uint32_t kTransportFlagTlsTcp = 1u << 0;
+inline constexpr std::uint32_t kTransportFlagQuic = 1u << 1;
+inline constexpr std::uint32_t kTransportFlagWss = 1u << 2;
+inline constexpr std::uint32_t kTransportFlagsAll =
+    kTransportFlagTlsTcp | kTransportFlagQuic | kTransportFlagWss;
+
 /// An IPv4/IPv6 socket address: address + port.
 ///
 /// A plain value type - copyable, no allocation, no ownership, no libuv handle.

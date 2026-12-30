@@ -168,6 +168,10 @@ Result<std::string> EncodeRecordProto(const NodeRecord& record) {
   node->set_status(StatusToProto(info.status));
   node->set_started_at_unix_ms(info.started_at_unix_ms);
   node->set_updated_at_unix_ms(info.updated_at_unix_ms);
+  node->set_isp(info.isp);
+  node->set_transport_mask(info.transport_mask);
+  node->set_weight(info.weight);
+  node->set_list_version(info.list_version);
   out.set_lease_epoch(record.lease_epoch);
   out.set_lease_expire_unix_ms(record.lease_expire_unix_ms);
 
@@ -212,6 +216,17 @@ Result<NodeRecord> DecodeRecordProto(std::string_view bytes) {
   record.info.internal_endpoint = internal_ep.valid() ? internal_ep : public_ep;
   record.info.region = node.region();
   record.info.zone = node.zone();
+  if (node.isp().size() > kMaxIspLength) return Result<NodeRecord>{Error(UV_EINVAL)};
+  record.info.isp = node.isp();
+  // 旧记录没有新字段：proto3 读出来是 0，补默认值保持兼容。
+  record.info.transport_mask = node.transport_mask() == 0
+                                   ? kTransportFlagTlsTcp
+                                   : node.transport_mask();
+  if ((record.info.transport_mask & ~kTransportFlagsAll) != 0)
+    return Result<NodeRecord>{Error(UV_EINVAL)};
+  record.info.weight = node.weight() == 0 ? kDefaultNodeWeight : node.weight();
+  if (record.info.weight > kMaxNodeWeight) return Result<NodeRecord>{Error(UV_EINVAL)};
+  record.info.list_version = node.list_version();
   record.info.version = node.version();
   record.info.instance_id = node.instance_id();
   record.info.load.current_connections = node.load().current_connections();

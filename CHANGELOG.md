@@ -1,3 +1,30 @@
+## 5.102.0 — 2026-12-30
+
+### 新增：接入点调度 `signaling::EndpointList`（PLAN-SIGNALING §14 L4）
+
+- **NodeInfo 扩字段**：`registry::NodeInfo` 增加 `isp`（≤64）、`transport_mask`（`kTransportFlagTlsTcp/Quic/Wss`，
+  默认 TLS/TCP）、`weight`（1..10000，默认 100）、`list_version`；`ValidateNodeInfo` 校验掩码/权重/isp，
+  行式编解码与 `proto/uvpp/v1/registry.proto`（字段 13–16）双路同步；旧记录缺字段读侧补默认值。
+  `proto/lock/registry.lock` 刷新。传输位掩码常量放在 `transport/endpoint.h` 供 registry/signaling 共用。
+- **新增公共头**：`include/uvpp/signaling/endpoint_list.h`（纳入 `uvpp/signaling.h` 伞头），实现
+  `src/signaling/endpoint_list.cc`，测试 `tests/unit/signaling/test_endpoint_list.cc` 5 项、
+  `tests/unit/registry/test_node_info.cc` 2 项。
+- **分组与签名**：`EndpointList` 按 region/isp 分组、组内按 node_id 排序；HMAC-SHA256 覆盖规范化的
+  版本+全部分组/记录字段（复用 core::hash SHA-256，不依赖 OpenSSL），签名 64 位小写 hex；提供
+  `SignEndpointList` / `VerifyEndpointListSignature`（常量时间比较）与 `EndpointListKeys::Endpoints`
+  （`sig:endpoints:{region}`）。
+- **Publisher**：`EndpointListPublisher::Publish(entries)` 只收录 `kReady`，自动摘除 DRAINING/OFFLINE；
+  内容变化才递增版本并重签，相同内容（即使输入顺序变化）不递增版本、不回调、不生成 ConfigPush；
+  失败返回错误且不改变当前快照。版本变化同步生成 `wire::ConfigPush`（版本、全量展开 endpoints、
+  心跳间隔、tenant_config）并通过 `OnChange` 回调通知；`ConfigPushFor(known_version)` 给版本落后的
+  客户端补发，版本不落后返回 nullopt。
+- **调度**：`EndpointList::Select(region, isp, random, transport_mask)` 按节点 weight 加权选择（支持
+  传输掩码过滤）；`Endpoints/AllEndpoints` 展开为 `wire::Endpoint`（每节点每个支持的传输一条，
+  endpoint_id 形如 `node-a:quic`）。
+- **测试**：新增 7 项用例（键/空列表、分组+版本+签名+DRAINING+ConfigPush、非法输入不改状态、
+  加权分布/掩码过滤、最后一个节点排空变空列表、NodeInfo 校验、NodeInfo 编解码与旧记录默认值）。
+  默认构型 1325 tests / 0 failed；vendored Protobuf 构型 1360 tests / 0 failed。
+
 ## 5.101.0 — 2026-12-30
 
 ### 性能与崩溃恢复：线程本地 WAL 游标、无锁快路径与窗口头恢复

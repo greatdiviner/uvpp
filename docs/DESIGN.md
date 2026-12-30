@@ -6200,3 +6200,17 @@ Register 会轮换 token 并续期，旧 token 立即失效，过期回 2006、�
 并回递增 `server_seq`。10xx/20xx/4001 共 9 个错误码路径在 4 项测试中全部覆盖；默认构型 1318 tests、
 vendored Protobuf 构型 1353 tests 全绿。会话存储、鉴权仍通过端口注入，Redis 介质与动态 EndpointList
 分别留待后续接入层（L4/存储接线）。
+
+### v5.102.0：接入点调度 EndpointList（PLAN-SIGNALING §14 L4）
+
+L4 在 registry 与 signaling 之间定下“节点 → 客户端接入点列表”的投影边界：`registry::NodeInfo` 扩出
+`isp`、`transport_mask`（TLS/TCP / QUIC / WSS 位掩码，默认 TLS/TCP）、`weight`（默认 100）与
+`list_version`，校验与行式/protobuf 双编码同步，旧记录缺字段补默认值；传输位掩码常量上移到
+`transport/endpoint.h`，registry 与 signaling 共用而不互相依赖。`signaling::EndpointList` 以
+region/isp 分组并排序，使用 core::hash 的 SHA-256 拼 HMAC-SHA256 对“版本+全部分组记录字段”的规范
+字节签名（任意构型可用，不依赖 OpenSSL），提供加权 `Select` 与按传输掩码展开 `wire::Endpoint`。
+`EndpointListPublisher` 只在内容变化时递增版本、重签并生成 `ConfigPush` 同步回调观察者；DRAINING/
+OFFLINE 节点被摘除；相同内容重复发布不产生新版本/推送；非法输入不改快照。7 项新测试覆盖版本单调、
+签名校验/篡改拒绝、DRAINING 摘除、加权分布与掩码过滤、空列表、NodeInfo 校验与编解码兼容；默认
+构型 1325 tests、vendored Protobuf 构型 1360 tests 全绿。`AccessSession` 动态端点接线与 HMAC key
+轮换留待接入面集成批次。

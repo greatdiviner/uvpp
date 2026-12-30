@@ -799,3 +799,29 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   `RegisterResponse`；会话权威记录 `sig:session:*` 仍只存 token SHA-256。后续可改为按会话重新签发
   或加密缓存。
 
+**L4 落地记录（v5.102.0）**
+
+- `registry::NodeInfo` 增加 `isp` / `transport_mask` / `weight` / `list_version`：`ValidateNodeInfo` 校验
+  isp ≤64 且可打印 ASCII、掩码非 0 且只含 `kTransportFlagTlsTcp/Quic/Wss`、weight 1..10000；行式
+  `EncodeRecord/DecodeRecord` 与 `proto/uvpp/v1/registry.proto`（13–16）同步，旧数据缺字段补默认值
+  （TLS/TCP、weight 100、list_version 0），`proto/lock/registry.lock` 已刷新。传输位掩码常量定义在
+  `include/uvpp/transport/endpoint.h`，registry 与 signaling 共用，不新增模块依赖。
+- 新增 `include/uvpp/signaling/endpoint_list.h` + `src/signaling/endpoint_list.cc`：
+  `EndpointList` 按 region/isp 分组（组内 node_id 排序），`Endpoints/AllEndpoints` 展开
+  `wire::Endpoint`，`Select(region, isp, random, transport_mask)` 按 weight 加权选择；
+  `EndpointListKeys::Endpoints(region)` 给出 `sig:endpoints:{region}`。
+- 签名：`SignEndpointList` / `VerifyEndpointListSignature` 用 core::hash 的 SHA-256 拼 RFC 2104
+  HMAC-SHA256（不依赖 OpenSSL），覆盖 version + 分组/记录规范字节；64 位小写 hex，校验常量时间。
+- `EndpointListPublisher`：`Publish(entries)` 只收 `kReady`，DRAINING/OFFLINE 摘除；内容不变时
+  version 不递增、不回调、不生成 ConfigPush；内容变化 version+1、重签并生成
+  `wire::ConfigPush{endpoint_list_version, endpoints, heartbeat_interval_sec, tenant_config}`，
+  同步触发 `OnChange` 回调；`ConfigPushFor(known_version)` 只对版本落后的客户端返回推送。
+- 退出条件验证：版本单调（1→2，重复发布不变）、签名校验（错 key/篡改 version/weight 失败）、
+  DRAINING 不进新列表（含最后一个节点排空为空列表）、加权分布（300:100 在 4000 次抽样中精确
+  3000:1000）全部通过；新增 7 项测试（`test_endpoint_list.cc` 5 项 + `test_node_info.cc` 2 项）。
+- 偏差/后续：`EndpointListEntry` 由应用层从 `registry::NodeInfo` 投影（signaling 层不依赖 registry，
+  保持模块边界）；`AccessSessionOptions` 的静态 endpoints 字段本批未强制替换为动态 Publisher，
+  后续接入面集成批次再把 Publisher 快照/ConfigPush 接到 RegisterResponse 与在线连接推送；HMAC
+  key 轮换暂未做（单 key，后续可加 previous key）。
+- 测试：默认构型（TLS=ON、PROTOBUF=OFF）1325 tests / 0 failed；vendored Protobuf 构型
+  （TLS=OFF、INTEGRATIONS=ON）1360 tests / 0 failed。

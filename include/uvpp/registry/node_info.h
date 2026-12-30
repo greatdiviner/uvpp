@@ -74,6 +74,11 @@ inline constexpr std::size_t kMaxInstanceIdLength = 128;
 inline constexpr std::size_t kMaxVersionLength = 64;
 inline constexpr std::size_t kMaxRegionLength = 64;
 inline constexpr std::size_t kMaxZoneLength = 64;
+inline constexpr std::size_t kMaxIspLength = 64;
+
+/// 调度权重默认值与上限（L4 EndpointList 加权选择）。
+inline constexpr std::uint32_t kDefaultNodeWeight = 100;
+inline constexpr std::uint32_t kMaxNodeWeight = 10000;
 
 /// 一个节点在注册中心里的全部信息。
 struct UVPP_API NodeInfo {
@@ -85,10 +90,17 @@ struct UVPP_API NodeInfo {
 
   std::string region;
   std::string zone;
+  std::string isp;          ///< 运营商分组标签（可空；L4 EndpointList 按 region/isp 分组）
   std::string version;
   std::string instance_id;  ///< 同一 node_id 的进程代次，用于区分重启前后
 
   NodeLoad load;
+  /// 支持的接入传输位掩码（kTransportFlag*，默认 TLS/TCP）。
+  std::uint32_t transport_mask = kTransportFlagTlsTcp;
+  /// 调度权重（1..kMaxNodeWeight），EndpointList 的加权选择使用。
+  std::uint32_t weight = kDefaultNodeWeight;
+  /// 该节点所知的接入点列表版本（0 = 未上报；由控制面写入）。
+  std::uint64_t list_version = 0;
 
   NodeStatus status = NodeStatus::kUnknown;
   std::uint64_t started_at_unix_ms = 0;

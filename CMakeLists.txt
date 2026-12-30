@@ -2009,6 +2009,7 @@ if(UVPP_BUILD_TESTS)
   tests/unit/p2p/test_port_mapping_v553.cc
   tests/unit/p2p/test_port_mapping_v556.cc
   tests/unit/registry/test_registry.cc
+  tests/unit/registry/test_node_info.cc
   ${UVPP_CONFIG_TEST_SOURCES}
     tests/unit/p2p/test_nat.cc
     tests/unit/core/test_tlv.cc
@@ -2021,7 +2022,8 @@ if(UVPP_BUILD_TESTS)
     tests/unit/signaling/test_signaling_reachability.cc
     tests/unit/signaling/test_signaling_wire.cc
     tests/unit/signaling/test_access.cc
-    tests/unit/signaling/test_access_session.cc)
+    tests/unit/signaling/test_access_session.cc
+    tests/unit/signaling/test_endpoint_list.cc)
   # v3.73 opt-in plugins: only compile the plugin test object when at least one
   # plugin switch is ON; all-OFF builds must not get an empty extra object.
   if(UVPP_DISCOVERY OR UVPP_TAP OR UVPP_SIGNAL_CHANNEL OR UVPP_RPC)

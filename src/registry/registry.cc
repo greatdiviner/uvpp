@@ -189,6 +189,14 @@ Result<void> ValidateNodeInfo(const NodeInfo& info) {
   if (!info.internal_endpoint.valid()) return Result<void>{Error(UV_EINVAL)};
   if (auto rc = CheckText(info.region, kMaxRegionLength, true); !rc) return rc;
   if (auto rc = CheckText(info.zone, kMaxZoneLength, true); !rc) return rc;
+  if (auto rc = CheckText(info.isp, kMaxIspLength, true); !rc) return rc;
+  if (info.transport_mask == 0 ||
+      (info.transport_mask & ~kTransportFlagsAll) != 0) {
+    return Result<void>{Error(UV_EINVAL)};
+  }
+  if (info.weight == 0 || info.weight > kMaxNodeWeight) {
+    return Result<void>{Error(UV_EINVAL)};
+  }
   if (auto rc = CheckText(info.version, kMaxVersionLength, true); !rc) return rc;
   if (auto rc = CheckText(info.instance_id, kMaxInstanceIdLength, true); !rc) return rc;
   if (info.status == NodeStatus::kOffline) return Result<void>{Error(UV_EINVAL)};
@@ -233,6 +241,10 @@ std::string EncodeRecord(const NodeRecord& record) {
   put("int", info.internal_endpoint.ToString());
   put("region", info.region);
   put("zone", info.zone);
+  put("isp", info.isp);
+  put("tm", std::to_string(info.transport_mask));
+  put("wt", std::to_string(info.weight));
+  put("lv", std::to_string(info.list_version));
   put("ver", info.version);
   put("inst", info.instance_id);
   put("cc", std::to_string(info.load.current_connections));
@@ -298,6 +310,24 @@ Result<NodeRecord> DecodeRecord(std::string_view text) {
       record.info.region.assign(value);
     } else if (key == "zone") {
       record.info.zone.assign(value);
+    } else if (key == "isp") {
+      record.info.isp.assign(value);
+    } else if (key == "tm") {
+      std::uint64_t v = 0;
+      if (!parse_u64(&v) || v == 0 || v > kTransportFlagsAll) {
+        return Result<NodeRecord>{Error(UV_EINVAL)};
+      }
+      record.info.transport_mask = static_cast<std::uint32_t>(v);
+    } else if (key == "wt") {
+      std::uint64_t v = 0;
+      if (!parse_u64(&v) || v == 0 || v > kMaxNodeWeight) {
+        return Result<NodeRecord>{Error(UV_EINVAL)};
+      }
+      record.info.weight = static_cast<std::uint32_t>(v);
+    } else if (key == "lv") {
+      std::uint64_t v = 0;
+      if (!parse_u64(&v)) return Result<NodeRecord>{Error(UV_EINVAL)};
+      record.info.list_version = v;
     } else if (key == "ver") {
       record.info.version.assign(value);
     } else if (key == "inst") {

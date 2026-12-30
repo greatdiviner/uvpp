@@ -28,6 +28,10 @@ message NodeInfo
   status NodeStatus 10
   started_at_unix_ms uint64 11
   updated_at_unix_ms uint64 12
+  isp string 13
+  transport_mask uint32 14
+  weight uint32 15
+  list_version uint64 16
 message NodeLoad
   current_connections uint32 1
   max_connections uint32 2

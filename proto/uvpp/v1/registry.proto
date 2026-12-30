@@ -58,6 +58,10 @@ message NodeInfo {
   NodeStatus status = 10;
   uint64 started_at_unix_ms = 11;
   uint64 updated_at_unix_ms = 12;
+  string isp = 13;                  // 运营商标签，可空
+  uint32 transport_mask = 14;       // kTransportFlag*；0 表示旧记录，读侧补 TLS/TCP
+  uint32 weight = 15;               // 调度权重，1..10000；0 表示旧记录，读侧补 100
+  uint64 list_version = 16;         // 节点所知的 EndpointList 版本
 }
 
 // registry::NodeRecord: the node plus the two lease fields only the registry cares about.

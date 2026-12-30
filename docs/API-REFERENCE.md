@@ -2468,6 +2468,26 @@ Handshake / Register / Heartbeat 三阶段；`AccessOptions::local_heartbeat=fal
 用例：`tests/unit/signaling/test_access_session.cc`（4 项：三阶段全流程、幂等与 token 轮换、过期/篡改
 与凭证重注册、9 个错误码路径）。
 
+### 接入点调度（`include/uvpp/signaling/endpoint_list.h`，L4 v5.102.0）
+
+`uvpp::signaling::EndpointList` 把节点快照投影为按 region/isp 分组、版本单调、HMAC 签名的客户端
+接入点列表；`EndpointListPublisher` 内容变化时生成 `ConfigPush` 并回调观察者。本模块不依赖 registry，
+应用层把 `registry::NodeInfo` 映射为 `EndpointListEntry` 后调用 `Publish`。
+
+| 接口/类型 | 说明 |
+| --- | --- |
+| `EndpointListKeys` | `Endpoints(region)` → `sig:endpoints:{region}` |
+| `EndpointListEntry` / `EndpointListState` | node_id/region/isp/zone/host/port/transport_mask/weight/list_version/state(kReady/kDraining/kOffline) |
+| `EndpointListRecord` / `EndpointListGroup` | 规范化记录与分组（region/isp 升序、组内 node_id 升序） |
+| `EndpointList` | `version`/`signature`/`groups`；`FindGroup`、`Records`、`Endpoints(region, isp, mask)`、`AllEndpoints(mask)`、`Select(region, isp, random, mask)`（按 weight 加权）；展开的 `wire::Endpoint.endpoint_id` 为 `node_id:transport` |
+| `SignEndpointList` / `VerifyEndpointListSignature` | HMAC-SHA256（64 hex，常量时间比较）；空 key `UV_EINVAL` / false |
+| `EndpointListPublisher` | `Create(hmac_key, options)`、`Publish(entries) -> EndpointListUpdate{list, changed, config_push}`、`OnChange(callback)`、`ConfigPushFor(known_version)`、`current()`；DRAINING/OFFLINE 自动摘除；内容不变版本不变；非法输入 `UV_EINVAL` 且不改快照 |
+| `EndpointListPublisherOptions` | `heartbeat_interval_sec=15`、`tenant_config`（随 ConfigPush 下发） |
+| `registry::NodeInfo` 新字段 | `isp`、`transport_mask`（`kTransportFlagTlsTcp/Quic/Wss`，默认 TLS/TCP）、`weight`（1..10000，默认 100）、`list_version`；行式/proto 双编码并兼容旧记录 |
+
+用例：`tests/unit/signaling/test_endpoint_list.cc`（5 项）、`tests/unit/registry/test_node_info.cc`（2 项）；
+`tests/unit/registry/test_registry_wire_proto.cc` 增补新字段往返断言。
+
 ### 协议层落地总览
 
 协议层 8 个 uvpp.v1 schema + 信令/租户对外协议 2 个 schema（L1，v5.93.0）、各模块接线点、三条开关矩阵（`UVPP_PROTOBUF` / `UVPP_WIRE_PROTOBUF` / `UVPP_RPC`）、

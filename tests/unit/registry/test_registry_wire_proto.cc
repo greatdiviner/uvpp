@@ -37,6 +37,10 @@ registry::NodeInfo MakeNode(std::string_view id, registry::NodeRole roles) {
   info.internal_endpoint = Endpoint::FromString("10.0.0.7:7001");
   info.region = "cn-north";
   info.zone = "z1";
+  info.isp = "unicom";
+  info.transport_mask = uvpp::kTransportFlagTlsTcp | uvpp::kTransportFlagQuic;
+  info.weight = 250;
+  info.list_version = 42;
   info.version = "5.80.0";
   info.instance_id = "i-42";
   info.load.current_connections = 128;
@@ -70,6 +74,11 @@ UVPP_TEST(registry_wire_proto, record_roundtrip_keeps_every_field) {
   CHECK_EQ(out.info.internal_endpoint.ToString(), std::string("10.0.0.7:7001"));
   CHECK_EQ(out.info.region, std::string("cn-north"));
   CHECK_EQ(out.info.zone, std::string("z1"));
+  CHECK_EQ(out.info.isp, std::string("unicom"));
+  CHECK_EQ(out.info.transport_mask,
+           uvpp::kTransportFlagTlsTcp | uvpp::kTransportFlagQuic);
+  CHECK_EQ(out.info.weight, 250u);
+  CHECK_EQ(out.info.list_version, 42u);
   CHECK_EQ(out.info.version, std::string("5.80.0"));
   CHECK_EQ(out.info.instance_id, std::string("i-42"));
   CHECK_EQ(out.info.load.current_connections, 128u);
