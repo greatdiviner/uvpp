@@ -1940,6 +1940,7 @@ Result<std::shared_ptr<FileSink>> FileSink::Create(Options options) {
     raw->fast_ctx.tags_empty = raw->options.tag_prefixes.empty();
     raw->fast_ctx.message_only = raw->message_only;
     raw->fast_ctx.direct_mmap = raw->direct_mmap;
+    raw->fast_ctx.inline_direct = raw->direct_mmap && !raw->options.flush_each;
   }
   std::shared_ptr<FileSink> sink(new FileSink(std::move(impl)));
   detail::RegisterFastSink(sink.get(), &sink->impl_->fast_ctx, detail::FastKind::kFile);

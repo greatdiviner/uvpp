@@ -181,6 +181,7 @@ struct FastFileCtx {
   bool tags_empty = true;
   bool message_only = false;
   bool direct_mmap = false;
+  bool inline_direct = false;
 };
 
 struct alignas(64) FastStatSlot {
@@ -440,7 +441,7 @@ inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::strin
       if (kind == detail::kFastFile) {
         const detail::FastFileCtx* ctx =
             static_cast<const detail::FastFileCtx*>(sink->fast_ctx_);
-        if (ctx != nullptr && !ctx->direct_mmap && ctx->message_only && ctx->tags_empty &&
+        if (ctx != nullptr && ctx->message_only && ctx->tags_empty &&
             static_cast<int>(level) >= ctx->min_level &&
             message.size() <= ctx->max_message &&
             message.size() + 1 <= ctx->format_cap) {
@@ -449,24 +450,38 @@ inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::strin
             detail::FastFileSlot* fs = ctx->slots[tid].load(std::memory_order_acquire);
             if (fs != nullptr) {
               const std::size_t total = message.size() + 1;
-              const std::uint64_t pos = fs->pos.load(std::memory_order_relaxed);
-              if (pos + total <= ctx->file_bytes && fs->io_lock.try_lock()) {
-                bool done = false;
-                if (fs->has_file && fs->wal != nullptr &&
-                    fs->pos.load(std::memory_order_relaxed) == pos &&
-                    fs->wal_len + total <= fs->wal_cap) {
-                  detail::FastCopyLine(fs->wal + fs->wal_len, message.data(), message.size());
-                  fs->wal[fs->wal_len + message.size()] = '\n';
-                  fs->wal_len += total;
-                  fs->pos.store(pos + total, std::memory_order_relaxed);
-                  fs->written.store(fs->written.load(std::memory_order_relaxed) + 1,
-                                    std::memory_order_relaxed);
-                  done = true;
+              if (ctx->direct_mmap) {
+                if (ctx->inline_direct) {
+                  const std::uint64_t pos = fs->pos.load(std::memory_order_relaxed);
+                  char* map = fs->map.load(std::memory_order_relaxed);
+                  if (map != nullptr && pos + total <= ctx->file_bytes) {
+                    detail::FastCopyLine(map + pos, message.data(), message.size());
+                    map[pos + message.size()] = '\n';
+                    fs->pos.store(pos + total, std::memory_order_relaxed);
+                    fs->written.store(fs->written.load(std::memory_order_relaxed) + 1,
+                                      std::memory_order_relaxed);
+                    detail::FastStatAdd(this, true);
+                    return 0;
+                  }
                 }
-                fs->io_lock.unlock();
-                if (done) {
-                  detail::FastStatAdd(this, true);
-                  return 0;
+              } else {
+                const std::uint64_t pos = fs->pos.load(std::memory_order_relaxed);
+                if (pos + total <= ctx->file_bytes && fs->io_lock.try_lock()) {
+                  bool done = false;
+                  if (fs->wal != nullptr && fs->wal_len + total <= fs->wal_cap) {
+                    detail::FastCopyLine(fs->wal + fs->wal_len, message.data(), message.size());
+                    fs->wal[fs->wal_len + message.size()] = '\n';
+                    fs->wal_len += total;
+                    fs->pos.store(pos + total, std::memory_order_relaxed);
+                    fs->written.store(fs->written.load(std::memory_order_relaxed) + 1,
+                                      std::memory_order_relaxed);
+                    done = true;
+                  }
+                  fs->io_lock.unlock();
+                  if (done) {
+                    detail::FastStatAdd(this, true);
+                    return 0;
+                  }
                 }
               }
             }

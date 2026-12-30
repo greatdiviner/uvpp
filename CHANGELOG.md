@@ -1,3 +1,17 @@
+## 5.98.0 — 2026-12-30
+
+### 性能：日志热路径与 zero_copy 直写快路径
+
+- **zero_copy / direct mmap 内联快路径**：`FastFileCtx` 增加 `inline_direct`，`Logger::LogWithFieldsAt`
+  在 `message_only` 且 `!flush_each` 时直接按线程槽位写最终 `.log` 的 mmap（单次拷贝），不再经过
+  `FastWriteFileImpl` 外部调用；`zero_copy` 场景与默认 WAL 路径同量级并更稳定。`flush_each` 保留
+  原有逐条 Flush 语义。
+- **WAL 快路径精简**：移除持锁后对 `pos` 的重复原子加载与冗余 `has_file` 检查（持有 `io_lock` 时
+  `wal != nullptr` 已保证该槽位处于活跃状态），减少每条日志的原子操作与分支。
+- **基准（200k×32B，fastclock，2 核 VM）**：`file_1t` 约 3.9–4.5 ms；`quota_direct`（zero_copy 直写
+  最终 mmap + 异步 gzip）约 5.1–5.7 ms 且 Flush 尾延迟稳定在约 0.4–0.5 ms；`quota_gzip` 约 5.0–6.9 ms。
+- **测试**：`uvpp_tests log_route` 21/21（连续 5 次）、`log_template` 12/12、`log` 74/74。
+
 ## 5.97.0 — 2026-12-30
 
 ### 性能与零拷贝：日志全链路减少数据搬运
