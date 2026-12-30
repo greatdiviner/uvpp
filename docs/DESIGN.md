@@ -6169,3 +6169,20 @@ single-header `simdjson.cpp` 直接编入 uvpp，私有 include，不开公共�
 与语义：`Find`/`CountArray` 仍返回指向调用方原 buffer 的视图（字符串返回去掉外层引号的原始内层字节），
 校验用配置了 `max_depth=64` 的 DOM parser，定位/取原始 token 用 ondemand parser；`Unescape` 保持原样以
 保留代理对不合并的契约。仓库不含其他第三方 JSON 依赖。
+
+### v5.99.0：信令 Access 连接面（PLAN-SIGNALING §14 L2）
+
+L1 把线格式固定下来后，L2 用 `signaling::AccessServer` 收口“连接本身”：TLS/TCP 与 WSS 两个真实监听挂在
+同一个 `Loop` 上，QUIC 在服务端后端选型（§14.8 决策点）落定前先留 `AcceptStream(kQuic, stream)` 移交入口。
+每条连接有独立的 FIFO `SendQueue`：超 1000 条 / 2 MiB 高水位先丢最旧可丢弃帧，仍超则可丢弃新帧丢弃，
+关键帧在 2000 条 / 4 MiB 硬水位内继续入队并进入慢消费态（回落到高水位一半才恢复），再超直接拒绝；
+丢弃/拒绝计数进 `AccessStats`，避免慢消费者把单连接内存拖到无界。
+
+心跳请求在 Access 内直接回 `HeartbeatResponse`，其余包交 `AccessPacketHandler`；`heartbeat_timeout`
+没有收到任何完整帧即关连接；每连接入站令牌桶限流回可重试 `Error{kRateLimited=4001}`；版本不符先回
+`Error{1001}` 再 flush-close。`LocalConnectionTable` 维护 `connection_id -> AccessConnection` 与
+`FindByPeer`，连接读循环退出即移除；L3 注册成功后通过 `BindIdentity(peer_id, session_id)` 绑定身份。
+WSS 复用 `http::Server::OnWebSocket` + `ws::Connection` + `WsStreamAdapter`，Origin/子协议校验由现有
+HTTP/WS 栈完成后再转成统一的 `Stream` 生命周期；`Server::ServeStream` 未改。`Shutdown()` 目前停监听并
+关闭连接，L7 的 DRAINING / MigrateNotify 尚未实现。8 项用例覆盖背压、连接表生命周期、心跳/限流/版本
+错误与三传输共存；默认构型 1312 tests、vendored Protobuf 构型 1347 tests 全绿。

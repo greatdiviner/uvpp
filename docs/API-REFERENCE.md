@@ -2428,6 +2428,25 @@ namespace `uvpp::signaling::wire`：任务书 §10.2/§10.3 的两层消息（`S
 用例：`tests/unit/signaling/test_signaling_wire.cc`（14 项，所有构型编入）；golden：
 `tests/proto_golden/signaling_v1.golden`（4 fixture，`scripts/ci/check_proto_golden.py` 共 6 fixture）。
 
+### Access 连接面（`include/uvpp/signaling/access.h`，L2 v5.99.0）
+
+`uvpp::signaling::AccessServer`：同一 `Loop` 上聚合 TLS/TCP 与 WSS 监听，接受外部移交的 QUIC accepted
+stream，负责分帧、本地连接表、单连接发送队列背压、心跳超时、连接级限流与统计；不解析 TenantPacket
+业务内容（交 L3+）。任何构型都编入（无 TLS/HTTP 时对应监听不可用返回 `UV_ENOTSUP`）。
+
+| 接口 | 说明 |
+| --- | --- |
+| `SendQueueLimits` | 默认高水位 1000 条 / 2 MiB，硬水位 2000 条 / 4 MiB |
+| `SendQueue::Push(frame, droppable)` | 返回 `kAccepted` / `kAcceptedWithDrop` / `kDroppedNew` / `kRejected` 与丢弃数；先丢最旧可丢弃帧，关键帧在硬水位内保留并置慢消费（带迟滞），超硬水位拒绝；`Pop` FIFO 取帧，`stats()`/`slow_consumer()` 查询 |
+| `AccessConnection` | `id/transport/peer_endpoint/peer_name/peer_id/session_id/BindIdentity/last_activity_ms/open/send_queue_*/SendPacket/SendError/Close`；`SendPacket` 队列丢弃新帧 `UV_EAGAIN`、超硬水位 `UV_ENOSPC`、已关闭 `UV_EPIPE` |
+| `LocalConnectionTable` | `Add/Remove/Find/FindByPeer/count(transport)/Snapshot/Clear`；连接结束时自动移除 |
+| `AccessOptions` | `tls_tcp_bind`+`tls`、`wss_bind`+`wss_path="/ws"`+`wss_subprotocol="uvpp-signal"`+`wss_allowed_origins`+`wss_tls`、`max_frame_bytes=1 MiB`、`heartbeat_interval=15s`、`heartbeat_timeout=45s`、`heartbeat_check_interval=0(自动)`、`send_queue_limits`、`rate_limit{200/s, burst 400}`、`max_connections=1024`、`shutdown_grace=5s` |
+| `AccessPacketHandler` | `function<Task<void>(shared_ptr<AccessConnection>, wire::SignalingPacket)>`；心跳请求由 Access 直接回 `HeartbeatResponse`，其余包交 handler |
+| `AccessServer` | `Create/Serve/AcceptStream(transport, stream)/Shutdown/Close`；`tls_tcp_endpoint/wss_endpoint/serving/connection_count/connections/stats/options/loop`；版本不符回 `Error{1001}` 后关闭，限流回 `Error{4001, retry_after_ms}`，超 `max_connections` 拒接 |
+| `AccessStats` | `accepted/active/closed`、分传输计数、`frames/bytes in/out`、心跳 in/out/timeout、`protocol_errors/version_errors/rate_limited/unhandled_packets`、队列丢弃/拒绝/慢消费/峰值、容量与握手/升级失败计数；原子快照任意线程可读 |
+
+用例：`tests/unit/signaling/test_access.cc`（8 项，所有构型编入）。
+
 ### 协议层落地总览
 
 协议层 8 个 uvpp.v1 schema + 信令/租户对外协议 2 个 schema（L1，v5.93.0）、各模块接线点、三条开关矩阵（`UVPP_PROTOBUF` / `UVPP_WIRE_PROTOBUF` / `UVPP_RPC`）、

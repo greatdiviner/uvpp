@@ -687,3 +687,51 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   §14.9、`docs/ARCH-PROTOBUF.md` 与 `docs/API-REFERENCE.md`。
 - **嵌套深度上限是常量 + 结构约束**：现有 17 个消息最大合法嵌套 2 层（SignalingPacket→Header /
   map entry），`kMaxNestingDepth=8` 在解码入口逐层检查（未知 length-delimited 字段只按字节跳过不递归）。
+
+#### L2（v5.99.0，2026-12-30）Access 连接面（AccessServer / LocalConnectionTable / SendQueue / 心跳 / 限流）
+
+**交付物**
+
+- `include/uvpp/signaling/access.h`（纳入 `uvpp/signaling.h` 伞头）、`src/signaling/access.cc`、
+  `tests/unit/signaling/test_access.cc`（8 项）。
+- `SendQueue`：`SendQueueLimits` 默认高水位 1000 条 / 2 MiB、硬水位 2000 条 / 4 MiB；`Push(frame,
+  droppable)` 返回 `SendQueuePushResult`（`kAccepted` / `kAcceptedWithDrop` / `kDroppedNew` /
+  `kRejected` + `dropped_oldest` / `slow_consumer` / `entered_slow_consumer`）。策略：先丢最旧可丢弃帧，
+  仍超限则可丢弃新帧丢弃、关键帧在硬水位内入队并置慢消费、超硬水位拒绝；`slow_consumer` 回落到高水位
+  一半以下才清除。
+- `AccessConnection`：`id/transport/peer_endpoint/peer_name/peer_id/session_id/BindIdentity/
+  last_activity_ms/open/send_queue_depth/send_queue_bytes/send_queue_stats/SendPacket/SendError/Close`；
+  `SendPacket` 编码失败原样返回，队列丢新帧 `UV_EAGAIN`、超硬水位 `UV_ENOSPC`、已关闭 `UV_EPIPE`。
+- `LocalConnectionTable`：`Add/Remove/Find/FindByPeer/count(transport)/Snapshot/Clear`；连接读循环退出
+  （EOF/协议错/心跳超时/Close）即从表移除并更新统计。
+- `AccessServer`：`Create(loop, AccessOptions, AccessPacketHandler)`、`Serve(token)`、
+  `AcceptStream(transport, shared_ptr<Stream>)`、`Shutdown(grace)`、`Close()`、`tls_tcp_endpoint()`、
+  `wss_endpoint()`、`serving()`、`connection_count()`、`connections()`、`stats()`、`options()`、`loop()`。
+  TLS/TCP 用 `StreamServer::Listen` + `TlsStream` 握手（`UVPP_TLS=ON`）；WSS 用
+  `http::Server::OnWebSocket` + `ws::Connection` + `WsStreamAdapter`（`UVPP_HTTP && UVPP_TRANSPORT_ADAPTERS`）；
+  不可用构型请求对应监听返回 `UV_ENOTSUP`。
+- 协议/心跳/限流：`AccessPacketHandler = std::function<Task<void>(shared_ptr<AccessConnection>,
+  wire::SignalingPacket)>`；心跳请求在 Access 内直接回 `HeartbeatResponse`（带建议间隔秒数），其余包
+  （未设 handler 计 `unhandled_packets`）交 handler；`CheckPacketVersion` 失败回
+  `Error{kProtocolVersionUnsupported=1001}` 后 flush-close；每连接令牌桶（`rate_per_second=200`,
+  `burst=400`，rate=0 关闭），超限回 `Error{kRateLimited=4001, retryable=true, retry_after_ms}`；
+  `heartbeat_timeout` 默认 45s（0 关闭检查），扫描周期默认 `timeout/4` 夹 10ms..1s；
+  `max_connections` 默认 1024（三传输共用，超限计 `over_capacity_rejected`）。
+- `AccessStats`：接收/活跃/关闭、分传输计数（tls_tcp/quic/wss）、帧/字节 in/out、心跳（in/out/timeout）、
+  protocol_errors/version_errors/rate_limited/unhandled_packets、队列丢弃/拒绝/慢消费/最大深度与字节、
+  over_capacity_rejected/tls_handshake_failed/wss_upgrade_failed；全部原子读取。
+- 测试 8 项：SendQueue 背压策略、字节硬水位拒绝超大关键帧、本地连接表生命周期与身份绑定、心跳应答+
+  连接级限流、心跳超时关连接、心跳续约跨超时、版本不符先回 Error 再关闭、TLS/TCP + WSS + QUIC
+  MockStream 三传输同 Loop/同表/同统计共存与 Shutdown。
+
+**与 §14.2 裁决 / 任务书的偏差（以落地实现为准）**
+
+- **QUIC 真实服务端监听未落地**：§14.8 决策点（msquic / picoquic / XQUIC / ngtcp2）尚未拍板，L2 先提供
+  `AcceptStream(kQuic, stream)` 移交入口；测试用 `MockStream::CreatePair` 模拟 QUIC accepted stream，
+  验证三传输共用同一连接表、Loop 与统计。后端选定后只需在监听层把 accepted stream 交给该入口。
+- **WSS 复用既有栈**：通过 `http::Server::OnWebSocket` 完成升级/Origin/子协议校验，再转成普通
+  `Stream` 交给统一 Access 生命周期；`wss_tls` 为空时允许明文 `ws://`（仅测试/内网），生产必须提供
+  TLS 上下文。
+- **`Shutdown()` 未实现 L7 DRAINING**：当前先关监听再关闭所有连接，返回 `StopReport{active_before,
+  forced}`；`grace` 参数保留，MigrateNotify/排空留待 L7。
+- **`Server::ServeStream` 一行未改**：Access 是独立新入口，L3 再与旧会话层汇合。

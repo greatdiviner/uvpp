@@ -1,3 +1,33 @@
+## 5.99.0 — 2026-12-30
+
+### 新增：信令 Access 连接面 `signaling::AccessServer`（PLAN-SIGNALING §14 L2）
+
+- **新增公共头**：`include/uvpp/signaling/access.h`（已纳入 `uvpp/signaling.h` 伞头），实现文件
+  `src/signaling/access.cc`。
+- **发送队列与背压**：`SendQueue`（默认高水位 1000 条 / 2 MiB，硬水位 2000 条 / 4 MiB）——估算入队超
+  高水位先丢最旧可丢弃帧；仍超限时可丢弃新帧直接丢、关键帧在硬水位内继续入队并置 `slow_consumer`，
+  超硬水位拒绝；慢消费标志带迟滞，回落到高水位一半以下清除；`SendQueueStats` 累计各类丢弃/拒绝计数。
+- **连接与本地连接表**：`AccessConnection`（连接 id、传输类型、peer 信息、`BindIdentity(peer_id, session_id)`、
+  `SendPacket`/`SendError`、发送队列深度与统计、`Close()`）、`LocalConnectionTable`（`Add/Remove/Find/
+  FindByPeer/count(transport)/Snapshot/Clear`），连接结束后自动从表中移除。
+- **AccessServer**：同一 `Loop` 上聚合 TLS/TCP 监听（`StreamServer` + `TlsStream` 握手，需 `UVPP_TLS=ON`）
+  与 WSS 监听（`http::Server::OnWebSocket` + `ws::Connection` + `WsStreamAdapter`，需 HTTP + Stream adapter），
+  并向外部提供 `AcceptStream(TransportType, shared_ptr<Stream>)` 入口（QUIC 服务端后端选型确认后由监听层
+  移交 accepted stream；当前用 MockStream 测试覆盖 QUIC 连接路径）。心跳请求在 Access 内直接回复
+  `HeartbeatResponse`，其余包交给 `AccessPacketHandler`；心跳超时主动断开；每连接入站令牌桶限流
+  （超限回 `Error{kRateLimited=4001, retry_after_ms}`）；版本不符回
+  `Error{kProtocolVersionUnsupported=1001}` 后 flush-close；`max_connections` 超限拒接；`AccessStats`
+  原子快照覆盖接收/帧字节/心跳/错误/限流/队列背压/慢消费者等计数。
+- **分帧复用 L1**：`wire::EncodeFramedPacket` / `FrameDecoder`；单连接读写循环串行化写队列，TLS/TCP
+  半包/粘包由 `FrameDecoder` 处理，WSS/QUIC 一帧一包。
+- **测试**：`tests/unit/signaling/test_access.cc` 8 项（SendQueue 背压策略与字节硬水位；本地连接表生命周期
+  与身份绑定；心跳应答 + 连接级限流；心跳超时关连接；心跳续约跨超时；版本不符先回 Error 再关闭；
+  TLS/TCP + WSS + QUIC MockStream 三传输同 Loop / 同连接表 / 同统计共存及 Shutdown）。默认构型
+  （TLS=ON，`UVPP_PROTOBUF=OFF`）1314 tests / 0 failed；vendored Protobuf 构型（TLS=OFF, INTEGRATIONS=ON）
+  1349 tests / 0 failed。
+- **边界**：`Server::ServeStream` 一行未改；L7 的 DRAINING / MigrateNotify 仍未实现，`Shutdown()` 当前
+  停监听并关闭连接（返回 `StopReport`）。
+
 ## 5.98.0 — 2026-12-30
 
 ### 性能：日志热路径与 zero_copy 直写快路径
@@ -61,6 +91,7 @@
   13.9–15.0 ms，`file_2t` 约 5.4–8.9 ms 对 19.7–26.8 ms，`flush_each` 约 17.6–22.5 ms 对 87.6–90.9 ms，
   `console` 约 3.4–4.3 ms 对 60–67 ms。宿主抢占时单轮可能出现 11–12 ms 尾延迟尖峰，属运行环境 `run_delay` 波动。
 - **测试**：`uvpp_tests log_route` 21/21、`log_template` 12/12、`log` 74/74 通过。
+
 
 ## 5.95.0 — 2026-12-30
 
