@@ -197,6 +197,7 @@ auto caps = uvpp::clock::Capabilities();   // backend names + continuous_degrade
 | [`docs/SUPPORTED_PLATFORMS.md`](docs/SUPPORTED_PLATFORMS.md) | 平台支持与基线 |
 | [`docs/PLAN-PCDN-SERVICES.md`](docs/PLAN-PCDN-SERVICES.md) | PCDN 控制面：七个服务、S1–S8 批次、Redis 三池、落地记录 |
 | [`docs/PLAN-CHAT-SERVICE.md`](docs/PLAN-CHAT-SERVICE.md) | 聊天服务：一次性身份、房间生命周期、P0–P4 批次 |
+| [`docs/PLAN-EVENT.md`](docs/PLAN-EVENT.md) | 事件订阅收敛：`detail::Topic<T>`、协程流与事件路径规矩 |
 | [`CHANGELOG.md`](CHANGELOG.md) | 变更记录 |
 
 README 以下的所有文档目前均为中文。
