@@ -1,15 +1,17 @@
-# SQLite — vendored amalgamation
+# SQLite — pinned amalgamation snapshot
 
 SQLite is uvpp's default persistent metadata engine (`UVPP_PLUGIN_STORE_SQLITE=ON`,
 `uvpp::store::Backend::kSqlite`) and the storage behind the PCDN block cache.
 
-## Why an amalgamation instead of a submodule
+## Why a snapshot repository instead of the upstream repository
 
 Upstream `https://github.com/sqlite/sqlite` ships no CMake build and does not
 commit the generated amalgamation; producing `sqlite3.c` from a checkout needs
 a `configure` run and Tcl tooling at build time, which does not fit CMake's
-`add_subdirectory` model.  The official single-file amalgamation is the
-supported distribution form, so that is what is vendored here:
+`add_subdirectory` model or cross-compilation. The official single-file
+amalgamation is the supported distribution form, so this repository pins that
+snapshot; uvpp consumes it as the `third_party/sqlite3` submodule from the
+`deps/sqlite3` branch of `greatdiviner/uvpp`.
 
 | | |
 |---|---|
