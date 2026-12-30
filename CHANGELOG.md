@@ -1,3 +1,14 @@
+## 5.95.0 — 2026-12-30
+
+### 构建：SQLite / SQLCipher / KCP 还原为 `third_party/` 源文件；JSON 接入 simdjson
+
+- **还原 v5.94.0 的三个 submodule 改动**：`third_party/kcp`、`third_party/sqlite3`、`third_party/sqlcipher` 恢复为仓库内普通源文件（与 v5.93.0 内容一致：KCP 为 64 位 conv 修改版 `ikcp.c/ikcp.h`；SQLite / SQLCipher 为官方 amalgamation `sqlite3.c/sqlite3.h/sqlite3ext.h` 及许可证），不再指向主仓库 `deps/kcp`、`deps/sqlite3`、`deps/sqlcipher` 分支。
+- **`.gitmodules` 精简**：删除上述 3 项，保留 8 个既有上游 submodule（libuv、zlib-ng、openssl、picoquic、picotls、ngtcp2、postgresql、protobuf）；再加上下一条新增的 simdjson，`.gitmodules` 共 9 个 submodule。Protobuf 21.12 的 submodule 与 `UVPP_PROTOBUF_PROVIDER=auto|vendored|system` 机制不变。
+- **CMake 开关/路径不变**：`UVPP_PLUGIN_STORE_SQLITE`、`UVPP_PLUGIN_STORE_SQLCIPHER`、`UVPP_KCP` 仍直接编 `third_party/` 下一路同名的源文件；全新 clone 不再需要拉本仓库的孤儿依赖分支。
+- **JSON 改用 simdjson**：新增 submodule `third_party/simdjson`（`simdjson/simdjson` `v5.6.0`，第 9 个上游 submodule）。`UVPP_INTEGRATIONS=ON` 时把 `third_party/simdjson/singleheader/simdjson.cpp` 直接编入 uvpp（私有 include，`SIMDJSON_EXCEPTIONS=0`，不新增导出 target/公共头）；`integrations/json_scan.cc` 的 `Find`/`CountArray` 改为 simdjson DOM 校验（`max_depth=64`）+ ondemand 定位/取原始 token，返回视图仍指向调用方原 buffer，`Unescape` 保持原契约。
+- **测试可移植性**：`integrations_s3.url_layout_differs_between_path_and_virtual_host_style` 在 `UVPP_TLS=OFF` 下改用 `http://` endpoint（`S3Client::Create` 在无 TLS 构型拒绝 https），使 `UVPP_INTEGRATIONS=ON` + `UVPP_TLS=OFF` 全量用例可通过。
+- **文档**：README / README.zh-CN / API-REFERENCE / DESIGN / PLAN-PROTOBUF 同步更正依赖形态描述。
+
 ## 5.94.0 — 2026-12-30
 
 ### 构建：Protobuf 加入 submodule，provider 化
@@ -6,8 +17,8 @@
 - **`UVPP_PROTOBUF_PROVIDER=auto|vendored|system`**（默认 `auto`）：`auto` 在非交叉编译且 submodule 存在时走树内构建，否则回退系统 `find_package(Protobuf)`；`vendored` 用 `add_subdirectory` 树内构建静态 `libprotobuf-lite`（`WITH_ZLIB=OFF`、tests/examples/install 关）；`system` 保持原行为（`-DProtobuf_*` 显式前缀仍可用）。
 - **交叉编译**：`vendored` 在 Android/iOS 等交叉构型只编目标 `libprotobuf-lite`，`protoc` 用 `-DUVPP_PROTOC_EXECUTABLE=...` 指定的宿主机可执行文件；未指定直接报错。
 - **安装导出**：vendored 构型把 `libprotobuf-lite` 一并收入 `uvpp-targets`（导出为 `uvpp::libprotobuf-lite`）并安装 `google/protobuf` 头，`uvpp-config.cmake` 不再 `find_dependency(Protobuf)`；system 构型仍 `find_dependency(Protobuf)`。
-- **JSON**：无第三方 JSON 依赖（`integrations/json_scan` / `pb` / `snappy` 自研），不新增 submodule。
-- **其余全部 submodule 化**：SQLite / SQLCipher / KCP 从仓库内文件改为 submodule（`third_party/sqlite3`、`third_party/sqlcipher`、`third_party/kcp`，指向本仓库 `deps/sqlite3` / `deps/sqlcipher` / `deps/kcp` 孤儿分支，`.gitmodules` 设 `shallow = true`）；至此 `third_party/` 下全部 11 个第三方目录都是 submodule。
+- **JSON**：本版仍无第三方 JSON 依赖（`integrations/json_scan` / `pb` / `snappy` 自研）；v5.95.0 已改用 simdjson submodule，见上。
+- **其余全部 submodule 化**（v5.95.0 已还原 SQLite / SQLCipher / KCP 三项）：SQLite / SQLCipher / KCP 从仓库内文件改为 submodule（`third_party/sqlite3`、`third_party/sqlcipher`、`third_party/kcp`，指向本仓库 `deps/sqlite3` / `deps/sqlcipher` / `deps/kcp` 孤儿分支，`.gitmodules` 设 `shallow = true`）。
 - **验证**：OFF 构型、system Protobuf 构型、vendored Protobuf 构型三树全量构建与测试通过；vendored 构型安装导出配置生成通过。
 
 ## 5.93.0 — 2026-12-30

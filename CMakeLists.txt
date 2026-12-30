@@ -1258,7 +1258,25 @@ if(UVPP_INTEGRATIONS AND NOT UVPP_HTTP)
     "uvpp: UVPP_INTEGRATIONS=ON requires UVPP_HTTP=ON (the service clients are built on web::Client).")
 endif()
 if(UVPP_INTEGRATIONS)
-  target_sources(uvpp PRIVATE ${UVPP_INTEGRATIONS_SOURCES})
+  # JSON parsing is backed by simdjson (third_party/simdjson, v5.6.0). The
+  # single-header translation unit is compiled straight into uvpp so no extra
+  # build target, exported dependency or public simdjson header is needed.
+  set(_uvpp_simdjson_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson/singleheader")
+  if(NOT EXISTS "${_uvpp_simdjson_dir}/simdjson.cpp")
+    message(FATAL_ERROR
+      "uvpp: UVPP_INTEGRATIONS=ON needs third_party/simdjson/singleheader/simdjson.cpp "
+      "(run git submodule update --init third_party/simdjson)")
+  endif()
+  target_sources(uvpp PRIVATE ${UVPP_INTEGRATIONS_SOURCES} "${_uvpp_simdjson_dir}/simdjson.cpp")
+  target_include_directories(uvpp SYSTEM PRIVATE "${_uvpp_simdjson_dir}")
+  target_compile_definitions(uvpp PRIVATE SIMDJSON_EXCEPTIONS=0)
+  if(MSVC)
+    set_source_files_properties("${_uvpp_simdjson_dir}/simdjson.cpp"
+      PROPERTIES COMPILE_OPTIONS "/W0")
+  else()
+    set_source_files_properties("${_uvpp_simdjson_dir}/simdjson.cpp"
+      PROPERTIES COMPILE_OPTIONS "-w")
+  endif()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_INTEGRATIONS=1)
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_INTEGRATIONS=0)

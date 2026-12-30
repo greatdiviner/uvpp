@@ -375,8 +375,9 @@ libuv 来源由 `UVPP_LIBUV_PROVIDER` 决定：`auto`（默认，有 `third_part
 | picoquic / ngtcp2（`third_party/{picoquic,ngtcp2,picotls}`） | `UVPP_PICOQUIC` / `UVPP_NGTCP2` | `add_subdirectory`；缺失时回退 `UVPP_*_ROOT` 前缀 | 外部前缀 |
 | PostgreSQL 18 libpq（`third_party/postgresql`） | `UVPP_POSTGRES_PROVIDER` | 上游 `configure --disable-shared` + `make -C src/interfaces/libpq submake-libpgport libpq.a`（经 ExternalProject，需 make、flex、bison，POSIX；按同一份 OpenSSL 配置 `--with-ssl=openssl`；只产静态 `libpq.a`） | `system`（`find_package(PostgreSQL 14)`）；`UVPP_POSTGRES_JOBS` 控制并行度；`UVPP_POSTGRES_BISON` / `UVPP_POSTGRES_FLEX` 指向非 PATH 上的 bison/flex |
 | Protobuf 21.12（`third_party/protobuf`，`libprotobuf-lite` + `protoc`） | `UVPP_PROTOBUF_PROVIDER` | `add_subdirectory`；树内同时构建 `libprotobuf-lite` 与 `protoc`，交叉编译时需 `UVPP_PROTOC_EXECUTABLE` 指向宿主机 protoc 并只编目标库 | `system`（`find_package(Protobuf)`，`Protobuf_*` 显式前缀仍可用） |
-| SQLite / SQLCipher（`third_party/sqlite3`、`third_party/sqlcipher`） | `UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER` | submodule（本仓库 `deps/sqlite3` / `deps/sqlcipher` 分支，官方 amalgamation 快照，`shallow = true`），二者互斥 | — |
-| KCP（`third_party/kcp`） | `UVPP_KCP` | submodule（本仓库 `deps/kcp` 分支，uvpp 64 位 conv 补丁版，`shallow = true`） | — |
+| SQLite / SQLCipher（`third_party/sqlite3`、`third_party/sqlcipher`） | `UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER` | 随仓库 vendored 的官方 amalgamation（普通源文件，不是 submodule），二者互斥 | — |
+| KCP（`third_party/kcp`） | `UVPP_KCP` | 随仓库源码 + 文档化补丁（普通源文件，不是 submodule） | — | — |
+| simdjson 5.6.0（`third_party/simdjson`） | `UVPP_INTEGRATIONS` | submodule；`singleheader/simdjson.cpp` 直接编入 uvpp，`json_scan` 的 JSON 校验/定位改由 simdjson 驱动（不暴露公共头） | — |
 
 树内 OpenSSL 一律静态构建（`no-shared`）并安装到构建树的 `third_party/openssl-install`；树内 libpq 也只出静态 `libpq.a`（连同 `libpgcommon_shlib.a`、`libpgport.a` 一起链进 `PostgreSQL::PostgreSQL`），产物留在构建树的 `third_party/postgresql-build`。libpq 是对 Git 检出无条件要求 bison/flex 的，因此 `auto` 在找不到这两个工具时会回退系统 libpq，`vendored` 则直接报错提示装工具或改用 `system`。Windows 上 `auto` 跳过树内 OpenSSL/PostgreSQL，直接用系统库。
 

@@ -367,7 +367,13 @@ UVPP_TEST(integrations_s3, url_layout_differs_between_path_and_virtual_host_styl
   CHECK_TRUE(http != nullptr);
 
   S3Options path_style;
+#if defined(UVPP_HAS_TLS)
   path_style.endpoint = "https://s3.us-east-1.amazonaws.com";
+#else
+  // S3Client::Create refuses https endpoints in TLS-less builds; the URL layout
+  // assertions below are scheme-independent.
+  path_style.endpoint = "http://s3.us-east-1.amazonaws.com";
+#endif
   path_style.bucket = "my-bucket";
   path_style.cred = TestCredentials();
   path_style.path_style = true;

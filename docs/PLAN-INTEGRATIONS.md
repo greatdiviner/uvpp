@@ -203,3 +203,13 @@ JSON DOM / 序列化框架、protobuf 解码与 `.proto` 代码生成、snappy �
   - `UVPP_HTTP=OFF && UVPP_INTEGRATIONS=ON`：configure 被 `FATAL_ERROR` 拦截。
   - 外部环境：无 MinIO / ES / Consul / Prometheus（X4/X5 才用环回 `web::Server`，真服务门控项仍待环境）；未用 Python `snappy` 交叉验证（按任务书缺失即跳过，本机不视为必需）。
 - **下批**：X4（T5–T7：`s3_client` / `es_client` / `consul_client` + 环回假服务器单测，真服务门控标待环境），随后 X5（T8 `prom_remote_write`）、X6（T9 指标 / CI / ASan / 文档收口）。§18 的 12 条验收在 X6 逐条给证据。
+
+---
+
+### v5.95.0 补充（2026-12-30）：`json_scan` 改用 simdjson
+
+`integrations/json_scan` 的 JSON 校验与路径定位不再使用手写扫描器，改为仓库内 `third_party/simdjson`
+submodule（`simdjson/simdjson` `v5.6.0`，`singleheader/simdjson.cpp` 在 `UVPP_INTEGRATIONS=ON` 时直接编入
+uvpp，私有 include、不暴露公共头、不新增导出依赖）。对外契约保持不变：`Find`/`CountArray` 返回的视图
+仍指向调用方原始 buffer，字符串返回值仍是去引号的原始内层字节，最大嵌套深度 64 由 DOM parser
+`max_depth=65`（simdjson 的 root 计数比容器嵌套多 1）强制，`Unescape` 仍由本模块实现以保留代理对原样输出。

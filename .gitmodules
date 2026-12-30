@@ -22,18 +22,6 @@
 [submodule "third_party/protobuf"]
 	path = third_party/protobuf
 	url = https://github.com/protocolbuffers/protobuf.git
-[submodule "third_party/kcp"]
-	path = third_party/kcp
-	url = https://github.com/greatdiviner/uvpp.git
-	branch = deps/kcp
-	shallow = true
-[submodule "third_party/sqlite3"]
-	path = third_party/sqlite3
-	url = https://github.com/greatdiviner/uvpp.git
-	branch = deps/sqlite3
-	shallow = true
-[submodule "third_party/sqlcipher"]
-	path = third_party/sqlcipher
-	url = https://github.com/greatdiviner/uvpp.git
-	branch = deps/sqlcipher
-	shallow = true
+[submodule "third_party/simdjson"]
+	path = third_party/simdjson
+	url = https://github.com/simdjson/simdjson.git

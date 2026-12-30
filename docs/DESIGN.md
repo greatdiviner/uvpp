@@ -6158,4 +6158,23 @@ abseil 的 3.x）加为 `third_party/protobuf` submodule，并沿用仓库既有
 vendored 构型的安装导出必须把 `libprotobuf-lite` 纳入同一个 export set（否则 CMake 生成期报
 "target uvpp requires libprotobuf-lite not in any export set"），因此该构型下 `uvpp-targets` 额外导出
 `uvpp::libprotobuf-lite` 并随安装前缀携带 `google/protobuf` 头，`uvpp-config.cmake` 不再查找系统 Protobuf。
-JSON 仍为零第三方依赖（`json_scan`/`pb`/`snappy` 自研）。SQLite / SQLCipher / KCP 同样改为 submodule（`deps/sqlite3`、`deps/sqlcipher`、`deps/kcp` 分支，`shallow = true`）：上游 SQLite/SQLCipher 不提交 amalgamation，KCP 是 64 位 conv 修改版，因此快照托管在本仓库的专用分支，主仓 `third_party/` 下全部 11 个目录统一为 submodule。
+JSON 仍为零第三方依赖（`json_scan`/`pb`/`snappy` 自研）。SQLite / SQLCipher / KCP 在 v5.94.0 曾改为 submodule，v5.95.0 已还原为 `third_party/` 下的普通源文件（官方 amalgamation 快照与 uvpp KCP 64 位 conv 补丁版），避免把上游快照寄存在主仓库孤儿分支上；`third_party/` 现为 9 个 submodule（libuv、zlib-ng、openssl、picoquic、picotls、ngtcp2、postgresql、protobuf、simdjson）+ 3 个随仓库源码目录（kcp、sqlite3、sqlcipher）。
+
+
+### v5.95.0：SQLite / SQLCipher / KCP 还原为 `third_party/` 普通源文件
+
+v5.94.0 把 `third_party/kcp`、`third_party/sqlite3`、`third_party/sqlcipher` 改为指向主仓库 `deps/*` 分支的 submodule；
+这样每个 clone 都要拉主仓库的额外孤儿分支，快照与主仓历史仍耦合。本批把三者还原为普通源文件（内容与
+v5.93.0 完全一致）：KCP 保留 uvpp 64 位 conv 修改版 `ikcp.c` / `ikcp.h`，SQLite / SQLCipher 保留官方
+amalgamation `sqlite3.c` / `sqlite3.h` / `sqlite3ext.h` 及许可证。`.gitmodules` 删除对应 3 项，保留
+libuv / zlib-ng / openssl / picoquic / picotls / ngtcp2 / postgresql / protobuf 共 8 个真正的上游 submodule（随后 v5.95.0 续新增 simdjson，合计 9 个）；
+CMake 路径与开关（`UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER` / `UVPP_KCP`）不变。
+
+
+### v5.95.0（续）：JSON 接入 simdjson
+
+`UVPP_INTEGRATIONS` 的 JSON 定位/校验从手写扫描器改为 simdjson 5.6.0（`third_party/simdjson` submodule，
+single-header `simdjson.cpp` 直接编入 uvpp，私有 include，不开公共头/导出依赖）。`json_scan` 保留原 API
+与语义：`Find`/`CountArray` 仍返回指向调用方原 buffer 的视图（字符串返回去掉外层引号的原始内层字节），
+校验用配置了 `max_depth=64` 的 DOM parser，定位/取原始 token 用 ondemand parser；`Unescape` 保持原样以
+保留代理对不合并的契约。仓库不含其他第三方 JSON 依赖。

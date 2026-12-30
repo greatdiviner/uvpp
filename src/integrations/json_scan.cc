@@ -1,4 +1,4 @@
-// uvpp integrations — read-only zero-allocation JSON value locator.
+// uvpp integrations — read-only JSON value locator backed by simdjson.
 //
 // SPDX-License-Identifier: MIT
 
@@ -9,8 +9,11 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <string>
 
 #include <uvpp/core/error.h>
+
+#include <simdjson.h>
 
 namespace uvpp {
 namespace integrations {
@@ -20,300 +23,118 @@ namespace {
 constexpr int kMaxDepth = 64;
 constexpr std::size_t kMaxPathSegments = 64;
 
-struct Cursor {
-  std::string_view text;
-  std::size_t pos = 0;
-
-  bool AtEnd() const { return pos >= text.size(); }
-  char Peek() const { return text[pos]; }
-  void SkipWs() {
-    while (pos < text.size()) {
-      const char c = text[pos];
-      if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-        ++pos;
-      } else {
-        break;
-      }
-    }
-  }
-};
-
-bool IsHex(char c) {
-  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+bool IsSpace(char ch) {
+  return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
 }
 
-bool IsDigit(char c) { return c >= '0' && c <= '9'; }
-
-/// Parses a JSON string starting at the opening quote. On success advances
-/// past the closing quote and optionally reports the raw inner bytes.
-bool SkipString(Cursor& c, std::string_view* inner) {
-  if (c.AtEnd() || c.Peek() != '"') return false;
-  Cursor scan = c;
-  ++scan.pos;
-  const std::size_t start = scan.pos;
-  while (scan.pos < scan.text.size()) {
-    const char ch = scan.text[scan.pos];
-    if (ch == '"') {
-      if (inner != nullptr) *inner = scan.text.substr(start, scan.pos - start);
-      ++scan.pos;
-      c = scan;
-      return true;
-    }
-    if (ch == '\\') {
-      ++scan.pos;
-      if (scan.pos >= scan.text.size()) return false;
-      const char esc = scan.text[scan.pos];
-      if (esc == 'u') {
-        if (scan.text.size() - scan.pos < 5) return false;
-        for (std::size_t i = 1; i <= 4; ++i) {
-          if (!IsHex(scan.text[scan.pos + i])) return false;
-        }
-        scan.pos += 5;
-        continue;
-      }
-      if (esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' ||
-          esc == 'r' || esc == 't') {
-        ++scan.pos;
-        continue;
-      }
-      return false;
-    }
-    if (static_cast<unsigned char>(ch) < 0x20) return false;
-    ++scan.pos;
-  }
-  return false;
+std::string_view Trim(std::string_view text) {
+  while (!text.empty() && IsSpace(text.front())) text.remove_prefix(1);
+  while (!text.empty() && IsSpace(text.back())) text.remove_suffix(1);
+  return text;
 }
 
-bool SkipNumber(Cursor& c) {
-  Cursor scan = c;
-  if (scan.pos < scan.text.size() && scan.text[scan.pos] == '-') ++scan.pos;
-  if (scan.pos >= scan.text.size()) return false;
-  if (scan.text[scan.pos] == '0') {
-    ++scan.pos;
-  } else if (scan.text[scan.pos] >= '1' && scan.text[scan.pos] <= '9') {
-    while (scan.pos < scan.text.size() && IsDigit(scan.text[scan.pos])) ++scan.pos;
-  } else {
-    return false;
-  }
-  if (scan.pos < scan.text.size() && scan.text[scan.pos] == '.') {
-    ++scan.pos;
-    if (scan.pos >= scan.text.size() || !IsDigit(scan.text[scan.pos])) return false;
-    while (scan.pos < scan.text.size() && IsDigit(scan.text[scan.pos])) ++scan.pos;
-  }
-  if (scan.pos < scan.text.size() && (scan.text[scan.pos] == 'e' || scan.text[scan.pos] == 'E')) {
-    ++scan.pos;
-    if (scan.pos < scan.text.size() &&
-        (scan.text[scan.pos] == '+' || scan.text[scan.pos] == '-')) {
-      ++scan.pos;
-    }
-    if (scan.pos >= scan.text.size() || !IsDigit(scan.text[scan.pos])) return false;
-    while (scan.pos < scan.text.size() && IsDigit(scan.text[scan.pos])) ++scan.pos;
-  }
-  c = scan;
-  return true;
-}
-
-bool SkipLiteral(Cursor& c, std::string_view literal) {
-  if (c.text.substr(c.pos, literal.size()) != literal) return false;
-  c.pos += literal.size();
-  return true;
-}
-
-bool SkipValue(Cursor& c, int depth);
-
-bool SkipObject(Cursor& c, int depth) {
-  if (depth + 1 > kMaxDepth) return false;
-  ++c.pos;  // '{'
-  c.SkipWs();
-  if (!c.AtEnd() && c.Peek() == '}') {
-    ++c.pos;
-    return true;
-  }
-  while (true) {
-    c.SkipWs();
-    if (!SkipString(c, nullptr)) return false;
-    c.SkipWs();
-    if (c.AtEnd() || c.Peek() != ':') return false;
-    ++c.pos;
-    if (!SkipValue(c, depth + 1)) return false;
-    c.SkipWs();
-    if (c.AtEnd()) return false;
-    if (c.Peek() == ',') {
-      ++c.pos;
-      continue;
-    }
-    if (c.Peek() == '}') {
-      ++c.pos;
-      return true;
-    }
-    return false;
-  }
-}
-
-bool SkipArray(Cursor& c, int depth) {
-  if (depth + 1 > kMaxDepth) return false;
-  ++c.pos;  // '['
-  c.SkipWs();
-  if (!c.AtEnd() && c.Peek() == ']') {
-    ++c.pos;
-    return true;
-  }
-  while (true) {
-    if (!SkipValue(c, depth + 1)) return false;
-    c.SkipWs();
-    if (c.AtEnd()) return false;
-    if (c.Peek() == ',') {
-      ++c.pos;
-      continue;
-    }
-    if (c.Peek() == ']') {
-      ++c.pos;
-      return true;
-    }
-    return false;
-  }
-}
-
-bool SkipValue(Cursor& c, int depth) {
-  c.SkipWs();
-  if (c.AtEnd()) return false;
-  switch (c.Peek()) {
-    case '"':
-      return SkipString(c, nullptr);
-    case '{':
-      return SkipObject(c, depth);
-    case '[':
-      return SkipArray(c, depth);
-    case 't':
-      return SkipLiteral(c, "true");
-    case 'f':
-      return SkipLiteral(c, "false");
-    case 'n':
-      return SkipLiteral(c, "null");
-    default:
-      return SkipNumber(c);
-  }
-}
-
-bool ParsePath(std::string_view path, std::array<std::string_view, kMaxPathSegments>* segments,
-               std::size_t* count) {
+/// Converts the dot-separated path into an RFC 6901 JSON pointer and rejects
+/// empty segments / more than |kMaxPathSegments| segments, matching the
+/// pre-simdjson json_scan contract.
+bool BuildPointer(std::string_view path, std::string* pointer) {
   if (path.empty()) return false;
-  std::size_t n = 0;
+  pointer->clear();
+  pointer->reserve(path.size() + 8);
+  std::size_t segments = 0;
   std::size_t start = 0;
   while (true) {
     const std::size_t dot = path.find('.', start);
     const std::string_view segment =
         dot == std::string_view::npos ? path.substr(start) : path.substr(start, dot - start);
-    if (segment.empty() || n >= kMaxPathSegments) return false;
-    (*segments)[n++] = segment;
+    if (segment.empty() || segments >= kMaxPathSegments) return false;
+    pointer->push_back('/');
+    for (const char ch : segment) {
+      if (ch == '~') {
+        pointer->append("~0");
+      } else if (ch == '/') {
+        pointer->append("~1");
+      } else {
+        pointer->push_back(ch);
+      }
+    }
+    ++segments;
     if (dot == std::string_view::npos) break;
     start = dot + 1;
   }
-  *count = n;
   return true;
 }
 
-bool ParseIndex(std::string_view segment, std::size_t* index) {
-  if (segment.empty()) return false;
-  std::size_t value = 0;
-  for (const char ch : segment) {
-    if (!IsDigit(ch)) return false;
-    const std::size_t digit = static_cast<std::size_t>(ch - '0');
-    if (value > (std::numeric_limits<std::size_t>::max() - digit) / 10) return false;
-    value = value * 10 + digit;
-  }
-  *index = value;
-  return true;
+/// simdjson validation pass. DOM max_depth counts the document root one level
+/// deeper than json_scan's container nesting, so allocate(kMaxDepth + 1) accepts
+/// 64 nested containers and rejects 65, matching the old recursive validator.
+/// Parsers are thread_local: json_scan is a plain value API callable from any
+/// thread and simdjson parsers are not thread-safe.
+bool ValidateDocument(const simdjson::padded_string& padded) {
+  thread_local simdjson::dom::parser validator;
+  if (validator.allocate(padded.size(), kMaxDepth + 1) != simdjson::SUCCESS) return false;
+  auto parsed = validator.parse(padded);
+  if (parsed.error() != simdjson::SUCCESS) return false;
+  simdjson::dom::element root;
+  return std::move(parsed).get(root) == simdjson::SUCCESS;
 }
 
-bool IsValid(std::string_view json) {
-  Cursor c{json, 0};
-  if (!SkipValue(c, 0)) return false;
-  c.SkipWs();
-  return c.AtEnd();
-}
+/// Result of one on-demand lookup; |ok| distinguishes "not found/invalid"
+/// from a legitimate count of zero.
+struct LocateResult {
+  bool ok = false;
+  std::string_view raw;
+  std::size_t count = 0;
+};
 
-/// Locates segments[idx..] starting from the value at c.pos. On success
-/// writes the value span for the final segment.
-bool Locate(Cursor& c, const std::array<std::string_view, kMaxPathSegments>& segments,
-            std::size_t count, std::size_t idx, int depth, std::string_view* result) {
-  c.SkipWs();
-  if (c.AtEnd()) return false;
-  if (idx == count) {
-    if (c.Peek() == '"') {
-      std::string_view inner;
-      if (!SkipString(c, &inner)) return false;
-      *result = inner;
-      return true;
-    }
-    const std::size_t start = c.pos;
-    if (!SkipValue(c, depth)) return false;
-    *result = c.text.substr(start, c.pos - start);
-    return true;
+/// Locates |path| with an on-demand pass. Raw views are mapped back onto the
+/// caller's original |json| buffer (never into the padded copy).
+LocateResult Locate(std::string_view json, std::string_view path, bool want_array_count) {
+  LocateResult out;
+  std::string pointer;
+  if (!BuildPointer(path, &pointer)) return out;
+
+  simdjson::padded_string padded(json);
+  if (!ValidateDocument(padded)) return out;
+
+  thread_local simdjson::ondemand::parser locator;
+  auto doc_result = locator.iterate(padded);
+  if (doc_result.error() != simdjson::SUCCESS) return out;
+  simdjson::ondemand::document doc;
+  if (std::move(doc_result).get(doc) != simdjson::SUCCESS) return out;
+
+  auto value_result = doc.at_pointer(pointer);
+  if (value_result.error() != simdjson::SUCCESS) return out;
+  simdjson::ondemand::value value;
+  if (std::move(value_result).get(value) != simdjson::SUCCESS) return out;
+
+  if (want_array_count) {
+    auto array_result = value.get_array();
+    if (array_result.error() != simdjson::SUCCESS) return out;
+    simdjson::ondemand::array array;
+    if (std::move(array_result).get(array) != simdjson::SUCCESS) return out;
+    auto count_result = array.count_elements();
+    if (count_result.error() != simdjson::SUCCESS) return out;
+    std::size_t count = 0;
+    if (std::move(count_result).get(count) != simdjson::SUCCESS) return out;
+    out.count = count;
+    out.ok = true;
+    return out;
   }
-  if (c.Peek() == '{') {
-    if (depth + 1 > kMaxDepth) return false;
-    ++c.pos;
-    c.SkipWs();
-    if (!c.AtEnd() && c.Peek() == '}') {
-      ++c.pos;
-      return false;
-    }
-    while (true) {
-      c.SkipWs();
-      std::string_view key;
-      if (!SkipString(c, &key)) return false;
-      c.SkipWs();
-      if (c.AtEnd() || c.Peek() != ':') return false;
-      ++c.pos;
-      if (key == segments[idx]) {
-        return Locate(c, segments, count, idx + 1, depth + 1, result);
-      }
-      if (!SkipValue(c, depth + 1)) return false;
-      c.SkipWs();
-      if (c.AtEnd()) return false;
-      if (c.Peek() == ',') {
-        ++c.pos;
-        continue;
-      }
-      if (c.Peek() == '}') {
-        ++c.pos;
-        return false;
-      }
-      return false;
-    }
+
+  auto raw_result = value.raw_json();
+  if (raw_result.error() != simdjson::SUCCESS) return out;
+  std::string_view raw;
+  if (std::move(raw_result).get(raw) != simdjson::SUCCESS) return out;
+  raw = Trim(raw);
+  if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
+    raw = raw.substr(1, raw.size() - 2);
   }
-  if (c.Peek() == '[') {
-    if (depth + 1 > kMaxDepth) return false;
-    std::size_t wanted = 0;
-    if (!ParseIndex(segments[idx], &wanted)) return false;
-    ++c.pos;
-    c.SkipWs();
-    if (!c.AtEnd() && c.Peek() == ']') {
-      ++c.pos;
-      return false;
-    }
-    std::size_t current = 0;
-    while (true) {
-      if (current == wanted) {
-        return Locate(c, segments, count, idx + 1, depth + 1, result);
-      }
-      if (!SkipValue(c, depth + 1)) return false;
-      ++current;
-      c.SkipWs();
-      if (c.AtEnd()) return false;
-      if (c.Peek() == ',') {
-        ++c.pos;
-        continue;
-      }
-      if (c.Peek() == ']') {
-        ++c.pos;
-        return false;
-      }
-      return false;
-    }
-  }
-  return false;
+  if (raw.data() < padded.data() || raw.data() > padded.data() + padded.size()) return out;
+  const std::size_t offset = static_cast<std::size_t>(raw.data() - padded.data());
+  if (offset > json.size() || raw.size() > json.size() - offset) return out;
+  out.raw = json.substr(offset, raw.size());
+  out.ok = true;
+  return out;
 }
 
 int HexNibble(char ch) {
@@ -351,40 +172,15 @@ void AppendUtf8(std::string* out, std::uint32_t code_point) {
 }  // namespace
 
 std::optional<std::string_view> Find(std::string_view json, std::string_view path) {
-  std::array<std::string_view, kMaxPathSegments> segments{};
-  std::size_t count = 0;
-  if (!ParsePath(path, &segments, &count)) return std::nullopt;
-  if (!IsValid(json)) return std::nullopt;
-  Cursor c{json, 0};
-  std::string_view value;
-  if (!Locate(c, segments, count, 0, 0, &value)) return std::nullopt;
-  return value;
+  const LocateResult result = Locate(json, path, /*want_array_count=*/false);
+  if (!result.ok) return std::nullopt;
+  return result.raw;
 }
 
 std::optional<std::size_t> CountArray(std::string_view json, std::string_view path) {
-  const std::optional<std::string_view> value = Find(json, path);
-  if (!value.has_value()) return std::nullopt;
-  const std::string_view array = *value;
-  if (array.size() < 2 || array.front() != '[') return std::nullopt;
-  Cursor c{array, 0};
-  c.SkipWs();
-  if (c.AtEnd() || c.Peek() != '[') return std::nullopt;
-  ++c.pos;
-  c.SkipWs();
-  if (!c.AtEnd() && c.Peek() == ']') return 0;
-  std::size_t count = 0;
-  while (true) {
-    if (!SkipValue(c, 1)) return std::nullopt;
-    ++count;
-    c.SkipWs();
-    if (c.AtEnd()) return std::nullopt;
-    if (c.Peek() == ',') {
-      ++c.pos;
-      continue;
-    }
-    if (c.Peek() == ']') return count;
-    return std::nullopt;
-  }
+  const LocateResult result = Locate(json, path, /*want_array_count=*/true);
+  if (!result.ok) return std::nullopt;
+  return result.count;
 }
 
 Result<std::string> Unescape(std::string_view quoted) {
