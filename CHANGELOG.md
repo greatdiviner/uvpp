@@ -137,6 +137,42 @@
 - **测试**：`uvpp_tests log_template` 15/15（新增默认模板直达格式与通用格式一致性测试）、`log_route` 23/23、
   `coro` 44/44、`log` 79/79 全部通过。
 
+## 6.4.0 — 2026-12-31
+
+### 新增：Access 排空与滚动升级 `signaling::AccessDrainer`（PLAN-SIGNALING §14 L7）
+
+- **新增公共头**：`include/uvpp/signaling/access_drain.h`（纳入 `uvpp/signaling.h` 伞头），实现
+  `src/signaling/access_drain.cc`，测试 `tests/unit/signaling/test_access_drain.cc`（7 项，OFF 构型；
+  SIGTERM 用例在 POSIX 生效，Windows 上按「平台不支持」跳过）。
+- **状态机**：`AccessLifecycle` 实现 `REGISTERED → ACTIVE → DRAINING → EMPTY → STOPPED`，同状态是
+  幂等 no-op，跨状态跳转记 `illegal_transitions` 并拒绝——**DRAINING 不能直接跳 STOPPED**（否则会
+  掩盖「没排空就退出」）；`REGISTERED → DRAINING` 覆盖「还没 ACTIVE 就收到 SIGTERM」；`Restart()`
+  把 EMPTY/STOPPED 拉回 REGISTERED 供升级后重新注册；`history()` 留下每一步的时间戳。
+- **MigrateNotify + 随机延迟**：`AccessDrainer::Drain` 先摘注册（`on_deregister`），再给每条在线
+  连接下发 `MigrateNotify{reason, delay_min_ms, delay_max_ms, deadline_ms, endpoint_list_version,
+  preferred_endpoints}`，每条连接在 `[delay_min_ms, delay_max_ms]` 闭区间内独立取随机延迟
+  （`random_seed` 可复现、`random_between` 可注入），随后 `CloseAfterFlush()` 让已在队列里的帧先
+  写出；`endpoint_provider` 每次取动态端点快照（接 L4 `EndpointList`）。
+- **排空四条件**：`AccessDrainConditions{connections, queue_frames, queue_bytes, ack_pending,
+  stale_routes}` 只有**全部为 0** 才 `satisfied()` → `EMPTY`。未 ACK 直接复用 L6 `PushAckLedger`
+  的 `size()`；路由对账通过 `AccessRouteReconciler` 注入，**对账返回错误不当成 0**（记
+  `route_reconcile_failed` 并保持 DRAINING），避免把「没数清」当成「清干净」。
+- **deadline 强关**：到 deadline 仍不满足时强关剩余连接（`forced_closed`），等连接表退场后重取
+  残留；`discard_unacked_on_deadline` 会放弃未 ACK 投递并计 `unacked_discarded`；路由对账残留
+  仍然阻止 EMPTY，报告如实写 `remaining` / `timed_out`。
+- **SIGTERM 接线**：`InstallShutdownSignals(loop, handler, include_sigint)` 用 libuv `Signal`
+  （oneshot）把 SIGTERM/SIGINT 接到一次排空；`AccessShutdownSignals::Stop()` 摘监听。
+- **测试**：7 项覆盖状态机合法/非法与重启、`MigrateNotify` 字段与随机延迟闭区间（6 条连接逐条
+  解包校验）、四条件逐条不足都不 EMPTY（未 ACK 清掉 + 路由归零后才 EMPTY）、对账错误阻止 EMPTY、
+  deadline 强关 3 条连接并放弃 2 条未 ACK 后 EMPTY/STOPPED、重启后重新接客回 ACTIVE、SIGTERM
+  只投递一次。
+- **附带修复**：6.0.0 的 `store → TlsOptions` 归位后，`src/store/redis/redis_connection.cc` 里未限定的
+  `TlsOptions` 解析成了 `store::redis::TlsOptions`（Dial 的 TLS 开关）而不是 `uvpp::TlsOptions`
+  （TLS 上下文选项），Redis 构型编不过；改为全限定 `uvpp::TlsOptions`。
+- **全量验证**（6.0.0 重构后重跑）：默认构型（TLS=ON、PROTOBUF=OFF、REDIS=OFF）1323 tests /
+  0 failed；Redis 构型（Release、PROTOBUF=OFF、REDIS=ON）1410 tests / 0 failed；vendored
+  Protobuf 构型（Release、TLS=OFF、INTEGRATIONS=ON）1384 tests / 0 failed。
+
 ## 5.108.0 — 2026-12-31
 
 ### 新增：推送链路 `signaling::PushCoordinator` / `LocalPushDispatcher`（PLAN-SIGNALING §14 L6）

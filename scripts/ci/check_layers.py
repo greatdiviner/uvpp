@@ -46,6 +46,7 @@ MODULES = {
         'port_mapper', 'stun', 'stun_server', 'turn',
     ],
     'signaling': [
+        'access_drain',
         'access', 'access_session', 'auth', 'client', 'discovery', 'endpoint_list', 'protocol',
         'push_delivery', 'server', 'service', 'signal_channel', 'signaling', 'signaling_catalog',
         'signaling_cluster', 'signaling_negotiate', 'signaling_ops', 'signaling_policy',

@@ -904,3 +904,42 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   注入）；同房间并发请求的严格房间级串行化与 `last_seq` 缺口补拉按 §14.5 归入 L8；P0 重投由
   调用方/定时器显式调用 `RetryUnacked(now_ms)`，loop 定时器接线留待 L7/L9 集成；`sig:conn:*`
   与 `sig:session:*` 的 Redis 介质仍按 L3/L7 决议逐步接入。
+
+**L7 落地记录（v6.4.0）**
+
+- 新增 `include/uvpp/signaling/access_drain.h` + `src/signaling/access_drain.cc`，纳入
+  `uvpp/signaling.h` 伞头；CMake 加入 `UVPP_SIGNALING_SOURCES`、测试加入基础清单；
+  `check_layers.py` signaling 模块登记 `access_drain`。
+- 状态机：`AccessLifecycle` 的 `REGISTERED → ACTIVE → DRAINING → EMPTY → STOPPED` 是严格迁移，
+  同状态幂等，跨状态（尤其 `DRAINING → STOPPED`）拒绝并计 `illegal_transitions`；`REGISTERED →
+  DRAINING` 允许（还没 ACTIVE 就 SIGTERM）；`Restart()` 支持升级后重新注册回 REGISTERED→ACTIVE。
+- `MigrateNotify` 下发：`AccessDrainOptions{reason, delay_min_ms, delay_max_ms, deadline_ms /
+  deadline_after, preferred_endpoints / endpoint_provider, endpoint_list_version, on_deregister,
+  ack_ledger, route_reconciler, close_after_flush, force_close_on_deadline,
+  discard_unacked_on_deadline, stop_after_empty, random_seed, random_between}`；
+  `MakeMigrateNotify()` 组装消息，`AccessDrainer::Drain()` 为每条在线连接在闭区间内独立取随机
+  延迟并 `SendPacket(kMigrateNotify)`，默认 `CloseAfterFlush()` 保证已在队列里的帧先写出。
+- 排空判定：`EvaluateDrainConditions()` / `AccessDrainConditions` 采「连接数、发送队列条数与
+  字节数、L6 `PushAckLedger` 未 ACK 条数、`AccessRouteReconciler` 对账残留」五项，**全部为 0**
+  才 `satisfied()`；对账返回错误时不把残留当 0（计 `route_reconcile_failed` 并保持 DRAINING）。
+- deadline 强关：超时按 `force_close_on_deadline` 逐条 `Close()`，随后等连接表退场（≤ 2 s）再
+  重取残留；`discard_unacked_on_deadline` 放弃未 ACK 并计 `unacked_discarded`；路由残留仍阻止
+  EMPTY，报告写 `timed_out` / `remaining` / `forced_closed` / `waited_ms` / `delays_ms`。
+- SIGTERM 接线：`InstallShutdownSignals(loop, handler, include_sigint)` 用 oneshot `Signal` 接
+  SIGTERM/SIGINT；`AccessShutdownSignals::Stop()` 摘监听。部署层在 handler 里起一次 `Drain`
+  并在完成后退出进程（L9 的 uvppd 直接复用）。
+- 退出条件验证：`test_access_drain.cc` 7 项全绿——状态机合法/非法与重启、`MigrateNotify` 字段与
+  6 条连接的随机延迟闭区间、四条件逐条不足都不 EMPTY（清账后才 EMPTY）、对账错误阻止 EMPTY、
+  deadline 强关 3 条连接并放弃 2 条未 ACK 后 EMPTY/STOPPED、重启后重新接客回 ACTIVE、SIGTERM
+  单次投递。
+- 偏差/后续：P0 路由对账是注入端口（`AccessRouteReconciler`），Redis 侧 `sig:conn:{client}` 的
+  CAS 删除与 `sig:route` 对账实现归 L8（本文 §14.4 的 `sig:conn`）；「排空期新连接零接入」靠
+  L4 `EndpointList` 摘除 + LB 健康检查，本层只负责摘注册回调；S6 `ClusterDrainer` 仍是会话内核
+  视角，P1 物理拆分 Signaling 后与本层串联（先排 Access 连接、再排会话）。
+- 测试结果（6.0.0 重构后重跑）：默认构型（TLS=ON、PROTOBUF=OFF、REDIS=OFF）1323 tests / 0 failed；
+  Redis 构型（Release、PROTOBUF=OFF、REDIS=ON）1410 tests / 0 failed；vendored Protobuf 构型
+  （Release、TLS=OFF、INTEGRATIONS=ON）1384 tests / 0 failed。附带修复：6.0.0 把 `TlsOptions` 归位后，
+  `src/store/redis/redis_connection.cc` 里未限定的 `TlsOptions` 解析成 `store::redis::TlsOptions`
+  导致 Redis 构型编不过，已改为全限定 `uvpp::TlsOptions`。`check_layers.py` 仅既有基线
+  `include/uvpp/transport/quic.h`，`check_include_guards.py` 283 headers OK，
+  `check_proto_frozen.py` 10 schema OK。

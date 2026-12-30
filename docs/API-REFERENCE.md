@@ -2597,6 +2597,29 @@ LocalPushDispatcher 背压与 DRAINING）；`tests/unit/signaling/test_push_deli
 `UVPP_REDIS=ON`：批量 MGET 路由、Stream MAXLEN/TTL/XRANGE/XDEL/Clear、Coordinator 经 Redis
 路由+兜底端到端）。
 
+### Access 排空与滚动升级（`include/uvpp/signaling/access_drain.h`，L7 v6.4.0）
+
+`uvpp::signaling::AccessDrainer` 把一台 Access 节点从 ACTIVE 排到 EMPTY：摘注册 → 逐连接下发
+`MigrateNotify`（随机延迟 + deadline + 首选端点）→ 轮询四条件 → EMPTY（可继续 STOPPED），
+deadline 到点则强关剩余连接并如实报告残留。`AccessLifecycle` 是纯数据状态机，可在进程级单例持有。
+
+| 接口/类型 | 说明 |
+| --- | --- |
+| `AccessPhase` / `AccessPhaseName` | `kRegistered`/`kActive`/`kDraining`/`kEmpty`/`kStopped`；名字为 `"REGISTERED"`…`"STOPPED"`，未知值 `"UNKNOWN"` |
+| `AccessLifecycle` | `Transition(next, now_ms)`（同状态幂等 true，非法 false 计 `illegal_transitions`）、`Activate`/`BeginDrain`/`MarkEmpty`/`Stop`/`Restart`、`Reset`、`phase()`/`since_ms()`/`transitions()`/`history()`；合法边：REGISTERED→ACTIVE、REGISTERED→DRAINING、ACTIVE→DRAINING、DRAINING→EMPTY、EMPTY→STOPPED、EMPTY/STOPPED→REGISTERED |
+| `AccessDrainConditions` | `connections`/`queue_frames`/`queue_bytes`/`ack_pending`/`stale_routes`；`satisfied()` 要求五项全 0 |
+| `AccessRouteReconciler` | `function<Result<size_t>()>`：返回仍指向本节点的路由条数；返回错误时残留按 1 计并在报告里记 `route_reconcile_failed` |
+| `EvaluateDrainConditions(access, ack_ledger, reconciler, route_error*)` | 采一次条件快照；`ack_ledger` 可为 null（视为已清），`reconciler` 为空视为对账通过 |
+| `AccessDrainOptions` | `reason`、`delay_min_ms`/`delay_max_ms`（闭区间，max<min 夹成 min）、`deadline_ms`/`deadline_after`、`poll`、`preferred_endpoints`/`endpoint_provider`/`endpoint_list_version`、`on_deregister`、`ack_ledger`（非 const，强关时可 `Clear()`）、`route_reconciler`、`close_after_flush`（默认 true）、`force_close_on_deadline`（默认 true）、`discard_unacked_on_deadline`（默认 true）、`stop_after_empty`、`random_seed`、`random_between` |
+| `MakeMigrateNotify(options, chosen_delay_ms)` | 组装 `MigrateNotify`；wire 上只下发区间，`chosen_delay_ms` 只用于报告/指标 |
+| `AccessDrainer::Drain(access, lifecycle, options)` | 在 `AccessServer` 的 loop 线程执行；已 EMPTY/STOPPED → `UV_EINVAL`；超时不算错误（看 `timed_out`） |
+| `AccessDrainReport` | `started_phase`/`final_phase`/`deregistered`/`emptied`/`stopped`/`timed_out`/`route_reconcile_failed`/`migrated`/`migrate_failed`/`forced_closed`/`unacked_discarded`/`remaining`/`route_reconcile_errors`/`waited_ms`/`deadline_ms`/`delays_ms`/`delay_min_observed`/`delay_max_observed` |
+| `InstallShutdownSignals(loop, handler, include_sigint=true)` | oneshot `Signal` 接 SIGTERM（+SIGINT）；两者都失败才返回错误，`AccessShutdownSignals::armed()`/`Stop()` |
+
+用例：`tests/unit/signaling/test_access_drain.cc`（7 项：状态机严格迁移与重启、MigrateNotify 字段与
+随机延迟闭区间、四条件逐条不足都不 EMPTY、对账错误阻止 EMPTY、deadline 强关 + 放弃未 ACK、
+升级后重新注册回 ACTIVE、SIGTERM 单次投递）。
+
 ### 接入点调度（`include/uvpp/signaling/endpoint_list.h`，L4 v5.102.0）
 
 `uvpp::signaling::EndpointList` 把节点快照投影为按 region/isp 分组、版本单调、HMAC 签名的客户端

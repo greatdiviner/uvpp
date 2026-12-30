@@ -6296,3 +6296,30 @@ Stream MAXLEN/TTL/XRANGE/XDEL 与 Coordinator 端到端兜底重放）。
 6. **自动化守护**：`scripts/ci/check_public_api_style.py` 检查 SPDX、`#pragma once`、转发头、
    snake_case 新类型、`*Config`/`*Policy` 新选项结构、`using namespace` 与目录/命名空间一致性；
    历史债务固化在 `public_api_style_baseline.json`，只阻止新增违反。
+
+### v6.4.0：Access 排空与滚动升级（PLAN-SIGNALING §14 L7）
+
+L7 把「滚动升级」从一句验收口径变成一条可执行的排空路径。状态机是显式的
+`REGISTERED → ACTIVE → DRAINING → EMPTY → STOPPED`：同状态幂等，跨状态一律拒绝并把
+`illegal_transitions` 记进账，**刻意不允许 `DRAINING → STOPPED`**——能直接跳过去，就等于允许
+「没排空就退出」这件事被静默吞掉；反过来 `REGISTERED → DRAINING` 要允许，因为 SIGTERM 可能落在
+启动与注册之间。
+
+排空本身分四段。第一段摘注册（`on_deregister` 回调），让 L4 的 `EndpointList` 不再下发本节点，
+新连接从这一刻起不该再来。第二段逐连接下发 `MigrateNotify{reason, delay_min_ms, delay_max_ms,
+deadline_ms, endpoint_list_version, preferred_endpoints}`，**随机延迟在服务端按连接各取一次**并记进
+报告（wire 上仍只下发区间，客户端自己取随机值），随后 `CloseAfterFlush()`——已经在发送队列里的帧
+要先写出，不能像 `Shutdown()` 那样一关了之。第三段是四条件判定：连接数 0、发送队列条数与字节 0、
+L6 `PushAckLedger` 未 ACK 0、`AccessRouteReconciler` 对账残留 0，五项全 0 才进 `EMPTY`。这里对
+「对账失败」的处理是保守的：错误不折算成 0，而是按 1 条残留算并记 `route_reconcile_failed` 保持
+DRAINING——把没数清当成清干净，是滚动升级里最贵的误判。
+
+第四段是 deadline。到点仍不满足就逐条 `Close()` 强关，等连接表退场（≤ 2 s）再重取残留；
+`discard_unacked_on_deadline` 允许放弃未 ACK 投递（退出路径上它们已经不可能完成），但**路由残留
+不放弃**，所以强关之后也不一定能进 EMPTY，报告会用 `timed_out` / `remaining` / `forced_closed` /
+`unacked_discarded` 把真相写清楚，而不是给一个漂亮的 `EMPTY`。SIGTERM 侧用 oneshot `Signal`
+（`InstallShutdownSignals`）接一次排空，部署层在排空完成后退出进程，L9 的 uvppd 直接复用这段。
+
+与 S6 的分工保持不变：`ClusterDrainer` 排的是 Signaling 会话（`policy{reconnect_to}` + `bye{kMigrate}`），
+本层排的是 Access 连接（`MigrateNotify` + 本地队列 + 未 ACK 账本）。P0 单体只有前者不够、后者也不需要
+双份，P1 物理拆分后两层串联：先让连接走，再让会话走。

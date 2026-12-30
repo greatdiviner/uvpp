@@ -102,7 +102,8 @@ Task<Result<std::shared_ptr<Connection>>> Connection::Dial(Loop* loop, Endpoint 
     std::shared_ptr<TlsContext> context = dial.tls.context;
     if (!context) {
       int context_error = 0;
-      TlsOptions tls_options;  // role kClient, verify_peer true
+      // 全限定：本命名空间里的 TlsOptions 是 Dial 的 TLS 开关，不是 TLS 上下文选项。
+      uvpp::TlsOptions tls_options;  // role kClient, verify_peer true
       tls_options.server_name = dial.tls.server_name;
       context = TlsContext::Create(std::move(tls_options), &context_error);
       if (!context) {
