@@ -41,6 +41,8 @@ struct RouteRule {
   std::string process;
   std::vector<std::string> modules;
   std::shared_ptr<Sink> sink;
+  /// 规则级最低级别（默认 kTrace = 不额外过滤）；可在运行期用 RouterSink::SetRuleLevel 调整。
+  Level min_level = Level::kTrace;
 };
 
 /// 按「进程 × 模块」首匹配的互斥路由器，本身是一个 `Sink`。
@@ -71,8 +73,13 @@ class UVPP_API RouterSink final : public Sink {
   /// 追加规则（优先级低于已添加的规则）。`sink` 为空、`process` 含非法字符或过长返回 UV_EINVAL。
   Result<void> AddRule(RouteRule rule);
   std::size_t rule_count() const noexcept;
+  /// 运行期调整某条规则的最低级别（规则索引从 0 起，按 AddRule 顺序）；非法索引返回 UV_EINVAL。
+  Result<void> SetRuleLevel(std::size_t rule_index, Level min_level);
+  /// 运行期调整兜底目的地（fallback）的最低级别。
+  Result<void> SetFallbackLevel(Level min_level);
 
   int Write(const Record& record) noexcept override;
+  bool Enabled(Level level, std::string_view tag) const noexcept override;
   /// 刷新所有规则目的地与兜底目的地。
   void Flush() noexcept;
   Stats stats() const noexcept;
@@ -147,6 +154,8 @@ class UVPP_API ProcessLoggerHandle {
   bool valid() const noexcept { return impl_ != nullptr; }
   /// 读取当前 RouterSink 总统计 + 各 module×process 文件目的地统计。
   ProcessLoggerStats stats() const;
+  /// 运行期按目的地模块名调整最低级别（无需重建管线）；module_name 不存在返回 UV_ENOENT。
+  Result<void> SetModuleLevel(std::string_view module_name, Level min_level) const;
   /// 刷新管线内全部文件目的地（mmap WAL 刷盘 + 后台压缩队列排空）。
   void Flush() const noexcept;
 

@@ -467,6 +467,12 @@ Result<std::shared_ptr<ConsoleSink>> ConsoleSink::Create(Options options) {
   return sink;
 }
 
+bool ConsoleSink::Enabled(Level level, std::string_view tag) const noexcept {
+  if (impl_ == nullptr) return false;
+  if (static_cast<int>(level) < static_cast<int>(impl_->options.level)) return false;
+  return TagMatches(tag, impl_->options.tag_prefixes);
+}
+
 int ConsoleSink::Write(const Record& record) noexcept {
   if (impl_ == nullptr) return UV_EINVAL;
   if (impl_->backend == Impl::Backend::kStdio && impl_->stream == nullptr) return UV_EINVAL;
@@ -2073,6 +2079,12 @@ Result<std::shared_ptr<FileSink>> FileSink::Create(Options options) {
   std::shared_ptr<FileSink> sink(new FileSink(std::move(impl)));
   detail::RegisterFastSink(sink.get(), &sink->impl_->fast_ctx, detail::FastKind::kFile);
   return sink;
+}
+
+bool FileSink::Enabled(Level level, std::string_view tag) const noexcept {
+  if (impl_ == nullptr) return false;
+  if (static_cast<int>(level) < static_cast<int>(impl_->options.level)) return false;
+  return TagMatches(tag, impl_->options.tag_prefixes);
 }
 
 int FileSink::Write(const Record& record) noexcept {

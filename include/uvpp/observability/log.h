@@ -403,6 +403,13 @@ class UVPP_API Sink {
   virtual int Write(const Record& record) noexcept = 0;
   /// 可选：刷出缓冲（文件/控制台/路由器等内置 Sink 已实现）；默认空操作。
   virtual void Flush() noexcept {}
+  /// 模块/路由感知的级别预检查：默认只看 Sink 自身是否接受；内置 File/Console/Router
+  /// 会结合自身 level、tag 前缀或模块路由最低级别判断，供宏在格式化/构造字段前跳过。
+  virtual bool Enabled(Level level, std::string_view tag) const noexcept {
+    (void)level;
+    (void)tag;
+    return true;
+  }
 
  private:
   friend class Logger;
@@ -488,6 +495,8 @@ class UVPP_API Logger {
   void SetLevel(Level min_level) noexcept;
   Level level() const noexcept;
   bool Enabled(Level level) const noexcept;
+  /// 同时考虑 Sink/模块路由的最低级别与模块前缀；未安装 Sink 时返回 false。
+  bool Enabled(Level level, std::string_view tag) const noexcept;
 
   /// 是否保留宏传入的源码位置；默认 true，可在配置中关闭。
   void SetSourceEnabled(bool enabled) noexcept;
@@ -573,6 +582,13 @@ class UVPP_API Logger {
 inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::string_view message,
                                     std::span<const FieldValue> fields,
                                     SourceLocation source) noexcept {
+  if (__builtin_expect(level == Level::kFatal, 0)) {
+    Sink* fatal_sink = sink_.load(std::memory_order_acquire);
+    if (fatal_sink != nullptr && !fatal_sink->Enabled(level, tag)) {
+      filtered_.fetch_add(1, std::memory_order_relaxed);
+      return 0;
+    }
+  }
   if (__builtin_expect(fields.empty() && detail::g_context_depth == 0, 1)) {
     Sink* hsink = sink_.load(std::memory_order_relaxed);
     const int hlv = level_.load(std::memory_order_relaxed);
@@ -603,6 +619,7 @@ inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::strin
                                   std::memory_order_relaxed);
             hot.stat->written.store(hot.stat->written.load(std::memory_order_relaxed) + 1,
                                     std::memory_order_relaxed);
+            if (__builtin_expect(level == Level::kFatal, 0)) Flush();
             return 0;
           }
         }
@@ -691,6 +708,7 @@ inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::strin
               detail::FastStatSlot* stat = hot.stat;
               stat->written.store(stat->written.load(std::memory_order_relaxed) + 1,
                                   std::memory_order_relaxed);
+              if (__builtin_expect(level == Level::kFatal, 0)) Flush();
               return 0;
             }
           }
@@ -706,14 +724,22 @@ fast_miss:
       }
       if (__builtin_expect(fast_rc != detail::kFastFallback, 1)) {
         detail::FastStatAdd(this, fast_rc == 0);
+        if (__builtin_expect(level == Level::kFatal && fast_rc == 0, 0)) Flush();
         return fast_rc;
       }
     }
   }
-  return LogSlow(level, tag, message, fields, source);
+  const int slow_rc = LogSlow(level, tag, message, fields, source);
+  if (__builtin_expect(level == Level::kFatal && slow_rc == 0, 0)) Flush();
+  return slow_rc;
 }
 
 namespace detail {
+inline bool EveryNMatch(std::uint64_t seq, std::uint64_t every) noexcept {
+  if (every <= 1) return true;
+  if ((every & (every - 1)) == 0) return (seq & (every - 1)) == 0;
+  return seq % every == 0;
+}
 template <class... Fields>
 inline int LogAtMacro(Logger& logger, Level level, std::string_view tag,
                       SourceLocation source, std::string_view message,
@@ -844,6 +870,9 @@ inline int Fatal(std::string_view tag, std::string_view message, Fields&&... fie
   return Default().Fatal(tag, message, std::forward<Fields>(fields)...);
 }
 inline bool Enabled(Level level) noexcept { return Default().Enabled(level); }
+inline bool Enabled(Level level, std::string_view tag) noexcept {
+  return Default().Enabled(level, tag);
+}
 inline void Flush() noexcept { Default().Flush(); }
 
 /// 线程安全的内存 Sink：拷贝保存所有记录，便于测试与本地诊断。
@@ -1001,7 +1030,7 @@ UVPP_LOG_PRINTF_FORMAT_(5, 6)
 inline int LogfAt(Logger& logger, Level level, std::string_view tag, SourceLocation source,
                   const char* fmt, ...) noexcept {
   if (fmt == nullptr) fmt = "";
-  if (!logger.Enabled(level)) {
+  if (!logger.Enabled(level, tag)) {
     return logger.LogAt(level, tag, std::string_view{}, source);
   }
   char stack_buf[1024];
@@ -1136,7 +1165,7 @@ class UVPP_API MemorySink : public Sink {
       return ::uvpp::log::detail::kLogCompiledOut; \
     auto& uvpp_logger_ = (logger); \
     const std::string_view uvpp_tag_ = (tag); \
-    if (!uvpp_logger_.Enabled(uvpp_level_)) \
+    if (!uvpp_logger_.Enabled(uvpp_level_, uvpp_tag_)) \
       return uvpp_logger_.LogWithFieldsAt(uvpp_level_, uvpp_tag_, std::string_view{}, \
                                           std::span<const ::uvpp::log::FieldValue>{}, uvpp_src_); \
     return ::uvpp::log::detail::LogAtMacro(uvpp_logger_, uvpp_level_, uvpp_tag_, uvpp_src_, \
@@ -1168,7 +1197,7 @@ class UVPP_API MemorySink : public Sink {
       return ::uvpp::log::detail::kLogCompiledOut; \
     auto& uvpp_logger_ = ::uvpp::log::Default(); \
     const std::string_view uvpp_tag_ = (tag); \
-    if (!uvpp_logger_.Enabled(uvpp_level_)) \
+    if (!uvpp_logger_.Enabled(uvpp_level_, uvpp_tag_)) \
       return uvpp_logger_.LogWithFieldsAt(uvpp_level_, uvpp_tag_, std::string_view{}, \
                                           std::span<const ::uvpp::log::FieldValue>{}, uvpp_src_); \
     return ::uvpp::log::detail::LogfAt(uvpp_logger_, uvpp_level_, uvpp_tag_, uvpp_src_, \
@@ -1215,7 +1244,7 @@ class UVPP_API MemorySink : public Sink {
     static std::atomic_flag uvpp_once_flag_ = ATOMIC_FLAG_INIT; \
     auto& uvpp_logger_ = ::uvpp::log::Default(); \
     const std::string_view uvpp_tag_ = (tag); \
-    if (!uvpp_logger_.Enabled(uvpp_level_)) \
+    if (!uvpp_logger_.Enabled(uvpp_level_, uvpp_tag_)) \
       return uvpp_logger_.LogAt(uvpp_level_, uvpp_tag_, {}, uvpp_src_); \
     if (uvpp_once_flag_.test_and_set(std::memory_order_relaxed)) return 0; \
     return ::uvpp::log::detail::LogAtMacro(uvpp_logger_, uvpp_level_, uvpp_tag_, uvpp_src_, \
@@ -1246,11 +1275,11 @@ class UVPP_API MemorySink : public Sink {
     static std::atomic<std::uint64_t> uvpp_counter_{0}; \
     auto& uvpp_logger_ = ::uvpp::log::Default(); \
     const std::string_view uvpp_tag_ = (tag); \
-    if (!uvpp_logger_.Enabled(uvpp_level_)) \
+    if (!uvpp_logger_.Enabled(uvpp_level_, uvpp_tag_)) \
       return uvpp_logger_.LogAt(uvpp_level_, uvpp_tag_, {}, uvpp_src_); \
     const std::uint64_t uvpp_seq_ = \
         uvpp_counter_.fetch_add(1, std::memory_order_relaxed); \
-    if (uvpp_seq_ % uvpp_every_ != 0) return 0; \
+    if (!::uvpp::log::detail::EveryNMatch(uvpp_seq_, uvpp_every_)) return 0; \
     return ::uvpp::log::detail::LogAtMacro(uvpp_logger_, uvpp_level_, uvpp_tag_, uvpp_src_, \
                                            __VA_ARGS__); \
   }(UVPP_SOURCE_LOCATION()))

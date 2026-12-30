@@ -78,6 +78,7 @@ struct RouteEntry {
   std::string process;
   std::vector<std::string> modules;
   std::shared_ptr<Sink> sink;
+  int min_level = static_cast<int>(Level::kTrace);
 };
 
 struct RouteSnapshot {
@@ -147,6 +148,7 @@ struct RouterSink::Impl {
   // Every published snapshot stays alive here; Write only reads via the atomic pointer,
   // so rules can be added while other threads log without a lock on the write path.
   std::vector<std::unique_ptr<RouteSnapshot>> retired;
+  std::atomic<int> fallback_min_level{static_cast<int>(Level::kTrace)};
   std::atomic<std::uint64_t> routed{0};
   std::atomic<std::uint64_t> fallback_hits{0};
   std::atomic<std::uint64_t> unmatched{0};
@@ -182,7 +184,7 @@ Result<void> RouterSink::AddRule(RouteRule rule) {
   const RouteSnapshot* current = impl_->snapshot.load(std::memory_order_acquire);
   if (current != nullptr) next->rules = current->rules;
   next->rules.push_back(RouteEntry{std::move(rule.process), std::move(rule.modules),
-                                   std::move(rule.sink)});
+                                   std::move(rule.sink), static_cast<int>(rule.min_level)});
   const RouteSnapshot* raw = next.get();
   impl_->retired.push_back(std::move(next));
   impl_->snapshot.store(raw, std::memory_order_release);
@@ -195,6 +197,28 @@ std::size_t RouterSink::rule_count() const noexcept {
   return snap == nullptr ? 0 : snap->rules.size();
 }
 
+Result<void> RouterSink::SetRuleLevel(std::size_t rule_index, Level min_level) {
+  if (impl_ == nullptr) return uvpp::Error(UV_EINVAL);
+  std::lock_guard<std::mutex> lock(impl_->mutate_mutex);
+  const RouteSnapshot* current = impl_->snapshot.load(std::memory_order_acquire);
+  if (current == nullptr || rule_index >= current->rules.size()) {
+    return uvpp::Error(UV_EINVAL);
+  }
+  auto next = std::make_unique<RouteSnapshot>();
+  next->rules = current->rules;
+  next->rules[rule_index].min_level = static_cast<int>(min_level);
+  const RouteSnapshot* raw = next.get();
+  impl_->retired.push_back(std::move(next));
+  impl_->snapshot.store(raw, std::memory_order_release);
+  return {};
+}
+
+Result<void> RouterSink::SetFallbackLevel(Level min_level) {
+  if (impl_ == nullptr) return uvpp::Error(UV_EINVAL);
+  impl_->fallback_min_level.store(static_cast<int>(min_level), std::memory_order_relaxed);
+  return {};
+}
+
 int RouterSink::Write(const Record& record) noexcept {
   if (impl_ == nullptr) return UV_EINVAL;
   Impl& impl = *impl_;
@@ -205,6 +229,7 @@ int RouterSink::Write(const Record& record) noexcept {
     for (const RouteEntry& entry : snap->rules) {
       if (!entry.process.empty() && entry.process != process) continue;
       if (!ModuleMatches(tag, entry.modules)) continue;
+      if (static_cast<int>(record.level) < entry.min_level) return 0;
       const int rc = entry.sink->Write(record);
       if (rc == 0) {
         impl.routed.fetch_add(1, std::memory_order_relaxed);
@@ -215,6 +240,10 @@ int RouterSink::Write(const Record& record) noexcept {
     }
   }
   if (impl.fallback != nullptr) {
+    if (static_cast<int>(record.level) <
+        impl.fallback_min_level.load(std::memory_order_relaxed)) {
+      return 0;
+    }
     const int rc = impl.fallback->Write(record);
     if (rc == 0) {
       impl.fallback_hits.fetch_add(1, std::memory_order_relaxed);
@@ -225,6 +254,28 @@ int RouterSink::Write(const Record& record) noexcept {
   }
   impl.unmatched.fetch_add(1, std::memory_order_relaxed);
   return 0;
+}
+
+bool RouterSink::Enabled(Level level, std::string_view tag) const noexcept {
+  if (impl_ == nullptr) return false;
+  const RouteSnapshot* snap = impl_->snapshot.load(std::memory_order_acquire);
+  if (snap != nullptr) {
+    const std::string_view process = ProcessName();
+    for (const RouteEntry& entry : snap->rules) {
+      if (!entry.process.empty() && entry.process != process) continue;
+      if (!ModuleMatches(tag, entry.modules)) continue;
+      if (static_cast<int>(level) < entry.min_level) return false;
+      return entry.sink != nullptr && entry.sink->Enabled(level, tag);
+    }
+  }
+  if (impl_->fallback != nullptr) {
+    if (static_cast<int>(level) <
+        impl_->fallback_min_level.load(std::memory_order_relaxed)) {
+      return false;
+    }
+    return impl_->fallback->Enabled(level, tag);
+  }
+  return false;
 }
 
 void RouterSink::Flush() noexcept {
@@ -288,11 +339,16 @@ int FastRouterWriteImpl(void* ctx, Level level, std::string_view tag,
   for (const RouteEntry& entry : snap->rules) {
     if (!entry.process.empty() && entry.process != process) continue;
     if (!ModuleMatches(tag, entry.modules)) continue;
+    if (static_cast<int>(level) < entry.min_level) return 0;
     int rc = 0;
     if (!write_fast(entry.sink.get(), impl.routed, &rc)) return kFastFallback;
     return rc;
   }
   if (impl.fallback != nullptr) {
+    if (static_cast<int>(level) <
+        impl.fallback_min_level.load(std::memory_order_relaxed)) {
+      return 0;
+    }
     int rc = 0;
     if (!write_fast(impl.fallback.get(), impl.fallback_hits, &rc)) return kFastFallback;
     return rc;
@@ -346,6 +402,7 @@ struct ProcessLoggerHandle::Impl {
     std::shared_ptr<FileSink> file;
     std::string process;
     std::string module;
+    int rule_index = -1;  ///< -1 = fallback/default 目的地
   };
   std::shared_ptr<RouterSink> router;
   std::vector<Entry> entries;
@@ -353,6 +410,17 @@ struct ProcessLoggerHandle::Impl {
 
 ProcessLoggerHandle::ProcessLoggerHandle(std::shared_ptr<Impl> impl) noexcept
     : impl_(std::move(impl)) {}
+
+Result<void> ProcessLoggerHandle::SetModuleLevel(std::string_view module_name,
+                                                  Level min_level) const {
+  if (impl_ == nullptr || impl_->router == nullptr) return uvpp::Error(UV_EINVAL);
+  for (const Impl::Entry& entry : impl_->entries) {
+    if (entry.module != module_name) continue;
+    if (entry.rule_index < 0) return impl_->router->SetFallbackLevel(min_level);
+    return impl_->router->SetRuleLevel(static_cast<std::size_t>(entry.rule_index), min_level);
+  }
+  return uvpp::Error(UV_ENOENT);
+}
 
 void ProcessLoggerHandle::Flush() const noexcept {
   if (impl_ != nullptr && impl_->router != nullptr) impl_->router->Flush();
@@ -427,6 +495,7 @@ Result<ProcessLoggerHandle> SetupProcessLogger(const ProcessLoggerOptions& optio
     std::shared_ptr<FileSink> file_sink = std::dynamic_pointer_cast<FileSink>(*created);
     if (file_sink == nullptr) return uvpp::Error(UV_EINVAL);
     entry.file = file_sink;
+    entry.rule_index = static_cast<int>(router->rule_count());
     handle_impl->entries.push_back(std::move(entry));
     RouteRule rule;
     rule.process = spec.process;

@@ -1646,16 +1646,19 @@ UVPP_LOG_STREAM_INFO("http") << "status=" << status << " bytes=" << bytes;
 UVPP_LOG_ONCE_WARN("boot", "fallback mode", uvpp::log::Field("mode", mode));
 UVPP_LOG_EVERY_N_INFO(1000, "net", "tick", uvpp::log::Field("seq", seq));
 
-// 5) 提前判断级别、刷出缓冲
+// 5) 提前判断级别（可带 tag，一并考虑 Sink/模块路由过滤）、刷出缓冲
 if (uvpp::log::Enabled(uvpp::log::Level::kDebug)) { /* 昂贵调试信息 */ }
+if (uvpp::log::Enabled(uvpp::log::Level::kDebug, "net.kcp")) { /* 仅当该模块会被接收时 */ }
 uvpp::log::Flush();
 ```
 
 - **编译期裁剪**：在包含 `log.h` 前定义 `#define UVPP_LOG_COMPILE_LEVEL 2`（0=TRACE…5=FATAL），低于该级别的
   `UVPP_LOG_*` / `UVPP_LOGF_*` / `UVPP_LOG_ONCE_*` / `UVPP_LOG_EVERY_N_*` 被常量折叠成 0，生成代码为零；
   流式 `UVPP_LOG_STREAM_*` 会变成不活跃对象，跳过拼装与写入（链式 `<<` 参数仍遵循 C++ 流求值语义）。
-- **运行时懒求值**：`UVPP_LOG_*` 与 `UVPP_LOGF_*` 先判断 `Logger::Enabled()`；关闭级别下字段表达式与格式参数
-  不会求值（仍保留 `stats().filtered` 计数）。流式 `<<` 的参数按 C++ 流语义先求值，只跳过拼装与写入。
+- **运行时懒求值**：`UVPP_LOG_*` / `UVPP_LOGF_*` / `ONCE` / `EVERY_N` 与流式 `LogMessage` 先判断
+  `Logger::Enabled(level, tag)`（同时检查 Logger 级别、Sink 自身级别、tag 前缀与 RouterSink 模块规则/兜底最低级别）；
+  被过滤时字段表达式与格式参数不会求值（仍保留 `stats().filtered` 计数）。流式 `<<` 的参数按 C++ 流语义先求值，
+  只跳过拼装与写入。`Fatal` 成功写入后自动 `Flush()`；被过滤的 Fatal 不写也不 Flush。
 - **热路径**：宏捕获 `SourceLocation` 不影响 `message_only` 模板的 `FileSink`/`ConsoleSink` 快速路径；
   直接 API、宏、字段重载走同一套无锁 TLS WAL 快路径。`Field` 不堆分配（仅在下一次同步 `Sink::Write` 期间被引用）。
   非 `message_only` 的 `FileSink` 默认文本/JSON 模板也在 `Logger` 内直接构造最小 `Record` 并格式化进 WAL/最终文件 mmap，
@@ -1686,7 +1689,7 @@ uvpp::log::Flush();
 - `log::SetProcessName("worker")`：进程启动早期调用一次（字符集 `[A-Za-z0-9._-]`，1..64；未设置默认 `"main"`）。`log::ProcessName()` 读取；每条 `Record::process_name` 自动带上，文本模板 `{process}`、JSON/OTel 字段 `"process"` 同步输出。
 - `log::RouterSink`：按 `(process_name, tag 模块前缀)` **首匹配互斥**路由，命中规则直接写对应目的地并返回；都不命中交给 `Options::fallback`，没设兜底则丢弃并计入 `stats().unmatched`。规则在 `AddRule` 时整表快照原子替换，`Write` 热路径无锁。
 - `log::OpenFileDestination(FileSink::Options)`：展开路径模板（`{process}`、`{pid}`、`{date}`、`{date:<strftime 格式>}`）、创建目录并返回统一 `FileSink`（自动启用 mmap WAL 与平铺配额布局）。
-- `log::SetupProcessLogger(ProcessLoggerOptions)`：一步安装——设置进程名、按 `routes`（`RouteSpec{process, modules, module_name, file}`）与 `default_file` 创建统一 `FileSink` 并挂成 `RouterSink`；未命中记录写 `<directory>/<default_module>.<process>.<date>.<seq>.log`（`default_module` 为空则不设兜底）。`directory`/`module`/`process` 留空时分别继承 `ProcessLoggerOptions::directory`、`module_name`（或 `modules` 派生模块名）、当前进程名；规则表可多进程共用，`process` 非空且不等于本进程名的规则在安装时直接跳过。`handle.stats()` 线程安全返回 `ProcessLoggerStats{router, destinations}`，每个目的地含 `{process, module, FileSink::Stats}`；`handle.Flush()` 刷新所有 mmap WAL 与后台压缩队列。
+- `log::SetupProcessLogger(ProcessLoggerOptions)`：一步安装——设置进程名、按 `routes`（`RouteSpec{process, modules, module_name, file}`）与 `default_file` 创建统一 `FileSink` 并挂成 `RouterSink`；未命中记录写 `<directory>/<default_module>.<process>.<date>.<seq>.log`（`default_module` 为空则不设兜底）。`directory`/`module`/`process` 留空时分别继承 `ProcessLoggerOptions::directory`、`module_name`（或 `modules` 派生模块名）、当前进程名；规则表可多进程共用，`process` 非空且不等于本进程名的规则在安装时直接跳过。`handle.stats()` 线程安全返回 `ProcessLoggerStats{router, destinations}`，每个目的地含 `{process, module, FileSink::Stats}`；`handle.Flush()` 刷新所有 mmap WAL 与后台压缩队列。`RouteRule::min_level`（默认 `kTrace`）为规则级最低级别；`RouterSink::SetRuleLevel(index, level)` / `SetFallbackLevel(level)` 与 `handle.SetModuleLevel(module_name, level)` 可在运行期调整最低级别（不重建管线，过滤在格式化前生效；模块名不在本次路由目的地中返回 `UV_ENOENT`）。
 
 ```cpp
 #include <uvpp/observability/log_route.h>

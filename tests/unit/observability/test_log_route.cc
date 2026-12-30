@@ -279,6 +279,67 @@ UVPP_TEST(log_route, router_sink_first_match_exclusive_and_fallback) {
   }
 }
 
+UVPP_TEST(log_route, router_min_level_filter_and_runtime_update) {
+  CHECK_TRUE(SetProcessName("main"));
+  auto conn = std::make_shared<MemorySink>();
+  auto fallback = std::make_shared<MemorySink>();
+  RouterSink::Options options;
+  options.fallback = fallback;
+  auto created = RouterSink::Create(options);
+  CHECK_TRUE(created);
+  if (!created) return;
+  auto router = *created;
+  RouteRule rule;
+  rule.modules = {"conn."};
+  rule.sink = conn;
+  CHECK_TRUE(router->AddRule(rule));
+  CHECK_FALSE(router->SetRuleLevel(1, Level::kWarn));
+  CHECK_TRUE(router->SetRuleLevel(0, Level::kTrace));
+
+  ResetDefault();
+  SetSink(router);
+  SetLevel(Level::kTrace);
+  int evaluated = 0;
+  auto bump = [&]() -> int {
+    ++evaluated;
+    return 42;
+  };
+  CHECK_EQ(UVPP_LOGF_INFO("conn.link", "v=%d", bump()), 0);
+  CHECK_EQ(evaluated, 1);
+  CHECK_EQ(conn->size(), std::size_t{1});
+
+  // 运行期收紧到 WARN：标签匹配的模块直接在宏入口被跳过，参数不求值、不写目的地。
+  CHECK_TRUE(router->SetRuleLevel(0, Level::kWarn));
+  CHECK_EQ(UVPP_LOGF_INFO("conn.link", "v=%d", bump()), 0);
+  CHECK_EQ(evaluated, 1);
+  CHECK_EQ(conn->size(), std::size_t{1});
+  CHECK_EQ(router->stats().routed, std::uint64_t{1});
+  CHECK_EQ(router->stats().fallback, std::uint64_t{0});
+
+  // 未命中的其他模块仍走兜底，不受 conn. 规则级别影响。
+  CHECK_EQ(UVPP_LOGF_INFO("other.tag", "f=%d", bump()), 0);
+  CHECK_EQ(evaluated, 2);
+  CHECK_EQ(fallback->size(), std::size_t{1});
+  CHECK_EQ(router->stats().fallback, std::uint64_t{1});
+
+  // 兜底也可在运行期单独收紧与放宽。
+  CHECK_TRUE(router->SetFallbackLevel(Level::kError));
+  CHECK_EQ(UVPP_LOGF_INFO("other.tag", "f=%d", bump()), 0);
+  CHECK_EQ(evaluated, 2);
+  CHECK_EQ(fallback->size(), std::size_t{1});
+  CHECK_TRUE(router->SetFallbackLevel(Level::kTrace));
+
+  // 放宽回 INFO 后恢复写入。
+  CHECK_TRUE(router->SetRuleLevel(0, Level::kInfo));
+  CHECK_EQ(UVPP_LOGF_INFO("conn.link", "v=%d", bump()), 0);
+  CHECK_EQ(evaluated, 3);
+  CHECK_EQ(conn->size(), std::size_t{2});
+  CHECK_EQ(router->stats().routed, std::uint64_t{2});
+
+  ResetDefault();
+  CHECK_TRUE(SetProcessName("main"));
+}
+
 UVPP_TEST(log_route, open_file_destination_expands_template_and_flat_layout) {
   const auto root = UniqueDir("filedest");
   CHECK_TRUE(SetProcessName("worker"));
@@ -417,6 +478,52 @@ UVPP_TEST(log_route, setup_process_logger_routes_process_and_module) {
     CHECK_TRUE(entry.path().filename().string().find(".main.") == std::string::npos);
   }
 
+  ResetDefault();
+  CHECK_TRUE(SetProcessName("main"));
+  RemoveDir(root);
+}
+
+UVPP_TEST(log_route, process_logger_runtime_module_level) {
+  const auto root = UniqueDir("runtime_level");
+  ProcessLoggerOptions options;
+  options.process_name = "worker";
+  options.min_level = Level::kTrace;
+  options.directory = root.string();
+  options.default_file.flush_each = true;
+  RouteSpec conn;
+  conn.modules = {"conn."};
+  conn.file.pattern = "{process}|{module}|{message}";
+  conn.file.flush_each = true;
+  RouteSpec msg;
+  msg.modules = {"msg."};
+  msg.file.pattern = "{process}|{module}|{message}";
+  msg.file.flush_each = true;
+  options.routes = {conn, msg};
+  auto setup = SetupProcessLogger(options);
+  CHECK_TRUE(setup);
+  if (!setup) return;
+  auto handle = *setup;
+  CHECK_TRUE(handle.valid());
+  CHECK_TRUE(handle.SetModuleLevel("conn", Level::kWarn));
+  CHECK_FALSE(handle.SetModuleLevel("missing", Level::kWarn));
+  CHECK_EQ(UVPP_LOG_INFO("conn.link", "c-drop"), 0);
+  CHECK_EQ(UVPP_LOG_INFO("msg.push", "m-keep"), 0);
+  CHECK_EQ(UVPP_LOG_INFO("live.room", "l-keep"), 0);
+  handle.Flush();
+  const std::string date = CurrentDate();
+  const std::string conn_log = ReadFile(root / ("conn.worker." + date + ".1.log"));
+  const std::string msg_log = ReadFile(root / ("msg.worker." + date + ".1.log"));
+  const std::string default_log = ReadFile(root / ("default.worker." + date + ".1.log"));
+  CHECK_TRUE(conn_log.find("c-drop") == std::string::npos);
+  CHECK_TRUE(conn_log.find("|conn.link|") == std::string::npos);
+  CHECK_TRUE(msg_log.find("m-keep") != std::string::npos);
+  CHECK_TRUE(default_log.find("l-keep") != std::string::npos);
+  // 放宽后恢复写入。
+  CHECK_TRUE(handle.SetModuleLevel("conn", Level::kInfo));
+  CHECK_EQ(UVPP_LOG_INFO("conn.link", "c-back"), 0);
+  handle.Flush();
+  const std::string conn_log2 = ReadFile(root / ("conn.worker." + date + ".1.log"));
+  CHECK_TRUE(conn_log2.find("c-back") != std::string::npos);
   ResetDefault();
   CHECK_TRUE(SetProcessName("main"));
   RemoveDir(root);

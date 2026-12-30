@@ -93,6 +93,7 @@ class UVPP_API ConsoleSink final : public Sink {
 
   int Write(const Record& record) noexcept override;
   void Flush() noexcept;
+  bool Enabled(Level level, std::string_view tag) const noexcept override;
 
   const Options& options() const noexcept;
 
@@ -182,6 +183,7 @@ class UVPP_API FileSink final : public Sink {
   ~FileSink() override;
 
   int Write(const Record& record) noexcept override;
+  bool Enabled(Level level, std::string_view tag) const noexcept override;
   int WriteBatch(std::span<const Record> records) noexcept;
   void Flush() noexcept;
   void Close() noexcept;

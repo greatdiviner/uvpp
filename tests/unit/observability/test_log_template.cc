@@ -644,10 +644,41 @@ UVPP_TEST(log_template, ergonomic_fields_printf_stream_and_throttling) {
   const std::size_t before_every = sink->size();
   for (int i = 0; i < 10; ++i) UVPP_LOG_EVERY_N_INFO(3, "every", "tick");
   CHECK_EQ(sink->size(), before_every + 4);
+  // 2 的幂走位掩码快路径；10 次序列 0..9 命中 0/4/8 共 3 次。
+  const std::size_t before_every4 = sink->size();
+  for (int i = 0; i < 10; ++i) UVPP_LOG_EVERY_N_INFO(4, "every4", "tick");
+  CHECK_EQ(sink->size(), before_every4 + 3);
 
   // Flush 经由 Sink 虚接口转发（MemorySink 为 no-op，调用不改变记录）。
   Flush();
 
   ResetDefault();
   CHECK_TRUE(Default().sink() == nullptr);
+
+  // Fatal 自动 Flush；被 Sink 过滤（Enabled=false）的 Fatal 不写也不 Flush。
+  struct FlushProbeSink final : Sink {
+    int Write(const Record&) noexcept override {
+      ++written;
+      return 0;
+    }
+    void Flush() noexcept override { ++flushes; }
+    bool Enabled(Level, std::string_view tag) const noexcept override { return tag != "skip"; }
+    int written = 0;
+    int flushes = 0;
+  };
+  FlushProbeSink probe;
+  Logger probe_logger(Level::kTrace, &probe);
+  CHECK_EQ(probe_logger.Fatal("keep", "boom"), 0);
+  CHECK_EQ(probe.written, 1);
+  CHECK_EQ(probe.flushes, 1);
+  CHECK_EQ(UVPP_LOG_AT(probe_logger, Level::kFatal, "keep2", "via macro"), 0);
+  CHECK_EQ(probe.written, 2);
+  CHECK_EQ(probe.flushes, 2);
+  CHECK_EQ(probe_logger.Info("keep", "normal"), 0);
+  CHECK_EQ(probe.written, 3);
+  CHECK_EQ(probe.flushes, 2);
+  CHECK_EQ(probe_logger.Fatal("skip", "filtered"), 0);
+  CHECK_EQ(UVPP_LOG_AT(probe_logger, Level::kFatal, "skip", "filtered macro"), 0);
+  CHECK_EQ(probe.written, 3);
+  CHECK_EQ(probe.flushes, 2);
 }

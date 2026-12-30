@@ -1,3 +1,21 @@
+## 5.106.0 — 2026-12-30
+
+### 日志易用性与路由优化：模块感知懒过滤、运行时按模块调级、Fatal 自动 Flush、`EVERY_N` 位掩码
+
+- **模块/路由感知的 `Enabled` 预检查**：`Sink` 新增可重写 `Enabled(Level, tag)`；`Logger::Enabled(Level, tag)` 与全局
+  `log::Enabled(Level, tag)` 在进入宏格式化前同时检查 Logger 级别、Sink 自身级别与 tag 前缀；`FileSink`/
+  `ConsoleSink`/`RouterSink` 结合自身 `level`、`tag_prefixes` 与模块路由规则判断。`UVPP_LOG_*`、`UVPP_LOGF_*`、
+  `ONCE`/`EVERY_N` 和流式 `LogMessage` 在被过滤时不再求值字段表达式与 printf 参数，同时保留既有 filtered 统计。
+- **运行时按模块调级**：`RouteRule::min_level` 为规则级最低级别（默认 `kTrace` 不过滤）；新增
+  `RouterSink::SetRuleLevel(index, level)`、`RouterSink::SetFallbackLevel(level)` 与
+  `ProcessLoggerHandle::SetModuleLevel(module_name, level)`，无需重建管线即可在运行期收紧/放宽指定模块或兜底目的地；
+  过滤发生在格式化前，未命中日志不会误写兜底或计入 routed/fallback。
+- **Fatal 自动 Flush**：`Fatal` 记录成功写入后自动触发 `Flush()`，覆盖 inline 快路径、快速分发与通用慢路径；
+  被 Logger/Sink/路由过滤的 Fatal 不写也不触发 Flush。
+- **`EVERY_N` 取模优化**：`detail::EveryNMatch` 对 2 的幂使用位掩码 `seq & (n-1)`，其余走单次取模，`n<=1` 直接命中。
+- **测试**：`uvpp_tests log_template` 13/13、`log_route` 23/23、`log` 77/77 通过（新增模块懒过滤、运行时调级、
+  Fatal Flush 与 `EVERY_N` 快路径断言）。
+
 ## 5.105.0 — 2026-12-30
 
 ### 日志性能：默认文本/JSON 模板零分配直写、RouterSink 快路径与 printf 快格式化

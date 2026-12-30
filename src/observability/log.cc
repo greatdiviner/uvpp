@@ -455,7 +455,7 @@ LogMessage::LogMessage(Logger& logger, Level level, std::string_view tag,
                        SourceLocation source, bool condition) noexcept
     : logger_(&logger), level_(level), tag_(tag), source_(source) {
   if (!condition) return;
-  if (!logger.Enabled(level)) {
+  if (!logger.Enabled(level, tag)) {
     // 保留与 LogAt 一致的 filtered 统计；不拼装、不写入。
     logger.LogAt(level, tag, std::string_view{}, source);
     return;
@@ -520,6 +520,13 @@ LogMessage& LogMessage::operator<<(const void* pointer) noexcept {
 
 bool Logger::Enabled(Level level) const noexcept {
   return static_cast<int>(level) >= level_.load(std::memory_order_relaxed);
+}
+
+bool Logger::Enabled(Level level, std::string_view tag) const noexcept {
+  if (static_cast<int>(level) < level_.load(std::memory_order_relaxed)) return false;
+  Sink* sink = sink_.load(std::memory_order_acquire);
+  if (sink == nullptr) return false;
+  return sink->Enabled(level, tag);
 }
 
 int Logger::LogSlow(Level level, std::string_view tag, std::string_view message,
