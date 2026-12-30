@@ -469,6 +469,7 @@ struct MmapSink::Impl {
 
   std::pair<std::string, std::uint64_t> ParseFrames(const std::vector<std::uint8_t>& bytes) const {
     std::string out;
+    out.reserve(bytes.size() * 2 + 64);
     std::uint64_t frames = 0;
     std::size_t offset = 0;
     while (offset + sizeof(FrameHeader) <= bytes.size()) {
@@ -696,7 +697,9 @@ int MmapSink::Write(const Record& record) noexcept {
   const std::size_t tag_len = tag.size() > 0xFFFFu ? 0xFFFFu : tag.size();
   if (message.size() > 0xFFFFFFFFu) return UV_EMSGSIZE;
   const std::size_t payload_size = 1 + 8 + 8 + 2 + 4 + tag_len + message.size();
-  std::vector<std::uint8_t> frame;
+  // 复用本线程的帧缓冲，避免每条日志一次堆分配。
+  thread_local std::vector<std::uint8_t> frame;
+  frame.clear();
   frame.reserve(sizeof(FrameHeader) + payload_size);
   FrameHeader fh;
   fh.magic = kFrameMagic;

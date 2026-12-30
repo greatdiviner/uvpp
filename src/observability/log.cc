@@ -8,6 +8,9 @@
 
 #include <atomic>
 #include <chrono>
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -43,6 +46,27 @@ std::uint64_t ThreadIdToU64(ThreadId self) noexcept {
 }
 
 std::uint64_t CurrentThreadId() noexcept { return ThreadIdToU64(uv_thread_self()); }
+
+// 进程 ID 在两次 fork 之间不变：缓存后每次日志只做一次 relaxed 原子读，
+// 避免每条日志一次 getpid 系统调用（虚拟化环境下可达 ~200ns/次）。
+// fork 出的子进程通过 pthread_atfork 回调清空缓存，保证子进程记录自己的 PID。
+std::atomic<std::uint32_t> g_cached_pid{0};
+#if !defined(_WIN32)
+void ResetCachedPidAfterFork() noexcept { g_cached_pid.store(0, std::memory_order_relaxed); }
+std::once_flag g_pid_atfork_once;
+#endif
+inline std::uint32_t CurrentProcessId() noexcept {
+  std::uint32_t pid = g_cached_pid.load(std::memory_order_relaxed);
+  if (pid != 0) return pid;
+#if !defined(_WIN32)
+  std::call_once(g_pid_atfork_once, [] {
+    (void)pthread_atfork(nullptr, nullptr, ResetCachedPidAfterFork);
+  });
+#endif
+  pid = static_cast<std::uint32_t>(uv_os_getpid());
+  g_cached_pid.store(pid, std::memory_order_relaxed);
+  return pid;
+}
 
 thread_local std::vector<LogContext> g_context_stack;
 
@@ -297,7 +321,7 @@ int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::string_view 
   record.level = level;
   record.timestamp_ns = UnixNanos();
   record.thread_id = CurrentThreadId();
-  record.process_id = static_cast<std::uint32_t>(uv_os_getpid());
+  record.process_id = CurrentProcessId();
   record.process_name = ProcessName();
   record.coroutine_id = 0;
   record.tag = tag.data() == nullptr ? "" : tag.data();
@@ -378,43 +402,53 @@ Logger& Default() noexcept {
   return logger;
 }
 
-StoredRecord CopyRecord(const Record& record) {
-  StoredRecord stored;
+void CopyRecordInto(const Record& record, StoredRecord& stored) {
   stored.level = record.level;
   stored.timestamp_ns = record.timestamp_ns;
   stored.thread_id = record.thread_id;
-  stored.tag = record.tag == nullptr ? std::string() : std::string(record.tag);
-  stored.message = std::string(record.message);
+  stored.tag.assign(record.tag == nullptr ? std::string_view{} : std::string_view(record.tag));
+  stored.message.assign(record.message);
   stored.process_id = record.process_id;
-  stored.process_name = std::string(record.process_name);
+  stored.process_name.assign(record.process_name);
   stored.coroutine_id = record.coroutine_id;
   if (record.source.file != nullptr) {
-    stored.file = record.source.file;
+    stored.file.assign(record.source.file);
     stored.line = record.source.line;
-    if (record.source.function != nullptr) stored.function = record.source.function;
+    if (record.source.function != nullptr) stored.function.assign(record.source.function);
+    else stored.function.clear();
+  } else {
+    stored.file.clear();
+    stored.line = 0;
+    stored.function.clear();
   }
-  stored.logger_name = std::string(record.logger_name);
-  stored.service_name = std::string(record.service_name);
-  stored.env = std::string(record.env);
-  stored.host = std::string(record.host);
+  stored.logger_name.assign(record.logger_name);
+  stored.service_name.assign(record.service_name);
+  stored.env.assign(record.env);
+  stored.host.assign(record.host);
   stored.trace_id = record.trace_id;
-  stored.span_id = std::string(record.span_id);
-  stored.parent_span_id = std::string(record.parent_span_id);
-  stored.request_id = std::string(record.request_id);
-  stored.node_id = std::string(record.node_id);
+  stored.span_id.assign(record.span_id);
+  stored.parent_span_id.assign(record.parent_span_id);
+  stored.request_id.assign(record.request_id);
+  stored.node_id.assign(record.node_id);
   stored.error_code = record.error_code;
+  stored.fields.clear();
   stored.fields.reserve(record.fields.size());
   for (const FieldValue& f : record.fields) {
     OwnedFieldValue owned;
-    owned.key = std::string(f.key);
+    owned.key.assign(f.key);
     owned.kind = f.kind;
-    owned.text = std::string(f.text);
+    owned.text.assign(f.text);
     owned.i64 = f.i64;
     owned.u64 = f.u64;
     owned.f64 = f.f64;
     owned.b = f.b;
     stored.fields.push_back(std::move(owned));
   }
+}
+
+StoredRecord CopyRecord(const Record& record) {
+  StoredRecord stored;
+  CopyRecordInto(record, stored);
   return stored;
 }
 

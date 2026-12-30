@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -101,12 +102,17 @@ class UVPP_API FileSink final : public Sink {
     std::uint64_t rotate_bytes = 0;  ///< 0 = 不滚动
     std::size_t max_files = 5;       ///< 保留的历史文件数
     bool flush_each = false;
+    /// stdio 输出缓冲大小（字节）：越大越能把多条日志合并成更少 write 系统调用；0 = 使用 libc 默认。
+    std::size_t io_buffer_bytes = 64 * 1024;
   };
 
   static Result<std::shared_ptr<FileSink>> Create(Options options);
   ~FileSink() override;
 
   int Write(const Record& record) noexcept override;
+  /// 批量写：只加一次锁，连续格式化多条记录并写入同一个 stdio 缓冲；
+  /// 仍按记录粒度执行过滤/大小滚动，返回首个失败记录的负错误码（已成功写入的记录不回滚）。
+  int WriteBatch(std::span<const Record> records) noexcept;
   void Flush() noexcept;
   void Close() noexcept;
 
@@ -142,7 +148,7 @@ class UVPP_API FlatFileSink final : public Sink {
     /// true（默认）：压缩在后台线程执行，写日志线程不被压缩阻塞；Flush/Close 会等待队列排空。
     /// false：在写路径同步压缩。
     bool async_compress = true;
-    FileSink::Options file;  ///< 格式/过滤/滚动以外的文件选项（path 忽略；pattern/json/level 等生效）
+    FileSink::Options file;  ///< 格式/过滤/滚动以外的文件选项（path 忽略；io_buffer_bytes 等生效）
   };
 
   struct Stats {
@@ -165,6 +171,9 @@ class UVPP_API FlatFileSink final : public Sink {
   ~FlatFileSink() override;
 
   int Write(const Record& record) noexcept override;
+  /// 批量写：只加一次锁，连续格式化多条记录（逐条执行过滤/轮转/配额），
+  /// 输出复用大 stdio 缓冲并合并 flush；返回首个失败记录的负错误码。
+  int WriteBatch(std::span<const Record> records) noexcept;
   /// 直接追加已经格式化好的文本（按行应用轮转/配额/归档，供 MmapSink 平铺模式等复用）。
   /// 不经过 Formatter；空文本返回 0。
   int AppendText(std::string_view text) noexcept;

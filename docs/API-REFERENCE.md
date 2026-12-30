@@ -1627,10 +1627,11 @@ uvpp::log::Info("net.kcp", "conv migrated");  // 自动带出上下文字段与�
   对齐/宽度/大小写/截断/默认值 `-` 等格式参数。
 - **格式器**：`TextFormatter`（模板预编译、TTY 自动颜色、可选换行转义）与 `JsonFormatter`
   （单行 NDJSON、UTF-8 校验、敏感键脱敏 `***`、`otel_fields` 对齐 OpenTelemetry 字段）。
-- **目的地**：`ConsoleSink`、`FileSink`（滚动/保留/flush）、`AsyncSink`（有界队列，
+- **目的地**：`ConsoleSink`、`FileSink`（滚动/保留/flush；`Options::io_buffer_bytes` 默认 64 KiB 设置 stdio 全缓冲，`WriteBatch(span<const Record>)` 一次加锁/一次 flush 写入多条；`AsyncSink` 后台最多每批 64 条出队，内层为 `FileSink`/`FlatFileSink` 时自动走 `WriteBatch`）、`AsyncSink`（有界队列，
   `kDropOldest/kDropNewest/kBlock` + `Flush/Close/stats`）、`MultiSink`、`CallbackSink`，以及
   Android logcat / Apple os_log / Windows OutputDebugString / POSIX syslog 平台 Sink（不可用平台返回
   `UV_ENOTSUP`）；自定义 `ByteSink` + `LoggerConfig` 可直接接入 `Logger::Configure`。
+- **热路径与异步队列**：`Logger::Log` 缓存进程号（POSIX 下 fork 子进程自动失效重取），异步队列用 `CopyRecordInto` 复用 `StoredRecord` 字符串容量、32 条一块的 `Chunk` 池化队列与 `pushed` 计数唤醒（不逐条 notify），`try_lock` 自旋后阻塞；详见 `docs/LOG-BENCHMARK.md`。
 - **全字段配置**：`Logger::Configure(LoggerConfig)` 支持独立 level、pattern/JSON、时区/精度、
   tag 前缀过滤与自定义 Formatter/ByteSink；`Logger::LogAt/LogWithFields...` 与 `UVPP_LOG_*` 宏
   保留源码位置且不改变既有 `Log/Info/Warn...` 行为。
@@ -1652,10 +1653,11 @@ uvpp::log::Info("net.kcp", "conv migrated");  // 自动带出上下文字段与�
   - **每 module×process 配额** `quota_bytes`（默认 3 MiB）：如 1 MiB/文件 + 3 MiB 配额 = 最多保留 3 个活跃 `.log`；超出配额时从最旧的文件开始回收。不同模块/进程各自独立配置配额（例如长连接 3 MiB、直播 4 MiB）。
   - **旧文件压缩与归档格式**：`compress_old = true`（默认）时回收的最旧 `.log` 按 `archive_format` 压缩归档后删除原文件：`ArchiveFormat::kZip`（默认）输出同名 `.log.zip`（如 `a.b.20261229.1.log.zip`，zlib 可用时 deflate，否则标准 zip store）；`ArchiveFormat::kGzip` 输出同名 `.log.gz`（zlib 可用时标准 gzip 流，否则标准 gzip 头 + stored deflate 块，仍可被 gzip 工具解压）。`compress_old = false` 则直接删除。`max_archives` 可限制每个 module×process 保留的归档个数（0 = 全部保留）。注意：`quota_bytes` 只统计**未压缩的活跃 `.log`**（含当前正在写的文件），归档文件不占配额；归档保留数量只由 `max_archives` 控制。
   - **异步压缩（默认开启）**：`async_compress = true` 时超配额回收的旧 `.log` 投入后台压缩队列，写日志线程不被 zip/gzip 压缩阻塞；`Flush()` 等待队列与在途压缩排空，`Close()`/析构排空并 join；`async_compress = false` 时在写路径同步压缩。`stats()` 额外提供 `pending_compressions`、`active_bytes`、`active_files`、`archived_files`、`quota_bytes`，可直接观测配额占用与后台压缩状态。
+  - **批量写入**：`FlatFileSink::WriteBatch(span<const Record>)` 一次加锁完成多条记录的过滤、格式化与轮转/配额检查，整批只 `fflush` 一次；`AppendText` 同样按行 defer flush；`Options::file.io_buffer_bytes`（默认 64 KiB）为底层 stdio 设置大缓冲，减少 write 次数。
   - 重启时自动扫描目录：同一天未写满的最新文件续写，已存在序号不会复用，并按当前配额立即回收一次残留旧文件；`stats()` 提供 written/rotated/compressed/deleted/archives_removed/compress_failed/failed 与当前文件路径。
   - 格式/级别/模块过滤复用 `FlatFileOptions::file`（即 `FileSink::Options`，`path` 忽略）。
 - `log::OpenFileDestination` / `log::OpenMmapDestination`：自定义路径/模板方案（`{process}`、`{pid}`、`{date}`、`{date:<strftime 格式>}`）→ 自动建父目录 → 创建 `FileSink`/`MmapSink`，可选外包 `AsyncSink`；需要子目录或 mmap 环形缓冲时使用。
-- `log::SetupProcessLogger(ProcessLoggerOptions)`：一步安装——设置进程名、按 `routes`（`RouteSpec{process, module_name, modules, kind, file|mmap|flat}`）建目的地并挂成 `RouterSink`；未命中记录写 `<directory>/<default_module>.<process>.<date>.<seq>.log`（`default_module` 为空则不设兜底）。`kind = RouteKind::kFlat` 走平铺配额布局，`directory`/`module`/`process` 留空时分别继承 `ProcessLoggerOptions::directory`、`module_name`（或 `modules` 首个前缀去掉尾部 `.`/`/`/`:`）、当前进程名；规则表可多进程共用，`process` 非空且不等于本进程名的规则在安装时直接跳过。v5.86 起返回 `Result<ProcessLoggerHandle>`：`handle.stats()` 线程安全返回 `ProcessLoggerStats{router, destinations}`，按 module×process 提供 `RouteKind`、`FlatFileSink::Stats`（写入量、压缩数、活跃/配额占用等）与 `MmapSinkStats`；句柄持有原管线目的地，替换默认 Logger 后仍可读取。
+- `log::SetupProcessLogger(ProcessLoggerOptions)`：一步安装——设置进程名、按 `routes`（`RouteSpec{process, module_name, modules, kind, file|mmap|flat}`）建目的地并挂成 `RouterSink`；未命中记录写 `<directory>/<default_module>.<process>.<date>.<seq>.log`（`default_module` 为空则不设兜底）。`kind = RouteKind::kFlat` 走平铺配额布局，`directory`/`module`/`process` 留空时分别继承 `ProcessLoggerOptions::directory`、`module_name`（或 `modules` 首个前缀去掉尾部 `.`/`/`/`:`）、当前进程名；规则表可多进程共用，`process` 非空且不等于本进程名的规则在安装时直接跳过。v5.86 起返回 `Result<ProcessLoggerHandle>`：`handle.stats()` 线程安全返回 `ProcessLoggerStats{router, destinations}`，按 module×process 提供 `RouteKind`、`FlatFileSink::Stats`（写入量、压缩数、活跃/配额占用等）与 `MmapSinkStats`；`handle.Flush()` 一次刷新所有 AsyncSink 与底层压缩队列；句柄持有原管线目的地，替换默认 Logger 后仍可读取。异步压缩线程为懒启动，只有实际发生配额回收压缩时才创建后台线程。
 
 ```cpp
 #include <uvpp/observability/log_route.h>

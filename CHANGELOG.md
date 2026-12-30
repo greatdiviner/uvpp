@@ -24,6 +24,24 @@
 - signaling 的 TLV 体**一个字节都没动**：所有 S6/S6b 用例无需改动；整体迁移留给 L1（`SignalingPacket`）那一批。
 - 位表不统一：改动任一边的位号都是破坏性变更，映射表写在 `signaling_wire_proto.h` 头注释里。
 
+## 5.86.1 — 2026-12-30
+
+### 性能：日志热路径与异步队列优化 + 竞品基准报告
+
+- **`Logger::Log` 进程号缓存**：热路径不再每条日志调用 `uv_os_getpid()`；POSIX 下缓存 PID 并在
+  `pthread_atfork` 子进程回调清空，避免 fork 后沿用父进程 PID。直接 MemorySink/空 Sink 路径从约
+  260 ms/1M 条降到约 40 ms/1M 条（本机约 25M QPS）。
+- **`CopyRecordInto(const Record&, StoredRecord&)`**：复用目标 `StoredRecord` 已有的字符串容量，
+  只复制内容，供异步队列按槽复用，减少每条日志的临时分配/释放。
+- **`AsyncSink` 分块队列与记录池**：生产者按 32 条一块（`Chunk`）挂在 deque 上，锁内只切换/移动
+  块指针并直接 `CopyRecordInto` 到槽位，不再每条日志拷贝到 `std::deque<StoredRecord>`；消费完的块
+  清空字符串保留容量并回收到上限 64 块的对象池。入队不再每条 `notify_one`：用 `pushed` 原子计数
+  唤醒，worker 先 `try_lock` + `pause` 自旋再退避阻塞，显著降低 VM/跨核锁护送与 futex 唤醒开销。
+  200k 条异步文件/回调场景从秒级降到百毫秒级（视宿主机噪声，回调路径约 3–6M QPS 入队）。
+- **新增 `docs/LOG-BENCHMARK.md`**：记录本日志模块与 spdlog / quill / fmtlog 在同步、异步、
+  多线程、空 Sink、平铺配额 + gzip 归档、Mmap 各场景的对比方法、环境适配（VM 时钟/`rdtsc` 陷阱）
+  与多轮中位数结果。
+
 ## 5.86.0 — 2026-12-30
 
 ### 新增：日志平铺布局增强（异步压缩 / gzip / Mmap 平铺 / 运行期统计句柄）
@@ -50,8 +68,12 @@
   句柄持有各目的地共享指针，替换默认 Logger 后仍可读取。`RouterSink::Flush` 与
   `AsyncSink::Flush` 现在都会刷新内层 `FlatFileSink` / `AsyncSink` / `MmapSink`，保证 Flush 后
   归档完成可观察。
+- **懒启动压缩线程与句柄 Flush**：`FlatFileSink` 的异步压缩线程只在首次产生压缩任务时启动，
+  未触发配额回收的 Sink 不占用后台线程；`ProcessLoggerHandle` 新增 `Flush()`，一次刷新管线内
+  所有 AsyncSink 队列与 FlatFileSink 后台压缩队列。
+- **批量写入与 IO 缓冲**：`FileSink::WriteBatch` / `FlatFileSink::WriteBatch` 一次加锁、连续格式化多条记录并为整批只做一次 `fflush`（滚动/配额仍按条执行）；`FileSink::Options::io_buffer_bytes`（默认 64 KiB，0 用 libc 默认）为每个文件设置 stdio 全缓冲，减少 write 系统调用；`AsyncSink` 后台线程每次最多批量出队 64 条，内层是 `FileSink`/`FlatFileSink` 时走 `WriteBatch`，统计仍精确到条；`MmapSink::Write` 复用 thread-local 帧缓冲、归档解析预留输出容量，消除每条日志的临时堆分配。
 - 测试：`tests/unit/observability/test_log_route.cc` 新增 gzip 归档、异步压缩排空、
-  Mmap 平铺配额归档及 SetupProcessLogger 统计句柄用例（共 16 个 log_route 用例）。
+  Mmap 平铺配额归档及 SetupProcessLogger 统计句柄用例（共 17 个 log_route 用例，含 `batch_write_and_async_sink_batching` 覆盖 FileSink/FlatFileSink 批量写与 AsyncSink 批量出队）。
 
 ## 5.82.0 — 2026-12-30
 

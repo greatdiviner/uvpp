@@ -341,6 +341,10 @@ struct ProcessLoggerHandle::Impl {
 ProcessLoggerHandle::ProcessLoggerHandle(std::shared_ptr<Impl> impl) noexcept
     : impl_(std::move(impl)) {}
 
+void ProcessLoggerHandle::Flush() const noexcept {
+  if (impl_ != nullptr && impl_->router != nullptr) impl_->router->Flush();
+}
+
 ProcessLoggerStats ProcessLoggerHandle::stats() const {
   ProcessLoggerStats out;
   if (impl_ == nullptr) return out;

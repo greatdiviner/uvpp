@@ -180,6 +180,8 @@ class UVPP_API ProcessLoggerHandle {
   /// 读取当前 RouterSink 总统计 + 各 module×process 目的地统计（写入量、压缩数、
   /// 活跃/配额占用等）。
   ProcessLoggerStats stats() const;
+  /// 刷新管线内全部目的地（含 AsyncSink 队列与 FlatFileSink 后台压缩队列）。
+  void Flush() const noexcept;
 
  private:
   struct Impl;

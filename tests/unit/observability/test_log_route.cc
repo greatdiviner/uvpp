@@ -347,7 +347,7 @@ UVPP_TEST(log_route, setup_process_logger_routes_process_and_module) {
   CHECK_EQ(UVPP_LOG_INFO("msg.push", "m-line"), 0);
   CHECK_EQ(UVPP_LOG_INFO("live.room", "l-line"), 0);
 
-  if (auto* router = dynamic_cast<RouterSink*>(Default().sink())) router->Flush();
+  handle.Flush();  // 通过句柄刷新所有 AsyncSink 与底层 FlatFileSink
 
   const ProcessLoggerStats live = handle.stats();
   CHECK_EQ(live.router.routed, std::uint64_t{2});
@@ -816,6 +816,127 @@ UVPP_TEST(log_route, flat_file_sink_async_compression_drains_on_flush_and_close)
     ++files;
   }
   CHECK_EQ(files, std::size_t{4});  // 2 活跃 .log + 2 保留 .log.gz
+  RemoveDir(root);
+  CHECK_TRUE(SetProcessName("main"));
+}
+
+UVPP_TEST(log_route, batch_write_and_async_sink_batching) {
+  const auto root = UniqueDir("batch");
+  CHECK_TRUE(SetProcessName("worker"));
+
+  // FileSink::WriteBatch：一次锁、一次 flush，多条输出完整。
+  {
+    FileSink::Options options;
+    options.path = (root / "file" / "batch.log").string();
+    options.pattern = "{message}";
+    options.io_buffer_bytes = 8192;
+    auto file = FileSink::Create(options);
+    CHECK_TRUE(file);
+    if (!file) return;
+    std::vector<std::string> msgs;
+    std::vector<Record> records;
+    msgs.reserve(100);
+    records.reserve(100);
+    for (int i = 0; i < 100; ++i) {
+      msgs.push_back("file-batch-line-" + std::to_string(i));
+      Record record{};
+      record.level = Level::kInfo;
+      record.tag = "conn.a";
+      record.timestamp_ns = 1000 + static_cast<std::uint64_t>(i);
+      record.message = msgs.back();
+      records.push_back(record);
+    }
+    CHECK_EQ((*file)->WriteBatch(records), 0);
+    (*file)->Flush();
+    const std::string text = ReadFile(root / "file" / "batch.log");
+    std::size_t newlines = 0;
+    for (char c : text) newlines += c == '\n' ? 1 : 0;
+    CHECK_EQ(newlines, std::size_t{100});
+    CHECK_TRUE(text.find("file-batch-line-99") != std::string::npos);
+    CHECK_TRUE(text.find("file-batch-line-0") != std::string::npos);
+  }
+
+  // FlatFileSink::WriteBatch：仍然按条执行轮转/配额，批量 flush。
+  {
+    FlatFileSink::Options options;
+    options.directory = (root / "flatbatch").string();
+    options.module = "a";
+    options.process = "b";
+    options.file_bytes = 512;
+    options.quota_bytes = 2048;
+    options.compress_old = true;
+    options.archive_format = ArchiveFormat::kGzip;
+    options.file.pattern = "{message}";
+    options.file.flush_each = true;
+    options.file.io_buffer_bytes = 8192;
+    auto flat = FlatFileSink::Create(options);
+    CHECK_TRUE(flat);
+    if (!flat) return;
+    std::vector<std::string> msgs;
+    std::vector<Record> records;
+    msgs.reserve(50);
+    records.reserve(50);
+    for (int i = 0; i < 50; ++i) {
+      msgs.push_back("flat-batch-line-" + std::to_string(i));
+      Record record{};
+      record.level = Level::kInfo;
+      record.tag = "conn.a";
+      record.timestamp_ns = 1000 + static_cast<std::uint64_t>(i);
+      record.message = msgs.back();
+      records.push_back(record);
+    }
+    CHECK_EQ((*flat)->WriteBatch(records), 0);
+    (*flat)->Flush();
+    const FlatFileSink::Stats stats = (*flat)->stats();
+    CHECK_EQ(stats.written, std::uint64_t{50});
+    CHECK_EQ(stats.failed, std::uint64_t{0});
+    CHECK_EQ(stats.pending_compressions, std::uint64_t{0});
+    CHECK_TRUE(stats.active_files >= 1);
+    CHECK_TRUE(stats.active_bytes <= 2048);
+    (*flat)->Close();
+  }
+
+  // AsyncSink 批量出队 + 批量写入内层 FlatFileSink。
+  {
+    FlatFileSink::Options options;
+    options.directory = (root / "asyncbatch").string();
+    options.module = "a";
+    options.process = "b";
+    options.file_bytes = 2048;
+    options.quota_bytes = 8192;
+    options.compress_old = true;
+    options.archive_format = ArchiveFormat::kZip;
+    options.file.pattern = "{message}";
+    auto flat = FlatFileSink::Create(options);
+    CHECK_TRUE(flat);
+    if (!flat) return;
+    AsyncSink::Options async_options;
+    async_options.capacity = 1024;
+    async_options.overflow = AsyncSink::Overflow::kBlock;
+    auto async = AsyncSink::Create(*flat, async_options);
+    CHECK_TRUE(async);
+    if (!async) return;
+    Logger logger(Level::kTrace);
+    logger.SetSink(*async);
+    for (int i = 0; i < 200; ++i) {
+      CHECK_EQ(logger.Info("conn.a", "async-batch-line-" + std::to_string(i)), 0);
+    }
+    (*async)->Flush();
+    const AsyncSink::AsyncStats async_stats = (*async)->stats();
+    CHECK_EQ(async_stats.enqueued, std::uint64_t{200});
+    CHECK_EQ(async_stats.written, std::uint64_t{200});
+    CHECK_EQ(async_stats.dropped, std::uint64_t{0});
+    CHECK_EQ(async_stats.failed, std::uint64_t{0});
+    const FlatFileSink::Stats flat_stats = (*flat)->stats();
+    CHECK_EQ(flat_stats.written, std::uint64_t{200});
+    CHECK_EQ(flat_stats.failed, std::uint64_t{0});
+    CHECK_EQ(flat_stats.pending_compressions, std::uint64_t{0});
+    CHECK_TRUE(flat_stats.active_files >= 1);
+    CHECK_TRUE(flat_stats.active_bytes <= 8192);
+    (*async)->Close();  // 关闭 AsyncSink 后再关闭内层
+    (*flat)->Close();
+  }
+
   RemoveDir(root);
   CHECK_TRUE(SetProcessName("main"));
 }

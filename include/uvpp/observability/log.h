@@ -316,6 +316,9 @@ struct StoredRecord {
 
 /// 拷贝一条记录（含全部字段与上下文字符串）为自持形式；异步 Sink/回调使用。
 UVPP_API StoredRecord CopyRecord(const Record& record);
+/// 把记录复制进已存在的 StoredRecord（复用其字符串容量与字段缓冲）；
+/// CopyRecordInto 先覆盖全部字段，不依赖输入 out 的旧值。
+UVPP_API void CopyRecordInto(const Record& record, StoredRecord& out);
 
 class UVPP_API MemorySink : public Sink {
  public:
