@@ -2127,7 +2127,12 @@ if(UVPP_BUILD_TESTS)
       target_sources(uvpp_tests PRIVATE tests/unit/registry/test_registry_wire_proto.cc
                                        tests/unit/config/test_config_wire_proto.cc
                                        tests/unit/pcdn/test_index_wire_proto.cc
-                                       tests/unit/pcdn/test_deploy_heat_wire_proto.cc)
+                                       tests/unit/pcdn/test_deploy_heat_wire_proto.cc
+                                       tests/unit/signaling/test_signaling_wire_proto.cc)
+      if(UVPP_RPC)
+        # rpc 帧的 Envelope payload（P5）只在 rpc 模块和统一编码都开时才存在。
+        target_sources(uvpp_tests PRIVATE tests/unit/rpc/test_rpc_envelope.cc)
+      endif()
     endif()
   endif()
   target_link_libraries(uvpp_tests PRIVATE uvpp)

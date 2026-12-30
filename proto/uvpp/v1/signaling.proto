@@ -1,0 +1,31 @@
+// uvpp.v1 signaling 外层（docs/PLAN-PROTOBUF.md §5 P5）。
+//
+// signaling 自己的帧头（version/type/flags/seq/ack/request_id）在对外收敛时被拆成两半：
+// "谁去哪" 那部分交给 uvpp.v1.EnvelopeHeader（module / msg_type / seq / request_id / flags），
+// 只对 signaling 有意义的那部分留在本消息里（协议版本、ack 序号、原始位、TLV 体）。
+//
+// 关键取舍：**原始 flags 也照存一份**。外层的 envelope_flags 是"给网关/限流/审计看"的
+// 语义映射，位位置与 signaling 自己的 flags 不同（详见 signaling_wire_proto.h 的映射表）；
+// 权威值仍是本消息的 flags——这样往返保真，未知位也不会在转一圈之后丢掉。
+//
+// Frozen contract: field numbers are append-only, checked by
+// scripts/ci/check_proto_frozen.py against proto/lock/signaling.lock.
+
+syntax = "proto3";
+
+package uvpp.v1;
+
+option optimize_for = LITE_RUNTIME;
+
+// signaling 帧里"不属于统一信封"的那部分。
+message SignalingFrame {
+  // signaling::kProtocolVersion（当前 1）。外层 wire_version 是协议层版本，两者不同。
+  uint32 protocol_version = 1;
+  // 被确认的 seq（signaling 的 ack 号）。
+  uint32 ack = 2;
+  // signaling::flags 原始位（bit0 reliable、bit1 ack_requested、bit2 response、
+  // bit3 control、bit4 encrypted）——权威值，往返保真。
+  uint32 flags = 3;
+  // 原始 TLV 体，本层不解释。
+  bytes body = 4;
+}

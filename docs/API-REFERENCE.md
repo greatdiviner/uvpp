@@ -2418,6 +2418,25 @@ SET uvpp:config:doc:<ns>:<key> <0x00 || v1::ConfigCacheValue> PX <ttl>
 用例：`tests/unit/registry/test_registry_wire_proto.cc`（6 项）、`tests/unit/config/test_config_wire_proto.cc`（6 项），
 仅 `UVPP_WIRE_PROTOBUF=1` 时编入 `uvpp_tests`。
 
+### 消息编码：signaling 外层 + rpc payload（P5，`UVPP_WIRE_PROTOBUF`）
+
+**signaling**（`include/uvpp/signaling/signaling_wire_proto.h`）— 一帧 → `uvpp.v1.Envelope(module=MODULE_SIGNALING)`：
+
+| 接口 | 说明 |
+| --- | --- |
+| `EncodeSignalingEnvelope(const Envelope&)` | `type`→`msg_type`、`seq`/`request_id` 直传；signaling 专有头字段进 `SignalingFrame`（payload）；`body` > `kDefaultMaxMessageBytes` → `UV_EMSGSIZE` |
+| `DecodeSignalingEnvelope(std::string_view)` | 其它 module → `UV_ENOTSUP`；`msg_type > 0xFF` / 非 `SignalingFrame` 载荷 → `UV_EPROTO`；`seq`/`request_id`/`flags` 超 32/8 位 → `UV_EPROTO`（不静默截断）；未知 `msg_type` **保留**（交给上层回 `kUnsupported`） |
+| `ToEnvelopeFlags` / `FromEnvelopeFlags` | 两张冻结位表的逐位映射；`kEncrypted=0x10` 无对应位，由 `SignalingFrame.flags` 保真 |
+
+**rpc**（`include/uvpp/rpc/rpc_envelope.h`，需 `UVPP_RPC=ON && UVPP_WIRE_PROTOBUF=ON`）：
+
+| 接口 | 说明 |
+| --- | --- |
+| `SetEnvelopePayload(Frame*, const CallEnvelope&, body)` | 把 body 封成 `Envelope` 放进 `frame.payload`；`request_id` 取 `frame.id`；响应帧自动置 `kResponse` 并把 `Frame::status` 镜像进 `header.status`；`module`/`msg_type` 缺失或 `trace_id` 超长 → `UV_EINVAL` |
+| `GetEnvelopePayload(const Frame&)` | `UV_EPROTO`（坏字节）/ `UV_ENOTSUP`（版本、编码、未知 module）/ `UV_EINVAL`（头非法） |
+
+UVR1 的 24 字节头与 `method` 字符串**不变**：前者是分帧/取消语义，后者是日志与路由坐标。
+
 ### 消息编码：deploy / heat（P4，`UVPP_WIRE_PROTOBUF`，默认 ON）
 
 **deploy**（`include/uvpp/pcdn/resource/deploy_wire_proto.h`）— 资源面信封的 payload 值：

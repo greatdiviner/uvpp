@@ -1,0 +1,6 @@
+package uvpp.v1
+message SignalingFrame
+  protocol_version uint32 1
+  ack uint32 2
+  flags uint32 3
+  body bytes 4

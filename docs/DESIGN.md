@@ -6054,3 +6054,22 @@ RequestId | Status | PayloadLength`），与其它控制面服务各写一套信
 
 **P4 没碰 `rpc.h` 的 push/pull 容器**：那是 UVR1 帧，和 signaling 共用改动面，留到 P5 一起换，
 省一次全量回归。本批换的是 deploy 的**内容**，P5 换的是它的**容器**。
+
+### v5.87.0：signaling 外层与 rpc payload 收敛到统一信封（PLAN-PROTOBUF §5 P5）
+
+**signaling**：把 `signaling::Envelope`（帧头 version/type/flags/seq/ack/request_id）拆成两半——
+"谁去哪"交给 `uvpp.v1.EnvelopeHeader`，signaling 专有的剩料（协议版本、ack 号、原始 flags、TLV 体）
+进 `SignalingFrame`。TLV 体一个字节不动，`Fields()` 之后的 12 个 op 与全部 S6/S6b 用例原样工作。
+
+两张 flags 位表位号交叉（signaling `kReliable=0x01` / `kAckRequested=0x02` / `kResponse=0x04`，
+统一信封 `kAckRequired=0x01` / `kResponse=0x02` / `kReliable=0x04`），都冻结了，
+所以是逐位映射而不是整字拷贝；`kEncrypted` 无对应位，用 `SignalingFrame.flags` 保真。
+对外层 `msg_type` 宽容（≤0xFF 一律保留）：signaling 允许 0x80 起的业务扩展，
+未知类型应让上层回 `kUnsupported` 让客户端降级，而不是在传输层拒帧——这点和资源面（P3b，闭集，未知即
+`UV_ENOTSUP`）有意不同。
+
+**rpc**：UVR1 的 24 字节头不动（分帧、请求/响应配对、取消帧、并发上限都是传输层职责，
+搬进信封会让"取消一个还没 decode 的帧"变得不可能），换的是 payload：从 opaque bytes 变成
+`Envelope`，于是所有走 rpc 的服务自动拿到 module / msg_type / trace_id / 状态码。
+`method` 字符串保留：它是日志坐标，与信封的协议坐标并存。响应帧额外把 `Frame::status` 镜像进
+`header.status`，业务侧读一处就够；传输层前 4 字节状态位不动（UVR1 契约）。

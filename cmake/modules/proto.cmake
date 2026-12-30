@@ -31,7 +31,8 @@ if(UVPP_PROTOBUF)
     uvpp/v1/config.proto
     uvpp/v1/index.proto
     uvpp/v1/deploy.proto
-    uvpp/v1/heat.proto)
+    uvpp/v1/heat.proto
+    uvpp/v1/signaling.proto)
 
   # Every schema path (also used as DEPENDS so any schema edit regenerates all
   # outputs; the set is tiny and protoc takes milliseconds).
@@ -78,4 +79,6 @@ set(UVPP_PROTO_WIRE_SOURCES
   src/config/wire_proto.cc
   src/pcdn/resource/wire_proto.cc
   src/pcdn/resource/deploy_wire_proto.cc
-  src/pcdn/resource/heat_wire_proto.cc)
+  src/pcdn/resource/heat_wire_proto.cc
+  src/signaling/signaling_wire_proto.cc
+  src/rpc/rpc_envelope.cc)

@@ -6,4 +6,5 @@
 
 #pragma once
 
+#include <uvpp/rpc/rpc_envelope.h>
 #include <uvpp/rpc/rpc.h>

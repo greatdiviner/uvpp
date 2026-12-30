@@ -185,8 +185,8 @@ class MessageRegistry {
 | `index`（S3） | 自定义信封（Magic `0x5550` + MessageType + RequestId + Status + TLV payload）；值编码 `EncodeBlockEntry/FileMeta/ReplicaInfo`（u16 tag + u32 len 定长 TLV） | `index.proto` 值消息 + `Envelope(module=index)` 承载控制消息；**piece 负载保持裸字节**（不二次封装） | P3a ✅ 5.83.0（值）/ P3b ✅ 5.84.0（控制消息）|
 | `heat`（S4） | 上报走资源面信封；聚合落 PG（SQL 表不变） | `heat.proto` 上报/查询消息；PG 表结构不动 | P4 ✅ 5.85.0 |
 | `deploy`（S5） | 任务 payload 走资源面信封 TLV；push/pull 走 `rpc.h` UVR1 | `deploy.proto` 请求/响应 + heat 上报；push/pull 的 payload 换成 `Envelope`（推迟到 P5） | P4 ✅ 5.85.0 |
-| `signaling`（S6/S6b/L1） | 对外：Protobuf `SignalingPacket`（L1 计划）；库内：`Envelope` + varint TLV | 对外收敛为 `module=signaling` 的 `Envelope`；库内信封保留（L1 的 Access 转换层） | P5（复用 P1 公共层） |
-| `rpc.h`（UVR1） | 24 B 头 + method 字符串 + opaque payload | 头保留（分帧/取消语义），**payload 定为 `Envelope`**；method 字符串保留兼容 | P5 |
+| `signaling`（S6/S6b/L1） | 自造帧头（version/type/flags/seq/ack/request_id）+ varint TLV 体 | 对外帧换成 `module=signaling` 的 `Envelope`，signaling 专有头字段收进 `SignalingFrame`（`signaling.proto`），**TLV 体不动**；两张 flags 位表逐位映射 | P5 ✅ 5.87.0 |
+| `rpc.h`（UVR1） | 24 B 头 + method 字符串 + opaque payload | 头保留（分帧/取消语义），**payload 定为 `Envelope`**；method 字符串保留兼容 | P5 ✅ 5.87.0 |
 | `p2p` 协商（UVNP v2） | `p2p_wire.h` proto3 子集（已 protobuf） | 编解码收口到 `uvpp::proto`（不再自带一份 varint），**线格式不变** | P1 |
 | `stun`（S7） | STUN 是 RFC 5389 标准线格式 | **不改**；服务内部 RPC 与指标用统一层 | — |
 | `uvppd`（S8/L9） | 无协议（进程外壳） | 内部角色间调用的 payload 用统一层 | P6 |
@@ -206,10 +206,10 @@ class MessageRegistry {
 | **P3a** ✅ 5.83.0 | `pcdn::resource` **值编码**切 protobuf（`BlockEntry`/`FileMeta`，副本骑在旧 TLV 的 `0x00FF` 字段上，双写双读） | `proto/uvpp/v1/index.proto`、`src/pcdn/resource/redis_index.cc`、`include/uvpp/pcdn/resource/wire_proto.h` + `.cc`、测试 | 值往返、副本 optional 保留、旧值双读、4 MiB 上限生效；S3 用例全绿；`WIRE=OFF` 字节不变 |
 | **P3b** ✅ 5.84.0 | **控制消息**切 protobuf：`resource_protocol.h` 信封退化为 `uvpp.v1.Envelope(module=MODULE_INDEX)` 的薄封装，`MessageType`→`msg_type`、`Status`→`status` 按数值直传 | `resource_protocol.{h,cc}`、测试 | 控制消息往返、**piece 裸负载不变**、`PeekHeader` 对版本宽容；S3 既有用例全绿 |
 | **P4** ✅ 5.85.0 | `heat` + `deploy`：部署请求/响应、heat 上报、heat 分片元数据切 protobuf（副本骑 `0x00FF` / HASH 的 `v2` 字段） | `proto/uvpp/v1/{heat,deploy}.proto`、`deploy_wire_proto.{h,cc}`、`heat_wire_proto.{h,cc}`、`src/pcdn/resource/{deploy,heat_redis_staging}.cc`、测试 | S4/S5 用例全绿；老节点仍能读旧字段；副本超 64 KiB 不追加 |
-| **P5** | `signaling` 对外层收敛 + `rpc.h` payload 换成 `Envelope` | `proto/uvpp/v1/signaling.proto`、`src/signaling/access_session.cc`（L3 内）、`src/rpc/*`、测试 | L1/L3 用例全绿；`rpc` 的 method 兼容用例；旧 `SignalingPacket` 解码器保留一届 |
+| **P5** ✅ 5.87.0 | `signaling` 对外层收敛 + `rpc.h` payload 换成 `Envelope` | `proto/uvpp/v1/signaling.proto`、`signaling_wire_proto.{h,cc}`、`rpc_envelope.{h,cc}`、测试 | signaling 帧往返（TLV 体不动、未知 type 保留、异构 module 拒）；`rpc` method 字符串共存；旧帧解码器原样保留 |
 | **P6** | `uvppd` 内部角色调用 + 旧编码退役 + 文档收尾 | `apps/uvppd/`、CHANGELOG 退役条目、`docs/PROTOBUF.md` 汇总表、`ARCH` 一章 | 全仓只剩 `uvpp::proto` 一套编解码；`grep -r "EncodeVarint\|tlv::Writer" src/` 无业务侧命中 |
 
-依赖：P1 → P2/P3a（可并行）→ P3b → P4 → P5 → P6。每批固定动作不变（三树全量测试 + 层检查 + 头卫哨 +
+依赖：P1 → P2/P3a（可并行）→ P3b → P4 → P5 ✅ → P6。每批固定动作不变（三树全量测试 + 层检查 + 头卫哨 +
 文档 + 版本抬 MINOR + fetch/rebase/push）。
 
 ---
@@ -542,3 +542,42 @@ class MessageRegistry {
   判定；编码里再存一份状态位只会制造两个真相。
 - **未知 `DeployType` 在 protobuf 侧报 `UV_ENOTSUP`**（与 registry/index 同一条规则），
   而旧 TLV 侧报 `UV_EINVAL`；两种情况都拒，不降级成默认值。
+
+### P5（v5.87.0，2026-12-30）signaling 外层 + rpc payload
+
+**交付物**
+
+- schema：`proto/uvpp/v1/signaling.proto` 的 `SignalingFrame { protocol_version, ack, flags, body }`——
+  只装"统一信封放不下的 signaling 专有头字段"，`body` 仍是原始 varint TLV。锁文件增至 8 份。
+- `include/uvpp/signaling/signaling_wire_proto.h` + `src/signaling/signaling_wire_proto.cc`：
+  `EncodeSignalingEnvelope`/`DecodeSignalingEnvelope`/`EncodeSignalingEnvelopeBytes` +
+  `ToEnvelopeFlags`/`FromEnvelopeFlags`。由 `<uvpp/signaling.h>` 条件纳入。
+- `include/uvpp/rpc/rpc_envelope.h` + `src/rpc/rpc_envelope.cc`：
+  `SetEnvelopePayload(Frame*, CallEnvelope, body)` / `GetEnvelopePayload(const Frame&)`。
+  `CallEnvelope` 带 `module`/`msg_type`/`trace_id`/`seq`/`flags`。由 `<uvpp/rpc.h>` 条件纳入。
+  只在 `UVPP_RPC=ON && UVPP_WIRE_PROTOBUF=ON` 时参与构建。
+- 测试：`tests/unit/signaling/test_signaling_wire_proto.cc`（8 项）、
+  `tests/unit/rpc/test_rpc_envelope.cc`（5 项，仅 rpc + wire 都开时编入）。
+- CMake：schema 清单加 `signaling.proto`，`UVPP_PROTO_WIRE_SOURCES` 加两个新 `.cc`；
+  `check_layers.py` 给 `signaling`/`rpc` 加 `proto` 依赖、`proto` 模块清单加 `signaling`。
+
+**与 §6 计划表的偏差（以落地实现为准）**
+
+- **signaling 只换外层，不换 TLV 体**。计划表写的 `src/signaling/access_session.cc`（L3 内）暗示要把
+  会话内核也切过去；实际做法是把 `signaling::Envelope`（帧头）与 `uvpp.v1.Envelope`（外层）
+  用一对纯函数互转，`body` 原样透传。理由：signaling 的 TLV 体有 60+ 个 tag 被 12 个 op 共享，
+  整体迁移是 L1 那一批（`SignalingPacket`）的事；本轮只需要"对外只有一套信封"这件事成立，
+  网关/限流/审计因此不必认识第二套帧格式。所有 S6/S6b 用例因此一条也不需要改。
+- **两张 flags 位表逐位映射，不统一位号**。signaling 的 `kReliable=0x01`、`kAckRequested=0x02`、
+  `kResponse=0x04`，统一信封是 `kAckRequired=0x01`、`kResponse=0x02`、`kReliable=0x04`——
+  位 0 和位 2 的语义正好交叉。两张表都已冻结、`envelope.proto` 的注释写明 bit 含义，
+  为了"看起来一致"去改任何一边都是破坏性变更。所以映射表写在头文件里，逐位搬运；
+  `kEncrypted=0x10` 在统一信封里没有对应位，`SignalingFrame.flags` 存原始值保真往返。
+- **signaling 侧对外层 `msg_type` 宽容，与 P3b 有意不同**。signaling 协议允许业务扩展类型
+  （0x80 起），未知类型由上层回 `Status::kUnsupported` 让客户端降级；资源面（P3b）的 `msg_type`
+  是闭集，未知即 `UV_ENOTSUP`。只有 `msg_type > 0xFF` 才拒（`Envelope::type` 是 `uint8_t`，超了没法保真）。
+- **rpc 的 `method` 字符串保留**。它是 rpc 层的日志/路由坐标（"谁在调谁"），与信封里的
+  `module + msg_type` 是两套坐标：前者给人看，后者给协议演进用。删掉它换不来任何字节收益，
+  却会让现有 `Client::Call("registry.Lookup")` 的调用点全部改写。
+- **`Frame::status` 与 `header.status` 双写**（仅响应帧）。传输层状态位（响应 payload 前 4 字节）
+  不动，因为那是 UVR1 的既有契约；信封里镜像一份是为了让业务侧读一处就够。

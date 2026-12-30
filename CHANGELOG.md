@@ -1,3 +1,29 @@
+## 5.87.0 — 2026-12-30
+
+### 新增
+
+- **signaling 对外帧收敛为 `uvpp.v1.Envelope`（P5，`docs/PLAN-PROTOBUF.md` §5/§6）**
+  - schema：`proto/uvpp/v1/signaling.proto` 的 `SignalingFrame { protocol_version, ack, flags, body }`——
+    只装统一信封放不下的 signaling 专有头字段，`body` 仍是原始 varint TLV。锁文件增至 8 份。
+  - `include/uvpp/signaling/signaling_wire_proto.h` + `src/signaling/signaling_wire_proto.cc`：
+    `EncodeSignalingEnvelope` / `DecodeSignalingEnvelope` / `EncodeSignalingEnvelopeBytes` +
+    `ToEnvelopeFlags` / `FromEnvelopeFlags`。module 固定 `MODULE_SIGNALING`，`msg_type` 直传帧类型。
+  - 两张 flags 位表**逐位映射**（signaling `kReliable=0x01` ↔ envelope `kReliable=0x04` 等，位号交叉），
+    `kEncrypted` 在统一信封里没有对应位，靠 `SignalingFrame.flags` 存原始值保真。
+- **`rpc.h` 的 payload 定为 `Envelope`（P5）**
+  - `include/uvpp/rpc/rpc_envelope.h` + `src/rpc/rpc_envelope.cc`：
+    `SetEnvelopePayload(Frame*, CallEnvelope, body)` / `GetEnvelopePayload(Frame&)`；
+    24 字节 UVR1 头与 `method` 字符串保留（分帧/取消/日志可读性各司其职）。
+  - 只在 `UVPP_RPC=ON && UVPP_WIRE_PROTOBUF=ON` 时参与构建。
+- 测试：`tests/unit/signaling/test_signaling_wire_proto.cc`（8 项）、
+  `tests/unit/rpc/test_rpc_envelope.cc`（5 项）。
+- `check_layers.py`：`signaling` / `rpc` 增加 `proto` 依赖，`proto` 模块清单加 `signaling`。
+
+### 注意
+
+- signaling 的 TLV 体**一个字节都没动**：所有 S6/S6b 用例无需改动；整体迁移留给 L1（`SignalingPacket`）那一批。
+- 位表不统一：改动任一边的位号都是破坏性变更，映射表写在 `signaling_wire_proto.h` 头注释里。
+
 ## 5.86.0 — 2026-12-30
 
 ### 新增：日志平铺布局增强（异步压缩 / gzip / Mmap 平铺 / 运行期统计句柄）
