@@ -1,3 +1,28 @@
+## 6.5.0 — 2026-12-31
+
+### 日志性能：活动 trace 的记录复用 TLS Record、`trace_id` 渲染不再每行分配
+
+6.4.0 只覆盖了“有上下文但无活动 trace”的记录；启用分布式追踪（`SpanScope`/`trace::Scope`）后，日志仍整体
+退回通用路径：每条在栈上清零 272 字节 `Record`、并为 span/parent 各做一次 `SpanId::ToHex()` 的 `std::string`
+分配，`JsonFormatter` 里 `trace_id` 也要 `TraceId::ToHex()` 再分配一次。
+
+- **活动 trace 也复用 TLS Record**：`Logger::LogSlow` 的复用条件放宽为“无调用点字段且无上下文字段”，
+  span/parent 的继承（`LogContext` 显式值优先、否则取 `trace::CurrentSpanContext()` 且 trace 必须匹配）
+  改为写进 TLS 槽内的 `char[32]/char[16]/char[16]` 缓冲，不再每行构造两个 `std::string`。
+- **`JsonFormatter` 的 `trace_id` 改用栈缓冲**：新增 `HexTraceIdInto()`，otel 分支与文本模板 `{trace}`
+  都直接渲染 32 位小写十六进制到调用方缓冲；`{trace}` 的 `spec.short_flag`（末 8 位）语义不变。
+- **基准（200k×32B、2 vCPU、`/dev/shm`、`fastclock.so`、每轮前清空 `/dev/shm/lb-opt-*`，
+  新旧两个二进制交替 A/B，4 组中位）**：
+  - 活动 trace + 默认文本模板：37.6 ms → **28.0 ms（-25%）**；
+  - 活动 trace + JSON `minimal`：81.8 ms → **64.3 ms（-21%）**；
+  - 同轮无 trace 对照（`real_minimal`）：28.6 ms → 28.2 ms（持平，改动不影响无 trace 路径）。
+- **为什么停在这里（量化论证）**：三个 trace 档位的输出字节数分别为 124.8 / 208.3 / 273.3 字节每行，
+  对应 loop 时间 29.1 / 48.0 / 62.9 ms，即 **858 / 868 / 869 MB/s 的同一常数**。也就是说 trace 场景的
+  慢完全来自“记录更长”，不是分支问题；这条路径已经由“格式化 + 写入”的每字节成本决定（约 1.16 ns/字节，
+  其中 `memcpy` 只占 8% 左右）。继续压只能改输出格式语义（用户要求保持 JSON 字段集）或再写一套直写
+  WAL 环的 JSON 格式化入口（预估 5–8%，低于 2 vCPU 的噪声地板，暂不做）。
+- **测试**：`uvpp_tests log` 81/81、`log_template` 17/17、`log_route` 23/23、`coro` 44/44、`version` 12/12。
+
 ## 6.4.0 — 2026-12-31
 
 ### 日志性能：带 `LogContext` 的记录复用 TLS Record、文本走无锁快路径、JSON 通用路径复用头部前缀

@@ -31,6 +31,20 @@ inline constexpr char kDigits2[] =
     "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
     "8081828384858687888990919293949596979899";
 
+/// 把 128 位 trace id 渲染成 32 位小写十六进制到调用方缓冲，避免 `ToHex()` 的每行一次分配。
+constexpr std::string_view HexTraceIdInto(char* out, trace::TraceId id) noexcept {
+  constexpr char kHex[] = "0123456789abcdef";
+  const std::uint64_t parts[2] = {id.hi, id.lo};
+  for (int p = 0; p < 2; ++p) {
+    std::uint64_t v = parts[p];
+    for (int i = 15; i >= 0; --i) {
+      out[p * 16 + i] = kHex[v & 0xF];
+      v >>= 4;
+    }
+  }
+  return std::string_view(out, 32);
+}
+
 class Writer {
  public:
   Writer(std::span<char> out, std::size_t limit, bool soft_limit)
@@ -1121,8 +1135,8 @@ void RenderFieldTo(Writer* out, const Record& record, const Segment& seg,
         else out->Append("-");
         return;
       }
-      const std::string hex = record.trace_id.ToHex();
-      std::string_view sv(hex);
+      char trace_hex[32];
+      std::string_view sv = HexTraceIdInto(trace_hex, record.trace_id);
       if (spec.short_flag && sv.size() > 8) sv.remove_prefix(sv.size() - 8);
       out->Append(sv);
       return;
@@ -1797,7 +1811,8 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
     AppendJsonEscaped(&w, record.message);
     if (record.trace_id.valid()) {
       AppendJsonKeyLiteral(&w, "\"trace_id\":", &first);
-      AppendJsonSafeString(&w, record.trace_id.ToHex());
+      char trace_hex[32];
+      AppendJsonSafeString(&w, HexTraceIdInto(trace_hex, record.trace_id));
     }
     if (!record.span_id.empty()) {
       AppendJsonKeyLiteral(&w, "\"span_id\":", &first);
@@ -1893,7 +1908,8 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
     }
     if (record.trace_id.valid()) {
       AppendJsonKeyLiteral(&w, "\"trace_id\":", &first);
-      AppendJsonSafeString(&w, record.trace_id.ToHex());
+      char trace_hex[32];
+      AppendJsonSafeString(&w, HexTraceIdInto(trace_hex, record.trace_id));
     } else if (opt.include_empty) {
       AppendJsonKeyLiteral(&w, "\"trace_id\":", &first);
       AppendJsonSafeString(&w, "");

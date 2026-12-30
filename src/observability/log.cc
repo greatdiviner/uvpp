@@ -308,6 +308,23 @@ void PopContext(std::uint64_t token) {
 
 std::string_view ViewOrEmpty(const std::string& s) noexcept { return std::string_view(s); }
 
+/// 把 64 位值写成 16 位小写十六进制（span id 用），返回视图。
+std::string_view Hex64Into(char* out, std::uint64_t v) noexcept {
+  static constexpr char kHex[] = "0123456789abcdef";
+  for (int i = 15; i >= 0; --i) {
+    out[i] = kHex[v & 0xF];
+    v >>= 4;
+  }
+  return std::string_view(out, 16);
+}
+
+/// 把 128 位 trace id 写成 32 位小写十六进制，返回视图。
+std::string_view Hex128Into(char* out, trace::TraceId id) noexcept {
+  Hex64Into(out, id.hi);
+  Hex64Into(out + 16, id.lo);
+  return std::string_view(out, 32);
+}
+
 }  // namespace
 
 namespace detail {
@@ -615,12 +632,13 @@ int Logger::LogSlow(Level level, std::string_view tag, std::string_view message,
   // 有 `LogContext`/`ContextScope` 但没有活动 trace、也没有上下文字段时同样可以复用
   // TLS Record：只覆盖每条会变化的字段即可（trace 无效时不存在 span/parent 继承，
   // 语义与逐条构造完全一致），避免每条日志在栈上清零整个 Record。
-  const bool reusable_record =
-      fields.empty() && !ctx.trace_id.valid() && !trace::Current().valid() &&
-      ctx.fields.empty();
+  const bool reusable_record = fields.empty() && ctx.fields.empty();
   if (reusable_record) {
     struct FastRecordSlot {
       Record record;
+      char trace_hex[32];
+      char span_hex[16];
+      char parent_hex[16];
       FastRecordSlot() noexcept {
         record.logger_name = std::string_view("uvpp");
         record.thread_id = CurrentThreadId();
@@ -636,9 +654,28 @@ int Logger::LogSlow(Level level, std::string_view tag, std::string_view message,
       cached.tag = tag.data() == nullptr ? "" : tag.data();
       cached.message = message;
       cached.source = source_enabled_.load(std::memory_order_relaxed) ? source : SourceLocation{};
-      cached.trace_id = trace::TraceId{};
+      // trace/span：`LogContext` 显式值优先，否则取当前 span 上下文；hex 走栈缓冲，
+      // 不再为每条日志分配两个 `std::string`（`TraceId::ToHex`）。
+      const trace::TraceId trace_id = ctx.trace_id.valid() ? ctx.trace_id : trace::Current();
+      cached.trace_id = trace_id;
       cached.span_id = {};
       cached.parent_span_id = {};
+      if (!ctx.span_id.empty()) {
+        cached.span_id = ViewOrEmpty(ctx.span_id);
+      } else if (trace_id.valid()) {
+        const trace::SpanContext span_ctx = trace::CurrentSpanContext();
+        if (span_ctx.span.valid() && span_ctx.trace == trace_id) {
+          cached.span_id = Hex64Into(slot.span_hex, span_ctx.span.value);
+        }
+      }
+      if (!ctx.parent_span_id.empty()) {
+        cached.parent_span_id = ViewOrEmpty(ctx.parent_span_id);
+      } else if (trace_id.valid()) {
+        const trace::SpanContext span_ctx = trace::CurrentSpanContext();
+        if (span_ctx.parent.valid() && span_ctx.trace == trace_id) {
+          cached.parent_span_id = Hex64Into(slot.parent_hex, span_ctx.parent.value);
+        }
+      }
       cached.request_id = ViewOrEmpty(ctx.request_id);
       cached.node_id = ViewOrEmpty(ctx.node_id);
       cached.service_name = ViewOrEmpty(ctx.service_name);
