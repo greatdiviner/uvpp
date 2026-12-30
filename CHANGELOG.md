@@ -1,3 +1,23 @@
+## 5.103.0 — 2026-12-30
+
+### 易用性：零样板字段、printf/流式日志、去重采样与编译期裁剪（不牺牲热路径性能）
+
+- **结构化字段零样板**：新增 `log::Field("key", value)`（字符串/有符号/无符号/浮点/布尔/`std::error_code`/`std::pair`），
+  `logger.Info(tag, message, Field(...), ...)` 与 `log::Info(...)` 可变参数重载直接写结构化字段；`UVPP_LOG_*`
+  宏同步支持字段参数（`UVPP_LOG_INFO("net", "dial failed", Field("host", host), Field("port", port))`）。
+- **printf 风格懒格式化**：新增 `UVPP_LOGF_{TRACE..FATAL}(tag, fmt, ...)`，编译期做 printf 格式检查；
+  常规行长用栈缓冲零分配，超长自动跨过 1 KiB 缓冲扩容不截断；级别关闭时不执行 `vsnprintf`，参数表达式不进入格式化调用。
+- **流式写法**：新增 `UVPP_LOG_STREAM_{TRACE..FATAL}(tag) << ...`（`LogMessage` 内联 512B 缓冲，支持整数/浮点/
+  布尔/字符串/指针/`nullptr`），析构一次写入，超长自动切动态缓冲。
+- **运行时/编译期降噪**：`UVPP_LOG_ONCE_*` 每个调用点只写一次；`UVPP_LOG_EVERY_N_*(n, tag, ...)` 每 N 条采样一次；
+  `UVPP_LOG_COMPILE_LEVEL`（0..5，默认 0）在编译期裁掉更低级别（生成代码零残留）；`UVPP_LOG_*` / `UVPP_LOGF_*`
+  运行时先查级别，级别关闭时字段/格式化参数表达式不执行（保留 filtered 统计）。
+- **热路径不退化**：捕获源码位置的宏现在同样能命中 `FileSink`/`ConsoleSink` 的 message-only 快速路径
+  （快照语义下源码不影响 message-only 输出）；`Logger::Flush()`、`log::Flush()`、`Sink::Flush()` 与
+  `log::Enabled(level)` 补全常用入口。`file_1t` 200k×32B 约 3.5–4.7 ms（与 5.101.0 同区间，宿主机计时噪声大），直接 API 与宏路径持平；
+  `UVPP_LOGF_INFO("%s")` 约 12–17 ms、流式约 8–11 ms。
+- **测试**：`uvpp_tests log_template` 13/13、`log_route` 21/21、`log` 75/75。
+
 ## 5.102.0 — 2026-12-30
 
 ### 新增：接入点调度 `signaling::EndpointList`（PLAN-SIGNALING §14 L4）

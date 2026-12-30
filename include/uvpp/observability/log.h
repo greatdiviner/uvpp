@@ -9,15 +9,21 @@
 #include <uvpp/observability/trace.h>
 
 #include <atomic>
+#include <charconv>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace uvpp {
@@ -79,6 +85,73 @@ struct SourceLocation {
   const char* function = nullptr;
 };
 
+/// 构造结构化字段的零样板入口：`logger.Info("net", "dial failed", Field("host", host),
+/// Field("errno", err));`。字段只在下一次同步 `Sink::Write` 期间被引用，不分配内存。
+inline FieldValue Field(std::string_view key, std::string_view value) noexcept {
+  FieldValue f;
+  f.key = key;
+  f.kind = ValueKind::kString;
+  f.text = value;
+  return f;
+}
+inline FieldValue Field(std::string_view key, const char* value) noexcept {
+  return Field(key, value == nullptr ? std::string_view{} : std::string_view(value));
+}
+inline FieldValue Field(std::string_view key, const std::string& value) noexcept {
+  return Field(key, std::string_view(value));
+}
+inline FieldValue Field(std::string_view key, bool value) noexcept {
+  FieldValue f;
+  f.key = key;
+  f.kind = ValueKind::kBool;
+  f.b = value;
+  return f;
+}
+template <class T, std::enable_if_t<std::is_integral_v<T> &&
+                                        !std::is_same_v<std::remove_cv_t<T>, bool> &&
+                                        !std::is_same_v<std::remove_cv_t<T>, char>, int> = 0>
+inline FieldValue Field(std::string_view key, T value) noexcept {
+  FieldValue f;
+  f.key = key;
+  if constexpr (std::is_signed_v<T>) {
+    f.kind = ValueKind::kInt;
+    f.i64 = static_cast<std::int64_t>(value);
+  } else {
+    f.kind = ValueKind::kUint;
+    f.u64 = static_cast<std::uint64_t>(value);
+  }
+  return f;
+}
+template <class T, std::enable_if_t<std::is_floating_point_v<T>, int> = 0>
+inline FieldValue Field(std::string_view key, T value) noexcept {
+  FieldValue f;
+  f.key = key;
+  f.kind = ValueKind::kDouble;
+  f.f64 = static_cast<double>(value);
+  return f;
+}
+inline FieldValue Field(std::string_view key, std::error_code ec) noexcept {
+  FieldValue f;
+  f.key = key;
+  f.kind = ValueKind::kErrorCode;
+  f.i64 = ec.value();
+  f.text = std::string_view{};
+  return f;
+}
+template <class K, class V>
+inline FieldValue Field(const std::pair<K, V>& kv) noexcept {
+  return Field(std::string_view(kv.first), kv.second);
+}
+namespace detail {
+inline FieldValue ToField(const FieldValue& value) noexcept { return value; }
+inline FieldValue ToField(FieldValue&& value) noexcept { return value; }
+template <class K, class V>
+inline FieldValue ToField(const std::pair<K, V>& kv) noexcept {
+  return Field(std::string_view(kv.first), kv.second);
+}
+struct FieldTag {};
+}  // namespace detail
+
 /// 一条日志记录。`tag`/`message`/`fields` 只在 `Sink::Write` 同步调用期间有效，
 /// Sink 若需异步保存必须自行拷贝（见 `CopyRecord`）。
 struct Record {
@@ -122,6 +195,7 @@ namespace detail {
 #define UVPP_LOG_HIDDEN
 #endif
 inline constexpr int kFastFallback = -2147483647;
+inline constexpr int kLogCompiledOut = 0;
 inline constexpr unsigned char kFastNone = 0;
 inline constexpr unsigned char kFastFile = 1;
 inline constexpr unsigned char kFastConsole = 2;
@@ -316,6 +390,8 @@ class UVPP_API Sink {
  public:
   virtual ~Sink() = default;
   virtual int Write(const Record& record) noexcept = 0;
+  /// 可选：刷出缓冲（文件/控制台/路由器等内置 Sink 已实现）；默认空操作。
+  virtual void Flush() noexcept {}
 
  private:
   friend class Logger;
@@ -438,6 +514,29 @@ class UVPP_API Logger {
     return LogWithFieldsAt(Level::kFatal, tag, message, {}, SourceLocation{});
   }
 
+  /// 带结构化字段的便捷重载：`logger.Info("net", "dial failed", Field("host", host))`。
+  template <class... Fields>
+    requires (sizeof...(Fields) > 0)
+  int Trace(std::string_view tag, std::string_view message, Fields&&... fields) noexcept;
+  template <class... Fields>
+    requires (sizeof...(Fields) > 0)
+  int Debug(std::string_view tag, std::string_view message, Fields&&... fields) noexcept;
+  template <class... Fields>
+    requires (sizeof...(Fields) > 0)
+  int Info(std::string_view tag, std::string_view message, Fields&&... fields) noexcept;
+  template <class... Fields>
+    requires (sizeof...(Fields) > 0)
+  int Warn(std::string_view tag, std::string_view message, Fields&&... fields) noexcept;
+  template <class... Fields>
+    requires (sizeof...(Fields) > 0)
+  int Error(std::string_view tag, std::string_view message, Fields&&... fields) noexcept;
+  template <class... Fields>
+    requires (sizeof...(Fields) > 0)
+  int Fatal(std::string_view tag, std::string_view message, Fields&&... fields) noexcept;
+
+  /// 刷出当前 Sink 的缓冲（若 Sink 支持）。
+  void Flush() noexcept;
+
   Stats stats() const noexcept;
   void ResetStats() noexcept;
 
@@ -461,8 +560,7 @@ class UVPP_API Logger {
 inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::string_view message,
                                     std::span<const FieldValue> fields,
                                     SourceLocation source) noexcept {
-  if (__builtin_expect(fields.empty() && source.file == nullptr &&
-                           detail::g_context_depth == 0, 1)) {
+  if (__builtin_expect(fields.empty() && detail::g_context_depth == 0, 1)) {
     Sink* hsink = sink_.load(std::memory_order_relaxed);
     const int hlv = level_.load(std::memory_order_relaxed);
     detail::FastFileHotCache& hot = detail::g_fast_hot;
@@ -507,7 +605,7 @@ inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::strin
     no_sink_.fetch_add(1, std::memory_order_relaxed);
     return 0;
   }
-  if (fields.empty() && source.file == nullptr && detail::g_context_depth == 0) {
+  if (fields.empty() && detail::g_context_depth == 0) {
     const unsigned char kind = sink->fast_kind_;
     if (kind != detail::kFastNone) {
       int fast_rc;
@@ -598,6 +696,65 @@ fast_miss:
   return LogSlow(level, tag, message, fields, source);
 }
 
+namespace detail {
+template <class... Fields>
+inline int LogAtMacro(Logger& logger, Level level, std::string_view tag,
+                      SourceLocation source, std::string_view message,
+                      Fields&&... fields) noexcept {
+  if constexpr (sizeof...(Fields) == 0) {
+    return logger.LogWithFieldsAt(level, tag, message, std::span<const FieldValue>{}, source);
+  } else {
+    FieldValue values[] = {ToField(std::forward<Fields>(fields))...};
+    return logger.LogWithFieldsAt(level, tag, message,
+                                  std::span<const FieldValue>(values, sizeof...(Fields)),
+                                  source);
+  }
+}
+}  // namespace detail
+
+template <class... Fields>
+  requires (sizeof...(Fields) > 0)
+inline int Logger::Trace(std::string_view tag, std::string_view message,
+                         Fields&&... fields) noexcept {
+  return detail::LogAtMacro(*this, Level::kTrace, tag, SourceLocation{}, message,
+                            std::forward<Fields>(fields)...);
+}
+template <class... Fields>
+  requires (sizeof...(Fields) > 0)
+inline int Logger::Debug(std::string_view tag, std::string_view message,
+                         Fields&&... fields) noexcept {
+  return detail::LogAtMacro(*this, Level::kDebug, tag, SourceLocation{}, message,
+                            std::forward<Fields>(fields)...);
+}
+template <class... Fields>
+  requires (sizeof...(Fields) > 0)
+inline int Logger::Info(std::string_view tag, std::string_view message,
+                        Fields&&... fields) noexcept {
+  return detail::LogAtMacro(*this, Level::kInfo, tag, SourceLocation{}, message,
+                            std::forward<Fields>(fields)...);
+}
+template <class... Fields>
+  requires (sizeof...(Fields) > 0)
+inline int Logger::Warn(std::string_view tag, std::string_view message,
+                        Fields&&... fields) noexcept {
+  return detail::LogAtMacro(*this, Level::kWarn, tag, SourceLocation{}, message,
+                            std::forward<Fields>(fields)...);
+}
+template <class... Fields>
+  requires (sizeof...(Fields) > 0)
+inline int Logger::Error(std::string_view tag, std::string_view message,
+                         Fields&&... fields) noexcept {
+  return detail::LogAtMacro(*this, Level::kError, tag, SourceLocation{}, message,
+                            std::forward<Fields>(fields)...);
+}
+template <class... Fields>
+  requires (sizeof...(Fields) > 0)
+inline int Logger::Fatal(std::string_view tag, std::string_view message,
+                         Fields&&... fields) noexcept {
+  return detail::LogAtMacro(*this, Level::kFatal, tag, SourceLocation{}, message,
+                            std::forward<Fields>(fields)...);
+}
+
 /// 默认日志器（uvpp 内部统一使用 `log::Default()` / 便捷函数）。
 UVPP_API Logger& Default() noexcept;
 
@@ -639,6 +796,38 @@ inline int Error(std::string_view tag, std::string_view message) noexcept {
 inline int Fatal(std::string_view tag, std::string_view message) noexcept {
   return Default().Fatal(tag, message);
 }
+template <class... Fields>
+  requires (sizeof...(Fields) > 0)
+inline int Trace(std::string_view tag, std::string_view message, Fields&&... fields) noexcept {
+  return Default().Trace(tag, message, std::forward<Fields>(fields)...);
+}
+template <class... Fields>
+  requires (sizeof...(Fields) > 0)
+inline int Debug(std::string_view tag, std::string_view message, Fields&&... fields) noexcept {
+  return Default().Debug(tag, message, std::forward<Fields>(fields)...);
+}
+template <class... Fields>
+  requires (sizeof...(Fields) > 0)
+inline int Info(std::string_view tag, std::string_view message, Fields&&... fields) noexcept {
+  return Default().Info(tag, message, std::forward<Fields>(fields)...);
+}
+template <class... Fields>
+  requires (sizeof...(Fields) > 0)
+inline int Warn(std::string_view tag, std::string_view message, Fields&&... fields) noexcept {
+  return Default().Warn(tag, message, std::forward<Fields>(fields)...);
+}
+template <class... Fields>
+  requires (sizeof...(Fields) > 0)
+inline int Error(std::string_view tag, std::string_view message, Fields&&... fields) noexcept {
+  return Default().Error(tag, message, std::forward<Fields>(fields)...);
+}
+template <class... Fields>
+  requires (sizeof...(Fields) > 0)
+inline int Fatal(std::string_view tag, std::string_view message, Fields&&... fields) noexcept {
+  return Default().Fatal(tag, message, std::forward<Fields>(fields)...);
+}
+inline bool Enabled(Level level) noexcept { return Default().Enabled(level); }
+inline void Flush() noexcept { Default().Flush(); }
 
 /// 线程安全的内存 Sink：拷贝保存所有记录，便于测试与本地诊断。
 struct StoredRecord {
@@ -674,6 +863,112 @@ UVPP_API StoredRecord CopyRecord(const Record& record);
 /// CopyRecordInto 先覆盖全部字段，不依赖输入 out 的旧值。
 UVPP_API void CopyRecordInto(const Record& record, StoredRecord& out);
 
+#if defined(__GNUC__) || defined(__clang__)
+#define UVPP_LOG_PRINTF_FORMAT_(fmt_index, arg_index) \
+  __attribute__((format(printf, fmt_index, arg_index)))
+#else
+#define UVPP_LOG_PRINTF_FORMAT_(fmt_index, arg_index)
+#endif
+
+namespace detail {
+/// printf 风格格式化并写入；先检查级别，级别关闭时不格式化参数；常规行长走栈缓冲零分配。
+UVPP_LOG_PRINTF_FORMAT_(5, 6)
+inline int LogfAt(Logger& logger, Level level, std::string_view tag, SourceLocation source,
+                  const char* fmt, ...) noexcept {
+  if (fmt == nullptr) fmt = "";
+  if (!logger.Enabled(level)) {
+    return logger.LogAt(level, tag, std::string_view{}, source);
+  }
+  char stack_buf[1024];
+  va_list ap;
+  va_start(ap, fmt);
+  const int n = std::vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap);
+  va_end(ap);
+  if (n < 0) return logger.LogAt(level, tag, std::string_view{}, source);
+  if (static_cast<std::size_t>(n) < sizeof(stack_buf)) {
+    return logger.LogAt(level, tag, std::string_view(stack_buf, static_cast<std::size_t>(n)),
+                        source);
+  }
+  std::string heap(static_cast<std::size_t>(n) + 1, '\0');
+  va_start(ap, fmt);
+  std::vsnprintf(heap.data(), heap.size(), fmt, ap);
+  va_end(ap);
+  return logger.LogAt(level, tag, std::string_view(heap.data(), static_cast<std::size_t>(n)),
+                      source);
+}
+}  // namespace detail
+
+/// 流式日志拼装器：`UVPP_LOG_STREAM_INFO("net") << "fd=" << fd << " ok";`
+/// 缓冲区在对象内联，小行不分配内存；析构时一次写入。级别关闭时只跳过拼装与写入。
+class UVPP_API LogMessage {
+ public:
+  LogMessage(Logger& logger, Level level, std::string_view tag, SourceLocation source,
+             bool condition = true) noexcept;
+  ~LogMessage() noexcept;
+  LogMessage(const LogMessage&) = delete;
+  LogMessage& operator=(const LogMessage&) = delete;
+  LogMessage(LogMessage&&) = delete;
+  LogMessage& operator=(LogMessage&&) = delete;
+
+  void Append(std::string_view text) noexcept;
+  LogMessage& operator<<(std::string_view text) noexcept {
+    Append(text);
+    return *this;
+  }
+  LogMessage& operator<<(const std::string& text) noexcept {
+    Append(text);
+    return *this;
+  }
+  LogMessage& operator<<(const char* text) noexcept {
+    if (text != nullptr) Append(text);
+    return *this;
+  }
+  LogMessage& operator<<(char c) noexcept {
+    Append(std::string_view(&c, 1));
+    return *this;
+  }
+  LogMessage& operator<<(bool value) noexcept {
+    Append(value ? std::string_view("true") : std::string_view("false"));
+    return *this;
+  }
+  template <class T, std::enable_if_t<std::is_integral_v<T> &&
+                                          !std::is_same_v<std::remove_cv_t<T>, bool> &&
+                                          !std::is_same_v<std::remove_cv_t<T>, char>, int> = 0>
+  LogMessage& operator<<(T value) noexcept {
+    char buf[32];
+    const auto r = std::to_chars(buf, buf + sizeof(buf), value);
+    if (r.ec == std::errc{}) Append(std::string_view(buf, static_cast<std::size_t>(r.ptr - buf)));
+    return *this;
+  }
+  template <class T, std::enable_if_t<std::is_floating_point_v<T>, int> = 0>
+  LogMessage& operator<<(T value) noexcept {
+    AppendDouble(static_cast<double>(value));
+    return *this;
+  }
+  LogMessage& operator<<(const void* pointer) noexcept;
+  LogMessage& operator<<(std::nullptr_t) noexcept {
+    Append("(null)");
+    return *this;
+  }
+
+ private:
+  static constexpr std::size_t kInlineBytes = 512;
+  void AppendDouble(double value) noexcept;
+  char* MutableData() noexcept;
+  std::size_t Size() const noexcept { return len_; }
+  const char* Data() const noexcept;
+
+  Logger* logger_ = nullptr;
+  Level level_ = Level::kInfo;
+  std::string_view tag_;
+  SourceLocation source_{};
+  char inline_buf_[kInlineBytes];
+  std::string dynamic_;
+  std::size_t len_ = 0;
+  bool using_dynamic_ = false;
+  bool active_ = false;
+};
+
 class UVPP_API MemorySink : public Sink {
  public:
   int Write(const Record& record) noexcept override;
@@ -689,22 +984,152 @@ class UVPP_API MemorySink : public Sink {
 }  // namespace log
 }  // namespace uvpp
 
+/// 编译期日志级别裁剪：0=TRACE ... 5=FATAL，默认 0 全开。
+/// 可在包含本头文件前定义（例如 `#define UVPP_LOG_COMPILE_LEVEL 2` 只保留 INFO 及以上）；
+/// 低于该级别的宏会被常量折叠成 0，不执行参数格式化与写入。
+#ifndef UVPP_LOG_COMPILE_LEVEL
+#define UVPP_LOG_COMPILE_LEVEL 0
+#endif
+
 /// 捕获当前调用点源码位置，供 `Logger::LogAt` 使用。
 #define UVPP_SOURCE_LOCATION() \
   ::uvpp::log::SourceLocation { __FILE__, static_cast<std::uint32_t>(__LINE__), __func__ }
 
-#define UVPP_LOG_AT(logger, level, tag, message) \
-  ((logger).LogAt((level), (tag), (message), UVPP_SOURCE_LOCATION()))
+#define UVPP_LOG_DETAIL_AT_(logger, level, tag, ...) \
+  ([&](::uvpp::log::SourceLocation uvpp_src_) -> int { \
+    const auto uvpp_level_ = (level); \
+    if (static_cast<int>(uvpp_level_) < UVPP_LOG_COMPILE_LEVEL) \
+      return ::uvpp::log::detail::kLogCompiledOut; \
+    auto& uvpp_logger_ = (logger); \
+    const std::string_view uvpp_tag_ = (tag); \
+    if (!uvpp_logger_.Enabled(uvpp_level_)) \
+      return uvpp_logger_.LogWithFieldsAt(uvpp_level_, uvpp_tag_, std::string_view{}, \
+                                          std::span<const ::uvpp::log::FieldValue>{}, uvpp_src_); \
+    return ::uvpp::log::detail::LogAtMacro(uvpp_logger_, uvpp_level_, uvpp_tag_, uvpp_src_, \
+                                           __VA_ARGS__); \
+  }(UVPP_SOURCE_LOCATION()))
 
-#define UVPP_LOG_TRACE(tag, message) \
-  (::uvpp::log::Default().LogAt(::uvpp::log::Level::kTrace, (tag), (message), UVPP_SOURCE_LOCATION()))
-#define UVPP_LOG_DEBUG(tag, message) \
-  (::uvpp::log::Default().LogAt(::uvpp::log::Level::kDebug, (tag), (message), UVPP_SOURCE_LOCATION()))
-#define UVPP_LOG_INFO(tag, message) \
-  (::uvpp::log::Default().LogAt(::uvpp::log::Level::kInfo, (tag), (message), UVPP_SOURCE_LOCATION()))
-#define UVPP_LOG_WARN(tag, message) \
-  (::uvpp::log::Default().LogAt(::uvpp::log::Level::kWarn, (tag), (message), UVPP_SOURCE_LOCATION()))
-#define UVPP_LOG_ERROR(tag, message) \
-  (::uvpp::log::Default().LogAt(::uvpp::log::Level::kError, (tag), (message), UVPP_SOURCE_LOCATION()))
-#define UVPP_LOG_FATAL(tag, message) \
-  (::uvpp::log::Default().LogAt(::uvpp::log::Level::kFatal, (tag), (message), UVPP_SOURCE_LOCATION()))
+#define UVPP_LOG_AT(logger, level, tag, ...) \
+  UVPP_LOG_DETAIL_AT_((logger), (level), (tag), __VA_ARGS__)
+
+#define UVPP_LOG_TRACE(tag, ...) \
+  UVPP_LOG_DETAIL_AT_(::uvpp::log::Default(), ::uvpp::log::Level::kTrace, (tag), __VA_ARGS__)
+#define UVPP_LOG_DEBUG(tag, ...) \
+  UVPP_LOG_DETAIL_AT_(::uvpp::log::Default(), ::uvpp::log::Level::kDebug, (tag), __VA_ARGS__)
+#define UVPP_LOG_INFO(tag, ...) \
+  UVPP_LOG_DETAIL_AT_(::uvpp::log::Default(), ::uvpp::log::Level::kInfo, (tag), __VA_ARGS__)
+#define UVPP_LOG_WARN(tag, ...) \
+  UVPP_LOG_DETAIL_AT_(::uvpp::log::Default(), ::uvpp::log::Level::kWarn, (tag), __VA_ARGS__)
+#define UVPP_LOG_ERROR(tag, ...) \
+  UVPP_LOG_DETAIL_AT_(::uvpp::log::Default(), ::uvpp::log::Level::kError, (tag), __VA_ARGS__)
+#define UVPP_LOG_FATAL(tag, ...) \
+  UVPP_LOG_DETAIL_AT_(::uvpp::log::Default(), ::uvpp::log::Level::kFatal, (tag), __VA_ARGS__)
+
+// printf 风格格式化：级别关闭时不执行 vsnprintf；格式串由编译器做 printf 类型检查。
+// 用法：UVPP_LOGF_INFO("net", "fd=%d errno=%d", fd, err);
+#define UVPP_LOG_DETAIL_LOGF_(level, tag, ...) \
+  ([&](::uvpp::log::SourceLocation uvpp_src_) -> int { \
+    const auto uvpp_level_ = (level); \
+    if (static_cast<int>(uvpp_level_) < UVPP_LOG_COMPILE_LEVEL) \
+      return ::uvpp::log::detail::kLogCompiledOut; \
+    auto& uvpp_logger_ = ::uvpp::log::Default(); \
+    const std::string_view uvpp_tag_ = (tag); \
+    if (!uvpp_logger_.Enabled(uvpp_level_)) \
+      return uvpp_logger_.LogWithFieldsAt(uvpp_level_, uvpp_tag_, std::string_view{}, \
+                                          std::span<const ::uvpp::log::FieldValue>{}, uvpp_src_); \
+    return ::uvpp::log::detail::LogfAt(uvpp_logger_, uvpp_level_, uvpp_tag_, uvpp_src_, \
+                                       __VA_ARGS__); \
+  }(UVPP_SOURCE_LOCATION()))
+
+#define UVPP_LOGF_TRACE(tag, ...) \
+  UVPP_LOG_DETAIL_LOGF_(::uvpp::log::Level::kTrace, (tag), __VA_ARGS__)
+#define UVPP_LOGF_DEBUG(tag, ...) \
+  UVPP_LOG_DETAIL_LOGF_(::uvpp::log::Level::kDebug, (tag), __VA_ARGS__)
+#define UVPP_LOGF_INFO(tag, ...) \
+  UVPP_LOG_DETAIL_LOGF_(::uvpp::log::Level::kInfo, (tag), __VA_ARGS__)
+#define UVPP_LOGF_WARN(tag, ...) \
+  UVPP_LOG_DETAIL_LOGF_(::uvpp::log::Level::kWarn, (tag), __VA_ARGS__)
+#define UVPP_LOGF_ERROR(tag, ...) \
+  UVPP_LOG_DETAIL_LOGF_(::uvpp::log::Level::kError, (tag), __VA_ARGS__)
+#define UVPP_LOGF_FATAL(tag, ...) \
+  UVPP_LOG_DETAIL_LOGF_(::uvpp::log::Level::kFatal, (tag), __VA_ARGS__)
+
+// 流式写法：UVPP_LOG_STREAM_INFO("net") << "fd=" << fd << " ok";
+#define UVPP_LOG_DETAIL_STREAM_(level, tag) \
+  ::uvpp::log::LogMessage(::uvpp::log::Default(), (level), (tag), UVPP_SOURCE_LOCATION(), \
+                          (static_cast<int>(level) >= UVPP_LOG_COMPILE_LEVEL))
+
+#define UVPP_LOG_STREAM_TRACE(tag) \
+  UVPP_LOG_DETAIL_STREAM_(::uvpp::log::Level::kTrace, (tag))
+#define UVPP_LOG_STREAM_DEBUG(tag) \
+  UVPP_LOG_DETAIL_STREAM_(::uvpp::log::Level::kDebug, (tag))
+#define UVPP_LOG_STREAM_INFO(tag) \
+  UVPP_LOG_DETAIL_STREAM_(::uvpp::log::Level::kInfo, (tag))
+#define UVPP_LOG_STREAM_WARN(tag) \
+  UVPP_LOG_DETAIL_STREAM_(::uvpp::log::Level::kWarn, (tag))
+#define UVPP_LOG_STREAM_ERROR(tag) \
+  UVPP_LOG_DETAIL_STREAM_(::uvpp::log::Level::kError, (tag))
+#define UVPP_LOG_STREAM_FATAL(tag) \
+  UVPP_LOG_DETAIL_STREAM_(::uvpp::log::Level::kFatal, (tag))
+
+// 每个调用点只打一次：UVPP_LOG_ONCE_WARN("boot", "fallback mode enabled");
+#define UVPP_LOG_DETAIL_ONCE_(level, tag, ...) \
+  ([&](::uvpp::log::SourceLocation uvpp_src_) -> int { \
+    const auto uvpp_level_ = (level); \
+    if (static_cast<int>(uvpp_level_) < UVPP_LOG_COMPILE_LEVEL) \
+      return ::uvpp::log::detail::kLogCompiledOut; \
+    static std::atomic_flag uvpp_once_flag_ = ATOMIC_FLAG_INIT; \
+    auto& uvpp_logger_ = ::uvpp::log::Default(); \
+    const std::string_view uvpp_tag_ = (tag); \
+    if (!uvpp_logger_.Enabled(uvpp_level_)) \
+      return uvpp_logger_.LogAt(uvpp_level_, uvpp_tag_, {}, uvpp_src_); \
+    if (uvpp_once_flag_.test_and_set(std::memory_order_relaxed)) return 0; \
+    return ::uvpp::log::detail::LogAtMacro(uvpp_logger_, uvpp_level_, uvpp_tag_, uvpp_src_, \
+                                           __VA_ARGS__); \
+  }(UVPP_SOURCE_LOCATION()))
+
+#define UVPP_LOG_ONCE_TRACE(tag, ...) \
+  UVPP_LOG_DETAIL_ONCE_(::uvpp::log::Level::kTrace, (tag), __VA_ARGS__)
+#define UVPP_LOG_ONCE_DEBUG(tag, ...) \
+  UVPP_LOG_DETAIL_ONCE_(::uvpp::log::Level::kDebug, (tag), __VA_ARGS__)
+#define UVPP_LOG_ONCE_INFO(tag, ...) \
+  UVPP_LOG_DETAIL_ONCE_(::uvpp::log::Level::kInfo, (tag), __VA_ARGS__)
+#define UVPP_LOG_ONCE_WARN(tag, ...) \
+  UVPP_LOG_DETAIL_ONCE_(::uvpp::log::Level::kWarn, (tag), __VA_ARGS__)
+#define UVPP_LOG_ONCE_ERROR(tag, ...) \
+  UVPP_LOG_DETAIL_ONCE_(::uvpp::log::Level::kError, (tag), __VA_ARGS__)
+#define UVPP_LOG_ONCE_FATAL(tag, ...) \
+  UVPP_LOG_DETAIL_ONCE_(::uvpp::log::Level::kFatal, (tag), __VA_ARGS__)
+
+// 每 N 条输出一次（高频循环降噪）：UVPP_LOG_EVERY_N_INFO(100, "net", "tick", Field("n", n));
+#define UVPP_LOG_DETAIL_EVERY_N_(level, tag, n, ...) \
+  ([&](::uvpp::log::SourceLocation uvpp_src_) -> int { \
+    const auto uvpp_level_ = (level); \
+    if (static_cast<int>(uvpp_level_) < UVPP_LOG_COMPILE_LEVEL) \
+      return ::uvpp::log::detail::kLogCompiledOut; \
+    const std::uint64_t uvpp_every_ = static_cast<std::uint64_t>(n); \
+    if (uvpp_every_ == 0) return 0; \
+    static std::atomic<std::uint64_t> uvpp_counter_{0}; \
+    auto& uvpp_logger_ = ::uvpp::log::Default(); \
+    const std::string_view uvpp_tag_ = (tag); \
+    if (!uvpp_logger_.Enabled(uvpp_level_)) \
+      return uvpp_logger_.LogAt(uvpp_level_, uvpp_tag_, {}, uvpp_src_); \
+    const std::uint64_t uvpp_seq_ = \
+        uvpp_counter_.fetch_add(1, std::memory_order_relaxed); \
+    if (uvpp_seq_ % uvpp_every_ != 0) return 0; \
+    return ::uvpp::log::detail::LogAtMacro(uvpp_logger_, uvpp_level_, uvpp_tag_, uvpp_src_, \
+                                           __VA_ARGS__); \
+  }(UVPP_SOURCE_LOCATION()))
+
+#define UVPP_LOG_EVERY_N_TRACE(n, tag, ...) \
+  UVPP_LOG_DETAIL_EVERY_N_(::uvpp::log::Level::kTrace, (tag), (n), __VA_ARGS__)
+#define UVPP_LOG_EVERY_N_DEBUG(n, tag, ...) \
+  UVPP_LOG_DETAIL_EVERY_N_(::uvpp::log::Level::kDebug, (tag), (n), __VA_ARGS__)
+#define UVPP_LOG_EVERY_N_INFO(n, tag, ...) \
+  UVPP_LOG_DETAIL_EVERY_N_(::uvpp::log::Level::kInfo, (tag), (n), __VA_ARGS__)
+#define UVPP_LOG_EVERY_N_WARN(n, tag, ...) \
+  UVPP_LOG_DETAIL_EVERY_N_(::uvpp::log::Level::kWarn, (tag), (n), __VA_ARGS__)
+#define UVPP_LOG_EVERY_N_ERROR(n, tag, ...) \
+  UVPP_LOG_DETAIL_EVERY_N_(::uvpp::log::Level::kError, (tag), (n), __VA_ARGS__)
+#define UVPP_LOG_EVERY_N_FATAL(n, tag, ...) \
+  UVPP_LOG_DETAIL_EVERY_N_(::uvpp::log::Level::kFatal, (tag), (n), __VA_ARGS__)

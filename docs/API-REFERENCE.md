@@ -1612,8 +1612,12 @@ uvpp::log::Setup(uvpp::log::Preset::kConsoleDetail, uvpp::log::Level::kInfo);
 uvpp::log::SetPattern(
     "{timestamp:rfc3339ms} [{level:<5}] [{tag}] [{caller}] "
     "[{trace_id}/{span_id}] [{request_id}] {message}");
-// 一行加文件目的地（按 8MB 滚动、保留 5 份）与异步包装
-uvpp::log::AddFile("app.log", {.rotate_bytes = 8 * 1024 * 1024, .max_files = 5});
+// 一行加文件目的地（平铺配额布局：单文件 1 MiB、每 module×process 配额 3 MiB、旧文件压缩归档）
+uvpp::log::FileSink::Options file;
+file.module = "app";
+file.file_bytes = 1u << 20;
+file.quota_bytes = 3u << 20;
+uvpp::log::AddFile("logs", file);
 uvpp::log::AddConsole({.level = uvpp::log::Level::kWarn});
 
 // 使用上下文（作用域退出自动恢复；SpanScope 同时更新 trace::Current）
@@ -1623,6 +1627,37 @@ uvpp::trace::SpanScope span(trace_id, span_id);
 
 uvpp::log::Info("net.kcp", "conv migrated");  // 自动带出上下文字段与源码位置
 ```
+
+#### 易用性速查（v5.102.0）：不改性能的前提下尽量少写代码
+
+```cpp
+// 1) 结构化字段：无需手写 FieldValue{key/kind/text/i64...}
+uvpp::log::Info("net", "dial failed", uvpp::log::Field("host", host),
+                uvpp::log::Field("port", port), uvpp::log::Field("ok", false));
+UVPP_LOG_WARN("net", "retry", uvpp::log::Field("attempt", 3));
+
+// 2) printf 风格：编译期检查格式串；级别关闭时不执行格式化，参数不被求值
+UVPP_LOGF_INFO("order", "id=%lld amount=%.2f", order_id, amount);
+
+// 3) 流式写法：内联缓冲，适合拼接多个标量
+UVPP_LOG_STREAM_INFO("http") << "status=" << status << " bytes=" << bytes;
+
+// 4) 高频循环降噪：每个调用点只打一次 / 每 N 条打一条
+UVPP_LOG_ONCE_WARN("boot", "fallback mode", uvpp::log::Field("mode", mode));
+UVPP_LOG_EVERY_N_INFO(1000, "net", "tick", uvpp::log::Field("seq", seq));
+
+// 5) 提前判断级别、刷出缓冲
+if (uvpp::log::Enabled(uvpp::log::Level::kDebug)) { /* 昂贵调试信息 */ }
+uvpp::log::Flush();
+```
+
+- **编译期裁剪**：在包含 `log.h` 前定义 `#define UVPP_LOG_COMPILE_LEVEL 2`（0=TRACE…5=FATAL），低于该级别的
+  `UVPP_LOG_*` / `UVPP_LOGF_*` / `UVPP_LOG_ONCE_*` / `UVPP_LOG_EVERY_N_*` 被常量折叠成 0，生成代码为零；
+  流式 `UVPP_LOG_STREAM_*` 会变成不活跃对象，跳过拼装与写入（链式 `<<` 参数仍遵循 C++ 流求值语义）。
+- **运行时懒求值**：`UVPP_LOG_*` 与 `UVPP_LOGF_*` 先判断 `Logger::Enabled()`；关闭级别下字段表达式与格式参数
+  不会求值（仍保留 `stats().filtered` 计数）。流式 `<<` 的参数按 C++ 流语义先求值，只跳过拼装与写入。
+- **热路径**：宏捕获 `SourceLocation` 不影响 `message_only` 模板的 `FileSink`/`ConsoleSink` 快速路径；
+  直接 API、宏、字段重载走同一套无锁 TLS WAL 快路径。`Field` 不堆分配（仅在下一次同步 `Sink::Write` 期间被引用）。
 
 - **字段**：`{timestamp}`（`rfc3339/ms/us/ns`、`unix*`、strftime 风格与 `%3f/%6f/%9f/%z`）、
   `{level}`/`{level_short}`/`{severity_number}`、`{tag}`/`{logger}`、`{caller}`/`{file}`/`{line}`/`{function}`、

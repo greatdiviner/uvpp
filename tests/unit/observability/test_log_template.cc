@@ -556,3 +556,87 @@ UVPP_TEST(log_template, presets_setup_and_add_sinks) {
   CHECK_TRUE(Default().sink() == nullptr);
 }
 
+
+UVPP_TEST(log_template, ergonomic_fields_printf_stream_and_throttling) {
+  ResetDefault();
+  auto sink = std::make_shared<MemorySink>();
+  SetSink(sink);
+  SetLevel(Level::kTrace);
+
+  // 零样板结构化字段：成员重载 + 宏路径 + pair 兼容。
+  Logger direct(Level::kTrace, sink.get());
+  CHECK_EQ(direct.Info("net", "dial failed", Field("host", "127.0.0.1"),
+                       Field("port", 443), Field("ok", true), Field("ratio", 0.5)),
+           0);
+  CHECK_EQ(sink->size(), std::size_t{1});
+  {
+    const auto records = sink->records();
+    const StoredRecord& r = records[0];
+    CHECK_EQ(r.fields.size(), std::size_t{4});
+    CHECK_EQ(r.fields[0].key, std::string("host"));
+    CHECK_EQ(r.fields[0].text, std::string("127.0.0.1"));
+    CHECK_EQ(r.fields[1].key, std::string("port"));
+    CHECK_EQ(static_cast<int>(r.fields[1].kind), static_cast<int>(ValueKind::kInt));
+    CHECK_EQ(r.fields[1].i64, std::int64_t{443});
+    CHECK_EQ(r.fields[2].b, true);
+    CHECK_EQ(r.fields[3].f64, 0.5);
+  }
+  UVPP_LOG_INFO("net", "macro fields", Field("host", "example"), Field("attempt", 2),
+                std::pair{"ok", false});
+  {
+    const auto records = sink->records();
+    const StoredRecord& r = records.back();
+    CHECK_EQ(r.message, std::string("macro fields"));
+    CHECK_EQ(r.fields.size(), std::size_t{3});
+    CHECK_EQ(r.fields[0].key, std::string("host"));
+    CHECK_EQ(r.fields[1].i64, std::int64_t{2});
+    CHECK_EQ(r.fields[2].b, false);
+    CHECK_TRUE(!r.file.empty());
+  }
+
+  // printf 风格：常规行长栈缓冲格式化，且保留源码位置。
+  UVPP_LOGF_INFO("fmt", "id=%d name=%s ok=%d", 42, "bob", 1);
+  {
+    const auto records = sink->records();
+    const StoredRecord& r = records.back();
+    CHECK_EQ(r.message, std::string("id=42 name=bob ok=1"));
+    CHECK_EQ(static_cast<int>(r.level), static_cast<int>(Level::kInfo));
+    CHECK_TRUE(!r.file.empty());
+  }
+  // 超长行自动扩容，不截断。
+  std::string big(1500, 'x');
+  UVPP_LOGF_WARN("fmt", "big=%s", big.c_str());
+  CHECK_EQ(sink->records().back().message.size(), std::size_t{1504});
+
+  // 级别关闭时不执行格式化参数（懒求值）。
+  int evaluated = 0;
+  auto bump = [&]() -> int {
+    ++evaluated;
+    return 7;
+  };
+  SetLevel(Level::kInfo);
+  UVPP_LOGF_DEBUG("fmt", "v=%d", bump());
+  CHECK_EQ(evaluated, 0);
+
+  // 流式写法：内联缓冲，支持常见标量、字符串与指针。
+  UVPP_LOG_STREAM_INFO("stream") << "a=" << 3 << " b=" << true << " s="
+                                 << std::string("ok") << " p="
+                                 << static_cast<const void*>(nullptr);
+  CHECK_EQ(sink->records().back().message, std::string("a=3 b=true s=ok p=(null)"));
+
+  // once / every_n 去重与采样。
+  const std::size_t before_once = sink->size();
+  for (int i = 0; i < 3; ++i) UVPP_LOG_ONCE_WARN("once", "only once", Field("k", 1));
+  CHECK_EQ(sink->size(), before_once + 1);
+  CHECK_EQ(sink->records().back().fields.size(), std::size_t{1});
+
+  const std::size_t before_every = sink->size();
+  for (int i = 0; i < 10; ++i) UVPP_LOG_EVERY_N_INFO(3, "every", "tick");
+  CHECK_EQ(sink->size(), before_every + 4);
+
+  // Flush 经由 Sink 虚接口转发（MemorySink 为 no-op，调用不改变记录）。
+  Flush();
+
+  ResetDefault();
+  CHECK_TRUE(Default().sink() == nullptr);
+}

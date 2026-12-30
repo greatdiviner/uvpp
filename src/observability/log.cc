@@ -439,6 +439,71 @@ int Logger::LogWithFields(Level level, std::string_view tag, std::string_view me
   return LogWithFieldsAt(level, tag, message, fields, SourceLocation{});
 }
 
+void Logger::Flush() noexcept {
+  Sink* sink = sink_.load(std::memory_order_acquire);
+  if (sink != nullptr) sink->Flush();
+}
+
+LogMessage::LogMessage(Logger& logger, Level level, std::string_view tag,
+                       SourceLocation source, bool condition) noexcept
+    : logger_(&logger), level_(level), tag_(tag), source_(source) {
+  if (!condition) return;
+  if (!logger.Enabled(level)) {
+    // 保留与 LogAt 一致的 filtered 统计；不拼装、不写入。
+    logger.LogAt(level, tag, std::string_view{}, source);
+    return;
+  }
+  active_ = true;
+}
+
+LogMessage::~LogMessage() noexcept {
+  if (active_ && logger_ != nullptr) {
+    logger_->LogAt(level_, tag_, std::string_view(Data(), Size()), source_);
+  }
+}
+
+const char* LogMessage::Data() const noexcept {
+  return using_dynamic_ ? dynamic_.data() : inline_buf_;
+}
+
+void LogMessage::Append(std::string_view text) noexcept {
+  if (!active_ || text.empty()) return;
+  if (!using_dynamic_) {
+    if (len_ + text.size() <= kInlineBytes) {
+      std::memcpy(inline_buf_ + len_, text.data(), text.size());
+      len_ += text.size();
+      return;
+    }
+    using_dynamic_ = true;
+    dynamic_.reserve(len_ + text.size() + 128);
+    dynamic_.append(inline_buf_, len_);
+  }
+  dynamic_.append(text.data(), text.size());
+  len_ += text.size();
+}
+
+void LogMessage::AppendDouble(double value) noexcept {
+  char buf[64];
+  const int n = std::snprintf(buf, sizeof(buf), "%g", value);
+  if (n > 0) {
+    const auto len = static_cast<std::size_t>(n) < sizeof(buf)
+                         ? static_cast<std::size_t>(n)
+                         : sizeof(buf) - 1;
+    Append(std::string_view(buf, len));
+  }
+}
+
+LogMessage& LogMessage::operator<<(const void* pointer) noexcept {
+  if (pointer == nullptr) {
+    Append("(null)");
+    return *this;
+  }
+  char buf[32];
+  const int n = std::snprintf(buf, sizeof(buf), "%p", pointer);
+  if (n > 0) Append(std::string_view(buf, static_cast<std::size_t>(n)));
+  return *this;
+}
+
 bool Logger::Enabled(Level level) const noexcept {
   return static_cast<int>(level) >= level_.load(std::memory_order_relaxed);
 }
