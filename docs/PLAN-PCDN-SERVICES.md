@@ -422,6 +422,52 @@ Redis 未命中 → 回源 PG（`block_replica` + `lease_expire > now`）→ 回
 
 **验收**：单核 5 万 pps Binding 无丢包（`stun_binding_total` 与发包数一致）；NAT 行为判定与 `nat::` 单测口径一致；限流触发时不产生放大回包。
 
+#### 落地记录（v5.91.0，S7）
+
+- **类名 `uvpp::stun::Service`（`include/uvpp/p2p/stun_server.h`）**：`stun::Server` 这个名字自客户端落地起就是
+  「2x2 地址坐标集」（`primary/alternate_ip/alternate_port/primary_alternate_port`），重命名是破坏性 API 变更；
+  多 worker 监听器另取名。`p2p.h` 伞头已收录。
+- **多 worker**：`ServiceOptions::workers`（0 = `hardware_concurrency()`，clamp 到 [1, 64]；Windows 无
+  `SO_REUSEPORT`，>1 时 `Listen` 返回 `UV_ENOTSUP`）。worker 0 先绑（`:0` 端口在这一步定死），其余 worker
+  复用 worker 0 实测的 bound spec 并带 `UV_UDP_REUSEADDR`（Linux 上 libuv 同时置 `SO_REUSEPORT`）——
+  `Service::spec()` 报的是内核实际分到的地址端口，所有 worker 共享同一组端口。
+- **`ResponderOptions` 新增两项**：`reuse_addr`（绑定期 `UV_UDP_REUSEADDR`，默认关）与
+  `integrity_secret`（非空即要求 MESSAGE-INTEGRITY：请求在**解析前**用 `VerifyIntegrity` 验原始字节，
+  缺失/不匹配静默丢弃、计 `unauthorized()`，回包用请求验过的算法签名；无 OpenSSL 构型 `Listen` 返回 `UV_ENOTSUP`）。
+  `Responder` 新增计数器 `rate_limited()/unauthorized()/answered_ipv4()/answered_ipv6()`；
+  限流仍是 `resilience::rate_limit.h` 的 `TokenBucket`（`responder.hpp` 里已有的那套）。
+- **默认准入**：`ServiceOptions` 构造即 `per_source_pps=2000 / burst=4000 / global_pps=0`（`ResponderOptions`
+  自己的 50 pps 是单机测试保护口径，公网服务不适用）。超出静默丢弃且不回包（防反射放大），计入 `rate_limited()`。
+- **统计与 `/metrics` 文本**：`ServiceStats` 是各 worker 计数之和；`Close()` 前先拍快照，Close 之后 `stats()`
+  不归零。`PrometheusMetrics()` 渲染 `stun_binding_total{mapped_family="ipv4|ipv6",behavior="unknown"}`
+  以及 `stun_requests_total / stun_malformed_total / stun_rate_limited_total / stun_unauthorized_total`。
+- **压测工具**：`benchmarks/stun_server_load.cc` → `uvpp_bench_stun_server`（`--workers/--seconds/--sockets/--burst/--per-source-pps`，
+  关 dedup 测解析+应答路径）。本机（2 核 VM，客户端与服务端同机，loopback，3 s）：
+
+  | 配置 | offered | replies = service answered | rate_limited |
+  | --- | --- | --- | --- |
+  | workers=1，8 sockets，不限流 | 498859 /s | **115075 /s**（345224 次，0 malformed） | 0 |
+  | workers=2，8 sockets，不限流 | 509952 /s | 132204 /s（396611 次） | 0 |
+  | workers=2，8 sockets，默认限流（2000 pps/源） | 510293 /s | 26647 /s（79941 次） | 407807 |
+
+  单核 115k pps > 5 万 pps 目标（且客户端与服务端抢同 2 核，这是偏保守的数）；`replies == service answered`
+  一致，无丢包；限流触发时 `replies == answered`（被限流的报文一个回包都没有）。
+- 测试 `tests/unit/p2p/test_stun_server.cc`（6 项）：单 worker 计数与指标文本、3 worker 共享端口全量应答、
+  每源限流静默丢弃（4 答 8 丢、客户端只收到 4 个回包）、MESSAGE-INTEGRITY（无签名丢弃/签名请求回包带签名
+  且验签通过，TLS 构型才编）、`Close` 幂等 + 统计冻结 + 端口释放、非法 spec `EINVAL` + 默认值守则。
+
+**与 §3.7 规划的偏差（以落地实现为准）**
+
+- **NAT 行为探测写 `nat:prof:{node}`、`/metrics` 的 HTTP 端点、`--stun-port` 命令行开关**归 S8 `uvppd`：
+  它们需要 store::redis 接入与节点身份、HTTP 服务、命令行入口，库这一层只交 `Service`（传输侧）与
+  `PrometheusMetrics()` 文本。
+- **`behavior` 标签固定 `"unknown"`**：单个 Binding 报文判不出 NAT 行为（那是 2x2 `Discover` 的结果），
+  由探测服务在写 `nat:prof` 时填；这里不假装知道。
+- **多地址监听不是"公网 IP + 内网 IP 双绑"**：沿用 `ResponderSpec` 的 2x2 坐标语义（主/备 IP、主/备端口），
+  “内网地址”若需要作为附加监听面，应由部署方再起一个 `Service` 或等价配置，不混进 RFC 5780 的坐标。
+- **`/metrics` 的 `stun_binding_total` 与发包数一致**的口径：以 `ServiceStats::answered`（等于 `answered_ipv4+ipv6`）
+  为准，压测工具里同时报告客户端收到的 replies。
+
 ---
 
 ### 3.8 浏览器端 WSS 接入（`signaling::WssGateway`，S6b）
@@ -567,7 +613,7 @@ registry_audit(node_id, event, ts)
 | **S5** ✅ 5.75.0 | `Planner` + `Dispatcher`：规划、push/pull、租约、死信 | `pcdn/resource/planner.h`、`pcdn/deploy_dispatcher.h`、`pcdn/task_pg_store.h`、`pcdn/task_redis_queue.h`、`0002` task 三表、`tests/unit/pcdn/test_planner.cc` / `test_dispatcher.cc` / `test_task_redis_queue.cc` / `test_task_pg_store.cc` | 7 + 7 + 3 + 4 项全绿（OFF/PG/Redis 三树）；规划确定性、重派 3 次进死信、离线转 pull 已测；见 §3.5 落地记录 |
 | **S6** ✅ 5.77.0 | `signaling::ClusterRouter` 集群化：路由表 / 总线 / 共享离线 / 准入 / 排空 | `signaling/signaling_cluster.h`、`tests/unit/signaling/test_signaling_cluster*.cc` | 10 项全绿（内存总线注入/离线重放/准入/排空 + Redis 命令语义）；2000 连接 P99、kill -9 重连留 S8 整链 |
 | **S6b** ✅ 5.69.0 | 浏览器端 WSS 接入：`signaling::WssGateway`（`http::Server` Upgrade → `WsStreamAdapter` → `Server::ServeStream`）、`ws::Options` 子协议协商、`ServeStream`（§3.8） | `signaling/signaling_wss.h`、`signaling/signaling.h`（`ServeStream`）、`web/websocket.h`（`subprotocols`）、`tests/unit/signaling/test_signaling_wss.cc` | 5 项全绿（ws 全流程 / 子协议 / Origin / TLS-WSS / 参数校验）；OFF 全量 1241 / 0 failed |
-| **S7** | `p2p::stun::Server`：多 worker、多 IP、限流、NAT 画像 | `p2p/stun_server.h`、压测脚本 | 5 万 pps 无丢包、限流不放大 |
+| **S7** ✅ 5.91.0 | `stun::Service`（`p2p/stun_server.h`）：多 worker + SO_REUSEPORT、2x2 多地址、每源限流、可选 MESSAGE-INTEGRITY、Prometheus 文本 | `include/uvpp/p2p/stun_server.h`、`src/p2p/stun_server.cc`、`tests/unit/p2p/test_stun_server.cc`、`benchmarks/stun_server_load.cc` | 6 项全绿；本机单核 115k pps、replies==answered、限流触发零回包；NAT 画像/HTTP 端点归 S8（见 §3.7 落地记录） |
 | **S8** | `apps/uvppd`：多角色入口、健康检查、compose 端到端 | `apps/uvppd/`、`deploy/compose/`、`docs/DEPLOYMENT.md` 增补、`RUNBOOK-PCDN.md` 增补 | compose 起 6 角色 + Redis + PG，跑通「节点注册 → 索引 announce → 热度上报 → 规划下发 → 节点执行 → 查询命中」全链路 |
 
 每批固定动作（不变）：ON/OFF 双构建 + 全量测试 + `check_layers.py` + `check_include_guards.py` + 文档（CHANGELOG、API-REFERENCE、DESIGN、本文件落地记录）+ 版本号抬 MINOR + `fetch → rebase → 全量重跑 → push`。

@@ -33,4 +33,5 @@
 #include <uvpp/p2p/nat_upnp.h>
 #include <uvpp/p2p/port_mapper.h>
 #include <uvpp/p2p/stun.h>
+#include <uvpp/p2p/stun_server.h>
 #include <uvpp/p2p/turn.h>

@@ -1975,6 +1975,7 @@ if(UVPP_BUILD_TESTS)
     tests/unit/transport/test_transports.cc
     tests/unit/transport/test_datagram.cc
     tests/unit/p2p/test_stun.cc
+    tests/unit/p2p/test_stun_server.cc
     tests/unit/p2p/test_nat_discovery.cc
     tests/unit/p2p/test_nat_gateway.cc
     tests/unit/p2p/test_port_mapper.cc
@@ -2292,6 +2293,10 @@ if(UVPP_BUILD_BENCHMARKS AND NOT CMAKE_CROSSCOMPILING)
   # only makes sense with at least one backend compiled in, and it borrows the
   # test suite's embedded self-signed certificate, so it is registered here
   # rather than in the generic loop.
+  # STUN 服务压测工具（PLAN-PCDN-SERVICES S7）：多 worker loopback 发包，报 offered/replies pps。
+  add_executable(uvpp_bench_stun_server benchmarks/stun_server_load.cc)
+  target_link_libraries(uvpp_bench_stun_server PRIVATE uvpp)
+
   # 统一协议层的值编码微基准（PLAN-PROTOBUF §7.4）：老 TLV / protobuf / 线上混合值三种形态。
   if(UVPP_PROTOBUF AND UVPP_WIRE_PROTOBUF)
     add_executable(uvpp_bench_proto_wire benchmarks/proto_wire.cc)

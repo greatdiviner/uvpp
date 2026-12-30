@@ -6104,3 +6104,17 @@ RequestId | Status | PayloadLength`），与其它控制面服务各写一套信
   `tests/unit/pcdn/test_pcdn_proto_limits.cc`。
 - **性能**：block value 换成 protobuf-lite 后 encode ~1.25×、decode ~2.0–2.1×（1 副本 <1 µs、8 副本 ~3.5 µs），
   字节体积降到 legacy 的 63–66%。这是"统一值编码"的真实代价，写在 PLAN §7 验收结论里，不当作 ±10% 达标。
+
+### v5.91.0：多 worker STUN 服务（PLAN-PCDN-SERVICES S7）
+
+`stun::Responder` 是一个 loop、一组 socket、一张限流表——够做单机测试应答端，不够做公网服务。
+`stun::Service` 把 N 个 `Responder` 放到 N 个 `LoopThread` 上：worker 0 先按 `ResponderSpec` 绑
+（`:0` 在这一步落成实际端口），其余 worker 拿 worker 0 实测的 bound spec 加 `UV_UDP_REUSEADDR`
+（Linux 上 libuv 同时置 `SO_REUSEPORT`）绑同一组地址端口，内核按四元组把报文分给其中一个 worker。
+
+准入在 `Responder` 已有入口做：每源 `TokenBucket`（默认 2000 pps / burst 4000）+ 可选全局桶；超限静默丢弃、
+只加 `rate_limited()`，不回错误包——UDP 服务端回错误包等于给反射放大递刀。`integrity_secret` 打开后
+先对原始报文 `VerifyIntegrity` 再解析，失败计 `unauthorized()` 并丢弃；回包用请求验过的算法签。
+
+计数分到 worker 上（原子计数器，loop 线程内写），`ServiceStats` 汇总；`Close()` 先在各自 loop 线程停收、
+关 socket，再停并线程，关闭前拍一份快照，所以 Close 之后读到的仍是终值而不是全零。

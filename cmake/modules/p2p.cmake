@@ -8,6 +8,7 @@ set(UVPP_P2P_SOURCES
   src/p2p/port_mapper.cc
   src/p2p/nat_upnp.cc
   src/p2p/stun.cc
+  src/p2p/stun_server.cc
   src/p2p/nat.cc
   src/p2p/ice.cc
   src/p2p/turn.cc

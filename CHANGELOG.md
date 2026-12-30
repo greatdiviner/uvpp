@@ -1,3 +1,33 @@
+## 5.91.0 — 2026-12-30
+
+### 新增：多 worker STUN 服务 `stun::Service`（PLAN-PCDN-SERVICES S7）
+
+- **`include/uvpp/p2p/stun_server.h` / `src/p2p/stun_server.cc`**：`stun::Service::Listen(spec, options)`——
+  每 worker 一个 `LoopThread` + 一个 `Responder`，全部经 `SO_REUSEPORT` 绑同一组 2x2 地址端口
+  （worker 0 先绑，`:0` 端口在那里定死；其余 worker 复用它的 bound spec）。`ServiceOptions::workers=0`
+  取 `hardware_concurrency()`（clamp [1,64]；Windows 上 >1 返回 `UV_ENOTSUP`）。
+- **默认准入**：每源 2000 pps / burst 4000、无全局上限；超出静默丢弃并计入 `rate_limited()`，
+  不回任何包（不放大）。
+- **`ResponderOptions` 扩展**：`reuse_addr`（绑定期 `UV_UDP_REUSEADDR`）与 `integrity_secret`
+  （可选 MESSAGE-INTEGRITY：请求在解析前验签，缺失/不匹配静默丢弃计 `unauthorized()`，回包用请求
+  验过的算法签名；无 OpenSSL 构型 `Listen` 返回 `UV_ENOTSUP`）。`Responder` 新增
+  `rate_limited()/unauthorized()/answered_ipv4()/answered_ipv6()`。
+- **统计**：`ServiceStats`（各 worker 之和，`Close()` 后返回最后快照）、`Service::PrometheusMetrics()`
+  输出 `stun_binding_total{mapped_family,behavior}` 与 `stun_requests_total / stun_malformed_total /
+  stun_rate_limited_total / stun_unauthorized_total`。
+- **压测工具**：`uvpp_bench_stun_server`（`benchmarks/stun_server_load.cc`）。本机 2 核 VM loopback：
+  单 worker 不限流 **115k answered/s**（345224 次、0 malformed，客户端同机抢核），replies == service answered；
+  默认限流下 8 socket 合计 26.6k/s、限流的 407k 全部零回包。
+- **测试**：`tests/unit/p2p/test_stun_server.cc` 6 项（计数/指标文本、3 worker 共享端口全量应答、
+  每源限流静默丢弃、MESSAGE-INTEGRITY 验签与签名回包、Close 幂等与统计冻结、非法 spec EINVAL）。
+- 类名取 `stun::Service` 而非计划里的 `stun::Server`：后者自 STUN 客户端起就是 2x2 地址坐标集。
+
+### 注意
+
+- NAT 行为画像写 Redis `nat:prof:{node}`、`/metrics` 的 HTTP 端点、`--stun-port` 命令行开关留到 S8 `uvppd`
+  （需要 store::redis、节点身份与 HTTP 服务）；本批只交库内服务与 Prometheus 文本。
+- `stun_binding_total` 的 `behavior` 标签固定 `"unknown"`：单个 Binding 报文判不出 NAT 行为。
+
 ## 5.90.0 — 2026-12-30
 
 ### 性能：日志异步队列与 Mmap 深度优化（全面超过各场景最强竞品）

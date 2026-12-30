@@ -1148,6 +1148,10 @@ struct Responder::Impl : std::enable_shared_from_this<Responder::Impl> {
   std::atomic<std::size_t> requests{0};
   std::atomic<std::size_t> answered{0};
   std::atomic<std::size_t> malformed{0};
+  std::atomic<std::size_t> rate_limited{0};
+  std::atomic<std::size_t> unauthorized{0};
+  std::atomic<std::size_t> answered_v4{0};
+  std::atomic<std::size_t> answered_v6{0};
   bool closed = false;
 };
 
@@ -1165,6 +1169,7 @@ void Responder::Impl::OnDatagram(int index, const Endpoint& from, std::string_vi
       global_bucket.emplace(options.global_pps, std::max(1000.0, options.global_pps * 0.05), now);
     }
     if (!global_bucket->TryTake(1.0, now)) {
+      rate_limited.fetch_add(1, std::memory_order_relaxed);
       return;
     }
   }
@@ -1190,8 +1195,21 @@ void Responder::Impl::OnDatagram(int index, const Endpoint& from, std::string_vi
     }
     it->second.last_used_ns = now;
     if (!it->second.bucket.TryTake(1.0, now)) {
+      rate_limited.fetch_add(1, std::memory_order_relaxed);
       return;
     }
+  }
+
+  // MESSAGE-INTEGRITY admission (optional). Checked on the raw datagram, before
+  // parsing/allocating: a request without a valid signature is dropped silently.
+  std::optional<IntegrityAlgorithm> verified_algorithm;
+  if (!options.integrity_secret.empty()) {
+    Result<IntegrityAlgorithm> verified = VerifyIntegrity(data, options.integrity_secret);
+    if (!verified) {
+      unauthorized.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    verified_algorithm = *verified;
   }
 
   requests.fetch_add(1, std::memory_order_relaxed);
@@ -1222,6 +1240,11 @@ void Responder::Impl::OnDatagram(int index, const Endpoint& from, std::string_vi
                                                                       existing->second.wire);
           if (rc >= 0) {
             answered.fetch_add(1, std::memory_order_relaxed);
+            if (existing->second.to.family() == AF_INET) {
+              answered_v4.fetch_add(1, std::memory_order_relaxed);
+            } else {
+              answered_v6.fetch_add(1, std::memory_order_relaxed);
+            }
           }
         }
         return;
@@ -1284,7 +1307,17 @@ void Responder::Impl::OnDatagram(int index, const Endpoint& from, std::string_vi
   if (auto port = request.response_port(); port) {
     to = WithPort(from, *port);
   }
-  const std::string wire = reply.Encode();
+  std::string wire;
+  if (verified_algorithm) {
+    Result<std::string> signed_wire =
+        reply.EncodeWithIntegrity(IntegrityKey{options.integrity_secret, *verified_algorithm});
+    if (!signed_wire) {
+      return;
+    }
+    wire = std::move(*signed_wire);
+  } else {
+    wire = reply.Encode();
+  }
   int rc = slots[target].socket->TrySend(to, wire);
   if (rc == UV_EAGAIN) {
     // The socket buffer is momentarily full: queue a copy instead of dropping the
@@ -1293,6 +1326,11 @@ void Responder::Impl::OnDatagram(int index, const Endpoint& from, std::string_vi
   }
   if (rc >= 0) {
     answered.fetch_add(1, std::memory_order_relaxed);
+    if (to.family() == AF_INET) {
+      answered_v4.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      answered_v6.fetch_add(1, std::memory_order_relaxed);
+    }
     if (!dedup_key.empty()) {
       if (dedup.size() > 4096) {
         for (auto entry = dedup.begin(); entry != dedup.end();) {
@@ -1320,6 +1358,11 @@ Result<std::shared_ptr<Responder>> Responder::Listen(Loop* loop, const Responder
   if (loop == nullptr || !spec.primary.valid()) {
     return Error(UV_EINVAL);
   }
+#if !defined(UVPP_HAS_TLS)
+  if (!options.integrity_secret.empty()) {
+    return Error(UV_ENOTSUP);  // HMAC needs OpenSSL
+  }
+#endif
 
   auto impl = std::make_shared<Impl>();
   impl->loop = loop;
@@ -1336,7 +1379,7 @@ Result<std::shared_ptr<Responder>> Responder::Listen(Loop* loop, const Responder
     if (!socket) {
       return Error(rc != 0 ? rc : UV_ENOMEM);
     }
-    rc = socket->Bind(wanted[i]->bind);
+    rc = socket->Bind(wanted[i]->bind, options.reuse_addr ? UV_UDP_REUSEADDR : 0);
     if (rc < 0) {
       return Error(rc);
     }
@@ -1355,7 +1398,8 @@ Result<std::shared_ptr<Responder>> Responder::Listen(Loop* loop, const Responder
     if (derived.valid() && derived != impl->slots[0].bound) {
       int rc = 0;
       std::shared_ptr<Udp> socket = Udp::Create(loop, &rc);
-      if (socket && socket->Bind(derived) >= 0) {
+      if (socket &&
+          socket->Bind(derived, options.reuse_addr ? UV_UDP_REUSEADDR : 0) >= 0) {
         impl->slots[3].socket = std::move(socket);
         impl->slots[3].bound = impl->slots[3].socket->Local();
         impl->slots[3].advertised = impl->slots[3].bound;
@@ -1427,6 +1471,22 @@ std::size_t Responder::answered() const noexcept {
 
 std::size_t Responder::malformed() const noexcept {
   return impl_->malformed.load(std::memory_order_relaxed);
+}
+
+std::size_t Responder::rate_limited() const noexcept {
+  return impl_->rate_limited.load(std::memory_order_relaxed);
+}
+
+std::size_t Responder::unauthorized() const noexcept {
+  return impl_->unauthorized.load(std::memory_order_relaxed);
+}
+
+std::size_t Responder::answered_ipv4() const noexcept {
+  return impl_->answered_v4.load(std::memory_order_relaxed);
+}
+
+std::size_t Responder::answered_ipv6() const noexcept {
+  return impl_->answered_v6.load(std::memory_order_relaxed);
 }
 
 Loop* Responder::loop() const noexcept { return impl_->loop; }

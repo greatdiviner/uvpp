@@ -560,6 +560,18 @@ struct ResponderOptions {
   /// Re-send the cached response when the same transaction id arrives from the
   /// same source within the RFC 5780 retransmission window (5 s).
   bool dedup = true;
+  /// Bind-time flag: pass UV_UDP_REUSEADDR to the listener sockets (libuv sets
+  /// SO_REUSEPORT as well on Linux), which is what lets several workers bind
+  /// the same address/port set. Off by default; single-instance behaviour is
+  /// unchanged.
+  bool reuse_addr = false;
+  /// When non-empty every Binding request must carry a valid MESSAGE-INTEGRITY
+  /// (HMAC-SHA1/SHA256 keyed with this secret); replies are signed with the
+  /// algorithm the request verified under. Missing or bad integrity is dropped
+  /// silently (no error packet -> no reflection amplification) and counted in
+  /// `unauthorized()`. Needs OpenSSL: without UVPP_HAS_TLS `Listen` returns
+  /// UV_ENOTSUP.
+  std::string integrity_secret;
 };
 
 /// A STUN responder: answers binding requests, and honours CHANGE-REQUEST by
@@ -588,6 +600,13 @@ class UVPP_API Responder {
   std::size_t requests() const noexcept;
   std::size_t answered() const noexcept;
   std::size_t malformed() const noexcept;
+  /// Datagrams dropped by admission control (per-source or global bucket).
+  std::size_t rate_limited() const noexcept;
+  /// Datagrams dropped because MESSAGE-INTEGRITY was missing or invalid.
+  std::size_t unauthorized() const noexcept;
+  /// Successful answers split by the mapped address family (v4/v6).
+  std::size_t answered_ipv4() const noexcept;
+  std::size_t answered_ipv6() const noexcept;
 
   Loop* loop() const noexcept;
 
