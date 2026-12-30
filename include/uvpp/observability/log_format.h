@@ -49,6 +49,19 @@ class UVPP_API Formatter {
                      std::size_t* written) const noexcept = 0;
   /// 模板是否等价于只输出 `record.message`（Sink 可据此跳过虚调用直接写消息）。
   virtual bool IsMessageOnly() const noexcept { return false; }
+  /// 是否支持不构造完整 Record 的默认模板直达快路径（timestamp/level/tag/message）。
+  virtual bool HasDefaultFastFormat() const noexcept { return false; }
+  virtual int FormatDefaultFast(Level level, std::uint64_t timestamp_ns,
+                                std::string_view tag, std::string_view message,
+                                std::span<char> out, std::size_t* written) const noexcept {
+    (void)level;
+    (void)timestamp_ns;
+    (void)tag;
+    (void)message;
+    (void)out;
+    (void)written;
+    return -1;
+  }
 };
 
 using FormatterPtr = std::shared_ptr<Formatter>;
@@ -72,6 +85,10 @@ class UVPP_API TextFormatter final : public Formatter {
   int Format(const Record& record, std::span<char> out,
              std::size_t* written) const noexcept override;
   bool IsMessageOnly() const noexcept override;
+  bool HasDefaultFastFormat() const noexcept override;
+  int FormatDefaultFast(Level level, std::uint64_t timestamp_ns,
+                        std::string_view tag, std::string_view message,
+                        std::span<char> out, std::size_t* written) const noexcept override;
   const std::string& pattern() const;
 
  private:

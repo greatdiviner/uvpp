@@ -740,3 +740,31 @@ UVPP_TEST(log_template, coroutine_context_survives_suspend_and_isolation) {
     CHECK_EQ(seen_b[3], std::string("end:B:1"));
   }
 }
+
+UVPP_TEST(log_template, formatter_default_fast_matches_general_format) {
+  TextFormatterOptions opt;
+  opt.timezone = TimeZone::kUtc;
+  opt.precision = TimestampPrecision::kMilliseconds;
+  auto fast = TextFormatter::Create(opt);
+  CHECK_TRUE(static_cast<bool>(fast));
+  if (!fast) return;
+  CHECK_TRUE((*fast)->HasDefaultFastFormat());
+  const Record r = SampleRecord();
+  char general_buf[512] = {};
+  char fast_buf[512] = {};
+  std::size_t general_len = 0;
+  std::size_t fast_len = 0;
+  CHECK_EQ((*fast)->Format(r, std::span<char>(general_buf, sizeof(general_buf)), &general_len), 0);
+  CHECK_EQ((*fast)->FormatDefaultFast(r.level, r.timestamp_ns, r.tag, r.message,
+                                      std::span<char>(fast_buf, sizeof(fast_buf)), &fast_len),
+           0);
+  CHECK_EQ(general_len, fast_len);
+  CHECK_EQ(std::string_view(general_buf, general_len),
+           std::string_view(fast_buf, fast_len));
+
+  auto custom = MakeText("{level} {message}");
+  CHECK_TRUE(!custom->HasDefaultFastFormat());
+  auto json = JsonFormatter::Create();
+  CHECK_TRUE(static_cast<bool>(json));
+  if (json) CHECK_TRUE(!(*json)->HasDefaultFastFormat());
+}

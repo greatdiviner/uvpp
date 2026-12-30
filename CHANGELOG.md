@@ -1,3 +1,27 @@
+## 5.109.0 — 2026-12-31
+
+### 日志性能：默认模板/JSON 热路径直达格式化、无锁 WAL 快写与 Writer 快路径
+
+- **默认模板专用快路径**：`TextFormatter` 对默认 `PatternForPreset(Preset::kDefault)`（未开启 `escape_newlines`）启用
+  按秒缓存 `YYYY-MM-DD HH:MM:SS` 前缀的直写渲染；新增 `Formatter::HasDefaultFastFormat/FormatDefaultFast` 可选接口，
+  `FileSink` 默认模板直接按 `(level, timestamp_ns, tag, message)` 格式化，不再构造完整 `Record` 或获取无关的
+  thread/process/logger 字段，输出与原通用路径逐字节一致。
+- **JSON 时间戳与常量键快写**：RFC3339 时间戳前缀按秒缓存复用；JSON 常量键与安全字符串（时间戳、level、trace hex）
+  走跳过转义扫描的字面量写入，`otel_fields` 与普通字段路径复用同一套转义语义。
+- **FileSink 非 message-only 无锁 WAL 热路径**：在 `Logger::LogWithFieldsAt` 内为默认文本/JSON 模板复用每线程
+  `FastFileHotCache`，直接把格式化结果写入本线程 WAL 并 release 发布 `pos/written`，跳过 `SpinMutex`、
+  `PublishWalHeaderLocked` 与 `FastFileHotInvalidate`；仅容量接近边界/格式化失败/活动 trace 时回落原有加锁与
+  通用路径，WAL 崩溃恢复、平铺配额、压缩与不丢行语义保持不变。
+- **Writer 热路径**：`Writer::Append(string_view/char)` 先走一次热判断的快速路径，仅软截断/UTF-8 边界/溢出时进入
+  `AppendSlow`，减少每次追加的分支与函数调用开销。
+- **基准（200k×32B，2 vCPU VM，`LD_PRELOAD=fastclock.so`，`/dev/shm`，单线程）**：
+  - 默认模板格式化微基准：~6.2–7.0ms（本轮前 ~27.3ms）；
+  - 默认模板 FileSink 完整写入：~20.8–21.3ms（5.107.0 ~46ms）；
+  - JSON 完整写入：~93.6ms（5.107.0 ~143ms）；
+  - `{message}` message-only：~7.3–8.0ms；路由默认模板：~32.4ms（`routed=200000/fb=0/failed=0`）。
+- **测试**：`uvpp_tests log_template` 15/15（新增默认模板直达格式与通用格式一致性测试）、`log_route` 23/23、
+  `coro` 44/44、`log` 79/79 全部通过。
+
 ## 5.108.0 — 2026-12-31
 
 ### 新增：推送链路 `signaling::PushCoordinator` / `LocalPushDispatcher`（PLAN-SIGNALING §14 L6）

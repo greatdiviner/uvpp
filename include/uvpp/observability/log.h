@@ -44,6 +44,7 @@ UVPP_API const char* LevelName(Level level) noexcept;
 UVPP_API const char* LevelShortName(Level level) noexcept;
 /// OpenTelemetry SeverityNumber 映射（TRACE=1/DEBUG=5/INFO=9/WARN=13/ERROR=17/FATAL=21）。
 UVPP_API int SeverityNumber(Level level) noexcept;
+UVPP_API std::string_view ProcessName() noexcept;
 
 /// 结构化字段值类型。
 enum class ValueKind : std::uint8_t {
@@ -270,6 +271,13 @@ struct FastFileCtx {
   bool direct_mmap = false;
   bool inline_direct = false;
   std::uint64_t cookie = 0;
+  void* formatter = nullptr;
+  int (*format_record)(void* formatter, const Record& record, char* out,
+                       std::size_t cap, std::size_t* written) noexcept = nullptr;
+  int (*format_default_fast)(void* formatter, Level level, std::uint64_t timestamp_ns,
+                             std::string_view tag, std::string_view message,
+                             char* out, std::size_t cap,
+                             std::size_t* written) noexcept = nullptr;
 };
 
 struct alignas(64) FastStatSlot {
@@ -606,23 +614,66 @@ inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::strin
           filtered_.fetch_add(1, std::memory_order_relaxed);
           return 0;
         }
-        if (__builtin_expect(static_cast<int>(level) >= hot.file_min_level &&
-                                 message.size() <= hot.max_size, 1)) {
-          const std::size_t total = message.size() + 1;
-          if (__builtin_expect(hot.pos + total <= hot.limit, 1)) {
-            const std::uint64_t npos = hot.pos + total;
-            char* dst = hctx->direct_mmap ? (hot.map + hot.pos)
-                                          : (hot.wal + (hot.pos - hot.base));
-            detail::FastCopyLine(dst, message.data(), message.size());
-            dst[message.size()] = '\n';
-            hot.pos = npos;
-            hot.fs->pos.store(npos, std::memory_order_release);
-            hot.fs->written.store(hot.fs->written.load(std::memory_order_relaxed) + 1,
-                                  std::memory_order_relaxed);
-            hot.stat->written.store(hot.stat->written.load(std::memory_order_relaxed) + 1,
+        if (__builtin_expect(static_cast<int>(level) >= hot.file_min_level, 1)) {
+          if (hctx->message_only) {
+            if (__builtin_expect(message.size() <= hot.max_size, 1)) {
+              const std::size_t total = message.size() + 1;
+              if (__builtin_expect(hot.pos + total <= hot.limit, 1)) {
+                const std::uint64_t npos = hot.pos + total;
+                char* dst = hctx->direct_mmap ? (hot.map + hot.pos)
+                                              : (hot.wal + (hot.pos - hot.base));
+                detail::FastCopyLine(dst, message.data(), message.size());
+                dst[message.size()] = '\n';
+                hot.pos = npos;
+                hot.fs->pos.store(npos, std::memory_order_release);
+                hot.fs->written.store(hot.fs->written.load(std::memory_order_relaxed) + 1,
+                                      std::memory_order_relaxed);
+                hot.stat->written.store(
+                    hot.stat->written.load(std::memory_order_relaxed) + 1,
+                    std::memory_order_relaxed);
+                if (__builtin_expect(level == Level::kFatal, 0)) Flush();
+                return 0;
+              }
+            }
+          } else if (!hctx->direct_mmap && hctx->format_cap != 0 &&
+                     (hctx->format_default_fast != nullptr ||
+                      (hctx->format_record != nullptr && !trace::Current().valid())) &&
+                     __builtin_expect(hot.pos + hctx->format_cap <= hot.limit, 1)) {
+            char* dst = hot.wal + (hot.pos - hot.base);
+            std::size_t written = 0;
+            int fmt_rc;
+            if (hctx->format_default_fast != nullptr) {
+              fmt_rc = hctx->format_default_fast(
+                  hctx->formatter, level, detail::FastNowNanos(), tag, message, dst,
+                  hctx->format_cap, &written);
+            } else {
+              Record rec;
+              rec.level = level;
+              rec.timestamp_ns = detail::FastNowNanos();
+              rec.thread_id = detail::FastCurrentThreadId();
+              rec.process_id = detail::FastCurrentProcessId();
+              rec.process_name = ProcessName();
+              rec.tag = tag.data() == nullptr ? "" : tag.data();
+              rec.message = message;
+              rec.logger_name = std::string_view("uvpp");
+              if (source_enabled_.load(std::memory_order_relaxed)) rec.source = source;
+              fmt_rc = hctx->format_record(hctx->formatter, rec, dst, hctx->format_cap,
+                                           &written);
+            }
+            if (__builtin_expect(fmt_rc == 0 && written + 1 <= hctx->format_cap, 1)) {
+              dst[written] = '\n';
+              const std::uint64_t npos = hot.pos + written + 1;
+              hot.pos = npos;
+              hot.fs->pos.store(npos, std::memory_order_release);
+              hot.fs->written.store(hot.fs->written.load(std::memory_order_relaxed) + 1,
                                     std::memory_order_relaxed);
-            if (__builtin_expect(level == Level::kFatal, 0)) Flush();
-            return 0;
+              hot.stat->written.store(
+                  hot.stat->written.load(std::memory_order_relaxed) + 1,
+                  std::memory_order_relaxed);
+              if (__builtin_expect(level == Level::kFatal, 0)) Flush();
+              return 0;
+            }
+            // 格式化失败/超限：此处不做额外统计，直接回落完整路径按原语义处理。
           }
         }
       }
@@ -644,10 +695,18 @@ inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::strin
       if (kind == detail::kFastFile) {
         const detail::FastFileCtx* ctx =
             static_cast<const detail::FastFileCtx*>(sink->fast_ctx_);
-        if (ctx != nullptr && ctx->message_only && ctx->tags_empty &&
+        const bool fast_message =
+            ctx != nullptr && ctx->message_only && ctx->tags_empty &&
             static_cast<int>(level) >= ctx->min_level &&
             message.size() <= ctx->max_message &&
-            message.size() + 1 <= ctx->format_cap) {
+            message.size() + 1 <= ctx->format_cap;
+        const bool fast_format =
+            ctx != nullptr && !ctx->message_only && ctx->tags_empty &&
+            !ctx->direct_mmap && ctx->format_cap != 0 &&
+            static_cast<int>(level) >= ctx->min_level &&
+            (ctx->format_default_fast != nullptr ||
+             (ctx->format_record != nullptr && !trace::Current().valid()));
+        if (fast_message || fast_format) {
           detail::FastFileHotCache& hot = detail::g_fast_hot;
           if (__builtin_expect(hot.ctx != ctx || hot.cookie != ctx->cookie ||
                                    hot.logger != this || hot.fs == nullptr ||
@@ -690,28 +749,67 @@ inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::strin
             }
           }
           if (__builtin_expect(hot.ctx == ctx, 1)) {
-            detail::FastFileSlot* fs = hot.fs;
-            const std::size_t total = message.size() + 1;
-            if (__builtin_expect(hot.pos + total <= hot.limit, 1)) {
-              const std::uint64_t npos = hot.pos + total;
-              char* dst;
-              if (ctx->direct_mmap) {
-                if (!ctx->inline_direct) goto fast_miss;
-                dst = hot.map + hot.pos;
-              } else {
-                dst = hot.wal + (hot.pos - hot.base);
-              }
-              detail::FastCopyLine(dst, message.data(), message.size());
-              dst[message.size()] = '\n';
-              hot.pos = npos;
-            hot.fs->pos.store(npos, std::memory_order_release);
-              fs->written.store(fs->written.load(std::memory_order_relaxed) + 1,
-                                std::memory_order_relaxed);
-              detail::FastStatSlot* stat = hot.stat;
-              stat->written.store(stat->written.load(std::memory_order_relaxed) + 1,
+            if (ctx->message_only) {
+              detail::FastFileSlot* fs = hot.fs;
+              const std::size_t total = message.size() + 1;
+              if (__builtin_expect(hot.pos + total <= hot.limit, 1)) {
+                const std::uint64_t npos = hot.pos + total;
+                char* dst;
+                if (ctx->direct_mmap) {
+                  if (!ctx->inline_direct) goto fast_miss;
+                  dst = hot.map + hot.pos;
+                } else {
+                  dst = hot.wal + (hot.pos - hot.base);
+                }
+                detail::FastCopyLine(dst, message.data(), message.size());
+                dst[message.size()] = '\n';
+                hot.pos = npos;
+                hot.fs->pos.store(npos, std::memory_order_release);
+                fs->written.store(fs->written.load(std::memory_order_relaxed) + 1,
                                   std::memory_order_relaxed);
-              if (__builtin_expect(level == Level::kFatal, 0)) Flush();
-              return 0;
+                detail::FastStatSlot* stat = hot.stat;
+                stat->written.store(stat->written.load(std::memory_order_relaxed) + 1,
+                                    std::memory_order_relaxed);
+                if (__builtin_expect(level == Level::kFatal, 0)) Flush();
+                return 0;
+              }
+            } else if (__builtin_expect(hot.pos + ctx->format_cap <= hot.limit, 1)) {
+              char* dst = hot.wal + (hot.pos - hot.base);
+              std::size_t written = 0;
+              int fmt_rc;
+              if (ctx->format_default_fast != nullptr) {
+                fmt_rc = ctx->format_default_fast(
+                    ctx->formatter, level, detail::FastNowNanos(), tag, message, dst,
+                    ctx->format_cap, &written);
+              } else {
+                Record rec;
+                rec.level = level;
+                rec.timestamp_ns = detail::FastNowNanos();
+                rec.thread_id = detail::FastCurrentThreadId();
+                rec.process_id = detail::FastCurrentProcessId();
+                rec.process_name = ProcessName();
+                rec.tag = tag.data() == nullptr ? "" : tag.data();
+                rec.message = message;
+                rec.logger_name = std::string_view("uvpp");
+                if (source_enabled_.load(std::memory_order_relaxed)) rec.source = source;
+                fmt_rc = ctx->format_record(ctx->formatter, rec, dst, ctx->format_cap,
+                                            &written);
+              }
+              if (__builtin_expect(fmt_rc == 0 && written + 1 <= ctx->format_cap, 1)) {
+                dst[written] = '\n';
+                const std::uint64_t npos = hot.pos + written + 1;
+                hot.pos = npos;
+                hot.fs->pos.store(npos, std::memory_order_release);
+                detail::FastFileSlot* fs = hot.fs;
+                fs->written.store(fs->written.load(std::memory_order_relaxed) + 1,
+                                  std::memory_order_relaxed);
+                detail::FastStatSlot* stat = hot.stat;
+                stat->written.store(stat->written.load(std::memory_order_relaxed) + 1,
+                                    std::memory_order_relaxed);
+                if (__builtin_expect(level == Level::kFatal, 0)) Flush();
+                return 0;
+              }
+              // 格式化失败/超限时由下方完整路径按原语义处理。
             }
           }
         }
@@ -815,8 +913,6 @@ UVPP_API Logger& Default() noexcept;
 /// 长连接进程 "worker"）。同一进程名在每次启动后保持不变，日志文件名/目录因此跨重启稳定。
 UVPP_API Result<void> SetProcessName(std::string_view name);
 /// 当前进程的稳定名称（默认 `"main"`）；返回值指向进程生命周期内稳定的存储，线程安全。
-UVPP_API std::string_view ProcessName() noexcept;
-
 inline void SetSink(Sink* sink) noexcept { Default().SetSink(sink); }
 inline void SetSink(std::shared_ptr<Sink> sink) noexcept { Default().SetSink(std::move(sink)); }
 inline void SetLevel(Level level) noexcept { Default().SetLevel(level); }

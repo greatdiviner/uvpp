@@ -36,6 +36,50 @@ class Writer {
   std::size_t size() const noexcept { return len_; }
 
   bool Append(std::string_view s) noexcept {
+    if (__builtin_expect(!overflow_ && !limit_hit_ && len_ < limit_ &&
+                             s.size() <= limit_ - len_ && s.size() <= cap_ - len_,
+                         1)) {
+      std::memcpy(data_ + len_, s.data(), s.size());
+      len_ += s.size();
+      return true;
+    }
+    return AppendSlow(s);
+  }
+
+  bool Append(char c) noexcept {
+    if (__builtin_expect(!overflow_ && !limit_hit_ && len_ < limit_ && len_ < cap_, 1)) {
+      data_[len_++] = c;
+      return true;
+    }
+    return AppendSlow(std::string_view(&c, 1));
+  }
+  bool AppendInt(long long v) noexcept {
+    char buf[32];
+    const auto res = std::to_chars(buf, buf + sizeof(buf), v);
+    if (res.ec != std::errc{}) return false;
+    return Append(std::string_view(buf, static_cast<std::size_t>(res.ptr - buf)));
+  }
+  bool AppendUInt(unsigned long long v) noexcept {
+    char buf[32];
+    const auto res = std::to_chars(buf, buf + sizeof(buf), v);
+    if (res.ec != std::errc{}) return false;
+    return Append(std::string_view(buf, static_cast<std::size_t>(res.ptr - buf)));
+  }
+  bool AppendHexUInt(unsigned long long v, bool upper = false) noexcept {
+    char buf[32];
+    const auto res = std::to_chars(buf, buf + sizeof(buf), v, 16);
+    if (res.ec != std::errc{}) return false;
+    std::string_view sv(buf, static_cast<std::size_t>(res.ptr - buf));
+    if (upper) {
+      for (std::size_t i = 0; i < sv.size(); ++i) {
+        if (buf[i] >= 'a' && buf[i] <= 'f') buf[i] = static_cast<char>(buf[i] - 'a' + 'A');
+      }
+    }
+    return Append(sv);
+  }
+
+ private:
+  bool AppendSlow(std::string_view s) noexcept {
     if (overflow_ || limit_hit_) return false;
     if (len_ >= limit_) {
       if (soft_limit_) {
@@ -70,33 +114,6 @@ class Writer {
     return true;
   }
 
-  bool Append(char c) noexcept { return Append(std::string_view(&c, 1)); }
-  bool AppendInt(long long v) noexcept {
-    char buf[32];
-    const auto res = std::to_chars(buf, buf + sizeof(buf), v);
-    if (res.ec != std::errc{}) return false;
-    return Append(std::string_view(buf, static_cast<std::size_t>(res.ptr - buf)));
-  }
-  bool AppendUInt(unsigned long long v) noexcept {
-    char buf[32];
-    const auto res = std::to_chars(buf, buf + sizeof(buf), v);
-    if (res.ec != std::errc{}) return false;
-    return Append(std::string_view(buf, static_cast<std::size_t>(res.ptr - buf)));
-  }
-  bool AppendHexUInt(unsigned long long v, bool upper = false) noexcept {
-    char buf[32];
-    const auto res = std::to_chars(buf, buf + sizeof(buf), v, 16);
-    if (res.ec != std::errc{}) return false;
-    std::string_view sv(buf, static_cast<std::size_t>(res.ptr - buf));
-    if (upper) {
-      for (std::size_t i = 0; i < sv.size(); ++i) {
-        if (buf[i] >= 'a' && buf[i] <= 'f') buf[i] = static_cast<char>(buf[i] - 'a' + 'A');
-      }
-    }
-    return Append(sv);
-  }
-
- private:
   char* data_;
   std::size_t cap_;
   std::size_t limit_;
@@ -604,7 +621,34 @@ void AppendTimestamp(Writer* out, std::uint64_t timestamp_ns, TimeZone tz,
     else if (spec == "rfc3339us") digits = 6;
     else if (spec == "rfc3339ns") digits = 9;
     else if (spec == "rfc3339") digits = DigitsForPrecision(precision);
-    FormatTimeWithSpec(out, tm, nsec, offset, precision, "%Y-%m-%dT%H:%M:%S");
+    // 秒级前缀 `YYYY-MM-DDTHH:MM:SS` 按秒缓存，避免高频 JSON 日志每条重跑 strftime 循环。
+    struct RfcPrefixCache {
+      std::uint64_t secs = ~std::uint64_t{0};
+      TimeZone tz = TimeZone::kLocal;
+      char buf[24];
+      std::size_t len = 0;
+    };
+    thread_local RfcPrefixCache rfc_cache;
+    const std::uint64_t secs = timestamp_ns / 1000000000ULL;
+    if (rfc_cache.secs != secs || rfc_cache.tz != tz) {
+      Writer pw(std::span<char>(rfc_cache.buf, sizeof(rfc_cache.buf)), sizeof(rfc_cache.buf),
+                false);
+      AppendPaddedUnsigned(&pw, static_cast<unsigned>(tm.tm_year + 1900), 4);
+      pw.Append('-');
+      AppendPaddedUnsigned(&pw, static_cast<unsigned>(tm.tm_mon + 1), 2);
+      pw.Append('-');
+      AppendPaddedUnsigned(&pw, static_cast<unsigned>(tm.tm_mday), 2);
+      pw.Append('T');
+      AppendPaddedUnsigned(&pw, static_cast<unsigned>(tm.tm_hour), 2);
+      pw.Append(':');
+      AppendPaddedUnsigned(&pw, static_cast<unsigned>(tm.tm_min), 2);
+      pw.Append(':');
+      AppendPaddedUnsigned(&pw, static_cast<unsigned>(tm.tm_sec), 2);
+      rfc_cache.len = pw.size();
+      rfc_cache.secs = secs;
+      rfc_cache.tz = tz;
+    }
+    out->Append(std::string_view(rfc_cache.buf, rfc_cache.len));
     if (digits > 0) {
       out->Append('.');
       AppendFraction(out, nsec, digits);
@@ -648,6 +692,71 @@ void AppendTimestamp(Writer* out, std::uint64_t timestamp_ns, TimeZone tz,
     AppendFraction(out, nsec, digits);
   }
   AppendOffset(out, offset, false);
+}
+
+// 默认模板时间戳专用快路径：`%Y-%m-%d %H:%M:%S.%3f`。
+// 时间前缀按秒缓存，分数秒直接写 3 位数字，避免逐字符 strftime 解释与循环补零。
+bool AppendDefaultFastTimestamp(Writer* out, std::uint64_t timestamp_ns, TimeZone tz) noexcept {
+  std::tm tm{};
+  std::uint64_t nsec = 0;
+  int offset = 0;
+  if (!FillTm(timestamp_ns, tz, &tm, &nsec, &offset)) {
+    out->Append("0");
+    return false;
+  }
+  struct PrefixCache {
+    std::uint64_t secs = ~std::uint64_t{0};
+    TimeZone tz = TimeZone::kLocal;
+    char buf[24];
+    std::size_t len = 0;
+  };
+  thread_local PrefixCache cache;
+  const std::uint64_t secs = timestamp_ns / 1000000000ULL;
+  if (cache.secs != secs || cache.tz != tz) {
+    Writer pw(std::span<char>(cache.buf, sizeof(cache.buf)), sizeof(cache.buf), false);
+    AppendPaddedUnsigned(&pw, static_cast<unsigned>(tm.tm_year + 1900), 4);
+    pw.Append('-');
+    AppendPaddedUnsigned(&pw, static_cast<unsigned>(tm.tm_mon + 1), 2);
+    pw.Append('-');
+    AppendPaddedUnsigned(&pw, static_cast<unsigned>(tm.tm_mday), 2);
+    pw.Append(' ');
+    AppendPaddedUnsigned(&pw, static_cast<unsigned>(tm.tm_hour), 2);
+    pw.Append(':');
+    AppendPaddedUnsigned(&pw, static_cast<unsigned>(tm.tm_min), 2);
+    pw.Append(':');
+    AppendPaddedUnsigned(&pw, static_cast<unsigned>(tm.tm_sec), 2);
+    cache.len = pw.size();
+    cache.secs = secs;
+    cache.tz = tz;
+  }
+  out->Append(std::string_view(cache.buf, cache.len));
+  out->Append('.');
+  const unsigned ms = static_cast<unsigned>(nsec / 1000000ULL);
+  char frac[3];
+  frac[0] = static_cast<char>('0' + ms / 100);
+  frac[1] = static_cast<char>('0' + (ms / 10) % 10);
+  frac[2] = static_cast<char>('0' + ms % 10);
+  out->Append(std::string_view(frac, 3));
+  return true;
+}
+
+void AppendDefaultFastRecordRaw(Writer* out, Level level, std::uint64_t timestamp_ns,
+                                std::string_view tag, std::string_view message,
+                                TimeZone tz) noexcept {
+  AppendDefaultFastTimestamp(out, timestamp_ns, tz);
+  out->Append(" [");
+  out->Append(LevelName(level));
+  out->Append("] [");
+  out->Append(tag);
+  out->Append("] ");
+  out->Append(message);
+}
+
+void AppendDefaultFastRecord(Writer* out, const Record& record, TimeZone tz) noexcept {
+  AppendDefaultFastRecordRaw(out, record.level, record.timestamp_ns,
+                             record.tag == nullptr ? std::string_view{}
+                                                   : std::string_view(record.tag),
+                             record.message, tz);
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,6 +1232,32 @@ void AppendJsonKey(Writer* out, std::string_view key, bool* first) noexcept {
   out->Append(':');
 }
 
+/// 常量 JSON 键（已带引号和冒号，如 `"timestamp":`）：跳过转义扫描。
+void AppendJsonKeyLiteral(Writer* out, std::string_view prequoted, bool* first) noexcept {
+  if (!*first) out->Append(',');
+  *first = false;
+  out->Append(prequoted);
+}
+
+/// 已确定为安全字符集（时间戳、级别名、十六进制 trace id）的 JSON 字符串值，跳过转义扫描。
+void AppendJsonSafeString(Writer* out, std::string_view value) noexcept {
+  out->Append('"');
+  out->Append(value);
+  out->Append('"');
+}
+
+void AppendJsonStringFieldLiteral(Writer* out, std::string_view prequoted_key,
+                                  std::string_view value, bool* first, bool include_empty,
+                                  bool redact, bool sensitive_key = false) noexcept {
+  if (value.empty() && !include_empty) return;
+  AppendJsonKeyLiteral(out, prequoted_key, first);
+  if (redact && sensitive_key && IsSensitiveKey(value)) {
+    AppendJsonEscaped(out, "***");
+  } else {
+    AppendJsonEscaped(out, value);
+  }
+}
+
 void AppendJsonStringField(Writer* out, std::string_view key, std::string_view value, bool* first,
                            bool include_empty, bool redact, bool sensitive_key = false) noexcept {
   if (value.empty() && !include_empty) return;
@@ -1137,14 +1272,15 @@ void AppendJsonStringField(Writer* out, std::string_view key, std::string_view v
 void AppendAttributes(Writer* out, const Record& record, bool redact) noexcept {
   out->Append('{');
   bool first = true;
-  AppendJsonStringField(out, "tag", record.tag == nullptr ? "" : record.tag, &first, false, false);
-  AppendJsonStringField(out, "process", record.process_name, &first, false, false);
-  AppendJsonStringField(out, "logger", record.logger_name, &first, false, false);
-  AppendJsonStringField(out, "service", record.service_name, &first, false, false);
-  AppendJsonStringField(out, "env", record.env, &first, false, false);
-  AppendJsonStringField(out, "host", record.host, &first, false, false);
-  AppendJsonStringField(out, "request_id", record.request_id, &first, false, false);
-  AppendJsonStringField(out, "node_id", record.node_id, &first, false, false);
+  AppendJsonStringFieldLiteral(out, "\"tag\":", record.tag == nullptr ? "" : record.tag,
+                               &first, false, false);
+  AppendJsonStringFieldLiteral(out, "\"process\":", record.process_name, &first, false, false);
+  AppendJsonStringFieldLiteral(out, "\"logger\":", record.logger_name, &first, false, false);
+  AppendJsonStringFieldLiteral(out, "\"service\":", record.service_name, &first, false, false);
+  AppendJsonStringFieldLiteral(out, "\"env\":", record.env, &first, false, false);
+  AppendJsonStringFieldLiteral(out, "\"host\":", record.host, &first, false, false);
+  AppendJsonStringFieldLiteral(out, "\"request_id\":", record.request_id, &first, false, false);
+  AppendJsonStringFieldLiteral(out, "\"node_id\":", record.node_id, &first, false, false);
   for (const FieldValue& f : record.fields) {
     AppendJsonKey(out, f.key, &first);
     AppendJsonFieldValue(out, f, redact);
@@ -1184,6 +1320,7 @@ struct TextFormatter::Impl {
   TextFormatterOptions options;
   std::shared_ptr<CompiledTemplate> tmpl;
   bool message_only = false;
+  bool default_fast = false;
 };
 
 TextFormatter::TextFormatter(std::shared_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -1197,6 +1334,9 @@ Result<std::shared_ptr<TextFormatter>> TextFormatter::Create(TextFormatterOption
   auto impl = std::make_shared<Impl>();
   impl->options = std::move(options);
   impl->tmpl = *compiled;
+  impl->default_fast =
+      !impl->options.escape_newlines &&
+      impl->options.pattern == PatternForPreset(Preset::kDefault);
   if (impl->tmpl->segments.size() == 1 && !impl->options.escape_newlines) {
     const Segment& seg = impl->tmpl->segments[0];
     impl->message_only = seg.is_field && seg.id == FieldId::kMessage &&
@@ -1207,6 +1347,22 @@ Result<std::shared_ptr<TextFormatter>> TextFormatter::Create(TextFormatterOption
                          seg.spec.kv_key.empty();
   }
   return std::shared_ptr<TextFormatter>(new TextFormatter(std::move(impl)));
+}
+
+bool TextFormatter::HasDefaultFastFormat() const noexcept {
+  return impl_ != nullptr && impl_->default_fast;
+}
+
+int TextFormatter::FormatDefaultFast(Level level, std::uint64_t timestamp_ns,
+                                     std::string_view tag, std::string_view message,
+                                     std::span<char> out, std::size_t* written) const noexcept {
+  if (written != nullptr) *written = 0;
+  if (impl_ == nullptr || !impl_->default_fast || out.empty()) return UV_ENOBUFS;
+  Writer w(out, impl_->options.max_output_bytes, true);
+  AppendDefaultFastRecordRaw(&w, level, timestamp_ns, tag, message, impl_->options.timezone);
+  if (w.overflow()) return UV_ENOBUFS;
+  if (written != nullptr) *written = w.size();
+  return 0;
 }
 
 int TextFormatter::Format(const Record& record, std::span<char> out,
@@ -1263,6 +1419,12 @@ int TextFormatter::Format(const Record& record, std::span<char> out,
         return 0;
       }
     }
+  }
+  if (impl_->default_fast) {
+    AppendDefaultFastRecord(&w, record, opt.timezone);
+    if (w.overflow()) return UV_ENOBUFS;
+    if (written != nullptr) *written = w.size();
+    return 0;
   }
   RenderScratch scratch;
   for (const Segment& seg : impl_->tmpl->segments) {
@@ -1347,84 +1509,94 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
   const bool redact = opt.redact_sensitive;
 
   if (opt.otel_fields) {
-    AppendJsonKey(&w, "timestamp", &first);
-    AppendJsonEscaped(&w, timestamp);
-    AppendJsonKey(&w, "severity_text", &first);
-    AppendJsonEscaped(&w, LevelName(record.level));
-    AppendJsonKey(&w, "severity_number", &first);
+    AppendJsonKeyLiteral(&w, "\"timestamp\":", &first);
+    AppendJsonSafeString(&w, timestamp);
+    AppendJsonKeyLiteral(&w, "\"severity_text\":", &first);
+    AppendJsonSafeString(&w, LevelName(record.level));
+    AppendJsonKeyLiteral(&w, "\"severity_number\":", &first);
     w.AppendInt(SeverityNumber(record.level));
-    AppendJsonKey(&w, "body", &first);
+    AppendJsonKeyLiteral(&w, "\"body\":", &first);
     AppendJsonEscaped(&w, record.message);
     if (record.trace_id.valid()) {
-      AppendJsonKey(&w, "trace_id", &first);
-      AppendJsonEscaped(&w, record.trace_id.ToHex());
+      AppendJsonKeyLiteral(&w, "\"trace_id\":", &first);
+      AppendJsonSafeString(&w, record.trace_id.ToHex());
     }
     if (!record.span_id.empty()) {
-      AppendJsonKey(&w, "span_id", &first);
+      AppendJsonKeyLiteral(&w, "\"span_id\":", &first);
       AppendJsonEscaped(&w, record.span_id);
     }
     if (record.source.file != nullptr) {
       std::string caller = std::string(Basename(record.source.file)) + ":" +
                            std::to_string(record.source.line);
-      AppendJsonKey(&w, "caller", &first);
+      AppendJsonKeyLiteral(&w, "\"caller\":", &first);
       AppendJsonEscaped(&w, caller);
     }
-    AppendJsonKey(&w, "attributes", &first);
+    AppendJsonKeyLiteral(&w, "\"attributes\":", &first);
     AppendAttributes(&w, record, redact);
   } else {
-    AppendJsonKey(&w, "timestamp", &first);
-    AppendJsonEscaped(&w, timestamp);
-    AppendJsonKey(&w, "level", &first);
-    AppendJsonEscaped(&w, LevelName(record.level));
-    AppendJsonKey(&w, "severity_number", &first);
+    AppendJsonKeyLiteral(&w, "\"timestamp\":", &first);
+    AppendJsonSafeString(&w, timestamp);
+    AppendJsonKeyLiteral(&w, "\"level\":", &first);
+    AppendJsonSafeString(&w, LevelName(record.level));
+    AppendJsonKeyLiteral(&w, "\"severity_number\":", &first);
     w.AppendInt(SeverityNumber(record.level));
-    AppendJsonStringField(&w, "tag", record.tag == nullptr ? "" : record.tag, &first, opt.include_empty, false);
-    AppendJsonStringField(&w, "logger", record.logger_name, &first, opt.include_empty, false);
-    AppendJsonKey(&w, "message", &first);
+    AppendJsonStringFieldLiteral(&w, "\"tag\":", record.tag == nullptr ? "" : record.tag,
+                                 &first, opt.include_empty, false);
+    AppendJsonStringFieldLiteral(&w, "\"logger\":", record.logger_name, &first,
+                                 opt.include_empty, false);
+    AppendJsonKeyLiteral(&w, "\"message\":", &first);
     AppendJsonEscaped(&w, record.message);
     if (record.source.file != nullptr) {
-      AppendJsonKey(&w, "file", &first);
+      AppendJsonKeyLiteral(&w, "\"file\":", &first);
       AppendJsonEscaped(&w, Basename(record.source.file));
-      AppendJsonKey(&w, "line", &first);
+      AppendJsonKeyLiteral(&w, "\"line\":", &first);
       w.AppendUInt(record.source.line);
       if (record.source.function != nullptr) {
-        AppendJsonKey(&w, "function", &first);
+        AppendJsonKeyLiteral(&w, "\"function\":", &first);
         AppendJsonEscaped(&w, record.source.function);
       }
     } else if (opt.include_empty) {
-      AppendJsonKey(&w, "file", &first);
-      AppendJsonEscaped(&w, "");
-      AppendJsonKey(&w, "line", &first);
+      AppendJsonKeyLiteral(&w, "\"file\":", &first);
+      AppendJsonSafeString(&w, "");
+      AppendJsonKeyLiteral(&w, "\"line\":", &first);
       w.AppendInt(0);
     }
     if (record.trace_id.valid()) {
-      AppendJsonKey(&w, "trace_id", &first);
-      AppendJsonEscaped(&w, record.trace_id.ToHex());
+      AppendJsonKeyLiteral(&w, "\"trace_id\":", &first);
+      AppendJsonSafeString(&w, record.trace_id.ToHex());
     } else if (opt.include_empty) {
-      AppendJsonKey(&w, "trace_id", &first);
-      AppendJsonEscaped(&w, "");
+      AppendJsonKeyLiteral(&w, "\"trace_id\":", &first);
+      AppendJsonSafeString(&w, "");
     }
-    AppendJsonStringField(&w, "span_id", record.span_id, &first, opt.include_empty, false);
-    AppendJsonStringField(&w, "parent_span_id", record.parent_span_id, &first, opt.include_empty, false);
-    AppendJsonStringField(&w, "request_id", record.request_id, &first, opt.include_empty, false);
-    AppendJsonStringField(&w, "node_id", record.node_id, &first, opt.include_empty, false);
-    AppendJsonStringField(&w, "service", record.service_name, &first, opt.include_empty, false);
-    AppendJsonStringField(&w, "env", record.env, &first, opt.include_empty, false);
-    AppendJsonStringField(&w, "host", record.host, &first, opt.include_empty, false);
-    AppendJsonKey(&w, "pid", &first);
+    AppendJsonStringFieldLiteral(&w, "\"span_id\":", record.span_id, &first,
+                                 opt.include_empty, false);
+    AppendJsonStringFieldLiteral(&w, "\"parent_span_id\":", record.parent_span_id, &first,
+                                 opt.include_empty, false);
+    AppendJsonStringFieldLiteral(&w, "\"request_id\":", record.request_id, &first,
+                                 opt.include_empty, false);
+    AppendJsonStringFieldLiteral(&w, "\"node_id\":", record.node_id, &first,
+                                 opt.include_empty, false);
+    AppendJsonStringFieldLiteral(&w, "\"service\":", record.service_name, &first,
+                                 opt.include_empty, false);
+    AppendJsonStringFieldLiteral(&w, "\"env\":", record.env, &first, opt.include_empty,
+                                 false);
+    AppendJsonStringFieldLiteral(&w, "\"host\":", record.host, &first, opt.include_empty,
+                                 false);
+    AppendJsonKeyLiteral(&w, "\"pid\":", &first);
     w.AppendUInt(record.process_id);
-    AppendJsonStringField(&w, "process", record.process_name, &first, opt.include_empty, false);
-    AppendJsonKey(&w, "tid", &first);
+    AppendJsonStringFieldLiteral(&w, "\"process\":", record.process_name, &first,
+                                 opt.include_empty, false);
+    AppendJsonKeyLiteral(&w, "\"tid\":", &first);
     w.AppendUInt(record.thread_id);
     if (record.coroutine_id != 0 || opt.include_empty) {
-      AppendJsonKey(&w, "coroutine", &first);
+      AppendJsonKeyLiteral(&w, "\"coroutine\":", &first);
       w.AppendUInt(record.coroutine_id);
     }
     if (record.error_code != 0 || opt.include_empty) {
-      AppendJsonKey(&w, "error", &first);
+      AppendJsonKeyLiteral(&w, "\"error\":", &first);
       w.AppendInt(record.error_code);
     }
-    AppendJsonKey(&w, "attributes", &first);
+    AppendJsonKeyLiteral(&w, "\"attributes\":", &first);
     AppendAttributes(&w, record, redact);
   }
   w.Append('}');

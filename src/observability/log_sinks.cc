@@ -2073,6 +2073,21 @@ Result<std::shared_ptr<FileSink>> FileSink::Create(Options options) {
     raw->fast_ctx.message_only = raw->message_only;
     raw->fast_ctx.direct_mmap = raw->direct_mmap;
     raw->fast_ctx.inline_direct = raw->direct_mmap && !raw->options.flush_each;
+    raw->fast_ctx.formatter = static_cast<void*>(formatter.get());
+    raw->fast_ctx.format_record =
+        [](void* fmt, const Record& rec, char* out, std::size_t cap,
+           std::size_t* written) noexcept -> int {
+      return static_cast<Formatter*>(fmt)->Format(rec, std::span<char>(out, cap), written);
+    };
+    if (formatter->HasDefaultFastFormat()) {
+      raw->fast_ctx.format_default_fast =
+          [](void* fmt, Level level, std::uint64_t timestamp_ns, std::string_view tag,
+             std::string_view message, char* out, std::size_t cap,
+             std::size_t* written) noexcept -> int {
+        return static_cast<Formatter*>(fmt)->FormatDefaultFast(
+            level, timestamp_ns, tag, message, std::span<char>(out, cap), written);
+      };
+    }
     static std::atomic<std::uint64_t> cookie_seq{0};
     raw->fast_ctx.cookie = cookie_seq.fetch_add(1, std::memory_order_relaxed) + 1;
   }
