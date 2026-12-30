@@ -16,6 +16,7 @@
 #include <uv.h>
 
 #include <uvpp/observability/log.h>
+#include <uvpp/core/go.h>
 #include <uvpp/observability/log_format.h>
 #include <uvpp/observability/log_sinks.h>
 #include <uvpp/observability/trace.h>
@@ -116,6 +117,39 @@ struct CaptureByteSink final : ByteSink {
 struct FailingSink final : Sink {
   int Write(const Record&) noexcept override { return UV_EIO; }
 };
+
+LogContext MakeContext(std::string request_id) {
+  LogContext ctx;
+  ctx.request_id = std::move(request_id);
+  return ctx;
+}
+
+Task<void> ContextChild(std::string* seen_parent, std::string* seen_inside) {
+  *seen_parent = CurrentContext().request_id;
+  ContextScope child(MakeContext("child"));
+  *seen_inside = CurrentContext().request_id;
+  co_await SleepFor(std::chrono::milliseconds(1));
+  *seen_inside += ":" + CurrentContext().request_id;
+  co_return;
+}
+
+Task<void> ContextWorker(std::string id, std::vector<std::string>* seen,
+                         std::chrono::milliseconds delay) {
+  ContextScope scope(MakeContext(id));
+  ScopedField field("worker", id);
+  seen->push_back("start:" + CurrentContext().request_id);
+  co_await SleepFor(delay);
+  const std::string field_text =
+      CurrentContext().fields.empty() ? std::string() : CurrentContext().fields.back().text;
+  seen->push_back("after:" + CurrentContext().request_id + ":" + field_text);
+  std::string child_parent;
+  std::string child_inside;
+  co_await ContextChild(&child_parent, &child_inside);
+  seen->push_back("child=" + child_parent + "/" + child_inside);
+  seen->push_back("end:" + CurrentContext().request_id + ":" +
+                  std::to_string(CurrentContext().fields.size()));
+  co_return;
+}
 
 std::string ReadFile(const std::string& path) {
   std::FILE* f = std::fopen(path.c_str(), "rb");
@@ -681,4 +715,28 @@ UVPP_TEST(log_template, ergonomic_fields_printf_stream_and_throttling) {
   CHECK_EQ(UVPP_LOG_AT(probe_logger, Level::kFatal, "skip", "filtered macro"), 0);
   CHECK_EQ(probe.written, 3);
   CHECK_EQ(probe.flushes, 2);
+}
+
+UVPP_TEST(log_template, coroutine_context_survives_suspend_and_isolation) {
+  auto loop = Loop::Create();
+  CHECK_TRUE(loop);
+  if (!loop) return;
+  std::vector<std::string> seen_a;
+  std::vector<std::string> seen_b;
+  UVPP_GO(loop.get(), ContextWorker("A", &seen_a, std::chrono::milliseconds(5)));
+  UVPP_GO(loop.get(), ContextWorker("B", &seen_b, std::chrono::milliseconds(1)));
+  CHECK_TRUE(loop->RunUntilIdle());
+  CHECK_EQ(CurrentContext().request_id.empty(), true);
+  CHECK_EQ(seen_a.size(), std::size_t{4});
+  CHECK_EQ(seen_b.size(), std::size_t{4});
+  if (seen_a.size() == 4 && seen_b.size() == 4) {
+    CHECK_EQ(seen_a[0], std::string("start:A"));
+    CHECK_EQ(seen_a[1], std::string("after:A:A"));
+    CHECK_EQ(seen_a[2], std::string("child=A/child:child"));
+    CHECK_EQ(seen_a[3], std::string("end:A:1"));
+    CHECK_EQ(seen_b[0], std::string("start:B"));
+    CHECK_EQ(seen_b[1], std::string("after:B:B"));
+    CHECK_EQ(seen_b[2], std::string("child=B/child:child"));
+    CHECK_EQ(seen_b[3], std::string("end:B:1"));
+  }
 }

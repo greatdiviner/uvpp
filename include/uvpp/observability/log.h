@@ -457,6 +457,7 @@ class UVPP_API ContextScope {
 
  private:
   bool active_ = true;
+  std::uint64_t token_ = 0;
 };
 
 /// 最常用的一行式上下文字段：作用域内所有日志自动带上该 KV，析构恢复。
@@ -474,6 +475,7 @@ class UVPP_API ScopedField {
 
  private:
   bool active_ = true;
+  std::uint64_t token_ = 0;
 };
 
 struct LoggerConfig;

@@ -31,8 +31,61 @@ class Task;
 
 namespace detail {
 
+/// 协程上下文钩子：由可观测性（日志 LogContext）模块注册，核心 task 不直接依赖日志头。
+/// 每个协程 promise 持有一个不透明槽位；挂起时把线程本地上下文栈移入槽位，恢复时换回，
+/// 使 LogContext/ContextScope/ScopedField 在 co_await 跨线程迁移后仍保持一致且互不串扰。
+struct CoroutineContextHooks {
+  void (*capture)(void*& slot) noexcept;
+  void (*save_and_clear)(void*& slot) noexcept;
+  void (*restore)(void*& slot) noexcept;
+  void (*clear_tls)() noexcept;
+  void (*destroy)(void*& slot) noexcept;
+};
+
+UVPP_API void RegisterCoroutineContextHooks(const CoroutineContextHooks* hooks) noexcept;
+UVPP_API const CoroutineContextHooks* GetCoroutineContextHooks() noexcept;
+
+inline void CaptureCoroContext(void*& slot) noexcept {
+  const CoroutineContextHooks* hooks = GetCoroutineContextHooks();
+  if (hooks != nullptr) hooks->capture(slot);
+}
+inline void SaveAndClearCoroContext(void*& slot) noexcept {
+  const CoroutineContextHooks* hooks = GetCoroutineContextHooks();
+  if (hooks != nullptr) hooks->save_and_clear(slot);
+}
+inline void RestoreCoroContext(void*& slot) noexcept {
+  const CoroutineContextHooks* hooks = GetCoroutineContextHooks();
+  if (hooks != nullptr) hooks->restore(slot);
+}
+inline void ClearCoroContextTls() noexcept {
+  const CoroutineContextHooks* hooks = GetCoroutineContextHooks();
+  if (hooks != nullptr) hooks->clear_tls();
+}
+inline void DestroyCoroContext(void*& slot) noexcept {
+  if (slot == nullptr) return;
+  const CoroutineContextHooks* hooks = GetCoroutineContextHooks();
+  if (hooks != nullptr) hooks->destroy(slot);
+  slot = nullptr;
+}
+
 template <class T>
 struct TaskPromise;
+
+/// 保存 awaiter（可能来自左值引用，也可能是右值/按值返回）。
+template <class A>
+struct AwaiterHolder {
+  A value;
+  template <class U>
+  explicit AwaiterHolder(U&& input) noexcept : value(std::forward<U>(input)) {}
+  A& get() noexcept { return value; }
+};
+
+template <class A>
+struct AwaiterHolder<A&> {
+  A* ptr;
+  explicit AwaiterHolder(A& input) noexcept : ptr(&input) {}
+  A& get() noexcept { return *ptr; }
+};
 
 /// Per-coroutine state shared by every Task<T> / Task<void> promise.
 ///
@@ -62,6 +115,7 @@ struct TaskPromiseBase {
 
   Loop* loop = nullptr;
   std::shared_ptr<CancelState> cancel_state;
+  void* context_slot = nullptr;
 
   std::atomic<int> refs{1};
   bool self_owned = false;
@@ -78,11 +132,71 @@ struct TaskPromiseBase {
   }
   static void operator delete(void* p) noexcept { FramePool::Deallocate(p, 0); }
 
-  TaskPromiseBase() { DbgFrame("ctor", this, refs.load()); }
+  TaskPromiseBase() {
+    CaptureCoroContext(context_slot);
+    DbgFrame("ctor", this, refs.load());
+  }
+  ~TaskPromiseBase() { DestroyCoroContext(context_slot); }
   TaskPromiseBase(const TaskPromiseBase&) = delete;
   TaskPromiseBase& operator=(const TaskPromiseBase&) = delete;
 
-  std::suspend_always initial_suspend() noexcept { return {}; }
+  void SaveContextAndClear() noexcept { SaveAndClearCoroContext(context_slot); }
+  void RestoreContext() noexcept { RestoreCoroContext(context_slot); }
+
+  struct InitialAwaiter {
+    TaskPromiseBase* promise;
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<>) const noexcept {}
+    void await_resume() const noexcept { promise->RestoreContext(); }
+  };
+  InitialAwaiter initial_suspend() noexcept { return {this}; }
+
+  template <class Stored>
+  class ContextAwaiter {
+   public:
+    template <class U>
+    ContextAwaiter(TaskPromiseBase* promise, U&& awaiter) noexcept
+        : promise_(promise), holder_(std::forward<U>(awaiter)) {}
+
+    bool await_ready() noexcept { return holder_.get().await_ready(); }
+
+    template <class Promise>
+    auto await_suspend(std::coroutine_handle<Promise> handle) noexcept
+        -> decltype(std::declval<Stored&>().await_suspend(handle)) {
+      auto& awaiter = holder_.get();
+      using Return = decltype(awaiter.await_suspend(handle));
+      if constexpr (std::is_void_v<Return>) {
+        awaiter.await_suspend(handle);
+        promise_->SaveContextAndClear();
+        suspended_ = true;
+      } else if constexpr (std::is_same_v<std::remove_cvref_t<Return>, bool>) {
+        const bool did_suspend = awaiter.await_suspend(handle);
+        if (did_suspend) {
+          promise_->SaveContextAndClear();
+          suspended_ = true;
+        }
+        return did_suspend;
+      } else {
+        Return next = awaiter.await_suspend(handle);
+        promise_->SaveContextAndClear();
+        suspended_ = true;
+        return next;
+      }
+    }
+
+    decltype(auto) await_resume() noexcept {
+      if (suspended_) {
+        promise_->RestoreContext();
+        suspended_ = false;
+      }
+      return holder_.get().await_resume();
+    }
+
+   private:
+    TaskPromiseBase* promise_;
+    AwaiterHolder<Stored> holder_;
+    bool suspended_ = false;
+  };
 
   /// Hands out this coroutine's cancellation state, creating it on first use.
   /// Every coroutine has one: it is what JoinHandle::Cancel() and the default
@@ -124,16 +238,18 @@ struct TaskPromiseBase {
   /// lets a non-movable awaiter work). The operand-with-operator-co_await case
   /// returns the awaiter by value; those awaiters are movable by construction.
   template <class Awaiter>
-  decltype(auto) await_transform(Awaiter&& awaiter) noexcept {
+  auto await_transform(Awaiter&& awaiter) noexcept {
     using Type = std::remove_cvref_t<Awaiter>;
     if constexpr (requires(Type& a) { a.operator co_await(); }) {
       using Inner = std::remove_cvref_t<decltype(awaiter.operator co_await())>;
       Inner inner = awaiter.operator co_await();
       Inject(inner);
-      return Inner(std::move(inner));
+      return ContextAwaiter<Inner>(this, std::move(inner));
     } else {
+      // 直接 awaiter（如 SleepFor/ConnectTo 返回的不可移动 prvalue）沿用原有借用语义：
+      // 操作数临时量活到 co_await 完整表达式结束，包装器只保存引用，绝不拷贝/移动它。
       Inject(awaiter);
-      return std::forward<Awaiter>(awaiter);
+      return ContextAwaiter<Type&>(this, awaiter);
     }
   }
 
@@ -154,6 +270,7 @@ struct TaskPromiseBase {
       auto continuation = std::exchange(promise.continuation, {});
       auto on_done = std::move(promise.on_done);
       promise.on_done = nullptr;
+      ClearCoroContextTls();
 
       std::coroutine_handle<> next =
           waiter ? waiter : (continuation ? continuation : std::noop_coroutine());

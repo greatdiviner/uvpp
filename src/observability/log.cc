@@ -4,6 +4,7 @@
 
 #include <uvpp/observability/log.h>
 #include <uvpp/observability/log_sinks.h>
+#include <uvpp/core/task.h>
 #include "log_fast_path.h"
 
 #include <uv.h>
@@ -16,6 +17,7 @@
 #endif
 #include <cstring>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -202,7 +204,77 @@ inline std::uint32_t CurrentProcessId() noexcept {
   return pid;
 }
 
-UVPP_LOG_TLS thread_local std::vector<LogContext> g_context_stack;
+struct ContextFrame {
+  LogContext context;
+  std::uint64_t token = 0;
+};
+UVPP_LOG_TLS thread_local std::vector<ContextFrame> g_context_stack;
+std::atomic<std::uint64_t> g_context_token_seq{0};
+
+// Per-coroutine saved context stacks (type-erased through task.h hooks).
+struct SavedCoroContext {
+  std::vector<ContextFrame> frames;
+};
+
+inline void ClearCurrentContextStack() noexcept {
+  if (!g_context_stack.empty()) g_context_stack.clear();
+  detail::g_context_depth = 0;
+}
+
+void CaptureCoroContextHook(void*& slot) noexcept {
+  if (detail::g_context_depth == 0 || slot != nullptr) return;
+  auto* saved = new (std::nothrow) SavedCoroContext;
+  if (saved == nullptr) return;
+  saved->frames = g_context_stack;
+  slot = saved;
+}
+
+void SaveAndClearCoroContextHook(void*& slot) noexcept {
+  if (detail::g_context_depth != 0) {
+    auto* saved = static_cast<SavedCoroContext*>(slot);
+    if (saved == nullptr) {
+      saved = new (std::nothrow) SavedCoroContext;
+      slot = saved;
+    }
+    if (saved != nullptr) saved->frames = std::move(g_context_stack);
+    ClearCurrentContextStack();
+  }
+}
+
+void RestoreCoroContextHook(void*& slot) noexcept {
+  auto* saved = static_cast<SavedCoroContext*>(slot);
+  if (saved != nullptr) {
+    g_context_stack = std::move(saved->frames);
+    detail::g_context_depth = static_cast<std::uint32_t>(g_context_stack.size());
+    delete saved;
+    slot = nullptr;
+  } else {
+    ClearCurrentContextStack();
+  }
+}
+
+void ClearCoroContextTlsHook() noexcept { ClearCurrentContextStack(); }
+
+void DestroyCoroContextHook(void*& slot) noexcept {
+  auto* saved = static_cast<SavedCoroContext*>(slot);
+  delete saved;
+  slot = nullptr;
+}
+
+const ::uvpp::detail::CoroutineContextHooks kLogCoroutineContextHooks = {
+    &CaptureCoroContextHook,
+    &SaveAndClearCoroContextHook,
+    &RestoreCoroContextHook,
+    &ClearCoroContextTlsHook,
+    &DestroyCoroContextHook,
+};
+
+struct LogCoroutineContextRegistrar {
+  LogCoroutineContextRegistrar() noexcept {
+    ::uvpp::detail::RegisterCoroutineContextHooks(&kLogCoroutineContextHooks);
+  }
+};
+const LogCoroutineContextRegistrar g_log_coroutine_context_registrar;
 
 // Process identity: an atomic pointer to immutable storage.  Every SetProcessName
 // allocates a fresh string and retires the previous one instead of deleting it,
@@ -220,14 +292,17 @@ std::vector<std::unique_ptr<std::string>>& RetiredProcessNames() {
   return retired;
 }
 
-void PushContext(LogContext context) {
-  g_context_stack.push_back(std::move(context));
-  ++detail::g_context_depth;
+std::uint64_t PushContext(LogContext context) {
+  const std::uint64_t token =
+      g_context_token_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  g_context_stack.push_back(ContextFrame{std::move(context), token});
+  detail::g_context_depth = static_cast<std::uint32_t>(g_context_stack.size());
+  return token;
 }
-void PopContext() {
-  if (!g_context_stack.empty()) {
+void PopContext(std::uint64_t token) {
+  if (!g_context_stack.empty() && g_context_stack.back().token == token) {
     g_context_stack.pop_back();
-    if (detail::g_context_depth > 0) --detail::g_context_depth;
+    detail::g_context_depth = static_cast<std::uint32_t>(g_context_stack.size());
   }
 }
 
@@ -319,21 +394,21 @@ std::string_view ProcessName() noexcept {
 const LogContext& CurrentContext() noexcept {
   static const LogContext kEmpty{};
   if (g_context_stack.empty()) return kEmpty;
-  return g_context_stack.back();
+  return g_context_stack.back().context;
 }
 
 void SetCurrentContext(LogContext context) {
   if (g_context_stack.empty()) {
     PushContext(std::move(context));
   } else {
-    g_context_stack.back() = std::move(context);
+    g_context_stack.back().context = std::move(context);
   }
 }
 
-ContextScope::ContextScope(LogContext context) { PushContext(std::move(context)); }
+ContextScope::ContextScope(LogContext context) { token_ = PushContext(std::move(context)); }
 
 ContextScope::~ContextScope() {
-  if (active_) PopContext();
+  if (active_) PopContext(token_);
 }
 
 namespace {
@@ -346,16 +421,16 @@ OwnedFieldValue MakeOwnedStringField(std::string_view key, std::string_view valu
   return f;
 }
 
-void PushFieldScope(OwnedFieldValue field) {
+std::uint64_t PushFieldScope(OwnedFieldValue field) {
   LogContext next = CurrentContext();
   next.fields.push_back(std::move(field));
-  PushContext(std::move(next));
+  return PushContext(std::move(next));
 }
 
 }  // namespace
 
 ScopedField::ScopedField(std::string_view key, std::string_view value) {
-  PushFieldScope(MakeOwnedStringField(key, value));
+  token_ = PushFieldScope(MakeOwnedStringField(key, value));
 }
 
 ScopedField::ScopedField(std::string_view key, const char* value)
@@ -367,7 +442,7 @@ ScopedField::ScopedField(std::string_view key, std::int64_t value) {
   f.kind = ValueKind::kInt;
   f.i64 = value;
   f.text = std::to_string(value);
-  PushFieldScope(std::move(f));
+  token_ = PushFieldScope(std::move(f));
 }
 
 ScopedField::ScopedField(std::string_view key, std::uint64_t value) {
@@ -376,7 +451,7 @@ ScopedField::ScopedField(std::string_view key, std::uint64_t value) {
   f.kind = ValueKind::kUint;
   f.u64 = value;
   f.text = std::to_string(value);
-  PushFieldScope(std::move(f));
+  token_ = PushFieldScope(std::move(f));
 }
 
 ScopedField::ScopedField(std::string_view key, double value) {
@@ -385,7 +460,7 @@ ScopedField::ScopedField(std::string_view key, double value) {
   f.kind = ValueKind::kDouble;
   f.f64 = value;
   f.text = std::to_string(value);
-  PushFieldScope(std::move(f));
+  token_ = PushFieldScope(std::move(f));
 }
 
 ScopedField::ScopedField(std::string_view key, bool value) {
@@ -394,11 +469,11 @@ ScopedField::ScopedField(std::string_view key, bool value) {
   f.kind = ValueKind::kBool;
   f.b = value;
   f.text = value ? "true" : "false";
-  PushFieldScope(std::move(f));
+  token_ = PushFieldScope(std::move(f));
 }
 
 ScopedField::~ScopedField() {
-  if (active_) PopContext();
+  if (active_) PopContext(token_);
 }
 
 Logger::Logger(Level min_level, Sink* sink) noexcept

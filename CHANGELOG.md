@@ -1,3 +1,18 @@
+## 5.107.0 — 2026-12-30
+
+### 日志上下文协程安全：跨 `co_await`/线程迁移自动保存恢复、并发协程隔离
+
+- **Task 协程上下文钩子**：`uvpp::detail::TaskPromiseBase` 新增不透明 `context_slot` 与 `CoroutineContextHooks`
+  注册接口（`src/core/task.cc` 实现注册表，核心不直接依赖日志头）。每个协程在 promise 构造时捕获创建点的
+  上下文快照，首次 `initial_suspend` 恢复；`await_transform` 包装任意 awaiter，在挂起时把当前线程本地上下文栈
+  保存进 promise 并清空 TLS，恢复时换回；`final_suspend` 清理 TLS，避免上下文泄漏给事件循环或其他协程。
+  对 `SleepFor`/`ConnectTo` 等不可移动 prvalue awaiter 保持原有借用语义，不引入拷贝/移动。
+- **上下文栈令牌化**：`LogContext` 栈改为 `{context, token}` 帧，`ContextScope` / `ScopedField` 记录所属令牌，
+  析构只弹出栈顶同令牌帧；即使被取消的协程在别的线程/别的协程上下文下销毁，也不会误弹其他协程的上下文。
+- **并发与嵌套语义**：同线程多个协程交错挂起/恢复各自上下文互不串扰；子 Task 继承创建点上下文；协程局部
+  `ContextScope`/`ScopedField` 在多次 `co_await` 后仍然生效并在返回后恢复外层上下文。
+- **测试**：`uvpp_tests log_template` 14/14（新增协程上下文跨挂起隔离测试）、`log_route` 23/23、`coro` 44/44 通过。
+
 ## 5.106.0 — 2026-12-30
 
 ### 日志易用性与路由优化：模块感知懒过滤、运行时按模块调级、Fatal 自动 Flush、`EVERY_N` 位掩码

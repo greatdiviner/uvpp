@@ -1681,6 +1681,7 @@ uvpp::log::Flush();
   - 自定义 `ByteSink` + `LoggerConfig` 仍可直接接入 `Logger::Configure`，但不再提供 `AsyncSink`/`MultiSink`/`CallbackSink`/独立平台 Sink/MmapSink。
 - **平铺配额**：`file_bytes`（默认 1 MiB）写满后切换下一序号（`.2.log`、`.3.log`……），跨本地日期重新从当日序号递增；`quota_bytes`（默认 3 MiB）按每个 module×process 独立统计活跃 `.log`，超限从最旧文件回收。`compress_old=true`（默认）按 `archive_format` 压缩为 `.log.zip`（默认）或 `.log.gz`，`max_archives` 限制保留归档数（0=不限）；`compress_old=false` 直接删除。`async_compress=true`（默认）后台异步压缩，`Flush()` 等待队列排空。mmap 文件为输出目录下隐藏文件 `.<module>.<process>.mmap`（`cache_dir` 可覆盖目录）。
 - **热路径**：`Logger::Log` 缓存进程号（POSIX 下 fork 子进程自动失效重取）；`FileSink::Write` 格式化后直接写 mmap 环形 WAL，后台批量刷入平铺归档。
+- **协程上下文安全（v5.107.0）**：`LogContext` / `ContextScope` / `ScopedField` 通过 `TaskPromiseBase` 的协程上下文钩子在每次 `co_await` 挂起时把线程本地上下文栈保存进协程 promise，恢复时换回，并在协程结束清理 TLS；多个协程在同线程交错或跨线程迁移时上下文互不串扰，子 Task 继承创建点上下文。`ContextScope`/`ScopedField` 带令牌帧，取消销毁悬挂协程时不会误弹其他协程的上下文。
 
 #### 按「进程 × 模块」路由（v5.80.0，`<uvpp/observability/log_route.h>`）
 

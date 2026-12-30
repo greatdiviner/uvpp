@@ -9,6 +9,20 @@
 
 namespace uvpp {
 
+namespace detail {
+namespace {
+std::atomic<const CoroutineContextHooks*> g_coro_context_hooks{nullptr};
+}  // namespace
+
+void RegisterCoroutineContextHooks(const CoroutineContextHooks* hooks) noexcept {
+  g_coro_context_hooks.store(hooks, std::memory_order_release);
+}
+
+const CoroutineContextHooks* GetCoroutineContextHooks() noexcept {
+  return g_coro_context_hooks.load(std::memory_order_acquire);
+}
+}  // namespace detail
+
 namespace {
 
 /// Shared with the timer callback (and possibly a cancellation hook), never with
