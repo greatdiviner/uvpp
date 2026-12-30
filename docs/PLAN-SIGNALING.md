@@ -735,3 +735,67 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 - **`Shutdown()` 未实现 L7 DRAINING**：当前先关监听再关闭所有连接，返回 `StopReport{active_before,
   forced}`；`grace` 参数保留，MigrateNotify/排空留待 L7。
 - **`Server::ServeStream` 一行未改**：Access 是独立新入口，L3 再与旧会话层汇合。
+
+#### L3（v5.100.0，2026-12-30）Access 会话层（Handshake / Register / Heartbeat）
+
+**交付物**
+
+- `include/uvpp/signaling/access_session.h`（纳入 `uvpp/signaling.h` 伞头）、
+  `src/signaling/access_session.cc`、`tests/unit/signaling/test_access_session.cc`（4 项）。
+- `AccessSessionKeys::Session(session_id)` = `sig:session:{16 位小写 hex session_id}`；
+  `AccessSessionRecord` 包含 peer_id/session_id/`token_hash`（SHA-256 hex）/issued_at_ms/expires_at_ms/
+  revoked/tenant/app/device/platform/region/isp/观测对端地址。
+- `AccessSessionStore` 异步端口 + `MemoryAccessSessionStore`（`Save/Load/Remove`，测试 `Get/Put/Contains`）。
+- `AccessPeerAuthenticator::Authenticate(RegisterRequest, SignalingHeader)` 返回
+  `AccessAuthDecision{ok, peer_id, newly_allocated, error, message, retryable, retry_after_ms}`；
+  `MemoryAccessPeerAuthenticator` 实现 credential SHA-256 校验、空 peer_id 分配、`RetirePeer`/
+  `BanPeer`/`RateLimitPeer`。
+- `AccessSessionOptions`：server_version（默认 uvpp 版本号整数）、heartbeat_interval=15s、
+  heartbeat_timeout=45s、max_frame_bytes=1 MiB、supported_compressions、session_token_ttl=7d、
+  session_token_renew_before=1d、register_idempotency_ttl=24h、
+  max_register_idempotency_entries=4096、endpoint_list_version/endpoints/tenant_config、keys、可注入
+  now_ms。
+- `AccessSessionService`：`Create(loop, options, authenticator, store)`、`Handle(conn, packet)`、
+  `Handler()`（可直接传给 `AccessServer::Create`）、`ForgetConnection`、`Connection` 快照、
+  `stats()`；三阶段消息编码/解码复用 L1 wire。
+- **Handshake**：校验 header 版本（1001）；`HandshakeRequest` 解码失败/已注册后再握手 → 1002 并
+  flush-close；成功回 `HandshakeResponse{server_version, server_time_ms, heartbeat_interval_sec,
+  heartbeat_timeout_sec, max_frame_bytes, 16B server_nonce, supported_compressions,
+  session_challenge}`。
+- **Register**：未握手先注册 → 1002 flush-close；`client_register_id` 非空且未过期命中幂等缓存 →
+  回放原响应并绑定身份、计 `idempotent_registers`；`session_token` 非空 → 解析
+  `<16 hex session_id>.<64 hex secret>`、按 `sig:session:*` 读记录、SHA-256 常量时间比对、检查
+  revoked/expires/peer 一致性（2005/2006）；剩余 TTL ≤ renew_before 时轮换 token 并续期；否则用
+  credential 调 authenticator（映射 2001/2002/2003/2004/4001 等错误码，成功签发新 session_id +
+  token）；成功写会话记录、`BindIdentity(peer_id, session_id)`、回 `RegisterResponse` 并缓存幂等项。
+  错误路径 2001–2006/4001 保留连接允许客户端换个凭证/ token 重试；1001/1002 为协议级错误
+  flush-close。
+- **Heartbeat**：`AccessOptions::local_heartbeat=false` 时由本层处理（默认 true 仍由 L2 内联应答）。
+  未注册收到心跳 → 2005；解码失败 → 1002；成功记录 `last_seq`/`send_queue_depth`，回
+  `HeartbeatResponse{server_time_ms, server_seq（连接内递增）, heartbeat_interval_sec}`。
+- **统计**：`AccessSessionStats` 原子快照：handshakes/handshake_failures/registers/register_failures/
+  idempotent_registers/token_renewals/sessions_issued/heartbeats/malformed 与 9 类错误码分项计数。
+- **测试 4 项**：三阶段全流程（响应字段、身份绑定、`sig:session:*` 键与只存 SHA-256、两次心跳
+  server_seq=1/2）；重复 register 幂等 + token 轮换（旧 token 2005、新 token 可用）；篡改/畸形 token
+  2005、过期 2006、credential 重新注册；9 个错误码路径 1001/1002/2001/2002/2003/2004/2005/2006/4001
+  全部命中并核对 retryable/retry_after_ms。默认构型 1318 tests、vendored Protobuf 构型 1353 tests 全绿。
+
+**与 §14.2 裁决 / 任务书的偏差（以落地实现为准）**
+
+- **会话存储先用内存实现**：`sig:session:*` 的键名、记录结构、SHA-256 存储口径已在
+  `AccessSessionKeys`/`AccessSessionRecord` 固定；Redis 实现等 PCDN Redis store 接线时按同一端口
+  补上（L3 不引入 Redis 条件编译）。
+- **长期 credential 鉴权走端口**：默认 `MemoryAccessPeerAuthenticator` 做进程内 peer 台账；生产接入
+  业务/Auth 服务实现 `AccessPeerAuthenticator`。RegisterRequest 里的 `credential` 由端口解释（不
+  规定 JWT/签名格式）。
+- **Reachability 映射**：新 wire 的 Handshake/Register 不携带旧协议 `Reachability` 的本地/公网地址
+  字段，L3 把 `AccessConnection` 观察到的对端地址写入 `AccessSessionRecord::observed_endpoint` /
+  `observed_name`；完整端点上报与打洞配套在后续接入层补齐。
+- **心跳仍可选由 L2 内联**：默认 `AccessOptions::local_heartbeat=true` 保持 L2 行为与旧测试；
+  使用 `AccessSessionService` 时设 false 以走本层 `HeartbeatResponse`（集成用例已这样接）。
+- **端点列表仍为静态配置**：`RegisterResponse.endpoints/endpoint_list_version` 暂取
+  `AccessSessionOptions` 静态值，L4 EndpointList 服务落地后改为动态来源。
+- **幂等缓存含原响应**：为原样回放 `session_token`，幂等缓存（TTL 24h、容量 4096）在内存中保存
+  `RegisterResponse`；会话权威记录 `sig:session:*` 仍只存 token SHA-256。后续可改为按会话重新签发
+  或加密缓存。
+

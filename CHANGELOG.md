@@ -1,3 +1,33 @@
+## 5.100.0 — 2026-12-30
+
+### 新增：信令 Access 会话层 `signaling::AccessSessionService`（PLAN-SIGNALING §14 L3）
+
+- **新增公共头**：`include/uvpp/signaling/access_session.h`（纳入 `uvpp/signaling.h` 伞头），实现
+  `src/signaling/access_session.cc`；测试 `tests/unit/signaling/test_access_session.cc` 4 项。
+- **三阶段会话**：作为 `AccessPacketHandler` 接入 `AccessServer`：
+  `HandshakeRequest/Response`（版本/服务端时间/心跳与帧上限/随机 server_nonce + session_challenge/
+  压缩能力）；`RegisterRequest/Response`（credential 或 session_token 鉴权、peer_id 分配、session_id、
+  endpoints/tenant_config 下发）；`HeartbeatRequest/Response`（`last_seq`/`send_queue_depth` 观测、
+  `server_seq` 递增）。`AccessOptions::local_heartbeat=false` 时心跳交给会话层处理（默认 true 保持 L2
+  内联应答）。
+- **session_token**：格式 `<16 hex session_id>.<64 hex secret>`；`sig:session:{session_hex}` 记录只存
+  SHA-256 hex（`AccessSessionRecord::token_hash`），校验用常量时间比较；剩余有效期 ≤
+  `session_token_renew_before` 时重新 Register 轮换 token 并延长 TTL，旧 token 立即失效；过期返回
+  `kSessionExpired(2006)`，畸形/被篡改/旧 token 返回 `kSessionInvalid(2005)`。
+- **幂等注册**：非空 `client_register_id` 缓存 `RegisterResponse`（TTL/容量有界），重复到达回放原
+  `session_id` / `session_token`，不重复创建会话，计 `idempotent_registers`。
+- **鉴权端口**：`AccessPeerAuthenticator` 返回 `AccessAuthDecision`（ok/peer_id/error/retryable/
+  retry_after_ms），提供 `MemoryAccessPeerAuthenticator`（credential SHA-256、支持 retired / banned /
+  rate-limited 与空 peer_id 分配）；`AccessSessionStore` 支持异步 Save/Load/Remove，提供
+  `MemoryAccessSessionStore` 与同步 `Get/Put` 运维/测试接口。
+- **错误码路径**：覆盖 `1001` 协议版本、`1002` 握手失败、`2001` 鉴权失败、`2002` peer_id 退休、
+  `2003` peer 限流（带 retryable/retry_after_ms）、`2004` peer 封禁、`2005` 会话无效、`2006` 会话过期、
+  `4001` 限流；`AccessSessionStats` 原子统计各阶段与错误计数。
+- **L2 小改**：`AccessConnection::CloseAfterFlush()` 用于事务性 Error 回包后先刷出再关连接；
+  `AccessOptions::local_heartbeat` 开关。
+- **测试**：默认构型（TLS=ON、PROTOBUF=OFF）1318 tests / 0 failed；vendored Protobuf 构型
+  （TLS=OFF、INTEGRATIONS=ON）1353 tests / 0 failed。
+
 ## 5.99.0 — 2026-12-30
 
 ### 新增：信令 Access 连接面 `signaling::AccessServer`（PLAN-SIGNALING §14 L2）

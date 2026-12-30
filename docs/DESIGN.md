@@ -6186,3 +6186,17 @@ WSS 复用 `http::Server::OnWebSocket` + `ws::Connection` + `WsStreamAdapter`，
 HTTP/WS 栈完成后再转成统一的 `Stream` 生命周期；`Server::ServeStream` 未改。`Shutdown()` 目前停监听并
 关闭连接，L7 的 DRAINING / MigrateNotify 尚未实现。8 项用例覆盖背压、连接表生命周期、心跳/限流/版本
 错误与三传输共存；默认构型 1312 tests、vendored Protobuf 构型 1347 tests 全绿。
+
+### v5.100.0：信令 Access 会话层（PLAN-SIGNALING §14 L3）
+
+L2 把连接面收口后，L3 `AccessSessionService` 作为 `AccessPacketHandler` 把 L1 三阶段消息落到会话
+语义。Handshake 回 server_version/时间/心跳与帧上限/随机 nonce/challenge/压缩列表；Register 支持
+长期 credential（经 `AccessPeerAuthenticator` 端口，可返回 peer_id 分配、退出/封禁/限流/鉴权失败
+等错误码）和短期 `session_token` 恢复。token 采用 `<16 hex session_id>.<64 hex secret>`，记录键
+`sig:session:{session_hex}` 只存整串的 SHA-256，校验常量时间比较；剩余 TTL ≤ renew_before 时重新
+Register 会轮换 token 并续期，旧 token 立即失效，过期回 2006、畸形/篡改回 2005。`client_register_id`
+幂等缓存（TTL 24h、容量 4096）重复到达回放原 RegisterResponse，不重建会话。心跳默认仍在 L2 内联
+（`AccessOptions::local_heartbeat=true`），会话层接管时改 false，记录 `last_seq`/`send_queue_depth`
+并回递增 `server_seq`。10xx/20xx/4001 共 9 个错误码路径在 4 项测试中全部覆盖；默认构型 1318 tests、
+vendored Protobuf 构型 1353 tests 全绿。会话存储、鉴权仍通过端口注入，Redis 介质与动态 EndpointList
+分别留待后续接入层（L4/存储接线）。

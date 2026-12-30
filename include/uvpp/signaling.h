@@ -19,5 +19,6 @@
 #include <uvpp/signaling/signaling_transport.h>
 #include <uvpp/signaling/signaling_wire.h>
 #include <uvpp/signaling/access.h>
+#include <uvpp/signaling/access_session.h>
 #include <uvpp/signaling/signaling_wire_proto.h>
 #include <uvpp/signaling/signaling_wss.h>

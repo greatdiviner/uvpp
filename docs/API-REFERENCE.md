@@ -2447,6 +2447,27 @@ stream，负责分帧、本地连接表、单连接发送队列背压、心跳�
 
 用例：`tests/unit/signaling/test_access.cc`（8 项，所有构型编入）。
 
+### Access 会话层（`include/uvpp/signaling/access_session.h`，L3 v5.100.0）
+
+`uvpp::signaling::AccessSessionService` 作为 `AccessPacketHandler` 接入 `AccessServer`，处理
+Handshake / Register / Heartbeat 三阶段；`AccessOptions::local_heartbeat=false` 时心跳也交本层。
+
+| 接口/类型 | 说明 |
+| --- | --- |
+| `AccessSessionKeys` | `Session(session_id)` → `sig:session:{16 位小写 hex}` |
+| `AccessSessionRecord` | peer_id/session_id/`token_hash`(SHA-256 hex)/issued/expires/revoked/租户与设备字段/观测对端 |
+| `AccessSessionStore` | 异步 `Save/Load/Remove`；`MemoryAccessSessionStore` 另提供同步 `Get/Put/Contains` |
+| `AccessAuthDecision` / `AccessPeerAuthenticator` | `Authenticate(RegisterRequest, Header) -> Task<AccessAuthDecision>`；`ok/peer_id/newly_allocated/error/message/retryable/retry_after_ms`；`MemoryAccessPeerAuthenticator` 支持 `AddPeer/RetirePeer/BanPeer/RateLimitPeer` |
+| `AccessSessionOptions` | server_version、heartbeat_interval=15s/timeout=45s、max_frame_bytes=1MiB、supported_compressions、session_token_ttl=7d、renew_before=1d、register_idempotency_ttl=24h、endpoint_list_version/endpoints/tenant_config、keys、可注入 now_ms |
+| `AccessSessionService` | `Create(loop, options, authenticator, store)`、`Handle(conn, packet)`、`Handler()`、`ForgetConnection(id)`、`Connection(id)` 快照、`stats()` |
+| `AccessSessionStats` | 握手/注册/幂等/续期/签发/心跳/malformed 与 1001–2006/4001/5000 错误分项计数（原子） |
+| 错误语义 | 1001 版本/编码不符（L2/L3 均可回，flush-close）；1002 未握手/握手解码失败/已注册再握手（flush-close）；2001–2004 鉴权结果；2005 token 畸形/摘要不匹配/旧 token/跨 peer；2006 会话过期/撤销；4001 限流（retryable + retry_after_ms）；20xx 错误保留连接可重试 |
+| Heartbeat | 本层处理时记录 `last_seq`/`send_queue_depth`，回 `HeartbeatResponse{server_time_ms, server_seq, heartbeat_interval_sec}` |
+| L2 配套 | `AccessOptions::local_heartbeat`（默认 true；false 交 handler）、`AccessConnection::CloseAfterFlush()` |
+
+用例：`tests/unit/signaling/test_access_session.cc`（4 项：三阶段全流程、幂等与 token 轮换、过期/篡改
+与凭证重注册、9 个错误码路径）。
+
 ### 协议层落地总览
 
 协议层 8 个 uvpp.v1 schema + 信令/租户对外协议 2 个 schema（L1，v5.93.0）、各模块接线点、三条开关矩阵（`UVPP_PROTOBUF` / `UVPP_WIRE_PROTOBUF` / `UVPP_RPC`）、

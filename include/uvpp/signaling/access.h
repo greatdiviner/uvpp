@@ -206,6 +206,9 @@ class UVPP_API AccessConnection final : public std::enable_shared_from_this<Acce
   /// loop 线程调用。
   void Close();
 
+  /// 排空发送队列后关闭连接（事务性错误回包后使用，保证 Error 帧先写出）。
+  void CloseAfterFlush();
+
  private:
   friend class AccessServer;
   friend struct detail::AccessServerImpl;
@@ -288,6 +291,10 @@ struct UVPP_API AccessOptions {
   std::size_t max_connections = 1024;
   /// `Shutdown()` 等待连接退出的默认宽限期。
   std::chrono::milliseconds shutdown_grace{5000};
+  /// true（默认）= HeartbeatRequest 在 Access 内直接回复，不交给 handler；
+  /// false = 心跳请求交给 `AccessPacketHandler`（由 L3 AccessSession 接管
+  /// 会话级 HeartbeatResponse / server_seq）。
+  bool local_heartbeat = true;
 };
 
 /// Access 连接面统计快照（原子读取，任意线程安全）。

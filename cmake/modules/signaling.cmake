@@ -11,6 +11,7 @@ set(UVPP_SIGNALING_SOURCES
   src/signaling/signaling_cluster.cc
   src/signaling/signaling_wire.cc
   src/signaling/access.cc
+  src/signaling/access_session.cc
 )
 
 set(UVPP_SIGNALING_DISCOVERY_SOURCES

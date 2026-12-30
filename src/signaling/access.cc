@@ -362,6 +362,10 @@ void AccessConnection::Close() {
   if (impl_) impl_->CloseNow();
 }
 
+void AccessConnection::CloseAfterFlush() {
+  if (impl_) impl_->RequestFlushClose();
+}
+
 void AccessConnection::RequestFlushClose() {
   if (impl_) impl_->RequestFlushClose();
 }
@@ -502,7 +506,8 @@ Task<void> AccessConnection::RunReader() {
         continue;
       }
 
-      if (packet->header.type == wire::PacketType::kHeartbeatRequest) {
+      if (packet->header.type == wire::PacketType::kHeartbeatRequest &&
+          d.options.local_heartbeat) {
         handle_heartbeat(*packet);
         continue;
       }
