@@ -1,4 +1,4 @@
-# SQLCipher — vendored amalgamation
+# SQLCipher — pinned amalgamation snapshot
 
 SQLCipher is uvpp's encrypted metadata engine (`UVPP_PLUGIN_STORE_SQLCIPHER=ON`,
 `uvpp::store::Backend::kSqlCipher`).  It exposes the same `sqlite3_*` C API as
