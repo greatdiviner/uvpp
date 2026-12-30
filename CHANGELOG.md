@@ -1,3 +1,32 @@
+## 5.96.0 — 2026-12-30
+
+### 架构：日志输出收敛为两种 Sink，文件默认 mmap 且绝不丢行
+
+- **仅保留两种公开输出 Sink**：`ConsoleSink`（平台控制台输出）与 `FileSink`（唯一落盘 Sink，只采用平铺配额布局
+  `<directory>/<module>.<process>.<yyyymmdd>.<seq>.log`，无子目录；支持 `file_bytes` 滚动、module×process 独立
+  `quota_bytes`、旧文件 zip/gzip 异步压缩归档与 `max_archives` 保留上限）。移除 `MmapSink`、`FlatFileSink` 公开声明、
+  `AsyncSink`、`MultiSink`、`CallbackSink`、独立平台 Sink 与 `UVPP_LOG_MMAP` 构建开关。
+- **文件输出默认启用 mmap 环形 WAL**：写路径先格式化入 mmap 环（4 KiB header + ring，`UVTR` v2 / `UVFR` frame /
+  FNV32 校验），后台批量刷入归档文本；环满同步 Flush 腾空间后重试，不丢任何记录；进程崩溃后 `Create` 扫描 WAL
+  恢复未刷帧并截断撕裂尾帧，`sync_flush=true` 额外 msync，`prefault=true` 仅新建 mmap 时预热页表。
+- **路由 API 简化**：`RouteSpec{process, modules, module_name, FileSink::Options file}`，`OpenFileDestination` 统一返回
+  `FileSink`，`AddFile` 语义统一为平铺目录；私有 `src/observability/log_archive.h` 保留内部归档 writer。
+
+### 性能：日志全场景压榨与进程级共享异步压缩
+
+- **日志热路径头文件内联**：`Logger::Log` 直接走槽位定位 + 行内复制写 WAL/控制台，消除逐条虚调用与运行期长度
+  `memcpy` 的 PLT 开销；新增 `src/observability/log_fast_path.h` 及头文件内联快速结构。
+- **WAL 批量刷盘与崩溃恢复**：mmap 环形 WAL 按阈值/Flush/Close 批量 `pwrite` 到平铺 `.log`，保留并发写者在轮转
+  瞬间已追加的 WAL 帧，不丢行；`ConsoleSink` 增加快速行缓冲路径。
+- **进程级共享异步压缩执行器**：`CompressionExecutor` 在进入 `main` 前创建独立工作线程并预热 zlib/TLS 工作区，
+  Linux 下绑定到与启动线程不同的允许 CPU；gzip 归档直写最终 `.log.gz`（成功后才删源日志），线程本地复用
+  `z_stream`，输入/输出缓冲扩大至 256 KiB / 512 KiB 并合并写出，线程栈设为 2 MiB 以容纳静态 TLS。
+- **基准（200k×32B，`LD_PRELOAD=fastclock.so`，2 核 VM、宿主噪声明显）**：`quota_gzip` 稳定窗口约 **6.2–7.5 ms**
+  （约 27–32M QPS），配对 `spdlog_rotating_1t` 约 13.3–14.8 ms（约 2.0–2.2x）；`file_1t` 约 5.7–6.5 ms 对
+  13.9–15.0 ms，`file_2t` 约 5.4–8.9 ms 对 19.7–26.8 ms，`flush_each` 约 17.6–22.5 ms 对 87.6–90.9 ms，
+  `console` 约 3.4–4.3 ms 对 60–67 ms。宿主抢占时单轮可能出现 11–12 ms 尾延迟尖峰，属运行环境 `run_delay` 波动。
+- **测试**：`uvpp_tests log_route` 21/21、`log_template` 12/12、`log` 74/74 通过。
+
 ## 5.95.0 — 2026-12-30
 
 ### 构建：SQLite / SQLCipher / KCP 还原为 `third_party/` 源文件；JSON 接入 simdjson
@@ -109,32 +138,6 @@
 - NAT 行为画像写 Redis `nat:prof:{node}`、`/metrics` 的 HTTP 端点、`--stun-port` 命令行开关留到 S8 `uvppd`
   （需要 store::redis、节点身份与 HTTP 服务）；本批只交库内服务与 Prometheus 文本。
 - `stun_binding_total` 的 `behavior` 标签固定 `"unknown"`：单个 Binding 报文判不出 NAT 行为。
-
-## 5.92.0 — 2026-12-30
-
-### 架构：日志输出收敛为两种 Sink，文件默认 mmap 且绝不丢行
-
-- **仅保留两种公开输出 Sink**：
-  - `ConsoleSink`：统一平台控制台输出（Android logcat / iOS os_log / Windows·Linux·macOS 终端），
-    默认 `ConsoleTarget::kAuto` 按平台自动选择；保留 TTY 颜色、级别/tag 过滤、pattern/JSON/OTel。
-  - `FileSink`：唯一落盘 Sink，**只采用平铺配额布局**（移除精确路径 `path`、`rotate_bytes`、`max_files`）：
-    `<directory>/<module>.<process>.<yyyymmdd>.<seq>.log`，无子目录；支持 `file_bytes` 单文件滚动、
-    module×process 独立 `quota_bytes`、旧文件 zip/gzip 异步压缩归档、`max_archives` 保留上限。
-- **文件输出默认启用 mmap 环形 WAL**：所有 `FileSink` 写路径先格式化写入 mmap 环（4 KiB header +
-  ring，`UVTR` v2 / `UVFR` frame / FNV32 校验），后台按 `flush_interval`（默认 500ms）批量刷入归档文本；
-  环满同步 Flush 腾空间后重试，不丢任何一条记录；进程崩溃后下次 `Create` 扫描 WAL 恢复未刷帧并截断撕裂尾帧。
-  `sync_flush=true` 额外 msync 覆盖掉电/OS 崩溃；`prefault=true` 仅在新建 mmap 时预热页表。
-- **移除旧 Sink 与构建开关**：删除独立 `MmapSink`（`log_mmap.h/cc`）、`FlatFileSink` 公开声明、
-  `AsyncSink`、`MultiSink`、`CallbackSink`、独立平台 Sink 与 `log::AddCallback`；移除 `UVPP_LOG_MMAP`
-  选项及 `test_log_mmap.cc`。私有 `src/observability/log_archive.h` 保留 `FlatFileSink` 作为 FileSink
-  内部归档 writer；默认 Logger 管线使用内部 `FanoutSink`。
-- **路由 API 简化**（`log_route.h`）：`RouteSpec{process, modules, module_name, FileSink::Options file}`，
-  `ProcessLoggerOptions{process_name, min_level, directory="logs", default_module="default", default_file, routes}`；
-  `OpenFileDestination(FileSink::Options)` 统一返回 `FileSink`；`ProcessLogDestinationStats{process, module, FileSink::Stats file}`；
-  移除 `RouteKind`、`OpenFlatFileDestination`、`OpenMmapDestination`、`AsyncSink` 包装。
-- **AddFile**：语义统一为平铺目录（`AddFile(directory, FileSink::Options)`）。
-- 测试/示例/文档同步：更新 `test_log_route.cc`、`test_log_template.cc`、`examples/observability/mmap_logging.cc`、
-  `docs/API-REFERENCE.md`、`docs/DESIGN.md`、`docs/LOG-BENCHMARK.md`。
 
 ## 5.90.0 — 2026-12-30
 

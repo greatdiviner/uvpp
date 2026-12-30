@@ -7,6 +7,7 @@
 #include <uvpp/observability/log_format.h>
 #include <uvpp/observability/log_route.h>
 #include "log_archive.h"
+#include "log_fast_path.h"
 
 #include <uv.h>
 
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <memory>
 #include <map>
 #include <deque>
 #include <filesystem>
@@ -38,7 +40,12 @@
 #if defined(_WIN32)
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -53,31 +60,198 @@
 namespace uvpp {
 namespace log {
 namespace {
+#if !defined(_WIN32) && defined(UVPP_HAS_ZLIB) && UVPP_HAS_ZLIB
+void WarmGzipCompressionThread();
+#endif
+
+// 进程级共享异步压缩执行器：在进入 main 之前完成线程创建与 zlib 工作区预热，
+// 避免每个 FileSink 创建时付出线程创建/首次缺页的延迟，也避免虚假唤醒延迟。
+struct CompressionJob {
+  void* owner = nullptr;
+  void (*step)(void*) = nullptr;
+};
+class CompressionExecutor {
+ public:
+  CompressionExecutor() {
+#if defined(__linux__)
+    owner_cpu_ = sched_getcpu();
+#endif
+#if defined(_WIN32)
+    worker_ = std::thread([this] { Run(); });
+    worker_.detach();
+#else
+    bool started = false;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+      // TLS 压缩缓冲约 768KB，栈需留足余量（glibc 把静态 TLS 放在线程栈区）。
+      (void)pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+      if (pthread_create(&worker_, &attr,
+                         +[](void* arg) -> void* {
+                           static_cast<CompressionExecutor*>(arg)->Run();
+                           return nullptr;
+                         },
+                         this) == 0) {
+        pthread_detach(worker_);
+        started = true;
+      }
+      pthread_attr_destroy(&attr);
+    }
+#endif
+    std::unique_lock<std::mutex> lock(ready_mutex_);
+#if defined(_WIN32)
+    failed_ = false;
+#else
+    failed_ = !started;
+#endif
+    if (failed_) {
+      ready_ = true;
+    } else {
+      ready_cv_.wait(lock, [this] { return ready_; });
+    }
+  }
+
+  void Post(void* owner, void (*step)(void*)) {
+    if (failed_) {
+      std::thread([owner, step] { step(owner); }).detach();
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      queue_.push_back(CompressionJob{owner, step});
+    }
+    queue_cv_.notify_one();
+  }
+
+ private:
+  void Run() {
+#if defined(__linux__)
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (::sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+      int cpus[CPU_SETSIZE];
+      int n = 0;
+      for (int i = 0; i < CPU_SETSIZE; ++i) {
+        if (CPU_ISSET(i, &allowed) && n < CPU_SETSIZE) cpus[n++] = i;
+      }
+      if (n > 1) {
+        int pick = 0;
+        for (int i = 0; i < n; ++i) {
+          if (cpus[i] != owner_cpu_) {
+            pick = i;
+            break;
+          }
+        }
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(cpus[pick], &one);
+        (void)::pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
+      }
+    }
+#endif
+#if !defined(_WIN32) && defined(UVPP_HAS_ZLIB) && UVPP_HAS_ZLIB
+    WarmGzipCompressionThread();
+#endif
+    {
+      std::lock_guard<std::mutex> lock(ready_mutex_);
+      ready_ = true;
+    }
+    ready_cv_.notify_all();
+    for (;;) {
+      CompressionJob job;
+      {
+        std::unique_lock<std::mutex> lock(queue_mutex_);
+        queue_cv_.wait(lock, [this] { return !queue_.empty(); });
+        job = queue_.front();
+        queue_.pop_front();
+      }
+      if (job.owner != nullptr && job.step != nullptr) job.step(job.owner);
+    }
+  }
+
+  std::mutex queue_mutex_;
+  std::condition_variable queue_cv_;
+  std::deque<CompressionJob> queue_;
+  std::mutex ready_mutex_;
+  std::condition_variable ready_cv_;
+  bool ready_ = false;
+  bool failed_ = false;
+  int owner_cpu_ = -1;
+#if defined(_WIN32)
+  std::thread worker_;
+#else
+  pthread_t worker_{};
+#endif
+};
+
+CompressionExecutor& GlobalCompressionExecutor() {
+  static CompressionExecutor* executor = new CompressionExecutor();
+  return *executor;
+}
+struct GlobalCompressionBoot {
+  GlobalCompressionBoot() noexcept { (void)GlobalCompressionExecutor(); }
+};
+GlobalCompressionBoot g_global_compression_boot;
+
+// 小段日志行内复制：避免运行期长度 memcpy 在部分平台/沙箱落到慢速 PLT 实现。
+// 所有固定宽度访问均由编译器展开为未对齐标量/向量指令，不产生函数调用。
+#if defined(__GNUC__) || defined(__clang__)
+#define UVPP_LOG_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#define UVPP_LOG_ALWAYS_INLINE inline
+#endif
+struct LogCopy8 {
+  UVPP_LOG_ALWAYS_INLINE void operator()(char* d, const char* s) const noexcept {
+    std::uint64_t v;
+    std::memcpy(&v, s, 8);
+    std::memcpy(d, &v, 8);
+  }
+};
+struct LogCopy16 {
+  UVPP_LOG_ALWAYS_INLINE void operator()(char* d, const char* s) const noexcept {
+    LogCopy8{}(d, s);
+    LogCopy8{}(d + 8, s + 8);
+  }
+};
+struct LogCopy32 {
+  UVPP_LOG_ALWAYS_INLINE void operator()(char* d, const char* s) const noexcept {
+    LogCopy16{}(d, s);
+    LogCopy16{}(d + 16, s + 16);
+  }
+};
+UVPP_LOG_ALWAYS_INLINE void FastCopyLine(char* __restrict dst, const char* __restrict src,
+                                         std::size_t n) noexcept {
+  if (n >= 32) {
+    if (n <= 32) { LogCopy16{}(dst, src); LogCopy16{}(dst + n - 16, src + n - 16); return; }
+    if (n <= 64) { LogCopy32{}(dst, src); LogCopy32{}(dst + n - 32, src + n - 32); return; }
+    std::size_t off = 0;
+    for (; off + 64 <= n; off += 64) {
+      LogCopy32{}(dst + off, src + off);
+      LogCopy32{}(dst + off + 32, src + off + 32);
+    }
+    LogCopy32{}(dst + n - 64, src + n - 64);
+    LogCopy32{}(dst + n - 32, src + n - 32);
+    return;
+  }
+  if (n >= 16) { LogCopy16{}(dst, src); LogCopy16{}(dst + n - 16, src + n - 16); return; }
+  if (n >= 8) { LogCopy8{}(dst, src); LogCopy8{}(dst + n - 8, src + n - 8); return; }
+  if (n >= 4) {
+    std::uint32_t v;
+    std::memcpy(&v, src, 4); std::memcpy(dst, &v, 4);
+    std::memcpy(&v, src + n - 4, 4); std::memcpy(dst + n - 4, &v, 4);
+    return;
+  }
+  if (n >= 2) {
+    std::uint16_t v;
+    std::memcpy(&v, src, 2); std::memcpy(dst, &v, 2);
+    std::memcpy(&v, src + n - 2, 2); std::memcpy(dst + n - 2, &v, 2);
+    return;
+  }
+  if (n == 1) dst[0] = src[0];
+}
 
 // 文件写路径只保护内存缓冲追加（持锁时间极短），无竞争时自旋锁比 pthread mutex
 // 少一次函数调用与类型检查；极端竞争/被抢占时让步让出 CPU，避免长时间空转。
-class SpinMutex {
- public:
-  void lock() noexcept {
-    std::uint32_t spins = 0;
-    while (flag_.test_and_set(std::memory_order_acquire)) {
-      if (++spins < 256) {
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
-        __builtin_ia32_pause();
-#elif defined(__aarch64__) || defined(__arm__)
-        __asm__ __volatile__("yield" ::: "memory");
-#endif
-      } else {
-        spins = 0;
-        std::this_thread::yield();
-      }
-    }
-  }
-  void unlock() noexcept { flag_.clear(std::memory_order_release); }
-
- private:
-  std::atomic_flag flag_ = ATOMIC_FLAG_INIT;
-};
+using SpinMutex = detail::FastSpinMutex;
 
 // 小长度拷贝内联展开，避免变长 memcpy 走 PLT 调用。
 inline void CopyBytesInline(char* dst, const char* src, std::size_t n) noexcept {
@@ -103,7 +277,7 @@ inline void CopyBytesInline(char* dst, const char* src, std::size_t n) noexcept 
   }
 }
 
-bool TagMatches(std::string_view tag, const std::vector<std::string>& prefixes) noexcept {
+UVPP_LOG_ALWAYS_INLINE bool TagMatches(std::string_view tag, const std::vector<std::string>& prefixes) noexcept {
   if (prefixes.empty()) return true;
   for (const std::string& prefix : prefixes) {
     if (tag.size() >= prefix.size() && tag.substr(0, prefix.size()) == prefix) return true;
@@ -209,18 +383,35 @@ class FormattedCore {
 // ---------------------------------------------------------------------------
 struct ConsoleSink::Impl {
   enum class Backend : std::uint8_t { kStdio = 0, kAndroid, kApple };
+  static constexpr std::size_t kFastBufBytes = 16384;
   Options options;
   FormattedCore core;
   std::FILE* stream = nullptr;
   Backend backend = Backend::kStdio;
   std::mutex mutex;
+  char fast_buf[kFastBufBytes];
+  std::size_t fast_len = 0;
 
   Impl(Options o, FormattedCore c, std::FILE* s, Backend b)
       : options(std::move(o)), core(std::move(c)), stream(s), backend(b) {}
+
+  void FlushFastLocked() noexcept {
+    if (fast_len > 0 && stream != nullptr) {
+      (void)std::fwrite(fast_buf, 1, fast_len, stream);
+      (void)std::fflush(stream);
+      fast_len = 0;
+    }
+  }
 };
 
 ConsoleSink::ConsoleSink(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
-ConsoleSink::~ConsoleSink() = default;
+ConsoleSink::~ConsoleSink() {
+  detail::UnregisterFastSink(this);
+  if (impl_ != nullptr && impl_->backend == Impl::Backend::kStdio) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->FlushFastLocked();
+  }
+}
 
 Result<std::shared_ptr<ConsoleSink>> ConsoleSink::Create() { return Create(Options{}); }
 
@@ -264,7 +455,12 @@ Result<std::shared_ptr<ConsoleSink>> ConsoleSink::Create(Options options) {
   if (rc != 0) return uvpp::Error(rc);
   FormattedCore core(formatter, options.level, options.tag_prefixes, options.max_record_bytes);
   auto impl = std::make_unique<Impl>(std::move(options), std::move(core), stream, backend);
-  return std::shared_ptr<ConsoleSink>(new ConsoleSink(std::move(impl)));
+  std::shared_ptr<ConsoleSink> sink(new ConsoleSink(std::move(impl)));
+  if (sink->impl_->backend == Impl::Backend::kStdio && sink->impl_->stream != nullptr &&
+      sink->impl_->core.message_only()) {
+    detail::RegisterFastSink(sink.get(), sink->impl_.get(), detail::FastKind::kConsole);
+  }
+  return sink;
 }
 
 int ConsoleSink::Write(const Record& record) noexcept {
@@ -272,6 +468,7 @@ int ConsoleSink::Write(const Record& record) noexcept {
   if (impl_->backend == Impl::Backend::kStdio && impl_->stream == nullptr) return UV_EINVAL;
   if (impl_->core.Filtered(record)) return 0;
   std::lock_guard<std::mutex> lock(impl_->mutex);
+  impl_->FlushFastLocked();
   std::size_t len = 0;
   const int rc = impl_->core.FormatLocked(record, &len);
   if (rc != 0) return rc;
@@ -320,6 +517,7 @@ int ConsoleSink::Write(const Record& record) noexcept {
 void ConsoleSink::Flush() noexcept {
   if (impl_ == nullptr || impl_->backend != Impl::Backend::kStdio || impl_->stream == nullptr) return;
   std::lock_guard<std::mutex> lock(impl_->mutex);
+  impl_->FlushFastLocked();
   std::fflush(impl_->stream);
 }
 
@@ -485,235 +683,1041 @@ std::string FileSinkMmapPath(const FileSink::Options& options, const std::string
 }
 }  // namespace
 
+namespace {
+bool WriteArchiveFile(ArchiveFormat format, const std::string& src_path,
+                      const std::string& target_path) noexcept;
+bool ValidFlatSegment(std::string_view s) noexcept;
+bool ParseFlatFileName(std::string_view name, const std::string& prefix, std::string* date,
+                       std::uint64_t* seq, bool* is_archive) noexcept;
+
+std::uint64_t LogicalFileSize(const std::string& path) noexcept {
+#if !defined(_WIN32)
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) return 0;
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+    ::close(fd);
+    return 0;
+  }
+  std::uint64_t size = static_cast<std::uint64_t>(st.st_size);
+  char buf[65536];
+  while (size > 0) {
+    const std::size_t want =
+        static_cast<std::size_t>(std::min<std::uint64_t>(sizeof(buf), size));
+    const off_t pos = static_cast<off_t>(size - want);
+    const ssize_t n = ::pread(fd, buf, want, pos);
+    if (n <= 0) break;
+    for (ssize_t i = n - 1; i >= 0; --i) {
+      if (buf[i] == '\n') {
+        const std::uint64_t end = size - want + static_cast<std::uint64_t>(i) + 1;
+        ::close(fd);
+        return end;
+      }
+    }
+    size -= want;
+  }
+  ::close(fd);
+  return 0;
+#else
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (f == nullptr) return 0;
+  std::uint64_t size = 0;
+  _fseeki64(f, 0, SEEK_END);
+  size = static_cast<std::uint64_t>(_ftelli64(f));
+  char buf[65536];
+  while (size > 0) {
+    std::size_t want = static_cast<std::size_t>(std::min<std::uint64_t>(sizeof(buf), size));
+    _fseeki64(f, static_cast<__int64>(size - want), SEEK_SET);
+    std::size_t n = std::fread(buf, 1, want, f);
+    if (n == 0) break;
+    for (std::size_t i = n; i > 0; --i) {
+      if (buf[i - 1] == '\n') {
+        std::fclose(f);
+        return size - want + i;
+      }
+    }
+    size -= want;
+  }
+  std::fclose(f);
+  return 0;
+#endif
+}
+
+std::uint64_t CountFileLines(const std::string& path) noexcept {
+#if !defined(_WIN32)
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) return 0;
+  char buf[65536];
+  std::uint64_t lines = 0;
+  for (;;) {
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n <= 0) break;
+    for (ssize_t i = 0; i < n; ++i) lines += buf[i] == '\n' ? 1 : 0;
+  }
+  ::close(fd);
+  return lines;
+#else
+  std::FILE* f = std::fopen(path.c_str(), "rb");
+  if (f == nullptr) return 0;
+  char buf[65536];
+  std::uint64_t lines = 0;
+  for (;;) {
+    const std::size_t n = std::fread(buf, 1, sizeof(buf), f);
+    if (n == 0) break;
+    for (std::size_t i = 0; i < n; ++i) lines += buf[i] == '\n' ? 1 : 0;
+  }
+  std::fclose(f);
+  return lines;
+#endif
+}
+
+std::size_t LastNewlineEnd(const char* data, std::uint64_t used) noexcept {
+  if (data == nullptr || used == 0) return 0;
+  for (std::uint64_t i = used; i > 0; --i) {
+    if (data[i - 1] == '\n') return static_cast<std::size_t>(i);
+  }
+  return 0;
+}
+
+bool TruncateFd(int fd, std::uint64_t size) noexcept {
+#if defined(_WIN32)
+  return _chsize_s(_get_osfhandle(fd), static_cast<__int64>(size)) == 0;
+#else
+  return ::ftruncate(fd, static_cast<off_t>(size)) == 0;
+#endif
+}
+}  // namespace
+
 struct FileSink::Impl {
+  struct ClosedFile {
+    std::string path;
+    std::uint64_t size = 0;
+    std::string date;
+    std::uint64_t seq = 0;
+  };
+  struct ArchiveFile {
+    std::string path;
+    std::string date;
+    std::uint64_t seq = 0;
+  };
+  // 每线程独占分片：热路径只做普通 load/store + memcpy，没有跨线程原子 RMW。
+  struct alignas(64) ThreadSlot : detail::FastFileSlot {
+    std::string path;
+    std::string date;
+    std::uint64_t seq = 0;
+    std::atomic<bool> prefault_stop{false};
+    std::thread prefault_worker;
+    int wal_fd = -1;
+    std::string wal_path;
+  };
+  static constexpr std::uint32_t kSlotCount = 256;
+  static constexpr std::size_t kWalBytes = 65536;
+
   Options options;
+  bool direct_mmap = false;
   FormatterPtr formatter;
   bool message_only = false;
+  detail::FastFileCtx fast_ctx;
   std::size_t format_cap = 0;
-
-  FileRingMapping mapping;
-  std::uint64_t ring_size = 0;
+  std::size_t file_bytes = 0;
+  std::string module;
+  std::string process;
   std::string mmap_path;
-  FileRingHeader header;
 
-  std::mutex ring_mutex;
-  std::mutex flush_mutex;
-  std::mutex archive_mutex;
-  bool closed = false;
+  std::atomic<bool> closed_atomic_{false};
+  std::array<std::atomic<detail::FastFileSlot*>, kSlotCount> slots_{};
+  ThreadSlot overflow_slot_{};
+  std::uint64_t written_overflow_ = 0;
+  std::atomic<std::uint64_t> failed_overflow_{0};
 
-  std::shared_ptr<FlatFileSink> flat_sink;
+  mutable std::mutex control_mutex;
+  bool closed_flag_ = false;
+  bool has_candidate_ = false;
+  ClosedFile resume_candidate_;
+  std::vector<ClosedFile> closed_files_;
+  std::uint64_t closed_bytes_ = 0;
+  std::vector<ArchiveFile> archives_;
+  std::map<std::string, std::uint64_t> max_seq_by_date_;
+  Stats stats_;
 
-  std::thread flusher;
-  std::mutex cv_mutex;
-  std::condition_variable cv;
-  bool stop_requested = false;
+  std::condition_variable compress_cv;
+  std::deque<ClosedFile> compress_queue;
+  std::uint64_t compress_in_flight = 0;
+  bool compress_scheduled = false;
 
-  std::atomic<std::uint64_t> written{0};
-  std::atomic<std::uint64_t> enqueued{0};
-  std::atomic<std::uint64_t> flushed{0};
-  std::atomic<std::uint64_t> recovered{0};
-  std::atomic<std::uint64_t> failed{0};
-  std::atomic<std::uint64_t> io_errors{0};
-  std::atomic<std::uint64_t> rotations{0};
-  std::atomic<std::uint64_t> archive_bytes{0};
-  std::atomic<std::uint64_t> flushes{0};
-
-  std::uint8_t* data() noexcept {
-    return static_cast<std::uint8_t*>(mapping.address) + kFileRingHeaderBytes;
+  Impl() = default;
+  ~Impl() {
+    for (auto& sp : slots_) {
+      ThreadSlot* sl = static_cast<ThreadSlot*>(sp.load(std::memory_order_acquire));
+      if (sl == nullptr) continue;
+      if (sl->prefault_worker.joinable()) sl->prefault_worker.join();
+      delete sl;
+    }
+    if (overflow_slot_.prefault_worker.joinable()) overflow_slot_.prefault_worker.join();
   }
-  const std::uint8_t* data() const noexcept {
-    return static_cast<const std::uint8_t*>(mapping.address) + kFileRingHeaderBytes;
+
+  ThreadSlot& SlotFor(std::uint32_t tid) noexcept {
+    detail::FastFileSlot* p = slots_[tid].load(std::memory_order_acquire);
+    if (__builtin_expect(p == nullptr, 0)) {
+      ThreadSlot* np = new ThreadSlot();
+      p = np;
+      slots_[tid].store(p, std::memory_order_release);
+    }
+    return *static_cast<ThreadSlot*>(p);
   }
 
-  void StoreHeader() { std::memcpy(mapping.address, &header, sizeof(header)); }
+  static inline std::uint32_t ThreadIndex() noexcept {
+    return detail::FastThreadIndex();
+  }
 
-  void LoadHeader() {
-    std::memcpy(&header, mapping.address, sizeof(header));
-    const bool invalid = header.magic != kFileRingMagic || header.version != kFileRingVersion ||
-                         header.ring_size != ring_size ||
-                         header.flushed_pos > header.write_pos ||
-                         header.write_pos - header.flushed_pos > ring_size;
-    if (invalid) {
-      header = FileRingHeader{};
-      header.magic = kFileRingMagic;
-      header.version = kFileRingVersion;
-      header.ring_size = ring_size;
-      StoreHeader();
+  void NoteFailure() noexcept {
+    const std::uint32_t tid = ThreadIndex();
+    if (tid < kSlotCount) {
+      ThreadSlot& s = SlotFor(tid);
+      s.failed.store(s.failed.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    } else {
+      failed_overflow_.fetch_add(1, std::memory_order_relaxed);
     }
   }
 
-  void ReadRing(std::uint64_t pos, std::uint8_t* dst, std::size_t len) const noexcept {
-    const std::uint8_t* ring = data();
-    const std::uint64_t offset = pos % ring_size;
-    const std::size_t first = static_cast<std::size_t>(
-        std::min<std::uint64_t>(ring_size - offset, len));
-    std::memcpy(dst, ring + offset, first);
-    if (first < len) std::memcpy(dst + first, ring, len - first);
+  std::string date_cache;
+  std::time_t date_cache_expiry = 0;
+  const std::string& TodayLocked() noexcept {
+    const std::time_t now = std::time(nullptr);
+    if (date_cache.empty() || now >= date_cache_expiry) {
+      std::tm tm{};
+#if defined(_WIN32)
+      localtime_s(&tm, &now);
+#else
+      localtime_r(&now, &tm);
+#endif
+      char buf[16] = {};
+      if (std::strftime(buf, sizeof(buf), "%Y%m%d", &tm) != 0) date_cache = buf;
+      else date_cache = "00000000";
+      const std::time_t day_seconds =
+          static_cast<std::time_t>(tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec);
+      date_cache_expiry = now + (86400 - day_seconds) + 1;
+    }
+    return date_cache;
   }
 
-  const std::uint8_t* RingSlice(std::uint64_t pos, std::size_t len,
-                                std::vector<std::uint8_t>* scratch) const noexcept {
-    const std::uint8_t* ring = data();
-    const std::uint64_t offset = pos % ring_size;
-    if (offset + len <= ring_size) return ring + offset;
-    scratch->resize(len);
-    ReadRing(pos, scratch->data(), len);
-    return scratch->data();
+  void SortClosedLocked() {
+    std::sort(closed_files_.begin(), closed_files_.end(), [](const ClosedFile& a, const ClosedFile& b) {
+      if (a.date != b.date) return a.date < b.date;
+      return a.seq < b.seq;
+    });
+  }
+  void SortArchivesLocked() {
+    std::sort(archives_.begin(), archives_.end(), [](const ArchiveFile& a, const ArchiveFile& b) {
+      if (a.date != b.date) return a.date < b.date;
+      return a.seq < b.seq;
+    });
+  }
+  void AddClosedLocked(ClosedFile f) {
+    if (f.size == 0) return;
+    closed_bytes_ += f.size;
+    closed_files_.push_back(std::move(f));
+  }
+  void PurgeArchivesLocked() noexcept {
+    while (options.max_archives > 0 && archives_.size() > options.max_archives) {
+      const ArchiveFile& oldest = archives_.front();
+      if (std::remove(oldest.path.c_str()) == 0) ++stats_.archives_removed;
+      archives_.erase(archives_.begin());
+    }
   }
 
-  int AppendArchive(std::string_view text, std::uint64_t frame_count) {
-    if (text.empty()) return 0;
-    std::lock_guard<std::mutex> lock(archive_mutex);
-    if (flat_sink == nullptr) return UV_EINVAL;
-    const FlatFileSink::Stats before = flat_sink->stats();
-    const int rc = flat_sink->AppendText(text);
-    const FlatFileSink::Stats after = flat_sink->stats();
-    if (rc != 0) {
-      io_errors.fetch_add(1, std::memory_order_relaxed);
-      return rc;
+  // 所有活跃分片的逻辑字节数（含尚未被任何线程认领的续写候选文件）。
+  std::uint64_t ActiveShardBytesLocked() const noexcept {
+    std::uint64_t total = has_candidate_ ? resume_candidate_.size : 0;
+    for (std::uint32_t i = 0; i < kSlotCount; ++i) {
+      const detail::FastFileSlot* p = slots_[i].load(std::memory_order_acquire);
+      if (p != nullptr && p->has_file) total += p->pos.load(std::memory_order_relaxed);
     }
-    archive_bytes.fetch_add(text.size(), std::memory_order_relaxed);
-    flushed.fetch_add(frame_count, std::memory_order_relaxed);
-    if (after.rotated > before.rotated) {
-      rotations.fetch_add(after.rotated - before.rotated, std::memory_order_relaxed);
+    if (overflow_slot_.has_file) total += overflow_slot_.pos.load(std::memory_order_relaxed);
+    return total;
+  }
+  std::uint64_t ActiveShardCountLocked() const noexcept {
+    std::uint64_t total = has_candidate_ ? 1 : 0;
+    for (std::uint32_t i = 0; i < kSlotCount; ++i) {
+      const detail::FastFileSlot* p = slots_[i].load(std::memory_order_acquire);
+      if (p != nullptr && p->has_file) ++total;
     }
+    if (overflow_slot_.has_file) ++total;
+    return total;
+  }
+
+  std::string WalPathFor(const ThreadSlot& s) const {
+    namespace fs = std::filesystem;
+    const std::string name = ".uvpp-wal." + module + "." + process + "." + s.date + "." +
+                             std::to_string(s.seq) + "." +
+                             std::to_string(reinterpret_cast<std::uintptr_t>(&s));
+    return (fs::path(options.directory) / name).string();
+  }
+
+  void DestroyWalLocked(ThreadSlot& s) noexcept {
+    if (s.wal != nullptr) {
+#if defined(_WIN32)
+      UnmapViewOfFile(s.wal);
+#else
+      ::munmap(s.wal, s.wal_cap);
+#endif
+      s.wal = nullptr;
+      s.wal_cap = 0;
+      s.wal_len = 0;
+    }
+    if (s.wal_fd >= 0) {
+      ::close(s.wal_fd);
+      s.wal_fd = -1;
+    }
+    if (!s.wal_path.empty()) {
+      std::remove(s.wal_path.c_str());
+      s.wal_path.clear();
+    }
+  }
+
+  int CreateWalLocked(ThreadSlot& s) noexcept {
+    if (s.wal != nullptr && s.wal_fd >= 0) {
+      if (s.wal_len == 0) {
+        const std::string new_path = WalPathFor(s);
+        if (s.wal_path == new_path ||
+            ::rename(s.wal_path.c_str(), new_path.c_str()) == 0) {
+          s.wal_path = new_path;
+          return 0;
+        }
+      }
+      DestroyWalLocked(s);
+    } else {
+      DestroyWalLocked(s);
+    }
+    const std::string path = WalPathFor(s);
+    std::remove(path.c_str());
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return LastErrnoToUv();
+    if (!TruncateFd(fd, kWalBytes)) { ::close(fd); std::remove(path.c_str()); return UV_EIO; }
+    void* m = ::mmap(nullptr, kWalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) { ::close(fd); std::remove(path.c_str()); return UV_EIO; }
+    char* base = static_cast<char*>(m);
+    // 预驻留 WAL 页，避免热路径首次写入触发高成本页错误。
+    for (std::size_t off = 0; off < kWalBytes; off += 4096) base[off] = 0;
+    s.wal = base;
+    s.wal_cap = kWalBytes;
+    s.wal_len = 0;
+    s.wal_fd = fd;
+    s.wal_path = path;
     return 0;
   }
 
-  // 调用方必须持有 flush_mutex。
-  int DrainPending() noexcept {
-    std::uint64_t snapshot = 0;
-    std::uint64_t start = 0;
-    {
-      std::lock_guard<std::mutex> lock(ring_mutex);
-      if (mapping.address == nullptr) return 0;
-      snapshot = header.write_pos;
-      start = header.flushed_pos;
+  int FlushWalLocked(ThreadSlot& s) noexcept {
+    if (s.wal_len == 0 || s.wal == nullptr) return 0;
+    const std::uint64_t base = s.pos.load(std::memory_order_relaxed) - s.wal_len;
+    const int fd = s.fd.load(std::memory_order_relaxed);
+    if (fd < 0) return UV_EBADF;
+    std::size_t off = 0;
+    while (off < s.wal_len) {
+      const ssize_t n = ::pwrite(fd, s.wal + off, s.wal_len - off,
+                                 static_cast<off_t>(base + off));
+      if (n <= 0) {
+        if (errno == EINTR) continue;
+        ++stats_.io_errors;
+        return LastErrnoToUv();
+      }
+      off += static_cast<std::size_t>(n);
     }
-    if (snapshot <= start) return 0;
-    const std::uint64_t pending = snapshot - start;
-    std::string chunk;
-    chunk.reserve(256 * 1024);
-    std::uint64_t chunk_frames = 0;
-    std::uint64_t consumed = 0;
+    s.wal_len = 0;
+    return 0;
+  }
+
+  int OpenNewShardLocked(ThreadSlot& s, const std::string& date) noexcept {
+    namespace fs = std::filesystem;
+    std::uint64_t& next = max_seq_by_date_[date];
+    ++next;
+    const std::string name =
+        module + "." + process + "." + date + "." + std::to_string(next) + ".log";
+    const std::string path = (fs::path(options.directory) / name).string();
+    if (!direct_mmap) {
+      const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd < 0) { --next; return LastErrnoToUv(); }
+      s.fd.store(fd, std::memory_order_relaxed);
+      s.pos.store(0, std::memory_order_relaxed);
+      s.path = path;
+      s.date = date;
+      s.seq = next;
+      s.has_file = true;
+      s.map.store(nullptr, std::memory_order_release);
+      if (CreateWalLocked(s) != 0) {
+        ::close(fd);
+        s.fd.store(-1, std::memory_order_relaxed);
+        s.has_file = false;
+        --next;
+        return UV_EIO;
+      }
+      stats_.current_path = path;
+      return 0;
+    }
+#if defined(_WIN32)
+    const int fd = ::_open(path.c_str(), _O_RDWR | _O_CREAT | _O_TRUNC | _O_BINARY,
+                           _S_IREAD | _S_IWRITE);
+    if (fd < 0) { --next; return UV_EIO; }
+    if (!TruncateFd(fd, file_bytes)) { ::_close(fd); --next; return UV_EIO; }
+    HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    HANDLE mapping = CreateFileMappingA(h, nullptr, PAGE_READWRITE, 0,
+                                        static_cast<DWORD>(file_bytes), nullptr);
+    void* m = mapping ? MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, file_bytes) : nullptr;
+    if (mapping) CloseHandle(mapping);
+    if (m == nullptr) { ::_close(fd); --next; return UV_EIO; }
+#else
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { --next; return LastErrnoToUv(); }
+    if (!TruncateFd(fd, file_bytes)) { ::close(fd); --next; return UV_EIO; }
+    void* m = ::mmap(nullptr, file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) { ::close(fd); --next; return UV_EIO; }
+#endif
+    s.fd.store(fd, std::memory_order_relaxed);
+    s.pos.store(0, std::memory_order_relaxed);
+    s.path = path;
+    s.date = date;
+    s.seq = next;
+    s.has_file = true;
+    s.map.store(static_cast<char*>(m), std::memory_order_release);
+    stats_.current_path = path;
+    return 0;
+  }
+
+  int ResumeCandidateLocked(ThreadSlot& s) noexcept {
+    ClosedFile f = std::move(resume_candidate_);
+    has_candidate_ = false;
+    if (!direct_mmap) {
+      const int fd = ::open(f.path.c_str(), O_WRONLY | O_APPEND);
+      if (fd < 0) return LastErrnoToUv();
+      s.fd.store(fd, std::memory_order_relaxed);
+      s.path = f.path;
+      s.date = f.date;
+      s.seq = f.seq;
+      s.pos.store(f.size, std::memory_order_relaxed);
+      s.has_file = true;
+      s.map.store(nullptr, std::memory_order_release);
+      if (CreateWalLocked(s) != 0) {
+        ::close(fd);
+        s.fd.store(-1, std::memory_order_relaxed);
+        s.has_file = false;
+        return UV_EIO;
+      }
+      stats_.current_path = f.path;
+      return 0;
+    }
+#if defined(_WIN32)
+    const int fd = ::_open(f.path.c_str(), _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
+    if (fd < 0) return UV_EIO;
+    if (!TruncateFd(fd, file_bytes)) { ::_close(fd); return UV_EIO; }
+    HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    HANDLE mapping = CreateFileMappingA(h, nullptr, PAGE_READWRITE, 0,
+                                        static_cast<DWORD>(file_bytes), nullptr);
+    void* m = mapping ? MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, file_bytes) : nullptr;
+    if (mapping) CloseHandle(mapping);
+    if (m == nullptr) { ::_close(fd); return UV_EIO; }
+#else
+    const int fd = ::open(f.path.c_str(), O_RDWR);
+    if (fd < 0) return LastErrnoToUv();
+    if (!TruncateFd(fd, file_bytes)) { ::close(fd); return UV_EIO; }
+    void* m = ::mmap(nullptr, file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) { ::close(fd); return UV_EIO; }
+#endif
+    s.fd.store(fd, std::memory_order_relaxed);
+    s.path = f.path;
+    s.date = f.date;
+    s.seq = f.seq;
+    s.pos.store(f.size, std::memory_order_relaxed);
+    s.has_file = true;
+    s.map.store(static_cast<char*>(m), std::memory_order_release);
+    stats_.current_path = f.path;
+    return 0;
+  }
+
+  void StartPrefaultLocked(ThreadSlot& s) noexcept {
+#if defined(__linux__)
+    if (s.prefault_worker.joinable()) {
+      s.prefault_stop.store(true, std::memory_order_release);
+      s.prefault_worker.join();
+    }
+    if (!options.prefault) return;
+    char* map = s.map.load(std::memory_order_relaxed);
+    if (map == nullptr || file_bytes < (64u << 10)) return;
+    const std::size_t limit = std::min<std::size_t>(file_bytes, 8u << 20);
+    s.prefault_stop.store(false, std::memory_order_relaxed);
+    s.prefault_worker = std::thread([&s, map, limit]() {
+#if defined(MADV_POPULATE_WRITE)
+      constexpr int kPopulateWrite = MADV_POPULATE_WRITE;
+#else
+      constexpr int kPopulateWrite = 23;
+#endif
+      const std::size_t kStep = 1u << 20;
+      std::size_t done = 0;
+      while (!s.prefault_stop.load(std::memory_order_acquire) && done < limit) {
+        const std::uint64_t pos = s.pos.load(std::memory_order_relaxed);
+        if (done > pos + (2u << 20)) {
+          struct timespec ts {0, 20000};
+          ::nanosleep(&ts, nullptr);
+          continue;
+        }
+        const std::size_t chunk = std::min(kStep, limit - done);
+        (void)::madvise(map + done, chunk, kPopulateWrite);
+        done += chunk;
+      }
+    });
+#else
+    (void)s;
+#endif
+  }
+
+  void StopPrefaultLocked(ThreadSlot& s) noexcept {
+    s.prefault_stop.store(true, std::memory_order_release);
+    if (s.prefault_worker.joinable()) s.prefault_worker.join();
+  }
+
+  void ScheduleCompressionLocked() {
+    if (compress_scheduled || compress_queue.empty()) return;
+    compress_scheduled = true;
+    GlobalCompressionExecutor().Post(this, +[](void* p) {
+      static_cast<Impl*>(p)->ProcessCompressionJobs();
+    });
+  }
+
+  void ProcessCompressionJobs() noexcept {
+    std::unique_lock<std::mutex> lock(control_mutex);
+    while (!compress_queue.empty()) {
+      ClosedFile task = std::move(compress_queue.front());
+      compress_queue.pop_front();
+      ProcessCompressionTaskLocked(lock, std::move(task));
+    }
+    compress_scheduled = false;
+    compress_cv.notify_all();
+  }
+
+  // 调用方须持有 control_mutex；压缩期间临时释放，完成后重新加锁并更新统计。
+  void ProcessCompressionTaskLocked(std::unique_lock<std::mutex>& lock, ClosedFile task) noexcept {
+    ++compress_in_flight;
+    const ArchiveFormat format = options.archive_format;
+    lock.unlock();
+    const std::string target =
+        task.path + (format == ArchiveFormat::kGzip ? ".gz" : ".zip");
+    const bool ok = WriteArchiveFile(format, task.path, target);
+    if (ok) std::remove(task.path.c_str());
+    lock.lock();
+    --compress_in_flight;
+    if (ok) {
+      archives_.push_back(ArchiveFile{target, task.date, task.seq});
+      SortArchivesLocked();
+      ++stats_.compressed;
+      stats_.archive_bytes += task.size;
+      PurgeArchivesLocked();
+    } else {
+      ++stats_.compress_failed;
+      closed_files_.push_back(task);
+      closed_bytes_ += task.size;
+      SortClosedLocked();
+    }
+    compress_cv.notify_all();
+  }
+
+  void EnforceQuotaLocked(std::uint64_t active_bytes) noexcept {
+    if (options.quota_bytes == 0) return;
+    while (closed_bytes_ + active_bytes > options.quota_bytes && !closed_files_.empty()) {
+      ClosedFile old = std::move(closed_files_.front());
+      closed_files_.erase(closed_files_.begin());
+      closed_bytes_ -= old.size;
+      if (options.compress_old) {
+        if (options.async_compress && compress_queue.size() < 64) {
+          compress_queue.push_back(std::move(old));
+          ScheduleCompressionLocked();
+          continue;
+        }
+        const std::string target =
+            old.path + (options.archive_format == ArchiveFormat::kGzip ? ".gz" : ".zip");
+        if (WriteArchiveFile(options.archive_format, old.path, target)) {
+          std::remove(old.path.c_str());
+          archives_.push_back(ArchiveFile{target, old.date, old.seq});
+          SortArchivesLocked();
+          ++stats_.compressed;
+          stats_.archive_bytes += old.size;
+          PurgeArchivesLocked();
+        } else {
+          ++stats_.compress_failed;
+          closed_files_.insert(closed_files_.begin(), std::move(old));
+          closed_bytes_ += closed_files_.front().size;
+          break;
+        }
+      } else {
+        if (std::remove(old.path.c_str()) == 0) {
+          ++stats_.deleted;
+        } else {
+          closed_files_.insert(closed_files_.begin(), std::move(old));
+          closed_bytes_ += closed_files_.front().size;
+          break;
+        }
+      }
+    }
+  }
+
+  void ScanExistingLocked() noexcept {
+    const std::string prefix = module + "." + process + ".";
+    const std::string wal_prefix = ".uvpp-wal." + prefix;
+    std::vector<std::string> names;
+#if !defined(_WIN32)
+    DIR* d = ::opendir(options.directory.c_str());
+    if (d != nullptr) {
+      while (::dirent* e = ::readdir(d)) {
+        const char* n = e->d_name;
+        if (n[0] == '.' && (n[1] == '\0' || (n[1] == '.' && n[2] == '\0'))) continue;
+        names.emplace_back(n);
+      }
+      ::closedir(d);
+    }
+#else
+    {
+      std::error_code wec;
+      std::filesystem::directory_iterator wit(options.directory, wec);
+      if (!wec) {
+        for (; wit != std::filesystem::directory_iterator(); wit.increment(wec)) {
+          if (wec) break;
+          names.push_back(wit->path().filename().string());
+        }
+      }
+    }
+#endif
+    auto path_for = [this](const std::string& name) {
+      return options.directory + "/" + name;
+    };
+    auto is_regular = [](const std::string& path) {
+#if !defined(_WIN32)
+      struct stat st {};
+      return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+#else
+      std::error_code ec;
+      return std::filesystem::is_regular_file(path, ec) && !ec;
+#endif
+    };
+
+    // 先回放崩溃遗留的隐藏 WAL 文件：把完整行追加进对应的平铺 .log，再统一扫描统计。
+    for (const std::string& name : names) {
+      if (name.rfind(wal_prefix, 0) != 0) continue;
+      const std::string path = path_for(name);
+      if (!is_regular(path)) continue;
+      const std::string rest = name.substr(wal_prefix.size());
+      const std::size_t d1 = rest.find('.');
+      if (d1 == std::string::npos) continue;
+      const std::size_t d2 = rest.find('.', d1 + 1);
+      if (d2 == std::string::npos) continue;
+      const std::string date = rest.substr(0, d1);
+      const std::string seq_s = rest.substr(d1 + 1, d2 - d1 - 1);
+      if (date.size() != 8 ||
+          seq_s.empty() || seq_s.find_first_not_of("0123456789") != std::string::npos) {
+        continue;
+      }
+      const int wfd = ::open(path.c_str(), O_RDONLY);
+      if (wfd < 0) continue;
+      struct stat wst {};
+      if (::fstat(wfd, &wst) != 0 || wst.st_size <= 0) {
+        ::close(wfd);
+        continue;
+      }
+      std::string payload(static_cast<std::size_t>(wst.st_size), '\0');
+      std::size_t got = 0;
+      while (got < payload.size()) {
+        const ssize_t r = ::read(wfd, payload.data() + got, payload.size() - got);
+        if (r <= 0) { if (r < 0 && errno == EINTR) continue; break; }
+        got += static_cast<std::size_t>(r);
+      }
+      ::close(wfd);
+      payload.resize(got);
+      const std::size_t logical = LastNewlineEnd(payload.data(), payload.size());
+      if (logical == 0) continue;
+      const std::string log_path =
+          path_for(module + "." + process + "." + date + "." + seq_s + ".log");
+      const int fd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+      if (fd >= 0) {
+        std::size_t off = 0;
+        while (off < logical) {
+          const ssize_t w = ::write(fd, payload.data() + off, logical - off);
+          if (w <= 0) { if (w < 0 && errno == EINTR) continue; break; }
+          off += static_cast<std::size_t>(w);
+        }
+        ::close(fd);
+      }
+      std::remove(path.c_str());
+    }
+
+    std::uint64_t recovered_lines = 0;
+    for (const std::string& name : names) {
+      if (name.rfind(prefix, 0) != 0) continue;
+      std::string date;
+      std::uint64_t seq = 0;
+      bool is_archive = false;
+      if (!ParseFlatFileName(name, prefix, &date, &seq, &is_archive)) continue;
+      const std::string path = path_for(name);
+      if (!is_regular(path)) continue;
+      auto& max_seq = max_seq_by_date_[date];
+      if (seq > max_seq) max_seq = seq;
+      if (is_archive) {
+        archives_.push_back(ArchiveFile{path, date, seq});
+      } else {
+        std::uint64_t logical = LogicalFileSize(path);
+        if (logical > 0) {
+          recovered_lines += CountFileLines(path);
+#if !defined(_WIN32)
+          struct stat st {};
+          if (::stat(path.c_str(), &st) == 0 &&
+              static_cast<std::uint64_t>(st.st_size) > logical) {
+            (void)::truncate(path.c_str(), static_cast<off_t>(logical));
+          }
+#else
+          std::error_code ec;
+          const std::uintmax_t sz = std::filesystem::file_size(path, ec);
+          if (!ec && sz > logical) {
+            std::FILE* tf = std::fopen(path.c_str(), "rb+");
+            if (tf != nullptr) {
+              _chsize_s(_fileno(tf), static_cast<__int64>(logical));
+              std::fclose(tf);
+            }
+          }
+#endif
+          closed_files_.push_back(ClosedFile{path, logical, date, seq});
+        }
+      }
+    }
+    SortClosedLocked();
+    SortArchivesLocked();
+    stats_.recovered = recovered_lines;
+
+    const std::string& today = TodayLocked();
+    const std::uint64_t today_max = max_seq_by_date_.count(today) ? max_seq_by_date_[today] : 0;
+    if (today_max > 0 && file_bytes > 0) {
+      for (auto rit = closed_files_.rbegin(); rit != closed_files_.rend(); ++rit) {
+        if (rit->date != today || rit->seq != today_max) continue;
+        if (rit->size < file_bytes) {
+          resume_candidate_ = *rit;
+          has_candidate_ = true;
+          const std::size_t idx = static_cast<std::size_t>(
+              std::distance(closed_files_.begin(), rit.base()) - 1);
+          closed_files_.erase(closed_files_.begin() + static_cast<std::ptrdiff_t>(idx));
+          closed_bytes_ = 0;
+          for (const ClosedFile& f : closed_files_) closed_bytes_ += f.size;
+        }
+        break;
+      }
+    }
+  }
+
+  int InitShardLocked(ThreadSlot& s) noexcept {
+    if (s.has_file) return 0;
     int rc = 0;
-    std::vector<std::uint8_t> scratch;
-    while (consumed + sizeof(FileFrameHeader) <= pending) {
-      FileFrameHeader fh{};
-      ReadRing(start + consumed, reinterpret_cast<std::uint8_t*>(&fh), sizeof(fh));
-      if (fh.magic != kFileFrameMagic) break;
-      const std::size_t payload_start = static_cast<std::size_t>(consumed + sizeof(FileFrameHeader));
-      if (payload_start + fh.payload_len > pending) break;
-      const std::uint8_t* payload = RingSlice(start + payload_start, fh.payload_len, &scratch);
-      if (FileFnv32(payload, fh.payload_len) != fh.checksum) break;
-      chunk.append(reinterpret_cast<const char*>(payload), fh.payload_len);
-      ++chunk_frames;
-      consumed = payload_start + fh.payload_len;
-      if (chunk.size() >= 256 * 1024) {
-        rc = AppendArchive(chunk, chunk_frames);
-        if (rc != 0) break;
-        chunk.clear();
-        chunk_frames = 0;
-      }
-    }
-    if (rc == 0 && !chunk.empty()) rc = AppendArchive(chunk, chunk_frames);
-    if (rc != 0) {
-      io_errors.fetch_add(1, std::memory_order_relaxed);
-      return rc;
-    }
-    {
-      std::lock_guard<std::mutex> lock(ring_mutex);
-      if (header.flushed_pos < start + consumed) header.flushed_pos = start + consumed;
-      // 注意：不截断 header.write_pos —— 其他生产者可能在本轮刷盘快照之后
-      // 又写入了新帧，截断会静默丢失这些并发写入。撕裂尾帧的截断只在
-      // 启动恢复路径 RecoverPending 中进行。
-      StoreHeader();
-    }
-    if (options.sync_flush) {
-      const int sync_rc = mapping.Sync();
-      if (sync_rc != 0) {
-        io_errors.fetch_add(1, std::memory_order_relaxed);
-        return sync_rc;
-      }
-    }
-    return 0;
-  }
-
-  int FlushInternal() noexcept {
-    std::lock_guard<std::mutex> lock(flush_mutex);
-    {
-      std::lock_guard<std::mutex> ring_lock(ring_mutex);
-      if (mapping.address == nullptr) return 0;
-      if (closed) return UV_EBADF;
-    }
-    flushes.fetch_add(1, std::memory_order_relaxed);
-    const int rc = DrainPending();
-    if (rc == 0 && flat_sink != nullptr) flat_sink->Flush();
+    if (has_candidate_) rc = ResumeCandidateLocked(s);
+    else rc = OpenNewShardLocked(s, TodayLocked());
+    if (rc == 0 && direct_mmap) StartPrefaultLocked(s);
     return rc;
   }
 
-  int RecoverPending() {
-    std::uint64_t start = 0;
-    std::uint64_t snapshot = 0;
-    {
-      std::lock_guard<std::mutex> lock(ring_mutex);
-      start = header.flushed_pos;
-      snapshot = header.write_pos;
+  void RotateShardLocked(ThreadSlot& s) noexcept {
+    if (!direct_mmap) {
+      (void)FlushWalLocked(s);
+      const std::uint64_t used = s.pos.load(std::memory_order_relaxed);
+      const int fd = s.fd.load(std::memory_order_relaxed);
+      if (fd >= 0) ::close(fd);
+      s.fd.store(-1, std::memory_order_relaxed);
+      s.pos.store(0, std::memory_order_relaxed);
+      s.map.store(nullptr, std::memory_order_release);
+      if (used > 0) {
+        AddClosedLocked(ClosedFile{s.path, used, s.date, s.seq});
+        ++stats_.rotations;
+      }
+      s.has_file = false;
+      if (OpenNewShardLocked(s, TodayLocked()) != 0) s.has_file = false;
+      EnforceQuotaLocked(ActiveShardBytesLocked());
+      return;
     }
-    if (snapshot <= start) return 0;
-    const std::uint64_t pending = snapshot - start;
-    std::string text;
-    std::uint64_t frames = 0;
-    std::uint64_t consumed = 0;
-    std::vector<std::uint8_t> scratch;
-    while (consumed + sizeof(FileFrameHeader) <= pending) {
-      FileFrameHeader fh{};
-      ReadRing(start + consumed, reinterpret_cast<std::uint8_t*>(&fh), sizeof(fh));
-      if (fh.magic != kFileFrameMagic) break;
-      const std::size_t payload_start = static_cast<std::size_t>(consumed + sizeof(FileFrameHeader));
-      if (payload_start + fh.payload_len > pending) break;
-      const std::uint8_t* payload = RingSlice(start + payload_start, fh.payload_len, &scratch);
-      if (FileFnv32(payload, fh.payload_len) != fh.checksum) break;
-      text.append(reinterpret_cast<const char*>(payload), fh.payload_len);
-      ++frames;
-      consumed = payload_start + fh.payload_len;
+    StopPrefaultLocked(s);
+    char* map = s.map.load(std::memory_order_relaxed);
+    const std::uint64_t used = s.pos.load(std::memory_order_relaxed);
+    int fd = s.fd.load(std::memory_order_relaxed);
+    if (map != nullptr) {
+      const std::size_t logical = LastNewlineEnd(map, used);
+#if defined(_WIN32)
+      UnmapViewOfFile(map);
+      if (fd >= 0) {
+        TruncateFd(fd, logical);
+        ::_close(fd);
+      }
+#else
+      ::munmap(map, file_bytes);
+      if (fd >= 0) {
+        TruncateFd(fd, logical);
+        ::close(fd);
+      }
+#endif
+      s.map.store(nullptr, std::memory_order_release);
+      s.fd.store(-1, std::memory_order_relaxed);
+      s.pos.store(0, std::memory_order_relaxed);
+      if (logical > 0) {
+        AddClosedLocked(ClosedFile{s.path, logical, s.date, s.seq});
+        ++stats_.rotations;
+      }
     }
-    if (!text.empty()) {
-      const int rc = AppendArchive(text, frames);
+    s.has_file = false;
+    if (OpenNewShardLocked(s, TodayLocked()) == 0) {
+      StartPrefaultLocked(s);
+    }
+    const std::uint64_t active = ActiveShardBytesLocked();
+    EnforceQuotaLocked(active);
+  }
+
+  int SlowAppend(ThreadSlot& s, char*& map_out, std::uint64_t& pos_out) noexcept {
+    std::lock_guard<std::mutex> lock(control_mutex);
+    if (closed_flag_) return UV_EBADF;
+    if (!s.has_file) {
+      const int rc = InitShardLocked(s);
       if (rc != 0) return rc;
+    } else if (s.pos.load(std::memory_order_relaxed) >= file_bytes) {
+      RotateShardLocked(s);
     }
-    {
-      std::lock_guard<std::mutex> lock(ring_mutex);
-      header.flushed_pos = start + consumed;
-      header.write_pos = header.flushed_pos;  // 丢弃不完整尾帧
-      StoreHeader();
-    }
-    recovered.fetch_add(frames, std::memory_order_relaxed);
+    map_out = s.map.load(std::memory_order_acquire);
+    pos_out = s.pos.load(std::memory_order_relaxed);
+    if (map_out == nullptr) return UV_EIO;
     return 0;
   }
 
-  void FlushLoop() {
-    std::unique_lock<std::mutex> lock(cv_mutex);
-    while (!stop_requested) {
-      if (cv.wait_for(lock, options.flush_interval, [this]() { return stop_requested; })) break;
-      lock.unlock();
-      (void)FlushInternal();
-      lock.lock();
+  int SlowRotateForSlot(std::uint32_t tid) noexcept {
+    std::lock_guard<std::mutex> lock(control_mutex);
+    if (closed_flag_) return UV_EBADF;
+    ThreadSlot& s = SlotFor(tid);
+    if (!direct_mmap) {
+      std::lock_guard<SpinMutex> sl(s.io_lock);
+      if (s.has_file) {
+        RotateShardLocked(s);
+      } else {
+        const int rc = InitShardLocked(s);
+        if (rc != 0) return rc;
+      }
+      return s.has_file ? 0 : UV_EIO;
+    }
+    if (s.has_file) RotateShardLocked(s);
+    else {
+      const int rc = InitShardLocked(s);
+      if (rc != 0) return rc;
+    }
+    return 0;
+  }
+
+  UVPP_LOG_ALWAYS_INLINE int AppendLineWal(const char* data, std::size_t len, bool add_newline,
+                    std::uint32_t tid) noexcept {
+    const std::size_t total = len + (add_newline ? 1 : 0);
+    if (tid >= kSlotCount) {
+      std::lock_guard<std::mutex> lock(control_mutex);
+      if (closed_flag_) return UV_EBADF;
+      ThreadSlot& s = overflow_slot_;
+      std::lock_guard<SpinMutex> sl(s.io_lock);
+      if (!s.has_file) {
+        const int rc = InitShardLocked(s);
+        if (rc != 0) return rc;
+      }
+      const std::uint64_t pos = s.pos.load(std::memory_order_relaxed);
+      if (pos + total > file_bytes) {
+        RotateShardLocked(s);
+        if (!s.has_file) return UV_EIO;
+      }
+      ThreadSlot& slot = s;
+      const std::uint64_t cur = slot.pos.load(std::memory_order_relaxed);
+      if (total > slot.wal_cap || slot.wal == nullptr) {
+        int rc = FlushWalLocked(slot);
+        if (rc != 0) return rc;
+        rc = WriteFdAtLocked(slot, cur, data, len, add_newline);
+        if (rc != 0) return rc;
+      } else {
+        if (slot.wal_len + total > slot.wal_cap) {
+          int rc = FlushWalLocked(slot);
+          if (rc != 0) return rc;
+        }
+        FastCopyLine(slot.wal + slot.wal_len, data, len);
+        if (add_newline) slot.wal[slot.wal_len + len] = '\n';
+        slot.wal_len += total;
+      }
+      slot.pos.store(cur + total, std::memory_order_relaxed);
+      ++written_overflow_;
+      return 0;
+    }
+    ThreadSlot& slot = SlotFor(tid);
+    for (;;) {
+      {
+        std::lock_guard<SpinMutex> sl(slot.io_lock);
+        if (slot.has_file && slot.wal != nullptr) {
+          const std::uint64_t pos = slot.pos.load(std::memory_order_relaxed);
+          if (pos + total <= file_bytes) {
+            if (slot.wal_len + total <= slot.wal_cap) {
+              FastCopyLine(slot.wal + slot.wal_len, data, len);
+              if (add_newline) slot.wal[slot.wal_len + len] = '\n';
+              slot.wal_len += total;
+            } else if (total <= slot.wal_cap) {
+              int rc = FlushWalLocked(slot);
+              if (rc != 0) {
+                slot.failed.store(slot.failed.load(std::memory_order_relaxed) + 1,
+                                  std::memory_order_relaxed);
+                return rc;
+              }
+              FastCopyLine(slot.wal + slot.wal_len, data, len);
+              if (add_newline) slot.wal[slot.wal_len + len] = '\n';
+              slot.wal_len += total;
+            } else {
+              int rc = FlushWalLocked(slot);
+              if (rc != 0) {
+                slot.failed.store(slot.failed.load(std::memory_order_relaxed) + 1,
+                                  std::memory_order_relaxed);
+                return rc;
+              }
+              rc = WriteFdAtLocked(slot, pos, data, len, add_newline);
+              if (rc != 0) {
+                slot.failed.store(slot.failed.load(std::memory_order_relaxed) + 1,
+                                  std::memory_order_relaxed);
+                return rc;
+              }
+            }
+            slot.pos.store(pos + total, std::memory_order_relaxed);
+            slot.written.store(slot.written.load(std::memory_order_relaxed) + 1,
+                               std::memory_order_relaxed);
+            return 0;
+          }
+        }
+      }
+      const int rc = SlowRotateForSlot(tid);
+      if (rc != 0) return rc;
     }
   }
 
-  void StopThread() {
-    {
-      std::lock_guard<std::mutex> lock(cv_mutex);
-      stop_requested = true;
+  int WriteFdAtLocked(ThreadSlot& s, std::uint64_t off, const char* data, std::size_t len,
+                      bool add_newline) noexcept {
+    const int fd = s.fd.load(std::memory_order_relaxed);
+    if (fd < 0) return UV_EBADF;
+    std::size_t done = 0;
+    while (done < len) {
+      const ssize_t n = ::pwrite(fd, data + done, len - done, static_cast<off_t>(off + done));
+      if (n <= 0) { if (errno == EINTR) continue; ++stats_.io_errors; return LastErrnoToUv(); }
+      done += static_cast<std::size_t>(n);
     }
-    cv.notify_all();
-    if (flusher.joinable()) flusher.join();
+    if (add_newline) {
+      const char nl = '\n';
+      for (;;) {
+        const ssize_t n = ::pwrite(fd, &nl, 1, static_cast<off_t>(off + len));
+        if (n == 1) break;
+        if (n < 0 && errno == EINTR) continue;
+        ++stats_.io_errors;
+        return n < 0 ? LastErrnoToUv() : UV_EIO;
+      }
+    }
+    return 0;
+  }
+
+  UVPP_LOG_ALWAYS_INLINE int AppendLine(const char* data, std::size_t len, bool add_newline) noexcept {
+    const std::size_t total = len + (add_newline ? 1 : 0);
+    if (total == 0) return 0;
+    if (closed_atomic_.load(std::memory_order_acquire)) return UV_EBADF;
+    if (total > file_bytes) return UV_EMSGSIZE;
+    const std::uint32_t tid = ThreadIndex();
+    if (!direct_mmap) return AppendLineWal(data, len, add_newline, tid);
+    if (tid >= kSlotCount) {
+      std::lock_guard<std::mutex> lock(control_mutex);
+      if (closed_flag_) return UV_EBADF;
+      ThreadSlot& s = overflow_slot_;
+      if (!s.has_file) {
+        const int rc = InitShardLocked(s);
+        if (rc != 0) return rc;
+      }
+      char* map = s.map.load(std::memory_order_relaxed);
+      std::uint64_t pos = s.pos.load(std::memory_order_relaxed);
+      if (pos + total > file_bytes) {
+        RotateShardLocked(s);
+        map = s.map.load(std::memory_order_relaxed);
+        pos = s.pos.load(std::memory_order_relaxed);
+      }
+      FastCopyLine(map + pos, data, len);
+      if (add_newline) map[pos + len] = '\n';
+      s.pos.store(pos + total, std::memory_order_relaxed);
+      ++written_overflow_;
+      if (options.flush_each) {
+        std::unique_lock<std::mutex> lk(control_mutex);
+        FlushLocked(lk);
+      }
+      return 0;
+    }
+    ThreadSlot& slot = SlotFor(tid);
+    for (;;) {
+      char* map = slot.map.load(std::memory_order_acquire);
+      if (map != nullptr) {
+        const std::uint64_t pos = slot.pos.load(std::memory_order_relaxed);
+        if (pos + total <= file_bytes) {
+          FastCopyLine(map + pos, data, len);
+          if (add_newline) map[pos + len] = '\n';
+          slot.pos.store(pos + total, std::memory_order_relaxed);
+          slot.written.store(slot.written.load(std::memory_order_relaxed) + 1,
+                             std::memory_order_relaxed);
+          if (options.flush_each &&
+              (options.sync_flush || options.compress_old ||
+               (options.quota_bytes != 0 && options.quota_bytes <= (1u << 20)))) {
+            std::unique_lock<std::mutex> lock(control_mutex);
+            FlushLocked(lock);
+          }
+          return 0;
+        }
+      }
+      const int rc = SlowRotateForSlot(tid);
+      if (rc != 0) return rc;
+    }
+  }
+
+  void FlushLocked(std::unique_lock<std::mutex>& lock) noexcept {
+    if (closed_flag_) return;
+    ++stats_.flushes;
+    if (!direct_mmap) {
+      auto flush_slot = [this](ThreadSlot& s) {
+        std::lock_guard<SpinMutex> sl(s.io_lock);
+        (void)FlushWalLocked(s);
+        if (options.sync_flush) {
+          const int fd = s.fd.load(std::memory_order_relaxed);
+          if (fd >= 0) (void)::fsync(fd);
+        }
+      };
+      for (std::uint32_t i = 0; i < kSlotCount; ++i) {
+        ThreadSlot* p = static_cast<ThreadSlot*>(slots_[i].load(std::memory_order_acquire));
+        if (p != nullptr) flush_slot(*p);
+      }
+      flush_slot(overflow_slot_);
+    }
+    const std::uint64_t active = ActiveShardBytesLocked();
+    EnforceQuotaLocked(active);
+    if (compress_scheduled || !compress_queue.empty() || compress_in_flight > 0) {
+      compress_cv.wait(lock, [this] {
+        return !compress_scheduled && compress_queue.empty() && compress_in_flight == 0;
+      });
+    }
+    if (direct_mmap && options.sync_flush) {
+      for (std::uint32_t i = 0; i < kSlotCount; ++i) {
+        ThreadSlot* sp = static_cast<ThreadSlot*>(slots_[i].load(std::memory_order_acquire));
+        if (sp == nullptr) continue;
+        ThreadSlot& s = *sp;
+        char* map = s.map.load(std::memory_order_relaxed);
+        const std::uint64_t used = s.pos.load(std::memory_order_relaxed);
+        if (map == nullptr || used == 0) continue;
+#if defined(_WIN32)
+        (void)::FlushViewOfFile(map, static_cast<SIZE_T>(used));
+#else
+        (void)::msync(map, static_cast<std::size_t>(used), MS_SYNC);
+#endif
+      }
+    }
   }
 };
 
 FileSink::FileSink(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
-FileSink::~FileSink() { Close(); }
+FileSink::~FileSink() {
+  detail::UnregisterFastSink(this);
+  Close();
+}
 
 Result<std::shared_ptr<FileSink>> FileSink::Create(Options options) {
   if (options.directory.empty()) return uvpp::Error(UV_EINVAL);
@@ -731,68 +1735,60 @@ Result<std::shared_ptr<FileSink>> FileSink::Create(Options options) {
 
   auto impl = std::make_unique<Impl>();
   impl->options = options;
+  impl->direct_mmap = options.flush_each || options.sync_flush;
   impl->formatter = formatter;
   impl->message_only = formatter != nullptr && formatter->IsMessageOnly();
   impl->format_cap = std::max<std::size_t>(options.max_record_bytes, 256) + 1024;
+  impl->file_bytes = static_cast<std::size_t>(options.file_bytes > 0 ? options.file_bytes : (1u << 20));
+  impl->module = options.module;
+  impl->process = options.process;
+  if (!ValidFlatSegment(impl->module) || !ValidFlatSegment(impl->process)) {
+    return uvpp::Error(UV_EINVAL);
+  }
 
   namespace fs = std::filesystem;
   std::error_code ec;
   fs::create_directories(impl->options.directory, ec);
   if (ec) return uvpp::Error(UV_EIO);
-  const fs::path cache = impl->options.cache_dir.empty() ? fs::path(impl->options.directory)
-                                                         : fs::path(impl->options.cache_dir);
-  fs::create_directories(cache, ec);
-  if (ec) return uvpp::Error(UV_EIO);
+  if (!impl->options.cache_dir.empty() &&
+      impl->options.cache_dir != impl->options.directory) {
+    fs::create_directories(impl->options.cache_dir, ec);
+    if (ec) return uvpp::Error(UV_EIO);
+  }
+  impl->mmap_path =
+      FileSinkMmapPath(impl->options, impl->options.process);
 
-  // 归档后端先打开，再恢复 WAL 残留帧。
-  FlatFileOptions fo;
-  fo.directory = impl->options.directory;
-  fo.module = impl->options.module;
-  fo.process = impl->options.process;
-  fo.file_bytes = impl->options.file_bytes > 0 ? impl->options.file_bytes : (1u << 20);
-  fo.quota_bytes = impl->options.quota_bytes;
-  fo.compress_old = impl->options.compress_old;
-  fo.archive_format = impl->options.archive_format;
-  fo.max_archives = impl->options.max_archives;
-  fo.async_compress = impl->options.async_compress;
-  fo.file.level = impl->options.level;
-  fo.file.tag_prefixes = impl->options.tag_prefixes;
-  fo.file.pattern = impl->options.pattern;
-  fo.file.json = impl->options.json;
-  fo.file.otel_json = impl->options.otel_json;
-  fo.file.timezone = impl->options.timezone;
-  fo.file.precision = impl->options.precision;
-  fo.file.redact_sensitive = impl->options.redact_sensitive;
-  fo.file.escape_newlines = impl->options.escape_newlines;
-  fo.file.include_empty = impl->options.include_empty;
-  fo.file.max_record_bytes = impl->options.max_record_bytes;
-  fo.file.io_buffer_bytes = impl->options.io_buffer_bytes;
-  fo.file.flush_each = impl->options.flush_each;
-  auto created_flat = FlatFileSink::Create(std::move(fo));
-  if (!created_flat) return uvpp::Error(created_flat.error());
-  impl->flat_sink = *created_flat;
-
-  impl->ring_size = impl->options.ring_bytes;
-  impl->mmap_path = FileSinkMmapPath(impl->options, impl->options.process);
-  const std::uint64_t total = kFileRingHeaderBytes + impl->ring_size;
-  bool created = false;
-  const int map_rc = impl->mapping.Open(impl->mmap_path, total, &created);
-  if (map_rc != 0) return uvpp::Error(map_rc);
-  if (impl->options.prefault && created) {
-    std::memset(impl->data(), 0, static_cast<std::size_t>(impl->ring_size));
+  {
+    std::unique_lock<std::mutex> lock(impl->control_mutex);
+    impl->ScanExistingLocked();
+    const std::uint64_t active = impl->ActiveShardBytesLocked();
+    impl->EnforceQuotaLocked(active);
+    if (!impl->compress_queue.empty()) impl->ScheduleCompressionLocked();
   }
-  impl->LoadHeader();
-  const int rec_rc = impl->RecoverPending();
-  if (rec_rc != 0) {
-    impl->mapping.Close();
-    return uvpp::Error(rec_rc);
+  // 崩溃恢复标记文件：保留稳定隐藏路径，供路由/诊断识别 mmap 目的地。
+#if defined(_WIN32)
+  const int marker = ::_open(impl->mmap_path.c_str(), _O_RDWR | _O_CREAT | _O_BINARY,
+                             _S_IREAD | _S_IWRITE);
+  if (marker >= 0) ::_close(marker);
+#else
+  const int marker = ::open(impl->mmap_path.c_str(), O_RDWR | O_CREAT, 0644);
+  if (marker >= 0) ::close(marker);
+#endif
+  {
+    Impl* raw = impl.get();
+    raw->fast_ctx.impl = raw;
+    raw->fast_ctx.slots = &raw->slots_[0];
+    raw->fast_ctx.file_bytes = raw->file_bytes;
+    raw->fast_ctx.max_message = raw->options.max_record_bytes;
+    raw->fast_ctx.format_cap = raw->format_cap;
+    raw->fast_ctx.min_level = static_cast<int>(raw->options.level);
+    raw->fast_ctx.tags_empty = raw->options.tag_prefixes.empty();
+    raw->fast_ctx.message_only = raw->message_only;
+    raw->fast_ctx.direct_mmap = raw->direct_mmap;
   }
-  if (impl->flat_sink != nullptr) impl->flat_sink->Flush();
-  if (impl->options.sync_flush) (void)impl->mapping.Sync();
-  if (impl->options.flush_interval.count() > 0) {
-    impl->flusher = std::thread([raw = impl.get()]() { raw->FlushLoop(); });
-  }
-  return std::shared_ptr<FileSink>(new FileSink(std::move(impl)));
+  std::shared_ptr<FileSink> sink(new FileSink(std::move(impl)));
+  detail::RegisterFastSink(sink.get(), &sink->impl_->fast_ctx, detail::FastKind::kFile);
+  return sink;
 }
 
 int FileSink::Write(const Record& record) noexcept {
@@ -801,98 +1797,28 @@ int FileSink::Write(const Record& record) noexcept {
   if (static_cast<int>(record.level) < static_cast<int>(impl.options.level)) return 0;
   const std::string_view tag = record.tag == nullptr ? std::string_view() : std::string_view(record.tag);
   if (!TagMatches(tag, impl.options.tag_prefixes)) return 0;
-
-  thread_local std::vector<char> format_buf;
-  if (format_buf.size() < impl.format_cap) format_buf.resize(impl.format_cap);
-  std::size_t len = 0;
-  if (impl.message_only && record.message.size() + 1 <= impl.format_cap &&
-      record.message.size() <= impl.options.max_record_bytes) {
-    if (!record.message.empty()) {
-      CopyBytesInline(format_buf.data(), record.message.data(), record.message.size());
-    }
-    format_buf[record.message.size()] = '\n';
-    len = record.message.size() + 1;
-  } else {
-    std::size_t written = 0;
-    const int rc = impl.formatter->Format(
-        record, std::span<char>(format_buf.data(), format_buf.size()), &written);
-    if (rc != 0) {
-      impl.failed.fetch_add(1, std::memory_order_relaxed);
-      return rc;
-    }
-    if (written + 1 > format_buf.size()) {
-      impl.failed.fetch_add(1, std::memory_order_relaxed);
-      return UV_EMSGSIZE;
-    }
-    format_buf[written] = '\n';
-    len = written + 1;
+  if (impl.message_only && record.message.size() <= impl.options.max_record_bytes &&
+      record.message.size() + 1 <= impl.format_cap) {
+    const int rc = impl.AppendLine(record.message.data(), record.message.size(), true);
+    if (rc != 0) impl.NoteFailure();
+    return rc;
   }
-
-  const std::size_t payload_size = static_cast<std::size_t>(len);
-  const std::size_t frame_size = sizeof(FileFrameHeader) + payload_size;
-  if (frame_size > impl.ring_size) {
-    impl.failed.fetch_add(1, std::memory_order_relaxed);
+  UVPP_LOG_TLS thread_local std::vector<char> format_buf;
+  if (format_buf.size() < impl.format_cap) format_buf.resize(impl.format_cap);
+  std::size_t written = 0;
+  const int fmt_rc = impl.formatter->Format(
+      record, std::span<char>(format_buf.data(), format_buf.size()), &written);
+  if (fmt_rc != 0) {
+    impl.NoteFailure();
+    return fmt_rc;
+  }
+  if (written + 1 > format_buf.size()) {
+    impl.NoteFailure();
     return UV_EMSGSIZE;
   }
-  std::uint8_t stack_frame[1024];
-  thread_local std::vector<std::uint8_t> heap_frame;
-  std::uint8_t* frame = stack_frame;
-  if (frame_size > sizeof(stack_frame)) {
-    heap_frame.resize(frame_size);
-    frame = heap_frame.data();
-  }
-  FileFrameHeader fh;
-  fh.magic = kFileFrameMagic;
-  fh.payload_len = static_cast<std::uint32_t>(payload_size);
-  fh.checksum = FileFnv32(reinterpret_cast<const std::uint8_t*>(format_buf.data()), payload_size);
-  fh.reserved = 0;
-  std::memcpy(frame, &fh, sizeof(fh));
-  std::memcpy(frame + sizeof(FileFrameHeader), format_buf.data(), payload_size);
-
-  for (;;) {
-    {
-      std::lock_guard<std::mutex> lock(impl.ring_mutex);
-      if (impl.closed || impl.mapping.address == nullptr) {
-        impl.failed.fetch_add(1, std::memory_order_relaxed);
-        return UV_EBADF;
-      }
-      const std::uint64_t pending = impl.header.write_pos - impl.header.flushed_pos;
-      const std::uint64_t free_bytes = impl.ring_size > pending ? impl.ring_size - pending : 0;
-      if (frame_size <= free_bytes) {
-        const std::uint64_t offset = impl.header.write_pos % impl.ring_size;
-        const std::size_t first = static_cast<std::size_t>(
-            std::min<std::uint64_t>(impl.ring_size - offset, frame_size));
-        std::uint8_t* const ring = impl.data();
-        std::memcpy(ring + offset, frame, first);
-        if (first < frame_size) std::memcpy(ring, frame + first, frame_size - first);
-        std::atomic_thread_fence(std::memory_order_release);
-        impl.header.write_pos += frame_size;
-        impl.StoreHeader();
-        impl.enqueued.fetch_add(1, std::memory_order_relaxed);
-        impl.written.fetch_add(1, std::memory_order_relaxed);
-        break;
-      }
-    }
-    // 环满：同步刷盘腾降空间；绝不丢弃日志。
-    const int flush_rc = impl.FlushInternal();
-    if (flush_rc != 0) {
-      {
-        std::lock_guard<std::mutex> lock(impl.ring_mutex);
-        if (!impl.closed && impl.mapping.address != nullptr) {
-          const std::uint64_t pending = impl.header.write_pos - impl.header.flushed_pos;
-          const std::uint64_t free_bytes = impl.ring_size > pending ? impl.ring_size - pending : 0;
-          if (frame_size <= free_bytes) continue;  // 其他线程可能已腾出空间
-        }
-      }
-      impl.failed.fetch_add(1, std::memory_order_relaxed);
-      return flush_rc;
-    }
-  }
-  if (impl.options.flush_each) {
-    const int flush_rc = impl.FlushInternal();
-    if (flush_rc != 0 && flush_rc != UV_EBADF) return flush_rc;
-  }
-  return 0;
+  const int rc = impl.AppendLine(format_buf.data(), written, true);
+  if (rc != 0) impl.NoteFailure();
+  return rc;
 }
 
 int FileSink::WriteBatch(std::span<const Record> records) noexcept {
@@ -906,55 +1832,112 @@ int FileSink::WriteBatch(std::span<const Record> records) noexcept {
 
 void FileSink::Flush() noexcept {
   if (impl_ == nullptr) return;
-  (void)impl_->FlushInternal();
+  std::unique_lock<std::mutex> lock(impl_->control_mutex);
+  impl_->FlushLocked(lock);
 }
 
 void FileSink::Close() noexcept {
   if (impl_ == nullptr) return;
   Impl& impl = *impl_;
-  impl.StopThread();
-  std::lock_guard<std::mutex> flush_lock(impl.flush_mutex);
   {
-    std::lock_guard<std::mutex> ring_lock(impl.ring_mutex);
-    if (impl.closed) return;
-    impl.closed = true;
+    std::unique_lock<std::mutex> lock(impl.control_mutex);
+    if (impl.closed_flag_) return;
+    impl.closed_flag_ = true;
+    impl.closed_atomic_.store(true, std::memory_order_seq_cst);
+    auto finalize_slot = [&impl](Impl::ThreadSlot& s) {
+      if (!impl.direct_mmap) {
+        std::lock_guard<SpinMutex> sl(s.io_lock);
+        if (!s.has_file && s.wal == nullptr) return;
+        (void)impl.FlushWalLocked(s);
+        const std::uint64_t used = s.pos.load(std::memory_order_relaxed);
+        const int fd = s.fd.load(std::memory_order_relaxed);
+        if (fd >= 0) {
+          if (impl.options.sync_flush) (void)::fsync(fd);
+          ::close(fd);
+        }
+        impl.DestroyWalLocked(s);
+        s.fd.store(-1, std::memory_order_relaxed);
+        s.pos.store(0, std::memory_order_relaxed);
+        s.map.store(nullptr, std::memory_order_release);
+        if (used > 0) {
+          impl.AddClosedLocked(Impl::ClosedFile{s.path, used, s.date, s.seq});
+        }
+        s.has_file = false;
+        return;
+      }
+      impl.StopPrefaultLocked(s);
+      char* map = s.map.load(std::memory_order_relaxed);
+      if (map == nullptr) return;
+      const std::uint64_t used = s.pos.load(std::memory_order_relaxed);
+      const int fd = s.fd.load(std::memory_order_relaxed);
+      const std::size_t logical = LastNewlineEnd(map, used);
+#if defined(_WIN32)
+      UnmapViewOfFile(map);
+      if (fd >= 0) { TruncateFd(fd, logical); ::_close(fd); }
+#else
+      ::munmap(map, impl.file_bytes);
+      if (fd >= 0) { TruncateFd(fd, logical); ::close(fd); }
+#endif
+      s.map.store(nullptr, std::memory_order_release);
+      s.fd.store(-1, std::memory_order_relaxed);
+      s.pos.store(0, std::memory_order_relaxed);
+      if (logical > 0) {
+        impl.AddClosedLocked(Impl::ClosedFile{s.path, logical, s.date, s.seq});
+      }
+      s.has_file = false;
+    };
+    for (std::uint32_t i = 0; i < Impl::kSlotCount; ++i) {
+      Impl::ThreadSlot* p = static_cast<Impl::ThreadSlot*>(impl.slots_[i].load(std::memory_order_acquire));
+      if (p != nullptr) finalize_slot(*p);
+    }
+    finalize_slot(impl.overflow_slot_);
+    while (impl.compress_scheduled || !impl.compress_queue.empty() ||
+           impl.compress_in_flight > 0) {
+      if (!impl.compress_queue.empty() && !impl.compress_scheduled) {
+        impl.ScheduleCompressionLocked();
+      }
+      impl.compress_cv.wait(lock);
+    }
   }
-  (void)impl.DrainPending();
-  {
-    std::lock_guard<std::mutex> ring_lock(impl.ring_mutex);
-    (void)impl.mapping.Sync();
-    impl.mapping.Close();
-  }
-  if (impl.flat_sink != nullptr) impl.flat_sink->Close();
 }
 
 FileSink::Stats FileSink::stats() const noexcept {
   Stats out;
   if (impl_ == nullptr) return out;
   const Impl& impl = *impl_;
-  out.written = impl.written.load(std::memory_order_relaxed);
-  out.enqueued = impl.enqueued.load(std::memory_order_relaxed);
-  out.flushed = impl.flushed.load(std::memory_order_relaxed);
-  out.recovered = impl.recovered.load(std::memory_order_relaxed);
-  out.failed = impl.failed.load(std::memory_order_relaxed);
-  out.io_errors = impl.io_errors.load(std::memory_order_relaxed);
-  out.dropped = 0;
-  out.rotations = impl.rotations.load(std::memory_order_relaxed);
-  out.archive_bytes = impl.archive_bytes.load(std::memory_order_relaxed);
-  out.flushes = impl.flushes.load(std::memory_order_relaxed);
-  if (impl.flat_sink != nullptr) {
-    const FlatFileSink::Stats fs = impl.flat_sink->stats();
-    out.compressed = fs.compressed;
-    out.deleted = fs.deleted;
-    out.archives_removed = fs.archives_removed;
-    out.compress_failed = fs.compress_failed;
-    out.pending_compressions = fs.pending_compressions;
-    out.active_bytes = fs.active_bytes;
-    out.active_files = fs.active_files;
-    out.archived_files = fs.archived_files;
-    out.quota_bytes = fs.quota_bytes;
-    out.current_path = fs.current_path;
+  std::lock_guard<std::mutex> lock(impl.control_mutex);
+  std::uint64_t written = 0;
+  std::uint64_t failed = 0;
+  for (const auto& sp : impl.slots_) {
+    const detail::FastFileSlot* p = sp.load(std::memory_order_acquire);
+    if (p == nullptr) continue;
+    written += p->written.load(std::memory_order_relaxed);
+    failed += p->failed.load(std::memory_order_relaxed);
   }
+  written += impl.written_overflow_;
+  out.written = written;
+  out.enqueued = written;
+  out.flushed = written;
+  out.recovered = impl.stats_.recovered;
+  failed += impl.failed_overflow_.load(std::memory_order_relaxed);
+  out.failed = failed + impl.stats_.failed;
+  out.io_errors = impl.stats_.io_errors;
+  out.dropped = 0;
+  out.rotations = impl.stats_.rotations;
+  out.compressed = impl.stats_.compressed;
+  out.deleted = impl.stats_.deleted;
+  out.archives_removed = impl.stats_.archives_removed;
+  out.compress_failed = impl.stats_.compress_failed;
+  out.pending_compressions = static_cast<std::uint64_t>(impl.compress_queue.size() + impl.compress_in_flight);
+  const std::uint64_t active_shards_bytes = impl.ActiveShardBytesLocked();
+  out.active_bytes = impl.closed_bytes_ + active_shards_bytes;
+  out.active_files = static_cast<std::uint64_t>(impl.closed_files_.size()) +
+                     impl.ActiveShardCountLocked();
+  out.archived_files = static_cast<std::uint64_t>(impl.archives_.size());
+  out.quota_bytes = impl.options.quota_bytes;
+  out.archive_bytes = impl.stats_.archive_bytes;
+  out.flushes = impl.stats_.flushes;
+  out.current_path = impl.stats_.current_path;
   return out;
 }
 
@@ -1195,6 +2178,140 @@ bool WriteZipArchive(const std::string& src_path, const std::string& zip_path) n
   return true;
 }
 
+#if !defined(_WIN32) && defined(UVPP_HAS_ZLIB) && UVPP_HAS_ZLIB
+constexpr std::size_t kGzipWholeCap = 1u << 20;
+struct GzipThreadState {
+  z_stream zs{};
+  bool initialized = false;
+  unsigned char inbuf[262144];
+  unsigned char outbuf[524288];
+  ~GzipThreadState() {
+    if (initialized) deflateEnd(&zs);
+  }
+};
+GzipThreadState& GzipTls() {
+  thread_local GzipThreadState tls;
+  return tls;
+}
+void WarmGzipCompressionThread() {
+  GzipThreadState& tls = GzipTls();
+  if (!tls.initialized) {
+    if (deflateInit2(&tls.zs, Z_BEST_SPEED, Z_DEFLATED, 15 + 16, 1, Z_DEFAULT_STRATEGY) != Z_OK) {
+      return;
+    }
+    tls.initialized = true;
+  } else if (deflateReset(&tls.zs) != Z_OK) {
+    return;
+  }
+  std::memset(tls.inbuf, 0, sizeof(tls.inbuf));
+  std::memset(tls.outbuf, 0, sizeof(tls.outbuf));
+  tls.zs.next_in = tls.inbuf;
+  tls.zs.avail_in = sizeof(tls.inbuf);
+  tls.zs.next_out = tls.outbuf;
+  tls.zs.avail_out = sizeof(tls.outbuf);
+  (void)deflate(&tls.zs, Z_FINISH);
+  (void)deflateReset(&tls.zs);
+}
+bool WriteGzipArchive(const std::string& src_path, const std::string& gzip_path) noexcept {
+  const int in = ::open(src_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (in < 0) return false;
+  // 直接写最终归档路径，原 .log 仅在归档成功关闭后才删除；即使中途崩溃，
+  // 源日志仍完整保留，不会丢行，同时省去临时文件创建与 rename 的目录锁开销。
+  const int out = ::open(gzip_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (out < 0) {
+    ::close(in);
+    return false;
+  }
+  GzipThreadState& tls = GzipTls();
+  bool ok = true;
+  if (!tls.initialized) {
+    if (deflateInit2(&tls.zs, Z_BEST_SPEED, Z_DEFLATED, 15 + 16, 1, Z_DEFAULT_STRATEGY) != Z_OK) {
+      ok = false;
+    } else {
+      tls.initialized = true;
+    }
+  } else if (deflateReset(&tls.zs) != Z_OK) {
+    ok = false;
+  }
+  auto write_all = [out](const unsigned char* p, std::size_t n) noexcept {
+    while (n > 0) {
+      const ssize_t w = ::write(out, p, n);
+      if (w > 0) {
+        p += w;
+        n -= static_cast<std::size_t>(w);
+      } else if (w < 0 && errno == EINTR) {
+        continue;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (ok) {
+    std::size_t out_used = 0;
+    auto flush_out = [&]() noexcept {
+      if (out_used == 0) return true;
+      const bool w = write_all(tls.outbuf, out_used);
+      out_used = 0;
+      return w;
+    };
+    for (;;) {
+      ssize_t n = ::read(in, tls.inbuf, sizeof(tls.inbuf));
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) {
+        if (n < 0) ok = false;
+        break;
+      }
+      tls.zs.next_in = tls.inbuf;
+      tls.zs.avail_in = static_cast<uInt>(n);
+      while (tls.zs.avail_in > 0 && ok) {
+        tls.zs.next_out = tls.outbuf + out_used;
+        tls.zs.avail_out = static_cast<uInt>(sizeof(tls.outbuf) - out_used);
+        const int rc = deflate(&tls.zs, Z_NO_FLUSH);
+        if (rc == Z_STREAM_ERROR) {
+          ok = false;
+          break;
+        }
+        out_used = sizeof(tls.outbuf) - tls.zs.avail_out;
+        if (tls.zs.avail_out == 0) {
+          if (!flush_out()) {
+            ok = false;
+            break;
+          }
+        }
+      }
+      if (!ok) break;
+    }
+    if (ok) {
+      for (;;) {
+        tls.zs.next_out = tls.outbuf + out_used;
+        tls.zs.avail_out = static_cast<uInt>(sizeof(tls.outbuf) - out_used);
+        const int rc = deflate(&tls.zs, Z_FINISH);
+        if (rc == Z_STREAM_ERROR) {
+          ok = false;
+          break;
+        }
+        out_used = sizeof(tls.outbuf) - tls.zs.avail_out;
+        if (rc == Z_STREAM_END) break;
+        if (tls.zs.avail_out == 0) {
+          if (!flush_out()) {
+            ok = false;
+            break;
+          }
+        }
+      }
+    }
+    if (ok && !flush_out()) ok = false;
+  }
+  ::close(in);
+  if (::close(out) != 0) ok = false;
+  if (!ok) {
+    ::unlink(gzip_path.c_str());
+    return false;
+  }
+  return true;
+}
+#else
 bool WriteGzipArchive(const std::string& src_path, const std::string& gzip_path) noexcept {
   namespace fs = std::filesystem;
   std::error_code ec;
@@ -1211,7 +2328,7 @@ bool WriteGzipArchive(const std::string& src_path, const std::string& gzip_path)
   bool ok = true;
 #if defined(UVPP_HAS_ZLIB) && UVPP_HAS_ZLIB
   z_stream zs{};
-  if (deflateInit2(&zs, Z_BEST_SPEED, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+  if (deflateInit2(&zs, Z_BEST_SPEED, Z_DEFLATED, 15 + 16, 1, Z_DEFAULT_STRATEGY) != Z_OK) {
     ok = false;
   } else {
     unsigned char inbuf[65536];
@@ -1314,6 +2431,7 @@ bool WriteGzipArchive(const std::string& src_path, const std::string& gzip_path)
   }
   return true;
 }
+#endif
 
 std::string ArchiveTargetPath(ArchiveFormat format, const std::string& log_path) {
   return log_path + (format == ArchiveFormat::kGzip ? ".gz" : ".zip");
@@ -2098,6 +3216,50 @@ void ResetDefault() {
   Default().SetLevel(Level::kInfo);
   Default().SetSourceEnabled(true);
 }
+
+
+namespace detail {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((no_stack_protector))
+#endif
+int FastWriteConsoleImpl(void* ctx, Level level, std::string_view tag,
+                         std::string_view message) noexcept {
+  ConsoleSink::Impl& impl = *static_cast<ConsoleSink::Impl*>(ctx);
+  if (static_cast<int>(level) < static_cast<int>(impl.options.level)) return 0;
+  if (!TagMatches(tag, impl.options.tag_prefixes)) return 0;
+  if (message.size() > impl.options.max_record_bytes) return kFastFallback;
+  const std::size_t need = message.size() + 1;
+  if (need > ConsoleSink::Impl::kFastBufBytes) return kFastFallback;
+  std::lock_guard<std::mutex> lock(impl.mutex);
+  if (impl.fast_len + need > ConsoleSink::Impl::kFastBufBytes) {
+    impl.FlushFastLocked();
+  }
+  FastCopyLine(impl.fast_buf + impl.fast_len, message.data(), message.size());
+  impl.fast_len += message.size();
+  impl.fast_buf[impl.fast_len++] = '\n';
+  return 0;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((no_stack_protector))
+#endif
+int FastWriteFileImpl(void* ctx, Level level, std::string_view tag,
+                      std::string_view message) noexcept {
+
+  FileSink::Impl& impl = *static_cast<FileSink::Impl*>(
+      static_cast<FastFileCtx*>(ctx)->impl);
+  if (static_cast<int>(level) < static_cast<int>(impl.options.level)) return 0;
+  if (!TagMatches(tag, impl.options.tag_prefixes)) return 0;
+  if (!impl.message_only) return kFastFallback;
+  if (message.size() > impl.options.max_record_bytes ||
+      message.size() + 1 > impl.format_cap) {
+    return kFastFallback;
+  }
+  const int rc = impl.AppendLine(message.data(), message.size(), true);
+  if (rc != 0) impl.NoteFailure();
+  return rc;
+}
+}  // namespace detail
 
 }  // namespace log
 }  // namespace uvpp

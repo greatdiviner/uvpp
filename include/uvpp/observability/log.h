@@ -11,11 +11,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace uvpp {
@@ -105,12 +107,191 @@ struct Record {
   std::span<const FieldValue> fields;
 };
 
+class Logger;
+class Sink;
+
+namespace detail {
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+#define UVPP_LOG_TLS __attribute__((tls_model("initial-exec")))
+#else
+#define UVPP_LOG_TLS
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define UVPP_LOG_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define UVPP_LOG_HIDDEN
+#endif
+inline constexpr int kFastFallback = -2147483647;
+inline constexpr unsigned char kFastNone = 0;
+inline constexpr unsigned char kFastFile = 1;
+inline constexpr unsigned char kFastConsole = 2;
+
+inline UVPP_LOG_TLS thread_local std::uint32_t g_fast_thread_id = 0xffffffffu;
+inline std::atomic<std::uint32_t> g_fast_thread_seq{0};
+inline std::uint32_t FastThreadIndex() noexcept {
+  std::uint32_t id = g_fast_thread_id;
+  if (__builtin_expect(id == 0xffffffffu, 0)) {
+    id = g_fast_thread_seq.fetch_add(1, std::memory_order_relaxed);
+    g_fast_thread_id = id;
+  }
+  return id;
+}
+
+struct FastSpinMutex {
+  std::atomic_flag flag = ATOMIC_FLAG_INIT;
+  inline bool try_lock() noexcept { return !flag.test_and_set(std::memory_order_acquire); }
+  inline void lock() noexcept {
+    std::uint32_t spins = 0;
+    while (flag.test_and_set(std::memory_order_acquire)) {
+      if (++spins < 256) {
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+      } else {
+        spins = 0;
+        std::this_thread::yield();
+      }
+    }
+  }
+  inline void unlock() noexcept { flag.clear(std::memory_order_release); }
+};
+
+struct FastFileSlot {
+  std::atomic<char*> map{nullptr};
+  std::atomic<std::uint64_t> pos{0};
+  std::atomic<std::uint64_t> written{0};
+  std::atomic<std::uint64_t> failed{0};
+  std::atomic<int> fd{-1};
+  FastSpinMutex io_lock;
+  char* wal = nullptr;
+  std::size_t wal_cap = 0;
+  std::size_t wal_len = 0;
+  bool has_file = false;
+};
+
+struct FastFileCtx {
+  void* impl = nullptr;
+  std::atomic<FastFileSlot*>* slots = nullptr;
+  std::uint64_t file_bytes = 0;
+  std::size_t max_message = 0;
+  std::size_t format_cap = 0;
+  int min_level = 0;
+  bool tags_empty = true;
+  bool message_only = false;
+  bool direct_mmap = false;
+};
+
+struct alignas(64) FastStatSlot {
+  Logger* owner = nullptr;
+  std::atomic<bool> alive{true};
+  std::atomic<std::uint64_t> written{0};
+  std::atomic<std::uint64_t> failed{0};
+};
+struct LocalStatEntry {
+  Logger* logger = nullptr;
+  FastStatSlot* slot = nullptr;
+};
+inline UVPP_LOG_TLS thread_local LocalStatEntry g_local_stats[8];
+UVPP_LOG_HIDDEN FastStatSlot* AllocateFastStatSlot(Logger* logger) noexcept;
+inline FastStatSlot* SlotFor(Logger* logger) noexcept {
+  FastStatSlot* first = g_local_stats[0].slot;
+  if (__builtin_expect(first != nullptr && g_local_stats[0].logger == logger &&
+                       first->alive.load(std::memory_order_relaxed), 1)) {
+    return first;
+  }
+  for (int i = 1; i < 8; ++i) {
+    FastStatSlot* s = g_local_stats[i].slot;
+    if (s != nullptr && g_local_stats[i].logger == logger &&
+        s->alive.load(std::memory_order_relaxed)) return s;
+  }
+  return AllocateFastStatSlot(logger);
+}
+inline void FastStatAdd(Logger* logger, bool ok) noexcept {
+  FastStatSlot* slot = SlotFor(logger);
+  if (ok) {
+    slot->written.store(slot->written.load(std::memory_order_relaxed) + 1,
+                        std::memory_order_relaxed);
+  } else {
+    slot->failed.store(slot->failed.load(std::memory_order_relaxed) + 1,
+                       std::memory_order_relaxed);
+  }
+}
+inline UVPP_LOG_TLS thread_local std::uint32_t g_context_depth = 0;
+
+inline void FastCopyLine(char* __restrict dst, const char* __restrict src,
+                         std::size_t n) noexcept {
+  if (n >= 16) {
+    if (n <= 16) {
+      std::uint64_t a, b;
+      std::memcpy(&a, src, 8); std::memcpy(&b, src + 8, 8);
+      std::memcpy(dst, &a, 8); std::memcpy(dst + 8, &b, 8);
+      return;
+    }
+    if (n <= 32) {
+      std::uint64_t a, b, c, d;
+      std::memcpy(&a, src, 8); std::memcpy(&b, src + 8, 8);
+      std::memcpy(&c, src + n - 16, 8); std::memcpy(&d, src + n - 8, 8);
+      std::memcpy(dst, &a, 8); std::memcpy(dst + 8, &b, 8);
+      std::memcpy(dst + n - 16, &c, 8); std::memcpy(dst + n - 8, &d, 8);
+      return;
+    }
+    std::size_t off = 0;
+    for (; off + 32 <= n; off += 32) {
+      std::uint64_t a, b, c, d;
+      std::memcpy(&a, src + off, 8); std::memcpy(&b, src + off + 8, 8);
+      std::memcpy(&c, src + off + 16, 8); std::memcpy(&d, src + off + 24, 8);
+      std::memcpy(dst + off, &a, 8); std::memcpy(dst + off + 8, &b, 8);
+      std::memcpy(dst + off + 16, &c, 8); std::memcpy(dst + off + 24, &d, 8);
+    }
+    std::uint64_t a, b, c, d;
+    std::memcpy(&a, src + n - 32, 8); std::memcpy(&b, src + n - 24, 8);
+    std::memcpy(&c, src + n - 16, 8); std::memcpy(&d, src + n - 8, 8);
+    std::memcpy(dst + n - 32, &a, 8); std::memcpy(dst + n - 24, &b, 8);
+    std::memcpy(dst + n - 16, &c, 8); std::memcpy(dst + n - 8, &d, 8);
+    return;
+  }
+  if (n >= 8) {
+    std::uint64_t a, b;
+    std::memcpy(&a, src, 8); std::memcpy(&b, src + n - 8, 8);
+    std::memcpy(dst, &a, 8); std::memcpy(dst + n - 8, &b, 8);
+    return;
+  }
+  if (n >= 4) {
+    std::uint32_t a;
+    std::memcpy(&a, src, 4); std::memcpy(dst, &a, 4);
+    std::memcpy(&a, src + n - 4, 4); std::memcpy(dst + n - 4, &a, 4);
+    return;
+  }
+  if (n >= 2) {
+    std::uint16_t a;
+    std::memcpy(&a, src, 2); std::memcpy(dst, &a, 2);
+    std::memcpy(&a, src + n - 2, 2); std::memcpy(dst + n - 2, &a, 2);
+    return;
+  }
+  if (n == 1) dst[0] = src[0];
+}
+
+UVPP_LOG_HIDDEN int FastWriteFileImpl(void*, Level, std::string_view, std::string_view) noexcept;
+UVPP_LOG_HIDDEN int FastWriteConsoleImpl(void*, Level, std::string_view, std::string_view) noexcept;
+UVPP_LOG_HIDDEN void RegisterFastSinkHook(Sink* sink, void* ctx, unsigned char kind) noexcept;
+UVPP_LOG_HIDDEN void UnregisterFastSinkHook(Sink* sink) noexcept;
+}  // namespace detail
+
 /// uvpp 统一日志出口回调接口：外部业务实现它即可替换日志后端，调用点不变。
 /// `Write` 返回 0 表示成功；其他值按错误码计数并降级，不向业务传播异常。
 class UVPP_API Sink {
  public:
   virtual ~Sink() = default;
   virtual int Write(const Record& record) noexcept = 0;
+
+ private:
+  friend class Logger;
+  friend void detail::RegisterFastSinkHook(Sink*, void*, unsigned char) noexcept;
+  friend void detail::UnregisterFastSinkHook(Sink*) noexcept;
+  void* fast_ctx_ = nullptr;
+  unsigned char fast_kind_ = 0;
 };
 
 struct Stats {
@@ -230,6 +411,8 @@ class UVPP_API Logger {
   void ResetStats() noexcept;
 
  private:
+  int LogSlow(Level level, std::string_view tag, std::string_view message,
+              std::span<const FieldValue> fields, SourceLocation source) noexcept;
   std::atomic<int> level_;
   std::atomic<Sink*> sink_;
   std::atomic<bool> source_enabled_;
@@ -243,6 +426,70 @@ class UVPP_API Logger {
   mutable std::mutex config_mutex_;
   std::shared_ptr<const LoggerConfig> config_;
 };
+
+inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::string_view message,
+                                    std::span<const FieldValue> fields,
+                                    SourceLocation source) noexcept {
+  if (static_cast<int>(level) < level_.load(std::memory_order_relaxed)) {
+    filtered_.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  Sink* sink = sink_.load(std::memory_order_acquire);
+  if (sink == nullptr) {
+    no_sink_.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  if (fields.empty() && source.file == nullptr && detail::g_context_depth == 0) {
+    const unsigned char kind = sink->fast_kind_;
+    if (kind != detail::kFastNone) {
+      int fast_rc;
+      if (kind == detail::kFastFile) {
+        const detail::FastFileCtx* ctx =
+            static_cast<const detail::FastFileCtx*>(sink->fast_ctx_);
+        if (ctx != nullptr && !ctx->direct_mmap && ctx->message_only && ctx->tags_empty &&
+            static_cast<int>(level) >= ctx->min_level &&
+            message.size() <= ctx->max_message &&
+            message.size() + 1 <= ctx->format_cap) {
+          const std::uint32_t tid = detail::FastThreadIndex();
+          if (tid < 256) {
+            detail::FastFileSlot* fs = ctx->slots[tid].load(std::memory_order_acquire);
+            if (fs != nullptr) {
+              const std::size_t total = message.size() + 1;
+              const std::uint64_t pos = fs->pos.load(std::memory_order_relaxed);
+              if (pos + total <= ctx->file_bytes && fs->io_lock.try_lock()) {
+                bool done = false;
+                if (fs->has_file && fs->wal != nullptr &&
+                    fs->pos.load(std::memory_order_relaxed) == pos &&
+                    fs->wal_len + total <= fs->wal_cap) {
+                  detail::FastCopyLine(fs->wal + fs->wal_len, message.data(), message.size());
+                  fs->wal[fs->wal_len + message.size()] = '\n';
+                  fs->wal_len += total;
+                  fs->pos.store(pos + total, std::memory_order_relaxed);
+                  fs->written.store(fs->written.load(std::memory_order_relaxed) + 1,
+                                    std::memory_order_relaxed);
+                  done = true;
+                }
+                fs->io_lock.unlock();
+                if (done) {
+                  detail::FastStatAdd(this, true);
+                  return 0;
+                }
+              }
+            }
+          }
+        }
+        fast_rc = detail::FastWriteFileImpl(sink->fast_ctx_, level, tag, message);
+      } else {
+        fast_rc = detail::FastWriteConsoleImpl(sink->fast_ctx_, level, tag, message);
+      }
+      if (__builtin_expect(fast_rc != detail::kFastFallback, 1)) {
+        detail::FastStatAdd(this, fast_rc == 0);
+        return fast_rc;
+      }
+    }
+  }
+  return LogSlow(level, tag, message, fields, source);
+}
 
 /// 默认日志器（uvpp 内部统一使用 `log::Default()` / 便捷函数）。
 UVPP_API Logger& Default() noexcept;

@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 #include <uvpp/observability/log.h>
+#include <uvpp/observability/log_sinks.h>
+#include "log_fast_path.h"
 
 #include <uv.h>
 
@@ -16,9 +18,137 @@
 #include <mutex>
 #include <utility>
 #include <vector>
+#include <string_view>
+#include <unordered_map>
 
 namespace uvpp {
 namespace log {
+namespace detail {
+namespace {
+
+struct FastSinkRegistry {
+  std::mutex mutex;
+  std::unordered_map<const Sink*, FastWriteEntry> map;
+  std::atomic<std::uint64_t> generation{1};
+};
+
+inline __attribute__((always_inline)) FastSinkRegistry& SinkRegistry() {
+  static FastSinkRegistry* r = new FastSinkRegistry();
+  return *r;
+}
+
+struct FastStatRegistry {
+  std::mutex mutex;
+  std::vector<detail::FastStatSlot*> slots;
+};
+
+inline __attribute__((always_inline)) FastStatRegistry& StatRegistry() {
+  static FastStatRegistry* r = new FastStatRegistry();
+  return *r;
+}
+
+}  // namespace
+
+void RegisterFastSinkHook(Sink* sink, void* ctx, unsigned char kind) noexcept {
+  sink->fast_ctx_ = ctx;
+  sink->fast_kind_ = kind;
+}
+void UnregisterFastSinkHook(Sink* sink) noexcept {
+  sink->fast_ctx_ = nullptr;
+  sink->fast_kind_ = 0;
+}
+
+void RegisterFastSink(const Sink* sink, void* ctx, FastKind kind) noexcept {
+  FastSinkRegistry& reg = SinkRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  reg.map[sink] = FastWriteEntry{ctx, kind};
+  reg.generation.fetch_add(1, std::memory_order_release);
+  unsigned char k = 0;
+  if (kind == FastKind::kFile) k = kFastFile;
+  else if (kind == FastKind::kConsole) k = kFastConsole;
+  RegisterFastSinkHook(const_cast<Sink*>(sink), ctx, k);
+}
+
+void UnregisterFastSink(const Sink* sink) noexcept {
+  FastSinkRegistry& reg = SinkRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  reg.map.erase(sink);
+  reg.generation.fetch_add(1, std::memory_order_release);
+  UnregisterFastSinkHook(const_cast<Sink*>(sink));
+}
+
+FastWriteEntry LookupFastSink(Sink* sink) noexcept {
+  FastSinkRegistry& reg = SinkRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  auto it = reg.map.find(sink);
+  return it == reg.map.end() ? FastWriteEntry{} : it->second;
+}
+
+inline __attribute__((always_inline)) std::uint64_t FastSinkGeneration() noexcept {
+  return SinkRegistry().generation.load(std::memory_order_acquire);
+}
+
+namespace {
+FastStatSlot* AllocSlotForLogger(Logger* logger) noexcept {
+  FastStatRegistry& reg = StatRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  FastStatSlot* slot = new FastStatSlot();
+  slot->owner = logger;
+  reg.slots.push_back(slot);
+  for (int i = 0; i < 8; ++i) {
+    FastStatSlot* s = detail::g_local_stats[i].slot;
+    if (s == nullptr || !s->alive.load(std::memory_order_relaxed)) {
+      detail::g_local_stats[i].logger = logger;
+      detail::g_local_stats[i].slot = slot;
+      return slot;
+    }
+  }
+  return slot;
+}
+}  // namespace
+}  // namespace detail
+
+namespace detail {
+FastStatSlot* AllocateFastStatSlot(Logger* logger) noexcept {
+  return AllocSlotForLogger(logger);
+}
+}  // namespace detail
+
+namespace detail {
+
+void FastStatCollect(Logger* logger, Stats* out) noexcept {
+  FastStatRegistry& reg = StatRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  for (FastStatSlot* slot : reg.slots) {
+    if (slot->owner != logger || !slot->alive.load(std::memory_order_relaxed)) continue;
+    out->written += slot->written.load(std::memory_order_relaxed);
+    out->failed += slot->failed.load(std::memory_order_relaxed);
+  }
+}
+
+void FastStatReset(Logger* logger) noexcept {
+  FastStatRegistry& reg = StatRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  for (FastStatSlot* slot : reg.slots) {
+    if (slot->owner != logger || !slot->alive.load(std::memory_order_relaxed)) continue;
+    slot->written.store(0, std::memory_order_relaxed);
+    slot->failed.store(0, std::memory_order_relaxed);
+  }
+}
+
+void FastStatDetach(Logger* logger) noexcept {
+  FastStatRegistry& reg = StatRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  for (FastStatSlot* slot : reg.slots) {
+    if (slot->owner != logger) continue;
+    slot->alive.store(false, std::memory_order_relaxed);
+    slot->owner = nullptr;
+    slot->written.store(0, std::memory_order_relaxed);
+    slot->failed.store(0, std::memory_order_relaxed);
+  }
+}
+
+}  // namespace detail
 namespace {
 
 std::uint64_t UnixNanos() noexcept {
@@ -71,7 +201,7 @@ inline std::uint32_t CurrentProcessId() noexcept {
   return pid;
 }
 
-thread_local std::vector<LogContext> g_context_stack;
+UVPP_LOG_TLS thread_local std::vector<LogContext> g_context_stack;
 
 // Process identity: an atomic pointer to immutable storage.  Every SetProcessName
 // allocates a fresh string and retires the previous one instead of deleting it,
@@ -89,9 +219,15 @@ std::vector<std::unique_ptr<std::string>>& RetiredProcessNames() {
   return retired;
 }
 
-void PushContext(LogContext context) { g_context_stack.push_back(std::move(context)); }
+void PushContext(LogContext context) {
+  g_context_stack.push_back(std::move(context));
+  ++detail::g_context_depth;
+}
 void PopContext() {
-  if (!g_context_stack.empty()) g_context_stack.pop_back();
+  if (!g_context_stack.empty()) {
+    g_context_stack.pop_back();
+    if (detail::g_context_depth > 0) --detail::g_context_depth;
+  }
 }
 
 std::string_view ViewOrEmpty(const std::string& s) noexcept { return std::string_view(s); }
@@ -261,7 +397,7 @@ ScopedField::~ScopedField() {
 Logger::Logger(Level min_level, Sink* sink) noexcept
     : level_(static_cast<int>(min_level)), sink_(sink), source_enabled_(true) {}
 
-Logger::~Logger() = default;
+Logger::~Logger() { detail::FastStatDetach(this); }
 
 void Logger::SetSink(Sink* sink) noexcept {
   std::lock_guard<std::mutex> lock(sink_mutex_);
@@ -289,10 +425,6 @@ bool Logger::source_enabled() const noexcept {
   return source_enabled_.load(std::memory_order_acquire);
 }
 
-bool Logger::Enabled(Level level) const noexcept {
-  return static_cast<int>(level) >= level_.load(std::memory_order_relaxed);
-}
-
 int Logger::Log(Level level, std::string_view tag, std::string_view message) noexcept {
   return LogAt(level, tag, message, SourceLocation{});
 }
@@ -307,23 +439,19 @@ int Logger::LogWithFields(Level level, std::string_view tag, std::string_view me
   return LogWithFieldsAt(level, tag, message, fields, SourceLocation{});
 }
 
-int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::string_view message,
-                            std::span<const FieldValue> fields, SourceLocation source) noexcept {
-  if (!Enabled(level)) {
-    filtered_.fetch_add(1, std::memory_order_relaxed);
-    return 0;
-  }
-  Sink* sink = sink_.load(std::memory_order_acquire);
-  if (sink == nullptr) {
-    no_sink_.fetch_add(1, std::memory_order_relaxed);
-    return 0;
-  }
+bool Logger::Enabled(Level level) const noexcept {
+  return static_cast<int>(level) >= level_.load(std::memory_order_relaxed);
+}
 
+int Logger::LogSlow(Level level, std::string_view tag, std::string_view message,
+                    std::span<const FieldValue> fields, SourceLocation source) noexcept {
+  Sink* sink = sink_.load(std::memory_order_acquire);
+  if (sink == nullptr) return 0;
   const LogContext& ctx = CurrentContext();
   // 无上下文字段的常见路径：复用 thread_local 的 Record 存储并只覆盖每条会变化的字段，
   // 避免每条日志在栈上默认构造/清零整个 Record（约 272 字节）。
   // Record 只在本次 Sink::Write 调用期间有效（与 API 约定一致）。
-  const bool empty_context = g_context_stack.empty();
+  const bool empty_context = detail::g_context_depth == 0;
   if (empty_context && fields.empty() && source.file == nullptr) {
     struct FastRecordSlot {
       Record record;
@@ -332,7 +460,7 @@ int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::string_view 
         record.thread_id = CurrentThreadId();
       }
     };
-    thread_local FastRecordSlot slot;
+    UVPP_LOG_TLS thread_local FastRecordSlot slot;
     Record& cached = slot.record;
     const trace::TraceId current_trace = trace::Current();
     // 有活动 trace 时需要从 SpanContext 补 span/parent；回退通用实现以保证语义。
@@ -428,6 +556,7 @@ Stats Logger::stats() const noexcept {
   out.filtered = filtered_.load(std::memory_order_relaxed);
   out.no_sink = no_sink_.load(std::memory_order_relaxed);
   out.failed = failed_.load(std::memory_order_relaxed);
+  detail::FastStatCollect(const_cast<Logger*>(this), &out);
   return out;
 }
 
@@ -436,6 +565,7 @@ void Logger::ResetStats() noexcept {
   filtered_.store(0, std::memory_order_relaxed);
   no_sink_.store(0, std::memory_order_relaxed);
   failed_.store(0, std::memory_order_relaxed);
+  detail::FastStatReset(this);
 }
 
 Logger& Default() noexcept {

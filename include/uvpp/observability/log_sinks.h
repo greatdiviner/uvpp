@@ -53,6 +53,17 @@ struct CommonOptions {
 
 /// 统一控制台 Sink：平台原生日志或标准终端输出，TTY 自动颜色，每行自动补换行并刷新。
 /// 这是日志模块唯一支持的控制台输出 Sink。
+namespace detail {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+int FastWriteConsoleImpl(void*, Level, std::string_view, std::string_view) noexcept;
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+int FastWriteFileImpl(void*, Level, std::string_view, std::string_view) noexcept;
+}  // namespace detail
+
 class UVPP_API ConsoleSink final : public Sink {
  public:
   struct Options {
@@ -85,6 +96,7 @@ class UVPP_API ConsoleSink final : public Sink {
   const Options& options() const noexcept;
 
  private:
+  friend int detail::FastWriteConsoleImpl(void*, Level, std::string_view, std::string_view) noexcept;
   struct Impl;
   explicit ConsoleSink(std::unique_ptr<Impl> impl) noexcept;
   std::unique_ptr<Impl> impl_;
@@ -172,6 +184,7 @@ class UVPP_API FileSink final : public Sink {
   std::string mmap_path() const;
 
  private:
+  friend int detail::FastWriteFileImpl(void*, Level, std::string_view, std::string_view) noexcept;
   struct Impl;
   explicit FileSink(std::unique_ptr<Impl> impl) noexcept;
   std::unique_ptr<Impl> impl_;
