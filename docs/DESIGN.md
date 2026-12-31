@@ -6381,3 +6381,25 @@ HTTP handler 的事。`uvppd_up` 只在 serving 时为 1，滚动升级期间 `d
 两个细节值得记：**一**是 `--listen` 强制要求证书，因为这一片的监听只有 TLS/TCP，明文监听在信令面上
 没有合法用途；**二**是 `--wss-listen` 现在显式报错而不是静默忽略——配置了却不监听是最难排查的一类
 运维事故，宁可启动失败。
+
+### v7.9.0：`uvppd` 的 WSS 前端（L9 第三片）
+
+WSS 面被刻意做成「同一台 daemon 的第三个入口」而不是「第二个服务」：`http::Server` 只负责 HTTP 升级
+和 TLS 收尾，升级后的 `ws::Connection` 交给 `transport::WsStreamAdapter`，再进
+`UvppdDaemon::AcceptStream(kWss, ...)`。于是护栏、`trace_id` 补齐、会话状态机、排空、指标对
+TLS/TCP、QUIC、WSS 三条面完全一致——新增一条接入面不会带来第二套准入逻辑，也就不会出现
+「某条面漏了限流」这种只在生产上暴露的差异。
+
+三个取舍值得记：
+
+- **子协议必须回显**。浏览器侧 `new WebSocket(url, "uvpp-signal")` 在 101 未回显
+  `Sec-WebSocket-Protocol` 时会直接判连接失败，而服务端一侧看起来一切正常（连接建立、日志正常、
+  客户端却收不到帧）。这是最容易「本地测不出来」的坑，所以 `subprotocols` 在服务端显式配置，
+  而不是靠客户端放宽。
+- **`OnWebSocket` 在 101 之后才被调用**。这意味着 handler 里已经无法再用 4xx 拒绝 `Origin` 或
+  子协议协商——HTTP 响应头已经写走了。真正要「握手期就拒」只能走 `signaling::WssGateway`
+  （它绑 `signaling::Server`，与 `UvppdDaemon` 的 `AccessServer` 装配不兼容）。本片的结论是：
+  WSS 面准入交给帧内凭证（HELLO 签名 + 会话 token + guard 三档限流），`Origin` 白名单放反代/WAF。
+  这是有意的分层，不是遗漏。
+- **WSS 不分帧长**。WebSocket 自身带消息边界，`TransportType::kWss` 的 `FrameDecoder` 因此不加
+  长度前缀；如果照 TLS/TCP 那样再加一层长度，反而要处理「一条消息里半个帧」的粘包，纯属自找。

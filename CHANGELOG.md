@@ -1,3 +1,36 @@
+## 7.9.0 — 2026-12-31
+
+### 信令：`uvppd` 的浏览器 WSS 前端（PLAN-SIGNALING §14 L9 第三片）
+
+`--wss-listen` 不再是「配了却不监听」的占位：同一个 `UvppdDaemon` 现在同时服务
+TLS/TCP 与 WSS 两条接入面，二者走**同一套**准入（逐帧 `SignalingGuard`、
+`trace_id` 补齐、L3 会话层）。
+
+- **接线**：`http::Server::Listen(loop, bind, ServerOptions{.tls = 信令用的 TlsContext})`，
+  `OnWebSocket("--wss-path"，默认 `/ws`)` 里把升级后的 `ws::Connection` 交给
+  `transport::WsStreamAdapter::Create`，再 `co_await daemon->AcceptStream(TransportType::kWss, adapter)`。
+  WSS 复用 `--cert`/`--key` 那份 `TlsContext`，不额外读一次证书。
+- **子协议**：`ServerOptions::websocket_options.subprotocols = {"uvpp-signal"}`，
+  101 回显 `Sec-WebSocket-Protocol: uvpp-signal`。这是浏览器端的硬要求：
+  `new WebSocket(url, "uvpp-signal")` 在 101 未回显时会直接判连接失败，页面侧拿不到
+  任何帧就报错，服务端日志却一片正常。
+- **`Server:` 头**：`uvppd/<UVPP_VERSION_STRING>`，运维抓包能直接认版本。
+- **分帧**：WSS 上「一条 WebSocket 消息 = 一个帧」，`FrameDecoder(kWss)` 不加长度前缀；
+  判定逻辑仍在 L3，`AcceptStream` 只认 `TransportType::kWss` 这一条分支。
+- **SDK/浏览器同一套帧**：hello（握手）→ register（注册）→ tenant message（业务）三阶段与
+  TLS/TCP、QUIC 面完全一致，WSS 只是「换了个字节搬运工」。
+- **已知边界**：`OnWebSocket` 的 handler 在 101 已经发出后才被调用，此刻**无法**再就
+  `Origin` / `Sec-WebSocket-Protocol` 回 4xx；做过严校验只能走 `signaling::WssGateway`
+  （它只接 `signaling::Server`，与 `UvppdDaemon` 的 `AccessServer` 装配不兼容）。
+  因此 WSS 面的准入**全部靠帧内凭证**：HELLO 签名 + 会话 token + guard 三档限流。
+  浏览器侧的 `Origin` 白名单建议放在反代/WAF，而非进程内。
+- **退出**：排空结束后一并 `Close()` WSS 监听，与 TLS 监听同一条路径。
+- **实测**：自签证书起 `--listen 127.0.0.1:18457 --wss-listen 127.0.0.1:18458
+  --wss-path /ws --admin-listen 127.0.0.1:19117`，`curl` 升级请求回
+  `HTTP/1.1 101 Switching Protocols` + `Sec-WebSocket-Protocol: uvpp-signal` + `Server: uvppd/7.9.0`；
+  `websockets` 15.0.1 客户端（`subprotocols=["uvpp-signal"]`）握手成功、`ws.subprotocol` 为
+  `uvpp-signal`，发 8 字节垃圾帧后进程不崩、`/healthz` 仍 200 `serving:true`，`SIGTERM` 干净退出。
+
 ## 7.8.0 — 2026-12-31
 
 ### 信令：`uvppd` 可执行文件与运维面（PLAN-SIGNALING §14 L9 第二片）

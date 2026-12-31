@@ -2991,7 +2991,7 @@ switch (outcome.seq.event) {
 }
 ```
 
-### 进程外壳与健康/指标（`include/uvpp/signaling/uvppd_daemon.h`，L9 第一片 v7.3.0）
+### 进程外壳与健康/指标（`include/uvpp/signaling/uvppd_daemon.h`，L9 第一片 v7.4.0）
 
 | 类型 | 用途 | 关键字段 / 方法 |
 | --- | --- | --- |
@@ -3026,3 +3026,37 @@ std::string metrics = daemon->MetricsText();   // Prometheus text/plain
 被拒帧统一回 `wire::Error{kRateLimited, retryable=true, retry_after_ms}`；`uvppd_rate_limited`、
 `uvppd_guard_limited_server`、`uvppd_guard_limited_tenant`、`uvppd_guard_allowed` 四个计数可区分
 「哪一档在限」。`Stop()` 幂等，二次调用回 `UV_EALREADY`；健康检查在排空期返回 `draining`。
+
+### `uvppd` 命令行与 WSS 前端（`apps/uvppd`，L9 第二/三片 v7.8.0 / v7.9.0）
+
+| 参数 | 作用 |
+| --- | --- |
+| `--node-id` / `--region` | 节点身份，进 `/healthz` 与 `uvppd_access_phase_info{node=...}` |
+| `--listen <ip:port>` | 信令 TLS/TCP 监听；**必须**配 `--cert`/`--key`，否则拒绝启动 |
+| `--wss-listen <ip:port>` | 浏览器 WSS 监听；复用同一份 `TlsContext`（`--cert`/`--key`） |
+| `--wss-path <path>` | WebSocket 升级路径，默认 `/ws` |
+| `--admin-listen <ip:port>` | 运维面：`/healthz`、`/readyz`、`/metrics` |
+| `--max-connections` / `--shutdown-grace-ms` / `--heartbeat-timeout-ms` | 装配参数透传 |
+| `--config <file>` | `key = value`（`wss_listen`/`wss_path` 等同上），命令行覆盖文件 |
+| `--version` / `--help` | 版本（`UVPP_VERSION_STRING`）与用法 |
+
+WSS 前端在 app 内自建，不进库：
+
+```cpp
+uvpp::http::ServerOptions server_options;
+server_options.tls = tls;                                   // 与 --listen 同一份 TlsContext
+server_options.server_header = std::string("uvppd/") + UVPP_VERSION_STRING;
+server_options.websocket_options.subprotocols.push_back("uvpp-signal");   // 101 必须回显
+
+auto listened = uvpp::http::Server::Listen(loop, Endpoint::Parse("0.0.0.0:8444"), server_options);
+(*listened)->OnWebSocket("/ws", [daemon](uvpp::http::RequestContext&,
+                                         std::shared_ptr<uvpp::ws::Connection> socket)
+                                    -> uvpp::Task<void> {
+  auto adapter = uvpp::transport::WsStreamAdapter::Create(std::move(socket));
+  co_await daemon->AcceptStream(uvpp::signaling::wire::TransportType::kWss, adapter);
+});
+```
+
+WSS 上「一条消息 = 一个帧」（`FrameDecoder(kWss)` 不加长度前缀），`hello`→`register`→
+`tenant message` 与 TLS/TCP 面同一套状态机；`OnWebSocket` 在 101 之后才执行，握手期拒
+`Origin`/子协议需走 `signaling::WssGateway` 路线，进程内不做。

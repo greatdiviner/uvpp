@@ -1026,3 +1026,27 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   在项目里应当用 `%.*s` 或先转 string，评审时值得统一扫一遍。
 - **下一片**：WSS 前端（浏览器端）、`apps/uvppd` 的 Redis 会话/幂等/nonce 写路径、`deploy/compose`、
   整链压测与 SLO。
+
+**L9 第三片落地记录（v7.9.0）**
+
+- 交付：`apps/uvppd/main.cc` 增加 WSS 前端（`--wss-listen` / `--wss-path`，默认 `/ws`）、
+  `tests/unit/signaling/test_uvppd_daemon.cc` 增第 6 项（`accept_stream_wss_transport_answers_heartbeat`）。
+- **接线**：`http::Server::Listen(loop, bind, ServerOptions{.tls = 信令用 TlsContext})`
+  + `OnWebSocket(path, handler)`；handler 里 `WsStreamAdapter::Create(socket)` 后
+  `co_await daemon->AcceptStream(TransportType::kWss, adapter)`。WSS 与 TLS/TCP 共用同一
+  `TlsContext`、同一 `UvppdDaemon`、同一套护栏与排空，不再有第二条准入路径。
+- **子协议**：`ServerOptions::websocket_options.subprotocols = {"uvpp-signal"}`。浏览器端
+  `new WebSocket(url, "uvpp-signal")` 在 101 不回显子协议时直接判失败（页面侧看不到任何帧），
+  所以回显不是可选项。`Server:` 头固定 `uvppd/<UVPP_VERSION_STRING>`。
+- **分帧**：`TransportType::kWss` 走 `FrameDecoder(kWss)`，一条 WebSocket 消息承载一个帧，
+  不加长度前缀；`hello`→`register`→`tenant message` 三阶段与 TLS/TCP 面完全一致。
+- **观察到的语义**：未注册就发心跳，L3 回 `kError{kSessionInvalid}`（`"heartbeat before register"`），
+  这正是「帧已进到会话层」的证据；单测据此断言，而不是断言心跳成功。
+- **已知边界**：`OnWebSocket` handler 在 101 之后才被调用，无法再回 4xx 拒绝 `Origin` /
+  子协议；严格校验只能走 `signaling::WssGateway`（只接 `signaling::Server`，与 `UvppdDaemon`
+  的 `AccessServer` 装配不兼容）。因此 WSS 面准入全靠帧内凭证（HELLO 签名 + 会话 token + guard），
+  `Origin` 白名单交反代/WAF。
+- **实测**：见 CHANGELOG 7.9.0（curl 101 + 回显子协议；`websockets` 15.0.1 客户端握手成功并
+  容忍垃圾帧后崩溃；`SIGTERM` 干净退出）。
+- **下一片**：`apps/uvppd` 的 Redis 版 `sig:session` / `sig:processed` / `sig:nonce` / `sig:conn`
+  写路径、`deploy/compose`、整链压测与 SLO。

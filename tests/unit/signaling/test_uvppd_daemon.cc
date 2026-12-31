@@ -1,7 +1,7 @@
 // uvpp - uvppd 进程外壳装配测试（PLAN-SIGNALING §14 L9 第一片）。
 //
 // 覆盖：装配/启动/健康、逐帧三档限流拒绝、空载排空、带连接排空（MigrateNotify）、
-// 指标文本、非法参数。
+// 指标文本、非法参数、WSS 传输（浏览器前端接到 daemon 的那条路）。
 //
 // SPDX-License-Identifier: MIT
 
@@ -209,6 +209,29 @@ Task<void> DrainClient(std::shared_ptr<Stream> client, ClientState* state) {
     co_return;
   }
   state->second_type = migrated->header.type;
+  state->status = 0;
+  state->done = 1;
+  co_return;
+}
+
+// 浏览器前端（`apps/uvppd` 的 WSS 面）把升级后的 WebSocket 包成 `Stream`，再交给
+// `AcceptStream(kWss, ...)`；这里用 `MockStream` 顶替那条流，验 daemon 侧的 WSS 分帧。
+Task<void> WssHeartbeatClient(std::shared_ptr<Stream> client, ClientState* state) {
+  w::FrameDecoder decoder(w::TransportType::kWss);
+  std::vector<w::Packet> batch;
+  batch.push_back(HeartbeatPacket(1));
+  co_await WritePackets(client, w::TransportType::kWss, batch);
+  auto reply = co_await ReadPacket(client, &decoder);
+  if (!reply) {
+    state->status = reply.error();
+    state->done = 1;
+    co_return;
+  }
+  state->first_type = reply->header.type;
+  if (reply->header.type == w::PacketType::kError) {
+    auto decoded = w::DecodeError(reply->payload);
+    if (decoded) state->second_code = decoded->code;
+  }
   state->status = 0;
   state->done = 1;
   co_return;
@@ -446,6 +469,48 @@ UVPP_TEST(uvppd_daemon, stop_with_connection_sends_migrate_notify) {
 // ---------------------------------------------------------------------------
 // 5. 非法参数
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 6. WSS 传输：AcceptStream(kWss) 上的帧同样被 daemon 应答
+// ---------------------------------------------------------------------------
+
+UVPP_TEST(uvppd_daemon, accept_stream_wss_transport_answers_heartbeat) {
+  LoopFixture thread;
+  CHECK_EQ(thread.Start(), 0);
+
+  std::shared_ptr<UvppdDaemon> daemon;
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    auto created = UvppdDaemon::Create(thread.loop(), BaseOptions(), MakeAuthenticator());
+    CHECK_TRUE(static_cast<bool>(created));
+    if (created) daemon = *created;
+  }));
+  auto started = std::make_shared<StartState>();
+  thread.RunInLoopSync([&]() { (void)uvpp::Spawn(thread.loop(), RunStart(daemon, started.get())); });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return started->done == 1; }));
+  CHECK_EQ(started->status.load(), 0);
+
+  auto pair = MockStream::CreatePair(thread.loop());
+  thread.RunInLoopSync([&]() {
+    (void)uvpp::Spawn(thread.loop(),
+                      daemon->AcceptStream(w::TransportType::kWss, pair.server));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return daemon->access().stats().active == 1; }));
+
+  auto state = std::make_shared<ClientState>();
+  thread.RunInLoopSync([&]() {
+    (void)uvpp::Spawn(thread.loop(), WssHeartbeatClient(pair.client, state.get()));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return state->done == 1; }));
+  CHECK_EQ(state->status.load(), 0);
+  // 未注册就发心跳，L3 会话层回 SESSION_INVALID（"heartbeat before register"）。
+  // 这正说明 WSS 上的帧已被解析并进到会话层，而不是被前端吞掉。
+  CHECK_EQ(static_cast<int>(state->first_type), static_cast<int>(w::PacketType::kError));
+  CHECK_EQ(state->second_code, static_cast<std::uint32_t>(w::ErrorCode::kSessionInvalid));
+  CHECK(daemon->MetricsText().find("uvppd_connections_active 1") != std::string::npos);
+
+  thread.RunInLoopSync([&]() { daemon->access().Close(); });
+  thread.Stop();
+}
 
 UVPP_TEST(uvppd_daemon, create_rejects_null_loop) {
   auto created = UvppdDaemon::Create(nullptr, BaseOptions());

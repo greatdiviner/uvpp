@@ -12,6 +12,8 @@
 // SPDX-License-Identifier: MIT
 
 #include <uvpp/uvpp.h>
+#include <uvpp/transport/stream_adapter.h>
+#include <uvpp/web/websocket.h>
 
 #include <atomic>
 #include <chrono>
@@ -29,6 +31,8 @@ using namespace std::chrono_literals;
 
 namespace {
 
+constexpr const char* kWssSubprotocol = "uvpp-signal";
+
 using uvpp::Endpoint;
 using uvpp::Loop;
 using uvpp::Result;
@@ -43,6 +47,7 @@ using uvpp::http::Method;
 using uvpp::http::Response;
 using uvpp::signaling::MemoryAccessPeerAuthenticator;
 using uvpp::signaling::UvppdDaemon;
+using uvpp::transport::WsStreamAdapter;
 using uvpp::signaling::UvppdOptions;
 using uvpp::signaling::wire::TransportType;
 
@@ -53,6 +58,7 @@ struct Config {
   std::string cert;
   std::string key;
   std::string wss_listen;
+  std::string wss_path = "/ws";
   bool wss_requested = false;
   bool show_help = false;
   bool show_version = false;
@@ -68,7 +74,8 @@ void PrintUsage() {
       "  --node-id <id>              node identity (metrics label, registry key)\n"
       "  --region <name>             region label\n"
       "  --listen <ip:port>          TLS/TCP signaling listener (needs --cert/--key)\n"
-      "  --wss-listen <ip:port>      WSS listener for browsers (reserved; see PLAN L9)\n"
+      "  --wss-listen <ip:port>      WSS listener for browsers (needs --cert/--key)\n"
+      "  --wss-path <path>           WebSocket upgrade path (default /ws)\n"
       "  --admin-listen <ip:port>    /healthz /readyz /metrics over plain HTTP\n"
       "  --cert <file>               PEM certificate chain\n"
       "  --key <file>                PEM private key\n"
@@ -123,6 +130,7 @@ bool ApplyConfigLine(const std::string& line, Config* config, std::string* error
   if (key == "listen") return assign(&config->listen);
   if (key == "admin_listen") return assign(&config->admin_listen);
   if (key == "wss_listen") return assign(&config->wss_listen);
+  if (key == "wss_path") return assign(&config->wss_path);
   if (key == "cert") return assign(&config->cert);
   if (key == "key") return assign(&config->key);
   if (key == "max_connections") return number(&config->options.max_connections);
@@ -219,6 +227,12 @@ bool ParseArgs(int argc, char** argv, Config* config, int* exit_code) {
       config->wss_requested = true;
       continue;
     }
+    if (arg == "--wss-path") {
+      const char* value = next(&i, "--wss-path");
+      if (value == nullptr) return false;
+      config->wss_path = value;
+      continue;
+    }
     if (arg == "--admin-listen") {
       const char* value = next(&i, "--admin-listen");
       if (value == nullptr) return false;
@@ -267,11 +281,8 @@ bool ParseArgs(int argc, char** argv, Config* config, int* exit_code) {
     *exit_code = 1;
     return false;
   }
-  if (config->wss_requested) {
-    // WSS 需要 WebSocket upgrade 前端（L9 后续切片）；这里显式拒绝，避免"配了却不监听"。
-    std::fprintf(stderr,
-                 "uvppd: --wss-listen is not wired yet (PLAN-SIGNALING L9 follow-up slice); "
-                 "run without it or use --listen\n");
+  if (config->wss_requested && config->wss_path.empty()) {
+    std::fprintf(stderr, "uvppd: --wss-path must not be empty\n");
     *exit_code = 1;
     return false;
   }
@@ -320,6 +331,12 @@ Task<void> ServeAdmin(std::shared_ptr<Stream> stream, std::shared_ptr<UvppdDaemo
     }
     if (!connection->keep_alive()) co_return;
   }
+}
+
+Task<void> ServeWss(std::shared_ptr<uvpp::http::Server> server) {
+  auto served = co_await server->Serve();
+  (void)served;
+  co_return;
 }
 
 Task<void> AdminAcceptLoop(std::shared_ptr<TcpListener> listener, std::shared_ptr<UvppdDaemon> daemon) {
@@ -397,6 +414,27 @@ int main(int argc, char** argv) {
   UvppdOptions options = std::move(config.options);
   options.tls = tls;
 
+  std::shared_ptr<uvpp::http::Server> wss_server;
+  if (!config.wss_listen.empty()) {
+    const Endpoint bind = Endpoint::FromString(config.wss_listen.c_str());
+    if (!bind.valid()) {
+      std::fprintf(stderr, "uvppd: bad --wss-listen: %s\n", config.wss_listen.c_str());
+      return 1;
+    }
+    uvpp::http::ServerOptions server_options;
+    server_options.tls = tls;
+    server_options.server_header = std::string("uvppd/") + UVPP_VERSION_STRING;
+    // 浏览器端的 `new WebSocket(url, "uvpp-signal")` 要求 101 回显子协议，否则连接被页面拒绝。
+    server_options.websocket_options.subprotocols.push_back(kWssSubprotocol);
+    auto listened = uvpp::http::Server::Listen(loop.get(), bind, server_options);
+    if (!listened) {
+      std::fprintf(stderr, "uvppd: wss listen %s: %s\n", config.wss_listen.c_str(),
+                   uvpp::StrError(listened.error()).c_str());
+      return 1;
+    }
+    wss_server = *listened;
+  }
+
   auto authenticator = std::make_shared<MemoryAccessPeerAuthenticator>();
 
   auto daemon_result = UvppdDaemon::Create(loop.get(), options, authenticator);
@@ -405,6 +443,17 @@ int main(int argc, char** argv) {
     return 1;
   }
   std::shared_ptr<UvppdDaemon> daemon = *daemon_result;
+
+  if (wss_server != nullptr) {
+    const std::string path = config.wss_path;
+    wss_server->OnWebSocket(path, [daemon](uvpp::http::RequestContext&, std::shared_ptr<uvpp::ws::Connection> socket) -> Task<void> {
+      auto adapter = WsStreamAdapter::Create(std::move(socket));
+      if (adapter == nullptr) co_return;
+      auto served = co_await daemon->AcceptStream(TransportType::kWss, adapter);
+      (void)served;
+      co_return;
+    });
+  }
 
   std::shared_ptr<TcpListener> signaling_listener;
   if (!config.listen.empty()) {
@@ -459,6 +508,11 @@ int main(int argc, char** argv) {
     if (admin_listener != nullptr) {
       (void)uvpp::Spawn(loop.get(), AdminAcceptLoop(admin_listener, daemon));
     }
+    if (wss_server != nullptr) {
+      std::printf("uvppd: wss on %s%s\n", wss_server->local_endpoint().ToString().c_str(),
+                  config.wss_path.c_str());
+      (void)uvpp::Spawn(loop.get(), ServeWss(wss_server));
+    }
     std::printf("uvppd: ready, version %s\n", UVPP_VERSION_STRING);
     co_return;
   };
@@ -468,6 +522,7 @@ int main(int argc, char** argv) {
 
   if (signaling_listener != nullptr) signaling_listener->Close();
   if (admin_listener != nullptr) admin_listener->Close();
+  if (wss_server != nullptr) wss_server->Close();
   std::printf("uvppd: bye\n");
   return 0;
 }
