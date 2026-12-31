@@ -126,6 +126,7 @@ int main() {
 `uvpp::log` 是内置在同一库中的结构化、崩溃安全日志模块，不引入额外运行时依赖：
 
 - **结构化记录与上下文**：`Record` 携带级别、时间戳、线程/进程身份、源码位置、trace/span/request/node 字段与结构化 KV；`Field(...)`、`ContextScope` 与 `ScopedField` 让结构化日志一行写完，每条记录可渲染为文本或 NDJSON/OTel JSON；JSON 格式器还提供 `lean` 精简开关，省略进程恒定的 `pid`/`tid`/`process`/`logger`，单条记录体积约减少四分之一，200k×32B 基准中 JSON 写入时间快 27%；`minimal` 预设更进一步（去掉 `service`/`env`/`host`、调用点位置、`severity_number`、空 `attributes` 以及 `attributes` 内重复的外层字段），带完整上下文的记录 JSON 写入从 149.1 ms 降到 50.1 ms。
+- **默认模板内联渲染**：`{timestamp} [{level}] [{tag}] {message}` 这条最常用的模板在头文件里直接渲染——一次算总长、一次容量检查，时间戳按秒缓存 19 字节前缀，级别与 tag 按位置写入，不再经历一次跨 TU 的函数指针调用与逐段容量检查；200k 行基准里默认文本 17.16 ms → 13.47 ms（-21.5%），带 trace 17.42 ms → 13.25 ms（-24%），且与通用渲染逐字节一致。
 - **绝不写半行**：每线程 WAL 的空间预检按上一条真实长度预留，渲染容量始终夹到剩余配额；一旦文本 formatter 的软上限被击穿（会按字符边界截断），快路径直接判失败、回落通用路径去轮转，而不是把截断后的半行落盘。
 - **有 trace 也不掉快路径**：默认文本模板不含 trace/span 位，所以只要 formatter 是默认模板，带活动 trace 的记录同样走"格式化直写 WAL"，不再构造 272 字节 `Record` 再拷贝；200k 行基准里带 trace 的默认文本 22.3 ms → 16.05 ms（-28%），从"比无 trace 多 45%"降到"多 6%"。
 - **追踪上下文也在热路径上**：启用 trace 上下文（`SpanScope`/`trace::Scope`）时，记录仍复用线程局部 `Record`，span/parent/trace id 直接渲染进栈缓冲，不再为每个 id 分配 `std::string`；因此带 trace 的 200k 行写入是 28.0 ms（比无 trace 基线多 53%），而不是 37.6 ms（多 105%）。

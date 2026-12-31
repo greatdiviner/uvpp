@@ -34,6 +34,89 @@ struct FailingSink final : Sink {
 
 }  // namespace
 
+UVPP_TEST(log, inline_default_text_matches_generic_format) {
+  // 头文件内联渲染必须与通用 `TextFormatter::FormatDefaultFast` 逐字节一致（时间戳除外）。
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() /
+                        ("uvpp-inline-" + std::to_string(static_cast<long long>(uv_os_getpid())));
+  fs::remove_all(base);
+  auto make = [&](const char* name) {
+    uvpp::log::FileSink::Options opts;
+    opts.directory = (base / name).string();
+    opts.quota_bytes = 1u << 20;
+    opts.file_bytes = 1u << 20;
+    opts.compress_old = false;
+    opts.flush_each = true;
+    return uvpp::log::FileSink::Create(opts);
+  };
+  auto fast = make("fast");
+  auto generic = make("generic");
+  CHECK_TRUE(fast);
+  CHECK_TRUE(generic);
+  if (!fast || !generic) {
+    fs::remove_all(base);
+    return;
+  }
+  struct Case {
+    bool warn;
+    std::string tag;
+    std::string msg;
+  };
+  const std::vector<Case> cases = {
+      {false, "net.kcp", "payload"},
+      {false, "a", std::string(400, 'x')},
+      {true, "mod.sub", ""},
+      {true, "t", "space and tab\there"},
+  };
+  uvpp::log::Logger logger(uvpp::log::Level::kTrace, (*fast).get());
+  uvpp::log::Sink* raw = (*generic).get();
+  for (const auto& c : cases) {
+    if (c.warn) {
+      logger.Warn(c.tag, c.msg);
+    } else {
+      logger.Info(c.tag, c.msg);
+    }
+    uvpp::log::Record rec;
+    rec.level = c.warn ? uvpp::log::Level::kWarn : uvpp::log::Level::kInfo;
+    rec.tag = c.tag.c_str();
+    rec.message = c.msg;
+    raw->Write(rec);
+  }
+  logger.Flush();
+  raw->Flush();
+  auto lines = [](const fs::path& dir) {
+    std::string all;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      if (!entry.is_regular_file()) continue;
+      std::ifstream in(entry.path(), std::ios::binary);
+      all.append(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const std::size_t nul = all.find('\0');
+    if (nul != std::string::npos) all.resize(nul);
+    std::vector<std::string> out;
+    std::size_t pos = 0;
+    while (pos < all.size()) {
+      const std::size_t eol = all.find('\n', pos);
+      if (eol == std::string::npos) break;
+      out.push_back(all.substr(pos, eol - pos));
+      pos = eol + 1;
+    }
+    return out;
+  };
+  const auto fast_lines = lines(base / "fast");
+  const auto generic_lines = lines(base / "generic");
+  fs::remove_all(base);
+  CHECK_EQ(fast_lines.size(), cases.size());
+  CHECK_EQ(generic_lines.size(), cases.size());
+  const std::size_t kTimestamp = 23;  // "YYYY-MM-DD HH:MM:SS.mmm"
+  for (std::size_t i = 0; i < fast_lines.size() && i < generic_lines.size(); ++i) {
+    CHECK_TRUE(fast_lines[i].size() > kTimestamp);
+    CHECK_TRUE(generic_lines[i].size() > kTimestamp);
+    if (fast_lines[i].size() <= kTimestamp || generic_lines[i].size() <= kTimestamp) continue;
+    CHECK_EQ(fast_lines[i].substr(kTimestamp), generic_lines[i].substr(kTimestamp));
+  }
+}
+
 UVPP_TEST(log, adaptive_reserve_keeps_tail_records_intact) {
   // 快路径的“预留量”等于上一条的实际长度：短记录之后紧跟一条长记录时，
   // 空间预检按短长度通过、渲染容量被夹到剩余配额，长记录可能不够放。

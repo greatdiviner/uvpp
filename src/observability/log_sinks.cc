@@ -2089,6 +2089,8 @@ Result<std::shared_ptr<FileSink>> FileSink::Create(Options options) {
       return static_cast<Formatter*>(fmt)->Format(rec, std::span<char>(out, cap), written);
     };
     if (formatter->HasDefaultFastFormat()) {
+      raw->fast_ctx.inline_text = true;
+      raw->fast_ctx.utc = raw->options.timezone == TimeZone::kUtc;
       raw->fast_ctx.format_default_fast =
           [](void* fmt, Level level, std::uint64_t timestamp_ns, std::string_view tag,
              std::string_view message, char* out, std::size_t cap,

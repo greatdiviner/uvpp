@@ -1,3 +1,33 @@
+## 7.7.0 — 2026-12-31
+
+### 日志性能：默认文本模板改为头文件内联渲染（默认文本 -21.5%、带 trace -24%）
+
+热路径原来通过 `ctx->format_default_fast(...)` 这个**函数指针**去调
+`TextFormatter::FormatDefaultFast`：跨 TU、无法内联，每条要付一次调用开销；进入后又用 `Writer`
+逐段 `Append`（时间戳、`" ["`、级别、`"] ["`、tag、`"] "`、消息），每段一次容量比较。
+
+- **改法**：把默认文本模板的渲染搬进 `include/uvpp/observability/log.h` 的
+  `detail::FastInlineDefaultText`，由 `FastFileCtx::inline_text`（创建时按
+  `HasDefaultFastFormat()` 置位）控制：
+  - 一次算总长、一次容量检查（够就直接写，不够返回 0 回落通用路径，保持“绝不写半行”）；
+  - 秒级 `YYYY-MM-DD HH:MM:SS` 用 TLS 前缀缓存（`detail::FastTextClock`），秒内只 `memcpy` 19 字节；
+  - 毫秒 3 位与 `[LEVEL] [tag] ` 直接按位置写，不再走 `Writer` 的分段检查；
+  - 时区由 `FastFileCtx::utc` 决定（`TimeZone::kUtc` 用 `gmtime_r`，否则 `localtime_r`）。
+- **实测（200k×32B、每轮前清 `/dev/shm/lb-opt-*`、同一二进制交替 A/B、8 轮取中位）**：
+
+  | 场景 | 7.3.0 | 7.7.0 | 变化 |
+  |---|---|---|---|
+  | 默认文本 `real_default` | 17.16 ms | **13.47 ms** | **-21.5%** |
+  | 默认文本 + 活动 trace `real_trace_default` | 17.42 ms | **13.25 ms** | **-24%** |
+  | `real_null_default`（null sink，不走文件快路径） | 6.03–6.30 ms | 5.84–6.37 ms | 持平（符合预期） |
+
+  第一次 6 轮中位也是 -20.7%（17.11 → 13.56），两次独立测量一致，稳过噪声地板。
+- **一致性**：新用例 `inline_default_text_matches_generic_format` 把同一批记录分别走内联快路径与
+  通用 `Sink::Write`（`TextFormatter::FormatDefaultFast`），逐行比较**去掉 23 字节时间戳后的其余
+  字节**，要求完全相等（覆盖 400 字节长消息、空消息、含制表符消息、`INFO`/`WARN` 两级）。
+- **测试**：`log` 87/87、`log_template` 17/17、`log_route` 23/23。
+>>>>>>> 028f919 (perf(log): render the default text template inline in the header (v7.4.0))
+
 ## 7.6.0 — 2026-12-31
 
 ### 修正：`UVPP_METRICS` / `UVPP_TRANSPORT_METRICS` 的关闭开关实际无效

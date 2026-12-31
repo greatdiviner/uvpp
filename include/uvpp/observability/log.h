@@ -284,6 +284,10 @@ struct FastFileCtx {
   int min_level = 0;
   bool tags_empty = true;
   bool message_only = false;
+  /// 默认文本模板（`{timestamp} [{level}] [{tag}] {message}`）可以在头文件里内联渲染，
+  /// 省掉每条一次跨 TU 的函数指针调用与 `Writer` 的多段容量检查。
+  bool inline_text = false;
+  bool utc = false;
   bool direct_mmap = false;
   bool inline_direct = false;
   std::uint64_t cookie = 0;
@@ -363,6 +367,109 @@ inline void FastWalStoreValidEnd(FastWalHeader* h, std::uint64_t v) noexcept {
 #endif
 }
 inline UVPP_LOG_TLS thread_local std::uint32_t g_context_depth = 0;
+
+/// 默认文本模板的秒级前缀缓存：`YYYY-MM-DD HH:MM:SS`（19 字节），跨秒或换时区时重算。
+struct FastTextClock {
+  std::uint64_t secs = ~std::uint64_t{0};
+  bool utc = false;
+  char prefix[24] = {};
+  std::size_t len = 0;
+};
+inline UVPP_LOG_TLS FastTextClock g_fast_text_clock;
+
+inline void FastPutTwo(char* d, unsigned v) noexcept {
+  d[0] = static_cast<char>('0' + v / 10 % 10);
+  d[1] = static_cast<char>('0' + v % 10);
+}
+
+inline void FastPutFour(char* d, unsigned v) noexcept {
+  d[0] = static_cast<char>('0' + v / 1000 % 10);
+  d[1] = static_cast<char>('0' + v / 100 % 10);
+  d[2] = static_cast<char>('0' + v / 10 % 10);
+  d[3] = static_cast<char>('0' + v % 10);
+}
+
+/// 渲染并缓存 "YYYY-MM-DD HH:MM:SS"；返回 0 表示取时间失败（调用方回落通用路径）。
+inline std::size_t FastRefreshTextClock(std::uint64_t timestamp_ns, bool utc) noexcept {
+  const std::uint64_t secs = timestamp_ns / 1000000000ULL;
+  const std::time_t t = static_cast<std::time_t>(secs);
+  std::tm tm{};
+#if defined(_WIN32)
+  const errno_t rc = utc ? ::gmtime_s(&tm, &t) : ::localtime_s(&tm, &t);
+  if (rc != 0) return 0;
+#else
+  if ((utc ? ::gmtime_r(&t, &tm) : ::localtime_r(&t, &tm)) == nullptr) return 0;
+#endif
+  char b[24];
+  std::size_t n = 0;
+  FastPutFour(b + n, static_cast<unsigned>(tm.tm_year + 1900));
+  n += 4;
+  b[n++] = '-';
+  FastPutTwo(b + n, static_cast<unsigned>(tm.tm_mon + 1));
+  n += 2;
+  b[n++] = '-';
+  FastPutTwo(b + n, static_cast<unsigned>(tm.tm_mday));
+  n += 2;
+  b[n++] = ' ';
+  FastPutTwo(b + n, static_cast<unsigned>(tm.tm_hour));
+  n += 2;
+  b[n++] = ':';
+  FastPutTwo(b + n, static_cast<unsigned>(tm.tm_min));
+  n += 2;
+  b[n++] = ':';
+  FastPutTwo(b + n, static_cast<unsigned>(tm.tm_sec));
+  n += 2;
+  FastTextClock& c = g_fast_text_clock;
+  std::memcpy(c.prefix, b, n);
+  c.len = n;
+  c.secs = secs;
+  c.utc = utc;
+  return n;
+}
+
+/// 内联渲染默认文本记录（不含换行）：`YYYY-MM-DD HH:MM:SS.mmm [LEVEL] [tag] message`。
+/// 返回写入字节数；0 表示放不下或取时间失败，调用方必须回落通用路径。
+inline std::size_t FastInlineDefaultText(char* __restrict dst, std::size_t cap, Level level,
+                                         std::uint64_t timestamp_ns, std::string_view tag,
+                                         std::string_view message, bool utc) noexcept {
+  static constexpr const char* kLevels[] = {"TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"};
+  static constexpr unsigned char kLevelLens[] = {5, 5, 4, 4, 5, 5};
+  const int lv = static_cast<int>(level);
+  if (__builtin_expect(lv < 0 || lv > 5, 0)) return 0;
+  const unsigned lv_len = kLevelLens[lv];
+  const std::size_t total = 23 + 2 + lv_len + 3 + tag.size() + 3 + message.size();
+  if (__builtin_expect(total > cap, 0)) return 0;
+  FastTextClock& c = g_fast_text_clock;
+  if (__builtin_expect(c.secs != timestamp_ns / 1000000000ULL || c.utc != utc, 0)) {
+    if (__builtin_expect(FastRefreshTextClock(timestamp_ns, utc) != 19, 0)) return 0;
+  }
+  char* p = dst;
+  std::memcpy(p, c.prefix, 19);
+  p += 19;
+  *p++ = '.';
+  const unsigned ms = static_cast<unsigned>(timestamp_ns % 1000000000ULL / 1000000ULL);
+  *p++ = static_cast<char>('0' + ms / 100);
+  *p++ = static_cast<char>('0' + ms / 10 % 10);
+  *p++ = static_cast<char>('0' + ms % 10);
+  *p++ = ' ';
+  *p++ = '[';
+  std::memcpy(p, kLevels[lv], lv_len);
+  p += lv_len;
+  *p++ = ']';
+  *p++ = ' ';
+  *p++ = '[';
+  if (!tag.empty()) {
+    std::memcpy(p, tag.data(), tag.size());
+    p += tag.size();
+  }
+  *p++ = ']';
+  *p++ = ' ';
+  if (!message.empty()) {
+    std::memcpy(p, message.data(), message.size());
+    p += message.size();
+  }
+  return static_cast<std::size_t>(p - dst);
+}
 
 inline void FastCopyLine(char* __restrict dst, const char* __restrict src,
                          std::size_t n) noexcept {
@@ -535,7 +642,15 @@ inline int FastFileFormatAt(
   int fmt_rc;
   // 默认模板不含结构化字段位（{kv}/{fields}），因此即使带字段也可直接快格式化，
   // 与通用路径输出一致（字段本来就不会出现在该模板里）。
-  if (ctx->format_default_fast != nullptr) {
+  if (__builtin_expect(ctx->inline_text, 1)) {
+    // 默认文本模板在头文件里内联渲染：省掉每条的跨 TU 函数指针调用与 `Writer` 的多段
+    // 容量检查；渲染长度超过剩余配额时返回 0，按回落处理（保持“不写半行”）。
+    const std::size_t n = FastInlineDefaultText(dst, cap, level, FastNowNanos(), tag, message,
+                                                ctx->utc);
+    if (__builtin_expect(n == 0, 0)) return kFastFallback;
+    written = n;
+    fmt_rc = 0;
+  } else if (ctx->format_default_fast != nullptr) {
     fmt_rc = ctx->format_default_fast(ctx->formatter, level, FastNowNanos(), tag, message, dst,
                                       cap, &written);
   } else {
