@@ -1242,6 +1242,11 @@ if(UVPP_HTTP)
   target_sources(uvpp PRIVATE ${UVPP_WEB_HTTP_SOURCES} ${UVPP_PLATFORM_URL_SOURCES})
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_HTTP=1)
 endif()
+# Signaling Redis media (sig:session / sig:conn): compiled only with UVPP_REDIS=ON.
+if(UVPP_REDIS)
+  target_sources(uvpp PRIVATE ${UVPP_SIGNALING_REDIS_SOURCES})
+endif()
+
 # Browser signaling access (WSS gateway, signaling_wss.h): needs the WebSocket
 # codec (UVPP_HTTP) and the Stream adapter that wraps ws::Connection.
 if(UVPP_HTTP AND UVPP_TRANSPORT_ADAPTERS)
@@ -2030,6 +2035,10 @@ if(UVPP_BUILD_TESTS)
     tests/unit/signaling/test_access_drain.cc
     tests/unit/signaling/test_signaling_guard.cc
     tests/unit/signaling/test_uvppd_daemon.cc)
+  # Redis 介质的用例整文件在 `#if UVPP_HAS_REDIS` 里，UVPP_REDIS=OFF 时是空单元。
+  if(UVPP_REDIS)
+    target_sources(uvpp_tests PRIVATE tests/unit/signaling/test_signaling_redis_media.cc)
+  endif()
   # v3.73 opt-in plugins: only compile the plugin test object when at least one
   # plugin switch is ON; all-OFF builds must not get an empty extra object.
   if(UVPP_DISCOVERY OR UVPP_TAP OR UVPP_SIGNAL_CHANNEL OR UVPP_RPC)

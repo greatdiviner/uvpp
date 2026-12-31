@@ -1,0 +1,378 @@
+// uvpp - signaling Redis 介质单测（`sig:session:*` / `sig:conn:*`，PLAN-SIGNALING §14 L9 第四片）。
+//
+// 覆盖：会话写/读/删的键与 TTL 形状、坏值区分（ENOENT vs EIO）、
+// 连接认领的接管判定、按 owner 释放（旧断开不删新路由）、续期只有 owner 能续。
+//
+// SPDX-License-Identifier: MIT
+
+#include <uvpp/core/loop.h>
+#include <uvpp/signaling/redis_media.h>
+#include <uvpp/signaling/protocol.h>
+
+#include "test_framework.h"
+#include "test_support.h"
+
+#if UVPP_HAS_REDIS
+
+#include <cstdio>
+#include <chrono>
+#include <exception>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace uvpp {
+namespace signaling {
+namespace {
+
+using namespace std::chrono_literals;
+namespace redis = uvpp::store::redis;
+
+/// 一条命令跑完的最小驱动：任务不挂起，`RunNoWait()` 一轮即可。
+template <class T>
+struct Slot {
+  void Set(Result<T> value) {
+    std::lock_guard<std::mutex> lock(mutex);
+    value_.emplace(std::move(value));
+  }
+  std::optional<Result<T>> Get() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return value_;
+  }
+
+ private:
+  std::mutex mutex;
+  std::optional<Result<T>> value_;
+};
+
+template <class T>
+Result<T> Drive(Loop* loop, Task<Result<T>> task, std::chrono::milliseconds budget = 5000ms) {
+  auto slot = std::make_shared<Slot<T>>();
+  UVPP_GO(loop, [](std::shared_ptr<Slot<T>> out, Task<Result<T>> body) -> Task<void> {
+    auto value = co_await std::move(body);
+    out->Set(std::move(value));
+  }(slot, std::move(task)));
+
+  const auto deadline = std::chrono::steady_clock::now() + budget;
+  while (std::chrono::steady_clock::now() < deadline) {
+    loop->RunNoWait();
+    if (auto value = slot->Get(); value.has_value()) return std::move(*value);
+    std::this_thread::sleep_for(1ms);
+  }
+  return Result<T>{Error(UV_ETIMEDOUT)};
+}
+
+bool DriveOk(Loop* loop, Task<Result<void>> task, std::chrono::milliseconds budget = 5000ms) {
+  auto slot = std::make_shared<Slot<int>>();
+  UVPP_GO(loop, [](std::shared_ptr<Slot<int>> out, Task<Result<void>> body) -> Task<void> {
+    auto value = co_await std::move(body);
+    out->Set(value ? Result<int>{0} : Result<int>{Error(value.error())});
+  }(slot, std::move(task)));
+
+  const auto deadline = std::chrono::steady_clock::now() + budget;
+  while (std::chrono::steady_clock::now() < deadline) {
+    loop->RunNoWait();
+    if (auto value = slot->Get(); value.has_value()) return static_cast<bool>(*value);
+    std::this_thread::sleep_for(1ms);
+  }
+  return false;
+}
+
+/// 会话脚本里 `HSET` 的字段顺序（与 `src/signaling/redis_media.cc` 的脚本逐字对应）。
+constexpr const char* kSessionFields[] = {
+    "peer_id",  "session_id",      "token_hash", "issued_at_ms", "expires_at_ms",
+    "revoked",  "tenant_id",       "app_id",     "device_id",    "platform",
+    "region",   "isp",             "endpoint_id", "endpoint_host", "endpoint_port",
+    "endpoint_transport", "endpoint_name"};
+
+/// 最小 Redis 假件：只实现本层发出的 `EVAL` / `HGETALL` / `DEL`，把命令原样记下来。
+/// 目的不是模拟 Redis，而是锁住「我们发出去的到底是什么」（尤其是 Lua 的 KEYS/ARGV 下标）。
+class FakeRedis final : public SignalingRedisExecutor {
+ public:
+  Task<Result<redis::Reply>> Execute(const redis::Command& command) override {
+    std::vector<std::string> argv;
+    for (std::size_t i = 0; i < command.argc(); ++i) argv.emplace_back(command.Arg(i));
+    commands.push_back(argv);
+    if (argv.empty()) co_return Error(UV_EINVAL);
+
+    const std::string& name = argv[0];
+    if (name == "EVAL" && argv.size() >= 4) {
+      const std::string& script = argv[1];
+      const std::string& key = argv[3];
+      const std::string* script_argv = argv.data() + 4;
+      const std::size_t argc = argv.size() - 4;
+      co_return Eval(script, key, script_argv, argc);
+    }
+    if (name == "HGETALL" && argv.size() == 2) {
+      const auto it = hashes.find(argv[1]);
+      std::vector<redis::Reply> items;
+      if (it != hashes.end()) {
+        for (const auto& [field, value] : it->second) {
+          items.push_back(redis::Reply::Bulk(field));
+          items.push_back(redis::Reply::Bulk(value));
+        }
+      }
+      co_return redis::Reply::Array(std::move(items));
+    }
+    if (name == "DEL" && argv.size() == 2) {
+      co_return redis::Reply::Integer(static_cast<std::int64_t>(hashes.erase(argv[1])));
+    }
+    co_return redis::Reply::Error("unsupported");
+  }
+
+  redis::Reply Eval(const std::string& script, const std::string& key, const std::string* args,
+                    std::size_t argc) {
+    // claim：开头就 HMGET 前主。
+    if (script.find("HMGET") != std::string::npos) {
+      if (argc < 8) return redis::Reply::Error("bad claim argc");
+      auto& hash = hashes[key];
+      const std::string previous_connection = Field(hash, "connection_id");
+      const std::string previous_node = Field(hash, "node");
+      const std::string previous_session = Field(hash, "session_id");
+      hash["connection_id"] = args[0];
+      hash["session_id"] = args[1];
+      hash["node"] = args[2];
+      hash["transport"] = args[3];
+      hash["endpoint_id"] = args[4];
+      hash["region"] = args[5];
+      hash["updated_ms"] = args[6];
+      expires[key] = std::stoll(args[7]);
+      return redis::Reply::Array({redis::Reply::Bulk(previous_connection),
+                                  redis::Reply::Bulk(previous_node),
+                                  redis::Reply::Bulk(previous_session)});
+    }
+    // session save：HSET 17 对字段 + PEXPIRE（ARGV 下标 18）。
+    if (script.find("'token_hash'") != std::string::npos) {
+      constexpr std::size_t field_count = sizeof(kSessionFields) / sizeof(kSessionFields[0]);
+      if (argc < field_count + 1) return redis::Reply::Error("bad session argc");
+      auto& hash = hashes[key];
+      for (std::size_t i = 0; i < field_count; ++i) hash[kSessionFields[i]] = args[i];
+      try {
+        expires[key] = std::stoll(args[field_count]);
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "session save ttl arg=[%s] argc=%zu field_count=%zu err=%s\n",
+                     args[field_count].c_str(), argc, field_count, e.what());
+        return redis::Reply::Error("bad ttl");
+      }
+      return redis::Reply::Integer(1);
+    }
+    // touch：HGET owner 后 HSET updated_ms + PEXPIRE。
+    if (script.find("'updated_ms', ARGV[2]") != std::string::npos) {
+      if (argc < 3) return redis::Reply::Error("bad touch argc");
+      const auto it = hashes.find(key);
+      if (it == hashes.end() || Field(it->second, "connection_id") != args[0]) {
+        return redis::Reply::Integer(0);
+      }
+      it->second["updated_ms"] = args[1];
+      expires[key] = std::stoll(args[2]);
+      return redis::Reply::Integer(1);
+    }
+    // release：DEL 当且仅当 owner 仍是自己。
+    if (script.find("return redis.call('DEL'") != std::string::npos) {
+      if (argc < 1) return redis::Reply::Error("bad release argc");
+      const auto it = hashes.find(key);
+      if (it == hashes.end() || Field(it->second, "connection_id") != args[0]) {
+        return redis::Reply::Integer(0);
+      }
+      hashes.erase(it);
+      expires.erase(key);
+      return redis::Reply::Integer(1);
+    }
+    return redis::Reply::Error("unknown script");
+  }
+
+  static std::string Field(const std::map<std::string, std::string>& hash, std::string_view name) {
+    const auto it = hash.find(std::string(name));
+    return it == hash.end() ? std::string() : it->second;
+  }
+
+  std::vector<std::vector<std::string>> commands;
+  std::map<std::string, std::map<std::string, std::string>> hashes;
+  std::map<std::string, std::int64_t> expires;
+};
+
+AccessSessionRecord MakeSession(std::uint64_t session_id, std::string token_hash) {
+  AccessSessionRecord record;
+  record.peer_id = "peer-1";
+  record.session_id = session_id;
+  record.token_hash = std::move(token_hash);
+  record.issued_at_ms = 1000;
+  record.expires_at_ms = 2000;
+  record.tenant_id = "tenant-a";
+  record.app_id = "app-1";
+  record.device_id = "device-1";
+  record.platform = "android";
+  record.region = "cn-xa";
+  record.isp = "cmcc";
+  record.observed_endpoint.endpoint_id = "ep-1";
+  record.observed_endpoint.host = "203.0.113.9";
+  record.observed_endpoint.port = 8443;
+  record.observed_endpoint.transport = wire::TransportType::kTlsTcp;
+  record.observed_name = "203.0.113.9:8443";
+  return record;
+}
+
+ConnIdentity MakeConn(std::string connection_id, std::string node, std::uint64_t session_id) {
+  ConnIdentity identity;
+  identity.connection_id = std::move(connection_id);
+  identity.session_id = session_id;
+  identity.node = std::move(node);
+  identity.transport = "tls";
+  identity.endpoint_id = "ep-1";
+  identity.region = "cn-xa";
+  identity.updated_ms = 4242;
+  return identity;
+}
+
+// ---------------------------------------------------------------------------
+// 1. 会话：键形状、TTL、往返
+// ---------------------------------------------------------------------------
+
+UVPP_TEST(signaling_redis_media, session_save_roundtrip_and_ttl) {
+  int error = 0;
+  auto loop = Loop::Create(&error);
+  CHECK_TRUE(loop != nullptr);
+  auto fake = std::make_shared<FakeRedis>();
+  auto store = RedisAccessSessionStore::CreateWithExecutor(fake, 7 * 24h);
+  CHECK_TRUE(store != nullptr);
+
+  const auto record = MakeSession(0x00000000000000abULL, "deadbeef");
+  CHECK_TRUE(DriveOk(loop.get(), store->Save("sig:session:00000000000000ab", record)));
+
+  // 键形状：`sig:session:{16 hex}`，一条 EVAL（HSET + PEXPIRE）搞定，不留「无 TTL」窗口。
+  CHECK_EQ(fake->commands.size(), std::size_t{1});
+  if (!fake->commands.empty()) {
+    const auto& argv = fake->commands.front();
+    CHECK_EQ(argv[0], std::string("EVAL"));
+    CHECK_EQ(argv[2], std::string("1"));
+    CHECK_EQ(argv[3], std::string("sig:session:00000000000000ab"));
+  }
+  CHECK_EQ(fake->expires["sig:session:00000000000000ab"], std::int64_t{604800000});
+
+  auto loaded = Drive(loop.get(), store->Load("sig:session:00000000000000ab"));
+  CHECK_TRUE(static_cast<bool>(loaded));
+  if (loaded) {
+    CHECK_EQ(loaded->session_id, std::uint64_t{0xab});
+    CHECK_EQ(loaded->peer_id, std::string("peer-1"));
+    CHECK_EQ(loaded->token_hash, std::string("deadbeef"));
+    CHECK_EQ(loaded->tenant_id, std::string("tenant-a"));
+    CHECK_EQ(loaded->device_id, std::string("device-1"));
+    CHECK_EQ(loaded->observed_endpoint.port, std::uint32_t{8443});
+    CHECK_EQ(static_cast<int>(loaded->observed_endpoint.transport),
+             static_cast<int>(wire::TransportType::kTlsTcp));
+    CHECK_FALSE(loaded->revoked);
+  }
+
+  CHECK_TRUE(DriveOk(loop.get(), store->Remove("sig:session:00000000000000ab")));
+  CHECK_TRUE(fake->hashes.empty());
+  auto gone = Drive(loop.get(), store->Load("sig:session:00000000000000ab"));
+  CHECK_FALSE(static_cast<bool>(gone));
+  CHECK_EQ(gone.error(), UV_ENOENT);
+}
+
+// ---------------------------------------------------------------------------
+// 2. 坏值区分：键不存在 = ENOENT，键内容坏 = EIO
+// ---------------------------------------------------------------------------
+
+UVPP_TEST(signaling_redis_media, session_load_distinguishes_missing_from_corrupt) {
+  int error = 0;
+  auto loop = Loop::Create(&error);
+  auto fake = std::make_shared<FakeRedis>();
+  auto store = RedisAccessSessionStore::CreateWithExecutor(fake);
+
+  auto missing = Drive(loop.get(), store->Load("sig:session:00000000000000ff"));
+  CHECK_EQ(missing.error(), UV_ENOENT);
+
+  // 有键但没有 session_id：存储坏了，不能当成「token 过期」让客户端重新注册。
+  fake->hashes["sig:session:00000000000000ff"]["peer_id"] = "peer-1";
+  auto corrupt = Drive(loop.get(), store->Load("sig:session:00000000000000ff"));
+  CHECK_FALSE(static_cast<bool>(corrupt));
+  CHECK_EQ(corrupt.error(), UV_EIO);
+}
+
+// ---------------------------------------------------------------------------
+// 3. 连接：接管判定 + 按 owner 释放 + 只有 owner 能续
+// ---------------------------------------------------------------------------
+
+UVPP_TEST(signaling_redis_media, conn_claim_takeover_release_and_touch) {
+  int error = 0;
+  auto loop = Loop::Create(&error);
+  auto fake = std::make_shared<FakeRedis>();
+  auto registry = RedisConnRegistry::CreateWithExecutor(fake);
+  CHECK_TRUE(registry != nullptr);
+  const ClientId client = ClientId::FromUint64(0x1122334455667788ULL);
+
+  auto first = Drive(loop.get(), registry->Claim(client, MakeConn("c1", "node-a", 0xab)));
+  CHECK_TRUE(static_cast<bool>(first));
+  if (first) {
+    CHECK_FALSE(first->taken_over);
+    CHECK_TRUE(first->previous_connection_id.empty());
+  }
+  CHECK_EQ(registry->keys().Conn(client), std::string("sig:conn:1122334455667788"));
+  CHECK_EQ(fake->expires["sig:conn:1122334455667788"], std::int64_t{45000});
+
+  // 同一条连接重复认领不是接管（否则每次重连都会误发 KickNotify）。
+  auto same = Drive(loop.get(), registry->Claim(client, MakeConn("c1", "node-a", 0xab)));
+  CHECK_TRUE(static_cast<bool>(same));
+  if (same) CHECK_FALSE(same->taken_over);
+
+  // 新连接接管：前主可见，才能给旧连接发 KickNotify。
+  auto second = Drive(loop.get(), registry->Claim(client, MakeConn("c2", "node-b", 0xcd)));
+  CHECK_TRUE(static_cast<bool>(second));
+  if (second) {
+    CHECK_TRUE(second->taken_over);
+    CHECK_EQ(second->previous_connection_id, std::string("c1"));
+    CHECK_EQ(second->previous_node, std::string("node-a"));
+  }
+
+  // 旧连接断开：释放必须失败，且新路由仍在（验收点 7 的核心）。
+  auto released_old = Drive(loop.get(), registry->ReleaseIfOwner(client, "c1"));
+  CHECK_TRUE(static_cast<bool>(released_old));
+  if (released_old) CHECK_FALSE(*released_old);
+  auto current = Drive(loop.get(), registry->Lookup(client));
+  CHECK_TRUE(static_cast<bool>(current));
+  if (current) CHECK_EQ(current->connection_id, std::string("c2"));
+
+  // 续期只有 owner 能续。
+  auto touch_old = Drive(loop.get(), registry->Touch(client, "c1", 9000));
+  CHECK_TRUE(static_cast<bool>(touch_old));
+  if (touch_old) CHECK_FALSE(*touch_old);
+  auto touch_new = Drive(loop.get(), registry->Touch(client, "c2", 9000));
+  CHECK_TRUE(static_cast<bool>(touch_new));
+  if (touch_new) CHECK_TRUE(*touch_new);
+  CHECK_EQ(fake->expires["sig:conn:1122334455667788"], std::int64_t{45000});
+
+  // 新连接自己断开：删掉。
+  auto released_new = Drive(loop.get(), registry->ReleaseIfOwner(client, "c2"));
+  CHECK_TRUE(static_cast<bool>(released_new));
+  if (released_new) CHECK_TRUE(*released_new);
+  CHECK_TRUE(fake->hashes.empty());
+}
+
+// ---------------------------------------------------------------------------
+// 4. 键前缀可配置（多环境共用一个 Redis 集群时靠它隔离）
+// ---------------------------------------------------------------------------
+
+UVPP_TEST(signaling_redis_media, keys_prefix_is_configurable) {
+  SignalingMediaKeys keys;
+  keys.prefix = "uvppdev";
+  CHECK_EQ(keys.Session(0x1f), std::string("uvppdev:session:000000000000001f"));
+  CHECK_EQ(keys.Conn(ClientId::FromUint64(0x00ff)), std::string("uvppdev:conn:00000000000000ff"));
+
+  const auto fake = std::make_shared<FakeRedis>();
+  CHECK_TRUE(RedisConnRegistry::CreateWithExecutor(fake, keys) != nullptr);
+  CHECK_TRUE(RedisAccessSessionStore::CreateWithExecutor(fake) != nullptr);
+  CHECK_TRUE(RedisConnRegistry::CreateWithExecutor(nullptr) == nullptr);
+  CHECK_TRUE(RedisAccessSessionStore::CreateWithExecutor(nullptr) == nullptr);
+}
+
+}  // namespace
+}  // namespace signaling
+}  // namespace uvpp
+
+#endif  // UVPP_HAS_REDIS

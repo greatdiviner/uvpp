@@ -3062,3 +3062,37 @@ auto listened = uvpp::http::Server::Listen(loop, Endpoint::Parse("0.0.0.0:8444")
 WSS 上「一条消息 = 一个帧」（`FrameDecoder(kWss)` 不加长度前缀），`hello`→`register`→
 `tenant message` 与 TLS/TCP 面同一套状态机；`OnWebSocket` 在 101 之后才执行，握手期拒
 `Origin`/子协议需走 `signaling::WssGateway` 路线，进程内不做。
+
+### signaling Redis 介质（`include/uvpp/signaling/redis_media.h`，L9 第四片 v7.11.0）
+
+仅在 `UVPP_HAS_REDIS=1` 时声明与编译。
+
+| 类型 | 用途 | 关键方法 |
+| --- | --- | --- |
+| `SignalingMediaKeys` | 键名构造 | `prefix`（默认 `sig`）、`Session(session_id)` → `sig:session:{16hex}`、`Conn(client)` → `sig:conn:{16hex}` |
+| `RedisAccessSessionStore` | `AccessSessionStore` 的 Redis 实现 | `CreateWithExecutor(exec, ttl)` / `Create(client, ttl)`、`Save/Load/Remove` |
+| `RedisConnRegistry` | `sig:conn` 连接身份与 CAS 接管 | `Claim(client, identity)` → `ConnClaim`、`Touch`、`ReleaseIfOwner`、`Lookup` |
+| `PlannedRedisCommand` | 拥有 argv 的命令计划 | `ToCommand(planned)`（`planned` 必须比 `Command` 活得久） |
+| `SignalingRedisExecutor` | 执行端口 | `ClientSignalingRedisExecutor(client)` 为生产实现 |
+
+```cpp
+// 会话：一条 EVAL 完成 HSET + PEXPIRE，7 d TTL。
+auto store = uvpp::signaling::RedisAccessSessionStore::Create(redis_client);
+CHECK_TRUE(co_await store->Load("sig:session:00000000000000ab"));   // 缺失 → UV_ENOENT
+
+// 连接身份：Claim 原子接管，返回前主供 KickNotify 判定。
+auto conns = uvpp::signaling::RedisConnRegistry::Create(redis_client);
+uvpp::signaling::ConnIdentity identity;
+identity.connection_id = "c2";
+identity.node = "sig-xa-01";
+identity.transport = "tls";
+identity.updated_ms = now_ms;
+auto claim = co_await conns->Claim(client_id, identity);
+if (claim && claim->taken_over) { /* 给 claim->previous_connection_id 发 KickNotify */ }
+
+// 断开时按 owner 释放：旧连接删不掉新路由（验收点 7）。
+auto removed = co_await conns->ReleaseIfOwner(client_id, "c2");   // false = 已被接管
+```
+
+`Load` 区分两种失败：`HGETALL` 空数组 → `UV_ENOENT`（键不存在，客户端应重注册）；
+键存在但缺 `session_id` / 字段类型不对 → `UV_EIO`（坏值，重试无用）。

@@ -20,6 +20,12 @@ set(UVPP_SIGNALING_SOURCES
   src/signaling/uvppd_daemon.cc
 )
 
+# Redis 介质（`sig:session:*` / `sig:conn:*`）：整文件在 `#if UVPP_HAS_REDIS` 里，
+# UVPP_REDIS=OFF 时编译成空单元，不放任何 `uvpp::signaling::Redis*` 符号进归档。
+set(UVPP_SIGNALING_REDIS_SOURCES
+  src/signaling/redis_media.cc
+)
+
 set(UVPP_SIGNALING_DISCOVERY_SOURCES
   src/signaling/discovery.cc
 )

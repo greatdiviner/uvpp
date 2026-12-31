@@ -29,3 +29,4 @@
 #include <uvpp/signaling/reliability.h>
 #include <uvpp/signaling/guard.h>
 #include <uvpp/signaling/uvppd_daemon.h>
+#include <uvpp/signaling/redis_media.h>

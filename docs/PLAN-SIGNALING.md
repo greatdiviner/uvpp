@@ -1050,3 +1050,23 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   容忍垃圾帧后崩溃；`SIGTERM` 干净退出）。
 - **下一片**：`apps/uvppd` 的 Redis 版 `sig:session` / `sig:processed` / `sig:nonce` / `sig:conn`
   写路径、`deploy/compose`、整链压测与 SLO。
+
+**L9 第四片落地记录（v7.11.0）**
+
+- 交付：`include/uvpp/signaling/redis_media.h`、`src/signaling/redis_media.cc`、
+  `tests/unit/signaling/test_signaling_redis_media.cc`（4 项）；源文件由
+  `cmake/modules/signaling.cmake` 的 `UVPP_SIGNALING_REDIS_SOURCES` 单一来源纳入，
+  `CMakeLists.txt` 在 `if(UVPP_REDIS)` 内 `target_sources`，`check_layers.py` 的
+  signaling 模块清单加 `redis_media`，伞头 `uvpp/signaling.h` 末尾追加。
+- **命令形状**：`EVAL <script> 1 <key> <args...>`，脚本三段（会话写入 / 连接接管 / 连接续期与释放）
+  全部内联，不预载 SHA（命令体量小，省掉 `SCRIPT LOAD` 与 `NOSCRIPT` 重试）。
+- **键与 Cluster**：`sig:session:{16 hex}`、`sig:conn:{16 hex client}`；hex 本身就是 hash tag，
+  `sig:conn` 与未来 `sig:route` 天然同槽（§14.4 的硬约束）。
+- **`ENOENT` vs `EIO`**：`HGETALL` 空数组 = 键不存在；键存在但缺 `session_id` / 字段类型不对 = 坏值。
+  前者让客户端重注册，后者必须让上层看见（重试无用）。
+- **接管语义**：`Claim` 返回值带前主三元组；前主 == 自己（同一连接重复认领）不算接管，
+  否则每次重连都会误发 `KickNotify`。`ReleaseIfOwner` 与 `Touch` 都是「owner 仍是自己才动手」。
+- **测试**：`UVPP_REDIS=ON` 树 1454 tests / 0 failed（本批 +4）；默认树 1363 / 0（该用例不编译）。
+  `check_layers` 0 新增、`check_include_guards` 308 头 OK、`check_public_api_style` 0 新增。
+- **下一片**：`apps/uvppd` 的 `--redis-url` 建连与三处接线（注册 `Claim` → 接管发 `KickNotify`、
+  心跳 `Touch`、断开 `ReleaseIfOwner`），以及 `deploy/compose`、整链压测与 SLO。

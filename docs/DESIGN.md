@@ -6405,3 +6405,20 @@ TLS/TCP、QUIC、WSS 三条面完全一致——新增一条接入面不会带�
   这是有意的分层，不是遗漏。
 - **WSS 不分帧长**。WebSocket 自身带消息边界，`TransportType::kWss` 的 `FrameDecoder` 因此不加
   长度前缀；如果照 TLS/TCP 那样再加一层长度，反而要处理「一条消息里半个帧」的粘包，纯属自找。
+
+### v7.11.0：signaling 的 Redis 介质（`sig:session` / `sig:conn`）
+
+会话与连接身份原来是「端口 + 内存实现」，这一片补上 Redis 实现。两个决定值得记：
+
+- **`sig:conn` 的三件事必须各是一个 Lua**。「读前主 + 写自己」「owner 仍是自己才续」
+  「owner 仍是自己才删」都是读-判-写；拆成多条命令，并发重连下必然出现「旧连接删掉了新路由」
+  或者「两个连接都以为自己接管成功」。三段脚本都很短，直接 `EVAL` 内联（不预载 SHA），
+  换来的是语义上不会错——这正是验收点 7 要的东西。
+- **命令计划必须自己拥有 argv**。`store::redis::Command` 只持 `string_view`（为了零拷贝，
+  且有不可拷贝的约束），把 `std::string` 临时量塞进去，等 `Execute` 时那个临时量早没了：
+  本轮的现场表现是 TTL 参数变成空串、`stoll` 抛 `invalid_argument`。现在分层回到
+  `PlannedRedisCommand`（拥有 `vector<string>`）+ 执行前 `ToCommand()` 现转，
+  和 `registry::PlannedCommand` 的老做法一致。凡是「返回值里带 Command」的接口都要按这条审。
+- **`ENOENT` 与 `EIO` 不能混**。键不存在是业务态（token 过期 → 客户端重注册），
+  键存在但内容坏了是故障态（重试无用）。L3 的 `Load()` 已经在区分这两者，Redis 实现必须
+  继续给出同样的区分，否则一次存储损坏会退化成「全体客户端疯狂重注册」。

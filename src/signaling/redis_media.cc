@@ -1,0 +1,466 @@
+// uvpp - signaling Redis 介质实现（`sig:session:*` / `sig:conn:*`）。
+//
+// SPDX-License-Identifier: MIT
+
+#include <uvpp/signaling/redis_media.h>
+
+#if UVPP_HAS_REDIS
+
+#include <uvpp/core/util.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <optional>
+#include <utility>
+
+namespace uvpp {
+namespace signaling {
+namespace {
+
+namespace redis = store::redis;
+
+// ---------------------------------------------------------------------------
+// sig:session：一个脚本完成 HSET + PEXPIRE，省一次 RTT，也避免「写进去了但没 TTL」
+// ---------------------------------------------------------------------------
+//
+// 字段顺序与 `PlanSessionSave()` 的 argv 顺序严格一致；改这里必须同时改两个解码处。
+constexpr char kSessionSaveScript[] =
+    "redis.call('HSET', KEYS[1], "
+    "'peer_id', ARGV[1], 'session_id', ARGV[2], 'token_hash', ARGV[3], "
+    "'issued_at_ms', ARGV[4], 'expires_at_ms', ARGV[5], 'revoked', ARGV[6], "
+    "'tenant_id', ARGV[7], 'app_id', ARGV[8], 'device_id', ARGV[9], "
+    "'platform', ARGV[10], 'region', ARGV[11], 'isp', ARGV[12], "
+    "'endpoint_id', ARGV[13], 'endpoint_host', ARGV[14], 'endpoint_port', ARGV[15], "
+    "'endpoint_transport', ARGV[16], 'endpoint_name', ARGV[17]) "
+    "redis.call('PEXPIRE', KEYS[1], ARGV[18]) "
+    "return 1";
+
+// ---------------------------------------------------------------------------
+// sig:conn：接管 / 续期 / 按 owner 释放，一律单脚本
+// ---------------------------------------------------------------------------
+constexpr char kConnClaimScript[] =
+    "local prev = redis.call('HMGET', KEYS[1], 'connection_id', 'node', 'session_id') "
+    "redis.call('HSET', KEYS[1], "
+    "'connection_id', ARGV[1], 'session_id', ARGV[2], 'node', ARGV[3], "
+    "'transport', ARGV[4], 'endpoint_id', ARGV[5], 'region', ARGV[6], "
+    "'updated_ms', ARGV[7]) "
+    "redis.call('PEXPIRE', KEYS[1], ARGV[8]) "
+    "if prev[1] == false then prev[1] = '' end "
+    "if prev[2] == false then prev[2] = '' end "
+    "if prev[3] == false then prev[3] = '' end "
+    "return {prev[1], prev[2], prev[3]}";
+
+constexpr char kConnTouchScript[] =
+    "if redis.call('HGET', KEYS[1], 'connection_id') == ARGV[1] then "
+    "redis.call('HSET', KEYS[1], 'updated_ms', ARGV[2]) "
+    "redis.call('PEXPIRE', KEYS[1], ARGV[3]) "
+    "return 1 end "
+    "return 0";
+
+constexpr char kConnReleaseScript[] =
+    "if redis.call('HGET', KEYS[1], 'connection_id') == ARGV[1] then "
+    "return redis.call('DEL', KEYS[1]) end "
+    "return 0";
+
+std::string FormatInt(std::int64_t value) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(value));
+  return std::string(buf);
+}
+
+std::string FormatMs(std::chrono::milliseconds value) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(value.count()));
+  return std::string(buf);
+}
+
+Result<void> RaiseIfError(const redis::Reply& reply) {
+  if (reply.IsError()) {
+    return Error(UV_EIO);
+  }
+  return Result<void>{};
+}
+
+/// `HGETALL` 的平铺数组 → map。类型不对直接视为坏值。
+std::optional<std::map<std::string, std::string>> FlattenHash(const redis::Reply& reply) {
+  if (reply.type() != redis::Reply::Type::kArray) {
+    return std::nullopt;
+  }
+  const auto items = reply.Items();
+  if (items.size() % 2 != 0) {
+    return std::nullopt;
+  }
+  std::map<std::string, std::string> fields;
+  for (std::size_t i = 0; i + 1 < items.size(); i += 2) {
+    if (items[i].type() != redis::Reply::Type::kBulk ||
+        items[i + 1].type() != redis::Reply::Type::kBulk) {
+      return std::nullopt;
+    }
+    fields.emplace(std::string(items[i].View()), std::string(items[i + 1].View()));
+  }
+  return fields;
+}
+
+bool ParseI64(std::string_view text, std::int64_t* out) {
+  if (text.empty() || out == nullptr) {
+    return false;
+  }
+  std::int64_t value = 0;
+  const char* begin = text.data();
+  char* end = nullptr;
+  value = std::strtoll(begin, &end, 10);
+  if (end != begin + text.size()) {
+    return false;
+  }
+  *out = value;
+  return true;
+}
+
+std::string Field(const std::map<std::string, std::string>& fields, std::string_view name) {
+  const auto it = fields.find(std::string(name));
+  return it == fields.end() ? std::string() : it->second;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// SignalingMediaKeys
+// ---------------------------------------------------------------------------
+
+std::string SignalingMediaKeys::Session(std::uint64_t session_id) const {
+  char hex[32];
+  std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(session_id));
+  std::string key;
+  key.reserve(prefix.size() + 9 + 16);
+  key.append(prefix);
+  key.append(":session:");
+  key.append(hex);
+  return key;
+}
+
+std::string SignalingMediaKeys::Conn(const ClientId& client) const {
+  std::string key;
+  key.reserve(prefix.size() + 6 + 16);
+  key.append(prefix);
+  key.append(":conn:");
+  key.append(client.ToString());
+  return key;
+}
+
+// ---------------------------------------------------------------------------
+// sig:session
+// ---------------------------------------------------------------------------
+
+Task<Result<redis::Reply>> ClientSignalingRedisExecutor::Execute(const redis::Command& command) {
+  co_return co_await client_->Execute(command);
+}
+
+redis::Command ToCommand(const PlannedRedisCommand& planned) {
+  if (planned.argv.empty()) {
+    return redis::Command{};
+  }
+  auto command = redis::Command::Of({std::string_view(planned.argv.front())});
+  for (std::size_t i = 1; i < planned.argv.size(); ++i) {
+    command.Arg(planned.argv[i]);
+  }
+  return command;
+}
+
+PlannedRedisCommand PlanSessionSave(std::string_view key, const AccessSessionRecord& record,
+                                    std::chrono::milliseconds ttl) {
+  PlannedRedisCommand planned;
+  auto& argv = planned.argv;
+  argv.reserve(4 + 18);
+  argv.emplace_back("EVAL");
+  argv.emplace_back(kSessionSaveScript);
+  argv.emplace_back("1");
+  argv.emplace_back(key);
+  // ARGV[1..17]：与会话脚本里的字段顺序一一对应。
+  argv.push_back(record.peer_id);
+  argv.push_back(FormatInt(static_cast<std::int64_t>(record.session_id)));
+  argv.push_back(record.token_hash);
+  argv.push_back(FormatInt(record.issued_at_ms));
+  argv.push_back(FormatInt(record.expires_at_ms));
+  argv.emplace_back(record.revoked ? "1" : "0");
+  argv.push_back(record.tenant_id);
+  argv.push_back(record.app_id);
+  argv.push_back(record.device_id);
+  argv.push_back(record.platform);
+  argv.push_back(record.region);
+  argv.push_back(record.isp);
+  argv.push_back(record.observed_endpoint.endpoint_id);
+  argv.push_back(record.observed_endpoint.host);
+  argv.push_back(FormatInt(static_cast<std::int64_t>(record.observed_endpoint.port)));
+  argv.push_back(FormatInt(static_cast<std::int64_t>(record.observed_endpoint.transport)));
+  argv.push_back(record.observed_name);
+  argv.push_back(FormatMs(ttl));
+  return planned;
+}
+
+Result<AccessSessionRecord> DecodeSessionRecord(const redis::Reply& reply) {
+  auto fields = FlattenHash(reply);
+  if (!fields.has_value()) {
+    return Error(UV_EIO);
+  }
+  if (fields->empty()) {
+    // 键不存在（HGETALL 对空键返回空数组）——与内存实现的 `UV_ENOENT` 同义。
+    return Error(UV_ENOENT);
+  }
+  const auto session_it = fields->find("session_id");
+  if (session_it == fields->end()) {
+    return Error(UV_EIO);
+  }
+  AccessSessionRecord record;
+  std::int64_t session_id = 0;
+  if (!ParseI64(session_it->second, &session_id)) {
+    return Error(UV_EIO);
+  }
+  record.session_id = static_cast<std::uint64_t>(session_id);
+  record.peer_id = Field(*fields, "peer_id");
+  record.token_hash = Field(*fields, "token_hash");
+
+  std::int64_t issued = 0;
+  std::int64_t expires = 0;
+  std::int64_t revoked = 0;
+  if (ParseI64(Field(*fields, "issued_at_ms"), &issued)) {
+    record.issued_at_ms = issued;
+  }
+  if (ParseI64(Field(*fields, "expires_at_ms"), &expires)) {
+    record.expires_at_ms = expires;
+  }
+  if (ParseI64(Field(*fields, "revoked"), &revoked)) {
+    record.revoked = revoked != 0;
+  }
+  record.tenant_id = Field(*fields, "tenant_id");
+  record.app_id = Field(*fields, "app_id");
+  record.device_id = Field(*fields, "device_id");
+  record.platform = Field(*fields, "platform");
+  record.region = Field(*fields, "region");
+  record.isp = Field(*fields, "isp");
+  record.observed_endpoint.endpoint_id = Field(*fields, "endpoint_id");
+  record.observed_endpoint.host = Field(*fields, "endpoint_host");
+  std::int64_t port = 0;
+  if (ParseI64(Field(*fields, "endpoint_port"), &port)) {
+    record.observed_endpoint.port = static_cast<std::uint32_t>(port);
+  }
+  std::int64_t transport = 0;
+  if (ParseI64(Field(*fields, "endpoint_transport"), &transport)) {
+    record.observed_endpoint.transport = static_cast<wire::TransportType>(transport);
+  }
+  record.observed_name = Field(*fields, "endpoint_name");
+  return record;
+}
+
+std::shared_ptr<RedisAccessSessionStore> RedisAccessSessionStore::CreateWithExecutor(
+    std::shared_ptr<SignalingRedisExecutor> executor, std::chrono::milliseconds ttl) {
+  if (executor == nullptr) {
+    return nullptr;
+  }
+  return std::shared_ptr<RedisAccessSessionStore>(
+      new RedisAccessSessionStore(std::move(executor), ttl));
+}
+
+std::shared_ptr<RedisAccessSessionStore> RedisAccessSessionStore::Create(
+    std::shared_ptr<store::redis::Client> client, std::chrono::milliseconds ttl) {
+  if (client == nullptr) {
+    return nullptr;
+  }
+  return CreateWithExecutor(std::make_shared<ClientSignalingRedisExecutor>(std::move(client)), ttl);
+}
+
+Task<Result<void>> RedisAccessSessionStore::Save(std::string_view key,
+                                                 const AccessSessionRecord& record) {
+  const PlannedRedisCommand planned = PlanSessionSave(key, record, ttl_);
+  const redis::Command command = ToCommand(planned);
+  auto reply = co_await executor_->Execute(command);
+  if (!reply) {
+    co_return Error(reply.error());
+  }
+  co_return RaiseIfError(*reply);
+}
+
+Task<Result<AccessSessionRecord>> RedisAccessSessionStore::Load(std::string_view key) {
+  auto reply = co_await executor_->Execute(redis::Command::Of({"HGETALL"}).Arg(key));
+  if (!reply) {
+    co_return Error(reply.error());
+  }
+  if (reply->IsError()) {
+    co_return Error(UV_EIO);
+  }
+  co_return DecodeSessionRecord(*reply);
+}
+
+Task<Result<void>> RedisAccessSessionStore::Remove(std::string_view key) {
+  auto reply = co_await executor_->Execute(redis::Command::Of({"DEL"}).Arg(key));
+  if (!reply) {
+    co_return Error(reply.error());
+  }
+  co_return RaiseIfError(*reply);
+}
+
+// ---------------------------------------------------------------------------
+// sig:conn
+// ---------------------------------------------------------------------------
+
+std::shared_ptr<RedisConnRegistry> RedisConnRegistry::CreateWithExecutor(
+    std::shared_ptr<SignalingRedisExecutor> executor, SignalingMediaKeys keys,
+    std::chrono::milliseconds ttl) {
+  if (executor == nullptr) {
+    return nullptr;
+  }
+  return std::shared_ptr<RedisConnRegistry>(
+      new RedisConnRegistry(std::move(executor), std::move(keys), ttl));
+}
+
+std::shared_ptr<RedisConnRegistry> RedisConnRegistry::Create(
+    std::shared_ptr<store::redis::Client> client, SignalingMediaKeys keys,
+    std::chrono::milliseconds ttl) {
+  if (client == nullptr) {
+    return nullptr;
+  }
+  return CreateWithExecutor(std::make_shared<ClientSignalingRedisExecutor>(std::move(client)),
+                            std::move(keys), ttl);
+}
+
+PlannedRedisCommand PlanConnClaim(std::string_view key, const ConnIdentity& identity,
+                                   std::chrono::milliseconds ttl) {
+  PlannedRedisCommand planned;
+  auto& argv = planned.argv;
+  argv.reserve(4 + 8);
+  argv.emplace_back("EVAL");
+  argv.emplace_back(kConnClaimScript);
+  argv.emplace_back("1");
+  argv.emplace_back(key);
+  argv.push_back(identity.connection_id);
+  argv.push_back(FormatInt(static_cast<std::int64_t>(identity.session_id)));
+  argv.push_back(identity.node);
+  argv.push_back(identity.transport);
+  argv.push_back(identity.endpoint_id);
+  argv.push_back(identity.region);
+  argv.push_back(FormatInt(identity.updated_ms));
+  argv.push_back(FormatMs(ttl));
+  return planned;
+}
+
+PlannedRedisCommand PlanConnTouch(std::string_view key, std::string_view connection_id,
+                                  std::int64_t now_ms, std::chrono::milliseconds ttl) {
+  PlannedRedisCommand planned;
+  auto& argv = planned.argv;
+  argv.reserve(4 + 3);
+  argv.emplace_back("EVAL");
+  argv.emplace_back(kConnTouchScript);
+  argv.emplace_back("1");
+  argv.emplace_back(key);
+  argv.emplace_back(connection_id);
+  argv.push_back(FormatInt(now_ms));
+  argv.push_back(FormatMs(ttl));
+  return planned;
+}
+
+PlannedRedisCommand PlanConnRelease(std::string_view key, std::string_view connection_id) {
+  PlannedRedisCommand planned;
+  auto& argv = planned.argv;
+  argv.reserve(4 + 1);
+  argv.emplace_back("EVAL");
+  argv.emplace_back(kConnReleaseScript);
+  argv.emplace_back("1");
+  argv.emplace_back(key);
+  argv.emplace_back(connection_id);
+  return planned;
+}
+
+Task<Result<ConnClaim>> RedisConnRegistry::Claim(const ClientId& client,
+                                                 const ConnIdentity& identity) {
+  const std::string key = keys_.Conn(client);
+  const PlannedRedisCommand planned = PlanConnClaim(key, identity, ttl_);
+  const redis::Command command = ToCommand(planned);
+
+  auto reply = co_await executor_->Execute(command);
+  if (!reply) {
+    co_return Error(reply.error());
+  }
+  if (reply->IsError()) {
+    co_return Error(UV_EIO);
+  }
+  const auto items = reply->Items();
+  ConnClaim claim;
+  if (items.size() == 3) {
+    claim.previous_connection_id = std::string(items[0].View());
+    claim.previous_node = std::string(items[1].View());
+    claim.previous_session_id = std::string(items[2].View());
+  }
+  // 前主就是自己（同一连接重复认领）不算接管，否则每次重连都会误发 KickNotify。
+  claim.taken_over = !claim.previous_connection_id.empty() &&
+                     claim.previous_connection_id != identity.connection_id;
+  co_return claim;
+}
+
+Task<Result<bool>> RedisConnRegistry::Touch(const ClientId& client, std::string_view connection_id,
+                                            std::int64_t now_ms) {
+  const std::string key = keys_.Conn(client);
+  const PlannedRedisCommand planned = PlanConnTouch(key, connection_id, now_ms, ttl_);
+  const redis::Command command = ToCommand(planned);
+
+  auto reply = co_await executor_->Execute(command);
+  if (!reply) {
+    co_return Error(reply.error());
+  }
+  if (reply->IsError()) {
+    co_return Error(UV_EIO);
+  }
+  co_return reply->type() == redis::Reply::Type::kInteger && reply->AsInt() != 0;
+}
+
+Task<Result<bool>> RedisConnRegistry::ReleaseIfOwner(const ClientId& client,
+                                                     std::string_view connection_id) {
+  const std::string key = keys_.Conn(client);
+  const PlannedRedisCommand planned = PlanConnRelease(key, connection_id);
+  const redis::Command command = ToCommand(planned);
+
+  auto reply = co_await executor_->Execute(command);
+  if (!reply) {
+    co_return Error(reply.error());
+  }
+  if (reply->IsError()) {
+    co_return Error(UV_EIO);
+  }
+  co_return reply->type() == redis::Reply::Type::kInteger && reply->AsInt() != 0;
+}
+
+Task<Result<ConnIdentity>> RedisConnRegistry::Lookup(const ClientId& client) {
+  auto reply = co_await executor_->Execute(redis::Command::Of({"HGETALL"}).Arg(keys_.Conn(client)));
+  if (!reply) {
+    co_return Error(reply.error());
+  }
+  if (reply->IsError()) {
+    co_return Error(UV_EIO);
+  }
+  auto fields = FlattenHash(*reply);
+  if (!fields.has_value()) {
+    co_return Error(UV_EIO);
+  }
+  if (fields->empty()) {
+    co_return Error(UV_ENOENT);
+  }
+  ConnIdentity identity;
+  identity.connection_id = Field(*fields, "connection_id");
+  identity.node = Field(*fields, "node");
+  identity.transport = Field(*fields, "transport");
+  identity.endpoint_id = Field(*fields, "endpoint_id");
+  identity.region = Field(*fields, "region");
+  std::int64_t session_id = 0;
+  if (ParseI64(Field(*fields, "session_id"), &session_id)) {
+    identity.session_id = static_cast<std::uint64_t>(session_id);
+  }
+  std::int64_t updated_ms = 0;
+  if (ParseI64(Field(*fields, "updated_ms"), &updated_ms)) {
+    identity.updated_ms = updated_ms;
+  }
+  co_return identity;
+}
+
+}  // namespace signaling
+}  // namespace uvpp
+
+#endif  // UVPP_HAS_REDIS
