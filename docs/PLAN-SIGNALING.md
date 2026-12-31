@@ -1009,3 +1009,20 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   带 `phase` 与 `node` 标签，负载均衡与告警都可直接消费。
 - **后续切片**：`apps/uvppd` 可执行文件 + 命令行/配置文件、Redis 版 `sig:session` / `sig:processed` /
   `sig:nonce` / `sig:conn` 写路径、`deploy/compose`、整链压测与 SLO，按 §14 L9 / §S8 顺序继续。
+
+**L9 第二片落地记录（v7.8.0）**
+
+- 交付：`apps/uvppd/main.cc`、`apps/CMakeLists.txt`、顶层 `UVPP_BUILD_APPS`（默认 `_uvpp_default_tools`，
+  交叉编译时不构建，与 examples 同口径）。可执行文件 `uvppd`，`install(... RUNTIME DESTINATION bin)`。
+- **启动顺序**：解析参数（先读 `--config`，命令行覆盖）→ 读证书 → `TlsContext::Create({role=kServer,
+  alpn={uvpp-signal/1}})` → `UvppdDaemon::Create` → 绑定信令监听与运维监听 → `daemon->Start()` →
+  `InstallSignalHandlers()` → 两个 accept 协程 → `loop->Run()`。
+- **为什么 app 只做装配**：所有护栏、排空、指标都在 `UvppdDaemon` 里，app 只负责「把证书、地址、
+  信号交给它」。这样单测不需要进程、进程不需要重复实现状态机。
+- **`/readyz` 与 `/healthz` 的分工**：`/healthz` 只要进程没到 `stopped` 就 200（给 systemd/k8s liveness），
+  `/readyz` 只在 `serving` 时 200（给 LB readiness），排空期自然摘流。
+- **踩到的坑**：`AccessPhaseName()` 返回 `std::string_view`，直接塞进 `snprintf("%s")` 是未定义行为，
+  本机表现为 `/healthz` 立刻段错误；改成先构造 `std::string` 再传 `c_str()`。这类「view 进 varargs」
+  在项目里应当用 `%.*s` 或先转 string，评审时值得统一扫一遍。
+- **下一片**：WSS 前端（浏览器端）、`apps/uvppd` 的 Redis 会话/幂等/nonce 写路径、`deploy/compose`、
+  整链压测与 SLO。

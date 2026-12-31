@@ -1,0 +1,473 @@
+// uvpp - uvppd 可执行文件（PLAN-SIGNALING §14 L9 第二片）。
+//
+// 这一片只做一件事：把 `signaling::UvppdDaemon` 从「可单测的对象」变成「可启动的进程」——
+// 命令行/配置文件、TLS 监听装配、accept 循环、`/healthz` `/readyz` `/metrics` 运维面、
+// SIGTERM 平滑退出。信号端口映射、Redis 会话/幂等写路径、compose 部署仍留给后续切片。
+//
+//   uvppd --node-id sig-xa-01 --listen 0.0.0.0:8443 --cert server.pem --key server.key \
+//         --admin-listen 127.0.0.1:9101
+//
+// 退出码：0 正常排空退出；1 启动失败（参数/监听/证书）；2 运行期错误。
+//
+// SPDX-License-Identifier: MIT
+
+#include <uvpp/uvpp.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+using namespace std::chrono_literals;
+
+namespace {
+
+using uvpp::Endpoint;
+using uvpp::Loop;
+using uvpp::Result;
+using uvpp::Stream;
+using uvpp::Task;
+using uvpp::TcpListener;
+using uvpp::TlsContext;
+using uvpp::TlsOptions;
+using uvpp::TlsStream;
+using uvpp::http::Connection;
+using uvpp::http::Method;
+using uvpp::http::Response;
+using uvpp::signaling::MemoryAccessPeerAuthenticator;
+using uvpp::signaling::UvppdDaemon;
+using uvpp::signaling::UvppdOptions;
+using uvpp::signaling::wire::TransportType;
+
+struct Config {
+  UvppdOptions options;
+  std::string listen;
+  std::string admin_listen = "127.0.0.1:9101";
+  std::string cert;
+  std::string key;
+  std::string wss_listen;
+  bool wss_requested = false;
+  bool show_help = false;
+  bool show_version = false;
+  bool load_certificate = false;
+};
+
+void PrintUsage() {
+  std::printf(
+      "uvppd %s - signaling + access daemon\n"
+      "\n"
+      "usage: uvppd [options]\n"
+      "\n"
+      "  --node-id <id>              node identity (metrics label, registry key)\n"
+      "  --region <name>             region label\n"
+      "  --listen <ip:port>          TLS/TCP signaling listener (needs --cert/--key)\n"
+      "  --wss-listen <ip:port>      WSS listener for browsers (reserved; see PLAN L9)\n"
+      "  --admin-listen <ip:port>    /healthz /readyz /metrics over plain HTTP\n"
+      "  --cert <file>               PEM certificate chain\n"
+      "  --key <file>                PEM private key\n"
+      "  --max-connections <n>       accept cap (default 1024)\n"
+      "  --shutdown-grace-ms <n>     drain grace before forced close (default 5000)\n"
+      "  --heartbeat-timeout-ms <n>  idle timeout (default 45000)\n"
+      "  --config <file>             key = value config, flags win over file\n"
+      "  --version                   print version and exit\n"
+      "  --help                      this text\n",
+      UVPP_VERSION_STRING);
+}
+
+bool ReadFile(const std::string& path, std::string* out) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) return false;
+  *out = std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+  return true;
+}
+
+std::string Trim(std::string_view text) {
+  std::size_t begin = 0;
+  while (begin < text.size() && (text[begin] == ' ' || text[begin] == '\t')) ++begin;
+  std::size_t end = text.size();
+  while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\r')) --end;
+  return std::string(text.substr(begin, end - begin));
+}
+
+// 配置文件只支持 `key = value`，够运维写死节点身份与监听，不引 JSON 解析器。
+bool ApplyConfigLine(const std::string& line, Config* config, std::string* error) {
+  const std::string trimmed = Trim(line);
+  if (trimmed.empty() || trimmed[0] == '#') return true;
+  const std::size_t eq = trimmed.find('=');
+  if (eq == std::string::npos) {
+    *error = "config: missing '=' in: " + trimmed;
+    return false;
+  }
+  const std::string key = Trim(trimmed.substr(0, eq));
+  const std::string value = Trim(trimmed.substr(eq + 1));
+  auto assign = [&](std::string* field) {
+    *field = value;
+    return true;
+  };
+  auto number = [&](auto* field) {
+    char* end = nullptr;
+    const long long parsed = std::strtoll(value.c_str(), &end, 10);
+    if (end == value.c_str() || *end != '\0') return false;
+    *field = static_cast<typename std::remove_reference<decltype(*field)>::type>(parsed);
+    return true;
+  };
+  if (key == "node_id") return assign(&config->options.node_id);
+  if (key == "region") return assign(&config->options.region);
+  if (key == "listen") return assign(&config->listen);
+  if (key == "admin_listen") return assign(&config->admin_listen);
+  if (key == "wss_listen") return assign(&config->wss_listen);
+  if (key == "cert") return assign(&config->cert);
+  if (key == "key") return assign(&config->key);
+  if (key == "max_connections") return number(&config->options.max_connections);
+  if (key == "shutdown_grace_ms") return number(&config->options.shutdown_grace);
+  if (key == "heartbeat_timeout_ms") return number(&config->options.heartbeat_timeout);
+  *error = "config: unknown key: " + key;
+  return false;
+}
+
+bool ParseArgs(int argc, char** argv, Config* config, int* exit_code) {
+  std::vector<std::string> args(argv + 1, argv + argc);
+  // 先处理 --config，再让命令行覆盖文件：运维习惯「文件写默认、命令行改本次」。
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (args[i] != "--config" || i + 1 >= args.size()) continue;
+    std::string content;
+    if (!ReadFile(args[i + 1], &content)) {
+      std::fprintf(stderr, "uvppd: cannot read config %s\n", args[i + 1].c_str());
+      *exit_code = 1;
+      return false;
+    }
+    std::size_t begin = 0;
+    while (begin <= content.size()) {
+      const std::size_t end = content.find('\n', begin);
+      const std::string line = content.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+      std::string error;
+      if (!ApplyConfigLine(line, config, &error)) {
+        std::fprintf(stderr, "uvppd: %s\n", error.c_str());
+        *exit_code = 1;
+        return false;
+      }
+      if (end == std::string::npos) break;
+      begin = end + 1;
+    }
+  }
+
+  auto next = [&](std::size_t* i, const char* flag) -> const char* {
+    if (*i + 1 >= args.size()) {
+      std::fprintf(stderr, "uvppd: %s needs a value\n", flag);
+      return nullptr;
+    }
+    return args[++(*i)].c_str();
+  };
+  auto parse_ms = [](const char* text, std::chrono::milliseconds* out) {
+    char* end = nullptr;
+    const long long parsed = std::strtoll(text, &end, 10);
+    if (end == text || *end != '\0' || parsed < 0) return false;
+    *out = std::chrono::milliseconds(parsed);
+    return true;
+  };
+  auto parse_size = [](const char* text, std::size_t* out) {
+    char* end = nullptr;
+    const long long parsed = std::strtoll(text, &end, 10);
+    if (end == text || *end != '\0' || parsed < 0) return false;
+    *out = static_cast<std::size_t>(parsed);
+    return true;
+  };
+
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const std::string& arg = args[i];
+    if (arg == "--help" || arg == "-h") {
+      config->show_help = true;
+      return true;
+    }
+    if (arg == "--version") {
+      config->show_version = true;
+      return true;
+    }
+    if (arg == "--config") {
+      ++i;  // 已在上面读过
+      continue;
+    }
+    if (arg == "--node-id") {
+      const char* value = next(&i, "--node-id");
+      if (value == nullptr) return false;
+      config->options.node_id = value;
+      continue;
+    }
+    if (arg == "--region") {
+      const char* value = next(&i, "--region");
+      if (value == nullptr) return false;
+      config->options.region = value;
+      continue;
+    }
+    if (arg == "--listen") {
+      const char* value = next(&i, "--listen");
+      if (value == nullptr) return false;
+      config->listen = value;
+      continue;
+    }
+    if (arg == "--wss-listen") {
+      const char* value = next(&i, "--wss-listen");
+      if (value == nullptr) return false;
+      config->wss_listen = value;
+      config->wss_requested = true;
+      continue;
+    }
+    if (arg == "--admin-listen") {
+      const char* value = next(&i, "--admin-listen");
+      if (value == nullptr) return false;
+      config->admin_listen = value;
+      continue;
+    }
+    if (arg == "--cert") {
+      const char* value = next(&i, "--cert");
+      if (value == nullptr) return false;
+      config->cert = value;
+      continue;
+    }
+    if (arg == "--key") {
+      const char* value = next(&i, "--key");
+      if (value == nullptr) return false;
+      config->key = value;
+      continue;
+    }
+    if (arg == "--max-connections") {
+      const char* value = next(&i, "--max-connections");
+      if (value == nullptr || !parse_size(value, &config->options.max_connections)) return false;
+      continue;
+    }
+    if (arg == "--shutdown-grace-ms") {
+      const char* value = next(&i, "--shutdown-grace-ms");
+      if (value == nullptr || !parse_ms(value, &config->options.shutdown_grace)) return false;
+      continue;
+    }
+    if (arg == "--heartbeat-timeout-ms") {
+      const char* value = next(&i, "--heartbeat-timeout-ms");
+      if (value == nullptr || !parse_ms(value, &config->options.heartbeat_timeout)) return false;
+      continue;
+    }
+    std::fprintf(stderr, "uvppd: unknown argument: %s (try --help)\n", arg.c_str());
+    *exit_code = 1;
+    return false;
+  }
+  config->load_certificate = !config->cert.empty() || !config->key.empty();
+  if (config->load_certificate && (config->cert.empty() || config->key.empty())) {
+    std::fprintf(stderr, "uvppd: --cert and --key must be given together\n");
+    *exit_code = 1;
+    return false;
+  }
+  if (!config->listen.empty() && !config->load_certificate) {
+    std::fprintf(stderr, "uvppd: --listen requires --cert/--key (TLS/TCP only in this slice)\n");
+    *exit_code = 1;
+    return false;
+  }
+  if (config->wss_requested) {
+    // WSS 需要 WebSocket upgrade 前端（L9 后续切片）；这里显式拒绝，避免"配了却不监听"。
+    std::fprintf(stderr,
+                 "uvppd: --wss-listen is not wired yet (PLAN-SIGNALING L9 follow-up slice); "
+                 "run without it or use --listen\n");
+    *exit_code = 1;
+    return false;
+  }
+  return true;
+}
+
+Task<void> Reply(Connection& connection, int status, std::string content_type, std::string body) {
+  Response response;
+  response.status = status;
+  response.headers.Set("Content-Type", std::move(content_type));
+  response.headers.Set("Server", "uvppd/" UVPP_VERSION_STRING);
+  (void)co_await connection.WriteResponse(response, body);
+  co_return;
+}
+
+std::string HealthBody(const UvppdDaemon& daemon) {
+  const auto health = daemon.health();
+  const std::string phase(uvpp::signaling::AccessPhaseName(health.phase));
+  char buffer[256];
+  std::snprintf(buffer, sizeof(buffer),
+                "{\"status\":\"%s\",\"phase\":\"%s\",\"serving\":%s,\"connections\":%zu,"
+                "\"uptime_ms\":%llu,\"node_id\":\"%s\",\"version\":\"%s\"}\n",
+                health.status.c_str(), phase.c_str(),
+                health.serving ? "true" : "false", health.connections,
+                static_cast<unsigned long long>(health.uptime_ms), health.node_id.c_str(),
+                health.version.c_str());
+  return buffer;
+}
+
+Task<void> ServeAdmin(std::shared_ptr<Stream> stream, std::shared_ptr<UvppdDaemon> daemon) {
+  auto connection = uvpp::http::Connection::Create(std::move(stream));
+  if (connection == nullptr) co_return;
+  for (;;) {
+    auto request = co_await connection->ReadRequest();
+    if (!request) co_return;
+    if (request->method != Method::kGet && request->method != Method::kHead) {
+      co_await Reply(*connection, 405, "text/plain", "only GET/HEAD\n");
+    } else if (request->target == "/healthz" || request->target == "/readyz") {
+      const auto health = daemon->health();
+      const bool serving = request->target == "/healthz" ? health.status != "stopped" : health.serving;
+      co_await Reply(*connection, serving ? 200 : 503, "application/json", HealthBody(*daemon));
+    } else if (request->target == "/metrics") {
+      co_await Reply(*connection, 200, "text/plain; version=0.0.4", daemon->MetricsText());
+    } else {
+      co_await Reply(*connection, 404, "text/plain", "no such route\n");
+    }
+    if (!connection->keep_alive()) co_return;
+  }
+}
+
+Task<void> AdminAcceptLoop(std::shared_ptr<TcpListener> listener, std::shared_ptr<UvppdDaemon> daemon) {
+  for (;;) {
+    auto accepted = co_await listener->Accept();
+    if (!accepted) co_return;
+    (void)uvpp::Spawn(listener->loop(), ServeAdmin(*accepted, daemon));
+  }
+}
+
+Task<void> SignalingAcceptLoop(std::shared_ptr<TcpListener> listener, std::shared_ptr<TlsContext> tls,
+                               std::shared_ptr<UvppdDaemon> daemon) {
+  for (;;) {
+    auto accepted = co_await listener->Accept();
+    if (!accepted) co_return;
+    std::shared_ptr<Stream> stream = *accepted;
+    if (tls != nullptr) {
+      auto tls_stream = TlsStream::Create(stream, tls);
+      if (tls_stream == nullptr) {
+        stream->Close();
+        continue;
+      }
+      auto handshake = co_await tls_stream->Handshake();
+      if (!handshake) continue;  // 握手失败：TLS 层已关连接
+      stream = tls_stream;
+    }
+    (void)uvpp::Spawn(listener->loop(), daemon->AcceptStream(TransportType::kTlsTcp, std::move(stream)));
+  }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  Config config;
+  int exit_code = 0;
+  if (!ParseArgs(argc, argv, &config, &exit_code)) return exit_code == 0 ? 1 : exit_code;
+  if (config.show_help) {
+    PrintUsage();
+    return 0;
+  }
+  if (config.show_version) {
+    std::printf("%s\n", UVPP_VERSION_STRING);
+    return 0;
+  }
+
+  auto loop = Loop::Create();
+  if (!loop) {
+    std::fprintf(stderr, "uvppd: cannot create an event loop\n");
+    return 1;
+  }
+
+  std::shared_ptr<TlsContext> tls;
+  if (config.load_certificate) {
+    std::string certificate_pem;
+    std::string private_key_pem;
+    if (!ReadFile(config.cert, &certificate_pem) || !ReadFile(config.key, &private_key_pem)) {
+      std::fprintf(stderr, "uvppd: cannot read --cert/--key\n");
+      return 1;
+    }
+    TlsOptions tls_options;
+    tls_options.role = uvpp::TlsRole::kServer;
+    tls_options.alpn_protocols = {"uvpp-signal/1"};
+    int tls_error = 0;
+    tls = TlsContext::Create(tls_options, &tls_error);
+    if (tls == nullptr) {
+      std::fprintf(stderr, "uvppd: tls context: %s\n", uvpp::StrError(tls_error).c_str());
+      return 1;
+    }
+    if (const int loaded = tls->UseCertificatePem(certificate_pem, private_key_pem); loaded != 0) {
+      std::fprintf(stderr, "uvppd: load certificate: %s\n", uvpp::StrError(loaded).c_str());
+      return 1;
+    }
+  }
+
+  UvppdOptions options = std::move(config.options);
+  options.tls = tls;
+
+  auto authenticator = std::make_shared<MemoryAccessPeerAuthenticator>();
+
+  auto daemon_result = UvppdDaemon::Create(loop.get(), options, authenticator);
+  if (!daemon_result) {
+    std::fprintf(stderr, "uvppd: create daemon: %s\n", uvpp::StrError(daemon_result.error()).c_str());
+    return 1;
+  }
+  std::shared_ptr<UvppdDaemon> daemon = *daemon_result;
+
+  std::shared_ptr<TcpListener> signaling_listener;
+  if (!config.listen.empty()) {
+    const Endpoint parsed = Endpoint::FromString(config.listen.c_str());
+    if (!parsed.valid()) {
+      std::fprintf(stderr, "uvppd: bad --listen: %s\n", config.listen.c_str());
+      return 1;
+    }
+    auto listened = TcpListener::Listen(loop.get(), parsed);
+    if (!listened) {
+      std::fprintf(stderr, "uvppd: listen %s: %s\n", config.listen.c_str(),
+                   uvpp::StrError(listened.error()).c_str());
+      return 1;
+    }
+    signaling_listener = *listened;
+  }
+
+  std::shared_ptr<TcpListener> admin_listener;
+  if (!config.admin_listen.empty() && config.admin_listen != "off") {
+    const Endpoint parsed = Endpoint::FromString(config.admin_listen.c_str());
+    if (!parsed.valid()) {
+      std::fprintf(stderr, "uvppd: bad --admin-listen: %s\n", config.admin_listen.c_str());
+      return 1;
+    }
+    auto listened = TcpListener::Listen(loop.get(), parsed);
+    if (!listened) {
+      std::fprintf(stderr, "uvppd: admin listen %s: %s\n", config.admin_listen.c_str(),
+                   uvpp::StrError(listened.error()).c_str());
+      return 1;
+    }
+    admin_listener = *listened;
+    std::printf("uvppd: admin on %s\n", admin_listener->local_endpoint().ToString().c_str());
+  }
+
+  auto started = [&]() -> Task<void> {
+    auto start = co_await daemon->Start();
+    if (!start) {
+      std::fprintf(stderr, "uvppd: start: %s\n", uvpp::StrError(start.error()).c_str());
+      loop->Stop();
+      co_return;
+    }
+    daemon->InstallSignalHandlers();
+    if (signaling_listener != nullptr) {
+      std::printf("uvppd: signaling on %s (node %s)\n",
+                  signaling_listener->local_endpoint().ToString().c_str(),
+                  daemon->options().node_id.c_str());
+      (void)uvpp::Spawn(loop.get(),
+                        SignalingAcceptLoop(signaling_listener, tls, daemon));
+    } else {
+      std::printf("uvppd: running without a signaling listener (drain/metrics only)\n");
+    }
+    if (admin_listener != nullptr) {
+      (void)uvpp::Spawn(loop.get(), AdminAcceptLoop(admin_listener, daemon));
+    }
+    std::printf("uvppd: ready, version %s\n", UVPP_VERSION_STRING);
+    co_return;
+  };
+
+  (void)uvpp::Spawn(loop.get(), started());
+  loop->Run();
+
+  if (signaling_listener != nullptr) signaling_listener->Close();
+  if (admin_listener != nullptr) admin_listener->Close();
+  std::printf("uvppd: bye\n");
+  return 0;
+}

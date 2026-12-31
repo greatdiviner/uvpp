@@ -1,3 +1,25 @@
+## 7.8.0 — 2026-12-31
+
+### 信令：`uvppd` 可执行文件与运维面（PLAN-SIGNALING §14 L9 第二片）
+
+把 `signaling::UvppdDaemon` 从「可单测的对象」变成「可启动的进程」：`apps/uvppd`（`UVPP_BUILD_APPS`，默认跟随工具构建）。
+
+- **命令行 / 配置文件**：`--node-id`、`--region`、`--listen`、`--wss-listen`、`--admin-listen`、
+  `--cert`/`--key`、`--max-connections`、`--shutdown-grace-ms`、`--heartbeat-timeout-ms`、
+  `--config`（`key = value`，命令行覆盖文件）、`--version`、`--help`。
+- **TLS 监听**：读 PEM 证书链 + 私钥，`TlsContext` 角色设为 server、ALPN `uvpp-signal/1`；
+  `--listen` 不带证书直接拒绝启动，不留「明文监听」的坑。
+- **accept 流水线**：`TcpListener::Accept` →（可选）`TlsStream::Handshake` → `UvppdDaemon::AcceptStream`；
+  握手失败只丢该连接，不影响监听。
+- **运维面**：`--admin-listen` 起一个纯 HTTP 服务，`GET /healthz` 与 `/readyz` 回
+  `{"status","phase","serving","connections","uptime_ms","node_id","version"}`（`/readyz` 只在乎
+  `serving`，排空期返回 503），`GET /metrics` 直出 `MetricsText()` 的 Prometheus 文本。
+- **退出**：SIGTERM/SIGINT 走 `UvppdDaemon::Stop("sigterm")` 排空后关监听，进程退出码 0。
+- **未接线**：`--wss-listen` 显式拒绝（需要 WebSocket upgrade 前端，下一片）；Redis 会话/幂等/nonce 写路径、
+  compose 部署与整链压测仍未接。
+- **实测**：本机自签证书起 `127.0.0.1:18443` + `127.0.0.1:19101`，`/healthz` 200
+  `{"status":"ok","phase":"ACTIVE","serving":true,...}`，`/metrics` 输出 `uvppd_up 1`，
+  `SIGTERM` 后进程正常退出。
 ## 7.7.0 — 2026-12-31
 
 ### 日志性能：默认文本模板改为头文件内联渲染（默认文本 -21.5%、带 trace -24%）
@@ -26,7 +48,7 @@
   通用 `Sink::Write`（`TextFormatter::FormatDefaultFast`），逐行比较**去掉 23 字节时间戳后的其余
   字节**，要求完全相等（覆盖 400 字节长消息、空消息、含制表符消息、`INFO`/`WARN` 两级）。
 - **测试**：`log` 87/87、`log_template` 17/17、`log_route` 23/23。
->>>>>>> 028f919 (perf(log): render the default text template inline in the header (v7.4.0))
+
 
 ## 7.6.0 — 2026-12-31
 

@@ -157,6 +157,7 @@ endif()
 
 option(UVPP_BUILD_TESTS "Build the uvpp test suite" ${_uvpp_default_tools})
 option(UVPP_BUILD_EXAMPLES "Build the uvpp examples" ${_uvpp_default_tools})
+option(UVPP_BUILD_APPS "Build the uvppd daemon" ${_uvpp_default_tools})
 option(UVPP_BUILD_BENCHMARKS
   "Build the offline benchmarks (hit-rate traces, micro-benchmarks)" OFF)
 option(UVPP_INSTALL "Generate install and export rules" ON)
@@ -2181,6 +2182,10 @@ if(UVPP_BUILD_TESTS)
 
   add_test(NAME uvpp_tests COMMAND uvpp_tests)
   set_tests_properties(uvpp_tests PROPERTIES TIMEOUT 120)
+endif()
+
+if(UVPP_BUILD_APPS AND NOT CMAKE_CROSSCOMPILING)
+  add_subdirectory(apps)
 endif()
 
 if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)

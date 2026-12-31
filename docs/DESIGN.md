@@ -6371,3 +6371,13 @@ L2–L8 每批只交付「一个可单测的件」，没有回答「一个进程
 而这里只需要十几条 counter/gauge。`MetricsText()` 直接拼文本，`health()` 复用
 `AccessServer::stats()` 的原子快照，两者都可跨线程调用，接到 `/healthz` `/metrics` 只是两行
 HTTP handler 的事。`uvppd_up` 只在 serving 时为 1，滚动升级期间 `draining` 会让 LB 先摘流再关连接。
+
+### v7.8.0：`uvppd` 进程入口（L9 第二片）
+
+进程入口刻意做成「没有业务」：`apps/uvppd/main.cc` 只做参数解析、证书加载、监听绑定、accept 转发、
+`/healthz` `/readyz` `/metrics` 与信号接线。护栏、排空、指标全部留在 `UvppdDaemon` 里，因此同一套行为
+在单测和进程里只有一份实现；app 出错的空间被压到「地址写错、证书读不到」这类可诊断的启动期失败。
+
+两个细节值得记：**一**是 `--listen` 强制要求证书，因为这一片的监听只有 TLS/TCP，明文监听在信令面上
+没有合法用途；**二**是 `--wss-listen` 现在显式报错而不是静默忽略——配置了却不监听是最难排查的一类
+运维事故，宁可启动失败。
