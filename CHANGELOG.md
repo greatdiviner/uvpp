@@ -79,6 +79,42 @@ TLS/TCP 与 WSS 两条接入面，二者走**同一套**准入（逐帧 `Signali
 - **实测**：本机自签证书起 `127.0.0.1:18443` + `127.0.0.1:19101`，`/healthz` 200
   `{"status":"ok","phase":"ACTIVE","serving":true,...}`，`/metrics` 输出 `uvppd_up 1`，
   `SIGTERM` 后进程正常退出。
+
+## 7.10.1 — 2026-12-31
+
+### 修复：秒级文本时钟缓存的 TLS 声明缺失（多线程时间戳可能撕裂）
+
+7.7.0 引入的 `detail::FastTextClock`（秒级 `YYYY-MM-DD HH:MM:SS` + 毫秒文本缓存）在声明时漏掉了
+`thread_local`：写成 `inline UVPP_LOG_TLS FastTextClock g_fast_text_clock;`，而 `UVPP_LOG_TLS` 只带
+`tls_model("initial-exec")` 属性、本身不产生线程存储期。编译器在构建时以
+`-Wattributes: 'tls_model' attribute ignored because ... does not have thread storage duration` 明确
+报出该问题。后果是缓存被所有线程共享：多线程并发刷新时会竞争，写出**撕裂的时间戳字符串**
+（一半取自上一秒、一半取自下一秒），单线程 bench 与单线程用例都观察不到。
+
+- **修法**：改为 `inline UVPP_LOG_TLS thread_local FastTextClock g_fast_text_clock;`，与同文件其他
+  TLS 缓存（`g_fast_thread_id`、`g_fast_hot`、`g_context_depth`、`g_local_stats`）的写法一致；
+  构建后 `-Wattributes` 警告归零。
+- **回归**：`log` / `log_template` / `log_route` / `version` 组全绿；`real_default` 中位 13.24 ms，
+  与 7.7.0 的 13.47 ms 一致，修复不改变快路径成本。
+
+### 本批排除的优化方向（含量化理由）
+
+- **`zero_copy = true` 直写最终 `.log`（复测）**：7.3.0 之后自适应预留与"绝不写半行"判定已改变
+  前提，故在新版本复测。`real_default` 13.24 ms → `real_default_zc` 中位 **69.5 ms（+425%，约 5.2 倍）**，
+  6 轮全部落在 66.1–76.0 ms。原因是绕开 WAL 后每条记录直接对最终文件定位写、失去批量化，与历史结论
+  一致，**排除**（不新增开关默认值，仅保留既有显式选项）。
+- **目标日志文件 `mmap` 段 `MADV_POPULATE_WRITE` 预填充**：先量化页错误预算——200k×32B 全量仅
+  **1137 次 minor fault**（`ru_minflt`，majflt=0），按单次陷入 0.3 µs 估算上限约 0.34 ms，即总量
+  <3%，在上限上就低于 ±3–5% 噪声地板；8 轮交替 A/B 中位 14.13（未填充）vs 13.46 ms（填充），
+  同轮次配对 3 快 5 慢、且本机单轮散布达 12.4–21.5 ms，无法判定为正收益。**排除，实验代码已回退**。
+
+### 已知测试不稳定（待查，非本批引入）
+
+`log_route.flat_file_sink_enforces_lowered_quota_on_startup` 与
+`log_route.mmap_flat_layout_uses_flat_quota_and_archive` 在连续 6 次运行中出现 2 次失败（约 1/3 概率），
+两者都断言"启动时按新配额回收旧文件 → compressed/compress_failed 与 zip 计数"。
+单次重跑即可通过，疑为异步压缩队列与 `Flush()` 排空的观测点竞态，本批未修改该路径，留待专项修复。
+
 ## 7.7.0 — 2026-12-31
 
 ### 日志性能：默认文本模板改为头文件内联渲染（默认文本 -21.5%、带 trace -24%）

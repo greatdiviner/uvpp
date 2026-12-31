@@ -375,7 +375,7 @@ struct FastTextClock {
   char prefix[24] = {};
   std::size_t len = 0;
 };
-inline UVPP_LOG_TLS FastTextClock g_fast_text_clock;
+inline UVPP_LOG_TLS thread_local FastTextClock g_fast_text_clock;
 
 inline void FastPutTwo(char* d, unsigned v) noexcept {
   d[0] = static_cast<char>('0' + v / 10 % 10);
