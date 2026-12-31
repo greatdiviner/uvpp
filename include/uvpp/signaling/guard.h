@@ -306,6 +306,13 @@ class UVPP_API SignalingGuard {
   /// 上行租户包：先幂等、再序号；幂等命中/缺口/resync 都不执行业务。
   TenantGuardOutcome OnTenantPacket(std::string_view scope, const wire::TenantPacket& packet,
                                     std::uint64_t now_ms);
+  /// 只跑序号窗口这一段（幂等层交给别的实现时用）。
+  ///
+  /// 与 `OnTenantPacket` 的序号段语义完全一致，但**不**动幂等键：调用方拿到
+  /// `!process` 的结果后自己决定 `Abort` 还是保留。同步路径的 `OnTenantPacket`
+  /// 也是走这个函数，两边的 gap/resync/duplicate 判定因此不会漂移。
+  TenantGuardOutcome ObserveTenantSeq(std::string_view scope, std::uint64_t tenant_seq,
+                                      std::uint64_t now_ms);
   /// 业务成功后的收尾：落幂等结果。
   void CompleteTenantPacket(std::string_view client_msg_id, std::string result,
                             std::uint64_t now_ms);

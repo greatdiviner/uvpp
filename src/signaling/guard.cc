@@ -536,7 +536,23 @@ TenantGuardOutcome SignalingGuard::OnTenantPacket(std::string_view scope,
   }
 
   // 2) 序号窗口：缺口不执行业务，等上层补拉后重放。
-  outcome.seq = seq_.Observe(scope, packet.header.tenant_seq, now_ms);
+  TenantGuardOutcome seq_outcome = ObserveTenantSeq(scope, packet.header.tenant_seq, now_ms);
+  outcome.seq = seq_outcome.seq;
+  outcome.process = seq_outcome.process;
+  outcome.duplicate = seq_outcome.duplicate;
+  outcome.gap = seq_outcome.gap;
+  outcome.resync_required = seq_outcome.resync_required;
+  outcome.error = seq_outcome.error;
+  // 序号层判死（重复序号/缺口/resync/非法序号）时释放占位，让客户端能用同一 msg_id 重试。
+  if (!outcome.process && !msg_id.empty()) idempotency_->Abort(msg_id);
+  return outcome;
+}
+
+TenantGuardOutcome SignalingGuard::ObserveTenantSeq(std::string_view scope,
+                                                   std::uint64_t tenant_seq,
+                                                   std::uint64_t now_ms) {
+  TenantGuardOutcome outcome;
+  outcome.seq = seq_.Observe(scope, tenant_seq, now_ms);
   switch (outcome.seq.event) {
     case SeqEvent::kInOrder:
       outcome.process = true;
@@ -546,14 +562,12 @@ TenantGuardOutcome SignalingGuard::OnTenantPacket(std::string_view scope,
       outcome.process = false;
       outcome.duplicate = true;
       outcome.error.code = static_cast<std::uint32_t>(wire::ErrorCode::kUnspecified);
-      if (!msg_id.empty()) idempotency_->Abort(msg_id);
       return outcome;
     case SeqEvent::kGap:
       outcome.process = false;
       outcome.gap = true;
       outcome.error.code = static_cast<std::uint32_t>(wire::ErrorCode::kUnspecified);
       outcome.error.retryable = true;
-      if (!msg_id.empty()) idempotency_->Abort(msg_id);
       return outcome;
     case SeqEvent::kResyncRequired:
       outcome.process = false;
@@ -561,13 +575,11 @@ TenantGuardOutcome SignalingGuard::OnTenantPacket(std::string_view scope,
       outcome.error.code = static_cast<std::uint32_t>(wire::ErrorCode::kSessionInvalid);
       outcome.error.retryable = false;
       outcome.error.message = "resync required";
-      if (!msg_id.empty()) idempotency_->Abort(msg_id);
       return outcome;
     case SeqEvent::kInvalid:
       outcome.process = false;
       outcome.error.code = static_cast<std::uint32_t>(wire::ErrorCode::kProtocolVersionUnsupported);
       outcome.error.message = "invalid tenant_seq";
-      if (!msg_id.empty()) idempotency_->Abort(msg_id);
       return outcome;
   }
   return outcome;

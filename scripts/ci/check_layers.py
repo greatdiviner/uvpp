@@ -52,6 +52,7 @@ MODULES = {
         'signaling_cluster', 'signaling_negotiate', 'signaling_ops', 'signaling_policy',
         'signaling_query', 'signaling_race', 'signaling_router', 'signaling_transport',
         'signaling_wire', 'signaling_wire_proto', 'signaling_wss', 'store', 'redis_media',
+        'guard_async',
     ],
     'pcdn': [
         'block', 'cache_source', 'deploy_dispatcher', 'deploy_task', 'heat', 'pcdn_scheduler',

@@ -1111,5 +1111,24 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   不如把端口留在这里，下一片再把 guard 的调用点改成协程。
 - **测试**：`UVPP_REDIS=ON` 树 1458 tests / 0 failed（本批 +2）；默认树 1363 / 0。
   `check_layers`/`check_include_guards`/`check_public_api_style` 0 新增。
-- **下一片**：`SignalingGuard` 租户消息路径协程化（把本端口真正接进请求链路）、
-  跨节点踢线通道、`deploy/compose` 与整链压测。
+- **下一片（已落地，见第七片）**：跨节点踢线通道、`deploy/compose` 与整链压测。
+
+**L9 第七片落地记录（v7.16.3）**
+
+- 交付：`include/uvpp/signaling/guard_async.h`、`src/signaling/guard_async.cc`（进
+  `UVPP_SIGNALING_REDIS_SOURCES`）、`SignalingGuard::ObserveTenantSeq`、
+  `tests/unit/signaling/test_signaling_guard_async.cc`（4 项）。
+- **只协程化有 IO 的一段**：限流 / nonce / 序号窗口都是纯内存判定（微秒级），没有理由进协程。
+  `SignalingGuardAsync` 因此是适配器而不是 `SignalingGuard` 的替代品：幂等 `Begin()` 走异步端口，
+  序号判定仍然调 guard。这样"只做限流"的调用方不需要知道协程存在。
+- **判定只有一份**：`ObserveTenantSeq()` 从原 `OnTenantPacket` 里提出来，同步路径改为调它，
+  协程路径也调它。`kInOrder`/`kDuplicate`/`kGap`/`kResyncRequired`/`kInvalid` 五种结论
+  与 `error` 字段的填法因此不会在两条路上分叉——这是本轮最容易写错的地方，用"抽函数"消掉。
+- **fail-closed 是刻意的**：异步幂等的任何失败都回 `Result` 错误，绝不当"新消息"放行。
+  信令机制里重复执行一条租户消息的代价（重复扣费、重复投递）远大于一次 503。
+- **释放占位的位置**：序号层判死后立刻 `Abort`，且**先判定再释放**——释放失败只影响后续重试，
+  不影响本次结论；占位还有 30 s TTL 兜底，不需要在失败路径上重试。
+- **测试**：`UVPP_REDIS=ON` 树 1462 tests / 0 failed（本批 +4）；默认树 1363 / 0。
+  `check_layers` 把 `guard_async` 登记进 signaling 模块清单，0 新增违规。
+- **下一片**：`uvppd` 的租户消息分发（有了分发点才能把本适配器接进进程）、跨节点踢线通道、
+  `deploy/compose` 与整链压测。

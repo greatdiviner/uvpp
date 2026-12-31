@@ -1,3 +1,30 @@
+## 7.16.3 — 2026-12-31
+
+### 信令：租户包准入的协程版（`SignalingGuardAsync`，PLAN-SIGNALING §14 L9 第七片）
+
+第六片把 `sig:processed` 做成了异步端口，但没人用它——`SignalingGuard` 的租户包路径还是
+同步 `IdempotencyStore&`。这一片把那一段接上，同时**没有**把整个 guard 改成协程类。
+
+- **`SignalingGuardAsync`**（`include/uvpp/signaling/guard_async.h`，`UVPP_HAS_REDIS` 门控）：
+  `OnTenantPacket` / `CompleteTenantPacket` / `FailTenantPacket` 返回 `Task<Result<…>>`，
+  幂等走 `AsyncIdempotencyStore`，序号窗口仍由 `SignalingGuard` 判定。
+  语义与同步版逐条对齐：`process` / `duplicate` / `gap` / `resync_required` / `error`
+  （含 `kServerBusy` + `retry_after_ms`）。
+- **`SignalingGuard::ObserveTenantSeq(scope, seq, now_ms)`**：把序号窗口那一段单独暴露出来
+  （`kInOrder` / `kDuplicate` / `kGap` / `kResyncRequired` / `kInvalid`）。同步 `OnTenantPacket`
+  现在也走它——判定只有一份实现，同步和协程两条路不会漂移。
+- **为什么只把有 IO 的那一段协程化**：限流、nonce、序号都是纯内存微秒级判定，硬塞进协程
+  只会让"只做限流"的调用方也被迫进协程。Role 划分：guard 管判定，adapter 管 IO。
+- **fail-closed**：Redis 出错时 `OnTenantPacket` 回 `Result` 错误（`UV_EIO`），**不**当新消息放行——
+  宁可 503，也不能把同一条消息执行两遍。没有 `client_msg_id` 的包跳过幂等层，不因 Redis 故障被拒。
+- **缺口/重复/非法序号**：判定为"不执行"后立即异步 `Abort` 释放占位（异步失败不改变判定，
+  占位本身有 30 s TTL 兜底），客户端可用同一 `client_msg_id` 重试。
+- **单测**：新增 `tests/unit/signaling/test_signaling_guard_async.cc` 4 项（首次放行→提交→重放、
+  占位期 `kInFlight` + `retry_after_ms`、缺口释放占位后可重试、Redis 故障 fail-closed）。
+  `UVPP_REDIS=ON` 树 1462/0，默认树 1363/0。
+- **仍缺**：`uvppd` 里没有租户包分发点（租户消息由应用层 handler 处理），所以这一片
+  只到"库里有可用的协程准入"，进程侧接线要等租户消息分发落地。
+
 ## 7.15.3 — 2026-12-31
 
 ### 中英混排的 plain 段合并成一次批处理：真实记录 JSON 渲染 -24.7%，端到端 -20.7%

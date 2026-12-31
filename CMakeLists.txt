@@ -2048,6 +2048,7 @@ if(UVPP_BUILD_TESTS)
   # Redis 介质的用例整文件在 `#if UVPP_HAS_REDIS` 里，UVPP_REDIS=OFF 时是空单元。
   if(UVPP_REDIS)
     target_sources(uvpp_tests PRIVATE tests/unit/signaling/test_signaling_redis_media.cc)
+    target_sources(uvpp_tests PRIVATE tests/unit/signaling/test_signaling_guard_async.cc)
   endif()
   # v3.73 opt-in plugins: only compile the plugin test object when at least one
   # plugin switch is ON; all-OFF builds must not get an empty extra object.

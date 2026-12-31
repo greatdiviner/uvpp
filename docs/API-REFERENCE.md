@@ -3155,3 +3155,27 @@ if (!co_await idem->RememberNonce(nonce_hex, now_ms)) { /* replay */ }
 键与 TTL：`sig:processed:{client_msg_id}`（占位 30 s、提交后 24 h）、`sig:nonce:{hex}`（5 min）。
 `Begin` 是单脚本，两个并发同名请求只可能有一个拿到 `kNew`。**尚未接进 `SignalingGuard`**：
 guard 的租户消息路径是同步 `IdempotencyStore&`，接本端口需先把那条路径协程化。
+
+### 租户包准入的协程版（`include/uvpp/signaling/guard_async.h`，L9 第七片 v7.16.3）
+
+| 类型 / 方法 | 用途 |
+| --- | --- |
+| `SignalingGuardAsync(guard, idempotency)` | 适配器：幂等走 `AsyncIdempotencyStore`，序号仍由 `SignalingGuard` 判 |
+| `OnTenantPacket(scope, packet, now_ms)` | `Task<Result<TenantGuardOutcome>>`；Redis 故障 fail-closed |
+| `CompleteTenantPacket(id, result, now_ms)` / `FailTenantPacket(id)` | 业务成功落结果 / 失败释放占位 |
+| `SignalingGuard::ObserveTenantSeq(scope, seq, now_ms)` | 只跑序号窗口（同步路径与协程路径共用同一实现） |
+
+```cpp
+uvpp::signaling::SignalingGuard guard;                       // 限流 / nonce / 序号窗口
+auto idem = uvpp::signaling::RedisIdempotencyStore::Create(redis_client);
+uvpp::signaling::SignalingGuardAsync async(guard, idem);
+
+auto outcome = co_await async.OnTenantPacket(scope, packet, now_ms);
+if (!outcome) { /* UV_EIO：Redis 不可用 → 503，绝不放行 */ }
+else if (!outcome->process) {
+  // duplicate → 回放 outcome->idempotency.result；gap → 补拉；resync → 要求客户端 resync
+} else {
+  // 执行业务；成功 co_await async.CompleteTenantPacket(msg_id, ack, now_ms);
+  // 失败可重试 co_await async.FailTenantPacket(msg_id);
+}
+```

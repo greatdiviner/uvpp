@@ -30,3 +30,4 @@
 #include <uvpp/signaling/guard.h>
 #include <uvpp/signaling/uvppd_daemon.h>
 #include <uvpp/signaling/redis_media.h>
+#include <uvpp/signaling/guard_async.h>
