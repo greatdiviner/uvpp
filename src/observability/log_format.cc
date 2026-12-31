@@ -234,70 +234,85 @@ inline bool JsonChunkNeedsEscape(std::uint64_t w) noexcept {
   return false;
 }
 
-/// 从 `i`（保证 `s[i]` 是无需转义的 ASCII 普通字符）开始拷贝一段普通 ASCII，
-/// 返回停下的位置：8 字节块整块跳过，块命中特殊/高位字节才逐字节结算。
-/// 与 `AppendJsonUtf8Run` 一样独立成函数——两段都内联进主循环时，互相把对方的
-/// 寄存器/逃逸状态拖坏（实测 ASCII 1 KB 慢 8%，UTF-8 的收益也从 -66% 掉到 -58%）。
-std::size_t AppendJsonAsciiRun(Writer* out, std::string_view s, std::size_t i) noexcept {
-  std::size_t end = i + 1;
-  while (end + 8 <= s.size()) {
-    std::uint64_t chunk = 0;
-    std::memcpy(&chunk, s.data() + end, 8);
-    if (JsonChunkNeedsEscape(chunk)) break;
-    end += 8;
+/// 从 `i` 开始一次性写出「普通 ASCII + 合法 UTF-8」的连续段，返回停下的位置
+/// （停在需转义的 ASCII、控制字符或非法 UTF-8 码点上）。
+///
+/// 两件事必须同时满足：ASCII 段走 8 字节块跳（长 ASCII 消息不能退化成逐字节），
+/// 连续合法 UTF-8 码点合并成一次 `Append`（原先每码点一次 2–4 字节小串，1 KB 中文是
+/// 纯 ASCII 的 19 倍）。中英混排的真实日志会在两段之间来回切，若拆成两个函数，
+/// 每切一次就是一次重入；合成一个函数后整条 plain 段只调用一次。
+/// 校验 `s[pos]` 起的一个 UTF-8 码点（长度合法性、`0xC0` 续字节、过短编码、代理区、
+/// `> 0x10FFFF`），合法时给出字节数。纯整数运算，不碰 `Writer`。
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+inline bool Utf8Advance(std::string_view s, std::size_t pos, std::size_t* len_out) noexcept {
+  const unsigned char cb = static_cast<unsigned char>(s[pos]);
+  std::size_t len = 0;
+  std::uint32_t cp = 0;
+  if ((cb & 0xE0) == 0xC0) {
+    len = 2;
+    cp = cb & 0x1F;
+  } else if ((cb & 0xF0) == 0xE0) {
+    len = 3;
+    cp = cb & 0x0F;
+  } else if ((cb & 0xF8) == 0xF0) {
+    len = 4;
+    cp = cb & 0x07;
+  } else {
+    return false;
   }
-  while (end < s.size()) {
-    const unsigned char next = static_cast<unsigned char>(s[end]);
-    if (next < 0x20 || next >= 0x80 || next == '"' || next == '\\') break;
-    ++end;
+  if (pos + len > s.size()) return false;
+  for (std::size_t k = 1; k < len; ++k) {
+    const unsigned char cc = static_cast<unsigned char>(s[pos + k]);
+    if ((cc & 0xC0) != 0x80) return false;
+    cp = (cp << 6) | (cc & 0x3F);
   }
-  out->Append(s.substr(i, end - i));
-  return end;
+  const std::uint32_t min_cp = len == 2 ? 0x80u : (len == 3 ? 0x800u : 0x10000u);
+  if (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+  *len_out = len;
+  return true;
 }
 
-/// 从 `i`（保证 `s[i] >= 0x80`）开始写入一段 UTF-8：逐码点严格校验，连续合法码点
-/// 合并成一次 `Append`；遇到非法码点先吐合法前缀并返回非法位置，下一轮由调用方在其
-/// 位置吐 U+FFFD 并前进 1 字节（与原逐码点实现逐字节一致）。
-std::size_t AppendJsonUtf8Run(Writer* out, std::string_view s, std::size_t i) noexcept {
+std::size_t AppendJsonPlainRun(Writer* out, std::string_view s, std::size_t i) noexcept {
   std::size_t end = i;
-  while (end < s.size()) {
-    const unsigned char cb = static_cast<unsigned char>(s[end]);
-    if (cb < 0x80) break;  // ASCII 交回主循环
-    std::size_t len = 0;
-    std::uint32_t cp = 0;
-    if ((cb & 0xE0) == 0xC0) {
-      len = 2;
-      cp = cb & 0x1F;
-    } else if ((cb & 0xF0) == 0xE0) {
-      len = 3;
-      cp = cb & 0x0F;
-    } else if ((cb & 0xF8) == 0xF0) {
-      len = 4;
-      cp = cb & 0x07;
-    }
-    bool valid = len != 0 && end + len <= s.size();
-    if (valid) {
-      for (std::size_t k = 1; k < len; ++k) {
-        const unsigned char cc = static_cast<unsigned char>(s[end + k]);
-        if ((cc & 0xC0) != 0x80) {
-          valid = false;
+  for (;;) {
+    if (end >= s.size()) break;
+    if (static_cast<unsigned char>(s[end]) >= 0x80) {
+      // 连续 UTF-8：内层跑完整段（每码点一次薄校验），不回外层做 8 字节块判定——
+      // 否则纯中文消息会比原先逐码点实现更慢（实测 1 KB 中文 +72%）。
+      bool bad = false;
+      while (end < s.size() && static_cast<unsigned char>(s[end]) >= 0x80) {
+        std::size_t len = 0;
+        if (!Utf8Advance(s, end, &len)) {
+          bad = true;
           break;
         }
-        cp = (cp << 6) | (cc & 0x3F);
+        end += len;
       }
+      if (bad) break;
+      continue;
     }
-    if (valid) {
-      const std::uint32_t min_cp = len == 2 ? 0x80u : (len == 3 ? 0x800u : 0x10000u);
-      if (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) valid = false;
+    // ASCII：8 字节块整块跳过
+    while (end + 8 <= s.size()) {
+      std::uint64_t chunk = 0;
+      std::memcpy(&chunk, s.data() + end, 8);
+      if (JsonChunkNeedsEscape(chunk)) break;
+      end += 8;
     }
-    if (!valid) break;
-    end += len;
+    while (end < s.size()) {
+      const unsigned char cb = static_cast<unsigned char>(s[end]);
+      if (cb >= 0x80 || cb < 0x20 || cb == '"' || cb == '\\') break;
+      ++end;
+    }
+    if (end >= s.size()) break;
+    if (static_cast<unsigned char>(s[end]) < 0x80) break;  // 需转义的 ASCII，回主循环
   }
   if (end > i) {
     out->Append(s.substr(i, end - i));
     return end;
   }
-  out->Append("\xEF\xBF\xBD");  // 非法码点替换为 U+FFFD
+  out->Append("\xEF\xBF\xBD");  // 首字节就是非法 UTF-8：U+FFFD + 前进 1 字节
   return i + 1;
 }
 
@@ -306,13 +321,10 @@ void AppendJsonEscapedBody(Writer* out, std::string_view s) noexcept {
   std::size_t i = 0;
   while (i < s.size() && out->ok()) {
     const unsigned char c = static_cast<unsigned char>(s[i]);
-    // 分流：普通 ASCII 段 / UTF-8 段各走各的批处理，主循环只剩单字符转义。
-    if (c >= 0x20 && c < 0x80 && c != '"' && c != '\\') {
-      i = AppendJsonAsciiRun(out, s, i);
-      continue;
-    }
-    if (c >= 0x80) {
-      i = AppendJsonUtf8Run(out, s, i);
+    // 普通 ASCII 与所有高位字节（UTF-8 / 非法字节）都交给批处理函数：它返回时
+    // 停在"需转义的 ASCII / 控制字符 / 非法码点"上，由下面处理一个码点再继续。
+    if (c >= 0x20 && c != '"' && c != '\\') {
+      i = AppendJsonPlainRun(out, s, i);
       continue;
     }
     switch (c) {
