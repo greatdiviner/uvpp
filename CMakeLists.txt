@@ -2044,6 +2044,7 @@ if(UVPP_BUILD_TESTS)
     tests/unit/signaling/test_push_delivery.cc
     tests/unit/signaling/test_access_drain.cc
     tests/unit/signaling/test_signaling_guard.cc
+    tests/unit/signaling/test_tenant_dispatch.cc
     tests/unit/signaling/test_uvppd_daemon.cc)
   # Redis 介质的用例整文件在 `#if UVPP_HAS_REDIS` 里，UVPP_REDIS=OFF 时是空单元。
   if(UVPP_REDIS)

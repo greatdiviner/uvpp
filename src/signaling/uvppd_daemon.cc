@@ -4,6 +4,8 @@
 
 #include <uvpp/signaling/uvppd_daemon.h>
 
+#include <uvpp/signaling/tenant_dispatch.h>
+
 #include <uvpp/core/clock.h>
 #include <uvpp/core/coro_io.h>
 #include <uvpp/version.h>
@@ -44,6 +46,9 @@ std::string GeneratedNodeId(std::uint64_t seed) {
 struct UvppdDaemon::Impl {
   std::atomic<std::uint64_t> packets{0};
   std::atomic<std::uint64_t> conn_takeovers{0};
+  std::atomic<std::uint64_t> tenant_dispatched{0};
+  std::atomic<std::uint64_t> tenant_duplicate{0};
+  std::atomic<std::uint64_t> tenant_rejected{0};
   std::atomic<std::uint64_t> rate_limited{0};
   std::atomic<std::uint64_t> guard_server_limited{0};
   std::atomic<std::uint64_t> guard_tenant_limited{0};
@@ -69,6 +74,12 @@ Result<std::shared_ptr<UvppdDaemon>> UvppdDaemon::Create(
   guard_options.rate_limit = daemon->options_.rate_limit;
   guard_options.redaction_salt = daemon->options_.redaction_salt;
   daemon->guard_ = std::make_unique<SignalingGuard>(guard_options);
+#if UVPP_HAS_REDIS
+  if (daemon->options_.idempotency != nullptr) {
+    daemon->tenant_admission_ =
+        std::make_shared<SignalingGuardAsync>(*daemon->guard_, daemon->options_.idempotency);
+  }
+#endif
 
   AccessSessionOptions session_options;
   session_options.heartbeat_interval = daemon->options_.heartbeat_interval;
@@ -236,6 +247,11 @@ Task<void> UvppdDaemon::HandlePacket(std::shared_ptr<AccessConnection> connectio
     co_return;
   }
 
+  if (packet.header.type == wire::PacketType::kTenantMessage) {
+    co_await DispatchTenantPacket(std::move(connection), std::move(packet));
+    co_return;
+  }
+
   auto session = connection;
   const wire::PacketType type = packet.header.type;
   co_await sessions_->Handle(std::move(connection), std::move(packet));
@@ -245,6 +261,143 @@ Task<void> UvppdDaemon::HandlePacket(std::shared_ptr<AccessConnection> connectio
   (void)session;
   (void)type;
 #endif
+}
+
+namespace {
+
+/// 直接把 `wire::Error` 作为 `kError` 帧发出去（租户路径的回包形态）。
+void SendErrorReply(const std::shared_ptr<AccessConnection>& connection, const wire::Packet& request,
+                    wire::Error error) {
+  if (connection == nullptr) return;
+  error.request_id = request.header.request_id;
+  auto payload = wire::EncodeError(error);
+  if (!payload) return;
+
+  wire::Packet reply;
+  reply.header.version = wire::kProtocolVersion;
+  reply.header.type = wire::PacketType::kError;
+  reply.header.packet_id = 0;
+  reply.header.request_id = request.header.request_id;
+  reply.header.trace_id = request.header.trace_id;
+  reply.header.payload_encoding = wire::kPayloadProtobuf;
+  reply.payload = std::move(*payload);
+  (void)connection->SendPacket(reply, /*droppable=*/true);
+}
+
+wire::Error TenantRetryableError(std::string message) {
+  wire::Error error;
+  error.code = static_cast<std::uint32_t>(wire::ErrorCode::kUnspecified);
+  error.message = std::move(message);
+  error.retryable = true;
+  return error;
+}
+
+}  // namespace
+
+Task<void> UvppdDaemon::DispatchTenantPacket(std::shared_ptr<AccessConnection> connection,
+                                             wire::Packet packet) {
+  auto decoded = DecodeTenantRequest(packet);
+  if (!decoded) {
+    impl_->tenant_rejected.fetch_add(1, std::memory_order_relaxed);
+    SendErrorReply(connection, packet, TenantRetryableError("malformed tenant packet"));
+    co_return;
+  }
+
+  const wire::TenantPacket& tenant = *decoded;
+  // 序号窗口与幂等键的 scope：租户 + 对端（未注册时退化成连接号），避免不同 peer 的序号
+  // 互相推高窗口——`tenant_seq` 是 per-peer 单调序号。
+  std::string scope = tenant.header.tenant_id;
+  scope += '|';
+  if (connection != nullptr && !connection->peer_id().empty()) {
+    scope += connection->peer_id();
+  } else {
+    scope += "c";
+    scope += std::to_string(connection != nullptr ? connection->id() : 0);
+  }
+
+  const std::uint64_t now_ms = NowMillis();
+  TenantGuardOutcome outcome;
+#if UVPP_HAS_REDIS
+  if (tenant_admission_ != nullptr) {
+    auto admitted = co_await tenant_admission_->OnTenantPacket(scope, tenant, now_ms);
+    if (!admitted) {
+      // fail-closed：幂等存储不可用时不放行（否则重复投递会打穿业务），让客户端重试。
+      impl_->tenant_rejected.fetch_add(1, std::memory_order_relaxed);
+      SendErrorReply(connection, packet, TenantRetryableError("idempotency store unavailable"));
+      co_return;
+    }
+    outcome = std::move(*admitted);
+  } else
+#endif
+  {
+    outcome = guard_->OnTenantPacket(scope, tenant, now_ms);
+  }
+
+  if (!outcome.process) {
+    if (outcome.duplicate) {
+      impl_->tenant_duplicate.fetch_add(1, std::memory_order_relaxed);
+      auto reply = BuildTenantReply(packet, outcome, outcome.idempotency.result);
+      if (reply && connection != nullptr) (void)connection->SendPacket(*reply, true);
+      co_return;
+    }
+    impl_->tenant_rejected.fetch_add(1, std::memory_order_relaxed);
+    auto reply = BuildTenantReply(packet, outcome, std::string_view{});
+    if (reply && connection != nullptr) (void)connection->SendPacket(*reply, true);
+    co_return;
+  }
+
+  if (!options_.on_tenant_message) {
+    // 没有业务处理点：占位要立刻释放（否则 30 s 内同一 client_msg_id 全被当成 in-flight），
+    // 并回可重试错误——不静默丢包。
+#if UVPP_HAS_REDIS
+    if (tenant_admission_ != nullptr) {
+      (void)co_await tenant_admission_->FailTenantPacket(tenant.header.client_msg_id);
+    } else {
+      guard_->FailTenantPacket(tenant.header.client_msg_id);
+    }
+#else
+    guard_->FailTenantPacket(tenant.header.client_msg_id);
+#endif
+    impl_->tenant_rejected.fetch_add(1, std::memory_order_relaxed);
+    SendErrorReply(connection, packet, TenantRetryableError("tenant message not handled here"));
+    co_return;
+  }
+
+  auto handled = co_await options_.on_tenant_message(connection, tenant);
+  if (!handled) {
+#if UVPP_HAS_REDIS
+    if (tenant_admission_ != nullptr) {
+      (void)co_await tenant_admission_->FailTenantPacket(tenant.header.client_msg_id);
+    } else {
+      guard_->FailTenantPacket(tenant.header.client_msg_id);
+    }
+#else
+    guard_->FailTenantPacket(tenant.header.client_msg_id);
+#endif
+    impl_->tenant_rejected.fetch_add(1, std::memory_order_relaxed);
+    SendErrorReply(connection, packet, TenantRetryableError("tenant handler failed"));
+    co_return;
+  }
+
+#if UVPP_HAS_REDIS
+  if (tenant_admission_ != nullptr) {
+    auto committed = co_await tenant_admission_->CompleteTenantPacket(
+        tenant.header.client_msg_id, *handled, NowMillis());
+    if (!committed) {
+      // 业务已经跑完，只是幂等结果没落盘：仍回 ACK（客户端不必重放），但记一次拒绝指标。
+      impl_->tenant_rejected.fetch_add(1, std::memory_order_relaxed);
+    }
+  } else {
+    guard_->CompleteTenantPacket(tenant.header.client_msg_id, *handled, NowMillis());
+  }
+#else
+  guard_->CompleteTenantPacket(tenant.header.client_msg_id, *handled, NowMillis());
+#endif
+
+  impl_->tenant_dispatched.fetch_add(1, std::memory_order_relaxed);
+  auto reply = BuildTenantReply(packet, outcome, *handled);
+  if (reply && connection != nullptr) (void)connection->SendPacket(*reply, true);
+  co_return;
 }
 
 #if UVPP_HAS_REDIS
@@ -407,6 +560,12 @@ std::string UvppdDaemon::MetricsText() const {
   counter("uvppd_bytes_out", "outbound bytes", static_cast<double>(access_stats.bytes_out));
   counter("uvppd_packets", "packets handed to the session layer",
           static_cast<double>(impl_->packets.load(std::memory_order_relaxed)));
+  counter("uvppd_tenant_dispatched", "tenant frames handed to the application handler",
+          static_cast<double>(impl_->tenant_dispatched.load(std::memory_order_relaxed)));
+  counter("uvppd_tenant_duplicate", "tenant frames answered by idempotent replay",
+          static_cast<double>(impl_->tenant_duplicate.load(std::memory_order_relaxed)));
+  counter("uvppd_tenant_rejected", "tenant frames rejected before/without business handling",
+          static_cast<double>(impl_->tenant_rejected.load(std::memory_order_relaxed)));
   counter("uvppd_rate_limited", "frames rejected by the guard",
           static_cast<double>(impl_->rate_limited.load(std::memory_order_relaxed)));
   counter("uvppd_guard_limited_server", "server-tier rate limit hits",

@@ -34,11 +34,13 @@
 #include <uvpp/signaling/access_drain.h>
 #include <uvpp/signaling/access_session.h>
 #include <uvpp/signaling/guard.h>
+#include <uvpp/signaling/guard_async.h>
 #include <uvpp/signaling/redis_media.h>
 #include <uvpp/signaling/signaling_wire.h>
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -89,10 +91,22 @@ struct UVPP_API UvppdOptions {
   bool install_signals = true;
   bool include_sigint = true;
 
+  /// 租户上行消息（`PacketType::kTenantMessage`）的业务处理点。
+  ///
+  /// 返回值进 `Ack.message`，同时作为幂等回放的结果；回 `Result` 错误则回 `Error` 并释放
+  /// 占位（客户端可用同一 `client_msg_id` 重试）。为空 = 本进程不承载租户业务，租户包一律
+  /// 回 `Error{kUnspecified, retryable=true}`（fail-closed，不静默丢包）。
+  std::function<Task<Result<std::string>>(std::shared_ptr<AccessConnection>,
+                                          const wire::TenantPacket&)>
+      on_tenant_message;
+
 #if UVPP_HAS_REDIS
   /// `sig:conn` 连接身份注册表（UVPP_REDIS=ON 才有）。为空 = 不做接管/踢线，
   /// 行为与 L9 第一/二片完全一致。
   std::shared_ptr<RedisConnRegistry> conns;
+  /// `sig:processed` / `sig:nonce` 的异步端口；非空时租户包准入走协程版
+  /// `SignalingGuardAsync`（幂等往返不占 loop 线程），为空则走 `SignalingGuard` 的同步幂等。
+  std::shared_ptr<AsyncIdempotencyStore> idempotency;
 #endif
 };
 
@@ -170,6 +184,8 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
   std::unique_ptr<SignalingGuard> guard_;
   AccessLifecycle lifecycle_;
   AccessShutdownSignals signals_;
+  Task<void> DispatchTenantPacket(std::shared_ptr<AccessConnection> connection,
+                                  wire::Packet packet);
 #if UVPP_HAS_REDIS
   Task<void> AfterSessionPacket(std::shared_ptr<AccessConnection> connection,
                                 wire::PacketType type);
@@ -178,6 +194,9 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
   std::shared_ptr<ConnLease> lease_;
   /// loop 线程内使用：connection_id → peer_id（关连接时按 peer 释放租约）。
   std::map<std::uint64_t, std::string> leased_peer_;
+#endif
+#if UVPP_HAS_REDIS
+  std::shared_ptr<SignalingGuardAsync> tenant_admission_;
 #endif
   std::uint64_t started_ms_ = 0;
   bool started_ = false;

@@ -1,3 +1,31 @@
+## 7.17.0 — 2026-12-31
+
+### 信令：租户上行消息的进程内分发（PLAN-SIGNALING §14 L9 第八片）
+
+前七片把租户包的准入件做齐了（同步 guard、异步幂等端口、协程适配器），但真进程里没有投递点：
+`AccessSessionService::Handle` 对 `kTenantMessage` 不消费也不回包，包到会话层就消失。这一片补
+那个点，并把回包映射做成可单测的纯函数。
+
+- **`tenant_dispatch.h`**：`DecodeTenantRequest()`（类型/编码校验）与 `BuildTenantReply()`
+  （`process`/`duplicate` → `Ack`，`gap` → 可重试 `Error`，其余原样 `Error`）。两者都没有 IO，
+  单测直接断回包形态，不需要真实连接。
+- **`UvppdOptions::on_tenant_message`**：`Task<Result<std::string>>` 的业务投递点。返回值进
+  `Ack.message` 并作为幂等回放结果；失败则释放占位并回可重试 `Error`。没配回调时同样释放占位
+  并回可重试错误——不静默丢包。
+- **`UvppdOptions::idempotency`**（`UVPP_REDIS=ON`）：非空时 daemon 自建 `SignalingGuardAsync`，
+  租户包准入走协程（幂等往返不占 loop 线程）；为空走 `SignalingGuard` 同步幂等。两条路的序号
+  判定共用 `ObserveTenantSeq`。
+- **scope 取 `tenant_id|peer_id`**：`tenant_seq` 是 per-peer 序号，只按租户做 scope 会让不同
+  peer 互相推高窗口、造出假缺口（客户端被无故要求 resync）。
+- **`HandlePacket` 对 `kTenantMessage` 直接转 `DispatchTenantPacket`**，不再下沉会话层；
+  新增指标 `uvppd_tenant_dispatched` / `uvppd_tenant_duplicate` / `uvppd_tenant_rejected`。
+- **测试**：`tests/unit/signaling/test_tenant_dispatch.cc` 6 项（解码成功/类型不符/编码非法/
+  process 回 ACK/duplicate 回放/gap 回可重试错误）。默认树 1369 tests / 0 failed（+6），
+  `UVPP_REDIS=ON` 树 1468 / 0（+6）；`check_layers`（`tenant_dispatch` 已登记）、
+  `check_include_guards`（310 头）、`check_public_api_style`（0 新增）、`check_feature_macros` 全绿。
+- **未做**：跨节点踢线通道（`KickConnection` 仍只查本地连接表）；租户分发的端到端测试
+  （需要"握手 + 注册 + 租户包"夹具，现有 daemon 测试只有未注册心跳夹具）。
+
 ## 7.16.3 — 2026-12-31
 
 ### 信令：租户包准入的协程版（`SignalingGuardAsync`，PLAN-SIGNALING §14 L9 第七片）

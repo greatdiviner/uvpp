@@ -3125,6 +3125,30 @@ co_await lease->OnClosed(peer_id, connection_id);
 `uvppd_conn_release_skipped`。踢线只覆盖同节点（`UvppdDaemon::KickConnection` 走本地连接表），
 跨节点接管等对端心跳 `Touch` 失败后自行重注册。
 
+### 租户上行消息分发（`tenant_dispatch.h`，L9 第八片 v7.17.0）
+
+| 类型 / 函数 | 用途 | 签名要点 |
+| --- | --- | --- |
+| `DecodeTenantRequest(packet)` | 把 `kTenantMessage` 的外层帧解成 `wire::TenantPacket` | 类型不对 `UV_EINVAL`，payload 解不开 `UV_EPROTO` |
+| `BuildTenantReply(request, outcome, result)` | 准入结论 → 回包（`Ack` / `Error`） | `process`/`duplicate` → `Ack{code=0,message=result}`；`gap` → `Error{retryable=true}`；其余原样 `Error` |
+| `UvppdOptions::on_tenant_message` | 租户包的业务处理点 | `std::function<Task<Result<std::string>>(shared_ptr<AccessConnection>, const wire::TenantPacket&)>`；返回值进 ACK 并作为幂等回放结果 |
+| `UvppdOptions::idempotency`（`UVPP_HAS_REDIS`） | 异步幂等端口 | 非空时 daemon 自建 `SignalingGuardAsync`，租户包准入走协程；为空走 `SignalingGuard` 同步幂等 |
+| `UvppdDaemon::DispatchTenantPacket` | 进程内的四步接线 | 解 → 准入 → 交业务 → 回包；`HandlePacket` 对 `kTenantMessage` 直接转给它，不再下沉会话层 |
+
+```cpp
+UvppdOptions options;
+options.on_tenant_message = [](std::shared_ptr<AccessConnection> connection,
+                               const wire::TenantPacket& tenant)
+    -> Task<Result<std::string>> {
+  // tenant.header.client_msg_id / tenant_seq 已由 guard 去重与排序，这里只写业务。
+  co_return std::string("ok");
+};
+auto daemon = uvpp::signaling::UvppdDaemon::Create(loop, options, authenticator);
+```
+
+指标：`uvppd_tenant_dispatched`（交给业务并成功提交）、`uvppd_tenant_duplicate`（幂等回放）、
+`uvppd_tenant_rejected`（解码失败 / 缺口 / 无业务点 / 业务失败 / 幂等提交失败）。
+
 ### signaling 异步幂等与防重放（`redis_media.h`，L9 第六片 v7.15.0）
 
 | 类型 | 用途 | 关键方法 |

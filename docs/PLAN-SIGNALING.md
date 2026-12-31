@@ -1132,3 +1132,33 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   `check_layers` 把 `guard_async` 登记进 signaling 模块清单，0 新增违规。
 - **下一片**：`uvppd` 的租户消息分发（有了分发点才能把本适配器接进进程）、跨节点踢线通道、
   `deploy/compose` 与整链压测。
+
+**L9 第八片落地记录（v7.17.0）**
+
+- 交付：`include/uvpp/signaling/tenant_dispatch.h`、`src/signaling/tenant_dispatch.cc`（进
+  `UVPP_SIGNALING_SOURCES`）、`UvppdOptions::on_tenant_message`、`UvppdOptions::idempotency`、
+  `UvppdDaemon::DispatchTenantPacket`、三条 `uvppd_tenant_*` 指标、
+  `tests/unit/signaling/test_tenant_dispatch.cc`（6 项）。
+- **缺口在哪**：`AccessSessionService::Handle` 对 `kTenantMessage` 是明确的"不消费也不回包"
+  （会话层只做 Handshake/Register/Heartbeat）。于是租户包进进程后一路走到会话层就被丢掉，
+  客户端既拿不到 ACK 也拿不到错误——这是 L9 前半段一直没用起来的真正原因。
+- **分发点做成可选回调**：`UvppdOptions::on_tenant_message`（`Task<Result<std::string>>`）。
+  返回的字符串进 `Ack.message`，同时就是幂等回放的结果；返回错误 → 回可重试 `Error` 并释放占位。
+  没配回调时**不静默丢**：占位立刻释放（否则 30 s 内同一 `client_msg_id` 全被判 in-flight），
+  回 `Error{retryable=true}`。
+- **回包形状抽成纯函数**：`DecodeTenantRequest`（类型/编码校验）与 `BuildTenantReply`
+  （`process`→Ack、`duplicate`→Ack 回放、`gap`→可重试 Error、其它→原样 Error）都没有 IO，
+  所以能在没有真实连接的条件下逐条断言——进程外壳只剩"解 → 准入 → 交业务 → 回包"四步接线。
+- **准入走哪条路由装配决定**：配了 `idempotency`（`AsyncIdempotencyStore`）就建
+  `SignalingGuardAsync`，幂等往返不占 loop 线程；没配就走同步 `SignalingGuard`。
+  两条路的序号判定都是第七片抽出的 `ObserveTenantSeq`，结论一致。
+- **scope 的口径**：`tenant_id|peer_id`（未注册时退化成 `tenant_id|c<connection_id>`）。
+  `tenant_seq` 是 per-peer 序号，混用会把别人的序号推高窗口、造出假缺口。
+- **fail-closed 两处**：幂等端口报错 → 不放行（重复执行租户消息的代价大于一次 503）；
+  业务回调失败 → 释放占位后回可重试错误（客户端可用同一 `client_msg_id` 重发）。
+- **测试**：默认树 1369 tests / 0 failed（本批 +6）、`UVPP_REDIS=ON` 树 1468 / 0（本批 +6）。
+  `check_layers` 把 `tenant_dispatch` 登记进 signaling 模块清单，0 新增违规；
+  `check_include_guards` 310 头、`check_public_api_style` 0 新增、`check_feature_macros` 46 宏全绿。
+- **本片没做的**：跨节点踢线通道（`KickConnection` 仍只查本地连接表）、`deploy/compose` 与整链压测；
+  租户分发的**端到端**测试（需要"握手 + 注册 + 租户包"的连接夹具，目前 `test_uvppd_daemon.cc`
+  只有未注册的心跳夹具，补夹具是下一片的第一件事）。
