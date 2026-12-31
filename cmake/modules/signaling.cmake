@@ -25,6 +25,7 @@ set(UVPP_SIGNALING_SOURCES
 # UVPP_REDIS=OFF 时编译成空单元，不放任何 `uvpp::signaling::Redis*` 符号进归档。
 set(UVPP_SIGNALING_REDIS_SOURCES
   src/signaling/redis_media.cc
+  src/signaling/kick_channel.cc
   src/signaling/guard_async.cc
 )
 

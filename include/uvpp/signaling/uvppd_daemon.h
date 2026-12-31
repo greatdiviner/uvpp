@@ -35,6 +35,7 @@
 #include <uvpp/signaling/access_session.h>
 #include <uvpp/signaling/guard.h>
 #include <uvpp/signaling/guard_async.h>
+#include <uvpp/signaling/kick_channel.h>
 #include <uvpp/signaling/redis_media.h>
 #include <uvpp/signaling/signaling_wire.h>
 
@@ -107,6 +108,11 @@ struct UVPP_API UvppdOptions {
   /// `sig:processed` / `sig:nonce` 的异步端口；非空时租户包准入走协程版
   /// `SignalingGuardAsync`（幂等往返不占 loop 线程），为空则走 `SignalingGuard` 的同步幂等。
   std::shared_ptr<AsyncIdempotencyStore> idempotency;
+  /// 跨节点踢线发布端：接管到"前主在别的节点"时 `PUBLISH sig:kick`。为空 = 只计数不通知。
+  std::shared_ptr<KickPublisher> kick_publisher;
+  /// 跨节点踢线的订阅连接（pub/sub 模式，`UVPP_HAS_REDIS` 才有）。非空时 `Create()`
+  /// 用它建 `KickSubscriber`（回调直接打到本 daemon 的本地踢线），`Start()` 起消费循环。
+  std::shared_ptr<store::redis::Subscriber> kick_source;
 #endif
 };
 
@@ -191,7 +197,15 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
                                 wire::PacketType type);
   void OnConnectionClosed(std::uint64_t connection_id);
   void KickConnection(std::string_view previous_node, std::string_view previous_connection_id);
+  /// 只踢本节点上的连接（跨节点通知与本地接管共用这一段）。
+  void KickLocalConnection(std::string_view connection_key);
+  /// 订阅 `sig:kick` 并逐条消费；连接断开时返回。
+  Task<void> ServeKickChannel();
+  /// 把接管通知发到 `sig:kick`（fire-and-forget，失败只记账）。
+  Task<void> PublishKick(KickNotice notice);
   std::shared_ptr<ConnLease> lease_;
+  std::shared_ptr<KickPublisher> kick_publisher_;
+  std::shared_ptr<KickSubscriber> kick_subscriber_;
   /// loop 线程内使用：connection_id → peer_id（关连接时按 peer 释放租约）。
   std::map<std::uint64_t, std::string> leased_peer_;
 #endif

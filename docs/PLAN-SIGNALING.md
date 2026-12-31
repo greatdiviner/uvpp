@@ -1181,3 +1181,29 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 - **测试**：默认树 1372 tests / 0 failed（本批 +3），`UVPP_REDIS=ON` 树 1471 / 0（+3）。
   两棵树各跑了一次全量，`log_route.*` 两条已知偶发各自单跑均绿。
 - **下一片**：跨节点踢线通道（`KickConnection` 仍只查本地连接表）、`deploy/compose` 与整链压测。
+
+**L9 第十片落地记录（v7.18.3）**
+
+- 交付：`include/uvpp/signaling/kick_channel.h`、`src/signaling/kick_channel.cc`（进
+  `UVPP_SIGNALING_REDIS_SOURCES`）、`UvppdOptions::kick_publisher` / `kick_source`、
+  `UvppdDaemon::KickLocalConnection` / `PublishKick` / `ServeKickChannel`、
+  四条 `uvppd_kick_*` / `uvppd_conn_cross_node_takeovers` 指标、
+  `tests/unit/signaling/test_signaling_kick_channel.cc`（7 项）。
+- **缺口**：`KickConnection` 面对 `previous_node != self` 时只计数——旧连接在另一台机器上，
+  本地连接表里没有它，于是"接管成功"但两边都在跑同一个 peer，直到 45 s TTL 才自愈。
+- **通道选 pub/sub 而不是"每节点轮询 `sig:conn`"**：轮询要让每个节点按 45 s 窗口扫描全部
+  租户路由，规模上不成立；pub/sub 只在接管发生时产生一条消息，空闲零成本。代价是"没人订阅
+  就丢"，这在本场景可接受——没有订阅者的节点也就没有连接可踢。
+- **载荷自己编码，不用 JSON**：每个字段 `"<len>:<bytes>"` 串起来，二进制安全。这条通道最怕
+  "分隔符出现在值里"（`reason` 可能带 `|`、换行甚至 NUL），长度前缀把这类事故直接从格式上消掉；
+  反解还要求"正好读完"，多一个尾字节就判 `UV_EPROTO`——宁可丢一条脏消息，也不猜。
+- **解码失败不终止循环**：`KickSubscriber::Run()` 遇到脏载荷记 `dropped_` 后继续读。一条坏消息
+  让整节点的踢线通道停摆，是比丢一条通知严重得多的事故。
+- **目标节点过滤在订阅侧**：频道是全节点共享的（一条 `sig:kick`），通知里带 `node_id`，
+  订阅方只处理"自己的"或广播。若按节点分频道，节点上下线就要维护订阅表，收益不抵复杂度。
+- **发布是 fire-and-forget**：`PublishKick` 单独 spawn，失败只加 `uvppd_kick_published_failures`。
+  接管本身已经完成（`sig:conn` 已换主），发布失败不该阻断注册回包。
+- **本片没做**：`apps/uvppd` 的命令行接线（需要一条独占订阅态连接 `store::redis::Subscriber`，
+  与客户端连接的池化使用冲突，属部署层）；
+  `KickSubscriber::Run()` 的断线重连（返回 `UV_EOF` 让上层决定换连接/换节点）。
+- **测试**：默认树 1372 / 0、`UVPP_REDIS=ON` 树 1478 / 0（本批 +7）；五条 CI 校验全绿。

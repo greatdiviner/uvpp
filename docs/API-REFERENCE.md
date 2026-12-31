@@ -3125,6 +3125,21 @@ co_await lease->OnClosed(peer_id, connection_id);
 `uvppd_conn_release_skipped`。踢线只覆盖同节点（`UvppdDaemon::KickConnection` 走本地连接表），
 跨节点接管等对端心跳 `Touch` 失败后自行重注册。
 
+### 跨节点踢线通道（`kick_channel.h`，L9 第十片 v7.18.3）
+
+| 类型 / 函数 | 用途 | 签名要点 |
+| --- | --- | --- |
+| `KickNotice` | 一条接管通知 | `node_id`（空=广播）、`connection_id`、`peer_id`、`session_id`、`reason` |
+| `KickChannelName(keys)` | 频道名 | 默认 `sig:kick`；`keys.prefix` 可改前缀 |
+| `EncodeKickNotice` / `DecodeKickNotice` | 二进制安全编解码 | 每字段 `"<len>:<bytes>"`；反解必须正好读完，否则 `UV_EPROTO` |
+| `PlanKickPublish(notice, keys)` | `PUBLISH` 命令计划 | `command.argv = {"PUBLISH", channel, payload}` |
+| `KickPublisher` | 发布端 | `Create(client, keys)` / `CreateWithExecutor(executor, keys)`、`Publish(notice)` → 订阅者数 |
+| `KickSubscriber` | 订阅端 | `Create(subscriber, handler, keys)`、`Run(token)`；脏消息记 `dropped()` 后继续，`kind != kMessage` 跳过 |
+| `UvppdOptions::kick_publisher` / `kick_source` | daemon 接线 | 发布端发 `sig:kick`；订阅连接由 `Create()` 包成 `KickSubscriber`，回调打本节点 `KickLocalConnection` |
+
+指标：`uvppd_conn_cross_node_takeovers`、`uvppd_kick_published_failures`、`uvppd_kick_received`、
+`uvppd_kick_channel_errors`。
+
 ### 租户上行消息分发（`tenant_dispatch.h`，L9 第八片 v7.17.0）
 
 | 类型 / 函数 | 用途 | 签名要点 |

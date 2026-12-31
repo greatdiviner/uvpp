@@ -47,6 +47,10 @@ struct UvppdDaemon::Impl {
   std::atomic<std::uint64_t> packets{0};
   std::atomic<std::uint64_t> conn_takeovers{0};
   std::atomic<std::uint64_t> tenant_dispatched{0};
+  std::atomic<std::uint64_t> conn_cross_node{0};
+  std::atomic<std::uint64_t> kick_publish_failures{0};
+  std::atomic<std::uint64_t> kick_received{0};
+  std::atomic<std::uint64_t> kick_channel_errors{0};
   std::atomic<std::uint64_t> tenant_duplicate{0};
   std::atomic<std::uint64_t> tenant_rejected{0};
   std::atomic<std::uint64_t> rate_limited{0};
@@ -75,6 +79,18 @@ Result<std::shared_ptr<UvppdDaemon>> UvppdDaemon::Create(
   guard_options.redaction_salt = daemon->options_.redaction_salt;
   daemon->guard_ = std::make_unique<SignalingGuard>(guard_options);
 #if UVPP_HAS_REDIS
+  daemon->kick_publisher_ = daemon->options_.kick_publisher;
+  if (daemon->options_.kick_source != nullptr) {
+    // 回调直接打本 daemon：订阅端与 daemon 同寿命，这里用裸指针是安全的（无环、无锁）。
+    UvppdDaemon* raw = daemon.get();
+    auto subscribed = KickSubscriber::Create(
+        daemon->options_.kick_source, [raw](const KickNotice& notice) {
+          if (!notice.node_id.empty() && notice.node_id != raw->options_.node_id) return;
+          raw->impl_->kick_received.fetch_add(1, std::memory_order_relaxed);
+          raw->KickLocalConnection(notice.connection_id);
+        });
+    if (subscribed) daemon->kick_subscriber_ = *subscribed;
+  }
   if (daemon->options_.idempotency != nullptr) {
     daemon->tenant_admission_ =
         std::make_shared<SignalingGuardAsync>(*daemon->guard_, daemon->options_.idempotency);
@@ -155,6 +171,9 @@ Task<Result<void>> UvppdDaemon::Start() {
     if (!installed) co_return Error(installed.error());
   }
   (void)Spawn(loop_, ServeUntilStopped());
+#if UVPP_HAS_REDIS
+  if (kick_subscriber_ != nullptr) (void)Spawn(loop_, ServeKickChannel());
+#endif
   co_return Result<void>{};
 }
 
@@ -433,6 +452,21 @@ std::uint64_t ParseConnectionKey(std::string_view key) {
 
 }  // namespace
 
+Task<void> UvppdDaemon::PublishKick(KickNotice notice) {
+  if (kick_publisher_ == nullptr) co_return;
+  auto published = co_await kick_publisher_->Publish(notice);
+  if (!published) impl_->kick_publish_failures.fetch_add(1, std::memory_order_relaxed);
+  co_return;
+}
+
+Task<void> UvppdDaemon::ServeKickChannel() {
+  if (kick_subscriber_ == nullptr) co_return;
+  auto ran = co_await kick_subscriber_->Run();
+  // 订阅端断线（`UV_EOF`）不重连：重连策略属于部署层（换节点 / 换连接），本层只报告。
+  if (!ran) impl_->kick_channel_errors.fetch_add(1, std::memory_order_relaxed);
+  co_return;
+}
+
 Task<void> UvppdDaemon::AfterSessionPacket(std::shared_ptr<AccessConnection> connection,
                                            wire::PacketType type) {
   if (lease_ == nullptr || connection == nullptr) co_return;
@@ -471,9 +505,22 @@ void UvppdDaemon::OnConnectionClosed(std::uint64_t connection_id) {
 
 void UvppdDaemon::KickConnection(std::string_view previous_node,
                                  std::string_view previous_connection_id) {
-  // 只有「前主也在本节点」才踢得动：跨节点的接管要靠节点间转发，本片不做。
-  if (!previous_node.empty() && previous_node != options_.node_id) return;
-  const std::uint64_t id = ParseConnectionKey(previous_connection_id);
+  if (!previous_node.empty() && previous_node != options_.node_id) {
+    // 前主在别的节点：本地连接表里不会有它。有发布端就发一条 `sig:kick` 让那个节点自己踢。
+    impl_->conn_cross_node.fetch_add(1, std::memory_order_relaxed);
+    if (kick_publisher_ == nullptr || previous_connection_id.empty()) return;
+    KickNotice notice;
+    notice.node_id = std::string(previous_node);
+    notice.connection_id = std::string(previous_connection_id);
+    notice.reason = "takeover";
+    (void)Spawn(loop_, PublishKick(std::move(notice)));
+    return;
+  }
+  KickLocalConnection(previous_connection_id);
+}
+
+void UvppdDaemon::KickLocalConnection(std::string_view connection_key) {
+  const std::uint64_t id = ParseConnectionKey(connection_key);
   if (id == 0) return;
   auto old = access_->connections().Find(id);
   if (old == nullptr) return;
@@ -591,6 +638,14 @@ std::string UvppdDaemon::MetricsText() const {
             static_cast<double>(lease_stats.touch_misses));
     counter("uvppd_conn_release_skipped", "disconnects that left a newer route in place",
             static_cast<double>(lease_stats.release_skipped));
+    counter("uvppd_conn_cross_node_takeovers", "takeovers whose previous owner sits on another node",
+            static_cast<double>(impl_->conn_cross_node.load(std::memory_order_relaxed)));
+    counter("uvppd_kick_published_failures", "sig:kick publishes that failed",
+            static_cast<double>(impl_->kick_publish_failures.load(std::memory_order_relaxed)));
+    counter("uvppd_kick_received", "sig:kick notices that targeted this node",
+            static_cast<double>(impl_->kick_received.load(std::memory_order_relaxed)));
+    counter("uvppd_kick_channel_errors", "sig:kick subscription loop exited with an error",
+            static_cast<double>(impl_->kick_channel_errors.load(std::memory_order_relaxed)));
   }
 #endif
   return text;

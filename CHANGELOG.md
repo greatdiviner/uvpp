@@ -1,3 +1,27 @@
+## 7.18.3 — 2026-12-31
+
+### 信令：跨节点踢线通道（PLAN-SIGNALING §14 L9 第十片）
+
+`KickConnection` 此前只踢得动本节点上的旧连接：`previous_node != self` 时只计数，于是"接管成功"
+但两台机器上都在跑同一个 peer，直到 45 s TTL 自愈。这一片补那条通道。
+
+- **`kick_channel.h`**：`KickNotice`（node/connection/peer/session/reason）、
+  `KickChannelName()`（默认 `sig:kick`）、`EncodeKickNotice()`/`DecodeKickNotice()`
+  （每字段 `"<len>:<bytes>"`，二进制安全；反解要求正好读完，尾随字节 → `UV_EPROTO`）、
+  `PlanKickPublish()`（`PUBLISH` argv，单测断言用）、`KickPublisher`（`Create`/`CreateWithExecutor`、
+  `Publish()` 返回订阅者数）、`KickSubscriber`（`Create` + `Run()` 循环消费，脏消息记 `dropped_`
+  后继续，`kind != kMessage` 跳过）。
+- **`UvppdOptions::kick_publisher` / `kick_source`**：接管到"前主在别的节点"时 `PUBLISH sig:kick`；
+  给了订阅连接就由 `Create()` 建 `KickSubscriber`（回调直接打本 daemon 的本地踢线），
+  `Start()` 起消费循环。目标节点过滤在订阅侧做（广播式频道 + `node_id` 比对）。
+- **发布是 fire-and-forget**：`PublishKick` 单独 spawn，失败只记账——接管本身已经完成，
+  发布失败不该阻断注册回包。新增指标 `uvppd_conn_cross_node_takeovers`、
+  `uvppd_kick_published_failures`、`uvppd_kick_received`、`uvppd_kick_channel_errors`。
+- **测试**：`test_signaling_kick_channel.cc` 7 项（频道名、往返、分隔符/NUL 安全性、截断与尾随
+  字节拒绝、`PUBLISH` argv、订阅者数、空 `connection_id` 拒绝）。默认树 1372 / 0，
+  `UVPP_REDIS=ON` 树 1478 / 0（+7）；五条 CI 校验全绿。
+- **未做**：`apps/uvppd` 命令行接线（需要一条独占订阅态连接）与 `KickSubscriber::Run()` 的断线重连。
+
 ## 7.18.2 — 2026-12-31
 
 ### UTF-8 三字节码点特化：中文渲染 -16.4%，真实 FileSink 端到端 -9.3%
