@@ -248,6 +248,19 @@ __attribute__((always_inline))
 #endif
 inline bool Utf8Advance(std::string_view s, std::size_t pos, std::size_t* len_out) noexcept {
   const unsigned char cb = static_cast<unsigned char>(s[pos]);
+  // 3 字节码点（中文日志的绝对常态）特化：省掉统一分支里的 `min_cp` 计算与一次范围比较，
+  // 只保留这条路径真正需要的两项边界——过长编码只可能出现在 `E0 80..9F`，
+  // 代理区只可能出现在 `ED A0..BF`，其余 `E1..EF + 续字节 + 续字节` 必然是合法码点。
+  if ((cb & 0xF0) == 0xE0) {
+    if (pos + 3 > s.size()) return false;
+    const unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+    const unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
+    if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+    if (__builtin_expect(cb == 0xE0, 0) && b1 < 0xA0) return false;
+    if (__builtin_expect(cb == 0xED, 0) && b1 >= 0xA0) return false;
+    *len_out = 3;
+    return true;
+  }
   std::size_t len = 0;
   std::uint32_t cp = 0;
   if ((cb & 0xE0) == 0xC0) {
