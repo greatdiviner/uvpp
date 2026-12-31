@@ -1,3 +1,24 @@
+## 6.6.0 — 2026-12-31
+
+### 日志性能：统计计数改走每线程槽，消除多线程写入时的缓存行冲突
+
+上一批把单线程成本压到地板后，换维度查多线程：两个线程往同一个 `Logger` 写日志，反而比单线程**慢一倍**。
+定位到 `Logger::LogSlow` 里每条的 `written_.fetch_add` / `failed_.fetch_add` —— 单点 `atomic` 与 `level_`/`sink_`
+同处一条缓存行，两个核来回抢所有权。
+
+- **改为每线程统计槽**：`LogSlow` 的两处计数改为 `detail::FastStatAdd(this, ok)`，它按线程分配独立
+  `FastStatSlot`（`alignas(64)`），各核只写自己那条缓存行；`stats()` 本来就通过 `FastStatCollect` 汇总
+  该 `Logger` 的全部槽，因此数值仍精确、`ResetStats()` 也覆盖所有槽。
+- **基准（200k×32B、2 vCPU、每轮前清空 `/dev/shm/lb-opt-*`、同一二进制交替 A/B、3 组中位）**：
+  - 纯 Logger 层（`Sink` 为空实现，绕开格式化）：1 线程 10.9 ms → **9.6 ms（-12%）**；
+    2 线程 23.7 ms → **11.2 ms（-53%）**，从“比单线程慢一倍”变成与单线程持平；
+  - 全链路 JSON `minimal`：2 线程 23.4 ms → 22.1 ms；全链路默认文本：18.4 ms → 17.5 ms（均在噪声内）。
+- **全链路为什么没跟着变快**：这两条路径的竞争点在 `FileSink` 的写锁与 WAL 预留，不在计数。要让全链路
+  也接近 2× 扩展，需要把 WAL 拆成每线程分段（涉及崩溃恢复重放顺序与不丢行语义），属于结构性改动，单列后续。
+- **测试**：`log` 82/82（新增 `stats_are_exact_across_threads`：4 线程各 5000 条后 `stats().written`
+  等于 20000、`MemorySink` 收满、`ResetStats()` 归零）、`log_template` 17/17、`log_route` 23/23、
+  `coro` 44/44、`version` 12/12。
+
 ## 6.5.0 — 2026-12-31
 
 ### 日志性能：活动 trace 的记录复用 TLS Record、`trace_id` 渲染不再每行分配

@@ -4,6 +4,8 @@
 
 #include <atomic>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <uvpp/observability/log.h>
 #include <uvpp/uvpp.h>
@@ -28,6 +30,27 @@ struct FailingSink final : Sink {
 };
 
 }  // namespace
+
+UVPP_TEST(log, stats_are_exact_across_threads) {
+  // 统计改为每线程槽后，多线程写入的 written 必须精确等于所有线程的条数之和。
+  MemorySink sink;
+  Logger logger(Level::kInfo, &sink);
+  constexpr int kThreads = 4;
+  constexpr int kPerThread = 5000;
+  std::vector<std::thread> pool;
+  for (int t = 0; t < kThreads; ++t) {
+    pool.emplace_back([&logger, t]() {
+      for (int i = 0; i < kPerThread; ++i) logger.Info("mt.stats", "m");
+      (void)t;
+    });
+  }
+  for (auto& th : pool) th.join();
+  CHECK_EQ(logger.stats().written,
+           static_cast<std::uint64_t>(kThreads) * static_cast<std::uint64_t>(kPerThread));
+  CHECK_EQ(sink.size(), static_cast<std::size_t>(kThreads) * kPerThread);
+  logger.ResetStats();
+  CHECK_EQ(logger.stats().written, std::uint64_t{0});
+}
 
 UVPP_TEST(log, levels_filter_and_stats) {
   MemorySink memory;

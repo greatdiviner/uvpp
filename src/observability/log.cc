@@ -685,11 +685,9 @@ int Logger::LogSlow(Level level, std::string_view tag, std::string_view message,
           ctx.logger_name.empty() ? std::string_view("uvpp") : ViewOrEmpty(ctx.logger_name);
       cached.fields = {};
       const int rc = sink->Write(cached);
-      if (rc == 0) {
-        written_.fetch_add(1, std::memory_order_relaxed);
-      } else {
-        failed_.fetch_add(1, std::memory_order_relaxed);
-      }
+      // 走每线程统计槽：单条一次全局 atomic 在多线程下会因同一条缓存行来回失效，
+      // 实测两个线程写同一 Logger 时反而比单线程慢一倍。
+      detail::FastStatAdd(this, rc == 0);
       return rc;
     }
   }
@@ -762,11 +760,7 @@ int Logger::LogSlow(Level level, std::string_view tag, std::string_view message,
   }
 
   const int rc = sink->Write(record);
-  if (rc == 0) {
-    written_.fetch_add(1, std::memory_order_relaxed);
-  } else {
-    failed_.fetch_add(1, std::memory_order_relaxed);
-  }
+  detail::FastStatAdd(this, rc == 0);
   return rc;
 }
 
