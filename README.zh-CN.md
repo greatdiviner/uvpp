@@ -126,6 +126,7 @@ int main() {
 `uvpp::log` 是内置在同一库中的结构化、崩溃安全日志模块，不引入额外运行时依赖：
 
 - **结构化记录与上下文**：`Record` 携带级别、时间戳、线程/进程身份、源码位置、trace/span/request/node 字段与结构化 KV；`Field(...)`、`ContextScope` 与 `ScopedField` 让结构化日志一行写完，每条记录可渲染为文本或 NDJSON/OTel JSON；JSON 格式器还提供 `lean` 精简开关，省略进程恒定的 `pid`/`tid`/`process`/`logger`，单条记录体积约减少四分之一，200k×32B 基准中 JSON 写入时间快 27%；`minimal` 预设更进一步（去掉 `service`/`env`/`host`、调用点位置、`severity_number`、空 `attributes` 以及 `attributes` 内重复的外层字段），带完整上下文的记录 JSON 写入从 149.1 ms 降到 50.1 ms。
+- **`attributes` 不再重复外层字段**：`attributes_dedup` 默认开启（`JsonFormatterOptions::attributes_dedup` 与 `FileSink::Options::json_attributes_dedup` 两处），JSON 格式器不再把 `tag`/`process`/`logger`/`service`/`env`/`host`/`request_id`/`node_id` 在 `attributes` 里再写一遍，`attributes` 只承载调用方自带的结构化字段；只算渲染的口径是 340.5 → 169.8 ns/条（-50%），200k×32B 基准中 JSON 写入 80.1 → 62.0 ms（-22.6%）。任一把开关设回 `false` 即恢复旧形态。剩下的是每个字符串字段约 21 ns 的固定开销，因此把外层字段的多次 `append` 合并实测 +4.3%、跳过转义扫描实测 -1.8%（在噪声内），两项都已回退并记录在 [`CHANGELOG.md`](CHANGELOG.md) 7.15.1。
 - **默认模板内联渲染**：`{timestamp} [{level}] [{tag}] {message}` 这条最常用的模板在头文件里直接渲染——一次算总长、一次容量检查，时间戳按秒缓存 19 字节前缀，级别与 tag 按位置写入，不再经历一次跨 TU 的函数指针调用与逐段容量检查；200k 行基准里默认文本 17.16 ms → 13.47 ms（-21.5%），带 trace 17.42 ms → 13.25 ms（-24%），且与通用渲染逐字节一致。
 - **绝不写半行**：每线程 WAL 的空间预检按上一条真实长度预留，渲染容量始终夹到剩余配额；一旦文本 formatter 的软上限被击穿（会按字符边界截断），快路径直接判失败、回落通用路径去轮转，而不是把截断后的半行落盘。
 - **有 trace 也不掉快路径**：默认文本模板不含 trace/span 位，所以只要 formatter 是默认模板，带活动 trace 的记录同样走"格式化直写 WAL"，不再构造 272 字节 `Record` 再拷贝；200k 行基准里带 trace 的默认文本 22.3 ms → 16.05 ms（-28%），从"比无 trace 多 45%"降到"多 6%"。
