@@ -1484,6 +1484,122 @@ inline std::string_view JsonTailBlock(Writer* scratch, std::uint32_t pid, std::u
   return {};
 }
 
+void AppendJsonStringFieldLiteral(Writer* out, std::string_view prequoted_key,
+                                  std::string_view value, bool* first, bool include_empty,
+                                  bool redact, bool sensitive_key = false) noexcept;
+
+/// 中间稳定字段段：`span_id`/`parent_span_id`/`request_id`/`node_id`/`service`/`env`/`host`。
+/// 稳态下这些值在同一条链路上完全不变（每条日志都要输出，但内容与上一条逐字节相同），
+/// 缓存整段渲染结果后每条只需一次 `Append`，省掉 5~7 个键的 key 追加与值转义扫描。
+/// 命中判定先用指针+长度（绝大多数「值真的变了」的情况在这里就退出，几乎零成本），
+/// 指针相同时再做内容 `memcmp`，确保原地改写（同一缓冲换内容）不会复用旧字节。
+struct JsonStableMid {
+  struct Ref {
+    const char* p = nullptr;
+    std::size_t n = 0;
+  };
+  const void* owner = nullptr;  // 不同 formatter（不同 options）不共用缓存
+  bool include_empty = false;
+  bool drop_deployment = false;
+  bool valid = false;
+  // 自适应旁路：值真的每条都变（例如每个请求换一次 request_id）时，
+  // 连续 4 次未命中就停用缓存 4096 条，直接走原来的逐字段渲染，
+  // 保证「动态字段」场景不会为缓存多付一次中间缓冲拷贝。
+  std::uint32_t misses = 0;
+  std::uint32_t skip = 0;
+  Ref refs[7];
+  char buf[768];
+  std::size_t len = 0;
+};
+inline UVPP_LOG_TLS thread_local JsonStableMid g_json_mid;
+
+inline bool JsonMidRefMatches(const JsonStableMid::Ref& r, std::string_view v) noexcept {
+  if (r.n != v.size()) return false;
+  if (r.n == 0) return true;
+  if (r.p != v.data()) return false;
+  return std::memcmp(r.p, v.data(), r.n) == 0;
+}
+
+/// 逐字段直写中间稳定段（缓存不可用时的等价实现）。
+inline bool AppendJsonMidDirect(Writer* w, const std::string_view (&vals)[7],
+                                const JsonFormatterOptions& opt) noexcept {
+  bool first = false;
+  AppendJsonStringFieldLiteral(w, "\"span_id\":", vals[0], &first, opt.include_empty, false);
+  AppendJsonStringFieldLiteral(w, "\"parent_span_id\":", vals[1], &first, opt.include_empty,
+                               false);
+  AppendJsonStringFieldLiteral(w, "\"request_id\":", vals[2], &first, opt.include_empty, false);
+  AppendJsonStringFieldLiteral(w, "\"node_id\":", vals[3], &first, opt.include_empty, false);
+  if (!opt.drop_deployment) {
+    AppendJsonStringFieldLiteral(w, "\"service\":", vals[4], &first, opt.include_empty, false);
+    AppendJsonStringFieldLiteral(w, "\"env\":", vals[5], &first, opt.include_empty, false);
+    AppendJsonStringFieldLiteral(w, "\"host\":", vals[6], &first, opt.include_empty, false);
+  }
+  return !first;
+}
+
+/// 追加中间稳定段；返回是否有字段真正写出（调用方据此维护 `first`）。
+inline bool AppendJsonStableMidFields(Writer* w, const void* owner, const Record& record,
+                                      const JsonFormatterOptions& opt) noexcept {
+  const std::string_view vals[7] = {record.span_id,           record.parent_span_id,
+                                    record.request_id,        record.node_id,
+                                    record.service_name,      record.env,
+                                    record.host};
+  JsonStableMid& c = g_json_mid;
+  if (__builtin_expect(c.skip != 0, 0)) {
+    --c.skip;
+    return AppendJsonMidDirect(w, vals, opt);
+  }
+  if (__builtin_expect(c.valid && c.owner == owner && c.include_empty == opt.include_empty &&
+                           c.drop_deployment == opt.drop_deployment,
+                       1)) {
+    bool hit = true;
+    for (int i = 0; i < 7; ++i) {
+      if (!JsonMidRefMatches(c.refs[i], vals[i])) {
+        hit = false;
+        break;
+      }
+    }
+    if (__builtin_expect(hit, 1)) {
+      c.misses = 0;
+      if (c.len != 0) w->Append(std::string_view(c.buf, c.len));
+      return c.len != 0;
+    }
+  }
+  if (++c.misses >= 4) {
+    c.misses = 0;
+    c.skip = 4096;
+    c.valid = false;
+  }
+  bool first = false;
+  Writer pw(std::span<char>(c.buf, sizeof(c.buf)), sizeof(c.buf), false);
+  AppendJsonStringFieldLiteral(&pw, "\"span_id\":", vals[0], &first, opt.include_empty, false);
+  AppendJsonStringFieldLiteral(&pw, "\"parent_span_id\":", vals[1], &first, opt.include_empty,
+                               false);
+  AppendJsonStringFieldLiteral(&pw, "\"request_id\":", vals[2], &first, opt.include_empty, false);
+  AppendJsonStringFieldLiteral(&pw, "\"node_id\":", vals[3], &first, opt.include_empty, false);
+  if (!opt.drop_deployment) {
+    AppendJsonStringFieldLiteral(&pw, "\"service\":", vals[4], &first, opt.include_empty, false);
+    AppendJsonStringFieldLiteral(&pw, "\"env\":", vals[5], &first, opt.include_empty, false);
+    AppendJsonStringFieldLiteral(&pw, "\"host\":", vals[6], &first, opt.include_empty, false);
+  }
+  if (__builtin_expect(pw.ok(), 1)) {
+    c.len = pw.size();
+    for (int i = 0; i < 7; ++i) {
+      c.refs[i].p = vals[i].empty() ? nullptr : vals[i].data();
+      c.refs[i].n = vals[i].size();
+    }
+    c.owner = owner;
+    c.include_empty = opt.include_empty;
+    c.drop_deployment = opt.drop_deployment;
+    c.valid = true;
+    if (c.len != 0) w->Append(std::string_view(c.buf, c.len));
+    return c.len != 0;
+  }
+  // 段太长（罕见）：退回逐字段直写，并让缓存失效。
+  c.valid = false;
+  return AppendJsonMidDirect(w, vals, opt);
+}
+
 /// tag + logger 恒定块：同线程内 tag/logger 不变时直接复用 `,"tag":"...","logger":"..."`。
 /// 返回 0 表示已填充（`*out` 可能为空，表示两个键都不输出）；返回 1 表示缓冲不足需回落。
 struct JsonTagLoggerConst {
@@ -1553,7 +1669,7 @@ void AppendJsonSafeString(Writer* out, std::string_view value) noexcept {
 
 void AppendJsonStringFieldLiteral(Writer* out, std::string_view prequoted_key,
                                   std::string_view value, bool* first, bool include_empty,
-                                  bool redact, bool sensitive_key = false) noexcept {
+                                  bool redact, bool sensitive_key) noexcept {
   if (value.empty() && !include_empty) return;
   AppendJsonKeyLiteral(out, prequoted_key, first);
   if (redact && sensitive_key && IsSensitiveKey(value)) {
@@ -1945,22 +2061,7 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
       AppendJsonKeyLiteral(&w, "\"trace_id\":", &first);
       AppendJsonSafeString(&w, "");
     }
-    AppendJsonStringFieldLiteral(&w, "\"span_id\":", record.span_id, &first,
-                                 opt.include_empty, false);
-    AppendJsonStringFieldLiteral(&w, "\"parent_span_id\":", record.parent_span_id, &first,
-                                 opt.include_empty, false);
-    AppendJsonStringFieldLiteral(&w, "\"request_id\":", record.request_id, &first,
-                                 opt.include_empty, false);
-    AppendJsonStringFieldLiteral(&w, "\"node_id\":", record.node_id, &first,
-                                 opt.include_empty, false);
-    if (!opt.drop_deployment) {
-      AppendJsonStringFieldLiteral(&w, "\"service\":", record.service_name, &first,
-                                   opt.include_empty, false);
-      AppendJsonStringFieldLiteral(&w, "\"env\":", record.env, &first, opt.include_empty,
-                                   false);
-      AppendJsonStringFieldLiteral(&w, "\"host\":", record.host, &first, opt.include_empty,
-                                   false);
-    }
+    if (AppendJsonStableMidFields(&w, impl_.get(), record, opt)) first = false;
     const std::string_view tail =
         opt.lean ? std::string_view{}
                  : JsonTailBlock(&w, record.process_id, record.thread_id, record.process_name,

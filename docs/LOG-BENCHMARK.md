@@ -8,7 +8,27 @@
 （同步落盘、异步单/多生产者、空 Sink、平铺布局、平铺配额 + gzip 归档、Mmap 环形日志），
 目标是每个场景都与该场景下最强的业内人士实现对齐并超过。
 
-## 7.15.3 中英混排 plain 段合并为一次批处理
+## 7.18.1 稳定中间字段段（span/parent/request_id/node_id/service/env/host）整段缓存
+
+命中判定为「formatter 归属 + include_empty + drop_deployment + 逐字段指针/长度 + 内容 memcmp」，
+连续 4 次未命中自动旁路 4096 条；实测 200k 条真实链路记录命中 98.7%。
+
+| 场景 | 7.18.0 | 7.18.1 | 变化 |
+|---|---|---|---|
+| 纯渲染，5 个上下文字段（`diag_frame fmt(+ctx)`） | 327.0 ns | 255.5 ns | **-21.9%**（5 轮 5 快） |
+| 框架 + `Record` 构建（`touch(+ctx)`，不渲染） | 21.7 ns | 21.8 ns | 噪声内 |
+| `fmt_json`（`Format` 直渲，ASCII，200k） | 52.5 ms | 39.0 ms | **-25.6%**（3/3） |
+| `fmt_json_utf8`（120 B 中文，200k） | 86.9 ms | 75.6 ms | **-13.0%**（3/3） |
+| `direct_json`（真实 `FileSink`→`TryFormatDirect`，固定 Record） | 50.9 ms | 33.2 ms | **-34.8%**（3/3） |
+| `real_json`（Logger → `FileSink`） | 57.1 ms | 56.3 ms | -1.4%（噪声内） |
+| `real_json_utf8`（同上，120 B 中文） | 98.6 ms | 104.8 ms | +6%（5 慢 1 快） |
+| `real_json_utf8` + `RING`（隔离文件 IO） | 99.8 ms | 97.4 ms | -2.4%（噪声内） |
+
+`real_json_utf8` 的两个口径方向相反（+6% 与 -2.4%），原因是该场景 200k×470 B ≈ 94 MB 在
+256 KB 轮转下要转 368 次文件，wall time 由轮转与 mmap dirty 页节流主导。因此这批只按
+渲染侧收益合入，不宣称端到端收益。正确性：6 组 options × 21 条记录两版渲染输出 126 行逐字节一致。
+
+## 7.18.0 之前：7.15.3 中英混排 plain 段合并为一次批处理
 
 | 场景 | 7.15.2 | 7.15.3 | 变化 |
 |---|---|---|---|
