@@ -1,4 +1,4 @@
-## 7.3.0 — 2026-12-31
+## 7.5.0 — 2026-12-31
 
 ### 特性开关收敛：一个 option、一个宏、关闭即裁掉接口
 
@@ -176,7 +176,7 @@
 - **裁剪构型显式 fail-closed**：`UVPP_KCP=OFF` 时 `StreamClient::DialKcp`、`StreamServer::ListenKcp`、
   `p2p::Socket::{SetKcpServer,AcceptKcp,DialKcp}`、`PathMtu::Apply(KcpStream&)` 保留签名但返回 `UV_ENOTSUP`，
   `p2p::Socket` 收包 hub 不再对未知报文误配 KCP 会话；KCP 专属测试用例按 `UVPP_HAS_KCP` 条件注册。
-  （该运行时兜底在 7.3.0 已删除，改为编译期整体裁剪。）
+  （该运行时兜底已在本版删除，改为编译期整体裁剪。）
 - **验证**：`uvpp_tests` 1379 项全绿（Release）；`UVPP_KCP=OFF`（Release，`-DUVPP_TLS=ON`）1288 项全绿；
   `check_layers.py`、`check_public_api_style.py`、`check_include_guards.py` 通过。
 
