@@ -53,14 +53,14 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <syslog.h>
 #endif
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
 #include <zlib.h>
 #endif
 
 namespace uvpp {
 namespace log {
 namespace {
-#if !defined(_WIN32) && UVPP_HAS_ZLIB
+#if !defined(_WIN32) && UVPP_HAS_FILTER_ZLIB
 void WarmGzipCompressionThread();
 #endif
 
@@ -152,7 +152,7 @@ class CompressionExecutor {
       }
     }
 #endif
-#if !defined(_WIN32) && UVPP_HAS_ZLIB
+#if !defined(_WIN32) && UVPP_HAS_FILTER_ZLIB
     WarmGzipCompressionThread();
 #endif
     {
@@ -2285,7 +2285,7 @@ void Put32(std::vector<unsigned char>* out, std::uint32_t v) {
 }
 
 std::uint32_t Crc32Update(std::uint32_t crc, const unsigned char* data, std::size_t len) noexcept {
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
   return static_cast<std::uint32_t>(::crc32(crc, data, static_cast<uInt>(len)));
 #else
   std::uint32_t c = ~crc;
@@ -2330,7 +2330,7 @@ bool WriteZipArchive(const std::string& src_path, const std::string& zip_path) n
   std::uint16_t dos_date = 0;
   DosDateTime(&dos_time, &dos_date);
   const bool use_deflate =
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
       true;
 #else
       false;
@@ -2359,7 +2359,7 @@ bool WriteZipArchive(const std::string& src_path, const std::string& zip_path) n
   const std::uint64_t local_offset = 0;
 
   if (ok && use_deflate) {
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
     z_stream zs{};
     if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) !=
         Z_OK) {
@@ -2502,7 +2502,7 @@ bool WriteZipArchive(const std::string& src_path, const std::string& zip_path) n
   return true;
 }
 
-#if !defined(_WIN32) && UVPP_HAS_ZLIB
+#if !defined(_WIN32) && UVPP_HAS_FILTER_ZLIB
 constexpr std::size_t kGzipWholeCap = 1u << 20;
 struct GzipThreadState {
   z_stream zs{};
@@ -2650,7 +2650,7 @@ bool WriteGzipArchive(const std::string& src_path, const std::string& gzip_path)
     return false;
   }
   bool ok = true;
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
   z_stream zs{};
   if (deflateInit2(&zs, Z_BEST_SPEED, Z_DEFLATED, 15 + 16, 1, Z_DEFAULT_STRATEGY) != Z_OK) {
     ok = false;

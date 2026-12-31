@@ -282,7 +282,7 @@ UVPP_TEST(filter, encode_filter_plugs_in_a_serialiser) {
 
 // --- compression -----------------------------------------------------------------
 
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
 
 UVPP_TEST(filter, deflate_shrinks_and_round_trips) {
   LoopThread thread("uvpp.filter.deflate");
@@ -453,9 +453,9 @@ UVPP_TEST(filter, gzip_and_zlib_containers_are_selectable) {
   thread.Join();
 }
 
-#endif  // UVPP_HAS_ZLIB
+#endif  // UVPP_HAS_FILTER_ZLIB
 
-#if !UVPP_HAS_ZLIB
+#if !UVPP_HAS_FILTER_ZLIB
 
 UVPP_TEST(filter, a_module_that_is_not_compiled_in_reports_not_supported) {
   auto wire = MockStream::CreatePair(nullptr);
@@ -466,11 +466,11 @@ UVPP_TEST(filter, a_module_that_is_not_compiled_in_reports_not_supported) {
   CHECK_EQ(error, static_cast<int>(UV_ENOTSUP));
 }
 
-#endif  // !UVPP_HAS_ZLIB
+#endif  // !UVPP_HAS_FILTER_ZLIB
 
 // --- AEAD ------------------------------------------------------------------------
 
-#if UVPP_HAS_CRYPTO
+#if UVPP_HAS_FILTER_CRYPTO
 
 UVPP_TEST(filter, aead_round_trips_and_never_repeats_a_ciphertext) {
   LoopThread thread("uvpp.filter.aead");
@@ -579,11 +579,11 @@ UVPP_TEST(filter, aead_rejects_bad_key_material) {
   CHECK_EQ(cipher->max_message_size(), std::size_t{1024 * 1024 - 16});
 }
 
-#endif  // UVPP_HAS_CRYPTO
+#endif  // UVPP_HAS_FILTER_CRYPTO
 
 // --- the whole chain --------------------------------------------------------------
 
-#if UVPP_HAS_ZLIB && UVPP_HAS_CRYPTO
+#if UVPP_HAS_FILTER_ZLIB && UVPP_HAS_FILTER_CRYPTO
 
 namespace {
 
@@ -723,7 +723,7 @@ UVPP_TEST(filter, an_empty_stack_returns_the_codec_unchanged) {
   CHECK_EQ(error, 0);
 }
 
-#endif  // UVPP_HAS_ZLIB && UVPP_HAS_CRYPTO
+#endif  // UVPP_HAS_FILTER_ZLIB && UVPP_HAS_FILTER_CRYPTO
 
 
 // --- 流水线顺序：构造期就该拒绝，而不是留到生产里悄悄变慢 ----------------------
@@ -755,14 +755,14 @@ UVPP_TEST(filter, factories_reject_a_wrong_wrap) {
   key.key[0] = 1;
   int error = 0;
 
-#if UVPP_HAS_CRYPTO
+#if UVPP_HAS_FILTER_CRYPTO
   // 正确：Compressor(Cipher(frame)) —— 出去时先压后加。
   auto cipher = filter::MakeCipher(framing, filter::Cipher::kChaCha20Poly1305, key, &error);
   CHECK_TRUE(cipher != nullptr);
   CHECK_EQ(error, 0);
   CHECK_TRUE(filter::OuterStage(cipher.get()) == filter::Stage::kCipher);
 
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
   auto compressed = filter::MakeCompressor(cipher, filter::Compressor::kDeflate, 6, 1 << 20, &error);
   CHECK_TRUE(compressed != nullptr);
   CHECK_EQ(error, 0);
@@ -786,8 +786,8 @@ UVPP_TEST(filter, factories_reject_a_wrong_wrap) {
   auto text_over_compressed = filter::MakeBase64(compressed, &error);
   CHECK_TRUE(text_over_compressed != nullptr);
   CHECK_EQ(error, 0);
-#endif  // UVPP_HAS_ZLIB
-#endif  // UVPP_HAS_CRYPTO
+#endif  // UVPP_HAS_FILTER_ZLIB
+#endif  // UVPP_HAS_FILTER_CRYPTO
 
   // 序列化之上不能再压：serde 是"对象 → 字节"，它必须编码最早。
   auto serde_fns = filter::EncodeFilterFns{
@@ -797,7 +797,7 @@ UVPP_TEST(filter, factories_reject_a_wrong_wrap) {
   CHECK_TRUE(serde != nullptr);
   CHECK_TRUE(filter::OuterStage(serde.get()) == filter::Stage::kSerde);
 
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
   error = 0;
   CHECK_TRUE(filter::MakeCompressor(serde, filter::Compressor::kDeflate, 6, 1 << 20, &error) ==
              nullptr);
@@ -811,7 +811,7 @@ UVPP_TEST(filter, factories_reject_a_wrong_wrap) {
   auto outer = filter::MakeEncodeFilter(inner, serde_fns, &error);
   CHECK_TRUE(outer != nullptr);
   CHECK_EQ(error, 0);
-#endif  // UVPP_HAS_ZLIB
+#endif  // UVPP_HAS_FILTER_ZLIB
 
   // 自定义 `MessageFilter` 默认是 `kOpaque`：老代码不改就能继续编译、继续按原样叠。
   CHECK_TRUE(filter::OuterStage(nullptr) == filter::Stage::kFraming);

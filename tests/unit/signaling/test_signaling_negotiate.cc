@@ -26,9 +26,9 @@
 #include "test_framework.h"
 #include "test_support.h"
 
-// 票据签名是密码学操作，只在 UVPP_FILTER_CRYPTO=ON（UVPP_HAS_CRYPTO）时编译；
+// 票据签名是密码学操作，只在 UVPP_FILTER_CRYPTO=ON（UVPP_HAS_FILTER_CRYPTO）时编译；
 // 缺少加密时这一组用例整体跳过，文件本身仍参与编译。
-#if UVPP_HAS_CRYPTO
+#if UVPP_HAS_FILTER_CRYPTO
 
 
 using namespace std::chrono_literals;
@@ -1017,4 +1017,4 @@ UVPP_TEST(negotiate, messages_round_trip_and_bad_fallback_is_rejected) {
 
 }  // namespace
 
-#endif  // UVPP_HAS_CRYPTO
+#endif  // UVPP_HAS_FILTER_CRYPTO

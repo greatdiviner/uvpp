@@ -1,229 +1,54 @@
-## 7.17.1 — 2026-12-31
+## 7.18.0 — 2026-12-31
 
-### 信令：租户分发的端到端测试（PLAN-SIGNALING §14 L9 第九片）
 
-第八片把租户包的分发点接进了进程，但只有纯函数单测——真链路从没跑过。这一片补夹具，只加测试、不动库代码。
+### 开关体系的四条不变量，以及为此做的三处结构性改造
 
-- **`test_uvppd_tenant_dispatch.cc`**：一条 `MockStream` 上走 Handshake → Register →
-  租户包 → `Ack`，覆盖 ① 正常分发（handler 收到包、客户端拿 `Ack{message=结果}`、
-  `uvppd_tenant_dispatched 1`）② 同一 `client_msg_id`/`tenant_seq` 连发两次 → 幂等回放、
-  handler 只调一次、`uvppd_tenant_duplicate 1` ③ 未配 handler → 可重试 `Error`、
-  `uvppd_tenant_rejected 1`。
-- 顺带验证：租户包确实不再下沉到会话层（否则只会超时没有 ACK），以及 Register 后
-  `peer_id` 已填好（scope 是 `tenant-a|peer-test` 而非连接号兜底）。
-- **测试**：默认树 1372 / 0（+3），`UVPP_REDIS=ON` 树 1471 / 0（+3）；五条 CI 校验全绿。
+上一版把"关闭即裁接口"做实了，但开关的**命名与默认值**还达不到"可以机械校验"的程度。这一版把
+剩下的四条收敛成 CI 强制的不变量：
 
-## 7.17.0 — 2026-12-31
+1. **一个特性 = 一个 option = 一个宏，宏名可从 option 名推导**：`UVPP_HAS_<X>` ⇔ `option(UVPP_<X>)`。
+   为此改掉 6 个历史遗留的错拼（42 文件 / 200 处引用）：
+   `HAS_CRYPTO→HAS_FILTER_CRYPTO`、`HAS_ZLIB→HAS_FILTER_ZLIB`、
+   `HAS_STORE_{MEMORY,SQLITE,SQLCIPHER}→HAS_PLUGIN_STORE_{...}`。
+   前两个原来会和 `HAS_P2P_CRYPTO` 混为一谈（一个是消息层 AEAD，一个是 P2P 密钥协商），
+   后三个丢掉了 `PLUGIN_` 限定。`check_feature_macros.py` 新增第 5 条规则反向校验，例外只有
+   两个派生能力宏（见下），登记在脚本的 `DERIVED_MACROS` 里。
+2. **默认值必须等于默认构型下的实际值**：`cmake -LA` 之前会对 `UVPP_P2P_TCP`、`UVPP_P2P_CRYPTO`
+   报 ON，实际宏是 0（它们的先决条件 `UVPP_TLS` 默认关）。现在依赖项的默认值由先决条件算出：
+   `P2P_TCP` 跟随 `TLS`，`DTLS` 跟随 `TLS`，`WIRE_PROTOBUF` 跟随 `PROTOBUF`，`P2P_CRYPTO` 跟随
+   `P2P_NEGOTIATION AND (TLS OR FILTER_CRYPTO)`，`P2P_KCP`/`KCP_FEC` 跟随
+   `P2P_NEGOTIATION AND P2P_UDP AND KCP AND KCP_CONV_MIGRATION`，`PLUGIN_STORE_MEMORY` 跟随
+   `STORE`。默认构型因此不再打印任何 `was dropped` 告警；显式 `-DUVPP_X=ON` 撞上 OFF 的先决条件
+   时仍然打印 `was dropped: needs ...` 并且宏为 0。
+3. **CMake 标准变量是产形态的唯一真相**：删掉 `UVPP_BUILD_SHARED`，改用 `BUILD_SHARED_LIBS`
+   （`add_subdirectory` 的消费者设它就能拿到共享 uvpp）；`UVPP_BUILD_TESTS` 的默认值改为跟随
+   `BUILD_TESTING`（父工程关掉 CTest 就不会再编 uvpp 测试）；`UVPP_INSTALL` 认
+   `CMAKE_SKIP_INSTALL_RULES`；`UVPP_DEPS_SHARED` 改名 `UVPP_LINK_DEPS_SHARED`（旧名读作"依赖以
+   shared 编译"，实际语义是"动态链接依赖"）。uvpp 自己的形态在 configure 开头固化成 `_uvpp_shared`，
+   给第三方临时翻转 `BUILD_SHARED_LIBS` 再也不会影响 uvpp 本体。
+4. **能力宏与实现宏分离**：新增派生宏 `UVPP_HAS_P2P_QUIC`（`PICOQUIC || NGTCP2`），业务代码
+   （`transport/kind.h::IsCompiledIn`、`DefaultP2pEnvironment`）只认能力，不再枚举后端；将来加第三个
+   QUIC 后端不需要改业务代码。它和 `UVPP_HAS_PCDN_SQLITE` 一样属于"派生能力"，不是开关。
 
-### 信令：租户上行消息的进程内分发（PLAN-SIGNALING §14 L9 第八片）
+### 顺带修掉一个"关闭没裁目标"的漏口
 
-前七片把租户包的准入件做齐了（同步 guard、异步幂等端口、协程适配器），但真进程里没有投递点：
-`AccessSessionService::Handle` 对 `kTenantMessage` 不消费也不回包，包到会话层就消失。这一片补
-那个点，并把回包映射做成可单测的纯函数。
+`UVPP_BUILD_TESTS=ON`、`UVPP_TLS=OFF` 的构型此前**编不过**：`uvpp_audit_http_server` /
+`uvpp_audit_http_client` 只按 `UVPP_HTTP` 门控，而两者都直接调 `TlsContext`。现在加上
+`UVPP_TLS` 条件——TLS 关掉时这对驱动不生成，默认构型（`-DUVPP_BUILD_TESTS=ON`）重新可编。
 
-- **`tenant_dispatch.h`**：`DecodeTenantRequest()`（类型/编码校验）与 `BuildTenantReply()`
-  （`process`/`duplicate` → `Ack`，`gap` → 可重试 `Error`，其余原样 `Error`）。两者都没有 IO，
-  单测直接断回包形态，不需要真实连接。
-- **`UvppdOptions::on_tenant_message`**：`Task<Result<std::string>>` 的业务投递点。返回值进
-  `Ack.message` 并作为幂等回放结果；失败则释放占位并回可重试 `Error`。没配回调时同样释放占位
-  并回可重试错误——不静默丢包。
-- **`UvppdOptions::idempotency`**（`UVPP_REDIS=ON`）：非空时 daemon 自建 `SignalingGuardAsync`，
-  租户包准入走协程（幂等往返不占 loop 线程）；为空走 `SignalingGuard` 同步幂等。两条路的序号
-  判定共用 `ObserveTenantSeq`。
-- **scope 取 `tenant_id|peer_id`**：`tenant_seq` 是 per-peer 序号，只按租户做 scope 会让不同
-  peer 互相推高窗口、造出假缺口（客户端被无故要求 resync）。
-- **`HandlePacket` 对 `kTenantMessage` 直接转 `DispatchTenantPacket`**，不再下沉会话层；
-  新增指标 `uvppd_tenant_dispatched` / `uvppd_tenant_duplicate` / `uvppd_tenant_rejected`。
-- **测试**：`tests/unit/signaling/test_tenant_dispatch.cc` 6 项（解码成功/类型不符/编码非法/
-  process 回 ACK/duplicate 回放/gap 回可重试错误）。默认树 1369 tests / 0 failed（+6），
-  `UVPP_REDIS=ON` 树 1468 / 0（+6）；`check_layers`（`tenant_dispatch` 已登记）、
-  `check_include_guards`（310 头）、`check_public_api_style`（0 新增）、`check_feature_macros` 全绿。
-- **未做**：跨节点踢线通道（`KickConnection` 仍只查本地连接表）；租户分发的端到端测试
-  （需要"握手 + 注册 + 租户包"夹具，现有 daemon 测试只有未注册心跳夹具）。
+### 配套：开关表由脚本生成，不再手写
 
-## 7.16.3 — 2026-12-31
+新增 `scripts/ci/gen_options_doc.py`，从 `CMakeLists.txt` 解析 53 个 option（含分组、默认值、描述）
+加两个派生宏，生成 `docs/OPTIONS.md`；`--check` 模式在 CI 里比对，开关一改而文档没改就是红。
+`.github/workflows/ci.yml` 新增 `feature-switches` 作业，同时跑 `check_feature_macros.py` 与这张表的
+一致性检查——这两个脚本此前存在但没接进 CI。
 
-### 信令：租户包准入的协程版（`SignalingGuardAsync`，PLAN-SIGNALING §14 L9 第七片）
+### 选项分组
 
-第六片把 `sig:processed` 做成了异步端口，但没人用它——`SignalingGuard` 的租户包路径还是
-同步 `IdempotencyStore&`。这一片把那一段接上，同时**没有**把整个 guard 改成协程类。
+54 个 option 按"打开它要付出什么"分成五段：产物与工具、无外部依赖的模块、有外部依赖的模块、P2P
+平面、store 插件与 PCDN 缓存。`UVPP_NO_EXCEPTIONS` 从 1900 行外的使用点搬回选项段（它此前孤零零
+地定义在编译器选项旁边）。
 
-- **`SignalingGuardAsync`**（`include/uvpp/signaling/guard_async.h`，`UVPP_HAS_REDIS` 门控）：
-  `OnTenantPacket` / `CompleteTenantPacket` / `FailTenantPacket` 返回 `Task<Result<…>>`，
-  幂等走 `AsyncIdempotencyStore`，序号窗口仍由 `SignalingGuard` 判定。
-  语义与同步版逐条对齐：`process` / `duplicate` / `gap` / `resync_required` / `error`
-  （含 `kServerBusy` + `retry_after_ms`）。
-- **`SignalingGuard::ObserveTenantSeq(scope, seq, now_ms)`**：把序号窗口那一段单独暴露出来
-  （`kInOrder` / `kDuplicate` / `kGap` / `kResyncRequired` / `kInvalid`）。同步 `OnTenantPacket`
-  现在也走它——判定只有一份实现，同步和协程两条路不会漂移。
-- **为什么只把有 IO 的那一段协程化**：限流、nonce、序号都是纯内存微秒级判定，硬塞进协程
-  只会让"只做限流"的调用方也被迫进协程。Role 划分：guard 管判定，adapter 管 IO。
-- **fail-closed**：Redis 出错时 `OnTenantPacket` 回 `Result` 错误（`UV_EIO`），**不**当新消息放行——
-  宁可 503，也不能把同一条消息执行两遍。没有 `client_msg_id` 的包跳过幂等层，不因 Redis 故障被拒。
-- **缺口/重复/非法序号**：判定为"不执行"后立即异步 `Abort` 释放占位（异步失败不改变判定，
-  占位本身有 30 s TTL 兜底），客户端可用同一 `client_msg_id` 重试。
-- **单测**：新增 `tests/unit/signaling/test_signaling_guard_async.cc` 4 项（首次放行→提交→重放、
-  占位期 `kInFlight` + `retry_after_ms`、缺口释放占位后可重试、Redis 故障 fail-closed）。
-  `UVPP_REDIS=ON` 树 1462/0，默认树 1363/0。
-- **仍缺**：`uvppd` 里没有租户包分发点（租户消息由应用层 handler 处理），所以这一片
-  只到"库里有可用的协程准入"，进程侧接线要等租户消息分发落地。
-
-## 7.15.3 — 2026-12-31
-
-### 中英混排的 plain 段合并成一次批处理：真实记录 JSON 渲染 -24.7%，端到端 -20.7%
-
-7.15.2 把转义体拆成 `AppendJsonAsciiRun` / `AppendJsonUtf8Run` 两条路径后，纯 ASCII 与纯中文都好了，
-但**中英混排**（真实中文日志的常态：`任务接入失败 正在重试 kcp handshake 超时 retry=3 …`）
-每切换一次就是一次函数重入 + 一次 `Append`。新增 `diag_sweep` 场景 `S14_benchlike`
-（tag `net.kcp`、约 120 字节中英混排消息、5 个上下文字段、`logger`，与 bench 记录同形）
-量到 392 ns/条、468 B 输出，比纯 ASCII 同长记录贵一倍多。
-
-改法：两条路径合并为一个 `AppendJsonPlainRun`，一次调用覆盖"普通 ASCII + 合法 UTF-8"整段，
-只在遇到需转义的 ASCII / 控制字符 / 非法码点时返回，整段一次 `Append`。
-
-- UTF-8 段跑在**内层循环**里：若直接在外层循环里"每码点回顶层做一次 8 字节块判定"，
-  纯中文消息反而更慢——实测 1 KB 中文 1668 → 2881 ns（**+72.7%**），因此内层必须先跑完整段。
-- 码点校验抽成 `Utf8Advance`（长度合法性、`0xC0` 续字节、过短编码、代理区、`> 0x10FFFF` 全保留），
-  并标 `always_inline`：不标时纯中文长串会因为每码点一次调用回退 1 KB 中文 1690 → 1846 ns（+11.9%）；
-  标了之后长串与短串两头都不掉。
-
-**纯渲染实测**（`diag_sweep`、200k 次、4 轮交替取中位）：
-
-| 场景 | 7.15.2 | 7.15.3 | 变化 |
-|---|---|---|---|
-| `S14_benchlike`（真实记录同形，468 B） | 397.2 ns | **299.0 ns** | **-24.7%** |
-| 中英混排消息（204 B） | 100.7 ns | **91.4 ns** | -9.2% |
-| message 1 KB 纯 ASCII | 251.6 ns | 248.1 ns | -1.4%（噪声内） |
-| message 1 KB 纯中文 | 1707 ns | 1690 ns | -1.0%（噪声内） |
-| message 33 B 中文 | 90.0 ns | 88.9 ns | -1.2%（噪声内） |
-| message 32 B 纯 ASCII（bare） | 81.9 ns | 80.3 ns | -1.9%（噪声内） |
-
-**端到端**（`real_json_utf8`：约 120 字节中文消息走完整 `UVPP_LOG_INFO` → Logger → `FileSink` → WAL，
-200k 条、6 轮交替）：7.15.2 中位 **125.4 ms** → 7.15.3 中位 **99.4 ms**，**-20.7%，6 轮配对全部更快**。
-把 7.15.1 的 157.5 ms 一起算，这两批在这个场景合计 **-36.9%**。
-
-- **正确性**：旧实现（7.15.1 逐码点）与新实现在同一进程做差分对拍（`diag_bytes2`）：
-  23 条定向用例 + 40000 条随机混合 fuzz（含 `"`、`\`、控制字符、合法中文、截断/过长/代理区/超界
-  非法字节）：**40023 条 0 不一致**，输出逐字节相同。
-- **回归**：`version` 12/12、`log` 87/87、`log_template` 17/17、`log_route` 23/23 全绿。
-
-## 7.15.2 — 2026-12-31
-
-### UTF-8 与 ASCII 各走一条批处理路径：中文日志 JSON 渲染 -65.6%，纯 ASCII 也顺带 -4.5%
-
-上一批定位到"每字符串字段约 21 ns"，但分段扫描（仓库外 `diag_sweep`，纯 `Format`、200k 次）
-真正的最大头在 `AppendJsonEscapedBody` 的 **UTF-8 分支**：它每个码点各写一次 2–4 字节小串，
-1 KB 中文 4834 ns，同长度纯 ASCII 只有 253 ns——**19 倍差**。国内业务日志几乎都含中文，
-这块成本在纯 ASCII 基准里完全看不见。
-
-改法：把转义体拆成两条批处理路径，主循环只留"按首字节分流 + 单字符转义"。
-
-- `AppendJsonUtf8Run(out, s, i)`：逐码点**严格校验**（长度合法性、`0xC0` 续字节、
-  过短编码、代理区、`> 0x10FFFF` 全部保留），连续合法码点合并成**一次** `Append`；
-  遇到非法码点先吐合法前缀并返回非法位置，下一轮在其位置吐 U+FFFD 并前进 1 字节。
-- `AppendJsonAsciiRun(out, s, i)`：沿用原来的 8 字节块判定（`JsonChunkNeedsEscape`），
-  整块安全就整块跳过，块命中特殊/高位字节才逐字节结算，一次 `Append`。
-- 两条路径**必须各自独立成函数**：只把 UTF-8 段合并、ASCII 段留在主循环里的第一版，
-  实测 1 KB ASCII 从 253 涨到 274 ns（**+8%**），把 UTF-8 段抽成函数也只恢复成 +8%；
-  两段都外提后 ASCII 才回到 242.6 ns。
-
-**实测**（`diag_sweep` 纯渲染、200k 次、3 轮交替取中位，3 轮配对方向一致）：
-
-| 场景 | 7.15.1 | 7.15.2 | 变化 |
-|---|---|---|---|
-| message 1 KB 纯 ASCII | 254.0 ns | **242.6 ns** | **-4.5%** |
-| message 33 B 中文 | 124.7 ns | **90.1 ns** | **-27.8%** |
-| message 1 KB 中文 | 4816 ns | **1655.6 ns** | **-65.6%** |
-| message 中英混合 | 108.8 ns | **103.0 ns** | **-5.3%** |
-| message 含 4 个 `"` | 141.1 ns | **131.2 ns** | **-7.0%** |
-| message 32 B 纯 ASCII（本轮无变化项） | 77.5 ns | 76.5 ns | -1.3%（噪声内） |
-
-**端到端**（新增 bench 场景 `real_json_utf8`：message 换成约 120 字节中文，走完整
-`UVPP_LOG_INFO` → Logger → `FileSink` → WAL 写盘，200k 条，6 轮交替）：
-
-| 版本 | 6 轮 loop | 中位 |
-|---|---|---|
-| 7.15.1 | 166.0 / 157.5 / 157.2 / 150.6 / 148.9 / 157.5 ms | 157.5 ms |
-| 7.15.2 | 135.7 / 132.2 / 126.3 / 122.6 / 121.7 / 132.6 ms | **130.1 ms** |
-
-**-17.4%，6 轮配对全部更快**。纯渲染口径的 -65.6% 到端到端只剩 -17.4%，因为这条记录
-只有约 120 字节消息，时间戳/外层字段/WAL 写盘把渲染占比摊薄了——记录越长（中文越多），
-端到端收益越接近纯渲染口径。
-
-- **正确性**：把 7.15.1 的旧实现与新实现放进同一进程做差分对拍（`diag_bytes`），
-  定向用例 20 条（截断序列、`0xC0 0x80` 过长编码、代理区、`0xF4 0x90` 超界、孤立高位字节、
-  合法中文与中英混合）+ 20000 条随机混合 fuzz（含 `"`、`\`、控制字符、非法高位字节）：
-  **20020 条用例 0 不一致**，输出逐字节相同。
-- **回归**：`log` 87/87、`log_template` 17/17、`log_route` 23/23 全绿。
-
-## 7.15.1 — 2026-12-31
-
-### dedup 之后的成本归因：JSON 渲染的成本落在"每个字符串字段的固定开销"上（两项优化均未达门槛）
-
-7.14.0 之后 `real_json` 仍有约 60 ms / 200k 条（约 300 ns/条）。本批先把"渲染"和"写盘"彻底分开，
-再把渲染按字段拆开，结论是：**这条路（合并 `Writer::Append` 调用次数）已经没有可拿的收益了。**
-
-新增诊断口径（仓库外 `diag_fmt`，直接调 `JsonFormatter::Format` 写进 8 KB 栈缓冲后丢弃，
-不经 Logger、不写盘，200k 次）：
-
-| 配置 | 输出 | ns/条 |
-|---|---|---|
-| `attributes_dedup = false`（7.14.0 之前形态） | 453 B | **340.5** |
-| dedup（7.14.0 默认） | 314 B | **169.8** |
-| dedup + `drop_deployment` | 263 B | **105.0** |
-| dedup + `drop_caller` + `drop_severity_number` | 243 B | 111.6 |
-| `lean` | 248 B | 158.7 |
-| `minimal` | 161 B | 75.2 |
-
-两点直接读数：
-
-1. **`attributes_dedup` 的价值比 7.14.0 量的还大**：纯渲染口径是 340.5 → 169.8 ns/条（**-50%**），
-   而在 `real_json`（含 WAL 写盘）里只体现为 -22.6%，因为写盘与 Logger 开销把差值摊薄了。
-2. **每个字符串字段约 21 ns**：`drop_deployment` 去掉 `service`/`env`/`host` 三个字段（51 字节）
-   就省 65 ns。314 字节里约 8–9 个字符串字段，几乎贡献了 169.8 ns 的全部。
-
-据此试了两项"减少 append 次数"的改动，都未过门槛：
-
-- **外层字段在栈上拼成 `,"key":"value"` 一次 `Append`**（新增 `JsonValueNeedsEscape` 做安全判定）：
-  `real_json` 6 轮交替，基线中位 **59.45 ms** vs 改动 **62.0 ms**，**配对 5 慢 1 平（+4.3%）**。
-  原因：栈缓冲先把内容拷一遍、再拷进 `Writer`，双拷贝抵消了省下的 4 次 `Append`。
-- **字段值走 `AppendJsonSafeString` 跳过转义扫描**（只留一次 8 字节块判定）：
-  `diag_fmt` 3 轮交替，`dedup(all)` 中位 164.7 → 161.8 ns/条（**-1.8%，在 ±3–5% 噪声内**，配对 2 快 1 慢）。
-  原因：`AppendJsonEscapedBody` 对 4–6 字节短值本来就是"一次块检查即返回"，
-  换成一个额外的 `memcpy` 进临时变量再判，成本等价。
-
-两项均已回退，工作区无残留。给出这两个结论的量化依据留在本节的表里，
-后续再想动 JSON 渲染的话不必重走这两条路。
-
-- **回归**：`log` 87/87、`log_template` 17/17、`log_route` 23/23 全绿。
-## 7.15.0 — 2026-12-31
-
-### 信令：`sig:processed` / `sig:nonce` 的异步幂等端口（PLAN-SIGNALING §14 L9 第六片）
-
-§14.4 里 `sig:processed:{client_msg_id}`（24 h 去重）与 `sig:nonce:{hex}`（5 min 防重放）
-一直标着"由部署层写"。卡点不是 Redis 命令本身，而是 `IdempotencyStore::Begin()` 是**同步**接口：
-在 loop 线程上调它会阻塞整个进程等一次网络往返。这一片补的是异步端口，不是再写一遍内存实现。
-
-- **`AsyncIdempotencyStore`**（`include/uvpp/signaling/redis_media.h`）：`Begin()` / `Commit()` /
-  `Abort()` / `RememberNonce()` 全部返回 `Task<Result<…>>`，语义与同步版
-  `IdempotencyStore` 对齐（`kNew` / `kInFlight` / `kDuplicate` + `retry_after_ms`）。
-- **`RedisIdempotencyStore`**：`Begin` 一条 `EVAL` 内完成"读 state → 占位或回放"，并发同名请求
-  只可能有一个拿到 `kNew`；`kInFlight` 回 `retry_after_ms = in_flight_ttl/2`；
-  `kDuplicate` 回放 `result` 并把 TTL 重置回 `processed_ttl`。`Commit` 写 `state=done`+`result`+TTL；
-  `Abort` 直接 `DEL`（放弃后可用同一 `client_msg_id` 重试）。
-- **nonce**：`SET key 1 NX PX <nonce_ttl>` 一条命令。返回 status（`OK`）= 首次，`Nil` = 窗口内重复
-  → `RememberNonce()` 回 `false`，调用方应直接拒。用 `NX PX` 而不是 `SETNX`+`EXPIRE`，
-  避免"写进去了但没 TTL"这类中间态（与 `sig:session` 用单脚本是同一动机）。
-- **计划层可断言**：`PlanIdempotencyBegin/Commit/Abort`、`PlanNonceRemember` 对外暴露，
-  单测直接锁 KEYS/ARGV（键 `sig:processed:{id}`、`sig:nonce:{hex}`，TTL 毫秒数）。
-- **统计**：`RedisIdempotencyStats{begun, duplicates, in_flight, committed, aborted,
-  nonce_accepted, nonce_replays}`。
-- **没接进 guard（边界写清楚）**：`SignalingGuard` 拿的是同步 `IdempotencyStore&`，
-  它的调用点（`CheckTenantMessage` 之类）也是同步的。要把 Redis 版接进去，得先让 guard 的
-  租户消息路径变成协程式——那是下一片的事。本片交付的是端口 + 实现 + 可断言形状，
-  不做"表面接上、实际还在同步阻塞"的半接线。
-- **单测**：`test_signaling_redis_media.cc` 增至 8 项（+幂等占位/回放/放弃后重试、
-  +nonce 单次有效与 TTL）。`UVPP_REDIS=ON` 树 1458/0，默认树 1363/0。
 
 ## 7.14.1 — 2026-12-31
 

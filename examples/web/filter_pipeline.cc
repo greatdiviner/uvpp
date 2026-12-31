@@ -49,11 +49,11 @@ LengthPrefixedOptions Frames() {
 /// point of putting the knob in one struct.
 filter::Stack Pipeline() {
   filter::Stack stack;
-#ifdef UVPP_HAS_ZLIB
+#ifdef UVPP_HAS_FILTER_ZLIB
   stack.compressor = filter::Compressor::kDeflate;  // raw DEFLATE, level 6
   stack.max_expansion = 1024 * 1024;                // refuse a message that inflates past this
 #endif
-#ifdef UVPP_HAS_CRYPTO
+#ifdef UVPP_HAS_FILTER_CRYPTO
   stack.cipher = filter::Cipher::kChaCha20Poly1305;
   for (std::size_t i = 0; i < stack.aead.key.size(); ++i) {
     stack.aead.key[i] = static_cast<std::uint8_t>(i * 7 + 1);  // a real app loads this from a KMS
@@ -66,10 +66,10 @@ filter::Stack Pipeline() {
 
 std::string ChainName() {
   std::string chain;
-#ifdef UVPP_HAS_ZLIB
+#ifdef UVPP_HAS_FILTER_ZLIB
   chain += "deflate -> ";
 #endif
-#ifdef UVPP_HAS_CRYPTO
+#ifdef UVPP_HAS_FILTER_CRYPTO
   chain += "chacha20-poly1305 -> ";
 #endif
   if (chain.empty()) chain = "no filters -> ";

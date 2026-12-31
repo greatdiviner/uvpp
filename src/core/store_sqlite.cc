@@ -13,8 +13,8 @@
 
 #include <uv.h>
 
-#if (UVPP_HAS_STORE_SQLITE) || \
-    (UVPP_HAS_STORE_SQLCIPHER)
+#if (UVPP_HAS_PLUGIN_STORE_SQLITE) || \
+    (UVPP_HAS_PLUGIN_STORE_SQLCIPHER)
 
 #include "detail/sql_backend.h"
 
@@ -760,4 +760,4 @@ Result<std::shared_ptr<MetadataStore>> OpenSqliteStore(const StoreOptions& optio
 }  // namespace store
 }  // namespace uvpp
 
-#endif  // UVPP_HAS_STORE_SQLITE || UVPP_HAS_STORE_SQLCIPHER
+#endif  // UVPP_HAS_PLUGIN_STORE_SQLITE || UVPP_HAS_PLUGIN_STORE_SQLCIPHER

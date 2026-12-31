@@ -155,7 +155,7 @@ UVPP_API Result<std::shared_ptr<MetadataStore>> OpenStore(const StoreOptions& op
   全部 OFF 时 `OpenStore` 返回 `UV_ENOTSUP`；
 - CMake 采用 `docs/PLAN-PROJECT-LAYOUT.md` 的插件清单 `uvpp_add_plugin(...)`，
   旧开关（若有）不涉及此处；第三方依赖只在对应插件 ON 时查找；
-- 与动静态链接矩阵兼容：SQLite/SQLCipher 遵循 `UVPP_DEPS_SHARED`；若使用静态 sqlite 链接进
+- 与动静态链接矩阵兼容：SQLite/SQLCipher 遵循 `UVPP_LINK_DEPS_SHARED`；若使用静态 sqlite 链接进
   共享 uvpp，走既有 `--exclude-libs,ALL`/隐藏可见性规则，不向消费者暴露 `sqlite3_*` 符号。
 
 ### 3.2 MemoryStore（极简实现）
@@ -274,7 +274,7 @@ CREATE INDEX IF NOT EXISTS uvpp_kv_expires ON uvpp_kv(ns, expires_at_ms);
 | 持久化 | SQLite/SQLCipher 重开进程/连接后数据仍在；WAL/事务回滚正确 | 是 |
 | 安全 | 错误密钥拒绝、空密钥拒绝、日志不泄密钥、文件权限 0600（POSIX） | 是 |
 | 依赖隔离 | 关闭插件时无 sqlite 查找；共享库不导出 sqlite3_* 符号 | 是 |
-| 兼容 | 默认构型零新依赖；`UVPP_DEPS_SHARED` 四组合与 package-consumer 通过 | 是 |
+| 兼容 | 默认构型零新依赖；`UVPP_LINK_DEPS_SHARED` 四组合与 package-consumer 通过 | 是 |
 
 ---
 
@@ -283,7 +283,7 @@ CREATE INDEX IF NOT EXISTS uvpp_kv_expires ON uvpp_kv(ns, expires_at_ms);
 - **风险 1：把 SQLite 带进默认构型** -> 插件默认 OFF；核心仅声明接口；CI 检查默认构建无 sqlite3
   链接与头文件依赖；需要持久化时业务显式开启。
 - **风险 2：SQLite/SQLCipher 同符号冲突** -> configure 互斥校验；共享源码但不同插件目标；
-  导出隐藏规则复用 `UVPP_DEPS_SHARED` 的隐藏符号方案。
+  导出隐藏规则复用 `UVPP_LINK_DEPS_SHARED` 的隐藏符号方案。
 - **风险 3：同步 SQLite 阻塞 loop** -> 文档与接口注释明确同步语义；提供给 `uvpp::Work` 包装的
   示例；长事务由业务放到专用线程。
 - **风险 4：密钥泄漏** -> 密钥只在内存、不进日志/异常文本/配置快照；错误码只返回通用 `UV_EACCES`；
@@ -320,8 +320,8 @@ CREATE INDEX IF NOT EXISTS uvpp_kv_expires ON uvpp_kv(ns, expires_at_ms);
   `BEGIN IMMEDIATE` 事务，冲突整批 `ROLLBACK`；前缀查询走范围扫描 + 重试；文件权限 0600。
   SQLCipher 分支仅增加 `PRAGMA key`（转义并清理临时 SQL 串）与认证错误映射，密钥不落日志。
 - **测试**：`tests/unit/core/test_store.cc` 覆盖 Memory 契约/配额/并发/只读/后端可用性；
-  `UVPP_HAS_STORE_SQLITE` 构型额外覆盖持久化重开、只读、`kAuto`、缺失/损坏文件与空 schema；
-  `UVPP_HAS_STORE_SQLCIPHER` 分支覆盖密钥往返与错误密钥（本机无 SQLCipher 库，未实编）。
+  `UVPP_HAS_PLUGIN_STORE_SQLITE` 构型额外覆盖持久化重开、只读、`kAuto`、缺失/损坏文件与空 schema；
+  `UVPP_HAS_PLUGIN_STORE_SQLCIPHER` 分支覆盖密钥往返与错误密钥（本机无 SQLCipher 库，未实编）。
 
 ## 实现记录补充（v5.76.0：vendored amalgamation + 统一 C++ 封装）
 

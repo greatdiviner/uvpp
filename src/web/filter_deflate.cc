@@ -18,7 +18,7 @@ namespace uvpp {
 namespace filter {
 namespace internal {
 
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
 
 #include <zlib.h>
 
@@ -147,14 +147,14 @@ std::shared_ptr<Codec> CreateDeflate(std::shared_ptr<Codec> inner, int window_bi
   return std::make_shared<DeflateFilter>(std::move(inner), window_bits, level, max_expansion);
 }
 
-#else  // !UVPP_HAS_ZLIB
+#else  // !UVPP_HAS_FILTER_ZLIB
 
 std::shared_ptr<Codec> CreateDeflate(std::shared_ptr<Codec>, int, int, std::size_t, int* error) {
   if (error != nullptr) *error = UV_ENOTSUP;
   return nullptr;
 }
 
-#endif  // UVPP_HAS_ZLIB
+#endif  // UVPP_HAS_FILTER_ZLIB
 
 }  // namespace internal
 }  // namespace filter

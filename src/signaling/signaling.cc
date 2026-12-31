@@ -24,7 +24,7 @@
 #include <thread>
 #include <tuple>
 
-#if UVPP_HAS_CRYPTO
+#if UVPP_HAS_FILTER_CRYPTO
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #endif
@@ -1773,7 +1773,7 @@ Result<ClientId> SnowflakeIds::Next() {
 // 票据签名
 // ---------------------------------------------------------------------------
 
-#if UVPP_HAS_CRYPTO
+#if UVPP_HAS_FILTER_CRYPTO
 namespace {
 
 namespace ticket_tags {
@@ -1899,7 +1899,7 @@ Result<TicketClaims> HmacTicketSigner::Verify(std::string_view ticket, std::int6
   }
   return claims;
 }
-#endif  // UVPP_HAS_CRYPTO
+#endif  // UVPP_HAS_FILTER_CRYPTO
 
 // ---------------------------------------------------------------------------
 // 应用层帧加密与密钥轮转（v3.56）
@@ -1914,7 +1914,7 @@ struct FrameCipher {
 };
 
 std::shared_ptr<FrameCipher> MakeFrameCipher(std::string_view key, int* error) {
-#if UVPP_HAS_CRYPTO
+#if UVPP_HAS_FILTER_CRYPTO
   if (key.empty()) {
     if (error != nullptr) *error = 0;
     return nullptr;
@@ -1938,7 +1938,7 @@ std::shared_ptr<FrameCipher> MakeFrameCipher(std::string_view key, int* error) {
 #endif
 }
 
-#if UVPP_HAS_CRYPTO
+#if UVPP_HAS_FILTER_CRYPTO
 std::string FrameAad(const Envelope& envelope) {
   std::string aad = "uvpp-signaling-frame";
   aad.push_back(static_cast<char>(envelope.version));
@@ -2048,13 +2048,13 @@ int AesGcmOpen(const std::uint8_t key[32], const std::uint8_t nonce[12],
   EVP_CIPHER_CTX_free(ctx);
   return 0;
 }
-#endif  // UVPP_HAS_CRYPTO
+#endif  // UVPP_HAS_FILTER_CRYPTO
 
 int SealEnvelope(FrameCipher* cipher, bool server_to_client, Envelope* envelope) {
   if (cipher == nullptr || !cipher->enabled || envelope->encrypted()) {
     return 0;
   }
-#if UVPP_HAS_CRYPTO
+#if UVPP_HAS_FILTER_CRYPTO
   const auto& key = server_to_client ? cipher->s2c : cipher->c2s;
   std::uint8_t nonce[12];
   MakeNonce(cipher->send_counter, nonce);
@@ -2083,7 +2083,7 @@ int OpenEnvelope(FrameCipher* cipher, bool server_to_client, Envelope* envelope)
   if (!envelope->encrypted()) {
     return UV_EPROTO;  // 已启用加密时明文帧是降级攻击
   }
-#if UVPP_HAS_CRYPTO
+#if UVPP_HAS_FILTER_CRYPTO
   const auto& key = server_to_client ? cipher->s2c : cipher->c2s;
   std::uint8_t nonce[12];
   MakeNonce(cipher->recv_counter, nonce);

@@ -13,7 +13,7 @@
 #include <set>
 #include <utility>
 
-#if UVPP_HAS_STORE_MEMORY
+#if UVPP_HAS_PLUGIN_STORE_MEMORY
 
 namespace uvpp {
 namespace store {
@@ -390,4 +390,4 @@ Result<std::shared_ptr<MetadataStore>> OpenMemoryStore(const StoreOptions& optio
 }  // namespace store
 }  // namespace uvpp
 
-#endif  // UVPP_HAS_STORE_MEMORY
+#endif  // UVPP_HAS_PLUGIN_STORE_MEMORY

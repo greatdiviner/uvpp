@@ -374,4 +374,4 @@ JSON 格式化入口（预估 5–8%，落在 2 vCPU 噪声地板内）。
 基准 harness 依赖外部竞争者源码（未入仓库）：克隆 spdlog/quill/fmtlog 到独立目录，按上述
 公平性说明配置 quill 系统时钟与 fmtlog 队列大小；使用 `-O3 -DNDEBUG` 编译后以
 `LD_PRELOAD=fastclock.so` 运行，每场景 200,000 条、3 轮取中位数，并校验输出条数/归档内容。
-`UVPP_CAP=262144` 与 `UVPP_HAS_ZLIB=1`、`UVPP_LOG_MMAP=ON` 为本次测试构建配置。
+`UVPP_CAP=262144` 与 `UVPP_HAS_FILTER_ZLIB=1`、`UVPP_LOG_MMAP=ON` 为本次测试构建配置。

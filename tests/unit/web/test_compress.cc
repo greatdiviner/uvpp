@@ -45,7 +45,7 @@ std::string SampleBody() {
 
 // --- negotiation -------------------------------------------------------------
 
-#if !UVPP_HAS_ZLIB
+#if !UVPP_HAS_FILTER_ZLIB
 
 UVPP_TEST(compress, without_zlib_nothing_is_negotiated) {
   CHECK_FALSE(uvpp::ContentCodecAvailable(uvpp::ContentCodec::kGzip));
@@ -107,7 +107,7 @@ UVPP_TEST(compress, negotiation_prefers_the_cheapest_good_coding) {
   CHECK_EQ(NegotiateEncoding("br, gzip").size(), std::size_t{1});
 }
 
-#endif  // UVPP_HAS_ZLIB
+#endif  // UVPP_HAS_FILTER_ZLIB
 
 UVPP_TEST(compress, media_types_that_are_already_compressed_are_left_alone) {
   CHECK_TRUE(uvpp::IsCompressedMediaType("image/png"));
@@ -119,7 +119,7 @@ UVPP_TEST(compress, media_types_that_are_already_compressed_are_left_alone) {
   CHECK_FALSE(uvpp::IsCompressedMediaType("application/wasm"));
 }
 
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
 
 UVPP_TEST(compress, round_trip_gzip_and_deflate) {
   const std::string body = SampleBody();
@@ -178,7 +178,7 @@ UVPP_TEST(compress, hostile_and_broken_input_is_refused) {
   CHECK_EQ(*lenient, SampleBody());
 }
 
-#endif  // UVPP_HAS_ZLIB
+#endif  // UVPP_HAS_FILTER_ZLIB
 
 #if UVPP_HAS_DNS
 
@@ -294,7 +294,7 @@ bool WaitDone(const Outcome& out) {
   return uvpp_test::WaitFor([&]() { return out.done.load() == 1; }, 10s);
 }
 
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
 
 UVPP_TEST(compress, server_negotiates_and_client_decodes) {
   Fixture fixture;
@@ -422,7 +422,7 @@ UVPP_TEST(compress, head_describes_the_encoded_body_it_does_not_send) {
   StopFixture(&fixture);
 }
 
-#endif  // UVPP_HAS_ZLIB
+#endif  // UVPP_HAS_FILTER_ZLIB
 
 // The "nothing to negotiate" path works without a codec, so it stays unguarded:
 // a build without zlib must still serve and fetch plain bodies.

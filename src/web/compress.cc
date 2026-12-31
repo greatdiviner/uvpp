@@ -14,7 +14,7 @@
 #include <memory>
 #include <utility>
 
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
 #include <zlib.h>
 #endif
 
@@ -85,7 +85,7 @@ std::pair<std::string_view, int> SplitQuality(std::string_view entry) noexcept {
   return {token, quality};
 }
 
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
 
 /// One reusable zlib stream per thread.
 ///
@@ -247,7 +247,7 @@ Result<std::string> Inflate(std::string_view input, int window_bits, std::size_t
   return out;
 }
 
-#endif  // UVPP_HAS_ZLIB
+#endif  // UVPP_HAS_FILTER_ZLIB
 
 }  // namespace
 
@@ -285,7 +285,7 @@ bool ContentCodecAvailable(ContentCodec codec) noexcept {
       return true;
     case ContentCodec::kGzip:
     case ContentCodec::kDeflate:
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
       return true;
 #else
       return false;
@@ -433,7 +433,7 @@ std::vector<ContentCodec> NegotiateEncoding(std::string_view accept_encoding) {
 Result<std::string> Compress(ContentCodec codec, std::string_view input, int level) {
   if (codec == ContentCodec::kIdentity) return std::string(input);  // "no coding" is a valid answer
   if (!ContentCodecAvailable(codec)) return Error(UV_ENOTSUP);
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
   // gzip = zlib framing + gzip header/trailer (windowBits + 16).
   const int window_bits = codec == ContentCodec::kGzip ? 15 + 16 : 15;
   return Deflate(input, level, window_bits, nullptr);
@@ -451,7 +451,7 @@ Result<std::string> Decompress(ContentCodec codec, std::string_view input,
     return std::string(input);
   }
   if (!ContentCodecAvailable(codec)) return Error(UV_ENOTSUP);
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
   if (codec == ContentCodec::kGzip) {
     // 15 + 32: accept both the gzip and the zlib wrapper, which is what every
     // real client sends when it says "gzip" (and harmless for the zlib case).
@@ -466,7 +466,7 @@ Result<std::string> Decompress(ContentCodec codec, std::string_view input,
 }
 
 Result<std::string> DecompressDeflateLenient(std::string_view input, std::size_t max_output) {
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
   int error = 0;
   // 15 + 32 first: zlib-wrapped (the RFC 9110 reading of `deflate`), then raw.
   Result<std::string> wrapped = Inflate(input, 15 + 32, max_output, &error);

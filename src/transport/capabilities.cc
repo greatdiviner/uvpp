@@ -79,7 +79,7 @@ Capabilities LocalCapabilities() {
   c.encryption |= cap::kTls | cap::kMtls;
 #endif
   c.compression = cap::kCompressionNone;
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
   c.compression |= cap::kCompressionDeflate;
 #endif
   c.congestion = cap::kCcCubic;

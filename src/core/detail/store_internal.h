@@ -24,12 +24,12 @@ std::size_t EffectiveListLimit(std::size_t limit) noexcept;
 std::int64_t NowUnixMs() noexcept;
 bool IsExpired(std::int64_t expires_at_unix_ms, std::int64_t now_ms) noexcept;
 
-#if UVPP_HAS_STORE_MEMORY
+#if UVPP_HAS_PLUGIN_STORE_MEMORY
 Result<std::shared_ptr<MetadataStore>> OpenMemoryStore(const StoreOptions& options);
 #endif
 
-#if (UVPP_HAS_STORE_SQLITE) || \
-    (UVPP_HAS_STORE_SQLCIPHER)
+#if (UVPP_HAS_PLUGIN_STORE_SQLITE) || \
+    (UVPP_HAS_PLUGIN_STORE_SQLCIPHER)
 Result<std::shared_ptr<MetadataStore>> OpenSqliteStore(const StoreOptions& options,
                                                        Backend backend);
 #endif

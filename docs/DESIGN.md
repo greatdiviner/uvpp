@@ -981,7 +981,7 @@ base64 编码的是**载荷**，帧头仍然是二进制的。要端到端纯文
 
 ### 17.12.7 模块化：默认 OFF，缺失是错误码
 
-`UVPP_FILTER_ZLIB` / `UVPP_FILTER_CRYPTO` 默认 OFF，因为它们是**可选依赖**：一个只做 TCP 服务端的项目不该被迫装 OpenSSL。`filter_deflate.cc` / `filter_crypto.cc` 都是单文件内 `#if` 实现 / `#else` 桩，永远参与编译，所以"没编译进来"表现为工厂返回 `UV_ENOTSUP`，而不是链接错误——业务代码可以用 `UVPP_HAS_ZLIB` / `UVPP_HAS_CRYPTO`（`PUBLIC` 定义）在编译期决定配置，`filter_pipeline` 示例的 `Pipeline()` 就是这么写的：模块全关时自动退化成空栈，同一个示例照跑。
+`UVPP_FILTER_ZLIB` / `UVPP_FILTER_CRYPTO` 默认 OFF，因为它们是**可选依赖**：一个只做 TCP 服务端的项目不该被迫装 OpenSSL。`filter_deflate.cc` / `filter_crypto.cc` 都是单文件内 `#if` 实现 / `#else` 桩，永远参与编译，所以"没编译进来"表现为工厂返回 `UV_ENOTSUP`，而不是链接错误——业务代码可以用 `UVPP_HAS_FILTER_ZLIB` / `UVPP_HAS_FILTER_CRYPTO`（`PUBLIC` 定义）在编译期决定配置，`filter_pipeline` 示例的 `Pipeline()` 就是这么写的：模块全关时自动退化成空栈，同一个示例照跑。
 
 ### 17.12.8 FEC 为什么不在这里
 
@@ -5488,7 +5488,7 @@ loop 维护独立截止时间表（`(deadline_ns, sequence)` 排序），Timer �
 | HTTP/2 | 二进制分帧 + 连接级流控 + HPACK 动态表，逐连接状态机（不是逐消息变换）。它要的是一个"多路复用传输"，与 `Stream` 的"一条流 = 一条连接"模型冲突；真要做得先有 §17.10.8 那套多路复用层 |
 | HTTP 路由 / 中间件 / cookie / 会话 | 应用策略，不是传输设施；进了库就变成"要么全用、要么绕过" |
 | WebSocket 的其它扩展（`permessage-deflate` 除外） | RSV 位的语义由扩展定义，每加一个就是一层新的状态机。只实现了 RFC 7692 这一个有广泛实现的扩展（§17.26）；其余扩展一律"RSV 置位即错误" |
-| 摘要算法自实现 / HKDF / BLAKE3 内置 | 内嵌一份自己的 SHA-2 或 BLAKE3 源码，等于把"密码学实现审计"变成库的义务：侧信道、长度扩展、secrets 处理都得自己兜。所以 v3.38 的 `hash::` 只做两件事：**内置 XXH64**（非密码学，8 KB 粒度的错误检测，不需要审计），**SHA-256 走已依赖的 OpenSSL**（`UVPP_HAS_CRYPTO`，与 TLS 是同一份实现）。BLAKE3 与 XXH3 同处理：`Available()` 返 false、`Create` 报 `UV_ENOTSUP`，要就链上游。通用 `hash::` 仍不单独开放 HKDF；HKDF-SHA256 只在 v4.08 的 P2P 密钥调度适配器 `p2p_crypto` 内部使用（§17.80） |
+| 摘要算法自实现 / HKDF / BLAKE3 内置 | 内嵌一份自己的 SHA-2 或 BLAKE3 源码，等于把"密码学实现审计"变成库的义务：侧信道、长度扩展、secrets 处理都得自己兜。所以 v3.38 的 `hash::` 只做两件事：**内置 XXH64**（非密码学，8 KB 粒度的错误检测，不需要审计），**SHA-256 走已依赖的 OpenSSL**（`UVPP_HAS_FILTER_CRYPTO`，与 TLS 是同一份实现）。BLAKE3 与 XXH3 同处理：`Available()` 返 false、`Create` 报 `UV_ENOTSUP`，要就链上游。通用 `hash::` 仍不单独开放 HKDF；HKDF-SHA256 只在 v4.08 的 P2P 密钥调度适配器 `p2p_crypto` 内部使用（§17.80） |
 | TURN 分配（客户端或服务端） | 那是"租一个中继端口"：鉴权、分配生命周期、permission/channel 绑定、服务端的端口池与配额。对称 NAT 互打只能靠它，但它是一个独立的服务，不是一个传输装饰器。`stun::` 留了位置（`ice::` 的 `kRelay` 候选），要做时按 §17.32 的形状再加一个 `turn::` |
 | SDP / trickle-ICE 线上格式 / DTLS-SRTP | WebRTC 的栈。候选怎么交换是业务决定（WebSocket、KCP 信令、自己的调度中心都能用），一旦把 SDP 解析写进库，"某家浏览器的方言"就会变成库的兼容性负担 |
 | UPnP / IGD（SSDP + SOAP） | 不在 §17.33 一起做的原因不是「没用」，而是「形状不同」：它要组播发现设备、拉设备描述 XML、拼 SOAP 动作，是一套 HTTP 客户端 + 最小 XML 抽取器的组合。它能复用 `http::Client`，但成功率的现实值远低于 NAT-PMP/PCP（大量 CPE 实现残缺），定位是**加速项**而不是前提，排在 `ice::` 之后再评估 |

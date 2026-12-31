@@ -746,7 +746,7 @@ UVPP_TEST(signaling, ids_and_snowflake_are_stable_and_monotonic) {
   }
 }
 
-#if UVPP_HAS_CRYPTO
+#if UVPP_HAS_FILTER_CRYPTO
 UVPP_TEST(signaling, hmac_tickets_sign_verify_and_reject) {
   auto signer = uvpp::signaling::HmacTicketSigner::Create("current-key", "previous-key");
   CHECK_TRUE(static_cast<bool>(signer));
@@ -790,7 +790,7 @@ UVPP_TEST(signaling, hmac_tickets_sign_verify_and_reject) {
   // 空密钥不给创建：没有「凑合的默认密钥」。
   CHECK_FALSE(static_cast<bool>(uvpp::signaling::HmacTicketSigner::Create("")));
 }
-#endif  // UVPP_HAS_CRYPTO
+#endif  // UVPP_HAS_FILTER_CRYPTO
 
 UVPP_TEST(signaling, memory_stores_behave_like_the_contract) {
   LoopThread thread("uvpp.signaling.stores");
@@ -1247,7 +1247,7 @@ Task<void> RekeyScenario(Server* server, std::shared_ptr<Client> client,
 }
 
 UVPP_TEST(signaling, encrypted_frames_and_rekey_round_trip) {
-#if !UVPP_HAS_CRYPTO
+#if !UVPP_HAS_FILTER_CRYPTO
   // 加密帧与密钥协商依赖 libcrypto；crypto-off 构建下这两个用例不适用，
   // 直接返回而不是失败，避免把"没开加密"误报成代码缺陷。
   return;
@@ -1307,7 +1307,7 @@ Task<void> ConnectWithDeadlineScenario(std::shared_ptr<Client> client, ClientRun
 }
 
 UVPP_TEST(signaling, cipher_key_mismatch_rejects_connection) {
-#if !UVPP_HAS_CRYPTO
+#if !UVPP_HAS_FILTER_CRYPTO
   // 加密帧与密钥协商依赖 libcrypto；crypto-off 构建下这两个用例不适用，
   // 直接返回而不是失败，避免把"没开加密"误报成代码缺陷。
   return;

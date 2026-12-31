@@ -213,7 +213,7 @@ void RunContract(Backend backend, const std::string& path) {
 }  // namespace
 
 UVPP_TEST(store, memory_contract) {
-#if UVPP_HAS_STORE_MEMORY
+#if UVPP_HAS_PLUGIN_STORE_MEMORY
   RunContract(Backend::kMemory, "");
 #else
   StoreOptions options;
@@ -223,7 +223,7 @@ UVPP_TEST(store, memory_contract) {
 }
 
 UVPP_TEST(store, memory_quota_concurrency_and_read_only) {
-#if UVPP_HAS_STORE_MEMORY
+#if UVPP_HAS_PLUGIN_STORE_MEMORY
   StoreOptions options;
   options.backend = Backend::kMemory;
   options.memory_limit_bytes = 10;
@@ -287,7 +287,7 @@ UVPP_TEST(store, backend_availability_and_sqlcipher_key_validation) {
   options.backend = Backend::kSqlite;
   options.path = "/tmp/uvpp_store_unused.db";
   auto sqlite = OpenStore(options);
-#if UVPP_HAS_STORE_SQLITE
+#if UVPP_HAS_PLUGIN_STORE_SQLITE
   CHECK_TRUE(sqlite.has_value());
 #else
   CHECK_TRUE(IsError(sqlite, UV_ENOTSUP));
@@ -297,7 +297,7 @@ UVPP_TEST(store, backend_availability_and_sqlcipher_key_validation) {
   cipher.backend = Backend::kSqlCipher;
   cipher.path = "/tmp/uvpp_store_unused_cipher.db";
   auto sqlcipher = OpenStore(cipher);
-#if UVPP_HAS_STORE_SQLCIPHER
+#if UVPP_HAS_PLUGIN_STORE_SQLCIPHER
   CHECK_TRUE(IsError(sqlcipher, UV_EINVAL));
 #else
   CHECK_TRUE(IsError(sqlcipher, UV_ENOTSUP));
@@ -306,12 +306,12 @@ UVPP_TEST(store, backend_availability_and_sqlcipher_key_validation) {
 #if UVPP_HAS_STORE
   StoreOptions auto_opts;
   auto auto_store = OpenStore(auto_opts);
-#if UVPP_HAS_STORE_MEMORY && !(UVPP_HAS_STORE_SQLITE) && \
-    !(UVPP_HAS_STORE_SQLCIPHER)
+#if UVPP_HAS_PLUGIN_STORE_MEMORY && !(UVPP_HAS_PLUGIN_STORE_SQLITE) && \
+    !(UVPP_HAS_PLUGIN_STORE_SQLCIPHER)
   CHECK_TRUE(auto_store.has_value());
-#elif !(UVPP_HAS_STORE_MEMORY) && \
-    !(UVPP_HAS_STORE_SQLITE) && \
-    !(UVPP_HAS_STORE_SQLCIPHER)
+#elif !(UVPP_HAS_PLUGIN_STORE_MEMORY) && \
+    !(UVPP_HAS_PLUGIN_STORE_SQLITE) && \
+    !(UVPP_HAS_PLUGIN_STORE_SQLCIPHER)
   CHECK_TRUE(IsError(auto_store, UV_ENOTSUP));
 #else
   (void)auto_store;
@@ -322,7 +322,7 @@ UVPP_TEST(store, backend_availability_and_sqlcipher_key_validation) {
 #endif
 }
 
-#if UVPP_HAS_STORE_SQLITE
+#if UVPP_HAS_PLUGIN_STORE_SQLITE
 
 UVPP_TEST(store, sqlite_persistence_and_contract) {
   const auto path = TempDbPath("contract");
@@ -424,9 +424,9 @@ UVPP_TEST(store, sqlite_auto_selects_and_corrupt_or_missing_path_errors) {
   RemoveDb(empty_path);
 }
 
-#endif  // UVPP_HAS_STORE_SQLITE
+#endif  // UVPP_HAS_PLUGIN_STORE_SQLITE
 
-#if UVPP_HAS_STORE_SQLCIPHER
+#if UVPP_HAS_PLUGIN_STORE_SQLCIPHER
 
 UVPP_TEST(store, sqlcipher_key_roundtrip_and_wrong_key) {
   const auto path = TempDbPath("cipher");
@@ -462,4 +462,4 @@ UVPP_TEST(store, sqlcipher_key_roundtrip_and_wrong_key) {
   RemoveDb(path);
 }
 
-#endif  // UVPP_HAS_STORE_SQLCIPHER
+#endif  // UVPP_HAS_PLUGIN_STORE_SQLCIPHER

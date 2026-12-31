@@ -40,6 +40,16 @@ jobs:
       - name: Fail on macro guards, missing guards, or doubled `#pragma once`
         run: python3 scripts/ci/check_include_guards.py
 
+  feature-switches:
+    name: feature-switches-and-options-doc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: One option = one macro, always 0/1, name derivable from the option
+        run: python3 scripts/ci/check_feature_macros.py
+      - name: docs/OPTIONS.md matches CMakeLists.txt
+        run: python3 scripts/ci/gen_options_doc.py --check
+
   public-api-style:
     name: public-api-style-and-layers
     runs-on: ubuntu-latest
@@ -187,14 +197,14 @@ jobs:
             os: ubuntu-latest
             configure: >
               cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-              -DUVPP_BUILD_SHARED=ON -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
+              -DBUILD_SHARED_LIBS=ON -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
             build: cmake --build build --parallel
             test: ctest --test-dir build --output-on-failure
           - name: linux-x64-static-shared-deps
             os: ubuntu-latest
             configure: >
               cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-              -DUVPP_BUILD_SHARED=OFF -DUVPP_DEPS_SHARED=ON
+              -DBUILD_SHARED_LIBS=OFF -DUVPP_LINK_DEPS_SHARED=ON
               -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
             build: cmake --build build --parallel
             test: ctest --test-dir build --output-on-failure
@@ -202,7 +212,7 @@ jobs:
             os: ubuntu-latest
             configure: >
               cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-              -DUVPP_BUILD_SHARED=ON -DUVPP_DEPS_SHARED=ON
+              -DBUILD_SHARED_LIBS=ON -DUVPP_LINK_DEPS_SHARED=ON
               -DUVPP_BUILD_TESTS=ON -DUVPP_BUILD_EXAMPLES=ON
             build: cmake --build build --parallel
             test: ctest --test-dir build --output-on-failure

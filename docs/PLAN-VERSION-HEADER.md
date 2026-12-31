@@ -82,7 +82,7 @@ UVPP_API const char* LibuvVersionString() noexcept;
   `include/uvpp/version.h` 的 `UVPP_VERSION_MAJOR/MINOR/PATCH`，与
   `PROJECT_VERSION_MAJOR/MINOR/PATCH` 比较；不一致报错并给出两处修改位置。
   检查失败不生成半成品头（因为不再生成）。
-- 保持 `UVPP_BUILD_SHARED=ON` 下 `UVPP_API` 导出 `VersionString`；确认
+- 保持 `BUILD_SHARED_LIBS=ON` 下 `UVPP_API` 导出 `VersionString`；确认
   Windows DLL 符号导出与静态库消费者均可链接。
 
 ### 3.3 文档与版本

@@ -155,12 +155,48 @@ else()
   set(_uvpp_default_tools ON)
 endif()
 
-option(UVPP_BUILD_TESTS "Build the uvpp test suite" ${_uvpp_default_tools})
+# Naming rules for everything below (checked by scripts/ci/check_feature_macros.py):
+#
+#   * one feature = one `option(UVPP_<NAME>)` = one `UVPP_HAS_<NAME>` macro,
+#     always published as 0 or 1. The macro name is derivable from the option
+#     name, and vice versa - no spelling drift, no second name for one switch.
+#   * a dependent option defaults to ON only when its prerequisite is ON, so
+#     `cmake -LA` never reports ON for something this configuration cannot
+#     build. Passing -DUVPP_X=ON against an OFF prerequisite still fails the
+#     same way it always did: configure prints "UVPP_X=ON was dropped: needs
+#     ..." and the macro stays 0.
+#   * options are grouped by what turning them on costs you: build products,
+#     self-contained modules, modules with an external dependency, the P2P
+#     plane, and policy/plugin layers.
+
+# ---------------------------------------------------------------------------
+# Build products and tooling
+# ---------------------------------------------------------------------------
+option(BUILD_SHARED_LIBS "Build uvpp as a shared library with an explicit export surface"
+       OFF)
+option(UVPP_LINK_DEPS_SHARED
+  "Link third-party dependencies dynamically when the provider supports it (independent of BUILD_SHARED_LIBS)"
+  OFF)
+if(DEFINED BUILD_TESTING)
+  set(_uvpp_default_tests ${BUILD_TESTING})
+else()
+  set(_uvpp_default_tests ${_uvpp_default_tools})
+endif()
+option(UVPP_BUILD_TESTS "Build the uvpp test suite" ${_uvpp_default_tests})
 option(UVPP_BUILD_EXAMPLES "Build the uvpp examples" ${_uvpp_default_tools})
-option(UVPP_BUILD_APPS "Build the uvppd daemon" ${_uvpp_default_tools})
+option(UVPP_BUILD_APPS "Build the uvppd daemon (needs UVPP_TLS)" ${_uvpp_default_tools})
 option(UVPP_BUILD_BENCHMARKS
   "Build the offline benchmarks (hit-rate traces, micro-benchmarks)" OFF)
-option(UVPP_INSTALL "Generate install and export rules" ON)
+if(CMAKE_SKIP_INSTALL_RULES)
+  set(_uvpp_default_install OFF)
+else()
+  set(_uvpp_default_install ON)
+endif()
+option(UVPP_INSTALL "Generate install and export rules" ${_uvpp_default_install})
+
+# ---------------------------------------------------------------------------
+# Modules with no external dependency
+# ---------------------------------------------------------------------------
 option(UVPP_DNS "Build the asynchronous resolver (uvpp::Resolver)" ON)
 option(UVPP_DNS_NATIVE_ASYNC
   "Use the platform's own asynchronous resolver (GetAddrInfoExW / CFHost) instead of libuv's thread pool"
@@ -175,60 +211,65 @@ option(UVPP_KCP
 option(UVPP_KCP_CONV_MIGRATION
   "Build the KCP 64-bit conv protocol core (KcpWireHeader/KcpFrame/KcpDemux/KcpNegotiator/KcpPathValidator) and migration envelope; no 32-bit conv path"
   ON)
-option(UVPP_P2P_NEGOTIATION
-  "Build the unified P2P negotiation layer (UVNP messages, selection, signaling transport race)"
-  ON)
-option(UVPP_P2P_TCP
-  "Enable the TLS-over-TCP adapter for unified P2P negotiation (requires UVPP_TLS to take effect)"
-  ON)
-option(UVPP_P2P_UDP
-  "Build the single UDP main socket and UDP path probing layer (requires UVPP_P2P_NEGOTIATION)"
-  ON)
-option(UVPP_P2P_MULTI_SOCKET
-  "Build the optional multi-socket group (control + dedicated data/aux sockets) for high-isolation / multi-NIC deployments"
-  OFF)
-option(UVPP_P2P_PROTOBUF_WIRE
-  "Enable UVNP v2 built-in proto3 wire codec and Protobuf negotiation payloads (no libprotobuf)"
-  ON)
-option(UVPP_P2P_CRYPTO
-  "Enable P2P X25519+HKDF-SHA256 key schedule and AES-256-GCM KCP provider (needs OpenSSL Crypto via UVPP_TLS or UVPP_FILTER_CRYPTO)"
-  ON)
-option(UVPP_P2P_KCP
-  "Build the KCP data plane over UdpMainSocket (TYPE_KCP_PAYLOAD, migration/PlainTag support)"
-  ON)
-option(UVPP_KCP_FEC
-  "Enable the KCP built-in optional XOR-FEC layer (runtime opt-in per P2pKcpOptions::fec)"
-  ON)
-option(UVPP_P2P_RELAY
-  "Enable P2P relay fallback policy hooks (TURN relay candidate support)"
-  OFF)
 option(UVPP_HTTP
   "Build the HTTP/1.1 and WebSocket message layers (uvpp::http, uvpp::ws); no dependencies"
   ON)
-option(UVPP_TLS
-  "Build the TLS transport (uvpp::TlsStream); needs OpenSSL 3, the only external dependency"
-  OFF)
 option(UVPP_REGISTRY
   "Build the control-plane registry (uvpp::registry)" ON)
 option(UVPP_CONFIG
   "Build the control-plane config center (uvpp::config)" ON)
+option(UVPP_METRICS
+  "Build the lightweight in-memory metrics framework (uvpp::metrics, no OTel dependency)"
+  ON)
+option(UVPP_TRANSPORT_MANAGER
+  "Build the unified transport Node and ConnectionManager (uvpp::transport)" ON)
+option(UVPP_TRANSPORT_NEGOTIATE
+  "Build the transport capability bitmap negotiation (uvpp::transport::Capabilities)" ON)
+option(UVPP_TRANSPORT_ADAPTERS
+  "Build unified Stream adapters for WebSocket and p2p::Mux" ON)
+option(UVPP_TRANSPORT_MULTIPATH
+  "Build multi-path PathSet/PathStream evaluation and migration hints (v3.70)" ON)
+option(UVPP_TRANSPORT_POLICY
+  "Build transport access/QoS/budget/security policy helpers (v3.71)" ON)
+option(UVPP_TRANSPORT_METRICS
+  "Build tag-aware transport observability (uvpp::transport::ScenarioMetrics); no dependencies"
+  ON)
+option(UVPP_TRANSFER_RANGE
+  "Build generic transfer Range/PieceSource/PieceFetcher helpers (v3.72)" ON)
+option(UVPP_STORE
+  "Build the metadata storage abstraction and OpenStore factory (uvpp::store)" ON)
 option(UVPP_REDIS
   "Build the optional Redis (RESP2) client plugin (uvpp::store::redis); no external dependencies"
   OFF)
-option(UVPP_POSTGRES
-  "Build the optional PostgreSQL client (uvpp::store::postgres); needs libpq 14+"
+
+# Plugin layer (v3.73): off by default, each is a self-contained decorator or
+# helper with no dependency of its own.
+option(UVPP_DISCOVERY
+  "Build generic node Discovery abstraction and providers (v3.73, plugin)" OFF)
+option(UVPP_TAP
+  "Build Tap traffic mirroring Stream decorator (v3.73, plugin)" OFF)
+option(UVPP_SIGNAL_CHANNEL
+  "Build Channel signaling abstraction over stream/datagram (v3.73, plugin)" OFF)
+option(UVPP_RPC
+  "Build minimal rpc Client/Server over unified Stream (v3.73, plugin)" OFF)
+
+# ---------------------------------------------------------------------------
+# Modules with an external dependency
+# ---------------------------------------------------------------------------
+option(UVPP_TLS
+  "Build the TLS transport (uvpp::TlsStream); needs OpenSSL 3, the only external dependency"
   OFF)
+option(UVPP_DTLS
+  "Build the optional DTLS 1.2 datagram security session (uvpp::DtlsSession); needs UVPP_TLS=ON"
+  ${UVPP_TLS})
 option(UVPP_PROTOBUF
   "Build the shared control-plane Protobuf layer (uvpp::proto, protobuf-lite); needs protobuf + protoc"
   OFF)
 option(UVPP_WIRE_PROTOBUF
   "Store registry/config values as uvpp.v1 protobuf (needs UVPP_PROTOBUF); OFF forces the legacy text codec"
-  ON)
-option(UVPP_INTEGRATIONS
-  "Build the optional external-service adapters (SigV4/pb/snappy/json_scan; S3/ES/Consul/Prometheus); needs UVPP_HTTP=ON"
-  OFF)
-option(UVPP_DTLS
-  "Build the optional DTLS 1.2 datagram security session (uvpp::DtlsSession); needs UVPP_TLS=ON"
+  ${UVPP_PROTOBUF})
+option(UVPP_POSTGRES
+  "Build the optional PostgreSQL client (uvpp::store::postgres); needs libpq 14+"
   OFF)
 option(UVPP_PICOQUIC
   "Build the picoquic P2P QUIC backend (uvpp::p2p::PicoquicBackend); needs picoquic.h + libpicotls"
@@ -248,54 +289,77 @@ set(UVPP_NGTCP2_EXTRA_INCLUDE_DIRS "" CACHE STRING
 set(UVPP_NGTCP2_LIBRARY "" CACHE FILEPATH "libngtcp2.a when UVPP_NGTCP2=ON")
 set(UVPP_NGTCP2_CRYPTO_LIBRARY "" CACHE FILEPATH "libngtcp2_crypto_picotls.a when UVPP_NGTCP2=ON")
 option(UVPP_FILTER_ZLIB
-  "Build the zlib based message compressors (uvpp::filter MakeCompressor); needs zlib"
+  "Build the zlib based message compressors (uvpp::filter MakeCompressor); needs zlib-ng or system zlib"
   OFF)
 option(UVPP_FILTER_CRYPTO
   "Build the AEAD message ciphers (uvpp::filter MakeCipher); needs OpenSSL 3 Crypto"
   OFF)
-option(UVPP_BUILD_SHARED
-  "Build uvpp as a shared library with an explicit export surface (default: static)"
-  OFF)
-option(UVPP_DEPS_SHARED
-  "Link third-party dependencies dynamically when the provider supports it (independent of UVPP_BUILD_SHARED)"
+option(UVPP_INTEGRATIONS
+  "Build the optional external-service adapters (SigV4/pb/snappy/json_scan; S3/ES/Consul/Prometheus); needs UVPP_HTTP=ON"
   OFF)
 
-option(UVPP_TRANSPORT_NEGOTIATE
-  "Build the transport capability bitmap negotiation (uvpp::transport::Capabilities)" ON)
-option(UVPP_TRANSPORT_ADAPTERS
-  "Build unified Stream adapters for WebSocket and p2p::Mux" ON)
-option(UVPP_TRANSPORT_MULTIPATH
-  "Build multi-path PathSet/PathStream evaluation and migration hints (v3.70)" ON)
-option(UVPP_TRANSPORT_POLICY
-  "Build transport access/QoS/budget/security policy helpers (v3.71)" ON)
-option(UVPP_TRANSPORT_METRICS
-  "Build tag-aware transport observability (uvpp::transport::ScenarioMetrics); no dependencies"
+# ---------------------------------------------------------------------------
+# P2P plane: the negotiation layer plus the data planes built on top of it
+# ---------------------------------------------------------------------------
+option(UVPP_P2P_NEGOTIATION
+  "Build the unified P2P negotiation layer (UVNP messages, selection, signaling transport race)"
   ON)
-option(UVPP_TRANSFER_RANGE
-  "Build generic transfer Range/PieceSource/PieceFetcher helpers (v3.72)" ON)
-option(UVPP_DISCOVERY
-  "Build generic node Discovery abstraction and providers (v3.73, plugin)" OFF)
-option(UVPP_TAP
-  "Build Tap traffic mirroring Stream decorator (v3.73, plugin)" OFF)
-option(UVPP_SIGNAL_CHANNEL
-  "Build Channel signaling abstraction over stream/datagram (v3.73, plugin)" OFF)
-option(UVPP_RPC
-  "Build minimal rpc Client/Server over unified Stream (v3.73, plugin)" OFF)
-option(UVPP_STORE
-  "Build the metadata storage abstraction and OpenStore factory (uvpp::store)" ON)
+option(UVPP_P2P_TCP
+  "Enable the TLS-over-TCP adapter for unified P2P negotiation (needs UVPP_TLS to take effect)"
+  ${UVPP_TLS})
+if(UVPP_P2P_NEGOTIATION AND (UVPP_TLS OR UVPP_FILTER_CRYPTO))
+  set(_uvpp_default_p2p_crypto ON)
+else()
+  set(_uvpp_default_p2p_crypto OFF)
+endif()
+option(UVPP_P2P_CRYPTO
+  "Enable P2P X25519+HKDF-SHA256 key schedule and AES-256-GCM KCP provider (needs OpenSSL Crypto via UVPP_TLS or UVPP_FILTER_CRYPTO)"
+  ${_uvpp_default_p2p_crypto})
+option(UVPP_P2P_UDP
+  "Build the single UDP main socket and UDP path probing layer (requires UVPP_P2P_NEGOTIATION)"
+  ${UVPP_P2P_NEGOTIATION})
+option(UVPP_P2P_MULTI_SOCKET
+  "Build the optional multi-socket group (control + dedicated data/aux sockets) for high-isolation / multi-NIC deployments"
+  OFF)
+option(UVPP_P2P_PROTOBUF_WIRE
+  "Enable UVNP v2 built-in proto3 wire codec and Protobuf negotiation payloads (no libprotobuf)"
+  ${UVPP_P2P_NEGOTIATION})
+if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_UDP AND UVPP_KCP AND UVPP_KCP_CONV_MIGRATION)
+  set(_uvpp_default_p2p_kcp ON)
+else()
+  set(_uvpp_default_p2p_kcp OFF)
+endif()
+option(UVPP_P2P_KCP
+  "Build the KCP data plane over UdpMainSocket (TYPE_KCP_PAYLOAD, migration/PlainTag support)"
+  ${_uvpp_default_p2p_kcp})
+option(UVPP_KCP_FEC
+  "Enable the KCP built-in optional XOR-FEC layer (runtime opt-in per P2pKcpOptions::fec)"
+  ${_uvpp_default_p2p_kcp})
+option(UVPP_P2P_RELAY
+  "Enable P2P relay fallback policy hooks (TURN relay candidate support)"
+  OFF)
+
+# ---------------------------------------------------------------------------
+# Metadata store plugins and the PCDN cache built on them
+# ---------------------------------------------------------------------------
 option(UVPP_PLUGIN_STORE_MEMORY
-  "Build the in-memory metadata store plugin (no dependency, default)" ON)
+  "Build the in-memory metadata store plugin (no dependency, default)" ${UVPP_STORE})
 option(UVPP_PLUGIN_STORE_SQLITE
   "Build the SQLite metadata store plugin (vendored SQLite 3.55.0 amalgamation, persistent default)" OFF)
 option(UVPP_PLUGIN_STORE_SQLCIPHER
   "Build the SQLCipher metadata store plugin (vendored SQLCipher 4.22.0 amalgamation; mutually exclusive with SQLite)" OFF)
 option(UVPP_PCDN_NODE_CACHE
   "Build the PCDN node block cache (content-addressed blocks + block_meta table; requires UVPP_PLUGIN_STORE_SQLITE or UVPP_PLUGIN_STORE_SQLCIPHER)" OFF)
-option(UVPP_TRANSPORT_MANAGER
-  "Build the unified transport Node and ConnectionManager (uvpp::transport)" ON)
-option(UVPP_METRICS
-  "Build the lightweight in-memory metrics framework (uvpp::metrics, no OTel dependency)"
-  ON)
+
+# ---------------------------------------------------------------------------
+# Dependency providers (STRING/PATH knobs, not feature switches)
+# ---------------------------------------------------------------------------
+# uvpp's own flavour comes from the CMake standard variable; the code below uses
+# this one alias so that flipping BUILD_SHARED_LIBS while adding a third-party
+# subdirectory can never change uvpp itself.
+set(_uvpp_shared ${BUILD_SHARED_LIBS})
+
+
 set(UVPP_LIBUV_PROVIDER "auto" CACHE STRING
     "Where libuv comes from: auto | fetch | vendored | system")
 set_property(CACHE UVPP_LIBUV_PROVIDER PROPERTY STRINGS auto fetch vendored system)
@@ -378,26 +442,26 @@ endfunction()
 # A shared uvpp needs a position independent libuv, and libuv's own build leaves PIC
 # off for its static default. Setting it here (before libuv is added) makes every
 # target below inherit it, including the vendored/fetched one.
-if(UVPP_BUILD_SHARED)
+if(_uvpp_shared)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
 if(UVPP_LIBUV_PROVIDER STREQUAL "system")
   find_package(libuv REQUIRED)
   set(UVPP_LIBUV_TARGET "libuv::libuv")
-  if(UVPP_DEPS_SHARED)
+  if(UVPP_LINK_DEPS_SHARED)
     # A system finder gives us whatever the platform installed; if it only has
     # a static archive we keep it instead of failing the configure.
     if(DEFINED LIBUV_LIBRARY AND NOT LIBUV_LIBRARY MATCHES "\\.(so|dylib|dll)(\\..*)?$|\\.tbd$")
-      message(STATUS "uvpp: UVPP_DEPS_SHARED=ON requested, but system libuv is static; using static")
+      message(STATUS "uvpp: UVPP_LINK_DEPS_SHARED=ON requested, but system libuv is static; using static")
     endif()
   endif()
 else()
   # libuv's own build selects uv (shared) vs uv_a (static) from
   # BUILD_SHARED_LIBS, and only builds uv when LIBUV_BUILD_SHARED is ON. Drive
-  # it from UVPP_DEPS_SHARED without leaking that choice into unrelated targets.
+  # it from UVPP_LINK_DEPS_SHARED without leaking that choice into unrelated targets.
   set(_uvpp_saved_build_shared_libs "${BUILD_SHARED_LIBS}")
-  if(UVPP_DEPS_SHARED)
+  if(UVPP_LINK_DEPS_SHARED)
     set(_uvpp_libuv_shared ON)
   else()
     set(_uvpp_libuv_shared OFF)
@@ -433,12 +497,12 @@ else()
 endif()
 
 message(STATUS "uvpp: libuv target = ${UVPP_LIBUV_TARGET}")
-if(UVPP_BUILD_SHARED)
+if(_uvpp_shared)
   set(_uvpp_self_flavour "shared")
 else()
   set(_uvpp_self_flavour "static")
 endif()
-if(UVPP_DEPS_SHARED)
+if(UVPP_LINK_DEPS_SHARED)
   set(_uvpp_deps_flavour "shared")
 else()
   set(_uvpp_deps_flavour "static")
@@ -453,7 +517,7 @@ message(STATUS "uvpp: linkage matrix = uvpp:${_uvpp_self_flavour} / third-party:
 # symbols from the dynamic table as a second line of defence. MSVC only exports
 # symbols explicitly marked __declspec(dllexport), so nothing to do there;
 # Apple ld has no --exclude-libs, but hidden visibility covers the archive.
-if(UVPP_BUILD_SHARED AND NOT UVPP_DEPS_SHARED)
+if(_uvpp_shared AND NOT UVPP_LINK_DEPS_SHARED)
   get_target_property(_uvpp_libuv_real ${UVPP_LIBUV_TARGET} ALIASED_TARGET)
   if(NOT _uvpp_libuv_real)
     set(_uvpp_libuv_real "${UVPP_LIBUV_TARGET}")
@@ -469,7 +533,7 @@ if(UVPP_BUILD_SHARED AND NOT UVPP_DEPS_SHARED)
     endif()
     message(STATUS "uvpp: hiding static libuv symbols inside shared uvpp")
   elseif(_uvpp_libuv_type STREQUAL "SHARED_LIBRARY")
-    message(STATUS "uvpp: UVPP_DEPS_SHARED=OFF requested, but libuv target is shared; using shared")
+    message(STATUS "uvpp: UVPP_LINK_DEPS_SHARED=OFF requested, but libuv target is shared; using shared")
   endif()
 endif()
 
@@ -478,7 +542,7 @@ uvpp_require_libuv_version()
 # ---------------------------------------------------------------------------
 # Library
 # ---------------------------------------------------------------------------
-if(UVPP_BUILD_SHARED)
+if(_uvpp_shared)
   set(UVPP_LIBRARY_TYPE SHARED)
 else()
   set(UVPP_LIBRARY_TYPE STATIC)
@@ -617,7 +681,7 @@ function(uvpp_find_openssl)
         "(run git submodule update --init --recursive third_party/openssl)")
     endif()
     set(_in_tree TRUE)
-  elseif(UVPP_OPENSSL_PROVIDER STREQUAL "auto" AND NOT WIN32 AND NOT UVPP_DEPS_SHARED
+  elseif(UVPP_OPENSSL_PROVIDER STREQUAL "auto" AND NOT WIN32 AND NOT UVPP_LINK_DEPS_SHARED
          AND EXISTS "${_ossl_src}/Configure")
     set(_in_tree TRUE)
   endif()
@@ -632,7 +696,7 @@ function(uvpp_find_openssl)
     message(STATUS "uvpp: OpenSSL ${OPENSSL_VERSION} (in-tree, third_party/openssl)")
     return()
   endif()
-  set(_prefer_shared ${UVPP_DEPS_SHARED})
+  set(_prefer_shared ${UVPP_LINK_DEPS_SHARED})
   if(_prefer_shared)
     set(_order FALSE TRUE)
   else()
@@ -722,9 +786,9 @@ if(UVPP_STORE)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE=1)
   if(UVPP_PLUGIN_STORE_MEMORY)
     target_sources(uvpp PRIVATE ${UVPP_CORE_STORE_MEMORY_SOURCES})
-    target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE_MEMORY=1)
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_PLUGIN_STORE_MEMORY=1)
   else()
-    target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE_MEMORY=0)
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_PLUGIN_STORE_MEMORY=0)
   endif()
   if(UVPP_PLUGIN_STORE_SQLITE)
     # Vendored SQLite amalgamation (third_party/sqlite3, public domain).  Built
@@ -736,7 +800,7 @@ if(UVPP_STORE)
     target_sources(uvpp PRIVATE ${_uvpp_sql_amalgamation} ${UVPP_CORE_STORE_SQLITE_SOURCES})
     target_include_directories(uvpp SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite3")
     target_compile_definitions(uvpp PRIVATE UVPP_STORE_BACKEND_SQLCIPHER=0)
-    target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE_SQLITE=1 UVPP_HAS_STORE_SQLCIPHER=0)
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_PLUGIN_STORE_SQLITE=1 UVPP_HAS_PLUGIN_STORE_SQLCIPHER=0)
     if(MSVC)
       set_source_files_properties("${_uvpp_sql_amalgamation}" PROPERTIES COMPILE_OPTIONS "/W0")
     else()
@@ -763,7 +827,7 @@ if(UVPP_STORE)
                                              SQLITE_TEMP_STORE=2
                                              SQLITE_EXTRA_INIT=sqlcipher_extra_init
                                              SQLITE_EXTRA_SHUTDOWN=sqlcipher_extra_shutdown)
-    target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE_SQLITE=0 UVPP_HAS_STORE_SQLCIPHER=1)
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_PLUGIN_STORE_SQLITE=0 UVPP_HAS_PLUGIN_STORE_SQLCIPHER=1)
     if(MSVC)
       set_source_files_properties("${_uvpp_sql_amalgamation}" PROPERTIES COMPILE_OPTIONS "/W0")
     else()
@@ -772,11 +836,11 @@ if(UVPP_STORE)
     set(UVPP_CONFIG_FIND_STORE "")
     message(STATUS "uvpp: metadata store SQLCipher plugin enabled (vendored SQLCipher 4.22.0, OpenSSL)")
   else()
-    target_compile_definitions(uvpp PUBLIC UVPP_HAS_STORE_SQLITE=0 UVPP_HAS_STORE_SQLCIPHER=0)
+    target_compile_definitions(uvpp PUBLIC UVPP_HAS_PLUGIN_STORE_SQLITE=0 UVPP_HAS_PLUGIN_STORE_SQLCIPHER=0)
   endif()
 else()
   target_compile_definitions(uvpp PUBLIC
-    UVPP_HAS_STORE=0 UVPP_HAS_STORE_MEMORY=0 UVPP_HAS_STORE_SQLITE=0 UVPP_HAS_STORE_SQLCIPHER=0)
+    UVPP_HAS_STORE=0 UVPP_HAS_PLUGIN_STORE_MEMORY=0 UVPP_HAS_PLUGIN_STORE_SQLITE=0 UVPP_HAS_PLUGIN_STORE_SQLCIPHER=0)
 endif()
 if(NOT DEFINED UVPP_CONFIG_FIND_STORE)
   set(UVPP_CONFIG_FIND_STORE "")
@@ -1310,7 +1374,7 @@ if(UVPP_FS)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_FS=1)
 endif()
 
-# Optional third-party libraries follow UVPP_DEPS_SHARED too. When the
+# Optional third-party libraries follow UVPP_LINK_DEPS_SHARED too. When the
 # requested flavour is not installed we fall back to the other one rather than
 # failing configure; on Apple a shared uvpp falls back to shared optional
 # libraries because Mach-O has no --exclude-libs and static archive symbols
@@ -1331,7 +1395,7 @@ function(uvpp_find_zlib)
   if(NOT UVPP_ZLIB_PROVIDER STREQUAL "system" AND NOT UVPP_ZLIB_PREFIX AND
      EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib-ng/CMakeLists.txt")
     set(_uvpp_saved_build_shared_libs "${BUILD_SHARED_LIBS}")
-    if(UVPP_DEPS_SHARED)
+    if(UVPP_LINK_DEPS_SHARED)
       set(BUILD_SHARED_LIBS ON)
     else()
       set(BUILD_SHARED_LIBS OFF)
@@ -1385,8 +1449,8 @@ function(uvpp_find_zlib)
     set(ZLIB_VERSION_STRING "custom (UVPP_ZLIB_PREFIX)" PARENT_SCOPE)
     return()
   endif()
-  set(_prefer_shared ${UVPP_DEPS_SHARED})
-  if(APPLE AND UVPP_BUILD_SHARED AND NOT _prefer_shared)
+  set(_prefer_shared ${UVPP_LINK_DEPS_SHARED})
+  if(APPLE AND _uvpp_shared AND NOT _prefer_shared)
     message(STATUS "uvpp: shared uvpp on Apple falls back to shared zlib "
                    "(static archive symbols cannot be hidden reliably)")
     set(_prefer_shared ON)
@@ -1593,7 +1657,7 @@ if(UVPP_PICOQUIC OR UVPP_NGTCP2)
                "$<BUILD_INTERFACE:${_ng_gen}/lib/includes>"
         PRIVATE "${_ng}/lib" "${_ng_gen}")
       set_target_properties(uvpp_ngtcp2 PROPERTIES
-        POSITION_INDEPENDENT_CODE ${UVPP_BUILD_SHARED})
+        POSITION_INDEPENDENT_CODE ${_uvpp_shared})
       add_library(uvpp_ngtcp2_crypto_picotls STATIC
         "${_ng}/crypto/picotls/picotls.c" "${_ng}/crypto/shared.c")
       target_compile_definitions(uvpp_ngtcp2_crypto_picotls
@@ -1608,7 +1672,7 @@ if(UVPP_PICOQUIC OR UVPP_NGTCP2)
         PRIVATE $<BUILD_INTERFACE:picotls-core> $<BUILD_INTERFACE:picotls-openssl>
                 $<BUILD_INTERFACE:picotls-minicrypto> OpenSSL::Crypto)
       set_target_properties(uvpp_ngtcp2_crypto_picotls PROPERTIES
-        POSITION_INDEPENDENT_CODE ${UVPP_BUILD_SHARED})
+        POSITION_INDEPENDENT_CODE ${_uvpp_shared})
       if(NOT MSVC)
         target_compile_options(uvpp_ngtcp2 PRIVATE -w)
         target_compile_options(uvpp_ngtcp2_crypto_picotls PRIVATE -w)
@@ -1777,6 +1841,11 @@ endif()
 if(_uvpp_ngtcp2_backend)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_NGTCP2=1)
 endif()
+# Capability macro: "this build can do QUIC", independent of which backend
+# implements it. Callers branch on the capability, never on the providers.
+if(_uvpp_picoquic_backend OR _uvpp_ngtcp2_backend)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC=1)
+endif()
 
 # Message compressors: zlib is the reference implementation, not a hard dependency.
 # The filter header and the whole chain work without it - only the resulting
@@ -1786,14 +1855,14 @@ if(UVPP_FILTER_ZLIB)
   if(NOT ZLIB_FOUND)
     message(FATAL_ERROR "UVPP_FILTER_ZLIB=ON needs zlib (static or shared libraries not found)")
   endif()
-  target_compile_definitions(uvpp PUBLIC UVPP_HAS_ZLIB=1)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_FILTER_ZLIB=1)
   target_link_libraries(uvpp PRIVATE
     "$<BUILD_INTERFACE:ZLIB::ZLIB>" "$<INSTALL_INTERFACE:ZLIB::ZLIB>")
   # A *static* uvpp exports this dependency in its interface, so the installed
   # package config has to look it up for the consumer - otherwise configuring a
   # consumer fails on a missing ZLIB::ZLIB target. A shared uvpp keeps it private,
   # so consumers of that flavour are not asked to have zlib development files.
-  if(UVPP_BUILD_SHARED)
+  if(_uvpp_shared)
     set(UVPP_CONFIG_FIND_ZLIB "")
   else()
     set(UVPP_CONFIG_FIND_ZLIB "find_dependency(ZLIB)")
@@ -1811,7 +1880,7 @@ if(UVPP_FILTER_CRYPTO)
     endif()
     set(UVPP_CONFIG_FIND_OPENSSL "find_dependency(OpenSSL 3.0 COMPONENTS Crypto)")
   endif()
-  target_compile_definitions(uvpp PUBLIC UVPP_HAS_CRYPTO=1)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_FILTER_CRYPTO=1)
   target_link_libraries(uvpp PRIVATE OpenSSL::Crypto)
   message(STATUS "uvpp: message ciphers enabled (OpenSSL ${OPENSSL_VERSION})")
 endif()
@@ -1840,7 +1909,7 @@ set_target_properties(uvpp PROPERTIES
 # linker drops what is unused. A shared one does, otherwise `detail::` helpers,
 # std:: templates instantiated in our units and any accidental global all end up
 # in the host application's symbol table.
-if(UVPP_BUILD_SHARED)
+if(_uvpp_shared)
   target_compile_definitions(uvpp PUBLIC UVPP_SHARED=1)
   target_compile_definitions(uvpp PRIVATE UVPP_BUILDING_LIBRARY=1)
   if(MSVC)
@@ -1858,7 +1927,7 @@ if(UVPP_BUILD_SHARED)
       C_VISIBILITY_PRESET hidden
       CXX_VISIBILITY_PRESET hidden
       VISIBILITY_INLINES_HIDDEN ON)
-    if(NOT UVPP_DEPS_SHARED AND NOT APPLE)
+    if(NOT UVPP_LINK_DEPS_SHARED AND NOT APPLE)
       # GNU/LLD on ELF: do not promote symbols from linked static archives
       # (libuv, static OpenSSL/zlib) into libuvpp's dynamic symbol table.
       target_link_options(uvpp PRIVATE "-Wl,--exclude-libs,ALL")
@@ -1899,7 +1968,7 @@ endif()
 # uvpp itself never throws: prove it at compile time instead of trusting the
 # documentation. The test suite keeps its own (unrelated) exception based
 # assertion framework, so the flag stays on the library target only.
-option(UVPP_NO_EXCEPTIONS "Compile the library with C++ exceptions disabled" ON)
+# (The option itself is declared with the other switches, top of this file.)
 if(UVPP_NO_EXCEPTIONS)
   if(MSVC)
     target_compile_options(uvpp PRIVATE /EHs-c-)
@@ -2427,7 +2496,7 @@ endforeach()
 
 set(UVPP_FEATURE_MACROS
   UVPP_HAS_CONFIG
-  UVPP_HAS_CRYPTO
+  UVPP_HAS_FILTER_CRYPTO
   UVPP_HAS_DISCOVERY
   UVPP_HAS_DNS
   UVPP_HAS_DTLS
@@ -2444,6 +2513,7 @@ set(UVPP_FEATURE_MACROS
   UVPP_HAS_P2P_KCP
   UVPP_HAS_P2P_MULTI_SOCKET
   UVPP_HAS_P2P_NEGOTIATION
+  UVPP_HAS_P2P_QUIC
   UVPP_HAS_P2P_PROTOBUF_WIRE
   UVPP_HAS_P2P_RELAY
   UVPP_HAS_P2P_TCP
@@ -2458,9 +2528,9 @@ set(UVPP_FEATURE_MACROS
   UVPP_HAS_RPC
   UVPP_HAS_SIGNAL_CHANNEL
   UVPP_HAS_STORE
-  UVPP_HAS_STORE_MEMORY
-  UVPP_HAS_STORE_SQLCIPHER
-  UVPP_HAS_STORE_SQLITE
+  UVPP_HAS_PLUGIN_STORE_MEMORY
+  UVPP_HAS_PLUGIN_STORE_SQLCIPHER
+  UVPP_HAS_PLUGIN_STORE_SQLITE
   UVPP_HAS_TAP
   UVPP_HAS_TLS
   UVPP_HAS_TRANSFER_RANGE
@@ -2471,7 +2541,7 @@ set(UVPP_FEATURE_MACROS
   UVPP_HAS_TRANSPORT_NEGOTIATE
   UVPP_HAS_TRANSPORT_POLICY
   UVPP_HAS_WIRE_PROTOBUF
-  UVPP_HAS_ZLIB)
+  UVPP_HAS_FILTER_ZLIB)
 get_target_property(_uvpp_public_defs uvpp INTERFACE_COMPILE_DEFINITIONS)
 get_target_property(_uvpp_private_defs uvpp COMPILE_DEFINITIONS)
 foreach(_uvpp_list _uvpp_public_defs _uvpp_private_defs)
@@ -2542,7 +2612,7 @@ message(STATUS "uvpp: system=${CMAKE_SYSTEM_NAME} arch=${CMAKE_SYSTEM_PROCESSOR}
                "compiler=${CMAKE_CXX_COMPILER_ID} tests=${UVPP_BUILD_TESTS}")
 
 # HTTP/1.1 / HTTPS / WebSocket / WSS audit drivers (PLAN-HTTP-WS-TLS-AUDIT).
-if(UVPP_BUILD_TESTS AND UVPP_HTTP AND NOT CMAKE_CROSSCOMPILING)
+if(UVPP_BUILD_TESTS AND UVPP_HTTP AND UVPP_TLS AND NOT CMAKE_CROSSCOMPILING)
   add_executable(uvpp_audit_http_server tests/audit/http_ws/uvpp_audit_server.cc)
   target_link_libraries(uvpp_audit_http_server PRIVATE uvpp)
   add_executable(uvpp_audit_http_client tests/audit/http_ws/uvpp_audit_client.cc)

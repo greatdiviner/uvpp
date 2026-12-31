@@ -15,7 +15,7 @@
 #include <string_view>
 #include <utility>
 
-#if UVPP_HAS_CRYPTO
+#if UVPP_HAS_FILTER_CRYPTO
 
 #include <openssl/evp.h>
 
@@ -225,7 +225,7 @@ std::shared_ptr<Codec> CreateAead(std::shared_ptr<Codec> inner, Cipher cipher, A
 }  // namespace filter
 }  // namespace uvpp
 
-#else  // !UVPP_HAS_CRYPTO
+#else  // !UVPP_HAS_FILTER_CRYPTO
 
 namespace uvpp {
 namespace filter {
@@ -240,4 +240,4 @@ std::shared_ptr<Codec> CreateAead(std::shared_ptr<Codec>, Cipher, AeadOptions, i
 }  // namespace filter
 }  // namespace uvpp
 
-#endif  // UVPP_HAS_CRYPTO
+#endif  // UVPP_HAS_FILTER_CRYPTO

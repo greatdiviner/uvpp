@@ -43,7 +43,7 @@ using uvpp::signaling::ClientId;
 using uvpp::signaling::ClientOptions;
 using uvpp::signaling::DefaultRanker;
 using uvpp::signaling::Envelope;
-// 票据签名是密码学操作，只在 UVPP_FILTER_CRYPTO=ON（UVPP_HAS_CRYPTO）时编译。
+// 票据签名是密码学操作，只在 UVPP_FILTER_CRYPTO=ON（UVPP_HAS_FILTER_CRYPTO）时编译。
 // 这里一律用基类型，缺加密时用例自然跳过实现部分，测试文件本身仍可编译。
 using uvpp::signaling::TicketSigner;
 using uvpp::signaling::MemoryCatalogStore;
@@ -472,7 +472,7 @@ Task<void> QueryFlow(Offline* t) {
   co_await t->carol->Close();
 }
 
-#if UVPP_HAS_CRYPTO
+#if UVPP_HAS_FILTER_CRYPTO
 
 using uvpp::signaling::HmacTicketSigner;
 
@@ -520,7 +520,7 @@ UVPP_TEST(query, offers_rank_and_tickets_verify) {
   thread.Join();
 }
 
-#endif  // UVPP_HAS_CRYPTO
+#endif  // UVPP_HAS_FILTER_CRYPTO
 
 // ---------------------------------------------------------------------------
 // 4. 订阅：副本被别的节点发布/改坏 → 推送 + 去重

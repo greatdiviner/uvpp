@@ -16,6 +16,11 @@ What this guards, and why each rule exists:
    published.
 4. **`features.h` lists exactly the macros CMake publishes.** Drift here means
    a raw source-drop build disagrees with a CMake build.
+5. **Every published macro is named after its own option.** `UVPP_HAS_<NAME>`
+   must be spelled exactly like `option(UVPP_<NAME>)`, so either name can be
+   mechanically derived from the other. The only exceptions are *derived
+   capabilities* - macros computed from several switches, which no option of
+   their own controls - listed in `DERIVED_MACROS` below.
 
 Exit code 0 when clean, 1 with one line per finding otherwise.
 """
@@ -30,6 +35,17 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 FEATURES = ROOT / "include" / "uvpp" / "features.h"
 SCAN_SUFFIXES = {".h", ".hh", ".hpp", ".cc", ".cpp", ".cmake", ".txt", ".c"}
 SKIP_DIRS = {"build", "build-nokcp", "build-nomig", "build-ex", "third_party", ".git"}
+
+
+# Macros that are computed from several switches rather than owned by one option.
+DERIVED_MACROS = {
+    "UVPP_HAS_P2P_QUIC",       # (UVPP_PICOQUIC OR UVPP_NGTCP2)
+    "UVPP_HAS_PCDN_SQLITE",    # (UVPP_PLUGIN_STORE_SQLITE OR UVPP_PLUGIN_STORE_SQLCIPHER)
+}
+
+
+def declared_options(text: str) -> set[str]:
+    return set(re.findall(r"^option\((UVPP_[A-Z0-9_]+)", text, re.M))
 
 
 def strip_comments(text: str) -> str:
@@ -97,6 +113,14 @@ def main() -> int:
 
     for macro in sorted(used - declared):
         findings.append(f"features.h: {macro} is used in the tree but never declared")
+
+    options = declared_options((ROOT / "CMakeLists.txt").read_text(encoding="utf-8"))
+    for macro in sorted(published - DERIVED_MACROS):
+        option = "UVPP_" + macro[len("UVPP_HAS_"):]
+        if option not in options:
+            findings.append(
+                f"CMakeLists.txt: {macro} has no option named {option} "
+                "(rename the macro, or register it in DERIVED_MACROS)")
 
     if findings:
         for item in findings:

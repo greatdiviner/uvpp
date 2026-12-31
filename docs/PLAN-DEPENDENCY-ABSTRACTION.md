@@ -121,7 +121,7 @@ tests/conformance/            # 各抽象接口契约测试
 - 切换后端只改配置/CMake 选项；如果接口支持运行时分发（如 `store::OpenStore`、`tls`、
   `quic`），通过工厂按枚举选择，未编译返回 `UV_ENOTSUP`；
 - 公共头安装包不随可选插件引入第三方头文件或 `INTERFACE_LINK_LIBRARIES` 泄漏；
-- 动静态矩阵复用 `UVPP_DEPS_SHARED` 规则，静态第三方链接进共享 uvpp 时隐藏符号。
+- 动静态矩阵复用 `UVPP_LINK_DEPS_SHARED` 规则，静态第三方链接进共享 uvpp 时隐藏符号。
 
 ---
 

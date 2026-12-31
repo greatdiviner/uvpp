@@ -445,7 +445,7 @@ RTT、超时率、重试次数、在途超限次数）：
   `resource.piece.requests/bytes/checksum_failures`（标签 `transport=...`，低基数）；
 - 示例：服务端起索引+块缓存，客户端查询节点后按 block 探测→piece 下载（TCP 与 HTTP Range 各一条）；
 - 文档/CHANGELOG/CI：`UVPP_RESOURCE_QUERY` ON/OFF、HTTP/KCP/QUIC 开关组合、
-  `UVPP_DEPS_SHARED` 矩阵；关闭模块无符号回归。
+  `UVPP_LINK_DEPS_SHARED` 矩阵；关闭模块无符号回归。
 
 ### v3.99 — 并行下载节点会话管理与请求分配
 

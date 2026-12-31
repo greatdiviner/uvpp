@@ -22,7 +22,7 @@ using namespace std::chrono_literals;
 
 namespace {
 
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
 
 using uvpp::Endpoint;
 using uvpp::Loop;
@@ -332,6 +332,6 @@ UVPP_TEST(ws_deflate, a_build_without_zlib_reports_the_extension_as_unavailable)
   CHECK_FALSE(uvpp::ws::DeflateAvailable());
 }
 
-#endif  // UVPP_HAS_ZLIB
+#endif  // UVPP_HAS_FILTER_ZLIB
 
 }  // namespace

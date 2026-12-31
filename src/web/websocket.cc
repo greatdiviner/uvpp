@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
 #include <zlib.h>
 #endif
 
@@ -563,7 +563,7 @@ bool ValidateClientKey(std::string_view key) {
 // "fresh" is just a reset before every message.
 namespace {
 
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
 
 /// Raw deflate/inflate (RFC 1951 - the 4-byte sync tail is what makes it a
 /// message boundary, not a stream header).
@@ -748,7 +748,7 @@ class DeflateCodec {
   Result<std::string> Decompress(std::string_view, std::size_t) { return Error(UV_ENOTSUP); }
 };
 
-#endif  // UVPP_HAS_ZLIB
+#endif  // UVPP_HAS_FILTER_ZLIB
 
 /// The one extension token this layer knows.
 bool IsPerMessageDeflate(std::string_view entry) {
@@ -1494,7 +1494,7 @@ Connection::Connection() : impl_(std::make_unique<Impl>()) {}
 Connection::~Connection() = default;
 
 bool DeflateAvailable() noexcept {
-#if UVPP_HAS_ZLIB
+#if UVPP_HAS_FILTER_ZLIB
   return true;
 #else
   return false;

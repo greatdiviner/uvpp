@@ -13,14 +13,14 @@
 // leaving a stub that returns UV_ENOTSUP. A few pairs differ in spelling for
 // historical reasons; they are still one switch, not two:
 //
-//   UVPP_FILTER_CRYPTO          -> UVPP_HAS_CRYPTO
-//   UVPP_FILTER_ZLIB            -> UVPP_HAS_ZLIB
-//   UVPP_PLUGIN_STORE_SQLITE    -> UVPP_HAS_STORE_SQLITE
-//   UVPP_PLUGIN_STORE_SQLCIPHER -> UVPP_HAS_STORE_SQLCIPHER
-//   UVPP_PLUGIN_STORE_MEMORY    -> UVPP_HAS_STORE_MEMORY
+//   UVPP_FILTER_CRYPTO          -> UVPP_HAS_FILTER_CRYPTO
+//   UVPP_FILTER_ZLIB            -> UVPP_HAS_FILTER_ZLIB
+//   UVPP_PLUGIN_STORE_SQLITE    -> UVPP_HAS_PLUGIN_STORE_SQLITE
+//   UVPP_PLUGIN_STORE_SQLCIPHER -> UVPP_HAS_PLUGIN_STORE_SQLCIPHER
+//   UVPP_PLUGIN_STORE_MEMORY    -> UVPP_HAS_PLUGIN_STORE_MEMORY
 //
 // Derived macros (no option of their own, computed from several switches):
-// UVPP_HAS_CRYPTO, UVPP_HAS_WIRE_PROTOBUF's provider pair, UVPP_HAS_P2P_TCP /
+// UVPP_HAS_FILTER_CRYPTO, UVPP_HAS_WIRE_PROTOBUF's provider pair, UVPP_HAS_P2P_TCP /
 // _CRYPTO / _KCP / _UDP / _MULTI_SOCKET, UVPP_HAS_KCP_FEC, UVPP_HAS_STORE*,
 // UVPP_HAS_PCDN_SQLITE. A derived macro going to 0 while its option is ON is
 // reported at configure time ("uvpp: X=ON was dropped: needs ...").
@@ -30,8 +30,8 @@
 #ifndef UVPP_HAS_CONFIG
 #define UVPP_HAS_CONFIG 0
 #endif
-#ifndef UVPP_HAS_CRYPTO
-#define UVPP_HAS_CRYPTO 0
+#ifndef UVPP_HAS_FILTER_CRYPTO
+#define UVPP_HAS_FILTER_CRYPTO 0
 #endif
 #ifndef UVPP_HAS_DISCOVERY
 #define UVPP_HAS_DISCOVERY 0
@@ -81,6 +81,9 @@
 #ifndef UVPP_HAS_P2P_NEGOTIATION
 #define UVPP_HAS_P2P_NEGOTIATION 0
 #endif
+#ifndef UVPP_HAS_P2P_QUIC
+#define UVPP_HAS_P2P_QUIC 0
+#endif
 #ifndef UVPP_HAS_P2P_PROTOBUF_WIRE
 #define UVPP_HAS_P2P_PROTOBUF_WIRE 0
 #endif
@@ -123,14 +126,14 @@
 #ifndef UVPP_HAS_STORE
 #define UVPP_HAS_STORE 0
 #endif
-#ifndef UVPP_HAS_STORE_MEMORY
-#define UVPP_HAS_STORE_MEMORY 0
+#ifndef UVPP_HAS_PLUGIN_STORE_MEMORY
+#define UVPP_HAS_PLUGIN_STORE_MEMORY 0
 #endif
-#ifndef UVPP_HAS_STORE_SQLCIPHER
-#define UVPP_HAS_STORE_SQLCIPHER 0
+#ifndef UVPP_HAS_PLUGIN_STORE_SQLCIPHER
+#define UVPP_HAS_PLUGIN_STORE_SQLCIPHER 0
 #endif
-#ifndef UVPP_HAS_STORE_SQLITE
-#define UVPP_HAS_STORE_SQLITE 0
+#ifndef UVPP_HAS_PLUGIN_STORE_SQLITE
+#define UVPP_HAS_PLUGIN_STORE_SQLITE 0
 #endif
 #ifndef UVPP_HAS_TAP
 #define UVPP_HAS_TAP 0
@@ -162,8 +165,8 @@
 #ifndef UVPP_HAS_WIRE_PROTOBUF
 #define UVPP_HAS_WIRE_PROTOBUF 0
 #endif
-#ifndef UVPP_HAS_ZLIB
-#define UVPP_HAS_ZLIB 0
+#ifndef UVPP_HAS_FILTER_ZLIB
+#define UVPP_HAS_FILTER_ZLIB 0
 #endif
 
 // 46 feature macros.

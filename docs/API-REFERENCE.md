@@ -713,7 +713,7 @@ if (!codec) { /* error == UV_ENOTSUP：对应模块没编译进来 */ }
 | `MakeByteCounter(stream, counts, &error)` | 自带 | 字节级：`Counts{bytes_in, bytes_out, reads, writes}` 直方图，排查"线上到底多少字节" |
 | `Build(codec, Stack, &error)` | 自带 | 把上面的选择器拼成一条链 |
 
-模块化：`-DUVPP_FILTER_ZLIB=ON`（zlib）、`-DUVPP_FILTER_CRYPTO=ON`（OpenSSL Crypto），都默认 OFF，宏 `UVPP_HAS_ZLIB` / `UVPP_HAS_CRYPTO` 为 `PUBLIC` 定义，所以业务代码可以用 `#if` 决定配置。没编译进来的工厂返回 `UV_ENOTSUP`，不会是链接错误——`filter_pipeline` 示例就是这么写的：同一份 `Pipeline()`，模块全关时自动退化成空栈。
+模块化：`-DUVPP_FILTER_ZLIB=ON`（zlib）、`-DUVPP_FILTER_CRYPTO=ON`（OpenSSL Crypto），都默认 OFF，宏 `UVPP_HAS_FILTER_ZLIB` / `UVPP_HAS_FILTER_CRYPTO` 为 `PUBLIC` 定义，所以业务代码可以用 `#if` 决定配置。没编译进来的工厂返回 `UV_ENOTSUP`，不会是链接错误——`filter_pipeline` 示例就是这么写的：同一份 `Pipeline()`，模块全关时自动退化成空栈。
 
 边界（有意不做）：应用层加密**不做成流式装饰器**（AEAD 必须与消息边界对齐）；内建 protobuf/JSON **不做**（挂载点是 `MakeEncodeFilter`，见上）；不做 FEC 与重传（FEC 的作用单位是数据报与块，不是消息，见 `docs/DESIGN.md` §17.12.8）。
 
@@ -892,7 +892,7 @@ server_options.compression = compression;    // 按 Accept-Encoding 协商 + 编
 
 **安全边界要自己判断**：压缩 + 攻击者可控输入 + 机密内容 = BREACH/CRIME。所以默认 `enabled = false`，由应用决定对哪些路由开门。
 
-zlib 是可选依赖：`-DUVPP_FILTER_ZLIB=ON` 时 `UVPP_HAS_ZLIB` 为 1，`ContentCodecAvailable()`/`DeflateAvailable()` 返回真；没有 zlib 时这些 API 全部返回 `UV_ENOTSUP`，HTTP/WS 其余部分照常工作（不压缩、不解码）。
+zlib 是可选依赖：`-DUVPP_FILTER_ZLIB=ON` 时 `UVPP_HAS_FILTER_ZLIB` 为 1，`ContentCodecAvailable()`/`DeflateAvailable()` 返回真；没有 zlib 时这些 API 全部返回 `UV_ENOTSUP`，HTTP/WS 其余部分照常工作（不压缩、不解码）。
 
 ## KCP 传输：`uvpp/kcp.h`、`uvpp/kcp_stream.h`
 
@@ -2839,9 +2839,9 @@ target_link_libraries(app PRIVATE uvpp::uvpp)
 
 ### 动静态组合（uvpp × 第三方依赖）
 
-`UVPP_BUILD_SHARED` 只决定 **uvpp 本体**的产形态，`UVPP_DEPS_SHARED` 独立决定 **第三方依赖**的链接形态（默认都 OFF，即静态 uvpp + 静态依赖），四种组合都受支持：
+`BUILD_SHARED_LIBS`（CMake 标准变量）只决定 **uvpp 本体**的产形态，`UVPP_LINK_DEPS_SHARED` 独立决定 **第三方依赖**的链接形态（默认都 OFF，即静态 uvpp + 静态依赖），四种组合都受支持：
 
-| `UVPP_BUILD_SHARED` | `UVPP_DEPS_SHARED` | 结果 |
+| `BUILD_SHARED_LIBS` | `UVPP_LINK_DEPS_SHARED` | 结果 |
 | --- | --- | --- |
 | OFF | OFF | `libuvpp.a` + 静态 libuv/OpenSSL/zlib |
 | OFF | ON | `libuvpp.a`，运行时/最终链接依赖动态 libuv（Windows 需分发 `uv.dll`）、动态 OpenSSL/zlib |
@@ -2850,15 +2850,15 @@ target_link_libraries(app PRIVATE uvpp::uvpp)
 
 ```bash
 # 例：动态 uvpp + 静态依赖（单文件交付，外部只看到 libuvpp 的符号）
-cmake -S . -B build -DUVPP_BUILD_SHARED=ON -DUVPP_DEPS_SHARED=OFF
+cmake -S . -B build -DBUILD_SHARED_LIBS=ON -DUVPP_LINK_DEPS_SHARED=OFF
 # 例：静态 uvpp + 动态 libuv
-cmake -S . -B build -DUVPP_BUILD_SHARED=OFF -DUVPP_DEPS_SHARED=ON
+cmake -S . -B build -DBUILD_SHARED_LIBS=OFF -DUVPP_LINK_DEPS_SHARED=ON
 ```
 
 平台回落规则（配置日志会打印实际生效的形态）：
 
-- 内置/拉取的 libuv 由 `UVPP_DEPS_SHARED` 驱动 `LIBUV_BUILD_SHARED` 和 `uv`/`uv_a` 目标选择；`UVPP_LIBUV_PROVIDER=system` 时沿用系统提供的类型，请求与实得不同会给出提示。
-- OpenSSL、zlib 按 `UVPP_DEPS_SHARED` 优先查找静态或动态库；找不到时自动回落到另一种并在 configure 阶段说明。
+- 内置/拉取的 libuv 由 `UVPP_LINK_DEPS_SHARED` 驱动 `LIBUV_BUILD_SHARED` 和 `uv`/`uv_a` 目标选择；`UVPP_LIBUV_PROVIDER=system` 时沿用系统提供的类型，请求与实得不同会给出提示。
+- OpenSSL、zlib 按 `UVPP_LINK_DEPS_SHARED` 优先查找静态或动态库；找不到时自动回落到另一种并在 configure 阶段说明。
 - **Apple 平台**没有 `--exclude-libs`，共享 uvpp + 静态第三方依赖无法可靠地从动态导出表剔除静态归档符号，因此自动回落为共享 OpenSSL/zlib（libuv 仍通过 hidden visibility 静态内嵌）；MSVC 只导出显式 `__declspec(dllexport)` 的符号，无需额外处理。
 - 动态 uvpp 链接静态 libuv 时，libuv 的 `uv_*` 符号被隐藏，消费者即使按包配置再链接静态/动态 libuv 也不会与内嵌副本发生符号/ODR 冲突；公共头文件包含 `<uv.h>`，因此 `libuv::libuv` 仍在包接口中（消费者可直接调用 libuv API）。
 - `tests/package-consumer/` 是只靠 `CMAKE_PREFIX_PATH` 就能 configure 的最小消费者，CI 的 `install-and-consume` 作业会验证安装导出。
@@ -2868,7 +2868,7 @@ cmake -S . -B build -DUVPP_BUILD_SHARED=OFF -DUVPP_DEPS_SHARED=ON
 默认构建静态库（所有符号可见、链接器丢弃未用的部分）。需要 `.so`/`.dll` 时：
 
 ```bash
-cmake -S . -B build -DUVPP_BUILD_SHARED=ON
+cmake -S . -B build -DBUILD_SHARED_LIBS=ON
 ```
 
 打开后 uvpp 走**显式导出**：公共类型在头文件里用 `UVPP_API` 标注，Windows 上是 `dllexport/dllimport`（不再用把内部符号一起导出的 `WINDOWS_EXPORT_ALL_SYMBOLS`），ELF/Mach-O 上以 `-fvisibility=hidden` 编译、只有标了 `UVPP_API` 的符号导出。这也是一道自检：漏标的函数在消费者链接时会立刻变成未定义符号。

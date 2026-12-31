@@ -11,7 +11,7 @@
 /// Static builds (the default) define nothing here, so UVPP_API expands to
 /// nothing and every symbol keeps the compiler's default visibility.
 ///
-/// Shared builds pass -DUVPP_BUILD_SHARED=ON, which makes CMake publish
+/// Shared builds (cmake -DBUILD_SHARED_LIBS=ON) make CMake publish
 /// UVPP_SHARED to consumers and UVPP_BUILDING_LIBRARY only while compiling
 /// uvpp itself. On Windows that becomes dllexport/dllimport instead of
 /// WINDOWS_EXPORT_ALL_SYMBOLS (which exports far more than the API), on ELF and

@@ -39,7 +39,7 @@ constexpr bool IsCompiledIn(Kind kind) noexcept {
     case Kind::kKcp:
       return UVPP_HAS_KCP != 0;
     case Kind::kQuic:
-      return (UVPP_HAS_PICOQUIC || UVPP_HAS_NGTCP2) != 0;
+      return UVPP_HAS_P2P_QUIC != 0;
     default:
       return true;
   }

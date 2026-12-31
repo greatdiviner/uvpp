@@ -66,29 +66,29 @@ Result<std::shared_ptr<MetadataStore>> OpenStore(const StoreOptions& options) {
 #if UVPP_HAS_STORE
   switch (options.backend) {
     case Backend::kAuto:
-#if UVPP_HAS_STORE_SQLCIPHER
+#if UVPP_HAS_PLUGIN_STORE_SQLCIPHER
       return detail::OpenSqliteStore(options, Backend::kSqlCipher);
-#elif UVPP_HAS_STORE_SQLITE
+#elif UVPP_HAS_PLUGIN_STORE_SQLITE
       return detail::OpenSqliteStore(options, Backend::kSqlite);
-#elif UVPP_HAS_STORE_MEMORY
+#elif UVPP_HAS_PLUGIN_STORE_MEMORY
       return detail::OpenMemoryStore(options);
 #else
       return Error(UV_ENOTSUP);
 #endif
     case Backend::kMemory:
-#if UVPP_HAS_STORE_MEMORY
+#if UVPP_HAS_PLUGIN_STORE_MEMORY
       return detail::OpenMemoryStore(options);
 #else
       return Error(UV_ENOTSUP);
 #endif
     case Backend::kSqlite:
-#if UVPP_HAS_STORE_SQLITE
+#if UVPP_HAS_PLUGIN_STORE_SQLITE
       return detail::OpenSqliteStore(options, Backend::kSqlite);
 #else
       return Error(UV_ENOTSUP);
 #endif
     case Backend::kSqlCipher:
-#if UVPP_HAS_STORE_SQLCIPHER
+#if UVPP_HAS_PLUGIN_STORE_SQLCIPHER
       return detail::OpenSqliteStore(options, Backend::kSqlCipher);
 #else
       return Error(UV_ENOTSUP);

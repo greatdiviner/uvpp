@@ -219,8 +219,8 @@ P2P 这一侧在 `QuicBackend` 后面接了两个可互换的后端——picoqui
 - 语言 / 编译器：**C++23**，GCC ≥ 11、Clang ≥ 16、MSVC ≥ 19.35（VS 2022 17.5）；低于此版本 configure 会给出通俗的报错。默认构型除 libuv 外无第三方依赖；可选功能用到的是[第三方依赖](#第三方依赖)表里列出的 submodule。库目标默认带 `-fno-exceptions` / `/EHs-c-` 编译。
 - libuv：**v1.53.0**（CMake 默认，可用 `UVPP_LIBUV_TAG` 覆盖）；最低 1.41.0。
 - 平台：Windows 10 20H2 (19042) / x86_64、Linux 内核 ≥ 5.4 / x86_64 与 aarch64、Android 11 (API 30) / arm64-v8a、macOS 11 / arm64、iOS 14 / arm64（详见 [`docs/SUPPORTED_PLATFORMS.md`](docs/SUPPORTED_PLATFORMS.md)）。
-- 构建开关，默认开启：测试与示例（宿主机构建）、DNS、FS、FEC、KCP（64 位 conv 与迁移）、P2P 协商 / UDP / KCP / protobuf wire、HTTP 与 WebSocket、registry、config、元数据存储（内存）、传输管理与指标。
-- 构建开关，默认关闭——按需打开：`UVPP_TLS`、`UVPP_DTLS`、`UVPP_PICOQUIC` / `UVPP_NGTCP2`、`UVPP_FILTER_ZLIB`、`UVPP_FILTER_CRYPTO`、`UVPP_RPC`、`UVPP_INTEGRATIONS`、`UVPP_PROTOBUF`、`UVPP_REDIS`、`UVPP_POSTGRES`、`UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER`、`UVPP_PCDN_NODE_CACHE`、`UVPP_P2P_MULTI_SOCKET`、`UVPP_P2P_RELAY`、`UVPP_DISCOVERY` / `UVPP_TAP` / `UVPP_SIGNAL_CHANNEL`、`UVPP_BUILD_BENCHMARKS`、`UVPP_BUILD_SHARED` / `UVPP_DEPS_SHARED`。
+- 构建开关，默认开启：测试与示例（宿主机构建）、DNS、FS、FEC、KCP（64 位 conv 与迁移）、P2P 协商 / UDP / KCP / protobuf wire、HTTP 与 WebSocket、registry、config、元数据存储（内存）、传输管理与指标。完整开关表——每个 option、对应宏、默认值与作用——由脚本生成在 [`docs/OPTIONS.md`](docs/OPTIONS.md)。
+- 构建开关，默认关闭——按需打开：`UVPP_TLS`、`UVPP_DTLS`、`UVPP_PICOQUIC` / `UVPP_NGTCP2`、`UVPP_FILTER_ZLIB`、`UVPP_FILTER_CRYPTO`、`UVPP_RPC`、`UVPP_INTEGRATIONS`、`UVPP_PROTOBUF`、`UVPP_REDIS`、`UVPP_POSTGRES`、`UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER`、`UVPP_PCDN_NODE_CACHE`、`UVPP_P2P_MULTI_SOCKET`、`UVPP_P2P_RELAY`、`UVPP_DISCOVERY` / `UVPP_TAP` / `UVPP_SIGNAL_CHANNEL`、`UVPP_BUILD_BENCHMARKS`。库产形态与依赖链接形态分别由 CMake 标准变量 `BUILD_SHARED_LIBS` 与 `UVPP_LINK_DEPS_SHARED` 决定。
 - CMake preset：`linux-x64`、`linux-aarch64`、`windows-msvc`、`macos-arm64`、`android-arm64`、`ios-arm64`。
 
 ## 第三方依赖
