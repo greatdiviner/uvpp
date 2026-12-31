@@ -117,7 +117,11 @@ struct JsonFormatterOptions {
   bool drop_severity_number = false;
   /// `attributes` 只保留真正的结构化字段，不再重复外层已有的 `tag`/`process`/`logger`/
   /// `service`/`env`/`host`/`request_id`/`node_id`。
-  bool attributes_dedup = false;
+  ///
+  /// 默认开启（v7.13.0）：外层已经逐字段输出这些值，`attributes` 里再重复一遍既让每条记录
+  /// 多 150 字节左右，又让每条多 8 次转义与拼接（实测约 -21% 耗时）。需要旧的重复形态时
+  /// 显式设回 `false`。
+  bool attributes_dedup = true;
   /// 便捷预设：一次性打开 `lean` 与上述五项裁剪，得到最小的可变字段集
   /// （`timestamp`/`level`/`tag`/`message`/`trace_*` 与调用方自己带的结构化字段）。
   bool minimal = false;

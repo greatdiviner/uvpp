@@ -1,3 +1,66 @@
+## 7.14.0 — 2026-12-31
+
+### 默认开启 `attributes_dedup`：JSON 记录不再在 `attributes` 里重复外层字段（-22.6%）
+
+`attributes` 原本会把已经逐字段输出过的 `tag`/`process`/`logger`/`service`/`env`/`host`/
+`request_id`/`node_id` 再完整写一遍，每条记录因此多约 150 字节、多 8 次转义与拼接。
+
+- **改动**：`JsonFormatterOptions::attributes_dedup` 与 `FileSink::Options::json_attributes_dedup`
+  默认值由 `false` 改为 `true`（两处必须同时改：`FileSink::Create` 会把后者显式赋给前者，
+  只改 formatter 选项不会生效——本批第一版测量就没生效，因此有这条记录）。
+  `attributes` 现在只承载调用方自带的结构化字段；没有结构化字段且未开
+  `omit_empty_attributes` 时输出 `"attributes":{}`。
+- **实测**（`real_json`、200k×32B、每轮前清 `/dev/shm`、6 轮交替 A/B）：
+  默认（旧形态）76.6–90.5 ms，中位 **80.1 ms**；开启 dedup 59.8–70.6 ms，中位 **62.0 ms**，
+  **-22.6%，6 轮配对全部更快**。输出字节数从约 400 B 降到约 250 B，与
+  "0.85 ns/输出字节"的成本模型一致。
+- **契约变更**：`attributes` 的键集合变了。需要旧的重复形态时显式设
+  `attributes_dedup = false`（`JsonFormatterOptions`）或 `json_attributes_dedup = false`
+  （`FileSink::Options`）。`lean` / `minimal` / `otel_fields` / `omit_empty_attributes` 的
+  语义均不变，`minimal` 仍是全裁剪预设。
+- **回归**：`log` 87/87、`log_template` 17/17、`log_route` 23/23 全绿。
+
+### 信令：Redis 介质接进 `uvppd`（PLAN-SIGNALING §14 L9 第五片）
+
+第四片把 `sig:session` / `sig:conn` 做到了「可单测」，这一片把它接进进程：注册时认领、
+心跳时续期、断开时按 owner 释放，接管时给本节点的旧连接发 `KickNotify`。仍然只在
+`UVPP_REDIS=ON`（`UVPP_HAS_REDIS=1`）时编译；OFF 构建里 `--redis-url` 会被明确拒绝启动，
+而不是静默退回内存实现。
+
+- **`AccessOptions::on_closed`**（`include/uvpp/signaling/access.h`）：连接退出路径（表移除 +
+  `closed` 计数之后）回调一次 `connection_id`。库层不知道 Redis，退出事件必须由接入层给出来，
+  否则 `sig:conn` 只能等 45 s TTL 过期——那段时间里同一个 peer 重连会被误判成「接管自己」。
+- **`SignalingMediaKeys::ClientIdForPeer(peer_id)`** 与 `ConnForPeer(peer_id)`：`sig:conn` 的键取
+  SHA-256(peer_id) 前 8 字节的 16 hex。原因是 `AccessAuthDecision` 只有 `peer_id`，
+  `ClientId` 是应用层概念、库层拿不到（§14.4 的 `sig:conn` 键仍是「客户端身份」，此处以 peer 为身份）。
+  同一 peer 恒定映射到同一键，因此不同节点、不同连接都能落到同一条路由记录上。
+- **`ConnLease`**（`include/uvpp/signaling/redis_media.h`）：把「`Claim`/`Touch`/`ReleaseIfOwner`
+  + 什么时候发踢线」收成一个对象——
+  - `OnRegistered(peer, conn, session, transport, now_ms)`：`Claim`；`claim->taken_over` 且前主的
+    `node == options.node` 且前主连接 ≠ 自己 → 调 `options.kick(node, previous_connection_id)`。
+  - `OnHeartbeat(peer, conn, now_ms)`：`Touch`；返回 `false` 表示路由已被别处接管（`touch_misses++`），
+    上层可选择让该连接重注册或直接断开。
+  - `OnClosed(peer, conn)`：`ReleaseIfOwner`；`false`（已非 owner）记 `release_skipped`，**不删**新路由。
+  - `Stats{claims, takeovers, touches, touch_misses, releases, release_skipped}` 直接进 `/metrics`。
+- **`uvppd` 侧接线**（`src/signaling/uvppd_daemon.cc`）：`UvppdOptions::conns` 注入注册表后，
+  daemon 在 `AfterSessionPacket` 里做「注册 → `Claim`、心跳 → `Touch`」，在
+  `OnConnectionClosed`（`on_closed` 钩子）里 `Spawn` 一次释放；`KickConnection(id)` 走本地
+  `connections().Find(id)` → `SendPacket(EncodeKickNotify{reason="takeover"})` → `CloseAfterFlush()`。
+  新增指标 `uvppd_conn_claims` / `uvppd_conn_takeovers` / `uvppd_conn_touch_misses` /
+  `uvppd_conn_release_skipped`。
+- **`--redis-url <host:port>`**：`apps/uvppd` 建 `store::redis::Client`，同时装配
+  `RedisAccessSessionStore`（会话）与 `RedisConnRegistry`（连接身份）；`--config` 里键名
+  `redis_url`。启动打印 `uvppd: sig:session / sig:conn on redis <host:port>`。
+- **踩到的坑（已修）**：`hash::Digest()` 返回的是**原始字节**而不是 hex 文本，最初按
+  `ClientId::FromString(string_view(digest->data(), 16))` 解析必然失败（`ClientId::FromString`
+  期待 16 个 hex 字符），表现为 `ClientId::valid() == false`、`ConnLease::OnRegistered` 直接回
+  `UV_EINVAL`。现在直接 `memcpy` 前 8 字节进 `ClientId::bytes`。
+- **单测**：`test_signaling_redis_media.cc` 增至 6 项（新增「claim → 接管踢线 → 只有 owner 能续 →
+  旧断开不删新路由」与「peer 派生键稳定且互不相同」）。`UVPP_REDIS=ON` 树 1456/0，
+  默认树 1363/0（该文件不编译）。
+- **仍是内存/未做**：`sig:processed` / `sig:nonce` 的 Redis 写路径（`IdempotencyStore` 是同步接口，
+  Redis 版需要异步端口）；跨节点踢线（只通知本节点，跨节点等对端心跳 `Touch` 失败自行重注册）。
+
 ## 7.13.0 — 2026-12-31
 
 ### 信令：Redis 介质接进 `uvppd`（PLAN-SIGNALING §14 L9 第五片）
