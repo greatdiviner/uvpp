@@ -1,3 +1,38 @@
+## 7.14.1 — 2026-12-31
+
+### 构建矩阵把"示例 / app 目标"也纳入后，又逮到两处同类漏洞
+
+7.12.0 的扫描只覆盖了 `include/uvpp` 下每个头文件的单独编译，以及库目标本身。把 `BUILD_EXAMPLES`
+与 `BUILD_APPS` 打开再跑一遍全量构建，又发现两处"开关关了、代码还挂着"的地方——都在目标层，
+所以头文件扫描看不见：
+
+- **`examples/pcdn/deploy_scenarios.cc`** 缺 `#include <uvpp/transport/node.h>`，靠 `transport/manager.h`
+  之类传递包含拿到 `transport::Node`；传递链一变（7.12.0 就在改这些包含）它就编不过。补直接包含，
+  并把注册条件从 `if(UVPP_TRANSPORT_METRICS)` 改成 `if(UVPP_TRANSPORT_METRICS AND UVPP_TRANSPORT_MANAGER)`：
+  这个示例驱动的是 `transport::Node`，只开 metrics 不开 manager 时它没有存在意义。
+- **`apps/uvppd/main.cc`** 无条件调用 `TlsStream::Create` / `TlsOptions` / `TlsContext::Create`，而
+  `UVPP_TLS` **默认就是 OFF**：`-DUVPP_BUILD_APPS=ON` 的默认构型直接编译失败。`apps/CMakeLists.txt`
+  现在把整个 `uvppd` 目标（源码、链接、`install` 规则）包进 `if(UVPP_TLS)`，else 分支在 configure 期
+  打一条 `uvpp: uvppd skipped: needs UVPP_TLS=ON (TLS/TCP and WSS only)`。
+  `signaling/uvppd_daemon.h` 不用动：`TlsContext` 在 `transport/tls.h` 里是**无条件前置声明**，
+  "TLS 没编进来"是编译期事实，字段能声明、赋值才失败，正是设计要的形状。
+
+### QUIC 后端宏收敛为单一发布点
+
+`UVPP_HAS_PICOQUIC` / `UVPP_HAS_NGTCP2` 原来在**两条路径**里各写一次 `=1`：in-tree 子模块构建，
+和 `UVPP_*_INCLUDE_DIR` 指向已装 prefix 的构建。这不是两个开关，是"同一个开关、两种找到依赖的方式"，
+所以两处都改成 `set(_uvpp_picoquic_backend ON)` / `set(_uvpp_ngtcp2_backend ON)`，整个
+`if(UVPP_PICOQUIC OR UVPP_NGTCP2)` 段结束后统一发布一次。实测：`-DUVPP_PICOQUIC=ON` 得
+`HAS_PICOQUIC=1 / HAS_NGTCP2=0`，`-DUVPP_NGTCP2=ON` 得反向，默认构型两个都是 0。
+
+### 本轮实测（不是推断）
+
+- 库目标：`PICOQUIC` / `NGTCP2` / `NO_EXCEPTIONS` / `STORE_SQLITE` / `STORE_MEMORY` 全部构建通过
+  （后四个此前只 configure 过，没编过）。
+- 默认构型 + `BUILD_EXAMPLES=ON`：56 个示例全部构建成功，`uvppd` 按预期被裁掉。
+- `UVPP_TLS=OFF` + `BUILD_TESTS=ON`（默认构型加测试）：编译 0 error，**1304 tests, 0 failed**。
+- `UVPP_KCP=OFF` + `BUILD_TESTS=ON`：**1300 tests, 0 failed**。
+
 ## 7.14.0 — 2026-12-31
 
 ### 默认开启 `attributes_dedup`：JSON 记录不再在 `attributes` 里重复外层字段（-22.6%）

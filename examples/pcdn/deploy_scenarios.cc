@@ -29,6 +29,7 @@
 #include <uvpp/transport/kind.h>
 #include <uvpp/transport/manager.h>
 #include <uvpp/transport/metrics.h>
+#include <uvpp/transport/node.h>
 
 namespace {
 

@@ -1522,7 +1522,7 @@ if(UVPP_PICOQUIC OR UVPP_NGTCP2)
 
     if(UVPP_PICOQUIC)
       target_sources(uvpp PRIVATE src/p2p/picoquic_backend.cc)
-      target_compile_definitions(uvpp PUBLIC UVPP_HAS_PICOQUIC=1)
+      set(_uvpp_picoquic_backend ON)
       # Wrapped in BUILD_INTERFACE because the build tree links the targets
       # directly, while the exported install rules cannot reference targets
       # that live outside uvpp's export set.
@@ -1615,7 +1615,7 @@ if(UVPP_PICOQUIC OR UVPP_NGTCP2)
       endif()
 
       target_sources(uvpp PRIVATE src/p2p/ngtcp2_backend.cc)
-      target_compile_definitions(uvpp PUBLIC UVPP_HAS_NGTCP2=1)
+      set(_uvpp_ngtcp2_backend ON)
       target_link_libraries(uvpp PRIVATE
         $<BUILD_INTERFACE:uvpp_ngtcp2_crypto_picotls>
         $<BUILD_INTERFACE:uvpp_ngtcp2>
@@ -1654,7 +1654,7 @@ if(UVPP_PICOQUIC)
       "set -DUVPP_PICOQUIC_ROOT=<picoquic build prefix>.")
   endif()
   target_sources(uvpp PRIVATE src/p2p/picoquic_backend.cc)
-  target_compile_definitions(uvpp PUBLIC UVPP_HAS_PICOQUIC=1)
+  set(_uvpp_picoquic_backend ON)
   target_include_directories(uvpp PRIVATE
     ${UVPP_PICOQUIC_INCLUDE_DIR} ${UVPP_PICOTLS_INCLUDE_DIR})
   set(_uvpp_picoquic_libs
@@ -1733,7 +1733,7 @@ if(UVPP_NGTCP2)
       "-DUVPP_NGTCP2_CRYPTO_LIBRARY= and the UVPP_PICOTLS_* paths.")
   endif()
   target_sources(uvpp PRIVATE src/p2p/ngtcp2_backend.cc)
-  target_compile_definitions(uvpp PUBLIC UVPP_HAS_NGTCP2=1)
+  set(_uvpp_ngtcp2_backend ON)
   # A build-tree ngtcp2 splits the generated ngtcp2/version.h out of the source
   # include dir, hence the extra list; an installed one puts everything together.
   target_include_directories(uvpp PRIVATE
@@ -1766,6 +1766,16 @@ else()
 endif()
 
   endif()
+endif()
+
+# Single publication point for the QUIC backends: the in-tree build and the
+# installed-prefix build are two ways to *find* a backend, not two switches, so
+# each macro is published exactly once, here, instead of in both branches above.
+if(_uvpp_picoquic_backend)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_PICOQUIC=1)
+endif()
+if(_uvpp_ngtcp2_backend)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_NGTCP2=1)
 endif()
 
 # Message compressors: zlib is the reference implementation, not a hard dependency.
@@ -2232,7 +2242,8 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
   if(UVPP_TRANSFER_RANGE)
     list(APPEND _uvpp_examples transfer_sync)
   endif()
-  if(UVPP_TRANSPORT_METRICS)
+  # deploy_scenarios drives transport::Node, so it needs the manager block too.
+  if(UVPP_TRANSPORT_METRICS AND UVPP_TRANSPORT_MANAGER)
     list(APPEND _uvpp_examples deploy_scenarios)
   endif()
   if(UVPP_P2P_NEGOTIATION)
