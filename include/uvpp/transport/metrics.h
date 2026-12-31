@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/features.h>
+
 /// @file transport/metrics.h
 /// @brief Tagged, fixed-cardinality observability for the three transport scenarios.
 ///
@@ -28,10 +30,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-
-#if !UVPP_HAS_TRANSPORT_METRICS
-#define UVPP_HAS_TRANSPORT_METRICS 1
-#endif
 
 #if UVPP_HAS_TRANSPORT_METRICS
 

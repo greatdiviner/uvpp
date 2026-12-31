@@ -88,6 +88,10 @@ def main() -> int:
                 continue
         # publish sites must carry an explicit value
         for lineno, line in enumerate(text.splitlines(), 1):
+            if re.match(r"\s*#\s*(ifndef|if)\b.*UVPP_HAS_", line) and "#define UVPP_HAS_" in line:
+                findings.append(f"{rel}:{lineno}: header-side default; the switch belongs to CMake")
+            if re.match(r"\s*#\s*define UVPP_HAS_[A-Z0-9_]+ ", line):
+                findings.append(f"{rel}:{lineno}: header-side define; the switch belongs to CMake")
             if "target_compile_definitions" in line and re.search(r"UVPP_HAS_[A-Z0-9_]+\s*$", line):
                 findings.append(f"{rel}:{lineno}: publish site without =0/=1")
 

@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/features.h>
+
 #include <uvpp/core/export.h>
 #include <uvpp/observability/metric_sink.h>
 #include <uvpp/core/result.h>
@@ -17,10 +19,6 @@
 #include <memory>
 #include <string>
 #include <vector>
-
-#if !UVPP_HAS_METRICS
-#define UVPP_HAS_METRICS 1
-#endif
 
 namespace uvpp {
 namespace metrics {

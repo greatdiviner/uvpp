@@ -1,3 +1,15 @@
+## 7.6.0 — 2026-12-31
+
+### 修正：`UVPP_METRICS` / `UVPP_TRANSPORT_METRICS` 的关闭开关实际无效
+
+`metrics.h` 与 `transport/metrics.h` 各自带 `#if !UVPP_HAS_X` → `#define UVPP_HAS_X 1` 的自默认，7.3.0 引入
+二值宏后这段会把 CMake 发布的 `=0` **改回 1**：`-DUVPP_METRICS=OFF` 实际无效，编译时还会报
+`"UVPP_HAS_METRICS" redefined`。
+
+- 两个头文件删掉自默认、改为包含 `<uvpp/features.h>`，宏只由 CMake 决定；
+- `UVPP_METRICS` 现在同时发布 `=1` 与 `=0`（原来只有 `=0` 分支，`=1` 靠头文件兜底，是错误的第二真相源）；
+- `check_feature_macros.py` 增加一条规则：任何 `#define UVPP_HAS_*` 都判违规，开关只准出现在 CMake。
+
 ## 7.5.0 — 2026-12-31
 
 ### 特性开关收敛：一个 option、一个宏、关闭即裁掉接口

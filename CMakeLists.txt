@@ -1805,9 +1805,11 @@ if(NOT UVPP_FILTER_ZLIB)
   set(UVPP_CONFIG_FIND_ZLIB "")
 endif()
 
-if(NOT UVPP_METRICS)
-  # metrics.h defaults UVPP_HAS_METRICS to 1; an explicit 0 keeps the hot-path
-  # handles as inline no-ops for both the library and its consumers.
+if(UVPP_METRICS)
+  target_compile_definitions(uvpp PUBLIC UVPP_HAS_METRICS=1)
+else()
+  # An explicit 0 keeps the hot-path handles as inline no-ops for both the
+  # library and its consumers; the macro is never defaulted inside a header.
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_METRICS=0)
 endif()
 
