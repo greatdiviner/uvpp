@@ -1,3 +1,37 @@
+## 7.11.1 — 2026-12-31
+
+### 本批排除：让「有上下文 + JSON 模板」的记录走头文件快路径（实测负收益 +42%）
+
+**定位**：`real_json` 87 ms / 200k（≈436 ns/条）、`real_null_json` 6 ms，差 81 ms 全在写侧。
+根因在 `Logger::LogWithFieldsAt`：只有 `format_default_fast != nullptr`（默认文本模板）时，
+带上下文（`LogContext` 六个字符串）的记录才允许进 `FastFileFormatAt`；JSON / lean 等模板
+一律 `fast_ctx_fields = nullptr` → 每条回落到 `LogSlow`。
+
+**实验**：把该门槛放宽为「非默认模板仅在存在活动 trace 时回落」（快路径不构造 trace/span，
+否则会静默丢字段），同时把 `FastFileFormatAt` 的 `format_record` 分支的 trace 检查从
+`log_ctx == nullptr && trace::Current().valid()` 收紧为无条件 `trace::Current().valid()`。
+新增用例 `context_json_records_take_the_fast_path`：有上下文 + JSON 模板时，Logger 快路径与
+`Sink::Write` 通用路径除时间戳外逐字节一致（含 300 字符长消息、空消息、WARN 级），
+并断言上下文六个字段确实出现在输出里，88 个 `log` 组用例全部通过。
+
+**结果（同一二进制、每轮前清 `/dev/shm`、3 轮）**：
+
+| 场景 | 7.10.1 | 本实验 | 变化 |
+|---|---|---|---|
+| `real_json` | 87.2 ms | 123.1–126.4 ms | **+42%** |
+| `real_lean` | 69.8 ms | 106.9–122.5 ms | **+62%** |
+| `real_json_dedup` | 68.4 ms | 82.8–89.6 ms | **+26%** |
+| `real_default`（对照） | 14.5 ms | 12.1–13.0 ms | 持平 |
+
+**原因**：通用路径 `FileSink::Write` 走 `TryFormatDirect` 直接把记录渲染进 64 KB IO 缓冲，
+已经是"一次渲染 + 批量写"；快路径的 `format_record` 分支反而要多付 `Record`（12 个字段）构造、
+`hot` 缓存校验与逐条发布，而 JSON 记录长度是文本的 4 倍，边际开销被放大。也就是说
+**「记录越小、模板越简单」才是快路径的适用面**，JSON 记录不适用。
+
+**结论**：代码整体回退到 7.10.1（含 `thread_local` 修复与内联渲染），本批只保留这条量化结论。
+下一步若要提速 JSON 族，方向应是 `TryFormatDirect` 内部的分段渲染与积压批写，而不是把记录
+搬进快路径。
+
 ## 7.11.0 — 2026-12-31
 
 ### 信令：Redis 介质 `sig:session` / `sig:conn`（PLAN-SIGNALING §14 L9 第四片）
@@ -62,6 +96,7 @@ L3 的会话存储与 §14.4 的连接身份从「端口 + 内存实现」补齐
 `log_route.mmap_flat_layout_uses_flat_quota_and_archive` 在连续 6 次运行中出现 2 次失败（约 1/3 概率），
 两者都断言"启动时按新配额回收旧文件 → compressed/compress_failed 与 zip 计数"。
 单次重跑即可通过，疑为异步压缩队列与 `Flush()` 排空的观测点竞态，本批未修改该路径，留待专项修复。
+
 
 ## 7.10.0 — 2026-12-31
 
