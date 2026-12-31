@@ -31,6 +31,30 @@ struct FailingSink final : Sink {
 
 }  // namespace
 
+UVPP_TEST(log, clock_source_defaults_to_coarse_and_switches) {
+  // 默认使用内核粗粒度时钟（成本 ~6 ns/次），可切回精确时钟；两种来源都必须产出
+  // 合理的时间戳（> 2023-11-14），切换只影响之后的记录。
+  using uvpp::log::ClockSource;
+  using uvpp::log::GetClockSource;
+  using uvpp::log::SetClockSource;
+  CHECK_TRUE(GetClockSource() == ClockSource::kCoarse);
+
+  MemorySink sink;
+  Logger logger(Level::kInfo, &sink);
+  logger.Info("bench", "coarse");
+  SetClockSource(ClockSource::kPrecise);
+  CHECK_TRUE(GetClockSource() == ClockSource::kPrecise);
+  logger.Info("bench", "precise");
+  SetClockSource(ClockSource::kCoarse);
+  CHECK_TRUE(GetClockSource() == ClockSource::kCoarse);
+
+  const auto& records = sink.records();
+  CHECK_EQ(records.size(), static_cast<std::size_t>(2));
+  constexpr std::uint64_t kFloor = 1700000000000000000ULL;  // 2023-11-14T22:13:20Z
+  CHECK_TRUE(records[0].timestamp_ns > kFloor);
+  CHECK_TRUE(records[1].timestamp_ns > kFloor);
+}
+
 UVPP_TEST(log, stats_are_exact_across_threads) {
   // 统计改为每线程槽后，多线程写入的 written 必须精确等于所有线程的条数之和。
   MemorySink sink;

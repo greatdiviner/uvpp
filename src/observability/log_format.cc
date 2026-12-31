@@ -786,13 +786,6 @@ void AppendTimestamp(Writer* out, std::uint64_t timestamp_ns, TimeZone tz,
 // 默认模板时间戳专用快路径：`%Y-%m-%d %H:%M:%S.%3f`。
 // 时间前缀按秒缓存，分数秒直接写 3 位数字，避免逐字符 strftime 解释与循环补零。
 bool AppendDefaultFastTimestamp(Writer* out, std::uint64_t timestamp_ns, TimeZone tz) noexcept {
-  std::tm tm{};
-  std::uint64_t nsec = 0;
-  int offset = 0;
-  if (!FillTm(timestamp_ns, tz, &tm, &nsec, &offset)) {
-    out->Append("0");
-    return false;
-  }
   struct PrefixCache {
     std::uint64_t secs = ~std::uint64_t{0};
     TimeZone tz = TimeZone::kLocal;
@@ -802,6 +795,15 @@ bool AppendDefaultFastTimestamp(Writer* out, std::uint64_t timestamp_ns, TimeZon
   thread_local PrefixCache cache;
   const std::uint64_t secs = timestamp_ns / 1000000000ULL;
   if (cache.secs != secs || cache.tz != tz) {
+    // `FillTm` 只在秒边界变化时执行：秒内每条记录只需复制一次已渲染的
+    // "YYYY-MM-DD HH:MM:SS" 前缀（缓存 24 字节），省掉逐条的 tm 结构拷贝。
+    std::tm tm{};
+    std::uint64_t ignored_nsec = 0;
+    int offset = 0;
+    if (!FillTm(timestamp_ns, tz, &tm, &ignored_nsec, &offset)) {
+      out->Append("0");
+      return false;
+    }
     Writer pw(std::span<char>(cache.buf, sizeof(cache.buf)), sizeof(cache.buf), false);
     AppendPaddedUnsigned(&pw, static_cast<unsigned>(tm.tm_year + 1900), 4);
     pw.Append('-');
@@ -820,7 +822,7 @@ bool AppendDefaultFastTimestamp(Writer* out, std::uint64_t timestamp_ns, TimeZon
   }
   out->Append(std::string_view(cache.buf, cache.len));
   out->Append('.');
-  const unsigned ms = static_cast<unsigned>(nsec / 1000000ULL);
+  const unsigned ms = static_cast<unsigned>((timestamp_ns % 1000000000ULL) / 1000000ULL);
   char frac[3];
   frac[0] = static_cast<char>('0' + ms / 100);
   frac[1] = static_cast<char>('0' + (ms / 10) % 10);

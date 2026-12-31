@@ -46,6 +46,22 @@ UVPP_API const char* LevelShortName(Level level) noexcept;
 UVPP_API int SeverityNumber(Level level) noexcept;
 UVPP_API std::string_view ProcessName() noexcept;
 
+/// 记录时间戳所用的时钟源（与输出格式的 `TimestampPrecision` 无关）。
+///
+/// `kCoarse`（默认）使用内核粗粒度时钟（POSIX 上 `CLOCK_REALTIME_COARSE`），
+/// 实测约 6 ns/次，精度为一个内核 tick（通常 1 ms），与毫秒级时间戳输出匹配；
+/// `kPrecise` 使用 `std::chrono::system_clock`（通常走 vDSO，约 20 ns/次，
+/// 但在未启用 vDSO 的虚拟化环境中实测可达 1.2 µs/次）。
+///
+/// 进程级设置，对之后产生的记录生效；多线程调用安全。
+enum class ClockSource : std::uint8_t {
+  kCoarse = 0,  ///< 粗粒度时钟，成本最低。
+  kPrecise = 1, ///< 精确时钟。
+};
+
+UVPP_API void SetClockSource(ClockSource source) noexcept;
+UVPP_API ClockSource GetClockSource() noexcept;
+
 /// 结构化字段值类型。
 enum class ValueKind : std::uint8_t {
   kString = 0,

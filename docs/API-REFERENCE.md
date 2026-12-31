@@ -1717,6 +1717,7 @@ uvpp::log::Flush();
 
 多进程 APP（主进程、长连接进程、推送进程……）里，进程维度用**跨重启稳定的进程名**（Android 风格：`main`、`worker`），不用 PID：
 
+- `log::SetClockSource(log::ClockSource::kCoarse | kPrecise)`：记录时间戳所用的时钟源（进程级、多线程安全、默认 `kCoarse`）。`kCoarse` 取内核粗粒度时钟（POSIX 上 `CLOCK_REALTIME_COARSE`，实测约 6 ns/次，精度为一个内核 tick ≈ 1 ms，与默认毫秒级时间戳输出匹配）；`kPrecise` 取 `std::chrono::system_clock`（约 20 ns/次，但未启用 vDSO 的虚拟化环境可达 1.2 µs/次）。`log::GetClockSource()` 读取当前值；切换只影响之后的记录。
 - `log::SetProcessName("worker")`：进程启动早期调用一次（字符集 `[A-Za-z0-9._-]`，1..64；未设置默认 `"main"`）。`log::ProcessName()` 读取；每条 `Record::process_name` 自动带上，文本模板 `{process}`、JSON/OTel 字段 `"process"` 同步输出。
 - `log::RouterSink`：按 `(process_name, tag 模块前缀)` **首匹配互斥**路由，命中规则直接写对应目的地并返回；都不命中交给 `Options::fallback`，没设兜底则丢弃并计入 `stats().unmatched`。规则在 `AddRule` 时整表快照原子替换，`Write` 热路径无锁。
 - `log::OpenFileDestination(FileSink::Options)`：展开路径模板（`{process}`、`{pid}`、`{date}`、`{date:<strftime 格式>}`）、创建目录并返回统一 `FileSink`（自动启用 mmap WAL 与平铺配额布局）。
