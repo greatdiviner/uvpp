@@ -1091,5 +1091,25 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   路由已易主）都进 `/metrics`——这两个数持续非零说明接管在频繁发生，是客户端重连风暴的前兆。
 - **测试**：`UVPP_REDIS=ON` 树 1456 tests / 0 failed（本批 +2）；默认树 1363 / 0。
   `check_layers` 0 新增、`check_include_guards` 0 新增、`check_public_api_style` 0 新增。
-- **下一片**：`sig:processed` / `sig:nonce` 的异步幂等端口、跨节点踢线通道、
-  `deploy/compose` 与整链压测。
+- **下一片（异步幂等端口已完成，见第六片）**：跨节点踢线通道、`deploy/compose` 与整链压测。
+
+**L9 第六片落地记录（v7.15.0）**
+
+- 交付：`include/uvpp/signaling/redis_media.h` 的 `AsyncIdempotencyStore` /
+  `RedisIdempotencyStore` / `RedisReliabilityOptions` / 四个 `Plan*` 纯函数，
+  `src/signaling/redis_media.cc` 的四段实现，`test_signaling_redis_media.cc` 新增 2 项。
+- **为什么不实现 `IdempotencyStore`**：那个接口是同步的，`Begin()` 会阻塞调用线程等 Redis 往返。
+  在 loop 线程上这等于整机卡住，比"没有 Redis 幂等"更糟。所以另开协程端口，
+  语义照抄（`kNew`/`kInFlight`/`kDuplicate`、`retry_after_ms`），签名改成 `Task<Result<…>>`。
+- **三个动作各自一条命令**：`Begin` 用 `EVAL`（读 state → 占位/回放，单脚本原子），
+  `Commit` 用 `EVAL`（写 state+result+TTL），`Abort` 用 `EVAL DEL`，nonce 用 `SET NX PX`。
+  没有 `SETNX`+`EXPIRE` 两段式——中间态一旦出现就是"永久占位"，与 §14.4 的 TTL 要求冲突。
+- **`kInFlight` 的退避**：返回 `in_flight_ttl/2`（默认 15 s）作为 `retry_after_ms`，让客户端
+  在同一 `client_msg_id` 上等一会儿重试，而不是立刻撞第二次。
+- **边界的诚实说明**：`SignalingGuard` 的租户消息路径仍是同步 `IdempotencyStore&`，
+  本片**没有**把它换成 Redis 版。硬接的结果是"看着接了 Redis、实际还在同步阻塞"，
+  不如把端口留在这里，下一片再把 guard 的调用点改成协程。
+- **测试**：`UVPP_REDIS=ON` 树 1458 tests / 0 failed（本批 +2）；默认树 1363 / 0。
+  `check_layers`/`check_include_guards`/`check_public_api_style` 0 新增。
+- **下一片**：`SignalingGuard` 租户消息路径协程化（把本端口真正接进请求链路）、
+  跨节点踢线通道、`deploy/compose` 与整链压测。

@@ -3124,3 +3124,34 @@ co_await lease->OnClosed(peer_id, connection_id);
 在 daemon 里映射为 `uvppd_conn_claims`/`uvppd_conn_takeovers`/`uvppd_conn_touch_misses`/
 `uvppd_conn_release_skipped`。踢线只覆盖同节点（`UvppdDaemon::KickConnection` 走本地连接表），
 跨节点接管等对端心跳 `Touch` 失败后自行重注册。
+
+### signaling 异步幂等与防重放（`redis_media.h`，L9 第六片 v7.15.0）
+
+| 类型 | 用途 | 关键方法 |
+| --- | --- | --- |
+| `AsyncIdempotencyStore` | 协程化幂等端口（同步 `IdempotencyStore` 在 loop 上会阻塞） | `Begin(id, now_ms)`、`Commit(id, result, now_ms)`、`Abort(id)`、`RememberNonce(hex, now_ms)` |
+| `RedisIdempotencyStore` | `sig:processed` / `sig:nonce` 的 Redis 实现 | `Create(redis_client, keys, options)`、`CreateWithExecutor(...)`、`stats()` |
+| `RedisReliabilityOptions` | TTL 口径 | `processed_ttl=24h`、`in_flight_ttl=30s`、`nonce_ttl=5min` |
+| `PlanIdempotencyBegin/Commit/Abort`、`PlanNonceRemember` | 命令计划（单测断言 KEYS/ARGV 用） | — |
+
+```cpp
+auto idem = uvpp::signaling::RedisIdempotencyStore::Create(redis_client);
+
+auto decision = co_await idem->Begin(client_msg_id, now_ms);
+switch (decision ? decision->state : uvpp::signaling::IdempotencyState::kNew) {
+  case uvpp::signaling::IdempotencyState::kNew:      // 执行业务后 Commit
+    co_await idem->Commit(client_msg_id, "ack", now_ms);
+    break;
+  case uvpp::signaling::IdempotencyState::kDuplicate: // 直接回放 decision->result
+    break;
+  case uvpp::signaling::IdempotencyState::kInFlight:  // 让客户端 decision->retry_after_ms 后重试
+    break;
+}
+
+// nonce 防重放：false = 窗口内已出现，直接拒。
+if (!co_await idem->RememberNonce(nonce_hex, now_ms)) { /* replay */ }
+```
+
+键与 TTL：`sig:processed:{client_msg_id}`（占位 30 s、提交后 24 h）、`sig:nonce:{hex}`（5 min）。
+`Begin` 是单脚本，两个并发同名请求只可能有一个拿到 `kNew`。**尚未接进 `SignalingGuard`**：
+guard 的租户消息路径是同步 `IdempotencyStore&`，接本端口需先把那条路径协程化。

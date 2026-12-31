@@ -1,3 +1,32 @@
+## 7.15.0 — 2026-12-31
+
+### 信令：`sig:processed` / `sig:nonce` 的异步幂等端口（PLAN-SIGNALING §14 L9 第六片）
+
+§14.4 里 `sig:processed:{client_msg_id}`（24 h 去重）与 `sig:nonce:{hex}`（5 min 防重放）
+一直标着"由部署层写"。卡点不是 Redis 命令本身，而是 `IdempotencyStore::Begin()` 是**同步**接口：
+在 loop 线程上调它会阻塞整个进程等一次网络往返。这一片补的是异步端口，不是再写一遍内存实现。
+
+- **`AsyncIdempotencyStore`**（`include/uvpp/signaling/redis_media.h`）：`Begin()` / `Commit()` /
+  `Abort()` / `RememberNonce()` 全部返回 `Task<Result<…>>`，语义与同步版
+  `IdempotencyStore` 对齐（`kNew` / `kInFlight` / `kDuplicate` + `retry_after_ms`）。
+- **`RedisIdempotencyStore`**：`Begin` 一条 `EVAL` 内完成"读 state → 占位或回放"，并发同名请求
+  只可能有一个拿到 `kNew`；`kInFlight` 回 `retry_after_ms = in_flight_ttl/2`；
+  `kDuplicate` 回放 `result` 并把 TTL 重置回 `processed_ttl`。`Commit` 写 `state=done`+`result`+TTL；
+  `Abort` 直接 `DEL`（放弃后可用同一 `client_msg_id` 重试）。
+- **nonce**：`SET key 1 NX PX <nonce_ttl>` 一条命令。返回 status（`OK`）= 首次，`Nil` = 窗口内重复
+  → `RememberNonce()` 回 `false`，调用方应直接拒。用 `NX PX` 而不是 `SETNX`+`EXPIRE`，
+  避免"写进去了但没 TTL"这类中间态（与 `sig:session` 用单脚本是同一动机）。
+- **计划层可断言**：`PlanIdempotencyBegin/Commit/Abort`、`PlanNonceRemember` 对外暴露，
+  单测直接锁 KEYS/ARGV（键 `sig:processed:{id}`、`sig:nonce:{hex}`，TTL 毫秒数）。
+- **统计**：`RedisIdempotencyStats{begun, duplicates, in_flight, committed, aborted,
+  nonce_accepted, nonce_replays}`。
+- **没接进 guard（边界写清楚）**：`SignalingGuard` 拿的是同步 `IdempotencyStore&`，
+  它的调用点（`CheckTenantMessage` 之类）也是同步的。要把 Redis 版接进去，得先让 guard 的
+  租户消息路径变成协程式——那是下一片的事。本片交付的是端口 + 实现 + 可断言形状，
+  不做"表面接上、实际还在同步阻塞"的半接线。
+- **单测**：`test_signaling_redis_media.cc` 增至 8 项（+幂等占位/回放/放弃后重试、
+  +nonce 单次有效与 TTL）。`UVPP_REDIS=ON` 树 1458/0，默认树 1363/0。
+
 ## 7.14.1 — 2026-12-31
 
 ### 构建矩阵把"示例 / app 目标"也纳入后，又逮到两处同类漏洞

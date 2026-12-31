@@ -28,6 +28,7 @@
 #include <uvpp/core/task.h>
 #include <uvpp/signaling/access_session.h>
 #include <uvpp/signaling/protocol.h>
+#include <uvpp/signaling/reliability.h>
 #include <uvpp/store/redis/redis_client.h>
 #include <uvpp/store/redis/redis_resp.h>
 
@@ -263,6 +264,88 @@ class UVPP_API ConnLease {
   std::shared_ptr<RedisConnRegistry> registry_;
   ConnLeaseOptions options_;
   Stats stats_{};
+};
+
+// ---------------------------------------------------------------------------
+// sig:processed / sig:nonce：异步幂等与防重放
+// ---------------------------------------------------------------------------
+//
+// 为什么另开一个端口而不是实现 `IdempotencyStore`：那个接口是同步的，`Begin()` 会阻塞
+// 调用线程等 Redis 往返——在 loop 线程上就是整机卡住。这里改成协程接口，语义与
+// `IdempotencyStore` 对齐（`kNew` / `kInFlight` / `kDuplicate`），只是返回值是 `Task`。
+
+struct UVPP_API RedisReliabilityOptions {
+  /// 已提交结果保留多久（`sig:processed`），默认 24 h。
+  std::chrono::milliseconds processed_ttl{24 * 60 * 60 * 1000};
+  /// 占位最长保活（另一次同名请求在这段时间内看到 `kInFlight`）。
+  std::chrono::milliseconds in_flight_ttl{30 * 1000};
+  /// nonce 记忆窗口（`sig:nonce`），默认 5 min。
+  std::chrono::milliseconds nonce_ttl{5 * 60 * 1000};
+};
+
+/// 计划层：把「占位/提交/放弃/记 nonce」编成可执行命令（argv 归计划层所有）。
+UVPP_API PlannedRedisCommand PlanIdempotencyBegin(std::string_view key,
+                                                  std::chrono::milliseconds in_flight_ttl,
+                                                  std::chrono::milliseconds processed_ttl);
+UVPP_API PlannedRedisCommand PlanIdempotencyCommit(std::string_view key, std::string_view result,
+                                                   std::chrono::milliseconds processed_ttl);
+UVPP_API PlannedRedisCommand PlanIdempotencyAbort(std::string_view key);
+UVPP_API PlannedRedisCommand PlanNonceRemember(std::string_view key, std::chrono::milliseconds ttl);
+
+/// 异步幂等端口。一次 `Begin()` 一条 `EVAL`：读状态、占位、回放三件事原子完成，
+/// 并发两个同名请求只会有一个拿到 `kNew`。
+class UVPP_API AsyncIdempotencyStore {
+ public:
+  virtual ~AsyncIdempotencyStore() = default;
+
+  virtual Task<Result<IdempotencyDecision>> Begin(std::string_view client_msg_id,
+                                                  std::uint64_t now_ms) = 0;
+  virtual Task<Result<void>> Commit(std::string_view client_msg_id, std::string result,
+                                    std::uint64_t now_ms) = 0;
+  virtual Task<Result<void>> Abort(std::string_view client_msg_id) = 0;
+  /// `true` = 首次出现（接受），`false` = 窗口内重复（重放，应拒绝）。
+  virtual Task<Result<bool>> RememberNonce(std::string_view nonce_hex, std::uint64_t now_ms) = 0;
+};
+
+struct UVPP_API RedisIdempotencyStats {
+  std::uint64_t begun = 0;
+  std::uint64_t duplicates = 0;
+  std::uint64_t in_flight = 0;
+  std::uint64_t committed = 0;
+  std::uint64_t aborted = 0;
+  std::uint64_t nonce_accepted = 0;
+  std::uint64_t nonce_replays = 0;
+};
+
+class UVPP_API RedisIdempotencyStore final : public AsyncIdempotencyStore {
+ public:
+  static std::shared_ptr<RedisIdempotencyStore> CreateWithExecutor(
+      std::shared_ptr<SignalingRedisExecutor> executor, ReliabilityKeys keys = {},
+      RedisReliabilityOptions options = {});
+  static std::shared_ptr<RedisIdempotencyStore> Create(std::shared_ptr<store::redis::Client> client,
+                                                       ReliabilityKeys keys = {},
+                                                       RedisReliabilityOptions options = {});
+
+  Task<Result<IdempotencyDecision>> Begin(std::string_view client_msg_id,
+                                          std::uint64_t now_ms) override;
+  Task<Result<void>> Commit(std::string_view client_msg_id, std::string result,
+                            std::uint64_t now_ms) override;
+  Task<Result<void>> Abort(std::string_view client_msg_id) override;
+  Task<Result<bool>> RememberNonce(std::string_view nonce_hex, std::uint64_t now_ms) override;
+
+  const ReliabilityKeys& keys() const noexcept { return keys_; }
+  const RedisReliabilityOptions& options() const noexcept { return options_; }
+  const RedisIdempotencyStats& stats() const noexcept { return stats_; }
+
+ private:
+  RedisIdempotencyStore(std::shared_ptr<SignalingRedisExecutor> executor, ReliabilityKeys keys,
+                        RedisReliabilityOptions options)
+      : executor_(std::move(executor)), keys_(std::move(keys)), options_(options) {}
+
+  std::shared_ptr<SignalingRedisExecutor> executor_;
+  ReliabilityKeys keys_;
+  RedisReliabilityOptions options_;
+  RedisIdempotencyStats stats_{};
 };
 
 }  // namespace signaling

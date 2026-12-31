@@ -6443,3 +6443,20 @@ TLS/TCP、QUIC、WSS 三条面完全一致——新增一条接入面不会带�
 - **踩到的坑**：`hash::Digest()` 返回原始字节，不是 hex 文本；按 `FromString` 解析它必然失败，
   且失败得很安静（`ClientId` 无效 → `ConnLease` 回 `UV_EINVAL`）。与本轮 `Command` 持有
   `string_view` 是同一类错误：**拿到一个「像字符串」的东西时，先确认它是字节还是文本**。
+
+### v7.15.0：`sig:processed` / `sig:nonce` 为什么换成一个新端口
+
+§14.4 的幂等键一直写着"部署层写"，一直没写的原因是接口形状不对：`IdempotencyStore` 是同步的。
+
+- **同步接口在 loop 上就是灾难**。`Begin()` 一次网络往返，默认 30 s 超时；在 loop 线程上调用
+  意味着这段时间整个进程不处理任何其它连接。与其"接上了但偶尔卡死"，不如先开一个协程端口。
+  新端口语义照抄旧的（`kNew`/`kInFlight`/`kDuplicate` + `retry_after_ms`），只改返回类型，
+  这样将来 `SignalingGuard` 协程化时是纯粹的类型迁移，不夹带语义变更。
+- **`kInFlight` 必须给退避，而不是让客户端立刻重试**。占位窗口 30 s，回 `in_flight_ttl/2`
+  （15 s）后重试是错开撞车的做法；回 0 或 1 ms 会让重试风暴正好压在同一个窗口上。
+- **nonce 用 `SET NX PX`，绝不用 `SETNX` + `EXPIRE`**。后者两步之间有窗口，命令间失败就是
+  "永久占位"——一条 nonce 被永久记住，客户端从此无法注册。这和 `sig:session` 用单脚本完成
+  `HSET`+`PEXPIRE` 是同一条理由：**凡是"写入 + 过期"两件事，都要么单命令要么单脚本**。
+- **不硬接 `SignalingGuard`**。guard 的 `CheckTenantMessage` 等调用点是同步的，硬接只会做出
+  "看着用了 Redis、实际仍在同步阻塞"的假接线。端口先落地、可测、可断言命令形状，
+  下一片再把 guard 那条路径连同调用方一起协程化。

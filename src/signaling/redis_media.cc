@@ -66,6 +66,32 @@ constexpr char kConnReleaseScript[] =
     "return redis.call('DEL', KEYS[1]) end "
     "return 0";
 
+// ---------------------------------------------------------------------------
+// sig:processed / sig:nonce：幂等与防重放
+// ---------------------------------------------------------------------------
+//
+// 一次 Begin = 一次 EVAL：读状态 → 占位/回放。两个并发同名请求只可能有一个拿到 'new'，
+// 靠的就是脚本内不再分片。nonce 用 `SET NX PX`：原子、单命令、无需脚本。
+constexpr char kIdempotencyBeginScript[] =
+    "local state = redis.call('HGET', KEYS[1], 'state') "
+    "if state == false then "
+    "redis.call('HSET', KEYS[1], 'state', 'inflight', 'result', '') "
+    "redis.call('PEXPIRE', KEYS[1], ARGV[1]) "
+    "return {'new', ''} end "
+    "if state == 'inflight' then return {'inflight', ''} end "
+    "local result = redis.call('HGET', KEYS[1], 'result') "
+    "redis.call('PEXPIRE', KEYS[1], ARGV[2]) "
+    "if result == false then result = '' end "
+    "return {'duplicate', result}";
+
+constexpr char kIdempotencyCommitScript[] =
+    "redis.call('HSET', KEYS[1], 'state', 'done', 'result', ARGV[1]) "
+    "redis.call('PEXPIRE', KEYS[1], ARGV[2]) "
+    "return 1";
+
+constexpr char kIdempotencyAbortScript[] =
+    "return redis.call('DEL', KEYS[1])";
+
 std::string FormatInt(std::int64_t value) {
   char buf[32];
   std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(value));
@@ -559,6 +585,142 @@ Task<Result<bool>> ConnLease::OnClosed(std::string_view peer_id, std::string_vie
     stats_.release_skipped += 1;
   }
   co_return *removed;
+}
+
+// ---------------------------------------------------------------------------
+// sig:processed / sig:nonce
+// ---------------------------------------------------------------------------
+
+PlannedRedisCommand PlanIdempotencyBegin(std::string_view key,
+                                         std::chrono::milliseconds in_flight_ttl,
+                                         std::chrono::milliseconds processed_ttl) {
+  PlannedRedisCommand planned;
+  planned.argv.emplace_back("EVAL");
+  planned.argv.emplace_back(kIdempotencyBeginScript);
+  planned.argv.emplace_back("1");
+  planned.argv.emplace_back(key);
+  planned.argv.emplace_back(FormatMs(in_flight_ttl));
+  planned.argv.emplace_back(FormatMs(processed_ttl));
+  return planned;
+}
+
+PlannedRedisCommand PlanIdempotencyCommit(std::string_view key, std::string_view result,
+                                          std::chrono::milliseconds processed_ttl) {
+  PlannedRedisCommand planned;
+  planned.argv.emplace_back("EVAL");
+  planned.argv.emplace_back(kIdempotencyCommitScript);
+  planned.argv.emplace_back("1");
+  planned.argv.emplace_back(key);
+  planned.argv.emplace_back(result);
+  planned.argv.emplace_back(FormatMs(processed_ttl));
+  return planned;
+}
+
+PlannedRedisCommand PlanIdempotencyAbort(std::string_view key) {
+  PlannedRedisCommand planned;
+  planned.argv.emplace_back("EVAL");
+  planned.argv.emplace_back(kIdempotencyAbortScript);
+  planned.argv.emplace_back("1");
+  planned.argv.emplace_back(key);
+  return planned;
+}
+
+PlannedRedisCommand PlanNonceRemember(std::string_view key, std::chrono::milliseconds ttl) {
+  PlannedRedisCommand planned;
+  planned.argv.emplace_back("SET");
+  planned.argv.emplace_back(key);
+  planned.argv.emplace_back("1");
+  planned.argv.emplace_back("NX");
+  planned.argv.emplace_back("PX");
+  planned.argv.emplace_back(FormatMs(ttl));
+  return planned;
+}
+
+std::shared_ptr<RedisIdempotencyStore> RedisIdempotencyStore::CreateWithExecutor(
+    std::shared_ptr<SignalingRedisExecutor> executor, ReliabilityKeys keys,
+    RedisReliabilityOptions options) {
+  if (executor == nullptr) return nullptr;
+  return std::shared_ptr<RedisIdempotencyStore>(
+      new RedisIdempotencyStore(std::move(executor), std::move(keys), options));
+}
+
+std::shared_ptr<RedisIdempotencyStore> RedisIdempotencyStore::Create(
+    std::shared_ptr<store::redis::Client> client, ReliabilityKeys keys,
+    RedisReliabilityOptions options) {
+  if (client == nullptr) return nullptr;
+  return CreateWithExecutor(std::make_shared<ClientSignalingRedisExecutor>(std::move(client)),
+                            std::move(keys), options);
+}
+
+Task<Result<IdempotencyDecision>> RedisIdempotencyStore::Begin(std::string_view client_msg_id,
+                                                         std::uint64_t now_ms) {
+  const std::string key = keys_.Processed(client_msg_id);
+  PlannedRedisCommand planned =
+      PlanIdempotencyBegin(key, options_.in_flight_ttl, options_.processed_ttl);
+  auto reply = co_await executor_->Execute(ToCommand(planned));
+  if (!reply) co_return Error(reply.error());
+  if (reply->type() == redis::Reply::Type::kError) co_return Error(UV_EIO);
+  const auto items = reply->Items();
+  if (items.size() != 2) co_return Error(UV_EIO);
+
+  IdempotencyDecision decision;
+  const std::string_view state = items[0].View();
+  if (state == "new") {
+    decision.state = IdempotencyState::kNew;
+    decision.expires_at_ms = now_ms + static_cast<std::uint64_t>(options_.in_flight_ttl.count());
+    ++stats_.begun;
+  } else if (state == "inflight") {
+    decision.state = IdempotencyState::kInFlight;
+    decision.retry_after_ms = static_cast<std::uint32_t>(
+        std::max<std::int64_t>(1, options_.in_flight_ttl.count() / 2));
+    ++stats_.in_flight;
+  } else if (state == "duplicate") {
+    decision.state = IdempotencyState::kDuplicate;
+    decision.result = std::string(items[1].View());
+    decision.expires_at_ms = now_ms + static_cast<std::uint64_t>(options_.processed_ttl.count());
+    ++stats_.duplicates;
+  } else {
+    co_return Error(UV_EIO);
+  }
+  co_return decision;
+}
+
+Task<Result<void>> RedisIdempotencyStore::Commit(std::string_view client_msg_id,
+                                                 std::string result, std::uint64_t /*now_ms*/) {
+  const std::string key = keys_.Processed(client_msg_id);
+  PlannedRedisCommand planned =
+      PlanIdempotencyCommit(key, result, options_.processed_ttl);
+  auto reply = co_await executor_->Execute(ToCommand(planned));
+  if (!reply) co_return Error(reply.error());
+  if (reply->type() == redis::Reply::Type::kError) co_return Error(UV_EIO);
+  ++stats_.committed;
+  co_return Result<void>{};
+}
+
+Task<Result<void>> RedisIdempotencyStore::Abort(std::string_view client_msg_id) {
+  const std::string key = keys_.Processed(client_msg_id);
+  PlannedRedisCommand planned = PlanIdempotencyAbort(key);
+  auto reply = co_await executor_->Execute(ToCommand(planned));
+  if (!reply) co_return Error(reply.error());
+  if (reply->type() == redis::Reply::Type::kError) co_return Error(UV_EIO);
+  ++stats_.aborted;
+  co_return Result<void>{};
+}
+
+Task<Result<bool>> RedisIdempotencyStore::RememberNonce(std::string_view nonce_hex,
+                                                        std::uint64_t /*now_ms*/) {
+  const std::string key = keys_.Nonce(nonce_hex);
+  PlannedRedisCommand planned = PlanNonceRemember(key, options_.nonce_ttl);
+  auto reply = co_await executor_->Execute(ToCommand(planned));
+  if (!reply) co_return Error(reply.error());
+  if (reply->type() == redis::Reply::Type::kError) co_return Error(UV_EIO);
+  const bool fresh = reply->type() == redis::Reply::Type::kStatus;
+  if (fresh) {
+    ++stats_.nonce_accepted;
+  } else {
+    ++stats_.nonce_replays;
+  }
+  co_return fresh;
 }
 
 }  // namespace signaling

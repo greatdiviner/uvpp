@@ -121,6 +121,12 @@ class FakeRedis final : public SignalingRedisExecutor {
       }
       co_return redis::Reply::Array(std::move(items));
     }
+    if (name == "SET" && argv.size() >= 6 && argv[3] == "NX" && argv[4] == "PX") {
+      if (strings.count(argv[1]) != 0) co_return redis::Reply::Nil();
+      strings[argv[1]] = argv[2];
+      string_expires[argv[1]] = std::stoll(argv[5]);
+      co_return redis::Reply::Status("OK");
+    }
     if (name == "DEL" && argv.size() == 2) {
       co_return redis::Reply::Integer(static_cast<std::int64_t>(hashes.erase(argv[1])));
     }
@@ -129,6 +135,39 @@ class FakeRedis final : public SignalingRedisExecutor {
 
   redis::Reply Eval(const std::string& script, const std::string& key, const std::string* args,
                     std::size_t argc) {
+    // 幂等 begin：读 state → 占位 / 回放。
+    if (script.find("'inflight'") != std::string::npos) {
+      if (argc < 2) return redis::Reply::Error("bad begin argc");
+      const auto it = hashes.find(key);
+      if (it == hashes.end()) {
+        auto& hash = hashes[key];
+        hash["state"] = "inflight";
+        hash["result"] = "";
+        expires[key] = std::stoll(args[0]);
+        return redis::Reply::Array({redis::Reply::Bulk("new"), redis::Reply::Bulk("")});
+      }
+      if (Field(it->second, "state") == "inflight") {
+        return redis::Reply::Array({redis::Reply::Bulk("inflight"), redis::Reply::Bulk("")});
+      }
+      expires[key] = std::stoll(args[1]);
+      return redis::Reply::Array(
+          {redis::Reply::Bulk("duplicate"), redis::Reply::Bulk(Field(it->second, "result"))});
+    }
+    // 幂等 commit：state=done + result + TTL。
+    if (script.find("'state', 'done'") != std::string::npos) {
+      if (argc < 2) return redis::Reply::Error("bad commit argc");
+      auto& hash = hashes[key];
+      hash["state"] = "done";
+      hash["result"] = args[0];
+      expires[key] = std::stoll(args[1]);
+      return redis::Reply::Integer(1);
+    }
+    // 幂等 abort：无 ARGV 的 DEL。
+    if (script.find("return redis.call('DEL'") != std::string::npos && argc == 0) {
+      const auto removed = hashes.erase(key);
+      expires.erase(key);
+      return redis::Reply::Integer(static_cast<std::int64_t>(removed));
+    }
     // claim：开头就 HMGET 前主。
     if (script.find("HMGET") != std::string::npos) {
       if (argc < 8) return redis::Reply::Error("bad claim argc");
@@ -196,6 +235,8 @@ class FakeRedis final : public SignalingRedisExecutor {
   std::vector<std::vector<std::string>> commands;
   std::map<std::string, std::map<std::string, std::string>> hashes;
   std::map<std::string, std::int64_t> expires;
+  std::map<std::string, std::string> strings;
+  std::map<std::string, std::int64_t> string_expires;
 };
 
 AccessSessionRecord MakeSession(std::uint64_t session_id, std::string token_hash) {
@@ -452,6 +493,102 @@ UVPP_TEST(signaling_redis_media, peer_keys_are_stable_and_distinct) {
   CHECK_EQ(conn_key.size(), std::string("sig:conn:").size() + 16);
   CHECK_EQ(conn_key.compare(0, 9, "sig:conn:"), 0);
   CHECK_EQ(conn_key, keys.Conn(a1));
+}
+
+// ---------------------------------------------------------------------------
+// 7. 幂等：占位 → 提交 → 回放 → 放弃后可重试
+// ---------------------------------------------------------------------------
+
+UVPP_TEST(signaling_redis_media, idempotency_begin_commit_replay_and_abort) {
+  int error = 0;
+  auto loop = Loop::Create(&error);
+  auto fake = std::make_shared<FakeRedis>();
+  auto store = RedisIdempotencyStore::CreateWithExecutor(fake);
+  CHECK_TRUE(store != nullptr);
+
+  auto begun = Drive(loop.get(), store->Begin("msg-1", 1000));
+  CHECK_TRUE(static_cast<bool>(begun));
+  if (begun) CHECK_TRUE(begun->should_process());
+  CHECK_EQ(store->stats().begun, std::uint64_t{1});
+
+  // 占位期内同名请求：kInFlight（提示稍后重试），不执行。
+  auto again = Drive(loop.get(), store->Begin("msg-1", 1200));
+  CHECK_TRUE(static_cast<bool>(again));
+  if (again) {
+    CHECK_TRUE(again->in_flight());
+    CHECK_GE(again->retry_after_ms, std::uint32_t{1});
+  }
+  CHECK_EQ(store->stats().in_flight, std::uint64_t{1});
+
+  CHECK_TRUE(DriveOk(loop.get(), store->Commit("msg-1", "ack-1", 1300)));
+  CHECK_EQ(store->stats().committed, std::uint64_t{1});
+
+  // 已提交：回放上次结果。
+  auto replay = Drive(loop.get(), store->Begin("msg-1", 2000));
+  CHECK_TRUE(static_cast<bool>(replay));
+  if (replay) {
+    CHECK_TRUE(replay->duplicate());
+    CHECK_EQ(replay->result, std::string("ack-1"));
+  }
+  CHECK_EQ(store->stats().duplicates, std::uint64_t{1});
+
+  // 放弃后可重新处理。
+  CHECK_TRUE(DriveOk(loop.get(), store->Abort("msg-1")));
+  CHECK_EQ(store->stats().aborted, std::uint64_t{1});
+  auto fresh = Drive(loop.get(), store->Begin("msg-1", 3000));
+  CHECK_TRUE(static_cast<bool>(fresh));
+  if (fresh) CHECK_TRUE(fresh->should_process());
+
+  // 键形状与 TTL：`sig:processed:{id}`，占位 TTL 在前、已提交 TTL 在后。
+  bool saw_begin = false;
+  for (const auto& command : fake->commands) {
+    if (command.size() >= 6 && command[0] == "EVAL" && command[1].find("'inflight'") != std::string::npos) {
+      CHECK_EQ(command[3], std::string("sig:processed:msg-1"));
+      CHECK_EQ(command[4], std::string("30000"));
+      CHECK_EQ(command[5], std::string("86400000"));
+      saw_begin = true;
+      break;
+    }
+  }
+  CHECK_TRUE(saw_begin);
+  CHECK_TRUE(RedisIdempotencyStore::CreateWithExecutor(nullptr) == nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// 8. nonce：一次有效、TTL 5 min、键 `sig:nonce:{hex}`
+// ---------------------------------------------------------------------------
+
+UVPP_TEST(signaling_redis_media, nonce_is_single_use) {
+  int error = 0;
+  auto loop = Loop::Create(&error);
+  auto fake = std::make_shared<FakeRedis>();
+  auto store = RedisIdempotencyStore::CreateWithExecutor(fake);
+
+  auto first = Drive(loop.get(), store->RememberNonce("aabbccdd", 1000));
+  CHECK_TRUE(static_cast<bool>(first));
+  if (first) CHECK_TRUE(*first);
+  auto second = Drive(loop.get(), store->RememberNonce("aabbccdd", 2000));
+  CHECK_TRUE(static_cast<bool>(second));
+  if (second) CHECK_FALSE(*second);
+  auto other = Drive(loop.get(), store->RememberNonce("11223344", 3000));
+  CHECK_TRUE(static_cast<bool>(other));
+  if (other) CHECK_TRUE(*other);
+
+  CHECK_EQ(store->stats().nonce_accepted, std::uint64_t{2});
+  CHECK_EQ(store->stats().nonce_replays, std::uint64_t{1});
+
+  bool saw_set = false;
+  for (const auto& command : fake->commands) {
+    if (command.size() == 6 && command[0] == "SET") {
+      CHECK_EQ(command[1], std::string("sig:nonce:aabbccdd"));
+      CHECK_EQ(command[3], std::string("NX"));
+      CHECK_EQ(command[4], std::string("PX"));
+      CHECK_EQ(command[5], std::string("300000"));
+      saw_set = true;
+      break;
+    }
+  }
+  CHECK_TRUE(saw_set);
 }
 
 }  // namespace
