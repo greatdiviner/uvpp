@@ -48,7 +48,7 @@ MODULES = {
     'signaling': [
         'access_drain',
         'access', 'access_session', 'auth', 'client', 'discovery', 'endpoint_list', 'protocol',
-        'push_delivery', 'reliability', 'guard', 'server', 'service', 'signal_channel', 'signaling', 'signaling_catalog',
+        'push_delivery', 'reliability', 'guard', 'uvppd_daemon', 'server', 'service', 'signal_channel', 'signaling', 'signaling_catalog',
         'signaling_cluster', 'signaling_negotiate', 'signaling_ops', 'signaling_policy',
         'signaling_query', 'signaling_race', 'signaling_router', 'signaling_transport',
         'signaling_wire', 'signaling_wire_proto', 'signaling_wss', 'store',

@@ -2989,3 +2989,39 @@ switch (outcome.seq.event) {
     break;
 }
 ```
+
+### 进程外壳与健康/指标（`include/uvpp/signaling/uvppd_daemon.h`，L9 第一片 v7.3.0）
+
+| 类型 | 用途 | 关键字段 / 方法 |
+| --- | --- | --- |
+| `UvppdOptions` | 一个进程的完整装配参数 | `node_id`/`region`、`tls_tcp_bind`+`tls`、`wss_bind`+`wss_path`+`wss_tls`、`max_connections`、`heartbeat_interval`/`heartbeat_timeout`、`endpoint_list_version`+`endpoints`、`rate_limit`、`drain`、`shutdown_grace`、`redaction_salt`、`install_signals`/`include_sigint` |
+| `UvppdHealth` | `/healthz` 的返回体 | `status`（`starting`/`ok`/`draining`/`stopped`）、`phase`、`serving`、`connections`、`uptime_ms`、`node_id`、`version`、`healthy()` |
+| `UvppdDaemon` | Access + Signaling 同进程外壳 | `Create()`、`Start()`、`Stop(reason)`、`InstallSignalHandlers()`、`AcceptStream()`、`health()`、`MetricsText()`、`access()`/`sessions()`/`guard()`/`lifecycle()`/`options()`/`loop()`、`HandlePacket()` |
+
+```cpp
+uvpp::signaling::UvppdOptions options;
+options.node_id = "sig-xa-01";
+options.region  = "cn-xa";
+options.tls_tcp_bind = uvpp::Endpoint::Parse("0.0.0.0:8443");
+options.tls = tls_context;                       // 不传 = 不监听该传输
+options.shutdown_grace = std::chrono::seconds(5);
+options.install_signals = true;                  // SIGTERM/SIGINT → Stop("sigterm")
+
+auto daemon = uvpp::signaling::UvppdDaemon::Create(loop, options, authenticator);
+if (!daemon) return daemon.error();
+(void)uvpp::Spawn(loop, [&]() -> uvpp::Task<void> {
+  co_await daemon->Start();
+  co_return;
+}());
+
+// 接入层（TCP/TLS accept、WSS upgrade、QUIC accepted stream）把 Stream 交进来：
+(void)uvpp::Spawn(loop, daemon->AcceptStream(uvpp::signaling::wire::TransportType::kTlsTcp, stream));
+
+// 探活与抓取：
+auto health = daemon->health();     // health.status == "ok" → 200，否则 LB 摘流
+std::string metrics = daemon->MetricsText();   // Prometheus text/plain
+```
+
+被拒帧统一回 `wire::Error{kRateLimited, retryable=true, retry_after_ms}`；`uvppd_rate_limited`、
+`uvppd_guard_limited_server`、`uvppd_guard_limited_tenant`、`uvppd_guard_allowed` 四个计数可区分
+「哪一档在限」。`Stop()` 幂等，二次调用回 `UV_EALREADY`；健康检查在排空期返回 `draining`。

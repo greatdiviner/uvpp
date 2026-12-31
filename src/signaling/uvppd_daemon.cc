@@ -1,0 +1,300 @@
+// uvpp - uvppd 进程外壳装配实现（PLAN-SIGNALING §14 L9 第一片）。
+//
+// SPDX-License-Identifier: MIT
+
+#include <uvpp/signaling/uvppd_daemon.h>
+
+#include <uvpp/core/clock.h>
+#include <uvpp/core/coro_io.h>
+#include <uvpp/version.h>
+
+#include <atomic>
+#include <cstdio>
+
+namespace uvpp {
+namespace signaling {
+namespace {
+
+std::uint64_t NowMillis() { return MonotonicNanos() / 1000000ULL; }
+
+const char* PhaseStatus(AccessPhase phase) {
+  switch (phase) {
+    case AccessPhase::kRegistered:
+      return "starting";
+    case AccessPhase::kActive:
+      return "ok";
+    case AccessPhase::kDraining:
+      return "draining";
+    case AccessPhase::kEmpty:
+    case AccessPhase::kStopped:
+      return "stopped";
+  }
+  return "unknown";
+}
+
+std::string GeneratedNodeId(std::uint64_t seed) {
+  char buffer[24];
+  std::snprintf(buffer, sizeof(buffer), "node-%016llx",
+                static_cast<unsigned long long>(seed & 0xFFFFFFFFFFFFFFFFULL));
+  return std::string(buffer);
+}
+
+}  // namespace
+
+struct UvppdDaemon::Impl {
+  std::atomic<std::uint64_t> packets{0};
+  std::atomic<std::uint64_t> rate_limited{0};
+  std::atomic<std::uint64_t> guard_server_limited{0};
+  std::atomic<std::uint64_t> guard_tenant_limited{0};
+};
+
+UvppdDaemon::UvppdDaemon() : impl_(std::make_shared<Impl>()) {}
+
+UvppdDaemon::~UvppdDaemon() = default;
+
+Result<std::shared_ptr<UvppdDaemon>> UvppdDaemon::Create(
+    Loop* loop, UvppdOptions options, std::shared_ptr<AccessPeerAuthenticator> authenticator,
+    std::shared_ptr<AccessSessionStore> store) {
+  if (loop == nullptr) return Error(UV_EINVAL);
+
+  auto daemon = std::shared_ptr<UvppdDaemon>(new UvppdDaemon());
+  daemon->loop_ = loop;
+  daemon->options_ = std::move(options);
+  if (daemon->options_.node_id.empty()) {
+    daemon->options_.node_id = GeneratedNodeId(NowMillis() ^ 0x9E3779B97F4A7C15ULL);
+  }
+
+  GuardOptions guard_options;
+  guard_options.rate_limit = daemon->options_.rate_limit;
+  guard_options.redaction_salt = daemon->options_.redaction_salt;
+  daemon->guard_ = std::make_unique<SignalingGuard>(guard_options);
+
+  AccessSessionOptions session_options;
+  session_options.heartbeat_interval = daemon->options_.heartbeat_interval;
+  session_options.heartbeat_timeout = daemon->options_.heartbeat_timeout;
+  session_options.endpoint_list_version = daemon->options_.endpoint_list_version;
+  session_options.endpoints = daemon->options_.endpoints;
+  session_options.keys = AccessSessionKeys{};
+
+  auto created_sessions = AccessSessionService::Create(loop, session_options,
+                                                       std::move(authenticator), std::move(store));
+  if (!created_sessions) return Error(created_sessions.error());
+  daemon->sessions_ = *created_sessions;
+
+  AccessOptions access_options;
+  access_options.tls_tcp_bind = daemon->options_.tls_tcp_bind;
+  access_options.tls = daemon->options_.tls;
+  access_options.wss_bind = daemon->options_.wss_bind;
+  access_options.wss_path = daemon->options_.wss_path;
+  access_options.wss_tls = daemon->options_.wss_tls;
+  access_options.max_connections = daemon->options_.max_connections;
+  access_options.heartbeat_interval = daemon->options_.heartbeat_interval;
+  access_options.heartbeat_timeout = daemon->options_.heartbeat_timeout;
+  access_options.shutdown_grace = daemon->options_.shutdown_grace;
+  /// 心跳交给会话层：`HeartbeatResponse.server_seq` 与会话统计都由 L3 维护。
+  access_options.local_heartbeat = false;
+
+  std::weak_ptr<UvppdDaemon> weak = daemon;
+  AccessPacketHandler handler =
+      [weak](std::shared_ptr<AccessConnection> connection, wire::Packet packet) -> Task<void> {
+    auto self = weak.lock();
+    if (!self) co_return;
+    co_await self->HandlePacket(std::move(connection), std::move(packet));
+  };
+
+  auto created_access = AccessServer::Create(loop, access_options, std::move(handler));
+  if (!created_access) return Error(created_access.error());
+  daemon->access_ = *created_access;
+
+  daemon->lifecycle_.Reset(NowMillis());
+  return daemon;
+}
+
+Task<Result<void>> UvppdDaemon::Start() {
+  if (started_) co_return Error(UV_EALREADY);
+  started_ = true;
+  started_ms_ = NowMillis();
+  (void)lifecycle_.Activate(started_ms_);
+  if (options_.install_signals) {
+    auto installed = InstallSignalHandlers();
+    if (!installed) co_return Error(installed.error());
+  }
+  (void)Spawn(loop_, ServeUntilStopped());
+  co_return Result<void>{};
+}
+
+Task<void> UvppdDaemon::ServeUntilStopped() {
+  auto served = co_await access_->Serve();
+  (void)served;
+  co_return;
+}
+
+Result<void> UvppdDaemon::InstallSignalHandlers() {
+  if (signals_.armed()) return Result<void>{};
+  std::weak_ptr<UvppdDaemon> weak = shared_from_this();
+  auto installed = InstallShutdownSignals(
+      loop_,
+      [weak](int) {
+        auto self = weak.lock();
+        if (!self) return;
+        if (self->stopping_) return;
+        (void)Spawn(self->loop_, self->Stop("sigterm"));
+      },
+      options_.include_sigint);
+  if (!installed) return Error(installed.error());
+  signals_ = *installed;
+  return Result<void>{};
+}
+
+Task<Result<AccessDrainReport>> UvppdDaemon::Stop(std::string reason) {
+  if (stopping_) co_return Error(UV_EALREADY);
+  stopping_ = true;
+
+  AccessDrainOptions drain = options_.drain;
+  drain.reason = std::move(reason);
+  drain.stop_after_empty = true;
+
+  auto drained = co_await AccessDrainer::Drain(*access_, lifecycle_, drain);
+  signals_.Stop();
+  if (!drained) co_return Error(drained.error());
+
+  auto shutdown = co_await access_->Shutdown(options_.shutdown_grace);
+  if (!shutdown) co_return Error(shutdown.error());
+
+  co_return *drained;
+}
+
+Task<Result<void>> UvppdDaemon::AcceptStream(wire::TransportType transport,
+                                             std::shared_ptr<Stream> stream) {
+  co_return co_await access_->AcceptStream(transport, std::move(stream));
+}
+
+Task<void> UvppdDaemon::HandlePacket(std::shared_ptr<AccessConnection> connection,
+                                     wire::Packet packet) {
+  impl_->packets.fetch_add(1, std::memory_order_relaxed);
+
+  const std::uint64_t now_ms = NowMillis();
+  if (packet.header.trace_id.empty()) {
+    packet.header.trace_id =
+        TraceIds::New(now_ms ^ (connection != nullptr ? connection->id() : 0)).trace_id;
+  }
+
+  std::string connection_key = "c";
+  if (connection != nullptr) connection_key += std::to_string(connection->id());
+
+  auto decision = guard_->AdmitConnection(connection_key, packet.header.tenant_id, now_ms);
+  if (!decision.allowed) {
+    impl_->rate_limited.fetch_add(1, std::memory_order_relaxed);
+    if (decision.tier == GuardTier::kServer) {
+      impl_->guard_server_limited.fetch_add(1, std::memory_order_relaxed);
+    } else if (decision.tier == GuardTier::kTenant) {
+      impl_->guard_tenant_limited.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (connection == nullptr) co_return;
+
+    wire::Error error;
+    error.code = static_cast<std::uint32_t>(wire::ErrorCode::kRateLimited);
+    error.message = "rate limited";
+    error.retryable = true;
+    error.retry_after_ms = decision.retry_after_ms;
+    auto payload = wire::EncodeError(error);
+    if (!payload) co_return;
+
+    wire::Packet reply;
+    reply.header.version = wire::kProtocolVersion;
+    reply.header.type = wire::PacketType::kError;
+    reply.header.packet_id = 0;
+    reply.header.request_id = packet.header.request_id;
+    reply.header.trace_id = packet.header.trace_id;
+    reply.header.payload_encoding = wire::kPayloadProtobuf;
+    reply.payload = *payload;
+    (void)connection->SendPacket(reply, /*droppable=*/true);
+    co_return;
+  }
+
+  co_await sessions_->Handle(std::move(connection), std::move(packet));
+}
+
+UvppdHealth UvppdDaemon::health() const {
+  UvppdHealth health;
+  health.phase = lifecycle_.phase();
+  health.status = PhaseStatus(health.phase);
+  health.serving = access_ != nullptr && access_->serving();
+  const auto stats = access_ != nullptr ? access_->stats() : AccessStats{};
+  health.connections = static_cast<std::size_t>(stats.active);
+  health.uptime_ms = started_ms_ == 0 ? 0 : NowMillis() - started_ms_;
+  health.node_id = options_.node_id;
+  health.version = UVPP_VERSION_STRING;
+  return health;
+}
+
+std::string UvppdDaemon::MetricsText() const {
+  const auto access_stats = access_ != nullptr ? access_->stats() : AccessStats{};
+  const auto session_stats = sessions_ != nullptr ? sessions_->stats() : AccessSessionStats{};
+  const auto rate_stats = guard_ != nullptr ? guard_->rate_limiter().stats() : RateLimitStats{};
+
+  std::string text;
+  text += "# HELP uvppd_up 1 while the process is running (draining still counts as up)\n";
+  text += "# TYPE uvppd_up gauge\n";
+  text += "uvppd_up 1\n";
+  text += "# HELP uvppd_access_phase_info Access lifecycle phase\n";
+  text += "# TYPE uvppd_access_phase_info gauge\n";
+  text += "uvppd_access_phase_info{phase=\"";
+  text += std::string(AccessPhaseName(lifecycle_.phase()));
+  text += "\",node=\"";
+  text += options_.node_id;
+  text += "\"} 1\n";
+
+  char line[256];
+  auto gauge = [&](const char* name, const char* help, double value) {
+    text += "# HELP ";
+    text += name;
+    text += " ";
+    text += help;
+    text += "\n# TYPE ";
+    text += name;
+    text += " gauge\n";
+    std::snprintf(line, sizeof(line), "%s %g\n", name, value);
+    text += line;
+  };
+  auto counter = [&](const char* name, const char* help, double value) {
+    text += "# HELP ";
+    text += name;
+    text += " ";
+    text += help;
+    text += "\n# TYPE ";
+    text += name;
+    text += " counter\n";
+    std::snprintf(line, sizeof(line), "%s %g\n", name, value);
+    text += line;
+  };
+
+  gauge("uvppd_connections_active", "open Access connections", static_cast<double>(access_stats.active));
+  gauge("uvppd_connections_accepted", "accepted Access connections", static_cast<double>(access_stats.accepted));
+  gauge("uvppd_uptime_ms", "process uptime in milliseconds",
+        static_cast<double>(started_ms_ == 0 ? 0 : NowMillis() - started_ms_));
+  counter("uvppd_frames_in", "inbound frames", static_cast<double>(access_stats.frames_in));
+  counter("uvppd_frames_out", "outbound frames", static_cast<double>(access_stats.frames_out));
+  counter("uvppd_bytes_in", "inbound bytes", static_cast<double>(access_stats.bytes_in));
+  counter("uvppd_bytes_out", "outbound bytes", static_cast<double>(access_stats.bytes_out));
+  counter("uvppd_packets", "packets handed to the session layer",
+          static_cast<double>(impl_->packets.load(std::memory_order_relaxed)));
+  counter("uvppd_rate_limited", "frames rejected by the guard",
+          static_cast<double>(impl_->rate_limited.load(std::memory_order_relaxed)));
+  counter("uvppd_guard_limited_server", "server-tier rate limit hits",
+          static_cast<double>(impl_->guard_server_limited.load(std::memory_order_relaxed)));
+  counter("uvppd_guard_limited_tenant", "tenant-tier rate limit hits",
+          static_cast<double>(impl_->guard_tenant_limited.load(std::memory_order_relaxed)));
+  counter("uvppd_guard_allowed", "frames allowed by the guard",
+          static_cast<double>(rate_stats.allowed));
+  counter("uvppd_register_total", "successful Register frames",
+          static_cast<double>(session_stats.registers));
+  counter("uvppd_handshake_total", "successful Handshake frames",
+          static_cast<double>(session_stats.handshakes));
+  counter("uvppd_heartbeat_total", "Handled Heartbeat frames",
+          static_cast<double>(session_stats.heartbeats));
+  return text;
+}
+
+}  // namespace signaling
+}  // namespace uvpp

@@ -981,3 +981,31 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   vendored Protobuf 构型（Release、TLS=OFF、INTEGRATIONS=ON）1412 tests / 0 failed。
   `check_layers.py` 0 新增违规、`check_include_guards.py` 300 headers OK、`check_proto_frozen.py`
   10 schema OK。构建提示：本机 4 GB 内存下 `-j3` 会 `cc1plus: Killed`，重编三树统一用 `-j2`。
+
+**L9 第一片落地记录（v7.3.0）**
+
+- 交付：`include/uvpp/signaling/uvppd_daemon.h`、`src/signaling/uvppd_daemon.cc`、
+  `tests/unit/signaling/test_uvppd_daemon.cc`（5 项）；头文件进 `uvpp/signaling.h` 伞头，
+  `check_layers.py` 的 signaling 模块清单加入 `uvppd_daemon`，源文件由
+  `cmake/modules/signaling.cmake` 单一来源纳入。
+- **装配**：`UvppdDaemon::Create(loop, options, authenticator, store)` 内部顺序为
+  `AccessLifecycle` → `SignalingGuard`（`unique_ptr` 成员，因 guard 含 `unique_ptr` 不可赋值）→
+  `AccessSessionService` → `AccessServer`；`AccessOptions::local_heartbeat=false`，心跳交给 L3 会话层，
+  避免 Access 与 Session 双重心跳应答。监听：`tls_tcp_bind` + `wss_bind` 可单独或同时开；
+  都为空时只跑状态机，供单测「空载」路径。
+- **逐帧准入**：`HandlePacket` 在交给会话层前调 `SignalingGuard::OnTenantPacket(conn_key, tenant_id,
+  header, now_ms)`，`conn_key = "c" + connection_id`；被拒回 `wire::Error{kRateLimited,
+  retryable=true, retry_after_ms}`（`SendPacket(reply, droppable=true)` 不占关键帧配额），
+  不推进会话状态，并分别计 `rate_limited`、`guard_server_limited`、`guard_tenant_limited`；
+  `trace_id` 为空时 `TraceIds::New(now_ms ^ connection_id)` 补齐。今后接 `sig:conn` CAS 踢线时，
+  同一处扩展即可。
+- **排空**：`Stop(reason)` 幂等（`stopping_` 原子，二次调用回 `UV_EALREADY`）：置
+  `drain.reason = reason`、`drain.stop_after_empty = true`，`co_await AccessDrainer::Drain(...)`
+  → `signals_.Stop()` → `co_await access_->Shutdown(shutdown_grace)`；`InstallSignalHandlers()`
+  把 SIGTERM/SIGINT 转成 `Stop("sigterm")`。健康检查按 `AccessPhase` 映射
+  `starting/ok/draining/stopped`。
+- **观测**：`health()` 走 `AccessServer::stats()` 的原子快照，可跨线程读；`MetricsText()` 手写
+  Prometheus 文本，不引 prometheus-cpp；`uvppd_up` 只在本进程 serving 时为 1，`uvppd_access_phase_info`
+  带 `phase` 与 `node` 标签，负载均衡与告警都可直接消费。
+- **后续切片**：`apps/uvppd` 可执行文件 + 命令行/配置文件、Redis 版 `sig:session` / `sig:processed` /
+  `sig:nonce` / `sig:conn` 写路径、`deploy/compose`、整链压测与 SLO，按 §14 L9 / §S8 顺序继续。

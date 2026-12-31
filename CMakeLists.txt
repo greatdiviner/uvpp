@@ -2026,7 +2026,8 @@ if(UVPP_BUILD_TESTS)
     tests/unit/signaling/test_endpoint_list.cc
     tests/unit/signaling/test_push_delivery.cc
     tests/unit/signaling/test_access_drain.cc
-    tests/unit/signaling/test_signaling_guard.cc)
+    tests/unit/signaling/test_signaling_guard.cc
+    tests/unit/signaling/test_uvppd_daemon.cc)
   # v3.73 opt-in plugins: only compile the plugin test object when at least one
   # plugin switch is ON; all-OFF builds must not get an empty extra object.
   if(UVPP_DISCOVERY OR UVPP_TAP OR UVPP_SIGNAL_CHANNEL OR UVPP_RPC)

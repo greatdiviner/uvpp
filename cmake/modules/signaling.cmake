@@ -17,6 +17,7 @@ set(UVPP_SIGNALING_SOURCES
   src/signaling/access_drain.cc
   src/signaling/reliability.cc
   src/signaling/guard.cc
+  src/signaling/uvppd_daemon.cc
 )
 
 set(UVPP_SIGNALING_DISCOVERY_SOURCES

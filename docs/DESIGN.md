@@ -6345,3 +6345,29 @@ L8 是横切层，不改 L2–L7 的连接状态机，只提供四个可组合�
 性能与内存：全部结构是 `std::map` + 单层记录，无锁、无分配热路径外的拷贝；键表都带上限并按最久
 未用/最早过期淘汰，最坏内存可估算（幂等 65536 条、nonce 65536 条、限流桶 65536+4096，序号窗口按
 活跃作用域数 × 窗口帧数）。
+
+### v7.3.0：`uvppd` 进程外壳（PLAN-SIGNALING §14 L9 第一片）
+
+L2–L8 每批只交付「一个可单测的件」，没有回答「一个进程怎么把它们装起来」。这一片给最小答案：
+`UvppdDaemon` 把 `AccessServer` + `AccessSessionService` + `SignalingGuard` + `AccessLifecycle` +
+`AccessDrainer` 装进同一个 loop，并且只暴露三个运行期入口——`Start()`、`AcceptStream()`、`Stop()`。
+
+**为什么 guard 在 Access 之后、会话之前**：`AccessServer` 的 parser 已经做了帧边界、版本、
+连接级高水位与连接档限流；`SignalingGuard` 补的是**租户档与服务端档**、幂等、序号与 nonce，
+这些都需要 `header.tenant_id` / `client_msg_id` / `seq`，只有在解出帧之后才有。进门顺序因此是
+`Access → Guard → AccessSession`，被拒帧在 guard 处直接回 `Error{RATE_LIMITED}`，不落会话状态，
+客户端重试不会看到「半注册」的连接。
+
+**为什么 `local_heartbeat = false`**：Access 自带心跳应答（L2），Session 也有心跳语义（L3）。
+两个都开会同一帧回两次 `HeartbeatResponse`，客户端按 `packet_id` 去重也会看到重复计数。外壳统一
+把心跳交给 Session 层，Access 只做「最近活跃」与超时兜底。
+
+**为什么 `Stop()` 先 Drain 再 Shutdown**：`Drain` 负责「告诉客户端换节点」（`MigrateNotify` +
+区间延迟 + 可选 `CloseAfterFlush`），`Shutdown(grace)` 只是兜底把不听话的连接掐掉。顺序反了会
+出现「连接被强关、MigrateNotify 没发出去」，客户端只能盲重连，失去平滑迁移的意义。`Stop()` 用
+`stopping_` 原子做幂等，二次调用回 `UV_EALREADY`，避免 SIGTERM 与运维接口同时触发时重复 drain。
+
+**观测为什么手写 Prometheus 文本**：引 prometheus-cpp 会把一个 header-only 的库拖成外部依赖，
+而这里只需要十几条 counter/gauge。`MetricsText()` 直接拼文本，`health()` 复用
+`AccessServer::stats()` 的原子快照，两者都可跨线程调用，接到 `/healthz` `/metrics` 只是两行
+HTTP handler 的事。`uvppd_up` 只在 serving 时为 1，滚动升级期间 `draining` 会让 LB 先摘流再关连接。

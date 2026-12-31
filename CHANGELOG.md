@@ -1,3 +1,34 @@
+## 7.4.0 — 2026-12-31
+
+### 信令：`uvppd` 进程外壳（PLAN-SIGNALING §14 L9 第一片）
+
+把 L2–L8 的件装进「一个进程同时承载 Access 与 Signaling」的最小可跑对象
+`signaling/uvppd_daemon`：监听装配、逐帧三档限流、SIGTERM 排空、`health()` / `MetricsText()`。
+
+- **`UvppdOptions`**：`node_id` / `region`；`tls_tcp_bind` + `tls`、`wss_bind` + `wss_path` + `wss_tls`
+  （两者都为空即「空载」运行，供单测）；`max_connections`、`heartbeat_interval` / `heartbeat_timeout`；
+  `endpoint_list_version` + `endpoints`；`ThreeTierRateLimitOptions`；`AccessDrainOptions`；
+  `shutdown_grace`；`redaction_salt`；`install_signals` / `include_sigint`。
+- **`UvppdDaemon`**：`Create(loop, options, authenticator = {}, store = {})` → `Start()` → `AcceptStream()`
+  → `Stop(reason)`；`health()` 返回 `UvppdHealth{status, phase, serving, connections, uptime_ms, node_id, version}`
+  （`ok` / `draining` / `starting` / `stopped`），`MetricsText()` 输出 Prometheus 文本（`uvppd_up`、
+  `uvppd_access_phase_info{phase,node}`、`uvppd_connections_active/accepted`、`uvppd_uptime_ms`、
+  `uvppd_frames_in/out`、`uvppd_bytes_in/out`、`uvppd_packets`、`uvppd_rate_limited`、
+  `uvppd_guard_limited_server/tenant`、`uvppd_guard_allowed`、`uvppd_register_total/handshake_total/heartbeat_total`）。
+- **逐帧准入**：`HandlePacket` 每帧先过 `SignalingGuard::OnTenantPacket(conn_key, tenant_id, header, now_ms)`；
+  被拒回 `Error{kRateLimited, retryable=true, retry_after_ms}` 且不推进会话状态，同时计
+  `rate_limited` / `guard_server_limited` / `guard_tenant_limited`；`trace_id` 为空时按连接补一个。
+- **排空**：`Stop(reason)` 置 `stopping_`、把 `reason` / `stop_after_empty=true` 写进 drain 选项、
+  `AccessDrainer::Drain` 后 `AccessServer::Shutdown(shutdown_grace)`；`InstallSignalHandlers()`
+  接 SIGTERM/SIGINT（`SIGINT` 可关）→ 排空；健康检查在排空期返回 `draining`。
+- **默认全拒**：`Create` 不传 `authenticator` 时按 `AccessSessionService` 语义拒绝一切长期凭证，
+  不给「默认开放」的坑；测试自行注入 `MemoryAccessPeerAuthenticator`。
+- **测试**：`tests/unit/signaling/test_uvppd_daemon.cc`（5 项：装配/健康/指标、第二帧限流回
+  `RATE_LIMITED` + `retry_after_ms >= 1`、空载排空 EMPTY→STOPPED + 二次 `Stop` 回 `UV_EALREADY`、
+  带连接排空下发 `MigrateNotify` + `migrated == 1`、`Create(nullptr)` 回 `UV_EINVAL`）。
+- **范围**：本片不含 `apps/uvppd` 可执行文件与命令行、Redis 版 `sig:session` / `sig:processed` /
+  `sig:nonce` / `sig:conn` 写路径、部署 compose 与整链压测，按 §14 L9 后续切片交付。
+
 ## 7.3.0 — 2026-12-31
 
 ### 日志正确性：剩余配额不足时不再写出"半行"（并消除固定预留的 WAL 尾部浪费）
