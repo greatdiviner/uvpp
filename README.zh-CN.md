@@ -129,6 +129,7 @@ int main() {
 - **追踪上下文也在热路径上**：启用 trace 上下文（`SpanScope`/`trace::Scope`）时，记录仍复用线程局部 `Record`，span/parent/trace id 直接渲染进栈缓冲，不再为每个 id 分配 `std::string`；因此带 trace 的 200k 行写入是 28.0 ms（比无 trace 基线多 53%），而不是 37.6 ms（多 105%）。
 - **两种 Sink，一套契约**：`ConsoleSink` 输出到平台原生日志（Android logcat / iOS os_log）或带 TTY 颜色的标准流；`FileSink` 是唯一的文件 Sink，负责平铺的 `<module>.<process>.<yyyymmdd>.<seq>.log`、崩溃安全的 mmap WAL 恢复、按 module×process 配额轮转与异步 zip/gzip 归档且不丢行；`MemorySink` 与自定义 `Sink` 可直接替换。
 - **时间戳成本压到地板**：默认时间戳取内核粗粒度时钟（`CLOCK_REALTIME_COARSE`，实测 5.7 ns/次），比 `system_clock`（未启用 vDSO 的虚拟化环境实测 1271 ns/次）快 223 倍；200k 行全链路默认文本从 291.1 ms 降到 22.1 ms（13.2×）、JSON `minimal` 从 317.1 ms 降到 30.5 ms（10.4×）。需要纳秒级时间戳时用 `log::SetClockSource(log::ClockSource::kPrecise)` 切回精确时钟。
+- **上下文不再每条重拷**：同一个请求里 `service`/`env`/`host`/`request_id`/`node_id`/`logger` 不变，热路径改为按上下文版本号只比一次，省掉每条 6 次 `string_view` 构造与 96 字节拷贝；200k 行全链路默认文本 20.7 ms → 18.5 ms（-10.6%）。
 - **多线程写入**：写入/失败计数放在每线程的 `alignas(64)` 槽里，两个核写同一个 `Logger` 不再争抢同一条缓存行；200k 行基准里日志层两线程 8.9 ms → 6.2–7.5 ms（改前同配置下两线程比单线程更慢）。
 - **易用调用方式**：`UVPP_LOG_*` 支持结构化字段，`UVPP_LOGF_*` 做编译期 printf 格式检查且参数懒求值，`UVPP_LOG_STREAM_*` 提供 `<<` 写法，`UVPP_LOG_ONCE_*` 与 `UVPP_LOG_EVERY_N_*` 给高频循环降噪，`UVPP_LOG_COMPILE_LEVEL` 在编译期裁掉低级别；`Logger::Enabled()` / `Flush()` 与 `log::Flush()` 负责门控和退出前刷盘。
 - **多进程路由**：使用跨重启稳定的进程名（`main`、`worker` 等）而不是 PID；`RouterSink` / `SetupProcessLogger` 按进程 × 模块前缀把日志分流到同一个平铺目录，支持 `{process}`/`{date}` 路径模板，文件名跨重启保持稳定。

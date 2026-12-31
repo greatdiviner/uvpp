@@ -116,6 +116,21 @@ namespace detail {
 FastStatSlot* AllocateFastStatSlot(Logger* logger) noexcept {
   return AllocSlotForLogger(logger);
 }
+
+namespace {
+std::atomic<std::uint64_t>& ContextGenerationSlot() noexcept {
+  static std::atomic<std::uint64_t>* slot = new std::atomic<std::uint64_t>(1);
+  return *slot;
+}
+}  // namespace
+
+std::uint64_t ContextGeneration() noexcept {
+  return ContextGenerationSlot().load(std::memory_order_relaxed);
+}
+
+void BumpContextGeneration() noexcept {
+  ContextGenerationSlot().fetch_add(1, std::memory_order_relaxed);
+}
 }  // namespace detail
 
 namespace detail {
@@ -315,12 +330,14 @@ std::uint64_t PushContext(LogContext context) {
       g_context_token_seq.fetch_add(1, std::memory_order_relaxed) + 1;
   g_context_stack.push_back(ContextFrame{std::move(context), token});
   detail::g_context_depth = static_cast<std::uint32_t>(g_context_stack.size());
+  detail::BumpContextGeneration();
   return token;
 }
 void PopContext(std::uint64_t token) {
   if (!g_context_stack.empty() && g_context_stack.back().token == token) {
     g_context_stack.pop_back();
     detail::g_context_depth = static_cast<std::uint32_t>(g_context_stack.size());
+    detail::BumpContextGeneration();
   }
 }
 
@@ -447,6 +464,7 @@ void SetCurrentContext(LogContext context) {
     PushContext(std::move(context));
   } else {
     g_context_stack.back().context = std::move(context);
+    detail::BumpContextGeneration();
   }
 }
 
@@ -667,6 +685,8 @@ int Logger::LogSlow(Level level, std::string_view tag, std::string_view message,
       char trace_hex[32];
       char span_hex[16];
       char parent_hex[16];
+      // 六个上下文字符串的版本号：相同则不必重复拷贝（每个 `Request` 只变一次）。
+      std::uint64_t ctx_generation = ~std::uint64_t{0};
       FastRecordSlot() noexcept {
         record.logger_name = std::string_view("uvpp");
         record.thread_id = CurrentThreadId();
@@ -704,13 +724,17 @@ int Logger::LogSlow(Level level, std::string_view tag, std::string_view message,
           cached.parent_span_id = Hex64Into(slot.parent_hex, span_ctx.parent.value);
         }
       }
-      cached.request_id = ViewOrEmpty(ctx.request_id);
-      cached.node_id = ViewOrEmpty(ctx.node_id);
-      cached.service_name = ViewOrEmpty(ctx.service_name);
-      cached.env = ViewOrEmpty(ctx.env);
-      cached.host = ViewOrEmpty(ctx.host);
-      cached.logger_name =
-          ctx.logger_name.empty() ? std::string_view("uvpp") : ViewOrEmpty(ctx.logger_name);
+      const std::uint64_t ctx_generation = detail::ContextGeneration();
+      if (__builtin_expect(slot.ctx_generation != ctx_generation, 0)) {
+        cached.request_id = ViewOrEmpty(ctx.request_id);
+        cached.node_id = ViewOrEmpty(ctx.node_id);
+        cached.service_name = ViewOrEmpty(ctx.service_name);
+        cached.env = ViewOrEmpty(ctx.env);
+        cached.host = ViewOrEmpty(ctx.host);
+        cached.logger_name =
+            ctx.logger_name.empty() ? std::string_view("uvpp") : ViewOrEmpty(ctx.logger_name);
+        slot.ctx_generation = ctx_generation;
+      }
       cached.fields = {};
       const int rc = sink->Write(cached);
       // 走每线程统计槽：单条一次全局 atomic 在多线程下会因同一条缓存行来回失效，

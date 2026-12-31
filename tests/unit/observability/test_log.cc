@@ -31,6 +31,39 @@ struct FailingSink final : Sink {
 
 }  // namespace
 
+UVPP_TEST(log, context_fields_follow_context_changes) {
+  // 六个上下文字符串按“上下文版本号”缓存，必须随 SetCurrentContext / ContextScope 精确更新。
+  using uvpp::log::ContextScope;
+  using uvpp::log::SetCurrentContext;
+  MemorySink sink;
+  Logger logger(Level::kTrace, &sink);
+
+  uvpp::log::LogContext first;
+  first.request_id = "r1";
+  first.service_name = "svc1";
+  SetCurrentContext(first);
+  logger.Info("t", "one");
+
+  {
+    uvpp::log::LogContext inner;
+    inner.request_id = "r2";
+    inner.service_name = "svc2";
+    ContextScope scope(inner);
+    logger.Info("t", "inner");
+  }
+  logger.Info("t", "outer");
+
+  const auto& records = sink.records();
+  CHECK_EQ(records.size(), static_cast<std::size_t>(3));
+  CHECK_TRUE(records[0].request_id == "r1");
+  CHECK_TRUE(records[0].service_name == "svc1");
+  CHECK_TRUE(records[1].request_id == "r2");
+  CHECK_TRUE(records[1].service_name == "svc2");
+  CHECK_TRUE(records[2].request_id == "r1");
+  CHECK_TRUE(records[2].service_name == "svc1");
+  SetCurrentContext(uvpp::log::LogContext{});
+}
+
 UVPP_TEST(log, clock_source_defaults_to_coarse_and_switches) {
   // 默认使用内核粗粒度时钟（成本 ~6 ns/次），可切回精确时钟；两种来源都必须产出
   // 合理的时间戳（> 2023-11-14），切换只影响之后的记录。

@@ -1,3 +1,27 @@
+## 7.1.0 — 2026-12-31
+
+### 日志性能：上下文字符串按版本号缓存（默认文本路径再降 10%）
+
+`real_default` 走到 19 ms 之后重新拆成本：剩下能削的一块是**六个上下文字符串的重复拷贝**。
+无活动 trace 时，`LogWithFieldsAt` 每条都要把 `service`/`env`/`host`/`request_id`/`node_id`/
+`logger_name` 从 `LogContext` 复制进 `FastContextRefs`（6 次 `string_view` 构造 + 96 字节拷贝），
+而实际上同一个 `Request` 里这份上下文一条都不变。
+
+- **给上下文加版本号**：`SetCurrentContext()` / `ContextScope` 入栈出栈时递增一个进程级
+  `ContextGeneration()`；热路径只做一次版本比较，相同就继续用每线程缓存的六个视图
+  （`detail::TlsContextRefsCache()`）。`LogSlow`（JSON 等通用路径）同样按版本号跳过六个字段的复制。
+- **基准（200k×32B、每轮前清空 `/dev/shm/lb-opt-*`、同一二进制交替 A/B）**：
+
+  | 场景 | 改动前 | 改动后 | 变化 |
+  |---|---|---|---|
+  | 全链路默认文本 `real_default`（10 轮中位） | 20.7 ms | **18.5 ms** | **-10.6%** |
+  | 全链路默认文本 + 活动 trace `real_trace_default`（4 轮中位） | 28.3 ms | **26.9 ms** | -5% |
+  | 全链路 JSON `minimal` `real_minimal`（4 轮中位） | 30.4 ms | 29.3 ms | -3.5%（噪声边界） |
+  | 全链路 JSON 全量 `real_json`（10 轮中位） | 107.1 ms | 108.5 ms | 持平（噪声内） |
+- **正确性**：新增 `context_fields_follow_context_changes`（`SetCurrentContext` 换成 `r2/svc2`、
+  `ContextScope` 嵌套后再退出，三条记录的 `request_id`/`service_name` 分别必须是 `r1/r2/r1`），
+  确保缓存不会把旧上下文粘住。
+- **测试**：`log` 84/84。
 ## 7.0.0 — 2026-12-31
 
 ### 破坏性：KCP 协议头按层拆分、符号去版本号、删除全部 deprecated 别名

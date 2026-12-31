@@ -429,6 +429,21 @@ struct FastContextRefs {
   std::string_view logger_name;
 };
 
+/// 上下文版本号：`SetCurrentContext` / `ContextScope` 每次变更都会递增，
+/// 供热路径判断"六个上下文字符串是否还是同一份"，避免每条日志重复拷贝 96 字节。
+UVPP_LOG_HIDDEN std::uint64_t ContextGeneration() noexcept;
+
+/// 每线程缓存的上下文视图：只有版本号变化时才重新填充。
+struct FastContextRefsCache {
+  FastContextRefs refs;
+  std::uint64_t generation = ~std::uint64_t{0};
+};
+
+inline FastContextRefsCache& TlsContextRefsCache() noexcept {
+  thread_local FastContextRefsCache cache;
+  return cache;
+}
+
 /// 把一条日志直接格式化并写入目标 FileSink 的每线程 WAL/最终 mmap（无锁热路径）。
 /// 由 Logger 直连与 RouterSink 分发共用：`slot` 是调用方私有的 TLS 缓存条目，
 /// `stat` 为所属 Logger 的统计槽（路由分发时可传 nullptr）。
@@ -752,20 +767,26 @@ inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::strin
   }
   // 无上下文时走各内置 Sink 的无锁/O(1) 快路径；命中 trace 上下文或有结构化字段时保守回落。
   const detail::FastContextRefs* fast_ctx_fields = nullptr;
-  detail::FastContextRefs fast_ctx_refs{};
   const bool no_context = detail::g_context_depth == 0;
   if (__builtin_expect(!no_context, 0)) {
     // 有上下文但没有活动 trace、也没有上下文字段时，快路径可以等价接管：
     // 只需把六个上下文字符串填进记录（span/parent 继承只在 trace 有效时存在）。
     const LogContext& current = CurrentContext();
     if (!current.trace_id.valid() && !trace::Current().valid() && current.fields.empty()) {
-      fast_ctx_refs.service = current.service_name;
-      fast_ctx_refs.env = current.env;
-      fast_ctx_refs.host = current.host;
-      fast_ctx_refs.request_id = current.request_id;
-      fast_ctx_refs.node_id = current.node_id;
-      fast_ctx_refs.logger_name = current.logger_name;
-      fast_ctx_fields = &fast_ctx_refs;
+      // 六个视图只在上下文版本变化时重新填充：同一份上下文下每条日志省掉
+      // 6 次 `string_view` 构造与 96 字节拷贝。
+      detail::FastContextRefsCache& cache = detail::TlsContextRefsCache();
+      const std::uint64_t generation = detail::ContextGeneration();
+      if (__builtin_expect(cache.generation != generation, 0)) {
+        cache.refs.service = current.service_name;
+        cache.refs.env = current.env;
+        cache.refs.host = current.host;
+        cache.refs.request_id = current.request_id;
+        cache.refs.node_id = current.node_id;
+        cache.refs.logger_name = current.logger_name;
+        cache.generation = generation;
+      }
+      fast_ctx_fields = &cache.refs;
     }
   }
   if (__builtin_expect(no_context || fast_ctx_fields != nullptr, 1)) {
