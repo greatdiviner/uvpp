@@ -234,85 +234,51 @@ inline bool JsonChunkNeedsEscape(std::uint64_t w) noexcept {
   return false;
 }
 
-void AppendJsonEscapedBody(Writer* out, std::string_view s) noexcept {
-  static constexpr char kHex[] = "0123456789abcdef";
-  std::size_t i = 0;
-  while (i < s.size() && out->ok()) {
-    const unsigned char c = static_cast<unsigned char>(s[i]);
-    switch (c) {
-      case '"':
-        out->Append("\\\"");
-        ++i;
-        continue;
-      case '\\':
-        out->Append("\\\\");
-        ++i;
-        continue;
-      case '\b':
-        out->Append("\\b");
-        ++i;
-        continue;
-      case '\f':
-        out->Append("\\f");
-        ++i;
-        continue;
-      case '\n':
-        out->Append("\\n");
-        ++i;
-        continue;
-      case '\r':
-        out->Append("\\r");
-        ++i;
-        continue;
-      case '\t':
-        out->Append("\\t");
-        ++i;
-        continue;
-      default:
-        break;
-    }
-    if (c < 0x20) {
-      char esc[6] = {'\\', 'u', '0', '0', kHex[(c >> 4) & 0xF], kHex[c & 0xF]};
-      out->Append(std::string_view(esc, 6));
-      ++i;
-      continue;
-    }
-    if (c < 0x80) {
-      // 先用 8 字节字一次判定是否含需转义字节，整块安全就整块跳过；
-      // 只有命中特殊字符的窗口才逐字节结算，避免长消息逐字符扫描。
-      std::size_t end = i + 1;
-      while (end + 8 <= s.size()) {
-        std::uint64_t chunk = 0;
-        std::memcpy(&chunk, s.data() + end, 8);
-        if (JsonChunkNeedsEscape(chunk)) break;
-        end += 8;
-      }
-      while (end < s.size()) {
-        const unsigned char next = static_cast<unsigned char>(s[end]);
-        if (next < 0x20 || next >= 0x80 || next == '"' || next == '\\') break;
-        ++end;
-      }
-      out->Append(s.substr(i, end - i));
-      i = end;
-      continue;
-    }
-    // 验证 UTF-8 序列；非法字节替换为 U+FFFD。
+/// 从 `i`（保证 `s[i]` 是无需转义的 ASCII 普通字符）开始拷贝一段普通 ASCII，
+/// 返回停下的位置：8 字节块整块跳过，块命中特殊/高位字节才逐字节结算。
+/// 与 `AppendJsonUtf8Run` 一样独立成函数——两段都内联进主循环时，互相把对方的
+/// 寄存器/逃逸状态拖坏（实测 ASCII 1 KB 慢 8%，UTF-8 的收益也从 -66% 掉到 -58%）。
+std::size_t AppendJsonAsciiRun(Writer* out, std::string_view s, std::size_t i) noexcept {
+  std::size_t end = i + 1;
+  while (end + 8 <= s.size()) {
+    std::uint64_t chunk = 0;
+    std::memcpy(&chunk, s.data() + end, 8);
+    if (JsonChunkNeedsEscape(chunk)) break;
+    end += 8;
+  }
+  while (end < s.size()) {
+    const unsigned char next = static_cast<unsigned char>(s[end]);
+    if (next < 0x20 || next >= 0x80 || next == '"' || next == '\\') break;
+    ++end;
+  }
+  out->Append(s.substr(i, end - i));
+  return end;
+}
+
+/// 从 `i`（保证 `s[i] >= 0x80`）开始写入一段 UTF-8：逐码点严格校验，连续合法码点
+/// 合并成一次 `Append`；遇到非法码点先吐合法前缀并返回非法位置，下一轮由调用方在其
+/// 位置吐 U+FFFD 并前进 1 字节（与原逐码点实现逐字节一致）。
+std::size_t AppendJsonUtf8Run(Writer* out, std::string_view s, std::size_t i) noexcept {
+  std::size_t end = i;
+  while (end < s.size()) {
+    const unsigned char cb = static_cast<unsigned char>(s[end]);
+    if (cb < 0x80) break;  // ASCII 交回主循环
     std::size_t len = 0;
     std::uint32_t cp = 0;
-    if ((c & 0xE0) == 0xC0) {
+    if ((cb & 0xE0) == 0xC0) {
       len = 2;
-      cp = c & 0x1F;
-    } else if ((c & 0xF0) == 0xE0) {
+      cp = cb & 0x1F;
+    } else if ((cb & 0xF0) == 0xE0) {
       len = 3;
-      cp = c & 0x0F;
-    } else if ((c & 0xF8) == 0xF0) {
+      cp = cb & 0x0F;
+    } else if ((cb & 0xF8) == 0xF0) {
       len = 4;
-      cp = c & 0x07;
+      cp = cb & 0x07;
     }
-    bool valid = len != 0 && i + len <= s.size();
+    bool valid = len != 0 && end + len <= s.size();
     if (valid) {
       for (std::size_t k = 1; k < len; ++k) {
-        const unsigned char cc = static_cast<unsigned char>(s[i + k]);
+        const unsigned char cc = static_cast<unsigned char>(s[end + k]);
         if ((cc & 0xC0) != 0x80) {
           valid = false;
           break;
@@ -324,13 +290,60 @@ void AppendJsonEscapedBody(Writer* out, std::string_view s) noexcept {
       const std::uint32_t min_cp = len == 2 ? 0x80u : (len == 3 ? 0x800u : 0x10000u);
       if (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) valid = false;
     }
-    if (!valid) {
-      out->Append("\xEF\xBF\xBD");
-      ++i;
-    } else {
-      out->Append(std::string_view(s.data() + i, len));
-      i += len;
+    if (!valid) break;
+    end += len;
+  }
+  if (end > i) {
+    out->Append(s.substr(i, end - i));
+    return end;
+  }
+  out->Append("\xEF\xBF\xBD");  // 非法码点替换为 U+FFFD
+  return i + 1;
+}
+
+void AppendJsonEscapedBody(Writer* out, std::string_view s) noexcept {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::size_t i = 0;
+  while (i < s.size() && out->ok()) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    // 分流：普通 ASCII 段 / UTF-8 段各走各的批处理，主循环只剩单字符转义。
+    if (c >= 0x20 && c < 0x80 && c != '"' && c != '\\') {
+      i = AppendJsonAsciiRun(out, s, i);
+      continue;
     }
+    if (c >= 0x80) {
+      i = AppendJsonUtf8Run(out, s, i);
+      continue;
+    }
+    switch (c) {
+      case '"':
+        out->Append("\\\"");
+        break;
+      case '\\':
+        out->Append("\\\\");
+        break;
+      case '\b':
+        out->Append("\\b");
+        break;
+      case '\f':
+        out->Append("\\f");
+        break;
+      case '\n':
+        out->Append("\\n");
+        break;
+      case '\r':
+        out->Append("\\r");
+        break;
+      case '\t':
+        out->Append("\\t");
+        break;
+      default: {
+        char esc[6] = {'\\', 'u', '0', '0', kHex[(c >> 4) & 0xF], kHex[c & 0xF]};
+        out->Append(std::string_view(esc, 6));
+        break;
+      }
+    }
+    ++i;
   }
 }
 
