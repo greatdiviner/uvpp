@@ -34,6 +34,77 @@ struct FailingSink final : Sink {
 
 }  // namespace
 
+UVPP_TEST(log, adaptive_reserve_keeps_tail_records_intact) {
+  // 快路径的“预留量”等于上一条的实际长度：短记录之后紧跟一条长记录时，
+  // 空间预检按短长度通过、渲染容量被夹到剩余配额，长记录可能不够放。
+  // 要求：所有行完整、按顺序、无截断，长记录不得越界写坏后续内容。
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() /
+                       ("uvpp-reserve-" + std::to_string(static_cast<long long>(uv_os_getpid())));
+  fs::remove_all(dir);
+  uvpp::log::FileSink::Options opts;
+  opts.directory = dir.string();
+  opts.quota_bytes = 4u << 20;
+  opts.file_bytes = 1u << 20;
+  opts.compress_old = false;
+  opts.flush_each = true;
+  const std::size_t kLong = 3000;
+  const std::string long_body(kLong, 'L');
+  auto created = uvpp::log::FileSink::Create(opts);
+  CHECK_TRUE(created);
+  if (!created) return;
+  auto sink = *created;
+  uvpp::log::Logger logger(uvpp::log::Level::kTrace, sink.get());
+  // 总量约 470 KB（`file_bytes` 1 MB），不刻意填满；归档文件按 `file_bytes` 预分配。
+  const int kRounds = 150;
+  for (int i = 0; i < kRounds; ++i) {
+    logger.Info("net.io", "S" + std::to_string(i));       // 短记录
+    logger.Info("net.io", "L" + std::to_string(i) + long_body);  // 长记录
+  }
+  sink->Flush();
+  std::string all;
+  for (const auto& entry : fs::directory_iterator(dir)) {
+    if (!entry.is_regular_file()) continue;
+    std::ifstream in(entry.path(), std::ios::binary);
+    all.append(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+  fs::remove_all(dir);
+  // 归档文件按 `file_bytes` 预分配，尾部是 0 填充：只保留到第一个 0 为止的有效文本。
+  const std::size_t nul = all.find('\0');
+  if (nul != std::string::npos) all.resize(nul);
+  std::size_t shorts = 0;
+  std::size_t longs = 0;
+  std::size_t short_in_order = 0;
+  std::size_t long_in_order = 0;
+  std::size_t pos = 0;
+  while (pos < all.size()) {
+    const std::size_t eol = all.find('\n', pos);
+    CHECK_TRUE(eol != std::string::npos);
+    if (eol == std::string::npos) break;
+    const std::string_view line(all.data() + pos, eol - pos);
+    const std::size_t tag_at = line.find("] [net.io] ");
+    if (tag_at != std::string_view::npos) {
+      const std::string_view body = line.substr(tag_at + 11);
+      if (!body.empty() && body[0] == 'S') {
+        ++shorts;
+        if (body == "S" + std::to_string(short_in_order)) ++short_in_order;
+      } else if (!body.empty() && body[0] == 'L') {
+        ++longs;
+        // 长记录必须完整到 3000 个 'L' 结尾，截断会被抓出来。
+        if (body.size() == std::to_string(long_in_order).size() + 1 + kLong &&
+            body.substr(body.size() - 8) == std::string(8, 'L')) {
+          ++long_in_order;
+        }
+      }
+    }
+    pos = eol + 1;
+  }
+  CHECK_EQ(shorts, static_cast<std::size_t>(kRounds));
+  CHECK_EQ(longs, static_cast<std::size_t>(kRounds));
+  CHECK_EQ(short_in_order, static_cast<std::size_t>(kRounds));
+  CHECK_EQ(long_in_order, static_cast<std::size_t>(kRounds));
+}
+
 UVPP_TEST(log, trace_active_keeps_default_text_fast_path) {
   // 默认文本模板不含 trace/span 位，因此有活动 trace 时仍走“格式化直写 WAL”快路径；
   // 输出必须仍是不带 trace 字段的 `时间戳 [级别] [tag] 消息`，且逐字节与无 trace 一致。

@@ -1649,7 +1649,10 @@ int TextFormatter::FormatDefaultFast(Level level, std::uint64_t timestamp_ns,
   if (impl_ == nullptr || !impl_->default_fast || out.empty()) return UV_ENOBUFS;
   Writer w(out, impl_->options.max_output_bytes, true);
   AppendDefaultFastRecordRaw(&w, level, timestamp_ns, tag, message, impl_->options.timezone);
-  if (w.overflow()) return UV_ENOBUFS;
+  // 软上限被击穿（`limit_hit`）时长度已经就这么多，调用方若按 `written + 1` 落盘就会写出半行：
+  // 快路径的渲染容量可能小于模板的软上限（剩余配额少时），所以这里必须把“被截断”也当失败，
+  // 让调用方回落通用路径（那里会轮转到新文件），保住“绝不丢半行”的语义。
+  if (!w.ok()) return UV_ENOBUFS;
   if (written != nullptr) *written = w.size();
   return 0;
 }
@@ -1748,6 +1751,7 @@ int TextFormatter::Format(const Record& record, std::span<char> out,
     AppendStyledView(&w, std::string_view(scratch.data(), field_len), seg.spec, opt.color,
                      seg.id == FieldId::kLevel, record.level);
   }
+  // 同 `FormatDefaultFast`：软上限被击穿时返回的内容是半条记录，不能让调用方当成功落盘。
   if (w.overflow()) return UV_ENOBUFS;
   if (written != nullptr) *written = w.size();
   return 0;
@@ -1847,7 +1851,7 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
           w.Append(head);
           AppendJsonEscapedBody(&w, record.message);
           w.Append("\"}");
-          if (!w.ok()) return UV_ENOBUFS;
+          if (w.overflow()) return UV_ENOBUFS;
           if (written != nullptr) *written = w.size();
           return 0;
         }

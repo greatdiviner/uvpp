@@ -347,6 +347,9 @@ struct FastFileHotCache {
   int logger_level = 0;
   int file_min_level = 0;
   std::size_t max_size = 0;
+  /// 下次写入的预留字节数：等于最近一次成功写入的实际长度（含换行），
+  /// 让“剩余空间够不够”按真实记录长度判断，而不是固定按 `format_cap`。
+  std::size_t reserve = 0;
   bool ready = false;
 };
 inline UVPP_LOG_TLS thread_local FastFileHotCache g_fast_hot;
@@ -490,6 +493,7 @@ inline int FastFileFormatAt(
       if (wal_lim < lim) lim = wal_lim;
     }
     hot.limit = lim;
+    hot.reserve = ctx->format_cap;
     hot.ready = true;
   }
   auto publish = [&](std::uint64_t npos) noexcept {
@@ -517,7 +521,15 @@ inline int FastFileFormatAt(
     return kFastFallback;
   }
   if (ctx->direct_mmap) return kFastFallback;  // 非 message-only 的 direct 模式保持通用路径
-  if (__builtin_expect(hot.pos + ctx->format_cap > hot.limit, 0)) return kFastFallback;
+  // 预留量自适应：按“最近一次实际写入长度”而不是固定 `format_cap` 判断剩余空间。
+  // 固定预留会让小记录也按 4 KB 占配额，WAL 尾部回落频率随记录变小而暴涨
+  // （这正是此前“JSON 直写 WAL”实测 +45% 的原因）；改为自适应后回落频率与记录大小脱钩。
+  if (__builtin_expect(hot.pos + hot.reserve > hot.limit, 0)) return kFastFallback;
+  // 渲染容量夹到真实剩余空间：预留变小后 `format_cap` 可能超出 WAL 剩余，
+  // 必须夹住，否则 formatter 会写过 WAL 头的边界。
+  const std::uint64_t room = hot.limit - hot.pos;
+  const std::size_t cap = room < ctx->format_cap ? static_cast<std::size_t>(room)
+                                                 : ctx->format_cap;
   char* dst = hot.wal + (hot.pos - hot.base);
   std::size_t written = 0;
   int fmt_rc;
@@ -525,7 +537,7 @@ inline int FastFileFormatAt(
   // 与通用路径输出一致（字段本来就不会出现在该模板里）。
   if (ctx->format_default_fast != nullptr) {
     fmt_rc = ctx->format_default_fast(ctx->formatter, level, FastNowNanos(), tag, message, dst,
-                                      ctx->format_cap, &written);
+                                      cap, &written);
   } else {
     if (ctx->format_record == nullptr) return kFastFallback;
     if (log_ctx == nullptr && trace::Current().valid()) return kFastFallback;
@@ -549,10 +561,11 @@ inline int FastFileFormatAt(
       rec.node_id = log_ctx->node_id;
       if (!log_ctx->logger_name.empty()) rec.logger_name = log_ctx->logger_name;
     }
-    fmt_rc = ctx->format_record(ctx->formatter, rec, dst, ctx->format_cap, &written);
+    fmt_rc = ctx->format_record(ctx->formatter, rec, dst, cap, &written);
   }
-  if (__builtin_expect(fmt_rc == 0 && written + 1 <= ctx->format_cap, 1)) {
+  if (__builtin_expect(fmt_rc == 0 && written + 1 <= cap, 1)) {
     dst[written] = '\n';
+    hot.reserve = written + 1;
     publish(hot.pos + written + 1);
     return 0;
   }
@@ -797,8 +810,6 @@ inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::strin
         // console / router 的快路径不带 trace/span 字段：有活动 trace 时必须回落，否则输出会丢字段。
         if (fast_ctx_trace_active) fast_ctx_fields = nullptr;
       } else {
-        // 带上下文的 JSON 记录体积大、字段分支多，实测走通用 `FileSink::Write` 反而更快
-        // （少一次热缓存校验与一次额外的容量预检）；因此只在“默认文本模板快路径”上接管。
         // 默认文本模板不含 trace/span 位，所以有活动 trace 时输出与无 trace 完全一致，
         // 可以继续走快路径（省掉 Record 构造、通用 formatter 与一次中间缓冲拷贝）。
         const auto* file_ctx = static_cast<const detail::FastFileCtx*>(sink->fast_ctx_);

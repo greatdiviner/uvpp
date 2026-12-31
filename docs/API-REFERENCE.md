@@ -1722,6 +1722,7 @@ uvpp::log::Flush();
 多进程 APP（主进程、长连接进程、推送进程……）里，进程维度用**跨重启稳定的进程名**（Android 风格：`main`、`worker`），不用 PID：
 
 - `log::ContextScope` / `log::SetCurrentContext()`：切换上下文时会让内部上下文版本号递增；日志热路径按版本号判断六个上下文字符串（service/env/host/request_id/node_id/logger）是否还是同一份，同一份时不重复拷贝。因此同一个 `Request` 只付一次上下文拷贝成本；`CurrentContext()` 只返回 `const&`，也就是说通过公开 API 无法在不递增版本号的情况下改写上下文内容。
+- 快路径的配额预检：每线程 WAL 的"剩余空间是否够写这一条"按**上一条的实际写入长度**判断（首次按 `max_record_bytes`），渲染容量始终夹到真实剩余配额；`TextFormatter` 的 `max_output_bytes` 是软上限（击穿时按字符边界截断），所以快路径用 `w.ok()` 判定，一旦被截断就返回 `ENOBUFS` 并回落通用 `FileSink::Write`（由它轮转），保证不会落盘半行。
 - 快路径与 trace 的关系：`FileSink` 且 formatter 是默认文本模板（`format_default_fast`）时，即使线程上有活动 trace，记录也直接格式化进每线程 WAL（该模板没有 trace/span 槽位，输出与无 trace 完全一致）；`ConsoleSink`/`RouterSink` 的快路径不带 trace 字段，有活动 trace 时回落通用路径；JSON 记录一律留在通用 `FileSink::Write`（实测大记录更快）。
 - `log::SetClockSource(log::ClockSource::kCoarse | kPrecise)`：记录时间戳所用的时钟源（进程级、多线程安全、默认 `kCoarse`）。`kCoarse` 取内核粗粒度时钟（POSIX 上 `CLOCK_REALTIME_COARSE`，实测约 6 ns/次，精度为一个内核 tick ≈ 1 ms，与默认毫秒级时间戳输出匹配）；`kPrecise` 取 `std::chrono::system_clock`（约 20 ns/次，但未启用 vDSO 的虚拟化环境可达 1.2 µs/次）。`log::GetClockSource()` 读取当前值；切换只影响之后的记录。
 - `log::SetProcessName("worker")`：进程启动早期调用一次（字符集 `[A-Za-z0-9._-]`，1..64；未设置默认 `"main"`）。`log::ProcessName()` 读取；每条 `Record::process_name` 自动带上，文本模板 `{process}`、JSON/OTel 字段 `"process"` 同步输出。
