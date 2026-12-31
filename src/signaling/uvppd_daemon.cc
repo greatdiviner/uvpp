@@ -43,6 +43,7 @@ std::string GeneratedNodeId(std::uint64_t seed) {
 
 struct UvppdDaemon::Impl {
   std::atomic<std::uint64_t> packets{0};
+  std::atomic<std::uint64_t> conn_takeovers{0};
   std::atomic<std::uint64_t> rate_limited{0};
   std::atomic<std::uint64_t> guard_server_limited{0};
   std::atomic<std::uint64_t> guard_tenant_limited{0};
@@ -93,6 +94,29 @@ Result<std::shared_ptr<UvppdDaemon>> UvppdDaemon::Create(
   access_options.shutdown_grace = daemon->options_.shutdown_grace;
   /// 心跳交给会话层：`HeartbeatResponse.server_seq` 与会话统计都由 L3 维护。
   access_options.local_heartbeat = false;
+#if UVPP_HAS_REDIS
+  if (daemon->options_.conns != nullptr) {
+    ConnLeaseOptions lease_options;
+    lease_options.node = daemon->options_.node_id;
+    lease_options.region = daemon->options_.region;
+    std::weak_ptr<UvppdDaemon> lease_weak = daemon;
+    lease_options.kick = [lease_weak](std::string_view previous_node,
+                                      std::string_view previous_connection_id) {
+      auto self = lease_weak.lock();
+      if (!self) return;
+      self->KickConnection(previous_node, previous_connection_id);
+    };
+    daemon->lease_ = ConnLease::Create(daemon->options_.conns, std::move(lease_options));
+  }
+  {
+    std::weak_ptr<UvppdDaemon> access_weak = daemon;
+    access_options.on_closed = [access_weak](std::uint64_t connection_id) {
+      auto self = access_weak.lock();
+      if (!self) return;
+      self->OnConnectionClosed(connection_id);
+    };
+  }
+#endif
 
   std::weak_ptr<UvppdDaemon> weak = daemon;
   AccessPacketHandler handler =
@@ -212,8 +236,112 @@ Task<void> UvppdDaemon::HandlePacket(std::shared_ptr<AccessConnection> connectio
     co_return;
   }
 
+  auto session = connection;
+  const wire::PacketType type = packet.header.type;
   co_await sessions_->Handle(std::move(connection), std::move(packet));
+#if UVPP_HAS_REDIS
+  co_await AfterSessionPacket(std::move(session), type);
+#else
+  (void)session;
+  (void)type;
+#endif
 }
+
+#if UVPP_HAS_REDIS
+namespace {
+
+std::string ConnectionKey(std::uint64_t connection_id) {
+  return std::string("c") + std::to_string(connection_id);
+}
+
+std::string TransportName(wire::TransportType transport) {
+  switch (transport) {
+    case wire::TransportType::kTlsTcp:
+      return "tls";
+    case wire::TransportType::kWss:
+      return "wss";
+    case wire::TransportType::kQuic:
+      return "quic";
+    default:
+      return "unknown";
+  }
+}
+
+/// `"c<digits>"` → connection_id；形状不对返回 0（0 不是合法连接号）。
+std::uint64_t ParseConnectionKey(std::string_view key) {
+  if (key.size() < 2 || key[0] != 'c') return 0;
+  std::uint64_t value = 0;
+  for (std::size_t i = 1; i < key.size(); ++i) {
+    if (key[i] < '0' || key[i] > '9') return 0;
+    value = value * 10 + static_cast<std::uint64_t>(key[i] - '0');
+  }
+  return value;
+}
+
+}  // namespace
+
+Task<void> UvppdDaemon::AfterSessionPacket(std::shared_ptr<AccessConnection> connection,
+                                           wire::PacketType type) {
+  if (lease_ == nullptr || connection == nullptr) co_return;
+  const auto state = sessions_->Connection(connection->id());
+  if (!state.has_value() || !state->registered || state->peer_id.empty()) co_return;
+
+  const std::string key = ConnectionKey(connection->id());
+  const std::int64_t now_ms = static_cast<std::int64_t>(NowMillis());
+  const auto it = leased_peer_.find(connection->id());
+  if (it == leased_peer_.end()) {
+    auto claimed = co_await lease_->OnRegistered(state->peer_id, key, state->session_id,
+                                                 TransportName(connection->transport()), now_ms);
+    if (claimed) {
+      leased_peer_.emplace(connection->id(), state->peer_id);
+    }
+  } else if (type == wire::PacketType::kHeartbeatRequest) {
+    (void)co_await lease_->OnHeartbeat(it->second, key, now_ms);
+  }
+  co_return;
+}
+
+void UvppdDaemon::OnConnectionClosed(std::uint64_t connection_id) {
+  if (lease_ == nullptr) return;
+  const auto it = leased_peer_.find(connection_id);
+  if (it == leased_peer_.end()) return;
+  std::string peer_id = it->second;
+  leased_peer_.erase(it);
+  auto lease = lease_;
+  const std::string key = ConnectionKey(connection_id);
+  (void)Spawn(loop_, [](std::shared_ptr<ConnLease> lease, std::string peer_id,
+                        std::string key) -> Task<void> {
+    (void)co_await lease->OnClosed(peer_id, key);
+    co_return;
+  }(std::move(lease), std::move(peer_id), std::move(key)));
+}
+
+void UvppdDaemon::KickConnection(std::string_view previous_node,
+                                 std::string_view previous_connection_id) {
+  // 只有「前主也在本节点」才踢得动：跨节点的接管要靠节点间转发，本片不做。
+  if (!previous_node.empty() && previous_node != options_.node_id) return;
+  const std::uint64_t id = ParseConnectionKey(previous_connection_id);
+  if (id == 0) return;
+  auto old = access_->connections().Find(id);
+  if (old == nullptr) return;
+
+  wire::KickNotify notify;
+  notify.reason = "takeover";
+  notify.message = "another connection registered for this peer";
+  auto payload = wire::EncodeKickNotify(notify);
+  if (!payload) return;
+  wire::Packet packet;
+  packet.header.version = wire::kProtocolVersion;
+  packet.header.type = wire::PacketType::kKickNotify;
+  packet.header.packet_id = 0;
+  packet.header.payload_encoding = wire::kPayloadProtobuf;
+  packet.payload = *payload;
+  (void)old->SendPacket(packet);
+  // 先把 KickNotify 写出去再关，客户端才看得到原因而不是一个裸 RST。
+  old->CloseAfterFlush();
+  impl_->conn_takeovers.fetch_add(1, std::memory_order_relaxed);
+}
+#endif
 
 UvppdHealth UvppdDaemon::health() const {
   UvppdHealth health;
@@ -293,6 +421,19 @@ std::string UvppdDaemon::MetricsText() const {
           static_cast<double>(session_stats.handshakes));
   counter("uvppd_heartbeat_total", "Handled Heartbeat frames",
           static_cast<double>(session_stats.heartbeats));
+#if UVPP_HAS_REDIS
+  if (lease_ != nullptr) {
+    const auto& lease_stats = lease_->stats();
+    counter("uvppd_conn_claims", "sig:conn claims (registrations recorded)", 
+            static_cast<double>(lease_stats.claims));
+    counter("uvppd_conn_takeovers", "sig:conn takeovers (and local KickNotify sent)",
+            static_cast<double>(impl_->conn_takeovers.load(std::memory_order_relaxed)));
+    counter("uvppd_conn_touch_misses", "heartbeats that found the route already taken over",
+            static_cast<double>(lease_stats.touch_misses));
+    counter("uvppd_conn_release_skipped", "disconnects that left a newer route in place",
+            static_cast<double>(lease_stats.release_skipped));
+  }
+#endif
   return text;
 }
 

@@ -297,6 +297,12 @@ struct UVPP_API AccessOptions {
   /// false = 心跳请求交给 `AccessPacketHandler`（由 L3 AccessSession 接管
   /// 会话级 HeartbeatResponse / server_seq）。
   bool local_heartbeat = true;
+  /// 连接关闭后回调（loop 线程，连接已从表里摘掉；`connection_id` 仍可用来查自己的账）。
+  ///
+  /// 用途是「连接身份/路由的下线收尾」：`sig:conn` 的按-owner 释放必须发生在关闭之后，
+  /// 而且必须带上 connection_id，否则分不清「自己断开」和「已被新连接接管」。
+  /// 回调里不得阻塞（要发 Redis 命令就 `Spawn` 一个协程），也不得再碰该 `AccessConnection`。
+  std::function<void(std::uint64_t connection_id)> on_closed;
 };
 
 /// Access 连接面统计快照（原子读取，任意线程安全）。

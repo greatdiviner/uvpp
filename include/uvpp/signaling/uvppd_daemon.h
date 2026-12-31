@@ -34,10 +34,12 @@
 #include <uvpp/signaling/access_drain.h>
 #include <uvpp/signaling/access_session.h>
 #include <uvpp/signaling/guard.h>
+#include <uvpp/signaling/redis_media.h>
 #include <uvpp/signaling/signaling_wire.h>
 
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -86,6 +88,12 @@ struct UVPP_API UvppdOptions {
   /// SIGTERM/SIGINT 是否自动接线；测试里关掉，直接调 `Stop()`。
   bool install_signals = true;
   bool include_sigint = true;
+
+#if UVPP_HAS_REDIS
+  /// `sig:conn` 连接身份注册表（UVPP_REDIS=ON 才有）。为空 = 不做接管/踢线，
+  /// 行为与 L9 第一/二片完全一致。
+  std::shared_ptr<RedisConnRegistry> conns;
+#endif
 };
 
 /// `/healthz` 的返回体。
@@ -132,6 +140,11 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
   /// Prometheus 文本（本层自己拼，含 `uvppd_*` 指标与 `guard_*` 计数）。
   std::string MetricsText() const;
 
+#if UVPP_HAS_REDIS
+  /// `sig:conn` 租约（没配 `conns` 时为空）。
+  std::shared_ptr<ConnLease> lease() const noexcept { return lease_; }
+#endif
+
   AccessServer& access() noexcept { return *access_; }
   AccessSessionService& sessions() noexcept { return *sessions_; }
   SignalingGuard& guard() noexcept { return *guard_; }
@@ -157,6 +170,15 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
   std::unique_ptr<SignalingGuard> guard_;
   AccessLifecycle lifecycle_;
   AccessShutdownSignals signals_;
+#if UVPP_HAS_REDIS
+  Task<void> AfterSessionPacket(std::shared_ptr<AccessConnection> connection,
+                                wire::PacketType type);
+  void OnConnectionClosed(std::uint64_t connection_id);
+  void KickConnection(std::string_view previous_node, std::string_view previous_connection_id);
+  std::shared_ptr<ConnLease> lease_;
+  /// loop 线程内使用：connection_id → peer_id（关连接时按 peer 释放租约）。
+  std::map<std::uint64_t, std::string> leased_peer_;
+#endif
   std::uint64_t started_ms_ = 0;
   bool started_ = false;
   bool stopping_ = false;

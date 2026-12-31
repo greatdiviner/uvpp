@@ -815,6 +815,10 @@ struct AccessServerImpl : public std::enable_shared_from_this<AccessServerImpl> 
     const std::uint64_t remaining =
         counters->active.fetch_sub(1, std::memory_order_acq_rel) - 1;
     Bump(counters->closed);
+    // 上线/下线收尾交回上层：`sig:conn` 的按-owner 释放就是靠这里拿到 connection_id。
+    if (options.on_closed) {
+      options.on_closed(conn->id());
+    }
     if (remaining == 0) active_zero.Set();
     co_return Result<void>{};
   }

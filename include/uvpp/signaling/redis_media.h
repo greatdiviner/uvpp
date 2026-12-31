@@ -32,6 +32,7 @@
 #include <uvpp/store/redis/redis_resp.h>
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -77,6 +78,15 @@ struct UVPP_API SignalingMediaKeys {
   std::string Session(std::uint64_t session_id) const;
   /// 连接身份键。
   std::string Conn(const ClientId& client) const;
+  /// `peer_id` → 派生 `ClientId`（SHA-256 前 8 字节）。
+  ///
+  /// 为什么需要派生：L3 的鉴权只产出 `peer_id`（应用层字符串），access 层没有
+  /// `ClientId` 这个概念；而 §14.4 的键形状是 16 位 hex。用稳定哈希派生既保住键形状，
+  /// 也保住「同一 peer 的 `sig:conn` 与未来 `sig:route` 同 slot」这条 Cluster 约束
+  /// （两者都用同一个派生键）。等 peer→ClientId 台账落地后可整体换成真 id。
+  ClientId ClientIdForPeer(std::string_view peer_id) const;
+  /// `peer_id` 的连接键（`Conn(ClientIdForPeer(peer_id))`）。
+  std::string ConnForPeer(std::string_view peer_id) const;
 };
 
 /// `sig:conn` 的 TTL：45 s，心跳续期（PLAN-SIGNALING §14.4）。
@@ -201,6 +211,58 @@ class UVPP_API RedisConnRegistry {
   std::shared_ptr<SignalingRedisExecutor> executor_;
   SignalingMediaKeys keys_;
   std::chrono::milliseconds ttl_;
+};
+
+// ---------------------------------------------------------------------------
+// 连接租约：把「注册/心跳/断开」翻译成 sig:conn 的三段脚本
+// ---------------------------------------------------------------------------
+
+struct UVPP_API ConnLeaseOptions {
+  std::string node;
+  std::string region;
+  std::string endpoint_id;
+  /// 发生接管时回调（`previous_node` 是前主所在节点）。同一节点内可直接给旧连接发
+  /// `KickNotify` 并关掉；跨节点需要别的手段（本节只负责把信息交出去）。
+  std::function<void(std::string_view previous_node, std::string_view previous_connection_id)> kick;
+};
+
+/// 一台客户端在 `sig:conn` 上的租约状态机。薄，但值得单独存在：
+/// 它把「什么时候 claim / touch / release」写死在一处，daemon 只负责调它。
+class UVPP_API ConnLease {
+ public:
+  struct Stats {
+    std::uint64_t claims = 0;
+    std::uint64_t takeovers = 0;
+    std::uint64_t touches = 0;
+    std::uint64_t touch_misses = 0;   ///< 续期时发现已被接管
+    std::uint64_t releases = 0;
+    std::uint64_t release_skipped = 0;  ///< 断开时发现已被接管（不得删新路由）
+  };
+
+  static std::shared_ptr<ConnLease> Create(std::shared_ptr<RedisConnRegistry> registry,
+                                           ConnLeaseOptions options);
+
+  /// 注册成功后调用。接管时（`claim.taken_over`）会触发 `options.kick`。
+  Task<Result<ConnClaim>> OnRegistered(std::string_view peer_id, std::string_view connection_id,
+                                       std::uint64_t session_id, std::string_view transport,
+                                       std::int64_t now_ms);
+  /// 心跳成功后调用：只有仍是 owner 才续到 TTL。
+  Task<Result<bool>> OnHeartbeat(std::string_view peer_id, std::string_view connection_id,
+                                 std::int64_t now_ms);
+  /// 连接关闭后调用：只有仍是 owner 才删键。
+  Task<Result<bool>> OnClosed(std::string_view peer_id, std::string_view connection_id);
+
+  const Stats& stats() const noexcept { return stats_; }
+  const ConnLeaseOptions& options() const noexcept { return options_; }
+  std::shared_ptr<RedisConnRegistry> registry() const noexcept { return registry_; }
+
+ private:
+  ConnLease(std::shared_ptr<RedisConnRegistry> registry, ConnLeaseOptions options)
+      : registry_(std::move(registry)), options_(std::move(options)) {}
+
+  std::shared_ptr<RedisConnRegistry> registry_;
+  ConnLeaseOptions options_;
+  Stats stats_{};
 };
 
 }  // namespace signaling

@@ -25,6 +25,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <utility>
+#include <vector>
 
 namespace uvpp {
 namespace signaling {
@@ -369,6 +371,87 @@ UVPP_TEST(signaling_redis_media, keys_prefix_is_configurable) {
   CHECK_TRUE(RedisAccessSessionStore::CreateWithExecutor(fake) != nullptr);
   CHECK_TRUE(RedisConnRegistry::CreateWithExecutor(nullptr) == nullptr);
   CHECK_TRUE(RedisAccessSessionStore::CreateWithExecutor(nullptr) == nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// 5. 租约：claim → 接管踢线 → 只有 owner 能续 → 旧断开不删新路由
+// ---------------------------------------------------------------------------
+
+UVPP_TEST(signaling_redis_media, conn_lease_claims_kicks_and_releases) {
+  int error = 0;
+  auto loop = Loop::Create(&error);
+  auto fake = std::make_shared<FakeRedis>();
+  auto registry = RedisConnRegistry::CreateWithExecutor(fake);
+
+  std::vector<std::pair<std::string, std::string>> kicks;
+  ConnLeaseOptions options;
+  options.node = "node-a";
+  options.region = "cn-xa";
+  options.endpoint_id = "ep-1";
+  options.kick = [&kicks](std::string_view node, std::string_view connection) {
+    kicks.emplace_back(std::string(node), std::string(connection));
+  };
+  auto lease = ConnLease::Create(registry, options);
+  CHECK_TRUE(lease != nullptr);
+
+  auto first = Drive(loop.get(), lease->OnRegistered("peer-1", "c1", 7, "tls", 1000));
+  CHECK_TRUE(static_cast<bool>(first));
+  CHECK_EQ(lease->stats().claims, std::uint64_t{1});
+  CHECK_EQ(lease->stats().takeovers, std::uint64_t{0});
+  CHECK_TRUE(kicks.empty());
+
+  // 同一个 peer 的第二条连接：接管 + 踢线回调（前主是 c1 / node-a）。
+  auto second = Drive(loop.get(), lease->OnRegistered("peer-1", "c2", 8, "wss", 2000));
+  CHECK_TRUE(static_cast<bool>(second));
+  CHECK_EQ(lease->stats().takeovers, std::uint64_t{1});
+  CHECK_EQ(kicks.size(), std::size_t{1});
+  if (!kicks.empty()) {
+    CHECK_EQ(kicks.front().first, std::string("node-a"));
+    CHECK_EQ(kicks.front().second, std::string("c1"));
+  }
+
+  auto touch_old = Drive(loop.get(), lease->OnHeartbeat("peer-1", "c1", 3000));
+  CHECK_TRUE(static_cast<bool>(touch_old));
+  if (touch_old) CHECK_FALSE(*touch_old);
+  CHECK_EQ(lease->stats().touch_misses, std::uint64_t{1});
+
+  auto touch_new = Drive(loop.get(), lease->OnHeartbeat("peer-1", "c2", 3000));
+  CHECK_TRUE(static_cast<bool>(touch_new));
+  if (touch_new) CHECK_TRUE(*touch_new);
+  CHECK_EQ(lease->stats().touches, std::uint64_t{1});
+
+  // 旧连接断开：不得删掉新路由。
+  auto closed_old = Drive(loop.get(), lease->OnClosed("peer-1", "c1"));
+  CHECK_TRUE(static_cast<bool>(closed_old));
+  if (closed_old) CHECK_FALSE(*closed_old);
+  CHECK_EQ(lease->stats().release_skipped, std::uint64_t{1});
+  CHECK_TRUE(!fake->hashes.empty());
+
+  auto closed_new = Drive(loop.get(), lease->OnClosed("peer-1", "c2"));
+  CHECK_TRUE(static_cast<bool>(closed_new));
+  if (closed_new) CHECK_TRUE(*closed_new);
+  CHECK_EQ(lease->stats().releases, std::uint64_t{1});
+  CHECK_TRUE(fake->hashes.empty());
+  CHECK_TRUE(ConnLease::Create(nullptr, options) == nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// 6. peer → 派生键：稳定、16 hex、不同 peer 不同键
+// ---------------------------------------------------------------------------
+
+UVPP_TEST(signaling_redis_media, peer_keys_are_stable_and_distinct) {
+  SignalingMediaKeys keys;
+  const auto a1 = keys.ClientIdForPeer("peer-1");
+  const auto a2 = keys.ClientIdForPeer("peer-1");
+  const auto b = keys.ClientIdForPeer("peer-2");
+  CHECK_TRUE(a1.valid());
+  CHECK_TRUE(a1 == a2);
+  CHECK_FALSE(a1 == b);
+
+  const std::string conn_key = keys.ConnForPeer("peer-1");
+  CHECK_EQ(conn_key.size(), std::string("sig:conn:").size() + 16);
+  CHECK_EQ(conn_key.compare(0, 9, "sig:conn:"), 0);
+  CHECK_EQ(conn_key, keys.Conn(a1));
 }
 
 }  // namespace

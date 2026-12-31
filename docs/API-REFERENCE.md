@@ -2525,7 +2525,7 @@ stream，负责分帧、本地连接表、单连接发送队列背压、心跳�
 | `SendQueue::Push(frame, droppable)` | 返回 `kAccepted` / `kAcceptedWithDrop` / `kDroppedNew` / `kRejected` 与丢弃数；先丢最旧可丢弃帧，关键帧在硬水位内保留并置慢消费（带迟滞），超硬水位拒绝；`Pop` FIFO 取帧，`stats()`/`slow_consumer()` 查询 |
 | `AccessConnection` | `id/transport/peer_endpoint/peer_name/peer_id/session_id/BindIdentity/last_activity_ms/open/send_queue_*/SendPacket/SendError/Close`；`SendPacket` 队列丢弃新帧 `UV_EAGAIN`、超硬水位 `UV_ENOSPC`、已关闭 `UV_EPIPE` |
 | `LocalConnectionTable` | `Add/Remove/Find/FindByPeer/count(transport)/Snapshot/Clear`；连接结束时自动移除 |
-| `AccessOptions` | `tls_tcp_bind`+`tls`、`wss_bind`+`wss_path="/ws"`+`wss_subprotocol="uvpp-signal"`+`wss_allowed_origins`+`wss_tls`、`max_frame_bytes=1 MiB`、`heartbeat_interval=15s`、`heartbeat_timeout=45s`、`heartbeat_check_interval=0(自动)`、`send_queue_limits`、`rate_limit{200/s, burst 400}`、`max_connections=1024`、`shutdown_grace=5s` |
+| `AccessOptions` | `tls_tcp_bind`+`tls`、`wss_bind`+`wss_path="/ws"`+`wss_subprotocol="uvpp-signal"`+`wss_allowed_origins`+`wss_tls`、`max_frame_bytes=1 MiB`、`heartbeat_interval=15s`、`heartbeat_timeout=45s`、`heartbeat_check_interval=0(自动)`、`send_queue_limits`、`rate_limit{200/s, burst 400}`、`max_connections=1024`、`shutdown_grace=5s`、`on_closed`（连接退出回调） |
 | `AccessPacketHandler` | `function<Task<void>(shared_ptr<AccessConnection>, wire::Packet)>`；心跳请求由 Access 直接回 `HeartbeatResponse`，其余包交 handler |
 | `AccessServer` | `Create/Serve/AcceptStream(transport, stream)/Shutdown/Close`；`tls_tcp_endpoint/wss_endpoint/serving/connection_count/connections/stats/options/loop`；版本不符回 `Error{1001}` 后关闭，限流回 `Error{4001, retry_after_ms}`，超 `max_connections` 拒接 |
 | `AccessStats` | `accepted/active/closed`、分传输计数、`frames/bytes in/out`、心跳 in/out/timeout、`protocol_errors/version_errors/rate_limited/unhandled_packets`、队列丢弃/拒绝/慢消费/峰值、容量与握手/升级失败计数；原子快照任意线程可读 |
@@ -3038,6 +3038,7 @@ std::string metrics = daemon->MetricsText();   // Prometheus text/plain
 | `--wss-listen <ip:port>` | 浏览器 WSS 监听；复用同一份 `TlsContext`（`--cert`/`--key`） |
 | `--wss-path <path>` | WebSocket 升级路径，默认 `/ws` |
 | `--admin-listen <ip:port>` | 运维面：`/healthz`、`/readyz`、`/metrics` |
+| `--redis-url <host:port>` | 用 Redis 承载 `sig:session`/`sig:conn`；需 `UVPP_REDIS=ON` 构建，否则拒绝启动 |
 | `--max-connections` / `--shutdown-grace-ms` / `--heartbeat-timeout-ms` | 装配参数透传 |
 | `--config <file>` | `key = value`（`wss_listen`/`wss_path` 等同上），命令行覆盖文件 |
 | `--version` / `--help` | 版本（`UVPP_VERSION_STRING`）与用法 |
@@ -3074,6 +3075,8 @@ WSS 上「一条消息 = 一个帧」（`FrameDecoder(kWss)` 不加长度前缀�
 | `RedisConnRegistry` | `sig:conn` 连接身份与 CAS 接管 | `Claim(client, identity)` → `ConnClaim`、`Touch`、`ReleaseIfOwner`、`Lookup` |
 | `PlannedRedisCommand` | 拥有 argv 的命令计划 | `ToCommand(planned)`（`planned` 必须比 `Command` 活得久） |
 | `SignalingRedisExecutor` | 执行端口 | `ClientSignalingRedisExecutor(client)` 为生产实现 |
+| `SignalingMediaKeys::ClientIdForPeer(peer_id)` | `sig:conn` 的键：SHA-256(peer) 前 8 字节 → 16 hex | `ConnForPeer(peer_id)` 直接给键名 |
+| `ConnLease` | 注册认领 / 心跳续期 / 断开按 owner 释放 / 接管踢线（L9 第五片 v7.13.0） | `Create(registry, ConnLeaseOptions)`、`OnRegistered/OnHeartbeat/OnClosed`、`stats()` |
 
 ```cpp
 // 会话：一条 EVAL 完成 HSET + PEXPIRE，7 d TTL。
@@ -3096,3 +3099,28 @@ auto removed = co_await conns->ReleaseIfOwner(client_id, "c2");   // false = 已
 
 `Load` 区分两种失败：`HGETALL` 空数组 → `UV_ENOENT`（键不存在，客户端应重注册）；
 键存在但缺 `session_id` / 字段类型不对 → `UV_EIO`（坏值，重试无用）。
+
+连接租约把「什么时候认领、什么时候踢人」收进一个对象，daemon 只负责在三个时机调用它：
+
+```cpp
+uvpp::signaling::ConnLeaseOptions lease_options;
+lease_options.node = "sig-xa-01";           // 只踢本节点的旧连接
+lease_options.kick = [&](std::string_view node, std::string_view conn) {
+  if (node == "sig-xa-01") daemon->KickConnection(conn);   // KickNotify{reason="takeover"}
+};
+auto lease = uvpp::signaling::ConnLease::Create(conns, lease_options);
+
+// 注册成功：Claim；返回 taken_over 且前主是本节点 → 触发 kick
+co_await lease->OnRegistered(peer_id, connection_id, session_id, "tls", now_ms);
+
+// 心跳：Touch；false = 路由已被别处接管，让该连接重注册或断开
+if (!co_await lease->OnHeartbeat(peer_id, connection_id, now_ms)) { /* touch_misses++ */ }
+
+// 断开（AccessOptions::on_closed）：只有 owner 仍是自己才删；旧连接删不掉新路由
+co_await lease->OnClosed(peer_id, connection_id);
+```
+
+`ConnLease::stats()` 的 `claims`/`takeovers`/`touches`/`touch_misses`/`releases`/`release_skipped`
+在 daemon 里映射为 `uvppd_conn_claims`/`uvppd_conn_takeovers`/`uvppd_conn_touch_misses`/
+`uvppd_conn_release_skipped`。踢线只覆盖同节点（`UvppdDaemon::KickConnection` 走本地连接表），
+跨节点接管等对端心跳 `Touch` 失败后自行重注册。

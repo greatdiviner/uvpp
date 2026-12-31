@@ -6,8 +6,11 @@
 
 #if UVPP_HAS_REDIS
 
+#include <uvpp/core/hash.h>
 #include <uvpp/core/util.h>
 
+#include <cstddef>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -137,6 +140,24 @@ std::string SignalingMediaKeys::Session(std::uint64_t session_id) const {
   key.append(":session:");
   key.append(hex);
   return key;
+}
+
+ClientId SignalingMediaKeys::ClientIdForPeer(std::string_view peer_id) const {
+  const auto* data = reinterpret_cast<const std::byte*>(peer_id.data());
+  auto digest =
+      hash::Digest(hash::Algorithm::kSha256, std::span<const std::byte>(data, peer_id.size()));
+  if (!digest || digest->size() < 8) {
+    // 哈希端口失败（内存不足等）：退化成空 id，调用方会当成「不合法」跳过。
+    return ClientId{};
+  }
+  // `hash::Digest` 返回的是原始字节（不是 hex 文本），直接抄前 8 字节。
+  ClientId id;
+  std::memcpy(id.bytes.data(), digest->data(), 8);
+  return id;
+}
+
+std::string SignalingMediaKeys::ConnForPeer(std::string_view peer_id) const {
+  return Conn(ClientIdForPeer(peer_id));
 }
 
 std::string SignalingMediaKeys::Conn(const ClientId& client) const {
@@ -458,6 +479,86 @@ Task<Result<ConnIdentity>> RedisConnRegistry::Lookup(const ClientId& client) {
     identity.updated_ms = updated_ms;
   }
   co_return identity;
+}
+
+// ---------------------------------------------------------------------------
+// ConnLease
+// ---------------------------------------------------------------------------
+
+std::shared_ptr<ConnLease> ConnLease::Create(std::shared_ptr<RedisConnRegistry> registry,
+                                             ConnLeaseOptions options) {
+  if (registry == nullptr) {
+    return nullptr;
+  }
+  return std::shared_ptr<ConnLease>(new ConnLease(std::move(registry), std::move(options)));
+}
+
+Task<Result<ConnClaim>> ConnLease::OnRegistered(std::string_view peer_id,
+                                                std::string_view connection_id,
+                                                std::uint64_t session_id, std::string_view transport,
+                                                std::int64_t now_ms) {
+  ConnIdentity identity;
+  identity.connection_id = std::string(connection_id);
+  identity.session_id = session_id;
+  identity.node = options_.node;
+  identity.transport = std::string(transport);
+  identity.endpoint_id = options_.endpoint_id;
+  identity.region = options_.region;
+  identity.updated_ms = now_ms;
+
+  const ClientId client = registry_->keys().ClientIdForPeer(peer_id);
+  if (!client.valid()) {
+    co_return Error(UV_EINVAL);
+  }
+  auto claim = co_await registry_->Claim(client, identity);
+  if (!claim) {
+    co_return Error(claim.error());
+  }
+  stats_.claims += 1;
+  if (claim->taken_over) {
+    stats_.takeovers += 1;
+    if (options_.kick) {
+      options_.kick(claim->previous_node, claim->previous_connection_id);
+    }
+  }
+  co_return *claim;
+}
+
+Task<Result<bool>> ConnLease::OnHeartbeat(std::string_view peer_id, std::string_view connection_id,
+                                          std::int64_t now_ms) {
+  const ClientId client = registry_->keys().ClientIdForPeer(peer_id);
+  if (!client.valid()) {
+    co_return Error(UV_EINVAL);
+  }
+  auto touched = co_await registry_->Touch(client, connection_id, now_ms);
+  if (!touched) {
+    co_return Error(touched.error());
+  }
+  if (*touched) {
+    stats_.touches += 1;
+  } else {
+    // 已被接管：本连接的心跳不再续期，路由仍指向新连接。
+    stats_.touch_misses += 1;
+  }
+  co_return *touched;
+}
+
+Task<Result<bool>> ConnLease::OnClosed(std::string_view peer_id, std::string_view connection_id) {
+  const ClientId client = registry_->keys().ClientIdForPeer(peer_id);
+  if (!client.valid()) {
+    co_return Error(UV_EINVAL);
+  }
+  auto removed = co_await registry_->ReleaseIfOwner(client, connection_id);
+  if (!removed) {
+    co_return Error(removed.error());
+  }
+  if (*removed) {
+    stats_.releases += 1;
+  } else {
+    // 旧断开事件不得删新路由（PLAN-SIGNALING §14.5 验收点 7）。
+    stats_.release_skipped += 1;
+  }
+  co_return *removed;
 }
 
 }  // namespace signaling

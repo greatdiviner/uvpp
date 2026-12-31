@@ -59,6 +59,7 @@ struct Config {
   std::string key;
   std::string wss_listen;
   std::string wss_path = "/ws";
+  std::string redis_url;
   bool wss_requested = false;
   bool show_help = false;
   bool show_version = false;
@@ -77,6 +78,7 @@ void PrintUsage() {
       "  --wss-listen <ip:port>      WSS listener for browsers (needs --cert/--key)\n"
       "  --wss-path <path>           WebSocket upgrade path (default /ws)\n"
       "  --admin-listen <ip:port>    /healthz /readyz /metrics over plain HTTP\n"
+      "  --redis-url <host:port>     use Redis for sig:session / sig:conn (needs UVPP_REDIS=ON)\n"
       "  --cert <file>               PEM certificate chain\n"
       "  --key <file>                PEM private key\n"
       "  --max-connections <n>       accept cap (default 1024)\n"
@@ -131,6 +133,7 @@ bool ApplyConfigLine(const std::string& line, Config* config, std::string* error
   if (key == "admin_listen") return assign(&config->admin_listen);
   if (key == "wss_listen") return assign(&config->wss_listen);
   if (key == "wss_path") return assign(&config->wss_path);
+  if (key == "redis_url") return assign(&config->redis_url);
   if (key == "cert") return assign(&config->cert);
   if (key == "key") return assign(&config->key);
   if (key == "max_connections") return number(&config->options.max_connections);
@@ -231,6 +234,12 @@ bool ParseArgs(int argc, char** argv, Config* config, int* exit_code) {
       const char* value = next(&i, "--wss-path");
       if (value == nullptr) return false;
       config->wss_path = value;
+      continue;
+    }
+    if (arg == "--redis-url") {
+      const char* value = next(&i, "--redis-url");
+      if (value == nullptr) return false;
+      config->redis_url = value;
       continue;
     }
     if (arg == "--admin-listen") {
@@ -436,8 +445,39 @@ int main(int argc, char** argv) {
   }
 
   auto authenticator = std::make_shared<MemoryAccessPeerAuthenticator>();
+  std::shared_ptr<uvpp::store::redis::Client> redis_client_holder;
 
-  auto daemon_result = UvppdDaemon::Create(loop.get(), options, authenticator);
+  std::shared_ptr<uvpp::signaling::AccessSessionStore> session_store;
+  if (!config.redis_url.empty()) {
+#if UVPP_HAS_REDIS
+    const Endpoint redis_endpoint = Endpoint::FromString(config.redis_url.c_str());
+    if (!redis_endpoint.valid()) {
+      std::fprintf(stderr, "uvppd: bad --redis-url: %s\n", config.redis_url.c_str());
+      return 1;
+    }
+    auto redis_client = uvpp::store::redis::Client::Create(loop.get(), redis_endpoint);
+    if (!redis_client) {
+      std::fprintf(stderr, "uvppd: redis client %s: %s\n", config.redis_url.c_str(),
+                   uvpp::StrError(redis_client.error()).c_str());
+      return 1;
+    }
+    redis_client_holder = *redis_client;
+    session_store = uvpp::signaling::RedisAccessSessionStore::Create(redis_client_holder);
+    options.conns = uvpp::signaling::RedisConnRegistry::Create(redis_client_holder);
+    if (session_store == nullptr || options.conns == nullptr) {
+      std::fprintf(stderr, "uvppd: redis media setup failed\n");
+      return 1;
+    }
+    std::printf("uvppd: sig:session / sig:conn on redis %s\n", config.redis_url.c_str());
+#else
+    std::fprintf(stderr,
+                 "uvppd: --redis-url needs a build with UVPP_REDIS=ON (this binary has no "
+                 "uvpp::store::redis)\n");
+    return 1;
+#endif
+  }
+
+  auto daemon_result = UvppdDaemon::Create(loop.get(), options, authenticator, session_store);
   if (!daemon_result) {
     std::fprintf(stderr, "uvppd: create daemon: %s\n", uvpp::StrError(daemon_result.error()).c_str());
     return 1;

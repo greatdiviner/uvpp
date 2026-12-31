@@ -1068,5 +1068,28 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   否则每次重连都会误发 `KickNotify`。`ReleaseIfOwner` 与 `Touch` 都是「owner 仍是自己才动手」。
 - **测试**：`UVPP_REDIS=ON` 树 1454 tests / 0 failed（本批 +4）；默认树 1363 / 0（该用例不编译）。
   `check_layers` 0 新增、`check_include_guards` 308 头 OK、`check_public_api_style` 0 新增。
-- **下一片**：`apps/uvppd` 的 `--redis-url` 建连与三处接线（注册 `Claim` → 接管发 `KickNotify`、
-  心跳 `Touch`、断开 `ReleaseIfOwner`），以及 `deploy/compose`、整链压测与 SLO。
+- **下一片（已完成，见第五片）**：`apps/uvppd` 的 `--redis-url` 建连与三处接线（注册 `Claim` →
+  接管发 `KickNotify`、心跳 `Touch`、断开 `ReleaseIfOwner`），以及 `deploy/compose`、整链压测与 SLO。
+
+**L9 第五片落地记录（v7.13.0）**
+
+- 交付：`signaling/access.h` 的 `AccessOptions::on_closed`、`redis_media.h/.cc` 的
+  `SignalingMediaKeys::ClientIdForPeer` / `ConnForPeer` 与 `ConnLease`（+`ConnLeaseOptions`）、
+  `uvppd_daemon.h/.cc` 的 `UvppdOptions::conns` 与 claim/touch/release/kick 接线、
+  `apps/uvppd` 的 `--redis-url`、`tests/unit/signaling/test_signaling_redis_media.cc` 新增 2 项。
+- **身份从哪来**：`sig:conn` 的键要「客户端身份」，但库层只有 `AccessAuthDecision::peer_id`
+  （`ClientId` 属应用层，见 §14.4）。本片用 `SHA-256(peer_id)` 前 8 字节派生 16 hex 作为
+  `ClientId`，同一 peer 在所有节点上都映射到同一键，接管判定才成立；后续若应用层开始下发
+  `ClientId`，只需把 `ConnLease` 的入参换成真实 `ClientId`，键与脚本不动。
+- **退出信号必须由接入层给**：只靠 `sig:conn` 的 45 s TTL 回收，同一 peer 在 TTL 内重连会被
+  判成「接管自己」（`previous_node == self` 分支），既不发踢线也不计接管，路由却已过期。
+  因此 `AccessOptions::on_closed` 在连接退出路径同步回调一次，daemon 里再 `Spawn` 释放。
+- **只踢本节点**：`KickConnection` 走本地连接表 `Find(id)`；`previous_node` 不是自己时只记
+  `uvppd_conn_takeovers` 计数，不跨节点通知（跨节点需要节点间通道，见 §14.4 的 `sig:route`）。
+  这条边界写进 DESIGN，避免误以为「接管即全集群立刻踢线」。
+- **失败可观测**：`touch_misses`（心跳发现路由已被接管）与 `release_skipped`（旧连接断开时
+  路由已易主）都进 `/metrics`——这两个数持续非零说明接管在频繁发生，是客户端重连风暴的前兆。
+- **测试**：`UVPP_REDIS=ON` 树 1456 tests / 0 failed（本批 +2）；默认树 1363 / 0。
+  `check_layers` 0 新增、`check_include_guards` 0 新增、`check_public_api_style` 0 新增。
+- **下一片**：`sig:processed` / `sig:nonce` 的异步幂等端口、跨节点踢线通道、
+  `deploy/compose` 与整链压测。
