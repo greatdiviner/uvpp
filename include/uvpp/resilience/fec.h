@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <uvpp/features.h>
+
+#if UVPP_HAS_FEC
+
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>
 
@@ -280,3 +284,5 @@ UVPP_API Options RecommendedConfig(const Policy& policy, const Options& current,
 }  // namespace fec
 
 }  // namespace uvpp
+
+#endif  // UVPP_HAS_FEC

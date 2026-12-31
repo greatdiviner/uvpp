@@ -1,3 +1,29 @@
+## 7.10.0 — 2026-12-31
+
+### 开关收敛收尾：删死开关、FEC 也按宏裁掉、降级不再静默
+
+7.5.0/7.6.0 把"一个 option、一个恒 0/1 宏、关闭即编译期裁掉"立成规则，本版补齐规则没覆盖到的四处：
+
+- **删掉两个恒为 0 的死开关**：`UVPP_HAS_P2P_QUIC` / `UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET` 自 msquic 删除后
+  就没有任何代码能开启，只会在 `features.h` 里当噪音。现在宏集合 46 个，QUIC 可用性直接由后端推导
+  （`UVPP_HAS_PICOQUIC || UVPP_HAS_NGTCP2`），`p2p_negotiate` 的 `quic_available`、示例与两个测试里的
+  守卫一并改成这个判据；顺带删掉只为那个 opt-in 存在的 `quic_dedicated_socket_opt_in_is_compile_time_flag`。
+- **`resilience/fec.h` 补上自己的守卫**：`UVPP_FEC=OFF` 时头文件里仍有完整的 `uvpp::fec::*` 声明，与
+  "关掉就没有接口"的自相矛盾；现在整份头包在 `#if UVPP_HAS_FEC` 内，`resilience.h` 的条件 include 同步，
+  `-DUVPP_HAS_FEC=0` 单独语法检查通过。
+- **`transport::IsCompiledIn(Kind)`**：枚举值必须保持数值稳定（路由与指标标签依赖它），所以 KCP=OFF 时
+  `Kind::kKcp` 仍然存在；新增 `constexpr bool IsCompiledIn(Kind)` 把"这个构型里到底能不能用"变成编译期常量，
+  `Router` 拨号入口先用它一次性拒绝，而不是每个 kind 各自长一个 `#else` 返回错误。
+- **派生门不再静默降级**：`P2P_CRYPTO`/`P2P_PROTOBUF_WIRE`/`P2P_UDP`/`P2P_MULTI_SOCKET`/`P2P_KCP`/
+  `KCP_FEC`/`P2P_TCP`/`PLUGIN_STORE_*`/`WIRE_PROTOBUF` 在依赖不满足时，configure 阶段打印
+  `uvpp: X=ON was dropped: needs ...`。不用 `FATAL_ERROR`，因为默认构型本身就是组合（`P2P_TCP=ON` 配
+  `TLS=OFF`），硬失败会让 `cmake ..` 直接不可用。
+- **文档**：`docs/API-REFERENCE.md`、`docs/DESIGN.md` 里关于 `UVPP_P2P_QUIC_DEDICATED_SOCKET` 的描述改为
+  "随 msquic 删除、只剩共用主 socket 一条路径"。
+- **验证**：`UVPP_KCP=ON` 1389 项全绿；`UVPP_KCP=OFF`（Release + `UVPP_TLS=ON`）1298 项全绿；
+  `check_feature_macros.py`（46 宏）、`check_layers.py`、`check_public_api_style.py`、`check_include_guards.py`
+  （307 头）全通过。
+
 ## 7.9.0 — 2026-12-31
 
 ### 信令：`uvppd` 的浏览器 WSS 前端（PLAN-SIGNALING §14 L9 第三片）

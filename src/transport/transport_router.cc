@@ -204,6 +204,9 @@ Task<Result<DialResult>> Router::Dial(std::vector<Route> routes, CancelToken tok
       CancelToken wait = deadline.Token();
       std::shared_ptr<Stream> stream;
       int error = 0;
+      // A route whose transport was compiled out is a caller mistake: reject it
+      // once, up front, rather than letting each kind grow its own #else.
+      if (!IsCompiledIn(route.kind)) error = UV_EINVAL;
 
 #if UVPP_HAS_DNS
       if (route.kind == Kind::kTcp || route.kind == Kind::kKcp) {

@@ -67,12 +67,6 @@
 #ifndef UVPP_HAS_P2P_PROTOBUF_WIRE
 #define UVPP_HAS_P2P_PROTOBUF_WIRE 0
 #endif
-#ifndef UVPP_HAS_P2P_QUIC
-#define UVPP_HAS_P2P_QUIC 0
-#endif
-#ifndef UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET
-#define UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET 0
-#endif
 #ifndef UVPP_HAS_P2P_RELAY
 #define UVPP_HAS_P2P_RELAY 0
 #endif
@@ -155,4 +149,4 @@
 #define UVPP_HAS_ZLIB 0
 #endif
 
-// 48 feature macros.
+// 46 feature macros.

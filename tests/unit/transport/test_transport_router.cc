@@ -168,6 +168,18 @@ Task<void> DialAndPing(Router* router, std::vector<Route> routes, DialOutcome* o
 
 }  // namespace
 
+// Availability is a compile-time property of the build, not a runtime error: the
+// enumerators keep their numeric values, but a transport that was compiled out
+// advertises itself as unusable before anything is dialed.
+UVPP_TEST(router, compiled_in_matches_the_feature_macros) {
+  CHECK_EQ(uvpp::transport::IsCompiledIn(uvpp::transport::Kind::kTcp), true);
+  CHECK_EQ(uvpp::transport::IsCompiledIn(uvpp::transport::Kind::kKcp),
+           UVPP_HAS_KCP != 0);
+  CHECK_EQ(uvpp::transport::IsCompiledIn(uvpp::transport::Kind::kQuic),
+           (UVPP_HAS_PICOQUIC || UVPP_HAS_NGTCP2) != 0);
+  CHECK_EQ(uvpp::transport::IsCompiledIn(uvpp::transport::Kind::kUdp), true);
+}
+
 UVPP_TEST(router, bandwidth_estimator_three_stage_and_callback) {
   BandwidthEstimator estimator;
   std::vector<BandwidthSample> samples;

@@ -56,7 +56,7 @@ using uvpp::Stream;
 using uvpp::Task;
 using namespace uvpp::p2p;
 
-#if UVPP_HAS_P2P_QUIC
+#if (UVPP_HAS_PICOQUIC || UVPP_HAS_NGTCP2)
 constexpr bool kQuicAvailable = true;
 #else
 constexpr bool kQuicAvailable = false;

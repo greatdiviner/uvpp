@@ -1216,10 +1216,9 @@ if(_uvpp_p2p_udp_available AND UVPP_P2P_KCP AND UVPP_KCP AND UVPP_KCP_CONV_MIGRA
 else()
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_KCP=0)
 endif()
-# The msquic transport is gone, so the socketless QUIC backends (picoquic /
-# ngtcp2) are the only QUIC in the tree and none of them carries the old
-# dedicated-socket P2P negotiation adapter.
-target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC=0 UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET=0)
+# The msquic transport and its dedicated-socket adapter are gone, so there is no
+# P2P QUIC switch to flip: QUIC availability is exactly "a QUIC backend is
+# compiled in" (UVPP_PICOQUIC / UVPP_NGTCP2), see UVPP_HAS_PICOQUIC/NGTCP2.
 if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_TCP AND UVPP_TLS)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_TCP=1)
 else()
@@ -2350,6 +2349,57 @@ endif()
 # consumer always sees a binary 0/1 value from exactly one switch - never an
 # undefined macro that silently evaluates to 0 in some places and to "not
 # configured" in others.
+# ---------------------------------------------------------------------------
+# Derived gates must never degrade silently.
+#
+# A handful of public features are only meaningful on top of another one
+# (`UVPP_P2P_CRYPTO` needs a crypto provider, `UVPP_P2P_KCP` needs KCP plus a
+# UDP transport, ...). Those gates stay derived rather than becoming duplicate
+# options, but they have to say out loud when a requested feature cannot exist
+# in this configuration. FATAL_ERROR is deliberately not used: the shipped
+# defaults are themselves combinations (`UVPP_P2P_TCP=ON` with `UVPP_TLS=OFF`),
+# so hard-failing would break a plain `cmake ..`.
+# ---------------------------------------------------------------------------
+function(_uvpp_note_dropped option reason)
+  message(STATUS "uvpp: ${option}=ON was dropped: ${reason}")
+endfunction()
+
+if(UVPP_P2P_CRYPTO AND NOT UVPP_P2P_NEGOTIATION)
+  _uvpp_note_dropped(UVPP_P2P_CRYPTO "needs UVPP_P2P_NEGOTIATION=ON")
+endif()
+if(UVPP_P2P_CRYPTO AND NOT (UVPP_TLS OR UVPP_FILTER_CRYPTO))
+  _uvpp_note_dropped(UVPP_P2P_CRYPTO "needs UVPP_TLS=ON or UVPP_FILTER_CRYPTO=ON")
+endif()
+if(UVPP_P2P_PROTOBUF_WIRE AND NOT UVPP_P2P_NEGOTIATION)
+  _uvpp_note_dropped(UVPP_P2P_PROTOBUF_WIRE "needs UVPP_P2P_NEGOTIATION=ON")
+endif()
+if(UVPP_P2P_UDP AND NOT UVPP_P2P_NEGOTIATION)
+  _uvpp_note_dropped(UVPP_P2P_UDP "needs UVPP_P2P_NEGOTIATION=ON")
+endif()
+if(UVPP_P2P_MULTI_SOCKET AND NOT (UVPP_P2P_NEGOTIATION AND UVPP_P2P_UDP))
+  _uvpp_note_dropped(UVPP_P2P_MULTI_SOCKET "needs UVPP_P2P_NEGOTIATION=ON and UVPP_P2P_UDP=ON")
+endif()
+if(UVPP_P2P_KCP AND NOT (UVPP_P2P_NEGOTIATION AND UVPP_P2P_UDP AND UVPP_KCP
+                         AND UVPP_KCP_CONV_MIGRATION))
+  _uvpp_note_dropped(UVPP_P2P_KCP
+    "needs UVPP_P2P_NEGOTIATION=ON, UVPP_P2P_UDP=ON, UVPP_KCP=ON and UVPP_KCP_CONV_MIGRATION=ON")
+endif()
+if(UVPP_KCP_FEC AND NOT (UVPP_P2P_NEGOTIATION AND UVPP_P2P_UDP AND UVPP_P2P_KCP
+                         AND UVPP_KCP AND UVPP_KCP_CONV_MIGRATION))
+  _uvpp_note_dropped(UVPP_KCP_FEC
+    "needs UVPP_P2P_KCP=ON (which needs P2P UDP plus a migratable KCP)")
+endif()
+if(UVPP_P2P_TCP AND NOT UVPP_TLS)
+  _uvpp_note_dropped(UVPP_P2P_TCP "needs UVPP_TLS=ON (P2P TCP is TLS-only)")
+endif()
+foreach(_uvpp_store_plugin UVPP_PLUGIN_STORE_MEMORY UVPP_PLUGIN_STORE_SQLITE
+                           UVPP_PLUGIN_STORE_SQLCIPHER)
+  if(${_uvpp_store_plugin} AND NOT UVPP_STORE)
+    _uvpp_note_dropped(${_uvpp_store_plugin} "needs UVPP_STORE=ON")
+  endif()
+endforeach()
+# UVPP_WIRE_PROTOBUF already reports itself when UVPP_PROTOBUF is off, above.
+
 set(UVPP_FEATURE_MACROS
   UVPP_HAS_CONFIG
   UVPP_HAS_CRYPTO
@@ -2370,8 +2420,6 @@ set(UVPP_FEATURE_MACROS
   UVPP_HAS_P2P_MULTI_SOCKET
   UVPP_HAS_P2P_NEGOTIATION
   UVPP_HAS_P2P_PROTOBUF_WIRE
-  UVPP_HAS_P2P_QUIC
-  UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET
   UVPP_HAS_P2P_RELAY
   UVPP_HAS_P2P_TCP
   UVPP_HAS_P2P_UDP

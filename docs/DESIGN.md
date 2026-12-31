@@ -4918,8 +4918,10 @@ RFC 9000 §14.1 要求客户端 Initial 至少补齐到 1200，任何合规栈�
 IPv6 最小路径（1280 - 48 = 1232）。cap < 1200 时 `Attach()` 直接 `UV_EINVAL` fail closed，不静默
 clamp。安全模式拒绝 `kPlain`/`kPlainTag`（`UV_EACCES`）；自动生成并校验 CID/SCID/reset
 token；`Connect()` 要求后端确认 TLS 1.3；`Migrate()` 失败立即 `backend->Rollback()` 并计数，不丢旧路径。
-msquic 没有外部 socket 注入接口：默认构型只启用可共享 socket 的回调后端，`UVPP_P2P_QUIC_DEDICATED_SOCKET`
-（默认 OFF）仅作显式专用端口 opt-in，不在默认路径静默拆双端口。
+msquic 没有外部 socket 注入接口，因此它连同专用端口 opt-in（`UVPP_P2P_QUIC_DEDICATED_SOCKET`）已从树里
+删除：现存 picoquic / ngtcp2 两个后端都可注入 socket，只有共用主 socket 一条路径，不存在"默认构型要
+悄悄拆双端口"的问题。QUIC 可用性等于"编进了某个后端"，见 `UVPP_HAS_PICOQUIC` / `UVPP_HAS_NGTCP2` 与
+`transport::IsCompiledIn(Kind::kQuic)`。
 
 **链路质量与滞回状态机**：`ClassifyP2pLinkQuality` 按 loss/jitter 四档划分；控制器只做纯计算
 （调用方传单调毫秒时间，便于测试与重放）。任何切换至少驻留 5s；KCP 回 QUIC 需要连续 10s 优质；

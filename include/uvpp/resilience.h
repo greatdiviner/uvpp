@@ -8,7 +8,9 @@
 
 #include <uvpp/resilience/bandwidth_estimator.h>
 #include <uvpp/resilience/circuit_breaker.h>
+#if UVPP_HAS_FEC
 #include <uvpp/resilience/fec.h>
+#endif  // UVPP_HAS_FEC
 #include <uvpp/resilience/probe.h>
 #include <uvpp/resilience/quality.h>
 #include <uvpp/resilience/rate_limit.h>

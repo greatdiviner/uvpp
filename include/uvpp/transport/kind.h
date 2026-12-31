@@ -5,6 +5,7 @@
 #pragma once
 
 #include <uvpp/core/export.h>
+#include <uvpp/features.h>
 
 #include <cstdint>
 
@@ -25,6 +26,24 @@ enum class Kind : std::uint8_t {
   kWs = 5,
   kP2p = 6,
 };
+
+/// Whether this build actually compiled `kind` in.
+///
+/// The enumerators are deliberately never removed - their numeric values are
+/// part of the routing/metric contract and `-DUVPP_KCP=OFF` must not renumber
+/// them. What changes is availability: `IsCompiledIn(Kind::kKcp)` is `false` in
+/// a build without KCP, so a route that asks for it is a caller bug, not a
+/// runtime "not supported" surprise.
+constexpr bool IsCompiledIn(Kind kind) noexcept {
+  switch (kind) {
+    case Kind::kKcp:
+      return UVPP_HAS_KCP != 0;
+    case Kind::kQuic:
+      return (UVPP_HAS_PICOQUIC || UVPP_HAS_NGTCP2) != 0;
+    default:
+      return true;
+  }
+}
 
 /// Stable lowercase spelling used in logs and metric labels.
 UVPP_API const char* KindName(Kind kind) noexcept;

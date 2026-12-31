@@ -888,18 +888,6 @@ UVPP_TEST(p2p_transport, single_udp_socket_dispatches_quic_and_kcp) {
   }));
 }
 
-UVPP_TEST(p2p_transport, quic_dedicated_socket_opt_in_is_compile_time_flag) {
-  // Default build: shared UDP socket is the only path; a dedicated port is only
-  // available through the explicit UVPP_P2P_QUIC_DEDICATED_SOCKET build opt-in.
-  const bool opt_in =
-#if UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET
-      true;
-#else
-      false;
-#endif
-  (void)opt_in;
-  CHECK(kP2pQuicCidBytes == 8 && kP2pQuicResetTokenBytes == 16);
-}
 #endif
 
 UVPP_TEST(p2p_transport, direct_public_tcp_fastpath_eligibility_fallback_and_adapter) {
