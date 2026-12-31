@@ -805,7 +805,7 @@ bool PushCoordinator::HandleAckPacket(std::string_view peer_id, const wire::Ack&
 // Redis implementations (UVPP_HAS_REDIS=1 only)
 // ---------------------------------------------------------------------------
 
-#if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#if UVPP_HAS_REDIS
 
 RedisPushRouteResolver::RedisPushRouteResolver(std::shared_ptr<RedisCommandExecutor> executor,
                                                PushDeliveryKeys keys)

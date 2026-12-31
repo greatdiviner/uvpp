@@ -23,7 +23,7 @@ class Loop;
 class DtlsContext;
 class DtlsSession;
 
-#if defined(UVPP_HAS_DTLS) && UVPP_HAS_DTLS
+#if UVPP_HAS_DTLS
 
 inline constexpr bool kDtlsEnabled = true;
 

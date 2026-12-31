@@ -14,7 +14,7 @@
 #include <uvpp/core/detail/sha256_accel.h>
 #include <uvpp/core/detail/sha256_scalar.h>
 
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 #endif
@@ -194,7 +194,7 @@ class Xxh64Hasher final : public Hasher {
   std::size_t buffered_ = 0;
 };
 
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
 /// 一次性 SHA-256 走低层 API 的长度上限。见 `Digest()` 里的实测交叉点。
 constexpr std::size_t kSha256LowLevelMax = 64u * 1024u;
 
@@ -355,7 +355,7 @@ Result<std::unique_ptr<Hasher>> Create(Algorithm algorithm) {
 }
 
 Result<std::string> Digest(Algorithm algorithm, std::span<const std::byte> data) {
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
   // One-shot SHA-256 按长度择实现（同机单核实测，warm buffer，3 轮取最小）：
   //   64 B  low 98.6 ns / EVP 323.2 ns（3.3x）   4 KiB  2386 / 2633（1.10x）
   //   16 KiB 9369 / 9669（1.03x）                 64 KiB 37286 / 37511（1.01x）
@@ -373,7 +373,7 @@ Result<std::string> Digest(Algorithm algorithm, std::span<const std::byte> data)
     return std::string(reinterpret_cast<const char*>(out), sizeof out);
   }
 #endif
-#if !defined(UVPP_HAS_CRYPTO)
+#if !UVPP_HAS_CRYPTO
   if (algorithm == Algorithm::kSha256) {
     detail::sha256_accel::InstallAccel();
     unsigned char out[detail::kSha256DigestSize];

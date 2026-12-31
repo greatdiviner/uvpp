@@ -13,8 +13,8 @@
 namespace uvpp {
 namespace p2p {
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION && \
-    defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
+#if UVPP_HAS_P2P_NEGOTIATION && \
+    UVPP_HAS_TRANSPORT_METRICS
 
 /// Returns a callback that folds P2P events into one fixed tag bucket of
 /// ScenarioMetrics.  No IP, peer id, tenant or other high-cardinality value is

@@ -19,7 +19,7 @@
 namespace uvpp {
 namespace integrations {
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 namespace {
 
@@ -68,7 +68,7 @@ Result<std::shared_ptr<S3Client>> S3Client::Create(std::shared_ptr<http::Client>
   if (!parsed) return Error(parsed.error());
   Url endpoint = std::move(*parsed);
   if (endpoint.path.size() > 1) return Error(UV_EINVAL);  // v1: no endpoint path prefix
-#if !defined(UVPP_HAS_TLS)
+#if !UVPP_HAS_TLS
   if (endpoint.secure()) return Error(UV_ENOTSUP);
 #endif
   endpoint.path = "/";

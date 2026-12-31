@@ -13,7 +13,7 @@
 
 #include <uvpp/p2p/p2p_transport.h>
 
-#if defined(UVPP_HAS_PICOQUIC) && UVPP_HAS_PICOQUIC
+#if UVPP_HAS_PICOQUIC
 
 #include <uvpp/core/loop.h>
 #include <uvpp/core/stream.h>

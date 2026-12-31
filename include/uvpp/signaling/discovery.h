@@ -26,7 +26,7 @@
 #include <string_view>
 #include <vector>
 
-#if defined(UVPP_HAS_DISCOVERY) && UVPP_HAS_DISCOVERY
+#if UVPP_HAS_DISCOVERY
 
 namespace uvpp {
 
@@ -114,7 +114,7 @@ class UVPP_API CallbackNodeProvider final : public NodeProvider {
   FetchFn fetch_;
 };
 
-#if defined(UVPP_HAS_DNS) && UVPP_HAS_DNS
+#if UVPP_HAS_DNS
 /// DNS-backed provider: resolves one host name through the existing uvpp DNS
 /// pipeline and exposes every returned address as a node.  Requires DNS to be
 /// compiled in; otherwise this class is not declared.

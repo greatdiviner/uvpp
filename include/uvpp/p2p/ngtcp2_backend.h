@@ -20,7 +20,7 @@
 
 #include <uvpp/p2p/p2p_transport.h>
 
-#if defined(UVPP_HAS_NGTCP2) && UVPP_HAS_NGTCP2
+#if UVPP_HAS_NGTCP2
 
 #include <uvpp/core/loop.h>
 #include <uvpp/core/stream.h>

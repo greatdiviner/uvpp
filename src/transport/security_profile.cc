@@ -73,7 +73,7 @@ SecurityProfileOptions SecurityProfileOptions::MutualTlsServer(
 namespace {
 
 Result<std::shared_ptr<TlsContext>> BuildContext(const SecurityProfileOptions& options) {
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
   const bool server = options.mode == SecurityMode::kTlsServer ||
                       options.mode == SecurityMode::kMtlsServer;
   const bool mtls = options.mode == SecurityMode::kMtlsClient ||
@@ -189,7 +189,7 @@ Result<void> SecurityProfile::RotateCertificate(std::string certificate_pem,
 
 Result<SecurityReport> SecurityProfile::CheckExpiry(int warning_days_override,
                                                     std::int64_t now_unix) const {
-#if !defined(UVPP_HAS_TLS)
+#if !UVPP_HAS_TLS
   (void)warning_days_override;
   (void)now_unix;
   return Error(UV_ENOTSUP);

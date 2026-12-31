@@ -16,7 +16,7 @@
 #include <uvpp/transport/context.h>
 #include <uvpp/transport/manager.h>
 #include <uvpp/transport/metrics.h>
-#if defined(UVPP_HAS_RPC) && UVPP_HAS_RPC
+#if UVPP_HAS_RPC
 #include <uvpp/rpc/rpc.h>
 #endif
 
@@ -25,8 +25,8 @@
 
 using namespace std::chrono_literals;
 
-#if defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
-#if defined(UVPP_HAS_METRICS) && UVPP_HAS_METRICS
+#if UVPP_HAS_TRANSPORT_METRICS
+#if UVPP_HAS_METRICS
 
 namespace {
 
@@ -332,7 +332,7 @@ UVPP_TEST(observability, scenario_wired_to_connection_manager_and_mock_stream) {
 }
 
 
-#if defined(UVPP_HAS_RPC) && UVPP_HAS_RPC
+#if UVPP_HAS_RPC
 namespace {
 
 uvpp::Task<uvpp::Result<std::string>> SlowRpcHandler(std::string_view /*method*/,

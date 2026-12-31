@@ -32,8 +32,8 @@ class Loop;
 
 namespace p2p {
 
-#if defined(UVPP_HAS_P2P_MULTI_SOCKET) && UVPP_HAS_P2P_MULTI_SOCKET && \
-    defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP
+#if UVPP_HAS_P2P_MULTI_SOCKET && \
+    UVPP_HAS_P2P_UDP
 
 inline constexpr bool kP2pMultiSocketEnabled = true;
 inline constexpr std::size_t kP2pSocketGroupDefaultMaxSockets = 8;

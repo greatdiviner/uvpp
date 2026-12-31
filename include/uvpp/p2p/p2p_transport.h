@@ -22,7 +22,7 @@
 #include <uvpp/core/stream.h>
 #include <uvpp/core/task.h>
 
-#if defined(UVPP_HAS_DNS) && UVPP_HAS_DNS && defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_DNS && UVPP_HAS_TLS
 #include <uvpp/transport/dialer.h>
 #include <uvpp/transport/tls.h>
 #endif
@@ -40,7 +40,7 @@
 namespace uvpp {
 namespace p2p {
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
 
 // ---------------------------------------------------------------------------
 // Link quality + adaptive mode switching
@@ -297,10 +297,10 @@ class UVPP_API DataTransport {
 // KCP data transport adapter
 // ---------------------------------------------------------------------------
 
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP && \
-    defined(UVPP_HAS_KCP) && UVPP_HAS_KCP && \
-    defined(UVPP_HAS_P2P_KCP) && UVPP_HAS_P2P_KCP && \
-    defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#if UVPP_HAS_P2P_UDP && \
+    UVPP_HAS_KCP && \
+    UVPP_HAS_P2P_KCP && \
+    UVPP_HAS_KCP_CONV_MIGRATION
 
 struct UVPP_API KcpDataOptions {
   P2pKcpOptions kcp{};
@@ -457,7 +457,7 @@ class UVPP_API QuicBackend {
 };
 
 
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP
+#if UVPP_HAS_P2P_UDP
 
 class UVPP_API QuicDataTransport final : public DataTransport,
                                             public std::enable_shared_from_this<QuicDataTransport> {
@@ -558,7 +558,7 @@ UVPP_API Task<DirectTcpResult> TryP2pDirectTcp(const DirectTcpOptions& options,
                                                   TcpDialFn dialer,
                                                   CancelToken token = {});
 
-#if defined(UVPP_HAS_DNS) && UVPP_HAS_DNS && defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_DNS && UVPP_HAS_TLS
 /// Ready-made dialer helper: TCP dial through |dialer| then TLS handshake with
 /// |tls| (hostname verification/SNI come from the context).  Injectable into
 /// TryP2pDirectTcp().

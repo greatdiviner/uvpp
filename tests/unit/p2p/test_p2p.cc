@@ -28,7 +28,9 @@ namespace {
 
 using uvpp::CancelToken;
 using uvpp::Endpoint;
+#if UVPP_HAS_KCP
 using uvpp::KcpStream;
+#endif  // UVPP_HAS_KCP
 using uvpp::Loop;
 using uvpp::LoopThread;
 using uvpp::Result;
@@ -77,7 +79,9 @@ UVPP_TEST(p2p, create_binds_one_port) {
     CHECK_TRUE(socket->port() != 0);
     CHECK_TRUE(socket->local_endpoint().valid());
     CHECK_TRUE(socket->stats().datagrams == 0);
+#if UVPP_HAS_KCP
     CHECK_EQ(socket->session_count(), std::size_t{0});
+#endif
   });
   if (socket != nullptr) {
     thread.RunInLoopSync([&]() { socket.reset(); });
@@ -211,6 +215,7 @@ UVPP_TEST(p2p, stun_behaviour_on_shared_socket) {
 
 // --- KCP on the same socket --------------------------------------------------
 
+#if UVPP_HAS_KCP
 struct KcpState {
   std::shared_ptr<Socket>* server = nullptr;
   std::shared_ptr<Socket>* client = nullptr;
@@ -260,7 +265,6 @@ Task<void> KcpScenario(KcpState* state) {
   co_return;
 }
 
-#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
 UVPP_TEST(p2p, kcp_dial_and_accept_on_one_port) {
   LoopThread thread("p2p-kcp");
   thread.Start();
@@ -337,6 +341,7 @@ UVPP_TEST(p2p, kcp_dial_and_accept_on_one_port) {
 }
 #endif  // UVPP_HAS_KCP
 
+#if UVPP_HAS_KCP
 struct AcceptGuardState {
   std::shared_ptr<Socket>* socket = nullptr;
   uvpp_test::Cell<int>* status = nullptr;
@@ -370,6 +375,7 @@ UVPP_TEST(p2p, accept_without_server_mode_fails_fast) {
   thread.Stop();
   thread.Join();
 }
+#endif  // UVPP_HAS_KCP
 
 // --- NAT-PMP on the same socket ---------------------------------------------
 

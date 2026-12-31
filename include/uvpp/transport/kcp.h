@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <uvpp/features.h>
+
+#if UVPP_HAS_KCP
+
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>
 #include <uvpp/transport/kcp_wire.h>
@@ -236,3 +240,5 @@ class UVPP_API KcpConn {
 };
 
 }  // namespace uvpp
+
+#endif  // UVPP_HAS_KCP

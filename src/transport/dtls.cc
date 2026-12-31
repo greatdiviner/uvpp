@@ -3,7 +3,7 @@
 
 #include <uvpp/transport/dtls.h>
 
-#if defined(UVPP_HAS_DTLS) && UVPP_HAS_DTLS
+#if UVPP_HAS_DTLS
 
 #include <algorithm>
 #include <chrono>

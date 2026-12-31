@@ -205,7 +205,7 @@ Task<Result<DialResult>> Router::Dial(std::vector<Route> routes, CancelToken tok
       std::shared_ptr<Stream> stream;
       int error = 0;
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
       if (route.kind == Kind::kTcp || route.kind == Kind::kKcp) {
         if (!impl.client) {
           StreamClientOptions client_options;
@@ -222,7 +222,7 @@ Task<Result<DialResult>> Router::Dial(std::vector<Route> routes, CancelToken tok
 #endif
       if (error == 0) {
         if (route.kind == Kind::kTcp) {
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
           auto dialed = co_await impl.client->DialEndpoint(route.endpoint, wait);
           if (dialed) {
             stream = dialed->stream;
@@ -244,7 +244,7 @@ Task<Result<DialResult>> Router::Dial(std::vector<Route> routes, CancelToken tok
           }
 #endif
         } else if (route.kind == Kind::kKcp) {
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_KCP
           KcpOptions kcp_options;
           kcp_options.conv = impl.options.kcp_conv;
           SocketOptions socket_options;
@@ -256,7 +256,8 @@ Task<Result<DialResult>> Router::Dial(std::vector<Route> routes, CancelToken tok
             error = dialed.error();
           }
 #else
-          error = UV_ENOTSUP;
+          // KCP is not compiled into this build, so there is no session to dial.
+          error = UV_EINVAL;
 #endif
         } else if (route.kind == Kind::kQuic) {
           // msquic transport removed; QUIC routes are not dialable here.

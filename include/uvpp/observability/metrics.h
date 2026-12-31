@@ -18,7 +18,7 @@
 #include <string>
 #include <vector>
 
-#if !defined(UVPP_HAS_METRICS)
+#if !UVPP_HAS_METRICS
 #define UVPP_HAS_METRICS 1
 #endif
 

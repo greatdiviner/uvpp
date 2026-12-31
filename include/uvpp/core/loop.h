@@ -304,13 +304,13 @@ class UVPP_API Loop {
   std::shared_ptr<Prepare> MakePrepare(std::function<void()> callback, int* error = nullptr);
   std::shared_ptr<Check> MakeCheck(std::function<void()> callback, int* error = nullptr);
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
   /// Asynchronous DNS resolver bound to this loop (see uvpp/platform/resolve.h).
   /// Only available when the library was built with -DUVPP_DNS=ON (default).
   std::shared_ptr<Resolver> MakeResolver(int* error = nullptr);
 #endif
 
-#if defined(UVPP_HAS_FS)
+#if UVPP_HAS_FS
   /// Asynchronous filesystem access bound to this loop (see uvpp/platform/fs.h).
   /// Only available when the library was built with -DUVPP_FS=ON (default).
   std::shared_ptr<Fs> MakeFs(int* error = nullptr);

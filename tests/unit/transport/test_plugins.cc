@@ -115,7 +115,7 @@ Task<void> RunServerStatus(std::shared_ptr<uvpp::rpc::Server> server, std::atomi
 
 }  // namespace
 
-#if defined(UVPP_HAS_DISCOVERY) && UVPP_HAS_DISCOVERY
+#if UVPP_HAS_DISCOVERY
 
 namespace {
 
@@ -258,7 +258,7 @@ UVPP_TEST(plugins, discovery_refresh_version_validation_observers_and_cancel) {
   thread.Join();
 }
 
-#if defined(UVPP_HAS_DNS) && UVPP_HAS_DNS
+#if UVPP_HAS_DNS
 namespace {
 
 Task<void> DnsDiscoveryScript(uvpp::Resolver* resolver, ScriptOut* out) {
@@ -316,7 +316,7 @@ UVPP_TEST(plugins, discovery_dns_provider_resolves_localhost) {
 
 #endif  // UVPP_HAS_DISCOVERY
 
-#if defined(UVPP_HAS_TAP) && UVPP_HAS_TAP
+#if UVPP_HAS_TAP
 
 namespace {
 
@@ -424,7 +424,7 @@ UVPP_TEST(plugins, tap_pass_through_sampling_budget_errors_and_tag_filter) {
 
 #endif  // UVPP_HAS_TAP
 
-#if defined(UVPP_HAS_SIGNAL_CHANNEL) && UVPP_HAS_SIGNAL_CHANNEL
+#if UVPP_HAS_SIGNAL_CHANNEL
 
 namespace {
 
@@ -583,7 +583,7 @@ UVPP_TEST(plugins, channel_datagram_udp_send_receive_drop_and_close) {
 
 #endif  // UVPP_HAS_SIGNAL_CHANNEL
 
-#if defined(UVPP_HAS_RPC) && UVPP_HAS_RPC
+#if UVPP_HAS_RPC
 
 namespace {
 
@@ -893,7 +893,7 @@ Task<void> TcpCancelScript(ScriptOut* out, SlowState* slow) {
   out->done.store(1, std::memory_order_release);
 }
 
-#if defined(UVPP_HAS_TRANSPORT_ADAPTERS) && UVPP_HAS_TRANSPORT_ADAPTERS
+#if UVPP_HAS_TRANSPORT_ADAPTERS
 struct P2pPumpState {
   std::deque<std::vector<std::byte>> to_a;
   std::deque<std::vector<std::byte>> to_b;
@@ -1046,7 +1046,7 @@ UVPP_TEST(plugins, rpc_tcp_timeout_and_cancel_propagate_to_slow_handler) {
   thread.Join();
 }
 
-#if defined(UVPP_HAS_TRANSPORT_ADAPTERS) && UVPP_HAS_TRANSPORT_ADAPTERS
+#if UVPP_HAS_TRANSPORT_ADAPTERS
 UVPP_TEST(plugins, rpc_p2p_mux_stream_echo_and_cancel_propagation) {
   uvpp::LoopThread thread("uvpp.plugins.rpc.p2p");
   CHECK_EQ(thread.Start(), 0);

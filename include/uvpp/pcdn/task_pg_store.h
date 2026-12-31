@@ -20,7 +20,7 @@
 
 #include <uvpp/core/export.h>
 
-#if defined(UVPP_HAS_POSTGRES) && UVPP_HAS_POSTGRES
+#if UVPP_HAS_POSTGRES
 
 #include <uvpp/pcdn/deploy_dispatcher.h>
 #include <uvpp/store/postgres/pg_pool.h>

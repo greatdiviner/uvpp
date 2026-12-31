@@ -24,7 +24,7 @@
 
 namespace uvpp {
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 /// How a dial decides when to give up and how to spread its attempts.
 struct UVPP_API DialOptions {

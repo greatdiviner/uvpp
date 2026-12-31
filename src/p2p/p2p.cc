@@ -5,6 +5,7 @@
 #include <uvpp/p2p/p2p.h>
 
 #include <uvpp/core/hash.h>
+#include <uvpp/transport/udp.h>
 #include <uvpp/resilience/rate_limit.h>
 
 #include <algorithm>
@@ -123,10 +124,12 @@ struct Socket::Impl {
   /// drops what is not its answer. Dropping is safe because the alternative - putting it
   /// back - would let a flood of foreign packets starve the real answer.
   std::shared_ptr<Channel<Inbox>> inbox;
+#if UVPP_HAS_KCP
   std::map<std::uint64_t, std::weak_ptr<KcpStream>> sessions;
   std::shared_ptr<Channel<std::shared_ptr<KcpStream>>> accept;
   bool server_mode = false;
   KcpOptions server_config;
+#endif  // UVPP_HAS_KCP
   Endpoint gateway;
   bool gateway_resolved = false;
   Stats stats;
@@ -145,7 +148,9 @@ struct Socket::Impl {
 
   void Dispatch(const Endpoint& from, std::string_view data);
   Result<Endpoint> ResolveGateway();
+#if UVPP_HAS_KCP
   void Forget(std::uint64_t conv) { sessions.erase(conv); }
+#endif  // UVPP_HAS_KCP
 
   Task<Result<StunReply>> StunExchange(const Endpoint& to, const stun::Message& request,
                                        std::chrono::milliseconds timeout, int attempts,
@@ -174,7 +179,7 @@ struct Socket::Impl {
                                         std::chrono::milliseconds timeout, int attempts,
                                         CancelToken token);
   std::shared_ptr<nat::PortMapper> port_mapper;
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
   std::optional<P2pCandidate> mapping_candidate;
 #endif
   std::function<void(const nat::MappingLostEvent&)> mapping_lost_callback;
@@ -212,7 +217,7 @@ void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
     (void)inbox->TrySend(std::move(box));
     return;
   }
-#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
+#if UVPP_HAS_KCP
   // 3. KCP: 64-bit conv in the first eight bytes, little endian (v2 wire order).
   if (data.size() < 8) {
     ++stats.unknown;
@@ -252,11 +257,11 @@ void Socket::Impl::Dispatch(const Endpoint& from, std::string_view data) {
   (void)session->Feed(std::span<const std::uint8_t>(bytes, data.size()), from);
   (void)accept->TrySend(session);
 #else
-  // Trim build (`-DUVPP_KCP=OFF`): no KCP session table exists, so a KCP-shaped
-  // datagram is just another unclassified packet.
+  // KCP is compiled out of this build: a datagram that matched nothing above is
+  // just an unclassified packet.
   ++stats.unknown;
   (void)AllowUnclassified();
-#endif
+#endif  // UVPP_HAS_KCP
 }
 
 Result<Endpoint> Socket::Impl::ResolveGateway() {
@@ -662,7 +667,9 @@ Result<std::shared_ptr<Socket>> Socket::Create(Loop* loop, Options options) {
     return Error(UV_EADDRNOTAVAIL);
   }
   impl->inbox = std::make_shared<Channel<Inbox>>(kInboxDepth);
+#if UVPP_HAS_KCP
   impl->accept = std::make_shared<Channel<std::shared_ptr<KcpStream>>>(std::max<std::size_t>(1, impl->options.backlog));
+#endif  // UVPP_HAS_KCP
   if (impl->options.unknown_rate_per_second > 0.0) {
     const double burst = impl->options.unknown_burst > 0.0
                              ? impl->options.unknown_burst
@@ -699,6 +706,7 @@ Loop* Socket::loop() const noexcept { return impl_->loop; }
 
 Stats Socket::stats() const { return impl_->stats; }
 
+#if UVPP_HAS_KCP
 std::size_t Socket::session_count() const {
   std::size_t live = 0;
   for (const auto& [conv, weak] : impl_->sessions) {
@@ -709,7 +717,9 @@ std::size_t Socket::session_count() const {
   }
   return live;
 }
+#endif  // UVPP_HAS_KCP
 
+#if UVPP_HAS_KCP
 Task<Result<std::shared_ptr<KcpStream>>> Socket::DialKcp(Endpoint peer, KcpOptions config,
                                                         CancelToken token) {
   if (!peer.valid()) {
@@ -742,7 +752,6 @@ Task<Result<std::shared_ptr<KcpStream>>> Socket::DialKcp(Endpoint peer, KcpOptio
   if (conv == 0) {
     co_return Error(UV_EAGAIN);
   }
-#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
   std::shared_ptr<KcpStream> session = KcpStream::Adopt(impl_->socket, peer, config, conv);
   if (!session) {
     co_return Error(UV_ENOMEM);
@@ -750,16 +759,11 @@ Task<Result<std::shared_ptr<KcpStream>>> Socket::DialKcp(Endpoint peer, KcpOptio
   impl_->sessions.emplace(conv, std::weak_ptr<KcpStream>(session));
   ++impl_->stats.kcp_sessions;
   co_return session;
-#else
-  // Trim build (`-DUVPP_KCP=OFF`): keep the signature, fail closed.
-  (void)config;
-  (void)conv;
-  co_return Error(UV_ENOTSUP);
-#endif
 }
+#endif  // UVPP_HAS_KCP
 
+#if UVPP_HAS_KCP
 void Socket::SetKcpServer(KcpOptions config, std::size_t backlog) {
-#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
   impl_->server_mode = true;
   impl_->server_config = std::move(config);
   if (backlog != 0 && backlog != impl_->options.backlog) {
@@ -776,14 +780,11 @@ void Socket::SetKcpServer(KcpOptions config, std::size_t backlog) {
     }
     impl_->accept = std::move(fresh);
   }
-#else
-  // Trim build (`-DUVPP_KCP=OFF`): nothing can be accepted, so do not pretend.
-  (void)config;
-  (void)backlog;
-#endif
 }
+#endif  // UVPP_HAS_KCP
 
 
+#if UVPP_HAS_KCP
 Task<Result<std::shared_ptr<KcpStream>>> Socket::AcceptKcp(CancelToken token) {
   if (token.cancelled()) {
     co_return Error(UV_ECANCELED);
@@ -793,17 +794,13 @@ Task<Result<std::shared_ptr<KcpStream>>> Socket::AcceptKcp(CancelToken token) {
     // come. `SetKcpServer` is the fix, so say what is missing.
     co_return Error(UV_EINVAL);
   }
-#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
   UVPP_TRY(session, co_await impl_->accept->Recv(token));
   if (!*session) {
     co_return Error(UV_EOF);
   }
   co_return *session;
-#else
-  // Trim build (`-DUVPP_KCP=OFF`): `SetKcpServer` never enables server mode.
-  co_return Error(UV_ENOTSUP);
-#endif
 }
+#endif  // UVPP_HAS_KCP
 
 Task<Result<Endpoint>> Socket::ExternalAddress(std::chrono::milliseconds timeout, CancelToken token) {
   const std::string wire = nat::PmpEncodeAddressQuery();
@@ -973,7 +970,7 @@ Task<Result<nat::MappingLease>> Socket::MapPortAuto(nat::PortMappingRequest requ
   options.on_mapping_updated = [weak_sock, user_updated,
                                 pinhole_local](const nat::MappingLease& lease) {
     if (auto self = weak_sock.lock()) {
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
       auto candidate = lease.pinhole ? BuildPinholeCandidate(lease, pinhole_local, 1)
                                      : BuildMappingCandidate(lease, 1);
       if (candidate) {
@@ -989,7 +986,7 @@ Task<Result<nat::MappingLease>> Socket::MapPortAuto(nat::PortMappingRequest requ
   };
   options.on_mapping_lost = [weak_sock, user_lost](const nat::MappingLostEvent& event) {
     if (auto self = weak_sock.lock()) {
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
       self->impl_->mapping_candidate.reset();
 #endif
       if (self->impl_->mapping_lost_callback) {
@@ -1006,7 +1003,7 @@ Task<Result<nat::MappingLease>> Socket::MapPortAuto(nat::PortMappingRequest requ
   }
   impl_->port_mapper = *mapper_result;
   auto mapped = co_await impl_->port_mapper->Map(std::move(request), token);
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
   if (mapped) {
     auto candidate = mapped->pinhole ? BuildPinholeCandidate(*mapped, pinhole_local, 1)
                                      : BuildMappingCandidate(*mapped, 1);
@@ -1031,13 +1028,13 @@ Task<Result<void>> Socket::ReleasePortMapping(CancelToken token) {
     co_return Result<void>{};
   }
   auto released = co_await impl_->port_mapper->Release(token);
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
   impl_->mapping_candidate.reset();
 #endif
   co_return released;
 }
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
 std::optional<P2pCandidate> Socket::port_mapping_candidate() const {
   return impl_->mapping_candidate;
 }

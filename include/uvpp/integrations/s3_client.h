@@ -21,7 +21,7 @@
 #include <string_view>
 #include <utility>
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 #include <uvpp/web/http_client.h>
 #endif
 
@@ -53,7 +53,7 @@ struct S3Options {
   std::shared_ptr<metrics::MetricSink> sink;
 };
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 /// S3 over `http::Client`: no socket of its own, no XML dependency, no retries.
 ///

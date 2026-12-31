@@ -4,7 +4,7 @@
 
 #include <uvpp/p2p/ngtcp2_backend.h>
 
-#if defined(UVPP_HAS_NGTCP2) && UVPP_HAS_NGTCP2
+#if UVPP_HAS_NGTCP2
 
 #include <uvpp/core/go.h>  // detail::ParkNode: the parking shape every awaiter uses
 #include <uvpp/core/timer.h>

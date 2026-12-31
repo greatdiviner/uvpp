@@ -676,7 +676,7 @@ Task<void> Server::ServeConnection(std::shared_ptr<Stream> raw) {
     }
   }
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
   if (options_.tls) {
     int error = 0;
     std::shared_ptr<TlsStream> tls = TlsStream::Create(stream, options_.tls, &error);
@@ -1006,7 +1006,7 @@ Task<void> Server::ServeConnection(std::shared_ptr<Stream> raw) {
     (void)drained;
     if (error_close) co_await DrainInboundErrorClose(stream);
     if (stream->IsOpen()) {
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
       // TLS 优雅关闭：先发 close_notify 并刷出，再 FIN（T-06 / S-11）。
       if (dynamic_cast<TlsStream*>(stream.get()) != nullptr) {
         auto notified = co_await stream->Shutdown();

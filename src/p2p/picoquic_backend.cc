@@ -4,7 +4,7 @@
 
 #include <uvpp/p2p/picoquic_backend.h>
 
-#if defined(UVPP_HAS_PICOQUIC) && UVPP_HAS_PICOQUIC
+#if UVPP_HAS_PICOQUIC
 
 #include <uvpp/core/go.h>  // detail::ParkNode: the parking shape every awaiter uses
 #include <uvpp/core/timer.h>

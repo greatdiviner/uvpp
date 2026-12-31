@@ -5,11 +5,11 @@
 #include <uvpp/config/redis_cache.h>
 
 #include <uvpp/config/options.h>
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 #include <uvpp/config/wire_proto.h>
 #endif
 
-#if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#if UVPP_HAS_REDIS
 #include <uvpp/store/redis/redis_client.h>
 #include <uvpp/store/redis/redis_resp.h>
 #endif
@@ -29,7 +29,7 @@ constexpr std::uint32_t kDocTtlMs = 10 * 60 * 1000;     // 文档 10 分钟自�
 // 公开的 EncodeCacheValue/DecodeCacheValue 保持旧文本契约不变（有测试直接钉它）。
 // ---------------------------------------------------------------------------
 
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 constexpr bool kWireProto = true;
 #else
 constexpr bool kWireProto = false;
@@ -38,7 +38,7 @@ constexpr bool kWireProto = false;
 /// 写投影用：WIRE=ON 时只有 protobuf 新编码（带 0x00 前缀），失败返回错误、调用方跳过这次投影写；
 /// WIRE=OFF 时写旧文本。5.92.0 起不再"失败退回旧文本"——旧文本已没人认，写进去等于脏缓存。
 Result<std::string> EncodeProjectionValue(const ConfigEntry& entry, std::uint64_t current) {
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   if (auto encoded = EncodeCacheValueProto(entry, current)) {
     return Result<std::string>{std::move(encoded.value())};
   } else {
@@ -54,7 +54,7 @@ Result<std::string> EncodeProjectionValue(const ConfigEntry& entry, std::uint64_
 /// （`RedisConfigCache::Get` 当未命中处理：删键、回源、回填）。WIRE=OFF 仍读旧文本。
 Result<ConfigEntry> DecodeProjectionValue(std::string_view ns, std::string_view key,
                                           std::string_view value) {
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   if (value.empty() || value.front() != kProtoValuePrefix) return Result<ConfigEntry>{Error(UV_EPROTO)};
   return DecodeCacheValueProto(ns, key, value);
 #else
@@ -87,7 +87,7 @@ std::optional<std::uint64_t> DecodeCacheStamp(std::string_view value) {
 
 /// 判新用：WIRE=ON 只认 protobuf 值（旧文本值 → nullopt → 当未命中回源）。
 std::optional<std::uint64_t> DecodeProjectionStamp(std::string_view value) {
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   if (value.empty() || value.front() != kProtoValuePrefix) return std::nullopt;
   auto stamp = DecodeCacheStampProto(value);
   if (!stamp) return std::nullopt;
@@ -327,7 +327,7 @@ Result<std::shared_ptr<ConfigService>> AttachRedisCache(
       new RedisConfigCache(std::move(inner), std::move(executor), std::move(options)))};
 }
 
-#if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#if UVPP_HAS_REDIS
 
 namespace {
 

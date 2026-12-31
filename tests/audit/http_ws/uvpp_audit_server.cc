@@ -186,7 +186,7 @@ Task<void> Run(std::vector<std::string> args) {
   std::shared_ptr<uvpp::TlsContext> audit_tls_context;
   std::string audit_cert_path = ArgValue(args, "--tls-cert");
   std::string audit_key_path = ArgValue(args, "--tls-key");
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
   if (!audit_cert_path.empty() || !audit_key_path.empty()) {
     std::string cert = ReadFile(audit_cert_path);
     std::string key = ReadFile(audit_key_path);

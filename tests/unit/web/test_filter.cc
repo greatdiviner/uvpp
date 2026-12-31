@@ -282,7 +282,7 @@ UVPP_TEST(filter, encode_filter_plugs_in_a_serialiser) {
 
 // --- compression -----------------------------------------------------------------
 
-#if defined(UVPP_HAS_ZLIB)
+#if UVPP_HAS_ZLIB
 
 UVPP_TEST(filter, deflate_shrinks_and_round_trips) {
   LoopThread thread("uvpp.filter.deflate");
@@ -455,7 +455,7 @@ UVPP_TEST(filter, gzip_and_zlib_containers_are_selectable) {
 
 #endif  // UVPP_HAS_ZLIB
 
-#if !defined(UVPP_HAS_ZLIB)
+#if !UVPP_HAS_ZLIB
 
 UVPP_TEST(filter, a_module_that_is_not_compiled_in_reports_not_supported) {
   auto wire = MockStream::CreatePair(nullptr);
@@ -470,7 +470,7 @@ UVPP_TEST(filter, a_module_that_is_not_compiled_in_reports_not_supported) {
 
 // --- AEAD ------------------------------------------------------------------------
 
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
 
 UVPP_TEST(filter, aead_round_trips_and_never_repeats_a_ciphertext) {
   LoopThread thread("uvpp.filter.aead");
@@ -583,7 +583,7 @@ UVPP_TEST(filter, aead_rejects_bad_key_material) {
 
 // --- the whole chain --------------------------------------------------------------
 
-#if defined(UVPP_HAS_ZLIB) && defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_ZLIB && UVPP_HAS_CRYPTO
 
 namespace {
 
@@ -755,14 +755,14 @@ UVPP_TEST(filter, factories_reject_a_wrong_wrap) {
   key.key[0] = 1;
   int error = 0;
 
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
   // 正确：Compressor(Cipher(frame)) —— 出去时先压后加。
   auto cipher = filter::MakeCipher(framing, filter::Cipher::kChaCha20Poly1305, key, &error);
   CHECK_TRUE(cipher != nullptr);
   CHECK_EQ(error, 0);
   CHECK_TRUE(filter::OuterStage(cipher.get()) == filter::Stage::kCipher);
 
-#if defined(UVPP_HAS_ZLIB)
+#if UVPP_HAS_ZLIB
   auto compressed = filter::MakeCompressor(cipher, filter::Compressor::kDeflate, 6, 1 << 20, &error);
   CHECK_TRUE(compressed != nullptr);
   CHECK_EQ(error, 0);
@@ -797,7 +797,7 @@ UVPP_TEST(filter, factories_reject_a_wrong_wrap) {
   CHECK_TRUE(serde != nullptr);
   CHECK_TRUE(filter::OuterStage(serde.get()) == filter::Stage::kSerde);
 
-#if defined(UVPP_HAS_ZLIB)
+#if UVPP_HAS_ZLIB
   error = 0;
   CHECK_TRUE(filter::MakeCompressor(serde, filter::Compressor::kDeflate, 6, 1 << 20, &error) ==
              nullptr);

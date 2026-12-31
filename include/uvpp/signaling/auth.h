@@ -66,7 +66,7 @@ class UVPP_API TicketSigner {
   virtual Result<TicketClaims> Verify(std::string_view ticket, std::int64_t now_unix) = 0;
 };
 
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
 
 /// HMAC-SHA256 + base64url 的票据实现，支持一轮密钥轮换（当前 + 上一代）。
 ///

@@ -746,7 +746,7 @@ UVPP_TEST(signaling, ids_and_snowflake_are_stable_and_monotonic) {
   }
 }
 
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
 UVPP_TEST(signaling, hmac_tickets_sign_verify_and_reject) {
   auto signer = uvpp::signaling::HmacTicketSigner::Create("current-key", "previous-key");
   CHECK_TRUE(static_cast<bool>(signer));
@@ -1247,7 +1247,7 @@ Task<void> RekeyScenario(Server* server, std::shared_ptr<Client> client,
 }
 
 UVPP_TEST(signaling, encrypted_frames_and_rekey_round_trip) {
-#if !defined(UVPP_HAS_CRYPTO)
+#if !UVPP_HAS_CRYPTO
   // 加密帧与密钥协商依赖 libcrypto；crypto-off 构建下这两个用例不适用，
   // 直接返回而不是失败，避免把"没开加密"误报成代码缺陷。
   return;
@@ -1307,7 +1307,7 @@ Task<void> ConnectWithDeadlineScenario(std::shared_ptr<Client> client, ClientRun
 }
 
 UVPP_TEST(signaling, cipher_key_mismatch_rejects_connection) {
-#if !defined(UVPP_HAS_CRYPTO)
+#if !UVPP_HAS_CRYPTO
   // 加密帧与密钥协商依赖 libcrypto；crypto-off 构建下这两个用例不适用，
   // 直接返回而不是失败，避免把"没开加密"误报成代码缺陷。
   return;

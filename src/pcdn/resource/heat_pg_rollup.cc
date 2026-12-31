@@ -4,7 +4,7 @@
 
 #include <uvpp/pcdn/resource/heat_pg_rollup.h>
 
-#if defined(UVPP_HAS_POSTGRES) && UVPP_HAS_POSTGRES
+#if UVPP_HAS_POSTGRES
 
 #include <uvpp/core/error.h>
 #include <uvpp/store/postgres/pg_param.h>

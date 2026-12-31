@@ -33,8 +33,8 @@ namespace uvpp {
 
 namespace signaling { class Keepalive; }
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION && \
-    defined(UVPP_HAS_P2P_PROTOBUF_WIRE) && UVPP_HAS_P2P_PROTOBUF_WIRE
+#if UVPP_HAS_P2P_NEGOTIATION && \
+    UVPP_HAS_P2P_PROTOBUF_WIRE
 
 inline constexpr std::size_t kP2pSignalingMaxMessageBytes = 1024 * 1024;
 inline constexpr std::size_t kP2pSignalingMaxFragments = 256;

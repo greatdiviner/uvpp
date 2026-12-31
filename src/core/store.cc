@@ -63,32 +63,32 @@ bool IsExpired(std::int64_t expires_at_unix_ms, std::int64_t now_ms) noexcept {
 }  // namespace detail
 
 Result<std::shared_ptr<MetadataStore>> OpenStore(const StoreOptions& options) {
-#if defined(UVPP_HAS_STORE) && UVPP_HAS_STORE
+#if UVPP_HAS_STORE
   switch (options.backend) {
     case Backend::kAuto:
-#if defined(UVPP_HAS_STORE_SQLCIPHER) && UVPP_HAS_STORE_SQLCIPHER
+#if UVPP_HAS_STORE_SQLCIPHER
       return detail::OpenSqliteStore(options, Backend::kSqlCipher);
-#elif defined(UVPP_HAS_STORE_SQLITE) && UVPP_HAS_STORE_SQLITE
+#elif UVPP_HAS_STORE_SQLITE
       return detail::OpenSqliteStore(options, Backend::kSqlite);
-#elif defined(UVPP_HAS_STORE_MEMORY) && UVPP_HAS_STORE_MEMORY
+#elif UVPP_HAS_STORE_MEMORY
       return detail::OpenMemoryStore(options);
 #else
       return Error(UV_ENOTSUP);
 #endif
     case Backend::kMemory:
-#if defined(UVPP_HAS_STORE_MEMORY) && UVPP_HAS_STORE_MEMORY
+#if UVPP_HAS_STORE_MEMORY
       return detail::OpenMemoryStore(options);
 #else
       return Error(UV_ENOTSUP);
 #endif
     case Backend::kSqlite:
-#if defined(UVPP_HAS_STORE_SQLITE) && UVPP_HAS_STORE_SQLITE
+#if UVPP_HAS_STORE_SQLITE
       return detail::OpenSqliteStore(options, Backend::kSqlite);
 #else
       return Error(UV_ENOTSUP);
 #endif
     case Backend::kSqlCipher:
-#if defined(UVPP_HAS_STORE_SQLCIPHER) && UVPP_HAS_STORE_SQLCIPHER
+#if UVPP_HAS_STORE_SQLCIPHER
       return detail::OpenSqliteStore(options, Backend::kSqlCipher);
 #else
       return Error(UV_ENOTSUP);

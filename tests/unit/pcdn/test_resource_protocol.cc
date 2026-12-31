@@ -56,7 +56,7 @@ std::vector<std::uint8_t> Sample() {
 
 }  // namespace
 
-#if defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF
+#if UVPP_HAS_PROTOBUF
 
 UVPP_TEST(resource_protocol, envelope_wire_is_uvpp_v1_protobuf_with_raw_payload) {
   const auto payload = Payload({0xAA, 0xBB});
@@ -142,7 +142,7 @@ UVPP_TEST(resource_protocol, envelope_round_trip_preserves_every_field) {
   CHECK_EQ(static_cast<std::uint16_t>(out->status), static_cast<std::uint16_t>(Status::kOk));
   CHECK_EQ(out->payload.size(), payload.size());
   CHECK_EQ(out->payload[4], static_cast<std::uint8_t>(5));
-#if defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF
+#if UVPP_HAS_PROTOBUF
   // protobuf 构型：payload 由解码出的消息持有，不再指向输入缓冲（但仍与 Envelope 同寿命）。
   CHECK_TRUE(out->owned_payload != nullptr);
   CHECK_TRUE(out->payload.data() ==
@@ -161,7 +161,7 @@ UVPP_TEST(resource_protocol, short_input_is_rejected_as_protocol_error) {
   CHECK_EQ(decoded.error(), UV_EPROTO);
 }
 
-#if !(defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF)
+#if !(UVPP_HAS_PROTOBUF)
 
 UVPP_TEST(resource_protocol, bad_magic_is_rejected) {
   auto bytes = Sample();
@@ -471,7 +471,7 @@ UVPP_TEST(resource_codec, empty_string_and_empty_bytes_both_round_trip) {
   CHECK_EQ(reader.AsBytes()->size(), static_cast<std::size_t>(0));
 }
 
-#if !(defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF)
+#if !(UVPP_HAS_PROTOBUF)
 
 UVPP_TEST(resource_codec, every_truncated_prefix_of_a_valid_message_fails_cleanly) {
   const auto bytes = Sample();

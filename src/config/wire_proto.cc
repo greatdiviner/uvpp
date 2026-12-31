@@ -6,7 +6,7 @@
 
 #include <uvpp/config/wire_proto.h>
 
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 
 #include <uvpp/config/options.h>
 #include <uvpp/core/error.h>

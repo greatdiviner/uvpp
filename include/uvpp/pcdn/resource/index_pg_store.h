@@ -24,7 +24,7 @@
 
 #include <uvpp/core/export.h>
 
-#if defined(UVPP_HAS_POSTGRES) && UVPP_HAS_POSTGRES
+#if UVPP_HAS_POSTGRES
 
 #include <uvpp/core/task.h>
 #include <uvpp/pcdn/resource/index_service.h>

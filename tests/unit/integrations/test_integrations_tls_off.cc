@@ -18,7 +18,7 @@
 #include "test_framework.h"
 #include "test_support.h"
 
-#if defined(UVPP_HAS_DNS) && !defined(UVPP_HAS_TLS)
+#if UVPP_HAS_DNS && !UVPP_HAS_TLS
 
 namespace {
 

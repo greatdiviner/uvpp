@@ -51,7 +51,7 @@ struct Outcome {
   uvpp::StopReport report;
 };
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 Task<void> RunServer(std::shared_ptr<Server> server) {
   co_await server->Serve();
@@ -257,7 +257,7 @@ Task<void> ScenarioShutdown(std::shared_ptr<Server> server, Outcome* out) {
   out->done.store(1);
 }
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 Task<void> ScenarioWebSocket(Loop* loop, unsigned short port, bool secure, const char* body,
                              Outcome* out) {
   const std::string url = secure ? std::string("wss://localhost:") + std::to_string(port) + "/ws"
@@ -425,7 +425,7 @@ UVPP_TEST(http_server, pool_limits_queues_prewarms_and_reuses) {
 
 // --- the tests ---------------------------------------------------------------
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 UVPP_TEST(http_server, routing_keep_alive_and_error_shapes) {
   LoopThread thread("uvpp.http.routes");
@@ -613,7 +613,7 @@ UVPP_TEST(http_server, graceful_shutdown_reports_a_clean_stop) {
   thread.Join();
 }
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 UVPP_TEST(http_server, https_round_trip_verifies_the_certificate) {
   LoopThread thread("uvpp.https");
   CHECK_EQ(thread.Start(), 0);
@@ -870,7 +870,7 @@ UVPP_TEST(http_server, access_log_and_status_counters_account_for_every_response
 //   2. with credentials, the client retries *once* on the same connection with
 //      `Proxy-Authorization: Basic ...`, and does not pre-send the secret to a
 //      proxy that never asked for it.
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 namespace {
 
 /// A one-connection fake CONNECT proxy: 407 to the anonymous attempt, capture the

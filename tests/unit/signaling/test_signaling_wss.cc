@@ -24,7 +24,7 @@ using namespace std::chrono_literals;
 
 namespace {
 
-#if defined(UVPP_HAS_HTTP) && UVPP_HAS_HTTP && defined(UVPP_HAS_TRANSPORT_ADAPTERS) && \
+#if UVPP_HAS_HTTP && \
     UVPP_HAS_TRANSPORT_ADAPTERS
 
 using uvpp::Endpoint;
@@ -197,7 +197,7 @@ Task<void> BrowserCoroutine(BrowserArgs* args) {
     co_return;
   }
   std::shared_ptr<Stream> base = stream;
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_TLS
   if (args->use_tls) {
     auto context = uvpp_test::ClientTlsContext(true, "localhost");
     if (!context) {
@@ -363,7 +363,7 @@ Task<void> BrowserCoroutine(BrowserArgs* args) {
 
 }  // namespace
 
-#if defined(UVPP_HAS_HTTP) && UVPP_HAS_HTTP && defined(UVPP_HAS_TRANSPORT_ADAPTERS) && \
+#if UVPP_HAS_HTTP && \
     UVPP_HAS_TRANSPORT_ADAPTERS
 
 UVPP_TEST(signaling_wss, browser_session_round_trip_over_ws) {
@@ -461,7 +461,7 @@ UVPP_TEST(signaling_wss, origin_allowlist_blocks_foreign_pages_and_allows_listed
 }
 
 UVPP_TEST(signaling_wss, wss_over_tls_carries_the_full_session) {
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_TLS
   auto server_context = uvpp_test::ServerTlsContext();
   CHECK_TRUE(server_context != nullptr);
   LoopFixture thread;

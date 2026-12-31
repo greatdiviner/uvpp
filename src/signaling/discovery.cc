@@ -4,10 +4,10 @@
 
 #include <uvpp/signaling/discovery.h>
 
-#if defined(UVPP_HAS_DISCOVERY) && UVPP_HAS_DISCOVERY
+#if UVPP_HAS_DISCOVERY
 
 #include <uvpp/core/clock.h>
-#if defined(UVPP_HAS_DNS) && UVPP_HAS_DNS
+#if UVPP_HAS_DNS
 #include <uvpp/platform/dns.h>
 #include <uvpp/platform/resolve.h>
 #endif
@@ -61,7 +61,7 @@ Task<Result<std::vector<DiscoveryNode>>> CallbackNodeProvider::Fetch(CancelToken
   co_return co_await fetch_(token);
 }
 
-#if defined(UVPP_HAS_DNS) && UVPP_HAS_DNS
+#if UVPP_HAS_DNS
 Result<std::shared_ptr<DnsNodeProvider>> DnsNodeProvider::Create(
     Resolver* resolver, std::shared_ptr<DnsCache> cache, Options options) {
   if (resolver == nullptr || options.host.empty()) {

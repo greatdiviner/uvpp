@@ -452,7 +452,7 @@ class UVPP_API PushCoordinator {
 // Redis-backed implementations (UVPP_HAS_REDIS=1 only)
 // ---------------------------------------------------------------------------
 
-#if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#if UVPP_HAS_REDIS
 
 /// Batched route lookup via one (or chunked) `MGET sig:route:{peer}`.
 class UVPP_API RedisPushRouteResolver final : public PushRouteResolver {

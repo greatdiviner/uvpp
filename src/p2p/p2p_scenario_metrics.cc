@@ -8,8 +8,8 @@
 namespace uvpp {
 namespace p2p {
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION && \
-    defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
+#if UVPP_HAS_P2P_NEGOTIATION && \
+    UVPP_HAS_TRANSPORT_METRICS
 
 EventCallback MakeP2pScenarioMetricsCallback(
     std::shared_ptr<transport::ScenarioMetrics> metrics,

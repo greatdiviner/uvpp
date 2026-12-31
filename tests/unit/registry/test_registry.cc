@@ -232,7 +232,7 @@ UVPP_TEST(registry, plan_put_and_erase_shapes) {
   CHECK_EQ(put[0].argv[0], std::string("HSET"));
   CHECK_EQ(put[0].argv[1], std::string("uvpp:registry:node:node-plan"));
   // 值的形状按构型分流：统一 protobuf 开时单写 `v2`（P6），否则按 `k=v` 成对全量写。
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   CHECK_EQ(put[0].argv.size(), std::size_t{4});  // HSET key v2 <bytes>
   CHECK_EQ(put[0].argv[2], std::string("v2"));
   CHECK_TRUE(!put[0].argv[3].empty());
@@ -554,7 +554,7 @@ UVPP_TEST(registry, lease_manager_run_heartbeats_until_cancelled) {
 // Redis 介质层（仅 UVPP_REDIS=ON）
 // ---------------------------------------------------------------------------
 
-#if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#if UVPP_HAS_REDIS
 
 namespace {
 

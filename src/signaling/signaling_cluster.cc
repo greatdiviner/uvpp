@@ -237,7 +237,7 @@ std::size_t MemoryOfflineStore::Size(const ClientId& client) {
 // Redis 介质
 // ---------------------------------------------------------------------------
 
-#if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#if UVPP_HAS_REDIS
 
 Task<Result<store::redis::Reply>> ClientRedisExecutor::Execute(
     const store::redis::Command& command) {

@@ -28,7 +28,7 @@
 
 // 票据签名是密码学操作，只在 UVPP_FILTER_CRYPTO=ON（UVPP_HAS_CRYPTO）时编译；
 // 缺少加密时这一组用例整体跳过，文件本身仍参与编译。
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
 
 
 using namespace std::chrono_literals;

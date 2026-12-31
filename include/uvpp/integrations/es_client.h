@@ -16,7 +16,7 @@
 #include <string>
 #include <string_view>
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 #include <uvpp/web/http_client.h>
 #endif
 
@@ -43,7 +43,7 @@ struct EsOptions {
   std::shared_ptr<metrics::MetricSink> sink;
 };
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 /// Elasticsearch over `http::Client`, buffered bodies only.
 ///

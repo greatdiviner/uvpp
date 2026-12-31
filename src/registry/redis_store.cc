@@ -13,10 +13,10 @@
 
 #include <uvpp/registry/redis_store.h>
 
-#if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#if UVPP_HAS_REDIS
 
 #include <uvpp/core/error.h>
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 #include <uvpp/registry/wire_proto.h>
 #endif
 
@@ -85,7 +85,7 @@ Task<Result<std::optional<NodeRecord>>> RedisStore::Get(std::string_view node_id
   if (items.empty()) co_return std::optional<NodeRecord>{};
   if (items.size() % 2 != 0) co_return Error(UV_EIO);
 
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   // 5.92.0 起读侧只有 `v2` 一条路（旧 `k=v` 读路径已删）：策略在
   // `DecodeStoredRecordFields()` 一处，未迁移的旧行回 `UV_EPROTO`。
   std::vector<std::string_view> fields;

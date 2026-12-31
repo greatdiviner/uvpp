@@ -7,7 +7,7 @@
 #include <uvpp/core/cancel.h>
 #include <uvpp/core/detail/stream_state.h>
 #include <uvpp/core/export.h>
-#if defined(UVPP_HAS_FS)
+#if UVPP_HAS_FS
 #include <uvpp/platform/fs.h>
 #endif
 #include <uvpp/platform/resolve.h>
@@ -753,7 +753,7 @@ inline StreamBorrowAwaiter<Stream> ReadViewFrom(Stream* stream, CancelToken toke
   return StreamBorrowAwaiter<Stream>(stream, std::move(token));
 }
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 /// `co_await Lookup(resolver, "example.com", "443")`.
 ///
 /// Forward lookups only; use ReverseLookup() for PTR, which always goes through
@@ -856,7 +856,7 @@ class UVPP_API BlockingAwaiter {
 
 inline BlockingAwaiter RunBlocking(std::function<int()> work) { return BlockingAwaiter(std::move(work)); }
 
-#if defined(UVPP_HAS_FS)
+#if UVPP_HAS_FS
 
 // --- files --------------------------------------------------------------------
 

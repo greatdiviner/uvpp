@@ -72,12 +72,14 @@ class UVPP_API StreamServer final : public std::enable_shared_from_this<StreamSe
   static Result<std::shared_ptr<StreamServer>> ListenPipe(Loop* loop, std::string_view name,
                                                           Handler handler,
                                                           StreamServerOptions options = {});
+#if UVPP_HAS_KCP
   /// `Listen` for KCP. `kcp` and `socket` tune the ARQ engine and the UDP socket.
   static Result<std::shared_ptr<StreamServer>> ListenKcp(Loop* loop, const Endpoint& local,
                                                          Handler handler,
                                                          KcpOptions kcp = {},
                                                          SocketOptions socket = {},
                                                          StreamServerOptions options = {});
+#endif  // UVPP_HAS_KCP
 
   StreamServer(const StreamServer&) = delete;
   StreamServer& operator=(const StreamServer&) = delete;

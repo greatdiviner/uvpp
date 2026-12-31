@@ -96,8 +96,12 @@ MODULES = {
         'envelope', 'registry',
     ],
 }
-ROOT_ALLOWED = {"uvpp.h", "version.h"} | {f"{m}.h" for m in MODULES}
+ROOT_ALLOWED = {"uvpp.h", "version.h", "features.h"} | {f"{m}.h" for m in MODULES}
 ROOT_UMBRELLAS = {f"{m}.h": m for m in MODULES}
+# `features.h` is a root *contract* header (like version.h): it declares the
+# feature switches every module gates on, so any module and any umbrella may
+# include it without creating a real dependency edge.
+ROOT_CONTRACT = {"features.h", "version.h"}
 DEPENDENCIES = {
     "core": set(),
     "platform": {"core"},
@@ -193,6 +197,8 @@ def main() -> int:
         if umbrella.is_file():
             for inc in INCLUDE_RE.findall(umbrella.read_text(errors="ignore")):
                 if m == "proto" and PROTO_GEN_RE.match(inc):
+                    continue
+                if Path(inc).name in ROOT_CONTRACT:
                     continue
                 if not inc.startswith(f"{m}/"):
                     violations.append(

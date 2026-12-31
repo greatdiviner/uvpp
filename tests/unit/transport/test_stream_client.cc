@@ -16,7 +16,7 @@
 #include "test_framework.h"
 #include "test_support.h"
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 using namespace std::chrono_literals;
 
@@ -335,7 +335,7 @@ UVPP_TEST(stream_client, dial_pipe_uses_the_same_entry_point) {
   RemovePipeName(name);
 }
 
-#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
+#if UVPP_HAS_KCP
 UVPP_TEST(stream_client, dial_kcp_uses_the_same_entry_point) {
   LoopThread thread("uvpp.stream_client.kcp");
   CHECK_EQ(thread.Start(), 0);

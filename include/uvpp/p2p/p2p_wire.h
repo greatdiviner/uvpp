@@ -26,7 +26,7 @@
 
 namespace uvpp {
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
 
 inline constexpr std::uint8_t kUvnpVersionLegacy = 1;  ///< v4.06 TLV body
 inline constexpr std::uint8_t kUvnpVersion2 = 2;       ///< v4.07 Protobuf / fixed body
@@ -169,7 +169,7 @@ UVPP_API Result<UvnpProbeMessage> DecodeUvnpProbe(std::span<const std::uint8_t> 
 UVPP_API Result<std::span<const std::uint8_t>> UvnpProbeMacInput(
     std::span<const std::uint8_t> packet) noexcept;
 
-#if defined(UVPP_HAS_P2P_PROTOBUF_WIRE) && UVPP_HAS_P2P_PROTOBUF_WIRE
+#if UVPP_HAS_P2P_PROTOBUF_WIRE
 
 /// Minimal proto3 wire subset: varint, fixed32/64, length-delimited, unknown
 /// field skipping.  Groups (wire types 3/4) and field number 0 are rejected.

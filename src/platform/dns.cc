@@ -11,7 +11,7 @@
 
 namespace uvpp {
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 namespace {
 

@@ -619,7 +619,7 @@ UVPP_TEST(access, unsupported_packet_version_gets_error_and_closes) {
   thread.Stop();
 }
 
-#if defined(UVPP_HAS_HTTP) && UVPP_HAS_HTTP && defined(UVPP_HAS_TRANSPORT_ADAPTERS) && \
+#if UVPP_HAS_HTTP && \
     UVPP_HAS_TRANSPORT_ADAPTERS
 
 // ---------------------------------------------------------------------------
@@ -743,7 +743,7 @@ struct TlsOutcome {
   std::shared_ptr<Stream> stream;
 };
 
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_TLS
 Task<void> TlsClient(unsigned short port, TlsOutcome* out) {
   int error = 0;
   auto tcp = uvpp::Tcp::Create(uvpp::Loop::Current(), &error);
@@ -825,7 +825,7 @@ UVPP_TEST(access, three_transports_coexist_on_one_loop) {
   options.wss_bind = Endpoint::LoopbackIpv4(0);
   options.wss_path = "/ws";
   options.wss_subprotocol = "uvpp-signal";
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_TLS
   constexpr bool kHasTlsOn = true;
   options.tls_tcp_bind = Endpoint::LoopbackIpv4(0);
   options.tls = uvpp_test::ServerTlsContext();
@@ -845,7 +845,7 @@ UVPP_TEST(access, three_transports_coexist_on_one_loop) {
   // WSS 监听存在并可用；TLS 端口在 TLS 构型下非 0。
   CHECK_TRUE(server->wss_endpoint().port() != 0);
   const unsigned short wss_port = server->wss_endpoint().port();
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_TLS
   CHECK_TRUE(server->tls_tcp_endpoint().port() != 0);
   const unsigned short tls_port = server->tls_tcp_endpoint().port();
 #else
@@ -866,14 +866,14 @@ UVPP_TEST(access, three_transports_coexist_on_one_loop) {
   thread.RunInLoopSync([&]() {
     UVPP_GO(thread.loop(), QuicMockClient(quic_pair.client, &quic_out));
   });
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_TLS
   TlsOutcome tls_out;
   thread.RunInLoopSync([&]() { UVPP_GO(thread.loop(), TlsClient(tls_port, &tls_out)); });
 #endif
 
   CHECK_TRUE(uvpp_test::WaitFor([&]() {
     return wss_out.done == 1 && quic_out.done == 1
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_TLS
            && tls_out.done == 1
 #endif
         ;
@@ -881,7 +881,7 @@ UVPP_TEST(access, three_transports_coexist_on_one_loop) {
   CHECK_EQ(wss_out.status.get(), 0);
   CHECK_EQ(wss_out.request_id, std::string("wss-hb"));
   CHECK_EQ(quic_out.status.get(), 0);
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_TLS
   CHECK_EQ(tls_out.status.get(), 0);
   CHECK_EQ(tls_out.request_id, std::string("tls-hb"));
 #endif
@@ -891,7 +891,7 @@ UVPP_TEST(access, three_transports_coexist_on_one_loop) {
     const AccessStats stats = server->stats();
     return stats.active == (kHasTlsOn ? 3u : 2u) &&
            stats.quic_accepted == 1 && stats.wss_accepted == 1
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_TLS
            && stats.tls_tcp_accepted == 1
 #endif
         ;
@@ -900,14 +900,14 @@ UVPP_TEST(access, three_transports_coexist_on_one_loop) {
     CHECK_EQ(server->connection_count(), kHasTlsOn ? std::size_t{3} : std::size_t{2});
     CHECK_EQ(server->connections().count(TransportType::kWss), std::size_t{1});
     CHECK_EQ(server->connections().count(TransportType::kQuic), std::size_t{1});
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_TLS
     CHECK_EQ(server->connections().count(TransportType::kTlsTcp), std::size_t{1});
 #endif
   }));
 
   // 主动关闭三条客户端连接。
   thread.RunInLoopSync([&]() {
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_TLS
     if (tls_out.stream) tls_out.stream->Close();
 #endif
     if (wss_out.connection) wss_out.connection->stream()->Close();

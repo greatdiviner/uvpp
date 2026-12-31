@@ -4,7 +4,7 @@
 
 #include <uvpp/config/pg_store.h>
 
-#if defined(UVPP_HAS_POSTGRES) && UVPP_HAS_POSTGRES
+#if UVPP_HAS_POSTGRES
 
 #include <uvpp/config/options.h>
 

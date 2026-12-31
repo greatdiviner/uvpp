@@ -418,7 +418,7 @@ UVPP_TEST(router, fallback_disabled_stops_at_first_failure) {
   thread.Join();
 }
 
-#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
+#if UVPP_HAS_KCP
 UVPP_TEST(router, same_message_over_tcp_and_kcp_without_caller_changes) {
   LoopThread thread("uvpp.router.tcpkcp");
   CHECK_EQ(thread.Start(), 0);

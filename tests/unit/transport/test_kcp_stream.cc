@@ -27,12 +27,16 @@ namespace {
 using uvpp::CancelSource;
 using uvpp::CancelToken;
 using uvpp::Endpoint;
+#if UVPP_HAS_KCP
 using uvpp::KcpOptions;
 using uvpp::KcpListener;
 using uvpp::KcpMode;
+#endif  // UVPP_HAS_KCP
 using uvpp::JoinHandle;
+#if UVPP_HAS_KCP
 using uvpp::KcpOptions;
 using uvpp::KcpStream;
+#endif  // UVPP_HAS_KCP
 using uvpp::ListenOptions;
 using uvpp::Loop;
 using uvpp::LoopThread;

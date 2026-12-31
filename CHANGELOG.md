@@ -1,3 +1,32 @@
+## 7.3.0 — 2026-12-31
+
+### 特性开关收敛：一个 option、一个宏、关闭即裁掉接口
+
+7.0.0 为了让 `-DUVPP_KCP=OFF` 能链接，给 KCP 入口保留签名并返回 `UV_ENOTSUP`；那是错的模型——
+"关掉"应当意味着类型和函数在 TU 里根本不存在，误用是编译错误。本版把开关语义做实：
+
+- **`include/uvpp/features.h`：所有 48 个 `UVPP_HAS_*` 恒为 0/1**。CMake 通过
+  `UVPP_FEATURE_MACROS` 把未开启的特性显式发布成 `=0`（不再是"未定义即关闭"），头文件里提供 `#ifndef`
+  兜底默认值，供不经 CMake 的源码内嵌构建使用。全仓 512 处 `#if defined(X) && X` 与
+  `#if defined(X)` 统一改写为 `#if X`，只保留一种写法。
+- **KCP 一族整体按宏裁剪**：`kcp.h`/`kcp_wire.h`/`kcp_frame.h`/`kcp_conv.h`/`kcp_handshake.h`/
+  `kcp_session.h`/`kcp_migration.h`/`kcp_stream.h`/`kcp_auth.h` 全部包在 `#if UVPP_HAS_KCP` 内，
+  `transport.h` 的 9 条 KCP include 与 `transports.h` 的 `namespace kcp` 一并裁剪；
+  `UVPP_KCP=OFF` 时 `KcpConn`/`KcpStream`/`KcpOptions`/`KcpListener`/`namespace uvpp::kcp` 都不存在。
+- **删掉 7.0.0 的运行时兜底**：`StreamClient::DialKcp`、`StreamServer::ListenKcp`、
+  `p2p::Socket::{DialKcp,SetKcpServer,AcceptKcp,session_count}`、`PathMtu::Apply(KcpStream&)` 的声明与定义
+  都进 `#if UVPP_HAS_KCP`，`p2p::Socket::Impl` 的 KCP 会话表/接受队列/服务端配置同样裁掉；
+  不再有"接口还在、调用返回 `UV_ENOTSUP`"的路径。
+- **顺带修掉真实的开关串味**：`transport_router.cc` 的 KCP 分支原来被 `#if UVPP_HAS_DNS` 守着
+  （DNS 一关，KCP 路由跟着消失），`transports.h` 的 `kcp::Client` 同样；现在只认 `UVPP_HAS_KCP`。
+- **新增 `scripts/ci/check_feature_macros.py`**：校验（a）`features.h` 声明的宏集合与
+  `UVPP_FEATURE_MACROS` 完全一致，（b）树内不再出现 `defined(UVPP_HAS_*)` 双写法，
+  （c）发布点必须写 `=0`/`=1`，（d）用到但未声明的宏为零。
+- **验证**：`UVPP_KCP=ON` 1379 项全绿；`UVPP_KCP=OFF`（Release、`-DUVPP_TLS=ON`）1289 项全绿且
+  `uvpp_tests` 全量链接通过；`check_layers.py`（`features.h` 作为 root contract 头）、
+  `check_public_api_style.py`（143 基线、0 新增）、`check_include_guards.py`、`check_feature_macros.py` 全通过。
+
+
 ## 7.4.0 — 2026-12-31
 
 ### 信令：`uvppd` 进程外壳（PLAN-SIGNALING §14 L9 第一片）
@@ -147,6 +176,7 @@
 - **裁剪构型显式 fail-closed**：`UVPP_KCP=OFF` 时 `StreamClient::DialKcp`、`StreamServer::ListenKcp`、
   `p2p::Socket::{SetKcpServer,AcceptKcp,DialKcp}`、`PathMtu::Apply(KcpStream&)` 保留签名但返回 `UV_ENOTSUP`，
   `p2p::Socket` 收包 hub 不再对未知报文误配 KCP 会话；KCP 专属测试用例按 `UVPP_HAS_KCP` 条件注册。
+  （该运行时兜底在 7.3.0 已删除，改为编译期整体裁剪。）
 - **验证**：`uvpp_tests` 1379 项全绿（Release）；`UVPP_KCP=OFF`（Release，`-DUVPP_TLS=ON`）1288 项全绿；
   `check_layers.py`、`check_public_api_style.py`、`check_include_guards.py` 通过。
 

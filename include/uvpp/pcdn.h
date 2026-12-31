@@ -23,12 +23,12 @@
 #include <uvpp/pcdn/resource/heat_aggregate.h>
 #include <uvpp/pcdn/resource/planner.h>
 #include <uvpp/pcdn/resource/index_service.h>
-#if defined(UVPP_HAS_POSTGRES) && UVPP_HAS_POSTGRES
+#if UVPP_HAS_POSTGRES
 #include <uvpp/pcdn/resource/heat_pg_rollup.h>
 #include <uvpp/pcdn/resource/index_pg_store.h>
 #include <uvpp/pcdn/task_pg_store.h>
 #endif
-#if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#if UVPP_HAS_REDIS
 #include <uvpp/pcdn/resource/heat_redis_staging.h>
 #include <uvpp/pcdn/resource/index_redis_cache.h>
 #include <uvpp/pcdn/task_redis_queue.h>
@@ -38,7 +38,7 @@
 #include <uvpp/pcdn/resource/redis_index.h>
 #include <uvpp/pcdn/resource/resource_codec.h>
 #include <uvpp/pcdn/resource/resource_protocol.h>
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 #include <uvpp/pcdn/resource/deploy_wire_proto.h>
 #include <uvpp/pcdn/resource/heat_wire_proto.h>
 #include <uvpp/pcdn/resource/wire_proto.h>

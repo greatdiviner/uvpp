@@ -16,15 +16,15 @@
 #include <uvpp/p2p.h>
 #include <uvpp/signaling.h>
 #include <uvpp/pcdn.h>
-#if defined(UVPP_HAS_CONFIG) && UVPP_HAS_CONFIG
+#if UVPP_HAS_CONFIG
 #include <uvpp/config.h>
 #endif
 
-#if defined(UVPP_HAS_REGISTRY) && UVPP_HAS_REGISTRY
+#if UVPP_HAS_REGISTRY
 #include <uvpp/registry.h>
 #endif
 
-#if defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF
+#if UVPP_HAS_PROTOBUF
 #include <uvpp/proto.h>
 #endif
 #include <uvpp/resilience.h>

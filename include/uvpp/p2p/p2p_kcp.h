@@ -25,10 +25,10 @@
 namespace uvpp {
 namespace p2p {
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION && \
-    defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP && \
-    defined(UVPP_HAS_KCP) && UVPP_HAS_KCP && \
-    defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#if UVPP_HAS_P2P_NEGOTIATION && \
+    UVPP_HAS_P2P_UDP && \
+    UVPP_HAS_KCP && \
+    UVPP_HAS_KCP_CONV_MIGRATION
 
 /// Optional KCP built-in FEC layer.  It lives inside the KCP data plane
 /// (between the KCP session and the v2 TYPE_KCP_PAYLOAD envelope), is enabled

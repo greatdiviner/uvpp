@@ -28,7 +28,7 @@
 
 #include <uvpp/pcdn/resource/redis_index.h>
 
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 
 #include <cstddef>
 #include <cstdint>

@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 #include <uvpp/web/http_client.h>
 #endif
 
@@ -46,7 +46,7 @@ struct PromWriteOptions {
   std::shared_ptr<metrics::MetricSink> sink;
 };
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 /// One sample: `Prometheus` timestamps are milliseconds since the Unix epoch.
 struct PromSample {

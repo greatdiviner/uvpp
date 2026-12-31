@@ -14,7 +14,7 @@
 #include <uvpp/uvpp.h>
 #include <uvpp/resilience/throttle.h>
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 #include "test_tls_certificate.h"
 #include <uvpp/transport/tls.h>
 #include <uvpp/transport/tcp_stream.h>
@@ -217,7 +217,7 @@ UVPP_TEST(probe, dns_resolves_localhost) {
   Outcome outcome;
   UVPP_GO(thread.loop(), RunDns(prober.get(), "localhost", "80", &outcome));
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return outcome.done.load() == 1; }, 10s));
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
   CHECK_TRUE(outcome.report.ok);
   CHECK_EQ(outcome.report.status, 0);
   CHECK_TRUE(outcome.report.bytes > 0);
@@ -230,7 +230,7 @@ UVPP_TEST(probe, dns_resolves_localhost) {
 }
 
 UVPP_TEST(probe, tls_handshake_with_trusted_ca) {
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
   LoopThread thread("uvpp.probe.tls");
   CHECK_EQ(thread.Start(), 0);
   std::shared_ptr<TcpListener> listener;
@@ -284,7 +284,7 @@ UVPP_TEST(probe, tls_handshake_with_trusted_ca) {
 }
 
 UVPP_TEST(probe, http_reports_status_and_body_bytes) {
-#if defined(UVPP_HAS_HTTP) && defined(UVPP_HAS_DNS)
+#if UVPP_HAS_HTTP && UVPP_HAS_DNS
   LoopThread thread("uvpp.probe.http");
   CHECK_EQ(thread.Start(), 0);
   std::shared_ptr<TcpListener> listener;
@@ -310,7 +310,7 @@ UVPP_TEST(probe, http_reports_status_and_body_bytes) {
 }
 
 UVPP_TEST(probe, http_error_status_is_not_ok) {
-#if defined(UVPP_HAS_HTTP) && defined(UVPP_HAS_DNS)
+#if UVPP_HAS_HTTP && UVPP_HAS_DNS
   LoopThread thread("uvpp.probe.http404");
   CHECK_EQ(thread.Start(), 0);
   std::shared_ptr<TcpListener> listener;

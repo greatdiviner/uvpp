@@ -4,7 +4,7 @@
 
 #include <uvpp/rpc/rpc.h>
 
-#if defined(UVPP_HAS_RPC) && UVPP_HAS_RPC
+#if UVPP_HAS_RPC
 
 #include <cstring>
 #include <limits>
@@ -343,7 +343,7 @@ Task<Result<std::string>> Client::Call(std::string_view method, std::string_view
   auto pending = std::make_shared<Pending>();
   pending_[id] = pending;
   ++stats_.calls_started;
-#if defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
+#if UVPP_HAS_TRANSPORT_METRICS
   transport::ScenarioMetrics::PendingScope pending_metric(
       options_.metrics.get(), options_.tag, options_.transport);
 #endif
@@ -512,7 +512,7 @@ Task<void> Server::HandleRequest(Frame frame, std::shared_ptr<CancelSource> sour
   if (active != active_.end() && active->second == source) {
     active_.erase(active);
     stats_.active_requests = active_.size();
-#if defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
+#if UVPP_HAS_TRANSPORT_METRICS
     if (options_.metrics) options_.metrics->AddPendingRequests(options_.tag, options_.transport, -1);
 #endif
   }
@@ -549,7 +549,7 @@ void Server::CancelActive(int reason, const char* text) {
   auto active = std::move(active_);
   active_.clear();
   stats_.active_requests = 0;
-#if defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
+#if UVPP_HAS_TRANSPORT_METRICS
   if (options_.metrics && !active.empty()) {
     options_.metrics->AddPendingRequests(options_.tag, options_.transport,
                                          -static_cast<std::int64_t>(active.size()));
@@ -608,7 +608,7 @@ Task<Result<void>> Server::Run(CancelToken token) {
       auto source = std::make_shared<CancelSource>(CancelSource::Derived(run_source->Token(), loop_));
       active_.emplace(frame->id, source);
       stats_.active_requests = active_.size();
-#if defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
+#if UVPP_HAS_TRANSPORT_METRICS
       if (options_.metrics) options_.metrics->AddPendingRequests(options_.tag, options_.transport, 1);
 #endif
       UVPP_GO(loop_, self->HandleRequest(std::move(*frame), std::move(source), self));

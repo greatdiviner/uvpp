@@ -21,7 +21,7 @@ using namespace std::chrono_literals;
 
 namespace {
 
-#if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
+#if UVPP_HAS_KCP_FEC
 constexpr bool kKcpFecCompiled = true;
 #else
 constexpr bool kKcpFecCompiled = false;
@@ -29,10 +29,12 @@ constexpr bool kKcpFecCompiled = false;
 
 using uvpp::Endpoint;
 using uvpp::IsError;
+#if UVPP_HAS_KCP
 using uvpp::KcpAuthProvider;
 using uvpp::KcpMode;
 using uvpp::KcpOptions;
 using uvpp::KcpMigrationOptions;
+#endif  // UVPP_HAS_KCP
 using uvpp::LoopThread;
 using uvpp::AeadAuthProvider;
 using uvpp::Task;
@@ -232,7 +234,7 @@ UVPP_TEST(p2p_kcp, plain_tag_end_to_end_and_raw_legacy_compatibility) {
 }
 
 UVPP_TEST(p2p_kcp, fec_end_to_end_and_open_validation) {
-#if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
+#if UVPP_HAS_KCP_FEC
   RunEchoMode(true, false, "fec", true, true);
 #else
   // FEC compiled out: enabling it must be rejected and the non-FEC path still works.

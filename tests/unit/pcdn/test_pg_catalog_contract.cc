@@ -34,7 +34,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(UVPP_HAS_POSTGRES) && UVPP_HAS_POSTGRES
+#if UVPP_HAS_POSTGRES
 #include "../store/pg_test_dsn.h"
 #include <uvpp/pcdn/resource/pg_port.h>
 #include <uvpp/store/postgres/pg_client.h>
@@ -1029,7 +1029,7 @@ UVPP_TEST(pg_schema, sql_file_matches_pg_schema_sql_bytes) {
   }
 }
 
-#if defined(UVPP_HAS_POSTGRES) && UVPP_HAS_POSTGRES
+#if UVPP_HAS_POSTGRES
 
 using uvpp::store::postgres::Client;
 using uvpp::store::postgres::ClientOptions;

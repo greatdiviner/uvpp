@@ -18,7 +18,7 @@
 
 #include <uvpp/rpc/rpc.h>
 
-#if defined(UVPP_HAS_RPC) && UVPP_HAS_RPC && defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_RPC && UVPP_HAS_WIRE_PROTOBUF
 
 #include <cstdint>
 #include <string>

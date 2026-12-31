@@ -596,7 +596,7 @@ UVPP_TEST(signaling_transport, default_adapters_respect_compile_flags_and_do_not
     CHECK_TRUE(static_cast<bool>(dialers.quic));
     CHECK_TRUE(static_cast<bool>(dialers.tls_tcp));
   });
-#if !defined(UVPP_HAS_P2P_QUIC) || !UVPP_HAS_P2P_QUIC
+#if !UVPP_HAS_P2P_QUIC
   uvpp_test::Cell<int> quic_result{kPending};
   fixture.RunInLoopSync([&]() {
     UVPP_GO(fixture.loop(), InvokeDialFnTask(dialers.quic, endpoint, TransportKind::kQuic,
@@ -605,7 +605,7 @@ UVPP_TEST(signaling_transport, default_adapters_respect_compile_flags_and_do_not
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return quic_result.get() != kPending; }, 2s));
   CHECK_EQ(quic_result.get(), UV_ENOTSUP);
 #endif
-#if !defined(UVPP_HAS_P2P_TCP) || !UVPP_HAS_P2P_TCP
+#if !UVPP_HAS_P2P_TCP
   uvpp_test::Cell<int> tls_result{kPending};
   fixture.RunInLoopSync([&]() {
     UVPP_GO(fixture.loop(), InvokeDialFnTask(dialers.tls_tcp, endpoint,

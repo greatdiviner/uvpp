@@ -18,7 +18,9 @@ using namespace std::chrono_literals;
 namespace {
 
 using uvpp::Endpoint;
+#if UVPP_HAS_KCP
 using uvpp::KcpOptions;
+#endif  // UVPP_HAS_KCP
 using uvpp::Loop;
 using uvpp::LoopThread;
 using uvpp::Stream;
@@ -190,7 +192,7 @@ UVPP_TEST(stream_server, adopt_pipe_listener) {
   thread.Join();
 }
 
-#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
+#if UVPP_HAS_KCP
 UVPP_TEST(stream_server, listen_kcp_shares_the_same_lifecycle) {
   LoopThread thread("uvpp.stream_server.kcp");
   CHECK_EQ(thread.Start(), 0);

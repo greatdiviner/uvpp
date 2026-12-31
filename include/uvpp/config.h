@@ -24,10 +24,10 @@
 #include <uvpp/config/options.h>
 #include <uvpp/config/redis_cache.h>
 
-#if defined(UVPP_HAS_POSTGRES) && UVPP_HAS_POSTGRES
+#if UVPP_HAS_POSTGRES
 #include <uvpp/config/pg_store.h>
 #endif
 
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 #include <uvpp/config/wire_proto.h>
 #endif

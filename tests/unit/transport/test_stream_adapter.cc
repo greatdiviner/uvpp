@@ -17,7 +17,7 @@
 #include "test_framework.h"
 #include "test_support.h"
 
-#if defined(UVPP_HAS_TRANSPORT_ADAPTERS) && UVPP_HAS_TRANSPORT_ADAPTERS
+#if UVPP_HAS_TRANSPORT_ADAPTERS
 
 using namespace std::chrono_literals;
 
@@ -32,7 +32,7 @@ using uvpp::transport::StreamAdapter;
 namespace p2p = uvpp::p2p;
 using uvpp::CancelSource;
 namespace ws = uvpp::ws;
-#if defined(UVPP_HAS_HTTP) && UVPP_HAS_HTTP
+#if UVPP_HAS_HTTP
 using uvpp::transport::WsStreamAdapter;
 #endif
 
@@ -250,7 +250,7 @@ UVPP_TEST(transport_adapters, p2p_mux_stream_contract) {
   });
 }
 
-#if defined(UVPP_HAS_HTTP) && UVPP_HAS_HTTP
+#if UVPP_HAS_HTTP
 UVPP_TEST(transport_adapters, websocket_stream_contract) {
   LoopThread thread("uvpp.adapter.ws");
   CHECK_EQ(thread.Start(), 0);

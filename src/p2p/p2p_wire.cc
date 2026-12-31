@@ -15,7 +15,7 @@
 
 namespace uvpp {
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
 
 namespace {
 
@@ -334,7 +334,7 @@ Result<std::span<const std::uint8_t>> UvnpProbeMacInput(
   return packet.first(packet.size() - kUvnpProbeMacBytes);
 }
 
-#if defined(UVPP_HAS_P2P_PROTOBUF_WIRE) && UVPP_HAS_P2P_PROTOBUF_WIRE
+#if UVPP_HAS_P2P_PROTOBUF_WIRE
 
 namespace {
 

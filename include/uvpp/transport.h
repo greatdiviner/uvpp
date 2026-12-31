@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <uvpp/features.h>
+
 #include <uvpp/transport/access_policy.h>
 #include <uvpp/transport/address.h>
 #include <uvpp/transport/capabilities.h>
@@ -14,6 +16,7 @@
 #include <uvpp/transport/datagram.h>
 #include <uvpp/transport/dialer.h>
 #include <uvpp/transport/dtls.h>
+#if UVPP_HAS_KCP
 #include <uvpp/transport/kcp.h>
 #include <uvpp/transport/kcp_auth.h>
 #include <uvpp/transport/kcp_conv.h>
@@ -23,6 +26,7 @@
 #include <uvpp/transport/kcp_session.h>
 #include <uvpp/transport/kcp_stream.h>
 #include <uvpp/transport/kcp_wire.h>
+#endif  // UVPP_HAS_KCP
 #include <uvpp/transport/kind.h>
 #include <uvpp/transport/manager.h>
 #include <uvpp/transport/metrics.h>

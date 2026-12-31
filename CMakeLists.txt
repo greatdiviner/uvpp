@@ -2338,6 +2338,80 @@ endif()
 # ---------------------------------------------------------------------------
 # Install / export
 # ---------------------------------------------------------------------------
+# Publish both sides of every feature switch. The enable blocks above only ever
+# publish "=1"; here every macro they did not turn on gets an explicit "=0", so a
+# consumer always sees a binary 0/1 value from exactly one switch - never an
+# undefined macro that silently evaluates to 0 in some places and to "not
+# configured" in others.
+set(UVPP_FEATURE_MACROS
+  UVPP_HAS_CONFIG
+  UVPP_HAS_CRYPTO
+  UVPP_HAS_DISCOVERY
+  UVPP_HAS_DNS
+  UVPP_HAS_DTLS
+  UVPP_HAS_FEC
+  UVPP_HAS_FS
+  UVPP_HAS_HTTP
+  UVPP_HAS_INTEGRATIONS
+  UVPP_HAS_KCP
+  UVPP_HAS_KCP_CONV_MIGRATION
+  UVPP_HAS_KCP_FEC
+  UVPP_HAS_METRICS
+  UVPP_HAS_NGTCP2
+  UVPP_HAS_P2P_CRYPTO
+  UVPP_HAS_P2P_KCP
+  UVPP_HAS_P2P_MULTI_SOCKET
+  UVPP_HAS_P2P_NEGOTIATION
+  UVPP_HAS_P2P_PROTOBUF_WIRE
+  UVPP_HAS_P2P_QUIC
+  UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET
+  UVPP_HAS_P2P_RELAY
+  UVPP_HAS_P2P_TCP
+  UVPP_HAS_P2P_UDP
+  UVPP_HAS_PCDN_NODE_CACHE
+  UVPP_HAS_PCDN_SQLITE
+  UVPP_HAS_PICOQUIC
+  UVPP_HAS_POSTGRES
+  UVPP_HAS_PROTOBUF
+  UVPP_HAS_REDIS
+  UVPP_HAS_REGISTRY
+  UVPP_HAS_RPC
+  UVPP_HAS_SIGNAL_CHANNEL
+  UVPP_HAS_STORE
+  UVPP_HAS_STORE_MEMORY
+  UVPP_HAS_STORE_SQLCIPHER
+  UVPP_HAS_STORE_SQLITE
+  UVPP_HAS_TAP
+  UVPP_HAS_TLS
+  UVPP_HAS_TRANSFER_RANGE
+  UVPP_HAS_TRANSPORT_ADAPTERS
+  UVPP_HAS_TRANSPORT_MANAGER
+  UVPP_HAS_TRANSPORT_METRICS
+  UVPP_HAS_TRANSPORT_MULTIPATH
+  UVPP_HAS_TRANSPORT_NEGOTIATE
+  UVPP_HAS_TRANSPORT_POLICY
+  UVPP_HAS_WIRE_PROTOBUF
+  UVPP_HAS_ZLIB)
+get_target_property(_uvpp_public_defs uvpp INTERFACE_COMPILE_DEFINITIONS)
+get_target_property(_uvpp_private_defs uvpp COMPILE_DEFINITIONS)
+foreach(_uvpp_list _uvpp_public_defs _uvpp_private_defs)
+  if(NOT ${_uvpp_list})
+    set(${_uvpp_list} "")
+  endif()
+endforeach()
+foreach(_uvpp_macro ${UVPP_FEATURE_MACROS})
+  set(_uvpp_published FALSE)
+  foreach(_uvpp_list _uvpp_public_defs _uvpp_private_defs)
+    if("; ${${_uvpp_list}} ;" MATCHES "; ?${_uvpp_macro}=")
+      set(_uvpp_published TRUE)
+    endif()
+  endforeach()
+  if(NOT _uvpp_published)
+    target_compile_definitions(uvpp PUBLIC "${_uvpp_macro}=0")
+  endif()
+endforeach()
+
+
 if(UVPP_INSTALL)
   install(TARGETS uvpp
     EXPORT uvpp-targets

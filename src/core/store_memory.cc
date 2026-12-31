@@ -13,7 +13,7 @@
 #include <set>
 #include <utility>
 
-#if defined(UVPP_HAS_STORE_MEMORY) && UVPP_HAS_STORE_MEMORY
+#if UVPP_HAS_STORE_MEMORY
 
 namespace uvpp {
 namespace store {

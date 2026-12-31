@@ -33,7 +33,7 @@ class Loop;
 
 namespace p2p {
 
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP
+#if UVPP_HAS_P2P_UDP
 
 inline constexpr std::uint32_t MakeP2pPathId(std::uint16_t local_id,
                                              std::uint16_t remote_id) noexcept {

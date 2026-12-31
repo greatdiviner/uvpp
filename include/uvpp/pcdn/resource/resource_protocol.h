@@ -50,7 +50,7 @@ inline constexpr std::uint16_t kMagic = 0x5550;
 inline constexpr std::uint8_t kVersion = 1;
 /// 旧定长头长度：2 + 1 + 1 + 2 + 8 + 2 + 4。**仅 OFF 构型使用**：protobuf 构型没有定长头，
 /// payload 的偏移由 protobuf 自身携带（`kEnvelopeHeaderBytes` 在此构型下为 0）。
-#if defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF
+#if UVPP_HAS_PROTOBUF
 inline constexpr std::size_t kEnvelopeHeaderBytes = 0;
 #else
 inline constexpr std::size_t kEnvelopeHeaderBytes = 20;

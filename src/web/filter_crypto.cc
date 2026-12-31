@@ -15,7 +15,7 @@
 #include <string_view>
 #include <utility>
 
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
 
 #include <openssl/evp.h>
 

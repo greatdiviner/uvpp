@@ -4,7 +4,7 @@
 
 #include "uvpp/transport/tls.h"
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 
 #include <algorithm>
 #include <chrono>

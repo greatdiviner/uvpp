@@ -418,13 +418,13 @@ const Capability* CapabilitySet::Find(Transport transport,
 
 LocalEnvironment DefaultP2pEnvironment() noexcept {
   LocalEnvironment env;
-#if defined(UVPP_HAS_P2P_QUIC) && UVPP_HAS_P2P_QUIC
+#if UVPP_HAS_P2P_QUIC
   env.quic_available = true;
 #endif
-#if defined(UVPP_HAS_P2P_TCP) && UVPP_HAS_P2P_TCP
+#if UVPP_HAS_P2P_TCP
   env.tcp_tls_available = true;
 #endif
-#if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
+#if UVPP_HAS_KCP_FEC
   env.kcp_fec_available = true;
 #endif
   return env;

@@ -27,7 +27,7 @@
 #include <string_view>
 #include <vector>
 
-#if defined(UVPP_HAS_POSTGRES) && UVPP_HAS_POSTGRES
+#if UVPP_HAS_POSTGRES
 
 namespace {
 

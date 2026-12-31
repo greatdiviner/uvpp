@@ -4,7 +4,7 @@
 
 #include <uvpp/signaling/signaling_wire_proto.h>
 
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 
 #include <cstring>
 #include <utility>

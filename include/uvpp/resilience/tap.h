@@ -27,7 +27,7 @@
 #include <string>
 #include <string_view>
 
-#if defined(UVPP_HAS_TAP) && UVPP_HAS_TAP
+#if UVPP_HAS_TAP
 
 namespace uvpp {
 namespace tap {

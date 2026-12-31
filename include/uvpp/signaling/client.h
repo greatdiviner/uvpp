@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-#if defined(UVPP_HAS_KCP)
+#if UVPP_HAS_KCP
 #include <uvpp/transport/kcp.h>
 #include <uvpp/p2p/p2p.h>
 #endif
@@ -59,7 +59,7 @@ struct UVPP_API ClientStats {
 
 struct UVPP_API ClientOptions {
   Endpoint server;
-#if defined(UVPP_HAS_KCP)
+#if UVPP_HAS_KCP
   /// `kKcp` = 走 KCP 建连。与 TCP 的差别只在"怎么建立这条 `Stream`"。
   Transport transport = Transport::kTcp;
   /// `transport == kKcp` 时的 ARQ 参数。
@@ -78,7 +78,7 @@ struct UVPP_API ClientOptions {
   std::string policy;
   Caps caps;
   /// 空 = 明文。
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
   std::shared_ptr<TlsContext> tls;
 #endif
   std::size_t max_message_bytes = kDefaultMaxMessageBytes;

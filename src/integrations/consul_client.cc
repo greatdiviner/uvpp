@@ -19,7 +19,7 @@
 namespace uvpp {
 namespace integrations {
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 namespace {
 
 bool IsOk(int status) { return status >= 200 && status < 300; }
@@ -64,7 +64,7 @@ Result<std::shared_ptr<ConsulClient>> ConsulClient::Create(std::shared_ptr<http:
   Url base = std::move(*parsed);
   if (!base.query.empty()) return Error(UV_EINVAL);
   if (base.path.empty()) base.path = "/";
-#if !defined(UVPP_HAS_TLS)
+#if !UVPP_HAS_TLS
   if (base.secure()) return Error(UV_ENOTSUP);
 #endif
   base.fragment.clear();

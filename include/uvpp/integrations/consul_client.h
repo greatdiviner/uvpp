@@ -18,7 +18,7 @@
 #include <string_view>
 #include <vector>
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 #include <uvpp/web/http_client.h>
 #endif
 
@@ -36,7 +36,7 @@ struct ConsulOptions {
   std::shared_ptr<metrics::MetricSink> sink;
 };
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 /// Consul's HTTP API, the two parts a service actually needs: KV and health.
 ///

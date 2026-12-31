@@ -10,7 +10,7 @@
 
 #include <uvpp/core/hash.h>
 #include <uvpp/pcdn/resource/deploy.h>
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 #include <uvpp/pcdn/resource/deploy_wire_proto.h>
 #endif
 #include <uvpp/pcdn/resource/layout.h>
@@ -81,7 +81,7 @@ UVPP_TEST(block_deploy, deploy_type_only_accepts_zero_and_one) {
   request.deploy_type = static_cast<DeployType>(2);
   CHECK_EQ(uvpp::pcdn::resource::EncodeDeployBlockRequest(request).error(), UV_EINVAL);
 
-#if defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF
+#if UVPP_HAS_PROTOBUF
   // protobuf 构型：手工构造 `deploy_type = 2`（字段 10，varint），解码必须拒，
   // 且按"未知枚举 == UV_ENOTSUP"的口径（与 registry/index 同一条规则），不降级成默认值。
   // 先拿一条合法 protobuf 请求，再在尾部追加 `deploy_type = 2`（字段 10，varint）。

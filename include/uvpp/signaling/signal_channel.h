@@ -24,7 +24,7 @@
 #include <string>
 #include <string_view>
 
-#if defined(UVPP_HAS_SIGNAL_CHANNEL) && UVPP_HAS_SIGNAL_CHANNEL
+#if UVPP_HAS_SIGNAL_CHANNEL
 
 namespace uvpp {
 

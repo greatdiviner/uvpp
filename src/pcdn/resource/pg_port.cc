@@ -4,7 +4,7 @@
 
 #include <uvpp/pcdn/resource/pg_port.h>
 
-#if defined(UVPP_HAS_POSTGRES) && UVPP_HAS_POSTGRES
+#if UVPP_HAS_POSTGRES
 
 #include <uvpp/core/error.h>
 #include <uvpp/store/postgres/pg_param.h>

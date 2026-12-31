@@ -18,11 +18,11 @@
 
 #include "test_framework.h"
 #include "test_support.h"
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 #include "test_tls_certificate.h"
 #endif
 
-#if defined(UVPP_HAS_TRANSPORT_POLICY) && UVPP_HAS_TRANSPORT_POLICY
+#if UVPP_HAS_TRANSPORT_POLICY
 
 using namespace std::chrono_literals;
 
@@ -110,7 +110,7 @@ BufferChain Slice(const std::shared_ptr<ByteBufferPool>& pool, char ch) {
   return BufferChain(buffer);
 }
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 Task<void> RunTlsHandshake(std::shared_ptr<uvpp::TlsStream> tls,
                            std::atomic<int>* done, uvpp_test::Cell<int>* status,
                            std::chrono::milliseconds timeout) {
@@ -493,7 +493,7 @@ UVPP_TEST(transport_policy, budget_policy_per_tag_buckets_refund_and_unlimited) 
   CHECK_EQ(BudgetPolicy::Create(bad).error(), UV_EINVAL);
 }
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 UVPP_TEST(transport_policy, security_profile_tls_client_server_rotation_and_expiry) {
   using namespace uvpp_test;
   auto server_profile = SecurityProfile::Create(

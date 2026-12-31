@@ -74,7 +74,7 @@ std::string EncodeWriteRequest(std::span<const PromSeries> series) {
   return std::string(writer.bytes());
 }
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 PromWriter::PromWriter(std::shared_ptr<http::Client> http, PromWriteOptions options)
     : http_(std::move(http)), options_(std::move(options)) {}
@@ -91,7 +91,7 @@ Result<std::shared_ptr<PromWriter>> PromWriter::Create(std::shared_ptr<http::Cli
   if (!parsed) return Error(parsed.error());
   Url url = std::move(*parsed);
   if (url.path.empty() || url.path == "/") return Error(UV_EINVAL);
-#if !defined(UVPP_HAS_TLS)
+#if !UVPP_HAS_TLS
   if (url.secure()) return Error(UV_ENOTSUP);
 #endif
   url.fragment.clear();

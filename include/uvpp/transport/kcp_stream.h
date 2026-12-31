@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <uvpp/features.h>
+
+#if UVPP_HAS_KCP
+
 #include <uvpp/core/export.h>
 
 #include <chrono>
@@ -24,7 +28,7 @@
 #include <uvpp/core/task.h>
 #include <uvpp/transport/udp.h>
 
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#if UVPP_HAS_KCP_CONV_MIGRATION
 #include <uvpp/transport/kcp_migration.h>
 #endif
 
@@ -157,7 +161,7 @@ class UVPP_API KcpStream final : public Stream, public std::enable_shared_from_t
   /// 当前会话 MTU。
   int Mtu() const;
 
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#if UVPP_HAS_KCP_CONV_MIGRATION
   // --- Conv negotiation / migration ----------------------------------------
   /// Enables data-plane authentication and optional plaintext Tag migration on
   /// this session. Must be called before exchanging business datagrams. With
@@ -248,3 +252,5 @@ class UVPP_API KcpListener final : public Listener,
 };
 
 }  // namespace uvpp
+
+#endif  // UVPP_HAS_KCP

@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <uvpp/features.h>
+
+#if UVPP_HAS_KCP
+
 #include <uvpp/core/export.h>
 
 #include <cstddef>
@@ -90,3 +94,5 @@ UVPP_API bool DecodeKcpWireHeader(std::span<const std::uint8_t> in, KcpWireHeade
 UVPP_API bool IsKcpControlFrame(std::span<const std::uint8_t> in) noexcept;
 
 }  // namespace uvpp
+
+#endif  // UVPP_HAS_KCP

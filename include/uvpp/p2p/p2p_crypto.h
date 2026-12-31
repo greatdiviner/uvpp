@@ -10,11 +10,11 @@
 #include <uvpp/p2p/p2p_wire.h>
 #include <uvpp/core/result.h>
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION && \
-    defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP
+#if UVPP_HAS_P2P_NEGOTIATION && \
+    UVPP_HAS_P2P_UDP
 #include <uvpp/p2p/p2p_path.h>
 #endif
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#if UVPP_HAS_KCP_CONV_MIGRATION
 #include <uvpp/transport/kcp_auth.h>
 #endif
 
@@ -29,8 +29,8 @@
 
 namespace uvpp {
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION && \
-    defined(UVPP_HAS_P2P_CRYPTO) && UVPP_HAS_P2P_CRYPTO
+#if UVPP_HAS_P2P_NEGOTIATION && \
+    UVPP_HAS_P2P_CRYPTO
 
 inline constexpr std::size_t kP2pKeyBytes = 32;
 inline constexpr std::size_t kP2pX25519KeyBytes = 32;
@@ -105,12 +105,12 @@ UVPP_API Result<KeySchedule> DeriveP2pKeySchedule(const KeyScheduleInput& input)
 UVPP_API Result<void> VerifyP2pConfirmTag(const KeySchedule& schedule,
                                           std::span<const std::uint8_t> peer_tag);
 
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP
+#if UVPP_HAS_P2P_UDP
 /// Builds the PathProbe k_path HMAC-SHA256 (truncated to 16 bytes) adapter.
 UVPP_API p2p::PathProbeAuth MakeP2pPathProbeAuth(std::span<const std::uint8_t> path_key);
 #endif
 
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#if UVPP_HAS_KCP_CONV_MIGRATION
 /// AES-256-GCM implementation of KcpAuthProvider.  Base key = k_migrate (32B);
 /// DeriveKey(session_token) uses HKDF-SHA256(salt=token, ikm=base_key).
 /// Seal format: nonce(12) || ciphertext || tag(16); Open verifies AAD + tag

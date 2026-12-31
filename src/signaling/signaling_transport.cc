@@ -12,10 +12,10 @@
 #include <cmath>
 #include <utility>
 
-#if defined(UVPP_HAS_DNS) && UVPP_HAS_DNS
+#if UVPP_HAS_DNS
 #include <uvpp/transport/dialer.h>
 #endif
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_TLS
 #include <uvpp/transport/tls.h>
 #include <fstream>
 #include <sstream>
@@ -123,8 +123,8 @@ TransportDialers TransportDialers::Default(Loop* loop, RacePolicy policy) {
   dialers.tls_tcp = [loop](const SignalingEndpoint& endpoint, TransportKind kind,
                            CancelToken token) -> Task<Result<std::shared_ptr<Stream>>> {
     (void)kind;
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS && defined(UVPP_HAS_P2P_TCP) && UVPP_HAS_P2P_TCP && \
-    defined(UVPP_HAS_DNS) && UVPP_HAS_DNS
+#if UVPP_HAS_TLS && UVPP_HAS_P2P_TCP && \
+    UVPP_HAS_DNS
     (void)loop;
     if (!endpoint.tls_endpoint.valid()) co_return Error(UV_EINVAL);
     std::shared_ptr<TlsContext> context = endpoint.tls_context;

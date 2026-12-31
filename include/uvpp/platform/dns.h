@@ -21,7 +21,7 @@
 
 namespace uvpp {
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 /// How long a resolved answer is reused, and how big the table may get.
 struct UVPP_API DnsCacheOptions {

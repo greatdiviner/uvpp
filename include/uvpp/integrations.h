@@ -30,7 +30,7 @@
 #include <uvpp/integrations/sigv4.h>
 #include <uvpp/integrations/snappy.h>
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 #include <uvpp/integrations/consul_client.h>
 #include <uvpp/integrations/es_client.h>
 #include <uvpp/integrations/prom_remote_write.h>

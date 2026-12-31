@@ -261,7 +261,7 @@ NatLinkStrategy EvaluateNatLinkStrategy(const std::optional<NatProfile>& v4,
   return strategy;
 }
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
 NatCandidateApplyResult ApplyNatPolicyToCandidates(const NatLinkStrategy& strategy,
                                                        std::vector<P2pCandidate>& candidates) {
   NatCandidateApplyResult result;

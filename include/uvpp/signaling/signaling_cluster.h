@@ -37,7 +37,7 @@
 #include <uvpp/signaling/signaling.h>
 #include <uvpp/signaling/signaling_router.h>
 
-#if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#if UVPP_HAS_REDIS
 #include <uvpp/store/redis/redis_client.h>
 #include <uvpp/store/redis/redis_resp.h>
 #include <uvpp/store/redis/redis_subscriber.h>
@@ -201,7 +201,7 @@ class UVPP_API MemoryOfflineStore final : public OfflineStore {
 // Redis 介质（仅 UVPP_HAS_REDIS=1）
 // ---------------------------------------------------------------------------
 
-#if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#if UVPP_HAS_REDIS
 
 /// 与 `registry::RedisCommandExecutor` 同一形状：只暴露一条命令的执行，方便假件注入。
 class UVPP_API RedisCommandExecutor {

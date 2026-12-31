@@ -4,7 +4,7 @@
 
 #include <uvpp/signaling/signal_channel.h>
 
-#if defined(UVPP_HAS_SIGNAL_CHANNEL) && UVPP_HAS_SIGNAL_CHANNEL
+#if UVPP_HAS_SIGNAL_CHANNEL
 
 #include <uvpp/core/go.h>
 #include <uvpp/transport/udp.h>

@@ -59,7 +59,7 @@ using Listener = TcpListener;
 using Handler = StreamServer::Handler;
 using ServerOptions = StreamServerOptions;
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 using ClientOptions = StreamClientOptions;
 
@@ -156,7 +156,7 @@ using Listener = PipeListener;
 using Handler = StreamServer::Handler;
 using ServerOptions = StreamServerOptions;
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 using ClientOptions = StreamClientOptions;
 
@@ -238,6 +238,7 @@ class Server final {
 
 }  // namespace pipe
 
+#if UVPP_HAS_KCP
 // --- kcp ----------------------------------------------------------------------
 
 namespace kcp {
@@ -247,7 +248,7 @@ using Listener = KcpListener;
 using Handler = StreamServer::Handler;
 using ServerOptions = StreamServerOptions;
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 using ClientOptions = StreamClientOptions;
 
@@ -321,6 +322,7 @@ class Server final {
 };
 
 }  // namespace kcp
+#endif  // UVPP_HAS_KCP
 
 // --- udp ----------------------------------------------------------------------
 

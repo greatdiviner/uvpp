@@ -7,7 +7,7 @@
 #include "test_framework.h"
 #include "test_tls_certificate.h"
 
-#if defined(UVPP_HAS_PICOQUIC) && UVPP_HAS_PICOQUIC && defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_PICOQUIC && UVPP_HAS_TLS
 
 #include <uvpp/p2p/picoquic_backend.h>
 

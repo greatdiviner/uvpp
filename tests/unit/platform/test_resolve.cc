@@ -16,7 +16,7 @@ using namespace uvpp;
 using namespace std::chrono_literals;
 using uvpp_test::WaitFor;
 
-#if !defined(UVPP_HAS_DNS)
+#if !UVPP_HAS_DNS
 
 // Nothing to test when the wrapper was configured with -DUVPP_DNS=OFF.
 

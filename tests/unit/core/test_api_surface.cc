@@ -87,7 +87,7 @@ UVPP_TEST(api, the_explicit_loop_overload_binds_and_accepts) {
 }
 
 UVPP_TEST(api, http_client_create_returns_a_result) {
-#if defined(UVPP_HAS_HTTP)
+#if UVPP_HAS_HTTP
   using uvpp::http::Client;
   using uvpp::http::ClientOptions;
 
@@ -116,9 +116,11 @@ UVPP_TEST(api, http_client_create_returns_a_result) {
 }
 
 UVPP_TEST(api, the_knob_structs_are_named_options) {
+#if UVPP_HAS_KCP
   // `KcpOptions` predates the contract; it is an alias, not a second type.
   static_assert(std::is_same_v<uvpp::KcpOptions, uvpp::KcpOptions>,
                 "KcpOptions must stay an alias of KcpOptions");
+#endif
   // 3.22 spelled these `Policy`; the names stay as aliases so nothing breaks,
   // but there is exactly one type behind each pair.
   static_assert(std::is_same_v<uvpp::StreamServerOptions, uvpp::StreamServerOptions>);
@@ -153,7 +155,9 @@ UVPP_TEST(api, addresses_are_answered_by_every_layer) {
     { st.peer_name() } -> std::convertible_to<std::string>;
   });
   static_assert(requires(const uvpp::StreamServer& sv) { sv.connection_count(); });
+#if UVPP_HAS_KCP
   static_assert(requires(const uvpp::KcpListener& kl) { kl.connection_count(); });
+#endif
 
   // The default is "empty", so protocol code can ask a `MockStream` or a pipe for
   // an address without first testing the transport.

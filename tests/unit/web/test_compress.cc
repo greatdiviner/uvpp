@@ -45,7 +45,7 @@ std::string SampleBody() {
 
 // --- negotiation -------------------------------------------------------------
 
-#if !defined(UVPP_HAS_ZLIB)
+#if !UVPP_HAS_ZLIB
 
 UVPP_TEST(compress, without_zlib_nothing_is_negotiated) {
   CHECK_FALSE(uvpp::ContentCodecAvailable(uvpp::ContentCodec::kGzip));
@@ -119,7 +119,7 @@ UVPP_TEST(compress, media_types_that_are_already_compressed_are_left_alone) {
   CHECK_FALSE(uvpp::IsCompressedMediaType("application/wasm"));
 }
 
-#if defined(UVPP_HAS_ZLIB)
+#if UVPP_HAS_ZLIB
 
 UVPP_TEST(compress, round_trip_gzip_and_deflate) {
   const std::string body = SampleBody();
@@ -180,7 +180,7 @@ UVPP_TEST(compress, hostile_and_broken_input_is_refused) {
 
 #endif  // UVPP_HAS_ZLIB
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 Task<void> RunServer(std::shared_ptr<Server> server) {
   co_await server->Serve();
@@ -294,7 +294,7 @@ bool WaitDone(const Outcome& out) {
   return uvpp_test::WaitFor([&]() { return out.done.load() == 1; }, 10s);
 }
 
-#if defined(UVPP_HAS_ZLIB)
+#if UVPP_HAS_ZLIB
 
 UVPP_TEST(compress, server_negotiates_and_client_decodes) {
   Fixture fixture;

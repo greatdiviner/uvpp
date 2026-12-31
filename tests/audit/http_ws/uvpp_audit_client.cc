@@ -146,7 +146,7 @@ uvpp::Task<int> Run(std::vector<std::string> args, bool* ok, std::string* output
     if (HasArg(args, "--ws-follow-redirects")) ws_options.handshake.follow_redirects = true;
     const std::string ws_max_redirects = ArgValue(args, "--ws-max-redirects");
     if (!ws_max_redirects.empty()) ws_options.handshake.max_redirects = std::stoull(ws_max_redirects);
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
     if (HasArg(args, "--insecure")) {
       uvpp::TlsOptions tls_options;
       tls_options.role = uvpp::TlsRole::kClient;
@@ -195,7 +195,7 @@ uvpp::Task<int> Run(std::vector<std::string> args, bool* ok, std::string* output
   if (!max_redirects.empty()) options.max_redirects = std::stoi(max_redirects);
   if (HasArg(args, "--compress")) options.compression.enabled = true;
   if (HasArg(args, "--allow-insecure-redirects")) options.allow_insecure_redirects = true;
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
   const bool need_tls_ctx = HasArg(args, "--insecure") || !ArgValue(args, "--ca-file").empty() ||
                             !ArgValue(args, "--tls-cert").empty();
   if (need_tls_ctx) {

@@ -8,10 +8,10 @@
 #include <uvpp/p2p/p2p_wire.h>
 #include <uvpp/core/timer.h>
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION && \
-    defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP && \
-    defined(UVPP_HAS_KCP) && UVPP_HAS_KCP && \
-    defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#if UVPP_HAS_P2P_NEGOTIATION && \
+    UVPP_HAS_P2P_UDP && \
+    UVPP_HAS_KCP && \
+    UVPP_HAS_KCP_CONV_MIGRATION
 
 #include <uv.h>
 
@@ -39,7 +39,7 @@ bool IsFecBody(std::span<const std::uint8_t> body) noexcept {
   return body.size() >= kFecHeaderBytes && body[8] == 'U' && body[9] == 'F' &&
          body[10] == 'E' && body[11] == 'C';
 }
-#if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
+#if UVPP_HAS_KCP_FEC
 std::uint16_t LoadLe16(const std::uint8_t* p) noexcept {
   return util::codec::load_u16_le(p);
 }
@@ -85,7 +85,7 @@ Result<void> ValidateFecOptions(const KcpFecOptions& options) {
   return Result<void>{};
 }
 
-#if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
+#if UVPP_HAS_KCP_FEC
 std::string BuildFecAad(std::uint64_t conv, std::uint32_t group_id,
                         std::uint16_t shard_index, std::uint16_t data_shards,
                         std::uint16_t parity_shards) {
@@ -171,7 +171,7 @@ Result<std::vector<std::string>> EncodeP2pKcpFecGroup(
     std::uint64_t conv, std::uint32_t group_id, const KcpFecOptions& options,
     const std::shared_ptr<KcpAuthProvider>& provider, std::string_view session_token,
     std::span<const std::string_view> payloads) {
-#if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
+#if UVPP_HAS_KCP_FEC
   if (provider == nullptr || session_token.empty()) return Error(UV_EACCES);
   if (conv == 0) return Error(UV_EINVAL);
   auto opt_ok = ValidateFecOptions(options);
@@ -275,7 +275,7 @@ struct KcpFecDecoder::Impl {
   }
 };
 
-#if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
+#if UVPP_HAS_KCP_FEC
 namespace {
 
 Result<void> ValidateShardPlaintext(std::size_t shard_size, std::size_t max_shard_bytes,
@@ -302,7 +302,7 @@ KcpFecDecoder::~KcpFecDecoder() = default;
 Result<std::unique_ptr<KcpFecDecoder>> KcpFecDecoder::Create(
     std::uint64_t conv, const KcpFecOptions& options,
     std::shared_ptr<KcpAuthProvider> provider, std::string_view session_token) {
-#if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
+#if UVPP_HAS_KCP_FEC
   auto opt_ok = ValidateFecOptions(options);
   if (!opt_ok) return Error(opt_ok.error());
   if (!options.enabled || conv == 0) return Error(UV_EINVAL);
@@ -334,7 +334,7 @@ std::size_t KcpFecDecoder::pending_groups() const noexcept {
 
 Result<std::vector<std::string>> KcpFecDecoder::AddBody(
     const Endpoint& from, std::span<const std::uint8_t> body) {
-#if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
+#if UVPP_HAS_KCP_FEC
   if (!impl_ || impl_->provider == nullptr) return Error(UV_EACCES);
   auto parsed = ParseFecHeader(body);
   if (!parsed) {
@@ -592,7 +592,7 @@ int KcpHub::EnsureFecTimer() {
 }
 
 void KcpHub::FlushFec(KcpTransport& transport, const Endpoint& to) {
-#if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
+#if UVPP_HAS_KCP_FEC
   if (transport.fec_pending_.empty()) return;
   const std::weak_ptr<UdpMainSocket> weak_socket = socket_;
   auto send_body = [&](const std::string& body) {
@@ -687,7 +687,7 @@ Result<std::shared_ptr<KcpTransport>> KcpHub::Open(P2pKcpOptions options) {
     return Error(fec_ok.error());
   }
   if (options.fec.enabled) {
-#if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
+#if UVPP_HAS_KCP_FEC
     if (!options.migration.payload_auth) return Error(UV_EACCES);
 #else
     return Error(UV_ENOTSUP);

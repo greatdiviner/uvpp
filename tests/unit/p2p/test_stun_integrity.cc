@@ -46,7 +46,7 @@ int ErrorOf(const uvpp::Result<T>& result) {
   return result.has_value() ? 0 : result.error();
 }
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 
 /// 十六进制转字节（忽略所有非十六进制字符）。写向量时比 `\x` 转义好核对。
 std::string FromHex(std::string_view hex) {
@@ -509,7 +509,7 @@ UVPP_TEST(stun_integrity, failover_rejects_nonsense_options) {
 // 10. 没编 OpenSSL 时，整个能力显式不可用（而不是"算出一个错的值"）
 // ---------------------------------------------------------------------------
 UVPP_TEST(stun_integrity, integrity_is_unavailable_without_tls) {
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
   CHECK_TRUE(true);  // 本构型编了 OpenSSL：可用性由上面 9 条覆盖
 #else
   const IntegrityKey key{"s3cr3t", IntegrityAlgorithm::kSha1};

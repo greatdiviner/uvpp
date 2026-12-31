@@ -6,7 +6,7 @@
 
 #include <uvpp/pcdn/resource/heat_wire_proto.h>
 
-#if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#if UVPP_HAS_REDIS
 
 #include <algorithm>
 #include <cstdint>
@@ -378,7 +378,7 @@ Task<Result<ShardMeta>> RedisHeatStaging::Meta(std::uint32_t shard) {
   ShardMeta meta;
   const auto items = reply->Items();
   if (!items.empty()) meta.initialized = true;
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   // 新值优先：`v2` 在就按 protobuf 解，没有才回落文本字段（旧写新读）。
   for (std::size_t i = 0; i + 1 < items.size(); i += 2) {
     if (items[i].View() != kShardMetaProtoField) continue;
@@ -413,7 +413,7 @@ Task<Result<void>> RedisHeatStaging::SetMeta(std::uint32_t shard, const ShardMet
   hset.Arg("t3600").ArgInt(static_cast<std::int64_t>(meta.tick_3600s));
   hset.Arg("top").ArgInt(static_cast<std::int64_t>(meta.top_projected_at));
   hset.Arg("rollup").ArgInt(static_cast<std::int64_t>(meta.rollup_flushed_at));
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   // 双写：同一个 HSET 里再挂一份 protobuf 副本。老副本读文本字段，新副本读 `v2`，
   // 一次 RTT、原子，滚动升级期间不会出现"tick 时钟丢了"这种不可恢复的错。
   if (auto encoded = resource::EncodeShardMetaProto(meta); encoded) {

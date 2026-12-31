@@ -22,7 +22,7 @@
 #include <unordered_map>
 #include <utility>
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 #include <openssl/evp.h>
 #endif
 
@@ -56,7 +56,7 @@ std::uint32_t GetU32(std::string_view bytes, std::size_t offset) {
          static_cast<std::uint32_t>(static_cast<std::uint8_t>(bytes[offset + 3]));
 }
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 
 const EVP_MD* DigestFor(IntegrityAlgorithm algorithm) {
   return algorithm == IntegrityAlgorithm::kSha256 ? EVP_sha256() : EVP_sha1();
@@ -402,7 +402,7 @@ bool Message::HasMessageIntegrity() const noexcept {
 }
 
 Result<void> Message::SetMessageIntegrity(const IntegrityKey& key) {
-#if !defined(UVPP_HAS_TLS)
+#if !UVPP_HAS_TLS
   (void)key;
   return Error(UV_ENOTSUP);
 #else
@@ -472,7 +472,7 @@ Result<std::string> Message::EncodeWithIntegrity(const IntegrityKey& key) const 
 
 Result<std::string> LongTermSecret(std::string_view username, std::string_view realm,
                                    std::string_view password) {
-#if !defined(UVPP_HAS_TLS)
+#if !UVPP_HAS_TLS
   (void)username;
   (void)realm;
   (void)password;
@@ -497,7 +497,7 @@ Result<std::string> LongTermSecret(std::string_view username, std::string_view r
 }
 
 Result<IntegrityAlgorithm> VerifyIntegrity(std::string_view wire, std::string_view secret) {
-#if !defined(UVPP_HAS_TLS)
+#if !UVPP_HAS_TLS
   (void)wire;
   (void)secret;
   return Error(UV_ENOTSUP);
@@ -1358,7 +1358,7 @@ Result<std::shared_ptr<Responder>> Responder::Listen(Loop* loop, const Responder
   if (loop == nullptr || !spec.primary.valid()) {
     return Error(UV_EINVAL);
   }
-#if !defined(UVPP_HAS_TLS)
+#if !UVPP_HAS_TLS
   if (!options.integrity_secret.empty()) {
     return Error(UV_ENOTSUP);  // HMAC needs OpenSSL
   }

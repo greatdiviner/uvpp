@@ -23,6 +23,7 @@ using namespace std::chrono_literals;
 namespace {
 
 using uvpp::Endpoint;
+#if UVPP_HAS_KCP
 using uvpp::KcpAuthProvider;
 using uvpp::KcpControlMessage;
 using uvpp::KcpConvSpace;
@@ -36,6 +37,7 @@ using uvpp::KcpNegotiatorOptions;
 using uvpp::KcpPathOptions;
 using uvpp::KcpPathValidator;
 using uvpp::KcpSessionOptions;
+#endif  // UVPP_HAS_KCP
 
 std::span<const std::uint8_t> AsBytes(const std::string& s) {
   return std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());

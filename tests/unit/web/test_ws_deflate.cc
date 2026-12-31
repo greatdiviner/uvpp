@@ -22,7 +22,7 @@ using namespace std::chrono_literals;
 
 namespace {
 
-#if defined(UVPP_HAS_ZLIB)
+#if UVPP_HAS_ZLIB
 
 using uvpp::Endpoint;
 using uvpp::Loop;
@@ -209,7 +209,7 @@ UVPP_TEST(ws_deflate, an_inflated_message_is_still_bounded_by_max_message_bytes)
 
 // --- handshake over a real socket --------------------------------------------
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 Task<void> RunServer(std::shared_ptr<uvpp::http::Server> server) { co_await server->Serve(); }
 

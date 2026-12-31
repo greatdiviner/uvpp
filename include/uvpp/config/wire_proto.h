@@ -20,7 +20,7 @@
 
 #include <uvpp/config/config.h>
 
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>

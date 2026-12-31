@@ -3,11 +3,11 @@
 
 #include <uvpp/p2p/p2p_transport.h>
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
 
 #include <uvpp/platform/random.h>
 
-#if defined(UVPP_HAS_DNS) && UVPP_HAS_DNS && defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_DNS && UVPP_HAS_TLS
 #include <uvpp/transport/dialer.h>
 #include <uvpp/transport/tls.h>
 #endif
@@ -491,9 +491,9 @@ void ModeCoordinator::Rollback(std::uint64_t now_ms) noexcept {
 // KCP data transport adapter
 // ---------------------------------------------------------------------------
 
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP && \
-    defined(UVPP_HAS_KCP) && UVPP_HAS_KCP && \
-    defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#if UVPP_HAS_P2P_UDP && \
+    UVPP_HAS_KCP && \
+    UVPP_HAS_KCP_CONV_MIGRATION
 
 Result<std::shared_ptr<KcpDataTransport>> KcpDataTransport::Open(
     std::shared_ptr<KcpHub> hub, KcpDataOptions options) {
@@ -578,7 +578,7 @@ void KcpDataTransport::Abort() noexcept {
 // QUIC callback-driven data transport
 // ---------------------------------------------------------------------------
 
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP
+#if UVPP_HAS_P2P_UDP
 
 namespace {
 
@@ -835,7 +835,7 @@ Task<DirectTcpResult> TryP2pDirectTcp(const DirectTcpOptions& options,
   co_return result;
 }
 
-#if defined(UVPP_HAS_DNS) && UVPP_HAS_DNS && defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_DNS && UVPP_HAS_TLS
 Task<Result<std::shared_ptr<Stream>>> DialP2pTlsTcp(std::shared_ptr<Dialer> dialer,
                                                     std::shared_ptr<TlsContext> tls,
                                                     Endpoint peer, CancelToken token) {

@@ -142,7 +142,7 @@ bool StartNode(LoopThread& thread, Node* node, Transport transport, Probes* prob
     options.node = "n1";
     options.heartbeat = 200ms;
     options.idle_timeout = 10s;
-#if defined(UVPP_HAS_KCP)
+#if UVPP_HAS_KCP
     options.transport = transport;
 #else
     (void)transport;
@@ -186,7 +186,7 @@ void Spawn(LoopThread& thread, Task<void> task) {
   thread.RunInLoopSync([&]() { UVPP_GO(thread.loop(), std::move(task)); });
 }
 
-#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
+#if UVPP_HAS_KCP
 struct Flow {
   std::shared_ptr<Client> client;
   std::shared_ptr<Socket> socket;

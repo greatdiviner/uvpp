@@ -19,6 +19,7 @@
 namespace {
 
 using uvpp::Endpoint;
+#if UVPP_HAS_KCP
 using uvpp::KcpAuthProvider;
 using uvpp::KcpOptions;
 using uvpp::KcpConn;
@@ -28,6 +29,7 @@ using uvpp::KcpFrameOptions;
 using uvpp::KcpWireHeader;
 using uvpp::KcpFrameKeys;
 using uvpp::KcpSessionOptions;
+#endif  // UVPP_HAS_KCP
 
 constexpr std::uint64_t kMsNanos = 1000000ull;
 

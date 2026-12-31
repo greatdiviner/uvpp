@@ -80,7 +80,7 @@ Result<int> SignalAwaiter::await_resume() noexcept {
   return slot_->signum;
 }
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 // --- DNS ----------------------------------------------------------------------
 
@@ -245,7 +245,7 @@ bool BlockingAwaiter::await_suspend(std::coroutine_handle<> handle) {
 
 // --- files --------------------------------------------------------------------
 
-#if defined(UVPP_HAS_FS)
+#if UVPP_HAS_FS
 
 FsOpenAwaiter::~FsOpenAwaiter() {
   if (slot_) {

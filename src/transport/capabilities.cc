@@ -62,24 +62,24 @@ Capabilities LocalCapabilities() {
   Capabilities c;
   c.version = cap::kVersion;
   c.transports = cap::kTcp | cap::kUdp | cap::kPipe | cap::kP2p;
-#if defined(UVPP_HAS_FEC) && UVPP_HAS_FEC
+#if UVPP_HAS_FEC
   c.transports |= cap::kKcp;
   c.fec = cap::kFecNone | cap::kFecReedSolomon;
 #else
   c.fec = cap::kFecNone;
 #endif
-#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
+#if UVPP_HAS_KCP
   c.transports |= cap::kKcp;
 #endif
-#if defined(UVPP_HAS_HTTP) && UVPP_HAS_HTTP
+#if UVPP_HAS_HTTP
   c.transports |= cap::kHttp | cap::kWs;
 #endif
   c.encryption = cap::kPlain;
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_TLS
   c.encryption |= cap::kTls | cap::kMtls;
 #endif
   c.compression = cap::kCompressionNone;
-#if defined(UVPP_HAS_ZLIB) && UVPP_HAS_ZLIB
+#if UVPP_HAS_ZLIB
   c.compression |= cap::kCompressionDeflate;
 #endif
   c.congestion = cap::kCcCubic;

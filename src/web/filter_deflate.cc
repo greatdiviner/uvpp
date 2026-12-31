@@ -18,7 +18,7 @@ namespace uvpp {
 namespace filter {
 namespace internal {
 
-#if defined(UVPP_HAS_ZLIB)
+#if UVPP_HAS_ZLIB
 
 #include <zlib.h>
 

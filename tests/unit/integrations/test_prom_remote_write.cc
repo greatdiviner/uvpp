@@ -22,7 +22,7 @@
 #include "test_framework.h"
 #include "test_support.h"
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 namespace {
 

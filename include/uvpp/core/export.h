@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <uvpp/features.h>
+
 /// Symbol visibility for a shared uvpp.
 ///
 /// Static builds (the default) define nothing here, so UVPP_API expands to

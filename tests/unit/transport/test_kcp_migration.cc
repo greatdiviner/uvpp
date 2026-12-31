@@ -20,6 +20,7 @@ using namespace std::chrono_literals;
 namespace {
 
 using uvpp::Endpoint;
+#if UVPP_HAS_KCP
 using uvpp::KcpAuthProvider;
 using uvpp::KcpOptions;
 using uvpp::KcpIncomingPacket;
@@ -30,6 +31,7 @@ using uvpp::KcpMigrationState;
 using uvpp::KcpMode;
 using uvpp::KcpSequenceWindow;
 using uvpp::KcpStream;
+#endif  // UVPP_HAS_KCP
 using uvpp::LoopThread;
 using uvpp::Udp;
 
@@ -630,7 +632,7 @@ UVPP_TEST(kcp_migration, udp_plain_off_drops_new_address_and_keeps_primary) {
   thread.Join();
 }
 
-#if defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
+#if UVPP_HAS_TRANSPORT_METRICS
 UVPP_TEST(kcp_migration, scenario_metrics_records_migration_by_tag_and_transport) {
   using uvpp::transport::ConnectionTag;
   using uvpp::transport::Kind;

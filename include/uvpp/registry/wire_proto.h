@@ -23,7 +23,7 @@
 #include <uvpp/registry/event.h>
 #include <uvpp/registry/store.h>
 
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>

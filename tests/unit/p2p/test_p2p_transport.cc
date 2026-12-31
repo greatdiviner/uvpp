@@ -28,7 +28,7 @@ namespace {
 constexpr std::uint8_t kAll = kP2pModeBitQuicCipher | kP2pModeBitKcpCipher |
                               kP2pModeBitKcpCipherFec;
 
-#if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
+#if UVPP_HAS_KCP_FEC
 constexpr bool kKcpFecOn = true;
 #else
 constexpr bool kKcpFecOn = false;
@@ -42,7 +42,7 @@ LinkMetrics M(double loss, double jitter = 1.0) {
   return m;
 }
 
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP
+#if UVPP_HAS_P2P_UDP
 class FakeQuicBackend final : public QuicBackend {
  public:
   Result<void> Attach(QuicBackendContext context) override {
@@ -110,9 +110,9 @@ class FakeQuicBackend final : public QuicBackend {
 
 std::size_t WriteQueueSizeFor(const std::shared_ptr<Stream>& s) { return s->WriteQueueSize(); }
 
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP && \
-    defined(UVPP_HAS_KCP) && UVPP_HAS_KCP && \
-    defined(UVPP_HAS_P2P_KCP) && UVPP_HAS_P2P_KCP
+#if UVPP_HAS_P2P_UDP && \
+    UVPP_HAS_KCP && \
+    UVPP_HAS_P2P_KCP
 class FakeAuthProvider final : public KcpAuthProvider {
  public:
   Result<std::string> DeriveKey(std::string_view) const override {
@@ -152,7 +152,7 @@ P2pKcpOptions TestKcpOptions(const Endpoint& peer, std::uint32_t conv) {
 #endif
 
 
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP
+#if UVPP_HAS_P2P_UDP
 Task<void> ConnectResultHelper(std::shared_ptr<QuicDataTransport> t,
                                uvpp_test::Cell<int>* done) {
   auto r = co_await t->Connect(CancelToken{});
@@ -178,9 +178,9 @@ Task<void> MigrateTransportOne(std::shared_ptr<DataTransport> t, Endpoint peer,
   *done = r.has_value() ? 0 : r.error();
 }
 
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP && \
-    defined(UVPP_HAS_KCP) && UVPP_HAS_KCP && \
-    defined(UVPP_HAS_P2P_KCP) && UVPP_HAS_P2P_KCP
+#if UVPP_HAS_P2P_UDP && \
+    UVPP_HAS_KCP && \
+    UVPP_HAS_P2P_KCP
 Task<void> ReadKcpOnce(std::shared_ptr<KcpTransport> t, uvpp_test::Cell<int>* ok,
                        uvpp_test::Cell<int>* done) {
   auto r = co_await t->stream()->Read();
@@ -533,9 +533,9 @@ UVPP_TEST(p2p_transport, coordinator_negotiates_ack_confirm_rollback_and_rejects
   CHECK_EQ(st.error_code, UV_EBUSY);
 }
 
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP && \
-    defined(UVPP_HAS_KCP) && UVPP_HAS_KCP && \
-    defined(UVPP_HAS_P2P_KCP) && UVPP_HAS_P2P_KCP
+#if UVPP_HAS_P2P_UDP && \
+    UVPP_HAS_KCP && \
+    UVPP_HAS_P2P_KCP
 UVPP_TEST(p2p_transport, kcp_adapter_modes_validation_and_metrics) {
   LoopThread thread("uvpp.p2p.transport.kcp");
   CHECK_EQ(thread.Start(), 0);
@@ -637,7 +637,7 @@ UVPP_TEST(p2p_transport, kcp_adapter_modes_validation_and_metrics) {
 }
 #endif
 
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP
+#if UVPP_HAS_P2P_UDP
 UVPP_TEST(p2p_transport, quic_adapter_shared_socket_dispatch_connect_migrate_rollback) {
   LoopThread thread("uvpp.p2p.transport.quic");
   CHECK_EQ(thread.Start(), 0);
@@ -808,9 +808,9 @@ UVPP_TEST(p2p_transport, quic_adapter_shared_socket_dispatch_connect_migrate_rol
 }
 #endif
 
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP && \
-    defined(UVPP_HAS_KCP) && UVPP_HAS_KCP && \
-    defined(UVPP_HAS_P2P_KCP) && UVPP_HAS_P2P_KCP
+#if UVPP_HAS_P2P_UDP && \
+    UVPP_HAS_KCP && \
+    UVPP_HAS_P2P_KCP
 UVPP_TEST(p2p_transport, single_udp_socket_dispatches_quic_and_kcp) {
   LoopThread thread("uvpp.p2p.transport.mux");
   CHECK_EQ(thread.Start(), 0);
@@ -892,7 +892,7 @@ UVPP_TEST(p2p_transport, quic_dedicated_socket_opt_in_is_compile_time_flag) {
   // Default build: shared UDP socket is the only path; a dedicated port is only
   // available through the explicit UVPP_P2P_QUIC_DEDICATED_SOCKET build opt-in.
   const bool opt_in =
-#if defined(UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET) && UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET
+#if UVPP_HAS_P2P_QUIC_DEDICATED_SOCKET
       true;
 #else
       false;

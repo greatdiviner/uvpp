@@ -23,7 +23,7 @@ using namespace std::chrono_literals;
 using uvpp::turn::Class;
 using uvpp::turn::Method;
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 
 namespace {
 
@@ -238,7 +238,7 @@ UVPP_TEST(turn, channel_data_frames_and_rejects_garbage) {
            UV_EPROTO);                                                       // 长度超过实体
 }
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 
 // ---------------------------------------------------------------------------
 // 3. 完整一轮：401 挑战 → Allocate → Permission → ChannelBind → 收发 → 续约 → 撤销

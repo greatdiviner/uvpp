@@ -15,10 +15,10 @@
 
 #include <uvpp/p2p/p2p_transport.h>
 
-#if defined(UVPP_HAS_PICOQUIC) && UVPP_HAS_PICOQUIC
+#if UVPP_HAS_PICOQUIC
 #include <uvpp/p2p/picoquic_backend.h>
 #endif
-#if defined(UVPP_HAS_NGTCP2) && UVPP_HAS_NGTCP2
+#if UVPP_HAS_NGTCP2
 #include <uvpp/p2p/ngtcp2_backend.h>
 #endif
 
@@ -335,7 +335,7 @@ bool RunOne(const Kind& kind, const std::string& cert, const std::string& key, s
 
 std::vector<Kind> Kinds() {
   std::vector<Kind> kinds;
-#if defined(UVPP_HAS_PICOQUIC) && UVPP_HAS_PICOQUIC
+#if UVPP_HAS_PICOQUIC
   kinds.push_back(Kind{
       "picoquic",
       [](bool server, const std::string& cert, const std::string& key, const Endpoint& local) {
@@ -355,7 +355,7 @@ std::vector<Kind> Kinds() {
         return static_cast<PicoquicBackend&>(b).QueueStreamData(id, data, fin);
       }});
 #endif
-#if defined(UVPP_HAS_NGTCP2) && UVPP_HAS_NGTCP2
+#if UVPP_HAS_NGTCP2
   kinds.push_back(Kind{
       "ngtcp2",
       [](bool server, const std::string& cert, const std::string& key, const Endpoint& local) {

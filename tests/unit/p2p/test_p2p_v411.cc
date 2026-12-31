@@ -192,7 +192,7 @@ UVPP_TEST(p2p_v411, multi_socket_group_add_remove_collision_and_callbacks) {
   // The dedicated data socket can be handed directly to the KCP data plane
   // while the control socket remains untouched.
   const bool drained = thread.RunInLoopSync([&]() {
-#if defined(UVPP_HAS_P2P_KCP) && UVPP_HAS_P2P_KCP
+#if UVPP_HAS_P2P_KCP
     auto hub = KcpHub::Create(thread.loop(), data_socket);
     CHECK(hub.has_value());
     CHECK((*hub)->loop() == thread.loop());
@@ -311,7 +311,7 @@ UVPP_TEST(p2p_v411, multi_socket_group_disabled_feature_is_fail_closed) {
   // In builds without UVPP_P2P_MULTI_SOCKET the public guarded surface is
   // intentionally absent; this test only pins the compile-time default flag
   // value so a future flip to ON is an explicit decision in CMake/CHANGELOG.
-#if defined(UVPP_HAS_P2P_MULTI_SOCKET) && UVPP_HAS_P2P_MULTI_SOCKET
+#if UVPP_HAS_P2P_MULTI_SOCKET
   CHECK(kP2pMultiSocketEnabled);
 #else
   CHECK(!kP2pMultiSocketEnabled);

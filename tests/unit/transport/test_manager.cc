@@ -15,7 +15,7 @@
 #include "test_framework.h"
 #include "test_support.h"
 
-#if defined(UVPP_HAS_TRANSPORT_MANAGER) && UVPP_HAS_TRANSPORT_MANAGER
+#if UVPP_HAS_TRANSPORT_MANAGER
 
 using namespace std::chrono_literals;
 

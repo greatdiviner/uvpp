@@ -21,10 +21,10 @@
 #include <uvpp/p2p/p2p_transport.h>
 #include <uvpp/p2p/p2p_udp.h>
 #include <uvpp/p2p/p2p_wire.h>
-#if defined(UVPP_HAS_NGTCP2) && UVPP_HAS_NGTCP2
+#if UVPP_HAS_NGTCP2
 #include <uvpp/p2p/ngtcp2_backend.h>
 #endif
-#if defined(UVPP_HAS_PICOQUIC) && UVPP_HAS_PICOQUIC
+#if UVPP_HAS_PICOQUIC
 #include <uvpp/p2p/picoquic_backend.h>
 #endif
 #include <uvpp/p2p/ip_capability.h>

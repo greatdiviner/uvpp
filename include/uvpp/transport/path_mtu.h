@@ -6,7 +6,9 @@
 
 #include <uvpp/core/clock.h>
 #include <uvpp/core/export.h>
+#if UVPP_HAS_KCP
 #include <uvpp/transport/kcp_stream.h>
+#endif  // UVPP_HAS_KCP
 #include <uvpp/core/result.h>
 #include <uvpp/transport/udp.h>
 
@@ -78,8 +80,10 @@ class UVPP_API PathMtu {
   std::size_t candidate_mtu() const noexcept { return candidate_mtu_; }
   const PathMtuStats& stats() const noexcept { return stats_; }
 
+#if UVPP_HAS_KCP
   /// 把当前 MTU 应用到一条 KCP 会话语义（`KcpStream::SetMtu`），返回其返回码。
   int Apply(KcpStream& stream) const;
+#endif  // UVPP_HAS_KCP
 
  private:
   PathMtu() = default;

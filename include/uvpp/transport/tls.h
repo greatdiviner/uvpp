@@ -29,7 +29,7 @@ namespace uvpp {
 class TlsContext;
 class TlsStream;
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 
 /// Which side of the handshake this context is for.
 enum class TlsRole {

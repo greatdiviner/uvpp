@@ -4,7 +4,7 @@
 
 #include <uvpp/pcdn/resource/index_redis_cache.h>
 
-#if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#if UVPP_HAS_REDIS
 
 #include <algorithm>
 #include <cstdint>

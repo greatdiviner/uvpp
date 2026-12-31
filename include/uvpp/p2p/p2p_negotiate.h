@@ -30,7 +30,7 @@
 
 namespace uvpp {
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
 
 inline constexpr std::uint8_t kP2pNegotiationVersion = 1;
 inline constexpr std::size_t kP2pMaxCapabilities = 8;

@@ -34,7 +34,7 @@ namespace uvpp {
 class Loop;
 class TlsContext;
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
 
 namespace signaling {
 

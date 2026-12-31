@@ -28,7 +28,7 @@ int CancelledCode(const CancelToken& token) noexcept {
 
 }  // namespace
 
-#if defined(UVPP_HAS_HTTP) && UVPP_HAS_HTTP
+#if UVPP_HAS_HTTP
 
 WsStreamAdapter::WsStreamAdapter(std::shared_ptr<ws::Connection> connection)
     : connection_(std::move(connection)) {}

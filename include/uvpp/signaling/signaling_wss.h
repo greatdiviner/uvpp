@@ -42,7 +42,7 @@ namespace uvpp {
 class Loop;
 class TlsContext;
 
-#if defined(UVPP_HAS_HTTP) && UVPP_HAS_HTTP && defined(UVPP_HAS_TRANSPORT_ADAPTERS) && \
+#if UVPP_HAS_HTTP && \
     UVPP_HAS_TRANSPORT_ADAPTERS
 
 namespace signaling {

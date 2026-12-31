@@ -4,7 +4,7 @@
 
 #include <uvpp/resilience/tap.h>
 
-#if defined(UVPP_HAS_TAP) && UVPP_HAS_TAP
+#if UVPP_HAS_TAP
 
 #include <uvpp/core/clock.h>
 

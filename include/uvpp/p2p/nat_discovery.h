@@ -7,7 +7,7 @@
 #include <uvpp/core/result.h>
 #include <uvpp/p2p/ip_capability.h>
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
 #include <uvpp/p2p/p2p_negotiate.h>
 #include <uvpp/p2p/port_mapper.h>
 #endif
@@ -183,7 +183,7 @@ UVPP_API NatLinkStrategy EvaluateNatLinkStrategy(const std::optional<NatProfile>
                                                    const std::optional<NatProfile>& v6,
                                                    const LocalIpCapability& local);
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
 
 struct NatCandidateApplyResult {
   std::size_t kept = 0;

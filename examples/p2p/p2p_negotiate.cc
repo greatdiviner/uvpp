@@ -56,12 +56,12 @@ using uvpp::Stream;
 using uvpp::Task;
 using namespace uvpp::p2p;
 
-#if defined(UVPP_HAS_P2P_QUIC) && UVPP_HAS_P2P_QUIC
+#if UVPP_HAS_P2P_QUIC
 constexpr bool kQuicAvailable = true;
 #else
 constexpr bool kQuicAvailable = false;
 #endif
-#if defined(UVPP_HAS_KCP_FEC) && UVPP_HAS_KCP_FEC
+#if UVPP_HAS_KCP_FEC
 constexpr bool kFecAvailable = true;
 #else
 constexpr bool kFecAvailable = false;

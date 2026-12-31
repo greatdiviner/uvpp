@@ -21,7 +21,7 @@
 #include <uvpp/transport/tls.h>
 #include <uvpp/transport/tcp_stream.h>
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 #include "test_tls_certificate.h"
 #endif
 
@@ -429,7 +429,7 @@ Task<void> DialFlow(Loop* loop, Endpoint target, uvpp::store::redis::Connection:
   ctx->done = true;
 }
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 Task<void> TlsRedisSession(std::shared_ptr<uvpp::TlsStream> tls, Cell<bool>* done) {
   auto handshake = co_await tls->Handshake();
   if (handshake) {
@@ -882,7 +882,7 @@ UVPP_TEST(redis_connection, dial_tcp_loopback_handshake_and_execute) {
   thread.Join();
 }
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 // T6: TLS is wired explicitly (TlsStream over TcpStream) and a real handshake
 // runs before any Redis byte is exchanged.
 UVPP_TEST(redis_connection, dial_tls_loopback_handshake_and_execute) {

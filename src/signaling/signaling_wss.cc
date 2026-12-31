@@ -4,7 +4,7 @@
 
 #include <uvpp/signaling/signaling_wss.h>
 
-#if defined(UVPP_HAS_HTTP) && UVPP_HAS_HTTP && defined(UVPP_HAS_TRANSPORT_ADAPTERS) && \
+#if UVPP_HAS_HTTP && \
     UVPP_HAS_TRANSPORT_ADAPTERS
 
 #include <uvpp/transport/stream_adapter.h>

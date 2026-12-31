@@ -17,7 +17,7 @@
 
 #include <uvpp/core/error.h>
 #include <uvpp/registry/store.h>
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 #include <uvpp/registry/wire_proto.h>
 #endif
 
@@ -483,7 +483,7 @@ std::vector<PlannedCommand> PlanPut(const NodeRecord& record, std::chrono::milli
   hset.argv.reserve(2 + 32);
   hset.argv.push_back("HSET");
   hset.argv.push_back(NodeKey(options, record.info.node_id));
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   // P6 起**单写**：只写 `v2` 一条 protobuf 记录（`docs/PLAN-PROTOBUF.md` §6 P6）。
   // 5.92.0 起读侧**只认** `v2`（旧 `k=v` 读路径已删），所以这里也不再退回写旧字段——
   // 写旧字段的行没人能读。编码失败（理论上只有超限/必填缺失）时写一个**空的** `v2`：

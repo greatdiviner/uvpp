@@ -24,7 +24,7 @@
 #include <thread>
 #include <tuple>
 
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #endif
@@ -1773,7 +1773,7 @@ Result<ClientId> SnowflakeIds::Next() {
 // 票据签名
 // ---------------------------------------------------------------------------
 
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
 namespace {
 
 namespace ticket_tags {
@@ -1914,7 +1914,7 @@ struct FrameCipher {
 };
 
 std::shared_ptr<FrameCipher> MakeFrameCipher(std::string_view key, int* error) {
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
   if (key.empty()) {
     if (error != nullptr) *error = 0;
     return nullptr;
@@ -1938,7 +1938,7 @@ std::shared_ptr<FrameCipher> MakeFrameCipher(std::string_view key, int* error) {
 #endif
 }
 
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
 std::string FrameAad(const Envelope& envelope) {
   std::string aad = "uvpp-signaling-frame";
   aad.push_back(static_cast<char>(envelope.version));
@@ -2054,7 +2054,7 @@ int SealEnvelope(FrameCipher* cipher, bool server_to_client, Envelope* envelope)
   if (cipher == nullptr || !cipher->enabled || envelope->encrypted()) {
     return 0;
   }
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
   const auto& key = server_to_client ? cipher->s2c : cipher->c2s;
   std::uint8_t nonce[12];
   MakeNonce(cipher->send_counter, nonce);
@@ -2083,7 +2083,7 @@ int OpenEnvelope(FrameCipher* cipher, bool server_to_client, Envelope* envelope)
   if (!envelope->encrypted()) {
     return UV_EPROTO;  // 已启用加密时明文帧是降级攻击
   }
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
   const auto& key = server_to_client ? cipher->s2c : cipher->c2s;
   std::uint8_t nonce[12];
   MakeNonce(cipher->recv_counter, nonce);
@@ -3007,7 +3007,7 @@ Task<void> HandleStream(std::shared_ptr<ServerImpl> self, std::shared_ptr<Stream
 
 Task<void> ServerImpl::Handle(std::shared_ptr<Stream> stream, bool wrap_tls) {
   ++stats.accepted;
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
   if (wrap_tls && options.tls) {
     int error = 0;
     auto tls = TlsStream::Create(stream, options.tls, &error);
@@ -3176,7 +3176,7 @@ Result<std::shared_ptr<Server>> Server::Create(Loop* loop, ServerOptions options
     co_await detail::HandleStream(owner, std::move(stream));
   };
 
-#if defined(UVPP_HAS_KCP)
+#if UVPP_HAS_KCP
   if (impl->options.transport == Transport::kKcp) {
     // KCP 服务端没有"监听句柄"：一个 socket、按 conv 分流，未知 conv 现建成会话。
     // 会话层完全不变——这正是把传输抽象成 `Stream` 的回报。
@@ -3588,7 +3588,7 @@ Task<Result<HelloOk>> ClientImpl::Connect(CancelToken token) {
 
   int error = 0;
   std::shared_ptr<Stream> new_stream;
-#if defined(UVPP_HAS_KCP)
+#if UVPP_HAS_KCP
   if (options.transport == Transport::kKcp) {
     // KCP 的"建连"是本地动作（bind + 记住 peer），所以没有 TCP 那样的三次握手，
     // 也没有"连不上的超时"——真正证明可达的是第一次 `hello` 的往返。
@@ -3622,7 +3622,7 @@ Task<Result<HelloOk>> ClientImpl::Connect(CancelToken token) {
     new_stream = TcpStream::Create(std::move(tcp));
   }
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
   if (options.tls) {
     auto tls = TlsStream::Create(new_stream, options.tls, &error);
     if (!tls) {

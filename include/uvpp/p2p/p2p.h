@@ -17,8 +17,10 @@
 #include <uvpp/core/clock.h>
 #include <uvpp/core/endpoint.h>
 #include <uvpp/core/export.h>
+#if UVPP_HAS_KCP
 #include <uvpp/transport/kcp.h>
 #include <uvpp/transport/kcp_stream.h>
+#endif  // UVPP_HAS_KCP
 #include <uvpp/core/loop.h>
 #include <uvpp/p2p/nat.h>
 #include <uvpp/p2p/nat_discovery.h>
@@ -170,10 +172,13 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
   std::uint16_t port() const noexcept;
   Loop* loop() const noexcept;
   Stats stats() const;
+#if UVPP_HAS_KCP
   /// 活着的 KCP 会话数。
   std::size_t session_count() const;
+#endif  // UVPP_HAS_KCP
 
   // --- KCP：同一个端口 ------------------------------------------------------
+#if UVPP_HAS_KCP
   /// 主动建一条 KCP 会话给 |peer|。会话的收发都走这一个 socket（不 `connect()`：
   /// 一个端口要同时对多个人说话）。
   Task<Result<std::shared_ptr<KcpStream>>> DialKcp(Endpoint peer, KcpOptions config = {},
@@ -183,6 +188,7 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
   void SetKcpServer(KcpOptions config = {}, std::size_t backlog = 64);
   /// 等一条被动会话；没有开 server 模式时永远等不到（取消才返回）。
   Task<Result<std::shared_ptr<KcpStream>>> AcceptKcp(CancelToken token = {});
+#endif  // UVPP_HAS_KCP
 
   // --- NAT：同一个端口 ------------------------------------------------------
   /// "我的公网地址是什么"（NAT-PMP opcode 0）。没有网关/不支持时是 `UV_ENOTSUP`。
@@ -225,7 +231,7 @@ class UVPP_API Socket final : public std::enable_shared_from_this<Socket> {
   /// 还没通过 MapPortAuto 建过映射 → `UV_ENOENT`；活动协议不是 PCP → `UV_ENOTSUP`。
   Task<Result<nat::MappingLease>> ReplacePcpFilters(
       std::vector<nat::PortMappingFilter> filters, CancelToken token = {});
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
   /// 当前活动映射对应的 kDirectPublic 候选（未映射/租约丢失后为 nullopt）。
   std::optional<P2pCandidate> port_mapping_candidate() const;
 #endif

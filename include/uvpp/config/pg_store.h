@@ -23,7 +23,7 @@
 #include <uvpp/core/task.h>
 #include <uvpp/config/config.h>
 
-#if defined(UVPP_HAS_POSTGRES) && UVPP_HAS_POSTGRES
+#if UVPP_HAS_POSTGRES
 
 #include <uvpp/core/export.h>
 #include <uvpp/store/postgres/pg_pool.h>

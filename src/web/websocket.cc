@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-#if defined(UVPP_HAS_ZLIB)
+#if UVPP_HAS_ZLIB
 #include <zlib.h>
 #endif
 
@@ -563,7 +563,7 @@ bool ValidateClientKey(std::string_view key) {
 // "fresh" is just a reset before every message.
 namespace {
 
-#if defined(UVPP_HAS_ZLIB)
+#if UVPP_HAS_ZLIB
 
 /// Raw deflate/inflate (RFC 1951 - the 4-byte sync tail is what makes it a
 /// message boundary, not a stream header).
@@ -1494,7 +1494,7 @@ Connection::Connection() : impl_(std::make_unique<Impl>()) {}
 Connection::~Connection() = default;
 
 bool DeflateAvailable() noexcept {
-#if defined(UVPP_HAS_ZLIB)
+#if UVPP_HAS_ZLIB
   return true;
 #else
   return false;

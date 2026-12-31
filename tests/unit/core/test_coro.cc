@@ -427,7 +427,7 @@ Task<Result<void>> PingPipe(std::string name, std::string* received, std::atomic
   co_return Result<void>{};
 }
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 Task<void> ResolveLocalhost(std::atomic<int>* status_out, std::atomic<int>* count_out) {
   int error = 0;
   auto resolver = Loop::Current()->MakeResolver(&error);
@@ -992,7 +992,7 @@ UVPP_TEST(coro, pipe_connect_and_echo) {
   RemovePipeName(name);
 }
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 UVPP_TEST(coro, lookup_localhost) {
   LoopThread thread("uvpp.coro.dns");
   CHECK_EQ(thread.Start(), 0);

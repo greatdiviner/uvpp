@@ -7,7 +7,7 @@
 #include <uvpp/core/export.h>
 
 // The filesystem module is optional: configure with -DUVPP_FS=OFF to drop it.
-#if defined(UVPP_HAS_FS)
+#if UVPP_HAS_FS
 
 #include <uv.h>
 

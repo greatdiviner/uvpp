@@ -153,7 +153,7 @@ fail closed/自增/碰撞/reseed 边界（容量注入）/8 线程 120 万活跃
   `KcpSessionRegistry` 已删除。
 - **认证接口复用**：`KcpAuthProvider` 从迁移模块抽到 `include/uvpp/kcp_auth.h`，由帧/迁移与 `p2p_crypto` 共用；`KcpDemux::FrameInputCallback` 接收
   `(uint64_t conv, const KcpWireHeader&, span<const uint8_t>)` 并优先于字节级回调。
-- **裁剪**：`UVPP_KCP=OFF` 关闭全部 KCP；`UVPP_KCP_CONV_MIGRATION=OFF` 关闭协商/迁移核心及依赖它的 P2P KCP 集成，剩余 KCP 传输仍为 64 位 conv，不存在回退到
+- **裁剪**：`UVPP_KCP=OFF` 关闭全部 KCP，9 个 `kcp_*.h` 的声明与实现一并消失（`#if UVPP_HAS_KCP` 整体包住，误用是编译错误，不是运行时 `UV_ENOTSUP`）；`UVPP_KCP_CONV_MIGRATION=OFF` 关闭协商/迁移核心及依赖它的 P2P KCP 集成，剩余 KCP 传输仍为 64 位 conv，不存在回退到
   32 位或 v1 的构建分支。
 - **验证**：`test_kcp`、`test_kcp_migration`、`test_kcp_protocol`、`test_kcp_protocol_conn`
   （新增 5 项：单帧 29B、64 位 conv 回环、丢包重传、AEAD demux 篡改不触内核、认证源迁移

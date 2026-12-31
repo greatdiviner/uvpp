@@ -24,10 +24,10 @@
 #include <uvpp/registry/registry.h>
 #include <uvpp/registry/store.h>
 
-#if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#if UVPP_HAS_REDIS
 #include <uvpp/registry/redis_store.h>
 #endif
 
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 #include <uvpp/registry/wire_proto.h>
 #endif

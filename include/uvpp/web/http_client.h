@@ -30,7 +30,7 @@ namespace uvpp {
 
 namespace http {
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 // ---------------------------------------------------------------------------
 // HTTP/1.1 client: pooling, redirects, deadlines, TLS
@@ -215,14 +215,14 @@ class UVPP_API Client {
 
   struct OriginState {
     std::vector<Idle> idle;
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
     std::shared_ptr<TlsContext> tls;
 #endif
   };
 
   Task<Result<std::shared_ptr<Stream>>> Connect(const Url& url, CancelToken token,
                                                  ClientTimings* timings);
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
   std::shared_ptr<TlsContext> TlsFor(Url& url);
 #endif
   Idle TakeIdle(const std::string& origin);

@@ -472,7 +472,7 @@ Task<void> QueryFlow(Offline* t) {
   co_await t->carol->Close();
 }
 
-#if defined(UVPP_HAS_CRYPTO)
+#if UVPP_HAS_CRYPTO
 
 using uvpp::signaling::HmacTicketSigner;
 

@@ -155,7 +155,7 @@ Task<int> RunScenarios(Loop* loop, const std::shared_ptr<ScenarioMetrics>& metri
   }
   metrics->RecordHolePunchRelayFallback(ConnectionTag::kP2pPeer, Kind::kP2p, 1);
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION
+#if UVPP_HAS_P2P_NEGOTIATION
   // v4.10: typed P2P hole-punch / negotiation / adaptive-switch path, folded
   // through the fixed-cardinality bridge (default tag p2p_peer).
   auto p2p_sink = uvpp::p2p::MakeP2pScenarioMetricsCallback(metrics);

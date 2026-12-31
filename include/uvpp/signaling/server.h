@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-#if defined(UVPP_HAS_KCP)
+#if UVPP_HAS_KCP
 #include <uvpp/transport/kcp.h>
 #include <uvpp/p2p/p2p.h>
 #endif
@@ -70,7 +70,7 @@ struct UVPP_API ClosedSession {
 
 struct UVPP_API ServerOptions {
   Endpoint bind = Endpoint::AnyIpv4(0);
-#if defined(UVPP_HAS_KCP)
+#if UVPP_HAS_KCP
   /// `kKcp` = 用 KCP 收信令（同一个 UDP 端口上多会话，按 conv 分流）。
   Transport transport = Transport::kTcp;
   /// `transport == kKcp` 时的 ARQ 参数（信令用小包低延迟档：`nodelay` + 快速重传）。
@@ -81,7 +81,7 @@ struct UVPP_API ServerOptions {
   /// 节点名，进 `hello_ok.node` 和路由记录。空 = 用 `bind.ToString()`。
   std::string node;
   /// 空 = 明文（测试、内网私有链路上有意义）。
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
   std::shared_ptr<TlsContext> tls;
 #endif
   std::size_t max_message_bytes = kDefaultMaxMessageBytes;

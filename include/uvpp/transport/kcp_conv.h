@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <uvpp/features.h>
+
+#if UVPP_HAS_KCP
+
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>
 
@@ -14,7 +18,7 @@
 #include <mutex>
 #include <unordered_set>
 
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#if UVPP_HAS_KCP_CONV_MIGRATION
 
 namespace uvpp {
 
@@ -107,3 +111,5 @@ class UVPP_API KcpConvSpace final {
 }  // namespace uvpp
 
 #endif  // UVPP_HAS_KCP_CONV_MIGRATION
+
+#endif  // UVPP_HAS_KCP

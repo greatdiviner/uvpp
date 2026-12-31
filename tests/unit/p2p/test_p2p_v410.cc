@@ -224,7 +224,7 @@ UVPP_TEST(p2p_v410, signaling_channel_fragments_ping_pong_and_error_receipt) {
   CHECK_EQ(Loop::CloseFailures(), 0u);
 }
 
-#if defined(UVPP_HAS_TRANSPORT_METRICS) && UVPP_HAS_TRANSPORT_METRICS
+#if UVPP_HAS_TRANSPORT_METRICS
 UVPP_TEST(p2p_v410, scenario_metrics_bridge_records_low_cardinality_fields) {
   auto metrics = transport::ScenarioMetrics::Create();
   CHECK_TRUE(static_cast<bool>(metrics));
@@ -335,7 +335,7 @@ namespace {
 
 // 20 port-rotation/leak operations (or 20 cancel operations when UDP is off).
 int RunExtraRotationOps(Loop* loop, std::atomic<int>* rotations) {
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP
+#if UVPP_HAS_P2P_UDP
   UdpMainSocketOptions base;
   base.bind_address = Endpoint::LoopbackIpv4(0);
   auto holder = UdpMainSocket::Create(loop, base);

@@ -88,8 +88,10 @@ static_assert(std::is_same_v<uvpp::tcp::Session, uvpp::TcpStream>);
 static_assert(std::is_same_v<uvpp::tcp::Listener, uvpp::TcpListener>);
 static_assert(std::is_same_v<uvpp::pipe::Session, uvpp::PipeStream>);
 static_assert(std::is_same_v<uvpp::pipe::Listener, uvpp::PipeListener>);
+#if UVPP_HAS_KCP
 static_assert(std::is_same_v<uvpp::kcp::Session, uvpp::KcpStream>);
 static_assert(std::is_same_v<uvpp::kcp::Listener, uvpp::KcpListener>);
+#endif
 static_assert(std::is_same_v<uvpp::udp::Client, uvpp::DatagramClient>);
 static_assert(std::is_same_v<uvpp::udp::Server, uvpp::DatagramServer>);
 static_assert(std::is_same_v<uvpp::http::Session, uvpp::http::Connection>);
@@ -101,7 +103,9 @@ static_assert(std::is_same_v<uvpp::ws::Server, uvpp::http::Server>);
 // transport-agnostic.
 static_assert(std::is_base_of_v<uvpp::Stream, uvpp::tcp::Session>);
 static_assert(std::is_base_of_v<uvpp::Stream, uvpp::pipe::Session>);
+#if UVPP_HAS_KCP
 static_assert(std::is_base_of_v<uvpp::Stream, uvpp::kcp::Session>);
+#endif
 
 }  // namespace
 
@@ -217,7 +221,7 @@ UVPP_TEST(transports, pipe_client_and_server_speak_one_vocabulary) {
   RemovePipeName(name);
 }
 
-#if defined(UVPP_HAS_KCP) && UVPP_HAS_KCP
+#if UVPP_HAS_KCP
 UVPP_TEST(transports, kcp_client_and_server_speak_one_vocabulary) {
   LoopThread thread("uvpp.transports.kcp");
   CHECK_EQ(thread.Start(), 0);

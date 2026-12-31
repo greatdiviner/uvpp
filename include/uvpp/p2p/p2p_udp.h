@@ -25,7 +25,7 @@ class Udp;
 
 namespace p2p {
 
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP
+#if UVPP_HAS_P2P_UDP
 
 inline constexpr std::uint16_t kUdpMainDefaultFallbackPorts = 8;
 inline constexpr std::size_t kUdpMainDefaultMaxSources = 4096;

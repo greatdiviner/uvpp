@@ -21,7 +21,7 @@
 
 #include <uvpp/uvpp.h>
 #include <uvpp/config.h>
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 #include <uvpp/config/wire_proto.h>
 #endif
 
@@ -166,7 +166,7 @@ namespace {
 
 std::optional<config::ConfigEntry> DecodeProjection(const std::string& ns, const std::string& key,
                                                    const std::string& value) {
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   if (!value.empty() && value.front() == config::kProtoValuePrefix) {
     auto entry = config::DecodeCacheValueProto(ns, key, value);
     if (!entry) return std::nullopt;
@@ -180,7 +180,7 @@ std::optional<config::ConfigEntry> DecodeProjection(const std::string& ns, const
 
 /// 投影里记的"写入时当前 revision"（判新用的那个字段）。
 std::optional<std::uint64_t> ProjectionStamp(const std::string& value) {
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   if (!value.empty() && value.front() == config::kProtoValuePrefix) {
     auto stamp = config::DecodeCacheStampProto(value);
     if (!stamp) return std::nullopt;
@@ -205,7 +205,7 @@ std::optional<std::uint64_t> ProjectionStamp(const std::string& value) {
 
 /// 5.92.0 起 WIRE=ON 读侧只认 protobuf 投影值：种缓存种子必须按当前构型编码。
 std::string SeedProjection(const config::ConfigEntry& entry, std::uint64_t stamp) {
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   auto encoded = config::EncodeCacheValueProto(entry, stamp);
   return encoded ? encoded.value() : std::string();
 #else
@@ -641,7 +641,7 @@ UVPP_TEST(config, redis_projection_hit_miss_and_notify) {
   auto hit = Drive(loop.get(), cfg->Get("signaling", "a"));
   CHECK_EQ(hit.value()->doc, std::string("from-cache"));
 
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   // 5.92.0：WIRE=ON 旧文本投影不再被认——当未命中回源（拿到权威 "1"），顺手回填新编码。
   fake->Put("uvpp:config:doc:signaling:a", "1 1 1\nfrom-legacy");
   auto legacy_ignored = Drive(loop.get(), cfg->Get("signaling", "a"));

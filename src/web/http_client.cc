@@ -19,7 +19,7 @@ namespace uvpp {
 
 namespace http {
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 namespace {
 
@@ -67,7 +67,7 @@ std::string_view StripBrackets(std::string_view host) noexcept {
   return host;
 }
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 std::shared_ptr<TlsContext> Client::TlsFor(Url& url) {
   if (options_.tls_context) return options_.tls_context;
   OriginState& state = origins_[url.Origin()];
@@ -96,7 +96,7 @@ Task<Result<std::shared_ptr<Stream>>> Client::Connect(const Url& url, CancelToke
   unsigned short dial_port = url.EffectivePort();
   bool proxy_connect = false;
   if (!options_.proxy.empty()) {
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
     Result<Url> proxy_url = Url::Parse(options_.proxy);
     if (!proxy_url) co_return Error(UV_EINVAL);
     if ((*proxy_url).scheme != "http" || (*proxy_url).host.empty()) {
@@ -209,7 +209,7 @@ Task<Result<std::shared_ptr<Stream>>> Client::Connect(const Url& url, CancelToke
     }
   }
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
   if (url.secure()) {
     Url copy = url;
     std::shared_ptr<TlsContext> context = TlsFor(copy);

@@ -8,7 +8,7 @@
 
 #include <uvpp/core/util/codec.h>
 
-#if defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF
+#if UVPP_HAS_PROTOBUF
 #include <uvpp/proto/envelope.h>
 #include <uvpp/v1/envelope.pb.h>
 
@@ -85,7 +85,7 @@ const char* StatusName(std::uint16_t status) noexcept {
   return "unknown";
 }
 
-#if defined(UVPP_HAS_PROTOBUF) && UVPP_HAS_PROTOBUF
+#if UVPP_HAS_PROTOBUF
 
 // ---------------------------------------------------------------------------
 // protobuf 构型（PLAN-PROTOBUF §5 P3b）：控制头收进 uvpp.v1.EnvelopeHeader，

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <uvpp/pcdn/resource/redis_index.h>
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 #include <uvpp/pcdn/resource/wire_proto.h>
 #endif
 
@@ -1142,7 +1142,7 @@ namespace {
 Result<std::vector<std::uint8_t>> BuildBlockValue(const BlockEntry& entry) {
   auto legacy = EncodeBlockEntry(entry);
   if (!legacy) return legacy;
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   auto proto = EncodeBlockEntryProto(entry);
   if (!proto) return Error(proto.error());
   return AppendProtoCopy(std::span<const std::uint8_t>(legacy.value()), proto.value());
@@ -1154,7 +1154,7 @@ Result<std::vector<std::uint8_t>> BuildBlockValue(const BlockEntry& entry) {
 Result<std::vector<std::uint8_t>> BuildFileMetaValue(const FileMeta& meta) {
   auto legacy = EncodeFileMeta(meta);
   if (!legacy) return legacy;
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   auto proto = EncodeFileMetaProto(meta);
   if (!proto) return Error(proto.error());
   return AppendProtoCopy(std::span<const std::uint8_t>(legacy.value()), proto.value());
@@ -1165,7 +1165,7 @@ Result<std::vector<std::uint8_t>> BuildFileMetaValue(const FileMeta& meta) {
 
 /// 读侧统一入口：有 protobuf 副本就按它解，没有才回落旧 TLV（旧写新读）。
 Result<BlockEntry> DecodeBlockValue(std::span<const std::uint8_t> value) {
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   auto copy = FindProtoCopy(value);
   if (copy) return DecodeBlockEntryProto(copy.value());
   if (copy.error() != UV_ENOENT) return Error(copy.error());
@@ -1174,7 +1174,7 @@ Result<BlockEntry> DecodeBlockValue(std::span<const std::uint8_t> value) {
 }
 
 Result<FileMeta> DecodeFileMetaValue(std::span<const std::uint8_t> value) {
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   auto copy = FindProtoCopy(value);
   if (copy) return DecodeFileMetaProto(copy.value());
   if (copy.error() != UV_ENOENT) return Error(copy.error());

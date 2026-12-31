@@ -190,7 +190,7 @@ Result<std::shared_ptr<StreamServer>> Node::Listen(const Endpoint& local,
       co_return;
     }
     const ConnectionContext context = MakeAcceptedContext(*raw, self->impl_->options);
-#if defined(UVPP_HAS_TRANSPORT_POLICY) && UVPP_HAS_TRANSPORT_POLICY
+#if UVPP_HAS_TRANSPORT_POLICY
     AccessLease access_lease;
     if (self->impl_->options.access_policy) {
       AccessRequest request;

@@ -15,7 +15,7 @@
 #include <uvpp/core/stream.h>
 #include <uvpp/core/task.h>
 
-#if defined(UVPP_HAS_HTTP) && UVPP_HAS_HTTP
+#if UVPP_HAS_HTTP
 #include <uvpp/web/websocket.h>
 #endif
 
@@ -30,7 +30,7 @@
 namespace uvpp {
 namespace transport {
 
-#if defined(UVPP_HAS_HTTP) && UVPP_HAS_HTTP
+#if UVPP_HAS_HTTP
 /// Adapts a `ws::Connection` to a byte stream: each `Write` sends one binary
 /// message, each `Read` returns one binary/text message payload; close frames
 /// become `UV_EOF`; ping/pong control frames are skipped (the WS layer answers

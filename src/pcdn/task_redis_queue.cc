@@ -4,7 +4,7 @@
 
 #include <uvpp/pcdn/task_redis_queue.h>
 
-#if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#if UVPP_HAS_REDIS
 
 #include <uv.h>
 

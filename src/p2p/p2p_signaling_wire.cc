@@ -3,8 +3,8 @@
 
 #include <uvpp/p2p/p2p_signaling_wire.h>
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION && \
-    defined(UVPP_HAS_P2P_PROTOBUF_WIRE) && UVPP_HAS_P2P_PROTOBUF_WIRE
+#if UVPP_HAS_P2P_NEGOTIATION && \
+    UVPP_HAS_P2P_PROTOBUF_WIRE
 
 #include <uv.h>
 

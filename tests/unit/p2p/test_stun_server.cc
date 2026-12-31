@@ -203,7 +203,7 @@ UVPP_TEST(stun_service, per_source_rate_limit_drops_silently) {
   CHECK_EQ(rig.received.load(), 4);
 }
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 UVPP_TEST(stun_service, integrity_secret_rejects_unsigned_and_signs_replies) {
   ServiceOptions options;
   options.workers = 1;

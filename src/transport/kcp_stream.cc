@@ -20,7 +20,7 @@
 #include <uvpp/platform/random.h>
 #include <uvpp/core/go.h>
 #include <uvpp/core/timer.h>
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#if UVPP_HAS_KCP_CONV_MIGRATION
 #endif
 
 #include <uvpp/core/util/codec.h>
@@ -145,7 +145,7 @@ struct KcpStream::Impl {
   Endpoint peer;
   Endpoint local;
   std::uint64_t conv = 1;
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#if UVPP_HAS_KCP_CONV_MIGRATION
   std::shared_ptr<KcpMigrationState> migration;
   std::string peer_id;
   std::uint32_t session_tag = 0;
@@ -235,7 +235,7 @@ struct KcpStream::Impl {
   /// before hitting the socket; FIN is sent by SendFin() directly and stays
   /// compatible with the 8-byte raw marker.
   int SendKcpDatagram(std::span<const std::uint8_t> datagram) {
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#if UVPP_HAS_KCP_CONV_MIGRATION
     if (migration) {
       auto encoded = migration->EncodeOutgoing(datagram);
       if (!encoded) return encoded.error();
@@ -671,7 +671,7 @@ int KcpStream::Feed(std::span<const std::uint8_t> datagram, const Endpoint& from
 
   std::span<const std::uint8_t> payload = datagram;
   std::string decoded;
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#if UVPP_HAS_KCP_CONV_MIGRATION
   if (impl_->migration) {
     auto incoming = impl_->migration->HandleIncoming(
         datagram, from, MonotonicNanos() / kNanosPerMs);
@@ -825,7 +825,7 @@ void KcpStream::Abort() noexcept { impl_->Abort(); }
 
 bool KcpStream::IsClosing() const noexcept { return impl_->closing; }
 
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#if UVPP_HAS_KCP_CONV_MIGRATION
 Result<void> KcpStream::ConfigureMigration(std::string peer_id, std::string session_token,
                                            std::uint32_t session_tag,
                                            KcpMigrationOptions options,

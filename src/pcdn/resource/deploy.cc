@@ -15,7 +15,7 @@
 
 #include <uvpp/pcdn/resource/resource_codec.h>
 
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
 #include <uvpp/pcdn/resource/deploy_wire_proto.h>
 #include <uvpp/pcdn/resource/wire_proto.h>
 #endif
@@ -56,7 +56,7 @@ namespace {
 Result<std::vector<std::uint8_t>> BuildRequestValue(const DeployBlockRequest& request) {
   auto legacy = EncodeDeployBlockRequestLegacy(request);
   if (!legacy) return legacy;
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   auto proto = EncodeDeployRequestProto(request);
   if (!proto) {
     // 副本都编不出来时退回旧值：请求本身是合法的（legacy 已校验），没必要让写侧失败。
@@ -71,7 +71,7 @@ Result<std::vector<std::uint8_t>> BuildRequestValue(const DeployBlockRequest& re
 Result<std::vector<std::uint8_t>> BuildResponseValue(const DeployBlockResponse& response) {
   auto legacy = EncodeDeployBlockResponseLegacy(response);
   if (!legacy) return legacy;
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   auto proto = EncodeDeployResponseProto(response);
   if (!proto) return legacy;
   return AppendDeployProtoCopy(std::span<const std::uint8_t>(legacy.value()), proto.value());
@@ -81,7 +81,7 @@ Result<std::vector<std::uint8_t>> BuildResponseValue(const DeployBlockResponse& 
 }
 
 Result<DeployBlockRequest> DecodeRequestValue(std::span<const std::uint8_t> payload) {
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   auto copy = FindProtoCopy(payload);
   if (copy) return DecodeDeployRequestProto(copy.value());
   if (copy.error() != UV_ENOENT) return Error(copy.error());
@@ -90,7 +90,7 @@ Result<DeployBlockRequest> DecodeRequestValue(std::span<const std::uint8_t> payl
 }
 
 Result<DeployBlockResponse> DecodeResponseValue(std::span<const std::uint8_t> payload) {
-#if defined(UVPP_HAS_WIRE_PROTOBUF) && UVPP_HAS_WIRE_PROTOBUF
+#if UVPP_HAS_WIRE_PROTOBUF
   auto copy = FindProtoCopy(payload);
   if (copy) return DecodeDeployResponseProto(copy.value());
   if (copy.error() != UV_ENOENT) return Error(copy.error());

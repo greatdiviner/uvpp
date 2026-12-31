@@ -9,7 +9,7 @@
 
 #pragma once
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 
 #include <memory>
 #include <string>

@@ -13,8 +13,8 @@
 
 #include <uv.h>
 
-#if (defined(UVPP_HAS_STORE_SQLITE) && UVPP_HAS_STORE_SQLITE) || \
-    (defined(UVPP_HAS_STORE_SQLCIPHER) && UVPP_HAS_STORE_SQLCIPHER)
+#if (UVPP_HAS_STORE_SQLITE) || \
+    (UVPP_HAS_STORE_SQLCIPHER)
 
 #include "detail/sql_backend.h"
 

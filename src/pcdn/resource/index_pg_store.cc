@@ -4,7 +4,7 @@
 
 #include <uvpp/pcdn/resource/index_pg_store.h>
 
-#if defined(UVPP_HAS_POSTGRES) && UVPP_HAS_POSTGRES
+#if UVPP_HAS_POSTGRES
 
 #include <uvpp/core/error.h>
 #include <uvpp/pcdn/resource/redis_index.h>

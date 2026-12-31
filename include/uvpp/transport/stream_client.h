@@ -26,7 +26,7 @@
 
 namespace uvpp {
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 /// What a stream client adds to a dialer: how many times to try, and how long to
 /// wait between tries.
@@ -90,10 +90,12 @@ class UVPP_API StreamClient final : public std::enable_shared_from_this<StreamCl
   Task<Result<DialResult>> DialEndpoint(Endpoint remote, CancelToken token = {});
   /// Connect to a pipe by name, retried per |options|.
   Task<Result<PipeDial>> DialPipe(std::string name, CancelToken token = {});
+#if UVPP_HAS_KCP
   /// Open a KCP session to |remote|: one attempt, see the class comment.
   Task<Result<std::shared_ptr<KcpStream>>> DialKcp(Endpoint remote, const KcpOptions& config = {},
                                                   const SocketOptions& socket = {},
                                                   CancelToken token = {});
+#endif  // UVPP_HAS_KCP
 
   const StreamClientOptions& options() const noexcept { return options_; }
   void SetOptions(StreamClientOptions options) { options_ = std::move(options); }

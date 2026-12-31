@@ -113,7 +113,7 @@ UVPP_API Result<std::shared_ptr<ConfigService>> AttachRedisCache(
     std::shared_ptr<ConfigService> inner, std::shared_ptr<RedisCacheExecutor> executor,
     ConfigOptions options = {});
 
-#if defined(UVPP_HAS_REDIS) && UVPP_HAS_REDIS
+#if UVPP_HAS_REDIS
 /// 真实现：包一个 `store::redis::Client`（GET / SET PX / DEL / PUBLISH）。
 UVPP_API std::shared_ptr<RedisCacheExecutor> MakeRedisCacheExecutor(
     std::shared_ptr<store::redis::Client> client);

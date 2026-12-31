@@ -74,7 +74,7 @@ Task<Result<std::shared_ptr<Connection>>> Connection::Dial(Loop* loop, Endpoint 
                                                            DialOptions dial, CancelToken token) {
   if (loop == nullptr || !endpoint.valid()) co_return Error(UV_EINVAL);
   if (options.db < 0 || options.command_timeout.count() < 0) co_return Error(UV_EINVAL);
-#if !defined(UVPP_HAS_TLS)
+#if !UVPP_HAS_TLS
   // Never fall back to cleartext: refused before any socket is created.
   if (dial.tls.enabled) co_return Error(UV_ENOTSUP);
 #endif
@@ -97,7 +97,7 @@ Task<Result<std::shared_ptr<Connection>>> Connection::Dial(Loop* loop, Endpoint 
   std::shared_ptr<Stream> stream = TcpStream::Create(std::move(tcp));
   if (!stream) co_return Error(UV_ENOMEM);
 
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
   if (dial.tls.enabled) {
     std::shared_ptr<TlsContext> context = dial.tls.context;
     if (!context) {

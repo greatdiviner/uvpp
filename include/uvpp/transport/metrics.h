@@ -29,7 +29,7 @@
 #include <cstdint>
 #include <memory>
 
-#if !defined(UVPP_HAS_TRANSPORT_METRICS)
+#if !UVPP_HAS_TRANSPORT_METRICS
 #define UVPP_HAS_TRANSPORT_METRICS 1
 #endif
 

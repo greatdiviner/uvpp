@@ -19,7 +19,7 @@ namespace uvpp {
 
 namespace ws {
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 
 // ---------------------------------------------------------------------------
 // WebSocket client: URL in, frames out

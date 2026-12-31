@@ -12,15 +12,15 @@
 #include <uvpp/transport/tcp.h>
 #include <uvpp/resilience/throttle.h>
 
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
 #include <uvpp/platform/dns.h>
 #include <uvpp/platform/resolve.h>
 #endif
-#if defined(UVPP_HAS_HTTP) && defined(UVPP_HAS_DNS)
+#if UVPP_HAS_HTTP && UVPP_HAS_DNS
 #include <uvpp/web/http_client.h>
 #include <uvpp/transport/tls.h>
 #endif
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
 #include <uvpp/transport/tls.h>
 #include <uvpp/transport/tcp_stream.h>
 #endif
@@ -220,7 +220,7 @@ Task<Report> Prober::Udp(const Endpoint& target, CancelToken token) {
 
 Task<Report> Prober::Dns(std::string host, std::string service, CancelToken token) {
   Report report = Begin(Kind::kDns, host);
-#if defined(UVPP_HAS_DNS)
+#if UVPP_HAS_DNS
   if (host.empty()) {
     Finish(&report, UV_EINVAL, "empty host");
     co_return report;
@@ -257,7 +257,7 @@ Task<Report> Prober::Dns(std::string host, std::string service, CancelToken toke
 
 Task<Report> Prober::Tls(const Endpoint& target, std::string server_name, CancelToken token) {
   Report report = Begin(Kind::kTls, target.ToString());
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
   if (!target.valid()) {
     Finish(&report, UV_EINVAL, "invalid endpoint");
     co_return report;
@@ -324,7 +324,7 @@ Task<Report> Prober::Tls(const Endpoint& target, std::string server_name, Cancel
 
 Task<Report> Prober::Http(std::string url, CancelToken token) {
   Report report = Begin(Kind::kHttp, url);
-#if defined(UVPP_HAS_HTTP) && defined(UVPP_HAS_DNS)
+#if UVPP_HAS_HTTP && UVPP_HAS_DNS
   if (url.empty()) {
     Finish(&report, UV_EINVAL, "empty url");
     co_return report;
@@ -336,7 +336,7 @@ Task<Report> Prober::Http(std::string url, CancelToken token) {
   http::ClientOptions client_options;
   client_options.request_timeout = options_.timeout;
   client_options.follow_redirects = true;
-#if defined(UVPP_HAS_TLS)
+#if UVPP_HAS_TLS
   if (!options_.verify_peer) {
     TlsOptions tls_options;
     tls_options.role = TlsRole::kClient;

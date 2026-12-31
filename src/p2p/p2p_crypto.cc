@@ -3,8 +3,8 @@
 
 #include <uvpp/p2p/p2p_crypto.h>
 
-#if defined(UVPP_HAS_P2P_NEGOTIATION) && UVPP_HAS_P2P_NEGOTIATION && \
-    defined(UVPP_HAS_P2P_CRYPTO) && UVPP_HAS_P2P_CRYPTO
+#if UVPP_HAS_P2P_NEGOTIATION && \
+    UVPP_HAS_P2P_CRYPTO
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -154,7 +154,7 @@ Result<std::string> EncodeUvnpTranscriptV2(
     const Offer& offer, const Answer& answer,
     std::span<const CandidateSignal> candidates, const P2pSelect& select,
     const Commit& commit) {
-#if defined(UVPP_HAS_P2P_PROTOBUF_WIRE) && UVPP_HAS_P2P_PROTOBUF_WIRE
+#if UVPP_HAS_P2P_PROTOBUF_WIRE
   // Encode each message as its complete v2 UVNP packet and length-prefix it.
   auto enc_offer = EncodeUvnpNegotiationPacket(offer);
   if (!enc_offer) return Error(enc_offer.error());
@@ -269,7 +269,7 @@ Result<void> VerifyP2pConfirmTag(const KeySchedule& schedule,
   return Result<void>{};
 }
 
-#if defined(UVPP_HAS_P2P_UDP) && UVPP_HAS_P2P_UDP
+#if UVPP_HAS_P2P_UDP
 p2p::PathProbeAuth MakeP2pPathProbeAuth(std::span<const std::uint8_t> path_key) {
   p2p::PathProbeAuth auth;
   if (path_key.size() != kP2pKeyBytes) return auth;
@@ -293,7 +293,7 @@ p2p::PathProbeAuth MakeP2pPathProbeAuth(std::span<const std::uint8_t> path_key) 
 }
 #endif
 
-#if defined(UVPP_HAS_KCP_CONV_MIGRATION) && UVPP_HAS_KCP_CONV_MIGRATION
+#if UVPP_HAS_KCP_CONV_MIGRATION
 
 Result<std::shared_ptr<AeadAuthProvider>> AeadAuthProvider::Create(
     std::span<const std::uint8_t> base_key) {

@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(UVPP_HAS_HTTP) && UVPP_HAS_HTTP && defined(UVPP_HAS_TRANSPORT_ADAPTERS) && \
+#if UVPP_HAS_HTTP && \
     UVPP_HAS_TRANSPORT_ADAPTERS
 #include <uvpp/transport/stream_adapter.h>
 #include <uvpp/web/http_server.h>
@@ -658,7 +658,7 @@ struct AccessServerImpl : public std::enable_shared_from_this<AccessServerImpl> 
     if (options.tls_tcp_bind.has_value()) {
       if (!options.tls_tcp_bind->valid()) return Error(UV_EINVAL);
       if (!options.tls) return Error(UV_EINVAL);
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_TLS
       StreamServerOptions server_options;
       server_options.max_connections = options.max_connections;
       server_options.shutdown_grace = options.shutdown_grace;
@@ -718,7 +718,7 @@ struct AccessServerImpl : public std::enable_shared_from_this<AccessServerImpl> 
     return Result<void>{};
   }
 
-#if defined(UVPP_HAS_TLS) && UVPP_HAS_TLS
+#if UVPP_HAS_TLS
   Task<void> HandleTlsTcp(std::shared_ptr<Stream> raw) {
     if (!raw) co_return;
     int error = 0;
