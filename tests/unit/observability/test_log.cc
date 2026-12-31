@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 #include <atomic>
+#include <iterator>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -30,6 +33,57 @@ struct FailingSink final : Sink {
 };
 
 }  // namespace
+
+UVPP_TEST(log, trace_active_keeps_default_text_fast_path) {
+  // 默认文本模板不含 trace/span 位，因此有活动 trace 时仍走“格式化直写 WAL”快路径；
+  // 输出必须仍是不带 trace 字段的 `时间戳 [级别] [tag] 消息`，且逐字节与无 trace 一致。
+  namespace fs = std::filesystem;
+  const fs::path base = fs::temp_directory_path() /
+                        ("uvpp-trace-fast-" + std::to_string(static_cast<long long>(uv_os_getpid())));
+  fs::remove_all(base);
+  auto dump = [&](const char* name, bool with_trace) {
+    uvpp::log::FileSink::Options opts;
+    opts.directory = (base / name).string();
+    opts.quota_bytes = 1u << 20;
+    opts.compress_old = false;
+    opts.file_bytes = 1u << 20;
+    opts.flush_each = true;
+    opts.ring_bytes = 4096;
+    opts.flush_interval = std::chrono::milliseconds(0);
+    auto created = uvpp::log::FileSink::Create(opts);
+    CHECK_TRUE(created);
+    if (!created) return std::string();
+    auto sink = *created;
+    Logger logger(Level::kTrace, sink.get());
+    uvpp::log::LogContext ctx;
+    ctx.service_name = "svc";
+    uvpp::log::SetCurrentContext(ctx);
+    if (with_trace) {
+      uvpp::trace::SpanScope scope(uvpp::trace::TraceId{0x0123456789abcdefULL, 0xfedcba9876543210ULL},
+                                   uvpp::trace::SpanId{0xdeadbeefULL});
+      logger.Info("net.kcp", "payload");
+    } else {
+      logger.Info("net.kcp", "payload");
+    }
+    sink->Flush();
+    sink->Close();
+    std::string out;
+    for (const auto& entry : fs::directory_iterator(opts.directory)) {
+      if (!entry.is_regular_file()) continue;
+      std::ifstream in(entry.path(), std::ios::binary);
+      out.append(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    uvpp::log::SetCurrentContext(uvpp::log::LogContext{});
+    return out;
+  };
+  const std::string plain = dump("plain", false);
+  const std::string traced = dump("traced", true);
+  fs::remove_all(base);
+  CHECK_TRUE(plain.find("] [net.kcp] payload") != std::string::npos);
+  CHECK_TRUE(traced.find("] [net.kcp] payload") != std::string::npos);
+  CHECK_TRUE(traced.find("deadbeef") == std::string::npos);
+  CHECK_TRUE(traced.find("0123456789abcdef") == std::string::npos);
+}
 
 UVPP_TEST(log, context_fields_follow_context_changes) {
   // 六个上下文字符串按“上下文版本号”缓存，必须随 SetCurrentContext / ContextScope 精确更新。

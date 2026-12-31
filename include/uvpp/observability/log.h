@@ -767,12 +767,13 @@ inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::strin
   }
   // 无上下文时走各内置 Sink 的无锁/O(1) 快路径；命中 trace 上下文或有结构化字段时保守回落。
   const detail::FastContextRefs* fast_ctx_fields = nullptr;
+  bool fast_ctx_trace_active = false;
   const bool no_context = detail::g_context_depth == 0;
   if (__builtin_expect(!no_context, 0)) {
-    // 有上下文但没有活动 trace、也没有上下文字段时，快路径可以等价接管：
-    // 只需把六个上下文字符串填进记录（span/parent 继承只在 trace 有效时存在）。
+    // 有上下文、没有上下文字段时，快路径可以等价接管：只需把六个上下文字符串填进记录。
     const LogContext& current = CurrentContext();
-    if (!current.trace_id.valid() && !trace::Current().valid() && current.fields.empty()) {
+    if (current.fields.empty()) {
+      fast_ctx_trace_active = current.trace_id.valid() || trace::Current().valid();
       // 六个视图只在上下文版本变化时重新填充：同一份上下文下每条日志省掉
       // 6 次 `string_view` 构造与 96 字节拷贝。
       detail::FastContextRefsCache& cache = detail::TlsContextRefsCache();
@@ -791,12 +792,19 @@ inline int Logger::LogWithFieldsAt(Level level, std::string_view tag, std::strin
   }
   if (__builtin_expect(no_context || fast_ctx_fields != nullptr, 1)) {
     const unsigned char kind = sink->fast_kind_;
-    if (fast_ctx_fields != nullptr && kind == detail::kFastFile) {
-      // 带上下文的 JSON 记录体积大、字段分支多，实测走通用 `FileSink::Write` 反而更快
-      // （少一次热缓存校验与一次额外的容量预检）；因此只在“默认文本模板快路径”上接管。
-      const auto* file_ctx = static_cast<const detail::FastFileCtx*>(sink->fast_ctx_);
-      if (file_ctx == nullptr || file_ctx->format_default_fast == nullptr) {
-        fast_ctx_fields = nullptr;
+    if (fast_ctx_fields != nullptr) {
+      if (kind != detail::kFastFile) {
+        // console / router 的快路径不带 trace/span 字段：有活动 trace 时必须回落，否则输出会丢字段。
+        if (fast_ctx_trace_active) fast_ctx_fields = nullptr;
+      } else {
+        // 带上下文的 JSON 记录体积大、字段分支多，实测走通用 `FileSink::Write` 反而更快
+        // （少一次热缓存校验与一次额外的容量预检）；因此只在“默认文本模板快路径”上接管。
+        // 默认文本模板不含 trace/span 位，所以有活动 trace 时输出与无 trace 完全一致，
+        // 可以继续走快路径（省掉 Record 构造、通用 formatter 与一次中间缓冲拷贝）。
+        const auto* file_ctx = static_cast<const detail::FastFileCtx*>(sink->fast_ctx_);
+        if (file_ctx == nullptr || file_ctx->format_default_fast == nullptr) {
+          fast_ctx_fields = nullptr;
+        }
       }
     }
     if (__builtin_expect(kind != detail::kFastNone, 1)) {

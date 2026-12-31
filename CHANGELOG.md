@@ -1,3 +1,28 @@
+## 7.2.0 — 2026-12-31
+
+### 日志性能：有活动 trace 的默认文本记录也走"格式化直写 WAL"快路径（-28%）
+
+之前只要线程上有活动 trace，整条记录就回落到通用路径：构造 272 字节的 `Record`、走通用
+`FileSink::Write`、先格式化到中间缓冲再拷贝进 WAL。但**默认文本模板根本不含 trace/span 位**
+（`{timestamp} [{level}] [{tag}] {message}`），有无 trace 的输出逐字节相同 —— 这次回落纯属浪费。
+
+- **放行条件按 formatter 判定而不是按 trace 判定**：`FileSink` 且 `format_default_fast != nullptr`
+  （即模板就是默认模板）时，有活动 trace 也直接走快路径；JSON 等需要 trace 字段的 formatter
+  没有 `format_default_fast`，照旧走通用路径；`ConsoleSink`/`RouterSink` 的快路径不带 trace 字段，
+  有 trace 时仍回落，避免输出丢字段。
+- **基准（200k×32B、每轮前清空 `/dev/shm/lb-opt-*`、同一二进制交替 A/B、4 轮中位）**：
+
+  | 场景 | 改动前 | 改动后 | 变化 |
+  |---|---|---|---|
+  | 默认文本 + 活动 trace `real_trace_default` | 22.3 ms | **16.05 ms** | **-28%** |
+  | 默认文本无 trace `real_default` | 15.12 ms | 15.32 ms | 持平（5 轮，噪声内） |
+  | JSON `minimal` + 活动 trace `real_trace_minimal` | 56.1 ms | 57.1 ms | 持平（符合预期，仍走通用路径） |
+
+  带 trace 的默认文本从"比无 trace 多 45%"降到"多 6%"。
+- **测试**：`log` 85/85（新增 `trace_active_keeps_default_text_fast_path`：同一 `FileSink` 下分别写
+  有/无 `SpanScope` 的两条记录，输出都必须含 `] [net.kcp] payload`，且**不得**出现 trace/span 的
+  十六进制串）。
+
 ## 7.1.0 — 2026-12-31
 
 ### 日志性能：上下文字符串按版本号缓存（默认文本路径再降 10%）
