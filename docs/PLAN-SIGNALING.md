@@ -1162,3 +1162,22 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 - **本片没做的**：跨节点踢线通道（`KickConnection` 仍只查本地连接表）、`deploy/compose` 与整链压测；
   租户分发的**端到端**测试（需要"握手 + 注册 + 租户包"的连接夹具，目前 `test_uvppd_daemon.cc`
   只有未注册的心跳夹具，补夹具是下一片的第一件事）。
+
+**L9 第九片落地记录（v7.17.1）**
+
+- 交付：`tests/unit/signaling/test_uvppd_tenant_dispatch.cc`（3 项端到端）+ `CMakeLists.txt` 接线。
+  **本片只加测试，不动库代码**——第八片的接线是"编译通过但没人跑过"，这一片把它跑起来。
+- **缺的是什么夹具**：`test_uvppd_daemon.cc` 里只有"未注册心跳"的客户端模板，租户包要过
+  Handshake → Register 才能进业务。夹具因此做成一条 `MockStream` 上顺序四步：
+  Handshake → 读 `HandshakeResponse` → Register（`credential` 换 token，token 留空）→
+  读 `RegisterResponse` → 发租户包 → 读 `Ack`/`Error`。
+- **三项覆盖**：① 正常分发（handler 收到 `client_msg_id`/payload，客户端拿到
+  `Ack{code=0, message="processed"}`，指标 `uvppd_tenant_dispatched 1`）；
+  ② 重复（同一 `client_msg_id` + 同一 `tenant_seq` 连发两次）→ 第二次走幂等回放，
+  `Ack.message` 是第一次的结果、handler 只调一次、`uvppd_tenant_duplicate 1`；
+  ③ 未配 handler → `Error{code=kUnspecified, retryable=true}` + `uvppd_tenant_rejected 1`。
+- **顺带证明了两件容易漏的事**：租户包确实**不再**下沉到会话层（否则不会有 ACK，只有超时）；
+  以及 `peer_id` 在 Register 后已填好（scope 取 `tenant-a|peer-test`，不是连接号兜底）。
+- **测试**：默认树 1372 tests / 0 failed（本批 +3），`UVPP_REDIS=ON` 树 1471 / 0（+3）。
+  两棵树各跑了一次全量，`log_route.*` 两条已知偶发各自单跑均绿。
+- **下一片**：跨节点踢线通道（`KickConnection` 仍只查本地连接表）、`deploy/compose` 与整链压测。

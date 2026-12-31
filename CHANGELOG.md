@@ -1,3 +1,18 @@
+## 7.17.1 — 2026-12-31
+
+### 信令：租户分发的端到端测试（PLAN-SIGNALING §14 L9 第九片）
+
+第八片把租户包的分发点接进了进程，但只有纯函数单测——真链路从没跑过。这一片补夹具，只加测试、不动库代码。
+
+- **`test_uvppd_tenant_dispatch.cc`**：一条 `MockStream` 上走 Handshake → Register →
+  租户包 → `Ack`，覆盖 ① 正常分发（handler 收到包、客户端拿 `Ack{message=结果}`、
+  `uvppd_tenant_dispatched 1`）② 同一 `client_msg_id`/`tenant_seq` 连发两次 → 幂等回放、
+  handler 只调一次、`uvppd_tenant_duplicate 1` ③ 未配 handler → 可重试 `Error`、
+  `uvppd_tenant_rejected 1`。
+- 顺带验证：租户包确实不再下沉到会话层（否则只会超时没有 ACK），以及 Register 后
+  `peer_id` 已填好（scope 是 `tenant-a|peer-test` 而非连接号兜底）。
+- **测试**：默认树 1372 / 0（+3），`UVPP_REDIS=ON` 树 1471 / 0（+3）；五条 CI 校验全绿。
+
 ## 7.17.0 — 2026-12-31
 
 ### 信令：租户上行消息的进程内分发（PLAN-SIGNALING §14 L9 第八片）
