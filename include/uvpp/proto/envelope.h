@@ -17,6 +17,9 @@
 #pragma once
 
 #include <uvpp/core/export.h>
+#include <uvpp/features.h>
+
+#if UVPP_HAS_PROTOBUF
 #include <uvpp/core/result.h>
 #include <uvpp/v1/envelope.pb.h>
 
@@ -89,3 +92,5 @@ UVPP_API Result<v1::ModulePacket> DecodeModulePacket(std::string_view bytes);
 
 }  // namespace proto
 }  // namespace uvpp
+
+#endif  // UVPP_HAS_PROTOBUF

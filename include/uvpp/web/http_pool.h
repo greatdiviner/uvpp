@@ -5,6 +5,7 @@
 #pragma once
 
 #include <uvpp/core/export.h>
+#include <uvpp/features.h>
 #include <uvpp/core/go.h>
 #include <uvpp/web/http_client.h>
 
@@ -15,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#if UVPP_HAS_DNS
 
 namespace uvpp {
 namespace http {
@@ -120,3 +122,5 @@ class UVPP_API Pool {
 
 }  // namespace http
 }  // namespace uvpp
+
+#endif  // UVPP_HAS_DNS

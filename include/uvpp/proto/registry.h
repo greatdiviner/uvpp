@@ -11,6 +11,9 @@
 #pragma once
 
 #include <uvpp/core/export.h>
+#include <uvpp/features.h>
+
+#if UVPP_HAS_PROTOBUF
 #include <uvpp/core/result.h>
 #include <uvpp/proto/envelope.h>
 #include <uvpp/v1/envelope.pb.h>
@@ -95,3 +98,5 @@ class UVPP_API MessageRegistry {
 
 }  // namespace proto
 }  // namespace uvpp
+
+#endif  // UVPP_HAS_PROTOBUF

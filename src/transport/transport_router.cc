@@ -132,7 +132,9 @@ struct Router::Impl {
   Stats stats;
   std::uint32_t round_robin = 0;
   BandwidthEstimator bandwidth;
+#if UVPP_HAS_DNS
   std::shared_ptr<StreamClient> client;
+#endif
 };
 
 Router::Router(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}

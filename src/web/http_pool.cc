@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: MIT
 
 #include <uvpp/web/http_pool.h>
+#include <uvpp/features.h>
 
 #include <algorithm>
 #include <utility>
+#if UVPP_HAS_DNS
 
 namespace uvpp {
 namespace http {
@@ -196,3 +198,5 @@ std::vector<OriginPoolStats> Pool::Origins() const {
 
 }  // namespace http
 }  // namespace uvpp
+
+#endif  // UVPP_HAS_DNS

@@ -7,6 +7,23 @@
 // only keep raw source-drop builds (no CMake) compiling with every optional
 // feature switched off. Because the value is always present, feature checks
 // are plain `#if UVPP_HAS_X` - never `#if defined(UVPP_HAS_X) && ...`.
+//
+// One switch, one macro: each `option(UVPP_<NAME>)` in CMakeLists.txt publishes
+// exactly `UVPP_HAS_<NAME>`, and turning it off deletes the API rather than
+// leaving a stub that returns UV_ENOTSUP. A few pairs differ in spelling for
+// historical reasons; they are still one switch, not two:
+//
+//   UVPP_FILTER_CRYPTO          -> UVPP_HAS_CRYPTO
+//   UVPP_FILTER_ZLIB            -> UVPP_HAS_ZLIB
+//   UVPP_PLUGIN_STORE_SQLITE    -> UVPP_HAS_STORE_SQLITE
+//   UVPP_PLUGIN_STORE_SQLCIPHER -> UVPP_HAS_STORE_SQLCIPHER
+//   UVPP_PLUGIN_STORE_MEMORY    -> UVPP_HAS_STORE_MEMORY
+//
+// Derived macros (no option of their own, computed from several switches):
+// UVPP_HAS_CRYPTO, UVPP_HAS_WIRE_PROTOBUF's provider pair, UVPP_HAS_P2P_TCP /
+// _CRYPTO / _KCP / _UDP / _MULTI_SOCKET, UVPP_HAS_KCP_FEC, UVPP_HAS_STORE*,
+// UVPP_HAS_PCDN_SQLITE. A derived macro going to 0 while its option is ON is
+// reported at configure time ("uvpp: X=ON was dropped: needs ...").
 
 #pragma once
 

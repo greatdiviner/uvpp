@@ -1,3 +1,34 @@
+## 7.12.0 — 2026-12-31
+
+### 全关构型真的能编了：五个头文件级裁剪漏洞
+
+7.10.0 之后做了一次"每个公开头在任意开关组合下都能单独编译"的扫描（`UVPP_DNS`/`FS`/`FEC`/`KCP`/
+`HTTP`/`TLS`/`REGISTRY`/`CONFIG`/`STORE`/`PROTOBUF`/`METRICS`/`SIGNAL_CHANNEL`/`RPC`/… 全 OFF），
+扫出五处"宏关了但接口还挂着"的地方，全部修掉：
+
+- **`signaling/signaling_race.h`**：`namespace uvpp {` 开在 `#if UVPP_HAS_P2P_NEGOTIATION` **外面**，
+  收尾的 `}  // namespace uvpp` 在**里面**。开关一关，`uvpp` 命名空间永远不闭合，随后所有头都嵌进
+  错误作用域（表现为 `uvpp::std::string_view`、`wire does not name a type` 这类看似无关的错）。现在
+  命名空间整体搬进守卫内。
+- **`web/http_pool.h` / `src/web/http_pool.cc`**：连接池建立在 `http::Client` 上，而 Client 需要解析器
+  （`UVPP_HAS_DNS`），池自己却没有守卫，`DNS=OFF` 时 `ClientOptions`/`ClientResponse` 都不存在。
+  两处补 `#if UVPP_HAS_DNS`；`http_pool`/`http_client` 两个示例的 target 也移进 `if(UVPP_DNS)`，
+  不再生成"没有 main 的可执行文件"。
+- **`proto.h` / `proto/envelope.h` / `proto/registry.h`**：无条件 `#include <uvpp/v1/*.pb.h>`，而生成头
+  只在 `UVPP_PROTOBUF=ON` 时产生 → `PROTOBUF=OFF` 直接 fatal error。三份头补 `#if UVPP_HAS_PROTOBUF`，
+  关掉时是空伞头（可被 include，但没有类型），与其余模块同一口径。
+- **`registry/store.h`**：`EncodeEventSummary` 用了 `RegistryEventType`，但只靠别处传递包含拿到
+  `registry/event.h`；单独 include 就断。显式补 include。
+- **`resilience/probe.cc` / `transport/transport_router.cc`**：`ConnectTo` 与 `StreamClient` 被写在
+  DNS 守卫内，而 TCP 直连路径本身不依赖解析器。`tcp_stream.h` 改成无条件包含，`Router::Impl` 的
+  `client` 成员进 `#if UVPP_HAS_DNS`。
+- **`features.h` 补一份开关↔宏对照表**：`UVPP_FILTER_CRYPTO→UVPP_HAS_CRYPTO`、
+  `UVPP_FILTER_ZLIB→UVPP_HAS_ZLIB`、`UVPP_PLUGIN_STORE_*→UVPP_HAS_STORE_*` 这三组名字不一致是历史
+  原因，仍是一个开关；派生宏（`P2P_TCP`/`P2P_KCP`/`KCP_FEC`/`STORE*`/`PCDN_SQLITE` 等）也一并列出。
+- **验证**：默认构型 1389 项全绿；`UVPP_KCP=OFF` 1298 项全绿；全 OFF 构型（36 个开关关闭、
+  `INSTALL=OFF`）库编过；`TLS=OFF`、`FEC=OFF`、`BUILD_SHARED=ON`、`METRICS=OFF`、`SQLCIPHER` store、
+  `PICOQUIC=ON`、`NGTCP2=ON` 七种构型的库全部编过；对全部 307 个公开头做了"单独 include + 全 OFF
+  宏"的语法检查，零失败。
 ## 7.11.1 — 2026-12-31
 
 ### 本批排除：让「有上下文 + JSON 模板」的记录走头文件快路径（实测负收益 +42%）

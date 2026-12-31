@@ -2201,10 +2201,12 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
                       tcp_echo udp_echo pipe_echo coro_echo coro_signal stream_echo
                       stream_backpressure service_shutdown dialer_happy_eyeballs
                       codec_framing filter_pipeline pool_server udp_multicast os_info process_info
-                      link_quality probe_diag router_fallback three_layers transport_namespaces config_rollout buffer_chain weighted_queue http_pool stun_probe nat_map port_mapping_probe trace_watchdog logging log_routing
+                      link_quality probe_diag router_fallback three_layers transport_namespaces config_rollout buffer_chain weighted_queue stun_probe nat_map port_mapping_probe trace_watchdog logging log_routing
                       go_context go_channel go_select go_errgroup go_ticker)
   if(UVPP_DNS)
-    list(APPEND _uvpp_examples dns_resolve)
+    # http_pool (and http_client) are built on http::Client, which needs the
+    # resolver: with UVPP_DNS=OFF that type does not exist, so neither example can.
+    list(APPEND _uvpp_examples dns_resolve http_pool http_client)
   endif()
   if(UVPP_FS)
     list(APPEND _uvpp_examples file_copy)
@@ -2225,7 +2227,7 @@ if(UVPP_BUILD_EXAMPLES AND NOT CMAKE_CROSSCOMPILING)
     endif()
   endif()
   if(UVPP_HTTP)
-    list(APPEND _uvpp_examples http_server websocket_echo http_client pooled_ws_server pooled_http_server distributed_http_server)
+    list(APPEND _uvpp_examples http_server websocket_echo pooled_ws_server pooled_http_server distributed_http_server)
   endif()
   if(UVPP_TRANSFER_RANGE)
     list(APPEND _uvpp_examples transfer_sync)

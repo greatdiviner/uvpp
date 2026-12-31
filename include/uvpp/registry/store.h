@@ -24,6 +24,7 @@
 #include <uvpp/core/export.h>
 #include <uvpp/core/result.h>
 #include <uvpp/core/task.h>
+#include <uvpp/registry/event.h>
 #include <uvpp/registry/node_info.h>
 #include <uvpp/registry/options.h>
 

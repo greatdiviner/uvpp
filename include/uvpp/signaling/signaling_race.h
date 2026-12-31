@@ -34,11 +34,11 @@
 #include <string>
 #include <vector>
 
+#if UVPP_HAS_P2P_NEGOTIATION
+
 namespace uvpp {
 
 class Loop;
-
-#if UVPP_HAS_P2P_NEGOTIATION
 
 namespace signaling {
 

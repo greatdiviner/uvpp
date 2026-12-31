@@ -10,6 +10,7 @@
 #include <uvpp/core/result.h>
 #include <uvpp/core/task.h>
 #include <uvpp/transport/tcp.h>
+#include <uvpp/transport/tcp_stream.h>
 #include <uvpp/resilience/throttle.h>
 
 #if UVPP_HAS_DNS
