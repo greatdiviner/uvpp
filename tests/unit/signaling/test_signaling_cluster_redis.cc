@@ -49,6 +49,8 @@ using uvpp::signaling::MessageType;
 using uvpp::signaling::Notify;
 using uvpp::signaling::NotifyEvent;
 using uvpp::signaling::RedisBusLink;
+using uvpp::signaling::RedisClusterBus;
+using uvpp::signaling::RedisClusterBusOptions;
 using uvpp::signaling::RedisCommandExecutor;
 using uvpp::signaling::RedisOfflineStore;
 using uvpp::signaling::RedisRoutingStore;
@@ -220,6 +222,17 @@ bool RunSync(LoopThread& thread, Task<Result<T>> task, Result<T>* out) {
   }
   *out = std::move(**slot);
   return true;
+}
+
+/// `Task<void>` 版本：泵/分派这类不返回 `Result` 的协程用它同步等。
+bool RunVoid(LoopThread& thread, Task<void> task) {
+  Cell<bool> done{false};
+  UVPP_GO(thread.loop(), [](Task<void> body, Cell<bool>* flag) -> Task<void> {
+    co_await std::move(body);
+    *flag = true;
+    co_return;
+  }(std::move(task), &done));
+  return uvpp_test::WaitFor([&]() { return done.get(); }, 5000ms);
 }
 
 }  // namespace
@@ -436,6 +449,138 @@ UVPP_TEST(signaling_cluster_redis, bus_link_publish_and_subscriber_args) {
   CHECK_TRUE(RunSync(thread, RunBusSubscriber(nullptr, "sig:bus:node-b", nullptr), &pumped));
   CHECK_TRUE(!pumped);
   CHECK_EQ(pumped.error(), UV_EINVAL);
+
+  thread.Stop();
+  thread.Join();
+}
+
+// ---------------------------------------------------------------------------
+// RedisClusterBus（L9 第十八片）：发 + 收都在的总线
+// ---------------------------------------------------------------------------
+
+UVPP_TEST(signaling_cluster_redis, cluster_bus_channel_naming_and_validation) {
+  auto fake = std::make_shared<FakeRedisExecutor>();
+  RedisClusterBusOptions push_options;
+  push_options.channel_prefix = "sig:push:";
+
+  // 没有执行器 = 没有发布能力：直接拒绝，别让"发不出去"变成静默丢帧。
+  auto none = RedisClusterBus::Create(nullptr, std::shared_ptr<RedisCommandExecutor>(), nullptr);
+  CHECK_TRUE(!none);
+  CHECK_EQ(none.error(), static_cast<int>(UV_EINVAL));
+
+  auto bus = RedisClusterBus::Create(nullptr, fake, nullptr, push_options);
+  CHECK_TRUE(static_cast<bool>(bus));
+  CHECK_EQ((*bus)->Channel("node-a"), std::string("sig:push:node-a"));
+  // 不给 subscriber = 发布端 only：`subscribed()` 为假，泵不可用。
+  CHECK_FALSE((*bus)->subscribed());
+  CHECK_EQ((*bus)->handler_count(), 0u);
+}
+
+UVPP_TEST(signaling_cluster_redis, cluster_bus_publish_records_subscribers_and_errors) {
+  LoopThread thread("uvpp.cluster.bus.publish");
+  CHECK_EQ(thread.Start(), 0);
+  auto fake = std::make_shared<FakeRedisExecutor>();
+  RedisClusterBusOptions options;
+  auto created = RedisClusterBus::Create(thread.loop(), fake, nullptr, options);
+  CHECK_TRUE(static_cast<bool>(created));
+  auto bus = *created;
+
+  Result<void> published = Error(UV_EIO);
+  CHECK_TRUE(RunSync(thread, bus->Publish("node-b", "frame-bytes"), &published));
+  CHECK_TRUE(static_cast<bool>(published));
+  CHECK_EQ(fake->publish_count, 1);
+  CHECK_EQ(fake->last_publish_channel, std::string("sig:bus:node-b"));
+  CHECK_EQ(fake->last_publish_payload, std::string("frame-bytes"));
+  CHECK_EQ(bus->stats().published, 1ull);
+  // `FakeRedisExecutor` 对 PUBLISH 一律回 1（一个订阅者）。
+  CHECK_EQ(bus->stats().publish_subscribers, 1ull);
+
+  // Redis 侧 error 应答统一翻成 UV_EIO，不伪装成参数错误。
+  fake->fail_next = 1;
+  CHECK_TRUE(RunSync(thread, bus->Publish("node-b", "frame-bytes"), &published));
+  CHECK_TRUE(!published);
+  CHECK_EQ(published.error(), static_cast<int>(UV_EIO));
+  CHECK_EQ(bus->stats().publish_failures, 1ull);
+
+  // 空节点名与超上限：本地就拒绝，不白跑一次 Redis。
+  CHECK_TRUE(RunSync(thread, bus->Publish("", "x"), &published));
+  CHECK_TRUE(!published);
+  CHECK_EQ(published.error(), static_cast<int>(UV_EINVAL));
+  RedisClusterBusOptions tiny;
+  tiny.max_payload_bytes = 4;
+  auto small = RedisClusterBus::Create(thread.loop(), fake, nullptr, tiny);
+  CHECK_TRUE(RunSync(thread, (*small)->Publish("node-b", "12345"), &published));
+  CHECK_TRUE(!published);
+  CHECK_EQ(published.error(), static_cast<int>(UV_EMSGSIZE));
+
+  // 没有 subscriber 时泵不可用（发布端 only）。
+  Result<void> ran = Error(UV_EIO);
+  CHECK_TRUE(RunSync(thread, bus->Run(), &ran));
+  CHECK_TRUE(!ran);
+  CHECK_EQ(ran.error(), static_cast<int>(UV_EINVAL));
+  CHECK_TRUE(RunSync(thread, bus->RunForever({}), &ran));
+  CHECK_TRUE(!ran);
+  CHECK_EQ(ran.error(), static_cast<int>(UV_EINVAL));
+
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(signaling_cluster_redis, cluster_bus_dispatch_routes_by_channel) {
+  LoopThread thread("uvpp.cluster.bus.dispatch");
+  CHECK_EQ(thread.Start(), 0);
+  auto fake = std::make_shared<FakeRedisExecutor>();
+  RedisClusterBusOptions options;
+  options.channel_prefix = "sig:push:";
+  // `loop` 不给：只登记 handler，不写 SUBSCRIBE（泵的语义在 inbox/端到端里覆盖）。
+  auto created = RedisClusterBus::Create(nullptr, fake, nullptr, options);
+  CHECK_TRUE(static_cast<bool>(created));
+  auto bus = *created;
+
+  std::string got_a;
+  std::string got_b;
+  int calls_a = 0;
+  int calls_b = 0;
+  bus->Subscribe("node-a", [&](std::string_view payload) -> Task<void> {
+    got_a = std::string(payload);
+    ++calls_a;
+    co_return;
+  });
+  bus->Subscribe("node-b", [&](std::string_view payload) -> Task<void> {
+    got_b = std::string(payload);
+    ++calls_b;
+    co_return;
+  });
+  CHECK_EQ(bus->handler_count(), 2u);
+
+  CHECK_TRUE(RunVoid(thread, bus->DispatchFrame("sig:push:node-a", "x")));
+  CHECK_EQ(calls_a, 1);
+  CHECK_EQ(got_a, std::string("x"));
+  CHECK_EQ(calls_b, 0);
+  CHECK_EQ(got_b, std::string());
+
+  // 同一节点重复 Subscribe：覆盖旧回调（`ClusterBus` 的语义是"每 node 一个回调"），
+  // handler 数量不增——inbox 重建时不能越攒越多。
+  int replaced = 0;
+  bus->Subscribe("node-a", [&](std::string_view) -> Task<void> {
+    ++replaced;
+    co_return;
+  });
+  CHECK_EQ(bus->handler_count(), 2u);
+  CHECK_TRUE(RunVoid(thread, bus->DispatchFrame("sig:push:node-a", "y")));
+  CHECK_EQ(replaced, 1);
+  CHECK_EQ(calls_a, 1);  // 旧回调没再被调
+
+  // 没注册的频道：丢弃 + 计数，不影响已有 handler（pub/sub 上别人的频道很常见）。
+  CHECK_TRUE(RunVoid(thread, bus->DispatchFrame("sig:push:node-z", "z")));
+  CHECK_EQ(bus->stats().unrouted, 1ull);
+
+  // 退订后同一频道变成 unrouted，也不再进任何回调。
+  bus->Unsubscribe("node-a");
+  CHECK_EQ(bus->handler_count(), 1u);
+  CHECK_TRUE(RunVoid(thread, bus->DispatchFrame("sig:push:node-a", "w")));
+  CHECK_EQ(replaced, 1);
+  CHECK_EQ(bus->stats().unrouted, 2ull);
 
   thread.Stop();
   thread.Join();

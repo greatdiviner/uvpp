@@ -41,6 +41,10 @@ std::string GeneratedNodeId(std::uint64_t seed) {
   return std::string(buffer);
 }
 
+/// 待退房队列上限：连接表本身受 `max_connections` 约束，这里只是防止目录长时间不可用时
+/// 无界增长；超了丢最老的（那些 peer 的连接早就没了，目录残留靠下次 join 覆盖）。
+constexpr std::size_t kMaxPendingRoomDrops = 65536;
+
 }  // namespace
 
 struct UvppdDaemon::Impl {
@@ -166,6 +170,32 @@ Result<std::shared_ptr<UvppdDaemon>> UvppdDaemon::Create(
     daemon->rooms_ = std::move(*rooms);
   }
 
+  if (daemon->options_.remote_rooms.has_value()) {
+    const UvppdRemoteRooms& remote = *daemon->options_.remote_rooms;
+    if (daemon->options_.enable_rooms) {
+      // 两个真相：本地成员表与目录会各说各话。要跨节点就关掉 `--rooms`。
+      return Error(UV_EINVAL);
+    }
+    if (remote.bus == nullptr || remote.routes == nullptr || remote.directory == nullptr) {
+      return Error(UV_EINVAL);
+    }
+    daemon->local_push_ = std::make_unique<LocalPushDispatcher>(&daemon->access_->connections());
+    auto transport = ClusterBusPushTransport::Create(remote.bus, remote.transport);
+    if (!transport) return Error(transport.error());
+    daemon->push_transport_ = *transport;
+    auto push = PushCoordinator::Create(remote.push, remote.routes, remote.directory,
+                                       daemon->push_transport_, remote.fallback);
+    if (!push) return Error(push.error());
+    daemon->push_ = *push;
+    auto rooms = RoomRemote::Create(remote.directory, daemon->push_, remote.room);
+    if (!rooms) return Error(rooms.error());
+    daemon->room_remote_ = *rooms;
+    auto inbox = PushNodeInbox::Create(remote.bus, daemon->options_.node_id,
+                                      daemon->local_push_.get());
+    if (!inbox) return Error(inbox.error());
+    daemon->push_inbox_ = *inbox;
+  }
+
   daemon->lifecycle_.Reset(NowMillis());
   return daemon;
 }
@@ -179,6 +209,9 @@ Task<Result<void>> UvppdDaemon::Start() {
     auto installed = InstallSignalHandlers();
     if (!installed) co_return Error(installed.error());
   }
+  // 收件箱要在监听起来之前订阅好：第一帧扇出到达时 dispatcher 必须已经在。
+  if (push_inbox_ != nullptr) push_inbox_->Start();
+  if (room_remote_ != nullptr) (void)Spawn(loop_, ServeRoomDrops(shared_from_this()));
   (void)Spawn(loop_, ServeUntilStopped());
   co_return Result<void>{};
 }
@@ -210,16 +243,30 @@ Task<Result<AccessDrainReport>> UvppdDaemon::Stop(std::string reason) {
   if (stopping_) co_return Error(UV_EALREADY);
   stopping_ = true;
 
+  // 排空期不再接受新的下行推送：`LocalPushDispatcher` 关闸，已经进队列的帧照常写完。
+  if (local_push_ != nullptr) local_push_->SetDraining(true);
+
   AccessDrainOptions drain = options_.drain;
   drain.reason = std::move(reason);
   drain.stop_after_empty = true;
 
   auto drained = co_await AccessDrainer::Drain(*access_, lifecycle_, drain);
   signals_.Stop();
+  if (push_inbox_ != nullptr) push_inbox_->Stop();
   if (!drained) co_return Error(drained.error());
 
   auto shutdown = co_await access_->Shutdown(options_.shutdown_grace);
   if (!shutdown) co_return Error(shutdown.error());
+
+  // 关连接会在 `on_closed` 里把退房条目塞进队列；这里等它们真的写进目录（有界等待），
+  // 否则进程退出时目录里会留下"已经不在线的成员"。
+  if (room_remote_ != nullptr) {
+    room_drops_closed_ = true;
+    const auto deadline = std::chrono::steady_clock::now() + options_.shutdown_grace;
+    while (!room_drops_.empty() && std::chrono::steady_clock::now() < deadline) {
+      co_await SleepFor(std::chrono::milliseconds(1));
+    }
+  }
 
   co_return *drained;
 }
@@ -241,11 +288,13 @@ Task<void> UvppdDaemon::HandlePacket(std::shared_ptr<AccessConnection> connectio
 
   std::string connection_key = "c";
   if (connection != nullptr) connection_key += std::to_string(connection->id());
-  if (connection != nullptr && !connection->peer_id().empty() &&
-      connection_peers_.find(connection->id()) == connection_peers_.end()) {
+  if (connection != nullptr && !connection->peer_id().empty()) {
     // 房间退房发生在 `on_closed`（那时连接已从表里移除，只剩 connection_id），
-    // 所以 peer 身份必须在还看得到连接的时候记下来。
-    connection_peers_.emplace(connection->id(), connection->peer_id());
+    // 所以 peer 身份必须在还看得到连接的时候记下来。租户同理：跨节点退房要按
+    // `sig:proom:{tenant}/{peer}` 反查，所以碰到带租户的帧就补一次（注册帧里没有租户）。
+    PeerRef& ref = connection_peers_[connection->id()];
+    ref.peer_id = connection->peer_id();
+    if (!packet.header.tenant_id.empty()) ref.tenant_id = packet.header.tenant_id;
   }
 
   auto decision = guard_->AdmitConnection(connection_key, packet.header.tenant_id, now_ms);
@@ -397,8 +446,7 @@ Task<void> UvppdDaemon::DispatchTenantPacket(std::shared_ptr<AccessConnection> c
     co_return;
   }
 
-  const bool room_control =
-      rooms_ != nullptr && IsRoomControlMsgType(tenant.header.tenant_msg_type);
+  const bool room_control = HasRooms() && IsRoomControlMsgType(tenant.header.tenant_msg_type);
   if (!room_control && !options_.on_tenant_message) {
     // 没有业务处理点：占位要立刻释放（否则 30 s 内同一 client_msg_id 全被当成 in-flight），
     // 并回可重试错误——不静默丢包。
@@ -418,7 +466,12 @@ Task<void> UvppdDaemon::DispatchTenantPacket(std::shared_ptr<AccessConnection> c
 
   Result<std::string> handled = Error(UV_ENOTSUP);
   if (room_control) {
-    handled = HandleRoomPacket(connection, tenant, packet.payload);
+    // 跨节点房间走协程路径（目录与协调器都可能真的在等 I/O）；本地房间仍是同步的。
+    if (room_remote_ != nullptr) {
+      handled = co_await HandleRemoteRoomPacket(connection, tenant, packet.payload);
+    } else {
+      handled = HandleRoomPacket(connection, tenant, packet.payload);
+    }
   } else {
     handled = co_await options_.on_tenant_message(connection, tenant);
   }
@@ -482,34 +535,91 @@ Result<std::string> UvppdDaemon::HandleRoomPacket(
                               tenant_packet, NowMillis());
   }
   if (!action) return Error(action.error());
+  RecordRoomAction(type, *action);
+  return action->Describe();
+}
+
+void UvppdDaemon::RecordRoomAction(std::string_view type, const RoomActionResult& action) {
   if (type == kRoomJoinMsgType) {
     impl_->room_joins.fetch_add(1, std::memory_order_relaxed);
-  } else if (type == kRoomLeaveMsgType) {
-    impl_->room_leaves.fetch_add(1, std::memory_order_relaxed);
-  } else {
-    impl_->room_announces.fetch_add(1, std::memory_order_relaxed);
-    impl_->room_fanout_delivered.fetch_add(action->delivered, std::memory_order_relaxed);
-    impl_->room_fanout_dropped.fetch_add(action->dropped, std::memory_order_relaxed);
-    impl_->room_fanout_offline.fetch_add(action->offline, std::memory_order_relaxed);
-    impl_->room_fanout_over_cap.fetch_add(action->over_cap, std::memory_order_relaxed);
+    return;
   }
-  return action->Describe();
+  if (type == kRoomLeaveMsgType) {
+    impl_->room_leaves.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  impl_->room_announces.fetch_add(1, std::memory_order_relaxed);
+  impl_->room_fanout_delivered.fetch_add(action.delivered, std::memory_order_relaxed);
+  impl_->room_fanout_dropped.fetch_add(action.dropped, std::memory_order_relaxed);
+  impl_->room_fanout_offline.fetch_add(action.offline, std::memory_order_relaxed);
+  impl_->room_fanout_over_cap.fetch_add(action.over_cap, std::memory_order_relaxed);
+}
+
+Task<Result<std::string>> UvppdDaemon::HandleRemoteRoomPacket(
+    const std::shared_ptr<AccessConnection>& connection, const wire::TenantPacket& tenant,
+    const std::string& tenant_packet) {
+  if (room_remote_ == nullptr) co_return Error(UV_EINVAL);
+  const std::string peer_id = connection != nullptr ? connection->peer_id() : std::string();
+  if (peer_id.empty()) co_return Error(UV_EINVAL);  // 没注册的连接没有身份，进不了房间
+  const std::string room_id = RoomIdOf(tenant);
+  if (room_id.empty()) co_return Error(UV_EINVAL);
+
+  const std::string_view type = tenant.header.tenant_msg_type;
+  Result<RoomActionResult> action = Error(UV_EINVAL);
+  if (type == kRoomJoinMsgType) {
+    action = co_await room_remote_->Join(tenant.header.tenant_id, room_id, peer_id);
+  } else if (type == kRoomLeaveMsgType) {
+    action = co_await room_remote_->Leave(tenant.header.tenant_id, room_id, peer_id);
+  } else if (type == kRoomFanoutMsgType) {
+    action = co_await room_remote_->Announce(tenant.header.tenant_id, room_id, peer_id,
+                                            tenant.header.app_id, tenant_packet, NowMillis());
+  }
+  if (!action) co_return Error(action.error());
+  RecordRoomAction(type, *action);
+  co_return action->Describe();
+}
+
+Task<void> UvppdDaemon::ServeRoomDrops(std::shared_ptr<UvppdDaemon> self) {
+  while (!(self->room_drops_closed_ && self->room_drops_.empty())) {
+    if (self->room_drops_.empty()) {
+      co_await SleepFor(std::chrono::milliseconds(5));
+      continue;
+    }
+    PendingRoomDrop drop = std::move(self->room_drops_.front());
+    self->room_drops_.pop_front();
+    // 退房失败只记账不动连接：连接已经没了，再报错也无处可去；目录里的残留靠下次 join 覆盖。
+    if (self->room_remote_ != nullptr) {
+      (void)co_await self->room_remote_->DropPeer(drop.tenant_id, drop.peer_id);
+    }
+  }
+  co_return;
 }
 
 void UvppdDaemon::OnAccessClosed(std::uint64_t connection_id) {
 #if UVPP_HAS_REDIS
   OnConnectionClosed(connection_id);
 #endif
-  if (rooms_ == nullptr) return;
+  if (!HasRooms()) return;
   const auto it = connection_peers_.find(connection_id);
   if (it == connection_peers_.end()) return;
-  const std::string peer_id = it->second;
+  const PeerRef ref = std::move(it->second);
   connection_peers_.erase(it);
   // 同一 peer 可能刚被新连接接管：还有活连接就别退房，否则会把接管后的会话踢出房间。
-  if (peer_id.empty() || access_ == nullptr || access_->connections().FindByPeer(peer_id) != nullptr) {
+  if (ref.peer_id.empty() || access_ == nullptr ||
+      access_->connections().FindByPeer(ref.peer_id) != nullptr) {
     return;
   }
-  (void)rooms_->DropPeer(peer_id);
+  if (room_remote_ != nullptr) {
+    // 只入队：`on_closed` 是同步回调，在这里 `Spawn` 会把协程活到 loop 停止之后（收尾顺序
+    // 靠不住）。消费由 `ServeRoomDrops()` 这条唯一的协程负责。
+    if (room_drops_.size() >= kMaxPendingRoomDrops) {
+      room_drops_.pop_front();
+      room_drop_overflow_ += 1;
+    }
+    room_drops_.push_back(PendingRoomDrop{ref.tenant_id, ref.peer_id});
+    return;
+  }
+  (void)rooms_->DropPeer(ref.peer_id);
 }
 
 #if UVPP_HAS_REDIS
@@ -814,6 +924,59 @@ std::string UvppdDaemon::MetricsText() const {
             static_cast<double>(room_stats.over_cap));
     counter("uvppd_room_members_evicted", "memberships removed when their connection closed",
             static_cast<double>(room_stats.evicted_on_close));
+  }
+  if (room_remote_ != nullptr) {
+    const auto& remote_stats = room_remote_->stats();
+    counter("uvppd_remote_room_joins", "cross-node room.join frames accepted",
+            static_cast<double>(remote_stats.joins));
+    counter("uvppd_remote_room_join_duplicates", "cross-node room.join frames already members",
+            static_cast<double>(remote_stats.join_duplicates));
+    counter("uvppd_remote_room_join_rejected", "cross-node room.join frames rejected by caps",
+            static_cast<double>(remote_stats.join_rejected));
+    counter("uvppd_remote_room_leaves", "cross-node room.leave frames that removed a member",
+            static_cast<double>(remote_stats.leaves));
+    counter("uvppd_remote_room_announces", "cross-node room.fanout frames accepted",
+            static_cast<double>(remote_stats.broadcasts));
+    counter("uvppd_remote_room_fanout_frames", "PushDeliver frames built by cross-node fan-out",
+            static_cast<double>(remote_stats.fanout_frames));
+    counter("uvppd_remote_room_fanout_delivered", "cross-node PushDeliver frames queued per node",
+            static_cast<double>(remote_stats.delivered));
+    counter("uvppd_remote_room_fanout_offline", "cross-node targets with no route (offline)",
+            static_cast<double>(remote_stats.offline));
+    counter("uvppd_remote_room_fanout_over_cap", "cross-node targets skipped by max_targets",
+            static_cast<double>(remote_stats.over_cap));
+    counter("uvppd_remote_room_fanout_excluded", "cross-node targets skipped by exclude_peers",
+            static_cast<double>(remote_stats.excluded));
+    counter("uvppd_remote_room_nodes", "distinct target nodes aggregated per announce (sum)",
+            static_cast<double>(remote_stats.aggregated_nodes));
+  }
+  if (push_transport_ != nullptr) {
+    const auto& transport_stats = push_transport_->stats();
+    counter("uvppd_push_frames_sent", "sig:push batches published to peer nodes",
+            static_cast<double>(transport_stats.sent_batches));
+    counter("uvppd_push_deliveries_sent", "PushDeliver frames inside those batches",
+            static_cast<double>(transport_stats.sent_frames));
+    counter("uvppd_push_bytes_sent", "bytes published on sig:push channels",
+            static_cast<double>(transport_stats.sent_bytes));
+    counter("uvppd_push_oversize_batches", "batches rejected for exceeding max_batch_*",
+            static_cast<double>(transport_stats.oversize_batches));
+    counter("uvppd_push_publish_failures", "sig:push publishes that failed",
+            static_cast<double>(transport_stats.publish_failures));
+  }
+  if (push_inbox_ != nullptr) {
+    const auto& inbox_stats = push_inbox_->stats();
+    counter("uvppd_push_inbox_batches", "sig:push batches received on this node",
+            static_cast<double>(inbox_stats.batches));
+    counter("uvppd_push_inbox_frames", "PushDeliver frames decoded from those batches",
+            static_cast<double>(inbox_stats.frames));
+    counter("uvppd_push_inbox_malformed", "sig:push batches rejected as malformed",
+            static_cast<double>(inbox_stats.malformed));
+    counter("uvppd_push_inbox_delivered", "frames written to local connections",
+            static_cast<double>(inbox_stats.delivered));
+    counter("uvppd_push_inbox_offline", "frames for peers with no local connection",
+            static_cast<double>(inbox_stats.offline));
+    counter("uvppd_push_inbox_dropped", "frames dropped by connection backpressure",
+            static_cast<double>(inbox_stats.dropped));
   }
   counter("uvppd_rate_limited", "frames rejected by the guard",
           static_cast<double>(impl_->rate_limited.load(std::memory_order_relaxed)));

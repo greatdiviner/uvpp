@@ -3265,6 +3265,47 @@ auto coordinator = *uvpp::signaling::PushCoordinator::Create(opts, routes, direc
 **注意**：`Connected()` 只是提示（pub/sub 没有订阅者计数），丢帧靠 `PushFallbackStore` +
 `ReplayFallback` + ACK 重发兜，不要把可靠性压在传输层。
 
+### 跨节点房间装配与 Redis 总线（`signaling_cluster.h` 的 `RedisClusterBus`、`uvppd_daemon.h` 的 `remote_rooms`，L9 第十八片 v7.23.0）
+
+| 类型 / 函数 | 用途 | 签名要点 |
+| --- | --- | --- |
+| `RedisClusterBus` | `ClusterBus` 的 Redis pub/sub 实现（`UVPP_HAS_REDIS`） | `Create(subscriber, options)`；`Publish(node, payload)` → `PUBLISH <prefix><node>`；`subscriber` 为空 = 只发不收 |
+| `RedisClusterBusOptions` | 频道前缀与单帧上限 | `channel_prefix="sig:bus:"`、`max_payload_bytes=1 MiB` |
+| `RedisClusterBusStats` | 发布/订阅/重连计数 | `published`、`publish_subscribers`、`frames`、`unrouted`、`reconnects`、`dial_failures`… |
+| `RedisClusterBus::Run(token)` | 单泵：读帧并按**频道**分派 | 非 `kMessage` 帧跳过；未知频道计 `unrouted` |
+| `RedisClusterBus::RunForever(dialer, policy)` | 断线自愈版（复用踢线退避） | 重连后 `Reattach` 重放订阅 + `EnsureSubscriptions()` 补漏 |
+| `RedisClusterBus::DispatchFrame(channel, payload)` | 泵与单测共用的分派入口 | 无订阅者 → `UV_ENOENT` |
+| `RedisClusterBus::AttachSubscriber(sub)` | 运行期挂订阅并立即补订阅 | 已挂过 → `UV_EALREADY` |
+| `UvppdRemoteRooms` | 跨节点房间要的五件 | `bus`/`routes`/`directory`（必需）、`fallback`、`push`、`room`、`transport`（可注入替身） |
+| `UvppdOptions::remote_rooms` | 打开跨节点房间 | 与 `enable_rooms` **互斥**（成员表只能有一个真相，两处都给 → `UV_EINVAL`） |
+| `UvppdDaemon::remote_rooms()/push()/push_inbox()/local_push()` | 装配结果访问器 | 未配置时均为 `nullptr` |
+| `UvppdDaemon::pending_room_drops()` | 还没消费掉的退房条数 | 排空期收尾与测试等待用 |
+
+```cpp
+uvpp::signaling::UvppdOptions options;
+options.node_id = "sig-xa-01";
+options.remote_rooms = uvpp::signaling::UvppdRemoteRooms{
+    .bus = redis_bus,              // RedisClusterBus（或 MemoryBus）
+    .routes = push_routes,         // RedisPushRouteResolver
+    .directory = room_directory,   // RedisRoomDirectory
+};                                 // 其余四项留空 = 全用默认实现
+auto daemon = *uvpp::signaling::UvppdDaemon::Create(loop, std::move(options), authenticator);
+// Start() 内部：push_inbox_->Start()（订阅早于监听）+ Spawn(ServeRoomDrops())
+```
+
+进程侧对应三个旗：`--push-node`（要 `--redis-url`、与 `--rooms` 互斥）、
+`--push-node-max-members`、`--push-node-max-fanout`。
+
+**生命周期契约（容易踩的坑）**：`access().Close()` 只发起关闭、**不等**连接协程收尾；
+`UvppdDaemon::Stop()` 才会等排空（并且等退房队列清空）。所以销毁 daemon 前必须 `Stop()`；
+测试里 `LoopThread::Stop()` 之后还要 `Join()`——`Stop()` 只是请求 loop 停，不 Join。
+连接协程现在自己握住 `AccessServerImpl`（`shared_from_this()`），忘了收尾最坏是泄漏一个
+impl，而不是 UAF。
+
+**注意**：连接关闭时**只入队**退房，真正的目录写入由唯一消费协程完成；`Stop()` 会等队列排空
+（受 `shutdown_grace` 约束），所以测试若不调 `Stop()` 就直接销毁 daemon，会泄漏一个 daemon
+（而不是写坏内存）。
+
 ### signaling 异步幂等与防重放（`redis_media.h`，L9 第六片 v7.15.0）
 
 | 类型 | 用途 | 关键方法 |

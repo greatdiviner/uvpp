@@ -36,13 +36,19 @@
 #include <uvpp/signaling/guard.h>
 #include <uvpp/signaling/guard_async.h>
 #include <uvpp/signaling/kick_channel.h>
+#include <uvpp/signaling/push_delivery.h>
+#include <uvpp/signaling/push_node_link.h>
 #include <uvpp/signaling/redis_media.h>
+#include <uvpp/signaling/room_directory.h>
+#include <uvpp/signaling/room_remote.h>
 #include <uvpp/signaling/room_service.h>
+#include <uvpp/signaling/signaling_cluster.h>
 #include <uvpp/signaling/signaling_wire.h>
 #include <uvpp/store/redis/redis_connection.h>
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -58,8 +64,33 @@ class Stream;
 
 namespace signaling {
 
-struct UVPP_API UvppdOptions {
-  /// 节点标识（registry / 指标标签用）；空时由 `Create()` 生成 `node-<8 hex>`。
+/// 跨节点房间的装配参数（PLAN-SIGNALING §14 L9 第十八片）。
+///
+/// 第十五片的 `RoomService` 是**单节点**真相（成员表在进程内存里），第十六/十七片把
+/// "目录 + 协调器 + 帧传输 + 收件箱"做成了可单测的件，但**进程外壳里一个都没装**。
+/// 这一片把四件装进 `uvppd`：给定总线、路由、目录，`Create()` 就自带跨节点房间。
+///
+/// 四个注入点各自对应一份**权威来源**，`uvppd` 不替它们做决定：
+///   * `bus`       → `sig:push:{node}`（跨节点扇出帧），可用 `MemoryBus`（单进程）或
+///                   `RedisClusterBus`（真集群）；
+///   * `routes`    → `sig:route:{peer_id}` = node_id（peer 落在哪个节点）；
+///   * `directory` → `sig:room:{tenant}/{room}` / `sig:proom:{tenant}/{peer}`（成员表）；
+///   * `fallback`  → `sig:deliver:{node}`（对端不在线时的兜底队列）；为空则用内存版。
+///
+/// **与 `enable_rooms` 互斥**：两个都开会得到两份"谁在房间里"的真相，`Create()` 直接
+/// `UV_EINVAL`。要跨节点就关掉 `--rooms`。
+struct UVPP_API UvppdRemoteRooms {
+  std::shared_ptr<ClusterBus> bus;
+  std::shared_ptr<PushRouteResolver> routes;
+  std::shared_ptr<RoomDirectory> directory;
+  std::shared_ptr<PushFallbackStore> fallback;
+  PushDeliveryOptions push{};
+  RoomRemoteOptions room{};
+  ClusterBusPushOptions transport{};
+};
+
+/// 跨节点房间的装配参数（`options.remote_rooms` 非空即启用）。
+struct UVPP_API UvppdOptions {  /// 节点标识（registry / 指标标签用）；空时由 `Create()` 生成 `node-<8 hex>`。
   std::string node_id;
   std::string region;
 
@@ -92,6 +123,9 @@ struct UVPP_API UvppdOptions {
   /// `on_tenant_message`。关掉时这三类消息照旧落到业务钩子（老行为不变）。
   bool enable_rooms = false;
   RoomServiceOptions room_options{};
+
+  /// 跨节点房间（第十八片）：非空即启用，与 `enable_rooms` 互斥。
+  std::optional<UvppdRemoteRooms> remote_rooms;
 
   /// 日志脱敏盐；空表示不加盐（仅测试）。
   std::string redaction_salt;
@@ -191,6 +225,17 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
   /// 房间服务；`enable_rooms == false` 时为 nullptr。
   RoomService* rooms() const noexcept { return rooms_.get(); }
 
+  /// 跨节点房间门面（`remote_rooms()` 非空即启用）；未配置时为 nullptr。
+  RoomRemote* remote_rooms() const noexcept { return room_remote_.get(); }
+  /// 本地投递器（背压/离线判定；跨节点与本地扇出共用这一份）。
+  LocalPushDispatcher* local_push() const noexcept { return local_push_.get(); }
+  /// 扇出协调器（`remote_rooms()` 同时非空）；未配置时为 nullptr。
+  PushCoordinator* push() const noexcept { return push_.get(); }
+  /// `sig:push:{node}` 收件箱；未配置时为 nullptr。
+  PushNodeInbox* push_inbox() const noexcept { return push_inbox_.get(); }
+  /// 还没被消费掉的跨节点退房条数（排空期收尾用；测试也用它等退房落地）。
+  std::size_t pending_room_drops() const noexcept { return room_drops_.size(); }
+
   AccessServer& access() noexcept { return *access_; }
   AccessSessionService& sessions() noexcept { return *sessions_; }
   SignalingGuard& guard() noexcept { return *guard_; }
@@ -217,14 +262,50 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
   AccessLifecycle lifecycle_;
   AccessShutdownSignals signals_;
   std::shared_ptr<RoomService> rooms_;
-  /// connection_id → peer_id（房间退房要按 peer 找，连接关闭回调只给得到 id）。
-  std::map<std::uint64_t, std::string> connection_peers_;
+  /// 跨节点房间的四件（第十八片）：本地投递器 → 帧传输 → 协调器 → 门面 → 收件箱。
+  std::unique_ptr<LocalPushDispatcher> local_push_;
+  std::shared_ptr<ClusterBusPushTransport> push_transport_;
+  std::shared_ptr<PushCoordinator> push_;
+  std::shared_ptr<RoomRemote> room_remote_;
+  std::shared_ptr<PushNodeInbox> push_inbox_;
+  /// connection_id → (tenant_id, peer_id)：房间退房要按 peer 找，连接关闭回调只给得到 id；
+  /// 跨节点退房还得多一个 tenant（`sig:proom:{tenant}/{peer}` 是按租户分区的）。
+  struct PeerRef {
+    std::string tenant_id;
+    std::string peer_id;
+  };
+  /// 跨节点退房队列的一条（`on_closed` 里**只入队**，不在这里起协程）。
+  struct PendingRoomDrop {
+    std::string tenant_id;
+    std::string peer_id;
+  };
+  std::map<std::uint64_t, PeerRef> connection_peers_;
+  /// 待退房队列（跨节点模式才有内容）；上限之外丢最老的，只记 `room_drop_overflow_`。
+  std::deque<PendingRoomDrop> room_drops_;
+  bool room_drops_closed_ = false;
+  std::uint64_t room_drop_overflow_ = 0;
+  /// 本进程是否承载房间（本地或跨节点）；`room.*` 是否进业务钩子看它。
+  bool HasRooms() const noexcept { return rooms_ != nullptr || room_remote_ != nullptr; }
   Task<void> DispatchTenantPacket(std::shared_ptr<AccessConnection> connection,
                                   wire::Packet packet);
   /// `room.*` 保留类型的处理：进/退房与一次扇出，返回进 `Ack.message` 的描述串。
   Result<std::string> HandleRoomPacket(const std::shared_ptr<AccessConnection>& connection,
                                        const wire::TenantPacket& tenant,
                                        const std::string& tenant_packet);
+  /// 跨节点版（协程）：同三类消息，I/O 都在目录与协调器里。**参数只在 caller 帧存活期内
+  /// 使用**，调用方必须当场 `co_await`，不可把 Task 存起来。
+  Task<Result<std::string>> HandleRemoteRoomPacket(
+      const std::shared_ptr<AccessConnection>& connection, const wire::TenantPacket& tenant,
+      const std::string& tenant_packet);
+  /// 本地/跨节点共用的房间计数（三种消息类型的指标各自一份）。
+  void RecordRoomAction(std::string_view type, const RoomActionResult& action);
+  /// 唯一的退房消费协程（`Start()` 起，`Stop()` 收尾）：目录写入是 I/O，但绝不能
+  /// 在同步的 `on_closed` 里 `Spawn`——那个协程会活过 loop 的停止，收尾顺序就靠不住了。
+  ///
+  /// `self` 是**必须**的：这条协程会 `co_await SleepFor` 挂在 loop 上，调用方忘了 `Stop()`
+  /// 就直接销毁 daemon 时，裸 `this` 会在定时器到期复活时被写坏（实测：崩在无关的下一
+  /// 个用例里）。持有 `self` 的代价是"忘记 Stop 就泄漏一个 daemon"，这比 UB 好。
+  Task<void> ServeRoomDrops(std::shared_ptr<UvppdDaemon> self);
   /// 连接关闭收尾（房间退房 + Redis 租约释放）；`on_closed` 回调里跑。
   void OnAccessClosed(std::uint64_t connection_id);
 #if UVPP_HAS_REDIS

@@ -555,6 +555,193 @@ Task<Result<void>> RunBusSubscriber(std::shared_ptr<store::redis::Subscriber> su
   }
 }
 
+// ---------------------------------------------------------------------------
+// RedisClusterBus（L9 第十八片）
+// ---------------------------------------------------------------------------
+
+RedisClusterBus::RedisClusterBus(Loop* loop, std::shared_ptr<RedisCommandExecutor> executor,
+                                 std::shared_ptr<store::redis::Subscriber> subscriber,
+                                 RedisClusterBusOptions options)
+    : loop_(loop),
+      executor_(std::move(executor)),
+      subscriber_(std::move(subscriber)),
+      options_(std::move(options)) {}
+
+Result<std::shared_ptr<RedisClusterBus>> RedisClusterBus::Create(
+    Loop* loop, std::shared_ptr<RedisCommandExecutor> executor,
+    std::shared_ptr<store::redis::Subscriber> subscriber, RedisClusterBusOptions options) {
+  if (!executor) {
+    return Error(UV_EINVAL);
+  }
+  // `subscriber` 允许为空：那是"只发不收"的发布端（等价 `KickPublisher`）。
+  return std::shared_ptr<RedisClusterBus>(new RedisClusterBus(
+      loop, std::move(executor), std::move(subscriber), std::move(options)));
+}
+
+std::string RedisClusterBus::Channel(std::string_view node) const {
+  std::string channel = options_.channel_prefix;
+  channel.append(node);
+  return channel;
+}
+
+Task<Result<void>> RedisClusterBus::Publish(std::string_view node, std::string_view payload) {
+  if (!executor_ || node.empty()) {
+    co_return Error(UV_EINVAL);
+  }
+  if (payload.size() > options_.max_payload_bytes) {
+    co_return Error(UV_EMSGSIZE);
+  }
+  auto reply = co_await executor_->Execute(
+      store::redis::Command::Of({"PUBLISH"}).Arg(Channel(node)).Arg(std::string(payload)));
+  if (!reply) {
+    stats_.publish_failures += 1;
+    co_return Error(reply.error());
+  }
+  if (reply->IsError()) {
+    stats_.publish_failures += 1;
+    co_return Error(UV_EIO);
+  }
+  if (reply->type() != store::redis::Reply::Type::kInteger) {
+    stats_.publish_failures += 1;
+    co_return Error(UV_EIO);
+  }
+  stats_.published += 1;
+  stats_.publish_subscribers = static_cast<std::uint64_t>(reply->AsInt());
+  co_return Result<void>{};
+}
+
+void RedisClusterBus::Subscribe(std::string_view node, Deliver on_payload) {
+  if (node.empty() || !on_payload) {
+    return;
+  }
+  std::string channel = Channel(node);
+  const bool fresh = handlers_.find(channel) == handlers_.end();
+  handlers_[channel] = std::move(on_payload);
+  // 只有真正新加的频道才写 SUBSCRIBE：重复 Subscribe 同一节点（例如 inbox 重建）不该
+  // 让 Redis 上多一条确认帧，也不该把一个正在服务的频道打断。
+  if (!fresh || subscriber_ == nullptr || loop_ == nullptr) {
+    return;
+  }
+  if (subscriber_->IsSubscribed(channel)) {
+    return;
+  }
+  (void)Spawn(loop_, WriteSubscribe(shared_from_this(), std::move(channel)));
+}
+
+void RedisClusterBus::Unsubscribe(std::string_view node) {
+  if (node.empty()) {
+    return;
+  }
+  std::string channel = Channel(node);
+  handlers_.erase(channel);
+  if (subscriber_ == nullptr || loop_ == nullptr || !subscriber_->IsSubscribed(channel)) {
+    return;
+  }
+  (void)Spawn(loop_, WriteUnsubscribe(shared_from_this(), std::move(channel)));
+}
+
+Task<void> RedisClusterBus::WriteSubscribe(std::shared_ptr<RedisClusterBus> self,
+                                           std::string channel) {
+  auto subscribed = co_await self->subscriber_->Subscribe(channel);
+  if (!subscribed) {
+    self->stats_.subscribe_failures += 1;
+  }
+  co_return;
+}
+
+Task<void> RedisClusterBus::WriteUnsubscribe(std::shared_ptr<RedisClusterBus> self,
+                                             std::string channel) {
+  auto unsubscribed = co_await self->subscriber_->Unsubscribe(channel);
+  if (!unsubscribed) {
+    self->stats_.unsubscribe_failures += 1;
+  }
+  co_return;
+}
+
+Task<void> RedisClusterBus::EnsureSubscriptions() {
+  if (subscriber_ == nullptr) co_return;
+  for (const auto& [channel, handler] : handlers_) {
+    (void)handler;
+    if (subscriber_->IsSubscribed(channel)) continue;
+    auto subscribed = co_await subscriber_->Subscribe(channel);
+    if (!subscribed) stats_.subscribe_failures += 1;
+  }
+  co_return;
+}
+
+void RedisClusterBus::Stop() { cancel_.Cancel(); }
+
+Task<Result<void>> RedisClusterBus::AttachSubscriber(
+    std::shared_ptr<store::redis::Subscriber> subscriber) {
+  if (!subscriber) co_return Error(UV_EINVAL);
+  if (subscriber_ != nullptr) co_return Error(UV_EALREADY);
+  subscriber_ = std::move(subscriber);
+  // `Subscribe()` 在还没有订阅连接时只登记了 handler，这里把它们真的订阅出去。
+  co_await EnsureSubscriptions();
+  co_return Result<void>{};
+}
+
+Task<Result<void>> RedisClusterBus::Run(CancelToken token) {
+  if (!subscriber_ || !loop_) {
+    co_return Error(UV_EINVAL);
+  }
+  const CancelToken effective = token.valid() ? token : cancel_.Token();
+  while (true) {
+    auto next = co_await subscriber_->Next(effective);
+    if (!next) {
+      co_return Error(next.error());
+    }
+    if (next->kind != store::redis::Message::Kind::kMessage) {
+      continue;  // 订阅确认 / 退订确认 / PONG：都不是消息帧
+    }
+    stats_.frames += 1;
+    co_await DispatchFrame(next->channel, next->payload);
+  }
+}
+
+Task<void> RedisClusterBus::DispatchFrame(std::string_view channel, std::string_view payload) {
+  const auto it = handlers_.find(channel);
+  if (it == handlers_.end()) {
+    stats_.unrouted += 1;
+    co_return;
+  }
+  // handler 可能 `co_await` 里换掉自己的订阅：先拷一份再调，别让 map 迭代器跨挂起。
+  Deliver deliver = it->second;
+  co_await deliver(payload);
+  co_return;
+}
+
+Task<Result<void>> RedisClusterBus::RunForever(Dialer dialer, KickReconnectOptions policy,
+                                              CancelToken token) {
+  if (!subscriber_ || !loop_) {
+    co_return Error(UV_EINVAL);
+  }
+  std::uint32_t attempt = 0;
+  while (true) {
+    auto ran = co_await Run(token);
+    if (ran) co_return Result<void>{};
+    if (ran.error() == UV_ECANCELED) co_return Result<void>{};
+    if (!dialer) co_return Error(ran.error());
+    if (policy.max_attempts != 0 && attempt >= policy.max_attempts) {
+      co_return Error(ran.error());
+    }
+    co_await SleepFor(KickReconnectDelay(attempt, policy));
+    ++attempt;
+    auto connection = co_await dialer();
+    if (!connection) {
+      stats_.dial_failures += 1;
+      continue;
+    }
+    auto reattached = co_await subscriber_->Reattach(*connection, token);
+    if (!reattached) {
+      stats_.dial_failures += 1;
+      continue;
+    }
+    stats_.reconnects += 1;
+    co_await EnsureSubscriptions();
+  }
+}
+
 #endif  // UVPP_HAS_REDIS
 
 // ---------------------------------------------------------------------------

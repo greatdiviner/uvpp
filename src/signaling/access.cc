@@ -750,6 +750,11 @@ struct AccessServerImpl : public std::enable_shared_from_this<AccessServerImpl> 
 #endif
 
   Task<Result<void>> AcceptStream(wire::TransportType transport, std::shared_ptr<Stream> stream) {
+    // 这条协程活得很久（读循环 + 排空等待），期间要一直读 `options` / `counters` / `table`。
+    // 上层若在它挂起时先销毁 server，裸 `this` 就会踩到已释放的 `options.on_closed`
+    // （`std::function` 的堆存储，实测 UAF：`AcceptStream` 收尾调 `on_closed` 时炸）。
+    // 握住 `self` 后，最坏情况是"谁忘了 Shutdown 就泄漏一个 impl"，而不是 UB。
+    auto self = shared_from_this();
     if (!stream) co_return Error(UV_EINVAL);
     if (transport == wire::TransportType::kUnspecified) {
       stream->Close();
@@ -971,7 +976,9 @@ Task<Result<void>> AccessServer::AcceptStream(wire::TransportType transport,
     if (stream) stream->Close();
     co_return Error(UV_EINVAL);
   }
-  co_return co_await impl_->AcceptStream(transport, std::move(stream));
+  // 外层同样要握住 impl：`co_await` 之后 `this`（AccessServer）可能已经没了。
+  auto impl = impl_;
+  co_return co_await impl->AcceptStream(transport, std::move(stream));
 }
 
 Endpoint AccessServer::tls_tcp_endpoint() const {

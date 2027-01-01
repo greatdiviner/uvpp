@@ -99,5 +99,10 @@ int RunAll(const char* filter) {
 int main(int argc, char** argv) {
   ::signal(SIGSEGV, CrashHandler);
   ::signal(SIGABRT, CrashHandler);
+  // SIGBUS 也要抓：堆被写坏之后，出问题的往往是后面的无关代码（misaligned/野指针），
+  // 而崩溃点本身可能报的就是 BUS——没有栈就只剩猜。
+  ::signal(SIGBUS, CrashHandler);
+  ::signal(SIGILL, CrashHandler);
+  ::signal(SIGBUS, CrashHandler);
   return uvpp_test::RunAll(argc > 1 ? argv[1] : nullptr);
 }

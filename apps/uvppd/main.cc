@@ -52,6 +52,7 @@ using uvpp::signaling::MemoryAccessPeerAuthenticator;
 using uvpp::signaling::UvppdDaemon;
 using uvpp::transport::WsStreamAdapter;
 using uvpp::signaling::UvppdOptions;
+using uvpp::signaling::UvppdRemoteRooms;
 using uvpp::signaling::wire::TransportType;
 
 struct Config {
@@ -66,6 +67,9 @@ struct Config {
   bool wss_requested = false;
   bool rooms = false;
   std::size_t room_max_members = 0;
+  bool push_node = false;
+  std::size_t push_node_max_members = 0;
+  std::size_t push_node_max_fanout = 0;
   double tenant_rate = 0.0;
   double tenant_burst = 0.0;
   bool show_help = false;
@@ -93,6 +97,10 @@ void PrintUsage() {
       "  --heartbeat-timeout-ms <n>  idle timeout (default 45000)\n"
       "  --rooms                     handle room.join/leave/fanout in-process (fan-out push)\n"
       "  --room-max-members <n>      per-room member cap (default 8192, needs --rooms)\n"
+      "  --push-node                 cross-node rooms over Redis (sig:room / sig:route / sig:push;\n"
+      "                              needs --redis-url and excludes --rooms)\n"
+      "  --push-node-max-members <n> per-room member cap in cross-node mode (default 8192)\n"
+      "  --push-node-max-fanout <n>  max targets fanned out per announce (default 8192)\n"
       "  --tenant-rate-limit <n>     tenant-tier tokens per second (default 200)\n"
       "  --tenant-burst <n>          tenant-tier burst size (default 400)\n"
       "  --config <file>             key = value config, flags win over file\n"
@@ -285,6 +293,20 @@ bool ParseArgs(int argc, char** argv, Config* config, int* exit_code) {
       if (value == nullptr || !parse_size(value, &config->room_max_members)) return false;
       continue;
     }
+    if (arg == "--push-node") {
+      config->push_node = true;
+      continue;
+    }
+    if (arg == "--push-node-max-members") {
+      const char* value = next(&i, "--push-node-max-members");
+      if (value == nullptr || !parse_size(value, &config->push_node_max_members)) return false;
+      continue;
+    }
+    if (arg == "--push-node-max-fanout") {
+      const char* value = next(&i, "--push-node-max-fanout");
+      if (value == nullptr || !parse_size(value, &config->push_node_max_fanout)) return false;
+      continue;
+    }
     if (arg == "--tenant-rate-limit") {
       const char* value = next(&i, "--tenant-rate-limit");
       if (value == nullptr) return false;
@@ -323,6 +345,19 @@ bool ParseArgs(int argc, char** argv, Config* config, int* exit_code) {
       config->options.room_options.max_members_per_room = config->room_max_members;
       config->options.room_options.max_fanout_per_message =
           std::max<std::size_t>(config->room_max_members, 1);
+    }
+  }
+  if (config->push_node) {
+    if (config->rooms) {
+      // 两个真相：本地成员表与跨节点目录会各说各话（daemon 里也这么拒，这里提前说人话）。
+      std::fprintf(stderr, "uvppd: --push-node and --rooms are mutually exclusive\n");
+      *exit_code = 1;
+      return false;
+    }
+    if (config->redis_url.empty()) {
+      std::fprintf(stderr, "uvppd: --push-node needs --redis-url (sig:room / sig:route / sig:push)\n");
+      *exit_code = 1;
+      return false;
     }
   }
   config->load_certificate = !config->cert.empty() || !config->key.empty();
@@ -393,6 +428,58 @@ Task<void> ServeWss(std::shared_ptr<uvpp::http::Server> server) {
   (void)served;
   co_return;
 }
+
+/// `sig:push:{node}` 的订阅连接：pub/sub 要一条**独占**连接（进订阅态后不能跑普通命令，
+/// 也不走池），所以这里自己拨、自己建 `Subscriber`，挂到总线上再起泵。
+/// 断线由 `RedisClusterBus::RunForever` 自愈（退避 + `Reattach` 重放订阅），与 `sig:kick`
+/// 用的是同一套策略——两条通道的性子完全一样，不该有两套退避。
+#if UVPP_HAS_REDIS
+Task<void> ServePushChannel(Loop* loop, std::shared_ptr<uvpp::signaling::RedisClusterBus> bus,
+                           std::string node_id, std::string endpoint_text,
+                           uvpp::store::redis::Connection::Options conn_options,
+                           uvpp::store::redis::Connection::DialOptions dial_options) {
+  std::uint32_t attempt = 0;
+  for (;;) {
+    Endpoint endpoint = Endpoint::FromString(endpoint_text.c_str());
+    auto connection =
+        co_await uvpp::store::redis::Connection::Dial(loop, endpoint, conn_options, dial_options);
+    if (!connection) {
+      uvpp::signaling::KickReconnectOptions policy;
+      co_await uvpp::SleepFor(uvpp::signaling::KickReconnectDelay(attempt, policy));
+      ++attempt;
+      continue;
+    }
+    auto subscriber = co_await uvpp::store::redis::Subscriber::Create(*connection);
+    if (!subscriber) {
+      uvpp::signaling::KickReconnectOptions policy;
+      co_await uvpp::SleepFor(uvpp::signaling::KickReconnectDelay(attempt, policy));
+      ++attempt;
+      continue;
+    }
+    auto attached = co_await bus->AttachSubscriber(*subscriber);
+    if (!attached) {
+      std::fprintf(stderr, "uvppd: sig:push subscriber attach: %s\n",
+                   uvpp::StrError(attached.error()).c_str());
+      co_return;
+    }
+    std::printf("uvppd: sig:push:%s subscribed on %s (self-healing)\n", node_id.c_str(),
+                endpoint_text.c_str());
+    auto dialer = [loop, endpoint_text, conn_options, dial_options]()
+        -> Task<Result<std::shared_ptr<uvpp::store::redis::Connection>>> {
+      Endpoint replacement = Endpoint::FromString(endpoint_text.c_str());
+      uvpp::store::redis::Connection::Options options = conn_options;
+      uvpp::store::redis::Connection::DialOptions dial = dial_options;
+      co_return co_await uvpp::store::redis::Connection::Dial(loop, replacement,
+                                                              std::move(options), dial);
+    };
+    auto ran = co_await bus->RunForever(dialer);
+    if (ran && ran.error() == UV_ECANCELED) co_return;
+    std::fprintf(stderr, "uvppd: sig:push pump stopped: %s\n",
+                 ran ? "ok" : uvpp::StrError(ran.error()).c_str());
+    co_return;
+  }
+}
+#endif
 
 Task<void> AdminAcceptLoop(std::shared_ptr<TcpListener> listener, std::shared_ptr<UvppdDaemon> daemon) {
   for (;;) {
@@ -492,6 +579,9 @@ int main(int argc, char** argv) {
 
   auto authenticator = std::make_shared<MemoryAccessPeerAuthenticator>();
   std::shared_ptr<uvpp::store::redis::Client> redis_client_holder;
+#if UVPP_HAS_REDIS
+  std::shared_ptr<uvpp::signaling::RedisClusterBus> push_bus;
+#endif
 
   std::shared_ptr<uvpp::signaling::AccessSessionStore> session_store;
   if (!config.redis_url.empty()) {
@@ -517,6 +607,39 @@ int main(int argc, char** argv) {
     }
     std::printf("uvppd: sig:session / sig:conn / sig:kick(发布) on redis %s\n",
                 config.redis_url.c_str());
+    if (config.push_node) {
+      // 跨节点房间：目录（sig:room / sig:proom）+ 路由（sig:route）+ 兜底队列（sig:deliver）
+      // 都走同一个客户端；总线在 Create 时还拨不出订阅连接（Redis 可能比进程晚起来），
+      // 所以先建"只发不收"的总线，Start 之后再 `ServePushChannel` 挂订阅。
+      auto executor = std::make_shared<uvpp::signaling::ClientRedisExecutor>(redis_client_holder);
+      uvpp::signaling::RedisClusterBusOptions bus_options;
+      bus_options.channel_prefix = std::string(uvpp::signaling::kPushInboxChannelPrefix);
+      auto bus = uvpp::signaling::RedisClusterBus::Create(loop.get(), executor, nullptr, bus_options);
+      if (!bus) {
+        std::fprintf(stderr, "uvppd: sig:push bus: %s\n",
+                     uvpp::StrError(bus.error()).c_str());
+        return 1;
+      }
+      push_bus = *bus;
+
+      UvppdRemoteRooms remote;
+      remote.bus = push_bus;
+      remote.routes = uvpp::signaling::RedisPushRouteResolver::Create(redis_client_holder);
+      remote.directory = uvpp::signaling::RedisRoomDirectory::Create(redis_client_holder);
+      remote.fallback = uvpp::signaling::RedisPushFallbackStore::Create(redis_client_holder);
+      if (remote.routes == nullptr || remote.directory == nullptr || remote.fallback == nullptr) {
+        std::fprintf(stderr, "uvppd: cross-node room setup failed\n");
+        return 1;
+      }
+      if (config.push_node_max_members != 0) {
+        remote.room.max_members_per_room = config.push_node_max_members;
+      }
+      if (config.push_node_max_fanout != 0) {
+        remote.room.max_fanout_per_message = config.push_node_max_fanout;
+      }
+      options.remote_rooms = std::move(remote);
+      std::printf("uvppd: cross-node rooms on (sig:room / sig:route / sig:deliver / sig:push)\n");
+    }
 #else
     std::fprintf(stderr,
                  "uvppd: --redis-url needs a build with UVPP_REDIS=ON (this binary has no "
@@ -614,6 +737,17 @@ int main(int argc, char** argv) {
     if (admin_listener != nullptr) {
       (void)uvpp::Spawn(loop.get(), AdminAcceptLoop(admin_listener, daemon));
     }
+#if UVPP_HAS_REDIS
+    // 收件箱已经登记好 handler（`daemon->Start()` 里 `push_inbox_->Start()`），
+    // 这里把订阅连接挂上去并起泵：之后 `sig:push:{node}` 上的帧才会流进来。
+    if (push_bus != nullptr) {
+      uvpp::store::redis::Connection::Options push_conn_options;
+      uvpp::store::redis::Connection::DialOptions push_dial_options;
+      (void)uvpp::Spawn(loop.get(),
+                        ServePushChannel(loop.get(), push_bus, daemon->options().node_id,
+                                         config.redis_url, push_conn_options, push_dial_options));
+    }
+#endif
     if (wss_server != nullptr) {
       std::printf("uvppd: wss on %s%s\n", wss_server->local_endpoint().ToString().c_str(),
                   config.wss_path.c_str());

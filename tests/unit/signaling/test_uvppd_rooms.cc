@@ -9,6 +9,9 @@
 #include <uvpp/core/loop_thread.h>
 #include <uvpp/core/mock_stream.h>
 #include <uvpp/core/timer.h>
+#include <uvpp/signaling/push_delivery.h>
+#include <uvpp/signaling/room_directory.h>
+#include <uvpp/signaling/signaling_cluster.h>
 #include <uvpp/signaling/uvppd_daemon.h>
 
 #include "test_framework.h"
@@ -33,6 +36,10 @@ using uvpp::Spawn;
 using uvpp::Stream;
 using uvpp::Task;
 using uvpp::signaling::MemoryAccessPeerAuthenticator;
+using uvpp::signaling::MemoryBus;
+using uvpp::signaling::MemoryPushRouteResolver;
+using uvpp::signaling::MemoryRoomDirectory;
+using uvpp::signaling::UvppdRemoteRooms;
 using uvpp::signaling::UvppdDaemon;
 using uvpp::signaling::UvppdOptions;
 using w::Packet;
@@ -304,14 +311,262 @@ bool StartHarness(Harness* harness) {
   return uvpp_test::WaitFor([&]() { return harness->daemon->access().stats().active == 2; });
 }
 
+Task<void> ShutdownLocalDaemon(std::shared_ptr<UvppdDaemon> daemon) {
+  (void)co_await daemon->Stop("test teardown");
+  co_return;
+}
+
 void TearDown(Harness* harness) {
+  // `Close()` 只是"关连接"的请求，不等连接协程收尾；`LoopThread::Stop()` 也不 Join。
+  // 两者加起来在"销毁 daemon 时 loop 线程还在跑"的窗口里必炸（实测 UAF：连接协程收尾
+  // 调 `on_closed` 时 impl 已释放）。所以 teardown 必须是 Stop（等排空）+ Stop + Join。
+  if (harness->daemon != nullptr) {
+    harness->thread.RunInLoopSync([&]() {
+      (void)Spawn(harness->thread.loop(), ShutdownLocalDaemon(harness->daemon));
+    });
+    (void)uvpp_test::WaitFor([&]() {
+      return harness->daemon->pending_room_drops() == 0 &&
+             harness->daemon->access().stats().active == 0;
+    });
+  }
+  harness->thread.Stop();
+  harness->thread.Join();
+}
+
+
+// ---------------------------------------------------------------------------
+// 跨节点房间（L9 第十八片）：进程外壳真的装上目录 + 协调器 + 帧传输 + 收件箱
+// ---------------------------------------------------------------------------
+
+/// 两个 `uvppd`（node-a / node-b）共用一条 `MemoryBus`、一份目录、一份路由表：
+/// 与真集群的差别只是 pub/sub 走内存而不是 Redis，装配路径完全一致。
+struct RemoteHarness {
+  LoopThread thread{"uvpp.app.uvppd.remote_rooms"};
+  std::shared_ptr<MemoryBus> bus = std::make_shared<MemoryBus>();
+  std::shared_ptr<MemoryRoomDirectory> directory = std::make_shared<MemoryRoomDirectory>();
+  std::shared_ptr<MemoryPushRouteResolver> routes = std::make_shared<MemoryPushRouteResolver>();
+  std::shared_ptr<UvppdDaemon> daemon_a;
+  std::shared_ptr<UvppdDaemon> daemon_b;
+  MockStream::Pair a;
+  MockStream::Pair b;
+  std::shared_ptr<ClientState> state_a = std::make_shared<ClientState>();
+  std::shared_ptr<ClientState> state_b = std::make_shared<ClientState>();
+  bool start_error = false;
+};
+
+UvppdOptions RemoteOptions(std::string node_id, const RemoteHarness& harness,
+                           bool enable_local_rooms) {
+  UvppdOptions options;
+  options.node_id = std::move(node_id);
+  options.region = "cn-xa";
+  options.install_signals = false;
+  options.heartbeat_timeout = 5s;
+  options.shutdown_grace = 200ms;
+  options.enable_rooms = enable_local_rooms;
+  UvppdRemoteRooms remote;
+  remote.bus = harness.bus;
+  remote.routes = harness.routes;
+  remote.directory = harness.directory;
+  options.remote_rooms = std::move(remote);
+  return options;
+}
+
+bool StartRemoteHarness(RemoteHarness* harness) {
+  harness->routes->SetRoute("peer-a", "node-a");
+  harness->routes->SetRoute("peer-b", "node-b");
+  if (harness->thread.Start() != 0) return false;
+  if (!harness->thread.RunInLoopSync([&]() {
+        auto authenticator = std::make_shared<MemoryAccessPeerAuthenticator>();
+        authenticator->AddPeer("peer-a", "cred-a");
+        authenticator->AddPeer("peer-b", "cred-b");
+        auto created_a =
+            UvppdDaemon::Create(harness->thread.loop(), RemoteOptions("node-a", *harness, false),
+                                authenticator);
+        auto created_b =
+            UvppdDaemon::Create(harness->thread.loop(), RemoteOptions("node-b", *harness, false),
+                                authenticator);
+        CHECK_TRUE(static_cast<bool>(created_a));
+        CHECK_TRUE(static_cast<bool>(created_b));
+        if (!created_a || !created_b) {
+          harness->start_error = true;
+          return;
+        }
+        harness->daemon_a = *created_a;
+        harness->daemon_b = *created_b;
+      })) {
+    return false;
+  }
+  if (harness->daemon_a == nullptr || harness->daemon_b == nullptr) return false;
+
+  harness->a = MockStream::CreatePair(harness->thread.loop());
+  harness->b = MockStream::CreatePair(harness->thread.loop());
   harness->thread.RunInLoopSync([&]() {
-    if (harness->daemon != nullptr) harness->daemon->access().Close();
+    // 先 Start 再收连接：收件箱的订阅在 Start 里完成，晚订阅会漏掉第一批帧。
+    (void)Spawn(harness->thread.loop(), harness->daemon_a->Start());
+    (void)Spawn(harness->thread.loop(), harness->daemon_b->Start());
+    (void)Spawn(harness->thread.loop(),
+                harness->daemon_a->AcceptStream(w::TransportType::kTlsTcp, harness->a.server));
+    (void)Spawn(harness->thread.loop(),
+                harness->daemon_b->AcceptStream(w::TransportType::kTlsTcp, harness->b.server));
+  });
+  return uvpp_test::WaitFor([&]() {
+    return harness->daemon_a->access().stats().active == 1 &&
+           harness->daemon_b->access().stats().active == 1;
+  });
+}
+
+Task<void> ShutdownRemoteDaemon(std::shared_ptr<UvppdDaemon> daemon) {
+  (void)co_await daemon->Stop("test teardown");
+  co_return;
+}
+
+void TearDownRemote(RemoteHarness* harness) {
+  // 必须先 `Stop()`：退房消费协程挂在 loop 上，直接 `thread.Stop()` + 销毁 daemon 会让
+  // 它的定时器在 loop 收尾时复活并写坏已释放的内存（崩点还落在下一个用例里）。
+  harness->thread.RunInLoopSync([&]() {
+    if (harness->daemon_a != nullptr) {
+      (void)Spawn(harness->thread.loop(), ShutdownRemoteDaemon(harness->daemon_a));
+    }
+    if (harness->daemon_b != nullptr) {
+      (void)Spawn(harness->thread.loop(), ShutdownRemoteDaemon(harness->daemon_b));
+    }
+  });
+  (void)uvpp_test::WaitFor([&]() {
+    const bool a = harness->daemon_a == nullptr || harness->daemon_a->pending_room_drops() == 0;
+    const bool b = harness->daemon_b == nullptr || harness->daemon_b->pending_room_drops() == 0;
+    return a && b;
   });
   harness->thread.Stop();
+  harness->thread.Join();
 }
 
 }  // namespace
+
+UVPP_TEST(uvppd_remote_rooms, announce_reaches_a_peer_on_another_node) {
+  RemoteHarness harness;
+  if (!StartRemoteHarness(&harness)) {
+    TearDownRemote(&harness);
+    return;
+  }
+
+  // B 在 node-b 上进房并等下行；A 在 node-a 上进房后 announce —— 帧必须经总线到另一个
+  // daemon 的收件箱，再由**它自己的** dispatcher 落到 B 的连接上。
+  auto decoder_b = std::make_shared<w::FrameDecoder>(w::TransportType::kTlsTcp);
+  harness.thread.RunInLoopSync([decoder_b, &harness]() {
+    (void)Spawn(harness.thread.loop(),
+                JoinAndMaybeAnnounce(harness.b.client, "peer-b", "cred-b", decoder_b.get(),
+                                     harness.state_b.get(), std::string()));
+    (void)Spawn(harness.thread.loop(),
+                WaitForDeliver(harness.b.client, decoder_b.get(), harness.state_b.get()));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return harness.state_b->joined.load() == 1; }));
+
+  auto decoder_a = std::make_shared<w::FrameDecoder>(w::TransportType::kTlsTcp);
+  harness.thread.RunInLoopSync([decoder_a, &harness]() {
+    (void)Spawn(harness.thread.loop(),
+                JoinAndMaybeAnnounce(harness.a.client, "peer-a", "cred-a", decoder_a.get(),
+                                     harness.state_a.get(), std::string("cross-node")));
+  });
+
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return harness.state_a->done.load() == 1; }));
+  CHECK_EQ(harness.state_a->status.load(), 0);
+  CHECK_EQ(harness.state_a->join_code, 0u);
+  CHECK_EQ(harness.state_a->announce_type, static_cast<int>(PacketType::kAck));
+  CHECK_EQ(harness.state_a->announce_code, 0u);
+  // 目录是共享的：房间里 2 人（跨两个节点），除发送者外 1 个目标，落在 node-b 上。
+  CHECK(harness.state_a->announce_message.find("members=2") != std::string::npos);
+  CHECK(harness.state_a->announce_message.find("delivered=1") != std::string::npos);
+
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return harness.state_b->deliver_wait_done.load() == 1; }));
+  CHECK_EQ(harness.state_b->status.load(), 0);
+  CHECK_EQ(harness.state_b->deliver_type, static_cast<int>(PacketType::kPushDeliver));
+  CHECK_EQ(harness.state_b->deliver_target, std::string("peer-b"));
+  CHECK_EQ(harness.state_b->deliver_body, std::string("cross-node"));
+
+  // 发送侧的指标：一帧发到 node-b；本地没有别的成员，所以本节点收到 0 帧。
+  const std::string metrics_a = harness.daemon_a->MetricsText();
+  CHECK(metrics_a.find("uvppd_remote_room_announces 1") != std::string::npos);
+  CHECK(metrics_a.find("uvppd_remote_room_fanout_delivered 1") != std::string::npos);
+  CHECK(metrics_a.find("uvppd_push_frames_sent 1") != std::string::npos);
+  CHECK(metrics_a.find("uvppd_push_deliveries_sent 1") != std::string::npos);
+  CHECK(metrics_a.find("uvppd_push_inbox_batches 0") != std::string::npos);
+
+  // 接收侧的指标：收件箱解出 1 批 1 帧并真的写进了连接。
+  const std::string metrics_b = harness.daemon_b->MetricsText();
+  CHECK(metrics_b.find("uvppd_push_inbox_batches 1") != std::string::npos);
+  CHECK(metrics_b.find("uvppd_push_inbox_frames 1") != std::string::npos);
+  CHECK(metrics_b.find("uvppd_push_inbox_delivered 1") != std::string::npos);
+  CHECK(metrics_b.find("uvppd_push_inbox_malformed 0") != std::string::npos);
+
+  TearDownRemote(&harness);
+}
+
+UVPP_TEST(uvppd_remote_rooms, closing_a_connection_drops_its_directory_membership) {
+  RemoteHarness harness;
+  if (!StartRemoteHarness(&harness)) {
+    TearDownRemote(&harness);
+    return;
+  }
+  auto decoder_a = std::make_shared<w::FrameDecoder>(w::TransportType::kTlsTcp);
+  harness.thread.RunInLoopSync([decoder_a, &harness]() {
+    (void)Spawn(harness.thread.loop(),
+                JoinAndMaybeAnnounce(harness.a.client, "peer-a", "cred-a", decoder_a.get(),
+                                     harness.state_a.get(), std::string()));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return harness.state_a->done.load() == 1; }));
+  CHECK_EQ(harness.state_a->join_code, 0u);
+  CHECK_EQ(harness.directory->member_total(), 1u);
+
+  harness.thread.RunInLoopSync([&]() { harness.daemon_a->access().Close(); });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return harness.daemon_a->access().stats().active == 0; }));
+  // 退房是 `on_closed` 里 `Go` 起来的协程：等目录真的空掉。
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return harness.directory->member_total() == 0; }));
+  CHECK_EQ(harness.directory->room_count(), 0u);
+
+  TearDownRemote(&harness);
+}
+
+UVPP_TEST(uvppd_remote_rooms, local_rooms_and_remote_rooms_are_mutually_exclusive) {
+  LoopThread thread("uvpp.app.uvppd.remote_rooms.conflict");
+  CHECK_EQ(thread.Start(), 0);
+  RemoteHarness harness;
+  bool rejected = false;
+  thread.RunInLoopSync([&]() {
+    auto created = UvppdDaemon::Create(thread.loop(), RemoteOptions("node-a", harness, true));
+    rejected = !created && created.error() == UV_EINVAL;
+  });
+  CHECK_TRUE(rejected);
+  thread.Stop();
+}
+
+UVPP_TEST(uvppd_remote_rooms, remote_rooms_require_bus_routes_and_directory) {
+  LoopThread thread("uvpp.app.uvppd.remote_rooms.missing");
+  CHECK_EQ(thread.Start(), 0);
+  RemoteHarness harness;
+  bool missing_bus = false;
+  bool missing_routes = false;
+  bool missing_directory = false;
+  thread.RunInLoopSync([&]() {
+    UvppdOptions no_bus = RemoteOptions("node-a", harness, false);
+    no_bus.remote_rooms->bus = nullptr;
+    auto created = UvppdDaemon::Create(thread.loop(), std::move(no_bus));
+    missing_bus = !created && created.error() == UV_EINVAL;
+
+    UvppdOptions no_routes = RemoteOptions("node-a", harness, false);
+    no_routes.remote_rooms->routes = nullptr;
+    auto created_routes = UvppdDaemon::Create(thread.loop(), std::move(no_routes));
+    missing_routes = !created_routes && created_routes.error() == UV_EINVAL;
+
+    UvppdOptions no_directory = RemoteOptions("node-a", harness, false);
+    no_directory.remote_rooms->directory = nullptr;
+    auto created_directory = UvppdDaemon::Create(thread.loop(), std::move(no_directory));
+    missing_directory = !created_directory && created_directory.error() == UV_EINVAL;
+  });
+  CHECK_TRUE(missing_bus);
+  CHECK_TRUE(missing_routes);
+  CHECK_TRUE(missing_directory);
+  thread.Stop();
+}
 
 UVPP_TEST(uvppd_rooms, announce_fans_out_to_room_members_over_push_deliver) {
   Harness harness;

@@ -32,12 +32,16 @@
 #pragma once
 
 #include <uvpp/core/export.h>
+#include <uvpp/core/cancel.h>
 #include <uvpp/core/result.h>
 #include <uvpp/core/task.h>
 #include <uvpp/signaling/signaling.h>
 #include <uvpp/signaling/signaling_router.h>
 
 #if UVPP_HAS_REDIS
+// `KickReconnectOptions` / `KickReconnectDelay` / `KickSubscriber::Dialer`：pub/sub 通道的
+// 退避与重拨策略与 `sig:kick` 完全同形，`RedisClusterBus` 直接复用，不再复制一套。
+#include <uvpp/signaling/kick_channel.h>
 #include <uvpp/store/redis/redis_client.h>
 #include <uvpp/store/redis/redis_resp.h>
 #include <uvpp/store/redis/redis_subscriber.h>
@@ -299,6 +303,113 @@ class UVPP_API RedisBusLink final : public PeerLink {
 Task<Result<void>> RunBusSubscriber(std::shared_ptr<store::redis::Subscriber> subscriber,
                                     std::string channel, ClusterBus::Deliver deliver,
                                     CancelToken token = {});
+
+// ---------------------------------------------------------------------------
+// 发 + 收都在的 Redis 总线（L9 第十八片）
+// ---------------------------------------------------------------------------
+
+/// `ClusterBus` 的 Redis 实现：**同一类里同时给出"发"和"收"**。
+///
+/// 之前只有两块碎片：`RedisBusLink` 只解决"发"（`PeerLink::Send` 用，没有订阅端），
+/// `MemoryBus` 只在单进程里成立。跨节点 push 帧要真的出进程，就必须有一条两端都在的实现，
+/// 于是有它：
+///
+///   * `Publish(node, payload)` → `PUBLISH <channel_prefix><node> <payload>`；
+///     返回值记账订阅者数（0 = 没有节点在听，属正常，不是错误）。
+///   * `Subscribe(node, deliver)` → 记 handler + 写 `SUBSCRIBE <channel_prefix><node>`；
+///   * `Run()` = 一条泵读 `Next()`，按**频道**把帧派给对应 handler——多个频道共用一次读取，
+///     不为每条频道开一条连接；
+///   * `RunForever(dialer, policy)` = 断线退避重拨 + `Reattach` 重放订阅，退避策略直接复用
+///     `KickReconnectOptions`/`KickReconnectDelay`（pub/sub 通道的性子都一样，别再造一套）；
+///     `Reattach` 之后还会补一遍"handler 里有、Subscriber 表里没有"的频道——
+///     首次 `SUBSCRIBE` 写失败时那条订阅就只剩 handler，补这一步才不会再漏。
+///
+/// **写与读不串行**：`Subscriber::Subscribe` 只写命令、不等回复（确认帧由 `Run()` 当
+/// 非消息帧跳过），所以泵跑着的时候补订阅是安全的；`Subscribe()` 内部用 `Spawn` 落这条
+/// 命令并记 `subscribe_failures`，不去阻塞调用方。
+///
+/// **`subscriber` 可以为空**：那就只是一条发布端（等价 `KickPublisher` 的用法），
+/// `Run()`/`RunForever()` 返回 `UV_EINVAL`。测试里不必为了验 `PUBLISH` 造一个真订阅连接。
+struct UVPP_API RedisClusterBusOptions {
+  /// 频道名 = `channel_prefix + node`。会话信封用 `sig:bus:`，房间扇出帧用 `sig:push:`。
+  std::string channel_prefix = "sig:bus:";
+  /// 单条 payload 上限；超过 `PUBLISH` 直接拒绝（Redis 自己也会拒，早失败更好定位）。
+  std::size_t max_payload_bytes = 1024 * 1024;
+};
+
+struct UVPP_API RedisClusterBusStats {
+  std::uint64_t published = 0;
+  std::uint64_t publish_failures = 0;
+  /// 最近一次成功 `PUBLISH` 的订阅者数（pub/sub 的"几个人在听"）。
+  std::uint64_t publish_subscribers = 0;
+  /// 泵收到的消息帧数（不含订阅确认/PONG）。
+  std::uint64_t frames = 0;
+  /// 频道没有对应 handler（订阅被删/别人发的频道）：丢弃并计数，不摘订阅。
+  std::uint64_t unrouted = 0;
+  std::uint64_t subscribe_failures = 0;
+  std::uint64_t unsubscribe_failures = 0;
+  std::uint64_t reconnects = 0;
+  std::uint64_t dial_failures = 0;
+};
+
+class UVPP_API RedisClusterBus final : public ClusterBus,
+                                       public std::enable_shared_from_this<RedisClusterBus> {
+ public:
+  /// 换一条新连接（握手由 `Reattach` 内部完成）。与 `KickSubscriber::Dialer` 同形。
+  using Dialer = std::function<Task<Result<std::shared_ptr<store::redis::Connection>>>()>;
+
+  /// `loop` 供 `Subscribe()` 落 SUBSCRIBE 命令用；为空时只登记 handler 不写命令。
+  /// `subscriber` 为空 = 发布端 only（`Run()` 不可用）。
+  static Result<std::shared_ptr<RedisClusterBus>> Create(
+      Loop* loop, std::shared_ptr<RedisCommandExecutor> executor,
+      std::shared_ptr<store::redis::Subscriber> subscriber,
+      RedisClusterBusOptions options = {});
+
+  Task<Result<void>> Publish(std::string_view node, std::string_view payload) override;
+  void Subscribe(std::string_view node, Deliver on_payload) override;
+  void Unsubscribe(std::string_view node) override;
+
+  /// 频道名（`channel_prefix + node`）。
+  std::string Channel(std::string_view node) const;
+
+  /// 泵：读到断线（`UV_EOF`）或取消为止。`token` 为空时用内部的取消源。
+  Task<Result<void>> Run(CancelToken token = {});
+  /// 运行期挂上订阅连接：Redis 往往比进程晚起来，`Create()` 时还拨不出来。
+  /// 挂上后立刻补订阅所有已登记 handler 的频道（`Subscribe` 早期只登记、没写命令）。
+  /// 已经挂过返回 `UV_EALREADY`（要换连接用 `RunForever` 的 `Reattach`）。
+  Task<Result<void>> AttachSubscriber(std::shared_ptr<store::redis::Subscriber> subscriber);
+  /// 断线自愈版：按 |policy| 退避、`dialer` 换连接、`Reattach` 重放订阅后继续读。
+  /// `UV_ECANCELED` 视为主动收尾直接返回；`max_attempts` 用尽则回最后一次底层错误。
+  Task<Result<void>> RunForever(Dialer dialer, KickReconnectOptions policy = {},
+                                CancelToken token = {});
+  /// 取消内部泵（供 `Run()` 无参调用方收尾；`RunForever` 用调用方的 token）。
+  void Stop();
+
+  /// 单测与泵共用的入口：按 |channel| 把一帧派给它注册的 handler。
+  Task<void> DispatchFrame(std::string_view channel, std::string_view payload);
+
+  const RedisClusterBusOptions& options() const noexcept { return options_; }
+  const RedisClusterBusStats& stats() const noexcept { return stats_; }
+  std::size_t handler_count() const noexcept { return handlers_.size(); }
+  bool subscribed() const noexcept { return subscriber_ != nullptr; }
+
+ private:
+  RedisClusterBus(Loop* loop, std::shared_ptr<RedisCommandExecutor> executor,
+                  std::shared_ptr<store::redis::Subscriber> subscriber,
+                  RedisClusterBusOptions options);
+  Task<void> WriteSubscribe(std::shared_ptr<RedisClusterBus> self, std::string channel);
+  Task<void> WriteUnsubscribe(std::shared_ptr<RedisClusterBus> self, std::string channel);
+  /// `Reattach` 之后补齐"handler 有、Subscriber 表里没有"的频道。
+  Task<void> EnsureSubscriptions();
+
+  Loop* loop_ = nullptr;
+  std::shared_ptr<RedisCommandExecutor> executor_;
+  std::shared_ptr<store::redis::Subscriber> subscriber_;
+  RedisClusterBusOptions options_;
+  std::map<std::string, Deliver, std::less<>> handlers_;
+  RedisClusterBusStats stats_;
+  CancelSource cancel_;
+};
 
 #endif  // UVPP_HAS_REDIS
 

@@ -1,3 +1,59 @@
+## 7.23.3 — 2027-01-01
+
+### `uvppd` 跨节点房间装配 + Redis 总线（PLAN-SIGNALING §14 L9 第十八片）
+
+第十七片把帧送出了进程，但只有库、没有进程：`uvppd` 里既没有"本节点频道 + 本地 dispatcher +
+协调器 + `RoomRemote`"的装配点，`ClusterBus` 也只有内存实现，桶里能跑、集群里跑不起来。这一片
+把两侧补齐，跨节点房间从此是一个可以真起两个进程跑的能力。
+
+- **`include/uvpp/signaling/signaling_cluster.h` + `src/signaling/signaling_cluster.cc`**：
+  `RedisClusterBus : ClusterBus`（`UVPP_HAS_REDIS` 时编，`enable_shared_from_this`）。
+  - `Publish(node, payload)` = `PUBLISH <channel_prefix><node>`，用 `Reply::AsInt()` 记订阅者数
+    （pub/sub 唯一能拿到的"有没有人在听"）；`Subscribe` 只登记回调、用 `Spawn` 落一条
+    `SUBSCRIBE`（`Subscriber::Subscribe` 不等回复，故写读不必串行），重复 `Subscribe` 同一频道
+    不重发命令；`Unsubscribe` 删回调 + `Spawn(UNSUBSCRIBE)`。
+  - `Run(token)` 是单泵：按**频道**分派，非 `kMessage` 帧跳过；`DispatchFrame(channel, payload)`
+    是公开的"泵与单测共用入口"，未知频道计 `unrouted`。
+  - `RunForever(dialer, policy)` 复用踢线的 `KickReconnectOptions`/`KickReconnectDelay` 退避，
+    重连后 `Reattach` 重放订阅，`EnsureSubscriptions()` 补"有 handler、`Subscriber` 表里没有"
+    的频道（运行期 `AttachSubscriber` 挂进来的也一样）。
+  - `RedisClusterBusOptions{channel_prefix="sig:bus:", max_payload_bytes=1 MiB}`、
+    `RedisClusterBusStats{published, publish_failures, publish_subscribers, frames, unrouted,
+    subscribe_failures, unsubscribe_failures, reconnects, dial_failures}`；`subscriber` 允许为空 =
+    只发不收（发布端不必订阅自己）。
+- **`uvppd_daemon.h/.cc`**：`struct UvppdRemoteRooms{bus, routes, directory, fallback, push, room,
+  transport}` + `options.remote_rooms`。`Create()` 里 `enable_rooms && remote_rooms` → `UV_EINVAL`
+  （房间成员表只能有一个真相）；`bus`/`routes`/`directory` 任一为空也 `UV_EINVAL`；否则依序建
+  `LocalPushDispatcher(&access_->connections())` → `ClusterBusPushTransport` →
+  `PushCoordinator` → `RoomRemote` → `PushNodeInbox`，`Start()` 里先 `push_inbox_->Start()`
+  （订阅早于监听：第一帧扇出到达时 dispatcher 必须已经在）。
+  - `room.*` 控制帧在 `room_remote_ != nullptr` 时走协程 `HandleRemoteRoomPacket`（Join/Leave/
+    Announce 全 `co_await`），否则旧的同步 `HandleRoomPacket`；指标三组
+    `uvppd_remote_room_*` / `uvppd_push_*` / `uvppd_push_inbox_*`。
+- **`apps/uvppd/main.cc`**：`--push-node`（需 `--redis-url`，与 `--rooms` 互斥，parse 后与
+  `Create` 两处都校验）、`--push-node-max-members`、`--push-node-max-fanout`；redis 块里用同一个
+  `redis_client_holder` 建 `ClientRedisExecutor` + `RedisClusterBus`（先"只发不收"）+
+  `RedisPushRouteResolver`/`RedisRoomDirectory`/`RedisPushFallbackStore`，`started()` 后
+  `Spawn(ServePushChannel(...))` 拨一条独占订阅连接 → `AttachSubscriber` → `RunForever`。
+- **修掉一个真的 UAF（`src/signaling/access.cc`）**：`AccessServerImpl::AcceptStream` 的连接协程
+  读 `this->options` / `counters` / `table`，但上层可以先销毁 server——ASAN 抓到
+  "`AcceptStream` 收尾调 `options.on_closed`（`std::function`）时它的堆存储已被
+  `~AccessServerImpl` 释放"。现在协程一开始就握住 `shared_from_this()`（impl 本就继承
+  `enable_shared_from_this`），外层 `AccessServer::AcceptStream` 也先拷 `impl_`。同上原因，
+  测试 teardown 改成"`Stop()` 等排空 + `LoopThread::Stop()` + `Join()`"——只 `Close()` +
+  `Stop()` 会在"销毁 daemon 时 loop 线程还在跑"的窗口里必炸。
+- **测试**：默认树 **1417 / 0**、`UVPP_REDIS=ON` 树 **1536 / 0**（+3 `RedisClusterBus`、
+  +4 `uvppd_remote_rooms`：两节点共享 `MemoryBus`/`MemoryRoomDirectory`/
+  `MemoryPushRouteResolver` 的端到端 announce、关连接后目录成员清零、`--rooms` 与 remote
+  互斥、缺 bus/routes/directory）。
+- **踩坑（这一片唯一值得记的一条）**：连接关闭是同步回调，在里面 `Spawn` 协程会让它活过 loop
+  的停止——崩点还不在本用例，而是在下一个无关用例里（SIGBUS/SIGSEGV 交替出现，栈停在
+  `OnAccessClosed` 的 free）。改成"入队 + 唯一常驻消费协程"，并且消费协程**持有
+  `shared_ptr<UvppdDaemon>`**：忘记 `Stop()` 的代价从"写坏内存"降级为"泄漏一个 daemon"。
+- **未做**：`sig:route:{peer_id}` 的路由表写入（留给 `sig:conn` 注册事务 / TTL 刷新 / 崩溃残留
+  那片）、Redis 侧房间数/单 peer 房间数上限、故障注入矩阵（kill -9 / 主从切换 / 滚动升级）、
+  `docs/RUNBOOK-PCDN.md`、跨机 `race_ms`。
+
 ## 7.23.2 — 2027-01-01
 
 ### 量掉架构师计划第 ④ 项：`Record` 上文字段指针化不值得一次 ABI 破坏

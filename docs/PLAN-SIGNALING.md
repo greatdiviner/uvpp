@@ -1366,3 +1366,26 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 - **下一片**：`uvppd` 装配（`--push-node` 开关：本节点频道 + 本地 dispatcher + 协调器 +
   `RoomRemote`），然后才是 §14 L9 剩下的故障注入矩阵（kill -9 / Redis 主从切换 / 滚动升级）
   与 `docs/RUNBOOK-PCDN.md`。
+
+**L9 第十八片落地记录（v7.23.0）**
+
+- 交付：`RedisClusterBus`（`signaling_cluster.h/.cc`）、`UvppdRemoteRooms` 与 daemon 装配、
+  `apps/uvppd` 的 `--push-node*` 三旗与 `ServePushChannel`。
+- **为什么装配点放在 daemon 里**：五个件（dispatcher → transport → coordinator → room_remote →
+  inbox）之间有严格顺序与所有权关系（inbox 的 `dispatcher_` 指向 dispatcher，coordinator 与
+  room_remote 共用 directory/routes），散在 `main.cc` 里必然写错一次。`Create()` 一并校验
+  "房间成员表只能有一个真相"（`enable_rooms` 与 `remote_rooms` 互斥），把错误挡在进程启动时。
+- **为什么 `RedisClusterBus` 允许"只发不收"**：发布端只想 `PUBLISH sig:push:{node}`，不需要
+  `SUBSCRIBE` 自己的频道。`subscriber` 为空即发布端 only，`Run`/`RunForever` 直接报
+  `UV_EINVAL`——"没订阅能力的对象不该被当成泵"。
+- **为什么退房要队列化**：连接关闭是同步回调（`on_closed`），而目录退房要读 Redis。第一版在回调里
+  `Spawn` 协程，结果是协程活过 loop 的停止、定时器在收尾时复活并写坏已释放的 `deque`——崩点还
+  落在**下一个无关用例**里（SIGBUS/SIGSEGV 交替，栈停在 `OnAccessClosed` 的 free）。现在：
+  `on_closed` 只入队（有上限，超了丢最老并计 `room_drop_overflow_`），消费由 `Start()` 起的唯一
+  协程 `ServeRoomDrops()` 负责，`Stop()` 置关闭标记并等队列排空（受 `shutdown_grace` 约束）。
+- **为什么消费协程要持有 `shared_ptr<UvppdDaemon>`**：它 `co_await SleepFor` 挂在 loop 上，
+  调用方忘了 `Stop()` 就销毁 daemon 时裸 `this` 必炸。持有 `self` 的代价是"忘记 Stop 泄漏一个
+  daemon"，比 UB 好得多；正常路径 `Stop()` 让它退出并释放。
+- **下一片**：`sig:route:{peer_id}` 的路由表写入（与 `sig:conn` 注册事务、TTL 刷新、崩溃残留
+  一起做；注意 `signaling_cluster.h` 里的 `sig:route:{client_hex}` 是另一套键空间），然后才是
+  §14 L9 剩下的故障注入矩阵与 `docs/RUNBOOK-PCDN.md`。

@@ -6653,3 +6653,47 @@ offline=0` 说明 2 MiB 的单连接队列在 99~499 帧/次的突发下仍有�
 
 **编解码从严**：一帧一条消息，末尾多余字节判 `UV_EPROTO`。集群里宽松解析意味着"发送方编码
 错了却看起来能跑"，等扩容或换节点才炸——这种 bug 的定位成本远高于严格校验带来的那点兼容性。
+
+### L9 第十八片：为什么 `uvppd` 直接装五件、退房要队列化、消费协程要持 self（v7.23.0）
+
+**为什么五个件（dispatcher → transport → coordinator → room_remote → inbox）在 `Create()` 里
+一起装**：它们之间有严格顺序与所有权关系——inbox 的 `dispatcher_` 指向 dispatcher，
+coordinator 与 room_remote 共用 directory/routes，transport 与 inbox 共用 bus 但频道不同。
+把装配摊在 `main.cc` 里，迟早会写出"inbox 早于 dispatcher"或"两个真相"的版本。放进
+`Create()` 后，`enable_rooms && remote_rooms` 直接 `UV_EINVAL`，错误暴露在进程启动的第一秒。
+
+**为什么"只发不收"的 `RedisClusterBus` 是合法的**：发布端只需要 `PUBLISH`，不需要
+`SUBSCRIBE` 自己的频道。`subscriber` 为空时 `Run`/`RunForever` 一律 `UV_EINVAL`——
+一个没有订阅能力的对象不该被当成泵，这是"能力缺失就别给入口"的同一条原则。
+
+**为什么退房要队列化、而不是在 `on_closed` 里 `Spawn`**：连接关闭是同步回调，里面起的协程
+会活过 loop 的停止；`co_await SleepFor` 的定时器在 loop 收尾时会复活，而那时 `deque` 所在的
+daemon 已经析构。实测症状极具误导性：崩点不在本用例，而在**下一个无关用例**里，信号在
+SIGBUS 与 SIGSEGV 之间摇摆，栈停在 `OnAccessClosed` 的 `free`。现在的分工是"同步回调只做
+O(1) 入队（有上限，超了丢最老并计 `room_drop_overflow_`），唯一的常驻协程 `ServeRoomDrops()`
+负责所有目录写入"，`Stop()` 置关闭标记并等队列排空（受 `shutdown_grace` 约束）。
+
+**为什么消费协程持有 `shared_ptr<UvppdDaemon>`**：只要还有人在 `co_await SleepFor`，这个对象就
+不能被析构。持有 `self` 把"忘记 `Stop()`"的后果从"写坏内存"降级为"泄漏一个 daemon"；
+正常路径 `Stop()` 会让协程退出并释放引用。同样的道理适用于任何"成员协程 + 定时器"的组合：
+**协程的寿命必须有人担保，要么由 `Stop()` 显式终止，要么自己持有所有者。**
+
+**为什么 `sig:push:{node}` 与会话的 `sig:bus:{node}` 必须分频道**（第十七片结论，这里再确认
+一次）：`ClusterBusInbox` 会把 `sig:bus` 上的字节当 `Envelope` 解，`PushDeliver` 批次混进去
+不是被判坏帧就是污染路由收件箱。两条语义不同的流量，两条频道。
+
+### L9 第十八片附带的 UAF 修复：`AcceptStream` 必须握住 impl（v7.23.0）
+
+`AccessServerImpl::AcceptStream` 的连接协程要跑完整个连接生命周期，期间读 `this->options`
+（含 `on_closed` 这个 `std::function`）、`counters`、`table`。而 `AccessServer` 的持有者可以
+在任何时刻释放它——ASAN 给出的证据很干净：`on_closed` 被调用时，它所在的堆块已经被
+`~AccessServerImpl` 释放（UAF，read of size 8）。
+
+修法只有一条：**长寿命成员协程必须自己握住所属对象**。impl 本来就继承
+`enable_shared_from_this`，`AcceptStream` 第一行 `auto self = shared_from_this();` 即可；
+外层 `AccessServer::AcceptStream` 同样先把 `impl_` 拷进帧里再 `co_await`。
+
+配套的**生命周期契约**（写进 API-REFERENCE）：`Close()` 只是"请关连接"，不等连接协程收尾；
+`Shutdown()`/`Stop()` 才是"等排空"的收尾。因此销毁 server / daemon 之前必须走后者，测试
+teardown 也必须 `Stop()` + `Join()`——`LoopThread::Stop()` 从不同步等待 loop 线程退出，
+"Stop 完就析构"是一个真实的并发窗口。
