@@ -130,6 +130,12 @@ class UVPP_API FileSink final : public Sink {
     std::uint64_t failed = 0;               ///< 记录写入失败数（格式/IO/超长）
     std::uint64_t io_errors = 0;            ///< 映射/归档 IO 错误次数
     std::uint64_t dropped = 0;              ///< 丢弃帧数（无丢失设计，恒为 0）
+    /// `failed` 的子集：行本身写不进去的失败（格式化后超过 `max_record_bytes` 或超过单个分片
+    /// 上限）。它和 IO/映射错误不同——调大上限就能立刻恢复，所以单独暴露。
+    std::uint64_t overlong_records = 0;
+    /// 背压水位：已受理但还没进最终 `.log` 的字节数（WAL 窗口里待 pwrite 的部分）。
+    /// mapped 模式写入即可见，恒为 0。它持续等于 `file_bytes` 附近说明写入慢于产生速度。
+    std::uint64_t pending_bytes = 0;
     std::uint64_t rotations = 0;            ///< 归档文件滚动/跨日切换次数
     std::uint64_t compressed = 0;           ///< 旧日志压缩次数
     std::uint64_t deleted = 0;              ///< 旧日志删除次数

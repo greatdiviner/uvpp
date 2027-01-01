@@ -253,6 +253,9 @@ struct FastSpinMutex {
 struct FastFileSlot {
   std::atomic<char*> map{nullptr};
   std::atomic<std::uint64_t> pos{0};
+  /// 已确认落到最终 .log 的逻辑位置（WAL 模式下 = 已 pwrite 出去的那一段起点+长度）。
+  /// `pos - committed` 就是"受理了但还没进文件"的字节数，即 Stats::pending_bytes 的来源。
+  std::atomic<std::uint64_t> committed{0};
   std::atomic<std::uint64_t> written{0};
   std::atomic<std::uint64_t> failed{0};
   std::atomic<int> fd{-1};

@@ -877,6 +877,7 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
   void ResetWalWindowLocked(ThreadSlot& s, std::uint64_t new_base) noexcept {
     s.wal_base = new_base;
     s.wal_flushed = new_base;
+    s.committed.store(new_base, std::memory_order_relaxed);
     s.wal_len = 0;
     // 不再 memset 整个窗口：WAL 头里已经发布 `(base, valid_end)`，恢复侧按它判断有效区间，
     // 窗口尾部的陈旧字节永远不会被当成日志读回。省掉每次窗口重置（含每次轮转）的 64 KiB 清零。
@@ -903,6 +904,7 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
   std::array<std::atomic<detail::FastFileSlot*>, kSlotCount> slots_{};
   ThreadSlot overflow_slot_{};
   std::uint64_t written_overflow_ = 0;
+  std::atomic<std::uint64_t> overlong_{0};  // failed 的子集：行超长导致写不进去
   std::atomic<std::uint64_t> failed_overflow_{0};
 
   mutable std::mutex control_mutex;
@@ -953,8 +955,14 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
     return detail::FastThreadIndex();
   }
 
-  void NoteFailure() noexcept {
+  // 失败统一从这里记账。`overlong` 是 `failed` 的子集，单独拿出来是因为它是唯一一类
+  // "写不进去但日志本身没坏"的失败：行比一个分片还长（或格式化缓冲装不下）。
+  // 用户看到 failed 涨了却不知道为什么，绝大多数时候就是这一类。
+  void NoteFailure(int rc = 0) noexcept {
     const std::uint32_t tid = ThreadIndex();
+    if (rc == UV_EMSGSIZE || rc == UV_ENOBUFS) {
+      overlong_.fetch_add(1, std::memory_order_relaxed);
+    }
     if (tid < kSlotCount) {
       ThreadSlot& s = SlotFor(tid);
       s.failed.store(s.failed.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -1099,6 +1107,7 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
     s.wal_len = 0;
     s.wal_base = 0;
     s.wal_flushed = 0;
+    s.committed.store(0, std::memory_order_relaxed);
     ResetWalHeaderLocked(s, 0);
     s.wal_fd = fd;
     s.wal_path = path;
@@ -1132,6 +1141,7 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
       off += static_cast<std::size_t>(n);
     }
     s.wal_flushed = start_file + len;
+    s.committed.store(s.wal_flushed, std::memory_order_relaxed);
     s.wal_len = 0;
     return 0;
   }
@@ -2156,12 +2166,12 @@ int FileSink::Write(const Record& record) noexcept {
   if (impl.message_only && record.message.size() <= impl.options.max_record_bytes &&
       record.message.size() + 1 <= impl.format_cap) {
     const int rc = impl.AppendLine(record.message.data(), record.message.size(), true);
-    if (rc != 0) impl.NoteFailure();
+    if (rc != 0) impl.NoteFailure(rc);
     return rc;
   }
   const int direct_rc = impl.TryFormatDirect(record);
   if (direct_rc != Impl::kDirectFormatFallback) {
-    if (direct_rc != 0) impl.NoteFailure();
+    if (direct_rc != 0) impl.NoteFailure(direct_rc);
     return direct_rc;
   }
   UVPP_LOG_TLS thread_local std::vector<char> format_buf;
@@ -2170,15 +2180,15 @@ int FileSink::Write(const Record& record) noexcept {
   const int fmt_rc = impl.formatter->Format(
       record, std::span<char>(format_buf.data(), format_buf.size()), &written);
   if (fmt_rc != 0) {
-    impl.NoteFailure();
+    impl.NoteFailure(fmt_rc);
     return fmt_rc;
   }
   if (written + 1 > format_buf.size()) {
-    impl.NoteFailure();
+    impl.NoteFailure(UV_EMSGSIZE);
     return UV_EMSGSIZE;
   }
   const int rc = impl.AppendLine(format_buf.data(), written, true);
-  if (rc != 0) impl.NoteFailure();
+  if (rc != 0) impl.NoteFailure(rc);
   return rc;
 }
 
@@ -2279,6 +2289,24 @@ FileSink::Stats FileSink::stats() const noexcept {
   out.failed = failed + impl.stats_.failed;
   out.io_errors = impl.stats_.io_errors;
   out.dropped = 0;
+  out.overlong_records = impl.overlong_.load(std::memory_order_relaxed);
+  // 背压水位：受理了但还没进最终 .log 的字节。mapped 模式下写入即可见，恒为 0。
+  if (!impl.direct_mmap) {
+    std::uint64_t pending = 0;
+    for (std::uint32_t i = 0; i < Impl::kSlotCount; ++i) {
+      detail::FastFileSlot* p = impl.slots_[i].load(std::memory_order_acquire);
+      if (p == nullptr || !p->has_file) continue;
+      const std::uint64_t pos = p->pos.load(std::memory_order_relaxed);
+      const std::uint64_t committed = p->committed.load(std::memory_order_relaxed);
+      if (pos > committed) pending += pos - committed;
+    }
+    if (impl.overflow_slot_.has_file) {
+      const std::uint64_t pos = impl.overflow_slot_.pos.load(std::memory_order_relaxed);
+      const std::uint64_t committed = impl.overflow_slot_.committed.load(std::memory_order_relaxed);
+      if (pos > committed) pending += pos - committed;
+    }
+    out.pending_bytes = pending;
+  }
   out.rotations = impl.stats_.rotations;
   out.compressed = impl.stats_.compressed;
   out.deleted = impl.stats_.deleted;
@@ -3616,7 +3644,7 @@ int FastWriteFileImpl(void* ctx, Level level, std::string_view tag,
       return kFastFallback;
     }
     const int rc = impl.AppendLine(message.data(), message.size(), true);
-    if (rc != 0) impl.NoteFailure();
+    if (rc != 0) impl.NoteFailure(rc);
     return rc;
   }
   // 非 message-only（默认文本/JSON 模板）：在快路径内直接构造最小 Record 并格式化进
@@ -3635,7 +3663,7 @@ int FastWriteFileImpl(void* ctx, Level level, std::string_view tag,
   const int rc = impl.TryFormatDirect(record);
   detail::FastFileHotInvalidate();
   if (rc == FileSink::Impl::kDirectFormatFallback) return kFastFallback;
-  if (rc != 0) impl.NoteFailure();
+  if (rc != 0) impl.NoteFailure(rc);
   return rc;
 }
 }  // namespace detail

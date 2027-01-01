@@ -1346,3 +1346,69 @@ UVPP_TEST(log_route, durable_file_sink_formats_pattern_json_and_filters) {
   CHECK_TRUE(text.find("filtered-tag") == std::string::npos);
   RemoveDir(root);
 }
+
+// 背压/失败契约（v7.23.0）：
+// 1) `failed` 里"行太长写不进去"这一类单独记到 `overlong_records`，且不污染后续写入；
+// 2) `pending_bytes` 是"受理了但还没进最终 .log"的水位：不清空就一直 > 0，Flush 后归 0。
+UVPP_TEST(log_route, overlong_record_is_counted_separately_and_does_not_poison) {
+  const auto root = UniqueDir("overlong");
+  FileSink::Options options;
+  options.directory = root.string();
+  options.module = "ol";
+  options.process = "main";
+  options.file_bytes = 4096;
+  options.quota_bytes = 0;
+  options.flush_interval = std::chrono::milliseconds(0);
+  auto created = FileSink::Create(options);
+  CHECK_TRUE(created);
+  if (!created) return;
+  Logger logger(Level::kTrace, created->get());
+  const std::string huge(8000, 'x');  // > max_record_bytes(4096)，也 > file_bytes
+  CHECK_TRUE(logger.Info("conn.a", huge) != 0);
+  const FileSink::Stats after_huge = (*created)->stats();
+  CHECK_EQ(after_huge.written, std::uint64_t{0});
+  CHECK_EQ(after_huge.failed, std::uint64_t{1});
+  CHECK_EQ(after_huge.overlong_records, std::uint64_t{1});
+  CHECK_EQ(after_huge.dropped, std::uint64_t{0});
+  // 超长记录不毒化后续写入
+  CHECK_EQ(logger.Info("conn.a", "after-huge"), 0);
+  const FileSink::Stats after_ok = (*created)->stats();
+  CHECK_EQ(after_ok.written, std::uint64_t{1});
+  CHECK_EQ(after_ok.failed, std::uint64_t{1});
+  CHECK_EQ(after_ok.overlong_records, std::uint64_t{1});
+  (*created)->Flush();
+  (*created)->Close();
+  const std::string text = ReadLogFiles(root, "ol.main.");
+  CHECK_TRUE(text.find("after-huge") != std::string::npos);
+  RemoveDir(root);
+}
+
+UVPP_TEST(log_route, pending_bytes_tracks_unflushed_backlog) {
+  const auto root = UniqueDir("pending");
+  FileSink::Options options;
+  options.directory = root.string();
+  options.module = "pb";
+  options.process = "main";
+  options.file_bytes = 1 << 20;
+  options.quota_bytes = 0;
+  options.flush_interval = std::chrono::milliseconds(0);  // 只手动 Flush
+  auto created = FileSink::Create(options);
+  CHECK_TRUE(created);
+  if (!created) return;
+  Logger logger(Level::kTrace, created->get());
+  const std::string payload(32, 'q');
+  for (int i = 0; i < 16; ++i) CHECK_EQ(logger.Info("conn.a", payload), 0);
+  const FileSink::Stats before = (*created)->stats();
+  CHECK_EQ(before.written, std::uint64_t{16});
+  CHECK_TRUE(before.pending_bytes > 0);              // 还在 WAL 窗口里
+  CHECK_TRUE(before.pending_bytes <= 1u << 20);      // 水位不会超过一轮容量
+  (*created)->Flush();
+  const FileSink::Stats after = (*created)->stats();
+  CHECK_EQ(after.pending_bytes, std::uint64_t{0});   // Flush 后全部进文件
+  CHECK_EQ(after.written, before.written);
+  CHECK_TRUE(after.flushes >= before.flushes + 1);
+  (*created)->Close();
+  const std::string text = ReadLogFiles(root, "pb.main.");
+  CHECK_TRUE(text.find("qqqq") != std::string::npos);
+  RemoveDir(root);
+}
