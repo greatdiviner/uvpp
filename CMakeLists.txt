@@ -187,6 +187,8 @@ option(UVPP_BUILD_EXAMPLES "Build the uvpp examples" ${_uvpp_default_tools})
 option(UVPP_BUILD_APPS "Build the uvppd daemon (needs UVPP_TLS)" ${_uvpp_default_tools})
 option(UVPP_BUILD_BENCHMARKS
   "Build the offline benchmarks (hit-rate traces, micro-benchmarks)" OFF)
+option(UVPP_BUILD_FUZZERS
+  "Build the libFuzzer targets (needs clang; log formatters today)" OFF)
 if(CMAKE_SKIP_INSTALL_RULES)
   set(_uvpp_default_install OFF)
 else()
@@ -2444,6 +2446,21 @@ if(UVPP_BUILD_BENCHMARKS AND NOT CMAKE_CROSSCOMPILING)
   if(UVPP_PROTOBUF AND UVPP_WIRE_PROTOBUF)
     add_executable(uvpp_bench_proto_wire benchmarks/proto_wire.cc)
     target_link_libraries(uvpp_bench_proto_wire PRIVATE uvpp)
+  endif()
+
+  if(UVPP_BUILD_FUZZERS)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      message(FATAL_ERROR "UVPP_BUILD_FUZZERS=ON needs clang (libFuzzer is a clang runtime)")
+    endif()
+    # 日志格式器是模块里唯一"解析不受信输入"的地方（UTF-8 校验、JSON 转义、模板占位符）。
+    # 目标自带 `-fsanitize=fuzzer,address,undefined`，所以它同时是内存安全检查。
+    add_executable(uvpp_fuzz_log_format fuzz/log_format_fuzz.cc)
+    target_link_libraries(uvpp_fuzz_log_format PRIVATE uvpp)
+    target_compile_options(uvpp_fuzz_log_format PRIVATE
+      -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -g)
+    target_link_options(uvpp_fuzz_log_format PRIVATE -fsanitize=fuzzer,address,undefined)
+    set_target_properties(uvpp_fuzz_log_format PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
   endif()
 
   if(UVPP_PICOQUIC OR UVPP_NGTCP2)

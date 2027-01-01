@@ -1412,3 +1412,141 @@ UVPP_TEST(log_route, pending_bytes_tracks_unflushed_backlog) {
   CHECK_TRUE(text.find("qqqq") != std::string::npos);
   RemoveDir(root);
 }
+
+// 多进程同目录：两个进程用**同一个 module+process 名**写同一个平铺目录（真实部署里很常见：
+// 同一服务的两个 worker 副本、或 fork 出来的子进程沿用父进程的进程名）。断言：
+// 1) 一行业都不丢；2) 没有半行拼接/截断（每行都以自己的完整内容出现，且出现次数正好 1）；
+// 3) 目录里不残留隐藏 WAL 文件。
+UVPP_TEST(log_route, two_processes_same_module_never_lose_or_corrupt_lines) {
+#ifndef _WIN32
+  const auto root = UniqueDir("twoproc");
+  std::error_code ec;
+  std::filesystem::create_directories(root, ec);
+  CHECK_TRUE(SetProcessName("worker"));
+  constexpr int kPerProcess = 400;
+  pid_t kids[2] = {0, 0};
+  for (int k = 0; k < 2; ++k) {
+    const pid_t pid = ::fork();
+    CHECK_TRUE(pid >= 0);
+    if (pid == 0) {
+      FileSink::Options options;
+      options.directory = root.string();
+      options.module = "mp";
+      options.process = "worker";
+      options.file_bytes = 8 * 1024;
+      options.quota_bytes = 0;  // 不压缩、不删文件：只验证"不丢 + 不串行"
+      options.pattern = "{message}";
+      options.ring_bytes = 4096;
+      options.flush_interval = std::chrono::milliseconds(0);
+      auto created = FileSink::Create(options);
+      if (!created) ::_exit(2);
+      auto sink = *created;
+      for (int i = 0; i < kPerProcess; ++i) {
+        Record r;
+        r.level = Level::kInfo;
+        r.tag = "mp";
+        r.message = "k" + std::to_string(k) + "-line-" + std::to_string(i);
+        if (sink->Write(r) != 0) ::_exit(3);
+      }
+      sink->Flush();
+      sink->Close();
+      ::_exit(0);
+    }
+    kids[k] = pid;
+  }
+  for (int k = 0; k < 2; ++k) {
+    int status = 0;
+    CHECK_TRUE(::waitpid(kids[k], &status, 0) == kids[k]);
+    CHECK_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  }
+  // 拼一个前导换行当哨兵：分片文件的第一行本身没有前导 '\n'，直接搜 needle 会把它误判成丢行
+  const std::string all = "\n" + ReadLogFiles(root, "mp.worker.");
+  int missing = 0;
+  int duplicated = 0;
+  for (int k = 0; k < 2; ++k) {
+    for (int i = 0; i < kPerProcess; ++i) {
+      const std::string line = "k" + std::to_string(k) + "-line-" + std::to_string(i);
+      // 用 "\n<line>\n" 包住匹配，避免 "line-1" 命中 "line-10"
+      const std::string needle = "\n" + line + "\n";
+      const std::size_t first = all.find(needle);
+      if (first == std::string::npos) {
+        ++missing;
+        continue;
+      }
+      if (all.find(needle, first + 1) != std::string::npos) ++duplicated;
+    }
+  }
+  CHECK_EQ(missing, 0);
+  CHECK_EQ(duplicated, 0);
+  // 目录里不应残留隐藏 WAL（`.mp.worker.mmap` 是设计上的目的地标记文件，不算残留）
+  int stray = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(root)) {
+    const std::string name = entry.path().filename().string();
+    if (name.rfind(".uvpp-wal.", 0) == 0) ++stray;
+  }
+  CHECK_EQ(stray, 0);
+  // 每个进程必须拿到自己的分片：同一个 .log 被两个进程各写一半就等于丢行
+  int shards = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(root)) {
+    const std::string name = entry.path().filename().string();
+    if (name.rfind("mp.worker.", 0) == 0 && name.size() > 4 &&
+        name.compare(name.size() - 4, 4, ".log") == 0) {
+      ++shards;
+    }
+  }
+  CHECK_TRUE(shards >= 2);
+  RemoveDir(root);
+  CHECK_TRUE(SetProcessName("main"));
+#endif
+}
+
+// 配额执行必须放过"另一个活实例正在写的文件"：同 module×process 的第二个 sink 以紧配额启动时，
+// 只看得到别人已经写下的 .log，如果它把这些文件压缩/删除，活着的那个实例会继续写进已 unlink 的
+// inode（数据静默消失）或留下半截归档。这里断言第二个实例"宁可短暂超配额也不动别人的活文件"。
+UVPP_TEST(log_route, quota_never_evicts_a_live_peers_files) {
+  const auto root = UniqueDir("livepeer");
+  FileSink::Options a;
+  a.directory = root.string();
+  a.module = "lp";
+  a.process = "worker";
+  a.file_bytes = 2048;
+  a.quota_bytes = 0;
+  a.pattern = "{message}";
+  a.flush_interval = std::chrono::milliseconds(0);
+  auto sink_a = FileSink::Create(a);
+  CHECK_TRUE(sink_a);
+  if (!sink_a) return;
+  Logger logger(Level::kTrace, sink_a->get());
+  for (int i = 0; i < 120; ++i) CHECK_EQ(logger.Info("lp.a", "peer-line-" + std::to_string(i)), 0);
+  (*sink_a)->Flush();
+
+  // 第二个实例：同一 module×process，配额压到 4 KiB（远小于已有数据），要求压缩旧文件
+  FileSink::Options b = a;
+  b.quota_bytes = 4096;
+  b.compress_old = true;
+  b.archive_format = ArchiveFormat::kZip;
+  auto sink_b = FileSink::Create(b);
+  CHECK_TRUE(sink_b);
+  if (!sink_b) return;
+  const FileSink::Stats sb = (*sink_b)->stats();
+  CHECK_EQ(sb.compressed, std::uint64_t{0});   // 没动别人的活文件
+  CHECK_EQ(sb.deleted, std::uint64_t{0});
+  CHECK_TRUE(sb.archived_files == 0);
+
+  // A 的 120 行必须一行不少
+  const std::string all = "\n" + ReadLogFiles(root, "lp.worker.");
+  int missing = 0;
+  for (int i = 0; i < 120; ++i) {
+    const std::string needle = "\npeer-line-" + std::to_string(i) + "\n";
+    if (all.find(needle) == std::string::npos) ++missing;
+  }
+  CHECK_EQ(missing, 0);
+  // A 还能继续写并且不丢
+  for (int i = 120; i < 160; ++i) CHECK_EQ(logger.Info("lp.a", "peer-line-" + std::to_string(i)), 0);
+  (*sink_a)->Flush();
+  const std::string after = "\n" + ReadLogFiles(root, "lp.worker.");
+  CHECK_TRUE(after.find("\npeer-line-159\n") != std::string::npos);
+  (*sink_b)->Close();
+  (*sink_a)->Close();
+  RemoveDir(root);
+}

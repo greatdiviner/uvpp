@@ -114,8 +114,13 @@ enum class ArchiveFormat : std::uint8_t { kZip = 0, kGzip };
 ///
 /// 这是日志模块唯一支持的文件输出 Sink，只采用平铺配额布局：
 /// `<directory>/<module>.<process>.<yyyymmdd>.<seq>.log`，目录下无子目录；
-/// 同 module×process 共用 `quota_bytes`，单个文件写满 `file_bytes` 后滚动序号，
-/// 超限旧文件压缩为 `.log.zip`/`.log.gz`（或在关闭压缩时直接删除）。
+/// 单个文件写满 `file_bytes` 后滚动序号，超限旧文件压缩为 `.log.zip`/`.log.gz`
+/// （或在关闭压缩时直接删除）。
+///
+/// `quota_bytes` 按 **sink 实例** 计（不是按 module×process 跨进程合计）：同一个
+/// module×process 被多个进程写同一个目录时，每个进程各自算自己的环，且**绝不驱逐、绝不续写
+/// 属于对端的活跃文件**（判据是文件 mtime 与本实例创建时刻）。需要跨进程控总量时，要么让
+/// 所有写入收敛到同一个实例（推荐），要么由上层按进程数把 `quota_bytes` 均分。
 ///
 /// 写路径只做格式化 + 写 mmap 环形 WAL，不丢日志：环满时同步刷盘腾出空间后重试，不会丢弃
 /// 任何一条记录；进程崩溃后，下次 `Create` 会从 mmap 校验恢复已写未刷的帧到归档文件。

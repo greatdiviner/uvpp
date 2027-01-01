@@ -545,6 +545,23 @@ const ConsoleSink::Options& ConsoleSink::options() const noexcept { return impl_
 // FileSink：统一持久化文件 Sink（mmap 环形 WAL + 归档 writer，绝不丢日志）
 // ---------------------------------------------------------------------------
 namespace {
+/// 文件最后修改时间（wall clock 纳秒）。跨进程判"这个文件是不是别人正在写"只能靠它：
+/// 我们自己持有的文件不需要判，别人的活文件一定比我们 Create 的时刻新。
+std::int64_t FileMtimeNs(const std::string& path) noexcept {
+#if defined(_WIN32)
+  std::error_code ec;
+  const auto t = std::filesystem::last_write_time(path, ec);
+  if (ec) return 0;
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             t.time_since_epoch()).count();
+#else
+  struct stat st {};
+  if (::stat(path.c_str(), &st) != 0) return 0;
+  return static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000ll +
+         static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+#endif
+}
+
 // 平台无关的"真正写到设备"。两处平台差异都在这里收口，别处不要再直接调 fsync/msync：
 // - POSIX：fsync(fd) / msync(MS_SYNC) 都是同步语义，调用返回即已过电。
 // - Windows：FlushViewOfFile 只把脏页交给文件系统缓存，MS 文档明确要求再调
@@ -842,6 +859,10 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
     std::uint64_t size = 0;
     std::string date;
     std::uint64_t seq = 0;
+    /// true = 启动扫描时就已经在目录里（不是本次实例关掉的）。跨进程场景下它可能是**另一个
+    /// 活进程正在写的文件**，所以它可以记账但绝不能被压缩/删除，也不能被 resume 续写。
+    bool adopted = false;
+    std::int64_t mtime_ns = 0;  ///< 采纳时的 mtime；配合 create_ns 判断"活文件"
   };
   struct ArchiveFile {
     std::string path;
@@ -931,6 +952,8 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
   std::string shard_prefix;  ///< "<module>.<process>."
   std::string wal_prefix;    ///< "<directory>/.uvpp-wal.<module>.<process>."
 
+  std::int64_t create_ns = 0;
+  unsigned long pid_ = 0;  ///< 进程 id，仅用于隐藏 WAL 文件名（不参与对外文件名）  ///< 本实例创建时刻（wall clock），用于区分"别人的活文件"
   std::atomic<bool> closed_atomic_{false};
   std::array<std::atomic<detail::FastFileSlot*>, kSlotCount> slots_{};
   ThreadSlot overflow_slot_{};
@@ -1082,6 +1105,11 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
     out += '.';
     AppendUint(out, s.seq);
     out += '.';
+    // 槽位地址只在**进程内**唯一；同 module×process 的另一个进程可能拿到同一个地址
+    // （相同堆布局），所以必须再带上 pid 才是进程间唯一的。恢复侧按前缀匹配、只解析
+    // `<date>.<seq>`，尾部多一个字段不影响。
+    AppendUint(out, static_cast<std::uint64_t>(pid_));
+    out += '.';
     AppendUint(out, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&s)));
     return out;
   }
@@ -1177,20 +1205,37 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
     return 0;
   }
 
+  /// 建一个**新的**分片。跨进程安全：`max_seq_by_date_` 是进程内计数器，两个同
+  /// module×process 的进程会同时算出同一个序号，因此这里用 `O_EXCL` 抢占而不是 `O_TRUNC`
+  /// 覆盖——抢不到就顺延到下一个序号。这条规则保证"一个 .log 文件永远只属于一个写入者"，
+  /// 也正是"同一个文件不会被两个进程各写一半"的全部依赖。
   int OpenNewShardLocked(ThreadSlot& s, const std::string& date) noexcept {
     std::uint64_t& next = max_seq_by_date_[date];
-    ++next;
     std::string path;
     path.reserve(dir_prefix.size() + shard_prefix.size() + date.size() + 32);
-    path += dir_prefix;
-    path += shard_prefix;
-    path += date;
-    path += '.';
-    AppendUint(path, next);
-    path += ".log";
+    int fd = -1;
+    for (int attempt = 0; attempt < 1024; ++attempt) {
+      ++next;
+      path.clear();
+      path += dir_prefix;
+      path += shard_prefix;
+      path += date;
+      path += '.';
+      AppendUint(path, next);
+      path += ".log";
+#if defined(_WIN32)
+      fd = ::_open(path.c_str(), _O_RDWR | _O_CREAT | _O_EXCL | _O_BINARY,
+                   _S_IREAD | _S_IWRITE);
+      const int eexist = (fd < 0 && errno == EEXIST);
+#else
+      fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+      const int eexist = (fd < 0 && errno == EEXIST);
+#endif
+      if (fd >= 0) break;
+      if (!eexist) { --next; return LastErrnoToUv(); }
+    }
+    if (fd < 0) { --next; return UV_EEXIST; }
     if (!direct_mmap) {
-      const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-      if (fd < 0) { --next; return LastErrnoToUv(); }
       s.fd.store(fd, std::memory_order_relaxed);
       s.pos.store(0, std::memory_order_relaxed);
       s.path = path;
@@ -1210,8 +1255,6 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
       return 0;
     }
 #if defined(_WIN32)
-    const int fd = ::_open(path.c_str(), _O_RDWR | _O_CREAT | _O_TRUNC | _O_BINARY,
-                           _S_IREAD | _S_IWRITE);
     if (fd < 0) { --next; return UV_EIO; }
     if (!TruncateFd(fd, file_bytes)) { ::_close(fd); --next; return UV_EIO; }
     HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
@@ -1221,8 +1264,6 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
     if (mapping) CloseHandle(mapping);
     if (m == nullptr) { ::_close(fd); --next; return UV_EIO; }
 #else
-    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) { --next; return LastErrnoToUv(); }
     if (!TruncateFd(fd, file_bytes)) { ::close(fd); --next; return UV_EIO; }
     void* m = ::mmap(nullptr, file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) { ::close(fd); --next; return UV_EIO; }
@@ -1481,6 +1522,10 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
   void EnforceQuotaLocked(std::uint64_t active_bytes) noexcept {
     if (options.quota_bytes == 0) return;
     while (closed_bytes_ + active_bytes > options.quota_bytes && !closed_files_.empty()) {
+      // 跨进程保护：启动时采纳的文件如果比本实例新，说明另一个活进程正在写它。压缩它会把
+      // 归档做成半截、删除它会让对方写进已 unlink 的 inode（数据静默消失）。所以整个配额
+      // 执行在这里停下——配额是**按实例**计的，不能靠杀别人的文件来满足。
+      if (closed_files_.front().adopted && closed_files_.front().mtime_ns >= create_ns) break;
       ClosedFile old = std::move(closed_files_.front());
       closed_files_.erase(closed_files_.begin());
       closed_bytes_ -= old.size;
@@ -1676,7 +1721,8 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
             }
           }
 #endif
-          closed_files_.push_back(ClosedFile{path, logical, date, seq});
+          closed_files_.push_back(
+              ClosedFile{path, logical, date, seq, /*adopted*/ true, FileMtimeNs(path)});
         }
       }
     }
@@ -1689,7 +1735,9 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
     if (today_max > 0 && file_bytes > 0) {
       for (auto rit = closed_files_.rbegin(); rit != closed_files_.rend(); ++rit) {
         if (rit->date != today || rit->seq != today_max) continue;
-        if (rit->size < file_bytes) {
+        // 只有停在这里的文件、且比本实例更老，才允许续写：同 module×process 的另一个进程
+        // 可能正在这个文件里写，续写会覆盖它已经写好的字节。别人活着就别碰。
+        if (rit->size < file_bytes && (!rit->adopted || rit->mtime_ns < create_ns)) {
           resume_candidate_ = *rit;
           has_candidate_ = true;
           const std::size_t idx = static_cast<std::size_t>(
@@ -2096,6 +2144,13 @@ Result<std::shared_ptr<FileSink>> FileSink::Create(Options options) {
   auto impl = std::make_shared<Impl>();
   impl->options = options;
   impl->direct_mmap = options.flush_each || options.sync_flush || options.zero_copy;
+#if defined(_WIN32)
+  impl->pid_ = static_cast<unsigned long>(::GetCurrentProcessId());
+#else
+  impl->pid_ = static_cast<unsigned long>(::getpid());
+#endif
+  impl->create_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
   impl->formatter = formatter;
   impl->message_only = formatter != nullptr && formatter->IsMessageOnly();
   impl->format_cap = std::max<std::size_t>(options.max_record_bytes, 256) + 1024;

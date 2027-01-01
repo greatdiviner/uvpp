@@ -132,6 +132,56 @@ jobs:
           kill $server 2>/dev/null || true
           exit $rc
 
+  log-sanitizers:
+    name: log-asan-ubsan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja and libuv
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libuv1-dev
+      - name: Configure with ASan + UBSan
+        run: >
+          cmake -S . -B build/asan -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DUVPP_BUILD_TESTS=ON -DUVPP_SANITIZE=address,undefined
+      - name: Build the suite
+        run: cmake --build build/asan --target uvpp_tests --parallel
+      - name: Run the log groups under ASan + UBSan
+        run: |
+          set -o pipefail
+          export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1
+          export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+          rm -rf /dev/shm/lb-* || true
+          ./build/asan/uvpp_tests log
+          ./build/asan/uvpp_tests log_route
+          ./build/asan/uvpp_tests log_template
+
+  log-fuzz:
+    name: log-fuzz
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang, ninja and libuv
+        run: sudo apt-get update && sudo apt-get install -y clang ninja-build libuv1-dev
+      - name: Configure with libFuzzer
+        run: >
+          cmake -S . -B build/fuzz -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          -DUVPP_BUILD_BENCHMARKS=ON -DUVPP_BUILD_FUZZERS=ON -DUVPP_BUILD_TESTS=OFF
+      - name: Build the log formatter fuzzer
+        run: cmake --build build/fuzz --target uvpp_fuzz_log_format --parallel
+      - name: Fuzz for 60 seconds
+        # 60 s 只是"每次提交都扫一遍"的预算；真正的长时间fuzz在 nightly 里跑 15 分钟。
+        run: >
+          ./build/fuzz/uvpp_fuzz_log_format
+          -max_total_time=60 -rss_limit_mb=2048 -print_final_stats=1
+      - name: Upload the crashing input if it found one
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-fuzz-crash
+          path: crash-*
+          if-no-files-found: ignore
+
   log-platform-matrix:
     name: log-platform-matrix
     runs-on: ubuntu-latest

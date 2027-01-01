@@ -1,0 +1,67 @@
+name: nightly
+
+# 每晚跑一次"白班测不出来"的两件事（02:00 CST = 18:00 UTC）：
+#   1. 四小时浸泡：轮转 + 配额清理 + 异步压缩 + 后台刷盘 + 四线程并写，一直跑着不退出。
+#      契约见 `uvpp_bench_log --soak-seconds` 的注释：dropped 恒 0、Close 后 pending 归 0、
+#      无 `.part.`/`.tmp` 残留、compress_failed 恒 0。单测跑几十轮发现不了的东西在这里现形
+#      （例如 7.22.1 修的"Flush 后残留 .part. 临时文件"就是这类）。
+#   2. 脏内存：整套测试在 ASan + UBSan 下跑一遍（白班只在 log 组上跑，省时间）。
+on:
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+jobs:
+  log-soak:
+    name: log-soak-4h
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja and libuv
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libuv1-dev
+      - name: Configure (benchmarks on)
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DUVPP_BUILD_BENCHMARKS=ON -DUVPP_BUILD_TESTS=OFF
+      - name: Build the soak runner
+        run: cmake --build build --target uvpp_bench_log --parallel
+      - name: Four hours of rotation + quota + async compression
+        run: |
+          set -o pipefail
+          ./build/uvpp_bench_log --soak-seconds=14400 --soak-threads=4 2>&1 | tee soak.log
+      - name: Keep the log even when it fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-soak-report
+          path: soak.log
+
+  suite-asan:
+    name: suite-asan-ubsan
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja and libuv
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libuv1-dev
+      - name: Configure with ASan + UBSan
+        run: >
+          cmake -S . -B build/asan -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DUVPP_BUILD_TESTS=ON -DUVPP_SANITIZE=address,undefined
+      - name: Build
+        run: cmake --build build/asan --target uvpp_tests --parallel
+      - name: Run every group under ASan + UBSan
+        run: |
+          set -o pipefail
+          export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1
+          export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+          rm -rf /dev/shm/lb-* || true
+          ./build/asan/uvpp_tests 2>&1 | tee asan.log
+      - name: Summary
+        if: always()
+        run: tail -40 asan.log

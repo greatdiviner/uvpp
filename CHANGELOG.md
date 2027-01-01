@@ -1,3 +1,78 @@
+## 7.24.0 — 2027-01-01
+
+### 补上多进程同目录：同 module×process 的两个进程原来会互相 `O_TRUNC` 掉对方的分片（真实丢数据）
+
+这一版起手是"要撑住生产"的第一条硬指标：**同 module×process 的两个进程写同一个目录**（同一服务的
+两个副本、fork 出来的子进程沿用父进程的进程名，都是常见部署形态）。写了一个用例让两个进程各写 400
+行，结果不是"偶尔丢一行"，而是**稳定丢一半**：
+
+```
+=== 修复前（repro2p）/tmp/repro2p ===
+.mp.worker.mmap                   0
+mp.worker.20270101.1.log       4690     ← 只有 400 行，另一个进程的 400 行被抹掉
+---------- 修复后 ----------
+mp.worker.20270101.1.log       4690
+mp.worker.20270101.2.log       4690     ← 每个进程一个分片，800 行全在
+```
+
+根因是四层叠加，缺一层都"看起来能用"：
+
+| # | 缺陷 | 后果 |
+|---|---|---|
+| 1 | 分片序号 `max_seq_by_date_` 是**进程内**计数器，启动时扫目录也只看到当时已有的文件 | 两个进程同时算出 `seq=1` |
+| 2 | 建分片用 `O_CREAT\\|O_TRUNC` | 后到的进程把对方正在写的 `.log` 截成 0 |
+| 3 | 隐藏 WAL 文件名用**槽位地址**区分，而地址只在进程内唯一 | 相同堆布局下两个进程同名，`std::remove` 直接删掉对方的 WAL（未落盘的行全没） |
+| 4 | 启动扫描把对方的**活跃** `.log` 当"已关闭文件"采纳，还会被 `resume` 续写、被配额压缩/删除 | 覆盖对方字节、归档出半截文件、对方写进已 unlink 的 inode |
+
+修法逐条对上，且都不碰热路径（轮转是低频事件）：
+
+1. **`O_EXCL` 抢序号**：改成循环"`++seq` → `O_CREAT|O_EXCL`"，撞到 `EEXIST` 就顺延（最多 1024 次）。
+   于是"一个 `.log` 永远只有一个写入者"，不再需要跨进程锁。
+2. **WAL 名加 pid**：`.uvpp-wal.<module>.<process>.<date>.<seq>.<pid>.<slot>`；恢复侧按前缀匹配、只解析
+   `<date>.<seq>`，尾部多一个字段不影响（有既有恢复用例兜着）。
+3. **`resume` 只续写"比本实例更老"的文件**：新增 `ClosedFile::adopted/mtime_ns` 与实例的 `create_ns`，
+   采纳的文件若比本实例新，说明另一个活进程正在写它 → 既不续写，也不驱逐。
+4. **配额不驱逐活文件**：`EnforceQuotaLocked` 遇到"采纳的 + 比本实例新"的候选就停下，宁可短暂超配额。
+   配额按实例计这一点写进 `docs/LOG-BACKPRESSURE.md`：跨进程要控总量，得让上层用同一个实例或自己算。
+
+新增/更新用例：`log_route.two_processes_same_module_never_lose_or_corrupt_lines`（两进程 × 400 行，
+断言一行不丢、不重复、每个进程拿到自己的分片、无 `.uvpp-wal.*` 残留）与
+`log_route.quota_never_evicts_a_live_peers_files`（第二个实例带 4 KiB 紧配额启动，断言
+`compressed/deleted/archived_files` 全 0、对方的 120 行完整、之后还能继续写）。
+`log` 组 90→92、`log_route` 26→28，全绿。
+
+### 同时补上"白班测不出来"的三件套
+
+**浸泡模式**：`uvpp_bench_log --soak-seconds=N --soak-threads=M` —— 轮转 + 配额清理 + 异步压缩 +
+后台刷盘 + 多线程并写同时开着，每 30 秒采样 `written/pending/active/archive/compressed/RSS/临时文件`，
+退出时按契约判定并 `exit 1`：`dropped==0`、`Close` 后 `pending_bytes==0`、`compress_failed==0`、
+无 `.part.`/`.tmp` 残留。本机 90 秒冒烟：**177 000 000 行 / 2.1 M 行每秒 / 245 155 次轮转 /
+0 丢弃 / 0 压缩失败 / RSS 7 MB 平稳 / 结束无残留**。
+
+**libFuzzer 目标**：`fuzz/log_format_fuzz.cc` + CMake 选项 `-DUVPP_BUILD_FUZZERS=ON`。日志模块里唯一
+解析不受信输入的地方是格式化（UTF-8 校验、JSON 转义、模板占位符），目标把同一段字节喂给 4 种格式器
+× 4 种容量，断言"不越界（`written <= cap`）、JSON 输出必须是合法 UTF-8"。本机没有 clang，**只做了
+`-fsyntax-only` 编译校验，实际 fuzz 由 CI 跑**（见下）。
+
+**CI**：新增 `log-sanitizers`（ASan+UBSan 跑 log/log_route/log_template 三组）与 `log-fuzz`（clang +
+`-max_total_time=60`，崩溃输入自动上传 artifact）；新增 `.github/workflows/nightly.yml`
+（`cron: 0 18 * * *`）：四小时浸泡 + 全套测试在 ASan+UBSan 下跑一遍。
+
+### 顺手补掉门禁自己的一个洞：标定基线只采一次，能把 2 倍回归判成"变快了"
+
+推这一版时门禁连着两跑，同样的二进制、同样的预算表，一次报 `calib=7.53 ms`（五场景 +2.2% ~ -8.5%
+的合理区间），另一次报 `calib=14.70 ms`——于是五个场景整齐地显示 `-45% ~ -51%`，`PASS`。
+`score = 最好一轮 / 标定`，标定翻倍就把所有 score 一起砍半，**这台机器慢下来的那部分被算成了"代码变快"**；
+反方向（标定偏低）就是本仓库记录过的 +40% 假 REGRESSED。同一个洞，两头都漏。
+
+现在标定改成"跑每个场景前后各采一次"共 11 个样本，取**中位数**当分母，并打印
+`calib samples=N min/med/max spread=Xx`；`spread > 1.35` 直接 `UNSTABLE` + 退出码 4
+（"机器此刻不安静"和"代码回归"必须分开判）。复跑：`calib=7.48 min=7.45 med=7.48 max=7.53
+spread=1.01x`，五场景 `+2.7% / -2.7% / +0.6% / -3.3% / -14.1%`，`PASS`。
+
+测试：`version` 12/12、`log` 92/92、`log_route` 28/28、`log_template` 17/17、`coro` 44/44；门禁五场景
+`PASS`（`spread=1.01x`）。
+
 ## 7.23.3 — 2027-01-01
 
 ### `uvppd` 跨节点房间装配 + Redis 总线（PLAN-SIGNALING §14 L9 第十八片）
@@ -53,6 +128,7 @@
 - **未做**：`sig:route:{peer_id}` 的路由表写入（留给 `sig:conn` 注册事务 / TTL 刷新 / 崩溃残留
   那片）、Redis 侧房间数/单 peer 房间数上限、故障注入矩阵（kill -9 / 主从切换 / 滚动升级）、
   `docs/RUNBOOK-PCDN.md`、跨机 `race_ms`。
+
 
 ## 7.23.2 — 2027-01-01
 

@@ -31,8 +31,8 @@ for m in $macros; do
 done
 
 rows=$(grep -cE '^\| [0-9]+ \| ' "$doc" || true)
-if [ "$rows" -ne 10 ]; then
-  echo "FAIL: 矩阵应有 10 条行为轴，实际 $rows 条"
+if [ "$rows" -ne 13 ]; then
+  echo "FAIL: 矩阵应有 13 条行为轴，实际 $rows 条"
   fail=1
 fi
 

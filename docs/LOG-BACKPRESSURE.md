@@ -64,7 +64,25 @@ pending_bytes = Σ (每个活跃槽位的 pos - committed)
 `overlong_records` 是 `failed` 的子集，`failed` 的数值语义不变。超长记录不会毒化后续写入：下一条
 正常长度的记录照常 `written + 1`（有测试断言这一点）。
 
-## 5. 这套契约不覆盖什么
+## 5. `quota_bytes` 的计量单位是 sink 实例，不是 module×process
+
+`quota_bytes` 记在 sink 实例上：一个进程里的一个 `FileSink` 一份配额。同一个 module×process 被
+**两个进程**写同一个目录时（同服务多副本、fork 出来的子进程沿用父进程的 process 名），磁盘上会出现
+两套互相看不见的配额。
+
+这种部署下模块保证的是"不互相破坏"，不是"总量受控"：
+
+- 分片序号用 `O_CREAT|O_EXCL` 抢占（撞名就顺延），所以**一个 `.log` 永远只有一个写入者**；
+- 隐藏 WAL 名带进程号，两个进程不会互相删除对方的未落盘帧；
+- 启动时采纳的对端文件会记 `adopted + mtime`，只要它比本实例**新**，就既不续写也不压缩/删除——
+  宁可短暂超配额，也不动对端的活文件（缩掉别人正在写的分片等于凭空丢日志）。
+
+要跨进程控总量，两条路：让所有写入收敛到同一个 sink 实例（推荐，进程内多线程本来就该这样），或者
+上层按预期进程数把 `quota_bytes` 均分给每个进程。7.24.0 之前这几种情况是**互相 `O_TRUNC` 掉对方
+分片**，现在有 `log_route.two_processes_same_module_never_lose_or_corrupt_lines` 与
+`log_route.quota_never_evicts_a_live_peers_files` 两条用例守着。
+
+## 6. 这套契约不覆盖什么
 
 - **不测磁盘延迟**：`pending_bytes` 只告诉你"还没进文件"，不告诉你 pwrite 花了多久。要看写入耗时
   用 `uvpp_bench_log`（见 `docs/LOG-PERF-GATE.md`）。
@@ -73,7 +91,7 @@ pending_bytes = Σ (每个活跃槽位的 pos - committed)
 - **不覆盖 `dropped` 之外的数据丢失**：`dropped` 之外还有一类是进程被 `SIGKILL` 打断在
   `pwrite` 中间——那由 WAL 恢复处理（`Stats::recovered` 可观测），不在本文档的"背压"范畴。
 
-## 6. 回归测试
+## 7. 回归测试
 
 | 用例 | 断言 |
 |---|---|

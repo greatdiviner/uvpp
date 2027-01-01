@@ -21,6 +21,7 @@ build actually contains; asking for something impossible still prints
 | `UVPP_BUILD_EXAMPLES` | `-` | `${_uvpp_default_tools}` | Build the uvpp examples |
 | `UVPP_BUILD_APPS` | `-` | `${_uvpp_default_tools}` | Build the uvppd daemon (needs UVPP_TLS) |
 | `UVPP_BUILD_BENCHMARKS` | `-` | `OFF` | Build the offline benchmarks (hit-rate traces, micro-benchmarks) |
+| `UVPP_BUILD_FUZZERS` | `UVPP_HAS_BUILD_FUZZERS` | `OFF` | Build the libFuzzer targets (needs clang; log formatters today) |
 | `UVPP_INSTALL` | `-` | `${_uvpp_default_install}` | Generate install and export rules |
 
 ## Modules with no external dependency

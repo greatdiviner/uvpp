@@ -20,6 +20,9 @@
 | 8 | 控制台输出 | stdio | `os_log` | stdio | `logcat` | `os_log` | 等价（设施按平台） |
 | 9 | 目录扫描 / 启动恢复 | `opendir`/`readdir` + `stat` | 同左 | `std::filesystem::directory_iterator` + `is_regular_file` | 同 Linux | 同 Linux | 等价 |
 | 10 | 压缩线程 CPU 亲和 | 绑到非调用者所在的核 | 不绑 | 不绑 | 同 Linux | 同 Linux | 不同（不影响语义） |
+| 11 | 多进程共用目录（分片序号抢占） | `open(O_CREAT\|O_EXCL)` 重试 | 同左 | `_open(_O_CREAT\|_O_EXCL)` 重试 | 同 Linux | 同 Linux | 等价（7.24.0 新增） |
+| 12 | 多进程共用目录（实例身份） | `getpid()` | 同左 | `GetCurrentProcessId()` | 同 Linux | 同 Linux | 等价（7.24.0 新增） |
+| 13 | 文件修改时间（判断对端是否活跃） | `stat` + `st_mtim` | 同左 | `std::filesystem::last_write_time` | 同 Linux | 同 Linux | 等价（7.24.0 新增） |
 
 ## 逐条说明
 
@@ -33,6 +36,12 @@
 （源 `.log` 完整、下次启动会被重新压缩）；Windows 走 `.tmp` 再 rename，崩溃留下 `.tmp`（`.part.`/`.tmp`
 残留的清理规则见 `docs/LOG-BACKPRESSURE.md` 与 `log` 组用例）。两者的**可观测结果一致**：压缩成功才算
 数，源文件只在成功后删除。
+
+**11 / 12 / 13 多进程共用目录**是 7.24.0 补的：同一个 `module`+`process` 被两个进程同时写一个目录时，
+原来会互相 `O_TRUNC`（分片序号是进程内计数器）、共用同名 WAL（槽位地址只在进程内唯一）、把对端的活跃
+文件当已关闭文件续写并按配额删掉。现在分片序号用 `O_EXCL` 抢占（三个平台都是同一语义的独占创建），
+WAL 名与"实例创建时刻"用进程号 + `system_clock` 区分，对端活跃性的判据是文件 `mtime` 与本实例
+`create_ns` 的比较——三处平台差异都只落在"取 pid / 取 mtime"两件小事上。
 
 **10 亲和**：只有 Linux 会把进程级压缩执行器绑到非调用者所在的核（避免与写日志线程抢同一核）。这是
 延迟优化，不改变任何写出去的内容，所以不要求其它平台对齐。
