@@ -1,0 +1,45 @@
+name: log-perf-cross
+
+# 跨平台取数：Windows / macOS 上没有本仓库的"本机预算基线"，所以这个作业**只采集数字、不判回归**，
+# 把四/五个场景的耗时、标定样本与每记录字节数作为 artifact 带回来，供人工归档与冒烟对比。
+# 判回归的门禁仍然只在 Linux 上跑（ci.yml 的 log-perf-gate），因为预算表是按机器类分行的。
+# Android / iOS 不在 GitHub runner 上跑：手机上的数字必须真机采集（见 docs/LOG-PRODUCTION-READINESS.md）。
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '30 18 * * 0'   # 每周日 02:30 CST
+
+concurrency:
+  group: log-perf-cross-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    name: measure-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (Release, benchmarks on)
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DUVPP_BUILD_BENCHMARKS=ON -DUVPP_BUILD_TESTS=OFF
+      - name: Build uvpp_bench_log
+        run: cmake --build build --target uvpp_bench_log --parallel 2
+      - name: Measure the five scenarios (no gate)
+        shell: bash
+        run: |
+          set -o pipefail
+          exe=./build/uvpp_bench_log
+          [ -f "$exe.exe" ] && exe="$exe.exe"
+          "$exe" --rounds=5 2>&1 | tee perf.log
+      - name: Keep the numbers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: log-perf-${{ matrix.os }}
+          path: perf.log

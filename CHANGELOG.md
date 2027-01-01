@@ -54,6 +54,47 @@
 - **未做**：`sig:route` 与 `sig:conn` 的注册事务是否合成一次 pipeline/MULTI（当前两条独立命令、
   各自 TTL）、Redis 侧房间数/单 peer 房间数上限、故障注入矩阵（kill -9 / 主从切换 / 滚动升级）、
   `docs/RUNBOOK-PCDN.md`、跨机 `race_ms`、§14.8 QUIC 服务端后端选型。
+
+## 7.24.2 — 2027-01-01
+
+### 四格竞品重测：`flush_each` 34×、`console` 10–11×、`quota_gzip` 2.4–2.9×、`file` 3.4–3.9×（对 spdlog）
+
+上一批只重测了 `file` 一格，这一批把 `flush_each` / `console` / `quota_gzip` 也拉进同进程配对口径
+（`benchmarks/log_compare.cc` 现在覆盖四格，`--<cell>` 可单跑），quill 从 7.24.0 起就在表里：
+
+| 格子 | uvpp | spdlog 1.17 同步 | quill v15 | 对 spdlog | 对 quill |
+|---|---:|---:|---:|---:|---:|
+| `file` | 9.9–11.3 ms | 38.4–38.7 | 26.0–29.8 | 3.4–3.9× | 2.3–3.0× |
+| `flush_each` | 20.8–20.9 | 707–709 | n/a | 34× | n/a |
+| `console` | 4.0–4.4 | 45.9–46.3 | 26.6–28.0 | 10.3–11.5× | 6.3–6.6× |
+| `quota_gzip` | 14.7–18.4 | 43.3–43.8 | 37.7–41.0 | 2.4–2.9× | 2.2–2.6× |
+
+三处不可比写在 `docs/LOG-BENCHMARK.md` 顶部：`flush_each` 两边都只到页缓存（倍数来自 64 KiB 批量
+vs 每条一次 `write()`）；quill 没有"每条都提交"的模式（逐条 `flush_log()` 实测 0.56 ms/条，标 n/a）；
+`quota_gzip` 竞品只有滚动、没有配额+压缩，磁盘字节不可比。
+
+**顺带抓到一个真实的假数据来源**：`spdlog-async` 在 `file` 格一次只落 5.78 MB（丢 12%）、在
+`flush_each` 格只落 0.43 MB（丢 93%）——`async_overflow_policy::block` 下 drop 时队列里的记录被丢。
+脚本因此加了硬自校验：能落盘的格子磁盘上必须正好 6 600 000 B，否则打印"⚠ 字节不足，数字不可用"。
+
+### `--rounds=N` 与 `--gate` 解绑；换机后重录基线
+
+`--rounds` 原来只在 `--gate` 下生效，于是"多轮取最好但先不判定"无法表达（跨平台取数正需要它）。
+现在两者独立：`--rounds=5` 不带 `--gate` 会跑五轮取最好、verdict 打 `-`。
+
+发布前这台 VM 从 `AMD EPYC 9Y24` 迁到了 `Intel Xeon 6759P`，预算表按机器类分行，所以门禁先报
+`no baseline`。按文档流程补录：`--record --rounds=5` 录五行 → 立刻 `--gate` 自检
+（`+1.6% / -1.3% / -1.3% / -2.0% / -3.1%`，`spread=1.01x`）→ 提交。两套机器类的行都留在表里。
+
+### 跨平台取数作业
+
+新增 `.github/workflows/log-perf-cross.yml`：`windows-latest` / `macos-latest` 上构建并跑五个场景
+（`--rounds=5`、不判回归），结果作为 artifact 带回。**只采数不判定**——那两个 runner 上没有本仓库
+的预算行，给个 `no baseline` 的 PASS 比不给更糟。Android 没有流水线，必须真机采；命令写在
+`docs/LOG-PRODUCTION-READINESS.md` 第 3.5 节，注明"从未量过"。
+
+测试：`version` 12/12、`log` 92/92、`log_route` 28/28、`log_template` 17/17；门禁新机器类 `PASS`。
+
 ## 7.24.0 — 2027-01-01
 
 ### 补上多进程同目录：同 module×process 的两个进程原来会互相 `O_TRUNC` 掉对方的分片（真实丢数据）

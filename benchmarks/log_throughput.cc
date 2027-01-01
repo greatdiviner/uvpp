@@ -586,7 +586,9 @@ int main(int argc, char** argv) {
     std::vector<double> loops;
     double flush_sum = 0.0;
     std::uint64_t bytes = 0;
-    const int runs = gate ? rounds : 1;
+    // `--rounds` 管"重复多少次取最好"，`--gate` 管"判不判回归"：两件事，不绑在一起。
+    // 跨平台取数（Windows/macOS 没有该机器类的预算行）要的是多轮取最好 + 不判定。
+    const int runs = rounds;
     calib_samples.push_back(Calibrate());
     for (int r = 0; r < runs; ++r) {
       std::string dir;
