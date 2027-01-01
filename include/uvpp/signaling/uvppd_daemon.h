@@ -38,6 +38,7 @@
 #include <uvpp/signaling/kick_channel.h>
 #include <uvpp/signaling/push_delivery.h>
 #include <uvpp/signaling/push_node_link.h>
+#include <uvpp/signaling/session_route.h>
 #include <uvpp/signaling/redis_media.h>
 #include <uvpp/signaling/room_directory.h>
 #include <uvpp/signaling/room_remote.h>
@@ -126,6 +127,17 @@ struct UVPP_API UvppdOptions {  /// 节点标识（registry / 指标标签用）
 
   /// 跨节点房间（第十八片）：非空即启用，与 `enable_rooms` 互斥。
   std::optional<UvppdRemoteRooms> remote_rooms;
+
+  /// `sig:route:{peer_id}` 的写侧（第十九片）。非空时每条会话注册都会把自己写成
+  /// "在这个节点"，心跳/定时续期刷 TTL，断开按 owner 删；为空则完全不碰路由表
+  /// （跨节点扇出会把本节点上的 peer 当成 offline，只有单节点部署才该这样配）。
+  ///
+  /// 生产用 `RedisPushRouteWriter`（与 `remote_rooms.routes` 的
+  /// `RedisPushRouteResolver` 是同一套键）；单测/单机用 `MemoryPushRouteWriter`。
+  std::shared_ptr<PushRouteWriter> push_route_writer;
+  /// `sig:route` 的 TTL 与续期间隔；必须 `ttl > refresh`，否则 `Create()` 拒绝。
+  std::chrono::milliseconds route_ttl{kSessionRouteTtl};
+  std::chrono::milliseconds route_refresh{kSessionRouteRefresh};
 
   /// 日志脱敏盐；空表示不加盐（仅测试）。
   std::string redaction_salt;
@@ -233,8 +245,10 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
   PushCoordinator* push() const noexcept { return push_.get(); }
   /// `sig:push:{node}` 收件箱；未配置时为 nullptr。
   PushNodeInbox* push_inbox() const noexcept { return push_inbox_.get(); }
-  /// 还没被消费掉的跨节点退房条数（排空期收尾用；测试也用它等退房落地）。
-  std::size_t pending_room_drops() const noexcept { return room_drops_.size(); }
+  /// 还没被消费掉的断开收尾条数（退房 + 删路由）；排空期与测试都用它。
+  std::size_t pending_peer_detach() const noexcept { return peer_detach_.size(); }
+  /// `sig:route` 写侧记账；没配 `push_route_writer` 时为 nullptr。
+  SessionRouteKeeper* session_route() const noexcept { return session_route_.get(); }
 
   AccessServer& access() noexcept { return *access_; }
   AccessSessionService& sessions() noexcept { return *sessions_; }
@@ -274,16 +288,18 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
     std::string tenant_id;
     std::string peer_id;
   };
-  /// 跨节点退房队列的一条（`on_closed` 里**只入队**，不在这里起协程）。
-  struct PendingRoomDrop {
+  /// 断开后要做的异步收尾（退房 + 删路由）的一条；`on_closed` 里**只入队**，不起协程。
+  struct PendingPeerDetach {
     std::string tenant_id;
     std::string peer_id;
   };
   std::map<std::uint64_t, PeerRef> connection_peers_;
-  /// 待退房队列（跨节点模式才有内容）；上限之外丢最老的，只记 `room_drop_overflow_`。
-  std::deque<PendingRoomDrop> room_drops_;
-  bool room_drops_closed_ = false;
-  std::uint64_t room_drop_overflow_ = 0;
+  /// 待收尾队列（跨节点房间 / 路由写侧任一启用才有内容）；上限之外丢最老的。
+  std::deque<PendingPeerDetach> peer_detach_;
+  bool peer_detach_closed_ = false;
+  std::uint64_t peer_detach_overflow_ = 0;
+  /// `sig:route` 写侧记账（第十九片）；`push_route_writer` 为空时为 nullptr。
+  std::shared_ptr<SessionRouteKeeper> session_route_;
   /// 本进程是否承载房间（本地或跨节点）；`room.*` 是否进业务钩子看它。
   bool HasRooms() const noexcept { return rooms_ != nullptr || room_remote_ != nullptr; }
   Task<void> DispatchTenantPacket(std::shared_ptr<AccessConnection> connection,
@@ -299,18 +315,21 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
       const std::string& tenant_packet);
   /// 本地/跨节点共用的房间计数（三种消息类型的指标各自一份）。
   void RecordRoomAction(std::string_view type, const RoomActionResult& action);
-  /// 唯一的退房消费协程（`Start()` 起，`Stop()` 收尾）：目录写入是 I/O，但绝不能
-  /// 在同步的 `on_closed` 里 `Spawn`——那个协程会活过 loop 的停止，收尾顺序就靠不住了。
+  /// 唯一的"断开收尾 + 路由续期"协程（`Start()` 起，`Stop()` 收尾）。目录与路由写都是
+  /// I/O，但**绝不能**在同步的 `on_closed` 里 `Spawn`——那个协程会活过 loop 的停止，
+  /// 收尾顺序就靠不住了。它按一跳做两件事：先清空待收尾队列，再按 `route_refresh` 到点
+  /// 扫一遍 `sig:route`（空闲连接没有包可驱动续期，只能靠这条扫）。
   ///
   /// `self` 是**必须**的：这条协程会 `co_await SleepFor` 挂在 loop 上，调用方忘了 `Stop()`
   /// 就直接销毁 daemon 时，裸 `this` 会在定时器到期复活时被写坏（实测：崩在无关的下一
   /// 个用例里）。持有 `self` 的代价是"忘记 Stop 就泄漏一个 daemon"，这比 UB 好。
-  Task<void> ServeRoomDrops(std::shared_ptr<UvppdDaemon> self);
+  Task<void> ServeDeferred(std::shared_ptr<UvppdDaemon> self);
   /// 连接关闭收尾（房间退房 + Redis 租约释放）；`on_closed` 回调里跑。
   void OnAccessClosed(std::uint64_t connection_id);
-#if UVPP_HAS_REDIS
+  /// 会话包处理之后：`sig:conn` 租约（Redis）与 `sig:route` 路由写入。
   Task<void> AfterSessionPacket(std::shared_ptr<AccessConnection> connection,
                                 wire::PacketType type);
+#if UVPP_HAS_REDIS
   void OnConnectionClosed(std::uint64_t connection_id);
   void KickConnection(std::string_view previous_node, std::string_view previous_connection_id);
   /// 只踢本节点上的连接（跨节点通知与本地接管共用这一段）。

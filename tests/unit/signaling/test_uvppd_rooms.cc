@@ -10,6 +10,7 @@
 #include <uvpp/core/mock_stream.h>
 #include <uvpp/core/timer.h>
 #include <uvpp/signaling/push_delivery.h>
+#include <uvpp/signaling/session_route.h>
 #include <uvpp/signaling/room_directory.h>
 #include <uvpp/signaling/signaling_cluster.h>
 #include <uvpp/signaling/uvppd_daemon.h>
@@ -38,6 +39,7 @@ using uvpp::Task;
 using uvpp::signaling::MemoryAccessPeerAuthenticator;
 using uvpp::signaling::MemoryBus;
 using uvpp::signaling::MemoryPushRouteResolver;
+using uvpp::signaling::MemoryPushRouteWriter;
 using uvpp::signaling::MemoryRoomDirectory;
 using uvpp::signaling::UvppdRemoteRooms;
 using uvpp::signaling::UvppdDaemon;
@@ -325,7 +327,7 @@ void TearDown(Harness* harness) {
       (void)Spawn(harness->thread.loop(), ShutdownLocalDaemon(harness->daemon));
     });
     (void)uvpp_test::WaitFor([&]() {
-      return harness->daemon->pending_room_drops() == 0 &&
+      return harness->daemon->pending_peer_detach() == 0 &&
              harness->daemon->access().stats().active == 0;
     });
   }
@@ -432,12 +434,124 @@ void TearDownRemote(RemoteHarness* harness) {
     }
   });
   (void)uvpp_test::WaitFor([&]() {
-    const bool a = harness->daemon_a == nullptr || harness->daemon_a->pending_room_drops() == 0;
-    const bool b = harness->daemon_b == nullptr || harness->daemon_b->pending_room_drops() == 0;
+    const bool a = harness->daemon_a == nullptr || harness->daemon_a->pending_peer_detach() == 0;
+    const bool b = harness->daemon_b == nullptr || harness->daemon_b->pending_peer_detach() == 0;
     return a && b;
   });
   harness->thread.Stop();
   harness->thread.Join();
+}
+
+
+// ---------------------------------------------------------------------------
+// `sig:route` 写侧（L9 第十九片）：真实连接 → 注册写路由 → 断开删路由
+// ---------------------------------------------------------------------------
+
+/// 只走 握手 → 注册，不碰房间（`enable_rooms=false` 的装配）。
+Task<void> RegisterOnly(std::shared_ptr<Stream> client, std::string peer_id, std::string credential,
+                        w::FrameDecoder* decoder, ClientState* st) {
+  auto sent = co_await Send(client, HandshakePacket("device-" + peer_id));
+  if (!sent) {
+    st->status = sent.error();
+    st->done = 1;
+    co_return;
+  }
+  auto handshake = co_await ReadPacket(client, decoder, 10s);
+  if (!handshake) {
+    st->status = handshake.error();
+    st->done = 1;
+    co_return;
+  }
+  auto registered = co_await Send(client, RegisterPacket(peer_id, std::move(credential)));
+  if (!registered) {
+    st->status = registered.error();
+    st->done = 1;
+    co_return;
+  }
+  auto reply = co_await ReadPacket(client, decoder, 10s);
+  if (!reply) {
+    st->status = reply.error();
+    st->done = 1;
+    co_return;
+  }
+  st->register_type = static_cast<int>(reply->header.type);
+  st->status = 0;
+  st->done = 1;
+  co_return;
+}
+
+UVPP_TEST(uvppd_rooms, register_writes_sig_route_and_disconnect_retracts_it) {
+  LoopThread thread("uvpp.app.uvppd.route");
+  CHECK_EQ(thread.Start(), 0);
+
+  // 单节点也能验：`MemoryPushRouteWriter` 写的是 `MemoryPushRouteResolver` 那张表，
+  // 正是 `RoomRemote`/`PushCoordinator` 在 Redis 树里读的那套键语义。
+  auto routes = std::make_shared<MemoryPushRouteResolver>();
+  auto writer = MemoryPushRouteWriter::Create(routes);
+  CHECK_TRUE(writer != nullptr);
+
+  std::shared_ptr<UvppdDaemon> daemon;
+  UvppdOptions options = BaseOptions();
+  options.enable_rooms = false;  // 与 remote_rooms 互斥，也与本用例无关
+  options.push_route_writer = writer;
+  options.route_ttl = 60s;
+  options.route_refresh = 20s;
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    auto authenticator = std::make_shared<MemoryAccessPeerAuthenticator>();
+    authenticator->AddPeer("peer-r", "cred-r");
+    auto created = UvppdDaemon::Create(thread.loop(), options, authenticator);
+    CHECK_TRUE(static_cast<bool>(created));
+    if (created) daemon = *created;
+  }));
+  CHECK_TRUE(daemon != nullptr);
+  CHECK_TRUE(daemon->session_route() != nullptr);
+
+  // `Start()` 才起那条"断开收尾 + 路由续期"的后台协程（空载运行：没配监听也能起）。
+  thread.RunInLoopSync([&]() {
+    (void)Spawn(thread.loop(), [](std::shared_ptr<UvppdDaemon> self) -> Task<void> {
+      (void)co_await self->Start();
+      co_return;
+    }(daemon));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return daemon->health().serving; }));
+
+  auto pair = MockStream::CreatePair(thread.loop());
+  thread.RunInLoopSync([&]() {
+    (void)Spawn(thread.loop(),
+                daemon->AcceptStream(w::TransportType::kTlsTcp, pair.server));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return daemon->access().stats().active == 1; }));
+
+  auto state = std::make_shared<ClientState>();
+  auto decoder = std::make_shared<w::FrameDecoder>(w::TransportType::kTlsTcp);
+  thread.RunInLoopSync([state, decoder, &pair, &thread, &daemon]() {
+    (void)Spawn(thread.loop(), RegisterOnly(pair.client, "peer-r", "cred-r", decoder.get(),
+                                            state.get()));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return state->done.load() == 1; }));
+  CHECK_EQ(state->status.load(), 0);
+  CHECK_EQ(state->register_type, static_cast<int>(PacketType::kRegisterResponse));
+
+  // 注册包处理完 → 路由表里出现"peer-r 在本节点"，指标也跟着动。
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return routes->size() == 1; }));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() {
+    return daemon->MetricsText().find("uvppd_route_published 1") != std::string::npos;
+  }));
+  CHECK_EQ(daemon->session_route()->live(), std::size_t{1});
+
+  // 断开：`on_closed` 只入队，由唯一的收尾协程删路由（不能在同步回调里 Spawn）。
+  thread.RunInLoopSync([&]() { daemon->access().Close(); });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() {
+    return daemon->access().stats().active == 0 && routes->size() == 0;
+  }));
+  CHECK_EQ(daemon->session_route()->live(), std::size_t{0});
+  CHECK_EQ(daemon->pending_peer_detach(), std::size_t{0});
+  CHECK_TRUE(daemon->MetricsText().find("uvppd_route_retracted 1") != std::string::npos);
+
+  thread.RunInLoopSync([&]() { (void)Spawn(thread.loop(), ShutdownLocalDaemon(daemon)); });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return daemon->access().stats().active == 0; }));
+  thread.Stop();
+  thread.Join();
 }
 
 }  // namespace

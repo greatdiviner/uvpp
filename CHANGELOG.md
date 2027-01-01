@@ -1,3 +1,59 @@
+## 7.24.1 — 2027-01-01
+
+### `sig:route:{peer_id}` 写侧 + daemon 装配（PLAN-SIGNALING §14 L9 第十九片）
+
+读侧一直有（`PushRouteResolver` / `RedisPushRouteResolver`，`MGET sig:route:*`），**写侧从来没有**：
+`signaling_cluster.h` 里那套 `sig:route:{client_hex}` 是另一个键空间，`PushDeliveryKeys::Route()`
+（`sig:route:{peer_id}` = node_id）在真集群里永远是空的。后果是跨节点扇出把每个对端都当 offline，
+第十七/十八片把帧送出了进程，却没人填"这个 peer 现在挂在哪个节点"。
+
+- **`include/uvpp/signaling/session_route.h` + `src/signaling/session_route.cc`（新文件）**：
+  - `PushRouteWriter`：最窄写端口 `Put` / `Touch` / `Retract`，语义与读侧对称——一个 peer 在某
+    一时刻只有一个"主节点"。
+  - `MemoryPushRouteWriter`：直接写 `MemoryPushRouteResolver` 那张表（进程内表没有 TTL，
+    `Touch` 只核对 owner），供单机 / `MemoryBus` 部署与单测。
+  - `RedisPushRouteWriter`：`Put` = `SET key node PX ttl`；`Touch` / `Retract` 是"值仍是本节点
+    才动手"的 Lua CAS（`GET==node` → `PEXPIRE` / `DEL`，回 1/0）。CAS 不是洁癖：并发重连下
+    get-then-set 必然撕裂，旧连接的断开事件能删掉新连接的路由。
+  - `PlanRoutePut` / `PlanRouteTouch` / `PlanRouteRetract`（`UVPP_HAS_REDIS`）：把 argv 形状
+    暴露给单测，不需要真 Redis 就能钉住 KEYS/ARGV。
+  - `SessionRouteKeeper`：把"注册 / 心跳 / 断开"翻译成上面三种写，并负责续期节流、失败记账、
+    本进程在线集合（`live()`，正是 `AccessRouteReconciler` 的口子）。
+    - `OnRegistered` 必写一次（失败**不**记在线——排空对账必须看得见"这条还没写成功"）；
+    - `OnHeartbeat` 距上次不足 `refresh` 直接节流；`now < last`（时钟回退）按"该续了"处理，
+      别让一次校时把续期永久停住；`Touch` 回 false = 被别的节点接管 → 立刻 `Put` 抢回并计
+      `reclaimed`（我们的连接还活着，路由就必须指着我们）；
+    - `OnDetached` 按 owner 删，返回 false 计 `retract_skipped`（没删别人的路由），失败时
+      **保留**在线标记让对账看得见；
+    - `Sweep(now_ms)`：先拷 peer 列表再遍历（续期过程中可能有人注册/断开），只续"到点"的；
+    - `SessionRouteOptions::validate()` 要求 `ttl > refresh`：`ttl <= refresh` 是"键先过期再
+      续期"的配置，`Create()` 直接拒（默认 60 s / 20 s，刻意与 `sig:conn` 的 45 s / 15 s 错开，
+      不留同一个到期时刻，避免一次抖动同时掉两套键）。
+- **`uvppd_daemon.h/.cc`**：`UvppdOptions::push_route_writer` + `route_ttl` / `route_refresh`。
+  `Create()` 建 `SessionRouteKeeper`（配置非法 → `UV_EINVAL`）；`Start()` 起唯一的
+  `ServeDeferred()`；`AfterSessionPacket` 从"只在 `UVPP_HAS_REDIS` 下的 `sig:conn` 租约"扩成
+  "会话包之后的两件事"——注册/心跳喂路由，Redis 树里再顺带续租约；`on_closed` 的退房队列泛化成
+  `PendingPeerDetach`（同一条消费协程既做 `RoomRemote::DropPeer` 又做 `SessionRouteKeeper::OnDetached`），
+  `Stop()` 排空队列后 `RetractAll()` 兜底删掉本节点写下的全部路由。
+  - 顺带修掉一个**老 bug**：`OnAccessClosed` 的门是 `HasRooms()`（只看 `rooms_` / `room_remote_`），
+    只配路由、不配房间的进程会直接跳过收尾；peer → connection 的反向索引也只在 `HandlePacket`
+    里靠 `connection->peer_id()` 补，注册帧自己进来时还没有 peer。现在收尾门改成
+    "有房间**或**有路由写侧"，索引在 `AfterSessionPacket` 拿到已注册会话时补。
+- **指标**：`uvppd_route_{published,refreshed,reclaimed,retracted,retract_skipped,publish_failures,
+  refresh_failures,retract_failures,throttled,sweeps,tracked}`。
+- **测试**：默认树 **1427 / 0**、`UVPP_REDIS=ON` 树 **1548 / 0**。新增
+  `tests/unit/signaling/test_session_route.cc` 11 项（内存 owner 语义、`ttl<=refresh` 拒绝、
+  注册/节流/时钟回退/补写、被接管后抢回、按 owner 删与跳过、`Sweep` 只续到点的、
+  `RetractAll`、三类 failures 与"失败不记在线"、Redis argv 形状）+ `uvppd_rooms` 1 项端到端
+  （真实连接注册 → 路由出现 → 断开 → 路由删除 → 指标到位）。
+- **踩坑（GCC 11，值得单独记）**：在协程里 `co_await X({std::string(peer)})`——把 braced-init
+  当实参传给被等待的协程——GCC 11.4 会 `internal compiler error: in build_special_member_call,
+  at cp/call.c:10200`，报错位置还落在函数**右花括号**上，看上去像是返回值转换的问题。
+  实际与 `co_return` 无关：实参必须先落成具名容器（`const std::vector<std::string> peers{...}`）
+  再传。`tests/unit/signaling/test_session_route.cc` 的 `ScriptedRouteWriter` 里留了注释。
+- **未做**：`sig:route` 与 `sig:conn` 的注册事务是否合成一次 pipeline/MULTI（当前两条独立命令、
+  各自 TTL）、Redis 侧房间数/单 peer 房间数上限、故障注入矩阵（kill -9 / 主从切换 / 滚动升级）、
+  `docs/RUNBOOK-PCDN.md`、跨机 `race_ms`、§14.8 QUIC 服务端后端选型。
 ## 7.24.0 — 2027-01-01
 
 ### 补上多进程同目录：同 module×process 的两个进程原来会互相 `O_TRUNC` 掉对方的分片（真实丢数据）

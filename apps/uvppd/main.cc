@@ -12,6 +12,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <uvpp/uvpp.h>
+#include <uvpp/signaling/session_route.h>
 #include <uvpp/store/redis/redis_connection.h>
 #include <uvpp/store/redis/redis_subscriber.h>
 #include <uvpp/transport/stream_adapter.h>
@@ -607,6 +608,19 @@ int main(int argc, char** argv) {
     }
     std::printf("uvppd: sig:session / sig:conn / sig:kick(发布) on redis %s\n",
                 config.redis_url.c_str());
+    {
+      // `sig:route:{peer_id}` 的写侧：别的节点扇出前要查"这个 peer 在哪个节点"，
+      // 只要这个进程能接会话就该写（不依赖是否 `--push-node`）。
+      auto route_writer = uvpp::signaling::RedisPushRouteWriter::Create(redis_client_holder);
+      if (route_writer == nullptr) {
+        std::fprintf(stderr, "uvppd: sig:route writer setup failed\n");
+        return 1;
+      }
+      options.push_route_writer = std::move(route_writer);
+      std::printf("uvppd: sig:route(写侧) on redis (ttl %lldms / refresh %lldms)\n",
+                  static_cast<long long>(options.route_ttl.count()),
+                  static_cast<long long>(options.route_refresh.count()));
+    }
     if (config.push_node) {
       // 跨节点房间：目录（sig:room / sig:proom）+ 路由（sig:route）+ 兜底队列（sig:deliver）
       // 都走同一个客户端；总线在 Create 时还拨不出订阅连接（Redis 可能比进程晚起来），

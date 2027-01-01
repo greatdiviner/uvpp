@@ -6697,3 +6697,54 @@ O(1) 入队（有上限，超了丢最老并计 `room_drop_overflow_`），唯�
 `Shutdown()`/`Stop()` 才是"等排空"的收尾。因此销毁 server / daemon 之前必须走后者，测试
 teardown 也必须 `Stop()` + `Join()`——`LoopThread::Stop()` 从不同步等待 loop 线程退出，
 "Stop 完就析构"是一个真实的并发窗口。
+
+### L9 第十九片：`sig:route` 的写侧为什么要独立成层（v7.24.1）
+
+跨节点扇出的每一帧都要回答"这个 peer 在哪个节点"。读侧（`PushRouteResolver`）从第十六片就在
+用了，写侧却一直是空的——真集群里 `sig:route:{peer_id}` 永远是 `nil`，扇出于是把每个对端都
+计成 offline，第十七/十八片送出去的帧全是"发给一个不存在的地址"。
+
+**三条写语义互不相同**，这是拆成 `PushRouteWriter` 的第一理由：
+
+1. 注册：**无条件覆盖**（`SET ... PX ttl`）。同一 peer 重连、换节点、重复注册，都是这条。
+2. 续期：**只有值仍是本节点才刷 TTL**。旧节点的心跳不能替新连接续命，否则一条已经迁走的会话
+   会被"续"在错误节点上，直到对方连接超时。
+3. 释放：**只有值仍是本节点才删**。断开事件是异步的，旧连接的 `Retract` 追上同一个 peer 的
+   新连接是常态；不加 owner 判断，就会删掉刚建立的路由。
+
+后两条都是 CAS，和 `sig:conn` 的 claim/touch/release 同一套理由：并发重连下 get-then-set 必然
+撕裂。所以 `RedisPushRouteWriter` 的 `Touch`/`Retract` 是 Lua 脚本（`GET==node` → `PEXPIRE`/`DEL`，
+回 1/0），`Put` 才是单条 `SET`。
+
+**为什么 TTL 而不是"以显式清理为准"**：`kill -9` 的节点没人能删自己的键。TTL（默认 60 s）+
+周期续期（默认 20 s）保证崩溃残留最多活一个 TTL；`Retract` 只是把窗口压到 0。默认值与
+`sig:conn` 的 45 s / 15 s **刻意错开**——同一时刻到期的两套键，会在一次 Redis 抖动里一起失效，
+而它们的失效后遗症完全不同（路由失效 = 扇出退化；租约失效 = 会话被接管踢线）。
+
+**为什么 `reclaim` 是对的**：`Touch` 回 false 说明路由现在指着别的节点，但触发这次续期的连接
+还活在本节点上。两个节点各有一条活连接时，集群没有"真相"可查，唯一自洽的规则是后写的赢
+（客户端重连后会重新注册，旧连接随后超时）。所以 `OnHeartbeat` 立刻 `Put` 抢回并计
+`reclaimed`——否则扇出会稳定地飘向已经断掉的那侧，直到 TTL 过期。
+
+**为什么 `Sweep` 必须存在**：空闲连接没有上行包，续期不能只靠"处理包时顺手刷"。`ServeDeferred()`
+一条常驻协程做两件事：先清空断开收尾队列（退房 + 删路由），再按 `route_refresh` 到点扫一遍。
+合并成一条不是省事——第十八片的教训是"每多一条常驻协程，就多一处忘记 `Stop()` 就在收尾写坏
+内存的机会"，而这条协程本身就持有 `shared_ptr<UvppdDaemon>`（忘记 `Stop()` 的代价降级为泄漏）。
+
+**失败口径要区分"写不进去"和"删不掉"**：注册写失败 → 计 `publish_failures` 且**不**进在线集合
+（排空对账必须看得见"这条还没写成功"）；续期失败 → 计 `refresh_failures` 但**保留**在线；
+释放失败 → 计 `retract_failures` 也**保留**在线。三者都不重试（下个心跳/下一轮扫自然重试），
+但 `live()` 必须如实反映残留——`AccessRouteReconciler` 就是靠"仍指向本节点的条数 == 0"来决定
+能不能摘掉本节点。
+
+**一个老 bug 顺带修掉**：`OnAccessClosed` 的门原来是 `HasRooms()`（只看 `rooms_` /
+`room_remote_`），只配路由不配房间的进程会直接跳过收尾；`connection_peers_` 的 peer 索引也只在
+`HandlePacket` 里靠 `connection->peer_id()` 补，而注册帧自己进来时连接还没有 peer（它在会话层
+才被赋值）。现在收尾门是"有房间**或**有路由写侧"，索引在 `AfterSessionPacket` 拿到已注册会话时
+补一次。
+
+**GCC 11 编译器 bug（值得写进任何新协程代码的检查清单）**：协程里
+`co_await X({std::string(peer)})`——把 braced-init 当实参传给被等待的协程——GCC 11.4 报
+`internal compiler error: in build_special_member_call, at cp/call.c:10200`，而且报错行落在函数
+**右花括号**上，看上去像返回值转换的问题（先怀疑过 `co_return bool` → `Result<bool>`，改了两轮
+才发现与返回值无关）。实参落成具名容器即解：`const std::vector<std::string> peers{...};`。

@@ -1389,3 +1389,36 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 - **下一片**：`sig:route:{peer_id}` 的路由表写入（与 `sig:conn` 注册事务、TTL 刷新、崩溃残留
   一起做；注意 `signaling_cluster.h` 里的 `sig:route:{client_hex}` 是另一套键空间），然后才是
   §14 L9 剩下的故障注入矩阵与 `docs/RUNBOOK-PCDN.md`。
+
+**L9 第十九片落地记录（v7.24.1）**
+
+- 交付：`session_route.h/.cc`（`PushRouteWriter` / 内存与 Redis 两个实现 / `PlanRoute*` /
+  `SessionRouteKeeper`）、`UvppdOptions::push_route_writer` 与 `route_ttl` / `route_refresh`、
+  daemon 的 `AfterSessionPacket` 路由喂入 + `ServeDeferred` 续期扫 + 停服 `RetractAll`、
+  11 项 `session_route` 单测与 1 项 `uvppd_rooms` 端到端用例、11 条 `uvppd_route_*` 指标。
+- **为什么写侧要独立成一层**：写有三条完全不同的语义（注册覆盖 / 续期 CAS / 释放 CAS），
+  而且它们的"该不该动手"判断全在 owner 上。把它塞进 `AccessSessionService` 会让会话层知道
+  Redis；塞进 `PushCoordinator` 又让读侧重写自己。`PushRouteWriter` 三个协程就是这条边界，
+  `SessionRouteKeeper` 只做"从连接事件到三次写"的翻译与记账，没有任何存储细节。
+- **TTL + 续期，而不是"显式清理为准"**：节点被 `kill -9` 时没人能删自己的键。TTL（60 s）
+  + 周期续期（20 s）保证崩溃残留最多活一个 TTL；`Retract` 只是把窗口压到 0，不是正确性的
+  唯一依赖。`Refresh` 刻意比 TTL 小 3 倍、且与 `sig:conn` 的 45 s/15 s 错开，避免一次 Redis
+  抖动同时打穿两套键。
+- **抢回（reclaim）为什么是正确行为**：`Touch` 回 false 意味着"这个 peer 的路由现在指着别的
+  节点"，但触发续期的连接还活在本节点上——两个节点各有一条活连接的场景在真集群里只有一种解：
+  后写的赢（客户端会重新注册，旧连接随后超时断开）。所以 `OnHeartbeat` 立刻 `Put` 抢回并计
+  `reclaimed`；否则扇出会一直飘到已经断掉的那一侧。
+- **`Sweep` 是必需的**：空闲连接没有上行包，续期只能靠定时扫。`ServeDeferred()` 一条协程做
+  两件事（先清空断开收尾队列，再按 `route_refresh` 到点扫），而不是两条——每多一条常驻协程
+  就多一处"忘记 `Stop()` 就在收尾写坏内存"的机会，这条教训第十八片付过一次代价。
+- **失败的口径**：注册写失败 → `publish_failures` 且**不**记在线；续期失败 → `refresh_failures`
+  且**保留**在线；释放失败 → `retract_failures` 且**保留**在线。三处都不重试（下个心跳/下一轮
+  扫自然重试），但都要让"本进程还认为在线的条数"（`live()`）如实反映残留，因为
+  `AccessRouteReconciler` 就是靠它判断"能不能安全摘掉本节点"。
+- **踩坑（GCC 11 编译器 bug）**：协程里 `co_await X({std::string(peer)})` 会
+  `internal compiler error: in build_special_member_call`，报错行落在函数右花括号上。实参必须
+  先落成具名容器再传。这条只影响写法，不影响语义，但排查时会把人往"返回值转换"上带。
+- **下一片**：`sig:route` 与 `sig:conn` 的注册是否合成一次 pipeline/MULTI（两条独立命令 +
+  各自 TTL 会有"路由生效但租约没生效"的窗口），然后才是 §14 L9 剩下的故障注入矩阵
+  （kill -9 / Redis 主从切换 / 滚动升级零感知）、跨机 `race_ms` 与 `docs/RUNBOOK-PCDN.md`；
+  §14.8 的 QUIC 服务端后端选型仍待拍板。

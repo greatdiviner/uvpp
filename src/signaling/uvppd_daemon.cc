@@ -41,9 +41,9 @@ std::string GeneratedNodeId(std::uint64_t seed) {
   return std::string(buffer);
 }
 
-/// 待退房队列上限：连接表本身受 `max_connections` 约束，这里只是防止目录长时间不可用时
-/// 无界增长；超了丢最老的（那些 peer 的连接早就没了，目录残留靠下次 join 覆盖）。
-constexpr std::size_t kMaxPendingRoomDrops = 65536;
+/// 断开收尾队列上限：连接表本身受 `max_connections` 约束，这里只是防止目录/路由长时间
+/// 不可用时无界增长；超了丢最老的（那些 peer 的连接早就没了，残留靠 TTL / 下次 join 覆盖）。
+constexpr std::size_t kMaxPendingPeerDetach = 65536;
 
 }  // namespace
 
@@ -196,6 +196,19 @@ Result<std::shared_ptr<UvppdDaemon>> UvppdDaemon::Create(
     daemon->push_inbox_ = *inbox;
   }
 
+  if (daemon->options_.push_route_writer != nullptr) {
+    SessionRouteOptions route_options;
+    route_options.node_id = daemon->options_.node_id;
+    route_options.ttl = daemon->options_.route_ttl;
+    route_options.refresh = daemon->options_.route_refresh;
+    auto keeper = SessionRouteKeeper::Create(daemon->options_.push_route_writer, route_options);
+    if (keeper == nullptr) {
+      // `ttl <= refresh` 会让键先过期再续期——那是"路由随机消失"的配置，直接拒。
+      return Error(UV_EINVAL);
+    }
+    daemon->session_route_ = std::move(keeper);
+  }
+
   daemon->lifecycle_.Reset(NowMillis());
   return daemon;
 }
@@ -211,7 +224,9 @@ Task<Result<void>> UvppdDaemon::Start() {
   }
   // 收件箱要在监听起来之前订阅好：第一帧扇出到达时 dispatcher 必须已经在。
   if (push_inbox_ != nullptr) push_inbox_->Start();
-  if (room_remote_ != nullptr) (void)Spawn(loop_, ServeRoomDrops(shared_from_this()));
+  if (room_remote_ != nullptr || session_route_ != nullptr) {
+    (void)Spawn(loop_, ServeDeferred(shared_from_this()));
+  }
   (void)Spawn(loop_, ServeUntilStopped());
   co_return Result<void>{};
 }
@@ -260,11 +275,16 @@ Task<Result<AccessDrainReport>> UvppdDaemon::Stop(std::string reason) {
 
   // 关连接会在 `on_closed` 里把退房条目塞进队列；这里等它们真的写进目录（有界等待），
   // 否则进程退出时目录里会留下"已经不在线的成员"。
-  if (room_remote_ != nullptr) {
-    room_drops_closed_ = true;
+  if (room_remote_ != nullptr || session_route_ != nullptr) {
+    peer_detach_closed_ = true;
     const auto deadline = std::chrono::steady_clock::now() + options_.shutdown_grace;
-    while (!room_drops_.empty() && std::chrono::steady_clock::now() < deadline) {
+    while (!peer_detach_.empty() && std::chrono::steady_clock::now() < deadline) {
       co_await SleepFor(std::chrono::milliseconds(1));
+    }
+    // 兜底：队列排空但路由表里可能还有本节点写下的键（例如 peer 被新连接接管后旧连接
+    // 的断开事件被跳过）。停服时按 owner 全删一次，让排空对账与 `sig:route` 一致。
+    if (session_route_ != nullptr) {
+      co_await session_route_->RetractAll();
     }
   }
 
@@ -335,12 +355,7 @@ Task<void> UvppdDaemon::HandlePacket(std::shared_ptr<AccessConnection> connectio
   auto session = connection;
   const wire::PacketType type = packet.header.type;
   co_await sessions_->Handle(std::move(connection), std::move(packet));
-#if UVPP_HAS_REDIS
   co_await AfterSessionPacket(std::move(session), type);
-#else
-  (void)session;
-  (void)type;
-#endif
 }
 
 namespace {
@@ -579,18 +594,33 @@ Task<Result<std::string>> UvppdDaemon::HandleRemoteRoomPacket(
   co_return action->Describe();
 }
 
-Task<void> UvppdDaemon::ServeRoomDrops(std::shared_ptr<UvppdDaemon> self) {
-  while (!(self->room_drops_closed_ && self->room_drops_.empty())) {
-    if (self->room_drops_.empty()) {
-      co_await SleepFor(std::chrono::milliseconds(5));
+Task<void> UvppdDaemon::ServeDeferred(std::shared_ptr<UvppdDaemon> self) {
+  const auto tick = std::chrono::milliseconds(5);
+  const auto refresh = self->options_.route_refresh;
+  std::uint64_t next_sweep_ms = NowMillis() + static_cast<std::uint64_t>(refresh.count());
+  while (!(self->peer_detach_closed_ && self->peer_detach_.empty())) {
+    if (!self->peer_detach_.empty()) {
+      PendingPeerDetach detach = std::move(self->peer_detach_.front());
+      self->peer_detach_.pop_front();
+      // 退房：目录写入失败只记账（连接已经没了，报错无处可去，残留靠下次 join 覆盖）。
+      if (self->room_remote_ != nullptr && !detach.peer_id.empty()) {
+        (void)co_await self->room_remote_->DropPeer(detach.tenant_id, detach.peer_id);
+      }
+      // 删路由：失败时 keeper 会保留在线标记，排空对账因此不会把残留当干净。
+      if (self->session_route_ != nullptr && !detach.peer_id.empty()) {
+        (void)co_await self->session_route_->OnDetached(detach.peer_id);
+      }
       continue;
     }
-    PendingRoomDrop drop = std::move(self->room_drops_.front());
-    self->room_drops_.pop_front();
-    // 退房失败只记账不动连接：连接已经没了，再报错也无处可去；目录里的残留靠下次 join 覆盖。
-    if (self->room_remote_ != nullptr) {
-      (void)co_await self->room_remote_->DropPeer(drop.tenant_id, drop.peer_id);
+    if (self->session_route_ != nullptr) {
+      const std::uint64_t now = NowMillis();
+      if (now >= next_sweep_ms || now > next_sweep_ms + static_cast<std::uint64_t>(refresh.count())) {
+        next_sweep_ms = now + static_cast<std::uint64_t>(refresh.count());
+        (void)co_await self->session_route_->Sweep(now);
+        continue;
+      }
     }
+    co_await SleepFor(tick);
   }
   co_return;
 }
@@ -599,7 +629,8 @@ void UvppdDaemon::OnAccessClosed(std::uint64_t connection_id) {
 #if UVPP_HAS_REDIS
   OnConnectionClosed(connection_id);
 #endif
-  if (!HasRooms()) return;
+  // 只有路由写侧（没有房间）时也要走这里：`sig:route` 的键必须随连接消失。
+  if (!HasRooms() && session_route_ == nullptr) return;
   const auto it = connection_peers_.find(connection_id);
   if (it == connection_peers_.end()) return;
   const PeerRef ref = std::move(it->second);
@@ -609,14 +640,18 @@ void UvppdDaemon::OnAccessClosed(std::uint64_t connection_id) {
       access_->connections().FindByPeer(ref.peer_id) != nullptr) {
     return;
   }
-  if (room_remote_ != nullptr) {
+  if (room_remote_ != nullptr || session_route_ != nullptr) {
     // 只入队：`on_closed` 是同步回调，在这里 `Spawn` 会把协程活到 loop 停止之后（收尾顺序
-    // 靠不住）。消费由 `ServeRoomDrops()` 这条唯一的协程负责。
-    if (room_drops_.size() >= kMaxPendingRoomDrops) {
-      room_drops_.pop_front();
-      room_drop_overflow_ += 1;
+    // 靠不住）。消费由 `ServeDeferred()` 这条唯一的协程负责（退房 + 删路由）。
+    if (peer_detach_.size() >= kMaxPendingPeerDetach) {
+      peer_detach_.pop_front();
+      peer_detach_overflow_ += 1;
     }
-    room_drops_.push_back(PendingRoomDrop{ref.tenant_id, ref.peer_id});
+    peer_detach_.push_back(PendingPeerDetach{ref.tenant_id, ref.peer_id});
+    // 单节点房间模式没有异步件，退房可以就地做完（老行为不变）。
+    if (rooms_ != nullptr) {
+      (void)rooms_->DropPeer(ref.peer_id);
+    }
     return;
   }
   (void)rooms_->DropPeer(ref.peer_id);
@@ -749,26 +784,6 @@ Task<void> UvppdDaemon::ServeKickChannel() {
   }
 }
 
-Task<void> UvppdDaemon::AfterSessionPacket(std::shared_ptr<AccessConnection> connection,
-                                           wire::PacketType type) {
-  if (lease_ == nullptr || connection == nullptr) co_return;
-  const auto state = sessions_->Connection(connection->id());
-  if (!state.has_value() || !state->registered || state->peer_id.empty()) co_return;
-
-  const std::string key = ConnectionKey(connection->id());
-  const std::int64_t now_ms = static_cast<std::int64_t>(NowMillis());
-  const auto it = leased_peer_.find(connection->id());
-  if (it == leased_peer_.end()) {
-    auto claimed = co_await lease_->OnRegistered(state->peer_id, key, state->session_id,
-                                                 TransportName(connection->transport()), now_ms);
-    if (claimed) {
-      leased_peer_.emplace(connection->id(), state->peer_id);
-    }
-  } else if (type == wire::PacketType::kHeartbeatRequest) {
-    (void)co_await lease_->OnHeartbeat(it->second, key, now_ms);
-  }
-  co_return;
-}
 
 void UvppdDaemon::OnConnectionClosed(std::uint64_t connection_id) {
   if (lease_ == nullptr) return;
@@ -824,6 +839,42 @@ void UvppdDaemon::KickLocalConnection(std::string_view connection_key) {
   impl_->conn_takeovers.fetch_add(1, std::memory_order_relaxed);
 }
 #endif
+
+Task<void> UvppdDaemon::AfterSessionPacket(std::shared_ptr<AccessConnection> connection,
+                                           wire::PacketType type) {
+  if (connection == nullptr) co_return;
+  const auto state = sessions_->Connection(connection->id());
+  if (!state.has_value() || !state->registered || state->peer_id.empty()) co_return;
+  // 记下 peer → connection 的反向索引：`on_closed` 只拿到 connection_id，而退房与删路由
+  // 都要 peer_id。注册帧自己进 `connection_peers_` 时还没有 peer（它在会话层才被赋值）。
+  connection_peers_[connection->id()].peer_id = state->peer_id;
+
+  const std::int64_t now_ms = static_cast<std::int64_t>(NowMillis());
+  // `sig:route`：注册写一次、之后按心跳/任意上行包续期（节流在 keeper 里）。写失败只记
+  // 指标不动连接——路由表是"加速器"不是"准入"，写不进去的后果是扇出退化成 offline。
+  if (session_route_ != nullptr) {
+    if (!session_route_->tracked(state->peer_id) || type == wire::PacketType::kRegisterRequest) {
+      (void)co_await session_route_->OnRegistered(state->peer_id, NowMillis());
+    } else {
+      (void)co_await session_route_->OnHeartbeat(state->peer_id, NowMillis());
+    }
+  }
+#if UVPP_HAS_REDIS
+  if (lease_ == nullptr) co_return;
+  const std::string key = ConnectionKey(connection->id());
+  const auto it = leased_peer_.find(connection->id());
+  if (it == leased_peer_.end()) {
+    auto claimed = co_await lease_->OnRegistered(state->peer_id, key, state->session_id,
+                                                 TransportName(connection->transport()), now_ms);
+    if (claimed) {
+      leased_peer_.emplace(connection->id(), state->peer_id);
+    }
+  } else if (type == wire::PacketType::kHeartbeatRequest) {
+    (void)co_await lease_->OnHeartbeat(it->second, key, now_ms);
+  }
+#endif
+  co_return;
+}
 
 UvppdHealth UvppdDaemon::health() const {
   UvppdHealth health;
@@ -977,6 +1028,31 @@ std::string UvppdDaemon::MetricsText() const {
             static_cast<double>(inbox_stats.offline));
     counter("uvppd_push_inbox_dropped", "frames dropped by connection backpressure",
             static_cast<double>(inbox_stats.dropped));
+  }
+  if (session_route_ != nullptr) {
+    const auto& route_stats = session_route_->stats();
+    counter("uvppd_route_published", "sig:route keys written (peer on this node)",
+            static_cast<double>(route_stats.published));
+    counter("uvppd_route_refreshed", "sig:route TTL refreshes that hit our own key",
+            static_cast<double>(route_stats.refreshed));
+    counter("uvppd_route_reclaimed", "sig:route keys taken back after another node overwrote them",
+            static_cast<double>(route_stats.reclaimed));
+    counter("uvppd_route_retracted", "sig:route keys deleted on disconnect/shutdown",
+            static_cast<double>(route_stats.retracted));
+    counter("uvppd_route_retract_skipped", "sig:route deletes skipped (key now owned elsewhere)",
+            static_cast<double>(route_stats.retract_skipped));
+    counter("uvppd_route_publish_failures", "sig:route writes that failed",
+            static_cast<double>(route_stats.publish_failures));
+    counter("uvppd_route_refresh_failures", "sig:route TTL refreshes that failed",
+            static_cast<double>(route_stats.refresh_failures));
+    counter("uvppd_route_retract_failures", "sig:route deletes that failed",
+            static_cast<double>(route_stats.retract_failures));
+    counter("uvppd_route_throttled", "sig:route refreshes skipped by the refresh interval",
+            static_cast<double>(route_stats.throttled));
+    counter("uvppd_route_sweeps", "sig:route background sweeps",
+            static_cast<double>(route_stats.sweeps));
+    counter("uvppd_route_tracked", "peers currently published by this node",
+            static_cast<double>(session_route_->live()));
   }
   counter("uvppd_rate_limited", "frames rejected by the guard",
           static_cast<double>(impl_->rate_limited.load(std::memory_order_relaxed)));

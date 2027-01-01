@@ -3306,6 +3306,57 @@ impl，而不是 UAF。
 （受 `shutdown_grace` 约束），所以测试若不调 `Stop()` 就直接销毁 daemon，会泄漏一个 daemon
 （而不是写坏内存）。
 
+### `sig:route` 写侧（`include/uvpp/signaling/session_route.h`，L9 第十九片 v7.24.1）
+
+`PushRouteResolver` 一直是只读的；这一片补的是"谁把 peer 写到 `sig:route:{peer_id}` 上"。
+
+| 类型 / 函数 | 用途 | 签名要点 |
+| --- | --- | --- |
+| `PushRouteWriter` | 最窄写端口（三个协程） | `Put(peer, node, ttl)` / `Touch(peer, node, ttl)` / `Retract(peer, node)`；后两者回 `bool` = "仍是本节点" |
+| `MemoryPushRouteWriter` | 进程内实现（写 `MemoryPushRouteResolver`） | `Create(routes)`；无 TTL，`Touch` 只核对 owner |
+| `RedisPushRouteWriter` | 生产实现（`UVPP_HAS_REDIS`） | `Put` = `SET key node PX ttl`；`Touch`/`Retract` 是 Lua CAS（`GET==node` → `PEXPIRE`/`DEL`） |
+| `PlanRoutePut/Touch/Retract` | argv 形状（单测用，不需要真 Redis） | 回 `PlannedRedisCommand`，执行前交给 `ToCommand()` |
+| `SessionRouteKeeper` | 把"注册/心跳/断开"翻译成三次写 | `Create(writer, options)`；`OnRegistered`/`OnHeartbeat`/`OnDetached`/`Sweep`/`RetractAll` |
+| `SessionRouteOptions` | 节点 id + TTL + 续期间隔 | `ttl` 必须 **大于** `refresh`（默认 60 s / 20 s），否则 `Create()` 回 `nullptr` |
+| `SessionRouteStats` | 记账 | `published`、`refreshed`、`reclaimed`、`retracted`、`retract_skipped`、`publish/refresh/retract_failures`、`throttled`、`sweeps` |
+| `SessionRouteKeeper::live()` | 本进程认为仍在线的路由条数 | 正是 `AccessRouteReconciler`（`access_drain.h`）的口径 |
+| `kSessionRouteTtl` / `kSessionRouteRefresh` | 默认 60 s / 20 s | 与 `sig:conn` 的 45 s / 15 s 刻意错开 |
+
+```cpp
+// 单机 / 单测
+auto routes  = std::make_shared<uvpp::signaling::MemoryPushRouteResolver>();
+auto writer  = uvpp::signaling::MemoryPushRouteWriter::Create(routes);
+// 生产：与 RoomRemote / PushCoordinator 读的是同一套键
+auto writer  = uvpp::signaling::RedisPushRouteWriter::Create(redis_executor);
+
+uvpp::signaling::UvppdOptions options;
+options.node_id = "sig-xa-01";
+options.push_route_writer = writer;            // 非空即启用（与 remote_rooms 可共存）
+options.route_ttl     = std::chrono::milliseconds{60'000};
+options.route_refresh = std::chrono::milliseconds{20'000};
+auto daemon = *uvpp::signaling::UvppdDaemon::Create(loop, std::move(options));
+// Start() 起 ServeDeferred()：断开收尾队列 + 到点续期扫
+```
+
+行为口径（每条都有单测）：
+
+- **注册**必写一次；写失败不记在线（对账要能看见"还没写成功"）。
+- **心跳**按 `refresh` 节流；`now < last`（时钟回退）按"该续了"处理；从未注册过的 peer 心跳会
+  顺手补一次写。
+- **被接管**（`Touch` 回 false）→ 立刻 `Put` 抢回并计 `reclaimed`：连接还活着，路由必须指着我们。
+- **断开**按 owner 删；被接管时跳过（`retract_skipped`，绝不删别人的路由）；删失败**保留**在线标记。
+- **停服** `Stop()` 排空队列后 `RetractAll()`，把本节点写下的键尽力删干净。
+- **指标**：`uvppd_route_{published,refreshed,reclaimed,retracted,retract_skipped,publish_failures,refresh_failures,retract_failures,throttled,sweeps,tracked}`。
+
+**协程写法坑（GCC 11）**：`co_await X({std::string(peer)})` 会让 GCC 11.4 报
+`internal compiler error: in build_special_member_call, at cp/call.c:10200`（报错行还落在函数右
+花括号上）。把 braced-init 落成具名容器再传即可：
+
+```cpp
+const std::vector<std::string> peers{std::string(peer_id)};
+auto resolved = co_await routes->ResolveBatch(peers);
+```
+
 ### signaling 异步幂等与防重放（`redis_media.h`，L9 第六片 v7.15.0）
 
 | 类型 | 用途 | 关键方法 |

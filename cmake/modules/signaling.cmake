@@ -22,6 +22,7 @@ set(UVPP_SIGNALING_SOURCES
   src/signaling/room_directory.cc
   src/signaling/room_remote.cc
   src/signaling/push_node_link.cc
+  src/signaling/session_route.cc
   src/signaling/uvppd_daemon.cc
 )
 
