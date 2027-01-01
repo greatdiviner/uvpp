@@ -1,3 +1,31 @@
+## 7.24.3 — 2027-01-01
+
+### 排空的第四条件接上 `sig:route` 真实在线集合（PLAN-SIGNALING §14 L9 第二十片）
+
+第十九片把 `sig:route` 写侧装好了，但排空（`AccessDrainConditions` 的四条条件）里那条
+`stale_routes` 还是空的：`UvppdDaemon::Stop()` 从没给 `AccessDrainOptions::route_reconciler`
+注入实现，于是"路由对账通过"恒为真——连接表清零就进 EMPTY，而本节点写下的 `sig:route` 键还能
+活一个 TTL（60 s）。滚动升级时对端会在这 60 s 里把扇出送到一个已经不在的节点上。
+
+- **`src/signaling/uvppd_daemon.cc`**：`Stop()` 在 `session_route_ != nullptr` 时把
+  `drain.route_reconciler` 接成 `[keeper]{ return keeper->live(); }`（`SessionRouteKeeper::live()`
+  就是"本进程认为仍在线/仍写着的路由条数"，正是 `access_drain.h` 对这个端口的定义）。
+  于是排空顺序变成：发 `MigrateNotify` → 连接关闭 → `on_closed` 入队 → 收尾协程按 owner 删键
+  → `live()` 归零 → 才允许进 EMPTY。`Stop()` 末尾的 `RetractAll()` 退化成兜底（接管跳过等
+  边角），不再是唯一手段。
+- **两条新指标**：`uvppd_drain_stale_routes`（上次排空结束时仍指向本节点的路由条数）、
+  `uvppd_drain_route_errors`（对账报错的排空次数）。
+- **"删不掉"必须显式失败，不能假装干净**：`Retract` 一直失败（Redis 抖动/主从切换）时
+  `live()` 不会归零，排空按 `deadline` 判 `timed_out`，报告里 `remaining.stale_routes >= 1`、
+  `emptied == false`。这条是**故意**的：宁可让滚动升级卡住并报警，也不要在路由表里留一堆
+  "我以为已经删了"的键。
+- **测试**：`tests/unit/signaling/test_uvppd_rooms.cc` 新增 2 项——正常收尾（`emptied`、
+  `stale_routes == 0`、键真的没了、指标为 0）与删不掉（`timed_out`、`stale_routes >= 1`、
+  `retract_failures >= 1`、指标非 0）。默认树 **1431 / 0**、`UVPP_REDIS=ON` 树 **1552 / 0**。
+- **未做**：`sig:route` 与 `sig:conn` 的注册事务合成一次 pipeline/MULTI（现在两条独立命令、
+  各自 TTL，仍存在"路由生效但租约没生效"的窗口）、Redis 侧房间数上限、故障注入矩阵、
+  `docs/RUNBOOK-PCDN.md`、§14.8 QUIC 服务端后端选型。
+
 ## 7.24.1 — 2027-01-01
 
 ### `sig:route:{peer_id}` 写侧 + daemon 装配（PLAN-SIGNALING §14 L9 第十九片）

@@ -65,6 +65,10 @@ struct UvppdDaemon::Impl {
   std::atomic<std::uint64_t> room_fanout_dropped{0};
   std::atomic<std::uint64_t> room_fanout_offline{0};
   std::atomic<std::uint64_t> room_fanout_over_cap{0};
+  /// 上一次排空结束时仍指向本节点的路由条数（`sig:route` 对账口径）。
+  std::atomic<std::size_t> drain_stale_routes{0};
+  /// 排空期路由对账报错的次数（保守保持 DRAINING，不让"对不上"被当成"干净"）。
+  std::atomic<std::uint64_t> drain_route_errors{0};
   std::atomic<std::uint64_t> rate_limited{0};
   std::atomic<std::uint64_t> guard_server_limited{0};
   std::atomic<std::uint64_t> guard_tenant_limited{0};
@@ -264,11 +268,21 @@ Task<Result<AccessDrainReport>> UvppdDaemon::Stop(std::string reason) {
   AccessDrainOptions drain = options_.drain;
   drain.reason = std::move(reason);
   drain.stop_after_empty = true;
+  // 排空条件里的"仍指向本节点的路由条数"接上 `sig:route` 写侧的真实在线集合：
+  // 连接关掉 → 收尾协程按 owner 删键 → `live()` 归零，排空才算真的干净。
+  // 不接的话排空只看连接表，键可能比连接多活一个 TTL（滚动升级时对端会往死地址扇出）。
+  if (session_route_ != nullptr && !drain.route_reconciler) {
+    std::shared_ptr<SessionRouteKeeper> keeper = session_route_;
+    drain.route_reconciler = [keeper]() -> Result<std::size_t> { return keeper->live(); };
+  }
 
   auto drained = co_await AccessDrainer::Drain(*access_, lifecycle_, drain);
   signals_.Stop();
   if (push_inbox_ != nullptr) push_inbox_->Stop();
   if (!drained) co_return Error(drained.error());
+  impl_->drain_stale_routes.store(drained->remaining.stale_routes, std::memory_order_relaxed);
+  impl_->drain_route_errors.fetch_add(drained->route_reconcile_errors,
+                                      std::memory_order_relaxed);
 
   auto shutdown = co_await access_->Shutdown(options_.shutdown_grace);
   if (!shutdown) co_return Error(shutdown.error());
@@ -1054,6 +1068,10 @@ std::string UvppdDaemon::MetricsText() const {
     counter("uvppd_route_tracked", "peers currently published by this node",
             static_cast<double>(session_route_->live()));
   }
+  counter("uvppd_drain_stale_routes", "sig:route keys still pointing here after the last drain",
+          static_cast<double>(impl_->drain_stale_routes.load(std::memory_order_relaxed)));
+  counter("uvppd_drain_route_errors", "drains where sig:route reconcile returned an error",
+          static_cast<double>(impl_->drain_route_errors.load(std::memory_order_relaxed)));
   counter("uvppd_rate_limited", "frames rejected by the guard",
           static_cast<double>(impl_->rate_limited.load(std::memory_order_relaxed)));
   counter("uvppd_guard_limited_server", "server-tier rate limit hits",

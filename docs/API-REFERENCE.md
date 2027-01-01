@@ -3347,6 +3347,10 @@ auto daemon = *uvpp::signaling::UvppdDaemon::Create(loop, std::move(options));
 - **断开**按 owner 删；被接管时跳过（`retract_skipped`，绝不删别人的路由）；删失败**保留**在线标记。
 - **停服** `Stop()` 排空队列后 `RetractAll()`，把本节点写下的键尽力删干净。
 - **指标**：`uvppd_route_{published,refreshed,reclaimed,retracted,retract_skipped,publish_failures,refresh_failures,retract_failures,throttled,sweeps,tracked}`。
+- **排空对账（v7.24.3）**：`Stop()` 自动把 `AccessDrainOptions::route_reconciler` 接成
+  `SessionRouteKeeper::live()`——`stale_routes == 0` 才允许进 EMPTY。`Retract` 一直失败时
+  `live()` 不归零，排空按 `deadline` 判 `timed_out`、`remaining.stale_routes >= 1`（**不会**
+  假装干净）；对应指标 `uvppd_drain_stale_routes` / `uvppd_drain_route_errors`。
 
 **协程写法坑（GCC 11）**：`co_await X({std::string(peer)})` 会让 GCC 11.4 报
 `internal compiler error: in build_special_member_call, at cp/call.c:10200`（报错行还落在函数右

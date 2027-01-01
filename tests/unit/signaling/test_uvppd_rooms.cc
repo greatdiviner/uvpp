@@ -39,7 +39,9 @@ using uvpp::Task;
 using uvpp::signaling::MemoryAccessPeerAuthenticator;
 using uvpp::signaling::MemoryBus;
 using uvpp::signaling::MemoryPushRouteResolver;
+using uvpp::signaling::AccessDrainReport;
 using uvpp::signaling::MemoryPushRouteWriter;
+using uvpp::signaling::PushRouteWriter;
 using uvpp::signaling::MemoryRoomDirectory;
 using uvpp::signaling::UvppdRemoteRooms;
 using uvpp::signaling::UvppdDaemon;
@@ -550,6 +552,187 @@ UVPP_TEST(uvppd_rooms, register_writes_sig_route_and_disconnect_retracts_it) {
 
   thread.RunInLoopSync([&]() { (void)Spawn(thread.loop(), ShutdownLocalDaemon(daemon)); });
   CHECK_TRUE(uvpp_test::WaitFor([&]() { return daemon->access().stats().active == 0; }));
+  thread.Stop();
+  thread.Join();
+}
+
+
+// ---------------------------------------------------------------------------
+// 排空对账（L9 第二十片）：`Stop()` 的 `stale_routes` 用 `sig:route` 写侧的真实在线集合
+// ---------------------------------------------------------------------------
+
+/// 删不掉的写侧：模拟"Redis 抖动/主从切换"时 `Retract` 一直失败。
+/// 预期是排空**等不到** `stale_routes == 0`，按 deadline 判 `timed_out`，而不是假装干净。
+class StubbornRouteWriter final : public PushRouteWriter {
+ public:
+  bool fail_retract = false;
+  std::shared_ptr<MemoryPushRouteResolver> routes = std::make_shared<MemoryPushRouteResolver>();
+
+  Task<Result<void>> Put(std::string_view peer_id, std::string_view node_id,
+                         std::chrono::milliseconds) override {
+    routes->SetRoute(std::string(peer_id), std::string(node_id));
+    co_return Result<void>{};
+  }
+  Task<Result<bool>> Touch(std::string_view peer_id, std::string_view node_id,
+                           std::chrono::milliseconds) override {
+    const std::vector<std::string> peers{std::string(peer_id)};
+    auto resolved = co_await routes->ResolveBatch(peers);
+    if (!resolved) co_return Error(resolved.error());
+    const auto it = resolved->find(std::string(peer_id));
+    const bool same = it != resolved->end() && it->second.node_id == node_id;
+    co_return same;
+  }
+  Task<Result<bool>> Retract(std::string_view peer_id, std::string_view node_id) override {
+    if (fail_retract) co_return Error(UV_EIO);
+    const std::vector<std::string> peers{std::string(peer_id)};
+    auto resolved = co_await routes->ResolveBatch(peers);
+    if (!resolved) co_return Error(resolved.error());
+    const auto it = resolved->find(std::string(peer_id));
+    if (it == resolved->end() || it->second.node_id != node_id) co_return false;
+    co_return routes->RemoveRoute(peer_id);
+  }
+};
+
+struct StopOutcome {
+  std::atomic<int> done{0};
+  std::atomic<int> status{0};
+  AccessDrainReport report{};
+};
+
+Task<void> RunDaemonStop(std::shared_ptr<UvppdDaemon> daemon, StopOutcome* state) {
+  auto drained = co_await daemon->Stop("test drain");
+  if (!drained) {
+    state->status = drained.error();
+    state->done = 1;
+    co_return;
+  }
+  state->report = *drained;
+  state->status = 0;
+  state->done = 1;
+  co_return;
+}
+
+/// 建一个"只配路由写侧"的 daemon（无房间），起停都由调用方负责。
+bool CreateRouteDaemon(LoopThread* thread, const UvppdOptions& options,
+                       std::shared_ptr<UvppdDaemon>* out) {
+  return thread->RunInLoopSync([&]() {
+    auto authenticator = std::make_shared<MemoryAccessPeerAuthenticator>();
+    authenticator->AddPeer("peer-r", "cred-r");
+    auto created = UvppdDaemon::Create(thread->loop(), options, authenticator);
+    CHECK_TRUE(static_cast<bool>(created));
+    if (created) *out = *created;
+  });
+}
+
+UVPP_TEST(uvppd_rooms, stop_waits_for_sig_route_to_reconcile_before_empty) {
+  LoopThread thread("uvpp.app.uvppd.drain_route");
+  CHECK_EQ(thread.Start(), 0);
+
+  auto routes = std::make_shared<MemoryPushRouteResolver>();
+  auto writer = MemoryPushRouteWriter::Create(routes);
+  UvppdOptions options = BaseOptions();
+  options.enable_rooms = false;
+  options.push_route_writer = writer;
+  options.shutdown_grace = 1s;
+  options.drain.poll = 10ms;
+  options.drain.deadline_after = 3s;
+
+  std::shared_ptr<UvppdDaemon> daemon;
+  CHECK_TRUE(CreateRouteDaemon(&thread, options, &daemon));
+  CHECK_TRUE(daemon != nullptr);
+  thread.RunInLoopSync([&]() {
+    (void)Spawn(thread.loop(), [](std::shared_ptr<UvppdDaemon> self) -> Task<void> {
+      (void)co_await self->Start();
+      co_return;
+    }(daemon));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return daemon->health().serving; }));
+
+  // 一条真连接注册 → 路由写进去。
+  auto pair = MockStream::CreatePair(thread.loop());
+  thread.RunInLoopSync([&]() {
+    (void)Spawn(thread.loop(), daemon->AcceptStream(w::TransportType::kTlsTcp, pair.server));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return daemon->access().stats().active == 1; }));
+  auto state = std::make_shared<ClientState>();
+  auto decoder = std::make_shared<w::FrameDecoder>(w::TransportType::kTlsTcp);
+  thread.RunInLoopSync([state, decoder, &pair, &thread]() {
+    (void)Spawn(thread.loop(),
+                RegisterOnly(pair.client, "peer-r", "cred-r", decoder.get(), state.get()));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return state->done.load() == 1; }));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return routes->size() == 1; }));
+
+  // 排空必须等到这条路由被自己删掉才进 EMPTY：`stale_routes == 0` 是条件之一。
+  auto outcome = std::make_shared<StopOutcome>();
+  thread.RunInLoopSync([outcome, &thread, &daemon]() {
+    (void)Spawn(thread.loop(), RunDaemonStop(daemon, outcome.get()));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return outcome->done.load() == 1; }, 10s));
+  CHECK_EQ(outcome->status.load(), 0);
+  const AccessDrainReport& report = outcome->report;
+  CHECK_TRUE(report.emptied);
+  CHECK_FALSE(report.timed_out);
+  CHECK_FALSE(report.route_reconcile_failed);
+  CHECK_EQ(report.remaining.stale_routes, std::size_t{0});
+  CHECK_EQ(routes->size(), std::size_t{0});
+  CHECK_TRUE(daemon->MetricsText().find("uvppd_drain_stale_routes 0") != std::string::npos);
+
+  thread.Stop();
+  thread.Join();
+}
+
+UVPP_TEST(uvppd_rooms, stop_times_out_and_reports_stale_routes_when_retract_keeps_failing) {
+  LoopThread thread("uvpp.app.uvppd.drain_route_fail");
+  CHECK_EQ(thread.Start(), 0);
+
+  auto writer = std::make_shared<StubbornRouteWriter>();
+  UvppdOptions options = BaseOptions();
+  options.enable_rooms = false;
+  options.push_route_writer = writer;
+  options.shutdown_grace = 500ms;
+  options.drain.poll = 10ms;
+  options.drain.deadline_after = 300ms;
+
+  std::shared_ptr<UvppdDaemon> daemon;
+  CHECK_TRUE(CreateRouteDaemon(&thread, options, &daemon));
+  thread.RunInLoopSync([&]() {
+    (void)Spawn(thread.loop(), [](std::shared_ptr<UvppdDaemon> self) -> Task<void> {
+      (void)co_await self->Start();
+      co_return;
+    }(daemon));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return daemon->health().serving; }));
+
+  auto pair = MockStream::CreatePair(thread.loop());
+  thread.RunInLoopSync([&]() {
+    (void)Spawn(thread.loop(), daemon->AcceptStream(w::TransportType::kTlsTcp, pair.server));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return daemon->access().stats().active == 1; }));
+  auto state = std::make_shared<ClientState>();
+  auto decoder = std::make_shared<w::FrameDecoder>(w::TransportType::kTlsTcp);
+  thread.RunInLoopSync([state, decoder, &pair, &thread]() {
+    (void)Spawn(thread.loop(),
+                RegisterOnly(pair.client, "peer-r", "cred-r", decoder.get(), state.get()));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return state->done.load() == 1; }));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return daemon->session_route()->live() == 1; }));
+
+  writer->fail_retract = true;  // Redis 删不动了
+  auto outcome = std::make_shared<StopOutcome>();
+  thread.RunInLoopSync([outcome, &thread, &daemon]() {
+    (void)Spawn(thread.loop(), RunDaemonStop(daemon, outcome.get()));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return outcome->done.load() == 1; }, 10s));
+  CHECK_EQ(outcome->status.load(), 0);
+  const AccessDrainReport& report = outcome->report;
+  // 排空**不该**假装干净：路由删不掉就按 deadline 判超时，并把残留如实报出来。
+  CHECK_TRUE(report.timed_out);
+  CHECK_FALSE(report.emptied);
+  CHECK_GE(report.remaining.stale_routes, std::size_t{1});
+  CHECK_GE(daemon->session_route()->stats().retract_failures, std::uint64_t{1});
+  CHECK_TRUE(daemon->MetricsText().find("uvppd_drain_stale_routes 0") == std::string::npos);
+
   thread.Stop();
   thread.Join();
 }

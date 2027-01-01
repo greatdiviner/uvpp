@@ -6748,3 +6748,23 @@ teardown 也必须 `Stop()` + `Join()`——`LoopThread::Stop()` 从不同步等
 `internal compiler error: in build_special_member_call, at cp/call.c:10200`，而且报错行落在函数
 **右花括号**上，看上去像返回值转换的问题（先怀疑过 `co_return bool` → `Result<bool>`，改了两轮
 才发现与返回值无关）。实参落成具名容器即解：`const std::vector<std::string> peers{...};`。
+
+### L9 第二十片：排空的第四条件是集群事实，必须接真端口（v7.24.3）
+
+`AccessDrainConditions` 的四条里，`connections` / `queue_frames` / `queue_bytes` / `ack_pending`
+都是本地能看到的事实；只有 `stale_routes`（仍指向本节点的路由条数）是**集群**事实，只能问
+`sig:route`。第十九片把写侧做好之后，这条条件仍然是空的——`route_reconciler` 没人注入，
+`EvaluateDrainConditions()` 把"没有对账端口"当成"对账通过"。于是"排空完成"只等于"本进程没
+连接了"，不等于"别的节点不再把帧扇给我们"。TTL（60 s）就是这段窗口的长度，滚动升级时它对端
+来说是"往一个刚下线的节点扇 60 秒"。
+
+接法刻意做成一行：`drain.route_reconciler = [keeper]{ return keeper->live(); }`。
+它不查 Redis、不 ping、不重试——`live()` 是 `SessionRouteKeeper` 自己维护的"本进程认为仍写着
+的路由集合"，而它只在三种情况下减少：`OnDetached` 按 owner 删成功、`RetractAll()` 成功、
+写失败时压根没加进去。换句话说，**对账问的是"我们自己认不认账"，不是"Redis 现在怎么说"**：
+后者会把每一次 Redis 抖动都变成排空卡死，前者只在"我们确实还留着键"时卡。
+
+删不掉就必须显式超时，而不是跳过：`Retract` 失败 → `live()` 不归零 → 条件不满足 → 到
+`deadline` 判 `timed_out` 并如实报 `remaining.stale_routes`。把"删不掉"当"删掉了"，后果是
+滚动升级在路由表还指着本节点时就把节点摘掉，对端扇出静默落到空处——这种失败没有任何报错，
+只有丢包。所以这条片子的验收标准不是"排空变快"，而是"排空不会再在错误的前提下宣告成功"。

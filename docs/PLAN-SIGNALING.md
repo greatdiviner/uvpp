@@ -1422,3 +1422,21 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   各自 TTL 会有"路由生效但租约没生效"的窗口），然后才是 §14 L9 剩下的故障注入矩阵
   （kill -9 / Redis 主从切换 / 滚动升级零感知）、跨机 `race_ms` 与 `docs/RUNBOOK-PCDN.md`；
   §14.8 的 QUIC 服务端后端选型仍待拍板。
+
+**L9 第二十片落地记录（v7.24.3）**
+
+- 交付：`Stop()` 给 `AccessDrainOptions::route_reconciler` 注入 `SessionRouteKeeper::live()`；
+  两条指标 `uvppd_drain_stale_routes` / `uvppd_drain_route_errors`；2 项排空对账用例。
+- **为什么必须接这一条**：排空四条件里 `connections` / `queue_*` / `ack_pending` 都是**本地**
+  事实，只有 `stale_routes` 是**集群**事实。不接它，"排空完成"只证明本进程没连接了，不证明
+  别的节点不会继续把帧扇给这个已经不在的 peer——第十九片的 TTL（60 s）正是这个窗口的长度。
+- **为什么删不掉要判超时而不是跳过**：`Retract` 失败意味着键还在，`live()` 不会归零。此时若
+  直接进 EMPTY，滚动升级会在"路由表还有我们的地址"的情况下摘掉节点，对端的扇出会静默落到
+  空处。宁可 `timed_out` + 指标报警，让人工决定是重试还是强摘——这也是 `AccessDrainReport`
+  里 `timed_out` / `remaining` / `route_reconcile_errors` 三个字段存在的意义。
+- **`RetractAll()` 降级为兜底**：正常路径现在由 `OnDetached` 逐条按 owner 删，`RetractAll()`
+  只处理"连接被新连接接管后旧断开事件被跳过"这类边角。两者都在 `Stop()` 里，且都在
+  `peer_detach_closed_` 之后。
+- **下一片**：`sig:route` 与 `sig:conn` 的注册合成一次 pipeline/MULTI（把"路由生效但租约没
+  生效"的窗口压到 0），然后才是故障注入矩阵（kill -9 / 主从切换 / 滚动升级零感知）、跨机
+  `race_ms`、`docs/RUNBOOK-PCDN.md`；§14.8 QUIC 后端选型仍待拍板。
