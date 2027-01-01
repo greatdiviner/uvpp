@@ -1,3 +1,36 @@
+## 7.24.7 — 2027-01-02
+
+### 故障注入矩阵补齐两格：写路由失败只降级、成员没有路由走 offline（PLAN-SIGNALING §14 L9 第二十四片）
+
+两格都围绕同一句契约：**`sig:route` 是加速器，不是准入**。它决定"能不能跨节点扇到"，
+不决定"这条连接还活着吗"。
+
+第一格 `uvppd_rooms.route_write_failure_degrades_routing_but_keeps_the_session`：
+
+- 写侧 `Put` 一直失败（模拟 Redis 不可写），会话**不能**被踢：`connections_active == 1`；
+- keeper 也不能假装写过：`live() == 0`、`uvppd_route_tracked 0`、`publish_failures >= 1`；
+- Redis 恢复后，**下一次心跳**就把路由补回来（`live() == 1`、`routes->size() == 1`），
+  且期间心跳照常回 `kHeartbeatResponse`——会话没断过。
+
+这条如果破了，一次 Redis 抖动就会变成"全网断线重连"。反过来的错法是把失败当成功记账：
+`live()` 涨上去而键不存在，排空就会误判自己干净，正是第十九片立这道账的原因。
+
+第二格 `uvppd_remote_rooms.announce_to_a_member_without_route_reports_offline`：
+
+- 房间成员所在的节点已经没了（路由被 TTL 清掉 / 节点猝死且没人 `Retract`）；
+- 扇出必须安静地降级：`announce` 仍回 `kAck` 且 `members=2 / delivered=0`，
+  `uvppd_remote_room_fanout_offline == 1`、`fanout_delivered == 0`、`push_frames_sent == 0`；
+- 关键在最后一条：查不到路由时**不许**猜一个地址发出去。"发错地方"比"没发"更难查，
+  因为它会在别人的收件箱里留下无从解释的帧。
+
+**两格合起来的判据**：写不进去 → 自己降级；读不到 → 安静跳过。两条都不许"报错给发送方"，
+因为发送方此时没有任何可做的动作，把错误丢回去只会让它重试、放大故障。
+
+- 全量：默认树 **1436 / 0**、`UVPP_REDIS=ON` 树 **1561 / 0**。
+- **未做**：kill -9 的真实进程级注入（现用"写侧永不删键"模拟残留，属假件）；
+  主从切换的写侧全失败历程已由上一条覆盖判定，但**没有**假的 Sentinel 拓扑；
+  `Retract` + `sig:conn` 释放仍是两条独立脚本；Redis 侧房间数上限；跨机 `race_ms`；§14.8 QUIC 选型。
+
 ## 7.24.6 — 2027-01-02
 
 ### 故障注入矩阵第一格：滚动重启一个节点，另一个节点上的 peer 零感知（PLAN-SIGNALING §14 L9 第二十三片）

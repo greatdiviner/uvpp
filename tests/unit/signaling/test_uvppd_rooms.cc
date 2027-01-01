@@ -566,10 +566,12 @@ UVPP_TEST(uvppd_rooms, register_writes_sig_route_and_disconnect_retracts_it) {
 class StubbornRouteWriter final : public PushRouteWriter {
  public:
   bool fail_retract = false;
+  bool fail_put = false;
   std::shared_ptr<MemoryPushRouteResolver> routes = std::make_shared<MemoryPushRouteResolver>();
 
   Task<Result<void>> Put(std::string_view peer_id, std::string_view node_id,
                          std::chrono::milliseconds) override {
+    if (fail_put) co_return Error(UV_EIO);
     routes->SetRoute(std::string(peer_id), std::string(node_id));
     co_return Result<void>{};
   }
@@ -738,6 +740,104 @@ UVPP_TEST(uvppd_rooms, stop_times_out_and_reports_stale_routes_when_retract_keep
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// 故障注入矩阵 第二格：写路由失败只降级扇出，不断会话
+// ---------------------------------------------------------------------------
+//
+// `sig:route` 是加速器不是准入：Redis 写不进去时，跨节点扇出会退化成本地/offline，
+// 但**正在服务的连接不能被踢**。这条如果破了，一次 Redis 抖动就会变成"全网断线重连"。
+// 同时要证明恢复后能自愈：下一次心跳会重新写一次（keeper 里"没 tracked 就重新注册"）。
+
+Task<void> SendHeartbeatAndReadReply(std::shared_ptr<Stream> client, w::FrameDecoder* decoder,
+                                     ClientState* st) {
+  w::HeartbeatRequest request;
+  request.client_time_ms = 1234;
+  auto payload = w::EncodeHeartbeatRequest(request);
+  if (!payload) {
+    st->status = payload.error();
+    st->done = 1;
+    co_return;
+  }
+  auto packet = BasePacket(PacketType::kHeartbeatRequest, "hb-1", 7);
+  packet.payload = *payload;
+  auto sent = co_await Send(client, packet);
+  if (!sent) {
+    st->status = sent.error();
+    st->done = 1;
+    co_return;
+  }
+  auto reply = co_await ReadPacket(client, decoder, 10s);
+  if (!reply) {
+    st->status = reply.error();
+    st->done = 1;
+    co_return;
+  }
+  st->register_type = static_cast<int>(reply->header.type);  // 复用字段：记回包类型
+  st->done = 1;
+  co_return;
+}
+
+UVPP_TEST(uvppd_rooms, route_write_failure_degrades_routing_but_keeps_the_session) {
+  LoopThread thread("uvpp.app.uvppd.route_write_fail");
+  CHECK_EQ(thread.Start(), 0);
+
+  auto writer = std::make_shared<StubbornRouteWriter>();
+  writer->fail_put = true;  // 模拟 Redis 写不进去
+  UvppdOptions options = BaseOptions();
+  options.enable_rooms = false;
+  options.push_route_writer = writer;
+  options.shutdown_grace = 200ms;
+
+  std::shared_ptr<UvppdDaemon> daemon;
+  CHECK_TRUE(CreateRouteDaemon(&thread, options, &daemon));
+  thread.RunInLoopSync([&]() {
+    (void)Spawn(thread.loop(), [](std::shared_ptr<UvppdDaemon> self) -> Task<void> {
+      (void)co_await self->Start();
+      co_return;
+    }(daemon));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return daemon->health().serving; }));
+
+  auto pair = MockStream::CreatePair(thread.loop());
+  thread.RunInLoopSync([&]() {
+    (void)Spawn(thread.loop(), daemon->AcceptStream(w::TransportType::kTlsTcp, pair.server));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return daemon->access().stats().active == 1; }));
+  auto state = std::make_shared<ClientState>();
+  auto decoder = std::make_shared<w::FrameDecoder>(w::TransportType::kTlsTcp);
+  thread.RunInLoopSync([state, decoder, &pair, &thread]() {
+    (void)Spawn(thread.loop(),
+                RegisterOnly(pair.client, "peer-r", "cred-r", decoder.get(), state.get()));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return state->done.load() == 1; }));
+  CHECK_EQ(state->status.load(), 0);
+
+  // 关键断言：写路由失败**没有**踢掉会话，也没把 peer 记成"我写过了"。
+  CHECK_EQ(daemon->access().stats().active, std::size_t{1});
+  CHECK_EQ(daemon->session_route()->live(), std::size_t{0});
+  CHECK_GE(daemon->session_route()->stats().publish_failures, std::uint64_t{1});
+  CHECK_TRUE(daemon->MetricsText().find("uvppd_route_publish_failures ") != std::string::npos);
+  CHECK_TRUE(daemon->MetricsText().find("uvppd_route_tracked 0") != std::string::npos);
+
+  // Redis 恢复：下一次心跳重新写一次就追上（keeper 的"没 tracked 就重新注册"）。
+  writer->fail_put = false;
+  auto beat = std::make_shared<ClientState>();
+  thread.RunInLoopSync([beat, decoder, &pair, &thread]() {
+    (void)Spawn(thread.loop(), SendHeartbeatAndReadReply(pair.client, decoder.get(), beat.get()));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return beat->done.load() == 1; }));
+  CHECK_EQ(beat->status.load(), 0);
+  CHECK_EQ(beat->register_type, static_cast<int>(PacketType::kHeartbeatResponse));
+  // 心跳照样回包（会话没断），恢复后路由也真的写回来了。
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return daemon->session_route()->live() == 1; }));
+  CHECK_EQ(writer->routes->size(), std::size_t{1});
+
+  thread.RunInLoopSync([&]() { (void)Spawn(thread.loop(), daemon->Stop("test over")); });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return daemon->pending_peer_detach() == 0; }));
+  thread.Stop();
+  thread.Join();
+}
 
 UVPP_TEST(uvppd_remote_rooms, announce_reaches_a_peer_on_another_node) {
   RemoteHarness harness;
@@ -934,6 +1034,54 @@ UVPP_TEST(uvppd_remote_rooms, restarting_node_a_never_disturbs_peer_on_node_b) {
   CHECK_EQ(state_b_after->deliver_target, std::string("peer-b"));
   // 再确认一次：node-b 的连接从头到尾没被换过（不是"断掉又连上"）。
   CHECK_EQ(harness.daemon_b->access().stats().active, std::size_t{1});
+
+  TearDownRemote(&harness);
+}
+
+// ---------------------------------------------------------------------------
+// 故障注入矩阵 第三格：房间成员的节点已经没了（路由被 TTL 清掉 / 节点猝死）
+// ---------------------------------------------------------------------------
+//
+// 这时扇出**必须**安静地降级成 offline 并照常回 Ack：卡住或报错都会让发送方挂在这里，
+// 而它其实没有任何可做的动作。判据是 `uvppd_remote_room_fanout_offline` 涨、
+// `delivered=0`、且 announce 仍然拿到 Ack。
+
+UVPP_TEST(uvppd_remote_rooms, announce_to_a_member_without_route_reports_offline) {
+  RemoteHarness harness;
+  if (!StartRemoteHarness(&harness)) {
+    TearDownRemote(&harness);
+    return;
+  }
+
+  auto decoder_b = std::make_shared<w::FrameDecoder>(w::TransportType::kTlsTcp);
+  harness.thread.RunInLoopSync([decoder_b, &harness]() {
+    (void)Spawn(harness.thread.loop(),
+                JoinAndMaybeAnnounce(harness.b.client, "peer-b", "cred-b", decoder_b.get(),
+                                     harness.state_b.get(), std::string()));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return harness.state_b->joined.load() == 1; }));
+  CHECK_EQ(harness.state_b->join_code, 0u);
+
+  // peer-b 所在的节点"消失"：路由被 TTL 清掉（或它被 kill -9 之后没人删）。
+  CHECK_TRUE(harness.routes->RemoveRoute("peer-b"));
+
+  auto decoder_a = std::make_shared<w::FrameDecoder>(w::TransportType::kTlsTcp);
+  harness.thread.RunInLoopSync([decoder_a, &harness]() {
+    (void)Spawn(harness.thread.loop(),
+                JoinAndMaybeAnnounce(harness.a.client, "peer-a", "cred-a", decoder_a.get(),
+                                     harness.state_a.get(), std::string("orphan")));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return harness.state_a->done.load() == 1; }));
+  CHECK_EQ(harness.state_a->status.load(), 0);
+  CHECK_EQ(harness.state_a->announce_type, static_cast<int>(PacketType::kAck));
+  CHECK(harness.state_a->announce_message.find("members=2") != std::string::npos);
+  CHECK(harness.state_a->announce_message.find("delivered=0") != std::string::npos);
+
+  const std::string metrics = harness.daemon_a->MetricsText();
+  CHECK(metrics.find("uvppd_remote_room_fanout_offline 1") != std::string::npos);
+  CHECK(metrics.find("uvppd_remote_room_fanout_delivered 0") != std::string::npos);
+  // 没有往任何节点发帧——"查不到路由"不该变成"发到一个猜出来的地址"。
+  CHECK(metrics.find("uvppd_push_frames_sent 0") != std::string::npos);
 
   TearDownRemote(&harness);
 }

@@ -3320,6 +3320,7 @@ impl，而不是 UAF。
 | `SessionRouteOptions` | 节点 id + TTL + 续期间隔 | `ttl` 必须 **大于** `refresh`（默认 60 s / 20 s），否则 `Create()` 回 `nullptr` |
 | `SessionRouteStats` | 记账 | `published`、`refreshed`、`reclaimed`、`retracted`、`retract_skipped`、`publish/refresh/retract_failures`、`throttled`、`sweeps` |
 | `SessionRouteKeeper::live()` | 本进程认为仍在线的路由条数 | 正是 `AccessRouteReconciler`（`access_drain.h`）的口径 |
+| `PushRouteWriter::Put` 失败语义 | **只降级扇出，不影响会话** | 失败必须不计入 `live()`；下一次 `OnHeartbeat`（未 tracked）会重试 `Put`，因此实现方不必自带重试队列 |
 | `kSessionRouteTtl` / `kSessionRouteRefresh` | 默认 60 s / 20 s | 与 `sig:conn` 的 45 s / 15 s 刻意错开 |
 
 ```cpp

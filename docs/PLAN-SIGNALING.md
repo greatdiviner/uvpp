@@ -1493,3 +1493,17 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 - **下一片**：kill -9 的自动化注入（用一个"永不删键的写侧"模拟残留 + 按 TTL 让它过期，
   断言对端在窗口内走 offline 而不是卡住）、Redis 主从切换的假件化（写侧在 N 秒内全失败，
   断言排空判 `timed_out` 且指标如实），然后跨机 `race_ms`、§14.8 QUIC 选型。
+
+**L9 第二十四片落地记录（v7.24.7）**
+
+- 交付：两格用例——`uvppd_rooms.route_write_failure_degrades_routing_but_keeps_the_session`、
+  `uvppd_remote_rooms.announce_to_a_member_without_route_reports_offline`。
+- **为什么这两格放一起**：它们分别是"写侧失败"和"读侧缺失"，共同守住同一句契约
+  （路由是加速器不是准入）。只做其中一格，很容易写成"失败了就报错/就断开"——
+  那是一半正确：写不进去该降级，读不到该静默跳过，两者都不该让发送方看见错误。
+- **这一片真的抓到了什么**：第一格的写法逼出一个顺序问题——`fail_put` 只能让 `Put` 失败，
+  不能顺手把 `live()` 记上去。于是用例显式断言 `live() == 0` 与 `uvppd_route_tracked 0`，
+  **同时**断言 `connections_active == 1`：把"失败当成功记账"和"失败就踢线"两种错法一次挡住。
+- **下一片**：kill -9 的真进程级注入（起真 `uvppd` 子进程、`SIGKILL` 它、观察对端在
+  TTL 窗口内走 offline），补上本片用假件替代的那部分；然后是 `Retract` + `sig:conn`
+  释放合成一条脚本、跨机 `race_ms`、§14.8 QUIC 后端选型（仍待拍板）。
