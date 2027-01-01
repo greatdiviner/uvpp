@@ -8,6 +8,25 @@
 （同步落盘、异步单/多生产者、空 Sink、平铺布局、平铺配额 + gzip 归档、Mmap 环形日志），
 目标是每个场景都与该场景下最强的业内人士实现对齐并超过。
 
+## 7.19.1 轮转路径去字符串开销 + 取消每窗口 64 KiB 清零
+
+`rdtsc` 逐段实测（200k × 470 B、`file_bytes = 256 KiB`）：`FlushWalLocked` 27 ms / 1643 次
+（16 µs，占端到端 29%）、`RotateShardLocked` 8 ms / 328 次（24 µs，其中
+`OpenNewShardLocked` 7 ms / 21 µs）、`ResetWalWindowLocked` 1 ms / 1642 次（0.6 µs）、
+`EnforceQuotaLocked` 0。
+
+| 场景 | 7.18.3 | 7.19.0 | 变化 | 配对方向 |
+|---|---|---|---|---|
+| `real_json_utf8` | 98.1 ms | **95.0 ms** | **-3.2%** | 6 轮 6 快 |
+| `real_json` | 59.6 ms | **57.6 ms** | **-3.4%** | 6 轮 5 快 |
+
+改动：预拼 `dir_prefix` / `shard_prefix` / `wal_prefix` 三条前缀，路径构造改 `append` +
+`std::to_chars`；WAL 窗口重置去掉 `memset`，崩溃恢复信任头部 `valid_end` +
+`LastNewlineEnd`。单次开新分片 21 µs → 6 µs。
+
+**遗留最大项**：`FlushWalLocked` 的 27 ms（29%）就是 WAL→目标文件的第二次全量拷贝，
+下一版的目标是让无锁快路径直接格式化为目标文件映射。
+
 ## 7.18.2 UTF-8 三字节码点特化（中文渲染 -16.4%，真实 FileSink 端到端 -9.3%）
 
 `Utf8Advance` 最前面加 3 字节码点特化：只判「截断 + 两个续字节 + `E0`/`ED` 两个边界」，

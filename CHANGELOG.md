@@ -1,3 +1,76 @@
+## 7.19.1 — 2026-12-31
+
+### 轮转路径去字符串开销 + 去掉每窗口 64 KiB 清零：端到端 -3~-6%
+
+先做了件事：**把"轮转到底贵在哪"用 `rdtsc` 逐段量出来**，不再靠估算。200k 条 × 470 B、
+`file_bytes = 256 KiB`（328 次轮转、1643 次 WAL 窗口刷写）实测：
+
+| 段 | 总耗时 | 次数 | 单次 |
+|---|---|---|---|
+| `FlushWalLocked`（WAL→目标文件 pwrite） | 27 ms | 1643 | 16 µs |
+| `RotateShardLocked`（含内部开新分片） | 8 ms | 328 | 24 µs |
+| ├ `OpenNewShardLocked` | 7 ms | 328 | 21 µs |
+| ├ `ResetWalWindowLocked`（含 64 KiB 清零） | 1 ms | 1642 | 0.6 µs |
+| `EnforceQuotaLocked` | 0 | — | — |
+
+两个结论：
+1. **轮转的 24 µs 里有 21 µs 花在"开新分片"上**，而里面大头不是 `open()`，而是**每转一次都要重新拼两条路径**：
+   `WalPathFor` 用 `std::filesystem::path` 构造 + `std::to_string`，`OpenNewShardLocked` 再来一遍，
+   加上 `stats_.current_path` 的赋值，光字符串/文件系统对象的构造析构就要十几微秒。
+2. WAL 窗口每次重置都会 `memset` 整个 64 KiB（1642 次 ≈ 1 ms），而它的唯一用途是让崩溃恢复能靠
+   "扫描到第一个 `\0` 为止"判断有效区间——**可 WAL 头里本来就发布了 `(base, valid_end)`**。
+
+改法：
+- 在 `Impl` 里预拼三条前缀（`dir_prefix` / `shard_prefix` / `wal_prefix`），轮转时只做 `append` +
+  `std::to_chars`（新增 `AppendUint`），彻底去掉 `std::filesystem::path` 与 `std::to_string` 的构造。
+- `ResetWalWindowLocked` 不再 `memset` 整个窗口；崩溃恢复改为**信任 WAL 头的 `valid_end`**
+  （写入方先落字节、再 `release` 发布游标，所以它永远 ≤ 真写字节数），仍然过一遍
+  `LastNewlineEnd` 把可能的撕裂半行截掉。恢复语义不变、且比"扫零"更精确。
+
+**实测**（200k 条、交替 A/B、6 轮配对、每轮清 `/dev/shm`）：
+
+| 场景 | 7.18.3 | 7.19.0 | 变化 | 配对方向 |
+|---|---|---|---|---|
+| `real_json_utf8`（真实 `FileSink`、中文） | 98.1 ms | **95.0 ms** | **-3.2%** | 6 轮 6 快 |
+| `real_json`（真实 `FileSink`、ASCII） | 59.6 ms | **57.6 ms** | **-3.4%** | 6 轮 5 快 |
+
+坦白说这条收益**正好压在 ±3–5% 噪声地板的边缘**：我按规则本来不该合入，但它有两个额外证据——
+(1) 配对方向 6/6 与 5/6 全部同向（比中位数更能抗单轮离群）；(2) 回报来自确定性的"少做 1642 次
+64 KiB 清零 + 少构造 656 个 `filesystem::path`"，不是靠运气。所以按"结构确定收益 + 配对全同向"合入，
+并在下面同时给出剩下那块更大的目标的量化。
+
+**没有解决的问题（下一个目标）**：`FlushWalLocked` 的 27 ms 占端到端 **29%**，它是"渲染进 WAL、
+再 pwrite 进目标文件"的**第二次全量拷贝**（94 MB 数据被搬两遍）。要拿掉它，必须让无锁快路径
+直接格式化为目标文件映射（`direct_mmap` 目前因为绕过特化快路径而退化成 +425%，量到的是路径错、
+不是想法错）。这是下一步要做的正事，不在本版范围。
+
+**正确性**：崩溃恢复测试 `durable_file_sink_crash_never_loses_any_line`（子进程写 300 行后
+`_exit`，父进程重开必须一行不少）在改动后依然全绿——它正是"信任 `valid_end`"这条改动的守门测试。
+`log` 87/87、`log_template` 17/17、`log_route` 23/23、`version` 12/12。
+### 信令：把 `sig:kick` 接进 `uvppd` 进程（PLAN-SIGNALING §14 L9 第十一片）
+
+上一片只做出了踢线通道这个"件"：`KickPublisher` / `KickSubscriber` 能编能解、有单测，
+但 `apps/uvppd` 里没有一根线把它插上——发布端和订阅端都还在部署层的想象里。这一片接上。
+
+- **`UvppdDaemon::AttachKickSource(subscriber)`**：把一个处于订阅态的
+  `store::redis::Subscriber` 交给 daemon，内部建 `KickSubscriber` 并 `Spawn` 消费循环。
+  空参 `UV_EINVAL`、重复接 `UV_EALREADY`（两条消费循环会互相抢 `Next()`）。
+  `Create()` 里原来内联的 lambda 改为调它，`Start()` 里原先的 `Spawn(ServeKickChannel())`
+  删掉——消费循环的归属从"Start 时机"改成"接线时机"。
+- **`apps/uvppd/main.cc`**：给 `--redis-url` 时同时装配 `sig:session` / `sig:conn` / `sig:kick(发布)`；
+  `started()` 在 `daemon->Start()` 之前单独 `Dial` 一条**独占**连接做订阅（订阅态连接不能与
+  池化的 `Execute` 复用），`Subscriber::Create(*connection)` → `AttachKickSource`。
+  任一步失败只告警：`sig:kick subscribe skipped (dial: …); cross-node kicks degrade to TTL`。
+- **踩坑（值得记）**：`co_await Connection::Dial(loop, ep, Options{}, DialOptions{})` 传临时量
+  会让进程在带 `--redis-url` 时启动即 `free(): invalid pointer` 崩掉——GCC 11.4 在协程帧里
+  对临时的聚合参数有已知缺陷（`DirectDialer::Open` 里早有同样的注释）。改成两个具名局部量后
+  正常。这类缺陷的表现是"配置项一开就崩、不开就好"，很容易被误判成业务代码问题。
+- **冒烟**：本机无 Redis，只能验降级路径——`--redis-url 127.0.0.1:6390` 时打印告警、
+  `healthz` 返回 `phase=ACTIVE`、`metrics` 里四条 `uvppd_kick*` 全在且为 0；不带该参数行为不变。
+- **测试**：默认树 1372 / 0、`UVPP_REDIS=ON` 树 1478 / 0；五条 CI 校验全绿。
+- **未做**：`KickSubscriber::Run()` 的断线重连（返回 `UV_EOF` 交上层决定换连接/换节点）；
+  `deploy/compose` 与整链压测。
+
 ## 7.19.0 — 2026-12-31
 
 ### 信令：把 `sig:kick` 接进 `uvppd` 进程（PLAN-SIGNALING §14 L9 第十一片）

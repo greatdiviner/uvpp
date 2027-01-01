@@ -878,9 +878,8 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
     s.wal_base = new_base;
     s.wal_flushed = new_base;
     s.wal_len = 0;
-    if (s.wal != nullptr) {
-      std::memset(s.wal, 0, WalUsable(s));
-    }
+    // 不再 memset 整个窗口：WAL 头里已经发布 `(base, valid_end)`，恢复侧按它判断有效区间，
+    // 窗口尾部的陈旧字节永远不会被当成日志读回。省掉每次窗口重置（含每次轮转）的 64 KiB 清零。
     ResetWalHeaderLocked(s, new_base);
   }
 
@@ -894,6 +893,11 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
   std::string module;
   std::string process;
   std::string mmap_path;
+  // 预先拼好的路径前缀：轮转在热路径上，每转一次都要拼 2 条路径（分片名 + WAL 名），
+  // 原先每次都用 `std::filesystem::path` + `std::to_string`，光是构造/析构就要好几微秒。
+  std::string dir_prefix;    ///< "<directory>/"
+  std::string shard_prefix;  ///< "<module>.<process>."
+  std::string wal_prefix;    ///< "<directory>/.uvpp-wal.<module>.<process>."
 
   std::atomic<bool> closed_atomic_{false};
   std::array<std::atomic<detail::FastFileSlot*>, kSlotCount> slots_{};
@@ -1022,12 +1026,22 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
     return total;
   }
 
+  static void AppendUint(std::string& out, std::uint64_t v) {
+    char buf[24];
+    const auto res = std::to_chars(buf, buf + sizeof(buf), v);
+    out.append(buf, res.ptr);
+  }
+
   std::string WalPathFor(const ThreadSlot& s) const {
-    namespace fs = std::filesystem;
-    const std::string name = ".uvpp-wal." + module + "." + process + "." + s.date + "." +
-                             std::to_string(s.seq) + "." +
-                             std::to_string(reinterpret_cast<std::uintptr_t>(&s));
-    return (fs::path(options.directory) / name).string();
+    std::string out;
+    out.reserve(wal_prefix.size() + s.date.size() + 32);
+    out += wal_prefix;
+    out += s.date;
+    out += '.';
+    AppendUint(out, s.seq);
+    out += '.';
+    AppendUint(out, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&s)));
+    return out;
   }
 
   void DestroyWalLocked(ThreadSlot& s) noexcept {
@@ -1120,12 +1134,16 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
   }
 
   int OpenNewShardLocked(ThreadSlot& s, const std::string& date) noexcept {
-    namespace fs = std::filesystem;
     std::uint64_t& next = max_seq_by_date_[date];
     ++next;
-    const std::string name =
-        module + "." + process + "." + date + "." + std::to_string(next) + ".log";
-    const std::string path = (fs::path(options.directory) / name).string();
+    std::string path;
+    path.reserve(dir_prefix.size() + shard_prefix.size() + date.size() + 32);
+    path += dir_prefix;
+    path += shard_prefix;
+    path += date;
+    path += '.';
+    AppendUint(path, next);
+    path += ".log";
     if (!direct_mmap) {
       const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
       if (fd < 0) { --next; return LastErrnoToUv(); }
@@ -1537,10 +1555,11 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
       }
       std::size_t logical = 0;
       if (has_hdr) {
-        std::size_t scan_limit = 0;
-        while (scan_limit < data_bytes && payload[scan_limit] != '\0') ++scan_limit;
+        // 头里发布的 `valid_end`（相对 `base`）就是权威有效区间：写入方先落字节、再发布游标，
+        // 所以它永远 ≤ 真正写完的字节数；窗口尾部残留的旧内容不会被当成日志读回。
+        // 仍过一次 `LastNewlineEnd`，把崩溃瞬间可能撕裂的半行截掉。
+        std::size_t scan_limit = valid_end < data_bytes ? static_cast<std::size_t>(valid_end) : data_bytes;
         logical = LastNewlineEnd(payload.data(), scan_limit);
-        (void)valid_end;
       } else {
         logical = LastNewlineEnd(payload.data(), payload.size());
       }
@@ -2038,6 +2057,10 @@ Result<std::shared_ptr<FileSink>> FileSink::Create(Options options) {
   impl->file_bytes = static_cast<std::size_t>(options.file_bytes > 0 ? options.file_bytes : (1u << 20));
   impl->module = options.module;
   impl->process = options.process;
+  impl->dir_prefix = options.directory;
+  if (impl->dir_prefix.empty() || impl->dir_prefix.back() != '/') impl->dir_prefix += '/';
+  impl->shard_prefix = impl->module + "." + impl->process + ".";
+  impl->wal_prefix = impl->dir_prefix + ".uvpp-wal." + impl->module + "." + impl->process + ".";
   if (!ValidFlatSegment(impl->module) || !ValidFlatSegment(impl->process)) {
     return uvpp::Error(UV_EINVAL);
   }
