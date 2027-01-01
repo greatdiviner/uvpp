@@ -17,6 +17,7 @@
 #include <uvpp/transport/stream_adapter.h>
 #include <uvpp/web/websocket.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -63,6 +64,10 @@ struct Config {
   std::string wss_path = "/ws";
   std::string redis_url;
   bool wss_requested = false;
+  bool rooms = false;
+  std::size_t room_max_members = 0;
+  double tenant_rate = 0.0;
+  double tenant_burst = 0.0;
   bool show_help = false;
   bool show_version = false;
   bool load_certificate = false;
@@ -86,6 +91,10 @@ void PrintUsage() {
       "  --max-connections <n>       accept cap (default 1024)\n"
       "  --shutdown-grace-ms <n>     drain grace before forced close (default 5000)\n"
       "  --heartbeat-timeout-ms <n>  idle timeout (default 45000)\n"
+      "  --rooms                     handle room.join/leave/fanout in-process (fan-out push)\n"
+      "  --room-max-members <n>      per-room member cap (default 8192, needs --rooms)\n"
+      "  --tenant-rate-limit <n>     tenant-tier tokens per second (default 200)\n"
+      "  --tenant-burst <n>          tenant-tier burst size (default 400)\n"
       "  --config <file>             key = value config, flags win over file\n"
       "  --version                   print version and exit\n"
       "  --help                      this text\n",
@@ -267,6 +276,27 @@ bool ParseArgs(int argc, char** argv, Config* config, int* exit_code) {
       if (value == nullptr || !parse_size(value, &config->options.max_connections)) return false;
       continue;
     }
+    if (arg == "--rooms") {
+      config->rooms = true;
+      continue;
+    }
+    if (arg == "--room-max-members") {
+      const char* value = next(&i, "--room-max-members");
+      if (value == nullptr || !parse_size(value, &config->room_max_members)) return false;
+      continue;
+    }
+    if (arg == "--tenant-rate-limit") {
+      const char* value = next(&i, "--tenant-rate-limit");
+      if (value == nullptr) return false;
+      config->tenant_rate = std::atof(value);
+      continue;
+    }
+    if (arg == "--tenant-burst") {
+      const char* value = next(&i, "--tenant-burst");
+      if (value == nullptr) return false;
+      config->tenant_burst = std::atof(value);
+      continue;
+    }
     if (arg == "--shutdown-grace-ms") {
       const char* value = next(&i, "--shutdown-grace-ms");
       if (value == nullptr || !parse_ms(value, &config->options.shutdown_grace)) return false;
@@ -280,6 +310,20 @@ bool ParseArgs(int argc, char** argv, Config* config, int* exit_code) {
     std::fprintf(stderr, "uvppd: unknown argument: %s (try --help)\n", arg.c_str());
     *exit_code = 1;
     return false;
+  }
+  if (config->tenant_rate > 0.0) {
+    config->options.rate_limit.tenant.rate_per_second = config->tenant_rate;
+  }
+  if (config->tenant_burst > 0.0) {
+    config->options.rate_limit.tenant.burst = config->tenant_burst;
+  }
+  if (config->rooms) {
+    config->options.enable_rooms = true;
+    if (config->room_max_members != 0) {
+      config->options.room_options.max_members_per_room = config->room_max_members;
+      config->options.room_options.max_fanout_per_message =
+          std::max<std::size_t>(config->room_max_members, 1);
+    }
   }
   config->load_certificate = !config->cert.empty() || !config->key.empty();
   if (config->load_certificate && (config->cert.empty() || config->key.empty())) {

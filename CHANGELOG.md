@@ -1,3 +1,43 @@
+## 7.20.0 — 2027-01-01
+
+### 信令房间与进程内扇出（PLAN-SIGNALING §14 L9 第十五片）
+
+§14 L9 的"房间扇出压测"此前根本开不了工：`push_delivery.h` 早就给了按房间展开目标的协调器和
+`LocalPushDispatcher`，但**没有任何东西维护"谁在哪个房间"**，也没有任何上行消息能触发一次扇出。
+这一片补上这一层，并把压测跑到 1000 连接。
+
+- **`include/uvpp/signaling/room_service.h` + `src/signaling/room_service.cc`**：`RoomService`
+  维护 `room_id -> peers` / `peer -> rooms` 双向索引，三把上限（房间数 / 单房间人数 / 单 peer
+  房间数）超限一律**拒绝**（`UV_ENOSPC`）而不是静默丢；`Announce()` 把上行 `TenantPacket` 的
+  **原字节**装进 `PushDeliver`，一次交给 `LocalPushDispatcher` 批量投递，背压/丢弃/离线判定
+  全部沿用连接发送队列的既有口径；`DropPeer()` 在连接关闭时按 peer 退房。
+- **进程外壳接线**：`UvppdOptions::enable_rooms` + `room_options`；`room.join` / `room.leave` /
+  `room.fanout` 三类租户消息由 `UvppdDaemon` 直接处理，**不进** `on_tenant_message`
+  （业务钩子只看得到自己的消息类型）；房间号放在 `TenantHeader.ext["room_id"]`，不动
+  `proto/signaling/v1` 的冻结 schema。`Ack.message` 直接回扇出计数
+  （`room=… members=… delivered=… dropped=… offline=… over_cap=…`）。
+- **`apps/uvppd`**：新增 `--rooms`、`--room-max-members`、`--tenant-rate-limit`、`--tenant-burst`。
+- **指标**：`uvppd_rooms` / `uvppd_room_members`（gauge）、`uvppd_room_joins` /
+  `_join_duplicates` / `_join_rejected` / `_leaves` / `_announces` / `_fanout_frames` /
+  `_fanout_delivered` / `_fanout_dropped` / `_fanout_offline` / `_fanout_rejected` /
+  `_fanout_over_cap` / `_members_evicted`（counter）。
+- **`apps/uvppload`**：新增 `--room-size` / `--announces` / `--announce-interval-ms` / `--warmup-ms`。
+  读侧改成独立协程（`Stream::Read()` 会阻塞到有数据，读写塞一个循环时心跳只能等别人先来帧，
+  实测空转 45 s 被服务端心跳超时踢掉）；进房阶段遇到 `kRateLimited` 按 `retry_after_ms` 重发；
+  所有客户端等"全员进房"后再开始 announce（否则前几条 announce 打给还没满的房间，
+  `delivered` 会小于 `announces × (S-1)`，看着像丢帧）。
+- **实测（2 vCPU 回环、自签 RSA-2048）**：100 / 200 / 500 / 1000（10 房）与 1000（2×500 大扇出）
+  五组，`delivered == announces × (S-1)` 逐格守恒，`dropped / offline / rejected / over_cap`
+  全 0；单帧扇出 p50 2.4 ms（10 人房）→ 19.3 ms（100 人房），1000 连接时 RSS 140 MB、
+  FD 1014、线程 2。详见 `docs/BENCH-SIGNALING-E2E.md` §6。
+- **两个坑（写进文档，别再踩）**：默认 `tenant` 限流 200/s 会先于扇出打满（1000 条 join 一次铺
+  会被拒 416 帧，测服务端能力要 `--tenant-rate-limit`）；`client_msg_id` 与 `tenant_seq` 的窗口
+  跨压测轮次残留，同一 daemon 连跑两轮会整批吃"重放"（`uvppload` 用启动毫秒做 `run_id` 规避）。
+- **测试**：默认树 **1385 / 0**、`UVPP_REDIS=ON` 树 **1495 / 0**（各 +13：`room_service` 10 项、
+  `uvppd_rooms` 3 项端到端）；六条 CI 校验全绿。
+- **未做**：跨节点房间（成员表目前是单节点内存态，Redis 版属下一片）、`docs/RUNBOOK-PCDN.md`、
+  kill -9 / Redis 主从切换的故障注入矩阵。
+
 ## 7.19.4 — 2026-12-31
 
 ### 压测：`apps/uvppload` 与整链容量基线（PLAN-SIGNALING §14 L9 第十四片）

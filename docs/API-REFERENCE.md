@@ -3190,6 +3190,36 @@ auto daemon = uvpp::signaling::UvppdDaemon::Create(loop, options, authenticator)
 指标：`uvppd_tenant_dispatched`（交给业务并成功提交）、`uvppd_tenant_duplicate`（幂等回放）、
 `uvppd_tenant_rejected`（解码失败 / 缺口 / 无业务点 / 业务失败 / 幂等提交失败）。
 
+### 房间与进程内扇出（`room_service.h`，L9 第十五片 v7.20.0）
+
+| 类型 / 函数 | 用途 | 签名要点 |
+| --- | --- | --- |
+| `IsRoomControlMsgType(type)` | `tenant_msg_type` 是否 `room.join` / `room.leave` / `room.fanout` | 命中时由进程外壳处理，不进 `on_tenant_message` |
+| `RoomIdOf(packet)` | 从 `TenantHeader.ext["room_id"]` 取房间号 | 缺键返回空串（调用方据此回 `UV_EINVAL`） |
+| `RoomService::Create(connections, options)` | 建服务 | `connections` 必须是 `AccessServer::connections()` 的地址，空 → `UV_EINVAL` |
+| `Join(room_id, peer_id)` / `Leave(...)` | 进/退房 | 空参 `UV_EINVAL`；容量满 `UV_ENOSPC`；重复进房幂等（`join_duplicates` 计数） |
+| `Announce(room_id, sender, tenant_id, app_id, tenant_packet, now_ms)` | 把上行的 `TenantPacket` **原字节**扇出给除发送者外的成员 | 空房间是成功的空操作；`max_fanout_per_message` 之外的成员只计 `over_cap` |
+| `DropPeer(peer_id)` | 连接关闭时按 peer 退房 | 返回退出的房间数；幂等 |
+| `RoomActionResult::Describe()` | 就是回给客户端的 `Ack.message` | `room=… members=… delivered=… dropped=… offline=… rejected=… over_cap=…` |
+| `UvppdOptions::enable_rooms` / `room_options` | 让 `uvppd` 承载房间 | 关掉时 `room.*` 照旧落到业务钩子（老行为不变） |
+
+`RoomServiceOptions`：`max_rooms=4096`、`max_members_per_room=8192`、`max_rooms_per_peer=32`、
+`max_fanout_per_message=8192`、`deliver_flags=kPushFlagDroppable`、`deliver_ttl=0`。
+
+```cpp
+UvppdOptions options;
+options.enable_rooms = true;                       // uvppd --rooms
+options.room_options.max_members_per_room = 4096;
+auto daemon = uvpp::signaling::UvppdDaemon::Create(loop, options, authenticator);
+// 客户端：kTenantMessage，header.tenant_msg_type="room.join"，ext["room_id"]="room-1"
+```
+
+指标：`uvppd_rooms` / `uvppd_room_members`（gauge）、`uvppd_room_joins` / `_join_duplicates` /
+`_join_rejected` / `_leaves` / `_announces` / `_fanout_frames` / `_fanout_delivered` /
+`_fanout_dropped` / `_fanout_offline` / `_fanout_rejected` / `_fanout_over_cap` /
+`_members_evicted`（counter）。`uvppd --rooms --room-max-members N`、
+`uvppd --tenant-rate-limit N --tenant-burst N` 是配套开关。
+
 ### signaling 异步幂等与防重放（`redis_media.h`，L9 第六片 v7.15.0）
 
 | 类型 | 用途 | 关键方法 |

@@ -1298,3 +1298,27 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 - **本片不动库代码**：默认树 1372 / 0、`UVPP_REDIS=ON` 树 1482 / 0；六条 CI 校验全绿。
 - **下一片**：房间扇出压测（需要 `uvppload` 支持上行 `kTenantMessage`）、故障注入矩阵
   （kill -9 / Redis 主从切换 / 滚动升级）、`docs/RUNBOOK-PCDN.md`。
+
+**L9 第十五片落地记录（v7.20.0）**
+
+- 交付：`room_service.{h,cc}`（成员表 + 扇出）、`uvppd --rooms` 接线与 13 项指标、
+  `uvppload --room-size/--announces` 房间压测模式、`docs/BENCH-SIGNALING-E2E.md` §6。
+- **缺口**：§14 L9 写着"房间扇出压测"，但进程外壳里没有房间：`push_delivery.h` 有按房间展开
+  目标的协调器与 `LocalPushDispatcher`，却没有"谁在哪个房间"的成员表，也没有任何上行消息能
+  触发扇出。压测工具因此无从下手——这一片补的是这条**接线**，不是新协议。
+- **为什么房间号放 `TenantHeader.ext["room_id"]`**：`tenant_id`/`app_id` 是租户维度，一个租户下
+  可以有任意多房间；放 ext 不占协议字段号、不动 `proto/signaling/v1` 的冻结 schema。
+- **为什么 `room.*` 不进 `on_tenant_message`**：业务钩子是"租户自己的消息"，房间进/退/扇出是
+  平台能力。混在一起的后果是每个业务实现都得再写一遍房间逻辑，而且 `Ack.message` 的语义会被
+  业务结果占掉。
+- **扇出复用 `LocalPushDispatcher`**：`PushDeliver` 帧的编码、`kPushFlagDroppable`、发送队列
+  高位丢弃、离线判定都是既有口径——新写一条"房间专用发送"等于把背压策略实现两遍。
+- **压测口径（关键）**：`delivered == announces × (S-1)`。第一版跑出来 `delivered=0`，根因不是
+  扇出坏了，而是压测客户端自己的两个 bug（读侧阻塞导致心跳 45 s 超时、跨轮次复用
+  `client_msg_id`/`client_register_id` 撞上服务端的幂等窗口与序号窗口）。这类"工具坏了看着像
+  系统坏了"的坑，必须先在工具侧修干净再报数字。
+- **默认限流会先打满**：`tenant` 档 200/s、突发 400；一次铺 1000 条 join 会被拒 416 帧。
+  测"服务端能力"时用 `--tenant-rate-limit/--tenant-burst` 放宽并在文档里标明口径，别把限流
+  当成容量。
+- **下一片**：跨节点房间（成员表 Redis 化 + 按节点分组投递）、故障注入矩阵
+  （kill -9 / Redis 主从切换 / 滚动升级零感知）、`docs/RUNBOOK-PCDN.md`、跨机 `race_ms`。

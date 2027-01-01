@@ -6569,3 +6569,34 @@ Redis 重启一次通道就永久消失：`KickSubscriber` 还在，`Subscriber`
   与"连接还活着"在指标上无法区分。
 - **首次 Dial 也走重试**。启动顺序不该被写死。Redis 晚 30 s 起来，进程就该在 30 s 后自己接上，
   而不是带着一个空通道跑一整天。
+
+### L9 第十五片：房间扇出为什么长这样（v7.20.0）
+
+**问题**：扇出这件事，`push_delivery.h` 里已经有协调器（按房间展开目标 → 按节点聚合成
+`PushDeliver` 批次 → ACK 账本 → 回退 Stream）和 `LocalPushDispatcher`（写连接发送队列、
+映射背压）。缺的只有两件：谁在哪个房间、谁触发一次扇出。所以这一片**不新造发送路径**，
+只加成员表与"保留的租户消息类型"。
+
+**保留类型而不是新 PacketType**：协议 schema 在 `proto/signaling/v1` 是冻结的（CI 有
+`check_proto_frozen.py`）。房间的进/退/广播是**租户级**语义，落到已有的 `kTenantMessage` +
+`tenant_msg_type` 上即可，房间号进 `TenantHeader.ext["room_id"]`。代价是客户端要记得填 ext；
+收益是协议不动、老客户端不受影响、业务钩子与平台能力边界清晰（`room.*` 不进业务钩子）。
+
+**成员表放内存、按 peer 双向索引**：单节点内进房是高频低价值操作，走 Redis 会让每次进房多
+一个 RTT，而房间成员本来就要在"本节点有哪些连接"上再过滤一遍（`FindByPeer`）。跨节点房间
+留给下一片：届时 `RoomService` 只换成"成员表 Redis 化 + 按节点分组"两处实现，扇出接口不变。
+
+**三把上限一律拒绝而不是截断**：`max_rooms` / `max_members_per_room` / `max_rooms_per_peer`。
+静默截断会让调用方以为进房成功、实际收不到扇出——这类"以为成功"的失败最难查。拒绝是
+`UV_ENOSPC`，daemon 翻成 `Error{kOverloaded, retryable=true}`。
+
+**扇出复用 `LocalPushDispatcher` 的背压口径**：帧带 `kPushFlagDroppable`，队列高位丢新帧并
+计数（`dropped_new` / `dropped_oldest`），离线成员计 `not_online`。压测里 `dropped=0 /
+offline=0` 说明 2 MiB 的单连接队列在 99~499 帧/次的突发下仍有余量——这是可观测的结论，
+不是"应该没问题"。
+
+**压测工具的两个反直觉点（写进 BENCH 文档）**：`Stream::Read()` 阻塞到有数据，读写塞进一个
+循环时心跳只能在收到别人的帧之后才发得出去（实测空转 45 s 被服务端心跳超时踢掉），读必须
+独立成协程；`client_msg_id` 的幂等窗口（30 s）与 `tenant_seq` 的序号窗口（按
+`tenant_id|peer_id`）在 daemon 里是**跨轮次残留**的，同一进程连跑两轮压测会整批吃"重放"
+（`delivered=0` 的假故障），压测客户端每轮要换 `run_id`。

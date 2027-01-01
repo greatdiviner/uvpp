@@ -63,6 +63,14 @@ struct Options {
   int seconds = 5;
   int heartbeat_ms = 1000;
   bool json = false;
+  /// 房间扇出模式（L9 第十五片）：0 = 关（只压建连/注册/心跳）。
+  int room_size = 0;
+  int announces = 0;
+  int announce_interval_ms = 1000;
+  int warmup_ms = 2000;
+  /// 每次进程启动一个 nonce：幂等键（`client_msg_id`）在服务端 30 s 内是去重窗口，跨轮次
+  /// 复用同一个键会让第二轮直接吃"重放"，根本没进房间。
+  std::uint64_t run_id = 0;
 };
 
 Options ParseArgs(int argc, char** argv) {
@@ -85,14 +93,31 @@ Options ParseArgs(int argc, char** argv) {
     } else if (std::strcmp(arg, "--heartbeat-ms") == 0 && next != nullptr) {
       options.heartbeat_ms = std::atoi(next);
       ++i;
+    } else if (std::strcmp(arg, "--room-size") == 0 && next != nullptr) {
+      options.room_size = std::atoi(next);
+      ++i;
+    } else if (std::strcmp(arg, "--announces") == 0 && next != nullptr) {
+      options.announces = std::atoi(next);
+      ++i;
+    } else if (std::strcmp(arg, "--announce-interval-ms") == 0 && next != nullptr) {
+      options.announce_interval_ms = std::atoi(next);
+      ++i;
+    } else if (std::strcmp(arg, "--warmup-ms") == 0 && next != nullptr) {
+      options.warmup_ms = std::atoi(next);
+      ++i;
     } else if (std::strcmp(arg, "--json") == 0) {
       options.json = true;
     } else if (std::strcmp(arg, "--help") == 0) {
       std::printf(
           "usage: uvppload [--endpoint host:port] [--connections N] [--batch K]\n"
           "                [--seconds S] [--heartbeat-ms MS] [--json]\n"
+          "                [--room-size S] [--announces N] [--announce-interval-ms MS]\n"
+          "                [--warmup-ms MS]\n"
           "  --batch      同时在建的连接数（默认 16）；调大压力更大，调小更平滑\n"
-          "  --seconds    注册完成后保持并心跳的时长\n");
+          "  --seconds    注册完成后保持并心跳的时长\n"
+          "  --room-size  S>0 时进房间扇出模式：每 S 条连接同处一间（room-<i/S>），\n"
+          "               房间第 0 号成员按 --announce-interval-ms 发 --announces 条 room.fanout\n"
+          "  --warmup-ms  注册完成后等这么久再开始 announce（给同房间成员进房的时间）\n");
       std::exit(0);
     }
   }
@@ -101,6 +126,13 @@ Options ParseArgs(int argc, char** argv) {
   if (options.batch > options.connections) options.batch = options.connections;
   if (options.seconds < 0) options.seconds = 0;
   if (options.heartbeat_ms < 1) options.heartbeat_ms = 1;
+  if (options.room_size < 0) options.room_size = 0;
+  if (options.announces < 0) options.announces = 0;
+  if (options.announce_interval_ms < 1) options.announce_interval_ms = 1;
+  if (options.warmup_ms < 0) options.warmup_ms = 0;
+  if (options.room_size == 0) options.announces = 0;
+  options.run_id = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count());
   return options;
 }
 
@@ -146,6 +178,14 @@ struct Stats {
   std::atomic<int> registered{0};
   std::atomic<int> heartbeats{0};
   std::atomic<int> heartbeat_failed{0};
+  Samples fanout_ms;
+  std::atomic<int> room_joined{0};
+  std::atomic<int> room_join_failed{0};
+  std::atomic<int> announce_sent{0};
+  std::atomic<int> announce_failed{0};
+  std::atomic<int> announce_acks{0};
+  std::atomic<int> delivered{0};
+  std::atomic<int> deliver_failed{0};
   std::atomic<int> finished{0};
 };
 
@@ -156,6 +196,38 @@ Packet BasePacket(PacketType type, std::string request_id, std::uint64_t packet_
   packet.header.packet_id = packet_id;
   packet.header.request_id = std::move(request_id);
   packet.header.payload_encoding = w::kPayloadProtobuf;
+  return packet;
+}
+
+/// 一条上行租户包（`kTenantMessage`）。房间号走 `TenantHeader.ext["room_id"]`，
+/// 与 `uvppd --rooms` 的约定一致；`sent_ms` 只给接收端算扇出延迟用。
+Packet TenantPacketFor(const Options& options, int index, std::string_view msg_type,
+                       std::uint64_t tenant_seq, std::string request_id,
+                       std::uint64_t packet_id) {
+  w::TenantPacket tenant;
+  tenant.header.tenant_id = "load";
+  tenant.header.app_id = "load-app";
+  tenant.header.tenant_msg_type = std::string(msg_type);
+  tenant.header.tenant_seq = tenant_seq;
+  tenant.header.client_msg_id = "c" + std::to_string(options.run_id) + "-" + std::to_string(index) +
+                               "-" + std::to_string(tenant_seq);
+  tenant.header.version = 1;
+  const std::string room_id = "room-" + std::to_string(index / std::max(1, options.room_size));
+  tenant.header.ext["room_id"] = room_id;
+  char stamp[32];
+  const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                          Clock::now().time_since_epoch())
+                          .count();
+  std::snprintf(stamp, sizeof(stamp), "%lld", static_cast<long long>(now_us));
+  tenant.header.ext["sent_us"] = stamp;
+  tenant.payload = room_id;
+
+  Packet packet =
+      BasePacket(PacketType::kTenantMessage, std::move(request_id), packet_id);
+  packet.header.tenant_id = "load";
+  packet.header.app_id = "load-app";
+  auto payload = w::EncodeTenantPacket(tenant);
+  packet.payload = payload ? *payload : std::string();
   return packet;
 }
 
@@ -185,6 +257,55 @@ Task<Result<void>> SendPacket(const std::shared_ptr<Stream>& stream, const Packe
   auto written = co_await stream->Write(*encoded);
   if (!written) co_return Error(written.error());
   co_return Result<void>{};
+}
+
+/// 保持期的读侧（与发送侧分开跑）。`Stream::Read()` 会一直阻塞到有数据，把读写塞进同一个
+/// 循环就没法按时发心跳/announce——那条路在 45 s 心跳超时后才会被服务端踢醒。
+struct HoldState {
+  std::atomic<int> stop{0};
+  std::atomic<int> reader_done{0};
+};
+
+Task<void> ReaderLoop(std::shared_ptr<Stream> stream, std::shared_ptr<w::FrameDecoder> decoder,
+                      Stats* stats, std::shared_ptr<HoldState> hold) {
+  for (;;) {
+    auto frame = co_await ReadPacket(stream, decoder.get(), std::chrono::hours(1));
+    if (!frame) {
+      // 收尾阶段主动关流会走到这里；只有"还在保持期就断了"才算失败。
+      if (hold->stop.load() == 0) stats->heartbeat_failed.fetch_add(1, std::memory_order_relaxed);
+      hold->reader_done = 1;
+      co_return;
+    }
+    if (frame->header.type == PacketType::kHeartbeatResponse) {
+      stats->heartbeats.fetch_add(1, std::memory_order_relaxed);
+    } else if (frame->header.type == PacketType::kAck) {
+      stats->announce_acks.fetch_add(1, std::memory_order_relaxed);
+    } else if (frame->header.type == PacketType::kError) {
+      stats->announce_failed.fetch_add(1, std::memory_order_relaxed);
+    } else if (frame->header.type == PacketType::kPushDeliver) {
+      auto deliver = w::DecodePushDeliver(frame->payload);
+      if (!deliver) {
+        stats->deliver_failed.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      auto tenant = w::DecodeTenantPacket(deliver->tenant_packet);
+      if (!tenant) {
+        stats->deliver_failed.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      stats->delivered.fetch_add(1, std::memory_order_relaxed);
+      const auto stamp = tenant->header.ext.find("sent_us");
+      if (stamp != tenant->header.ext.end()) {
+        const long long sent_us = std::atoll(stamp->second.c_str());
+        const auto received_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                     Clock::now().time_since_epoch())
+                                     .count();
+        if (sent_us > 0 && received_us >= sent_us) {
+          stats->fanout_ms.Add(static_cast<double>(received_us - sent_us) / 1000.0);
+        }
+      }
+    }
+  }
 }
 
 /// 一条连接的完整生命周期：建连 → TLS → Handshake → Register → 心跳 → 关闭。
@@ -229,13 +350,15 @@ Task<void> RunOne(const Options& options, uvpp::Endpoint target,
   stats->tls.Add(Millis(tls_at - connected_at));
 
   std::shared_ptr<Stream> stream = tls;
-  w::FrameDecoder decoder(w::TransportType::kTlsTcp);
+  auto decoder = std::make_shared<w::FrameDecoder>(w::TransportType::kTlsTcp);
 
   w::HandshakeRequest handshake;
   handshake.client_version = static_cast<std::uint32_t>(UVPP_VERSION_MAJOR * 10000 +
                                                         UVPP_VERSION_MINOR * 100 + UVPP_VERSION_PATCH);
   handshake.platform = "linux";
-  handshake.device_id = "load-" + std::to_string(index);
+  // 每一轮用一套全新的设备/注册标识：服务端的 peer 身份由 `client_register_id` 派生，
+  // 标识不变就会撞上**上一轮**遗留的序号窗口（`seq` 已经推进过），本轮包被当重复回放。
+  handshake.device_id = "load-" + std::to_string(options.run_id) + "-" + std::to_string(index);
   handshake.supported_transports = 1u | 2u | 4u;
   handshake.network_type = "wifi";
   handshake.client_time_ms = static_cast<std::uint64_t>(
@@ -260,7 +383,7 @@ Task<void> RunOne(const Options& options, uvpp::Endpoint target,
     co_return;
   }
   // 只关心"有没有回包、多久回来"：内容由服务端决定，压测不解析。
-  auto handshake_reply = co_await ReadPacket(stream, &decoder, std::chrono::seconds(10));
+  auto handshake_reply = co_await ReadPacket(stream, decoder.get(), std::chrono::seconds(10));
   if (!handshake_reply || handshake_reply->header.type != PacketType::kHandshakeResponse) {
     stats->handshake_failed.fetch_add(1, std::memory_order_relaxed);
     stats->finished.fetch_add(1, std::memory_order_relaxed);
@@ -274,7 +397,8 @@ Task<void> RunOne(const Options& options, uvpp::Endpoint target,
   register_request.credential = "load-credential";
   register_request.session_token.clear();
   register_request.last_seq = 0;
-  register_request.client_register_id = "load-" + std::to_string(index);
+  register_request.client_register_id =
+      "load-" + std::to_string(options.run_id) + "-" + std::to_string(index);
   register_request.client_version = handshake.client_version;
   register_request.platform = "linux";
   register_request.region = "local";
@@ -298,7 +422,7 @@ Task<void> RunOne(const Options& options, uvpp::Endpoint target,
     tls->Close();
     co_return;
   }
-  auto register_reply = co_await ReadPacket(stream, &decoder, std::chrono::seconds(10));
+  auto register_reply = co_await ReadPacket(stream, decoder.get(), std::chrono::seconds(10));
   if (!register_reply || register_reply->header.type != PacketType::kRegisterResponse) {
     stats->register_failed.fetch_add(1, std::memory_order_relaxed);
     stats->finished.fetch_add(1, std::memory_order_relaxed);
@@ -308,36 +432,119 @@ Task<void> RunOne(const Options& options, uvpp::Endpoint target,
   stats->register_ms.Add(Millis(Clock::now() - tls_at));
   stats->registered.fetch_add(1, std::memory_order_relaxed);
 
-  // 保持期：按固定间隔心跳，并读回响应（不读的话接收缓冲会一直涨，读数失真）。
-  const auto hold_until = Clock::now() + std::chrono::seconds(options.seconds);
+  // 房间模式：注册完先进房，进房 Ack 拿到"房间里有几个人"（房间号固定为 room-<i/S>）。
+  const bool room_mode = options.room_size > 0;
+  std::uint64_t tenant_seq = 1;
   std::uint64_t packet_id = 3;
-  while (Clock::now() < hold_until) {
-    co_await uvpp::SleepFor(std::chrono::milliseconds(options.heartbeat_ms));
-    if (Clock::now() >= hold_until) break;
-    w::HeartbeatRequest heartbeat;
-    heartbeat.client_time_ms = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
-            .count());
-    auto heartbeat_payload = w::EncodeHeartbeatRequest(heartbeat);
-    if (!heartbeat_payload) break;
-    Packet heartbeat_packet =
-        BasePacket(PacketType::kHeartbeatRequest, "hb-" + std::to_string(packet_id), packet_id);
-    heartbeat_packet.payload = *heartbeat_payload;
-    ++packet_id;
-    auto heartbeat_sent = co_await SendPacket(stream, heartbeat_packet);
-    if (!heartbeat_sent) {
-      stats->heartbeat_failed.fetch_add(1, std::memory_order_relaxed);
-      break;
+  if (room_mode) {
+    Packet join = TenantPacketFor(options, index, "room.join", tenant_seq,
+                                  "rj-" + std::to_string(index), packet_id++);
+    ++tenant_seq;
+    auto joined = co_await SendPacket(stream, join);
+    if (!joined) {
+      stats->room_join_failed.fetch_add(1, std::memory_order_relaxed);
+      stats->finished.fetch_add(1, std::memory_order_relaxed);
+      tls->Close();
+      co_return;
     }
-    auto heartbeat_reply = co_await ReadPacket(stream, &decoder, std::chrono::seconds(10));
-    if (!heartbeat_reply) {
-      stats->heartbeat_failed.fetch_add(1, std::memory_order_relaxed);
-      break;
+    bool acked = false;
+    for (int attempt = 0; attempt < 10 && !acked; ++attempt) {
+      auto reply = co_await ReadPacket(stream, decoder.get(), std::chrono::seconds(10));
+      if (!reply) break;
+      if (reply->header.type == PacketType::kAck) {
+        acked = true;
+        break;
+      }
+      if (reply->header.type != PacketType::kError) break;
+      // 租户档限流是可重试的（服务端会带 retry_after_ms）：等一等、用同一份字节重发。
+      // 真客户端也是这么干的，压测工具不重试的话量到的是"限流器"而不是"进房能力"。
+      auto error = w::DecodeError(reply->payload);
+      if (!error || !error->retryable ||
+          error->code != static_cast<std::uint32_t>(w::ErrorCode::kRateLimited)) {
+        break;
+      }
+      std::uint32_t wait_ms = error->retry_after_ms == 0 ? 50 : error->retry_after_ms;
+      if (wait_ms > 1000) wait_ms = 1000;
+      co_await uvpp::SleepFor(std::chrono::milliseconds(wait_ms));
+      auto resent = co_await SendPacket(stream, join);
+      if (!resent) break;
     }
-    stats->heartbeats.fetch_add(1, std::memory_order_relaxed);
+    if (!acked) {
+      stats->room_join_failed.fetch_add(1, std::memory_order_relaxed);
+      stats->finished.fetch_add(1, std::memory_order_relaxed);
+      tls->Close();
+      co_return;
+    }
+    stats->room_joined.fetch_add(1, std::memory_order_relaxed);
   }
 
+  if (room_mode) {
+    // 扇出压测的"开始"必须等所有人进完房：早 announce 会打给空气（房间还不满），
+    // 量出来的 delivered 会小于 members-1 的乘积，看着像丢帧。
+    const auto barrier_deadline = Clock::now() + std::chrono::seconds(30);
+    while (stats->room_joined.load() < options.connections && Clock::now() < barrier_deadline) {
+      co_await uvpp::SleepFor(std::chrono::milliseconds(5));
+    }
+  }
+
+  // 保持期：读侧与发侧分开跑。读侧一进 `Stream::Read()` 就阻塞到有数据，和发送调度塞进
+  // 同一个循环会让心跳只在"收到别人的帧"之后才发得出去——空闲连接会一直卡到服务端 45 s
+  // 心跳超时，量到的全是超时而不是负载。
+  const bool speaker = room_mode && (index % std::max(1, options.room_size)) == 0;
+  auto hold = std::make_shared<HoldState>();
+  (void)Spawn(uvpp::Loop::Current(), ReaderLoop(stream, decoder, stats, hold));
+
+  const auto hold_until = Clock::now() + std::chrono::seconds(options.seconds);
+  auto next_heartbeat = Clock::now() + std::chrono::milliseconds(options.heartbeat_ms);
+  auto next_announce = Clock::now() + std::chrono::milliseconds(options.warmup_ms);
+  int announces_left = speaker ? options.announces : 0;
+
+  while (Clock::now() < hold_until) {
+    const auto now = Clock::now();
+    if (now >= next_heartbeat) {
+      w::HeartbeatRequest heartbeat;
+      heartbeat.client_time_ms = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+      auto heartbeat_payload = w::EncodeHeartbeatRequest(heartbeat);
+      Packet heartbeat_packet =
+          BasePacket(PacketType::kHeartbeatRequest, "hb-" + std::to_string(packet_id), packet_id);
+      heartbeat_packet.payload = heartbeat_payload ? *heartbeat_payload : std::string();
+      ++packet_id;
+      auto heartbeat_sent = co_await SendPacket(stream, heartbeat_packet);
+      if (!heartbeat_sent) {
+        stats->heartbeat_failed.fetch_add(1, std::memory_order_relaxed);
+        break;
+      }
+      next_heartbeat = now + std::chrono::milliseconds(options.heartbeat_ms);
+    }
+    if (announces_left > 0 && now >= next_announce) {
+      Packet announce = TenantPacketFor(options, index, "room.fanout", tenant_seq,
+                                        "ann-" + std::to_string(packet_id), packet_id);
+      ++tenant_seq;
+      ++packet_id;
+      auto sent_announce = co_await SendPacket(stream, announce);
+      if (!sent_announce) {
+        stats->announce_failed.fetch_add(1, std::memory_order_relaxed);
+        break;
+      }
+      stats->announce_sent.fetch_add(1, std::memory_order_relaxed);
+      --announces_left;
+      next_announce = now + std::chrono::milliseconds(options.announce_interval_ms);
+    }
+
+    auto wake = hold_until;
+    if (next_heartbeat < wake) wake = next_heartbeat;
+    if (announces_left > 0 && next_announce < wake) wake = next_announce;
+    auto wait = std::chrono::duration_cast<std::chrono::milliseconds>(wake - Clock::now());
+    if (wait.count() < 1) wait = std::chrono::milliseconds(1);
+    co_await uvpp::SleepFor(wait);
+  }
+
+  hold->stop = 1;
   tls->Close();
+  for (int i = 0; i < 100 && hold->reader_done.load() == 0; ++i) {
+    co_await uvpp::SleepFor(std::chrono::milliseconds(1));
+  }
   stats->finished.fetch_add(1, std::memory_order_relaxed);
   co_return;
 }
@@ -350,12 +557,21 @@ void PrintReport(const Options& options, const Stats& stats, double wall_ms) {
         "{\"connections\":%d,\"registered\":%zu,\"failures\":%d,"
         "\"tcp_failed\":%d,\"tls_failed\":%d,\"handshake_failed\":%d,\"register_failed\":%d,"
         "\"heartbeats\":%d,\"heartbeat_failed\":%d,\"wall_ms\":%.1f,"
+        "\"room_size\":%d,\"room_joined\":%d,\"room_join_failed\":%d,"
+        "\"announce_sent\":%d,\"announce_failed\":%d,\"announce_acks\":%d,"
+        "\"delivered\":%d,\"deliver_failed\":%d,"
+        "\"fanout_ms\":{\"p50\":%.2f,\"p95\":%.2f,\"p99\":%.2f,\"max\":%.2f},"
         "\"connect_ms\":{\"p50\":%.2f,\"p95\":%.2f,\"p99\":%.2f,\"max\":%.2f},"
         "\"tls_ms\":{\"p50\":%.2f,\"p95\":%.2f,\"p99\":%.2f,\"max\":%.2f},"
         "\"register_ms\":{\"p50\":%.2f,\"p95\":%.2f,\"p99\":%.2f,\"max\":%.2f}}\n",
         options.connections, stats.register_ms.Count(), failures, stats.tcp_failed.load(),
         stats.tls_failed.load(), stats.handshake_failed.load(), stats.register_failed.load(),
-        stats.heartbeats.load(), stats.heartbeat_failed.load(), wall_ms,
+        stats.heartbeats.load(), stats.heartbeat_failed.load(), wall_ms, options.room_size,
+        stats.room_joined.load(), stats.room_join_failed.load(), stats.announce_sent.load(),
+        stats.announce_failed.load(), stats.announce_acks.load(), stats.delivered.load(),
+        stats.deliver_failed.load(), stats.fanout_ms.Percentile(0.50),
+        stats.fanout_ms.Percentile(0.95), stats.fanout_ms.Percentile(0.99),
+        stats.fanout_ms.Max(),
         stats.connect.Percentile(0.50), stats.connect.Percentile(0.95),
         stats.connect.Percentile(0.99), stats.connect.Max(), stats.tls.Percentile(0.50),
         stats.tls.Percentile(0.95), stats.tls.Percentile(0.99), stats.tls.Max(),
@@ -382,6 +598,17 @@ void PrintReport(const Options& options, const Stats& stats, double wall_ms) {
               stats.register_ms.Percentile(0.99), stats.register_ms.Max());
   std::printf("  heartbeats %d (failed %d), wall %.1f ms\n", stats.heartbeats.load(),
               stats.heartbeat_failed.load(), wall_ms);
+  if (options.room_size > 0) {
+    std::printf("  rooms    size %d, joined %d (failed %d)\n", options.room_size,
+                stats.room_joined.load(), stats.room_join_failed.load());
+    std::printf("  announce sent %d (failed %d), acks %d\n", stats.announce_sent.load(),
+                stats.announce_failed.load(), stats.announce_acks.load());
+    std::printf("  fanout   received %d (decode failed %d)\n", stats.delivered.load(),
+                stats.deliver_failed.load());
+    std::printf("  fanout   p50 %7.2f ms  p95 %7.2f ms  p99 %7.2f ms  max %7.2f ms\n",
+                stats.fanout_ms.Percentile(0.50), stats.fanout_ms.Percentile(0.95),
+                stats.fanout_ms.Percentile(0.99), stats.fanout_ms.Max());
+  }
 }
 
 }  // namespace

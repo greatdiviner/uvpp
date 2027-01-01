@@ -54,6 +54,13 @@ struct UvppdDaemon::Impl {
   std::atomic<std::uint64_t> kick_dial_failures{0};
   std::atomic<std::uint64_t> tenant_duplicate{0};
   std::atomic<std::uint64_t> tenant_rejected{0};
+  std::atomic<std::uint64_t> room_joins{0};
+  std::atomic<std::uint64_t> room_leaves{0};
+  std::atomic<std::uint64_t> room_announces{0};
+  std::atomic<std::uint64_t> room_fanout_delivered{0};
+  std::atomic<std::uint64_t> room_fanout_dropped{0};
+  std::atomic<std::uint64_t> room_fanout_offline{0};
+  std::atomic<std::uint64_t> room_fanout_over_cap{0};
   std::atomic<std::uint64_t> rate_limited{0};
   std::atomic<std::uint64_t> guard_server_limited{0};
   std::atomic<std::uint64_t> guard_tenant_limited{0};
@@ -129,15 +136,16 @@ Result<std::shared_ptr<UvppdDaemon>> UvppdDaemon::Create(
     };
     daemon->lease_ = ConnLease::Create(daemon->options_.conns, std::move(lease_options));
   }
+#endif
+
   {
     std::weak_ptr<UvppdDaemon> access_weak = daemon;
     access_options.on_closed = [access_weak](std::uint64_t connection_id) {
       auto self = access_weak.lock();
       if (!self) return;
-      self->OnConnectionClosed(connection_id);
+      self->OnAccessClosed(connection_id);
     };
   }
-#endif
 
   std::weak_ptr<UvppdDaemon> weak = daemon;
   AccessPacketHandler handler =
@@ -150,6 +158,13 @@ Result<std::shared_ptr<UvppdDaemon>> UvppdDaemon::Create(
   auto created_access = AccessServer::Create(loop, access_options, std::move(handler));
   if (!created_access) return Error(created_access.error());
   daemon->access_ = *created_access;
+
+  if (daemon->options_.enable_rooms) {
+    // 房间服务拿的是 `connections()` 的地址：连接表与 AccessServer 同寿命，指针稳定。
+    auto rooms = RoomService::Create(&daemon->access_->connections(), daemon->options_.room_options);
+    if (!rooms) return Error(rooms.error());
+    daemon->rooms_ = std::move(*rooms);
+  }
 
   daemon->lifecycle_.Reset(NowMillis());
   return daemon;
@@ -226,6 +241,12 @@ Task<void> UvppdDaemon::HandlePacket(std::shared_ptr<AccessConnection> connectio
 
   std::string connection_key = "c";
   if (connection != nullptr) connection_key += std::to_string(connection->id());
+  if (connection != nullptr && !connection->peer_id().empty() &&
+      connection_peers_.find(connection->id()) == connection_peers_.end()) {
+    // 房间退房发生在 `on_closed`（那时连接已从表里移除，只剩 connection_id），
+    // 所以 peer 身份必须在还看得到连接的时候记下来。
+    connection_peers_.emplace(connection->id(), connection->peer_id());
+  }
 
   auto decision = guard_->AdmitConnection(connection_key, packet.header.tenant_id, now_ms);
   if (!decision.allowed) {
@@ -302,6 +323,26 @@ wire::Error TenantRetryableError(std::string message) {
   return error;
 }
 
+/// `room.*` 的失败回包：参数/房间号非法是客户端问题（不可重试），上限打满是背压
+/// （可重试，客户端换个房间或稍后再进就是正解）。
+wire::Error RoomRejectError(int status) {
+  wire::Error error;
+  if (status == UV_ENOSPC) {
+    error.code = static_cast<std::uint32_t>(wire::ErrorCode::kOverloaded);
+    error.message = "room capacity exceeded";
+    error.retryable = true;
+  } else if (status == UV_EINVAL) {
+    error.code = static_cast<std::uint32_t>(wire::ErrorCode::kUnspecified);
+    error.message = "room request invalid";
+    error.retryable = false;
+  } else {
+    error.code = static_cast<std::uint32_t>(wire::ErrorCode::kInternalError);
+    error.message = "room request failed";
+    error.retryable = true;
+  }
+  return error;
+}
+
 }  // namespace
 
 Task<void> UvppdDaemon::DispatchTenantPacket(std::shared_ptr<AccessConnection> connection,
@@ -356,7 +397,9 @@ Task<void> UvppdDaemon::DispatchTenantPacket(std::shared_ptr<AccessConnection> c
     co_return;
   }
 
-  if (!options_.on_tenant_message) {
+  const bool room_control =
+      rooms_ != nullptr && IsRoomControlMsgType(tenant.header.tenant_msg_type);
+  if (!room_control && !options_.on_tenant_message) {
     // 没有业务处理点：占位要立刻释放（否则 30 s 内同一 client_msg_id 全被当成 in-flight），
     // 并回可重试错误——不静默丢包。
 #if UVPP_HAS_REDIS
@@ -373,7 +416,12 @@ Task<void> UvppdDaemon::DispatchTenantPacket(std::shared_ptr<AccessConnection> c
     co_return;
   }
 
-  auto handled = co_await options_.on_tenant_message(connection, tenant);
+  Result<std::string> handled = Error(UV_ENOTSUP);
+  if (room_control) {
+    handled = HandleRoomPacket(connection, tenant, packet.payload);
+  } else {
+    handled = co_await options_.on_tenant_message(connection, tenant);
+  }
   if (!handled) {
 #if UVPP_HAS_REDIS
     if (tenant_admission_ != nullptr) {
@@ -385,7 +433,11 @@ Task<void> UvppdDaemon::DispatchTenantPacket(std::shared_ptr<AccessConnection> c
     guard_->FailTenantPacket(tenant.header.client_msg_id);
 #endif
     impl_->tenant_rejected.fetch_add(1, std::memory_order_relaxed);
-    SendErrorReply(connection, packet, TenantRetryableError("tenant handler failed"));
+    if (room_control) {
+      SendErrorReply(connection, packet, RoomRejectError(handled.error()));
+    } else {
+      SendErrorReply(connection, packet, TenantRetryableError("tenant handler failed"));
+    }
     co_return;
   }
 
@@ -408,6 +460,56 @@ Task<void> UvppdDaemon::DispatchTenantPacket(std::shared_ptr<AccessConnection> c
   auto reply = BuildTenantReply(packet, outcome, *handled);
   if (reply && connection != nullptr) (void)connection->SendPacket(*reply, true);
   co_return;
+}
+
+Result<std::string> UvppdDaemon::HandleRoomPacket(
+    const std::shared_ptr<AccessConnection>& connection, const wire::TenantPacket& tenant,
+    const std::string& tenant_packet) {
+  if (rooms_ == nullptr) return Error(UV_EINVAL);
+  const std::string peer_id = connection != nullptr ? connection->peer_id() : std::string();
+  if (peer_id.empty()) return Error(UV_EINVAL);  // 没注册的连接没有身份，进不了房间
+  const std::string room_id = RoomIdOf(tenant);
+  if (room_id.empty()) return Error(UV_EINVAL);
+
+  const std::string_view type = tenant.header.tenant_msg_type;
+  Result<RoomActionResult> action = Error(UV_EINVAL);
+  if (type == kRoomJoinMsgType) {
+    action = rooms_->Join(room_id, peer_id);
+  } else if (type == kRoomLeaveMsgType) {
+    action = rooms_->Leave(room_id, peer_id);
+  } else if (type == kRoomFanoutMsgType) {
+    action = rooms_->Announce(room_id, peer_id, tenant.header.tenant_id, tenant.header.app_id,
+                              tenant_packet, NowMillis());
+  }
+  if (!action) return Error(action.error());
+  if (type == kRoomJoinMsgType) {
+    impl_->room_joins.fetch_add(1, std::memory_order_relaxed);
+  } else if (type == kRoomLeaveMsgType) {
+    impl_->room_leaves.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    impl_->room_announces.fetch_add(1, std::memory_order_relaxed);
+    impl_->room_fanout_delivered.fetch_add(action->delivered, std::memory_order_relaxed);
+    impl_->room_fanout_dropped.fetch_add(action->dropped, std::memory_order_relaxed);
+    impl_->room_fanout_offline.fetch_add(action->offline, std::memory_order_relaxed);
+    impl_->room_fanout_over_cap.fetch_add(action->over_cap, std::memory_order_relaxed);
+  }
+  return action->Describe();
+}
+
+void UvppdDaemon::OnAccessClosed(std::uint64_t connection_id) {
+#if UVPP_HAS_REDIS
+  OnConnectionClosed(connection_id);
+#endif
+  if (rooms_ == nullptr) return;
+  const auto it = connection_peers_.find(connection_id);
+  if (it == connection_peers_.end()) return;
+  const std::string peer_id = it->second;
+  connection_peers_.erase(it);
+  // 同一 peer 可能刚被新连接接管：还有活连接就别退房，否则会把接管后的会话踢出房间。
+  if (peer_id.empty() || access_ == nullptr || access_->connections().FindByPeer(peer_id) != nullptr) {
+    return;
+  }
+  (void)rooms_->DropPeer(peer_id);
 }
 
 #if UVPP_HAS_REDIS
@@ -683,6 +785,36 @@ std::string UvppdDaemon::MetricsText() const {
           static_cast<double>(impl_->tenant_duplicate.load(std::memory_order_relaxed)));
   counter("uvppd_tenant_rejected", "tenant frames rejected before/without business handling",
           static_cast<double>(impl_->tenant_rejected.load(std::memory_order_relaxed)));
+  if (rooms_ != nullptr) {
+    const auto& room_stats = rooms_->stats();
+    gauge("uvppd_rooms", "rooms with at least one member", static_cast<double>(rooms_->room_count()));
+    gauge("uvppd_room_members", "room memberships across all rooms",
+          static_cast<double>(rooms_->member_total()));
+    counter("uvppd_room_joins", "room.join frames accepted",
+            static_cast<double>(room_stats.joins));
+    counter("uvppd_room_join_duplicates", "room.join frames that were already members",
+            static_cast<double>(room_stats.join_duplicates));
+    counter("uvppd_room_join_rejected", "room.join frames rejected by capacity limits",
+            static_cast<double>(room_stats.join_rejected));
+    counter("uvppd_room_leaves", "room.leave frames that removed a membership",
+            static_cast<double>(room_stats.leaves));
+    counter("uvppd_room_announces", "room.fanout frames accepted",
+            static_cast<double>(room_stats.broadcasts));
+    counter("uvppd_room_fanout_frames", "PushDeliver frames built by room fan-out",
+            static_cast<double>(room_stats.fanout_frames));
+    counter("uvppd_room_fanout_delivered", "PushDeliver frames queued on a member connection",
+            static_cast<double>(room_stats.delivered));
+    counter("uvppd_room_fanout_dropped", "PushDeliver frames dropped by connection backpressure",
+            static_cast<double>(room_stats.dropped));
+    counter("uvppd_room_fanout_offline", "room members with no live connection on this node",
+            static_cast<double>(room_stats.offline));
+    counter("uvppd_room_fanout_rejected", "PushDeliver frames rejected at hard water",
+            static_cast<double>(room_stats.rejected));
+    counter("uvppd_room_fanout_over_cap", "members skipped because max_fanout_per_message was hit",
+            static_cast<double>(room_stats.over_cap));
+    counter("uvppd_room_members_evicted", "memberships removed when their connection closed",
+            static_cast<double>(room_stats.evicted_on_close));
+  }
   counter("uvppd_rate_limited", "frames rejected by the guard",
           static_cast<double>(impl_->rate_limited.load(std::memory_order_relaxed)));
   counter("uvppd_guard_limited_server", "server-tier rate limit hits",

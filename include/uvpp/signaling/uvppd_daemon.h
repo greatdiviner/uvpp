@@ -37,6 +37,7 @@
 #include <uvpp/signaling/guard_async.h>
 #include <uvpp/signaling/kick_channel.h>
 #include <uvpp/signaling/redis_media.h>
+#include <uvpp/signaling/room_service.h>
 #include <uvpp/signaling/signaling_wire.h>
 #include <uvpp/store/redis/redis_connection.h>
 
@@ -85,6 +86,12 @@ struct UVPP_API UvppdOptions {
 
   /// `Shutdown()` 的宽限期（排空结束后再等连接退场）。
   std::chrono::milliseconds shutdown_grace{5000};
+
+  /// 房间扇出（L9 第十五片）：非 0 时 `Create()` 建一个 `RoomService`，`room.join` /
+  /// `room.leave` / `room.fanout` 三类租户消息由进程外壳直接处理，**不进**
+  /// `on_tenant_message`。关掉时这三类消息照旧落到业务钩子（老行为不变）。
+  bool enable_rooms = false;
+  RoomServiceOptions room_options{};
 
   /// 日志脱敏盐；空表示不加盐（仅测试）。
   std::string redaction_salt;
@@ -181,6 +188,9 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
   std::shared_ptr<ConnLease> lease() const noexcept { return lease_; }
 #endif
 
+  /// 房间服务；`enable_rooms == false` 时为 nullptr。
+  RoomService* rooms() const noexcept { return rooms_.get(); }
+
   AccessServer& access() noexcept { return *access_; }
   AccessSessionService& sessions() noexcept { return *sessions_; }
   SignalingGuard& guard() noexcept { return *guard_; }
@@ -206,8 +216,17 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
   std::unique_ptr<SignalingGuard> guard_;
   AccessLifecycle lifecycle_;
   AccessShutdownSignals signals_;
+  std::shared_ptr<RoomService> rooms_;
+  /// connection_id → peer_id（房间退房要按 peer 找，连接关闭回调只给得到 id）。
+  std::map<std::uint64_t, std::string> connection_peers_;
   Task<void> DispatchTenantPacket(std::shared_ptr<AccessConnection> connection,
                                   wire::Packet packet);
+  /// `room.*` 保留类型的处理：进/退房与一次扇出，返回进 `Ack.message` 的描述串。
+  Result<std::string> HandleRoomPacket(const std::shared_ptr<AccessConnection>& connection,
+                                       const wire::TenantPacket& tenant,
+                                       const std::string& tenant_packet);
+  /// 连接关闭收尾（房间退房 + Redis 租约释放）；`on_closed` 回调里跑。
+  void OnAccessClosed(std::uint64_t connection_id);
 #if UVPP_HAS_REDIS
   Task<void> AfterSessionPacket(std::shared_ptr<AccessConnection> connection,
                                 wire::PacketType type);

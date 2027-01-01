@@ -1,4 +1,4 @@
-# uvppd 整链容量基线（L9 第十四片，v7.19.4）
+# uvppd 整链容量基线（L9 第十四/十五片，v7.20.0）
 
 本文件记录"对着真跑起来的 `uvppd` 开连接"的实测数字：建连、TLS 握手、Handshake+Register
 三段耗时，以及服务端的 FD / 内存 / 线程占用。所有数字都由 `apps/uvppload` 产出，命令见文末。
@@ -89,3 +89,62 @@ awk '/Threads/{print $2}' /proc/$PID/status
 
 `--batch` 控制"同时在建"的连接数：一次性铺满 1000 条会把压力全丢进内核 SYN 队列，
 量到的是丢弃率而不是服务端能力。上表的 `--batch` 是 5 / 20 / 40 / 50。
+
+## 6. 房间扇出（L9 第十五片）
+
+`uvppd --rooms` 才有的那条路径：进房（`room.join`）→ 同一房间一条连接发 `room.fanout` →
+其余成员各收一帧 `kPushDeliver`。压测用 `uvppload --room-size S --announces N`：
+每 S 条连接同处一间，房间第 0 号成员按 `--announce-interval-ms` 发 N 条。
+
+**守恒关系**（每一格都核对过）：`delivered == announces × (S - 1)`。差一个都说明丢帧。
+
+| 连接数 | 房间数×人数 | announce 数 / 间隔 | 服务端扇出帧 | 客户端收到 | fanout p50 / p95 / p99 | connect p95 | tls p50 | register p95 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 100 | 10×10 | 50 / 20 ms | 4500 | 4500 | 2.36 / 3.45 / 4.25 ms | 0.96 ms | 15.0 ms | 2.92 ms |
+| 200 | 10×20 | 20 / 50 ms | 3800 | 3800 | 2.60 / 4.53 / 5.58 ms | 1.44 ms | 20.0 ms | 1.95 ms |
+| 500 | 10×50 | 20 / 100 ms | 9800 | 9800 | 5.75 / 16.08 / 35.28 ms | 2.98 ms | 46.6 ms | 2.61 ms |
+| 1000 | 10×100 | 10 / 200 ms | 9900 | 9900 | 19.34 / 26.09 / 29.05 ms | 6.89 ms | 99.1 ms | 3.35 ms |
+| 1000 | 2×500 | 5 / 400 ms | 4990 | 4990 | 21.92 / 26.75 / 27.87 ms | 7.46 ms | 111.4 ms | 3.67 ms |
+
+资源（1000 连接保持期取样）：RSS **140 MB**（≈140 KB/连接，比只有心跳时多 ~22 KB —— 房间
+成员表 + 每连接一次 tenant 序号窗口）、FD **1014**（1/连接）、线程恒 **2**。
+
+三条结论：
+
+- **扇出本身不是瓶颈**：单帧扇出延迟（p50 2.4 ms @10 人房间）随房间人数线性涨到 ~20 ms，
+  涨的是"一个 loop 线程里连续编码+入队 99~499 帧"的批量成本，不是锁或系统调用。
+  1000 连接 × 10 房间时同一 tick 落 990 帧、p99 仍 < 30 ms。
+- **零丢弃、零离线、零超容**：五组全部 `dropped=0 / offline=0 / rejected=0 / over_cap=0`。
+  扇出帧带 `kPushFlagDroppable`，队列到高位会丢新帧并计数——这些数字说明 2 MiB 的
+  单连接发送队列在 99~499 帧/次的突发下仍没被顶到。
+- **`register` 不受扇出影响**：p95 仍 2~3.7 ms，和第十四片只有心跳时的 2.6 ms 同量级。
+
+### 必须写清楚的两个"读法陷阱"
+
+1. **租户档限流会先于扇出打满**：默认 `tenant` 档 200/s、突发 400。一次性铺 1000 条
+   `room.join` 会被拒（实测 416 帧被 `guard_limited_tenant` 拦下、客户端 256 条进房失败）。
+   上表是用 `uvppd --tenant-rate-limit 5000 --tenant-burst 20000` 跑的，**代表服务端能力**；
+   想量"默认限流下的真实准入"就别改这两个开关。`uvppload` 对 `kRateLimited` 会按服务端
+   给的 `retry_after_ms` 重发进房包（真客户端也是这么干的）。
+2. **幂等键与序号窗口跨轮次残留**：`client_msg_id` 在服务端 30 s 内是去重窗口，`tenant_seq`
+   序号窗口按 `tenant_id|peer_id` 记住"下一个期望序号"。同一个 daemon 连跑两轮压测，第二轮
+   会整批吃"重放"（`uvppd_tenant_duplicate` 暴涨、`delivered=0`）。`uvppload` 每轮自己带
+   `run_id`（启动毫秒）进 `client_msg_id` 与 `client_register_id`，所以换轮次不用重启 daemon；
+   自己写客户端时别忘了这一点。
+
+### 复跑
+
+```bash
+# 服务端：开房间，放宽租户档（对齐上表口径）
+apps/uvppd --node-id bench --rooms --tenant-rate-limit 5000 --tenant-burst 20000 \
+           --listen 127.0.0.1:17109 --admin-listen 127.0.0.1:18109 \
+           --cert cert.pem --key key.pem --max-connections 4096
+
+# 10 间房、每间 100 人、每间 10 次 announce
+apps/uvppload --endpoint 127.0.0.1:17109 --connections 1000 --batch 64 \
+              --seconds 12 --room-size 100 --announces 10 \
+              --announce-interval-ms 200 --warmup-ms 300 --json
+
+# 服务端口径
+curl -s http://127.0.0.1:18109/metrics | grep -E '^uvppd_room'
+```
