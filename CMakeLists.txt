@@ -2421,6 +2421,17 @@ if(UVPP_BUILD_BENCHMARKS AND NOT CMAKE_CROSSCOMPILING)
     endif()
   endforeach()
 
+  # 日志性能门禁（PLAN-LOG §性能契约）：四个固定场景 + 预算表比对。
+  # 它不是"选型证据"而是回归闸门，所以 `--gate` 才是它的默认用法（见
+  # scripts/log-perf-gate.sh 与 docs/LOG-PERF-GATE.md）。
+  add_executable(uvpp_bench_log benchmarks/log_throughput.cc)
+  target_link_libraries(uvpp_bench_log PRIVATE uvpp)
+  target_include_directories(uvpp_bench_log PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks)
+  if(MSVC)
+    target_compile_options(uvpp_bench_log PRIVATE /utf-8 /Zc:__cplusplus)
+    target_compile_definitions(uvpp_bench_log PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+
   # Same-machine comparison of the P2P QUIC backends on the shared socket.  It
   # only makes sense with at least one backend compiled in, and it borrows the
   # test suite's embedded self-signed certificate, so it is registered here

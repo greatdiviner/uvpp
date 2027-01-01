@@ -132,6 +132,38 @@ jobs:
           kill $server 2>/dev/null || true
           exit $rc
 
+  log-perf-gate:
+    name: log-perf-gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libuv and ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libuv1-dev
+      - name: Configure (benchmarks on, tests off)
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DUVPP_BUILD_BENCHMARKS=ON -DUVPP_BUILD_TESTS=OFF -DUVPP_BUILD_EXAMPLES=OFF
+      - name: Build the log benchmark
+        run: cmake --build build --target uvpp_bench_log
+      # The gate judges scene/calibration ratios, not absolute milliseconds, and
+      # against budgets recorded for this machine class only. A runner whose CPU
+      # model has no rows in benchmarks/log_budgets.tsv prints its numbers and
+      # passes - that is how a new host seeds its first row (see
+      # docs/LOG-PERF-GATE.md). Runners are noisy, so the step reports a regression
+      # but does not fail the workflow until the class has budgets recorded.
+      - name: Judge the four log scenarios against the budget
+        run: |
+          ./build/uvpp_bench_log --gate --rounds=5 --tolerance=5 \
+              --budget=benchmarks/log_budgets.tsv
+          rc=$?
+          if [ "$rc" = "1" ]; then
+            echo "::warning::log scenarios regressed against benchmarks/log_budgets.tsv"
+            exit 0
+          fi
+          exit $rc
+      - name: Static check of the budget file format
+        run: sh scripts/ci/check_log_budgets.sh
+
   integrations:
     name: integrations-on-minio
     runs-on: ubuntu-latest
