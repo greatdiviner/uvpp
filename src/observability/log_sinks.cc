@@ -38,6 +38,7 @@
 #include <os/log.h>
 #endif
 #if defined(_WIN32)
+#include <io.h>
 #include <windows.h>
 #else
 #include <dirent.h>
@@ -544,6 +545,33 @@ const ConsoleSink::Options& ConsoleSink::options() const noexcept { return impl_
 // FileSink：统一持久化文件 Sink（mmap 环形 WAL + 归档 writer，绝不丢日志）
 // ---------------------------------------------------------------------------
 namespace {
+// 平台无关的"真正写到设备"。两处平台差异都在这里收口，别处不要再直接调 fsync/msync：
+// - POSIX：fsync(fd) / msync(MS_SYNC) 都是同步语义，调用返回即已过电。
+// - Windows：FlushViewOfFile 只把脏页交给文件系统缓存，MS 文档明确要求再调
+//   FlushFileBuffers 才能真正落到设备；此前只调前者，等于 `sync_flush` 在 Windows 上
+//   不覆盖掉电（与 POSIX 的承诺不一致），这版补上。
+void SyncFdToDisk(int fd) noexcept {
+  if (fd < 0) return;
+#if defined(_WIN32)
+  const intptr_t os_handle = ::_get_osfhandle(fd);
+  if (os_handle == -1) return;
+  (void)::FlushFileBuffers(reinterpret_cast<HANDLE>(os_handle));
+#else
+  (void)::fsync(fd);
+#endif
+}
+
+/// `fd` 可以为 -1：只做区域同步（Windows 上会退化成只 FlushViewOfFile）。
+void SyncMapRegionToDisk(char* addr, std::size_t len, int fd) noexcept {
+  if (addr == nullptr || len == 0) return;
+#if defined(_WIN32)
+  (void)::FlushViewOfFile(addr, static_cast<SIZE_T>(len));
+  SyncFdToDisk(fd);
+#else
+  (void)::msync(addr, len, MS_SYNC);
+#endif
+}
+
 bool RenameReplace(const std::string& from, const std::string& to) noexcept {
 #if defined(_WIN32)
   std::remove(to.c_str());
@@ -657,7 +685,10 @@ struct FileRingMapping {
   int Sync() noexcept {
     if (address == nullptr) return UV_EIO;
 #ifdef _WIN32
-    return ::FlushViewOfFile(address, static_cast<SIZE_T>(size)) ? 0 : UV_EIO;
+    if (!::FlushViewOfFile(address, static_cast<SIZE_T>(size))) return UV_EIO;
+    // 只刷视图不保证到设备，必须再刷文件句柄（MS 文档要求两者配合）。
+    if (file == INVALID_HANDLE_VALUE) return UV_EIO;
+    return ::FlushFileBuffers(file) ? 0 : UV_EIO;
 #else
     return ::msync(address, static_cast<std::size_t>(size), MS_SYNC) == 0 ? 0 : UV_EIO;
 #endif
@@ -2014,10 +2045,7 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
       auto flush_slot = [this](ThreadSlot& s) {
         std::lock_guard<SpinMutex> sl(s.io_lock);
         (void)FlushWalLocked(s);
-        if (options.sync_flush) {
-          const int fd = s.fd.load(std::memory_order_relaxed);
-          if (fd >= 0) (void)::fsync(fd);
-        }
+        if (options.sync_flush) SyncFdToDisk(s.fd.load(std::memory_order_relaxed));
       };
       for (std::uint32_t i = 0; i < kSlotCount; ++i) {
         ThreadSlot* p = static_cast<ThreadSlot*>(slots_[i].load(std::memory_order_acquire));
@@ -2036,11 +2064,8 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
         char* map = s.map.load(std::memory_order_relaxed);
         const std::uint64_t used = s.pos.load(std::memory_order_relaxed);
         if (map == nullptr || used == 0) continue;
-#if defined(_WIN32)
-        (void)::FlushViewOfFile(map, static_cast<SIZE_T>(used));
-#else
-        (void)::msync(map, static_cast<std::size_t>(used), MS_SYNC);
-#endif
+        SyncMapRegionToDisk(map, static_cast<std::size_t>(used),
+                            s.fd.load(std::memory_order_relaxed));
       }
     }
   }
@@ -2224,7 +2249,7 @@ void FileSink::Close() noexcept {
         const std::uint64_t used = s.pos.load(std::memory_order_relaxed);
         const int fd = s.fd.load(std::memory_order_relaxed);
         if (fd >= 0) {
-          if (impl.options.sync_flush) (void)::fsync(fd);
+          if (impl.options.sync_flush) SyncFdToDisk(fd);
           ::close(fd);
         }
         impl.DestroyWalLocked(s);

@@ -1,3 +1,42 @@
+## 7.23.1 — 2027-01-01
+
+### 跨平台一致性：`sync_flush` 在 Windows 上其实是假落盘，补了 `FlushFileBuffers`；并把平台差异列成一张会自我检查的表
+
+这一版来自一条正常的怀疑：日志模块的十来个平台分支，凭什么认为它们在五个平台上语义相同？
+
+**查出来的真实不一致（1 条，已修）**：`sync_flush=true` 的文档语义是"每次刷盘后 msync，覆盖掉电/OS
+崩溃"。POSIX 侧 `msync(MS_SYNC)` 与 `fsync` 都是同步语义，调用返回即已过电；Windows 侧只调用了
+`FlushViewOfFile`——MS 文档明确要求它与 `FlushFileBuffers` 配合才算真正写到设备，只刷视图等于把脏页
+交给文件系统缓存。也就是说这个开关在 Windows 上一直不覆盖掉电。修法是在
+`src/observability/log_sinks.cc` 收口两个静态助手：
+
+- `SyncFdToDisk(int fd)`：POSIX `fsync` / Windows `FlushFileBuffers(_get_osfhandle(fd))`；
+- `SyncMapRegionToDisk(char*, size_t, int fd)`：POSIX `msync(MS_SYNC)` / Windows
+  `FlushViewOfFile` 再 `SyncFdToDisk`。
+
+模块内不再有裸 `fsync` / `FlushViewOfFile` 调用点（`FileRingMapping::Sync()` 也走同一条路）。
+两处都在零热路径的位置：`sync_flush` 默认关，热路径分支不变，日志吞吐无变化（门禁五场景仍 PASS）。
+
+**查出来但决定不修的（1 条，已记录）**：gzip 归档在 POSIX 上直写最终 `.gz`（省一次 rename），Windows
+上写 `.tmp` 再 rename。结果一致（压缩成功才算数、源 `.log` 只在成功后删），只有崩溃残留不同：POSIX
+留下截断的 `.gz`，Windows 留下 `.tmp`。改成统一会牺牲 POSIX 快路径，不值得。
+
+**其余 8 条轴的结论**（映射、WAL 删除、归档原子替换、zip 自包含写入、控制台设施、目录扫描、压缩线程
+亲和、进程名）逐条列进 `docs/LOG-PLATFORM-MATRIX.md`，每条都写了"在哪个平台用什么机制、等价与否、
+在哪个作业被验证"。表里也写清了它不证明什么：它不证明掉电后一定不丢，CI 只能断言我们调了正确的系统
+调用。
+
+**让这张表不会过期**：`scripts/ci/check_log_platform_matrix.sh` 从日志源码里抓所有 `#if defined(X)`，
+剔掉编译器/架构/特性宏与 `UVPP_` 前缀，剩下的每个宏都必须在矩阵里出现——将来有人加
+`#if defined(__FreeBSD__)` 却不登记，CI 直接红。另外校验 10 条轴齐全、每行 7 列无空单元格，并接进
+`.github/workflows/ci.yml` 的 `log-platform-matrix` 作业。反向验证：临时在 `src/observability/log_archive.h`
+尾部加 `#if defined(__FreeBSD__)`，检查如实报 `FAIL: 日志源码用到平台宏 '__FreeBSD__'` 并返回 1，删掉后
+恢复 PASS。
+
+测试：`version` 12/12、`log` 90/90、`log_route` 26/26、`log_template` 17/17、`coro` 44/44；门禁五场景
+`PASS`（`fmt_json +2.1%` / `fmt_json_utf8 +0.4%` / `real_json +3.0%` / `real_json_utf8 +7.2%` /
+`real_text_utf8 +4.2%`，均在各自容差内，`real_json_utf8` 的 +7.2% 是本机共享云主机的常态散布）。
+
 ## 7.23.0 — 2027-01-01
 
 ### 把"不会丢日志"从一句承诺变成两个可读的水位：背压与失败分类进 `Stats`

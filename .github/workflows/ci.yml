@@ -132,6 +132,14 @@ jobs:
           kill $server 2>/dev/null || true
           exit $rc
 
+  log-platform-matrix:
+    name: log-platform-matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Every platform branch in the log module is registered in the matrix
+        run: ./scripts/ci/check_log_platform_matrix.sh
+
   log-perf-gate:
     name: log-perf-gate
     runs-on: ubuntu-latest
