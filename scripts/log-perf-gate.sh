@@ -32,6 +32,14 @@ for arg in "$@"; do
   esac
 done
 
+# A missing budget file is the one failure mode that would look like a pass: every
+# scenario prints "no baseline" and the binary exits 0. Refuse it here instead.
+if [ ! -f "$BUDGETS" ]; then
+  echo "missing budget file: $BUDGETS" >&2
+  echo "record one for this machine with: sh scripts/log-perf-gate.sh --record" >&2
+  exit 2
+fi
+
 if [ ! -x "$BIN" ]; then
   [ -d "$BUILD_DIR" ] || { echo "no build dir: $BUILD_DIR (set BUILD_DIR=...)" >&2; exit 2; }
   echo "building uvpp_bench_log in $BUILD_DIR ..." >&2

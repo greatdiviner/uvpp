@@ -53,6 +53,10 @@ x86_64-AMD-EPYC-9Y24-96-Core-Processor	fmt_json	2.538	5.0
 机器类型 = `uname -m` + `/proc/cpuinfo` 的 `model name`（压成 `x86_64-AMD-EPYC-9Y24-96-Core-Processor`
 这种短横线 slug）。可以用 `--class=NAME` 覆盖。
 
+**容差是按行存的，因为"多少才算回归"取决于机器**：独占、频率锁定的机器 5% 就够；共享的
+云主机上同一份二进制的最好一轮就能差 11%（实测 16.1–20.05 ms），这种机器必须给到 10%，
+否则门禁本身就成了噪声报警器。这一个数字不要抄，按自己机器上重跑 5 次的散布定。
+
 **只有表里点名的机器类型才会被判定。** 陌生机器会打印自己的数字并 `PASS`——这正是新主机录入
 第一行预算的方式，而不是把别人的预算硬套上去。
 
@@ -63,6 +67,10 @@ sh scripts/log-perf-gate.sh                # 构建（需要时）+ 判定
 sh scripts/log-perf-gate.sh --record       # 把本机这轮的数字录成基线
 BUILD_DIR=/path/to/build sh scripts/log-perf-gate.sh
 ```
+
+直接跑二进制时注意一点：`--budget` 指的文件不存在时，每个场景都会打印 `no baseline` 并 **PASS**——
+这是刻意留给"新机器还没有预算"的行为，但它和"通过"看起来太像，所以脚本会先检查文件是否存在，
+缺文件直接 `exit 2`，不给你一个假通过。
 
 脚本在判定前会先说三件影响可信度的事：构建目录是否存在、`/proc/loadavg` 是否已经有别的活、
 CPU governor 是不是 `performance`。它不会替你决定，但会把这些写在你要看的输出里。
