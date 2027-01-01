@@ -1207,3 +1207,26 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   与客户端连接的池化使用冲突，属部署层）；
   `KickSubscriber::Run()` 的断线重连（返回 `UV_EOF` 让上层决定换连接/换节点）。
 - **测试**：默认树 1372 / 0、`UVPP_REDIS=ON` 树 1478 / 0（本批 +7）；五条 CI 校验全绿。
+
+**L9 第十一片落地记录（v7.19.0）**
+
+- 交付：`UvppdDaemon::AttachKickSource(std::shared_ptr<store::redis::Subscriber>)`、
+  `apps/uvppd/main.cc` 的 `sig:kick` 发布端装配 + `started()` 里的独占订阅连接、启动失败降级告警。
+- **缺口**：第十片把通道做成了可单测的件，但进程里没有接线——`kick_publisher` / `kick_source`
+  两个字段空着，`Start()` 里那半条 `Spawn(ServeKickChannel())` 没有订阅者可消费。
+- **为什么订阅要一条独占连接**：`RedisAccessSessionStore` / `ConnRegistry` 用的是池化 `Client`，
+  每次 `Execute` 借一条连接发一条命令就还；订阅态连接的生命周期是"整条连接一直读推送"，
+  一旦被池化借走就会把别人的命令答复吃掉。所以 `started()` 单独 `Dial` 一条，不还池。
+- **接线时机从 `Start()` 挪到 `AttachKickSource()`**：消费循环挂在"订阅连接到手"这个事件上，
+  而不是挂在"daemon 开始服务"上。否则没配订阅连接时 `Start()` 会起一条永远 `Next()` 不到东西
+  的协程，`UV_EOF` 一退还得靠计数分辨是"没接"还是"断了"。
+- **启动路径的选择：降级而不是退出**。`--redis-url` 连不上时，`sig:session` / `sig:conn`
+  的失败本身已经在健康检查里可见；踢线通道是可选件（第十片的设计前提就是"没人订阅就丢"），
+  所以这里只告警并把语义降回 45 s TTL 自愈，不阻断单节点启动——这也让无 Redis 的开发机
+  仍能跑完整进程冒烟。
+- **GCC 11.4 的协程坑**：`Connection::Dial` 的 `Options` / `DialOptions` 若以临时量传入，
+  协程帧里的引用会在挂起后失效，进程启动即 `free(): invalid pointer`。必须用具名局部量
+  （与 `DirectDialer::Open` 里同一处绕法）。
+- **测试与验证**：`uvpp_tests` 默认树 1372 / 0、`UVPP_REDIS=ON` 树 1478 / 0；
+  进程冒烟覆盖"无 `--redis-url`"与"有但连不上"两条路径；五条 CI 校验全绿。
+- **下一片**：`KickSubscriber::Run()` 的断线重连，或 `deploy/compose` + 整链压测（§18.1/§18.2）。

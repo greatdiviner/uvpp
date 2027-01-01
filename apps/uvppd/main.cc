@@ -12,6 +12,8 @@
 // SPDX-License-Identifier: MIT
 
 #include <uvpp/uvpp.h>
+#include <uvpp/store/redis/redis_connection.h>
+#include <uvpp/store/redis/redis_subscriber.h>
 #include <uvpp/transport/stream_adapter.h>
 #include <uvpp/web/websocket.h>
 
@@ -464,11 +466,13 @@ int main(int argc, char** argv) {
     redis_client_holder = *redis_client;
     session_store = uvpp::signaling::RedisAccessSessionStore::Create(redis_client_holder);
     options.conns = uvpp::signaling::RedisConnRegistry::Create(redis_client_holder);
-    if (session_store == nullptr || options.conns == nullptr) {
+    options.kick_publisher = uvpp::signaling::KickPublisher::Create(redis_client_holder);
+    if (session_store == nullptr || options.conns == nullptr || options.kick_publisher == nullptr) {
       std::fprintf(stderr, "uvppd: redis media setup failed\n");
       return 1;
     }
-    std::printf("uvppd: sig:session / sig:conn on redis %s\n", config.redis_url.c_str());
+    std::printf("uvppd: sig:session / sig:conn / sig:kick(发布) on redis %s\n",
+                config.redis_url.c_str());
 #else
     std::fprintf(stderr,
                  "uvppd: --redis-url needs a build with UVPP_REDIS=ON (this binary has no "
@@ -529,6 +533,35 @@ int main(int argc, char** argv) {
   }
 
   auto started = [&]() -> Task<void> {
+#if UVPP_HAS_REDIS
+    // `sig:kick` 的订阅要一条**独占**连接（进了订阅态就不能再跑普通命令，也不走连接池），
+    // 所以单独 Dial 一条，成功才接上；失败只告警——接管退化成等 45 s TTL 自愈，不影响启动。
+    if (!config.redis_url.empty()) {
+      const Endpoint kick_endpoint = Endpoint::FromString(config.redis_url.c_str());
+      // 具名局部量：GCC 11.4 在协程里看到临时的 Dial 参数会踩到已知缺陷
+      // （`redis_connection.cc` 的 `DirectDialer::Open` 有同样的注释）。
+      uvpp::store::redis::Connection::Options kick_options;
+      uvpp::store::redis::Connection::DialOptions kick_dial;
+      auto connection = co_await uvpp::store::redis::Connection::Dial(
+          loop.get(), kick_endpoint, std::move(kick_options), kick_dial);
+      if (!connection) {
+        std::printf("uvppd: sig:kick subscribe skipped (dial: %s); cross-node kicks degrade to TTL\n",
+                    uvpp::StrError(connection.error()).c_str());
+      } else {
+        auto subscriber = co_await uvpp::store::redis::Subscriber::Create(*connection);
+        if (!subscriber) {
+          std::printf("uvppd: sig:kick subscribe skipped (subscriber: %s); cross-node kicks "
+                      "degrade to TTL\n",
+                      uvpp::StrError(subscriber.error()).c_str());
+        } else if (const auto attached = daemon->AttachKickSource(*subscriber); !attached) {
+          std::printf("uvppd: sig:kick subscribe skipped (%s)\n",
+                      uvpp::StrError(attached.error()).c_str());
+        } else {
+          std::printf("uvppd: sig:kick subscribed on %s\n", config.redis_url.c_str());
+        }
+      }
+    }
+#endif
     auto start = co_await daemon->Start();
     if (!start) {
       std::fprintf(stderr, "uvppd: start: %s\n", uvpp::StrError(start.error()).c_str());

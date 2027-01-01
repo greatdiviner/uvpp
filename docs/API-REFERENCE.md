@@ -3140,6 +3140,22 @@ co_await lease->OnClosed(peer_id, connection_id);
 指标：`uvppd_conn_cross_node_takeovers`、`uvppd_kick_published_failures`、`uvppd_kick_received`、
 `uvppd_kick_channel_errors`。
 
+`UvppdDaemon::AttachKickSource(std::shared_ptr<store::redis::Subscriber>)` → `Result<void>`
+（L9 第十一片 v7.19.0）把订阅连接从"options 里给一个"改成"运行时接一根"：内部建
+`KickSubscriber` 并起消费循环，空参 `UV_EINVAL`、重复接 `UV_EALREADY`。给了
+`UvppdOptions::kick_source` 时 `Create()` 会自己调它；进程入口更适合用 `AttachKickSource`
+——订阅连接要独占，且要在 `Start()` 之前就位。
+
+```cpp
+// apps/uvppd/main.cc 的形态：先 Dial 一条独占连接，再交给 daemon。
+Connection::Options kick_options;              // 具名局部量：GCC 11.4 协程不接受临时量
+Connection::DialOptions kick_dial;
+auto connection = co_await Connection::Dial(loop.get(), kick_endpoint,
+                                            std::move(kick_options), kick_dial);
+auto subscriber = Subscriber::Create(*connection);
+daemon->AttachKickSource(*subscriber);         // 失败只告警：跨节点踢线退化为 45 s TTL 自愈
+```
+
 ### 租户上行消息分发（`tenant_dispatch.h`，L9 第八片 v7.17.0）
 
 | 类型 / 函数 | 用途 | 签名要点 |

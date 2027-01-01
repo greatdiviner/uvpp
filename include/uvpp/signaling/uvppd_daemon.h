@@ -161,6 +161,10 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
   std::string MetricsText() const;
 
 #if UVPP_HAS_REDIS
+  /// 运行期接上 `sig:kick` 订阅连接（`apps/uvppd` 在 Redis 可用时调；也可换连接后重接）。
+  /// 已接过返回 `UV_EALREADY`；`subscriber` 为空返回 `UV_EINVAL`。
+  Result<void> AttachKickSource(std::shared_ptr<store::redis::Subscriber> subscriber);
+
   /// `sig:conn` 租约（没配 `conns` 时为空）。
   std::shared_ptr<ConnLease> lease() const noexcept { return lease_; }
 #endif

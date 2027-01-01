@@ -1,3 +1,29 @@
+## 7.19.0 — 2026-12-31
+
+### 信令：把 `sig:kick` 接进 `uvppd` 进程（PLAN-SIGNALING §14 L9 第十一片）
+
+上一片只做出了踢线通道这个"件"：`KickPublisher` / `KickSubscriber` 能编能解、有单测，
+但 `apps/uvppd` 里没有一根线把它插上——发布端和订阅端都还在部署层的想象里。这一片接上。
+
+- **`UvppdDaemon::AttachKickSource(subscriber)`**：把一个处于订阅态的
+  `store::redis::Subscriber` 交给 daemon，内部建 `KickSubscriber` 并 `Spawn` 消费循环。
+  空参 `UV_EINVAL`、重复接 `UV_EALREADY`（两条消费循环会互相抢 `Next()`）。
+  `Create()` 里原来内联的 lambda 改为调它，`Start()` 里原先的 `Spawn(ServeKickChannel())`
+  删掉——消费循环的归属从"Start 时机"改成"接线时机"。
+- **`apps/uvppd/main.cc`**：给 `--redis-url` 时同时装配 `sig:session` / `sig:conn` / `sig:kick(发布)`；
+  `started()` 在 `daemon->Start()` 之前单独 `Dial` 一条**独占**连接做订阅（订阅态连接不能与
+  池化的 `Execute` 复用），`Subscriber::Create(*connection)` → `AttachKickSource`。
+  任一步失败只告警：`sig:kick subscribe skipped (dial: …); cross-node kicks degrade to TTL`。
+- **踩坑（值得记）**：`co_await Connection::Dial(loop, ep, Options{}, DialOptions{})` 传临时量
+  会让进程在带 `--redis-url` 时启动即 `free(): invalid pointer` 崩掉——GCC 11.4 在协程帧里
+  对临时的聚合参数有已知缺陷（`DirectDialer::Open` 里早有同样的注释）。改成两个具名局部量后
+  正常。这类缺陷的表现是"配置项一开就崩、不开就好"，很容易被误判成业务代码问题。
+- **冒烟**：本机无 Redis，只能验降级路径——`--redis-url 127.0.0.1:6390` 时打印告警、
+  `healthz` 返回 `phase=ACTIVE`、`metrics` 里四条 `uvppd_kick*` 全在且为 0；不带该参数行为不变。
+- **测试**：默认树 1372 / 0、`UVPP_REDIS=ON` 树 1478 / 0；五条 CI 校验全绿。
+- **未做**：`KickSubscriber::Run()` 的断线重连（返回 `UV_EOF` 交上层决定换连接/换节点）；
+  `deploy/compose` 与整链压测。
+
 ## 7.18.3 — 2026-12-31
 
 ### 信令：跨节点踢线通道（PLAN-SIGNALING §14 L9 第十片）

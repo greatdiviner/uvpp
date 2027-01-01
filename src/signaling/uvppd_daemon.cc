@@ -82,14 +82,7 @@ Result<std::shared_ptr<UvppdDaemon>> UvppdDaemon::Create(
   daemon->kick_publisher_ = daemon->options_.kick_publisher;
   if (daemon->options_.kick_source != nullptr) {
     // 回调直接打本 daemon：订阅端与 daemon 同寿命，这里用裸指针是安全的（无环、无锁）。
-    UvppdDaemon* raw = daemon.get();
-    auto subscribed = KickSubscriber::Create(
-        daemon->options_.kick_source, [raw](const KickNotice& notice) {
-          if (!notice.node_id.empty() && notice.node_id != raw->options_.node_id) return;
-          raw->impl_->kick_received.fetch_add(1, std::memory_order_relaxed);
-          raw->KickLocalConnection(notice.connection_id);
-        });
-    if (subscribed) daemon->kick_subscriber_ = *subscribed;
+    (void)daemon->AttachKickSource(daemon->options_.kick_source);
   }
   if (daemon->options_.idempotency != nullptr) {
     daemon->tenant_admission_ =
@@ -171,9 +164,6 @@ Task<Result<void>> UvppdDaemon::Start() {
     if (!installed) co_return Error(installed.error());
   }
   (void)Spawn(loop_, ServeUntilStopped());
-#if UVPP_HAS_REDIS
-  if (kick_subscriber_ != nullptr) (void)Spawn(loop_, ServeKickChannel());
-#endif
   co_return Result<void>{};
 }
 
@@ -451,6 +441,23 @@ std::uint64_t ParseConnectionKey(std::string_view key) {
 }
 
 }  // namespace
+
+Result<void> UvppdDaemon::AttachKickSource(
+    std::shared_ptr<store::redis::Subscriber> subscriber) {
+  if (subscriber == nullptr) return Error(UV_EINVAL);
+  if (kick_subscriber_ != nullptr) return Error(UV_EALREADY);
+  UvppdDaemon* raw = this;
+  auto subscribed = KickSubscriber::Create(
+      std::move(subscriber), [raw](const KickNotice& notice) {
+        if (!notice.node_id.empty() && notice.node_id != raw->options_.node_id) return;
+        raw->impl_->kick_received.fetch_add(1, std::memory_order_relaxed);
+        raw->KickLocalConnection(notice.connection_id);
+      });
+  if (!subscribed) return Error(subscribed.error());
+  kick_subscriber_ = *subscribed;
+  (void)Spawn(loop_, ServeKickChannel());
+  return Result<void>{};
+}
 
 Task<void> UvppdDaemon::PublishKick(KickNotice notice) {
   if (kick_publisher_ == nullptr) co_return;
