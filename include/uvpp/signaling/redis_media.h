@@ -175,6 +175,18 @@ struct UVPP_API ConnClaim {
 /// 三条 `sig:conn` 脚本的命令计划（对外暴露，便于单测直接断言 KEYS/ARGV 形状）。
 UVPP_API PlannedRedisCommand PlanConnClaim(std::string_view key, const ConnIdentity& identity,
                                            std::chrono::milliseconds ttl);
+/// 「认领 `sig:conn`」与「写 `sig:route`」合成一条 `EVAL`：`KEYS[1]` 是连接键、
+/// `KEYS[2]` 是路由键，两个写要么一起生效要么都不生效（脚本报错时 Redis 不回滚已经执行
+/// 的写，但调用方拿到错误就当整段没成功，不会出现"我们以为写进去了"）。
+///
+/// 为什么必须合成：两条独立命令之间存在"路由生效但租约没生效"的窗口——别的节点按路由把
+/// 帧扇到本节点，本节点 `sig:conn` 上却还没有主，于是扇出被判 offline；反过来"租约生效但
+/// 路由没写"会让对端一直以为我们不在。窗口只有一次 RTT 宽，但在重连风暴里它天天被撞到。
+UVPP_API PlannedRedisCommand PlanConnClaimWithRoute(std::string_view key,
+                                                    const ConnIdentity& identity,
+                                                    std::chrono::milliseconds ttl,
+                                                    std::string_view route_key,
+                                                    std::chrono::milliseconds route_ttl);
 UVPP_API PlannedRedisCommand PlanConnTouch(std::string_view key, std::string_view connection_id,
                                            std::int64_t now_ms, std::chrono::milliseconds ttl);
 UVPP_API PlannedRedisCommand PlanConnRelease(std::string_view key, std::string_view connection_id);
@@ -192,6 +204,10 @@ class UVPP_API RedisConnRegistry {
 
   /// 认领：写入自己的身份并返回前主（同 slot、单脚本、原子）。
   Task<Result<ConnClaim>> Claim(const ClientId& client, const ConnIdentity& identity);
+  /// 认领 + 写路由：一条 `EVAL` 里做完，返回前主（语义同 `Claim`）。
+  Task<Result<ConnClaim>> ClaimWithRoute(const ClientId& client, const ConnIdentity& identity,
+                                         std::string_view route_key,
+                                         std::chrono::milliseconds route_ttl);
   /// 续期：只有仍是自己时刷新 TTL，返回 `true` 表示续到了（否则已被接管）。
   Task<Result<bool>> Touch(const ClientId& client, std::string_view connection_id,
                            std::int64_t now_ms);
@@ -225,6 +241,15 @@ struct UVPP_API ConnLeaseOptions {
   /// 发生接管时回调（`previous_node` 是前主所在节点）。同一节点内可直接给旧连接发
   /// `KickNotify` 并关掉；跨节点需要别的手段（本节只负责把信息交出去）。
   std::function<void(std::string_view previous_node, std::string_view previous_connection_id)> kick;
+  /// 非空且 `route_ttl > 0` 时，`OnRegistered` 走「认领 + 写路由」合并脚本：路由键等于
+  /// `route_key_prefix + peer_id`（前缀由上层给，必须与写侧的 `PushDeliveryKeys` 同源）。
+  /// 留空 = 只认领（内存写侧、单机部署、以及"不要跨节点路由"的测试）。
+  std::string route_key_prefix;
+  std::chrono::milliseconds route_ttl{0};
+
+  bool route_merged() const noexcept {
+    return !route_key_prefix.empty() && route_ttl.count() > 0;
+  }
 };
 
 /// 一台客户端在 `sig:conn` 上的租约状态机。薄，但值得单独存在：
@@ -238,6 +263,7 @@ class UVPP_API ConnLease {
     std::uint64_t touch_misses = 0;   ///< 续期时发现已被接管
     std::uint64_t releases = 0;
     std::uint64_t release_skipped = 0;  ///< 断开时发现已被接管（不得删新路由）
+    std::uint64_t route_writes = 0;     ///< 走合并脚本、顺手把 sig:route 写掉的次数
   };
 
   static std::shared_ptr<ConnLease> Create(std::shared_ptr<RedisConnRegistry> registry,
@@ -255,6 +281,9 @@ class UVPP_API ConnLease {
 
   const Stats& stats() const noexcept { return stats_; }
   const ConnLeaseOptions& options() const noexcept { return options_; }
+  /// 认领是否顺手写了路由：真的时候上层**不要**再走写侧那条 `Put`（会白跑一次 SET，
+  /// 而且两次写的 TTL 起点不同，续期节奏会打架）。
+  bool route_merged() const noexcept { return options_.route_merged(); }
   std::shared_ptr<RedisConnRegistry> registry() const noexcept { return registry_; }
 
  private:

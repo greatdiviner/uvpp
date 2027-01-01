@@ -1,3 +1,35 @@
+## 7.24.4 — 2027-01-01
+
+### 注册路径把「认领 `sig:conn`」与「写 `sig:route`」合成一条 `EVAL`（PLAN-SIGNALING §14 L9 第二十一片）
+
+第十九片写了 `sig:route` 的写侧，第二十片让排空对账认它，但注册那一刻仍然是两条独立命令：
+先 `SET sig:route:{peer} node PX 60s`，再 `EVAL` 认领 `sig:conn`。两条命令之间有一次 RTT 宽
+的窗口，重连风暴里它天天被撞到，两种方向都会出问题：
+
+- 路由先生效、租约后生效：别的节点按路由把帧扇到本节点，本节点 `sig:conn` 上却还没有主，
+  扇出被判 offline 丢掉；
+- 租约先生效、路由后写失败：对端一直以为我们不在，扇出一律走 offline 兜底。
+
+现在两者在一条 Lua 里完成（`kConnClaimWithRouteScript`，`KEYS[1]`=连接键、`KEYS[2]`=路由键）：
+
+- **`redis_media`**：新增 `PlanConnClaimWithRoute` / `RedisConnRegistry::ClaimWithRoute`；
+  `ConnLeaseOptions` 加 `route_key_prefix` + `route_ttl`，`ConnLease::route_merged()` 报告是否
+  走合并路径，`Stats::route_writes` 计数。路由键前缀**只能**从 `RedisPushRouteWriter::keys()`
+  拿（`PushDeliveryKeys` 的单一来源），内存写侧不合并——单机没有跨节点窗口可言。
+- **`session_route`**：新增 `SessionRouteKeeper::MarkPublished`——路由已经被租约脚本写掉了，
+  keeper 只对齐在线集合（`live()` / `tracked()` / `Sweep()` 都靠它），**不再多发一次 `SET`**。
+- **`uvppd_daemon`**：把 keeper 的创建提到租约装配之前（否则租约看不到写侧、前缀为空、
+  静默退化成不合并）；`AfterSessionPacket` 里认领成功且走合并路径时 `MarkPublished` 并跳过
+  写侧那条 `OnRegistered`。心跳续期仍是两条（`sig:conn` 45 s / `sig:route` 60 s，节奏不同）。
+- **测试**：`test_signaling_redis_media.cc` 的 `FakeRedis` 现在按 `numkeys` 正确切键（原来固定
+  "KEYS[1]=argv[3]、ARGV 从 argv[4] 起"，两键脚本会把 `KEYS[2]` 当成第一个 ARGV）；新增
+  argv 形状用例（15 个）与合并认领用例（一条命令、两条键都在、不合并时无路由键）；
+  `test_session_route.cc` 新增 `MarkPublished` 口径用例（记在线集合但不重写、空 peer 不污染）。
+- 全量：默认树 **1432 / 0**、`UVPP_REDIS=ON` 树 **1555 / 0**。
+- **未做**：合并只覆盖"注册那一刻"；心跳续期两条命令仍未合成（TTL 不同）、`Retract` 与
+  `sig:conn` 释放仍是两条独立脚本、Redis 侧房间数上限、故障注入矩阵、`docs/RUNBOOK-PCDN.md`、
+  §14.8 QUIC 服务端后端选型。
+
 ## 7.24.3 — 2027-01-01
 
 ### 排空的第四条件接上 `sig:route` 真实在线集合（PLAN-SIGNALING §14 L9 第二十片）

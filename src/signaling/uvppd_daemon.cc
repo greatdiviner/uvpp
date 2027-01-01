@@ -118,6 +118,19 @@ Result<std::shared_ptr<UvppdDaemon>> UvppdDaemon::Create(
   if (!created_sessions) return Error(created_sessions.error());
   daemon->sessions_ = *created_sessions;
 
+  if (daemon->options_.push_route_writer != nullptr) {
+    SessionRouteOptions route_options;
+    route_options.node_id = daemon->options_.node_id;
+    route_options.ttl = daemon->options_.route_ttl;
+    route_options.refresh = daemon->options_.route_refresh;
+    auto keeper = SessionRouteKeeper::Create(daemon->options_.push_route_writer, route_options);
+    if (keeper == nullptr) {
+      // `ttl <= refresh` 会让键先过期再续期——那是"路由随机消失"的配置，直接拒。
+      return Error(UV_EINVAL);
+    }
+    daemon->session_route_ = std::move(keeper);
+  }
+
   AccessOptions access_options;
   access_options.tls_tcp_bind = daemon->options_.tls_tcp_bind;
   access_options.tls = daemon->options_.tls;
@@ -142,6 +155,16 @@ Result<std::shared_ptr<UvppdDaemon>> UvppdDaemon::Create(
       if (!self) return;
       self->KickConnection(previous_node, previous_connection_id);
     };
+    // 「认领 + 写路由」合成一条 EVAL：路由键前缀只能从 Redis 写侧拿（`PushDeliveryKeys`
+    // 是它的单一来源），内存写侧没有跨节点一致性可言，也就没有合并的必要。
+    if (daemon->session_route_ != nullptr) {
+      if (auto redis_writer =
+              std::dynamic_pointer_cast<RedisPushRouteWriter>(daemon->session_route_->writer());
+          redis_writer != nullptr) {
+        lease_options.route_key_prefix = redis_writer->keys().Route("");
+        lease_options.route_ttl = daemon->options_.route_ttl;
+      }
+    }
     daemon->lease_ = ConnLease::Create(daemon->options_.conns, std::move(lease_options));
   }
 #endif
@@ -198,19 +221,6 @@ Result<std::shared_ptr<UvppdDaemon>> UvppdDaemon::Create(
                                       daemon->local_push_.get());
     if (!inbox) return Error(inbox.error());
     daemon->push_inbox_ = *inbox;
-  }
-
-  if (daemon->options_.push_route_writer != nullptr) {
-    SessionRouteOptions route_options;
-    route_options.node_id = daemon->options_.node_id;
-    route_options.ttl = daemon->options_.route_ttl;
-    route_options.refresh = daemon->options_.route_refresh;
-    auto keeper = SessionRouteKeeper::Create(daemon->options_.push_route_writer, route_options);
-    if (keeper == nullptr) {
-      // `ttl <= refresh` 会让键先过期再续期——那是"路由随机消失"的配置，直接拒。
-      return Error(UV_EINVAL);
-    }
-    daemon->session_route_ = std::move(keeper);
   }
 
   daemon->lifecycle_.Reset(NowMillis());
@@ -864,29 +874,37 @@ Task<void> UvppdDaemon::AfterSessionPacket(std::shared_ptr<AccessConnection> con
   connection_peers_[connection->id()].peer_id = state->peer_id;
 
   const std::int64_t now_ms = static_cast<std::int64_t>(NowMillis());
+  /// 合并路径（`ConnLease` 的认领脚本顺手写了 `sig:route`）已经把这条路由写进 Redis 了，
+  /// 这里只需要把 keeper 的在线集合对齐，别再多发一次 `SET`。
+  bool route_written = false;
+#if UVPP_HAS_REDIS
+  if (lease_ != nullptr) {
+    const std::string key = ConnectionKey(connection->id());
+    const auto it = leased_peer_.find(connection->id());
+    if (it == leased_peer_.end()) {
+      auto claimed = co_await lease_->OnRegistered(state->peer_id, key, state->session_id,
+                                                   TransportName(connection->transport()), now_ms);
+      if (claimed) {
+        leased_peer_.emplace(connection->id(), state->peer_id);
+        if (lease_->route_merged() && session_route_ != nullptr) {
+          session_route_->MarkPublished(state->peer_id, NowMillis());
+          route_written = true;
+        }
+      }
+    } else if (type == wire::PacketType::kHeartbeatRequest) {
+      (void)co_await lease_->OnHeartbeat(it->second, key, now_ms);
+    }
+  }
+#endif
   // `sig:route`：注册写一次、之后按心跳/任意上行包续期（节流在 keeper 里）。写失败只记
   // 指标不动连接——路由表是"加速器"不是"准入"，写不进去的后果是扇出退化成 offline。
-  if (session_route_ != nullptr) {
+  if (session_route_ != nullptr && !route_written) {
     if (!session_route_->tracked(state->peer_id) || type == wire::PacketType::kRegisterRequest) {
       (void)co_await session_route_->OnRegistered(state->peer_id, NowMillis());
     } else {
       (void)co_await session_route_->OnHeartbeat(state->peer_id, NowMillis());
     }
   }
-#if UVPP_HAS_REDIS
-  if (lease_ == nullptr) co_return;
-  const std::string key = ConnectionKey(connection->id());
-  const auto it = leased_peer_.find(connection->id());
-  if (it == leased_peer_.end()) {
-    auto claimed = co_await lease_->OnRegistered(state->peer_id, key, state->session_id,
-                                                 TransportName(connection->transport()), now_ms);
-    if (claimed) {
-      leased_peer_.emplace(connection->id(), state->peer_id);
-    }
-  } else if (type == wire::PacketType::kHeartbeatRequest) {
-    (void)co_await lease_->OnHeartbeat(it->second, key, now_ms);
-  }
-#endif
   co_return;
 }
 

@@ -528,4 +528,37 @@ UVPP_TEST(session_route, redis_writer_factory_rejects_null_inputs) {
 }
 #endif  // UVPP_HAS_REDIS
 
+
+// ---------------------------------------------------------------------------
+// MarkPublished：路由已经在合并认领脚本里写掉了（L9 第二十一片）
+// ---------------------------------------------------------------------------
+//
+// 这条口径很容易写错：合并路径下 keeper **不能**再发一次 `SET`（白跑一次 RTT，而且两个
+// TTL 起点不同会让续期节奏打架），但它必须把 peer 记进在线集合——`live()` 是排空对账的
+// 唯一依据，漏记就等于"路由还活着而进程以为自己是干净的"，上一片刚修好的洞会重新打开。
+
+UVPP_TEST(session_route, mark_published_records_online_set_without_writing_again) {
+  Harness harness;
+  CHECK_EQ(harness.fixture.Start(), 0);
+  CHECK_TRUE(harness.keeper != nullptr);
+
+  harness.keeper->MarkPublished("peer-1", 1000);
+  CHECK_TRUE(harness.keeper->tracked("peer-1"));
+  CHECK_EQ(harness.keeper->live(), std::size_t{1});
+  CHECK_EQ(harness.keeper->stats().published, std::uint64_t{1});
+  // 没有再发一次写：写侧里根本没这条路由（合并路径下是租约脚本写的，keeper 不碰）。
+  CHECK_EQ(harness.routes->size(), std::size_t{0});
+
+  // 记进去之后，心跳续期就按正常路径走（这时才真的去 Touch）。
+  Result<bool> refreshed = Error(UV_EIO);
+  CHECK_TRUE(RunSync(harness.fixture, harness.keeper->OnHeartbeat("peer-1", 30000), &refreshed));
+  CHECK_TRUE(refreshed.has_value());
+  CHECK_EQ(harness.keeper->stats().throttled, std::uint64_t{0});
+
+  // 空 peer 是编程错误，不能静默污染在线集合。
+  harness.keeper->MarkPublished("", 40000);
+  CHECK_EQ(harness.keeper->live(), std::size_t{1});
+  harness.fixture.Stop();
+}
+
 }  // namespace

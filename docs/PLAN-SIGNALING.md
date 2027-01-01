@@ -1440,3 +1440,24 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 - **下一片**：`sig:route` 与 `sig:conn` 的注册合成一次 pipeline/MULTI（把"路由生效但租约没
   生效"的窗口压到 0），然后才是故障注入矩阵（kill -9 / 主从切换 / 滚动升级零感知）、跨机
   `race_ms`、`docs/RUNBOOK-PCDN.md`；§14.8 QUIC 后端选型仍待拍板。
+
+**L9 第二十一片落地记录（v7.24.4）**
+
+- 交付：`PlanConnClaimWithRoute` / `RedisConnRegistry::ClaimWithRoute` /
+  `ConnLeaseOptions::{route_key_prefix,route_ttl}` / `ConnLease::route_merged()` /
+  `Stats::route_writes` / `SessionRouteKeeper::MarkPublished`；daemon 侧把 keeper 提前装配，
+  注册时只发一条命令。3 项新用例（argv 形状、合并认领、MarkPublished 口径）。
+- **为什么这一步不能靠"写失败就重试"兜住**：注册路径是**两条独立命令**，它的窗口不是"失败"
+  而是"一半成功"，而一半成功不会返回任何错误码——路由那条成功了、租约那条还没发，两边都
+  是"成功"。只有把两条键放进同一条 Lua，才存在"要么都写、要么都不写"的前提（Redis 脚本
+  报错也不会回滚已执行的写，但调用方拿到错误就当整段没成功，语义上是一致的）。
+- **为什么路由键前缀必须来自写侧**：`PushDeliveryKeys` 的 `prefix` 是可配置的（多环境共用
+  一个 Redis 集群靠它隔离）。如果租约自己拼 `"sig:route:"`，一旦前缀被改就会写到两处不同的
+  键上——读侧只认一处，另一处静默变成垃圾。所以前缀只能从 `RedisPushRouteWriter::keys()` 取，
+  内存写侧不合并。
+- **为什么 `MarkPublished` 不能省**：合并路径下 keeper 没有发过 `SET`，它不知道这条路由已在
+  Redis 里。如果不同步在线集合，`live()` 会少算一条，第二十片刚修好的排空对账立刻重新出现
+  "以为干净了其实还有键"的洞。
+- **下一片**：把心跳续期也合起来（两条 TTL 不同，需要协商成"同一脚本里的两段 CAS"），
+  然后是 `Retract` + `sig:conn` 释放同脚本、故障注入矩阵（kill -9 / 主从切换 / 滚动升级零
+  感知）、跨机 `race_ms`、`docs/RUNBOOK-PCDN.md`；§14.8 QUIC 后端选型仍待拍板。

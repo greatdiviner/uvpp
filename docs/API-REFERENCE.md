@@ -3347,6 +3347,12 @@ auto daemon = *uvpp::signaling::UvppdDaemon::Create(loop, std::move(options));
 - **断开**按 owner 删；被接管时跳过（`retract_skipped`，绝不删别人的路由）；删失败**保留**在线标记。
 - **停服** `Stop()` 排空队列后 `RetractAll()`，把本节点写下的键尽力删干净。
 - **指标**：`uvppd_route_{published,refreshed,reclaimed,retracted,retract_skipped,publish_failures,refresh_failures,retract_failures,throttled,sweeps,tracked}`。
+- **合并认领（v7.24.4）**：`ConnLeaseOptions::route_key_prefix` + `route_ttl` 非空时，
+  `ConnLease::OnRegistered` 走 `PlanConnClaimWithRoute`（`KEYS[1]`=`sig:conn:{client}`、
+  `KEYS[2]`=`sig:route:{peer}`），一条 `EVAL` 同时认领并写路由；`route_merged()` 报告是否走
+  合并路径，`Stats::route_writes` 计数。合并路径下上层必须调用
+  `SessionRouteKeeper::MarkPublished(peer, now_ms)`（只对齐在线集合，**不再**发 `Set`）。
+  前缀只能取自 `RedisPushRouteWriter::keys().Route("")`。
 - **排空对账（v7.24.3）**：`Stop()` 自动把 `AccessDrainOptions::route_reconciler` 接成
   `SessionRouteKeeper::live()`——`stale_routes == 0` 才允许进 EMPTY。`Retract` 一直失败时
   `live()` 不归零，排空按 `deadline` 判 `timed_out`、`remaining.stale_routes >= 1`（**不会**

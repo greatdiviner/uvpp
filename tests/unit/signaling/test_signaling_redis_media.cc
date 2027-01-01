@@ -104,11 +104,17 @@ class FakeRedis final : public SignalingRedisExecutor {
 
     const std::string& name = argv[0];
     if (name == "EVAL" && argv.size() >= 4) {
+      // numkeys 必须真的按 Redis 的语义切开：合并脚本有两把键，老的"KEYS[1]=argv[3]、
+      // ARGV 从 argv[4] 起"在这里会把 keystwo 当成第一个 ARGV。
+      const std::size_t numkeys = static_cast<std::size_t>(std::stoul(argv[2]));
+      if (numkeys == 0 || argv.size() < 3 + numkeys) co_return Error(UV_EINVAL);
+      std::vector<std::string> keys;
+      keys.reserve(numkeys);
+      for (std::size_t i = 0; i < numkeys; ++i) keys.push_back(argv[3 + i]);
       const std::string& script = argv[1];
-      const std::string& key = argv[3];
-      const std::string* script_argv = argv.data() + 4;
-      const std::size_t argc = argv.size() - 4;
-      co_return Eval(script, key, script_argv, argc);
+      const std::string* script_argv = argv.data() + 3 + numkeys;
+      const std::size_t argc = argv.size() - 3 - numkeys;
+      co_return Eval(script, keys, script_argv, argc);
     }
     if (name == "HGETALL" && argv.size() == 2) {
       const auto it = hashes.find(argv[1]);
@@ -133,8 +139,9 @@ class FakeRedis final : public SignalingRedisExecutor {
     co_return redis::Reply::Error("unsupported");
   }
 
-  redis::Reply Eval(const std::string& script, const std::string& key, const std::string* args,
-                    std::size_t argc) {
+  redis::Reply Eval(const std::string& script, const std::vector<std::string>& keys,
+                    const std::string* args, std::size_t argc) {
+    const std::string& key = keys[0];
     // 幂等 begin：读 state → 占位 / 回放。
     if (script.find("'inflight'") != std::string::npos) {
       if (argc < 2) return redis::Reply::Error("bad begin argc");
@@ -167,6 +174,29 @@ class FakeRedis final : public SignalingRedisExecutor {
       const auto removed = hashes.erase(key);
       expires.erase(key);
       return redis::Reply::Integer(static_cast<std::int64_t>(removed));
+    }
+    // claim 合并写路由：脚本里多一句 `SET KEYS[2]`，ARGV[9]/ARGV[10] 是路由的值与 TTL。
+    // 假件里也按"一条命令"处理：连接写和路由写一起生效，这样测试看到的原子性和真 Redis 一致。
+    if (script.find("HMGET") != std::string::npos &&
+        script.find("'SET', KEYS[2]") != std::string::npos) {
+      if (argc < 10 || keys.size() < 2) return redis::Reply::Error("bad claim+route argc");
+      auto& hash = hashes[key];
+      const std::string previous_connection = Field(hash, "connection_id");
+      const std::string previous_node = Field(hash, "node");
+      const std::string previous_session = Field(hash, "session_id");
+      hash["connection_id"] = args[0];
+      hash["session_id"] = args[1];
+      hash["node"] = args[2];
+      hash["transport"] = args[3];
+      hash["endpoint_id"] = args[4];
+      hash["region"] = args[5];
+      hash["updated_ms"] = args[6];
+      expires[key] = std::stoll(args[7]);
+      strings[keys[1]] = args[8];
+      string_expires[keys[1]] = std::stoll(args[9]);
+      return redis::Reply::Array({redis::Reply::Bulk(previous_connection),
+                                  redis::Reply::Bulk(previous_node),
+                                  redis::Reply::Bulk(previous_session)});
     }
     // claim：开头就 HMGET 前主。
     if (script.find("HMGET") != std::string::npos) {
@@ -474,6 +504,84 @@ UVPP_TEST(signaling_redis_media, conn_lease_claims_kicks_and_releases) {
   CHECK_EQ(lease->stats().releases, std::uint64_t{1});
   CHECK_TRUE(fake->hashes.empty());
   CHECK_TRUE(ConnLease::Create(nullptr, options) == nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// 5b. 「认领 + 写路由」合并成一条 EVAL（L9 第二十一片）
+// ---------------------------------------------------------------------------
+//
+// 为什么值得单测：这条脚本的 ARGV 下标是**跨模块契约**——`ConnLease` 只负责拼前 8 个，
+// 后 2 个（路由值、路由 TTL）由认领方补，`sig:route` 的读侧（`PushRouteResolver`）看的
+// 就是这条命令写下的值。下标错一位，跨节点扇出就会把 peer 判成 offline，而且没有任何报错。
+
+UVPP_TEST(signaling_redis_media, conn_claim_plan_puts_two_keys_and_two_extra_args) {
+  ConnIdentity identity;
+  identity.connection_id = "c1";
+  identity.session_id = 7;
+  identity.node = "node-a";
+  identity.transport = "tls";
+  identity.endpoint_id = "ep-1";
+  identity.region = "cn-xa";
+  identity.updated_ms = 1000;
+
+  const auto planned = PlanConnClaimWithRoute("sig:conn:00000000000000ff", identity, 45000ms,
+                                              "sig:route:peer-1", 60000ms);
+  CHECK_EQ(planned.argv.size(), std::size_t{15});
+  CHECK_EQ(planned.argv[0], std::string("EVAL"));
+  CHECK_EQ(planned.argv[2], std::string("2"));                    // numkeys
+  CHECK_EQ(planned.argv[3], std::string("sig:conn:00000000000000ff"));
+  CHECK_EQ(planned.argv[4], std::string("sig:route:peer-1"));      // KEYS[2] 是路由键
+  CHECK_EQ(planned.argv[5], std::string("c1"));                  // ARGV[1]
+  CHECK_EQ(planned.argv[11], std::string("1000"));                // ARGV[7] updated_ms
+  CHECK_EQ(planned.argv[12], std::string("45000"));               // ARGV[8] conn ttl
+  CHECK_EQ(planned.argv[13], std::string("node-a"));              // ARGV[9] 路由值 = 本节点
+  CHECK_EQ(planned.argv[14], std::string("60000"));               // ARGV[10] route ttl
+  // 老的两键版本不该带 KEYS[2]，否则拿旧脚本跑新参数会静默丢路由。
+  const auto plain = PlanConnClaim("sig:conn:00000000000000ff", identity, 45000ms);
+  CHECK_EQ(plain.argv[2], std::string("1"));
+  CHECK_EQ(plain.argv.size(), std::size_t{12});
+}
+
+UVPP_TEST(signaling_redis_media, conn_lease_merged_claim_writes_route_in_same_command) {
+  int error = 0;
+  auto loop = Loop::Create(&error);
+  auto fake = std::make_shared<FakeRedis>();
+  auto registry = RedisConnRegistry::CreateWithExecutor(fake);
+
+  ConnLeaseOptions options;
+  options.node = "node-a";
+  options.region = "cn-xa";
+  options.endpoint_id = "ep-1";
+  options.route_key_prefix = "sig:route:";
+  options.route_ttl = 60000ms;
+  CHECK_TRUE(options.route_merged());
+  auto lease = ConnLease::Create(registry, options);
+  CHECK_TRUE(lease->route_merged());
+
+  auto claim = Drive(loop.get(), lease->OnRegistered("peer-1", "c1", 7, "tls", 1000));
+  CHECK_TRUE(static_cast<bool>(claim));
+  CHECK_EQ(lease->stats().claims, std::uint64_t{1});
+  CHECK_EQ(lease->stats().route_writes, std::uint64_t{1});
+  // 两条键都在：一次命令里同时生效，永远看不到"路由在但租约不在"的中间态。
+  CHECK_TRUE(fake->hashes.count(registry->keys().Conn(registry->keys().ClientIdForPeer("peer-1"))) ==
+             1u);
+  CHECK_EQ(fake->strings.count("sig:route:peer-1"), std::size_t{1});
+  if (fake->strings.count("sig:route:peer-1") != 0) {
+    CHECK_EQ(fake->strings["sig:route:peer-1"], std::string("node-a"));
+    CHECK_EQ(fake->string_expires["sig:route:peer-1"], std::int64_t{60000});
+  }
+  // 只发一条命令：合并的意义就在于省掉那条独立的 SET，而不是"写完再补一条"。
+  CHECK_EQ(fake->commands.size(), std::size_t{1});
+
+  // 不合并时（内存部署/不写路由）不该出现路由键。
+  auto fake2 = std::make_shared<FakeRedis>();
+  auto plain = ConnLease::Create(RedisConnRegistry::CreateWithExecutor(fake2), ConnLeaseOptions{
+      .node = "node-a", .region = "cn-xa", .endpoint_id = "ep-1"});
+  CHECK_FALSE(plain->route_merged());
+  auto claim2 = Drive(loop.get(), plain->OnRegistered("peer-1", "c1", 7, "tls", 1000));
+  CHECK_TRUE(static_cast<bool>(claim2));
+  CHECK_EQ(plain->stats().route_writes, std::uint64_t{0});
+  CHECK_TRUE(fake2->strings.empty());
 }
 
 // ---------------------------------------------------------------------------

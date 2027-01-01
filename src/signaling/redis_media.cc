@@ -54,6 +54,21 @@ constexpr char kConnClaimScript[] =
     "if prev[3] == false then prev[3] = '' end "
     "return {prev[1], prev[2], prev[3]}";
 
+/// 认领 + 写路由。`KEYS[1]`=连接键、`KEYS[2]`=路由键；ARGV[1..8] 与认领脚本完全一致，
+/// ARGV[9] 是路由的值（本节点 id）、ARGV[10] 是它的 TTL（毫秒）。
+constexpr char kConnClaimWithRouteScript[] =
+    "local prev = redis.call('HMGET', KEYS[1], 'connection_id', 'node', 'session_id') "
+    "redis.call('HSET', KEYS[1], "
+    "'connection_id', ARGV[1], 'session_id', ARGV[2], 'node', ARGV[3], "
+    "'transport', ARGV[4], 'endpoint_id', ARGV[5], 'region', ARGV[6], "
+    "'updated_ms', ARGV[7]) "
+    "redis.call('PEXPIRE', KEYS[1], ARGV[8]) "
+    "redis.call('SET', KEYS[2], ARGV[9], 'PX', ARGV[10]) "
+    "if prev[1] == false then prev[1] = '' end "
+    "if prev[2] == false then prev[2] = '' end "
+    "if prev[3] == false then prev[3] = '' end "
+    "return {prev[1], prev[2], prev[3]}";
+
 constexpr char kConnTouchScript[] =
     "if redis.call('HGET', KEYS[1], 'connection_id') == ARGV[1] then "
     "redis.call('HSET', KEYS[1], 'updated_ms', ARGV[2]) "
@@ -390,6 +405,31 @@ PlannedRedisCommand PlanConnClaim(std::string_view key, const ConnIdentity& iden
   return planned;
 }
 
+PlannedRedisCommand PlanConnClaimWithRoute(std::string_view key, const ConnIdentity& identity,
+                                               std::chrono::milliseconds ttl,
+                                               std::string_view route_key,
+                                               std::chrono::milliseconds route_ttl) {
+  PlannedRedisCommand planned;
+  auto& argv = planned.argv;
+  argv.reserve(5 + 10);
+  argv.emplace_back("EVAL");
+  argv.emplace_back(kConnClaimWithRouteScript);
+  argv.emplace_back("2");
+  argv.emplace_back(key);
+  argv.emplace_back(route_key);
+  argv.push_back(identity.connection_id);
+  argv.push_back(FormatInt(static_cast<std::int64_t>(identity.session_id)));
+  argv.push_back(identity.node);
+  argv.push_back(identity.transport);
+  argv.push_back(identity.endpoint_id);
+  argv.push_back(identity.region);
+  argv.push_back(FormatInt(identity.updated_ms));
+  argv.push_back(FormatMs(ttl));
+  argv.push_back(identity.node);  // 路由的值就是本节点 id
+  argv.push_back(FormatMs(route_ttl));
+  return planned;
+}
+
 PlannedRedisCommand PlanConnTouch(std::string_view key, std::string_view connection_id,
                                   std::int64_t now_ms, std::chrono::milliseconds ttl) {
   PlannedRedisCommand planned;
@@ -438,6 +478,33 @@ Task<Result<ConnClaim>> RedisConnRegistry::Claim(const ClientId& client,
     claim.previous_session_id = std::string(items[2].View());
   }
   // 前主就是自己（同一连接重复认领）不算接管，否则每次重连都会误发 KickNotify。
+  claim.taken_over = !claim.previous_connection_id.empty() &&
+                     claim.previous_connection_id != identity.connection_id;
+  co_return claim;
+}
+
+Task<Result<ConnClaim>> RedisConnRegistry::ClaimWithRoute(const ClientId& client,
+                                                          const ConnIdentity& identity,
+                                                          std::string_view route_key,
+                                                          std::chrono::milliseconds route_ttl) {
+  const std::string key = keys_.Conn(client);
+  const PlannedRedisCommand planned = PlanConnClaimWithRoute(key, identity, ttl_, route_key, route_ttl);
+  const redis::Command command = ToCommand(planned);
+
+  auto reply = co_await executor_->Execute(command);
+  if (!reply) {
+    co_return Error(reply.error());
+  }
+  if (reply->IsError()) {
+    co_return Error(UV_EIO);
+  }
+  const auto items = reply->Items();
+  ConnClaim claim;
+  if (items.size() == 3) {
+    claim.previous_connection_id = std::string(items[0].View());
+    claim.previous_node = std::string(items[1].View());
+    claim.previous_session_id = std::string(items[2].View());
+  }
   claim.taken_over = !claim.previous_connection_id.empty() &&
                      claim.previous_connection_id != identity.connection_id;
   co_return claim;
@@ -536,11 +603,23 @@ Task<Result<ConnClaim>> ConnLease::OnRegistered(std::string_view peer_id,
   if (!client.valid()) {
     co_return Error(UV_EINVAL);
   }
-  auto claim = co_await registry_->Claim(client, identity);
+  // 合并路径：认领与写路由是同一条 `EVAL`，不存在"路由生效但租约没生效"的窗口。
+  // 这里刻意写成 if/else 而不是 `?: + co_await`：GCC 11 对协程里的条件表达式里的
+  // co_await 会报 internal compiler error（第十九片已经踩过一次，见通道同款注释）。
+  Result<ConnClaim> claim = Error(UV_EIO);
+  if (options_.route_merged()) {
+    const std::string route_key = options_.route_key_prefix + std::string(peer_id);
+    claim = co_await registry_->ClaimWithRoute(client, identity, route_key, options_.route_ttl);
+  } else {
+    claim = co_await registry_->Claim(client, identity);
+  }
   if (!claim) {
     co_return Error(claim.error());
   }
   stats_.claims += 1;
+  if (options_.route_merged()) {
+    stats_.route_writes += 1;
+  }
   if (claim->taken_over) {
     stats_.takeovers += 1;
     if (options_.kick) {

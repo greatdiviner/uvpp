@@ -238,6 +238,12 @@ Task<Result<void>> SessionRouteKeeper::OnRegistered(std::string_view peer_id,
   co_return Result<void>{};
 }
 
+void SessionRouteKeeper::MarkPublished(std::string_view peer_id, std::uint64_t now_ms) {
+  if (peer_id.empty()) return;
+  stats_.published += 1;
+  last_refresh_ms_[std::string(peer_id)] = now_ms;
+}
+
 Task<Result<bool>> SessionRouteKeeper::OnHeartbeat(std::string_view peer_id,
                                                    std::uint64_t now_ms) {
   if (peer_id.empty()) {

@@ -156,6 +156,11 @@ class UVPP_API SessionRouteKeeper {
 
   /// 注册成功后调用：始终写一次（幂等覆盖），并把 peer 记进在线集合。
   Task<Result<void>> OnRegistered(std::string_view peer_id, std::uint64_t now_ms);
+  /// 路由**已经被别人写进去**时调用（合并认领脚本：`ConnLease` 把 `sig:route` 和
+  /// `sig:conn` 在同一条 `EVAL` 里写了）。这里只更新本进程的在线集合，不再多发一次 SET：
+  /// `live()` / `tracked()` / `Sweep()` 都靠这个集合，它必须和真实现场一致。
+  void MarkPublished(std::string_view peer_id, std::uint64_t now_ms);
+
   /// 心跳/任意上行包调用：距上次不足 `refresh` 直接返回 `true`（节流），否则续期；
   /// 续期时发现被接管则重新写回自己（我们的连接还活着，路由必须指向我们）。
   Task<Result<bool>> OnHeartbeat(std::string_view peer_id, std::uint64_t now_ms);
