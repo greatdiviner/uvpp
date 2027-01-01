@@ -187,6 +187,29 @@ UVPP_API PlannedRedisCommand PlanConnClaimWithRoute(std::string_view key,
                                                     std::chrono::milliseconds ttl,
                                                     std::string_view route_key,
                                                     std::chrono::milliseconds route_ttl);
+
+/// 一次心跳的结果：连接租约续没续上、路由续没续上。
+///
+/// 两个位必须分开：`connection=false` 说明本连接已被接管（不该再续路由，路由归新主）；
+/// `route=false` 说明路由键不在了或被别人占了（我们连接还活着，必须抢回来）。
+/// 合成一条命令后，这两个判断来自同一次 Redis 往返，不会出现"租约续上了但路由判定用的是
+/// 上一次的结论"这种撕裂。
+struct UVPP_API ConnTouch {
+  bool connection = false;
+  bool route = false;
+  bool route_merged = false;  ///< 走的是合并脚本（路由键在 `KEYS[2]`）
+  bool ok() const noexcept { return connection && (!route_merged || route); }
+};
+
+/// 心跳：续 `sig:conn` 与续 `sig:route` 合成一条 `EVAL`（`KEYS[1]`=连接键、`KEYS[2]`=路由键）。
+/// 任一条件不满足就返回 0，不动那条键——两个 CAS 都不做"无条件覆盖"。
+UVPP_API PlannedRedisCommand PlanConnTouchWithRoute(std::string_view key,
+                                                   std::string_view connection_id,
+                                                   std::int64_t now_ms,
+                                                   std::chrono::milliseconds ttl,
+                                                   std::string_view route_key,
+                                                   std::string_view route_node,
+                                                   std::chrono::milliseconds route_ttl);
 UVPP_API PlannedRedisCommand PlanConnTouch(std::string_view key, std::string_view connection_id,
                                            std::int64_t now_ms, std::chrono::milliseconds ttl);
 UVPP_API PlannedRedisCommand PlanConnRelease(std::string_view key, std::string_view connection_id);
@@ -207,6 +230,11 @@ class UVPP_API RedisConnRegistry {
   /// 认领 + 写路由：一条 `EVAL` 里做完，返回前主（语义同 `Claim`）。
   Task<Result<ConnClaim>> ClaimWithRoute(const ClientId& client, const ConnIdentity& identity,
                                          std::string_view route_key,
+                                         std::chrono::milliseconds route_ttl);
+  /// 续期：连接租约与路由租约合成一条 `EVAL`。
+  Task<Result<ConnTouch>> TouchWithRoute(const ClientId& client, std::string_view connection_id,
+                                         std::int64_t now_ms, std::string_view route_key,
+                                         std::string_view route_node,
                                          std::chrono::milliseconds route_ttl);
   /// 续期：只有仍是自己时刷新 TTL，返回 `true` 表示续到了（否则已被接管）。
   Task<Result<bool>> Touch(const ClientId& client, std::string_view connection_id,
@@ -273,9 +301,10 @@ class UVPP_API ConnLease {
   Task<Result<ConnClaim>> OnRegistered(std::string_view peer_id, std::string_view connection_id,
                                        std::uint64_t session_id, std::string_view transport,
                                        std::int64_t now_ms);
-  /// 心跳成功后调用：只有仍是 owner 才续到 TTL。
-  Task<Result<bool>> OnHeartbeat(std::string_view peer_id, std::string_view connection_id,
-                                 std::int64_t now_ms);
+  /// 心跳成功后调用：只有仍是 owner 才续到 TTL。合并模式下**顺手续路由**，
+  /// 返回值里的 `route` 位决定上层是记账（续上了）还是抢回（丢了/被占）。
+  Task<Result<ConnTouch>> OnHeartbeat(std::string_view peer_id, std::string_view connection_id,
+                                      std::int64_t now_ms);
   /// 连接关闭后调用：只有仍是 owner 才删键。
   Task<Result<bool>> OnClosed(std::string_view peer_id, std::string_view connection_id);
 

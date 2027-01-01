@@ -3347,6 +3347,12 @@ auto daemon = *uvpp::signaling::UvppdDaemon::Create(loop, std::move(options));
 - **断开**按 owner 删；被接管时跳过（`retract_skipped`，绝不删别人的路由）；删失败**保留**在线标记。
 - **停服** `Stop()` 排空队列后 `RetractAll()`，把本节点写下的键尽力删干净。
 - **指标**：`uvppd_route_{published,refreshed,reclaimed,retracted,retract_skipped,publish_failures,refresh_failures,retract_failures,throttled,sweeps,tracked}`。
+- **合并心跳（v7.24.5）**：`ConnLease::OnHeartbeat` 返回 `Result<ConnTouch>`；
+  `ConnTouch{connection, route, route_merged, ok()}`。`route_merged` 为真时
+  （`ConnLeaseOptions::route_key_prefix` + `route_ttl` 生效），一次心跳一条 `EVAL`
+  （`PlanConnTouchWithRoute`）同时续 `sig:conn` 与 `sig:route`。上层据此二分：
+  `route` 为真 → `SessionRouteKeeper::MarkRefreshed`（只记账）；为假 → `MarkReclaimed`
+  （`Put` 抢回，唯一会因心跳写路由的路径）。`SessionRouteKeeper::Sweep()` 仍是路由单续。
 - **合并认领（v7.24.4）**：`ConnLeaseOptions::route_key_prefix` + `route_ttl` 非空时，
   `ConnLease::OnRegistered` 走 `PlanConnClaimWithRoute`（`KEYS[1]`=`sig:conn:{client}`、
   `KEYS[2]`=`sig:route:{peer}`），一条 `EVAL` 同时认领并写路由；`route_merged()` 报告是否走

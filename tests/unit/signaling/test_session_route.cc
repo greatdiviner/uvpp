@@ -537,6 +537,41 @@ UVPP_TEST(session_route, redis_writer_factory_rejects_null_inputs) {
 // TTL 起点不同会让续期节奏打架），但它必须把 peer 记进在线集合——`live()` 是排空对账的
 // 唯一依据，漏记就等于"路由还活着而进程以为自己是干净的"，上一片刚修好的洞会重新打开。
 
+UVPP_TEST(session_route, mark_refreshed_and_mark_reclaimed_split_bookkeeping_from_commands) {
+  Harness h;
+  CHECK_EQ(h.fixture.Start(), 0);
+
+  h.keeper->MarkPublished("peer-1", 1000);
+  CHECK_EQ(h.routes->size(), std::size_t{0});
+
+  // 合并心跳续上了：只推进节流时钟，不发命令，但记账必须算"续过"。
+  h.keeper->MarkRefreshed("peer-1", 21'000);
+  CHECK_EQ(h.keeper->stats().refreshed, std::uint64_t{1});
+  CHECK_EQ(h.keeper->stats().reclaimed, std::uint64_t{0});
+  CHECK_EQ(h.routes->size(), std::size_t{0});
+  CHECK_EQ(h.keeper->live(), std::size_t{1});
+  // 时钟推到 21 s 之后，keeper 自己的节流就认为"刚续过"——不会立刻再补一次 Touch。
+  Result<bool> beat = Error(UV_EIO);
+  CHECK_TRUE(RunSync(h.fixture, h.keeper->OnHeartbeat("peer-1", 21'500), &beat));
+  CHECK_TRUE(beat.has_value());
+  CHECK_EQ(h.keeper->stats().throttled, std::uint64_t{1});
+
+  // 合并心跳发现路由丢了：必须抢回来（这是唯一会因心跳发 Put 的路径）。
+  Result<void> reclaimed = Error(UV_EIO);
+  CHECK_TRUE(RunVoid(h.fixture, h.keeper->MarkReclaimed("peer-1", 41'000), &reclaimed));
+  CHECK_TRUE(reclaimed.has_value());
+  CHECK_EQ(h.keeper->stats().reclaimed, std::uint64_t{1});
+  CHECK_EQ(h.node_of("peer-1"), std::string("node-a"));
+  CHECK_EQ(h.keeper->live(), std::size_t{1});
+
+  // 空 peer 一律参数错误，不能静默把空键写进 Redis。
+  Result<void> bad = Error(UV_EIO);
+  CHECK_TRUE(RunVoid(h.fixture, h.keeper->MarkReclaimed("", 42'000), &bad));
+  CHECK_FALSE(bad.has_value());
+  CHECK_EQ(bad.error(), static_cast<int>(UV_EINVAL));
+  h.fixture.Stop();
+}
+
 UVPP_TEST(session_route, mark_published_records_online_set_without_writing_again) {
   Harness harness;
   CHECK_EQ(harness.fixture.Start(), 0);

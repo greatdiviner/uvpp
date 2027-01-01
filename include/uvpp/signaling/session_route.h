@@ -160,6 +160,12 @@ class UVPP_API SessionRouteKeeper {
   /// `sig:conn` 在同一条 `EVAL` 里写了）。这里只更新本进程的在线集合，不再多发一次 SET：
   /// `live()` / `tracked()` / `Sweep()` 都靠这个集合，它必须和真实现场一致。
   void MarkPublished(std::string_view peer_id, std::uint64_t now_ms);
+  /// 续期**已经**在合并心跳脚本里做完了（`ConnLease::OnHeartbeat` 的 `route` 位为真）：
+  /// 只推进节流时钟并记账，不再发命令。
+  void MarkRefreshed(std::string_view peer_id, std::uint64_t now_ms);
+  /// 合并心跳发现路由键不在/被别人占了，而我们的连接还活着：必须抢回来。
+  /// 这是**唯一**会因为心跳而发 `Put` 的路径（正常续期只 `Touch`）。
+  Task<Result<void>> MarkReclaimed(std::string_view peer_id, std::uint64_t now_ms);
 
   /// 心跳/任意上行包调用：距上次不足 `refresh` 直接返回 `true`（节流），否则续期；
   /// 续期时发现被接管则重新写回自己（我们的连接还活着，路由必须指向我们）。

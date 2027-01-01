@@ -1461,3 +1461,21 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 - **下一片**：把心跳续期也合起来（两条 TTL 不同，需要协商成"同一脚本里的两段 CAS"），
   然后是 `Retract` + `sig:conn` 释放同脚本、故障注入矩阵（kill -9 / 主从切换 / 滚动升级零
   感知）、跨机 `race_ms`、`docs/RUNBOOK-PCDN.md`；§14.8 QUIC 后端选型仍待拍板。
+
+**L9 第二十二片落地记录（v7.24.5）**
+
+- 交付：`ConnTouch` / `PlanConnTouchWithRoute` / `RedisConnRegistry::TouchWithRoute` /
+  `SessionRouteKeeper::{MarkRefreshed, MarkReclaimed}`；`ConnLease::OnHeartbeat` 改返回
+  `ConnTouch`；daemon 心跳分支按两个位分别处理。3 项新用例 + `FakeRedis` 支持合并脚本。
+- **为什么心跳更值得合并**：注册一辈子一次，心跳是每 45 s 一次、每条连接一份。两条命令
+  意味着连接数 × 2 的 RTT，也意味着**两个 CAS 的结论来自不同时刻** —— 连接刚被接管、
+  路由却按"旧结论"续了一个 TTL，等于替别人的连接续命。合并之后两个结论同源。
+- **为什么 `Sweep()` 不合并**：keeper 手上只有 `peer_id`，没有 `connection_id`；为了合并
+  去反查连接表，会把"安全网"变成"另一个依赖"，而且心跳缺席时本来就该只管路。单续的代价
+  是每个 `refresh` 周期每条路由多一次 `PEXPIRE`，这正是它存在的理由。
+- **为什么 `MarkReclaimed` 要单独存在**：合并心跳只能告诉上层"路由没续上"，不能自己写回
+  （它没有写侧）。让它复用 `OnHeartbeat` 会多一次无用 `Touch`、而且记账会落进 `refreshed`
+  而不是 `reclaimed`——回收次数是排查"路由被抢"的唯一指标，不能糊。
+- **下一片**：`Retract` + `sig:conn` 释放的合并（要先把"按连接释放"与"按 peer 删路由且避开
+  接管"的判定顺序定清楚），然后故障注入矩阵（kill -9 / 主从切换 / 滚动升级零感知）、跨机
+  `race_ms`、`docs/RUNBOOK-PCDN.md`；§14.8 QUIC 后端选型仍待拍板。

@@ -1,3 +1,33 @@
+## 7.24.5 — 2027-01-02
+
+### 心跳把「续 `sig:conn`」与「续 `sig:route`」也合成一条 `EVAL`（PLAN-SIGNALING §14 L9 第二十二片）
+
+上一片只合并了注册那一刻。心跳仍然两条命令：`EVAL` 续 `sig:conn`、`EVAL` 续 `sig:route`，
+而且**两条命令的 CAS 结论是分开读的**——续期时"连接还是不是我的"和"路由还是不是我的"来自
+两次往返，中间的任何一次接管都会让两个结论互相矛盾。最典型的坏味道：连接已被接管
+（`connection=false`），路由却续上了一个 TTL，等于在替别人的连接续命 60 秒。
+
+现在一次心跳一条脚本（`kConnTouchWithRouteScript`，`KEYS[1]`=连接键、`KEYS[2]`=路由键）：
+两个 CAS 各一段、结论一起返回 `{conn, route}`。
+
+- **`redis_media`**：新增 `ConnTouch{connection, route, route_merged, ok()}`、
+  `PlanConnTouchWithRoute`、`RedisConnRegistry::TouchWithRoute`；`ConnLease::OnHeartbeat`
+  返回类型从 `Result<bool>` 改成 `Result<ConnTouch>`（老调用点全部更新）。
+- **`session_route`**：新增 `MarkRefreshed`（同步记账，**不发命令**）与
+  `MarkReclaimed`（唯一会因心跳发 `Put` 的路径：路由丢了/被占，而我们的连接还在）。
+  职责被拆开：合并脚本负责写 Redis，keeper 负责在线集合与节流时钟，谁也不替谁记账。
+- **`uvppd_daemon`**：心跳分支读 `ConnTouch` —— `route` 为真就 `MarkRefreshed`，
+  为假就 `MarkReclaimed`；两者都设 `route_written`，跳过写侧那条 `OnHeartbeat`。
+- **`Sweep()` 仍是路由单续**：keeper 不知道 `connection_id`，也不该为了合并去反查连接表；
+  它是"心跳没来时的安全网"，单续反而更贴近它的语义（已在 `DESIGN.md` 写明）。
+- **测试**：`FakeRedis` 支持合并心跳脚本（按 `numkeys` 取两把键、返回 `{conn, route}`）；
+  新增 argv 形状用例（10 个参数）、合并心跳用例（一次心跳只一条命令、路由被别人抢走时
+  `ok()` 为假、接管后 `connection=false`）、`MarkRefreshed`/`MarkReclaimed` 记账用例。
+- 全量：默认树 **1433 / 0**、`UVPP_REDIS=ON` 树 **1558 / 0**。
+- **未做**：`Retract` 与 `sig:conn` 释放仍是两条独立脚本（断开路径的两步分属不同对象：
+  释放是"按连接"，删路由是"按 peer、且要避开接管"，强行合并会把接管判断绑死在一个脚本里）；
+  Redis 侧房间数上限、故障注入矩阵、`docs/RUNBOOK-PCDN.md`、§14.8 QUIC 服务端后端选型。
+
 ## 7.24.4 — 2027-01-01
 
 ### 注册路径把「认领 `sig:conn`」与「写 `sig:route`」合成一条 `EVAL`（PLAN-SIGNALING §14 L9 第二十一片）

@@ -69,6 +69,19 @@ constexpr char kConnClaimWithRouteScript[] =
     "if prev[3] == false then prev[3] = '' end "
     "return {prev[1], prev[2], prev[3]}";
 
+/// 心跳续期：连接租约与路由租约各一段 CAS，一次往返做完。
+/// ARGV[1]=connection_id、ARGV[2]=updated_ms、ARGV[3]=conn ttl、
+/// ARGV[4]=路由值（本节点 id）、ARGV[5]=route ttl。返回 {conn 续没续上, 路由续没续上}。
+constexpr char kConnTouchWithRouteScript[] =
+    "local ok = 0 "
+    "if redis.call('HGET', KEYS[1], 'connection_id') == ARGV[1] then "
+    "redis.call('HSET', KEYS[1], 'updated_ms', ARGV[2]) "
+    "redis.call('PEXPIRE', KEYS[1], ARGV[3]) ok = 1 end "
+    "local route = 0 "
+    "if redis.call('GET', KEYS[2]) == ARGV[4] then "
+    "redis.call('PEXPIRE', KEYS[2], ARGV[5]) route = 1 end "
+    "return {ok, route}";
+
 constexpr char kConnTouchScript[] =
     "if redis.call('HGET', KEYS[1], 'connection_id') == ARGV[1] then "
     "redis.call('HSET', KEYS[1], 'updated_ms', ARGV[2]) "
@@ -445,6 +458,28 @@ PlannedRedisCommand PlanConnTouch(std::string_view key, std::string_view connect
   return planned;
 }
 
+PlannedRedisCommand PlanConnTouchWithRoute(std::string_view key, std::string_view connection_id,
+                                               std::int64_t now_ms,
+                                               std::chrono::milliseconds ttl,
+                                               std::string_view route_key,
+                                               std::string_view route_node,
+                                               std::chrono::milliseconds route_ttl) {
+  PlannedRedisCommand planned;
+  auto& argv = planned.argv;
+  argv.reserve(5 + 5);
+  argv.emplace_back("EVAL");
+  argv.emplace_back(kConnTouchWithRouteScript);
+  argv.emplace_back("2");
+  argv.emplace_back(key);
+  argv.emplace_back(route_key);
+  argv.emplace_back(connection_id);
+  argv.push_back(FormatInt(now_ms));
+  argv.push_back(FormatMs(ttl));
+  argv.emplace_back(route_node);
+  argv.push_back(FormatMs(route_ttl));
+  return planned;
+}
+
 PlannedRedisCommand PlanConnRelease(std::string_view key, std::string_view connection_id) {
   PlannedRedisCommand planned;
   auto& argv = planned.argv;
@@ -508,6 +543,34 @@ Task<Result<ConnClaim>> RedisConnRegistry::ClaimWithRoute(const ClientId& client
   claim.taken_over = !claim.previous_connection_id.empty() &&
                      claim.previous_connection_id != identity.connection_id;
   co_return claim;
+}
+
+Task<Result<ConnTouch>> RedisConnRegistry::TouchWithRoute(const ClientId& client,
+                                                          std::string_view connection_id,
+                                                          std::int64_t now_ms,
+                                                          std::string_view route_key,
+                                                          std::string_view route_node,
+                                                          std::chrono::milliseconds route_ttl) {
+  const std::string key = keys_.Conn(client);
+  const PlannedRedisCommand planned =
+      PlanConnTouchWithRoute(key, connection_id, now_ms, ttl_, route_key, route_node, route_ttl);
+  const redis::Command command = ToCommand(planned);
+
+  auto reply = co_await executor_->Execute(command);
+  if (!reply) {
+    co_return Error(reply.error());
+  }
+  if (reply->IsError()) {
+    co_return Error(UV_EIO);
+  }
+  const auto items = reply->Items();
+  ConnTouch touch;
+  touch.route_merged = true;
+  if (items.size() >= 2) {
+    touch.connection = items[0].AsInt() != 0;
+    touch.route = items[1].AsInt() != 0;
+  }
+  co_return touch;
 }
 
 Task<Result<bool>> RedisConnRegistry::Touch(const ClientId& client, std::string_view connection_id,
@@ -629,23 +692,45 @@ Task<Result<ConnClaim>> ConnLease::OnRegistered(std::string_view peer_id,
   co_return *claim;
 }
 
-Task<Result<bool>> ConnLease::OnHeartbeat(std::string_view peer_id, std::string_view connection_id,
-                                          std::int64_t now_ms) {
+Task<Result<ConnTouch>> ConnLease::OnHeartbeat(std::string_view peer_id,
+                                                std::string_view connection_id,
+                                                std::int64_t now_ms) {
   const ClientId client = registry_->keys().ClientIdForPeer(peer_id);
   if (!client.valid()) {
     co_return Error(UV_EINVAL);
+  }
+  // 合并模式：连接租约与路由租约在同一条脚本里各做一次 CAS。分开两条时会出现
+  // "租约按这次的结论续了、路由按上一次的结论判断"的撕裂，重连风暴里很难复现但一定存在。
+  if (options_.route_merged()) {
+    const std::string route_key = options_.route_key_prefix + std::string(peer_id);
+    auto touch = co_await registry_->TouchWithRoute(client, connection_id, now_ms, route_key,
+                                                    options_.node, options_.route_ttl);
+    if (!touch) {
+      co_return Error(touch.error());
+    }
+    if (touch->connection) {
+      stats_.touches += 1;
+    } else {
+      stats_.touch_misses += 1;
+    }
+    if (touch->route) {
+      stats_.route_writes += 1;
+    }
+    co_return *touch;
   }
   auto touched = co_await registry_->Touch(client, connection_id, now_ms);
   if (!touched) {
     co_return Error(touched.error());
   }
+  ConnTouch touch;
   if (*touched) {
     stats_.touches += 1;
   } else {
     // 已被接管：本连接的心跳不再续期，路由仍指向新连接。
     stats_.touch_misses += 1;
   }
-  co_return *touched;
+  touch.connection = *touched;
+  co_return touch;
 }
 
 Task<Result<bool>> ConnLease::OnClosed(std::string_view peer_id, std::string_view connection_id) {

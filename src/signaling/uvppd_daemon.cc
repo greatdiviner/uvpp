@@ -892,7 +892,18 @@ Task<void> UvppdDaemon::AfterSessionPacket(std::shared_ptr<AccessConnection> con
         }
       }
     } else if (type == wire::PacketType::kHeartbeatRequest) {
-      (void)co_await lease_->OnHeartbeat(it->second, key, now_ms);
+      auto touched = co_await lease_->OnHeartbeat(it->second, key, now_ms);
+      // 合并心跳已经把路由续了：只记账，不再多发一次 `PEXPIRE`。若路由键不在或被别人占了
+      // （`route=false`），我们的连接还在，必须抢回来——那条分支走 keeper 的 `Put`。
+      if (touched && touched->route_merged && session_route_ != nullptr &&
+          session_route_->tracked(state->peer_id)) {
+        if (touched->route) {
+          session_route_->MarkRefreshed(state->peer_id, NowMillis());
+        } else {
+          (void)co_await session_route_->MarkReclaimed(state->peer_id, NowMillis());
+        }
+        route_written = true;
+      }
     }
   }
 #endif

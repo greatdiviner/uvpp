@@ -232,6 +232,24 @@ class FakeRedis final : public SignalingRedisExecutor {
       }
       return redis::Reply::Integer(1);
     }
+    // 合并心跳：连接 CAS 与路由 CAS 各一段，返回 {conn, route}。
+    if (script.find("'GET', KEYS[2]") != std::string::npos) {
+      if (argc < 5 || keys.size() < 2) return redis::Reply::Error("bad touch+route argc");
+      std::int64_t conn = 0;
+      const auto it = hashes.find(key);
+      if (it != hashes.end() && Field(it->second, "connection_id") == args[0]) {
+        it->second["updated_ms"] = args[1];
+        expires[key] = std::stoll(args[2]);
+        conn = 1;
+      }
+      std::int64_t route = 0;
+      const auto route_it = strings.find(keys[1]);
+      if (route_it != strings.end() && route_it->second == args[3]) {
+        string_expires[keys[1]] = std::stoll(args[4]);
+        route = 1;
+      }
+      return redis::Reply::Array({redis::Reply::Integer(conn), redis::Reply::Integer(route)});
+    }
     // touch：HGET owner 后 HSET updated_ms + PEXPIRE。
     if (script.find("'updated_ms', ARGV[2]") != std::string::npos) {
       if (argc < 3) return redis::Reply::Error("bad touch argc");
@@ -483,12 +501,15 @@ UVPP_TEST(signaling_redis_media, conn_lease_claims_kicks_and_releases) {
 
   auto touch_old = Drive(loop.get(), lease->OnHeartbeat("peer-1", "c1", 3000));
   CHECK_TRUE(static_cast<bool>(touch_old));
-  if (touch_old) CHECK_FALSE(*touch_old);
+  if (touch_old) CHECK_FALSE(touch_old->connection);
   CHECK_EQ(lease->stats().touch_misses, std::uint64_t{1});
 
   auto touch_new = Drive(loop.get(), lease->OnHeartbeat("peer-1", "c2", 3000));
   CHECK_TRUE(static_cast<bool>(touch_new));
-  if (touch_new) CHECK_TRUE(*touch_new);
+  if (touch_new) {
+    CHECK_TRUE(touch_new->connection);
+    CHECK_FALSE(touch_new->route_merged);  // 老路径：不合并、不碰路由
+  }
   CHECK_EQ(lease->stats().touches, std::uint64_t{1});
 
   // 旧连接断开：不得删掉新路由。
@@ -582,6 +603,73 @@ UVPP_TEST(signaling_redis_media, conn_lease_merged_claim_writes_route_in_same_co
   CHECK_TRUE(static_cast<bool>(claim2));
   CHECK_EQ(plain->stats().route_writes, std::uint64_t{0});
   CHECK_TRUE(fake2->strings.empty());
+}
+
+UVPP_TEST(signaling_redis_media, conn_touch_plan_renews_both_leases_in_one_command) {
+  const auto planned = PlanConnTouchWithRoute("sig:conn:00000000000000ff", "c1", 3000, 45000ms,
+                                              "sig:route:peer-1", "node-a", 60000ms);
+  CHECK_EQ(planned.argv.size(), std::size_t{10});
+  CHECK_EQ(planned.argv[0], std::string("EVAL"));
+  CHECK_EQ(planned.argv[2], std::string("2"));
+  CHECK_EQ(planned.argv[3], std::string("sig:conn:00000000000000ff"));
+  CHECK_EQ(planned.argv[4], std::string("sig:route:peer-1"));
+  CHECK_EQ(planned.argv[5], std::string("c1"));      // ARGV[1]
+  CHECK_EQ(planned.argv[6], std::string("3000"));    // ARGV[2] updated_ms
+  CHECK_EQ(planned.argv[7], std::string("45000"));   // ARGV[3] conn ttl
+  CHECK_EQ(planned.argv[8], std::string("node-a"));  // ARGV[4] 路由值
+  CHECK_EQ(planned.argv[9], std::string("60000"));   // ARGV[5] route ttl
+}
+
+UVPP_TEST(signaling_redis_media, merged_heartbeat_renews_route_and_reports_lost_route) {
+  int error = 0;
+  auto loop = Loop::Create(&error);
+  auto fake = std::make_shared<FakeRedis>();
+  auto registry = RedisConnRegistry::CreateWithExecutor(fake);
+
+  ConnLeaseOptions options;
+  options.node = "node-a";
+  options.region = "cn-xa";
+  options.endpoint_id = "ep-1";
+  options.route_key_prefix = "sig:route:";
+  options.route_ttl = 60000ms;
+  auto lease = ConnLease::Create(registry, options);
+
+  auto claim = Drive(loop.get(), lease->OnRegistered("peer-1", "c1", 7, "tls", 1000));
+  CHECK_TRUE(static_cast<bool>(claim));
+
+  // 心跳：一条命令续两条键，租约与路由都归位。
+  auto touch = Drive(loop.get(), lease->OnHeartbeat("peer-1", "c1", 20000));
+  CHECK_TRUE(static_cast<bool>(touch));
+  if (touch) {
+    CHECK_TRUE(touch->connection);
+    CHECK_TRUE(touch->route);
+    CHECK_TRUE(touch->route_merged);
+    CHECK_TRUE(touch->ok());
+  }
+  CHECK_EQ(lease->stats().touches, std::uint64_t{1});
+  CHECK_EQ(lease->stats().route_writes, std::uint64_t{2});  // claim 一次 + 心跳一次
+  CHECK_EQ(fake->commands.size(), std::size_t{2});          // 两次往返，不是三次
+
+  // 路由键被别人抢走：连接续上了、路由没续上——这正是需要"抢回"的信号。
+  fake->strings["sig:route:peer-1"] = "node-b";
+  auto lost = Drive(loop.get(), lease->OnHeartbeat("peer-1", "c1", 40000));
+  CHECK_TRUE(static_cast<bool>(lost));
+  if (lost) {
+    CHECK_TRUE(lost->connection);
+    CHECK_FALSE(lost->route);
+    CHECK_FALSE(lost->ok());
+  }
+
+  // 连接被接管：两个位都不该是"续上了"，上层据此不再续路由。
+  auto takeover = Drive(loop.get(), lease->OnRegistered("peer-1", "c2", 8, "wss", 50000));
+  CHECK_TRUE(static_cast<bool>(takeover));
+  auto stale = Drive(loop.get(), lease->OnHeartbeat("peer-1", "c1", 60000));
+  CHECK_TRUE(static_cast<bool>(stale));
+  if (stale) {
+    CHECK_FALSE(stale->connection);
+    CHECK_TRUE(stale->route);  // 路由还是 node-a 的（值没变），但这一位不该被单独使用
+  }
+  CHECK_EQ(lease->stats().touch_misses, std::uint64_t{1});
 }
 
 // ---------------------------------------------------------------------------

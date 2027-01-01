@@ -244,6 +244,27 @@ void SessionRouteKeeper::MarkPublished(std::string_view peer_id, std::uint64_t n
   last_refresh_ms_[std::string(peer_id)] = now_ms;
 }
 
+void SessionRouteKeeper::MarkRefreshed(std::string_view peer_id, std::uint64_t now_ms) {
+  if (peer_id.empty()) return;
+  stats_.refreshed += 1;
+  last_refresh_ms_[std::string(peer_id)] = now_ms;
+}
+
+Task<Result<void>> SessionRouteKeeper::MarkReclaimed(std::string_view peer_id,
+                                                     std::uint64_t now_ms) {
+  if (peer_id.empty()) {
+    co_return Error(UV_EINVAL);
+  }
+  auto put = co_await writer_->Put(peer_id, options_.node_id, options_.ttl);
+  if (!put) {
+    stats_.publish_failures += 1;
+    co_return Error(put.error());
+  }
+  stats_.reclaimed += 1;
+  last_refresh_ms_[std::string(peer_id)] = now_ms;
+  co_return Result<void>{};
+}
+
 Task<Result<bool>> SessionRouteKeeper::OnHeartbeat(std::string_view peer_id,
                                                    std::uint64_t now_ms) {
   if (peer_id.empty()) {
