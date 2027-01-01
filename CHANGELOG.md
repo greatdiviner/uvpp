@@ -1,3 +1,30 @@
+## 7.22.0 — 2027-01-01
+
+### 跨节点 push 帧传输与收件箱（PLAN-SIGNALING §14 L9 第十七片）
+
+第十六片把房间做成"目录 + 协调器"，但 `PushNodeTransport` 仍然只有内存实现——协调器"发给
+node-a"其实只是往同进程的数组里塞。这一片补真实那一半：帧真的出进程、真的进对方节点。
+
+- **`include/uvpp/signaling/push_node_link.h` + `src/signaling/push_node_link.cc`**：
+  - `EncodePushNodeBatch` / `DecodePushNodeBatch`：`"UVPN"` 魔数 + 版本 + u16 保留 + u32 条数，
+    每条 `u32 长度 + PushDeliver 字节`；二进制安全（payload 里的 `\0` 原样），**末尾多余字节
+    也判 `UV_EPROTO`**（一帧一条消息，多出来就说明发送方编码错了，静默忽略只会掩盖 bug）。
+  - `ClusterBusPushTransport`：一批帧 → `PUBLISH sig:push:{node_id}`。频道与 `sig:bus:{node}`
+    （会话信封）分开，房间扇出帧不混进 `ClusterRouter` 的收件箱。空批次不发；超过
+    `max_batch_bytes` / `max_batch_deliveries` 回 `UV_EMSGSIZE` 让协调器切片；
+    `Connected()` 默认恒真、可用 `presence` 注入更准的判断（pub/sub 没有订阅计数）。
+  - `PushNodeInbox`：订阅本节点频道 → 解批 → `LocalPushDispatcher::DeliverBatch`。
+    跨节点与本地扇出**走同一个 dispatcher**，所以背压、丢弃、离线口径不会分叉；坏帧只计数
+    不摘订阅。
+- **可靠性分层**：传输层只保证"尽量快 + 失败能报错"，丢帧由既有 `PushFallbackStore`
+  （`sig:deliver:{node}` 兜底 + 重连 `ReplayFallback`）与 ACK 账本重发兜底。
+- **测试**：默认树 **1410 / 0**、`UVPP_REDIS=ON` 树 **1526 / 0**（+10：编码往返 4 项含二进制
+  安全与截断/填充/魔数/版本四类坏帧、传输语义 2 项、收件箱 3 项、**两节点共享 `MemoryBus` 的
+  端到端跨节点扇出** 1 项——A 的 `RoomRemote` 扇出，B 的收件箱真的收到帧并判 offline）。
+- **未做**：`uvppd` 的 `--push-node-transport` 接线（需要一个"本节点频道 + 本地 dispatcher +
+  协调器"的装配点，下一片）、Redis 侧房间数/单 peer 房间数上限、故障注入矩阵、
+  `docs/RUNBOOK-PCDN.md`。
+
 ## 7.21.0 — 2027-01-01
 
 ### 跨节点房间：成员表目录化 + 协调器扇出（PLAN-SIGNALING §14 L9 第十六片）

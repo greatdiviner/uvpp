@@ -3244,6 +3244,27 @@ co_await rooms->Announce("t1", "room-1", peer_id, "app", tenant_packet_bytes, no
 **注意**：任何 `Task<...>` 接口都不要直接暴露 `std::string_view` 形参——协程体在 `co_await`
 之后才执行，临时量那时已经销毁。`RoomDirectory` / `RoomRemote` 的公开层都在调用点就拷贝。
 
+### 跨节点 push 传输与收件箱（`push_node_link.h`，L9 第十七片 v7.22.0）
+
+| 类型 / 函数 | 用途 | 签名要点 |
+| --- | --- | --- |
+| `PushInboxChannel(node)` | `sig:push:{node}` 频道名 | 与会话信封的 `sig:bus:{node}` 分开 |
+| `EncodePushNodeBatch` / `DecodePushNodeBatch` | 批次编解码（`UVPN` 魔数 + 版本 + 条数 + 长度前缀） | 二进制安全；截断/填充/魔数/版本任一不对 → `UV_EPROTO` |
+| `ClusterBusPushTransport` | `PushNodeTransport` 真实实现：一批帧 → 一条 `PUBLISH` | `Create(bus, options)`；空批次不发；超限 `UV_EMSGSIZE`；`presence` 决定 `Connected()` |
+| `ClusterBusPushOptions` | 尺寸与在线判定 | `max_batch_bytes=512 KiB`、`max_batch_deliveries=4096`、`presence`（空 = 恒在线） |
+| `PushNodeInbox` | 订阅本节点频道 → `LocalPushDispatcher::DeliverBatch` | `Create(bus, node, dispatcher)`、`Start()/Stop()` 幂等、`stats()` |
+
+```cpp
+// 每个 signaling 节点：自己的频道收、自己的协调器发
+auto transport = *uvpp::signaling::ClusterBusPushTransport::Create(bus);
+auto inbox = *uvpp::signaling::PushNodeInbox::Create(bus, node_id, &local_dispatcher);
+inbox->Start();
+auto coordinator = *uvpp::signaling::PushCoordinator::Create(opts, routes, directory, transport);
+```
+
+**注意**：`Connected()` 只是提示（pub/sub 没有订阅者计数），丢帧靠 `PushFallbackStore` +
+`ReplayFallback` + ACK 重发兜，不要把可靠性压在传输层。
+
 ### signaling 异步幂等与防重放（`redis_media.h`，L9 第六片 v7.15.0）
 
 | 类型 | 用途 | 关键方法 |

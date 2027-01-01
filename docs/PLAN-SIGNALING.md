@@ -1346,3 +1346,23 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 - **下一片**：`uvppd`↔`uvppd` 的 push 节点流（`PushNodeTransport` 的真实现）+ 跨节点房间接线、
   Redis 侧房间数/单 peer 房间数上限、故障注入矩阵（kill -9 / Redis 主从切换 / 滚动升级）、
   `docs/RUNBOOK-PCDN.md`、跨机 `race_ms`。
+
+**L9 第十七片落地记录（v7.22.0）**
+
+- 交付：`push_node_link.{h,cc}`（批次编解码 + `ClusterBusPushTransport` + `PushNodeInbox`）。
+- **缺口**：`PushNodeTransport` 只有 `MemoryPushNodeTransport`，所以第十六片的跨节点房间在真集群里
+  根本出不了进程。这一片把 `sig:push:{node}` 频道接上，帧经 `ClusterBus`（Redis pub/sub 或
+  内存总线）到对端，对端用**同一个 `LocalPushDispatcher`** 落到连接队列。
+- **为什么频道要单独开一条**：`sig:bus:{node}` 上跑的是会话 `Envelope`，由 `ClusterBusInbox`
+  喂给 `ClusterRouter`。房间扇出的 `PushDeliver` 批次混进去，要么污染路由收件箱，要么让
+  `ClusterBusInbox` 把批次判成坏帧。两条语义不同的流量各走一条频道，是这里唯一正确的选择。
+- **编排方式是"一层只做一件事"**：传输层（PUBLISH / 报错 / 尺寸上限）→ 可靠层
+  （`sig:deliver:{node}` 兜底 + `ReplayFallback` + ACK 重发）→ 投递层（`LocalPushDispatcher`
+  背压与离线判定）。pub/sub 会丢是事实，靠上面两层兜，不靠传输层假装可靠。
+- **`Connected()` 是提示**：pub/sub 拿不到订阅者计数。默认恒真（帧照发，丢的重连时补），
+  想更准就注入 `presence`。协调器只用它决定"要不要白等一次 ACK 超时"。
+- **编解码的严格性**：末尾多余字节判 `UV_EPROTO`。宽松解析在集群里是灾难——发送方编码错了
+  却"看起来能跑"，等到某天扩容才炸。
+- **下一片**：`uvppd` 装配（`--push-node` 开关：本节点频道 + 本地 dispatcher + 协调器 +
+  `RoomRemote`），然后才是 §14 L9 剩下的故障注入矩阵（kill -9 / Redis 主从切换 / 滚动升级）
+  与 `docs/RUNBOOK-PCDN.md`。

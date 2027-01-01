@@ -6630,3 +6630,26 @@ offline=0` 说明 2 MiB 的单连接队列在 99~499 帧/次的突发下仍有�
 协程，传 `RoomMemberKey(tenant, room)` 这种临时键进来后稳定返回空成员表（单测直接挂）。现在
 所有 `Task<...>` 接口的公开层都在调用点立刻拷贝，协程只收 `std::string`（`*Owned` 一层），并各
 配一条临时量回归单测。以后写协程接口一律照这个套路。
+
+### L9 第十七片：跨节点 push 为什么走 pub/sub + 兜底，而不是 RPC（v7.22.0）
+
+`PushNodeTransport` 之前只有内存实现，跨节点房间"出不了进程"。这一片用 `ClusterBus`
+（`PUBLISH sig:push:{node}`）把它接上，并明确把可靠性拆成三层：
+
+1. **传输层**（`ClusterBusPushTransport`）：只负责"快、能报错、有尺寸上限"。PUBLISH 失败就
+   返回错误，让协调器把整批落 `sig:deliver:{node}`。
+2. **可靠层**（既有 `PushFallbackStore` + `ReplayFallback` + `PushAckLedger`）：节点重连后
+   重放兜底队列，ACK 超时按原 `push_id` 重发。
+3. **投递层**（`LocalPushDispatcher`）：背压、丢弃、离线判定——**与本地扇出是同一份代码**，
+   所以两条路径的指标口径天然一致。
+
+**为什么单独开 `sig:push:{node}` 频道**：`sig:bus:{node}` 上跑会话 `Envelope`，由
+`ClusterBusInbox` 喂 `ClusterRouter`。房间扇出的 `PushDeliver` 批次混进去会被判成坏帧，
+或者污染路由收件箱。语义不同的流量各走一条频道。
+
+**为什么不做 RPC**：房间扇出是"一对多、可丢、迟到即无用"的流量，为它维护节点之间的长连接、
+心跳、重连与流控，成本远高于收益；而节点间 RPC 迟早要做（迁移、配额），到那时
+`PushNodeTransport` 换个实现即可，协调器不用改。
+
+**编解码从严**：一帧一条消息，末尾多余字节判 `UV_EPROTO`。集群里宽松解析意味着"发送方编码
+错了却看起来能跑"，等扩容或换节点才炸——这种 bug 的定位成本远高于严格校验带来的那点兼容性。
