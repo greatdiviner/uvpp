@@ -24,6 +24,13 @@
 #include "test_framework.h"
 
 namespace {
+// `MemorySink::records()` 返回快照拷贝：把"最后一条"取成一个值，
+// 避免 `records().back().message` 这种"临时 vector 内的引用"（ASan: heap-use-after-free）。
+inline uvpp::log::StoredRecord LastRecord(uvpp::log::MemorySink& sink) {
+  auto snapshot = sink.records();
+  return snapshot.empty() ? uvpp::log::StoredRecord{} : snapshot.back();
+}
+
 
 std::atomic<int> callback_count{0};
 std::string callback_last;
@@ -792,15 +799,15 @@ UVPP_TEST(log_template, ergonomic_fields_printf_stream_and_throttling) {
   // 超长行自动扩容，不截断。
   std::string big(1500, 'x');
   UVPP_LOGF_WARN("fmt", "big=%s", big.c_str());
-  CHECK_EQ(sink->records().back().message.size(), std::size_t{1504});
+  CHECK_EQ(LastRecord(*sink).message.size(), std::size_t{1504});
   // 常见 printf 转换走无 locale 直写快路径，结果必须与标准格式化一致。
   UVPP_LOGF_INFO("fmt", "u=%u x=%x X=%X o=%o c=%c pct=%%", 4000000000u, 0x2au, 0x2au,
                  8u, 'Z');
-  CHECK_EQ(sink->records().back().message,
+  CHECK_EQ(LastRecord(*sink).message,
            std::string("u=4000000000 x=2a X=2A o=10 c=Z pct=%"));
   std::size_t szv = 12345;
   UVPP_LOGF_INFO("fmt", "zu=%zu lld=%lld", szv, -1234567890123LL);
-  CHECK_EQ(sink->records().back().message, std::string("zu=12345 lld=-1234567890123"));
+  CHECK_EQ(LastRecord(*sink).message, std::string("zu=12345 lld=-1234567890123"));
 
   // 级别关闭时不执行格式化参数（懒求值）。
   int evaluated = 0;
@@ -816,16 +823,16 @@ UVPP_TEST(log_template, ergonomic_fields_printf_stream_and_throttling) {
   UVPP_LOG_STREAM_INFO("stream") << "a=" << 3 << " b=" << true << " s="
                                  << std::string("ok") << " p="
                                  << static_cast<const void*>(nullptr);
-  CHECK_EQ(sink->records().back().message, std::string("a=3 b=true s=ok p=(null)"));
+  CHECK_EQ(LastRecord(*sink).message, std::string("a=3 b=true s=ok p=(null)"));
   UVPP_LOG_STREAM_INFO("stream") << "d=" << 0.5 << " p="
                                  << reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x2a));
-  CHECK_EQ(sink->records().back().message, std::string("d=0.5 p=0x2a"));
+  CHECK_EQ(LastRecord(*sink).message, std::string("d=0.5 p=0x2a"));
 
   // once / every_n 去重与采样。
   const std::size_t before_once = sink->size();
   for (int i = 0; i < 3; ++i) UVPP_LOG_ONCE_WARN("once", "only once", Field("k", 1));
   CHECK_EQ(sink->size(), before_once + 1);
-  CHECK_EQ(sink->records().back().fields.size(), std::size_t{1});
+  CHECK_EQ(LastRecord(*sink).fields.size(), std::size_t{1});
 
   const std::size_t before_every = sink->size();
   for (int i = 0; i < 10; ++i) UVPP_LOG_EVERY_N_INFO(3, "every", "tick");

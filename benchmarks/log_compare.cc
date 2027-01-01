@@ -1,6 +1,8 @@
 // 与 spdlog / quill 的同口径对比：四个格子，全部 200k 条 × 32 B。
 //
 //   file        单线程写文件，只写消息本身，不轮转、不压缩
+//   file_2t     同 file，但两个线程各写 100k 条、共用同一个 sink（查缓存行争用）
+//   json        结构化 JSON 输出（三方各自的 JSON 形态，只比时间、不比字节）
 //   flush_each  同 file，但每条记录之后都要求"已经交给文件系统"
 //   console     输出到标准输出的 Sink（进程 stdout 重定向到 /dev/null，只量库的开销）
 //   quota_gzip  小分片 + 配额上限 + 旧文件 gzip 归档（竞品没有"配额 + 压缩"，取最接近的滚动文件）
@@ -38,8 +40,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -66,6 +71,43 @@ std::uint64_t DirBytes(const std::string& dir) {
   }
   return total;
 }
+
+// JSON 格子三方 schema 天生不同（键名、字段数、时间格式都不一样），字节数不可能像纯文本格子
+// 那样逐字节对齐；能对齐的是**记录条数**——每个 sink 落下来的换行数必须正好 kRecords。
+std::uint64_t DirLines(const std::string& dir) {
+  std::uint64_t lines = 0;
+  std::error_code ec;
+  for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+    std::error_code se;
+    if (!e.is_regular_file(se)) continue;
+    const std::string path = e.path().string();
+    if (path.find(".uvpp-wal.") != std::string::npos) continue;  // 未落盘侧车不算产物
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) continue;
+    char buf[64 << 10];
+    std::size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+      for (std::size_t i = 0; i < n; ++i) {
+        if (buf[i] == '\n') ++lines;
+      }
+    }
+    std::fclose(f);
+  }
+  return lines;
+}
+
+// 两个线程共用一个 sink 的起跑闸：让两边的写循环尽量重叠，而不是一前一后。
+struct StartGate {
+  std::atomic<int> ready{0};
+  std::atomic<bool> go{false};
+  void ArriveAndWait() {
+    ready.fetch_add(1, std::memory_order_acq_rel);
+    while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+  }
+  void WaitForBoth() {
+    while (ready.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+  }
+};
 
 struct Result {
   double ms = 0.0;        // 写循环（主口径的一半）
@@ -115,6 +157,12 @@ Result RunUvpp(const std::string& dir, const std::string& cell) {
   o.async_compress = false;
   o.file_bytes = 1u << 30;  // 不轮转
   if (cell == "flush_each") o.flush_each = true;
+  if (cell == "json") {
+    // schema 对齐到"真实 JSON 日志的最小集合"：时间 + 级别 + 正文。uvpp 用 `json_minimal`
+    // （它还会带 tag，比竞品多一个字段，所以下面是按条比、不是按字节比）。
+    o.json = true;
+    o.json_minimal = true;
+  }
   if (cell == "quota_gzip") {
     // 配额比正文小：一定要真的压缩归档，而不是"写满就停"。
     o.file_bytes = kShardBytes;
@@ -128,6 +176,34 @@ Result RunUvpp(const std::string& dir, const std::string& cell) {
   auto created = FileSink::Create(o);
   if (!created) return r;
   auto sink = *created;
+  if (cell == "file_2t") {
+    // 同一个 sink、两个 Logger（Logger 是薄包装，绑同一个 sink 就是把锁争用全暴露出来）。
+    constexpr int kPerThread = kRecords / 2;
+    StartGate gate;
+    std::thread a([&] {
+      Logger logger(Level::kTrace, sink.get());
+      gate.ArriveAndWait();
+      for (int i = 0; i < kPerThread; ++i) (void)logger.Info("net.kcp", kMessage);
+    });
+    std::thread b([&] {
+      Logger logger(Level::kTrace, sink.get());
+      gate.ArriveAndWait();
+      for (int i = 0; i < kPerThread; ++i) (void)logger.Info("net.kcp", kMessage);
+    });
+    gate.WaitForBoth();
+    const auto t0 = std::chrono::steady_clock::now();
+    gate.go.store(true, std::memory_order_release);
+    a.join();
+    b.join();
+    const auto t1 = std::chrono::steady_clock::now();
+    sink->Flush();
+    const auto t2 = std::chrono::steady_clock::now();
+    sink->Close();
+    r.ms = Ms(t0, t1);
+    r.flush_ms = Ms(t1, t2);
+    r.bytes = DirBytes(dir);
+    return r;
+  }
   Logger logger(Level::kTrace, sink.get());
   const auto t0 = std::chrono::steady_clock::now();
   for (int i = 0; i < kRecords; ++i) (void)logger.Info("net.kcp", kMessage);
@@ -170,8 +246,40 @@ Result RunSpdlogSync(const std::string& dir, const std::string& cell) {
     spdlog::register_logger(logger);
   }
   logger->set_pattern("%v");
+  if (cell == "json") {
+    // spdlog 的 JSON 就是 pattern：没有 schema、没有转义保证，格式化在调用线程完成。
+    logger->set_pattern(R"json({"t":"%Y-%m-%dT%H:%M:%S.%e","level":"%l","msg":"%v"})json");
+  }
   logger->set_level(spdlog::level::info);
   if (cell == "flush_each") logger->flush_on(spdlog::level::info);
+
+  Result r;
+  if (cell == "file_2t") {
+    constexpr int kPerThread = kRecords / 2;
+    StartGate gate;
+    auto* shared = logger.get();  // _mt sink：spdlog 的线程安全就是一把全局 sink 锁
+    std::thread a([&] {
+      gate.ArriveAndWait();
+      for (int i = 0; i < kPerThread; ++i) shared->info("{}", kMessage);
+    });
+    std::thread b([&] {
+      gate.ArriveAndWait();
+      for (int i = 0; i < kPerThread; ++i) shared->info("{}", kMessage);
+    });
+    gate.WaitForBoth();
+    const auto t0 = std::chrono::steady_clock::now();
+    gate.go.store(true, std::memory_order_release);
+    a.join();
+    b.join();
+    const auto t1 = std::chrono::steady_clock::now();
+    logger->flush();
+    const auto t2 = std::chrono::steady_clock::now();
+    spdlog::drop(name);
+    r.ms = Ms(t0, t1);
+    r.flush_ms = Ms(t1, t2);
+    r.bytes = DirBytes(dir);
+    return r;
+  }
 
   const auto t0 = std::chrono::steady_clock::now();
   for (int i = 0; i < kRecords; ++i) logger->info("{}", kMessage);
@@ -179,7 +287,6 @@ Result RunSpdlogSync(const std::string& dir, const std::string& cell) {
   logger->flush();
   const auto t2 = std::chrono::steady_clock::now();
   spdlog::drop(name);
-  Result r;
   r.ms = Ms(t0, t1);
   r.flush_ms = Ms(t1, t2);
   r.bytes = DirBytes(dir);
@@ -248,10 +355,65 @@ Result RunQuill(const std::string& dir, const std::string& cell) {
   }
 
   quill::Logger* logger = quill::Frontend::create_or_get_logger(
-      logger_name, std::move(sink), quill::PatternFormatterOptions{"%(message)"},
+      logger_name, sink, quill::PatternFormatterOptions{"%(message)"},
       // 这台 VM 的 TSC 在虚拟化下失真（历史记录见 docs/LOG-BENCHMARK.md），落到系统时钟源。
       quill::ClockSource::system());
   logger->set_log_level(quill::LogLevel::TraceL3);
+
+  Result r;
+  if (cell == "json") {
+    // quill 的 JSON 同样是 pattern（格式化在 backend 线程），schema 与 spdlog/uvpp 各不相同。
+    std::shared_ptr<quill::Sink> json_sink = quill::Frontend::create_or_get_sink<quill::FileSink>(
+        dir + "/quill.json.log", [] {
+          quill::FileSinkConfig cfg;
+          cfg.set_open_mode('w');
+          return cfg;
+        }());
+    quill::Logger* jlog = quill::Frontend::create_or_get_logger(
+        logger_name + "_json", std::move(json_sink),
+        quill::PatternFormatterOptions{R"json({"t":"%(time)","level":"%(log_level)","msg":"%(message)"})json"},
+        quill::ClockSource::system());
+    jlog->set_log_level(quill::LogLevel::TraceL3);
+    const auto jt0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kRecords; ++i) LOG_INFO(jlog, "{}", kMessage);
+    const auto jt1 = std::chrono::steady_clock::now();
+    jlog->flush_log();
+    const auto jt2 = std::chrono::steady_clock::now();
+    r.ms = Ms(jt0, jt1);
+    r.flush_ms = Ms(jt1, jt2);
+    r.bytes = DirBytes(dir);
+    return r;
+  }
+  if (cell == "file_2t") {
+    // quill 的线程模型是"每线程一个 Logger，共用一个 Sink"，所以这里给两个 Logger。
+    quill::Logger* second = quill::Frontend::create_or_get_logger(
+        logger_name + "_b", sink, quill::PatternFormatterOptions{"%(message)"},
+        quill::ClockSource::system());
+    second->set_log_level(quill::LogLevel::TraceL3);
+    constexpr int kPerThread = kRecords / 2;
+    StartGate gate;
+    std::thread a([&] {
+      gate.ArriveAndWait();
+      for (int i = 0; i < kPerThread; ++i) LOG_INFO(logger, "{}", kMessage);
+    });
+    std::thread b([&] {
+      gate.ArriveAndWait();
+      for (int i = 0; i < kPerThread; ++i) LOG_INFO(second, "{}", kMessage);
+    });
+    gate.WaitForBoth();
+    const auto t0 = std::chrono::steady_clock::now();
+    gate.go.store(true, std::memory_order_release);
+    a.join();
+    b.join();
+    const auto t1 = std::chrono::steady_clock::now();
+    logger->flush_log();
+    second->flush_log();
+    const auto t2 = std::chrono::steady_clock::now();
+    r.ms = Ms(t0, t1);
+    r.flush_ms = Ms(t1, t2);
+    r.bytes = DirBytes(dir);
+    return r;
+  }
 
   const auto t0 = std::chrono::steady_clock::now();
   for (int i = 0; i < kRecords; ++i) {
@@ -261,7 +423,6 @@ Result RunQuill(const std::string& dir, const std::string& cell) {
   const auto t1 = std::chrono::steady_clock::now();
   logger->flush_log();
   const auto t2 = std::chrono::steady_clock::now();
-  Result r;
   r.ms = Ms(t0, t1);
   r.flush_ms = Ms(t1, t2);
   r.bytes = DirBytes(dir);
@@ -269,6 +430,24 @@ Result RunQuill(const std::string& dir, const std::string& cell) {
 }
 
 using Runner = Result (*)(const std::string&, const std::string&);
+
+/// 细粒度时钟单次成本（ns）：取 20k 次的平均值，用来判断本机是否还在走 vDSO 快路径。
+constexpr double kClockSanityNs = 200.0;  ///< 细时钟超过这个就当本机不可比
+
+double ProbeFineClockNanos() {
+  constexpr int kIters = 20000;
+  struct timespec ts {};
+  std::int64_t acc = 0;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < kIters; ++i) {
+    ::clock_gettime(CLOCK_REALTIME, &ts);
+    acc += ts.tv_nsec;
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  volatile std::int64_t sink = acc;  // 防止累加被优化掉
+  (void)sink;
+  return std::chrono::duration<double, std::nano>(t1 - t0).count() / kIters;
+}
 
 void Report(const char* cell, const char* name, Runner fn) {
   std::vector<double> v;
@@ -288,11 +467,16 @@ void Report(const char* cell, const char* name, Runner fn) {
   std::sort(v.begin(), v.end());
   std::sort(f.begin(), f.end());
   const char* warn = "";
-  // 自校验：`file`/`flush_each` 两个格子磁盘上必须正好是 6 600 000 B（200k × 33 B），
+  // 自校验：`file`/`file_2t`/`flush_each` 三个格子磁盘上必须正好是 6 600 000 B（200k × 33 B），
   // 少一个字节就是丢了记录，数字不可用。`quota_gzip` 不适用——滚动/配额场景下磁盘字节本来就
   // 被上限（spdlog/quill 16 × 256 KiB、uvpp 4 MiB 配额 + gzip）压着，字节数少是设计。
+  // `json` 只对齐条数：三方 schema 不同，字节数不可比（见文件头注释）。
   const std::string c = cell;
-  if (c != "console" && c != "quota_gzip" && bytes != static_cast<std::uint64_t>(kRecords) * 33) {
+  const std::string last_dir = "/tmp/cmp-" + c + "-" + std::string(name) + "-4";
+  if (c == "json") {
+    const std::uint64_t lines = DirLines(last_dir);
+    if (lines != static_cast<std::uint64_t>(kRecords)) warn = "  ⚠ 条数不符，数字不可用";
+  } else if (c != "console" && c != "quota_gzip" && bytes != static_cast<std::uint64_t>(kRecords) * 33) {
     warn = "  ⚠ 字节不足，已丢记录，数字不可用";
   }
   std::fprintf(stderr, "%-12s %-14s loop %8.2f ms  flush %7.2f ms  total %8.2f ms  %6.1f ns/rec  %9llu B%s\n",
@@ -307,12 +491,31 @@ int main(int argc, char** argv) {
   if (::dup2(::open("/dev/null", O_WRONLY), STDOUT_FILENO) < 0) return 1;
   const std::string only = argc > 1 ? argv[1] : "";
   quill::Backend::start();
-  std::fprintf(stderr, "cmp  records=%d  message=32B  shard=256KiB  quota=4MiB\n\n", kRecords);
+  // 节拍源自检：竞品（spdlog / quill）每条记录都要取一次细粒度时钟，而某些虚拟化环境里
+  // clock_gettime(REALTIME) 会退回 trap 到宿主（实测 4 µs/次，粗时钟仍 5 ns/次）——那时竞品的
+  // "每记录成本" 里绝大部分是时钟，不是日志库。这个数必须打出来并给判定，否则表格会在一次
+  // 云主机重启后悄悄变成假数据。
+  const double clock_ns = ProbeFineClockNanos();
+  std::fprintf(stderr, "cmp  records=%d  message=32B  shard=256KiB  quota=4MiB  fine_clock=%.0f ns/call\n",
+               kRecords, clock_ns);
+  if (clock_ns > kClockSanityNs) {
+    std::fprintf(stderr,
+                 "\n  ⚠ 本机细粒度时钟 %.0f ns/次（>%.0f）：竞品每条记录都要取它，"
+                 "三个数字不再可比，请换到有 vDSO 快路径的机器取数。\n"
+                 "    uvpp 默认用粗时钟（ClockSource::kCoarse），这一格不受影响。\n\n",
+                 clock_ns, kClockSanityNs);
+  }
+  std::fprintf(stderr, "\n");
   struct Cell {
     const char* name;
     bool async_spdlog;
   };
-  const Cell cells[] = {{"file", true}, {"flush_each", true}, {"console", false}, {"quota_gzip", false}};
+  const Cell cells[] = {{"file", true},
+                        {"file_2t", false},
+                        {"json", false},
+                        {"flush_each", true},
+                        {"console", false},
+                        {"quota_gzip", false}};
   for (const Cell& c : cells) {
     if (!only.empty() && only != c.name) continue;
     Report(c.name, "uvpp", RunUvpp);

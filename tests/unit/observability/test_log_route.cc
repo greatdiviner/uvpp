@@ -257,10 +257,15 @@ UVPP_TEST(log_route, router_sink_first_match_exclusive_and_fallback) {
   CHECK_EQ(conn->size(), std::size_t{1});
   CHECK_EQ(msg->size(), std::size_t{1});
   CHECK_EQ(fallback->size(), std::size_t{2});
-  if (conn->size() == 1) CHECK_EQ(conn->records()[0].message, std::string("k-conn"));
-  if (fallback->size() == 2) {
-    CHECK_EQ(fallback->records()[0].message, std::string("k-live"));
-    CHECK_EQ(fallback->records()[1].message, std::string("m-conn"));
+  // `records()` 返回**快照拷贝**：必须先把快照落到局部变量里再取引用。
+  // 直接写 `records()[0].message` 会拿到临时 vector 内部的 `std::string&`，
+  // 临时在语句结束即析构，ASan 下就是 heap-use-after-free（v7.24.3 抓到）。
+  const auto conn_recs = conn->records();
+  const auto fallback_recs = fallback->records();
+  if (conn_recs.size() == 1) CHECK_EQ(conn_recs[0].message, std::string("k-conn"));
+  if (fallback_recs.size() == 2) {
+    CHECK_EQ(fallback_recs[0].message, std::string("k-live"));
+    CHECK_EQ(fallback_recs[1].message, std::string("m-conn"));
   }
   const RouterSink::Stats stats = router->stats();
   CHECK_EQ(stats.routed, std::uint64_t{2});
@@ -1284,7 +1289,10 @@ UVPP_TEST(log_route, durable_file_sink_crash_never_loses_any_line) {
       Record r;
       r.level = Level::kInfo;
       r.tag = "crash";
-      r.message = "crash-line-" + std::to_string(i);
+      // `Record::message` 是 string_view：必须让字符串活到 Write 返回之后，
+      // 直接赋一个 `a + b` 的临时串会变成悬垂视图（ASan 报 stack-use-after-scope）。
+      const std::string line = "crash-line-" + std::to_string(i);
+      r.message = line;
       if (sink->Write(r) != 0) ::_exit(3);
     }
     // 不 Flush、不 Close，直接退出模拟进程崩溃；环形 WAL 中必须有全部 300 行。
@@ -1445,7 +1453,8 @@ UVPP_TEST(log_route, two_processes_same_module_never_lose_or_corrupt_lines) {
         Record r;
         r.level = Level::kInfo;
         r.tag = "mp";
-        r.message = "k" + std::to_string(k) + "-line-" + std::to_string(i);
+        const std::string line = "k" + std::to_string(k) + "-line-" + std::to_string(i);
+        r.message = line;
         if (sink->Write(r) != 0) ::_exit(3);
       }
       sink->Flush();

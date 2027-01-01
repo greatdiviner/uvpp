@@ -1,3 +1,199 @@
+## 7.24.8 — 2027-01-02
+
+### 六格竞品重测：新增 `file_2t`（两线程共用 sink）与 `json`（最小 schema）
+
+`benchmarks/log_compare.cc` 从四格扩到六格。两个新格子都不是"多跑一遍"，而是各揭一件事：
+
+| 格子 | uvpp | spdlog 1.17 同步 | quill v15 | 对 spdlog | 对 quill |
+|---|---:|---:|---:|---:|---:|
+| `file`（单线程只写消息） | 9.9–11.3 ms | 38.4–38.7 | 26.0–29.8 | 3.4–3.9× | 2.3–3.0× |
+| `file_2t`（两线程各 100k 共用同一 sink） | 8.0–8.2 ms | 37.3–38.3 | 30.7–34.1 | **4.6×** | **3.8–4.3×** |
+| `flush_each` | 20.8 ms | 707–709 | n/a | 34× | n/a |
+| `console` | 4.0–4.4 ms | 45.9–46.3 | 26.6–28.0 | 10.3–11.5× | 6.3–6.6× |
+| `quota_gzip` | 14.7–18.4 ms | 43.3–43.8 | 37.7–41.0 | 2.4–2.9× | 2.2–2.6× |
+| `json`（最小 schema） | 37.8–40.0 ms | 81.5–83.6 | 31.2–43.0 | **2.1–2.2×** | **0.8–1.1×（平手）** |
+
+- **`file_2t` 里 uvpp 两线程比单线程更快**（8.0 vs 9.9–11.3 ms）：每线程独立 WAL 窗口，两核不碰
+  同一条缓存行；quill 因为要抢同一个 SPSC 生产者位置，两线程变慢（30.7–34.1 vs 26.0–29.8）。
+- **`json` 是平手，原因量化过**：该格受写带宽限制（同一 sink：32 B 文本 9.1 ms、125 B 文本
+  29.2 ms、122 B JSON 36.9 ms，折 0.65–0.87 GB/s）；格式化每条只多 38 ns（单条 122 B 47.7 ns）；
+  真正差距是字节量——我们 122 B/条、quill 94 B、spdlog 88 B，多出的 28 B × 200k 正好折 8 ms。
+  两条候选（做 `FormatDefaultFast` 预期 37.8→33 ms，仍到不了 quill；砍 28 B/条要动输出契约）都写在
+  `docs/LOG-BENCHMARK.md` 里，**本版都不做，也不把 `json` 算进"全面领先"**。
+- **字节自校验升级三档**：`file`/`file_2t`/`flush_each` 磁盘必须正好 6 600 000 B；`json` 三方 schema
+  不同只校验条数 200k；`quota_gzip`/`console` 不校验。
+- **要不要换 yyjson 写 JSON？** 写侧是退化：同一份内容 200k 条只量格式化，自研 30.2 ns/条，
+  yyjson 0.13 每条新建 doc 115.8 ns（3.8× 慢）、复用 doc 74.4 ns、接 bump arena 60.8 ns。
+  原因：没有"写进调用方缓冲"的接口（必经 allocator 返回内存）、DOM 模型、时间戳要先格式化成字符串。
+  写侧不换；读侧才是它的位置（与 `third_party/simdjson` 分工：批量大文档 vs 按行小文档）。
+
+### 竞品基准加"节拍源自检"：这台机器重启后细粒度时钟 4.2 µs/次，竞品列当场失效
+
+宽松地说"加了两个格子"是不够的。重跑时发现 spdlog 从 38 ms 涨到 590–900 ms、quill 从 30 ms 涨到
+700–936 ms，而 uvpp 只从 9.9–11.3 ms 涨到 14.8 ms。逐项量下来：`clock_gettime(CLOCK_REALTIME)`
+**4 204 ns/次**（vDSO 在，但细时钟仍 trap 到宿主），`CLOCK_REALTIME_COARSE` 5 ns、`mutex` 6 ns、
+`fmt::format` 33 ns、33 B `write()` 到 `/dev/shm` 351 ns。竞品每条记录取一次细时钟，4.2 µs 全是时钟；
+uvpp 默认走粗时钟所以只慢 1.4×。
+
+于是 `log_compare` 开头先量这个成本，`fine_clock > 200 ns/call` 就打印告警"三个数字不再可比"。
+7.24.8 那张表是重启**前**采的（当时竞品列正常），重启后的重跑只作为"不可比"的证据，不进结论。
+量法与探针数字记在 `docs/LOG-BENCHMARK.md` 的"环境自检"一节。
+
+### ASan / UBSan 本机首次真跑：两组 0 报告，同时抓出 3 处测试侧生命周期缺陷
+
+这些作业以前只"接进了 CI"，从没真跑过。构建方式是被内存逼出来的：`RelWithDebInfo + sanitizer`
+在编 `signaling.cc` 时被 OOM killer 杀掉 `cc1plus`（4 GB、无 swap），最终用
+`-DCMAKE_BUILD_TYPE=` 空 + `-DCMAKE_CXX_FLAGS_RELEASE=-O0` + `-DUVPP_SANITIZE=address,undefined`
++ `-j1` 编过（约 1.5 h、约 300 TU、峰值 3 GB）。
+
+结果：`log_route` **28/28**、`log_template` **17/17**，`detect_leaks=1` + `print_stacktrace=1`
+两份输出 **0 条 `ERROR:`**。抓到的 3 处（2 类）全在测试代码，但都指向真实契约：
+
+1. `conn->records()[0].message` —— `MemorySink::records()` 返回**快照拷贝**，取到的是临时对象内部
+   的 `std::string&`，语句结束即析构（`heap-use-after-free`，`test_log_route.cc:260`；
+   `test_log_template.cc` 同类 6 处，统一改用 `LastRecord()` 辅助）。
+2. `r.message = "crash-line-" + std::to_string(i)` —— `Record::message` 是 `std::string_view`，
+   绑到临时串上就是悬垂（`stack-use-after-scope`，`test_log_route.cc` 两处，改成先建 `const std::string`）。
+
+两条都写进了新的模块 README，避免调用方重踩。另外 `./uvpp_tests log` 是**子串匹配**，会连带跑
+`resource_catalog`（"cata**log**"），那组起 signaling 客户端、LSan 报 388 848 B / 990 allocations，
+栈全在 `uvpp::signaling` 协程帧池，**不在日志模块**，另案。补一个 gcc 版穷 fuzz 壳：20 万输入
+`0 crashes`；`log_route` 非 ASan 二进制连跑 6 次 6/6 全绿。
+
+### 新增模块级 README：`src/observability/README.md`
+
+11 节：三层结构、三段可编译示例、17 行能力清单、接口地图（类型/Logger/Sink/Formatter/高层装配）、
+选项速查（四组默认值）、六族宏、10 条运行时契约 + 统计字段表、六格性能表、复现命令、已知限制、
+相关文档索引。**示例是编译验证过的**，因此发现两处容易写错的用法并写进宏表：`ProcessLoggerOptions`
+与 `SetupProcessLogger` 在 `log_route.h`（只含 `log_sinks.h` 编不过）；`UVPP_LOG_*` 第三个参数起是
+**结构化字段**，带格式串必须用 `UVPP_LOGF_*`。
+
+### 浸泡：上一轮被云主机重启打断，不计入本次判定
+
+`--soak-seconds=14400` 跑到 **5 275 s / 14 400 s**（6 715 834 570 行、约 1.3–1.4 M 行/s、
+`pending` 峰值 196–211 KB、RSS 7–8 MB、`dropped`/`compress_failed` 均为 0、无 `.part.` 残留）
+后随云主机重启中断（`/tmp` 整目录被清空、进程消失），不是代码问题。本版提交时重跑，
+`soak summary` 出来后补记；**在此之前不声称"四小时浸泡已通过"**。
+
+- 测试：`version` 12/12、`log` 92/92、`log_route` 28/28、`log_template` 17/17；门禁五场景 PASS。
+- **未做**：`json` 两格候选优化（见上）；浸泡跑满；Windows/macOS/Android 真机数字；signaling 的 LSan 泄漏。
+
+## 7.24.6 — 2027-01-02
+
+### 故障注入矩阵第一格：滚动重启一个节点，另一个节点上的 peer 零感知（PLAN-SIGNALING §14 L9 第二十三片）
+
+这一格证明的不是"重启后还能用"，而是**重启期间对端没被打断**：
+
+- node-a 上排空必须干净进 `EMPTY`（`emptied`、`stale_routes == 0`、`timed_out == false`）；
+- node-b 上的 peer 连接、房间成员关系、收件箱订阅全程不动
+  （`uvppd_connections_active == 1`、`directory.member_total() == 1`）；
+- node-a 带同一个 `node_id` 起回来后，跨节点扇出仍然落到同一批 peer 上，且目录里仍是 2 人
+  （重连后的那个 peer 重新入房，不留旧成员）。
+
+用例 `uvppd_remote_rooms.restarting_node_a_never_disturbs_peer_on_node_b`。为什么值得单测：
+现实中滚动升级最常见的事故就是顺手把对端踢掉了——它在别的节点上，我们这里一次 `Stop()`
+不该、也不能碰到它。
+
+**顺带**：新增 `docs/RUNBOOK-SIGNALING.md`（信令面 on-call 手册），与已有的
+`docs/RUNBOOK-PCDN.md`（资源索引侧）分册：kill -9 / 滚动升级 / 主从切换 / 排空卡住 /
+房间扇出异常 / 接管六个场景，每个都先给"怎么看出它正在悄悄出问题"的指标判据，再给动作；
+第 7 节把"变更前后必做的三件事"固化成流程。
+
+- 全量：默认树 **1434 / 0**、`UVPP_REDIS=ON` 树 **1559 / 0**。
+- **未做**：`Retract` + `sig:conn` 释放仍是两条独立脚本；Redis 侧房间数上限；kill -9 /
+  主从切换的自动化注入（当前靠人工演练 + 这一格回归）；跨机 `race_ms`；§14.8 QUIC 选型。
+
+## 7.24.5 — 2027-01-02
+
+### 心跳把「续 `sig:conn`」与「续 `sig:route`」也合成一条 `EVAL`（PLAN-SIGNALING §14 L9 第二十二片）
+
+上一片只合并了注册那一刻。心跳仍然两条命令：`EVAL` 续 `sig:conn`、`EVAL` 续 `sig:route`，
+而且**两条命令的 CAS 结论是分开读的**——续期时"连接还是不是我的"和"路由还是不是我的"来自
+两次往返，中间的任何一次接管都会让两个结论互相矛盾。最典型的坏味道：连接已被接管
+（`connection=false`），路由却续上了一个 TTL，等于在替别人的连接续命 60 秒。
+
+现在一次心跳一条脚本（`kConnTouchWithRouteScript`，`KEYS[1]`=连接键、`KEYS[2]`=路由键）：
+两个 CAS 各一段、结论一起返回 `{conn, route}`。
+
+- **`redis_media`**：新增 `ConnTouch{connection, route, route_merged, ok()}`、
+  `PlanConnTouchWithRoute`、`RedisConnRegistry::TouchWithRoute`；`ConnLease::OnHeartbeat`
+  返回类型从 `Result<bool>` 改成 `Result<ConnTouch>`（老调用点全部更新）。
+- **`session_route`**：新增 `MarkRefreshed`（同步记账，**不发命令**）与
+  `MarkReclaimed`（唯一会因心跳发 `Put` 的路径：路由丢了/被占，而我们的连接还在）。
+  职责被拆开：合并脚本负责写 Redis，keeper 负责在线集合与节流时钟，谁也不替谁记账。
+- **`uvppd_daemon`**：心跳分支读 `ConnTouch` —— `route` 为真就 `MarkRefreshed`，
+  为假就 `MarkReclaimed`；两者都设 `route_written`，跳过写侧那条 `OnHeartbeat`。
+- **`Sweep()` 仍是路由单续**：keeper 不知道 `connection_id`，也不该为了合并去反查连接表；
+  它是"心跳没来时的安全网"，单续反而更贴近它的语义（已在 `DESIGN.md` 写明）。
+- **测试**：`FakeRedis` 支持合并心跳脚本（按 `numkeys` 取两把键、返回 `{conn, route}`）；
+  新增 argv 形状用例（10 个参数）、合并心跳用例（一次心跳只一条命令、路由被别人抢走时
+  `ok()` 为假、接管后 `connection=false`）、`MarkRefreshed`/`MarkReclaimed` 记账用例。
+- 全量：默认树 **1433 / 0**、`UVPP_REDIS=ON` 树 **1558 / 0**。
+- **未做**：`Retract` 与 `sig:conn` 释放仍是两条独立脚本（断开路径的两步分属不同对象：
+  释放是"按连接"，删路由是"按 peer、且要避开接管"，强行合并会把接管判断绑死在一个脚本里）；
+  Redis 侧房间数上限、故障注入矩阵、`docs/RUNBOOK-PCDN.md`、§14.8 QUIC 服务端后端选型。
+
+## 7.24.4 — 2027-01-01
+
+### 注册路径把「认领 `sig:conn`」与「写 `sig:route`」合成一条 `EVAL`（PLAN-SIGNALING §14 L9 第二十一片）
+
+第十九片写了 `sig:route` 的写侧，第二十片让排空对账认它，但注册那一刻仍然是两条独立命令：
+先 `SET sig:route:{peer} node PX 60s`，再 `EVAL` 认领 `sig:conn`。两条命令之间有一次 RTT 宽
+的窗口，重连风暴里它天天被撞到，两种方向都会出问题：
+
+- 路由先生效、租约后生效：别的节点按路由把帧扇到本节点，本节点 `sig:conn` 上却还没有主，
+  扇出被判 offline 丢掉；
+- 租约先生效、路由后写失败：对端一直以为我们不在，扇出一律走 offline 兜底。
+
+现在两者在一条 Lua 里完成（`kConnClaimWithRouteScript`，`KEYS[1]`=连接键、`KEYS[2]`=路由键）：
+
+- **`redis_media`**：新增 `PlanConnClaimWithRoute` / `RedisConnRegistry::ClaimWithRoute`；
+  `ConnLeaseOptions` 加 `route_key_prefix` + `route_ttl`，`ConnLease::route_merged()` 报告是否
+  走合并路径，`Stats::route_writes` 计数。路由键前缀**只能**从 `RedisPushRouteWriter::keys()`
+  拿（`PushDeliveryKeys` 的单一来源），内存写侧不合并——单机没有跨节点窗口可言。
+- **`session_route`**：新增 `SessionRouteKeeper::MarkPublished`——路由已经被租约脚本写掉了，
+  keeper 只对齐在线集合（`live()` / `tracked()` / `Sweep()` 都靠它），**不再多发一次 `SET`**。
+- **`uvppd_daemon`**：把 keeper 的创建提到租约装配之前（否则租约看不到写侧、前缀为空、
+  静默退化成不合并）；`AfterSessionPacket` 里认领成功且走合并路径时 `MarkPublished` 并跳过
+  写侧那条 `OnRegistered`。心跳续期仍是两条（`sig:conn` 45 s / `sig:route` 60 s，节奏不同）。
+- **测试**：`test_signaling_redis_media.cc` 的 `FakeRedis` 现在按 `numkeys` 正确切键（原来固定
+  "KEYS[1]=argv[3]、ARGV 从 argv[4] 起"，两键脚本会把 `KEYS[2]` 当成第一个 ARGV）；新增
+  argv 形状用例（15 个）与合并认领用例（一条命令、两条键都在、不合并时无路由键）；
+  `test_session_route.cc` 新增 `MarkPublished` 口径用例（记在线集合但不重写、空 peer 不污染）。
+- 全量：默认树 **1432 / 0**、`UVPP_REDIS=ON` 树 **1555 / 0**。
+- **未做**：合并只覆盖"注册那一刻"；心跳续期两条命令仍未合成（TTL 不同）、`Retract` 与
+  `sig:conn` 释放仍是两条独立脚本、Redis 侧房间数上限、故障注入矩阵、`docs/RUNBOOK-PCDN.md`、
+  §14.8 QUIC 服务端后端选型。
+
+## 7.24.3 — 2027-01-01
+
+### 排空的第四条件接上 `sig:route` 真实在线集合（PLAN-SIGNALING §14 L9 第二十片）
+
+第十九片把 `sig:route` 写侧装好了，但排空（`AccessDrainConditions` 的四条条件）里那条
+`stale_routes` 还是空的：`UvppdDaemon::Stop()` 从没给 `AccessDrainOptions::route_reconciler`
+注入实现，于是"路由对账通过"恒为真——连接表清零就进 EMPTY，而本节点写下的 `sig:route` 键还能
+活一个 TTL（60 s）。滚动升级时对端会在这 60 s 里把扇出送到一个已经不在的节点上。
+
+- **`src/signaling/uvppd_daemon.cc`**：`Stop()` 在 `session_route_ != nullptr` 时把
+  `drain.route_reconciler` 接成 `[keeper]{ return keeper->live(); }`（`SessionRouteKeeper::live()`
+  就是"本进程认为仍在线/仍写着的路由条数"，正是 `access_drain.h` 对这个端口的定义）。
+  于是排空顺序变成：发 `MigrateNotify` → 连接关闭 → `on_closed` 入队 → 收尾协程按 owner 删键
+  → `live()` 归零 → 才允许进 EMPTY。`Stop()` 末尾的 `RetractAll()` 退化成兜底（接管跳过等
+  边角），不再是唯一手段。
+- **两条新指标**：`uvppd_drain_stale_routes`（上次排空结束时仍指向本节点的路由条数）、
+  `uvppd_drain_route_errors`（对账报错的排空次数）。
+- **"删不掉"必须显式失败，不能假装干净**：`Retract` 一直失败（Redis 抖动/主从切换）时
+  `live()` 不会归零，排空按 `deadline` 判 `timed_out`，报告里 `remaining.stale_routes >= 1`、
+  `emptied == false`。这条是**故意**的：宁可让滚动升级卡住并报警，也不要在路由表里留一堆
+  "我以为已经删了"的键。
+- **测试**：`tests/unit/signaling/test_uvppd_rooms.cc` 新增 2 项——正常收尾（`emptied`、
+  `stale_routes == 0`、键真的没了、指标为 0）与删不掉（`timed_out`、`stale_routes >= 1`、
+  `retract_failures >= 1`、指标非 0）。两棵树都在**本提交的二进制**上跑过全量：默认树
+  **1431 / 0**、`UVPP_REDIS=ON` 树 **1552 / 0**。
+- **未做**：`sig:route` 与 `sig:conn` 的注册事务合成一次 pipeline/MULTI（现在两条独立命令、
+  各自 TTL，仍存在"路由生效但租约没生效"的窗口）、Redis 侧房间数上限、故障注入矩阵、
+  `docs/RUNBOOK-PCDN.md`、§14.8 QUIC 服务端后端选型。
+
 ## 7.24.7 — 2027-01-02
 
 ### 故障注入矩阵补齐两格：写路由失败只降级、成员没有路由走 offline（PLAN-SIGNALING §14 L9 第二十四片）
