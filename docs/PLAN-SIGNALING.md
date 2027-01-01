@@ -1322,3 +1322,27 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   当成容量。
 - **下一片**：跨节点房间（成员表 Redis 化 + 按节点分组投递）、故障注入矩阵
   （kill -9 / Redis 主从切换 / 滚动升级零感知）、`docs/RUNBOOK-PCDN.md`、跨机 `race_ms`。
+
+**L9 第十六片落地记录（v7.21.0）**
+
+- 交付：`room_directory.{h,cc}`（`RoomDirectory` + 内存/Redis 两实现 + `Plan*` 命令计划）、
+  `room_remote.{h,cc}`（跨节点房间门面）、`PushRequest::exclude_peers` / `max_targets`。
+- **缺口**：第十五片的房间成员表在进程内存里，多节点下 B 节点扇出看不见 A 节点的成员。这一片
+  把成员表换成目录（`sig:room:{tenant}/{room}`），扇出交给 `PushCoordinator`——它本来就干
+  "展开成员 → 批量解析 peer→node → 按节点聚合 → 失败落 fallback"这四步。
+- **为什么不给 `RoomService` 加一个 redis 分支**：`RoomService` 是同步、零 I/O、扇出 ~2 ms 的
+  单节点快路径；给它塞进协程会让这条快路径多一层状态机，还会让"本地内存表 + 远端 Redis"两个
+  真相同时存在。跨节点是另一条路径（`RoomRemote`），代价明确：每 join 一次往返、每 announce
+  一次 `SMEMBERS` + 一次 `MGET`。
+- **复合键**：`PushRoomMemberProvider::Members(room_id)` 只有房间号没有租户，所以 `target_id`
+  用 `RoomMemberKey(tenant, room)` = `"{tenant}/{room}"`。这让同一个 provider 天然按租户隔离，
+  不用改 `push_delivery` 的接口。
+- **上限是写入后复查**：目录是存储不是策略。`RoomRemote::Join` 拿到成员数后再判断，超了立刻
+  回滚退房。并发进房可能瞬时超出，这是跨节点无全局锁的必然代价，写进 DESIGN 而不是假装没有。
+- **踩坑（这一片最有价值的一条）**：`Task<...>` 协程体在 `co_await` 之后才跑，`string_view` 实参
+  指向的临时量在调用语句结束时就没了。第一版 `Members(std::string_view)` 直接是协程，传
+  `RoomMemberKey()` 临时键进来后稳定返回空成员表。修法是公开层在调用点拷贝、协程只收
+  `std::string`。**以后任何"协程 + string_view 参数"的接口都要按这个套路写。**
+- **下一片**：`uvppd`↔`uvppd` 的 push 节点流（`PushNodeTransport` 的真实现）+ 跨节点房间接线、
+  Redis 侧房间数/单 peer 房间数上限、故障注入矩阵（kill -9 / Redis 主从切换 / 滚动升级）、
+  `docs/RUNBOOK-PCDN.md`、跨机 `race_ms`。

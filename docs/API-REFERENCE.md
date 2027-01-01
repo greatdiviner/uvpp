@@ -3220,6 +3220,30 @@ auto daemon = uvpp::signaling::UvppdDaemon::Create(loop, options, authenticator)
 `_members_evicted`（counter）。`uvppd --rooms --room-max-members N`、
 `uvppd --tenant-rate-limit N --tenant-burst N` 是配套开关。
 
+### 跨节点房间目录与扇出（`room_directory.h` / `room_remote.h`，L9 第十六片 v7.21.0）
+
+| 类型 / 函数 | 用途 | 签名要点 |
+| --- | --- | --- |
+| `RoomMemberKey(tenant, room)` | 复合房间键 `"{tenant}/{room}"`，也是 `PushCoordinator` 的 `target_id` | 空租户退化成 `"{room}"` |
+| `RoomDirectoryKeys` | `sig:room:{t}/{r}` / `sig:proom:{t}/{p}` 键名 | `Room()`、`Peer()`、`Prefixed(room_key)` |
+| `RoomDirectory` | 成员表权威来源，**同时是** `PushRoomMemberProvider` | `Join/Leave/RoomMembers/PeerRooms/Members` 全协程；公开层在调用点把 `string_view` 拷成拥有型参数 |
+| `MemoryRoomDirectory` | 单节点实现 | `room_count()`、`peer_count()`、`member_total()`、`Clear()` |
+| `RedisRoomDirectory` | `SADD/SREM/SCARD/SMEMBERS` 实现 | `Create(executor or client, keys)`；`Plan*` 系列给单测断言 argv |
+| `RoomRemote` | 跨节点房间门面 | `Create(directory, push, options)`；`Join/Leave/Announce/DropPeer`（协程）；`stats()` |
+| `RoomRemoteOptions` | 上限与帧属性 | `max_members_per_room=8192`、`max_fanout_per_message=8192`、`ack_required=false`、`droppable=true`、`deliver_ttl{0}` |
+| `PushRequest::exclude_peers` / `max_targets` | 房间"不回给发送者" / 单次扇出上限 | 命中的分别计入 `PushResponse::excluded_targets` / `over_cap_targets` |
+
+```cpp
+// 多节点：成员表在 Redis，扇出走协调器（本节点与其他节点一视同仁）
+auto directory = uvpp::signaling::RedisRoomDirectory::Create(executor);
+auto rooms = *uvpp::signaling::RoomRemote::Create(directory, coordinator);
+co_await rooms->Join("t1", "room-1", peer_id);
+co_await rooms->Announce("t1", "room-1", peer_id, "app", tenant_packet_bytes, now_ms);
+```
+
+**注意**：任何 `Task<...>` 接口都不要直接暴露 `std::string_view` 形参——协程体在 `co_await`
+之后才执行，临时量那时已经销毁。`RoomDirectory` / `RoomRemote` 的公开层都在调用点就拷贝。
+
 ### signaling 异步幂等与防重放（`redis_media.h`，L9 第六片 v7.15.0）
 
 | 类型 | 用途 | 关键方法 |

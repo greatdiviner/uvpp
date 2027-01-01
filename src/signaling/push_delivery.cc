@@ -521,8 +521,18 @@ Task<Result<PushResponse>> PushCoordinator::Push(PushRequest request, std::uint6
     co_return Error(UV_EINVAL);
   }
 
+  const std::unordered_set<std::string> excluded(request.exclude_peers.begin(),
+                                                 request.exclude_peers.end());
+
   std::vector<std::string> peers;
   if (request.target == PushTargetKind::kPeer) {
+    if (!excluded.empty() && excluded.count(request.target_id) != 0) {
+      PushResponse response;
+      response.push_id = request.push_id;
+      response.excluded_targets = 1;
+      ++stats_.pushes;
+      co_return response;
+    }
     peers.push_back(request.target_id);
   } else {
     if (!rooms_) {
@@ -543,8 +553,27 @@ Task<Result<PushResponse>> PushCoordinator::Push(PushRequest request, std::uint6
     }
   }
 
+  std::size_t excluded_targets = 0;
+  if (!excluded.empty() && !peers.empty()) {
+    std::vector<std::string> kept;
+    kept.reserve(peers.size());
+    for (auto& peer : peers) {
+      if (excluded.count(peer) != 0) {
+        ++excluded_targets;
+        continue;
+      }
+      kept.push_back(std::move(peer));
+    }
+    peers.swap(kept);
+  }
+
   PushResponse response;
   response.push_id = request.push_id;
+  response.excluded_targets = excluded_targets;
+  if (request.max_targets != 0 && peers.size() > request.max_targets) {
+    response.over_cap_targets = peers.size() - request.max_targets;
+    peers.resize(request.max_targets);
+  }
   response.resolved_peers = peers.size();
   if (peers.empty()) {
     ++stats_.pushes;

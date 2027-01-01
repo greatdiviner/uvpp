@@ -19,6 +19,8 @@ set(UVPP_SIGNALING_SOURCES
   src/signaling/guard.cc
   src/signaling/tenant_dispatch.cc
   src/signaling/room_service.cc
+  src/signaling/room_directory.cc
+  src/signaling/room_remote.cc
   src/signaling/uvppd_daemon.cc
 )
 

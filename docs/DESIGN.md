@@ -6600,3 +6600,33 @@ offline=0` 说明 2 MiB 的单连接队列在 99~499 帧/次的突发下仍有�
 独立成协程；`client_msg_id` 的幂等窗口（30 s）与 `tenant_seq` 的序号窗口（按
 `tenant_id|peer_id`）在 daemon 里是**跨轮次残留**的，同一进程连跑两轮压测会整批吃"重放"
 （`delivered=0` 的假故障），压测客户端每轮要换 `run_id`。
+
+### L9 第十六片：跨节点房间为什么是"目录 + 协调器"而不是"给 RoomService 加 Redis"（v7.21.0）
+
+**问题**：第十五片的 `RoomService` 把成员表放在进程内存里，前提是"所有成员都连在我的 loop 上"。
+多节点不成立：A 节点上的连接进了房间，B 节点扇出时看不见它。
+
+**方案**：把"谁在哪个房间"抽成 `RoomDirectory`（内存 / Redis 两实现），并让它**同时**是
+`PushRoomMemberProvider`。于是跨节点扇出直接复用 `PushCoordinator::Push(kRoom)`——它已经做了
+"展开成员 → 批量解析 peer→node 路由 → 按节点聚合 → 每节点批量发送 → 断连节点落 fallback"。
+新增的只有两个通用语义：`exclude_peers`（房间不回给发送者）与 `max_targets`（单次扇出上限）。
+
+**为什么不在 `RoomService` 里加 redis 分支**：它是同步、零 I/O、扇出 ~2 ms 的快路径，协程化会
+给这条路径加一层状态机；更糟的是"本地内存表 + 远端 Redis"会同时存在两个真相，
+`DropPeer`、`max_rooms_per_peer` 这类判断在两处实现里必然漂移。所以两条路径互斥：
+单节点 `RoomService`，跨节点 `RoomRemote`，不做镜像。
+
+**复合键**：`PushRoomMemberProvider::Members(room_id)` 只给房间号、不给租户，而房间必须按租户
+隔离。解法是把租户编进 `target_id`：`RoomMemberKey(tenant, room)` = `"{tenant}/{room}"`，Redis
+侧键名就是 `sig:room:{tenant}/{room}`。代价是 `room_id` 在 coordinator 眼里不透明；收益是不用
+改已经冻结的 push 接口。
+
+**上限是"写入后复查"**：目录是存储不是策略。`RoomRemote::Join` 先写、拿到成员数再判断，超了
+立刻 `Leave` 回滚。并发进房时可能瞬时超出上限——跨节点没有全局锁，这是刻意的取舍，写在这里
+而不是假装没有。
+
+**踩坑（值得记住）**：`Task<...>` 的协程体在调用方 `co_await` 之后才开始跑，`std::string_view`
+实参指向的临时量在**调用语句结束**时就销毁了。第一版把 `Members(std::string_view)` 直接写成
+协程，传 `RoomMemberKey(tenant, room)` 这种临时键进来后稳定返回空成员表（单测直接挂）。现在
+所有 `Task<...>` 接口的公开层都在调用点立刻拷贝，协程只收 `std::string`（`*Owned` 一层），并各
+配一条临时量回归单测。以后写协程接口一律照这个套路。

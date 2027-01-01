@@ -1,3 +1,41 @@
+## 7.21.0 — 2027-01-01
+
+### 跨节点房间：成员表目录化 + 协调器扇出（PLAN-SIGNALING §14 L9 第十六片）
+
+第十五片的房间只在**单进程**成立：成员表是进程内存，扇出只走 `LocalPushDispatcher`。
+A 节点上的连接进了房间，B 节点扇出时看不见它。这一片补跨节点那一半，而且**没有新写发送路径**。
+
+- **`include/uvpp/signaling/room_directory.h` + `src/signaling/room_directory.cc`**：把"谁在哪个
+  房间"抽成 `RoomDirectory`，它同时是 `PushRoomMemberProvider`——于是 `PushCoordinator`
+  （`kRoom`）可以直接用它展开目标。
+  - `MemoryRoomDirectory`：单节点权威来源（也是本地模式与单测的实现），`room/peer` 双向索引。
+  - `RedisRoomDirectory`：`sig:room:{tenant}/{room}` 成员集合 + `sig:proom:{tenant}/{peer}` 反向
+    集合；`Join` 写两条、重复 join 不再发 `SCARD`；`Leave` 只在真删掉之后才读基数。
+  - 键的复合形态 `RoomMemberKey(tenant, room)` = `"{tenant}/{room}"`，所以多租户下的同名房间
+    是两个房间；provider 接口收到的是这个复合键（协调器 `target_id` 直传）。
+- **`include/uvpp/signaling/room_remote.h` + `src/signaling/room_remote.cc`**：跨节点房间门面。
+  `Announce` = 目录取成员 → `PushRequest{target=kRoom, exclude_peers={sender}, max_targets=…}`
+  → 协调器按 peer→node 路由聚合、每节点批量发送、断连节点落 fallback。计数全部来自
+  `PushResponse`（`deliveries_sent` / `offline_targets` / `dropped` / `failed` /
+  `over_cap_targets`），所以"发了多少、离线多少、超容多少"都能对上。
+  `Join` 的成员上限是**写入后复查**（目录不知道策略），超了立刻回滚退房并回 `UV_ENOSPC`。
+- **`PushRequest` 新增 `exclude_peers` / `max_targets`**，`PushResponse` 新增
+  `excluded_targets` / `over_cap_targets`：房间"不回给发送者"和"单次最多扇出多少"是通用语义，
+  放在协调器里比在房间层再过滤一遍更不容易错。
+- **一个必须记住的坑（协程 + string_view）**：`Task<...>` 的协程体在调用方 `co_await` 之后才
+  开始跑，而 `std::string_view` 参数指向的临时量在**调用语句结束**时就销毁了。第一版把
+  `Members(std::string_view)`、`Announce(std::string_view ...)` 直接写成协程，`RoomMemberKey()`
+  这种临时键进来后稳定读到空成员表（单测直接挂）。现在公开层在调用点立刻拷贝、协程只收
+  `std::string`（`*Owned` 一层），并各加了一条临时量回归单测。
+- **测试**：默认树 **1400 / 0**、`UVPP_REDIS=ON` 树 **1516 / 0**（+15 与 +6：`room_directory`
+  7 项、`room_remote` 8 项（含两节点共享目录跨节点扇出、离线计数、超容不截断、上限回滚、
+  临时量回归）、`room_directory_redis` 6 项命令计划与假件语义）。
+- **互斥**：`RoomService`（单节点、同步、零 I/O）与 `RoomRemote`（跨节点、协程、每 join 一次
+  Redis 往返）不共存、不做双向镜像——同时开就是两个真相。
+- **未做**：`uvppd` 的跨节点接线（还缺 `uvppd`↔`uvppd` 的 push 节点流，`PushNodeTransport` 现在
+  只有内存实现）、Redis 侧的房间数/单 peer 房间数上限（需要 `SCARD sig:room:*` 之外的全量统计，
+  留给下一片）、`docs/RUNBOOK-PCDN.md`。
+
 ## 7.20.0 — 2027-01-01
 
 ### 信令房间与进程内扇出（PLAN-SIGNALING §14 L9 第十五片）

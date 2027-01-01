@@ -90,6 +90,12 @@ struct UVPP_API PushRequest {
   std::uint64_t expire_at_ms = 0;
   bool ack_required = true;
   bool droppable = false;
+  /// 展开目标时要跳过的 peer（例如"房间扇出不回给发送者"）。命中的计入
+  /// `PushResponse::excluded_targets`，不投递、不报错。
+  std::vector<std::string> exclude_peers;
+  /// 上限：展开后最多投递多少个目标，0 = 不限制。超出部分只计入
+  /// `PushResponse::over_cap_targets`，不投递也不截断成员表（保留顺序不保证）。
+  std::size_t max_targets = 0;
 };
 
 struct UVPP_API PushResponse {
@@ -104,6 +110,10 @@ struct UVPP_API PushResponse {
   std::size_t dropped = 0;
   std::size_t failed = 0;
   std::size_t duplicate_push_ids = 0;
+  /// 被 `PushRequest::exclude_peers` 跳过的目标数（房间成员里命中的那些）。
+  std::size_t excluded_targets = 0;
+  /// 超过 `PushRequest::max_targets` 而未投递的目标数。
+  std::size_t over_cap_targets = 0;
   bool fallback_used = false;
 };
 
