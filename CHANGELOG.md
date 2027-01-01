@@ -1,3 +1,26 @@
+## 7.19.4 — 2026-12-31
+
+### 压测：`apps/uvppload` 与整链容量基线（PLAN-SIGNALING §14 L9 第十四片）
+
+L9 的非功能验收要求"单节点连接容量基线"，但仓库里此前没有任何工具能对着真跑起来的 `uvppd`
+开连接——所有信令测试都走进程内 `MockStream`。这一片补上那条路径。
+
+- **`apps/uvppload`**：TLS/TCP 信令压测客户端。每条连接依次 建连 → TLS → Handshake → Register
+  → 心跳，按阶段采样耗时，输出 P50/P95/P99/Max；`--json` 给机器读，`--batch` 控制同时在建数量
+  （一次性铺满会把压力丢进内核 SYN 队列，量到的是丢弃率而不是服务端能力）。
+- **`docs/BENCH-SIGNALING-E2E.md`**：2 vCPU 回环环境实测 20 / 200 / 500 / 1000 连接，注册全成功、
+  心跳零失败，并给出 FD / RSS / 线程占用与"这张表没覆盖什么"（无 Redis、无 WSS、无扇出、无故障注入）。
+- **结论（可直接引用的三条）**：`register_ms` p95 在 20→1000 连接区间稳定在 2.6 ms 左右，
+  准入路径不随连接数劣化；`tls_ms` p50 从 5.85 ms 涨到 69.6 ms，纯粹是 RSA-2048 握手的 CPU 开销
+  （2 核上 500 条并发握手），生产上要换 ECDSA 或开 TLS 会话复用；内存 ≈ 118 KB/连接、FD = 1/连接。
+- **口径**：`register_ms` 就是任务书 §18.2 的 `race_ms`（竞速只按 `RTT1+RTT2` 排名），所以这张表
+  已经给出 `race_ms` 的 P95 基线（回环、无跨网段 RTT）。
+- **构建**：`apps/uvppload` 与 `uvppd` 一样只在 `UVPP_TLS=ON` 下存在（它拨的就是 TLS 信令口）。
+- **测试**：本片不动库代码（仅 `version.h` 与新增 app），默认树 1372 / 0、`UVPP_REDIS=ON` 树 1482 / 0；
+  六条 CI 校验全绿。
+- **未做**：房间扇出压测、kill -9 / Redis 主从切换 / 滚动升级零感知的故障注入矩阵、
+  `docs/RUNBOOK-PCDN.md`；Redis 路径下的容量数字（需真 Redis）。
+
 ## 7.19.3 — 2026-12-31
 
 ### 部署：多节点 uvppd 的 compose 编排与静态校验（PLAN-SIGNALING §14 L9 第十三片）

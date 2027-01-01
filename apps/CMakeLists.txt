@@ -13,3 +13,15 @@ if(UVPP_TLS)
 else()
   message(STATUS "uvpp: uvppd skipped: needs UVPP_TLS=ON (TLS/TCP and WSS only)")
 endif()
+
+# uvppload: uvppd 整链压测客户端（L9 第十四片）。和 uvppd 一样只在 UVPP_TLS 下存在：
+# 它拨的就是 TLS/TCP 信令口，没有 TLS 时它没有可测的东西。
+if(UVPP_TLS)
+  add_executable(uvppload uvppload/main.cc)
+  target_link_libraries(uvppload PRIVATE uvpp)
+  target_compile_features(uvppload PRIVATE cxx_std_23)
+  set_target_properties(uvppload PROPERTIES OUTPUT_NAME uvppload)
+  install(TARGETS uvppload RUNTIME DESTINATION bin)
+else()
+  message(STATUS "uvpp: uvppload skipped: needs UVPP_TLS=ON")
+endif()

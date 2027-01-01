@@ -1278,3 +1278,23 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   六条 CI 校验全绿。
 - **下一片**：整链压测（§18.1 九条 + §18.2 容量基线 / `race_ms` P95 / kill -9 与滚动升级零感知）
   与 `docs/RUNBOOK-PCDN.md`。
+
+**L9 第十四片落地记录（v7.19.4）**
+
+- 交付：`apps/uvppload/main.cc`（TLS 信令压测客户端）、`docs/BENCH-SIGNALING-E2E.md`
+  （20/200/500/1000 连接实测 + 资源占用 + 覆盖面声明）、`apps/CMakeLists.txt` 接线。
+- **缺口**：§18.2 要求单节点容量基线与 `race_ms` P95，但此前没有任何工具能对着真 `uvppd` 开连接——
+  所有信令测试都在 `MockStream` 上跑，量不到 TLS、量不到 FD、量不到真准入路径。
+- **为什么压测工具要自己写而不蹭 `benchmarks/`**：`benchmarks/` 里都是进程内场景（IO 路径、协议编解码），
+  而这一片要的是"跨进程、跨 TLS、真握手"的数字；两者的噪声来源完全不同（前者是 CPU/cache，
+  后者是 SYN 队列、握手上下文、accept 节奏）。
+- **`--batch` 是核心旋钮**：一次性铺满 1000 条会先打爆内核 SYN 队列，量到的是丢弃率。分批建连
+  才能让"同时在建"稳定在 batch 附近，这也是为什么 `register_ms` 在高连接数下仍保持常数级。
+- **结论**：`register_ms` p95 在 20→1000 连接区间稳定 ~2.6 ms（准入路径不随连接数劣化）；
+  `tls_ms` p50 5.85→69.6 ms（RSA-2048 的 CPU 代价，生产上换 ECDSA 或开 TLS 会话复用）；
+  RSS ≈ 118 KB/连接、FD = 1/连接、线程数恒定 2。
+- **口径对齐**：任务书 §18.2 的 `race_ms` 就是"`RTT1+RTT2`"，即本工具的 `register_ms`。
+  于是本片给出的就是回环环境下 `race_ms` 的 P95 基线；跨网段数字要等跨机压测。
+- **本片不动库代码**：默认树 1372 / 0、`UVPP_REDIS=ON` 树 1482 / 0；六条 CI 校验全绿。
+- **下一片**：房间扇出压测（需要 `uvppload` 支持上行 `kTenantMessage`）、故障注入矩阵
+  （kill -9 / Redis 主从切换 / 滚动升级）、`docs/RUNBOOK-PCDN.md`。
