@@ -189,6 +189,8 @@ option(UVPP_BUILD_BENCHMARKS
   "Build the offline benchmarks (hit-rate traces, micro-benchmarks)" OFF)
 option(UVPP_BUILD_FUZZERS
   "Build the libFuzzer targets (needs clang; log formatters today)" OFF)
+set(UVPP_BENCH_COMPETITORS_DIR "" CACHE PATH
+  "Directory holding spdlog/include and quill/include; when set, also build uvpp_bench_log_compare.\n   Competitors are referenced purely as -I paths and are never vendored: the numbers only mean\n   something when you build them yourself.")
 if(CMAKE_SKIP_INSTALL_RULES)
   set(_uvpp_default_install OFF)
 else()
@@ -2446,6 +2448,18 @@ if(UVPP_BUILD_BENCHMARKS AND NOT CMAKE_CROSSCOMPILING)
   if(UVPP_PROTOBUF AND UVPP_WIRE_PROTOBUF)
     add_executable(uvpp_bench_proto_wire benchmarks/proto_wire.cc)
     target_link_libraries(uvpp_bench_proto_wire PRIVATE uvpp)
+  endif()
+
+  if(NOT UVPP_BENCH_COMPETITORS_DIR STREQUAL "")
+    # 竞品不进 submodule：只作为 -I 路径引用，谁想复现谁自己 clone。
+    # 口径说明见 benchmarks/log_compare.cc 顶部注释（loop 与 flush 必须分列）。
+    add_executable(uvpp_bench_log_compare benchmarks/log_compare.cc)
+    target_link_libraries(uvpp_bench_log_compare PRIVATE uvpp)
+    target_include_directories(uvpp_bench_log_compare PRIVATE
+      "${UVPP_BENCH_COMPETITORS_DIR}/spdlog/include"
+      "${UVPP_BENCH_COMPETITORS_DIR}/quill/include")
+    set_target_properties(uvpp_bench_log_compare PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
   endif()
 
   if(UVPP_BUILD_FUZZERS)

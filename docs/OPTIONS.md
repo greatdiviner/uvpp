@@ -97,6 +97,7 @@ at configure time, it never silently degrades the feature into a stub.
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `UVPP_BENCH_COMPETITORS_DIR` | `(empty)` | Directory holding spdlog/include and quill/include; when set, also build uvpp_bench_log_compare.\n   Competitors are referenced purely as -I paths and are never vendored: the numbers only mean\n   something when you build them yourself. |
 | `UVPP_LIBUV_MIN_VERSION` | `1.41.0` | Oldest libuv uvpp compiles against (uv_pipe_bind2 / UV_VERSION_HEX floor) |
 | `UVPP_LIBUV_PROVIDER` | `auto` | Where libuv comes from: auto | fetch | vendored | system |
 | `UVPP_LIBUV_TAG` | `v1.53.0` | libuv git tag/branch fetched when UVPP_LIBUV_PROVIDER is auto/fetch |

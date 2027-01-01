@@ -8,6 +8,46 @@
 （同步落盘、异步单/多生产者、空 Sink、平铺布局、平铺配额 + gzip 归档、Mmap 环形日志），
 目标是每个场景都与该场景下最强的业内人士实现对齐并超过。
 
+## 7.24.0 竞品复测：把 quill 拉进 `file_1t` 同口径，并修掉"只量写循环"这个陷阱
+
+> 采集时间 2027-01-01，同一台 2 核 VM（AMD EPYC 9Y24、4 GiB），200,000 条 × 32 B 消息，
+> `FileSink`/sink 都是"不轮转、不压缩、只写消息本身"（三方落盘都是 6 600 000 B，脚本自校验），
+> 每轮重建 sink、5 轮取最好。复现物：`benchmarks/log_compare.cc`
+> （`-DUVPP_BENCH_COMPETITORS_DIR=<dir>`，dir 下放 `spdlog/include` 与 `quill/include`）；
+> 竞品版本 spdlog 1.17、quill v15，均 `-O2` header-only。
+
+| 被测方 | loop（最好） | 收尾 flush | **端到端（loop+flush）** | ns/记录 |
+|---|---:|---:|---:|---:|
+| uvpp 7.24.0（WAL） | 6.0–6.6 ms | 0.03 ms | **6.0–6.6 ms** | 30–33 |
+| quill v15（后端线程） | 2.4–5.4 ms | 6.0–11.6 ms | **11.2–17.0 ms** | 56–85 |
+| spdlog 1.17 同步 | 30.5–32.4 ms | 0.01 ms | **30.5–32.4 ms** | 152–162 |
+| spdlog 1.17 异步（队列 256 Ki） | 53.0–69.3 ms | 0.00 ms | 53–69 ms | 265–346 |
+
+**倍数（端到端，同窗口配对）**：对 spdlog 同步 **4.8–5.4×**；对 quill **1.7–2.8×**（最好一对 6.0 vs 11.2）；
+对 spdlog 异步 8–11×。
+
+### 为什么必须分两列：`flush` 不是零头，它是异步库藏成本的地方
+
+只量写循环会得出"quill 只要 14 ns/条、比 uvpp 快一倍"的结论——那是**把成本挪到后台线程**之后的读数：
+它把记录 memcpy 进 SPSC 队列（队列还会自动从 128 KiB 一路长到 16 MiB），200k 条真正写到盘上还要
+6.0–11.6 ms。uvpp 的环形 WAL 有界，环满时在 loop 内部就背压等落盘，所以它的 loop 已经含着磁盘成本。
+两边都不丢日志，比较的是"最后一行什么时候真的在文件里"。
+
+### 结论（进 `docs/LOG-PRODUCTION-READINESS.md` 的同一句话）
+
+`file_1t` 这个格子上，uvpp 端到端最快，但**不是对 quill 的 2 倍**：最好一对 6.0 vs 11.2 ms ≈ 1.9×，
+在噪声里最差一对会掉到 1.3×。此前 v5.93.0 那张表里"2.2–2.6×"的对象是 spdlog
+（当时 spdlog 量到 13.9–15.0 ms，因为全程 `LD_PRELOAD` 了廉价时钟垫片；本表 spdlog 未加垫片，
+量到 30.5–32.4 ms，所以倍数看起来更大——**跨表不能相减**）。
+
+### 环境适配（不进仓库源码）
+
+- quill 默认 `ClockSource::tsc()`；这台 VM 的 TSC 在虚拟化下失真，改成 `ClockSource::system()`
+  后 `flush_log()` 反而要 10.8 s（与本机 `clock_gettime` 一起被垫片影响，是环境现象不是 quill 的问题），
+  因此上表用 quill 的**默认配置**，按真实用户跑法量。
+- spdlog 的异步数字受 `async_overflow_policy::block` 影响很大；队列放大到 262 144 才让它不再阻塞在入队上。
+- 三个竞品都只在 `-I` 路径里，不进 submodule：谁想复现谁自己 clone（`git clone --depth 1` 即可）。
+
 ## 7.23.2 否决：`Record` 线程本地复用（"上文字段指针化"的等价物）
 
 架构师计划里第 ④ 项是把 `Record` 的 6 个 `std::string_view` 上文字段换成指针 + generation
