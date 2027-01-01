@@ -21,7 +21,8 @@
   "我以为已经删了"的键。
 - **测试**：`tests/unit/signaling/test_uvppd_rooms.cc` 新增 2 项——正常收尾（`emptied`、
   `stale_routes == 0`、键真的没了、指标为 0）与删不掉（`timed_out`、`stale_routes >= 1`、
-  `retract_failures >= 1`、指标非 0）。默认树 **1431 / 0**、`UVPP_REDIS=ON` 树 **1552 / 0**。
+  `retract_failures >= 1`、指标非 0）。两棵树都在**本提交的二进制**上跑过全量：默认树
+  **1431 / 0**、`UVPP_REDIS=ON` 树 **1552 / 0**。
 - **未做**：`sig:route` 与 `sig:conn` 的注册事务合成一次 pipeline/MULTI（现在两条独立命令、
   各自 TTL，仍存在"路由生效但租约没生效"的窗口）、Redis 侧房间数上限、故障注入矩阵、
   `docs/RUNBOOK-PCDN.md`、§14.8 QUIC 服务端后端选型。
