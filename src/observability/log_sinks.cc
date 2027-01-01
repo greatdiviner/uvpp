@@ -924,6 +924,9 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
   std::deque<std::shared_ptr<CompressionTask>> compress_queue;
   std::vector<std::shared_ptr<CompressionTask>> compress_inflight;
   bool compress_scheduled = false;
+  // 后台执行器正在压缩（含临时文件尚未清理的窗口）。Flush/Close 必须等它收尾，
+  // 否则返回后目录里会残留 `<归档名>.part.<pid>.<n>` 临时文件。
+  bool compress_executor_busy = false;
 
   Impl() = default;
   ~Impl() {
@@ -1312,9 +1315,12 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
         return;
       }
       compress_inflight.push_back(task);
+      compress_executor_busy = true;
       lock.unlock();
       RunCompressionTask(task, false);
       lock.lock();
+      compress_executor_busy = false;
+      compress_cv.notify_all();
     }
   }
 
@@ -1407,7 +1413,11 @@ struct FileSink::Impl : std::enable_shared_from_this<FileSink::Impl> {
       });
     }
 #else
-    (void)lock;
+    // 先等后台执行器把手上的压缩连临时文件一起收尾，再亲自完成剩余任务：
+    // 保证 Flush/Close 返回时目录里不存在半成品归档文件。
+    if (compress_executor_busy) {
+      compress_cv.wait(lock, [this] { return !compress_executor_busy; });
+    }
     std::vector<std::shared_ptr<CompressionTask>> tasks;
     while (!compress_queue.empty()) {
       tasks.push_back(std::move(compress_queue.front()));

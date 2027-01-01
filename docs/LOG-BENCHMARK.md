@@ -8,6 +8,31 @@
 （同步落盘、异步单/多生产者、空 Sink、平铺布局、平铺配额 + gzip 归档、Mmap 环形日志），
 目标是每个场景都与该场景下最强的业内人士实现对齐并超过。
 
+## 7.22.1 mapped（单次拷贝落盘）快路径补齐 + 它为什么赢不了 WAL
+
+`zero_copy` 模式下 `FastFileFormatAt` 的 `if (ctx->direct_mmap) return kFastFallback;`
+让所有非 message-only 记录回落通用路径；补成完整的 mapped 快路径后：
+
+| 场景（`zero_copy = true`） | 7.19.1 | 7.22.1 | 变化 |
+|---|---|---|---|
+| `real_json_utf8` | 386.9 ms | **329.9 ms** | **-14.7%**（3 轮 3 快） |
+| `real_json` | 268.7 ms | **231.6 ms** | **-13.8%**（3 轮 3 快） |
+
+但与 WAL 对比（同一二进制、只换 `zero_copy`）：
+
+| 配置 | WAL | mapped |
+|---|---|---|
+| `file_bytes = 256 KiB` | 90.2 ms | 329.9 ms |
+| `file_bytes = 4 MiB` | 88.1 ms | 202.1 ms |
+| `ru_minflt`（256 KiB） | 712 | 21 681 |
+| 单次轮转 | 6 µs | 438 µs |
+
+差值可归因：21.7k 次用户态缺页 × ~5 µs ≈ 110 ms（正好是 4 MiB 配置 202 − 88 的差），
+再加 328 次轮转 × 438 µs ≈ 144 ms。结论：单次拷贝把批量内核拷贝换成逐页缺页，本机必输。
+
+**回退项**：WAL 窗口 64 KiB → 256 KiB，`real_json_utf8` 88.9 → 93.6（+5.3%）、
+`real_json` 70.7 → 65.2（−7.7%），方向相反且最坏 64 MB 内存，回退。
+
 ## 7.19.1 轮转路径去字符串开销 + 取消每窗口 64 KiB 清零
 
 `rdtsc` 逐段实测（200k × 470 B、`file_bytes = 256 KiB`）：`FlushWalLocked` 27 ms / 1643 次

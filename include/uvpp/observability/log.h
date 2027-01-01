@@ -627,7 +627,6 @@ inline int FastFileFormatAt(
     }
     return kFastFallback;
   }
-  if (ctx->direct_mmap) return kFastFallback;  // 非 message-only 的 direct 模式保持通用路径
   // 预留量自适应：按“最近一次实际写入长度”而不是固定 `format_cap` 判断剩余空间。
   // 固定预留会让小记录也按 4 KB 占配额，WAL 尾部回落频率随记录变小而暴涨
   // （这正是此前“JSON 直写 WAL”实测 +45% 的原因）；改为自适应后回落频率与记录大小脱钩。
@@ -637,7 +636,9 @@ inline int FastFileFormatAt(
   const std::uint64_t room = hot.limit - hot.pos;
   const std::size_t cap = room < ctx->format_cap ? static_cast<std::size_t>(room)
                                                  : ctx->format_cap;
-  char* dst = hot.wal + (hot.pos - hot.base);
+  // `direct_mmap`（单次拷贝落盘）：直接格式化进最终 `.log` 的映射，`limit` 就是 `file_bytes`，
+  // 既不碰 WAL 头、也不再有第 2 次 `pwrite` 把整块数据搬进目标文件。
+  char* dst = ctx->direct_mmap ? (hot.map + hot.pos) : (hot.wal + (hot.pos - hot.base));
   std::size_t written = 0;
   int fmt_rc;
   // 默认模板不含结构化字段位（{kv}/{fields}），因此即使带字段也可直接快格式化，

@@ -588,6 +588,7 @@ UVPP_TEST(log_route, flat_file_sink_flat_name_rotation_quota_and_zip) {
       CHECK_TRUE(sz > 0);
     } else {
       CHECK_TRUE(false);
+      CHECK_TRUE(false);
     }
     (void)ext;
   }
@@ -1024,6 +1025,54 @@ UVPP_TEST(log_route, batch_write_and_async_sink_batching) {
     (*flat)->Close();
   }
 
+  RemoveDir(root);
+  CHECK_TRUE(SetProcessName("main"));
+}
+
+namespace {
+// 目录里是否残留压缩中间文件（`<归档名>.part.<pid>.<n>`）。
+bool HasCompressionPartFile(const std::filesystem::path& root) {
+  for (const auto& entry : std::filesystem::directory_iterator(root)) {
+    const std::string name = entry.path().filename().string();
+    if (name.find(".part.") != std::string::npos) return true;
+  }
+  return false;
+}
+}  // namespace
+
+UVPP_TEST(log_route, async_compression_leaves_no_part_file_after_flush) {
+  const auto root = UniqueDir("nopart");
+  CHECK_TRUE(SetProcessName("worker"));
+  FileSink::Options options;
+  options.directory = root.string();
+  options.module = "np";
+  options.process = "worker";
+  options.file_bytes = 100;
+  options.quota_bytes = 300;
+  options.compress_old = true;
+  options.async_compress = true;
+  options.archive_format = ArchiveFormat::kZip;
+  options.max_archives = 0;
+  options.pattern = "{message}";
+  auto created = FileSink::Create(options);
+  CHECK_TRUE(created);
+  if (!created) return;
+  Logger logger(Level::kTrace, created->get());
+  const std::string payload(40, 'p');
+  bool clean = true;
+  for (int round = 0; round < 20; ++round) {
+    for (int i = 0; i < 20; ++i) {
+      CHECK_EQ(logger.Info("conn.a", payload + std::to_string(i)), 0);
+    }
+    (*created)->Flush();
+    if (HasCompressionPartFile(root)) clean = false;
+  }
+  (*created)->Close();
+  if (HasCompressionPartFile(root)) clean = false;
+  CHECK_TRUE(clean);
+  const FileSink::Stats stats = (*created)->stats();
+  CHECK_TRUE(stats.compressed > 0);
+  CHECK_EQ(stats.pending_compressions, std::uint64_t{0});
   RemoveDir(root);
   CHECK_TRUE(SetProcessName("main"));
 }

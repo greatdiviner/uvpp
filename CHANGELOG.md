@@ -1,3 +1,74 @@
+## 7.22.1 — 2027-01-01
+
+### 单次拷贝落盘补上特化快路径（+降 14%），但定量结论是它赢不了 WAL
+
+上一版把轮转从 24 µs 降到 6 µs 之后，`FlushWalLocked` 的 27 ms（占端到端 29%）就是最大单项：
+它是"渲染进 WAL、再 pwrite 进目标文件"的**第二次全量拷贝**。这一版正面处理它。
+
+先修一个确凿的缺陷：`zero_copy`（单次拷贝落盘）模式下，`detail::FastFileFormatAt` 里有一行
+`if (ctx->direct_mmap) return kFastFallback;`——所有非 message-only 的格式化在 mapped 模式
+**一律回落通用路径**，所以此前量到的 +425% 是"回落成本"，不是"单次拷贝成本"。
+现在把这条分支补成完整的 mapped 快路径：格式化直接落 `map + pos`，`limit` 就是 `file_bytes`，
+不碰 WAL 头、没有第二次 `pwrite`。
+
+| 场景（`zero_copy = true`） | 7.19.0 | 7.22.1 | 变化 | 配对方向 |
+|---|---|---|---|---|
+| `real_json_utf8` | 386.9 ms | **329.9 ms** | **-14.7%** | 3 轮 3 快 |
+| `real_json` | 268.7 ms | **231.6 ms** | **-13.8%** | 3 轮 3 快 |
+
+**但结论必须说清：mapped 依然远慢于 WAL，3.7 倍。**
+
+| 配置 | WAL（默认） | mapped（单次拷贝） |
+|---|---|---|
+| `file_bytes = 256 KiB` | 90.2 ms | 329.9 ms |
+| `file_bytes = 4 MiB` | 88.1 ms | 202.1 ms |
+
+原因量得很干净：`ru_minflt` **712 → 21 681**。mapped 让每条记录写进未触碰过的文件页，
+200k 条产生 2.2 万次用户态缺页，本机一次约 5 µs（21.7k × 5 µs ≈ 110 ms，正好是 4 MiB 配置下
+202 ms 与 88 ms 的差值）；而 WAL 只缺页一次（64 KiB 缓冲复用），目标文件由内核 `pwrite`
+批量拷进页缓存、用户态一次都不缺页。另外 mapped 的轮转要 `munmap + ftruncate + close + open
++ ftruncate + mmap`，实测 **438 µs/次**（WAL 模式 6 µs/次），328 次就是 144 ms。
+
+所以架构结论是：**在这台机器上，"单次拷贝"把"每次 64 KiB 批量 16 µs 的内核 memcpy"换成了
+"每页 5 µs 的用户态缺页 + 每次轮转 438 µs 的重映射"，必然更贵。**
+WAL + 批量 `pwrite` 保持默认；`zero_copy` 留给"要求最终文件立刻可见"的场景，
+它的快路径这版补齐了，但不再作为默认推荐。
+
+**又一条回退的负面结果**：把 WAL 窗口 64 KiB 抬到 256 KiB（想让 `pwrite` 次数从 1643 降到 411）：
+
+| 场景 | 64 KiB | 256 KiB | 结论 |
+|---|---|---|---|
+| `real_json_utf8` | 88.9 ms | 93.6 ms | +5.3% |
+| `real_json` | 70.7 ms | 65.2 ms | -7.7% |
+
+两个口径方向相反，且 256 槽位全部用满时最坏要 64 MB WAL 内存（移动端不可接受），直接回退。
+
+### 顺带修掉一个真实缺陷：异步压缩的 `.part` 临时文件会活过 Flush/Close
+
+收尾跑测试时 `log` 组出现偶发失败（`mmap_flat_layout_uses_flat_quota_and_archive` 报"目录里出现
+既非 `.log` 也非 `.log.zip` 的文件"，`flat_file_sink_enforces_lowered_quota_on_startup` 同症状，
+5 次里 2~3 次复现）。查下去不是 mapped 快路径引入的，而是**压缩执行器的收尾窗口**：
+
+`RunCompressionTask` 把归档先写成 `<归档名>.part.<pid>.<序号>`，压完再 `rename` 成最终名。而
+`DrainCompressionLocked`（`Flush` / `Close` 都走它）在 POSIX 下只做"取消在途任务 + 本线程亲自跑完"，
+**从不等后台执行器把手上的这次压缩连同临时文件一起收尾**。于是 `Flush()` 已经返回，执行器线程
+还在写 `.part` 文件——此刻遍历目录就会看到半成品归档。这不只是测试问题：调用方在 `Flush` 之后
+立刻扫日志目录（做上报、算占用、打包）同样会看到它。
+
+改法：给执行器加一个 `compress_executor_busy` 标记（进入压缩前置位、`RunCompressionTask` 返回后
+清位并 `notify`），`DrainCompressionLocked` 在亲自跑队列之前先等它归零，再一次性接管剩余任务。
+等待在 `control_mutex` 上做条件变量等待，执行器收尾后立刻被唤醒，最坏只多等一次压缩（毫秒级）。
+修完后 `log` 组连续 8 次 88/88 全绿（含新增的回归用例），改前 5 次里 2~3 次失败。
+
+回归用例：`log_route.async_compression_leaves_no_part_file_after_flush`——异步压缩 + 小分片 +
+紧配额，20 轮"写 20 条 → `Flush`"，每轮扫目录断言不存在 `.part.`，最后一次 `Close` 再断言一次，
+并要求 `pending_compressions == 0`。反向验证过它有牙齿：撤掉修复后 5 次跑挂 3 次。
+
+**测试**：`version` 12/12、`log` 88/88、`log_template` 17/17、`log_route` 24/24、`coro` 44/44。
+
+
+
+
 ## 7.22.0 — 2027-01-01
 
 ### 跨节点 push 帧传输与收件箱（PLAN-SIGNALING §14 L9 第十七片）
