@@ -8,6 +8,39 @@
 （同步落盘、异步单/多生产者、空 Sink、平铺布局、平铺配额 + gzip 归档、Mmap 环形日志），
 目标是每个场景都与该场景下最强的业内人士实现对齐并超过。
 
+## 7.23.2 否决：`Record` 线程本地复用（"上文字段指针化"的等价物）
+
+架构师计划里第 ④ 项是把 `Record` 的 6 个 `std::string_view` 上文字段换成指针 + generation
+（272 B → 136 B）。动公开 ABI 之前先量它的上界，于是做了一个**不改 ABI 的等价试验**：把快路径用的
+`Record` 放进线程本地、冷字段只初始化一次、每条只覆盖 8 个热字段（`busy` 挡 Sink 内重入）。
+
+**合成上界**（`/home/user/log-bench/rec_size2.cc`：`noinline` 消费端 + 每轮变下标取值，2 000 000 次）：
+
+| 形态 | 每记录 | 相对 `fmt_json` 的 128 ns/记录 |
+|---|---|---|
+| 完整 `Record`（272 B，逐条默认构造 + 填 8 字段） | 17.1 ns | — |
+| `Compact`（136 B，指针/索引 + generation） | 3.9 ns | — |
+| **差值** | **13.2 ns** | **理论上界 ≈ 10%** |
+
+**真实 A/B**（同一二进制两个版本，`--scenario=fmt_json`，交替跑 4 组避开邻居漂移）：
+
+| 组 | 基线 best / score | TLS 复用 best / score |
+|---|---|---|
+| 1 | 20.17 / 2.636 | 22.31 / 2.913 |
+| 2 | 20.59 / 2.692 | 19.32 / 2.472 |
+| 3 | 19.26 / 2.527 | 21.70 / 2.827 |
+| 4 | 20.00 / 2.610 | 20.65 / 2.682 |
+| 中位 | **20.09 / 2.62** | **21.02 / 2.75** |
+
+**结论：否决，并且由此否决第 ④ 项本身。** 端到端不但没快，中位还慢 4.6%——合成上界那 13 ns 在
+真实调用点根本不存在：`Record` 的 272 B 全落在同一批栈/L1 缓存行上，`tag`/`message`/
+`process_name` 这些 `string_view` 本来就在寄存器里，编译器已把"初始化 + 覆盖"折叠成少量对齐写入；
+换成线程本地反而多了一次 TLS 基址计算 + `busy` 分支。**结论是"逐条构造 Record 不是热点"**，而
+"上文字段指针化"要动的正是这 13 ns 里不存在的部分，所以它不值得一次 MAJOR ABI 破坏。
+
+> 复跑方式：`/home/user/log-bench/rec_size2.cc`（合成上界）；A/B 用同一 worktree 两次 `make uvpp
+> uvpp_bench_log` 得到两个 `uvpp_bench_log`，交替跑 `--scenario=fmt_json --rounds=5`。
+
 ## 7.22.1 mapped（单次拷贝落盘）快路径补齐 + 它为什么赢不了 WAL
 
 `zero_copy` 模式下 `FastFileFormatAt` 的 `if (ctx->direct_mmap) return kFastFallback;`
