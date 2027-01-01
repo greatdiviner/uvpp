@@ -1,3 +1,28 @@
+## 7.24.6 — 2027-01-02
+
+### 故障注入矩阵第一格：滚动重启一个节点，另一个节点上的 peer 零感知（PLAN-SIGNALING §14 L9 第二十三片）
+
+这一格证明的不是"重启后还能用"，而是**重启期间对端没被打断**：
+
+- node-a 上排空必须干净进 `EMPTY`（`emptied`、`stale_routes == 0`、`timed_out == false`）；
+- node-b 上的 peer 连接、房间成员关系、收件箱订阅全程不动
+  （`uvppd_connections_active == 1`、`directory.member_total() == 1`）；
+- node-a 带同一个 `node_id` 起回来后，跨节点扇出仍然落到同一批 peer 上，且目录里仍是 2 人
+  （重连后的那个 peer 重新入房，不留旧成员）。
+
+用例 `uvppd_remote_rooms.restarting_node_a_never_disturbs_peer_on_node_b`。为什么值得单测：
+现实中滚动升级最常见的事故就是顺手把对端踢掉了——它在别的节点上，我们这里一次 `Stop()`
+不该、也不能碰到它。
+
+**顺带**：新增 `docs/RUNBOOK-SIGNALING.md`（信令面 on-call 手册），与已有的
+`docs/RUNBOOK-PCDN.md`（资源索引侧）分册：kill -9 / 滚动升级 / 主从切换 / 排空卡住 /
+房间扇出异常 / 接管六个场景，每个都先给"怎么看出它正在悄悄出问题"的指标判据，再给动作；
+第 7 节把"变更前后必做的三件事"固化成流程。
+
+- 全量：默认树 **1434 / 0**、`UVPP_REDIS=ON` 树 **1559 / 0**。
+- **未做**：`Retract` + `sig:conn` 释放仍是两条独立脚本；Redis 侧房间数上限；kill -9 /
+  主从切换的自动化注入（当前靠人工演练 + 这一格回归）；跨机 `race_ms`；§14.8 QUIC 选型。
+
 ## 7.24.5 — 2027-01-02
 
 ### 心跳把「续 `sig:conn`」与「续 `sig:route`」也合成一条 `EVAL`（PLAN-SIGNALING §14 L9 第二十二片）

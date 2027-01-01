@@ -823,6 +823,121 @@ UVPP_TEST(uvppd_remote_rooms, closing_a_connection_drops_its_directory_membershi
   TearDownRemote(&harness);
 }
 
+// ---------------------------------------------------------------------------
+// 故障注入矩阵 第一格：滚动重启一个节点，另一个节点上的 peer 零感知
+// ---------------------------------------------------------------------------
+//
+// 这一格要证明的不是"重启后还能用"，而是**重启期间对端没被打断**：
+//   * node-a 上没有任何 peer 时排空必须干净进 EMPTY（不留 stale_routes）；
+//   * node-b 上的 peer 连接、房间成员关系、收件箱订阅全程不动；
+//   * node-a 带着同一个 node_id 起回来之后，跨节点扇出仍然落到同一批 peer 上。
+// 为什么值得单测：现实中"滚动升级"最常见的事故就是对端被顺手踢掉了——它在别的节点上，
+// 我们这里的一次 Stop() 不该、也不能碰到它。
+
+UVPP_TEST(uvppd_remote_rooms, restarting_node_a_never_disturbs_peer_on_node_b) {
+  RemoteHarness harness;
+  if (!StartRemoteHarness(&harness)) {
+    TearDownRemote(&harness);
+    return;
+  }
+
+  auto decoder_b = std::make_shared<w::FrameDecoder>(w::TransportType::kTlsTcp);
+  harness.thread.RunInLoopSync([decoder_b, &harness]() {
+    (void)Spawn(harness.thread.loop(),
+                JoinAndMaybeAnnounce(harness.b.client, "peer-b", "cred-b", decoder_b.get(),
+                                     harness.state_b.get(), std::string()));
+    (void)Spawn(harness.thread.loop(),
+                WaitForDeliver(harness.b.client, decoder_b.get(), harness.state_b.get()));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return harness.state_b->joined.load() == 1; }));
+
+  // 重启前的一次跨节点扇出：基线。
+  auto decoder_a = std::make_shared<w::FrameDecoder>(w::TransportType::kTlsTcp);
+  harness.thread.RunInLoopSync([decoder_a, &harness]() {
+    (void)Spawn(harness.thread.loop(),
+                JoinAndMaybeAnnounce(harness.a.client, "peer-a", "cred-a", decoder_a.get(),
+                                     harness.state_a.get(), std::string("before")));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return harness.state_a->done.load() == 1; }));
+  CHECK_EQ(harness.state_a->join_code, 0u);
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return harness.state_b->deliver_wait_done.load() == 1; }));
+  CHECK_EQ(harness.state_b->deliver_body, std::string("before"));
+
+  // node-a 滚动下线：排空必须干净（它名下没有 peer 的路由，stale_routes 必须是 0）。
+  auto outcome = std::make_shared<StopOutcome>();
+  harness.thread.RunInLoopSync([&harness, outcome]() {
+    (void)Spawn(harness.thread.loop(), RunDaemonStop(harness.daemon_a, outcome.get()));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return outcome->done.load() == 1; }, 10s));
+  CHECK_EQ(outcome->status.load(), 0);
+  CHECK_TRUE(outcome->report.emptied);
+  CHECK_FALSE(outcome->report.timed_out);
+  CHECK_EQ(outcome->report.remaining.stale_routes, std::size_t{0});
+  harness.thread.RunInLoopSync([&harness]() { harness.daemon_a.reset(); });
+
+  // node-b 完全没被影响：连接还在、房间成员还在。
+  CHECK_EQ(harness.daemon_b->access().stats().active, std::size_t{1});
+  CHECK_EQ(harness.directory->member_total(), 1u);
+
+  // node-a 带着同一个 node_id 起回来（同一套 bus / directory / routes）。
+  bool restarted = false;
+  harness.thread.RunInLoopSync([&harness, &restarted]() {
+    auto authenticator = std::make_shared<MemoryAccessPeerAuthenticator>();
+    authenticator->AddPeer("peer-a", "cred-a");
+    authenticator->AddPeer("peer-b", "cred-b");
+    auto created = UvppdDaemon::Create(harness.thread.loop(),
+                                      RemoteOptions("node-a", harness, false), authenticator);
+    if (!created) return;
+    harness.daemon_a = *created;
+    (void)Spawn(harness.thread.loop(), [](std::shared_ptr<UvppdDaemon> self) -> Task<void> {
+      (void)co_await self->Start();
+      co_return;
+    }(harness.daemon_a));
+    restarted = true;
+  });
+  CHECK_TRUE(restarted);
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return harness.daemon_a->health().serving; }));
+
+  // 重连一条新连接（同一个 node、新的 socket）并再扇出一次。
+  harness.thread.RunInLoopSync([&harness]() {
+    harness.a = MockStream::CreatePair(harness.thread.loop());
+    (void)Spawn(harness.thread.loop(), harness.daemon_a->AcceptStream(w::TransportType::kTlsTcp,
+                                                                     harness.a.server));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return harness.daemon_a->access().stats().active == 1; }));
+
+  auto state_b_after = std::make_shared<ClientState>();
+  // `WaitForDeliver` 用一个 `joined` 门等人先建好房间成员关系；peer-b 的连接从上一阶段
+  // 一直活着、早已 joined，这里直接把门打开（不是"假装 joined"，是那条连接确实已入房）。
+  state_b_after->joined = 1;
+  auto state_a_after = std::make_shared<ClientState>();
+  auto decoder_a_after = std::make_shared<w::FrameDecoder>(w::TransportType::kTlsTcp);
+  harness.thread.RunInLoopSync([decoder_b, decoder_a_after, state_b_after, state_a_after,
+                                &harness]() {
+    (void)Spawn(harness.thread.loop(),
+                WaitForDeliver(harness.b.client, decoder_b.get(), state_b_after.get()));
+    (void)Spawn(harness.thread.loop(),
+                JoinAndMaybeAnnounce(harness.a.client, "peer-a", "cred-a", decoder_a_after.get(),
+                                     state_a_after.get(), std::string("after")));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return state_a_after->done.load() == 1; }, 10s));
+  CHECK_EQ(state_a_after->status.load(), 0);
+  CHECK_EQ(state_a_after->join_code, 0u);
+  CHECK_EQ(state_a_after->announce_type, static_cast<int>(PacketType::kAck));
+  // 目录是共享的，重启后仍然是 2 人：说明重连的 peer-a 重新进了房间，没有残留旧成员。
+  CHECK(state_a_after->announce_message.find("members=2") != std::string::npos);
+  CHECK(state_a_after->announce_message.find("delivered=1") != std::string::npos);
+
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return state_b_after->deliver_wait_done.load() == 1; },
+                                10s));
+  CHECK_EQ(state_b_after->deliver_body, std::string("after"));
+  CHECK_EQ(state_b_after->deliver_target, std::string("peer-b"));
+  // 再确认一次：node-b 的连接从头到尾没被换过（不是"断掉又连上"）。
+  CHECK_EQ(harness.daemon_b->access().stats().active, std::size_t{1});
+
+  TearDownRemote(&harness);
+}
+
 UVPP_TEST(uvppd_remote_rooms, local_rooms_and_remote_rooms_are_mutually_exclusive) {
   LoopThread thread("uvpp.app.uvppd.remote_rooms.conflict");
   CHECK_EQ(thread.Start(), 0);

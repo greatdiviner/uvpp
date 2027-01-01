@@ -3347,6 +3347,9 @@ auto daemon = *uvpp::signaling::UvppdDaemon::Create(loop, std::move(options));
 - **断开**按 owner 删；被接管时跳过（`retract_skipped`，绝不删别人的路由）；删失败**保留**在线标记。
 - **停服** `Stop()` 排空队列后 `RetractAll()`，把本节点写下的键尽力删干净。
 - **指标**：`uvppd_route_{published,refreshed,reclaimed,retracted,retract_skipped,publish_failures,refresh_failures,retract_failures,throttled,sweeps,tracked}`。
+- **运维手册（v7.24.6）**：信令面故障处置见 `docs/RUNBOOK-SIGNALING.md`（`sig:conn` /
+  `sig:route` / 排空 / 扇出 / 接管六个场景的指标判据与动作）；PCDN 资源索引侧仍是
+  `docs/RUNBOOK-PCDN.md`。
 - **合并心跳（v7.24.5）**：`ConnLease::OnHeartbeat` 返回 `Result<ConnTouch>`；
   `ConnTouch{connection, route, route_merged, ok()}`。`route_merged` 为真时
   （`ConnLeaseOptions::route_key_prefix` + `route_ttl` 生效），一次心跳一条 `EVAL`
