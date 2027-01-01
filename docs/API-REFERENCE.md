@@ -3138,7 +3138,8 @@ co_await lease->OnClosed(peer_id, connection_id);
 | `UvppdOptions::kick_publisher` / `kick_source` | daemon 接线 | 发布端发 `sig:kick`；订阅连接由 `Create()` 包成 `KickSubscriber`，回调打本节点 `KickLocalConnection` |
 
 指标：`uvppd_conn_cross_node_takeovers`、`uvppd_kick_published_failures`、`uvppd_kick_received`、
-`uvppd_kick_channel_errors`。
+`uvppd_kick_channel_errors`，以及自愈相关的 `uvppd_kick_reconnects` / `uvppd_kick_dial_failures` /
+`uvppd_kick_dropped`（见下节）。
 
 `UvppdDaemon::AttachKickSource(std::shared_ptr<store::redis::Subscriber>)` → `Result<void>`
 （L9 第十一片 v7.19.0）把订阅连接从"options 里给一个"改成"运行时接一根"：内部建
@@ -3146,14 +3147,23 @@ co_await lease->OnClosed(peer_id, connection_id);
 `UvppdOptions::kick_source` 时 `Create()` 会自己调它；进程入口更适合用 `AttachKickSource`
 ——订阅连接要独占，且要在 `Start()` 之前就位。
 
+### 断线自愈（L9 第十二片 v7.19.1）
+
+| 类型 / 函数 | 用途 | 签名要点 |
+| --- | --- | --- |
+| `KickReconnectOptions` | 退避策略 | `base_delay{200ms}` / `max_delay{10s}` / `max_attempts{0=不限}` |
+| `KickReconnectDelay(attempt, options)` | 第 N 次重连前的等待 | `base * 2^attempt` 封顶 `max_delay`；`base <= 0` 当 1 ms；大 attempt 不溢出 |
+| `KickSubscriber::RunForever(dialer, options, token)` | 断线自愈的主循环 | 出错 → 退避 → `dialer()` → `Subscriber::Reattach()` → 继续读；`UV_ECANCELED` 直返；`dialer` 为空退化成一次 `Run()` |
+| `KickSubscriber::reconnects()` / `dial_failures()` / `dropped()` | 自愈与脏帧计数 | `reconnects` 只算 `Reattach` 成功的那次 |
+| `UvppdDaemon::AttachKickChannel(endpoint, conn_options, dial_options, options)` | 一行接上通道并自愈 | 空/非法 endpoint `UV_EINVAL`、已接过 `UV_EALREADY`；首次 Dial 失败也重试 |
+| `scripts/dev/fake_redis_pubsub.py` | 无 Redis 时的冒烟夹具 | 回 `SUBSCRIBE` 确认 → 推一条 `message` → 掐断，用来验重连 |
+
 ```cpp
-// apps/uvppd/main.cc 的形态：先 Dial 一条独占连接，再交给 daemon。
+// apps/uvppd/main.cc 的形态：daemon 自己拨独占连接，断线自己接回来。
 Connection::Options kick_options;              // 具名局部量：GCC 11.4 协程不接受临时量
 Connection::DialOptions kick_dial;
-auto connection = co_await Connection::Dial(loop.get(), kick_endpoint,
-                                            std::move(kick_options), kick_dial);
-auto subscriber = Subscriber::Create(*connection);
-daemon->AttachKickSource(*subscriber);         // 失败只告警：跨节点踢线退化为 45 s TTL 自愈
+daemon->AttachKickChannel(config.redis_url, kick_options, kick_dial);
+// 之后：uvppd_kick_reconnects / uvppd_kick_dial_failures / uvppd_kick_dropped 观测自愈。
 ```
 
 ### 租户上行消息分发（`tenant_dispatch.h`，L9 第八片 v7.17.0）

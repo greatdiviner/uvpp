@@ -1230,3 +1230,27 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 - **测试与验证**：`uvpp_tests` 默认树 1372 / 0、`UVPP_REDIS=ON` 树 1478 / 0；
   进程冒烟覆盖"无 `--redis-url`"与"有但连不上"两条路径；五条 CI 校验全绿。
 - **下一片**：`KickSubscriber::Run()` 的断线重连，或 `deploy/compose` + 整链压测（§18.1/§18.2）。
+
+**L9 第十二片落地记录（v7.19.1）**
+
+- 交付：`KickReconnectOptions` / `KickReconnectDelay()`、`KickSubscriber::RunForever()`、
+  `UvppdDaemon::AttachKickChannel()`、三条新指标（`uvppd_kick_reconnects` / `uvppd_kick_dial_failures`
+  / `uvppd_kick_dropped`）、`scripts/dev/fake_redis_pubsub.py` 冒烟夹具、
+  `test_signaling_kick_channel.cc` +4 项。
+- **缺口**：第十一片把通道接进了进程，但断线即退化——`KickSubscriber::Run()` 返回 `UV_EOF` 之后
+  没有任何人再拨号，Redis 重启一次踢线通道就永久消失，接管只能等 45 s TTL 自愈。
+- **为什么重连放在 `KickSubscriber` 而不是部署层**：它持有 `Subscriber`，而 `Subscriber` 记着
+  订阅表（`channels_`），`Reattach(conn)` 能把订阅原样重放。部署层要做同样的事，得把订阅表
+  抄一份出来，等于把状态复制到两个地方。
+- **首次 Dial 也重试**：Redis 与 uvppd 的启动顺序不该被写死成"Redis 必须先在"。首次失败
+  记 `uvppd_kick_dial_failures` 后按同一套退避继续试，进程照常 serving。
+- **重连后 `SUBSCRIBE` 会发两次**：`Reattach` 重放一次，`Run()` 开头再订一次。Redis 对同频道
+  重复 `SUBSCRIBE` 幂等（只回一条确认、只推一份消息），所以这里不特判——省掉一个分支，
+  换来"不管从哪条路径进来，订阅一定成立"。
+- **冒烟靠假服务器**：本机没有 `redis-server`，`scripts/dev/fake_redis_pubsub.py` 只做三件事
+  （回 `SUBSCRIBE` 确认、推一条 `message`、掐断连接），正好把我们想验的路径串起来。
+  8 s 内 `uvppd_kick_received 3` / `uvppd_kick_reconnects 2` / `uvppd_kick_dropped 0`。
+  写这类假服务器最容易踩的是 RESP 帧长度按字符数写（`$7` 配 8 字节的 `sig:kick`），
+  客户端会卡在解析里、指标全 0——这一点在脚本注释里标了出来。
+- **测试**：默认树 1372 / 0、`UVPP_REDIS=ON` 树 1482 / 0（本批 +4）；五条 CI 校验全绿。
+- **下一片**：`deploy/compose` 编排（redis + postgres + 双 uvppd）与整链压测（§18.1 / §18.2）。

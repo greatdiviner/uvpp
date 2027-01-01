@@ -51,6 +51,7 @@ struct UvppdDaemon::Impl {
   std::atomic<std::uint64_t> kick_publish_failures{0};
   std::atomic<std::uint64_t> kick_received{0};
   std::atomic<std::uint64_t> kick_channel_errors{0};
+  std::atomic<std::uint64_t> kick_dial_failures{0};
   std::atomic<std::uint64_t> tenant_duplicate{0};
   std::atomic<std::uint64_t> tenant_rejected{0};
   std::atomic<std::uint64_t> rate_limited{0};
@@ -445,7 +446,8 @@ std::uint64_t ParseConnectionKey(std::string_view key) {
 Result<void> UvppdDaemon::AttachKickSource(
     std::shared_ptr<store::redis::Subscriber> subscriber) {
   if (subscriber == nullptr) return Error(UV_EINVAL);
-  if (kick_subscriber_ != nullptr) return Error(UV_EALREADY);
+  if (kick_requested_ || kick_subscriber_ != nullptr) return Error(UV_EALREADY);
+  kick_requested_ = true;
   UvppdDaemon* raw = this;
   auto subscribed = KickSubscriber::Create(
       std::move(subscriber), [raw](const KickNotice& notice) {
@@ -466,12 +468,73 @@ Task<void> UvppdDaemon::PublishKick(KickNotice notice) {
   co_return;
 }
 
+Result<void> UvppdDaemon::AttachKickChannel(std::string endpoint,
+                                             store::redis::Connection::Options connection_options,
+                                             store::redis::Connection::DialOptions dial_options,
+                                             KickReconnectOptions policy) {
+  if (endpoint.empty()) return Error(UV_EINVAL);
+  const Endpoint parsed = Endpoint::FromString(endpoint.c_str());
+  if (!parsed.valid()) return Error(UV_EINVAL);
+  if (kick_requested_ || kick_subscriber_ != nullptr) return Error(UV_EALREADY);
+  kick_requested_ = true;
+  kick_endpoint_ = std::move(endpoint);
+  kick_conn_options_ = std::move(connection_options);
+  kick_dial_options_ = std::move(dial_options);
+  kick_policy_ = policy;
+  (void)Spawn(loop_, ServeKickChannel());
+  return Result<void>{};
+}
+
 Task<void> UvppdDaemon::ServeKickChannel() {
-  if (kick_subscriber_ == nullptr) co_return;
-  auto ran = co_await kick_subscriber_->Run();
-  // 订阅端断线（`UV_EOF`）不重连：重连策略属于部署层（换节点 / 换连接），本层只报告。
-  if (!ran) impl_->kick_channel_errors.fetch_add(1, std::memory_order_relaxed);
-  co_return;
+  // 首次 Dial 也走重试：Redis 比 uvppd 晚起来是常态，一次失败就永久没有踢线通道不合理。
+  // 连上之后交给 `RunForever()` 自愈；它只在"策略放弃"或"取消"时返回，那时整条重来。
+  std::uint32_t attempt = 0;
+  for (;;) {
+    // 具名局部量：GCC 11.4 的协程帧不接受临时的聚合参数（同 `DirectDialer::Open`）。
+    Endpoint endpoint = Endpoint::FromString(kick_endpoint_.c_str());
+    store::redis::Connection::Options conn_options = kick_conn_options_;
+    store::redis::Connection::DialOptions dial_options = kick_dial_options_;
+    auto connection = co_await store::redis::Connection::Dial(loop_, endpoint,
+                                                              std::move(conn_options), dial_options);
+    if (!connection) {
+      impl_->kick_dial_failures.fetch_add(1, std::memory_order_relaxed);
+      if (kick_policy_.max_attempts != 0 && attempt + 1 >= kick_policy_.max_attempts) co_return;
+      co_await SleepFor(KickReconnectDelay(attempt, kick_policy_));
+      ++attempt;
+      continue;
+    }
+    auto subscriber = co_await store::redis::Subscriber::Create(*connection);
+    if (!subscriber) {
+      impl_->kick_dial_failures.fetch_add(1, std::memory_order_relaxed);
+      if (kick_policy_.max_attempts != 0 && attempt + 1 >= kick_policy_.max_attempts) co_return;
+      co_await SleepFor(KickReconnectDelay(attempt, kick_policy_));
+      ++attempt;
+      continue;
+    }
+    UvppdDaemon* raw = this;
+    auto kick = KickSubscriber::Create(*subscriber, [raw](const KickNotice& notice) {
+      if (!notice.node_id.empty() && notice.node_id != raw->options_.node_id) return;
+      raw->impl_->kick_received.fetch_add(1, std::memory_order_relaxed);
+      raw->KickLocalConnection(notice.connection_id);
+    });
+    if (!kick) co_return;
+    kick_subscriber_ = *kick;
+    auto dialer = [this]() -> Task<Result<std::shared_ptr<store::redis::Connection>>> {
+      Endpoint replacement = Endpoint::FromString(kick_endpoint_.c_str());
+      store::redis::Connection::Options options = kick_conn_options_;
+      store::redis::Connection::DialOptions dial = kick_dial_options_;
+      co_return co_await store::redis::Connection::Dial(loop_, replacement, std::move(options), dial);
+    };
+    auto ran = co_await (*kick)->RunForever(dialer, kick_policy_);
+    if (!ran && ran.error() != UV_ECANCELED) {
+      impl_->kick_channel_errors.fetch_add(1, std::memory_order_relaxed);
+    }
+    kick_subscriber_.reset();
+    if (ran && ran.error() == UV_ECANCELED) co_return;
+    if (kick_policy_.max_attempts != 0 && attempt + 1 >= kick_policy_.max_attempts) co_return;
+    co_await SleepFor(KickReconnectDelay(attempt, kick_policy_));
+    ++attempt;
+  }
 }
 
 Task<void> UvppdDaemon::AfterSessionPacket(std::shared_ptr<AccessConnection> connection,
@@ -651,8 +714,23 @@ std::string UvppdDaemon::MetricsText() const {
             static_cast<double>(impl_->kick_publish_failures.load(std::memory_order_relaxed)));
     counter("uvppd_kick_received", "sig:kick notices that targeted this node",
             static_cast<double>(impl_->kick_received.load(std::memory_order_relaxed)));
-    counter("uvppd_kick_channel_errors", "sig:kick subscription loop exited with an error",
+    counter("uvppd_kick_channel_errors", "sig:kick subscription rounds that ended in an error",
             static_cast<double>(impl_->kick_channel_errors.load(std::memory_order_relaxed)));
+    std::uint64_t dial_failures =
+        impl_->kick_dial_failures.load(std::memory_order_relaxed);
+    std::uint64_t reconnects = 0;
+    std::uint64_t dropped = 0;
+    if (kick_subscriber_ != nullptr) {
+      dial_failures += kick_subscriber_->dial_failures();
+      reconnects = kick_subscriber_->reconnects();
+      dropped = kick_subscriber_->dropped();
+    }
+    counter("uvppd_kick_dial_failures", "sig:kick dial/re-attach attempts that failed",
+            static_cast<double>(dial_failures));
+    counter("uvppd_kick_reconnects", "sig:kick connections successfully replaced after a drop",
+            static_cast<double>(reconnects));
+    counter("uvppd_kick_dropped", "sig:kick frames dropped because they did not decode",
+            static_cast<double>(dropped));
   }
 #endif
   return text;

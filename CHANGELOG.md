@@ -1,3 +1,32 @@
+## 7.19.2 — 2026-12-31
+
+### 信令：`sig:kick` 订阅端断线自愈（PLAN-SIGNALING §14 L9 第十二片）
+
+上一片把通道接进进程，但契约是"断线就退化为 TTL"：Redis 重启一次，踢线通道就永久消失，
+而 `KickSubscriber` 手里明明握着订阅表（它知道订过哪个频道），把换连接的责任推给部署层不合理。
+
+- **`KickReconnectOptions` + `KickReconnectDelay()`**：指数退避（默认 200 ms 起、10 s 封顶）。
+  纯函数，大 attempt 不会溢出绕回 base，`base <= 0` 当 1 ms（退避不能变忙等），
+  `max_delay < base_delay` 时取 base。
+- **`KickSubscriber::RunForever(dialer, options, token)`**：`Run()` 出错 → 退避 → `dialer()` 拨新连接
+  → `Subscriber::Reattach()` 重放订阅 → 继续读。`UV_ECANCELED` 视为主动收尾；`max_attempts`
+  用尽把最后一次底层错误交回上层。`Run()` 的"读到断为止"语义不变。
+- **`UvppdDaemon::AttachKickChannel(endpoint, conn, dial, options)`**：daemon 自己拨第一条独占连接，
+  首次 Dial 失败**也重试**（Redis 比进程晚起来是常态），连上后整条通道交给 `RunForever` 自愈，
+  只有"策略放弃/取消"才回到外层重来。`apps/uvppd` 因此从"Dial 好再塞给 daemon"改成一行
+  `AttachKickChannel(--redis-url, …)`。
+- **新增指标**：`uvppd_kick_reconnects`（成功换上的连接数）、`uvppd_kick_dial_failures`
+  （dial/re-attach 失败）、`uvppd_kick_dropped`（解不开的帧）。
+- **可复跑的冒烟夹具**：`scripts/dev/fake_redis_pubsub.py`（本机无 `redis-server` 时用）。
+  实测 8 s 内 `uvppd_kick_received 3` / `uvppd_kick_reconnects 2` / `uvppd_kick_dropped 0`——
+  收到通知、被服务端掐断、自动换连接后继续收，全链走通。
+- **测试**：`test_signaling_kick_channel.cc` +4 项（退避翻倍与封顶、大 attempt 不溢出、
+  退化策略、`AttachKickChannel` 空/非法 endpoint 拒绝）。默认树 1372 / 0、
+  `UVPP_REDIS=ON` 树 1482 / 0；五条 CI 校验全绿。
+- **踩坑**：自定义类型名以 `Policy` 结尾会被 `check_public_api_style.py` 判为遗留命名，
+  必须收进 `*Options`（本片改名 `KickReconnectOptions`）。
+- **未做**：`deploy/compose` 编排与整链压测；`Reattach` 失败时的"换节点"策略（本层只重拨同一 endpoint）。
+
 ## 7.19.1 — 2026-12-31
 
 ### 轮转路径去字符串开销 + 去掉每窗口 64 KiB 清零：端到端 -3~-6%

@@ -19,7 +19,9 @@
 #include <uvpp/signaling/redis_media.h>
 #include <uvpp/store/redis/redis_subscriber.h>
 
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -60,6 +62,21 @@ struct UVPP_API KickPublishPlan {
 UVPP_API KickPublishPlan PlanKickPublish(const KickNotice& notice,
                                           const SignalingMediaKeys& keys = {});
 
+/// 订阅端断线重连策略：指数退避、封顶。
+struct UVPP_API KickReconnectOptions {
+  /// 第 0 次重连的等待时长。
+  std::chrono::milliseconds base_delay{200};
+  /// 单次等待上限（退避到这里就不再翻倍）。
+  std::chrono::milliseconds max_delay{10000};
+  /// 0 = 不限次数（一直自愈）；否则这么多轮之后放弃，把最后一次的底层错误交回上层。
+  std::uint32_t max_attempts = 0;
+};
+
+/// 第 |attempt| 次重连（0 起）之前的等待时长：`base * 2^attempt`，封顶 `max_delay`。
+/// `base_delay <= 0` 当作 1 ms；`max_delay < base_delay` 时取 `base_delay`。
+UVPP_API std::chrono::milliseconds KickReconnectDelay(std::uint32_t attempt,
+                                                      const KickReconnectOptions& policy = {});
+
 /// 发布端：接管发生时通知目标节点。
 class UVPP_API KickPublisher {
  public:
@@ -83,9 +100,16 @@ class UVPP_API KickPublisher {
 ///
 /// `Run()` 一直读到连接断（`UV_EOF`）或取消；`kind != kMessage` 的帧（订阅确认、PONG）
 /// 静默跳过。解码失败不终止循环——一条脏消息不该让整个节点的踢线通道停摆。
+///
+/// 连接断了之后怎么办：`RunForever()` 自己换连接。pub/sub 通道的价值恰恰在"长期在线"，
+/// 让上层每次 Redis 重启都重建一遍订阅，等于把选路责任推给部署层，而这层本来就持有
+/// `Subscriber`（它知道订阅过哪个频道）。所以补一个可选的 dialer：断了就退避、dial、
+/// `Reattach` 重放订阅、继续读。`Run()` 本身保持"读到断为止"的语义不变。
 class UVPP_API KickSubscriber {
  public:
   using Handler = std::function<void(const KickNotice&)>;
+  /// 换一条新连接（握手由 `Reattach` 内部完成）。返回 `UV_EOF`/连接错误都算本轮失败。
+  using Dialer = std::function<Task<Result<std::shared_ptr<store::redis::Connection>>>()>;
 
   static Result<std::shared_ptr<KickSubscriber>> Create(
       std::shared_ptr<store::redis::Subscriber> subscriber, Handler handler,
@@ -94,8 +118,18 @@ class UVPP_API KickSubscriber {
   /// 订阅并循环消费；返回 `UV_EOF` 表示对端断开。
   Task<Result<void>> Run(CancelToken token = {});
 
+  /// 断线自愈：`Run()` 出错后按 |policy| 退避，调 |dialer| 换连接并 `Reattach` 重放订阅。
+  /// `UV_ECANCELED` 视为主动收尾直接返回；`max_attempts` 用尽则把最后一次底层错误返回。
+  /// `dialer` 为空时退化成一次 `Run()`。
+  Task<Result<void>> RunForever(Dialer dialer, KickReconnectOptions policy = {},
+                                CancelToken token = {});
+
   std::size_t received() const noexcept { return received_; }
   std::size_t dropped() const noexcept { return dropped_; }
+  /// 成功换上的连接数（`Reattach` 成功才算一次）。
+  std::size_t reconnects() const noexcept { return reconnects_; }
+  /// dial 或 `Reattach` 失败次数。
+  std::size_t dial_failures() const noexcept { return dial_failures_; }
 
  private:
   KickSubscriber(std::shared_ptr<store::redis::Subscriber> subscriber, Handler handler,
@@ -107,6 +141,8 @@ class UVPP_API KickSubscriber {
   SignalingMediaKeys keys_;
   std::size_t received_ = 0;
   std::size_t dropped_ = 0;
+  std::size_t reconnects_ = 0;
+  std::size_t dial_failures_ = 0;
 };
 
 }  // namespace signaling

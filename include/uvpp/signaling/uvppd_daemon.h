@@ -38,6 +38,7 @@
 #include <uvpp/signaling/kick_channel.h>
 #include <uvpp/signaling/redis_media.h>
 #include <uvpp/signaling/signaling_wire.h>
+#include <uvpp/store/redis/redis_connection.h>
 
 #include <chrono>
 #include <cstdint>
@@ -162,8 +163,19 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
 
 #if UVPP_HAS_REDIS
   /// 运行期接上 `sig:kick` 订阅连接（`apps/uvppd` 在 Redis 可用时调；也可换连接后重接）。
-  /// 已接过返回 `UV_EALREADY`；`subscriber` 为空返回 `UV_EINVAL`。
+  /// 已接过返回 `UV_EALREADY`；`subscriber` 为空返回 `UV_EINVAL`。断线不再自愈——要自愈
+  /// 用 `AttachKickChannel()`。
   Result<void> AttachKickSource(std::shared_ptr<store::redis::Subscriber> subscriber);
+
+  /// 接上 `sig:kick` 通道并**自带断线自愈**：内部先 Dial 一条独占连接建
+  /// `Subscriber` / `KickSubscriber`，此后每次断线都按 |policy| 退避重拨、`Reattach`
+  /// 重放订阅、继续消费。首次 Dial 失败不算致命（Redis 比进程晚起来是常态），
+  /// 只要策略允许就继续重试。`endpoint` 为空或解析失败 → `UV_EINVAL`；
+  /// 已经接过（`AttachKickSource` 或本函数）→ `UV_EALREADY`。
+  Result<void> AttachKickChannel(std::string endpoint,
+                                 store::redis::Connection::Options connection_options,
+                                 store::redis::Connection::DialOptions dial_options,
+                                 KickReconnectOptions policy = {});
 
   /// `sig:conn` 租约（没配 `conns` 时为空）。
   std::shared_ptr<ConnLease> lease() const noexcept { return lease_; }
@@ -203,13 +215,20 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
   void KickConnection(std::string_view previous_node, std::string_view previous_connection_id);
   /// 只踢本节点上的连接（跨节点通知与本地接管共用这一段）。
   void KickLocalConnection(std::string_view connection_key);
-  /// 订阅 `sig:kick` 并逐条消费；连接断开时返回。
+  /// Dial + 订阅 + 逐条消费；断线后按 `kick_policy_` 自愈，只在"放弃/取消"时返回。
   Task<void> ServeKickChannel();
   /// 把接管通知发到 `sig:kick`（fire-and-forget，失败只记账）。
   Task<void> PublishKick(KickNotice notice);
   std::shared_ptr<ConnLease> lease_;
   std::shared_ptr<KickPublisher> kick_publisher_;
   std::shared_ptr<KickSubscriber> kick_subscriber_;
+  /// `AttachKickChannel()` 记录的拨号目标与策略（`ServeKickChannel` 每轮从这里取）。
+  std::string kick_endpoint_;
+  store::redis::Connection::Options kick_conn_options_;
+  store::redis::Connection::DialOptions kick_dial_options_;
+  KickReconnectOptions kick_policy_;
+  /// 已经有人要求接通道（不管当前有没有连上）：防止重复起消费循环。
+  bool kick_requested_ = false;
   /// loop 线程内使用：connection_id → peer_id（关连接时按 peer 释放租约）。
   std::map<std::uint64_t, std::string> leased_peer_;
 #endif

@@ -8,6 +8,7 @@
 
 #include <uv.h>
 
+#include <chrono>
 #include <cstdint>
 #include <utility>
 
@@ -113,6 +114,46 @@ Result<std::shared_ptr<KickSubscriber>> KickSubscriber::Create(
   if (!handler) return Error(UV_EINVAL);
   return std::shared_ptr<KickSubscriber>(
       new KickSubscriber(std::move(subscriber), std::move(handler), std::move(keys)));
+}
+
+std::chrono::milliseconds KickReconnectDelay(std::uint32_t attempt,
+                                             const KickReconnectOptions& policy) {
+  const std::int64_t base = policy.base_delay.count() > 0 ? policy.base_delay.count() : 1;
+  std::int64_t ceiling = policy.max_delay.count();
+  if (ceiling < base) ceiling = base;
+  std::int64_t delay = base;
+  for (std::uint32_t step = 0; step < attempt; ++step) {
+    if (delay >= ceiling) return std::chrono::milliseconds(ceiling);
+    // 先比再乘：`delay * 2` 在 ceiling 很小的时候可能溢出，溢出前就被封顶了。
+    if (delay > ceiling / 2) return std::chrono::milliseconds(ceiling);
+    delay *= 2;
+  }
+  return std::chrono::milliseconds(delay > ceiling ? ceiling : delay);
+}
+
+Task<Result<void>> KickSubscriber::RunForever(Dialer dialer, KickReconnectOptions policy,
+                                              CancelToken token) {
+  if (!dialer) co_return co_await Run(std::move(token));
+  for (std::uint32_t attempt = 0;; ++attempt) {
+    auto ran = co_await Run(token);
+    if (ran) co_return Result<void>{};
+    if (ran.error() == UV_ECANCELED) co_return Error(UV_ECANCELED);
+    // 只有"这一轮到底还能不能再试"的问题：次数用尽就把底层错误原样交回上层，
+    // 让 `apps/uvppd` 的指标能看出是 Redis 真没了还是策略主动放弃。
+    if (policy.max_attempts != 0 && attempt + 1 >= policy.max_attempts) co_return ran;
+    co_await SleepFor(KickReconnectDelay(attempt, policy), token);
+    auto connection = co_await dialer();
+    if (!connection) {
+      ++dial_failures_;
+      continue;
+    }
+    auto attached = co_await subscriber_->Reattach(*connection, token);
+    if (!attached) {
+      ++dial_failures_;
+      continue;
+    }
+    ++reconnects_;
+  }
 }
 
 Task<Result<void>> KickSubscriber::Run(CancelToken token) {

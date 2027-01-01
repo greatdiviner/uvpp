@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <uvpp/signaling/kick_channel.h>
+#include <uvpp/signaling/uvppd_daemon.h>
 
 #include "../support/test_framework.h"
 
@@ -24,6 +25,10 @@ using uvpp::signaling::EncodeKickNotice;
 using uvpp::signaling::KickChannelName;
 using uvpp::signaling::KickNotice;
 using uvpp::signaling::KickPublisher;
+using uvpp::signaling::KickReconnectDelay;
+using uvpp::signaling::KickReconnectOptions;
+using uvpp::signaling::UvppdDaemon;
+using uvpp::signaling::UvppdOptions;
 using uvpp::signaling::PlanKickPublish;
 using uvpp::signaling::SignalingMediaKeys;
 using uvpp::signaling::SignalingRedisExecutor;
@@ -173,4 +178,58 @@ UVPP_TEST(signaling_kick, publisher_rejects_empty_connection_id) {
   CHECK_FALSE(static_cast<bool>(reply));
   CHECK_EQ(reply.error(), static_cast<int>(UV_EINVAL));
   CHECK_TRUE(fake->argv.empty());
+}
+
+UVPP_TEST(signaling_kick, reconnect_delay_doubles_then_clamps) {
+  KickReconnectOptions policy;  // base 200 ms / max 10 s
+  CHECK_EQ(KickReconnectDelay(0, policy).count(), static_cast<std::int64_t>(200));
+  CHECK_EQ(KickReconnectDelay(1, policy).count(), static_cast<std::int64_t>(400));
+  CHECK_EQ(KickReconnectDelay(2, policy).count(), static_cast<std::int64_t>(800));
+  CHECK_EQ(KickReconnectDelay(3, policy).count(), static_cast<std::int64_t>(1600));
+  CHECK_EQ(KickReconnectDelay(4, policy).count(), static_cast<std::int64_t>(3200));
+  CHECK_EQ(KickReconnectDelay(5, policy).count(), static_cast<std::int64_t>(6400));
+  // 12800 已经越过 10 s 天花板：封顶，不再翻倍。
+  CHECK_EQ(KickReconnectDelay(6, policy).count(), static_cast<std::int64_t>(10000));
+  CHECK_EQ(KickReconnectDelay(7, policy).count(), static_cast<std::int64_t>(10000));
+}
+
+UVPP_TEST(signaling_kick, reconnect_delay_survives_huge_attempts) {
+  KickReconnectOptions policy;
+  // 大 attempt 不能溢出成负数或绕回 base：一直停在天花板上。
+  CHECK_EQ(KickReconnectDelay(31, policy).count(), static_cast<std::int64_t>(10000));
+  CHECK_EQ(KickReconnectDelay(63, policy).count(), static_cast<std::int64_t>(10000));
+  CHECK_EQ(KickReconnectDelay(1000, policy).count(), static_cast<std::int64_t>(10000));
+}
+
+UVPP_TEST(signaling_kick, reconnect_delay_handles_degenerate_policies) {
+  KickReconnectOptions zero_base;
+  zero_base.base_delay = std::chrono::milliseconds(0);
+  // base <= 0 当作 1 ms：退避不能退化成忙等。
+  CHECK_EQ(KickReconnectDelay(0, zero_base).count(), static_cast<std::int64_t>(1));
+  CHECK_EQ(KickReconnectDelay(3, zero_base).count(), static_cast<std::int64_t>(8));
+
+  KickReconnectOptions inverted;
+  inverted.base_delay = std::chrono::milliseconds(500);
+  inverted.max_delay = std::chrono::milliseconds(100);
+  // max < base：以 base 为准，不会反而变快。
+  CHECK_EQ(KickReconnectDelay(0, inverted).count(), static_cast<std::int64_t>(500));
+  CHECK_EQ(KickReconnectDelay(9, inverted).count(), static_cast<std::int64_t>(500));
+}
+
+UVPP_TEST(signaling_kick, daemon_attach_channel_rejects_bad_endpoint) {
+  int error = 0;
+  auto loop = uvpp::Loop::Create(&error);
+  CHECK_TRUE(loop != nullptr);
+  auto daemon = UvppdDaemon::Create(loop.get(), UvppdOptions{});
+  CHECK_TRUE(static_cast<bool>(daemon));
+
+  uvpp::store::redis::Connection::Options options;
+  uvpp::store::redis::Connection::DialOptions dial;
+  auto empty = (*daemon)->AttachKickChannel("", options, dial);
+  CHECK_FALSE(static_cast<bool>(empty));
+  CHECK_EQ(empty.error(), static_cast<int>(UV_EINVAL));
+
+  auto garbage = (*daemon)->AttachKickChannel("not-an-endpoint", options, dial);
+  CHECK_FALSE(static_cast<bool>(garbage));
+  CHECK_EQ(garbage.error(), static_cast<int>(UV_EINVAL));
 }

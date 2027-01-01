@@ -488,6 +488,24 @@ int main(int argc, char** argv) {
   }
   std::shared_ptr<UvppdDaemon> daemon = *daemon_result;
 
+#if UVPP_HAS_REDIS
+  // `sig:kick` 的订阅要一条**独占**连接（进了订阅态就不能再跑普通命令，也不走连接池），
+  // 所以 daemon 自己拨，并自带断线自愈：Redis 重启/抖动时退避重拨 + `Reattach` 重放订阅。
+  // 首次 Dial 失败也不退出进程——踢线通道是可选件，退化成 45 s TTL 自愈仍能服务。
+  if (!config.redis_url.empty()) {
+    uvpp::store::redis::Connection::Options kick_options;
+    uvpp::store::redis::Connection::DialOptions kick_dial;
+    const auto attached = daemon->AttachKickChannel(config.redis_url, kick_options, kick_dial);
+    if (!attached) {
+      std::fprintf(stderr, "uvppd: sig:kick channel: %s\n",
+                   uvpp::StrError(attached.error()).c_str());
+    } else {
+      std::printf("uvppd: sig:kick channel arming on %s (self-healing)\n",
+                  config.redis_url.c_str());
+    }
+  }
+#endif
+
   if (wss_server != nullptr) {
     const std::string path = config.wss_path;
     wss_server->OnWebSocket(path, [daemon](uvpp::http::RequestContext&, std::shared_ptr<uvpp::ws::Connection> socket) -> Task<void> {
@@ -533,35 +551,6 @@ int main(int argc, char** argv) {
   }
 
   auto started = [&]() -> Task<void> {
-#if UVPP_HAS_REDIS
-    // `sig:kick` 的订阅要一条**独占**连接（进了订阅态就不能再跑普通命令，也不走连接池），
-    // 所以单独 Dial 一条，成功才接上；失败只告警——接管退化成等 45 s TTL 自愈，不影响启动。
-    if (!config.redis_url.empty()) {
-      const Endpoint kick_endpoint = Endpoint::FromString(config.redis_url.c_str());
-      // 具名局部量：GCC 11.4 在协程里看到临时的 Dial 参数会踩到已知缺陷
-      // （`redis_connection.cc` 的 `DirectDialer::Open` 有同样的注释）。
-      uvpp::store::redis::Connection::Options kick_options;
-      uvpp::store::redis::Connection::DialOptions kick_dial;
-      auto connection = co_await uvpp::store::redis::Connection::Dial(
-          loop.get(), kick_endpoint, std::move(kick_options), kick_dial);
-      if (!connection) {
-        std::printf("uvppd: sig:kick subscribe skipped (dial: %s); cross-node kicks degrade to TTL\n",
-                    uvpp::StrError(connection.error()).c_str());
-      } else {
-        auto subscriber = co_await uvpp::store::redis::Subscriber::Create(*connection);
-        if (!subscriber) {
-          std::printf("uvppd: sig:kick subscribe skipped (subscriber: %s); cross-node kicks "
-                      "degrade to TTL\n",
-                      uvpp::StrError(subscriber.error()).c_str());
-        } else if (const auto attached = daemon->AttachKickSource(*subscriber); !attached) {
-          std::printf("uvppd: sig:kick subscribe skipped (%s)\n",
-                      uvpp::StrError(attached.error()).c_str());
-        } else {
-          std::printf("uvppd: sig:kick subscribed on %s\n", config.redis_url.c_str());
-        }
-      }
-    }
-#endif
     auto start = co_await daemon->Start();
     if (!start) {
       std::fprintf(stderr, "uvppd: start: %s\n", uvpp::StrError(start.error()).c_str());
