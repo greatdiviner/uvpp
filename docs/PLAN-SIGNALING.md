@@ -1254,3 +1254,27 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   客户端会卡在解析里、指标全 0——这一点在脚本注释里标了出来。
 - **测试**：默认树 1372 / 0、`UVPP_REDIS=ON` 树 1482 / 0（本批 +4）；五条 CI 校验全绿。
 - **下一片**：`deploy/compose` 编排（redis + postgres + 双 uvppd）与整链压测（§18.1 / §18.2）。
+
+**L9 第十三片落地记录（v7.19.3）**
+
+- 交付：`deploy/compose/docker-compose.yml`、`deploy/compose/Dockerfile`、
+  `deploy/compose/gen-certs.sh`、`scripts/ci/check_compose.py` + CI job `compose-orchestration`、
+  `docs/DEPLOYMENT.md` §12（启动/端口表、跨节点接管验证、踢线自愈验证、镜像构建开关）。
+- **缺口**：L9 的交付清单要求 `deploy/compose/` 与 `docs/DEPLOYMENT.md`，而在此之前仓库里连
+  "两个节点 + 一个 Redis"的拓扑都没有——跨节点接管与 `sig:kick` 只能靠单测和假服务器验，
+  真起两台进程的路径没人走过。
+- **拓扑就是断言**：两个节点必须共享同一套 `sig:*`，否则它们只是两台互不相干的机器，而故障现象
+  是"接管从来不发生"——没有报错、没有指标、只有行为不对。所以 `check_compose.py` 直接把
+  "各节点 `--redis-url` 一致"钉成 CI 失败条件。
+- **CI 不装 docker，就做静态校验**：这台 CI 没有 docker，`docker compose config` 跑不了。改成从
+  `apps/uvppd/main.cc` 扒出它认识的全部 `--flag`，再逐条核对 compose 的命令行——拼错一个字符
+  （`--admin-lisen`）当场红，比"部署时发现进程起不来"便宜得多。同时校验 `dockerfile:` 是相对
+  构建上下文解析的（写成相对 compose 文件会解析到 `deploy/compose/deploy/compose/`）。
+- **healthcheck 打 `/healthz` 而不是 `/readyz`**：排空期 `/healthz` 返回 `draining` 且仍是 200，
+  编排不该在优雅排空时把容器标成 unhealthy 然后并发重启——那会把"排空零拒绝"直接毁掉。
+- **Redis 不持久化**：`sig:session` / `sig:conn` 都是带 TTL 的路由表，丢了靠客户端重注册自愈；
+  给它开 AOF 只会让本机联调多一份要清理的状态。
+- **本片不动 C++ 逻辑**（仅 `version.h`）：默认树 1372 / 0、`UVPP_REDIS=ON` 树 1482 / 0 复跑通过；
+  六条 CI 校验全绿。
+- **下一片**：整链压测（§18.1 九条 + §18.2 容量基线 / `race_ms` P95 / kill -9 与滚动升级零感知）
+  与 `docs/RUNBOOK-PCDN.md`。

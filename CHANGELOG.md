@@ -1,3 +1,29 @@
+## 7.19.3 — 2026-12-31
+
+### 部署：多节点 uvppd 的 compose 编排与静态校验（PLAN-SIGNALING §14 L9 第十三片）
+
+L9 的交付清单里一直躺着 `deploy/compose/`——两个节点 + 一个 Redis 的拓扑。它的价值不是"能起得来"，
+而是**能验跨节点语义**：两个节点共享同一套 `sig:session` / `sig:conn` / `sig:kick`，同一 peer 先在
+A 注册、再去 B 注册就必然触发跨节点接管。
+
+- **`deploy/compose/docker-compose.yml`**：`redis`（无持久化，`sig:*` 带 TTL，重启靠客户端重注册自愈）
+  + `node-a` / `node-b`（TLS/TCP 7000、WSS 7001、admin 8080，宿主 17000/17001/18081 与
+  27000/27001/18082），healthcheck 打 `/healthz`。
+- **`deploy/compose/Dockerfile`**：两段式，builder 里 `UVPP_TLS=ON UVPP_REDIS=ON UVPP_BUILD_APPS=ON`
+  （`UVPP_BUILD_TESTS/BENCHMARKS=OFF`），runtime 只带二进制、证书和 `curl`（healthcheck 用）。
+- **`deploy/compose/gen-certs.sh`**：自签证书（7 天，带 SAN），本地联调用。
+- **`scripts/ci/check_compose.py` + 新 CI job `compose-orchestration`**：这台 CI 不装 docker，所以做静态校验——
+  ① compose 里的每个 `--flag` 必须真在 `apps/uvppd/main.cc` 认识（拼错 `--admin-lisen` 当场红）；
+  ② `dockerfile:` 相对**构建上下文**解析且存在；③ 各节点 `--redis-url` 必须一致（节点各连一个 Redis
+  会变成两台互不相干的机器，运行期只表现为"接管从来不发生"，最难查）。
+- **`docs/DEPLOYMENT.md` §12**：三小节——启动与端口表、验跨节点接管（看 `node-b` 的
+  `uvppd_conn_cross_node_takeovers` 与 `node-a` 的 `uvppd_kick_received`）、验踢线自愈
+  （停 5 s Redis 再起，看 `uvppd_kick_dial_failures` 涨、`uvppd_kick_reconnects` 至少 +1，`/healthz` 全程 ok）。
+- **测试**：本片不动 C++ 逻辑（仅 `version.h`），默认树 1372 / 0、`UVPP_REDIS=ON` 树 1482 / 0 复跑通过；
+  六条 CI 校验（含新增 compose 一条）全绿。
+- **未做**：整链压测（§18.1 九条、§18.2 容量基线与 `race_ms` P95）、`docs/RUNBOOK-PCDN.md`；
+  compose 只是本机联调拓扑，不是生产编排（没有反代、没有 mTLS、没有滚动升级策略）。
+
 ## 7.19.2 — 2026-12-31
 
 ### 信令：`sig:kick` 订阅端断线自愈（PLAN-SIGNALING §14 L9 第十二片）

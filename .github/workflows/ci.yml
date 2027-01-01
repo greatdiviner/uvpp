@@ -60,6 +60,16 @@ jobs:
       - name: Check module dependency layering
         run: python3 scripts/ci/check_layers.py --report
 
+  compose-orchestration:
+    name: compose-orchestration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pyyaml
+        run: python3 -m pip install --quiet pyyaml
+      - name: deploy/compose matches the uvppd CLI and shares one Redis
+        run: python3 scripts/ci/check_compose.py
+
   proto-schema-frozen:
     name: proto-schema-frozen
     runs-on: ubuntu-latest

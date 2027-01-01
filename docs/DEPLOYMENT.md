@@ -126,3 +126,60 @@ sudo tc qdisc del dev $IF root
   把空闲时间算成低带宽。再检查 `LinkQuality` 的显式丢包与推断丢包是否分列。
 - **QUIC 建连失败**：确认 `UVPP_HAS_QUIC` 已开启、`quic_alpn` 两端一致、证书/CA 路径可读；
   优雅关闭需待 `WaitClosed`，避免端口占用。
+
+## 12. 多节点 uvppd（compose 编排，PLAN-SIGNALING §14 L9）
+
+`deploy/compose/` 给出一套本机可跑的多节点拓扑：一个 Redis + 两个 uvppd 节点。它存在的理由不是
+"能起得来"，而是**能验证跨节点语义**——两个节点共享同一套 `sig:session` / `sig:conn` / `sig:kick`，
+所以"同一 peer 先在 A 注册、再去 B 注册"必然触发跨节点接管。
+
+```bash
+git submodule update --init --recursive      # third_party 是 submodule，镜像构建要用
+sh deploy/compose/gen-certs.sh               # 自签证书，7 天
+docker compose -f deploy/compose/docker-compose.yml up --build -d
+curl -s localhost:18081/healthz              # node-a
+curl -s localhost:18082/healthz              # node-b
+```
+
+| 服务 | 端口（宿主） | 说明 |
+| --- | --- | --- |
+| `redis` | `16379` | `sig:*` 路由与 pub/sub；无持久化（路由带 TTL，重启靠客户端重注册自愈） |
+| `node-a` | `17000` TLS/TCP、`17001` WSS、`18081` admin | `--node-id=node-a` |
+| `node-b` | `27000` TLS/TCP、`27001` WSS、`18082` admin | `--node-id=node-b` |
+
+### 12.1 验证跨节点接管与踢线
+
+```bash
+# 两个节点都在 ACTIVE
+curlocal=...  # 用 examples/ 里的客户端，或 wscat 连 ws://localhost:17001/ws
+# 接管发生时：
+curl -s localhost:18082/metrics | grep -E 'uvppd_conn_cross_node_takeovers|uvppd_kick_received'
+```
+
+`node-b` 的 `uvppd_conn_cross_node_takeovers` 涨说明它发现前主在 A；`node-a` 的
+`uvppd_kick_received` 随之涨说明 `sig:kick` 通知送到了旧节点。**如果两者都不涨**，先怀疑两个节点
+没连同一个 Redis——`scripts/ci/check_compose.py` 专门拦这一类错误。
+
+### 12.2 验踢线通道自愈
+
+```bash
+docker compose -f deploy/compose/docker-compose.yml stop redis
+sleep 5
+docker compose -f deploy/compose/docker-compose.yml start redis
+curl -s localhost:18081/metrics | grep -E 'uvppd_kick_reconnects|uvppd_kick_dial_failures'
+```
+
+Redis 停掉的几秒里 `uvppd_kick_dial_failures` 会按退避节奏增长（200 ms 起、10 s 封顶），
+恢复后 `uvppd_kick_reconnects` 至少涨 1，`/healthz` 全程保持 `ok`——踢线通道是可选件，
+Redis 抖动不该影响信令本身。没有 Docker 时用 `scripts/dev/fake_redis_pubsub.py` 验同一条路径。
+
+### 12.3 镜像与构建开关
+
+`deploy/compose/Dockerfile` 两段式：builder 里 `-DUVPP_TLS=ON -DUVPP_REDIS=ON -DUVPP_BUILD_APPS=ON`，
+runtime 只带二进制、证书和 `curl`（给 healthcheck 用）。想编一个不带 Redis 的镜像：
+
+```bash
+docker build -f deploy/compose/Dockerfile -t uvppd:noredis --build-arg UVPP_REDIS=OFF .
+```
+
+`UVPP_REDIS=OFF` 的镜像启动时若仍传 `--redis-url`，uvppd 会明确报错退出（不会静默降级成单机）。
