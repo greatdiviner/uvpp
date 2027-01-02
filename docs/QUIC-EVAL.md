@@ -1,5 +1,9 @@
 # QUIC 后端选型实测：msquic / xquic / tquic（加密 vs 1-RTT 明文）
 
+> **决策（2026-01-02，v7.24.11）**：QUIC 后端定为 **ngtcp2**，信令面与 P2P 数据面共用；picoquic 后端与
+> `third_party/picoquic` submodule 已从仓库删除。本文与姊妹篇 `docs/QUIC-SHARED-SOCKET.md` 保留为
+> 当时的三家横评与落地记录，文中"两个后端"之类的现状描述不再成立。
+>
 > 目的：v3.50 `quic::Client/Server/Session` 只封装一个上游栈。动工前把三个候选
 > （微软 msquic、阿里 xquic、腾讯 tquic）放在**同一台机器、同一损伤代理、同一拥塞控制（CUBIC）、
 > 同一载荷**下实测传输性能与弱网表现，并分别覆盖**加密**与**明文**两种模式，据此定选型。

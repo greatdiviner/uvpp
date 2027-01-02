@@ -100,7 +100,7 @@ struct MigrationStats {
 class UVPP_API MigrationCoordinator final
     : public std::enable_shared_from_this<MigrationCoordinator> {
  public:
-  /// In-place QUIC migration hook (the socketless picoquic / ngtcp2 backends
+  /// In-place QUIC migration hook (the socketless ngtcp2 backend
   /// provide it) is bound here by the QUIC layer.
   using QuicMigrator =
       std::function<Task<Result<void>>(const MigrationHint&, CancelToken)>;

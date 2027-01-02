@@ -176,7 +176,7 @@ UVPP_TEST(router, compiled_in_matches_the_feature_macros) {
   CHECK_EQ(uvpp::transport::IsCompiledIn(uvpp::transport::Kind::kKcp),
            UVPP_HAS_KCP != 0);
   CHECK_EQ(uvpp::transport::IsCompiledIn(uvpp::transport::Kind::kQuic),
-           (UVPP_HAS_PICOQUIC || UVPP_HAS_NGTCP2) != 0);
+           UVPP_HAS_NGTCP2 != 0);
   CHECK_EQ(uvpp::transport::IsCompiledIn(uvpp::transport::Kind::kUdp), true);
 }
 

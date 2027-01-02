@@ -1,7 +1,7 @@
 # uvpp 部署与弱网联调手册（v3.52）
 
 本手册给出发包、系统调优、netem 弱网联调与验收口径。适用范围：Linux 服务器（systemd）、
-容器与 Windows 服务；核心库零第三方依赖，TLS 需要 OpenSSL ≥ 3.0；QUIC 的 picoquic / ngtcp2、压缩库 zlib-ng、
+容器与 Windows 服务；核心库零第三方依赖，TLS 需要 OpenSSL ≥ 3.0；QUIC 的 ngtcp2、压缩库 zlib-ng、
 OpenSSL 3.6、可选的 PostgreSQL libpq 与 Protobuf 21.12（`UVPP_PROTOBUF=ON` 时树内构建 libprotobuf-lite + protoc）都以 `third_party/` submodule 形式随仓库提供（`git clone --recursive` 或
 `git submodule update --init --recursive` 即可，默认在树内一起构建）。树内 OpenSSL 需要 perl + make，树内 libpq
 需要 make + flex + bison（PostgreSQL 对 Git 检出的要求）；缺这些工具或想用发行版库时，传对应的
@@ -15,7 +15,7 @@ cmake --build build -j
 cmake --install build --prefix /opt/uvpp
 # 可选模块
 # -DUVPP_TLS=ON  -DUVPP_HTTP=ON  -DUVPP_KCP=ON  -DUVPP_FS=ON  -DUVPP_FEC=ON
-# -DUVPP_PICOQUIC=ON -DUVPP_NGTCP2=ON   # third_party submodule, built in tree
+# -DUVPP_NGTCP2=ON                     # third_party submodule, built in tree
 # -DUVPP_POSTGRES=ON                    # libpq from third_party/postgresql
 # -DUVPP_ZLIB_PROVIDER=system           # 只有不想用树内 zlib-ng 时才需要
 # -DUVPP_OPENSSL_PROVIDER=system        # 只有不想用树内 OpenSSL 时才需要
@@ -112,7 +112,7 @@ sudo tc qdisc del dev $IF root
 | 项 | 结果 |
 | --- | --- |
 | 默认构型单测 | 661 用例 / 78 组，0 failed |
-| QUIC（picoquic + ngtcp2）构型单测 | 682 用例 / 79 组，0 failed |
+| QUIC（ngtcp2）构型单测 | 682 用例 / 79 组，0 failed（picoquic 移除前的记录，见 v7.24.11） |
 | 示例 | 37 个全部 exit 0 |
 | 外部 consumer | `find_package(uvpp 3.52)` 构建与运行通过 |
 | Router 联调 | 同一 `Write/ReadUntil` 业务消息分别经 TCP、KCP 回显；闭口端口到监听路由自动回退，`stats.fallbacks==1` |

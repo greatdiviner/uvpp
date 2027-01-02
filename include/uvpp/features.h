@@ -102,9 +102,6 @@
 #ifndef UVPP_HAS_PCDN_SQLITE
 #define UVPP_HAS_PCDN_SQLITE 0
 #endif
-#ifndef UVPP_HAS_PICOQUIC
-#define UVPP_HAS_PICOQUIC 0
-#endif
 #ifndef UVPP_HAS_POSTGRES
 #define UVPP_HAS_POSTGRES 0
 #endif

@@ -61,7 +61,6 @@ build actually contains; asking for something impossible still prints
 | `UVPP_PROTOBUF` | `UVPP_HAS_PROTOBUF` | `OFF` | Build the shared control-plane Protobuf layer (uvpp::proto, protobuf-lite); needs protobuf + protoc |
 | `UVPP_WIRE_PROTOBUF` | `UVPP_HAS_WIRE_PROTOBUF` | `${UVPP_PROTOBUF}` | Store registry/config values as uvpp.v1 protobuf (needs UVPP_PROTOBUF); OFF forces the legacy text codec |
 | `UVPP_POSTGRES` | `UVPP_HAS_POSTGRES` | `OFF` | Build the optional PostgreSQL client (uvpp::store::postgres); needs libpq 14+ |
-| `UVPP_PICOQUIC` | `UVPP_HAS_PICOQUIC` | `OFF` | Build the picoquic P2P QUIC backend (uvpp::p2p::PicoquicBackend); needs picoquic.h + libpicotls |
 | `UVPP_NGTCP2` | `UVPP_HAS_NGTCP2` | `OFF` | Build the ngtcp2 P2P QUIC backend (uvpp::p2p::Ngtcp2Backend); needs ngtcp2.h + libpicotls |
 | `UVPP_FILTER_ZLIB` | `UVPP_HAS_FILTER_ZLIB` | `OFF` | Build the zlib based message compressors (uvpp::filter MakeCompressor); needs zlib-ng or system zlib |
 | `UVPP_FILTER_CRYPTO` | `UVPP_HAS_FILTER_CRYPTO` | `OFF` | Build the AEAD message ciphers (uvpp::filter MakeCipher); needs OpenSSL 3 Crypto |
@@ -109,7 +108,6 @@ at configure time, it never silently degrades the feature into a stub.
 | `UVPP_NGTCP2_ROOT` | `(empty)` | ngtcp2 prefix/tree (include/ + lib/libngtcp2.a + libngtcp2_crypto_picotls.a) when UVPP_NGTCP2=ON |
 | `UVPP_OPENSSL_JOBS` | `(empty)` | Parallel jobs for the in-tree OpenSSL build (empty = host CPU count) |
 | `UVPP_OPENSSL_PROVIDER` | `auto` | Where OpenSSL 3 comes from: auto | vendored | system (auto = in-tree third_party/openssl submodule on POSIX hosts with perl + make, else system discovery) |
-| `UVPP_PICOQUIC_ROOT` | `(empty)` | picoquic install prefix (include/ + lib/libpicoquic-core.a + libpicotls-*.a) when UVPP_PICOQUIC=ON |
 | `UVPP_POSTGRES_BISON` | `(empty)` | bison for the in-tree libpq configure step (empty = find on PATH; a Git checkout of PostgreSQL requires bison even for libpq) |
 | `UVPP_POSTGRES_FLEX` | `(empty)` | flex for the in-tree libpq configure step (empty = find on PATH) |
 | `UVPP_POSTGRES_JOBS` | `(empty)` | Parallel jobs for the in-tree libpq build (empty = host CPU count) |
@@ -124,5 +122,5 @@ Computed from several switches, published for branching, never set by hand:
 
 | Macro | Value |
 |---|---|
-| `UVPP_HAS_P2P_QUIC` | (UVPP_PICOQUIC OR UVPP_NGTCP2) - branch on this, not on the providers |
+| `UVPP_HAS_P2P_QUIC` | UVPP_NGTCP2 - branch on the capability, never on the backend name |
 | `UVPP_HAS_PCDN_SQLITE` | (UVPP_PLUGIN_STORE_SQLITE OR UVPP_PLUGIN_STORE_SQLCIPHER) |

@@ -39,7 +39,7 @@ SKIP_DIRS = {"build", "build-nokcp", "build-nomig", "build-ex", "third_party", "
 
 # Macros that are computed from several switches rather than owned by one option.
 DERIVED_MACROS = {
-    "UVPP_HAS_P2P_QUIC",       # (UVPP_PICOQUIC OR UVPP_NGTCP2)
+    "UVPP_HAS_P2P_QUIC",       # UVPP_HAS_NGTCP2 (ngtcp2 is the only QUIC backend)
     "UVPP_HAS_PCDN_SQLITE",    # (UVPP_PLUGIN_STORE_SQLITE OR UVPP_PLUGIN_STORE_SQLCIPHER)
 }
 

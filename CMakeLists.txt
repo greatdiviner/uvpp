@@ -275,11 +275,6 @@ option(UVPP_WIRE_PROTOBUF
 option(UVPP_POSTGRES
   "Build the optional PostgreSQL client (uvpp::store::postgres); needs libpq 14+"
   OFF)
-option(UVPP_PICOQUIC
-  "Build the picoquic P2P QUIC backend (uvpp::p2p::PicoquicBackend); needs picoquic.h + libpicotls"
-  OFF)
-set(UVPP_PICOQUIC_ROOT "" CACHE PATH
-    "picoquic install prefix (include/ + lib/libpicoquic-core.a + libpicotls-*.a) when UVPP_PICOQUIC=ON")
 option(UVPP_NGTCP2
   "Build the ngtcp2 P2P QUIC backend (uvpp::p2p::Ngtcp2Backend); needs ngtcp2.h + libpicotls"
   OFF)
@@ -749,7 +744,7 @@ endif()
 # is enabled: OPENSSL_VERSION / OPENSSL_INCLUDE_DIR / OPENSSL_* then reach every
 # subdirectory (the bundled QUIC libraries run their own find_package(OpenSSL)
 # and must see the same install, not a second one from the host).
-if(UVPP_TLS OR UVPP_DTLS OR UVPP_FILTER_CRYPTO OR UVPP_PICOQUIC OR UVPP_NGTCP2 OR
+if(UVPP_TLS OR UVPP_DTLS OR UVPP_FILTER_CRYPTO OR UVPP_NGTCP2 OR
    UVPP_PLUGIN_STORE_SQLCIPHER)
   uvpp_find_openssl()
 endif()
@@ -1286,7 +1281,7 @@ else()
 endif()
 # The msquic transport and its dedicated-socket adapter are gone, so there is no
 # P2P QUIC switch to flip: QUIC availability is exactly "a QUIC backend is
-# compiled in" (UVPP_PICOQUIC / UVPP_NGTCP2), see UVPP_HAS_PICOQUIC/NGTCP2.
+# compiled in" (UVPP_NGTCP2), see UVPP_HAS_NGTCP2 / UVPP_HAS_P2P_QUIC.
 if(UVPP_P2P_NEGOTIATION AND UVPP_P2P_TCP AND UVPP_TLS)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_TCP=1)
 else()
@@ -1525,38 +1520,39 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# QUIC data-plane backends: picoquic and ngtcp2
+# QUIC data-plane backend: ngtcp2
 # ---------------------------------------------------------------------------
-# Both are "no socket" QUIC stacks: uvpp feeds them datagrams from the shared
-# UdpMainSocket and sends whatever they emit, so they coexist with STUN and KCP
-# on one port.  Off by default; the msquic-based QUIC transport is gone, so
-# these two are the only QUIC code in the tree.
+# One backend, by decision (docs/PLAN-SIGNALING.md 14.8): ngtcp2.  picoquic was
+# removed from the tree after it lost the evaluation - keeping two "no socket"
+# QUIC stacks alive means two TLS wirings, two sets of QUIC bugs and two things
+# to keep in step, for no capability the other one lacks.  The signalling-plane
+# QUIC listener uses the same stack.
 #
-# TLS: one stack for both backends and for uvpp itself.  picotls
-# (picotls-core + picotls-openssl) is built against OpenSSL 3, the same library
-# UVPP_TLS links; picoquic uses picotls directly and ngtcp2 uses it through
-# libngtcp2_crypto_picotls.  ngtcp2's own OpenSSL backend needs OpenSSL 3.5+
-# and its BoringSSL backend would drag in a second TLS library, so neither is
-# used.
+# ngtcp2 is a "no socket" QUIC stack: uvpp feeds it datagrams from the shared
+# UdpMainSocket and sends whatever it emits, so it coexists with STUN and KCP
+# on one port.  Off by default.
 #
-# Sources: h2o/picotls, private-octopus/picoquic and ngtcp2/ngtcp2 are git
-# submodules under third_party/.  When they are checked out
-# (`git submodule update --init --recursive`) the blocks below build them in
-# tree, so nothing has to be installed first.  If they are absent, the old
-# prebuilt-prefix discovery (UVPP_PICOQUIC_ROOT / UVPP_NGTCP2_ROOT and the
-# -DUVPP_*_INCLUDE_DIR / _LIBRARY variables) is used instead.
-if(UVPP_PICOQUIC OR UVPP_NGTCP2)
+# TLS: picotls (picotls-core + picotls-openssl) built against OpenSSL 3, the same
+# library UVPP_TLS links, reached through libngtcp2_crypto_picotls.  ngtcp2's
+# own OpenSSL backend needs OpenSSL 3.5+ and its BoringSSL backend would drag in
+# a second TLS library, so neither is used.
+#
+# Sources: h2o/picotls and ngtcp2/ngtcp2 are git submodules under third_party/.
+# When they are checked out (`git submodule update --init --recursive`) the
+# blocks below build them in tree, so nothing has to be installed first.  If
+# they are absent, the prebuilt-prefix discovery (UVPP_NGTCP2_ROOT and the
+# -DUVPP_NGTCP2_INCLUDE_DIR / _LIBRARY variables) is used instead.
+if(UVPP_NGTCP2)
   if(NOT TARGET OpenSSL::SSL OR NOT TARGET OpenSSL::Crypto)
     uvpp_find_openssl()
     if(NOT OPENSSL_FOUND)
       message(FATAL_ERROR
-        "UVPP_PICOQUIC/UVPP_NGTCP2=ON need OpenSSL 3 (the TLS library UVPP_TLS uses)")
+        "UVPP_NGTCP2=ON needs OpenSSL 3 (the TLS library UVPP_TLS uses)")
     endif()
   endif()
   set(_uvpp_third_party "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
   set(UVPP_QUIC_IN_TREE OFF)
   if(EXISTS "${_uvpp_third_party}/picotls/CMakeLists.txt"
-     AND EXISTS "${_uvpp_third_party}/picoquic/CMakeLists.txt"
      AND EXISTS "${_uvpp_third_party}/ngtcp2/CMakeLists.txt")
     set(UVPP_QUIC_IN_TREE ON)
   endif()
@@ -1568,40 +1564,18 @@ if(UVPP_PICOQUIC OR UVPP_NGTCP2)
         "`git submodule update --init --recursive` in the uvpp checkout.")
     endif()
 
-    # picoquic pulls picotls in through FetchContent; point that at the
-    # submodule so nothing is downloaded and both backends share one picotls.
-    set(FETCHCONTENT_SOURCE_DIR_PICOTLS "${_uvpp_third_party}/picotls" CACHE PATH
-        "picotls checkout used by picoquic's FetchContent" FORCE)
-    set(PICOQUIC_FETCH_PTLS ON CACHE BOOL "picotls comes from third_party/picotls" FORCE)
-    foreach(_uvpp_pq_opt IN ITEMS BUILD_DEMO BUILD_HTTP BUILD_PQBENCH BUILD_LOGLIB
-                                BUILD_LOGREADER BUILD_PICO_SIM picoquic_BUILD_TESTS)
-      set(${_uvpp_pq_opt} OFF CACHE BOOL "disabled: uvpp builds picoquic as a library only" FORCE)
-    endforeach()
-    # uvpp always links the third-party code statically into its own archive;
-    # picotls and picoquic follow BUILD_SHARED_LIBS.
-    set(BUILD_SHARED_LIBS OFF CACHE BOOL "third-party QUIC libraries are static" FORCE)
+    # picotls is built directly (it used to arrive through picoquic's
+    # FetchContent): ngtcp2 reaches TLS through libngtcp2_crypto_picotls, so it
+    # is the only TLS provider the QUIC code has.  Its test targets and demo
+    # tools are not configured.
     set(BUILD_TESTING OFF CACHE BOOL "third-party QUIC tests are not configured" FORCE)
-    add_subdirectory("${_uvpp_third_party}/picoquic"
-                     "${CMAKE_BINARY_DIR}/third_party/picoquic" EXCLUDE_FROM_ALL)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "third-party QUIC libraries are static" FORCE)
+    add_subdirectory("${_uvpp_third_party}/picotls"
+                     "${CMAKE_BINARY_DIR}/third_party/picotls" EXCLUDE_FROM_ALL)
     # picotls exports its headers through directory properties rather than the
     # targets' usage requirements, so name them here for uvpp and ngtcp2's glue.
     set(_uvpp_picotls_include "${_uvpp_third_party}/picotls/include")
     target_include_directories(uvpp PRIVATE ${_uvpp_picotls_include} ${OPENSSL_INCLUDE_DIR})
-
-    if(UVPP_PICOQUIC)
-      target_sources(uvpp PRIVATE src/p2p/picoquic_backend.cc)
-      set(_uvpp_picoquic_backend ON)
-      # Wrapped in BUILD_INTERFACE because the build tree links the targets
-      # directly, while the exported install rules cannot reference targets
-      # that live outside uvpp's export set.
-      target_link_libraries(uvpp PRIVATE
-        $<BUILD_INTERFACE:picoquic-core>
-        $<BUILD_INTERFACE:picotls-openssl>
-        $<BUILD_INTERFACE:picotls-core>
-        $<BUILD_INTERFACE:picotls-minicrypto>
-        OpenSSL::SSL OpenSSL::Crypto)
-      message(STATUS "uvpp: picoquic backend enabled (third_party/picoquic, in-tree)")
-    endif()
 
     if(UVPP_NGTCP2)
       set(_ng "${_uvpp_third_party}/ngtcp2")
@@ -1694,68 +1668,10 @@ if(UVPP_PICOQUIC OR UVPP_NGTCP2)
       message(STATUS "uvpp: ngtcp2 backend enabled (third_party/ngtcp2, in-tree, crypto=picotls)")
     endif()
   else()
-# QUIC: picoquic, the P2P data-plane backend (fallback when the submodules are
-# not checked out).  It never opens a socket, it is fed datagrams, so it can
-# live behind the shared UdpMainSocket.
-if(UVPP_PICOQUIC)
-  find_path(UVPP_PICOQUIC_INCLUDE_DIR picoquic.h
-    HINTS ${UVPP_PICOQUIC_ROOT} ${UVPP_PICOQUIC_ROOT}/include ${UVPP_PICOQUIC_ROOT}/picoquic
-          ENV PICOQUIC_ROOT
-    PATH_SUFFIXES include picoquic)
-  find_path(UVPP_PICOTLS_INCLUDE_DIR picotls.h
-    HINTS ${UVPP_PICOQUIC_ROOT} ${UVPP_PICOQUIC_ROOT}/include ${UVPP_PICOQUIC_ROOT}/picotls/include
-          ENV PICOQUIC_ROOT ENV PTLS_ROOT
-    PATH_SUFFIXES include picotls/include)
-  find_library(UVPP_PICOQUIC_LIBRARY NAMES picoquic-core libpicoquic-core
-    HINTS ${UVPP_PICOQUIC_ROOT} ${UVPP_PICOQUIC_ROOT}/lib ${UVPP_PICOQUIC_ROOT}/lib64 ENV PICOQUIC_ROOT)
-  find_library(UVPP_PICOTLS_CORE_LIBRARY NAMES picotls-core libpicotls-core
-    HINTS ${UVPP_PICOQUIC_ROOT} ${UVPP_PICOQUIC_ROOT}/lib ${UVPP_PICOQUIC_ROOT}/lib64 ENV PTLS_ROOT)
-  find_library(UVPP_PICOTLS_OPENSSL_LIBRARY NAMES picotls-openssl libpicotls-openssl
-    HINTS ${UVPP_PICOQUIC_ROOT} ${UVPP_PICOQUIC_ROOT}/lib ${UVPP_PICOQUIC_ROOT}/lib64 ENV PTLS_ROOT)
-  find_library(UVPP_PICOTLS_MINICRYPTO_LIBRARY NAMES picotls-minicrypto libpicotls-minicrypto
-    HINTS ${UVPP_PICOQUIC_ROOT} ${UVPP_PICOQUIC_ROOT}/lib ${UVPP_PICOQUIC_ROOT}/lib64 ENV PTLS_ROOT)
-  if(NOT UVPP_PICOQUIC_INCLUDE_DIR OR NOT UVPP_PICOTLS_INCLUDE_DIR OR
-     NOT UVPP_PICOQUIC_LIBRARY OR NOT UVPP_PICOTLS_CORE_LIBRARY OR
-     NOT UVPP_PICOTLS_OPENSSL_LIBRARY)
-    message(FATAL_ERROR
-      "UVPP_PICOQUIC=ON needs picoquic.h, picotls.h, libpicoquic-core and libpicotls-*; "
-      "set -DUVPP_PICOQUIC_ROOT=<picoquic build prefix>.")
-  endif()
-  target_sources(uvpp PRIVATE src/p2p/picoquic_backend.cc)
-  set(_uvpp_picoquic_backend ON)
-  target_include_directories(uvpp PRIVATE
-    ${UVPP_PICOQUIC_INCLUDE_DIR} ${UVPP_PICOTLS_INCLUDE_DIR})
-  set(_uvpp_picoquic_libs
-    ${UVPP_PICOQUIC_LIBRARY} ${UVPP_PICOTLS_OPENSSL_LIBRARY} ${UVPP_PICOTLS_CORE_LIBRARY})
-  if(UVPP_PICOTLS_MINICRYPTO_LIBRARY)
-    list(APPEND _uvpp_picoquic_libs ${UVPP_PICOTLS_MINICRYPTO_LIBRARY})
-  endif()
-  target_link_libraries(uvpp PRIVATE ${_uvpp_picoquic_libs})
-  # Static archives are resolved left to right: libpicoquic-core.a and
-  # libpicotls-openssl.a call into libcrypto, which UVPP_TLS already put on the
-  # link line *before* them.  A second copy of the archive path afterwards is
-  # what makes the one-pass linker see those symbols (CMake would de-duplicate
-  # the imported target, so pass the raw file).
-  if(TARGET OpenSSL::Crypto)
-    get_target_property(_uvpp_openssl_crypto OpenSSL::Crypto IMPORTED_LOCATION)
-  endif()
-  if(NOT _uvpp_openssl_crypto)
-    find_library(_uvpp_openssl_crypto NAMES crypto libcrypto)
-  endif()
-  if(_uvpp_openssl_crypto)
-    target_link_libraries(uvpp PRIVATE "${_uvpp_openssl_crypto}")
-  else()
-    message(FATAL_ERROR "UVPP_PICOQUIC=ON needs libcrypto (picoquic's picotls backend uses OpenSSL)")
-  endif()
-  message(STATUS "uvpp: picoquic backend enabled (${UVPP_PICOQUIC_LIBRARY})")
-else()
-  set(_uvpp_picoquic_libs "")
-endif()
-
-# QUIC: ngtcp2, the second P2P data-plane backend.  Same contract as picoquic - it
-# is a pure state machine fed datagrams - but its TLS comes from
-# libngtcp2_crypto_picotls, i.e. the picotls build picoquic already uses.  One TLS,
-# one set of libcrypto primitives, no BoringSSL/OpenSSL symbol clash.
+# QUIC: ngtcp2 from an installed prefix (when third_party/ is not checked out).
+# It is a pure state machine fed datagrams, and its TLS comes from
+# libngtcp2_crypto_picotls: one TLS, one set of libcrypto primitives, no
+# BoringSSL/OpenSSL symbol clash.
 if(UVPP_NGTCP2)
   if(NOT TARGET OpenSSL::Crypto)
     find_package(OpenSSL 1.1.1 REQUIRED)
@@ -1809,7 +1725,7 @@ if(UVPP_NGTCP2)
     ${UVPP_PICOTLS_INCLUDE_DIR} ${OPENSSL_INCLUDE_DIR})
   # Left-to-right static resolution: the crypto glue calls into libngtcp2, and
   # picotls-openssl calls into picotls-core, so core must come last.  libcrypto is
-  # appended by raw path afterwards for the same reason as the picoquic block.
+  # appended by raw path afterwards: CMake de-duplicates the imported target.
   set(_uvpp_ngtcp2_libs ${UVPP_NGTCP2_CRYPTO_LIBRARY} ${UVPP_NGTCP2_LIBRARY})
   list(APPEND _uvpp_ngtcp2_libs ${UVPP_PICOTLS_OPENSSL_LIBRARY})
   if(UVPP_PICOTLS_MINICRYPTO_LIBRARY)
@@ -1839,15 +1755,12 @@ endif()
 # Single publication point for the QUIC backends: the in-tree build and the
 # installed-prefix build are two ways to *find* a backend, not two switches, so
 # each macro is published exactly once, here, instead of in both branches above.
-if(_uvpp_picoquic_backend)
-  target_compile_definitions(uvpp PUBLIC UVPP_HAS_PICOQUIC=1)
-endif()
 if(_uvpp_ngtcp2_backend)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_NGTCP2=1)
 endif()
 # Capability macro: "this build can do QUIC", independent of which backend
 # implements it. Callers branch on the capability, never on the providers.
-if(_uvpp_picoquic_backend OR _uvpp_ngtcp2_backend)
+if(_uvpp_ngtcp2_backend)
   target_compile_definitions(uvpp PUBLIC UVPP_HAS_P2P_QUIC=1)
 endif()
 
@@ -2186,9 +2099,6 @@ if(UVPP_BUILD_TESTS)
        AND _uvpp_p2p_crypto_available)
       target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_p2p_kcp.cc)
     endif()
-    if(UVPP_PICOQUIC)
-      target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_picoquic_backend.cc)
-    endif()
     if(UVPP_NGTCP2)
       target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_ngtcp2_backend.cc)
     endif()
@@ -2478,7 +2388,7 @@ if(UVPP_BUILD_BENCHMARKS AND NOT CMAKE_CROSSCOMPILING)
       RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
   endif()
 
-  if(UVPP_PICOQUIC OR UVPP_NGTCP2)
+  if(UVPP_NGTCP2)
     add_executable(uvpp_bench_quic_backends benchmarks/quic_backends.cc)
     target_link_libraries(uvpp_bench_quic_backends PRIVATE uvpp)
     target_include_directories(uvpp_bench_quic_backends PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/support)
@@ -2570,7 +2480,6 @@ set(UVPP_FEATURE_MACROS
   UVPP_HAS_P2P_UDP
   UVPP_HAS_PCDN_NODE_CACHE
   UVPP_HAS_PCDN_SQLITE
-  UVPP_HAS_PICOQUIC
   UVPP_HAS_POSTGRES
   UVPP_HAS_PROTOBUF
   UVPP_HAS_REDIS

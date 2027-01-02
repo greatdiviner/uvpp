@@ -1,7 +1,9 @@
-// Same-machine, same-window comparison of the two PEP-QUIC backends that ride
-// the shared UDP socket (picoquic / ngtcp2), with **no socket and no kernel in
-// the loop**: two engines hand datagrams to each other through exactly
-// the `Attach().send` / `FeedDatagram()` calls `QuicDataTransport` uses.
+// Same-machine benchmark of the QUIC backend that rides the shared UDP socket
+// (ngtcp2), with **no socket and no kernel in the loop**: two engines hand
+// datagrams to each other through exactly the `Attach().send` /
+// `FeedDatagram()` calls `QuicDataTransport` uses.  It used to compare two
+// backends; picoquic was removed (docs/PLAN-SIGNALING.md 14.8), so this keeps
+// measuring the one that stayed.
 //
 // What it measures is therefore the cost of the adapter plus the QUIC stack
 // itself - framing, header protection, TLS 1.3 records, ACK generation, stream
@@ -15,9 +17,6 @@
 
 #include <uvpp/p2p/p2p_transport.h>
 
-#if UVPP_HAS_PICOQUIC
-#include <uvpp/p2p/picoquic_backend.h>
-#endif
 #if UVPP_HAS_NGTCP2
 #include <uvpp/p2p/ngtcp2_backend.h>
 #endif
@@ -335,26 +334,6 @@ bool RunOne(const Kind& kind, const std::string& cert, const std::string& key, s
 
 std::vector<Kind> Kinds() {
   std::vector<Kind> kinds;
-#if UVPP_HAS_PICOQUIC
-  kinds.push_back(Kind{
-      "picoquic",
-      [](bool server, const std::string& cert, const std::string& key, const Endpoint& local) {
-        PicoquicOptions o;
-        o.local = local;
-        if (server) {
-          o.cert_file = cert;
-          o.key_file = key;
-        }
-        auto made = PicoquicBackend::Create(nullptr, std::move(o));
-        if (!made) return Result<std::shared_ptr<QuicBackend>>(Error(made.error()));
-        return Result<std::shared_ptr<QuicBackend>>(
-            std::static_pointer_cast<QuicBackend>(std::move(*made)));
-      },
-      [](QuicBackend& b) { return static_cast<PicoquicBackend&>(b).Pump(); },
-      [](QuicBackend& b, std::uint64_t id, std::string_view data, bool fin) {
-        return static_cast<PicoquicBackend&>(b).QueueStreamData(id, data, fin);
-      }});
-#endif
 #if UVPP_HAS_NGTCP2
   kinds.push_back(Kind{
       "ngtcp2",

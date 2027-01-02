@@ -42,7 +42,7 @@ MODULES = {
         'ice', 'ip_capability', 'nat', 'nat_discovery', 'nat_gateway', 'nat_upnp',
         'ngtcp2_backend', 'p2p', 'p2p_crypto', 'p2p_kcp', 'p2p_metrics', 'p2p_mux',
         'p2p_negotiate', 'p2p_path', 'p2p_scenario_metrics', 'p2p_signaling_wire',
-        'p2p_socket_group', 'p2p_transport', 'p2p_udp', 'p2p_wire', 'picoquic_backend',
+        'p2p_socket_group', 'p2p_transport', 'p2p_udp', 'p2p_wire',
         'port_mapper', 'stun', 'stun_server', 'turn',
     ],
     'signaling': [

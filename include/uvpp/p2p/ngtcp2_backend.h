@@ -2,17 +2,15 @@
 //
 // SPDX-License-Identifier: MIT
 //
-// Why a second QUIC backend at all: picoquic is a "batteries included" stack
-// (its own socket loop, PMTUD, TLS glue), ngtcp2 is the opposite - a pure state
-// machine that never touches a socket and never touches TLS by itself.  The
-// second shape is the one the shared UdpMainSocket actually wants, and it is
-// also where the biggest ecosystem of congestion controllers lives (Reno,
-// CUBIC, BBR, BBRv2 and custom ones).  Both are kept behind the same
-// QuicBackend interface so the choice is a build flag, not an API change.
+// The only QUIC backend in the tree (docs/PLAN-SIGNALING.md 14.8): ngtcp2 is a
+// pure state machine that never touches a socket and never touches TLS by
+// itself, which is exactly the shape the shared UdpMainSocket wants, and it is
+// where the widest set of congestion controllers lives (Reno, CUBIC, BBR,
+// BBRv2 and custom ones).  It stays behind QuicBackend so callers never see
+// which stack is underneath.
 //
-// TLS: ngtcp2 ships crypto/picotls, i.e. this backend reuses the exact picotls
-// build picoquic already links, and that picotls is built on the OpenSSL 3
-// UVPP_TLS uses - one TLS stack, one libcrypto.
+// TLS: ngtcp2 ships crypto/picotls - picotls built on the OpenSSL 3 UVPP_TLS
+// uses.  One TLS stack, one libcrypto.
 //
 // SPDX-License-Identifier: MIT
 
@@ -45,9 +43,9 @@ struct UVPP_API Ngtcp2Options {
   std::string alpn = "uvpp";
   /// SNI the client sends.  Empty means "uvpp.local".
   std::string sni;
-  /// Verify the peer chain against `cert_root_file`.  Off by default for the
-  /// same reason as the picoquic backend: P2P peers are self-signed and the
-  /// identity that matters is the punched path plus the TLS 1.3 handshake.
+  /// Verify the peer chain against `cert_root_file`.  Off by default: P2P peers
+  /// are self-signed and the identity that matters is the punched path plus the
+  /// TLS 1.3 handshake.
   bool verify_peer = false;
   std::string cert_root_file;
   /// Congestion controller: empty takes ngtcp2's default (CUBIC).  Recognised
@@ -140,8 +138,8 @@ class UVPP_API Ngtcp2Backend final : public QuicBackend {
   /// into us - are coalesced into one extra pass.
   int Pump();
 
-  /// Absolute time in microseconds (same unit as the picoquic backend's hook)
-  /// at which ngtcp2 next wants to run.  0 means "nothing pending".
+  /// Absolute time in microseconds at which ngtcp2 next wants to run.  0 means
+  /// "nothing pending".
   std::uint64_t NextWakeTimeUs() const;
 
   /// 0 until the TLS 1.3 handshake completes.

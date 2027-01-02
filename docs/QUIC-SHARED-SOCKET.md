@@ -1,6 +1,9 @@
 # QUIC 与统一 UDP socket：msquic 能不能塞进来，picoquic 怎么塞进来了
 
-> 现状（5.71.0）：P2P 数据面只保留 picoquic 与 ngtcp2 两个后端，xquic 因 CPU 代价高出 3.6x 已从仓库
+> **现状（v7.24.11 起）**：QUIC 后端只有一个——ngtcp2，信令面与 P2P 数据面共用；picoquic 已连同其
+> submodule 删除（决策见 `docs/PLAN-SIGNALING.md` 14.8）。本文中 picoquic 各节保留为落地与横评记录。
+>
+> 旧现状（5.71.0）：P2P 数据面只保留 picoquic 与 ngtcp2 两个后端，xquic 因 CPU 代价高出 3.6x 已从仓库
 > 移除（第七、八节保留为当时的评估记录）。picotls / picoquic / ngtcp2 三个源码是 `third_party/` 下
 > 的 git submodule，默认由 uvpp 的 CMake 树内构建；两者的 TLS 都统一到 OpenSSL 3（经 picotls），
 > 不再有 BoringSSL。

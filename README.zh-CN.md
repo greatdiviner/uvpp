@@ -109,7 +109,7 @@ int main() {
 | `platform` | 操作系统与文件系统适配 | 异步 `Fs`/`File`、`Process` 子进程、`Resolver` 与 `DnsCache`、网络接口、主机信息、CSPRNG（`Random`）、socket 选项、URL 工具 |
 | `transport` | 传输层与连接引擎 | TCP、UDP、Unix/Windows 管道、KCP（64 位 conv、迁移、鉴权）、TLS（`UVPP_TLS`）、DTLS 1.2（`UVPP_DTLS`）的统一流/报文门面；重试/竞速拨号、传输管理与路由、QoS、路径 MTU、指标、`SO_REUSEPORT` 扩展 |
 | `web` | HTTP/1.1 与 WebSocket | HTTP 客户端/服务端、`http::Service` 路由、静态内容/Range/ETag/304（`ServeContent`）、连接池；支持可选 `permessage-deflate` 的 WebSocket 客户端/服务端；gzip 与 deflate 需要 `UVPP_FILTER_ZLIB=ON`；不含 HTTP/2、HTTP/3 |
-| `p2p` | NAT 穿透与 P2P 数据面 | ICE（RFC 8445）、STUN 客户端与多 worker `stun::Service`（RFC 5780）、TURN 客户端、NAT-PMP/PCP/UPnP、IPv6 SSDP/IGDv2 针孔；P2P 复用/传输/协商、X25519+HKDF-SHA256 密钥派生与 AES-256-GCM KCP 鉴权、共享 UDP socket + 2 字节协议前缀，可选 picoquic/ngtcp2 后端 |
+| `p2p` | NAT 穿透与 P2P 数据面 | ICE（RFC 8445）、STUN 客户端与多 worker `stun::Service`（RFC 5780）、TURN 客户端、NAT-PMP/PCP/UPnP、IPv6 SSDP/IGDv2 针孔；P2P 复用/传输/协商、X25519+HKDF-SHA256 密钥派生与 AES-256-GCM KCP 鉴权、共享 UDP socket + 2 字节协议前缀，可选的 ngtcp2 后端 |
 | `signaling` | 信令与接入控制面 | 基于 seq/ack 续传与离线队列的信令通道/会话；路由、发现、集群、策略、查询、WSS 网关、目录同步；接入连接层（`AccessServer` 在同一个 loop 上聚合 TLS/TCP 与 WSS 监听并接收外部移交的连接流、`AccessConnection`、带背压的 `SendQueue`、`LocalConnectionTable`、连接级限流）与会话层（`AccessSessionService`：Handshake → Register → Heartbeat、`session_token` 只存 SHA-256 并常量时间校验、幂等注册、可插拔鉴权）；`EndpointList` 调度（按 region/ISP 分组、单调版本、HMAC-SHA256 签名、按权重选择、`ConfigPush`）；`RaceClient`（按 `t1+t2` 排名的两阶段竞速、只有冠军才注册、按序回退、熔断、好马探测） |
 | `pcdn` | PCDN 数据面 | 块/分片/资源目录与 `file_id`、缓存源、调度器、节点服务端、部署任务/分发器、传输/下载、热度聚合 |
 | `config` | 配置中心 | 带命名空间/版本的 `config::` 条目；内存与 PostgreSQL 权威存储，可选 Redis 缓存投影 |
@@ -182,20 +182,20 @@ UVPP_LOG_STREAM_INFO("net.kcp") << "fd=" << fd << " state=ready";
 
 QUIC 只出现在 P2P 数据面（`p2p`，`QuicBackend`）：它与 STUN、KCP 共用同一个 UDP 裸 socket，为了区分不同协议的 payload，会在每个 QUIC payload 之前插入 2 字节——第 1 字节是 magic，用来和 STUN 的标准报文头区分；第 2 字节是协议类型，用来做 payload 路由（KCP、QUIC 等）。协议栈看不到这 2 字节：由持有 socket 的一方在发送时加上、在 `FeedDatagram()` 之前剥掉。信令和其他所有传输走 TCP/TLS-TCP/UDP/KCP/管道/WebSocket（浏览器经 WSS 网关接入）；基于 msquic 的 `quic::Client` / `quic::Server` / `quic::Session` 传输已经移除。
 
-P2P 这一侧在 `QuicBackend` 后面接了两个可互换的后端——picoquic、ngtcp2。两者都不持有 socket，默认全部关闭（构建开关 `UVPP_PICOQUIC` / `UVPP_NGTCP2`），形状完全一致：入向走 `FeedDatagram()`，出向走 `Attach().send` 回调（见 [`docs/QUIC-SHARED-SOCKET.md`](docs/QUIC-SHARED-SOCKET.md)）。它们的源码是 git submodule（`third_party/picotls`、`third_party/picoquic`、`third_party/ngtcp2`）：执行 `git submodule update --init --recursive` 后由 CMake 在树内一起构建。两者的 TLS 都走同一份基于 OpenSSL 3 的 picotls，也就是 `UVPP_TLS` 已经链接的那个库——一套 TLS 栈、一份 libcrypto，没有 BoringSSL。
+P2P 这一侧在 `QuicBackend` 后面只有一个后端：ngtcp2。它不持有 socket、默认关闭（构建开关 `UVPP_NGTCP2`），形状是入向走 `FeedDatagram()`、出向走 `Attach().send` 回调（见 [`docs/QUIC-SHARED-SOCKET.md`](docs/QUIC-SHARED-SOCKET.md)）。它的源码是 git submodule（`third_party/picotls`、`third_party/ngtcp2`）：执行 `git submodule update --init --recursive` 后由 CMake 在树内一起构建。TLS 走基于 OpenSSL 3 的 picotls，也就是 `UVPP_TLS` 已经链接的那个库——一套 TLS 栈、一份 libcrypto，没有 BoringSSL。picoquic 原本与它并列，已在 v7.24.11 移除（[`docs/PLAN-SIGNALING.md`](docs/PLAN-SIGNALING.md) 14.8）；下面的数字保留为当初拍板的那次实测。
 
 ### 选型结论
 
-`uvpp_bench_quic_backends`（`UVPP_BUILD_BENCHMARKS=ON` 且至少开一个后端时构建）把各后端放进同一个进程、**不经过 socket**：每侧 `send` 先把数据报入队，下一轮再经 `FeedDatagram()` 喂给对端。它测的是适配层加上 QUIC 协议栈自身的 CPU 开销——TLS 1.3 记录层、帧封装、ACK、流记账——没有别的。它不是网络基准。
+`uvpp_bench_quic_backends`（`UVPP_BUILD_BENCHMARKS=ON` 且 `UVPP_NGTCP2=ON` 时构建）把引擎放进同一个进程、**不经过 socket**：每侧 `send` 先把数据报入队，下一轮再经 `FeedDatagram()` 喂给对端。它测的是适配层加上 QUIC 协议栈自身的 CPU 开销——TLS 1.3 记录层、帧封装、ACK、流记账——没有别的。它不是网络基准。
 
 方法：16 MiB 单向流、16 KiB 分块、2 vCPU 虚机、5 轮按 A B A B 交替跑（这台机器的后台负载一分钟内会漂 2–3 倍，按后端分块跑等于拿不同的机器作对比）；每个后端取最好的一轮。
 
 | 后端 | 吞吐 | 每 MiB CPU | 相对 CPU | 16 MiB 报文数 | wire/pay | 主动路径迁移 |
 | --- | --- | --- | --- | --- | --- | --- |
 | **ngtcp2** | **125.8 MiB/s** | **7.7 ms** | **1.00x** | 16 012 | 1.045 | 支持 |
-| picoquic | 62.6 MiB/s | 13.4 ms | 1.74x | 14 941 | 1.032 | 支持 |
+| picoquic（v7.24.11 已移除） | 62.6 MiB/s | 13.4 ms | 1.74x | 14 941 | 1.032 | 支持 |
 
-**结论：ngtcp2 第一，picoquic 第二。** 要看比值而不是绝对值：绝对值随宿主机后台负载浮动，而排序和约 1.7x 的 CPU 差距在多次交替运行里保持不变。ngtcp2 的数字用的是 `Ngtcp2Options::ack_thresh = 16`：用 ngtcp2 默认的 2 在同一天 A/B 实测为 87.6 MiB/s、11.2 ms/MiB、22 442 个报文、wire/pay 1.070——每两三个数据包就单独发一个 ACK 报文。两者都在同一个 `QuicBackend` 接口后面，换后端只是改一行。第三个协议栈 xquic 用同样的方法测出来是 ngtcp2 的 3.60x CPU（9.9 MiB/s、100.0 ms、没有主动路径迁移），已经移出仓库；这次横评还顺手抓到并修掉了两个真 bug（ngtcp2 从不交还流控额度，xquic 超过一个窗口的入队数据滞留），见 [`docs/QUIC-SHARED-SOCKET.md`](docs/QUIC-SHARED-SOCKET.md) 第八节。
+**结论：ngtcp2，而且现在只剩它。** 要看比值而不是绝对值：绝对值随宿主机后台负载浮动，而排序和约 1.7x 的 CPU 差距在多次交替运行里保持不变——这正是把 picoquic 直接删掉、而不是留成第二个开关的理由。ngtcp2 的数字用的是 `Ngtcp2Options::ack_thresh = 16`：用 ngtcp2 默认的 2 在同一天 A/B 实测为 87.6 MiB/s、11.2 ms/MiB、22 442 个报文、wire/pay 1.070——每两三个数据包就单独发一个 ACK 报文。第三个协议栈 xquic 用同样的方法测出来是 ngtcp2 的 3.60x CPU（9.9 MiB/s、100.0 ms、没有主动路径迁移），已经移出仓库；这次横评还顺手抓到并修掉了两个真 bug（ngtcp2 从不交还流控额度，xquic 超过一个窗口的入队数据滞留），见 [`docs/QUIC-SHARED-SOCKET.md`](docs/QUIC-SHARED-SOCKET.md) 第八节。
 
 ## 与其他库的区别
 
@@ -215,7 +215,7 @@ P2P 这一侧在 `QuicBackend` 后面接了两个可互换的后端——picoqui
 **以下情况不要用 uvpp**：
 
 - 只需要一个 HTTP 服务器——全家桶式框架（见上表）功能面更宽，或者直接用现成的独立服务端；
-- 需要 HTTP/2 或 HTTP/3——这里只有 HTTP/1.1 与 WebSocket（QUIC 本身评估并实测过，见 [`docs/QUIC-EVAL.md`](docs/QUIC-EVAL.md)；picoquic、ngtcp2 两个可互换的 P2P 后端共用同一个 UDP socket，但都默认关闭）；
+- 需要 HTTP/2 或 HTTP/3——这里只有 HTTP/1.1 与 WebSocket（QUIC 本身评估并实测过，见 [`docs/QUIC-EVAL.md`](docs/QUIC-EVAL.md)；P2P 数据面只有一个 QUIC 后端 ngtcp2，与 STUN/KCP 共用同一个 UDP socket，默认关闭）；
 - 工具链还卡在 C++17——没有协程，uvpp 的主要价值就没了，改用 C++17 的 libuv 封装即可；
 - 需要多核线性扩展吞吐——单核已经到顶（[`docs/BENCH-IO-PATH.md`](docs/BENCH-IO-PATH.md)）；要更高就靠进程级 `LoopPool` + `SO_REUSEPORT`，或换到基于 io_uring 的运行时；
 - 需要在 Windows 上撑 10 万连接——支持，但只有 Linux x86_64 做过压测（[`docs/HTTP-WS-TLS-AUDIT-FINAL.md`](docs/HTTP-WS-TLS-AUDIT-FINAL.md)）。
@@ -237,19 +237,19 @@ P2P 这一侧在 `QuicBackend` 后面接了两个可互换的后端——picoqui
 - libuv：**v1.53.0**（CMake 默认，可用 `UVPP_LIBUV_TAG` 覆盖）；最低 1.41.0。
 - 平台：Windows 10 20H2 (19042) / x86_64、Linux 内核 ≥ 5.4 / x86_64 与 aarch64、Android 11 (API 30) / arm64-v8a、macOS 11 / arm64、iOS 14 / arm64（详见 [`docs/SUPPORTED_PLATFORMS.md`](docs/SUPPORTED_PLATFORMS.md)）。
 - 构建开关，默认开启：测试与示例（宿主机构建）、DNS、FS、FEC、KCP（64 位 conv 与迁移）、P2P 协商 / UDP / KCP / protobuf wire、HTTP 与 WebSocket、registry、config、元数据存储（内存）、传输管理与指标。完整开关表——每个 option、对应宏、默认值与作用——由脚本生成在 [`docs/OPTIONS.md`](docs/OPTIONS.md)。
-- 构建开关，默认关闭——按需打开：`UVPP_TLS`、`UVPP_DTLS`、`UVPP_PICOQUIC` / `UVPP_NGTCP2`、`UVPP_FILTER_ZLIB`、`UVPP_FILTER_CRYPTO`、`UVPP_RPC`、`UVPP_INTEGRATIONS`、`UVPP_PROTOBUF`、`UVPP_REDIS`、`UVPP_POSTGRES`、`UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER`、`UVPP_PCDN_NODE_CACHE`、`UVPP_P2P_MULTI_SOCKET`、`UVPP_P2P_RELAY`、`UVPP_DISCOVERY` / `UVPP_TAP` / `UVPP_SIGNAL_CHANNEL`、`UVPP_BUILD_BENCHMARKS`。库产形态与依赖链接形态分别由 CMake 标准变量 `BUILD_SHARED_LIBS` 与 `UVPP_LINK_DEPS_SHARED` 决定。
+- 构建开关，默认关闭——按需打开：`UVPP_TLS`、`UVPP_DTLS`、`UVPP_NGTCP2`、`UVPP_FILTER_ZLIB`、`UVPP_FILTER_CRYPTO`、`UVPP_RPC`、`UVPP_INTEGRATIONS`、`UVPP_PROTOBUF`、`UVPP_REDIS`、`UVPP_POSTGRES`、`UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER`、`UVPP_PCDN_NODE_CACHE`、`UVPP_P2P_MULTI_SOCKET`、`UVPP_P2P_RELAY`、`UVPP_DISCOVERY` / `UVPP_TAP` / `UVPP_SIGNAL_CHANNEL`、`UVPP_BUILD_BENCHMARKS`。库产形态与依赖链接形态分别由 CMake 标准变量 `BUILD_SHARED_LIBS` 与 `UVPP_LINK_DEPS_SHARED` 决定。
 - CMake preset：`linux-x64`、`linux-aarch64`、`windows-msvc`、`macos-arm64`、`android-arm64`、`ios-arm64`。
 
 ## 第三方依赖
 
-所有可选依赖都 vendored 在 `third_party/` 下并由 CMake 在树内一起构建：libuv（始终）、zlib-ng（压缩）、picotls + picoquic + ngtcp2（QUIC 数据面）、OpenSSL 3（TLS/DTLS、AEAD 过滤器、P2P AES-GCM、QUIC 加密与 SQLCipher）、PostgreSQL（可选的 libpq 客户端）、Protobuf 21.12（可选的 `UVPP_PROTOBUF` 控制面协议层：libprotobuf-lite + protoc）与 simdjson 5.6.0（`UVPP_INTEGRATIONS` 的 JSON 解析：single-header `simdjson.cpp` 直接编入 uvpp）以 git submodule 固定提交（`git clone --recursive` 即可）；SQLite / SQLCipher / KCP 保持为 `third_party/sqlite3`、`third_party/sqlcipher`、`third_party/kcp` 下的普通源文件（官方 amalgamation 快照 / uvpp KCP 64 位 conv 补丁版）。`pb`、`snappy` 仍为自研实现。带 provider 开关的依赖共用同一套 `auto | vendored | system` 规则：`auto` 在树内构建 submodule，只有当 submodule（或它构建所需的工具）缺失时才回退到宿主机库。
+所有可选依赖都 vendored 在 `third_party/` 下并由 CMake 在树内一起构建：libuv（始终）、zlib-ng（压缩）、picotls + ngtcp2（QUIC 数据面）、OpenSSL 3（TLS/DTLS、AEAD 过滤器、P2P AES-GCM、QUIC 加密与 SQLCipher）、PostgreSQL（可选的 libpq 客户端）、Protobuf 21.12（可选的 `UVPP_PROTOBUF` 控制面协议层：libprotobuf-lite + protoc）与 simdjson 5.6.0（`UVPP_INTEGRATIONS` 的 JSON 解析：single-header `simdjson.cpp` 直接编入 uvpp）以 git submodule 固定提交（`git clone --recursive` 即可）；SQLite / SQLCipher / KCP 保持为 `third_party/sqlite3`、`third_party/sqlcipher`、`third_party/kcp` 下的普通源文件（官方 amalgamation 快照 / uvpp KCP 64 位 conv 补丁版）。`pb`、`snappy` 仍为自研实现。带 provider 开关的依赖共用同一套 `auto | vendored | system` 规则：`auto` 在树内构建 submodule，只有当 submodule（或它构建所需的工具）缺失时才回退到宿主机库。
 
 | 依赖 | 用于 | 开关 | 树内构建需要 | 强制用系统库 |
 | --- | --- | --- | --- | --- |
 | libuv | 所有传输 | `UVPP_LIBUV_PROVIDER=auto\|fetch\|vendored\|system` | CMake | `system` |
 | zlib-ng | HTTP/WS gzip 与 deflate（`UVPP_FILTER_ZLIB=ON`）、`uvpp::filter` | `UVPP_ZLIB_PROVIDER=auto\|vendored\|system` | CMake | `system` |
 | OpenSSL 3.6 | TLS/DTLS、AEAD 过滤器（`UVPP_FILTER_CRYPTO`）、P2P AES-GCM、QUIC 加密、SQLCipher | `UVPP_OPENSSL_PROVIDER=auto\|vendored\|system` | perl + make（上游自己的 Configure） | `system` |
-| picoquic / ngtcp2（+ picotls） | P2P QUIC 数据面 | `UVPP_PICOQUIC` / `UVPP_NGTCP2`，预编译前缀用 `UVPP_*_ROOT` | CMake | 外部前缀 |
+| ngtcp2（+ picotls） | P2P QUIC 数据面 | `UVPP_NGTCP2`，预编译前缀用 `UVPP_NGTCP2_ROOT` | CMake | 外部前缀 |
 | PostgreSQL 18（libpq） | `UVPP_POSTGRES` 存储客户端 | `UVPP_POSTGRES_PROVIDER=auto\|vendored\|system` | make + flex + bison（上游对 Git 检出的要求） | `system` |
 | SQLite / SQLCipher | 元数据存储、PCDN 块缓存 | `UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER` | 随仓库 vendored 的官方 amalgamation（`third_party/sqlite3`、`third_party/sqlcipher`），普通源文件 | — |
 | Protobuf 21.12（`libprotobuf-lite` + `protoc`） | `UVPP_PROTOBUF` 控制面协议层 | `UVPP_PROTOBUF_PROVIDER=auto\|vendored\|system`；交叉编译用 `UVPP_PROTOC_EXECUTABLE` 指定宿主机 protoc | CMake | `system` |

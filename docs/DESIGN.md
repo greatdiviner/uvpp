@@ -4919,8 +4919,8 @@ IPv6 最小路径（1280 - 48 = 1232）。cap < 1200 时 `Attach()` 直接 `UV_E
 clamp。安全模式拒绝 `kPlain`/`kPlainTag`（`UV_EACCES`）；自动生成并校验 CID/SCID/reset
 token；`Connect()` 要求后端确认 TLS 1.3；`Migrate()` 失败立即 `backend->Rollback()` 并计数，不丢旧路径。
 msquic 没有外部 socket 注入接口，因此它连同专用端口 opt-in（`UVPP_P2P_QUIC_DEDICATED_SOCKET`）已从树里
-删除：现存 picoquic / ngtcp2 两个后端都可注入 socket，只有共用主 socket 一条路径，不存在"默认构型要
-悄悄拆双端口"的问题。QUIC 可用性等于"编进了某个后端"，见 `UVPP_HAS_PICOQUIC` / `UVPP_HAS_NGTCP2` 与
+删除：现存 ngtcp2 后端可注入 socket，只有共用主 socket 一条路径，不存在"默认构型要
+悄悄拆双端口"的问题。QUIC 可用性等于"编进了后端"，见 `UVPP_HAS_NGTCP2` 与
 `transport::IsCompiledIn(Kind::kQuic)`。
 
 **链路质量与滞回状态机**：`ClassifyP2pLinkQuality` 按 loss/jitter 四档划分；控制器只做纯计算
@@ -6151,7 +6151,7 @@ abseil 的 3.x）加为 `third_party/protobuf` submodule，并沿用仓库既有
 vendored 构型的安装导出必须把 `libprotobuf-lite` 纳入同一个 export set（否则 CMake 生成期报
 "target uvpp requires libprotobuf-lite not in any export set"），因此该构型下 `uvpp-targets` 额外导出
 `uvpp::libprotobuf-lite` 并随安装前缀携带 `google/protobuf` 头，`uvpp-config.cmake` 不再查找系统 Protobuf。
-JSON 仍为零第三方依赖（`json_scan`/`pb`/`snappy` 自研）。SQLite / SQLCipher / KCP 在 v5.94.0 曾改为 submodule，v5.95.0 已还原为 `third_party/` 下的普通源文件（官方 amalgamation 快照与 uvpp KCP 64 位 conv 补丁版），避免把上游快照寄存在主仓库孤儿分支上；`third_party/` 现为 9 个 submodule（libuv、zlib-ng、openssl、picoquic、picotls、ngtcp2、postgresql、protobuf、simdjson）+ 3 个随仓库源码目录（kcp、sqlite3、sqlcipher）。
+JSON 仍为零第三方依赖（`json_scan`/`pb`/`snappy` 自研）。SQLite / SQLCipher / KCP 在 v5.94.0 曾改为 submodule，v5.95.0 已还原为 `third_party/` 下的普通源文件（官方 amalgamation 快照与 uvpp KCP 64 位 conv 补丁版），避免把上游快照寄存在主仓库孤儿分支上；`third_party/` 现为 8 个 submodule（libuv、zlib-ng、openssl、picotls、ngtcp2、postgresql、protobuf、simdjson）+ 3 个随仓库源码目录（kcp、sqlite3、sqlcipher）；picoquic 的 submodule 在 v7.24.11 连同后端一起删除。
 
 
 ### v5.95.0：SQLite / SQLCipher / KCP 还原为 `third_party/` 普通源文件
@@ -6844,3 +6844,25 @@ offline；反过来先认领后写路由，窗口里对端根本不知道我们�
 
 两条都刻意不让发送方看到错误。发送方此刻没有任何可做的动作（重试只会放大故障），
 把错误丢回去等于把加速器的抖动升级成业务失败。
+
+### QUIC 只留 ngtcp2：为什么"两个可互换后端"是个负担（v7.24.11）
+
+`QuicBackend` 是一层薄端口，所以"多留一个后端"看起来成本很低。实际不是：
+
+- **两套 TLS 接线**。picoquic 直接吃 picotls，ngtcp2 经 `libngtcp2_crypto_picotls` 吃同一份 picotls。
+  共用一个 TLS 库这件事本身就说明二者没有能力差，只是入口不同——于是每次动 TLS（证书回调、
+  ALPN、keylog、OpenSSL 升级）都要在两处各改一遍，并各自验证。
+- **两套 bug**。横评期间修的两个真 bug 分别是 ngtcp2 不交还流控额度、xquic 超过一个窗口的入队数据
+  滞留。这类问题只会在**实际跑起来的那一个**后端上被踩到，另一个长期处于"编译通过、没人跑"的状态，
+  等于仓库里养着一份需要同步维护、但没有用户的代码。
+- **两个构建路径**。in-tree submodule 与 prebuilt prefix 两条发现路径本来就是两套 CMake 分支，
+  乘上两个后端就是四条，其中三条永远不会被 CI 跑到。
+
+决策（`docs/PLAN-SIGNALING.md` 14.8）：留 ngtcp2——CPU 约为 picoquic 的 1/1.74，且拥塞控制可选
+Reno/CUBIC/BBR/BBRv2；把 picoquic 后端、它的测试、它的 bench 分支、它的 option 与 submodule 一起删掉。
+`QuicBackend` 这层保留，理由不是"为将来换栈留口子"，而是它把 `uvppd`/`QuicDataTransport` 与
+ngtcp2 的头文件隔开——换栈是想象，隔离是每天都要用的东西。
+
+一个必须记住的副作用：picotls 此前是通过 picoquic 的 `FetchContent` 进来的，删掉 picoquic 后
+它变成 `add_subdirectory(third_party/picotls)`。这条路径只在 `-DUVPP_NGTCP2=ON` 构型下才会被走到，
+所以这一片额外用该构型做了一次全量构建与测试，而不是拿默认构型的绿灯当证据。

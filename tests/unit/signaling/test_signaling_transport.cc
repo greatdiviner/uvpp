@@ -596,7 +596,7 @@ UVPP_TEST(signaling_transport, default_adapters_respect_compile_flags_and_do_not
     CHECK_TRUE(static_cast<bool>(dialers.quic));
     CHECK_TRUE(static_cast<bool>(dialers.tls_tcp));
   });
-#if !(UVPP_HAS_PICOQUIC || UVPP_HAS_NGTCP2)
+#if !UVPP_HAS_NGTCP2
   uvpp_test::Cell<int> quic_result{kPending};
   fixture.RunInLoopSync([&]() {
     UVPP_GO(fixture.loop(), InvokeDialFnTask(dialers.quic, endpoint, TransportKind::kQuic,

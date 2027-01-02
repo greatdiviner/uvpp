@@ -21,7 +21,7 @@ DOC = ROOT / "docs" / "OPTIONS.md"
 # Computed from several switches; no option of their own (mirrors
 # check_feature_macros.py, which enforces the same list).
 DERIVED = {
-    "UVPP_HAS_P2P_QUIC": "(UVPP_PICOQUIC OR UVPP_NGTCP2) - branch on this, not on the providers",
+    "UVPP_HAS_P2P_QUIC": "UVPP_NGTCP2 - branch on the capability, never on the backend name",
     "UVPP_HAS_PCDN_SQLITE": "(UVPP_PLUGIN_STORE_SQLITE OR UVPP_PLUGIN_STORE_SQLCIPHER)",
 }
 

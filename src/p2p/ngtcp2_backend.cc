@@ -101,9 +101,8 @@ struct Ngtcp2Stream::Impl {
 
 namespace {
 
-/// One parked `Ngtcp2Stream::Read()`.  Same shape as the picoquic stream's:
-/// a heap node plus a cancellation hook, so a cancelled frame cannot be resumed
-/// later with stale bytes.
+/// One parked `Ngtcp2Stream::Read()`.  A heap node plus a cancellation hook, so
+/// a cancelled frame cannot be resumed later with stale bytes.
 class ReadAwaiter {
  public:
   ReadAwaiter(Ngtcp2Stream::Impl* impl, CancelToken token) noexcept
@@ -314,10 +313,10 @@ struct Ngtcp2Backend::Impl {
   bool confirmed = false;   ///< handshake confirmed (RFC 9001 §4.1.2): migration is legal
   bool closed = false;
 
-  // TLS: one picotls context per role, built once at Create().  The picotls
-  // build is the same one the picoquic backend links, so enabling both backends
-  // still means exactly one TLS implementation and one set of libcrypto
-  // primitives in the process.
+  // TLS: one picotls context per role, built once at Create().  picotls is the
+  // only TLS implementation the QUIC code has, so a process that also serves
+  // TLS-TCP still holds exactly one TLS stack and one set of libcrypto
+  // primitives.
   ptls_context_t client_tls{};
   ptls_context_t server_tls{};
   ptls_openssl_sign_certificate_t sign_cert{};
@@ -374,9 +373,9 @@ struct Ngtcp2Backend::Impl {
   bool pump_again = false;
 
   /// One datagram handed to us by the shared socket while we are already busy.
-  /// The same recursion trap as the picoquic backend: `send` feeds the peer, the
-  /// peer pumps, its `send` feeds us back.  Queue + iterative drain keeps the
-  /// frame depth constant and batches a receive burst into one send burst.
+  /// The recursion trap: `send` feeds the peer, the peer pumps, its `send` feeds
+  /// us back.  Queue + iterative drain keeps the frame depth constant and
+  /// batches a receive burst into one send burst.
   struct Inbound {
     Endpoint from{};
     std::size_t length = 0;
@@ -816,9 +815,9 @@ Result<void> Ngtcp2Backend::Attach(QuicBackendContext context) {
   Impl& d = *impl_;
   if (!context.send) return Error(UV_EINVAL);
   if (context.max_datagram_bytes < kMinQuicDatagramBytes) {
-    // Same reasoning as the picoquic backend: a cap below the RFC 9000 Initial
-    // padding floor cannot be honoured by any compliant stack, so refuse rather
-    // than clamp and then fail the handshake in a much more confusing way.
+    // A cap below the RFC 9000 Initial padding floor cannot be honoured by any
+    // compliant stack, so refuse rather than clamp and then fail the handshake
+    // in a much more confusing way.
     return Error(UV_EINVAL);
   }
   d.ctx = std::move(context);
@@ -1226,7 +1225,7 @@ std::uint64_t Ngtcp2Backend::NextWakeTimeUs() const {
   if (impl_->conn == nullptr) return 0;
   const ngtcp2_tstamp expiry = ngtcp2_conn_get_expiry(impl_->conn);
   if (expiry == UINT64_MAX) return 0;
-  return expiry / 1000;  // nanoseconds -> microseconds, same unit as picoquic
+  return expiry / 1000;  // nanoseconds -> microseconds (QuicBackend's unit)
 }
 
 bool Ngtcp2Backend::ready() const noexcept { return impl_->ready; }

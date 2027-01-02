@@ -624,8 +624,10 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 ### 14.8 开工前决策点
 
 1. **P0 是否物理拆分 Access/Signaling**：本节按「同进程、接口照 gRPC 签名」推进（与任务书建议一致）。
-2. **QUIC 服务端后端**：`signaling` 侧接哪个（msquic / picoquic / XQUIC / ngtcp2），与 P2P 数据面选型结论保持一致，
-   避免仓库里同时活着两套 QUIC 后端。
+2. **QUIC 服务端后端**：~~`signaling` 侧接哪个（msquic / picoquic / XQUIC / ngtcp2）~~
+   **已定（2026-01-02）：ngtcp2。** 信令面 QUIC 监听与 P2P 数据面共用同一套 ngtcp2 + picotls，
+   picoquic 后端连同 `third_party/picoquic` submodule 在 v7.24.11 一起删除（见 14.9 落地记录）。
+   "仓库里同时活着两套 QUIC 后端"从决策阶段的风险变成已消除的事实：一套 TCP/TLS 栈、一套 QUIC 栈。
 3. **内部 RPC 形态**：P1 用 grpc-cpp，还是「UVPP 自定义 TCP + Protobuf」过渡（§14.6 风险 4）。
 4. **接入点列表权威源**：P0 用 registry + Redis 自管（本节默认），P1 是否对接发布系统 / K8s Endpoints。
 5. **序号体系**：`packet_id`（连接级）/ `tenant_seq`（租户级）/ `room_seq`（房间级）的分配点必须在 L8 前定稿，
@@ -1507,3 +1509,18 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 - **下一片**：kill -9 的真进程级注入（起真 `uvppd` 子进程、`SIGKILL` 它、观察对端在
   TTL 窗口内走 offline），补上本片用假件替代的那部分；然后是 `Retract` + `sig:conn`
   释放合成一条脚本、跨机 `race_ms`、§14.8 QUIC 后端选型（仍待拍板）。
+
+**L9 决策落地：QUIC 后端定为 ngtcp2，picoquic 删除（v7.24.11）**
+
+- 交付：删除 picoquic 后端（头/源/测试/`UVPP_PICOQUIC` 选项/in-tree 与 prebuilt 两条 CMake 分支/
+  `UVPP_HAS_PICOQUIC` 宏/bench 分支）、删除 `third_party/picoquic` submodule；picotls 从
+  picoquic 的 `FetchContent` 改为 `add_subdirectory(third_party/picotls)`。
+- **为什么是删而不是加开关**：`QuicBackend` 这层薄端口让"多留一个后端"看起来便宜，实际上要多维护
+  两套 TLS 接线（picoquic 直吃 picotls、ngtcp2 经 `libngtcp2_crypto_picotls` 吃同一份 picotls——
+  本就没有能力差）、两套只有实际跑的那一个才会暴露的 bug，以及四条 CMake 发现路径里三条 CI
+  永不经过。横评结论是 ngtcp2 CPU 约为 picoquic 的 1/1.74，且有 Reno/CUBIC/BBR/BBRv2 可选。
+- **验证方式**：`-DUVPP_NGTCP2=ON` 才会编到 picotls 的 `add_subdirectory` 与 ngtcp2 链接，所以这一片
+  额外把 `third_party/{picotls,ngtcp2}` 的 submodule 真正 check out、从零配置一棵新树跑全量，
+  三棵树的绿灯都来自本提交的二进制。
+- **下一片**：信令面 QUIC **监听**（`AcceptStream(kQuic, stream)` 已有移交入口，监听层要自己用 ngtcp2
+  起 conn 并喂数据报）；然后是 `Retract` + `sig:conn` 释放合成一条脚本、跨机 `race_ms`。

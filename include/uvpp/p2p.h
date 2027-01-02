@@ -24,9 +24,6 @@
 #if UVPP_HAS_NGTCP2
 #include <uvpp/p2p/ngtcp2_backend.h>
 #endif
-#if UVPP_HAS_PICOQUIC
-#include <uvpp/p2p/picoquic_backend.h>
-#endif
 #include <uvpp/p2p/ip_capability.h>
 #include <uvpp/p2p/nat_discovery.h>
 #include <uvpp/p2p/nat_gateway.h>

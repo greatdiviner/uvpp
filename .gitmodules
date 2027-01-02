@@ -1,9 +1,6 @@
 [submodule "third_party/picotls"]
 	path = third_party/picotls
 	url = https://github.com/h2o/picotls.git
-[submodule "third_party/picoquic"]
-	path = third_party/picoquic
-	url = https://github.com/private-octopus/picoquic.git
 [submodule "third_party/ngtcp2"]
 	path = third_party/ngtcp2
 	url = https://github.com/ngtcp2/ngtcp2.git

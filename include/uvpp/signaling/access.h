@@ -12,7 +12,7 @@
 //               UVPP_HTTP=ON 且 UVPP_TRANSPORT_ADAPTERS=ON）；
 //   * QUIC    ：服务端后端选型仍是 PLAN-SIGNALING §14.8 的开工决策点；确认后由
 //               QUIC 监听把每条连接/accepted stream 交给 `AcceptStream(kQuic, …)`
-//               即可，本层不需要知道 picoquic/ngtcp2 的报文细节。
+//               即可，本层不需要知道 ngtcp2 的报文细节。
 //
 // 分帧由 L1 `signaling_wire.h` 统一处理：TLS/TCP 4 字节大端长度前缀，WSS 一帧
 // 一包，QUIC 一条 stream 一包；Access 不解析 TenantPacket，只把解出的

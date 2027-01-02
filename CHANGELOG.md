@@ -1,3 +1,30 @@
+## 7.24.11 — 2027-01-02
+
+### QUIC 后端定为 ngtcp2，picoquic 后端与 submodule 一并删除（PLAN-SIGNALING §14.8 决策落地）
+
+§14.8 挂了很久的那条决策（msquic / picoquic / XQUIC / ngtcp2）今天拍下：**ngtcp2**，信令面 QUIC
+监听与 P2P 数据面共用一套。落地方式不是"再加一个开关"，而是把另一个删干净：
+
+- 删除 `picoquic_backend.{h,cc}`、`tests/unit/p2p/test_picoquic_backend.cc`、`UVPP_PICOQUIC` 选项、
+  `UVPP_PICOQUIC_ROOT` 与其 in-tree / prebuilt 两条 CMake 分支、`UVPP_HAS_PICOQUIC` 宏、
+  bench 里的 picoquic `Kind`，以及 `third_party/picoquic` submodule（`.gitmodules` 一并去掉）。
+- **picotls 换了引入方式**：以前是 picoquic 的 `FetchContent` 顺手拉进来的，现在
+  `add_subdirectory(third_party/picotls)`。这条路径只在 `-DUVPP_NGTCP2=ON` 构型下存在，
+  所以本片额外在该构型下做了全量构建与测试——默认构型的绿灯在这里不算证据。
+- `UVPP_HAS_P2P_QUIC` 保留（现在等价于 `UVPP_HAS_NGTCP2`）：调用方仍然只看"这个构建能不能做 QUIC"，
+  不看后端名字。`QuicBackend` 端口也保留——它隔离的是 ngtcp2 的头文件，不是"给将来换栈留口子"。
+
+**为什么删而不是留着**：两个后端没有能力差（同一个 `QuicBackend`、同一份 picotls），却要两套 TLS
+接线、两套只有其中一套会被真跑出来的 bug、四条 CMake 发现路径里三条 CI 永不经过。横评已经给出
+结论（ngtcp2 CPU 约为 picoquic 的 1/1.74），留着只是把"选择"变成"维护"。
+
+- 三棵构建树全绿：默认树 **1436 / 0**、`UVPP_REDIS=ON` 树 **1561 / 0**、
+  `UVPP_NGTCP2=ON` 树 **1445 / 0**。最后一棵是本片的重点：它才走到 picotls 的
+  `add_subdirectory` 与 ngtcp2 的链接（默认构型根本不编这些源文件），操作步骤是把
+  `third_party/{picotls,ngtcp2}` 的 submodule 真正 check out 后从零配置一棵新树再跑全量。
+- 文档：README / README.zh-CN / THIRD_PARTY_NOTICES / DEPLOYMENT / API-REFERENCE / OPTIONS 全部改为
+  单后端口径；`docs/QUIC-EVAL.md` 与 `docs/QUIC-SHARED-SOCKET.md` 顶部加决策横幅，正文保留为横评记录。
+- **未做**：信令面 QUIC **监听**仍未落地（后端定了，监听层还没接）；`uvppload` 的 QUIC 压测路径同上。
 ## 7.24.10 — 2027-01-02
 
 ### 六格逐场景复测进模块 README：4 格领先、1 格平手、1 格如实记落后
