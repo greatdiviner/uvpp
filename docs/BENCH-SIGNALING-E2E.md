@@ -178,3 +178,34 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/k.pem.key -out /tmp/k.pem
    排队的，16 条几乎同时落地就是这个形状。要提升单核吞吐只能多 loop（`SO_REUSEPORT` 多 socket）。
 2. **客户端数不是连接数上限**：`--cap` 要显式给；超过 cap 的新 Initial 会被拒并记进
    `rejected_over_cap`，这也是这张表里"到顶"和"有人在扫端口"能分开的原因。
+
+## 两种传输同场景对照（`uvppload --transport`，7.24.16 起）
+
+```bash
+# 同一个 uvppd 同时开两条入口
+./build-ngtcp2/apps/uvppd --listen 127.0.0.1:29001 --quic-listen 127.0.0.1:29002 \
+    --admin-listen off --cert /tmp/k.pem --key /tmp/k.pem.key
+# 同一套场景，只换 --transport
+./build-ngtcp2/apps/uvppload --endpoint 127.0.0.1:29001 --connections 8 --seconds 2
+./build-ngtcp2/apps/uvppload --endpoint 127.0.0.1:29002 --transport quic --connections 8 --seconds 2
+```
+
+读表前先看两列的口径差异——**它们不是同一个东西**：
+
+| 列 | TLS/TCP | QUIC |
+|---|---|---|
+| `connect` | TCP 建连（含内核 SYN 队列） | UDP socket 创建并绑定（无 RTT，恒 ~0.1 ms） |
+| `tls` | TCP 上的一次完整 1.3 握手 | `Connect()` → `ready()` 的整段 1.3 握手（QUIC 的真实建连成本） |
+| `register` | Handshake + Register 两个来回 | 同上（同样的两个来回，只是走在 QUIC 流上） |
+
+本机基线（环回、`uvppd` 同进程双入口、8 连接、`--batch 4`、`--seconds 2`）：
+
+| 传输 | connect p50 | 握手 p50 | register p50 | 备注 |
+|---|---:|---:|---:|---|
+| TLS/TCP | 0.32 ms | 4.44 ms | 1.01 ms | |
+| QUIC | 0.07 ms | 12.37 ms | 5.66 ms | 首轮含传输参数协商，且握手在用户态多一趟 ACK |
+
+房间扇出在 QUIC 上同样成立：`--room-size 4 --announces 3 --announce-interval-ms 200`（8 连接、
+`--rooms`）→ 6 条 announce × 3 个接收者 = **18 帧送达**、`decode failed 0`、扇出延迟 p50 0.35 ms。
+
+**不要**拿 TLS/TCP 的列名去套 QUIC 然后得出"QUIC 建连快 5 倍"：QUIC 那 0.07 ms 只是 bind。

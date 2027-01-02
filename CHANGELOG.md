@@ -1,3 +1,32 @@
+## 7.24.16 — 2027-01-02
+
+### `uvppload --transport quic`：同一套场景跑两种传输（PLAN-SIGNALING §14.8）
+
+上一片的准入压测只量"握手能不能成"，量不到"握完手之后一整套信令场景跑得怎么样"。这一片把
+`uvppload` 的传输改成可插拔，于是 Handshake → Register → 心跳 → 房间扇出**同一份代码**跑在
+TLS/TCP 与 QUIC 两条入口上，两边的数字可以直接对着看。
+
+- 新增 `Link{stream, framing, close, connect_ms, secure_ms}` 与 `OpenLink()`：只有"怎么把字
+  节送进一条已加密的流"和"帧要不要长度前缀"两处分叉，`RunOne` 全段共用。`--transport tls|quic`
+  选路，`--alpn` 缺省按传输取 `uvpp/1` / `uvpp-signal/1`。
+- **两段耗时按传输重新定义，报告里写清楚**：`connect` 在 TLS/TCP 是 TCP 建连（有 SYN 队列），
+  在 QUIC 是 UDP socket 创建并绑定（无 RTT，恒接近 0）；`tls` 在 QUIC 是 `Connect()` 到
+  `ready()` 的整段 1.3 握手——**别把 QUIC 的 `connect` 当建连成本**，那是旧口径的陷阱。
+- `OpenLink` 把失败分三档：1 = 建连、2 = 加密握手、3 = 证书/参数/ALPN。三档指向完全不同的
+  东西（内核排队 / 密码学 / 配置），压完一眼能定位。
+- 没编 `UVPP_NGTCP2` 的构建里 `--transport quic` 直接报错退出（码 2），不会静默降级成 TLS。
+- 实测（本机环回、`uvppd` 同进程双入口、8 连接）：
+
+  | 传输 | connect p50 | 握手 p50 | register p50 | 房间扇出 |
+  |---|---:|---:|---:|---|
+  | TLS/TCP | 0.32 ms | 4.44 ms | 1.01 ms | — |
+  | QUIC | 0.07 ms | 12.37 ms | 5.66 ms | 8 连接 / 4 人房 × 3 条 announce → 18 帧、p50 0.35 ms |
+
+- 全量：默认树 **1438 / 0**、Redis 树 **1563 / 0**、`UVPP_NGTCP2=ON` 树 **1452 / 0**（本片只动
+  `apps/uvppload`，无新用例）。
+- **未做**：QUIC 侧的 `race_ms`（客户端同时抢 TCP 与 QUIC、取先到者）仍只有设计没有实现；
+  `uvppload` 的 QUIC 客户端还不支持连接迁移与 0-RTT 复用。
+
 ## 7.24.15 — 2027-01-02
 
 ### QUIC 准入面进运维视野：`uvppd_quic_*` 指标 + `uvpp_bench_quic_acceptance`（PLAN-SIGNALING §14.8）

@@ -1568,5 +1568,20 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   "容量到顶"和"有人在扫端口"。
 - **压测工具的拓扑必须与进程同构**：一条服务端 UDP socket + 监听层，客户端每连接一条 socket。
   用"两个引擎互相喂"的写法省事，但量到的是内核对齐后的理想值，没有意义。
-- **下一片**：`uvppload --transport quic`（把 `RunOne` 的建连+TLS 前缀抽成可替换的一段），
-  再往后是 `race_ms` 在真 socket 上的验证。
+- **下一片**：`race_ms`（客户端同时抢 TCP 与 QUIC、取先到者）在真 socket 上的验证。
+
+**L9 第二十八片：`uvppload --transport quic`（v7.24.16）**
+
+- 交付：`Link` / `OpenLink()` 抽象、`--transport tls|quic`、`--alpn`、失败三档分类。
+- **只抽两处分叉**：`RunOne` 里 Handshake/Register/心跳/房间全部共用，分叉只在"已加密字节流的
+  来源"与"帧要不要长度前缀"。抽多了会把压测工具写成第二个客户端实现，两边行为一漂移，量到的
+  东西就没有可比性。
+- **口径随传输变，必须在报告里说清楚**：`connect` 在 QUIC 下是 UDP 绑定（无 RTT），QUIC 的建连
+  成本全在 `tls` 那一段（`Connect()` → `ready()`）。拿 TLS/TCP 的列名套 QUIC 会得出"QUIC 建连
+  0.07 ms、快 5 倍"这种假结论。
+- **失败要分档**：建连 / 握手 / 配置三档指向内核、密码学、参数三件完全不同的事，压测报告只给
+  一个 `failed` 等于把定位工作留给下一个人。
+- 实测（环回、8 连接、同进程双入口）：TLS/TCP 握手 p50 4.44 ms、QUIC 12.37 ms；房间扇出在
+  QUIC 上 8 连接 / 4 人房 × 3 条 announce → 18 帧、p50 0.35 ms，与 TLS 侧语义一致。
+- **下一片**：`race_ms` 在真 socket 上验证（两条入口同时发起、取先到者，报"胜出方分布"与
+  "落败方是否被正确关闭"）。

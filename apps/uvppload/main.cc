@@ -2,16 +2,24 @@
 //
 // SPDX-License-Identifier: MIT
 //
-// 它只做一件事：对着一个真跑起来的 `uvppd` 开 N 条 TLS/TCP 信令连接，每条依次
-// Handshake → Register → 心跳，然后按阶段记录耗时，最后给 P50/P95/P99。
+// 它只做一件事：对着一个真跑起来的 `uvppd` 开 N 条信令连接（TLS/TCP 或 QUIC，由
+// `--transport` 选），每条依次 Handshake → Register → 心跳，然后按阶段记录耗时，最后给
+// P50/P95/P99。
 //
 //   ./apps/uvppload --endpoint 127.0.0.1:17000 --connections 200 --seconds 10
 //   ./apps/uvppload --endpoint 127.0.0.1:17000 --connections 500 --json
+//   ./apps/uvppload --endpoint 127.0.0.1:17000 --transport quic --alpn uvpp-signal/1
 //
 // 三个数字分别对应"用户能感知到什么"：
-//   * connect_ms   TCP 建连（含内核 SYN 队列）；
-//   * tls_ms       证书交换（自签证书时就是一次完整握手，没有会话复用）；
+//   * connect_ms   TLS/TCP 是 TCP 建连（含内核 SYN 队列）；QUIC 是 UDP socket 创建并绑定
+//                  （无 RTT），所以这一列在 QUIC 下恒接近 0；
+//   * tls_ms       加密握手。TLS/TCP 是一次 TCP 上的完整 1.3 握手；QUIC 是 `Connect()` 到
+//                  `ready()` 的整段 1.3 握手（含 1-RTT 的传输参数协商），这才是 QUIC 的
+//                  "建连成本"，别把 connect_ms 当它；
 //   * register_ms  Handshake 请求 + Register 请求两个来回——竞速（race）比的就是这一段。
+//
+// 两种传输走**同一套** `RunOne`：只有"怎么把字节送进一条已加密的流"和"帧要不要加长度前缀"
+// 两处分叉（`OpenLink` 与 `Link::framing`），Handshake/Register/心跳/房间全段共用。
 //
 // 退出码 1 = 有连接在建连/TLS/Register 任一阶段失败（失败数按阶段分类打印）。
 //
@@ -26,6 +34,13 @@
 #include <uvpp/signaling/signaling_wire.h>
 #include <uvpp/transport/tls.h>
 #include <uvpp/version.h>
+#include <uvpp/features.h>
+
+#if UVPP_HAS_NGTCP2
+#include <uvpp/p2p/ngtcp2_backend.h>
+#include <uvpp/transport/security_profile.h>
+#include <uvpp/transport/udp.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -51,6 +66,7 @@ using uvpp::Stream;
 using uvpp::Task;
 using uvpp::TcpStream;
 using uvpp::TlsStream;
+using uvpp::signaling::wire::TransportType;
 using uvpp::signaling::wire::Packet;
 using uvpp::signaling::wire::PacketType;
 
@@ -58,6 +74,10 @@ using Clock = std::chrono::steady_clock;
 
 struct Options {
   std::string endpoint = "127.0.0.1:7000";
+  /// "tls"（默认，TLS/TCP）或 "quic"。两条路共用除建连与帧格式之外的全部逻辑。
+  std::string transport = "tls";
+  /// ALPN；空 = 按 transport 取默认（tls → "uvpp/1"，quic → "uvpp-signal/1"）。
+  std::string alpn;
   int connections = 100;
   int batch = 16;
   int seconds = 5;
@@ -105,6 +125,12 @@ Options ParseArgs(int argc, char** argv) {
     } else if (std::strcmp(arg, "--warmup-ms") == 0 && next != nullptr) {
       options.warmup_ms = std::atoi(next);
       ++i;
+    } else if (std::strcmp(arg, "--transport") == 0 && next != nullptr) {
+      options.transport = next;
+      ++i;
+    } else if (std::strcmp(arg, "--alpn") == 0 && next != nullptr) {
+      options.alpn = next;
+      ++i;
     } else if (std::strcmp(arg, "--json") == 0) {
       options.json = true;
     } else if (std::strcmp(arg, "--help") == 0) {
@@ -112,7 +138,9 @@ Options ParseArgs(int argc, char** argv) {
           "usage: uvppload [--endpoint host:port] [--connections N] [--batch K]\n"
           "                [--seconds S] [--heartbeat-ms MS] [--json]\n"
           "                [--room-size S] [--announces N] [--announce-interval-ms MS]\n"
-          "                [--warmup-ms MS]\n"
+          "                [--warmup-ms MS] [--transport tls|quic] [--alpn S]\n"
+          "  --transport   tls（默认）= TLS/TCP 信令口；quic = QUIC 信令口（需 UVPP_NGTCP2）\n"
+          "  --alpn        ALPN；缺省按 transport 取 uvpp/1 或 uvpp-signal/1\n"
           "  --batch      同时在建的连接数（默认 16）；调大压力更大，调小更平滑\n"
           "  --seconds    注册完成后保持并心跳的时长\n"
           "  --room-size  S>0 时进房间扇出模式：每 S 条连接同处一间（room-<i/S>），\n"
@@ -131,6 +159,14 @@ Options ParseArgs(int argc, char** argv) {
   if (options.announce_interval_ms < 1) options.announce_interval_ms = 1;
   if (options.warmup_ms < 0) options.warmup_ms = 0;
   if (options.room_size == 0) options.announces = 0;
+  if (options.transport != "tls" && options.transport != "quic") {
+    std::fprintf(stderr, "uvppload: --transport must be tls or quic (got %s)\n",
+                 options.transport.c_str());
+    std::exit(2);
+  }
+  if (options.alpn.empty()) {
+    options.alpn = options.transport == "quic" ? "uvpp-signal/1" : "uvpp/1";
+  }
   options.run_id = static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count());
   return options;
@@ -251,8 +287,9 @@ Task<Result<Packet>> ReadPacket(const std::shared_ptr<Stream>& stream, w::FrameD
   }
 }
 
-Task<Result<void>> SendPacket(const std::shared_ptr<Stream>& stream, const Packet& packet) {
-  auto encoded = w::EncodeFramedPacket(w::TransportType::kTlsTcp, packet);
+Task<Result<void>> SendPacket(const std::shared_ptr<Stream>& stream, TransportType framing,
+                              const Packet& packet) {
+  auto encoded = w::EncodeFramedPacket(framing, packet);
   if (!encoded) co_return Error(encoded.error());
   auto written = co_await stream->Write(*encoded);
   if (!written) co_return Error(written.error());
@@ -308,49 +345,203 @@ Task<void> ReaderLoop(std::shared_ptr<Stream> stream, std::shared_ptr<w::FrameDe
   }
 }
 
-/// 一条连接的完整生命周期：建连 → TLS → Handshake → Register → 心跳 → 关闭。
-Task<void> RunOne(const Options& options, uvpp::Endpoint target,
-                  std::shared_ptr<uvpp::TlsContext> context, Stats* stats, int index) {
-  const auto start = Clock::now();
+/// 一条已加密的字节流 + "怎么把它关掉" + "帧要不要长度前缀"。
+///
+/// 只有这三件事在 TLS/TCP 与 QUIC 之间不同：`stream`/`close` 由 `OpenLink` 造，
+/// `framing` 决定 `EncodeFramedPacket` 走 TCP 长度帧还是 QUIC 裸帧。
+struct Link {
+  std::shared_ptr<Stream> stream;
+  TransportType framing = TransportType::kTlsTcp;
+  std::function<void()> close;
+  /// 首段耗时（TCP 建连 / UDP 绑定）与次段耗时（加密握手）。两段分开报不是装饰：
+  /// QUIC 的首段几乎为 0、握手全在次段，混成一列就分不出"内核没排队"和"握手很快"。
+  double connect_ms = 0.0;
+  double secure_ms = 0.0;
+};
 
+/// `OpenLink` 的结果。`stage` 说明失败落在哪一段：0 = 成功，1 = 建连，2 = 加密握手，
+/// 3 = 其它（证书、参数、ALPN 协商等）。压测报告按 stage 分类计数，不再靠猜。
+struct OpenedLink {
+  int stage = 0;
+  int error = 0;
+  Link link;
+};
+
+Task<OpenedLink> OpenTlsLink(const Options& options, uvpp::Endpoint target,
+                             const std::shared_ptr<uvpp::TlsContext>& context) {
+  OpenedLink out;
+  const auto start = Clock::now();
   int error = 0;
   auto socket = uvpp::Tcp::Create(Loop::Current(), &error);
   if (!socket) {
-    stats->tcp_failed.fetch_add(1, std::memory_order_relaxed);
-    stats->finished.fetch_add(1, std::memory_order_relaxed);
-    co_return;
+    out.stage = 1;
+    out.error = error;
+    co_return out;
   }
   auto raw = TcpStream::Create(socket);
   auto connected = co_await uvpp::ConnectTo(socket.get(), target);
   if (!connected) {
-    stats->tcp_failed.fetch_add(1, std::memory_order_relaxed);
-    stats->finished.fetch_add(1, std::memory_order_relaxed);
+    out.stage = 1;
+    out.error = connected.error();
     raw->Close();
-    co_return;
+    co_return out;
   }
-  const auto connected_at = Clock::now();
-  stats->connect.Add(Millis(connected_at - start));
+  out.link.connect_ms = Millis(Clock::now() - start);
 
   // 客户端上下文与证书名都用调用方给的；`verify_peer=false` 时自签证书也能过。
   auto tls = TlsStream::Create(raw, context, &error);
   if (tls == nullptr) {
-    stats->tls_failed.fetch_add(1, std::memory_order_relaxed);
-    stats->finished.fetch_add(1, std::memory_order_relaxed);
+    out.stage = 3;
+    out.error = error;
     raw->Close();
-    co_return;
+    co_return out;
   }
-  auto tls_handshake = co_await tls->Handshake();
-  if (!tls_handshake) {
-    stats->tls_failed.fetch_add(1, std::memory_order_relaxed);
-    stats->finished.fetch_add(1, std::memory_order_relaxed);
+  const auto secure_start = Clock::now();
+  auto handshake = co_await tls->Handshake();
+  if (!handshake) {
+    out.stage = 2;
+    out.error = handshake.error();
     tls->Close();
+    co_return out;
+  }
+  out.link.secure_ms = Millis(Clock::now() - secure_start);
+  out.link.stream = tls;
+  out.link.framing = TransportType::kTlsTcp;
+  out.link.close = [tls]() { tls->Close(); };
+  co_return out;
+}
+
+#if UVPP_HAS_NGTCP2
+/// QUIC 客户端：一条自己的 UDP socket + 一个 `Ngtcp2Backend`（服务端那一侧是
+/// `QuicAccessListener`，两边都靠"0 = 发出去了"的 `QuicSendFn` 约定）。
+///
+/// `Connect()` 只是把 Initial 塞进队列就返回，所以**握手完成只能等 `ready()`**——
+/// 拿 `Connect()` 的返回值当"握上了"会把握手耗时瞒报成入队耗时。
+Task<OpenedLink> OpenQuicLink(const Options& options, uvpp::Endpoint target) {
+  OpenedLink out;
+  const auto start = Clock::now();
+  int error = 0;
+  auto udp = uvpp::Udp::Create(Loop::Current(), &error);
+  if (udp == nullptr) {
+    out.stage = 1;
+    out.error = error;
+    co_return out;
+  }
+  if (const int bound = udp->Bind(uvpp::Endpoint::FromString("0.0.0.0:0")); bound != 0) {
+    out.stage = 1;
+    out.error = bound;
+    co_return out;
+  }
+
+  uvpp::p2p::Ngtcp2Options quic_options;
+  quic_options.alpn = options.alpn;
+  quic_options.verify_peer = false;  // 与 TLS 侧同一口径：压测环境是自签证书
+  quic_options.sni = "localhost";
+  quic_options.local = udp->Local();
+  auto created = uvpp::p2p::Ngtcp2Backend::Create(Loop::Current(), std::move(quic_options));
+  if (!created) {
+    out.stage = 3;
+    out.error = created.error();
+    co_return out;
+  }
+  std::shared_ptr<uvpp::p2p::Ngtcp2Backend> backend = *created;
+
+  uvpp::p2p::QuicBackendContext ctx;
+  ctx.peer = target;
+  ctx.security = uvpp::SecurityMode::kTransportNative;
+  ctx.alpn = options.alpn;
+  ctx.send = [udp](const uvpp::Endpoint& to, std::span<const std::uint8_t> bytes) {
+    const int sent = udp->TrySend(
+        to, std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    return sent < 0 ? sent : 0;  // QuicSendFn：0 = 成功，正数会被后端当 EIO
+  };
+  if (!backend->Attach(std::move(ctx))) {
+    out.stage = 3;
+    out.error = UV_EINVAL;
+    co_return out;
+  }
+  const int recv = udp->RecvStart(
+      [backend](int status, const uvpp::Endpoint& from, std::string_view data) {
+        if (status != 0) return;
+        (void)backend->FeedDatagram(
+            from, std::span<const std::uint8_t>(
+                      reinterpret_cast<const std::uint8_t*>(data.data()), data.size()));
+      });
+  if (recv != 0) {
+    out.stage = 1;
+    out.error = recv;
+    co_return out;
+  }
+  out.link.connect_ms = Millis(Clock::now() - start);
+
+  const auto secure_start = Clock::now();
+  auto connected = co_await backend->Connect(target);
+  if (!connected) {
+    out.stage = 2;
+    out.error = connected.error();
+    backend->Close();
+    udp->RecvStop();
+    co_return out;
+  }
+  const auto deadline = Clock::now() + std::chrono::seconds(10);
+  while (!backend->ready() && Clock::now() < deadline) {
+    co_await uvpp::SleepFor(std::chrono::milliseconds(1));
+  }
+  if (!backend->ready()) {
+    out.stage = 2;
+    out.error = UV_ETIMEDOUT;
+    backend->Close();
+    udp->RecvStop();
+    co_return out;
+  }
+  out.link.secure_ms = Millis(Clock::now() - secure_start);
+  out.link.stream = backend->stream();
+  out.link.framing = TransportType::kQuic;
+  out.link.close = [backend, udp]() {
+    backend->Close();
+    udp->RecvStop();
+  };
+  co_return out;
+}
+#endif  // UVPP_HAS_NGTCP2
+
+Task<OpenedLink> OpenLink(const Options& options, uvpp::Endpoint target,
+                          const std::shared_ptr<uvpp::TlsContext>& context) {
+  if (options.transport == "quic") {
+#if UVPP_HAS_NGTCP2
+    co_return co_await OpenQuicLink(options, target);
+#else
+    OpenedLink out;
+    out.stage = 3;
+    out.error = UV_ENOTSUP;
+    co_return out;
+#endif
+  }
+  co_return co_await OpenTlsLink(options, target, context);
+}
+
+/// 一条连接的完整生命周期：建连 → TLS → Handshake → Register → 心跳 → 关闭。
+Task<void> RunOne(const Options& options, uvpp::Endpoint target,
+                  std::shared_ptr<uvpp::TlsContext> context, Stats* stats, int index) {
+  auto opened = co_await OpenLink(options, target, context);
+  if (opened.stage != 0) {
+    // 1 = 建连，2 = 加密握手，3 = 证书/参数/ALPN。分三档而不是"失败"一个数，是因为
+    // 这三档指向完全不同的东西：内核排队、密码学、配置。
+    if (opened.stage == 1) {
+      stats->tcp_failed.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      stats->tls_failed.fetch_add(1, std::memory_order_relaxed);
+    }
+    stats->finished.fetch_add(1, std::memory_order_relaxed);
     co_return;
   }
-  const auto tls_at = Clock::now();
-  stats->tls.Add(Millis(tls_at - connected_at));
+  Link link = std::move(opened.link);
+  const auto secure_at = Clock::now();
+  stats->connect.Add(link.connect_ms);
+  stats->tls.Add(link.secure_ms);
 
-  std::shared_ptr<Stream> stream = tls;
-  auto decoder = std::make_shared<w::FrameDecoder>(w::TransportType::kTlsTcp);
+  std::shared_ptr<Stream> stream = link.stream;
+  auto decoder = std::make_shared<w::FrameDecoder>(link.framing);
 
   w::HandshakeRequest handshake;
   handshake.client_version = static_cast<std::uint32_t>(UVPP_VERSION_MAJOR * 10000 +
@@ -369,17 +560,17 @@ Task<void> RunOne(const Options& options, uvpp::Endpoint target,
   if (!handshake_payload) {
     stats->handshake_failed.fetch_add(1, std::memory_order_relaxed);
     stats->finished.fetch_add(1, std::memory_order_relaxed);
-    tls->Close();
+    link.close();
     co_return;
   }
   Packet handshake_packet =
       BasePacket(PacketType::kHandshakeRequest, "hs-" + std::to_string(index), 1);
   handshake_packet.payload = *handshake_payload;
-  auto sent = co_await SendPacket(stream, handshake_packet);
+  auto sent = co_await SendPacket(stream, link.framing, handshake_packet);
   if (!sent) {
     stats->handshake_failed.fetch_add(1, std::memory_order_relaxed);
     stats->finished.fetch_add(1, std::memory_order_relaxed);
-    tls->Close();
+    link.close();
     co_return;
   }
   // 只关心"有没有回包、多久回来"：内容由服务端决定，压测不解析。
@@ -387,7 +578,7 @@ Task<void> RunOne(const Options& options, uvpp::Endpoint target,
   if (!handshake_reply || handshake_reply->header.type != PacketType::kHandshakeResponse) {
     stats->handshake_failed.fetch_add(1, std::memory_order_relaxed);
     stats->finished.fetch_add(1, std::memory_order_relaxed);
-    tls->Close();
+    link.close();
     co_return;
   }
 
@@ -409,27 +600,27 @@ Task<void> RunOne(const Options& options, uvpp::Endpoint target,
   if (!register_payload) {
     stats->register_failed.fetch_add(1, std::memory_order_relaxed);
     stats->finished.fetch_add(1, std::memory_order_relaxed);
-    tls->Close();
+    link.close();
     co_return;
   }
   Packet register_packet =
       BasePacket(PacketType::kRegisterRequest, "reg-" + std::to_string(index), 2);
   register_packet.payload = *register_payload;
-  auto register_sent = co_await SendPacket(stream, register_packet);
+  auto register_sent = co_await SendPacket(stream, link.framing, register_packet);
   if (!register_sent) {
     stats->register_failed.fetch_add(1, std::memory_order_relaxed);
     stats->finished.fetch_add(1, std::memory_order_relaxed);
-    tls->Close();
+    link.close();
     co_return;
   }
   auto register_reply = co_await ReadPacket(stream, decoder.get(), std::chrono::seconds(10));
   if (!register_reply || register_reply->header.type != PacketType::kRegisterResponse) {
     stats->register_failed.fetch_add(1, std::memory_order_relaxed);
     stats->finished.fetch_add(1, std::memory_order_relaxed);
-    tls->Close();
+    link.close();
     co_return;
   }
-  stats->register_ms.Add(Millis(Clock::now() - tls_at));
+  stats->register_ms.Add(Millis(Clock::now() - secure_at));
   stats->registered.fetch_add(1, std::memory_order_relaxed);
 
   // 房间模式：注册完先进房，进房 Ack 拿到"房间里有几个人"（房间号固定为 room-<i/S>）。
@@ -440,11 +631,11 @@ Task<void> RunOne(const Options& options, uvpp::Endpoint target,
     Packet join = TenantPacketFor(options, index, "room.join", tenant_seq,
                                   "rj-" + std::to_string(index), packet_id++);
     ++tenant_seq;
-    auto joined = co_await SendPacket(stream, join);
+    auto joined = co_await SendPacket(stream, link.framing, join);
     if (!joined) {
       stats->room_join_failed.fetch_add(1, std::memory_order_relaxed);
       stats->finished.fetch_add(1, std::memory_order_relaxed);
-      tls->Close();
+      link.close();
       co_return;
     }
     bool acked = false;
@@ -466,13 +657,13 @@ Task<void> RunOne(const Options& options, uvpp::Endpoint target,
       std::uint32_t wait_ms = error->retry_after_ms == 0 ? 50 : error->retry_after_ms;
       if (wait_ms > 1000) wait_ms = 1000;
       co_await uvpp::SleepFor(std::chrono::milliseconds(wait_ms));
-      auto resent = co_await SendPacket(stream, join);
+      auto resent = co_await SendPacket(stream, link.framing, join);
       if (!resent) break;
     }
     if (!acked) {
       stats->room_join_failed.fetch_add(1, std::memory_order_relaxed);
       stats->finished.fetch_add(1, std::memory_order_relaxed);
-      tls->Close();
+      link.close();
       co_return;
     }
     stats->room_joined.fetch_add(1, std::memory_order_relaxed);
@@ -510,7 +701,7 @@ Task<void> RunOne(const Options& options, uvpp::Endpoint target,
           BasePacket(PacketType::kHeartbeatRequest, "hb-" + std::to_string(packet_id), packet_id);
       heartbeat_packet.payload = heartbeat_payload ? *heartbeat_payload : std::string();
       ++packet_id;
-      auto heartbeat_sent = co_await SendPacket(stream, heartbeat_packet);
+      auto heartbeat_sent = co_await SendPacket(stream, link.framing, heartbeat_packet);
       if (!heartbeat_sent) {
         stats->heartbeat_failed.fetch_add(1, std::memory_order_relaxed);
         break;
@@ -522,7 +713,7 @@ Task<void> RunOne(const Options& options, uvpp::Endpoint target,
                                         "ann-" + std::to_string(packet_id), packet_id);
       ++tenant_seq;
       ++packet_id;
-      auto sent_announce = co_await SendPacket(stream, announce);
+      auto sent_announce = co_await SendPacket(stream, link.framing, announce);
       if (!sent_announce) {
         stats->announce_failed.fetch_add(1, std::memory_order_relaxed);
         break;
@@ -541,7 +732,7 @@ Task<void> RunOne(const Options& options, uvpp::Endpoint target,
   }
 
   hold->stop = 1;
-  tls->Close();
+  link.close();
   for (int i = 0; i < 100 && hold->reader_done.load() == 0; ++i) {
     co_await uvpp::SleepFor(std::chrono::milliseconds(1));
   }
@@ -554,7 +745,7 @@ void PrintReport(const Options& options, const Stats& stats, double wall_ms) {
                        stats.handshake_failed.load() + stats.register_failed.load();
   if (options.json) {
     std::printf(
-        "{\"connections\":%d,\"registered\":%zu,\"failures\":%d,"
+        "{\"transport\":\"%s\",\"connections\":%d,\"registered\":%zu,\"failures\":%d,"
         "\"tcp_failed\":%d,\"tls_failed\":%d,\"handshake_failed\":%d,\"register_failed\":%d,"
         "\"heartbeats\":%d,\"heartbeat_failed\":%d,\"wall_ms\":%.1f,"
         "\"room_size\":%d,\"room_joined\":%d,\"room_join_failed\":%d,"
@@ -564,7 +755,8 @@ void PrintReport(const Options& options, const Stats& stats, double wall_ms) {
         "\"connect_ms\":{\"p50\":%.2f,\"p95\":%.2f,\"p99\":%.2f,\"max\":%.2f},"
         "\"tls_ms\":{\"p50\":%.2f,\"p95\":%.2f,\"p99\":%.2f,\"max\":%.2f},"
         "\"register_ms\":{\"p50\":%.2f,\"p95\":%.2f,\"p99\":%.2f,\"max\":%.2f}}\n",
-        options.connections, stats.register_ms.Count(), failures, stats.tcp_failed.load(),
+        options.transport.c_str(), options.connections, stats.register_ms.Count(), failures,
+        stats.tcp_failed.load(),
         stats.tls_failed.load(), stats.handshake_failed.load(), stats.register_failed.load(),
         stats.heartbeats.load(), stats.heartbeat_failed.load(), wall_ms, options.room_size,
         stats.room_joined.load(), stats.room_join_failed.load(), stats.announce_sent.load(),
@@ -580,8 +772,9 @@ void PrintReport(const Options& options, const Stats& stats, double wall_ms) {
     return;
   }
 
-  std::printf("uvppload: %d connection(s) to %s, %d registered, %d failed\n", options.connections,
-              options.endpoint.c_str(), static_cast<int>(stats.register_ms.Count()), failures);
+  std::printf("uvppload: %d connection(s) to %s over %s, %d registered, %d failed\n",
+              options.connections, options.endpoint.c_str(), options.transport.c_str(),
+              static_cast<int>(stats.register_ms.Count()), failures);
   if (failures != 0) {
     std::printf("  failures: tcp %d / tls %d / handshake %d / register %d\n",
                 stats.tcp_failed.load(), stats.tls_failed.load(), stats.handshake_failed.load(),
@@ -629,15 +822,26 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  uvpp::TlsOptions tls_options;
-  tls_options.role = uvpp::TlsRole::kClient;
-  tls_options.verify_peer = false;  // 压测环境是自签证书，验链只会制造噪声
-  tls_options.server_name = "localhost";
-  tls_options.alpn_protocols = {"uvpp/1"};
-  auto context = uvpp::TlsContext::Create(tls_options, &error);
-  if (context == nullptr) {
-    std::fprintf(stderr, "uvppload: tls context: %s\n", uvpp::StrError(error).c_str());
-    return 1;
+  // QUIC 的身份校验走 ngtcp2/picotls 自己的 PEM 路径，不需要（也不需要能建）TlsContext。
+  std::shared_ptr<uvpp::TlsContext> context;
+  if (options.transport == "quic") {
+#if !UVPP_HAS_NGTCP2
+    std::fprintf(stderr,
+                 "uvppload: this binary was built without UVPP_NGTCP2, --transport quic is "
+                 "unavailable (rebuild with -DUVPP_NGTCP2=ON)\n");
+    return 2;
+#endif
+  } else {
+    uvpp::TlsOptions tls_options;
+    tls_options.role = uvpp::TlsRole::kClient;
+    tls_options.verify_peer = false;  // 压测环境是自签证书，验链只会制造噪声
+    tls_options.server_name = "localhost";
+    tls_options.alpn_protocols = {options.alpn};
+    context = uvpp::TlsContext::Create(tls_options, &error);
+    if (context == nullptr) {
+      std::fprintf(stderr, "uvppload: tls context: %s\n", uvpp::StrError(error).c_str());
+      return 1;
+    }
   }
 
   auto stats = std::make_shared<Stats>();
