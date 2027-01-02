@@ -1,3 +1,32 @@
+## 7.24.20 — 2027-01-02
+
+### 竞速冠军要真的承载场景：`--race-hold`，以及把"注册之后"抽成一个协程
+
+`--race-endpoint` 上一片只会"比完就关"，回答不了真正的问题：**竞速选出来的那条连接，能不能
+跑完整套场景**。这一片让冠军继续往下走，并顺手把 `RunOne` 里"注册之后"的那一长段抽出来，
+让直连与竞速冠军跑的是同一段代码——否则两边的房间数字没有可比性。
+
+- `RunRegisteredSession(options, Link, stats, index)`：进房 → 暖场 → 心跳 → announce → 保持期
+  → 收尾，独立成一个协程。`RunOne` 现在只剩"建连 → TLS → Handshake → Register"加上一句
+  `co_await RunRegisteredSession(...)`。
+- `MakeChampionLink(RaceResult)`：把冠军变成一个 `Link`。三件事必须一起搬——流、帧格式（由
+  `connection.kind` 决定）、收尾顺序（先 `Keepalive::Stop()` 再 `Stream::Close()`）；`t1/t2`
+  直接映射到 `connect_ms/secure_ms`，两份报告口径一致。
+- `--race-hold`：一条连接只比一次，冠军上跑完整段场景，时长由 `--seconds` 决定；报告先打竞速
+  分布，再打场景报告（同一份 `PrintReport`），退出码合并两边的失败。
+- 实测（环回、2 vCPU、`uvppd --rooms --room-max-members 8`、4 连接 / 4 人房 / 3 条 announce）：
+  4 条竞速全部由 QUIC 夺冠（`race_ms` p50 28 ms，其中 t1 19 / t2 12；TLS 那一列 p50 32 / p95 56）；
+  冠军上 4/4 注册、4/4 进房、3 条 announce 全部 ack、扇出送达 **9 帧**（3 条 × 3 个接收者）、
+  `decode failed 0`、`fanout p50 0.66 ms`，`failed 0`。
+- **服务端计数对账**（同一轮跑的 `/metrics`）：`uvppd_quic_connections_created 4 / ready 4 /
+  accepted 4 / closed 4`、`rejected_* 全 0`、`handshake_timeouts 0`、`uvppd_room_joins 4`。
+  4 条竞速 = 4 条 QUIC 连接，且**关流后全部被服务端收回**（closed 追上 created，说明
+  `DialedQuicStream` 的"流/连接/socket 同寿命"在真进程里成立）。
+- **口径提醒**：同一时刻 `uvppd_rooms 0` / `room_members 0` 而 `room_leaves 0`——断开清理走的是
+  连接关闭那条路，不是显式退房。所以 `room_joins - room_leaves` **不是**在线人数，`room_members`
+  才是；拿前者做告警会永远报"没人退房"。
+- 全量：默认树 **1439 / 0**、Redis 树 **1564 / 0**、`UVPP_NGTCP2=ON` 树 **1456 / 0**。
+
 ## 7.24.19 — 2027-01-02
 
 ### `uvppload --race-endpoint`：让 `race_ms` 第一次由真进程产出，顺手抓到 SIGPIPE 杀掉 uvppd

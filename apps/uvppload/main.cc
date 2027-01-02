@@ -102,6 +102,9 @@ struct Options {
   /// `--race-endpoint`（可重复）：非空时进竞速模式。每项形如 `tls://host:port` 或
   /// `quic://host:port`，同一批候选一次交给 `RaceClient`，只量 race_ms，不跑场景。
   std::vector<std::string> race_endpoints;
+  /// `--race-hold`：竞速赢下冠军后，在冠军连接上继续跑注册后的场景（进房/心跳/announce/
+  /// 保持期），而不是一条接一条地只比冠军。这样"竞速选出来的连接能不能承载场景"才有答案。
+  bool race_hold = false;
 };
 
 Options ParseArgs(int argc, char** argv) {
@@ -146,6 +149,8 @@ Options ParseArgs(int argc, char** argv) {
     } else if (std::strcmp(arg, "--race-endpoint") == 0 && next != nullptr) {
       options.race_endpoints.emplace_back(next);
       ++i;
+    } else if (std::strcmp(arg, "--race-hold") == 0) {
+      options.race_hold = true;
     } else if (std::strcmp(arg, "--json") == 0) {
       options.json = true;
     } else if (std::strcmp(arg, "--help") == 0) {
@@ -163,7 +168,9 @@ Options ParseArgs(int argc, char** argv) {
           "               房间第 0 号成员按 --announce-interval-ms 发 --announces 条 room.fanout\n"
           "  --warmup-ms  注册完成后等这么久再开始 announce（给同房间成员进房的时间）\n"
           "  --race-endpoint  可重复。给了就进竞速模式：同一批候选交给 RaceClient 抢冠军\n"
-          "               （TLS/TCP 与 QUIC 同场），只报 race_ms 分布与各传输胜率，不跑场景\n");
+          "               （TLS/TCP 与 QUIC 同场），只报 race_ms 分布与各传输胜率，不跑场景\n"
+          "  --race-hold   竞速赢下冠军后，在冠军连接上继续跑场景（进房/心跳/announce/保持）\n"
+          "               ，时段由 --seconds 决定；不给则一条接一条地只比冠军\n");
       std::exit(0);
     }
   }
@@ -538,109 +545,14 @@ Task<OpenedLink> OpenLink(const Options& options, uvpp::Endpoint target,
   co_return co_await OpenTlsLink(options, target, context);
 }
 
-/// 一条连接的完整生命周期：建连 → TLS → Handshake → Register → 心跳 → 关闭。
-Task<void> RunOne(const Options& options, uvpp::Endpoint target,
-                  std::shared_ptr<uvpp::TlsContext> context, Stats* stats, int index) {
-  auto opened = co_await OpenLink(options, target, context);
-  if (opened.stage != 0) {
-    // 1 = 建连，2 = 加密握手，3 = 证书/参数/ALPN。分三档而不是"失败"一个数，是因为
-    // 这三档指向完全不同的东西：内核排队、密码学、配置。
-    if (opened.stage == 1) {
-      stats->tcp_failed.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      stats->tls_failed.fetch_add(1, std::memory_order_relaxed);
-    }
-    stats->finished.fetch_add(1, std::memory_order_relaxed);
-    co_return;
-  }
-  Link link = std::move(opened.link);
-  const auto secure_at = Clock::now();
-  stats->connect.Add(link.connect_ms);
-  stats->tls.Add(link.secure_ms);
-
+/// 注册成功之后的一切：进房 → 暖场 → 心跳 → announce → 保持期 → 收尾。
+///
+/// 单独成一个协程，是因为"连接怎么来的"有两种：直连（`OpenLink`）与竞速冠军
+/// （`RaceClient`）。两条路在这一段之后完全一样，抽出来才能保证竞速冠军上跑的场景和
+/// 直连跑的是**同一段代码**——否则比出来的房间数字没有可比性。
+Task<void> RunRegisteredSession(const Options& options, Link link, Stats* stats, int index) {
   std::shared_ptr<Stream> stream = link.stream;
   auto decoder = std::make_shared<w::FrameDecoder>(link.framing);
-
-  w::HandshakeRequest handshake;
-  handshake.client_version = static_cast<std::uint32_t>(UVPP_VERSION_MAJOR * 10000 +
-                                                        UVPP_VERSION_MINOR * 100 + UVPP_VERSION_PATCH);
-  handshake.platform = "linux";
-  // 每一轮用一套全新的设备/注册标识：服务端的 peer 身份由 `client_register_id` 派生，
-  // 标识不变就会撞上**上一轮**遗留的序号窗口（`seq` 已经推进过），本轮包被当重复回放。
-  handshake.device_id = "load-" + std::to_string(options.run_id) + "-" + std::to_string(index);
-  handshake.supported_transports = 1u | 2u | 4u;
-  handshake.network_type = "wifi";
-  handshake.client_time_ms = static_cast<std::uint64_t>(
-      std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count());
-  handshake.nonce = "load-nonce-" + std::to_string(index);
-
-  auto handshake_payload = w::EncodeHandshakeRequest(handshake);
-  if (!handshake_payload) {
-    stats->handshake_failed.fetch_add(1, std::memory_order_relaxed);
-    stats->finished.fetch_add(1, std::memory_order_relaxed);
-    link.close();
-    co_return;
-  }
-  Packet handshake_packet =
-      BasePacket(PacketType::kHandshakeRequest, "hs-" + std::to_string(index), 1);
-  handshake_packet.payload = *handshake_payload;
-  auto sent = co_await SendPacket(stream, link.framing, handshake_packet);
-  if (!sent) {
-    stats->handshake_failed.fetch_add(1, std::memory_order_relaxed);
-    stats->finished.fetch_add(1, std::memory_order_relaxed);
-    link.close();
-    co_return;
-  }
-  // 只关心"有没有回包、多久回来"：内容由服务端决定，压测不解析。
-  auto handshake_reply = co_await ReadPacket(stream, decoder.get(), std::chrono::seconds(10));
-  if (!handshake_reply || handshake_reply->header.type != PacketType::kHandshakeResponse) {
-    stats->handshake_failed.fetch_add(1, std::memory_order_relaxed);
-    stats->finished.fetch_add(1, std::memory_order_relaxed);
-    link.close();
-    co_return;
-  }
-
-  // 空 peer_id + 长期凭证：让服务端按"首次注册"分配 peer（等价于线上新设备首启）。
-  w::RegisterRequest register_request;
-  register_request.peer_id.clear();
-  register_request.credential = "load-credential";
-  register_request.session_token.clear();
-  register_request.last_seq = 0;
-  register_request.client_register_id =
-      "load-" + std::to_string(options.run_id) + "-" + std::to_string(index);
-  register_request.client_version = handshake.client_version;
-  register_request.platform = "linux";
-  register_request.region = "local";
-  register_request.isp = "test";
-  register_request.device_id = handshake.device_id;
-
-  auto register_payload = w::EncodeRegisterRequest(register_request);
-  if (!register_payload) {
-    stats->register_failed.fetch_add(1, std::memory_order_relaxed);
-    stats->finished.fetch_add(1, std::memory_order_relaxed);
-    link.close();
-    co_return;
-  }
-  Packet register_packet =
-      BasePacket(PacketType::kRegisterRequest, "reg-" + std::to_string(index), 2);
-  register_packet.payload = *register_payload;
-  auto register_sent = co_await SendPacket(stream, link.framing, register_packet);
-  if (!register_sent) {
-    stats->register_failed.fetch_add(1, std::memory_order_relaxed);
-    stats->finished.fetch_add(1, std::memory_order_relaxed);
-    link.close();
-    co_return;
-  }
-  auto register_reply = co_await ReadPacket(stream, decoder.get(), std::chrono::seconds(10));
-  if (!register_reply || register_reply->header.type != PacketType::kRegisterResponse) {
-    stats->register_failed.fetch_add(1, std::memory_order_relaxed);
-    stats->finished.fetch_add(1, std::memory_order_relaxed);
-    link.close();
-    co_return;
-  }
-  stats->register_ms.Add(Millis(Clock::now() - secure_at));
-  stats->registered.fetch_add(1, std::memory_order_relaxed);
-
   // 房间模式：注册完先进房，进房 Ack 拿到"房间里有几个人"（房间号固定为 room-<i/S>）。
   const bool room_mode = options.room_size > 0;
   std::uint64_t tenant_seq = 1;
@@ -758,6 +670,113 @@ Task<void> RunOne(const Options& options, uvpp::Endpoint target,
   co_return;
 }
 
+/// 一条连接的完整生命周期：建连 → TLS → Handshake → Register → 心跳 → 关闭。
+Task<void> RunOne(const Options& options, uvpp::Endpoint target,
+                  std::shared_ptr<uvpp::TlsContext> context, Stats* stats, int index) {
+  auto opened = co_await OpenLink(options, target, context);
+  if (opened.stage != 0) {
+    // 1 = 建连，2 = 加密握手，3 = 证书/参数/ALPN。分三档而不是"失败"一个数，是因为
+    // 这三档指向完全不同的东西：内核排队、密码学、配置。
+    if (opened.stage == 1) {
+      stats->tcp_failed.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      stats->tls_failed.fetch_add(1, std::memory_order_relaxed);
+    }
+    stats->finished.fetch_add(1, std::memory_order_relaxed);
+    co_return;
+  }
+  Link link = std::move(opened.link);
+  const auto secure_at = Clock::now();
+  stats->connect.Add(link.connect_ms);
+  stats->tls.Add(link.secure_ms);
+
+  std::shared_ptr<Stream> stream = link.stream;
+  auto decoder = std::make_shared<w::FrameDecoder>(link.framing);
+
+  w::HandshakeRequest handshake;
+  handshake.client_version = static_cast<std::uint32_t>(UVPP_VERSION_MAJOR * 10000 +
+                                                        UVPP_VERSION_MINOR * 100 + UVPP_VERSION_PATCH);
+  handshake.platform = "linux";
+  // 每一轮用一套全新的设备/注册标识：服务端的 peer 身份由 `client_register_id` 派生，
+  // 标识不变就会撞上**上一轮**遗留的序号窗口（`seq` 已经推进过），本轮包被当重复回放。
+  handshake.device_id = "load-" + std::to_string(options.run_id) + "-" + std::to_string(index);
+  handshake.supported_transports = 1u | 2u | 4u;
+  handshake.network_type = "wifi";
+  handshake.client_time_ms = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count());
+  handshake.nonce = "load-nonce-" + std::to_string(index);
+
+  auto handshake_payload = w::EncodeHandshakeRequest(handshake);
+  if (!handshake_payload) {
+    stats->handshake_failed.fetch_add(1, std::memory_order_relaxed);
+    stats->finished.fetch_add(1, std::memory_order_relaxed);
+    link.close();
+    co_return;
+  }
+  Packet handshake_packet =
+      BasePacket(PacketType::kHandshakeRequest, "hs-" + std::to_string(index), 1);
+  handshake_packet.payload = *handshake_payload;
+  auto sent = co_await SendPacket(stream, link.framing, handshake_packet);
+  if (!sent) {
+    stats->handshake_failed.fetch_add(1, std::memory_order_relaxed);
+    stats->finished.fetch_add(1, std::memory_order_relaxed);
+    link.close();
+    co_return;
+  }
+  // 只关心"有没有回包、多久回来"：内容由服务端决定，压测不解析。
+  auto handshake_reply = co_await ReadPacket(stream, decoder.get(), std::chrono::seconds(10));
+  if (!handshake_reply || handshake_reply->header.type != PacketType::kHandshakeResponse) {
+    stats->handshake_failed.fetch_add(1, std::memory_order_relaxed);
+    stats->finished.fetch_add(1, std::memory_order_relaxed);
+    link.close();
+    co_return;
+  }
+
+  // 空 peer_id + 长期凭证：让服务端按"首次注册"分配 peer（等价于线上新设备首启）。
+  w::RegisterRequest register_request;
+  register_request.peer_id.clear();
+  register_request.credential = "load-credential";
+  register_request.session_token.clear();
+  register_request.last_seq = 0;
+  register_request.client_register_id =
+      "load-" + std::to_string(options.run_id) + "-" + std::to_string(index);
+  register_request.client_version = handshake.client_version;
+  register_request.platform = "linux";
+  register_request.region = "local";
+  register_request.isp = "test";
+  register_request.device_id = handshake.device_id;
+
+  auto register_payload = w::EncodeRegisterRequest(register_request);
+  if (!register_payload) {
+    stats->register_failed.fetch_add(1, std::memory_order_relaxed);
+    stats->finished.fetch_add(1, std::memory_order_relaxed);
+    link.close();
+    co_return;
+  }
+  Packet register_packet =
+      BasePacket(PacketType::kRegisterRequest, "reg-" + std::to_string(index), 2);
+  register_packet.payload = *register_payload;
+  auto register_sent = co_await SendPacket(stream, link.framing, register_packet);
+  if (!register_sent) {
+    stats->register_failed.fetch_add(1, std::memory_order_relaxed);
+    stats->finished.fetch_add(1, std::memory_order_relaxed);
+    link.close();
+    co_return;
+  }
+  auto register_reply = co_await ReadPacket(stream, decoder.get(), std::chrono::seconds(10));
+  if (!register_reply || register_reply->header.type != PacketType::kRegisterResponse) {
+    stats->register_failed.fetch_add(1, std::memory_order_relaxed);
+    stats->finished.fetch_add(1, std::memory_order_relaxed);
+    link.close();
+    co_return;
+  }
+  stats->register_ms.Add(Millis(Clock::now() - secure_at));
+  stats->registered.fetch_add(1, std::memory_order_relaxed);
+
+  co_await RunRegisteredSession(options, std::move(link), stats, index);
+  co_return;
+}
+
 
 #if UVPP_HAS_P2P_NEGOTIATION
 // ---------------------------------------------------------------------------
@@ -821,11 +840,32 @@ bool ParseRaceCandidate(const std::string& spec, const std::string& default_alpn
   return false;
 }
 
+/// 把竞速冠军变成一个 `Link`，好让注册后的场景跑在**竞速选出来的**那条连接上。
+///
+/// 三件事必须一起搬：流、帧格式（由传输决定）、以及"关掉它"的收尾顺序（先停 Keepalive
+/// 再关流）。`t1/t2` 直接映射到 `connect_ms/secure_ms`，这样两份报告的口径一致。
+Link MakeChampionLink(const uvpp::signaling::RaceResult& result) {
+  Link link;
+  link.stream = result.connection.stream;
+  link.framing = result.connection.kind == uvpp::signaling::TransportKind::kQuic
+                     ? TransportType::kQuic
+                     : TransportType::kTlsTcp;
+  link.connect_ms = static_cast<double>(result.metrics.t1_ms);
+  link.secure_ms = static_cast<double>(result.metrics.t2_ms);
+  std::shared_ptr<uvpp::signaling::Keepalive> keepalive = result.connection.keepalive;
+  std::shared_ptr<Stream> stream = result.connection.stream;
+  link.close = [keepalive, stream]() {
+    if (keepalive) keepalive->Stop();
+    if (stream) stream->Close();
+  };
+  return link;
+}
+
 /// 一轮竞速：拨 + Handshake 抢冠军，冠军再 Register。默认 handshake/register 用的就是
 /// L1 的真实 wire 协议，所以这里不自己拼包——自己再实现一份，量到的就不是线上那条路了。
 Task<void> RunRaceRound(uvpp::signaling::RaceClient& client, const Options& options,
                         const std::vector<uvpp::signaling::RaceCandidate>& candidates,
-                        RaceStats* stats, int index, int round) {
+                        RaceStats* stats, Stats* pipeline, int index, int round) {
   w::RegisterRequest request;
   // 空 peer_id + 长期凭证 = 服务端当"新设备首启"分配 peer；标识每轮都换，否则会撞上
   // 上一轮遗留的 seq 窗口（和 RunOne 里那段注释同一个坑）。
@@ -894,6 +934,15 @@ Task<void> RunRaceRound(uvpp::signaling::RaceClient& client, const Options& opti
         break;
     }
   }
+  if (options.race_hold) {
+    // 冠军连接上继续跑场景。`connect_ms/secure_ms` 取自 t1/t2，和直连模式同一口径。
+    pipeline->connect.Add(static_cast<double>(metrics.t1_ms));
+    pipeline->tls.Add(static_cast<double>(metrics.t2_ms));
+    pipeline->register_ms.Add(static_cast<double>(metrics.t3_ms));
+    pipeline->registered.fetch_add(1, std::memory_order_relaxed);
+    co_await RunRegisteredSession(options, MakeChampionLink(*raced), pipeline, index);
+    co_return;
+  }
   // 收尾顺序：先停 Keepalive 再关流。反过来的话 keepalive 醒过来看到的是已关的流，
   // 会把"我自己关的"记成一次超时。
   if (raced->connection.keepalive) raced->connection.keepalive->Stop();
@@ -903,13 +952,17 @@ Task<void> RunRaceRound(uvpp::signaling::RaceClient& client, const Options& opti
 
 Task<void> RaceLoop(std::shared_ptr<uvpp::signaling::RaceClient> client, Options options,
                     std::vector<uvpp::signaling::RaceCandidate> candidates, RaceStats* stats,
-                    int index, std::chrono::steady_clock::time_point deadline) {
+                    Stats* pipeline, int index, std::chrono::steady_clock::time_point deadline) {
   int round = 0;
   while (Clock::now() < deadline) {
-    co_await RunRaceRound(*client, options, candidates, stats, index, round++);
+    co_await RunRaceRound(*client, options, candidates, stats, pipeline, index, round++);
+    // `--race-hold` 下一条连接只比一次：冠军已经跑完整段场景，再比下去就不是压场景了。
+    if (options.race_hold) break;
   }
   co_return;
 }
+
+void PrintReport(const Options& options, const Stats& stats, double wall_ms);
 
 void PrintRaceReport(const Options& options, const RaceStats& stats, double wall_ms) {
   const int successes = stats.successes.load();
@@ -994,13 +1047,24 @@ int RunRaceMode(const Options& options, const std::shared_ptr<Loop>& loop) {
   auto stats = std::make_shared<RaceStats>();
   const auto wall_start = Clock::now();
   const auto deadline = wall_start + std::chrono::seconds(options.seconds);
+  auto pipeline = std::make_shared<Stats>();
   for (int i = 0; i < options.connections; ++i) {
-    (void)Spawn(loop.get(), RaceLoop(client, options, candidates, stats.get(), i, deadline));
+    (void)Spawn(loop.get(),
+                RaceLoop(client, options, candidates, stats.get(), pipeline.get(), i, deadline));
   }
   (void)loop->RunUntilIdle();
   const double wall_ms = Millis(Clock::now() - wall_start);
   PrintRaceReport(options, *stats, wall_ms);
-  return stats->failures.load() == 0 ? 0 : 1;
+  if (options.race_hold) {
+    // 场景那一段照样按直连模式的报告打印：两份数字放一起才能回答"竞速选出来的连接
+    // 跑场景有没有损失"。
+    PrintReport(options, *pipeline, wall_ms);
+  }
+  const int pipeline_failures = pipeline->tcp_failed.load() + pipeline->tls_failed.load() +
+                                pipeline->handshake_failed.load() +
+                                pipeline->register_failed.load() +
+                                pipeline->room_join_failed.load();
+  return (stats->failures.load() == 0 && pipeline_failures == 0) ? 0 : 1;
 }
 #endif  // UVPP_HAS_P2P_NEGOTIATION
 
@@ -1037,7 +1101,9 @@ void PrintReport(const Options& options, const Stats& stats, double wall_ms) {
   }
 
   std::printf("uvppload: %d connection(s) to %s over %s, %d registered, %d failed\n",
-              options.connections, options.endpoint.c_str(), options.transport.c_str(),
+              options.connections,
+              options.race_endpoints.empty() ? options.endpoint.c_str() : "race champion",
+              options.race_endpoints.empty() ? options.transport.c_str() : "race",
               static_cast<int>(stats.register_ms.Count()), failures);
   if (failures != 0) {
     std::printf("  failures: tcp %d / tls %d / handshake %d / register %d\n",

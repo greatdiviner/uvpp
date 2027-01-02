@@ -229,3 +229,21 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/k.pem.key -out /tmp/k.pem
    的意义——不是协议在空载下谁快，而是**负载下谁先退化**。
 
 口径提醒：`race_ms` 只到毫秒，环回上 1~2 ms 的差别大半是计时粒度，不要在小数点上做文章。
+
+## 竞速冠军上的房间扇出（`--race-hold`，v7.24.20）
+
+4 连接、4 人房、3 条 announce、`uvppd --rooms --room-max-members 8`、环回、2 vCPU：
+
+| 项 | 值 |
+| --- | --- |
+| 冠军 | QUIC 4 / TLS 0 |
+| race_ms | p50 28 ms（t1 19 / t2 12） |
+| 落败候选 race_ms | TLS p50 32 ms / p95 56 ms |
+| 注册 / 进房 | 4 / 4，4 / 4 |
+| announce | 3 条，ack 3 |
+| 扇出送达 | 9 帧（3 × 3 接收者），decode failed 0 |
+| 扇出延迟 | p50 0.66 ms / p95 0.70 ms |
+| 服务端计数 | `quic: created 4 / ready 4 / accepted 4 / closed 4`、`rejected_* 0`、`room_joins 4` |
+
+**计数口径**：`room_leaves` 恒为 0 而 `room_members` 也归 0——断开清理走的是连接关闭那条路，
+不是显式退房。所以 `room_joins - room_leaves` 不是在线人数，`room_members` 才是。

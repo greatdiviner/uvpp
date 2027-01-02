@@ -1632,3 +1632,19 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
 - **下一片**：`uvppload --race-endpoint` 与房间场景串起来（在冠军连接上继续 Handshake 之后的
   场景，需要把 `RaceResult.connection` 接到 `RunOne` 的 `Link` 上）；以及 `uvppd` 侧
   `uvppd_quic_*` 在竞速压测下的准入/关闭计数核对。
+
+**L9 第三十二片：竞速冠军承载场景 + 服务端计数对账（v7.24.20）**
+
+- 交付：`RunRegisteredSession` 抽取、`MakeChampionLink`、`--race-hold`、计数对账结论。
+- **"比完就关"回答不了真问题**：竞速的意义是"选一条能用的连接"，所以必须让冠军继续跑进房/
+  心跳/announce。否则竞速只是个排行榜。
+- **抽协程而不是复制代码**：直连与竞速冠军必须跑同一段会话代码，否则两边的房间/扇出数字不可比。
+  `RunOne` 现在只剩前半段，尾巴一句 `co_await RunRegisteredSession(...)`。
+- **冠军 → `Link` 要搬三件一起走**：流、帧格式（`kind` 决定）、收尾顺序（先停 Keepalive 再关流）。
+  少任一件，要么帧解析错位，要么 keepalive 把"自己关的"记成超时。
+- **对账结果**：4 条竞速 = 服务端 `created 4 / ready 4 / accepted 4 / closed 4`，`rejected_* 0`；
+  冠军上 4/4 进房、9 帧扇出、`decode failed 0`、`fanout p50 0.66 ms`。
+- **发现的口径坑**：`room_leaves` 恒 0（断开清理走连接关闭，不是显式退房），所以
+  `room_joins - room_leaves` 不是在线人数。已写进 BENCH 文档，避免运维拿它做告警。
+- **下一片**：`kill -9` 真进程级注入（长尾：进程被强杀后 Redis 里的 `sig:conn`/房间成员多久清干净），
+  以及竞速模式下的 0-RTT 复用（现在每条竞速都是全新握手）。
