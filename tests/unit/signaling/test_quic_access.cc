@@ -1,7 +1,12 @@
 // uvpp - QUIC 接入监听的单测（PLAN-SIGNALING §14.8 落地：信令面 QUIC 监听）。
 //
-// 全程**没有 socket**：两个 ngtcp2 引擎通过彼此的 `Feed`/`send` 互相喂数据报，所以
-// 握手是真的（真 TLS 1.3、真 Initial/Handshake/ACK），但没有任何端口和内核往返。
+// 前三条**没有 socket**：两个 ngtcp2 引擎通过彼此的 `Feed`/`send` 互相喂数据报，握手是
+// 真的（真 TLS 1.3、真 Initial/Handshake/ACK），但没有端口和内核往返。
+//
+// 最后一条 `real_socket_loop_handshake_end_to_end` 把同一套装配放进**真事件循环 + 真 UDP
+// 端口**：`Udp` 收 → `Feed()` → 监听器 → `send` → `Udp::TrySend`，客户端也走真 socket。
+// 它验的正是 `uvppd --quic-listen` 会踩的那条路——包括"timer 由谁驱动"（这里谁都不 Pump，
+// 全靠监听器内部的巡检 timer 与每条连接自己 arm 的 ngtcp2 expiry timer）。
 //
 // 验的是监听层自己那三件事：数据报怎么找到它的连接（CID 路由）、什么时候才把
 // stream 交上去（握手完成，且只交一次）、以及到顶/脏包怎么记账而不停摆。
@@ -14,12 +19,16 @@
 
 #include <uvpp/p2p/ngtcp2_backend.h>
 #include <uvpp/transport/security_profile.h>
+#include <uvpp/core/loop_thread.h>
 #include <uvpp/core/task.h>
+#include <uvpp/transport/udp.h>
 
 #include "test_framework.h"
+#include "../support/test_support.h"
 #include "../support/test_tls_certificate.h"
 
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -299,6 +308,155 @@ UVPP_TEST(quic_access, second_initial_over_the_cap_is_rejected_not_evicted) {
   CHECK_EQ(listener->stats().rejected_over_cap, std::uint64_t{1});
   CHECK_EQ(listener->stats().connections_created, std::uint64_t{1});
   CHECK_EQ(listener->connections(), std::size_t{1});
+}
+
+
+/// 真 socket + 真事件循环：`--quic-listen` 的全部装配（除了命令行旗）都在这里跑一遍。
+///
+/// 关键点：**没有一处调用 `Pump()`**。监听器内部的 100 ms 巡检 timer 与每条连接自己的
+/// ngtcp2 expiry timer 必须足够把握手推到完成，否则进程里就只有 `Feed()` 在推进——
+/// 那是漏了定时器的典型症状（握手能成、数据不能重传）。
+UVPP_TEST(quic_access, real_socket_loop_handshake_end_to_end) {
+  PemFiles pems;
+  uvpp::LoopThread thread("quic-access-socket");
+  CHECK_EQ(thread.Start(), 0);
+
+  auto accepted = std::make_shared<std::atomic<int>>(0);
+  auto accepted_bytes = std::make_shared<std::atomic<int>>(-1);
+  auto accepted_peer_ok = std::make_shared<std::atomic<int>>(0);
+  auto client_ready = std::make_shared<std::atomic<int>>(0);
+  auto connect_failed = std::make_shared<std::atomic<int>>(0);
+  auto server_local = std::make_shared<Endpoint>();
+  auto client_backend = std::make_shared<std::shared_ptr<Ngtcp2Backend>>();
+  auto listener_holder = std::make_shared<std::shared_ptr<QuicAccessListener>>();
+  auto server_udp = std::make_shared<std::shared_ptr<uvpp::Udp>>();
+  auto client_udp = std::make_shared<std::shared_ptr<uvpp::Udp>>();
+
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    uvpp::Loop* loop = thread.loop();
+    int err = 0;
+    auto su = uvpp::Udp::Create(loop, &err);
+    CHECK_TRUE(su != nullptr);
+    if (su == nullptr) return;
+    CHECK_EQ(su->Bind(Endpoint::FromString("127.0.0.1:0")), 0);
+    *server_local = su->Local();
+
+    QuicAccessOptions opts;
+    opts.cert_file = pems.cert;
+    opts.key_file = pems.key;
+    opts.alpn = "uvpp";
+    opts.local = *server_local;
+    auto made = QuicAccessListener::Create(loop, opts,
+        [su](const Endpoint& to, std::span<const std::uint8_t> bytes) {
+          const int sent = su->TrySend(to, std::string_view(
+                                                 reinterpret_cast<const char*>(bytes.data()),
+                                                 bytes.size()));
+          return sent < 0 ? sent : 0;  // QuicSendFn: 0 = 成功，正数会被后端判成 EIO
+        });
+    CHECK_TRUE(made.has_value());
+    if (!made) return;
+    *listener_holder = *made;
+    (*listener_holder)->SetAcceptHandler(
+        [accepted, accepted_bytes, accepted_peer_ok](std::shared_ptr<uvpp::Stream> stream,
+                                                     const Endpoint& from) {
+          accepted->store(1);
+          accepted_peer_ok->store(from.valid() ? 1 : 0);
+          auto ngtcp2_stream = std::dynamic_pointer_cast<uvpp::p2p::Ngtcp2Stream>(stream);
+          accepted_bytes->store(ngtcp2_stream != nullptr
+                                    ? static_cast<int>(ngtcp2_stream->ReadableSize())
+                                    : -1);
+        });
+    const int server_recv = su->RecvStart(
+        [listener = *listener_holder](int status, const Endpoint& from, std::string_view data) {
+          if (status != 0) return;
+          (void)listener->Feed(from, std::span<const std::uint8_t>(
+                                         reinterpret_cast<const std::uint8_t*>(data.data()),
+                                         data.size()));
+        });
+    CHECK_EQ(server_recv, 0);
+    *server_udp = su;
+
+    auto cu = uvpp::Udp::Create(loop, &err);
+    CHECK_TRUE(cu != nullptr);
+    if (cu == nullptr) return;
+    CHECK_EQ(cu->Bind(Endpoint::FromString("127.0.0.1:0")), 0);
+    *client_udp = cu;
+
+    Ngtcp2Options co;
+    co.alpn = "uvpp";
+    co.verify_peer = false;
+    co.local = cu->Local();
+    auto client = Ngtcp2Backend::Create(loop, std::move(co));
+    CHECK_TRUE(client.has_value());
+    if (!client) return;
+    *client_backend = *client;
+    QuicBackendContext ctx;
+    ctx.peer = *server_local;
+    ctx.security = SecurityMode::kTransportNative;
+    ctx.alpn = "uvpp";
+    ctx.send = [cu](const Endpoint& to, std::span<const std::uint8_t> bytes) {
+      const int sent = cu->TrySend(to, std::string_view(
+                                             reinterpret_cast<const char*>(bytes.data()),
+                                             bytes.size()));
+      return sent < 0 ? sent : 0;
+    };
+    CHECK_TRUE((*client_backend)->Attach(std::move(ctx)));
+    const int client_recv = cu->RecvStart(
+        [backend = *client_backend](int status, const Endpoint& from, std::string_view data) {
+          if (status != 0) return;
+          (void)backend->FeedDatagram(
+              from, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(data.data()),
+                                                  data.size()));
+        });
+    CHECK_EQ(client_recv, 0);
+  }));
+
+  // 客户端开口：Connect 是协程，必须在 loop 线程上投出去。
+  thread.RunInLoopSync([&]() {
+    struct Args {
+      std::shared_ptr<std::shared_ptr<Ngtcp2Backend>> backend;
+      Endpoint peer;
+      std::shared_ptr<std::atomic<int>> ready;
+      std::shared_ptr<std::atomic<int>> failed;
+    };
+    auto* args = new Args{client_backend, *server_local, client_ready, connect_failed};
+    (void)uvpp::Spawn(thread.loop(), [](Args* a) -> Task<void> {
+      std::unique_ptr<Args> owned(a);
+      auto connected = co_await (*a->backend)->Connect(a->peer);
+      if (!connected) {
+        std::fprintf(stderr, "[socket] connect failed: %s\n",
+                     uvpp::StrError(connected.error()).c_str());
+        a->failed->store(1);
+        co_return;
+      }
+      a->ready->store(1);
+      // 客户端先开口（信令面就是这样），服务端才有流可交。
+      (void)(*a->backend)->QueueStreamData(0, "hello-sig", false);
+      co_return;
+    }(args));
+  });
+
+  if (!uvpp_test::WaitFor([&]() { return client_ready->load() == 1; }, 5000ms)) {
+    std::fprintf(stderr, "[socket] ready timeout: failed=%d server_in=%llu out=%llu created=%llu\n",
+                 connect_failed->load(),
+                 (unsigned long long)(*listener_holder)->stats().datagrams_in,
+                 (unsigned long long)(*listener_holder)->stats().datagrams_out,
+                 (unsigned long long)(*listener_holder)->stats().connections_created);
+  }
+  CHECK_TRUE(client_ready->load() == 1);
+  CHECK_EQ(connect_failed->load(), 0);
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return accepted->load() == 1; }, 5000ms));
+  CHECK_EQ(accepted_peer_ok->load(), 1);
+  CHECK_EQ(accepted_bytes->load(), 9);
+
+  thread.RunInLoopSync([&]() {
+    if (*listener_holder) (*listener_holder)->Stop("test teardown");
+    if (*client_backend) (*client_backend)->Close();
+    if (*client_udp) (*client_udp)->RecvStop();
+    if (*server_udp) (*server_udp)->RecvStop();
+  });
+  thread.Stop();
+  thread.Join();
 }
 
 }  // namespace

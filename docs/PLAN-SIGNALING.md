@@ -1543,3 +1543,16 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   会被摘出路由表，之后每条合法报文都查不到 CID。现在靠 `Ngtcp2Backend::is_closed()` 判活。
 - **下一片**：把监听器挂到 `uvppd`（`--quic-listen`，与 WSS 并列的第三种客户端入口），
   然后是 QUIC 侧的准入压测与 `uvppload` 上行。
+
+**L9 第二十六片：`--quic-listen` 进程装配（v7.24.14）**
+
+- 交付：`uvppd --quic-listen <ip:port>`（`--config` 里是 `quic_listen`）+ 真 socket 端到端用例
+  + 定时器归属修正 + `QuicSendFn` 返回值约定的坑。
+- **一条 UDP socket 收所有连接**：QUIC 的连接身份在 CID 里、不在端口上，所以"每连接一条 socket"
+  是错的（那还得让对端换端口）。进程里只有一条 socket，分派归监听层。
+- **定时器分两层**：每条连接的 `Ngtcp2Backend` 按 ngtcp2 的 expiry arm 精确 timer（重传/PTO/空闲），
+  监听层只起一个 100 ms 巡检做握手超时与回收。少了前者，进程里丢一个包就再也不会重传。
+- **`QuicSendFn` 回 0 才算成功**：正数是"写了多少字节"，后端判成 `UV_EIO`。`Udp::TrySend()` 的
+  返回值必须在这里归一化。
+- **下一片**：QUIC 侧准入压测与 `uvppload` 上行；再往后是信令面的 `race_ms`（客户端并发抢
+  TCP/QUIC，取先到者）在真 socket 上的验证。

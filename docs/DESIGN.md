@@ -6896,6 +6896,13 @@ ngtcp2 的头文件隔开——换栈是想象，隔离是每天都要用的东�
 `connections_accepted` 一直是 0、`rejected_unroutable` 一直涨，而握手本身完全正常）。现在后端
 暴露 `is_closed()`（就是 `MarkClosed()` 设的那个位），判活只看连接、不看流。
 
+**二点五、定时器分两层，缺一层就"握手能成、数据不重传"。** QUIC 的进展不只在"收到报文时"发生：
+重传要等 PTO 到期、ACK 要等延迟 ACK 计时、空闲要等 idle timeout。所以 `Create(loop, …)` 把 `loop`
+交给每条连接自己的 `Ngtcp2Backend`（它按 `ngtcp2_conn_get_expiry()` arm 一个精确 timer，到点
+`handle_expiry` + `Pump`），监听层只保留一个 100 ms 的巡检 timer 做"握手超时"与"连接回收"——
+那两件事与某个连接的协议时钟无关，只是人容易忘的簿记。没有 `Loop` 时（单测）这两层都不启动，
+行为退化成"调用方 `Pump()` 推进"，与上一片一致。
+
 **三、到顶不挤老连接。** 信令面的老连接往往正在搬房间状态（`room.*` 与 `sig:route` 的一致性
 靠它），把它挤掉换一个新连接，等于用一次 DDoS 换一次"看起来还活着"。新 Initial 到顶直接拒，
 并记 `rejected_over_cap`，让上层的连接数上限与 ops 的告警对得上。

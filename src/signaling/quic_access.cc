@@ -6,6 +6,7 @@
 
 #if UVPP_HAS_NGTCP2
 
+#include <uvpp/core/timer.h>
 #include <uvpp/p2p/ngtcp2_backend.h>
 #include <uvpp/transport/security_profile.h>
 
@@ -88,6 +89,10 @@ struct QuicAccessListener::Impl {
   bool stopped = false;
   std::string stop_reason;
   Stats stats;
+  /// 有 `Loop` 时由它每 100 ms 巡检一次（握手超时 + 连接回收）。
+  /// 重传/ACK/流控的定时不归它管：每条 conn 的 `Ngtcp2Backend` 自己拿着 `loop` 在
+  /// ngtcp2 的 expiry 上 arm 一个精确 timer，这里只做"人会忘"的那两件事。
+  std::shared_ptr<Timer> tick;
 
   ~Impl() = default;
 
@@ -121,7 +126,9 @@ struct QuicAccessListener::Impl {
     be_options.alpn = options.alpn;
     be_options.cc_algo = options.cc_algo;
     be_options.local = options.local;
-    auto made = p2p::Ngtcp2Backend::Create(nullptr, std::move(be_options));
+    // 把 `loop` 交给后端：ngtcp2 的 expiry（重传、PTO、空闲超时）由它自己 arm timer，
+    // 不必等下一次 `Feed()`。没有 `Loop` 时（单测）仍靠调用方 `Pump()` 推进。
+    auto made = p2p::Ngtcp2Backend::Create(loop, std::move(be_options));
     if (!made) return nullptr;
 
     auto conn = std::make_shared<Conn>();
@@ -186,6 +193,8 @@ struct QuicAccessListener::Impl {
     }
   }
 
+  void Tick();
+
   void CheckTimeouts() {
     if (options.handshake_timeout.count() <= 0) return;
     const auto now = std::chrono::steady_clock::now();
@@ -223,6 +232,16 @@ Result<std::shared_ptr<QuicAccessListener>> QuicAccessListener::Create(
   if (options.max_connections == 0) return Error(UV_EINVAL);
   auto listener = std::shared_ptr<QuicAccessListener>(
       new QuicAccessListener(loop, std::move(options), std::move(send)));
+  if (loop != nullptr) {
+    int timer_error = 0;
+    auto tick = Timer::Create(loop, &timer_error);
+    if (tick != nullptr) {
+      Impl* raw = listener->impl_.get();
+      tick->Start(std::chrono::milliseconds(100), std::chrono::milliseconds(100),
+                  [raw]() { raw->Tick(); });
+      listener->impl_->tick = std::move(tick);
+    }
+  }
   return listener;
 }
 
@@ -290,8 +309,10 @@ int QuicAccessListener::Feed(const Endpoint& from, std::span<const std::uint8_t>
   return rc;
 }
 
-void QuicAccessListener::Pump() {
-  Impl& d = *impl_;
+void QuicAccessListener::Pump() { impl_->Tick(); }
+
+void QuicAccessListener::Impl::Tick() {
+  Impl& d = *this;
   if (d.stopped) return;
   // 先推进所有连接（重传、ACK、流控），再判握手与存活：`Pump()` 期间 ready 可能刚翻真。
   for (const auto& conn : d.conns) {
@@ -309,6 +330,7 @@ void QuicAccessListener::Stop(std::string reason) noexcept {
   if (d.stopped) return;
   d.stopped = true;
   d.stop_reason = std::move(reason);
+  if (d.tick) d.tick->Stop();
   for (const auto& conn : d.conns) {
     if (conn->closed) continue;
     conn->backend->Close();

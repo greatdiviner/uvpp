@@ -7,15 +7,20 @@
 //   uvppd --node-id sig-xa-01 --listen 0.0.0.0:8443 --cert server.pem --key server.key \
 //         --admin-listen 127.0.0.1:9101
 //
+//   --quic-listen 0.0.0.0:8443 同时开 QUIC（同一份 cert/key）；QUIC 与 TLS/TCP、WSS 三条入口
+//   并行，`Access` 看到的 `TransportType::kQuic` 与另外两条没有区别。
+//
 // 退出码：0 正常排空退出；1 启动失败（参数/监听/证书）；2 运行期错误。
 //
 // SPDX-License-Identifier: MIT
 
 #include <uvpp/uvpp.h>
+#include <uvpp/signaling/quic_access.h>
 #include <uvpp/signaling/session_route.h>
 #include <uvpp/store/redis/redis_connection.h>
 #include <uvpp/store/redis/redis_subscriber.h>
 #include <uvpp/transport/stream_adapter.h>
+#include <uvpp/transport/udp.h>
 #include <uvpp/web/websocket.h>
 
 #include <algorithm>
@@ -63,6 +68,7 @@ struct Config {
   std::string cert;
   std::string key;
   std::string wss_listen;
+  std::string quic_listen;
   std::string wss_path = "/ws";
   std::string redis_url;
   bool wss_requested = false;
@@ -88,6 +94,7 @@ void PrintUsage() {
       "  --region <name>             region label\n"
       "  --listen <ip:port>          TLS/TCP signaling listener (needs --cert/--key)\n"
       "  --wss-listen <ip:port>      WSS listener for browsers (needs --cert/--key)\n"
+      "  --quic-listen <ip:port>     QUIC listener, one UDP socket per connection (needs --cert/--key)\n"
       "  --wss-path <path>           WebSocket upgrade path (default /ws)\n"
       "  --admin-listen <ip:port>    /healthz /readyz /metrics over plain HTTP\n"
       "  --redis-url <host:port>     use Redis for sig:session / sig:conn (needs UVPP_REDIS=ON)\n"
@@ -152,6 +159,7 @@ bool ApplyConfigLine(const std::string& line, Config* config, std::string* error
   if (key == "listen") return assign(&config->listen);
   if (key == "admin_listen") return assign(&config->admin_listen);
   if (key == "wss_listen") return assign(&config->wss_listen);
+  if (key == "quic_listen") return assign(&config->quic_listen);
   if (key == "wss_path") return assign(&config->wss_path);
   if (key == "redis_url") return assign(&config->redis_url);
   if (key == "cert") return assign(&config->cert);
@@ -248,6 +256,12 @@ bool ParseArgs(int argc, char** argv, Config* config, int* exit_code) {
       if (value == nullptr) return false;
       config->wss_listen = value;
       config->wss_requested = true;
+      continue;
+    }
+    if (arg == "--quic-listen") {
+      const char* value = next(&i, "--quic-listen");
+      if (value == nullptr) return false;
+      config->quic_listen = value;
       continue;
     }
     if (arg == "--wss-path") {
@@ -669,6 +683,81 @@ int main(int argc, char** argv) {
   }
   std::shared_ptr<UvppdDaemon> daemon = *daemon_result;
 
+  // QUIC 入口：一条 UDP socket 收全部连接的数据报，监听层按 CID 分派。
+  // 三条入口（TLS/TCP、WSS、QUIC）共用同一个 daemon，所以 `Access` 之后的语义完全一致。
+#if UVPP_HAS_NGTCP2
+  std::shared_ptr<uvpp::Udp> quic_socket;
+  std::shared_ptr<uvpp::signaling::QuicAccessListener> quic_listener;
+#endif
+  if (!config.quic_listen.empty()) {
+#if UVPP_HAS_NGTCP2
+    if (!config.load_certificate) {
+      std::fprintf(stderr, "uvppd: --quic-listen needs --cert/--key\n");
+      return 1;
+    }
+    const Endpoint quic_bind = Endpoint::FromString(config.quic_listen.c_str());
+    if (!quic_bind.valid()) {
+      std::fprintf(stderr, "uvppd: bad --quic-listen: %s\n", config.quic_listen.c_str());
+      return 1;
+    }
+    int udp_error = 0;
+    auto udp = uvpp::Udp::Create(loop.get(), &udp_error);
+    if (udp == nullptr) {
+      std::fprintf(stderr, "uvppd: quic socket: %s\n", uvpp::StrError(udp_error).c_str());
+      return 1;
+    }
+    if (const int bound = udp->Bind(quic_bind); bound != 0) {
+      std::fprintf(stderr, "uvppd: quic bind %s: %s\n", config.quic_listen.c_str(),
+                   uvpp::StrError(bound).c_str());
+      return 1;
+    }
+    uvpp::signaling::QuicAccessOptions quic_options;
+    // ngtcp2/picotls 按**路径**读 PEM（不像 TLS 上下文那样收内存里的 PEM）。
+    quic_options.cert_file = config.cert;
+    quic_options.key_file = config.key;
+    quic_options.alpn = "uvpp-signal/1";
+    quic_options.max_connections = config.options.max_connections;
+    quic_options.local = udp->Local();
+    auto made_quic = uvpp::signaling::QuicAccessListener::Create(
+        loop.get(), quic_options,
+        [udp](const Endpoint& to, std::span<const std::uint8_t> bytes) {
+          // `QuicSendFn` 的约定是 0 = 发出去了；正数是"写了多少字节"，后端会当 EIO。
+          const int sent = udp->TrySend(to, std::string_view(
+                                                 reinterpret_cast<const char*>(bytes.data()),
+                                                 bytes.size()));
+          return sent < 0 ? sent : 0;
+        });
+    if (!made_quic) {
+      std::fprintf(stderr, "uvppd: quic listener: %s\n", uvpp::StrError(made_quic.error()).c_str());
+      return 1;
+    }
+    quic_listener = *made_quic;
+    quic_socket = std::move(udp);
+    Loop* raw_loop = loop.get();
+    quic_listener->SetAcceptHandler(
+        [daemon, raw_loop](std::shared_ptr<Stream> stream, const Endpoint&) {
+          // 与两条 TCP 入口同一个入口函数：`Access` 只认 TransportType，不认"从哪来"。
+          (void)uvpp::Spawn(raw_loop, daemon->AcceptStream(TransportType::kQuic, std::move(stream)));
+        });
+    const int recv_started = quic_socket->RecvStart(
+        [listener = quic_listener](int status, const Endpoint& from, std::string_view data) {
+          if (status != 0) return;  // UV_EMSGSIZE 等：丢弃并由 ngtcp2 自己重传
+          (void)listener->Feed(
+              from, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(data.data()),
+                                                 data.size()));
+        });
+    if (recv_started != 0) {
+      std::fprintf(stderr, "uvppd: quic recv: %s\n", uvpp::StrError(recv_started).c_str());
+      return 1;
+    }
+#else
+    std::fprintf(stderr,
+                 "uvppd: --quic-listen needs a build with UVPP_NGTCP2=ON (this binary has no "
+                 "ngtcp2 backend)\n");
+    return 1;
+#endif
+  }
+
 #if UVPP_HAS_REDIS
   // `sig:kick` 的订阅要一条**独占**连接（进了订阅态就不能再跑普通命令，也不走连接池），
   // 所以 daemon 自己拨，并自带断线自愈：Redis 重启/抖动时退避重拨 + `Reattach` 重放订阅。
@@ -762,6 +851,12 @@ int main(int argc, char** argv) {
                                          config.redis_url, push_conn_options, push_dial_options));
     }
 #endif
+#if UVPP_HAS_NGTCP2
+    if (quic_listener != nullptr) {
+      std::printf("uvppd: quic on %s (alpn uvpp-signal/1)\n",
+                  quic_socket->Local().ToString().c_str());
+    }
+#endif
     if (wss_server != nullptr) {
       std::printf("uvppd: wss on %s%s\n", wss_server->local_endpoint().ToString().c_str(),
                   config.wss_path.c_str());
@@ -774,6 +869,10 @@ int main(int argc, char** argv) {
   (void)uvpp::Spawn(loop.get(), started());
   loop->Run();
 
+#if UVPP_HAS_NGTCP2
+  if (quic_listener != nullptr) quic_listener->Stop("uvppd shutting down");
+  if (quic_socket != nullptr) quic_socket->RecvStop();
+#endif
   if (signaling_listener != nullptr) signaling_listener->Close();
   if (admin_listener != nullptr) admin_listener->Close();
   if (wss_server != nullptr) wss_server->Close();

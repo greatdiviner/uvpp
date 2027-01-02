@@ -84,6 +84,9 @@ class UVPP_API QuicAccessListener final
   };
 
   /// `send` 是唯一的出口：外层前缀、socket、统计都归调用方。
+  ///
+  /// 返回值约定和 `p2p::QuicSendFn` 一致：**0 = 发出去了**，负数 = 错误码。注意别回
+  /// `Udp::TrySend()` 的字节数——正数在后端会被判成 `UV_EIO`（写成功了却报 I/O 错误）。
   static Result<std::shared_ptr<QuicAccessListener>> Create(Loop* loop,
                                                             QuicAccessOptions options,
                                                             p2p::QuicSendFn send);
@@ -96,7 +99,10 @@ class UVPP_API QuicAccessListener final
   int Feed(const Endpoint& from, std::span<const std::uint8_t> datagram);
 
   /// 驱动所有连接：把 ngtcp2 想发的发出去、把握手完成的交上去、把到期的收拾掉。
-  /// 有 `Loop` 时由内部 timer 调，没有 `Loop` 时由测试自己调。
+  ///
+  /// 有 `Loop` 时**不必**自己调：`Create(loop, …)` 会起一个 100 ms 的巡检 timer（握手超时
+  /// 与连接回收），而重传/ACK/空闲超时由每条连接自己的 `Ngtcp2Backend` 按 ngtcp2 的 expiry
+  /// arm 精确 timer。没有 `Loop` 时（单测、或在别的事件循环里跑）由调用方自己调。
   void Pump();
 
   /// 不再接受新连接并关掉现有的（发 CONNECTION_CLOSE）。可以重复调用。

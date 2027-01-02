@@ -1,3 +1,32 @@
+## 7.24.14 — 2027-01-02
+
+### `uvppd --quic-listen`：QUIC 从"能接"到"进程里真接"（PLAN-SIGNALING §14.8）
+
+上一片交付了 `QuicAccessListener`，但它还没挂到任何 socket 上——单片机能跑，进程不能。这一片
+补的就是那截装配，外加一条**真 socket + 真事件循环**的端到端用例。
+
+- `uvppd` 新增 `--quic-listen <ip:port>`（也可写进 `--config` 文件的 `quic_listen`）：一条 UDP
+  socket 收全部连接的数据报，`RecvStart` → `QuicAccessListener::Feed`，监听器的 `send` 回调 →
+  `Udp::TrySend`，`accept` → `daemon->AcceptStream(TransportType::kQuic, stream)`。三条客户端入口
+  （TLS/TCP、WSS、QUIC）此时共用同一个 daemon，`Access` 之后语义完全一致。
+- 没开 `UVPP_NGTCP2` 的构建里，`--quic-listen` 直接报错退出（提示需要 `-DUVPP_NGTCP2=ON`），
+  而不是"起来了但收不到任何连接"。
+- **定时器归谁**补上了：`QuicAccessListener::Create(loop, …)` 现在把 `loop` 交给每条连接自己的
+  `Ngtcp2Backend`（ngtcp2 的 expiry——重传/PTO/空闲超时——由它 arm 精确 timer），并在自己身上起
+  一个 100 ms 的巡检 timer 做握手超时与连接回收。此前这两件事全靠调用方 `Pump()`，进程里没人
+  调就等于"握手能成、丢包永不重传"。没有 `Loop` 时（单测）行为不变。
+- 修一条**返回值约定的坑**：`QuicSendFn` 的约定是 `0 = 发出去了`，正数会被 `Ngtcp2Backend::WriteOne`
+  当成 `UV_EIO`。直接把 `Udp::TrySend()` 的字节数返回上去，症状是 `Connect()` 报 `EIO`、数据报却
+  真的发出去了。头文件里现在把这条约定写死。
+- 新用例 `quic_access.real_socket_loop_handshake_end_to_end`：真 `Loop` + 真 UDP 环回端口，两端各
+  一条 socket，**全程不调 `Pump()`**，靠定时器完成握手与交付，并断言交出的流里有客户端那 9 个
+  字节。这条用例是"定时器没接上"的守门人。
+- 冒烟：`uvppd --quic-listen 127.0.0.1:28743 --admin-listen off --cert/--key` 起进程打印
+  `uvppd: quic on 127.0.0.1:28743 (alpn uvpp-signal/1)`。
+- 全量：默认树 **1436 / 0**、Redis 树 **1561 / 0**、`UVPP_NGTCP2=ON` 树 **1450 / 0**。
+- **未做**：QUIC 侧的准入压测与 `uvppload` 上行；`Access` 之上的 QUIC 专用限流参数（现在与
+  TLS/TCP 共用 `--tenant-rate-limit`）。
+
 ## 7.24.13 — 2027-01-02
 
 ### 把 `uvpp::log` 接进三个低频入口：连接生命周期、信令注册、PCDN 调度

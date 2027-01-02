@@ -3049,10 +3049,11 @@ std::string metrics = daemon->MetricsText();   // Prometheus text/plain
 | `--listen <ip:port>` | 信令 TLS/TCP 监听；**必须**配 `--cert`/`--key`，否则拒绝启动 |
 | `--wss-listen <ip:port>` | 浏览器 WSS 监听；复用同一份 `TlsContext`（`--cert`/`--key`） |
 | `--wss-path <path>` | WebSocket 升级路径，默认 `/ws` |
+| `--quic-listen <ip:port>` | QUIC 客户端入口（一条 UDP socket，按 CID 分派到各连接）；复用 `--cert`/`--key`，需 `UVPP_NGTCP2=ON` 构建，否则拒绝启动。`accept` 走 `AcceptStream(kQuic, …)`，与另外两条入口同一个 daemon |
 | `--admin-listen <ip:port>` | 运维面：`/healthz`、`/readyz`、`/metrics` |
 | `--redis-url <host:port>` | 用 Redis 承载 `sig:session`/`sig:conn`；需 `UVPP_REDIS=ON` 构建，否则拒绝启动 |
 | `--max-connections` / `--shutdown-grace-ms` / `--heartbeat-timeout-ms` | 装配参数透传 |
-| `--config <file>` | `key = value`（`wss_listen`/`wss_path` 等同上），命令行覆盖文件 |
+| `--config <file>` | `key = value`（`listen`/`wss_listen`/`wss_path`/`quic_listen` 等同上），命令行覆盖文件 |
 | `--version` / `--help` | 版本（`UVPP_VERSION_STRING`）与用法 |
 
 WSS 前端在 app 内自建，不进库：
@@ -3325,6 +3326,8 @@ impl，而不是 UAF。
 | 类型 / 函数 | 用途 | 签名要点 |
 | --- | --- | --- |
 | `QuicAccessListener`（`-DUVPP_NGTCP2=ON`） | 信令面 QUIC 接入：一条数据报 → 一条连接 → 一个 `Stream` | `Create(loop, QuicAccessOptions{cert_file,key_file,alpn,cc_algo,max_connections,handshake_timeout,local}, QuicSendFn)`；`Feed(from, datagram)` / `Pump()` / `SetAcceptHandler(handler)` / `Stop(reason)` / `stats()` |
+| `QuicAccessListener` 的驱动 | `Create(loop, …)` 给了 `Loop` 就自带定时器 | 每条连接的 `Ngtcp2Backend` 按 ngtcp2 expiry arm 精确 timer（重传/PTO/空闲）；监听器自己起 100 ms 巡检做握手超时与回收。没有 `Loop` 时由调用方 `Pump()` |
+| `QuicSendFn` 返回值 | **0 = 发出去了** | 负数 = 错误码；正数会被 `Ngtcp2Backend::WriteOne` 当成 `UV_EIO`（`Udp::TrySend()` 的字节数必须先归一化） |
 | `QuicAccessListener::accept` 语义 | 握手完成且对端已开流时交一次 | handler 收到的是可读写的 `Stream` + 对端 `Endpoint`；不会重复交付，`Stop()` 后不再交付；只看 `connections_ready` 说明握好了、看 `connections_accepted` 才是真交出去了 |
 | `Ngtcp2Backend::is_closed()` | 连接是否已拆（对端 CONNECTION_CLOSE / 本地 `Close()`） | 路由表判活用它，**不要**用 `stream() == nullptr`：流由对端开，握手刚成时本来就是空 |
 | `Ngtcp2Backend::local_cids()` | 本端当前应答的 CID 列表 | 监听层唯一的路由依据；ngtcp2 换/retire CID 后要重新问，不要缓存 |
