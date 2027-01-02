@@ -98,23 +98,21 @@ at configure time, it never silently degrades the feature into a stub.
 |---|---|---|
 | `UVPP_BENCH_COMPETITORS_DIR` | `(empty)` | Directory holding spdlog/include and quill/include; when set, also build uvpp_bench_log_compare.\n   Competitors are referenced purely as -I paths and are never vendored: the numbers only mean\n   something when you build them yourself. |
 | `UVPP_LIBUV_MIN_VERSION` | `1.41.0` | Oldest libuv uvpp compiles against (uv_pipe_bind2 / UV_VERSION_HEX floor) |
-| `UVPP_LIBUV_PROVIDER` | `auto` | Where libuv comes from: auto | fetch | vendored | system |
-| `UVPP_LIBUV_TAG` | `v1.53.0` | libuv git tag/branch fetched when UVPP_LIBUV_PROVIDER is auto/fetch |
+| `UVPP_LIBUV_PROVIDER` | `vendored` | Where libuv comes from: vendored only (third_party/libuv submodule) |
+| `UVPP_LIBUV_TAG` | `v1.53.0` | Recorded libuv submodule tag (informational; the submodule commit is the pin) |
 | `UVPP_NGTCP2_CRYPTO_INCLUDE_DIR` | `(empty)` | directory containing ngtcp2/ngtcp2_crypto.h when UVPP_NGTCP2=ON |
 | `UVPP_NGTCP2_CRYPTO_LIBRARY` | `(empty)` | libngtcp2_crypto_picotls.a when UVPP_NGTCP2=ON |
 | `UVPP_NGTCP2_EXTRA_INCLUDE_DIRS` | `(empty)` | extra -I dirs for UVPP_NGTCP2 (a build tree keeps the generated ngtcp2/version.h here) |
 | `UVPP_NGTCP2_INCLUDE_DIR` | `(empty)` | directory containing ngtcp2/ngtcp2.h when UVPP_NGTCP2=ON |
 | `UVPP_NGTCP2_LIBRARY` | `(empty)` | libngtcp2.a when UVPP_NGTCP2=ON |
 | `UVPP_NGTCP2_ROOT` | `(empty)` | ngtcp2 prefix/tree (include/ + lib/libngtcp2.a + libngtcp2_crypto_picotls.a) when UVPP_NGTCP2=ON |
-| `UVPP_OPENSSL_JOBS` | `(empty)` | Parallel jobs for the in-tree OpenSSL build (empty = host CPU count) |
-| `UVPP_OPENSSL_PROVIDER` | `auto` | Where OpenSSL 3 comes from: auto | vendored | system (auto = in-tree third_party/openssl submodule on POSIX hosts with perl + make, else system discovery) |
 | `UVPP_POSTGRES_BISON` | `(empty)` | bison for the in-tree libpq configure step (empty = find on PATH; a Git checkout of PostgreSQL requires bison even for libpq) |
 | `UVPP_POSTGRES_FLEX` | `(empty)` | flex for the in-tree libpq configure step (empty = find on PATH) |
 | `UVPP_POSTGRES_JOBS` | `(empty)` | Parallel jobs for the in-tree libpq build (empty = host CPU count) |
-| `UVPP_POSTGRES_PROVIDER` | `auto` | Where libpq comes from: auto | vendored | system (auto = in-tree third_party/postgresql submodule on POSIX hosts with make, else find_package(PostgreSQL 14)) |
+| `UVPP_POSTGRES_PROVIDER` | `vendored` | Where libpq comes from: vendored only (third_party/postgresql submodule) |
 | `UVPP_SANITIZE` | `(empty)` | Sanitizers to enable (e.g. address,undefined or thread) |
-| `UVPP_ZLIB_PREFIX` | `(empty)` | Explicit zlib install prefix (overrides auto/system discovery; rarely needed now that zlib-ng is the default in-tree dependency). |
-| `UVPP_ZLIB_PROVIDER` | `auto` | Where zlib comes from: auto | vendored | system (auto = third_party/zlib-ng submodule, else system) |
+| `UVPP_ZLIB_PREFIX` | `(empty)` | Unused placeholder: zlib now always comes from third_party/zlib-ng. |
+| `UVPP_ZLIB_PROVIDER` | `vendored` | Where zlib comes from: vendored only (third_party/zlib-ng submodule) |
 
 ## Derived macros
 

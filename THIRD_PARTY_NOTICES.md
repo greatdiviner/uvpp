@@ -11,8 +11,9 @@ third-party components at build or run time.
 - How it arrives: as the git submodule `third_party/libuv` (pinned to
   v1.53.0), built in tree by default. If the submodule is not checked out,
   `CMakeLists.txt` falls back to fetching the tag pinned in `UVPP_LIBUV_TAG`
-  through `FetchContent` (`-DUVPP_LIBUV_PROVIDER=fetch`), and
-  `-DUVPP_LIBUV_PROVIDER=system` uses an installed libuv.
+  pinned as the `third_party/libuv` submodule and built in tree by its own
+  CMake build. `UVPP_LIBUV_PROVIDER` accepts only `vendored`: `fetch` (network
+  at build time) and `system` (an installed libuv) are rejected at configure.
 - Because libuv is linked into the same binary as uvpp, any distributed
   artifact that contains uvpp also contains libuv. Ship libuv's MIT notice with
   it; if you build statically, the notice is the only obligation.
@@ -65,8 +66,8 @@ components already listed in the build configuration.
 - License: zlib license (see `third_party/zlib-ng/LICENSE.md`)
 - How it arrives: as the git submodule `third_party/zlib-ng` (pinned to 2.3.3),
   compiled in tree in zlib-compatible mode (`ZLIB_COMPAT=ON`) when
-  `UVPP_FILTER_ZLIB=ON`.  `UVPP_ZLIB_PROVIDER=system` falls back to a system
-  zlib; `UVPP_ZLIB_PREFIX=<prefix>` still overrides with an explicit prefix.
+  `UVPP_FILTER_ZLIB=ON`. `UVPP_ZLIB_PROVIDER` accepts only `vendored`; there is
+  no fallback to a system zlib.
 
 ## SQLite (`third_party/sqlite3`)
 
@@ -90,11 +91,11 @@ components already listed in the build configuration.
 - Upstream: https://github.com/openssl/openssl
 - License: Apache-2.0 (see `third_party/openssl/LICENSE.txt`)
 - How it arrives: as the git submodule `third_party/openssl` (pinned to tag
-  `openssl-3.6.5`), built in tree by default through its own `Configure` +
-  `make` when perl and make exist on a POSIX host
-  (`UVPP_OPENSSL_PROVIDER=auto`). `-DUVPP_OPENSSL_PROVIDER=system` uses an
-  installed OpenSSL 3 via `find_package(OpenSSL 3.0)`; `vendored` makes the
-  submodule mandatory. Needed by `UVPP_TLS` / `UVPP_DTLS`,
+  `openssl-3.6.5`). Upstream ships no CMake build, so uvpp maintains one in
+  `cmake/third_party/openssl`: `perl Configure` runs only to produce the layout
+  table and the generated sources, and every object is then compiled and linked
+  by CMake. There is no system OpenSSL path and no `UVPP_OPENSSL_PROVIDER`
+  switch any more. Needed by `UVPP_TLS` / `UVPP_DTLS`,
   `UVPP_FILTER_CRYPTO`, the QUIC backends and `UVPP_PLUGIN_STORE_SQLCIPHER`.
 - When built in tree it is linked statically into uvpp; ship OpenSSL's
   Apache-2.0 notice with any distributed artifact that contains it.

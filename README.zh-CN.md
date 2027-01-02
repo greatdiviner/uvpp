@@ -245,19 +245,23 @@ P2P 这一侧在 `QuicBackend` 后面只有一个后端：ngtcp2。它不持有 
 
 所有可选依赖都 vendored 在 `third_party/` 下并由 CMake 在树内一起构建：libuv（始终）、zlib-ng（压缩）、picotls + ngtcp2（QUIC 数据面）、OpenSSL 3（TLS/DTLS、AEAD 过滤器、P2P AES-GCM、QUIC 加密与 SQLCipher）、PostgreSQL（可选的 libpq 客户端）、Protobuf 21.12（可选的 `UVPP_PROTOBUF` 控制面协议层：libprotobuf-lite + protoc）与 simdjson 5.6.0（`UVPP_INTEGRATIONS` 的 JSON 解析：single-header `simdjson.cpp` 直接编入 uvpp）以 git submodule 固定提交（`git clone --recursive` 即可）；SQLite / SQLCipher / KCP 保持为 `third_party/sqlite3`、`third_party/sqlcipher`、`third_party/kcp` 下的普通源文件（官方 amalgamation 快照 / uvpp KCP 64 位 conv 补丁版）。`pb`、`snappy` 仍为自研实现。带 provider 开关的依赖共用同一套 `auto | vendored | system` 规则：`auto` 在树内构建 submodule，只有当 submodule（或它构建所需的工具）缺失时才回退到宿主机库。
 
-| 依赖 | 用于 | 开关 | 树内构建需要 | 强制用系统库 |
-| --- | --- | --- | --- | --- |
-| libuv | 所有传输 | `UVPP_LIBUV_PROVIDER=auto\|fetch\|vendored\|system` | CMake | `system` |
-| zlib-ng | HTTP/WS gzip 与 deflate（`UVPP_FILTER_ZLIB=ON`）、`uvpp::filter` | `UVPP_ZLIB_PROVIDER=auto\|vendored\|system` | CMake | `system` |
-| OpenSSL 3.6 | TLS/DTLS、AEAD 过滤器（`UVPP_FILTER_CRYPTO`）、P2P AES-GCM、QUIC 加密、SQLCipher | `UVPP_OPENSSL_PROVIDER=auto\|vendored\|system` | perl + make（上游自己的 Configure） | `system` |
-| ngtcp2（+ picotls） | P2P QUIC 数据面 | `UVPP_NGTCP2`，预编译前缀用 `UVPP_NGTCP2_ROOT` | CMake | 外部前缀 |
-| PostgreSQL 18（libpq） | `UVPP_POSTGRES` 存储客户端 | `UVPP_POSTGRES_PROVIDER=auto\|vendored\|system` | make + flex + bison（上游对 Git 检出的要求） | `system` |
-| SQLite / SQLCipher | 元数据存储、PCDN 块缓存 | `UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER` | 随仓库 vendored 的官方 amalgamation（`third_party/sqlite3`、`third_party/sqlcipher`），普通源文件 | — |
-| Protobuf 21.12（`libprotobuf-lite` + `protoc`） | `UVPP_PROTOBUF` 控制面协议层 | `UVPP_PROTOBUF_PROVIDER=auto\|vendored\|system`；交叉编译用 `UVPP_PROTOC_EXECUTABLE` 指定宿主机 protoc | CMake | `system` |
-| KCP（ikcp） | `UVPP_KCP` | 随仓库源码 + 文档化补丁（`third_party/kcp`），普通源文件 | — | — |
-| simdjson 5.6.0 | `UVPP_INTEGRATIONS`（`json_scan` / ES / Consul JSON） | submodule `third_party/simdjson`（single-header `simdjson.cpp` 编入 uvpp） | — | — |
+所有依赖都以 git submodule 固定在确定 commit 放在 `third_party/`（`git clone --recursive` 就是全部准备工作），并且只有 CMake 在编译和链接它们。provider 开关已经全部取消：`-DUVPP_LIBUV_PROVIDER=system`、`-DUVPP_OPENSSL_PROVIDER=system`、`-DUVPP_ZLIB_PROVIDER=system`、`-DUVPP_POSTGRES_PROVIDER=system` 或 `fetch` 都是 configure 阶段的硬错误，所以构建既不会联网，也不会悄悄链上宿主机的库。
 
-树内 OpenSSL 与 PostgreSQL 只走 POSIX：Windows 上 `auto` 用系统库（用你惯用的前缀变量指向它们，或显式传 `-DUVPP_OPENSSL_PROVIDER=system` / `-DUVPP_POSTGRES_PROVIDER=system`）。
+上游有两个项目本身不提供 CMake（OpenSSL 是 `perl Configure` 加 Makefile，PostgreSQL 是 autoconf 加 make）。这两个由 uvpp 自己维护 CMake 前端，分别在 `cmake/third_party/openssl` 和 `cmake/third_party/postgresql`：上游那一步只用于它才是权威的代码生成（OpenSSL 的 `Configure` 布局表、`build_generated` 展开头文件与 asm、PostgreSQL 的 configure），之后的每一次编译和链接都是 CMake 目标。`cmake/third_party/openssl/gen_cmake.pl` 把 `configdata.pm` 直接渲染成对象清单，而不是重新推导 OpenSSL 的构建决策，所以 CMake 产出的库和上游 Makefile 会产出的库是同一份。
+
+| 依赖 | 使用方 | 来源 | 构建驱动 |
+| --- | --- | --- | --- |
+| libuv 1.53.0 | 所有传输 | submodule `third_party/libuv` | CMake |
+| zlib-ng | HTTP/WS gzip 与 deflate（`UVPP_FILTER_ZLIB=ON`）、`uvpp::filter` | submodule `third_party/zlib-ng` | CMake |
+| OpenSSL 3.6.5 | TLS/DTLS、AEAD 过滤器（`UVPP_FILTER_CRYPTO`）、P2P AES-GCM、QUIC 加密、SQLCipher | submodule `third_party/openssl` | `cmake/third_party/openssl`（Configure 只做代码生成；所有对象由 CMake 编译；Linux 上 `enable-ktls`） |
+| ngtcp2（+ picotls） | P2P QUIC 数据面 | submodule `third_party/ngtcp2`、`third_party/picotls` | CMake |
+| PostgreSQL 18（libpq） | `UVPP_POSTGRES` 存储客户端 | submodule `third_party/postgresql` | `cmake/third_party/postgresql`（configure 只做代码生成；Git 检出需要 bison + flex） |
+| Protobuf 21.12（`libprotobuf-lite` + `protoc`） | `UVPP_PROTOBUF` 控制面协议层 | submodule `third_party/protobuf` | CMake；交叉编译用 `UVPP_PROTOC_EXECUTABLE` 指定宿主机 protoc |
+| simdjson 5.6.0 | `UVPP_INTEGRATIONS`（`json_scan` / ES / Consul JSON） | submodule `third_party/simdjson` | single-header `simdjson.cpp` 编入 uvpp |
+| SQLite / SQLCipher | 元数据存储、PCDN 块缓存 | 普通源文件 `third_party/sqlite3`、`third_party/sqlcipher`（官方 amalgamation） | CMake；二选一条件编译 |
+| KCP（ikcp） | `UVPP_KCP` | 普通源文件 `third_party/kcp`（uvpp 的 64 位 conv 分支，补丁有文档） | CMake |
+
+SQLite 与 SQLCipher 保持普通源文件而不是 submodule：它们以单文件 amalgamation 发布，且两者都在同一个 `uvpp::store` C++ 接口之后，选哪个是条件编译问题，不是依赖解析问题。
 
 ## 时钟与定时器
 

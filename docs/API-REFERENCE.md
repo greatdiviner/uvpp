@@ -376,16 +376,16 @@ target_link_libraries(app PRIVATE uvpp::uvpp)
 # 方式三：add_subdirectory(third_party/uvpp)
 ```
 
-libuv 来源由 `UVPP_LIBUV_PROVIDER` 决定：`auto`（默认，有 `third_party/libuv` 就用它，否则 FetchContent）、`fetch`、`vendored`、`system`（`find_package(libuv)`）。源码放进 `third_party/libuv` 即可离线构建。
+libuv 只来自 `third_party/libuv` submodule（`UVPP_LIBUV_PROVIDER=vendored` 是唯一合法值）：`fetch`（构建期联网）与 `system`（`find_package(libuv)`）都已删除，传这两个值会在 configure 阶段直接报错，因此构建既不会联网也不会悄悄链宿主机 libuv。
 
 可选的第三方依赖都是 `third_party/` 下的 git submodule，`git clone --recursive` 后默认在树内构建，并共用 `auto | vendored | system` 的 provider 开关：`auto` 有 submodule 就树内构建、缺失（或宿主机缺少其构建工具）才回退系统库，`vendored` 强制树内，`system` 强制 `find_package`。
 
 | 依赖 | 开关 | 树内构建方式 / 需要 | 强制系统库 |
 | --- | --- | --- | --- |
-| zlib-ng（`third_party/zlib-ng`） | `UVPP_ZLIB_PROVIDER` | `add_subdirectory` | `system`；另有 `UVPP_ZLIB_PREFIX` 显式前缀 |
-| OpenSSL 3.6（`third_party/openssl`） | `UVPP_OPENSSL_PROVIDER` | 上游自带 `Configure` + `make`（经 ExternalProject，需 perl、make；POSIX） | `system`；`UVPP_OPENSSL_JOBS` 控制并行度 |
+| zlib-ng（`third_party/zlib-ng`） | `UVPP_ZLIB_PROVIDER`（只接受 `vendored`） | `add_subdirectory` | 无：`system` 已删除，`UVPP_ZLIB_PREFIX` 仅为兼容保留的空占位 |
+| OpenSSL 3.6.5（`third_party/openssl`） | 无（固定 submodule） | 仓库自带 CMake 前端 `cmake/third_party/openssl`：`Configure` 只产出布局表与生成源码，所有对象由 CMake 编译（需 perl） | 无：`system` 已删除；`UVPP_OPENSSL_KTLS`（默认 ON）决定 Linux 上是否 `enable-ktls` |
 | ngtcp2（`third_party/{ngtcp2,picotls}`） | `UVPP_NGTCP2` | `add_subdirectory`；缺失时回退 `UVPP_NGTCP2_ROOT` 前缀 | 外部前缀 |
-| PostgreSQL 18 libpq（`third_party/postgresql`） | `UVPP_POSTGRES_PROVIDER` | 上游 `configure --disable-shared` + `make -C src/interfaces/libpq submake-libpgport libpq.a`（经 ExternalProject，需 make、flex、bison，POSIX；按同一份 OpenSSL 配置 `--with-ssl=openssl`；只产静态 `libpq.a`） | `system`（`find_package(PostgreSQL 14)`）；`UVPP_POSTGRES_JOBS` 控制并行度；`UVPP_POSTGRES_BISON` / `UVPP_POSTGRES_FLEX` 指向非 PATH 上的 bison/flex |
+| PostgreSQL 18 libpq（`third_party/postgresql`） | 无（固定 submodule） | 上游 `configure --disable-shared` 只做代码生成，编译仍由 CMake 前端 `cmake/third_party/postgresql` 驱动（需 flex、bison；按同一份 OpenSSL 配置 `--with-ssl=openssl`；只产静态 `libpq.a`） | 无：`system` 已删除；`UVPP_POSTGRES_BISON` / `UVPP_POSTGRES_FLEX` 指向非 PATH 上的 bison/flex |
 | Protobuf 21.12（`third_party/protobuf`，`libprotobuf-lite` + `protoc`） | `UVPP_PROTOBUF_PROVIDER` | `add_subdirectory`；树内同时构建 `libprotobuf-lite` 与 `protoc`，交叉编译时需 `UVPP_PROTOC_EXECUTABLE` 指向宿主机 protoc 并只编目标库 | `system`（`find_package(Protobuf)`，`Protobuf_*` 显式前缀仍可用） |
 | SQLite / SQLCipher（`third_party/sqlite3`、`third_party/sqlcipher`） | `UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER` | 随仓库 vendored 的官方 amalgamation（普通源文件，不是 submodule），二者互斥 | — |
 | KCP（`third_party/kcp`） | `UVPP_KCP` | 随仓库源码 + 文档化补丁（普通源文件，不是 submodule） | — | — |
@@ -2869,7 +2869,7 @@ cmake -S . -B build -DBUILD_SHARED_LIBS=OFF -DUVPP_LINK_DEPS_SHARED=ON
 
 平台回落规则（配置日志会打印实际生效的形态）：
 
-- 内置/拉取的 libuv 由 `UVPP_LINK_DEPS_SHARED` 驱动 `LIBUV_BUILD_SHARED` 和 `uv`/`uv_a` 目标选择；`UVPP_LIBUV_PROVIDER=system` 时沿用系统提供的类型，请求与实得不同会给出提示。
+- 内置 libuv 由 `UVPP_LINK_DEPS_SHARED` 驱动 `LIBUV_BUILD_SHARED` 和 `uv`/`uv_a` 目标选择；libuv 只有树内一份，类型完全由这个开关决定。
 - OpenSSL、zlib 按 `UVPP_LINK_DEPS_SHARED` 优先查找静态或动态库；找不到时自动回落到另一种并在 configure 阶段说明。
 - **Apple 平台**没有 `--exclude-libs`，共享 uvpp + 静态第三方依赖无法可靠地从动态导出表剔除静态归档符号，因此自动回落为共享 OpenSSL/zlib（libuv 仍通过 hidden visibility 静态内嵌）；MSVC 只导出显式 `__declspec(dllexport)` 的符号，无需额外处理。
 - 动态 uvpp 链接静态 libuv 时，libuv 的 `uv_*` 符号被隐藏，消费者即使按包配置再链接静态/动态 libuv 也不会与内嵌副本发生符号/ODR 冲突；公共头文件包含 `<uv.h>`，因此 `libuv::libuv` 仍在包接口中（消费者可直接调用 libuv API）。

@@ -38,7 +38,7 @@ project(uvpp
   VERSION "${_uvpp_composed_version}"
   DESCRIPTION "Coroutine-first C++23 network stack on libuv: transports, HTTP/WebSocket, P2P/ICE, RPC, PCDN, observability"
   HOMEPAGE_URL "https://github.com/greatdiviner/uvpp"
-  LANGUAGES C CXX)
+  LANGUAGES C CXX ASM)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 
@@ -359,11 +359,18 @@ option(UVPP_PCDN_NODE_CACHE
 set(_uvpp_shared ${BUILD_SHARED_LIBS})
 
 
-set(UVPP_LIBUV_PROVIDER "auto" CACHE STRING
-    "Where libuv comes from: auto | fetch | vendored | system")
-set_property(CACHE UVPP_LIBUV_PROVIDER PROPERTY STRINGS auto fetch vendored system)
+set(UVPP_LIBUV_PROVIDER "vendored" CACHE STRING
+    "Where libuv comes from: vendored only (third_party/libuv submodule)")
+set_property(CACHE UVPP_LIBUV_PROVIDER PROPERTY STRINGS vendored)
+# `fetch`/`system` are gone on purpose: libuv is a pinned submodule so a build
+# never reaches the network and never silently links a host copy of libuv.
+if(NOT UVPP_LIBUV_PROVIDER STREQUAL "vendored")
+  message(FATAL_ERROR
+    "uvpp: UVPP_LIBUV_PROVIDER=${UVPP_LIBUV_PROVIDER} is no longer supported. "
+    "libuv comes from third_party/libuv only (git submodule, pinned commit).")
+endif()
 set(UVPP_LIBUV_TAG "v1.53.0" CACHE STRING
-    "libuv git tag/branch fetched when UVPP_LIBUV_PROVIDER is auto/fetch")
+    "Recorded libuv submodule tag (informational; the submodule commit is the pin)")
 set(UVPP_LIBUV_MIN_VERSION "1.41.0" CACHE STRING
     "Oldest libuv uvpp compiles against (uv_pipe_bind2 / UV_VERSION_HEX floor)")
 
@@ -445,55 +452,30 @@ if(_uvpp_shared)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
-if(UVPP_LIBUV_PROVIDER STREQUAL "system")
-  find_package(libuv REQUIRED)
-  set(UVPP_LIBUV_TARGET "libuv::libuv")
-  if(UVPP_LINK_DEPS_SHARED)
-    # A system finder gives us whatever the platform installed; if it only has
-    # a static archive we keep it instead of failing the configure.
-    if(DEFINED LIBUV_LIBRARY AND NOT LIBUV_LIBRARY MATCHES "\\.(so|dylib|dll)(\\..*)?$|\\.tbd$")
-      message(STATUS "uvpp: UVPP_LINK_DEPS_SHARED=ON requested, but system libuv is static; using static")
-    endif()
-  endif()
+# libuv's own build selects uv (shared) vs uv_a (static) from BUILD_SHARED_LIBS,
+# and only builds uv when LIBUV_BUILD_SHARED is ON. Drive it from
+# UVPP_LINK_DEPS_SHARED without leaking that choice into unrelated targets.
+set(_uvpp_saved_build_shared_libs "${BUILD_SHARED_LIBS}")
+if(UVPP_LINK_DEPS_SHARED)
+  set(_uvpp_libuv_shared ON)
 else()
-  # libuv's own build selects uv (shared) vs uv_a (static) from
-  # BUILD_SHARED_LIBS, and only builds uv when LIBUV_BUILD_SHARED is ON. Drive
-  # it from UVPP_LINK_DEPS_SHARED without leaking that choice into unrelated targets.
-  set(_uvpp_saved_build_shared_libs "${BUILD_SHARED_LIBS}")
-  if(UVPP_LINK_DEPS_SHARED)
-    set(_uvpp_libuv_shared ON)
-  else()
-    set(_uvpp_libuv_shared OFF)
-  endif()
-  set(LIBUV_BUILD_SHARED ${_uvpp_libuv_shared} CACHE BOOL "" FORCE)
-  set(BUILD_SHARED_LIBS ${_uvpp_libuv_shared})
-  if(UVPP_LIBUV_PROVIDER STREQUAL "vendored" OR
-     (UVPP_LIBUV_PROVIDER STREQUAL "auto" AND
-      EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libuv/CMakeLists.txt"))
-    set(UVPP_LIBUV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libuv")
-    message(STATUS "uvpp: building vendored libuv from ${UVPP_LIBUV_DIR}")
-    set(LIBUV_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(LIBUV_BUILD_BENCH OFF CACHE BOOL "" FORCE)
-    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-    add_subdirectory("${UVPP_LIBUV_DIR}" "${CMAKE_BINARY_DIR}/libuv" EXCLUDE_FROM_ALL)
-    uvpp_resolve_libuv_target()
-  elseif(UVPP_LIBUV_PROVIDER STREQUAL "fetch" OR UVPP_LIBUV_PROVIDER STREQUAL "auto")
-    include(FetchContent)
-    set(LIBUV_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(LIBUV_BUILD_BENCH OFF CACHE BOOL "" FORCE)
-    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-    FetchContent_Declare(libuv
-      GIT_REPOSITORY https://github.com/libuv/libuv.git
-      GIT_TAG ${UVPP_LIBUV_TAG}
-      GIT_SHALLOW TRUE
-      GIT_PROGRESS TRUE)
-    FetchContent_MakeAvailable(libuv)
-    uvpp_resolve_libuv_target()
-  else()
-    message(FATAL_ERROR "uvpp: unknown UVPP_LIBUV_PROVIDER='${UVPP_LIBUV_PROVIDER}'")
-  endif()
-  set(BUILD_SHARED_LIBS "${_uvpp_saved_build_shared_libs}")
+  set(_uvpp_libuv_shared OFF)
 endif()
+set(LIBUV_BUILD_SHARED ${_uvpp_libuv_shared} CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS ${_uvpp_libuv_shared})
+set(UVPP_LIBUV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libuv")
+if(NOT EXISTS "${UVPP_LIBUV_DIR}/CMakeLists.txt")
+  message(FATAL_ERROR
+    "uvpp: third_party/libuv is missing. libuv is a pinned submodule and the only "
+    "supported source: run `git submodule update --init --recursive third_party/libuv`.")
+endif()
+message(STATUS "uvpp: building vendored libuv from ${UVPP_LIBUV_DIR}")
+set(LIBUV_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LIBUV_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+add_subdirectory("${UVPP_LIBUV_DIR}" "${CMAKE_BINARY_DIR}/libuv" EXCLUDE_FROM_ALL)
+uvpp_resolve_libuv_target()
+set(BUILD_SHARED_LIBS "${_uvpp_saved_build_shared_libs}")
 
 message(STATUS "uvpp: libuv target = ${UVPP_LIBUV_TARGET}")
 if(_uvpp_shared)
@@ -567,162 +549,18 @@ add_library(uvpp::uvpp ALIAS uvpp)
 
 # ---------------------------------------------------------------------------
 # OpenSSL: TLS, DTLS, the AEAD filters, the QUIC libraries' crypto and SQLCipher
-# all link the same OpenSSL 3.  It follows the same provider switch as zlib:
-# `auto` builds the third_party/openssl submodule in tree (upstream has no CMake
-# build, so its own Configure + make run through ExternalProject and install
-# into the build tree) when perl and make exist on a POSIX host; `system` uses
-# find_package(OpenSSL 3.0); `vendored` makes the submodule mandatory.  Either
-# way the rest of the tree only sees the OpenSSL::SSL / OpenSSL::Crypto targets
-# and the classic OPENSSL_* variables the bundled QUIC libraries read.
+# all link the same OpenSSL 3, and it comes from third_party/openssl only.
+# Upstream has no CMake support, so cmake/third_party/openssl carries one: it
+# runs Configure for its layout table and its generated sources, then compiles
+# every object through CMake and provides `OpenSSL::SSL` / `OpenSSL::Crypto`.
+# There is no system lookup and no build-time download anywhere in this path;
+# a missing submodule is a hard configure error.
 # ---------------------------------------------------------------------------
-set(UVPP_OPENSSL_PROVIDER "auto" CACHE STRING
-  "Where OpenSSL 3 comes from: auto | vendored | system (auto = in-tree third_party/openssl submodule on POSIX hosts with perl + make, else system discovery)")
-set_property(CACHE UVPP_OPENSSL_PROVIDER PROPERTY STRINGS auto vendored system)
-set(UVPP_OPENSSL_JOBS "" CACHE STRING
-  "Parallel jobs for the in-tree OpenSSL build (empty = host CPU count)")
-
-function(uvpp_build_openssl_in_tree)
-  if(TARGET uvpp_openssl_ext)
-    return()
+macro(uvpp_add_openssl)
+  if(NOT TARGET OpenSSL::SSL AND NOT TARGET OpenSSL::Crypto)
+    add_subdirectory(cmake/third_party/openssl ${CMAKE_BINARY_DIR}/third_party/openssl-cmake)
   endif()
-  include(ExternalProject)
-  include(ProcessorCount)
-  set(_src "${CMAKE_CURRENT_SOURCE_DIR}/third_party/openssl")
-  set(_prefix "${CMAKE_BINARY_DIR}/third_party/openssl-install")
-  set(_bld "${CMAKE_BINARY_DIR}/third_party/openssl-build")
-  find_package(Perl QUIET)
-  if(NOT PERL_EXECUTABLE)
-    message(FATAL_ERROR "in-tree OpenSSL needs perl: third_party/openssl is built by its own Configure script")
-  endif()
-  find_program(UVPP_OPENSSL_MAKE NAMES gmake make)
-  if(NOT UVPP_OPENSSL_MAKE)
-    message(FATAL_ERROR "in-tree OpenSSL needs make")
-  endif()
-  set(_jobs "${UVPP_OPENSSL_JOBS}")
-  if(_jobs STREQUAL "")
-    ProcessorCount(_jobs)
-  endif()
-  set(_v_major "")
-  set(_v_minor "")
-  set(_v_patch "")
-  file(STRINGS "${_src}/VERSION.dat" _ver_lines)
-  foreach(_line IN LISTS _ver_lines)
-    if(_line MATCHES "^MAJOR=([0-9]+)")
-      set(_v_major "${CMAKE_MATCH_1}")
-    elseif(_line MATCHES "^MINOR=([0-9]+)")
-      set(_v_minor "${CMAKE_MATCH_1}")
-    elseif(_line MATCHES "^PATCH=([0-9]+)")
-      set(_v_patch "${CMAKE_MATCH_1}")
-    endif()
-  endforeach()
-  set(_version "${_v_major}.${_v_minor}.${_v_patch} (in-tree)")
-  # The include dir does not exist until the external project installs; CMake
-  # rejects non-existent INTERFACE_INCLUDE_DIRECTORIES at generate time.
-  file(MAKE_DIRECTORY "${_prefix}/include")
-  ExternalProject_Add(uvpp_openssl_ext
-    DOWNLOAD_COMMAND ""
-    UPDATE_COMMAND ""
-    SOURCE_DIR "${_src}"
-    BINARY_DIR "${_bld}"
-    INSTALL_DIR "${_prefix}"
-    CONFIGURE_COMMAND "${PERL_EXECUTABLE}" "${_src}/Configure"
-      no-shared no-module no-apps no-docs no-tests -fPIC --libdir=lib
-      "--prefix=${_prefix}" "--openssldir=${_prefix}/ssl"
-    BUILD_COMMAND "${UVPP_OPENSSL_MAKE}" "-j${_jobs}" build_libs
-    INSTALL_COMMAND "${UVPP_OPENSSL_MAKE}" install_dev
-    BUILD_BYPRODUCTS "${_prefix}/lib/libcrypto.a" "${_prefix}/lib/libssl.a")
-  find_package(Threads REQUIRED)
-  add_library(OpenSSL::Crypto UNKNOWN IMPORTED GLOBAL)
-  set_target_properties(OpenSSL::Crypto PROPERTIES
-    IMPORTED_LOCATION "${_prefix}/lib/libcrypto.a"
-    INTERFACE_INCLUDE_DIRECTORIES "${_prefix}/include"
-    INTERFACE_LINK_LIBRARIES "Threads::Threads;${CMAKE_DL_LIBS}")
-  add_library(OpenSSL::SSL UNKNOWN IMPORTED GLOBAL)
-  set_target_properties(OpenSSL::SSL PROPERTIES
-    IMPORTED_LOCATION "${_prefix}/lib/libssl.a"
-    INTERFACE_INCLUDE_DIRECTORIES "${_prefix}/include"
-    INTERFACE_LINK_LIBRARIES "OpenSSL::Crypto")
-  add_dependencies(OpenSSL::Crypto uvpp_openssl_ext)
-  add_dependencies(OpenSSL::SSL uvpp_openssl_ext)
-  set(UVPP_OPENSSL_RESOLVED_VERSION "${_version}" CACHE INTERNAL "in-tree OpenSSL version")
-  set(UVPP_OPENSSL_RESOLVED_INCLUDE_DIR "${_prefix}/include" CACHE INTERNAL "in-tree OpenSSL include dir")
-  set(UVPP_OPENSSL_RESOLVED_LIBDIR "${_prefix}/lib" CACHE INTERNAL "in-tree OpenSSL lib dir")
-  set(OPENSSL_FOUND TRUE PARENT_SCOPE)
-  set(OPENSSL_VERSION "${_version}" PARENT_SCOPE)
-  set(OPENSSL_INCLUDE_DIR "${_prefix}/include" PARENT_SCOPE)
-  set(OPENSSL_ROOT_DIR "${_prefix}" PARENT_SCOPE)
-  set(OPENSSL_SSL_LIBRARY "${_prefix}/lib/libssl.a" PARENT_SCOPE)
-  set(OPENSSL_CRYPTO_LIBRARY "${_prefix}/lib/libcrypto.a" PARENT_SCOPE)
-  set(OPENSSL_LIBRARIES "${_prefix}/lib/libssl.a;${_prefix}/lib/libcrypto.a" PARENT_SCOPE)
-  set(OPENSSL_SSL_LIBRARIES "${_prefix}/lib/libssl.a" PARENT_SCOPE)
-  set(OPENSSL_CRYPTO_LIBRARIES "${_prefix}/lib/libcrypto.a" PARENT_SCOPE)
-endfunction()
-
-function(uvpp_find_openssl)
-  if(TARGET OpenSSL::SSL AND TARGET OpenSSL::Crypto)
-    if(NOT OPENSSL_VERSION AND UVPP_OPENSSL_RESOLVED_VERSION)
-      set(OPENSSL_VERSION "${UVPP_OPENSSL_RESOLVED_VERSION}")
-    endif()
-    if(NOT OPENSSL_INCLUDE_DIR AND UVPP_OPENSSL_RESOLVED_INCLUDE_DIR)
-      set(OPENSSL_INCLUDE_DIR "${UVPP_OPENSSL_RESOLVED_INCLUDE_DIR}")
-    endif()
-    set(OPENSSL_FOUND TRUE PARENT_SCOPE)
-    set(OPENSSL_VERSION "${OPENSSL_VERSION}" PARENT_SCOPE)
-    set(OPENSSL_INCLUDE_DIR "${OPENSSL_INCLUDE_DIR}" PARENT_SCOPE)
-    return()
-  endif()
-  set(_ossl_src "${CMAKE_CURRENT_SOURCE_DIR}/third_party/openssl")
-  set(_in_tree FALSE)
-  if(UVPP_OPENSSL_PROVIDER STREQUAL "vendored")
-    if(NOT EXISTS "${_ossl_src}/Configure")
-      message(FATAL_ERROR
-        "UVPP_OPENSSL_PROVIDER=vendored needs third_party/openssl/Configure "
-        "(run git submodule update --init --recursive third_party/openssl)")
-    endif()
-    set(_in_tree TRUE)
-  elseif(UVPP_OPENSSL_PROVIDER STREQUAL "auto" AND NOT WIN32 AND NOT UVPP_LINK_DEPS_SHARED
-         AND EXISTS "${_ossl_src}/Configure")
-    set(_in_tree TRUE)
-  endif()
-  if(_in_tree)
-    uvpp_build_openssl_in_tree()
-    set(OPENSSL_FOUND TRUE PARENT_SCOPE)
-    set(OPENSSL_VERSION "${OPENSSL_VERSION}" PARENT_SCOPE)
-    set(OPENSSL_INCLUDE_DIR "${OPENSSL_INCLUDE_DIR}" PARENT_SCOPE)
-    set(OPENSSL_ROOT_DIR "${OPENSSL_ROOT_DIR}" PARENT_SCOPE)
-    set(OPENSSL_SSL_LIBRARIES "${OPENSSL_SSL_LIBRARIES}" PARENT_SCOPE)
-    set(OPENSSL_CRYPTO_LIBRARIES "${OPENSSL_CRYPTO_LIBRARIES}" PARENT_SCOPE)
-    message(STATUS "uvpp: OpenSSL ${OPENSSL_VERSION} (in-tree, third_party/openssl)")
-    return()
-  endif()
-  set(_prefer_shared ${UVPP_LINK_DEPS_SHARED})
-  if(_prefer_shared)
-    set(_order FALSE TRUE)
-  else()
-    set(_order TRUE FALSE)
-  endif()
-  foreach(_static IN ITEMS ${_order})
-    set(OPENSSL_USE_STATIC_LIBS ${_static})
-    find_package(OpenSSL 3.0 COMPONENTS SSL Crypto QUIET)
-    if(TARGET OpenSSL::SSL AND TARGET OpenSSL::Crypto)
-      if(_static)
-        set(_flavour "static")
-      else()
-        set(_flavour "shared")
-      endif()
-      if(_prefer_shared AND _static)
-        set(_flavour "static (fallback)")
-      elseif(NOT _prefer_shared AND NOT _static)
-        set(_flavour "shared (fallback)")
-      endif()
-      message(STATUS "uvpp: OpenSSL ${OPENSSL_VERSION} (${_flavour})")
-      set(OPENSSL_FOUND TRUE PARENT_SCOPE)
-      set(OPENSSL_VERSION "${OPENSSL_VERSION}" PARENT_SCOPE)
-      return()
-    endif()
-  endforeach()
-  set(OpenSSL_FOUND FALSE PARENT_SCOPE)
-endfunction()
+endmacro()
 
 # PCDN node block cache: opt-in, needs one of the two SQL engines (block_meta
 # lives in the selected SQLite/SQLCipher amalgamation, no silent in-memory
@@ -741,12 +579,11 @@ else()
 endif()
 
 # Resolve OpenSSL once, in directory scope, as soon as any module that links it
-# is enabled: OPENSSL_VERSION / OPENSSL_INCLUDE_DIR / OPENSSL_* then reach every
-# subdirectory (the bundled QUIC libraries run their own find_package(OpenSSL)
-# and must see the same install, not a second one from the host).
+# is enabled: OpenSSL::SSL / OpenSSL::Crypto and OPENSSL_* then reach every
+# subdirectory, so nested projects link this copy rather than looking one up.
 if(UVPP_TLS OR UVPP_DTLS OR UVPP_FILTER_CRYPTO OR UVPP_NGTCP2 OR
    UVPP_PLUGIN_STORE_SQLCIPHER)
-  uvpp_find_openssl()
+  uvpp_add_openssl()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -815,7 +652,7 @@ if(UVPP_STORE)
     if(NOT EXISTS "${_uvpp_sql_amalgamation}")
       message(FATAL_ERROR "uvpp: ${_uvpp_sql_amalgamation} is missing")
     endif()
-    uvpp_find_openssl()
+    uvpp_add_openssl()
     if(NOT TARGET OpenSSL::Crypto)
       message(FATAL_ERROR "UVPP_PLUGIN_STORE_SQLCIPHER=ON needs OpenSSL 3 Crypto (static or shared libraries not found)")
     endif()
@@ -941,18 +778,22 @@ endif()
 
 # ---------------------------------------------------------------------------
 # PostgreSQL client (libpq): the optional store backend behind UVPP_POSTGRES.
-# Same provider switch as OpenSSL and zlib: `auto` builds libpq from the
-# third_party/postgresql submodule in tree (upstream ships no CMake build, so
-# its Configure + `make -C src/interfaces/libpq` run through ExternalProject)
-# when make is available on a POSIX host; `system` uses find_package(PostgreSQL
-# 14); `vendored` makes the submodule mandatory.  PostgreSQL is built from a Git
-# checkout here, which upstream requires bison + flex for, and libpq is
-# configured --with-ssl=openssl against the same OpenSSL the rest of uvpp uses
-# so sslmode keeps working.  Either provider ends up as PostgreSQL::PostgreSQL.
+# libpq always comes from the third_party/postgresql submodule, built in tree
+# (upstream ships no CMake build, so its Configure + `make -C src/interfaces/libpq`
+# run through our CMake front end).  There is no system fallback: a missing
+# submodule is a configure error, not a quiet find_package(PostgreSQL 14).
+# PostgreSQL is built from a Git checkout, which upstream requires bison + flex
+# for, and libpq is configured --with-ssl=openssl against the same OpenSSL the
+# rest of uvpp uses so sslmode keeps working.
 # ---------------------------------------------------------------------------
-set(UVPP_POSTGRES_PROVIDER "auto" CACHE STRING
-  "Where libpq comes from: auto | vendored | system (auto = in-tree third_party/postgresql submodule on POSIX hosts with make, else find_package(PostgreSQL 14))")
-set_property(CACHE UVPP_POSTGRES_PROVIDER PROPERTY STRINGS auto vendored system)
+set(UVPP_POSTGRES_PROVIDER "vendored" CACHE STRING
+  "Where libpq comes from: vendored only (third_party/postgresql submodule)")
+set_property(CACHE UVPP_POSTGRES_PROVIDER PROPERTY STRINGS vendored)
+if(NOT UVPP_POSTGRES_PROVIDER STREQUAL "vendored")
+  message(FATAL_ERROR
+    "uvpp: UVPP_POSTGRES_PROVIDER=${UVPP_POSTGRES_PROVIDER} is no longer supported. "
+    "libpq comes from third_party/postgresql only.")
+endif()
 set(UVPP_POSTGRES_JOBS "" CACHE STRING
   "Parallel jobs for the in-tree libpq build (empty = host CPU count)")
 set(UVPP_POSTGRES_BISON "" CACHE FILEPATH
@@ -1018,7 +859,7 @@ function(uvpp_build_postgres_in_tree)
     endif()
   endforeach()
   # libpq links the same OpenSSL the rest of uvpp links (one crypto stack).
-  uvpp_find_openssl()
+  uvpp_add_openssl()
   if(NOT TARGET OpenSSL::SSL OR NOT TARGET OpenSSL::Crypto)
     message(FATAL_ERROR "in-tree libpq needs OpenSSL 3 to configure --with-ssl=openssl")
   endif()
@@ -1035,15 +876,10 @@ function(uvpp_build_postgres_in_tree)
   foreach(_i IN LISTS _ossl_include)
     string(APPEND _cflags " -I${_i}")
   endforeach()
-  get_target_property(_ssl_loc OpenSSL::SSL IMPORTED_LOCATION)
-  get_target_property(_crypto_loc OpenSSL::Crypto IMPORTED_LOCATION)
   set(_ldflags "")
-  foreach(_l IN ITEMS "${_ssl_loc}" "${_crypto_loc}")
-    if(_l)
-      get_filename_component(_d "${_l}" DIRECTORY)
-      string(APPEND _ldflags " -L${_d}")
-    endif()
-  endforeach()
+  if(UVPP_OPENSSL_LIB_DIR)
+    string(APPEND _ldflags " -L${UVPP_OPENSSL_LIB_DIR}")
+  endif()
   # Generated headers land here at build time; CMake wants the dir to exist now.
   file(MAKE_DIRECTORY "${_bld}/src/include")
   uvpp_postgres_find_toolchain(_tools_ready _tool_dirs)
@@ -1051,8 +887,8 @@ function(uvpp_build_postgres_in_tree)
     message(FATAL_ERROR
       "the in-tree libpq build needs bison and flex (PostgreSQL's configure "
       "requires them for any Git checkout, even though libpq sources are not "
-      "regenerated); install them, point UVPP_POSTGRES_BISON/UVPP_POSTGRES_FLEX "
-      "at their binaries, or use -DUVPP_POSTGRES_PROVIDER=system")
+      "regenerated); install them and point UVPP_POSTGRES_BISON/"
+      "UVPP_POSTGRES_FLEX at their binaries")
   endif()
   set(_extra_env "")
   if(_tool_dirs)
@@ -1119,16 +955,6 @@ function(uvpp_find_postgresql)
         "(run git submodule update --init --recursive third_party/postgresql)")
     endif()
     set(_in_tree TRUE)
-  elseif(UVPP_POSTGRES_PROVIDER STREQUAL "auto" AND NOT WIN32 AND EXISTS "${_pg_src}/configure")
-    uvpp_postgres_find_toolchain(_tools_ready _tool_dirs)
-    if(_tools_ready)
-      set(_in_tree TRUE)
-    else()
-      message(STATUS
-        "uvpp: third_party/postgresql present but bison/flex not found; falling "
-        "back to a system libpq (set UVPP_POSTGRES_BISON/UVPP_POSTGRES_FLEX or "
-        "-DUVPP_POSTGRES_PROVIDER=vendored to build in-tree)")
-    endif()
   endif()
   if(_in_tree)
     uvpp_build_postgres_in_tree()
@@ -1137,9 +963,9 @@ function(uvpp_find_postgresql)
     set(PostgreSQL_VERSION_STRING "${PostgreSQL_VERSION_STRING}" PARENT_SCOPE)
     return()
   endif()
-  find_package(PostgreSQL 14 REQUIRED)
-  set(PostgreSQL_FOUND TRUE PARENT_SCOPE)
-  set(PostgreSQL_VERSION_STRING "${PostgreSQL_VERSION_STRING}" PARENT_SCOPE)
+  message(FATAL_ERROR
+    "uvpp: libpq must come from third_party/postgresql; no system libpq fallback "
+    "is left (run git submodule update --init --recursive third_party/postgresql)")
 endfunction()
 
 
@@ -1379,118 +1205,51 @@ endif()
 # libraries because Mach-O has no --exclude-libs and static archive symbols
 # cannot be reliably stripped from the dynamic export table.
 
-set(UVPP_ZLIB_PROVIDER "auto" CACHE STRING
-  "Where zlib comes from: auto | vendored | system (auto = third_party/zlib-ng submodule, else system)")
-set_property(CACHE UVPP_ZLIB_PROVIDER PROPERTY STRINGS auto vendored system)
+set(UVPP_ZLIB_PROVIDER "vendored" CACHE STRING
+  "Where zlib comes from: vendored only (third_party/zlib-ng submodule)")
+set_property(CACHE UVPP_ZLIB_PROVIDER PROPERTY STRINGS vendored)
+# No `system` fallback: linking the host zlib by accident is exactly what this
+# build forbids, so the only accepted value is the pinned submodule.
+if(NOT UVPP_ZLIB_PROVIDER STREQUAL "vendored")
+  message(FATAL_ERROR
+    "uvpp: UVPP_ZLIB_PROVIDER=${UVPP_ZLIB_PROVIDER} is no longer supported. "
+    "zlib comes from third_party/zlib-ng only.")
+endif()
 set(UVPP_ZLIB_PREFIX "" CACHE PATH
-  "Explicit zlib install prefix (overrides auto/system discovery; rarely needed now \
-that zlib-ng is the default in-tree dependency).")
+  "Unused placeholder: zlib now always comes from third_party/zlib-ng.")
 
 function(uvpp_find_zlib)
   # zlib-ng is the canonical compressor: a zlib-ABI-compatible drop-in with
-  # SIMD-optimised deflate/inflate and a native CMake build.  It lives in
-  # third_party/zlib-ng as a git submodule and is compiled in tree by default,
-  # the same way libuv and the QUIC libraries are.
-  if(NOT UVPP_ZLIB_PROVIDER STREQUAL "system" AND NOT UVPP_ZLIB_PREFIX AND
-     EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib-ng/CMakeLists.txt")
-    set(_uvpp_saved_build_shared_libs "${BUILD_SHARED_LIBS}")
-    if(UVPP_LINK_DEPS_SHARED)
-      set(BUILD_SHARED_LIBS ON)
-    else()
-      set(BUILD_SHARED_LIBS OFF)
-    endif()
-    set(_uvpp_saved_build_testing "${BUILD_TESTING}")
-    set(BUILD_TESTING OFF)
-    set(ZLIB_COMPAT ON CACHE BOOL "" FORCE)
-    set(ZLIB_ALIASES ON CACHE BOOL "" FORCE)
-    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib-ng"
-                     "${CMAKE_BINARY_DIR}/third_party/zlib-ng" EXCLUDE_FROM_ALL)
-    set(BUILD_TESTING "${_uvpp_saved_build_testing}")
-    set(BUILD_SHARED_LIBS "${_uvpp_saved_build_shared_libs}")
-    if(TARGET zlib-ng)
-      set_target_properties(zlib-ng PROPERTIES POSITION_INDEPENDENT_CODE ON)
-      if(NOT TARGET ZLIB::ZLIB)
-        add_library(ZLIB::ZLIB ALIAS zlib-ng)
-      endif()
-    endif()
-    message(STATUS "uvpp: zlib from third_party/zlib-ng (in-tree, zlib-compatible)")
-    set(ZLIB_FOUND TRUE PARENT_SCOPE)
-    set(ZLIB_VERSION_STRING "zlib-ng 2.3.3 (in-tree)" PARENT_SCOPE)
-    return()
-  endif()
-  if(UVPP_ZLIB_PROVIDER STREQUAL "vendored")
+  # SIMD-optimised deflate/inflate and a native CMake build, pinned as the
+  # third_party/zlib-ng submodule.  It is the only accepted source.
+  set(_zng "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib-ng")
+  if(NOT EXISTS "${_zng}/CMakeLists.txt")
     message(FATAL_ERROR
-      "UVPP_ZLIB_PROVIDER=vendored needs third_party/zlib-ng/CMakeLists.txt "
-      "(run git submodule update --init third_party/zlib-ng)")
+      "uvpp: third_party/zlib-ng is missing (run "
+      "`git submodule update --init --recursive third_party/zlib-ng`)")
   endif()
-  # An explicit prefix wins over any discovery: a drop-in zlib is a build choice,
-  # not something to be guessed from the environment. `find_package` cannot be
-  # asked to prefer it, because CMake's bundled FindZLIB module takes precedence
-  # over an installed config package unless every package in the project is
-  # switched to config mode.
-  if(UVPP_ZLIB_PREFIX)
-    find_path(_uvpp_zlib_include NAMES zlib.h
-              PATHS "${UVPP_ZLIB_PREFIX}/include" NO_DEFAULT_PATH)
-    find_library(_uvpp_zlib_library NAMES z libz zlib
-                 PATHS "${UVPP_ZLIB_PREFIX}/lib" "${UVPP_ZLIB_PREFIX}/lib64" NO_DEFAULT_PATH)
-    if(NOT _uvpp_zlib_include OR NOT _uvpp_zlib_library)
-      message(FATAL_ERROR "UVPP_ZLIB_PREFIX=${UVPP_ZLIB_PREFIX} does not contain "
-                          "include/zlib.h and lib/libz.a")
-    endif()
-    if(NOT TARGET ZLIB::ZLIB)
-      add_library(ZLIB::ZLIB UNKNOWN IMPORTED)
-      set_target_properties(ZLIB::ZLIB PROPERTIES
-        IMPORTED_LOCATION "${_uvpp_zlib_library}"
-        INTERFACE_INCLUDE_DIRECTORIES "${_uvpp_zlib_include}")
-    endif()
-    message(STATUS "uvpp: zlib from UVPP_ZLIB_PREFIX (${_uvpp_zlib_library})")
-    set(ZLIB_FOUND TRUE PARENT_SCOPE)
-    set(ZLIB_VERSION_STRING "custom (UVPP_ZLIB_PREFIX)" PARENT_SCOPE)
-    return()
-  endif()
-  set(_prefer_shared ${UVPP_LINK_DEPS_SHARED})
-  if(APPLE AND _uvpp_shared AND NOT _prefer_shared)
-    message(STATUS "uvpp: shared uvpp on Apple falls back to shared zlib "
-                   "(static archive symbols cannot be hidden reliably)")
-    set(_prefer_shared ON)
-  endif()
-  if(_prefer_shared)
-    set(_order FALSE TRUE)
+  set(_uvpp_saved_build_shared_libs "${BUILD_SHARED_LIBS}")
+  if(UVPP_LINK_DEPS_SHARED)
+    set(BUILD_SHARED_LIBS ON)
   else()
-    set(_order TRUE FALSE)
+    set(BUILD_SHARED_LIBS OFF)
   endif()
-  foreach(_static IN ITEMS ${_order})
-    set(ZLIB_USE_STATIC_LIBS ${_static})
-    if(NOT WIN32)
-      set(_saved_suffixes "${CMAKE_FIND_LIBRARY_SUFFIXES}")
-      if(_static)
-        set(CMAKE_FIND_LIBRARY_SUFFIXES "${CMAKE_STATIC_LIBRARY_SUFFIX}")
-      else()
-        set(CMAKE_FIND_LIBRARY_SUFFIXES "${CMAKE_SHARED_LIBRARY_SUFFIX}")
-      endif()
+  set(_uvpp_saved_build_testing "${BUILD_TESTING}")
+  set(BUILD_TESTING OFF)
+  set(ZLIB_COMPAT ON CACHE BOOL "" FORCE)
+  set(ZLIB_ALIASES ON CACHE BOOL "" FORCE)
+  add_subdirectory("${_zng}" "${CMAKE_BINARY_DIR}/third_party/zlib-ng" EXCLUDE_FROM_ALL)
+  set(BUILD_TESTING "${_uvpp_saved_build_testing}")
+  set(BUILD_SHARED_LIBS "${_uvpp_saved_build_shared_libs}")
+  if(TARGET zlib-ng)
+    set_target_properties(zlib-ng PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(NOT TARGET ZLIB::ZLIB)
+      add_library(ZLIB::ZLIB ALIAS zlib-ng)
     endif()
-    find_package(ZLIB QUIET)
-    if(NOT WIN32)
-      set(CMAKE_FIND_LIBRARY_SUFFIXES "${_saved_suffixes}")
-    endif()
-    if(TARGET ZLIB::ZLIB)
-      if(_static)
-        set(_flavour "static")
-      else()
-        set(_flavour "shared")
-      endif()
-      if(_prefer_shared AND _static)
-        set(_flavour "static (fallback)")
-      elseif(NOT _prefer_shared AND NOT _static)
-        set(_flavour "shared (fallback)")
-      endif()
-      message(STATUS "uvpp: zlib ${ZLIB_VERSION_STRING} (${_flavour})")
-      set(ZLIB_FOUND TRUE PARENT_SCOPE)
-      set(ZLIB_VERSION_STRING "${ZLIB_VERSION_STRING}" PARENT_SCOPE)
-      return()
-    endif()
-  endforeach()
-  set(ZLIB_FOUND FALSE PARENT_SCOPE)
+  endif()
+  message(STATUS "uvpp: zlib from third_party/zlib-ng (in-tree, zlib-compatible)")
+  set(ZLIB_FOUND TRUE PARENT_SCOPE)
+  set(ZLIB_VERSION_STRING "zlib-ng (in-tree)" PARENT_SCOPE)
 endfunction()
 
 # TLS: the one optional external dependency. Off by default so the core stays
@@ -1501,7 +1260,7 @@ if(UVPP_DTLS AND NOT UVPP_TLS)
   message(FATAL_ERROR "UVPP_DTLS=ON needs UVPP_TLS=ON (OpenSSL 3)")
 endif()
 if(UVPP_TLS)
-  uvpp_find_openssl()
+  uvpp_add_openssl()
   if(NOT OPENSSL_FOUND)
     message(FATAL_ERROR "UVPP_TLS=ON needs OpenSSL 3 (static or shared libraries not found)")
   endif()
@@ -1544,7 +1303,7 @@ endif()
 # -DUVPP_NGTCP2_INCLUDE_DIR / _LIBRARY variables) is used instead.
 if(UVPP_NGTCP2)
   if(NOT TARGET OpenSSL::SSL OR NOT TARGET OpenSSL::Crypto)
-    uvpp_find_openssl()
+    uvpp_add_openssl()
     if(NOT OPENSSL_FOUND)
       message(FATAL_ERROR
         "UVPP_NGTCP2=ON needs OpenSSL 3 (the TLS library UVPP_TLS uses)")
@@ -1669,87 +1428,10 @@ if(UVPP_NGTCP2)
       message(STATUS "uvpp: ngtcp2 backend enabled (third_party/ngtcp2, in-tree, crypto=picotls)")
     endif()
   else()
-# QUIC: ngtcp2 from an installed prefix (when third_party/ is not checked out).
-# It is a pure state machine fed datagrams, and its TLS comes from
-# libngtcp2_crypto_picotls: one TLS, one set of libcrypto primitives, no
-# BoringSSL/OpenSSL symbol clash.
-if(UVPP_NGTCP2)
-  if(NOT TARGET OpenSSL::Crypto)
-    find_package(OpenSSL 1.1.1 REQUIRED)
-  endif()
-  find_path(UVPP_NGTCP2_INCLUDE_DIR ngtcp2/ngtcp2.h
-    HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/include ${UVPP_NGTCP2_ROOT}/lib
-    PATH_SUFFIXES include lib/includes includes)
-  find_path(UVPP_NGTCP2_CRYPTO_INCLUDE_DIR ngtcp2/ngtcp2_crypto.h
-    HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/include ${UVPP_NGTCP2_ROOT}/crypto
-    PATH_SUFFIXES include crypto/includes includes)
-  find_library(UVPP_NGTCP2_LIBRARY NAMES ngtcp2 libngtcp2
-    HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/lib ${UVPP_NGTCP2_ROOT}/lib64
-    PATH_SUFFIXES lib lib64)
-  find_library(UVPP_NGTCP2_CRYPTO_LIBRARY NAMES ngtcp2_crypto_picotls libngtcp2_crypto_picotls
-    HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/lib ${UVPP_NGTCP2_ROOT}/lib64
-          ${UVPP_NGTCP2_ROOT}/crypto/picotls
-    PATH_SUFFIXES lib lib64 crypto/picotls)
-  if(NOT UVPP_PICOTLS_INCLUDE_DIR)
-    find_path(UVPP_PICOTLS_INCLUDE_DIR picotls.h
-      HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/include ENV PTLS_ROOT
-      PATH_SUFFIXES include picotls/include)
-  endif()
-  if(NOT UVPP_PICOTLS_CORE_LIBRARY)
-    find_library(UVPP_PICOTLS_CORE_LIBRARY NAMES picotls-core libpicotls-core
-      HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/lib ENV PTLS_ROOT)
-  endif()
-  if(NOT UVPP_PICOTLS_OPENSSL_LIBRARY)
-    find_library(UVPP_PICOTLS_OPENSSL_LIBRARY NAMES picotls-openssl libpicotls-openssl
-      HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/lib ENV PTLS_ROOT)
-  endif()
-  if(NOT UVPP_PICOTLS_MINICRYPTO_LIBRARY)
-    find_library(UVPP_PICOTLS_MINICRYPTO_LIBRARY NAMES picotls-minicrypto libpicotls-minicrypto
-      HINTS ${UVPP_NGTCP2_ROOT} ${UVPP_NGTCP2_ROOT}/lib ENV PTLS_ROOT)
-  endif()
-  if(NOT UVPP_NGTCP2_INCLUDE_DIR OR NOT UVPP_NGTCP2_CRYPTO_INCLUDE_DIR OR
-     NOT UVPP_NGTCP2_LIBRARY OR NOT UVPP_NGTCP2_CRYPTO_LIBRARY OR
-     NOT UVPP_PICOTLS_INCLUDE_DIR OR NOT UVPP_PICOTLS_CORE_LIBRARY OR
-     NOT UVPP_PICOTLS_OPENSSL_LIBRARY)
     message(FATAL_ERROR
-      "UVPP_NGTCP2=ON needs ngtcp2.h, ngtcp2_crypto.h, libngtcp2, "
-      "libngtcp2_crypto_picotls and libpicotls-*; set -DUVPP_NGTCP2_INCLUDE_DIR=, "
-      "-DUVPP_NGTCP2_CRYPTO_INCLUDE_DIR=, -DUVPP_NGTCP2_LIBRARY=, "
-      "-DUVPP_NGTCP2_CRYPTO_LIBRARY= and the UVPP_PICOTLS_* paths.")
-  endif()
-  target_sources(uvpp PRIVATE src/p2p/ngtcp2_backend.cc)
-  set(_uvpp_ngtcp2_backend ON)
-  # A build-tree ngtcp2 splits the generated ngtcp2/version.h out of the source
-  # include dir, hence the extra list; an installed one puts everything together.
-  target_include_directories(uvpp PRIVATE
-    ${UVPP_NGTCP2_INCLUDE_DIR} ${UVPP_NGTCP2_CRYPTO_INCLUDE_DIR} ${UVPP_NGTCP2_EXTRA_INCLUDE_DIRS}
-    ${UVPP_PICOTLS_INCLUDE_DIR} ${OPENSSL_INCLUDE_DIR})
-  # Left-to-right static resolution: the crypto glue calls into libngtcp2, and
-  # picotls-openssl calls into picotls-core, so core must come last.  libcrypto is
-  # appended by raw path afterwards: CMake de-duplicates the imported target.
-  set(_uvpp_ngtcp2_libs ${UVPP_NGTCP2_CRYPTO_LIBRARY} ${UVPP_NGTCP2_LIBRARY})
-  list(APPEND _uvpp_ngtcp2_libs ${UVPP_PICOTLS_OPENSSL_LIBRARY})
-  if(UVPP_PICOTLS_MINICRYPTO_LIBRARY)
-    list(APPEND _uvpp_ngtcp2_libs ${UVPP_PICOTLS_MINICRYPTO_LIBRARY})
-  endif()
-  list(APPEND _uvpp_ngtcp2_libs ${UVPP_PICOTLS_CORE_LIBRARY})
-  target_link_libraries(uvpp PRIVATE ${_uvpp_ngtcp2_libs} OpenSSL::Crypto)
-  if(TARGET OpenSSL::Crypto)
-    get_target_property(_uvpp_openssl_crypto2 OpenSSL::Crypto IMPORTED_LOCATION)
-  endif()
-  if(NOT _uvpp_openssl_crypto2)
-    find_library(_uvpp_openssl_crypto2 NAMES crypto libcrypto)
-  endif()
-  if(_uvpp_openssl_crypto2)
-    target_link_libraries(uvpp PRIVATE "${_uvpp_openssl_crypto2}")
-  else()
-    message(FATAL_ERROR "UVPP_NGTCP2=ON needs libcrypto (its picotls backend uses OpenSSL)")
-  endif()
-  message(STATUS "uvpp: ngtcp2 backend enabled (${UVPP_NGTCP2_LIBRARY})")
-else()
-  set(_uvpp_ngtcp2_libs "")
-endif()
-
+      "UVPP_NGTCP2=ON needs third_party/ngtcp2 (an installed prefix is no longer "
+      "supported: every dependency comes from third_party/, so run "
+      "git submodule update --init third_party/ngtcp2 third_party/picotls)")
   endif()
 endif()
 
@@ -1792,7 +1474,7 @@ endif()
 # authentication is the wrong default to hand to a library user.
 if(UVPP_FILTER_CRYPTO)
   if(NOT TARGET OpenSSL::Crypto)
-    uvpp_find_openssl()
+    uvpp_add_openssl()
     if(NOT OPENSSL_FOUND)
       message(FATAL_ERROR "UVPP_FILTER_CRYPTO=ON needs OpenSSL 3 Crypto (static or shared libraries not found)")
     endif()

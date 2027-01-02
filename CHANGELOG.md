@@ -1,3 +1,68 @@
+## 7.24.22 — 2027-01-02
+
+### 依赖全部收进 `third_party/`：provider 开关清零，OpenSSL/PostgreSQL 由我们自己的 CMake 前端驱动
+
+这一版回答的是一个一致性问题：既然所有依赖都已经 submodule 化，就不该还留着"找不到就用宿主机的"
+这条路。四个 `*_PROVIDER` 的 `system` 分支（以及 libuv 的 `fetch`）全部删除，传旧值现在是 configure
+阶段的硬错误，构建既不会联网也不会悄悄链上系统库。
+
+| 依赖 | 以前 | 现在 |
+|---|---|---|
+| libuv | `auto`（有 submodule 用，否则 FetchContent 联网拉） / `fetch` / `vendored` / `system` | 只有 `third_party/libuv` submodule；`fetch`、`system` 报错 |
+| zlib-ng | `auto\|vendored\|system`，`system` 回退宿主 zlib | 只有 `third_party/zlib-ng` |
+| Protobuf | `auto\|vendored\|system`，`auto` 在交叉编译时选 system | 只有 `third_party/protobuf` |
+| OpenSSL 3.6.5 | `auto`（ExternalProject 跑 `Configure`+`make`） / `vendored` / `system`（`find_package`） | 只有 `third_party/openssl`，由仓库内 `cmake/third_party/openssl` 的 CMake 前端编译 |
+| PostgreSQL libpq | `auto\|vendored\|system`（`find_package(PostgreSQL 14)`） | 只有 `third_party/postgresql`，由 `cmake/third_party/postgresql` 驱动 |
+
+OpenSSL 与 PostgreSQL 的上游没有 CMake，所以这两个前端不是"再写一套构建"，而是**只让上游干它才是
+权威的那一步**：OpenSSL 的 `perl Configure` 产出 `configdata.pm` 与生成源码，`make build_generated`
+展开 `*.h.in` 与各架构 asm；`gen_cmake.pl` 把 `configdata.pm` 渲染成对象清单（每对象的源文件、include、
+define、生成依赖），之后的 1129 个对象全部由 CMake 编译链接，产出 `libcrypto` / `libssl` 并直接提供
+`OpenSSL::SSL` / `OpenSSL::Crypto`。这样"CMake 编出来的库"和"上游 Makefile 会编出来的库"是同一份，
+不存在两套编译决策（实测：1158 个对象，`libcrypto.a` 12.6 MB / `libssl.a` 14.8 MB，`nm` 自校验
+库内 `ossl_*` 未定义符号为 0）。
+
+六个踩过就写下来的坑，都在 `cmake/third_party/openssl/` 的注释里：
+
+1. **`configdata.pm` 的路径是相对 build dir 的**，且自带 sourcedir 前缀，直接用会拼出
+   `third_party/openssl/../../../..` 这种重复路径，必须 `Cwd::abs_path` 归一。
+2. **生成源要在清单重渲染前落地**：`*.s`、`crypto/buildinf.h` 这类由 Makefile 规则产出的文件第一次
+   渲染时不存在，必须"渲染 → 交给 make 生成 → 再渲染一遍"，否则对象清单会静默少 42 个
+   （`providers/common` 子档案成员就是这么丢的，症状是 `legacy_blake2.c` 链接时缺 `ossl_blake2b_final`）。
+3. **三个路径宏必须用 `-include` 送进去**：`-DOPENSSLDIR="..."` 无论走 `COMPILE_DEFINITIONS` 还是
+   `SHELL:` 都会被 CMake 与编译器二次转义成 `""/path""` 或断行，写进
+   `openssl_prefix_defines.h` 强制包含才彻底绕开。
+
+4. **顶层必须 `LANGUAGES C CXX ASM`**：`project()` 少写 `ASM` 时 CMake 会**静默丢弃**所有 `.s`
+   （既不报错也不生成对象），症状是 `whirlpool_block`、`OPENSSL_instrument_bus` 一类"汇编才提供"
+   的符号在链接期才炸；启用后 `build.make` 里的 `.s.o` 从 0 变成 200。
+5. **不能只信 `configdata.pm` 的对象图**：providers 在上游是独立 module，对象经
+   `providers/*.a` 子档案进来；`crypto/sha/keccak1600.c`、`ssl/record/methods/tls_pad.c` 这类
+   可移植 C 兜底源被折进 `$ARCH` 变量后只剩 asm 变体可见。清单改为**按目录扫**（providers / crypto /
+   ssl，build 树与源树各扫一遍去重），只保留 `configdata.pm` 文本提到过的文件名——这一句同时把
+   fips、`rc5`/`md2`、`lms`、`winstore` 这些本构型不该编的文件挡在外面。
+6. **asm 与 C 兜底源是互斥的**：`crypto/cpuid.c` 的 `OPENSSL_instrument_bus*` 与
+   `<arch>cpuid.s` 重名，上游给 `cpuid.c` 传 `-DOPENSSL_CPUID_OBJ` 让 C 兜底整段消失；
+   我们按文件补这个 define（`set_source_files_properties(... COMPILE_DEFINITIONS)`），否则
+   两个对象同时进档案，消费者一链接就 `multiple definition`。`libssl.a` 同理不再塞 libcrypto 对象，
+   由 `target_link_libraries(... PUBLIC uvpp_openssl_crypto)` 表达依赖。
+
+KTLS 同时从"没动过"变成"默认打开"：`UVPP_OPENSSL_KTLS`（默认 ON，Linux）给 `Configure` 传
+`enable-ktls`。此前树内那份 OpenSSL 是 `no-ktls` 配置，`libssl.a` 里 ktls 符号为 0，
+所以任何"TLS 已用内核卸载"的说法都不成立——现在 KTLS A/B 才有意义。
+
+**KTLS 的运行期验证有环境前置**：KTLS 走 `TCP_ULP=tls`，需要内核带 `CONFIG_TLS`。当前这台构建机的
+内核（6.6.95）没有这个 ULP（`setsockopt(IPPROTO_TCP, TCP_ULP, "tls")` 返回 `ENOENT`，`tcp_available_ulp`
+为空），所以 `SSL_OP_ENABLE_KTLS` 会被上层静默降级回用户态加解密、`BIO_get_ktls_send()` 恒为 0。
+本轮因此只锁定了"编译期 KTLS 打开"（`nm libssl.a | grep -ci ktls` = 17），**没有**产出
+ktls on/off 的吞吐差数字；要拿到那个数字，需要在带 `CONFIG_TLS` 的机器上跑
+`/tmp/ktlsprobe.c`（同二进制、只切 `SSL_OP_ENABLE_KTLS`，打印 MB/s、cpu-s/MiB、`BIO_get_ktls_send/recv`）。
+该机上同一探针的对照数字（2 vCPU 回环、TLS1.3 `TLS_AES_256_GCM_SHA384`、1 MiB 写、256 MiB 传输、
+三轮取稳）：**66–68 MiB/s、0.03 cpu-s/MiB，ktls 开与关完全一致**——正是上面说的"降级回用户态"的表现。
+
+测试：`scripts/ci/gen_options_doc.py` 重新生成 `docs/OPTIONS.md`（四个 provider 只剩 `vendored`）；
+`third_party/picoquic` 残留目录删除（v7.24.11 起 picoquic 已不在树内，目录是捡漏留下来的）。
+
 ## 7.24.21 — 2027-01-02
 
 ### 排空期两个"怪现象"的真因：最后一个响应被 cork 缓冲吞掉，以及排空做完没人停 loop
@@ -211,7 +276,7 @@ TLS/TCP 与 QUIC 两条入口上，两边的数字可以直接对着看。
   换栈要把 `RunOne` 的建连+TLS 前缀抽成可替换的一段，留到下一片）；`race_ms` 在真 socket 上的
   验证。
 
-## 7.24.14 — 2027-01-02
+## 7.24.22 — 2027-01-02
 
 ### `uvppd --quic-listen`：QUIC 从"能接"到"进程里真接"（PLAN-SIGNALING §14.8）
 

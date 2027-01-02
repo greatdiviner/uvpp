@@ -16,13 +16,10 @@ cmake --install build --prefix /opt/uvpp
 # 可选模块
 # -DUVPP_TLS=ON  -DUVPP_HTTP=ON  -DUVPP_KCP=ON  -DUVPP_FS=ON  -DUVPP_FEC=ON
 # -DUVPP_NGTCP2=ON                     # third_party submodule, built in tree
+# 依赖一律来自 third_party submodule：*_PROVIDER=system / fetch 已删除，传了会 configure 报错
 # -DUVPP_POSTGRES=ON                    # libpq from third_party/postgresql
-# -DUVPP_ZLIB_PROVIDER=system           # 只有不想用树内 zlib-ng 时才需要
-# -DUVPP_OPENSSL_PROVIDER=system        # 只有不想用树内 OpenSSL 时才需要
 # -DUVPP_PROTOBUF=ON                    # protobuf-lite + protoc from third_party/protobuf
 # -DUVPP_PROTOC_EXECUTABLE=/usr/bin/protoc  # 交叉编译时指定宿主机 protoc
-# -DUVPP_PROTOBUF_PROVIDER=system        # 只有不想用树内 protobuf 时才需要
-# -DUVPP_POSTGRES_PROVIDER=system       # 只有不想用树内 libpq 时才需要
 # -DUVPP_POSTGRES_BISON=/opt/bison/bin/bison -DUVPP_POSTGRES_FLEX=/opt/flex/bin/flex  # bison/flex 不在 PATH 上时
 ```
 

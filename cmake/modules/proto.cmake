@@ -12,9 +12,16 @@ set(UVPP_PROTO_SOURCES "")
 set(UVPP_PROTO_GENERATED_HEADERS "")
 set(UVPP_PROTO_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/proto_gen")
 
-set(UVPP_PROTOBUF_PROVIDER "auto" CACHE STRING
-  "Where protobuf-lite + protoc come from: auto | vendored | system (auto = in-tree third_party/protobuf submodule when not cross-compiling, else system find_package)")
-set_property(CACHE UVPP_PROTOBUF_PROVIDER PROPERTY STRINGS auto vendored system)
+set(UVPP_PROTOBUF_PROVIDER "vendored" CACHE STRING
+  "Where protobuf-lite + protoc come from: vendored only (third_party/protobuf submodule)")
+set_property(CACHE UVPP_PROTOBUF_PROVIDER PROPERTY STRINGS vendored)
+# No system lookup and no auto-detect: protobuf is a pinned submodule, so the
+# protoc that generates the schemas always matches the library they link.
+if(NOT UVPP_PROTOBUF_PROVIDER STREQUAL "vendored")
+  message(FATAL_ERROR
+    "uvpp: UVPP_PROTOBUF_PROVIDER=${UVPP_PROTOBUF_PROVIDER} is no longer supported. "
+    "protobuf comes from third_party/protobuf only.")
+endif()
 set(UVPP_PROTOC_EXECUTABLE "" CACHE FILEPATH
   "Host protoc executable for UVPP_PROTOBUF=ON (required when UVPP_PROTOBUF_PROVIDER=vendored and cross-compiling)")
 
@@ -24,14 +31,7 @@ if(UVPP_PROTOBUF)
   if(EXISTS "${_uvpp_proto_src}/CMakeLists.txt")
     set(_uvpp_proto_has_vendored TRUE)
   endif()
-  set(_uvpp_proto_provider "${UVPP_PROTOBUF_PROVIDER}")
-  if(_uvpp_proto_provider STREQUAL "auto")
-    if(_uvpp_proto_has_vendored AND NOT CMAKE_CROSSCOMPILING)
-      set(_uvpp_proto_provider "vendored")
-    else()
-      set(_uvpp_proto_provider "system")
-    endif()
-  endif()
+  set(_uvpp_proto_provider "vendored")
 
   if(_uvpp_proto_provider STREQUAL "vendored")
     if(NOT _uvpp_proto_has_vendored)
@@ -81,23 +81,6 @@ if(UVPP_PROTOBUF)
       set(_uvpp_proto_protoc_cmd "$<TARGET_FILE:protobuf::protoc>")
       set(_uvpp_proto_provider_desc "vendored 3.21.12, in-tree protoc")
     endif()
-  elseif(_uvpp_proto_provider STREQUAL "system")
-    # FindProtobuf (CMake >= 3.9) provides protobuf::libprotobuf-lite and
-    # protobuf::protoc; override the search with -DProtobuf_* if protobuf lives
-    # in a non-standard prefix.
-    find_package(Protobuf REQUIRED)
-    if(NOT TARGET protobuf::libprotobuf-lite)
-      message(FATAL_ERROR
-        "uvpp: FindProtobuf did not provide protobuf::libprotobuf-lite "
-        "(need the protobuf-lite library; set Protobuf_LITE_LIBRARY)")
-    endif()
-    if(NOT Protobuf_PROTOC_EXECUTABLE)
-      message(FATAL_ERROR "uvpp: FindProtobuf did not provide Protobuf_PROTOC_EXECUTABLE")
-    endif()
-    set(_uvpp_proto_protoc_cmd "${Protobuf_PROTOC_EXECUTABLE}")
-    set(_uvpp_proto_provider_desc "system ${Protobuf_VERSION}, protoc ${Protobuf_PROTOC_EXECUTABLE}")
-  else()
-    message(FATAL_ERROR "uvpp: unknown UVPP_PROTOBUF_PROVIDER='${UVPP_PROTOBUF_PROVIDER}'")
   endif()
 
   set(UVPP_PROTO_SCHEMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/proto")

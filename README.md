@@ -243,21 +243,23 @@ In one line: **a C++23 coroutine network stack on top of libuv**, not "yet anoth
 
 ## Third-party dependencies
 
-Everything optional is vendored under `third_party/` and built in tree by CMake: libuv (always), zlib-ng (compression), picotls + ngtcp2 (QUIC data path), OpenSSL 3 (TLS/DTLS, the AEAD filters, P2P AES-GCM, QUIC crypto and SQLCipher), PostgreSQL (the optional libpq client), Protobuf 21.12 (optional `UVPP_PROTOBUF` control-plane layer: libprotobuf-lite + protoc) and simdjson 5.6.0 (JSON parsing for `UVPP_INTEGRATIONS`: single-header `simdjson.cpp`, compiled into uvpp) are git submodules pinned at fixed commits (`git clone --recursive` is the whole setup), while SQLite / SQLCipher / KCP stay as plain source files under `third_party/sqlite3`, `third_party/sqlcipher` and `third_party/kcp` (official amalgamation snapshots and the uvpp KCP 64-bit-conv fork). `pb` and `snappy` remain self-contained. The provider-switched ones share one `auto | vendored | system` pattern: `auto` builds the submodule in tree and only falls back to the host library when the submodule, or a tool its build needs, is missing.
+Everything is vendored under `third_party/` as git submodules pinned at fixed commits (`git clone --recursive` is the whole setup), and CMake is the only thing that builds or links it. There is no provider switch left: `-DUVPP_LIBUV_PROVIDER=system`, `-DUVPP_OPENSSL_PROVIDER=system`, `-DUVPP_ZLIB_PROVIDER=system`, `-DUVPP_POSTGRES_PROVIDER=system` or `fetch` is a hard configure error, so a build can neither reach the network nor silently link a host copy of a library.
 
-| Dependency | Used by | Switch | In-tree build needs | Force the system copy with |
-| --- | --- | --- | --- | --- |
-| libuv | every transport | `UVPP_LIBUV_PROVIDER=auto\|fetch\|vendored\|system` | CMake | `system` |
-| zlib-ng | HTTP/WS gzip and deflate (`UVPP_FILTER_ZLIB=ON`), `uvpp::filter` | `UVPP_ZLIB_PROVIDER=auto\|vendored\|system` | CMake | `system` |
-| OpenSSL 3.6 | TLS/DTLS, AEAD filters (`UVPP_FILTER_CRYPTO`), P2P AES-GCM, QUIC crypto, SQLCipher | `UVPP_OPENSSL_PROVIDER=auto\|vendored\|system` | perl + make (upstream's own Configure) | `system` |
-| ngtcp2 (+ picotls) | P2P QUIC data path | `UVPP_NGTCP2`, `UVPP_NGTCP2_ROOT` for a prebuilt prefix | CMake | external prefix |
-| PostgreSQL 18 (libpq) | `UVPP_POSTGRES` store client | `UVPP_POSTGRES_PROVIDER=auto\|vendored\|system` | make + flex + bison (upstream's Git-checkout requirement) | `system` |
-| SQLite / SQLCipher | metadata store, PCDN block cache | `UVPP_PLUGIN_STORE_SQLITE` / `UVPP_PLUGIN_STORE_SQLCIPHER` | vendored amalgamations (`third_party/sqlite3`, `third_party/sqlcipher`), plain source files | — |
-| Protobuf 21.12 (`libprotobuf-lite` + `protoc`) | `UVPP_PROTOBUF` control-plane layer | `UVPP_PROTOBUF_PROVIDER=auto\|vendored\|system`; cross-compiling uses `UVPP_PROTOC_EXECUTABLE` for a host protoc | CMake | `system` |
-| KCP (ikcp) | `UVPP_KCP` | vendored source + documented patch (`third_party/kcp`), plain source files | — | — |
-| simdjson 5.6.0 | `UVPP_INTEGRATIONS` (`json_scan` / ES / Consul JSON) | submodule `third_party/simdjson` (single-header `simdjson.cpp` compiled into uvpp) | — | — |
+Two upstream projects ship no CMake build (OpenSSL is `perl Configure` plus a Makefile, PostgreSQL is autoconf plus make). For those, uvpp maintains the CMake front-end itself, in `cmake/third_party/openssl` and `cmake/third_party/postgresql`: the upstream step runs only where it is the tool of record for code generation (OpenSSL's `Configure` layout table, `build_generated` header/asm expansion, PostgreSQL's configure), and every compile and link after that is a CMake target. `cmake/third_party/openssl/gen_cmake.pl` renders `configdata.pm` into an object list instead of re-deriving OpenSSL's build decisions, which is why the library CMake produces is the same one upstream's Makefile would have produced.
 
-The in-tree OpenSSL and PostgreSQL paths are POSIX-only: on Windows `auto` uses the system libraries (point CMake at them with your usual prefix variables, or pass `-DUVPP_OPENSSL_PROVIDER=system` / `-DUVPP_POSTGRES_PROVIDER=system`).
+| Dependency | Used by | Where it comes from | Build driver |
+| --- | --- | --- | --- |
+| libuv 1.53.0 | every transport | submodule `third_party/libuv` | CMake |
+| zlib-ng | HTTP/WS gzip and deflate (`UVPP_FILTER_ZLIB=ON`), `uvpp::filter` | submodule `third_party/zlib-ng` | CMake |
+| OpenSSL 3.6.5 | TLS/DTLS, AEAD filters (`UVPP_FILTER_CRYPTO`), P2P AES-GCM, QUIC crypto, SQLCipher | submodule `third_party/openssl` | `cmake/third_party/openssl` (Configure for code generation only; CMake compiles every object; `enable-ktls` on Linux) |
+| ngtcp2 (+ picotls) | P2P QUIC data path | submodules `third_party/ngtcp2`, `third_party/picotls` | CMake |
+| PostgreSQL 18 (libpq) | `UVPP_POSTGRES` store client | submodule `third_party/postgresql` | `cmake/third_party/postgresql` (configure for code generation only; needs bison + flex for a Git checkout) |
+| Protobuf 21.12 (`libprotobuf-lite` + `protoc`) | `UVPP_PROTOBUF` control-plane layer | submodule `third_party/protobuf` | CMake; cross-compiling takes `UVPP_PROTOC_EXECUTABLE` for a host protoc |
+| simdjson 5.6.0 | `UVPP_INTEGRATIONS` (`json_scan` / ES / Consul JSON) | submodule `third_party/simdjson` | single-header `simdjson.cpp` compiled into uvpp |
+| SQLite / SQLCipher | metadata store, PCDN block cache | plain source files `third_party/sqlite3`, `third_party/sqlcipher` (official amalgamations) | CMake; conditional compile of exactly one |
+| KCP (ikcp) | `UVPP_KCP` | plain source files `third_party/kcp` (uvpp's 64-bit-conv fork, documented patch) | CMake |
+
+SQLite and SQLCipher stay plain source files rather than submodules: they are distributed as single amalgamation snapshots, and both sit behind one `uvpp::store` C++ interface, so the choice between them is a conditional compile, not a dependency resolution.
 
 ## Clocks and timers
 
