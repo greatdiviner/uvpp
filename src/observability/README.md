@@ -265,7 +265,67 @@ bytes json/quill  94000000 B    360 writes
 
 JSON 写出没有引入第三方库：自研直接写 30.2 ns/条；同一份内容用 yyjson 0.13 每条新建 doc 115.8 ns、复用 doc 74.4 ns、接 bump arena 60.8 ns —— 写侧换库是退化，读侧（解析）才是 yyjson 的位置。
 
-## 9. 复现与门禁
+## 9. 在业务模块里接入
+
+接入只有三步，**不要**为了打一行日志去 `std::string` 拼串（拼串本身就是这条路径上最大的一次分配）。
+
+```cpp
+if (log::Logger& lg = log::Default(); lg.Enabled(log::Level::kInfo, "signaling.register")) {
+  const log::FieldValue fields[] = {
+      log::Field("peer.id", peer_id),                    // std::string_view
+      log::Field("register.replay", replay),             // bool
+      log::Field("endpoint.count", static_cast<std::int64_t>(endpoints.size())),
+  };
+  lg.LogWithFields(log::Level::kInfo, "signaling.register", "register accepted", fields);
+}
+```
+
+### 9.1 三条硬规则
+
+1. **先 `Enabled(level, tag)` 再建字段数组。** 被过滤时这条路径只剩一次原子读；漏了这一步，字段构造（包括 `Field()` 里的整数转字符串）会白跑。
+2. **`LogWithFields` 的 `fields` 是 `std::span<const FieldValue>`**，传栈上数组即可；它只在本调用内被消费，不会持有指针。要固定源码位置用 `LogWithFieldsAt`。
+3. **`message` 用短句，变化的信息放字段。** `"register accepted"` 而不是 `"register accepted for peer 42 (replay=false)"` —— 前者在文本 sink 里是一段常量，后者每行都要重新格式化。
+
+### 9.2 级别怎么定
+
+| 级别 | 用在哪 | 判据 |
+|---|---|---|
+| `kDebug` | 每连接、每次请求级的高频事件 | 生产默认关；万级 QPS 的路径上 Info 会自己变成负载 |
+| `kInfo` | 业务事件（注册成功、任务下发、状态迁移） | 一个业务动作一行，不与数据量成正比 |
+| `kWarn` / `kError` | 可恢复的异常 / 需要人看懂的失败 | 必须带足以定位的字段（id、错误码） |
+| `kFatal` | 进程即将退出 | 走同步落盘，不受 `flush_each` 影响 |
+
+### 9.3 tag 与字段命名
+
+- **tag 用 `子系统.事件`**，点分、全小写、不超过两级：`signaling.conn`、`signaling.register`、`pcdn.dispatch`。tag 会被 Logger 的路由表匹配，`RouterSink` 按它分流文件。
+- **字段名有 OTel 语义就照 OTel 写**：`network.transport`、`server.connection.id`、`peer.id`、`session.id`、`error.type`。自有的再自己起名（`pcdn.node`、`register.replay`）。
+- **不要把 id 塞进 tag**（否则路由表爆炸、文件句柄也跟着爆）；id 是字段。
+
+### 9.4 怎么测
+
+用 `tests/support/test_support.h` 的 `LogCapture`：它把 `Default()` 临时接到 `MemorySink`，析构时还原原 sink 与级别，断言直接读快照。
+
+```cpp
+uvpp_test::LogCapture logs(uvpp::log::Level::kInfo);
+// ... 触发一次注册
+CHECK_TRUE(uvpp_test::WaitFor([&]() { return logs.CountTag("signaling.register") == 1; }));
+const auto line = logs.FirstTag("signaling.register");
+CHECK_TRUE(line.has_value() && line->message == "register accepted");
+```
+
+断言要落在**真实调用点**（真实握手、真实下发），不要为了打日志而新建测试专用的调用路径；高频路径上的用例记得先等 `stats().active == 0` 再读日志，否则读循环收尾的先后顺序会让断言偶发失败。
+
+### 9.5 已在哪些地方落地
+
+| 位置 | tag | 级别 |
+|---|---|---|
+| `src/signaling/access.cc`（连接建立 / 收尾） | `signaling.conn` | `kDebug` |
+| `src/signaling/access_session.cc`（注册成功 / 幂等回放） | `signaling.register` | `kInfo` |
+| `src/pcdn/deploy_dispatcher.cc`（首次下发 / 幂等命中） | `pcdn.dispatch` | `kInfo` |
+
+逐包路径（转发、编解码）**还没有接**：那里的约束是先有采样开关与零分配字段，再谈打点，否则日志会盖过被观测的路径本身。
+
+## 10. 复现与门禁
 
 ```sh
 # 单元测试（四个分组）
@@ -285,7 +345,7 @@ cmake -DUVPP_BUILD_BENCHMARKS=ON -DUVPP_BENCH_COMPETITORS_DIR=/path/to/dir ..
 cmake -DUVPP_SANITIZE=address,undefined -DUVPP_BUILD_TESTS=ON .. && make uvpp_tests -j1
 ```
 
-## 10. 已知限制
+## 11. 已知限制
 
 - **平台**：Linux x86_64 有实测；Windows/macOS 只有 CI 采数作业（无预算行，只采不判）；Android/iOS 未在真机量过。
 - **`mapped`/`zero_copy` 语义正确但更慢**（缺页），默认走 WAL。
@@ -294,7 +354,7 @@ cmake -DUVPP_SANITIZE=address,undefined -DUVPP_BUILD_TESTS=ON .. && make uvpp_te
 - **归档无读取接口**：只保证压缩包可被标准工具解开。
 - **`quota_bytes` 按实例计**：多进程共享目录需要上层自己收敛。
 
-## 11. 相关文档
+## 12. 相关文档
 
 | 文档 | 内容 |
 |---|---|

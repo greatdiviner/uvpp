@@ -25,6 +25,10 @@
 `endpoint.version` 对得上）、`dispatcher.push_ack_complete_happy_path`（追加断言：`pcdn.dispatch` 带 `task.id`）。
 为此在 `tests/support/test_support.h` 加了 `LogCapture`（把 `Default()` 临时接到 `MemorySink`，析构还原原 sink 与级别）。
 
+接入写法同时写进 `src/observability/README.md` 新增的第 9 节（"在业务模块里接入"）：三步写法、三条硬规则
+（先 `Enabled` 再建字段、`fields` 传栈上数组、message 常量 + 变化信息进字段）、级别判据表、tag 与字段
+命名约定、用 `LogCapture` 在真实调用点上断言的写法，并列了已落地的三处位置与"逐包路径为什么还没接"。
+
 ## 7.24.12 — 2027-01-02
 
 ### 信令面 QUIC 监听落地：`sig:quic` 从"能接一条已建好的 stream"到"自己能接连接"（PLAN-SIGNALING §14.8）
