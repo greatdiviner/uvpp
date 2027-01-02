@@ -71,6 +71,8 @@ struct UvppdDaemon::Impl {
   std::atomic<std::size_t> drain_stale_routes{0};
   /// 排空期路由对账报错的次数（保守保持 DRAINING，不让"对不上"被当成"干净"）。
   std::atomic<std::uint64_t> drain_route_errors{0};
+  /// 排空期被拒的新连接条数（`Stop()` 已开始之后才接上来的流）。
+  std::atomic<std::uint64_t> rejected_draining{0};
   std::atomic<std::uint64_t> rate_limited{0};
   std::atomic<std::uint64_t> guard_server_limited{0};
   std::atomic<std::uint64_t> guard_tenant_limited{0};
@@ -247,14 +249,22 @@ Task<Result<void>> UvppdDaemon::Start() {
   co_return Result<void>{};
 }
 
+Task<void> UvppdDaemon::SignalShutdown() {
+  auto stopped = co_await Stop("sigterm");
+  (void)stopped;  // 失败也要停：继续 Run() 只会把进程挂在这里等 SIGKILL。
+  if (stop_loop_after_drain_ && loop_ != nullptr) loop_->Stop();
+  co_return;
+}
+
 Task<void> UvppdDaemon::ServeUntilStopped() {
   auto served = co_await access_->Serve();
   (void)served;
   co_return;
 }
 
-Result<void> UvppdDaemon::InstallSignalHandlers() {
+Result<void> UvppdDaemon::InstallSignalHandlers(bool stop_loop_after_drain) {
   if (signals_.armed()) return Result<void>{};
+  stop_loop_after_drain_ = stop_loop_after_drain;
   // SIGPIPE 必须先忽略。信令服务每天都在写"对端已经走掉"的 socket（客户端放弃握手、
   // 浏览器关标签页、代理掉线），POSIX 默认处置是把整个进程杀掉——安静到连一行日志都没有。
   if (int pipe = IgnoreSigPipe(); pipe != 0) return Error(pipe);
@@ -265,7 +275,7 @@ Result<void> UvppdDaemon::InstallSignalHandlers() {
         auto self = weak.lock();
         if (!self) return;
         if (self->stopping_) return;
-        (void)Spawn(self->loop_, self->Stop("sigterm"));
+        (void)Spawn(self->loop_, self->SignalShutdown());
       },
       options_.include_sigint);
   if (!installed) return Error(installed.error());
@@ -276,6 +286,7 @@ Result<void> UvppdDaemon::InstallSignalHandlers() {
 Task<Result<AccessDrainReport>> UvppdDaemon::Stop(std::string reason) {
   if (stopping_) co_return Error(UV_EALREADY);
   stopping_ = true;
+  if (options_.on_drain_start) options_.on_drain_start();
 
   // 排空期不再接受新的下行推送：`LocalPushDispatcher` 关闸，已经进队列的帧照常写完。
   if (local_push_ != nullptr) local_push_->SetDraining(true);
@@ -322,6 +333,13 @@ Task<Result<AccessDrainReport>> UvppdDaemon::Stop(std::string reason) {
 
 Task<Result<void>> UvppdDaemon::AcceptStream(wire::TransportType transport,
                                              std::shared_ptr<Stream> stream) {
+  if (stopping_) {
+    // 排空期不再接新连接：见头文件里 `AcceptStream` 的说明（收了会把 `sig:route`
+    // 写回去，`Drain` 的 `live()==0` 条件就永远不成立）。
+    impl_->rejected_draining.fetch_add(1, std::memory_order_relaxed);
+    if (stream != nullptr) stream->Close();
+    co_return Error(UV_ECANCELED);
+  }
   co_return co_await access_->AcceptStream(transport, std::move(stream));
 }
 
@@ -878,7 +896,8 @@ Task<void> UvppdDaemon::AfterSessionPacket(std::shared_ptr<AccessConnection> con
   // 都要 peer_id。注册帧自己进 `connection_peers_` 时还没有 peer（它在会话层才被赋值）。
   connection_peers_[connection->id()].peer_id = state->peer_id;
 
-  const std::int64_t now_ms = static_cast<std::int64_t>(NowMillis());
+  // 只有 Redis 分支用得上；无 Redis 构建里它必须留着参数位但未使用。
+  [[maybe_unused]] const std::int64_t now_ms = static_cast<std::int64_t>(NowMillis());
   /// 合并路径（`ConnLease` 的认领脚本顺手写了 `sig:route`）已经把这条路由写进 Redis 了，
   /// 这里只需要把 keeper 的在线集合对齐，别再多发一次 `SET`。
   bool route_written = false;
@@ -1106,6 +1125,9 @@ std::string UvppdDaemon::MetricsText() const {
           static_cast<double>(impl_->drain_stale_routes.load(std::memory_order_relaxed)));
   counter("uvppd_drain_route_errors", "drains where sig:route reconcile returned an error",
           static_cast<double>(impl_->drain_route_errors.load(std::memory_order_relaxed)));
+  counter("uvppd_connections_rejected_draining",
+          "new connections refused because the node was already draining",
+          static_cast<double>(impl_->rejected_draining.load(std::memory_order_relaxed)));
   counter("uvppd_rate_limited", "frames rejected by the guard",
           static_cast<double>(impl_->rate_limited.load(std::memory_order_relaxed)));
   counter("uvppd_guard_limited_server", "server-tier rate limit hits",

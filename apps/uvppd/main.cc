@@ -422,7 +422,7 @@ Task<void> ServeAdmin(std::shared_ptr<Stream> stream, std::shared_ptr<UvppdDaemo
   if (connection == nullptr) co_return;
   for (;;) {
     auto request = co_await connection->ReadRequest();
-    if (!request) co_return;
+    if (!request) break;
     if (request->method != Method::kGet && request->method != Method::kHead) {
       co_await Reply(*connection, 405, "text/plain", "only GET/HEAD\n");
     } else if (request->target == "/healthz" || request->target == "/readyz") {
@@ -434,8 +434,12 @@ Task<void> ServeAdmin(std::shared_ptr<Stream> stream, std::shared_ptr<UvppdDaemo
     } else {
       co_await Reply(*connection, 404, "text/plain", "no such route\n");
     }
-    if (!connection->keep_alive()) co_return;
+    if (!connection->keep_alive()) break;
   }
+  // 最后一个响应必须排空再放手：`TcpStream` 把小响应攒在 cork 缓冲里等下一次读事件，
+  // 直接 `co_return` 会把 `/healthz`、`/readyz` 这类短回答连同流一起丢掉（客户端只
+  // 看到空连接）。排空期探针正是走这条路，所以这一步是"排空期还得能观测"的前提。
+  (void)co_await connection->Finish();
 }
 
 Task<void> ServeWss(std::shared_ptr<uvpp::http::Server> server) {
@@ -569,6 +573,11 @@ int main(int argc, char** argv) {
   }
 
   UvppdOptions options = std::move(config.options);
+  // 排空开始的日志锚点：排空可能只有 1 ms，轮询抓不到 `draining`，钩子是唯一可靠的时间点。
+  options.on_drain_start = []() {
+    std::printf("uvppd: draining\n");
+    std::fflush(stdout);
+  };
   options.tls = tls;
 
   std::shared_ptr<uvpp::http::Server> wss_server;

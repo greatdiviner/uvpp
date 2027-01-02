@@ -549,6 +549,64 @@ UVPP_TEST(uvppd_daemon, metrics_appender_adds_foreign_counters_verbatim) {
   thread.Join();
 }
 
+Task<void> AcceptRejected(std::shared_ptr<UvppdDaemon> daemon, std::shared_ptr<Stream> stream,
+                         std::atomic<int>* out) {
+  auto accepted = co_await daemon->AcceptStream(w::TransportType::kTlsTcp, std::move(stream));
+  out->store(accepted ? 0 : accepted.error());
+}
+
+// 排空期不许有新连接进来：
+// 收了会把 `sig:route` 写回去，`Drain` 的 `live()==0` 条件永远不成立，等于自己拆自己的
+// 排空；拒绝的条数要能被 `/metrics` 看到（滚动重启时这是"还有流量打过来"的唯一信号）。
+UVPP_TEST(uvppd_daemon, drain_rejects_a_new_connection_and_counts_it) {
+  LoopFixture thread;
+  CHECK_EQ(thread.Start(), 0);
+
+  std::shared_ptr<UvppdDaemon> daemon;
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    auto created = UvppdDaemon::Create(thread.loop(), BaseOptions(), MakeAuthenticator());
+    CHECK_TRUE(static_cast<bool>(created));
+    if (created) daemon = *created;
+  }));
+  CHECK_TRUE(daemon != nullptr);
+  auto started = std::make_shared<StartState>();
+  thread.RunInLoopSync([&]() { (void)uvpp::Spawn(thread.loop(), RunStart(daemon, started.get())); });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return started->done == 1; }));
+  CHECK_EQ(started->status.load(), 0);
+  CHECK_TRUE(daemon->accepting_new_connections());
+
+  // 一条存量连接：排空有活干，"拒新连接"与"排空存量"必须能同时成立。
+  auto live = MockStream::CreatePair(thread.loop());
+  thread.RunInLoopSync([&]() {
+    (void)uvpp::Spawn(thread.loop(),
+                      daemon->AcceptStream(w::TransportType::kTlsTcp, live.server));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return daemon->access().stats().active == 1; }));
+
+  auto stop = std::make_shared<StopState>();
+  thread.RunInLoopSync([&]() { (void)uvpp::Spawn(thread.loop(), RunStop(daemon, stop.get(), "sigterm")); });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return !daemon->accepting_new_connections(); }));
+
+  auto fresh = MockStream::CreatePair(thread.loop());
+  auto rejected = std::make_shared<std::atomic<int>>(0);
+  thread.RunInLoopSync([&]() {
+    (void)uvpp::Spawn(thread.loop(), AcceptRejected(daemon, fresh.server, rejected.get()));
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return rejected->load() != 0; }));
+  CHECK_EQ(rejected->load(), static_cast<int>(UV_ECANCELED));
+  // 被拒的流当场关掉，别让对端挂着等一个永远不会来的握手。
+  CHECK_FALSE(fresh.server->IsOpen());
+
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return stop->done == 1; }));
+  CHECK_EQ(stop->status.load(), 0);
+  const std::string metrics = daemon->MetricsText();
+  CHECK(metrics.find("uvppd_connections_rejected_draining 1") != std::string::npos);
+  // 排空之后仍然拒（`stopping_` 是终态），第二枪不会意外接一个进来。
+  CHECK_FALSE(daemon->accepting_new_connections());
+
+  thread.Stop();
+}
+
 UVPP_TEST(uvppd_daemon, create_rejects_null_loop) {
   auto created = UvppdDaemon::Create(nullptr, BaseOptions());
   CHECK_FALSE(static_cast<bool>(created));

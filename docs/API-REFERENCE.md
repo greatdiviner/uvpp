@@ -3011,7 +3011,7 @@ switch (outcome.seq.event) {
 | --- | --- | --- |
 | `UvppdOptions` | 一个进程的完整装配参数 | `node_id`/`region`、`tls_tcp_bind`+`tls`、`wss_bind`+`wss_path`+`wss_tls`、`max_connections`、`heartbeat_interval`/`heartbeat_timeout`、`endpoint_list_version`+`endpoints`、`rate_limit`、`drain`、`shutdown_grace`、`redaction_salt`、`install_signals`/`include_sigint` |
 | `UvppdHealth` | `/healthz` 的返回体 | `status`（`starting`/`ok`/`draining`/`stopped`）、`phase`、`serving`、`connections`、`uptime_ms`、`node_id`、`version`、`healthy()` |
-| `UvppdDaemon` | Access + Signaling 同进程外壳 | `Create()`、`Start()`、`Stop(reason)`、`InstallSignalHandlers()`、`AcceptStream()`、`health()`、`MetricsText()`、`access()`/`sessions()`/`guard()`/`lifecycle()`/`options()`/`loop()`、`HandlePacket()` |
+| `UvppdDaemon` | Access + Signaling 同进程外壳 | `Create()`、`Start()`、`Stop(reason)`（`UvppdOptions::on_drain_start` 在置 `stopping_` 后同步调一次）、`InstallSignalHandlers(bool stop_loop_after_drain = true)`、`AcceptStream()`（排空期返回 `UV_ECANCELED` 并关流）、`accepting_new_connections()`、`health()`、`MetricsText()`、`access()`/`sessions()`/`guard()`/`lifecycle()`/`options()`/`loop()`、`HandlePacket()` |
 
 ```cpp
 uvpp::signaling::UvppdOptions options;
@@ -3461,3 +3461,5 @@ else if (!outcome->process) {
 | 接口 | 说明 |
 | --- | --- |
 | `IgnoreSigPipe()` | 把 "对端已经走掉" 变成普通写错误（POSIX：`SIGPIPE` 置 `SIG_IGN`；Windows 空操作）。幂等、进程级、不恢复旧处置 |
+| `http::Connection::Finish()` | 把已写字节真的送进 socket（`stream->Drain(0)`），幂等。**最后一个响应之后必须调一次**：`TcpStream`/`TlsStream` 会把小响应攒在 cork 缓冲里，直接放手会让它随流消失（客户端读到空 body） |
+| `uvppd_connections_rejected_draining` | 排空期（`Stop()` 已开始）被拒的新连接条数；非零说明还有流量打到这条接入点，客户端应按接入点列表重试下一个入口 |

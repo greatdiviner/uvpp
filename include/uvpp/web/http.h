@@ -279,6 +279,18 @@ class UVPP_API Connection {
   /// `HTTP/1.1 100 Continue\r\n\r\n`, for a server that inspects the head first.
   Task<Result<void>> WriteContinue(CancelToken token = {});
 
+  /// 把已写字节真的送进 socket：返回后对端能读到此前所有响应，调用方可以安全释放/关闭流。
+  ///
+  /// `WriteResponse` 只保证字节进了传输层，而 `TcpStream` / `TlsStream` 会把小响应攒在
+  /// cork 缓冲里等下一次读事件一起 `writev`（省 syscall，见 `kEagerFlushBytes`）。一个
+  /// **手写**的服务循环在 `keep_alive()` 为假、或者读请求已 `UV_EOF` 时直接结束协程，
+  /// 那条流随后被析构：cork 缓冲随流消失，最后一个响应（通常是 503 / 404 / 重定向这类
+  /// 短 body）对端只看到空连接。`http::Server` 内部已经这么干（`ServeConnection` 收尾
+  /// 处的 `stream->Drain(0)`），任何自己拿 `Connection` 写响应的调用方也必须补这一步。
+  ///
+  /// 幂等且可重复调用：缓冲空时只等写队列（`Drain(0)`）落完。
+  Task<Result<void>> Finish(CancelToken token = {});
+
   // --- state -------------------------------------------------------------------
 
   /// May another message be exchanged on this connection *now*? Answers from the

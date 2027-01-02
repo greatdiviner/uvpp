@@ -1287,6 +1287,11 @@ bool Connection::body_pending() const { return impl_->body_pending; }
 // answer no even when the head itself allowed reuse (RFC 9112, message length).
 bool Connection::keep_alive() const { return impl_->keep_alive && !impl_->body_pending; }
 
+Task<Result<void>> Connection::Finish(CancelToken token) {
+  if (impl_ == nullptr || impl_->stream == nullptr) co_return Error(UV_EBADF);
+  co_return co_await impl_->stream->Drain(0, std::move(token));
+}
+
 const Headers& Connection::trailers() const { return impl_->trailers; }
 
 }  // namespace http

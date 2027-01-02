@@ -1,3 +1,47 @@
+## 7.24.21 — 2027-01-02
+
+### 排空期两个"怪现象"的真因：最后一个响应被 cork 缓冲吞掉，以及排空做完没人停 loop
+
+上一片留下的手工探测复现了两件事：SIGTERM 之后进程还活着，但 `/healthz`、`/readyz`、
+`/metrics` **全部空响应**；而且新连接照样能注册进来。这一片把两条都挖到底——它们不是一个
+bug，而是三个：
+
+1. **最后一个响应发了但没到对端**。`uvpp::http::Connection` 是手写服务循环也会用的层；`WriteResponse`
+   只保证字节进了传输层，而 `TcpStream` / `TlsStream` 会把小响应攒在 cork 缓冲里等下一次读事件
+   一起 `writev`。`apps/uvppd` 的 `ServeAdmin` 在 `keep_alive()` 为假或读请求 `UV_EOF` 时直接
+   `co_return`，那条流随协程一起析构，缓冲随之消失：客户端看到的是"连上了、发完了、零字节回来"。
+   `http::Server::ServeConnection` 收尾处的 `stream->Drain(0)` 一直是有的，缺口只在**自己拿
+   `Connection` 写响应**的那类调用方。修法是把它做成公开动作：
+   - 新增 `Connection::Finish()`（= `stream->Drain(0)`，幂等）：最后一个响应之后调一次，返回即
+     "对端能读到此前所有字节"，然后才允许释放/关闭流。`ServeAdmin` 所有出口统一走它。
+2. **排空做完没人让 `loop->Run()` 返回**。`Stop()` 里 `signals_.Stop()` 已经把 SIGTERM 处理器
+   摘掉，而 `main` 的 `loop->Run()` 还在跑：进程既不退出、也不再服务 admin（监听还在，但
+   没人收尾），等了 17 秒后必须补第二枪——那一枪按 POSIX 默认处置直接杀进程，
+   `EXIT=143`（SIGTERM），日志里连 `uvppd: bye` 都没有。
+   - 新增 `UvppdDaemon::SignalShutdown()`：`Stop()` 一次，然后（`InstallSignalHandlers(true)`，
+     默认）`Loop::Stop()`。`InstallSignalHandlers(bool stop_loop_after_drain = true)` 显式表达
+     "这是进程级语义"；测试与宿主进程自己驱动 `Stop()` 时传 `false`，退出时机自己定。
+3. **排空期还接新连接**。`AcceptStream` 没有拦，新连接注册会把 `sig:route` 写回去，`Drain` 的
+   `live()==0` 条件就永远不成立——排空自己在拆自己。
+   - `UvppdDaemon::AcceptStream` 在 `stopping_` 为真时返回 `UV_ECANCELED` 并直接关流，新增
+     `accepting_new_connections()` 给监听层在握手前省一次建立；拒绝条数进
+     `uvppd_connections_rejected_draining`。
+
+顺带：`UvppdOptions::on_drain_start`（`Stop()` 置 `stopping_` 后同步调一次），`uvppd` 用它打一行
+`uvppd: draining`——排空可能只有 1 ms，轮询 `health()` 抓不到中间态，钩子是唯一可靠的时间点；
+`NowMillis()` 在无 Redis 构建里的未使用告警加了 `[[maybe_unused]]`。
+
+- 用例：`http.finish_flushes_the_last_response_before_the_stream_is_dropped`（真 socket，
+  `Connection: close` 请求 + 短 body + 不 Close 直接放手，修前读到空 body）、
+  `uvppd_daemon.drain_rejects_a_new_connection_and_counts_it`（存量连接在排空、新流返回
+  `UV_ECANCELED` 且被关、`uvppd_connections_rejected_draining 1`）。
+- 真跑（环回、2 vCPU、`--shutdown-grace-ms 3000`）：修前 SIGTERM → 进程存活 17 s、admin 三端点
+  全 0 字节、补第二枪 `EXIT=143` 且无 `bye`；修后 SIGTERM → `uvppd: draining` →
+  `uvppd: bye` → `EXIT=0`，排空期 `/healthz` 503 + 254 字节完整 JSON（`serving:false`）、
+  `/readyz` 503 + 同体量、`/metrics` 200 + 4873 字节。
+- 口径说明：`--shutdown-grace-ms` 下空载排空只需 1 ms（`Drain` 四条件立即满足），"排空期拒新
+  连接"在真进程里窗口极小，所以语义由进程内用例固定，不靠压测量出来。
+
 ## 7.24.20 — 2027-01-02
 
 ### 竞速冠军要真的承载场景：`--race-hold`，以及把"注册之后"抽成一个协程

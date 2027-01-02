@@ -247,3 +247,21 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/k.pem.key -out /tmp/k.pem
 
 **计数口径**：`room_leaves` 恒为 0 而 `room_members` 也归 0——断开清理走的是连接关闭那条路，
 不是显式退房。所以 `room_joins - room_leaves` 不是在线人数，`room_members` 才是。
+
+## 排空期可观测性与退出（v7.24.21，`--shutdown-grace-ms 3000`）
+
+环回、2 vCPU、单进程 `uvppd`（`--listen` + `--quic-listen` + `--admin-listen`），空载发一次
+`SIGTERM`：
+
+| 项 | 修前（v7.24.20） | 修后（v7.24.21） |
+| --- | --- | --- |
+| `/healthz`（排空期） | 0 字节，连接被对端关闭 | `503` + 254 B JSON（`status:"stopped"`、`serving:false`） |
+| `/readyz`（排空期） | 0 字节 | `503` + 254 B |
+| `/metrics`（排空期） | 0 字节 | `200` + 4873 B |
+| 进程退出 | 存活 17 s 后需第二枪 SIGTERM，`EXIT=143` | `uvppd: draining` → `uvppd: bye` → `EXIT=0` |
+| 排空期新连接 | 照常握手并注册成功 | `AcceptStream` 返回 `UV_ECANCELED`、流当场关闭、`uvppd_connections_rejected_draining` 递增 |
+
+**口径**：空载时 `Drain` 的四条件立即满足，整个排空窗口约 1 ms——"排空期拒新连接"在真进程里
+几乎打不中，所以它的语义由 `uvppd_daemon.drain_rejects_a_new_connection_and_counts_it` 固定；
+这张表的其它四行都是真进程实测。`EXIT=143` 那一行要按"第二枪 SIGTERM 落在已摘掉处理器之后"
+理解：128+15 的默认处置，不是 `Stop()` 返回的码。

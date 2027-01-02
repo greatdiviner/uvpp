@@ -1648,3 +1648,27 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   `room_joins - room_leaves` 不是在线人数。已写进 BENCH 文档，避免运维拿它做告警。
 - **下一片**：`kill -9` 真进程级注入（长尾：进程被强杀后 Redis 里的 `sig:conn`/房间成员多久清干净），
   以及竞速模式下的 0-RTT 复用（现在每条竞速都是全新握手）。
+
+**L9 第三十三片：排空期必须"看得见、拒得住、退得掉"（v7.24.21）**
+
+- 交付：`Connection::Finish()`、`UvppdDaemon::SignalShutdown()`、
+  `InstallSignalHandlers(bool stop_loop_after_drain = true)`、`AcceptStream` 排空期拒绝
+  （`UV_ECANCELED` + 关流）、`accepting_new_connections()`、`uvppd_connections_rejected_draining`、
+  `UvppdOptions::on_drain_start`（`uvppd` 据此打 `uvppd: draining`）、两条用例。
+- **一个"没响应"是三层叠出来的**：客户端侧看到 `/healthz` 空 body，读起来像"admin 挂了"；
+  实际是 admin 的最后一个响应被 `TcpStream` 的 cork 缓冲带走，进程又没退出（没人 `Loop::Stop()`），
+  而 `Stop()` 已经把 SIGTERM 处理器摘掉——所以第二枪 SIGTERM 直接 143。三层里任何一层单独修，
+  剩下两层都会把现场伪装成"另一个问题"。
+- **`Finish()` 是层缺失，不是 app 的锅**：`http::Server` 早就在收尾 `Drain(0)`，说明这是
+  `Connection` 的契约缺口，只是"手写循环"这类调用方没人替它补。补成公开动作之后，
+  `apps/uvppd` 的 `ServeAdmin` 只是"所有出口收敛到一个 `break` + 一次 `Finish()`"。
+- **排空期拒新连接的理由要写进代码**：收了会把 `sig:route` 写回去，`Drain` 的 `live()==0`
+  永远不成立——排空自己拆自己。拒绝放在 `AcceptStream`（TLS/TCP、QUIC、WSS 三个入口共用一处），
+  `accepting_new_connections()` 只是给监听层省一次握手。
+- **退出时机是应用的决定，默认值要能表达这一层**：`InstallSignalHandlers(true)` 表示"我是
+  进程外壳，排空完就退"；`false` 给测试/宿主进程。`Stop()` 本身保持"只排空、不退出"。
+- 真跑：修前 `SIGTERM → 存活 17 s + 三端点 0 字节 + 第二枪 EXIT=143`；修后
+  `SIGTERM → draining → bye → EXIT=0`，排空期 `/healthz` 503（254 B，`serving:false`）、
+  `/readyz` 503、`/metrics` 200（4873 B）。
+- **下一片**：`kill -9` 真进程级注入（本机无 Redis，先做"进程被强杀后本机计数与目录残留"的
+  等价物）、`Retract`+`sig:conn` 释放合成一条脚本、跨机 `race_ms`。

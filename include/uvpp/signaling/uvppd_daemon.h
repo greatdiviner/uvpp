@@ -119,6 +119,13 @@ struct UVPP_API UvppdOptions {  /// 节点标识（registry / 指标标签用）
   /// `Shutdown()` 的宽限期（排空结束后再等连接退场）。
   std::chrono::milliseconds shutdown_grace{5000};
 
+  /// 排空开始的钩子：`Stop()` 置 `stopping_` 后同步调一次（无论 Stop 是信号触发还是显式调用）。
+  ///
+  /// 存在的意义只有一个：**让排空在日志里留下时间点**。排空本身可能只有 1 ms（空载时
+  /// `Drain` 四条件立即满足），轮询 `health()` 抓不到 `draining` 这个中间态；滚动重启出问题时
+  /// "它什么时候开始不收新连接"必须有答案。回调在 loop 线程同步执行，不得阻塞。
+  std::function<void()> on_drain_start;
+
   /// 房间扇出（L9 第十五片）：非 0 时 `Create()` 建一个 `RoomService`，`room.join` /
   /// `room.leave` / `room.fanout` 三类租户消息由进程外壳直接处理，**不进**
   /// `on_tenant_message`。关掉时这三类消息照旧落到业务钩子（老行为不变）。
@@ -204,11 +211,28 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
   Task<Result<AccessDrainReport>> Stop(std::string reason = "shutdown");
 
   /// 装 SIGTERM/SIGINT → `Stop("sigterm")`；已装过则复用。
-  Result<void> InstallSignalHandlers();
+  ///
+  /// `stop_loop_after_drain`：排空做完之后顺手 `Loop::Stop()`，让 `loop->Run()` 返回、
+  /// 进程外壳去关监听并退出。**这是进程级语义**，所以默认开：一个收到 SIGTERM 的守护
+  /// 进程排空完了却继续 `Run()`，运维只能再补一枪 SIGKILL——而且那时信号处理器已被
+  /// `Stop()` 里的 `signals_.Stop()` 摘掉，第二枪 SIGTERM 会直接按默认处置杀死进程
+  /// （退出码 143，没有任何收尾日志）。嵌入方（测试、宿主进程里跑多实例）自己驱动
+  /// `Stop()` 时传 `false`，退出时机由自己决定。
+  Result<void> InstallSignalHandlers(bool stop_loop_after_drain = true);
 
   /// 接管一条已建连的字节流（QUIC 后端 / 测试注入都走这里）。
+  ///
+  /// **排空期（`Stop()` 已经开始）返回 `UV_ECANCELED` 并直接关掉 |stream|**：本节点
+  /// 已经摘掉注册、随后会给存量连接下发 `MigrateNotify`，让新连接再注册进来等于自己
+  /// 拆自己的排空条件（新连接把 `sig:route` 写回去，`Drain` 永远等不到 `live()==0`）。
+  /// 拒绝的条数进 `uvppd_connections_rejected_draining`。客户端看到的是"这条接入点不
+  /// 收"，按接入点列表重试下一个入口即可——这正是排空想要的语义。
   Task<Result<void>> AcceptStream(wire::TransportType transport,
                                   std::shared_ptr<Stream> stream);
+
+  /// 是否还接受新连接（= `Stop()` 没开始）。监听层可用它在 accept 之后、握手之前
+  /// 直接省掉一次 TLS/QUIC 建立；`AcceptStream` 自己也判，两处不冲突。
+  bool accepting_new_connections() const noexcept { return !stopping_; }
 
   UvppdHealth health() const;
   /// Prometheus 文本（本层自己拼，含 `uvppd_*` 指标与 `guard_*` 计数）。
@@ -271,6 +295,9 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
 
  private:
   UvppdDaemon();
+  /// 收到 SIGTERM/SIGINT 后跑一次 `Stop()`，再按 `stop_loop_after_drain_` 决定是否停 loop。
+  Task<void> SignalShutdown();
+
   Task<void> ServeUntilStopped();
 
   struct Impl;
@@ -363,6 +390,8 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
 #if UVPP_HAS_REDIS
   std::shared_ptr<SignalingGuardAsync> tenant_admission_;
 #endif
+  /// 排空完成后是否替调用方停 loop（见 `InstallSignalHandlers`）。
+  bool stop_loop_after_drain_ = true;
   std::uint64_t started_ms_ = 0;
   bool started_ = false;
   bool stopping_ = false;

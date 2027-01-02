@@ -6975,3 +6975,22 @@ fd 写）。所以网络库的惯例是让应用在启动时显式忽略：Node 
 对账这一半也不能省：`uvppd_quic_connections_created 4 / closed 4` 才说明"流关 ⇒ 连接与 socket
 一起收"在真进程里成立；`room_leaves 0` 而 `room_members 0` 则提醒口径问题——断开清理与显式
 退房是两条路，差值不是在线人数。
+
+### L9 第三十三片："最后一个响应"为什么需要一次显式的 `Drain`（v7.24.21）
+
+`Connection::WriteResponse` 的成功语义是"字节进了传输层"，不是"对端收到了"。这不是偷懒：
+`TcpStream` / `TlsStream` 都会**攒**（cork）小响应，等下一次读事件或跨过 `kEagerFlushBytes`
+一起 `writev`——一次 syscall 换一批小包，在 keep-alive 的请求/响应节拍里几乎总是正收益。
+
+代价是收尾：服务的最后一个响应往往正是最小、最急的那个（503、404、重定向），而它落在攒的
+窗口里。此时如果调用方直接结束协程、让 `std::shared_ptr<Stream>` 掉到零，`~TcpStream` 不会
+替你做 flush（`Close()` 才会，而且只是 best-effort 的 `uv_try_write`），缓冲连同流一起消失。
+客户端看到的现象是"连接建立成功、请求发送成功、零字节回来"——**一个完美的、指错方向的现场**。
+
+`http::Server::ServeConnection` 一直有 `stream->Drain(0)`，所以这条坑只在"自己拿 `Connection`
+写响应"的调用方（`apps/uvppd` 的 admin 端点）露头。把它补成 `Connection::Finish()` 的理由是：
+契约应该在**拥有 stream 的那一层**表达，而不是每个调用方各自记得调一个传输层方法。
+
+同一片挖出的第二条：`Stop()` 摘掉 SIGTERM 处理器之后没有停 loop。守护进程的"排空完成"与
+进程的"退出"是两个决定，`UvppdDaemon` 作为进程外壳默认替应用做第二个（`InstallSignalHandlers(true)`），
+但把选择权留在参数上——`Stop()` 自己仍然只排空、不退出，测试与多实例宿主才能自己定时机。

@@ -1004,4 +1004,120 @@ UVPP_TEST(http, keep_alive_serves_two_requests_over_a_real_socket) {
   thread.Join();
 }
 
+// --- Finish: the last response must reach the socket before the stream goes away ----------
+
+Task<void> ServeOneLastReplyAndDrop(std::shared_ptr<Stream> stream, Outcome* out) {
+  auto connection = Connection::Create(std::move(stream));
+  if (connection == nullptr) {
+    out->error = UV_EINVAL;
+    out->done.store(1);
+    co_return;
+  }
+  auto request = co_await connection->ReadRequest();
+  if (!request) {
+    out->error = request.error();
+    out->done.store(1);
+    co_return;
+  }
+  Response response;
+  response.status = 200;
+  response.headers.Set("Content-Type", "application/json");
+  // A short body: far below `TcpStream::kEagerFlushBytes`, so it lands in the cork
+  // buffer and only `Finish` can push it out.
+  auto wrote = co_await connection->WriteResponse(response, std::string("{\"status\":\"draining\"}\n"));
+  if (!wrote) {
+    out->error = wrote.error();
+    out->done.store(1);
+    co_return;
+  }
+  auto finished = co_await connection->Finish();
+  out->flag = static_cast<bool>(finished);
+  if (!finished) out->error = finished.error();
+  // Deliberately no Close(): the reference dies with this coroutine, exactly like a
+  // hand-written admin loop that answers its last request and returns.
+  out->done.store(1);
+}
+
+Task<void> AcceptOneAndServe(std::shared_ptr<TcpListener> listener, Outcome* served) {
+  auto accepted = co_await listener->Accept();
+  if (!accepted) {
+    served->error = accepted.error();
+    served->done.store(1);
+    co_return;
+  }
+  co_await ServeOneLastReplyAndDrop(*accepted, served);
+}
+
+Task<void> ReadUntilEof(unsigned short port, Outcome* out) {
+  int error = 0;
+  auto socket = Tcp::Create(Loop::Current(), &error);
+  if (!socket) {
+    out->error = error != 0 ? error : UV_EINVAL;
+    out->done.store(1);
+    co_return;
+  }
+  auto stream = TcpStream::Create(socket);
+  UVPP_DEFER(stream->Close());
+  auto connected = co_await uvpp::ConnectTo(socket.get(), Endpoint::LoopbackIpv4(port));
+  if (!connected) {
+    out->error = connected.error();
+    out->done.store(1);
+    co_return;
+  }
+  auto wrote = co_await stream->Write(
+      "GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+  if (!wrote) {
+    out->error = wrote.error();
+    out->done.store(1);
+    co_return;
+  }
+  for (;;) {
+    auto chunk = co_await stream->Read();
+    if (!chunk) {
+      // EOF is the expected end of a `Connection: close` exchange.
+      if (chunk.error() == UV_EOF) break;
+      out->error = chunk.error();
+      break;
+    }
+    if (chunk->empty()) break;
+    out->text += *chunk;
+  }
+  out->done.store(1);
+}
+
+UVPP_TEST(http, finish_flushes_the_last_response_before_the_stream_is_dropped) {
+  LoopThread thread("uvpp.http.finish");
+  CHECK_EQ(thread.Start(), 0);
+
+  SessionSet sessions;
+  std::shared_ptr<TcpListener> listener;
+  unsigned short port = 0;
+  auto served = std::make_shared<Outcome>();
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    auto created = TcpListener::Listen(Endpoint::LoopbackIpv4(0));
+    if (!created) return;
+    listener = *created;
+    port = listener->handle()->Local().port();
+    // Deliberately hand-rolled accept (not `uvpp::Serve`): `Serve` closes the stream
+    // when its coroutine returns, and `TcpStream::Close` flushes the cork buffer as a
+    // best-effort try_write. `apps/uvppd`'s admin loop does neither - it just lets the
+    // reference die with the coroutine - and that is the path this test has to mirror.
+    UVPP_GO(thread.loop(), AcceptOneAndServe(listener, served.get()));
+  }));
+  CHECK_TRUE(listener != nullptr);
+
+  Outcome client;
+  UVPP_GO(thread.loop(), ReadUntilEof(port, &client));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return client.done.load() == 1; }, 10s));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return served->done.load() == 1; }, 10s));
+  CHECK_EQ(served->error, 0);
+  CHECK_TRUE(served->flag);  // Finish() itself succeeded
+  CHECK_EQ(client.error, 0);
+  // Before `Connection::Finish`, the corked reply died with the stream and this was empty.
+  CHECK(client.text.find("{\"status\":\"draining\"}") != std::string::npos);
+
+  thread.Stop();
+  thread.Join();
+}
+
 }  // namespace
