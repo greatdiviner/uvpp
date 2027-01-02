@@ -2102,7 +2102,8 @@ if(UVPP_BUILD_TESTS)
     endif()
     if(UVPP_NGTCP2)
       target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_ngtcp2_backend.cc
-                                       tests/unit/signaling/test_quic_access.cc)
+                                       tests/unit/signaling/test_quic_access.cc
+                                       tests/unit/signaling/test_signaling_race_sockets.cc)
     endif()
   endif()
   if(UVPP_HTTP)

@@ -6896,6 +6896,12 @@ ngtcp2 的头文件隔开——换栈是想象，隔离是每天都要用的东�
 `connections_accepted` 一直是 0、`rejected_unroutable` 一直涨，而握手本身完全正常）。现在后端
 暴露 `is_closed()`（就是 `MarkClosed()` 设的那个位），判活只看连接、不看流。
 
+**一点四、拨出来的 QUIC 流自带它的 socket 与连接。** `Ngtcp2Stream` 只持 `Ngtcp2Backend*`，而
+信令竞速的 `DialFn` 只能回一个 `shared_ptr<Stream>`——没有位置挂"这条流依赖哪个 socket、哪个
+连接"。`DialedQuicStream` 就是那个位置：它把三者绑成一个生命周期，流关 = 连接关 = socket 停收，
+端口不漏。反过来说，任何"交出一条依赖别的东西的流"的接口，都得在返回值里带上那件东西，否则
+调用方一定会漏。
+
 **一点五、指标用 appender 注入，不让 daemon 认识监听层。** `/metrics` 的文本由 daemon 拼，而
 QUIC 的计数在监听层手里，两者的编译开关还不同（`UVPP_NGTCP2` 可关）。所以 daemon 只留一个
 `std::function<std::string()>`：`apps/uvppd` 把 `uvppd_quic_*` 的渲染挂上去，关掉 QUIC 的构建里

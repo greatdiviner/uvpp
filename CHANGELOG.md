@@ -1,3 +1,29 @@
+## 7.24.17 — 2027-01-02
+
+### 竞速里 QUIC 真的参赛了：`TransportDialers::Default().quic` 接 ngtcp2（PLAN-SIGNALING §14.8）
+
+msquic 下线之后，默认 dialer 的 QUIC 分支一直是一句 `co_return Error(UV_ENOTSUP)`。于是 L5 竞速
+的 `race_ms` 只在 TLS/TCP 内部比过大小，`TransportKind::kQuic` 的候选永远弃权——而单元测试全绿，
+因为它们一律注入 mock dialer，根本没人走这个分支。这一片把它接上真 ngtcp2，并用真 socket 验证。
+
+- `TransportDialers::Default(loop, policy)` 的 `quic` 分支：自己的 UDP socket + `Ngtcp2Backend`，
+  `Connect()` 之后**等 `ready()`**（`Connect()` 只把 Initial 入队就返回，拿它的返回值当"握上了"
+  会把握手时间瞒报成入队时间），ALPN 协商不符按 `UV_EACCES` 拒，超时按 `policy.handshake_timeout`。
+- 新增内部 `DialedQuicStream`：`Ngtcp2Stream` 只持后端裸指针，而 `DialFn` 只能回一个
+  `shared_ptr<Stream>`——这个壳子把「流 / ngtcp2 连接 / UDP socket」绑成同一个生命周期，
+  流一关三者一起收，端口不漏。
+- **通配地址(`0.0.0.0`/`[::]`)当目的地直接 `UV_EINVAL`**：发得出去，但回程的来源是具体地址，
+  ngtcp2 把它当"另一条路径"整条丢弃，最后只表现成定时器到期。与其让人对着 3 s 超时猜，不如
+  在拨号入口就把话说清楚。
+- 新用例 `signaling_race_socket.*`（真 UDP、真 TLS 1.3，两条）：
+  1. 默认 dialer 拨通 `QuicAccessListener`（服务端按线上形态绑 `0.0.0.0`），双向搬字节，关流后
+     服务端 `connections_closed` 记账；
+  2. `RaceClient::Connect` 在"活的端点"与"死端口"之间选出冠军：冠军是活的、`kind` 是 `kQuic`、
+     死候选在 `attempts` 里留痕（被取消或落在拨号/握手段、**绝不**是 Register），冠军的流还能继续写。
+- 全量：默认树 **1438 / 0**、Redis 树 **1563 / 0**、`UVPP_NGTCP2=ON` 树 **1454 / 0**（+2 用例）。
+- **未做**：跨传输（TLS/TCP 与 QUIC 同场）的竞速用例——两条 dialer 现在都是真的，但要有第二个
+  会说 wire Handshake 的 TLS 服务端才拼得起来；`race_ms` 的分布统计仍留在压测侧。
+
 ## 7.24.16 — 2027-01-02
 
 ### `uvppload --transport quic`：同一套场景跑两种传输（PLAN-SIGNALING §14.8）

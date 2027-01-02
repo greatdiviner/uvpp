@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <utility>
 
 #if UVPP_HAS_DNS
@@ -19,6 +21,11 @@
 #include <uvpp/transport/tls.h>
 #include <fstream>
 #include <sstream>
+#endif
+#if UVPP_HAS_NGTCP2
+#include <uvpp/p2p/ngtcp2_backend.h>
+#include <uvpp/transport/security_profile.h>
+#include <uvpp/transport/udp.h>
 #endif
 
 namespace uvpp {
@@ -105,20 +112,192 @@ Task<void> RunCandidate(Loop* loop, SignalingEndpoint endpoint,
   co_await outcomes->Send(std::move(outcome), round_cancel->Token());
 }
 
+#if UVPP_HAS_NGTCP2
+/// 拨出来的一条 QUIC 流，连同它自己的 UDP socket 与 ngtcp2 连接一起被持有。
+///
+/// `Ngtcp2Stream` 只持有 `Ngtcp2Backend*` 原始指针（后端被回收时它自己会置空），所以
+/// "谁把 `stream()` 交出去，谁就得让后端活到流结束"。信令竞速的 `DialFn` 只能回一个
+/// `shared_ptr<Stream>`，没有位置挂这两个依赖——这个壳子就是那个位置：流活 ⇒ socket 与
+/// 连接活；流关（或最后一个引用消失）⇒ 两者一起收，端口不会漏。
+class DialedQuicStream final : public Stream {
+ public:
+  static std::shared_ptr<DialedQuicStream> Create(std::shared_ptr<p2p::Ngtcp2Backend> backend,
+                                                 std::shared_ptr<Udp> socket,
+                                                 std::shared_ptr<Stream> inner) {
+    if (backend == nullptr || socket == nullptr || inner == nullptr) return nullptr;
+    return std::shared_ptr<DialedQuicStream>(
+        new DialedQuicStream(std::move(backend), std::move(socket), std::move(inner)));
+  }
+
+  Loop* loop() const noexcept override { return inner_->loop(); }
+  bool IsOpen() const noexcept override { return inner_->IsOpen(); }
+  std::string LocalName() const override { return inner_->LocalName(); }
+  std::string PeerName() const override { return inner_->PeerName(); }
+
+  // `ReadChunk` 是 protected 的（只有派生类能读自己），所以这里转调公开的 `Read()`：
+  // 外壳不该知道内层的缓冲区语义，它只是把字节搬过去。
+  Task<Result<std::string>> ReadChunk(CancelToken token = {}) override {
+    co_return co_await inner_->Read(token);
+  }
+  Task<Result<std::size_t>> WriteV(std::span<const std::string_view> parts,
+                                   CancelToken token = {}) override {
+    co_return co_await inner_->WriteV(parts, token);
+  }
+  Task<Result<std::size_t>> WriteShared(std::shared_ptr<const ByteBuffer> owner,
+                                        std::string_view slice = {},
+                                        CancelToken token = {}) override {
+    co_return co_await inner_->WriteShared(std::move(owner), slice, token);
+  }
+  Task<Result<void>> Shutdown(CancelToken token = {}) override {
+    co_return co_await inner_->Shutdown(token);
+  }
+  Task<Result<void>> WaitClosed(CancelToken token = {}) override {
+    co_return co_await inner_->WaitClosed(token);
+  }
+
+  void Close() noexcept override {
+    inner_->Close();
+    backend_->Close();
+    socket_->RecvStop();
+  }
+
+ private:
+  DialedQuicStream(std::shared_ptr<p2p::Ngtcp2Backend> backend, std::shared_ptr<Udp> socket,
+                   std::shared_ptr<Stream> inner)
+      : backend_(std::move(backend)), socket_(std::move(socket)), inner_(std::move(inner)) {}
+
+  std::shared_ptr<p2p::Ngtcp2Backend> backend_;
+  std::shared_ptr<Udp> socket_;
+  std::shared_ptr<Stream> inner_;
+};
+#endif  // UVPP_HAS_NGTCP2
+
+
 }  // namespace
 
 TransportDialers TransportDialers::Default(Loop* loop, RacePolicy policy) {
   TransportDialers dialers;
-  (void)policy;
-  dialers.quic = [loop](const SignalingEndpoint& endpoint, TransportKind kind,
-                        CancelToken token) -> Task<Result<std::shared_ptr<Stream>>> {
+  dialers.quic = [loop, policy](const SignalingEndpoint& endpoint, TransportKind kind,
+                                CancelToken token) -> Task<Result<std::shared_ptr<Stream>>> {
     (void)kind;
-    // The msquic QUIC transport is no longer shipped; signaling races only
-    // TLS-TCP (and the server-side WSS gateway for browsers).
+#if UVPP_HAS_NGTCP2
+    // 真 QUIC 拨号：一条自己的 UDP socket + 一个 `Ngtcp2Backend`。竞速的 kQuic 候选到
+    // 这里才真的能拨——msquic 下线之后这里一直是 `UV_ENOTSUP`，QUIC 侧等于没参赛。
+    if (loop == nullptr) co_return Error(UV_EINVAL);
+    if (!endpoint.quic_endpoint.valid() || endpoint.quic_endpoint.port() == 0) {
+      co_return Error(UV_EINVAL);
+    }
+    const std::string alpn = endpoint.alpn.empty() ? "uvpp-signal" : endpoint.alpn;
+    // 通配地址（0.0.0.0 / [::]）不能当目的地：发是发得出去，回程的来源地址是具体地址，
+    // ngtcp2 会把它当成"另一条路径"整条丢弃，最后表现成 3 s 定时器到期（ETIMEDOUT）。
+    // 与其让人对着超时猜，不如在这里就把话说清楚。
+    if (const auto* sa = endpoint.quic_endpoint.raw(); sa != nullptr) {
+      bool unspecified = false;
+      if (sa->sa_family == AF_INET) {
+        unspecified = reinterpret_cast<const sockaddr_in*>(sa)->sin_addr.s_addr == INADDR_ANY;
+      } else if (sa->sa_family == AF_INET6) {
+        unspecified = IN6_IS_ADDR_UNSPECIFIED(
+            &reinterpret_cast<const sockaddr_in6*>(sa)->sin6_addr);
+      }
+      if (unspecified) co_return Error(UV_EINVAL);
+    }
+    int socket_error = 0;
+    auto socket = Udp::Create(loop, &socket_error);
+    if (socket == nullptr) co_return Error(socket_error != 0 ? socket_error : UV_EINVAL);
+    // 客户端绑"与 peer 同族的通配地址、端口交给内核"。这里必须把 `local` 明确告诉 ngtcp2：
+    // 留空时它自己推一个同族地址，但那是猜的，握手能发出去、回程对不上。
+    const Endpoint bind_local = endpoint.quic_endpoint.family() == AF_INET6
+                                    ? Endpoint::AnyIpv6(0)
+                                    : Endpoint::AnyIpv4(0);
+    if (const int bound = socket->Bind(bind_local); bound != 0) {
+      co_return Error(bound);
+    }
+    p2p::Ngtcp2Options quic_options;
+    quic_options.alpn = alpn;
+    quic_options.verify_peer = endpoint.verify_peer;
+    quic_options.sni = endpoint.server_name;
+    if (endpoint.verify_peer && !endpoint.ca_file.empty()) {
+      quic_options.cert_root_file = endpoint.ca_file;
+    }
+    quic_options.local = socket->Local();
+    auto created = p2p::Ngtcp2Backend::Create(loop, std::move(quic_options));
+    if (!created) co_return Error(created.error());
+    std::shared_ptr<p2p::Ngtcp2Backend> backend = *created;
+
+    p2p::QuicBackendContext context;
+    context.peer = endpoint.quic_endpoint;
+    context.security = SecurityMode::kTransportNative;
+    context.alpn = alpn;
+    context.send = [socket](const Endpoint& to, std::span<const std::uint8_t> bytes) {
+      // `QuicSendFn` 的约定：0 = 发出去了，正数会被后端判成 UV_EIO。
+      const int sent = socket->TrySend(
+          to, std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+      return sent < 0 ? sent : 0;
+    };
+    if (!backend->Attach(std::move(context))) {
+      backend->Close();
+      socket->RecvStop();
+      co_return Error(UV_EINVAL);
+    }
+    if (const int recv = socket->RecvStart(
+            [backend](int status, const Endpoint& from, std::string_view data) {
+              if (status != 0) return;
+              (void)backend->FeedDatagram(
+                  from, std::span<const std::uint8_t>(
+                            reinterpret_cast<const std::uint8_t*>(data.data()), data.size()));
+            });
+        recv != 0) {
+      backend->Close();
+      socket->RecvStop();
+      co_return Error(recv);
+    }
+
+    auto connected = co_await backend->Connect(endpoint.quic_endpoint, token);
+    if (!connected) {
+      backend->Close();
+      socket->RecvStop();
+      co_return Error(connected.error() != 0 ? connected.error() : UV_ECONNREFUSED);
+    }
+    // `Connect()` 只把 Initial 塞进队列就返回：握手完成只能等 `ready()`。把手风琴式
+    // 的超时压在这里，是因为 DialFn 的语义是"给我一条能读写的流"，不是"给我一个开始握手"。
+    const auto deadline = std::chrono::steady_clock::now() +
+                          (policy.handshake_timeout.count() > 0
+                               ? policy.handshake_timeout
+                               : std::chrono::milliseconds(3000));
+    while (!backend->ready()) {
+      if (token.cancelled()) {
+        backend->Close();
+        socket->RecvStop();
+        co_return Error(UV_ECANCELED);
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        backend->Close();
+        socket->RecvStop();
+        co_return Error(UV_ETIMEDOUT);
+      }
+      co_await SleepFor(std::chrono::milliseconds(1));
+    }
+    if (backend->negotiated_alpn() != alpn) {
+      backend->Close();
+      socket->RecvStop();
+      co_return Error(UV_EACCES);
+    }
+    auto inner = backend->stream();
+    auto wrapped = DialedQuicStream::Create(backend, socket, std::move(inner));
+    if (wrapped == nullptr) {
+      backend->Close();
+      socket->RecvStop();
+      co_return Error(UV_EINVAL);
+    }
+    co_return std::shared_ptr<Stream>(std::move(wrapped));
+#else
+    // 没有 ngtcp2 就没有 QUIC 拨号：竞速只剩 TLS/TCP（浏览器侧走 WSS 网关）。
     (void)loop;
+    (void)policy;
     (void)endpoint;
     (void)token;
     co_return Error(UV_ENOTSUP);
+#endif
   };
   dialers.tls_tcp = [loop](const SignalingEndpoint& endpoint, TransportKind kind,
                            CancelToken token) -> Task<Result<std::shared_ptr<Stream>>> {

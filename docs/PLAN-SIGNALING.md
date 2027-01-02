@@ -1583,5 +1583,19 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   一个 `failed` 等于把定位工作留给下一个人。
 - 实测（环回、8 连接、同进程双入口）：TLS/TCP 握手 p50 4.44 ms、QUIC 12.37 ms；房间扇出在
   QUIC 上 8 连接 / 4 人房 × 3 条 announce → 18 帧、p50 0.35 ms，与 TLS 侧语义一致。
-- **下一片**：`race_ms` 在真 socket 上验证（两条入口同时发起、取先到者，报"胜出方分布"与
-  "落败方是否被正确关闭"）。
+- **下一片**：跨传输竞速用例（TLS/TCP 与 QUIC 同场）+ `race_ms` 分布统计。
+
+**L9 第二十九片：QUIC 在竞速里真的参赛（v7.24.17）**
+
+- 交付：`TransportDialers::Default().quic` 接 ngtcp2、内部 `DialedQuicStream`（流/连接/socket
+  同寿命）、通配地址当目的地直接拒绝、两条真 socket 用例。
+- **修的是一个"测不出来的洞"**：`quic` 分支回 `UV_ENOTSUP` 时，所有竞速单测仍全绿——因为它们
+  注入 mock dialer。这类"默认实现是弃权、测试又绕开默认实现"的地方，必须有一条走默认 dialer
+  的用例，否则功能下线可以毫无征兆。
+- **两条真 socket 用例的形状**：①拨通 + 双向字节 + 关流后服务端记账；②`RaceClient` 在活端点与
+  死端口之间选冠军，死候选必须留痕且不可能是 Register。
+- **踩到的坑（值得记住）**：把 `0.0.0.0:port` 当拨号目标时，发包成功、回程被 ngtcp2 当"另一条
+  路径"丢弃，症状是 3 s 后 ETIMEDOUT、服务端 `created` 一路涨而 `ready` 恒为 0。这类"地址语义"
+  问题在超时里完全不可见，所以在 dialer 入口直接 `UV_EINVAL`。
+- **下一片**：跨传输（TLS/TCP vs QUIC）同场竞速 —— 两条 dialer 都已经是真的，缺的是一个会说
+  wire Handshake 的 TLS 服务端夹具；以及 `race_ms` 的 P50/P95 分布统计进压测报告。

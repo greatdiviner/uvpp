@@ -3049,6 +3049,7 @@ std::string metrics = daemon->MetricsText();   // Prometheus text/plain
 | `--listen <ip:port>` | 信令 TLS/TCP 监听；**必须**配 `--cert`/`--key`，否则拒绝启动 |
 | `--wss-listen <ip:port>` | 浏览器 WSS 监听；复用同一份 `TlsContext`（`--cert`/`--key`） |
 | `--wss-path <path>` | WebSocket 升级路径，默认 `/ws` |
+| `TransportDialers::Default(loop, policy)` | 默认拨号器（竞速用） | `tls_tcp`：`Dialer` + `TlsStream::Handshake`，验 ALPN；`quic`：`UVPP_NGTCP2=ON` 时是自己一条 UDP socket + `Ngtcp2Backend`（`Connect()` → `ready()` 才算握上，ALPN 不符 `UV_EACCES`，超时取 `RacePolicy.handshake_timeout`），否则 `UV_ENOTSUP`。**`quic_endpoint` 是通配地址（`0.0.0.0`/`[::]`）时直接 `UV_EINVAL`**：当目的地发得出去，回程会被当成另一条路径丢弃 |
 | `uvppload --transport tls\|quic` | 压测客户端选传输 | `tls`（默认，TLS/TCP 信令口）或 `quic`（QUIC 信令口，需 `UVPP_NGTCP2=ON`；否则退出码 2）。`--alpn` 缺省按传输取 `uvpp/1` / `uvpp-signal/1`。报告里 `connect` 在 QUIC 下是 UDP 绑定（无 RTT），建连成本全在 `tls` 列（`Connect()` → `ready()`） |
 | `uvppd_quic_*`（13 个） | QUIC 入口的 Prometheus 计数 | `datagrams_in/out`、`bytes_in/out`、`connections_created/ready/accepted/closed`、`rejected_over_cap/unroutable/not_initial`、`handshake_timeouts`、`send_errors`；由 `apps/uvppd` 通过 `UvppdDaemon::SetMetricsAppender` 挂进同一个 `/metrics` |
 | `--quic-listen <ip:port>` | QUIC 客户端入口（一条 UDP socket，按 CID 分派到各连接）；复用 `--cert`/`--key`，需 `UVPP_NGTCP2=ON` 构建，否则拒绝启动。`accept` 走 `AcceptStream(kQuic, …)`，与另外两条入口同一个 daemon |
