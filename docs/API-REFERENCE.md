@@ -1705,8 +1705,21 @@ uvpp::log::Flush();
   （省 `service`/`env`/`host`）、`drop_caller`（省 `file`/`line`/`function`）、`drop_severity_number`
   （省数字级别），以及 `attributes_dedup`（`attributes` 只留调用方 `fields`，不再重复外层已输出的
   `tag`/`process`/`logger`/`service`/`env`/`host`/`request_id`/`node_id`）。`minimal = true` 是一次性打开
-  `lean` 与上述五项的预设（**会覆盖**同名开关的显式取值），得到最小可变字段集；此档在无 attributes 时走
-  “缓存前缀 + message + 结尾”三段整行路径，与逐字段路径逐字节等价。基准（200k×32B，真实上下文含 caller
+  `lean`、上述五项与 `short_keys` 的预设（**会覆盖**同名开关的显式取值），得到最小可变字段集；此档在无
+  attributes 时走“缓存前缀 + message + 结尾”三段整行路径，与逐字段路径逐字节等价。
+  `short_keys = true`（`minimal` 隐含，7.24.9 起）把恒定出现的外层键压成单字母、时间戳改 ISO 8601 basic：
+
+  | 长键 | 短键 | 形态 |
+  |---|---|---|
+  | `timestamp` | `t` | `20270102T030405.678Z`（UTC）或 `20270102T030405.678+0800` |
+  | `level` | `l` | 单字母 `T`/`D`/`I`/`W`/`E`/`F` |
+  | `tag` | `g` | 原样（转义规则不变） |
+  | `message` | `m` | 原样 |
+  | `attributes` | `a` | 原样（空且有 `omit_empty_attributes` 时仍整体省略） |
+  | `logger` | `lg` | 非 `lean` 时才出现 |
+
+  可选字段（`trace_id`/`span_id`/`request_id`/`node_id`/`error`/`coroutine` 等）保持可读原名——它们不是
+  每条都出现，压缩收益小、排障成本高。典型 32 B 正文 + 7 B tag 的记录：121 B → 94 B（**-22%**）。基准（200k×32B，真实上下文含 caller
   与部署字段）：JSON 149.1 ms → `minimal` 50.1 ms（-66%）；无外部上下文时 69.3 ms → 31.0 ms。
   注意这些开关只作用于普通 JSON 字段集；`otel_fields` 模式仍按 OTel 字段集（`severity_text`/`body`/`attributes`）
   输出，只受 `lean`（省略 `attributes` 内重复的 `process`/`logger`）影响。

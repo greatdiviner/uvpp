@@ -717,6 +717,39 @@ void FormatTimeWithSpec(Writer* out, const std::tm& tm, std::uint64_t nsec, int 
   }
 }
 
+/// `short_keys` 用的紧凑时间戳：`YYYYMMDDTHHMMSS(.fff)(Z|±HHMM)`，比 RFC3339 少 8–9 个
+/// 分隔符字节，仍是 ISO 8601 basic 形式、可按字典序排序。
+void AppendTimestampCompact(Writer* out, std::uint64_t timestamp_ns, TimeZone tz,
+                            TimestampPrecision precision) noexcept {
+  std::tm tm{};
+  std::uint64_t nsec = 0;
+  int offset = 0;
+  if (!FillTm(timestamp_ns, tz, &tm, &nsec, &offset)) {
+    out->Append("0");
+    return;
+  }
+  AppendPaddedUnsigned(out, static_cast<unsigned>(tm.tm_year + 1900), 4);
+  AppendPaddedUnsigned(out, static_cast<unsigned>(tm.tm_mon + 1), 2);
+  AppendPaddedUnsigned(out, static_cast<unsigned>(tm.tm_mday), 2);
+  out->Append('T');
+  AppendPaddedUnsigned(out, static_cast<unsigned>(tm.tm_hour), 2);
+  AppendPaddedUnsigned(out, static_cast<unsigned>(tm.tm_min), 2);
+  AppendPaddedUnsigned(out, static_cast<unsigned>(tm.tm_sec), 2);
+  const int digits = DigitsForPrecision(precision);
+  if (digits > 0) {
+    out->Append('.');
+    AppendFraction(out, nsec, digits);
+  }
+  if (offset == 0 && tz == TimeZone::kUtc) {
+    out->Append('Z');
+    return;
+  }
+  const int abs_off = offset < 0 ? -offset : offset;
+  out->Append(offset < 0 ? '-' : '+');
+  AppendPaddedUnsigned(out, static_cast<unsigned>(abs_off / 3600), 2);
+  AppendPaddedUnsigned(out, static_cast<unsigned>((abs_off % 3600) / 60), 2);
+}
+
 void AppendTimestamp(Writer* out, std::uint64_t timestamp_ns, TimeZone tz,
                      TimestampPrecision precision, std::string_view spec) noexcept {
   if (spec == "unix") {
@@ -1374,6 +1407,19 @@ inline const char* JsonLevelBlock(Level level) noexcept {
   return ",\"level\":\"INFO\",\"severity_number\":9";
 }
 
+/// `short_keys` 的单字母级别块（`,"l":"I"`）：省掉 3–4 字节键名与整段级别名。
+inline const char* JsonLevelShortBlock(Level level) noexcept {
+  switch (level) {
+    case Level::kTrace: return ",\"l\":\"T\"";
+    case Level::kDebug: return ",\"l\":\"D\"";
+    case Level::kInfo: return ",\"l\":\"I\"";
+    case Level::kWarn: return ",\"l\":\"W\"";
+    case Level::kError: return ",\"l\":\"E\"";
+    case Level::kFatal: return ",\"l\":\"F\"";
+  }
+  return ",\"l\":\"I\"";
+}
+
 /// `drop_severity_number` 时只要可读级别（省掉 `"severity_number":N` 这一段）。
 inline const char* JsonLevelOnlyBlock(Level level) noexcept {
   switch (level) {
@@ -1399,30 +1445,44 @@ struct JsonHeadCache {
   std::size_t tag_len = 0;
   char buf[224];
   std::size_t len = 0;
+  bool short_keys = false;
   bool valid = false;
 };
 inline UVPP_LOG_TLS thread_local JsonHeadCache g_json_head;
 
 inline std::string_view JsonMinimalHead(Level level, std::string_view tag, bool include_empty,
                                         std::uint64_t timestamp_ns, TimeZone tz,
-                                        TimestampPrecision precision) noexcept {
+                                        TimestampPrecision precision,
+                                        bool short_keys) noexcept {
   JsonHeadCache& c = g_json_head;
   const std::uint64_t secs = timestamp_ns / 1000000000ULL;
   if (c.valid && c.secs == secs && c.tz == tz && c.precision == precision &&
-      c.level == level && c.tag_len == tag.size() &&
+      c.level == level && c.short_keys == short_keys && c.tag_len == tag.size() &&
       std::memcmp(c.tag, tag.data(), tag.size()) == 0) {
     return std::string_view(c.buf, c.len);
   }
   Writer pw(std::span<char>(c.buf, sizeof(c.buf)), sizeof(c.buf), false);
-  pw.Append("{\"timestamp\":\"");
-  AppendTimestamp(&pw, timestamp_ns, tz, precision, "rfc3339");
-  pw.Append('"');
-  pw.Append(JsonLevelOnlyBlock(level));
-  if (!tag.empty() || include_empty) {
-    pw.Append(",\"tag\":");
-    AppendJsonEscaped(&pw, tag);
+  if (short_keys) {
+    pw.Append("{\"t\":\"");
+    AppendTimestampCompact(&pw, timestamp_ns, tz, precision);
+    pw.Append('"');
+    pw.Append(JsonLevelShortBlock(level));
+    if (!tag.empty() || include_empty) {
+      pw.Append(",\"g\":");
+      AppendJsonEscaped(&pw, tag);
+    }
+    pw.Append(",\"m\":\"");
+  } else {
+    pw.Append("{\"timestamp\":\"");
+    AppendTimestamp(&pw, timestamp_ns, tz, precision, "rfc3339");
+    pw.Append('"');
+    pw.Append(JsonLevelOnlyBlock(level));
+    if (!tag.empty() || include_empty) {
+      pw.Append(",\"tag\":");
+      AppendJsonEscaped(&pw, tag);
+    }
+    pw.Append(",\"message\":\"");
   }
-  pw.Append(",\"message\":\"");
   if (!pw.ok()) {
     c.valid = false;
     return std::string_view{};
@@ -1431,6 +1491,7 @@ inline std::string_view JsonMinimalHead(Level level, std::string_view tag, bool 
   c.tz = tz;
   c.precision = precision;
   c.level = level;
+  c.short_keys = short_keys;
   c.tag_len = tag.size();
   std::memcpy(c.tag, tag.data(), tag.size());
   c.len = pw.size();
@@ -1939,6 +2000,7 @@ Result<std::shared_ptr<JsonFormatter>> JsonFormatter::Create(JsonFormatterOption
     options.drop_caller = true;
     options.drop_severity_number = true;
     options.attributes_dedup = true;
+    options.short_keys = true;
   }
   auto impl = std::make_shared<Impl>();
   impl->options = options;
@@ -1998,9 +2060,9 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
           record.span_id.empty() && record.parent_span_id.empty() && !record.trace_id.valid() &&
           record.coroutine_id == 0 && record.error_code == 0;
       if (no_attributes && !tag_for_head.empty() && tag_for_head.size() <= 64) {
-        const std::string_view head = JsonMinimalHead(record.level, tag_for_head,
-                                                      opt.include_empty, record.timestamp_ns,
-                                                      opt.timezone, opt.precision);
+        const std::string_view head = JsonMinimalHead(
+            record.level, tag_for_head, opt.include_empty, record.timestamp_ns, opt.timezone,
+            opt.precision, opt.short_keys);
         if (!head.empty()) {
           w.Append(head);
           AppendJsonEscapedBody(&w, record.message);
@@ -2020,7 +2082,7 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
         tag_value.size() <= 64) {
       const std::string_view head = JsonMinimalHead(record.level, tag_value, false,
                                                     record.timestamp_ns, opt.timezone,
-                                                    opt.precision);
+                                                    opt.precision, opt.short_keys);
       if (!head.empty()) {
         w.Append(head);
         AppendJsonEscapedBody(&w, record.message);
@@ -2031,23 +2093,37 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
     }
     if (!head_done) {
       // 前缀合并：`{"timestamp":"` + 时间戳 + `"` 三段代替原来的逐键追加。
-      w.Append("{\"timestamp\":\"");
-      AppendTimestamp(&w, record.timestamp_ns, opt.timezone, opt.precision, "rfc3339");
-      w.Append('"');
-      first = false;
-      w.Append(opt.drop_severity_number ? JsonLevelOnlyBlock(record.level)
-                                        : JsonLevelBlock(record.level));
-      const std::string_view log_name = opt.lean ? std::string_view{} : record.logger_name;
-      std::string_view tag_logger;
-      if (JsonTagLoggerBlock(tag_value, log_name, opt.include_empty, &tag_logger) == 0) {
-        w.Append(tag_logger);
+      if (opt.short_keys) {
+        w.Append("{\"t\":\"");
+        AppendTimestampCompact(&w, record.timestamp_ns, opt.timezone, opt.precision);
+        w.Append('"');
+        first = false;
+        w.Append(JsonLevelShortBlock(record.level));
+        const std::string_view log_name = opt.lean ? std::string_view{} : record.logger_name;
+        AppendJsonStringFieldLiteral(&w, "\"g\":", tag_value, &first, opt.include_empty, false);
+        if (!log_name.empty()) {
+          AppendJsonStringFieldLiteral(&w, "\"lg\":", log_name, &first, false, false);
+        }
+        w.Append(",\"m\":\"");
       } else {
-        AppendJsonStringFieldLiteral(&w, "\"tag\":", tag_value, &first, opt.include_empty,
-                                     false);
-        AppendJsonStringFieldLiteral(&w, "\"logger\":", log_name, &first,
-                                     opt.include_empty, false);
+        w.Append("{\"timestamp\":\"");
+        AppendTimestamp(&w, record.timestamp_ns, opt.timezone, opt.precision, "rfc3339");
+        w.Append('"');
+        first = false;
+        w.Append(opt.drop_severity_number ? JsonLevelOnlyBlock(record.level)
+                                          : JsonLevelBlock(record.level));
+        const std::string_view log_name = opt.lean ? std::string_view{} : record.logger_name;
+        std::string_view tag_logger;
+        if (JsonTagLoggerBlock(tag_value, log_name, opt.include_empty, &tag_logger) == 0) {
+          w.Append(tag_logger);
+        } else {
+          AppendJsonStringFieldLiteral(&w, "\"tag\":", tag_value, &first, opt.include_empty,
+                                       false);
+          AppendJsonStringFieldLiteral(&w, "\"logger\":", log_name, &first,
+                                       opt.include_empty, false);
+        }
+        w.Append(",\"message\":\"");
       }
-      w.Append(",\"message\":\"");
       AppendJsonEscapedBody(&w, record.message);
       w.Append('"');
     }
@@ -2107,14 +2183,14 @@ int JsonFormatter::Format(const Record& record, std::span<char> out,
     if (attributes_empty) {
       if (!opt.omit_empty_attributes) {
         if (first) {
-          w.Append("\"attributes\":{}");
+          w.Append(opt.short_keys ? "\"a\":{}" : "\"attributes\":{}");
         } else {
           w.Append(",\"attributes\":{}");
         }
         first = false;
       }
     } else {
-      AppendJsonKeyLiteral(&w, "\"attributes\":", &first);
+      AppendJsonKeyLiteral(&w, opt.short_keys ? "\"a\":" : "\"attributes\":", &first);
       AppendAttributes(&w, record, redact, opt.lean, opt.attributes_dedup);
     }
   }

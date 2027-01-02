@@ -521,6 +521,7 @@ UVPP_TEST(log_template, json_minimal_matches_explicit_flags) {
   explicit_flags.drop_caller = true;
   explicit_flags.drop_severity_number = true;
   explicit_flags.attributes_dedup = true;
+  explicit_flags.short_keys = true;  // minimal 会连带打开 short_keys（7.24.9 起）
 
   // 1) 无结构化字段：走“缓存前缀 + message”整行快路径，必须与逐字段版逐字节相同。
   Record bare;
@@ -530,8 +531,11 @@ UVPP_TEST(log_template, json_minimal_matches_explicit_flags) {
   bare.message = "plain \"line\"\n";
   const std::string minimal_bare = render(minimal, bare);
   CHECK_EQ(minimal_bare, render(explicit_flags, bare));
-  CHECK_TRUE(minimal_bare.find("\"tag\":\"net.kcp\"") != std::string::npos);
-  CHECK_TRUE(minimal_bare.find("\"level\":\"INFO\"") != std::string::npos);
+  CHECK_TRUE(minimal_bare.find("\"g\":\"net.kcp\"") != std::string::npos);
+  CHECK_TRUE(minimal_bare.find("\"l\":\"I\"") != std::string::npos);
+  // 紧凑时间戳：ISO 8601 basic + UTC 的 Z（1700000000123456789 ns → 20231114T221320.123Z）。
+  CHECK_TRUE(minimal_bare.find("\"t\":\"20231114T221320.123Z\"") != std::string::npos);
+  CHECK_TRUE(minimal_bare.find("\"m\":\"plain") != std::string::npos);
   CHECK_TRUE(minimal_bare.find("\"severity_number\"") == std::string::npos);
   CHECK_TRUE(minimal_bare.find("\"attributes\"") == std::string::npos);
   CHECK_TRUE(minimal_bare.find("\"pid\"") == std::string::npos);
@@ -554,7 +558,16 @@ UVPP_TEST(log_template, json_minimal_matches_explicit_flags) {
   // 无结构化字段时 attributes 整体省略（不是输出空对象）。
   CHECK_TRUE(minimal_rich.find("\"attributes\"") == std::string::npos);
 
-  // 3) 多字段记录：minimal 与显式 flag 版同样逐字节一致。
+  // 3) 字节数：short_keys 的唯一目的就是省字节，必须真的省下来（同一条 bare 记录）。
+  JsonFormatterOptions long_form = explicit_flags;
+  long_form.short_keys = false;
+  const std::string long_bare = render(long_form, bare);
+  CHECK_TRUE(!long_bare.empty());
+  CHECK_TRUE(minimal_bare.size() < long_bare.size());
+  // 32 B 正文 + 7 B tag 的典型行：长键 121 B、短键 94 B（-22%），门槛设 15% 防回归。
+  CHECK_TRUE(minimal_bare.size() * 100 <= long_bare.size() * 85);
+
+  // 4) 多字段记录：minimal 与显式 flag 版同样逐字节一致。
   Record with_fields = SampleRecord();
   with_fields.trace_id = {};
   with_fields.span_id = {};
@@ -567,7 +580,7 @@ UVPP_TEST(log_template, json_minimal_matches_explicit_flags) {
   const std::string minimal_fields = render(minimal, with_fields);
   CHECK_EQ(minimal_fields, render(explicit_flags, with_fields));
   // attributes 只留真正的结构化字段：外层已输出的 tag/request_id/service 等不再重复。
-  const std::size_t attrs = minimal_fields.find("\"attributes\":");
+  const std::size_t attrs = minimal_fields.find("\"a\":");
   CHECK_TRUE(attrs != std::string::npos);
   const std::string attrs_part = minimal_fields.substr(attrs);
   CHECK_TRUE(attrs_part.find("\"attempt\":3") != std::string::npos);

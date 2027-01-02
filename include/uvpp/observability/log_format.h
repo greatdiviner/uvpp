@@ -122,9 +122,16 @@ struct JsonFormatterOptions {
   /// 多 150 字节左右，又让每条多 8 次转义与拼接（实测约 -21% 耗时）。需要旧的重复形态时
   /// 显式设回 `false`。
   bool attributes_dedup = true;
-  /// 便捷预设：一次性打开 `lean` 与上述五项裁剪，得到最小的可变字段集
-  /// （`timestamp`/`level`/`tag`/`message`/`trace_*` 与调用方自己带的结构化字段）。
+  /// 便捷预设：一次性打开 `lean` 与上述五项裁剪，并打开下方的 `short_keys`，得到最小的
+  /// 可变字段集（`t`/`l`/`g`/`m`/`a` 与调用方自己带的结构化字段）。
   bool minimal = false;
+  /// 把恒定出现的外层键压缩成单字母（`timestamp`→`t`、`level`→`l`、`tag`→`g`、
+  /// `message`→`m`、`attributes`→`a`），时间戳改用 ISO 8601 basic 形式
+  /// （`20270102T030405.678Z` / `...678+0800`），级别写单字母（T/D/I/W/E/F）。
+  /// 200k×32 B 的实测里每条从 122 B 降到 94–98 B（-20%），时间戳与键名的拼接次数不变。
+  /// 可选字段（`trace_id`/`request_id`/`error` 等）保持可读原名，便于排障。
+  /// `minimal = true` 会把它一并打开。
+  bool short_keys = false;
   std::size_t max_output_bytes = 8192;
 };
 

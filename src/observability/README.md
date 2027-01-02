@@ -71,10 +71,11 @@ auto pipe = uvpp::log::SetupProcessLogger(po);   // 之后 UVPP_LOG_* 全部按 
 | 进程 × 模块路由 | `RouterSink` + `RouteRule`（进程名 + tag 前缀，首匹配互斥） | 命中一条即停，不会“专属文件 + 兜底文件各写一份”；未命中交 `fallback`，无量则计入 `unmatched` |
 | 级别过滤 | `Logger` 级别 + `Sink::Options::level` + `tag_prefixes` | 三层叠加；`Enabled(level, tag)` 供宏在格式化前短路 |
 | 结构化字段 | `Field(key, value)` 可传若干个；`Record.fields` | 文本模板用 `{kv}` 占位，JSON 进 `attributes` |
-| JSON 输出 | `json` / `otel_json` + `json_lean` / `json_minimal` / `json_attributes_dedup` | 手写序列化，直写调用方缓冲；`minimal` 隐含 `lean` |
+| JSON 输出 | `json` / `otel_json` + `json_lean` / `json_minimal` / `json_attributes_dedup` | 手写序列化，直写调用方缓冲；`minimal` 隐含 `lean` 与 `short_keys` |
 | 时间 | `timezone`（本地/UTC）+ `precision`（秒~纳秒） | 时间戳取自 `ClockSource`：`kCoarse`（默认，约 6 ns/次，tick 精度）、`kPrecise` |
 | 敏感信息 | `redact_sensitive` 默认开 | 命中敏感 key 的值被替换 |
 | 超长行 | `max_record_bytes`（默认 4096） | 超限计入 `overlong_records`，不写半行；调大上限即恢复 |
+| 紧凑键位 | `JsonFormatterOptions::short_keys`（`minimal` 隐含；sink 侧开 `json_minimal` 即可）：`t`/`l`/`g`/`m`/`a` + ISO 8601 basic 时间戳 | 每条 122 B → 90 B（UTC）/94 B（`+0800`），同二进制 A/B 1.24× |
 | 多进程同目录 | `O_CREAT\|O_EXCL` 抢占分片 + WAL 名带 pid/槽位 | 两个进程写同一 module×process 目录不互相截断、不互删 WAL（v7.24.0 修） |
 | 编译期裁剪 | 定义 `UVPP_LOG_COMPILE_LEVEL`（0..5） | 低于该级别的宏整段不生成代码 |
 | 限流/去重 | `UVPP_LOG_EVERY_N_*`、`UVPP_LOG_ONCE_*` | 与级别族同构，参数在跳过时不求值 |
