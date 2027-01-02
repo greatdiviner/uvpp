@@ -26,6 +26,11 @@ set(UVPP_SIGNALING_SOURCES
   src/signaling/uvppd_daemon.cc
 )
 
+# QUIC 接入监听（`UVPP_HAS_NGTCP2` 才有实现；OFF 时整文件是空单元）。
+set(UVPP_SIGNALING_QUIC_SOURCES
+  src/signaling/quic_access.cc
+)
+
 # Redis 介质（`sig:session:*` / `sig:conn:*`）：整文件在 `#if UVPP_HAS_REDIS` 里，
 # UVPP_REDIS=OFF 时编译成空单元，不放任何 `uvpp::signaling::Redis*` 符号进归档。
 set(UVPP_SIGNALING_REDIS_SOURCES

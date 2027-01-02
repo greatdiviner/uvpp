@@ -3324,6 +3324,10 @@ impl，而不是 UAF。
 
 | 类型 / 函数 | 用途 | 签名要点 |
 | --- | --- | --- |
+| `QuicAccessListener`（`-DUVPP_NGTCP2=ON`） | 信令面 QUIC 接入：一条数据报 → 一条连接 → 一个 `Stream` | `Create(loop, QuicAccessOptions{cert_file,key_file,alpn,cc_algo,max_connections,handshake_timeout,local}, QuicSendFn)`；`Feed(from, datagram)` / `Pump()` / `SetAcceptHandler(handler)` / `Stop(reason)` / `stats()` |
+| `QuicAccessListener::accept` 语义 | 握手完成且对端已开流时交一次 | handler 收到的是可读写的 `Stream` + 对端 `Endpoint`；不会重复交付，`Stop()` 后不再交付；只看 `connections_ready` 说明握好了、看 `connections_accepted` 才是真交出去了 |
+| `Ngtcp2Backend::is_closed()` | 连接是否已拆（对端 CONNECTION_CLOSE / 本地 `Close()`） | 路由表判活用它，**不要**用 `stream() == nullptr`：流由对端开，握手刚成时本来就是空 |
+| `Ngtcp2Backend::local_cids()` | 本端当前应答的 CID 列表 | 监听层唯一的路由依据；ngtcp2 换/retire CID 后要重新问，不要缓存 |
 | `PushRouteWriter` | 最窄写端口（三个协程） | `Put(peer, node, ttl)` / `Touch(peer, node, ttl)` / `Retract(peer, node)`；后两者回 `bool` = "仍是本节点" |
 | `MemoryPushRouteWriter` | 进程内实现（写 `MemoryPushRouteResolver`） | `Create(routes)`；无 TTL，`Touch` 只核对 owner |
 | `RedisPushRouteWriter` | 生产实现（`UVPP_HAS_REDIS`） | `Put` = `SET key node PX ttl`；`Touch`/`Retract` 是 Lua CAS（`GET==node` → `PEXPIRE`/`DEL`） |

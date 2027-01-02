@@ -1524,3 +1524,22 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   三棵树的绿灯都来自本提交的二进制。
 - **下一片**：信令面 QUIC **监听**（`AcceptStream(kQuic, stream)` 已有移交入口，监听层要自己用 ngtcp2
   起 conn 并喂数据报）；然后是 `Retract` + `sig:conn` 释放合成一条脚本、跨机 `race_ms`。
+
+**L9 第二十五片：QUIC 监听层（v7.24.12）**
+
+- 交付：`QuicAccessListener`（`include/uvpp/signaling/quic_access.h` + 实现 + 4 条用例）+
+  `Ngtcp2Backend::local_cids()`。
+- **为什么监听层必须单独存在**：`AcceptStream(kQuic, stream)` 那一步假设"stream 已经有了"，
+  而 QUIC 的 stream 只有在连接建立之后才存在。于是"谁负责把一条数据报变成一个连接"这个问题
+  在 L2 里被留成了空缺——本片补的就是它。
+- **CID 是唯一的路由依据**：short header 只带 DCID（RFC 9000 §17.3），所以没有 CID 表就无法
+  回答"这条数据报属于谁"。反过来，**用对端地址做路由是错的**：QUIC 的连接迁移就是要换地址，
+  按地址粘会让合法迁移变成"查无此连接"。
+- **accept 要等"握手完成 + 对端已开流"**：QUIC 的流由对端开，服务端在收到客户端第一个 STREAM
+  帧之前手里没有流。所以门是两道（`ready()` 与 `stream() != nullptr`），只交一次。`stats` 分两档
+  记账：`connections_ready` 与 `connections_accepted`。这条同时决定了上层的用法——
+  `UvppdDaemon::AcceptStream` 收到就要投协程，不会再有第二次机会。
+- **判活不能用"有没有流"**：本片踩过一次——用 `stream() == nullptr` 当"连接已关"，握手中的连接
+  会被摘出路由表，之后每条合法报文都查不到 CID。现在靠 `Ngtcp2Backend::is_closed()` 判活。
+- **下一片**：把监听器挂到 `uvppd`（`--quic-listen`，与 WSS 并列的第三种客户端入口），
+  然后是 QUIC 侧的准入压测与 `uvppload` 上行。

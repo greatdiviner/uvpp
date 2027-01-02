@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <uvpp/features.h>
+
 #include <uvpp/signaling/discovery.h>
 #include <uvpp/signaling/signal_channel.h>
 #include <uvpp/signaling/signaling.h>
@@ -26,6 +28,9 @@
 #include <uvpp/signaling/signaling_wss.h>
 #include <uvpp/signaling/access_drain.h>
 #include <uvpp/signaling/push_delivery.h>
+#if UVPP_HAS_NGTCP2
+#include <uvpp/signaling/quic_access.h>
+#endif
 #include <uvpp/signaling/reliability.h>
 #include <uvpp/signaling/guard.h>
 #include <uvpp/signaling/tenant_dispatch.h>

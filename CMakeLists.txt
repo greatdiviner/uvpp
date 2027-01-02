@@ -1656,7 +1656,8 @@ if(UVPP_NGTCP2)
         target_compile_options(uvpp_ngtcp2_crypto_picotls PRIVATE -w)
       endif()
 
-      target_sources(uvpp PRIVATE src/p2p/ngtcp2_backend.cc)
+      target_sources(uvpp PRIVATE src/p2p/ngtcp2_backend.cc
+                                 ${UVPP_SIGNALING_QUIC_SOURCES})
       set(_uvpp_ngtcp2_backend ON)
       target_link_libraries(uvpp PRIVATE
         $<BUILD_INTERFACE:uvpp_ngtcp2_crypto_picotls>
@@ -2100,7 +2101,8 @@ if(UVPP_BUILD_TESTS)
       target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_p2p_kcp.cc)
     endif()
     if(UVPP_NGTCP2)
-      target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_ngtcp2_backend.cc)
+      target_sources(uvpp_tests PRIVATE tests/unit/p2p/test_ngtcp2_backend.cc
+                                       tests/unit/signaling/test_quic_access.cc)
     endif()
   endif()
   if(UVPP_HTTP)

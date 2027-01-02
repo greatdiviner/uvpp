@@ -1,3 +1,42 @@
+## 7.24.12 — 2027-01-02
+
+### 信令面 QUIC 监听落地：`sig:quic` 从"能接一条已建好的 stream"到"自己能接连接"（PLAN-SIGNALING §14.8）
+
+上一片把 QUIC 后端定为 ngtcp2；这一片把**监听层**补上——`UvppdDaemon::AcceptStream(kQuic, …)`
+早就收"已经建好的 stream"，但 QUIC 是面向连接的，那之前的活没人干：一条 UDP 数据报进来属于
+哪条连接、要不要为它新建连接、握手完成没完成。
+
+- 新增 `include/uvpp/signaling/quic_access.h` + `src/signaling/quic_access.cc`：
+  `QuicAccessListener`——不持有 socket（`Feed()` 进、`Attach().send` 出），所以既能挂在真 socket
+  上，也能在单测里用两个引擎互喂。
+- 路由靠 CID 表：QUIC short header 只带 DCID，所以"这条数据报是谁的"只能由 CID 回答。
+  为此给 `Ngtcp2Backend` 加了 `local_cids()`（`ngtcp2_conn_get_scid` 的薄包装）——本层**不自己
+  造 CID**，唯一权威来源是 ngtcp2。
+- `accept` 的时机是"握手完成 **且** 对端已经开了流"，且**只交一次**。为什么不是握手完成就交：
+  QUIC 的流由**对端**开，服务端在收到客户端第一个 STREAM 帧之前 `stream()` 就是空的，那时交出去
+  只能交个 nullptr。信令面本来就由客户端先开口（先发 `Hello`），所以这个门正好落在协议需要的
+  那一刻。`stats` 因此分成两档：`connections_ready`（TLS 1.3 握手完成）与 `connections_accepted`
+  （真的交出了可用流）。
+- 顺带发现并修掉一条**判活错误**：`Ngtcp2Backend` 之前没有"连接是否已关"的查询，监听器只好拿
+  `stream() == nullptr` 当"已关"，而握手刚成时流本来就是空——结果是连接被自己摘出路由表，
+  之后每条合法报文都变成"查不到 CID"（测试里表现为 `accepted=1` 但收不到流、`rejected_unroutable`
+  涨）。现在后端暴露 `is_closed()`（`MarkClosed()` 设的那个位），监听器按它判活。
+- 连接数到顶时新 Initial 一律拒绝并记 `rejected_over_cap`，**不挤掉老连接**——信令面的老连接
+  往往正在搬房间状态。
+- 脏包一律记账后回 0，不停摆：未知 CID 的 Handshake/0-RTT 记 `rejected_not_initial`
+  （为未知连接建连接是攻击面）、短得过分的"Initial"（<1200 B，RFC 9000 §14.1）记
+  `rejected_unroutable`（不值得为它开连接）。
+
+用例 `tests/unit/signaling/test_quic_access.cc`（4 条，`-DUVPP_NGTCP2=ON` 才编）：一条**真握手**
+（真 TLS 1.3、真 Initial/Handshake/ACK，但零 socket）走完"握手 → 客户端开流 → 交出 stream"，
+并断言交出来的流里**已经躺着**客户端那 9 个字节（不是空壳句柄）；连接数到顶不挤老连接；脏包
+三类各自记账且监听器仍活着；缺 send/缺证书的构造请求返回 `UV_EINVAL`。
+
+- 全量：默认树 **1436 / 0**（`UVPP_HAS_NGTCP2=0` 时 `quic_access` 是空单元）、Redis 树
+  **1561 / 0**、`UVPP_NGTCP2=ON` 树 **1449 / 0**。
+- **未做**：`uvppd --quic-listen` 的 socket 绑定与命令行旗（监听器已可接，但还没挂到进程）；
+  QUIC 侧的 `Access` 分发压测；`uvppload` 的 QUIC 上行。
+
 ## 7.24.11 — 2027-01-02
 
 ### QUIC 后端定为 ngtcp2，picoquic 后端与 submodule 一并删除（PLAN-SIGNALING §14.8 决策落地）

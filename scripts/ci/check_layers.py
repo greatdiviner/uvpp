@@ -46,7 +46,7 @@ MODULES = {
         'port_mapper', 'stun', 'stun_server', 'turn',
     ],
     'signaling': [
-        'access_drain',
+        'access_drain', 'quic_access',
         'access', 'access_session', 'auth', 'client', 'discovery', 'endpoint_list', 'protocol',
         'push_delivery', 'reliability', 'guard', 'tenant_dispatch', 'room_service', 'room_directory', 'room_remote', 'push_node_link', 'kick_channel', 'uvppd_daemon', 'server', 'service', 'signal_channel', 'signaling', 'signaling_catalog',
         'signaling_cluster', 'signaling_negotiate', 'signaling_ops', 'signaling_policy',

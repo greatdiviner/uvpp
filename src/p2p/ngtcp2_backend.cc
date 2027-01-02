@@ -1228,6 +1228,8 @@ std::uint64_t Ngtcp2Backend::NextWakeTimeUs() const {
   return expiry / 1000;  // nanoseconds -> microseconds (QuicBackend's unit)
 }
 
+bool Ngtcp2Backend::is_closed() const noexcept { return impl_->closed; }
+
 bool Ngtcp2Backend::ready() const noexcept { return impl_->ready; }
 
 std::string Ngtcp2Backend::negotiated_alpn() const {
@@ -1301,6 +1303,21 @@ int Ngtcp2Backend::QueueStreamData(std::uint64_t stream_id, std::string_view dat
 
 std::uint64_t Ngtcp2Backend::bound_stream_id() const noexcept {
   return impl_->stream_bound ? impl_->stream_id : 0;
+}
+
+std::vector<std::string> Ngtcp2Backend::local_cids() const {
+  std::vector<std::string> out;
+  if (impl_->conn == nullptr) return out;
+  // 两次调用是 ngtcp2 的约定：dest 传 nullptr 只问条数，再把缓冲给足。
+  const std::size_t n = ngtcp2_conn_get_scid(impl_->conn, nullptr);
+  if (n == 0) return out;
+  std::vector<ngtcp2_cid> cids(n);
+  const std::size_t got = ngtcp2_conn_get_scid(impl_->conn, cids.data());
+  out.reserve(got);
+  for (std::size_t i = 0; i < got; ++i) {
+    out.emplace_back(reinterpret_cast<const char*>(cids[i].data), cids[i].datalen);
+  }
+  return out;
 }
 
 std::uint64_t Ngtcp2Backend::datagrams_out() const noexcept { return impl_->datagrams_out; }

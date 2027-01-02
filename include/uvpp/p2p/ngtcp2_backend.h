@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <vector>
 #include <string>
 #include <string_view>
 
@@ -145,8 +146,22 @@ class UVPP_API Ngtcp2Backend final : public QuicBackend {
   /// 0 until the TLS 1.3 handshake completes.
   bool ready() const noexcept;
 
+  /// True once the connection is torn down (peer CONNECTION_CLOSE, local Close()).
+  ///
+  /// 上层路由表要靠它判活：**不能**用 `stream() == nullptr` 当"已关"，因为 QUIC 的
+  /// 流由对端开，握手刚完成、对端还没开口时流本来就不存在。
+  bool is_closed() const noexcept;
+
   /// The negotiated ALPN, or an empty string before the handshake.
   std::string negotiated_alpn() const;
+
+  /// The connection IDs this backend currently answers to (its own source CIDs).
+  ///
+  /// A server-side listener needs them to route the *next* datagram: the peer
+  /// addresses its packets to one of our CIDs, and only the owner of that CID may
+  /// parse them.  Empty before a connection exists, and it changes when ngtcp2
+  /// retires/episodes a new CID (so ask again, do not cache).
+  std::vector<std::string> local_cids() const;
 
   Ngtcp2Options& options() noexcept;
 
