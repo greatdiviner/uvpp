@@ -1,3 +1,25 @@
+## 7.24.18 — 2027-01-02
+
+### 跨传输同场竞速：TLS/TCP 与 QUIC 在一条 `RaceClient` 里比（PLAN-SIGNALING §14.8）
+
+上一片让 QUIC 真的能被拨通，但"能被拨通"和"能在竞速里赢"是两件事：排序结论来自两条真实
+dialer 打同一个 `race_ms`，而此前从没有一条用例让它们同场。这一片补上这个夹具。
+
+- 新增 `EchoTlsServer` 测试夹具：`TcpListener::Listen` + 服务端 `TlsContext`（`ServerTlsContext`）
+  + `TlsStream::Handshake` + 回显，`delay_ms` 可以把这条入口人为做慢——两头一样快就验不出排序。
+- 新用例 `signaling_race_socket.cross_transport_race_prefers_the_low_latency_entry`：
+  QUIC 入口正常、TLS 入口回包前多等 40 ms，两条候选同时交给**默认** `TransportDialers`
+  （不注入任何 mock）。断言冠军是 QUIC、`connection.kind` 是 `kQuic`，且**两条候选都出现在
+  `attempts` 里**（慢的那条要么已完成 `dial_ok`、要么被取消）——少了任何一条，用例就退化成
+  "只验 QUIC 能拨"，没有验跨传输。
+- 顺带把 TLS 侧的口径固定下来：`kTlsTcp` 候选的 `endpoint.tls_endpoint` 与 `alpn` 必须与
+  服务端一致，`quic_endpoint` 只是候选键的一部分、不参与 TLS 拨号，避免有人为了"让键唯一"往
+  里面塞假地址。
+- 全量：默认树 **1438 / 0**、Redis 树 **1563 / 0**、`UVPP_NGTCP2=ON` 树 **1455 / 0**（+1 用例）。
+- **未做**：`race_ms` 的 P50/P95 分布进压测报告。`uvppload` 现在是"单传输直连"，没有二进制
+  场景跑 `RaceClient`；要出分布得先给 `uvppload` 加一个 `--race` 模式（把 Handshake/Register
+  从 `RunOne` 里抽成可复用段），那是下一片的事。
+
 ## 7.24.17 — 2027-01-02
 
 ### 竞速里 QUIC 真的参赛了：`TransportDialers::Default().quic` 接 ngtcp2（PLAN-SIGNALING §14.8）

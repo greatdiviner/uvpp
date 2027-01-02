@@ -1599,3 +1599,16 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   问题在超时里完全不可见，所以在 dialer 入口直接 `UV_EINVAL`。
 - **下一片**：跨传输（TLS/TCP vs QUIC）同场竞速 —— 两条 dialer 都已经是真的，缺的是一个会说
   wire Handshake 的 TLS 服务端夹具；以及 `race_ms` 的 P50/P95 分布统计进压测报告。
+
+**L9 第三十片：跨传输同场竞速（v7.24.18）**
+
+- 交付：`EchoTlsServer` 夹具（真 TCP + 真 TLS 1.3 + 可调延迟）、用例
+  `cross_transport_race_prefers_the_low_latency_entry`。
+- **"能拨通"不等于"能参赛"**：上一片证明 `quic` dialer 可拨，但排序结论要求两条 dialer 打
+  同一个 `race_ms`。所以这条用例一次交两条候选、走默认 `TransportDialers`，慢的 40 ms 必须输。
+- **夹具要能把一条路做慢**：两边都快时"谁赢"取决于毫秒级抖动，用例会变成 flaky。给 TLS 侧加
+  40 ms 固定延迟，差距压过噪声，断言才有意义。
+- **断言要绑住两条候选**：只看"冠军是 quic"不足以说明跨传输真的发生（QUIC 单独也能赢），
+  必须同时要求 TLS 候选出现在 `attempts` 里且 `dial_ok || cancelled`。
+- **下一片**：把 Handshake/Register 从 `uvppload::RunOne` 抽成可复用段，加 `--race` 模式，
+  让 `race_ms` 的 P50/P95 第一次由真进程产出。

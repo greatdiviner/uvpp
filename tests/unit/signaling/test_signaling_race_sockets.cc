@@ -18,6 +18,8 @@
 
 #include <uvpp/core/loop_thread.h>
 #include <uvpp/core/task.h>
+#include <uvpp/transport/tcp_stream.h>
+#include <uvpp/transport/tls.h>
 #include <uvpp/signaling/signaling_race.h>
 #include <uvpp/signaling/signaling_transport.h>
 #include <uvpp/signaling/signaling_wire.h>
@@ -159,6 +161,66 @@ class EchoQuicServer {
   Loop* loop_ = nullptr;
   std::shared_ptr<Udp> socket_;
   std::shared_ptr<QuicAccessListener> listener_;
+  std::atomic<int> accepted_{0};
+};
+
+/// 一台会说 TLS 的 TCP 回显服务端（信令的 kTlsTcp 入口）。`delay_ms` 用来把这条入口
+/// 人为做慢——跨传输竞速要验"谁快谁赢"，两头一样快就验不出排序。
+class EchoTlsServer {
+ public:
+  bool Start(Loop* loop, std::vector<std::string> alpn, int delay_ms) {
+    loop_ = loop;
+    delay_ms_ = delay_ms;
+    context_ = uvpp_test::ServerTlsContext(std::move(alpn));
+    if (context_ == nullptr) return false;
+    auto listened = uvpp::TcpListener::Listen(loop, Endpoint::FromString("127.0.0.1:0"));
+    if (!listened) return false;
+    listener_ = *listened;
+    (void)uvpp::Spawn(loop, AcceptLoop());
+    return true;
+  }
+
+  Endpoint endpoint() const { return listener_ ? listener_->local_endpoint() : Endpoint{}; }
+  int accepted() const { return accepted_.load(std::memory_order_relaxed); }
+  void Stop() {
+    if (listener_) listener_->Close();
+  }
+
+ private:
+  Task<void> AcceptLoop() {
+    for (;;) {
+      auto accepted = co_await listener_->Accept();
+      if (!accepted) co_return;  // 关监听会把 Accept 踢成 UV_EOF
+      accepted_.fetch_add(1, std::memory_order_relaxed);
+      (void)uvpp::Spawn(loop_, Serve(std::move(*accepted), context_, delay_ms_));
+    }
+  }
+
+  static Task<void> Serve(std::shared_ptr<Stream> raw, std::shared_ptr<uvpp::TlsContext> context,
+                          int delay_ms) {
+    int error = 0;
+    auto tls = uvpp::TlsStream::Create(std::move(raw), context, &error);
+    if (!tls) co_return;
+    auto handshake = co_await tls->Handshake();
+    if (!handshake) {
+      tls->Close();
+      co_return;
+    }
+    if (delay_ms > 0) co_await uvpp::SleepFor(std::chrono::milliseconds(delay_ms));
+    for (;;) {
+      auto chunk = co_await tls->Read();
+      if (!chunk || chunk->empty()) break;
+      auto written = co_await tls->Write(*chunk);
+      if (!written) break;
+    }
+    tls->Close();
+    co_return;
+  }
+
+  Loop* loop_ = nullptr;
+  int delay_ms_ = 0;
+  std::shared_ptr<uvpp::TlsContext> context_;
+  std::shared_ptr<uvpp::TcpListener> listener_;
   std::atomic<int> accepted_{0};
 };
 
@@ -398,6 +460,132 @@ UVPP_TEST(signaling_race_socket, real_sockets_champion_wins_and_dead_candidate_i
   CHECK_TRUE(alive.accepted() >= 1);
 
   thread.RunInLoopSync([&]() { alive.Stop(); });
+  thread.Stop();
+  thread.Join();
+}
+
+// ---------------------------------------------------------------------------
+// 3. 跨传输：TLS/TCP 与 QUIC 同场竞速，慢的那条不许赢
+// ---------------------------------------------------------------------------
+UVPP_TEST(signaling_race_socket, cross_transport_race_prefers_the_low_latency_entry) {
+  LoopThread thread("race.socket.cross");
+  CHECK_EQ(thread.Start(), 0);
+  PemFiles pems;
+  EchoQuicServer quic_server;
+  EchoTlsServer tls_server;
+  CHECK_TRUE(quic_server.Start(thread.loop(), pems, "uvpp/1"));
+  // TLS 侧每次回包前多等 40 ms：QUIC 的握手 p50 在 10~20 ms 量级，差距足够大，
+  // 排序不该靠运气。
+  CHECK_TRUE(tls_server.Start(thread.loop(), {"uvpp/1"}, 40));
+
+  RaceCandidate quic;
+  quic.candidate_id = "quic";
+  quic.transport = TransportKind::kQuic;
+  quic.endpoint = EndpointFor(quic_server.endpoint(), "uvpp/1");
+  quic.priority = 0;
+
+  RaceCandidate tls;
+  tls.candidate_id = "tls";
+  tls.transport = TransportKind::kTlsTcp;
+  tls.endpoint.server_id = "srv-tls-" + tls_server.endpoint().ToString();
+  tls.endpoint.tls_endpoint = tls_server.endpoint();
+  tls.endpoint.quic_endpoint = quic_server.endpoint();  // 键的一部分，不参与 TLS 拨号
+  tls.endpoint.server_name = "localhost";
+  tls.endpoint.alpn = "uvpp/1";
+  tls.endpoint.verify_peer = false;
+  tls.priority = 0;
+
+  struct Outcome {
+    std::atomic<int> done{0};
+    int error = 0;
+    RaceResult result;
+    bool has_result = false;
+  };
+  auto outcome = std::make_shared<Outcome>();
+
+  thread.RunInLoopSync([&]() {
+    RaceClientOptions options;
+    // 两条 dialer 都是**默认**实现：不加任何注入，验的就是线上会走的代码。
+    options.dialers = TransportDialers::Default(thread.loop(), PolicyFor());
+    options.handshake = [](const RaceCandidate&, Stream& stream, CancelToken token)
+        -> Task<Result<wire::HandshakeResponse>> {
+      auto written = co_await stream.Write("hs-r", token);
+      if (!written) co_return uvpp::Error(written.error());
+      std::string got;
+      while (got.size() < 4) {
+        auto chunk = co_await stream.Read(token);
+        if (!chunk) co_return uvpp::Error(chunk.error());
+        got += *chunk;
+      }
+      co_return wire::HandshakeResponse{};
+    };
+    options.register_fn = [](const RaceCandidate&, Stream& stream,
+                             const wire::HandshakeResponse&, const wire::RegisterRequest&,
+                             CancelToken token) -> Task<Result<wire::RegisterResponse>> {
+      auto written = co_await stream.Write("rg-r", token);
+      if (!written) co_return uvpp::Error(written.error());
+      std::string got;
+      while (got.size() < 4) {
+        auto chunk = co_await stream.Read(token);
+        if (!chunk) co_return uvpp::Error(chunk.error());
+        got += *chunk;
+      }
+      co_return wire::RegisterResponse{};
+    };
+    auto made = RaceClient::Create(thread.loop(), PolicyFor(), options);
+    CHECK_TRUE(static_cast<bool>(made));
+    if (!made) return;
+    std::shared_ptr<RaceClient> client = *made;
+    (void)uvpp::Spawn(thread.loop(), [](std::shared_ptr<RaceClient> client,
+                                        std::shared_ptr<Outcome> out, RaceCandidate quic,
+                                        RaceCandidate tls) -> Task<void> {
+      std::vector<RaceCandidate> candidates{quic, tls};
+      wire::RegisterRequest request;
+      auto raced = co_await client->Connect(std::move(candidates), std::move(request),
+                                            CancelToken{});
+      if (raced) {
+        out->result = std::move(*raced);
+        out->has_result = true;
+      } else {
+        out->error = raced.error();
+      }
+      out->done.store(1);
+      co_return;
+    }(client, outcome, quic, tls));
+  });
+
+  CHECK_TRUE(WaitFor([&]() { return outcome->done.load() == 1; }, 15s));
+  CHECK_EQ(outcome->error, 0);
+  CHECK_TRUE(outcome->has_result);
+  if (outcome->has_result) {
+    // 慢的那条（TLS，40 ms 延迟）不许赢：冠军必须是 QUIC，且连接就建在 QUIC 上。
+    CHECK_EQ(outcome->result.candidate.candidate_id, std::string("quic"));
+    CHECK_EQ(static_cast<int>(outcome->result.connection.kind),
+             static_cast<int>(TransportKind::kQuic));
+    // 两条候选都必须出现在 attempts 里：慢的那条要么已经完成（dial_ok，被收集窗口收下），
+    // 要么在冠军胜出后被取消。少了任何一条，这条用例就退化成"只验 QUIC 能拨"。
+    bool saw_quic = false;
+    bool saw_tls = false;
+    for (const auto& attempt : outcome->result.attempts) {
+      if (attempt.candidate_id == "quic") {
+        saw_quic = true;
+        CHECK_TRUE(attempt.dial_ok);
+      } else if (attempt.candidate_id == "tls") {
+        saw_tls = true;
+        CHECK_TRUE(attempt.dial_ok || attempt.cancelled);
+      }
+    }
+    CHECK_TRUE(saw_quic);
+    CHECK_TRUE(saw_tls);
+    thread.RunInLoopSync([&]() {
+      if (outcome->result.connection.stream) outcome->result.connection.stream->Close();
+    });
+  }
+
+  thread.RunInLoopSync([&]() {
+    quic_server.Stop();
+    tls_server.Stop();
+  });
   thread.Stop();
   thread.Join();
 }

@@ -2574,7 +2574,7 @@ Handshake / Register / Heartbeat 三阶段；`AccessOptions::local_heartbeat=fal
 
 | 接口/类型 | 说明 |
 | --- | --- |
-| `RaceCandidate` | candidate_id / `SignalingEndpoint` / transport（仅 kQuic/kTlsTcp；kTlsWs 拒绝）/ priority（越小越优先） |
+| `RaceCandidate` | candidate_id / `SignalingEndpoint` / transport（仅 kQuic/kTlsTcp；kTlsWs 拒绝）/ priority（越小越优先）。`kTlsTcp` 的拨号目标是 `endpoint.tls_endpoint`、ALPN 取自 `endpoint.alpn`，`quic_endpoint` 只参与候选键不参与拨号；`kQuic` 反之 |
 | `SignalingRaceCandidateKey` | 稳定熔断/质量键：endpoint server_id+quic/tls endpoint+server_name+alpn + transport |
 | `RaceMetrics` | `t1_ms`（传输）、`t2_ms`（Handshake）、`t3_ms`（Register）、`race_ms=t1+t2`（排名）、`total_ms=race_ms+t3` |
 | `RaceAttempt` | 每候选耗时/阶段/错误/是否 dial、handshake、register、cancelled；失败阶段 `RaceStage`（kCircuitOpen/kDial/kHandshake/kRegister） |
