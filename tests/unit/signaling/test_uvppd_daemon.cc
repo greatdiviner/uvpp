@@ -512,6 +512,43 @@ UVPP_TEST(uvppd_daemon, accept_stream_wss_transport_answers_heartbeat) {
   thread.Stop();
 }
 
+UVPP_TEST(uvppd_daemon, metrics_appender_adds_foreign_counters_verbatim) {
+  LoopThread thread("uvppd-metrics-appender");
+  CHECK_EQ(thread.Start(), 0);
+  std::shared_ptr<UvppdDaemon> daemon;
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    auto created = UvppdDaemon::Create(thread.loop(), BaseOptions(), MakeAuthenticator());
+    CHECK_TRUE(static_cast<bool>(created));
+    if (created) daemon = *created;
+  }));
+  CHECK_TRUE(daemon != nullptr);
+
+  // 没有 appender 时就是本层自己的文本（QUIC 关掉的构建走这条）。
+  CHECK_FALSE(daemon->MetricsText().find("uvppd_quic_datagrams_in") != std::string::npos);
+
+  // 外部件挂上来：原样追加，且不破坏本层已有指标的分行。
+  daemon->SetMetricsAppender([]() {
+    return std::string("# HELP uvppd_quic_datagrams_in QUIC datagrams received\n"
+                       "# TYPE uvppd_quic_datagrams_in counter\nuvppd_quic_datagrams_in 42\n");
+  });
+  const std::string with_quic = daemon->MetricsText();
+  CHECK(with_quic.find("uvppd_quic_datagrams_in 42") != std::string::npos);
+  CHECK(with_quic.find("uvppd_up 1") != std::string::npos);
+  CHECK(with_quic.find("uvppd_quic") > with_quic.find("uvppd_up"));
+
+  // 空实现也不该多出一行空行（scrape 端对空行很敏感）。
+  daemon->SetMetricsAppender([]() { return std::string(); });
+  const std::string blank = daemon->MetricsText();
+  CHECK(blank.find("\n\n") == std::string::npos);
+
+  // 摘掉之后回到原样。
+  daemon->SetMetricsAppender({});
+  CHECK_FALSE(daemon->MetricsText().find("uvppd_quic_datagrams_in") != std::string::npos);
+
+  thread.Stop();
+  thread.Join();
+}
+
 UVPP_TEST(uvppd_daemon, create_rejects_null_loop) {
   auto created = UvppdDaemon::Create(nullptr, BaseOptions());
   CHECK_FALSE(static_cast<bool>(created));

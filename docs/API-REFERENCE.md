@@ -3049,6 +3049,7 @@ std::string metrics = daemon->MetricsText();   // Prometheus text/plain
 | `--listen <ip:port>` | 信令 TLS/TCP 监听；**必须**配 `--cert`/`--key`，否则拒绝启动 |
 | `--wss-listen <ip:port>` | 浏览器 WSS 监听；复用同一份 `TlsContext`（`--cert`/`--key`） |
 | `--wss-path <path>` | WebSocket 升级路径，默认 `/ws` |
+| `uvppd_quic_*`（13 个） | QUIC 入口的 Prometheus 计数 | `datagrams_in/out`、`bytes_in/out`、`connections_created/ready/accepted/closed`、`rejected_over_cap/unroutable/not_initial`、`handshake_timeouts`、`send_errors`；由 `apps/uvppd` 通过 `UvppdDaemon::SetMetricsAppender` 挂进同一个 `/metrics` |
 | `--quic-listen <ip:port>` | QUIC 客户端入口（一条 UDP socket，按 CID 分派到各连接）；复用 `--cert`/`--key`，需 `UVPP_NGTCP2=ON` 构建，否则拒绝启动。`accept` 走 `AcceptStream(kQuic, …)`，与另外两条入口同一个 daemon |
 | `--admin-listen <ip:port>` | 运维面：`/healthz`、`/readyz`、`/metrics` |
 | `--redis-url <host:port>` | 用 Redis 承载 `sig:session`/`sig:conn`；需 `UVPP_REDIS=ON` 构建，否则拒绝启动 |

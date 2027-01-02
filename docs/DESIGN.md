@@ -6896,6 +6896,12 @@ ngtcp2 的头文件隔开——换栈是想象，隔离是每天都要用的东�
 `connections_accepted` 一直是 0、`rejected_unroutable` 一直涨，而握手本身完全正常）。现在后端
 暴露 `is_closed()`（就是 `MarkClosed()` 设的那个位），判活只看连接、不看流。
 
+**一点五、指标用 appender 注入，不让 daemon 认识监听层。** `/metrics` 的文本由 daemon 拼，而
+QUIC 的计数在监听层手里，两者的编译开关还不同（`UVPP_NGTCP2` 可关）。所以 daemon 只留一个
+`std::function<std::string()>`：`apps/uvppd` 把 `uvppd_quic_*` 的渲染挂上去，关掉 QUIC 的构建里
+这个 appender 根本不存在。反向依赖（daemon 里 `#if UVPP_HAS_NGTCP2` 包一个监听层指针）也能跑，
+代价是每个没有 QUIC 的构建都带着一个永远为空的接口与一处 `#if`。
+
 **二点五、定时器分两层，缺一层就"握手能成、数据不重传"。** QUIC 的进展不只在"收到报文时"发生：
 重传要等 PTO 到期、ACK 要等延迟 ACK 计时、空闲要等 idle timeout。所以 `Create(loop, …)` 把 `loop`
 交给每条连接自己的 `Ngtcp2Backend`（它按 `ngtcp2_conn_get_expiry()` arm 一个精确 timer，到点

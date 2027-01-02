@@ -212,7 +212,14 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
 
   UvppdHealth health() const;
   /// Prometheus 文本（本层自己拼，含 `uvppd_*` 指标与 `guard_*` 计数）。
+  ///
+  /// `metrics_appender` 的输出会原样追加在末尾：外部件（`apps/uvppd` 的 QUIC 监听层）
+  /// 由此把自己的计数挂进同一个 `/metrics`，而不必让 daemon 反向依赖监听层。空则不追加。
   std::string MetricsText() const;
+
+  /// 装/换一个"额外指标"来源（可传空来摘掉）。线程语义与 `MetricsText()` 一致：
+  /// 只在调用方线程读写，不保证跨线程无锁。
+  void SetMetricsAppender(std::function<std::string()> appender);
 
 #if UVPP_HAS_REDIS
   /// 运行期接上 `sig:kick` 订阅连接（`apps/uvppd` 在 Redis 可用时调；也可换连接后重接）。
@@ -276,6 +283,8 @@ class UVPP_API UvppdDaemon final : public std::enable_shared_from_this<UvppdDaem
   AccessLifecycle lifecycle_;
   AccessShutdownSignals signals_;
   std::shared_ptr<RoomService> rooms_;
+  /// `MetricsText()` 末尾追加的外部指标来源（QUIC 监听层用它挂 `uvppd_quic_*`）。
+  std::function<std::string()> metrics_appender_;
   /// 跨节点房间的四件（第十八片）：本地投递器 → 帧传输 → 协调器 → 门面 → 收件箱。
   std::unique_ptr<LocalPushDispatcher> local_push_;
   std::shared_ptr<ClusterBusPushTransport> push_transport_;

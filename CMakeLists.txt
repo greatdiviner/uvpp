@@ -2394,6 +2394,11 @@ if(UVPP_BUILD_BENCHMARKS AND NOT CMAKE_CROSSCOMPILING)
     add_executable(uvpp_bench_quic_backends benchmarks/quic_backends.cc)
     target_link_libraries(uvpp_bench_quic_backends PRIVATE uvpp)
     target_include_directories(uvpp_bench_quic_backends PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/support)
+
+    # 准入压测（PLAN-SIGNALING §14.8）：服务端就是 `uvppd --quic-listen` 的装配，
+    # 客户端每连接一条 UDP socket。证书按路径传参，所以不借测试套件的内嵌 PEM。
+    add_executable(uvpp_bench_quic_acceptance benchmarks/quic_acceptance.cc)
+    target_link_libraries(uvpp_bench_quic_acceptance PRIVATE uvpp)
   endif()
 endif()
 

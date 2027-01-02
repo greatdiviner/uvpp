@@ -1151,7 +1151,20 @@ std::string UvppdDaemon::MetricsText() const {
             static_cast<double>(dropped));
   }
 #endif
+  // 外部件挂在末尾（QUIC 监听层的 `uvppd_quic_*` 就从这里进来）：本层不认识它们，
+  // 也就不需要为了让几个计数可见而反向依赖监听层。
+  if (metrics_appender_) {
+    std::string extra = metrics_appender_();
+    if (!extra.empty()) {
+      if (text.empty() || text.back() != '\n') text += '\n';
+      text += extra;
+    }
+  }
   return text;
+}
+
+void UvppdDaemon::SetMetricsAppender(std::function<std::string()> appender) {
+  metrics_appender_ = std::move(appender);
 }
 
 }  // namespace signaling

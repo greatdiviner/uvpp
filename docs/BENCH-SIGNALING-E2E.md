@@ -148,3 +148,33 @@ apps/uvppload --endpoint 127.0.0.1:17109 --connections 1000 --batch 64 \
 # 服务端口径
 curl -s http://127.0.0.1:18109/metrics | grep -E '^uvppd_room'
 ```
+
+## QUIC 准入（`uvpp_bench_quic_acceptance`，7.24.15 起）
+
+`uvppd --quic-listen` 的容量口径。拓扑与进程同构：一条服务端 UDP socket + `QuicAccessListener`，
+客户端**每连接一条 UDP socket**、各自一个 `Ngtcp2Backend`，全在环回口、单线程一个 `Loop`。
+
+```bash
+cmake -B build-quic -DUVPP_NGTCP2=ON -DUVPP_BUILD_BENCHMARKS=ON -DCMAKE_BUILD_TYPE=Release
+ninja -C build-quic uvpp_bench_quic_acceptance
+openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/k.pem.key -out /tmp/k.pem \
+  -days 2 -subj "/CN=localhost" -addext "subjectAltName=IP:127.0.0.1"
+./build-quic/uvpp_bench_quic_acceptance --cert /tmp/k.pem --key /tmp/k.pem.key --clients 16 --rounds 3
+```
+
+报的列：`accepted/s`、`connect p50/p95`（`Connect()` → `ready()`，含真 TLS 1.3）、服务端
+`created/ready/rejected_*`。**退出码恒 0**，它是报告不是门禁。
+
+本机基线（2 vCPU / 4 GB / 环回口）：
+
+| clients | connect p50 | accepted/s | 备注 |
+|---:|---:|---:|---|
+| 1 | 6.9–12.5 ms | 1 条/轮 | 冷启动首条 12 ms，之后 6.9 ms |
+| 16 | 73 ms | 118 | 16 条同时完成（p50/p95 差 11 ms）→ 串行密码学，不是丢包 |
+
+读这张表时的两个陷阱：
+
+1. **并发一上来 p50 就抬 10 倍**，别当成 RTT 恶化：单线程 loop 上 16 个 X25519 + 签名验证是串行
+   排队的，16 条几乎同时落地就是这个形状。要提升单核吞吐只能多 loop（`SO_REUSEPORT` 多 socket）。
+2. **客户端数不是连接数上限**：`--cap` 要显式给；超过 cap 的新 Initial 会被拒并记进
+   `rejected_over_cap`，这也是这张表里"到顶"和"有人在扫端口"能分开的原因。

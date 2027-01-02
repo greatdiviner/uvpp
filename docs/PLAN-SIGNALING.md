@@ -1556,3 +1556,17 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   返回值必须在这里归一化。
 - **下一片**：QUIC 侧准入压测与 `uvppload` 上行；再往后是信令面的 `race_ms`（客户端并发抢
   TCP/QUIC，取先到者）在真 socket 上的验证。
+
+**L9 第二十七片：QUIC 可观测 + 准入压测（v7.24.15）**
+
+- 交付：`UvppdDaemon::SetMetricsAppender`、`uvppd` 的 13 个 `uvppd_quic_*` 计数、
+  `uvpp_bench_quic_acceptance` 压测工具、1 条用例。
+- **appender 而不是接口**：daemon 与监听层的编译开关不同（`UVPP_NGTCP2` 可关），反向依赖会让
+  没有 QUIC 的构建带上空接口。appender 是一行 `std::function`，关掉时它根本不存在。
+- **`ready` 与 `accepted` 要分开看**：前者是 TLS 1.3 完成，后者是真把流交出去。两者之差 = 正在
+  等对端开口的连接；`rejected_*` 三档分别对应"到顶/查不到 CID/不是 Initial"，运维一眼能分出
+  "容量到顶"和"有人在扫端口"。
+- **压测工具的拓扑必须与进程同构**：一条服务端 UDP socket + 监听层，客户端每连接一条 socket。
+  用"两个引擎互相喂"的写法省事，但量到的是内核对齐后的理想值，没有意义。
+- **下一片**：`uvppload --transport quic`（把 `RunOne` 的建连+TLS 前缀抽成可替换的一段），
+  再往后是 `race_ms` 在真 socket 上的验证。

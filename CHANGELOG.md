@@ -1,3 +1,31 @@
+## 7.24.15 — 2027-01-02
+
+### QUIC 准入面进运维视野：`uvppd_quic_*` 指标 + `uvpp_bench_quic_acceptance`（PLAN-SIGNALING §14.8）
+
+上一片把 QUIC 挂进了进程，但它在 `/metrics` 里**是隐形的**：监听层有自己的 `Stats`，daemon 不
+认识它，于是"接了几条、拒了几条、握手超时几次"全靠日志猜。这一片补两件事——让计数可见，
+让容量可量。
+
+- `UvppdDaemon::SetMetricsAppender(std::function<std::string()>)`：`MetricsText()` 末尾原样追加
+  外部件的 Prometheus 文本。选 appender 而不是让 daemon 认识 `QuicAccessListener`，是因为两者
+  编译开关不同（`UVPP_NGTCP2` 可关），反向依赖会让 daemon 在没有 QUIC 的构建里带上一个空接口。
+- `apps/uvppd` 把监听层 13 个计数挂成 `uvppd_quic_*`（datagrams/bytes 收发、connections
+  created/ready/accepted/closed、rejected_over_cap/unroutable/not_initial、handshake_timeouts、
+  send_errors）。`ready` 与 `accepted` 的差就是"握手成了但还在等对端开口"的连接数。
+- 新压测工具 `uvpp_bench_quic_acceptance`（`-DUVPP_NGTCP2=ON -DUVPP_BUILD_BENCHMARKS=ON`）：
+  环回口上一套 `uvppd --quic-listen` 同构装配 + N 条并发客户端，每轮报 `accepted`、`accept/s`、
+  `Connect` 的 p50/p95、服务端 created/ready/rejected_*。退出码恒 0——它是报告，不是门禁。
+- 用例 `uvppd_daemon.metrics_appender_adds_foreign_counters_verbatim`：appender 的文本原样进来、
+  顺序在自层指标之后、空实现不产生空行、摘掉后干净复原。
+- 本机基线（2 vCPU / 4 GB，环回口）：单客户端握手 6.9–12.5 ms；16 并发 p50 73 ms、汇总
+  **118 accept/s**、48/48 全部被接入、`rejected_*` 全零。并发上去后 p50 从 7 ms 抬到 73 ms 是
+  **单线程 loop 上握手密码学串行**的结果（16 × X25519+签名验证挤在两条核上），不是丢包重传
+  ——同一轮里 16 条同时完成（p50/p95 只差 11 ms）就是这个形状。
+- 全量：默认树 **1438 / 0**（+1 用例）、Redis 树 **1563 / 0**、`UVPP_NGTCP2=ON` 树 **1452 / 0**。
+- **未做**：`uvppload --transport quic`（上行压测；压测工具目前只有 TLS/TCP 一种客户端栈，
+  换栈要把 `RunOne` 的建连+TLS 前缀抽成可替换的一段，留到下一片）；`race_ms` 在真 socket 上的
+  验证。
+
 ## 7.24.14 — 2027-01-02
 
 ### `uvppd --quic-listen`：QUIC 从"能接"到"进程里真接"（PLAN-SIGNALING §14.8）

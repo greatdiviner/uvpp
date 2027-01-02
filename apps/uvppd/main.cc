@@ -750,6 +750,49 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "uvppd: quic recv: %s\n", uvpp::StrError(recv_started).c_str());
       return 1;
     }
+    // QUIC 的计数挂进同一个 `/metrics`：监听层不认识 daemon，daemon 也不认识监听层，
+    // 两边靠这个 appender 对接（见 `UvppdDaemon::SetMetricsAppender`）。
+    daemon->SetMetricsAppender([listener = quic_listener]() {
+      const auto s = listener->stats();
+      std::string text;
+      auto counter = [&text](const char* name, const char* help, std::uint64_t value) {
+        text += "# HELP ";
+        text += name;
+        text += " ";
+        text += help;
+        text += "\n# TYPE ";
+        text += name;
+        text += " counter\n";
+        text += name;
+        text += " ";
+        text += std::to_string(value);
+        text += "\n";
+      };
+      counter("uvppd_quic_datagrams_in", "QUIC datagrams received on the listener socket",
+              s.datagrams_in);
+      counter("uvppd_quic_datagrams_out", "QUIC datagrams sent by the listener", s.datagrams_out);
+      counter("uvppd_quic_bytes_in", "QUIC bytes received", s.bytes_in);
+      counter("uvppd_quic_bytes_out", "QUIC bytes sent", s.bytes_out);
+      counter("uvppd_quic_connections_created", "QUIC connections created from an Initial",
+              s.connections_created);
+      counter("uvppd_quic_connections_ready", "QUIC connections whose TLS 1.3 handshake finished",
+              s.connections_ready);
+      counter("uvppd_quic_connections_accepted",
+              "QUIC connections handed to the daemon as a usable stream", s.connections_accepted);
+      counter("uvppd_quic_connections_closed", "QUIC connections torn down", s.connections_closed);
+      counter("uvppd_quic_rejected_over_cap",
+              "new Initials rejected because the connection cap was reached", s.rejected_over_cap);
+      counter("uvppd_quic_rejected_unroutable",
+              "datagrams dropped for an unknown CID (or too short)", s.rejected_unroutable);
+      counter("uvppd_quic_rejected_not_initial",
+              "datagrams for an unknown connection that were not Initials",
+              s.rejected_not_initial);
+      counter("uvppd_quic_handshake_timeouts", "QUIC handshakes abandoned on timeout",
+              s.handshake_timeouts);
+      counter("uvppd_quic_send_errors", "QUIC datagrams the socket refused to take",
+              s.send_errors);
+      return text;
+    });
 #else
     std::fprintf(stderr,
                  "uvppd: --quic-listen needs a build with UVPP_NGTCP2=ON (this binary has no "
