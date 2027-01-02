@@ -132,6 +132,8 @@ UVPP_TEST(dispatcher, push_ack_complete_happy_path) {
   f.loop = loop_holder.get();
 
   const DeployTask task = MakeTask(100, "node-a", kNow + 60'000);
+  // 调度事件必须留下一条 `pcdn.dispatch`（一任务一行，带 task.id / 目标节点 / push|pull）。
+  uvpp_test::LogCapture logs;
   auto out = Drive(f.loop, f.dispatcher->Dispatch(task, kNow));
   CHECK_TRUE(static_cast<bool>(out));
   CHECK_TRUE(out.value().created);
@@ -163,6 +165,19 @@ UVPP_TEST(dispatcher, push_ack_complete_happy_path) {
   CHECK_EQ(kinds[1], "dispatched");
   CHECK_EQ(kinds[2], "ack");
   CHECK_EQ(kinds[3], "done");
+
+  {
+    auto first = logs.FirstTag("pcdn.dispatch");
+    CHECK_TRUE(first.has_value());
+    if (first) {
+      CHECK_EQ(first->message, "task dispatched");
+      bool saw_task_id = false;
+      for (const auto& field : first->fields) {
+        if (field.key == "task.id") saw_task_id = (field.text == task.task_id);
+      }
+      CHECK_TRUE(saw_task_id);
+    }
+  }
 
   const auto stats = f.dispatcher->Stats();
   CHECK_EQ(stats.tasks_created, 1u);

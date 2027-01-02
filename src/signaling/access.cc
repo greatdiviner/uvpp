@@ -6,6 +6,7 @@
 
 #include <uvpp/core/clock.h>
 #include <uvpp/core/go.h>
+#include <uvpp/observability/log.h>
 #include <uvpp/core/timer.h>
 #include <uvpp/transport/stream_server.h>
 #include <uvpp/transport/tls.h>
@@ -30,6 +31,16 @@
 namespace uvpp {
 namespace signaling {
 namespace detail {
+
+// 运输层名字（日志字段 `network.transport` 的取值），避免每处 switch 各写一份。
+inline std::string_view TransportName(wire::TransportType transport) noexcept {
+  switch (transport) {
+    case wire::TransportType::kTlsTcp: return "tls_tcp";
+    case wire::TransportType::kQuic: return "quic";
+    case wire::TransportType::kWss: return "wss";
+    default: return "unspecified";
+  }
+}
 
 struct AccessCounters {
   std::atomic<std::uint64_t> accepted{0};
@@ -788,6 +799,17 @@ struct AccessServerImpl : public std::enable_shared_from_this<AccessServerImpl> 
     }
     Bump(counters->accepted);
     Bump(counters->active);
+    // 连接生命周期：每连接一次（不是每包），所以放 kDebug；生产开 Info 时不会淹没在流量里。
+    // 字段名沿用 OTel 语义（network.transport / server.connection.id），采集端不用做翻译层。
+    if (log::Logger& lg = log::Default(); lg.Enabled(log::Level::kDebug, "signaling.conn")) {
+      const log::FieldValue fields[] = {
+          log::Field("server.connection.id", static_cast<std::int64_t>(conn->id())),
+          log::Field("network.transport", TransportName(transport)),
+          log::Field("server.active_connections",
+                     static_cast<std::int64_t>(counters->active.load(std::memory_order_relaxed))),
+      };
+      lg.LogWithFields(log::Level::kDebug, "signaling.conn", "connection accepted", fields);
+    }
     switch (transport) {
       case wire::TransportType::kTlsTcp:
         Bump(counters->tls_tcp_accepted);
@@ -820,6 +842,15 @@ struct AccessServerImpl : public std::enable_shared_from_this<AccessServerImpl> 
     const std::uint64_t remaining =
         counters->active.fetch_sub(1, std::memory_order_acq_rel) - 1;
     Bump(counters->closed);
+    if (log::Logger& lg = log::Default(); lg.Enabled(log::Level::kDebug, "signaling.conn")) {
+      const log::FieldValue fields[] = {
+          log::Field("server.connection.id", static_cast<std::int64_t>(conn->id())),
+          log::Field("network.transport", TransportName(transport)),
+          log::Field("server.remaining_connections",
+                     static_cast<std::int64_t>(remaining)),
+      };
+      lg.LogWithFields(log::Level::kDebug, "signaling.conn", "connection closed", fields);
+    }
     // 上线/下线收尾交回上层：`sig:conn` 的按-owner 释放就是靠这里拿到 connection_id。
     if (options.on_closed) {
       options.on_closed(conn->id());

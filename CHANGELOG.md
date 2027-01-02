@@ -1,3 +1,30 @@
+## 7.24.13 — 2027-01-02
+
+### 把 `uvpp::log` 接进三个低频入口：连接生命周期、信令注册、PCDN 调度
+
+模块 README 与六格对拍解决的是"这个库测过"；这一版开始解决"这个库用过"。只挑**低频高价值**的三处
+（每连接一次、每注册一次、每任务一次），一行不多写，先把接口在真实调用点上的手感与行为坐实：
+
+| 入口 | tag | 级别 | 字段 |
+|---|---|---|---|
+| `signaling::detail::Impl::AcceptStream` / 连接收尾 | `signaling.conn` | `kDebug` | `server.connection.id`、`network.transport`、`server.active_connections` / `server.remaining_connections` |
+| `AccessSession` 注册成功（首次 + 幂等回放） | `signaling.register` | `kInfo` | `peer.id`、`session.id`、`register.replay`、`register.client_id`、`endpoint.count`、`endpoint.version`、`register.resync_required` |
+| `pcdn::Dispatcher::Dispatch`（首次 + 幂等命中） | `pcdn.dispatch` | `kInfo` | `task.id`、`pcdn.node`、`pcdn.created`、`pcdn.pushed`、`pcdn.priority`、`pcdn.state` |
+
+三点设计取舍，都写在这里免得下次重新讨论：
+
+1. **每连接一次走 `kDebug`**：万级 QPS 的接入面上 Info 级每连接一行会自己变成负载；`kInfo` 留给
+   "业务事件"（注册、任务下发），运维要看连接流时把 `FileSink::Options::level` 调到 `kDebug` 即可。
+2. **一律先 `Enabled(level, tag)` 再拼字段**：`Field(...)` 不分配，但字段数组与 `LogWithFields` 调用
+   要能被基线过滤掉；这条是三个入口共同的写法。
+3. **字段名按 OTel 语义**（`network.transport`、`server.connection.id`、`peer.id`），采集端不需要翻译层；
+   `pcdn.*` 与 `task.id` 是本项目自有语义，就按自有语义写，不硬套。
+
+测试：`access.connection_lifecycle_emits_debug_log`（建立→关闭两条，校验 transport 与 message）、
+`access_session.three_phase_handshake_register_heartbeat`（追加断言：注册只留一行、`peer.id`/`endpoint.count`/
+`endpoint.version` 对得上）、`dispatcher.push_ack_complete_happy_path`（追加断言：`pcdn.dispatch` 带 `task.id`）。
+为此在 `tests/support/test_support.h` 加了 `LogCapture`（把 `Default()` 临时接到 `MemorySink`，析构还原原 sink 与级别）。
+
 ## 7.24.12 — 2027-01-02
 
 ### 信令面 QUIC 监听落地：`sig:quic` 从"能接一条已建好的 stream"到"自己能接连接"（PLAN-SIGNALING §14.8）

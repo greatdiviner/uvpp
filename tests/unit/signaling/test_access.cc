@@ -381,6 +381,56 @@ UVPP_TEST(access, local_connection_table_lifecycle_and_identity) {
 // 3. 心跳应答 / 超时 / 限流 / 版本错误
 // ---------------------------------------------------------------------------
 
+UVPP_TEST(access, connection_lifecycle_emits_debug_log) {
+  // 连接生命周期必须留痕：建立一条、关闭一条，字段是 connection.id / transport / 连接数。
+  // 级别是 kDebug（每连接一次，生产开 Info 时不占空间），所以这里显式把捕获级别降到 Debug。
+  LoopFixture thread;
+  CHECK_EQ(thread.Start(), 0);
+
+  AccessOptions options;
+  options.heartbeat_interval = 2000ms;
+  options.heartbeat_timeout = 10s;
+  options.heartbeat_check_interval = 20ms;
+
+  std::shared_ptr<AccessServer> server;
+  CHECK_TRUE(thread.RunInLoopSync([&]() {
+    auto created = AccessServer::Create(thread.loop(), options, {});
+    if (created) server = *created;
+  }));
+  CHECK_TRUE(server != nullptr);
+
+  uvpp_test::LogCapture logs(uvpp::log::Level::kDebug);
+  auto pair = MockStream::CreatePair(thread.loop());
+  thread.RunInLoopSync([&]() { UVPP_GO(thread.loop(), server->AcceptStream(TransportType::kTlsTcp,
+                                                                        pair.server)); });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return server->stats().active == 1; }));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return logs.CountTag("signaling.conn") >= 1; }));
+
+  auto accepted = logs.FirstTag("signaling.conn");
+  CHECK_TRUE(accepted.has_value());
+  if (accepted) {
+    CHECK_EQ(accepted->message, "connection accepted");
+    bool transport_ok = false;
+    for (const auto& field : accepted->fields) {
+      if (field.key == "network.transport") transport_ok = (field.text == "tls_tcp");
+    }
+    CHECK_TRUE(transport_ok);
+  }
+
+  // 两端都关：只关客户端时服务端的读循环未必马上收尾，断言会不稳定。
+  thread.RunInLoopSync([&]() {
+    pair.client->Close();
+    pair.server->Close();
+  });
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return server->stats().active == 0; }));
+  CHECK_TRUE(uvpp_test::WaitFor([&]() { return logs.CountTag("signaling.conn") >= 2; }));
+  bool closed_seen = false;
+  for (const auto& record : logs.Snapshot()) {
+    if (record.tag == "signaling.conn" && record.message == "connection closed") closed_seen = true;
+  }
+  CHECK_TRUE(closed_seen);
+}
+
 UVPP_TEST(access, heartbeat_request_gets_response_and_rate_limit_returns_retry_after) {
   LoopFixture thread;
   CHECK_EQ(thread.Start(), 0);

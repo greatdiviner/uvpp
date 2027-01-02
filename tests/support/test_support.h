@@ -7,12 +7,66 @@
 #include <cstddef>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <uv.h>
 
+#include <uvpp/observability/log.h>
+#include <uvpp/observability/log_sinks.h>
+
 namespace uvpp_test {
+
+/// 把 `log::Default()` 临时接到一个 MemorySink 上，析构时把原 sink 与原级别还回去。
+///
+/// 用法：在要断言的调用之前构造，之后 `Snapshot()` 拿记录。它只改 `Default()`，
+/// 不动其它 Logger 实例，也不改 ClockSource —— 测试里别的线程若同时写 Default()，
+/// 记录会一起落到这里，所以断言一律按 tag 过滤。
+class LogCapture {
+ public:
+  explicit LogCapture(uvpp::log::Level level = uvpp::log::Level::kTrace) {
+    auto& logger = uvpp::log::Default();
+    previous_sink_ = logger.sink();
+    previous_level_ = logger.level();
+    logger.SetSink(&sink_);
+    logger.SetLevel(level);
+  }
+  LogCapture(const LogCapture&) = delete;
+  LogCapture& operator=(const LogCapture&) = delete;
+  ~LogCapture() {
+    auto& logger = uvpp::log::Default();
+    logger.SetSink(previous_sink_);
+    logger.SetLevel(previous_level_);
+  }
+
+  /// 快照拷贝（`MemorySink::records()` 返回拷贝，别在同一个表达式里取元素引用）。
+  std::vector<uvpp::log::StoredRecord> Snapshot() const { return sink_.records(); }
+
+  /// 按 tag 过滤后的条数。
+  std::size_t CountTag(std::string_view tag) const {
+    std::size_t n = 0;
+    for (const auto& record : sink_.records()) {
+      if (record.tag == tag) ++n;
+    }
+    return n;
+  }
+
+  /// 找到第一条 tag 匹配的记录；找不到返回 nullptr 指向的快照为空。
+  std::optional<uvpp::log::StoredRecord> FirstTag(std::string_view tag) const {
+    for (const auto& record : sink_.records()) {
+      if (record.tag == tag) return record;
+    }
+    return std::nullopt;
+  }
+
+ private:
+  uvpp::log::MemorySink sink_;
+  uvpp::log::Sink* previous_sink_ = nullptr;
+  uvpp::log::Level previous_level_ = uvpp::log::Level::kInfo;
+};
 
 /// A value written by a loop-thread callback and read by the test thread.
 ///

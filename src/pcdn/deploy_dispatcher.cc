@@ -4,6 +4,7 @@
 
 #include <uvpp/pcdn/deploy_dispatcher.h>
 
+#include <uvpp/observability/log.h>
 #include <uv.h>
 
 #include <uvpp/core/error.h>
@@ -145,6 +146,16 @@ Task<Result<DispatchOutcome>> Dispatcher::Dispatch(const resource::DeployTask& t
       std::lock_guard<std::mutex> lock(stats_mutex_);
       ++stats_.duplicates;
     }
+    // 调度事件（低频，一任务一行）：幂等命中不进新任务，但要知道发生过。
+    if (log::Logger& lg = log::Default(); lg.Enabled(log::Level::kInfo, "pcdn.dispatch")) {
+      const log::FieldValue fields[] = {
+          log::Field("task.id", task.task_id),
+          log::Field("pcdn.node", task.target_node),
+          log::Field("pcdn.created", false),
+          log::Field("pcdn.state", StateName(outcome.state)),
+      };
+      lg.LogWithFields(log::Level::kInfo, "pcdn.dispatch", "task already exists", fields);
+    }
     co_return outcome;
   }
 
@@ -173,6 +184,17 @@ Task<Result<DispatchOutcome>> Dispatcher::Dispatch(const resource::DeployTask& t
   outcome.created = true;
   outcome.pushed = pushed;
   outcome.state = DispatchState::kDispatched;
+  if (log::Logger& lg = log::Default(); lg.Enabled(log::Level::kInfo, "pcdn.dispatch")) {
+    const log::FieldValue fields[] = {
+        log::Field("task.id", task.task_id),
+        log::Field("pcdn.node", task.target_node),
+        log::Field("pcdn.created", true),
+        log::Field("pcdn.pushed", pushed),
+        log::Field("pcdn.priority", static_cast<std::int64_t>(task.priority)),
+        log::Field("pcdn.state", StateName(outcome.state)),
+    };
+    lg.LogWithFields(log::Level::kInfo, "pcdn.dispatch", "task dispatched", fields);
+  }
   co_return outcome;
 }
 

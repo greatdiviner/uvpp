@@ -403,6 +403,7 @@ UVPP_TEST(access_session, three_phase_handshake_register_heartbeat) {
   Harness harness;
   CHECK_TRUE(harness.Start(auth, options));
   CHECK_TRUE(harness.store_ != nullptr);
+  uvpp_test::LogCapture logs;
 
   Packet reply;
   CHECK_TRUE(harness.Exchange(MakeHandshakePacket("hs-1"), &reply));
@@ -491,6 +492,25 @@ UVPP_TEST(access_session, three_phase_handshake_register_heartbeat) {
   CHECK_EQ(stats.registers, std::uint64_t{1});
   CHECK_EQ(stats.sessions_issued, std::uint64_t{1});
   CHECK_EQ(stats.heartbeats, std::uint64_t{2});
+
+  // 注册成功必须留一行 `signaling.register`：peer / session / 接入点条数 / 版本都要在。
+  CHECK_EQ(logs.CountTag("signaling.register"), std::size_t{1});
+  auto reg = logs.FirstTag("signaling.register");
+  CHECK_TRUE(reg.has_value());
+  if (reg) {
+    CHECK_EQ(reg->message, "registered");
+    bool peer_ok = false;
+    bool endpoints_ok = false;
+    bool version_ok = false;
+    for (const auto& field : reg->fields) {
+      if (field.key == "peer.id") peer_ok = (field.text == peer_id);
+      if (field.key == "endpoint.count") endpoints_ok = (field.i64 == 1);
+      if (field.key == "endpoint.version") version_ok = (field.i64 == 7);
+    }
+    CHECK_TRUE(peer_ok);
+    CHECK_TRUE(endpoints_ok);
+    CHECK_TRUE(version_ok);
+  }
 }
 
 // ---------------------------------------------------------------------------

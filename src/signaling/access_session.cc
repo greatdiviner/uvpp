@@ -8,6 +8,7 @@
 #include <uvpp/core/hash.h>
 #include <uvpp/core/loop.h>
 #include <uvpp/core/util.h>
+#include <uvpp/observability/log.h>
 #include <uvpp/platform/random.h>
 #include <uvpp/version.h>
 
@@ -675,6 +676,18 @@ Task<void> AccessSessionService::Handle(std::shared_ptr<AccessConnection> connec
           co_return;
         }
         impl.counters.idempotent_registers.fetch_add(1, std::memory_order_relaxed);
+        // 业务事件（低频）：注册成功一行，`register.replay` 区分幂等回放与首次注册。
+        if (log::Logger& lg = log::Default(); lg.Enabled(log::Level::kInfo, "signaling.register")) {
+          const log::FieldValue fields[] = {
+              log::Field("peer.id", state.peer_id),
+              log::Field("session.id", static_cast<std::int64_t>(state.session_id)),
+              log::Field("register.replay", true),
+              log::Field("register.client_id", request->client_register_id),
+              log::Field("endpoint.count",
+                         static_cast<std::int64_t>(idem_it->second.response.endpoints.size())),
+          };
+          lg.LogWithFields(log::Level::kInfo, "signaling.register", "register replayed", fields);
+        }
         co_return;
       }
       if (idem_it != impl.idempotent.end()) {
@@ -883,6 +896,19 @@ Task<void> AccessSessionService::Handle(std::shared_ptr<AccessConnection> connec
       co_return;
     }
     impl.counters.registers.fetch_add(1, std::memory_order_relaxed);
+    if (log::Logger& lg = log::Default(); lg.Enabled(log::Level::kInfo, "signaling.register")) {
+      const log::FieldValue fields[] = {
+          log::Field("peer.id", state.peer_id),
+          log::Field("session.id", static_cast<std::int64_t>(state.session_id)),
+          log::Field("register.replay", false),
+          log::Field("register.client_id", request->client_register_id),
+          log::Field("endpoint.count", static_cast<std::int64_t>(response.endpoints.size())),
+          log::Field("endpoint.version",
+                     static_cast<std::int64_t>(response.endpoint_list_version)),
+          log::Field("register.resync_required", response.resync_required),
+      };
+      lg.LogWithFields(log::Level::kInfo, "signaling.register", "registered", fields);
+    }
     co_return;
   }
 
