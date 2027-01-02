@@ -1,3 +1,20 @@
+## 7.24.10 — 2027-01-02
+
+### 六格逐场景复测进模块 README：4 格领先、1 格平手、1 格如实记落后
+
+`short_keys` 之后把 `benchmarks/log_compare.cc` 的六个格子重跑（每格 2 整轮、每方取最好一轮），
+并把结果连同取数方法写进 `src/observability/README.md` 第 8 节与 `docs/LOG-BENCHMARK.md`。
+
+- **取数方法**：本机 `clock_gettime(CLOCK_REALTIME)` 实测 4 151–13 118 ns/次（宿主 trap），两个竞品都每条读一次它，
+  200k 条会被凭空加上 0.8–2.6 s。实测统一在 `LD_PRELOAD` 垫片下采，把 `CLOCK_REALTIME` 换 `CLOCK_REALTIME_COARSE`
+  （5–9 ns），**`CLOCK_MONOTONIC` 不动**以保住基准自己的计时精度。这是解除环境假慢，三方同口径。
+- **结果（对 spdlog / 对 quill）**：`file` 2.52× / 1.43×、`file_2t` 4.35× / 4.15×、`flush_each` 31.2×、
+  `console` 17.2× / 6.7×、`quota_gzip` 2.08× / 1.02×、`json` 1.72× / **0.52×**。
+- **`json` 落后是写路径不是字节**：写盘字节计数垫片量到 uvpp 与 quill 每轮都写 18 800 000 B（各 72 次 256 KiB 写），
+  吞吐 0.37 GB/s 对 0.52 GB/s，而本机原始写入下限 0.47–0.65 GB/s —— 差 30%，下一批改批量度。
+- **文档**：模块 README 第 8 节改成"8.1 取数口径 / 8.2 结果表 / 8.3 两格归因"三段；中英 README 各加一条逐句对应的
+  bullet。无源码改动，行为与接口不变。
+
 ## 7.24.9 — 2027-01-02
 
 ### `minimal` 的键位瘦身（`short_keys`）：每条 122 B → 90/94 B，同二进制 A/B **1.24×**
