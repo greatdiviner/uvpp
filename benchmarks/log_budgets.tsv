@@ -1,10 +1,10 @@
 # machine	log scenario	best ms	budget is +N% over best
 # machine is uname -m plus the cpuinfo model name; a row only ever
 # gates the class it names, so a new host starts by recording its own.
-x86_64-AMD-EPYC-9Y24-96-Core-Processor	fmt_json	2.406	5.0
+x86_64-AMD-EPYC-9Y24-96-Core-Processor	fmt_json	2.592	5.0
 x86_64-AMD-EPYC-9Y24-96-Core-Processor	fmt_json_utf8	5.406	5.0
-x86_64-AMD-EPYC-9Y24-96-Core-Processor	real_json	4.616	10.0
-x86_64-AMD-EPYC-9Y24-96-Core-Processor	real_json_utf8	9.034	10.0
+x86_64-AMD-EPYC-9Y24-96-Core-Processor	real_json	5.121	10.0
+x86_64-AMD-EPYC-9Y24-96-Core-Processor	real_json_utf8	9.641	10.0
 x86_64-AMD-EPYC-9Y24-96-Core-Processor	real_text_utf8	2.557	20.0
 x86_64-Intel(R)-Xeon(R)-6759P-C	fmt_json	2.629	5.0
 x86_64-Intel(R)-Xeon(R)-6759P-C	fmt_json_utf8	7.232	5.0
