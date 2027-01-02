@@ -1,3 +1,38 @@
+## 7.24.19 — 2027-01-02
+
+### `uvppload --race-endpoint`：让 `race_ms` 第一次由真进程产出，顺手抓到 SIGPIPE 杀掉 uvppd
+
+`race_ms`（t1+t2，竞速的排序分）此前只有单测里的数字：`uvppload` 是"单传输直连"，从不跑
+`RaceClient`，所以没有任何二进制场景能产出这个分布。这一片给 `uvppload` 加一个竞速模式，
+并在第一次真跑时把 `uvppd` 的一个致命缺陷撞了出来。
+
+- **`--race-endpoint tls://host:port|quic://host:port`（可重复）**：非空时进竞速模式，同一批
+  候选一次交给 `RaceClient`（默认 dialer + 默认 L1 wire handshake/register），只报 `race_ms`
+  分布、各传输胜率与"输家去向"，不跑房间/心跳场景。口径写进报告头部：竞速只回答"先拿到哪条
+  连接"，Register 之后的成本属于场景阶段。
+- **ALPN 缺省 `uvpp-signal/1`**：这是 `uvppd` 的 TLS/TCP 口与 QUIC 口**都**挂的信令 ALPN。
+  沿用 `--transport tls` 的 `uvpp/1` 会被竞速 dialer 的 ALPN 校验拒成 `UV_EACCES`（压测模式的
+  直连路径不校验 ALPN，所以同一份配置在这两条路上表现相反）。
+- **每种传输的 `race_ms` 按 attempt 记，不按冠军记**：按冠军记的话，输的那一列恒为 `n=0`，
+  正好把"它到底慢多少"抹掉。
+- 实测（环回、单进程 uvppd、2 vCPU）：
+  - 1 条并发：quic p50 5 ms / tls p50 6 ms，`race_ms` p50 5 ms，TLS 胜 60.7%（384 轮）；
+  - 4 条并发：quic p50 6 ms / **tls p50 17 ms**（p95 22 ms），QUIC 胜 99.7%（575 轮）。
+    TLS/TCP 那一列在并发下退化约 3 倍，QUIC 基本不动——这就是竞速存在的理由。
+- **顺手修掉：`SIGPIPE` 会把 `uvppd` 整个杀掉。** 上表 4 并发跑到一半，`uvppd` 静悄悄没了，
+  `EXIT=141`（128+13=SIGPIPE），日志里一行都没有。原因很日常：竞速会把输掉的候选取消，客户端
+  直接关掉 TCP 连接，服务端此时正好在往这条已关闭的 TLS/TCP 上写——POSIX 默认处置是终止进程。
+  这解释了为什么"`--transport quic` 反复跑"看不出来：那条路上没有 TCP 写。
+  - 新增 `uvpp::IgnoreSigPipe()`（`uvpp/platform/os.h`）：POSIX 上把 `SIGPIPE` 置 `SIG_IGN`，
+    Windows 上是空操作（本来就没有 `SIGPIPE`）。幂等、进程级、不恢复旧处置。
+  - `UvppdDaemon::InstallSignalHandlers()` 第一步就调用它（和 `SIGTERM` 同一处），`uvppload`
+    启动时也调用——客户端写到已关闭的对端同样会被默认处置顺手杀掉，那会让压测进程"报告一行
+    不打就退出"，最容易被误读成"服务端挂了"。
+  - 修后同样的 4 并发连跑 3 轮、每轮约 500 轮竞速，`uvppd` 保持存活、`failed rounds 0`。
+- 新用例 `os.ignore_sig_pipe_turns_a_dead_peer_into_an_error`：处置确实是 `SIG_IGN`、幂等，
+  且真的往一个已关闭的 socket 写时拿到 `EPIPE` 而不是信号。
+- 全量：默认树 **1439 / 0**、Redis 树 **1564 / 0**、`UVPP_NGTCP2=ON` 树 **1456 / 0**。
+
 ## 7.24.18 — 2027-01-02
 
 ### 跨传输同场竞速：TLS/TCP 与 QUIC 在一条 `RaceClient` 里比（PLAN-SIGNALING §14.8）

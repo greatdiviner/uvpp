@@ -53,6 +53,19 @@ struct Cpu {
 
 /// "host-01" - what a service would put in its startup log.
 UVPP_API int Hostname(std::string* out);
+/// Makes "the peer is gone" a normal write error (`UV_EPIPE`) instead of a fatal
+/// `SIGPIPE` that kills the process.
+///
+/// A server that writes to a socket whose peer already closed is the ordinary
+/// case, not an exceptional one - a client that abandons a handshake, a browser
+/// tab that navigates away, a proxy that drops. On POSIX the default `SIGPIPE`
+/// disposition turns every such write into process death, which is how a
+/// long-running daemon disappears with no log line at all.
+///
+/// Every long-running service should call this once at startup, before it
+/// accepts anything. Idempotent, process-wide, and never restores the old
+/// disposition. Windows has no `SIGPIPE`; there it just returns 0.
+UVPP_API int IgnoreSigPipe() noexcept;
 /// The current user's home directory.
 UVPP_API int Homedir(std::string* out);
 /// A directory for temporary files (`$TMPDIR`, `/tmp`, `%TEMP%`).

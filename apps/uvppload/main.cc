@@ -26,12 +26,17 @@
 // `--insecure` 默认开着：压测环境用的都是自签证书，验链只会在客户端侧制造噪声。
 
 #include <uvpp/core/loop.h>
+#include <uvpp/platform/os.h>
 #include <uvpp/core/stream.h>
 #include <uvpp/transport/tcp_stream.h>
 #include <uvpp/core/task.h>
 #include <uvpp/transport/tcp.h>
 #include <uvpp/core/timer.h>
 #include <uvpp/signaling/signaling_wire.h>
+#if UVPP_HAS_P2P_NEGOTIATION
+#include <uvpp/signaling/signaling_race.h>
+#include <uvpp/signaling/signaling_transport.h>
+#endif
 #include <uvpp/transport/tls.h>
 #include <uvpp/version.h>
 #include <uvpp/features.h>
@@ -78,6 +83,9 @@ struct Options {
   std::string transport = "tls";
   /// ALPN；空 = 按 transport 取默认（tls → "uvpp/1"，quic → "uvpp-signal/1"）。
   std::string alpn;
+  /// `--alpn` 是用户显式给的还是解析后的默认值。竞速模式的候选跨两种传输，缺省值不能
+  /// 沿用 `--transport` 那一套（TLS 的 `uvpp/1` 在竞速 dialer 里会被 ALPN 校验拒成 EACCES）。
+  bool alpn_explicit = false;
   int connections = 100;
   int batch = 16;
   int seconds = 5;
@@ -91,6 +99,9 @@ struct Options {
   /// 每次进程启动一个 nonce：幂等键（`client_msg_id`）在服务端 30 s 内是去重窗口，跨轮次
   /// 复用同一个键会让第二轮直接吃"重放"，根本没进房间。
   std::uint64_t run_id = 0;
+  /// `--race-endpoint`（可重复）：非空时进竞速模式。每项形如 `tls://host:port` 或
+  /// `quic://host:port`，同一批候选一次交给 `RaceClient`，只量 race_ms，不跑场景。
+  std::vector<std::string> race_endpoints;
 };
 
 Options ParseArgs(int argc, char** argv) {
@@ -130,6 +141,10 @@ Options ParseArgs(int argc, char** argv) {
       ++i;
     } else if (std::strcmp(arg, "--alpn") == 0 && next != nullptr) {
       options.alpn = next;
+      options.alpn_explicit = true;
+      ++i;
+    } else if (std::strcmp(arg, "--race-endpoint") == 0 && next != nullptr) {
+      options.race_endpoints.emplace_back(next);
       ++i;
     } else if (std::strcmp(arg, "--json") == 0) {
       options.json = true;
@@ -139,13 +154,16 @@ Options ParseArgs(int argc, char** argv) {
           "                [--seconds S] [--heartbeat-ms MS] [--json]\n"
           "                [--room-size S] [--announces N] [--announce-interval-ms MS]\n"
           "                [--warmup-ms MS] [--transport tls|quic] [--alpn S]\n"
+          "                [--race-endpoint tls|quic://host:port]...\n"
           "  --transport   tls（默认）= TLS/TCP 信令口；quic = QUIC 信令口（需 UVPP_NGTCP2）\n"
           "  --alpn        ALPN；缺省按 transport 取 uvpp/1 或 uvpp-signal/1\n"
           "  --batch      同时在建的连接数（默认 16）；调大压力更大，调小更平滑\n"
           "  --seconds    注册完成后保持并心跳的时长\n"
           "  --room-size  S>0 时进房间扇出模式：每 S 条连接同处一间（room-<i/S>），\n"
           "               房间第 0 号成员按 --announce-interval-ms 发 --announces 条 room.fanout\n"
-          "  --warmup-ms  注册完成后等这么久再开始 announce（给同房间成员进房的时间）\n");
+          "  --warmup-ms  注册完成后等这么久再开始 announce（给同房间成员进房的时间）\n"
+          "  --race-endpoint  可重复。给了就进竞速模式：同一批候选交给 RaceClient 抢冠军\n"
+          "               （TLS/TCP 与 QUIC 同场），只报 race_ms 分布与各传输胜率，不跑场景\n");
       std::exit(0);
     }
   }
@@ -740,6 +758,252 @@ Task<void> RunOne(const Options& options, uvpp::Endpoint target,
   co_return;
 }
 
+
+#if UVPP_HAS_P2P_NEGOTIATION
+// ---------------------------------------------------------------------------
+// 竞速模式（L9 第三十一片）：`--race-endpoint` 出现时，客户端不再"直连一条传输"，
+// 而是一次把多条候选交给 `RaceClient` 抢冠军，只报 race_ms 的分布。
+// ---------------------------------------------------------------------------
+
+/// 竞速模式的统计。主指标只有 **race_ms（t1+t2，排序分）**：
+/// 竞速要回答的是"先拿到哪条连接"，Register 之后的成本属于场景阶段，混进来就糊了。
+struct RaceStats {
+  Samples race_ms;
+  Samples t1_ms;
+  Samples t2_ms;
+  Samples quic_race_ms;
+  Samples tls_race_ms;
+  std::atomic<int> rounds{0};
+  std::atomic<int> successes{0};
+  std::atomic<int> failures{0};
+  std::atomic<int> quic_wins{0};
+  std::atomic<int> tls_wins{0};
+  std::atomic<int> fallbacks{0};
+  std::atomic<int> cancelled_attempts{0};
+  std::atomic<int> stage_dial{0};
+  std::atomic<int> stage_handshake{0};
+  std::atomic<int> stage_register{0};
+  std::atomic<int> stage_circuit{0};
+};
+
+/// `tls://host:port` / `quic://host:port` → 一个候选。方案前缀决定传输，剩下那截就是拨号目标。
+///
+/// ALPN 缺省用 `uvpp-signal/1`——这是 `uvppd` 两个监听口（TLS/TCP 与 QUIC）**都**会挂的
+/// 信令 ALPN。写成 `uvpp/1` 的话 TLS 侧握手会被服务端按"没有共同协议"拒掉（`UV_EACCES`）。
+constexpr char kSignalingAlpn[] = "uvpp-signal/1";
+bool ParseRaceCandidate(const std::string& spec, const std::string& default_alpn,
+                        std::uint32_t priority, uvpp::signaling::RaceCandidate* out) {
+  const auto sep = spec.find("://");
+  if (sep == std::string::npos) return false;
+  const std::string scheme = spec.substr(0, sep);
+  const uvpp::Endpoint raw = uvpp::Endpoint::FromString(spec.substr(sep + 3).c_str());
+  if (!raw.valid()) return false;
+  out->candidate_id = spec;
+  out->priority = priority;
+  out->endpoint.server_id = "uvppload:" + spec;
+  out->endpoint.server_name = "localhost";
+  out->endpoint.verify_peer = false;  // 压测环境是自签证书
+  if (scheme == "quic") {
+    out->transport = uvpp::signaling::TransportKind::kQuic;
+    out->endpoint.quic_endpoint = raw;
+    // tls_endpoint 只进候选键、不参与 QUIC 拨号（给同一个键就得是同一台机器）。
+    out->endpoint.tls_endpoint = raw;
+    out->endpoint.alpn = default_alpn.empty() ? kSignalingAlpn : default_alpn;
+    return true;
+  }
+  if (scheme == "tls" || scheme == "tcp") {
+    out->transport = uvpp::signaling::TransportKind::kTlsTcp;
+    out->endpoint.tls_endpoint = raw;
+    out->endpoint.quic_endpoint = raw;
+    out->endpoint.alpn = default_alpn.empty() ? kSignalingAlpn : default_alpn;
+    return true;
+  }
+  return false;
+}
+
+/// 一轮竞速：拨 + Handshake 抢冠军，冠军再 Register。默认 handshake/register 用的就是
+/// L1 的真实 wire 协议，所以这里不自己拼包——自己再实现一份，量到的就不是线上那条路了。
+Task<void> RunRaceRound(uvpp::signaling::RaceClient& client, const Options& options,
+                        const std::vector<uvpp::signaling::RaceCandidate>& candidates,
+                        RaceStats* stats, int index, int round) {
+  w::RegisterRequest request;
+  // 空 peer_id + 长期凭证 = 服务端当"新设备首启"分配 peer；标识每轮都换，否则会撞上
+  // 上一轮遗留的 seq 窗口（和 RunOne 里那段注释同一个坑）。
+  request.credential = "load-credential";
+  request.client_register_id =
+      "race-" + std::to_string(options.run_id) + "-" + std::to_string(index) + "-" +
+      std::to_string(round);
+  request.client_version = static_cast<std::uint32_t>(UVPP_VERSION_MAJOR * 10000 +
+                                                     UVPP_VERSION_MINOR * 100 +
+                                                     UVPP_VERSION_PATCH);
+  request.platform = "linux";
+  request.region = "local";
+  request.isp = "test";
+  request.device_id = "race-device-" + std::to_string(index);
+
+  stats->rounds.fetch_add(1, std::memory_order_relaxed);
+  auto raced = co_await client.Connect(candidates, std::move(request), uvpp::CancelToken{});
+  if (!raced) {
+    // 一轮整体失败时 `RaceResult` 不存在，`attempts` 也拿不到——只剩错误码能说清楚是
+    // "没人拨通"还是"冠军注册被拒"。没有这一行，报告上的 `failed rounds N` 就是个死数。
+    std::fprintf(stderr, "uvppload: race round %d (conn %d) failed: %s\n", round, index,
+                 uvpp::StrError(raced.error()).c_str());
+    stats->failures.fetch_add(1, std::memory_order_relaxed);
+    co_return;
+  }
+  stats->successes.fetch_add(1, std::memory_order_relaxed);
+  const auto& metrics = raced->metrics;
+  stats->race_ms.Add(static_cast<double>(metrics.race_ms));
+  stats->t1_ms.Add(static_cast<double>(metrics.t1_ms));
+  stats->t2_ms.Add(static_cast<double>(metrics.t2_ms));
+  if (raced->candidate.transport == uvpp::signaling::TransportKind::kQuic) {
+    stats->quic_wins.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    stats->tls_wins.fetch_add(1, std::memory_order_relaxed);
+  }
+  stats->fallbacks.fetch_add(static_cast<int>(raced->fallbacks_tried),
+                             std::memory_order_relaxed);
+  // 输掉的那条候选去哪了：被取消（还飞着）或已完成（收进窗口）。两个数加起来应该等于
+  // "非冠军候选数"，少一个就说明有条候选被静默丢了——那正是竞速最怕的事。
+  // 每种传输的 race_ms 分布按**每个 attempt** 记，不按冠军记：冠军只有一个，按冠军记的话
+  // 输的那一列永远是 n=0，等于把"它到底慢多少"这个最该看的数字抹掉了。
+  for (const auto& attempt : raced->attempts) {
+    if (attempt.handshake_ok) {
+      (attempt.transport == uvpp::signaling::TransportKind::kQuic ? stats->quic_race_ms
+                                                                 : stats->tls_race_ms)
+          .Add(static_cast<double>(attempt.race_ms));
+    }
+    if (attempt.cancelled) {
+      stats->cancelled_attempts.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    switch (attempt.failure_stage) {
+      case uvpp::signaling::RaceStage::kCircuitOpen:
+        stats->stage_circuit.fetch_add(1, std::memory_order_relaxed);
+        break;
+      case uvpp::signaling::RaceStage::kDial:
+        stats->stage_dial.fetch_add(1, std::memory_order_relaxed);
+        break;
+      case uvpp::signaling::RaceStage::kHandshake:
+        stats->stage_handshake.fetch_add(1, std::memory_order_relaxed);
+        break;
+      case uvpp::signaling::RaceStage::kRegister:
+        stats->stage_register.fetch_add(1, std::memory_order_relaxed);
+        break;
+      case uvpp::signaling::RaceStage::kNone:
+        break;
+    }
+  }
+  // 收尾顺序：先停 Keepalive 再关流。反过来的话 keepalive 醒过来看到的是已关的流，
+  // 会把"我自己关的"记成一次超时。
+  if (raced->connection.keepalive) raced->connection.keepalive->Stop();
+  if (raced->connection.stream) raced->connection.stream->Close();
+  co_return;
+}
+
+Task<void> RaceLoop(std::shared_ptr<uvpp::signaling::RaceClient> client, Options options,
+                    std::vector<uvpp::signaling::RaceCandidate> candidates, RaceStats* stats,
+                    int index, std::chrono::steady_clock::time_point deadline) {
+  int round = 0;
+  while (Clock::now() < deadline) {
+    co_await RunRaceRound(*client, options, candidates, stats, index, round++);
+  }
+  co_return;
+}
+
+void PrintRaceReport(const Options& options, const RaceStats& stats, double wall_ms) {
+  const int successes = stats.successes.load();
+  const int failures = stats.failures.load();
+  const int wins = stats.quic_wins.load() + stats.tls_wins.load();
+  const double quic_share = wins > 0 ? 100.0 * stats.quic_wins.load() / wins : 0.0;
+  if (options.json) {
+    std::printf(
+        "{\"mode\":\"race\",\"candidates\":%zu,\"connections\":%d,\"rounds\":%d,"
+        "\"successes\":%d,\"failures\":%d,\"wall_ms\":%.1f,"
+        "\"quic_wins\":%d,\"tls_wins\":%d,\"quic_share_pct\":%.1f,\"fallbacks\":%d,"
+        "\"cancelled_attempts\":%d,"
+        "\"failed_stage\":{\"dial\":%d,\"handshake\":%d,\"register\":%d,\"circuit\":%d},"
+        "\"race_ms\":{\"p50\":%.2f,\"p95\":%.2f,\"p99\":%.2f,\"max\":%.2f},"
+        "\"t1_ms\":{\"p50\":%.2f,\"p95\":%.2f},\"t2_ms\":{\"p50\":%.2f,\"p95\":%.2f},"
+        "\"quic_race_ms\":{\"p50\":%.2f,\"p95\":%.2f,\"n\":%zu},"
+        "\"tls_race_ms\":{\"p50\":%.2f,\"p95\":%.2f,\"n\":%zu}}\n",
+        options.race_endpoints.size(), options.connections, stats.rounds.load(), successes,
+        failures, wall_ms, stats.quic_wins.load(), stats.tls_wins.load(), quic_share,
+        stats.fallbacks.load(), stats.cancelled_attempts.load(), stats.stage_dial.load(),
+        stats.stage_handshake.load(), stats.stage_register.load(), stats.stage_circuit.load(),
+        stats.race_ms.Percentile(0.50), stats.race_ms.Percentile(0.95),
+        stats.race_ms.Percentile(0.99), stats.race_ms.Max(), stats.t1_ms.Percentile(0.50),
+        stats.t1_ms.Percentile(0.95), stats.t2_ms.Percentile(0.50),
+        stats.t2_ms.Percentile(0.95), stats.quic_race_ms.Percentile(0.50),
+        stats.quic_race_ms.Percentile(0.95), stats.quic_race_ms.Count(),
+        stats.tls_race_ms.Percentile(0.50), stats.tls_race_ms.Percentile(0.95),
+        stats.tls_race_ms.Count());
+    return;
+  }
+
+  std::printf("uvppload: race over %zu candidate(s), %d connection(s), %d round(s) in %.0f ms\n",
+              options.race_endpoints.size(), options.connections, stats.rounds.load(), wall_ms);
+  std::printf("  champions: quic %d / tls %d (quic %.1f%%)   fallbacks %d   failed rounds %d\n",
+              stats.quic_wins.load(), stats.tls_wins.load(), quic_share, stats.fallbacks.load(),
+              failures);
+  std::printf("  race_ms  p50 %7.2f ms  p95 %7.2f ms  p99 %7.2f ms  max %7.2f ms  (t1+t2 = 排序分)\n",
+              stats.race_ms.Percentile(0.50), stats.race_ms.Percentile(0.95),
+              stats.race_ms.Percentile(0.99), stats.race_ms.Max());
+  std::printf("  t1_ms    p50 %7.2f ms  p95 %7.2f ms      t2_ms  p50 %7.2f ms  p95 %7.2f ms\n",
+              stats.t1_ms.Percentile(0.50), stats.t1_ms.Percentile(0.95),
+              stats.t2_ms.Percentile(0.50), stats.t2_ms.Percentile(0.95));
+  std::printf("  per transport: quic p50 %7.2f / p95 %7.2f (n=%zu)   tls p50 %7.2f / p95 %7.2f (n=%zu)\n",
+              stats.quic_race_ms.Percentile(0.50), stats.quic_race_ms.Percentile(0.95),
+              stats.quic_race_ms.Count(), stats.tls_race_ms.Percentile(0.50),
+              stats.tls_race_ms.Percentile(0.95), stats.tls_race_ms.Count());
+  std::printf("  loser attempts: cancelled %d / dial %d / handshake %d / register %d / circuit %d\n",
+              stats.cancelled_attempts.load(), stats.stage_dial.load(),
+              stats.stage_handshake.load(), stats.stage_register.load(),
+              stats.stage_circuit.load());
+}
+
+int RunRaceMode(const Options& options, const std::shared_ptr<Loop>& loop) {
+  std::vector<uvpp::signaling::RaceCandidate> candidates;
+  const std::string race_alpn = options.alpn_explicit ? options.alpn : std::string();
+  for (std::size_t i = 0; i < options.race_endpoints.size(); ++i) {
+    uvpp::signaling::RaceCandidate candidate;
+    if (!ParseRaceCandidate(options.race_endpoints[i], race_alpn,
+                            static_cast<std::uint32_t>(i), &candidate)) {
+      std::fprintf(stderr, "uvppload: bad --race-endpoint %s (want tls://host:port or quic://host:port)\n",
+                   options.race_endpoints[i].c_str());
+      return 1;
+    }
+    if (candidate.transport == uvpp::signaling::TransportKind::kQuic) {
+#if !UVPP_HAS_NGTCP2
+      std::fprintf(stderr,
+                   "uvppload: this binary was built without UVPP_NGTCP2, quic candidates are "
+                   "unavailable (rebuild with -DUVPP_NGTCP2=ON)\n");
+      return 2;
+#endif
+    }
+    candidates.push_back(std::move(candidate));
+  }
+
+  auto made = uvpp::signaling::RaceClient::Create(loop.get(), uvpp::signaling::RacePolicy{});
+  if (!made) {
+    std::fprintf(stderr, "uvppload: race client: %s\n", uvpp::StrError(made.error()).c_str());
+    return 1;
+  }
+  std::shared_ptr<uvpp::signaling::RaceClient> client = *made;
+
+  auto stats = std::make_shared<RaceStats>();
+  const auto wall_start = Clock::now();
+  const auto deadline = wall_start + std::chrono::seconds(options.seconds);
+  for (int i = 0; i < options.connections; ++i) {
+    (void)Spawn(loop.get(), RaceLoop(client, options, candidates, stats.get(), i, deadline));
+  }
+  (void)loop->RunUntilIdle();
+  const double wall_ms = Millis(Clock::now() - wall_start);
+  PrintRaceReport(options, *stats, wall_ms);
+  return stats->failures.load() == 0 ? 0 : 1;
+}
+#endif  // UVPP_HAS_P2P_NEGOTIATION
+
 void PrintReport(const Options& options, const Stats& stats, double wall_ms) {
   const int failures = stats.tcp_failed.load() + stats.tls_failed.load() +
                        stats.handshake_failed.load() + stats.register_failed.load();
@@ -816,6 +1080,10 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+#if UVPP_HAS_P2P_NEGOTIATION
+  if (!options.race_endpoints.empty()) return RunRaceMode(options, loop);
+#endif
+
   const uvpp::Endpoint target = uvpp::Endpoint::FromString(options.endpoint.c_str());
   if (!target.valid()) {
     std::fprintf(stderr, "uvppload: bad --endpoint %s\n", options.endpoint.c_str());
@@ -843,6 +1111,10 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
+
+  // 客户端同样会写到"服务端已经走掉"的连接：默认 SIGPIPE 会把压测进程顺手杀掉，
+  // 报告一行不打、退出码还不是失败——最容易被误读成"服务端挂了"。
+  (void)uvpp::IgnoreSigPipe();
 
   auto stats = std::make_shared<Stats>();
   // 只让 batch 条同时在建：一次性铺满会把压力全丢给内核 SYN 队列，量到的是丢弃而不是服务端。

@@ -4,6 +4,7 @@
 
 #include <uvpp/platform/os.h>
 
+#include <csignal>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -206,5 +207,21 @@ int ResidentSetMemory(std::uint64_t* bytes) {
 
 int Pid() { return static_cast<int>(uv_os_getpid()); }
 int Ppid() { return static_cast<int>(uv_os_getppid()); }
+
+int IgnoreSigPipe() noexcept {
+#if defined(_WIN32)
+  // Windows has no SIGPIPE: writes to a closed socket surface as WSAECONNRESET.
+  return 0;
+#else
+  struct sigaction action {};
+  action.sa_handler = SIG_IGN;
+  // Do not block anything: this is a disposition change, not a handler that
+  // needs a mask.
+  (void)::sigemptyset(&action.sa_mask);
+  action.sa_flags = 0;
+  if (::sigaction(SIGPIPE, &action, nullptr) != 0) return UV_EINVAL;
+  return 0;
+#endif
+}
 
 }  // namespace uvpp

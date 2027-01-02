@@ -209,3 +209,23 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/k.pem.key -out /tmp/k.pem
 `--rooms`）→ 6 条 announce × 3 个接收者 = **18 帧送达**、`decode failed 0`、扇出延迟 p50 0.35 ms。
 
 **不要**拿 TLS/TCP 的列名去套 QUIC 然后得出"QUIC 建连快 5 倍"：QUIC 那 0.07 ms 只是 bind。
+
+## 竞速同场（`uvppload --race-endpoint`，v7.24.19）
+
+一条 `RaceClient` 同时拨 TLS/TCP 与 QUIC 两个信令口，按 `race_ms = t1 + t2` 抢冠军。环回、
+单进程 `uvppd`、2 vCPU：
+
+| 并发 | 轮数 | 冠军 QUIC / TLS | race_ms p50 | race_ms p95 | quic race_ms p50/p95 | tls race_ms p50/p95 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 384 | 151 / 233（QUIC 39.3%） | 5 ms | 7 ms | 5 / 7 ms | 6 / 7 ms |
+| 4 | 575 | 573 / 2（QUIC 99.7%） | 6 ms | 10 ms | 6 / 10 ms | **17 / 22 ms** |
+
+两条结论，都有明确因果：
+
+1. **1 并发下两者基本同速**（5 vs 6 ms），胜负由毫秒抖动决定——此时竞速的收益接近 0，别拿
+   这个场景去论证"QUIC 更快"。
+2. **4 并发下 TLS/TCP 退化约 3 倍，QUIC 几乎不动**。原因是单 loop 线程上 TCP accept 与 OpenSSL
+   握手都是串行的，并发一上来就排在同一条队列里；QUIC 的握手不在那条队列上。这才是竞速存在
+   的意义——不是协议在空载下谁快，而是**负载下谁先退化**。
+
+口径提醒：`race_ms` 只到毫秒，环回上 1~2 ms 的差别大半是计时粒度，不要在小数点上做文章。

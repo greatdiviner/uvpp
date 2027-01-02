@@ -3051,6 +3051,7 @@ std::string metrics = daemon->MetricsText();   // Prometheus text/plain
 | `--wss-path <path>` | WebSocket 升级路径，默认 `/ws` |
 | `TransportDialers::Default(loop, policy)` | 默认拨号器（竞速用） | `tls_tcp`：`Dialer` + `TlsStream::Handshake`，验 ALPN；`quic`：`UVPP_NGTCP2=ON` 时是自己一条 UDP socket + `Ngtcp2Backend`（`Connect()` → `ready()` 才算握上，ALPN 不符 `UV_EACCES`，超时取 `RacePolicy.handshake_timeout`），否则 `UV_ENOTSUP`。**`quic_endpoint` 是通配地址（`0.0.0.0`/`[::]`）时直接 `UV_EINVAL`**：当目的地发得出去，回程会被当成另一条路径丢弃 |
 | `uvppload --transport tls\|quic` | 压测客户端选传输 | `tls`（默认，TLS/TCP 信令口）或 `quic`（QUIC 信令口，需 `UVPP_NGTCP2=ON`；否则退出码 2）。`--alpn` 缺省按传输取 `uvpp/1` / `uvpp-signal/1`。报告里 `connect` 在 QUIC 下是 UDP 绑定（无 RTT），建连成本全在 `tls` 列（`Connect()` → `ready()`） |
+| `uvppload --race-endpoint tls://h:p` / `quic://h:p`（可重复） | 竞速模式 | 同一批候选交给 `RaceClient`（默认 dialer + 默认 L1 wire handshake/register），只报 `race_ms` p50/p95/p99、各传输胜率与输家去向（cancelled/dial/handshake/register/circuit），不跑房间/心跳场景。ALPN 缺省 `uvpp-signal/1`——`uvppd` 的 TLS/TCP 口与 QUIC 口都挂这个，写成 `uvpp/1` 会被竞速 dialer 的 ALPN 校验拒成 `UV_EACCES`；`--alpn` 才是显式覆盖 |
 | `uvppd_quic_*`（13 个） | QUIC 入口的 Prometheus 计数 | `datagrams_in/out`、`bytes_in/out`、`connections_created/ready/accepted/closed`、`rejected_over_cap/unroutable/not_initial`、`handshake_timeouts`、`send_errors`；由 `apps/uvppd` 通过 `UvppdDaemon::SetMetricsAppender` 挂进同一个 `/metrics` |
 | `--quic-listen <ip:port>` | QUIC 客户端入口（一条 UDP socket，按 CID 分派到各连接）；复用 `--cert`/`--key`，需 `UVPP_NGTCP2=ON` 构建，否则拒绝启动。`accept` 走 `AcceptStream(kQuic, …)`，与另外两条入口同一个 daemon |
 | `--admin-listen <ip:port>` | 运维面：`/healthz`、`/readyz`、`/metrics` |
@@ -3453,3 +3454,9 @@ else if (!outcome->process) {
   // 失败可重试 co_await async.FailTenantPacket(msg_id);
 }
 ```
+
+## 平台
+
+| 接口 | 说明 |
+| --- | --- |
+| `IgnoreSigPipe()` | 把 "对端已经走掉" 变成普通写错误（POSIX：`SIGPIPE` 置 `SIG_IGN`；Windows 空操作）。幂等、进程级、不恢复旧处置 |

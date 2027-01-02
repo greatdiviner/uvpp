@@ -4,6 +4,8 @@
 
 #include <uvpp/signaling/uvppd_daemon.h>
 
+#include <uvpp/platform/os.h>
+
 #include <uvpp/signaling/tenant_dispatch.h>
 
 #include <uvpp/core/clock.h>
@@ -253,6 +255,9 @@ Task<void> UvppdDaemon::ServeUntilStopped() {
 
 Result<void> UvppdDaemon::InstallSignalHandlers() {
   if (signals_.armed()) return Result<void>{};
+  // SIGPIPE 必须先忽略。信令服务每天都在写"对端已经走掉"的 socket（客户端放弃握手、
+  // 浏览器关标签页、代理掉线），POSIX 默认处置是把整个进程杀掉——安静到连一行日志都没有。
+  if (int pipe = IgnoreSigPipe(); pipe != 0) return Error(pipe);
   std::weak_ptr<UvppdDaemon> weak = shared_from_this();
   auto installed = InstallShutdownSignals(
       loop_,

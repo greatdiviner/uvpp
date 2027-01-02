@@ -2,12 +2,19 @@
 //
 // SPDX-License-Identifier: MIT
 
+#include <cerrno>
+#include <csignal>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <uvpp/uvpp.h>
+
+#if !defined(_WIN32)
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include "test_framework.h"
 #include "test_support.h"
@@ -190,4 +197,29 @@ UVPP_TEST(os, null_and_empty_arguments_are_refused) {
   CHECK_EQ(uvpp::GetEnv("", nullptr), UV_EINVAL);
   std::string value;
   CHECK_EQ(uvpp::GetEnv("", &value), UV_EINVAL);
+}
+
+/// SIGPIPE 的默认处置会把"对端已经走掉"这种日常情况变成进程死亡——`uvppd` 在 QUIC
+/// 竞速压测里就是这么消失的（`EXIT=141`，一行日志都没有）。这条用例同时验两面：
+/// 处置确实变成 SIG_IGN，且真的写到一个已关闭的对端上时拿到的是错误而不是信号。
+///
+/// 注意：这里改的是**本进程**的处置，之后不会被恢复——这正是 `IgnoreSigPipe()` 的语义，
+/// 也是服务端的正确用法（一次，启动时）。
+UVPP_TEST(os, ignore_sig_pipe_turns_a_dead_peer_into_an_error) {
+  CHECK_EQ(uvpp::IgnoreSigPipe(), 0);
+  CHECK_EQ(uvpp::IgnoreSigPipe(), 0);  // 幂等
+#if !defined(_WIN32)
+  struct sigaction current {};
+  CHECK_EQ(::sigaction(SIGPIPE, nullptr, &current), 0);
+  CHECK_TRUE(current.sa_handler == SIG_IGN);
+
+  int fds[2] = {-1, -1};
+  CHECK_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  ::close(fds[1]);  // 对端走掉
+  const char byte = 'x';
+  const ssize_t written = ::write(fds[0], &byte, 1);
+  CHECK_TRUE(written < 0);
+  CHECK_TRUE(errno == EPIPE || errno == ECONNRESET);
+  ::close(fds[0]);
+#endif
 }

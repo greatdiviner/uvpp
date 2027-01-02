@@ -1612,3 +1612,23 @@ Redis Cluster 约束：同一 `client` 的 `sig:route` 与 `sig:conn` 必须同 
   必须同时要求 TLS 候选出现在 `attempts` 里且 `dial_ok || cancelled`。
 - **下一片**：把 Handshake/Register 从 `uvppload::RunOne` 抽成可复用段，加 `--race` 模式，
   让 `race_ms` 的 P50/P95 第一次由真进程产出。
+
+**L9 第三十一片：`race_ms` 由真进程产出 + SIGPIPE 修复（v7.24.19）**
+
+- 交付：`uvppload --race-endpoint`（竞速模式）、`uvpp::IgnoreSigPipe()`、`uvppd`/`uvppload`
+  启动时调用、用例 `os.ignore_sig_pipe_turns_a_dead_peer_into_an_error`。
+- **工具的价值不在报告，在于它第一次让某个路径可观测**：`race_ms` 之前只有单测数字；一旦有
+  真进程反复跑"两条候选抢冠军"，`uvppd` 的 SIGPIPE 死法立刻暴露——同一份代码，`--transport
+  quic` 跑 12 轮都看不出来，因为那条路上没有 TCP 写。
+- **竞速模式的口径**：只报 `race_ms`（排序分）与胜负/输家去向，不跑场景。混进 Register 之后
+  的成本，就把"先拿到哪条连接"这个问题糊掉了。
+- **按 attempt 记而不是按冠军记**：冠军只有一个，按冠军记的话输的那列恒 `n=0`，最该看的
+  "慢多少"反而没了。
+- 实测（环回、2 vCPU、单 uvppd）：1 并发 quic 5 / tls 6 ms，TLS 胜 60.7%；4 并发 quic 6 /
+  **tls 17 ms**（p95 22），QUIC 胜 99.7%。TLS/TCP 在并发下退化约 3 倍——单 loop 上 TCP accept
+  与 OpenSSL 握手是串行的，QUIC 的握手不占这条队列。
+- SIGPIPE 修法：`SIG_IGN`（POSIX）/ 空操作（Windows），在 `InstallSignalHandlers()` 第一步。
+  放在库的 `Loop::Create` 里自动做是不对的——那是进程级处置，库不该替应用决定。
+- **下一片**：`uvppload --race-endpoint` 与房间场景串起来（在冠军连接上继续 Handshake 之后的
+  场景，需要把 `RaceResult.connection` 接到 `RunOne` 的 `Link` 上）；以及 `uvppd` 侧
+  `uvppd_quic_*` 在竞速压测下的准入/关闭计数核对。
